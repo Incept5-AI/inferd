@@ -57,6 +57,29 @@ struct Hy4 {
   BufRef xc, xn, br, post, mlp_g, mlp_u, mlp_a, mlp_d, eb, ev, ek;
   std::vector<float> eh;  // Engram rows on the host [R][1536]
   BufRef head_h, head_hn, head_lg;
+  double engram_s = 0;
+  dispatch_group_t pf_group = nullptr;
+  // Asynchronous page-in of every Engram layer's rows for this step (HY_ENGRAM_PREFETCH=0 off).
+  void prefetch_engram(const std::vector<ops::SeqWork>& w) {
+    static const bool on = !getenv("HY_ENGRAM_PREFETCH") || atoi(getenv("HY_ENGRAM_PREFETCH"));
+    if (!on) return;
+    if (!pf_group) pf_group = dispatch_group_create();
+    dispatch_group_wait(pf_group, DISPATCH_TIME_FOREVER);
+    dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+    for (auto& e : engram) {
+      if (!e) continue;
+      const ops::HashedEmbedding* he = e.get();
+      for (auto& sw : w) {
+        const int* t = sw.toks->data();
+        for (int p = sw.p0; p < sw.p0 + sw.n; p += 16) {
+          const int p1 = std::min(p + 16, sw.p0 + sw.n);
+          dispatch_group_async(pf_group, q, ^{
+            for (int pp = p; pp < p1; pp++) he->prefetch(t, pp);
+          });
+        }
+      }
+    }
+  }  // host time in Engram lookups (row reads from the mmapped tables)
   const Checkpoint* ck = nullptr;
 
   Hy4(Gpu& g, const Checkpoint& ckp) : g(g), c(g), ck(&ckp) {
@@ -276,13 +299,16 @@ struct Hy4 {
     const BufRef& inv = y.sparse ? inv_sparse : inv_swa;
     if (engram[li]) {  // host lookups (rows independent), then bf16 for the projections
       c.sync();  // the previous Engram layer's command buffer may still read eb
+      if (pf_group) dispatch_group_wait(pf_group, DISPATCH_TIME_FOREVER);
       const ops::HashedEmbedding* he = engram[li].get();
       const ops::SeqWork* wp = work.data();
       const int *rs = st.h_rseq.data(), *rp = st.h_rpos.data();
       float* out = eh.data();
+      const double te = ops::OpCtx::wall();
       dispatch_apply((size_t)R, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t r) {
         he->lookup(wp[rs[r]].toks->data(), rp[r], out + r * 1536);
       });
+      engram_s += ops::OpCtx::wall() - te;
       uint16_t* d = eb.ptr<uint16_t>();
       for (size_t i = 0; i < (size_t)R * 1536; i++) d[i] = ops::f_to_bf16(eh[i]);
     }
@@ -374,6 +400,7 @@ struct Hy4 {
   // One step through every resident layer; X [R][4][D] f32 holds the step's rows (embedded here).
   void step(const std::vector<ops::SeqWork>& w, const BufRef& X) {
     c.sync(), st.fill(w, pad_id, image_id, video_id);
+    prefetch_engram(w);
     embed_rows(X);
     for (int i = 0; i < nl_res; i++) layer(i, layers[i], X, caches[i], w);
   }

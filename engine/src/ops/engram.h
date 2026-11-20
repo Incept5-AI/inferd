@@ -160,17 +160,30 @@ class HashedEmbedding {
     wbytes = (int)w.shape[1] * 4;
     groups = (int)ck.info(e + ".scales").shape[1];
     if (wbytes * 2 != sp.head_dim || groups * 32 != sp.head_dim) ck.reject(e + ".weight", "expected 4-bit group 32 rows of " + std::to_string(sp.head_dim));
-    wq = (const uint8_t*)map(ck.info(e + ".weight"));
-    sc = (const uint16_t*)map(ck.info(e + ".scales"));
-    bi = (const uint16_t*)map(ck.info(e + ".biases"));
+    // HY_ENGRAM_RESIDENT=1: read the table into anonymous memory once (the same bytes; ~9.9 GiB a layer at 4-bit g32),
+    // so no lookup ever waits on the disk; default: a read-only mapping (pages come in on first touch).
+    static const bool resident = getenv("HY_ENGRAM_RESIDENT") && atoi(getenv("HY_ENGRAM_RESIDENT"));
+    auto get = [&](const std::string& n) -> const void* { return resident ? load(ck, ck.info(n)) : map(ck.info(n)); };
+    wq = (const uint8_t*)get(e + ".weight");
+    sc = (const uint16_t*)get(e + ".scales");
+    bi = (const uint16_t*)get(e + ".biases");
     norm_w.resize((size_t)sp.heads * sp.head_dim);
     for (int j = 0; j < sp.heads; j++) {
       auto f = read_f32(ck, p + "lookup_per_head_norms." + std::to_string(j) + ".weight");
       memcpy(&norm_w[(size_t)j * sp.head_dim], f.data(), sp.head_dim * 4);
     }
   }
+  std::vector<void*> owned;
   ~HashedEmbedding() {
     for (auto& [a, n] : maps) munmap(a, n);
+    for (void* p : owned) free(p);
+  }
+  const void* load(const Checkpoint& ck, const TensorInfo& ti) {
+    void* p = nullptr;
+    if (posix_memalign(&p, 16384, ti.nbytes) != 0) { perror("engram table"); exit(1); }
+    ck.read_into(ti, p, ti.nbytes);  // the checkpoint's uncached aligned reads (1x)
+    owned.push_back(p);
+    return p;
   }
   // Read-only shared mapping of one tensor (page-aligned around its file range): resident pages are file cache, not
   // wired memory, as llama.cpp's lazily mapped table.
@@ -188,6 +201,23 @@ class HashedEmbedding {
   }
   bool masked(int id) const { return id == sp.pad_id || id == sp.image_id || id == sp.video_id; }
 
+  // Fault in the pages of the rows the token at position p will read (weights, scales, biases), so a later lookup
+  // finds them in the file cache: a step prefetches every Engram layer's rows while the GPU runs the layers before.
+  int prefetch(const int* toks, int p) const {
+    int64_t m[4];
+    for (int k = 0; k < sp.max_ngram; k++) m[k] = (int64_t)compressed(p - k >= 0 ? toks[p - k] : sp.pad_id) * mult[k];
+    int j = 0, sum = 0;
+    for (int n = 2; n <= sp.max_ngram; n++) {
+      int64_t h = m[0];
+      for (int k = 1; k < n; k++) h ^= m[k];
+      for (int i = 0; i < sp.per_ngram; i++, j++) {
+        const int64_t r = (int64_t)((uint64_t)h % (uint64_t)prime[j]) + off[j];
+        sum += *(volatile const uint8_t*)(wq + (size_t)r * wbytes) + *(volatile const uint8_t*)(wq + (size_t)r * wbytes + wbytes - 1);
+        sum += *(volatile const uint16_t*)(sc + (size_t)r * groups) + *(volatile const uint16_t*)(bi + (size_t)r * groups);
+      }
+    }
+    return sum;
+  }
   // out [heads * head_dim] f32 for the token at position p of `toks` (toks[0..p] are the sequence's ids).
   void lookup(const int* toks, int p, float* out) const {
     int64_t m[4];

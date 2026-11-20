@@ -249,7 +249,8 @@ int main(int argc, char** argv) {
       seqs[s].push_back(gen[s].back());
     }
     fclose(fb);
-    fprintf(stderr, "prefill: %ld tokens in %.2f s = %.1f tok/s\n", npf, tpf, npf / tpf);
+    fprintf(stderr, "prefill: %ld tokens in %.2f s = %.1f tok/s (Engram host lookups %.2f s)\n", npf, tpf, npf / tpf, m.engram_s);
+    m.engram_s = 0;
     m.c.prof_dump("prefill");
     const double t0 = ops::OpCtx::wall();
     for (int it = 1; it < ntok; it++) {
@@ -264,6 +265,7 @@ int main(int argc, char** argv) {
     const double dt = ops::OpCtx::wall() - t0;
     fprintf(stderr, "decode: B=%d, %d steps in %.2f s = %.1f ms/step, %.1f tok/s per sequence, %.1f tok/s total\n", B,
             ntok - 1, dt, dt * 1e3 / (ntok - 1), (ntok - 1) / dt, B * (ntok - 1) / dt);
+    fprintf(stderr, "decode Engram host lookups: %.2f s\n", m.engram_s);
     m.c.prof_dump("decode");
     if (Enc::prof) {  // PROF_KERNELS=1: GPU ms per kernel over prefill + decode (each dispatch alone)
       std::vector<std::pair<double, std::string>> v;
