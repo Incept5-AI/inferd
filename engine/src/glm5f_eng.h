@@ -16,6 +16,7 @@ struct G5Engine {
   int nslot, cap, capP, Rmax;
   std::vector<Glm5Flash::Layer> Ly;
   std::vector<BufRef> kst, ktail, lat, ikc, igc, pools;
+  std::vector<BufRef> snk, snt;  // per-slot snapshot of the recurrent state (KDA state + conv tail): prompt-end resume
   struct Work { int slot, pos0; const int* toks; int n; };
   int NL;  // layers resident and run (G5_LAYERS=n: the first n, then the head: debug)
 
@@ -27,9 +28,11 @@ struct G5Engine {
       if (m.linear[i]) {
         kst.push_back(m.buf((size_t)nslot * m.Hl * 128 * 128 * 4));
         ktail.push_back(m.buf((size_t)nslot * 3 * 3 * C * 2));
+        snk.push_back(m.buf((size_t)nslot * m.Hl * 128 * 128 * 4));
+        snt.push_back(m.buf((size_t)nslot * 3 * 3 * C * 2));
         lat.push_back({}); ikc.push_back({}); igc.push_back({}); pools.push_back({});
       } else {
-        kst.push_back({}); ktail.push_back({});
+        kst.push_back({}); ktail.push_back({}); snk.push_back({}); snt.push_back({});
         lat.push_back(m.buf((size_t)nslot * cap * 512 * 2));
         ikc.push_back(m.buf((size_t)nslot * cap * 128 * 2));
         igc.push_back(m.buf((size_t)nslot * cap * 128 * 2));
@@ -44,6 +47,19 @@ struct G5Engine {
       if (m.linear[i]) {
         memset(kst[i].ptr<char>() + (size_t)s * m.Hl * 128 * 128 * 4, 0, (size_t)m.Hl * 128 * 128 * 4);
         memset(ktail[i].ptr<char>() + (size_t)s * 3 * 3 * C * 2, 0, (size_t)3 * 3 * C * 2);
+      }
+  }
+
+  // Snapshot / restore slot s's recurrent state (after step() returns, so the GPU is done with it). Attention caches
+  // need no copy: positions past the snapshot are rewritten as the new prompt is fed.
+  void snap(int s, bool save) {
+    const int C = m.Hl * m.Dl;
+    const size_t ks = (size_t)m.Hl * 128 * 128 * 4, ts = (size_t)3 * 3 * C * 2;
+    for (int i = 0; i < NL; i++)
+      if (m.linear[i]) {
+        char *a = kst[i].ptr<char>() + s * ks, *b = snk[i].ptr<char>() + s * ks;
+        char *c = ktail[i].ptr<char>() + s * ts, *d = snt[i].ptr<char>() + s * ts;
+        if (save) { memcpy(b, a, ks); memcpy(d, c, ts); } else { memcpy(a, b, ks); memcpy(c, d, ts); }
       }
   }
 

@@ -27,7 +27,7 @@ struct Req {
   bool decoding = false, cancelled = false;
   int next = -1;  // the sampled token to feed next (decode)
 };
-struct Slot { long long owner = -1; std::vector<int> toks; double used = 0; };
+struct Slot { long long owner = -1; std::vector<int> toks, snap; double used = 0; };  // snap: tokens at the state snapshot (a prompt's end)
 
 static void send_line(int fd, const std::string& s) {
   std::string out = s + "\n";
@@ -77,6 +77,7 @@ int main(int argc, char** argv) {
             now() - t0, eng.NL, nslot, cap, max_running, g.dev.currentAllocatedSize / 1073741824.0,
             g.dev.recommendedMaxWorkingSetSize / 1073741824.0);
     std::vector<Slot> slots(nslot);
+    const bool no_snap = getenv("G5_NO_SNAP") != nullptr;
     int ls = socket(AF_UNIX, SOCK_STREAM, 0);
     sockaddr_un addr{};
     addr.sun_family = AF_UNIX;
@@ -145,20 +146,23 @@ int main(int argc, char** argv) {
         while (!waiting.empty() && (int)running.size() < max_running) {
           Req* r = waiting.front();
           if (r->cancelled) { waiting.pop_front(); delete r; continue; }
-          int best = -1, best_len = 0, lru = -1;
+          int best = -1, best_len = 0, lru = -1, from_snap = 0;
           for (int s = 0; s < nslot; s++) {
             if (slots[s].owner != -1) continue;
-            const auto& t = slots[s].toks;
-            if (!t.empty() && t.size() < r->prompt.size() && (int)t.size() > best_len &&
-                std::equal(t.begin(), t.end(), r->prompt.begin())) { best = s; best_len = (int)t.size(); }
+            for (int k = 0; k < 2; k++) {  // the live tokens, or the prompt-end snapshot (the chat template re-renders
+              const auto& t = k ? slots[s].snap : slots[s].toks;  // the previous reply, so follow-ups diverge there)
+              if (!t.empty() && t.size() < r->prompt.size() && (int)t.size() > best_len &&
+                  std::equal(t.begin(), t.end(), r->prompt.begin())) { best = s; best_len = (int)t.size(); from_snap = k; }
+            }
             if (lru < 0 || slots[s].used < slots[lru].used) lru = s;
           }
           if (best < 0 && lru < 0) break;
           const int s = best >= 0 ? best : lru;
           slots[s].owner = r->id;
           r->slot = s;
-          if (best >= 0) { r->fed = slots[s].toks; r->cached = best_len; }
-          else { r->fed.clear(); eng.reset_slot(s); slots[s].toks.clear(); }
+          if (best >= 0 && from_snap) { eng.snap(s, false); r->fed = slots[s].snap; r->cached = best_len; }
+          else if (best >= 0) { r->fed = slots[s].toks; r->cached = best_len; }
+          else { r->fed.clear(); eng.reset_slot(s); slots[s].toks.clear(); slots[s].snap.clear(); }
           waiting.pop_front();
           running.push_back(r);
         }
@@ -189,6 +193,7 @@ int main(int argc, char** argv) {
           Req* r = who[i];
           for (int j = 0; j < W[i].n; j++) r->fed.push_back(W[i].toks[j]);
           if (!r->decoding && r->fed.size() < r->prompt.size()) continue;  // more prompt to go
+          if (!r->decoding && !no_snap) { eng.snap(r->slot, true); slots[r->slot].snap = r->prompt; }
           r->decoding = true;
           const int t = sample(lg[i], *r);
           char head[64];
