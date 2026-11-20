@@ -5,9 +5,10 @@
 #      resample distribution vs src/sampling.h, no model), the front-end tests (hardening, structured output, tools, streaming,
 #      image decoder, vision) and the logits-gate fixtures (compare must FAIL on deliberately bad logits)
 #   2. decode_test check at chunks 1, 24, 256 and 1536 on 4 prompts of 2,048 tokens vs the mlx_lm reference
-#      (ref_logits.py compare: finite logits, top-1 (explicit bf16 near-ties only), cos >= 0.995 and KL <= 0.03 on the
-#      real-text sequences 1-3 at this length (0.999 / 0.01 for <= 48-token prompts), cos >= 0.99 / KL <= 0.05 on the
-#      repetitive sequence 0). 256 and 1536 rows reach the
+#      (ref_logits.py compare: finite logits, top-1 (explicit bf16 near-ties only) and KL <= 0.03 on the real-text
+#      sequences 1-3 at this length (0.01 for <= 48-token prompts), KL <= 0.05 on the repetitive sequence 0. Cosine
+#      (floors 0.995 / 0.999 / 0.99) is reported for information only since 2026-11-20: the floors were 27B-calibrated
+#      and failed Qwen3.5-4B at cos 0.95-0.99 with KL <= 0.0006 and the same top-1; --cos-gate restores them). 256 and 1536 rows reach the
 #      large-M prefill kernels the macOS 26 target broke (build.sh); 24-token prompts never did.
 #      Each chunk runs twice: with one command buffer per step (CB_SPLIT=0, the tools' default) and with the server's
 #      encoding (CB_SPLIT=16: a buffer committed every 16 layers), which the gate never ran before 2026-11-20 (P3); the

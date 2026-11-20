@@ -197,7 +197,19 @@ Every int8-activation path fails each of the four checks on its own. The median 
 - The rule is calibrated on one model and 12 sequences. P7 should check it on the 4B/9B/35B data, at 24+ sequences
   per domain.
 
-**Absolute floors.** The old floors stay as a bug tripwire: `ref_logits.py`'s cos/KL in `logits`.
+**Check on a second model.** Qwen3.5-4B 4-bit on mini-m6-2: 12 × 512 positions, band = R1 and R1 chunk 512
+(`refactor-gate-2026-11-20`).
+- `exact` passes on all four paths, with median ratio upper bounds of 0.93–0.97. Its mean D upper bound is < 0 on
+  c1, v8 and c2048: closer to R0 than mlx_lm, which is the "more exact than R1" claim.
+- KV8 passes. ATTN_IQ gives the same numbers as KV8 on this model.
+- `fast`, W4A8 and QA8 fail the median, mean and p99 checks. Their median ratio lower bounds are ≥ 1.93.
+- The old rule fails KV8 at v8 and c256. It passes exact here, because the 4B has no end-of-turn spikes: R1's KL max
+  is 0.13, against 9.5 on the 27B.
+
+**Absolute floors.** The old floors stay as a bug tripwire, in `logits` and in the release gate. Since 20 Nov 2026
+those floors are KL + top-1 only, by the coordinator's decision. Cosine is printed beside them for information; the
+27B-calibrated cos floors failed Qwen3.5-4B at cos 0.95–0.99, with KL ≤ 0.0006 and the same top-1.
+`ref_logits.py --cos-gate` restores the cosine failure condition.
 
 ## Invariance: `invariance`
 

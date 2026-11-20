@@ -178,8 +178,9 @@ def plan_runs(args):
                 runs.append(dict(id=f"{p}.cb{cb}.qdump.qb.{path}", kind="qdump", preset=p, cb_split=cb, env=e,
                                  argv=["qdump", "$MODEL", "$TOK:qb", "$OUTDIR", str(H), str(R), str(G), str(args.P)]))
             if args.inv:
-                runs.append(dict(id=f"{p}.cb{cb}.inv.long", kind="inv", preset=p, cb_split=cb, env=env,
-                                 argv=["inv_dump", "$MODEL", "$TOK:long", "$OUTDIR"] + args.inv.split(",")))
+                tk = "qb" if args.qb_tokens else "long"  # inv_dump needs T > P: the qb set (2,560) when given
+                runs.append(dict(id=f"{p}.cb{cb}.inv.{tk}", kind="inv", preset=p, cb_split=cb, env=env,
+                                 argv=["inv_dump", "$MODEL", f"$TOK:{tk}", "$OUTDIR"] + args.inv.split(",")))
             if args.draft:
                 runs.append(dict(id=f"{p}.cb{cb}.spec.short", kind="spec", preset=p, cb_split=cb,
                                  env=dict(env, SPEC_STRICT="1"),

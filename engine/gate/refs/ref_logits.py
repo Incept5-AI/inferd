@@ -4,6 +4,9 @@
 #                                                       and the scheduler's source, a different file each; T > 48)
 #   ref_logits.py compare <model> <tokens.txt> <engine_logits.bin> [options]
 #   ref_logits.py compare-bin <tokens.txt> <ref_logits.bin> <engine_logits.bin> [options]   (no model: fixtures)
+# The gate is KL + top-1 (decision 20 Nov 2026, refactor P4): cosine is reported for information only, because over a
+# 248k-token vocabulary it is dominated by the large-magnitude tail (Qwen3.5-4B: cos 0.95-0.99 at KL <= 0.0006 with the
+# same top-1). --cos-gate restores the cosine floors below as a failure condition.
 # compare options (Codex review 2026-11-04, R04: it used to fail only on a top-1 difference):
 #   --cos-min C       cosine floor for normal sequences (1..B-1): 0.999 for short prompts (T <= 48), 0.995 for long
 #   --cos-min-seq0 C  floor for sequence 0, the deliberately repetitive prompt: 0.99 (docs/TESTING.md: ~0.996 at short
@@ -69,7 +72,7 @@ def bf16_step(x):
     return 2.0 ** (np.floor(np.log2(x)) - 7) if x > 0 else 2.0 ** -133
 
 
-def check_row(b, ref, e, cos_min, cos_min0, kl_max, kl_max0):
+def check_row(b, ref, e, cos_min, cos_min0, kl_max, kl_max0, cos_gate=False):
     """-> (ok, report line) for sequence b's reference and engine logits."""
     ref, e = np.asarray(ref, np.float64), np.asarray(e, np.float64)
     if ref.shape != e.shape:
@@ -94,12 +97,16 @@ def check_row(b, ref, e, cos_min, cos_min0, kl_max, kl_max0):
     fails = []
     if top.startswith("DIFF"):
         fails.append("top-1")
+    info = ""
     if cos < floor:
-        fails.append(f"cos < {floor}")
+        if cos_gate:
+            fails.append(f"cos < {floor}")
+        else:
+            info = f"  (info: cos < {floor}, not gated)"
     if kl > kmax:
         fails.append(f"KL > {kmax}")
     line = (f"seq {b}: cos {cos:.5f}  max|diff| {np.abs(ref - e).max():.3f}  KL {kl:.5f}  top1 {top}  "
-            f"top5 overlap {len(set(top_r) & set(top_e))}/5" + (f"  FAIL: {', '.join(fails)}" if fails else ""))
+            f"top5 overlap {len(set(top_r) & set(top_e))}/5" + (f"  FAIL: {', '.join(fails)}" if fails else "") + info)
     return not fails, line
 
 
@@ -112,7 +119,7 @@ def read_tokens(path):
 def compare(refs, eng, args, decode=None):
     bad = 0
     for b, ref in enumerate(refs):
-        ok, line = check_row(b, ref, eng[b], args.cos_min, args.cos_min_seq0, args.kl_max, args.kl_max_seq0)
+        ok, line = check_row(b, ref, eng[b], args.cos_min, args.cos_min_seq0, args.kl_max, args.kl_max_seq0, args.cos_gate)
         if decode is not None:
             line += f"  ({decode(int(np.argmax(ref)))!r})"
         print(line)
@@ -149,14 +156,15 @@ def main(argv):
     ap.add_argument("--cos-min-seq0", type=float, default=0.99)
     ap.add_argument("--kl-max", type=float, default=None)
     ap.add_argument("--kl-max-seq0", type=float, default=0.05)
+    ap.add_argument("--cos-gate", action="store_true", help="fail on the cosine floors too (default: report only)")
     args = ap.parse_args(argv)
     if args.cmd != "make":  # length-dependent defaults (see the header)
         T = read_tokens(args.a if args.cmd == "compare-bin" else args.b)[1]
         long = T > 48
         args.cos_min = args.cos_min if args.cos_min is not None else 0.995 if long else 0.999
         args.kl_max = args.kl_max if args.kl_max is not None else 0.03 if long else 0.01
-        print(f"compare: T {T}: cos >= {args.cos_min} / KL <= {args.kl_max} (seq 0: {args.cos_min_seq0} / "
-              f"{args.kl_max_seq0})")
+        print(f"compare: T {T}: top-1 (near-ties ok) and KL <= {args.kl_max} (seq 0: {args.kl_max_seq0}); cos >= "
+              f"{args.cos_min} (seq 0: {args.cos_min_seq0}) {'gated' if args.cos_gate else 'reported only'}")
     if args.cmd == "make":
         _, _, tok = load_model(args.a)
         B, T = int(args.c), int(args.d)
