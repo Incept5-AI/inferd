@@ -973,3 +973,81 @@ kernel void hy_comb_sorted(device const bfloat* y [[buffer(0)]], device const fl
   for (int k = 0; k < a.K; k++) v += float(y[(size_t)inv[(size_t)t * a.K + k] * a.n + d]) * w[(size_t)t * a.K + k];
   out[(size_t)t * a.n + d] = bfloat(v);
 }
+
+// Row-blocked absorb / un-absorb for prefill steps: 8 rows per threadgroup, each kv_b word decoded once for all 8
+// (same per-row sums as hy_q_absorb2 / hy_v_gate2). grid (H, ceil(R / 8)).
+kernel void hy_q_absorb8(device const bfloat* q [[buffer(0)]], device const uint* kw [[buffer(1)]],
+                         device const bfloat* ks [[buffer(2)]], device const bfloat* kb [[buffer(3)]],
+                         device float* Q [[buffer(4)]], device const int* rpos [[buffer(5)]],
+                         device const float* inv [[buffer(6)]], constant HyMla& a [[buffer(7)]],
+                         uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+  const int h = tg.x, r0 = tg.y * 8, nr = min(8, a.R - r0), dq = a.dn + a.dr, KW = a.dl / 8, KG = a.dl / 64;
+  threadgroup float qn[8][192];
+  for (int i = tid; i < 8 * a.dn; i += 64) {
+    const int rr = i / a.dn, d = i % a.dn;
+    qn[rr][d] = rr < nr ? float(q[((size_t)(r0 + rr) * a.H + h) * dq + d]) : 0.f;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const int row0 = h * (a.dn + a.dv), g = (tid * 8) >> 6;
+  float acc[8][8];
+  for (int rr = 0; rr < 8; rr++) for (int j = 0; j < 8; j++) acc[rr][j] = 0;
+  for (int d = 0; d < a.dn; d++) {
+    const size_t row = (size_t)(row0 + d);
+    const uint word = kw[row * KW + tid];
+    const float sc = float(ks[row * KG + g]), bi = float(kb[row * KG + g]);
+    float w[8];
+    for (int j = 0; j < 8; j++) w[j] = sc * float((word >> (4 * j)) & 15u) + bi;
+    for (int rr = 0; rr < 8; rr++) {
+      const float x = qn[rr][d];
+      for (int j = 0; j < 8; j++) acc[rr][j] += w[j] * x;
+    }
+  }
+  for (int rr = 0; rr < nr; rr++) {
+    device float* o = Q + ((size_t)(r0 + rr) * a.H + h) * (a.dl + a.dr);
+    for (int j = 0; j < 8; j++) o[tid * 8 + j] = acc[rr][j];
+    if (tid < (uint)a.dr / 2) {
+      device const bfloat* qh = q + ((size_t)(r0 + rr) * a.H + h) * dq;
+      const float2 v = rope2(float(qh[a.dn + 2 * tid]), float(qh[a.dn + 2 * tid + 1]), rpos[r0 + rr], inv[tid]);
+      o[a.dl + 2 * tid] = v.x;
+      o[a.dl + 2 * tid + 1] = v.y;
+    }
+  }
+}
+kernel void hy_v_gate8(device const float* O [[buffer(0)]], device const uint* kw [[buffer(1)]],
+                       device const bfloat* ks [[buffer(2)]], device const bfloat* kb [[buffer(3)]],
+                       device const bfloat* gate [[buffer(4)]], device bfloat* out [[buffer(5)]],
+                       constant HyMla& a [[buffer(6)]], uint2 tg [[threadgroup_position_in_grid]],
+                       uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                       uint sg [[simdgroup_index_in_threadgroup]]) {
+  const int h = tg.x, r0 = tg.y * 8, nr = min(8, a.R - r0), KW = a.dl / 8, KG = a.dl / 64;
+  threadgroup float o[8][512];
+  for (int i = tid; i < 8 * a.dl; i += 256) {
+    const int rr = i / a.dl, c = i % a.dl;
+    o[rr][c] = rr < nr ? O[((size_t)(r0 + rr) * a.H + h) * a.dl + c] : 0.f;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const int row0 = h * (a.dn + a.dv) + a.dn;
+  for (int v = sg; v < a.dv; v += 8) {
+    const size_t row = (size_t)(row0 + v);
+    float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    for (int wi = lane; wi < KW; wi += 32) {
+      const uint word = kw[row * KW + wi];
+      const int g = (wi * 8) >> 6;
+      const float sc = float(ks[row * KG + g]), bi = float(kb[row * KG + g]);
+      float w[8];
+      for (int j = 0; j < 8; j++) w[j] = sc * float((word >> (4 * j)) & 15u) + bi;
+      for (int rr = 0; rr < 8; rr++) {
+        float t = 0;
+        for (int j = 0; j < 8; j++) t += w[j] * o[rr][wi * 8 + j];
+        acc[rr] += t;
+      }
+    }
+    for (int rr = 0; rr < nr; rr++) {
+      const float s = simd_sum(acc[rr]);
+      if (lane == 0) {
+        const size_t i = (size_t)(r0 + rr) * a.H * a.dv + h * a.dv + v;
+        out[i] = bfloat(s * sigm(float(gate[i])));
+      }
+    }
+  }
+}

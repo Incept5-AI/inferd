@@ -147,9 +147,10 @@ class LatentMqa {
     const int R = st.R;
     HyMla a = args(R, H, ks, sp.scale);
     HyStep sa = st.args();
-    e.k("hy_q_absorb2").buf(0, qb).buf(1, w.kv_b.q.wq).buf(2, w.kv_b.q.s).buf(3, w.kv_b.q.b).buf(4, Q).buf(5, st.rpos)
-        .buf(6, inv).args(7, a);
-    e.groups(S3(H, R), S3(64));
+    const bool blk = R >= 16;  // prefill: 8 rows per threadgroup (kv_b decoded once per 8 rows)
+    e.k("hy_q_absorb2").buf(0, qb).buf(1, w.kv_b.q.wq).buf(2, w.kv_b.q.s).buf(3, w.kv_b.q.b)
+        .buf(4, Q).buf(5, st.rpos).buf(6, inv).args(7, a);
+    e.groups(S3(H, R), S3(64));  // (hy_q_absorb8, 8 rows a threadgroup, measured slower: 64 accumulators)
     // Prefill-sized steps: one threadgroup per row for all heads (keys read once per row); decode: one per (head, row).
     static const int mq_min = getenv("HY_MQ_MIN") ? atoi(getenv("HY_MQ_MIN")) : 16;
     const bool mq = R >= mq_min && H % 32 == 0 && H <= 64 && sp.width() == 576 && ks.mode != 0;
@@ -158,8 +159,9 @@ class LatentMqa {
         .buf(7, ks.mode == 2 ? ks.sel : st.rpos).buf(8, ks.mode == 2 ? ks.selc : st.rpos).args(9, a).args(10, sa);
     if (mq) e.groups(S3(R), S3(1024));
     else e.groups(S3(H, R), S3(256));
-    e.k("hy_v_gate2").buf(0, O).buf(1, w.kv_b.q.wq).buf(2, w.kv_b.q.s).buf(3, w.kv_b.q.b).buf(4, gt).buf(5, vo).args(6, a);
-    e.groups(S3(H, R), S3(256));
+    e.k(blk ? "hy_v_gate8" : "hy_v_gate2").buf(0, O).buf(1, w.kv_b.q.wq).buf(2, w.kv_b.q.s).buf(3, w.kv_b.q.b)
+        .buf(4, gt).buf(5, vo).args(6, a);
+    e.groups(S3(H, blk ? (R + 7) / 8 : R), S3(256));
     mm(g, e, vo, w.o.q, ob, R);
     rmsnorm(e, "bbb", ob, w.post_norm, out, R, sp.D, sp.eps);
   }
