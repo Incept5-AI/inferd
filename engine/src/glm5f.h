@@ -12,6 +12,8 @@
 #include <cstring>
 #include <string>
 #include <vector>
+#include <fcntl.h>
+#include <set>
 #include "weights.h"
 
 struct G5Args { int T, D, H, n, stride; float eps; };
@@ -114,7 +116,6 @@ struct Glm5Flash {
     QW sw_gate, sw_up, sw_down;                 // routed experts
     BufRef router, ebias;
   };
-  std::vector<Layer> Ly;
   QW embed, lm_head;
   BufRef final_norm;
 
@@ -153,61 +154,77 @@ struct Glm5Flash {
     embed = load_qw(g, ck, P + "model.embed_tokens");
     lm_head = load_qw(g, ck, P + "lm_head");
     final_norm = load_b16(g, ck, P + "model.norm.weight");
-    Ly.resize(L);
-    for (int i = 0; i < L; i++) {
-      Layer& y = Ly[i];
-      const std::string p = P + "model.layers." + std::to_string(i) + ".";
-      y.linear = linear[i];
-      y.moe = i >= first_dense && c["mlp_layer_types"][i].s == "sparse";
-      y.in_norm = load_b16(g, ck, p + "input_layernorm.weight");
-      y.post_norm = load_b16(g, ck, p + "post_attention_layernorm.weight");
-      y.ahc_fn = load_f32(g, ck, p + "attn_hc.fn");
-      y.ahc_base = load_f32(g, ck, p + "attn_hc.base");
-      y.ahc_scale = load_f32(g, ck, p + "attn_hc.scale");
-      y.fhc_fn = load_f32(g, ck, p + "ffn_hc.fn");
-      y.fhc_base = load_f32(g, ck, p + "ffn_hc.base");
-      y.fhc_scale = load_f32(g, ck, p + "ffn_hc.scale");
-      const std::string a = p + "self_attn.";
-      if (y.linear) {
-        y.q = load_qw(g, ck, a + "q_proj");
-        y.k = load_qw(g, ck, a + "k_proj");
-        y.v = load_qw(g, ck, a + "v_proj");
-        y.fa = load_qw(g, ck, a + "forget_gate.f_a_proj");
-        y.fb = load_qw(g, ck, a + "forget_gate.f_b_proj");
-        y.ga = load_qw(g, ck, a + "g_a_proj");
-        y.gb = load_qw(g, ck, a + "g_b_proj");
-        y.b = load_qw(g, ck, a + "b_proj");
-        y.o = load_qw(g, ck, a + "o_proj");
-        y.conv_w = load_b16(g, ck, a + "conv1d.weight");  // [3C][4][1] or [3C][1][4]: 4 taps per channel either way
-        y.A_log = load_f32(g, ck, a + "forget_gate.A_log");
-        y.dt_bias = load_f32(g, ck, a + "forget_gate.dt_bias");
-        y.onorm = load_b16(g, ck, a + "o_norm.weight");
-      } else {
-        y.q_a = load_qw(g, ck, a + "q_a_proj");
-        y.q_b = load_qw(g, ck, a + "q_b_proj");
-        y.kv_a = load_qw(g, ck, a + "kv_a_proj_with_mqa");
-        y.eq = load_qw(g, ck, a + "embed_q");
-        y.uo = load_qw(g, ck, a + "unembed_out");
-        y.o_mla = load_qw(g, ck, a + "o_proj");
-        y.q_a_norm = load_b16(g, ck, a + "q_a_layernorm.weight");
-        y.kv_a_norm = load_b16(g, ck, a + "kv_a_layernorm.weight");
-      }
-      const std::string m = p + "mlp.";
-      if (y.moe) {
-        y.gate = load_qw(g, ck, m + "shared_experts.gate_proj");
-        y.up = load_qw(g, ck, m + "shared_experts.up_proj");
-        y.down = load_qw(g, ck, m + "shared_experts.down_proj");
-        y.sw_gate = load_qw(g, ck, m + "switch_mlp.gate_proj");
-        y.sw_up = load_qw(g, ck, m + "switch_mlp.up_proj");
-        y.sw_down = load_qw(g, ck, m + "switch_mlp.down_proj");
-        y.router = load_f32(g, ck, m + "gate.weight");
-        y.ebias = load_f32(g, ck, m + "gate.e_score_correction_bias");
-      } else {
-        y.gate = load_qw(g, ck, m + "gate_proj");
-        y.up = load_qw(g, ck, m + "up_proj");
-        y.down = load_qw(g, ck, m + "down_proj");
-      }
+    ckp = &ck;
+    P_ = P;
+    sparse.resize(L);
+    for (int i = 0; i < L; i++) sparse[i] = i >= first_dense && c["mlp_layer_types"][i].s == "sparse";
+    // Weights stream layer by layer (load_layer; forward_all): a whole-model load costs ~2x the weights in RAM
+    // through the page cache (20 Nov, the 512's hangs), which no 256 GB Mac can hold for this model. No page cache
+    // for our reads either.
+    std::set<int> fds;
+    for (auto& [name, ti] : ck.t) fds.insert(ti.fd);
+    for (int fd : fds) fcntl(fd, F_NOCACHE, 1);
+  }
+
+  const Checkpoint* ckp = nullptr;
+  std::string P_;
+  std::vector<bool> sparse;
+  Layer load_layer(int i) {
+    const Checkpoint& ck = *ckp;
+    const std::string& P = P_;
+    Layer y;
+    const std::string p = P + "model.layers." + std::to_string(i) + ".";
+    y.linear = linear[i];
+    y.moe = sparse[i];
+    y.in_norm = load_b16(g, ck, p + "input_layernorm.weight");
+    y.post_norm = load_b16(g, ck, p + "post_attention_layernorm.weight");
+    y.ahc_fn = load_f32(g, ck, p + "attn_hc.fn");
+    y.ahc_base = load_f32(g, ck, p + "attn_hc.base");
+    y.ahc_scale = load_f32(g, ck, p + "attn_hc.scale");
+    y.fhc_fn = load_f32(g, ck, p + "ffn_hc.fn");
+    y.fhc_base = load_f32(g, ck, p + "ffn_hc.base");
+    y.fhc_scale = load_f32(g, ck, p + "ffn_hc.scale");
+    const std::string a = p + "self_attn.";
+    if (y.linear) {
+      y.q = load_qw(g, ck, a + "q_proj");
+      y.k = load_qw(g, ck, a + "k_proj");
+      y.v = load_qw(g, ck, a + "v_proj");
+      y.fa = load_qw(g, ck, a + "forget_gate.f_a_proj");
+      y.fb = load_qw(g, ck, a + "forget_gate.f_b_proj");
+      y.ga = load_qw(g, ck, a + "g_a_proj");
+      y.gb = load_qw(g, ck, a + "g_b_proj");
+      y.b = load_qw(g, ck, a + "b_proj");
+      y.o = load_qw(g, ck, a + "o_proj");
+      y.conv_w = load_b16(g, ck, a + "conv1d.weight");  // [3C][4][1] or [3C][1][4]: 4 taps per channel either way
+      y.A_log = load_f32(g, ck, a + "forget_gate.A_log");
+      y.dt_bias = load_f32(g, ck, a + "forget_gate.dt_bias");
+      y.onorm = load_b16(g, ck, a + "o_norm.weight");
+    } else {
+      y.q_a = load_qw(g, ck, a + "q_a_proj");
+      y.q_b = load_qw(g, ck, a + "q_b_proj");
+      y.kv_a = load_qw(g, ck, a + "kv_a_proj_with_mqa");
+      y.eq = load_qw(g, ck, a + "embed_q");
+      y.uo = load_qw(g, ck, a + "unembed_out");
+      y.o_mla = load_qw(g, ck, a + "o_proj");
+      y.q_a_norm = load_b16(g, ck, a + "q_a_layernorm.weight");
+      y.kv_a_norm = load_b16(g, ck, a + "kv_a_layernorm.weight");
     }
+    const std::string m = p + "mlp.";
+    if (y.moe) {
+      y.gate = load_qw(g, ck, m + "shared_experts.gate_proj");
+      y.up = load_qw(g, ck, m + "shared_experts.up_proj");
+      y.down = load_qw(g, ck, m + "shared_experts.down_proj");
+      y.sw_gate = load_qw(g, ck, m + "switch_mlp.gate_proj");
+      y.sw_up = load_qw(g, ck, m + "switch_mlp.up_proj");
+      y.sw_down = load_qw(g, ck, m + "switch_mlp.down_proj");
+      y.router = load_f32(g, ck, m + "gate.weight");
+      y.ebias = load_f32(g, ck, m + "gate.e_score_correction_bias");
+    } else {
+      y.gate = load_qw(g, ck, m + "gate_proj");
+      y.up = load_qw(g, ck, m + "up_proj");
+      y.down = load_qw(g, ck, m + "down_proj");
+    }
+    return y;
   }
 
   // MLX's NAX quantized matmul (unflipped weights): C[M][N] = A[M][K] W^T; lda = A's row length (0 = K).
@@ -232,13 +249,16 @@ struct Glm5Flash {
   }
 
   // Logits of the last token of `toks` (V floats). G5_LAYERS=n stops after n layers (debug).
-  std::vector<float> forward(const std::vector<int>& toks) {
-    const int T = (int)toks.size();
+  // Last-token logits (V floats) of every sequence (all of length T). Layer-major: each layer is loaded once, run
+  // over every sequence, then freed. G5_LAYERS=n stops after n layers (debug; the head still runs).
+  std::vector<std::vector<float>> forward_all(const std::vector<std::vector<int>>& seqs) {
+    const int NS = (int)seqs.size();
+    const int T = (int)seqs[0].size();
     if (T > 4096) { fprintf(stderr, "glm5f first light: T <= 4096\n"); exit(1); }
     const int C = Hl * Dl, nl = getenv("G5_LAYERS") ? atoi(getenv("G5_LAYERS")) : L;
-    BufRef tk = buf(T * 4);
-    memcpy(tk.ptr<int>(), toks.data(), T * 4);
-    BufRef e0 = buf((size_t)T * D * 2), X = buf((size_t)T * 4 * D * 2), xc = buf((size_t)T * D * 2),
+    std::vector<BufRef> Xs(NS);
+    BufRef X;
+    BufRef e0 = buf((size_t)T * D * 2), xc = buf((size_t)T * D * 2),
            xn = buf((size_t)T * D * 2), r = buf((size_t)T * D * 2), post = buf((size_t)T * 16), comb = buf((size_t)T * 64);
     // KDA scratch
     BufRef qkv = buf((size_t)3 * T * C * 2), conv = buf((size_t)3 * T * C * 2), fa = buf((size_t)T * Dl * 2),
@@ -279,6 +299,10 @@ struct Glm5Flash {
       e.threads(S3(y.gate.q.N, M), S3(256));
       mm(e, act, y.down.q, out, M);
     };
+    for (int sb = 0; sb < NS; sb++) {
+    BufRef tk = buf(T * 4);
+    memcpy(tk.ptr<int>(), seqs[sb].data(), T * 4);
+    X = Xs[sb] = buf((size_t)T * 4 * D * 2);
     run([&](Enc& e) {
       EmbedArgs ea{D};
       char nm[16];
@@ -289,8 +313,11 @@ struct Glm5Flash {
       e.k("g5_tile4").buf(0, e0).buf(1, X).args(2, a);
       e.threads(S3(D, T), S3(256));
     });
+    }
     for (int li = 0; li < nl; li++) {
-      const Layer& y = Ly[li];
+      Layer y = load_layer(li);
+      for (int sb = 0; sb < NS; sb++) {
+      X = Xs[sb];
       run([&](Enc& e) {
         hc_pre(e, y.ahc_fn, y.ahc_base, y.ahc_scale);
         rmsnorm(e, xc, y.in_norm, xn, T, D, D);
@@ -380,8 +407,12 @@ struct Glm5Flash {
         e.threads(S3(D, T), S3(256));
         hc_expand(e);
       });
+      }
     }
-    // Head: mean of the streams, final norm, lm_head on the last row.
+    // Head per sequence: mean of the streams, final norm, lm_head on the last row.
+    std::vector<std::vector<float>> outs;
+    for (int sb = 0; sb < NS; sb++) {
+    X = Xs[sb];
     BufRef hm = buf((size_t)T * D * 2), hn = buf((size_t)D * 2), lg = buf((size_t)V * 2);
     run([&](Enc& e) {
       G5Args a{T, D, 0, 0, 0, 0};
@@ -395,6 +426,8 @@ struct Glm5Flash {
       uint32_t u = (uint32_t)lg.ptr<uint16_t>()[i] << 16;
       memcpy(&out[i], &u, 4);
     }
-    return out;
+    outs.push_back(std::move(out));
+    }
+    return outs;
   }
 };

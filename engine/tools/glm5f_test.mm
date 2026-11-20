@@ -21,12 +21,14 @@ int main(int argc, char** argv) {
     std::vector<std::vector<int>> toks(B, std::vector<int>(T));
     for (auto& r : toks) for (auto& v : r) f >> v;
     std::vector<float> all;
+    double t1 = now();
+    auto lgs = m.forward_all(toks);  // layer-major: one layer resident at a time
+    printf("%d x %d tokens in %.1f s (%.1f GiB allocated at the end)\n", B, T, now() - t1, g.dev.currentAllocatedSize / 1073741824.0);
     for (int b = 0; b < B; b++) {
-      double t1 = now();
-      auto lg = m.forward(toks[b]);
+      auto& lg = lgs[b];
       int best = 0;
       for (int i = 1; i < (int)lg.size(); i++) if (lg[i] > lg[best]) best = i;
-      printf("seq %d: %d tokens in %.2f s, top-1 %d (%.3f)\n", b, T, now() - t1, best, lg[best]);
+      printf("seq %d: top-1 %d (%.3f)\n", b, best, lg[best]);
       all.insert(all.end(), lg.begin(), lg.end());
     }
     std::ofstream o(argv[4], std::ios::binary);
