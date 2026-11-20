@@ -2383,8 +2383,9 @@ struct Qwen35 {
   // and a drafter, replies were cut to 2-3 tokens (M4 Pro, 13 of 16 agent turns at 8 agents; M6 ANE_UNITS=24, up to
   // 42 of 48). Cause (2026-11-15, reproduced on the M3 Max as repeated tokens): a split step runs while it is encoded
   // (ane_rows below) and the scheduler wrote a lone decoder's host-built token tree after encode_step, so the tree
-  // rows were verified as the previous step's tokens. The scheduler now installs the trees first. The M4 / M4 Pro
-  // default stays off until an agent fleet has passed there with the fix.
+  // rows were verified as the previous step's tokens. The scheduler now installs the trees first. 0.4.4 (3f273b7)
+  // turned the M4 / M4 Pro default back on (26 units, below). Note: the split runs the FFN in fp16 on the Neural
+  // Engine, an approximation whose quality cost is not yet measured (refactor/PLAN.md: part of the `fast` preset).
   int ane_units_default() const {
     if (const char* v = getenv("ANE_UNITS")) return atoi(v);
     const std::string name = g.dev.name.UTF8String;
