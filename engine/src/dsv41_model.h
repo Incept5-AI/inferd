@@ -61,9 +61,13 @@ inline void ds_gemm_bf16(Gpu& g, Enc& e, const BufRef& A, int lda, const BufRef&
   e.k(pso).buf(0, A).buf(1, W).buf(3, C).args(4, gp);
   e.groups(MTLSizeMake(gp.tiles_n, gp.tiles_m, 1), MTLSizeMake(big ? 512 : 256, 1, 1));
 }
+// Row thresholds for the GEMV -> GEMM switch (DS_QMV_ROWS: MX qmv up to this many rows, MLX's default 8;
+// DS_GEMM16_ROWS: bf16 GEMM from this many rows, 16). A GEMV re-reads the weights for every row.
+inline const int ds_qmv_rows = getenv("DS_QMV_ROWS") ? atoi(getenv("DS_QMV_ROWS")) : 8;
+inline const int ds_gemm16_rows = getenv("DS_GEMM16_ROWS") ? atoi(getenv("DS_GEMM16_ROWS")) : 16;
 inline void ds_run_lin(Gpu& g, Enc& e, const BufRef& x, const DsLin& l, const BufRef& y, int T) {
-  if (l.is_mx) { mx_gemm(g, e, x, l.mx, y, T); return; }
-  if (T >= 16 && l.K % 64 == 0 && !getenv("DS_NO_BF16_GEMM")) { ds_gemm_bf16(g, e, x, l.K, l.bf, y, l.N, T, l.N, l.K); return; }
+  if (l.is_mx) { mx_gemm(g, e, x, l.mx, y, T, ds_qmv_rows); return; }
+  if (T >= ds_gemm16_rows && l.K % 64 == 0 && !getenv("DS_NO_BF16_GEMM")) { ds_gemm_bf16(g, e, x, l.K, l.bf, y, l.N, T, l.N, l.K); return; }
   if (l.K % 4 == 0) {  // decode: one simdgroup per output
     struct { int N, K, lda, ldy; } ga{l.N, l.K, l.K, l.N};
     e.k("ds_gemv_bf16").buf(0, x).buf(1, l.bf).buf(2, y).args(3, ga);
