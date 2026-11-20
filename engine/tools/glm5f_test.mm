@@ -107,7 +107,16 @@ int main(int argc, char** argv) {
       for (auto& set : sets) {
         G5Engine::skip() = set == "-" ? "" : "," + set + ",";
         for (auto& [B, T] : runs) {
+          if (Enc::prof) Enc::prof->clear();
           const double dt = one(B, T);
+          if (Enc::prof) {  // PROF_KERNELS=1: GPU ms per kernel (each dispatch alone), largest first
+            std::vector<std::pair<double, std::string>> v;
+            double tot = 0;
+            for (auto& [k, ms] : *Enc::prof) { v.push_back({ms, k}); tot += ms; }
+            std::sort(v.rbegin(), v.rend());
+            fprintf(stderr, "kernels B=%d T=%d: total GPU %.0f ms\n", B, T, tot);
+            for (auto& [ms, k] : v) fprintf(stderr, "  %9.1f ms %5.1f%%  %s\n", ms, 100 * ms / tot, k.c_str());
+          }
           printf("{\"engine\": \"inferd glm5f\", \"B\": %d, \"T\": %d, \"chunk\": %d, \"skip\": \"%s\", \"s\": %.2f, \"tok_s\": %.1f}\n", B, T, chunk, set.c_str(), dt, B * T / dt);
           fflush(stdout);
           m.prof_dump("prefill");
