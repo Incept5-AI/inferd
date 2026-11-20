@@ -448,7 +448,7 @@ int main(int argc, char** argv) {
     const size_t max_out = (size_t)env_knob("INFERD_OUT_MIB", 64, 1, 1 << 16) << 20;
     const double out_stall = env_knob_f("INFERD_OUT_STALL_S", 30, 0.1, 86400);
     sch.prefill_step = prefill_step;
-    if (getenv("SPILL_DIR") && *getenv("SPILL_DIR") && (m.cfg.qwen4 || m.cfg.gemma)) {
+    if (getenv("SPILL_DIR") && *getenv("SPILL_DIR") && (m.cfg.qwen4 || m.cfg.gemma || m.cfg.glm)) {  // GLM-5.3: kc = 576-wide latent, vc = indexer keys (full layers only): spill.h assumes uniform heads
       // Codex review R09: the tier serialises neither Flash-Next's PLE conv state nor Gemma-4's per-layer KV shapes
       fprintf(stderr, "inferd: SPILL_DIR ignored: the SSD tier does not support this model yet\n");
     } else if (getenv("SPILL_DIR") && *getenv("SPILL_DIR")) {
