@@ -150,9 +150,14 @@ class LatentMqa {
     e.k("hy_q_absorb2").buf(0, qb).buf(1, w.kv_b.q.wq).buf(2, w.kv_b.q.s).buf(3, w.kv_b.q.b).buf(4, Q).buf(5, st.rpos)
         .buf(6, inv).args(7, a);
     e.groups(S3(H, R), S3(64));
-    e.k("hy_lmqa").buf(0, Q).buf(1, cache).buf(2, O).buf(3, w.sinks).buf(4, st.rseq).buf(5, st.rpos).buf(6, st.btab)
+    // Prefill-sized steps: one threadgroup per row for all heads (keys read once per row); decode: one per (head, row).
+    static const int mq_min = getenv("HY_MQ_MIN") ? atoi(getenv("HY_MQ_MIN")) : 16;
+    const bool mq = R >= mq_min && H % 32 == 0 && H <= 64 && sp.width() == 576 && ks.mode != 0;
+    e.k(mq ? (H == 32 ? "hy_lmqa_mq1" : "hy_lmqa_mq2") : "hy_lmqa").buf(0, Q).buf(1, cache).buf(2, O).buf(3, w.sinks)
+        .buf(4, st.rseq).buf(5, st.rpos).buf(6, st.btab)
         .buf(7, ks.mode == 2 ? ks.sel : st.rpos).buf(8, ks.mode == 2 ? ks.selc : st.rpos).args(9, a).args(10, sa);
-    e.groups(S3(H, R), S3(256));
+    if (mq) e.groups(S3(R), S3(1024));
+    else e.groups(S3(H, R), S3(256));
     e.k("hy_v_gate2").buf(0, O).buf(1, w.kv_b.q.wq).buf(2, w.kv_b.q.s).buf(3, w.kv_b.q.b).buf(4, gt).buf(5, vo).args(6, a);
     e.groups(S3(H, R), S3(256));
     mm(g, e, vo, w.o.q, ob, R);

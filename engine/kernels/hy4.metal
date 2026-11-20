@@ -904,3 +904,60 @@ kernel void hy_xm_comb(device const bfloat* y [[buffer(0)]], device const float*
   for (int k = 0; k < a.K; k++) v += float(y[((size_t)t * a.K + k) * a.n + d]) * w[(size_t)t * a.K + k];
   out[(size_t)t * a.n + d] = bfloat(v);
 }
+
+// MQA-shaped latent attention for prefill steps (same key sets and fp32 math as hy_lmqa, online softmax): one
+// threadgroup (1024 = 32 simdgroups) per row; simdgroup sg handles heads sg, sg + 32, ... (HPS = H / 32 heads each).
+// The softmax state is seeded with the sink (m = sink, l = 1), which equals appending the sink logit and dropping it.
+// Each key row (576 bf16) is read once per head-simdgroup straight into registers, serving both the score (all 576)
+// and the value (the first 512). Lane l holds elements l + 32 i.
+template <int HPS>
+kernel void hy_lmqa_mq(device const float* Q [[buffer(0)]], device const bfloat* cache [[buffer(1)]],
+                       device float* O [[buffer(2)]], device const float* sinks [[buffer(3)]],
+                       device const int* rseq [[buffer(4)]], device const int* rpos [[buffer(5)]],
+                       device const int* btab [[buffer(6)]], device const int* sel [[buffer(7)]],
+                       device const int* selc [[buffer(8)]], constant HyMla& a [[buffer(9)]], constant HyStep& st [[buffer(10)]],
+                       uint r [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
+                       uint sg [[simdgroup_index_in_threadgroup]]) {
+  const int W = 576, s = rseq[r], pos = rpos[r];
+  int lo = 0, n = pos + 1, cnt = -1;
+  if (a.mode == 1) { lo = max(0, pos - a.window + 1); n = pos - lo + 1; }
+  if (a.mode == 2) {
+    cnt = selc[r];
+    if (cnt >= 0) n = 4 * (cnt - 1) + (pos - 4 * (pos >> 2) + 1);
+  }
+  device const int* sl = sel + (size_t)r * a.sel_stride;
+  float q[HPS][18], o[HPS][16], m[HPS], l[HPS];
+  for (int k = 0; k < HPS; k++) {
+    const int h = sg + 32 * k;
+    device const float* qh = Q + ((size_t)r * a.H + h) * W;
+    for (int i = 0; i < 18; i++) q[k][i] = qh[lane + 32 * i];
+    for (int i = 0; i < 16; i++) o[k][i] = 0;
+    m[k] = sinks[h];
+    l[k] = 1.f;
+  }
+  for (int j = 0; j < n; j++) {
+    const int p = cnt >= 0 ? 4 * sl[j >> 2] + (j & 3) : lo + j;
+    device const bfloat* kr = cache + (size_t)crow(btab, st.bstride, s, p) * W;
+    float kv[18];
+    for (int i = 0; i < 18; i++) kv[i] = float(kr[lane + 32 * i]);
+    for (int k = 0; k < HPS; k++) {
+      float d = 0;
+      for (int i = 0; i < 18; i++) d += q[k][i] * kv[i];
+      d = simd_sum(d) * a.scale;
+      const float mn = max(m[k], d), c = precise::exp(m[k] - mn), e = precise::exp(d - mn);
+      l[k] = l[k] * c + e;
+      for (int i = 0; i < 16; i++) o[k][i] = o[k][i] * c + e * kv[i];
+      m[k] = mn;
+    }
+  }
+  for (int k = 0; k < HPS; k++) {
+    const int h = sg + 32 * k;
+    device float* oh = O + ((size_t)r * a.H + h) * a.dl;
+    const float il = 1.f / l[k];
+    for (int i = 0; i < 16; i++) oh[lane + 32 * i] = o[k][i] * il;
+  }
+}
+#define HY_MQ(n) \
+  template [[host_name("hy_lmqa_mq" #n)]] kernel void hy_lmqa_mq<n>(device const float*, device const bfloat*, device float*, device const float*, device const int*, device const int*, device const int*, device const int*, device const int*, constant HyMla&, constant HyStep&, uint, uint, uint);
+HY_MQ(1)
+HY_MQ(2)

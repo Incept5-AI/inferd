@@ -408,6 +408,7 @@ struct Hy4 {
     const bool dump_last = getenv("HY4_DUMP_LAST") && atoi(getenv("HY4_DUMP_LAST"));
     for (int li = 0; li < nl; li++) {
       const double t0 = ops::OpCtx::wall();
+      c.sync();  // the previous layer's last command buffer still reads the arena (and writes the dumped streams)
       arena.off = 0;
       c.arena = &arena;
       Layer y = load_layer(li);
@@ -438,6 +439,7 @@ struct Hy4 {
         }
       fprintf(stderr, "layer %2d (%s%s%s) load %.1f s, run %.1f s\n", li, sparse[li] ? "sparse" : "swa", moe[li] ? ", moe" : "",
               engram_of[li] ? ", engram" : "", t1 - t0, ops::OpCtx::wall() - t1);
+      c.sync();
       if (dump)
         for (int s = 0; s < NS; s++) {
           char fn[512];
