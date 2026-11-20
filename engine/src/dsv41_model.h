@@ -21,6 +21,8 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <unistd.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include "gpu.h"
 #include "mxq.h"
 #include "dsv41.h"
@@ -172,6 +174,7 @@ struct Dsv41 {
     MxExperts w1, w2, w3;
     const TensorInfo *egw = nullptr, *egs = nullptr, *egb = nullptr;
     int egfd[3] = {-1, -1, -1};
+    const char* egmap[3] = {nullptr, nullptr, nullptr};  // the three table tensors, mapped read-only (DS_ENGRAM_PREAD=1: pread)
     BufRef egr[3];  // this step's rows: packed 4-bit, scales, biases  // cached descriptors of the table files (the checkpoint's are F_NOCACHE)
     std::vector<int64_t> eg_mult, eg_primes, eg_offs;
   };
@@ -275,6 +278,13 @@ struct Dsv41 {
         for (int k = 0; k < 3; k++) {  // own descriptors with the file cache on: random 128-byte rows, hot n-grams repeat
           char path[PATH_MAX];
           if (fcntl(tis[k]->fd, F_GETPATH, path) == -1 || (y.egfd[k] = open(path, O_RDONLY)) < 0) { perror("engram table"); exit(1); }
+          // mmap: a row copy is a memcpy from the file cache instead of a pread syscall (3 x 24 per token per layer:
+          // ~300k syscalls per 2048-row step cost ~0.4 s, a third of served prefill, 20 Nov)
+          struct stat st_;
+          if (!getenv("DS_ENGRAM_PREAD") && fstat(y.egfd[k], &st_) == 0) {
+            void* m_ = mmap(nullptr, (size_t)st_.st_size, PROT_READ, MAP_SHARED, y.egfd[k], 0);
+            if (m_ != MAP_FAILED) { madvise(m_, (size_t)st_.st_size, MADV_RANDOM); y.egmap[k] = (const char*)m_; }
+          }
         }
         auto& J = tj["layers"].a[ei++];
         for (auto& v : J["multipliers"].a) y.eg_mult.push_back(v.i64());
@@ -510,7 +520,9 @@ struct Dsv41 {
       }
       s.hist.insert(s.hist.end(), items[i].toks.begin(), items[i].toks.end());
     }
+    const double te0 = CFAbsoluteTimeGetCurrent();
     for (Layer& y : L) if (y.engram) engram_rows(y, items, ro, R);  // host reads first: rows depend only on tokens
+    const double t_engram = CFAbsoluteTimeGetCurrent() - te0;
     // One command buffer for the whole step; it is flushed (committed, waited, restarted) only where the host needs
     // GPU results (index-source layers: the top-k) or before the scratch arena grows, and at the end.
     id<MTLCommandBuffer> cb = [g.queue commandBuffer];
@@ -842,8 +854,8 @@ struct Dsv41 {
     }
     e.end();
     commit(cb);  // empty: the last flush ran the step
-    if (prof) fprintf(stderr, "step %d rows x %d seqs: %.1f ms (%d flushes; encode %.1f ms, top-k %.1f ms, head+tail %.1f ms)\n", R, n,
-                      (now() - tstep) * 1e3, nflush, (tA + tC) * 1e3, tS * 1e3, (now() - th) * 1e3);
+    if (prof) fprintf(stderr, "step %d rows x %d seqs: %.1f ms (%d flushes; encode %.1f ms, top-k %.1f ms, head+tail %.1f ms; engram reads %.1f ms before)\n", R, n,
+                      (now() - tstep) * 1e3, nflush, (tA + tC) * 1e3, tS * 1e3, (now() - th) * 1e3, t_engram * 1e3);
     for (int i = 0; i < n; i++) items[i].s->pos += ro[i + 1] - ro[i];
   }
 
@@ -855,8 +867,9 @@ struct Dsv41 {
   // DS_ATTN_PLO=1 feeds P V a second (low) fp16 piece of P
   int attn_nax_rows = getenv("DS_ATTN_NAX") ? atoi(getenv("DS_ATTN_NAX")) : 16;
   bool attn_nax_plo = getenv("DS_ATTN_PLO") && atoi(getenv("DS_ATTN_PLO"));
-  // DS_A8: routed experts through the INT8-activation gather from this many sorted rows (top-k x rows; 0 = never)
-  int a8_rows = getenv("DS_A8") ? atoi(getenv("DS_A8")) : 256;  // DS_ATTN2=1: the first (barrier per key) attention kernel
+  // DS_A8 (opt-in, approximate: activations rounded to int8 per row / per 64-group): routed experts through the
+  // INT8-activation gather from this many sorted rows (top-k x rows). Default 0: the exact bf16-activation path.
+  int a8_rows = getenv("DS_A8") ? atoi(getenv("DS_A8")) : 0;  // DS_ATTN2=1: the first (barrier per key) attention kernel
   int gemm_rows = getenv("DS_INDEX_GEMM_ROWS") ? atoi(getenv("DS_INDEX_GEMM_ROWS")) : 16;
   // Index scores of T query rows against Gs keys: one MLX bf16 GEMM per index head into a [T, Gs] bf16 tile, then a
   // ReLU-weighted accumulate into the f32 scores (the last head applies the visibility mask).
@@ -907,6 +920,16 @@ struct Dsv41 {
     char *pw = y.egr[0].ptr<char>(), *ps = y.egr[1].ptr<char>(), *pb = y.egr[2].ptr<char>();
     const int fw = y.egfd[0], fs = y.egfd[1], fb = y.egfd[2];
     const size_t ow = y.egw->off, os_ = y.egs->off, ob = y.egb->off;
+    if (y.egmap[0] && y.egmap[1] && y.egmap[2]) {
+      const char *mw = y.egmap[0] + ow, *ms = y.egmap[1] + os_, *mb = y.egmap[2] + ob;
+      dispatch_apply((nid + 255) / 256, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t blk) {
+        for (size_t k = blk * 256; k < std::min(nid, blk * 256 + 256); k++) {
+          const size_t r = (size_t)idp[k];
+          memcpy(pw + k * wb, mw + r * wb, wb); memcpy(ps + k * sb, ms + r * sb, sb); memcpy(pb + k * sb, mb + r * sb, sb);
+        }
+      });
+      return;
+    }
     __block bool bad = false;
     dispatch_apply((nid + 255) / 256, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t blk) {  // rows in parallel
       for (size_t k = blk * 256; k < std::min(nid, blk * 256 + 256); k++) {
