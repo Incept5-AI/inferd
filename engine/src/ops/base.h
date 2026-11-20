@@ -64,6 +64,8 @@ struct OpCtx {
   static double wall() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
   // async: commit without waiting (one queue runs in order); sync() waits for the last committed buffer.
   id<MTLCommandBuffer> last = nil;
+  bool gpu_time = getenv("HY_GPU_TIME") && atoi(getenv("HY_GPU_TIME"));
+  double gpu_s = 0;  // summed GPU start -> end of committed command buffers (HY_GPU_TIME=1)
   void sync() {
     if (!last) return;
     [last waitUntilCompleted];
@@ -79,6 +81,10 @@ struct OpCtx {
       Enc e(g, cb);
       f(e);
       e.end();
+      if (gpu_time) {
+        double* acc = &gpu_s;
+        [cb addCompletedHandler:^(id<MTLCommandBuffer> b) { *acc += b.GPUEndTime - b.GPUStartTime; }];
+      }
       [cb commit];
       last = cb;
       if (!async) sync();

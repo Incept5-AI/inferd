@@ -252,6 +252,9 @@ int main(int argc, char** argv) {
     fprintf(stderr, "prefill: %ld tokens in %.2f s = %.1f tok/s (Engram host lookups %.2f s)\n", npf, tpf, npf / tpf, m.engram_s);
     m.engram_s = 0;
     m.c.prof_dump("prefill");
+    m.c.sync();
+    m.c.gpu_s = 0;
+    const uint64_t d0 = Enc::dispatches;
     const double t0 = ops::OpCtx::wall();
     for (int it = 1; it < ntok; it++) {
       std::vector<ops::SeqWork> w;
@@ -265,7 +268,8 @@ int main(int argc, char** argv) {
     const double dt = ops::OpCtx::wall() - t0;
     fprintf(stderr, "decode: B=%d, %d steps in %.2f s = %.1f ms/step, %.1f tok/s per sequence, %.1f tok/s total\n", B,
             ntok - 1, dt, dt * 1e3 / (ntok - 1), (ntok - 1) / dt, B * (ntok - 1) / dt);
-    fprintf(stderr, "decode Engram host lookups: %.2f s\n", m.engram_s);
+    fprintf(stderr, "decode Engram host lookups: %.2f s; GPU busy %.1f ms/step (HY_GPU_TIME=1); %.0f dispatches/step\n",
+            m.engram_s, m.c.gpu_s * 1e3 / (ntok - 1), (double)(Enc::dispatches - d0) / (ntok - 1));
     m.c.prof_dump("decode");
     if (Enc::prof) {  // PROF_KERNELS=1: GPU ms per kernel over prefill + decode (each dispatch alone)
       std::vector<std::pair<double, std::string>> v;
