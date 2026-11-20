@@ -2105,7 +2105,14 @@ struct Qwen35 {
       e.k("moe_route_bf").buf(0, rlog).buf(1, ridx).buf(2, rw).buf(3, rsg).args(4, ra);
       e.groups(S3(T), S3(32));
     } else if (cfg.glm) {  // GLM: sigmoid + correction bias for the pick, normalised sigmoid weights x scale, sgate 1
-      moe_mv(e, xn, ly.router, rlog, T, 1, false, true);
+      static const int tc_rows = env_int("GLM_TC_ROWS", 64);
+      if (g.nax && tc_rows > 0 && T >= tc_rows && cfg.hidden == 6144 && ly.router.N == 256) {  // prefill: tensor-op GEMM, fp32 out
+        struct { int T, H; } ra2{T, cfg.hidden};
+        e.k("glm_router_tc").buf(0, xn).buf(1, ly.router.wq).buf(2, rlog).args(3, ra2);
+        e.groups(S3((T + 15) / 16, 1), S3(256));
+      } else {
+        moe_mv(e, xn, ly.router, rlog, T, 1, false, true);
+      }
       static const int rbf = getenv("GLM_ROUTER_BF16") ? atoi(getenv("GLM_ROUTER_BF16")) : 0;
       struct { int E, k, stride; float scale; int bf16_logits; } gr{cfg.experts, k, ly.router.N, cfg.glm_route_scale, rbf};
       e.k("moe_route_glm").buf(0, rlog).buf(1, ridx).buf(2, rw).buf(3, rsg).buf(4, ly.ebias).args(5, gr);

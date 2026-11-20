@@ -323,9 +323,9 @@ kernel void glm_idx_score_tc(device const bfloat* qb [[buffer(0)]], device const
 //   absorb:  qa[r][h][c]       = sum_d q_nope[r][h][d] * We[h][c][d]   (d < 192, c < 512: 2 passes per simdgroup)
 //   unembed: out[r][h*256 + j] = sum_c ol[r][h][c]     * Wu[h][j][c]   (c < 512, j < 256: 1 pass per simdgroup)
 // grid threadgroups (ceil(T / 16), 64), 256 threads.
-template <int KD, int NOUT>
+template <int KD, int NOUT, typename OT = bfloat>
 METAL_FUNC void glm_rowgemm(const device bfloat* a, long lda, int nrows, const device bfloat* w,
-                            device bfloat* out, long ldo, ushort lane, ushort g) {
+                            device OT* out, long ldo, ushort lane, ushort g) {
   using F = SmlaFrag;
   using ScoreTile = SmlaTile<F, 32>;
   const short2 cc = smla_coord<F>(lane);
@@ -343,7 +343,7 @@ METAL_FUNC void glm_rowgemm(const device bfloat* a, long lda, int nrows, const d
     SMLA_UNROLL for (short r = 0; r < 2; r++) {
       const int ri = fm + 8 * r;
       if (ri >= nrows) continue;
-      SMLA_UNROLL for (short c = 0; c < ScoreTile::kCols; c++) out[(long)ri * ldo + c0 + ScoreTile::col(c, fn)] = bfloat(s.at(r, c));
+      SMLA_UNROLL for (short c = 0; c < ScoreTile::kCols; c++) out[(long)ri * ldo + c0 + ScoreTile::col(c, fn)] = OT(s.at(r, c));
     }
   }
 }
@@ -378,4 +378,15 @@ kernel void glm_dequant_mq(device const uint* W [[buffer(0)]], device const bflo
   const long r = (long)e * N + n;
   const uint q = (W[r * (K / 8) + k / 8] >> ((k % 8) * 4)) & 15u;
   out[r * K + k] = bfloat(float(q) * float(S[r * (K / 64) + k / 64]) + float(B[r * (K / 64) + k / 64]));
+}
+
+// GLM router for prefill steps: logits[r][e] = xn[r] . Wg[e] in fp32 (config moe_router_dtype float32, as HF), the bf16
+// router weight [256][6144] read once per 16 rows instead of once per row (moe_qmv16f). grid threadgroups (ceil(T/16), 1).
+struct RouterArgs { int T, H; };
+kernel void glm_router_tc(device const bfloat* xn [[buffer(0)]], device const bfloat* Wg [[buffer(1)]],
+                          device float* logits [[buffer(2)]], constant RouterArgs& p [[buffer(3)]],
+                          uint2 tgp [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]],
+                          ushort g [[simdgroup_index_in_threadgroup]]) {
+  const int r0 = tgp.x * 16, nr = min(16, p.T - r0);
+  glm_rowgemm<6144, 256, float>(xn + (long)r0 * 6144, 6144, nr, Wg, logits + (long)r0 * 256, 256, lane, g);
 }
