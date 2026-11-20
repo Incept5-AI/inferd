@@ -257,7 +257,8 @@ struct G5Engine {
               e.threads(S3(capP, R), S3(256));
             }
             if (on("idxtop")) {
-              e.k("g5s_idx_top").buf(0, isc).buf(1, isel).buf(2, rp).args(3, st);
+              static const bool top2 = !getenv("G5_TOP_BISECT");
+              e.k(top2 ? "g5s_idx_top2" : "g5s_idx_top").buf(0, isc).buf(1, isel).buf(2, rp).args(3, st);
               e.groups(S3(R), S3(256));
             }
           }

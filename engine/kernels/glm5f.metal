@@ -1007,3 +1007,68 @@ kernel void g5_comb_sorted(device const bfloat* y [[buffer(0)]], device const fl
   for (int k = 0; k < a.H; k++) v += w[(size_t)t * a.H + k] * float(y[(size_t)inv[(size_t)t * a.H + k] * a.D + d]);
   out[(size_t)t * a.D + d] = bfloat(float(bfloat(v)) + float(shared[(size_t)t * a.D + d]));
 }
+
+// g5s_idx_top with a radix select: the scores are bf16 values (g5s_idx_score / g5s_idx_mma store float(bfloat(.))),
+// so their order is that of a 16-bit key (sign-flipped bf16 bits). Two histogram passes (high byte, then the low
+// byte within the boundary bin) find the 512th largest key T; then every score above T, then ties == T in window
+// order (contiguous per-thread segments + a prefix over threads), the same selection as g5s_idx_top's 40-pass
+// bisection. One threadgroup (256) per row.
+static inline uint g5_key16(float v) {
+  const uint b = as_type<uint>(v == 0.f ? 0.f : v) >> 16;  // -0 == +0, as the float comparisons
+  return (b & 0x8000u) ? (~b & 0xffffu) : (b | 0x8000u);
+}
+kernel void g5s_idx_top2(device const float* sc [[buffer(0)]], device uchar* sel [[buffer(1)]],
+                         device const int* rp [[buffer(2)]], constant G5Step& a [[buffer(3)]],
+                         uint r [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup atomic_uint hist[256];
+  threadgroup uint pre[256];
+  threadgroup uint sh[2];
+  const int nc = min((rp[r] + 1) / 4, a.capP);
+  device const float* s = sc + (size_t)r * a.capP;
+  device uchar* o = sel + (size_t)r * a.capP;
+  for (int p = tid; p < a.capP; p += 256) o[p] = p < nc && nc <= 512 ? 1 : 0;
+  if (nc <= 512) return;
+  // pass 1: high byte
+  atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (int p = tid; p < nc; p += 256) atomic_fetch_add_explicit(&hist[g5_key16(s[p]) >> 8], 1u, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid == 0) {
+    uint above = 0, b = 255;
+    for (;; b--) { const uint c = atomic_load_explicit(&hist[b], memory_order_relaxed); if (above + c >= 512 || b == 0) break; above += c; }
+    sh[0] = b; sh[1] = above;  // bin holding the 512th key; keys in higher bins
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const uint b1 = sh[0], above1 = sh[1];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  // pass 2: low byte inside bin b1
+  atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (int p = tid; p < nc; p += 256) {
+    const uint k = g5_key16(s[p]);
+    if ((k >> 8) == b1) atomic_fetch_add_explicit(&hist[k & 255u], 1u, memory_order_relaxed);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid == 0) {
+    uint above = above1, b = 255;
+    for (;; b--) { const uint c = atomic_load_explicit(&hist[b], memory_order_relaxed); if (above + c >= 512 || b == 0) break; above += c; }
+    sh[0] = (b1 << 8) | b; sh[1] = above;  // T; keys > T
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const uint T = sh[0], need = 512 - sh[1];
+  // above T: all; ties == T: the first `need` in window order
+  const int seg = (nc + 255) / 256, p0 = tid * seg, p1 = min(nc, p0 + seg);
+  uint ties = 0;
+  for (int p = p0; p < p1; p++) {
+    const uint k = g5_key16(s[p]);
+    if (k > T) o[p] = 1;
+    else if (k == T) ties++;
+  }
+  pre[tid] = ties;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  uint before = 0;
+  for (uint i = 0; i < tid; i++) before += pre[i];
+  if (before < need)
+    for (int p = p0; p < p1 && before < need; p++)
+      if (g5_key16(s[p]) == T) { o[p] = 1; before++; }
+}

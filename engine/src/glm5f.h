@@ -278,7 +278,8 @@ struct Glm5Flash {
       return;
     }
     // QA8 (inferd's int8-activation prefill GEMM on the packed 4-bit weights, kernels/qa8.metal; 1.6x MLX's bf16 qmm
-    // on the Studio at 2,048 rows): steps of >= qa8_min rows when the scratch is reserved (G5Engine) and G5_QA8 != 0.
+    // on the Studio at 2,048 rows): an APPROXIMATION (activations rounded to int8 per 64-group), opt-in with G5_QA8=1;
+    // steps of >= qa8_min rows when the scratch is reserved (G5Engine).
     if (qa8_cap_rows && M >= qa8_min && M <= qa8_cap_rows && lda == 0 && W.bits == 4 && W.K % 256 == 0 &&
         W.N % 32 == 0 && W.K <= qa8_cap_k) {
       struct { int M, K, lda; } qa{M, W.K, W.K};
@@ -302,7 +303,8 @@ struct Glm5Flash {
   BufRef qa8u, qa8x;
   int qa8_cap_rows = 0, qa8_cap_k = 0, qa8_min = getenv("G5_QA8_MIN") ? atoi(getenv("G5_QA8_MIN")) : 256;
   void qa8_reserve(int rows, int kmax) {  // once, up front (no allocation inside a step)
-    if (getenv("G5_QA8") && !atoi(getenv("G5_QA8"))) return;
+    // Exact by default (user rule, 20 Nov): int8 activations are an approximation, opt-in with G5_QA8=1.
+    if (!getenv("G5_QA8") || !atoi(getenv("G5_QA8"))) return;
     if (rows < qa8_min) return;
     qa8u = buf((size_t)rows * kmax);
     qa8x = buf((size_t)rows * (kmax / 64) * 8);
