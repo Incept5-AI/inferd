@@ -1,0 +1,202 @@
+// Qwen MoE (Qwen3.5/3.6 MoE, Flash-Next): router, routed experts, shared expert.
+// Member definitions of Qwen35 (src/qwen35.h declares them; refactor P11c: moved out unchanged). Included by
+// qwen35.h after the struct, not on its own.
+#pragma once
+
+inline MoeW Qwen35::load_router16(const Checkpoint& ck, const std::string& p) {
+  std::vector<uint16_t> rows;
+  append_bf16_rows(ck, p + "gate", rows, cfg.hidden);
+  append_bf16_rows(ck, p + "shared_expert_gate", rows, cfg.hidden);
+  MoeW m;
+  m.E = 1, m.K = cfg.hidden, m.bits = 16, m.N = (int)(rows.size() / cfg.hidden);
+  m.wq = g.alloc(rows.size() * 2);
+  memcpy(m.wq.ptr<char>(), rows.data(), rows.size() * 2);
+  m.s = m.wq;
+  m.b = m.wq;
+  return m;
+}
+
+inline void Qwen35::moe_mv(Enc& e, const BufRef& in, const MoeW& W, const BufRef& out, int R, int div, bool use_idx, bool outf) {
+  struct { int N, K, div, use_idx; } a{W.N, W.K, div, use_idx};
+  char nm[16];
+  snprintf(nm, sizeof nm, "moe_qmv%d%s", W.bits, outf ? "f" : "");
+  e.k(nm).buf(0, in).buf(1, W.wq).buf(2, W.s).buf(3, W.b).buf(4, ridx).buf(5, out).args(6, a);
+  e.groups(S3((W.N + 7) / 8, R), S3(256));
+}
+
+inline bool Qwen35::moe2(const Layer& ly, int T) const {
+  return T <= std::min(moe_v2, 8) && moe_act2.buf && (cfg.qwen4 || cfg.glm ? ly.router.bits == 16 : ly.router.bits == 8) &&
+         cfg.topk <= 16 &&
+         cfg.experts <= 512 && ly.egu.bits == 4 && ly.edown.bits == 4 && (ly.gate_up.bits == 4 || ly.gate_up.bits == 8) &&
+         (ly.down.bits == 4 || ly.down.bits == 8) && cfg.inter == cfg.moe_inter && cfg.moe_inter % 64 == 0 &&
+         cfg.hidden % 64 == 0 && cfg.moe_inter % 128 == 0 && ly.router.N <= cfg.experts + 1;
+}
+
+inline void Qwen35::gqmm(Enc& e, const BufRef& A, const MoeW& W, const BufRef& C, int R) {
+  int bm = R / cfg.experts >= 16 ? 64 : 16;  // rows per expert on average
+  if (cfg.qwen4 && fn_gqmm_bm) bm = fn_gqmm_bm;  // FN_GQMM_BM (16 / 64): Flash-Next prefill experiments
+  char nm[40];
+  snprintf(nm, sizeof nm, "mlx_gqmm_b%d_bm%d%s", W.bits, bm, cfg.qwen4 && fn_gqmm_sfx ? fn_gqmm_sfx : "");
+  e.k(g.pso_fc(nm, {{40, false}, {200, false}, {201, W.N % 64 == 0}, {202, W.K % 64 == 0}}))
+      .buf(0, A).buf(1, W.wq).buf(2, W.s).buf(3, W.b).buf(4, moffs).buf(5, C).args(6, R).args(7, W.N).args(8, W.K)
+      .args(9, W.E);
+  const int tiles = (R + bm - 1) / bm + std::min(W.E, R);
+  int tgs = bm == 64 ? 128 : 64;
+  if (cfg.qwen4 && fn_gqmm_bm) {  // kernels/fnp_gather.metal shapes: WM x WN simdgroups
+    const std::string sx = fn_gqmm_sfx ? fn_gqmm_sfx : "";
+    tgs = bm == 128 || sx == "_n4" ? 256 : sx == "_w2" ? 128 : bm == 32 ? 64 : tgs;
+  }
+  e.groups(S3((W.N + 63) / 64, tiles), S3(tgs));
+}
+
+inline bool Qwen35::qa8g_route(const Layer& ly, int T) const {
+  return moe_qa8 && lin.qa8_on > 0 && g.nax && !cfg.qwen4 && T >= moe_qa8_min && ly.egu.bits == 4 && ly.edown.bits == 4 &&
+         cfg.hidden % 256 == 0 && cfg.moe_inter % 256 == 0 && cfg.experts <= 1024;
+}
+
+inline void Qwen35::qa8g(Enc& e, const BufRef& A, int rows, const MoeW& W, const BufRef& C, int R, bool ga) {
+  const BufRef qa = mxs, qx = mxs.at((size_t)rows * W.K);  // mxs (the bf16 gather copy) is unused on this path
+  struct { int M, K, lda; } q{rows, W.K, W.K};
+  e.k("qa8_quant").buf(0, A).buf(1, qa).buf(2, qx).args(3, q);
+  e.threads(S3(W.K / 64 * 32, rows), S3(256));
+  const int WM = moe_qa8_wm, WN = moe_qa8_wn, BM = 32 * WM, BN = 32 * WN;
+  struct { int M, N, K; uint32_t xr; int E, div, MQ; } a{R, W.N, W.K, 0u, W.E, cfg.topk, rows};
+  char nm[32];
+  snprintf(nm, sizeof nm, "qa8g_%dx%d_ga%d", WM, WN, ga ? 1 : 0);
+  e.k(nm).buf(0, qa).buf(1, W.wq).buf(2, W.s).buf(3, W.b).buf(4, qx).buf(5, C).args(6, a).buf(7, moffs).buf(8, mperm);
+  e.groups(S3((W.N + BN - 1) / BN, (R + BM - 1) / BM + std::min(W.E, R)), S3(32 * WM * WN));
+}
+
+inline void Qwen35::encode_moe(Enc& e, const Layer& ly, int T) {
+  const int H = cfg.hidden, k = cfg.topk, R = T * k;
+  if (!on("moe")) { if (cfg.qwen4 && on("hyper")) hyper_pre(e, ly.mhc, T, true, xn); return; }  // SKIP=moe: timing only
+  // Flash-Next: the hyper-connection makes the block input and the output goes to blk_out for injection
+  const BufRef& dst = cfg.qwen4 ? blk_out : x;
+  if (cfg.qwen4) hyper_pre(e, ly.mhc, T, true, xn);
+  else rmsnorm_for(e, x, ly.post_norm, xn, T, H, ly.gate_up);
+  if (moe2(ly, T)) {  // four launches: router GEMV; routing plan; gate/up SwiGLU (routed and shared); down + combine
+    struct { int N, K, T; } r1{ly.router.N, H, T};
+    if (on("mrouter") && ly.router.bits == 8) {
+      char rn[24];
+      snprintf(rn, sizeof rn, "moe_router8_t%d", T <= 1 ? 1 : T <= 2 ? 2 : T <= 4 ? 4 : 8);
+      e.k(rn).buf(0, xn).buf(1, ly.router.wq).buf(2, ly.router.s).buf(3, ly.router.b).buf(4, rlog).args(5, r1);
+      e.groups(S3((ly.router.N + 7) / 8), S3(256));
+    } else if (on("mrouter")) {
+      e.k("moe_router16").buf(0, xn).buf(1, ly.router.wq).buf(2, rlog).args(3, r1);
+      e.groups(S3((ly.router.N + 3) / 4), S3(256));
+    }
+    const int xg = ly.gate_up.flipped ? (ly.gate_up.bits == 4 ? 8 : 0x80) : 0;
+    const int xd = ly.down.flipped ? (ly.down.bits == 4 ? 8 : 0x80) : 0;
+    struct { int E, k, stride, T, dedup; } pa{cfg.experts, k, ly.router.N, T, moe_dedup};
+    const BufRef plan = moe_stats ? moe_plan_buf.at(moe_plan_bytes() * std::clamp((int)(&ly - L.data()), 0, cfg.layers)) : moe_plan_buf;
+    if (cfg.glm) {  // GLM routing (sigmoid + correction bias), then the plan from it
+      static const int rbf = knob::i(KN::GLM_ROUTER_BF16);
+      struct { int E, k, stride; float scale; int bf16_logits; } gr{cfg.experts, k, ly.router.N, cfg.glm_route_scale, rbf};
+      e.k("moe_route_glm").buf(0, rlog).buf(1, ridx).buf(2, rw).buf(3, rsg).buf(4, ly.ebias).args(5, gr);
+      e.groups(S3(T), S3(32));
+      e.k("moe_plan_given").buf(0, ridx).buf(1, plan).args(2, pa);
+    } else {
+      e.k("moe_plan").buf(0, rlog).buf(1, ridx).buf(2, rw).buf(3, rsg).buf(4, plan).args(5, pa);
+    }
+    e.groups(S3(1), S3(256));
+    struct { int k, I, K, xr, T; } ga{k, cfg.moe_inter, H, xg, T};
+    char nm[32];
+    snprintf(nm, sizeof nm, "moe_gu2_%d_%d_t%d", ly.egu.bits, ly.gate_up.bits,
+             T <= 1 ? 1 : T <= 2 ? 2 : T <= 4 ? 4 : 8);
+    e.k(nm).buf(0, xn).buf(1, plan).buf(2, ly.egu.wq).buf(3, ly.egu.s).buf(4, ly.egu.b).buf(5, ly.gate_up.wq)
+        .buf(6, ly.gate_up.s).buf(7, ly.gate_up.b).buf(8, moe_act2).args(9, ga);
+    if (on("mgu")) e.groups(S3(cfg.moe_inter / 8, T * k + T), S3(256));
+    struct { int k, I, H, xr, assign; } da{k, cfg.moe_inter, H, xd, cfg.qwen4};
+    snprintf(nm, sizeof nm, "moe_dn2_%d_%d", ly.edown.bits, ly.down.bits);
+    e.k(nm).buf(0, moe_act2).buf(1, ridx).buf(2, rw).buf(3, rsg).buf(4, ly.edown.wq).buf(5, ly.edown.s)
+        .buf(6, ly.edown.b).buf(7, ly.down.wq).buf(8, ly.down.s).buf(9, ly.down.b).buf(10, dst).args(11, da);
+    if (on("mdn")) e.groups(S3((H + 7) / 8, T), S3(256));
+    if (cfg.qwen4) hyper_inject(e, blk_out, T, moe_next);
+    lin.a8_ready = false;  // the norm's int8 rows (if it made them) are not the next GEMM's input
+    return;
+  }
+  // shared expert -> sh_out
+  gemm(e, xn, ly.gate_up, proj, T, 0);
+  ActArgs aca{cfg.inter};
+  e.k("silu_mul").buf(0, proj).buf(1, act).args(2, aca);
+  e.threads(S3(cfg.inter, T), S3(256));
+  lin.a8_ready = false;
+  gemm(e, act, ly.down, sh_out, T, 0);
+  lin.flush_split(e);
+  // router
+  struct { int E, k, stride, norm; } ra{cfg.experts, k, ly.router.N, 1};
+  if (cfg.qwen4 && fn_router_gemm > 0 && T >= fn_router_gemm && ly.router.bits == 16) {
+    // Flash-Next prefill: the bf16 router as a GEMM with bf16 logits (as the reference's nn.Linear), 83 -> 3 ms
+    // per 2,048-row chunk (moe_qmv16f is a per-row GEMV)
+    QLinear rq;
+    rq.wq = rq.s = rq.b = ly.router.wq;
+    rq.N = ly.router.N, rq.K = ly.router.K, rq.bits = 16;
+    lin.a8_ready = false;
+    gemm(e, xn, rq, rlog, T, 0);
+    lin.flush_split(e);
+    e.k("moe_route_bf").buf(0, rlog).buf(1, ridx).buf(2, rw).buf(3, rsg).args(4, ra);
+    e.groups(S3(T), S3(32));
+  } else if (!cfg.qwen4 && g.nax && moe_router_gemm > 0 && T >= moe_router_gemm && ly.router.bits == 8 && ly.router.E == 1) {
+    // The 35B-A3B's 8-bit router (+ shared gate) as MLX's quantized GEMM with bf16 logits, as the reference's
+    // QuantizedLinear rounds them; a per-row GEMV (moe_qmv8f) cost 9% of a 1,024-row prefill step.
+    QLinear rq;
+    rq.wq = ly.router.wq, rq.s = ly.router.s, rq.b = ly.router.b;
+    rq.N = ly.router.N, rq.K = ly.router.K, rq.bits = 8;
+    lin.mlx_qmm(e, xn, rq, rlog, T, 0, T <= 32 ? 32 : 64);
+    e.k("moe_route_bf").buf(0, rlog).buf(1, ridx).buf(2, rw).buf(3, rsg).args(4, ra);
+    e.groups(S3(T), S3(32));
+  } else if (cfg.glm) {  // GLM: sigmoid + correction bias for the pick, normalised sigmoid weights x scale, sgate 1
+    static const int tc_rows = knob::i(KN::GLM_TC_ROWS);
+    if (g.nax && tc_rows > 0 && T >= tc_rows && cfg.hidden == 6144 && ly.router.N == 256) {  // prefill: tensor-op GEMM, fp32 out
+      struct { int T, H; } ra2{T, cfg.hidden};
+      e.k("glm_router_tc").buf(0, xn).buf(1, ly.router.wq).buf(2, rlog).args(3, ra2);
+      e.groups(S3((T + 15) / 16, 1), S3(256));
+    } else {
+      moe_mv(e, xn, ly.router, rlog, T, 1, false, true);
+    }
+    static const int rbf = knob::i(KN::GLM_ROUTER_BF16);
+    struct { int E, k, stride; float scale; int bf16_logits; } gr{cfg.experts, k, ly.router.N, cfg.glm_route_scale, rbf};
+    e.k("moe_route_glm").buf(0, rlog).buf(1, ridx).buf(2, rw).buf(3, rsg).buf(4, ly.ebias).args(5, gr);
+    e.groups(S3(T), S3(32));
+  } else {
+  moe_mv(e, xn, ly.router, rlog, T, 1, false, true);
+  e.k("moe_route").buf(0, rlog).buf(1, ridx).buf(2, rw).buf(3, rsg).args(4, ra);
+  e.groups(S3(T), S3(32));
+  }
+  // routed experts
+  struct { int I; } ma{cfg.moe_inter};
+  struct { int H, k, assign; } ca{H, k, cfg.qwen4};
+  if (R < moe_sort_min) {  // a few rows: one GEMV per (token, expert) row
+    moe_mv(e, xn, ly.egu, egu_out, R, k, true, false);
+    e.k("moe_silu_mul").buf(0, egu_out).buf(1, eact).args(2, ma);
+    e.threads(S3(cfg.moe_inter, R), S3(256));
+    moe_mv(e, eact, ly.edown, edown_out, R, 1, true, false);
+    e.k("moe_combine").buf(0, dst).buf(1, edown_out).buf(2, rw).buf(3, sh_out).buf(4, rsg).args(5, ca);
+    e.threads(S3(H, T), S3(256));
+    if (cfg.qwen4) hyper_inject(e, blk_out, T, moe_next);
+    return;
+  }
+  // rows sorted by expert, then MLX's gathered matmul reads each expert's weights once per row tile
+  struct { int R, E; } sa{R, cfg.experts};
+  e.k("moe_sort").buf(0, ridx).buf(1, moffs).buf(2, mperm).buf(3, minv).args(4, sa);
+  e.groups(S3(1), S3(1024));
+  if (qa8g_route(ly, T)) {  // int8 activations on the integer tensor path (QA8's prefill GEMM, per expert row tile)
+    qa8g(e, xn, T, ly.egu, egu_out, R, true);
+    e.k("moe_silu_mul").buf(0, egu_out).buf(1, eact).args(2, ma);
+    e.threads(S3(cfg.moe_inter, R), S3(256));
+    qa8g(e, eact, R, ly.edown, edown_out, R, false);
+    e.k("moe_combine_sorted").buf(0, dst).buf(1, edown_out).buf(2, rw).buf(3, sh_out).buf(4, rsg).args(5, ca).buf(6, minv);
+    e.threads(S3(H, T), S3(256));
+    return;
+  }
+  struct { int K, div; } ga{H, k};
+  e.k("moe_gather").buf(0, xn).buf(1, mperm).buf(2, mxs).args(3, ga);
+  e.threads(S3(H, R), S3(256));
+  gqmm(e, mxs, ly.egu, egu_out, R);
+  e.k("moe_silu_mul").buf(0, egu_out).buf(1, eact).args(2, ma);
+  e.threads(S3(cfg.moe_inter, R), S3(256));
+  gqmm(e, eact, ly.edown, edown_out, R);
+  e.k("moe_combine_sorted").buf(0, dst).buf(1, edown_out).buf(2, rw).buf(3, sh_out).buf(4, rsg).args(5, ca).buf(6, minv);
+  e.threads(S3(H, T), S3(256));
+  if (cfg.qwen4) hyper_inject(e, blk_out, T, moe_next);
+}

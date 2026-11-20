@@ -1,0 +1,64 @@
+// Gated DeltaNet layers: conv, recurrence, verify tapes and output norm.
+// Member definitions of Qwen35 (src/qwen35.h declares them; refactor P11c: moved out unchanged). Included by
+// qwen35.h after the struct, not on its own.
+#pragma once
+
+inline void Qwen35::encode_gdn(Enc& e, Layer& ly, int T, int S, const GdnArgs& ga) {
+  // In a verify step each GDN layer keeps its own copies (the tape) so acceptance can replay them.
+  // Steps with more rows than the tapes hold use the scratch and copy the verify rows (rows < spec_end) after.
+  const bool direct = verify && T <= tape_rows && !(tape_force && tape_xs.buf), tcopy = verify && !direct;
+  const BufRef& co = direct ? tape_c[ly.idx] : conv_out;
+  const BufRef& gb = direct ? tape_g[ly.idx] : gbuf;
+  const BufRef& bb = direct ? tape_b[ly.idx] : betabuf;
+  const BufRef& tx = direct ? tape_x[ly.idx] : tcopy ? tape_xs : conv_out;
+  // Flash-Next prefill (FN_GDN_PF, rows per step from which; 0 off): the conv one thread per (channel, row) and
+  // the recurrence with FN_GDN_R value rows per simdgroup (kernels/qwen4.metal; bit-identical outputs).
+  const bool fpf = (cfg.qwen4 || gdn_pf_all) && fn_gdn_pf > 0 && T >= fn_gdn_pf && cfg.ldk == 128 && cfg.ldv % (4 * fn_gdn_r) == 0;
+  // Token trees (TREE; never with Flash-Next): tree sequences have their own kernels below, the chain kernels see
+  // them as empty (seq_len_g) and are not dispatched at all when every sequence is a tree (an empty dispatch still
+  // costs a few us: ~400 of them were 1 ms of a tree cycle).
+  const BufRef& sl = n_tree ? io.seq_len_g : io.seq_len;
+  if (fpf) {
+    e.k("gdn_conv_pf").buf(0, proj).buf(1, conv_state[ly.idx]).buf(2, ly.conv_w).buf(3, co).buf(4, io.slot)
+        .args(5, ga).buf(6, io.seq_start).buf(7, io.tseq).buf(8, tx);
+    e.threads(S3(cfg.conv_dim(), T), S3(256));
+    e.k("gdn_conv_pf_state").buf(0, proj).buf(1, conv_state[ly.idx]).buf(4, io.slot).args(5, ga).buf(6, io.seq_start)
+        .buf(7, io.seq_len).buf(9, io.spec);
+    e.threads(S3(cfg.conv_dim(), S), S3(256));
+  } else if (!tree_only) {
+    e.k("gdn_conv").buf(0, proj).buf(1, conv_state[ly.idx]).buf(2, ly.conv_w).buf(3, co).buf(4, io.slot)
+        .args(5, ga).buf(6, io.seq_start).buf(7, sl).buf(8, tx).buf(9, io.spec);
+    e.threads(S3(cfg.conv_dim(), S), S3(256));
+  }
+  if (n_tree && !(tree_skip & 2)) {
+    e.k("gdn_conv_tree").buf(0, proj).buf(1, conv_state[ly.idx]).buf(2, ly.conv_w).buf(3, co).buf(4, io.slot)
+        .args(5, ga).buf(6, io.seq_start).buf(7, io.seq_len).buf(8, tx).buf(9, io.tseqs).buf(10, io.tpar).buf(11, io.tdep);
+    e.threads(S3(cfg.conv_dim(), n_tree), S3(256));
+  }
+  e.k("gdn_prep").buf(0, co).buf(1, proj).buf(2, ly.A_log).buf(3, ly.dt_bias).buf(4, gb).buf(5, bb).args(6, ga);
+  e.groups(S3(2 * cfg.lhk + 1, T), S3(cfg.ldk));
+  if (fpf && fn_gdn_r > 1) {
+    char sn[24];
+    snprintf(sn, sizeof sn, "gdn_step_r%d%s", fn_gdn_r, state_bf16 ? "_s16" : "");
+    e.k(sn).buf(0, co).buf(1, gb).buf(2, bb).buf(3, ssm_state[ly.idx]).buf(4, ybuf).buf(5, io.slot)
+        .args(6, ga).buf(7, io.seq_start).buf(8, io.seq_len).buf(9, io.spec);
+    e.threads(S3(32, cfg.ldv / fn_gdn_r, S * cfg.lhv), S3(32, 4, 1));
+  } else if (!tree_only) {
+    e.k(sk("gdn_step")).buf(0, co).buf(1, gb).buf(2, bb).buf(3, ssm_state[ly.idx]).buf(4, ybuf).buf(5, io.slot)
+        .args(6, ga).buf(7, io.seq_start).buf(8, sl).buf(9, io.spec);
+    e.threads(S3(32, cfg.ldv, S * cfg.lhv), S3(32, 4, 1));
+  }
+  if (n_tree && !(tree_skip & 4)) {
+    e.k(sk("gdn_step_tree")).buf(0, co).buf(1, gb).buf(2, bb).buf(3, ssm_state[ly.idx]).buf(4, ybuf).buf(5, io.slot)
+        .args(6, ga).buf(7, io.seq_start).buf(8, io.seq_len).buf(9, io.tseqs).buf(10, io.tpar).buf(11, io.tdep).buf(12, io.tanc);
+    e.threads(S3(32, cfg.ldv, n_tree * cfg.lhv), S3(32, 4, 1));
+  }
+  if (tcopy && io.spec_end > 0) {
+    struct { int n, conv_dim, hv; } ta{io.spec_end, cfg.conv_dim(), cfg.lhv};
+    e.k("tape_save").buf(0, tx).buf(1, co).buf(2, gb).buf(3, bb).buf(4, tape_x[ly.idx]).buf(5, tape_c[ly.idx])
+        .buf(6, tape_g[ly.idx]).buf(7, tape_b[ly.idx]).args(8, ta);
+    e.threads(S3(cfg.conv_dim(), io.spec_end), S3(256));
+  }
+  e.k("gdn_out_norm").buf(0, ybuf).buf(1, proj).buf(2, ly.gdn_norm).buf(3, act).args(4, ga);
+  e.groups(S3(cfg.lhv, T), S3(cfg.ldv));
+}
