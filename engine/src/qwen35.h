@@ -22,6 +22,9 @@ static int gpu_cores() {
 #include <thread>
 #include <vector>
 #include "gpu.h"
+#include "core/consts.h"
+#include "core/step.h"
+#include "step_dev.h"
 #include "weights.h"
 #include "ane.h"
 #include "tree.h"
@@ -36,9 +39,6 @@ struct NormArgs { int D, in_stride, out_stride; float eps; };
 struct GdnArgs { int S, Hk, Hv, Dk, Dv, conv_dim, proj_stride; float eps; int verify; int sig = 0; };  // sig: sigmoid output gate (Flash-Next)
 struct CapArgs { int H, stride, col0; };
 struct ReplayArgs { int conv_dim, Hk, Hv, Dk, Dv; };
-// Largest speculative block (staged token + drafts); also the emit stride per sequence (spec.metal MAX_BLOCK).
-// 16 since 2026-11-02 (DFlash2 at block 16 for one or a few streams).
-constexpr int kMaxBlock = 16;
 struct GatherKvArgs { int HD, n, max_blocks, seq, Dh, ns; };
 // MLX steel GEMMSpiltKParams (sic, steel/gemm/params.h)
 struct MlxSplitKParams {
@@ -71,10 +71,9 @@ struct FlipArgs { uint32_t n32, mask; };
 struct GqaArgs { int T, Hq, Hkv, Dh, max_blocks, splits, chunk, proj_stride; float scale; int qtiles = 1;
                  int own_splits = 0; int ns = 0; int win = 0; int gated = 1; };  // ns: slots per KV head plane (n_blocks * KV_BLOCK)  // own_splits > 0: cascade step, slots [own_splits, splits) hold shared-prefix partials
 constexpr int kAttnPartRows = 8192;
-constexpr int kVTopShards = 64;  // verify rows' sharded top-16 (speculative sampling)  // T * splits capacity of the attention partials
+// T * splits capacity of the attention partials; kVTopShards moved to step_dev.h
 struct AttnArgs { int B, Hq, Hkv, Dh, rot, proj_stride, max_blocks; float eps, theta, scale; int ns;
                   int qs = 0, koff = 0, voff = 0, rpair = 0, rden = 0, vnorm = 0; };  // set per layer in encode_step
-constexpr int KV_BLOCK = 32;
 constexpr int kSplitRows = 1024;
 constexpr int kSplitMaxN = 34816;  // widest output the split-K scratch is sized for (pmax)
 
@@ -387,7 +386,7 @@ struct Layer {
   bool glm_full = false, glm_dense = false;
 };
 
-struct Qwen35 {
+struct Qwen35 : StepDev {  // StepDev (step_dev.h): the step's device tables, until P10
   Gpu& g;
   std::string skip = knob::raw(KN::SKIP) ? knob::raw(KN::SKIP) : "";
   // Knobs re-read by decode_test's BENCH_VARIANTS (timing several configurations on one load).
@@ -460,41 +459,25 @@ struct Qwen35 {
     a8_kmax = K;
   }
   BufRef rlog, ridx, rw, rsg, egu_out, eact, edown_out, sh_out, moffs, mperm, minv, mxs;  // MoE scratch
-  BufRef x, xn, tmp, splitk, attn_part, proj, conv_out, gbuf, betabuf, ybuf, act, qbuf, logits;
-  // Per-token inputs: tok, pos, tseq (index of the token's sequence in this step).
-  // Per-sequence inputs: slot, block_table row, seq_start/seq_len (its token rows), out_row (row for logits).
-  BufRef tok, pos, tseq, slot, block_table, seq_start, seq_len, out_row;
-  // Speculative decoding (enable_spec): per-sequence spec flag and first logits row, per-row argmax, accept
-  // results, captured hidden states [T, n_cap * hidden], and per-GDN-layer verify tapes.
-  BufRef spec, out_base, pred, commit, emit, hcap;
-  BufRef samp, vcand, vun, vcpart, vvpart;  // speculative sampling: per-sequence params, verify rows' top-K
-  // Verify rows' candidate count for speculative sampling (Codex review 2026-11-04, R03; SPEC_TOPK 16 or 64, default
-  // 64): top_k up to vtop_k is drawn exactly on the GPU. 64 needs every top-K shard to hold at most 4,096 logits.
-  int vtop_k = 64;
-  BufRef vzpart, vhost;  // top_k off: per-shard softmax partials; per sequence, the verify row the host must sample (-1)
-  bool any_sample = false, any_sample_full = false;
-  // This step's candidate count: 16 when every sampled sequence has top_k 1..16 (the cheaper kernels: ~5% at 16k x 8
-  // agents on the Studio, 2026-11-04), else vtop_k.
-  bool samp_wide = false;
+  BufRef x, xn, tmp, splitk, attn_part, proj, conv_out, gbuf, betabuf, ybuf, act, qbuf;  // logits: StepDev
+  // Step inputs and verify outputs (tok .. out_row, spec .. emit, samp .. vhost, rpos/ext/xin, logits, the tree
+  // inputs): StepDev. Here: captured hidden states [T, n_cap * hidden] and the per-GDN-layer verify tapes.
+  BufRef hcap;
   // Multi-row attention: sequences with >= flash_rows new rows use MLX's flash kernel over a gathered copy of
   // their KV (rflag marks their rows so attn_gqa skips them).
   BufRef rflag, kv_k, kv_v;
-  // Per-row rope positions [T, 3] and multimodal embedding overrides (ext flags, xin rows).
-  BufRef rpos, ext, xin;
-  bool any_ext = false;
   struct FlashSeq { int seq, row0, n, kL; };
   std::vector<FlashSeq> flash;
   int flash_rows = knob::i(KN::FLASH_ROWS);
   std::vector<int> cap_layers;
   std::vector<BufRef> tape_x, tape_c, tape_g, tape_b;
-  int n_out = 0, max_out = 0;
   size_t mem_tapes = 0;  // bytes of the GDN verify tapes (enable_spec)
   // Token trees (TREE, src/tree.h, kernels/tree.metal; 2026-11-02). A SeqWork with `tree` verifies a draft tree in
   // DFS preorder instead of a chain: per row trow (node index, -1 elsewhere), tpar (parent node), tdep (depth), tanc
   // (ancestor mask); apos = the attention position (pos0 - 1 for tree rows: the main kernels see only the committed
   // context, attn_tree the ancestors); seq_len_g / spec_g hide tree sequences from the chain GDN kernels and replays.
   // Defaults written by set_batch make a tree sequence a chain; set_tree() installs a real tree before the verify runs.
-  BufRef apos, trow, tpar, tdep, tanc, tseqs, tpath, tpart, seq_len_g, spec_g;
+  // (apos .. spec_g: StepDev)
   int n_tree = 0;
   bool tree_only = false;  // every sequence of the step is a tree: the chain GDN kernels are not dispatched at all
   // TREE_SKIP (timing only, wrong results): 1 attn_tree, 2 gdn_conv_tree, 4 gdn_step_tree, 8 tree replays, 16 kv_compact
@@ -1168,7 +1151,7 @@ struct Qwen35 {
   // mini (2026-11-02), where at most 128 rows ever need replaying. Steps with more rows than the tapes hold (a prefill
   // chunk next to verify blocks) run the GDN kernels on the ordinary scratch and copy the verify rows, which the
   // scheduler puts first, into the tapes (tape_save).
-  int spec_rows = 0, tape_rows = 0, spec_end = 0;  // spec_end: end of the step's last speculative row (set_batch)
+  int spec_rows = 0, tape_rows = 0;  // StepDev::spec_end: end of the step's last speculative row (set_batch)
   bool tape_force = knob::on(KN::TAPE_COPY);  // test: every verify step on the copy path
   BufRef tape_xs;  // copy mode: the conv inputs of every row (tape_x's stand-in)
   // Debug (DUMP_LAYERS in decode_test check): the residual after each listed layer, for every row of the last step.
@@ -1184,28 +1167,10 @@ struct Qwen35 {
     if (rows > 0) max_out = std::max(std::min(max_out, rows + max_seqs), cfg.qwen4 ? 0 : 2 * kMaxTree);
     spec_rows = rows > 0 ? rows : max_seqs * kMaxBlock;
     tape_rows = rows > 0 ? std::min(max_tokens, max_out) : max_tokens;
-    logits = g.alloc((size_t)max_out * cfg.vocab * 2);
-    pred = g.alloc(max_out * 4);
-    {
-      const char* e = knob::raw(KN::SPEC_TOPK);
-      vtop_k = e && atoi(e) == 16 ? 16 : 64;
-      if (vtop_k == 64 && (cfg.vocab + kVTopShards - 1) / kVTopShards > 4096) {
-        fprintf(stderr, "inferd: vocabulary %d too wide for 64 exact speculative candidates; using 16\n", cfg.vocab);
-        vtop_k = 16;
-      }
-    }
-    vcand = g.alloc((size_t)max_out * vtop_k * 4);
-    vun = g.alloc((size_t)max_out * vtop_k * 4);
-    vcpart = g.alloc((size_t)max_out * kVTopShards * vtop_k * 4);
-    vvpart = g.alloc((size_t)max_out * kVTopShards * vtop_k * 4);
-    vzpart = g.alloc((size_t)max_out * kVTopShards * 8);
+    alloc_verify(g, cfg.vocab);  // StepDev: logits, pred, the verify top-K scratch
     hcap = g.alloc((size_t)max_tokens * layers.size() * cfg.hidden * 2);
-    if (!cfg.qwen4) {  // token trees (TREE)
-      for (BufRef* r : {&apos, &trow, &tpar, &tdep, &tanc}) *r = g.alloc((size_t)max_tokens * 4);
-      for (BufRef* r : {&tseqs, &seq_len_g, &spec_g}) *r = g.alloc((size_t)max_seqs * 4);
-      tpath = g.alloc((size_t)max_seqs * kMaxBlock * 4);
-      tpart = g.alloc((size_t)max_out * cfg.hq * (cfg.max_dh() + 2) * 4);
-    }
+    if (!cfg.qwen4)  // token trees (TREE)
+      alloc_trees(g, max_tokens, max_seqs, (size_t)max_out * cfg.hq * (cfg.max_dh() + 2) * 4);
     if (ple_state.buf) ple_tape = g.alloc((size_t)max_tokens * cfg.hc * cfg.hidden * 2);
     mem_tapes = conv_state.size() * (size_t)tape_rows * (2 * cfg.conv_dim() * 2 + 2 * cfg.lhv * 4);
     if (tape_rows < max_tokens && !conv_state.empty()) {
@@ -2230,28 +2195,11 @@ struct Qwen35 {
     e.groups(S3(rows), S3(std::min(1024, (D + 31) / 32 * 32)));
   }
 
-  // Work for one sequence in a step: its state slot, KV block list, the position of its first new token,
-  // and the new tokens (one for decode, a chunk for prefill).
-  struct SeqWork {
-    int slot;
-    const std::vector<int>* blocks;
-    int pos0;
-    const int* tokens;
-    int n;
-    bool spec = false;  // verify block: logits for every row, state kept until acceptance is known
-    bool tree = false;  // spec rows are a token tree (set_tree), not a chain
-    // Sampling for a speculative block (temperature > 0: speculative sampling in spec_accept_s; 0: greedy).
-    float temp = 0, top_p = 1;
-    int top_k = 0;
-    uint32_t seed = 0;
-    // Multimodal prompts: M-RoPE positions (t, h, w) for positions < mrope_len, then position + rope_delta;
-    // rows whose ext_idx[position] >= 0 take embedding row ext_idx from emb (bf16 [*, hidden]) instead of a token.
-    const int* mrope = nullptr;
-    int mrope_len = 0, rope_delta = 0;
-    const uint16_t* emb = nullptr;
-    const int* ext_idx = nullptr;
-    int ext_len = 0;
-  };
+  // Work for one sequence in a step (core::SeqStep, src/core/step.h): its state slot, KV block list, the position of
+  // its first new token, the new tokens, and its verify / tree / sampling / multimodal inputs. The scheduler builds a
+  // core::StepHost from these; the tools and the MTP passes still hand set_batch a vector (assigned to step_scratch).
+  using SeqWork = core::SeqStep;
+  core::StepHost step_scratch;
 
   // Fill the step's input buffers. Returns the number of token rows T.
   int max_ctx = 1;
@@ -2275,7 +2223,12 @@ struct Qwen35 {
   int nax_tile_rows = knob::i(KN::NAX_TILE);  // 32 (wm2) or 64 (wm4) packed rows
   bool nax_g8 = false;  // GQ 8 instances of attn_paged_nax (no experiment variants)
   int set_batch(const std::vector<SeqWork>& w) {
-    int T = 0;
+    step_scratch.assign(w);
+    return set_batch(step_scratch);
+  }
+  // The model's part of a step: StepDev::fill uploads the generic tables, then each sequence gets its attention
+  // route (rflag), flash runs, QSA rows and PLE n-gram ids, and the step its cascade / chunk tiles and tree inputs.
+  int set_batch(const core::StepHost& h) {
     max_ctx = 1;
     any_multi = false;
     any_nax = false;
@@ -2283,45 +2236,34 @@ struct Qwen35 {
     any_mpp = false;
     any_mpp32 = false;
     any_chunk = false;
-    any_ext = false;
     attn_units = 0;
-    n_out = 0;
-    any_sample = false;
-    any_sample_full = false;
-    samp_wide = false;
     flash.clear();
     qsa_nsp = 0;
     qsa_maxnb = 0;
     qsa_maxn = 0;
-    for (size_t b = 0; b < w.size(); b++) {
-      slot.ptr<int>()[b] = w[b].slot;
-      seq_start.ptr<int>()[b] = T;
-      seq_len.ptr<int>()[b] = w[b].n;
-      if ((int)w[b].blocks->size() > max_blocks) {  // a row of the table holds max_blocks ids (Codex review R02)
-        fprintf(stderr, "set_batch: %zu blocks > table width %d\n", w[b].blocks->size(), max_blocks);
-        abort();
-      }
-      for (size_t j = 0; j < w[b].blocks->size(); j++) block_table.ptr<int>()[b * max_blocks + j] = (*w[b].blocks)[j];
+    const int T = fill(h, cfg.hidden, max_blocks);  // StepDev (also resets any_ext, any_sample*, samp_wide, n_out): inputs, out rows, sampling, spec_end
+    for (int b = 0; b < h.S(); b++) {
+      const int n = h.n(b), pos0 = h.seq_ctx0[b], r0 = h.seq_row0[b];
       // attention mode per row: 0 single-row kernel, 1 flash (big prefill chunks), 2 multi-row kernel,
       // 3 the NAX paged kernel (runs of up to nax_rows rows, in 32-row tiles of rows x GQ heads),
       // 4 attn_mpp (verify blocks of mpp_min..8 rows: all 48 packed rows in one whole-tile matmul pipeline)
-      const int gq = cfg.hq / cfg.hkv, tiles = (w[b].n * gq + nax_tile_rows - 1) / nax_tile_rows;
-      const bool nax = use_nax && w[b].n > 1 && w[b].n <= nax_rows;
-      const bool mppk = nax && use_mpp && w[b].n >= mpp_min && w[b].n <= 8;
-      const bool mpp32 = nax && use_mpp32 && w[b].n >= 2 && w[b].n <= 5 && !mppk;  // mode 5: the 32-row attn_mpp
+      const int gq = cfg.hq / cfg.hkv, tiles = (n * gq + nax_tile_rows - 1) / nax_tile_rows;
+      const bool nax = use_nax && n > 1 && n <= nax_rows;
+      const bool mppk = nax && use_mpp && n >= mpp_min && n <= 8;
+      const bool mpp32 = nax && use_mpp32 && n >= 2 && n <= 5 && !mppk;  // mode 5: the 32-row attn_mpp
       // mode 6: a chunk of nax_rows+1 .. chunk_tile_max rows (CHUNK_TILE_MAX, 256) goes to attn_shared
       // in tiles of 8 rows x 6 heads split over the keys (an agent's follow-up turn on a long context: flash gathers
       // the whole KV and runs ceil(n / 64) x Hq threadgroups with no key split).
-      const bool ct = use_gqa && use_mpp && !use_cascade && !nax && w[b].n > 1 && w[b].n <= chunk_tile_max &&
-                      w[b].pos0 >= chunk_tile_ctx;
-      bool fl = use_gqa && !nax && !ct && w[b].n >= flash_rows;
+      const bool ct = use_gqa && use_mpp && !use_cascade && !nax && n > 1 && n <= chunk_tile_max &&
+                      pos0 >= chunk_tile_ctx;
+      bool fl = use_gqa && !nax && !ct && n >= flash_rows;
       // Flash-Next (GQ 12): blocks of fn_mpp_min..4 rows on attn_fn (kernels/qwen4.metal), mode 4
-      const bool fnm = fn_mpp && !fl && !ct && w[b].n >= fn_mpp_min && w[b].n <= 48 / gq;
-      int mode = fl ? 1 : ct ? 6 : fnm ? 4 : w[b].n > 1 ? (mppk ? 4 : mpp32 ? 5 : nax ? 3 : 2) : 0;
+      const bool fnm = fn_mpp && !fl && !ct && n >= fn_mpp_min && n <= 48 / gq;
+      int mode = fl ? 1 : ct ? 6 : fnm ? 4 : n > 1 ? (mppk ? 4 : mpp32 ? 5 : nax ? 3 : 2) : 0;
       // QSA: rows past the dense end attend to their selected groups (mode 7, attn_qsa); the sequence's dense rows
       // (a prefix of it) go to flash when there are flash_rows of them, else to the single-row kernel.
-      const int nd = qsa_on && !qsa_dense ? std::clamp(cfg.qsa_dense_end() - w[b].pos0, 0, w[b].n) : w[b].n;
-      if (nd < w[b].n) {
+      const int nd = qsa_on && !qsa_dense ? std::clamp(cfg.qsa_dense_end() - pos0, 0, n) : n;
+      if (nd < n) {
         fl = use_gqa && nd >= flash_rows;
         mode = fl ? 1 : 0;
       }
@@ -2331,56 +2273,27 @@ struct Qwen35 {
       any_mpp32 |= mode == 5;
       if (mode == 3) nax_tiles = std::max(nax_tiles, tiles);
       any_chunk |= mode == 6;
-      attn_units += nd < w[b].n ? (mode == 0 ? w[b].n : w[b].n - nd)
-                    : mode == 0 ? w[b].n : mode == 1 ? 0 : mode == 3 ? tiles : mode == 6 ? (w[b].n + 7) / 8 : 1;
-      if (fl) flash.push_back({(int)b, T, nd, w[b].pos0 + nd});
-      if (ple_ids_buf.buf) ngram.ids(w[b].tokens, w[b].pos0, w[b].n, ple_ids_buf.ptr<int>() + (size_t)T * ngram.heads);
-      for (int j = 0; j < w[b].n; j++, T++) {
-        const int p = w[b].pos0 + j;
-        rflag.ptr<int>()[T] = j < nd ? mode : 7;
+      attn_units += nd < n ? (mode == 0 ? n : n - nd)
+                    : mode == 0 ? n : mode == 1 ? 0 : mode == 3 ? tiles : mode == 6 ? (n + 7) / 8 : 1;
+      if (fl) flash.push_back({b, r0, nd, pos0 + nd});
+      if (ple_ids_buf.buf) ngram.ids(h.toks(b), pos0, n, ple_ids_buf.ptr<int>() + (size_t)r0 * ngram.heads);
+      for (int j = 0; j < n; j++) {
+        const int t = r0 + j, p = pos0 + j;
+        rflag.ptr<int>()[t] = j < nd ? mode : 7;
         if (j >= nd) {
-          qsa_maxn = std::max(qsa_maxn, w[b].n);
-          qsa_rows.ptr<int>()[qsa_nsp++] = T;
+          qsa_maxn = std::max(qsa_maxn, n);
+          qsa_rows.ptr<int>()[qsa_nsp++] = t;
           qsa_maxnb = std::max(qsa_maxnb, (p + 1) / cfg.qsa_ratio);
         }
-        tok.ptr<int>()[T] = w[b].tokens[j];
-        pos.ptr<int>()[T] = p;
-        for (int c = 0; c < 3; c++)
-          rpos.ptr<int>()[T * 3 + c] = p < w[b].mrope_len ? w[b].mrope[p * 3 + c] : p + w[b].rope_delta;
-        int xi = p < w[b].ext_len ? w[b].ext_idx[p] : -1;
-        ext.ptr<int>()[T] = xi >= 0;
-        if (xi >= 0) {
-          tok.ptr<int>()[T] = 0;  // the token id is a content key >= vocab; the embedding comes from xin
-          memcpy(xin.ptr<uint16_t>() + (size_t)T * cfg.hidden, w[b].emb + (size_t)xi * cfg.hidden, cfg.hidden * 2);
-          any_ext = true;
-        }
-        tseq.ptr<int>()[T] = (int)b;
-      }
-      spec.ptr<int>()[b] = w[b].spec;
-      {
-        struct { float t, p; int k; uint32_t seed; } sp{w[b].spec ? w[b].temp : 0.f, w[b].top_p, w[b].top_k, w[b].seed};
-        memcpy(samp.ptr<char>() + b * 16, &sp, 16);
-        any_sample |= w[b].spec && w[b].temp > 0;
-        any_sample_full |= w[b].spec && w[b].temp > 0 && w[b].top_k <= 0;
-        samp_wide |= w[b].spec && w[b].temp > 0 && !(w[b].top_k >= 1 && w[b].top_k <= 16);
-      }
-      out_base.ptr<int>()[b] = n_out;
-      if (w[b].spec) {
-        for (int j = 0; j < w[b].n; j++) out_row.ptr<int>()[n_out++] = T - w[b].n + j;
-      } else {
-        out_row.ptr<int>()[n_out++] = T - 1;
       }
       // sparse rows attend to at most topk * ratio + ratio - 1 positions (attention splits are planned on that)
-      max_ctx = std::max(max_ctx, nd < w[b].n ? std::max(nd ? w[b].pos0 + nd : 0, cfg.qsa_dense_end()) : w[b].pos0 + w[b].n);
+      max_ctx = std::max(max_ctx, nd < n ? std::max(nd ? pos0 + nd : 0, cfg.qsa_dense_end()) : pos0 + n);
     }
-    spec_end = 0;
-    for (size_t b = 0; b < w.size(); b++)
-      if (w[b].spec) spec_end = seq_start.ptr<int>()[b] + w[b].n;
     if (verify && T > tape_rows && spec_end > tape_rows) {  // the scheduler puts verify blocks first; tools stay small
       fprintf(stderr, "set_batch: verify rows end at %d > %d tape rows (%d rows in the step)\n", spec_end, tape_rows, T);
       abort();
     }
-    tree_batch(w, T);
+    tree_batch(h, T);
     qsa_nu = 0;
     if (qsa_nsp && qsa_umax) {  // union tiles: runs of <= 4 consecutive sparse rows of one sequence
       const int* rw = qsa_rows.ptr<int>();
@@ -2396,11 +2309,11 @@ struct Qwen35 {
       if (cascade) memset(shrow.ptr<int>(), 0, (size_t)max_tokens * 4);
       cascade = false;
       sh_tiles = 0;
-      if (any_chunk) plan_chunks(w);
+      if (any_chunk) plan_chunks(h);
       return T;
     }
-    plan_cascade(w, T);
-    if (any_chunk) plan_chunks(w);
+    plan_cascade(h, T);
+    if (any_chunk) plan_chunks(h);
     return T;
   }
 
@@ -2463,7 +2376,7 @@ struct Qwen35 {
   bool use_cascade = knob::on(KN::CASCADE);
   int cascade_min = knob::i(KN::CASCADE_MIN);
   uint64_t casc_steps = 0, casc_seen = 0, casc_block[4] = {0, 0, 0, 0};  // debug counters (CASCADE_STATS)
-  void plan_cascade(const std::vector<SeqWork>& w, int T) {
+  void plan_cascade(const core::StepHost& h, int T) {
     if (cascade) memset(shrow.ptr<int>(), 0, (size_t)max_tokens * 4);
     cascade = false;
     sh_tiles = 0;
@@ -2475,35 +2388,35 @@ struct Qwen35 {
     if (!use_cascade || !(any_mpp || any_mpp32)) return;
     if (any_nax) { casc_block[0]++; return; }
     if (any_multi) { casc_block[1]++; return; }
-    std::vector<int> start(w.size());
-    for (size_t b = 0, t = 0; b < w.size(); b++) { start[b] = (int)t; t += w[b].n; }
+    const int S = h.S();
+    const int* start = h.seq_row0.data();
     std::map<int, std::vector<int>> by_first;
-    for (size_t b = 0; b < w.size(); b++) {
+    for (int b = 0; b < S; b++) {
       const int mode = rflag.ptr<int>()[start[b]];
       if (mode == 0 || mode == 2 || mode == 3) { casc_block[2]++; return; }  // another kernel shares the slots
-      if ((mode == 4 || mode == 5) && !w[b].blocks->empty()) by_first[(*w[b].blocks)[0]].push_back((int)b);
+      if ((mode == 4 || mode == 5) && !h.seq_blocks[b]->empty()) by_first[(*h.seq_blocks[b])[0]].push_back(b);
     }
     int* kb = kbeg.ptr<int>();
-    for (size_t b = 0; b < w.size(); b++) kb[b] = 0;
+    for (int b = 0; b < S; b++) kb[b] = 0;
     int* rt = sh_rows_t.ptr<int>();
     int* rj = sh_rows_j.ptr<int>();
     int* ti = sh_tinfo.ptr<int>();
     for (auto& [first, mem] : by_first) {
       if (mem.size() < 2) continue;
       // Common block prefix, capped so that every member's new rows lie after it.
-      const auto& lead = *w[mem[0]].blocks;
+      const auto& lead = *h.seq_blocks[mem[0]];
       int c = (int)lead.size();
       for (int b : mem) {
-        const auto& bl = *w[b].blocks;
+        const auto& bl = *h.seq_blocks[b];
         int k = 0;
         while (k < c && k < (int)bl.size() && bl[k] == lead[k]) k++;
-        c = std::min(k, w[b].pos0 / KV_BLOCK);
+        c = std::min(k, h.seq_ctx0[b] / KV_BLOCK);
       }
       if (c < cascade_min) continue;
       std::vector<std::pair<int, int>> rows;  // (token row, head in group)
       for (int b : mem) {
         kb[b] = c * KV_BLOCK;
-        for (int r = 0; r < w[b].n; r++) {
+        for (int r = 0; r < h.n(b); r++) {
           shrow.ptr<int>()[start[b] + r] = 1;
           for (int j = 0; j < 6; j++) rows.push_back({start[b] + r, j});
         }
@@ -2530,21 +2443,22 @@ struct Qwen35 {
   // 512 rows (flash already fills the GPU there), hence the cap.
   int chunk_tile_max = knob::i(KN::CHUNK_TILE_MAX);
   int chunk_tile_ctx = knob::i(KN::CHUNK_TILE_CTX);
-  void plan_chunks(const std::vector<SeqWork>& w) {
+  void plan_chunks(const core::StepHost& h) {
     int* rt = sh_rows_t.ptr<int>();
     int* rj = sh_rows_j.ptr<int>();
     int* ti = sh_tinfo.ptr<int>();
     sh_tiles = 0;
-    for (size_t b = 0, t0 = 0; b < w.size(); t0 += w[b].n, b++) {
+    for (int b = 0; b < h.S(); b++) {
+      const int t0 = h.seq_row0[b];
       if (rflag.ptr<int>()[t0] != 6) continue;
-      const int rows = w[b].n * 6;
+      const int rows = h.n(b) * 6;
       for (int i = 0; i < rows; i += 48, sh_tiles++) {
         const int last = std::min(rows, i + 48) - 1;
-        ti[sh_tiles * 2] = (int)b;
-        ti[sh_tiles * 2 + 1] = w[b].tree ? w[b].pos0 : w[b].pos0 + last / 6 + 1;  // a tree's rows: the context only
+        ti[sh_tiles * 2] = b;
+        ti[sh_tiles * 2 + 1] = h.seq_tree[b] ? h.seq_ctx0[b] : h.seq_ctx0[b] + last / 6 + 1;  // a tree's rows: the context only
         for (int k = 0; k < 48; k++) {
           const bool ok = i + k < rows;
-          rt[sh_tiles * 48 + k] = ok ? (int)t0 + (i + k) / 6 : -1;
+          rt[sh_tiles * 48 + k] = ok ? t0 + (i + k) / 6 : -1;
           rj[sh_tiles * 48 + k] = (i + k) % 6;
         }
       }
@@ -3366,23 +3280,23 @@ struct Qwen35 {
   // Per-row tree inputs for this step's tree sequences (w[b].tree): chain defaults until set_tree() installs a tree.
   // tpi[t]: the row's slot in tpart (its logits row, out_base + node index).
   BufRef tpi;
-  void tree_batch(const std::vector<SeqWork>& w, int T) {
+  void tree_batch(const core::StepHost& h, int T) {
     n_tree = 0;
-    for (auto& x : w) n_tree += x.tree;
-    tree_only = n_tree && n_tree == (int)w.size();
+    for (int b = 0; b < h.S(); b++) n_tree += h.seq_tree[b];
+    tree_only = n_tree && n_tree == h.S();
     if (!n_tree) return;
     if (!tpi.buf) tpi = g.alloc((size_t)max_tokens * 4);
     memcpy(apos.ptr<int>(), pos.ptr<int>(), (size_t)T * 4);
     std::fill(trow.ptr<int>(), trow.ptr<int>() + T, -1);
     int k = 0;
-    for (size_t b = 0; b < w.size(); b++) {
-      seq_len_g.ptr<int>()[b] = w[b].tree ? 0 : w[b].n;
-      spec_g.ptr<int>()[b] = w[b].tree ? 0 : (int)w[b].spec;
-      if (!w[b].tree) continue;
-      tseqs.ptr<int>()[k++] = (int)b;
+    for (int b = 0; b < h.S(); b++) {
+      seq_len_g.ptr<int>()[b] = h.seq_tree[b] ? 0 : h.n(b);
+      spec_g.ptr<int>()[b] = h.seq_tree[b] ? 0 : h.seq_spec[b];
+      if (!h.seq_tree[b]) continue;
+      tseqs.ptr<int>()[k++] = b;
       const int t0 = seq_start.ptr<int>()[b], ob = out_base.ptr<int>()[b];
-      for (int i = 0; i < w[b].n; i++) {
-        apos.ptr<int>()[t0 + i] = w[b].pos0 - 1;
+      for (int i = 0; i < h.n(b); i++) {
+        apos.ptr<int>()[t0 + i] = h.seq_ctx0[b] - 1;
         trow.ptr<int>()[t0 + i] = i;
         tpar.ptr<int>()[t0 + i] = i - 1;
         tdep.ptr<int>()[t0 + i] = i;

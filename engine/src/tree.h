@@ -21,8 +21,7 @@
 #include <queue>
 #include <vector>
 #include "core/config.h"
-
-constexpr int kMaxTree = 32;  // most nodes per tree (the ancestor mask is a uint32)
+#include "core/consts.h"  // kMaxTree: most nodes per tree (the ancestor mask is a uint32)
 
 struct Tree {
   int n = 0;

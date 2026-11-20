@@ -23,6 +23,7 @@
 #include "grammar.h"
 #include "sampling.h"
 #include "core/config.h"
+#include "core/step.h"
 
 struct Request {
   uint64_t id;
@@ -144,6 +145,7 @@ struct PrefixCache {
 struct Scheduler {
   Qwen35& m;
   Gpu& g;
+  core::StepHost step_host;  // this step's rows and sequences (reused across steps)
   int max_running, step_tokens, snap_margin;
   uint64_t clock = 0;
 
@@ -1514,7 +1516,7 @@ struct Scheduler {
 
     // Plan: decoding sequences first (a draft block of d->block rows for greedy ones, else 1 row), then
     // prefill chunks under the remaining token budget.
-    std::vector<Qwen35::SeqWork> work;
+    std::vector<core::SeqStep> work;
     std::vector<int> who, counts;
     int budget = step_tokens;
     // PREFILL_STEP (server): while nothing decodes, prefill chunks may fill a larger step (the model's activations are
@@ -1716,7 +1718,7 @@ struct Scheduler {
       if (spec && !s.cdraft.empty()) std::copy(s.cdraft.begin(), s.cdraft.end(), s.tokens.begin() + s.computed + 1);
       who.push_back((int)i);
       counts.push_back(n);
-      Qwen35::SeqWork sw{s.slot, &s.blocks, s.computed, s.tokens.data() + s.computed, n, spec};
+      core::SeqStep sw{s.slot, &s.blocks, s.computed, s.tokens.data() + s.computed, n, spec};
       sw.tree = spec && tree_for(s) && n == tree_nodes && !(gen_need(s) > 0 && gen_need(s) < kMaxBlock);
       if (spec && s.req.temperature > 0) {
         sw.temp = s.req.temperature;
@@ -1740,7 +1742,7 @@ struct Scheduler {
       std::vector<size_t> ord(work.size());
       for (size_t j = 0; j < ord.size(); j++) ord[j] = j;
       std::stable_partition(ord.begin(), ord.end(), [&](size_t j) { return work[j].spec; });
-      std::vector<Qwen35::SeqWork> w2;
+      std::vector<core::SeqStep> w2;
       std::vector<int> who2, counts2;
       for (size_t j : ord) { w2.push_back(work[j]); who2.push_back(who[j]); counts2.push_back(counts[j]); }
       work.swap(w2);
@@ -1748,7 +1750,8 @@ struct Scheduler {
       counts.swap(counts2);
     }
 
-    int T = m.set_batch(work);
+    step_host.assign(work);  // core::StepHost, uploaded into the model's StepDev
+    int T = m.set_batch(step_host);
     if (debug) {
       fprintf(stderr, "step: T=%d S=%zu restores=%zu zeros=%zu |", T, work.size(), restores.size(), zeros.size());
       for (size_t j = 0; j < work.size(); j++)
@@ -1952,11 +1955,12 @@ struct Scheduler {
     // and samples one token after its last row.
     std::vector<std::pair<int, std::string>> done;
     std::vector<uint64_t> rollback;
+    const core::StepResult res = m.result(T, (int)work.size(), m.cfg.vocab);
     for (size_t j = 0; j < who.size(); j++) {
       Seq& s = running[who[j]];
       std::string why;
       if (work[j].spec) {
-        int c = m.commit.ptr<int>()[j], r0 = m.seq_start.ptr<int>()[j];
+        int c = res.commit[j], r0 = m.seq_start.ptr<int>()[j];
         const int* tp = m.tpath.buf ? m.tpath.ptr<int>() + j * kMaxBlock : nullptr;
         if (d) for (int k = 0; k < c; k++) s.pend.push_back({r0 + (work[j].tree ? tp[k] : k), s.computed + k, s.slot});
         if (work[j].tree) {
@@ -1992,17 +1996,17 @@ struct Scheduler {
         }
         if (debug) {
           fprintf(stderr, "  id%llu commit %d:", (unsigned long long)s.req.id, c);
-          for (int k = 0; k < c; k++) fprintf(stderr, " %d", m.emit.ptr<int>()[j * kMaxBlock + k]);
+          for (int k = 0; k < c; k++) fprintf(stderr, " %d", res.emit[j * res.emit_stride + k]);
           fprintf(stderr, " | drafts:");
           for (int k = 0; k < counts[j]; k++) fprintf(stderr, " %d", m.tok.ptr<int>()[r0 + k]);
           fprintf(stderr, "\n");
         }
-        if (s.req.temperature > 0 && m.vhost.ptr<int>()[j] >= 0) {
+        if (s.req.temperature > 0 && res.vhost[j] >= 0) {
           // The row's nucleus lay beyond the GPU's K candidates (top_k off): its token is sampled here, from the full
           // logits, under the same contract (exact). The emitted placeholder is replaced; MTP folded from it, so not.
-          const int row = m.vhost.ptr<int>()[j];
-          m.emit.ptr<int>()[j * kMaxBlock + row] =
-              sampling::sample(m.logits.ptr<uint16_t>() + (size_t)(m.out_base.ptr<int>()[j] + row) * m.cfg.vocab,
+          const int row = res.vhost[j];
+          res.emit[j * res.emit_stride + row] =
+              sampling::sample(res.row_logits(res.out_base[j] + row),
                                m.cfg.vocab, s.req.temperature, s.req.top_p, s.req.top_k, s.rng);
           s.mtp_fold = false;
           s.spec_host_rows++;
@@ -2011,15 +2015,15 @@ struct Scheduler {
         if (s.req.temperature > 0) stat_spec_sampled_rows += c;
         std::vector<int> lp_rows;  // logprobs: committed token k is scored by verify row k (chains only, tree_for)
         if (s.req.logprobs >= 0)
-          for (int k = 0; k < c; k++) lp_rows.push_back(m.out_base.ptr<int>()[j] + (work[j].tree ? tp[k] : k));
+          for (int k = 0; k < c; k++) lp_rows.push_back(res.out_base[j] + (work[j].tree ? tp[k] : k));
         if (s.req.grammar) {  // structured output: the committed tokens must pass the grammar (src/grammar.h)
-          const int* e = m.emit.ptr<int>() + j * kMaxBlock;
+          const int* e = res.emit + j * res.emit_stride;
           const bool sampled = s.req.temperature > 0;
           const int ok = s.req.grammar->advance(e, c, s.req.stop_ids, sampled);
           if (sampled && s.req.grammar->active) s.spec_ok = false;  // from here one token per step, Matcher::sample
           if (ok < c) {  // token `ok` is rejected (sampled: or follows </think>): its row, under the grammar, decides
             std::vector<int> fix(e, e + ok);
-            fix.push_back(sample(m.logits.ptr<uint16_t>() + (size_t)(m.out_base.ptr<int>()[j] + ok) * m.cfg.vocab, s));
+            fix.push_back(sample(res.row_logits(res.out_base[j] + ok), s));
             stat_grammar_fix++;
             s.mtp_fold = false;  // the GPU folded its next draft from the token just replaced
             if (deliver(s, fix.data(), (int)fix.size(), why, lp_rows.data())) done.push_back({who[j], why});
@@ -2027,7 +2031,7 @@ struct Scheduler {
             continue;
           }
         }
-        if (deliver(s, m.emit.ptr<int>() + j * kMaxBlock, c, why, lp_rows.data())) done.push_back({who[j], why});
+        if (deliver(s, res.emit + j * res.emit_stride, c, why, lp_rows.data())) done.push_back({who[j], why});
         continue;
       }
       s.computed += counts[j];
@@ -2035,10 +2039,10 @@ struct Scheduler {
       if (s.prefilling()) continue;
       s.resumed = false;
       if (s.req.prefill_only) { done.push_back({who[j], "stop"}); continue; }  // a context: computed, nothing to sample
-      int out = m.out_base.ptr<int>()[j];
+      int out = res.out_base[j];
       int t = ((d || mtp) && s.req.temperature <= 0 && !s.req.grammar && !s.req.processed())
-                  ? m.pred.ptr<int>()[out]
-                  : sample(m.logits.ptr<uint16_t>() + (size_t)out * m.cfg.vocab, s);
+                  ? res.pred[out]
+                  : sample(res.row_logits(out), s);
       if (deliver(s, &t, 1, why, &out)) done.push_back({who[j], why});
     }
     // Decode-only steps (no prefill rows, no restores or snapshot copies) time the block choice.

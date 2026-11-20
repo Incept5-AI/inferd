@@ -13,7 +13,7 @@
 #include <string>
 #include <vector>
 
-constexpr int KV_BLOCK = 32;
+#include "core/consts.h"  // KV_BLOCK (plain C++: core/ builds without Metal)
 struct Buf {
   std::vector<char> b;
   template <class T> T* ptr() { return (T*)b.data(); }
