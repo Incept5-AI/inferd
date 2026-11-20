@@ -402,10 +402,11 @@ struct Qwen35 {
     fn_qsa_splits = env_int("FN_QSA_SPLITS", 0);
     fn_inj_norm = env_int("FN_INJ_NORM", 1);  // 4 measured no faster (16k prefill) once batches hold 128 tiles
     moe_router_gemm = env_int("MOE_ROUTER_GEMM", 64);  // the 35B's router as a GEMM from this many rows (0 off)
-    moe_qa8 = env_int("MOE_QA8", 1), moe_qa8_min = env_int("MOE_QA8_MIN", 9);
+    moe_qa8 = env_int("MOE_QA8", cfg.glm && !glm_a8 ? 0 : 1), moe_qa8_min = env_int("MOE_QA8_MIN", 9);
     moe_qa8_wm = env_int("MOE_QA8_WM", 1), moe_qa8_wn = env_int("MOE_QA8_WN", 2);
   }
   int moe_router_gemm = 64;
+  bool glm_a8 = false;  // GLM_A8=1: GLM-5.3's int8-activation paths (off by default: exact)
   int fn_gqmm_bm = 0, fn_qsa_splits = 0, fn_inj_norm = 1;
   const char* fn_gqmm_sfx = getenv("FN_GQMM_SFX");  // experiments: "_w2" / "_n4" tiles (kernels/fnp_gather.metal)
   // Flash-Next prefill (2026-11-02 night): GDN conv / recurrence kernels for steps of >= fn_gdn_pf rows (fn_gdn_r
@@ -523,6 +524,17 @@ struct Qwen35 {
   Qwen35(Gpu& g, const Checkpoint& ck, int max_tokens, int max_seqs, int n_slots, int n_blocks, int max_blocks)
       : g(g), cfg(ck.config), max_tokens(max_tokens), max_seqs(max_seqs), n_slots(n_slots), n_blocks(n_blocks),
         max_blocks(max_blocks) {
+    // GLM-5.3: exact by default (2026-11-20, the quality rule: every approximation is a named opt-in). The int8-activation
+    // GEMM paths (W4A8 3..255 rows, QA8 dense >= 256 rows, QA8G routed experts, PF8) are off unless asked for, by
+    // GLM_A8=1 (all of them, the earlier default) or each knob explicitly. Measured cost on 4k/16k prefill: none on the
+    // logit gates; speed: 16k prefill 1,039 tok/s with int8 vs 727 without (results/glm53-prefill-2026-11-20).
+    if (cfg.glm) {
+      const bool a8 = env_int("GLM_A8", 0) != 0;
+      if (!getenv("W4A8")) use_w4a8 = a8;
+      if (!getenv("QA8") && !a8) qa8_on = 0;
+      if (!getenv("PF8")) pf8_on = 0;
+      glm_a8 = a8;
+    }
     knobs();
     std::string P = ck.has("language_model.model.embed_tokens.weight") ? "language_model." : "";
     embed = load_qlinear_w(g, ck, {P + "model.embed_tokens"}, !cfg.qwen4);
