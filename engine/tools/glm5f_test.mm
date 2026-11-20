@@ -10,6 +10,48 @@ static double now() { return std::chrono::duration<double>(std::chrono::steady_c
 int main(int argc, char** argv) {
   // check: the streaming whole-prompt forward (layer-major). step: the resident stepping engine (src/glm5f_eng.h),
   // every sequence prefilled together in ragged chunks of [chunk] rows each (default 256), caches in slots.
+  // decode: stepping engine, prefill every sequence (one chunk of T rows each), then argv[5] greedy decode steps
+  // over all B sequences together; prints ms per step (G5_PROF=1: per-section wall times).
+  if (argc >= 5 && std::string(argv[1]) == "decode") {
+    @autoreleasepool {
+      Gpu g("build/core.metallib");
+      Checkpoint ck(argv[2]);
+      Glm5Flash m(g, ck);
+      std::ifstream f(argv[3]);
+      int B, T;
+      f >> B >> T;
+      std::vector<std::vector<int>> toks(B, std::vector<int>(T));
+      for (auto& r : toks) for (auto& v : r) f >> v;
+      const int steps = argc > 5 ? atoi(argv[5]) : 32;
+      G5Engine eng(m, B, (T + steps + 255) / 256 * 256, B * T + B);
+      printf("engine resident: %d layers, %.1f GiB\n", eng.NL, g.dev.currentAllocatedSize / 1073741824.0);
+      for (int b = 0; b < B; b++) eng.reset_slot(b);
+      std::vector<G5Engine::Work> w;
+      for (int b = 0; b < B; b++) w.push_back({b, 0, toks[b].data(), T});
+      double t0 = now();
+      auto lg = eng.step(w);
+      printf("prefill %d x %d: %.2f s (%.0f tok/s)\n", B, T, now() - t0, B * T / (now() - t0));
+      m.prof_dump("prefill");
+      std::vector<int> nx(B);
+      double td = 0;
+      for (int s = 0; s < steps; s++) {
+        for (int b = 0; b < B; b++) {
+          int best = 0;
+          for (int i = 1; i < (int)lg[b].size(); i++) if (lg[b][i] > lg[b][best]) best = i;
+          nx[b] = best;
+        }
+        w.clear();
+        for (int b = 0; b < B; b++) w.push_back({b, T + s, &nx[b], 1});
+        double t1 = now();
+        lg = eng.step(w);
+        if (s > 0) td += now() - t1;  // the first decode step compiles pipelines
+        if (s == 0) m.prof.clear();
+      }
+      printf("decode: %d steps x %d sequences: %.1f ms per step (%.1f tok/s)\n", steps - 1, B, td / (steps - 1) * 1e3, B * (steps - 1) / td);
+      m.prof_dump("decode (all steps)");
+    }
+    return 0;
+  }
   if (argc < 5 || (std::string(argv[1]) != "check" && std::string(argv[1]) != "step")) {
     fprintf(stderr, "usage: glm5f_test check|step <model> <tokens.txt> <out.bin> [chunk]\n");
     return 1;
@@ -36,12 +78,19 @@ int main(int argc, char** argv) {
       printf("engine resident: %d layers, %.1f GiB allocated\n", eng.NL, g.dev.currentAllocatedSize / 1073741824.0);
       for (int b = 0; b < B; b++) eng.reset_slot(b);
       lgs.resize(B);
-      for (int t = 0; t < T; t += chunk) {
+      // G5_LASTDEC=1: the last token alone in a decode-sized step (the GPU MoE path), the rest in prefill chunks.
+      const int TP = getenv("G5_LASTDEC") ? T - 1 : T;
+      for (int t = 0; t < TP; t += chunk) {
         std::vector<G5Engine::Work> w;
-        const int n = std::min(chunk, T - t);
+        const int n = std::min(chunk, TP - t);
         for (int b = 0; b < B; b++) w.push_back({b, t, toks[b].data() + t, n});
         auto o = eng.step(w);
         if (t + n == T) lgs = o;
+      }
+      if (TP < T) {
+        std::vector<G5Engine::Work> w;
+        for (int b = 0; b < B; b++) w.push_back({b, T - 1, toks[b].data() + T - 1, 1});
+        lgs = eng.step(w);
       }
     }
     printf("%d x %d tokens in %.1f s (%.1f GiB allocated at the end)\n", B, T, now() - t1, g.dev.currentAllocatedSize / 1073741824.0);

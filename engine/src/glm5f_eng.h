@@ -8,6 +8,7 @@
 
 struct G5Seq { int slot, p0, r0, n; };
 struct G5Step { int R, NS, C, H, cap, capP; float eps; };
+struct G5Mh { int N, K, xsh, xsr, osh, osr; };
 
 struct G5Engine {
   Glm5Flash& m;
@@ -94,18 +95,30 @@ struct G5Engine {
            igs = sb((size_t)R * 128 * 2), iwb = sb((size_t)R * 32 * 2),
            isc = sb(any_long ? (size_t)R * capP * 4 : 16), isel = sb(any_long ? (size_t)R * capP : 16);
     const int I = std::max(m.inter, m.moe_inter), E = m.E, K = m.topk, MI = m.moe_inter;
+    // Decode-sized steps run the routed experts on the GPU (no host sync, each unique expert's weights read once per
+    // step); prefill-sized steps group rows by expert on the host (one GEMM per expert).
+    const bool gpu_moe = R <= 64 && !getenv("G5_HOST_MOE");
     BufRef gt = sb((size_t)R * I * 2), up = sb((size_t)R * I * 2), act = sb((size_t)R * I * 2), sh = sb((size_t)R * D * 2),
            acc = sb((size_t)R * D * 4), ridx = sb((size_t)R * K * 4), rw = sb((size_t)R * K * 4),
            xg = sb((size_t)R * K * D * 2), yg = sb((size_t)R * K * D * 2), rows = sb((size_t)R * K * 4),
            wts = sb((size_t)R * K * 4), gg = sb((size_t)R * K * MI * 2), ug = sb((size_t)R * K * MI * 2),
-           ag = sb((size_t)R * K * MI * 2);
+           ag = sb((size_t)R * K * MI * 2), plan = sb((size_t)(1 + 2 * R * K + R * K * R) * 4);
     auto rmsnorm = [&](Enc& e, const BufRef& in, const BufRef& w, const BufRef& out, int n, int Dn) {
       G5Args a{n, Dn, 0, 0, Dn, m.eps};
       e.k("g5_rmsnorm").buf(0, in).buf(1, w).buf(2, out).args(3, a);
       e.groups(S3(n), S3(256));
     };
+    const bool small = R <= 64;  // decode-sized: the parallel mHC / router / per-head kernels
+    BufRef hpart = sb((size_t)R * 16 * 25 * 4), rlog = sb((size_t)R * m.E * 4);
     auto hc_pre = [&](Enc& e, const BufRef& fn, const BufRef& base, const BufRef& sc) {
       G5Args a{R, D, 0, m.sinkhorn, 0, m.eps};
+      if (small) {
+        e.k("g5_hcp_part").buf(0, X).buf(1, fn).buf(2, hpart).args(3, a);
+        e.groups(S3(16, R), S3(256));
+        e.k("g5_hcp_fin").buf(0, X).buf(1, hpart).buf(2, base).buf(3, sc).buf(4, xc).buf(5, post).buf(6, comb).args(7, a);
+        e.groups(S3(R), S3(256));
+        return;
+      }
       e.k("g5_hc_pre").buf(0, X).buf(1, fn).buf(2, base).buf(3, sc).buf(4, xc).buf(5, post).buf(6, comb).args(7, a);
       e.groups(S3(R), S3(256));
     };
@@ -122,6 +135,7 @@ struct G5Engine {
       e.threads(S3(y.gate.q.N, M), S3(256));
       m.mm(e, act, y.down.q, out, M);
     };
+    m.prof_label = "embed";
     m.run([&](Enc& e) {
       EmbedArgs ea{D};
       char nm[16];
@@ -132,8 +146,10 @@ struct G5Engine {
       e.k("g5_tile4").buf(0, e0).buf(1, X).args(2, a);
       e.threads(S3(D, R), S3(256));
     });
+    m.async_runs = gpu_moe;  // no host reads until the head: commit the layers without waiting
     for (int li = 0; li < NL; li++) {
       const Glm5Flash::Layer& y = Ly[li];
+      m.prof_label = y.linear ? (y.moe ? "kda+moe-gate" : "kda+mlp") : "mla+moe-gate";
       m.run([&](Enc& e) {
         hc_pre(e, y.ahc_fn, y.ahc_base, y.ahc_scale);
         rmsnorm(e, xc, y.in_norm, xn, R, D);
@@ -192,14 +208,28 @@ struct G5Engine {
             e.k("g5s_idx_top").buf(0, isc).buf(1, isel).buf(2, rp).args(3, st);
             e.groups(S3(R), S3(256));
           }
-          for (int h = 0; h < H; h++)
-            m.mm(e, qb.at((size_t)h * dq * 2), y.eq.at(h), qlat.at((size_t)h * R * kv * 2), R, H * dq);
+          if (small) {  // one per-head GEMV kernel instead of H matmul dispatches
+            char nm[16];
+            snprintf(nm, sizeof nm, "g5_mhqmv%d", y.eq.q.bits);
+            G5Mh mp{kv, dq, dq, H * dq, R * kv, kv};
+            e.k(nm).buf(0, qb).buf(1, y.eq.q.wq).buf(2, y.eq.q.s).buf(3, y.eq.q.b).buf(4, qlat).args(5, mp);
+            e.groups(S3(kv / 8, H, R), S3(256));
+          } else
+            for (int h = 0; h < H; h++)
+              m.mm(e, qb.at((size_t)h * dq * 2), y.eq.at(h), qlat.at((size_t)h * R * kv * 2), R, H * dq);
           G5Step sa = st;
           sa.eps = 1.f / std::sqrt((float)dq);
           e.k("g5s_mla_attn").buf(0, qlat).buf(1, lat[li]).buf(2, olat).buf(3, isel).buf(4, rs).buf(5, rp).buf(6, sq).args(7, sa);
           e.groups(S3(R, H), S3(256));
-          for (int h = 0; h < H; h++)
-            m.mm(e, olat.at((size_t)h * R * kv * 2), y.uo.at(h), oh.at((size_t)h * R * dvh * 2), R);
+          if (small) {
+            char nm[16];
+            snprintf(nm, sizeof nm, "g5_mhqmv%d", y.uo.q.bits);
+            G5Mh mp{dvh, kv, R * kv, kv, R * dvh, dvh};
+            e.k(nm).buf(0, olat).buf(1, y.uo.q.wq).buf(2, y.uo.q.s).buf(3, y.uo.q.b).buf(4, oh).args(5, mp);
+            e.groups(S3(dvh / 8, H, R), S3(256));
+          } else
+            for (int h = 0; h < H; h++)
+              m.mm(e, olat.at((size_t)h * R * kv * 2), y.uo.at(h), oh.at((size_t)h * R * dvh * 2), R);
           G5Args ta{R, dvh, H, 0, 0, 0};
           e.k("g5_heads_to_rows").buf(0, oh).buf(1, orows).args(2, ta);
           e.threads(S3(dvh, R, H), S3(256));
@@ -213,12 +243,39 @@ struct G5Engine {
           hc_expand(e);
         } else {
           G5Args ra{R, D, K, E, 0, m.scale_r};
-          e.k("g5_router").buf(0, xn).buf(1, y.router).buf(2, y.ebias).buf(3, ridx).buf(4, rw).args(5, ra);
-          e.groups(S3(R), S3(256));
+          if (small && E <= 512 && K <= 32) {
+            e.k("g5_rlog").buf(0, xn).buf(1, y.router).buf(2, rlog).args(3, ra);
+            e.groups(S3((E + 7) / 8, R), S3(256));
+            e.k("g5_rsel").buf(0, rlog).buf(1, y.ebias).buf(2, ridx).buf(3, rw).args(4, ra);
+            e.groups(S3(R), S3(32));
+          } else {
+            e.k("g5_router").buf(0, xn).buf(1, y.router).buf(2, y.ebias).buf(3, ridx).buf(4, rw).args(5, ra);
+            e.groups(S3(R), S3(256));
+          }
           mlp(e, y, xn, sh, R);
+          if (gpu_moe) {
+            G5Args pa{R, 0, K, E, 0, 0};
+            e.k("g5m_plan").buf(0, ridx).buf(1, plan).args(2, pa);
+            e.groups(S3(1), S3(256));
+            char nm[32];
+            snprintf(nm, sizeof nm, "g5m_gu_%d_%d", y.sw_gate.q.bits, y.sw_up.q.bits);
+            G5Args ga{R, D, K, MI, 0, m.limit};
+            e.k(nm).buf(0, xn).buf(1, plan).buf(2, y.sw_gate.q.wq).buf(3, y.sw_gate.q.s).buf(4, y.sw_gate.q.b)
+                .buf(5, y.sw_up.q.wq).buf(6, y.sw_up.q.s).buf(7, y.sw_up.q.b).buf(8, ag).args(9, ga);
+            e.groups(S3(MI / 8, R * K), S3(256));
+            snprintf(nm, sizeof nm, "g5m_dn_%d", y.sw_down.q.bits);
+            G5Args da{R, MI, K, D, 0, 0};
+            e.k(nm).buf(0, ag).buf(1, plan).buf(2, y.sw_down.q.wq).buf(3, y.sw_down.q.s).buf(4, y.sw_down.q.b).buf(5, yg).args(6, da);
+            e.groups(S3(D / 8, R * K), S3(256));
+            G5Args ca{R, D, K, 0, 0, 0};
+            e.k("g5m_comb").buf(0, yg).buf(1, rw).buf(2, sh).buf(3, r_).args(4, ca);
+            e.threads(S3(D, R), S3(256));
+            hc_expand(e);
+          }
         }
       });
-      if (!y.moe) continue;
+      if (!y.moe || gpu_moe) continue;
+      m.prof_label = "experts";
       std::vector<std::vector<std::pair<int, float>>> by(E);
       for (int t = 0; t < R; t++)
         for (int k = 0; k < K; k++) by[ridx.ptr<int>()[t * K + k]].push_back({t, rw.ptr<float>()[t * K + k]});
@@ -252,6 +309,8 @@ struct G5Engine {
         hc_expand(e);
       });
     }
+    m.async_runs = false;
+    m.prof_label = "head";
     BufRef hm = sb((size_t)R * D * 2), hl = sb((size_t)NS * D * 2), hn = sb((size_t)NS * D * 2), lg = sb((size_t)NS * m.V * 2);
     m.run([&](Enc& e) {
       G5Args a{R, D, 0, 0, 0, 0};

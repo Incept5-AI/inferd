@@ -676,3 +676,278 @@ kernel void g5s_rows(device const bfloat* x [[buffer(0)]], device const int* row
   if ((int)gid.x >= W || (int)gid.y >= n) return;
   out[(size_t)gid.y * W + gid.x] = x[(size_t)rows[gid.y] * W + gid.x];
 }
+
+// ---- Decode MoE on the GPU (no host sync): plan the step's unique experts, then gate/up + clamped SwiGLU and down
+// with each unique expert's weights read once for every pick of it, then the weighted combine (+ shared expert).
+// Picks q = t * K + k (token t, slot k). plan (ints): [0] nuniq, [1, 1 + U) uexp, [1 + U, 1 + 2U) ucnt,
+// [1 + 2U, ...) upick [U][MR] (pick indices). U = R * K, MR = R (a token picks an expert once).
+// a.T = R, a.H = K, a.n = E. One threadgroup (256): thread 0 builds the plan.
+kernel void g5m_plan(device const int* idx [[buffer(0)]], device int* plan [[buffer(1)]],
+                     constant G5Args& a [[buffer(2)]], uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup short mark[512];
+  for (int i = tid; i < a.n; i += 256) mark[i] = -1;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid != 0) return;
+  const int U = a.T * a.H, MR = a.T;
+  device int* uexp = plan + 1;
+  device int* ucnt = plan + 1 + U;
+  device int* upick = plan + 1 + 2 * U;
+  int c = 0;
+  for (int q = 0; q < U; q++) {
+    const int e = idx[q];
+    int u = mark[e];
+    if (u < 0) { u = c++; mark[e] = short(u); uexp[u] = e; ucnt[u] = 0; }
+    upick[u * MR + ucnt[u]++] = q;
+  }
+  plan[0] = c;
+}
+// Gate/up for unique expert u = tg.y, columns n = tg.x * 8 + simdgroup: act[q][n] = clamped SwiGLU for each pick q of
+// u (x row q / K). Weights: stacked affine [E][N][K] (group 64). Up to 32 picks per pass (more: repeated passes).
+// a.T = R, a.H = K (top-k), a.D = hidden (input K), a.n = I (N), a.eps = swiglu limit.
+template <int GB, int UB>
+kernel void g5m_gu(device const bfloat* x [[buffer(0)]], device const int* plan [[buffer(1)]],
+                   device const uint* GW [[buffer(2)]], device const bfloat* GS [[buffer(3)]], device const bfloat* GZ [[buffer(4)]],
+                   device const uint* UW [[buffer(5)]], device const bfloat* US [[buffer(6)]], device const bfloat* UZ [[buffer(7)]],
+                   device bfloat* act [[buffer(8)]], constant G5Args& a [[buffer(9)]],
+                   uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                   uint lane [[thread_index_in_simdgroup]]) {
+  const int u = tg.y, n = tg.x * 8 + sg, U = a.T * a.H, MR = a.T, K = a.D, N = a.n;
+  if (u >= plan[0] || n >= N) return;
+  const int e = plan[1 + u], cnt = plan[1 + U + u];
+  device const int* picks = plan + 1 + 2 * U + u * MR;
+  constexpr int GP = 32 / GB, UP = 32 / UB;
+  const int gwords = K / GP, uwords = K / UP, groups = K / 64;
+  const size_t grow = (size_t)e * N + n;
+  device const uint* gw = GW + grow * gwords;
+  device const uint* uw = UW + grow * uwords;
+  device const bfloat* gs = GS + grow * groups; device const bfloat* gz = GZ + grow * groups;
+  device const bfloat* us = US + grow * groups; device const bfloat* uz = UZ + grow * groups;
+  for (int c0 = 0; c0 < cnt; c0 += 32) {
+    const int cn = min(32, cnt - c0);
+    float ag[32], au[32];
+    for (int r = 0; r < 32; r++) { ag[r] = 0.f; au[r] = 0.f; }
+    // lanes over 8-value chunks of K: k0 = 8 * (lane + 32 * j)
+    for (int k0 = lane * 8; k0 < K; k0 += 256) {
+      const int gi = k0 / 64;
+      float wg[8], wu[8];
+      if (GB == 4) { uint w = gw[k0 / 8]; for (int i = 0; i < 8; i++) wg[i] = float((w >> (4 * i)) & 15); }
+      else { uint w0 = gw[k0 / 4], w1 = gw[k0 / 4 + 1]; for (int i = 0; i < 4; i++) { wg[i] = float((w0 >> (8 * i)) & 255); wg[4 + i] = float((w1 >> (8 * i)) & 255); } }
+      if (UB == 4) { uint w = uw[k0 / 8]; for (int i = 0; i < 8; i++) wu[i] = float((w >> (4 * i)) & 15); }
+      else { uint w0 = uw[k0 / 4], w1 = uw[k0 / 4 + 1]; for (int i = 0; i < 4; i++) { wu[i] = float((w0 >> (8 * i)) & 255); wu[4 + i] = float((w1 >> (8 * i)) & 255); } }
+      const float sg_ = float(gs[gi]), zg = float(gz[gi]), su = float(us[gi]), zu = float(uz[gi]);
+      for (int r = 0; r < cn; r++) {
+        device const bfloat* xr = x + (size_t)(picks[c0 + r] / a.H) * K + k0;
+        float qg = 0.f, qu = 0.f, sx = 0.f;
+        for (int i = 0; i < 8; i++) { const float xv = float(xr[i]); qg += wg[i] * xv; qu += wu[i] * xv; sx += xv; }
+        ag[r] += sg_ * qg + zg * sx;
+        au[r] += su * qu + zu * sx;
+      }
+    }
+    for (int r = 0; r < cn; r++) {
+      const float gv = simd_sum(ag[r]), uv = simd_sum(au[r]);
+      if (lane == 0) {
+        const float g1 = min(float(bfloat(gv)), a.eps), u1 = clamp(float(bfloat(uv)), -a.eps, a.eps);
+        act[(size_t)picks[c0 + r] * N + n] = bfloat(float(bfloat(g1 / (1.f + exp(-g1)))) * u1);
+      }
+    }
+  }
+}
+template [[host_name("g5m_gu_4_4")]] kernel void g5m_gu<4, 4>(device const bfloat*, device const int*, device const uint*, device const bfloat*, device const bfloat*, device const uint*, device const bfloat*, device const bfloat*, device bfloat*, constant G5Args&, uint2, uint, uint);
+template [[host_name("g5m_gu_8_8")]] kernel void g5m_gu<8, 8>(device const bfloat*, device const int*, device const uint*, device const bfloat*, device const bfloat*, device const uint*, device const bfloat*, device const bfloat*, device bfloat*, constant G5Args&, uint2, uint, uint);
+template [[host_name("g5m_gu_4_8")]] kernel void g5m_gu<4, 8>(device const bfloat*, device const int*, device const uint*, device const bfloat*, device const bfloat*, device const uint*, device const bfloat*, device const bfloat*, device bfloat*, constant G5Args&, uint2, uint, uint);
+template [[host_name("g5m_gu_8_4")]] kernel void g5m_gu<8, 4>(device const bfloat*, device const int*, device const uint*, device const bfloat*, device const bfloat*, device const uint*, device const bfloat*, device const bfloat*, device bfloat*, constant G5Args&, uint2, uint, uint);
+// Down for unique expert u: y[q][n] = sum_k W[e][n][k] * act[q][k] for each pick q. a.D = I (input K), a.n = hidden.
+template <int DB>
+kernel void g5m_dn(device const bfloat* act [[buffer(0)]], device const int* plan [[buffer(1)]],
+                   device const uint* W [[buffer(2)]], device const bfloat* S [[buffer(3)]], device const bfloat* Z [[buffer(4)]],
+                   device bfloat* y [[buffer(5)]], constant G5Args& a [[buffer(6)]],
+                   uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                   uint lane [[thread_index_in_simdgroup]]) {
+  const int u = tg.y, n = tg.x * 8 + sg, U = a.T * a.H, MR = a.T, K = a.D, N = a.n;
+  if (u >= plan[0] || n >= N) return;
+  const int e = plan[1 + u], cnt = plan[1 + U + u];
+  device const int* picks = plan + 1 + 2 * U + u * MR;
+  constexpr int PER = 32 / DB;
+  const int words = K / PER, groups = K / 64;
+  const size_t row = (size_t)e * N + n;
+  device const uint* w = W + row * words;
+  device const bfloat* sc = S + row * groups; device const bfloat* zz = Z + row * groups;
+  for (int c0 = 0; c0 < cnt; c0 += 32) {
+    const int cn = min(32, cnt - c0);
+    float acc[32];
+    for (int r = 0; r < 32; r++) acc[r] = 0.f;
+    for (int k0 = lane * 8; k0 < K; k0 += 256) {
+      const int gi = k0 / 64;
+      float wv[8];
+      if (DB == 4) { uint ww = w[k0 / 8]; for (int i = 0; i < 8; i++) wv[i] = float((ww >> (4 * i)) & 15); }
+      else { uint w0 = w[k0 / 4], w1 = w[k0 / 4 + 1]; for (int i = 0; i < 4; i++) { wv[i] = float((w0 >> (8 * i)) & 255); wv[4 + i] = float((w1 >> (8 * i)) & 255); } }
+      const float s = float(sc[gi]), z = float(zz[gi]);
+      for (int r = 0; r < cn; r++) {
+        device const bfloat* xr = act + (size_t)picks[c0 + r] * K + k0;
+        float qx = 0.f, sx = 0.f;
+        for (int i = 0; i < 8; i++) { const float xv = float(xr[i]); qx += wv[i] * xv; sx += xv; }
+        acc[r] += s * qx + z * sx;
+      }
+    }
+    for (int r = 0; r < cn; r++) {
+      const float v = simd_sum(acc[r]);
+      if (lane == 0) y[(size_t)picks[c0 + r] * N + n] = bfloat(v);
+    }
+  }
+}
+template [[host_name("g5m_dn_4")]] kernel void g5m_dn<4>(device const bfloat*, device const int*, device const uint*, device const bfloat*, device const bfloat*, device bfloat*, constant G5Args&, uint2, uint, uint);
+template [[host_name("g5m_dn_8")]] kernel void g5m_dn<8>(device const bfloat*, device const int*, device const uint*, device const bfloat*, device const bfloat*, device bfloat*, constant G5Args&, uint2, uint, uint);
+// out[t][d] = bf16(bf16(sum_k w[t][k] * y[t * K + k][d]) + shared[t][d]). a.T = R, a.H = K, a.D = hidden.
+kernel void g5m_comb(device const bfloat* y [[buffer(0)]], device const float* w [[buffer(1)]],
+                     device const bfloat* shared [[buffer(2)]], device bfloat* out [[buffer(3)]],
+                     constant G5Args& a [[buffer(4)]], uint2 gid [[thread_position_in_grid]]) {
+  const int d = gid.x, t = gid.y;
+  if (d >= a.D || t >= a.T) return;
+  float v = 0.f;
+  for (int k = 0; k < a.H; k++) v += w[(size_t)t * a.H + k] * float(y[((size_t)t * a.H + k) * a.D + d]);
+  out[(size_t)t * a.D + d] = bfloat(float(bfloat(v)) + float(shared[(size_t)t * a.D + d]));
+}
+
+// ---- Decode-oriented parallel versions of the single-threadgroup kernels.
+// mHC pre, part 1: grid (16 chunks, R), 256 threads: partial sum of squares and partial mixes over a 1/16 slice of the
+// 4D flattened streams: part[r][c][0..23] = sum x * fn_j, part[r][c][24] = sum x^2.
+kernel void g5_hcp_part(device const bfloat* x [[buffer(0)]], device const float* fn [[buffer(1)]],
+                        device float* part [[buffer(2)]], constant G5Args& a [[buffer(3)]],
+                        uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                        uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+  const int W = 4 * a.D, c = tg.x, r = tg.y, CH = W / 16;
+  device const bfloat* xr = x + (size_t)r * W;
+  threadgroup float red[8][25];
+  float acc[25];
+  for (int j = 0; j < 25; j++) acc[j] = 0.f;
+  for (int i = c * CH + tid; i < (c + 1) * CH; i += 256) {
+    const float v = float(xr[i]);
+    acc[24] += v * v;
+    for (int j = 0; j < 24; j++) acc[j] += v * fn[(size_t)j * W + i];
+  }
+  for (int j = 0; j < 25; j++) { float s = simd_sum(acc[j]); if (lane == 0) red[sg][j] = s; }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid < 25) {
+    float s = 0.f;
+    for (int k = 0; k < 8; k++) s += red[k][tid];
+    part[((size_t)r * 16 + c) * 25 + tid] = s;
+  }
+}
+// mHC pre, part 2: one threadgroup (256) per row: mixes = rsqrt(mean(x^2) + eps) * sum of the partials, then
+// pre / post / comb (Sinkhorn) and the collapse, exactly as g5_hc_pre.
+kernel void g5_hcp_fin(device const bfloat* x [[buffer(0)]], device const float* part [[buffer(1)]],
+                       device const float* base [[buffer(2)]], device const float* scale [[buffer(3)]],
+                       device bfloat* collapsed [[buffer(4)]], device float* post [[buffer(5)]],
+                       device float* comb [[buffer(6)]], constant G5Args& a [[buffer(7)]],
+                       uint t [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+  const int W = 4 * a.D;
+  threadgroup float tg_pre[4];
+  if (tid == 0) {
+    float m[25];
+    for (int j = 0; j < 25; j++) { float s = 0.f; for (int c = 0; c < 16; c++) s += part[((size_t)t * 16 + c) * 25 + j]; m[j] = s; }
+    const float rr = rsqrt(m[24] / W + a.eps);
+    for (int j = 0; j < 24; j++) m[j] *= rr;
+    const float eps = 1e-6f;
+    for (int i = 0; i < 4; i++) {
+      tg_pre[i] = 1.f / (1.f + exp(-(m[i] * scale[0] + base[i]))) + eps;
+      post[(size_t)t * 4 + i] = 2.f / (1.f + exp(-(m[4 + i] * scale[1] + base[4 + i])));
+    }
+    float c[4][4];
+    for (int i = 0; i < 4; i++) {
+      float mx = -INFINITY;
+      for (int j = 0; j < 4; j++) { c[i][j] = m[8 + i * 4 + j] * scale[2] + base[8 + i * 4 + j]; mx = max(mx, c[i][j]); }
+      float s = 0.f;
+      for (int j = 0; j < 4; j++) { c[i][j] = exp(c[i][j] - mx); s += c[i][j]; }
+      for (int j = 0; j < 4; j++) c[i][j] = c[i][j] / s + eps;
+    }
+    for (int j = 0; j < 4; j++) { float s = 0.f; for (int i = 0; i < 4; i++) s += c[i][j]; for (int i = 0; i < 4; i++) c[i][j] /= s + eps; }
+    for (int it = 1; it < a.n; it++) {
+      for (int i = 0; i < 4; i++) { float s = 0.f; for (int j = 0; j < 4; j++) s += c[i][j]; for (int j = 0; j < 4; j++) c[i][j] /= s + eps; }
+      for (int j = 0; j < 4; j++) { float s = 0.f; for (int i = 0; i < 4; i++) s += c[i][j]; for (int i = 0; i < 4; i++) c[i][j] /= s + eps; }
+    }
+    for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) comb[(size_t)t * 16 + i * 4 + j] = c[i][j];
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  device const bfloat* xr = x + (size_t)t * W;
+  for (int d = tid; d < a.D; d += 256) {
+    float v = 0.f;
+    for (int i = 0; i < 4; i++) v += tg_pre[i] * float(xr[(size_t)i * a.D + d]);
+    collapsed[(size_t)t * a.D + d] = bfloat(v);
+  }
+}
+// Router logits: grid (E / 8, R), 256 threads: one simdgroup per expert, lanes over D. logits [R][E] f32.
+kernel void g5_rlog(device const bfloat* x [[buffer(0)]], device const float* W [[buffer(1)]],
+                    device float* logits [[buffer(2)]], constant G5Args& a [[buffer(3)]],
+                    uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                    uint lane [[thread_index_in_simdgroup]]) {
+  const int e = tg.x * 8 + sg, r = tg.y;
+  if (e >= a.n) return;
+  device const bfloat* xr = x + (size_t)r * a.D;
+  device const float* w = W + (size_t)e * a.D;
+  float v = 0.f;
+  for (int i = lane; i < a.D; i += 32) v += float(xr[i]) * w[i];
+  v = simd_sum(v);
+  if (lane == 0) logits[(size_t)r * a.n + e] = v;
+}
+// Router selection from the logits: one simdgroup per row (E <= 512): sigmoid, top-k of s + bias, s[sel] / sum * scale.
+kernel void g5_rsel(device const float* logits [[buffer(0)]], device const float* bias [[buffer(1)]],
+                    device int* idx [[buffer(2)]], device float* wt [[buffer(3)]], constant G5Args& a [[buffer(4)]],
+                    uint r [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+  float s[16], v[16];
+  const int per = (a.n + 31) / 32;
+  for (int i = 0; i < per; i++) {
+    const int e = lane + 32 * i;
+    s[i] = e < a.n ? 1.f / (1.f + exp(-logits[(size_t)r * a.n + e])) : 0.f;
+    v[i] = e < a.n ? s[i] + bias[e] : -INFINITY;
+  }
+  float tot = 0.f;
+  int sel[32];
+  float ss[32];
+  for (int k = 0; k < a.H; k++) {
+    float bv = -INFINITY; int be = 0x7fffffff, bi = -1;
+    for (int i = 0; i < per; i++) if (v[i] > bv) { bv = v[i]; be = lane + 32 * i; bi = i; }
+    // simdgroup argmax (ties: the lowest expert index)
+    for (int off = 16; off > 0; off /= 2) {
+      const float ov = simd_shuffle_xor(bv, off);
+      const int oe = simd_shuffle_xor(be, off);
+      if (ov > bv || (ov == bv && oe < be)) { bv = ov; be = oe; }
+    }
+    if ((be & 31) == (int)lane) { const int i = be / 32; ss[k] = s[i]; v[i] = -INFINITY; }
+    ss[k] = simd_shuffle(ss[k], be & 31);
+    sel[k] = be;
+    tot += ss[k];
+  }
+  if (lane == 0)
+    for (int k = 0; k < a.H; k++) { idx[(size_t)r * a.H + k] = sel[k]; wt[(size_t)r * a.H + k] = ss[k] / tot * a.eps; }
+}
+// Per-head quantized GEMV (MultiLinear): out[h * osh + r * osr + n] = sum_k W[h][n][k] * x[h * xsh + r * xsr + k],
+// W stacked affine [H][N][K] (group 64). grid (N / 8, H, R), 256 threads: one simdgroup per output, lanes over K.
+struct G5Mh { int N, K, xsh, xsr, osh, osr; };
+template <int BITS>
+kernel void g5_mhqmv(device const bfloat* x [[buffer(0)]], device const uint* Wq [[buffer(1)]],
+                     device const bfloat* S [[buffer(2)]], device const bfloat* Z [[buffer(3)]],
+                     device bfloat* out [[buffer(4)]], constant G5Mh& p [[buffer(5)]],
+                     uint3 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                     uint lane [[thread_index_in_simdgroup]]) {
+  const int n = tg.x * 8 + sg, h = tg.y, r = tg.z;
+  if (n >= p.N) return;
+  constexpr int PER = 32 / BITS;
+  const int words = p.K / PER, groups = p.K / 64;
+  const size_t row = (size_t)h * p.N + n;
+  device const uint* w = Wq + row * words;
+  device const bfloat* sc = S + row * groups;
+  device const bfloat* zz = Z + row * groups;
+  device const bfloat* xr = x + (size_t)h * p.xsh + (size_t)r * p.xsr;
+  float acc = 0.f;
+  for (int j = lane; j < words; j += 32) {
+    const uint u = w[j];
+    const int k0 = j * PER, gi = k0 / 64;
+    float qx = 0.f, sx = 0.f;
+    for (int i = 0; i < PER; i++) { const float xv = float(xr[k0 + i]); qx += float((u >> (BITS * i)) & ((1u << BITS) - 1)) * xv; sx += xv; }
+    acc += float(sc[gi]) * qx + float(zz[gi]) * sx;
+  }
+  acc = simd_sum(acc);
+  if (lane == 0) out[(size_t)h * p.osh + (size_t)r * p.osr + n] = bfloat(acc);
+}
+template [[host_name("g5_mhqmv4")]] kernel void g5_mhqmv<4>(device const bfloat*, device const uint*, device const bfloat*, device const bfloat*, device bfloat*, constant G5Mh&, uint3, uint, uint);
+template [[host_name("g5_mhqmv8")]] kernel void g5_mhqmv<8>(device const bfloat*, device const uint*, device const bfloat*, device const bfloat*, device bfloat*, constant G5Mh&, uint3, uint, uint);

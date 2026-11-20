@@ -7,8 +7,10 @@
 // Weights: format-abstracted through load_qw (MLX affine 4/8-bit today; HF bf16 / FP8 / MXFP and GGUF are the
 // load-time conversions to add there, see flash-hy4/LOG.md).
 #pragma once
+#include <chrono>
 #include <cmath>
 #include <functional>
+#include <map>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -17,6 +19,7 @@
 #include "weights.h"
 
 struct G5Args { int T, D, H, n, stride; float eps; };
+struct G5Gemm { int M, N, K, xr; };  // = GemmArgs (src/qwen35.h; kernels/core.metal qmv4 / qmv8)
 #ifndef INFERD_EMBED_ARGS
 struct EmbedArgs { int D; };  // as src/qwen35.h (kernels/core.metal embed4 / embed8)
 #endif
@@ -263,6 +266,16 @@ struct Glm5Flash {
   // MLX's NAX quantized matmul (unflipped weights): C[M][N] = A[M][K] W^T; lda = A's row length (0 = K).
   void mm(Enc& e, const BufRef& A, const QLinear& W, const BufRef& C, int M, int lda = 0) {
     char name[48];
+    // Decode-sized: inferd's qmv4 / qmv8 (2-row tiles; K % 512; contiguous rows) instead of MLX's 32-row tiles.
+    static const bool use_qmv = !getenv("G5_NO_QMV");
+    if (use_qmv && lda == 0 && M <= 8 && W.K % 512 == 0 && (W.bits == 4 || W.bits == 8)) {
+      const int R = M <= 1 ? 1 : 2;
+      snprintf(name, sizeof name, "qmv%d_r%d_m0", W.bits, R);
+      G5Gemm ga{M, W.N, W.K, 0};
+      e.k(name).buf(0, A).buf(1, W.wq).buf(2, W.s).buf(3, W.b).buf(4, C).args(5, ga);
+      e.groups(S3((M + R - 1) / R, (W.N + 7) / 8), S3(64));
+      return;
+    }
     const int bm = M <= 32 ? 32 : 64;
     snprintf(name, sizeof name, "mlx_qmm_b%d_bm%d_al%s", W.bits, bm, W.N % 64 == 0 ? "true" : "false");
     int zero = 0;
@@ -273,16 +286,33 @@ struct Glm5Flash {
   BufRef buf(size_t bytes) { return BufRef(g.alloc(std::max<size_t>(bytes, 16))); }
   // The command buffer is autoreleased and retains every buffer bound to it: without a pool per run the streamed
   // layers' weights were never freed (RSS 139 GiB at layer ~40, 20 Nov).
+  // G5_PROF=1: wall time per run() label (each run commits and waits), printed by prof_dump().
+  std::map<std::string, std::pair<double, long>> prof;
+  const char* prof_label = "other";
+  static double wall() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+  void prof_dump(const char* tag) {
+    double tot = 0;
+    for (auto& [k, v] : prof) tot += v.first;
+    fprintf(stderr, "prof %s: total %.1f ms:", tag, tot * 1e3);
+    for (auto& [k, v] : prof) fprintf(stderr, " %s %.1f ms (%ld)", k.c_str(), v.first * 1e3, v.second);
+    fprintf(stderr, "\n");
+    prof.clear();
+  }
+  bool async_runs = false;  // commit without waiting (a later run's wait covers it: one queue runs in order)
   void run(const std::function<void(Enc&)>& f) {
+    static const bool profiling = getenv("G5_PROF") && atoi(getenv("G5_PROF"));
+    const double t0 = profiling ? wall() : 0;
     @autoreleasepool {
       id<MTLCommandBuffer> cb = [g.queue commandBuffer];
       Enc e(g, cb);
       f(e);
       e.end();
       [cb commit];
+      if (async_runs && !profiling) return;
       [cb waitUntilCompleted];
       if (cb.error) { fprintf(stderr, "glm5f: GPU error: %s\n", cb.error.localizedDescription.UTF8String); exit(1); }
     }
+    if (profiling) { auto& p = prof[prof_label]; p.first += wall() - t0; p.second++; }
   }
 
   // Logits of the last token of `toks` (V floats). G5_LAYERS=n stops after n layers (debug).
@@ -471,6 +501,13 @@ struct Glm5Flash {
         hc_expand(e);
       });
       }
+      // G5_DUMP=dir: every sequence's last-token streams [4][D] (bf16) after each layer, for per-layer comparison.
+      if (const char* dd = getenv("G5_DUMP"))
+        for (int sb = 0; sb < NS; sb++) {
+          char fn[512];
+          snprintf(fn, sizeof fn, "%s/eng_L%02d_s%d.bin", dd, li, sb);
+          if (FILE* f = fopen(fn, "wb")) { fwrite(Xs[sb].ptr<char>() + (size_t)(T - 1) * 4 * D * 2, 2, (size_t)4 * D, f); fclose(f); }
+        }
     }
     // Head per sequence: mean of the streams, final norm, lm_head on the last row.
     std::vector<std::vector<float>> outs;
