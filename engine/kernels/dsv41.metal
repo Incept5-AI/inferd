@@ -745,6 +745,14 @@ kernel void ds_attn_mma(device const bfloat* q [[buffer(0)]], device const bfloa
   }
 }
 
+// CED compaction: dst[k, w] = src[rows[k], w] in 4-byte words. grid (words, kept rows).
+struct DsRowsArgs { int words, rows; };
+kernel void ds_rows_gather(device const uint* src [[buffer(0)]], device uint* dst [[buffer(1)]], device const int* rows [[buffer(2)]],
+                           constant DsRowsArgs& p [[buffer(3)]], uint2 gid [[thread_position_in_grid]]) {
+  if ((int)gid.x >= p.words || (int)gid.y >= p.rows) return;
+  dst[(size_t)gid.y * p.words + gid.x] = src[(size_t)rows[gid.y] * p.words + gid.x];
+}
+
 // ---- Decode GEMVs (05:05): y[t, n] = sum_k x[t, lda * t + k] * W[n, k], one simdgroup per (n, t), lanes stride K
 // in 4-wide loads (coalesced). Threadgroup = 8 simdgroups = 8 outputs; grid (ceil(N / 8), T). bf16 out (ldy stride)
 // or f32 out.

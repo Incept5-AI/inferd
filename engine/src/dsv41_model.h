@@ -184,6 +184,8 @@ struct Dsv41 {
   int pad = 0, max_rows = 0, H = 0, D = 0, NH = 0, V = 0, IH = 0, DI = 0, KSEL = 0;
   // step scratch, sized for max_rows rows
   BufRef tok, posb, st, mixA, mixF, x, xn, f, qa, qn, q, kv, att, oa, ckv, cgt, iq, wpb, wpf;
+  BufRef st2, mixA2, xn2, posb2, rowsel;  // CED: compaction targets (swapped with st / mixA / xn / posb) and kept rows
+  int ced_min = 0, ced_mid = -1;          // CED: rows per item from which it applies (DS_CED, 0 = off); midpoint layer
   BufRef ridx, rw, offs, perm, inv, xs, g1, u3, act, dn, sg, su, sa, so, emb, egkv, egw_rows, egs_rows, egb_rows, lg, lgb, selpool, rlog, iota, rowof;
   BufRef dummy;
   // Per-layer scratch arena (window copies, pending-row copies, index scores and tiles, selections): reset at every
@@ -299,6 +301,17 @@ struct Dsv41 {
     iota = B(RK * 4); rowof = B(RK * 4);  // gather-GEMV indices: b -> b, and b -> b / topk (its row)
     for (size_t b = 0; b < RK; b++) { iota.ptr<uint32_t>()[b] = (uint32_t)b; rowof.ptr<uint32_t>()[b] = (uint32_t)(b / c.topk); }
     dummy = B(1024);
+    if (const char* ce = getenv("DS_CED"); ce && atoi(ce) > 0) {  // CED needs a ratio-1 midpoint that every later layer reads
+      const int mid = c.layers / 2;
+      bool ok = L[mid].src && L[mid].ratio == 1;
+      for (int l = mid + 1; l < c.layers; l++) ok = ok && !L[l].src && !L[l].engram && (L[l].ratio == 0 || c.kv_src[l] == mid);
+      for (int l = mid; l < c.layers; l++) ok = ok && !L[l].engram;
+      if (ok) {
+        ced_min = atoi(ce); ced_mid = mid;
+        st2 = B(R * 4 * H * 2); mixA2 = B(R * 24 * 4); xn2 = B(R * H * 2); posb2 = B(R * 4); rowsel = B(R * 4);
+        fprintf(stderr, "deepseek_v41: CED prefill from %d rows: layers %d.. run on each item's last %d rows\n", ced_min, mid, c.window);
+      } else fprintf(stderr, "deepseek_v41: DS_CED ignored: this layer layout has no CED midpoint\n");
+    }
     // Dense A8 (DS_A8D rows, 0 = off): INT8 copies of the MXFP8 projections with K / 32 in {40, 72, 160, 256} and N % 64 == 0
     if (const char* a8d = getenv("DS_A8D"); a8d && atoi(a8d) > 0) {
       ds_a8d.rows = atoi(a8d); ds_a8d.max_rows = (int)R;
@@ -422,109 +435,13 @@ struct Dsv41 {
   }
 
   struct Item { DsSeq* s; std::vector<int> toks; };
-  // One step over several sequences; writes each item's last-row logits (f32, V each) to out[i * V].
-  void step(std::vector<Item>& items, float* out) {
-    const int n = (int)items.size();
-    std::vector<int> ro(n + 1, 0), pos0(n);
-    for (int i = 0; i < n; i++) { ro[i + 1] = ro[i] + (int)items[i].toks.size(); pos0[i] = items[i].s->pos; }
-    const int R = ro[n];
-    if (R > max_rows) { fprintf(stderr, "deepseek_v41: step of %d rows > %d\n", R, max_rows); abort(); }
-    for (int i = 0; i < n; i++) {
-      DsSeq& s = *items[i].s;
-      if (s.pos + (int)items[i].toks.size() > s.cap) { fprintf(stderr, "deepseek_v41: sequence over its capacity\n"); abort(); }
-      for (int r = 0; r < (int)items[i].toks.size(); r++) {
-        tok.ptr<int>()[ro[i] + r] = items[i].toks[r];
-        posb.ptr<int>()[ro[i] + r] = s.pos + r;
-      }
-      s.hist.insert(s.hist.end(), items[i].toks.begin(), items[i].toks.end());
-    }
-    for (Layer& y : L) if (y.engram) engram_rows(y, items, ro, R);  // host reads first: rows depend only on tokens
-    // One command buffer for the whole step; it is flushed (committed, waited, restarted) only where the host needs
-    // GPU results (index-source layers: the top-k) or before the scratch arena grows, and at the end.
-    id<MTLCommandBuffer> cb = [g.queue commandBuffer];
-    static const bool conc = !getenv("DS_CONC") || atoi(getenv("DS_CONC"));  // DS_CONC=0: serial encoder
-    Enc e(g, cb, conc);
-    int nflush = 0;
-    auto flush = [&] {
-      if (Enc::prof) return;  // PROF_KERNELS: every dispatch already ran on its own
-      e.end(); commit(cb); cb = [g.queue commandBuffer]; e.restart(cb); nflush++;
-    };
+  // KV-source compression of every item's rows (phases P1..P6 of step's per-sequence section; the caller is inside a
+  // phase section). Appends compressed rows and index keys and advances s.G[l].
+  void compress_rows(Enc& e, Layer& y, int l, std::vector<Item>& items, const std::vector<int>& ro, int n) {
+    const int ratio = y.ratio;
+    struct C1 { BufRef cr, ik, ck_, cg_; int G0 = 0, T = 0, ng = 0, nr = 0; bool odd = false; };
+    std::vector<C1> cs(n);
     {
-      struct { int H; } a{H};
-      e.k("ds_embed4").buf(0, tok).buf(1, embed).buf(2, st).args(3, a);
-      e.threads(MTLSizeMake(H, R, 1), MTLSizeMake(256, 1, 1));
-    }
-    bool first = true;
-    static const bool prof = getenv("DS_PROF") != nullptr;
-    double tA = 0, tB = 0, tS = 0, tC = 0;
-    auto now = [] { return CFAbsoluteTimeGetCurrent(); };
-    const double tstep = now();
-    std::vector<std::vector<int>> selv(n);
-    std::vector<BufRef> selb(n);
-    std::vector<int> selsrc(n, -1);
-    std::vector<std::vector<char>> cand(n);
-    std::vector<int> cand_nb(n, 0);
-    for (int l = 0; l < c.layers; l++) {
-      @autoreleasepool {
-        Layer& y = L[l];
-        const int ratio = y.ratio;
-        {  // this layer's scratch: window copies, pending rows, scores (+ GEMM tiles), selections
-          size_t need = 4096 + 2 * ((size_t)R * (4 * H / 512 + 1) * 25 * 4 + 256);  // + hc_mix partials (attention, FFN)
-          {  // + the A8 MoE scratch
-            const size_t RK_ = (size_t)R * c.topk, I_ = c.moe_inter, E_ = 384;
-            need += R * (size_t)H + R * 4 + RK_ * 4 + RK_ * I_ + (I_ / 64) * RK_ * 4 + ((RK_ + 31) / 32 + E_) * 16 * 2 + 16 + 8 * 256;
-          }
-          for (int i = 0; i < n; i++) {
-            const int T = ro[i + 1] - ro[i];
-            need += ((size_t)(std::min(items[i].s->pos, c.window - 1) + T) * D * 2 + 256) + 2 * ((size_t)(T + 1) * D * 2 + 256);
-            if (ratio > 0) {
-              const int ks = c.kv_src[l];
-              const size_t Gs = (size_t)items[i].s->G[ks] + T + 1;
-              need += (size_t)T * Gs * 6 + 1024;
-            }
-          }
-          if (need > arena_cap) flush();  // never re-home the arena under work in flight
-          arena_reserve(need);
-        }
-        double t1 = now();
-        if (y.engram) engram_apply(e, y, R);
-        std::vector<BufRef> sc(n);
-        {
-          struct { int H, iters; float eps, hc_eps; } ma{H, c.hc_iters, c.eps, c.hc_eps};
-          hc_mix(e, y.hcA, mixA, R);
-          struct { int H, first; } ca{H, first ? 1 : 0};
-          e.k("ds_hc_collapse").buf(0, st).buf(1, mixF).buf(2, x).args(3, ca);
-          e.threads(MTLSizeMake(H, R, 1), MTLSizeMake(256, 1, 1));
-          norm(e, x, y.anw, xn, R, H);
-          ds_run_lin(g, e, xn, y.wqa, qa, R);
-          norm(e, qa, y.qnw, qn, R, c.q_lora);
-          ds_run_lin(g, e, qn, y.wqb, q, R);
-          rope_p(e, q, y.freqs, R, NH, D, 0);
-          ds_run_lin(g, e, xn, y.wkv, kv, R);
-          norm(e, kv, y.kvnw, kv, R, D);
-          rope_p(e, kv, y.freqs, R, 1, D, 0);
-          if (y.src) {
-            ds_run_lin(g, e, xn, y.cwkv, ckv, R);
-            if (ratio > 1) ds_run_lin(g, e, xn, y.cwg, cgt, R);
-          }
-          if (y.isrc) {
-            ds_run_lin(g, e, qn, y.iwqb, iq, R);
-            rope_p(e, iq, y.freqs, R, IH, DI, 0);
-            ds_run_lin(g, e, xn, y.iwp, wpb, R);
-            struct { int n; float scale; } wa{R * IH, 1.f / std::sqrt((float)DI * IH)};
-            e.k("ds_bf16_to_f32_scaled").buf(0, wpb).buf(1, wpf).args(2, wa);
-            e.threads(MTLSizeMake(R * IH, 1, 1), MTLSizeMake(256, 1, 1));
-          }
-        }
-        double t2 = now();
-        tA += t2 - t1;
-        // per sequence: compression (KV sources) and index scores (index sources). Phase-major (conc): each phase
-        // runs for every sequence, then one barrier, so many sequences' small kernels overlap.
-        {
-          e.phases_begin();
-          struct C1 { BufRef cr, ik, ck_, cg_; int G0 = 0, T = 0, ng = 0, nr = 0; bool odd = false; };
-          std::vector<C1> cs(n);
-          if (y.src) {
             for (int i = 0; i < n; i++) {
               DsSeq& s = *items[i].s;
               C1& u = cs[i];
@@ -574,6 +491,146 @@ struct Dsv41 {
             e.bar();
             for (int i = 0; i < n; i++) items[i].s->G[l] = cs[i].G0 + cs[i].ng;
           }
+  }
+
+
+  // One step over several sequences; writes each item's last-row logits (f32, V each) to out[i * V].
+  void step(std::vector<Item>& items, float* out) {
+    const int n = (int)items.size();
+    std::vector<int> ro(n + 1, 0), pos0(n);
+    for (int i = 0; i < n; i++) { ro[i + 1] = ro[i] + (int)items[i].toks.size(); pos0[i] = items[i].s->pos; }
+    int R = ro[n];  // CED (below) shrinks it to the kept rows from the midpoint layer on
+    if (R > max_rows) { fprintf(stderr, "deepseek_v41: step of %d rows > %d\n", R, max_rows); abort(); }
+    for (int i = 0; i < n; i++) {
+      DsSeq& s = *items[i].s;
+      if (s.pos + (int)items[i].toks.size() > s.cap) { fprintf(stderr, "deepseek_v41: sequence over its capacity\n"); abort(); }
+      for (int r = 0; r < (int)items[i].toks.size(); r++) {
+        tok.ptr<int>()[ro[i] + r] = items[i].toks[r];
+        posb.ptr<int>()[ro[i] + r] = s.pos + r;
+      }
+      s.hist.insert(s.hist.end(), items[i].toks.begin(), items[i].toks.end());
+    }
+    for (Layer& y : L) if (y.engram) engram_rows(y, items, ro, R);  // host reads first: rows depend only on tokens
+    // One command buffer for the whole step; it is flushed (committed, waited, restarted) only where the host needs
+    // GPU results (index-source layers: the top-k) or before the scratch arena grows, and at the end.
+    id<MTLCommandBuffer> cb = [g.queue commandBuffer];
+    static const bool conc = !getenv("DS_CONC") || atoi(getenv("DS_CONC"));  // DS_CONC=0: serial encoder
+    Enc e(g, cb, conc);
+    int nflush = 0;
+    auto flush = [&] {
+      if (Enc::prof) return;  // PROF_KERNELS: every dispatch already ran on its own
+      e.end(); commit(cb); cb = [g.queue commandBuffer]; e.restart(cb); nflush++;
+    };
+    {
+      struct { int H; } a{H};
+      e.k("ds_embed4").buf(0, tok).buf(1, embed).buf(2, st).args(3, a);
+      e.threads(MTLSizeMake(H, R, 1), MTLSizeMake(256, 1, 1));
+    }
+    // CED (DS_CED=N, opt-in; oMLX's "CED prefill"): items with >= N rows run the decoder half (layers mid .. end, which
+    // read only the midpoint layer's compressed KV) on their last `window` rows. The midpoint layer still compresses
+    // every row; those decoder layers' window starts empty at the kept rows. Not exact: the kept rows' window misses
+    // the dropped rows (the last row's window is complete, the rows before it see fewer decoder-layer rows).
+    std::vector<char> ced(n, 0);
+    bool ced_any = false;
+    if (ced_min > 0 && ced_mid > 0)
+      for (int i = 0; i < n; i++)
+        if (ro[i + 1] - ro[i] >= std::max(ced_min, c.window + 1)) ced[i] = 1, ced_any = true;
+    bool first = true;
+    static const bool prof = getenv("DS_PROF") != nullptr;
+    double tA = 0, tB = 0, tS = 0, tC = 0;
+    auto now = [] { return CFAbsoluteTimeGetCurrent(); };
+    const double tstep = now();
+    std::vector<std::vector<int>> selv(n);
+    std::vector<BufRef> selb(n);
+    std::vector<int> selsrc(n, -1);
+    std::vector<std::vector<char>> cand(n);
+    std::vector<int> cand_nb(n, 0);
+    for (int l = 0; l < c.layers; l++) {
+      @autoreleasepool {
+        Layer& y = L[l];
+        const int ratio = y.ratio;
+        {  // this layer's scratch: window copies, pending rows, scores (+ GEMM tiles), selections
+          size_t need = 4096 + 2 * ((size_t)R * (4 * H / 512 + 1) * 25 * 4 + 256);  // + hc_mix partials (attention, FFN)
+          {  // + the A8 MoE scratch
+            const size_t RK_ = (size_t)R * c.topk, I_ = c.moe_inter, E_ = 384;
+            need += R * (size_t)H + R * 4 + RK_ * 4 + RK_ * I_ + (I_ / 64) * RK_ * 4 + ((RK_ + 31) / 32 + E_) * 16 * 2 + 16 + 8 * 256;
+          }
+          for (int i = 0; i < n; i++) {
+            const int T = ro[i + 1] - ro[i];
+            need += ((size_t)(std::min(items[i].s->pos, c.window - 1) + T) * D * 2 + 256) + 2 * ((size_t)(T + 1) * D * 2 + 256);
+            if (ratio > 0) {
+              const int ks = c.kv_src[l];
+              const size_t Gs = (size_t)items[i].s->G[ks] + T + 1;
+              need += (size_t)T * Gs * 6 + 1024;
+            }
+          }
+          if (need > arena_cap) flush();  // never re-home the arena under work in flight
+          arena_reserve(need);
+        }
+        double t1 = now();
+        bool compressed_early = false;
+        if (y.engram) engram_apply(e, y, R);
+        std::vector<BufRef> sc(n);
+        {
+          struct { int H, iters; float eps, hc_eps; } ma{H, c.hc_iters, c.eps, c.hc_eps};
+          hc_mix(e, y.hcA, mixA, R);
+          struct { int H, first; } ca{H, first ? 1 : 0};
+          e.k("ds_hc_collapse").buf(0, st).buf(1, mixF).buf(2, x).args(3, ca);
+          e.threads(MTLSizeMake(H, R, 1), MTLSizeMake(256, 1, 1));
+          norm(e, x, y.anw, xn, R, H);
+          if (ced_any && l == ced_mid) {  // CED: compress every row now, then keep each CED item's last window rows
+            ds_run_lin(g, e, xn, y.cwkv, ckv, R);  // the midpoint is ratio 1 (no gate)
+            e.phases_begin();
+            compress_rows(e, y, l, items, ro, n);
+            e.phases_end();
+            compressed_early = true;
+            std::vector<int> keep;
+            std::vector<int> ro2(n + 1, 0);
+            for (int i = 0; i < n; i++) {
+              const int T = ro[i + 1] - ro[i], Tk = ced[i] ? c.window : T;
+              for (int r = T - Tk; r < T; r++) keep.push_back(ro[i] + r);
+              ro2[i + 1] = ro2[i] + Tk;
+              if (ced[i]) items[i].s->pos += T - Tk;  // the kept rows' first position (the step end adds Tk)
+            }
+            memcpy(rowsel.ptr<int>(), keep.data(), keep.size() * 4);
+            const int R2 = (int)keep.size();
+            auto gather = [&](BufRef& a, BufRef& b, int words) {
+              struct { int words, rows; } ga{words, R2};
+              e.k("ds_rows_gather").buf(0, a).buf(1, b).buf(2, rowsel).args(3, ga);
+              e.threads(MTLSizeMake(words, R2, 1), MTLSizeMake(256, 1, 1));
+              std::swap(a, b);
+            };
+            gather(st, st2, 4 * H / 2); gather(mixA, mixA2, 24); gather(xn, xn2, H / 2); gather(posb, posb2, 1);
+            ro = ro2; R = R2;
+          }
+          ds_run_lin(g, e, xn, y.wqa, qa, R);
+          norm(e, qa, y.qnw, qn, R, c.q_lora);
+          ds_run_lin(g, e, qn, y.wqb, q, R);
+          rope_p(e, q, y.freqs, R, NH, D, 0);
+          ds_run_lin(g, e, xn, y.wkv, kv, R);
+          norm(e, kv, y.kvnw, kv, R, D);
+          rope_p(e, kv, y.freqs, R, 1, D, 0);
+          if (y.src && !compressed_early) {
+            ds_run_lin(g, e, xn, y.cwkv, ckv, R);
+            if (ratio > 1) ds_run_lin(g, e, xn, y.cwg, cgt, R);
+          }
+          if (y.isrc) {
+            ds_run_lin(g, e, qn, y.iwqb, iq, R);
+            rope_p(e, iq, y.freqs, R, IH, DI, 0);
+            ds_run_lin(g, e, xn, y.iwp, wpb, R);
+            struct { int n; float scale; } wa{R * IH, 1.f / std::sqrt((float)DI * IH)};
+            e.k("ds_bf16_to_f32_scaled").buf(0, wpb).buf(1, wpf).args(2, wa);
+            e.threads(MTLSizeMake(R * IH, 1, 1), MTLSizeMake(256, 1, 1));
+          }
+        }
+        double t2 = now();
+        tA += t2 - t1;
+        // per sequence: compression (KV sources) and index scores (index sources). Phase-major (conc): each phase
+        // runs for every sequence, then one barrier, so many sequences' small kernels overlap.
+        {
+          e.phases_begin();
+          const bool do_compress = !compressed_early;
+          if (y.src && do_compress) compress_rows(e, y, l, items, ro, n);
           if (y.isrc) {  // P7: index scores
             for (int i = 0; i < n; i++) {
               DsSeq& s = *items[i].s;
@@ -610,7 +667,7 @@ struct Dsv41 {
           std::vector<int> nps(n);
           for (int i = 0; i < n; i++) {  // P1: window rows = the kept window + this step's rows
             DsSeq& s = *items[i].s;
-            const int T = ro[i + 1] - ro[i], np = std::min(s.pos, c.window - 1);
+            const int T = ro[i + 1] - ro[i], np = ced[i] && l >= ced_mid ? 0 : std::min(s.pos, c.window - 1);
             nps[i] = np; wbs[i] = tmp((size_t)(np + T) * D * 2);
             copy16(e, s.win[l], wbs[i], (size_t)np * D);
             copy16(e, kv.at((size_t)ro[i] * D * 2), wbs[i].at((size_t)np * D * 2), (size_t)T * D);
