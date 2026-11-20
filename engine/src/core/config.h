@@ -88,7 +88,7 @@ constexpr double kBig = 1e18;
   X(QA8, Correctness, Approx, Atoi, -1, "", -1, 1, "int8-activation prefill GEMM on packed 4-bit weights (>= QA8_MIN rows): -1 auto (NAX, not Flash-Next, not with PF8=1; off for GLM-5.3 unless GLM_A8), 0/1 force") \
   X(PF8, Correctness, Approx, Atoi, -1, "", -1, 1, "rotated int8 prefill GEMM with int8 weight copies: -1 auto (server: by KV room, off where QA8 is on, off for Flash-Next; tools: by machine), 0/1 force") \
   X(MOE_QA8, Correctness, Approx, Atoi, 1, "1; 0 for GLM-5.3 unless GLM_A8", 0, 1, "int8 activations for routed experts (QA8G) from MOE_QA8_MIN rows") \
-  X(GLM_A8, Correctness, Approx, Flag, 0, "", 0, 1, "GLM-5.3: turn on every int8-activation path (W4A8, QA8, QA8G, PF8)") \
+  X(GLM_A8, Correctness, Approx, Flag, 0, "", 0, 1, "GLM-5.3: turn on every int8-activation path (W4A8, QA8, QA8G, PF8). Joins `fast` at P7 (GLM_A8=1)") \
   X(GLM_ROUTER_BF16, Correctness, Approx, Atoi, 0, "", 0, 1, "GLM-5.3: bf16 router logits instead of fp32") \
   X(STATE_BF16, Correctness, Approx, Flag, 0, "", 0, 1, "GDN recurrent state in bf16 instead of fp32 (not lossless)") \
   X(ANE_UNITS, Correctness, Approx, Atoi, 0, "26 on M4 / M4 Pro (<= 20 cores, no NAX), 20 on the 96 GB 30-core M3 Max (27B), 0 elsewhere", 0, 1024, "FFN units split onto the Neural Engine during prefill (fp16 there)") \
@@ -112,13 +112,13 @@ constexpr double kBig = 1e18;
   X(DRAFT_BITS, Correctness, DrafterOnly, Atoi, 4, "", 4, 8, "drafter linears' bits (4 or 8)") \
   X(DRAFT_VOCAB, Correctness, DrafterOnly, Atoi, 0, "", 0, 1 << 20, "drafter head restricted to the first N vocabulary rows (0 off)") \
   X(COPY_DRAFT, Correctness, DrafterOnly, Atoi, 1, "", 0, 1, "context-copy drafts") \
-  X(DS_A8, Correctness, Approx, Atoi, 0, "", 0, 1 << 20, "DeepSeek V4.1: int8-activation expert GEMMs from this many rows (0 off)") \
-  X(DS_A8D, Correctness, Approx, Atoi, 0, "", 0, 1 << 20, "DeepSeek V4.1: int8 activations for the down projection too") \
-  X(DS_CED, Correctness, Approx, Atoi, 0, "", 0, 1 << 20, "DeepSeek V4.1: compressed-cache prefill (CED; never cacheable)") \
+  X(DS_A8, Correctness, Approx, Atoi, 0, "", 0, 1 << 20, "DeepSeek V4.1: int8-activation expert GEMMs from this many rows (0 off). Joins `fast` at P7 (DS_A8=256)") \
+  X(DS_A8D, Correctness, Approx, Atoi, 0, "", 0, 1 << 20, "DeepSeek V4.1: int8 activations for the down projection too, from this many rows. Joins `fast` at P7 (DS_A8D=256)") \
+  X(DS_CED, Correctness, Approx, Atoi, 0, "", 0, 1 << 20, "DeepSeek V4.1: compressed-cache prefill (CED; never cacheable). A separate named option: not in `fast`") \
   X(DS_ATTN_NAX, Correctness, Approx, Atoi, 16, "", 0, 1 << 20, "DeepSeek V4.1: NAX sparse attention (fp16 P) from this many rows (0 off)") \
   X(DS_ATTN_PLO, Correctness, Exact, Flag, 0, "", 0, 1, "DeepSeek V4.1: hi/lo split of P in the NAX attention (closer to fp32)") \
-  X(G5_QA8, Correctness, Approx, Flag, 0, "", 0, 1, "GLM-5.3-Flash: int8-activation GEMMs") \
-  X(G5_MMA, Correctness, Approx, Atoi, 0, "", 0, 1 << 20, "GLM-5.3-Flash: g5s_mla_mma prefill attention from this many rows (16 = the fast option; 0 = g5s_mla_mq)") \
+  X(G5_QA8, Correctness, Approx, Flag, 0, "", 0, 1, "GLM-5.3-Flash: int8-activation GEMMs. Joins `fast` at P7 (G5_QA8=1)") \
+  X(G5_MMA, Correctness, Approx, Atoi, 0, "", 0, 1 << 20, "GLM-5.3-Flash: g5s_mla_mma prefill attention from this many rows (0 = g5s_mla_mq). Joins `fast` at P7 (G5_MMA=16)") \
   X(G5_MMA_P16, Correctness, Approx, Flag, 0, "", 0, 1, "GLM-5.3-Flash g5s_mla_mma: bf16 P instead of the hi/lo split") \
   \
   /* ---- ops / deployment ---- */ \
@@ -497,7 +497,9 @@ inline const std::vector<PresetSet>& preset_exact() {
       {"G5_MMA", "0"}, {"G5_MMA_P16", "0"}};
   return p;
 }
-// fast: today's defaults (an empty layer). P7 decides what it holds once every option has a measured cost.
+// fast: today's defaults (an empty layer) until P7. Decided 20 Nov (main): at P7 `fast` also takes the branch models'
+// approximations that are opt-in today: GLM_A8=1 (GLM-5.3), G5_QA8=1 and G5_MMA=16 (GLM-5.3-Flash), DS_A8=256 and
+// DS_A8D=256 (DeepSeek; row thresholds). DS_CED stays a separate named option, not in `fast`.
 inline const std::vector<PresetSet>& preset_fast() {
   static const std::vector<PresetSet> p = {};
   return p;
