@@ -135,6 +135,7 @@ DEFAULT_TOP_P = float(_gen_default("top_p", lambda v: 0 < v <= 1) or 1.0)
 eos = gen_cfg.get("eos_token_id", gen_cfg.get("text_config", {}).get("eos_token_id", []))
 _end = [tok.convert_tokens_to_ids(t) for t in ("<|im_end|>", "<|eot|>", "<end_of_turn>", "<turn|>") if t in tok.get_vocab()]
 STOP = sorted(set(i for i in (eos if isinstance(eos, list) else [eos]) + _end if i is not None))
+THINK_START = "<think>"
 THINK_END = "</think>"
 
 
@@ -686,6 +687,11 @@ def render(body):
                 "embeds": base64.b64encode(emb).decode()}, thinking
     text = tok.apply_chat_template(body["messages"], tools=tools, add_generation_prompt=agp, tokenize=False,
                                    **extra, **kw)
+    # Templates without an enable_thinking switch that always open a think block (GLM-5.3: "<|assistant|><think>",
+    # reasoning_effort defaulting to max): thinking off = the empty think block GLM templates use for it.
+    if not thinking and agp and not cont and text.endswith(THINK_START) and \
+            "enable_thinking" not in (getattr(tok, "chat_template", None) or ""):
+        text += THINK_END
     if force:
         text += force
     out = {"tokens": encode_cached(text)}
