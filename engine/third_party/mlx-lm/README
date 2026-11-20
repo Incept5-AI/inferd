@@ -1,0 +1,13 @@
+mlx-lm (https://github.com/ml-explore/mlx-lm), Copyright (c) 2023 Apple Inc., MIT License (LICENSE in this directory).
+
+No mlx-lm sources are vendored here. engine/kernels/glm_smla.metal adapts one kernel from mlx-lm:
+
+- Source: mlx_lm/kernels/sparse_mla.py, the "tensor_ops" fused sparse-MLA Metal kernel, at mlx-lm git 56230fa02
+  (0.32.3.dev18).
+- Changes (2026-11-20): keys and values are read by slot from inferd's paged combined latent cache
+  (kc [slot][576]: 512 latent | 64 roped k_pe); queries come from glm_qa [row][64 heads][576]; the selected keys per
+  query row are slots from glm_idx_slots (-1 skips), and the key loop stops at the row's own count; the output goes to
+  glm_ol [row][64 heads][512]; shapes are compile-time constants (R 512, RP 64, TOPK 2048, WN 8). The fragment layout,
+  online softmax and the products are the original's.
+- The other kernels in glm_smla.metal (glm_idx_slots, glm_idx_score_tc, glm_rowgemm / absorb / unembed / router,
+  glm_qpe_copy, glm_dequant_mq) are inferd's own; they reuse the same SmlaFrag fragment layout helper.

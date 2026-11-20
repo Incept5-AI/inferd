@@ -107,6 +107,12 @@ struct Gpu {
     if (resident) { [resident addAllocation:b]; [resident commit]; }
     return b;
   }
+  // With a residency set (RESIDENCY=1, needed once weights are hundreds of GiB: 2026-11-20, DeepSeek V4.1 on the 512 GB
+  // Studio went 0.3 -> 8.6 tok/s), the set keeps every buffer alloc() made: a buffer dropped by its owner stays allocated.
+  // So a model must not allocate per step (keep a scratch arena) and must release() per-request buffers when done.
+  void release(id<MTLBuffer> b) {
+    if (resident && b) { [resident removeAllocation:b]; [resident commit]; }
+  }
 };
 
 // A buffer plus a byte offset: the unit every kernel argument is bound as.

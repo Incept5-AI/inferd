@@ -600,3 +600,27 @@ template [[host_name("moe_router8_t8")]] kernel void moe_router8<8>(device const
     device const bfloat*, device const bfloat*, device float*, constant RouterArgs&, uint, uint, uint);
 
 
+
+// GLM-5.3 (2026-11-20): the four-launch path's plan from routing already made by moe_route_glm (ridx / rw / rsg), so
+// GLM's sigmoid + correction-bias routing feeds moe_gu2 / moe_dn2 unchanged. One threadgroup, 256 threads.
+kernel void moe_plan_given(device const int* ridx [[buffer(0)]], device int* plan [[buffer(1)]],
+                           constant MoePlanArgs& p [[buffer(2)]], uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup short mark[512];
+  const int NU = p.T * p.k;
+  for (int i = tid; i < p.E; i += 256) mark[i] = -1;
+  device int* upick = plan + 1 + NU;
+  for (int i = tid; i < NU * 8; i += 256) upick[i] = -1;
+  threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+  if (tid != 0) return;
+  int c = 0;
+  for (int q = 0; q < NU; q++) {
+    const int e = ridx[q];
+    int u;
+    if (!p.dedup) u = c++;
+    else if (mark[e] < 0) { mark[e] = short(c); u = c++; }
+    else u = mark[e];
+    plan[1 + u] = e;
+    upick[u * 8 + q / p.k] = q % p.k;
+  }
+  plan[0] = c;
+}
