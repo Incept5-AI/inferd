@@ -649,7 +649,7 @@ def cmd_notice(args):
         return 0
     text = open(notice).read()
     bad = 0
-    for f in sorted(glob.glob(os.path.join(kdir, "*.metal")) + glob.glob(os.path.join(engine, "src", "**", "*.h"), recursive=True)):
+    for f in sorted(glob.glob(os.path.join(kdir, "**", "*.metal"), recursive=True) + glob.glob(os.path.join(engine, "src", "**", "*.h"), recursive=True)):
         head = "".join(open(f, errors="replace").readlines()[:40])
         rel = os.path.relpath(f, os.path.join(engine, ".."))
         named = os.path.basename(f) in text or (os.path.basename(f).startswith("mlx_") and f.endswith(".metal"))

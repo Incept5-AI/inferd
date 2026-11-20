@@ -145,7 +145,7 @@ struct RoutePolicy {
   // which has no residual epilogue, so mode 1 goes through `tmp` plus an add.
   int qmv_max = knob::i(KN::QMV_MAX);
   int qmv_rows = knob::i(KN::QMV_ROWS);
-  // W4A8 (kernels/w4a8.metal): 4-bit weights x int8 activations on the integer tensor path for every GEMM with
+  // W4A8 (kernels/linear/w4a8.metal): 4-bit weights x int8 activations on the integer tensor path for every GEMM with
   // M > qmv_max. W4A8=0 turns it off (bf16 activations through MLX's qmm, weights left unflipped).
   bool use_w4a8 = knob::on(KN::W4A8);
   int w4a8_max = knob::i(KN::W4A8_MAX);  // M >= this: MLX qmm (flip-aware; faster from ~256 rows)
@@ -158,11 +158,11 @@ struct RoutePolicy {
   int sg_tiles = knob::i(KN::SG_TILES, cores <= 40);
   int sg_min = knob::i(KN::SG_MIN, sg_tiles ? 6 : 11);  // no neural accelerators: M >= this goes to mlx_qmm_sg
   // (bf16 activations, tile by sg_tile): faster than W4A8 from 12 rows on M3 Ultra and ~13x lower KL on the logits
-  // PF8 (kernels/pf8.metal): -1 auto (the server decides by KV room; tools by machine); see LinearOps.
+  // PF8 (kernels/linear/pf8.metal): -1 auto (the server decides by KV room; tools by machine); see LinearOps.
   int pf8_on = knob::i(KN::PF8);
   int pf8_min = knob::i(KN::PF8_MIN);
   int pf8_tile = knob::i(KN::PF8_TILE);  // 0: 128x128 (8 simdgroups), 1: 64x128, 2: 128x64
-  // QA8 (kernels/qa8.metal): QA8=0/1 forces; -1 = auto (decided by the server / the tools in qa8_auto).
+  // QA8 (kernels/linear/qa8.metal): QA8=0/1 forces; -1 = auto (decided by the server / the tools in qa8_auto).
   int qa8_on = knob::i(KN::QA8);
   int qa8_min = knob::i(KN::QA8_MIN);
   int qa8_tile = knob::i(KN::QA8_TILE);  // index into kQa8Tiles; -1: per machine

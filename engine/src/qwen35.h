@@ -76,7 +76,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling {
   int moe_router_gemm = 64;
   bool glm_a8 = false;  // GLM_A8=1: GLM-5.3's int8-activation paths (off by default: exact)
   int fn_gqmm_bm = 0, fn_qsa_splits = 0, fn_inj_norm = 1;
-  const char* fn_gqmm_sfx = knob::raw(KN::FN_GQMM_SFX);  // experiments: "_w2" / "_n4" tiles (kernels/fnp_gather.metal)
+  const char* fn_gqmm_sfx = knob::raw(KN::FN_GQMM_SFX);  // experiments: "_w2" / "_n4" tiles (kernels/moe/fnp_gather.metal)
   // Flash-Next prefill (2026-11-02 night): GDN conv / recurrence kernels for steps of >= fn_gdn_pf rows (fn_gdn_r
   // value rows per simdgroup); the router as a bf16 GEMM for steps of >= fn_router_gemm rows. 0 turns each off.
   int fn_gdn_pf = 16, fn_gdn_r = 4, fn_router_gemm = 64;
@@ -121,7 +121,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling {
   std::vector<int> cap_layers;
   std::vector<BufRef> tape_x, tape_c, tape_g, tape_b;
   size_t mem_tapes = 0;  // bytes of the GDN verify tapes (enable_spec)
-  // Token trees (TREE, src/tree.h, kernels/tree.metal; 2026-11-02). A sequence with `tree` verifies a draft tree in
+  // Token trees (TREE, src/tree.h, kernels/attn/tree.metal; 2026-11-02). A sequence with `tree` verifies a draft tree in
   // DFS preorder instead of a chain: per row trow (node index, -1 elsewhere), tpar (parent node), tdep (depth), tanc
   // (ancestor mask); apos = the attention position (pos0 - 1 for tree rows: the main kernels see only the committed
   // context, attn_tree the ancestors); seq_len_g / spec_g hide tree sequences from the chain GDN kernels and replays.
@@ -140,7 +140,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling {
   // default since 2026-10-31 (KV8=0: bf16). Gemma-4 defaults to bf16: its attention scale of 1 on normed q/k makes
   // int8 key error flip predictions (KL 1.96 vs 0.06 on a repetition prompt, 2026-11-01).
   bool kv8 = cfg.kv8_wanted();  // GLM: bf16 latent KV
-  // 4-bit KV (KV4=1, opt-in; kernels/core.metal): signed nibbles with KV8's per-(position, kv head) scales, after a
+  // 4-bit KV (KV4=1, opt-in; kernels/common/core.metal): signed nibbles with KV8's per-(position, kv head) scales, after a
   // 256-point Hadamard rotation of K (with the queries) and V (the output is rotated back): KV4_ROT bit 1 K, bit 2 V
   // (default 3). Twice the tokens per GiB of KV8. Every attention path reads it (attn_mpp / attn_shared through
   // S = Q K^T with the int4 K pages as the right operand: the tensor ops take int4 only there).
@@ -249,7 +249,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling {
       // top-1 wrong; garbage text in the server), so neither is used: every multi-row chunk runs on attn_shared
       // (mode 6; attn_gqa when that is unavailable), and the quantized GEMMs take bf16 activations through MLX's
       // kernels: 1..WIDE_MAX (5) rows qmv_wide (wide_route, checked first in gemm()), SG_MIN (6) rows and more the
-      // simdgroup qmm (kernels/mlx_qmm_sg.metal, what mlx_lm runs on these GPUs); 10 and 11 with SG_TILES=0. matmul2d's
+      // simdgroup qmm (kernels/linear/mlx_qmm_sg.metal, what mlx_lm runs on these GPUs); 10 and 11 with SG_TILES=0. matmul2d's
       // int8 path is emulated on Apple9, so W4A8 is unused by default (w4a8_max = SG_MIN below); SG_MIN=0 routes the
       // rows above WIDE_MAX back to W4A8.
       if (!knob::set(KN::W4A8_MAX)) lin.w4a8_max = lin.sg_min > 0 ? lin.sg_min : 1 << 30;
@@ -743,7 +743,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling {
   // Flash-Next MoE in four launches (MOE_V2 = the most rows a step may have, at most 8; 0 off): moe_router16 (all
   // rows at once), moe_plan (routing + the step's unique experts; MOE_DEDUP=0: one slot per pick), moe_gu2 (gate/up
   // SwiGLU, each unique expert's weights read once for every row that picked it, plus the shared expert), moe_dn2
-  // (routed + shared down and the weighted sum) in kernels/moe.metal, instead of ~9 dispatches. Real text: a 4-row
+  // (routed + shared down and the weighted sum) in kernels/moe/moe.metal, instead of ~9 dispatches. Real text: a 4-row
   // verify block picks ~27 distinct experts of 40 (0.68), 8 rows 0.53 (mlx_vlm router, 700 tokens).
   int moe_v2 = 0;
   BufRef moe_act2;  // [8, topk + 1, moe_inter]
@@ -758,7 +758,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling {
   int moe_sort_min = knob::i(KN::MOE_SORT_MIN);  // routed rows from which to sort (fewer: per-row GEMV, faster to ~8 tokens)
   void gqmm(Enc& e, const BufRef& A, const MoeW& W, const BufRef& C, int R);
   // QA8G (2026-11-05): the 35B-A3B's routed experts on int8 activations (one scale per row per 64-group, as QA8) x the
-  // packed 4-bit expert weights (kernels/qa8.metal qa8g_gemm) in every step that takes the sorted path (prefill chunks,
+  // packed 4-bit expert weights (kernels/linear/qa8.metal qa8g_gemm) in every step that takes the sorted path (prefill chunks,
   // verify steps of >= 16 rows), instead of MLX's bf16 gathered qmm: a 1,024-row turn at 8k 386 -> 320 ms, 8 x 8
   // verify rows 67 -> 58 ms (M5 Pro). The four-launch path (<= 8 rows) is unchanged. MOE_QA8=0 off.
   int moe_qa8 = 1, moe_qa8_min = 9, moe_qa8_wm = 1, moe_qa8_wn = 2;  // knobs()
@@ -813,7 +813,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling {
   int nax_tiles = 1;  // most query tiles of any NAX sequence this step
   bool any_mpp = false;  // a verify block goes to attn_mpp this step
   bool any_mpp32 = false;  // a 2..5-row block goes to the 32-row attn_mpp
-  // attn_mpp (kernels/attn_mpp.metal) for verify blocks of mpp_min..8 rows; 2..5-row blocks (several agents) stay on
+  // attn_mpp (kernels/attn/attn_mpp.metal) for verify blocks of mpp_min..8 rows; 2..5-row blocks (several agents) stay on
   // attn_paged_nax, whose 32-row tiles fit them (attn_mpp's 48-row tile was 3-12% slower there). NAX_MPP=0: off.
   bool use_mpp = (knob::on(KN::NAX_MPP)) && cfg.dh == 256 && cfg.hq == 6 * cfg.hkv;
   // 2..5-row blocks (several agents, block 4/5) on the 32-row attn_mpp: 128k x 16 agents 227 -> 196 ms per step,
@@ -854,7 +854,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling {
       const bool ct = use_gqa && use_mpp && !use_cascade && !nax && n > 1 && n <= chunk_tile_max &&
                       pos0 >= chunk_tile_ctx;
       bool fl = use_gqa && !nax && !ct && n >= flash_rows;
-      // Flash-Next (GQ 12): blocks of fn_mpp_min..4 rows on attn_fn (kernels/qwen4.metal), mode 4
+      // Flash-Next (GQ 12): blocks of fn_mpp_min..4 rows on attn_fn (kernels/model/qwen4.metal), mode 4
       const bool fnm = fn_mpp && !fl && !ct && n >= fn_mpp_min && n <= 48 / gq;
       int mode = fl ? 1 : ct ? 6 : fnm ? 4 : n > 1 ? (mppk ? 4 : mpp32 ? 5 : nax ? 3 : 2) : 0;
       // QSA: rows past the dense end attend to their selected groups (mode 7, attn_qsa); the sequence's dense rows
@@ -1053,7 +1053,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling {
   }
   // One decoder layer over the step's T rows from S sequences (batch inputs from set_batch). li: the layer's index
   // in L, or -1 for a layer outside it (the MTP head's), which has no ANE split, capture or PLE.
-  // GLM-5.3 layer (kernels/glm.metal): MLA attention, absorbed for every row, over each row's visible keys or, above
+  // GLM-5.3 layer (kernels/model/glm.metal): MLA attention, absorbed for every row, over each row's visible keys or, above
   // 2048 visible keys, the indexer's top 2048 (full layers select, shared layers reuse the last selection of this step).
   struct GlmArgs {
     int T, max_blocks, proj_stride, qb_stride, lat_off, kpe_off, ik_off, iw_off, iq_off;
@@ -1086,7 +1086,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling {
     static const int tc_rows = knob::i(KN::GLM_TC_ROWS);
     const bool tc = tc_rows > 0 && T >= tc_rows && ly.embed_qd.buf;
     struct { int T, qb_stride; } rg{T, ly.qb.N};
-    if (tc) {  // prefill: tensor-op GEMMs on the bf16 copies (kernels/glm_smla.metal)
+    if (tc) {  // prefill: tensor-op GEMMs on the bf16 copies (kernels/model/glm_smla.metal)
       e.k("glm_qpe_copy").buf(0, glm_qb).buf(1, glm_qa).args(2, rg);
       e.threads(S3(64, NH, T), S3(64, 1, 1));
       e.k("glm_absorb_tc").buf(0, glm_qb).buf(1, ly.embed_qd).buf(2, glm_qa).args(3, rg);
@@ -1103,7 +1103,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling {
           const int R = std::min(G, T - r0);
           int rr[2] = {r0, stride};
           static const int itc = knob::i(KN::GLM_IDX_TC);
-          if (g.nax && itc) {  // tensor-op scores over 16-row blocks of one sequence (kernels/glm_smla.metal)
+          if (g.nax && itc) {  // tensor-op scores over 16-row blocks of one sequence (kernels/model/glm_smla.metal)
             int* rb = glm_rb.ptr<int>() + 2 * r0;
             const int* ts = io.tseq.ptr<int>();
             const int* ps = io.pos.ptr<int>();
@@ -1137,7 +1137,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling {
     {  // split over the keys so a decode step fills the GPU (one threadgroup per row made it 372 ms, 2026-11-20)
       const int S = std::max(1, std::min({64, (glm_attn_tgs + T - 1) / T, (max_ctx + 15) / 16, glm_part_rows / T}));
       // Prefill steps (>= GLM_SMLA_ROWS rows, default 64) on GPUs with neural accelerators: mlx-lm's fused sparse MLA kernel
-      // (kernels/glm_smla.metal, tensor ops; one threadgroup per row and 16 heads, no key split); decode and small steps
+      // (kernels/model/glm_smla.metal, tensor ops; one threadgroup per row and 16 heads, no key split); decode and small steps
       // keep the split kernel below, which fills the GPU at small T.
       static const int smla_rows = knob::i(KN::GLM_SMLA_ROWS);
       if (g.nax && smla_rows > 0 && T >= smla_rows) {

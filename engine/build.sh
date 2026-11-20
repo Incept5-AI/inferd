@@ -31,35 +31,35 @@ not just the Command Line Tools. Install Xcode, then its Metal toolchain once (a
   fi
 fi
 mkdir -p build
-xcrun metal -std=metal4.0 -O3 -c kernels/core.metal -o build/core.air
-xcrun metal -std=metal4.0 -O3 -I third_party/mlx -c kernels/mlx_qmm.metal -o build/mlx_qmm.air
-xcrun metal -std=metal4.0 -O3 -I third_party/mlx -c kernels/qmm_splitk.metal -o build/qmm_splitk.air
-xcrun metal -std=metal4.0 -O3 -I third_party/mlx -c kernels/mlx_qmm_sg.metal -o build/mlx_qmm_sg.air
-xcrun metal -std=metal4.0 -O3 -c kernels/spec.metal -o build/spec.air
-xcrun metal -std=metal4.0 -O3 -I third_party/mlx -c kernels/mlx_attn.metal -o build/mlx_attn.air
-xcrun metal -std=metal4.0 -O3 -I third_party/mlx -c kernels/attn_paged.metal -o build/attn_paged.air
-xcrun metal -std=metal4.0 -O3 -I third_party/mlx -c kernels/mlx_gemm.metal -o build/mlx_gemm.air
-xcrun metal -std=metal4.0 -O3 -I third_party/mlx -c kernels/mlx_gemm_splitk.metal -o build/mlx_gemm_splitk.air
-xcrun metal -std=metal4.0 -O3 -c kernels/w4a8.metal -o build/w4a8.air
-xcrun metal -std=metal4.0 -O3 -c kernels/ane.metal -o build/ane.air
-xcrun metal -std=metal4.0 -O3 -c kernels/attn_mpp.metal -o build/attn_mpp.air
-xcrun metal -std=metal4.0 -O3 -c kernels/moe.metal -o build/moe.air
-xcrun metal -std=metal4.0 -O3 -c kernels/qwen4.metal -o build/qwen4.air
-xcrun metal -std=metal4.0 -O3 -c kernels/qmvb.metal -o build/qmvb.air
-xcrun metal -std=metal4.0 -O3 -I third_party/mlx -c kernels/mlx_gather.metal -o build/mlx_gather.air
-xcrun metal -std=metal4.0 -O3 -I third_party/mlx -c kernels/fnp_gather.metal -o build/fnp_gather.air
-xcrun metal -std=metal4.0 -O3 -c kernels/tree.metal -o build/tree.air
-xcrun metal -std=metal4.0 -O3 -c kernels/pf8.metal -o build/pf8.air
-xcrun metal -std=metal4.0 -O3 -I third_party/mlx -c kernels/qa8.metal -o build/qa8.air
-xcrun metal -std=metal4.0 -O3 -c kernels/glm.metal -o build/glm.air
-xcrun metal -std=metal4.0 -O3 -c kernels/glm_smla.metal -o build/glm_smla.air
-xcrun metal -std=metal4.0 -O3 -c kernels/glm5f.metal -o build/glm5f.air
-xcrun metal -std=metal4.0 -O3 -c kernels/glm5f_mma.metal -o build/glm5f_mma.air
-xcrun metal -std=metal4.0 -O3 -I third_party/mlx -c kernels/a8mx.metal -o build/a8mx.air
-xcrun metal -std=metal4.0 -O3 -c kernels/dsattn_nax.metal -o build/dsattn_nax.air
-xcrun metal -std=metal4.0 -O3 -I third_party/mlx -c kernels/mlx_fpq.metal -o build/mlx_fpq.air
-xcrun metal -std=metal4.0 -O3 -c kernels/dsv41.metal -o build/dsv41.air
-xcrun metal -std=metal4.0 -O3 -I third_party/mlx -c kernels/mlx_fpq_nax.metal -o build/mlx_fpq_nax.air
+xcrun metal -std=metal4.0 -O3 -c kernels/common/core.metal -o build/core.air
+xcrun metal -std=metal4.0 -O3 -I third_party/mlx -c kernels/linear/mlx_qmm.metal -o build/mlx_qmm.air
+xcrun metal -std=metal4.0 -O3 -I third_party/mlx -c kernels/linear/qmm_splitk.metal -o build/qmm_splitk.air
+xcrun metal -std=metal4.0 -O3 -I third_party/mlx -c kernels/linear/mlx_qmm_sg.metal -o build/mlx_qmm_sg.air
+xcrun metal -std=metal4.0 -O3 -c kernels/model/spec.metal -o build/spec.air
+xcrun metal -std=metal4.0 -O3 -I third_party/mlx -c kernels/attn/mlx_attn.metal -o build/mlx_attn.air
+xcrun metal -std=metal4.0 -O3 -I third_party/mlx -c kernels/attn/attn_paged.metal -o build/attn_paged.air
+xcrun metal -std=metal4.0 -O3 -I third_party/mlx -c kernels/linear/mlx_gemm.metal -o build/mlx_gemm.air
+xcrun metal -std=metal4.0 -O3 -I third_party/mlx -c kernels/linear/mlx_gemm_splitk.metal -o build/mlx_gemm_splitk.air
+xcrun metal -std=metal4.0 -O3 -c kernels/linear/w4a8.metal -o build/w4a8.air
+xcrun metal -std=metal4.0 -O3 -c kernels/model/ane.metal -o build/ane.air
+xcrun metal -std=metal4.0 -O3 -c kernels/attn/attn_mpp.metal -o build/attn_mpp.air
+xcrun metal -std=metal4.0 -O3 -c kernels/moe/moe.metal -o build/moe.air
+xcrun metal -std=metal4.0 -O3 -c kernels/model/qwen4.metal -o build/qwen4.air
+xcrun metal -std=metal4.0 -O3 -c kernels/linear/qmvb.metal -o build/qmvb.air
+xcrun metal -std=metal4.0 -O3 -I third_party/mlx -c kernels/moe/mlx_gather.metal -o build/mlx_gather.air
+xcrun metal -std=metal4.0 -O3 -I third_party/mlx -c kernels/moe/fnp_gather.metal -o build/fnp_gather.air
+xcrun metal -std=metal4.0 -O3 -c kernels/attn/tree.metal -o build/tree.air
+xcrun metal -std=metal4.0 -O3 -c kernels/linear/pf8.metal -o build/pf8.air
+xcrun metal -std=metal4.0 -O3 -I third_party/mlx -c kernels/linear/qa8.metal -o build/qa8.air
+xcrun metal -std=metal4.0 -O3 -c kernels/model/glm.metal -o build/glm.air
+xcrun metal -std=metal4.0 -O3 -c kernels/model/glm_smla.metal -o build/glm_smla.air
+xcrun metal -std=metal4.0 -O3 -c kernels/model/glm5f.metal -o build/glm5f.air
+xcrun metal -std=metal4.0 -O3 -c kernels/model/glm5f_mma.metal -o build/glm5f_mma.air
+xcrun metal -std=metal4.0 -O3 -I third_party/mlx -c kernels/moe/a8mx.metal -o build/a8mx.air
+xcrun metal -std=metal4.0 -O3 -c kernels/attn/dsattn_nax.metal -o build/dsattn_nax.air
+xcrun metal -std=metal4.0 -O3 -I third_party/mlx -c kernels/linear/mlx_fpq.metal -o build/mlx_fpq.air
+xcrun metal -std=metal4.0 -O3 -c kernels/model/dsv41.metal -o build/dsv41.air
+xcrun metal -std=metal4.0 -O3 -I third_party/mlx -c kernels/linear/mlx_fpq_nax.metal -o build/mlx_fpq_nax.air
 xcrun metallib build/tree.air build/qmvb.air build/qwen4.air build/mlx_gather.air build/moe.air build/w4a8.air build/ane.air build/attn_mpp.air build/core.air build/mlx_qmm.air build/mlx_qmm_sg.air build/qmm_splitk.air build/spec.air build/mlx_attn.air build/attn_paged.air build/mlx_gemm.air build/mlx_gemm_splitk.air build/fnp_gather.air build/pf8.air build/qa8.air build/glm.air build/glm_smla.air build/glm5f.air build/glm5f_mma.air build/mlx_fpq.air build/mlx_fpq_nax.air build/dsv41.air build/a8mx.air build/dsattn_nax.air -o build/core.metallib
 clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framework IOKit -framework IOSurface tools/decode_test.mm -o build/decode_test
 clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framework IOKit -framework IOSurface tools/server.mm -o build/inferd
@@ -84,8 +84,8 @@ clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framew
 clang++ -std=c++20 -O2 -Isrc tools/spill_test.cc -o build/spill_test
 clang++ -std=c++20 -O2 -Isrc tools/route_test.cc -o build/route_test  # host-only: the GEMM route table vs the pre-P12 chain (P12)
 # Hy4-flash (branch hy4flash): its own metallib (hy4 kernels + core's qmv4/8 + MLX's NAX qmm) and the test tool.
-# kernels/hy4.metal is built without fast math (exact by default: precise exp/rsqrt/sin/cos, no reassociation).
-xcrun metal -std=metal4.0 -O3 -fno-fast-math -I src -c kernels/hy4.metal -o build/hy4.air
+# kernels/model/hy4.metal is built without fast math (exact by default: precise exp/rsqrt/sin/cos, no reassociation).
+xcrun metal -std=metal4.0 -O3 -fno-fast-math -I src -c kernels/model/hy4.metal -o build/hy4.air
 xcrun metallib build/hy4.air build/core.air build/mlx_qmm.air build/moe.air build/mlx_gather.air -o build/hy4.metallib
 clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framework IOKit -framework IOSurface tools/hy4_test.mm -o build/hy4_test
 gate/tools/build.sh  # the gate harness tools: qdump, inv_dump, spec_gtest (refactor P3/P4)

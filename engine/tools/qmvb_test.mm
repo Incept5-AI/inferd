@@ -1,5 +1,5 @@
 // qmvb_test <bits> <M> <N> <K>: random MLX-packed <bits>-bit weights (group 64) and bf16 activations through the
-// qmv<bits> kernel, compared with a CPU reference. Checks the 5/6-bit GEMV (kernels/qmvb.metal).
+// qmv<bits> kernel, compared with a CPU reference. Checks the 5/6-bit GEMV (kernels/linear/qmvb.metal).
 #include <random>
 #include "../src/gpu.h"
 static float bf(uint16_t u) { uint32_t x = (uint32_t)u << 16; float f; memcpy(&f, &x, 4); return f; }

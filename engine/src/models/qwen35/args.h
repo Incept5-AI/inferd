@@ -4,7 +4,7 @@
 #include <cstdint>
 #include "../../ops/linear.h"
 
-// Argument structs; must match kernels/core.metal.
+// Argument structs; must match kernels/common/core.metal.
 struct EmbedArgs { int D; };
 struct NormArgs { int D, in_stride, out_stride; float eps; };
 struct GdnArgs { int S, Hk, Hv, Dk, Dv, conv_dim, proj_stride; float eps; int verify; int sig = 0; };  // sig: sigmoid output gate (Flash-Next)

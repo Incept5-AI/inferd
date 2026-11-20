@@ -9,7 +9,7 @@
 // < 2^-64 (all of them together < 2^-46 for a 248k vocabulary), below anything a sample could show, and leaving them
 // out keeps the work linear in the vocabulary with no sort of the tail. Ties sort by token id.
 //
-// The speculative path (kernels/spec.metal, spec_accept_s) draws from each verify row's top K logits (K = 64 by default,
+// The speculative path (kernels/model/spec.metal, spec_accept_s) draws from each verify row's top K logits (K = 64 by default,
 // SPEC_TOPK=16 for the old set), so it implements this contract exactly when 1 <= top_k <= K; with top_k off and
 // top_p < 1 it places the nucleus against the full softmax normaliser and is exact whenever the nucleus lies within
 // the K candidates, handing any other row to this sampler (Scheduler: host-sampled rows, counted). spec_exact() is the

@@ -543,7 +543,7 @@ template [[host_name("hc_um4")]] kernel void hc_um<4>(device const float*, devic
     device const float*, constant HcUmArgs&, uint2, uint, uint, uint);
 
 // ---- Flash-Next verify attention on the tensor units (FN_MPP; Qwen35::encode_layer) ----
-// attn_mpp (kernels/attn_mpp.metal, written for 6 query heads per kv head) with the group size GQ a template
+// attn_mpp (kernels/attn/attn_mpp.metal, written for 6 query heads per kv head) with the group size GQ a template
 // parameter: Flash-Next's 12 heads per kv head x up to 4 rows = the same 48 packed rows. Rows of mode 4 (set_batch).
 // The packing below is q_pack / q_pack_i8 with GQ in place of 6. Copied rather than edited so the 27B's kernels
 // stay byte-identical.

@@ -163,7 +163,7 @@ struct Qwen35Config {
   // GLM-5.3 (glm_moe_dsa, 2026-11-20): MLA attention on a 576-value latent KV (kv_lora 512 + rope 64), the DSA
   // indexer in the "full" layers (top-k keys per row, shared by the following "shared" layers), sigmoid routing with a
   // correction bias and an ungated shared expert, dense MLPs in the first layers. The engine's shapes are fixed in
-  // kernels/glm.metal; parse_glm refuses anything else. dh / hkv here only size generic scratch (KV is glm-specific).
+  // kernels/model/glm.metal; parse_glm refuses anything else. dh / hkv here only size generic scratch (KV is glm-specific).
   bool glm = false;
   int glm_qlora = 0, glm_dense = 0, glm_dense_inter = 0;
   float glm_route_scale = 1;
@@ -193,7 +193,7 @@ struct Qwen35Config {
                        c["v_head_dim"].i() == 256 && c["index_n_heads"].i() == 32 && c["index_head_dim"].i() == 128 &&
                        c["index_topk"].i() == 2048 && c["n_group"].i() == 1 && c["scoring_func"].s == "sigmoid" &&
                        c["rope_parameters"]["rope_type"].s == "default" && glm_qlora == 2048;
-    if (!shape) bad_config("glm_moe_dsa: only the GLM-5.3 attention shapes are implemented (kernels/glm.metal)");
+    if (!shape) bad_config("glm_moe_dsa: only the GLM-5.3 attention shapes are implemented (kernels/model/glm.metal)");
     for (auto& v : c["indexer_types"].a) glm_full.push_back(v.s == "full");
     if ((int)glm_full.size() != layers || !glm_full[0]) bad_config("indexer_types");
   }

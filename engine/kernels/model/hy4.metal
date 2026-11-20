@@ -805,7 +805,7 @@ kernel void hy_v_gate2(device const float* O [[buffer(0)]], device const uint* k
 }
 
 // ---- MoE decode path on the GPU, no host sync (adapted from glm5flash's g5m_plan / g5m_gu / g5m_dn / g5m_comb,
-// kernels/glm5f.metal 56c5f0f): plan the step's unique experts, then gate/up + clamped SwiGLU and down with each unique
+// kernels/model/glm5f.metal 56c5f0f): plan the step's unique experts, then gate/up + clamped SwiGLU and down with each unique
 // expert's weights read once for all of its picks, then the weighted combine. Picks q = t * K + k.
 // plan: [0] nuniq, [1, 1 + U) uexp, [1 + U, 1 + 2U) ucnt, [1 + 2U, ...) upick [U][R]; U = R * K.
 kernel void hy_xm_plan(device const int* idx [[buffer(0)]], device int* plan [[buffer(1)]],

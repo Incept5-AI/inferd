@@ -12,7 +12,7 @@ inline void Qwen35::encode_gdn(Enc& e, Layer& ly, int T, int S, const GdnArgs& g
   const BufRef& bb = direct ? tape_b[ly.idx] : betabuf;
   const BufRef& tx = direct ? tape_x[ly.idx] : tcopy ? tape_xs : conv_out;
   // Flash-Next prefill (FN_GDN_PF, rows per step from which; 0 off): the conv one thread per (channel, row) and
-  // the recurrence with FN_GDN_R value rows per simdgroup (kernels/qwen4.metal; bit-identical outputs).
+  // the recurrence with FN_GDN_R value rows per simdgroup (kernels/model/qwen4.metal; bit-identical outputs).
   const bool fpf = (cfg.qwen4 || gdn_pf_all) && fn_gdn_pf > 0 && T >= fn_gdn_pf && cfg.ldk == 128 && cfg.ldv % (4 * fn_gdn_r) == 0;
   // Token trees (TREE; never with Flash-Next): tree sequences have their own kernels below, the chain kernels see
   // them as empty (seq_len_g) and are not dispatched at all when every sequence is a tree (an empty dispatch still

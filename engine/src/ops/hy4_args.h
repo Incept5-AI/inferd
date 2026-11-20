@@ -1,4 +1,4 @@
-// Kernel argument structs shared by kernels/hy4.metal and the host (src/ops/*.h, src/hy4.h). Plain ints and floats
+// Kernel argument structs shared by kernels/model/hy4.metal and the host (src/ops/*.h, src/hy4.h). Plain ints and floats
 // only, so the layout is identical in Metal and C++. One struct per op family (refactor/02-ops-kernels.md §2).
 #pragma once
 

@@ -22,14 +22,14 @@ Start with these:
 | `engine/src/qwen35.h` | The model: fused projections, paged KV (32-token blocks, head-plane layout), GDN state slots, ragged steps (`set_batch` + `encode_step`), the kernel routing per M |
 | `engine/src/scheduler.h` | Continuous batching, chunked prefill, the prefix cache (block trie + GDN snapshots), admission, preemption, the draft-block tuner |
 | `engine/src/spill.h` | The SSD tier under the prefix cache (content-addressed blocks, per-chain state files, optional persistence) |
-| `engine/src/dflash.h`, `kernels/spec.metal` | The DFlash2 drafter, speculative verify / accept / replay, speculative sampling |
-| `engine/src/moe.h`, `kernels/moe.metal` | MoE (Qwen3.6-35B-A3B smoke port) |
-| `engine/src/ane.h`, `kernels/ane.metal` | The Neural Engine FFN split for prefill (`ANE_UNITS`) |
+| `engine/src/dflash.h`, `kernels/model/spec.metal` | The DFlash2 drafter, speculative verify / accept / replay, speculative sampling |
+| `engine/src/moe.h`, `kernels/moe/moe.metal` | MoE (Qwen3.6-35B-A3B smoke port) |
+| `engine/src/ane.h`, `kernels/model/ane.metal` | The Neural Engine FFN split for prefill (`ANE_UNITS`) |
 | `engine/src/gpu.h`, `weights.h`, `json.h` | Metal device/pipelines, checkpoint loading (bits detected per tensor), a small JSON parser |
-| `engine/kernels/core.metal` | Our kernels: `qmv4/8`, embeddings, norms, GDN, attention prep, `attn_gqa` + `attn_combine` |
-| `engine/kernels/w4a8.metal` | W4A8 / W8A8 GEMMs: int8 activations × the checkpoint's 4-/8-bit weights on the integer tensor path |
-| `engine/kernels/attn_paged.metal`, `attn_mpp.metal` | Paged NAX verify attention, and the `matmul2d` verify/cascade/chunk-tile attention |
-| `engine/kernels/mlx_*.metal`, `qmm_splitk.metal` | MLX's NAX quantized matmul, bf16 GEMM and flash attention (vendored), plus our split-K derivative |
+| `engine/kernels/common/core.metal` | Our kernels: `qmv4/8`, embeddings, norms, GDN, attention prep, `attn_gqa` + `attn_combine` |
+| `engine/kernels/linear/w4a8.metal` | W4A8 / W8A8 GEMMs: int8 activations × the checkpoint's 4-/8-bit weights on the integer tensor path |
+| `engine/kernels/attn/attn_paged.metal`, `attn_mpp.metal` | Paged NAX verify attention, and the `matmul2d` verify/cascade/chunk-tile attention |
+| `engine/kernels/*/mlx_*.metal`, `linear/qmm_splitk.metal` | MLX's NAX quantized matmul, bf16 GEMM and flash attention (vendored), plus our split-K derivative |
 | `engine/src/ops/route.h`, `linear.h` | The GEMM route table (kernel per row range and weight format, `INFERD_DEBUG` dump) and its Metal dispatch |
 | `engine/third_party/mlx/` | MLX v0.32.3 kernel headers, MIT. Unmodified except for the patches listed in its `README` |
 | `engine/tools/server.mm` → `build/inferd` | The engine as a server on a Unix socket (JSON lines) |
@@ -96,7 +96,7 @@ family is chosen from `config.json`'s `model_type`. They're untuned smoke ports 
 cd engine && ./build.sh
 ```
 
-This compiles every `kernels/*.metal` to `build/core.metallib` (`xcrun metal -std=metal4.0`) and builds the server
+This compiles every `kernels/*/*.metal` to `build/core.metallib` (`xcrun metal -std=metal4.0`) and builds the server
 `build/inferd`; the GPU tools `decode_test`, `spec_test`, `kv_check`, `qsa_bench`, `decode_test_fngemm`,
 `decode_test_qsastats` and `weights_test`; and the host-only tests `grammar_test`, `json_test`, `spill_test` and
 `tree_sim`. It takes about 15 s. `build/` is git-ignored. If you add a new `.metal` file, add it to both

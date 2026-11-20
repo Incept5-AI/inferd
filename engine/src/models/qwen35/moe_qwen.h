@@ -42,7 +42,7 @@ inline void Qwen35::gqmm(Enc& e, const BufRef& A, const MoeW& W, const BufRef& C
       .args(9, W.E);
   const int tiles = (R + bm - 1) / bm + std::min(W.E, R);
   int tgs = bm == 64 ? 128 : 64;
-  if (cfg.qwen4 && fn_gqmm_bm) {  // kernels/fnp_gather.metal shapes: WM x WN simdgroups
+  if (cfg.qwen4 && fn_gqmm_bm) {  // kernels/moe/fnp_gather.metal shapes: WM x WN simdgroups
     const std::string sx = fn_gqmm_sfx ? fn_gqmm_sfx : "";
     tgs = bm == 128 || sx == "_n4" ? 256 : sx == "_w2" ? 128 : bm == 32 ? 64 : tgs;
   }

@@ -1,7 +1,7 @@
 // ds_fwd MODEL_DIR TOKENS OUT_PREFIX [--layers N] [--tables JSON | --engram-off] [--fakequant on|off] [--dump]
 // DeepSeek-V4.1 first light: one prefill of the first sequence in TOKENS ("B T" then rows of ids, T <= 512 so the
 // indexer's top-512 keeps every visible compressed row and attention can be dense), loading one layer at a time
-// (load, run, free), with the first-light kernels of kernels/dsv41.metal. Writes OUT_PREFIX.logits.bin (fp32 [T, V]
+// (load, run, free), with the first-light kernels of kernels/model/dsv41.metal. Writes OUT_PREFIX.logits.bin (fp32 [T, V]
 // for the last 4 positions) and, with --dump, OUT_PREFIX.L<l>.bin = the 4 streams [T, 4, H] bf16 after each layer.
 // Engram rows are pread from the checkpoint's own tables (affine 4-bit g32; 20 Nov: local, the 512 GB Studio holds
 // them; no table servers). --tables gives the hash constants (tools/ds_engram_tables.py). --engram-off skips Engram

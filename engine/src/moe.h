@@ -1,6 +1,6 @@
 // Mixture-of-experts weights (Qwen3.5/3.6 MoE, MLX layout): the routed experts' gate/up fused per expert
 // ([E][2I][K]) and down ([E][H][I]), plus the router with the shared expert's gate as one extra row.
-// Kernels: kernels/moe.metal. These stay unflipped (W4A8 never sees them).
+// Kernels: kernels/moe/moe.metal. These stay unflipped (W4A8 never sees them).
 #pragma once
 #include "weights.h"
 #include "qwen4.h"  // qspec: the MLX group size from config.json

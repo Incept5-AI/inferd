@@ -17,7 +17,7 @@ inline void Qwen35::hyper_pre(Enc& e, const Layer::Hyper& h, int T, bool inject,
   lin.flush_split(e);
   if (!on("hyper")) { pend_for = nullptr; return; }  // SKIP=hyper: timing only
   const int H = cfg.hidden;
-  if (hc2(h, T)) {  // two launches (kernels/qwen4.metal hc_nd, hc_um), with any pending injection folded in
+  if (hc2(h, T)) {  // two launches (kernels/model/qwen4.metal hc_nd, hc_um), with any pending injection folded in
     const bool pend = pend_for == &h;
     if (!pend) flush_inject(e);
     const int NR = cfg.hc_low + (inject ? cfg.hc : 0);

@@ -65,7 +65,7 @@ struct G5Engine {
       }
   }
 
-  // MLX's gathered quantized matmul over expert-sorted rows (kernels/mlx_gather.metal; unflipped weights).
+  // MLX's gathered quantized matmul over expert-sorted rows (kernels/moe/mlx_gather.metal; unflipped weights).
   void gqmm(Enc& e, const BufRef& A, const QW& W, const BufRef& C, int R) {
     const int bm = R / W.E >= 16 ? 64 : 16;
     char nm[40];

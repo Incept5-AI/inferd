@@ -13,7 +13,7 @@
 #include "ctx.h"
 #include "route.h"
 
-// Argument structs; must match the kernels (kernels/core.metal, w4a8.metal and MLX's steel GEMMs).
+// Argument structs; must match the kernels (kernels/common/core.metal, w4a8.metal and MLX's steel GEMMs).
 struct GemmArgs { int M, N, K, xr = 0; };  // xr: XOR mask for flipped 4-bit nibbles (W4A8)
 // MLX steel GEMMSpiltKParams (sic, steel/gemm/params.h)
 struct MlxSplitKParams {
@@ -67,7 +67,7 @@ struct LinearOps : route::RoutePolicy {
     for (const QLinear* q : pf8_list) has4 |= q->bits == 4 && q->K % 256 == 0;
     return g.nax && !no_qa8 && pf8_on <= 0 && has4 ? 1 : 0;
   }
-  // PF8 (kernels/pf8.metal, engine-pf 2026-11-02): for steps of >= PF8_MIN rows (default 512) the linears run as
+  // PF8 (kernels/linear/pf8.metal, engine-pf 2026-11-02): for steps of >= PF8_MIN rows (default 512) the linears run as
   // one int8 x int8 matmul2d over all of K on Hadamard-rotated, per-row-scaled copies (activations rotated and
   // quantized per row per step). The copies are built at load (int8: 2x the 4-bit weights' bytes: 27B +22.7 GiB,
   // Flash-Next ~+3 GiB). Default (server, tools/server.mm): auto for the 27B-class models (on when the KV pool left after
@@ -133,7 +133,7 @@ struct LinearOps : route::RoutePolicy {
     e.k(nm).buf(0, pf8_a).buf(1, W.r8).buf(2, pf8_sx).buf(3, W.r8s).buf(4, C).args(5, ga);
     e.groups(S3((M + TM - 1) / TM, (W.N + TN - 1) / TN), S3(32 * NS));
   }
-  // QA8 (kernels/qa8.metal, engine-a8 2026-11-04; after oMLX 0.7.4's oq_a8_nax, Apache-2.0): prefill GEMMs of >= QA8_MIN
+  // QA8 (kernels/linear/qa8.metal, engine-a8 2026-11-04; after oMLX 0.7.4's oq_a8_nax, Apache-2.0): prefill GEMMs of >= QA8_MIN
   // rows as int8 activations (one scale per row per 64-group, as W4A8) x the checkpoint's own packed 4-bit weights,
   // decoded in registers into 16x32x16 int8 matmul2d fragments. No weight copy (PF8 needs +22.7 GiB on the 27B).
   // QA8=0/1 forces; -1 = auto (decided by the server / the tools in qa8_auto). PF8 takes precedence where it is on.

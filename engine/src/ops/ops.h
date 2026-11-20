@@ -1,4 +1,4 @@
-// Op families for Hy4-flash, shaped like refactor/02-ops-kernels.md §2.4-2.7 (Metal backend; kernels/hy4.metal):
+// Op families for Hy4-flash, shaped like refactor/02-ops-kernels.md §2.4-2.7 (Metal backend; kernels/model/hy4.metal):
 //   StepDev     the ragged step's device tables (inferd SeqWork / Spark StepHost fields)
 //   Ihc         independent hyper-connections (Mhc's sibling: no Sinkhorn, no comb; pre / post / head)
 //   Norm        RMSNorm variants
@@ -288,8 +288,8 @@ class MoeOp {
     mm(g, e, accb, w.lat_up.q, ro, R);
     rmsnorm(e, "bbb", ro, w.norm, out, R, sp.D, sp.eps, 0, 0, &sh);
   }
-  // Steps of > 8 rows: rows sorted by expert on the GPU (main's moe_sort / moe_gather, kernels/moe.metal), MLX's gathered
-  // NAX qmm (kernels/mlx_gather.metal: each expert's weights once per row tile), one command buffer, no host sync.
+  // Steps of > 8 rows: rows sorted by expert on the GPU (main's moe_sort / moe_gather, kernels/moe/moe.metal), MLX's gathered
+  // NAX qmm (kernels/moe/mlx_gather.metal: each expert's weights once per row tile), one command buffer, no host sync.
   // (glm5flash c11ffc2 did the same for GLM-5.3-Flash.)
   BufRef moffs, mperm, minv;
   void reserve_sorted(OpCtx& c) {

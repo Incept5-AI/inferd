@@ -273,7 +273,7 @@ struct QLinear {
   BufRef wq, s, b;
   int ldk = 0;     // a K-slice view (kslice_of): the full matrix's row length (MLX qmm only); 0 = K
   bool flipped = false;  // W4A8/W8A8: values flipped in place to signed (4-bit q ^ 8, 8-bit q ^ 0x80); readers flip back
-  BufRef r8, r8s;  // PF8 (large prefill steps): Hadamard-rotated int8 copy [N][K] and its per-row scales (kernels/pf8.metal)
+  BufRef r8, r8s;  // PF8 (large prefill steps): Hadamard-rotated int8 copy [N][K] and its per-row scales (kernels/linear/pf8.metal)
   int N = 0, K = 0, bits = 4;
 };
 

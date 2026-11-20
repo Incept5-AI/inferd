@@ -76,7 +76,7 @@ inline MxExperts load_mx_experts(Gpu& g, const Checkpoint& ck, const std::string
 }
 
 // C [R, N] = rows of A [R, K] sorted by expert, each times its expert's W^T; offs[e] = the first row of expert e
-// (kernels/moe.metal moe_sort). MLX's fp_gather_qmm_rhs_nax (rows per tile bm 32 or 64).
+// (kernels/moe/moe.metal moe_sort). MLX's fp_gather_qmm_rhs_nax (rows per tile bm 32 or 64).
 inline void mx_gqmm(Gpu& g, Enc& e, const BufRef& A, const MxExperts& W, const BufRef& offs, const BufRef& C, int R) {
   const int bm = R / std::max(W.E, 1) >= 16 ? 64 : 32;
   char name[160];

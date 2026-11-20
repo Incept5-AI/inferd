@@ -231,7 +231,7 @@ measured faster single-stream), fewer dispatches (a decode step is ~1,250 dispat
 ### P1-9. Qwen3.8-Flash-Next
 - **Evidence:** it's the next target model ("inference — vLLM-class concurrency…", CLAUDE.md). The architecture is in
   "The models are both hybrid GDN": 48 layers, 12 attention, 36 GDN, 512 experts top-10, about 3B active. The MoE
-  path already exists for Qwen3.6-35B-A3B (`src/moe.h`, `kernels/moe.metal`: routed GEMV under 128 rows, a counting
+  path already exists for Qwen3.6-35B-A3B (`src/moe.h`, `kernels/moe/moe.metal`: routed GEMV under 128 rows, a counting
   sort plus MLX gather-qmm above). The hypothesis from day 1: the batched MoE kernel, not bandwidth, is the limit, with
   a ceiling of about 1,000 tok/s at B = 16 against 269–324 measured on other Studio engines.
 - **Work:** config/loader for its layout; KV heads 2 × 256 (attention kernels templated on GQ, P1-10); MoE at

@@ -118,7 +118,7 @@ flowchart LR
 | `engine/src/spill.h` | `SpillTier`: content-addressed SSD tier, persistence |
 | `engine/src/ane.h` | `AneFfn`: private AppleNeuralEngine client, MIL program generation, IOSurface buffers |
 | `engine/src/json.h` | minimal JSON parser |
-| `engine/kernels/*.metal` | kernels (section 17) |
+| `engine/kernels/{common,linear,moe,attn,model}/*.metal` | kernels by family (section 17) |
 | `engine/third_party/mlx` | vendored MLX v0.32.3 Metal kernel headers, MIT, with our patches (section 18) |
 | `engine/tools/server.mm` | `inferd` |
 | `engine/tools/decode_test.mm`, `spec_test.mm` | correctness and timing tools (section 20) |
@@ -160,7 +160,7 @@ weights *(study log: "W4A8: int8 activations on the integer tensor path (2026-10
 | MLX `affine_qmm_t_nax` and our `qmm_splitk` | function constant 40 (patched `quantized_nax.h`) |
 | ANE re-quantization kernels | a `flip` argument (8 when flipped) |
 
-The W4A8 epilogue compensates: `Σ (S q + B)(sx xq) = S sx Σ (q−8) xq + (B + 8S) sx Σ xq` (`kernels/w4a8.metal`).
+The W4A8 epilogue compensates: `Σ (S q + B)(sx xq) = S sx Σ (q−8) xq + (B + 8S) sx Σ xq` (`kernels/linear/w4a8.metal`).
 MoE expert stacks are never flipped (W4A8 does not route them). A new kernel that reads `QLinear.wq` and forgets the
 flip reads garbage.
 
@@ -242,7 +242,7 @@ flowchart TD
 
 - **M ≤ 2: `qmv4`/`qmv8`**, our matvec, which reuses each weight read across 2 rows. More rows spill registers (381 ms
   per step at R = 8) *(study log: "Native engine, day 1")*.
-- **3 ≤ M < 256: W4A8/W8A8** (`kernels/w4a8.metal`). `a8_quant` quantizes activations with one int8 scale **per row
+- **3 ≤ M < 256: W4A8/W8A8** (`kernels/linear/w4a8.metal`). `a8_quant` quantizes activations with one int8 scale **per row
   per 64-group** (absmax/127) and also stores `scale·Σq`; the kernel runs `matmul2d` on int8 activations × the
   checkpoint's own signed 4-bit (or 8-bit) weights, one 64-wide K group per `run()`, with the affine epilogue per
   group. Tiles are 16 × 128 for M ≤ 16 and 32 × 128 above. Narrow outputs (the hidden-size N = 5120 outputs give few
@@ -675,7 +675,7 @@ mlx_lm's logits (top-1) *(study log: "Other models on inferd (2026-11-01)")*. No
 | model | what had to change |
 |---|---|
 | **Qwen3.5-9B** | same hybrid; F32 `A_log` (`load_bf16`), GQA 4. attn_mpp / NAX paged attention are GQ = 6 only, so it uses the row and multi-row kernels and flash |
-| **Qwen3.6-35B-A3B** (`qwen3_5_moe`) | `src/moe.h`, `kernels/moe.metal`: router (8-bit) with the shared-expert gate as an extra row, softmax top-8 renormalised, sigmoid-gated shared expert. Below `MOE_SORT_MIN` (128) routed rows a per-row gathered GEMV (`moe_qmv`); above, a counting sort by expert (`moe_sort`, `moe_gather`) and MLX's `affine_gather_qmm_rhs_nax` (`kernels/mlx_gather.metal`) |
+| **Qwen3.6-35B-A3B** (`qwen3_5_moe`) | `src/moe.h`, `kernels/moe/moe.metal`: router (8-bit) with the shared-expert gate as an extra row, softmax top-8 renormalised, sigmoid-gated shared expert. Below `MOE_SORT_MIN` (128) routed rows a per-row gathered GEMV (`moe_qmv`); above, a counting sort by expert (`moe_sort`, `moe_gather`) and MLX's `affine_gather_qmm_rhs_nax` (`kernels/moe/mlx_gather.metal`) |
 | **Muse Glimmer 30B** | separate `gate_proj` interleaved per head into `q_proj` rows so the gated attention applies; centered norms (+1 at load); sandwich norms (`norm_add`); weightless qk-norm with `qk_scale_factor` in the attention scale; NoPE on global layers; scaleless embedding norm; logits × `output_multiplier` then softcap; **sliding window 2048** (`GqaArgs.win` in our kernels, and a window patched into MLX's flash kernel) |
 | **Gemma-4-31B** | sliding layers Dh 256 / 16 KV heads, global layers Dh 512 / 4 KV heads with K = V (no `v_proj`), scaleless V norm, proportional RoPE, no output gate, GELU-tanh MLP, per-layer output scalar, embeddings × bf16(√hidden), attention scale 1, softcap 30, tied LM head; D = 512 kernel instances. **bf16 KV by default**: 8-bit KV flips predictions (KL 1.96 vs 0.06). No sliding-window KV yet (ring blocks would conflict with prefix-cache block sharing), so its KV is ~900 KB per token |
 
@@ -739,21 +739,24 @@ Step by step:
 ## 17. Kernel inventory
 
 All `.metal` files are compiled into one `build/core.metallib` by `engine/build.sh`.
+Since refactor P14 they sit in one directory per op family: `common/` (core.metal: matvecs, norms, GDN, attention,
+activations, until it is split), `linear/` (GEMMs), `moe/`, `attn/`, `model/` (per-model and speculative kernels).
+Each file is still its own `.air`, linked in the same order, and kernel names are unchanged.
 
 | file | contents | when used |
 |---|---|---|
-| `core.metal` | `qmv4`/`qmv8`/`gemv16` matvecs; `qgemm4` (day-1 GEMM); `embed4/8/16`, `embed_ext`; `rmsnorm`, `rmsnorm_a8`, `splitk_res_norm(_a8)`, `rmsnorm_gather`; GDN `gdn_conv`, `gdn_prep`, `gdn_step`, `gdn_out_norm`; `silu_mul`, `silu_mul_a8`, `gelu_mul`, `add_inplace`, `scale_rows`; `attn_prep`, `attn_decode` (v1), `attn_gqa` / `attn_gqa_row` (templated over GQ, Dh), `attn_combine`, `kv_gather`, `attn_gate` | every step |
-| `w4a8.metal` | `w_flip`, `a8_quant`, `w4a8_gemm` instances `w4a8_{8,16,32,40,48}x128`, `w4a8_16x{64,256}`, `w8a8_{16,32}x128` (each for output modes 0–3: write, residual add, float, split-K partial) and simdgroup-count variants `w4a8_*s{1,2,8}` kept for re-tests | GEMMs with 3 ≤ M < 256 (the default uses 16×128 and 32×128) |
-| `qmm_splitk.metal` | split-K quantized GEMM derived from MLX's `qmm_t_nax_tgp_impl`, `splitk_reduce` | narrow outputs on the MLX-qmm path; the reduce also serves W4A8 split-K |
-| `mlx_qmm.metal` | instantiations of MLX's `affine_qmm_t_nax` (4/8-bit, BM 32/64, aligned or not) | M ≥ 256, K-slice views |
-| `mlx_gemm.metal`, `mlx_gemm_splitk.metal` | instantiations of MLX's NAX bf16 GEMM and split-K GEMM | bf16 checkpoints |
-| `mlx_attn.metal` | instantiations of MLX's NAX flash attention for Dh 256 / 128 / 512 (with our window patch) | prefill chunks ≥ 64 rows (mode 1) |
-| `mlx_gather.metal` | instantiations of MLX's `affine_gather_qmm_rhs_nax` | MoE experts, ≥ 128 routed rows |
-| `attn_paged.metal` | `attn_paged_nax` (32/64-row tiles; `x`/`v` variants are timing experiments) | verify blocks when attn_mpp is off (mode 3) |
-| `attn_mpp.metal` | `q_pack`/`q_pack_i8` (48/32), `attn_mpp` instances (48- and 32-row, bf16 / KV8, int8 queries, shared variant `attn_shared`), `q_pack_sh` | verify blocks (modes 4, 5), chunk tiles (mode 6), cascade |
-| `spec.metal` | target side: `capture_cols`, `row_argmax`, `spec_accept`, `spec_accept_s`, `gdn_conv_replay`, `gdn_replay`; drafter: `gather_rows`, `dyn_conv`, `draft_qk`, `draft_attn5/8/8g`, `draft_attn_combine5/8`, `row_top16`, `row_top16_shard`, `top16_merge`, `draft_select` | every speculative cycle |
-| `ane.metal` | `ane_pack_x`, `ane_pack_x8`, `ane_rowscale`, `ane_quant`, `ane_req_rot`, `ane_req_rot_cols`, `ane_join`, `ane_join_s`, `silu_mul2` | Neural Engine split |
-| `moe.metal` | `moe_qmv{4,8}[f]`, `moe_route`, `moe_silu_mul`, `moe_combine`, `moe_sort`, `moe_gather`, `moe_combine_sorted`, `logit_softcap` | MoE models; softcap for Glimmer/Gemma |
+| `common/core.metal` | `qmv4`/`qmv8`/`gemv16` matvecs; `qgemm4` (day-1 GEMM); `embed4/8/16`, `embed_ext`; `rmsnorm`, `rmsnorm_a8`, `splitk_res_norm(_a8)`, `rmsnorm_gather`; GDN `gdn_conv`, `gdn_prep`, `gdn_step`, `gdn_out_norm`; `silu_mul`, `silu_mul_a8`, `gelu_mul`, `add_inplace`, `scale_rows`; `attn_prep`, `attn_decode` (v1), `attn_gqa` / `attn_gqa_row` (templated over GQ, Dh), `attn_combine`, `kv_gather`, `attn_gate` | every step |
+| `linear/w4a8.metal` | `w_flip`, `a8_quant`, `w4a8_gemm` instances `w4a8_{8,16,32,40,48}x128`, `w4a8_16x{64,256}`, `w8a8_{16,32}x128` (each for output modes 0–3: write, residual add, float, split-K partial) and simdgroup-count variants `w4a8_*s{1,2,8}` kept for re-tests | GEMMs with 3 ≤ M < 256 (the default uses 16×128 and 32×128) |
+| `linear/qmm_splitk.metal` | split-K quantized GEMM derived from MLX's `qmm_t_nax_tgp_impl`, `splitk_reduce` | narrow outputs on the MLX-qmm path; the reduce also serves W4A8 split-K |
+| `linear/mlx_qmm.metal` | instantiations of MLX's `affine_qmm_t_nax` (4/8-bit, BM 32/64, aligned or not) | M ≥ 256, K-slice views |
+| `linear/mlx_gemm.metal`, `linear/mlx_gemm_splitk.metal` | instantiations of MLX's NAX bf16 GEMM and split-K GEMM | bf16 checkpoints |
+| `attn/mlx_attn.metal` | instantiations of MLX's NAX flash attention for Dh 256 / 128 / 512 (with our window patch) | prefill chunks ≥ 64 rows (mode 1) |
+| `moe/mlx_gather.metal` | instantiations of MLX's `affine_gather_qmm_rhs_nax` | MoE experts, ≥ 128 routed rows |
+| `attn/attn_paged.metal` | `attn_paged_nax` (32/64-row tiles; `x`/`v` variants are timing experiments) | verify blocks when attn_mpp is off (mode 3) |
+| `attn/attn_mpp.metal` | `q_pack`/`q_pack_i8` (48/32), `attn_mpp` instances (48- and 32-row, bf16 / KV8, int8 queries, shared variant `attn_shared`), `q_pack_sh` | verify blocks (modes 4, 5), chunk tiles (mode 6), cascade |
+| `model/spec.metal` | target side: `capture_cols`, `row_argmax`, `spec_accept`, `spec_accept_s`, `gdn_conv_replay`, `gdn_replay`; drafter: `gather_rows`, `dyn_conv`, `draft_qk`, `draft_attn5/8/8g`, `draft_attn_combine5/8`, `row_top16`, `row_top16_shard`, `top16_merge`, `draft_select` | every speculative cycle |
+| `model/ane.metal` | `ane_pack_x`, `ane_pack_x8`, `ane_rowscale`, `ane_quant`, `ane_req_rot`, `ane_req_rot_cols`, `ane_join`, `ane_join_s`, `silu_mul2` | Neural Engine split |
+| `moe/moe.metal` | `moe_qmv{4,8}[f]`, `moe_route`, `moe_silu_mul`, `moe_combine`, `moe_sort`, `moe_gather`, `moe_combine_sorted`, `logit_softcap` | MoE models; softcap for Glimmer/Gemma |
 
 ## 18. Vendored MLX code and our patches
 

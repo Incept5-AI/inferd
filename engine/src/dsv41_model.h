@@ -1,5 +1,5 @@
 // DeepSeek-V4.1-Flash for serving (2026-11-20): the whole model resident, many sequences per step. Built from the
-// first-light kernels of kernels/dsv41.metal (gated layer by layer against tools/dsv41_ref.py, see tools/ds_fwd.mm);
+// first-light kernels of kernels/model/dsv41.metal (gated layer by layer against tools/dsv41_ref.py, see tools/ds_fwd.mm);
 // numerics are bf16 activations (no QAT fake-quant). Engram tables stay on disk: each step preads only the rows its
 // tokens hash to.
 //
@@ -719,7 +719,7 @@ struct Dsv41 {
             struct { int heads, D, W, K, pos0, wbase; float scale; } aa{NH, D, c.window, has_sel ? KSEL : 0, s.pos, s.pos - np,
                                                                           1.f / std::sqrt((float)D)};
             if (attn_nax_rows > 0 && T >= attn_nax_rows && has_sel && NH % 32 == 0 && D == 512) {
-              // prefill: oMLX's tensor-unit window + top-k attention (kernels/dsattn_nax.metal), 32 heads per threadgroup
+              // prefill: oMLX's tensor-unit window + top-k attention (kernels/attn/dsattn_nax.metal), 32 heads per threadgroup
               struct { int offset, W, ratio, NP, NS, L, K, H; float scale; } na{s.pos, c.window, std::max(ratio, 1),
                   s.G[c.kv_src[l]], np + T, T, KSEL, NH, 1.f / std::sqrt((float)D)};
               e.k(attn_nax_plo ? "ds_attn_nax_plo" : "ds_attn_nax").buf(0, q.at((size_t)ro[i] * NH * D * 2)).buf(1, wb)
@@ -790,7 +790,7 @@ struct Dsv41 {
             mx_gather_qmv(g, e, act, I, y.w2, iota, ridx, dn, RK, dummy);
             cinv = &iota;
           } else if (a8_rows > 0 && RK >= a8_rows && H % 64 == 0 && I == 2304 && H == 5120 && y.w1.bits == 4) {
-            // prefill, A8 (kernels/a8mx.metal, oMLX's INT8-activation sorted gather): int8 token rows once, then the
+            // prefill, A8 (kernels/moe/a8mx.metal, oMLX's INT8-activation sorted gather): int8 token rows once, then the
             // gate/up GEMM with the clamped SwiGLU in its epilogue, int8 hidden rows per 64-group, the down GEMM.
             struct { int R, E; } sa_{RK, E_};
             e.k("moe_sort").buf(0, ridx).buf(1, offs).buf(2, perm).buf(3, inv).args(4, sa_);

@@ -20,9 +20,9 @@
 #include "core/config.h"
 
 struct G5Args { int T, D, H, n, stride; float eps; };
-struct G5Gemm { int M, N, K, xr; };  // = GemmArgs (src/qwen35.h; kernels/core.metal qmv4 / qmv8)
+struct G5Gemm { int M, N, K, xr; };  // = GemmArgs (src/qwen35.h; kernels/common/core.metal qmv4 / qmv8)
 #ifndef INFERD_EMBED_ARGS
-struct EmbedArgs { int D; };  // as src/qwen35.h (kernels/core.metal embed4 / embed8)
+struct EmbedArgs { int D; };  // as src/qwen35.h (kernels/common/core.metal embed4 / embed8)
 #endif
 
 // A quantized weight, possibly a stack [E][N][K] (experts, MultiLinear heads); at(e) is matrix e as a QLinear.
@@ -319,7 +319,7 @@ struct Glm5Flash {
       e.groups(S3((M + R - 1) / R, (W.N + 7) / 8), S3(64));
       return;
     }
-    // QA8 (inferd's int8-activation prefill GEMM on the packed 4-bit weights, kernels/qa8.metal; 1.6x MLX's bf16 qmm
+    // QA8 (inferd's int8-activation prefill GEMM on the packed 4-bit weights, kernels/linear/qa8.metal; 1.6x MLX's bf16 qmm
     // on the Studio at 2,048 rows): an APPROXIMATION (activations rounded to int8 per 64-group), opt-in with G5_QA8=1;
     // steps of >= qa8_min rows when the scratch is reserved (G5Engine).
     if (qa8_cap_rows && M >= qa8_min && M <= qa8_cap_rows && lda == 0 && W.bits == 4 && W.K % 256 == 0 &&

@@ -36,7 +36,7 @@ struct Drafter {
   // between (they can only be rejected drafts; verification is unchanged). DRAFT_VOCAB=0 scores the full vocabulary.
   int dv = 0, tail_lo = 0;
   size_t mem_total = 0, mem_rings = 0;
-  // 8-bit context rings (RING8, default on since 2026-11-04; kernels/spec.metal): int8 K/V + a float scale per
+  // 8-bit context rings (RING8, default on since 2026-11-04; kernels/model/spec.metal): int8 K/V + a float scale per
   // (position, kv head), about half the bytes per state slot. Affects only the drafts (verification keeps the output
   // exact): acceptance unchanged (laptop spec_test 12.34 / 6.52 vs 6.56 tokens per cycle), M6 drafter 2.8 -> 2.3 GiB
   // (+0.5 GiB of KV), M5 Pro 4.4 -> 3.1. RING8=0: bf16 rings.
@@ -264,7 +264,7 @@ struct Drafter {
       const int ng = dr == 5 || (dr == 8 && !grouped) ? 1 : dr / 4;
       const char* ak = dr == 5 ? "draft_attn5" : dr == 8 ? (grouped ? "draft_attn8g" : "draft_attn8") :
                        dr == 12 ? "draft_attn12g" : "draft_attn16g";
-      // DRAFT_ATTN_MMA (default on): blocks of up to 8 rows on simdgroup matrices (kernels/spec.metal draft_attn_mma)
+      // DRAFT_ATTN_MMA (default on): blocks of up to 8 rows on simdgroup matrices (kernels/model/spec.metal draft_attn_mma)
       static const bool mma = knob::on(KN::DRAFT_ATTN_MMA);
       if (mma && dr <= 8 && D == 128 && chunk <= 64 && Hq == 4 * Hkv) {
         e.k(rk(dr == 5 ? "draft_attn_mma5" : "draft_attn_mma8")).buf(0, q).buf(1, kr[l]).buf(2, vr[l])
@@ -327,7 +327,7 @@ struct Drafter {
     e.groups(S3(S), S3(256));
   }
 
-  // Token trees built on the GPU (TREE_GPU=1, kernels/tree.metal tree_build) from this cycle's block, straight into
+  // Token trees built on the GPU (TREE_GPU=1, kernels/attn/tree.metal tree_build) from this cycle's block, straight into
   // the target's verify rows: seqs[i] = {drafter row of its block, target row of its root, pos0, rows}.
   BufRef tinfo;
   void encode_tree(Enc& e, const std::vector<std::array<int, 4>>& seqs, const TreeParams& tp, int L) {

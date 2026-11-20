@@ -1,5 +1,5 @@
 // Qwen3.8-Flash-Next (qwen4_exp) host pieces: mixed-precision linear loading, the n-gram ids of the per-layer
-// embedding (PLE), and its table. Kernels: kernels/qwen4.metal.
+// embedding (PLE), and its table. Kernels: kernels/model/qwen4.metal.
 #pragma once
 #include <cmath>
 #include "weights.h"
