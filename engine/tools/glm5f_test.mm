@@ -1,5 +1,6 @@
 // glm5f_test check <model_dir> <tokens.txt> <out.bin>: GLM-5.3-Flash first light (src/glm5f.h). Writes each sequence's
 // last-token logits as float32 [B][V], the format of decode_test check, for tools/ref_logits.py compare / compare-bin.
+#include <random>
 #include <chrono>
 #include <fstream>
 #include <functional>
@@ -12,6 +13,51 @@ int main(int argc, char** argv) {
   // every sequence prefilled together in ragged chunks of [chunk] rows each (default 256), caches in slots.
   // decode: stepping engine, prefill every sequence (one chunk of T rows each), then argv[5] greedy decode steps
   // over all B sequences together; prints ms per step (G5_PROF=1: per-section wall times).
+  // pfbench: the prefill bar's twin (flash-hy4/scripts/ref_prefill.py): fresh random tokens, a fresh slot, chunked
+  // prefill of [chunk] rows per step through the stepping engine (the server's path), one warm-up first.
+  //   glm5f_test pfbench <model> <T,T,...> <chunk> [B:T,...]
+  if (argc >= 5 && std::string(argv[1]) == "pfbench") {
+    @autoreleasepool {
+      auto list = [](const char* a) { std::vector<std::pair<int, int>> r; std::string s(a);
+        for (size_t i = 0; i < s.size();) { size_t j = s.find(',', i); if (j == std::string::npos) j = s.size();
+          std::string t = s.substr(i, j - i); size_t c = t.find(':');
+          r.push_back(c == std::string::npos ? std::make_pair(1, atoi(t.c_str())) : std::make_pair(atoi(t.c_str()), atoi(t.c_str() + c + 1)));
+          i = j + 1; } return r; };
+      auto runs = list(argv[3]);
+      const int chunk = atoi(argv[4]);
+      if (argc > 5) for (auto& x : list(argv[5])) runs.push_back(x);
+      int maxB = 1, maxT = 1024;
+      for (auto& [b, t] : runs) { maxB = std::max(maxB, b); maxT = std::max(maxT, t); }
+      Gpu g("build/core.metallib");
+      Checkpoint ck(argv[2]);
+      Glm5Flash m(g, ck);
+      G5Engine eng(m, maxB, (maxT + 255) / 256 * 256, maxB * chunk);
+      printf("engine resident: %d layers, %.1f GiB\n", eng.NL, g.dev.currentAllocatedSize / 1073741824.0);
+      std::mt19937 rng(1234);
+      auto one = [&](int B, int T) {
+        std::vector<std::vector<int>> toks(B, std::vector<int>(T));
+        for (auto& r : toks) for (auto& v : r) v = 1000 + (int)(rng() % 99000);
+        for (int b = 0; b < B; b++) eng.reset_slot(b);
+        m.prof.clear();
+        double t0 = now();
+        for (int p = 0; p < T; p += chunk) {
+          std::vector<G5Engine::Work> w;
+          const int n = std::min(chunk, T - p);
+          for (int b = 0; b < B; b++) w.push_back({b, p, toks[b].data() + p, n});
+          eng.step(w);
+        }
+        return now() - t0;
+      };
+      one(1, 1024);
+      for (auto& [B, T] : runs) {
+        const double dt = one(B, T);
+        printf("{\"engine\": \"inferd glm5f\", \"B\": %d, \"T\": %d, \"chunk\": %d, \"s\": %.2f, \"tok_s\": %.1f}\n", B, T, chunk, dt, B * T / dt);
+        fflush(stdout);
+        m.prof_dump("prefill");
+      }
+    }
+    return 0;
+  }
   if (argc >= 5 && std::string(argv[1]) == "decode") {
     @autoreleasepool {
       Gpu g("build/core.metallib");
