@@ -149,27 +149,32 @@ kernel void glm_unembed(device const bfloat* ol [[buffer(0)]],
   out[(size_t)t * NH * DV + h * DV + j] = bfloat(acc);
 }
 
-// MLA attention, one threadgroup (1024 threads = 32 simdgroups x 2 heads) per row. Keys: the row's visible
-// positions 0..pos (cnt[t] < 0) or its cnt[t] selected positions sel[t][*]. Keys are staged 16 at a time in
-// threadgroup memory and shared by all 64 heads. Lane l holds latent dims [16 l, 16 l + 16) and rope dims
-// [2 l, 2 l + 2) of the query and of the output accumulator. Out: ol[t][h][512] bf16.
+// MLA attention, split over the keys (flash-decoding): threadgroup (row t, split sp) of 1024 threads (32 simdgroups x 2
+// heads) takes keys [sp * chunk, min(n, (sp + 1) * chunk)) of the row's n keys: its visible positions 0..pos (cnt[t] < 0)
+// or its cnt[t] selected positions sel[t][*]. Keys are staged 16 at a time in threadgroup memory and shared by all 64
+// heads. Lane l holds latent dims [16 l, 16 l + 16) and rope dims [2 l, 2 l + 2) of the query and of the accumulator.
+// Writes a partial per (t, sp, head): o[512] (unnormalised), m, l -> part[((t * S + sp) * NH + h) * (DL + 2)].
+// glm_attn_comb merges the S partials. 2026-11-20: one threadgroup per row made a decode step 372 ms (79% here).
 constant constexpr int KB = 16;
 kernel void glm_attn(device const bfloat* qa [[buffer(0)]],
                      device const bfloat* kc [[buffer(1)]],
                      device const int* sel [[buffer(2)]],
                      device const int* cnt [[buffer(3)]],
-                     device bfloat* ol [[buffer(4)]],
+                     device float* part [[buffer(4)]],
                      device const int* block_table [[buffer(5)]],
                      device const int* pos [[buffer(6)]],
                      device const int* tseq [[buffer(7)]],
                      constant GlmArgs& a [[buffer(8)]],
-                     uint t [[threadgroup_position_in_grid]],
+                     constant int& S [[buffer(9)]],
+                     uint2 tg [[threadgroup_position_in_grid]],
                      uint tid [[thread_index_in_threadgroup]],
                      uint sg [[simdgroup_index_in_threadgroup]],
                      uint lane [[thread_index_in_simdgroup]]) {
   threadgroup bfloat ks[KB * DK];
+  const int t = tg.x, sp = tg.y;
   const int p = pos[t], sq = tseq[t], c = cnt[t];
   const int n = c < 0 ? p + 1 : c;
+  const int chunk = (n + S - 1) / S, k0 = sp * chunk, k1 = min(n, k0 + chunk);
   float q[2][18], o[2][16], m[2], l[2];
   for (int hh = 0; hh < 2; hh++) {
     device const bfloat* qq = qa + ((size_t)t * NH + 2 * sg + hh) * DK;
@@ -180,8 +185,8 @@ kernel void glm_attn(device const bfloat* qa [[buffer(0)]],
     m[hh] = -INFINITY;
     l[hh] = 0;
   }
-  for (int base = 0; base < n; base += KB) {
-    const int nb = min(KB, n - base);
+  for (int base = k0; base < k1; base += KB) {
+    const int nb = min(KB, k1 - base);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (int e = tid; e < nb * DK; e += 1024) {
       const int kk = e / DK, d = e % DK, i = base + kk;
@@ -194,10 +199,10 @@ kernel void glm_attn(device const bfloat* qa [[buffer(0)]],
       float mb = -INFINITY;
       for (int kk = 0; kk < nb; kk++) {
         threadgroup const bfloat* kr = ks + kk * DK;
-        float part = 0;
-        for (int i = 0; i < 16; i++) part += q[hh][i] * float(kr[16 * lane + i]);
-        part += q[hh][16] * float(kr[DL + 2 * lane]) + q[hh][17] * float(kr[DL + 2 * lane + 1]);
-        sc[kk] = simd_sum(part) * a.scale;
+        float pt = 0;
+        for (int i = 0; i < 16; i++) pt += q[hh][i] * float(kr[16 * lane + i]);
+        pt += q[hh][16] * float(kr[DL + 2 * lane]) + q[hh][17] * float(kr[DL + 2 * lane + 1]);
+        sc[kk] = simd_sum(pt) * a.scale;
         mb = max(mb, sc[kk]);
       }
       const float mn = max(m[hh], mb), al = exp(m[hh] - mn);
@@ -213,10 +218,29 @@ kernel void glm_attn(device const bfloat* qa [[buffer(0)]],
     }
   }
   for (int hh = 0; hh < 2; hh++) {
-    device bfloat* dst = ol + ((size_t)t * NH + 2 * sg + hh) * DL + 16 * lane;
-    const float inv = l[hh] > 0 ? 1.f / l[hh] : 0.f;
-    for (int i = 0; i < 16; i++) dst[i] = bfloat(o[hh][i] * inv);
+    device float* dst = part + ((size_t)(t * S + sp) * NH + 2 * sg + hh) * (DL + 2);
+    for (int i = 0; i < 16; i++) dst[16 * lane + i] = o[hh][i];
+    if (lane == 0) { dst[DL] = m[hh]; dst[DL + 1] = l[hh]; }
   }
+}
+
+// Merge the S partials of (row t, head h): out = sum_s e^(m_s - M) o_s / sum_s e^(m_s - M) l_s, bf16 [t][h][512].
+// grid threads (512, NH, T).
+kernel void glm_attn_comb(device const float* part [[buffer(0)]],
+                          device bfloat* ol [[buffer(1)]],
+                          constant int& S [[buffer(2)]],
+                          uint3 gid [[thread_position_in_grid]]) {
+  const int d = gid.x, h = gid.y, t = gid.z;
+  float M = -INFINITY;
+  for (int s = 0; s < S; s++) M = max(M, part[((size_t)(t * S + s) * NH + h) * (DL + 2) + DL]);
+  float num = 0, den = 0;
+  for (int s = 0; s < S; s++) {
+    device const float* pp = part + ((size_t)(t * S + s) * NH + h) * (DL + 2);
+    const float w = pp[DL] == -INFINITY ? 0.f : exp(pp[DL] - M);
+    num += w * pp[d];
+    den += w * pp[DL + 1];
+  }
+  ol[((size_t)t * NH + h) * DL + d] = bfloat(den > 0 ? num / den : 0.f);
 }
 
 // Indexer scores for rows r0 .. r0 + R - 1: sc[r][j] = sum_h relu(iq[t][h] . ik[slot j]) * iw[t][h], j = 0..pos.

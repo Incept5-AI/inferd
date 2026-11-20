@@ -714,6 +714,8 @@ struct Qwen35 {
       glm_qb = g.alloc((size_t)B * qbn * 2);
       glm_qa = g.alloc((size_t)B * cfg.hq * 576 * 2);
       glm_ol = g.alloc((size_t)B * cfg.hq * 512 * 2);
+      glm_part_rows = std::max(B, 256);  // row x split partials of glm_attn: [rows][64][512 + 2] f32
+      glm_part = g.alloc((size_t)glm_part_rows * cfg.hq * 514 * 4);
       glm_iw = g.alloc((size_t)B * 32 * 4);
       glm_sel = g.alloc((size_t)B * 2048 * 4);
       glm_cnt = g.alloc((size_t)B * 4);
@@ -1066,7 +1068,8 @@ struct Qwen35 {
   // GLM-5.3 scratch: q_a normed [B, 2048]; [q_b | indexer q] [B, 20480]; absorbed queries [B, 64, 576]; latent outputs
   // [B, 64, 512]; indexer head weights [B, 32] f32; selections [B, 2048] / counts [B] (-1: all visible keys);
   // indexer scores (row groups x context, f32).
-  BufRef glm_qr, glm_qb, glm_qa, glm_ol, glm_iw, glm_sel, glm_cnt, glm_sc;
+  BufRef glm_qr, glm_qb, glm_qa, glm_ol, glm_iw, glm_sel, glm_cnt, glm_sc, glm_part;
+  int glm_part_rows = 0, glm_attn_tgs = env_int("GLM_ATTN_TGS", 256);  // threadgroups to aim for in a step's attention
   size_t glm_sc_bytes = 0;
   bool qsa_on = cfg.qsa;
   struct QsaLoc { BufRef raw, pool; };
@@ -2758,9 +2761,14 @@ struct Qwen35 {
         e.groups(S3(T), S3(1024));
       }
     }
-    e.k("glm_attn").buf(0, glm_qa).buf(1, kc[ly.idx]).buf(2, glm_sel).buf(3, glm_cnt).buf(4, glm_ol).buf(5, block_table)
-        .buf(6, pos).buf(7, tseq).args(8, ga);
-    e.groups(S3(T), S3(1024));
+    {  // split over the keys so a decode step fills the GPU (one threadgroup per row made it 372 ms, 2026-11-20)
+      const int S = std::max(1, std::min({64, (glm_attn_tgs + T - 1) / T, (max_ctx + 15) / 16, glm_part_rows / T}));
+      e.k("glm_attn").buf(0, glm_qa).buf(1, kc[ly.idx]).buf(2, glm_sel).buf(3, glm_cnt).buf(4, glm_part)
+          .buf(5, block_table).buf(6, pos).buf(7, tseq).args(8, ga).args(9, S);
+      e.groups(S3(T, S), S3(1024));
+      e.k("glm_attn_comb").buf(0, glm_part).buf(1, glm_ol).args(2, S);
+      e.threads(S3(512, NH, T), S3(256, 1, 1));
+    }
     e.k("glm_unembed").buf(0, glm_ol).buf(1, ly.unembed_out.wq).buf(2, ly.unembed_out.s).buf(3, ly.unembed_out.b)
         .buf(4, act);
     e.threads(S3(256, NH, T), S3(64, 1, 1));
