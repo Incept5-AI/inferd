@@ -143,7 +143,7 @@ struct G5Engine {
            acc = sb((size_t)R * D * 4), ridx = sb((size_t)R * K * 4), rw = sb((size_t)R * K * 4),
            xg = sb((size_t)R * K * D * 2), yg = sb((size_t)R * K * D * 2), rows = sb((size_t)R * K * 4),
            wts = sb((size_t)R * K * 4), gg = sb((size_t)R * K * MI * 2), ug = sb((size_t)R * K * MI * 2),
-           ag = sb((size_t)R * K * MI * 2), plan = sb((size_t)(1 + 2 * R * K + R * K * R) * 4);
+           ag = sb((size_t)R * K * MI * 2), plan = sb(gpu_moe ? (1 + 2 * (size_t)R * K + (size_t)R * K * R) * 4 : 16);  // decode-sized steps only
     auto rmsnorm = [&](Enc& e, const BufRef& in, const BufRef& w, const BufRef& out, int n, int Dn) {
       G5Args a{n, Dn, 0, 0, Dn, m.eps};
       e.k("g5_rmsnorm").buf(0, in).buf(1, w).buf(2, out).args(3, a);
