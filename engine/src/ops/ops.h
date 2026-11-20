@@ -1,0 +1,290 @@
+// Op families for Hy4-flash, shaped like refactor/02-ops-kernels.md §2.4-2.7 (Metal backend; kernels/hy4.metal):
+//   StepDev     the ragged step's device tables (inferd SeqWork / Spark StepHost fields)
+//   Ihc         independent hyper-connections (Mhc's sibling: no Sinkhorn, no comb; pre / post / head)
+//   Norm        RMSNorm variants
+//   LatentMqa   gated MLA with sinks over one shared 576-wide latent row per token (absorbed), dense / window / list
+//   Indexer     KeyPool (r = 4 gated pooling) + IndexScore + TopK (front-packed, ties lowest) over pooled keys
+//   MoeOp       sigmoid+bias router, latent routed experts (host-grouped for now), shared expert, combine norm
+// Every op allocates its scratch in reserve() only (no allocation inside an encode: residency-set rule, 02 §2.9).
+#pragma once
+#include <algorithm>
+#include "base.h"
+
+namespace ops {
+
+// ---- the ragged step
+struct SeqWork {
+  int slot = 0;                   // cache slot (block-table row)
+  int p0 = 0, n = 0;              // positions [p0, p0 + n) this step
+  const std::vector<int>* toks;   // the sequence's ids, at least [0, p0 + n)
+  const std::vector<int>* blocks; // paged cache blocks (32 rows each) of this sequence
+};
+struct StepDev {
+  BufRef tok, rseq, rpos, sp0, sn, btab, mask;
+  int R = 0, S = 0, bstride = 0, maxR = 0, maxS = 0, max_pos = 0;
+  std::vector<int> h_rseq, h_rpos;
+  void reserve(OpCtx& c, int rows, int seqs, int blocks_per_seq) {
+    maxR = rows, maxS = seqs, bstride = blocks_per_seq;
+    tok = c.scratch(rows * 4), rseq = c.scratch(rows * 4), rpos = c.scratch(rows * 4), mask = c.scratch(rows * 4);
+    sp0 = c.scratch(seqs * 4), sn = c.scratch(seqs * 4), btab = c.scratch((size_t)seqs * blocks_per_seq * 4);
+  }
+  // mask[r] = 0 for ids the Engram layers leave out (pad / image / video).
+  void fill(const std::vector<SeqWork>& w, int pad_id, int image_id, int video_id) {
+    S = (int)w.size();
+    R = 0;
+    max_pos = 0;
+    h_rseq.clear();
+    h_rpos.clear();
+    for (int s = 0; s < S; s++) {
+      auto& q = w[s];
+      if (R + q.n > maxR || s >= maxS || (int)q.blocks->size() > bstride) { fprintf(stderr, "step: over capacity\n"); exit(1); }
+      sp0.ptr<int>()[s] = q.p0;
+      sn.ptr<int>()[s] = q.n;
+      for (size_t b = 0; b < q.blocks->size(); b++) btab.ptr<int>()[s * bstride + b] = (*q.blocks)[b];
+      for (int i = 0; i < q.n; i++, R++) {
+        const int id = (*q.toks)[q.p0 + i];
+        tok.ptr<int>()[R] = id;
+        rseq.ptr<int>()[R] = s;
+        rpos.ptr<int>()[R] = q.p0 + i;
+        mask.ptr<int>()[R] = !(id == pad_id || id == image_id || id == video_id);
+        h_rseq.push_back(s);
+        h_rpos.push_back(q.p0 + i);
+      }
+      max_pos = std::max(max_pos, q.p0 + q.n - 1);
+    }
+  }
+  HyStep args() const { return HyStep{R, S, bstride, 0}; }
+};
+
+// ---- RMSNorm. kind: "fbb" (f32 in, bf16 weight, bf16 out), "bbb", "fbf", "bff", "bbf".
+inline void rmsnorm(Enc& e, const char* kind, const BufRef& in, const BufRef& w, const BufRef& out, int R, int D, float eps,
+                    int in_stride = 0, int out_stride = 0, const BufRef* in2 = nullptr) {
+  char nm[32];
+  snprintf(nm, sizeof nm, "hy_rmsnorm_%s", kind);
+  HyNorm a{R, D, in_stride ? in_stride : D, out_stride ? out_stride : D, in2 != nullptr, eps};
+  e.k(nm).buf(0, in).buf(1, w).buf(2, out).args(3, a).buf(4, in2 ? *in2 : in);
+  e.groups(S3(R), S3(256));
+}
+
+// ---- Ihc: HYV4FlashHyperConnection (M = 8: pre + post) and HyperHead (M = 4). X [R][4][D] f32.
+struct IhcSpec { int D; float eps_norm, eps_hc, mag; };
+struct IhcWeights { BufRef fn, base, scale; };
+struct Ihc {
+  IhcSpec sp;
+  void pre(Enc& e, const BufRef& X, const IhcWeights& w, const BufRef& out, const BufRef& post, int R, int M = 8) const {
+    HyHc a{R, sp.D, M, 0, sp.eps_norm, sp.eps_hc, sp.mag, 0};
+    e.k("hy_hc_pre").buf(0, X).buf(1, w.fn).buf(2, w.base).buf(3, w.scale).buf(4, out).buf(5, post).args(6, a);
+    e.groups(S3(R), S3(256));
+  }
+  void post(Enc& e, const BufRef& X, const BufRef& br, const BufRef& post, int R) const {
+    HyEw a{R, sp.D, 0, 0, 0};
+    e.k("hy_hc_post").buf(0, X).buf(1, br).buf(2, post).args(3, a);
+    e.threads(S3(sp.D, R), S3(256));
+  }
+};
+
+// ---- LatentMqa (02 §2.5): Hy4's gated MLA with sinks, absorbed.
+struct LatentSpec {
+  int D = 3072, H = 32, qlora = 1024, dn = 192, dr = 64, dv = 256, dl = 512;
+  float scale = 1 / 16.f, eps = 1e-5f;
+  int width() const { return dl + dr; }
+};
+struct LatentWeights {
+  QW q_a, q_b, kv_a, kv_b, gate, o;
+  BufRef q_a_norm, kv_a_norm, post_norm, sinks;
+};
+struct KeySet {
+  int mode = 0, window = 0;  // 0 dense, 1 window, 2 list (sel / selc per row)
+  BufRef sel, selc;
+  int sel_stride = 0;
+};
+class LatentMqa {
+ public:
+  LatentSpec sp;  // H = the widest layer's head count at reserve()
+  BufRef qa, qr, qb, kva, Q, O, gt, vo, ob;
+  int maxR = 0;
+  void reserve(OpCtx& c, int rows, int Hmax) {
+    maxR = rows;
+    const size_t R = rows;
+    qa = c.scratch(R * sp.qlora * 2), qr = c.scratch(R * sp.qlora * 2);
+    qb = c.scratch(R * Hmax * (sp.dn + sp.dr) * 2), kva = c.scratch(R * sp.width() * 2);
+    Q = c.scratch(R * Hmax * sp.width() * 4), O = c.scratch(R * Hmax * sp.dl * 4);
+    gt = c.scratch(R * Hmax * sp.dv * 2), vo = c.scratch(R * Hmax * sp.dv * 2), ob = c.scratch(R * sp.D * 2);
+  }
+  HyMla args(int R, int H, const KeySet& ks, float scale_or_eps) const {
+    return HyMla{R, H, sp.dn, sp.dr, sp.dv, sp.dl, ks.mode, ks.window, ks.sel_stride, 0, scale_or_eps};
+  }
+  // Projections from the normed input xn [R][D]: q_resid (qr, also the indexer's input), q, latent row source, gate.
+  void project(Gpu& g, Enc& e, const BufRef& xn, const LatentWeights& w, int R) {
+    mm(g, e, xn, w.q_a.q, qa, R);
+    rmsnorm(e, "bbb", qa, w.q_a_norm, qr, R, sp.qlora, sp.eps);
+    mm(g, e, qr, w.q_b.q, qb, R);
+    mm(g, e, xn, w.kv_a.q, kva, R);
+    mm(g, e, xn, w.gate.q, gt, R);
+  }
+  // Latent rows of this step into the paged cache [rows][576] bf16 (normed latent + roped key).
+  void write(Enc& e, const BufRef& cache, const LatentWeights& w, const StepDev& st, const BufRef& inv, int H) {
+    KeySet none;
+    HyMla a = args(st.R, H, none, sp.eps);
+    HyStep sa = st.args();
+    e.k("hy_kv_write").buf(0, kva).buf(1, w.kv_a_norm).buf(2, cache).buf(3, st.rseq).buf(4, st.rpos).buf(5, st.btab)
+        .buf(6, inv).args(7, a).args(8, sa);
+    e.groups(S3(st.R), S3(256));
+  }
+  // Attention over the cache for every row, then the value un-absorb, gate, o_proj and post_proj_norm -> out [R][D] bf16.
+  void attend(Gpu& g, Enc& e, const BufRef& cache, const LatentWeights& w, const StepDev& st, const KeySet& ks,
+              const BufRef& inv, int H, const BufRef& out) {
+    const int R = st.R;
+    HyMla a = args(R, H, ks, sp.scale);
+    HyStep sa = st.args();
+    e.k("hy_q_absorb").buf(0, qb).buf(1, w.kv_b.q.wq).buf(2, w.kv_b.q.s).buf(3, w.kv_b.q.b).buf(4, Q).buf(5, st.rpos)
+        .buf(6, inv).args(7, a);
+    e.groups(S3(H, R), S3(128));
+    e.k("hy_lmqa").buf(0, Q).buf(1, cache).buf(2, O).buf(3, w.sinks).buf(4, st.rseq).buf(5, st.rpos).buf(6, st.btab)
+        .buf(7, ks.mode == 2 ? ks.sel : st.rpos).buf(8, ks.mode == 2 ? ks.selc : st.rpos).args(9, a).args(10, sa);
+    e.groups(S3(H, R), S3(256));
+    e.k("hy_v_gate").buf(0, O).buf(1, w.kv_b.q.wq).buf(2, w.kv_b.q.s).buf(3, w.kv_b.q.b).buf(4, gt).buf(5, vo).args(6, a);
+    e.groups(S3(H, R), S3(256));
+    mm(g, e, vo, w.o.q, ob, R);
+    rmsnorm(e, "bbb", ob, w.post_norm, out, R, sp.D, sp.eps);
+  }
+};
+
+// ---- Indexer (02 §2.6): KeyPool + IndexScore + TopK, Hy4's compressed indexer (HYV4FlashCompressedIndexer).
+struct IndexSpec {
+  int H = 16, Dh = 128, rope = 64, ratio = 4, group_topk = 512, candidate_topk = 2048;
+  float eps = 1e-5f;
+  float wscale() const { return 1.f / sqrtf((float)H) / sqrtf((float)Dh); }
+};
+struct IndexWeights {
+  QW q, w, k;                    // query_projection (q_lora -> H*Dh), head_weight_projection (D -> H), token_key_projection
+  BufRef tk_norm;                // token_key_norm (bf16)
+  BufRef Wv, Wg, ape, key_norm;  // f32: key_value_projection, key_gate_projection [Dh][Dh], intra_group_ape [4][Dh], key_norm
+};
+class Indexer {
+ public:
+  IndexSpec sp;
+  BufRef tkr, iq, iqr, iw, sc, sel, selc;
+  int maxR = 0, Gs = 0;
+  void reserve(OpCtx& c, int rows, int max_ctx) {
+    maxR = rows;
+    Gs = max_ctx / sp.ratio + 1;
+    const size_t R = rows;
+    tkr = c.scratch(R * sp.Dh * 2), iq = c.scratch(R * sp.H * sp.Dh * 2), iqr = c.scratch(R * sp.H * sp.Dh * 4);
+    iw = c.scratch(R * sp.H * 2), sc = c.scratch(R * Gs * 4);
+    sel = c.scratch(R * sp.group_topk * 4), selc = c.scratch(R * 4);
+  }
+  HyIdx args(int R, int S) const {
+    return HyIdx{R, S, sp.H, sp.Dh, sp.rope, Gs, sp.group_topk - 1, sp.group_topk, sp.wscale(), sp.eps};
+  }
+  // Token keys of this step into tk [rows][128] f32 (paged like the latents), then the groups they complete pooled
+  // into gk [groups][128] f32 (8 groups per block).
+  void keys(Gpu& g, Enc& e, const BufRef& xn, const IndexWeights& w, const BufRef& tk, const BufRef& gk, const StepDev& st,
+            const BufRef& inv, int max_rows_per_seq) {
+    HyIdx a = args(st.R, st.S);
+    HyStep sa = st.args();
+    mm(g, e, xn, w.k.q, tkr, st.R);
+    e.k("hy_tk_write").buf(0, tkr).buf(1, w.tk_norm).buf(2, tk).buf(3, st.rseq).buf(4, st.rpos).buf(5, st.btab).args(6, a).args(7, sa);
+    e.groups(S3(st.R), S3(128));
+    e.k("hy_pool").buf(0, tk).buf(1, w.Wv).buf(2, w.Wg).buf(3, w.ape).buf(4, w.key_norm).buf(5, gk).buf(6, st.sp0)
+        .buf(7, st.sn).buf(8, st.btab).buf(9, inv).args(10, a).args(11, sa);
+    e.groups(S3(max_rows_per_seq / 4 + 2, st.S), S3(128));
+  }
+  // Group selection for every row (selc[r] = -1: dense). qr = q_resid [R][q_lora] bf16, xn [R][D] bf16.
+  KeySet select(Gpu& g, Enc& e, const BufRef& qr, const BufRef& xn, const IndexWeights& w, const BufRef& gk,
+                const StepDev& st, const BufRef& inv) {
+    HyIdx a = args(st.R, st.S);
+    HyStep sa = st.args();
+    static const bool force_dense = getenv("HY_FORCE_DENSE") && atoi(getenv("HY_FORCE_DENSE"));  // debug only
+    if (force_dense) { KeySet d; d.mode = 0; return d; }
+    if (st.max_pos >= sp.candidate_topk) {  // some row has more than group_topk - 1 closed groups
+      mm(g, e, qr, w.q.q, iq, st.R);
+      mm(g, e, xn, w.w.q, iw, st.R);
+      e.k("hy_iq_rope").buf(0, iq).buf(1, iqr).buf(2, st.rpos).buf(3, inv).args(4, a);
+      e.threads(S3(sp.Dh, sp.H, st.R), S3(128));
+      e.k("hy_idx_score").buf(0, iqr).buf(1, iw).buf(2, gk).buf(3, sc).buf(4, st.rseq).buf(5, st.rpos).buf(6, st.btab)
+          .args(7, a).args(8, sa);
+      e.threads(S3(std::min(Gs, st.max_pos / sp.ratio + 1), st.R), S3(256));
+    }
+    e.k("hy_idx_top").buf(0, sc).buf(1, sel).buf(2, selc).buf(3, st.rpos).args(4, a);
+    e.groups(S3(st.R), S3(1024));
+    KeySet ks;
+    ks.mode = 2, ks.sel = sel, ks.selc = selc, ks.sel_stride = sp.group_topk;
+    return ks;
+  }
+};
+
+// ---- MoeOp (02 §2.4): Hy4's LatentMoE. Router on the full width (sigmoid + bias, top 16, renormalised, x 3.998);
+// routed experts on the 1536-wide latent between routed_expert_down_proj and routed_expert_up_proj, clamped SwiGLU;
+// shared expert on the full width (plain SwiGLU); combine_output_norm over routed + shared.
+// First cut: experts grouped on the host (one sync per step), MLX qmm per expert; GPU-sorted path later (P23).
+struct MoeSpec { int D = 3072, E = 512, K = 16, I = 1536, L = 1536; float scale = 3.998f, limit = 10.f, eps = 1e-5f; };
+struct MoeWeights {
+  BufRef router, bias;                // bf16 [E][D], f32 [E]
+  QW gu, dn;                          // experts [E][2I][L], [E][L][I]
+  QW sh_g, sh_u, sh_d, lat_dn, lat_up;
+  BufRef norm;
+};
+class MoeOp {
+ public:
+  MoeSpec sp;
+  BufRef ridx, rw, sg, su, sa, sh, lin, acc, accb, ro, rows, wts, xg, gug, act, yg;
+  int maxR = 0;
+  void reserve(OpCtx& c, int rows_) {
+    maxR = rows_;
+    const size_t R = rows_, P = R * sp.K;
+    ridx = c.scratch(P * 4), rw = c.scratch(P * 4);
+    sg = c.scratch(R * sp.I * 2), su = c.scratch(R * sp.I * 2), sa = c.scratch(R * sp.I * 2), sh = c.scratch(R * sp.D * 2);
+    lin = c.scratch(R * sp.L * 2), acc = c.scratch(R * sp.L * 4), accb = c.scratch(R * sp.L * 2), ro = c.scratch(R * sp.D * 2);
+    rows = c.scratch(P * 4), wts = c.scratch(P * 4), xg = c.scratch(P * sp.L * 2), gug = c.scratch(P * 2 * sp.I * 2);
+    act = c.scratch(P * sp.I * 2), yg = c.scratch(P * sp.L * 2);
+  }
+  // Part 1 (one command buffer): router, shared expert, latent down projection.
+  void route(Gpu& g, Enc& e, const BufRef& xn, const MoeWeights& w, int R) {
+    HyMoe a{R, sp.D, sp.E, sp.K, sp.I, 0, 0, 0, sp.scale, sp.limit};
+    e.k("hy_router").buf(0, xn).buf(1, w.router).buf(2, w.bias).buf(3, ridx).buf(4, rw).args(5, a);
+    e.groups(S3(R), S3(256));
+    mm(g, e, xn, w.sh_g.q, sg, R);
+    mm(g, e, xn, w.sh_u.q, su, R);
+    HyEw s{R, sp.I, 0, 0, 0.f};
+    e.k("hy_swiglu").buf(0, sg).buf(1, su).buf(2, sa).args(3, s);
+    e.threads(S3(sp.I, R), S3(256));
+    mm(g, e, sa, w.sh_d.q, sh, R);
+    mm(g, e, xn, w.lat_dn.q, lin, R);
+  }
+  // Part 2 (after the host has read ridx / rw): routed experts, up projection, combine norm -> out [R][D] bf16.
+  void experts(Gpu& g, Enc& e, const MoeWeights& w, int R, const BufRef& out) {
+    std::vector<std::vector<std::pair<int, float>>> by(sp.E);
+    for (int t = 0; t < R; t++)
+      for (int k = 0; k < sp.K; k++) by[ridx.ptr<int>()[t * sp.K + k]].push_back({t, rw.ptr<float>()[t * sp.K + k]});
+    HyEw z{0, 0, R * sp.L, 0, 0};
+    e.k("hy_zero").buf(0, acc).args(1, z);
+    e.threads(S3(R * sp.L), S3(256));
+    size_t off = 0;
+    for (int x = 0; x < sp.E; x++) {
+      const int n = (int)by[x].size();
+      if (!n) continue;
+      for (int i = 0; i < n; i++) { rows.ptr<int>()[off + i] = by[x][i].first; wts.ptr<float>()[off + i] = by[x][i].second; }
+      BufRef rr = rows.at(off * 4), ww = wts.at(off * 4), xx = xg.at(off * sp.L * 2), yy = yg.at(off * sp.L * 2);
+      BufRef g1 = gug.at(off * 2 * sp.I * 2), a1 = act.at(off * sp.I * 2);
+      HyEw ga{0, sp.L, n, 0, 0};
+      e.k("hy_gather").buf(0, lin).buf(1, rr).buf(2, xx).args(3, ga);
+      e.threads(S3(sp.L, n), S3(256));
+      mm(g, e, xx, w.gu.at(x), g1, n);
+      HyEw sa_{n, sp.I, 0, 2 * sp.I, sp.limit};
+      e.k("hy_swiglu").buf(0, g1).buf(1, g1).buf(2, a1).args(3, sa_);
+      e.threads(S3(sp.I, n), S3(256));
+      mm(g, e, a1, w.dn.at(x), yy, n);
+      e.k("hy_scatter").buf(0, yy).buf(1, rr).buf(2, ww).buf(3, acc).args(4, ga);
+      e.threads(S3(sp.L, n), S3(256));
+      off += n;
+    }
+    HyEw cv{0, 0, R * sp.L, 0, 0};
+    e.k("hy_f2b").buf(0, acc).buf(1, accb).args(2, cv);
+    e.threads(S3(R * sp.L), S3(256));
+    mm(g, e, accb, w.lat_up.q, ro, R);
+    rmsnorm(e, "bbb", ro, w.norm, out, R, sp.D, sp.eps, 0, 0, &sh);
+  }
+};
+
+}  // namespace ops
