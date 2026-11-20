@@ -1,0 +1,346 @@
+// GLM-5.3 (glm_moe_dsa): MLA attention on a latent KV, the DSA indexer (top-k key selection), GLM routing.
+// Reference: mlx-lm git 56230fa0 models/{glm_moe_dsa,deepseek_v32,dsa,mla}.py. Shapes (config): 64 heads, q head
+// 192 nope + 64 rope, kv_lora 512, v head 256, indexer 32 heads x 128 (rope on its first 64 dims), top-k 2048.
+// KV planes per layer: kc [slots][576] bf16 = RMSNorm'd latent (512) | roped k_pe (64); full (indexer) layers also
+// ic [slots][128] bf16 = LayerNorm'd, roped indexer key. Slot of (sequence, position): block_table * 32 + pos % 32.
+// Rope is "traditional" (interleaved pairs 2i, 2i+1), freq_i = theta^(-2i / 64), on 64 dims, in every place.
+#include <metal_stdlib>
+using namespace metal;
+
+constant constexpr int BLK = 32;
+constant constexpr int NH = 64, DN = 192, DR = 64, DL = 512, DK = 576, DV = 256;
+constant constexpr int IH = 32, ID = 128, TOPK = 2048;
+
+struct GlmArgs {
+  int T, max_blocks, proj_stride, qb_stride;  // rows; block-table width; proj / q_b row lengths
+  int lat_off, kpe_off, ik_off, iw_off;       // column offsets in proj: latent, k_pe, indexer key, indexer weights
+  int iq_off;                                 // column offset of the indexer queries in the q_b output
+  float theta, scale, eps_lat, eps_ik, iw_scale;
+  int full;                                   // this layer has an indexer
+};
+
+inline size_t slot_of(device const int* bt, int maxb, int seq, int p) {
+  return (size_t)bt[seq * maxb + p / BLK] * BLK + p % BLK;
+}
+inline float2 rope2(float a, float b, int i, int p, float theta) {  // pair i of 32 (dims 2i, 2i+1)
+  const float f = pow(theta, -2.f * i / 64.f), ang = float(p) * f, c = cos(ang), s = sin(ang);
+  return float2(a * c - b * s, a * s + b * c);
+}
+inline float bf(float v) { return float(bfloat(v)); }
+
+// One threadgroup (256 threads) per row: latent RMSNorm -> kc[slot][0:512]; k_pe rope -> kc[slot][512:576];
+// full layers: indexer key LayerNorm (weight, bias) + rope on 64 dims -> ic[slot]; indexer head weights -> iw[t][32].
+kernel void glm_kv_write(device const bfloat* proj [[buffer(0)]],
+                         device const bfloat* lat_w [[buffer(1)]],
+                         device const bfloat* ikn_w [[buffer(2)]],
+                         device const bfloat* ikn_b [[buffer(3)]],
+                         device bfloat* kc [[buffer(4)]],
+                         device bfloat* ic [[buffer(5)]],
+                         device float* iw [[buffer(6)]],
+                         device const int* block_table [[buffer(7)]],
+                         device const int* pos [[buffer(8)]],
+                         device const int* tseq [[buffer(9)]],
+                         constant GlmArgs& a [[buffer(10)]],
+                         uint t [[threadgroup_position_in_grid]],
+                         uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup float red[256];
+  device const bfloat* row = proj + (size_t)t * a.proj_stride;
+  const int p = pos[t];
+  const size_t s = slot_of(block_table, a.max_blocks, tseq[t], p);
+  // latent RMSNorm (512 values, 2 per thread)
+  float v0 = row[a.lat_off + tid], v1 = row[a.lat_off + 256 + tid];
+  red[tid] = v0 * v0 + v1 * v1;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (int w = 128; w > 0; w >>= 1) { if ((int)tid < w) red[tid] += red[tid + w]; threadgroup_barrier(mem_flags::mem_threadgroup); }
+  const float r = rsqrt(red[0] / DL + a.eps_lat);
+  device bfloat* k = kc + s * DK;
+  k[tid] = bfloat(v0 * r * float(lat_w[tid]));
+  k[256 + tid] = bfloat(v1 * r * float(lat_w[256 + tid]));
+  if (tid < 32) {
+    const float2 o = rope2(row[a.kpe_off + 2 * tid], row[a.kpe_off + 2 * tid + 1], tid, p, a.theta);
+    k[DL + 2 * tid] = bfloat(o.x);
+    k[DL + 2 * tid + 1] = bfloat(o.y);
+  }
+  if (!a.full) return;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  // indexer key: LayerNorm over 128 (threads 0..127), rounded to bf16, then rope on dims 0..63
+  threadgroup float kv[ID];
+  float x = tid < ID ? float(row[a.ik_off + tid]) : 0.f;
+  red[tid] = x;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (int w = 128; w > 0; w >>= 1) { if ((int)tid < w) red[tid] += red[tid + w]; threadgroup_barrier(mem_flags::mem_threadgroup); }
+  const float mean = red[0] / ID;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  red[tid] = tid < ID ? (x - mean) * (x - mean) : 0.f;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (int w = 128; w > 0; w >>= 1) { if ((int)tid < w) red[tid] += red[tid + w]; threadgroup_barrier(mem_flags::mem_threadgroup); }
+  const float rs = rsqrt(red[0] / ID + a.eps_ik);
+  if (tid < ID) kv[tid] = bf((x - mean) * rs * float(ikn_w[tid]) + float(ikn_b[tid]));
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  device bfloat* ik = ic + s * ID;
+  if (tid < 32) {
+    const float2 o = rope2(kv[2 * tid], kv[2 * tid + 1], tid, p, a.theta);
+    ik[2 * tid] = bfloat(o.x);
+    ik[2 * tid + 1] = bfloat(o.y);
+  } else if (tid >= 64 && tid < ID) {
+    ik[tid] = bfloat(kv[tid]);
+  }
+  if (tid < IH) iw[t * IH + tid] = bf(float(row[a.iw_off + tid]) * a.iw_scale);
+}
+
+// Queries: per (row, head) rope q_pe (in place in qb) and, full layers, the indexer queries' first 64 dims.
+// grid threads (32, NH + IH, T).
+kernel void glm_q_rope(device bfloat* qb [[buffer(0)]],
+                       device const int* pos [[buffer(1)]],
+                       constant GlmArgs& a [[buffer(2)]],
+                       uint3 gid [[thread_position_in_grid]]) {
+  const int i = gid.x, h = gid.y, t = gid.z;
+  if (h >= NH && !a.full) return;
+  device bfloat* q = h < NH ? qb + (size_t)t * a.qb_stride + h * (DN + DR) + DN
+                            : qb + (size_t)t * a.qb_stride + a.iq_off + (h - NH) * ID;
+  const float2 o = rope2(q[2 * i], q[2 * i + 1], i, pos[t], a.theta);
+  q[2 * i] = bfloat(o.x);
+  q[2 * i + 1] = bfloat(o.y);
+}
+
+// MLX affine 4-bit, group 64: element k of a row is nibble k % 8 of word k / 8; value = q * scale + bias.
+inline float dq4(device const uint* w, device const bfloat* s, device const bfloat* b, int k) {
+  const uint q = (w[k >> 3] >> ((k & 7) * 4)) & 15u;
+  return float(q) * float(s[k >> 6]) + float(b[k >> 6]);
+}
+
+// Absorbed query: qa[t][h][0:512] = embed_q[h] (512 x 192) . q_nope[t][h] (bf16-rounded, as the reference's
+// QuantizedMultiLinear output); qa[t][h][512:576] = q_pe (roped). grid threads (576, NH, T).
+kernel void glm_absorb(device const bfloat* qb [[buffer(0)]],
+                       device const uint* W [[buffer(1)]],
+                       device const bfloat* S [[buffer(2)]],
+                       device const bfloat* B [[buffer(3)]],
+                       device bfloat* qa [[buffer(4)]],
+                       constant GlmArgs& a [[buffer(5)]],
+                       uint3 gid [[thread_position_in_grid]]) {
+  const int c = gid.x, h = gid.y, t = gid.z;
+  device const bfloat* q = qb + (size_t)t * a.qb_stride + h * (DN + DR);
+  device bfloat* o = qa + ((size_t)t * NH + h) * DK;
+  if (c >= DL) { o[c] = q[DN + c - DL]; return; }
+  const size_t r = (size_t)h * DL + c;
+  device const uint* w = W + r * (DN / 8);
+  device const bfloat* s = S + r * (DN / 64);
+  device const bfloat* b = B + r * (DN / 64);
+  float acc = 0;
+  for (int k = 0; k < DN; k++) acc += float(q[k]) * dq4(w, s, b, k);
+  o[c] = bfloat(acc);
+}
+
+// out[t][h * 256 + j] = unembed_out[h] (256 x 512) . ol[t][h]. grid threads (256, NH, T).
+kernel void glm_unembed(device const bfloat* ol [[buffer(0)]],
+                        device const uint* W [[buffer(1)]],
+                        device const bfloat* S [[buffer(2)]],
+                        device const bfloat* B [[buffer(3)]],
+                        device bfloat* out [[buffer(4)]],
+                        uint3 gid [[thread_position_in_grid]]) {
+  const int j = gid.x, h = gid.y, t = gid.z;
+  device const bfloat* x = ol + ((size_t)t * NH + h) * DL;
+  const size_t r = (size_t)h * DV + j;
+  device const uint* w = W + r * (DL / 8);
+  device const bfloat* s = S + r * (DL / 64);
+  device const bfloat* b = B + r * (DL / 64);
+  float acc = 0;
+  for (int k = 0; k < DL; k++) acc += float(x[k]) * dq4(w, s, b, k);
+  out[(size_t)t * NH * DV + h * DV + j] = bfloat(acc);
+}
+
+// MLA attention, one threadgroup (1024 threads = 32 simdgroups x 2 heads) per row. Keys: the row's visible
+// positions 0..pos (cnt[t] < 0) or its cnt[t] selected positions sel[t][*]. Keys are staged 16 at a time in
+// threadgroup memory and shared by all 64 heads. Lane l holds latent dims [16 l, 16 l + 16) and rope dims
+// [2 l, 2 l + 2) of the query and of the output accumulator. Out: ol[t][h][512] bf16.
+constant constexpr int KB = 16;
+kernel void glm_attn(device const bfloat* qa [[buffer(0)]],
+                     device const bfloat* kc [[buffer(1)]],
+                     device const int* sel [[buffer(2)]],
+                     device const int* cnt [[buffer(3)]],
+                     device bfloat* ol [[buffer(4)]],
+                     device const int* block_table [[buffer(5)]],
+                     device const int* pos [[buffer(6)]],
+                     device const int* tseq [[buffer(7)]],
+                     constant GlmArgs& a [[buffer(8)]],
+                     uint t [[threadgroup_position_in_grid]],
+                     uint tid [[thread_index_in_threadgroup]],
+                     uint sg [[simdgroup_index_in_threadgroup]],
+                     uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup bfloat ks[KB * DK];
+  const int p = pos[t], sq = tseq[t], c = cnt[t];
+  const int n = c < 0 ? p + 1 : c;
+  float q[2][18], o[2][16], m[2], l[2];
+  for (int hh = 0; hh < 2; hh++) {
+    device const bfloat* qq = qa + ((size_t)t * NH + 2 * sg + hh) * DK;
+    for (int i = 0; i < 16; i++) q[hh][i] = qq[16 * lane + i];
+    q[hh][16] = qq[DL + 2 * lane];
+    q[hh][17] = qq[DL + 2 * lane + 1];
+    for (int i = 0; i < 16; i++) o[hh][i] = 0;
+    m[hh] = -INFINITY;
+    l[hh] = 0;
+  }
+  for (int base = 0; base < n; base += KB) {
+    const int nb = min(KB, n - base);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int e = tid; e < nb * DK; e += 1024) {
+      const int kk = e / DK, d = e % DK, i = base + kk;
+      const int ps = c < 0 ? i : sel[(size_t)t * TOPK + i];
+      ks[kk * DK + d] = kc[slot_of(block_table, a.max_blocks, sq, ps) * DK + d];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int hh = 0; hh < 2; hh++) {
+      float sc[KB];
+      float mb = -INFINITY;
+      for (int kk = 0; kk < nb; kk++) {
+        threadgroup const bfloat* kr = ks + kk * DK;
+        float part = 0;
+        for (int i = 0; i < 16; i++) part += q[hh][i] * float(kr[16 * lane + i]);
+        part += q[hh][16] * float(kr[DL + 2 * lane]) + q[hh][17] * float(kr[DL + 2 * lane + 1]);
+        sc[kk] = simd_sum(part) * a.scale;
+        mb = max(mb, sc[kk]);
+      }
+      const float mn = max(m[hh], mb), al = exp(m[hh] - mn);
+      l[hh] *= al;
+      for (int i = 0; i < 16; i++) o[hh][i] *= al;
+      for (int kk = 0; kk < nb; kk++) {
+        const float pk = exp(sc[kk] - mn);
+        l[hh] += pk;
+        threadgroup const bfloat* kr = ks + kk * DK + 16 * lane;
+        for (int i = 0; i < 16; i++) o[hh][i] += pk * float(kr[i]);
+      }
+      m[hh] = mn;
+    }
+  }
+  for (int hh = 0; hh < 2; hh++) {
+    device bfloat* dst = ol + ((size_t)t * NH + 2 * sg + hh) * DL + 16 * lane;
+    const float inv = l[hh] > 0 ? 1.f / l[hh] : 0.f;
+    for (int i = 0; i < 16; i++) dst[i] = bfloat(o[hh][i] * inv);
+  }
+}
+
+// Indexer scores for rows r0 .. r0 + R - 1: sc[r][j] = sum_h relu(iq[t][h] . ik[slot j]) * iw[t][h], j = 0..pos.
+// Rows with pos + 1 <= TOPK are skipped (dense). grid threadgroups (ceil(max_ctx / 256), R), 256 threads.
+kernel void glm_idx_score(device const bfloat* qb [[buffer(0)]],
+                          device const bfloat* ic [[buffer(1)]],
+                          device const float* iw [[buffer(2)]],
+                          device float* sc [[buffer(3)]],
+                          device const int* block_table [[buffer(4)]],
+                          device const int* pos [[buffer(5)]],
+                          device const int* tseq [[buffer(6)]],
+                          constant GlmArgs& a [[buffer(7)]],
+                          constant int2& rr [[buffer(8)]],      // (r0, sc row stride)
+                          uint2 tg [[threadgroup_position_in_grid]],
+                          uint tid [[thread_index_in_threadgroup]]) {
+  const int t = rr.x + tg.y, p = pos[t];
+  if (p + 1 <= TOPK) return;
+  const int j = tg.x * 256 + tid;
+  threadgroup float qs[IH * ID];
+  threadgroup float ws[IH];
+  for (int e = tid; e < IH * ID; e += 256) qs[e] = qb[(size_t)t * a.qb_stride + a.iq_off + e];
+  if (tid < IH) ws[tid] = iw[t * IH + tid];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (j > p) return;
+  device const bfloat* k = ic + slot_of(block_table, a.max_blocks, tseq[t], j) * ID;
+  float kv[ID];
+  for (int d = 0; d < ID; d++) kv[d] = k[d];
+  float tot = 0;
+  for (int h = 0; h < IH; h++) {
+    float d0 = 0;
+    for (int d = 0; d < ID; d++) d0 += qs[h * ID + d] * kv[d];
+    tot += max(d0, 0.f) * ws[h];
+  }
+  sc[(size_t)tg.y * rr.y + j] = tot;
+}
+
+// Top-TOPK positions of each row's scores (radix select on the order-preserving uint of the float), one threadgroup
+// (1024 threads) per row. Rows with pos + 1 <= TOPK: cnt = -1 (attend to every visible key).
+inline uint ordkey(float f) { const uint u = as_type<uint>(f); return (u & 0x80000000u) ? ~u : (u | 0x80000000u); }
+kernel void glm_topk(device const float* sc [[buffer(0)]],
+                     device int* sel [[buffer(1)]],
+                     device int* cnt [[buffer(2)]],
+                     device const int* pos [[buffer(3)]],
+                     constant int2& rr [[buffer(4)]],
+                     uint r [[threadgroup_position_in_grid]],
+                     uint tid [[thread_index_in_threadgroup]]) {
+  const int t = rr.x + r, n = pos[t] + 1;
+  if (n <= TOPK) { if (tid == 0) cnt[t] = -1; return; }
+  device const float* s = sc + (size_t)r * rr.y;
+  threadgroup atomic_uint hist[256];
+  threadgroup uint pre[2];  // prefix found so far, how many still needed among keys with that prefix
+  threadgroup atomic_int nout;
+  if (tid == 0) { pre[0] = 0; pre[1] = TOPK; atomic_store_explicit(&nout, 0, memory_order_relaxed); }
+  for (int shift = 24; shift >= 0; shift -= 8) {
+    if (tid < 256) atomic_store_explicit(&hist[tid], 0, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint mask = shift == 24 ? 0u : (0xffffffffu << (shift + 8)), pf = pre[0];
+    for (int j = tid; j < n; j += 1024) {
+      const uint k = ordkey(s[j]);
+      if ((k & mask) == pf) atomic_fetch_add_explicit(&hist[(k >> shift) & 255], 1, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+      uint need = pre[1], acc = 0;
+      int b = 255;
+      for (; b > 0; b--) {
+        const uint h = atomic_load_explicit(&hist[b], memory_order_relaxed);
+        if (acc + h >= need) break;
+        acc += h;
+      }
+      pre[0] = pf | ((uint)b << shift);
+      pre[1] = need - acc;  // still needed among keys equal to the prefix (on the last pass: the threshold value)
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  const uint thr = pre[0], ties = pre[1];
+  threadgroup atomic_int ntie;
+  if (tid == 0) atomic_store_explicit(&ntie, 0, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (int j = tid; j < n; j += 1024) {
+    const uint k = ordkey(s[j]);
+    bool take = k > thr;
+    if (k == thr) take = atomic_fetch_add_explicit(&ntie, 1, memory_order_relaxed) < (int)ties;
+    if (take) sel[(size_t)t * TOPK + atomic_fetch_add_explicit(&nout, 1, memory_order_relaxed)] = j;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid == 0) cnt[t] = atomic_load_explicit(&nout, memory_order_relaxed);
+}
+
+// GLM routing (noaux_tc, n_group 1): logits rounded to bf16 (the reference's bf16 matmul), s = sigmoid; pick the
+// top k of s + bias; weights = s / sum(picked s) * scale; the shared expert ungated (sgate = 1). One simdgroup per row.
+struct GlmRouteArgs { int E, k, stride; float scale; };
+kernel void moe_route_glm(device const float* logits [[buffer(0)]],
+                          device int* idx [[buffer(1)]],
+                          device float* wt [[buffer(2)]],
+                          device float* sgate [[buffer(3)]],
+                          device const float* bias [[buffer(4)]],
+                          constant GlmRouteArgs& p [[buffer(5)]],
+                          uint t [[threadgroup_position_in_grid]],
+                          uint lane [[thread_index_in_simdgroup]]) {
+  device const float* lg = logits + (size_t)t * p.stride;
+  constexpr int MAXV = 16;
+  float sv[MAXV], v[MAXV];
+  const int per = (p.E + 31) / 32;
+  for (int i = 0; i < per; i++) {
+    const int c = i * 32 + lane;
+    sv[i] = c < p.E ? 1.f / (1.f + exp(-bf(lg[c]))) : 0.f;
+    v[i] = c < p.E ? sv[i] + bias[c] : -INFINITY;
+  }
+  float tot = 0;
+  for (int j = 0; j < p.k; j++) {
+    float best = -INFINITY, bs = 0;
+    int bi = 1 << 30;
+    for (int i = 0; i < per; i++)
+      if (v[i] > best) { best = v[i]; bi = i * 32 + lane; bs = sv[i]; }
+    const float mx = simd_max(best);
+    const int who = simd_min(best == mx ? bi : 1 << 30);
+    const float s = simd_shuffle(bs, (ushort)(who & 31));
+    if ((who & 31) == (int)lane) v[who / 32] = -INFINITY;
+    tot += s;
+    if (lane == 0) { idx[t * p.k + j] = who; wt[t * p.k + j] = s; }
+  }
+  if (lane == 0) {
+    for (int j = 0; j < p.k; j++) wt[t * p.k + j] = wt[t * p.k + j] / tot * p.scale;
+    sgate[t] = 1.f;
+  }
+}

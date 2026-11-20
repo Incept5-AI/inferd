@@ -5,6 +5,7 @@
 #include <unistd.h>
 #include <dirent.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <cerrno>
 #include <cmath>
 #include <fstream>
@@ -53,6 +54,7 @@ struct TensorInfo {
 
 struct Checkpoint {
   std::string dir;
+  bool nocache = false;  // read past the unified buffer cache (F_NOCACHE): see index_file
   std::map<std::string, TensorInfo> t;
   json::Value config;
 
@@ -93,7 +95,9 @@ struct Checkpoint {
     if (fd < 0) bad(path, strerror(errno));
     // INFERD_NOCACHE=1: read the checkpoint past the unified buffer cache (F_NOCACHE), so its pages are not held a
     // second time beside the Metal buffers they were copied into (2026-11-03, after TensorFold #1885).
-    if (const char* nc = getenv("INFERD_NOCACHE"); nc && atoi(nc)) fcntl(fd, F_NOCACHE, 1);
+    // Default (2026-11-20): on when the checkpoint is more than 40% of RAM (GLM-5.3 4-bit, 390 GiB on a 512 GB Studio:
+    // with the pages cached the load was killed for low swap at 154 GiB compressed); INFERD_NOCACHE=0/1 forces it.
+    if (nocache) fcntl(fd, F_NOCACHE, 1);
     struct stat st;
     if (fstat(fd, &st) != 0) bad(path, strerror(errno));
     const uint64_t fsize = (uint64_t)st.st_size;
@@ -149,14 +153,23 @@ struct Checkpoint {
       fprintf(stderr, "invalid %s/config.json: %s\n", dir.c_str(), e.what());
       exit(1);
     }
+    std::vector<std::string> files;
     DIR* dp = opendir(dir.c_str());
     if (!dp) { fprintf(stderr, "cannot open %s\n", dir.c_str()); exit(1); }
     while (dirent* de = readdir(dp)) {
       std::string n = de->d_name;
       if (n.size() < 12 || n.substr(n.size() - 12) != ".safetensors") continue;
-      index_file(dir + "/" + n);
+      files.push_back(dir + "/" + n);
     }
     closedir(dp);
+    uint64_t total = 0, ram = 0;
+    size_t rl = sizeof ram;
+    sysctlbyname("hw.memsize", &ram, &rl, nullptr, 0);
+    for (auto& f : files) { struct stat st; if (stat(f.c_str(), &st) == 0) total += (uint64_t)st.st_size; }
+    const char* nc = getenv("INFERD_NOCACHE");
+    nocache = nc ? atoi(nc) != 0 : ram && total > ram / 5 * 2;
+    if (nocache && !nc) fprintf(stderr, "checkpoint %.0f GiB > 40%% of RAM: reading it past the file cache (INFERD_NOCACHE=0 to cache)\n", total / 1073741824.0);
+    for (auto& f : files) index_file(f);
   }
 
   const TensorInfo& info(const std::string& name) const {
