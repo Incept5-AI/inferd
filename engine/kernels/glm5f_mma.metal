@@ -17,7 +17,7 @@ using DT2 = dextents<int32_t, 2>;
 struct G5Seq { int slot, p0, r0, n; };
 struct G5Step { int R, NS, C, H, cap, capP; float eps; };
 
-template <int NSG, bool PLO>
+template <int NSG, bool PLO, bool LAZY>
 kernel void g5s_mla_mma(device const bfloat* qlat [[buffer(0)]], device const bfloat* cache [[buffer(1)]],
                         device bfloat* out [[buffer(2)]], device const uchar* sel [[buffer(3)]],
                         device const int* rs [[buffer(4)]], device const int* rp [[buffer(5)]],
@@ -98,9 +98,10 @@ kernel void g5s_mla_mma(device const bfloat* qlat [[buffer(0)]], device const bf
         bm = max(bm, v[j]);
       }
       for (int o = 1; o < LPR; o <<= 1) bm = max(bm, simd_shuffle_xor(bm, o));
-      // lazy rescale: the reference max m moves only when the block's max exceeds it by > 8 (log2 units), so most
-      // blocks skip the O rescale; p = exp2(v - m) <= 2^8, exact in fp32 and in the bf16 hi/lo split.
-      const float mn = (m == -INFINITY || bm > m + 8.f) ? bm : m;
+      // LAZY (opt-in G5_MMA_LAZY=1, freeze 20 Nov: it moved the 8-layer gate's seq 0 KL 0.00008 -> 0.00034 and was
+      // not ranked on the wide set before the freeze): the reference max m moves only when the block's max exceeds it
+      // by > 8 (log2 units), so most blocks skip the O rescale; p = exp2(v - m) <= 2^8. Default: the running max.
+      const float mn = LAZY ? ((m == -INFINITY || bm > m + 8.f) ? bm : m) : max(m, bm);
       const float c = (mn == -INFINITY || mn == m) ? 1.f : exp2(m - mn);
       if (c != 1.f) need = 1;
       float ps = 0.f;
@@ -117,7 +118,7 @@ kernel void g5s_mla_mma(device const bfloat* qlat [[buffer(0)]], device const bf
       if (scol == 0) fac[srow] = c;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (need)
+    if (!LAZY || need)
       for (uint16_t i = 0; i < O.get_capacity(); ++i)
         if (O.is_valid_element(i)) O[i] *= fac[O.get_multidimensional_index(i)[1]];
     pv.run(tP, tK, O);
@@ -133,9 +134,18 @@ kernel void g5s_mla_mma(device const bfloat* qlat [[buffer(0)]], device const bf
       out[((size_t)ix[1] * a.R + r) * L + ix[0]] = bfloat(lv > 0 ? O[i] / lv : 0.f);
     }
 }
-template [[host_name("g5s_mla_mma8")]] kernel void g5s_mla_mma<8, false>(device const bfloat*, device const bfloat*, device bfloat*,
+
+template [[host_name("g5s_mla_mma8")]] kernel void g5s_mla_mma<8, false, false>(device const bfloat*, device const bfloat*, device bfloat*,
     device const uchar*, device const int*, device const int*, device const G5Seq*, constant G5Step&, uint, uint, uint);
-template [[host_name("g5s_mla_mma16")]] kernel void g5s_mla_mma<16, false>(device const bfloat*, device const bfloat*, device bfloat*,
+template [[host_name("g5s_mla_mma8p")]] kernel void g5s_mla_mma<8, true, false>(device const bfloat*, device const bfloat*, device bfloat*,
+    device const uchar*, device const int*, device const int*, device const G5Seq*, constant G5Step&, uint, uint, uint);
+template [[host_name("g5s_mla_mma8pl")]] kernel void g5s_mla_mma<8, true, true>(device const bfloat*, device const bfloat*, device bfloat*,
+    device const uchar*, device const int*, device const int*, device const G5Seq*, constant G5Step&, uint, uint, uint);
+template [[host_name("g5s_mla_mma16")]] kernel void g5s_mla_mma<16, false, false>(device const bfloat*, device const bfloat*, device bfloat*,
+    device const uchar*, device const int*, device const int*, device const G5Seq*, constant G5Step&, uint, uint, uint);
+template [[host_name("g5s_mla_mma16p")]] kernel void g5s_mla_mma<16, true, false>(device const bfloat*, device const bfloat*, device bfloat*,
+    device const uchar*, device const int*, device const int*, device const G5Seq*, constant G5Step&, uint, uint, uint);
+template [[host_name("g5s_mla_mma16pl")]] kernel void g5s_mla_mma<16, true, true>(device const bfloat*, device const bfloat*, device bfloat*,
     device const uchar*, device const int*, device const int*, device const G5Seq*, constant G5Step&, uint, uint, uint);
 
 // DSA indexer scores on the tensor units: one threadgroup per (4 rows, 32 pools). D = Q P^T with Q the 4 rows' 32
@@ -202,7 +212,3 @@ kernel void g5s_idx_mma(device const bfloat* q [[buffer(0)]], device const bfloa
     }
   }
 }
-template [[host_name("g5s_mla_mma16p")]] kernel void g5s_mla_mma<16, true>(device const bfloat*, device const bfloat*, device bfloat*,
-    device const uchar*, device const int*, device const int*, device const G5Seq*, constant G5Step&, uint, uint, uint);
-template [[host_name("g5s_mla_mma8p")]] kernel void g5s_mla_mma<8, true>(device const bfloat*, device const bfloat*, device bfloat*,
-    device const uchar*, device const int*, device const int*, device const G5Seq*, constant G5Step&, uint, uint, uint);

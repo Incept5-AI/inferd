@@ -214,7 +214,8 @@ struct G5Engine {
           G5Args ga_{R, C, m.Hl, 0, 0, m.lower};
           e.k("g5_kda_gates").buf(0, fb).buf(1, y.A_log).buf(2, y.dt_bias).buf(3, gf).buf(4, bb).buf(5, beta).args(6, ga_);
           e.threads(S3(C, R), S3(256));
-          static const int kdv = getenv("G5_KDA_DV") ? atoi(getenv("G5_KDA_DV")) : 4;  // value rows per simdgroup (1: g5s_kda)
+          // value rows per simdgroup: opt-in (G5_KDA_DV=4|8) at the freeze, its gate not yet run; 1 = g5s_kda
+          static const int kdv = getenv("G5_KDA_DV") ? atoi(getenv("G5_KDA_DV")) : 1;
           if (on("kda") && kdv > 1 && R > 1) {
             char nm[16];
             snprintf(nm, sizeof nm, "g5s_kda_v%d", kdv);
@@ -289,7 +290,8 @@ struct G5Engine {
             if (on("attn") && mma && R >= 64) {  // prefill-sized steps: one threadgroup per row, all heads, tensor ops
               char nm[24];
               static const bool plo = !getenv("G5_MMA_P16") || atoi(getenv("G5_MMA_P16")) == 0;  // P hi/lo split (default)
-              snprintf(nm, sizeof nm, "g5s_mla_mma%d%s", mma, plo ? "p" : "");
+              static const bool lazy = getenv("G5_MMA_LAZY") && atoi(getenv("G5_MMA_LAZY"));  // opt-in (see the kernel)
+              snprintf(nm, sizeof nm, "g5s_mla_mma%d%s%s", mma, plo ? "p" : "", plo && lazy ? "l" : "");
               e.k(nm).buf(0, qlat).buf(1, lat[li]).buf(2, olat).buf(3, isel).buf(4, rs).buf(5, rp).buf(6, sq).args(7, sa);
               e.groups(S3(R), S3(mma * 32));
             } else if (on("attn")) {
