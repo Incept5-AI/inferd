@@ -268,6 +268,7 @@ struct Glm5Flash {
     char name[48];
     // Decode-sized: inferd's qmv4 / qmv8 (2-row tiles; K % 512; contiguous rows) instead of MLX's 32-row tiles.
     static const bool use_qmv = !getenv("G5_NO_QMV");
+    // (qmvt4's 8-row tiles were slower at 8 rows: 26.3 vs 23.3 ms per 8-layer step, 20 Nov.)
     if (use_qmv && lda == 0 && M <= 8 && W.K % 512 == 0 && (W.bits == 4 || W.bits == 8)) {
       const int R = M <= 1 ? 1 : 2;
       snprintf(name, sizeof name, "qmv%d_r%d_m0", W.bits, R);

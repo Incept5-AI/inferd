@@ -951,3 +951,46 @@ kernel void g5_mhqmv(device const bfloat* x [[buffer(0)]], device const uint* Wq
 }
 template [[host_name("g5_mhqmv4")]] kernel void g5_mhqmv<4>(device const bfloat*, device const uint*, device const bfloat*, device const bfloat*, device bfloat*, constant G5Mh&, uint3, uint, uint);
 template [[host_name("g5_mhqmv8")]] kernel void g5_mhqmv<8>(device const bfloat*, device const uint*, device const bfloat*, device const bfloat*, device bfloat*, constant G5Mh&, uint3, uint, uint);
+
+// MQA-shaped MLA attention for the stepping engine: one threadgroup per (row, 8 heads), one simdgroup per head, each
+// lane holding 16 of the 512 latent dimensions; one pass over the row's allowed keys (dense while pos < 2048, else the
+// selected windows + the partial window, the same list for every head) with an online softmax, so each key row is
+// read once per head with no score buffer. qlat / out [H][R][512]; grid (R, H / 8), 256 threads.
+kernel void g5s_mla_mq(device const bfloat* qlat [[buffer(0)]], device const bfloat* cache [[buffer(1)]],
+                       device bfloat* out [[buffer(2)]], device const uchar* sel [[buffer(3)]],
+                       device const int* rs [[buffer(4)]], device const int* rp [[buffer(5)]],
+                       device const G5Seq* sq [[buffer(6)]], constant G5Step& a [[buffer(7)]],
+                       uint2 gid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                       uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+  const int r = gid.x, h = gid.y * 8 + sg, L = 512, pos = rp[r];
+  threadgroup int keys[2304];
+  threadgroup atomic_int nk;
+  if (tid == 0) atomic_store_explicit(&nk, 0, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const int tail0 = (pos + 1) / 4 * 4;
+  const bool dense = pos < 2048;
+  for (int s = tid; s <= pos; s += 256) {
+    bool ok = dense || s >= tail0 || sel[(size_t)r * a.capP + s / 4];
+    if (ok) { int i = atomic_fetch_add_explicit(&nk, 1, memory_order_relaxed); if (i < 2304) keys[i] = s; }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const int n = min(atomic_load_explicit(&nk, memory_order_relaxed), 2304);
+  device const bfloat* lat = cache + (size_t)sq[rs[r]].slot * a.cap * L + lane * 16;
+  device const bfloat* qr = qlat + ((size_t)h * a.R + r) * L + lane * 16;
+  float q[16], acc[16];
+  for (int j = 0; j < 16; j++) { q[j] = float(qr[j]) * a.eps; acc[j] = 0.f; }
+  float m = -INFINITY, l = 0.f;
+  for (int i = 0; i < n; i++) {
+    device const bfloat* kr = lat + (size_t)keys[i] * L;
+    float kv[16], part = 0.f;
+    for (int j = 0; j < 16; j++) { kv[j] = float(kr[j]); part += q[j] * kv[j]; }
+    const float s = simd_sum(part);
+    const float mn = max(m, s), c = exp(m - mn), p = exp(s - mn);
+    l = l * c + p;
+    for (int j = 0; j < 16; j++) acc[j] = acc[j] * c + p * kv[j];
+    m = mn;
+  }
+  device bfloat* o = out + ((size_t)h * a.R + r) * L + lane * 16;
+  const float inv = 1.f / l;
+  for (int j = 0; j < 16; j++) o[j] = bfloat(acc[j] * inv);
+}

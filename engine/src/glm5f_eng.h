@@ -219,8 +219,14 @@ struct G5Engine {
               m.mm(e, qb.at((size_t)h * dq * 2), y.eq.at(h), qlat.at((size_t)h * R * kv * 2), R, H * dq);
           G5Step sa = st;
           sa.eps = 1.f / std::sqrt((float)dq);
-          e.k("g5s_mla_attn").buf(0, qlat).buf(1, lat[li]).buf(2, olat).buf(3, isel).buf(4, rs).buf(5, rp).buf(6, sq).args(7, sa);
-          e.groups(S3(R, H), S3(256));
+          static const bool old_attn = getenv("G5_OLD_ATTN") != nullptr;
+          if (old_attn) {
+            e.k("g5s_mla_attn").buf(0, qlat).buf(1, lat[li]).buf(2, olat).buf(3, isel).buf(4, rs).buf(5, rp).buf(6, sq).args(7, sa);
+            e.groups(S3(R, H), S3(256));
+          } else {  // MQA-shaped: one simdgroup per head, online softmax, one pass over the key list
+            e.k("g5s_mla_mq").buf(0, qlat).buf(1, lat[li]).buf(2, olat).buf(3, isel).buf(4, rs).buf(5, rp).buf(6, sq).args(7, sa);
+            e.groups(S3(R, H / 8), S3(256));
+          }
           if (small) {
             char nm[16];
             snprintf(nm, sizeof nm, "g5_mhqmv%d", y.uo.q.bits);
