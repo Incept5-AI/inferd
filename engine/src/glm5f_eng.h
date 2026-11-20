@@ -1,0 +1,274 @@
+// GLM-5.3-Flash stepping engine (2026-11-20, branch glm5flash): every layer resident, per-slot caches, ragged steps of
+// rows from several sequences (prefill chunks and decode rows together). Used by tools/glm5f_server.mm.
+// Caches per slot: KDA state [64][128][128] f32 + conv tail [3][3C] bf16 per linear layer (34 x 4.1 MiB); per MLA
+// layer the 512-wide latents, the indexer's normalised keys and pool-gate scores ([cap][128] each) and the pooled
+// windows ([cap/4][128]) (11 x 1.6 KiB per token). Correctness first: MLX qmm for every linear, host MoE grouping.
+#pragma once
+#include "glm5f.h"
+
+struct G5Seq { int slot, p0, r0, n; };
+struct G5Step { int R, NS, C, H, cap, capP; float eps; };
+
+struct G5Engine {
+  Glm5Flash& m;
+  Gpu& g;
+  int nslot, cap, capP, Rmax;
+  std::vector<Glm5Flash::Layer> Ly;
+  std::vector<BufRef> kst, ktail, lat, ikc, igc, pools;
+  struct Work { int slot, pos0; const int* toks; int n; };
+  int NL;  // layers resident and run (G5_LAYERS=n: the first n, then the head: debug)
+
+  G5Engine(Glm5Flash& m, int nslot, int cap, int Rmax) : m(m), g(m.g), nslot(nslot), cap(cap), capP(cap / 4), Rmax(Rmax) {
+    const int C = m.Hl * m.Dl;
+    NL = getenv("G5_LAYERS") ? std::min(atoi(getenv("G5_LAYERS")), m.L) : m.L;
+    for (int i = 0; i < NL; i++) {
+      Ly.push_back(m.load_layer(i));
+      if (m.linear[i]) {
+        kst.push_back(m.buf((size_t)nslot * m.Hl * 128 * 128 * 4));
+        ktail.push_back(m.buf((size_t)nslot * 3 * 3 * C * 2));
+        lat.push_back({}); ikc.push_back({}); igc.push_back({}); pools.push_back({});
+      } else {
+        kst.push_back({}); ktail.push_back({});
+        lat.push_back(m.buf((size_t)nslot * cap * 512 * 2));
+        ikc.push_back(m.buf((size_t)nslot * cap * 128 * 2));
+        igc.push_back(m.buf((size_t)nslot * cap * 128 * 2));
+        pools.push_back(m.buf((size_t)nslot * capP * 128 * 2));
+      }
+    }
+  }
+  // A new sequence in this slot: zero its recurrent state and conv tail (attention caches are overwritten by position).
+  void reset_slot(int s) {
+    const int C = m.Hl * m.Dl;
+    for (int i = 0; i < NL; i++)
+      if (m.linear[i]) {
+        memset(kst[i].ptr<char>() + (size_t)s * m.Hl * 128 * 128 * 4, 0, (size_t)m.Hl * 128 * 128 * 4);
+        memset(ktail[i].ptr<char>() + (size_t)s * 3 * 3 * C * 2, 0, (size_t)3 * 3 * C * 2);
+      }
+  }
+
+  // One step: last-row logits (V floats) for every work item.
+  // Scratch reused across steps in call order (fresh per-step Metal allocations were not returned to the system,
+  // 20 Nov): a buffer is reallocated only when a step needs more than it holds.
+  std::vector<BufRef> pool;
+  std::vector<size_t> pool_sz;
+  size_t pool_i = 0;
+  BufRef sb(size_t bytes) {
+    bytes = std::max<size_t>(bytes, 16);
+    if (pool_i == pool.size()) { pool.push_back({}); pool_sz.push_back(0); }
+    if (pool_sz[pool_i] < bytes) { pool[pool_i] = BufRef(g.alloc(bytes)); pool_sz[pool_i] = bytes; }
+    return pool[pool_i++];
+  }
+  std::vector<std::vector<float>> step(const std::vector<Work>& W) {
+    pool_i = 0;
+    const int NS = (int)W.size(), C = m.Hl * m.Dl, D = m.D, H = m.Hm, kv = m.kvlora, dq = m.dqk, dvh = m.dv;
+    int R = 0;
+    for (auto& w : W) R += w.n;
+    if (R > Rmax) { fprintf(stderr, "glm5f: step of %d rows > %d\n", R, Rmax); exit(1); }
+    BufRef tk = sb(R * 4), rs = sb(R * 4), rp = sb(R * 4), sq = sb(NS * sizeof(G5Seq)), last = sb(NS * 4);
+    bool any_long = false;
+    int maxwin = 1;
+    for (int s = 0, r = 0; s < NS; s++) {
+      const Work& w = W[s];
+      if (w.pos0 + w.n > cap) { fprintf(stderr, "glm5f: context %d > cap %d\n", w.pos0 + w.n, cap); exit(1); }
+      sq.ptr<G5Seq>()[s] = {w.slot, w.pos0, r, w.n};
+      for (int i = 0; i < w.n; i++, r++) {
+        tk.ptr<int>()[r] = w.toks[i];
+        rs.ptr<int>()[r] = s;
+        rp.ptr<int>()[r] = w.pos0 + i;
+        any_long |= w.pos0 + i >= 2048;
+      }
+      last.ptr<int>()[s] = r - 1;
+      maxwin = std::max(maxwin, w.n / 4 + 2);
+    }
+    const G5Step st{R, NS, C, m.Hl, cap, capP, 0};
+    BufRef X = sb((size_t)R * 4 * D * 2), e0 = sb((size_t)R * D * 2), xc = sb((size_t)R * D * 2),
+           xn = sb((size_t)R * D * 2), r_ = sb((size_t)R * D * 2), post = sb((size_t)R * 16), comb = sb((size_t)R * 64);
+    BufRef qkv = sb((size_t)3 * R * C * 2), conv = sb((size_t)3 * R * C * 2), fa = sb((size_t)R * m.Dl * 2),
+           ga = sb((size_t)R * m.Dl * 2), bb = sb((size_t)R * m.Hl * 2), fb = sb((size_t)R * C * 2),
+           gbuf = sb((size_t)R * C * 2), gf = sb((size_t)R * C * 4), beta = sb((size_t)R * m.Hl * 4),
+           yk = sb((size_t)R * C * 2), yn = sb((size_t)R * C * 2);
+    BufRef qa = sb((size_t)R * m.qlora * 2), qan = sb((size_t)R * m.qlora * 2), qb = sb((size_t)R * H * dq * 2),
+           kva = sb((size_t)R * kv * 2), lr = sb((size_t)R * kv * 2), qlat = sb((size_t)H * R * kv * 2),
+           olat = sb((size_t)H * R * kv * 2), oh = sb((size_t)H * R * dvh * 2), orows = sb((size_t)R * H * dvh * 2),
+           iqb = sb((size_t)R * 4096 * 2), ikr = sb((size_t)R * 128 * 2), ikn = sb((size_t)R * 128 * 2),
+           igs = sb((size_t)R * 128 * 2), iwb = sb((size_t)R * 32 * 2),
+           isc = sb(any_long ? (size_t)R * capP * 4 : 16), isel = sb(any_long ? (size_t)R * capP : 16);
+    const int I = std::max(m.inter, m.moe_inter), E = m.E, K = m.topk, MI = m.moe_inter;
+    BufRef gt = sb((size_t)R * I * 2), up = sb((size_t)R * I * 2), act = sb((size_t)R * I * 2), sh = sb((size_t)R * D * 2),
+           acc = sb((size_t)R * D * 4), ridx = sb((size_t)R * K * 4), rw = sb((size_t)R * K * 4),
+           xg = sb((size_t)R * K * D * 2), yg = sb((size_t)R * K * D * 2), rows = sb((size_t)R * K * 4),
+           wts = sb((size_t)R * K * 4), gg = sb((size_t)R * K * MI * 2), ug = sb((size_t)R * K * MI * 2),
+           ag = sb((size_t)R * K * MI * 2);
+    auto rmsnorm = [&](Enc& e, const BufRef& in, const BufRef& w, const BufRef& out, int n, int Dn) {
+      G5Args a{n, Dn, 0, 0, Dn, m.eps};
+      e.k("g5_rmsnorm").buf(0, in).buf(1, w).buf(2, out).args(3, a);
+      e.groups(S3(n), S3(256));
+    };
+    auto hc_pre = [&](Enc& e, const BufRef& fn, const BufRef& base, const BufRef& sc) {
+      G5Args a{R, D, 0, m.sinkhorn, 0, m.eps};
+      e.k("g5_hc_pre").buf(0, X).buf(1, fn).buf(2, base).buf(3, sc).buf(4, xc).buf(5, post).buf(6, comb).args(7, a);
+      e.groups(S3(R), S3(256));
+    };
+    auto hc_expand = [&](Enc& e) {
+      G5Args a{R, D, 0, 0, 0, 0};
+      e.k("g5_hc_expand").buf(0, X).buf(1, r_).buf(2, post).buf(3, comb).args(4, a);
+      e.threads(S3(D, R), S3(256));
+    };
+    auto mlp = [&](Enc& e, const Glm5Flash::Layer& y, const BufRef& in, const BufRef& out, int M) {
+      m.mm(e, in, y.gate.q, gt, M);
+      m.mm(e, in, y.up.q, up, M);
+      G5Args a{M, y.gate.q.N, 0, 0, 0, m.limit};
+      e.k("g5_swiglu").buf(0, gt).buf(1, up).buf(2, act).args(3, a);
+      e.threads(S3(y.gate.q.N, M), S3(256));
+      m.mm(e, act, y.down.q, out, M);
+    };
+    m.run([&](Enc& e) {
+      EmbedArgs ea{D};
+      char nm[16];
+      snprintf(nm, sizeof nm, "embed%d", m.embed.q.bits);
+      e.k(nm).buf(0, tk).buf(1, m.embed.q.wq).buf(2, m.embed.q.s).buf(3, m.embed.q.b).buf(4, e0).args(5, ea);
+      e.threads(S3(D, R), S3(256));
+      G5Args a{R, D, 0, 0, 0, 0};
+      e.k("g5_tile4").buf(0, e0).buf(1, X).args(2, a);
+      e.threads(S3(D, R), S3(256));
+    });
+    for (int li = 0; li < NL; li++) {
+      const Glm5Flash::Layer& y = Ly[li];
+      m.run([&](Enc& e) {
+        hc_pre(e, y.ahc_fn, y.ahc_base, y.ahc_scale);
+        rmsnorm(e, xc, y.in_norm, xn, R, D);
+        if (y.linear) {
+          for (int p = 0; p < 3; p++) m.mm(e, xn, (p == 0 ? y.q : p == 1 ? y.k : y.v).q, qkv.at((size_t)p * R * C * 2), R);
+          m.mm(e, xn, y.fa.q, fa, R);
+          m.mm(e, xn, y.ga.q, ga, R);
+          m.mm(e, xn, y.b.q, bb, R);
+          e.k("g5s_conv").buf(0, qkv).buf(1, y.conv_w).buf(2, ktail[li]).buf(3, conv).buf(4, rs).buf(5, rp).buf(6, sq).args(7, st);
+          e.threads(S3(C, R, 3), S3(256));
+          e.k("g5s_conv_tail").buf(0, qkv).buf(1, ktail[li]).buf(2, sq).args(3, st);
+          e.threads(S3(3 * C, NS), S3(256));
+          G5Args ca{R, C, m.Hl, 0, 0, 0};
+          e.k("g5_qk_l2").buf(0, conv).args(1, ca);
+          e.groups(S3(m.Hl, R, 2), S3(32));
+          m.mm(e, fa, y.fb.q, fb, R);
+          m.mm(e, ga, y.gb.q, gbuf, R);
+          G5Args ga_{R, C, m.Hl, 0, 0, m.lower};
+          e.k("g5_kda_gates").buf(0, fb).buf(1, y.A_log).buf(2, y.dt_bias).buf(3, gf).buf(4, bb).buf(5, beta).args(6, ga_);
+          e.threads(S3(C, R), S3(256));
+          e.k("g5s_kda").buf(0, conv).buf(1, gf).buf(2, beta).buf(3, yk).buf(4, kst[li]).buf(5, sq).args(6, st);
+          e.threads(S3(32, m.Dl, m.Hl * NS), S3(32, 4, 1));
+          G5Args na{R, C, m.Hl, 0, 0, m.eps};
+          e.k("g5_onorm").buf(0, yk).buf(1, gbuf).buf(2, y.onorm).buf(3, yn).args(4, na);
+          e.groups(S3(m.Hl, R), S3(32));
+          m.mm(e, yn, y.o.q, r_, R);
+        } else {
+          m.mm(e, xn, y.q_a.q, qa, R);
+          rmsnorm(e, qa, y.q_a_norm, qan, R, m.qlora);
+          m.mm(e, qan, y.q_b.q, qb, R);
+          m.mm(e, xn, y.kv_a.q, kva, R);
+          rmsnorm(e, kva, y.kv_a_norm, lr, R, kv);
+          int W512 = 512, W128 = 128;
+          e.k("g5s_cache_put").buf(0, lr).buf(1, lat[li]).buf(2, rs).buf(3, rp).buf(4, sq).args(5, st).args(6, W512);
+          e.threads(S3(512, R), S3(256));
+          // Indexer keys and pool gates are cached for every row (later steps select over them).
+          m.mm(e, xn, y.ik.q, ikr, R);
+          e.k("g5_layernorm128").buf(0, ikr).buf(1, y.ik_w).buf(2, y.ik_b).buf(3, ikn);
+          e.groups(S3(R), S3(32));
+          G5Args gm{R, D, 128, 0, 0, 0};
+          e.k("g5_mm_raw").buf(0, xn).buf(1, y.igate).buf(2, igs).args(3, gm);
+          e.groups(S3(128, R), S3(32));
+          e.k("g5s_cache_put").buf(0, ikn).buf(1, ikc[li]).buf(2, rs).buf(3, rp).buf(4, sq).args(5, st).args(6, W128);
+          e.threads(S3(128, R), S3(128));
+          e.k("g5s_cache_put").buf(0, igs).buf(1, igc[li]).buf(2, rs).buf(3, rp).buf(4, sq).args(5, st).args(6, W128);
+          e.threads(S3(128, R), S3(128));
+          e.k("g5s_pool").buf(0, ikc[li]).buf(1, igc[li]).buf(2, y.iape).buf(3, pools[li]).buf(4, sq).args(5, st);
+          e.threads(S3(128, maxwin, NS), S3(128));
+          if (any_long) {
+            m.mm(e, qan, y.iq.q, iqb, R);
+            m.mm(e, xn, y.iw.q, iwb, R);
+            G5Step ss = st;
+            ss.eps = 1.f / std::sqrt(32.f) / std::sqrt(128.f);
+            e.k("g5s_idx_score").buf(0, iqb).buf(1, pools[li]).buf(2, iwb).buf(3, isc).buf(4, rs).buf(5, rp).buf(6, sq).args(7, ss);
+            e.threads(S3(capP, R), S3(256));
+            e.k("g5s_idx_top").buf(0, isc).buf(1, isel).buf(2, rp).args(3, st);
+            e.groups(S3(R), S3(256));
+          }
+          for (int h = 0; h < H; h++)
+            m.mm(e, qb.at((size_t)h * dq * 2), y.eq.at(h), qlat.at((size_t)h * R * kv * 2), R, H * dq);
+          G5Step sa = st;
+          sa.eps = 1.f / std::sqrt((float)dq);
+          e.k("g5s_mla_attn").buf(0, qlat).buf(1, lat[li]).buf(2, olat).buf(3, isel).buf(4, rs).buf(5, rp).buf(6, sq).args(7, sa);
+          e.groups(S3(R, H), S3(256));
+          for (int h = 0; h < H; h++)
+            m.mm(e, olat.at((size_t)h * R * kv * 2), y.uo.at(h), oh.at((size_t)h * R * dvh * 2), R);
+          G5Args ta{R, dvh, H, 0, 0, 0};
+          e.k("g5_heads_to_rows").buf(0, oh).buf(1, orows).args(2, ta);
+          e.threads(S3(dvh, R, H), S3(256));
+          m.mm(e, orows, y.o_mla.q, r_, R);
+        }
+        hc_expand(e);
+        hc_pre(e, y.fhc_fn, y.fhc_base, y.fhc_scale);
+        rmsnorm(e, xc, y.post_norm, xn, R, D);
+        if (!y.moe) {
+          mlp(e, y, xn, r_, R);
+          hc_expand(e);
+        } else {
+          G5Args ra{R, D, K, E, 0, m.scale_r};
+          e.k("g5_router").buf(0, xn).buf(1, y.router).buf(2, y.ebias).buf(3, ridx).buf(4, rw).args(5, ra);
+          e.groups(S3(R), S3(256));
+          mlp(e, y, xn, sh, R);
+        }
+      });
+      if (!y.moe) continue;
+      std::vector<std::vector<std::pair<int, float>>> by(E);
+      for (int t = 0; t < R; t++)
+        for (int k = 0; k < K; k++) by[ridx.ptr<int>()[t * K + k]].push_back({t, rw.ptr<float>()[t * K + k]});
+      m.run([&](Enc& e) {
+        G5Args za{0, 0, 0, R * D, 0, 0};
+        e.k("g5_zero_f32").buf(0, acc).args(1, za);
+        e.threads(S3(R * D), S3(256));
+        size_t off = 0;
+        for (int x = 0; x < E; x++) {
+          const int n = (int)by[x].size();
+          if (!n) continue;
+          for (int i = 0; i < n; i++) { rows.ptr<int>()[off + i] = by[x][i].first; wts.ptr<float>()[off + i] = by[x][i].second; }
+          BufRef rr = rows.at(off * 4), ww = wts.at(off * 4), xx = xg.at(off * D * 2), yy = yg.at(off * D * 2);
+          BufRef g1 = gg.at(off * MI * 2), u1 = ug.at(off * MI * 2), a1 = ag.at(off * MI * 2);
+          G5Args ga{n, D, 0, 0, 0, 0};
+          e.k("g5_gather").buf(0, xn).buf(1, rr).buf(2, xx).args(3, ga);
+          e.threads(S3(D, n), S3(256));
+          m.mm(e, xx, y.sw_gate.at(x), g1, n);
+          m.mm(e, xx, y.sw_up.at(x), u1, n);
+          G5Args sa{n, MI, 0, 0, 0, m.limit};
+          e.k("g5_swiglu").buf(0, g1).buf(1, u1).buf(2, a1).args(3, sa);
+          e.threads(S3(MI, n), S3(256));
+          m.mm(e, a1, y.sw_down.at(x), yy, n);
+          e.k("g5_scatter").buf(0, yy).buf(1, rr).buf(2, ww).buf(3, acc).args(4, ga);
+          e.threads(S3(D, n), S3(256));
+          off += n;
+        }
+        G5Args oa{R, D, 0, 0, 0, 0};
+        e.k("g5_moe_out").buf(0, acc).buf(1, sh).buf(2, r_).args(3, oa);
+        e.threads(S3(D, R), S3(256));
+        hc_expand(e);
+      });
+    }
+    BufRef hm = sb((size_t)R * D * 2), hl = sb((size_t)NS * D * 2), hn = sb((size_t)NS * D * 2), lg = sb((size_t)NS * m.V * 2);
+    m.run([&](Enc& e) {
+      G5Args a{R, D, 0, 0, 0, 0};
+      e.k("g5_mean4").buf(0, X).buf(1, hm).args(2, a);
+      e.threads(S3(D, R), S3(256));
+      int Dd = D;
+      e.k("g5s_rows").buf(0, hm).buf(1, last).buf(2, hl).args(3, Dd).args(4, NS);
+      e.threads(S3(D, NS), S3(256));
+      rmsnorm(e, hl, m.final_norm, hn, NS, D);
+      m.mm(e, hn, m.lm_head.q, lg, NS);
+    });
+    std::vector<std::vector<float>> out(NS, std::vector<float>(m.V));
+    for (int s = 0; s < NS; s++)
+      for (int i = 0; i < m.V; i++) {
+        uint32_t u = (uint32_t)lg.ptr<uint16_t>()[(size_t)s * m.V + i] << 16;
+        memcpy(&out[s][i], &u, 4);
+      }
+    return out;
+  }
+};

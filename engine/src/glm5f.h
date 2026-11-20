@@ -35,6 +35,28 @@ struct QW {
   }
 };
 
+// Streaming arena: when set, layer weights are read into one preallocated buffer (reset per layer) instead of fresh
+// Metal allocations. Freed per-layer buffers were not returned to the system on the 256 (RSS grew ~3.7 GiB a layer,
+// 20 Nov, cause not found yet), so the streaming paths never allocate per layer.
+struct G5Arena {
+  id<MTLBuffer> b = nil;
+  size_t cap = 0, off = 0;
+  BufRef take(size_t n) {
+    const size_t o = (off + 255) & ~(size_t)255;
+    if (o + n > cap) { fprintf(stderr, "glm5f: arena of %.2f GiB too small\n", cap / 1073741824.0); exit(1); }
+    off = o + n;
+    return BufRef(b, o);
+  }
+};
+inline G5Arena* g5_arena = nullptr;
+inline BufRef g5_alloc(Gpu& g, size_t n) { return g5_arena ? g5_arena->take(n) : BufRef(g.alloc(std::max<size_t>(n, 16))); }
+inline BufRef g5_load(Gpu& g, const Checkpoint& ck, const std::string& name) {
+  auto& ti = ck.info(name);
+  BufRef r = g5_alloc(g, ti.nbytes);
+  ck.read_into(ti, r.ptr<char>(), ti.nbytes);
+  return r;
+}
+
 // The format switch: every linear goes through here. Today: MLX affine (U32 packed, bf16 scales/biases, group 64).
 inline QW load_qw(Gpu& g, const Checkpoint& ck, const std::string& p) {
   auto& w = ck.info(p + ".weight");
@@ -53,9 +75,9 @@ inline QW load_qw(Gpu& g, const Checkpoint& ck, const std::string& p) {
   const int N = (int)w.shape[rank - 2], wk = (int)w.shape[rank - 1], G = (int)sc.shape[rank - 1];
   const int K = G * 64, bits = (int)((int64_t)wk * 32 / K);
   if ((bits != 4 && bits != 8) || (int64_t)wk * 32 != (int64_t)K * bits) ck.reject(p + ".weight", "unsupported bits");
-  r.q.wq = ck.load(g, p + ".weight");  // Checkpoint reads past the file cache for big checkpoints (weights.h, 1x)
-  r.q.s = ck.load(g, p + ".scales");
-  r.q.b = ck.load(g, p + ".biases");
+  r.q.wq = g5_load(g, ck, p + ".weight");  // Checkpoint reads past the file cache for big checkpoints (weights.h, 1x)
+  r.q.s = g5_load(g, ck, p + ".scales");
+  r.q.b = g5_load(g, ck, p + ".biases");
   r.q.N = N;
   r.q.K = K;
   r.q.bits = bits;
@@ -81,22 +103,22 @@ inline std::vector<float> read_f32(const Checkpoint& ck, const std::string& name
 }
 inline BufRef load_f32(Gpu& g, const Checkpoint& ck, const std::string& name) {
   auto f = read_f32(ck, name);
-  id<MTLBuffer> b = g.alloc(f.size() * 4);
-  memcpy(b.contents, f.data(), f.size() * 4);
-  return BufRef(b);
+  BufRef b = g5_alloc(g, f.size() * 4);
+  memcpy(b.ptr<char>(), f.data(), f.size() * 4);
+  return b;
 }
 // A float tensor as bf16 (norm weights, conv weights).
 inline BufRef load_b16(Gpu& g, const Checkpoint& ck, const std::string& name) {
   auto f = read_f32(ck, name);
-  id<MTLBuffer> b = g.alloc(f.size() * 2);
-  uint16_t* h = (uint16_t*)b.contents;
+  BufRef b = g5_alloc(g, f.size() * 2);
+  uint16_t* h = b.ptr<uint16_t>();
   for (size_t i = 0; i < f.size(); i++) {
     uint32_t u;
     memcpy(&u, &f[i], 4);
     u += 0x7fff + ((u >> 16) & 1);  // round to nearest even
     h[i] = (uint16_t)(u >> 16);
   }
-  return BufRef(b);
+  return b;
 }
 
 struct Glm5Flash {
@@ -249,14 +271,18 @@ struct Glm5Flash {
     e.groups(S3((W.N + 63) / 64, (M + bm - 1) / bm), S3(128));
   }
   BufRef buf(size_t bytes) { return BufRef(g.alloc(std::max<size_t>(bytes, 16))); }
+  // The command buffer is autoreleased and retains every buffer bound to it: without a pool per run the streamed
+  // layers' weights were never freed (RSS 139 GiB at layer ~40, 20 Nov).
   void run(const std::function<void(Enc&)>& f) {
-    id<MTLCommandBuffer> cb = [g.queue commandBuffer];
-    Enc e(g, cb);
-    f(e);
-    e.end();
-    [cb commit];
-    [cb waitUntilCompleted];
-    if (cb.error) { fprintf(stderr, "glm5f: GPU error: %s\n", cb.error.localizedDescription.UTF8String); exit(1); }
+    @autoreleasepool {
+      id<MTLCommandBuffer> cb = [g.queue commandBuffer];
+      Enc e(g, cb);
+      f(e);
+      e.end();
+      [cb commit];
+      [cb waitUntilCompleted];
+      if (cb.error) { fprintf(stderr, "glm5f: GPU error: %s\n", cb.error.localizedDescription.UTF8String); exit(1); }
+    }
   }
 
   // Logits of the last token of `toks` (V floats). G5_LAYERS=n stops after n layers (debug).
@@ -331,7 +357,12 @@ struct Glm5Flash {
     });
     }
     for (int li = 0; li < nl; li++) {
+      static G5Arena arena;
+      if (!arena.b) { arena.cap = (size_t)8 << 30; arena.b = g.alloc(arena.cap); }
+      arena.off = 0;
+      g5_arena = &arena;
       Layer y = load_layer(li);
+      g5_arena = nullptr;
       for (int sb = 0; sb < NS; sb++) {
       X = Xs[sb];
       run([&](Enc& e) {

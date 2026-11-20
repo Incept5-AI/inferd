@@ -447,3 +447,232 @@ kernel void g5_moe_out(device const float* acc [[buffer(0)]], device const bfloa
 kernel void g5_zero_f32(device float* x [[buffer(0)]], constant G5Args& a [[buffer(1)]], uint i [[thread_position_in_grid]]) {
   if ((int)i < a.n) x[i] = 0.f;
 }
+
+// ---- Stepping engine (src/glm5f_eng.h): a ragged step of rows from several sequences, each in its own cache slot.
+// Per row r: rs[r] = sequence index in the step, rp[r] = absolute position. Per sequence s: sl = slot, p0 = first
+// position this step, r0 = first row, n = rows.
+struct G5Seq { int slot, p0, r0, n; };
+struct G5Step { int R, NS, C, H, cap, capP; float eps; };
+
+// Short conv over the step's rows with each sequence's 3-position tail: x(pp) = 0 (pp < 0), the step's raw input
+// (pp >= p0), else tail[slot][pp - (p0 - 3)][ch]. in: planes [3][R][C]; tail [slots][3][3C]; out planes [3][R][C].
+kernel void g5s_conv(device const bfloat* in [[buffer(0)]], device const bfloat* w [[buffer(1)]],
+                     device const bfloat* tail [[buffer(2)]], device bfloat* out [[buffer(3)]],
+                     device const int* rs [[buffer(4)]], device const int* rp [[buffer(5)]],
+                     device const G5Seq* sq [[buffer(6)]], constant G5Step& a [[buffer(7)]],
+                     uint3 gid [[thread_position_in_grid]]) {
+  const int c = gid.x, r = gid.y, p = gid.z;
+  if (c >= a.C || r >= a.R) return;
+  const G5Seq q = sq[rs[r]];
+  const int ch = p * a.C + c, pos = rp[r];
+  float v = 0.f;
+  for (int j = 0; j < 4; j++) {
+    const int pp = pos - 3 + j;
+    float x = 0.f;
+    if (pp >= q.p0) x = float(in[(size_t)p * a.R * a.C + (size_t)(q.r0 + pp - q.p0) * a.C + c]);
+    else if (pp >= 0) x = float(tail[((size_t)q.slot * 3 + (pp - (q.p0 - 3))) * 3 * a.C + ch]);
+    v += float(w[ch * 4 + j]) * x;
+  }
+  const float f = float(bfloat(v));
+  out[(size_t)p * a.R * a.C + (size_t)r * a.C + c] = bfloat(f / (1.f + exp(-f)));
+}
+// After the conv: tail <- the raw inputs of the last 3 positions (p0 + n - 3 .. p0 + n - 1). grid (3C, NS).
+kernel void g5s_conv_tail(device const bfloat* in [[buffer(0)]], device bfloat* tail [[buffer(1)]],
+                          device const G5Seq* sq [[buffer(2)]], constant G5Step& a [[buffer(3)]],
+                          uint2 gid [[thread_position_in_grid]]) {
+  const int ch = gid.x, s = gid.y;
+  if (ch >= 3 * a.C || s >= a.NS) return;
+  const G5Seq q = sq[s];
+  const int p = ch / a.C, c = ch % a.C, end = q.p0 + q.n;
+  bfloat nv[3];
+  for (int j = 0; j < 3; j++) {
+    const int pp = end - 3 + j;
+    nv[j] = pp < 0 ? bfloat(0.f) : pp >= q.p0 ? in[(size_t)p * a.R * a.C + (size_t)(q.r0 + pp - q.p0) * a.C + c]
+                                              : tail[((size_t)q.slot * 3 + (pp - (q.p0 - 3))) * 3 * a.C + ch];
+  }
+  for (int j = 0; j < 3; j++) tail[((size_t)q.slot * 3 + j) * 3 * a.C + ch] = nv[j];
+}
+// KDA recurrence per (sequence, head, dv) over the sequence's rows, state in its slot: st [slots][H][128][128] f32.
+kernel void g5s_kda(device const bfloat* qkv [[buffer(0)]], device const float* g [[buffer(1)]],
+                    device const float* beta [[buffer(2)]], device bfloat* y [[buffer(3)]],
+                    device float* st [[buffer(4)]], device const G5Seq* sq [[buffer(5)]],
+                    constant G5Step& a [[buffer(6)]],
+                    uint3 tpg [[thread_position_in_grid]], uint3 tptg [[thread_position_in_threadgroup]]) {
+  const int Dk = 128, s = tpg.z / a.H, hv = tpg.z % a.H, dv = tpg.y, dk = tptg.x;
+  const G5Seq q = sq[s];
+  const size_t plane = (size_t)a.R * a.C;
+  device float* S = st + (((size_t)q.slot * a.H + hv) * Dk + dv) * Dk + 4 * dk;
+  float x[4];
+  for (int i = 0; i < 4; i++) x[i] = S[i];
+  for (int r = q.r0; r < q.r0 + q.n; r++) {
+    const size_t ro = (size_t)r * a.C + hv * Dk;
+    float kv = 0.f;
+    for (int i = 0; i < 4; i++) { x[i] *= g[ro + 4 * dk + i]; kv += x[i] * float(qkv[plane + ro + 4 * dk + i]); }
+    kv = simd_sum(kv);
+    const float delta = (float(qkv[2 * plane + ro + dv]) - kv) * beta[(size_t)r * a.H + hv];
+    float o = 0.f;
+    for (int i = 0; i < 4; i++) { x[i] += float(qkv[plane + ro + 4 * dk + i]) * delta; o += x[i] * float(qkv[ro + 4 * dk + i]); }
+    o = simd_sum(o);
+    if (dk == 0) y[ro + dv] = bfloat(o);
+  }
+  for (int i = 0; i < 4; i++) S[i] = x[i];
+}
+// Write rows of width W into a slot cache [slots][cap][W] at their positions. grid (W, R).
+kernel void g5s_cache_put(device const bfloat* x [[buffer(0)]], device bfloat* cache [[buffer(1)]],
+                          device const int* rs [[buffer(2)]], device const int* rp [[buffer(3)]],
+                          device const G5Seq* sq [[buffer(4)]], constant G5Step& a [[buffer(5)]],
+                          constant int& W [[buffer(6)]], uint2 gid [[thread_position_in_grid]]) {
+  const int i = gid.x, r = gid.y;
+  if (i >= W || r >= a.R) return;
+  cache[((size_t)sq[rs[r]].slot * a.cap + rp[r]) * W + i] = x[(size_t)r * W + i];
+}
+// Pools for the windows completed this step: p in [floor(p0 / 4), floor((p0 + n) / 4)), from the slot's index-key and
+// gate caches ([slots][cap][128]) into pools [slots][capP][128]. grid (128, windows <= R / 4 + 1, NS).
+kernel void g5s_pool(device const bfloat* kc [[buffer(0)]], device const bfloat* gc [[buffer(1)]],
+                     device const float* ape [[buffer(2)]], device bfloat* pool [[buffer(3)]],
+                     device const G5Seq* sq [[buffer(4)]], constant G5Step& a [[buffer(5)]],
+                     uint3 gid [[thread_position_in_grid]]) {
+  const int i = gid.x, s = gid.z;
+  if (i >= 128 || s >= a.NS) return;
+  const G5Seq q = sq[s];
+  const int p = q.p0 / 4 + (int)gid.y;
+  if (p >= (q.p0 + q.n) / 4) return;
+  const size_t base = (size_t)q.slot * a.cap;
+  float l[4], m = -INFINITY;
+  for (int r = 0; r < 4; r++) { l[r] = float(bfloat(float(gc[(base + 4 * p + r) * 128 + i]) + ape[r * 128 + i])); m = max(m, l[r]); }
+  float sum = 0.f;
+  for (int r = 0; r < 4; r++) { l[r] = exp(l[r] - m); sum += l[r]; }
+  float v = 0.f;
+  for (int r = 0; r < 4; r++) v += float(bfloat(l[r] / sum)) * float(kc[(base + 4 * p + r) * 128 + i]);
+  pool[((size_t)q.slot * a.capP + p) * 128 + i] = bfloat(v);
+}
+// Index scores per (row, candidate window) into sc [R][capP] (f32): sum_h bf16(w_h * scale) * relu(bf16(q_h . pool)).
+// grid (capP, R) threads; candidates p < (pos + 1) / 4. a.eps = weight scale.
+kernel void g5s_idx_score(device const bfloat* q [[buffer(0)]], device const bfloat* pool [[buffer(1)]],
+                          device const bfloat* w [[buffer(2)]], device float* sc [[buffer(3)]],
+                          device const int* rs [[buffer(4)]], device const int* rp [[buffer(5)]],
+                          device const G5Seq* sq [[buffer(6)]], constant G5Step& a [[buffer(7)]],
+                          uint2 gid [[thread_position_in_grid]]) {
+  const int p = gid.x, r = gid.y;
+  if (r >= a.R || p >= (rp[r] + 1) / 4 || p >= a.capP) return;
+  device const bfloat* pk = pool + ((size_t)sq[rs[r]].slot * a.capP + p) * 128;
+  device const bfloat* qr = q + (size_t)r * 4096;
+  float tot = 0.f;
+  for (int h = 0; h < 32; h++) {
+    float d = 0.f;
+    for (int i = 0; i < 128; i++) d += float(qr[h * 128 + i]) * float(pk[i]);
+    const float wv = float(bfloat(float(w[(size_t)r * 32 + h]) * a.eps));
+    tot += float(bfloat(wv * max(float(bfloat(d)), 0.f)));
+  }
+  sc[(size_t)r * a.capP + p] = float(bfloat(tot));
+}
+// Top-512 windows per row from sc: a threshold search (32 halvings of the [min, max] range over the candidates), then
+// every score above it, then ties in window order. sel [R][capP] uchar. One threadgroup (256) per row.
+kernel void g5s_idx_top(device const float* sc [[buffer(0)]], device uchar* sel [[buffer(1)]],
+                        device const int* rp [[buffer(2)]], constant G5Step& a [[buffer(3)]],
+                        uint r [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                        uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float rf[8], rg[8];
+  threadgroup int ri[8];
+  const int nc = min((rp[r] + 1) / 4, a.capP);
+  device const float* s = sc + (size_t)r * a.capP;
+  device uchar* o = sel + (size_t)r * a.capP;
+  for (int p = tid; p < a.capP; p += 256) o[p] = p < nc && nc <= 512 ? 1 : 0;
+  if (nc <= 512) return;
+  float lo = INFINITY, hi = -INFINITY;
+  for (int p = tid; p < nc; p += 256) { lo = min(lo, s[p]); hi = max(hi, s[p]); }
+  lo = simd_min(lo); hi = simd_max(hi);
+  if (lane == 0) { rf[sg] = lo; rg[sg] = hi; }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  lo = rf[0]; hi = rg[0];
+  for (int i = 1; i < 8; i++) { lo = min(lo, rf[i]); hi = max(hi, rg[i]); }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  // invariant: count(> hi) < 512 <= count(>= lo)
+  for (int it = 0; it < 40 && hi > lo; it++) {
+    const float mid = lo + (hi - lo) * 0.5f;
+    if (mid <= lo || mid >= hi) break;
+    int c = 0;
+    for (int p = tid; p < nc; p += 256) c += s[p] >= mid;
+    c = simd_sum(c);
+    if (lane == 0) ri[sg] = c;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    int tot = 0;
+    for (int i = 0; i < 8; i++) tot += ri[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tot >= 512) lo = mid; else hi = mid;
+  }
+  // the 512th value is lo when count(>= lo) >= 512 and nothing distinct in (lo, hi): select > lo, then ties == lo.
+  int c = 0;
+  for (int p = tid; p < nc; p += 256) if (s[p] > lo) { o[p] = 1; c++; }
+  c = simd_sum(c);
+  if (lane == 0) ri[sg] = c;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid == 0) {
+    int tot = 0;
+    for (int i = 0; i < 8; i++) tot += ri[i];
+    for (int p = 0; p < nc && tot < 512; p++) if (s[p] == lo) { o[p] = 1; tot++; }
+  }
+}
+// Causal MLA per (row, head) over the row's slot cache [slots][cap][512]: dense while pos < 2048, else the selected
+// windows plus the partial window. qlat [H][R][512] -> out [H][R][512]. One threadgroup (256) per (row, head).
+kernel void g5s_mla_attn(device const bfloat* qlat [[buffer(0)]], device const bfloat* cache [[buffer(1)]],
+                         device bfloat* out [[buffer(2)]], device const uchar* sel [[buffer(3)]],
+                         device const int* rs [[buffer(4)]], device const int* rp [[buffer(5)]],
+                         device const G5Seq* sq [[buffer(6)]], constant G5Step& a [[buffer(7)]],
+                         uint2 gid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                         uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+  const int r = gid.x, h = gid.y, L = 512, pos = rp[r];
+  threadgroup float sc[2304];
+  threadgroup int keys[2304];
+  threadgroup float qv[512];
+  threadgroup float red[8];
+  threadgroup atomic_int nk;
+  if (tid == 0) atomic_store_explicit(&nk, 0, memory_order_relaxed);
+  device const bfloat* lat = cache + (size_t)sq[rs[r]].slot * a.cap * L;
+  device const bfloat* qr = qlat + ((size_t)h * a.R + r) * L;
+  for (int i = tid; i < L; i += 256) qv[i] = float(qr[i]);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const int tail0 = (pos + 1) / 4 * 4;
+  const bool dense = pos < 2048;
+  for (int s = tid; s <= pos; s += 256) {
+    bool ok = dense || s >= tail0 || sel[(size_t)r * a.capP + s / 4];
+    if (ok) { int i = atomic_fetch_add_explicit(&nk, 1, memory_order_relaxed); if (i < 2304) keys[i] = s; }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const int n = min(atomic_load_explicit(&nk, memory_order_relaxed), 2304);
+  float mx = -INFINITY;
+  for (int i = tid; i < n; i += 256) {
+    device const bfloat* kr = lat + (size_t)keys[i] * L;
+    float v = 0.f;
+    for (int d = 0; d < L; d++) v += qv[d] * float(kr[d]);
+    v *= a.eps;
+    sc[i] = v;
+    mx = max(mx, v);
+  }
+  mx = simd_max(mx);
+  if (lane == 0) red[sg] = mx;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  mx = red[0];
+  for (int s = 1; s < 8; s++) mx = max(mx, red[s]);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float sum = 0.f;
+  for (int i = tid; i < n; i += 256) { float e = exp(sc[i] - mx); sc[i] = e; sum += e; }
+  sum = simd_sum(sum);
+  if (lane == 0) red[sg] = sum;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float tot = 0.f;
+  for (int s = 0; s < 8; s++) tot += red[s];
+  const float inv = 1.f / tot;
+  for (int d = tid; d < L; d += 256) {
+    float v = 0.f;
+    for (int i = 0; i < n; i++) v += sc[i] * float(lat[(size_t)keys[i] * L + d]);
+    out[((size_t)h * a.R + r) * L + d] = bfloat(v * inv);
+  }
+}
+// Gather rows: out[i][d] = x[rows[i]][d] for rows of width a.C (generic; G5Step for its sizes). grid (C, n).
+kernel void g5s_rows(device const bfloat* x [[buffer(0)]], device const int* rows [[buffer(1)]],
+                     device bfloat* out [[buffer(2)]], constant int& W [[buffer(3)]], constant int& n [[buffer(4)]],
+                     uint2 gid [[thread_position_in_grid]]) {
+  if ((int)gid.x >= W || (int)gid.y >= n) return;
+  out[(size_t)gid.y * W + gid.x] = x[(size_t)rows[gid.y] * W + gid.x];
+}
