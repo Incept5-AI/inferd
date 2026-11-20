@@ -6,6 +6,7 @@
 #include <dirent.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
+#include <mach/mach.h>
 #include <cerrno>
 #include <cmath>
 #include <fstream>
@@ -95,8 +96,9 @@ struct Checkpoint {
     if (fd < 0) bad(path, strerror(errno));
     // INFERD_NOCACHE=1: read the checkpoint past the unified buffer cache (F_NOCACHE), so its pages are not held a
     // second time beside the Metal buffers they were copied into (2026-11-03, after TensorFold #1885).
-    // Default (2026-11-20): on when the checkpoint is more than 40% of RAM (GLM-5.3 4-bit, 390 GiB on a 512 GB Studio:
-    // with the pages cached the load was killed for low swap at 154 GiB compressed); INFERD_NOCACHE=0/1 forces it.
+    // Default: on when the checkpoint is more than 25% of RAM or 50% of free memory (uncached_by_default; GLM-5.3 4-bit,
+    // 390 GiB on a 512 GB Studio: with the pages cached the load was killed for low swap at 154 GiB compressed);
+    // INFERD_NOCACHE=0/1 forces it.
     if (nocache) { fcntl(fd, F_NOCACHE, 1); fcntl(fd, F_RDAHEAD, 0); }  // aligned reads: read_direct
     struct stat st;
     if (fstat(fd, &st) != 0) bad(path, strerror(errno));
@@ -167,9 +169,27 @@ struct Checkpoint {
     sysctlbyname("hw.memsize", &ram, &rl, nullptr, 0);
     for (auto& f : files) { struct stat st; if (stat(f.c_str(), &st) == 0) total += (uint64_t)st.st_size; }
     const char* nc = getenv("INFERD_NOCACHE");
-    nocache = nc ? atoi(nc) != 0 : ram && total > ram / 5 * 2;
-    if (nocache && !nc) fprintf(stderr, "checkpoint %.0f GiB > 40%% of RAM: reading it past the file cache (INFERD_NOCACHE=0 to cache)\n", total / 1073741824.0);
+    const uint64_t avail = free_bytes();
+    nocache = nc ? atoi(nc) != 0 : uncached_by_default(total, ram, avail);
+    if (nocache && !nc)
+      fprintf(stderr, "checkpoint %.1f GiB > 25%% of RAM (%.0f GiB) or > 50%% of free memory (%.1f GiB): reading it past "
+              "the file cache (INFERD_NOCACHE=0 to cache)\n", total / 1073741824.0, ram / 1073741824.0, avail / 1073741824.0);
     for (auto& f : files) index_file(f);
+  }
+  // The uncached rule (refactor P1, decision D8, 2026-11-20): read past the file cache when the checkpoint is more than
+  // 25% of RAM or more than 50% of free memory. The free-memory term catches the wedge case (GLM-5.3: 315 GiB of stale
+  // file cache from earlier loads); small checkpoints on a quiet machine stay cached (the 27B gate re-loads 8 times).
+  static bool uncached_by_default(uint64_t total, uint64_t ram, uint64_t avail) {
+    return (ram && total > ram / 4) || (avail && total > avail / 2);
+  }
+  // Free memory now: free + purgeable pages (not inactive or speculative: those are mostly file cache), 0 if unknown.
+  static uint64_t free_bytes() {
+    vm_statistics64_data_t vs;
+    mach_msg_type_number_t n = HOST_VM_INFO64_COUNT;
+    if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&vs, &n) != KERN_SUCCESS) return 0;
+    vm_size_t page = 0;
+    if (host_page_size(mach_host_self(), &page) != KERN_SUCCESS || !page) return 0;
+    return ((uint64_t)vs.free_count + vs.purgeable_count) * page;
   }
 
   const TensorInfo& info(const std::string& name) const {
@@ -194,20 +214,39 @@ struct Checkpoint {
   // Uncached reads (2026-11-20, second post-mortem in the GLM log): F_NOCACHE bypasses the unified buffer cache only
   // for page-aligned offset, length and buffer; safetensors tensors start anywhere, so plain preads of them were cached
   // (as read-ahead) and a 390 GiB load cost twice its size. Every read goes through a page-aligned 64 MiB bounce
-  // buffer at aligned file offsets, then memcpy into the destination (one thread loads; the buffer is reused).
+  // buffer at aligned file offsets, then memcpy into the destination.
+  // Refactor P1: the bounce buffer is per thread (was function-static: one loading thread only), and a short read is
+  // retried from the last page boundary it reached (the old retry continued at an unaligned offset, which is cached).
+  static char* bounce_buffer() {
+    constexpr size_t A = 16384, CH = (size_t)64 << 20;
+    struct BB { char* p = nullptr; ~BB() { free(p); } };
+    thread_local BB bb;
+    if (!bb.p && posix_memalign((void**)&bb.p, A, CH + A) != 0) { perror("posix_memalign"); exit(1); }
+    return bb.p;
+  }
   static void read_direct(int fd, char* dst, size_t n, size_t off) {
     constexpr size_t A = 16384, CH = (size_t)64 << 20;
-    static char* bb = nullptr;
-    if (!bb && posix_memalign((void**)&bb, A, CH + A) != 0) { perror("posix_memalign"); exit(1); }
+    char* bb = bounce_buffer();
     for (size_t done = 0; done < n;) {
       const size_t o = off + done, a0 = o / A * A, lead = o - a0, want = std::min(n - done, CH - lead);
       const size_t len = (lead + want + A - 1) / A * A;
       size_t got = 0;
+      int stalls = 0;
       while (got < lead + want) {
         ssize_t r = pread(fd, bb + got, len - got, a0 + got);
         if (r < 0 && errno == EINTR) continue;
         if (r <= 0) { perror("pread (checkpoint truncated or unreadable?)"); exit(1); }
-        got += r;
+        const size_t reached = got + (size_t)r;
+        if (reached >= lead + want) break;
+        // Short read: keep the whole pages and re-read from the last page boundary, so offset, length and buffer stay
+        // aligned. A read that ends inside the page it started in (no progress after rounding) twice is a truncation.
+        const size_t keep = reached / A * A;
+        if (keep == got && ++stalls > 1) {
+          fprintf(stderr, "pread: short reads at offset %zu (checkpoint truncated or unreadable?)\n", a0 + got);
+          exit(1);
+        }
+        if (keep > got) stalls = 0;
+        got = keep;
       }
       memcpy(dst + done, bb + lead, want);
       done += want;

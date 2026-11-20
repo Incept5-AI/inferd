@@ -9,6 +9,8 @@
 //   build/weights_test                 # synthetic cases
 //   build/weights_test <model dir>...  # index real checkpoints (each must load)
 #include <sys/wait.h>
+#include <atomic>
+#include <thread>
 #include <cstdlib>
 #include <string>
 #include "../src/qwen35.h"
@@ -229,6 +231,63 @@ static int loader_cases() {
   return fails;
 }
 
+// Uncached reads (refactor P1): read_direct through an F_NOCACHE fd must return exactly what pread does, for unaligned
+// offsets and lengths, lengths over one 64 MiB bounce chunk, the file's tail, and from several threads at once (the
+// bounce buffer is per thread). Also the D8 rule: uncached above 25% of RAM or 50% of free memory.
+static int direct_read_cases() {
+  int fails = 0;
+  std::string d = tmp_dir(), path = d + "/blob.bin";
+  const size_t N = ((size_t)150 << 20) + 12345;  // 150 MiB + an odd tail
+  std::vector<uint8_t> ref(N);
+  uint64_t x = 0x9e3779b97f4a7c15ull;
+  for (size_t i = 0; i < N; i++) { x ^= x << 13; x ^= x >> 7; x ^= x << 17; ref[i] = (uint8_t)x; }
+  FILE* f = fopen(path.c_str(), "wb");
+  fwrite(ref.data(), 1, N, f);
+  fclose(f);
+  int fd = open(path.c_str(), O_RDONLY);
+  fcntl(fd, F_NOCACHE, 1);
+  fcntl(fd, F_RDAHEAD, 0);
+  struct R { size_t off, n; };
+  const std::vector<R> rs = {{0, 1}, {1, 16383}, {16383, 2}, {12345, (size_t)70 << 20}, {N - 7, 7}, {N - 100000, 100000},
+                             {3, N - 3}, {16384, 16384}, {(size_t)64 << 20, (size_t)64 << 20}, {777, 0}};
+  for (auto& r : rs) {
+    std::vector<uint8_t> out(r.n + 1, 0xee);
+    Checkpoint::read_direct(fd, (char*)out.data(), r.n, r.off);
+    const bool ok = memcmp(out.data(), ref.data() + r.off, r.n) == 0 && out[r.n] == 0xee;
+    fails += !ok;
+    printf("%s read_direct off %zu len %zu\n", ok ? "ok  " : "FAIL", r.off, r.n);
+  }
+  std::vector<std::thread> th;
+  std::atomic<int> bad{0};
+  for (int t = 0; t < 4; t++)
+    th.emplace_back([&, t] {
+      for (int k = 0; k < 6; k++) {
+        const size_t off = (size_t)(t * 7919 + k * 104729) * 131 % (N / 2), n = ((size_t)(t + 1) << 22) + 977 * k;
+        std::vector<uint8_t> out(n);
+        Checkpoint::read_direct(fd, (char*)out.data(), n, off);
+        if (memcmp(out.data(), ref.data() + off, n) != 0) bad++;
+      }
+    });
+  for (auto& t : th) t.join();
+  fails += bad != 0;
+  printf("%s read_direct from 4 threads\n", bad == 0 ? "ok  " : "FAIL");
+  close(fd);
+  const uint64_t G = 1ull << 30;
+  struct U { uint64_t total, ram, avail; bool want; };
+  const std::vector<U> us = {{15 * G, 64 * G, 40 * G, false}, {17 * G, 64 * G, 40 * G, true}, {15 * G, 64 * G, 20 * G, true},
+                             {99 * G, 512 * G, 400 * G, false}, {99 * G, 512 * G, 150 * G, true}, {15 * G, 64 * G, 0, false},
+                             {390 * G, 512 * G, 480 * G, true}};
+  for (auto& u : us) {
+    const bool got = Checkpoint::uncached_by_default(u.total, u.ram, u.avail);
+    fails += got != u.want;
+    printf("%s uncached(%llu GiB, ram %llu, free %llu) = %d\n", got == u.want ? "ok  " : "FAIL", u.total / G, u.ram / G,
+           u.avail / G, got);
+  }
+  printf("free memory now: %.1f GiB\n", Checkpoint::free_bytes() / 1073741824.0);
+  system(("rm -rf " + d).c_str());
+  return fails;
+}
+
 int main(int argc, char** argv) {
   if (argc > 1) {
     int bad = 0;
@@ -278,5 +337,6 @@ int main(int argc, char** argv) {
   }
   printf("weights_test: %zu/%zu passed\n", cases.size() - fails, cases.size());
   fails += loader_cases();
+  fails += direct_read_cases();
   return fails != 0;
 }

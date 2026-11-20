@@ -447,6 +447,8 @@ struct Qwen35 {
   // ring with NaN; on the M4 Pro this drafted junk (1.0 tokens/cycle) and the server emitted garbage.
   void reserve_a8(int K) {
     if (!use_w4a8 || K <= a8_kmax) return;
+    g.release(a8u.buf);  // with a residency set the replaced scratch would stay allocated (refactor P1)
+    g.release(a8x.buf);
     a8u = g.alloc((size_t)max_tokens * K);
     a8x = g.alloc((size_t)max_tokens * (K / 64) * 8);
     a8_kmax = K;
