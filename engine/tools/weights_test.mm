@@ -233,7 +233,7 @@ static int loader_cases() {
 
 // Uncached reads (refactor P1): read_direct through an F_NOCACHE fd must return exactly what pread does, for unaligned
 // offsets and lengths, lengths over one 64 MiB bounce chunk, the file's tail, and from several threads at once (the
-// bounce buffer is per thread). Also the D8 rule: uncached above 25% of RAM or 50% of free memory.
+// bounce buffer is per thread). Also the INFERD_NOCACHE=0 warning rule: above 25% of RAM or 50% of free memory.
 static int direct_read_cases() {
   int fails = 0;
   std::string d = tmp_dir(), path = d + "/blob.bin";
@@ -278,9 +278,9 @@ static int direct_read_cases() {
                              {99 * G, 512 * G, 400 * G, false}, {99 * G, 512 * G, 150 * G, true}, {15 * G, 64 * G, 0, false},
                              {390 * G, 512 * G, 480 * G, true}};
   for (auto& u : us) {
-    const bool got = Checkpoint::uncached_by_default(u.total, u.ram, u.avail);
+    const bool got = Checkpoint::cache_risky(u.total, u.ram, u.avail);
     fails += got != u.want;
-    printf("%s uncached(%llu GiB, ram %llu, free %llu) = %d\n", got == u.want ? "ok  " : "FAIL", u.total / G, u.ram / G,
+    printf("%s cache_risky(%llu GiB, ram %llu, free %llu) = %d\n", got == u.want ? "ok  " : "FAIL", u.total / G, u.ram / G,
            u.avail / G, got);
   }
   printf("free memory now: %.1f GiB\n", Checkpoint::free_bytes() / 1073741824.0);

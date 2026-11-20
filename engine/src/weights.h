@@ -96,9 +96,8 @@ struct Checkpoint {
     if (fd < 0) bad(path, strerror(errno));
     // INFERD_NOCACHE=1: read the checkpoint past the unified buffer cache (F_NOCACHE), so its pages are not held a
     // second time beside the Metal buffers they were copied into (2026-11-03, after TensorFold #1885).
-    // Default: on when the checkpoint is more than 25% of RAM or 50% of free memory (uncached_by_default; GLM-5.3 4-bit,
-    // 390 GiB on a 512 GB Studio: with the pages cached the load was killed for low swap at 154 GiB compressed);
-    // INFERD_NOCACHE=0/1 forces it.
+    // Default (refactor P1, decided 20 Nov): on for every checkpoint (GLM-5.3 4-bit, 390 GiB on a 512 GB Studio: with the
+    // pages cached the load was killed for low swap at 154 GiB compressed). INFERD_NOCACHE=0 caches (faster re-loads).
     if (nocache) { fcntl(fd, F_NOCACHE, 1); fcntl(fd, F_RDAHEAD, 0); }  // aligned reads: read_direct
     struct stat st;
     if (fstat(fd, &st) != 0) bad(path, strerror(errno));
@@ -170,16 +169,18 @@ struct Checkpoint {
     for (auto& f : files) { struct stat st; if (stat(f.c_str(), &st) == 0) total += (uint64_t)st.st_size; }
     const char* nc = getenv("INFERD_NOCACHE");
     const uint64_t avail = free_bytes();
-    nocache = nc ? atoi(nc) != 0 : uncached_by_default(total, ram, avail);
-    if (nocache && !nc)
-      fprintf(stderr, "checkpoint %.1f GiB > 25%% of RAM (%.0f GiB) or > 50%% of free memory (%.1f GiB): reading it past "
-              "the file cache (INFERD_NOCACHE=0 to cache)\n", total / 1073741824.0, ram / 1073741824.0, avail / 1073741824.0);
+    nocache = nc ? atoi(nc) != 0 : true;
+    if (!nocache && cache_risky(total, ram, avail))
+      fprintf(stderr, "warning: INFERD_NOCACHE=0 caches a %.1f GiB checkpoint (> 25%% of RAM, %.0f GiB, or > 50%% of free "
+              "memory, %.1f GiB): the load holds it twice and may stall the machine\n", total / 1073741824.0,
+              ram / 1073741824.0, avail / 1073741824.0);
     for (auto& f : files) index_file(f);
   }
-  // The uncached rule (refactor P1, decision D8, 2026-11-20): read past the file cache when the checkpoint is more than
-  // 25% of RAM or more than 50% of free memory. The free-memory term catches the wedge case (GLM-5.3: 315 GiB of stale
-  // file cache from earlier loads); small checkpoints on a quiet machine stay cached (the 27B gate re-loads 8 times).
-  static bool uncached_by_default(uint64_t total, uint64_t ram, uint64_t avail) {
+  // Loads are uncached by default for every size (refactor D8, decided 20 Nov: 1x memory everywhere, predictable, and
+  // the free-memory guards stay meaningful; a 27B re-load from SSD costs a few seconds). Caching is the opt-in
+  // INFERD_NOCACHE=0, which warns when the checkpoint is more than 25% of RAM or more than 50% of free memory (the
+  // wedge case: GLM-5.3 met 315 GiB of stale file cache from earlier loads).
+  static bool cache_risky(uint64_t total, uint64_t ram, uint64_t avail) {
     return (ram && total > ram / 4) || (avail && total > avail / 2);
   }
   // Free memory now: free + purgeable pages (not inactive or speculative: those are mostly file cache), 0 if unknown.
