@@ -1,5 +1,5 @@
 // GLM-5.3 prefill attention: mlx-lm's fused sparse MLA kernel (mlx_lm/kernels/sparse_mla.py, the "tensor_ops" variant,
-// mlx-lm git 56230fa0, Copyright (c) 2026 Apple Inc., MIT licence: third_party/mlx/LICENSE) adapted to inferd's paged
+// mlx-lm git 56230fa02, Copyright (c) 2023 Apple Inc., MIT licence: third_party/mlx-lm/LICENSE and README) adapted to inferd's paged
 // latent KV (2026-11-20). Changes from the original: keys/values come from inferd's combined latent rows kc [slot][576]
 // (512 latent | 64 roped k_pe) by slot; queries from glm_qa [row][64 heads][576] (absorbed q | q_pe); the selected rows
 // per query are slots from glm_idx_slots (-1 = skip) and the key loop stops at the row's own count; the output is

@@ -13,5 +13,10 @@ the Apache License, Version 2.0: engine/kernels/qa8.metal (the QA8 int8-activati
 adaptation of oMLX's oq_a8_qmm_t_nax_v8 kernel and its Stage-A activation quantizer (oq_a8_nax.metal, oq_a8.metal,
 fast.py at v0.7.4.dev1, commit 4213c32). Licence, source files and the list of changes: engine/third_party/omlx/.
 
+It includes code adapted from mlx-lm (https://github.com/ml-explore/mlx-lm), Copyright © 2023 Apple Inc., licensed under
+the MIT License: the glm_smla kernel in engine/kernels/glm_smla.metal is a modified adaptation of mlx-lm's fused
+sparse-MLA kernel (mlx_lm/kernels/sparse_mla.py, git 56230fa02). Licence and the list of changes:
+engine/third_party/mlx-lm/.
+
 Benchmark results in docs/, results/ and reports/ include third-party measurements and published figures; each is
 attributed where it appears. Model weights are not distributed with this repository and carry their own licences.
