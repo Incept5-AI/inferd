@@ -52,6 +52,7 @@ int main(int argc, char** argv) {
   signal(SIGPIPE, SIG_IGN);
   const int max_running = argc > 4 ? atoi(argv[4]) : 32, step_tokens = argc > 5 ? atoi(argv[5]) : 2048;
   const int max_ctx = argc > 6 ? atoi(argv[6]) : 131072;
+  setenv("RESIDENCY", "1", 0);  // 279 GiB of weights: without a residency set every command buffer re-wires its layer
   @autoreleasepool {
     Gpu g("build/core.metallib");
     Checkpoint ck(argv[1]);
@@ -144,7 +145,7 @@ int main(int argc, char** argv) {
         }
         // drop cancelled, admit
         for (auto it = running.begin(); it != running.end();) {
-          if ((*it)->cancelled) { done(**it, "cancelled"); it = running.erase(it); } else ++it;
+          if ((*it)->cancelled) { done(**it, "cancelled"); m.free_seq(*(*it)->seq); it = running.erase(it); } else ++it;
         }
         for (auto it = waiting.begin(); it != waiting.end();) {
           if ((*it)->cancelled) { done(**it, "cancelled"); it = waiting.erase(it); } else ++it;
@@ -188,7 +189,7 @@ int main(int argc, char** argv) {
           if (stop || (int)r.out.size() >= r.max_tokens) { done(r, stop ? "stop" : "length"); r.finished = true; }
         }
         for (auto it = running.begin(); it != running.end();) {
-          if ((*it)->finished) it = running.erase(it); else ++it;
+          if ((*it)->finished) { m.free_seq(*(*it)->seq); it = running.erase(it); } else ++it;
         }
       }
       close(fd);

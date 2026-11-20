@@ -17,6 +17,10 @@
 #include <cmath>
 #include <map>
 #include <vector>
+#include <dispatch/dispatch.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <unistd.h>
 #include "gpu.h"
 #include "mxq.h"
 #include "dsv41.h"
@@ -42,8 +46,30 @@ inline DsLin ds_load_lin(Gpu& g, const Checkpoint& ck, const std::string& p) {
   }
   return l;
 }
+// C [M, N] (row stride ldd) = A [M, K] (row stride lda) x W [N, K]^T, bf16, through the vendored MLX NAX GEMM.
+struct DsGemmP {
+  int M, N, K, lda, ldb, ldd, tiles_n, tiles_m;
+  int64_t batch_stride_a, batch_stride_b, batch_stride_d;
+  int swizzle_log, gemm_k_iterations_aligned, batch_ndim;
+};
+inline void ds_gemm_bf16(Gpu& g, Enc& e, const BufRef& A, int lda, const BufRef& W, const BufRef& C, int ldd, int M, int N, int K) {
+  const bool big = M >= 512;
+  const int BM = big ? 128 : 64, BN = 128, BK = big ? 512 : 256;
+  DsGemmP gp{M, N, K, lda, K, ldd, (N + BN - 1) / BN, (M + BM - 1) / BM, 0, 0, 0, 0, K / BK, 0};
+  auto pso = g.pso_fc(big ? "mlx_gemm_bf16_nt_bm128_bn128_bk512" : "mlx_gemm_bf16_nt_bm64_bn128_bk256",
+                      {{10, false}, {100, false}, {110, false}, {200, M % BM == 0}, {201, N % BN == 0}, {202, K % BK == 0}});
+  e.k(pso).buf(0, A).buf(1, W).buf(3, C).args(4, gp);
+  e.groups(MTLSizeMake(gp.tiles_n, gp.tiles_m, 1), MTLSizeMake(big ? 512 : 256, 1, 1));
+}
 inline void ds_run_lin(Gpu& g, Enc& e, const BufRef& x, const DsLin& l, const BufRef& y, int T) {
   if (l.is_mx) { mx_gemm(g, e, x, l.mx, y, T); return; }
+  if (T >= 16 && l.K % 64 == 0 && !getenv("DS_NO_BF16_GEMM")) { ds_gemm_bf16(g, e, x, l.K, l.bf, y, l.N, T, l.N, l.K); return; }
+  if (l.K % 4 == 0) {  // decode: one simdgroup per output
+    struct { int N, K, lda, ldy; } ga{l.N, l.K, l.K, l.N};
+    e.k("ds_gemv_bf16").buf(0, x).buf(1, l.bf).buf(2, y).args(3, ga);
+    e.groups(MTLSizeMake((l.N + 7) / 8, T, 1), MTLSizeMake(256, 1, 1));
+    return;
+  }
   struct { int N, K; } a{l.N, l.K};
   e.k("ds_linear_bf16").buf(0, x).buf(1, l.bf).buf(2, y).args(3, a);
   e.threads(MTLSizeMake(l.N, T, 1), MTLSizeMake(64, 1, 1));
@@ -92,6 +118,7 @@ struct Dsv41 {
     BufRef hcA[3], hcF[3], anw, qnw, kvnw, fnw, sinks, woa, cnw, iknw, gw, gb, egqw, egkw, freqs;
     MxExperts w1, w2, w3;
     const TensorInfo *egw = nullptr, *egs = nullptr, *egb = nullptr;
+    int egfd[3] = {-1, -1, -1};  // cached descriptors of the table files (the checkpoint's are F_NOCACHE)
     std::vector<int64_t> eg_mult, eg_primes, eg_offs;
   };
   Gpu& g;
@@ -103,10 +130,41 @@ struct Dsv41 {
   int pad = 0, max_rows = 0, H = 0, D = 0, NH = 0, V = 0, IH = 0, DI = 0, KSEL = 0;
   // step scratch, sized for max_rows rows
   BufRef tok, posb, st, mixA, mixF, x, xn, f, qa, qn, q, kv, att, oa, ckv, cgt, iq, wpb, wpf;
-  BufRef ridx, rw, offs, perm, inv, xs, g1, u3, act, dn, sg, su, sa, so, emb, egkv, egw_rows, egs_rows, egb_rows, lg;
+  BufRef ridx, rw, offs, perm, inv, xs, g1, u3, act, dn, sg, su, sa, so, emb, egkv, egw_rows, egs_rows, egb_rows, lg, lgb, selpool, rlog;
   BufRef dummy;
+  // Per-layer scratch arena (window copies, pending-row copies, index scores and tiles, selections): reset at every
+  // layer, grown only between layers. Nothing is allocated inside a step, so a residency set over every buffer (which
+  // never forgets an allocation) does not grow.
+  id<MTLBuffer> arena = nil;
+  size_t arena_cap = 0, arena_off = 0;
 
   Dsv41(Gpu& g_, Checkpoint& ck_) : g(g_), ck(ck_) {}
+
+  void arena_reserve(size_t bytes) {
+    arena_off = 0;
+    if (bytes <= arena_cap) return;
+    if (arena && g.resident) { [g.resident removeAllocation:arena]; [g.resident commit]; }
+    arena = nil;
+    arena_cap = std::max(bytes, arena_cap * 3 / 2);
+    arena = g.alloc(arena_cap);
+  }
+  BufRef tmp(size_t bytes) {
+    bytes = (bytes + 255) & ~(size_t)255;
+    if (arena_off + bytes > arena_cap) { fprintf(stderr, "deepseek_v41: scratch arena overflow\n"); abort(); }
+    BufRef r(arena, arena_off);
+    arena_off += bytes;
+    return r;
+  }
+  // A sequence's caches leave the residency set with it (call before destroying a DsSeq).
+  void free_seq(DsSeq& s) {
+    if (!g.resident) return;
+    auto drop = [&](BufRef& b) { if (b.buf) [g.resident removeAllocation:b.buf]; };
+    for (auto& b : s.win) drop(b);
+    for (auto& [l, b] : s.comp) drop(b);
+    for (auto& [l, b] : s.idxk) drop(b);
+    for (auto& [l, b] : s.pend) drop(b);
+    [g.resident commit];
+  }
 
   void load(const std::string& tables_json, int max_rows_) {
     c.parse(ck.config);
@@ -157,6 +215,11 @@ struct Dsv41 {
         y.egwkv = ds_load_lin(g, ck, p + "engram.wkv");
         y.egqw = ck.load(g, p + "engram.q_weight"); y.egkw = ck.load(g, p + "engram.k_weight");
         y.egw = &ck.info(p + "engram.embed.weight"); y.egs = &ck.info(p + "engram.embed.scales"); y.egb = &ck.info(p + "engram.embed.biases");
+        const TensorInfo* tis[3] = {y.egw, y.egs, y.egb};
+        for (int k = 0; k < 3; k++) {  // own descriptors with the file cache on: random 128-byte rows, hot n-grams repeat
+          char path[PATH_MAX];
+          if (fcntl(tis[k]->fd, F_GETPATH, path) == -1 || (y.egfd[k] = open(path, O_RDONLY)) < 0) { perror("engram table"); exit(1); }
+        }
         auto& J = tj["layers"].a[ei++];
         for (auto& v : J["multipliers"].a) y.eg_mult.push_back(v.i64());
         for (auto& row : J["primes"].a) for (auto& v : row.a) y.eg_primes.push_back(v.i64());
@@ -176,6 +239,9 @@ struct Dsv41 {
     emb = B(R * 24 * c.engram_dim * 2); egkv = B(R * 5 * H * 2);
     egw_rows = B(R * 24 * c.engram_dim / 2); egs_rows = B(R * 24 * c.engram_dim / 32 * 2); egb_rows = B(R * 24 * c.engram_dim / 32 * 2);
     lg = B((size_t)V * 4 * 64);
+    lgb = B((size_t)V * 2 * 64);
+    selpool = B(R * KSEL * 4);
+    rlog = B(R * (size_t)c.experts * 4);
     dummy = B(1024);
   }
 
@@ -252,6 +318,9 @@ struct Dsv41 {
       commit(cb);
     }
     bool first = true;
+    static const bool prof = getenv("DS_PROF") != nullptr;
+    double tE = 0, tA = 0, tB = 0, tS = 0, tC = 0;
+    auto now = [] { return CFAbsoluteTimeGetCurrent(); };
     std::vector<std::vector<int>> selv(n);
     std::vector<BufRef> selb(n);
     std::vector<int> selsrc(n, -1);
@@ -261,7 +330,23 @@ struct Dsv41 {
       @autoreleasepool {
         Layer& y = L[l];
         const int ratio = y.ratio;
+        {  // this layer's scratch: window copies, pending rows, scores (+ GEMM tiles), selections
+          size_t need = 4096;
+          for (int i = 0; i < n; i++) {
+            const int T = ro[i + 1] - ro[i];
+            need += ((size_t)(std::min(items[i].s->pos, c.window - 1) + T) * D * 2 + 256) + 2 * ((size_t)(T + 1) * D * 2 + 256);
+            if (ratio > 0) {
+              const int ks = c.kv_src[l];
+              const size_t Gs = (size_t)items[i].s->G[ks] + T + 1;
+              need += (size_t)T * Gs * 6 + 1024;
+            }
+          }
+          arena_reserve(need);
+        }
+        double t0 = now();
         if (y.engram) engram(y, items, ro, R);
+        double t1 = now();
+        tE += t1 - t0;
         id<MTLCommandBuffer> cb = [g.queue commandBuffer];
         std::vector<BufRef> sc(n);
         {
@@ -295,6 +380,8 @@ struct Dsv41 {
           e.end();
         }
         commit(cb);
+        double t2 = now();
+        tA += t2 - t1;
         // per sequence: compression (KV sources) and index scores (index sources)
         cb = [g.queue commandBuffer];
         {
@@ -315,7 +402,7 @@ struct Dsv41 {
               } else {
                 const bool odd = s.pos & 1;
                 const int nr = T + (odd ? 1 : 0), ng = nr / 2;
-                BufRef ck_ = g.alloc((size_t)nr * D * 2), cg_ = g.alloc((size_t)nr * D * 2);
+                BufRef ck_ = tmp((size_t)nr * D * 2), cg_ = tmp((size_t)nr * D * 2);
                 if (odd) { copy16(e, s.pend[l], ck_, D); copy16(e, s.pend[l].at((size_t)D * 2), cg_, D); }
                 copy16(e, ckv.at((size_t)ro[i] * D * 2), ck_.at((size_t)(odd ? D : 0) * 2), (size_t)T * D);
                 copy16(e, cgt.at((size_t)ro[i] * D * 2), cg_.at((size_t)(odd ? D : 0) * 2), (size_t)T * D);
@@ -340,7 +427,7 @@ struct Dsv41 {
             if (y.isrc) {
               const int Gs = s.G[c.kv_src[l]];
               if (Gs > 0) {
-                sc[i] = g.alloc((size_t)T * Gs * 4);
+                sc[i] = tmp((size_t)T * Gs * 4);
                 if (T >= gemm_rows && !getenv("DS_NAIVE_INDEX")) index_scores_gemm(e, iq.at((size_t)ro[i] * IH * DI * 2), s.idxk[c.kv_src[l]],
                                                            wpf.at((size_t)ro[i] * IH * 4), sc[i], T, Gs, ratio, s.pos);
                 else {
@@ -355,7 +442,11 @@ struct Dsv41 {
           e.end();
         }
         commit(cb);
+        double t3 = now();
+        tB += t3 - t2;
         if (y.isrc) for (int i = 0; i < n; i++) select(i, l, items, ro, sc[i], selb, selsrc, cand, cand_nb);
+        double t4 = now();
+        tS += t4 - t3;
         // attention per sequence, then the row-wise rest of the layer
         cb = [g.queue commandBuffer];
         {
@@ -363,7 +454,7 @@ struct Dsv41 {
           for (int i = 0; i < n; i++) {
             DsSeq& s = *items[i].s;
             const int T = ro[i + 1] - ro[i], np = std::min(s.pos, c.window - 1);
-            BufRef wb = g.alloc((size_t)(np + T) * D * 2);
+            BufRef wb = tmp((size_t)(np + T) * D * 2);
             copy16(e, s.win[l], wb, (size_t)np * D);
             copy16(e, kv.at((size_t)ro[i] * D * 2), wb.at((size_t)np * D * 2), (size_t)T * D);
             const bool has_sel = ratio > 0 && selsrc[i] == c.idx_src[l] && s.G[c.kv_src[l]] > 0;
@@ -382,9 +473,19 @@ struct Dsv41 {
             copy16(e, wb.at((size_t)(np + T - keep) * D * 2), s.win[l], (size_t)keep * D);
           }
           rope_p(e, att, y.freqs, R, NH, D, 1);
-          struct { int groups, Rr, Kg; } ga{c.o_groups, c.o_lora, NH * D / c.o_groups};
-          e.k("ds_group_linear").buf(0, att).buf(1, y.woa).buf(2, oa).args(3, ga);
-          e.threads(MTLSizeMake(c.o_groups * c.o_lora, R, 1), MTLSizeMake(64, 1, 1));
+          const int Kg = NH * D / c.o_groups;
+          if (R >= 16 && !getenv("DS_NO_BF16_GEMM")) {  // wo_a: one GEMM per group (block-diagonal)
+            for (int gi = 0; gi < c.o_groups; gi++)
+              ds_gemm_bf16(g, e, att.at((size_t)gi * Kg * 2), NH * D, y.woa.at((size_t)gi * c.o_lora * Kg * 2),
+                           oa.at((size_t)gi * c.o_lora * 2), c.o_groups * c.o_lora, R, c.o_lora, Kg);
+          } else {  // decode: a GEMV per group
+            for (int gi = 0; gi < c.o_groups; gi++) {
+              struct { int N, K, lda, ldy; } gv{c.o_lora, Kg, NH * D, c.o_groups * c.o_lora};
+              e.k("ds_gemv_bf16").buf(0, att.at((size_t)gi * Kg * 2)).buf(1, y.woa.at((size_t)gi * c.o_lora * Kg * 2))
+                  .buf(2, oa.at((size_t)gi * c.o_lora * 2)).args(3, gv);
+              e.groups(MTLSizeMake((c.o_lora + 7) / 8, R, 1), MTLSizeMake(256, 1, 1));
+            }
+          }
           ds_run_lin(g, e, oa, y.wob, f, R);
           struct { int H; } ea{H};
           e.k("ds_hc_expand").buf(0, st).buf(1, mixA).buf(2, f).args(3, ea);
@@ -399,8 +500,13 @@ struct Dsv41 {
           norm(e, x, y.fnw, xn, R, H);
           const int E_ = y.w1.E, K = c.topk, RK = R * K, I = c.moe_inter;
           struct { int E, H, k; float rs; } ra{E_, H, K, c.routed_scale};
-          e.k("ds_router").buf(0, xn).buf(1, y.gw).buf(2, y.gb).buf(3, ridx).buf(4, rw).args(5, ra);
-          e.groups(MTLSizeMake(R, 1, 1), MTLSizeMake(256, 1, 1));
+          {  // router logits as a GEMV, then the selection (one simdgroup per row)
+            struct { int N, K, lda, ldy; } gv{E_, H, H, E_};
+            e.k("ds_gemv_f32").buf(0, xn).buf(1, y.gw).buf(2, rlog).args(3, gv);
+            e.groups(MTLSizeMake((E_ + 7) / 8, R, 1), MTLSizeMake(256, 1, 1));
+            e.k("ds_router_topk").buf(0, rlog).buf(1, y.gb).buf(2, ridx).buf(3, rw).args(4, ra);
+            e.groups(MTLSizeMake(R, 1, 1), MTLSizeMake(32, 1, 1));
+          }
           struct { int R, E; } sa_{RK, E_};
           e.k("moe_sort").buf(0, ridx).buf(1, offs).buf(2, perm).buf(3, inv).args(4, sa_);
           e.groups(MTLSizeMake(1, 1, 1), MTLSizeMake(1024, 1, 1));
@@ -426,9 +532,12 @@ struct Dsv41 {
           e.end();
         }
         commit(cb);
+        tC += now() - t4;
         first = false;
       }
     }
+    if (prof) fprintf(stderr, "step %d rows x %d seqs: engram %.1f ms, proj %.1f, compress+scores %.1f, top-k %.1f, attn+ffn %.1f\n",
+                      R, n, tE * 1e3, tA * 1e3, tB * 1e3, tS * 1e3, tC * 1e3);
     // final collapse, norm, head on each item's last row
     {
       id<MTLCommandBuffer> cb = [g.queue commandBuffer];
@@ -440,15 +549,30 @@ struct Dsv41 {
       e.end();
       commit(cb);
     }
-    for (int base = 0; base < n; base += 64) {  // lg holds 64 rows of logits
+    if (n >= 8 && !getenv("DS_NO_BF16_GEMM")) {  // many sequences: gather their last rows, one head GEMM (bf16 logits)
+      for (int base = 0; base < n; base += 64) {
+        const int m = std::min(64, n - base);
+        id<MTLCommandBuffer> cb = [g.queue commandBuffer];
+        Enc e(g, cb);
+        for (int k = 0; k < m; k++) copy16(e, xn.at((size_t)(ro[base + k + 1] - 1) * H * 2), x.at((size_t)k * H * 2), H);
+        ds_gemm_bf16(g, e, x, H, head, lgb, V, m, V, H);
+        e.end();
+        commit(cb);
+        const uint16_t* src = lgb.ptr<uint16_t>();
+        for (size_t k = 0; k < (size_t)m * V; k++) {
+          const uint32_t u = (uint32_t)src[k] << 16;
+          memcpy(out + (size_t)base * V + k, &u, 4);
+        }
+      }
+    } else for (int base = 0; base < n; base += 64) {  // lg holds 64 rows of logits
       const int m = std::min(64, n - base);
       id<MTLCommandBuffer> cb = [g.queue commandBuffer];
       Enc e(g, cb);
       for (int k = 0; k < m; k++) {
         const int i = base + k;
-        struct { int V, H; } ha{V, H};
-        e.k("ds_head").buf(0, xn.at((size_t)(ro[i + 1] - 1) * H * 2)).buf(1, head).buf(2, lg.at((size_t)k * V * 4)).args(3, ha);
-        e.threads(MTLSizeMake(V, 1, 1), MTLSizeMake(256, 1, 1));
+        struct { int N, K, lda, ldy; } gv{V, H, H, V};
+        e.k("ds_gemv_f32").buf(0, xn.at((size_t)(ro[i + 1] - 1) * H * 2)).buf(1, head).buf(2, lg.at((size_t)k * V * 4)).args(3, gv);
+        e.groups(MTLSizeMake((V + 7) / 8, 1, 1), MTLSizeMake(256, 1, 1));
       }
       e.end();
       commit(cb);
@@ -463,7 +587,7 @@ struct Dsv41 {
   // ReLU-weighted accumulate into the f32 scores (the last head applies the visibility mask).
   void index_scores_gemm(Enc& e, const BufRef& iqr, const BufRef& keys, const BufRef& wr, const BufRef& out, int T, int Gs,
                          int ratio, int pos0) {
-    BufRef tile = g.alloc((size_t)T * Gs * 2);
+    BufRef tile = tmp((size_t)T * Gs * 2);
     const int BM = 64, BN = 128, BK = 256;
     DsGemmParams gp{T, Gs, DI, IH * DI, DI, Gs, (Gs + BN - 1) / BN, (T + BM - 1) / BM, 0, 0, 0, 0, DI / BK, 0};
     auto pso = g.pso_fc("mlx_gemm_bf16_nt_bm64_bn128_bk256", {{10, false}, {100, false}, {110, false}, {200, T % BM == 0},
@@ -502,13 +626,20 @@ struct Dsv41 {
         }
       }
     }
-    const size_t wb = W / 2, sb = W / 32 * 2;
-    for (size_t k = 0; k < ids.size(); k++) {
-      const size_t r = (size_t)ids[k];
-      if (pread(y.egw->fd, egw_rows.ptr<char>() + k * wb, wb, y.egw->off + r * wb) != (ssize_t)wb ||
-          pread(y.egs->fd, egs_rows.ptr<char>() + k * sb, sb, y.egs->off + r * sb) != (ssize_t)sb ||
-          pread(y.egb->fd, egb_rows.ptr<char>() + k * sb, sb, y.egb->off + r * sb) != (ssize_t)sb) { perror("engram pread"); exit(1); }
-    }
+    const size_t wb = W / 2, sb = W / 32 * 2, nid = ids.size();
+    const int64_t* idp = ids.data();
+    char *pw = egw_rows.ptr<char>(), *ps = egs_rows.ptr<char>(), *pb = egb_rows.ptr<char>();
+    const int fw = y.egfd[0], fs = y.egfd[1], fb = y.egfd[2];
+    const size_t ow = y.egw->off, os_ = y.egs->off, ob = y.egb->off;
+    __block bool bad = false;
+    dispatch_apply((nid + 255) / 256, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t blk) {  // rows in parallel
+      for (size_t k = blk * 256; k < std::min(nid, blk * 256 + 256); k++) {
+        const size_t r = (size_t)idp[k];
+        if (pread(fw, pw + k * wb, wb, ow + r * wb) != (ssize_t)wb || pread(fs, ps + k * sb, sb, os_ + r * sb) != (ssize_t)sb ||
+            pread(fb, pb + k * sb, sb, ob + r * sb) != (ssize_t)sb) bad = true;
+      }
+    });
+    if (bad) { perror("engram pread"); exit(1); }
     id<MTLCommandBuffer> cb = [g.queue commandBuffer];
     Enc e(g, cb);
     struct { int rows, D; } da{R * 24, W};
@@ -531,15 +662,19 @@ struct Dsv41 {
     const int NB = (Gs + c.cand_block - 1) / c.cand_block;
     const bool is_cand = l == c.cand_src, uses_cand = c.cand_src >= 0 && c.cand_src < l && !cand[i].empty();
     if (is_cand) { cand[i].assign((size_t)T * NB, 1); cand_nb[i] = NB; }
-    selb[i] = g.alloc((size_t)T * KSEL * 4);
+    selb[i] = selpool.at((size_t)ro[i] * KSEL * 4);  // read by later layers too: not in the per-layer arena
     selsrc[i] = l;
     int* sel = selb[i].ptr<int>();
     float* S = sc.ptr<float>();
-    std::vector<int> ord;
-    std::vector<float> bs;
-    for (int t = 0; t < T; t++) {
+    const int pos = s.pos, KS = KSEL;
+    char* candp = is_cand || uses_cand ? cand[i].data() : nullptr;
+    const int cnb = cand_nb[i];
+    dispatch_apply((size_t)T, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t tt) {  // rows in parallel
+      const int t = (int)tt;
+      std::vector<int> ord;
+      std::vector<float> bs;
       float* row = S + (size_t)t * Gs;
-      const int nv = std::min(Gs, (s.pos + t + 1) / ratio);
+      const int nv = std::min(Gs, (pos + t + 1) / ratio);
       if (is_cand && NB > c.cand_topk_blocks) {
         bs.assign(NB, -INFINITY);
         for (int j = 0; j < nv; j++) bs[j / c.cand_block] = std::max(bs[j / c.cand_block], row[j]);
@@ -549,24 +684,24 @@ struct Dsv41 {
         std::stable_sort(ord.begin(), ord.end(), [&](int a, int b) {
           const float va = a == last ? INFINITY : bs[a], vb = b == last ? INFINITY : bs[b];
           return va > vb; });
-        char* cr = &cand[i][(size_t)t * NB];
+        char* cr = candp + (size_t)t * NB;
         for (int r = 0; r < NB; r++) cr[ord[r]] = r < c.cand_topk_blocks && bs[ord[r]] > -INFINITY;
       }
       if (uses_cand) {
-        const char* cr = &cand[i][(size_t)t * cand_nb[i]];
-        for (int j = 0; j < nv && j / c.cand_block < cand_nb[i]; j++) if (!cr[j / c.cand_block]) row[j] = -INFINITY;
+        const char* cr = candp + (size_t)t * cnb;
+        for (int j = 0; j < nv && j / c.cand_block < cnb; j++) if (!cr[j / c.cand_block]) row[j] = -INFINITY;
       }
-      int* o = sel + (size_t)t * KSEL;
-      if (nv <= KSEL) {
-        for (int k = 0; k < KSEL; k++) o[k] = k < nv ? k : -1;
-        continue;
+      int* o = sel + (size_t)t * KS;
+      if (nv <= KS) {
+        for (int k = 0; k < KS; k++) o[k] = k < nv ? k : -1;
+        return;
       }
       ord.resize(nv);
       for (int j = 0; j < nv; j++) ord[j] = j;
-      std::partial_sort(ord.begin(), ord.begin() + KSEL, ord.end(), [&](int a, int b) {
+      std::partial_sort(ord.begin(), ord.begin() + KS, ord.end(), [&](int a, int b) {
         return row[a] > row[b] || (row[a] == row[b] && a < b); });
-      std::sort(ord.begin(), ord.begin() + KSEL);
-      for (int k = 0; k < KSEL; k++) o[k] = row[ord[k]] > -INFINITY ? ord[k] : -1;
-    }
+      std::sort(ord.begin(), ord.begin() + KS);
+      for (int k = 0; k < KS; k++) o[k] = row[ord[k]] > -INFINITY ? ord[k] : -1;
+    });
   }
 };

@@ -567,3 +567,60 @@ kernel void ds_attn3(device const bfloat* q [[buffer(0)]], device const bfloat* 
   const float inv = 1.f / den;
   for (int i = 0; i < 16; i++) op[i] = bfloat(o[i] * inv);
 }
+
+// ---- Decode GEMVs (05:05): y[t, n] = sum_k x[t, lda * t + k] * W[n, k], one simdgroup per (n, t), lanes stride K
+// in 4-wide loads (coalesced). Threadgroup = 8 simdgroups = 8 outputs; grid (ceil(N / 8), T). bf16 out (ldy stride)
+// or f32 out.
+struct DsGemvArgs { int N, K, lda, ldy; };
+template <typename O>
+kernel void ds_gemv(device const bfloat* x [[buffer(0)]], device const bfloat* W [[buffer(1)]], device O* y [[buffer(2)]],
+                    constant DsGemvArgs& p [[buffer(3)]], uint2 tg [[threadgroup_position_in_grid]],
+                    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  const int n = tg.x * 8 + sg, t = tg.y;
+  if (n >= p.N) return;
+  device const bfloat4* xr = (device const bfloat4*)(x + (size_t)t * p.lda);
+  device const bfloat4* wr = (device const bfloat4*)(W + (size_t)n * p.K);
+  float s = 0.f;
+  for (int k = lane; k < p.K / 4; k += 32) {
+    const float4 a = float4(xr[k]), b = float4(wr[k]);
+    s += dot(a, b);
+  }
+  s = simd_sum(s);
+  if (lane == 0) y[(size_t)t * p.ldy + n] = O(s);
+}
+template [[host_name("ds_gemv_bf16")]] kernel void ds_gemv<bfloat>(device const bfloat*, device const bfloat*, device bfloat*,
+    constant DsGemvArgs&, uint2, uint, uint);
+template [[host_name("ds_gemv_f32")]] kernel void ds_gemv<float>(device const bfloat*, device const bfloat*, device float*,
+    constant DsGemvArgs&, uint2, uint, uint);
+
+// Router selection from f32 logits [R, E] (as ds_router: sqrt(softplus), pick top-k of score + bias, weights = score /
+// sum * scale). One simdgroup per row: lanes stride the experts for each pick.
+kernel void ds_router_topk(device const float* logits [[buffer(0)]], device const float* bias [[buffer(1)]],
+                           device int* idx [[buffer(2)]], device float* wts [[buffer(3)]], constant DsRouterArgs& p [[buffer(4)]],
+                           uint t [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+  device const float* lr = logits + (size_t)t * p.E;
+  int ch[16];
+  float chs[16], sum = 0.f;
+  for (int j = 0; j < p.k; j++) {
+    float bv = -INFINITY, bs = 0.f;
+    int best = 0x7fffffff;
+    for (int e = lane; e < p.E; e += 32) {
+      bool used = false;
+      for (int i = 0; i < j; i++) used |= ch[i] == e;
+      if (used) continue;
+      const float l = lr[e], sc = sqrt(l > 20.f ? l : log(1.f + exp(l))), v = sc + bias[e];
+      if (v > bv || (v == bv && e < best)) { bv = v; best = e; bs = sc; }
+    }
+    for (int o = 16; o > 0; o >>= 1) {  // argmax across lanes, ties to the lowest expert
+      const float ov = simd_shuffle_down(bv, o), os = simd_shuffle_down(bs, o);
+      const int oe = simd_shuffle_down(best, o);
+      if (ov > bv || (ov == bv && oe < best)) { bv = ov; best = oe; bs = os; }
+    }
+    best = simd_broadcast(best, 0); bs = simd_broadcast(bs, 0);
+    ch[j] = best; chs[j] = bs; sum += bs;
+  }
+  if (lane < (uint)p.k) {
+    idx[(size_t)t * p.k + lane] = ch[lane];
+    wts[(size_t)t * p.k + lane] = chs[lane] / (sum + 1e-20f) * p.route_scale;
+  }
+}
