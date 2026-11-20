@@ -1,0 +1,84 @@
+// MX-format linears (MXFP8 / MXFP4: E4M3 or E2M1 values in groups of 32 sharing one E8M0 exponent byte), as in
+// oMLX's DeepSeek-V4.1 checkpoints: weights U32 [N, K * bits / 32], scales U8 [N, K / 32]. Run with MLX's vendored
+// FP-quantized kernels (kernels/mlx_fpq*.metal): fp_qmv_fast / fp_qmv for a few rows, fp_qmm_t_nax above.
+#pragma once
+#include "gpu.h"
+#include "weights.h"
+
+struct MxLinear {
+  BufRef w, s;
+  int N = 0, K = 0, bits = 8;
+  const char* mode() const { return bits == 8 ? "mxfp8" : "mxfp4"; }
+};
+
+// prefix.weight (U32) and prefix.scales (U8) of an MX-quantized linear.
+inline MxLinear load_mx(Gpu& g, const Checkpoint& ck, const std::string& p, int bits) {
+  MxLinear m;
+  m.bits = bits;
+  const TensorInfo& w = ck.info(p + ".weight");
+  const TensorInfo& s = ck.info(p + ".scales");
+  if (w.dtype != "U32" || s.dtype != "U8" || w.shape.size() != 2 || s.shape.size() != 2)
+    ck.reject(p + ".weight", "expected an MX-quantized linear (U32 weight, U8 scales, 2-D)");
+  m.N = (int)w.shape[0];
+  m.K = (int)(w.shape[1] * 32 / bits);
+  if (s.shape[0] != m.N || s.shape[1] * 32 != m.K) ck.reject(p + ".scales", "scales do not match the weight");
+  m.w = g.alloc(w.nbytes);
+  m.s = g.alloc(s.nbytes);
+  ck.read_into(w, m.w.ptr<char>(), w.nbytes);
+  ck.read_into(s, m.s.ptr<char>(), s.nbytes);
+  return m;
+}
+
+// C [M, N] = A [M, K] x W^T, bf16 rows (row strides K and N). MLX's own routing: qmv for M <= qmv_rows, else qmm_t_nax.
+inline void mx_gemm(Gpu& g, Enc& e, const BufRef& A, const MxLinear& W, const BufRef& C, int M, int qmv_rows = 8) {
+  char name[160];
+  if (M <= qmv_rows) {
+    const int kal = (32 / W.bits) * 2 * 32;  // qmv_fast's K step: pack factor x 2 x SIMD width
+    const bool fast = W.N % 8 == 0 && W.K % kal == 0;
+    snprintf(name, sizeof name, "%s_%s_bfloat16_t_gs_32_b_%d_batch_0", W.mode(), fast ? "qmv_fast" : "qmv", W.bits);
+    e.k(name).buf(0, W.w).buf(1, W.s).buf(3, A).buf(4, C).args(5, W.K).args(6, W.N);
+    e.groups(MTLSizeMake(M, (W.N + 7) / 8, 1), MTLSizeMake(32, 2, 1));
+    return;
+  }
+  const int bm = M <= 32 ? 32 : 64;
+  snprintf(name, sizeof name, "%s_qmm_t_nax_bfloat16_t_gs_32_b_%d_bm%d_bn64_bk64_wm2_wn2_alN_%s_batch_0", W.mode(), W.bits,
+           bm, W.N % 64 == 0 ? "true" : "false");
+  e.k(name).buf(0, W.w).buf(1, W.s).buf(3, A).buf(4, C).args(5, W.K).args(6, W.N).args(7, M);
+  e.groups(MTLSizeMake((W.N + 63) / 64, (M + bm - 1) / bm, 1), MTLSizeMake(32, 2, 2));
+}
+
+// Stacked MX-quantized experts [E, N, K] (oMLX: prefix.weight U32 [E, N, K * bits / 32], prefix.scales U8 [E, N, K / 32]).
+struct MxExperts {
+  BufRef w, s;
+  int E = 0, N = 0, K = 0, bits = 4;
+  const char* mode() const { return bits == 8 ? "mxfp8" : "mxfp4"; }
+};
+
+inline MxExperts load_mx_experts(Gpu& g, const Checkpoint& ck, const std::string& p, int bits) {
+  MxExperts m;
+  m.bits = bits;
+  const TensorInfo& w = ck.info(p + ".weight");
+  const TensorInfo& s = ck.info(p + ".scales");
+  if (w.dtype != "U32" || s.dtype != "U8" || w.shape.size() != 3 || s.shape.size() != 3)
+    ck.reject(p + ".weight", "expected MX-quantized experts (U32 weight, U8 scales, 3-D)");
+  m.E = (int)w.shape[0];
+  m.N = (int)w.shape[1];
+  m.K = (int)(w.shape[2] * 32 / bits);
+  if (s.shape[0] != m.E || s.shape[1] != m.N || s.shape[2] * 32 != m.K) ck.reject(p + ".scales", "scales do not match");
+  m.w = g.alloc(w.nbytes);
+  m.s = g.alloc(s.nbytes);
+  ck.read_into(w, m.w.ptr<char>(), w.nbytes);
+  ck.read_into(s, m.s.ptr<char>(), s.nbytes);
+  return m;
+}
+
+// C [R, N] = rows of A [R, K] sorted by expert, each times its expert's W^T; offs[e] = the first row of expert e
+// (kernels/moe.metal moe_sort). MLX's fp_gather_qmm_rhs_nax (rows per tile bm 32 or 64).
+inline void mx_gqmm(Gpu& g, Enc& e, const BufRef& A, const MxExperts& W, const BufRef& offs, const BufRef& C, int R) {
+  const int bm = R / std::max(W.E, 1) >= 16 ? 64 : 32;
+  char name[160];
+  snprintf(name, sizeof name, "%s_gather_qmm_rhs_nax_nt_bfloat16_t_gs_32_b_%d_bm_%d_bn_64_bk_64_wm_2_wn_2", W.mode(), W.bits, bm);
+  e.k(g.pso_fc(name, {{200, false}, {201, W.N % 64 == 0}, {202, W.K % 64 == 0}}))
+      .buf(0, A).buf(1, W.w).buf(2, W.s).buf(4, offs).buf(5, C).args(6, R).args(7, W.N).args(8, W.K).args(9, W.E);
+  e.groups(MTLSizeMake((W.N + 63) / 64, std::min(R, (R + bm - 1) / bm + W.E - 1), 1), MTLSizeMake(32, 2, 2));
+}

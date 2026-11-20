@@ -1,0 +1,388 @@
+// DeepSeek-V4.1 kernels (src/dsv41.h). Hyper-connections: 4 residual streams [T, 4, H] bf16 per token.
+#include <metal_stdlib>
+using namespace metal;
+
+// Mixes of one sublayer's hyper-connection, per token (one threadgroup of 256 per row t):
+//   flat = streams[t] (4H values, fp32), r = rsqrt(mean(flat^2) + eps), m[j] = r * <flat, fn[j]> * scale[sid j] + base[j]
+//   pre[s] = sigmoid(m[s]) + hc_eps (s < 4); post[s] = 2 sigmoid(m[4 + s]);
+//   comb[i][j] = softmax_j(m[8 + 4i + j]) + hc_eps, then Sinkhorn: columns (sum over i), then (rows, columns) x (iters-1),
+//   each x / (sum + hc_eps).
+// out [T, 24] fp32: pre[4], post[4], comb[4][4] (row i = source stream, column j = destination stream).
+struct HcMixArgs { int H, iters; float eps, hc_eps; };
+kernel void ds_hc_mix(device const bfloat* streams [[buffer(0)]], device const float* fn [[buffer(1)]],
+                      device const float* base [[buffer(2)]], device const float* scale [[buffer(3)]],
+                      device float* out [[buffer(4)]], constant HcMixArgs& p [[buffer(5)]],
+                      uint t [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                      uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  const int K = 4 * p.H;
+  device const bfloat* x = streams + (size_t)t * K;
+  float acc[24];
+  for (int j = 0; j < 24; j++) acc[j] = 0.f;
+  float ss = 0.f;
+  for (int k = tid; k < K; k += 256) {
+    const float v = float(x[k]);
+    ss += v * v;
+    for (int j = 0; j < 24; j++) acc[j] += v * fn[(size_t)j * K + k];
+  }
+  threadgroup float part[8][25];
+  ss = simd_sum(ss);
+  for (int j = 0; j < 24; j++) acc[j] = simd_sum(acc[j]);
+  if (lane == 0) {
+    part[sg][24] = ss;
+    for (int j = 0; j < 24; j++) part[sg][j] = acc[j];
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid != 0) return;
+  float tot[25];
+  for (int j = 0; j < 25; j++) {
+    float s = 0.f;
+    for (int w = 0; w < 8; w++) s += part[w][j];
+    tot[j] = s;
+  }
+  const float r = rsqrt(tot[24] / K + p.eps);
+  float m[24];
+  for (int j = 0; j < 24; j++) m[j] = tot[j] * r * scale[j < 4 ? 0 : j < 8 ? 1 : 2] + base[j];
+  device float* o = out + (size_t)t * 24;
+  for (int s = 0; s < 4; s++) {
+    o[s] = 1.f / (1.f + exp(-m[s])) + p.hc_eps;
+    o[4 + s] = 2.f / (1.f + exp(-m[4 + s]));
+  }
+  float c[4][4];
+  for (int i = 0; i < 4; i++) {
+    float mx = m[8 + 4 * i];
+    for (int j = 1; j < 4; j++) mx = max(mx, m[8 + 4 * i + j]);
+    float z = 0.f;
+    for (int j = 0; j < 4; j++) { c[i][j] = exp(m[8 + 4 * i + j] - mx); z += c[i][j]; }
+    for (int j = 0; j < 4; j++) c[i][j] = c[i][j] / z + p.hc_eps;
+  }
+  for (int j = 0; j < 4; j++) {  // columns first
+    const float s = c[0][j] + c[1][j] + c[2][j] + c[3][j] + p.hc_eps;
+    for (int i = 0; i < 4; i++) c[i][j] /= s;
+  }
+  for (int it = 1; it < p.iters; it++) {
+    for (int i = 0; i < 4; i++) {
+      const float s = c[i][0] + c[i][1] + c[i][2] + c[i][3] + p.hc_eps;
+      for (int j = 0; j < 4; j++) c[i][j] /= s;
+    }
+    for (int j = 0; j < 4; j++) {
+      const float s = c[0][j] + c[1][j] + c[2][j] + c[3][j] + p.hc_eps;
+      for (int i = 0; i < 4; i++) c[i][j] /= s;
+    }
+  }
+  for (int i = 0; i < 4; i++)
+    for (int j = 0; j < 4; j++) o[8 + 4 * i + j] = c[i][j];
+}
+
+// x[t, h] = sum_s pre[t, s] * streams[t, s, h] (fp32 sum, bf16 out). pre = mixes + mix_off (stride 24), or stream 0
+// alone when first (layer 0's attention input). grid (H, T).
+struct HcCollapseArgs { int H, first; };
+kernel void ds_hc_collapse(device const bfloat* streams [[buffer(0)]], device const float* mixes [[buffer(1)]],
+                           device bfloat* x [[buffer(2)]], constant HcCollapseArgs& p [[buffer(3)]],
+                           uint2 gid [[thread_position_in_grid]]) {
+  const int h = gid.x, t = gid.y;
+  if (h >= p.H) return;
+  device const bfloat* s = streams + (size_t)t * 4 * p.H + h;
+  if (p.first) { x[(size_t)t * p.H + h] = s[0]; return; }
+  device const float* pre = mixes + (size_t)t * 24;
+  const float v = pre[0] * float(s[0]) + pre[1] * float(s[p.H]) + pre[2] * float(s[2 * p.H]) + pre[3] * float(s[3 * p.H]);
+  x[(size_t)t * p.H + h] = bfloat(v);
+}
+
+// streams'[t, j, h] = post[t, j] * f[t, h] + sum_i comb[t, i, j] * streams[t, i, h], in place (each thread owns one
+// (t, h) for all four j). grid (H, T).
+struct HcExpandArgs { int H; };
+kernel void ds_hc_expand(device bfloat* streams [[buffer(0)]], device const float* mixes [[buffer(1)]],
+                         device const bfloat* f [[buffer(2)]], constant HcExpandArgs& p [[buffer(3)]],
+                         uint2 gid [[thread_position_in_grid]]) {
+  const int h = gid.x, t = gid.y;
+  if (h >= p.H) return;
+  device bfloat* s = streams + (size_t)t * 4 * p.H + h;
+  device const float* m = mixes + (size_t)t * 24;
+  const float fv = float(f[(size_t)t * p.H + h]);
+  float in[4];
+  for (int i = 0; i < 4; i++) in[i] = float(s[i * p.H]);
+  for (int j = 0; j < 4; j++) {
+    float v = m[4 + j] * fv;
+    for (int i = 0; i < 4; i++) v += m[8 + 4 * i + j] * in[i];
+    s[j * p.H] = bfloat(v);
+  }
+}
+
+// ---- first-light kernels: simple and exact rather than fast (the layer loop is checked against the reference first)
+
+// y = x * rsqrt(mean(x^2) + eps) * w (the weight multiplies directly), rows of width D. One threadgroup (256) per row.
+struct DsNormArgs { int D; float eps; int in_stride, out_stride; };
+kernel void ds_rmsnorm(device const bfloat* x [[buffer(0)]], device const bfloat* w [[buffer(1)]], device bfloat* y [[buffer(2)]],
+                       constant DsNormArgs& p [[buffer(3)]], uint t [[threadgroup_position_in_grid]],
+                       uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+                       uint lane [[thread_index_in_simdgroup]]) {
+  device const bfloat* xr = x + (size_t)t * p.in_stride;
+  float ss = 0.f;
+  for (int d = tid; d < p.D; d += 256) { const float v = float(xr[d]); ss += v * v; }
+  threadgroup float part[8];
+  ss = simd_sum(ss);
+  if (lane == 0) part[sg] = ss;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float tot = 0.f;
+  for (int i = 0; i < 8; i++) tot += part[i];
+  const float r = rsqrt(tot / p.D + p.eps);
+  for (int d = tid; d < p.D; d += 256) y[(size_t)t * p.out_stride + d] = bfloat(float(xr[d]) * r * float(w[d]));
+}
+
+// Interleaved RoPE on the last 64 of each D-wide head row: pairs (2i, 2i+1) of the tail rotate by
+// angle = (pos0 + row) * scale / freqs[i] (negated for inverse). x [rows, heads, D] bf16 in place (fp32 math).
+struct DsRopeArgs { int heads, D, pos0; float scale; int inverse; };
+kernel void ds_rope(device bfloat* x [[buffer(0)]], device const float* freqs [[buffer(1)]], constant DsRopeArgs& p [[buffer(2)]],
+                    uint3 gid [[thread_position_in_grid]]) {
+  const int i = gid.x, h = gid.y, r = gid.z;
+  if (i >= 32 || h >= p.heads) return;
+  device bfloat* t = x + ((size_t)r * p.heads + h) * p.D + (p.D - 64) + 2 * i;
+  const float ang = float(p.pos0 + r) * p.scale / freqs[i] * (p.inverse ? -1.f : 1.f);
+  const float c = cos(ang), s = sin(ang), a = float(t[0]), b = float(t[1]);
+  t[0] = bfloat(a * c - b * s);
+  t[1] = bfloat(a * s + b * c);
+}
+
+// E4M3 rounding (nearest, ties to even; |v| <= 448 here): normal steps 2^(e-3), subnormals 2^-9.
+static inline float ds_e4m3(float v) {
+  const float a = fabs(v);
+  if (a == 0.f) return 0.f;
+  int ex;
+  frexp(a, ex);  // a = m * 2^ex, m in [0.5, 1)
+  const float step = a < 0x1p-6f ? 0x1p-9f : ldexp(1.f, ex - 1 - 3);
+  const float q = min(rint(a / step) * step, 448.f);
+  return copysign(q, v);
+}
+// The reference's _round_fp4 (E2M1 grid 0, .5, 1, 1.5, 2, 3, 4, 6 with its own tie rules).
+static inline float ds_fp4(float v) {
+  const float m = fabs(v);
+  int i = (m > 0.25f) + (m > 1.25f) + (m > 2.5f) + (m > 5.f) + (m >= 0.75f) + (m >= 1.75f) + (m >= 3.5f);
+  const float lut[8] = {0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f};
+  return v < 0.f ? -lut[i] : v > 0.f ? lut[i] : 0.f;
+}
+// Fake quantization of rows in place, block by block (one thread per block of B values):
+//   mode 0, FP8 (B 32): scale 2^ceil(log2(max(amax, 1e-4) / 448)), e4m3 round of clip(x / scale, +-448);
+//   mode 1, FP4 with a power-of-two scale (B 32): scale 2^ceil(log2(max(amax, 6 * 2^-126) / 6));
+//   mode 2, FP4 with an e4m3 scale (B 16): scale e4m3(max(amax, 6 * 2^-9) / 6).
+struct DsFqArgs { int n_blocks, B, mode; };
+kernel void ds_fakequant(device bfloat* x [[buffer(0)]], constant DsFqArgs& p [[buffer(1)]], uint gid [[thread_position_in_grid]]) {
+  if ((int)gid >= p.n_blocks) return;
+  device bfloat* b = x + (size_t)gid * p.B;
+  float amax = 0.f;
+  for (int i = 0; i < p.B; i++) amax = max(amax, fabs(float(b[i])));
+  if (p.mode == 0) {
+    const float sc = exp2(ceil(log2(max(amax, 1e-4f) / 448.f)));
+    for (int i = 0; i < p.B; i++) b[i] = bfloat(ds_e4m3(clamp(float(b[i]) / sc, -448.f, 448.f)) * sc);
+  } else {
+    const float sc = p.mode == 1 ? exp2(ceil(log2(max(amax, 6.f * 0x1p-126f) / 6.f))) : ds_e4m3(max(amax, 6.f * 0x1p-9f) / 6.f);
+    for (int i = 0; i < p.B; i++) b[i] = bfloat(ds_fp4(clamp(float(b[i]) / sc, -6.f, 6.f)) * sc);
+  }
+}
+
+// Compressor, ratio 2: latent[g, d] = sum_r kv[2g + r, d] * softmax_r(gate[2g + r, d]) (fp32), for groups g < G.
+struct DsPoolArgs { int G, D; };
+kernel void ds_pool2(device const bfloat* kv [[buffer(0)]], device const bfloat* gate [[buffer(1)]], device bfloat* out [[buffer(2)]],
+                     constant DsPoolArgs& p [[buffer(3)]], uint2 gid [[thread_position_in_grid]]) {
+  const int d = gid.x, g = gid.y;
+  if (d >= p.D || g >= p.G) return;
+  const float g0 = float(gate[(size_t)(2 * g) * p.D + d]), g1 = float(gate[(size_t)(2 * g + 1) * p.D + d]);
+  const float m = max(g0, g1), e0 = exp(g0 - m), e1 = exp(g1 - m);
+  out[(size_t)g * p.D + d] = bfloat((float(kv[(size_t)(2 * g) * p.D + d]) * e0 + float(kv[(size_t)(2 * g + 1) * p.D + d]) * e1) / (e0 + e1));
+}
+
+// Attention of one (token t, head h) over its window rows (positions max(0, p - W + 1) .. p of win [T, D]) and the
+// visible compressed rows (g < (p + 1) / ratio of comp [G, D]; none when ratio is 0); keys are the values; a per-head sink
+// logit joins the softmax. q [T, heads, D], out [T, heads, D]. One threadgroup of 256 (2 dims a thread) per (t, h).
+struct DsAttnArgs { int heads, D, W, ratio, pos0; float scale; };
+kernel void ds_attn_naive(device const bfloat* q [[buffer(0)]], device const bfloat* win [[buffer(1)]],
+                          device const bfloat* comp [[buffer(2)]], device const float* sinks [[buffer(3)]],
+                          device bfloat* out [[buffer(4)]], constant DsAttnArgs& p [[buffer(5)]],
+                          uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                          uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  const int h = tg.x, t = tg.y, pos = p.pos0 + t;
+  device const bfloat* qr = q + ((size_t)t * p.heads + h) * p.D;
+  const float q0 = float(qr[2 * tid]), q1 = float(qr[2 * tid + 1]);
+  threadgroup float part[8];
+  float mx = sinks[h], den = 1.f, o0 = 0.f, o1 = 0.f;  // the sink: exp(sink - mx) in den, no value
+  auto visit = [&](device const bfloat* k) {
+    const float k0 = float(k[2 * tid]), k1 = float(k[2 * tid + 1]);
+    float d = simd_sum(q0 * k0 + q1 * k1);
+    if (lane == 0) part[sg] = d;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float s = 0.f;
+    for (int i = 0; i < 8; i++) s += part[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    s *= p.scale;
+    const float nm = max(mx, s), c = exp(mx - nm), e = exp(s - nm);
+    den = den * c + e;
+    o0 = o0 * c + e * k0;
+    o1 = o1 * c + e * k1;
+    mx = nm;
+  };
+  const int w0 = max(0, pos - p.W + 1);
+  for (int j = w0; j <= pos; j++) visit(win + (size_t)(j - p.pos0) * p.D);
+  if (p.ratio > 0) {
+    const int G = (pos + 1) / p.ratio;
+    for (int g = 0; g < G; g++) visit(comp + (size_t)g * p.D);
+  }
+  device bfloat* o = out + ((size_t)t * p.heads + h) * p.D;
+  o[2 * tid] = bfloat(o0 / den);
+  o[2 * tid + 1] = bfloat(o1 / den);
+}
+
+// Block-diagonal output LoRA (wo_a, bf16 [groups * R, Kg]): y[t, g * R + r] = <W[g * R + r], x[t, g * Kg ..]>.
+struct DsGroupArgs { int groups, R, Kg; };
+kernel void ds_group_linear(device const bfloat* x [[buffer(0)]], device const bfloat* W [[buffer(1)]], device bfloat* y [[buffer(2)]],
+                            constant DsGroupArgs& p [[buffer(3)]], uint2 gid [[thread_position_in_grid]]) {
+  const int n = gid.x, t = gid.y;
+  if (n >= p.groups * p.R) return;
+  const int g = n / p.R;
+  device const bfloat* xr = x + (size_t)t * p.groups * p.Kg + (size_t)g * p.Kg;
+  device const bfloat* wr = W + (size_t)n * p.Kg;
+  float s = 0.f;
+  for (int k = 0; k < p.Kg; k++) s += float(wr[k]) * float(xr[k]);
+  y[(size_t)t * p.groups * p.R + n] = bfloat(s);
+}
+
+// Router (sqrtsoftplus, noaux_tc): logits = x . W[e] (fp32), score = sqrt(softplus(logit)); the top-k of score + bias[e]
+// (ties to the lower expert id) choose the experts; weights = their scores / (sum + 1e-20) * route_scale.
+// idx [T, k] int, wts [T, k] float. One threadgroup (256) per token.
+struct DsRouterArgs { int E, H, k; float route_scale; };
+kernel void ds_router(device const bfloat* x [[buffer(0)]], device const bfloat* W [[buffer(1)]], device const float* bias [[buffer(2)]],
+                      device int* idx [[buffer(3)]], device float* wts [[buffer(4)]], constant DsRouterArgs& p [[buffer(5)]],
+                      uint t [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup float sc[1024];
+  device const bfloat* xr = x + (size_t)t * p.H;
+  for (int e = tid; e < p.E; e += 256) {
+    device const bfloat* wr = W + (size_t)e * p.H;
+    float s = 0.f;
+    for (int h = 0; h < p.H; h++) s += float(xr[h]) * float(wr[h]);
+    const float sp = s > 20.f ? s : log(1.f + exp(s));
+    sc[e] = sqrt(sp);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid != 0) return;
+  int ch[16];
+  float sum = 0.f;
+  for (int j = 0; j < p.k; j++) {
+    int best = -1;
+    float bv = -INFINITY;
+    for (int e = 0; e < p.E; e++) {
+      bool used = false;
+      for (int i = 0; i < j; i++) used |= ch[i] == e;
+      const float v = sc[e] + bias[e];
+      if (!used && v > bv) { bv = v; best = e; }
+    }
+    ch[j] = best;
+    sum += sc[best];
+  }
+  for (int j = 0; j < p.k; j++) {
+    idx[(size_t)t * p.k + j] = ch[j];
+    wts[(size_t)t * p.k + j] = sc[ch[j]] / (sum + 1e-20f) * p.route_scale;
+  }
+}
+
+// Clamped SwiGLU: a[r, i] = silu(min(gate, limit)) * clip(up, -limit, limit) (fp32, bf16 out). gate, up [R, I].
+struct DsSwigluArgs { int I; float limit; };
+kernel void ds_swiglu(device const bfloat* gate [[buffer(0)]], device const bfloat* up [[buffer(1)]], device bfloat* a [[buffer(2)]],
+                      constant DsSwigluArgs& p [[buffer(3)]], uint2 gid [[thread_position_in_grid]]) {
+  const int i = gid.x, r = gid.y;
+  if (i >= p.I) return;
+  const size_t o = (size_t)r * p.I + i;
+  float g = float(gate[o]), u = float(up[o]);
+  if (p.limit > 0.f) { g = min(g, p.limit); u = clamp(u, -p.limit, p.limit); }
+  a[o] = bfloat(g / (1.f + exp(-g)) * u);
+}
+
+// out[t, h] = sum_j wts[t, j] * routed[inv[t * k + j], h] + shared[t, h] (fp32 sum, bf16 out). grid (H, T).
+struct DsCombineArgs { int H, k; };
+kernel void ds_moe_combine(device const bfloat* routed [[buffer(0)]], device const int* inv [[buffer(1)]],
+                           device const float* wts [[buffer(2)]], device const bfloat* shared [[buffer(3)]],
+                           device bfloat* out [[buffer(4)]], constant DsCombineArgs& p [[buffer(5)]], uint2 gid [[thread_position_in_grid]]) {
+  const int h = gid.x, t = gid.y;
+  if (h >= p.H) return;
+  float s = 0.f;
+  for (int j = 0; j < p.k; j++) s += wts[t * p.k + j] * float(routed[(size_t)inv[t * p.k + j] * p.H + h]);
+  out[(size_t)t * p.H + h] = bfloat(s + float(shared[(size_t)t * p.H + h]));
+}
+
+// logits[t, v] = <x[t], head[v]> (bf16 weights, fp32 out) for the last rows only (first light). grid (V, T).
+struct DsHeadArgs { int V, H; };
+kernel void ds_head(device const bfloat* x [[buffer(0)]], device const bfloat* W [[buffer(1)]], device float* out [[buffer(2)]],
+                    constant DsHeadArgs& p [[buffer(3)]], uint2 gid [[thread_position_in_grid]]) {
+  const int v = gid.x, t = gid.y;
+  if (v >= p.V) return;
+  device const bfloat* xr = x + (size_t)t * p.H;
+  device const bfloat* wr = W + (size_t)v * p.H;
+  float s = 0.f;
+  for (int h = 0; h < p.H; h++) s += float(xr[h]) * float(wr[h]);
+  out[(size_t)t * p.V + v] = s;
+}
+
+// y [T, N] = x [T, K] . W [N, K]^T, bf16 weights (first light; the compressor's and indexer's bf16 projections).
+struct DsLinArgs { int N, K; };
+kernel void ds_linear_bf16(device const bfloat* x [[buffer(0)]], device const bfloat* W [[buffer(1)]], device bfloat* y [[buffer(2)]],
+                           constant DsLinArgs& p [[buffer(3)]], uint2 gid [[thread_position_in_grid]]) {
+  const int n = gid.x, t = gid.y;
+  if (n >= p.N) return;
+  device const bfloat* xr = x + (size_t)t * p.K;
+  device const bfloat* wr = W + (size_t)n * p.K;
+  float s = 0.f;
+  for (int k = 0; k < p.K; k++) s += float(wr[k]) * float(xr[k]);
+  y[(size_t)t * p.N + n] = bfloat(s);
+}
+
+// Engram rows (fetched in order, MLX 4-bit affine g32, D = 256): emb[r, d] = q(r, d) * s[r, d / 32] + b[r, d / 32].
+struct DsEgDqArgs { int rows, D; };
+kernel void ds_engram_dequant(device const uchar* w [[buffer(0)]], device const bfloat* s [[buffer(1)]], device const bfloat* b [[buffer(2)]],
+                              device bfloat* emb [[buffer(3)]], constant DsEgDqArgs& p [[buffer(4)]], uint2 gid [[thread_position_in_grid]]) {
+  const int d = gid.x, r = gid.y;
+  if (d >= p.D || r >= p.rows) return;
+  const uchar byte = w[(size_t)r * (p.D / 2) + d / 2];
+  const float q = float(d & 1 ? byte >> 4 : byte & 15);
+  const int gi = (size_t)r * (p.D / 32) + d / 32;
+  emb[(size_t)r * p.D + d] = bfloat(q * float(s[gi]) + float(b[gi]));
+}
+
+// Engram gate and write: kv [T, (hc + 1) H] = keys of the 4 streams then the shared value. Per (t, stream s):
+//   score = <h_s * qw_s * kw_s, key_s> * rsqrt(mean(h_s^2) + eps) * rsqrt(mean(key_s^2) + eps) * H^-0.5,
+//   gate = sigmoid(sign(score) * sqrt(max(|score|, 1e-6))), streams[t, s] += gate * value (fp32, bf16 out).
+// One threadgroup (256) per (s, t).
+struct DsEgGateArgs { int H; float eps; };
+kernel void ds_engram_gate(device bfloat* streams [[buffer(0)]], device const bfloat* kv [[buffer(1)]], device const bfloat* qw [[buffer(2)]],
+                           device const bfloat* kw [[buffer(3)]], constant DsEgGateArgs& p [[buffer(4)]],
+                           uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                           uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  const int s = tg.x, t = tg.y, H = p.H;
+  device bfloat* h = streams + ((size_t)t * 4 + s) * H;
+  device const bfloat* key = kv + (size_t)t * 5 * H + (size_t)s * H;
+  device const bfloat* val = kv + (size_t)t * 5 * H + (size_t)4 * H;
+  float dot = 0.f, hh = 0.f, kk = 0.f;
+  for (int i = tid; i < H; i += 256) {
+    const float hv = float(h[i]), kv_ = float(key[i]);
+    dot += hv * float(qw[(size_t)s * H + i]) * float(kw[(size_t)s * H + i]) * kv_;
+    hh += hv * hv;
+    kk += kv_ * kv_;
+  }
+  threadgroup float part[3][8];
+  dot = simd_sum(dot); hh = simd_sum(hh); kk = simd_sum(kk);
+  if (lane == 0) { part[0][sg] = dot; part[1][sg] = hh; part[2][sg] = kk; }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float D = 0.f, Hs = 0.f, Ks = 0.f;
+  for (int i = 0; i < 8; i++) { D += part[0][i]; Hs += part[1][i]; Ks += part[2][i]; }
+  const float sc = D * rsqrt(Hs / H + p.eps) * rsqrt(Ks / H + p.eps) * rsqrt(float(H));
+  const float mag = sqrt(max(fabs(sc), 1e-6f));
+  const float gate = 1.f / (1.f + exp(-(sc >= 0.f ? mag : -mag)));
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (int i = tid; i < H; i += 256) h[i] = bfloat(float(h[i]) + gate * float(val[i]));
+}
+
+// Token embedding (bf16 table) into all 4 streams: streams[t, s, :] = E[tok[t], :]. grid (H, T).
+struct DsEmbArgs { int H; };
+kernel void ds_embed4(device const int* tok [[buffer(0)]], device const bfloat* E [[buffer(1)]], device bfloat* streams [[buffer(2)]],
+                      constant DsEmbArgs& p [[buffer(3)]], uint2 gid [[thread_position_in_grid]]) {
+  const int h = gid.x, t = gid.y;
+  if (h >= p.H) return;
+  const bfloat v = E[(size_t)tok[t] * p.H + h];
+  for (int s = 0; s < 4; s++) streams[((size_t)t * 4 + s) * p.H + h] = v;
+}
