@@ -286,6 +286,42 @@ class MoeOp {
     mm(g, e, accb, w.lat_up.q, ro, R);
     rmsnorm(e, "bbb", ro, w.norm, out, R, sp.D, sp.eps, 0, 0, &sh);
   }
+  // Steps of > 8 rows: rows sorted by expert on the GPU (main's moe_sort / moe_gather, kernels/moe.metal), MLX's gathered
+  // NAX qmm (kernels/mlx_gather.metal: each expert's weights once per row tile), one command buffer, no host sync.
+  // (glm5flash c11ffc2 did the same for GLM-5.3-Flash.)
+  BufRef moffs, mperm, minv;
+  void reserve_sorted(OpCtx& c) {
+    moffs = c.scratch((size_t)sp.E * 4 + 16), mperm = c.scratch((size_t)maxR * sp.K * 4), minv = c.scratch((size_t)maxR * sp.K * 4);
+  }
+  void gqmm(Gpu& g, Enc& e, const BufRef& A, const QW& W, const BufRef& C, int R) {
+    const int bm = R / W.E >= 16 ? 64 : 16;
+    char nm[40];
+    snprintf(nm, sizeof nm, "mlx_gqmm_b%d_bm%d", W.q.bits, bm);
+    e.k(g.pso_fc(nm, {{40, false}, {200, false}, {201, W.q.N % 64 == 0}, {202, W.q.K % 64 == 0}}))
+        .buf(0, A).buf(1, W.q.wq).buf(2, W.q.s).buf(3, W.q.b).buf(4, moffs).buf(5, C).args(6, R).args(7, W.q.N)
+        .args(8, W.q.K).args(9, W.E);
+    const int tiles = (R + bm - 1) / bm + std::min(W.E, R);
+    e.groups(S3((W.q.N + 63) / 64, tiles), S3(bm == 64 ? 128 : 64));
+  }
+  void experts_sorted(Gpu& g, Enc& e, const MoeWeights& w, int R, const BufRef& out) {
+    const int RK = R * sp.K;
+    struct { int R, E; } sa{RK, sp.E};
+    e.k("moe_sort").buf(0, ridx).buf(1, moffs).buf(2, mperm).buf(3, minv).args(4, sa);
+    e.groups(S3(1), S3(1024));
+    struct { int K, div; } ga{sp.L, sp.K};
+    e.k("moe_gather").buf(0, lin).buf(1, mperm).buf(2, xg).args(3, ga);
+    e.threads(S3(sp.L, RK), S3(256));
+    gqmm(g, e, xg, w.gu, gug, RK);
+    HyEw s{RK, sp.I, 0, 2 * sp.I, sp.limit};
+    e.k("hy_swiglu").buf(0, gug).buf(1, gug).buf(2, act).args(3, s);
+    e.threads(S3(sp.I, RK), S3(256));
+    gqmm(g, e, act, w.dn, yg, RK);
+    HyMoe a{R, sp.L, sp.E, sp.K, sp.I, sp.L, 0, 0, sp.scale, sp.limit};
+    e.k("hy_comb_sorted").buf(0, yg).buf(1, rw).buf(2, minv).buf(3, accb).args(4, a);
+    e.threads(S3(sp.L, R), S3(256));
+    mm(g, e, accb, w.lat_up.q, ro, R);
+    rmsnorm(e, "bbb", ro, w.norm, out, R, sp.D, sp.eps, 0, 0, &sh);
+  }
   // Part 2 (after the host has read ridx / rw): routed experts, up projection, combine norm -> out [R][D] bf16.
   void experts(Gpu& g, Enc& e, const MoeWeights& w, int R, const BufRef& out) {
     std::vector<std::vector<std::pair<int, float>>> by(sp.E);

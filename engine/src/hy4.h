@@ -262,6 +262,7 @@ struct Hy4 {
     idx.reserve(c, rows, max_ctx);
     moe_op.reserve(c, rows);
     moe_op.reserve_gpu(c);
+    moe_op.reserve_sorted(c);
     ihc.reserve(c, std::min(rows, 64));
     const size_t R = rows;
     xc = c.scratch(R * D * 4), xn = c.scratch(R * D * 2), br = c.scratch(R * D * 2), post = c.scratch(R * 16);
@@ -294,7 +295,7 @@ struct Hy4 {
   void layer(int li, const Layer& y, const BufRef& X, const LayerCache& lc, const std::vector<ops::SeqWork>& work) {
     const int R = st.R;
     static const bool host_moe = getenv("HY_HOST_MOE") && atoi(getenv("HY_HOST_MOE"));
-    const bool gpu_moe = !host_moe && R <= ops::MoeOp::kGpuRows;
+    const bool gpu_moe = !host_moe;  // <= 8 rows: GPU-planned; larger: GPU-sorted + gathered qmm
     const int Hl = y.sparse ? H : Hswa;
     const BufRef& inv = y.sparse ? inv_sparse : inv_swa;
     if (engram[li]) {  // host lookups (rows independent), then bf16 for the projections
@@ -351,7 +352,8 @@ struct Hy4 {
       } else {
         moe_op.route(g, e, xn, y.mo, R);
         if (gpu_moe) {
-          moe_op.experts_gpu(g, e, y.mo, R, br);
+          if (R <= ops::MoeOp::kGpuRows) moe_op.experts_gpu(g, e, y.mo, R, br);
+          else moe_op.experts_sorted(g, e, y.mo, R, br);
           ihc.post(e, X, br, post, R);
         }
       }

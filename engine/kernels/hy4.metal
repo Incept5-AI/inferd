@@ -961,3 +961,15 @@ kernel void hy_lmqa_mq(device const float* Q [[buffer(0)]], device const bfloat*
   template [[host_name("hy_lmqa_mq" #n)]] kernel void hy_lmqa_mq<n>(device const float*, device const bfloat*, device float*, device const float*, device const int*, device const int*, device const int*, device const int*, device const int*, constant HyMla&, constant HyStep&, uint, uint, uint);
 HY_MQ(1)
 HY_MQ(2)
+
+// Weighted combine of expert-sorted outputs: out[t][d] = bf16(sum_k w[t][k] * y[inv[t * K + k]][d]) (the f32 sum the
+// other MoE paths round once). grid (L, R).
+kernel void hy_comb_sorted(device const bfloat* y [[buffer(0)]], device const float* w [[buffer(1)]],
+                           device const int* inv [[buffer(2)]], device bfloat* out [[buffer(3)]],
+                           constant HyMoe& a [[buffer(4)]], uint2 gid [[thread_position_in_grid]]) {
+  const int d = gid.x, t = gid.y;
+  if (d >= a.n || t >= a.R) return;
+  float v = 0;
+  for (int k = 0; k < a.K; k++) v += float(y[(size_t)inv[(size_t)t * a.K + k] * a.n + d]) * w[(size_t)t * a.K + k];
+  out[(size_t)t * a.n + d] = bfloat(v);
+}
