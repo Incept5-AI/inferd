@@ -225,27 +225,39 @@ kernel void g5_onorm(device const bfloat* y [[buffer(0)]], device const bfloat* 
   }
 }
 
-// Dense causal MLA (NoPE, absorbed): for head h and query t, scores over the 512-wide latents of keys s <= t,
-// softmax, then the latent-weighted sum. qlat [H][T][512], lat [T][512], out [H][T][512]. One threadgroup (256) per
-// (t, h); scores in threadgroup memory (T <= 4096).
+// Causal MLA (NoPE, absorbed) over each query's allowed keys: all s <= t (dense; sel == nullptr via a.n == 0), or,
+// with the DSA selection (a.n = pools per row), the keys of the selected complete windows plus the current partial
+// window [floor((t+1)/4)*4, t]. qlat [H][T][512], lat [T][512], out [H][T][512], sel [T][a.n] (uchar).
+// One threadgroup (256) per (t, h); the key list (<= 2051: dense only while T <= 2048) in threadgroup memory.
 kernel void g5_mla_attn(device const bfloat* qlat [[buffer(0)]], device const bfloat* lat [[buffer(1)]],
                         device bfloat* out [[buffer(2)]], constant G5Args& a [[buffer(3)]],
+                        device const uchar* sel [[buffer(4)]],
                         uint2 gid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
                         uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
   const int t = gid.x, h = gid.y, L = 512;
-  threadgroup float sc[4096];  // T <= 4096 (the dense phase ends at ~2048 tokens)
+  threadgroup float sc[2304];  // <= 2051 keys: dense rows only while T <= 2048, DSA rows 512 x 4 + 3
+  threadgroup int keys[2304];
   threadgroup float q[512];
   threadgroup float red[8];
+  threadgroup atomic_int nk;
+  if (tid == 0) atomic_store_explicit(&nk, 0, memory_order_relaxed);
   device const bfloat* qr = qlat + ((size_t)h * a.T + t) * L;
   for (int i = tid; i < L; i += 256) q[i] = float(qr[i]);
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  float mx = -INFINITY;
+  const int tail0 = (t + 1) / 4 * 4;
   for (int s = tid; s <= t; s += 256) {
-    device const bfloat* kr = lat + (size_t)s * L;
+    bool ok = a.n == 0 || s >= tail0 || sel[(size_t)t * a.n + s / 4];
+    if (ok) { int i = atomic_fetch_add_explicit(&nk, 1, memory_order_relaxed); if (i < 2304) keys[i] = s; }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const int n = min(atomic_load_explicit(&nk, memory_order_relaxed), 2304);
+  float mx = -INFINITY;
+  for (int i = tid; i < n; i += 256) {
+    device const bfloat* kr = lat + (size_t)keys[i] * L;
     float v = 0.f;
-    for (int i = 0; i < L; i++) v += q[i] * float(kr[i]);
+    for (int d = 0; d < L; d++) v += q[d] * float(kr[d]);
     v *= a.eps;  // a.eps carries the softmax scale
-    sc[s] = v;
+    sc[i] = v;
     mx = max(mx, v);
   }
   mx = simd_max(mx);
@@ -255,7 +267,7 @@ kernel void g5_mla_attn(device const bfloat* qlat [[buffer(0)]], device const bf
   for (int s = 1; s < 8; s++) mx = max(mx, red[s]);
   threadgroup_barrier(mem_flags::mem_threadgroup);
   float sum = 0.f;
-  for (int s = tid; s <= t; s += 256) { float e = exp(sc[s] - mx); sc[s] = e; sum += e; }
+  for (int i = tid; i < n; i += 256) { float e = exp(sc[i] - mx); sc[i] = e; sum += e; }
   sum = simd_sum(sum);
   if (lane == 0) red[sg] = sum;
   threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -264,8 +276,85 @@ kernel void g5_mla_attn(device const bfloat* qlat [[buffer(0)]], device const bf
   const float inv = 1.f / tot;
   for (int d = tid; d < L; d += 256) {
     float v = 0.f;
-    for (int s = 0; s <= t; s++) v += sc[s] * float(lat[(size_t)s * L + d]);
+    for (int i = 0; i < n; i++) v += sc[i] * float(lat[(size_t)keys[i] * L + d]);
     out[((size_t)h * a.T + t) * L + d] = bfloat(v * inv);
+  }
+}
+
+// DSA indexer pieces (Glm5NextIndexer; prefill without a cache).
+// LayerNorm over rows of 128 (weight, bias, eps 1e-6), one simdgroup per row.
+kernel void g5_layernorm128(device const bfloat* x [[buffer(0)]], device const bfloat* w [[buffer(1)]],
+                            device const bfloat* b [[buffer(2)]], device bfloat* out [[buffer(3)]],
+                            uint t [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+  float v[4], s = 0.f;
+  for (int i = 0; i < 4; i++) { v[i] = float(x[(size_t)t * 128 + lane * 4 + i]); s += v[i]; }
+  const float mean = simd_sum(s) / 128.f;
+  float ss = 0.f;
+  for (int i = 0; i < 4; i++) { v[i] -= mean; ss += v[i] * v[i]; }
+  const float r = rsqrt(simd_sum(ss) / 128.f + 1e-6f);
+  for (int i = 0; i < 4; i++) {
+    int d = lane * 4 + i;
+    out[(size_t)t * 128 + d] = bfloat(v[i] * r * float(w[d]) + float(b[d]));
+  }
+}
+// out[t][j] = bf16(sum_k x[t][k] * W[j][k]) for a raw bf16 W [a.H][a.D]; one simdgroup per (j, t).
+kernel void g5_mm_raw(device const bfloat* x [[buffer(0)]], device const bfloat* W [[buffer(1)]],
+                      device bfloat* out [[buffer(2)]], constant G5Args& a [[buffer(3)]],
+                      uint2 gid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+  const int j = gid.x, t = gid.y;
+  float v = 0.f;
+  for (int k = lane; k < a.D; k += 32) v += float(x[(size_t)t * a.D + k]) * float(W[(size_t)j * a.D + k]);
+  v = simd_sum(v);
+  if (lane == 0) out[(size_t)t * a.H + j] = bfloat(v);
+}
+// Pooled index keys: pool[p][i] = bf16(sum_r softmax_r(g[4p+r][i] + ape[r][i]) * k[4p+r][i]), a.n = pools.
+kernel void g5_pool(device const bfloat* k [[buffer(0)]], device const bfloat* g [[buffer(1)]],
+                    device const float* ape [[buffer(2)]], device bfloat* pool [[buffer(3)]],
+                    constant G5Args& a [[buffer(4)]], uint2 gid [[thread_position_in_grid]]) {
+  const int i = gid.x, p = gid.y;
+  if (i >= 128 || p >= a.n) return;
+  float l[4], m = -INFINITY;
+  for (int r = 0; r < 4; r++) { l[r] = float(bfloat(float(g[(size_t)(4 * p + r) * 128 + i]) + ape[r * 128 + i])); m = max(m, l[r]); }
+  float s = 0.f;
+  for (int r = 0; r < 4; r++) { l[r] = exp(l[r] - m); s += l[r]; }
+  float v = 0.f;
+  for (int r = 0; r < 4; r++) v += float(bfloat(l[r] / s)) * float(k[(size_t)(4 * p + r) * 128 + i]);
+  pool[(size_t)p * 128 + i] = bfloat(v);
+}
+// Index scores and the top-512 window selection for query t: candidates p with (p + 1) * 4 - 1 <= t;
+// score_p = sum_h bf16(w_h * scale) * relu(bf16(q_h . pool_p)) (32 heads x 128); sel[t][p] = 1 for the 512 best
+// (all candidates when there are <= 512). a.n = pools per row (T / 4), a.eps = weight scale. One threadgroup (256)
+// per t; scores in threadgroup memory (<= 2048 candidates: T <= 8192).
+kernel void g5_idx_select(device const bfloat* q [[buffer(0)]], device const bfloat* pool [[buffer(1)]],
+                          device const bfloat* w [[buffer(2)]], device uchar* sel [[buffer(3)]],
+                          constant G5Args& a [[buffer(4)]], uint t [[threadgroup_position_in_grid]],
+                          uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup float sc[2048];
+  threadgroup float qv[32 * 128];
+  threadgroup float wv[32];
+  const int nc = min((int)(t + 1) / 4, 2048);
+  for (int i = tid; i < 32 * 128; i += 256) qv[i] = float(q[(size_t)t * 4096 + i]);
+  if (tid < 32) wv[tid] = float(bfloat(float(w[(size_t)t * 32 + tid]) * a.eps));
+  for (int p = tid; p < a.n; p += 256) sel[(size_t)t * a.n + p] = 0;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (int p = tid; p < nc; p += 256) {
+    device const bfloat* pk = pool + (size_t)p * 128;
+    float tot = 0.f;
+    for (int h = 0; h < 32; h++) {
+      float d = 0.f;
+      for (int i = 0; i < 128; i++) d += qv[h * 128 + i] * float(pk[i]);
+      tot += float(bfloat(wv[h] * max(float(bfloat(d)), 0.f)));
+    }
+    sc[p] = float(bfloat(tot));
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (int p = tid; p < nc; p += 256) {
+    int rank = 0;
+    if (nc > 512) {
+      const float v = sc[p];
+      for (int o = 0; o < nc; o++) rank += (sc[o] > v) || (sc[o] == v && o < p);
+    }
+    if (rank < 512) sel[(size_t)t * a.n + p] = 1;
   }
 }
 

@@ -53,7 +53,7 @@ inline QW load_qw(Gpu& g, const Checkpoint& ck, const std::string& p) {
   const int N = (int)w.shape[rank - 2], wk = (int)w.shape[rank - 1], G = (int)sc.shape[rank - 1];
   const int K = G * 64, bits = (int)((int64_t)wk * 32 / K);
   if ((bits != 4 && bits != 8) || (int64_t)wk * 32 != (int64_t)K * bits) ck.reject(p + ".weight", "unsupported bits");
-  r.q.wq = ck.load(g, p + ".weight");
+  r.q.wq = ck.load(g, p + ".weight");  // Checkpoint reads past the file cache for big checkpoints (weights.h, 1x)
   r.q.s = ck.load(g, p + ".scales");
   r.q.b = ck.load(g, p + ".biases");
   r.q.N = N;
@@ -102,7 +102,7 @@ inline BufRef load_b16(Gpu& g, const Checkpoint& ck, const std::string& name) {
 struct Glm5Flash {
   Gpu& g;
   int D = 0, V = 0, L = 0, E = 0, topk = 0, Hl = 64, Dl = 128, Hm = 64, qlora = 0, kvlora = 0, dqk = 0, dv = 0;
-  int sinkhorn = 20, inter = 0, moe_inter = 0, first_dense = 3;
+  int sinkhorn = 20, inter = 0, moe_inter = 0, first_dense = 3, idx_topk = 2048;
   float eps = 1e-5f, lower = -5.f, scale_r = 2.5f, limit = 10.f;
   std::vector<bool> linear;
   struct Layer {
@@ -112,6 +112,8 @@ struct Glm5Flash {
     BufRef conv_w, A_log, dt_bias, onorm;
     QW q_a, q_b, kv_a, eq, uo, o_mla;           // MLA
     BufRef q_a_norm, kv_a_norm;
+    QW iq, ik, iw;                              // DSA indexer (wq_b, wk, weights_proj)
+    BufRef ik_w, ik_b, igate, iape;             // k_norm (LayerNorm), kpool compress gate [128][D] / ape [4][128]
     QW gate, up, down;                          // dense MLP or shared expert
     QW sw_gate, sw_up, sw_down;                 // routed experts
     BufRef router, ebias;
@@ -139,6 +141,12 @@ struct Glm5Flash {
     scale_r = (float)c["routed_scaling_factor"].n;
     if (c.has("swiglu_limit")) limit = (float)c["swiglu_limit"].n;
     if (c.has("hc_sinkhorn_iters")) sinkhorn = (int)c["hc_sinkhorn_iters"].n;
+    idx_topk = (int)c["index_topk"].n;
+    if ((int)c["index_kpool"].n != 4 || (int)c["index_n_heads"].n != 32 || (int)c["index_head_dim"].n != 128 ||
+        idx_topk != 2048) {
+      fprintf(stderr, "glm5f: unsupported DSA indexer shape (kpool 4, 32 x 128 heads, top 2048)\n");
+      exit(1);
+    }
     const json::Value& la = c["linear_attn_config"];
     Hl = (int)la["num_heads"].n;
     Dl = (int)la["head_dim"].n;
@@ -158,12 +166,8 @@ struct Glm5Flash {
     P_ = P;
     sparse.resize(L);
     for (int i = 0; i < L; i++) sparse[i] = i >= first_dense && c["mlp_layer_types"][i].s == "sparse";
-    // Weights stream layer by layer (load_layer; forward_all): a whole-model load costs ~2x the weights in RAM
-    // through the page cache (20 Nov, the 512's hangs), which no 256 GB Mac can hold for this model. No page cache
-    // for our reads either.
-    std::set<int> fds;
-    for (auto& [name, ti] : ck.t) fds.insert(ti.fd);
-    for (int fd : fds) fcntl(fd, F_NOCACHE, 1);
+    // forward_all streams the weights layer by layer (load_layer). Reads bypass the file cache for checkpoints over 40%
+    // of RAM (Checkpoint::nocache, page-aligned bounce reads, glm53 4f37de3): 1x the weights in RAM.
   }
 
   const Checkpoint* ckp = nullptr;
@@ -208,6 +212,13 @@ struct Glm5Flash {
       y.o_mla = load_qw(g, ck, a + "o_proj");
       y.q_a_norm = load_b16(g, ck, a + "q_a_layernorm.weight");
       y.kv_a_norm = load_b16(g, ck, a + "kv_a_layernorm.weight");
+    y.iq = load_qw(g, ck, a + "indexer.wq_b");
+    y.ik = load_qw(g, ck, a + "indexer.wk");
+    y.iw = load_qw(g, ck, a + "indexer.weights_proj");
+    y.ik_w = load_b16(g, ck, a + "indexer.k_norm.weight");
+    y.ik_b = load_b16(g, ck, a + "indexer.k_norm.bias");
+    y.igate = load_b16(g, ck, a + "indexer.index_kpool_compress_gate");
+    y.iape = load_f32(g, ck, a + "indexer.index_kpool_compress_ape");
     }
     const std::string m = p + "mlp.";
     if (y.moe) {
@@ -254,7 +265,9 @@ struct Glm5Flash {
   std::vector<std::vector<float>> forward_all(const std::vector<std::vector<int>>& seqs) {
     const int NS = (int)seqs.size();
     const int T = (int)seqs[0].size();
-    if (T > 4096) { fprintf(stderr, "glm5f first light: T <= 4096\n"); exit(1); }
+    if (T > 8192) { fprintf(stderr, "glm5f first light: T <= 8192\n"); exit(1); }
+    const bool dsa = T > idx_topk;  // the reference's indexer bypass: total length <= index_topk -> dense
+    const int NP = T / 4;
     const int C = Hl * Dl, nl = getenv("G5_LAYERS") ? atoi(getenv("G5_LAYERS")) : L;
     std::vector<BufRef> Xs(NS);
     BufRef X;
@@ -268,7 +281,10 @@ struct Glm5Flash {
     // MLA scratch
     BufRef qa = buf((size_t)T * qlora * 2), qan = buf((size_t)T * qlora * 2), qb = buf((size_t)T * Hm * dqk * 2),
            kva = buf((size_t)T * kvlora * 2), lat = buf((size_t)T * kvlora * 2), qlat = buf((size_t)Hm * T * kvlora * 2),
-           olat = buf((size_t)Hm * T * kvlora * 2), oh = buf((size_t)Hm * T * dv * 2), orows = buf((size_t)T * Hm * dv * 2);
+           olat = buf((size_t)Hm * T * kvlora * 2), oh = buf((size_t)Hm * T * dv * 2), orows = buf((size_t)T * Hm * dv * 2),
+           iqb = buf((size_t)T * 4096 * 2), ikr = buf((size_t)T * 128 * 2), ikn = buf((size_t)T * 128 * 2),
+           igs = buf((size_t)T * 128 * 2), ipool = buf((size_t)(NP + 1) * 128 * 2), iwb = buf((size_t)T * 32 * 2),
+           isel = buf((size_t)T * (NP + 1));
     // MLP / MoE scratch
     const int I = std::max(inter, moe_inter);
     BufRef gt = buf((size_t)T * I * 2), up = buf((size_t)T * I * 2), act = buf((size_t)T * I * 2), sh = buf((size_t)T * D * 2),
@@ -350,8 +366,24 @@ struct Glm5Flash {
           rmsnorm(e, kva, y.kv_a_norm, lat, T, kvlora, kvlora);
           for (int h = 0; h < Hm; h++)  // embed_q per head: q_nope_h [T][dqk] (row stride Hm*dqk) -> [T][512]
             mm(e, qb.at((size_t)h * dqk * 2), y.eq.at(h), qlat.at((size_t)h * T * kvlora * 2), T, Hm * dqk);
-          G5Args aa{T, kvlora, Hm, 0, 0, 1.f / std::sqrt((float)dqk)};
-          e.k("g5_mla_attn").buf(0, qlat).buf(1, lat).buf(2, olat).args(3, aa);
+          if (dsa) {  // Glm5NextIndexer: top 512 complete windows of 4 keys per query (+ the partial window)
+            mm(e, qan, y.iq.q, iqb, T);
+            mm(e, xn, y.ik.q, ikr, T);
+            e.k("g5_layernorm128").buf(0, ikr).buf(1, y.ik_w).buf(2, y.ik_b).buf(3, ikn);
+            e.groups(S3(T), S3(32));
+            G5Args ga{T, D, 128, 0, 0, 0};
+            e.k("g5_mm_raw").buf(0, xn).buf(1, y.igate).buf(2, igs).args(3, ga);
+            e.groups(S3(128, T), S3(32));
+            G5Args pa{T, 128, 0, NP, 0, 0};
+            e.k("g5_pool").buf(0, ikn).buf(1, igs).buf(2, y.iape).buf(3, ipool).args(4, pa);
+            e.threads(S3(128, NP), S3(128));
+            mm(e, xn, y.iw.q, iwb, T);
+            G5Args sa{T, 0, 0, NP, 0, 1.f / std::sqrt(32.f) / std::sqrt(128.f)};
+            e.k("g5_idx_select").buf(0, iqb).buf(1, ipool).buf(2, iwb).buf(3, isel).args(4, sa);
+            e.groups(S3(T), S3(256));
+          }
+          G5Args aa{T, kvlora, Hm, dsa ? NP : 0, 0, 1.f / std::sqrt((float)dqk)};
+          e.k("g5_mla_attn").buf(0, qlat).buf(1, lat).buf(2, olat).args(3, aa).buf(4, isel);
           e.groups(S3(T, Hm), S3(256));
           for (int h = 0; h < Hm; h++)  // unembed_out per head: [T][512] -> [T][dv]
             mm(e, olat.at((size_t)h * T * kvlora * 2), y.uo.at(h), oh.at((size_t)h * T * dv * 2), T);
