@@ -453,8 +453,11 @@ int main(int argc, char** argv) {
     const size_t max_out = (size_t)knob::strict(KN::INFERD_OUT_MIB) << 20;
     const double out_stall = knob::strictf(KN::INFERD_OUT_STALL_S);
     sch.prefill_step = prefill_step;
-    if (knob::raw(KN::SPILL_DIR) && *knob::raw(KN::SPILL_DIR) && (m.cfg.qwen4 || m.cfg.gemma || m.cfg.glm)) {  // GLM-5.3: kc = 576-wide latent, vc = indexer keys (full layers only): spill.h assumes uniform heads
-      // Codex review R09: the tier serialises neither Flash-Next's PLE conv state nor Gemma-4's per-layer KV shapes
+    if (knob::raw(KN::SPILL_DIR) && *knob::raw(KN::SPILL_DIR) && (m.cfg.qwen4 || m.cfg.gemma || m.cfg.glm)) {
+      // Codex review R09 / plan §4 #5. Since P9 the tier writes what the cache layout describes (per-layer KV shapes,
+      // GLM-5.3's latent and indexer planes, Flash-Next's PLE history), but each model stays refused until a restored
+      // turn is shown identical on it (Gemma: no checkpoint on the gate machines yet; GLM-5.3: not deterministic until
+      // its TopK tie fix; Flash-Next: its MTP fold state is not in the layout).
       fprintf(stderr, "inferd: SPILL_DIR ignored: the SSD tier does not support this model yet\n");
     } else if (knob::raw(KN::SPILL_DIR) && *knob::raw(KN::SPILL_DIR)) {
       double gib = knob::strictf(KN::SPILL_GIB);

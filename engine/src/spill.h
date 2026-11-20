@@ -280,13 +280,12 @@ struct SpillTier {
   }
   static constexpr uint64_t kSeed = 1469598103934665603ull;
 
-  size_t kv_bytes() const { return m.kv_bytes((size_t)KV_BLOCK * m.cfg.hkv * m.cfg.dh); }
-  size_t sc_bytes() const { return m.kv8 ? (size_t)KV_BLOCK * m.cfg.hkv * 4 : 0; }
-  size_t conv_bytes() const { return (size_t)(m.cfg.conv_k - 1) * m.cfg.conv_dim() * 2; }
-  size_t ssm_bytes() const { return (size_t)m.cfg.lhv * m.cfg.ldv * m.cfg.ldk * (m.state_bf16 ? 2 : 4); }
+  // Sizes from the model's cache layout (refactor P9, src/core/cache.h): every paged spec of a block, every slot spec of
+  // a sequence's state, plus the drafter's context rings. For a uniform Qwen layout these equal the pre-P9 formulas
+  // (KV pools x 2 x (K + scales); GDN layers x (conv + ssm)), so the manifest below is unchanged.
   size_t ring_bytes() const { return d ? d->slot_ring_bytes() : 0; }
-  size_t block_bytes() const { return m.kc.size() * 2 * (kv_bytes() + sc_bytes()); }
-  size_t state_bytes() const { return m.conv_state.size() * (conv_bytes() + ssm_bytes()) + (d ? d->nl * 2 * ring_bytes() : 0); }
+  size_t block_bytes() const { return m.cache.L.block_bytes(); }
+  size_t state_bytes() const { return m.cache.L.slot_bytes() + (d ? d->nl * 2 * ring_bytes() : 0); }
 
   bool has(uint64_t h) const { return entries.count(h) != 0; }
   std::string path(char kind, uint64_t h) const {
@@ -295,28 +294,11 @@ struct SpillTier {
     return dir + b;
   }
 
-  // The regions of one block (all layers' K, V, scales) and of one state slot, in file order: f(ptr, bytes).
-  template <class F> void block_regions(int b, F&& f) {
-    // Head planes (Qwen35::kv_ns): a block is one contiguous run per kv head in each tensor.
-    const int H = m.cfg.hkv;
-    const size_t kb = kv_bytes() / H, sb = sc_bytes() / H, ns = m.kv_ns();
-    for (size_t l = 0; l < m.kc.size(); l++)
-      for (int h = 0; h < H; h++) {
-        const size_t slot = h * ns + (size_t)b * KV_BLOCK;
-        f(m.kc[l].ptr<char>() + slot * kb / KV_BLOCK, kb);
-        f(m.vc[l].ptr<char>() + slot * kb / KV_BLOCK, kb);
-        if (sb) {
-          f(m.ks[l].ptr<char>() + slot * 4, sb);
-          f(m.vs[l].ptr<char>() + slot * 4, sb);
-        }
-      }
-  }
+  // The regions of one block (every paged cache, head-plane aware: CacheStore::block_regions) and of one state slot
+  // (every slot cache, then the drafter's rings), in file order: f(ptr, bytes).
+  template <class F> void block_regions(int b, F&& f) { m.cache.block_regions(b, f); }
   template <class F> void state_regions(int slot, F&& f) {
-    const size_t cs = conv_bytes(), ss = ssm_bytes();
-    for (size_t i = 0; i < m.conv_state.size(); i++) {
-      f(m.conv_state[i].ptr<char>() + (size_t)slot * cs, cs);
-      f(m.ssm_state[i].ptr<char>() + (size_t)slot * ss, ss);
-    }
+    m.cache.slot_regions(slot, f);
     if (d) {
       const size_t rb = ring_bytes();
       for (int l = 0; l < d->nl; l++) {

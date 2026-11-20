@@ -13,10 +13,22 @@
 #include <string>
 #include <vector>
 
-#include "core/consts.h"  // KV_BLOCK (plain C++: core/ builds without Metal)
+#include "core/cache.h"  // KV_BLOCK, CacheLayout (plain C++: core/ builds without Metal)
 struct Buf {
   std::vector<char> b;
   template <class T> T* ptr() { return (T*)b.data(); }
+};
+// The host stand-in for CacheStore (src/cache_store.h): the same layout walk over host buffers.
+struct HostStore {
+  core::CacheLayout L;
+  size_t nsr = 0;  // rows per plane
+  std::vector<Buf*> data, scales;
+  template <class F> void block_regions(int b, F&& f) const {
+    L.walk_block(b, nsr, [&](int s, bool sc, size_t off, size_t n) { f((sc ? scales : data)[s]->b.data() + off, n); });
+  }
+  template <class F> void slot_regions(int s, F&& f) const {
+    L.walk_slot(s, [&](int i, size_t off, size_t n) { f(data[i]->b.data() + off, n); });
+  }
 };
 struct Cfg {
   int hkv = 2, dh = 8, conv_k = 4, lhv = 2, ldv = 4, ldk = 4;
@@ -33,6 +45,8 @@ struct Qwen35 {
   bool state_bf16 = false;
   size_t kv_bytes(size_t elems) const { return elems * kv_elem(); }
   size_t kv_ns() const { return NS; }
+  size_t ssm_bytes() const { return (size_t)cfg.lhv * cfg.ldv * cfg.ldk * 4; }
+  HostStore cache;
   Qwen35() {
     for (int l = 0; l < 2; l++) {
       kc.push_back({std::vector<char>((size_t)cfg.hkv * NS * cfg.dh * 2)});
@@ -40,9 +54,30 @@ struct Qwen35 {
     }
     for (int l = 0; l < 3; l++) {
       conv_state.push_back({std::vector<char>(4 * (size_t)(cfg.conv_k - 1) * cfg.conv_dim() * 2)});
-      ssm_state.push_back({std::vector<char>(4 * (size_t)cfg.lhv * cfg.ldv * cfg.ldk * 4)});
+      ssm_state.push_back({std::vector<char>(4 * ssm_bytes())});
     }
+    // The layout Qwen35Config::cache_layout gives this geometry (bf16 KV, fp32 state).
+    cache.nsr = NS;
+    for (int l = 0; l < 2; l++)
+      for (int side = 0; side < 2; side++) {
+        core::CacheSpec c;
+        c.name = "L" + std::to_string(l) + (side ? ".v" : ".k"), c.pool = l, c.side = side, c.planes = cfg.hkv,
+        c.row_elems = cfg.dh;
+        cache.L.specs.push_back(c);
+        cache.data.push_back(side ? &vc[l] : &kc[l]);
+        cache.scales.push_back(nullptr);
+      }
+    for (int l = 0; l < 3; l++)
+      for (int k = 0; k < 2; k++) {
+        core::CacheSpec c;
+        c.kind = core::CacheKind::SlotRecurrent, c.name = "gdn" + std::to_string(l) + (k ? ".ssm" : ".conv");
+        c.per_slot = k ? ssm_bytes() : (size_t)(cfg.conv_k - 1) * cfg.conv_dim() * 2;
+        cache.L.specs.push_back(c);
+        cache.data.push_back(k ? &ssm_state[l] : &conv_state[l]);
+        cache.scales.push_back(nullptr);
+      }
   }
+  Qwen35(const Qwen35&) = delete;  // cache points into this object's buffers
   void fill(int seed) {
     for (auto* v : {&kc, &vc, &conv_state, &ssm_state})
       for (auto& b : *v)
@@ -112,8 +147,8 @@ int main() {
     m.wipe();
     CHECK(st.load(st.entries.at(h3), {4, 5, 6}, 2), "load");
     CHECK(same_block(m, ref, 4, 0) && same_block(m, ref, 6, 2), "restored KV equals spilled KV");
-    CHECK(!memcmp(m.ssm_state[1].b.data() + 2 * st.ssm_bytes(), ref.ssm_state[1].b.data() + 1 * st.ssm_bytes(),
-                  st.ssm_bytes()), "restored state equals spilled state");
+    CHECK(!memcmp(m.ssm_state[1].b.data() + 2 * m.ssm_bytes(), ref.ssm_state[1].b.data() + 1 * m.ssm_bytes(),
+                  m.ssm_bytes()), "restored state equals spilled state");
     // 2. a corrupted block file fails the restore and drops the entry
     flip_byte(st.path('b', st.entries[h3].bh[1]), 5);
     CHECK(!st.load(st.entries.at(h3), {4, 5, 6}, 2), "corrupt block rejected");
@@ -272,6 +307,62 @@ int main() {
     }
   }
   std::filesystem::remove_all(base);
+  {  // P9: the layout walk gives the pre-P9 file order and sizes for every uniform Qwen layout (bf16 / KV8 / KV4, any
+     // head count), so SSD caches written before P9 still load. The reference is spill.h's old block_regions, verbatim
+     // in (buffer, offset, bytes) form.
+    struct R { int pool, side, scale; size_t off, n; bool operator==(const R& o) const {
+      return pool == o.pool && side == o.side && scale == o.scale && off == o.off && n == o.n; } };
+    const struct { core::Precision p; bool kv8, kv4; } precs[] = {
+        {core::Precision::BF16, false, false}, {core::Precision::I8, true, false}, {core::Precision::I4, true, true}};
+    bool same = true;
+    int cases = 0;
+    for (auto pr : precs)
+      for (int H : {1, 2, 4, 8})
+        for (int dh : {64, 128, 256})
+          for (int pools : {1, 3, 16}) {
+            const int nb = 12;
+            const size_t ns = (size_t)nb * KV_BLOCK;
+            core::CacheLayout L;
+            for (int p = 0; p < pools; p++)
+              for (int side = 0; side < 2; side++) {
+                core::CacheSpec c;
+                c.pool = p, c.side = side, c.planes = H, c.row_elems = dh, c.prec = pr.p, c.scales = pr.kv8;
+                L.specs.push_back(c);
+              }
+            const size_t elems = (size_t)KV_BLOCK * H * dh;
+            const size_t kv_bytes = pr.kv4 ? elems / 2 : elems * (pr.kv8 ? 1 : 2), sc_bytes = pr.kv8 ? (size_t)KV_BLOCK * H * 4 : 0;
+            same &= L.block_bytes() == (size_t)pools * 2 * (kv_bytes + sc_bytes);  // the manifest's "block %zu"
+            for (int b : {0, 5, nb - 1}) {
+              std::vector<R> want, got;
+              const size_t kb = kv_bytes / H, sb = sc_bytes / H;
+              for (int l = 0; l < pools; l++)
+                for (int h = 0; h < H; h++) {
+                  const size_t slot = h * ns + (size_t)b * KV_BLOCK;
+                  want.push_back({l, 0, 0, slot * kb / KV_BLOCK, kb});
+                  want.push_back({l, 1, 0, slot * kb / KV_BLOCK, kb});
+                  if (sb) {
+                    want.push_back({l, 0, 1, slot * 4, sb});
+                    want.push_back({l, 1, 1, slot * 4, sb});
+                  }
+                }
+              L.walk_block(b, ns, [&](int s, bool sc, size_t off, size_t n) {
+                got.push_back({L.specs[s].pool, L.specs[s].side, (int)sc, off, n});
+              });
+              same &= want == got;
+              cases++;
+            }
+          }
+    CHECK(same, "P9 layout walk = pre-P9 spill block regions (uniform layouts)");
+    // State: GDN layers' conv then ssm, layer by layer.
+    std::vector<std::pair<char*, size_t>> want, got;
+    for (size_t i = 0; i < m.conv_state.size(); i++) {
+      const size_t cs = (size_t)(m.cfg.conv_k - 1) * m.cfg.conv_dim() * 2, ss = m.ssm_bytes();
+      want.push_back({m.conv_state[i].b.data() + 3 * cs, cs});
+      want.push_back({m.ssm_state[i].b.data() + 3 * ss, ss});
+    }
+    m.cache.slot_regions(3, [&](char* p, size_t n) { got.push_back({p, n}); });
+    CHECK(want == got && cases == 324, "P9 slot walk = pre-P9 spill state regions");
+  }
   printf("spill_test: %d/%d passed\n", total - fails, total);
   return fails != 0;
 }
