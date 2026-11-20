@@ -89,3 +89,4 @@ clang++ -std=c++20 -O2 -Isrc tools/spill_test.cc -o build/spill_test
 xcrun metal -std=metal4.0 -O3 -fno-fast-math -I src -c kernels/hy4.metal -o build/hy4.air
 xcrun metallib build/hy4.air build/core.air build/mlx_qmm.air build/moe.air build/mlx_gather.air -o build/hy4.metallib
 clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framework IOKit -framework IOSurface tools/hy4_test.mm -o build/hy4_test
+gate/tools/build.sh  # the gate harness tools: qdump, inv_dump, spec_gtest (refactor P3/P4)
