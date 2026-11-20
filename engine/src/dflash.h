@@ -300,30 +300,30 @@ struct Drafter {
     static const int sh = knob::i(KN::TOP16_SHARDS);  // 0: one threadgroup per row
     if (dv && sh > 0) {
       const int tn = tgt.cfg.vocab - tail_lo;  // views taken here: the target flips lm_head after we are built
-      tgt.gemm(e, xn, rows_of(tgt.lm_head, 0, dv), tgt.logits, T, 0);
+      tgt.gemm(e, xn, rows_of(tgt.lm_head, 0, dv), tgt.io.logits, T, 0);
       tgt.gemm(e, xn, rows_of(tgt.lm_head, tail_lo, tn), tlog, T, 0);
       Top16Args ta{dv, sh, sh + 1, 0, 0}, tt{tn, 1, sh + 1, sh, tail_lo};
-      e.k("row_top16_shard").buf(0, tgt.logits).buf(1, cpart).buf(2, vpart).args(3, ta);
+      e.k("row_top16_shard").buf(0, tgt.io.logits).buf(1, cpart).buf(2, vpart).args(3, ta);
       e.groups(S3(sh, T), S3(256));
       e.k("row_top16_shard").buf(0, tlog).buf(1, cpart).buf(2, vpart).args(3, tt);
       e.groups(S3(1, T), S3(256));
       e.k("top16_merge").buf(0, cpart).buf(1, vpart).buf(2, cand).buf(3, unary).args(4, ta);
       e.groups(S3(T), S3(256));
     } else if (sh > 0) {
-      tgt.gemm(e, xn, tgt.lm_head, tgt.logits, T, 0);
+      tgt.gemm(e, xn, tgt.lm_head, tgt.io.logits, T, 0);
       Top16Args ta{tgt.cfg.vocab, sh, sh, 0, 0};
-      e.k("row_top16_shard").buf(0, tgt.logits).buf(1, cpart).buf(2, vpart).args(3, ta);
+      e.k("row_top16_shard").buf(0, tgt.io.logits).buf(1, cpart).buf(2, vpart).args(3, ta);
       e.groups(S3(sh, T), S3(256));
       e.k("top16_merge").buf(0, cpart).buf(1, vpart).buf(2, cand).buf(3, unary).args(4, ta);
       e.groups(S3(T), S3(256));
     } else {
-      tgt.gemm(e, xn, tgt.lm_head, tgt.logits, T, 0);
-      e.k("row_top16").buf(0, tgt.logits).buf(1, cand).buf(2, unary).args(3, tgt.cfg.vocab);
+      tgt.gemm(e, xn, tgt.lm_head, tgt.io.logits, T, 0);
+      e.k("row_top16").buf(0, tgt.io.logits).buf(1, cand).buf(2, unary).args(3, tgt.cfg.vocab);
       e.groups(S3(T), S3(256));
     }
     tgt.gemm(e, xn, hproj, hp, T, 0);
     e.k("draft_select").buf(0, cand).buf(1, unary).buf(2, hp).buf(3, pred_cb).buf(4, succ_cb).buf(5, b_start)
-        .buf(6, b_len).buf(7, b_spec).buf(8, b_tok).buf(9, tgt.tok).buf(10, b_vstart);
+        .buf(6, b_len).buf(7, b_spec).buf(8, b_tok).buf(9, tgt.io.tok).buf(10, b_vstart);
     e.groups(S3(S), S3(256));
   }
 
@@ -336,7 +336,7 @@ struct Drafter {
     for (size_t i = 0; i < seqs.size(); i++) memcpy(tinfo.ptr<int>() + i * 4, seqs[i].data(), 16);
     struct { int budget, max_kids, max_depth, block; float temp; } a{tp.budget, tp.max_kids, tp.max_depth, L, tp.temp};
     e.k("tree_build").buf(0, cand).buf(1, unary).buf(2, hp).buf(3, pred_cb).buf(4, succ_cb).buf(5, tinfo)
-        .buf(6, tgt.tok).buf(7, tgt.rpos).buf(8, tgt.tpar).buf(9, tgt.tdep).buf(10, tgt.tanc).args(11, a);
+        .buf(6, tgt.io.tok).buf(7, tgt.io.rpos).buf(8, tgt.io.tpar).buf(9, tgt.io.tdep).buf(10, tgt.io.tanc).args(11, a);
     e.groups(S3(seqs.size()), S3(256));
   }
 

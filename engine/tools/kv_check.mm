@@ -51,7 +51,7 @@ int main(int argc, char** argv) {
       step(T - N + (int)s * R, R);
       for (int b = 0; b < B; b++)
         for (size_t i = 0; i < V; i++) {
-          uint32_t u = (uint32_t)m.logits.ptr<uint16_t>()[(size_t)b * V + i] << 16;
+          uint32_t u = (uint32_t)m.io.logits.ptr<uint16_t>()[(size_t)b * V + i] << 16;
           memcpy(&out[((size_t)b * S + s) * V + i], &u, 4);
         }
     }

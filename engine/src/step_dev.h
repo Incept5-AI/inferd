@@ -3,8 +3,8 @@
 // inputs, the output-row map, the speculative verify outputs and the token-tree inputs. What a model plans on top
 // (attention modes, flash runs, cascades, QSA rows, PLE ids, GDN tapes) stays in the model.
 //
-// Qwen35 derives from StepDev for now, so its encode code keeps naming these buffers directly (tok, seq_start,
-// logits, ...); P10 hands the scheduler a Model& and moves StepDev out of the model.
+// Qwen35 owns one as `io` (P10b) and its encode code names the buffers as io's members (io.tok, io.seq_start, ...;
+// P11a); the backend seam (P15) moves it out of the model.
 #pragma once
 #include <cstdio>
 #include <cstdlib>

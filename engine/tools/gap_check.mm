@@ -52,7 +52,7 @@ int main(int argc, char** argv) {
       }
       std::vector<float> l(V);
       for (int i = 0; i < V; i++) {
-        uint32_t u = (uint32_t)m.logits.ptr<uint16_t>()[i] << 16;
+        uint32_t u = (uint32_t)m.io.logits.ptr<uint16_t>()[i] << 16;
         memcpy(&l[i], &u, 4);
       }
       std::vector<float> s(l);

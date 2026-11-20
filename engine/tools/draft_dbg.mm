@@ -24,7 +24,7 @@ int main(int argc, char** argv) {
     int TT = m.set_batch(core::StepHost::of(w));
     id<MTLCommandBuffer> cb = [g.queue commandBuffer];
     m.encode_step(cb, TT, 1); [cb commit]; [cb waitUntilCompleted];
-    int staged = m.pred.ptr<int>()[0];
+    int staged = m.io.pred.ptr<int>()[0];
     printf("staged %d\n", staged);
     std::vector<Drafter::CtxRow> ctx; for (int j = 0; j < T; j++) ctx.push_back({j, j, 0});
     cb = [g.queue commandBuffer]; { Enc e(g, cb); d.encode_context(e, ctx, 0); e.end(); } [cb commit]; [cb waitUntilCompleted];
@@ -59,7 +59,7 @@ int main(int argc, char** argv) {
       m.set_batch(core::StepHost::of(vw));
       cb = [g.queue commandBuffer]; { Enc e(g, cb); d.encode_block(e, {{0, T, staged, 0}}); e.end(); } [cb commit]; [cb waitUntilCompleted];
       { size_t c = 0; for (size_t i = 0; i < (size_t)L * d.H; i++) { uint32_t u = (uint32_t)d.x.ptr<uint16_t>()[i] << 16; float v; memcpy(&v, &u, 4); c += !std::isfinite(v); } printf("x nonfinite %zu  ", c); }
-      printf("rep %d draft:", r); for (int j = 0; j < L; j++) printf(" %d", m.tok.ptr<int>()[j]);
+      printf("rep %d draft:", r); for (int j = 0; j < L; j++) printf(" %d", m.io.tok.ptr<int>()[j]);
       printf("  x %016llx q %016llx attn %016llx hp %016llx cand %016llx\n", (unsigned long long)ck(d.x, (size_t)L * d.H),
              (unsigned long long)ck(d.q, (size_t)L * d.Hq * d.D), (unsigned long long)ck(d.attn, (size_t)L * d.Hq * d.D),
              (unsigned long long)ck(d.hp, (size_t)L * 256), (unsigned long long)ck(d.cand, (size_t)L * 32));

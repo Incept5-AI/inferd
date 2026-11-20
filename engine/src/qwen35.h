@@ -441,21 +441,9 @@ struct Layer {
 // spec policy reads through DeviceCaps.
 struct Qwen35 : Model, StepHooks, core::RowTiling {
   // The step's device tables (src/step_dev.h): the backend's half of core::StepHost, owned here until the backend seam
-  // (P15). The encode code below binds them by their short names, aliases of io's members (pure renames of what were
-  // StepDev base-class members until P10).
+  // (P15). The encode code names them as io's members (io.tok, io.seq_start, ...).
   StepDev io;
-  BufRef &tok = io.tok, &pos = io.pos, &tseq = io.tseq, &slot = io.slot, &block_table = io.block_table,
-         &seq_start = io.seq_start, &seq_len = io.seq_len, &out_row = io.out_row;
-  BufRef &spec = io.spec, &out_base = io.out_base, &pred = io.pred, &commit = io.commit, &emit = io.emit;
-  BufRef &samp = io.samp, &vcand = io.vcand, &vun = io.vun, &vcpart = io.vcpart, &vvpart = io.vvpart,
-         &vzpart = io.vzpart, &vhost = io.vhost;
-  BufRef &rpos = io.rpos, &ext = io.ext, &xin = io.xin, &logits = io.logits;
-  BufRef &apos = io.apos, &trow = io.trow, &tpar = io.tpar, &tdep = io.tdep, &tanc = io.tanc, &tseqs = io.tseqs,
-         &tpath = io.tpath, &tpart = io.tpart, &seq_len_g = io.seq_len_g, &spec_g = io.spec_g;
-  int &vtop_k = io.vtop_k, &n_out = io.n_out, &max_out = io.max_out, &spec_end = io.spec_end;
-  bool &any_sample = io.any_sample, &any_sample_full = io.any_sample_full, &samp_wide = io.samp_wide,
-       &any_ext = io.any_ext;
-  Qwen35(const Qwen35&) = delete;  // the aliases above point into this object
+  Qwen35(const Qwen35&) = delete;
   Qwen35& operator=(const Qwen35&) = delete;
   Gpu& g;
   std::string skip = knob::raw(KN::SKIP) ? knob::raw(KN::SKIP) : "";
@@ -831,30 +819,30 @@ struct Qwen35 : Model, StepHooks, core::RowTiling {
         [cb waitUntilCompleted];
       }
     }
-    max_out = max_seqs;
-    logits = g.alloc((size_t)max_out * cfg.vocab * 2);
-    spec = g.alloc(max_seqs * 4);
-    samp = g.alloc(max_seqs * 16);
-    out_base = g.alloc(max_seqs * 4);
-    commit = g.alloc(max_seqs * 4);
-    vhost = g.alloc(max_seqs * 4);
-    memset(vhost.ptr<int>(), 0xff, max_seqs * 4);  // -1: nothing for the host until a verify step says so
-    emit = g.alloc(max_seqs * kMaxBlock * 4);
-    pred = g.alloc(max_out * 4);
-    tok = g.alloc(B * 4);
-    pos = g.alloc(B * 4);
-    tseq = g.alloc(B * 4);
+    io.max_out = max_seqs;
+    io.logits = g.alloc((size_t)io.max_out * cfg.vocab * 2);
+    io.spec = g.alloc(max_seqs * 4);
+    io.samp = g.alloc(max_seqs * 16);
+    io.out_base = g.alloc(max_seqs * 4);
+    io.commit = g.alloc(max_seqs * 4);
+    io.vhost = g.alloc(max_seqs * 4);
+    memset(io.vhost.ptr<int>(), 0xff, max_seqs * 4);  // -1: nothing for the host until a verify step says so
+    io.emit = g.alloc(max_seqs * kMaxBlock * 4);
+    io.pred = g.alloc(io.max_out * 4);
+    io.tok = g.alloc(B * 4);
+    io.pos = g.alloc(B * 4);
+    io.tseq = g.alloc(B * 4);
     rflag = g.alloc(B * 4);
-    rpos = g.alloc(B * 3 * 4);
-    ext = g.alloc(B * 4);
-    xin = g.alloc((size_t)B * H * 2);
+    io.rpos = g.alloc(B * 3 * 4);
+    io.ext = g.alloc(B * 4);
+    io.xin = g.alloc((size_t)B * H * 2);
     kv_k = g.alloc((size_t)max_blocks * KV_BLOCK * cfg.max_hd() * 2);
     kv_v = g.alloc((size_t)max_blocks * KV_BLOCK * cfg.max_hd() * 2);
-    slot = g.alloc(max_seqs * 4);
-    seq_start = g.alloc(max_seqs * 4);
-    seq_len = g.alloc(max_seqs * 4);
-    out_row = g.alloc(std::max(max_seqs * kMaxBlock, 2 * kMaxTree) * 4);  // (token trees: up to kMaxTree rows)
-    block_table = g.alloc((size_t)max_seqs * max_blocks * 4);
+    io.slot = g.alloc(max_seqs * 4);
+    io.seq_start = g.alloc(max_seqs * 4);
+    io.seq_len = g.alloc(max_seqs * 4);
+    io.out_row = g.alloc(std::max(max_seqs * kMaxBlock, 2 * kMaxTree) * 4);  // (token trees: up to kMaxTree rows)
+    io.block_table = g.alloc((size_t)max_seqs * max_blocks * 4);
     for (int i = 0; i < ng; i++) {
       conv_state.push_back(cache.alloc_slot(g, cache.slot_spec(("gdn" + std::to_string(i) + ".conv").c_str()), n_slots));
       ssm_state.push_back(cache.alloc_slot(g, cache.slot_spec(("gdn" + std::to_string(i) + ".ssm").c_str()), n_slots));
@@ -1207,15 +1195,15 @@ struct Qwen35 : Model, StepHooks, core::RowTiling {
   void enable_spec(const std::vector<int>& layers, int block, int rows = 0) override {
     if (!tape_x.empty() || hcap.buf) return;  // already allocated (the server does it before sizing the KV pool)
     cap_layers = layers;
-    max_out = std::max(max_seqs * block, cfg.qwen4 ? 0 : 2 * kMaxTree);  // token trees: up to kMaxTree rows a sequence
+    io.max_out = std::max(max_seqs * block, cfg.qwen4 ? 0 : 2 * kMaxTree);  // token trees: up to kMaxTree rows a sequence
     // n_out = verify rows + one row per other sequence in the step
-    if (rows > 0) max_out = std::max(std::min(max_out, rows + max_seqs), cfg.qwen4 ? 0 : 2 * kMaxTree);
+    if (rows > 0) io.max_out = std::max(std::min(io.max_out, rows + max_seqs), cfg.qwen4 ? 0 : 2 * kMaxTree);
     spec_rows = rows > 0 ? rows : max_seqs * kMaxBlock;
-    tape_rows = rows > 0 ? std::min(max_tokens, max_out) : max_tokens;
+    tape_rows = rows > 0 ? std::min(max_tokens, io.max_out) : max_tokens;
     io.alloc_verify(g, cfg.vocab);  // StepDev: logits, pred, the verify top-K scratch
     hcap = g.alloc((size_t)max_tokens * layers.size() * cfg.hidden * 2);
     if (!cfg.qwen4)  // token trees (TREE)
-      io.alloc_trees(g, max_tokens, max_seqs, (size_t)max_out * cfg.hq * (cfg.max_dh() + 2) * 4);
+      io.alloc_trees(g, max_tokens, max_seqs, (size_t)io.max_out * cfg.hq * (cfg.max_dh() + 2) * 4);
     if (ple_state.buf) ple_tape = g.alloc((size_t)max_tokens * cfg.hc * cfg.hidden * 2);
     mem_tapes = conv_state.size() * (size_t)tape_rows * (2 * cfg.conv_dim() * 2 + 2 * cfg.lhv * 4);
     if (tape_rows < max_tokens && !conv_state.empty()) {
@@ -1959,8 +1947,8 @@ struct Qwen35 : Model, StepHooks, core::RowTiling {
     // Verify steps keep speculative sequences' conv history and tape the conv inputs; ple_conv_replay advances the
     // history over the committed rows once acceptance is known (like gdn_conv / gdn_conv_replay).
     struct { int C, K, D, verify; } pc{HH, 4, 3, verify && ple_tape.buf ? 1 : 0};
-    e.k("ple_conv").buf(0, hnorm).buf(1, ple_gv).buf(2, ly.ple_conv).buf(3, ple_state).buf(4, hx).buf(5, slot)
-        .buf(6, seq_start).buf(7, seq_len).args(8, pc).buf(9, pc.verify ? ple_tape : hnorm).buf(10, spec);
+    e.k("ple_conv").buf(0, hnorm).buf(1, ple_gv).buf(2, ly.ple_conv).buf(3, ple_state).buf(4, hx).buf(5, io.slot)
+        .buf(6, io.seq_start).buf(7, io.seq_len).args(8, pc).buf(9, pc.verify ? ple_tape : hnorm).buf(10, io.spec);
     e.threads(S3(HH, S), S3(256));
   }
   BufRef const_buf(int n, float v) {
@@ -2321,8 +2309,8 @@ struct Qwen35 : Model, StepHooks, core::RowTiling {
       // sparse rows attend to at most topk * ratio + ratio - 1 positions (attention splits are planned on that)
       max_ctx = std::max(max_ctx, nd < n ? std::max(nd ? pos0 + nd : 0, cfg.qsa_dense_end()) : pos0 + n);
     }
-    if (verify && T > tape_rows && spec_end > tape_rows) {  // the scheduler puts verify blocks first; tools stay small
-      fprintf(stderr, "set_batch: verify rows end at %d > %d tape rows (%d rows in the step)\n", spec_end, tape_rows, T);
+    if (verify && T > tape_rows && io.spec_end > tape_rows) {  // the scheduler puts verify blocks first; tools stay small
+      fprintf(stderr, "set_batch: verify rows end at %d > %d tape rows (%d rows in the step)\n", io.spec_end, tape_rows, T);
       abort();
     }
     tree_batch(h, T);
@@ -2331,7 +2319,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling {
       const int* rw = qsa_rows.ptr<int>();
       for (int i = 0; i < qsa_nsp;) {
         int n = 1;
-        while (n < 4 && i + n < qsa_nsp && rw[i + n] == rw[i] + n && tseq.ptr<int>()[rw[i + n]] == tseq.ptr<int>()[rw[i]]) n++;
+        while (n < 4 && i + n < qsa_nsp && rw[i + n] == rw[i] + n && io.tseq.ptr<int>()[rw[i + n]] == io.tseq.ptr<int>()[rw[i]]) n++;
         qsa_ustart.ptr<int>()[qsa_nu] = rw[i];
         qsa_ulen.ptr<int>()[qsa_nu++] = n;
         i += n;
@@ -2362,25 +2350,25 @@ struct Qwen35 : Model, StepHooks, core::RowTiling {
     std::vector<FlashSeq> flash;
   };
   BatchState save_batch() const {
-    BatchState b{tok, pos, tseq, slot, block_table, seq_start, seq_len, out_row, spec, samp, out_base, rflag, rpos, ext,
+    BatchState b{io.tok, io.pos, io.tseq, io.slot, io.block_table, io.seq_start, io.seq_len, io.out_row, io.spec, io.samp, io.out_base, rflag, io.rpos, io.ext,
                  ple_ids_buf, qsa_rows, qsa_ustart, qsa_ulen};
     b.qsa_nu = qsa_nu;
     b.qsa_nsp = qsa_nsp; b.qsa_maxnb = qsa_maxnb; b.qsa_maxn = qsa_maxn;
-    b.max_ctx = max_ctx; b.attn_units = attn_units; b.nax_tiles = nax_tiles; b.n_out = n_out; b.sh_tiles = sh_tiles;
+    b.max_ctx = max_ctx; b.attn_units = attn_units; b.nax_tiles = nax_tiles; b.n_out = io.n_out; b.sh_tiles = sh_tiles;
     b.any_multi = any_multi; b.any_nax = any_nax; b.any_mpp = any_mpp; b.any_mpp32 = any_mpp32;
-    b.any_chunk = any_chunk; b.any_ext = any_ext; b.any_sample = any_sample; b.any_sample_full = any_sample_full; b.samp_wide = samp_wide; b.cascade = cascade;
+    b.any_chunk = any_chunk; b.any_ext = io.any_ext; b.any_sample = io.any_sample; b.any_sample_full = io.any_sample_full; b.samp_wide = io.samp_wide; b.cascade = cascade;
     b.flash = flash;
     return b;
   }
   void load_batch(const BatchState& b) {
-    tok = b.tok; pos = b.pos; tseq = b.tseq; slot = b.slot; block_table = b.block_table; seq_start = b.seq_start;
-    seq_len = b.seq_len; out_row = b.out_row; spec = b.spec; samp = b.samp; out_base = b.out_base; rflag = b.rflag;
-    rpos = b.rpos; ext = b.ext; ple_ids_buf = b.ple_ids; qsa_rows = b.qsa_rows;
+    io.tok = b.tok; io.pos = b.pos; io.tseq = b.tseq; io.slot = b.slot; io.block_table = b.block_table; io.seq_start = b.seq_start;
+    io.seq_len = b.seq_len; io.out_row = b.out_row; io.spec = b.spec; io.samp = b.samp; io.out_base = b.out_base; rflag = b.rflag;
+    io.rpos = b.rpos; io.ext = b.ext; ple_ids_buf = b.ple_ids; qsa_rows = b.qsa_rows;
     qsa_ustart = b.qsa_ustart; qsa_ulen = b.qsa_ulen; qsa_nu = b.qsa_nu;
     qsa_nsp = b.qsa_nsp; qsa_maxnb = b.qsa_maxnb; qsa_maxn = b.qsa_maxn;
-    max_ctx = b.max_ctx; attn_units = b.attn_units; nax_tiles = b.nax_tiles; n_out = b.n_out; sh_tiles = b.sh_tiles;
+    max_ctx = b.max_ctx; attn_units = b.attn_units; nax_tiles = b.nax_tiles; io.n_out = b.n_out; sh_tiles = b.sh_tiles;
     any_multi = b.any_multi; any_nax = b.any_nax; any_mpp = b.any_mpp; any_mpp32 = b.any_mpp32;
-    any_chunk = b.any_chunk; any_ext = b.any_ext; any_sample = b.any_sample; any_sample_full = b.any_sample_full; samp_wide = b.samp_wide; cascade = b.cascade;
+    any_chunk = b.any_chunk; io.any_ext = b.any_ext; io.any_sample = b.any_sample; io.any_sample_full = b.any_sample_full; io.samp_wide = b.samp_wide; cascade = b.cascade;
     flash = b.flash;
   }
   // Buffers for a batch of up to `seqs` single-row sequences (no PLE ids, no cascade).
@@ -2502,7 +2490,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling {
     const bool d128 = ly.dh == 128, d512 = ly.dh == 512;
     const int HD = ly.hkv * ly.dh;
     GatherKvArgs ga{HD, f.kL, max_blocks, f.seq, ly.dh, kv_ns()};
-    e.k(kvk("kv_gather")).buf(0, kc[ly.idx]).buf(1, vc[ly.idx]).buf(2, block_table).buf(3, kv_k).buf(4, kv_v)
+    e.k(kvk("kv_gather")).buf(0, kc[ly.idx]).buf(1, vc[ly.idx]).buf(2, io.block_table).buf(3, kv_k).buf(4, kv_v)
         .args(5, ga).buf(6, ks[ly.idx]).buf(7, vs[ly.idx]);
     e.threads(S3(HD, f.kL), S3(256));
     const int bq = 64, bk = 32;
@@ -2714,19 +2702,19 @@ struct Qwen35 : Model, StepHooks, core::RowTiling {
         (Hi + 1) * Di};
     if (ly.iproj_fused) qa.stride = ly.proj;  // index rows inside in_proj's output
     e.k("qsa_prep").buf(0, ly.iproj_fused ? proj.at((size_t)ly.iproj_fused * 2) : qsa_proj).buf(1, ly.iqn).buf(2, ly.ikn).buf(3, qsa_iq).buf(4, lc.raw).buf(5, lc.pool)
-        .buf(6, block_table).buf(7, pos).buf(8, tseq).buf(9, rpos).buf(10, seq_start).args(11, qa);
+        .buf(6, io.block_table).buf(7, io.pos).buf(8, io.tseq).buf(9, io.rpos).buf(10, io.seq_start).args(11, qa);
     e.groups(S3(Hi + 1, T), S3(Di));
     if (!qsa_nsp) return;
     const int nsc = qsa_maxnb, G = std::max(1, (int)std::min<size_t>(qsa_nsp, qsa_sc_bytes / ((size_t)nsc * 4)));
     for (int r0 = 0; r0 < qsa_nsp; r0 += G) {
       const int n = std::min(G, qsa_nsp - r0);
       struct { int Hi, Di, max_blocks, ratio, pool_blk, row0, nsc; } sa{Hi, Di, max_blocks, cfg.qsa_ratio, qsa_blk, r0, nsc};
-      e.k("qsa_score").buf(0, qsa_iq).buf(1, lc.pool).buf(2, block_table).buf(3, pos).buf(4, tseq).buf(5, qsa_rows)
+      e.k("qsa_score").buf(0, qsa_iq).buf(1, lc.pool).buf(2, io.block_table).buf(3, io.pos).buf(4, io.tseq).buf(5, qsa_rows)
           .buf(6, qsa_sc).args(7, sa);
       e.groups(S3((nsc + 255) / 256, n), S3(256));
       struct { int K, ratio, row0, nsc; } sl{cfg.qsa_topk, cfg.qsa_ratio, r0, nsc};
       const int vpt = (nsc + 1023) / 1024;
-      e.k(vpt <= 2 ? "qsa_select_v2" : vpt <= 8 ? "qsa_select_v8" : vpt <= 32 ? "qsa_select_v32" : "qsa_select_v64").buf(0, qsa_sc).buf(1, qsa_rows).buf(2, pos).buf(3, qsa_sel).args(4, sl);
+      e.k(vpt <= 2 ? "qsa_select_v2" : vpt <= 8 ? "qsa_select_v8" : vpt <= 32 ? "qsa_select_v32" : "qsa_select_v64").buf(0, qsa_sc).buf(1, qsa_rows).buf(2, io.pos).buf(3, qsa_sel).args(4, sl);
       e.groups(S3(n), S3(1024));
     }
   }
@@ -2762,10 +2750,10 @@ struct Qwen35 : Model, StepHooks, core::RowTiling {
                1.f / 16.f, 1e-6f, 1e-6f, 1.f / sqrtf(32.f) / sqrtf(128.f), ly.glm_full ? 1 : 0};  // indexer LayerNorm eps 1e-6 (HF; mlx-lm 1e-5)
     const BufRef ic = vc[ly.idx];
     e.k("glm_kv_write").buf(0, proj).buf(1, ly.k_norm).buf(2, ly.glm_full ? ly.ikn_w : ly.k_norm)
-        .buf(3, ly.glm_full ? ly.ikn_b : ly.k_norm).buf(4, kc[ly.idx]).buf(5, ic).buf(6, glm_iw).buf(7, block_table)
-        .buf(8, pos).buf(9, tseq).args(10, ga);
+        .buf(3, ly.glm_full ? ly.ikn_b : ly.k_norm).buf(4, kc[ly.idx]).buf(5, ic).buf(6, glm_iw).buf(7, io.block_table)
+        .buf(8, io.pos).buf(9, io.tseq).args(10, ga);
     e.groups(S3(T), S3(256));
-    e.k("glm_q_rope").buf(0, glm_qb).buf(1, pos).args(2, ga);
+    e.k("glm_q_rope").buf(0, glm_qb).buf(1, io.pos).args(2, ga);
     e.threads(S3(32, NH + 32, T), S3(32, 4, 1));
     static const int tc_rows = knob::i(KN::GLM_TC_ROWS);
     const bool tc = tc_rows > 0 && T >= tc_rows && ly.embed_qd.buf;
@@ -2789,8 +2777,8 @@ struct Qwen35 : Model, StepHooks, core::RowTiling {
           static const int itc = knob::i(KN::GLM_IDX_TC);
           if (g.nax && itc) {  // tensor-op scores over 16-row blocks of one sequence (kernels/glm_smla.metal)
             int* rb = glm_rb.ptr<int>() + 2 * r0;
-            const int* ts = tseq.ptr<int>();
-            const int* ps = pos.ptr<int>();
+            const int* ts = io.tseq.ptr<int>();
+            const int* ps = io.pos.ptr<int>();
             int nb = 0;
             for (int r = r0; r < r0 + R;) {
               int q = r;
@@ -2800,21 +2788,21 @@ struct Qwen35 : Model, StepHooks, core::RowTiling {
             }
             if (nb) {
               struct { int r0g, stride, qb_stride, iq_off, max_blocks; } ia{r0, stride, ly.qb.N, NH * 256, max_blocks};
-              e.k("glm_idx_score_tc").buf(0, glm_qb).buf(1, ic).buf(2, glm_iw).buf(3, glm_sc).buf(4, block_table)
-                  .buf(5, pos).buf(6, tseq).buf(7, glm_rb.at((size_t)r0 * 8)).args(8, ia);
+              e.k("glm_idx_score_tc").buf(0, glm_qb).buf(1, ic).buf(2, glm_iw).buf(3, glm_sc).buf(4, io.block_table)
+                  .buf(5, io.pos).buf(6, io.tseq).buf(7, glm_rb.at((size_t)r0 * 8)).args(8, ia);
               e.groups(S3(stride / 256, nb), S3(256));
             }
           } else {
-            e.k("glm_idx_score").buf(0, glm_qb).buf(1, ic).buf(2, glm_iw).buf(3, glm_sc).buf(4, block_table).buf(5, pos)
-                .buf(6, tseq).args(7, ga).args(8, rr);
+            e.k("glm_idx_score").buf(0, glm_qb).buf(1, ic).buf(2, glm_iw).buf(3, glm_sc).buf(4, io.block_table).buf(5, io.pos)
+                .buf(6, io.tseq).args(7, ga).args(8, rr);
             e.groups(S3(stride / 256, R), S3(256));
           }
-          e.k("glm_topk").buf(0, glm_sc).buf(1, glm_sel).buf(2, glm_cnt).buf(3, pos).args(4, rr);
+          e.k("glm_topk").buf(0, glm_sc).buf(1, glm_sel).buf(2, glm_cnt).buf(3, io.pos).args(4, rr);
           e.groups(S3(R), S3(1024));
         }
       } else {
         int rr[2] = {0, 0};
-        e.k("glm_topk").buf(0, glm_sc).buf(1, glm_sel).buf(2, glm_cnt).buf(3, pos).args(4, rr);
+        e.k("glm_topk").buf(0, glm_sc).buf(1, glm_sel).buf(2, glm_cnt).buf(3, io.pos).args(4, rr);
         e.groups(S3(T), S3(1024));
       }
     }
@@ -2826,7 +2814,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling {
       static const int smla_rows = knob::i(KN::GLM_SMLA_ROWS);
       if (g.nax && smla_rows > 0 && T >= smla_rows) {
         const int mb = max_blocks;
-        e.k("glm_idx_slots").buf(0, glm_sel).buf(1, glm_cnt).buf(2, pos).buf(3, tseq).buf(4, block_table).buf(5, glm_slots)
+        e.k("glm_idx_slots").buf(0, glm_sel).buf(1, glm_cnt).buf(2, io.pos).buf(3, io.tseq).buf(4, io.block_table).buf(5, glm_slots)
             .buf(6, glm_nk).args(7, mb);
         e.threads(S3(2048, T), S3(256, 1, 1));
         const float sc = 1.f / 16.f;
@@ -2836,7 +2824,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling {
       }
       static const bool mma = knob::i(KN::GLM_ATTN_MMA) != 0;
       e.k(mma ? "glm_attn_mma" : "glm_attn").buf(0, glm_qa).buf(1, kc[ly.idx]).buf(2, glm_sel).buf(3, glm_cnt).buf(4, glm_part)
-          .buf(5, block_table).buf(6, pos).buf(7, tseq).args(8, ga).args(9, S);
+          .buf(5, io.block_table).buf(6, io.pos).buf(7, io.tseq).args(8, ga).args(9, S);
       e.groups(S3(T, S), S3(1024));
       e.k("glm_attn_comb").buf(0, glm_part).buf(1, glm_ol).args(2, S);
       e.threads(S3(512, NH, T), S3(256, 1, 1));
@@ -2908,22 +2896,22 @@ struct Qwen35 : Model, StepHooks, core::RowTiling {
       // Token trees (TREE; never with Flash-Next): tree sequences have their own kernels below, the chain kernels see
       // them as empty (seq_len_g) and are not dispatched at all when every sequence is a tree (an empty dispatch still
       // costs a few us: ~400 of them were 1 ms of a tree cycle).
-      const BufRef& sl = n_tree ? seq_len_g : seq_len;
+      const BufRef& sl = n_tree ? io.seq_len_g : io.seq_len;
       if (fpf) {
-        e.k("gdn_conv_pf").buf(0, proj).buf(1, conv_state[ly.idx]).buf(2, ly.conv_w).buf(3, co).buf(4, slot)
-            .args(5, ga).buf(6, seq_start).buf(7, tseq).buf(8, tx);
+        e.k("gdn_conv_pf").buf(0, proj).buf(1, conv_state[ly.idx]).buf(2, ly.conv_w).buf(3, co).buf(4, io.slot)
+            .args(5, ga).buf(6, io.seq_start).buf(7, io.tseq).buf(8, tx);
         e.threads(S3(cfg.conv_dim(), T), S3(256));
-        e.k("gdn_conv_pf_state").buf(0, proj).buf(1, conv_state[ly.idx]).buf(4, slot).args(5, ga).buf(6, seq_start)
-            .buf(7, seq_len).buf(9, spec);
+        e.k("gdn_conv_pf_state").buf(0, proj).buf(1, conv_state[ly.idx]).buf(4, io.slot).args(5, ga).buf(6, io.seq_start)
+            .buf(7, io.seq_len).buf(9, io.spec);
         e.threads(S3(cfg.conv_dim(), S), S3(256));
       } else if (!tree_only) {
-        e.k("gdn_conv").buf(0, proj).buf(1, conv_state[ly.idx]).buf(2, ly.conv_w).buf(3, co).buf(4, slot)
-            .args(5, ga).buf(6, seq_start).buf(7, sl).buf(8, tx).buf(9, spec);
+        e.k("gdn_conv").buf(0, proj).buf(1, conv_state[ly.idx]).buf(2, ly.conv_w).buf(3, co).buf(4, io.slot)
+            .args(5, ga).buf(6, io.seq_start).buf(7, sl).buf(8, tx).buf(9, io.spec);
         e.threads(S3(cfg.conv_dim(), S), S3(256));
       }
       if (n_tree && !(tree_skip & 2)) {
-        e.k("gdn_conv_tree").buf(0, proj).buf(1, conv_state[ly.idx]).buf(2, ly.conv_w).buf(3, co).buf(4, slot)
-            .args(5, ga).buf(6, seq_start).buf(7, seq_len).buf(8, tx).buf(9, tseqs).buf(10, tpar).buf(11, tdep);
+        e.k("gdn_conv_tree").buf(0, proj).buf(1, conv_state[ly.idx]).buf(2, ly.conv_w).buf(3, co).buf(4, io.slot)
+            .args(5, ga).buf(6, io.seq_start).buf(7, io.seq_len).buf(8, tx).buf(9, io.tseqs).buf(10, io.tpar).buf(11, io.tdep);
         e.threads(S3(cfg.conv_dim(), n_tree), S3(256));
       }
       e.k("gdn_prep").buf(0, co).buf(1, proj).buf(2, ly.A_log).buf(3, ly.dt_bias).buf(4, gb).buf(5, bb).args(6, ga);
@@ -2931,24 +2919,24 @@ struct Qwen35 : Model, StepHooks, core::RowTiling {
       if (fpf && fn_gdn_r > 1) {
         char sn[24];
         snprintf(sn, sizeof sn, "gdn_step_r%d%s", fn_gdn_r, state_bf16 ? "_s16" : "");
-        e.k(sn).buf(0, co).buf(1, gb).buf(2, bb).buf(3, ssm_state[ly.idx]).buf(4, ybuf).buf(5, slot)
-            .args(6, ga).buf(7, seq_start).buf(8, seq_len).buf(9, spec);
+        e.k(sn).buf(0, co).buf(1, gb).buf(2, bb).buf(3, ssm_state[ly.idx]).buf(4, ybuf).buf(5, io.slot)
+            .args(6, ga).buf(7, io.seq_start).buf(8, io.seq_len).buf(9, io.spec);
         e.threads(S3(32, cfg.ldv / fn_gdn_r, S * cfg.lhv), S3(32, 4, 1));
       } else if (!tree_only) {
-        e.k(sk("gdn_step")).buf(0, co).buf(1, gb).buf(2, bb).buf(3, ssm_state[ly.idx]).buf(4, ybuf).buf(5, slot)
-            .args(6, ga).buf(7, seq_start).buf(8, sl).buf(9, spec);
+        e.k(sk("gdn_step")).buf(0, co).buf(1, gb).buf(2, bb).buf(3, ssm_state[ly.idx]).buf(4, ybuf).buf(5, io.slot)
+            .args(6, ga).buf(7, io.seq_start).buf(8, sl).buf(9, io.spec);
         e.threads(S3(32, cfg.ldv, S * cfg.lhv), S3(32, 4, 1));
       }
       if (n_tree && !(tree_skip & 4)) {
-        e.k(sk("gdn_step_tree")).buf(0, co).buf(1, gb).buf(2, bb).buf(3, ssm_state[ly.idx]).buf(4, ybuf).buf(5, slot)
-            .args(6, ga).buf(7, seq_start).buf(8, seq_len).buf(9, tseqs).buf(10, tpar).buf(11, tdep).buf(12, tanc);
+        e.k(sk("gdn_step_tree")).buf(0, co).buf(1, gb).buf(2, bb).buf(3, ssm_state[ly.idx]).buf(4, ybuf).buf(5, io.slot)
+            .args(6, ga).buf(7, io.seq_start).buf(8, io.seq_len).buf(9, io.tseqs).buf(10, io.tpar).buf(11, io.tdep).buf(12, io.tanc);
         e.threads(S3(32, cfg.ldv, n_tree * cfg.lhv), S3(32, 4, 1));
       }
-      if (tcopy && spec_end > 0) {
-        struct { int n, conv_dim, hv; } ta{spec_end, cfg.conv_dim(), cfg.lhv};
+      if (tcopy && io.spec_end > 0) {
+        struct { int n, conv_dim, hv; } ta{io.spec_end, cfg.conv_dim(), cfg.lhv};
         e.k("tape_save").buf(0, tx).buf(1, co).buf(2, gb).buf(3, bb).buf(4, tape_x[ly.idx]).buf(5, tape_c[ly.idx])
             .buf(6, tape_g[ly.idx]).buf(7, tape_b[ly.idx]).args(8, ta);
-        e.threads(S3(cfg.conv_dim(), spec_end), S3(256));
+        e.threads(S3(cfg.conv_dim(), io.spec_end), S3(256));
       }
       e.k("gdn_out_norm").buf(0, ybuf).buf(1, proj).buf(2, ly.gdn_norm).buf(3, act).args(4, ga);
       e.groups(S3(cfg.lhv, T), S3(cfg.ldv));
@@ -2956,12 +2944,12 @@ struct Qwen35 : Model, StepHooks, core::RowTiling {
       char sfx[16];
       snprintf(sfx, sizeof sfx, "_g%d_d%d", cfg.hq / ly.hkv, ly.dh);
       e.k(kvk("attn_prep")).buf(0, proj).buf(1, ly.q_norm).buf(2, ly.k_norm).buf(3, qbuf).buf(4, kc[ly.idx])
-          .buf(5, vc[ly.idx]).buf(6, block_table).buf(7, pos).args(8, aa).buf(9, tseq).buf(10, ks[ly.idx])
-          .buf(11, vs[ly.idx]).buf(12, rpos);
+          .buf(5, vc[ly.idx]).buf(6, io.block_table).buf(7, io.pos).args(8, aa).buf(9, io.tseq).buf(10, ks[ly.idx])
+          .buf(11, vs[ly.idx]).buf(12, io.rpos);
       e.groups(S3(cfg.hq + ly.hkv, T), S3(ly.dh));
       if (ly.has_qsa && qsa_on) encode_qsa(e, ly, T);
       if (use_gqa) {
-        const BufRef& pos = n_tree ? apos : this->pos;  // tree rows: the committed context only (attn_tree adds the rest)
+        const BufRef& pos = n_tree ? io.apos : io.pos;  // tree rows: the committed context only (attn_tree adds the rest)
         // One threadgroup per (kv head, sequence, split of positions); enough splits to fill the GPU.
         int units = std::max(1, attn_units);
         static int split_len = knob::i(KN::ATTN_SPLIT_LEN);  // min positions per split
@@ -2999,25 +2987,25 @@ struct Qwen35 : Model, StepHooks, core::RowTiling {
         const bool casc = cascade && sh_splits > 0;
         GqaArgs qa{T, cfg.hq, ly.hkv, ly.dh, max_blocks, splits + sh_splits, chunk, ly.proj, cfg.attn_scale(ly.dh),
                    nax_tiles, casc ? splits : 0, kv_ns(), ly.window, ly.gated};
-        e.k(kvk((std::string("attn_gqa_row") + sfx).c_str())).buf(0, qbuf).buf(1, kc[ly.idx]).buf(2, vc[ly.idx]).buf(3, block_table)
-            .buf(4, pos).buf(5, tseq).buf(6, attn_part).args(7, qa).buf(8, rflag).buf(9, ks[ly.idx])
+        e.k(kvk((std::string("attn_gqa_row") + sfx).c_str())).buf(0, qbuf).buf(1, kc[ly.idx]).buf(2, vc[ly.idx]).buf(3, io.block_table)
+            .buf(4, pos).buf(5, io.tseq).buf(6, attn_part).args(7, qa).buf(8, rflag).buf(9, ks[ly.idx])
             .buf(10, vs[ly.idx]);
         e.groups(S3(ly.hkv, T, splits), S3(128));
         if (any_multi) {
-          e.k(kvk((std::string("attn_gqa") + sfx).c_str())).buf(0, qbuf).buf(1, kc[ly.idx]).buf(2, vc[ly.idx]).buf(3, block_table)
-              .buf(4, pos).buf(5, seq_start).buf(6, attn_part).args(7, qa).buf(8, rflag).buf(9, seq_len)
+          e.k(kvk((std::string("attn_gqa") + sfx).c_str())).buf(0, qbuf).buf(1, kc[ly.idx]).buf(2, vc[ly.idx]).buf(3, io.block_table)
+              .buf(4, pos).buf(5, io.seq_start).buf(6, attn_part).args(7, qa).buf(8, rflag).buf(9, io.seq_len)
               .buf(10, ks[ly.idx]).buf(11, vs[ly.idx]);
           const int gd = cfg.hq / ly.hkv * ly.dh;  // GROWS in attn_gqa
           e.groups(S3(ly.hkv, S, splits), S3(32, gd <= 1536 ? 8 : gd <= 3072 ? 4 : 2, 1));
         }
         if (cfg.qwen4 && any_mpp) {  // Flash-Next: attn_fn (12 heads per kv head x <= 4 rows = 48 packed rows)
           const bool iq = kv8 && attn_iq;
-          e.k(iq ? "fn_q_pack_i8_g12" : "fn_q_pack_g12").buf(0, qbuf).buf(1, qpack).buf(2, seq_start).buf(3, seq_len)
+          e.k(iq ? "fn_q_pack_i8_g12" : "fn_q_pack_g12").buf(0, qbuf).buf(1, qpack).buf(2, io.seq_start).buf(3, io.seq_len)
               .args(4, qa).buf(5, qscale);
           e.groups(S3(ly.hkv * 48, S), S3(256));
           e.k(iq ? "attn_fn_g12_kv8_iq" : kv8 ? "attn_fn_g12_kv8" : "attn_fn_g12").buf(0, qpack).buf(1, kc[ly.idx])
-              .buf(2, vc[ly.idx]).buf(3, block_table).buf(4, pos).buf(5, seq_start).buf(6, attn_part).args(7, qa)
-              .buf(8, rflag).buf(9, seq_len).buf(10, ks[ly.idx]).buf(11, vs[ly.idx]).buf(12, kbeg).buf(13, qscale);
+              .buf(2, vc[ly.idx]).buf(3, io.block_table).buf(4, pos).buf(5, io.seq_start).buf(6, attn_part).args(7, qa)
+              .buf(8, rflag).buf(9, io.seq_len).buf(10, ks[ly.idx]).buf(11, vs[ly.idx]).buf(12, kbeg).buf(13, qscale);
           e.groups(S3(ly.hkv, S, splits), S3(256));
         }
         for (int r : {48, 32}) {
@@ -3026,20 +3014,20 @@ struct Qwen35 : Model, StepHooks, core::RowTiling {
           // KV4: row-major query packs (_rm), Q is the left operand of S = Q K^T there
           e.k((std::string(iq ? (r == 48 ? "q_pack_i8_48" : "q_pack_i8_32") : (r == 48 ? "q_pack48" : "q_pack32")) +
                (kv4 ? "_rm" : "")).c_str()).buf(0, qbuf)
-              .buf(1, qpack).buf(2, seq_start).buf(3, seq_len).args(4, qa).buf(5, qscale);
+              .buf(1, qpack).buf(2, io.seq_start).buf(3, io.seq_len).args(4, qa).buf(5, qscale);
           e.groups(S3(ly.hkv * r, S), S3(256));
           const char* kvn = kv4 ? "_kv4" : kv8 ? "_kv8" : "";
           std::string nm = std::string("attn_mpp8") + kvn + (r == 48 ? "" : "_r32");
           e.k((iq ? nm + "_iq" : nm).c_str()).buf(0, qpack).buf(1, kc[ly.idx]).buf(2, vc[ly.idx])
-              .buf(3, block_table).buf(4, pos).buf(5, seq_start).buf(6, attn_part).args(7, qa).buf(8, rflag)
-              .buf(9, seq_len).buf(10, ks[ly.idx]).buf(11, vs[ly.idx]).buf(12, kbeg).buf(13, qscale);
+              .buf(3, io.block_table).buf(4, pos).buf(5, io.seq_start).buf(6, attn_part).args(7, qa).buf(8, rflag)
+              .buf(9, io.seq_len).buf(10, ks[ly.idx]).buf(11, vs[ly.idx]).buf(12, kbeg).buf(13, qscale);
           e.groups(S3(ly.hkv, S, splits), S3(256));
         }
         if (any_chunk) {
           e.k(kv4 ? "q_pack_sh_rm" : "q_pack_sh").buf(0, qbuf).buf(1, qpack_sh).buf(2, sh_rows_t).buf(3, sh_rows_j).args(4, qa);
           e.groups(S3(ly.hkv * 48, sh_tiles), S3(256));
           e.k(kv4 ? "attn_shared_kv4" : kv8 ? "attn_shared_kv8" : "attn_shared").buf(0, qpack_sh).buf(1, kc[ly.idx]).buf(2, vc[ly.idx])
-              .buf(3, block_table).buf(4, pos).buf(5, sh_tinfo).buf(6, attn_part).args(7, qa).buf(8, sh_rows_t)
+              .buf(3, io.block_table).buf(4, pos).buf(5, sh_tinfo).buf(6, attn_part).args(7, qa).buf(8, sh_rows_t)
               .buf(9, sh_rows_j).buf(10, ks[ly.idx]).buf(11, vs[ly.idx]).buf(12, kbeg).buf(13, qscale);
           e.groups(S3(ly.hkv, sh_tiles, splits), S3(256));
         }
@@ -3047,7 +3035,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling {
           e.k(kv4 ? "q_pack_sh_rm" : "q_pack_sh").buf(0, qbuf).buf(1, qpack_sh).buf(2, sh_rows_t).buf(3, sh_rows_j).args(4, qa);
           e.groups(S3(ly.hkv * 48, sh_tiles), S3(256));
           e.k(kv4 ? "attn_shared_kv4" : kv8 ? "attn_shared_kv8" : "attn_shared").buf(0, qpack_sh).buf(1, kc[ly.idx]).buf(2, vc[ly.idx])
-              .buf(3, block_table).buf(4, pos).buf(5, sh_tinfo).buf(6, attn_part).args(7, qa).buf(8, sh_rows_t)
+              .buf(3, io.block_table).buf(4, pos).buf(5, sh_tinfo).buf(6, attn_part).args(7, qa).buf(8, sh_rows_t)
               .buf(9, sh_rows_j).buf(10, ks[ly.idx]).buf(11, vs[ly.idx]).buf(12, kbeg).buf(13, qscale);
           e.groups(S3(ly.hkv, sh_tiles, sh_splits), S3(256));
         }
@@ -3057,8 +3045,8 @@ struct Qwen35 : Model, StepHooks, core::RowTiling {
           static const bool vpre = knob::present(KN::NAX_VPRE);
           if (nax_g8) snprintf(nk, sizeof nk, "attn_paged_nax_wm%d_g8", nax_tile_rows / 16);
           else snprintf(nk, sizeof nk, "attn_paged_nax_wm%d%s%s%s", nax_tile_rows / 16, nx ? "x" : "", nx ? nx : "", vpre ? "v" : "");
-          e.k(kvk(nk)).buf(0, qbuf).buf(1, kc[ly.idx]).buf(2, vc[ly.idx]).buf(3, block_table)
-              .buf(4, pos).buf(5, seq_start).buf(6, attn_part).args(7, qa).buf(8, rflag).buf(9, seq_len)
+          e.k(kvk(nk)).buf(0, qbuf).buf(1, kc[ly.idx]).buf(2, vc[ly.idx]).buf(3, io.block_table)
+              .buf(4, pos).buf(5, io.seq_start).buf(6, attn_part).args(7, qa).buf(8, rflag).buf(9, io.seq_len)
               .buf(10, ks[ly.idx]).buf(11, vs[ly.idx]);
           e.groups(S3(ly.hkv * nax_tiles, S, splits), S3(nax_tile_rows / 16 * 4 * 32));
         }
@@ -3081,7 +3069,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling {
                                                                         ly.dh, n, cap};
             e.k(kv8 ? "qsa_ugather_kv8" : "qsa_ugather").buf(0, kc[ly.idx]).buf(1, vc[ly.idx]).buf(2, ks[ly.idx])
                 .buf(3, vs[ly.idx]).buf(4, qsa_gk).buf(5, qsa_gv).buf(6, qsa_gks).buf(7, qsa_gvs).buf(8, us).buf(9, ul)
-                .buf(10, qsa_ulist).buf(11, qsa_ucnt).buf(12, block_table).buf(13, pos).buf(14, tseq).buf(15, qsa_gpos)
+                .buf(10, qsa_ulist).buf(11, qsa_ucnt).buf(12, io.block_table).buf(13, pos).buf(14, io.tseq).buf(15, qsa_gpos)
                 .buf(16, qsa_gflag).buf(17, qsa_gmask).args(18, ug);
             e.threads(S3(ly.dh / 4, tk, ly.hkv * n), S3(64, 4, 1));
             e.k(iq ? "fn_q_pack_i8_g12" : "fn_q_pack_g12").buf(0, qbuf).buf(1, qsa_gq).buf(2, us).buf(3, ul).args(4, q2)
@@ -3108,7 +3096,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling {
                                                                         ns2, qsa_P, ly.dh, n};
             e.k(kv8 ? "qsa_gather_kv8" : "qsa_gather").buf(0, kc[ly.idx]).buf(1, vc[ly.idx]).buf(2, ks[ly.idx])
                 .buf(3, vs[ly.idx]).buf(4, qsa_gk).buf(5, qsa_gv).buf(6, qsa_gks).buf(7, qsa_gvs).buf(8, rws)
-                .buf(9, qsa_sel).buf(10, block_table).buf(11, pos).buf(12, tseq).buf(13, qsa_gpos).buf(14, qsa_gflag)
+                .buf(9, qsa_sel).buf(10, io.block_table).buf(11, pos).buf(12, io.tseq).buf(13, qsa_gpos).buf(14, qsa_gflag)
                 .buf(15, qsa_gstart).buf(16, qsa_glen).args(17, ga2);
             e.threads(S3(ly.dh / 4, qsa_P * KV_BLOCK, ly.hkv * n), S3(64, 4, 1));
             e.k(iq ? "fn_q_pack_i8_g12" : "fn_q_pack_g12").buf(0, qbuf).buf(1, qsa_gq).buf(2, qsa_gstart)
@@ -3122,25 +3110,25 @@ struct Qwen35 : Model, StepHooks, core::RowTiling {
         } else if (qsa_nsp && ly.has_qsa && qsa_on) {  // QSA rows (mode 7): their selected groups and tail
           struct { int K, ratio; } aq{cfg.qsa_topk, cfg.qsa_ratio};
           e.k(kv8 ? "attn_qsa_g12_d256_kv8" : "attn_qsa_g12_d256").buf(0, qbuf).buf(1, kc[ly.idx]).buf(2, vc[ly.idx])
-              .buf(3, block_table).buf(4, pos).buf(5, tseq).buf(6, attn_part).args(7, qa).buf(8, qsa_rows)
+              .buf(3, io.block_table).buf(4, pos).buf(5, io.tseq).buf(6, attn_part).args(7, qa).buf(8, qsa_rows)
               .buf(9, ks[ly.idx]).buf(10, vs[ly.idx]).buf(11, qsa_sel).args(12, aq);
           e.groups(S3(ly.hkv, qsa_nsp, splits), S3(128));
         }
         if (n_tree && !(tree_skip & 1)) {
-          e.k(kv4 ? "attn_tree_kv4" : kv8 ? "attn_tree_kv8" : "attn_tree").buf(0, qbuf).buf(1, kc[ly.idx]).buf(2, vc[ly.idx]).buf(3, block_table)
-              .buf(4, this->pos).buf(5, tseq).buf(6, tpart).args(7, qa).buf(8, trow).buf(9, tanc).buf(10, ks[ly.idx])
+          e.k(kv4 ? "attn_tree_kv4" : kv8 ? "attn_tree_kv8" : "attn_tree").buf(0, qbuf).buf(1, kc[ly.idx]).buf(2, vc[ly.idx]).buf(3, io.block_table)
+              .buf(4, io.pos).buf(5, io.tseq).buf(6, io.tpart).args(7, qa).buf(8, io.trow).buf(9, io.tanc).buf(10, ks[ly.idx])
               .buf(11, vs[ly.idx]).buf(12, tpi);
           e.groups(S3(cfg.hq, (T + 3) / 4), S3(128));
           e.k(rvk("attn_combine_tree")).buf(0, attn_part).buf(1, proj).buf(2, act).args(3, qa).buf(4, rflag).buf(5, shrow)
-              .buf(6, tpart).buf(7, trow).buf(8, tpi);
+              .buf(6, io.tpart).buf(7, io.trow).buf(8, tpi);
         } else {
           e.k(rvk("attn_combine")).buf(0, attn_part).buf(1, proj).buf(2, act).args(3, qa).buf(4, rflag).buf(5, shrow);
         }
         e.groups(S3(cfg.hq, T), S3(ly.dh));
         for (auto& f : flash) encode_flash(e, ly, f);
       } else {
-        e.k("attn_decode").buf(0, qbuf).buf(1, kc[ly.idx]).buf(2, vc[ly.idx]).buf(3, block_table).buf(4, pos)
-            .buf(5, proj).buf(6, act).args(7, aa).buf(8, tseq);
+        e.k("attn_decode").buf(0, qbuf).buf(1, kc[ly.idx]).buf(2, vc[ly.idx]).buf(3, io.block_table).buf(4, io.pos)
+            .buf(5, proj).buf(6, act).args(7, aa).buf(8, io.tseq);
         e.groups(S3(cfg.hq, T), S3(256));
       }
     }
@@ -3210,10 +3198,10 @@ struct Qwen35 : Model, StepHooks, core::RowTiling {
     Enc e(g, cb);
     const int H = cfg.hidden;
     EmbedArgs ea{H};
-    e.k(embed.bits == 16 ? "embed16" : embed.bits == 8 ? "embed8" : "embed4").buf(0, tok).buf(1, embed.wq).buf(2, embed.s).buf(3, embed.b).buf(4, x).args(5, ea);
+    e.k(embed.bits == 16 ? "embed16" : embed.bits == 8 ? "embed8" : "embed4").buf(0, io.tok).buf(1, embed.wq).buf(2, embed.s).buf(3, embed.b).buf(4, x).args(5, ea);
     e.threads(S3(H, T), S3(256));
-    if (any_ext) {
-      e.k("embed_ext").buf(0, ext).buf(1, xin).buf(4, x).args(5, ea);
+    if (io.any_ext) {
+      e.k("embed_ext").buf(0, io.ext).buf(1, io.xin).buf(4, x).args(5, ea);
       e.threads(S3(H, T), S3(256));
     }
     if (cfg.glimmer) rmsnorm(e, x, ones, x, T, H, H, H);  // scaleless norm on the embeddings
@@ -3243,64 +3231,64 @@ struct Qwen35 : Model, StepHooks, core::RowTiling {
     if (cfg.qwen4) {  // the final mixer folds the streams (its norm is the final norm), then the output rows
       hyper_pre(e, mixer, T, false, blk_out);
       struct { int H; } gr{H};
-      e.k("hc_gather_rows").buf(0, blk_out).buf(1, out_row).buf(2, xn).args(3, gr);
-      e.threads(S3(H, n_out), S3(256));
+      e.k("hc_gather_rows").buf(0, blk_out).buf(1, io.out_row).buf(2, xn).args(3, gr);
+      e.threads(S3(H, io.n_out), S3(256));
     } else {
       NormArgs na{H, H, H, cfg.eps};
-      e.k("rmsnorm_gather").buf(0, x).buf(1, final_norm).buf(2, xn).args(3, na).buf(4, out_row);
-      e.groups(S3(n_out), S3(1024));
+      e.k("rmsnorm_gather").buf(0, x).buf(1, final_norm).buf(2, xn).args(3, na).buf(4, io.out_row);
+      e.groups(S3(io.n_out), S3(1024));
     }
-    gemm(e, xn, lm_head, logits, n_out, 0);
+    gemm(e, xn, lm_head, io.logits, io.n_out, 0);
     if (cfg.softcap > 0) {  // Glimmer: logits * output_multiplier, then cap * tanh(. / cap)
       struct { int n; float mult, cap; } sa{cfg.vocab, cfg.out_mult, cfg.softcap};
-      e.k("logit_softcap").buf(0, logits).args(1, sa);
-      e.threads(S3(cfg.vocab, n_out), S3(256));
+      e.k("logit_softcap").buf(0, io.logits).args(1, sa);
+      e.threads(S3(cfg.vocab, io.n_out), S3(256));
     }
     if (verify) {
       // Argmax every output row, accept greedily, then replay each GDN layer over the committed rows.
-      e.k("row_argmax").buf(0, logits).buf(1, pred).args(2, cfg.vocab);
-      e.groups(S3(n_out), S3(1024));
-      if (any_sample) {  // speculative sampling: each verify row's top-K, then accept/resample per sequence
+      e.k("row_argmax").buf(0, io.logits).buf(1, io.pred).args(2, cfg.vocab);
+      e.groups(S3(io.n_out), S3(1024));
+      if (io.any_sample) {  // speculative sampling: each verify row's top-K, then accept/resample per sequence
         struct { int V, SH, PS, P0, LO; } ta{cfg.vocab, kVTopShards, kVTopShards, 0, 0};
-        const bool k64 = vtop_k == 64 && samp_wide;  // 16 candidates suffice when every top_k is 1..16
-        e.k(k64 ? "row_top64_shard_v" : "row_top16_shard_v").buf(0, logits).buf(1, vcpart).buf(2, vvpart).args(3, ta);
-        e.groups(S3(kVTopShards, n_out), S3(256));
-        e.k(k64 ? "top64_merge_v" : "top16_merge_v").buf(0, vcpart).buf(1, vvpart).buf(2, vcand).buf(3, vun).args(4, ta);
-        e.groups(S3(n_out), S3(256));
-        if (any_sample_full) {  // a sequence samples with top_k off: the full softmax normaliser per row
-          e.k("verify_zpart").buf(0, logits).buf(1, vzpart).args(2, ta).buf(3, samp).buf(4, out_base).args(5, S)
-              .buf(6, spec);
-          e.groups(S3(kVTopShards, n_out), S3(256));
+        const bool k64 = io.vtop_k == 64 && io.samp_wide;  // 16 candidates suffice when every top_k is 1..16
+        e.k(k64 ? "row_top64_shard_v" : "row_top16_shard_v").buf(0, io.logits).buf(1, io.vcpart).buf(2, io.vvpart).args(3, ta);
+        e.groups(S3(kVTopShards, io.n_out), S3(256));
+        e.k(k64 ? "top64_merge_v" : "top16_merge_v").buf(0, io.vcpart).buf(1, io.vvpart).buf(2, io.vcand).buf(3, io.vun).args(4, ta);
+        e.groups(S3(io.n_out), S3(256));
+        if (io.any_sample_full) {  // a sequence samples with top_k off: the full softmax normaliser per row
+          e.k("verify_zpart").buf(0, io.logits).buf(1, io.vzpart).args(2, ta).buf(3, io.samp).buf(4, io.out_base).args(5, S)
+              .buf(6, io.spec);
+          e.groups(S3(kVTopShards, io.n_out), S3(256));
         }
-        struct { int K, SH; } kz{k64 ? 64 : 16, any_sample_full ? kVTopShards : 0};
-        e.k("spec_accept_s").buf(0, tok).buf(1, pred).buf(2, seq_start).buf(3, seq_len).buf(4, out_base).buf(5, spec)
-            .buf(6, commit).buf(7, emit).args(8, S).buf(9, samp).buf(10, vcand).buf(11, vun).args(12, kz)
-            .buf(13, vzpart).buf(14, vhost);
+        struct { int K, SH; } kz{k64 ? 64 : 16, io.any_sample_full ? kVTopShards : 0};
+        e.k("spec_accept_s").buf(0, io.tok).buf(1, io.pred).buf(2, io.seq_start).buf(3, io.seq_len).buf(4, io.out_base).buf(5, io.spec)
+            .buf(6, io.commit).buf(7, io.emit).args(8, S).buf(9, io.samp).buf(10, io.vcand).buf(11, io.vun).args(12, kz)
+            .buf(13, io.vzpart).buf(14, io.vhost);
       } else {
-        e.k("spec_accept").buf(0, tok).buf(1, pred).buf(2, seq_start).buf(3, seq_len).buf(4, out_base).buf(5, spec)
-            .buf(6, commit).buf(7, emit).args(8, S);
+        e.k("spec_accept").buf(0, io.tok).buf(1, io.pred).buf(2, io.seq_start).buf(3, io.seq_len).buf(4, io.out_base).buf(5, io.spec)
+            .buf(6, io.commit).buf(7, io.emit).args(8, S);
       }
       e.threads(S3(S), S3(64));
       if (n_tree) {
-        e.k("tree_accept").buf(0, tok).buf(1, pred).buf(2, seq_start).buf(3, seq_len).buf(4, out_base).buf(5, commit)
-            .buf(6, emit).buf(7, tpath).buf(8, tseqs).buf(9, tpar).args(10, n_tree);
+        e.k("tree_accept").buf(0, io.tok).buf(1, io.pred).buf(2, io.seq_start).buf(3, io.seq_len).buf(4, io.out_base).buf(5, io.commit)
+            .buf(6, io.emit).buf(7, io.tpath).buf(8, io.tseqs).buf(9, io.tpar).args(10, n_tree);
         e.threads(S3(n_tree), S3(32));
       }
-      const BufRef& spec = n_tree ? spec_g : this->spec;  // tree sequences replay along their path (below)
+      const BufRef& spec = n_tree ? io.spec_g : io.spec;  // tree sequences replay along their path (below)
       ReplayArgs ra{cfg.conv_dim(), cfg.lhk, cfg.lhv, cfg.ldk, cfg.ldv};
       if (ple_tape.buf) {
         struct { int C, K, D, verify; } pc{cfg.hc * H, 4, 3, 1};
-        e.k("ple_conv_replay").buf(0, ple_tape).buf(1, ple_state).buf(2, slot).buf(3, seq_start).buf(4, commit)
+        e.k("ple_conv_replay").buf(0, ple_tape).buf(1, ple_state).buf(2, io.slot).buf(3, io.seq_start).buf(4, io.commit)
             .buf(5, spec).args(6, pc);
         e.threads(S3(pc.C, S), S3(256));
       }
       for (auto& ly : L) {
         if (!ly.linear || tree_only || !on("replay")) continue;  // SKIP=replay: timing only (the state never advances)
-        e.k("gdn_conv_replay").buf(0, tape_x[ly.idx]).buf(1, conv_state[ly.idx]).buf(2, slot).buf(3, seq_start)
-            .buf(4, commit).buf(5, spec).args(6, ra);
+        e.k("gdn_conv_replay").buf(0, tape_x[ly.idx]).buf(1, conv_state[ly.idx]).buf(2, io.slot).buf(3, io.seq_start)
+            .buf(4, io.commit).buf(5, spec).args(6, ra);
         e.threads(S3(cfg.conv_dim(), S), S3(256));
         e.k(sk("gdn_replay")).buf(0, tape_c[ly.idx]).buf(1, tape_g[ly.idx]).buf(2, tape_b[ly.idx]).buf(3, ssm_state[ly.idx])
-            .buf(4, slot).buf(5, seq_start).buf(6, commit).buf(7, spec).args(8, ra);
+            .buf(4, io.slot).buf(5, io.seq_start).buf(6, io.commit).buf(7, spec).args(8, ra);
         e.threads(S3(32, cfg.ldv, S * cfg.lhv), S3(32, 4, 1));
       }
       if (n_tree) encode_tree_commit(e);
@@ -3318,21 +3306,21 @@ struct Qwen35 : Model, StepHooks, core::RowTiling {
     tree_only = n_tree && n_tree == h.S();
     if (!n_tree) return;
     if (!tpi.buf) tpi = g.alloc((size_t)max_tokens * 4);
-    memcpy(apos.ptr<int>(), pos.ptr<int>(), (size_t)T * 4);
-    std::fill(trow.ptr<int>(), trow.ptr<int>() + T, -1);
+    memcpy(io.apos.ptr<int>(), io.pos.ptr<int>(), (size_t)T * 4);
+    std::fill(io.trow.ptr<int>(), io.trow.ptr<int>() + T, -1);
     int k = 0;
     for (int b = 0; b < h.S(); b++) {
-      seq_len_g.ptr<int>()[b] = h.seq_tree[b] ? 0 : h.n(b);
-      spec_g.ptr<int>()[b] = h.seq_tree[b] ? 0 : h.seq_spec[b];
+      io.seq_len_g.ptr<int>()[b] = h.seq_tree[b] ? 0 : h.n(b);
+      io.spec_g.ptr<int>()[b] = h.seq_tree[b] ? 0 : h.seq_spec[b];
       if (!h.seq_tree[b]) continue;
-      tseqs.ptr<int>()[k++] = b;
-      const int t0 = seq_start.ptr<int>()[b], ob = out_base.ptr<int>()[b];
+      io.tseqs.ptr<int>()[k++] = b;
+      const int t0 = io.seq_start.ptr<int>()[b], ob = io.out_base.ptr<int>()[b];
       for (int i = 0; i < h.n(b); i++) {
-        apos.ptr<int>()[t0 + i] = h.seq_ctx0[b] - 1;
-        trow.ptr<int>()[t0 + i] = i;
-        tpar.ptr<int>()[t0 + i] = i - 1;
-        tdep.ptr<int>()[t0 + i] = i;
-        tanc.ptr<uint32_t>()[t0 + i] = (2u << i) - 1;
+        io.apos.ptr<int>()[t0 + i] = h.seq_ctx0[b] - 1;
+        io.trow.ptr<int>()[t0 + i] = i;
+        io.tpar.ptr<int>()[t0 + i] = i - 1;
+        io.tdep.ptr<int>()[t0 + i] = i;
+        io.tanc.ptr<uint32_t>()[t0 + i] = (2u << i) - 1;
         tpi.ptr<int>()[t0 + i] = ob + i;
       }
     }
@@ -3340,24 +3328,24 @@ struct Qwen35 : Model, StepHooks, core::RowTiling {
   // Install a tree for batch sequence b (its rows must be a tree sequence of t.n rows): tokens after the root, rope
   // positions pos0 + depth, parents, depths, ancestor masks. Host writes: call before the verify command buffer runs.
   void set_tree(int b, int pos0, const Tree& t) override {
-    const int t0 = seq_start.ptr<int>()[b], rows = seq_len.ptr<int>()[b];
+    const int t0 = io.seq_start.ptr<int>()[b], rows = io.seq_len.ptr<int>()[b];
     for (int i = t.n; i < rows; i++) {  // padding (a tree smaller than its rows): a duplicate of the root's first child,
-      tok.ptr<int>()[t0 + i] = t.n > 1 ? t.tok[1] : t.tok[0];  // which tree_accept never picks over the original
-      for (int c = 0; c < 3; c++) rpos.ptr<int>()[(t0 + i) * 3 + c] = pos0 + 1;
-      tpar.ptr<int>()[t0 + i] = 0;
-      tdep.ptr<int>()[t0 + i] = 1 | 0x200;
-      tanc.ptr<uint32_t>()[t0 + i] = 1u | (1u << i);
+      io.tok.ptr<int>()[t0 + i] = t.n > 1 ? t.tok[1] : t.tok[0];  // which tree_accept never picks over the original
+      for (int c = 0; c < 3; c++) io.rpos.ptr<int>()[(t0 + i) * 3 + c] = pos0 + 1;
+      io.tpar.ptr<int>()[t0 + i] = 0;
+      io.tdep.ptr<int>()[t0 + i] = 1 | 0x200;
+      io.tanc.ptr<uint32_t>()[t0 + i] = 1u | (1u << i);
     }
     for (int i = 0; i < t.n; i++) {
-      if (i) tok.ptr<int>()[t0 + i] = t.tok[i];
-      for (int c = 0; c < 3; c++) rpos.ptr<int>()[(t0 + i) * 3 + c] = pos0 + t.depth[i];
-      tpar.ptr<int>()[t0 + i] = t.par[i];
+      if (i) io.tok.ptr<int>()[t0 + i] = t.tok[i];
+      for (int c = 0; c < 3; c++) io.rpos.ptr<int>()[(t0 + i) * 3 + c] = pos0 + t.depth[i];
+      io.tpar.ptr<int>()[t0 + i] = t.par[i];
       // depth | 0x100 when the node has 2+ children | 0x200 when its parent is not the previous row (the GDN kernels
       // rebuild the parent's conv window and state there)
       int kids = 0;
       for (int j = i + 1; j < t.n; j++) kids += t.par[j] == i;
-      tdep.ptr<int>()[t0 + i] = t.depth[i] | (kids >= 2 ? 0x100 : 0) | (i > 0 && t.par[i] != i - 1 ? 0x200 : 0);
-      tanc.ptr<uint32_t>()[t0 + i] = t.anc[i];
+      io.tdep.ptr<int>()[t0 + i] = t.depth[i] | (kids >= 2 ? 0x100 : 0) | (i > 0 && t.par[i] != i - 1 ? 0x200 : 0);
+      io.tanc.ptr<uint32_t>()[t0 + i] = t.anc[i];
     }
   }
   // After tree_accept: replay the GDN layers along each accepted path, and move the path's KV into place.
@@ -3368,18 +3356,18 @@ struct Qwen35 : Model, StepHooks, core::RowTiling {
       if (ly.linear && (tree_skip & 8)) continue;
       if (!ly.linear && (tree_skip & 16)) continue;
       if (ly.linear) {
-        e.k("gdn_conv_replay_tree").buf(0, tape_x[ly.idx]).buf(1, conv_state[ly.idx]).buf(2, slot).buf(3, seq_start)
-            .buf(4, commit).buf(5, tseqs).args(6, ra).buf(7, tpath);
+        e.k("gdn_conv_replay_tree").buf(0, tape_x[ly.idx]).buf(1, conv_state[ly.idx]).buf(2, io.slot).buf(3, io.seq_start)
+            .buf(4, io.commit).buf(5, io.tseqs).args(6, ra).buf(7, io.tpath);
         e.threads(S3(cfg.conv_dim(), n_tree), S3(256));
         e.k(sk("gdn_replay_tree")).buf(0, tape_c[ly.idx]).buf(1, tape_g[ly.idx]).buf(2, tape_b[ly.idx])
-            .buf(3, ssm_state[ly.idx]).buf(4, slot).buf(5, seq_start).buf(6, commit).buf(7, tseqs).args(8, ra)
-            .buf(9, tpath);
+            .buf(3, ssm_state[ly.idx]).buf(4, io.slot).buf(5, io.seq_start).buf(6, io.commit).buf(7, io.tseqs).args(8, ra)
+            .buf(9, io.tpath);
         e.threads(S3(32, cfg.ldv, n_tree * cfg.lhv), S3(32, 4, 1));
       } else {
         ca.Dh = ly.dh;
         e.k(kv4 ? "kv_compact_kv4" : kv8 ? "kv_compact_kv8" : "kv_compact").buf(0, kc[ly.idx]).buf(1, vc[ly.idx]).buf(2, ks[ly.idx])
-            .buf(3, vs[ly.idx]).buf(4, block_table).buf(5, pos).buf(6, seq_start).buf(7, commit).buf(8, tpath)
-            .buf(9, tseqs).args(10, ca);
+            .buf(3, vs[ly.idx]).buf(4, io.block_table).buf(5, io.pos).buf(6, io.seq_start).buf(7, io.commit).buf(8, io.tpath)
+            .buf(9, io.tseqs).args(10, ca);
         e.threads(S3(ly.dh, ly.hkv, n_tree), S3(std::min(ly.dh, 256)));
       }
     }
@@ -3406,7 +3394,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling {
   void set_verify(bool on) override { verify = on; }
   core::SpecCaps spec_caps() const override {
     core::SpecCaps c;
-    c.trees = tpath.buf != nil, c.max_out = max_out, c.tape_rows = tape_rows, c.spec_rows = spec_rows, c.vtop_k = vtop_k;
+    c.trees = io.tpath.buf != nil, c.max_out = io.max_out, c.tape_rows = tape_rows, c.spec_rows = spec_rows, c.vtop_k = io.vtop_k;
     return c;
   }
   core::StepResult result(int T, int S) const override { return io.result(T, S, cfg.vocab); }

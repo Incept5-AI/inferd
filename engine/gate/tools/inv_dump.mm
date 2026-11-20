@@ -79,8 +79,8 @@ int main(int argc, char** argv) {
       for (int t = P; t < P + N; t += R) {
         const int k = std::min(R, P + N - t);
         step(slot, blocks, toks[seq], t, k, true);
-        if (m.n_out != k) { fprintf(stderr, "n_out %d != %d\n", m.n_out, k); exit(1); }
-        fwrite(m.logits.ptr<uint16_t>(), 2, (size_t)k * V, fo);
+        if (m.io.n_out != k) { fprintf(stderr, "n_out %d != %d\n", m.io.n_out, k); exit(1); }
+        fwrite(m.io.logits.ptr<uint16_t>(), 2, (size_t)k * V, fo);
       }
       fclose(fo);
       printf("%-9s done (%.1f s)\n", name.c_str(), now() - t0);

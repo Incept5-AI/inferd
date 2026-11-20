@@ -95,21 +95,21 @@ int main(int argc, char** argv) {
           w.push_back(sw);
         }
         run(g, m, m.set_batch(core::StepHost::of(w)), n);
-        if (m.n_out != n * k) { fprintf(stderr, "n_out %d != %d\n", m.n_out, n * k); return 1; }
+        if (m.io.n_out != n * k) { fprintf(stderr, "n_out %d != %d\n", m.io.n_out, n * k); return 1; }
         if (relm) {  // the scored rows' lm_head again, <= 2 rows per GEMM (qmv4), from the final-normed xn
           id<MTLCommandBuffer> cb = [g.queue commandBuffer];
           Enc e(g, cb);
-          for (int r = 0; r < m.n_out; r += 2) {
-            const int rr = std::min(2, m.n_out - r);
+          for (int r = 0; r < m.io.n_out; r += 2) {
+            const int rr = std::min(2, m.io.n_out - r);
             m.gemm(e, BufRef(m.xn.buf, m.xn.off + (size_t)r * Hd * 2), m.lm_head,
-                   BufRef(m.logits.buf, m.logits.off + (size_t)r * V * 2), rr, 0);
+                   BufRef(m.io.logits.buf, m.io.logits.off + (size_t)r * V * 2), rr, 0);
           }
           e.end();
           [cb commit];
           [cb waitUntilCompleted];
           if (cb.error) { fprintf(stderr, "relm: %s\n", cb.error.localizedDescription.UTF8String); return 1; }
         }
-        const uint16_t* lg = m.logits.ptr<uint16_t>();
+        const uint16_t* lg = m.io.logits.ptr<uint16_t>();
         for (int i = 0; i < n; i++)  // set_batch: sequence i's rows start at out_base = i * k
           fwrite(lg + (size_t)i * k * V, 2, (size_t)k * V, fo[i]);
       }

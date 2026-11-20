@@ -142,7 +142,7 @@ struct Mtp {
     if (folded) {  // d1 into the verify row and pass 1's token; pass 1's hidden = the folded row's MTP state
       m.load_batch(passes[0]);
       struct { int HH, S, has_next; } fa{HH, S, npass > 1};
-      e.k("mtp_fold_in").buf(0, d1s).buf(1, xs).buf(2, m.slot).buf(3, vrow).buf(4, main.tok)
+      e.k("mtp_fold_in").buf(0, d1s).buf(1, xs).buf(2, m.io.slot).buf(3, vrow).buf(4, main.tok)
           .buf(5, npass > 1 ? passes[1].tok : dpred).buf(6, hs).args(7, fa);
       e.threads(S3(HH, S), S3(256));
       j0 = 1;
@@ -151,18 +151,18 @@ struct Mtp {
       m.load_batch(passes[j]);
       if (j == 0) {  // pass 0's hidden: the target's, saved per slot by the last step
         struct { int H; } gr{HH};
-        e.k("hc_gather_rows").buf(0, th).buf(1, m.slot).buf(2, hin).args(3, gr);
+        e.k("hc_gather_rows").buf(0, th).buf(1, m.io.slot).buf(2, hin).args(3, gr);
         e.threads(S3(HH, S), S3(256));
       }
-      fuse(e, m.tok, j == 0 ? hin : hs, S);
+      fuse(e, m.io.tok, j == 0 ? hin : hs, S);
       layer(e, cb, S, S);
       std::swap(m.hx, hs);
       m.hyper_pre(e, m.mtp_mixer, S, false, m.blk_out);
       std::swap(m.hx, hs);
       m.a8_ready = false;
-      m.gemm(e, m.blk_out, lm, m.logits, S, 0);
+      m.gemm(e, m.blk_out, lm, m.io.logits, S, 0);
       m.flush_split(e);
-      e.k("row_argmax").buf(0, m.logits).buf(1, dpred).args(2, m.cfg.vocab);
+      e.k("row_argmax").buf(0, m.io.logits).buf(1, dpred).args(2, m.cfg.vocab);
       e.groups(S3(S), S3(1024));
       struct { int j, has_next, S; } pa{j, j + 1 < npass, S};
       e.k("mtp_put").buf(0, dpred).buf(1, j + 1 < npass ? passes[j + 1].tok : dpred).buf(2, main.tok).buf(3, vrow)
@@ -180,7 +180,7 @@ struct Mtp {
     for (int b = 0; b < S; b++) { hist.ptr<int>()[2 * b] = h2[b][0]; hist.ptr<int>()[2 * b + 1] = h2[b][1]; }
     if (!any_spec) return;
     struct { int heads_per, ngram, heads, eos, all; } na{m.ngram.heads_per, m.ngram.ngram, m.ngram.heads, m.ngram.eos, 0};
-    e.k("ple_ids_gpu").buf(0, m.tok).buf(1, m.seq_start).buf(2, m.seq_len).buf(3, m.spec).buf(4, m.pos).buf(5, hist)
+    e.k("ple_ids_gpu").buf(0, m.io.tok).buf(1, m.io.seq_start).buf(2, m.io.seq_len).buf(3, m.io.spec).buf(4, m.io.pos).buf(5, hist)
         .buf(6, ngtab).buf(7, m.ple_ids_buf).args(8, na);
     e.threads(S3(m.ngram.heads, maxn, S), S3(m.ngram.heads, 1, 1));
   }
@@ -188,7 +188,7 @@ struct Mtp {
   void ids_all(Enc& e, int S, int maxn) {
     if (!ids_chk.buf) return;
     struct { int heads_per, ngram, heads, eos, all; } na{m.ngram.heads_per, m.ngram.ngram, m.ngram.heads, m.ngram.eos, 1};
-    e.k("ple_ids_gpu").buf(0, m.tok).buf(1, m.seq_start).buf(2, m.seq_len).buf(3, m.spec).buf(4, m.pos).buf(5, hist)
+    e.k("ple_ids_gpu").buf(0, m.io.tok).buf(1, m.io.seq_start).buf(2, m.io.seq_len).buf(3, m.io.spec).buf(4, m.io.pos).buf(5, hist)
         .buf(6, ngtab).buf(7, ids_chk).args(8, na);
     e.threads(S3(m.ngram.heads, maxn, S), S3(m.ngram.heads, 1, 1));
   }
@@ -202,7 +202,7 @@ struct Mtp {
     for (const IdsRows& q : seqs) {
       const int r0 = q.r0, p0 = q.p0, n = q.n;
       std::vector<int> t{q.t2, q.t1};
-      for (int k = 0; k < n; k++) t.push_back(m.tok.ptr<int>()[r0 + k]);  // the drafts, for verify rows
+      for (int k = 0; k < n; k++) t.push_back(m.io.tok.ptr<int>()[r0 + k]);  // the drafts, for verify rows
       std::vector<int> ref((size_t)n * nh);
       m.ngram.ids(t.data() + 2, p0, n, ref.data());
       for (int k = 0; k < n * nh; k++) {
@@ -220,20 +220,20 @@ struct Mtp {
   void encode_context(Enc& e, id<MTLCommandBuffer> __strong& cb, int T, int S, bool any_spec,
                       const std::vector<int>& last_prompt) {
     struct { int HH; } sa{HH};
-    e.k("mtp_save_h").buf(0, m.hx).buf(1, m.commit).buf(2, m.seq_start).buf(3, m.slot).buf(4, th).args(5, sa);
+    e.k("mtp_save_h").buf(0, m.hx).buf(1, m.io.commit).buf(2, m.io.seq_start).buf(3, m.io.slot).buf(4, th).args(5, sa);
     e.threads(S3(HH, S), S3(256));
     bool any_last = false;
     for (int b = 0; b < S; b++) { lastp.ptr<int>()[b] = last_prompt[b]; any_last |= last_prompt[b] != 0; }
     if (any_spec || (fold && any_last)) {
-      e.k("mtp_next_spec").buf(0, m.tok).buf(1, m.commit).buf(2, m.emit).buf(3, m.seq_start).buf(4, m.seq_len)
-          .buf(5, m.spec).buf(6, next).buf(7, m.pred).buf(8, m.out_base).buf(9, lastp);
+      e.k("mtp_next_spec").buf(0, m.io.tok).buf(1, m.io.commit).buf(2, m.io.emit).buf(3, m.io.seq_start).buf(4, m.io.seq_len)
+          .buf(5, m.io.spec).buf(6, next).buf(7, m.io.pred).buf(8, m.io.out_base).buf(9, lastp);
       e.threads(S3(S), S3(64));
     }
     fuse(e, next, m.hx, T);
     layer(e, cb, T, S);
     if (!fold || !(any_spec || any_last)) return;
     // Each sequence's last committed row: its MTP state per slot and (mixer, lm_head, argmax) its d1.
-    e.k("mtp_fold_out").buf(0, hs).buf(1, m.commit).buf(2, m.seq_start).buf(3, m.slot).buf(4, xs).buf(5, hin).args(6, sa);
+    e.k("mtp_fold_out").buf(0, hs).buf(1, m.io.commit).buf(2, m.io.seq_start).buf(3, m.io.slot).buf(4, xs).buf(5, hin).args(6, sa);
     e.threads(S3(HH, S), S3(256));
     std::swap(m.hx, hin);
     m.hyper_pre(e, m.mtp_mixer, S, false, m.blk_out);
@@ -243,7 +243,7 @@ struct Mtp {
     m.flush_split(e);
     e.k("row_argmax").buf(0, flog).buf(1, dpred).args(2, m.cfg.vocab);
     e.groups(S3(S), S3(1024));
-    e.k("mtp_scatter_slot").buf(0, dpred).buf(1, m.slot).buf(2, d1s).args(3, S);
+    e.k("mtp_scatter_slot").buf(0, dpred).buf(1, m.io.slot).buf(2, d1s).args(3, S);
     e.threads(S3(S), S3(64));
   }
 };

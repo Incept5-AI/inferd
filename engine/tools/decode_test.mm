@@ -92,7 +92,7 @@ int main(int argc, char** argv) {
       }
       std::vector<float> lf((size_t)B * m.cfg.vocab);
       for (size_t i = 0; i < lf.size(); i++) {
-        uint32_t u = (uint32_t)m.logits.ptr<uint16_t>()[i] << 16;
+        uint32_t u = (uint32_t)m.io.logits.ptr<uint16_t>()[i] << 16;
         memcpy(&lf[i], &u, 4);
       }
       std::ofstream o(argv[4], std::ios::binary);

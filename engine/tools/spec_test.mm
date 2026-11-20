@@ -164,7 +164,7 @@ int main(int argc, char** argv) {
         id<MTLCommandBuffer> cb = [g.queue commandBuffer];
         m.encode_step(cb, TT, 1);
         commit_cb(cb);
-        staged[b] = m.pred.ptr<int>()[0];
+        staged[b] = m.io.pred.ptr<int>()[0];
         toks[b].push_back(staged[b]);
         computed[b] = T;
         for (int j = 0; j < T; j++) ctx.push_back({j, j, b});
@@ -277,21 +277,21 @@ int main(int argc, char** argv) {
             sc.cand.assign(d.cand.ptr<int>() + b * bl * K, d.cand.ptr<int>() + (b + 1) * bl * K);
             sc.unary.assign(d.unary.ptr<float>() + b * bl * K, d.unary.ptr<float>() + (b + 1) * bl * K);
             sc.hp.assign(d.hp.ptr<uint16_t>() + (size_t)b * bl * R, d.hp.ptr<uint16_t>() + (size_t)(b + 1) * bl * R);
-            sc.commit = m.commit.ptr<int>()[b];
+            sc.commit = m.io.commit.ptr<int>()[b];
             sim.push_back(std::move(sc));
           }
         }
         for (int b = 0; b < B; b++) {
-          int c = m.commit.ptr<int>()[b];
+          int c = m.io.commit.ptr<int>()[b];
           if (spec_on) {
             chist[std::min(c, kMaxBlock)]++;
             ctrace[b].push_back(c);
-            for (int i = 0; i < c; i++) toks[b].push_back(m.emit.ptr<int>()[b * kMaxBlock + i]);
+            for (int i = 0; i < c; i++) toks[b].push_back(m.io.emit.ptr<int>()[b * kMaxBlock + i]);
           } else {
-            toks[b].push_back(m.pred.ptr<int>()[b]);
+            toks[b].push_back(m.io.pred.ptr<int>()[b]);
           }
           for (int i = 0; i < c; i++)
-            ctx.push_back({vrow[b] + (tree_on ? m.tpath.ptr<int>()[b * kMaxBlock + i] : i), computed[b] + i, b});
+            ctx.push_back({vrow[b] + (tree_on ? m.io.tpath.ptr<int>()[b * kMaxBlock + i] : i), computed[b] + i, b});
           computed[b] += c;
           staged[b] = toks[b].back();
         }
