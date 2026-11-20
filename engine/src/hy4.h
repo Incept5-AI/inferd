@@ -17,6 +17,7 @@
 #include <memory>
 #include "ops/engram.h"
 #include "ops/ops.h"
+#include "core/config.h"
 
 struct Hy4 {
   Gpu& g;
@@ -61,7 +62,7 @@ struct Hy4 {
   dispatch_group_t pf_group = nullptr;
   // Asynchronous page-in of every Engram layer's rows for this step (HY_ENGRAM_PREFETCH=0 off).
   void prefetch_engram(const std::vector<ops::SeqWork>& w) {
-    static const bool on = !getenv("HY_ENGRAM_PREFETCH") || atoi(getenv("HY_ENGRAM_PREFETCH"));
+    static const bool on = knob::on(KN::HY_ENGRAM_PREFETCH);
     if (!on) return;
     if (!pf_group) pf_group = dispatch_group_create();
     dispatch_group_wait(pf_group, DISPATCH_TIME_FOREVER);
@@ -294,7 +295,7 @@ struct Hy4 {
   // One layer over the current step (st filled): X [R][4][D] f32, the layer's caches.
   void layer(int li, const Layer& y, const BufRef& X, const LayerCache& lc, const std::vector<ops::SeqWork>& work) {
     const int R = st.R;
-    static const bool host_moe = getenv("HY_HOST_MOE") && atoi(getenv("HY_HOST_MOE"));
+    static const bool host_moe = knob::on(KN::HY_HOST_MOE);
     const bool gpu_moe = !host_moe;  // <= 8 rows: GPU-planned; larger: GPU-sorted + gathered qmm
     const int Hl = y.sparse ? H : Hswa;
     const BufRef& inv = y.sparse ? inv_sparse : inv_swa;
@@ -432,9 +433,9 @@ struct Hy4 {
     LayerCache cs = alloc_cache(nb, true);  // reused by every layer (one layer resident)
     static ops::Arena arena;
     if (!arena.b) { arena.cap = (size_t)3 << 30; arena.b = g.alloc(arena.cap); }
-    const int nl = getenv("HY4_LAYERS") ? atoi(getenv("HY4_LAYERS")) : L;
-    const char* dump = getenv("HY4_DUMP");
-    const bool dump_last = getenv("HY4_DUMP_LAST") && atoi(getenv("HY4_DUMP_LAST"));
+    const int nl = knob::i(KN::HY4_LAYERS, L);
+    const char* dump = knob::raw(KN::HY4_DUMP);
+    const bool dump_last = knob::on(KN::HY4_DUMP_LAST);
     for (int li = 0; li < nl; li++) {
       const double t0 = ops::OpCtx::wall();
       c.sync();  // the previous layer's last command buffer still reads the arena (and writes the dumped streams)
@@ -445,7 +446,7 @@ struct Hy4 {
       const double t1 = ops::OpCtx::wall();
       // HY4_TEACH=refdir: start every layer from the reference's input streams (its dump of layer li - 1,
       // ref_hy4.py HY4_DUMP .npy f32 [T][4][D]), so the dump after this layer measures this layer's error alone.
-      if (const char* teach = getenv("HY4_TEACH"); teach && li > 0)
+      if (const char* teach = knob::raw(KN::HY4_TEACH); teach && li > 0)
         for (int s = 0; s < NS; s++) {
           char fn[512];
           snprintf(fn, sizeof fn, "%s/l%02d_s%d.npy", teach, li - 1, s);

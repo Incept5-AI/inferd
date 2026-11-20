@@ -27,6 +27,7 @@ static int gpu_cores() {
 #include "tree.h"
 #include "moe.h"
 #include "qwen4.h"
+#include "core/config.h"
 
 // Argument structs; must match kernels/core.metal.
 struct GemmArgs { int M, N, K, xr = 0; };  // xr: XOR mask for flipped 4-bit nibbles (W4A8)
@@ -176,14 +177,14 @@ struct Qwen35Config {
     if (qwen4) {
       // MTP=1 (or DRAFT=mtp): load the checkpoint's own MTP head (mtp.*) as a drafter; its KV is one more attention
       // layer's pool in every KV block, so the server's pool sizing (kv_block_bytes) must know before loading.
-      const char* dr = getenv("DRAFT");
-      const bool want = (getenv("MTP") && atoi(getenv("MTP"))) || (dr && std::string(dr) == "mtp");
+      const char* dr = knob::raw(KN::DRAFT);
+      const bool want = (knob::on(KN::MTP)) || (dr && std::string(dr) == "mtp");
       if (want && c.has("mtp_num_hidden_layers") && c["mtp_num_hidden_layers"].i() > 0) mtp = 1;
       hc = c["hc_count"].i();
       hc_low = c["hc_lowrank"].i();
       for (auto& v : c["ple_layer_ids"].a) ple_ids.push_back(v.i() - 1);  // one-indexed in the config
       // QSA sparse-attention indexer (QSA=0: off, every attention layer dense, as before 2026-11-02)
-      if (c.has("indexer_head_dim") && (!getenv("QSA") || atoi(getenv("QSA")))) {
+      if (c.has("indexer_head_dim") && (knob::on(KN::QSA))) {
         qsa_heads = c["indexer_n_heads"].i();
         qsa_dim = c["indexer_head_dim"].i();
         qsa_ratio = c["indexer_compress_ratio"].i();
@@ -286,10 +287,16 @@ struct Qwen35Config {
   // KV pool bytes per 32-token block over every attention layer (int8 values + a float scale per head, or bf16)
   // 4-bit KV (KV4=1, with KV8): Qwen3.5-family dense attention with 256-dim heads only (the rotations are 256-point,
   // the NAX tile loads assume it); not Flash-Next (QSA planes, MTP), Gemma-4 or Glimmer.
+  // KV8, decided once for the server's pool sizing and the model (they must match): int8 values + a float scale; bf16
+  // for Gemma-4 by default; GLM-5.3 always keeps bf16 latents (KV8 is not read there).
+  bool kv8_wanted() const {
+    const bool r = !glm && knob::on(KN::KV8, !gemma);
+    knob::note(KN::KV8, r, !knob::set(KN::KV8) || glm);
+    return r;
+  }
   bool kv4_ok() const { return !qwen4 && !gemma && !glimmer && mtp == 0 && dh == 256; }
   bool kv4_wanted(bool kv8) const {
-    const char* e = getenv("KV4");
-    if (!e || !atoi(e)) return false;
+    if (!knob::on(KN::KV4)) return false;
     if (!kv8 || !kv4_ok()) { fprintf(stderr, "KV4=1 needs KV8 and a Qwen3.5-family model with 256-dim heads: ignored\n"); return false; }
     return true;
   }
@@ -382,46 +389,45 @@ struct Layer {
 
 struct Qwen35 {
   Gpu& g;
-  std::string skip = getenv("SKIP") ? getenv("SKIP") : "";
-  static int env_int(const char* n, int d) { const char* v = getenv(n); return v ? atoi(v) : d; }
+  std::string skip = knob::raw(KN::SKIP) ? knob::raw(KN::SKIP) : "";
   // Knobs re-read by decode_test's BENCH_VARIANTS (timing several configurations on one load).
   void knobs() {
-    hc_v2 = env_int("HC_V2", 4);
+    hc_v2 = knob::i(KN::HC_V2);
     // Qwen3.6-35B-A3B (2026-11-04): up to 8 rows (one DFlash2 verify block), 8-bit router through moe_router8
-    moe_v2 = env_int("MOE_V2", cfg.qwen4 ? 4 : 8);
-    moe_dedup = env_int("MOE_DEDUP", 1);
-    fn_split_row = env_int("FN_SPLIT_ROW", 128);
-    fn_mpp_min = env_int("FN_MPP_MIN", 1);
-    fn_mpp = cfg.qwen4 && env_int("FN_MPP", 1) && cfg.hq == 12 * cfg.hkv && cfg.dh == 256 && use_gqa && g.nax;
-    fn_split_multi = env_int("FN_SPLIT_MULTI", 32);
-    qsa_dense = env_int("QSA_DENSE", 0);
-    fn_gdn_pf = env_int("FN_GDN_PF", 16);
-    fn_gdn_r = env_int("FN_GDN_R", 4);
-    fn_router_gemm = env_int("FN_ROUTER_GEMM", 64);
-    fn_gqmm_bm = env_int("FN_GQMM_BM", 0);
-    fn_qsa_splits = env_int("FN_QSA_SPLITS", 0);
-    fn_inj_norm = env_int("FN_INJ_NORM", 1);  // 4 measured no faster (16k prefill) once batches hold 128 tiles
-    moe_router_gemm = env_int("MOE_ROUTER_GEMM", 64);  // the 35B's router as a GEMM from this many rows (0 off)
-    moe_qa8 = env_int("MOE_QA8", cfg.glm && !glm_a8 ? 0 : 1), moe_qa8_min = env_int("MOE_QA8_MIN", 9);
-    moe_qa8_wm = env_int("MOE_QA8_WM", 1), moe_qa8_wn = env_int("MOE_QA8_WN", 2);
+    moe_v2 = knob::i(KN::MOE_V2, cfg.qwen4 ? 4 : 8);
+    moe_dedup = knob::i(KN::MOE_DEDUP);
+    fn_split_row = knob::i(KN::FN_SPLIT_ROW);
+    fn_mpp_min = knob::i(KN::FN_MPP_MIN);
+    fn_mpp = cfg.qwen4 && knob::i(KN::FN_MPP) && cfg.hq == 12 * cfg.hkv && cfg.dh == 256 && use_gqa && g.nax;
+    fn_split_multi = knob::i(KN::FN_SPLIT_MULTI);
+    qsa_dense = knob::i(KN::QSA_DENSE);
+    fn_gdn_pf = knob::i(KN::FN_GDN_PF);
+    fn_gdn_r = knob::i(KN::FN_GDN_R);
+    fn_router_gemm = knob::i(KN::FN_ROUTER_GEMM);
+    fn_gqmm_bm = knob::i(KN::FN_GQMM_BM);
+    fn_qsa_splits = knob::i(KN::FN_QSA_SPLITS);
+    fn_inj_norm = knob::i(KN::FN_INJ_NORM);  // 4 measured no faster (16k prefill) once batches hold 128 tiles
+    moe_router_gemm = knob::i(KN::MOE_ROUTER_GEMM);  // the 35B's router as a GEMM from this many rows (0 off)
+    moe_qa8 = knob::i(KN::MOE_QA8, cfg.glm && !glm_a8 ? 0 : 1), moe_qa8_min = knob::i(KN::MOE_QA8_MIN);
+    moe_qa8_wm = knob::i(KN::MOE_QA8_WM), moe_qa8_wn = knob::i(KN::MOE_QA8_WN);
   }
   int moe_router_gemm = 64;
   bool glm_a8 = false;  // GLM_A8=1: GLM-5.3's int8-activation paths (off by default: exact)
   int fn_gqmm_bm = 0, fn_qsa_splits = 0, fn_inj_norm = 1;
-  const char* fn_gqmm_sfx = getenv("FN_GQMM_SFX");  // experiments: "_w2" / "_n4" tiles (kernels/fnp_gather.metal)
+  const char* fn_gqmm_sfx = knob::raw(KN::FN_GQMM_SFX);  // experiments: "_w2" / "_n4" tiles (kernels/fnp_gather.metal)
   // Flash-Next prefill (2026-11-02 night): GDN conv / recurrence kernels for steps of >= fn_gdn_pf rows (fn_gdn_r
   // value rows per simdgroup); the router as a bf16 GEMM for steps of >= fn_router_gemm rows. 0 turns each off.
   int fn_gdn_pf = 16, fn_gdn_r = 4, fn_router_gemm = 64;
   // GDN_PF_ALL (engine-pf 2026-11-02): the Flash-Next prefill GDN kernels (conv per (channel, row), recurrence with
   // FN_GDN_R value rows per simdgroup; same arithmetic, bit-identical) for every GDN model, not just Flash-Next.
-  int gdn_pf_all = getenv("GDN_PF_ALL") ? atoi(getenv("GDN_PF_ALL")) : 1;
+  int gdn_pf_all = knob::i(KN::GDN_PF_ALL);
   int qsa_dense = 0;  // QSA_DENSE=1: every row attends densely (the indexer cache is still kept); A/B and timing
   bool on(const char* what) const { return skip.find(what) == std::string::npos; }
   Qwen35Config cfg;
   std::vector<Layer> L;
   // GDN recurrent state in bf16 (STATE_BF16=1, opt-in): half the slot memory and state traffic; the arithmetic stays
   // fp32 in registers. KL vs mlx_lm +0.0001-0.0003 at 8k/32k, flat over 2,048 decode steps (NOTES 2026-11-13).
-  bool state_bf16 = getenv("STATE_BF16") && atoi(getenv("STATE_BF16")) != 0;
+  bool state_bf16 = knob::on(KN::STATE_BF16);
   size_t state_elem() const { return state_bf16 ? 2 : 4; }
   const char* sk(const char* base) const {  // the state kernel's name for this precision
     static std::map<std::string, std::string> names;
@@ -478,7 +484,7 @@ struct Qwen35 {
   bool any_ext = false;
   struct FlashSeq { int seq, row0, n, kL; };
   std::vector<FlashSeq> flash;
-  int flash_rows = getenv("FLASH_ROWS") ? atoi(getenv("FLASH_ROWS")) : 64;
+  int flash_rows = knob::i(KN::FLASH_ROWS);
   std::vector<int> cap_layers;
   std::vector<BufRef> tape_x, tape_c, tape_g, tape_b;
   int n_out = 0, max_out = 0;
@@ -492,20 +498,20 @@ struct Qwen35 {
   int n_tree = 0;
   bool tree_only = false;  // every sequence of the step is a tree: the chain GDN kernels are not dispatched at all
   // TREE_SKIP (timing only, wrong results): 1 attn_tree, 2 gdn_conv_tree, 4 gdn_step_tree, 8 tree replays, 16 kv_compact
-  int tree_skip = getenv("TREE_SKIP") ? atoi(getenv("TREE_SKIP")) : 0;
+  int tree_skip = knob::i(KN::TREE_SKIP);
   bool verify = false;
   // Recurrent state per GDN layer, KV pools per attention layer
   std::vector<BufRef> conv_state, ssm_state, kc, vc;
   // 8-bit KV (KV8=1): int8 K/V in kc/vc plus float scales per (position, kv head) in ks/vs.
   // default since 2026-10-31 (KV8=0: bf16). Gemma-4 defaults to bf16: its attention scale of 1 on normed q/k makes
   // int8 key error flip predictions (KL 1.96 vs 0.06 on a repetition prompt, 2026-11-01).
-  bool kv8 = !cfg.glm && (getenv("KV8") ? atoi(getenv("KV8")) != 0 : !cfg.gemma);  // GLM: bf16 latent KV
+  bool kv8 = cfg.kv8_wanted();  // GLM: bf16 latent KV
   // 4-bit KV (KV4=1, opt-in; kernels/core.metal): signed nibbles with KV8's per-(position, kv head) scales, after a
   // 256-point Hadamard rotation of K (with the queries) and V (the output is rotated back): KV4_ROT bit 1 K, bit 2 V
   // (default 3). Twice the tokens per GiB of KV8. Every attention path reads it (attn_mpp / attn_shared through
   // S = Q K^T with the int4 K pages as the right operand: the tensor ops take int4 only there).
   bool kv4 = cfg.kv4_wanted(kv8);
-  int kv4_rot = getenv("KV4_ROT") ? atoi(getenv("KV4_ROT")) : 3;
+  int kv4_rot = knob::i(KN::KV4_ROT);
   std::vector<BufRef> ks, vs;
   size_t kv_elem() const { return kv8 ? 1 : 2; }
   size_t kv_bytes(size_t elems) const { return kv4 ? elems / 2 : elems * kv_elem(); }  // bytes of `elems` K or V values
@@ -514,7 +520,7 @@ struct Qwen35 {
   // 8-bit attention (with KV8): int8 queries x int8 keys on the integer path for verify blocks (ATTN_IQ=0 off).
   // With KV4 the default is bf16 queries (ATTN_IQ=1 forces int8): int8 queries on 4-bit keys took the fox prompt's
   // 8-row verify logits from cos 0.9981 to 0.9896 vs mlx_lm (KV8: 0.9988 either way).
-  bool attn_iq = getenv("ATTN_IQ") ? atoi(getenv("ATTN_IQ")) != 0 : !kv4;
+  bool attn_iq = knob::on(KN::ATTN_IQ, !kv4);
   id<MTLComputePipelineState> kvk(const char* name) {
     if (kv4) return g.pso_fc(name, {{20, kv8}, {21, true}, {22, (kv4_rot & 1) != 0}, {23, (kv4_rot & 2) != 0}});
     return g.pso_fc(name, {{20, kv8}});
@@ -531,10 +537,13 @@ struct Qwen35 {
     // GLM_A8=1 (all of them, the earlier default) or each knob explicitly. Measured cost on 4k/16k prefill: none on the
     // logit gates; speed: 16k prefill 1,039 tok/s with int8 vs 727 without (results/glm53-prefill-2026-11-20).
     if (cfg.glm) {
-      const bool a8 = env_int("GLM_A8", 0) != 0;
-      if (!getenv("W4A8")) use_w4a8 = a8;
-      if (!getenv("QA8") && !a8) qa8_on = 0;
-      if (!getenv("PF8")) pf8_on = 0;
+      const bool a8 = knob::i(KN::GLM_A8) != 0;
+      if (!knob::set(KN::W4A8)) use_w4a8 = a8;
+      if (!knob::set(KN::QA8) && !a8) qa8_on = 0;
+      if (!knob::set(KN::PF8)) pf8_on = 0;
+      knob::note(KN::W4A8, use_w4a8, !knob::set(KN::W4A8));
+      if (qa8_on >= 0) knob::note(KN::QA8, qa8_on, !knob::set(KN::QA8));
+      knob::note(KN::PF8, pf8_on, !knob::set(KN::PF8));
       glm_a8 = a8;
     }
     knobs();
@@ -570,7 +579,7 @@ struct Qwen35 {
         if (!ly.linear && ly.dh != 256) {
           fprintf(stderr, "unsupported attention shape: %d query heads per KV head at head_dim %d has no attn_gqa kernel, "
                           "and the fallback (attn_decode) needs head_dim 256%s\n", cfg.hq / ly.hkv, ly.dh,
-                  getenv("ATTN_V1") ? " (ATTN_V1 is set)" : "");
+                  knob::raw(KN::ATTN_V1) ? " (ATTN_V1 is set)" : "");
           exit(1);
         }
     knobs();  // again: fn_mpp depends on use_gqa
@@ -604,9 +613,12 @@ struct Qwen35 {
       // simdgroup qmm (kernels/mlx_qmm_sg.metal, what mlx_lm runs on these GPUs); 10 and 11 with SG_TILES=0. matmul2d's
       // int8 path is emulated on Apple9, so W4A8 is unused by default (w4a8_max = SG_MIN below); SG_MIN=0 routes the
       // rows above WIDE_MAX back to W4A8.
-      if (!getenv("W4A8_MAX")) w4a8_max = sg_min > 0 ? sg_min : 1 << 30;
-      if (!getenv("FLASH_ROWS")) flash_rows = 1 << 30;
-      if (!getenv("CHUNK_TILE_MAX")) chunk_tile_max = 1 << 30;
+      if (!knob::set(KN::W4A8_MAX)) w4a8_max = sg_min > 0 ? sg_min : 1 << 30;
+      if (!knob::set(KN::FLASH_ROWS)) flash_rows = 1 << 30;
+      if (!knob::set(KN::CHUNK_TILE_MAX)) chunk_tile_max = 1 << 30;
+      knob::note(KN::W4A8_MAX, w4a8_max, !knob::set(KN::W4A8_MAX));
+      knob::note(KN::FLASH_ROWS, flash_rows, !knob::set(KN::FLASH_ROWS));
+      knob::note(KN::CHUNK_TILE_MAX, chunk_tile_max, !knob::set(KN::CHUNK_TILE_MAX));
     }
     proj = g.alloc((size_t)B * pmax * 2);
     if (cfg.qwen4) {
@@ -650,7 +662,7 @@ struct Qwen35 {
       mxs = g.alloc(R * H * 2);
       if (cfg.topk <= 16) moe_act2 = g.alloc((size_t)8 * (cfg.topk + 1) * cfg.moe_inter * 2);
       // MOE_STATS=1: one plan per layer, so the unique-expert count of every layer's step can be read back (moe_uniq)
-      moe_stats = env_int("MOE_STATS", 0);
+      moe_stats = knob::i(KN::MOE_STATS);
       if (cfg.topk <= 16) moe_plan_buf = g.alloc((size_t)(1 + 8 * cfg.topk * 9) * 4 * (moe_stats ? cfg.layers + 1 : 1));
     }
     if (const int units = ane_units_default(); !cfg.experts && units > 0 && B >= 512 &&
@@ -667,17 +679,17 @@ struct Qwen35 {
       qsa_rows = g.alloc((size_t)B * 4);
       // score scratch: rows x groups (float), processed in row groups that fit (QSA_SC_MB, default 64)
       const size_t maxnb = (size_t)max_blocks * KV_BLOCK / cfg.qsa_ratio;
-      qsa_sc_bytes = std::min((size_t)env_knob("QSA_SC_MB", 64, 1, 1 << 16) << 20, (size_t)B * maxnb * 4);  // bounded (R03)
+      qsa_sc_bytes = std::min((size_t)knob::strict(KN::QSA_SC_MB) << 20, (size_t)B * maxnb * 4);  // bounded (R03)
       qsa_sc_bytes = std::max(qsa_sc_bytes, maxnb * 4);
       qsa_sc = g.alloc(qsa_sc_bytes);
-      qsa_gmax = env_int("QSA_GATHER", 1) && fn_mpp ? std::min(B, env_int("QSA_GATHER_MAX", 128)) : 0;
+      qsa_gmax = knob::i(KN::QSA_GATHER) && fn_mpp ? std::min(B, knob::i(KN::QSA_GATHER_MAX)) : 0;
       if (qsa_gmax) {
         qsa_P = (cfg.qsa_dense_end() + KV_BLOCK - 1) / KV_BLOCK;
         // union tiles: 4 rows' groups (4 K) x ratio tokens plus the rows' tail span (< 2 ratio)
         qsa_P2 = (4 * cfg.qsa_topk * cfg.qsa_ratio + 2 * cfg.qsa_ratio + KV_BLOCK - 1) / KV_BLOCK;
         // 128 union tiles per batch (was 32: a 2,048-row prefill chunk ran 16 batches of 64 threadgroups one after
         // another; 128 took 16k real-text prefill 4.69 -> 4.37 s, 2026-11-02 night; scratch ~1 GiB)
-        qsa_umax = env_int("QSA_UNION", 1) ? std::min(B, env_int("QSA_UNION_MAX", 128)) : 0;
+        qsa_umax = knob::i(KN::QSA_UNION) ? std::min(B, knob::i(KN::QSA_UNION_MAX)) : 0;
         const size_t ns2 = std::max((size_t)qsa_gmax * qsa_P, (size_t)qsa_umax * qsa_P2) * KV_BLOCK, H = cfg.hkv;
         qsa_ns2 = (int)ns2;
         qsa_ustart = g.alloc((size_t)B * 4);
@@ -738,11 +750,11 @@ struct Qwen35 {
       glm_sel = g.alloc((size_t)B * 2048 * 4);
       glm_cnt = g.alloc((size_t)B * 4);
       // indexer score scratch: rows x context (float), processed in row groups that fit (GLM_SC_MB, default 1024)
-      glm_sc_bytes = (size_t)env_knob("GLM_SC_MB", 1024, 16, 1 << 16) << 20;
+      glm_sc_bytes = (size_t)knob::strict(KN::GLM_SC_MB) << 20;
       glm_sc_bytes = std::max(glm_sc_bytes, (size_t)max_blocks * KV_BLOCK * 4);
       glm_sc = g.alloc(glm_sc_bytes);
       for (int i = 0; i < B; i++) glm_cnt.ptr<int>()[i] = -1;
-      if (g.nax && env_int("GLM_TC_ROWS", 64) > 0) {  // bf16 copies of embed_q / unembed_out for the prefill GEMMs
+      if (g.nax && knob::i(KN::GLM_TC_ROWS) > 0) {  // bf16 copies of embed_q / unembed_out for the prefill GEMMs
         id<MTLCommandBuffer> cb = [g.queue commandBuffer];
         Enc e(g, cb);
         for (auto& ly : L) {
@@ -926,13 +938,13 @@ struct Qwen35 {
         // FN_FUSE_IPROJ (default on): the QSA index projection as extra rows of in_proj when that needs no widening
         // (q/k/v and the indexer both plain 4-bit g64, or both widened to 8-bit): one GEMM per attention layer.
         bool fuse = false;
-        if (cfg.qsa && ck.has(ix + "index_qk_proj.weight") && env_int("FN_FUSE_IPROJ", 1)) {
+        if (cfg.qsa && ck.has(ix + "index_qk_proj.weight") && knob::i(KN::FN_FUSE_IPROJ)) {
           auto plain = [&](const std::vector<std::string>& v) {
             for (auto& p : v) { auto q = qspec(ck, p); if (q.bits != 4 || q.gs != 64) return false; }
             return true;
           };
           const bool p1 = plain({a + "q_proj", a + "k_proj", a + "v_proj"}), p2 = plain({ix + "index_qk_proj"});
-          fuse = p1 == p2 && (p1 || !(getenv("Q4_NATIVE56") && atoi(getenv("Q4_NATIVE56"))));
+          fuse = p1 == p2 && (p1 || !(knob::on(KN::Q4_NATIVE56)));
         }
         if (fuse) ly.in_proj = load_qlinear_any(g, ck, {a + "q_proj", a + "k_proj", a + "v_proj", ix + "index_qk_proj"});
         else ly.in_proj = load_qlinear_any(g, ck, {a + "q_proj", a + "k_proj", a + "v_proj"});
@@ -1104,7 +1116,7 @@ struct Qwen35 {
   // [B, 64, 512]; indexer head weights [B, 32] f32; selections [B, 2048] / counts [B] (-1: all visible keys);
   // indexer scores (row groups x context, f32).
   BufRef glm_qr, glm_qb, glm_qa, glm_ol, glm_iw, glm_sel, glm_cnt, glm_sc, glm_part, glm_slots, glm_nk, glm_rb;
-  int glm_part_rows = 0, glm_attn_tgs = env_int("GLM_ATTN_TGS", 256);  // threadgroups to aim for in a step's attention
+  int glm_part_rows = 0, glm_attn_tgs = knob::i(KN::GLM_ATTN_TGS);  // threadgroups to aim for in a step's attention
   size_t glm_sc_bytes = 0;
   bool qsa_on = cfg.qsa;
   struct QsaLoc { BufRef raw, pool; };
@@ -1157,7 +1169,7 @@ struct Qwen35 {
   // chunk next to verify blocks) run the GDN kernels on the ordinary scratch and copy the verify rows, which the
   // scheduler puts first, into the tapes (tape_save).
   int spec_rows = 0, tape_rows = 0, spec_end = 0;  // spec_end: end of the step's last speculative row (set_batch)
-  bool tape_force = getenv("TAPE_COPY") && atoi(getenv("TAPE_COPY"));  // test: every verify step on the copy path
+  bool tape_force = knob::on(KN::TAPE_COPY);  // test: every verify step on the copy path
   BufRef tape_xs;  // copy mode: the conv inputs of every row (tape_x's stand-in)
   // Debug (DUMP_LAYERS in decode_test check): the residual after each listed layer, for every row of the last step.
   void debug_capture(const std::vector<int>& layers) {
@@ -1175,7 +1187,7 @@ struct Qwen35 {
     logits = g.alloc((size_t)max_out * cfg.vocab * 2);
     pred = g.alloc(max_out * 4);
     {
-      const char* e = getenv("SPEC_TOPK");
+      const char* e = knob::raw(KN::SPEC_TOPK);
       vtop_k = e && atoi(e) == 16 ? 16 : 64;
       if (vtop_k == 64 && (cfg.vocab + kVTopShards - 1) / kVTopShards > 4096) {
         fprintf(stderr, "inferd: vocabulary %d too wide for 64 exact speculative candidates; using 16\n", cfg.vocab);
@@ -1219,21 +1231,21 @@ struct Qwen35 {
 
   // M <= qmv_max: our matvec (weights reused across R rows). Larger M: MLX's NAX matmul (third_party/mlx),
   // which has no residual epilogue, so mode 1 goes through `tmp` plus an add.
-  int qmv_max = getenv("QMV_MAX") ? atoi(getenv("QMV_MAX")) : 2;
-  int qmv_rows = getenv("QMV_ROWS") ? atoi(getenv("QMV_ROWS")) : 2;
-  int qmvt_max = getenv("QMVT_MAX") ? atoi(getenv("QMVT_MAX")) : 0;  // qmvt4 is slower than MLX's qmm so far
+  int qmv_max = knob::i(KN::QMV_MAX);
+  int qmv_rows = knob::i(KN::QMV_ROWS);
+  int qmvt_max = knob::i(KN::QMVT_MAX);  // qmvt4 is slower than MLX's qmm so far
   // W4A8 (kernels/w4a8.metal): 4-bit weights x int8 activations on the integer tensor path for every GEMM with
   // M > qmv_max. W4A8=0 turns it off (bf16 activations through MLX's qmm, weights left unflipped).
-  bool use_w4a8 = !getenv("W4A8") || atoi(getenv("W4A8")) != 0;
-  int w4a8_max = getenv("W4A8_MAX") ? atoi(getenv("W4A8_MAX")) : 256;  // M >= this: MLX qmm (flip-aware; faster from ~256 rows)
-  int sg_bm = getenv("SG_BM") ? atoi(getenv("SG_BM")) : 32, sg_bk = getenv("SG_BK") ? atoi(getenv("SG_BK")) : 32,
-      sg_bn = getenv("SG_BN") ? atoi(getenv("SG_BN")) : 32, sg_w = getenv("SG_W") ? atoi(getenv("SG_W")) : 0;  // mlx_qmm_sg tile shape (variants in mlx_qmm_sg.metal)
+  bool use_w4a8 = knob::on(KN::W4A8);
+  int w4a8_max = knob::i(KN::W4A8_MAX);  // M >= this: MLX qmm (flip-aware; faster from ~256 rows)
+  int sg_bm = knob::i(KN::SG_BM), sg_bk = knob::i(KN::SG_BK),
+      sg_bn = knob::i(KN::SG_BN), sg_w = knob::i(KN::SG_W);  // mlx_qmm_sg tile shape (variants in mlx_qmm_sg.metal)
   // SG_TILES (no neural accelerators; on since 2026-11-15, 0 = the 0.4.2 routing): row tiles in 8-row steps from 6
   // rows (sg_tile below), so qmv_wide keeps 1..5 rows and mlx_qmm_sg starts at 6. Measured on an M3 Max only (30
   // cores), so the default is on up to 40 GPU cores: the 0.4.2 thresholds were set on an 80-core M3 Ultra, where one
   // 8-row tile of a narrow output is too few threadgroups to judge from here (SG_TILES=1 tries it there).
-  int sg_tiles = getenv("SG_TILES") ? atoi(getenv("SG_TILES")) : g.cores <= 40;
-  int sg_min = getenv("SG_MIN") ? atoi(getenv("SG_MIN")) : sg_tiles ? 6 : 11;  // no neural accelerators: M >= this goes to mlx_qmm_sg
+  int sg_tiles = knob::i(KN::SG_TILES, g.cores <= 40);
+  int sg_min = knob::i(KN::SG_MIN, sg_tiles ? 6 : 11);  // no neural accelerators: M >= this goes to mlx_qmm_sg
   // (bf16 activations, tile by sg_tile): faster than W4A8 from 12 rows on M3 Ultra and ~13x lower KL on the logits
   void flip_weights() {
     std::vector<QLinear*> ws = {&lm_head};
@@ -1247,11 +1259,15 @@ struct Qwen35 {
     // not the lm_head. Flash-Next's hyper-connection / PLE projections stay on MLX's qmm (PF8_HC=1 adds them): no speed
     // gain at 16k (4,638 vs 4,681 tok/s) and the 32k tail moved to KL 0.0248 (base 0.0205).
     pf8_list.assign(ws.begin() + 1, ws.end());
-    if (getenv("PF8_HC") && atoi(getenv("PF8_HC")))
+    if (knob::on(KN::PF8_HC))
       for (auto& l : L) for (QLinear* q : {&l.ahc.dn, &l.ahc.up, &l.mhc.dn, &l.mhc.up, &l.ple_kv}) if (q->N > 0) pf8_list.push_back(q);
     if (qa8_on < 0 && !pf8_defer) qa8_on = qa8_auto();  // tools; the server decides the same way (tools/server.mm)
     if (pf8_on < 0 && !pf8_defer)  // tools; Flash-Next opt-in (PF8=1), as in the server; off where QA8 is on
       pf8_on = !cfg.qwen4 && g.nax && qa8_on <= 0 && g.dev.recommendedMaxWorkingSetSize >= (uint64_t)40 << 30;
+    if (!pf8_defer) {  // the resolved auto values (the server notes its own decisions)
+      knob::note(KN::QA8, qa8_on, !knob::set(KN::QA8));
+      knob::note(KN::PF8, pf8_on, !knob::set(KN::PF8));
+    }
     if (pf8_on > 0) pf8_prepare(pf8_list);
     if (qa8_on > 0) qa8_prepare();
     if (!pf8_defer) log_gemm_paths();  // the server logs once it has decided PF8
@@ -1280,7 +1296,7 @@ struct Qwen35 {
   // the copies still holds max_running x max_ctx; tools: on with >= 40 GiB working set), OFF for Flash-Next (PF8=1
   // enables it: +9% prefill, but its 32k tail moved to KL 0.0229 vs 0.0205). PF8=0 / PF8=1 override. Studio 16k: 27B
   // 1,841 -> 2,555 tok/s, Flash-Next 4,279 -> 4,677; M5 Pro 8k: 27B 424-463 -> 823-837 (2 Nov 2026).
-  int pf8_on = getenv("PF8") ? atoi(getenv("PF8")) : -1;  // -1: auto (the server decides by KV room; tools by machine)
+  int pf8_on = knob::i(KN::PF8);  // -1: auto (the server decides by KV room; tools by machine)
   static inline bool pf8_defer = false;  // set by the server before construction: leave an auto PF8 undecided
   std::vector<QLinear*> pf8_list;
   // K <= 32,768: pf8_act holds two 512-blocks per simdgroup and launches at most 32 simdgroups (R02 audit)
@@ -1294,8 +1310,8 @@ struct Qwen35 {
       if (pf8_eligible(q) && q->r8.buf == nil) { b += (size_t)q->N * q->K + (size_t)q->N * 4; mk = std::max(mk, q->K); }
     return b + (size_t)max_tokens * mk + (size_t)max_tokens * 4;
   }
-  int pf8_min = getenv("PF8_MIN") ? atoi(getenv("PF8_MIN")) : 512;
-  int pf8_tile = getenv("PF8_TILE") ? atoi(getenv("PF8_TILE")) : 0;  // 0: 128x128 (8 simdgroups), 1: 64x128, 2: 128x64
+  int pf8_min = knob::i(KN::PF8_MIN);
+  int pf8_tile = knob::i(KN::PF8_TILE);  // 0: 128x128 (8 simdgroups), 1: 64x128, 2: 128x64
   BufRef pf8_sgn, pf8_a, pf8_sx;
   int pf8_maxk = 0;
   size_t pf8_bytes = 0;
@@ -1349,10 +1365,10 @@ struct Qwen35 {
   // decoded in registers into 16x32x16 int8 matmul2d fragments. No weight copy (PF8 needs +22.7 GiB on the 27B).
   // QA8=0/1 forces; -1 = auto (decided by the server / the tools in qa8_auto). PF8 takes precedence where it is on.
   // Not for Flash-Next (qwen4: mixed 4/8-bit, PF8 cost it quality there; not gated).
-  int qa8_on = getenv("QA8") ? atoi(getenv("QA8")) : -1;
-  int qa8_min = getenv("QA8_MIN") ? atoi(getenv("QA8_MIN")) : 256;
-  int qa8_tile = getenv("QA8_TILE") ? atoi(getenv("QA8_TILE")) : -1;  // index into kQa8Tiles; -1: per machine
-  int qa8_rf = getenv("QA8_RF") ? atoi(getenv("QA8_RF")) : -1;         // 1: row tiles fastest (weight tile shared), 0: columns
+  int qa8_on = knob::i(KN::QA8);
+  int qa8_min = knob::i(KN::QA8_MIN);
+  int qa8_tile = knob::i(KN::QA8_TILE);  // index into kQa8Tiles; -1: per machine
+  int qa8_rf = knob::i(KN::QA8_RF);         // 1: row tiles fastest (weight tile shared), 0: columns
   static constexpr int kQa8Tiles[][2] = {{1, 2}, {2, 2}, {4, 2}, {2, 4}, {4, 4}, {1, 4}, {8, 2}};  // (WM, WN): 32 WM x 32 WN
   BufRef qa8u, qa8x;
   int qa8_kmax = 0;
@@ -1389,8 +1405,8 @@ struct Qwen35 {
   }
   // Flip quantized weights in place for the integer tensor path (each underlying matrix exactly once).
   // qmst (kernels/qmst.metal): small-batch 4-bit GEMM on repacked weights (QMST=1). The repack is a copy for now.
-  int qmst_on = getenv("QMST") ? atoi(getenv("QMST")) : 0;  // off: in the server it cut 8k decode 189 -> 111 tok/s
-  int qmst_max = getenv("QMST_MAX") ? atoi(getenv("QMST_MAX")) : 16;
+  int qmst_on = knob::i(KN::QMST);  // off: in the server it cut 8k decode 189 -> 111 tok/s
+  int qmst_max = knob::i(KN::QMST_MAX);
   void repack(const std::vector<QLinear*>& ws) {
     for (QLinear* q : ws) {
       if (q->bits != 4 || q->K % 64 || q->rp.buf != nil) continue;
@@ -1418,10 +1434,10 @@ struct Qwen35 {
   // lane4 (kernels/lane.metal, LANE=1): TensorFold-style small-batch GEMM on a repacked copy (experiment).
   // Off by default: a win in decode_test on the M5 Max (40 cores) but slower on the M5 Ultra, and drafter acceptance
   // fell on both (2.82 -> 2.33 tokens per cycle on the Studio). The copy is the 4-bit weights again (~15 GB).
-  int lane_on = getenv("LANE") ? atoi(getenv("LANE")) : 0;
-  int lane_max = getenv("LANE_MAX") ? atoi(getenv("LANE_MAX")) : 16;
-  int lane_min = getenv("LANE_MIN") ? atoi(getenv("LANE_MIN")) : 2;  // 1-2 rows stay on qmv4 (faster in the full step)
-  int lane_sk = getenv("LANE_SK") ? atoi(getenv("LANE_SK")) : 0;  // 0: by the tile count
+  int lane_on = knob::i(KN::LANE);
+  int lane_max = knob::i(KN::LANE_MAX);
+  int lane_min = knob::i(KN::LANE_MIN);  // 1-2 rows stay on qmv4 (faster in the full step)
+  int lane_sk = knob::i(KN::LANE_SK);  // 0: by the tile count
   BufRef lane_xs;
   void repack_lane(const std::vector<QLinear*>& ws) {
     for (QLinear* q : ws) {
@@ -1466,9 +1482,9 @@ struct Qwen35 {
   }
   bool qmst_route(const QLinear& W, int M) const { return qmst_on && W.rp.buf != nil && M > qmv_max && M <= qmst_max; }
   void qmst(Enc& e, const BufRef& A, const QLinear& W, const BufRef& C, int M, int mode) {
-    static int nsg = getenv("QMST_NSG") ? atoi(getenv("QMST_NSG")) : 2;
-    static int per_core = getenv("QMST_TGS") ? atoi(getenv("QMST_TGS")) : 6;   // split K until this many TGs per core
-    static int spread = getenv("QMST_SPREAD") ? atoi(getenv("QMST_SPREAD")) : 1;
+    static int nsg = knob::i(KN::QMST_NSG);
+    static int per_core = knob::i(KN::QMST_TGS);   // split K until this many TGs per core
+    static int spread = knob::i(KN::QMST_SPREAD);
     const int KJ = W.K / 32, tgs = (W.N + 32 * nsg - 1) / (32 * nsg);
     int S = 1;
     if (mode != 2)
@@ -1513,15 +1529,15 @@ struct Qwen35 {
     a8_ready = false;
     // Row tile 32, except 16 for M <= 16 (one 5-row verify block: 22.5 -> 20.4 ms per step, more threadgroups in
     // flight on a bandwidth-bound shape). W4A8_TM / W4A8_TN to retest.
-    static int TMe = getenv("W4A8_TM") ? atoi(getenv("W4A8_TM")) : 0;
-    static int TNe = getenv("W4A8_TN") ? atoi(getenv("W4A8_TN")) : 128;
+    static int TMe = knob::i(KN::W4A8_TM);
+    static int TNe = knob::i(KN::W4A8_TN);
     const int TM = TMe ? TMe : M <= 16 ? 16 : 32;
     const int TN = TM == 16 ? TNe : 128, tn = (W.N + TN - 1) / TN, tm = (M + TM - 1) / TM, tiles = tn * tm;
     int S = 1;
     // Split K below 480 tiles on the 80-core Ultra; small GPUs have enough tiles sooner (M5 Pro best at 60-120,
     // M6 best without splitting: 3 x cores = 36 skips N=5120's 40 tiles).
-    static int split_below = getenv("W4A8_SPLIT_TILES") ? atoi(getenv("W4A8_SPLIT_TILES")) : g.cores >= 60 ? 480 : 3 * g.cores;
-    static int split_cape = getenv("W4A8_SPLIT_CAP") ? atoi(getenv("W4A8_SPLIT_CAP")) : 0;
+    static int split_below = knob::i(KN::W4A8_SPLIT_TILES, g.cores >= 60 ? 480 : 3 * g.cores);
+    static int split_cape = knob::i(KN::W4A8_SPLIT_CAP);
     // Fewer, larger splits pay off (Ultra, 8-row verify: cap 2560 -> 480 took the step 25.4 -> 24.2 ms; 40 rows best
     // at 960). Scaled by core count: 6x / 12x cores.
     const int split_cap = split_cape ? split_cape : (TM == 16 ? 6 : 12) * g.cores;
@@ -1530,8 +1546,8 @@ struct Qwen35 {
         if (kg % c == 0 && tiles * c <= split_cap && c * M <= kSplitRows && W.N <= kSplitMaxN) { S = c; break; }
     W4A8Args a{M, W.N, W.K, kg / S, S};
     char name[32];
-    static int NSGe = getenv("W4A8_NSG") ? atoi(getenv("W4A8_NSG")) : 4;  // simdgroups per tile (experiment)
-    static int NSGw = getenv("W4A8_NSGW") ? atoi(getenv("W4A8_NSGW")) : 4;  // simdgroups for 32/64-row tiles (experiment)
+    static int NSGe = knob::i(KN::W4A8_NSG);  // simdgroups per tile (experiment)
+    static int NSGw = knob::i(KN::W4A8_NSGW);  // simdgroups for 32/64-row tiles (experiment)
     const int NSG = W.bits != 4 ? 4 : TM == 16 ? NSGe : TM == 64 ? 8 : NSGw;
     if (NSG != 4) snprintf(name, sizeof name, "w4a8_%dx%ds%d_m%d", TM, TN, NSG, S > 1 ? 3 : mode);
     else snprintf(name, sizeof name, "w%da8_%dx%d_m%d", W.bits, TM, TN, S > 1 ? 3 : mode);
@@ -1587,14 +1603,14 @@ struct Qwen35 {
   // the same for every count in between (sg_tile's costs only grow with M; W4A8 and QA8 tiles are fixed per regime).
   int fill_rows(int T) const {
     if (!g.nax) {
-      if (!sg_tiles || getenv("SG_BM") || T < sg_min || T <= wide_max) return T;
+      if (!sg_tiles || knob::raw(KN::SG_BM) || T < sg_min || T <= wide_max) return T;
       bool sgw;
       int bm, bk, bn;
       sg_tile(T, true, sgw, bm, bk, bn);
       return (T + bm - 1) / bm * bm;
     }
     if (use_w4a8 && T > qmv_max && T < w4a8_max) {  // w4a8: 16-row tiles through 16 rows, 32 above
-      static const int TMe = getenv("W4A8_TM") ? atoi(getenv("W4A8_TM")) : 0;
+      static const int TMe = knob::i(KN::W4A8_TM);
       const int TM = TMe ? TMe : T <= 16 ? 16 : 32;
       return std::min((T + TM - 1) / TM * TM, w4a8_max - 1);
     }
@@ -1612,7 +1628,7 @@ struct Qwen35 {
     if (!g.nax) {  // no neural accelerators: MLX's simdgroup qmm (tile per sg_tile, 128 threads)
       int bm = sg_bm, bk = sg_bk, bn = sg_bn;
       bool sgw = sg_w;
-      if (!getenv("SG_BM")) sg_tile(M, sg_tiles, sgw, bm, bk, bn);
+      if (!knob::set(KN::SG_BM)) sg_tile(M, sg_tiles, sgw, bm, bk, bn);
       if (W.ldk && !sgw) sgw = true, bm = bm == 16 ? 16 : 32, bn = 32;  // K-slice views: only the 1x4 copy takes ldw
       if (sgw)
         snprintf(name, sizeof name, "mlx_qmm_sgw_b%d_al%s_%dx%d", W.bits, W.N % bn == 0 ? "true" : "false", bm, bn);
@@ -1703,7 +1719,7 @@ struct Qwen35 {
     }
     // Narrow output, long K (Flash-Next's hyper-connection down projections: 384 x 10,240): the GEMV gives N / 8
     // threadgroups, too few to stream the weights at bandwidth; the split-K path below spreads K instead.
-    static const int narrow_n = getenv("QMV_NARROW_N") ? atoi(getenv("QMV_NARROW_N")) : 512;  // Flash-Next B=1 18.83 -> 17.02 ms
+    static const int narrow_n = knob::i(KN::QMV_NARROW_N);  // Flash-Next B=1 18.83 -> 17.02 ms
     const bool narrow = W.N <= narrow_n && W.K >= 4096 && (W.bits == 4 || W.bits == 8);
     if (M <= qmv_max && W.K % 64 == 0 && !narrow) {  // any K % 64 (the GEMVs skip a partial tail block)
       int R = M <= 1 ? 1 : qmv_rows;
@@ -1747,7 +1763,7 @@ struct Qwen35 {
   struct PendingSplit { BufRef C; int M = 0, N = 0, S = 0; } pending;
   // Off by default: splitk_res_norm runs one threadgroup per row, and at 8 rows that is slower than the parallel
   // splitk_reduce it replaces (Studio, 8-row verify step 23.9 -> 24.7 ms) although it saves ~290 dispatches.
-  bool defer_split = getenv("DEFER_SPLIT") && atoi(getenv("DEFER_SPLIT")) != 0;
+  bool defer_split = knob::on(KN::DEFER_SPLIT);
   void flush_split(Enc& e) {
     if (!pending.S) return;
     ReduceArgs ra{pending.M, pending.N, pending.S, 1};
@@ -1755,16 +1771,16 @@ struct Qwen35 {
     e.threads(S3(pending.N, pending.M), S3(256));
     pending.S = 0;
   }
-  int fuse_a8 = getenv("FUSE_A8") ? atoi(getenv("FUSE_A8")) : 3;  // 0 off, 1 silu_mul_a8, 3 also rmsnorm_a8
+  int fuse_a8 = knob::i(KN::FUSE_A8);  // 0 off, 1 silu_mul_a8, 3 also rmsnorm_a8
   bool w4a8_route(const QLinear& W, int M) const { return W.flipped && M > qmv_max && M < w4a8_max && !qmst_route(W, M) && !lane_route(W, M) && !wide_route(W, M); }
   // No neural accelerators (M3/M4): MLX's qmv_wide for small blocks (verify rows), whose int8 matmul2d is emulated.
   // WIDE_MIN..WIDE_MAX rows (WIDE_MAX=0: off), WIDE_NV vectors per threadgroup (MLX caps it at 5), WIDE_KL lanes per row.
-  int wide_min = getenv("WIDE_MIN") ? atoi(getenv("WIDE_MIN")) : 1;  // M3 Ultra decode: qmv4 30.0 ms, qmv_wide 27.2
+  int wide_min = knob::i(KN::WIDE_MIN);  // M3 Ultra decode: qmv4 30.0 ms, qmv_wide 27.2
   // WIDE_MAX: 10 with SG_TILES=0 (M3 Ultra: 8 rows 57 vs 69 ms (W4A8), 12 rows 78 vs 69); 5 with the 8-row tile (M3 Max,
   // ms per 27B step, 3/4/5 rows 59.5/69.7/83.1 against 85-86 for the tile; two wide tiles: 6/7/8 rows 109/136/136).
-  int wide_max = getenv("WIDE_MAX") ? atoi(getenv("WIDE_MAX")) : sg_tiles ? 5 : 10;
-  int wide_nv = getenv("WIDE_NV") ? atoi(getenv("WIDE_NV")) : 5;
-  int wide_kl = getenv("WIDE_KL") ? atoi(getenv("WIDE_KL")) : 0;  // 0: 16 lanes up to 3 rows, else 8
+  int wide_max = knob::i(KN::WIDE_MAX, sg_tiles ? 5 : 10);
+  int wide_nv = knob::i(KN::WIDE_NV);
+  int wide_kl = knob::i(KN::WIDE_KL);  // 0: 16 lanes up to 3 rows, else 8
   bool wide_route(const QLinear& W, int M) const {
     return !g.nax && M >= wide_min && M <= wide_max && !W.ldk && (W.bits == 4 || W.bits == 8) && W.K % 64 == 0;
   }
@@ -1855,7 +1871,7 @@ struct Qwen35 {
     struct { int R, hc, stride, inject; } aa{cfg.hc_low, cfg.hc, h.dn.N, inject};
     e.k("hc_act").buf(0, hlow).buf(1, hmix).buf(2, injw).args(3, aa);
     e.threads(S3(cfg.hc_low + cfg.hc, T), S3(64));
-    static const int fuse_up = getenv("HC_FUSE_UP") ? atoi(getenv("HC_FUSE_UP")) : 1;  // rows up to which to fuse (B16 is slower fused)
+    static const int fuse_up = knob::i(KN::HC_FUSE_UP);  // rows up to which to fuse (B16 is slower fused)
     if (T <= fuse_up && (h.up.bits == 4 || h.up.bits == 8)) {  // up GEMV + stream mix in one kernel (decode)
       struct { int H, hc, K, xr; } ua{H, cfg.hc, h.up.K, h.up.flipped ? (h.up.bits == 4 ? 0x88 : 0x80) : 0};
       e.k(h.up.bits == 4 ? "hc_up_mix4" : "hc_up_mix8").buf(0, hmix).buf(1, h.up.wq).buf(2, h.up.s).buf(3, h.up.b)
@@ -2010,7 +2026,7 @@ struct Qwen35 {
            (ly.down.bits == 4 || ly.down.bits == 8) && cfg.inter == cfg.moe_inter && cfg.moe_inter % 64 == 0 &&
            cfg.hidden % 64 == 0 && cfg.moe_inter % 128 == 0 && ly.router.N <= cfg.experts + 1;
   }
-  int moe_sort_min = getenv("MOE_SORT_MIN") ? atoi(getenv("MOE_SORT_MIN")) : 128;  // routed rows from which to sort (fewer: per-row GEMV, faster to ~8 tokens)
+  int moe_sort_min = knob::i(KN::MOE_SORT_MIN);  // routed rows from which to sort (fewer: per-row GEMV, faster to ~8 tokens)
   void gqmm(Enc& e, const BufRef& A, const MoeW& W, const BufRef& C, int R) {
     int bm = R / cfg.experts >= 16 ? 64 : 16;  // rows per expert on average
     if (cfg.qwen4 && fn_gqmm_bm) bm = fn_gqmm_bm;  // FN_GQMM_BM (16 / 64): Flash-Next prefill experiments
@@ -2072,7 +2088,7 @@ struct Qwen35 {
       struct { int E, k, stride, T, dedup; } pa{cfg.experts, k, ly.router.N, T, moe_dedup};
       const BufRef plan = moe_stats ? moe_plan_buf.at(moe_plan_bytes() * std::clamp((int)(&ly - L.data()), 0, cfg.layers)) : moe_plan_buf;
       if (cfg.glm) {  // GLM routing (sigmoid + correction bias), then the plan from it
-        static const int rbf = getenv("GLM_ROUTER_BF16") ? atoi(getenv("GLM_ROUTER_BF16")) : 0;
+        static const int rbf = knob::i(KN::GLM_ROUTER_BF16);
         struct { int E, k, stride; float scale; int bf16_logits; } gr{cfg.experts, k, ly.router.N, cfg.glm_route_scale, rbf};
         e.k("moe_route_glm").buf(0, rlog).buf(1, ridx).buf(2, rw).buf(3, rsg).buf(4, ly.ebias).args(5, gr);
         e.groups(S3(T), S3(32));
@@ -2128,7 +2144,7 @@ struct Qwen35 {
       e.k("moe_route_bf").buf(0, rlog).buf(1, ridx).buf(2, rw).buf(3, rsg).args(4, ra);
       e.groups(S3(T), S3(32));
     } else if (cfg.glm) {  // GLM: sigmoid + correction bias for the pick, normalised sigmoid weights x scale, sgate 1
-      static const int tc_rows = env_int("GLM_TC_ROWS", 64);
+      static const int tc_rows = knob::i(KN::GLM_TC_ROWS);
       if (g.nax && tc_rows > 0 && T >= tc_rows && cfg.hidden == 6144 && ly.router.N == 256) {  // prefill: tensor-op GEMM, fp32 out
         struct { int T, H; } ra2{T, cfg.hidden};
         e.k("glm_router_tc").buf(0, xn).buf(1, ly.router.wq).buf(2, rlog).args(3, ra2);
@@ -2136,7 +2152,7 @@ struct Qwen35 {
       } else {
         moe_mv(e, xn, ly.router, rlog, T, 1, false, true);
       }
-      static const int rbf = getenv("GLM_ROUTER_BF16") ? atoi(getenv("GLM_ROUTER_BF16")) : 0;
+      static const int rbf = knob::i(KN::GLM_ROUTER_BF16);
       struct { int E, k, stride; float scale; int bf16_logits; } gr{cfg.experts, k, ly.router.N, cfg.glm_route_scale, rbf};
       e.k("moe_route_glm").buf(0, rlog).buf(1, ridx).buf(2, rw).buf(3, rsg).buf(4, ly.ebias).args(5, gr);
       e.groups(S3(T), S3(32));
@@ -2241,22 +2257,22 @@ struct Qwen35 {
   int max_ctx = 1;
   bool any_multi = false, any_nax = false;
   int attn_units = 1;  // attention work items: single-row rows plus multi-row sequences (one threadgroup column each)
-  bool use_gqa = !getenv("ATTN_V1");
+  bool use_gqa = !knob::present(KN::ATTN_V1);
   char gqa_sfx[16] = "_g6_d256";
-  bool use_nax = !getenv("NO_NAX_ATTN");  // attn_paged_nax for multi-row runs of <= nax_rows rows
-  int nax_rows = getenv("NAX_ROWS") ? atoi(getenv("NAX_ROWS")) : 8;  // longer runs: attn_shared (mode 6) or flash
+  bool use_nax = !knob::present(KN::NO_NAX_ATTN);  // attn_paged_nax for multi-row runs of <= nax_rows rows
+  int nax_rows = knob::i(KN::NAX_ROWS);  // longer runs: attn_shared (mode 6) or flash
   int nax_tiles = 1;  // most query tiles of any NAX sequence this step
   bool any_mpp = false;  // a verify block goes to attn_mpp this step
   bool any_mpp32 = false;  // a 2..5-row block goes to the 32-row attn_mpp
   // attn_mpp (kernels/attn_mpp.metal) for verify blocks of mpp_min..8 rows; 2..5-row blocks (several agents) stay on
   // attn_paged_nax, whose 32-row tiles fit them (attn_mpp's 48-row tile was 3-12% slower there). NAX_MPP=0: off.
-  bool use_mpp = (!getenv("NAX_MPP") || atoi(getenv("NAX_MPP")) != 0) && cfg.dh == 256 && cfg.hq == 6 * cfg.hkv;
+  bool use_mpp = (knob::on(KN::NAX_MPP)) && cfg.dh == 256 && cfg.hq == 6 * cfg.hkv;
   // 2..5-row blocks (several agents, block 4/5) on the 32-row attn_mpp: 128k x 16 agents 227 -> 196 ms per step,
   // 16k x 16 85 -> 80 (5-row blocks; 4-row: 212 -> 186 at 128k). NAX_MPP32=0: attn_paged_nax.
   bool use_mpp32 = use_mpp &&  // after use_mpp (members initialize in declaration order)
-      (!getenv("NAX_MPP32") || atoi(getenv("NAX_MPP32")) != 0);
-  int mpp_min = getenv("NAX_MPP_MIN") ? atoi(getenv("NAX_MPP_MIN")) : 6;
-  int nax_tile_rows = getenv("NAX_TILE") ? atoi(getenv("NAX_TILE")) : 32;  // 32 (wm2) or 64 (wm4) packed rows
+      (knob::on(KN::NAX_MPP32));
+  int mpp_min = knob::i(KN::NAX_MPP_MIN);
+  int nax_tile_rows = knob::i(KN::NAX_TILE);  // 32 (wm2) or 64 (wm4) packed rows
   bool nax_g8 = false;  // GQ 8 instances of attn_paged_nax (no experiment variants)
   int set_batch(const std::vector<SeqWork>& w) {
     int T = 0;
@@ -2444,14 +2460,14 @@ struct Qwen35 {
   // what remains is attention compute (~47 TFLOPS), which cascade does not reduce.
   bool cascade = false;
   int sh_tiles = 0;
-  bool use_cascade = getenv("CASCADE") && atoi(getenv("CASCADE")) != 0;
-  int cascade_min = getenv("CASCADE_MIN") ? atoi(getenv("CASCADE_MIN")) : 64;
+  bool use_cascade = knob::on(KN::CASCADE);
+  int cascade_min = knob::i(KN::CASCADE_MIN);
   uint64_t casc_steps = 0, casc_seen = 0, casc_block[4] = {0, 0, 0, 0};  // debug counters (CASCADE_STATS)
   void plan_cascade(const std::vector<SeqWork>& w, int T) {
     if (cascade) memset(shrow.ptr<int>(), 0, (size_t)max_tokens * 4);
     cascade = false;
     sh_tiles = 0;
-    static const bool stats = getenv("CASCADE_STATS") != nullptr;
+    static const bool stats = knob::present(KN::CASCADE_STATS);
     if (stats && ++casc_seen % 200 == 0)
       fprintf(stderr, "cascade: %llu of %llu steps; blocked by nax %llu, multi %llu, mode 0/2/3 %llu, no group %llu\n",
               (unsigned long long)casc_steps, (unsigned long long)casc_seen, (unsigned long long)casc_block[0],
@@ -2512,8 +2528,8 @@ struct Qwen35 {
   // decode_test followup (2026-10-30, Studio): 16 agents x 32-token turns at 128k 2866 -> 844 ms per step, x 136 at
   // 128k 4986 -> 3418, x 16 at 16k 300 -> 198; a lone 32-token turn at 128k 177 -> 79. A tie at 2k, 1-2% slower at
   // 512 rows (flash already fills the GPU there), hence the cap.
-  int chunk_tile_max = getenv("CHUNK_TILE_MAX") ? atoi(getenv("CHUNK_TILE_MAX")) : 256;
-  int chunk_tile_ctx = getenv("CHUNK_TILE_CTX") ? atoi(getenv("CHUNK_TILE_CTX")) : 0;
+  int chunk_tile_max = knob::i(KN::CHUNK_TILE_MAX);
+  int chunk_tile_ctx = knob::i(KN::CHUNK_TILE_CTX);
   void plan_chunks(const std::vector<SeqWork>& w) {
     int* rt = sh_rows_t.ptr<int>();
     int* rj = sh_rows_j.ptr<int>();
@@ -2566,7 +2582,7 @@ struct Qwen35 {
   std::vector<id<MTLCommandBuffer>> early;
   // Layers per command buffer (0 = one buffer). The server sets 16 (CB_SPLIT overrides); the test tools keep one
   // buffer so their GPU timing covers the whole step.
-  int cb_split = getenv("CB_SPLIT") ? atoi(getenv("CB_SPLIT")) : 0;
+  int cb_split = knob::i(KN::CB_SPLIT, knob::is_server() ? 16 : 0);  // decided once (was set again in server.mm)
   // Flash-Next: steps with prompt rows run as one command buffer (set per step by the scheduler; FN_SPLIT_PF=1 keeps
   // splitting). Split, the step that ends a 16k prompt (18 rows) took 350-780 ms on the host instead of 45 ms
   // (2026-11-02 night; cause not found: the GPU idled between the early command buffers while the host encoded).
@@ -2591,7 +2607,12 @@ struct Qwen35 {
   // turned the M4 / M4 Pro default back on (26 units, below). Note: the split runs the FFN in fp16 on the Neural
   // Engine, an approximation whose quality cost is not yet measured (refactor/PLAN.md: part of the `fast` preset).
   int ane_units_default() const {
-    if (const char* v = getenv("ANE_UNITS")) return atoi(v);
+    const int r = ane_units_rule();
+    knob::note(KN::ANE_UNITS, r, !knob::set(KN::ANE_UNITS));
+    return r;
+  }
+  int ane_units_rule() const {
+    if (const char* v = knob::raw(KN::ANE_UNITS)) return atoi(v);
     const std::string name = g.dev.name.UTF8String;
     const bool m3max30 = name.find("Apple M3 Max") != std::string::npos && g.cores == 30;
     const bool roomy = g.dev.recommendedMaxWorkingSetSize > (64ull << 30);
@@ -2698,7 +2719,7 @@ struct Qwen35 {
     const auto t2 = clk::now();
     th.join();
     const auto t3 = clk::now();
-    if (getenv("ANE_DEBUG") && li < 3) {  // the ANE's output: NaNs, magnitude, the per-token scale row
+    if (knob::raw(KN::ANE_DEBUG) && li < 3) {  // the ANE's output: NaNs, magnitude, the per-token scale row
       const _Float16* yp = ane->y.buf.ptr<_Float16>();
       const int st = ane->y.stride / 2, rows = H + (ane->a8d ? 1 : 0);
       int nan = 0; float mx = 0;
@@ -2730,7 +2751,7 @@ struct Qwen35 {
         e.threads(S3(H, T), S3(256));
       }
   }
-  bool ane_prof = getenv("ANE_PROF") && atoi(getenv("ANE_PROF"));
+  bool ane_prof = knob::on(KN::ANE_PROF);
   double prof_pre = 0, prof_gpu = 0, prof_wait = 0;
   long prof_layers = 0;
   int ane_ready = -1;  // the layer whose ANE weights the other set already holds (re-quantized during the previous layer)
@@ -2800,7 +2821,7 @@ struct Qwen35 {
     e.groups(S3(T), S3(256));
     e.k("glm_q_rope").buf(0, glm_qb).buf(1, pos).args(2, ga);
     e.threads(S3(32, NH + 32, T), S3(32, 4, 1));
-    static const int tc_rows = env_int("GLM_TC_ROWS", 64);
+    static const int tc_rows = knob::i(KN::GLM_TC_ROWS);
     const bool tc = tc_rows > 0 && T >= tc_rows && ly.embed_qd.buf;
     struct { int T, qb_stride; } rg{T, ly.qb.N};
     if (tc) {  // prefill: tensor-op GEMMs on the bf16 copies (kernels/glm_smla.metal)
@@ -2819,7 +2840,7 @@ struct Qwen35 {
         for (int r0 = 0; r0 < T; r0 += G) {
           const int R = std::min(G, T - r0);
           int rr[2] = {r0, stride};
-          static const int itc = env_int("GLM_IDX_TC", 1);
+          static const int itc = knob::i(KN::GLM_IDX_TC);
           if (g.nax && itc) {  // tensor-op scores over 16-row blocks of one sequence (kernels/glm_smla.metal)
             int* rb = glm_rb.ptr<int>() + 2 * r0;
             const int* ts = tseq.ptr<int>();
@@ -2856,7 +2877,7 @@ struct Qwen35 {
       // Prefill steps (>= GLM_SMLA_ROWS rows, default 64) on GPUs with neural accelerators: mlx-lm's fused sparse MLA kernel
       // (kernels/glm_smla.metal, tensor ops; one threadgroup per row and 16 heads, no key split); decode and small steps
       // keep the split kernel below, which fills the GPU at small T.
-      static const int smla_rows = env_int("GLM_SMLA_ROWS", 64);
+      static const int smla_rows = knob::i(KN::GLM_SMLA_ROWS);
       if (g.nax && smla_rows > 0 && T >= smla_rows) {
         const int mb = max_blocks;
         e.k("glm_idx_slots").buf(0, glm_sel).buf(1, glm_cnt).buf(2, pos).buf(3, tseq).buf(4, block_table).buf(5, glm_slots)
@@ -2867,7 +2888,7 @@ struct Qwen35 {
         e.groups(S3(1, T * (NH / 16)), S3(256));
         goto glm_attn_done;
       }
-      static const bool mma = env_int("GLM_ATTN_MMA", 1) != 0;
+      static const bool mma = knob::i(KN::GLM_ATTN_MMA) != 0;
       e.k(mma ? "glm_attn_mma" : "glm_attn").buf(0, glm_qa).buf(1, kc[ly.idx]).buf(2, glm_sel).buf(3, glm_cnt).buf(4, glm_part)
           .buf(5, block_table).buf(6, pos).buf(7, tseq).args(8, ga).args(9, S);
       e.groups(S3(T, S), S3(1024));
@@ -2997,22 +3018,22 @@ struct Qwen35 {
         const BufRef& pos = n_tree ? apos : this->pos;  // tree rows: the committed context only (attn_tree adds the rest)
         // One threadgroup per (kv head, sequence, split of positions); enough splits to fill the GPU.
         int units = std::max(1, attn_units);
-        static int split_len = getenv("ATTN_SPLIT_LEN") ? atoi(getenv("ATTN_SPLIT_LEN")) : 256;  // min positions per split
+        static int split_len = knob::i(KN::ATTN_SPLIT_LEN);  // min positions per split
         // ~1024 threadgroups per layer: 2048 made a lone 64k verify block write and merge 256 splits of partials
         // (36.9 -> 35.1 ms per step at 64k, 30.6 -> 30.1 at 32k, 8k unchanged).
-        static int split_tgs = getenv("ATTN_SPLIT_TGS") ? atoi(getenv("ATTN_SPLIT_TGS")) : 1024;
-        static int split_tgs_mpp = getenv("ATTN_SPLIT_TGS_MPP") ? atoi(getenv("ATTN_SPLIT_TGS_MPP")) : 128;
+        static int split_tgs = knob::i(KN::ATTN_SPLIT_TGS);
+        static int split_tgs_mpp = knob::i(KN::ATTN_SPLIT_TGS_MPP);
         // attn_mpp alone (one long verify block) does best with few, long splits (4 kv heads x 32 splits).
-        static int split_tgs_mpp32 = getenv("ATTN_SPLIT_TGS_MPP32") ? atoi(getenv("ATTN_SPLIT_TGS_MPP32")) : 128;
+        static int split_tgs_mpp32 = knob::i(KN::ATTN_SPLIT_TGS_MPP32);
         // One sequence alone: two threadgroups per GPU core (160 on the 80-core M5 Ultra: 256k x 1 R8 38.5 -> 36.4 ms,
         // 128k 30.8 -> 29.9, 32k unchanged). With 2-4 sequences 160 was 20-25% slower than 128 at 128k, so only here.
-        static int split_tgs_one = getenv("ATTN_SPLIT_TGS_ONE") ? atoi(getenv("ATTN_SPLIT_TGS_ONE")) : std::max(128, 2 * gpu_cores());
+        static int split_tgs_one = knob::i(KN::ATTN_SPLIT_TGS_ONE, std::max(128, 2 * gpu_cores()));
         int tgs = (any_mpp || any_mpp32) && !any_nax && !any_multi && !any_chunk ? (any_mpp32 ? split_tgs_mpp32 : split_tgs_mpp) : split_tgs;
         if ((any_mpp || any_mpp32) && !any_nax && !any_multi && !any_chunk && attn_units == 1) tgs = split_tgs_one;
         // Flash-Next (GQ 12): shorter splits (FN_SPLIT_ROW / FN_SPLIT_MULTI positions), 2k context B=1: decode step
         // 12.7 -> 12.1 ms, 4-row verify 24.2 -> 19.4 (2026-11-01 night). ATTN_SPLIT_LEN still overrides.
         // (multi-row blocks: at most 64 splits; 8k x 4 rows: 32-position splits 26.3 ms, 256 24.3).
-        const int slen = cfg.qwen4 && !getenv("ATTN_SPLIT_LEN")
+        const int slen = cfg.qwen4 && !knob::set(KN::ATTN_SPLIT_LEN)
                              ? (any_multi ? std::max(fn_split_multi, (max_ctx + 63) / 64) : fn_split_row) : split_len;
         int splits = std::max(1, std::min({(tgs + ly.hkv * units - 1) / (ly.hkv * units),
                                            (max_ctx + slen - 1) / slen, std::max(1, kAttnPartRows / T)}));
@@ -3023,7 +3044,7 @@ struct Qwen35 {
         const int align = any_mpp || any_mpp32 ? 128 : KV_BLOCK;  // attn_mpp works in 128-key groups
         int chunk = ((max_ctx + splits - 1) / splits + align - 1) / align * align;
         // Cascade: own splits as computed, plus sh_splits slots for the shared prefix (attn_shared).
-        static int sh_tgs = getenv("CASCADE_TGS") ? atoi(getenv("CASCADE_TGS")) : 256;
+        static int sh_tgs = knob::i(KN::CASCADE_TGS);
         int sh_splits = 0;
         if (cascade) {
           sh_splits = std::max(1, std::min(64, (sh_tgs + ly.hkv * sh_tiles - 1) / (ly.hkv * sh_tiles)));
@@ -3085,9 +3106,9 @@ struct Qwen35 {
           e.groups(S3(ly.hkv, sh_tiles, sh_splits), S3(256));
         }
         if (any_nax) {
-          static const char* nx = getenv("NAX_X");  // timing experiments (wrong results): 1, 2, 4, 8, 15
+          static const char* nx = knob::raw(KN::NAX_X);  // timing experiments (wrong results): 1, 2, 4, 8, 15
           char nk[40];
-          static const bool vpre = getenv("NAX_VPRE") != nullptr;
+          static const bool vpre = knob::present(KN::NAX_VPRE);
           if (nax_g8) snprintf(nk, sizeof nk, "attn_paged_nax_wm%d_g8", nax_tile_rows / 16);
           else snprintf(nk, sizeof nk, "attn_paged_nax_wm%d%s%s%s", nax_tile_rows / 16, nx ? "x" : "", nx ? nx : "", vpre ? "v" : "");
           e.k(kvk(nk)).buf(0, qbuf).buf(1, kc[ly.idx]).buf(2, vc[ly.idx]).buf(3, block_table)

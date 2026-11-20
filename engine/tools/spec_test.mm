@@ -30,18 +30,18 @@ static void commit_cb(id<MTLCommandBuffer> cb) {
 }
 
 struct SimCycle { int b, pos0, staged, commit; std::vector<int> cand; std::vector<float> unary; std::vector<uint16_t> hp; };
-static const bool tree_sim_on = getenv("TREE_SIM") != nullptr;
+static const bool tree_sim_on = knob::present(KN::TREE_SIM);
 
 // Offline tree study: for every recorded cycle, build trees from the drafter's output and walk them against the
 // greedy continuation the run produced (the target's own tokens), so acceptance per tree shape needs no verify pass.
 static void tree_sim(const std::vector<SimCycle>& sim, const std::vector<std::vector<int>>& toks, Drafter& d) {
   std::vector<int> budgets;
-  for (const char* s = getenv("TREE_SIM"); *s;) { budgets.push_back(atoi(s)); while (*s && *s != ',') s++; if (*s) s++; }
+  for (const char* s = knob::raw(KN::TREE_SIM); *s;) { budgets.push_back(atoi(s)); while (*s && *s != ',') s++; if (*s) s++; }
   std::vector<int> kids{1, 2, 3, 4, 8};
-  if (getenv("TREE_SIM_KIDS")) { kids.clear(); for (const char* s = getenv("TREE_SIM_KIDS"); *s;) { kids.push_back(atoi(s)); while (*s && *s != ',') s++; if (*s) s++; } }
+  if (knob::raw(KN::TREE_SIM_KIDS)) { kids.clear(); for (const char* s = knob::raw(KN::TREE_SIM_KIDS); *s;) { kids.push_back(atoi(s)); while (*s && *s != ',') s++; if (*s) s++; } }
   std::vector<float> temps{1.f};
-  if (getenv("TREE_SIM_TEMPS")) { temps.clear(); for (const char* s = getenv("TREE_SIM_TEMPS"); *s;) { temps.push_back(atof(s)); while (*s && *s != ',') s++; if (*s) s++; } }
-  if (const char* dump = getenv("TREE_SIM_DUMP")) {  // for tools/tree_sim.cc (offline, CPU): cycles + outputs + codebooks
+  if (knob::raw(KN::TREE_SIM_TEMPS)) { temps.clear(); for (const char* s = knob::raw(KN::TREE_SIM_TEMPS); *s;) { temps.push_back(atof(s)); while (*s && *s != ',') s++; if (*s) s++; } }
+  if (const char* dump = knob::raw(KN::TREE_SIM_DUMP)) {  // for tools/tree_sim.cc (offline, CPU): cycles + outputs + codebooks
     FILE* f = fopen((std::string(dump) + ".cycles").c_str(), "wb");
     int hdr[3] = {(int)sim.size(), d.block, (int)toks.size()};
     fwrite(hdr, 4, 3, f);
@@ -100,6 +100,7 @@ static void tree_sim(const std::vector<SimCycle>& sim, const std::vector<std::ve
 
 int main(int argc, char** argv) {
   setvbuf(stdout, nullptr, _IONBF, 0);
+  knob::init(argc, argv, "spec_test");  // --preset, --print-config (printed after the run)
   if (argc < 5) { fprintf(stderr, "usage: spec_test <target> <draft> <tokens.txt> <n_gen> [B]\n"); return 1; }
   @autoreleasepool {
     Gpu g("build/core.metallib");
@@ -120,9 +121,9 @@ int main(int argc, char** argv) {
     m.enable_spec(d.target_layers, d.block);
     printf("drafter loaded in %.1f s\n", now() - t0);
     std::vector<int> lens;
-    if (const char* s = getenv("SPEC_LENS"))
+    if (const char* s = knob::raw(KN::SPEC_LENS))
       while (*s) { lens.push_back(std::clamp(atoi(s), 2, d.block)); while (*s && *s != ',') s++; if (*s) s++; }
-    if (!lens.empty() && ((getenv("TREE") && atoi(getenv("TREE")) > 1) || tree_sim_on)) {
+    if (!lens.empty() && ((knob::set(KN::TREE) && atoi(knob::raw(KN::TREE)) > 1) || tree_sim_on)) {
       fprintf(stderr, "spec_test: SPEC_LENS is for chains (not with TREE or TREE_SIM)\n");
       return 1;
     }
@@ -133,7 +134,7 @@ int main(int argc, char** argv) {
 
     std::vector<std::vector<int>> outs[2];
     // SPEC_REF=<file>: the plain run's output is read from the file when it exists (else run and saved there).
-    const char* ref = getenv("SPEC_REF");
+    const char* ref = knob::raw(KN::SPEC_REF);
     bool have_ref = false;
     if (ref) {
       std::ifstream rf(ref);
@@ -179,7 +180,7 @@ int main(int argc, char** argv) {
       id<MTLCommandBuffer> cb;
       std::vector<int> vrow(B);
       // TREE=<nodes>: verify a token tree per sequence (src/tree.h) instead of a chain of d.block rows.
-      static const int tree_n = getenv("TREE") ? std::min(atoi(getenv("TREE")), kMaxTree) : 0;
+      static const int tree_n = knob::raw(KN::TREE) ? std::min(atoi(knob::raw(KN::TREE)), kMaxTree) : 0;
       static const TreeParams tparams = TreeParams::from_env(tree_n);
       const bool tree_on = spec_on && tree_n > 1;
       double tree_ms = 0;
@@ -215,11 +216,11 @@ int main(int argc, char** argv) {
           row += L;
         }
         int TT2 = m.set_batch(vw);
-        static const bool tree_gpu = getenv("TREE_GPU") && atoi(getenv("TREE_GPU"));
-        if (spec_on && !getenv("SKIP_DRAFT")) {
+        static const bool tree_gpu = knob::on(KN::TREE_GPU);
+        if (spec_on && !knob::present(KN::SKIP_DRAFT)) {
           Enc e(g, cb);
           d.encode_context(e, ctx, 0);
-          if (getenv("SPEC_PROF")) {  // context append on its own
+          if (knob::raw(KN::SPEC_PROF)) {  // context append on its own
             e.end();
             commit_cb(cb);
             ctx_ms += (cb.GPUEndTime - cb.GPUStartTime) * 1e3;
@@ -234,7 +235,7 @@ int main(int argc, char** argv) {
             d.encode_tree(e, ts, tparams, d.block);
           }
           e.end();
-          if (getenv("SPEC_PROF")) {  // time the drafter on its own (costs one extra sync per cycle)
+          if (knob::raw(KN::SPEC_PROF)) {  // time the drafter on its own (costs one extra sync per cycle)
             commit_cb(cb);
             draft_ms += (cb.GPUEndTime - cb.GPUStartTime) * 1e3;
             gpu_ms += (cb.GPUEndTime - cb.GPUStartTime) * 1e3;
@@ -242,7 +243,7 @@ int main(int argc, char** argv) {
           }
         }
         id<MTLCommandBuffer> dcb = nil;
-        static const bool split_draft = getenv("SPLIT_DRAFT") != nullptr;  // timing: a chain run with the tree's split
+        static const bool split_draft = knob::present(KN::SPLIT_DRAFT);  // timing: a chain run with the tree's split
         if ((tree_on && !tree_gpu) || (spec_on && split_draft)) {  // the drafter runs while the verify is encoded; the trees are built in between
           dcb = cb;
           [dcb commit];
@@ -327,7 +328,7 @@ int main(int argc, char** argv) {
           for (int b = 0; b < B; b++) printf(" %d/%.2f", len_of(b), (double)(toks[b].size() - T - 1) / cycles);
           printf("\n");
         }
-        if (const char* tr = getenv("SPEC_TRACE"); tr && *tr) {
+        if (const char* tr = knob::raw(KN::SPEC_TRACE); tr && *tr) {
           std::ofstream o(tr);
           for (int b = 0; b < B; b++) {
             o << b << " " << (tree_on ? tree_n : len_of(b)) << ":";
@@ -357,10 +358,10 @@ int main(int argc, char** argv) {
       if (k < n) printf("seq %d diverges after %d generated tokens (plain %d vs spec %d)\n", b, k - T, outs[0][b][k], outs[1][b][k]);
     }
     std::string out_path;
-    if (const char* so = getenv("SPEC_OUT"); so && *so) {
+    if (const char* so = knob::raw(KN::SPEC_OUT); so && *so) {
       out_path = so;
     } else {
-      const char* td = getenv("TMPDIR");
+      const char* td = knob::raw(KN::TMPDIR);
       std::string tmpl = std::string(td && *td ? td : "/tmp");
       if (tmpl.back() != '/') tmpl += '/';
       tmpl += "spec_out-XXXXXX.txt";
@@ -386,8 +387,9 @@ int main(int argc, char** argv) {
       if (k < n) div += (div.empty() ? ": seqs " : ",") + std::to_string(b);
     }
     printf("lossless: %d/%d identical, %d diverged%s\n", same, B, B - same, div.c_str());
-    static const bool strict = getenv("SPEC_STRICT") && atoi(getenv("SPEC_STRICT"));
+    static const bool strict = knob::on(KN::SPEC_STRICT);
     if (strict && same < B) return 3;
   }
+  knob::print_if_requested();
   return 0;
 }

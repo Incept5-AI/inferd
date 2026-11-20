@@ -22,6 +22,7 @@
 #include "copydraft.h"
 #include "grammar.h"
 #include "sampling.h"
+#include "core/config.h"
 
 struct Request {
   uint64_t id;
@@ -191,7 +192,7 @@ struct Scheduler {
   int ctx_limit = 0;
   // Flash-Next without the QSA indexer (QSA=0) is exact only while every query sees <= 2,048 keys.
   int qwen4_exact = 2048;
-  bool qwen4_long = getenv("FN_ALLOW_LONG") && atoi(getenv("FN_ALLOW_LONG"));
+  bool qwen4_long = knob::on(KN::FN_ALLOW_LONG);
 
   struct Seq {
     Request req;
@@ -245,8 +246,8 @@ struct Scheduler {
   Drafter* d = nullptr;
   Mtp* mtp = nullptr;  // Flash-Next's own MTP head as the drafter (src/mtp.h); exclusive with d
   std::vector<int> last_prompt;  // per planned sequence: its last row completes a greedy prompt (MTP fold)
-  bool debug = getenv("INFERD_DEBUG") != nullptr;
-  std::vector<std::pair<int, int>> spec_blocks = parse_blocks(getenv("SPEC_BLOCKS") ? getenv("SPEC_BLOCKS") : "");
+  bool debug = knob::present(KN::INFERD_DEBUG);
+  std::vector<std::pair<int, int>> spec_blocks = parse_blocks(knob::raw(KN::SPEC_BLOCKS) ? knob::raw(KN::SPEC_BLOCKS) : "");
   static std::vector<std::pair<int, int>> parse_blocks(const std::string& v) {
     // "8:4,16:3,32:2": more than 8 decoding -> block 4, more than 16 -> 3, ...
     std::vector<std::pair<int, int>> r;
@@ -271,18 +272,18 @@ struct Scheduler {
   // N=8 444 -> 473 tok/s; conc 16k x8/16/32 483.6/796.6/1033.6 vs 499.1/739.9/1006.0; exactness vs plain greedy
   // decoding as MTP alone, see the study log). COPY_DRAFT=1: any load (as the default); COPY_SOLO=1: only while a single sequence
   // decodes (the 2 Nov default); 0: off.
-  int copy_on = getenv("COPY_DRAFT") ? atoi(getenv("COPY_DRAFT")) : 1;
-  bool copy_solo = getenv("COPY_SOLO") && atoi(getenv("COPY_SOLO"));
-  int copy_k = (int)env_knob("COPY_K", 11, 0, kMaxBlock - 1);
-  int copy_check = getenv("COPY_CHECK") ? atoi(getenv("COPY_CHECK")) : 1;
-  int copy_trust = getenv("COPY_TRUST") ? atoi(getenv("COPY_TRUST")) : 1 << 30;  // match length to use without d1
+  int copy_on = knob::i(KN::COPY_DRAFT);
+  bool copy_solo = knob::on(KN::COPY_SOLO);
+  int copy_k = (int)knob::strict(KN::COPY_K);
+  int copy_check = knob::i(KN::COPY_CHECK);
+  int copy_trust = knob::i(KN::COPY_TRUST);  // match length to use without d1
   uint64_t stat_copy_cycles = 0, stat_copy_committed = 0;
   CopyPolicy copy_pol;  // COPY_DRAFT=1: adaptive chain length (tokens per ms); COPY_DRAFT=2: always the longest chain
   int prefill_step = 0;  // see step(); set by the server (PREFILL_STEP)
   // From the agent-contexts prototype (engine-ctx-prefill-policy.patch, 2 Nov): PREFILL_SHORT orders the prefill
   // budget (prompts with at most this many tokens left first), PREFILL_PRIORITY orders running work by priority.
-  int prefill_short = getenv("PREFILL_SHORT") ? atoi(getenv("PREFILL_SHORT")) : 2048;  // see step()
-  bool prefill_priority = !getenv("PREFILL_PRIORITY") || atoi(getenv("PREFILL_PRIORITY"));  // see step()
+  int prefill_short = knob::i(KN::PREFILL_SHORT);  // see step()
+  bool prefill_priority = knob::on(KN::PREFILL_PRIORITY);  // see step()
   // PREFILL_PRIO (2026-11-02, engine-pf): while prompts are still prefilling and at most this many sequences decode,
   // a step takes the full prefill budget (max(step_tokens, PREFILL_STEP) prompt rows) on top of the decoders' rows,
   // instead of the decoders' rows coming out of step_tokens: users released together reach their first token sooner
@@ -293,32 +294,32 @@ struct Scheduler {
   // budget stopped at 16 decoders, so at 128 agents a round's new turns got only what 128 x 4 verify rows left of the
   // step, and half the agents waited 13-42 s for a first token (Studio, Flash-Next, 128 x 16k quick64, 5 runs each:
   // 1,484.2 -> 1,518.0 tok/s, slowest round-3 first token 38 -> 16 s; results/s128-2026-11-07).
-  int prefill_prio = getenv("PREFILL_PRIO") ? atoi(getenv("PREFILL_PRIO")) : max_running;
+  int prefill_prio = knob::i(KN::PREFILL_PRIO, max_running);
   // PREFILL_MIN: prompt rows every step keeps for prefill even when the decoders' rows use up step_tokens (a floor:
   // without it a step with many wide verify blocks can starve new prompts). 0: off.
-  int prefill_min = getenv("PREFILL_MIN") ? atoi(getenv("PREFILL_MIN")) : 0;
+  int prefill_min = knob::i(KN::PREFILL_MIN);
   // ADMIT_LOOKAHEAD (Codex S05 / R11): requests behind a head that cannot be admitted (KV budget, slot, fan-out leader)
   // may be admitted if they fit; one bypassed ADMIT_AGE times stops further bypassing (the starvation bound). Default 8
   // since 3 Nov: level on conc 16k x 8/16/32 for both models and on mixed arrivals with small KV pools; 0 off.
-  int admit_lookahead = getenv("ADMIT_LOOKAHEAD") ? atoi(getenv("ADMIT_LOOKAHEAD")) : 8;
-  int admit_age = getenv("ADMIT_AGE") ? atoi(getenv("ADMIT_AGE")) : 4;
+  int admit_lookahead = knob::i(KN::ADMIT_LOOKAHEAD);
+  int admit_age = knob::i(KN::ADMIT_AGE);
   SpillTier* spill = nullptr;  // SSD tier (SPILL_DIR), or none
   // Most decoders that still get the full (8-token) block. 16k follow-ups, block 8 vs 5: N=4 339 vs 314 tok/s,
   // N=8 405 vs 445, N=16 450 vs 515 (real agent text accepts less than the spec_test prompts suggest).
-  int spec_wide = getenv("SPEC_WIDE") ? atoi(getenv("SPEC_WIDE")) : 4;
+  int spec_wide = knob::i(KN::SPEC_WIDE);
   // MTP (Flash-Next): above mtp_wide decoders a cycle verifies 3 rows (2 drafts) instead of MTP_K + 1, since each step
   // is then priced by its rows. Studio, Flash-Next, 128 x 16k quick64, 5 runs each: MTP_K=3 1,580.0 vs MTP_K=2
   // 1,604.7 tok/s (round 1, with nothing yet to copy-draft from, 1,461 vs 1,396; rounds 2-3 1,695 / 1,585 vs
   // 1,708 / 1,711); 160 agents ran on 2 drafts too (results/s128-2026-11-07). Untested between 16 and 96 decoders,
   // so the default only engages where it was measured. 0 off; SPEC_BLOCKS overrides.
-  int mtp_wide = (int)env_knob("MTP_WIDE", 96, 0, 1 << 16);
+  int mtp_wide = (int)knob::strict(KN::MTP_WIDE);
   // Blocks past 8 (12, 16: 2026-11-02) only while decoders x block stays within spec_wide_rows verify rows: one stream
   // verifies 16 rows for about the price of 8 (the linears are weight-bandwidth-bound and W4A8 runs 16-row tiles), so
   // block 16 pays alone and for a few streams; fleets keep 4-8. The fixed rule (SPEC_AUTO=0) uses the widest such block.
-  int spec_wide_rows = (int)env_knob("SPEC_WIDE_ROWS", 32, 1, 1 << 16);
+  int spec_wide_rows = (int)knob::strict(KN::SPEC_WIDE_ROWS);
   // The block policy for 8-row tiles without neural accelerators (SG_TILES; dense targets, where it was measured):
   // see the constructor and step(). SG_POLICY=0: the rule from before the tiles (start at 5, tuner 4/5/8, 16-node trees).
-  bool sg_policy_on = env_knob("SG_POLICY", 1, 0, 1);
+  bool sg_policy_on = knob::strict(KN::SG_POLICY);
   bool sg_policy() const { return sg_policy_on && !m.g.nax && m.sg_tiles && !m.cfg.experts; }
   int max_block_for(int n_dec) const {
     int L = d ? d->block : 1;
@@ -331,9 +332,9 @@ struct Scheduler {
   // need 128 rows (16 x 8: the tuner may pick 8 for a fleet), not 16 x 16. SPEC_BLOCKS overrides the policy, so
   // then every sequence at the widest block. step() clamps chain blocks to it (m.spec_rows) as a guard.
   static int spec_rows_cap(int max_seqs, int block) {
-    if (getenv("SPEC_BLOCKS") && *getenv("SPEC_BLOCKS")) return max_seqs * kMaxBlock;
+    if (knob::raw(KN::SPEC_BLOCKS) && *knob::raw(KN::SPEC_BLOCKS)) return max_seqs * kMaxBlock;
     // Launch knobs that size the verify scratch are range-checked (Codex review 2026-11-03, R03).
-    const int wide = (int)env_knob("SPEC_WIDE_ROWS", 32, 1, 1 << 16);
+    const int wide = (int)knob::strict(KN::SPEC_WIDE_ROWS);
     auto inst = [](int L) { return L <= 5 ? 5 : L <= 8 ? 8 : L <= 12 ? 12 : 16; };
     int cap = 0;
     for (int n = 1; n <= max_seqs; n++) {
@@ -341,8 +342,8 @@ struct Scheduler {
       while (L > 8 && n * L > wide) L = L > 12 ? 12 : 8;
       cap = std::max(cap, n * inst(L));
     }
-    const int tn = (int)env_knob("TREE", 16, 0, kMaxTree);
-    const int ts = std::min(max_seqs, (int)env_knob("TREE_SEQS", 1, 0, 1 << 16));
+    const int tn = (int)knob::strict(KN::TREE);
+    const int ts = std::min(max_seqs, (int)knob::strict(KN::TREE_SEQS));
     if (tn > 1) cap = std::max(cap, ts * std::max(tn, inst(block)));
     return std::min(cap, max_seqs * kMaxBlock);
   }
@@ -416,16 +417,16 @@ struct Scheduler {
       c.n[i]++;
     }
   } tuner;
-  bool spec_auto = !getenv("SPEC_AUTO") || atoi(getenv("SPEC_AUTO"));
+  bool spec_auto = knob::on(KN::SPEC_AUTO);
   // Token trees (TREE=<nodes>, up to kMaxBlock; src/tree.h): with at most tree_seqs greedy decoders, each verifies
   // a draft tree built on the host from the drafter's per-position candidates instead of a chain. Fleets keep chains.
   // Default 16 nodes (TREE=0: chains only). Single stream, Studio, fixed prompts: 213 -> 231 tok/s (2026-11-02).
-  int tree_n = (int)env_knob("TREE", 16, 0, kMaxTree);
+  int tree_n = (int)knob::strict(KN::TREE);
   // Always used while tree_ok (trees as SPEC_AUTO candidates measured worse: 218 vs 231 tok/s single stream, the
   // exploration of chain blocks cost more than it found).
-  int tree_seqs = (int)env_knob("TREE_SEQS", 1, 0, 1 << 16);
+  int tree_seqs = (int)knob::strict(KN::TREE_SEQS);
   TreeParams tree_params = TreeParams::from_env(tree_n);
-  bool tree_gpu = getenv("TREE_GPU") && atoi(getenv("TREE_GPU"));  // build the trees on the GPU (no host round trip)
+  bool tree_gpu = knob::on(KN::TREE_GPU);  // build the trees on the GPU (no host round trip)
   uint64_t tree_cycles = 0, tree_committed = 0, tree_hist[kMaxBlock + 1] = {};
   // SPEC_FILL=<rows>: the wide linears compute whole row tiles (Qwen35::fill_rows), so 5 decoders x 3 rows pay for 16
   // rows and use 15. On a decode-only chain step the spare rows go out as extra verify rows, one a sequence per round,
@@ -435,8 +436,8 @@ struct Scheduler {
   // within 2% at 4, 6, 8, 10 and 16. 64% of the spare rows commit a token.
   // Off with neural accelerators until measured there: W4A8 runs 32-row tiles, so SPEC_FILL=5 gives 20 agents x 4 rows
   // (80 of 96) 16 fifth rows.
-  int spec_fill = (int)env_knob("SPEC_FILL", !m.g.nax && m.sg_tiles ? 8 : 0, 0, kMaxBlock);
-  bool spec_fill_prio = env_knob("SPEC_FILL_PRIO", 1, 0, 1);
+  int spec_fill = (int)knob::strict(KN::SPEC_FILL, !m.g.nax && m.sg_tiles ? 8 : 0);
+  bool spec_fill_prio = knob::strict(KN::SPEC_FILL_PRIO);
   uint64_t stat_fill_cycles = 0, stat_fill_rows = 0, stat_fill_committed = 0;
 
   // Write the chain ending at node `id` (which carries a snapshot) to the SSD tier, if it is not there already. Returns
@@ -491,7 +492,7 @@ struct Scheduler {
     int P = (int)s.tokens.size(), maxd = (s.req.prefill_only ? P : P - 1) / KV_BLOCK;
     uint64_t h = 0;
     const SpillTier::Entry* e = spill->lookup(s.tokens, ram_depth, maxd, &h);
-    static const bool sdebug = getenv("SPILL_DEBUG") != nullptr;
+    static const bool sdebug = knob::present(KN::SPILL_DEBUG);
     if (!e && sdebug && P - ram_depth * KV_BLOCK > 2048) {
       // A big miss: how deep do the trie's KV and the tier's entries go along this prompt (any depth)?
       int deepest = 0;
@@ -563,14 +564,14 @@ struct Scheduler {
       m.enable_spec({}, mtp->block);
       m.verify = true;
     }
-    stateless = m.conv_state.empty() && !m.ple_state.buf && !d && !mtp && (!getenv("PREFIX_ANY") || atoi(getenv("PREFIX_ANY")));
+    stateless = m.conv_state.empty() && !m.ple_state.buf && !d && !mtp && (knob::on(KN::PREFIX_ANY));
     if (d && m.cfg.experts) {
       // Qwen3.6-35B-A3B + DFlash2 (2026-11-04): every verify row brings its own routed experts' weights (8 rows of
       // real text: ~33 unique of 64 picks per layer), so a row costs far more than on the dense 27B and the best block
       // is shorter (laptop, one stream at 4k: block 4 230-250 tok/s, 8 240-276, 16 well below; 16 agents: block 4 only
       // matches plain). Token trees (16 rows) lost to chains (120 vs 145 tok/s): off unless TREE is set. The tuner
       // chooses among 2, 3, 4, 5 and 8.
-      if (!getenv("TREE")) tree_n = 0;
+      if (!knob::set(KN::TREE)) tree_n = 0;
       const int mc[BlockTuner::kC] = {2, 3, 4, 5, 8};
       std::copy(mc, mc + BlockTuner::kC, tuner.cand);
     }
@@ -581,10 +582,11 @@ struct Scheduler {
       // the tuner chooses among 2, 3, 4, 5 and 8. Server tok/s, the old rule -> this one with SPEC_FILL: 1 stream 45.4
       // -> 55.6 (a block-8 chain: 55.2), 2: 60.2 -> 63.7, 3: 73.5 -> 79.0, 5: 77.6 -> 89.4, 7: 86.0 -> 96.8, 8: 95.7 ->
       // 100.2, 16: 102.5 -> 110.0; no count is slower. Without the fill rows 3 streams lose 4% (12 rows in a 16-row tile).
-      if (!getenv("TREE")) tree_n = tree_params.budget = 8;
+      if (!knob::set(KN::TREE)) tree_n = tree_params.budget = 8;
       const int mc[BlockTuner::kC] = {2, 3, 4, 5, 8};
       std::copy(mc, mc + BlockTuner::kC, tuner.cand);
     }
+    knob::note(KN::TREE, tree_n, !knob::set(KN::TREE));  // the resolved value (drafter rules above)
     block_ref.assign(m.n_blocks, 0);
     is_free.assign(m.n_blocks, 0);
     grp_free.assign(m.n_blocks / 4 + 1, 0);
@@ -664,7 +666,7 @@ struct Scheduler {
     // where that sampler draws the requested distribution exactly (src/sampling.h spec_exact: top_k 1..K, or top_k
     // off with top_p < 1, rows outside the K candidates sampled here; Codex review 2026-11-04, R03). Other sampled
     // requests decode one token per step on the host sampler, unless they opted into truncation (spec_truncate).
-    static const bool spec_sample = !getenv("SPEC_SAMPLE") || atoi(getenv("SPEC_SAMPLE"));
+    static const bool spec_sample = knob::on(KN::SPEC_SAMPLE);
     if ((d || mtp) && s.req.temperature > 0 &&
         !sampling::spec_exact(s.req.temperature, s.req.top_k, s.req.top_p, m.vtop_k) && !s.req.spec_truncate)
       stat_spec_refused++;
@@ -714,7 +716,7 @@ struct Scheduler {
     cache.erase(id);
   }
 
-  bool redundant_evict = !getenv("SNAP_REDUNDANT") || atoi(getenv("SNAP_REDUNDANT"));  // see redundant_victim
+  bool redundant_evict = knob::on(KN::SNAP_REDUNDANT);  // see redundant_victim
   // LRU order with agent sessions' latest snapshots after everything else (pinned contexts are never candidates).
   static uint64_t evict_key(const PrefixCache::Node& n) { return n.last_used + (n.sess ? 1ull << 62 : 0); }
   // Evict least-recently-used trie leaves until `blocks` blocks and `slots` slots are free.
@@ -774,7 +776,7 @@ struct Scheduler {
   // (X, X-1, X-2, ...) and attn_mpp never found a contiguous 4-page group: 12-22% slower verify steps at 64k
   // (decode_test BENCH_SHUFFLE) and 64k x 4/8 decode 305/352 -> 263/287 tok/s after a 128k run filled the pool.
   // A batch frees a run whose lowest block is popped first, so the hints walk it upwards.
-  int evict_batch = (int)env_knob("EVICT_BATCH", 64, 1, 1 << 24);
+  int evict_batch = (int)knob::strict(KN::EVICT_BATCH);
   int alloc_block(int prefer = -1) {
     if (n_free == 0) {
       evict(std::min<size_t>(evict_batch, m.n_blocks), 0);  // as many as it can
@@ -802,7 +804,7 @@ struct Scheduler {
     return !blocks.empty() && blocks.size() % 4 ? blocks.back() + 1 : -1;
   }
 
-  int fanout_min = getenv("FANOUT_MIN") ? atoi(getenv("FANOUT_MIN")) : 1024;  // shared tokens worth waiting for
+  int fanout_min = knob::i(KN::FANOUT_MIN);  // shared tokens worth waiting for
   bool wait_for_leader(const Seq& s, int P, int cached_blocks) {
     for (auto& r : running) {
       if (!r.prefilling()) continue;
@@ -825,20 +827,20 @@ struct Scheduler {
   // near prompt ends. Two agents with one system prompt and different questions shared 0 cached tokens (examples/,
   // 2026-11-01). A sequence whose KV match runs >= SNAP_BRANCH_MIN tokens past its deepest snapshot snapshots at the
   // branch point (the next sibling resumes there), and front-end hints of at least that many tokens are honoured.
-  int branch_min = (int)env_knob("SNAP_BRANCH_MIN", 256, 0, 1 << 30);  // 0: off
+  int branch_min = (int)knob::strict(KN::SNAP_BRANCH_MIN);  // 0: off
   // Decode snapshots (2026-11-02): a sequence whose request has gen_snap (the front end sets it with thinking off)
   // snapshots while it decodes: whenever a step ends on a block boundary at least SNAP_GEN / 2
   // positions after its last one, and (SNAP_GEN_FORCE) optionally by shortening blocks to land every SNAP_GEN. Before this, a turn's
   // own answer was never cached: the next turn resumed at the previous prompt's end (or, once that snapshot was
   // evicted, the document's) and re-read the answer and tool output (M5 Pro, 16 agents x 4k, 250-word answers: 31%
   // of follow-up prompt tokens cached with 32 snapshots).
-  int snap_gen = (int)env_knob("SNAP_GEN", 128, 0, 1 << 24) / KV_BLOCK * KV_BLOCK;
+  int snap_gen = (int)knob::strict(KN::SNAP_GEN) / KV_BLOCK * KV_BLOCK;
   // Positions to the next decode snapshot boundary for s (0: none).
   // Landing on the boundary (shortening the block that would cross it) only with SNAP_GEN_FORCE=N > 0 and N or more
   // decoders. Off by default: it cost a lone stream 2-6% (M5 Pro fixed prompts, 4k: 76.0 -> 71.6 tok/s) and the
   // Studio fleet 4-6% (conc 16k x16: 571 -> 535 tok/s at 128, 549 at 256), while snapshots taken only when a step
   // happens to end on a block boundary (at most every SNAP_GEN / 2 positions) cost nothing measurable (569 / 577).
-  int snap_force = getenv("SNAP_GEN_FORCE") ? atoi(getenv("SNAP_GEN_FORCE")) : 0;
+  int snap_force = knob::i(KN::SNAP_GEN_FORCE);
   int cur_ndec = 0;  // decoders in the step being planned
   int gen_need(const Seq& s) const {
     if (!s.req.gen_snap || snap_gen <= 0 || !s.decoding() || snap_force <= 0 || cur_ndec < snap_force) return 0;
@@ -863,7 +865,7 @@ struct Scheduler {
     return victim;
   }
 
-  int admit_reserve = (int)env_knob("ADMIT_RESERVE", 512, 0, 1 << 24);  // generated tokens to budget per turn
+  int admit_reserve = (int)knob::strict(KN::ADMIT_RESERVE);  // generated tokens to budget per turn
   bool fits(const Seq& s, const std::vector<int>& path, int depth) {
     long avail = (long)n_free;
     for (auto& [id, n] : cache.nodes)
@@ -889,7 +891,7 @@ struct Scheduler {
   void preempt(size_t i) {
     Seq s = std::move(running[i]);
     running.erase(running.begin() + i);
-    if (debug || getenv("SPILL_DEBUG"))
+    if (debug || knob::raw(KN::SPILL_DEBUG))
       fprintf(stderr, "preempt id%llu at %d tokens (%d generated)\n", (unsigned long long)s.req.id, s.computed, s.generated);
     for (int b : s.blocks) unref_block(b);
     free_slots.push_back(s.slot);
@@ -930,7 +932,7 @@ struct Scheduler {
       // A prompt that fits but whose max_tokens would pass the window gets the room that is left (generation stops
       // there with "length"), as llama.cpp and most OpenAI-style servers do: refusing it failed every feedback round of
       // languages-benchmark at a 30k cap in a 32k window (2026-11-02). CLAMP_MAX_TOKENS=0 restores the refusal.
-      static const bool clamp = !getenv("CLAMP_MAX_TOKENS") || atoi(getenv("CLAMP_MAX_TOKENS")) != 0;
+      static const bool clamp = knob::on(KN::CLAMP_MAX_TOKENS);
       if (clamp && (long)s.req.prompt.size() < limit && (long)s.req.prompt.size() + std::max(0, s.req.max_tokens) > limit)
         s.req.max_tokens = (int)(limit - (long)s.req.prompt.size());
       const long total = (long)s.req.prompt.size() + std::max(0, s.req.max_tokens);
@@ -1018,7 +1020,7 @@ struct Scheduler {
       } else {
         zeros.push_back(s.slot);
       }
-      static const bool sdebug = getenv("SPILL_DEBUG") != nullptr;
+      static const bool sdebug = knob::present(KN::SPILL_DEBUG);
       if (sdebug)
         fprintf(stderr, "admit id%llu: %d tokens, cached %d, %d running, %zu free slots, %zu free blocks\n",
                 (unsigned long long)s.req.id, P, s.computed, (int)running.size(), free_slots.size(), n_free);
@@ -1121,9 +1123,9 @@ struct Scheduler {
   // Pins may hold at most PIN_MAX_SLOTS snapshot slots (default: half of the slots beyond max_running, at least 1) and
   // PIN_MAX_FRAC of the KV pool (0.5): the rest must keep serving running agents and the ordinary prefix cache.
   int pin_max_slots() const {
-    return getenv("PIN_MAX_SLOTS") ? (int)env_knob("PIN_MAX_SLOTS", 0, 0, 1 << 24) : std::max(1, (m.n_slots - max_running) / 2);
+    return knob::raw(KN::PIN_MAX_SLOTS) ? (int)knob::strict(KN::PIN_MAX_SLOTS) : std::max(1, (m.n_slots - max_running) / 2);
   }
-  double pin_max_frac = env_knob_f("PIN_MAX_FRAC", 0.5, 0, 1);
+  double pin_max_frac = knob::strictf(KN::PIN_MAX_FRAC);
 
   void pin_chain(int id, int d) {
     cache.nodes.at(id).pin_snap += d;
@@ -1589,7 +1591,7 @@ struct Scheduler {
     if (use_tree) L = std::min(d->block, tree_nodes);
     for (auto& r : running) r.cdraft.clear(), r.fill = 0;
     if (mtp && copy_on && (!copy_solo || n_dec == 1)) {  // context-copy chains (src/copydraft.h)
-      static const int ng = getenv("COPY_NG") ? atoi(getenv("COPY_NG")) : 3;
+      static const int ng = knob::i(KN::COPY_NG);
       for (auto& r : running) {
         if (!r.decoding() || !r.spec_ok || r.req.temperature > 0) continue;
         r.copy.ng = ng;
@@ -1818,7 +1820,7 @@ struct Scheduler {
         }
       }
       Enc e(g, cb);
-      static const bool skip_draft = getenv("MTP_SKIP_DRAFT") && atoi(getenv("MTP_SKIP_DRAFT"));  // test: junk drafts
+      static const bool skip_draft = knob::on(KN::MTP_SKIP_DRAFT);  // test: junk drafts
       if (!skip_draft) mtp->encode_draft(e, cb, ds, L - 1, folded);
       mtp->ids_fix(e, h2, maxn, any_spec);
       if (mtp->ids_check) mtp->ids_all(e, (int)who.size(), maxn);
@@ -1826,7 +1828,7 @@ struct Scheduler {
       if (m.cb_split && any_spec) m.commit_early(cb);
     }
     {
-      static const bool split_pf = getenv("FN_SPLIT_PF") && atoi(getenv("FN_SPLIT_PF"));
+      static const bool split_pf = knob::on(KN::FN_SPLIT_PF);
       bool pf = false;
       for (auto& w : work) pf |= !w.spec && w.n > 1;
       m.no_split_step = pf && !split_pf;

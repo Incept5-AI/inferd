@@ -208,6 +208,15 @@ The full comparison is in [docs/RESULTS.md](../docs/RESULTS.md).
 
 ## Tuning knobs (environment)
 
+Every knob is registered in `src/core/config.h` with its class (correctness, ops, perf, debug, experiment, tool), its
+kind when it changes outputs (exact, approx, drafter-only, model-defined), its default or default rule, its range and a
+one-line doc. `inferd ... --print-config` (also `decode_test`, `spec_test`, `ds_server`, `glm5f_server`) prints every
+knob as that run resolved it, with a correctness hash, then exits; inferd prints after its warm-up, the test tools after
+their run. An unknown knob-like name in the environment (`DRAFT_BLOK=8`) and a value that does not parse cleanly
+(`W4A8_MAX=64k`, read as 64 as before) get a start-up warning. `--preset exact` (or `INFERD_PRESET=exact`) turns every
+approximation off (`KV8`, `W4A8`, `QA8`, `PF8`, `MOE_QA8`, `ATTN_IQ`, `ANE_UNITS`, ...; the environment still wins);
+`fast`, the default, is today's settings.
+
 `KV8` (default 1), `KV4` (4-bit KV, opt-in, 0: twice the tokens of 8-bit KV at a measured accuracy cost, see above),
 `STATE_BF16` (0.4.2, opt-in, 0: the Gated DeltaNet state stored in bf16, arithmetic still fp32; half the state memory and
 traffic, +3-7% total tok/s at 8-16 agents on the M5 Pro, M6 and Studio, and the M6's slowest 16k first token at 16

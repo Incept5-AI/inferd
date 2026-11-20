@@ -7,6 +7,7 @@
 // rows. Everything is encoded into the caller's command buffer.
 #pragma once
 #include "qwen35.h"
+#include "core/config.h"
 
 struct DynConvArgs { int H, G, group, half_, kp_stride, has_res; };
 struct Top16Args { int V, SH, PS, P0, LO; };
@@ -39,14 +40,14 @@ struct Drafter {
   // (position, kv head), about half the bytes per state slot. Affects only the drafts (verification keeps the output
   // exact): acceptance unchanged (laptop spec_test 12.34 / 6.52 vs 6.56 tokens per cycle), M6 drafter 2.8 -> 2.3 GiB
   // (+0.5 GiB of KV), M5 Pro 4.4 -> 3.1. RING8=0: bf16 rings.
-  bool ring8 = !getenv("RING8") || atoi(getenv("RING8"));
+  bool ring8 = knob::on(KN::RING8);
   size_t slot_ring_bytes() const { return (size_t)ring * Hkv * (ring8 ? D + 4 : D * 2); }  // one slot of one layer's K (or V) ring
   id<MTLComputePipelineState> rk(const char* name) { return g.pso_fc(name, {{30, ring8}}); }  // bytes allocated by the drafter (weights, context rings, scratch) and its rings
   // Inputs for the two phases
   BufRef c_rows[2], c_pos[2], c_tseq[2], c_slot[2], b_tok, b_pos, b_tseq, b_start, b_len, b_spec, b_slot, b_vstart;
 
   // dflt: the widest block without DRAFT_BLOCK (kMaxBlock; MoE targets 8, see the Scheduler constructor)
-  static int env_block(int dflt = kMaxBlock) { return std::clamp(getenv("DRAFT_BLOCK") ? atoi(getenv("DRAFT_BLOCK")) : dflt, 2, kMaxBlock); }
+  static int env_block(int dflt = kMaxBlock) { return std::clamp(knob::i(KN::DRAFT_BLOCK, dflt), 2, kMaxBlock); }
   int max_rows = 0;  // block rows the scratch holds: tgt.spec_rows when set (the scheduler's cap), else max_seqs x kMaxBlock
   Drafter(Gpu& g, Qwen35& tgt, const Checkpoint& ck) : g(g), tgt(tgt) {
     const size_t mem0 = g.dev.currentAllocatedSize;
@@ -79,7 +80,7 @@ struct Drafter {
     }
     // The drafter's layer linears in 4-bit (DRAFT_BITS=8 for 8-bit): half the bytes per cycle, acceptance unchanged
     // (4.06 vs 4.08 tokens/cycle at block 5, 5.71 vs 5.78 at block 8).
-    const int qb = getenv("DRAFT_BITS") ? atoi(getenv("DRAFT_BITS")) : 4;
+    const int qb = knob::i(KN::DRAFT_BITS);
     fc = load_qlinear_bf16_q8(g, ck, {"fc.weight"});
     hproj = load_qlinear_bf16_q8(g, ck, {"candidate_selector.hidden_projection.weight"});
     tgt.flip({&fc, &hproj});
@@ -134,15 +135,15 @@ struct Drafter {
     unary = g.alloc((size_t)BT * 16 * 4);
     {
       const int V = tgt.cfg.vocab;
-      dv = getenv("DRAFT_VOCAB") ? atoi(getenv("DRAFT_VOCAB")) : 0;  // off: on agent text (Studio) acceptance fell 4.46 -> 4.15 (16k) and 5.14 -> 4.62 (64k)
-      tail_lo = getenv("DRAFT_TAIL") ? atoi(getenv("DRAFT_TAIL")) : V == 248320 ? 248032 : V;  // Qwen3.5/3.8 specials from 248044 (tile-aligned)
+      dv = knob::i(KN::DRAFT_VOCAB);  // off: on agent text (Studio) acceptance fell 4.46 -> 4.15 (16k) and 5.14 -> 4.62 (64k)
+      tail_lo = knob::i(KN::DRAFT_TAIL, V == 248320 ? 248032 : V);  // Qwen3.5/3.8 specials from 248044 (tile-aligned)
       if (dv <= 0 || dv >= tail_lo || tail_lo > V) dv = 0;
       if (dv) {
         tlog = g.alloc((size_t)BT * (V - tail_lo) * 2);
       }
     }
     {
-      const int dchunk = getenv("DRAFT_CHUNK") ? atoi(getenv("DRAFT_CHUNK")) : 64;
+      const int dchunk = knob::i(KN::DRAFT_CHUNK);
       const int max_splits = (window + kMaxBlock - 1 + dchunk - 1) / dchunk;
       part = g.alloc((size_t)BT * Hkv * max_splits * 4 * (D + 2) * 4);  // sequences x row instance x splits x GQ
     }
@@ -237,14 +238,14 @@ struct Drafter {
     DqkArgs da{Hq, Hkv, D, ring, (Hq + 2 * Hkv) * D, 1, eps, theta};
     // Keys per drafter attention split: 64 gives 33 one-simdgroup threadgroups per (kv head, sequence, row group)
     // over the 2,048-key window (256: 9; drafter block 4.5 -> 3.8 ms per cycle on the Studio).
-    static const int dchunk = getenv("DRAFT_CHUNK") ? atoi(getenv("DRAFT_CHUNK")) : 64;
+    static const int dchunk = knob::i(KN::DRAFT_CHUNK);
     int span = window + block - 1, chunk = dchunk, splits = (span + chunk - 1) / chunk;
     // DRAFT_SEG: rows past it see the whole block, rows before it only the first DRAFT_SEG (default: the trained size,
     // so the first 8 drafts of a 16-block equal block 8's; 0 = no segment, all rows see the whole block).
-    static const int seg_env = getenv("DRAFT_SEG") ? atoi(getenv("DRAFT_SEG")) : -1;
+    static const int seg_env = knob::i(KN::DRAFT_SEG);
     const int seg = seg_env < 0 ? trained_block : seg_env > 0 ? seg_env : block;
     DattnArgs aa{Hq, Hkv, D, ring, window, splits, chunk, 1.f / sqrtf((float)D), seg >= block ? 1 << 20 : seg};
-    static const int skip = getenv("DRAFT_SKIP") ? atoi(getenv("DRAFT_SKIP")) : 0;  // timing only: 1 attn, 2 MLP, 4 head
+    static const int skip = knob::i(KN::DRAFT_SKIP);  // timing only: 1 attn, 2 MLP, 4 head
     for (int l = 0; l < nl; l++) {
       auto& ly = layers[l];
       // attention sub-block: conv(prepare) -> attention -> conv(finish) + residual
@@ -258,13 +259,13 @@ struct Drafter {
       e.groups(S3(Hq + Hkv, T), S3(D));
       // Rows per instance: 5, 8 (as 2 x 4 across threadgroups unless DRAFT_ATTN_ONE), 12 (3 x 4), 16 (4 x 4). Every
       // row of the block must be covered (block 8 drafted junk at rows 6-8 until 2026-10-30).
-      static const bool grouped = !getenv("DRAFT_ATTN_ONE");
+      static const bool grouped = !knob::present(KN::DRAFT_ATTN_ONE);
       const int dr = block <= 5 ? 5 : block <= 8 ? 8 : block <= 12 ? 12 : 16;
       const int ng = dr == 5 || (dr == 8 && !grouped) ? 1 : dr / 4;
       const char* ak = dr == 5 ? "draft_attn5" : dr == 8 ? (grouped ? "draft_attn8g" : "draft_attn8") :
                        dr == 12 ? "draft_attn12g" : "draft_attn16g";
       // DRAFT_ATTN_MMA (default on): blocks of up to 8 rows on simdgroup matrices (kernels/spec.metal draft_attn_mma)
-      static const bool mma = !getenv("DRAFT_ATTN_MMA") || atoi(getenv("DRAFT_ATTN_MMA"));
+      static const bool mma = knob::on(KN::DRAFT_ATTN_MMA);
       if (mma && dr <= 8 && D == 128 && chunk <= 64 && Hq == 4 * Hkv) {
         e.k(rk(dr == 5 ? "draft_attn_mma5" : "draft_attn_mma8")).buf(0, q).buf(1, kr[l]).buf(2, vr[l])
             .buf(3, b_pos).buf(4, b_start).buf(5, b_len).buf(6, b_slot).buf(7, part).args(8, aa);
@@ -296,7 +297,7 @@ struct Drafter {
     if (skip & 4) return;
     tgt.rmsnorm(e, x, norm, xn, T, H, H, H);
     // Draft logits through the target's lm_head (into the target's logits buffer; the verify pass rewrites it).
-    static const int sh = getenv("TOP16_SHARDS") ? atoi(getenv("TOP16_SHARDS")) : 64;  // 0: one threadgroup per row
+    static const int sh = knob::i(KN::TOP16_SHARDS);  // 0: one threadgroup per row
     if (dv && sh > 0) {
       const int tn = tgt.cfg.vocab - tail_lo;  // views taken here: the target flips lm_head after we are built
       tgt.gemm(e, xn, rows_of(tgt.lm_head, 0, dv), tgt.logits, T, 0);

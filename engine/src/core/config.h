@@ -1,0 +1,655 @@
+// The knob registry (refactor P2, 2026-11-20): every environment knob the engine, its servers and its gate tools read,
+// declared once with its class, its exactness kind (for options that change outputs), its parse rule, its default and
+// range, and a one-line doc. Code reads knobs only through the accessors below (knob::i / on / f / present / strict /
+// raw), never through getenv, so `--print-config` can list every resolved value and correctness_hash() can name the
+// numerics a run used.
+//
+// P2 changes no behaviour: each accessor keeps the parse its call site had (atoi, atoi != 0, presence, the R03
+// range-checked parse) and reads the environment at the same moment the old getenv did (tools setenv knobs at run
+// time, e.g. RESIDENCY in ds_server). Malformed values parse exactly as before; init() only warns about them.
+//
+// Classes (03 §3.1): Correctness changes outputs or numerics; Ops sizes and deploys; Perf moves thresholds and tiles;
+// Debug and Experiment do not belong in production; Tool is read by test tools only; Frontend is read by
+// frontend/serve.py or run.sh (registered so the unknown-knob warning stays quiet).
+// Options (01 §7.1): a Correctness knob says whether it is Exact (no numeric deviation by construction), Approx (an
+// approximation: off in the `exact` preset), DrafterOnly (changes drafts, never outputs) or ModelDefined (the model's
+// own rule, e.g. QSA sparsity).
+//
+// Presets: a preset is a layer under the environment. `fast` is today's defaults (an empty layer) and is the default
+// until P7. `exact` turns every Approx option off. Select with --preset NAME or INFERD_PRESET; it is applied in init()
+// by setting the preset's knobs in the environment where the environment does not already set them.
+#pragma once
+#include <atomic>
+#include <cerrno>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <set>
+#include <string>
+#include <vector>
+
+extern char** environ;
+
+// Range-checked parses for launch-time values (argv and the strict knobs): the whole value must parse and lie in
+// [lo, hi], or the program stops with a message (Codex review 2026-11-03, R03: atoi read "64k" as 64 and "-1" as a huge
+// allocation once cast to size_t).
+inline long long knob_int(const char* name, const char* v, long long lo, long long hi) {
+  char* end = nullptr;
+  errno = 0;
+  const long long x = v ? strtoll(v, &end, 10) : 0;
+  if (!v || !*v || *end || errno || x < lo || x > hi) {
+    fprintf(stderr, "%s=%s: expected an integer in [%lld, %lld]\n", name, v ? v : "", lo, hi);
+    exit(1);
+  }
+  return x;
+}
+inline double knob_num(const char* name, const char* v, double lo, double hi) {
+  char* end = nullptr;
+  const double x = v ? strtod(v, &end) : 0;
+  if (!v || !*v || *end || !std::isfinite(x) || x < lo || x > hi) {
+    fprintf(stderr, "%s=%s: expected a number in [%g, %g]\n", name, v ? v : "", lo, hi);
+    exit(1);
+  }
+  return x;
+}
+
+namespace knob {
+
+enum class Cls : uint8_t { Correctness, Ops, Perf, Debug, Experiment, Tool, Frontend };
+enum class Opt : uint8_t { None, Exact, Approx, DrafterOnly, ModelDefined };
+// Atoi: atoi(value) (no range check; out-of-range values only warn). Flag: atoi(value) != 0. Present: set at all (any
+// value, even 0, turns it on). Str: the string. Atof: atof(value). Int / Num: range-checked, exit on a bad value.
+enum class Parse : uint8_t { Atoi, Flag, Present, Str, Atof, Int, Num };
+struct Def {
+  const char* name;
+  Cls cls;
+  Opt opt;
+  Parse parse;
+  double dflt;       // the default when `rule` is empty
+  const char* rule;  // non-empty: the default depends on the model, machine or launch; the reader supplies it
+  double lo, hi;     // the accepted range (Int/Num: enforced; Atoi/Atof: a warning)
+  const char* help;
+};
+
+constexpr double kBig = 1e18;
+
+// X(NAME, class, option, parse, default, rule, lo, hi, doc)
+// clang-format off
+#define INFERD_KNOBS(X) \
+  /* ---- correctness: options that change outputs or numerics ---- */ \
+  X(KV8, Correctness, Approx, Flag, 1, "on; off for Gemma-4; GLM-5.3 always bf16 latents", 0, 1, "8-bit KV values + a float scale per (slot, kv head); 0 = bf16 KV") \
+  X(KV4, Correctness, Approx, Flag, 0, "", 0, 1, "4-bit KV (needs KV8; Qwen3.5 family with 256-dim heads), Hadamard-rotated") \
+  X(KV4_ROT, Correctness, Approx, Atoi, 3, "", 0, 3, "KV4 rotations: 1 K+q, 2 V, 3 both") \
+  X(ATTN_IQ, Correctness, Approx, Flag, 1, "on unless KV4", 0, 1, "int8 queries in verify attention with KV8") \
+  X(W4A8, Correctness, Approx, Flag, 1, "on; off for GLM-5.3 unless GLM_A8", 0, 1, "int8 activations x 4/8-bit weights for 3..W4A8_MAX rows (weights flipped at load)") \
+  X(FUSE_A8, Correctness, Approx, Atoi, 3, "", 0, 3, "fuse the W4A8 activation quantisation: 0 off, 1 silu_mul_a8, 3 also rmsnorm_a8") \
+  X(QA8, Correctness, Approx, Atoi, -1, "", -1, 1, "int8-activation prefill GEMM on packed 4-bit weights (>= QA8_MIN rows): -1 auto (NAX, not Flash-Next, not with PF8=1; off for GLM-5.3 unless GLM_A8), 0/1 force") \
+  X(PF8, Correctness, Approx, Atoi, -1, "", -1, 1, "rotated int8 prefill GEMM with int8 weight copies: -1 auto (server: by KV room, off where QA8 is on, off for Flash-Next; tools: by machine), 0/1 force") \
+  X(MOE_QA8, Correctness, Approx, Atoi, 1, "1; 0 for GLM-5.3 unless GLM_A8", 0, 1, "int8 activations for routed experts (QA8G) from MOE_QA8_MIN rows") \
+  X(GLM_A8, Correctness, Approx, Flag, 0, "", 0, 1, "GLM-5.3: turn on every int8-activation path (W4A8, QA8, QA8G, PF8)") \
+  X(GLM_ROUTER_BF16, Correctness, Approx, Atoi, 0, "", 0, 1, "GLM-5.3: bf16 router logits instead of fp32") \
+  X(STATE_BF16, Correctness, Approx, Flag, 0, "", 0, 1, "GDN recurrent state in bf16 instead of fp32 (not lossless)") \
+  X(ANE_UNITS, Correctness, Approx, Atoi, 0, "26 on M4 / M4 Pro (<= 20 cores, no NAX), 20 on the 96 GB 30-core M3 Max (27B), 0 elsewhere", 0, 1024, "FFN units split onto the Neural Engine during prefill (fp16 there)") \
+  X(ANE_A8, Correctness, Approx, Flag, 1, "", 0, 1, "ANE split: int8 rotated activations for gate/up") \
+  X(ANE_A8D, Correctness, Approx, Flag, 0, "", 0, 1, "ANE split: int8 activations for down too (overflows on the laptop)") \
+  X(Q4_NATIVE56, Correctness, Exact, Flag, 0, "", 0, 1, "mixed-width linears: keep native 5/6 bits instead of widening to 8 (both exact)") \
+  X(QSA, Correctness, ModelDefined, Flag, 1, "", 0, 1, "Flash-Next QSA sparse-attention indexer (0: every attention layer dense)") \
+  X(QSA_DENSE, Correctness, Approx, Atoi, 0, "", 0, 1, "Flash-Next: every row attends densely (deviation from the model's rule; A/B and timing)") \
+  X(FN_ALLOW_LONG, Correctness, Approx, Flag, 0, "", 0, 1, "Flash-Next: allow contexts past the trained length") \
+  X(NAX_GPU, Correctness, Exact, Flag, 1, "the GPU's Apple10 family (neural accelerators)", 0, 1, "force the NAX (M5+) or no-NAX code paths") \
+  X(MOE_DEDUP, Correctness, Exact, Atoi, 1, "", 0, 1, "MoE: deduplicate repeated expert rows") \
+  X(PREFIX_ANY, Correctness, Exact, Flag, 1, "", 0, 1, "stateless models resume at any trie node") \
+  X(CLAMP_MAX_TOKENS, Correctness, Exact, Flag, 1, "", 0, 1, "clamp a request's max_tokens to the context limit") \
+  X(SPEC_SAMPLE, Correctness, Exact, Flag, 1, "", 0, 1, "speculative sampling for sampled requests (exact up to top-k candidates)") \
+  X(SPEC_TOPK, Correctness, Exact, Atoi, 64, "", 16, 64, "speculative sampling candidates per row: 64, or 16 (16 also when the vocabulary is too wide)") \
+  X(VISION, Correctness, Exact, Flag, 0, "", 0, 1, "the server will take image requests (reserves VISION_MARGIN_GIB)") \
+  X(DRAFT, Correctness, DrafterOnly, Str, 0, "", -kBig, kBig, "DFlash2 drafter checkpoint directory, or \"mtp\" for the model's MTP head") \
+  X(MTP, Correctness, DrafterOnly, Flag, 0, "", 0, 1, "Flash-Next: load the checkpoint's MTP head as the drafter") \
+  X(MTP_FOLD, Correctness, DrafterOnly, Flag, 1, "", 0, 1, "MTP: fold the head's norms into its weights") \
+  X(RING8, Correctness, DrafterOnly, Flag, 1, "", 0, 1, "8-bit drafter context rings") \
+  X(DRAFT_BITS, Correctness, DrafterOnly, Atoi, 4, "", 4, 8, "drafter linears' bits (4 or 8)") \
+  X(DRAFT_VOCAB, Correctness, DrafterOnly, Atoi, 0, "", 0, 1 << 20, "drafter head restricted to the first N vocabulary rows (0 off)") \
+  X(COPY_DRAFT, Correctness, DrafterOnly, Atoi, 1, "", 0, 1, "context-copy drafts") \
+  X(DS_A8, Correctness, Approx, Atoi, 0, "", 0, 1 << 20, "DeepSeek V4.1: int8-activation expert GEMMs from this many rows (0 off)") \
+  X(DS_A8D, Correctness, Approx, Atoi, 0, "", 0, 1 << 20, "DeepSeek V4.1: int8 activations for the down projection too") \
+  X(DS_CED, Correctness, Approx, Atoi, 0, "", 0, 1 << 20, "DeepSeek V4.1: compressed-cache prefill (CED; never cacheable)") \
+  X(DS_ATTN_NAX, Correctness, Approx, Atoi, 16, "", 0, 1 << 20, "DeepSeek V4.1: NAX sparse attention (fp16 P) from this many rows (0 off)") \
+  X(DS_ATTN_PLO, Correctness, Exact, Flag, 0, "", 0, 1, "DeepSeek V4.1: hi/lo split of P in the NAX attention (closer to fp32)") \
+  X(G5_QA8, Correctness, Approx, Flag, 0, "", 0, 1, "GLM-5.3-Flash: int8-activation GEMMs") \
+  X(G5_MMA, Correctness, Approx, Atoi, 0, "", 0, 1 << 20, "GLM-5.3-Flash: g5s_mla_mma prefill attention from this many rows (16 = the fast option; 0 = g5s_mla_mq)") \
+  X(G5_MMA_P16, Correctness, Approx, Flag, 0, "", 0, 1, "GLM-5.3-Flash g5s_mla_mma: bf16 P instead of the hi/lo split") \
+  \
+  /* ---- ops / deployment ---- */ \
+  X(INFERD_HOME, Ops, None, Str, 0, "", -kBig, kBig, "install directory: build/core.metallib is read from here (default .)") \
+  X(INFERD_NOCACHE, Ops, None, Flag, 1, "", 0, 1, "read the checkpoint past the file cache (aligned reads); 0 caches (warns when > 25% of RAM or > 50% of free memory)") \
+  X(INFERD_PRESET, Ops, None, Str, 0, "", -kBig, kBig, "quality preset: fast (today's defaults; the default until P7) or exact") \
+  X(INFERD_MAX_LINE_MIB, Ops, None, Int, 0, "a max_ctx prompt as image rows when there is a tower, 64..4096", 1, 1 << 16, "largest request line (MiB)") \
+  X(INFERD_INBOX_MIB, Ops, None, Int, 0, "max(512, INFERD_MAX_LINE_MIB's default)", 1, 1 << 16, "bytes queued from one client (MiB)") \
+  X(INFERD_OUT_MIB, Ops, None, Int, 64, "", 1, 1 << 16, "bytes queued to one client before it is dropped (MiB)") \
+  X(INFERD_OUT_STALL_S, Ops, None, Num, 30, "", 0.1, 86400, "seconds a client may stall reading before it is dropped") \
+  X(KV_FIT, Ops, None, Flag, 0, "", 0, 1, "an explicit kv_gib over the GPU budget is lowered to fit (default: warn)") \
+  X(KV_MARGIN_GIB, Ops, None, Num, 0, "1.5 GiB, or 12% of budgets above 64 GiB", 0, 1 << 20, "GPU budget headroom left by auto KV sizing") \
+  X(ANE_MARGIN_GIB, Ops, None, Num, 0.5, "", 0, 1 << 20, "GPU budget headroom for the ANE split's surfaces") \
+  X(VISION_MARGIN_GIB, Ops, None, Num, 0, "1 GiB with VISION=1 on budgets up to 64 GiB, else 0", 0, 1 << 20, "GPU budget headroom for the front end's vision tower") \
+  X(PF8_KV_FRAC, Ops, None, Num, 1, "", 0, 64, "PF8 auto: KV room (x max_running x max_ctx) the copies must leave") \
+  X(PREFILL_STEP, Ops, None, Int, 0, "8192 for Flash-Next, else 0", 0, 1 << 20, "rows a step may hold while nothing decodes") \
+  X(RESIDENCY, Ops, None, Atoi, 0, "on with ANE_UNITS > 0 or without neural accelerators, else off", -kBig, kBig, "MTLResidencySet over every buffer") \
+  X(SPILL_DIR, Ops, None, Str, 0, "", -kBig, kBig, "SSD tier directory (off unless set)") \
+  X(SPILL_GIB, Ops, None, Num, 64, "", 0, 1 << 20, "SSD tier quota (GiB)") \
+  X(SPILL_PERSIST, Ops, None, Flag, 0, "", 0, 1, "SSD tier survives restarts") \
+  X(WARMUP, Ops, None, Int, 1, "", 0, 1, "warm-up requests before the socket listens") \
+  X(SPEC_ROWS, Ops, None, Int, 0, "Scheduler::spec_rows_cap(max_running, drafter block)", 0, kBig, "verify rows the drafter scratch, logits and GDN tapes are sized for (0: the old sizing)") \
+  X(DS_SEQ_CAP, Ops, None, Atoi, 0, "max_ctx", -kBig, kBig, "DeepSeek server: tokens per sequence slot") \
+  X(DS_CACHE_SEQS, Ops, None, Atoi, 0, "2 x max_running", -kBig, kBig, "DeepSeek server: finished sequences kept for reuse") \
+  \
+  /* ---- perf: thresholds, tiles and scheduler policy ---- */ \
+  X(CB_SPLIT, Perf, None, Atoi, 0, "16 in inferd, 0 in the test tools", -kBig, kBig, "layers per command buffer (0 = one buffer per step)") \
+  X(W4A8_MAX, Perf, None, Atoi, 256, "256; no-NAX: SG_MIN (or unlimited)", -kBig, kBig, "rows from which multi-row GEMMs leave W4A8 for MLX qmm / QA8") \
+  X(W4A8_TM, Perf, None, Atoi, 0, "", -kBig, kBig, "W4A8 row tile (0: auto, 16 rows at M <= 16)") \
+  X(W4A8_TN, Perf, None, Atoi, 128, "", -kBig, kBig, "W4A8 column tile") \
+  X(W4A8_SPLIT_TILES, Perf, None, Atoi, 0, "480 on >= 60 GPU cores, else 3 x cores", -kBig, kBig, "W4A8 split-K below this many tiles") \
+  X(W4A8_SPLIT_CAP, Perf, None, Atoi, 0, "", -kBig, kBig, "W4A8 split-K cap (0: auto)") \
+  X(QA8_MIN, Perf, None, Atoi, 256, "", -kBig, kBig, "QA8 from this many rows") \
+  X(QA8_TILE, Perf, None, Atoi, -1, "", -1, 6, "QA8 tile (index into kQa8Tiles; -1 per machine)") \
+  X(QA8_RF, Perf, None, Atoi, -1, "", -1, 1, "QA8 rasterisation: 1 row tiles fastest, 0 columns, -1 auto") \
+  X(PF8_MIN, Perf, None, Atoi, 512, "", -kBig, kBig, "PF8 from this many rows") \
+  X(QMV_MAX, Perf, None, Atoi, 2, "", -kBig, kBig, "rows up to which qmv4/qmv8 run (R >= 4 spills registers)") \
+  X(QMV_ROWS, Perf, None, Atoi, 2, "", -kBig, kBig, "rows per qmv dispatch") \
+  X(QMV_NARROW_N, Perf, None, Atoi, 512, "", -kBig, kBig, "outputs below which qmv takes the narrow path") \
+  X(SG_TILES, Perf, None, Atoi, 0, "1 on <= 40 GPU cores, else 0", -kBig, kBig, "no-NAX: 8-row mlx_qmm_sg tiles") \
+  X(SG_MIN, Perf, None, Atoi, 0, "6 with SG_TILES, else 11", -kBig, kBig, "no-NAX: rows from which mlx_qmm_sg runs") \
+  X(SG_BM, Perf, None, Atoi, 32, "", -kBig, kBig, "mlx_qmm_sg tile rows (setting it disables the per-M tile choice)") \
+  X(SG_BK, Perf, None, Atoi, 32, "", -kBig, kBig, "mlx_qmm_sg tile K") \
+  X(SG_BN, Perf, None, Atoi, 32, "", -kBig, kBig, "mlx_qmm_sg tile columns") \
+  X(SG_W, Perf, None, Atoi, 0, "", -kBig, kBig, "mlx_qmm_sg variant") \
+  X(SG_POLICY, Perf, None, Int, 1, "", 0, 1, "no-NAX: draft blocks sized to the SG tiles") \
+  X(WIDE_MIN, Perf, None, Atoi, 1, "", -kBig, kBig, "no-NAX: rows from which qmv_wide runs") \
+  X(WIDE_MAX, Perf, None, Atoi, 0, "5 with SG_TILES, else 10", -kBig, kBig, "no-NAX: rows up to which qmv_wide runs") \
+  X(WIDE_NV, Perf, None, Atoi, 5, "", -kBig, kBig, "qmv_wide values per lane") \
+  X(WIDE_KL, Perf, None, Atoi, 0, "", -kBig, kBig, "qmv_wide lanes (0: 16 up to 3 rows, else 8)") \
+  X(FLASH_ROWS, Perf, None, Atoi, 64, "64; no-NAX: unlimited", -kBig, kBig, "chunk rows from which prefill attention uses MLX flash") \
+  X(CHUNK_TILE_MAX, Perf, None, Atoi, 256, "256; no-NAX: unlimited", -kBig, kBig, "chunks of 9..N rows go to attn_shared key-split tiles") \
+  X(CHUNK_TILE_CTX, Perf, None, Atoi, 0, "", -kBig, kBig, "attn_shared: minimum history") \
+  X(NAX_ROWS, Perf, None, Atoi, 8, "", -kBig, kBig, "verify runs up to this many rows use attn_paged_nax") \
+  X(NAX_TILE, Perf, None, Atoi, 32, "", -kBig, kBig, "attn_paged_nax packed rows (32 or 64)") \
+  X(NAX_MPP, Perf, None, Flag, 1, "", 0, 1, "verify attention on attn_mpp (dh 256, 6:1 GQA)") \
+  X(NAX_MPP32, Perf, None, Flag, 1, "", 0, 1, "attn_mpp 32-row variant") \
+  X(NAX_MPP_MIN, Perf, None, Atoi, 6, "", -kBig, kBig, "attn_mpp from this many rows") \
+  X(ATTN_SPLIT_LEN, Perf, None, Atoi, 256, "256; Flash-Next differs when unset", -kBig, kBig, "attention split: minimum positions per split") \
+  X(ATTN_SPLIT_TGS, Perf, None, Atoi, 1024, "", -kBig, kBig, "attention split: threadgroups to aim for") \
+  X(ATTN_SPLIT_TGS_MPP, Perf, None, Atoi, 128, "", -kBig, kBig, "attention split threadgroups, attn_mpp") \
+  X(ATTN_SPLIT_TGS_MPP32, Perf, None, Atoi, 128, "", -kBig, kBig, "attention split threadgroups, attn_mpp 32-row") \
+  X(ATTN_SPLIT_TGS_ONE, Perf, None, Atoi, 0, "max(128, 2 x GPU cores)", -kBig, kBig, "attention split threadgroups, one row") \
+  X(MOE_V2, Perf, None, Atoi, 0, "4 for Flash-Next, else 8", -kBig, kBig, "MoE v2 kernels up to this many rows") \
+  X(MOE_ROUTER_GEMM, Perf, None, Atoi, 64, "", -kBig, kBig, "35B-A3B router as a GEMM from this many rows (0 off)") \
+  X(MOE_QA8_MIN, Perf, None, Atoi, 9, "", -kBig, kBig, "QA8G from this many rows") \
+  X(MOE_QA8_WM, Perf, None, Atoi, 1, "", -kBig, kBig, "QA8G tile WM") \
+  X(MOE_QA8_WN, Perf, None, Atoi, 2, "", -kBig, kBig, "QA8G tile WN") \
+  X(MOE_SORT_MIN, Perf, None, Atoi, 128, "", -kBig, kBig, "routed rows from which experts are sorted") \
+  X(HC_V2, Perf, None, Atoi, 4, "", -kBig, kBig, "hyper-connection v2 kernels up to this many rows") \
+  X(HC_FUSE_UP, Perf, None, Atoi, 1, "", -kBig, kBig, "rows up to which the HC up-projection is fused") \
+  X(GDN_PF_ALL, Perf, None, Atoi, 1, "", -kBig, kBig, "GDN prefill kernel for every chunk") \
+  X(FN_SPLIT_ROW, Perf, None, Atoi, 128, "", -kBig, kBig, "Flash-Next split rows") \
+  X(FN_MPP, Perf, None, Atoi, 1, "", -kBig, kBig, "Flash-Next attn_mpp path") \
+  X(FN_MPP_MIN, Perf, None, Atoi, 1, "", -kBig, kBig, "Flash-Next attn_mpp from this many rows") \
+  X(FN_SPLIT_MULTI, Perf, None, Atoi, 32, "", -kBig, kBig, "Flash-Next multi-row split") \
+  X(FN_GDN_PF, Perf, None, Atoi, 16, "", -kBig, kBig, "Flash-Next GDN prefill rows") \
+  X(FN_GDN_R, Perf, None, Atoi, 4, "", -kBig, kBig, "Flash-Next GDN rows per threadgroup") \
+  X(FN_ROUTER_GEMM, Perf, None, Atoi, 64, "", -kBig, kBig, "Flash-Next router as a GEMM from this many rows") \
+  X(FN_INJ_NORM, Perf, None, Atoi, 1, "", -kBig, kBig, "Flash-Next fused injection norm") \
+  X(FN_FUSE_IPROJ, Perf, None, Atoi, 1, "", -kBig, kBig, "Flash-Next: QSA index projection fused into in_proj") \
+  X(QSA_SC_MB, Perf, None, Int, 64, "", 1, 1 << 16, "QSA score scratch (MiB)") \
+  X(QSA_GATHER, Perf, None, Atoi, 1, "", -kBig, kBig, "QSA gathered attention") \
+  X(QSA_GATHER_MAX, Perf, None, Atoi, 128, "", -kBig, kBig, "QSA gathered attention: max sequences") \
+  X(QSA_UNION, Perf, None, Atoi, 1, "", -kBig, kBig, "QSA block union") \
+  X(QSA_UNION_MAX, Perf, None, Atoi, 128, "", -kBig, kBig, "QSA block union: max sequences") \
+  X(GLM_SC_MB, Perf, None, Int, 1024, "", 16, 1 << 16, "GLM-5.3 attention score scratch (MiB)") \
+  X(GLM_TC_ROWS, Perf, None, Atoi, 64, "", -kBig, kBig, "GLM-5.3 tensor-core GEMMs (embed_q / unembed_out bf16 copies) from this many rows") \
+  X(GLM_ATTN_TGS, Perf, None, Atoi, 256, "", -kBig, kBig, "GLM-5.3 attention threadgroups to aim for") \
+  X(GLM_IDX_TC, Perf, None, Atoi, 1, "", -kBig, kBig, "GLM-5.3 tensor-op indexer scores") \
+  X(GLM_SMLA_ROWS, Perf, None, Atoi, 64, "", -kBig, kBig, "GLM-5.3 sparse MLA prefill kernel from this many rows") \
+  X(TOP16_SHARDS, Perf, None, Atoi, 64, "", -kBig, kBig, "drafter top-16: shards per row (0: one threadgroup)") \
+  X(DRAFT_BLOCK, Perf, None, Atoi, 16, "16 (8 for MoE targets); clamped to 2..16", -kBig, kBig, "drafter block size") \
+  X(DRAFT_CHUNK, Perf, None, Atoi, 64, "", -kBig, kBig, "drafter context chunk") \
+  X(DRAFT_SEG, Perf, None, Atoi, -1, "", -kBig, kBig, "drafter segment (-1 auto)") \
+  X(DRAFT_TAIL, Perf, None, Atoi, 0, "248032 for the 248320 vocabulary, else the vocabulary", -kBig, kBig, "drafter head rows from which specials start") \
+  X(DRAFT_ATTN_MMA, Perf, None, Flag, 1, "", 0, 1, "drafter attention on simdgroup matrices") \
+  X(MTP_K, Perf, None, Atoi, 3, "", -kBig, kBig, "MTP drafts per cycle") \
+  X(MTP_WIDE, Perf, None, Int, 96, "", 0, 1 << 16, "above this many decoders Flash-Next verifies 3 rows") \
+  X(SPEC_AUTO, Perf, None, Flag, 1, "", 0, 1, "self-tuning draft block per load regime") \
+  X(SPEC_BLOCKS, Perf, None, Str, 0, "", -kBig, kBig, "fixed draft block per decoder count (overrides the tile-aware rule)") \
+  X(SPEC_WIDE, Perf, None, Atoi, 4, "", -kBig, kBig, "above this many decoders the drafter block drops") \
+  X(SPEC_WIDE_ROWS, Perf, None, Int, 32, "", 1, 1 << 16, "verify rows per wide step") \
+  X(SPEC_FILL, Perf, None, Int, 0, "8 without NAX with SG_TILES, else 0", 0, 16, "no-NAX: spare tile rows as extra verify rows") \
+  X(TREE, Perf, None, Int, 16, "16; 0 or 8 by drafter (when unset)", 0, 32, "token-tree verification nodes (single greedy stream)") \
+  X(TREE_SEQS, Perf, None, Int, 1, "", 0, 1 << 16, "sequences that may use trees") \
+  X(TREE_KIDS, Perf, None, Atoi, 4, "", -kBig, kBig, "tree: alternatives per node") \
+  X(TREE_DEPTH, Perf, None, Atoi, 15, "", -kBig, kBig, "tree: maximum depth") \
+  X(TREE_TEMP, Perf, None, Atof, 1.5, "", -kBig, kBig, "tree: selector softmax temperature") \
+  X(TREE_DECAY, Perf, None, Atof, 0, "", -kBig, kBig, "tree: log-probability added per depth") \
+  X(TREE_SLOPE, Perf, None, Atof, 0, "", -kBig, kBig, "tree: temperature slope per block position") \
+  X(COPY_K, Perf, None, Int, 11, "", 0, 15, "context-copy draft length") \
+  X(COPY_CHECK, Perf, None, Atoi, 1, "", -kBig, kBig, "context-copy: check drafts against d1") \
+  X(COPY_TRUST, Perf, None, Atoi, 1 << 30, "", -kBig, kBig, "context-copy: match length to use without d1") \
+  X(COPY_NG, Perf, None, Atoi, 3, "", -kBig, kBig, "context-copy n-gram") \
+  X(COPY_COST, Perf, None, Str, 0, "", -kBig, kBig, "context-copy cost table rows:ms,..") \
+  X(PREFILL_SHORT, Perf, None, Atoi, 2048, "", -kBig, kBig, "prompts up to this many tokens prefill first") \
+  X(PREFILL_PRIO, Perf, None, Atoi, 0, "max_running", -kBig, kBig, "decoders below which prefill takes priority") \
+  X(PREFILL_MIN, Perf, None, Atoi, 0, "", -kBig, kBig, "minimum prefill rows per step") \
+  X(ADMIT_LOOKAHEAD, Perf, None, Atoi, 8, "", -kBig, kBig, "admission look-ahead") \
+  X(ADMIT_AGE, Perf, None, Atoi, 4, "", -kBig, kBig, "admission age") \
+  X(ADMIT_RESERVE, Perf, None, Int, 512, "", 0, 1 << 24, "generated tokens budgeted per admitted turn") \
+  X(EVICT_BATCH, Perf, None, Int, 64, "", 1, 1 << 24, "snapshots evicted per batch") \
+  X(FANOUT_MIN, Perf, None, Atoi, 1024, "", -kBig, kBig, "shared tokens worth waiting for") \
+  X(SNAP_BRANCH_MIN, Perf, None, Int, 256, "", 0, 1 << 30, "snapshot where a prompt branches (0 off)") \
+  X(SNAP_GEN, Perf, None, Int, 128, "", 0, 1 << 24, "decode snapshot interval (rounded down to KV blocks)") \
+  X(PIN_MAX_SLOTS, Perf, None, Int, 0, "max(1, (slots - max_running) / 2)", 0, 1 << 24, "pinned snapshot slots") \
+  X(PIN_MAX_FRAC, Perf, None, Num, 0.5, "", 0, 1, "pinned fraction of the KV pool") \
+  X(ANE_MIN_ROWS, Perf, None, Atoi, 1024, "", -kBig, kBig, "ANE split from this many rows") \
+  X(DS_QMV_ROWS, Perf, None, Atoi, 8, "", -kBig, kBig, "DeepSeek: GEMV up to this many rows") \
+  X(DS_GEMM16_ROWS, Perf, None, Atoi, 16, "", -kBig, kBig, "DeepSeek: bf16 GEMM from this many rows") \
+  X(DS_GATHER_ROWS, Perf, None, Atoi, 64, "", -kBig, kBig, "DeepSeek MoE: gather GEMVs up to this many rows") \
+  X(DS_INDEX_GEMM_ROWS, Perf, None, Atoi, 16, "", -kBig, kBig, "DeepSeek indexer GEMM from this many rows") \
+  X(DS_INDEX_NAX, Perf, None, Atoi, 64, "", -kBig, kBig, "DeepSeek indexer on NAX from this many rows") \
+  X(DS_CONC, Perf, None, Flag, 1, "", 0, 1, "DeepSeek: phase-major kernels on a concurrent encoder (0: serial)") \
+  X(DS_HC_SPLIT, Perf, None, Flag, 0, "", 0, 1, "DeepSeek: split hyper-connection mix (default: one kernel)") \
+  X(DS_ENGRAM_MMAP, Perf, None, Flag, 0, "", 0, 1, "DeepSeek Engram rows by memcpy from a mapping instead of pread") \
+  X(DS_ENGRAM_RESIDENT, Perf, None, Flag, 0, "", 0, 1, "DeepSeek Engram tables held in host memory") \
+  X(DS_NO_PREFETCH, Perf, None, Present, 0, "", 0, 1, "DeepSeek server: no Engram prefetch of the next chunk") \
+  X(G5_QA8_MIN, Perf, None, Atoi, 256, "", -kBig, kBig, "GLM-5.3-Flash QA8 from this many rows") \
+  X(G5_KDA_DV, Perf, None, Atoi, 1, "", -kBig, kBig, "GLM-5.3-Flash KDA value split") \
+  X(HY_ENGRAM_PREFETCH, Perf, None, Flag, 1, "", 0, 1, "Hy4: Engram prefetch") \
+  \
+  /* ---- debug / profiling ---- */ \
+  X(INFERD_DEBUG, Debug, None, Present, 0, "", 0, 1, "scheduler and server debug log") \
+  X(SKIP, Debug, None, Str, 0, "", -kBig, kBig, "skip named parts of a step (timing only; wrong results)") \
+  X(PSO_LOG, Debug, None, Flag, 0, "", 0, 1, "log every pipeline creation") \
+  X(ALLOC_LOG, Debug, None, Present, 0, "", 0, 1, "log GPU allocations >= 1 GiB") \
+  X(ALLOC_LOG_MIB, Debug, None, Atof, 0, "", -kBig, kBig, "log GPU allocations >= N MiB") \
+  X(PROF_KERNELS, Debug, None, Present, 0, "", 0, 1, "per-kernel GPU time") \
+  X(DISPATCH_HIST, Debug, None, Present, 0, "", 0, 1, "dispatch histogram") \
+  X(TAPE_COPY, Debug, None, Flag, 0, "", 0, 1, "every verify step on the tape copy path (outputs must stay byte-identical)") \
+  X(TREE_SKIP, Debug, None, Atoi, 0, "", -kBig, kBig, "tree timing: skip parts") \
+  X(SPILL_DEBUG, Debug, None, Present, 0, "", 0, 1, "SSD tier debug log") \
+  X(SNAP_GEN_FORCE, Debug, None, Atoi, 0, "", -kBig, kBig, "force decode snapshots") \
+  X(MTP_IDS_CHECK, Debug, None, Flag, 0, "", 0, 1, "MTP: check draft ids") \
+  X(MTP_SKIP_DRAFT, Debug, None, Flag, 0, "", 0, 1, "MTP: junk drafts (test)") \
+  X(DRAFT_SKIP, Debug, None, Atoi, 0, "", -kBig, kBig, "drafter timing: 1 attn, 2 MLP, 4 head") \
+  X(MOE_STATS, Debug, None, Atoi, 0, "", -kBig, kBig, "MoE routing statistics") \
+  X(CASCADE_STATS, Debug, None, Present, 0, "", 0, 1, "cascade attention statistics") \
+  X(ANE_DEBUG, Debug, None, Present, 0, "", 0, 1, "ANE split output checks") \
+  X(ANE_PROF, Debug, None, Flag, 0, "", 0, 1, "ANE split timing") \
+  X(NAX_X, Debug, None, Str, 0, "", -kBig, kBig, "attention timing experiments (wrong results)") \
+  X(NAX_VPRE, Debug, None, Present, 0, "", 0, 1, "attention timing experiment") \
+  X(DUMP_LAYERS, Debug, None, Str, 0, "", -kBig, kBig, "decode_test: residuals after these layers") \
+  X(DUMP_FILE, Debug, None, Str, 0, "", -kBig, kBig, "decode_test: DUMP_LAYERS output file") \
+  X(G5_PROF, Debug, None, Flag, 0, "", 0, 1, "GLM-5.3-Flash per-section timing") \
+  X(G5_LAYERS, Debug, None, Atoi, 0, "all layers", -kBig, kBig, "GLM-5.3-Flash: run only the first N layers") \
+  X(G5_DUMP, Debug, None, Str, 0, "", -kBig, kBig, "GLM-5.3-Flash dump file") \
+  X(G5_SKIP, Debug, None, Str, 0, "", -kBig, kBig, "GLM-5.3-Flash: skip named parts") \
+  X(DS_PROF, Debug, None, Present, 0, "", 0, 1, "DeepSeek per-section timing") \
+  X(HY4_LAYERS, Debug, None, Atoi, 0, "all layers", -kBig, kBig, "Hy4: run only the first N layers") \
+  X(HY4_DUMP, Debug, None, Str, 0, "", -kBig, kBig, "Hy4 dump file") \
+  X(HY4_DUMP_LAST, Debug, None, Flag, 0, "", 0, 1, "Hy4: dump the last row only") \
+  X(HY4_TEACH, Debug, None, Str, 0, "", -kBig, kBig, "Hy4: teacher-forced residual file") \
+  \
+  /* ---- experiments and kill switches (03 C2: delete after a release) ---- */ \
+  X(ATTN_V1, Experiment, None, Present, 0, "", 0, 1, "the old attention kernels") \
+  X(NO_NAX_ATTN, Experiment, None, Present, 0, "", 0, 1, "no attn_paged_nax") \
+  X(DEFER_SPLIT, Experiment, None, Flag, 0, "", 0, 1, "deferred split-K") \
+  X(CASCADE, Experiment, None, Flag, 0, "", 0, 1, "cascade attention") \
+  X(CASCADE_MIN, Experiment, None, Atoi, 64, "", -kBig, kBig, "cascade attention from this many shared tokens") \
+  X(CASCADE_TGS, Experiment, None, Atoi, 256, "", -kBig, kBig, "cascade attention threadgroups") \
+  X(QMVT_MAX, Experiment, None, Atoi, 0, "", -kBig, kBig, "qmvt4 up to this many rows (slower than MLX qmm)") \
+  X(QMST, Experiment, None, Atoi, 0, "", -kBig, kBig, "qmst split-K GEMV") \
+  X(QMST_MAX, Experiment, None, Atoi, 16, "", -kBig, kBig, "qmst up to this many rows") \
+  X(QMST_NSG, Experiment, None, Atoi, 2, "", -kBig, kBig, "qmst simdgroups") \
+  X(QMST_TGS, Experiment, None, Atoi, 6, "", -kBig, kBig, "qmst threadgroups per core") \
+  X(QMST_SPREAD, Experiment, None, Atoi, 1, "", -kBig, kBig, "qmst spread") \
+  X(LANE, Experiment, None, Atoi, 0, "", -kBig, kBig, "lane GEMV kernels") \
+  X(LANE_MAX, Experiment, None, Atoi, 16, "", -kBig, kBig, "lane up to this many rows") \
+  X(LANE_MIN, Experiment, None, Atoi, 2, "", -kBig, kBig, "lane from this many rows") \
+  X(LANE_SK, Experiment, None, Atoi, 0, "", -kBig, kBig, "lane split-K (0: by tile count)") \
+  X(PF8_HC, Experiment, None, Flag, 0, "", 0, 1, "PF8 for the hyper-connection projections") \
+  X(PF8_TILE, Experiment, None, Atoi, 0, "", -kBig, kBig, "PF8 tile: 0 128x128, 1 64x128, 2 128x64") \
+  X(W4A8_NSG, Experiment, None, Atoi, 4, "", -kBig, kBig, "W4A8 simdgroups per tile") \
+  X(W4A8_NSGW, Experiment, None, Atoi, 4, "", -kBig, kBig, "W4A8 simdgroups for 32/64-row tiles") \
+  X(FN_GQMM_BM, Experiment, None, Atoi, 0, "", -kBig, kBig, "Flash-Next gathered qmm tile rows") \
+  X(FN_GQMM_SFX, Experiment, None, Str, 0, "", -kBig, kBig, "Flash-Next gathered qmm kernel variant suffix") \
+  X(FN_QSA_SPLITS, Experiment, None, Atoi, 0, "", -kBig, kBig, "Flash-Next QSA splits") \
+  X(FN_SPLIT_PF, Experiment, None, Flag, 0, "", 0, 1, "Flash-Next: split prompt steps into command buffers too") \
+  X(DRAFT_ATTN_ONE, Experiment, None, Present, 0, "", 0, 1, "drafter attention one row per threadgroup") \
+  X(PREFILL_PRIORITY, Experiment, None, Flag, 1, "", 0, 1, "old prefill priority rule") \
+  X(SNAP_REDUNDANT, Experiment, None, Flag, 1, "", 0, 1, "evict redundant snapshots first") \
+  X(SPEC_FILL_PRIO, Experiment, None, Int, 1, "", 0, 1, "SPEC_FILL rows by priority") \
+  X(TREE_GPU, Experiment, None, Flag, 0, "", 0, 1, "build token trees on the GPU") \
+  X(COPY_SOLO, Experiment, None, Flag, 0, "", 0, 1, "context-copy for a lone decoder only") \
+  X(DS_ATTN2, Experiment, None, Present, 0, "", 0, 1, "DeepSeek: the first (barrier per key) attention kernel") \
+  X(DS_ATTN_MMA_ROWS, Experiment, None, Atoi, 0, "", -kBig, kBig, "DeepSeek simdgroup-matrix attention from this many rows (3.5x slower)") \
+  X(DS_NAIVE_INDEX, Experiment, None, Present, 0, "", 0, 1, "DeepSeek: naive indexer") \
+  X(DS_NO_BF16_GEMM, Experiment, None, Present, 0, "", 0, 1, "DeepSeek: no bf16 GEMMs") \
+  X(G5_NO_QMV, Experiment, None, Present, 0, "", 0, 1, "GLM-5.3-Flash: no qmv") \
+  X(G5_HOST_MOE, Experiment, None, Present, 0, "", 0, 1, "GLM-5.3-Flash: MoE on the host") \
+  X(G5_HC_OLD, Experiment, None, Present, 0, "", 0, 1, "GLM-5.3-Flash: old HC kernels") \
+  X(G5_IDX_SCALAR, Experiment, None, Present, 0, "", 0, 1, "GLM-5.3-Flash: scalar indexer") \
+  X(G5_TOP_BISECT, Experiment, None, Present, 0, "", 0, 1, "GLM-5.3-Flash: bisection top-k instead of radix") \
+  X(G5_OLD_ATTN, Experiment, None, Present, 0, "", 0, 1, "GLM-5.3-Flash: old attention kernel") \
+  X(G5_MMA_LAZY, Experiment, None, Flag, 0, "", 0, 1, "GLM-5.3-Flash g5s_mla_mma lazy rescale") \
+  X(G5_ROUTER_OLD, Experiment, None, Present, 0, "", 0, 1, "GLM-5.3-Flash: old router") \
+  X(G5_NO_SNAP, Experiment, None, Present, 0, "", 0, 1, "GLM-5.3-Flash server: no snapshots") \
+  X(GLM_ATTN_MMA, Experiment, None, Atoi, 1, "", -kBig, kBig, "GLM-5.3 key-split decode attention") \
+  X(HY_HOST_MOE, Experiment, None, Flag, 0, "", 0, 1, "Hy4: MoE on the host") \
+  \
+  /* ---- test tools only ---- */ \
+  X(A8, Tool, None, Flag, 0, "", 0, 1, "ane_probe: int8 activations") \
+  X(BENCH_SHARED, Tool, None, Atoi, 0, "", -kBig, kBig, "decode_test bench: shared prefix tokens") \
+  X(BENCH_SHUFFLE, Tool, None, Present, 0, "", 0, 1, "decode_test bench: scattered KV blocks") \
+  X(BENCH_VARIANTS, Tool, None, Str, 0, "", -kBig, kBig, "decode_test bench: SKIP variants") \
+  X(COUNT_DISPATCHES, Tool, None, Present, 0, "", 0, 1, "decode_test: dispatches per step") \
+  X(STEP_TIMES, Tool, None, Flag, 0, "", 0, 1, "decode_test: per-step times") \
+  X(FN_GEMM_VARIANTS, Tool, None, Str, 0, "", -kBig, kBig, "fn_gemm variants") \
+  X(QSA_STATS_STEPS, Tool, None, Present, 0, "", 0, 1, "qsa_stats per-step times") \
+  X(SKIP_DRAFT, Tool, None, Present, 0, "", 0, 1, "spec_test: no drafter") \
+  X(SPEC_LENS, Tool, None, Str, 0, "", -kBig, kBig, "spec_test prompt lengths") \
+  X(SPEC_OUT, Tool, None, Str, 0, "", -kBig, kBig, "spec_test output file") \
+  X(SPEC_PROF, Tool, None, Present, 0, "", 0, 1, "spec_test cycle profile") \
+  X(SPEC_REF, Tool, None, Str, 0, "", -kBig, kBig, "spec_test reference outputs") \
+  X(SPEC_STRICT, Tool, None, Flag, 0, "", 0, 1, "spec_test: fail on divergence") \
+  X(SPEC_TRACE, Tool, None, Str, 0, "", -kBig, kBig, "spec_test trace file") \
+  X(SPLIT_DRAFT, Tool, None, Present, 0, "", 0, 1, "spec_test: chain run with the tree's split") \
+  X(TMPDIR, Tool, None, Str, 0, "", -kBig, kBig, "temporary directory") \
+  X(TREE_SIM, Tool, None, Str, 0, "", -kBig, kBig, "spec_test tree simulation budgets") \
+  X(TREE_SIM_DUMP, Tool, None, Str, 0, "", -kBig, kBig, "spec_test tree simulation dump") \
+  X(TREE_SIM_KIDS, Tool, None, Str, 0, "", -kBig, kBig, "spec_test tree simulation kids") \
+  X(TREE_SIM_TEMPS, Tool, None, Str, 0, "", -kBig, kBig, "spec_test tree simulation temperatures") \
+  X(WEIGHTS_TEST_METALLIB, Tool, None, Str, 0, "", -kBig, kBig, "weights_test metallib") \
+  X(WEIGHTS_TEST_VERBOSE, Tool, None, Present, 0, "", 0, 1, "weights_test: keep the children's stderr") \
+  X(G5_SKIPS, Tool, None, Str, 0, "", -kBig, kBig, "glm5f_test SKIP sets") \
+  X(G5_LASTDEC, Tool, None, Present, 0, "", 0, 1, "glm5f_test last decode") \
+  \
+  /* ---- read by frontend/serve.py and run.sh (registered for the unknown-knob check) ---- */ \
+  X(INFERD_API_KEY, Frontend, None, Str, 0, "", -kBig, kBig, "front end") X(INFERD_EQUIVALENT, Frontend, None, Str, 0, "", -kBig, kBig, "run.sh") \
+  X(INFERD_EVENT_QUEUE, Frontend, None, Str, 0, "", -kBig, kBig, "front end") X(INFERD_EVENT_TIMEOUT, Frontend, None, Str, 0, "", -kBig, kBig, "front end") \
+  X(INFERD_GEN_SNAP, Frontend, None, Str, 0, "", -kBig, kBig, "front end") X(INFERD_HOST, Frontend, None, Str, 0, "", -kBig, kBig, "front end") \
+  X(INFERD_IMAGE_DECODE, Frontend, None, Str, 0, "", -kBig, kBig, "front end") X(INFERD_IMAGE_DECODE_TIMEOUT, Frontend, None, Str, 0, "", -kBig, kBig, "front end") \
+  X(INFERD_IMAGE_FILES, Frontend, None, Str, 0, "", -kBig, kBig, "front end") X(INFERD_IMAGE_MAX_COUNT, Frontend, None, Str, 0, "", -kBig, kBig, "front end") \
+  X(INFERD_IMAGE_REQ_BYTES, Frontend, None, Str, 0, "", -kBig, kBig, "front end") X(INFERD_IMAGE_REQ_PIXELS, Frontend, None, Str, 0, "", -kBig, kBig, "front end") \
+  X(INFERD_IMAGE_URLS, Frontend, None, Str, 0, "", -kBig, kBig, "front end") X(INFERD_LOGS, Frontend, None, Str, 0, "", -kBig, kBig, "run.sh") \
+  X(INFERD_MACOS, Frontend, None, Str, 0, "", -kBig, kBig, "run.sh") X(INFERD_MAX_BODY_MB, Frontend, None, Str, 0, "", -kBig, kBig, "front end") \
+  X(INFERD_MAX_CONTEXT_MB, Frontend, None, Str, 0, "", -kBig, kBig, "front end") X(INFERD_MAX_CONTEXTS, Frontend, None, Str, 0, "", -kBig, kBig, "front end") \
+  X(INFERD_MAX_INFLIGHT, Frontend, None, Str, 0, "", -kBig, kBig, "front end") X(INFERD_MAX_INFLIGHT_MB, Frontend, None, Str, 0, "", -kBig, kBig, "front end") \
+  X(INFERD_MAX_MESSAGES, Frontend, None, Str, 0, "", -kBig, kBig, "front end") X(INFERD_MAX_MODEL_LEN, Frontend, None, Str, 0, "", -kBig, kBig, "front end") \
+  X(INFERD_MAX_N, Frontend, None, Str, 0, "", -kBig, kBig, "front end") X(INFERD_MAX_OUTPUT_TOKENS, Frontend, None, Str, 0, "", -kBig, kBig, "front end") \
+  X(INFERD_MAX_PREPROCESS, Frontend, None, Str, 0, "", -kBig, kBig, "front end") X(INFERD_MAX_PROMPT_CHARS, Frontend, None, Str, 0, "", -kBig, kBig, "front end") \
+  X(INFERD_MAX_PROMPT_TOKENS, Frontend, None, Str, 0, "", -kBig, kBig, "front end") X(INFERD_MAX_SESSIONS, Frontend, None, Str, 0, "", -kBig, kBig, "front end") \
+  X(INFERD_MODEL_NAMES, Frontend, None, Str, 0, "", -kBig, kBig, "front end") X(INFERD_MODELS, Frontend, None, Str, 0, "", -kBig, kBig, "run.sh") \
+  X(INFERD_PREPROCESS_WAIT, Frontend, None, Str, 0, "", -kBig, kBig, "front end") X(INFERD_RAM_GB, Frontend, None, Str, 0, "", -kBig, kBig, "run.sh") \
+  X(INFERD_RETRY_AFTER, Frontend, None, Str, 0, "", -kBig, kBig, "front end") X(INFERD_RUN_DIR, Frontend, None, Str, 0, "", -kBig, kBig, "run.sh") \
+  X(INFERD_SESSION_TTL, Frontend, None, Str, 0, "", -kBig, kBig, "front end") X(INFERD_STRICT_MODEL, Frontend, None, Str, 0, "", -kBig, kBig, "front end") \
+  X(INFERD_TOKCACHE_MB, Frontend, None, Str, 0, "", -kBig, kBig, "front end") X(INFERD_TRUST_REQUEST_CHAT_TEMPLATE, Frontend, None, Str, 0, "", -kBig, kBig, "front end") \
+  X(INFERD_URL, Frontend, None, Str, 0, "", -kBig, kBig, "front end") X(INFERD_VENV, Frontend, None, Str, 0, "", -kBig, kBig, "run.sh")
+// clang-format on
+
+enum class K : uint16_t {
+#define KN_ENUM(n, ...) n,
+  INFERD_KNOBS(KN_ENUM)
+#undef KN_ENUM
+      kCount
+};
+inline constexpr Def kDefs[] = {
+#define KN_DEF(n, c, o, p, d, r, lo, hi, h) {#n, Cls::c, Opt::o, Parse::p, (double)(d), r, (double)(lo), (double)(hi), h},
+    INFERD_KNOBS(KN_DEF)
+#undef KN_DEF
+};
+constexpr size_t kN = (size_t)K::kCount;
+static_assert(sizeof(kDefs) / sizeof(kDefs[0]) == kN);
+inline const Def& def(K k) { return kDefs[(size_t)k]; }
+
+// What a run resolved: 0 never read, 1 read as a string, 2 resolved to `v`, 3 resolved from a reader-supplied default.
+struct Seen {
+  std::atomic<uint8_t> how{0};
+  std::atomic<double> v{0};
+};
+inline Seen g_seen[kN];
+inline std::string g_program = "tool";   // "inferd" for the server (CB_SPLIT's default)
+inline std::string g_preset = "fast";
+inline std::set<std::string> g_from_preset;  // knobs the preset layer set
+inline bool g_print = false;
+
+inline void note(K k, double v, bool ctx = false) {
+  g_seen[(size_t)k].v.store(v, std::memory_order_relaxed);
+  g_seen[(size_t)k].how.store(ctx ? 3 : 2, std::memory_order_relaxed);
+}
+inline const char* env(K k) { return getenv(def(k).name); }
+
+// ---- accessors: each is exactly one of the old idioms ----
+// raw(): getenv. set(): getenv != nullptr (an override check).
+inline const char* raw(K k) {
+  uint8_t z = 0;
+  g_seen[(size_t)k].how.compare_exchange_strong(z, 1, std::memory_order_relaxed);
+  return env(k);
+}
+inline bool set(K k) { return raw(k) != nullptr; }
+// i(): getenv ? atoi : default.
+inline int i(K k, int dflt, bool ctx = true) {
+  const char* v = env(k);
+  const int r = v ? atoi(v) : dflt;
+  note(k, r, !v && ctx);
+  return r;
+}
+inline int i(K k) { return i(k, (int)def(k).dflt, false); }
+// on(): getenv ? atoi != 0 : default (covers `getenv && atoi` with default 0 and `!getenv || atoi` with default 1).
+inline bool on(K k, bool dflt, bool ctx = true) {
+  const char* v = env(k);
+  const bool r = v ? atoi(v) != 0 : dflt;
+  note(k, r, !v && ctx);
+  return r;
+}
+inline bool on(K k) { return on(k, def(k).dflt != 0, false); }
+// f(): getenv ? atof : default.
+inline double f(K k, double dflt, bool ctx = true) {
+  const char* v = env(k);
+  const double r = v ? atof(v) : dflt;
+  note(k, r, !v && ctx);
+  return r;
+}
+inline double f(K k) { return f(k, def(k).dflt, false); }
+// present(): set to anything (even 0) turns it on.
+inline bool present(K k) {
+  const bool r = env(k) != nullptr;
+  note(k, r);
+  return r;
+}
+// strict(): the R03 range-checked parse (env_knob); exit on a bad value. Range from the registry unless given.
+inline long long strict(K k, long long dflt, long long lo, long long hi, bool ctx = true) {
+  const char* v = env(k);
+  const long long r = v ? knob_int(def(k).name, v, lo, hi) : dflt;
+  note(k, (double)r, !v && ctx);
+  return r;
+}
+inline long long strict(K k, long long dflt) { return strict(k, dflt, (long long)def(k).lo, (long long)def(k).hi); }
+inline long long strict(K k) { return strict(k, (long long)def(k).dflt, (long long)def(k).lo, (long long)def(k).hi, false); }
+inline double strictf(K k, double dflt, bool ctx = true) {
+  const char* v = env(k);
+  const double r = v ? knob_num(def(k).name, v, def(k).lo, def(k).hi) : dflt;
+  note(k, r, !v && ctx);
+  return r;
+}
+inline double strictf(K k) { return strictf(k, def(k).dflt, false); }
+// text(): the value as given, or the registry default as text (spill content ids keep their exact strings).
+inline std::string text(K k, const char* dflt) {
+  const char* v = raw(k);
+  return v ? v : dflt;
+}
+
+inline bool is_server() { return g_program == "inferd"; }
+
+// ---- presets ----
+struct PresetSet { const char* knob; const char* value; };
+// exact: every Approx option off (01 §7.1, 04 §2.1). Model-defined sparsity stays as the model has it.
+inline const std::vector<PresetSet>& preset_exact() {
+  static const std::vector<PresetSet> p = {
+      {"KV8", "0"}, {"KV4", "0"}, {"ATTN_IQ", "0"}, {"W4A8", "0"}, {"QA8", "0"}, {"PF8", "0"}, {"MOE_QA8", "0"},
+      {"GLM_A8", "0"}, {"GLM_ROUTER_BF16", "0"}, {"STATE_BF16", "0"}, {"ANE_UNITS", "0"}, {"QSA_DENSE", "0"},
+      {"FN_ALLOW_LONG", "0"}, {"DS_A8", "0"}, {"DS_A8D", "0"}, {"DS_CED", "0"}, {"DS_ATTN_NAX", "0"}, {"G5_QA8", "0"},
+      {"G5_MMA", "0"}, {"G5_MMA_P16", "0"}};
+  return p;
+}
+// fast: today's defaults (an empty layer). P7 decides what it holds once every option has a measured cost.
+inline const std::vector<PresetSet>& preset_fast() {
+  static const std::vector<PresetSet> p = {};
+  return p;
+}
+
+inline int find(const std::string& name) {
+  for (size_t j = 0; j < kN; j++)
+    if (name == kDefs[j].name) return (int)j;
+  return -1;
+}
+inline const char* cls_name(Cls c) {
+  static const char* n[] = {"correctness", "ops", "perf", "debug", "experiment", "tool", "frontend"};
+  return n[(int)c];
+}
+inline const char* opt_name(Opt o) {
+  static const char* n[] = {"-", "exact", "approx", "drafter-only", "model-defined"};
+  return n[(int)o];
+}
+
+// A value as the reader would parse it, as text ("" when it would not parse for a strict knob).
+inline std::string fmt_num(double x) {
+  char b[64];
+  if (x == std::floor(x) && std::fabs(x) < 1e15) snprintf(b, sizeof b, "%lld", (long long)x);
+  else snprintf(b, sizeof b, "%g", x);
+  return b;
+}
+inline std::string value_text(size_t j, std::string* source = nullptr) {
+  const Def& d = kDefs[j];
+  const char* e = getenv(d.name);
+  const uint8_t how = g_seen[j].how.load(std::memory_order_relaxed);
+  auto src = [&](const char* s) { if (source) *source = s; };
+  if (how >= 2) {
+    src(e ? (g_from_preset.count(d.name) ? "preset" : "env") : how == 3 ? "resolved" : "default");
+    const double v = g_seen[j].v.load(std::memory_order_relaxed);
+    return fmt_num(v);
+  }
+  if (e) {
+    src(g_from_preset.count(d.name) ? "preset" : "env");
+    switch (d.parse) {
+      case Parse::Str: return e;
+      case Parse::Present: return "1";
+      case Parse::Flag: return atoi(e) != 0 ? "1" : "0";
+      case Parse::Atoi: return fmt_num(atoi(e));
+      case Parse::Atof: return fmt_num(atof(e));
+      case Parse::Int: case Parse::Num: {
+        char* end = nullptr;
+        const double x = strtod(e, &end);
+        return *e && !*end ? fmt_num(x) : std::string("invalid:") + e;
+      }
+    }
+  }
+  if (*d.rule) { src("auto"); return "auto"; }
+  src("default");
+  if (d.parse == Parse::Str) return "-";
+  return fmt_num(d.dflt);
+}
+
+// FNV-1a over name=value of every Correctness knob, in registry order: names the numerics of a run (logs, spill
+// geometry and the gate's dumps from P3 on).
+inline std::string correctness_hash() {
+  uint64_t h = 1469598103934665603ull;
+  for (size_t j = 0; j < kN; j++) {
+    if (kDefs[j].cls != Cls::Correctness) continue;
+    const std::string s = std::string(kDefs[j].name) + "=" + value_text(j) + ";";
+    for (unsigned char c : s) { h ^= c; h *= 1099511628211ull; }
+  }
+  char b[20];
+  snprintf(b, sizeof b, "%016llx", (unsigned long long)h);
+  return b;
+}
+
+// Every knob: name, value, source (default / resolved / auto / env / preset), class, option kind, doc.
+// "auto" = a context-dependent default the run never needed (its rule follows in the doc column).
+inline void print_config(FILE* o = stdout) {
+  fprintf(o, "# inferd config: program %s, preset %s, %zu knobs\n", g_program.c_str(), g_preset.c_str(), kN);
+  fprintf(o, "# correctness_hash %s\n", correctness_hash().c_str());
+  fprintf(o, "# name\tvalue\tsource\tclass\toption\tdoc\n");
+  for (size_t j = 0; j < kN; j++) {
+    const Def& d = kDefs[j];
+    std::string src;
+    const std::string v = value_text(j, &src);
+    fprintf(o, "%s\t%s\t%s\t%s\t%s\t%s%s%s%s\n", d.name, v.c_str(), src.c_str(), cls_name(d.cls), opt_name(d.opt), d.help,
+            *d.rule ? " [default: " : "", d.rule, *d.rule ? "]" : "");
+  }
+}
+inline void print_if_requested() {
+  if (!g_print) return;
+  print_config(stdout);
+  fflush(stdout);
+  exit(0);
+}
+
+// Environment names that look like knobs but are not registered (a typo silently did nothing): a warning per name.
+inline void warn_unknown() {
+  std::set<std::string> prefixes;
+  for (size_t j = 0; j < kN; j++) {
+    const std::string n = kDefs[j].name;
+    const size_t u = n.find('_');
+    if (u != std::string::npos && u > 0) prefixes.insert(n.substr(0, u));
+  }
+  prefixes.erase("NO");  // NO_NAX_ATTN; NO_PROXY and friends are not ours
+  for (char** e = environ; e && *e; e++) {
+    const std::string kv = *e;
+    const size_t eq = kv.find('=');
+    const std::string n = kv.substr(0, eq);
+    if (find(n) >= 0) continue;
+    const size_t u = n.find('_');
+    if (u == std::string::npos || !prefixes.count(n.substr(0, u))) continue;
+    fprintf(stderr, "inferd: warning: %s is not a known knob (ignored; --print-config lists them)\n", n.c_str());
+  }
+}
+// Values that the reader will parse leniently (atoi/atof) but that are not clean numbers or lie outside the registered
+// range: a warning, since the old parse stays (P2 changes no behaviour). Strict knobs exit when read, as before.
+inline void warn_values() {
+  for (size_t j = 0; j < kN; j++) {
+    const Def& d = kDefs[j];
+    const char* e = getenv(d.name);
+    if (!e || (d.parse != Parse::Atoi && d.parse != Parse::Flag && d.parse != Parse::Atof)) continue;
+    char* end = nullptr;
+    const double x = strtod(e, &end);
+    if (!*e || *end || (d.parse != Parse::Atof && x != std::floor(x)))
+      fprintf(stderr, "inferd: warning: %s=%s is not a clean %s; read as %s\n", d.name, e,
+              d.parse == Parse::Atof ? "number" : "integer", d.parse == Parse::Atof ? fmt_num(atof(e)).c_str() : fmt_num(atoi(e)).c_str());
+    else if (x < d.lo || x > d.hi)
+      fprintf(stderr, "inferd: warning: %s=%s is outside [%s, %s]\n", d.name, e, fmt_num(d.lo).c_str(), fmt_num(d.hi).c_str());
+  }
+}
+
+// Called first in main(): takes --print-config and --preset NAME (or --preset=NAME) out of argv, applies the preset
+// layer, and warns about unknown knob names and malformed values. `program` is "inferd" for the server.
+inline void init(int& argc, char** argv, const char* program) {
+  g_program = program;
+  const char* pe = getenv("INFERD_PRESET");
+  std::string preset = pe && *pe ? pe : "fast";
+  int w = 1;
+  for (int r = 1; r < argc; r++) {
+    const std::string a = argv[r];
+    if (a == "--print-config") { g_print = true; continue; }
+    if (a == "--preset" && r + 1 < argc) { preset = argv[++r]; continue; }
+    if (a.rfind("--preset=", 0) == 0) { preset = a.substr(9); continue; }
+    argv[w++] = argv[r];
+  }
+  argc = w;
+  argv[argc] = nullptr;
+  const std::vector<PresetSet>* layer = preset == "fast" ? &preset_fast() : preset == "exact" ? &preset_exact() : nullptr;
+  if (!layer) { fprintf(stderr, "inferd: unknown preset %s (fast or exact)\n", preset.c_str()); exit(1); }
+  g_preset = preset;
+  for (auto& s : *layer)
+    if (!getenv(s.knob)) { setenv(s.knob, s.value, 0); g_from_preset.insert(s.knob); }
+  warn_unknown();
+  warn_values();
+}
+
+}  // namespace knob
+using KN = knob::K;  // in code: knob::i(KN::KV8). (A global K clashes with Foundation's generics.)

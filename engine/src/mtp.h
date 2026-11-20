@@ -20,6 +20,7 @@
 // Positions >= c written by draft passes are provisional: step 4 rewrites them.
 #pragma once
 #include "qwen35.h"
+#include "core/config.h"
 
 struct Mtp {
   Gpu& g;
@@ -40,16 +41,16 @@ struct Mtp {
   // verify step, or the greedy argmax after a prompt). Its logits are taken there: d1 and the MTP state per slot,
   // so the next cycle starts at pass 1 (one MTP layer pass fewer per cycle). The host only uses a fold when the
   // sequence's staged token is the one the GPU assumed (Seq::mtp_fold).
-  bool fold = !getenv("MTP_FOLD") || atoi(getenv("MTP_FOLD"));
+  bool fold = knob::on(KN::MTP_FOLD);
   BufRef flog;            // the fold's logits [max_seqs, vocab]
   BufRef xs, d1s;         // per slot: the folded row's MTP output [HH] and its argmax
   BufRef lastp;           // per main sequence: 1 = its last row is a completed greedy prompt (next = the target's argmax)
   std::vector<Qwen35::BatchState> passes;
-  bool ids_check = getenv("MTP_IDS_CHECK") && atoi(getenv("MTP_IDS_CHECK"));
+  bool ids_check = knob::on(KN::MTP_IDS_CHECK);
 
   Mtp(Gpu& g, Qwen35& m) : g(g), m(m) {
     if (!m.has_mtp) { fprintf(stderr, "MTP: the model has no MTP head loaded\n"); exit(1); }
-    const int K = getenv("MTP_K") ? atoi(getenv("MTP_K")) : 3;
+    const int K = knob::i(KN::MTP_K);
     block = std::max(2, std::min(kMaxBlock, K + 1));
     H = m.cfg.hidden;
     HH = m.cfg.hc * H;

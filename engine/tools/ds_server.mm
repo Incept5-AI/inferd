@@ -52,13 +52,14 @@ static int sample(const float* lg, int V, Req& r) {
 }
 
 int main(int argc, char** argv) {
+  knob::init(argc, argv, "ds_server");  // --preset, --print-config (printed once loaded)
   if (argc < 4) { fprintf(stderr, "usage: ds_server MODEL SOCKET TABLES [max_running=32] [step_tokens=2048] [max_ctx=131072]\n"); return 1; }
   signal(SIGPIPE, SIG_IGN);
   const int max_running = argc > 4 ? atoi(argv[4]) : 32, step_tokens = argc > 5 ? atoi(argv[5]) : 2048;
   const int max_ctx = argc > 6 ? atoi(argv[6]) : 131072;
-  const bool no_prefetch = getenv("DS_NO_PREFETCH") != nullptr;  // Engram prefetch of the next prompt chunk (default on)
-  const int seq_cap = getenv("DS_SEQ_CAP") ? atoi(getenv("DS_SEQ_CAP")) : max_ctx;  // room for later turns
-  const int cache_n = getenv("DS_CACHE_SEQS") ? atoi(getenv("DS_CACHE_SEQS")) : 2 * max_running;  // finished sequences kept
+  const bool no_prefetch = knob::present(KN::DS_NO_PREFETCH);  // Engram prefetch of the next prompt chunk (default on)
+  const int seq_cap = knob::i(KN::DS_SEQ_CAP, max_ctx);  // room for later turns
+  const int cache_n = knob::i(KN::DS_CACHE_SEQS, 2 * max_running);  // finished sequences kept
   setenv("RESIDENCY", "1", 0);  // 279 GiB of weights: without a residency set every command buffer re-wires its layer
   @autoreleasepool {
     Gpu g("build/core.metallib");
@@ -69,6 +70,7 @@ int main(int argc, char** argv) {
     printf("ds_server: deepseek_v41 loaded in %.1f s; max_running %d, step_tokens %d, max_ctx %d\n",
            CFAbsoluteTimeGetCurrent() - t0, max_running, step_tokens, max_ctx);
     fflush(stdout);
+    knob::print_if_requested();
     unlink(argv[2]);
     int ls = socket(AF_UNIX, SOCK_STREAM, 0);
     sockaddr_un a{};

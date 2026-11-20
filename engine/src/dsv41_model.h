@@ -26,6 +26,7 @@
 #include "gpu.h"
 #include "mxq.h"
 #include "dsv41.h"
+#include "core/config.h"
 
 struct DsLin {
   MxLinear mx;
@@ -65,8 +66,8 @@ inline void ds_gemm_bf16(Gpu& g, Enc& e, const BufRef& A, int lda, const BufRef&
 }
 // Row thresholds for the GEMV -> GEMM switch (DS_QMV_ROWS: MX qmv up to this many rows, MLX's default 8;
 // DS_GEMM16_ROWS: bf16 GEMM from this many rows, 16). A GEMV re-reads the weights for every row.
-inline const int ds_qmv_rows = getenv("DS_QMV_ROWS") ? atoi(getenv("DS_QMV_ROWS")) : 8;
-inline const int ds_gemm16_rows = getenv("DS_GEMM16_ROWS") ? atoi(getenv("DS_GEMM16_ROWS")) : 16;
+inline const int ds_qmv_rows = knob::i(KN::DS_QMV_ROWS);
+inline const int ds_gemm16_rows = knob::i(KN::DS_GEMM16_ROWS);
 // Scratch for the dense A8 path (one projection at a time: only used outside phase sections), set up by Dsv41::load.
 struct DsA8Dense { BufRef qa, sa, tiles, cnt, zero, iota; int max_rows = 0, rows = 0; };
 inline DsA8Dense ds_a8d;
@@ -91,7 +92,7 @@ inline void ds_run_lin(Gpu& g, Enc& e, const BufRef& x, const DsLin& l, const Bu
     return;
   }
   if (l.is_mx) { mx_gemm(g, e, x, l.mx, y, T, ds_qmv_rows); return; }
-  if (T >= ds_gemm16_rows && l.K % 64 == 0 && !getenv("DS_NO_BF16_GEMM")) { ds_gemm_bf16(g, e, x, l.K, l.bf, y, l.N, T, l.N, l.K); return; }
+  if (T >= ds_gemm16_rows && l.K % 64 == 0 && !knob::present(KN::DS_NO_BF16_GEMM)) { ds_gemm_bf16(g, e, x, l.K, l.bf, y, l.N, T, l.N, l.K); return; }
   if (l.K % 4 == 0) {  // decode: one simdgroup per output
     struct { int N, K, lda, ldy; } ga{l.N, l.K, l.K, l.N};
     e.k("ds_gemv_bf16").buf(0, x).buf(1, l.bf).buf(2, y).args(3, ga);
@@ -285,12 +286,12 @@ struct Dsv41 {
           // rows are cached, but cold pages (a fresh prompt) were ~5x slower (6k-token prompt 18-22 s vs 4.3 s), so
           // pread stays the default and the next chunk's rows are prefetched while a step runs (engram_prefetch).
           struct stat st_;
-          if (getenv("DS_ENGRAM_MMAP") && atoi(getenv("DS_ENGRAM_MMAP")) && fstat(y.egfd[k], &st_) == 0) {
+          if (knob::on(KN::DS_ENGRAM_MMAP) && fstat(y.egfd[k], &st_) == 0) {
             void* m_ = mmap(nullptr, (size_t)st_.st_size, PROT_READ, MAP_SHARED, y.egfd[k], 0);
             if (m_ != MAP_FAILED) { madvise(m_, (size_t)st_.st_size, MADV_RANDOM); y.egmap[k] = (const char*)m_; }
           }
         }
-        if (getenv("DS_ENGRAM_RESIDENT") && atoi(getenv("DS_ENGRAM_RESIDENT"))) {  // read once, past the file cache
+        if (knob::on(KN::DS_ENGRAM_RESIDENT)) {  // read once, past the file cache
           const double t0 = CFAbsoluteTimeGetCurrent();
           size_t tot = 0;
           for (int k = 0; k < 3; k++) {
@@ -329,7 +330,7 @@ struct Dsv41 {
     iota = B(RK * 4); rowof = B(RK * 4);  // gather-GEMV indices: b -> b, and b -> b / topk (its row)
     for (size_t b = 0; b < RK; b++) { iota.ptr<uint32_t>()[b] = (uint32_t)b; rowof.ptr<uint32_t>()[b] = (uint32_t)(b / c.topk); }
     dummy = B(1024);
-    if (const char* ce = getenv("DS_CED"); ce && atoi(ce) > 0) {  // CED needs a ratio-1 midpoint that every later layer reads
+    if (const char* ce = knob::raw(KN::DS_CED); ce && atoi(ce) > 0) {  // CED needs a ratio-1 midpoint that every later layer reads
       const int mid = c.layers / 2;
       bool ok = L[mid].src && L[mid].ratio == 1;
       for (int l = mid + 1; l < c.layers; l++) ok = ok && !L[l].src && !L[l].engram && (L[l].ratio == 0 || c.kv_src[l] == mid);
@@ -341,7 +342,7 @@ struct Dsv41 {
       } else fprintf(stderr, "deepseek_v41: DS_CED ignored: this layer layout has no CED midpoint\n");
     }
     // Dense A8 (DS_A8D rows, 0 = off): INT8 copies of the MXFP8 projections with K / 32 in {40, 72, 160, 256} and N % 64 == 0
-    if (const char* a8d = getenv("DS_A8D"); a8d && atoi(a8d) > 0) {
+    if (const char* a8d = knob::raw(KN::DS_A8D); a8d && atoi(a8d) > 0) {
       ds_a8d.rows = atoi(a8d); ds_a8d.max_rows = (int)R;
       size_t kmax = 0, extra = 0;
       std::vector<DsLin*> lins;
@@ -426,7 +427,7 @@ struct Dsv41 {
     // Default: the one-threadgroup-per-row ds_hc_mix (verified; every gate and benchmark ran it, as DS_HC1=1).
     // DS_HC_SPLIT=1: ds_hc_part + ds_hc_fin, faster but its logits moved (cos 0.993 vs check4 at T=2048, 20 Nov 08:00):
     // unverified, so opt-in.
-    static const bool one = !(getenv("DS_HC_SPLIT") && atoi(getenv("DS_HC_SPLIT")));
+    static const bool one = !(knob::on(KN::DS_HC_SPLIT));
     const int K = 4 * H;
     if (one || K % 512) {
       struct { int H, iters; float eps, hc_eps; } ma{H, c.hc_iters, c.eps, c.hc_eps};
@@ -551,7 +552,7 @@ struct Dsv41 {
     // One command buffer for the whole step; it is flushed (committed, waited, restarted) only where the host needs
     // GPU results (index-source layers: the top-k) or before the scratch arena grows, and at the end.
     id<MTLCommandBuffer> cb = [g.queue commandBuffer];
-    static const bool conc = !getenv("DS_CONC") || atoi(getenv("DS_CONC"));  // DS_CONC=0: serial encoder
+    static const bool conc = knob::on(KN::DS_CONC);  // DS_CONC=0: serial encoder
     Enc e(g, cb, conc);
     int nflush = 0;
     auto flush = [&] {
@@ -573,7 +574,7 @@ struct Dsv41 {
       for (int i = 0; i < n; i++)
         if (ro[i + 1] - ro[i] >= std::max(ced_min, c.window + 1)) ced[i] = 1, ced_any = true;
     bool first = true;
-    static const bool prof = getenv("DS_PROF") != nullptr;
+    static const bool prof = knob::present(KN::DS_PROF);
     double tA = 0, tB = 0, tS = 0, tC = 0;
     auto now = [] { return CFAbsoluteTimeGetCurrent(); };
     const double tstep = now();
@@ -675,7 +676,7 @@ struct Dsv41 {
               const int Gs = s.G[c.kv_src[l]];
               if (Gs <= 0) continue;
               sc[i] = tmp((size_t)T * Gs * 4);
-              if (T >= gemm_rows && !getenv("DS_NAIVE_INDEX")) {
+              if (T >= gemm_rows && !knob::present(KN::DS_NAIVE_INDEX)) {
                 e.autobar = true;  // a chain of dependent dispatches
                 index_scores_gemm(e, iq.at((size_t)ro[i] * IH * DI * 2), s.idxk[c.kv_src[l]], wpf.at((size_t)ro[i] * IH * 4), sc[i], T,
                                   Gs, ratio, s.pos);
@@ -747,7 +748,7 @@ struct Dsv41 {
           e.phases_end();
           rope_p(e, att, y.freqs, R, NH, D, 1);
           const int Kg = NH * D / c.o_groups;
-          if (R >= 16 && !getenv("DS_NO_BF16_GEMM")) {  // wo_a: one GEMM per group (block-diagonal)
+          if (R >= 16 && !knob::present(KN::DS_NO_BF16_GEMM)) {  // wo_a: one GEMM per group (block-diagonal)
             for (int gi = 0; gi < c.o_groups; gi++)
               ds_gemm_bf16(g, e, att.at((size_t)gi * Kg * 2), NH * D, y.woa.at((size_t)gi * c.o_lora * Kg * 2),
                            oa.at((size_t)gi * c.o_lora * 2), c.o_groups * c.o_lora, R, c.o_lora, Kg);
@@ -854,7 +855,7 @@ struct Dsv41 {
       norm(e, x, fnorm, xn, R, H);
     }
     const double th = now();
-    if (n >= 8 && !getenv("DS_NO_BF16_GEMM")) {  // many sequences: gather their last rows, one head GEMM (bf16 logits)
+    if (n >= 8 && !knob::present(KN::DS_NO_BF16_GEMM)) {  // many sequences: gather their last rows, one head GEMM (bf16 logits)
       for (int base = 0; base < n; base += 64) {
         const int m = std::min(64, n - base);
         for (int k = 0; k < m; k++) copy16(e, xn.at((size_t)(ro[base + k + 1] - 1) * H * 2), x.at((size_t)k * H * 2), H);
@@ -884,18 +885,18 @@ struct Dsv41 {
     for (int i = 0; i < n; i++) items[i].s->pos += ro[i + 1] - ro[i];
   }
 
-  int gather_rows = getenv("DS_GATHER_ROWS") ? atoi(getenv("DS_GATHER_ROWS")) : 64;  // MoE: gather GEMVs up to this many rows
-  bool attn3 = !getenv("DS_ATTN2");
+  int gather_rows = knob::i(KN::DS_GATHER_ROWS);  // MoE: gather GEMVs up to this many rows
+  bool attn3 = !knob::present(KN::DS_ATTN2);
   // DS_ATTN_MMA_ROWS: sequences with at least this many rows in a step use ds_attn_mma (0 = never)
-  int attn_mma_rows = getenv("DS_ATTN_MMA_ROWS") ? atoi(getenv("DS_ATTN_MMA_ROWS")) : 0;  // simdgroup-matrix tiles: 3.5x slower, off
+  int attn_mma_rows = knob::i(KN::DS_ATTN_MMA_ROWS);  // simdgroup-matrix tiles: 3.5x slower, off
   // DS_ATTN_NAX: sequences with at least this many rows use the tensor-unit sparse attention (0 = never);
   // DS_ATTN_PLO=1 feeds P V a second (low) fp16 piece of P
-  int attn_nax_rows = getenv("DS_ATTN_NAX") ? atoi(getenv("DS_ATTN_NAX")) : 16;
-  bool attn_nax_plo = getenv("DS_ATTN_PLO") && atoi(getenv("DS_ATTN_PLO"));
+  int attn_nax_rows = knob::i(KN::DS_ATTN_NAX);
+  bool attn_nax_plo = knob::on(KN::DS_ATTN_PLO);
   // DS_A8 (opt-in, approximate: activations rounded to int8 per row / per 64-group): routed experts through the
   // INT8-activation gather from this many sorted rows (top-k x rows). Default 0: the exact bf16-activation path.
-  int a8_rows = getenv("DS_A8") ? atoi(getenv("DS_A8")) : 0;  // DS_ATTN2=1: the first (barrier per key) attention kernel
-  int gemm_rows = getenv("DS_INDEX_GEMM_ROWS") ? atoi(getenv("DS_INDEX_GEMM_ROWS")) : 16;
+  int a8_rows = knob::i(KN::DS_A8);  // DS_ATTN2=1: the first (barrier per key) attention kernel
+  int gemm_rows = knob::i(KN::DS_INDEX_GEMM_ROWS);
   // Index scores of T query rows against Gs keys: one MLX bf16 GEMM per index head into a [T, Gs] bf16 tile, then a
   // ReLU-weighted accumulate into the f32 scores (the last head applies the visibility mask).
   void index_scores_gemm(Enc& e, const BufRef& iqr, const BufRef& keys, const BufRef& wr, const BufRef& out, int T, int Gs,
@@ -903,7 +904,7 @@ struct Dsv41 {
     // DS_INDEX_NAX (rows, 64; 0 off): oMLX's fused tensor-unit scorer, all heads per 32x32 block (exact up to fp32
     // summation order: the head dot products are not rounded to bf16 as the GEMM path's tile is). The GEMM path
     // re-reads and re-writes the f32 [T, Gs] scores once per index head (32x), which grows with the context.
-    static const int nax_rows = getenv("DS_INDEX_NAX") ? atoi(getenv("DS_INDEX_NAX")) : 64;
+    static const int nax_rows = knob::i(KN::DS_INDEX_NAX);
     if (nax_rows > 0 && T >= nax_rows && DI == 128) {
       struct { int S, P, before, pool_len, ratio, H; } na{T, Gs, pos0, Gs, ratio, IH};
       e.k("ds_index_nax").buf(0, iqr).buf(1, keys).buf(2, wr).buf(3, out).args(4, na);

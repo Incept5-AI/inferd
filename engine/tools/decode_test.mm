@@ -34,7 +34,7 @@ static double run(Gpu& g, Qwen35& m, int T, int S) {
   const uint64_t d0 = Enc::dispatches;
   const double h0 = host_s();
   m.encode_step(cb, T, S);
-  if (getenv("COUNT_DISPATCHES")) fprintf(stderr, "dispatches per step: %llu\n", (unsigned long long)(Enc::dispatches - d0));
+  if (knob::raw(KN::COUNT_DISPATCHES)) fprintf(stderr, "dispatches per step: %llu\n", (unsigned long long)(Enc::dispatches - d0));
   const double h1 = host_s();
   [cb commit];
   [cb waitUntilCompleted];
@@ -42,7 +42,7 @@ static double run(Gpu& g, Qwen35& m, int T, int S) {
   if (cb.error) { fprintf(stderr, "step: %s\n", cb.error.localizedDescription.UTF8String); exit(1); }
   // STEP_TIMES=1: where a step's wall time goes (host clock; GPUStart/End are on the same CACurrentMediaTime base):
   // encode, commit -> kernel start (driver), kernel start -> GPU start (scheduling / residency), GPU, GPU end -> wake.
-  static const bool st = getenv("STEP_TIMES") && atoi(getenv("STEP_TIMES"));
+  static const bool st = knob::on(KN::STEP_TIMES);
   if (st)
     fprintf(stderr, "step T=%d: encode %.1f ms, commit->kernel %.1f, kernel->gpu %.1f, gpu %.1f, gpu end->wake %.1f, wall %.1f\n", T,
             (h1 - h0) * 1e3, (cb.kernelStartTime - h1) * 1e3, (cb.GPUStartTime - cb.kernelStartTime) * 1e3,
@@ -52,6 +52,7 @@ static double run(Gpu& g, Qwen35& m, int T, int S) {
 
 int main(int argc, char** argv) {
   setvbuf(stdout, nullptr, _IONBF, 0);
+  knob::init(argc, argv, "decode_test");  // --preset, --print-config (printed after the mode ran)
   if (argc < 4 && !(argc == 2 && std::string(argv[1]) == "budget")) { fprintf(stderr, "usage: see header\n"); return 1; }
   std::string mode = argv[1];
   @autoreleasepool {
@@ -75,7 +76,7 @@ int main(int argc, char** argv) {
       Qwen35 m(g, ck, B * std::max(first, chunk), B, B, B * maxb, maxb);
       printf("loaded in %.1f s\n", now() - t0);
       std::vector<int> dump_layers;  // DUMP_LAYERS=0,1,2 DUMP_FILE=x.bin: residuals after those layers, last step's rows
-      if (getenv("DUMP_LAYERS")) { dump_layers = int_list(getenv("DUMP_LAYERS")); m.debug_capture(dump_layers); }
+      if (knob::raw(KN::DUMP_LAYERS)) { dump_layers = int_list(knob::raw(KN::DUMP_LAYERS)); m.debug_capture(dump_layers); }
       std::vector<std::vector<int>> blocks(B);
       for (int b = 0; b < B; b++) {
         m.reset_slot(b);
@@ -96,9 +97,9 @@ int main(int argc, char** argv) {
       }
       std::ofstream o(argv[4], std::ios::binary);
       o.write((const char*)lf.data(), lf.size() * 4);
-      if (!dump_layers.empty() && getenv("DUMP_FILE")) {  // bf16 [last step's rows, n_layers * hidden]
+      if (!dump_layers.empty() && knob::raw(KN::DUMP_FILE)) {  // bf16 [last step's rows, n_layers * hidden]
         const int rows = B * last_n;
-        std::ofstream d(getenv("DUMP_FILE"), std::ios::binary);
+        std::ofstream d(knob::raw(KN::DUMP_FILE), std::ios::binary);
         d.write(m.hcap.ptr<char>(), (size_t)rows * dump_layers.size() * m.cfg.hidden * 2);
         printf("dumped %d rows x %zu layers\n", rows, dump_layers.size());
       }
@@ -116,11 +117,11 @@ int main(int argc, char** argv) {
         for (int r = 0; r < R; r++) tk[b * R + r] = 1000 + b + r;
         for (int j = 0; j < maxb; j++) blocks[b].push_back(b * maxb + j);
         // BENCH_SHARED=C: every sequence's first C tokens use sequence 0's KV blocks (a shared prefix: cascade).
-        if (getenv("BENCH_SHARED"))
-          for (int j = 0; j < atoi(getenv("BENCH_SHARED")) / 32 && j < maxb; j++) blocks[b][j] = j;
+        if (knob::raw(KN::BENCH_SHARED))
+          for (int j = 0; j < atoi(knob::raw(KN::BENCH_SHARED)) / 32 && j < maxb; j++) blocks[b][j] = j;
       }
       // BENCH_SHUFFLE=1: scatter every sequence's blocks across the pool (a fragmented KV pool after long runs).
-      if (getenv("BENCH_SHUFFLE")) {
+      if (knob::raw(KN::BENCH_SHUFFLE)) {
         std::vector<int> perm(Bmax * maxb);
         for (int i = 0; i < (int)perm.size(); i++) perm[i] = i;
         std::mt19937 rng(7);
@@ -130,7 +131,7 @@ int main(int argc, char** argv) {
       // BENCH_VARIANTS="SKIP=moe;HC_V2=0,MOE_V2=0;..." (timing only): every variant's env settings applied in turn
       // (m.skip and Qwen35::knobs() re-read) and the B list run again, so one load times several configurations.
       std::vector<std::string> variants{""};
-      if (const char* bv = getenv("BENCH_VARIANTS")) {
+      if (const char* bv = knob::raw(KN::BENCH_VARIANTS)) {
         variants.clear();
         std::stringstream vs(bv);
         for (std::string v; std::getline(vs, v, ';');) variants.push_back(v);
@@ -140,7 +141,7 @@ int main(int argc, char** argv) {
         std::stringstream es(var);
         for (std::string kv; std::getline(es, kv, ',');)
           if (auto eq = kv.find('='); eq != std::string::npos) setenv(kv.substr(0, eq).c_str(), kv.substr(eq + 1).c_str(), 1);
-        m.skip = getenv("SKIP") ? getenv("SKIP") : "";
+        m.skip = knob::raw(KN::SKIP) ? knob::raw(KN::SKIP) : "";
         m.knobs();
         printf("variant [%s]\n", var.c_str());
       }
@@ -341,5 +342,6 @@ int main(int argc, char** argv) {
     std::sort(v.rbegin(), v.rend());
     for (size_t i = 0; i < v.size() && i < 25; i++) printf("%9.2f ms %5.1f%%  %s\n", v[i].first, 100 * v[i].first / tot, v[i].second.c_str());
   }
+  knob::print_if_requested();
   return 0;
 }

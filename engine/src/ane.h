@@ -20,6 +20,7 @@
 #include <string>
 #include <vector>
 #include "gpu.h"
+#include "core/config.h"
 
 @protocol AneModelP
 + (id)modelAtURL:(NSURL*)url key:(NSString*)key;
@@ -77,10 +78,10 @@ struct AneFfn {
   std::vector<AneSurf> xs, tx;
   // Two sets of weight surfaces: the GPU re-quantizes layer L + 1 into one while the ANE reads layer L's.
   struct WSet { std::vector<AneSurf> wg, wu, wd; AneSurf sg, su, sd; } ws[2];
-  bool a8 = !getenv("ANE_A8") || atoi(getenv("ANE_A8"));  // int8 rotated activations for gate/up (1.4x on the M5's ANE)
+  bool a8 = knob::on(KN::ANE_A8);  // int8 rotated activations for gate/up (1.4x on the M5's ANE)
   // and for down: the program rotates (block Hadamard, a grouped conv) and quantizes the intermediate per token, and
   // writes each token's scale as row H of y for the join to apply in fp32.
-  bool a8d = a8 && getenv("ANE_A8D") && atoi(getenv("ANE_A8D"));  // off: overflows/zeros on the laptop (2026-11-01), to debug in ane_probe
+  bool a8d = a8 && knob::on(KN::ANE_A8D);  // off: overflows/zeros on the laptop (2026-11-01), to debug in ane_probe
   AneSurf y;
   id client = nil, model = nil;
   std::vector<id> requests[2];  // per weight set, per function
@@ -257,7 +258,7 @@ struct AneFfn {
     mil += "}\n";
     char key[32];
     snprintf(key, sizeof key, "%016zx", std::hash<std::string>{}(mil));
-    const char* tmp = getenv("TMPDIR");
+    const char* tmp = knob::raw(KN::TMPDIR);
     std::filesystem::path dir = std::filesystem::path(tmp ? tmp : "/tmp") / ("inferd-ane-" + std::string(key));
     std::vector<char> blob;
     {  // the constant blob: the intermediate's rotation (a8d), [C, 512, 1, 1] fp16 at offset 128, record at 64
@@ -329,7 +330,7 @@ struct AneFfn {
 
   // ANE_MIN_ROWS: the least step the split takes. Mixed agent-turn steps (a few hundred prompt rows beside the
   // decoders) lost with it: three command buffers and two host waits a layer for little ANE work.
-  int min_rows = getenv("ANE_MIN_ROWS") ? atoi(getenv("ANE_MIN_ROWS")) : 1024;  // M6 8 agents: 512 6.4, 1024 10.9 turns/min (GPU alone 9.7)
+  int min_rows = knob::i(KN::ANE_MIN_ROWS);  // M6 8 agents: 512 6.4, 1024 10.9 turns/min (GPU alone 9.7)
   int rows_for(int T) const { if (T < min_rows) return 0; for (int r : fn_rows) if (r >= T) return r; return 0; }
 
   // Runs the function for R rows (blocking; call from a thread of its own beside the GPU's work).

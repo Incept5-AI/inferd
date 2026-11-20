@@ -32,6 +32,7 @@
 #include <filesystem>
 #include <fstream>
 #include <unordered_map>
+#include "core/config.h"  // plain C++: the host test includes it too
 #ifndef SPILL_HOST_TEST  // tools/spill_test.cc supplies host stubs
 #include "dflash.h"
 #endif
@@ -146,7 +147,7 @@ struct SpillTier {
   // mistaken SPILL_DIR (a home or project directory) cannot be deleted (Codex review F04, 2026-11-01).
   SpillTier(Qwen35& m, Drafter* d, const std::string& base, double gib, const std::string& identity = "")
       : m(m), d(d), dir(base + "/inferd-spill"), quota((size_t)(gib * (1ull << 30))) {
-    persist = getenv("SPILL_PERSIST") && atoi(getenv("SPILL_PERSIST"));
+    persist = knob::on(KN::SPILL_PERSIST);
     // One engine per tier: an exclusive lock beside the directory (inside it would be deleted by a clear), held for the
     // engine's lifetime (the kernel releases it if the process dies).
     std::error_code lec;
@@ -160,7 +161,7 @@ struct SpillTier {
     }
     char geo[200];
     snprintf(geo, sizeof geo, "kv8 %d block %zu state %zu kv_block %d planes format 2 (checksummed) w4a8 %s", (int)m.kv8,
-             block_bytes(), state_bytes(), KV_BLOCK, getenv("W4A8") ? getenv("W4A8") : "default");
+             block_bytes(), state_bytes(), KV_BLOCK, knob::text(KN::W4A8, "default").c_str());
     if (m.kv4) snprintf(geo + strlen(geo), sizeof geo - strlen(geo), " kv4 rot %d", m.kv4_rot);  // (KV8 manifests unchanged)
     if (m.state_bf16) snprintf(geo + strlen(geo), sizeof geo - strlen(geo), " state bf16");  // (fp32 manifests unchanged)
     const std::string manifest = identity + "\n" + geo + "\n";

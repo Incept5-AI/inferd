@@ -20,6 +20,7 @@
 #include <cstring>
 #include <queue>
 #include <vector>
+#include "core/config.h"
 
 constexpr int kMaxTree = 32;  // most nodes per tree (the ancestor mask is a uint32)
 
@@ -40,11 +41,11 @@ struct TreeParams {
   static TreeParams from_env(int budget) {
     TreeParams p;
     p.budget = budget;
-    if (getenv("TREE_KIDS")) p.max_kids = atoi(getenv("TREE_KIDS"));
-    if (getenv("TREE_DEPTH")) p.max_depth = atoi(getenv("TREE_DEPTH"));
-    if (getenv("TREE_TEMP")) p.temp = atof(getenv("TREE_TEMP"));
-    if (getenv("TREE_DECAY")) p.decay = atof(getenv("TREE_DECAY"));
-    if (getenv("TREE_SLOPE")) p.slope = atof(getenv("TREE_SLOPE"));
+    if (knob::raw(KN::TREE_KIDS)) p.max_kids = atoi(knob::raw(KN::TREE_KIDS));
+    if (knob::raw(KN::TREE_DEPTH)) p.max_depth = atoi(knob::raw(KN::TREE_DEPTH));
+    if (knob::raw(KN::TREE_TEMP)) p.temp = atof(knob::raw(KN::TREE_TEMP));
+    if (knob::raw(KN::TREE_DECAY)) p.decay = atof(knob::raw(KN::TREE_DECAY));
+    if (knob::raw(KN::TREE_SLOPE)) p.slope = atof(knob::raw(KN::TREE_SLOPE));
     return p;
   }
 };

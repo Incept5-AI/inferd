@@ -5,6 +5,7 @@
 // windows ([cap/4][128]) (11 x 1.6 KiB per token). Correctness first: MLX qmm for every linear, host MoE grouping.
 #pragma once
 #include "glm5f.h"
+#include "core/config.h"
 
 struct G5Seq { int slot, p0, r0, n; };
 struct G5Step { int R, NS, C, H, cap, capP; float eps; };
@@ -22,7 +23,7 @@ struct G5Engine {
 
   G5Engine(Glm5Flash& m, int nslot, int cap, int Rmax) : m(m), g(m.g), nslot(nslot), cap(cap), capP(cap / 4), Rmax(Rmax) {
     const int C = m.Hl * m.Dl;
-    NL = getenv("G5_LAYERS") ? std::min(atoi(getenv("G5_LAYERS")), m.L) : m.L;
+    NL = knob::raw(KN::G5_LAYERS) ? std::min(atoi(knob::raw(KN::G5_LAYERS)), m.L) : m.L;
     m.qa8_reserve(Rmax, std::max({m.inter, m.Hm * m.dv, m.D, 8192}));  // widest K of a dense projection (QA8 scratch)
     for (int i = 0; i < NL; i++) {
       Ly.push_back(m.load_layer(i));
@@ -78,7 +79,7 @@ struct G5Engine {
   BufRef moffs_;
   // G5_SKIP=a,b,...: leave out named parts of a step (timing only: the logits are garbage). kda, conv, attn, idx,
   // experts, shared, hc, router.
-  static std::string& skip() { static std::string sk = getenv("G5_SKIP") ? std::string(",") + getenv("G5_SKIP") + "," : ""; return sk; }
+  static std::string& skip() { static std::string sk = knob::raw(KN::G5_SKIP) ? std::string(",") + knob::raw(KN::G5_SKIP) + "," : ""; return sk; }
   static bool on(const char* part) {
     const std::string& sk = skip();
     return sk.empty() || sk.find(std::string(",") + part + ",") == std::string::npos;
@@ -134,8 +135,8 @@ struct G5Engine {
     const int I = std::max(m.inter, m.moe_inter), E = m.E, K = m.topk, MI = m.moe_inter;
     // Decode-sized steps run the routed experts on the GPU (no host sync, each unique expert's weights read once per
     // step); prefill-sized steps group rows by expert on the host (one GEMM per expert).
-    const bool gpu_moe = R <= 64 && !getenv("G5_HOST_MOE");
-    static const bool host_sorted_off = getenv("G5_HOST_MOE") != nullptr;
+    const bool gpu_moe = R <= 64 && !knob::present(KN::G5_HOST_MOE);
+    static const bool host_sorted_off = knob::present(KN::G5_HOST_MOE);
     const bool sorted_moe = !gpu_moe && !host_sorted_off;  // larger steps: GPU expert sort + gathered qmm
     BufRef moffs = sb((size_t)m.E * 4 + 16), mperm = sb((size_t)R * m.topk * 4), minv = sb((size_t)R * m.topk * 4);
     moffs_ = moffs;
@@ -153,7 +154,7 @@ struct G5Engine {
     BufRef hpart = sb((size_t)R * 16 * 25 * 4), rlog = sb((size_t)R * m.E * 4);
     auto hc_pre = [&](Enc& e, const BufRef& fn, const BufRef& base, const BufRef& sc) {
       G5Args a{R, D, 0, m.sinkhorn, 0, m.eps};
-      static const bool hcp_all = !getenv("G5_HC_OLD");
+      static const bool hcp_all = !knob::present(KN::G5_HC_OLD);
       if (small || hcp_all) {  // parallel mHC: 16 partial-sum groups per row (the per-row kernel was 4% of prefill)
         e.k("g5_hcp_part").buf(0, X).buf(1, fn).buf(2, hpart).args(3, a);
         e.groups(S3(16, R), S3(256));
@@ -215,7 +216,7 @@ struct G5Engine {
           e.k("g5_kda_gates").buf(0, fb).buf(1, y.A_log).buf(2, y.dt_bias).buf(3, gf).buf(4, bb).buf(5, beta).args(6, ga_);
           e.threads(S3(C, R), S3(256));
           // value rows per simdgroup: opt-in (G5_KDA_DV=4|8) at the freeze, its gate not yet run; 1 = g5s_kda
-          static const int kdv = getenv("G5_KDA_DV") ? atoi(getenv("G5_KDA_DV")) : 1;
+          static const int kdv = knob::i(KN::G5_KDA_DV);
           if (on("kda") && kdv > 1 && R > 1) {
             char nm[16];
             snprintf(nm, sizeof nm, "g5s_kda_v%d", kdv);
@@ -256,7 +257,7 @@ struct G5Engine {
             m.mm(e, xn, y.iw.q, iwb, R);
             G5Step ss = st;
             ss.eps = 1.f / std::sqrt(32.f) / std::sqrt(128.f);
-            static const bool idx_mma = !getenv("G5_IDX_SCALAR");
+            static const bool idx_mma = !knob::present(KN::G5_IDX_SCALAR);
             if (on("idx") && idx_mma) {  // tensor-op scores: 4 rows x 32 pools a threadgroup
               e.k("g5s_idx_mma").buf(0, iqb).buf(1, pools[li]).buf(2, iwb).buf(3, isc).buf(4, rs).buf(5, rp).buf(6, sq).args(7, ss);
               e.groups(S3((capP + 31) / 32, (R + 3) / 4), S3(128));
@@ -265,7 +266,7 @@ struct G5Engine {
               e.threads(S3(capP, R), S3(256));
             }
             if (on("idxtop")) {
-              static const bool top2 = !getenv("G5_TOP_BISECT");
+              static const bool top2 = !knob::present(KN::G5_TOP_BISECT);
               e.k(top2 ? "g5s_idx_top2" : "g5s_idx_top").buf(0, isc).buf(1, isel).buf(2, rp).args(3, st);
               e.groups(S3(R), S3(256));
             }
@@ -281,7 +282,7 @@ struct G5Engine {
               m.mm(e, qb.at((size_t)h * dq * 2), y.eq.at(h), qlat.at((size_t)h * R * kv * 2), R, H * dq);
           G5Step sa = st;
           sa.eps = 1.f / std::sqrt((float)dq);
-          static const bool old_attn = getenv("G5_OLD_ATTN") != nullptr;
+          static const bool old_attn = knob::present(KN::G5_OLD_ATTN);
           if (old_attn) {
             e.k("g5s_mla_attn").buf(0, qlat).buf(1, lat[li]).buf(2, olat).buf(3, isel).buf(4, rs).buf(5, rp).buf(6, sq).args(7, sa);
             e.groups(S3(R, H), S3(256));
@@ -289,11 +290,11 @@ struct G5Engine {
             // Default 0 = g5s_mla_mq (the more faithful kernel: wide-set KL vs fp32 0.0044 against 0.0111 for mma, user
             // 20 Nov). G5_MMA=16 (or 8) opts into g5s_mla_mma (~+15% prefill), part of the `fast` preset until P25
             // fixes its P precision.
-            static const int mma = getenv("G5_MMA") ? atoi(getenv("G5_MMA")) : 0;
+            static const int mma = knob::i(KN::G5_MMA);
             if (on("attn") && mma && R >= 64) {  // prefill-sized steps: one threadgroup per row, all heads, tensor ops
               char nm[24];
-              static const bool plo = !getenv("G5_MMA_P16") || atoi(getenv("G5_MMA_P16")) == 0;  // P hi/lo split (default)
-              static const bool lazy = getenv("G5_MMA_LAZY") && atoi(getenv("G5_MMA_LAZY"));  // opt-in (see the kernel)
+              static const bool plo = !knob::on(KN::G5_MMA_P16);  // P hi/lo split (default)
+              static const bool lazy = knob::on(KN::G5_MMA_LAZY);  // opt-in (see the kernel)
               snprintf(nm, sizeof nm, "g5s_mla_mma%d%s%s", mma, plo ? "p" : "", plo && lazy ? "l" : "");
               e.k(nm).buf(0, qlat).buf(1, lat[li]).buf(2, olat).buf(3, isel).buf(4, rs).buf(5, rp).buf(6, sq).args(7, sa);
               e.groups(S3(R), S3(mma * 32));
@@ -329,7 +330,7 @@ struct G5Engine {
             e.groups(S3((E + 7) / 8, R), S3(256));
             e.k("g5_rsel").buf(0, rlog).buf(1, y.ebias).buf(2, ridx).buf(3, rw).args(4, ra);
             e.groups(S3(R), S3(32));
-          } else if (E <= 512 && K <= 32 && !getenv("G5_ROUTER_OLD")) {  // prefill: tiled logits GEMM + g5_rsel
+          } else if (E <= 512 && K <= 32 && !knob::present(KN::G5_ROUTER_OLD)) {  // prefill: tiled logits GEMM + g5_rsel
             e.k("g5_rlog_t").buf(0, xn).buf(1, y.router).buf(2, rlog).args(3, ra);
             e.groups(S3((R + 15) / 16), S3((E + 31) / 32 * 32));
             e.k("g5_rsel").buf(0, rlog).buf(1, y.ebias).buf(2, ridx).buf(3, rw).args(4, ra);

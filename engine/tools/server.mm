@@ -251,6 +251,9 @@ static const std::vector<json::Value>& arr_field(const json::Value& v, const cha
 
 int main(int argc, char** argv) {
   setvbuf(stdout, nullptr, _IONBF, 0);
+  // Knob registry (src/core/config.h): --preset NAME, --print-config (prints every resolved knob after the warm-up, then
+  // exits without listening), warnings for unknown knob names.
+  knob::init(argc, argv, "inferd");
   if (argc < 3) { fprintf(stderr, "usage: inferd <model_dir> <socket> [max_running] [step_tokens] [kv_gib] [snapshots] [max_ctx]\n"); return 1; }
   // Launch arguments are range-checked (Codex review 2026-11-03, R03: atoi/atof fed unchecked values into the
   // allocation sizes and int arithmetic below).
@@ -267,10 +270,10 @@ int main(int argc, char** argv) {
   sigaddset(&term, SIGINT);
   pthread_sigmask(SIG_BLOCK, &term, nullptr);
   @autoreleasepool {
-    Gpu g(std::string(getenv("INFERD_HOME") ? getenv("INFERD_HOME") : ".") + "/build/core.metallib");
+    Gpu g(std::string(knob::raw(KN::INFERD_HOME) ? knob::raw(KN::INFERD_HOME) : ".") + "/build/core.metallib");
     Checkpoint ck(argv[1]);
     Qwen35Config cfg(ck.config);
-    bool kv8 = !cfg.glm && (getenv("KV8") ? atoi(getenv("KV8")) != 0 : !cfg.gemma);  // must match Qwen35::kv8: int8 values + a float scale
+    bool kv8 = cfg.kv8_wanted();  // the same decision as Qwen35::kv8: int8 values + a float scale
     const bool kv4 = cfg.kv4_wanted(kv8);  // must match Qwen35::kv4 (KV4=1): signed nibbles + KV8's scales
     size_t block_bytes = cfg.kv_block_bytes(kv8, kv4);
     // kv_gib <= 0: size the pool from what the model, drafter, state slots and scratch leave of Metal's working-set
@@ -284,7 +287,7 @@ int main(int argc, char** argv) {
     int max_blocks = max_ctx / KV_BLOCK + 1;
     const double gib = 1ull << 30;
     // PREFILL_STEP: rows a step may hold while nothing decodes (Scheduler::prefill_step); default 8,192 for Flash-Next
-    const int prefill_step = (int)env_knob("PREFILL_STEP", cfg.qwen4 ? 8192 : 0, 0, 1 << 20);
+    const int prefill_step = (int)knob::strict(KN::PREFILL_STEP, cfg.qwen4 ? 8192 : 0);
     Qwen35::pf8_defer = true;  // PF8 auto: decided below, once the KV need is known
     Qwen35 m(g, ck, std::max(step_tokens, prefill_step) + max_running * kMaxBlock, max_running, max_running + snapshots,
              n_blocks, max_blocks);
@@ -298,14 +301,14 @@ int main(int argc, char** argv) {
       // Verify outputs for the widest block a sequence may take: context-copy chains (COPY_DRAFT, src/copydraft.h)
       // verify up to kMaxBlock rows. Sized for MTP's block, 8 agents on 12-row copy chains (96 output rows) wrote
       // logits past the 64-row buffer and corrupted other sequences' predictions (2026-11-02).
-      m.enable_spec({}, !getenv("COPY_DRAFT") || atoi(getenv("COPY_DRAFT")) ? kMaxBlock : mtp->block);
-    } else if (getenv("DRAFT") && std::string(getenv("DRAFT")) == "mtp") {
+      m.enable_spec({}, knob::on(KN::COPY_DRAFT) ? kMaxBlock : mtp->block);
+    } else if (knob::raw(KN::DRAFT) && std::string(knob::raw(KN::DRAFT)) == "mtp") {
       fprintf(stderr, "inferd: DRAFT=mtp but this model has no MTP head; speculation off\n");
-    } else if (getenv("DRAFT") && *getenv("DRAFT")) {
-      static Checkpoint dck(getenv("DRAFT"));
+    } else if (knob::raw(KN::DRAFT) && *knob::raw(KN::DRAFT)) {
+      static Checkpoint dck(knob::raw(KN::DRAFT));
       // Verify rows the block policy can plan in a step: sizes the drafter's block scratch, the logits and the GDN
       // tapes (SPEC_ROWS overrides; 0 = the old sizing, every sequence at block 16 and tapes for every step row).
-      m.spec_rows = getenv("SPEC_ROWS") ? (int)env_knob("SPEC_ROWS", 0, 0, max_running * kMaxBlock)
+      m.spec_rows = knob::raw(KN::SPEC_ROWS) ? (int)knob::strict(KN::SPEC_ROWS, 0, 0, max_running * kMaxBlock)
                                         : Scheduler::spec_rows_cap(max_running, Drafter::env_block(m.cfg.experts ? 8 : kMaxBlock));
       drafter = new Drafter(g, m, dck);
       printf("inferd: DFlash2 drafter loaded (block %d)\n", drafter->block);
@@ -321,7 +324,7 @@ int main(int argc, char** argv) {
     const double budget = g.dev.recommendedMaxWorkingSetSize / gib;
     // The Neural Engine split's surfaces and the ANE service's own buffers are outside Metal's count (ANE_MARGIN_GIB,
     // 0.5: on the M6 wired memory with the split was ~0.3 GiB above Metal's count; 2.5 starved the KV pool, 4x slower).
-    const double ane_margin = env_knob_f("ANE_MARGIN_GIB", 0.5, 0, 1 << 20);
+    const double ane_margin = knob::strictf(KN::ANE_MARGIN_GIB);
     // Headroom: 1.5 GiB on small machines (their budgets fit as measured); 12% of the budget above 64 GiB, because
     // filling the Studio's 224 GiB to 222.5 made requests stall (a 20-token request took 37 s; a first request
     // hung on 2026-11-01) as the OS, file cache and front end compete for the rest (Codex review F03).
@@ -332,9 +335,9 @@ int main(int argc, char** argv) {
     // Pro's KV pool grew into the space the drafter cut freed and 4 concurrent OCR agents hit a GPU out-of-memory
     // step failure (2026-11-02). Opt-in, because the front end loads the tower only on the first image request: a
     // reserve keyed on the checkpoint alone cost text-only fleets on the 32 GB M6 ~40% of their KV pool.
-    const bool vision_on = getenv("VISION") && atoi(getenv("VISION")) != 0 && ck.config.has("vision_config");
-    const double vision_margin = env_knob_f("VISION_MARGIN_GIB", !vision_on ? 0.0 : budget > 64 ? 0.0 : 1.0, 0, 1 << 20);
-    const double margin = env_knob_f("KV_MARGIN_GIB", base_margin, 0, 1 << 20) + (m.ane ? ane_margin : 0) + vision_margin;
+    const bool vision_on = knob::on(KN::VISION) && ck.config.has("vision_config");
+    const double vision_margin = knob::strictf(KN::VISION_MARGIN_GIB, !vision_on ? 0.0 : budget > 64 ? 0.0 : 1.0);
+    const double margin = knob::strictf(KN::KV_MARGIN_GIB, base_margin) + (m.ane ? ane_margin : 0) + vision_margin;
     // PF8 (group-free int8 prefill GEMMs, Qwen35::pf8): forced by PF8=0/1; otherwise on when the GPU has neural
     // accelerators and the KV pool left after the int8 copies still holds PF8_KV_FRAC (1.0) x max_running x max_ctx
     // tokens (auto KV), or the budget keeps 8% headroom beside an explicit pool. 64 GB Macs: the 27B's 22.7 GiB of
@@ -353,12 +356,13 @@ int main(int argc, char** argv) {
                     !m.g.nax ? "no neural accelerators" : m.cfg.qwen4 ? "not for Flash-Next" : m.pf8_on > 0 ? "PF8=1 forces PF8"
                     : m.qa8_on > 0 ? "neural accelerators, no weight copy" : "no flipped 4-bit linears (W4A8=0 or not 4-bit)");
       qa8_why = buf;
+      knob::note(KN::QA8, m.qa8_on, !forced);
     }
     std::string pf8_why;
     {
       const double copies = m.pf8_estimate() / gib;
       const double need = (double)((long)max_running * max_ctx / KV_BLOCK + 1) * block_bytes / gib *
-                          env_knob_f("PF8_KV_FRAC", 1.0, 0, 64);
+                          knob::strictf(KN::PF8_KV_FRAC);
       const double used0 = g.dev.currentAllocatedSize / gib - n_blocks * (double)block_bytes / gib;
       char buf[256];
       if (m.pf8_on < 0 && m.cfg.qwen4) {  // Flash-Next: opt-in (32k tail KL 0.0229 vs 0.0205 off, top-1 94.8 vs 95.5%)
@@ -381,6 +385,7 @@ int main(int argc, char** argv) {
         snprintf(buf, sizeof buf, "%s (PF8=%d)", m.pf8_on > 0 ? "on" : "off", m.pf8_on);
       }
       pf8_why = buf;
+      knob::note(KN::PF8, m.pf8_on, !knob::set(KN::PF8));
       if (m.pf8_on > 0) m.pf8_prepare(m.pf8_list);
     }
     m.log_gemm_paths();
@@ -404,7 +409,7 @@ int main(int argc, char** argv) {
       // re-reading evicted contexts. So the default warns and says what to lower; KV_FIT=1 lowers the pool. No margin
       // here: an explicit pool keeps its size up to the budget itself.
       const int fit_blocks = (int)std::min<double>((budget - used) * gib / block_bytes, 1 << 28);
-      const bool fit = getenv("KV_FIT") && atoi(getenv("KV_FIT"));
+      const bool fit = knob::on(KN::KV_FIT);
       n_blocks = req_blocks;
       char buf[320];
       if (req_blocks > fit_blocks && fit) {
@@ -437,28 +442,27 @@ int main(int argc, char** argv) {
            m.pf8_on > 0 ? "" : " (not made)", n_blocks * (double)block_bytes / gib);
     printf("inferd: QA8 (int8-activation prefill GEMM on the packed 4-bit weights): %s, scratch %.2f GiB, steps >= %d rows\n",
            qa8_why.c_str(), m.qa8_on > 0 ? m.qa8_bytes() / gib : 0.0, m.qa8_min);
-    if (!getenv("CB_SPLIT")) m.cb_split = 16;
     Scheduler sch(m, g, max_running, step_tokens, 16, drafter, mtp);
     sch.ctx_limit = max_ctx;
     {  // request line and inbox bounds (R02, see Msg): a max_ctx prompt of tokens, as image rows when there is a tower
       const double row = 64 + (ck.config.has("vision_config") ? cfg.hidden * 2 * 4.0 / 3 : 0);
       const long long dflt = (long long)std::clamp(max_ctx * row / (1 << 20) + 16, 64.0, 4096.0);
-      max_line = (size_t)env_knob("INFERD_MAX_LINE_MIB", dflt, 1, 1 << 16) << 20;
-      max_inbox = (size_t)env_knob("INFERD_INBOX_MIB", std::max<long long>(512, dflt), 1, 1 << 16) << 20;
+      max_line = (size_t)knob::strict(KN::INFERD_MAX_LINE_MIB, dflt) << 20;
+      max_inbox = (size_t)knob::strict(KN::INFERD_INBOX_MIB, std::max<long long>(512, dflt)) << 20;
     }
-    const size_t max_out = (size_t)env_knob("INFERD_OUT_MIB", 64, 1, 1 << 16) << 20;
-    const double out_stall = env_knob_f("INFERD_OUT_STALL_S", 30, 0.1, 86400);
+    const size_t max_out = (size_t)knob::strict(KN::INFERD_OUT_MIB) << 20;
+    const double out_stall = knob::strictf(KN::INFERD_OUT_STALL_S);
     sch.prefill_step = prefill_step;
-    if (getenv("SPILL_DIR") && *getenv("SPILL_DIR") && (m.cfg.qwen4 || m.cfg.gemma || m.cfg.glm)) {  // GLM-5.3: kc = 576-wide latent, vc = indexer keys (full layers only): spill.h assumes uniform heads
+    if (knob::raw(KN::SPILL_DIR) && *knob::raw(KN::SPILL_DIR) && (m.cfg.qwen4 || m.cfg.gemma || m.cfg.glm)) {  // GLM-5.3: kc = 576-wide latent, vc = indexer keys (full layers only): spill.h assumes uniform heads
       // Codex review R09: the tier serialises neither Flash-Next's PLE conv state nor Gemma-4's per-layer KV shapes
       fprintf(stderr, "inferd: SPILL_DIR ignored: the SSD tier does not support this model yet\n");
-    } else if (getenv("SPILL_DIR") && *getenv("SPILL_DIR")) {
-      double gib = env_knob_f("SPILL_GIB", 64, 0, 1 << 20);
-      std::string id = std::string("model ") + argv[1] + "\ndraft " + (drafter ? getenv("DRAFT") : "none") +
-                       " bits " + (getenv("DRAFT_BITS") ? getenv("DRAFT_BITS") : "4") +
+    } else if (knob::raw(KN::SPILL_DIR) && *knob::raw(KN::SPILL_DIR)) {
+      double gib = knob::strictf(KN::SPILL_GIB);
+      std::string id = std::string("model ") + argv[1] + "\ndraft " + (drafter ? knob::raw(KN::DRAFT) : "none") +
+                       " bits " + knob::text(KN::DRAFT_BITS, "4") +
                        "\ncontent " + SpillTier::content_id(argv[1]) + " " +  // replaced weights: a new identity (S07)
-                       (drafter ? SpillTier::content_id(getenv("DRAFT")) : "none");
-      sch.spill = new SpillTier(m, drafter, getenv("SPILL_DIR"), gib, id);
+                       (drafter ? SpillTier::content_id(knob::raw(KN::DRAFT)) : "none");
+      sch.spill = new SpillTier(m, drafter, knob::raw(KN::SPILL_DIR), gib, id);
       if (sch.spill->persist)
         printf("inferd: SSD tier is persistent: %zu contexts recovered (%.1f GiB)\n", sch.spill->n_recovered,
                sch.spill->used / 1073741824.0);
@@ -478,7 +482,7 @@ int main(int argc, char** argv) {
     // then a 24-token prompt. The scratch Scheduler (its prefix trie, snapshots, block tuner, statistics) is discarded:
     // the real one starts with every slot and KV block free and an empty prefix cache. The state slots and KV blocks
     // the warm-up wrote are overwritten before they are read, as after any finished request.
-    if (env_knob("WARMUP", 1, 0, 1)) {
+    if (knob::strict(KN::WARMUP)) {
       const auto t0 = std::chrono::steady_clock::now();
       const int p0 = g.pso_created;
       const double pms0 = g.pso_ms;
@@ -510,6 +514,7 @@ int main(int argc, char** argv) {
              drafter ? "DFlash2 verify" : mtp ? "MTP verify" : "no drafter", g.pso_created - p0, g.pso_ms - pms0,
              std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     }
+    knob::print_if_requested();  // --print-config: every knob as this server resolved it, then exit
 
     // Shutdown: with a persistent SSD tier, write every cached context it lacks first, so a restart resumes them.
     std::thread([&sch, term] {
@@ -672,7 +677,7 @@ int main(int argc, char** argv) {
             const int think_end = v.has("think_end") ? v["think_end"].i() : -1;
             if (think_end < -1 || think_end >= m.cfg.vocab) throw std::runtime_error("think_end out of range");
             r.grammar = std::make_shared<gram::Matcher>(g, think_end);
-            if (!g->loose.empty() && getenv("INFERD_DEBUG")) {
+            if (!g->loose.empty() && knob::raw(KN::INFERD_DEBUG)) {
               fprintf(stderr, "id%llu json_schema: not enforced:", (unsigned long long)id);
               for (auto& l : g->loose) fprintf(stderr, " [%s]", l.c_str());
               fprintf(stderr, "\n");

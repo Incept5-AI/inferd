@@ -8,6 +8,7 @@
 #include <unordered_map>
 #include <string>
 #include <chrono>
+#include "core/config.h"
 
 struct Gpu {
   id<MTLDevice> dev;
@@ -29,18 +30,20 @@ struct Gpu {
       if (v) { CFNumberGetValue((CFNumberRef)v, kCFNumberIntType, &cores); CFRelease(v); }
       IOObjectRelease(svc);
     }
-    nax = getenv("NAX_GPU") ? atoi(getenv("NAX_GPU")) != 0 : [dev supportsFamily:MTLGPUFamilyApple10];
+    nax = knob::on(KN::NAX_GPU, [dev supportsFamily:MTLGPUFamilyApple10]);
     queue = [dev newCommandQueue];
     NSError* err = nil;
     // Without a residency set each command buffer makes every buffer it binds resident on submission: at 16
     // sequences x 5-row speculative blocks that cost 81 ms per cycle before the GPU started (2026-10-30).
     // On by default with the Neural Engine split (ANE_UNITS): its per-layer hand-offs leave the GPU idle between
     // command buffers, and on the 32 GB M6 macOS then unwired the weights between layers (wired 8-15 GiB of ~23).
-    const char* rs = getenv("RESIDENCY");
-    const char* au = getenv("ANE_UNITS");
+    const char* rs = knob::raw(KN::RESIDENCY);
+    const char* au = knob::raw(KN::ANE_UNITS);
     // Also on by default without neural accelerators: on the M3 Ultra (2026-11-01) a 140 GiB KV pool without it made
     // every server step pay for the pool (4k follow-up 2.8 tok/s; 100 with the set; 77 with a 64 GiB pool and no set).
-    if (rs ? atoi(rs) : (au && atoi(au) > 0) || !nax) {  // otherwise opt-in on M5: no gain (16 x 6k spec, 2026-10-30)
+    const bool rs_on = rs ? atoi(rs) : (au && atoi(au) > 0) || !nax;
+    knob::note(KN::RESIDENCY, rs_on, !rs);
+    if (rs_on) {  // otherwise opt-in on M5: no gain (16 x 6k spec, 2026-10-30)
       MTLResidencySetDescriptor* d = [MTLResidencySetDescriptor new];
       resident = [dev newResidencySetWithDescriptor:d error:&err];
       if (resident) { [resident requestResidency]; [queue addResidencySet:resident]; }
@@ -52,7 +55,7 @@ struct Gpu {
   // Pipeline creations so far and the time spent in them (the warm-up reports these; PSO_LOG=1 logs each one).
   int pso_created = 0;
   double pso_ms = 0;
-  static inline bool pso_log = getenv("PSO_LOG") && atoi(getenv("PSO_LOG"));
+  static inline bool pso_log = knob::on(KN::PSO_LOG);
   void pso_note(const std::string& key, std::chrono::steady_clock::time_point t0) {
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     pso_created++;
@@ -101,8 +104,8 @@ struct Gpu {
   id<MTLBuffer> alloc(size_t bytes) {
     id<MTLBuffer> b = [dev newBufferWithLength:std::max<size_t>(bytes, 16) options:MTLResourceStorageModeShared];
     if (!b) { fprintf(stderr, "alloc %zu bytes failed\n", bytes); exit(1); }
-    if (getenv("ALLOC_LOG") && bytes >= (1ull << 30)) fprintf(stderr, "alloc %.2f GiB\n", bytes / 1073741824.0);
-    if (getenv("ALLOC_LOG_MIB") && bytes >= (size_t)atof(getenv("ALLOC_LOG_MIB")) * (1 << 20))
+    if (knob::raw(KN::ALLOC_LOG) && bytes >= (1ull << 30)) fprintf(stderr, "alloc %.2f GiB\n", bytes / 1073741824.0);
+    if (knob::raw(KN::ALLOC_LOG_MIB) && bytes >= (size_t)atof(knob::raw(KN::ALLOC_LOG_MIB)) * (1 << 20))
       fprintf(stderr, "alloc %.1f MiB (total %.2f GiB)\n", bytes / 1048576.0, dev.currentAllocatedSize / 1073741824.0);
     if (resident) { [resident addAllocation:b]; [resident commit]; }
     return b;
@@ -131,7 +134,7 @@ struct Enc {
   id<MTLComputeCommandEncoder> e;
   // PROF_KERNELS=1 (profiling only): every dispatch runs alone in its own command buffer and its GPU time is added
   // to prof[name]. Ordering against the caller's own command buffer is not kept, so results may be wrong.
-  static inline std::map<std::string, double>* prof = getenv("PROF_KERNELS") ? new std::map<std::string, double> : nullptr;
+  static inline std::map<std::string, double>* prof = knob::raw(KN::PROF_KERNELS) ? new std::map<std::string, double> : nullptr;
   id<MTLCommandBuffer> pcb = nil;
   std::string pname;
   // Concurrent mode (opt-in, Enc(g, cb, true)): a concurrent-dispatch encoder with a buffer barrier after every
@@ -155,7 +158,7 @@ struct Enc {
     pcb = [g.queue commandBuffer];
     e = [pcb computeCommandEncoder];
   }
-  static inline std::map<std::string, uint64_t>* hist = getenv("DISPATCH_HIST") ? new std::map<std::string, uint64_t> : nullptr;
+  static inline std::map<std::string, uint64_t>* hist = knob::raw(KN::DISPATCH_HIST) ? new std::map<std::string, uint64_t> : nullptr;
   Enc& k(const char* name) {
     if (hist) (*hist)[name]++;
     if (prof) pname = name;

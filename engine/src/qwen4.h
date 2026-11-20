@@ -3,6 +3,7 @@
 #pragma once
 #include <cmath>
 #include "weights.h"
+#include "core/config.h"
 
 // MLX quantization of one tensor prefix: the per-tensor override in config.json's "quantization", else the default.
 struct QSpec { int bits = 4, gs = 64; };
@@ -66,7 +67,7 @@ inline QLinear load_qlinear_any(Gpu& g, const Checkpoint& ck, const std::vector<
   // Target width: 8 bits by default (W8A8 serves batched rows). Q4_NATIVE56=1 keeps the widest part's native 5 or 6
   // bits (qmvb GEMVs, MLX qmm); narrower parts are re-encoded at that width (exact). Studio, Flash-Next 2k, decode
   // step B=1 18.92 -> 18.34 ms but B=16 36.44 -> 37.05 ms (2026-11-01), so native is opt-in.
-  static const bool widen8 = !(getenv("Q4_NATIVE56") && atoi(getenv("Q4_NATIVE56")));
+  static const bool widen8 = !(knob::on(KN::Q4_NATIVE56));
   int tb = 4;
   for (auto& x : sp) tb = std::max(tb, x.bits);
   if (force8 || widen8 || tb > 6) tb = 8;

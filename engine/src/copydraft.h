@@ -12,6 +12,7 @@
 #include <cstring>
 #include <unordered_map>
 #include <vector>
+#include "core/config.h"
 
 struct CopyIndex {
   std::unordered_map<uint64_t, int> last;  // n-gram key -> the most recent position its last token sits at
@@ -55,7 +56,7 @@ struct CopyPolicy {
   CopyPolicy() {
     const double prior[NB] = {0.55, 0.7, 0.8, 0.88, 0.93};  // match 3-4, 5-8, 9-16, 17-32, 33+
     for (int b = 0; b < NB; b++) { tried[b] = 20; succ[b] = 20 * prior[b]; }
-    if (const char* c = getenv("COPY_COST")) {
+    if (const char* c = knob::raw(KN::COPY_COST)) {
       cost.clear();
       for (const char* p = c; *p;) {
         int r = atoi(p);

@@ -14,37 +14,7 @@
 #include <vector>
 #include "gpu.h"
 #include "json.h"
-
-// Launch-time numeric knobs (argv and environment) that size allocations or feed integer arithmetic: the whole value
-// must parse and lie in [lo, hi], or the engine stops at start-up with a message (Codex review 2026-11-03, R03: atoi
-// and atof read "64k" as 64, "x" as 0 and "-1" as a huge allocation once cast to size_t).
-inline long long knob_int(const char* name, const char* v, long long lo, long long hi) {
-  char* end = nullptr;
-  errno = 0;
-  const long long x = v ? strtoll(v, &end, 10) : 0;
-  if (!v || !*v || *end || errno || x < lo || x > hi) {
-    fprintf(stderr, "%s=%s: expected an integer in [%lld, %lld]\n", name, v ? v : "", lo, hi);
-    exit(1);
-  }
-  return x;
-}
-inline double knob_num(const char* name, const char* v, double lo, double hi) {
-  char* end = nullptr;
-  const double x = v ? strtod(v, &end) : 0;
-  if (!v || !*v || *end || !std::isfinite(x) || x < lo || x > hi) {
-    fprintf(stderr, "%s=%s: expected a number in [%g, %g]\n", name, v ? v : "", lo, hi);
-    exit(1);
-  }
-  return x;
-}
-inline long long env_knob(const char* name, long long dflt, long long lo, long long hi) {
-  const char* v = getenv(name);
-  return v ? knob_int(name, v, lo, hi) : dflt;
-}
-inline double env_knob_f(const char* name, double dflt, double lo, double hi) {
-  const char* v = getenv(name);
-  return v ? knob_num(name, v, lo, hi) : dflt;
-}
+#include "core/config.h"
 
 struct TensorInfo {
   int fd;
@@ -167,9 +137,8 @@ struct Checkpoint {
     size_t rl = sizeof ram;
     sysctlbyname("hw.memsize", &ram, &rl, nullptr, 0);
     for (auto& f : files) { struct stat st; if (stat(f.c_str(), &st) == 0) total += (uint64_t)st.st_size; }
-    const char* nc = getenv("INFERD_NOCACHE");
     const uint64_t avail = free_bytes();
-    nocache = nc ? atoi(nc) != 0 : true;
+    nocache = knob::on(KN::INFERD_NOCACHE);
     if (!nocache && cache_risky(total, ram, avail))
       fprintf(stderr, "warning: INFERD_NOCACHE=0 caches a %.1f GiB checkpoint (> 25%% of RAM, %.0f GiB, or > 50%% of free "
               "memory, %.1f GiB): the load holds it twice and may stall the machine\n", total / 1073741824.0,

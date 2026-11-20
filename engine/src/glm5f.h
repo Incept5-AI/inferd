@@ -17,6 +17,7 @@
 #include <fcntl.h>
 #include <set>
 #include "weights.h"
+#include "core/config.h"
 
 struct G5Args { int T, D, H, n, stride; float eps; };
 struct G5Gemm { int M, N, K, xr; };  // = GemmArgs (src/qwen35.h; kernels/core.metal qmv4 / qmv8)
@@ -308,7 +309,7 @@ struct Glm5Flash {
   void mm(Enc& e, const BufRef& A, const QLinear& W, const BufRef& C, int M, int lda = 0) {
     char name[48];
     // Decode-sized: inferd's qmv4 / qmv8 (2-row tiles; K % 512; contiguous rows) instead of MLX's 32-row tiles.
-    static const bool use_qmv = !getenv("G5_NO_QMV");
+    static const bool use_qmv = !knob::present(KN::G5_NO_QMV);
     // (qmvt4's 8-row tiles were slower at 8 rows: 26.3 vs 23.3 ms per 8-layer step, 20 Nov.)
     if (use_qmv && lda == 0 && M <= 8 && W.K % 512 == 0 && (W.bits == 4 || W.bits == 8)) {
       const int R = M <= 1 ? 1 : 2;
@@ -342,10 +343,10 @@ struct Glm5Flash {
   }
   BufRef buf(size_t bytes) { return BufRef(g.alloc(std::max<size_t>(bytes, 16))); }
   BufRef qa8u, qa8x;
-  int qa8_cap_rows = 0, qa8_cap_k = 0, qa8_min = getenv("G5_QA8_MIN") ? atoi(getenv("G5_QA8_MIN")) : 256;
+  int qa8_cap_rows = 0, qa8_cap_k = 0, qa8_min = knob::i(KN::G5_QA8_MIN);
   void qa8_reserve(int rows, int kmax) {  // once, up front (no allocation inside a step)
     // Exact by default (user rule, 20 Nov): int8 activations are an approximation, opt-in with G5_QA8=1.
-    if (!getenv("G5_QA8") || !atoi(getenv("G5_QA8"))) return;
+    if (!knob::set(KN::G5_QA8) || !atoi(knob::raw(KN::G5_QA8))) return;
     if (rows < qa8_min) return;
     qa8u = buf((size_t)rows * kmax);
     qa8x = buf((size_t)rows * (kmax / 64) * 8);
@@ -367,7 +368,7 @@ struct Glm5Flash {
   }
   bool async_runs = false;  // commit without waiting (a later run's wait covers it: one queue runs in order)
   void run(const std::function<void(Enc&)>& f) {
-    static const bool profiling = getenv("G5_PROF") && atoi(getenv("G5_PROF"));
+    static const bool profiling = knob::on(KN::G5_PROF);
     const double t0 = profiling ? wall() : 0;
     @autoreleasepool {
       id<MTLCommandBuffer> cb = [g.queue commandBuffer];
@@ -391,7 +392,7 @@ struct Glm5Flash {
     if (T > 8192) { fprintf(stderr, "glm5f first light: T <= 8192\n"); exit(1); }
     const bool dsa = T > idx_topk;  // the reference's indexer bypass: total length <= index_topk -> dense
     const int NP = T / 4;
-    const int C = Hl * Dl, nl = getenv("G5_LAYERS") ? atoi(getenv("G5_LAYERS")) : L;
+    const int C = Hl * Dl, nl = knob::i(KN::G5_LAYERS, L);
     std::vector<BufRef> Xs(NS);
     BufRef X;
     BufRef e0 = buf((size_t)T * D * 2), xc = buf((size_t)T * D * 2),
@@ -569,7 +570,7 @@ struct Glm5Flash {
       });
       }
       // G5_DUMP=dir: every sequence's last-token streams [4][D] (bf16) after each layer, for per-layer comparison.
-      if (const char* dd = getenv("G5_DUMP"))
+      if (const char* dd = knob::raw(KN::G5_DUMP))
         for (int sb = 0; sb < NS; sb++) {
           char fn[512];
           snprintf(fn, sizeof fn, "%s/eng_L%02d_s%d.bin", dd, li, sb);
