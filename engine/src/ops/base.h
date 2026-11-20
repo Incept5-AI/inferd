@@ -62,8 +62,17 @@ struct OpCtx {
   std::map<std::string, std::pair<double, long>> prof;
   const char* label = "other";
   static double wall() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
-  void run(const std::function<void(Enc&)>& f) {
+  // async: commit without waiting (one queue runs in order); sync() waits for the last committed buffer.
+  id<MTLCommandBuffer> last = nil;
+  void sync() {
+    if (!last) return;
+    [last waitUntilCompleted];
+    if (last.error) { fprintf(stderr, "ops: GPU error: %s\n", last.error.localizedDescription.UTF8String); exit(1); }
+    last = nil;
+  }
+  void run(const std::function<void(Enc&)>& f, bool async = false) {
     static const bool profiling = getenv("HY_PROF") && atoi(getenv("HY_PROF"));
+    if (profiling) async = false;
     const double t0 = profiling ? wall() : 0;
     @autoreleasepool {
       id<MTLCommandBuffer> cb = [g.queue commandBuffer];
@@ -71,8 +80,8 @@ struct OpCtx {
       f(e);
       e.end();
       [cb commit];
-      [cb waitUntilCompleted];
-      if (cb.error) { fprintf(stderr, "ops: GPU error: %s\n", cb.error.localizedDescription.UTF8String); exit(1); }
+      last = cb;
+      if (!async) sync();
     }
     if (profiling) { auto& p = prof[label]; p.first += wall() - t0; p.second++; }
   }

@@ -803,3 +803,104 @@ kernel void hy_v_gate2(device const float* O [[buffer(0)]], device const uint* k
     }
   }
 }
+
+// ---- MoE decode path on the GPU, no host sync (adapted from glm5flash's g5m_plan / g5m_gu / g5m_dn / g5m_comb,
+// kernels/glm5f.metal 56c5f0f): plan the step's unique experts, then gate/up + clamped SwiGLU and down with each unique
+// expert's weights read once for all of its picks, then the weighted combine. Picks q = t * K + k.
+// plan: [0] nuniq, [1, 1 + U) uexp, [1 + U, 1 + 2U) ucnt, [1 + 2U, ...) upick [U][R]; U = R * K.
+kernel void hy_xm_plan(device const int* idx [[buffer(0)]], device int* plan [[buffer(1)]],
+                       constant HyMoe& a [[buffer(2)]], uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup short mark[512];
+  for (int i = tid; i < a.E; i += 256) mark[i] = -1;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid != 0) return;
+  const int U = a.R * a.K;
+  device int* uexp = plan + 1;
+  device int* ucnt = plan + 1 + U;
+  device int* upick = plan + 1 + 2 * U;
+  int c = 0;
+  for (int q = 0; q < U; q++) {
+    const int e = idx[q];
+    int u = mark[e];
+    if (u < 0) { u = c++; mark[e] = short(u); uexp[u] = e; ucnt[u] = 0; }
+    upick[u * a.R + ucnt[u]++] = q;
+  }
+  plan[0] = c;
+}
+// Gate/up (4-bit, stacked [E][2I][L]: gate row n, up row I + n) for unique expert u = tg.y, column n = tg.x * 8 + sg:
+// act[q][n] = bf16(silu(g) * u) with g = min(bf16(gate), lim), u = clamp(bf16(up), +-lim). x = lin [R][L] bf16.
+kernel void hy_xm_gu(device const bfloat* x [[buffer(0)]], device const int* plan [[buffer(1)]],
+                     device const uint* W [[buffer(2)]], device const bfloat* S [[buffer(3)]], device const bfloat* Z [[buffer(4)]],
+                     device bfloat* act [[buffer(5)]], constant HyMoe& a [[buffer(6)]],
+                     uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                     uint lane [[thread_index_in_simdgroup]]) {
+  const int u = tg.y, n = tg.x * 8 + sg, U = a.R * a.K, K = a.D, I = a.I;
+  if (u >= plan[0] || n >= I) return;
+  const int e = plan[1 + u], cnt = plan[1 + U + u];
+  device const int* picks = plan + 1 + 2 * U + u * a.R;
+  const int words = K / 8, groups = K / 64;
+  const size_t rg = (size_t)e * 2 * I + n, ru = rg + I;
+  float ag[8] = {0, 0, 0, 0, 0, 0, 0, 0}, au[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+  for (int k0 = lane * 8; k0 < K; k0 += 256) {
+    const int gi = k0 / 64;
+    const uint wg = W[rg * words + k0 / 8], wu = W[ru * words + k0 / 8];
+    const float sgv = float(S[rg * groups + gi]), zg = float(Z[rg * groups + gi]);
+    const float suv = float(S[ru * groups + gi]), zu = float(Z[ru * groups + gi]);
+    for (int r = 0; r < cnt; r++) {
+      device const bfloat* xr = x + (size_t)(picks[r] / a.K) * K + k0;
+      float qg = 0, qu = 0;
+      for (int i = 0; i < 8; i++) {
+        const float xv = float(xr[i]);
+        qg += (sgv * float((wg >> (4 * i)) & 15u) + zg) * xv;
+        qu += (suv * float((wu >> (4 * i)) & 15u) + zu) * xv;
+      }
+      ag[r] += qg;
+      au[r] += qu;
+    }
+  }
+  for (int r = 0; r < cnt; r++) {
+    const float gv = simd_sum(ag[r]), uv = simd_sum(au[r]);
+    if (lane == 0) {
+      const float g1 = min(float(bfloat(gv)), a.limit), u1 = clamp(float(bfloat(uv)), -a.limit, a.limit);
+      act[(size_t)picks[r] * I + n] = bfloat(g1 * sigm(g1) * u1);
+    }
+  }
+}
+// Down (4-bit [E][L][I]) for unique expert u: y[q][n] = bf16(sum_k W[e][n][k] act[q][k]); n < a.n (= L).
+kernel void hy_xm_dn(device const bfloat* act [[buffer(0)]], device const int* plan [[buffer(1)]],
+                     device const uint* W [[buffer(2)]], device const bfloat* S [[buffer(3)]], device const bfloat* Z [[buffer(4)]],
+                     device bfloat* y [[buffer(5)]], constant HyMoe& a [[buffer(6)]],
+                     uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                     uint lane [[thread_index_in_simdgroup]]) {
+  const int u = tg.y, n = tg.x * 8 + sg, U = a.R * a.K, K = a.I, N = a.n;
+  if (u >= plan[0] || n >= N) return;
+  const int e = plan[1 + u], cnt = plan[1 + U + u];
+  device const int* picks = plan + 1 + 2 * U + u * a.R;
+  const int words = K / 8, groups = K / 64;
+  const size_t row = (size_t)e * N + n;
+  float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+  for (int k0 = lane * 8; k0 < K; k0 += 256) {
+    const int gi = k0 / 64;
+    const uint w = W[row * words + k0 / 8];
+    const float s = float(S[row * groups + gi]), z = float(Z[row * groups + gi]);
+    for (int r = 0; r < cnt; r++) {
+      device const bfloat* xr = act + (size_t)picks[r] * K + k0;
+      float q = 0;
+      for (int i = 0; i < 8; i++) q += (s * float((w >> (4 * i)) & 15u) + z) * float(xr[i]);
+      acc[r] += q;
+    }
+  }
+  for (int r = 0; r < cnt; r++) {
+    const float v = simd_sum(acc[r]);
+    if (lane == 0) y[(size_t)picks[r] * N + n] = bfloat(v);
+  }
+}
+// accb[t][d] = bf16(sum_k w[t][k] * y[t * K + k][d]) (f32 sum in pick order). grid (L, R).
+kernel void hy_xm_comb(device const bfloat* y [[buffer(0)]], device const float* w [[buffer(1)]],
+                       device bfloat* out [[buffer(2)]], constant HyMoe& a [[buffer(3)]], uint2 gid [[thread_position_in_grid]]) {
+  const int d = gid.x, t = gid.y;
+  if (d >= a.n || t >= a.R) return;
+  float v = 0;
+  for (int k = 0; k < a.K; k++) v += float(y[((size_t)t * a.K + k) * a.n + d]) * w[(size_t)t * a.K + k];
+  out[(size_t)t * a.n + d] = bfloat(v);
+}

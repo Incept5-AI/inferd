@@ -264,6 +264,23 @@ class MoeOp {
     mm(g, e, sa, w.sh_d.q, sh, R);
     mm(g, e, xn, w.lat_dn.q, lin, R);
   }
+  // Decode steps (R <= 8): the whole MoE in one command buffer, experts planned on the GPU (no host sync).
+  BufRef plan;
+  static constexpr int kGpuRows = 8;
+  void reserve_gpu(OpCtx& c) { plan = c.scratch((size_t)(1 + 2 * kGpuRows * sp.K + kGpuRows * sp.K * kGpuRows) * 4); }
+  void experts_gpu(Gpu& g, Enc& e, const MoeWeights& w, int R, const BufRef& out) {
+    HyMoe a{R, sp.L, sp.E, sp.K, sp.I, sp.L, 0, 0, sp.scale, sp.limit};
+    e.k("hy_xm_plan").buf(0, ridx).buf(1, plan).args(2, a);
+    e.groups(S3(1), S3(256));
+    e.k("hy_xm_gu").buf(0, lin).buf(1, plan).buf(2, w.gu.q.wq).buf(3, w.gu.q.s).buf(4, w.gu.q.b).buf(5, act).args(6, a);
+    e.groups(S3(sp.I / 8, R * sp.K), S3(256));
+    e.k("hy_xm_dn").buf(0, act).buf(1, plan).buf(2, w.dn.q.wq).buf(3, w.dn.q.s).buf(4, w.dn.q.b).buf(5, yg).args(6, a);
+    e.groups(S3(sp.L / 8, R * sp.K), S3(256));
+    e.k("hy_xm_comb").buf(0, yg).buf(1, rw).buf(2, accb).args(3, a);
+    e.threads(S3(sp.L, R), S3(256));
+    mm(g, e, accb, w.lat_up.q, ro, R);
+    rmsnorm(e, "bbb", ro, w.norm, out, R, sp.D, sp.eps, 0, 0, &sh);
+  }
   // Part 2 (after the host has read ridx / rw): routed experts, up projection, combine norm -> out [R][D] bf16.
   void experts(Gpu& g, Enc& e, const MoeWeights& w, int R, const BufRef& out) {
     std::vector<std::vector<std::pair<int, float>>> by(sp.E);

@@ -238,6 +238,7 @@ struct Hy4 {
     lmqa.reserve(c, rows, std::max(H, Hswa));
     idx.reserve(c, rows, max_ctx);
     moe_op.reserve(c, rows);
+    moe_op.reserve_gpu(c);
     ihc.reserve(c, std::min(rows, 64));
     const size_t R = rows;
     xc = c.scratch(R * D * 4), xn = c.scratch(R * D * 2), br = c.scratch(R * D * 2), post = c.scratch(R * 16);
@@ -269,9 +270,12 @@ struct Hy4 {
   // One layer over the current step (st filled): X [R][4][D] f32, the layer's caches.
   void layer(int li, const Layer& y, const BufRef& X, const LayerCache& lc, const std::vector<ops::SeqWork>& work) {
     const int R = st.R;
+    static const bool host_moe = getenv("HY_HOST_MOE") && atoi(getenv("HY_HOST_MOE"));
+    const bool gpu_moe = !host_moe && R <= ops::MoeOp::kGpuRows;
     const int Hl = y.sparse ? H : Hswa;
     const BufRef& inv = y.sparse ? inv_sparse : inv_swa;
     if (engram[li]) {  // host lookups (rows independent), then bf16 for the projections
+      c.sync();  // the previous Engram layer's command buffer may still read eb
       const ops::HashedEmbedding* he = engram[li].get();
       const ops::SeqWork* wp = work.data();
       const int *rs = st.h_rseq.data(), *rp = st.h_rpos.data();
@@ -320,9 +324,13 @@ struct Hy4 {
         ihc.post(e, X, br, post, R);
       } else {
         moe_op.route(g, e, xn, y.mo, R);
+        if (gpu_moe) {
+          moe_op.experts_gpu(g, e, y.mo, R, br);
+          ihc.post(e, X, br, post, R);
+        }
       }
-    });
-    if (y.moe) {
+    }, !y.moe || gpu_moe);
+    if (y.moe && !gpu_moe) {
       c.label = "moe";
       c.run([&](Enc& e) {
         moe_op.experts(g, e, y.mo, R, br);
@@ -333,6 +341,7 @@ struct Hy4 {
 
   // Logits (f32, V) of row `row` of X: hc_head, final norm (f32), lm_head in fp32.
   std::vector<float> head(const BufRef& X, int row) {
+    c.sync();
     if (!head_h.buf) head_h = c.scratch((size_t)D * 4), head_hn = c.scratch((size_t)D * 4), head_lg = c.scratch((size_t)V * 4);
     const BufRef &h = head_h, &hn = head_hn, &lg = head_lg;
     c.label = "head";
@@ -364,7 +373,7 @@ struct Hy4 {
   }
   // One step through every resident layer; X [R][4][D] f32 holds the step's rows (embedded here).
   void step(const std::vector<ops::SeqWork>& w, const BufRef& X) {
-    st.fill(w, pad_id, image_id, video_id);
+    c.sync(), st.fill(w, pad_id, image_id, video_id);
     embed_rows(X);
     for (int i = 0; i < nl_res; i++) layer(i, layers[i], X, caches[i], w);
   }
@@ -387,7 +396,7 @@ struct Hy4 {
       for (int p0 = 0; p0 < (int)seqs[s].size(); p0 += chunk) {
         const int n = std::min(chunk, (int)seqs[s].size() - p0);
         std::vector<ops::SeqWork> w{{0, p0, n, &seqs[s], &blocks}};
-        st.fill(w, pad_id, image_id, video_id);
+        c.sync(), st.fill(w, pad_id, image_id, video_id);
         embed_rows(Xs[s].at((size_t)p0 * 4 * D * 4));
       }
     }
@@ -424,7 +433,7 @@ struct Hy4 {
         for (int p0 = 0; p0 < (int)seqs[s].size(); p0 += chunk) {
           const int n = std::min(chunk, (int)seqs[s].size() - p0);
           std::vector<ops::SeqWork> w{{0, p0, n, &seqs[s], &blocks}};
-          st.fill(w, pad_id, image_id, video_id);
+          c.sync(), st.fill(w, pad_id, image_id, video_id);
           layer(li, y, Xs[s].at((size_t)p0 * 4 * D * 4), cs, w);
         }
       fprintf(stderr, "layer %2d (%s%s%s) load %.1f s, run %.1f s\n", li, sparse[li] ? "sparse" : "swa", moe[li] ? ", moe" : "",
