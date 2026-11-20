@@ -20,8 +20,8 @@ int main(int argc, char** argv) {
     m.verify = true;
     std::vector<int> blocks; for (int j = 0; j < maxb; j++) blocks.push_back(j);
     m.reset_slot(0);
-    std::vector<Qwen35::SeqWork> w{{0, &blocks, 0, pr.data(), T, false}};
-    int TT = m.set_batch(w);
+    std::vector<core::SeqStep> w{{0, &blocks, 0, pr.data(), T, false}};
+    int TT = m.set_batch(core::StepHost::of(w));
     id<MTLCommandBuffer> cb = [g.queue commandBuffer];
     m.encode_step(cb, TT, 1); [cb commit]; [cb waitUntilCompleted];
     int staged = m.pred.ptr<int>()[0];
@@ -55,8 +55,8 @@ int main(int argc, char** argv) {
     int L = d.block;
     for (int r = 0; r < reps; r++) {
       std::vector<int> vt(L, 0); vt[0] = staged;
-      std::vector<Qwen35::SeqWork> vw{{0, &blocks, T, vt.data(), L, true}};
-      m.set_batch(vw);
+      std::vector<core::SeqStep> vw{{0, &blocks, T, vt.data(), L, true}};
+      m.set_batch(core::StepHost::of(vw));
       cb = [g.queue commandBuffer]; { Enc e(g, cb); d.encode_block(e, {{0, T, staged, 0}}); e.end(); } [cb commit]; [cb waitUntilCompleted];
       { size_t c = 0; for (size_t i = 0; i < (size_t)L * d.H; i++) { uint32_t u = (uint32_t)d.x.ptr<uint16_t>()[i] << 16; float v; memcpy(&v, &u, 4); c += !std::isfinite(v); } printf("x nonfinite %zu  ", c); }
       printf("rep %d draft:", r); for (int j = 0; j < L; j++) printf(" %d", m.tok.ptr<int>()[j]);

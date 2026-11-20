@@ -40,9 +40,9 @@ int main(int argc, char** argv) {
       for (int j = 0; j < maxb; j++) blocks[b].push_back(b * maxb + j);
     }
     auto step = [&](int t, int n) {
-      std::vector<Qwen35::SeqWork> w;
+      std::vector<core::SeqStep> w;
       for (int b = 0; b < B; b++) w.push_back({b, &blocks[b], t, toks[b].data() + t, n});
-      run(g, m, m.set_batch(w), B);
+      run(g, m, m.set_batch(core::StepHost::of(w)), B);
     };
     for (int t = 0; t < T - N; t += chunk) step(t, std::min(chunk, T - N - t));
     const size_t V = m.cfg.vocab, S = N / R;

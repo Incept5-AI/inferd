@@ -159,8 +159,8 @@ int main(int argc, char** argv) {
       // over all prompts sized the per-layer tapes for T * B tokens: 177 GiB at 16 x 6k).
       std::vector<Drafter::CtxRow> ctx;
       for (int b = 0; b < B; b++) {
-        std::vector<Qwen35::SeqWork> w{{b, &blocks[b], 0, toks[b].data(), T, false}};
-        int TT = m.set_batch(w);
+        std::vector<core::SeqStep> w{{b, &blocks[b], 0, toks[b].data(), T, false}};
+        int TT = m.set_batch(core::StepHost::of(w));
         id<MTLCommandBuffer> cb = [g.queue commandBuffer];
         m.encode_step(cb, TT, 1);
         commit_cb(cb);
@@ -197,7 +197,7 @@ int main(int argc, char** argv) {
       auto shortest = [&] { size_t n = SIZE_MAX; for (auto& t : toks) n = std::min(n, t.size()); return (int)n; };
       while (shortest() < T + n_gen + 1) {
         cb = [g.queue commandBuffer];
-        std::vector<Qwen35::SeqWork> vw;
+        std::vector<core::SeqStep> vw;
         std::vector<std::vector<int>> vt(B);
         std::vector<Drafter::BlockSeq> bs;
         int row = 0;
@@ -215,7 +215,7 @@ int main(int argc, char** argv) {
           vrow[b] = row;
           row += L;
         }
-        int TT2 = m.set_batch(vw);
+        int TT2 = m.set_batch(core::StepHost::of(vw));
         static const bool tree_gpu = knob::on(KN::TREE_GPU);
         if (spec_on && !knob::present(KN::SKIP_DRAFT)) {
           Enc e(g, cb);

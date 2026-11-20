@@ -80,21 +80,21 @@ int main(int argc, char** argv) {
       double w0 = now();
       for (int t = 0; t < P; t += H) {
         const int k = std::min(H, P - t);
-        std::vector<Qwen35::SeqWork> w;
+        std::vector<core::SeqStep> w;
         for (int i = 0; i < n; i++) w.push_back({i, &blocks[i], t, toks[seqs[s0 + i]].data() + t, k});
-        run(g, m, m.set_batch(w), n);
+        run(g, m, m.set_batch(core::StepHost::of(w)), n);
       }
       double w1 = now();
       t_hist += w1 - w0;
       for (int t = P; t < T; t += R) {
         const int k = std::min(R, T - t);
-        std::vector<Qwen35::SeqWork> w;
+        std::vector<core::SeqStep> w;
         for (int i = 0; i < n; i++) {
-          Qwen35::SeqWork sw{i, &blocks[i], t, toks[seqs[s0 + i]].data() + t, k};
+          core::SeqStep sw{i, &blocks[i], t, toks[seqs[s0 + i]].data() + t, k};
           sw.spec = true;
           w.push_back(sw);
         }
-        run(g, m, m.set_batch(w), n);
+        run(g, m, m.set_batch(core::StepHost::of(w)), n);
         if (m.n_out != n * k) { fprintf(stderr, "n_out %d != %d\n", m.n_out, n * k); return 1; }
         if (relm) {  // the scored rows' lm_head again, <= 2 rows per GEMM (qmv4), from the final-normed xn
           id<MTLCommandBuffer> cb = [g.queue commandBuffer];

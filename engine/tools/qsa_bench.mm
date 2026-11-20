@@ -77,7 +77,7 @@ int main(int argc, char** argv) {
     double tp = now();
     for (int t = 0; t < L - R; t += chunk) {
       const int n = std::min(chunk, L - R - t);
-      run(g, m, m.set_batch({{0, &blocks[0], t, toks.data() + t, n}}), 1);
+      run(g, m, m.set_batch(core::StepHost::of({{0, &blocks[0], t, toks.data() + t, n}})), 1);
     }
     printf("prefill %d tokens: %.2f s\n", L - R, now() - tp);
     if (Enc::prof) Enc::prof->clear();  // profile the timed steps only
@@ -106,12 +106,12 @@ int main(int argc, char** argv) {
         printf("variant [%s]\n", var.c_str());
       }
       for (int B : Bs) {
-        std::vector<Qwen35::SeqWork> w;
+        std::vector<core::SeqStep> w;
         for (int b = 0; b < B; b++) w.push_back({b, &blocks[b], L - R, toks.data() + L - R, R});
         std::vector<double> gpu, wall;
         for (int i = 0; i < 13; i++) {
           double w0 = now();
-          int Tn = m.set_batch(w);
+          int Tn = m.set_batch(core::StepHost::of(w));
           double gt = run(g, m, Tn, B);
           if (i >= 3) { gpu.push_back(gt); wall.push_back(now() - w0); }
         }

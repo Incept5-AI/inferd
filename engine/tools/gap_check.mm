@@ -44,7 +44,7 @@ int main(int argc, char** argv) {
       for (int t = 0; t < T; t += chunk) {
         const int n = std::min(chunk, T - t);
         id<MTLCommandBuffer> cb = [g.queue commandBuffer];
-        const int Tn = m.set_batch({{0, &blocks, t, c.t.data() + t, n}});
+        const int Tn = m.set_batch(core::StepHost::of({{0, &blocks, t, c.t.data() + t, n}}));
         m.encode_step(cb, Tn, 1);
         [cb commit];
         [cb waitUntilCompleted];

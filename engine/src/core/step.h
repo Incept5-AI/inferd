@@ -31,8 +31,8 @@ struct Media {
 };
 
 // One sequence's work in a step: its state slot, KV block list, the position of its first new token, and the new
-// tokens (one for decode, a chunk for prefill, a block for verify). The field order is today's Qwen35::SeqWork (its
-// alias), so aggregate initialisers in the scheduler and the tools stay as they are.
+// tokens (one for decode, a chunk for prefill, a block for verify). The field order is the pre-P9 Qwen35::SeqWork's, so
+// aggregate initialisers in the scheduler and the tools stay as they are.
 struct SeqStep {
   int slot;
   const std::vector<int>* blocks;
@@ -107,6 +107,11 @@ struct StepHost {
   void assign(const std::vector<SeqStep>& w) {
     clear();
     for (const SeqStep& s : w) add(s);
+  }
+  static StepHost of(const std::vector<SeqStep>& w) {  // the tools' one-off steps
+    StepHost h;
+    h.assign(w);
+    return h;
   }
 };
 

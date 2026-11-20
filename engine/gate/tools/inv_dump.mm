@@ -64,9 +64,9 @@ int main(int argc, char** argv) {
            now() - t0, V, seq, other, P, H, R, N, m.cb_split, (int)m.kv8, (int)m.use_w4a8);
 
     auto step = [&](int slot, std::vector<int>& blocks, const std::vector<int>& tk, int pos, int n, bool spec) {
-      Qwen35::SeqWork w{slot, &blocks, pos, tk.data() + pos, n};
+      core::SeqStep w{slot, &blocks, pos, tk.data() + pos, n};
       w.spec = spec;
-      const int rows = m.set_batch({w});
+      const int rows = m.set_batch(core::StepHost::of({w}));
       id<MTLCommandBuffer> cb = [g.queue commandBuffer];
       m.encode_step(cb, rows, 1);
       wait_step(m, cb);

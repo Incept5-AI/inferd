@@ -46,6 +46,7 @@ struct Mtp {
   BufRef xs, d1s;         // per slot: the folded row's MTP output [HH] and its argmax
   BufRef lastp;           // per main sequence: 1 = its last row is a completed greedy prompt (next = the target's argmax)
   std::vector<Qwen35::BatchState> passes;
+  core::StepHost pass_host;  // a draft pass's step (set_batch into passes[j])
   bool ids_check = knob::on(KN::MTP_IDS_CHECK);
 
   Mtp(Gpu& g, Qwen35& m) : g(g), m(m) {
@@ -130,9 +131,10 @@ struct Mtp {
     for (int j = 0; j < npass; j++) {  // plan every pass into its own buffers before encoding any
       passes[j].cascade = false;
       m.load_batch(passes[j]);
-      std::vector<Qwen35::SeqWork> w;
+      std::vector<core::SeqStep> w;
       for (int b = 0; b < S; b++) w.push_back({ds[b].slot, ds[b].blocks, ds[b].pos - 1 + j, &toks[b], 1, false});
-      m.set_batch(w);
+      pass_host.assign(w);
+      m.set_batch(pass_host);
       passes[j] = m.save_batch();
     }
     const QLinear& lm = m.lm_head;

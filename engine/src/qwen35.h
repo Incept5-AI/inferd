@@ -436,8 +436,25 @@ struct Layer {
 };
 
 // Qwen35 implements the runtime's Model interface (src/model.h), its command-buffer hooks and the GEMM row tiling the
-// spec policy reads through DeviceCaps. StepDev (step_dev.h): the step's device tables.
-struct Qwen35 : StepDev, Model, StepHooks, core::RowTiling {
+// spec policy reads through DeviceCaps.
+struct Qwen35 : Model, StepHooks, core::RowTiling {
+  // The step's device tables (src/step_dev.h): the backend's half of core::StepHost, owned here until the backend seam
+  // (P15). The encode code below binds them by their short names, aliases of io's members (pure renames of what were
+  // StepDev base-class members until P10).
+  StepDev io;
+  BufRef &tok = io.tok, &pos = io.pos, &tseq = io.tseq, &slot = io.slot, &block_table = io.block_table,
+         &seq_start = io.seq_start, &seq_len = io.seq_len, &out_row = io.out_row;
+  BufRef &spec = io.spec, &out_base = io.out_base, &pred = io.pred, &commit = io.commit, &emit = io.emit;
+  BufRef &samp = io.samp, &vcand = io.vcand, &vun = io.vun, &vcpart = io.vcpart, &vvpart = io.vvpart,
+         &vzpart = io.vzpart, &vhost = io.vhost;
+  BufRef &rpos = io.rpos, &ext = io.ext, &xin = io.xin, &logits = io.logits;
+  BufRef &apos = io.apos, &trow = io.trow, &tpar = io.tpar, &tdep = io.tdep, &tanc = io.tanc, &tseqs = io.tseqs,
+         &tpath = io.tpath, &tpart = io.tpart, &seq_len_g = io.seq_len_g, &spec_g = io.spec_g;
+  int &vtop_k = io.vtop_k, &n_out = io.n_out, &max_out = io.max_out, &spec_end = io.spec_end;
+  bool &any_sample = io.any_sample, &any_sample_full = io.any_sample_full, &samp_wide = io.samp_wide,
+       &any_ext = io.any_ext;
+  Qwen35(const Qwen35&) = delete;  // the aliases above point into this object
+  Qwen35& operator=(const Qwen35&) = delete;
   Gpu& g;
   std::string skip = knob::raw(KN::SKIP) ? knob::raw(KN::SKIP) : "";
   // Knobs re-read by decode_test's BENCH_VARIANTS (timing several configurations on one load).
@@ -523,7 +540,7 @@ struct Qwen35 : StepDev, Model, StepHooks, core::RowTiling {
   std::vector<int> cap_layers;
   std::vector<BufRef> tape_x, tape_c, tape_g, tape_b;
   size_t mem_tapes = 0;  // bytes of the GDN verify tapes (enable_spec)
-  // Token trees (TREE, src/tree.h, kernels/tree.metal; 2026-11-02). A SeqWork with `tree` verifies a draft tree in
+  // Token trees (TREE, src/tree.h, kernels/tree.metal; 2026-11-02). A sequence with `tree` verifies a draft tree in
   // DFS preorder instead of a chain: per row trow (node index, -1 elsewhere), tpar (parent node), tdep (depth), tanc
   // (ancestor mask); apos = the attention position (pos0 - 1 for tree rows: the main kernels see only the committed
   // context, attn_tree the ancestors); seq_len_g / spec_g hide tree sequences from the chain GDN kernels and replays.
@@ -1177,7 +1194,7 @@ struct Qwen35 : StepDev, Model, StepHooks, core::RowTiling {
   // mini (2026-11-02), where at most 128 rows ever need replaying. Steps with more rows than the tapes hold (a prefill
   // chunk next to verify blocks) run the GDN kernels on the ordinary scratch and copy the verify rows, which the
   // scheduler puts first, into the tapes (tape_save).
-  int spec_rows = 0, tape_rows = 0;  // StepDev::spec_end: end of the step's last speculative row (set_batch)
+  int spec_rows = 0, tape_rows = 0;  // io.spec_end: end of the step's last speculative row (set_batch)
   bool tape_force = knob::on(KN::TAPE_COPY);  // test: every verify step on the copy path
   BufRef tape_xs;  // copy mode: the conv inputs of every row (tape_x's stand-in)
   // Debug (DUMP_LAYERS in decode_test check): the residual after each listed layer, for every row of the last step.
@@ -1193,10 +1210,10 @@ struct Qwen35 : StepDev, Model, StepHooks, core::RowTiling {
     if (rows > 0) max_out = std::max(std::min(max_out, rows + max_seqs), cfg.qwen4 ? 0 : 2 * kMaxTree);
     spec_rows = rows > 0 ? rows : max_seqs * kMaxBlock;
     tape_rows = rows > 0 ? std::min(max_tokens, max_out) : max_tokens;
-    alloc_verify(g, cfg.vocab);  // StepDev: logits, pred, the verify top-K scratch
+    io.alloc_verify(g, cfg.vocab);  // StepDev: logits, pred, the verify top-K scratch
     hcap = g.alloc((size_t)max_tokens * layers.size() * cfg.hidden * 2);
     if (!cfg.qwen4)  // token trees (TREE)
-      alloc_trees(g, max_tokens, max_seqs, (size_t)max_out * cfg.hq * (cfg.max_dh() + 2) * 4);
+      io.alloc_trees(g, max_tokens, max_seqs, (size_t)max_out * cfg.hq * (cfg.max_dh() + 2) * 4);
     if (ple_state.buf) ple_tape = g.alloc((size_t)max_tokens * cfg.hc * cfg.hidden * 2);
     mem_tapes = conv_state.size() * (size_t)tape_rows * (2 * cfg.conv_dim() * 2 + 2 * cfg.lhv * 4);
     if (tape_rows < max_tokens && !conv_state.empty()) {
@@ -2214,11 +2231,9 @@ struct Qwen35 : StepDev, Model, StepHooks, core::RowTiling {
     e.groups(S3(rows), S3(std::min(1024, (D + 31) / 32 * 32)));
   }
 
-  // Work for one sequence in a step (core::SeqStep, src/core/step.h): its state slot, KV block list, the position of
-  // its first new token, the new tokens, and its verify / tree / sampling / multimodal inputs. The scheduler builds a
-  // core::StepHost from these; the tools and the MTP passes still hand set_batch a vector (assigned to step_scratch).
-  using SeqWork = core::SeqStep;
-  core::StepHost step_scratch;
+  // A step's work comes as a core::StepHost (src/core/step.h): per sequence its state slot, KV block list, the position
+  // of its first new token, the new tokens, and its verify / tree / sampling / multimodal inputs. The scheduler, the
+  // tools and the MTP passes build one (from core::SeqStep entries) and hand it to set_batch.
 
   // Fill the step's input buffers. Returns the number of token rows T.
   int max_ctx = 1;
@@ -2241,11 +2256,7 @@ struct Qwen35 : StepDev, Model, StepHooks, core::RowTiling {
   int mpp_min = knob::i(KN::NAX_MPP_MIN);
   int nax_tile_rows = knob::i(KN::NAX_TILE);  // 32 (wm2) or 64 (wm4) packed rows
   bool nax_g8 = false;  // GQ 8 instances of attn_paged_nax (no experiment variants)
-  int set_batch(const std::vector<SeqWork>& w) {
-    step_scratch.assign(w);
-    return set_batch(step_scratch);
-  }
-  // The model's part of a step: StepDev::fill uploads the generic tables, then each sequence gets its attention
+  // The model's part of a step: StepDev::fill (io) uploads the generic tables, then each sequence gets its attention
   // route (rflag), flash runs, QSA rows and PLE n-gram ids, and the step its cascade / chunk tiles and tree inputs.
   int set_batch(const core::StepHost& h) override {
     max_ctx = 1;
@@ -2260,7 +2271,7 @@ struct Qwen35 : StepDev, Model, StepHooks, core::RowTiling {
     qsa_nsp = 0;
     qsa_maxnb = 0;
     qsa_maxn = 0;
-    const int T = fill(h, cfg.hidden, max_blocks);  // StepDev (also resets any_ext, any_sample*, samp_wide, n_out): inputs, out rows, sampling, spec_end
+    const int T = io.fill(h, cfg.hidden, max_blocks);  // StepDev (also resets any_ext, any_sample*, samp_wide, n_out): inputs, out rows, sampling, spec_end
     for (int b = 0; b < h.S(); b++) {
       const int n = h.n(b), pos0 = h.seq_ctx0[b], r0 = h.seq_row0[b];
       // attention mode per row: 0 single-row kernel, 1 flash (big prefill chunks), 2 multi-row kernel,
@@ -3324,7 +3335,7 @@ struct Qwen35 : StepDev, Model, StepHooks, core::RowTiling {
       }
     }
   }
-  // Install a tree for batch sequence b (its rows must be a tree SeqWork of t.n rows): tokens after the root, rope
+  // Install a tree for batch sequence b (its rows must be a tree sequence of t.n rows): tokens after the root, rope
   // positions pos0 + depth, parents, depths, ancestor masks. Host writes: call before the verify command buffer runs.
   void set_tree(int b, int pos0, const Tree& t) override {
     const int t0 = seq_start.ptr<int>()[b], rows = seq_len.ptr<int>()[b];
@@ -3396,7 +3407,7 @@ struct Qwen35 : StepDev, Model, StepHooks, core::RowTiling {
     c.trees = tpath.buf != nil, c.max_out = max_out, c.tape_rows = tape_rows, c.spec_rows = spec_rows, c.vtop_k = vtop_k;
     return c;
   }
-  core::StepResult result(int T, int S) const override { return StepDev::result(T, S, cfg.vocab); }
+  core::StepResult result(int T, int S) const override { return io.result(T, S, cfg.vocab); }
   StepHooks& hooks() override { return *this; }
   int split() const override { return cb_split; }
   void set_split(int layers) override { cb_split = layers; }

@@ -86,9 +86,9 @@ int main(int argc, char** argv) {
       for (int t = 0; t < T; t += (t == 0 ? first : chunk)) {
         int n = std::min(t == 0 ? first : chunk, T - t);
         last_n = n;
-        std::vector<Qwen35::SeqWork> w;
+        std::vector<core::SeqStep> w;
         for (int b = 0; b < B; b++) w.push_back({b, &blocks[b], t, toks[b].data() + t, n});
-        run(g, m, m.set_batch(w), B);
+        run(g, m, m.set_batch(core::StepHost::of(w)), B);
       }
       std::vector<float> lf((size_t)B * m.cfg.vocab);
       for (size_t i = 0; i < lf.size(); i++) {
@@ -146,12 +146,13 @@ int main(int argc, char** argv) {
         printf("variant [%s]\n", var.c_str());
       }
       for (int B : Bs) {
-        std::vector<Qwen35::SeqWork> w;
+        std::vector<core::SeqStep> w;
         for (int b = 0; b < B; b++) w.push_back({b, &blocks[b], L - R, &tk[b * R], R});
+        const core::StepHost h = core::StepHost::of(w);
         std::vector<double> gpu, wall;
         for (int i = 0; i < 13; i++) {
           double w0 = now();
-          int T = m.set_batch(w);
+          int T = m.set_batch(h);
           double gt = run(g, m, T, B);
           if (i >= 3) { gpu.push_back(gt); wall.push_back(now() - w0); }
         }
@@ -177,7 +178,7 @@ int main(int argc, char** argv) {
         double w0 = now(), gpu = 0;
         for (int t = 0; t < L; t += c) {
           int n = std::min(c, L - t);
-          gpu += run(g, m, m.set_batch({{0, &blocks, t, tk.data() + t, n}}), 1);
+          gpu += run(g, m, m.set_batch(core::StepHost::of({{0, &blocks, t, tk.data() + t, n}})), 1);
         }
         double s = now() - w0;
         printf("prefill L=%6d chunk %5d: %7.2f s  = %7.0f tok/s (GPU %.2f s)\n", L, c, s, L / s, gpu);
@@ -199,12 +200,12 @@ int main(int argc, char** argv) {
       for (int i = 0; i < cmax; i++) tk[i] = 1000 + (i * 7919) % 100000;
       for (int B : Bs)
         for (int c : chunks) {
-          std::vector<Qwen35::SeqWork> w;
+          std::vector<core::SeqStep> w;
           for (int b = 0; b < B; b++) w.push_back({b, &blocks[b], L, tk.data(), c});
           std::vector<double> t;
           for (int i = 0; i < 5; i++) {
             double w0 = now();
-            run(g, m, m.set_batch(w), B);
+            run(g, m, m.set_batch(core::StepHost::of(w)), B);
             t.push_back(now() - w0);
           }
           std::sort(t.begin(), t.end());
