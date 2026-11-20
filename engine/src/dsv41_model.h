@@ -1,0 +1,1095 @@
+// DeepSeek-V4.1-Flash for serving (2026-11-20): the whole model resident, many sequences per step. Built from the
+// first-light kernels of kernels/dsv41.metal (gated layer by layer against tools/dsv41_ref.py, see tools/ds_fwd.mm);
+// numerics are bf16 activations (no QAT fake-quant). Engram tables stay on disk: each step preads only the rows its
+// tokens hash to.
+//
+// Per sequence (DsSeq): the last W-1 window rows of every layer; for each KV source layer its compressed rows and index
+// keys (capacity fixed at creation: max context / ratio), and, at ratio 2, the pending odd token (compressor kv | gate)
+// that completes its group in a later step; the token history (Engram n-grams). No recurrent state elsewhere: the
+// hyper-connection streams and pre-mixes live only inside a step.
+//
+// step(): rows of several sequences (prefill chunks and single decode rows) go through every layer together for the
+// row-wise parts (hyper-connections, norms, projections, MoE); attention, compression and the indexer run per sequence.
+// The indexer's top-k (and the candidate blocks of the candidate source) is chosen on the host, so each index-source
+// layer costs one GPU round trip.
+#pragma once
+#include <algorithm>
+#include <cmath>
+#include <map>
+#include <vector>
+#include <dispatch/dispatch.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <unistd.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include "gpu.h"
+#include "mxq.h"
+#include "dsv41.h"
+
+struct DsLin {
+  MxLinear mx;
+  BufRef bf;
+  int N = 0, K = 0;
+  bool is_mx = false;
+};
+inline DsLin ds_load_lin(Gpu& g, const Checkpoint& ck, const std::string& p) {
+  DsLin l;
+  const TensorInfo& w = ck.info(p + ".weight");
+  if (w.dtype == "U32") {
+    if (ck.has(p + ".biases")) ck.reject(p + ".weight", "affine-quantized linears are not supported here");
+    const TensorInfo& s = ck.info(p + ".scales");
+    l.mx = load_mx(g, ck, p, (int)(w.shape[1] * 32 / (s.shape[1] * 32)));
+    l.N = l.mx.N; l.K = l.mx.K; l.is_mx = true;
+  } else {
+    if (w.dtype != "BF16") ck.reject(p + ".weight", "expected BF16 or MX weights");
+    l.bf = ck.load(g, p + ".weight");
+    l.N = (int)w.shape[0]; l.K = (int)w.shape[1];
+  }
+  return l;
+}
+// C [M, N] (row stride ldd) = A [M, K] (row stride lda) x W [N, K]^T, bf16, through the vendored MLX NAX GEMM.
+struct DsGemmP {
+  int M, N, K, lda, ldb, ldd, tiles_n, tiles_m;
+  int64_t batch_stride_a, batch_stride_b, batch_stride_d;
+  int swizzle_log, gemm_k_iterations_aligned, batch_ndim;
+};
+inline void ds_gemm_bf16(Gpu& g, Enc& e, const BufRef& A, int lda, const BufRef& W, const BufRef& C, int ldd, int M, int N, int K) {
+  const bool big = M >= 512;
+  const int BM = big ? 128 : 64, BN = 128, BK = big ? 512 : 256;
+  DsGemmP gp{M, N, K, lda, K, ldd, (N + BN - 1) / BN, (M + BM - 1) / BM, 0, 0, 0, 0, K / BK, 0};
+  auto pso = g.pso_fc(big ? "mlx_gemm_bf16_nt_bm128_bn128_bk512" : "mlx_gemm_bf16_nt_bm64_bn128_bk256",
+                      {{10, false}, {100, false}, {110, false}, {200, M % BM == 0}, {201, N % BN == 0}, {202, K % BK == 0}});
+  e.k(pso).buf(0, A).buf(1, W).buf(3, C).args(4, gp);
+  e.groups(MTLSizeMake(gp.tiles_n, gp.tiles_m, 1), MTLSizeMake(big ? 512 : 256, 1, 1));
+}
+// Row thresholds for the GEMV -> GEMM switch (DS_QMV_ROWS: MX qmv up to this many rows, MLX's default 8;
+// DS_GEMM16_ROWS: bf16 GEMM from this many rows, 16). A GEMV re-reads the weights for every row.
+inline const int ds_qmv_rows = getenv("DS_QMV_ROWS") ? atoi(getenv("DS_QMV_ROWS")) : 8;
+inline const int ds_gemm16_rows = getenv("DS_GEMM16_ROWS") ? atoi(getenv("DS_GEMM16_ROWS")) : 16;
+// Scratch for the dense A8 path (one projection at a time: only used outside phase sections), set up by Dsv41::load.
+struct DsA8Dense { BufRef qa, sa, tiles, cnt, zero, iota; int max_rows = 0, rows = 0; };
+inline DsA8Dense ds_a8d;
+inline bool ds_a8d_ok(const DsLin& l, int T) {
+  return ds_a8d.rows > 0 && T >= ds_a8d.rows && T <= ds_a8d.max_rows && l.is_mx && l.mx.bits == 8 && l.mx.w8.buf != nil;
+}
+inline void ds_run_lin(Gpu& g, Enc& e, const BufRef& x, const DsLin& l, const BufRef& y, int T) {
+  if (l.is_mx && e.autobar && ds_a8d_ok(l, T)) {  // MXFP8 at >= DS_A8D rows: INT8 activations x INT8 codes (a8mx.metal)
+    const int K = l.K, N = l.N, mt = (T + 127) / 128 + 1;
+    struct { int R, K, ldx; } st{T, K, K};
+    e.k("ds_a8_stage_g64").buf(0, x).buf(1, ds_a8d.qa).buf(2, ds_a8d.sa).args(3, st);
+    e.groups(MTLSizeMake(K / 64, T, 1), MTLSizeMake(32, 1, 1));
+    struct { int E, M, BM, max_tiles; } ta{1, T, 128, mt};
+    e.k("ds_a8_tiles").buf(0, ds_a8d.zero).buf(1, ds_a8d.tiles).buf(2, ds_a8d.cnt).args(3, ta);
+    e.threads(MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
+    char name[32];
+    snprintf(name, sizeof name, "ds_a8_int8_%d", K / 32);
+    struct { int N, K, n_tok; float limit; } ga{N, K, T, 0.f};
+    e.k(name).buf(0, ds_a8d.qa).buf(1, ds_a8d.sa).buf(2, l.mx.w8).buf(3, l.mx.s8).buf(4, l.mx.w8).buf(5, l.mx.s8)
+        .buf(6, ds_a8d.iota).buf(7, ds_a8d.tiles).buf(8, ds_a8d.cnt).buf(9, y).args(10, ga);
+    e.groups(MTLSizeMake(N / 64, mt, 1), MTLSizeMake(32, 2, 4));
+    return;
+  }
+  if (l.is_mx) { mx_gemm(g, e, x, l.mx, y, T, ds_qmv_rows); return; }
+  if (T >= ds_gemm16_rows && l.K % 64 == 0 && !getenv("DS_NO_BF16_GEMM")) { ds_gemm_bf16(g, e, x, l.K, l.bf, y, l.N, T, l.N, l.K); return; }
+  if (l.K % 4 == 0) {  // decode: one simdgroup per output
+    struct { int N, K, lda, ldy; } ga{l.N, l.K, l.K, l.N};
+    e.k("ds_gemv_bf16").buf(0, x).buf(1, l.bf).buf(2, y).args(3, ga);
+    e.groups(MTLSizeMake((l.N + 7) / 8, T, 1), MTLSizeMake(256, 1, 1));
+    return;
+  }
+  struct { int N, K; } a{l.N, l.K};
+  e.k("ds_linear_bf16").buf(0, x).buf(1, l.bf).buf(2, y).args(3, a);
+  e.threads(MTLSizeMake(l.N, T, 1), MTLSizeMake(64, 1, 1));
+}
+// y[b, :] = x[lhs[b], :] x W[rhs[b]]^T for b < B (MLX's fp_gather_qmv_fast: one GEMV per (row, expert) pair; no sort).
+// x rows have stride ldx; y rows stride N. Decode-sized MoE: each expert usually serves one row.
+inline void mx_gather_qmv(Gpu& g, Enc& e, const BufRef& x, int ldx, const MxExperts& W, const BufRef& lhs, const BufRef& rhs,
+                          const BufRef& y, int B, const BufRef& dummy) {
+  char name[128];
+  const int kal = (32 / W.bits) * 2 * 32;  // qmv_fast's K step (as mx_gemm): the down projection (K 2304) is not a multiple
+  snprintf(name, sizeof name, "%s_gather_qmv%s_bfloat16_t_gs_32_b_%d", W.mode(), W.K % kal == 0 && W.N % 8 == 0 ? "_fast" : "", W.bits);
+  const int K = W.K, N = W.N, one = 1;
+  const int xshape[3] = {B, 1, K}, wshape[3] = {W.E, N, K}, bshape[1] = {B};
+  const int64_t xstr[1] = {ldx}, wstr[1] = {(int64_t)N * K * W.bits / 32}, sstr[1] = {(int64_t)N * K / 32}, lstr[1] = {1}, rstr[1] = {1};
+  e.k(name).buf(0, W.w).buf(1, W.s).buf(2, dummy).buf(3, x).buf(4, lhs).buf(5, rhs).buf(6, y)
+      .args(7, K).args(8, N).args(9, one).args(10, xshape).args(11, xstr).args(12, one).args(13, wshape).args(14, wstr)
+      .args(15, sstr).args(16, one).args(17, bshape).args(18, lstr).args(19, rstr);
+  e.groups(MTLSizeMake(1, (N + 7) / 8, B), MTLSizeMake(32, 2, 1));
+}
+
+// YaRN RoPE "frequencies" (the per-pair divisor of the position) as mlx's YarnRoPE, dims = rope_dim.
+inline std::vector<float> ds_rope_freqs(const Dsv41Config& c, bool yarn) {
+  const int dims = c.rope_dim;
+  const float base = yarn ? c.compress_rope_theta : c.rope_theta, sf = yarn ? c.yarn_factor : 1.f;
+  const int orig = yarn ? c.yarn_orig : 4096;
+  auto corr = [&](float rot) { return (dims * std::log(orig / (rot * 2 * (float)M_PI))) / (2 * std::log(base)); };
+  int lo = std::max(0, (int)std::floor(corr(yarn ? c.yarn_beta_fast : 32.f)));
+  int hi = std::min(dims - 1, (int)std::ceil(corr(yarn ? c.yarn_beta_slow : 1.f)));
+  float minv = lo, maxv = hi;
+  if (minv == maxv) maxv += 0.001f;
+  std::vector<float> f(dims / 2);
+  for (int i = 0; i < dims / 2; i++) {
+    const float extra = std::pow(base, (float)(2 * i) / dims), inter = sf * extra;
+    const float ramp = std::min(1.f, std::max(0.f, (i - minv) / (maxv - minv)));
+    const float mask = 1.f - ramp;
+    f[i] = (inter * extra) / (inter * mask + extra * (1.f - mask));
+  }
+  return f;
+}
+
+// MLX steel GEMM parameters (as src/qwen35.h's MlxGemmParams)
+struct DsGemmParams {
+  int M, N, K, lda, ldb, ldd, tiles_n, tiles_m;
+  int64_t batch_stride_a, batch_stride_b, batch_stride_d;
+  int swizzle_log, gemm_k_iterations_aligned, batch_ndim;
+};
+
+// A sequence's state at a prompt's end, enough to resume there later: the window rings and ratio-2 pending rows are
+// copied (they are overwritten as the sequence goes on); compressed rows and index keys are append-only, so their row
+// counts are all that is kept (later rows are simply rewritten).
+struct DsSnap {
+  int pos = -1;
+  std::vector<int> hist;
+  std::vector<BufRef> win;
+  std::map<int, BufRef> pend;
+  std::map<int, int> G;
+};
+
+struct DsSeq {
+  int pos = 0, cap = 0;                 // tokens already cached; capacity in tokens
+  std::vector<int> hist;                // every token so far (Engram)
+  std::vector<BufRef> win;              // per layer: the last min(pos, W-1) window rows, [W-1, D]
+  std::map<int, BufRef> comp, idxk;     // per KV source: compressed rows [cap/ratio, D], index keys [cap/ratio, Di]
+  std::map<int, int> G;                 // per KV source: rows written
+  std::map<int, BufRef> pend;           // ratio-2 sources: [2, D] = kv_c | gate of the pending odd token
+};
+
+struct Dsv41 {
+  struct Layer {
+    int ratio = 0;
+    bool src = false, isrc = false, engram = false;
+    DsLin wqa, wqb, wkv, wob, cwkv, cwg, iwqb, iwp, iwk, s1, s2, s3, egwkv;
+    BufRef hcA[3], hcF[3], anw, qnw, kvnw, fnw, sinks, woa, cnw, iknw, gw, gb, egqw, egkw, freqs;
+    MxExperts w1, w2, w3;
+    const TensorInfo *egw = nullptr, *egs = nullptr, *egb = nullptr;
+    int egfd[3] = {-1, -1, -1};
+    const char* egmap[3] = {nullptr, nullptr, nullptr};
+    char* egres[3] = {nullptr, nullptr, nullptr};  // DS_ENGRAM_RESIDENT=1: the three table tensors in host memory  // the three table tensors, mapped read-only (DS_ENGRAM_PREAD=1: pread)
+    BufRef egrB[3];  // prefetched rows of the next step's prompt chunks (engram_prefetch)
+    BufRef egr[3];  // this step's rows: packed 4-bit, scales, biases  // cached descriptors of the table files (the checkpoint's are F_NOCACHE)
+    std::vector<int64_t> eg_mult, eg_primes, eg_offs;
+  };
+  Gpu& g;
+  Checkpoint& ck;
+  Dsv41Config c;
+  std::vector<Layer> L;
+  BufRef embed, head, fnorm;
+  std::vector<int> tmap;
+  int pad = 0, max_rows = 0, H = 0, D = 0, NH = 0, V = 0, IH = 0, DI = 0, KSEL = 0;
+  // step scratch, sized for max_rows rows
+  BufRef tok, posb, st, mixA, mixF, x, xn, f, qa, qn, q, kv, att, oa, ckv, cgt, iq, wpb, wpf;
+  BufRef st2, mixA2, xn2, posb2, rowsel;  // CED: compaction targets (swapped with st / mixA / xn / posb) and kept rows
+  int ced_min = 0, ced_mid = -1;
+  size_t pf_hits = 0;                    // Engram rows served from a prefetch (all layers)          // CED: rows per item from which it applies (DS_CED, 0 = off); midpoint layer
+  BufRef ridx, rw, offs, perm, inv, xs, g1, u3, act, dn, sg, su, sa, so, emb, egkv, egw_rows, egs_rows, egb_rows, lg, lgb, selpool, rlog, iota, rowof;
+  BufRef dummy;
+  // Per-layer scratch arena (window copies, pending-row copies, index scores and tiles, selections): reset at every
+  // layer, grown only between layers. Nothing is allocated inside a step, so a residency set over every buffer (which
+  // never forgets an allocation) does not grow.
+  id<MTLBuffer> arena = nil;
+  size_t arena_cap = 0, arena_off = 0;
+
+  Dsv41(Gpu& g_, Checkpoint& ck_) : g(g_), ck(ck_) {}
+
+  void arena_reserve(size_t bytes) {
+    arena_off = 0;
+    if (bytes <= arena_cap) return;
+    if (arena) g.release(arena);
+    arena = nil;
+    arena_cap = std::max(bytes, arena_cap * 3 / 2);
+    arena = g.alloc(arena_cap);
+  }
+  BufRef tmp(size_t bytes) {
+    bytes = (bytes + 255) & ~(size_t)255;
+    if (arena_off + bytes > arena_cap) { fprintf(stderr, "deepseek_v41: scratch arena overflow\n"); abort(); }
+    BufRef r(arena, arena_off);
+    arena_off += bytes;
+    return r;
+  }
+  // A sequence's caches leave the residency set with it (call before destroying a DsSeq).
+  void free_seq(DsSeq& s) {
+    if (!g.resident) return;
+    auto drop = [&](BufRef& b) { if (b.buf) [g.resident removeAllocation:b.buf]; };
+    for (auto& b : s.win) drop(b);
+    for (auto& [l, b] : s.comp) drop(b);
+    for (auto& [l, b] : s.idxk) drop(b);
+    for (auto& [l, b] : s.pend) drop(b);
+    [g.resident commit];
+  }
+
+  void load(const std::string& tables_json, int max_rows_) {
+    c.parse(ck.config);
+    max_rows = max_rows_;
+    H = c.hidden; D = c.head_dim; NH = c.heads; V = c.vocab; IH = c.idx_heads; DI = c.idx_dim; KSEL = c.idx_topk;
+    const std::string P = "language_model.";
+    json::Value tj = json::parse(Checkpoint::slurp(tables_json));
+    for (auto& v : tj["token_map"].a) tmap.push_back(v.i());
+    pad = tj["pad"].i();
+    embed = ck.load(g, P + "embed.weight");
+    head = ck.load(g, P + "head.weight");
+    fnorm = ck.load(g, P + "norm.weight");
+    L.resize(c.layers);
+    int ei = 0;
+    for (int l = 0; l < c.layers; l++) {
+      const std::string p = P + "layers." + std::to_string(l) + ".";
+      Layer& y = L[l];
+      y.ratio = c.ratio[l];
+      y.src = y.ratio > 0 && c.kv_src[l] == l;
+      y.isrc = y.ratio > 0 && c.idx_src[l] == l;
+      y.engram = std::find(c.engram_layers.begin(), c.engram_layers.end(), l) != c.engram_layers.end();
+      std::vector<float> fr = ds_rope_freqs(c, y.ratio > 0);
+      y.freqs = g.alloc(fr.size() * 4);
+      memcpy(y.freqs.ptr<float>(), fr.data(), fr.size() * 4);
+      const char* hn[3] = {"_fn", "_base", "_scale"};
+      for (int i = 0; i < 3; i++) { y.hcA[i] = ck.load(g, p + "hc_attn" + hn[i]); y.hcF[i] = ck.load(g, p + "hc_ffn" + hn[i]); }
+      y.anw = ck.load(g, p + "attn_norm.weight"); y.qnw = ck.load(g, p + "attn.q_norm.weight");
+      y.kvnw = ck.load(g, p + "attn.kv_norm.weight"); y.fnw = ck.load(g, p + "ffn_norm.weight");
+      y.sinks = ck.load(g, p + "attn.attn_sink"); y.woa = ck.load(g, p + "attn.wo_a.weight");
+      y.wqa = ds_load_lin(g, ck, p + "attn.wq_a"); y.wqb = ds_load_lin(g, ck, p + "attn.wq_b");
+      y.wkv = ds_load_lin(g, ck, p + "attn.wkv"); y.wob = ds_load_lin(g, ck, p + "attn.wo_b");
+      if (y.src) {
+        y.cwkv = ds_load_lin(g, ck, p + "attn.compressor.wkv");
+        if (y.ratio > 1) y.cwg = ds_load_lin(g, ck, p + "attn.compressor.wgate");
+        y.cnw = ck.load(g, p + "attn.compressor.norm.weight");
+        y.iwk = ds_load_lin(g, ck, p + "attn.indexer.wk");
+        y.iknw = ck.load(g, p + "attn.indexer.k_norm.weight");
+      }
+      if (y.isrc) { y.iwqb = ds_load_lin(g, ck, p + "attn.indexer.wq_b"); y.iwp = ds_load_lin(g, ck, p + "attn.indexer.weights_proj"); }
+      y.gw = ck.load(g, p + "ffn.gate.weight"); y.gb = ck.load(g, p + "ffn.gate.bias");
+      y.w1 = load_mx_experts(g, ck, p + "ffn.experts.w1", 4);
+      y.w3 = load_mx_experts(g, ck, p + "ffn.experts.w3", 4);
+      y.w2 = load_mx_experts(g, ck, p + "ffn.experts.w2", 4);
+      if (y.w1.E != c.experts) { fprintf(stderr, "deepseek_v41: %d experts in the files, %d in config: expert-pruned (REAP) checkpoints are not supported\n", y.w1.E, c.experts); exit(1); }
+      y.s1 = ds_load_lin(g, ck, p + "ffn.shared_experts.w1"); y.s3 = ds_load_lin(g, ck, p + "ffn.shared_experts.w3");
+      y.s2 = ds_load_lin(g, ck, p + "ffn.shared_experts.w2");
+      if (y.engram) {
+        y.egwkv = ds_load_lin(g, ck, p + "engram.wkv");
+        y.egqw = ck.load(g, p + "engram.q_weight"); y.egkw = ck.load(g, p + "engram.k_weight");
+        y.egw = &ck.info(p + "engram.embed.weight"); y.egs = &ck.info(p + "engram.embed.scales"); y.egb = &ck.info(p + "engram.embed.biases");
+        const TensorInfo* tis[3] = {y.egw, y.egs, y.egb};
+        for (int k = 0; k < 3; k++) {  // own descriptors with the file cache on: random 128-byte rows, hot n-grams repeat
+          char path[PATH_MAX];
+          if (fcntl(tis[k]->fd, F_GETPATH, path) == -1 || (y.egfd[k] = open(path, O_RDONLY)) < 0) { perror("engram table"); exit(1); }
+          // DS_ENGRAM_MMAP=1: rows by memcpy from a read-only mapping instead of pread. Measured 20 Nov: faster once the
+          // rows are cached, but cold pages (a fresh prompt) were ~5x slower (6k-token prompt 18-22 s vs 4.3 s), so
+          // pread stays the default and the next chunk's rows are prefetched while a step runs (engram_prefetch).
+          struct stat st_;
+          if (getenv("DS_ENGRAM_MMAP") && atoi(getenv("DS_ENGRAM_MMAP")) && fstat(y.egfd[k], &st_) == 0) {
+            void* m_ = mmap(nullptr, (size_t)st_.st_size, PROT_READ, MAP_SHARED, y.egfd[k], 0);
+            if (m_ != MAP_FAILED) { madvise(m_, (size_t)st_.st_size, MADV_RANDOM); y.egmap[k] = (const char*)m_; }
+          }
+        }
+        if (getenv("DS_ENGRAM_RESIDENT") && atoi(getenv("DS_ENGRAM_RESIDENT"))) {  // read once, past the file cache
+          const double t0 = CFAbsoluteTimeGetCurrent();
+          size_t tot = 0;
+          for (int k = 0; k < 3; k++) {
+            void* m_ = nullptr;
+            if (posix_memalign(&m_, 16384, tis[k]->nbytes) != 0) { perror("engram resident"); exit(1); }
+            ck.read_into(*tis[k], (char*)m_, tis[k]->nbytes);
+            y.egres[k] = (char*)m_; tot += tis[k]->nbytes;
+          }
+          fprintf(stderr, "deepseek_v41: Engram tables of layer %d resident: %.1f GiB in %.1f s\n", l, tot / 1073741824.0,
+                  CFAbsoluteTimeGetCurrent() - t0);
+        }
+        auto& J = tj["layers"].a[ei++];
+        for (auto& v : J["multipliers"].a) y.eg_mult.push_back(v.i64());
+        for (auto& row : J["primes"].a) for (auto& v : row.a) y.eg_primes.push_back(v.i64());
+        for (auto& v : J["offsets"].a) y.eg_offs.push_back(v.i64());
+      }
+      if (l % 8 == 7) fprintf(stderr, "deepseek_v41: loaded layer %d\n", l);
+    }
+    const size_t R = max_rows, RK = R * c.topk, I = c.moe_inter;
+    auto B = [&](size_t n) { return g.alloc(std::max<size_t>(n, 16)); };
+    tok = B(R * 4); posb = B(R * 4); st = B(R * 4 * H * 2); mixA = B(R * 24 * 4); mixF = B(R * 24 * 4);
+    x = B(R * H * 2); xn = B(R * H * 2); f = B(R * H * 2); qa = B(R * c.q_lora * 2); qn = B(R * c.q_lora * 2);
+    q = B(R * NH * D * 2); kv = B(R * D * 2); att = B(R * NH * D * 2); oa = B(R * c.o_groups * c.o_lora * 2);
+    ckv = B(R * D * 2); cgt = B(R * D * 2); iq = B(R * IH * DI * 2); wpb = B(R * IH * 2); wpf = B(R * IH * 4);
+    ridx = B(RK * 4); rw = B(RK * 4); offs = B((size_t)c.experts * 4); perm = B(RK * 4); inv = B(RK * 4);
+    xs = B(RK * H * 2); g1 = B(RK * I * 2); u3 = B(RK * I * 2); act = B(RK * I * 2); dn = B(RK * H * 2);
+    sg = B(R * I * 2); su = B(R * I * 2); sa = B(R * I * 2); so = B(R * H * 2);
+    emb = B(R * 24 * c.engram_dim * 2); egkv = B(R * 5 * H * 2);
+    for (Layer& y : L)
+      if (y.engram)
+        for (BufRef* b : {y.egr, y.egrB}) { b[0] = B(R * 24 * c.engram_dim / 2); b[1] = B(R * 24 * c.engram_dim / 32 * 2); b[2] = B(R * 24 * c.engram_dim / 32 * 2); }
+    lg = B((size_t)V * 4 * 64);
+    lgb = B((size_t)V * 2 * 64);
+    selpool = B(R * KSEL * 4);
+    rlog = B(R * (size_t)c.experts * 4);
+    iota = B(RK * 4); rowof = B(RK * 4);  // gather-GEMV indices: b -> b, and b -> b / topk (its row)
+    for (size_t b = 0; b < RK; b++) { iota.ptr<uint32_t>()[b] = (uint32_t)b; rowof.ptr<uint32_t>()[b] = (uint32_t)(b / c.topk); }
+    dummy = B(1024);
+    if (const char* ce = getenv("DS_CED"); ce && atoi(ce) > 0) {  // CED needs a ratio-1 midpoint that every later layer reads
+      const int mid = c.layers / 2;
+      bool ok = L[mid].src && L[mid].ratio == 1;
+      for (int l = mid + 1; l < c.layers; l++) ok = ok && !L[l].src && !L[l].engram && (L[l].ratio == 0 || c.kv_src[l] == mid);
+      for (int l = mid; l < c.layers; l++) ok = ok && !L[l].engram;
+      if (ok) {
+        ced_min = atoi(ce); ced_mid = mid;
+        st2 = B(R * 4 * H * 2); mixA2 = B(R * 24 * 4); xn2 = B(R * H * 2); posb2 = B(R * 4); rowsel = B(R * 4);
+        fprintf(stderr, "deepseek_v41: CED prefill from %d rows: layers %d.. run on each item's last %d rows\n", ced_min, mid, c.window);
+      } else fprintf(stderr, "deepseek_v41: DS_CED ignored: this layer layout has no CED midpoint\n");
+    }
+    // Dense A8 (DS_A8D rows, 0 = off): INT8 copies of the MXFP8 projections with K / 32 in {40, 72, 160, 256} and N % 64 == 0
+    if (const char* a8d = getenv("DS_A8D"); a8d && atoi(a8d) > 0) {
+      ds_a8d.rows = atoi(a8d); ds_a8d.max_rows = (int)R;
+      size_t kmax = 0, extra = 0;
+      std::vector<DsLin*> lins;
+      for (Layer& y : L)
+        for (DsLin* d : {&y.wqa, &y.wqb, &y.wkv, &y.wob, &y.cwkv, &y.cwg, &y.iwk, &y.iwqb, &y.iwp, &y.s1, &y.s2, &y.s3})
+          if (d->is_mx && d->mx.bits == 8 && d->N % 64 == 0 && d->K % 64 == 0 &&
+              (d->K / 32 == 40 || d->K / 32 == 72 || d->K / 32 == 160 || d->K / 32 == 256)) lins.push_back(d);
+      id<MTLCommandBuffer> cb = [g.queue commandBuffer];
+      Enc e(g, cb);
+      for (DsLin* d : lins) {
+        MxLinear& m = d->mx;
+        const size_t wb = (size_t)m.N * m.K, sb = (size_t)m.N * m.K / 32;
+        m.w8 = g.alloc(wb); m.s8 = g.alloc(sb); extra += wb + sb; kmax = std::max(kmax, (size_t)m.K);
+        const int total = (int)sb;
+        e.k("ds_mxfp8_to_int8").buf(0, m.w).buf(1, m.s).buf(2, m.w8).buf(3, m.s8).args(4, total);
+        e.threads(MTLSizeMake(total, 1, 1), MTLSizeMake(256, 1, 1));
+      }
+      e.end(); commit(cb);
+      ds_a8d.qa = B(R * kmax); ds_a8d.sa = B(R * (kmax / 64) * 4); ds_a8d.tiles = B((R / 128 + 2) * 16);
+      ds_a8d.cnt = B(16); ds_a8d.zero = B(16); memset(ds_a8d.zero.ptr<char>(), 0, 16); ds_a8d.iota = iota;
+      fprintf(stderr, "deepseek_v41: dense A8 from %d rows: %zu MXFP8 projections, +%.1f GiB INT8 copies\n", ds_a8d.rows,
+              lins.size(), extra / 1073741824.0);
+    }
+  }
+
+  // Bytes a sequence of `cap` tokens holds in caches (for admission).
+  size_t seq_bytes(int cap) const {
+    size_t b = (size_t)c.layers * (c.window - 1) * D * 2;
+    for (int l = 0; l < c.layers; l++)
+      if (L[l].src) b += (size_t)(cap / L[l].ratio + 1) * (D + DI) * 2 + 4 * D;
+    return b;
+  }
+  void init_seq(DsSeq& s, int cap) {
+    s.pos = 0; s.cap = cap; s.hist.clear();
+    s.win.assign(c.layers, BufRef());
+    for (int l = 0; l < c.layers; l++) s.win[l] = g.alloc((size_t)(c.window - 1) * D * 2);
+    for (int l = 0; l < c.layers; l++)
+      if (L[l].src) {
+        const size_t rows = cap / L[l].ratio + 1;
+        s.comp[l] = g.alloc(rows * D * 2); s.idxk[l] = g.alloc(rows * DI * 2); s.G[l] = 0;
+        if (L[l].ratio == 2) s.pend[l] = g.alloc((size_t)2 * D * 2);
+      }
+  }
+
+  // Snapshot / restore (prefix reuse for agents' follow-up turns).
+  void snapshot(DsSeq& s, DsSnap& sn) {
+    if (sn.win.empty()) {
+      sn.win.resize(c.layers);
+      for (int l = 0; l < c.layers; l++) sn.win[l] = g.alloc((size_t)(c.window - 1) * D * 2);
+      for (auto& [l, b] : s.pend) sn.pend[l] = g.alloc((size_t)2 * D * 2);
+    }
+    sn.pos = s.pos; sn.hist = s.hist; sn.G = s.G;
+    id<MTLCommandBuffer> cb = [g.queue commandBuffer];
+    Enc e(g, cb);
+    for (int l = 0; l < c.layers; l++) copy16(e, s.win[l], sn.win[l], (size_t)(c.window - 1) * D);
+    for (auto& [l, b] : s.pend) copy16(e, b, sn.pend[l], (size_t)2 * D);
+    e.end();
+    commit(cb);
+  }
+  void restore(DsSeq& s, const DsSnap& sn) {
+    s.pos = sn.pos; s.hist = sn.hist; s.G = sn.G;
+    id<MTLCommandBuffer> cb = [g.queue commandBuffer];
+    Enc e(g, cb);
+    for (int l = 0; l < c.layers; l++) copy16(e, sn.win[l], s.win[l], (size_t)(c.window - 1) * D);
+    for (auto& [l, b] : sn.pend) copy16(e, b, s.pend.at(l), (size_t)2 * D);
+    e.end();
+    commit(cb);
+  }
+  void free_snap(DsSnap& sn) {
+    for (auto& b : sn.win) g.release(b.buf);
+    for (auto& [l, b] : sn.pend) g.release(b.buf);
+    sn.win.clear(); sn.pend.clear();
+  }
+
+  void commit(id<MTLCommandBuffer> cb) {
+    [cb commit];
+    [cb waitUntilCompleted];
+    if (cb.error) { fprintf(stderr, "deepseek_v41: GPU error: %s\n", cb.error.localizedDescription.UTF8String); exit(1); }
+  }
+  // A hyper-connection's mixes for R rows.
+  void hc_mix(Enc& e, const BufRef* hc, const BufRef& out, int R) {
+    // Default: the one-threadgroup-per-row ds_hc_mix (verified; every gate and benchmark ran it, as DS_HC1=1).
+    // DS_HC_SPLIT=1: ds_hc_part + ds_hc_fin, faster but its logits moved (cos 0.993 vs check4 at T=2048, 20 Nov 08:00):
+    // unverified, so opt-in.
+    static const bool one = !(getenv("DS_HC_SPLIT") && atoi(getenv("DS_HC_SPLIT")));
+    const int K = 4 * H;
+    if (one || K % 512) {
+      struct { int H, iters; float eps, hc_eps; } ma{H, c.hc_iters, c.eps, c.hc_eps};
+      e.k("ds_hc_mix").buf(0, st).buf(1, hc[0]).buf(2, hc[1]).buf(3, hc[2]).buf(4, out).args(5, ma);
+      e.groups(MTLSizeMake(R, 1, 1), MTLSizeMake(256, 1, 1));
+      return;
+    }
+    const int S = K / 512;
+    BufRef part = tmp((size_t)R * S * 25 * 4);
+    struct { int H, S; } pa{H, S};
+    e.k("ds_hc_part").buf(0, st).buf(1, hc[0]).buf(2, part).args(3, pa);
+    e.groups(MTLSizeMake(S, R, 1), MTLSizeMake(256, 1, 1));
+    struct { int H, iters; float eps, hc_eps; int S, T; } fa{H, c.hc_iters, c.eps, c.hc_eps, S, R};
+    e.k("ds_hc_fin").buf(0, part).buf(1, hc[1]).buf(2, hc[2]).buf(3, out).args(4, fa);
+    e.threads(MTLSizeMake(R, 1, 1), MTLSizeMake(64, 1, 1));
+  }
+  void norm(Enc& e, const BufRef& in, const BufRef& w, const BufRef& o, int rows, int Dn) {
+    struct { int D; float eps; int is, os; } a{Dn, c.eps, Dn, Dn};
+    e.k("ds_rmsnorm").buf(0, in).buf(1, w).buf(2, o).args(3, a);
+    e.groups(MTLSizeMake(rows, 1, 1), MTLSizeMake(256, 1, 1));
+  }
+  void rope_p(Enc& e, const BufRef& xb, const BufRef& fr, int rows, int heads, int Dh, int inverse) {
+    struct { int heads, D; float scale; int inverse; } a{heads, Dh, 1.f, inverse};
+    e.k("ds_rope_p").buf(0, xb).buf(1, fr).buf(2, posb).args(3, a);
+    e.threads(MTLSizeMake(32, heads, rows), MTLSizeMake(32, 1, 1));
+  }
+  void rope0(Enc& e, const BufRef& xb, const BufRef& fr, int rows, int heads, int Dh, int pos0, float scale) {
+    struct { int heads, D, pos0; float scale; int inverse; } a{heads, Dh, pos0, scale, 0};
+    e.k("ds_rope").buf(0, xb).buf(1, fr).args(2, a);
+    e.threads(MTLSizeMake(32, heads, rows), MTLSizeMake(32, 1, 1));
+  }
+  void copy16(Enc& e, const BufRef& src, const BufRef& dst, size_t n) {
+    if (!n) return;
+    struct { int n; } a{(int)n};
+    e.k("ds_copy16").buf(0, src).buf(1, dst).args(2, a);
+    e.threads(MTLSizeMake(n, 1, 1), MTLSizeMake(256, 1, 1));
+  }
+
+  struct Item { DsSeq* s; std::vector<int> toks; };
+  // KV-source compression of every item's rows (phases P1..P6 of step's per-sequence section; the caller is inside a
+  // phase section). Appends compressed rows and index keys and advances s.G[l].
+  void compress_rows(Enc& e, Layer& y, int l, std::vector<Item>& items, const std::vector<int>& ro, int n) {
+    const int ratio = y.ratio;
+    struct C1 { BufRef cr, ik, ck_, cg_; int G0 = 0, T = 0, ng = 0, nr = 0; bool odd = false; };
+    std::vector<C1> cs(n);
+    {
+            for (int i = 0; i < n; i++) {
+              DsSeq& s = *items[i].s;
+              C1& u = cs[i];
+              u.T = ro[i + 1] - ro[i]; u.G0 = s.G[l];
+              u.cr = s.comp[l].at((size_t)u.G0 * D * 2); u.ik = s.idxk[l].at((size_t)u.G0 * DI * 2);
+              if (ratio == 1) { u.ng = u.T; continue; }
+              u.odd = s.pos & 1; u.nr = u.T + (u.odd ? 1 : 0); u.ng = u.nr / 2;
+              u.ck_ = tmp((size_t)u.nr * D * 2); u.cg_ = tmp((size_t)u.nr * D * 2);
+            }
+            if (ratio != 1) {
+              for (int i = 0; i < n; i++) {  // P1: gather the pending row and this step's rows
+                DsSeq& s = *items[i].s; C1& u = cs[i];
+                if (u.odd) { copy16(e, s.pend[l], u.ck_, D); copy16(e, s.pend[l].at((size_t)D * 2), u.cg_, D); }
+                copy16(e, ckv.at((size_t)ro[i] * D * 2), u.ck_.at((size_t)(u.odd ? D : 0) * 2), (size_t)u.T * D);
+                copy16(e, cgt.at((size_t)ro[i] * D * 2), u.cg_.at((size_t)(u.odd ? D : 0) * 2), (size_t)u.T * D);
+              }
+              e.bar();
+              for (int i = 0; i < n; i++) {  // P2: pool pairs; the last odd row waits for its partner
+                DsSeq& s = *items[i].s; C1& u = cs[i];
+                if (u.ng > 0) {
+                  struct { int G, D; } pa{u.ng, D};
+                  e.k("ds_pool2").buf(0, u.ck_).buf(1, u.cg_).buf(2, u.cr).args(3, pa);
+                  e.threads(MTLSizeMake(D, u.ng, 1), MTLSizeMake(256, 1, 1));
+                }
+                if (u.nr & 1) {
+                  copy16(e, u.ck_.at((size_t)(u.nr - 1) * D * 2), s.pend[l], D);
+                  copy16(e, u.cg_.at((size_t)(u.nr - 1) * D * 2), s.pend[l].at((size_t)D * 2), D);
+                }
+              }
+              e.bar();
+            }
+            for (int i = 0; i < n; i++) {  // P3: norm (ratio 1: from this step's latent rows)
+              C1& u = cs[i];
+              if (u.ng > 0) norm(e, ratio == 1 ? ckv.at((size_t)ro[i] * D * 2) : u.cr, y.cnw, u.cr, u.ng, D);
+            }
+            e.bar();
+            for (int i = 0; i < n; i++) if (cs[i].ng > 0) ds_run_lin(g, e, cs[i].cr, y.iwk, cs[i].ik, cs[i].ng);  // P4: index keys (unroped latent)
+            e.bar();
+            for (int i = 0; i < n; i++) {  // P5
+              C1& u = cs[i];
+              if (u.ng == 0) continue;
+              norm(e, u.ik, y.iknw, u.ik, u.ng, DI);
+              rope0(e, u.cr, y.freqs, u.ng, 1, D, u.G0, (float)ratio);
+            }
+            e.bar();
+            for (int i = 0; i < n; i++) if (cs[i].ng > 0) rope0(e, cs[i].ik, y.freqs, cs[i].ng, 1, DI, cs[i].G0, (float)ratio);  // P6
+            e.bar();
+            for (int i = 0; i < n; i++) items[i].s->G[l] = cs[i].G0 + cs[i].ng;
+          }
+  }
+
+
+  // One step over several sequences; writes each item's last-row logits (f32, V each) to out[i * V].
+  void step(std::vector<Item>& items, float* out) {
+    const int n = (int)items.size();
+    std::vector<int> ro(n + 1, 0), pos0(n);
+    for (int i = 0; i < n; i++) { ro[i + 1] = ro[i] + (int)items[i].toks.size(); pos0[i] = items[i].s->pos; }
+    int R = ro[n];  // CED (below) shrinks it to the kept rows from the midpoint layer on
+    if (R > max_rows) { fprintf(stderr, "deepseek_v41: step of %d rows > %d\n", R, max_rows); abort(); }
+    for (int i = 0; i < n; i++) {
+      DsSeq& s = *items[i].s;
+      if (s.pos + (int)items[i].toks.size() > s.cap) { fprintf(stderr, "deepseek_v41: sequence over its capacity\n"); abort(); }
+      for (int r = 0; r < (int)items[i].toks.size(); r++) {
+        tok.ptr<int>()[ro[i] + r] = items[i].toks[r];
+        posb.ptr<int>()[ro[i] + r] = s.pos + r;
+      }
+      s.hist.insert(s.hist.end(), items[i].toks.begin(), items[i].toks.end());
+    }
+    const double te0 = CFAbsoluteTimeGetCurrent();
+    if (pf_group) dispatch_group_wait(pf_group, DISPATCH_TIME_FOREVER);  // a prefetch for this step has finished
+    for (Layer& y : L) if (y.engram) engram_rows(y, items, ro, R);  // host reads first: rows depend only on tokens
+    pf.clear();
+    if (!pf_next.empty()) engram_prefetch(std::move(pf_next));  // the next step's prompt chunks, while this one runs
+    pf_next.clear();
+    const double t_engram = CFAbsoluteTimeGetCurrent() - te0;
+    // One command buffer for the whole step; it is flushed (committed, waited, restarted) only where the host needs
+    // GPU results (index-source layers: the top-k) or before the scratch arena grows, and at the end.
+    id<MTLCommandBuffer> cb = [g.queue commandBuffer];
+    static const bool conc = !getenv("DS_CONC") || atoi(getenv("DS_CONC"));  // DS_CONC=0: serial encoder
+    Enc e(g, cb, conc);
+    int nflush = 0;
+    auto flush = [&] {
+      if (Enc::prof) return;  // PROF_KERNELS: every dispatch already ran on its own
+      e.end(); commit(cb); cb = [g.queue commandBuffer]; e.restart(cb); nflush++;
+    };
+    {
+      struct { int H; } a{H};
+      e.k("ds_embed4").buf(0, tok).buf(1, embed).buf(2, st).args(3, a);
+      e.threads(MTLSizeMake(H, R, 1), MTLSizeMake(256, 1, 1));
+    }
+    // CED (DS_CED=N, opt-in; oMLX's "CED prefill"): items with >= N rows run the decoder half (layers mid .. end, which
+    // read only the midpoint layer's compressed KV) on their last `window` rows. The midpoint layer still compresses
+    // every row; those decoder layers' window starts empty at the kept rows. Not exact: the kept rows' window misses
+    // the dropped rows (the last row's window is complete, the rows before it see fewer decoder-layer rows).
+    std::vector<char> ced(n, 0);
+    bool ced_any = false;
+    if (ced_min > 0 && ced_mid > 0)
+      for (int i = 0; i < n; i++)
+        if (ro[i + 1] - ro[i] >= std::max(ced_min, c.window + 1)) ced[i] = 1, ced_any = true;
+    bool first = true;
+    static const bool prof = getenv("DS_PROF") != nullptr;
+    double tA = 0, tB = 0, tS = 0, tC = 0;
+    auto now = [] { return CFAbsoluteTimeGetCurrent(); };
+    const double tstep = now();
+    std::vector<std::vector<int>> selv(n);
+    std::vector<BufRef> selb(n);
+    std::vector<int> selsrc(n, -1);
+    std::vector<std::vector<char>> cand(n);
+    std::vector<int> cand_nb(n, 0);
+    for (int l = 0; l < c.layers; l++) {
+      @autoreleasepool {
+        Layer& y = L[l];
+        const int ratio = y.ratio;
+        {  // this layer's scratch: window copies, pending rows, scores (+ GEMM tiles), selections
+          size_t need = 4096 + 2 * ((size_t)R * (4 * H / 512 + 1) * 25 * 4 + 256);  // + hc_mix partials (attention, FFN)
+          {  // + the A8 MoE scratch
+            const size_t RK_ = (size_t)R * c.topk, I_ = c.moe_inter, E_ = 384;
+            need += R * (size_t)H + R * 4 + RK_ * 4 + RK_ * I_ + (I_ / 64) * RK_ * 4 + ((RK_ + 31) / 32 + E_) * 16 * 2 + 16 + 8 * 256;
+          }
+          for (int i = 0; i < n; i++) {
+            const int T = ro[i + 1] - ro[i];
+            need += ((size_t)(std::min(items[i].s->pos, c.window - 1) + T) * D * 2 + 256) + 2 * ((size_t)(T + 1) * D * 2 + 256);
+            if (ratio > 0) {
+              const int ks = c.kv_src[l];
+              const size_t Gs = (size_t)items[i].s->G[ks] + T + 1;
+              need += (size_t)T * Gs * 6 + 1024;
+            }
+          }
+          if (need > arena_cap) flush();  // never re-home the arena under work in flight
+          arena_reserve(need);
+        }
+        double t1 = now();
+        bool compressed_early = false;
+        if (y.engram) engram_apply(e, y, R);
+        std::vector<BufRef> sc(n);
+        {
+          struct { int H, iters; float eps, hc_eps; } ma{H, c.hc_iters, c.eps, c.hc_eps};
+          hc_mix(e, y.hcA, mixA, R);
+          struct { int H, first; } ca{H, first ? 1 : 0};
+          e.k("ds_hc_collapse").buf(0, st).buf(1, mixF).buf(2, x).args(3, ca);
+          e.threads(MTLSizeMake(H, R, 1), MTLSizeMake(256, 1, 1));
+          norm(e, x, y.anw, xn, R, H);
+          if (ced_any && l == ced_mid) {  // CED: compress every row now, then keep each CED item's last window rows
+            ds_run_lin(g, e, xn, y.cwkv, ckv, R);  // the midpoint is ratio 1 (no gate)
+            e.phases_begin();
+            compress_rows(e, y, l, items, ro, n);
+            e.phases_end();
+            compressed_early = true;
+            std::vector<int> keep;
+            std::vector<int> ro2(n + 1, 0);
+            for (int i = 0; i < n; i++) {
+              const int T = ro[i + 1] - ro[i], Tk = ced[i] ? c.window : T;
+              for (int r = T - Tk; r < T; r++) keep.push_back(ro[i] + r);
+              ro2[i + 1] = ro2[i] + Tk;
+              if (ced[i]) items[i].s->pos += T - Tk;  // the kept rows' first position (the step end adds Tk)
+            }
+            memcpy(rowsel.ptr<int>(), keep.data(), keep.size() * 4);
+            const int R2 = (int)keep.size();
+            auto gather = [&](BufRef& a, BufRef& b, int words) {
+              struct { int words, rows; } ga{words, R2};
+              e.k("ds_rows_gather").buf(0, a).buf(1, b).buf(2, rowsel).args(3, ga);
+              e.threads(MTLSizeMake(words, R2, 1), MTLSizeMake(256, 1, 1));
+              std::swap(a, b);
+            };
+            gather(st, st2, 4 * H / 2); gather(mixA, mixA2, 24); gather(xn, xn2, H / 2); gather(posb, posb2, 1);
+            ro = ro2; R = R2;
+          }
+          ds_run_lin(g, e, xn, y.wqa, qa, R);
+          norm(e, qa, y.qnw, qn, R, c.q_lora);
+          ds_run_lin(g, e, qn, y.wqb, q, R);
+          rope_p(e, q, y.freqs, R, NH, D, 0);
+          ds_run_lin(g, e, xn, y.wkv, kv, R);
+          norm(e, kv, y.kvnw, kv, R, D);
+          rope_p(e, kv, y.freqs, R, 1, D, 0);
+          if (y.src && !compressed_early) {
+            ds_run_lin(g, e, xn, y.cwkv, ckv, R);
+            if (ratio > 1) ds_run_lin(g, e, xn, y.cwg, cgt, R);
+          }
+          if (y.isrc) {
+            ds_run_lin(g, e, qn, y.iwqb, iq, R);
+            rope_p(e, iq, y.freqs, R, IH, DI, 0);
+            ds_run_lin(g, e, xn, y.iwp, wpb, R);
+            struct { int n; float scale; } wa{R * IH, 1.f / std::sqrt((float)DI * IH)};
+            e.k("ds_bf16_to_f32_scaled").buf(0, wpb).buf(1, wpf).args(2, wa);
+            e.threads(MTLSizeMake(R * IH, 1, 1), MTLSizeMake(256, 1, 1));
+          }
+        }
+        double t2 = now();
+        tA += t2 - t1;
+        // per sequence: compression (KV sources) and index scores (index sources). Phase-major (conc): each phase
+        // runs for every sequence, then one barrier, so many sequences' small kernels overlap.
+        {
+          e.phases_begin();
+          const bool do_compress = !compressed_early;
+          if (y.src && do_compress) compress_rows(e, y, l, items, ro, n);
+          if (y.isrc) {  // P7: index scores
+            for (int i = 0; i < n; i++) {
+              DsSeq& s = *items[i].s;
+              const int T = ro[i + 1] - ro[i];
+              const int Gs = s.G[c.kv_src[l]];
+              if (Gs <= 0) continue;
+              sc[i] = tmp((size_t)T * Gs * 4);
+              if (T >= gemm_rows && !getenv("DS_NAIVE_INDEX")) {
+                e.autobar = true;  // a chain of dependent dispatches
+                index_scores_gemm(e, iq.at((size_t)ro[i] * IH * DI * 2), s.idxk[c.kv_src[l]], wpf.at((size_t)ro[i] * IH * 4), sc[i], T,
+                                  Gs, ratio, s.pos);
+                e.autobar = false;
+              } else {
+                struct { int T, G, heads, Di, ratio, pos0; } sa_{T, Gs, IH, DI, ratio, s.pos};
+                e.k("ds_index_score").buf(0, iq.at((size_t)ro[i] * IH * DI * 2)).buf(1, s.idxk[c.kv_src[l]])
+                    .buf(2, wpf.at((size_t)ro[i] * IH * 4)).buf(3, sc[i]).args(4, sa_);
+                e.threads(MTLSizeMake(Gs, T, 1), MTLSizeMake(64, 1, 1));
+              }
+            }
+          }
+          e.phases_end();
+        }
+        double t3 = now();
+        if (y.isrc) flush();  // the host needs the scores
+        tB += now() - t3;
+        t3 = now();
+        if (y.isrc) for (int i = 0; i < n; i++) select(i, l, items, ro, sc[i], selb, selsrc, cand, cand_nb);
+        double t4 = now();
+        tS += t4 - t3;
+        // attention per sequence (phase-major as above), then the row-wise rest of the layer
+        {
+          e.phases_begin();
+          std::vector<BufRef> wbs(n);
+          std::vector<int> nps(n);
+          for (int i = 0; i < n; i++) {  // P1: window rows = the kept window + this step's rows
+            DsSeq& s = *items[i].s;
+            const int T = ro[i + 1] - ro[i], np = ced[i] && l >= ced_mid ? 0 : std::min(s.pos, c.window - 1);
+            nps[i] = np; wbs[i] = tmp((size_t)(np + T) * D * 2);
+            copy16(e, s.win[l], wbs[i], (size_t)np * D);
+            copy16(e, kv.at((size_t)ro[i] * D * 2), wbs[i].at((size_t)np * D * 2), (size_t)T * D);
+          }
+          e.bar();
+          for (int i = 0; i < n; i++) {  // P2: attention
+            DsSeq& s = *items[i].s;
+            const int T = ro[i + 1] - ro[i], np = nps[i];
+            const BufRef& wb = wbs[i];
+            const bool has_sel = ratio > 0 && selsrc[i] == c.idx_src[l] && s.G[c.kv_src[l]] > 0;
+            struct { int heads, D, W, K, pos0, wbase; float scale; } aa{NH, D, c.window, has_sel ? KSEL : 0, s.pos, s.pos - np,
+                                                                          1.f / std::sqrt((float)D)};
+            if (attn_nax_rows > 0 && T >= attn_nax_rows && has_sel && NH % 32 == 0 && D == 512) {
+              // prefill: oMLX's tensor-unit window + top-k attention (kernels/dsattn_nax.metal), 32 heads per threadgroup
+              struct { int offset, W, ratio, NP, NS, L, K, H; float scale; } na{s.pos, c.window, std::max(ratio, 1),
+                  s.G[c.kv_src[l]], np + T, T, KSEL, NH, 1.f / std::sqrt((float)D)};
+              e.k(attn_nax_plo ? "ds_attn_nax_plo" : "ds_attn_nax").buf(0, q.at((size_t)ro[i] * NH * D * 2)).buf(1, wb)
+                  .buf(2, s.comp[c.kv_src[l]]).buf(3, selb[i]).buf(4, y.sinks).buf(5, att.at((size_t)ro[i] * NH * D * 2)).args(6, na);
+              e.groups(MTLSizeMake(T, NH / 32, 1), MTLSizeMake(256, 1, 1));
+            } else if (attn_mma_rows > 0 && T >= attn_mma_rows && NH == 64 && D == 512) {  // (slower: 3.5x) matrix tiles
+              e.k("ds_attn_mma").buf(0, q.at((size_t)ro[i] * NH * D * 2)).buf(1, wb).buf(2, ratio > 0 ? s.comp[c.kv_src[l]] : dummy)
+                  .buf(3, y.sinks).buf(4, att.at((size_t)ro[i] * NH * D * 2)).buf(5, has_sel ? selb[i] : dummy).args(6, aa);
+              e.groups(MTLSizeMake(1, T, 1), MTLSizeMake(512, 1, 1));
+            } else if (attn3) {  // one simdgroup per (head, row), no barriers
+              e.k("ds_attn3").buf(0, q.at((size_t)ro[i] * NH * D * 2)).buf(1, wb).buf(2, ratio > 0 ? s.comp[c.kv_src[l]] : dummy)
+                  .buf(3, y.sinks).buf(4, att.at((size_t)ro[i] * NH * D * 2)).buf(5, has_sel ? selb[i] : dummy).args(6, aa);
+              e.groups(MTLSizeMake((NH + 7) / 8, T, 1), MTLSizeMake(256, 1, 1));
+            } else {
+              e.k("ds_attn2").buf(0, q.at((size_t)ro[i] * NH * D * 2)).buf(1, wb).buf(2, ratio > 0 ? s.comp[c.kv_src[l]] : dummy)
+                  .buf(3, y.sinks).buf(4, att.at((size_t)ro[i] * NH * D * 2)).buf(5, has_sel ? selb[i] : dummy).args(6, aa);
+              e.groups(MTLSizeMake(NH, T, 1), MTLSizeMake(256, 1, 1));
+            }
+          }
+          e.bar();
+          for (int i = 0; i < n; i++) {  // P3: keep the window the next step needs
+            const int T = ro[i + 1] - ro[i], np = nps[i];
+            const int keep = std::min(np + T, c.window - 1);
+            copy16(e, wbs[i].at((size_t)(np + T - keep) * D * 2), items[i].s->win[l], (size_t)keep * D);
+          }
+          e.phases_end();
+          rope_p(e, att, y.freqs, R, NH, D, 1);
+          const int Kg = NH * D / c.o_groups;
+          if (R >= 16 && !getenv("DS_NO_BF16_GEMM")) {  // wo_a: one GEMM per group (block-diagonal)
+            for (int gi = 0; gi < c.o_groups; gi++)
+              ds_gemm_bf16(g, e, att.at((size_t)gi * Kg * 2), NH * D, y.woa.at((size_t)gi * c.o_lora * Kg * 2),
+                           oa.at((size_t)gi * c.o_lora * 2), c.o_groups * c.o_lora, R, c.o_lora, Kg);
+          } else {  // decode: a GEMV per group
+            for (int gi = 0; gi < c.o_groups; gi++) {
+              struct { int N, K, lda, ldy; } gv{c.o_lora, Kg, NH * D, c.o_groups * c.o_lora};
+              e.k("ds_gemv_bf16").buf(0, att.at((size_t)gi * Kg * 2)).buf(1, y.woa.at((size_t)gi * c.o_lora * Kg * 2))
+                  .buf(2, oa.at((size_t)gi * c.o_lora * 2)).args(3, gv);
+              e.groups(MTLSizeMake((c.o_lora + 7) / 8, R, 1), MTLSizeMake(256, 1, 1));
+            }
+          }
+          ds_run_lin(g, e, oa, y.wob, f, R);
+          struct { int H; } ea{H};
+          e.k("ds_hc_expand").buf(0, st).buf(1, mixA).buf(2, f).args(3, ea);
+          e.threads(MTLSizeMake(H, R, 1), MTLSizeMake(256, 1, 1));
+          // FFN
+          struct { int H, iters; float eps, hc_eps; } ma{H, c.hc_iters, c.eps, c.hc_eps};
+          hc_mix(e, y.hcF, mixF, R);
+          struct { int H, first; } ca{H, 0};
+          e.k("ds_hc_collapse").buf(0, st).buf(1, mixA).buf(2, x).args(3, ca);
+          e.threads(MTLSizeMake(H, R, 1), MTLSizeMake(256, 1, 1));
+          norm(e, x, y.fnw, xn, R, H);
+          const int E_ = y.w1.E, K = c.topk, RK = R * K, I = c.moe_inter;
+          struct { int E, H, k; float rs; } ra{E_, H, K, c.routed_scale};
+          {  // router logits as a GEMV, then the selection (one simdgroup per row)
+            struct { int N, K, lda, ldy; } gv{E_, H, H, E_};
+            e.k("ds_gemv_f32").buf(0, xn).buf(1, y.gw).buf(2, rlog).args(3, gv);
+            e.groups(MTLSizeMake((E_ + 7) / 8, R, 1), MTLSizeMake(256, 1, 1));
+            e.k("ds_router_topk").buf(0, rlog).buf(1, y.gb).buf(2, ridx).buf(3, rw).args(4, ra);
+            e.groups(MTLSizeMake(R, 1, 1), MTLSizeMake(32, 1, 1));
+          }
+          struct { int I; float lim; } swa{I, c.swiglu_limit};
+          const BufRef* cinv = &inv;
+          if (R <= gather_rows) {  // decode: one GEMV per (row, expert), outputs in (row, slot) order
+            mx_gather_qmv(g, e, xn, H, y.w1, rowof, ridx, g1, RK, dummy);
+            mx_gather_qmv(g, e, xn, H, y.w3, rowof, ridx, u3, RK, dummy);
+            e.k("ds_swiglu").buf(0, g1).buf(1, u3).buf(2, act).args(3, swa);
+            e.threads(MTLSizeMake(I, RK, 1), MTLSizeMake(256, 1, 1));
+            mx_gather_qmv(g, e, act, I, y.w2, iota, ridx, dn, RK, dummy);
+            cinv = &iota;
+          } else if (a8_rows > 0 && RK >= a8_rows && H % 64 == 0 && I == 2304 && H == 5120 && y.w1.bits == 4) {
+            // prefill, A8 (kernels/a8mx.metal, oMLX's INT8-activation sorted gather): int8 token rows once, then the
+            // gate/up GEMM with the clamped SwiGLU in its epilogue, int8 hidden rows per 64-group, the down GEMM.
+            struct { int R, E; } sa_{RK, E_};
+            e.k("moe_sort").buf(0, ridx).buf(1, offs).buf(2, perm).buf(3, inv).args(4, sa_);
+            e.groups(MTLSizeMake(1, 1, 1), MTLSizeMake(1024, 1, 1));
+            BufRef qx = tmp((size_t)R * H), sx = tmp((size_t)R * 4), rmap = tmp((size_t)RK * 4);
+            BufRef qh = tmp((size_t)RK * I), sh = tmp((size_t)(I / 64) * RK * 4);
+            const int mt64 = (RK + 63) / 64 + std::min(E_, RK), mt32 = (RK + 31) / 32 + std::min(E_, RK);
+            BufRef t64 = tmp((size_t)mt64 * 16), t32 = tmp((size_t)mt32 * 16), tc = tmp(16);
+            struct { int R, K, ldx; } st1{R, H, H}, st2{RK, I, I};
+            e.k("ds_a8_stage_row").buf(0, xn).buf(1, qx).buf(2, sx).args(3, st1);
+            e.groups(MTLSizeMake(R, 1, 1), MTLSizeMake(256, 1, 1));
+            struct { int n, div; } rm{RK, K};
+            e.k("ds_a8_rmap").buf(0, perm).buf(1, rmap).args(2, rm);
+            e.threads(MTLSizeMake(RK, 1, 1), MTLSizeMake(256, 1, 1));
+            struct { int E, M, BM, max_tiles; } ta{E_, RK, 64, mt64}, tb{E_, RK, 32, mt32};
+            e.k("ds_a8_tiles").buf(0, offs).buf(1, t64).buf(2, tc).args(3, ta);
+            e.threads(MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
+            e.k("ds_a8_tiles").buf(0, offs).buf(1, t32).buf(2, tc.at(4)).args(3, tb);
+            e.threads(MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
+            struct { int N, K, n_tok; float limit; } gu{2 * I, H, R, c.swiglu_limit}, dna{H, I, RK, 0.f};
+            e.k("ds_a8_mxfp4_gu").buf(0, qx).buf(1, sx).buf(2, y.w1.w).buf(3, y.w1.s).buf(4, y.w3.w).buf(5, y.w3.s)
+                .buf(6, rmap).buf(7, t64).buf(8, tc).buf(9, act).args(10, gu);
+            e.groups(MTLSizeMake(2 * I / 64, mt64, 1), MTLSizeMake(32, 2, 2));
+            e.k("ds_a8_stage_g64").buf(0, act).buf(1, qh).buf(2, sh).args(3, st2);
+            e.groups(MTLSizeMake(I / 64, RK, 1), MTLSizeMake(32, 1, 1));
+            e.k("ds_a8_mxfp4_dn").buf(0, qh).buf(1, sh).buf(2, y.w2.w).buf(3, y.w2.s).buf(4, y.w2.w).buf(5, y.w2.s)
+                .buf(6, iota).buf(7, t32).buf(8, tc.at(4)).buf(9, dn).args(10, dna);
+            e.groups(MTLSizeMake(H / 64, mt32, 1), MTLSizeMake(32, 2, 1));
+          } else {  // prefill: rows sorted by expert, MLX's gathered matmul
+            struct { int R, E; } sa_{RK, E_};
+            e.k("moe_sort").buf(0, ridx).buf(1, offs).buf(2, perm).buf(3, inv).args(4, sa_);
+            e.groups(MTLSizeMake(1, 1, 1), MTLSizeMake(1024, 1, 1));
+            struct { int K, div; } gta{H, K};
+            e.k("moe_gather").buf(0, xn).buf(1, perm).buf(2, xs).args(3, gta);
+            e.threads(MTLSizeMake(H, RK, 1), MTLSizeMake(256, 1, 1));
+            mx_gqmm(g, e, xs, y.w1, offs, g1, RK);
+            mx_gqmm(g, e, xs, y.w3, offs, u3, RK);
+            e.k("ds_swiglu").buf(0, g1).buf(1, u3).buf(2, act).args(3, swa);
+            e.threads(MTLSizeMake(I, RK, 1), MTLSizeMake(256, 1, 1));
+            mx_gqmm(g, e, act, y.w2, offs, dn, RK);
+          }
+          ds_run_lin(g, e, xn, y.s1, sg, R);
+          ds_run_lin(g, e, xn, y.s3, su, R);
+          e.k("ds_swiglu").buf(0, sg).buf(1, su).buf(2, sa).args(3, swa);
+          e.threads(MTLSizeMake(I, R, 1), MTLSizeMake(256, 1, 1));
+          ds_run_lin(g, e, sa, y.s2, so, R);
+          struct { int H, k; } cba{H, K};
+          e.k("ds_moe_combine").buf(0, dn).buf(1, *cinv).buf(2, rw).buf(3, so).buf(4, f).args(5, cba);
+          e.threads(MTLSizeMake(H, R, 1), MTLSizeMake(256, 1, 1));
+          e.k("ds_hc_expand").buf(0, st).buf(1, mixF).buf(2, f).args(3, ea);
+          e.threads(MTLSizeMake(H, R, 1), MTLSizeMake(256, 1, 1));
+        }
+        tC += now() - t4;
+        first = false;
+      }
+    }
+    // final collapse, norm, head on each item's last row
+    {
+      struct { int H, first; } ca{H, 0};
+      e.k("ds_hc_collapse").buf(0, st).buf(1, mixF).buf(2, x).args(3, ca);
+      e.threads(MTLSizeMake(H, R, 1), MTLSizeMake(256, 1, 1));
+      norm(e, x, fnorm, xn, R, H);
+    }
+    const double th = now();
+    if (n >= 8 && !getenv("DS_NO_BF16_GEMM")) {  // many sequences: gather their last rows, one head GEMM (bf16 logits)
+      for (int base = 0; base < n; base += 64) {
+        const int m = std::min(64, n - base);
+        for (int k = 0; k < m; k++) copy16(e, xn.at((size_t)(ro[base + k + 1] - 1) * H * 2), x.at((size_t)k * H * 2), H);
+        ds_gemm_bf16(g, e, x, H, head, lgb, V, m, V, H);
+        flush();
+        const uint16_t* src = lgb.ptr<uint16_t>();
+        for (size_t k = 0; k < (size_t)m * V; k++) {
+          const uint32_t u = (uint32_t)src[k] << 16;
+          memcpy(out + (size_t)base * V + k, &u, 4);
+        }
+      }
+    } else for (int base = 0; base < n; base += 64) {  // lg holds 64 rows of logits
+      const int m = std::min(64, n - base);
+      for (int k = 0; k < m; k++) {
+        const int i = base + k;
+        struct { int N, K, lda, ldy; } gv{V, H, H, V};
+        e.k("ds_gemv_f32").buf(0, xn.at((size_t)(ro[i + 1] - 1) * H * 2)).buf(1, head).buf(2, lg.at((size_t)k * V * 4)).args(3, gv);
+        e.groups(MTLSizeMake((V + 7) / 8, 1, 1), MTLSizeMake(256, 1, 1));
+      }
+      flush();
+      memcpy(out + (size_t)base * V, lg.ptr<float>(), (size_t)m * V * 4);
+    }
+    e.end();
+    commit(cb);  // empty: the last flush ran the step
+    if (prof) fprintf(stderr, "step %d rows x %d seqs: %.1f ms (%d flushes; encode %.1f ms, top-k %.1f ms, head+tail %.1f ms; engram reads %.1f ms before)\n", R, n,
+                      (now() - tstep) * 1e3, nflush, (tA + tC) * 1e3, tS * 1e3, (now() - th) * 1e3, t_engram * 1e3);
+    for (int i = 0; i < n; i++) items[i].s->pos += ro[i + 1] - ro[i];
+  }
+
+  int gather_rows = getenv("DS_GATHER_ROWS") ? atoi(getenv("DS_GATHER_ROWS")) : 64;  // MoE: gather GEMVs up to this many rows
+  bool attn3 = !getenv("DS_ATTN2");
+  // DS_ATTN_MMA_ROWS: sequences with at least this many rows in a step use ds_attn_mma (0 = never)
+  int attn_mma_rows = getenv("DS_ATTN_MMA_ROWS") ? atoi(getenv("DS_ATTN_MMA_ROWS")) : 0;  // simdgroup-matrix tiles: 3.5x slower, off
+  // DS_ATTN_NAX: sequences with at least this many rows use the tensor-unit sparse attention (0 = never);
+  // DS_ATTN_PLO=1 feeds P V a second (low) fp16 piece of P
+  int attn_nax_rows = getenv("DS_ATTN_NAX") ? atoi(getenv("DS_ATTN_NAX")) : 16;
+  bool attn_nax_plo = getenv("DS_ATTN_PLO") && atoi(getenv("DS_ATTN_PLO"));
+  // DS_A8 (opt-in, approximate: activations rounded to int8 per row / per 64-group): routed experts through the
+  // INT8-activation gather from this many sorted rows (top-k x rows). Default 0: the exact bf16-activation path.
+  int a8_rows = getenv("DS_A8") ? atoi(getenv("DS_A8")) : 0;  // DS_ATTN2=1: the first (barrier per key) attention kernel
+  int gemm_rows = getenv("DS_INDEX_GEMM_ROWS") ? atoi(getenv("DS_INDEX_GEMM_ROWS")) : 16;
+  // Index scores of T query rows against Gs keys: one MLX bf16 GEMM per index head into a [T, Gs] bf16 tile, then a
+  // ReLU-weighted accumulate into the f32 scores (the last head applies the visibility mask).
+  void index_scores_gemm(Enc& e, const BufRef& iqr, const BufRef& keys, const BufRef& wr, const BufRef& out, int T, int Gs,
+                         int ratio, int pos0) {
+    // DS_INDEX_NAX (rows, 64; 0 off): oMLX's fused tensor-unit scorer, all heads per 32x32 block (exact up to fp32
+    // summation order: the head dot products are not rounded to bf16 as the GEMM path's tile is). The GEMM path
+    // re-reads and re-writes the f32 [T, Gs] scores once per index head (32x), which grows with the context.
+    static const int nax_rows = getenv("DS_INDEX_NAX") ? atoi(getenv("DS_INDEX_NAX")) : 64;
+    if (nax_rows > 0 && T >= nax_rows && DI == 128) {
+      struct { int S, P, before, pool_len, ratio, H; } na{T, Gs, pos0, Gs, ratio, IH};
+      e.k("ds_index_nax").buf(0, iqr).buf(1, keys).buf(2, wr).buf(3, out).args(4, na);
+      e.groups(MTLSizeMake((Gs + 63) / 64, (T + 63) / 64, 1), MTLSizeMake(128, 1, 1));
+      return;
+    }
+    BufRef tile = tmp((size_t)T * Gs * 2);
+    const int BM = 64, BN = 128, BK = 256;
+    DsGemmParams gp{T, Gs, DI, IH * DI, DI, Gs, (Gs + BN - 1) / BN, (T + BM - 1) / BM, 0, 0, 0, 0, DI / BK, 0};
+    auto pso = g.pso_fc("mlx_gemm_bf16_nt_bm64_bn128_bk256", {{10, false}, {100, false}, {110, false}, {200, T % BM == 0},
+                                                              {201, Gs % BN == 0}, {202, DI % BK == 0}});
+    for (int h = 0; h < IH; h++) {
+      e.k(pso).buf(0, iqr.at((size_t)h * DI * 2)).buf(1, keys).buf(3, tile).args(4, gp);
+      e.groups(MTLSizeMake(gp.tiles_n, gp.tiles_m, 1), MTLSizeMake(256, 1, 1));
+      struct { int T, G, heads, h, ratio, pos0; } aa{T, Gs, IH, h, ratio, pos0};
+      e.k("ds_index_accum").buf(0, tile).buf(1, wr).buf(2, out).args(3, aa);
+      e.threads(MTLSizeMake(Gs, T, 1), MTLSizeMake(256, 1, 1));
+    }
+  }
+
+  // Engram rows of every row of the step: hash ids on the host, rows pread from the table into the layer's own row
+  // buffers (before the step is encoded: the rows depend only on the tokens).
+  // Engram table-row ids of T rows at positions p0.. (24 per row: 3 n-gram orders x 8 heads); tok(p) = token at p >= 0.
+  template <class F> void engram_ids(Layer& y, int p0, int T, F tok, int64_t* ids) {
+    for (int r = 0; r < T; r++) {
+      const int p = p0 + r;
+      int64_t tk[4];
+      bool blocked = false;
+      for (int k = 0; k < 4; k++) {
+        blocked = blocked || p < k;
+        tk[k] = blocked ? pad : tmap[tok(p - k)];
+      }
+      uint64_t roll = (uint64_t)(tk[0] * y.eg_mult[0]);
+      for (int o = 1; o < 4; o++) {
+        roll ^= (uint64_t)(tk[o] * y.eg_mult[o]);
+        for (int h = 0; h < 8; h++) {
+          const int c_ = (o - 1) * 8 + h;
+          ids[(size_t)r * 24 + c_] = (int64_t)roll % y.eg_primes[c_] + y.eg_offs[c_];
+        }
+      }
+    }
+  }
+  // Copy the rows of ids (id < 0: skipped) into dst (packed 4-bit, scales, biases), in parallel.
+  void engram_read(Layer& y, const int64_t* idp, size_t nid, const BufRef* dst) {
+    const int W = c.engram_dim;
+    const size_t wb = W / 2, sb = W / 32 * 2;
+    char *pw = dst[0].ptr<char>(), *ps = dst[1].ptr<char>(), *pb = dst[2].ptr<char>();
+    const size_t ow = y.egw->off, os_ = y.egs->off, ob = y.egb->off;
+    if (y.egres[0] || (y.egmap[0] && y.egmap[1] && y.egmap[2])) {
+      const char *mw = y.egres[0] ? y.egres[0] : y.egmap[0] + ow, *ms = y.egres[1] ? y.egres[1] : y.egmap[1] + os_,
+                 *mb = y.egres[2] ? y.egres[2] : y.egmap[2] + ob;
+      dispatch_apply((nid + 255) / 256, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t blk) {
+        for (size_t k = blk * 256; k < std::min(nid, blk * 256 + 256); k++) {
+          if (idp[k] < 0) continue;
+          const size_t r = (size_t)idp[k];
+          memcpy(pw + k * wb, mw + r * wb, wb); memcpy(ps + k * sb, ms + r * sb, sb); memcpy(pb + k * sb, mb + r * sb, sb);
+        }
+      });
+      return;
+    }
+    const int fw = y.egfd[0], fs = y.egfd[1], fb = y.egfd[2];
+    __block bool bad = false;
+    dispatch_apply((nid + 255) / 256, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t blk) {  // rows in parallel
+      for (size_t k = blk * 256; k < std::min(nid, blk * 256 + 256); k++) {
+        if (idp[k] < 0) continue;
+        const size_t r = (size_t)idp[k];
+        if (pread(fw, pw + k * wb, wb, ow + r * wb) != (ssize_t)wb || pread(fs, ps + k * sb, sb, os_ + r * sb) != (ssize_t)sb ||
+            pread(fb, pb + k * sb, sb, ob + r * sb) != (ssize_t)sb) bad = true;
+      }
+    });
+    if (bad) { perror("engram pread"); exit(1); }
+  }
+
+  // Engram prefetch (ds_server, prefill): the next step's prompt chunks are known, so their table rows are read into
+  // egrB on a background queue while the current step runs. step() copies a prefetched chunk whose (sequence,
+  // position, tokens) match one of its items instead of reading it.
+  struct EgPrefetch { DsSeq* s; int p0; std::vector<int> toks, ctx; int row0; };
+  std::vector<EgPrefetch> pf;
+  dispatch_group_t pf_group = nullptr;
+  dispatch_queue_t pf_queue = nullptr;
+  // The caller (ds_server) sets pf_next before step(); step() consumes the previous prefetch, then starts this one.
+  // ctx: the tokens at positions p0 - 3 .. p0 + T - 1 (entries before position 0 unused).
+  std::vector<EgPrefetch> pf_next;
+  void engram_prefetch(std::vector<EgPrefetch> next) {
+    if (!pf_group) { pf_group = dispatch_group_create(); pf_queue = dispatch_queue_create("engram-prefetch", DISPATCH_QUEUE_SERIAL); }
+    dispatch_group_wait(pf_group, DISPATCH_TIME_FOREVER);  // egrB is ours again
+    int rows = 0;
+    for (auto& q : next) { q.row0 = rows; rows += (int)q.toks.size(); }
+    if (rows == 0 || rows > max_rows) { pf.clear(); return; }
+    pf = std::move(next);
+    dispatch_group_async(pf_group, pf_queue, ^{
+      for (Layer& y : L) {
+        if (!y.engram) continue;
+        std::vector<int64_t> ids((size_t)rows * 24);
+        for (auto& q : pf) {
+          const int p0 = q.p0;
+          const int* cx = q.ctx.data();
+          engram_ids(y, p0, (int)q.toks.size(), [&](int p) { return cx[p - (p0 - 3)]; }, ids.data() + (size_t)q.row0 * 24);
+        }
+        engram_read(y, ids.data(), ids.size(), y.egrB);
+      }
+    });
+  }
+
+  void engram_rows(Layer& y, std::vector<Item>& items, const std::vector<int>& ro, int R) {
+    const int W = c.engram_dim, n = (int)items.size();
+    const size_t wb = W / 2, sb = W / 32 * 2;
+    std::vector<int64_t> ids((size_t)R * 24, -1);
+    for (int i = 0; i < n; i++) {
+      DsSeq& s = *items[i].s;
+      const int T = ro[i + 1] - ro[i];
+      const EgPrefetch* hit = nullptr;
+      for (auto& q : pf) if (q.s == &s && q.p0 == s.pos && q.toks == items[i].toks) { hit = &q; break; }
+      if (hit) {  // prefetched: copy the rows
+        for (int k = 0; k < 3; k++) {
+          const size_t rb = k == 0 ? wb : sb;
+          memcpy(y.egr[k].ptr<char>() + (size_t)ro[i] * 24 * rb, y.egrB[k].ptr<char>() + (size_t)hit->row0 * 24 * rb, (size_t)T * 24 * rb);
+        }
+        pf_hits += T;
+        continue;
+      }
+      engram_ids(y, s.pos, T, [&](int p) { return s.hist[p]; }, ids.data() + (size_t)ro[i] * 24);
+    }
+    engram_read(y, ids.data(), ids.size(), y.egr);
+  }
+  // Dequantize the rows, project them, gate and add to the streams (encoded into the step's command buffer).
+  void engram_apply(Enc& e, Layer& y, int R) {
+    const int W = c.engram_dim;
+    struct { int rows, D; } da{R * 24, W};
+    e.k("ds_engram_dequant").buf(0, y.egr[0]).buf(1, y.egr[1]).buf(2, y.egr[2]).buf(3, emb).args(4, da);
+    e.threads(MTLSizeMake(W, R * 24, 1), MTLSizeMake(256, 1, 1));
+    ds_run_lin(g, e, emb, y.egwkv, egkv, R);
+    struct { int H; float eps; } ga{H, c.eps};
+    e.k("ds_engram_gate").buf(0, st).buf(1, egkv).buf(2, y.egqw).buf(3, y.egkw).args(4, ga);
+    e.groups(MTLSizeMake(4, R, 1), MTLSizeMake(256, 1, 1));
+  }
+
+  // Host top-k of one sequence's index scores (and the candidate blocks when l is the candidate source).
+  void select(int i, int l, std::vector<Item>& items, const std::vector<int>& ro, BufRef& sc, std::vector<BufRef>& selb,
+              std::vector<int>& selsrc, std::vector<std::vector<char>>& cand, std::vector<int>& cand_nb) {
+    DsSeq& s = *items[i].s;
+    const int T = ro[i + 1] - ro[i], ratio = L[l].ratio, Gs = s.G[c.kv_src[l]];
+    if (Gs <= 0) return;
+    const int NB = (Gs + c.cand_block - 1) / c.cand_block;
+    const bool is_cand = l == c.cand_src, uses_cand = c.cand_src >= 0 && c.cand_src < l && !cand[i].empty();
+    if (is_cand) { cand[i].assign((size_t)T * NB, 1); cand_nb[i] = NB; }
+    selb[i] = selpool.at((size_t)ro[i] * KSEL * 4);  // read by later layers too: not in the per-layer arena
+    selsrc[i] = l;
+    int* sel = selb[i].ptr<int>();
+    float* S = sc.ptr<float>();
+    const int pos = s.pos, KS = KSEL;
+    char* candp = is_cand || uses_cand ? cand[i].data() : nullptr;
+    const int cnb = cand_nb[i];
+    dispatch_apply((size_t)T, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t tt) {  // rows in parallel
+      const int t = (int)tt;
+      std::vector<int> ord;
+      std::vector<float> bs;
+      float* row = S + (size_t)t * Gs;
+      const int nv = std::min(Gs, (pos + t + 1) / ratio);
+      if (is_cand && NB > c.cand_topk_blocks) {
+        bs.assign(NB, -INFINITY);
+        for (int j = 0; j < nv; j++) bs[j / c.cand_block] = std::max(bs[j / c.cand_block], row[j]);
+        const int last = nv > 0 ? (nv - 1) / c.cand_block : -1;
+        ord.resize(NB);
+        for (int b = 0; b < NB; b++) ord[b] = b;
+        std::stable_sort(ord.begin(), ord.end(), [&](int a, int b) {
+          const float va = a == last ? INFINITY : bs[a], vb = b == last ? INFINITY : bs[b];
+          return va > vb; });
+        char* cr = candp + (size_t)t * NB;
+        for (int r = 0; r < NB; r++) cr[ord[r]] = r < c.cand_topk_blocks && bs[ord[r]] > -INFINITY;
+      }
+      if (uses_cand) {
+        const char* cr = candp + (size_t)t * cnb;
+        for (int j = 0; j < nv && j / c.cand_block < cnb; j++) if (!cr[j / c.cand_block]) row[j] = -INFINITY;
+      }
+      int* o = sel + (size_t)t * KS;
+      if (nv <= KS) {
+        for (int k = 0; k < KS; k++) o[k] = k < nv ? k : -1;
+        return;
+      }
+      ord.resize(nv);
+      for (int j = 0; j < nv; j++) ord[j] = j;
+      std::partial_sort(ord.begin(), ord.begin() + KS, ord.end(), [&](int a, int b) {
+        return row[a] > row[b] || (row[a] == row[b] && a < b); });
+      std::sort(ord.begin(), ord.begin() + KS);
+      for (int k = 0; k < KS; k++) o[k] = row[ord[k]] > -INFINITY ? ord[k] : -1;
+    });
+  }
+};

@@ -14,3 +14,7 @@ steel_attention_nax.h start at the first key block the query block can see and m
 Added (2026-11-01): quantized.h and quantized_utils.h from v0.32.3 (64ea011) for GPUs without neural accelerators
 (kernels/mlx_qmm_sg.metal: affine_qmm_t and affine_qmv_wide). quantized.h carries the same function constant 40
 flip-back patch in dequantize (4-bit and 8-bit); qdot and the other paths are unmodified.
+
+Added (2026-11-06, DeepSeek V4.1, branch dsv41): fp4.h, fp8.h, fp_quantized.h and fp_quantized_nax.h from v0.32.3
+(64ea011), byte-identical to upstream (checked 2026-11-20 against ~/dev/GitHub/mlx at v0.32.3). Instantiated by
+kernels/mlx_fpq.metal and kernels/mlx_fpq_nax.metal (MXFP8 / MXFP4: qmv, gather_qmv, qmm_t, gather_qmm_rhs, bfloat only).

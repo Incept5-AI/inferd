@@ -134,10 +134,19 @@ struct Enc {
   static inline std::map<std::string, double>* prof = getenv("PROF_KERNELS") ? new std::map<std::string, double> : nullptr;
   id<MTLCommandBuffer> pcb = nil;
   std::string pname;
-  Enc(Gpu& g, id<MTLCommandBuffer> cb) : g(g) {
+  // Concurrent mode (opt-in, Enc(g, cb, true)): a concurrent-dispatch encoder with a buffer barrier after every
+  // dispatch (the same ordering as serial) except inside phase sections (phases_begin .. phases_end), where the caller
+  // places the barriers itself (bar()) and dispatches between two barriers may overlap. Used to run small per-sequence
+  // kernels of many sequences side by side.
+  bool conc = false, autobar = true;
+  Enc(Gpu& g, id<MTLCommandBuffer> cb, bool concurrent = false) : g(g) {
     if (prof) { pcb = [g.queue commandBuffer]; e = [pcb computeCommandEncoder]; }
+    else if (concurrent) { conc = true; e = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]; }
     else e = [cb computeCommandEncoder];
   }
+  void bar() { if (conc) [e memoryBarrierWithScope:MTLBarrierScopeBuffers]; }
+  void phases_begin() { autobar = false; }
+  void phases_end() { bar(); autobar = true; }
   void prof_flush() {
     [e endEncoding];
     [pcb commit];
@@ -161,11 +170,19 @@ struct Enc {
   Enc& buf(int i, const BufRef& r) { [e setBuffer:r.buf offset:r.off atIndex:i]; return *this; }
   template <class T> Enc& args(int i, const T& v) { [e setBytes:&v length:sizeof(T) atIndex:i]; return *this; }
   static inline uint64_t dispatches = 0;  // running count of kernel dispatches (profiling)
-  void groups(MTLSize grid, MTLSize tg) { dispatches++; [e dispatchThreadgroups:grid threadsPerThreadgroup:tg]; if (prof) prof_flush(); }
-  void threads(MTLSize grid, MTLSize tg) { dispatches++; [e dispatchThreads:grid threadsPerThreadgroup:tg]; if (prof) prof_flush(); }
+  void groups(MTLSize grid, MTLSize tg) {
+    dispatches++; [e dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+    if (prof) prof_flush(); else if (conc && autobar) bar();
+  }
+  void threads(MTLSize grid, MTLSize tg) {
+    dispatches++; [e dispatchThreads:grid threadsPerThreadgroup:tg];
+    if (prof) prof_flush(); else if (conc && autobar) bar();
+  }
   void end() { [e endEncoding]; }
   // Continue on another command buffer (after the caller committed the current one).
-  void restart(id<MTLCommandBuffer> cb) { if (!prof) e = [cb computeCommandEncoder]; }
+  void restart(id<MTLCommandBuffer> cb) {
+    if (!prof) e = conc ? [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent] : [cb computeCommandEncoder];
+  }
 };
 
 inline MTLSize S3(NSUInteger x, NSUInteger y = 1, NSUInteger z = 1) { return MTLSizeMake(x, y, z); }

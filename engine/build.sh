@@ -57,7 +57,12 @@ xcrun metal -std=metal4.0 -O3 -c kernels/glm.metal -o build/glm.air
 xcrun metal -std=metal4.0 -O3 -c kernels/glm_smla.metal -o build/glm_smla.air
 xcrun metal -std=metal4.0 -O3 -c kernels/glm5f.metal -o build/glm5f.air
 xcrun metal -std=metal4.0 -O3 -c kernels/glm5f_mma.metal -o build/glm5f_mma.air
-xcrun metallib build/tree.air build/qmvb.air build/qwen4.air build/mlx_gather.air build/moe.air build/w4a8.air build/lane.air build/ane.air build/attn_mpp.air build/qmst.air build/core.air build/mlx_qmm.air build/mlx_qmm_sg.air build/qmm_splitk.air build/spec.air build/mlx_attn.air build/attn_paged.air build/mlx_gemm.air build/mlx_gemm_splitk.air build/fnp_gather.air build/pf8.air build/qa8.air build/glm.air build/glm_smla.air build/glm5f.air build/glm5f_mma.air -o build/core.metallib
+xcrun metal -std=metal4.0 -O3 -I third_party/mlx -c kernels/a8mx.metal -o build/a8mx.air
+xcrun metal -std=metal4.0 -O3 -c kernels/dsattn_nax.metal -o build/dsattn_nax.air
+xcrun metal -std=metal4.0 -O3 -I third_party/mlx -c kernels/mlx_fpq.metal -o build/mlx_fpq.air
+xcrun metal -std=metal4.0 -O3 -c kernels/dsv41.metal -o build/dsv41.air
+xcrun metal -std=metal4.0 -O3 -I third_party/mlx -c kernels/mlx_fpq_nax.metal -o build/mlx_fpq_nax.air
+xcrun metallib build/tree.air build/qmvb.air build/qwen4.air build/mlx_gather.air build/moe.air build/w4a8.air build/lane.air build/ane.air build/attn_mpp.air build/qmst.air build/core.air build/mlx_qmm.air build/mlx_qmm_sg.air build/qmm_splitk.air build/spec.air build/mlx_attn.air build/attn_paged.air build/mlx_gemm.air build/mlx_gemm_splitk.air build/fnp_gather.air build/pf8.air build/qa8.air build/glm.air build/glm_smla.air build/glm5f.air build/glm5f_mma.air build/mlx_fpq.air build/mlx_fpq_nax.air build/dsv41.air build/a8mx.air build/dsattn_nax.air -o build/core.metallib
 clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framework IOKit -framework IOSurface tools/decode_test.mm -o build/decode_test
 clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framework IOKit -framework IOSurface tools/server.mm -o build/inferd
 clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framework IOKit -framework IOSurface tools/spec_test.mm -o build/spec_test
@@ -70,6 +75,7 @@ clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framew
 clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framework IOKit -framework IOSurface tools/qsa_stats.mm -o build/decode_test_qsastats
 clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framework IOKit -framework IOSurface tools/qa8_dbg.mm -o build/qa8_dbg  # QA8 kernel vs CPU
 clang++ -std=c++20 -O2 tools/tree_sim.cc -o build/tree_sim
+for t in ds_fwd ds_gen ds_server ds_inv ds_hctest ds_mxtest ds_moetest; do clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framework IOKit -framework IOSurface tools/$t.mm -o build/$t; done  # DeepSeek V4.1 port tools
 clang++ -std=c++20 -O2 tools/grammar_test.cc -o build/grammar_test  # host-only: src/grammar.h (structured output)
 clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framework IOKit -framework IOSurface tools/spec_sample_test.mm -o build/spec_sample_test  # GPU, no model: speculative sampler vs src/sampling.h
 # Host-only tests (Codex review 2026-11-02, S07/S08): strict JSON reader, safetensors header validation, SSD tier.
