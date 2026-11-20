@@ -286,7 +286,10 @@ struct G5Engine {
             e.k("g5s_mla_attn").buf(0, qlat).buf(1, lat[li]).buf(2, olat).buf(3, isel).buf(4, rs).buf(5, rp).buf(6, sq).args(7, sa);
             e.groups(S3(R, H), S3(256));
           } else {  // MQA-shaped: one simdgroup per head, online softmax, one pass over the key list
-            static const int mma = getenv("G5_MMA") ? atoi(getenv("G5_MMA")) : 16;  // 0: g5s_mla_mq everywhere
+            // Default 0 = g5s_mla_mq (the more faithful kernel: wide-set KL vs fp32 0.0044 against 0.0111 for mma, user
+            // 20 Nov). G5_MMA=16 (or 8) opts into g5s_mla_mma (~+15% prefill), part of the `fast` preset until P25
+            // fixes its P precision.
+            static const int mma = getenv("G5_MMA") ? atoi(getenv("G5_MMA")) : 0;
             if (on("attn") && mma && R >= 64) {  // prefill-sized steps: one threadgroup per row, all heads, tensor ops
               char nm[24];
               static const bool plo = !getenv("G5_MMA_P16") || atoi(getenv("G5_MMA_P16")) == 0;  // P hi/lo split (default)
