@@ -36,6 +36,7 @@
 #include <mutex>
 #include <thread>
 #include "../src/scheduler.h"
+#include "../src/registry.h"
 #include "../src/protocol.h"
 
 // Image features arrive as base64 little-endian bf16. Strict (Codex review 2026-11-03, R03): anything but the alphabet
@@ -272,10 +273,10 @@ int main(int argc, char** argv) {
   @autoreleasepool {
     Gpu g(std::string(knob::raw(KN::INFERD_HOME) ? knob::raw(KN::INFERD_HOME) : ".") + "/build/core.metallib");
     Checkpoint ck(argv[1]);
-    Qwen35Config cfg(ck.config);
-    bool kv8 = cfg.kv8_wanted();  // the same decision as Qwen35::kv8: int8 values + a float scale
-    const bool kv4 = cfg.kv4_wanted(kv8);  // must match Qwen35::kv4 (KV4=1): signed nibbles + KV8's scales
-    size_t block_bytes = cfg.kv_block_bytes(kv8, kv4);
+    // The cache layout before loading (src/registry.h): KV8 / KV4 decided as the model will (int8 values + a float
+    // scale; KV4: signed nibbles + KV8's scales), so the pool is sized from what one block costs in every paged cache.
+    const std::string family = family_for(ck.config);
+    size_t block_bytes = layout_for(ck.config).block_bytes();
     // kv_gib <= 0: size the pool from what the model, drafter, state slots and scratch leave of Metal's working-set
     // budget (recommendedMaxWorkingSetSize, the stock GPU limit), less a margin (KV_MARGIN_GIB, 1.5), as Splash does.
     const bool auto_kv = kv_gib <= 0;
@@ -287,16 +288,22 @@ int main(int argc, char** argv) {
     int max_blocks = max_ctx / KV_BLOCK + 1;
     const double gib = 1ull << 30;
     // PREFILL_STEP: rows a step may hold while nothing decodes (Scheduler::prefill_step); default 8,192 for Flash-Next
-    const int prefill_step = (int)knob::strict(KN::PREFILL_STEP, cfg.qwen4 ? 8192 : 0);
+    const int prefill_step = (int)knob::strict(KN::PREFILL_STEP, family == "qwen4" ? 8192 : 0);
     Qwen35::pf8_defer = true;  // PF8 auto: decided below, once the KV need is known
-    Qwen35 m(g, ck, std::max(step_tokens, prefill_step) + max_running * kMaxBlock, max_running, max_running + snapshots,
-             n_blocks, max_blocks);
+    std::unique_ptr<Model> model =
+        make_model(g, ck, {std::max(step_tokens, prefill_step) + max_running * kMaxBlock, max_running, max_running + snapshots,
+                           n_blocks, max_blocks});
+    Model& m = *model;  // the runtime's view: sizing, the scheduler, the SSD tier, the protocol
+    const core::ModelInfo mi = m.info();
+    // Qwen35-specific until the drafters move behind Drafter/TargetTaps (P13) and the weight-copy policy (PF8/QA8)
+    // becomes the model's memory policy: the MTP head, the DFlash2 drafter and the PF8/QA8 decisions below.
+    Qwen35& q = *m.as<Qwen35>();
     const double after_model = g.dev.currentAllocatedSize / gib - n_blocks * (double)block_bytes / gib;  // less the KV pool
-    const double pf8_in_model = m.pf8_bytes / gib;  // copies made at construction (PF8=1 forced)
+    const double pf8_in_model = q.pf8_bytes / gib;  // copies made at construction (PF8=1 forced)
     Drafter* drafter = nullptr;
     Mtp* mtp = nullptr;
-    if (m.has_mtp) {  // MTP=1 or DRAFT=mtp on a model with an MTP head (Flash-Next): it drafts instead of DFlash2
-      mtp = new Mtp(g, m);
+    if (q.has_mtp) {  // MTP=1 or DRAFT=mtp on a model with an MTP head (Flash-Next): it drafts instead of DFlash2
+      mtp = new Mtp(g, q);
       printf("inferd: MTP head drafter (block %d: %d drafts per cycle)\n", mtp->block, mtp->block - 1);
       // Verify outputs for the widest block a sequence may take: context-copy chains (COPY_DRAFT, src/copydraft.h)
       // verify up to kMaxBlock rows. Sized for MTP's block, 8 agents on 12-row copy chains (96 output rows) wrote
@@ -308,18 +315,18 @@ int main(int argc, char** argv) {
       static Checkpoint dck(knob::raw(KN::DRAFT));
       // Verify rows the block policy can plan in a step: sizes the drafter's block scratch, the logits and the GDN
       // tapes (SPEC_ROWS overrides; 0 = the old sizing, every sequence at block 16 and tapes for every step row).
-      m.spec_rows = knob::raw(KN::SPEC_ROWS) ? (int)knob::strict(KN::SPEC_ROWS, 0, 0, max_running * kMaxBlock)
-                                        : Scheduler::spec_rows_cap(max_running, Drafter::env_block(m.cfg.experts ? 8 : kMaxBlock));
-      drafter = new Drafter(g, m, dck);
+      q.spec_rows = knob::raw(KN::SPEC_ROWS) ? (int)knob::strict(KN::SPEC_ROWS, 0, 0, max_running * kMaxBlock)
+                                        : Scheduler::spec_rows_cap(max_running, Drafter::env_block(mi.moe ? 8 : kMaxBlock));
+      drafter = new Drafter(g, q, dck);
       printf("inferd: DFlash2 drafter loaded (block %d)\n", drafter->block);
       // The verify scratch (logits for every block row, hidden captures, GDN tapes) before the KV pool is sized, so
       // auto sizing counts it (Codex review F03; it was allocated later by the Scheduler, on top of the budget).
       const size_t before_spec = g.dev.currentAllocatedSize;
-      m.enable_spec(drafter->target_layers, drafter->block, m.spec_rows);
+      m.enable_spec(drafter->target_layers, drafter->block, q.spec_rows);
       printf("inferd: drafter memory: %.2f GiB own (context rings %.2f for %d slots%s), %.2f GiB verify scratch (GDN tapes "
-             "%.2f for %d rows; %d output rows)\n", drafter->mem_total / gib, drafter->mem_rings / gib, m.n_slots,
+             "%.2f for %d rows; %d output rows)\n", drafter->mem_total / gib, drafter->mem_rings / gib, m.capacity().n_slots,
              drafter->ring8 ? ", 8-bit" : "",
-             (g.dev.currentAllocatedSize - before_spec) / gib, m.mem_tapes / gib, m.tape_rows, m.max_out);
+             (g.dev.currentAllocatedSize - before_spec) / gib, q.mem_tapes / gib, m.spec_caps().tape_rows, m.spec_caps().max_out);
     }
     const double budget = g.dev.recommendedMaxWorkingSetSize / gib;
     // The Neural Engine split's surfaces and the ANE service's own buffers are outside Metal's count (ANE_MARGIN_GIB,
@@ -337,7 +344,7 @@ int main(int argc, char** argv) {
     // reserve keyed on the checkpoint alone cost text-only fleets on the 32 GB M6 ~40% of their KV pool.
     const bool vision_on = knob::on(KN::VISION) && ck.config.has("vision_config");
     const double vision_margin = knob::strictf(KN::VISION_MARGIN_GIB, !vision_on ? 0.0 : budget > 64 ? 0.0 : 1.0);
-    const double margin = knob::strictf(KN::KV_MARGIN_GIB, base_margin) + (m.ane ? ane_margin : 0) + vision_margin;
+    const double margin = knob::strictf(KN::KV_MARGIN_GIB, base_margin) + (q.ane ? ane_margin : 0) + vision_margin;
     // PF8 (group-free int8 prefill GEMMs, Qwen35::pf8): forced by PF8=0/1; otherwise on when the GPU has neural
     // accelerators and the KV pool left after the int8 copies still holds PF8_KV_FRAC (1.0) x max_running x max_ctx
     // tokens (auto KV), or the budget keeps 8% headroom beside an explicit pool. 64 GB Macs: the 27B's 22.7 GiB of
@@ -347,48 +354,48 @@ int main(int argc, char** argv) {
     // QA8 is faster on the Studio and needs no copies) and before the KV pool, so its activation scratch is counted.
     std::string qa8_why;
     {
-      const bool forced = m.qa8_on >= 0;
-      if (!forced) m.qa8_on = m.qa8_auto();
-      if (m.qa8_on > 0) m.qa8_prepare();
+      const bool forced = q.qa8_on >= 0;
+      if (!forced) q.qa8_on = q.qa8_auto();
+      if (q.qa8_on > 0) q.qa8_prepare();
       char buf[192];
-      if (forced) snprintf(buf, sizeof buf, "%s (QA8=%d)", m.qa8_on > 0 ? "on" : "off", m.qa8_on);
-      else snprintf(buf, sizeof buf, "%s (auto: %s)", m.qa8_on > 0 ? "on" : "off",
-                    !m.g.nax ? "no neural accelerators" : m.cfg.qwen4 ? "not for Flash-Next" : m.pf8_on > 0 ? "PF8=1 forces PF8"
-                    : m.qa8_on > 0 ? "neural accelerators, no weight copy" : "no flipped 4-bit linears (W4A8=0 or not 4-bit)");
+      if (forced) snprintf(buf, sizeof buf, "%s (QA8=%d)", q.qa8_on > 0 ? "on" : "off", q.qa8_on);
+      else snprintf(buf, sizeof buf, "%s (auto: %s)", q.qa8_on > 0 ? "on" : "off",
+                    !q.g.nax ? "no neural accelerators" : q.cfg.qwen4 ? "not for Flash-Next" : q.pf8_on > 0 ? "PF8=1 forces PF8"
+                    : q.qa8_on > 0 ? "neural accelerators, no weight copy" : "no flipped 4-bit linears (W4A8=0 or not 4-bit)");
       qa8_why = buf;
-      knob::note(KN::QA8, m.qa8_on, !forced);
+      knob::note(KN::QA8, q.qa8_on, !forced);
     }
     std::string pf8_why;
     {
-      const double copies = m.pf8_estimate() / gib;
+      const double copies = q.pf8_estimate() / gib;
       const double need = (double)((long)max_running * max_ctx / KV_BLOCK + 1) * block_bytes / gib *
                           knob::strictf(KN::PF8_KV_FRAC);
       const double used0 = g.dev.currentAllocatedSize / gib - n_blocks * (double)block_bytes / gib;
       char buf[256];
-      if (m.pf8_on < 0 && m.cfg.qwen4) {  // Flash-Next: opt-in (32k tail KL 0.0229 vs 0.0205 off, top-1 94.8 vs 95.5%)
-        m.pf8_on = 0;
+      if (q.pf8_on < 0 && q.cfg.qwen4) {  // Flash-Next: opt-in (32k tail KL 0.0229 vs 0.0205 off, top-1 94.8 vs 95.5%)
+        q.pf8_on = 0;
         snprintf(buf, sizeof buf, "off (Flash-Next default; PF8=1 to enable)");
-      } else if (m.pf8_on < 0 && m.qa8_on > 0) {  // QA8 does the large steps without the copies
-        m.pf8_on = 0;
+      } else if (q.pf8_on < 0 && q.qa8_on > 0) {  // QA8 does the large steps without the copies
+        q.pf8_on = 0;
         snprintf(buf, sizeof buf, "off (auto: QA8 is on; PF8=1 to force)");
-      } else if (m.pf8_on < 0) {
+      } else if (q.pf8_on < 0) {
         // the same margin the auto KV sizing below keeps (KV_MARGIN_GIB, the ANE split, VISION_MARGIN_GIB for a vision
         // tower in the front end), so PF8 never takes room a vision checkpoint needs
         const double room = auto_kv ? budget - used0 - margin - copies
                                     : budget - g.dev.currentAllocatedSize / gib - req_blocks * (double)block_bytes / gib -
                                       copies - 0.08 * budget - vision_margin;
         const bool ok = g.nax && (auto_kv ? room >= need : room >= 0);
-        m.pf8_on = ok;
+        q.pf8_on = ok;
         snprintf(buf, sizeof buf, "%s (auto: %s; KV room after copies %.1f GiB, need %.1f for %d x %d tokens)", ok ? "on" : "off",
                  !g.nax ? "no neural accelerators" : ok ? "fits" : "the copies would shrink the KV pool", room, need, max_running, max_ctx);
       } else {
-        snprintf(buf, sizeof buf, "%s (PF8=%d)", m.pf8_on > 0 ? "on" : "off", m.pf8_on);
+        snprintf(buf, sizeof buf, "%s (PF8=%d)", q.pf8_on > 0 ? "on" : "off", q.pf8_on);
       }
       pf8_why = buf;
-      knob::note(KN::PF8, m.pf8_on, !knob::set(KN::PF8));
-      if (m.pf8_on > 0) m.pf8_prepare(m.pf8_list);
+      knob::note(KN::PF8, q.pf8_on, !knob::set(KN::PF8));
+      if (q.pf8_on > 0) q.pf8_prepare(q.pf8_list);
     }
-    m.log_gemm_paths();
+    q.log_gemm_paths();
     const double used = g.dev.currentAllocatedSize / gib - n_blocks * (double)block_bytes / gib;
     if (auto_kv) {
       n_blocks = (int)std::min<double>((budget - used - margin) * gib / block_bytes, 1 << 28);
@@ -433,19 +440,19 @@ int main(int argc, char** argv) {
     }
     if (!kv_fit.empty()) fputs(kv_fit.c_str(), stdout);
     printf("inferd: memory: GPU budget %.1f GiB; model + state + scratch %.1f, drafter %.1f, PF8 %.1f, KV %.1f%s -> %.1f allocated\n",
-           budget, after_model - pf8_in_model, used - after_model - (m.pf8_bytes / gib - pf8_in_model), m.pf8_bytes / gib, n_blocks * (double)block_bytes / gib, auto_kv ? " (auto)" : "",
+           budget, after_model - pf8_in_model, used - after_model - (q.pf8_bytes / gib - pf8_in_model), q.pf8_bytes / gib, n_blocks * (double)block_bytes / gib, auto_kv ? " (auto)" : "",
            g.dev.currentAllocatedSize / gib);
-    printf("inferd: %s KV, %d KV blocks (%.0f GiB, %.1fM tokens), %d slots (%.1f GiB state), max ctx %d\n", kv4 ? "4-bit" : kv8 ? "8-bit" : "bf16", n_blocks,
-           n_blocks * (double)block_bytes / (1ull << 30), n_blocks * (double)KV_BLOCK / 1e6, m.n_slots,
-           m.n_slots * (double)m.slot_bytes() / (1ull << 30), max_ctx);
-    printf("inferd: PF8: %s, copies %.2f GiB%s, KV %.1f GiB\n", pf8_why.c_str(), (m.pf8_on > 0 ? m.pf8_bytes : m.pf8_estimate()) / gib,
-           m.pf8_on > 0 ? "" : " (not made)", n_blocks * (double)block_bytes / gib);
+    printf("inferd: %s KV, %d KV blocks (%.0f GiB, %.1fM tokens), %d slots (%.1f GiB state), max ctx %d\n", mi.kv4 ? "4-bit" : mi.kv8 ? "8-bit" : "bf16", n_blocks,
+           n_blocks * (double)block_bytes / (1ull << 30), n_blocks * (double)KV_BLOCK / 1e6, m.capacity().n_slots,
+           m.capacity().n_slots * (double)m.slot_bytes() / (1ull << 30), max_ctx);
+    printf("inferd: PF8: %s, copies %.2f GiB%s, KV %.1f GiB\n", pf8_why.c_str(), (q.pf8_on > 0 ? q.pf8_bytes : q.pf8_estimate()) / gib,
+           q.pf8_on > 0 ? "" : " (not made)", n_blocks * (double)block_bytes / gib);
     printf("inferd: QA8 (int8-activation prefill GEMM on the packed 4-bit weights): %s, scratch %.2f GiB, steps >= %d rows\n",
-           qa8_why.c_str(), m.qa8_on > 0 ? m.qa8_bytes() / gib : 0.0, m.qa8_min);
+           qa8_why.c_str(), q.qa8_on > 0 ? q.qa8_bytes() / gib : 0.0, q.qa8_min);
     Scheduler sch(m, g, max_running, step_tokens, 16, drafter, mtp);
     sch.ctx_limit = max_ctx;
     {  // request line and inbox bounds (R02, see Msg): a max_ctx prompt of tokens, as image rows when there is a tower
-      const double row = 64 + (ck.config.has("vision_config") ? cfg.hidden * 2 * 4.0 / 3 : 0);
+      const double row = 64 + (ck.config.has("vision_config") ? mi.hidden * 2 * 4.0 / 3 : 0);
       const long long dflt = (long long)std::clamp(max_ctx * row / (1 << 20) + 16, 64.0, 4096.0);
       max_line = (size_t)knob::strict(KN::INFERD_MAX_LINE_MIB, dflt) << 20;
       max_inbox = (size_t)knob::strict(KN::INFERD_INBOX_MIB, std::max<long long>(512, dflt)) << 20;
@@ -453,7 +460,7 @@ int main(int argc, char** argv) {
     const size_t max_out = (size_t)knob::strict(KN::INFERD_OUT_MIB) << 20;
     const double out_stall = knob::strictf(KN::INFERD_OUT_STALL_S);
     sch.prefill_step = prefill_step;
-    if (knob::raw(KN::SPILL_DIR) && *knob::raw(KN::SPILL_DIR) && (m.cfg.qwen4 || m.cfg.gemma || m.cfg.glm)) {
+    if (knob::raw(KN::SPILL_DIR) && *knob::raw(KN::SPILL_DIR) && !mi.spill) {
       // Codex review R09 / plan §4 #5. Since P9 the tier writes what the cache layout describes (per-layer KV shapes,
       // GLM-5.3's latent and indexer planes, Flash-Next's PLE history), but each model stays refused until a restored
       // turn is shown identical on it (Gemma: no checkpoint on the gate machines yet; GLM-5.3: not deterministic until
@@ -493,9 +500,9 @@ int main(int argc, char** argv) {
       w.ctx_limit = max_ctx;
       w.prefill_step = prefill_step;
       w.emit = [](const Event&) {};
-      const int vocab_ok = std::min(m.cfg.vocab, 150000);  // ordinary text token ids
+      const int vocab_ok = std::min(mi.vocab, 150000);  // ordinary text token ids
       // 637 at PF8_MIN 512: a 608-row step, a 29-row tail, a decode snapshot at 640 within the 8 generated tokens
-      const int len0 = std::min((std::max(m.pf8_min, 32) + 32 + 127) / 128 * 128 - 3, std::max(32, max_ctx - 64));
+      const int len0 = std::min((std::max(q.pf8_min, 32) + 32 + 127) / 128 * 128 - 3, std::max(32, max_ctx - 64));
       const int lens[2] = {len0, 24};
       int steps = 0;
       for (int k = 0; k < 2; k++) {
@@ -513,7 +520,7 @@ int main(int argc, char** argv) {
       while (!w.running.empty()) w.finish(w.running.size() - 1, "cancelled");
       w.waiting.clear();
       printf("inferd: warm-up: %d + %d-token prompts, 8 tokens each (%d steps; PF8 %s, %s), %d pipelines created "
-             "(%.0f ms), %.2f s (WARMUP=0 disables)\n", lens[0], lens[1], steps, m.pf8_on > 0 ? "on" : "off",
+             "(%.0f ms), %.2f s (WARMUP=0 disables)\n", lens[0], lens[1], steps, q.pf8_on > 0 ? "on" : "off",
              drafter ? "DFlash2 verify" : mtp ? "MTP verify" : "no drafter", g.pso_created - p0, g.pso_ms - pms0,
              std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     }
@@ -678,7 +685,7 @@ int main(int argc, char** argv) {
             }
             const auto& g = msg.grammar;
             const int think_end = v.has("think_end") ? v["think_end"].i() : -1;
-            if (think_end < -1 || think_end >= m.cfg.vocab) throw std::runtime_error("think_end out of range");
+            if (think_end < -1 || think_end >= mi.vocab) throw std::runtime_error("think_end out of range");
             r.grammar = std::make_shared<gram::Matcher>(g, think_end);
             if (!g->loose.empty() && knob::raw(KN::INFERD_DEBUG)) {
               fprintf(stderr, "id%llu json_schema: not enforced:", (unsigned long long)id);
@@ -722,7 +729,7 @@ int main(int argc, char** argv) {
       if (sch.stat_spec_sampled_rows || sch.stat_spec_refused)
         printf("inferd: speculative sampling: %llu rows committed, %llu of them sampled on the host (nucleus beyond %d "
                "candidates); %llu sampled requests not speculated (not exact on the GPU)\n",
-               (unsigned long long)sch.stat_spec_sampled_rows, (unsigned long long)sch.stat_spec_host_rows, m.vtop_k,
+               (unsigned long long)sch.stat_spec_sampled_rows, (unsigned long long)sch.stat_spec_host_rows, m.spec_caps().vtop_k,
                (unsigned long long)sch.stat_spec_refused);
       if (sch.stat_grammar_fix)
         printf("inferd: structured output: %llu block tokens replaced by the grammar, %llu re-prefills\n",

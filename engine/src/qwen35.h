@@ -296,6 +296,8 @@ struct Qwen35Config {
     return r;
   }
   bool kv4_ok() const { return !qwen4 && !gemma && !glimmer && mtp == 0 && dh == 256; }
+  // The runtime's name for this family (core::ModelInfo::family).
+  std::string family() const { return glm ? "glm_moe_dsa" : qwen4 ? "qwen4" : gemma ? "gemma4" : glimmer ? "glimmer" : "qwen35"; }
   bool kv4_wanted(bool kv8) const {
     if (!knob::on(KN::KV4)) return false;
     if (!kv8 || !kv4_ok()) { fprintf(stderr, "KV4=1 needs KV8 and a Qwen3.5-family model with 256-dim heads: ignored\n"); return false; }
@@ -3385,7 +3387,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling {
   // The Model interface (src/model.h; refactor P10): what the runtime reads, from the members above.
   core::ModelInfo info() const override {
     core::ModelInfo i;
-    i.family = cfg.glm ? "glm_moe_dsa" : cfg.qwen4 ? "qwen4" : cfg.gemma ? "gemma4" : cfg.glimmer ? "glimmer" : "qwen35";
+    i.family = cfg.family();
     i.vocab = cfg.vocab, i.hidden = cfg.hidden, i.moe = cfg.experts != 0;
     i.exact_ctx_limited = cfg.qwen4 && !qsa_on;
     i.spill = !(cfg.qwen4 || cfg.gemma || cfg.glm);  // see the server's SPILL_DIR check
