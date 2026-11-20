@@ -1,0 +1,200 @@
+// ds_server: DeepSeek-V4.1-Flash behind inferd's engine socket protocol (tools/server.mm's header), so the unmodified
+// front end (frontend/serve.py) and benchmarks drive it. 2026-11-20, first serving version: src/dsv41_model.h with
+// continuous batching (every running sequence decodes one row per step; prompts are prefilled in chunks beside them,
+// up to step_tokens rows a step), greedy or host-sampled tokens (temperature / top_p / top_k / seed), stop ids,
+// max_tokens, cancel. No prefix cache, speculation (DSpark), structured output or logprobs yet: "vocab" is accepted and
+// ignored, other ops answer an error.
+// usage: ds_server MODEL_DIR SOCKET TABLES_JSON [max_running=32] [step_tokens=2048] [max_ctx=131072]
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <unistd.h>
+#include <deque>
+#include <list>
+#include <memory>
+#include <random>
+#include "../src/dsv41_model.h"
+
+struct Req {
+  uint64_t id = 0;
+  std::vector<int> prompt, out;
+  std::vector<int> stop;
+  int max_tokens = 16, done_pref = 0;
+  float temp = 0, top_p = 1;
+  int top_k = 0;
+  std::mt19937_64 rng;
+  std::unique_ptr<DsSeq> seq;
+  bool cancelled = false, finished = false;
+};
+
+static int sample(const float* lg, int V, Req& r) {
+  if (r.temp <= 0) { int b = 0; for (int v = 1; v < V; v++) if (lg[v] > lg[b]) b = v; return b; }
+  std::vector<int> idx(V);
+  for (int v = 0; v < V; v++) idx[v] = v;
+  const int k = r.top_k > 0 ? std::min(r.top_k, V) : V;
+  std::partial_sort(idx.begin(), idx.begin() + k, idx.end(), [&](int a, int b) { return lg[a] > lg[b]; });
+  std::vector<double> p(k);
+  double s = 0;
+  for (int i = 0; i < k; i++) { p[i] = std::exp((lg[idx[i]] - lg[idx[0]]) / r.temp); s += p[i]; }
+  double cum = 0;
+  int n = k;
+  for (int i = 0; i < k; i++) { cum += p[i] / s; if (cum >= r.top_p) { n = i + 1; break; } }
+  double tot = 0;
+  for (int i = 0; i < n; i++) tot += p[i];
+  double u = std::uniform_real_distribution<double>(0, tot)(r.rng);
+  for (int i = 0; i < n; i++) { u -= p[i]; if (u <= 0) return idx[i]; }
+  return idx[n - 1];
+}
+
+int main(int argc, char** argv) {
+  if (argc < 4) { fprintf(stderr, "usage: ds_server MODEL SOCKET TABLES [max_running=32] [step_tokens=2048] [max_ctx=131072]\n"); return 1; }
+  signal(SIGPIPE, SIG_IGN);
+  const int max_running = argc > 4 ? atoi(argv[4]) : 32, step_tokens = argc > 5 ? atoi(argv[5]) : 2048;
+  const int max_ctx = argc > 6 ? atoi(argv[6]) : 131072;
+  @autoreleasepool {
+    Gpu g("build/core.metallib");
+    Checkpoint ck(argv[1]);
+    Dsv41 m(g, ck);
+    const double t0 = CFAbsoluteTimeGetCurrent();
+    m.load(argv[3], step_tokens + max_running);
+    printf("ds_server: deepseek_v41 loaded in %.1f s; max_running %d, step_tokens %d, max_ctx %d\n",
+           CFAbsoluteTimeGetCurrent() - t0, max_running, step_tokens, max_ctx);
+    fflush(stdout);
+    unlink(argv[2]);
+    int ls = socket(AF_UNIX, SOCK_STREAM, 0);
+    sockaddr_un a{};
+    a.sun_family = AF_UNIX;
+    strncpy(a.sun_path, argv[2], sizeof a.sun_path - 1);
+    if (bind(ls, (sockaddr*)&a, sizeof a) || listen(ls, 1)) { perror("ds_server: socket"); return 1; }
+    chmod(argv[2], 0600);
+    printf("ds_server: listening on %s\n", argv[2]);
+    fflush(stdout);
+    std::vector<float> logits;
+    while (true) {
+      int fd = accept(ls, nullptr, nullptr);
+      if (fd < 0) continue;
+      std::string inbuf, outbuf;
+      std::deque<std::unique_ptr<Req>> waiting;
+      std::list<std::unique_ptr<Req>> running;
+      bool open = true;
+      auto send = [&](const std::string& s) { outbuf += s; outbuf += "\n"; };
+      auto done = [&](Req& r, const std::string& why) {
+        char b[256];
+        snprintf(b, sizeof b, "{\"id\":%llu,\"done\":\"%s\",\"p\":%zu,\"c\":%zu,\"cached\":0,\"spec\":0}", (unsigned long long)r.id,
+                 why.c_str(), r.prompt.size(), r.out.size());
+        send(b);
+      };
+      while (open) {
+        // flush output, read input (block only when idle)
+        while (!outbuf.empty()) {
+          ssize_t k = write(fd, outbuf.data(), outbuf.size());
+          if (k <= 0) { open = false; break; }
+          outbuf.erase(0, k);
+        }
+        if (!open) break;
+        pollfd p{fd, POLLIN, 0};
+        const bool idle = waiting.empty() && running.empty();
+        while (poll(&p, 1, idle ? 1000 : 0) > 0) {
+          char b[1 << 16];
+          ssize_t k = read(fd, b, sizeof b);
+          if (k <= 0) { open = false; break; }
+          inbuf.append(b, k);
+          if (!idle) break;
+          if (inbuf.find('\n') != std::string::npos) break;
+        }
+        if (!open) break;
+        size_t nl;
+        while ((nl = inbuf.find('\n')) != std::string::npos) {
+          std::string line = inbuf.substr(0, nl);
+          inbuf.erase(0, nl + 1);
+          if (line.empty()) continue;
+          json::Value v;
+          try { v = json::parse(line); } catch (...) { open = false; break; }
+          const std::string op = v.has("op") ? v["op"].s : "gen";
+          const uint64_t id = v.has("id") ? (uint64_t)v["id"].i64() : 0;
+          if (op == "vocab") continue;
+          if (op == "cancel") {
+            for (auto& r : running) if (r->id == id) r->cancelled = true;
+            for (auto& r : waiting) if (r->id == id) r->cancelled = true;
+            continue;
+          }
+          if (op != "gen") {
+            char b[160];
+            snprintf(b, sizeof b, "{\"id\":%llu,\"done\":\"%s\",\"p\":0,\"c\":0,\"cached\":0}", (unsigned long long)id,
+                     op == "stats" ? "ok" : "error: not supported by ds_server");
+            send(b);
+            continue;
+          }
+          auto r = std::make_unique<Req>();
+          r->id = id;
+          for (auto& t : v["tokens"].a) r->prompt.push_back(t.i());
+          if (v.has("max_tokens")) r->max_tokens = v["max_tokens"].i();
+          if (v.has("temperature")) r->temp = (float)v["temperature"].n;
+          if (v.has("top_p")) r->top_p = (float)v["top_p"].n;
+          if (v.has("top_k")) r->top_k = v["top_k"].i();
+          r->rng.seed(v.has("seed") ? (uint64_t)v["seed"].i64() : std::random_device{}());
+          if (v.has("stop")) for (auto& t : v["stop"].a) if (t.type != json::Value::Arr) r->stop.push_back(t.i());
+          if (r->prompt.empty() || (int)r->prompt.size() + r->max_tokens > max_ctx) {
+            Req& q = *r;
+            done(q, r->prompt.empty() ? "error: empty prompt" : "error: prompt plus max_tokens exceeds max_context");
+            continue;
+          }
+          waiting.push_back(std::move(r));
+        }
+        // drop cancelled, admit
+        for (auto it = running.begin(); it != running.end();) {
+          if ((*it)->cancelled) { done(**it, "cancelled"); it = running.erase(it); } else ++it;
+        }
+        for (auto it = waiting.begin(); it != waiting.end();) {
+          if ((*it)->cancelled) { done(**it, "cancelled"); it = waiting.erase(it); } else ++it;
+        }
+        while (!waiting.empty() && (int)running.size() < max_running) {
+          auto r = std::move(waiting.front());
+          waiting.pop_front();
+          r->seq = std::make_unique<DsSeq>();
+          m.init_seq(*r->seq, (int)r->prompt.size() + r->max_tokens + 8);
+          running.push_back(std::move(r));
+        }
+        if (running.empty()) continue;
+        // one step: decode rows first, then prefill chunks up to the budget
+        std::vector<Dsv41::Item> items;
+        std::vector<Req*> who;
+        int budget = step_tokens;
+        for (auto& r : running)
+          if (r->done_pref == (int)r->prompt.size()) { items.push_back({r->seq.get(), {r->out.back()}}); who.push_back(r.get()); budget--; }
+        for (auto& r : running) {
+          if (r->done_pref == (int)r->prompt.size() || budget <= 0) continue;
+          const int k = std::min(budget, (int)r->prompt.size() - r->done_pref);
+          items.push_back({r->seq.get(), std::vector<int>(r->prompt.begin() + r->done_pref, r->prompt.begin() + r->done_pref + k)});
+          who.push_back(r.get());
+          budget -= k;
+        }
+        if (items.empty()) continue;
+        logits.resize(items.size() * (size_t)m.V);
+        m.step(items, logits.data());
+        for (size_t i = 0; i < items.size(); i++) {
+          Req& r = *who[i];
+          if (r.done_pref < (int)r.prompt.size()) {
+            r.done_pref += (int)items[i].toks.size();
+            if (r.done_pref < (int)r.prompt.size()) continue;
+          }
+          const int t = sample(logits.data() + i * (size_t)m.V, m.V, r);
+          r.out.push_back(t);
+          char b[96];
+          snprintf(b, sizeof b, "{\"id\":%llu,\"t\":[%d]}", (unsigned long long)r.id, t);
+          send(b);
+          const bool stop = std::find(r.stop.begin(), r.stop.end(), t) != r.stop.end();
+          if (stop || (int)r.out.size() >= r.max_tokens) { done(r, stop ? "stop" : "length"); r.finished = true; }
+        }
+        for (auto it = running.begin(); it != running.end();) {
+          if ((*it)->finished) it = running.erase(it); else ++it;
+        }
+      }
+      close(fd);
+      printf("ds_server: client disconnected\n");
+      fflush(stdout);
+    }
+  }
+  return 0;
+}

@@ -517,3 +517,53 @@ kernel void ds_copy16(device const ushort* src [[buffer(0)]], device ushort* dst
                       uint i [[thread_position_in_grid]]) {
   if ((int)i < p.n) dst[i] = src[i];
 }
+
+// Index scores through a GEMM per head (prefill): acc[t, j] (+)= w[t, h] * relu(s[t, j]) where s = iq_h . ik^T (bf16
+// from the MLX GEMM). On the last head, rows j >= (pos0 + t + 1) / ratio become -inf.
+struct DsIdxAccArgs { int T, G, heads, h, ratio, pos0; };
+kernel void ds_index_accum(device const bfloat* s [[buffer(0)]], device const float* w [[buffer(1)]], device float* acc [[buffer(2)]],
+                           constant DsIdxAccArgs& p [[buffer(3)]], uint2 gid [[thread_position_in_grid]]) {
+  const int j = gid.x, t = gid.y;
+  if (j >= p.G || t >= p.T) return;
+  const size_t o = (size_t)t * p.G + j;
+  float v = (p.h == 0 ? 0.f : acc[o]) + max(float(s[o]), 0.f) * w[(size_t)t * p.heads + p.h];
+  if (p.h == p.heads - 1 && j >= (p.pos0 + t + 1) / p.ratio) v = -INFINITY;
+  acc[o] = v;
+}
+
+// ds_attn3: ds_attn2 with one simdgroup per (head, row) and no threadgroup barriers: each lane holds 16 of the 512
+// dims, a key's score is one simd_sum. Threadgroup = 8 simdgroups = 8 heads of one row; grid (heads / 8, T).
+kernel void ds_attn3(device const bfloat* q [[buffer(0)]], device const bfloat* win [[buffer(1)]],
+                     device const bfloat* comp [[buffer(2)]], device const float* sinks [[buffer(3)]],
+                     device bfloat* out [[buffer(4)]], device const int* sel [[buffer(5)]], constant DsAttn2Args& p [[buffer(6)]],
+                     uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                     uint lane [[thread_index_in_simdgroup]]) {
+  const int h = tg.x * 8 + sg, t = tg.y, pos = p.pos0 + t;
+  if (h >= p.heads) return;
+  device const bfloat* qr = q + ((size_t)t * p.heads + h) * p.D + lane * 16;
+  float qv[16], o[16];
+  for (int i = 0; i < 16; i++) { qv[i] = float(qr[i]) * p.scale; o[i] = 0.f; }
+  float mx = sinks[h], den = 1.f;
+  auto visit = [&](device const bfloat* k) {
+    device const bfloat* kr = k + lane * 16;
+    float kv[16], d = 0.f;
+    for (int i = 0; i < 16; i++) { kv[i] = float(kr[i]); d += qv[i] * kv[i]; }
+    const float s = simd_sum(d);
+    const float nm = max(mx, s), c = exp(mx - nm), e = exp(s - nm);
+    den = den * c + e;
+    for (int i = 0; i < 16; i++) o[i] = o[i] * c + e * kv[i];
+    mx = nm;
+  };
+  const int w0 = max(p.wbase, pos - p.W + 1);
+  for (int j = w0; j <= pos; j++) visit(win + (size_t)(j - p.wbase) * p.D);
+  if (p.K > 0) {
+    device const int* sl = sel + (size_t)t * p.K;
+    for (int k = 0; k < p.K; k++) {
+      const int g = sl[k];
+      if (g >= 0) visit(comp + (size_t)g * p.D);
+    }
+  }
+  device bfloat* op = out + ((size_t)t * p.heads + h) * p.D + lane * 16;
+  const float inv = 1.f / den;
+  for (int i = 0; i < 16; i++) op[i] = bfloat(o[i] * inv);
+}

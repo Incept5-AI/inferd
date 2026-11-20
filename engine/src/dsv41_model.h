@@ -68,6 +68,13 @@ inline std::vector<float> ds_rope_freqs(const Dsv41Config& c, bool yarn) {
   return f;
 }
 
+// MLX steel GEMM parameters (as src/qwen35.h's MlxGemmParams)
+struct DsGemmParams {
+  int M, N, K, lda, ldb, ldd, tiles_n, tiles_m;
+  int64_t batch_stride_a, batch_stride_b, batch_stride_d;
+  int swizzle_log, gemm_k_iterations_aligned, batch_ndim;
+};
+
 struct DsSeq {
   int pos = 0, cap = 0;                 // tokens already cached; capacity in tokens
   std::vector<int> hist;                // every token so far (Engram)
@@ -334,10 +341,14 @@ struct Dsv41 {
               const int Gs = s.G[c.kv_src[l]];
               if (Gs > 0) {
                 sc[i] = g.alloc((size_t)T * Gs * 4);
-                struct { int T, G, heads, Di, ratio, pos0; } sa_{T, Gs, IH, DI, ratio, s.pos};
-                e.k("ds_index_score").buf(0, iq.at((size_t)ro[i] * IH * DI * 2)).buf(1, s.idxk[c.kv_src[l]])
-                    .buf(2, wpf.at((size_t)ro[i] * IH * 4)).buf(3, sc[i]).args(4, sa_);
-                e.threads(MTLSizeMake(Gs, T, 1), MTLSizeMake(64, 1, 1));
+                if (T >= gemm_rows && !getenv("DS_NAIVE_INDEX")) index_scores_gemm(e, iq.at((size_t)ro[i] * IH * DI * 2), s.idxk[c.kv_src[l]],
+                                                           wpf.at((size_t)ro[i] * IH * 4), sc[i], T, Gs, ratio, s.pos);
+                else {
+                  struct { int T, G, heads, Di, ratio, pos0; } sa_{T, Gs, IH, DI, ratio, s.pos};
+                  e.k("ds_index_score").buf(0, iq.at((size_t)ro[i] * IH * DI * 2)).buf(1, s.idxk[c.kv_src[l]])
+                      .buf(2, wpf.at((size_t)ro[i] * IH * 4)).buf(3, sc[i]).args(4, sa_);
+                  e.threads(MTLSizeMake(Gs, T, 1), MTLSizeMake(64, 1, 1));
+                }
               }
             }
           }
@@ -358,9 +369,15 @@ struct Dsv41 {
             const bool has_sel = ratio > 0 && selsrc[i] == c.idx_src[l] && s.G[c.kv_src[l]] > 0;
             struct { int heads, D, W, K, pos0, wbase; float scale; } aa{NH, D, c.window, has_sel ? KSEL : 0, s.pos, s.pos - np,
                                                                           1.f / std::sqrt((float)D)};
-            e.k("ds_attn2").buf(0, q.at((size_t)ro[i] * NH * D * 2)).buf(1, wb).buf(2, ratio > 0 ? s.comp[c.kv_src[l]] : dummy)
-                .buf(3, y.sinks).buf(4, att.at((size_t)ro[i] * NH * D * 2)).buf(5, has_sel ? selb[i] : dummy).args(6, aa);
-            e.groups(MTLSizeMake(NH, T, 1), MTLSizeMake(256, 1, 1));
+            if (attn3) {  // one simdgroup per (head, row), no barriers
+              e.k("ds_attn3").buf(0, q.at((size_t)ro[i] * NH * D * 2)).buf(1, wb).buf(2, ratio > 0 ? s.comp[c.kv_src[l]] : dummy)
+                  .buf(3, y.sinks).buf(4, att.at((size_t)ro[i] * NH * D * 2)).buf(5, has_sel ? selb[i] : dummy).args(6, aa);
+              e.groups(MTLSizeMake((NH + 7) / 8, T, 1), MTLSizeMake(256, 1, 1));
+            } else {
+              e.k("ds_attn2").buf(0, q.at((size_t)ro[i] * NH * D * 2)).buf(1, wb).buf(2, ratio > 0 ? s.comp[c.kv_src[l]] : dummy)
+                  .buf(3, y.sinks).buf(4, att.at((size_t)ro[i] * NH * D * 2)).buf(5, has_sel ? selb[i] : dummy).args(6, aa);
+              e.groups(MTLSizeMake(NH, T, 1), MTLSizeMake(256, 1, 1));
+            }
             const int keep = std::min(np + T, c.window - 1);  // the window the next step needs
             copy16(e, wb.at((size_t)(np + T - keep) * D * 2), s.win[l], (size_t)keep * D);
           }
@@ -438,6 +455,26 @@ struct Dsv41 {
       memcpy(out + (size_t)base * V, lg.ptr<float>(), (size_t)m * V * 4);
     }
     for (int i = 0; i < n; i++) items[i].s->pos += ro[i + 1] - ro[i];
+  }
+
+  bool attn3 = !getenv("DS_ATTN2");  // DS_ATTN2=1: the first (barrier per key) attention kernel
+  int gemm_rows = getenv("DS_INDEX_GEMM_ROWS") ? atoi(getenv("DS_INDEX_GEMM_ROWS")) : 16;
+  // Index scores of T query rows against Gs keys: one MLX bf16 GEMM per index head into a [T, Gs] bf16 tile, then a
+  // ReLU-weighted accumulate into the f32 scores (the last head applies the visibility mask).
+  void index_scores_gemm(Enc& e, const BufRef& iqr, const BufRef& keys, const BufRef& wr, const BufRef& out, int T, int Gs,
+                         int ratio, int pos0) {
+    BufRef tile = g.alloc((size_t)T * Gs * 2);
+    const int BM = 64, BN = 128, BK = 256;
+    DsGemmParams gp{T, Gs, DI, IH * DI, DI, Gs, (Gs + BN - 1) / BN, (T + BM - 1) / BM, 0, 0, 0, 0, DI / BK, 0};
+    auto pso = g.pso_fc("mlx_gemm_bf16_nt_bm64_bn128_bk256", {{10, false}, {100, false}, {110, false}, {200, T % BM == 0},
+                                                              {201, Gs % BN == 0}, {202, DI % BK == 0}});
+    for (int h = 0; h < IH; h++) {
+      e.k(pso).buf(0, iqr.at((size_t)h * DI * 2)).buf(1, keys).buf(3, tile).args(4, gp);
+      e.groups(MTLSizeMake(gp.tiles_n, gp.tiles_m, 1), MTLSizeMake(256, 1, 1));
+      struct { int T, G, heads, h, ratio, pos0; } aa{T, Gs, IH, h, ratio, pos0};
+      e.k("ds_index_accum").buf(0, tile).buf(1, wr).buf(2, out).args(3, aa);
+      e.threads(MTLSizeMake(Gs, T, 1), MTLSizeMake(256, 1, 1));
+    }
   }
 
   // Engram rows of every row of the step (hash ids on the host, rows pread from the table), then gate and add.
