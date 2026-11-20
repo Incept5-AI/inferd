@@ -994,3 +994,16 @@ kernel void g5s_mla_mq(device const bfloat* qlat [[buffer(0)]], device const bfl
   const float inv = 1.f / l;
   for (int j = 0; j < 16; j++) o[j] = bfloat(acc[j] * inv);
 }
+
+// Prefill MoE combine over expert-sorted outputs (moe_sort + MLX's gathered qmm): out[t][d] = bf16(sum_k w[t][k] *
+// y[inv[t*K+k]][d]) + shared[t][d], the same rounding as g5m_comb / g5_moe_out. a.T rows, a.D, a.H = top_k.
+kernel void g5_comb_sorted(device const bfloat* y [[buffer(0)]], device const float* w [[buffer(1)]],
+                           device const int* inv [[buffer(2)]], device const bfloat* shared [[buffer(3)]],
+                           device bfloat* out [[buffer(4)]], constant G5Args& a [[buffer(5)]],
+                           uint2 gid [[thread_position_in_grid]]) {
+  const int d = gid.x, t = gid.y;
+  if (d >= a.D || t >= a.T) return;
+  float v = 0.f;
+  for (int k = 0; k < a.H; k++) v += w[(size_t)t * a.H + k] * float(y[(size_t)inv[(size_t)t * a.H + k] * a.D + d]);
+  out[(size_t)t * a.D + d] = bfloat(float(bfloat(v)) + float(shared[(size_t)t * a.D + d]));
+}

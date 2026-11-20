@@ -49,11 +49,18 @@ int main(int argc, char** argv) {
         return now() - t0;
       };
       one(1, 1024);
-      for (auto& [B, T] : runs) {
-        const double dt = one(B, T);
-        printf("{\"engine\": \"inferd glm5f\", \"B\": %d, \"T\": %d, \"chunk\": %d, \"s\": %.2f, \"tok_s\": %.1f}\n", B, T, chunk, dt, B * T / dt);
-        fflush(stdout);
-        m.prof_dump("prefill");
+      // G5_SKIPS="-;kda;attn,idx;...": repeat every run per skip set (G5Engine::on; "-" = nothing skipped)
+      std::vector<std::string> sets{getenv("G5_SKIP") ? getenv("G5_SKIP") : "-"};
+      if (getenv("G5_SKIPS")) { sets.clear(); std::string a = getenv("G5_SKIPS");
+        for (size_t i = 0; i <= a.size();) { size_t j = a.find(';', i); if (j == std::string::npos) j = a.size(); sets.push_back(a.substr(i, j - i)); i = j + 1; } }
+      for (auto& set : sets) {
+        G5Engine::skip() = set == "-" ? "" : "," + set + ",";
+        for (auto& [B, T] : runs) {
+          const double dt = one(B, T);
+          printf("{\"engine\": \"inferd glm5f\", \"B\": %d, \"T\": %d, \"chunk\": %d, \"skip\": \"%s\", \"s\": %.2f, \"tok_s\": %.1f}\n", B, T, chunk, set.c_str(), dt, B * T / dt);
+          fflush(stdout);
+          m.prof_dump("prefill");
+        }
       }
     }
     return 0;
