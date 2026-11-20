@@ -24,14 +24,29 @@ static std::vector<int> int_list(const char* s) {
   return v;
 }
 
+#include <mach/mach_time.h>
+static double host_s() {  // CACurrentMediaTime's clock (mach_absolute_time in seconds), the base of GPUStartTime
+  static mach_timebase_info_data_t tb = [] { mach_timebase_info_data_t t; mach_timebase_info(&t); return t; }();
+  return (double)mach_absolute_time() * tb.numer / tb.denom * 1e-9;
+}
 static double run(Gpu& g, Qwen35& m, int T, int S) {
   id<MTLCommandBuffer> cb = [g.queue commandBuffer];
   const uint64_t d0 = Enc::dispatches;
+  const double h0 = host_s();
   m.encode_step(cb, T, S);
   if (getenv("COUNT_DISPATCHES")) fprintf(stderr, "dispatches per step: %llu\n", (unsigned long long)(Enc::dispatches - d0));
+  const double h1 = host_s();
   [cb commit];
   [cb waitUntilCompleted];
+  const double h2 = host_s();
   if (cb.error) { fprintf(stderr, "step: %s\n", cb.error.localizedDescription.UTF8String); exit(1); }
+  // STEP_TIMES=1: where a step's wall time goes (host clock; GPUStart/End are on the same CACurrentMediaTime base):
+  // encode, commit -> kernel start (driver), kernel start -> GPU start (scheduling / residency), GPU, GPU end -> wake.
+  static const bool st = getenv("STEP_TIMES") && atoi(getenv("STEP_TIMES"));
+  if (st)
+    fprintf(stderr, "step T=%d: encode %.1f ms, commit->kernel %.1f, kernel->gpu %.1f, gpu %.1f, gpu end->wake %.1f, wall %.1f\n", T,
+            (h1 - h0) * 1e3, (cb.kernelStartTime - h1) * 1e3, (cb.GPUStartTime - cb.kernelStartTime) * 1e3,
+            (cb.GPUEndTime - cb.GPUStartTime) * 1e3, (h2 - cb.GPUEndTime) * 1e3, (h2 - h0) * 1e3);
   return cb.GPUEndTime - cb.GPUStartTime;
 }
 
