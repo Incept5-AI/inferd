@@ -9,6 +9,12 @@
 #      real-text sequences 1-3 at this length (0.999 / 0.01 for <= 48-token prompts), cos >= 0.99 / KL <= 0.05 on the
 #      repetitive sequence 0). 256 and 1536 rows reach the
 #      large-M prefill kernels the macOS 26 target broke (build.sh); 24-token prompts never did.
+#      Each chunk runs twice: with one command buffer per step (CB_SPLIT=0, the tools' default) and with the server's
+#      encoding (CB_SPLIT=16: a buffer committed every 16 layers), which the gate never ran before 2026-11-20 (P3); the
+#      log notes whether the two gave the same bytes. "Chunk 1" advances the 4 sequences together, so its steps are
+#      M = 4 rows (W4A8 under the default preset), not single-row decode: gate/gate.py quality's c1 path (2 sequences
+#      per step, qmv4) is the decode path. The mlx_lm reference is computed once (gate/refs/lastref.py, the same
+#      computation `ref_logits.py compare` runs inline) and every chunk is compared with `compare-bin`.
 #   3. decode_test bench 1,16,64 at 2048 (recorded; compare with the previous release by hand). Skipped, with a note,
 #      when Metal's GPU budget is under 40 GiB (64 x 2048 does not fit there).
 #   4. spec_test: speculative output equals plain decode (with DRAFT), on the short prompts. spec_test exits 3 on a
@@ -52,11 +58,17 @@ for t in test_hardening test_structured test_tools test_stream test_image_decode
   step "front end: $t" zsh -c "cd frontend && $PY $t.py"
 done
 step "logits gate fails on bad logits (fixtures)" $PY tools/test_ref_logits.py
+step "licence notices (kernels that copy third-party code are named in NOTICE)" $PY gate/gate.py notice
 T=$(mktemp -d)
 step "reference tokens: 4 x 2048 (seq 0 repetitive, 1-3 real text)" $PY tools/ref_logits.py make "$M" $T/toks.txt 4 2048
+step "reference logits (mlx_lm, once)" $PY gate/refs/lastref.py "$M" $T/toks.txt $T/ref.bin
 for c in 1 24 256 1536; do
-  step "logits, chunk $c" ./build/decode_test check "$M" $T/toks.txt $T/eng.bin $c
-  step "compare, chunk $c" $PY tools/ref_logits.py compare "$M" $T/toks.txt $T/eng.bin
+  for cb in 0 16; do
+    step "logits, chunk $c, CB_SPLIT=$cb" env CB_SPLIT=$cb ./build/decode_test check "$M" $T/toks.txt $T/eng$cb.bin $c
+    step "compare, chunk $c, CB_SPLIT=$cb" $PY tools/ref_logits.py compare-bin $T/toks.txt $T/ref.bin $T/eng$cb.bin
+  done
+  cmp -s $T/eng0.bin $T/eng16.bin && note "   chunk $c: CB_SPLIT 0 and 16 byte-identical" \
+    || note "   chunk $c: CB_SPLIT 0 and 16 differ in bytes (both passed the reference compare)"
 done
 BUDGET=$(./build/decode_test budget 2>/dev/null || echo 0)
 echo "gpu budget: $BUDGET GiB" >> $LOG

@@ -1,0 +1,148 @@
+"""Host tests for the gate harness (no GPU, no model): python gate/tests/test_gate.py [-v]
+GATE_QB=<results/quality-baseline-2026-11-20> also checks that the 20 Nov 27B tables re-derive byte for byte."""
+import importlib
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+
+import numpy as np
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+GATE = os.path.dirname(HERE)
+ENGINE = os.path.dirname(GATE)
+sys.path.insert(0, GATE)
+import criteria  # noqa: E402
+import refcache  # noqa: E402
+
+
+def rand_logits(n, V, seed, scale=3.0):
+    r = np.random.default_rng(seed)
+    return (r.standard_normal((n, V)) * scale).astype(np.float32)
+
+
+class Metrics(unittest.TestCase):
+    def test_score_block_matches_direct(self):
+        x0, xc = rand_logits(5, 300, 1), rand_logits(5, 300, 2)
+        nxt = np.array([3, 7, -1, 10, 299])
+        m = criteria.score_block(x0, xc, nxt)
+        for i in range(5):
+            p = np.exp(x0[i].astype(np.float64) - x0[i].max()); p /= p.sum()
+            q = np.exp(xc[i].astype(np.float64) - xc[i].max()); q /= q.sum()
+            self.assertAlmostEqual(m["kl"][i], float((p * np.log(p / q)).sum()), places=10)
+            if nxt[i] >= 0:
+                self.assertAlmostEqual(m["nll0"][i], -np.log(p[nxt[i]]), places=10)
+            else:
+                self.assertTrue(np.isnan(m["nllc"][i]))
+            self.assertAlmostEqual(m["margin"][i], float(x0[i, m["top0"][i]]) - float(x0[i, m["topc"][i]]), places=12)
+
+    def test_identical_is_zero(self):
+        x = rand_logits(4, 100, 3)
+        m = criteria.score_block(x, x.copy(), np.array([1, 2, 3, -1]))
+        self.assertTrue(np.allclose(m["kl"], 0, atol=1e-12))
+        self.assertTrue((m["top0"] == m["topc"]).all())
+
+    def test_coarse_kl_lower_bound(self):
+        x0 = rand_logits(6, 2000, 4)
+        xc = x0 + rand_logits(6, 2000, 5, 0.3)
+        full = criteria.score_block(x0, xc, np.full(6, -1))["kl"]
+        for K in (8, 64, 512):
+            idx, lp, tail = criteria.topk_pack(x0, K)
+            c = criteria.coarse_kl(idx, lp, tail, xc)
+            self.assertTrue((c <= full + 1e-9).all(), (K, c, full))
+            self.assertTrue((c >= -1e-12).all())
+        idx, lp, tail = criteria.topk_pack(x0, 2000)  # K = V: the partition is the vocabulary
+        self.assertTrue(np.allclose(criteria.coarse_kl(idx, lp, tail, xc), full, atol=1e-6))
+
+    def test_bootstrap_reproducible_and_brackets(self):
+        r = np.random.default_rng(0)
+        d = r.standard_normal(1200) * 0.1 + 0.5
+        s = np.repeat(np.arange(12), 100)
+        a = criteria.boot(d, s, np.random.default_rng(0))
+        b = criteria.boot(d, s, np.random.default_rng(0))
+        self.assertEqual(a, b)
+        self.assertLess(a[1], a[0])
+        self.assertLess(a[0], a[2])
+
+    def test_poisson_quantile(self):
+        self.assertEqual(criteria.poisson_q(1.0, 0.99), 4)
+        self.assertEqual(criteria.poisson_q(0.0, 0.99), 0)
+
+    def _positions(self, kl, seed):
+        r = np.random.default_rng(seed)
+        n = len(kl)
+        top0 = r.integers(0, 50, n)
+        return dict(seq=np.repeat(np.arange(12), n // 12), pos=np.tile(np.arange(n // 12), 12), kl=kl, top0=top0,
+                    topc=top0.copy(), margin=np.zeros(n), nll0=np.ones(n), nllc=np.ones(n), cos=np.ones(n))
+
+    def test_verdict_separates(self):
+        r = np.random.default_rng(1)
+        base = np.exp(r.standard_normal(1200) * 2 - 9)
+        r1 = self._positions(base, 1)
+        same = self._positions(base * np.exp(r.standard_normal(1200) * 0.1), 2)
+        worse = self._positions(base * 3.0, 3)
+        tau = 1.0
+        band = criteria.band_stats(r1, [], tau)
+        self.assertTrue(criteria.verdict(same, r1, band, tau)["pass"])
+        v = criteria.verdict(worse, r1, band, tau)
+        self.assertFalse(v["pass"])
+        self.assertFalse(v["checks"]["median"])
+
+
+class QB(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get("GATE_QB"), "set GATE_QB to results/quality-baseline-2026-11-20")
+    def test_reproduces_tables(self):
+        import gate
+        self.assertEqual(gate.reproduce_qb(os.environ["GATE_QB"]), 0)
+
+
+class Shims(unittest.TestCase):
+    def test_import_is_moved_module(self):
+        sys.path.insert(0, os.path.join(ENGINE, "tools"))
+        for name in ("ref_logits", "tie_check"):
+            sys.modules.pop(name, None)
+            m = importlib.import_module(name)
+            self.assertTrue(m.__file__.endswith(os.path.join("gate", "refs", name + ".py")), m.__file__)
+        import ref_logits
+        self.assertEqual(len(ref_logits.corpus()), 4)  # the checkout's texts found from the new location
+
+    def test_script_runs_moved_file(self):
+        p = subprocess.run([sys.executable, os.path.join(ENGINE, "tools", "ref_logits.py"), "--help"],
+                           capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0)
+        self.assertIn("compare-bin", p.stdout)
+
+
+class Cache(unittest.TestCase):
+    def test_ckpt_id_and_import(self):
+        with tempfile.TemporaryDirectory() as d:
+            m = os.path.join(d, "model")
+            os.makedirs(m)
+            json.dump({"model_type": "x"}, open(os.path.join(m, "config.json"), "w"))
+            hdr = json.dumps({"a": {"dtype": "F32", "shape": [2], "data_offsets": [0, 8]}}).encode()
+            with open(os.path.join(m, "model.safetensors"), "wb") as f:
+                f.write(len(hdr).to_bytes(8, "little") + hdr + b"\0" * 8)
+            cid = refcache.ckpt_id(m)
+            self.assertEqual(len(cid), 16)
+            toks = os.path.join(d, "t.txt")
+            open(toks, "w").write("1 3\n1 2 3\n")
+            ref = os.path.join(d, "ref.bin")
+            np.zeros((1, 5), np.float32).tofile(ref)
+            old = refcache.ROOT
+            refcache.ROOT = os.path.join(d, "cache")
+            try:
+                e = refcache.import_bin(m, toks, "last:mlx_lm", ref)
+                self.assertEqual(refcache.lookup(m, toks, "last:mlx_lm"), e)
+                self.assertEqual(refcache.verify(e), [])
+                open(os.path.join(e, "last.bin"), "ab").write(b"x")
+                self.assertEqual(refcache.verify(e), ["last.bin"])
+                json.dump({"model_type": "y"}, open(os.path.join(m, "config.json"), "w"))
+                self.assertNotEqual(refcache.ckpt_id(m), cid)  # a changed config is a different checkpoint
+            finally:
+                refcache.ROOT = old
+
+
+if __name__ == "__main__":
+    unittest.main()
