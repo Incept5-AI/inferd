@@ -26,6 +26,7 @@ struct Req {
   std::mt19937_64 rng;
   std::unique_ptr<DsSeq> seq;
   bool cancelled = false, finished = false;
+  int stop_tok = -1;
 };
 
 static int sample(const float* lg, int V, Req& r) {
@@ -82,8 +83,9 @@ int main(int argc, char** argv) {
       auto send = [&](const std::string& s) { outbuf += s; outbuf += "\n"; };
       auto done = [&](Req& r, const std::string& why) {
         char b[256];
-        snprintf(b, sizeof b, "{\"id\":%llu,\"done\":\"%s\",\"p\":%zu,\"c\":%zu,\"cached\":0,\"spec\":0}", (unsigned long long)r.id,
-                 why.c_str(), r.prompt.size(), r.out.size());
+        snprintf(b, sizeof b, "{\"id\":%llu,\"done\":\"%s\",\"p\":%zu,\"c\":%zu,\"cached\":0,\"spec\":0%s}", (unsigned long long)r.id,
+                 why.c_str(), r.prompt.size(), r.out.size() + (r.stop_tok >= 0 ? 1 : 0),
+                 r.stop_tok >= 0 ? (",\"stop_tok\":" + std::to_string(r.stop_tok)).c_str() : "");
         send(b);
       };
       while (open) {
@@ -182,11 +184,17 @@ int main(int argc, char** argv) {
           }
           const int t = sample(logits.data() + i * (size_t)m.V, m.V, r);
           r.out.push_back(t);
-          char b[96];
-          snprintf(b, sizeof b, "{\"id\":%llu,\"t\":[%d]}", (unsigned long long)r.id, t);
-          send(b);
           const bool stop = std::find(r.stop.begin(), r.stop.end(), t) != r.stop.end();
-          if (stop || (int)r.out.size() >= r.max_tokens) { done(r, stop ? "stop" : "length"); r.finished = true; }
+          if (!stop) {  // a stop id is not a token of the reply: it goes in the done event (as tools/server.mm)
+            char b[96];
+            snprintf(b, sizeof b, "{\"id\":%llu,\"t\":[%d]}", (unsigned long long)r.id, t);
+            send(b);
+          }
+          if (stop || (int)r.out.size() >= r.max_tokens) {
+            if (stop) { r.out.pop_back(); r.stop_tok = t; }
+            done(r, stop ? "stop" : "length");
+            r.finished = true;
+          }
         }
         for (auto it = running.begin(); it != running.end();) {
           if ((*it)->finished) { m.free_seq(*(*it)->seq); it = running.erase(it); } else ++it;
