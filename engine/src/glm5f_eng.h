@@ -23,6 +23,7 @@ struct G5Engine {
   G5Engine(Glm5Flash& m, int nslot, int cap, int Rmax) : m(m), g(m.g), nslot(nslot), cap(cap), capP(cap / 4), Rmax(Rmax) {
     const int C = m.Hl * m.Dl;
     NL = getenv("G5_LAYERS") ? std::min(atoi(getenv("G5_LAYERS")), m.L) : m.L;
+    m.qa8_reserve(Rmax, std::max({m.inter, m.Hm * m.dv, m.D, 8192}));  // widest K of a dense projection (QA8 scratch)
     for (int i = 0; i < NL; i++) {
       Ly.push_back(m.load_layer(i));
       if (m.linear[i]) {
@@ -247,12 +248,18 @@ struct G5Engine {
             m.mm(e, xn, y.iw.q, iwb, R);
             G5Step ss = st;
             ss.eps = 1.f / std::sqrt(32.f) / std::sqrt(128.f);
-            if (on("idx")) {
+            static const bool idx_mma = !getenv("G5_IDX_SCALAR");
+            if (on("idx") && idx_mma) {  // tensor-op scores: 4 rows x 32 pools a threadgroup
+              e.k("g5s_idx_mma").buf(0, iqb).buf(1, pools[li]).buf(2, iwb).buf(3, isc).buf(4, rs).buf(5, rp).buf(6, sq).args(7, ss);
+              e.groups(S3((capP + 31) / 32, (R + 3) / 4), S3(128));
+            } else if (on("idx")) {
               e.k("g5s_idx_score").buf(0, iqb).buf(1, pools[li]).buf(2, iwb).buf(3, isc).buf(4, rs).buf(5, rp).buf(6, sq).args(7, ss);
               e.threads(S3(capP, R), S3(256));
             }
-            e.k("g5s_idx_top").buf(0, isc).buf(1, isel).buf(2, rp).args(3, st);
-            e.groups(S3(R), S3(256));
+            if (on("idxtop")) {
+              e.k("g5s_idx_top").buf(0, isc).buf(1, isel).buf(2, rp).args(3, st);
+              e.groups(S3(R), S3(256));
+            }
           }
           if (small) {  // one per-head GEMV kernel instead of H matmul dispatches
             char nm[16];
@@ -273,7 +280,8 @@ struct G5Engine {
             static const int mma = getenv("G5_MMA") ? atoi(getenv("G5_MMA")) : 16;  // 0: g5s_mla_mq everywhere
             if (on("attn") && mma && R >= 64) {  // prefill-sized steps: one threadgroup per row, all heads, tensor ops
               char nm[24];
-              snprintf(nm, sizeof nm, "g5s_mla_mma%d", mma);
+              static const bool plo = !getenv("G5_MMA_P16") || atoi(getenv("G5_MMA_P16")) == 0;  // P hi/lo split (default)
+              snprintf(nm, sizeof nm, "g5s_mla_mma%d%s", mma, plo ? "p" : "");
               e.k(nm).buf(0, qlat).buf(1, lat[li]).buf(2, olat).buf(3, isel).buf(4, rs).buf(5, rp).buf(6, sq).args(7, sa);
               e.groups(S3(R), S3(mma * 32));
             } else if (on("attn")) {

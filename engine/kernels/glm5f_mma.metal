@@ -16,7 +16,7 @@ using DT2 = dextents<int32_t, 2>;
 struct G5Seq { int slot, p0, r0, n; };
 struct G5Step { int R, NS, C, H, cap, capP; float eps; };
 
-template <int NSG>
+template <int NSG, bool PLO>
 kernel void g5s_mla_mma(device const bfloat* qlat [[buffer(0)]], device const bfloat* cache [[buffer(1)]],
                         device bfloat* out [[buffer(2)]], device const uchar* sel [[buffer(3)]],
                         device const int* rs [[buffer(4)]], device const int* rp [[buffer(5)]],
@@ -28,7 +28,7 @@ kernel void g5s_mla_mma(device const bfloat* qlat [[buffer(0)]], device const bf
   const int pos = rp[r];
   threadgroup bfloat Ksh[KB][KP];
   threadgroup float Ssh[H][SP];
-  threadgroup bfloat Psh[H][PP];
+  threadgroup bfloat Psh[H][PP], Plo[H][PP];  // P = Psh + Plo (bf16 hi/lo split: P V at ~fp32 precision)
   threadgroup float fac[H], lsum[H];
   threadgroup int wins[576];
   threadgroup atomic_int nw_;
@@ -50,6 +50,7 @@ kernel void g5s_mla_mma(device const bfloat* qlat [[buffer(0)]], device const bf
                                                       array<int32_t, 2>{1, a.R * L});
   auto tK = tensor<threadgroup bfloat, DT2, tensor_inline>(&Ksh[0][0], DT2(L, KB), array<int32_t, 2>{1, KP});
   auto tP = tensor<threadgroup bfloat, DT2, tensor_inline>(&Psh[0][0], DT2(KB, H), array<int32_t, 2>{1, PP});
+  auto tPl = tensor<threadgroup bfloat, DT2, tensor_inline>(&Plo[0][0], DT2(KB, H), array<int32_t, 2>{1, PP});
   constexpr auto dqk = matmul2d_descriptor(H, KB, L, false, true, false);
   matmul2d<dqk, execution_simdgroups<NSG>> qk;
   constexpr auto dpv = matmul2d_descriptor(H, L, KB, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
@@ -100,7 +101,9 @@ kernel void g5s_mla_mma(device const bfloat* qlat [[buffer(0)]], device const bf
       for (int j = 0; j < KPL; j++) {
         const float p = v[j] == -INFINITY ? 0.f : exp2(v[j] - mn);
         ps += p;
-        Psh[srow][scol + j * LPR] = bfloat(p);
+        const bfloat ph = bfloat(p);
+        Psh[srow][scol + j * LPR] = ph;
+        Plo[srow][scol + j * LPR] = bfloat(p - float(ph));
       }
       for (int o = 1; o < LPR; o <<= 1) ps += simd_shuffle_xor(ps, o);
       l = l * c + ps;
@@ -111,6 +114,7 @@ kernel void g5s_mla_mma(device const bfloat* qlat [[buffer(0)]], device const bf
     for (uint16_t i = 0; i < O.get_capacity(); ++i)
       if (O.is_valid_element(i)) O[i] *= fac[O.get_multidimensional_index(i)[1]];
     pv.run(tP, tK, O);
+    if (PLO) pv.run(tPl, tK, O);
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
   if (scol == 0) lsum[srow] = l;
@@ -122,7 +126,76 @@ kernel void g5s_mla_mma(device const bfloat* qlat [[buffer(0)]], device const bf
       out[((size_t)ix[1] * a.R + r) * L + ix[0]] = bfloat(lv > 0 ? O[i] / lv : 0.f);
     }
 }
-template [[host_name("g5s_mla_mma8")]] kernel void g5s_mla_mma<8>(device const bfloat*, device const bfloat*, device bfloat*,
+template [[host_name("g5s_mla_mma8")]] kernel void g5s_mla_mma<8, false>(device const bfloat*, device const bfloat*, device bfloat*,
     device const uchar*, device const int*, device const int*, device const G5Seq*, constant G5Step&, uint, uint, uint);
-template [[host_name("g5s_mla_mma16")]] kernel void g5s_mla_mma<16>(device const bfloat*, device const bfloat*, device bfloat*,
+template [[host_name("g5s_mla_mma16")]] kernel void g5s_mla_mma<16, false>(device const bfloat*, device const bfloat*, device bfloat*,
+    device const uchar*, device const int*, device const int*, device const G5Seq*, constant G5Step&, uint, uint, uint);
+
+// DSA indexer scores on the tensor units: one threadgroup per (4 rows, 32 pools). D = Q P^T with Q the 4 rows' 32
+// heads x 128 ([R][4096], i.e. 128 consecutive 128-vectors) and P the 32 pooled keys ([slots][capP][128]): a
+// 128 x 32 x 128 matmul; then per (row, pool) the reference's rounding: sum_h bf16(bf16(w_h * eps) * relu(bf16(d)))
+// in head order, stored as bf16. Rows of a tile must share a slot (a ragged step's rows of one sequence are
+// contiguous); a mixed tile takes the scalar path. Pools past a row's (pos + 1) / 4 are left unwritten (as
+// g5s_idx_score). grid (ceil(capP / 32), ceil(R / 4)), 128 threads (4 simdgroups).
+kernel void g5s_idx_mma(device const bfloat* q [[buffer(0)]], device const bfloat* pool [[buffer(1)]],
+                        device const bfloat* w [[buffer(2)]], device float* sc [[buffer(3)]],
+                        device const int* rs [[buffer(4)]], device const int* rp [[buffer(5)]],
+                        device const G5Seq* sq [[buffer(6)]], constant G5Step& a [[buffer(7)]],
+                        uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+  constexpr int RT = 4, PT = 32, M = RT * 32, SPD = PT + 4;
+  const int r0 = tg.y * RT, p0 = tg.x * PT;
+  threadgroup float Ssh[M][SPD];
+  const int nr = min(RT, a.R - r0);
+  int lim = 0;
+  bool same = true;
+  const int s0 = rs[r0];
+  for (int i = 0; i < nr; i++) { lim = max(lim, (rp[r0 + i] + 1) / 4); same = same && rs[r0 + i] == s0; }
+  lim = min(lim, a.capP);
+  if (p0 >= lim) return;
+  if (!same || nr < RT || p0 + PT > a.capP) {  // scalar fallback (edges, mixed tiles)
+    for (int j = tid; j < RT * PT; j += 128) {
+      const int i = j / PT, p = p0 + j % PT, r = r0 + i;
+      if (i >= nr || p >= min((rp[r] + 1) / 4, a.capP)) continue;
+      device const bfloat* pk = pool + ((size_t)sq[rs[r]].slot * a.capP + p) * 128;
+      device const bfloat* qr = q + (size_t)r * 4096;
+      float tot = 0.f;
+      for (int h = 0; h < 32; h++) {
+        float d = 0.f;
+        for (int k = 0; k < 128; k++) d += float(qr[h * 128 + k]) * float(pk[k]);
+        const float wv = float(bfloat(float(w[(size_t)r * 32 + h]) * a.eps));
+        tot += float(bfloat(wv * max(float(bfloat(d)), 0.f)));
+      }
+      sc[(size_t)r * a.capP + p] = float(bfloat(tot));
+    }
+    return;
+  }
+  auto tQ = tensor<device bfloat, DT2, tensor_inline>((device bfloat*)q + (size_t)r0 * 4096, DT2(128, M),
+                                                      array<int32_t, 2>{1, 128});
+  auto tP = tensor<device bfloat, DT2, tensor_inline>((device bfloat*)pool + ((size_t)sq[s0].slot * a.capP + p0) * 128,
+                                                      DT2(128, PT), array<int32_t, 2>{1, 128});
+  constexpr auto dd = matmul2d_descriptor(M, PT, 128, false, true, false);
+  matmul2d<dd, execution_simdgroups<4>> mm;
+  auto D = mm.template get_destination_cooperative_tensor<decltype(tQ), decltype(tP), float>();
+  mm.run(tQ, tP, D);
+  for (uint16_t i = 0; i < D.get_capacity(); ++i)
+    if (D.is_valid_element(i)) {
+      auto ix = D.get_multidimensional_index(i);  // (pool, row-head)
+      Ssh[ix[1]][ix[0]] = D[i];
+    }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  {
+    const int i = tid / PT, pj = tid % PT, r = r0 + i, p = p0 + pj;  // 128 threads = 4 rows x 32 pools
+    if (p < min((rp[r] + 1) / 4, a.capP)) {
+      float tot = 0.f;
+      for (int h = 0; h < 32; h++) {
+        const float wv = float(bfloat(float(w[(size_t)r * 32 + h]) * a.eps));
+        tot += float(bfloat(wv * max(float(bfloat(Ssh[i * 32 + h][pj])), 0.f)));
+      }
+      sc[(size_t)r * a.capP + p] = float(bfloat(tot));
+    }
+  }
+}
+template [[host_name("g5s_mla_mma16p")]] kernel void g5s_mla_mma<16, true>(device const bfloat*, device const bfloat*, device bfloat*,
+    device const uchar*, device const int*, device const int*, device const G5Seq*, constant G5Step&, uint, uint, uint);
+template [[host_name("g5s_mla_mma8p")]] kernel void g5s_mla_mma<8, true>(device const bfloat*, device const bfloat*, device bfloat*,
     device const uchar*, device const int*, device const int*, device const G5Seq*, constant G5Step&, uint, uint, uint);

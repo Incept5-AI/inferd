@@ -277,6 +277,20 @@ struct Glm5Flash {
       e.groups(S3((M + R - 1) / R, (W.N + 7) / 8), S3(64));
       return;
     }
+    // QA8 (inferd's int8-activation prefill GEMM on the packed 4-bit weights, kernels/qa8.metal; 1.6x MLX's bf16 qmm
+    // on the Studio at 2,048 rows): steps of >= qa8_min rows when the scratch is reserved (G5Engine) and G5_QA8 != 0.
+    if (qa8_cap_rows && M >= qa8_min && M <= qa8_cap_rows && lda == 0 && W.bits == 4 && W.K % 256 == 0 &&
+        W.N % 32 == 0 && W.K <= qa8_cap_k) {
+      struct { int M, K, lda; } qa{M, W.K, W.K};
+      e.k("qa8_quant").buf(0, A).buf(1, qa8u).buf(2, qa8x).args(3, qa);
+      e.threads(S3(W.K / 64 * 32, M), S3(256));
+      const int WM = 4, WN = 2, BM = 32 * WM, BN = 32 * WN, tm = (M + BM - 1) / BM, tn = (W.N + BN - 1) / BN;
+      struct { int M, N, K; uint32_t xr; int tiles_x; } ga{M, W.N, W.K, 0u, tm};
+      snprintf(name, sizeof name, "qa8_%dx%d_m0_rf0", WM, WN);
+      e.k(name).buf(0, qa8u).buf(1, W.wq).buf(2, W.s).buf(3, W.b).buf(4, qa8x).buf(5, C).args(6, ga);
+      e.groups(S3(tn, tm), S3(32 * WM * WN));
+      return;
+    }
     const int bm = M <= 32 ? 32 : 64;
     snprintf(name, sizeof name, "mlx_qmm_b%d_bm%d_al%s", W.bits, bm, W.N % 64 == 0 ? "true" : "false");
     int zero = 0;
@@ -285,6 +299,15 @@ struct Glm5Flash {
     e.groups(S3((W.N + 63) / 64, (M + bm - 1) / bm), S3(128));
   }
   BufRef buf(size_t bytes) { return BufRef(g.alloc(std::max<size_t>(bytes, 16))); }
+  BufRef qa8u, qa8x;
+  int qa8_cap_rows = 0, qa8_cap_k = 0, qa8_min = getenv("G5_QA8_MIN") ? atoi(getenv("G5_QA8_MIN")) : 256;
+  void qa8_reserve(int rows, int kmax) {  // once, up front (no allocation inside a step)
+    if (getenv("G5_QA8") && !atoi(getenv("G5_QA8"))) return;
+    if (rows < qa8_min) return;
+    qa8u = buf((size_t)rows * kmax);
+    qa8x = buf((size_t)rows * (kmax / 64) * 8);
+    qa8_cap_rows = rows, qa8_cap_k = kmax;
+  }
   // The command buffer is autoreleased and retains every buffer bound to it: without a pool per run the streamed
   // layers' weights were never freed (RSS 139 GiB at layer ~40, 20 Nov).
   // G5_PROF=1: wall time per run() label (each run commits and waits), printed by prof_dump().
