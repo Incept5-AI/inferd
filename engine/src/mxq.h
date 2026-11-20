@@ -3,6 +3,7 @@
 // FP-quantized kernels (kernels/mlx_fpq*.metal): fp_qmv_fast / fp_qmv for a few rows, fp_qmm_t_nax above.
 #pragma once
 #include "gpu.h"
+#include "ops/route.h"
 #include "weights.h"
 
 struct MxLinear {
@@ -30,12 +31,13 @@ inline MxLinear load_mx(Gpu& g, const Checkpoint& ck, const std::string& p, int 
   return m;
 }
 
-// C [M, N] = A [M, K] x W^T, bf16 rows (row strides K and N). MLX's own routing: qmv for M <= qmv_rows, else qmm_t_nax.
+// C [M, N] = A [M, K] x W^T, bf16 rows (row strides K and N). MLX's own routing (route.h kMx): qmv for
+// M <= qmv_rows (qmv_fast when N % 8 and qmv_fast's K step, pack factor x 2 x SIMD width, divide), else qmm_t_nax.
 inline void mx_gemm(Gpu& g, Enc& e, const BufRef& A, const MxLinear& W, const BufRef& C, int M, int qmv_rows = 8) {
   char name[160];
-  if (M <= qmv_rows) {
-    const int kal = (32 / W.bits) * 2 * 32;  // qmv_fast's K step: pack factor x 2 x SIMD width
-    const bool fast = W.N % 8 == 0 && W.K % kal == 0;
+  const route::Kern k = route::RoutePolicy::pick_mx(route::RoutePolicy::mx_shape(W.N, W.K, W.bits), M, qmv_rows);
+  if (k != route::Kern::MxQmmNax) {
+    const bool fast = k == route::Kern::MxQmvFast;
     snprintf(name, sizeof name, "%s_%s_bfloat16_t_gs_32_b_%d_batch_0", W.mode(), fast ? "qmv_fast" : "qmv", W.bits);
     e.k(name).buf(0, W.w).buf(1, W.s).buf(3, A).buf(4, C).args(5, W.K).args(6, W.N);
     e.groups(MTLSizeMake(M, (W.N + 7) / 8, 1), MTLSizeMake(32, 2, 1));

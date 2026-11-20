@@ -30,7 +30,7 @@ Start with these:
 | `engine/kernels/w4a8.metal` | W4A8 / W8A8 GEMMs: int8 activations × the checkpoint's 4-/8-bit weights on the integer tensor path |
 | `engine/kernels/attn_paged.metal`, `attn_mpp.metal` | Paged NAX verify attention, and the `matmul2d` verify/cascade/chunk-tile attention |
 | `engine/kernels/mlx_*.metal`, `qmm_splitk.metal` | MLX's NAX quantized matmul, bf16 GEMM and flash attention (vendored), plus our split-K derivative |
-| `engine/kernels/lane.metal`, `qmst.metal` | Experimental small-M GEMMs (off by default) |
+| `engine/src/ops/route.h`, `linear.h` | The GEMM route table (kernel per row range and weight format, `INFERD_DEBUG` dump) and its Metal dispatch |
 | `engine/third_party/mlx/` | MLX v0.32.3 kernel headers, MIT. Unmodified except for the patches listed in its `README` |
 | `engine/tools/server.mm` → `build/inferd` | The engine as a server on a Unix socket (JSON lines) |
 | `engine/frontend/serve.py`, `vision.py` | The OpenAI-compatible API (chat template, tokenizer, SSE, usage) and the vision tower (MLX) |

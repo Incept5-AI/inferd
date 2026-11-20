@@ -302,16 +302,6 @@ constexpr double kBig = 1e18;
   X(CASCADE, Experiment, None, Flag, 0, "", 0, 1, "cascade attention") \
   X(CASCADE_MIN, Experiment, None, Atoi, 64, "", -kBig, kBig, "cascade attention from this many shared tokens") \
   X(CASCADE_TGS, Experiment, None, Atoi, 256, "", -kBig, kBig, "cascade attention threadgroups") \
-  X(QMVT_MAX, Experiment, None, Atoi, 0, "", -kBig, kBig, "qmvt4 up to this many rows (slower than MLX qmm)") \
-  X(QMST, Experiment, None, Atoi, 0, "", -kBig, kBig, "qmst split-K GEMV") \
-  X(QMST_MAX, Experiment, None, Atoi, 16, "", -kBig, kBig, "qmst up to this many rows") \
-  X(QMST_NSG, Experiment, None, Atoi, 2, "", -kBig, kBig, "qmst simdgroups") \
-  X(QMST_TGS, Experiment, None, Atoi, 6, "", -kBig, kBig, "qmst threadgroups per core") \
-  X(QMST_SPREAD, Experiment, None, Atoi, 1, "", -kBig, kBig, "qmst spread") \
-  X(LANE, Experiment, None, Atoi, 0, "", -kBig, kBig, "lane GEMV kernels") \
-  X(LANE_MAX, Experiment, None, Atoi, 16, "", -kBig, kBig, "lane up to this many rows") \
-  X(LANE_MIN, Experiment, None, Atoi, 2, "", -kBig, kBig, "lane from this many rows") \
-  X(LANE_SK, Experiment, None, Atoi, 0, "", -kBig, kBig, "lane split-K (0: by tile count)") \
   X(PF8_HC, Experiment, None, Flag, 0, "", 0, 1, "PF8 for the hyper-connection projections") \
   X(PF8_TILE, Experiment, None, Atoi, 0, "", -kBig, kBig, "PF8 tile: 0 128x128, 1 64x128, 2 128x64") \
   X(W4A8_NSG, Experiment, None, Atoi, 4, "", -kBig, kBig, "W4A8 simdgroups per tile") \

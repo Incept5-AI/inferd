@@ -159,7 +159,6 @@ weights *(study log: "W4A8: int8 activations on the integer tensor path (2026-10
 | `qmv4` / `qmv8` | `GemmArgs.xr` XOR mask |
 | MLX `affine_qmm_t_nax` and our `qmm_splitk` | function constant 40 (patched `quantized_nax.h`) |
 | ANE re-quantization kernels | a `flip` argument (8 when flipped) |
-| lane4 / QMST copies (experimental) | stored pre-flipped / XOR at repack |
 
 The W4A8 epilogue compensates: `Σ (S q + B)(sx xq) = S sx Σ (q−8) xq + (B + 8S) sx Σ xq` (`kernels/w4a8.metal`).
 MoE expert stacks are never flipped (W4A8 does not route them). A new kernel that reads `QLinear.wq` and forgets the
@@ -222,15 +221,15 @@ Details that matter:
 
 ## 6. GEMM routing
 
-`Qwen35::gemm` picks a kernel by weight precision and row count M:
+`Qwen35::gemm` picks a kernel by weight precision and row count M. Since refactor P12 the routing is a table
+(`engine/src/ops/route.h`: kernel, row range, needs; first match wins); `INFERD_DEBUG=1` prints it, and the kernel per
+row range for every weight shape a run used, at exit. `build/route_test` checks it against the earlier code path.
 
 ```mermaid
 flowchart TD
   A[gemm M rows, weight W] --> KS{K-slice view?<br/>ANE split}
   KS -- yes --> MQ1[MLX qmm patched, ldx/ldw]
-  KS -- no --> EX{LANE / QMST on<br/>and 3..16 rows?}
-  EX -- yes --> X[lane4 / qmst  experimental, off]
-  EX -- no --> W{W flipped and<br/>2 < M < W4A8_MAX 256?}
+  KS -- no --> W{W flipped and<br/>2 < M < W4A8_MAX 256?}
   W -- yes --> W4[W4A8 / W8A8<br/>16x128 tile if M<=16 else 32x128<br/>split-K over groups for narrow outputs]
   W -- no --> B16{bf16 weights?}
   B16 -- yes --> G16[M<=2 gemv16<br/>M<=64 MLX split-K GEMM + reduce<br/>else MLX NAX GEMM]
@@ -743,7 +742,7 @@ All `.metal` files are compiled into one `build/core.metallib` by `engine/build.
 
 | file | contents | when used |
 |---|---|---|
-| `core.metal` | `qmv4`/`qmv8`/`gemv16` matvecs; `qgemm4` (day-1 GEMM) and `qmvt4` (disabled); `embed4/8/16`, `embed_ext`; `rmsnorm`, `rmsnorm_a8`, `splitk_res_norm(_a8)`, `rmsnorm_gather`; GDN `gdn_conv`, `gdn_prep`, `gdn_step`, `gdn_out_norm`; `silu_mul`, `silu_mul_a8`, `gelu_mul`, `add_inplace`, `scale_rows`; `attn_prep`, `attn_decode` (v1), `attn_gqa` / `attn_gqa_row` (templated over GQ, Dh), `attn_combine`, `kv_gather`, `attn_gate` | every step |
+| `core.metal` | `qmv4`/`qmv8`/`gemv16` matvecs; `qgemm4` (day-1 GEMM); `embed4/8/16`, `embed_ext`; `rmsnorm`, `rmsnorm_a8`, `splitk_res_norm(_a8)`, `rmsnorm_gather`; GDN `gdn_conv`, `gdn_prep`, `gdn_step`, `gdn_out_norm`; `silu_mul`, `silu_mul_a8`, `gelu_mul`, `add_inplace`, `scale_rows`; `attn_prep`, `attn_decode` (v1), `attn_gqa` / `attn_gqa_row` (templated over GQ, Dh), `attn_combine`, `kv_gather`, `attn_gate` | every step |
 | `w4a8.metal` | `w_flip`, `a8_quant`, `w4a8_gemm` instances `w4a8_{8,16,32,40,48}x128`, `w4a8_16x{64,256}`, `w8a8_{16,32}x128` (each for output modes 0–3: write, residual add, float, split-K partial) and simdgroup-count variants `w4a8_*s{1,2,8}` kept for re-tests | GEMMs with 3 ≤ M < 256 (the default uses 16×128 and 32×128) |
 | `qmm_splitk.metal` | split-K quantized GEMM derived from MLX's `qmm_t_nax_tgp_impl`, `splitk_reduce` | narrow outputs on the MLX-qmm path; the reduce also serves W4A8 split-K |
 | `mlx_qmm.metal` | instantiations of MLX's `affine_qmm_t_nax` (4/8-bit, BM 32/64, aligned or not) | M ≥ 256, K-slice views |
@@ -755,8 +754,6 @@ All `.metal` files are compiled into one `build/core.metallib` by `engine/build.
 | `spec.metal` | target side: `capture_cols`, `row_argmax`, `spec_accept`, `spec_accept_s`, `gdn_conv_replay`, `gdn_replay`; drafter: `gather_rows`, `dyn_conv`, `draft_qk`, `draft_attn5/8/8g`, `draft_attn_combine5/8`, `row_top16`, `row_top16_shard`, `top16_merge`, `draft_select` | every speculative cycle |
 | `ane.metal` | `ane_pack_x`, `ane_pack_x8`, `ane_rowscale`, `ane_quant`, `ane_req_rot`, `ane_req_rot_cols`, `ane_join`, `ane_join_s`, `silu_mul2` | Neural Engine split |
 | `moe.metal` | `moe_qmv{4,8}[f]`, `moe_route`, `moe_silu_mul`, `moe_combine`, `moe_sort`, `moe_gather`, `moe_combine_sorted`, `logit_softcap` | MoE models; softcap for Glimmer/Gemma |
-| `lane.metal` | `lane_xsum`, `lane4` (TensorFold-style small-batch GEMM on a repacked copy) | `LANE=1` only (off) |
-| `qmst.metal` | `qmst` (Splash-style staged-tile GEMM on a repacked copy) | `QMST=1` only (off) |
 
 ## 18. Vendored MLX code and our patches
 
@@ -858,11 +855,8 @@ Defaults are taken from the code. "Timing only" knobs produce wrong output and e
 | `W4A8_SPLIT_CAP` | auto (6 × / 12 × cores) | most threadgroups after splitting |
 | `W4A8_NSG`, `W4A8_NSGW` | 4, 4 | simdgroups per 16-row / 32-64-row tile (experiments) |
 | `QMV_MAX`, `QMV_ROWS` | 2, 2 | rows handled by the matvec, rows per threadgroup |
-| `QMVT_MAX` | 0 | `qmvt4` (disabled: slower than MLX qmm) |
 | `FUSE_A8` | 3 | 0 off, 1 `silu_mul_a8`, 3 also `rmsnorm_a8` |
 | `DEFER_SPLIT` | 0 | fold split-K reduces into the next norm |
-| `LANE`, `LANE_MIN`, `LANE_MAX`, `LANE_SK` | 0, 2, 16, auto | lane4 small-batch GEMM (off; repacked copy) |
-| `QMST`, `QMST_MAX`, `QMST_NSG`, `QMST_TGS`, `QMST_SPREAD` | 0, 16, 2, 6, 1 | Splash-style staged-tile GEMM (off; repacked copy) |
 | `MOE_SORT_MIN` | 128 | routed rows from which MoE sorts by expert |
 | `MOE_QA8` | 1 | sorted-path MoE experts (Qwen3.6-35B-A3B, >= 16 rows) on int8 activations x packed 4-bit weights (`qa8g`); 0 = MLX's bf16 gathered qmm |
 | `MOE_QA8_WM`, `MOE_QA8_WN` | 1, 2 | `qa8g` tile (32 WM rows x 32 WN columns) |

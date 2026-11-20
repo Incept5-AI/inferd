@@ -188,8 +188,8 @@ struct Drafter {
     DqkArgs da{Hq, Hkv, D, ring, 2 * Hkv * D, 0, eps, theta};
     for (int l = 0; l < nl; l++) {
       // k|v rows of the fused qkv weight: run only the k and v parts via an offset view of the weight.
-      // (rows_of drops the qmst copy and keeps the lane4 copy only at a tile-aligned offset: a copy taken at the wrong
-      // offset computed q rows as k/v and drafted junk.)
+      // (rows_of offsets every buffer the view reads, the PF8 copy included: a weight copy left at the wrong offset
+      // computed q rows as k/v and drafted junk, the 2026-10-31 QMST bug.)
       QLinear kvw = rows_of(layers[l].qkv, Hq * D, 2 * Hkv * D);
       tgt.gemm(e, cxn, kvw, kv, n, 0);
       e.k(rk("draft_qk")).buf(0, kv).buf(1, layers[l].q_norm).buf(2, layers[l].k_norm).buf(3, q).buf(4, kr[l]).buf(5, vr[l])

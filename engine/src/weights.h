@@ -271,10 +271,7 @@ struct Checkpoint {
 // An affine-quantized (4- or 8-bit, group 64) linear layer [N, K]: one buffer holding [Wq | scales | biases].
 struct QLinear {
   BufRef wq, s, b;
-  BufRef lp, lsb;  // lane4 (LANE): 1 KB code blocks per 32-column tile and 64-group, (s, b) pairs group-major
-  int sbn = 0;     // lane4: the (s, b) table's row stride (the full matrix's N; a row view keeps it)
   int ldk = 0;     // a K-slice view (kslice_of): the full matrix's row length (MLX qmm only); 0 = K
-  BufRef rp, rsb;  // qmst (QMST=1): 4-bit payloads per 32-column tile and 32-input step, (s, b) per tile and group
   bool flipped = false;  // W4A8/W8A8: values flipped in place to signed (4-bit q ^ 8, 8-bit q ^ 0x80); readers flip back
   BufRef r8, r8s;  // PF8 (large prefill steps): Hadamard-rotated int8 copy [N][K] and its per-row scales (kernels/pf8.metal)
   int N = 0, K = 0, bits = 4;
@@ -283,14 +280,7 @@ struct QLinear {
 // Output rows [lo, lo + n) of a linear, sharing its buffers (a view: nothing is copied or flipped again).
 inline QLinear rows_of(const QLinear& q, int lo, int n) {
   QLinear r = q;
-  r.rp = r.rsb = BufRef();
   r.N = n;
-  if (q.lp.buf != nil && lo % 32 == 0) {  // lane4 copy: tile-aligned views keep it
-    r.lp = q.lp.at((size_t)lo / 32 * (q.K / 64) * 1024);
-    r.lsb = q.lsb.at((size_t)lo * 4);
-  } else {
-    r.lp = r.lsb = BufRef();
-  }
   if (q.r8.buf != nil) { r.r8 = q.r8.at((size_t)lo * q.K); r.r8s = q.r8s.at((size_t)lo * 4); }
   if (q.bits == 16) { r.wq = q.wq.at((size_t)lo * q.K * 2); r.s = r.b = r.wq; return r; }
   r.wq = q.wq.at((size_t)lo * q.K * q.bits / 8);
@@ -303,7 +293,6 @@ inline QLinear rows_of(const QLinear& q, int lo, int n) {
 // keep the full matrix's length, `ldk`). The GPU's share of an FFN split with the Neural Engine (src/ane.h).
 inline QLinear kslice_of(const QLinear& q, int k0, int kn) {
   QLinear r = q;
-  r.rp = r.rsb = r.lp = r.lsb = BufRef();
   r.ldk = q.ldk ? q.ldk : q.K;
   r.K = kn;
   r.wq = q.wq.at((size_t)k0 * q.bits / 8);

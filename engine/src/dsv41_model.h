@@ -108,8 +108,8 @@ inline void ds_run_lin(Gpu& g, Enc& e, const BufRef& x, const DsLin& l, const Bu
 inline void mx_gather_qmv(Gpu& g, Enc& e, const BufRef& x, int ldx, const MxExperts& W, const BufRef& lhs, const BufRef& rhs,
                           const BufRef& y, int B, const BufRef& dummy) {
   char name[128];
-  const int kal = (32 / W.bits) * 2 * 32;  // qmv_fast's K step (as mx_gemm): the down projection (K 2304) is not a multiple
-  snprintf(name, sizeof name, "%s_gather_qmv%s_bfloat16_t_gs_32_b_%d", W.mode(), W.K % kal == 0 && W.N % 8 == 0 ? "_fast" : "", W.bits);
+  // qmv_fast's rule (route.h, as mx_gemm): the down projection (K 2304) is not a multiple of its K step.
+  snprintf(name, sizeof name, "%s_gather_qmv%s_bfloat16_t_gs_32_b_%d", W.mode(), route::RoutePolicy::mx_qmv_fast(W.N, W.K, W.bits) ? "_fast" : "", W.bits);
   const int K = W.K, N = W.N, one = 1;
   const int xshape[3] = {B, 1, K}, wshape[3] = {W.E, N, K}, bshape[1] = {B};
   const int64_t xstr[1] = {ldx}, wstr[1] = {(int64_t)N * K * W.bits / 32}, sstr[1] = {(int64_t)N * K / 32}, lstr[1] = {1}, rstr[1] = {1};
