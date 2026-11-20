@@ -718,6 +718,7 @@ struct Qwen35 {
       glm_part = g.alloc((size_t)glm_part_rows * cfg.hq * 514 * 4);
       glm_slots = g.alloc((size_t)B * 2048 * 4);  // glm_smla: selected cache slots per row (-1 past the row's count)
       glm_nk = g.alloc((size_t)B * 4);
+      glm_rb = g.alloc((size_t)B * 8);  // glm_idx_score_tc: (first row, rows) per 16-row block of one sequence
       glm_iw = g.alloc((size_t)B * 32 * 4);
       glm_sel = g.alloc((size_t)B * 2048 * 4);
       glm_cnt = g.alloc((size_t)B * 4);
@@ -1070,7 +1071,7 @@ struct Qwen35 {
   // GLM-5.3 scratch: q_a normed [B, 2048]; [q_b | indexer q] [B, 20480]; absorbed queries [B, 64, 576]; latent outputs
   // [B, 64, 512]; indexer head weights [B, 32] f32; selections [B, 2048] / counts [B] (-1: all visible keys);
   // indexer scores (row groups x context, f32).
-  BufRef glm_qr, glm_qb, glm_qa, glm_ol, glm_iw, glm_sel, glm_cnt, glm_sc, glm_part, glm_slots, glm_nk;
+  BufRef glm_qr, glm_qb, glm_qa, glm_ol, glm_iw, glm_sel, glm_cnt, glm_sc, glm_part, glm_slots, glm_nk, glm_rb;
   int glm_part_rows = 0, glm_attn_tgs = env_int("GLM_ATTN_TGS", 256);  // threadgroups to aim for in a step's attention
   size_t glm_sc_bytes = 0;
   bool qsa_on = cfg.qsa;
@@ -2759,9 +2760,29 @@ struct Qwen35 {
         for (int r0 = 0; r0 < T; r0 += G) {
           const int R = std::min(G, T - r0);
           int rr[2] = {r0, stride};
-          e.k("glm_idx_score").buf(0, glm_qb).buf(1, ic).buf(2, glm_iw).buf(3, glm_sc).buf(4, block_table).buf(5, pos)
-              .buf(6, tseq).args(7, ga).args(8, rr);
-          e.groups(S3(stride / 256, R), S3(256));
+          static const int itc = env_int("GLM_IDX_TC", 1);
+          if (g.nax && itc) {  // tensor-op scores over 16-row blocks of one sequence (kernels/glm_smla.metal)
+            int* rb = glm_rb.ptr<int>() + 2 * r0;
+            const int* ts = tseq.ptr<int>();
+            const int* ps = pos.ptr<int>();
+            int nb = 0;
+            for (int r = r0; r < r0 + R;) {
+              int q = r;
+              while (q < r0 + R && ts[q] == ts[r] && q - r < 16) q++;
+              if (ps[q - 1] + 1 > 2048) { rb[2 * nb] = r; rb[2 * nb + 1] = q - r; nb++; }
+              r = q;
+            }
+            if (nb) {
+              struct { int r0g, stride, qb_stride, iq_off, max_blocks; } ia{r0, stride, ly.qb.N, NH * 256, max_blocks};
+              e.k("glm_idx_score_tc").buf(0, glm_qb).buf(1, ic).buf(2, glm_iw).buf(3, glm_sc).buf(4, block_table)
+                  .buf(5, pos).buf(6, tseq).buf(7, glm_rb.at((size_t)r0 * 8)).args(8, ia);
+              e.groups(S3(stride / 256, nb), S3(256));
+            }
+          } else {
+            e.k("glm_idx_score").buf(0, glm_qb).buf(1, ic).buf(2, glm_iw).buf(3, glm_sc).buf(4, block_table).buf(5, pos)
+                .buf(6, tseq).args(7, ga).args(8, rr);
+            e.groups(S3(stride / 256, R), S3(256));
+          }
           e.k("glm_topk").buf(0, glm_sc).buf(1, glm_sel).buf(2, glm_cnt).buf(3, pos).args(4, rr);
           e.groups(S3(R), S3(1024));
         }

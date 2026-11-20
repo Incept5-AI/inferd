@@ -253,3 +253,65 @@ kernel void glm_smla(device const bfloat* qa [[buffer(0)]], device const bfloat*
     SMLA_UNROLL for (short c = 0; c < OutTile::kCols; c++) orow[F::out_col(c, fn)] = static_cast<T>(o.at(r, c) * inv);
   }
 }
+
+// DSA indexer scores on tensor ops (2026-11-20): sc[r - r0g][j] = sum_h w[r][h] * relu(q_h[r] . k[j]) for a block of
+// up to 16 consecutive rows of one sequence (rbs[b] = (first row, rows)) and 256 keys (8 simdgroups x 32 keys); per
+// head an 8-step 16x32x16 matmul2d (SmlaFrag above), then relu, the row's head weight (iw, scale included) and a
+// running sum. Writes only causal keys (j <= pos[r]) of rows that select (pos[r] + 1 > TOPK); glm_topk reads them.
+// grid threadgroups (ceil(keys / 256), blocks), 256 threads. ia = (r0g, stride, qb_stride, iq_off, max_blocks).
+struct IdxTcArgs { int r0g, stride, qb_stride, iq_off, max_blocks; };
+kernel void glm_idx_score_tc(device const bfloat* qb [[buffer(0)]], device const bfloat* ic [[buffer(1)]],
+                             device const float* iw [[buffer(2)]], device float* sc [[buffer(3)]],
+                             device const int* block_table [[buffer(4)]], device const int* pos [[buffer(5)]],
+                             device const int* tseq [[buffer(6)]], device const int2* rbs [[buffer(7)]],
+                             constant IdxTcArgs& a [[buffer(8)]], uint2 tgp [[threadgroup_position_in_grid]],
+                             ushort lane [[thread_index_in_simdgroup]], ushort gsg [[simdgroup_index_in_threadgroup]]) {
+  using T = bfloat;
+  using F = SmlaFrag;
+  using ScoreTile = SmlaTile<F, 32>;
+  constexpr short TM = ScoreTile::kM;
+  const int2 rb = rbs[tgp.y];
+  const int r0 = rb.x, nr = rb.y;
+  const int seq = tseq[r0], maxpos = pos[r0 + nr - 1];
+  const int j0 = (int)tgp.x * 256 + 32 * (int)gsg;
+  if (j0 > maxpos) return;
+  const short2 cc = smla_coord<F>(lane);
+  const short fn = cc.x, fm = cc.y;
+  metal::array<const device T*, F::kKeys> kr;
+  SMLA_UNROLL for (short n = 0; n < F::kKeys; n++) {
+    const int j = j0 + F::key(n, fn, fm);
+    const int p = j <= maxpos ? j : 0;
+    kr[n] = ic + ((long)block_table[seq * a.max_blocks + p / 32] * 32 + p % 32) * 128 + F::k_offset(fn, fm);
+  }
+  int rowi[2];
+  SMLA_UNROLL for (short i = 0; i < 2; i++) rowi[i] = r0 + min(fm + 8 * i, nr - 1);
+  ScoreTile acc;
+  SMLA_UNROLL for (short i = 0; i < TM; i++) {
+    SMLA_UNROLL for (short n = 0; n < ScoreTile::kN; n++) acc.f[i][n] = 0;
+  }
+  for (int h = 0; h < 32; h++) {
+    metal::array<const device T*, 2> qrow;
+    SMLA_UNROLL for (short i = 0; i < 2; i++) qrow[i] = qb + (long)rowi[i] * a.qb_stride + a.iq_off + h * 128 + F::q_offset(fn);
+    ScoreTile s;
+    SMLA_UNROLL for (short i = 0; i < TM; i++) {
+      SMLA_UNROLL for (short n = 0; n < ScoreTile::kN; n++) s.f[i][n] = 0;
+    }
+    SMLA_UNROLL for (int c = 0; c < 128; c += F::kStep) smla_score_step<F, T>(s, qrow, kr, c);
+    const float w0 = iw[rowi[0] * 32 + h], w1 = iw[rowi[1] * 32 + h];
+    SMLA_UNROLL for (short c = 0; c < ScoreTile::kCols; c++) {
+      acc.at(0, c) += w0 * max(s.at(0, c), 0.f);
+      acc.at(1, c) += w1 * max(s.at(1, c), 0.f);
+    }
+  }
+  SMLA_UNROLL for (short r = 0; r < 2; r++) {
+    const int ri = fm + 8 * r;
+    if (ri >= nr) continue;
+    const int row = r0 + ri, pr = pos[row];
+    if (pr + 1 <= TOPK) continue;
+    device float* out = sc + (long)(row - a.r0g) * a.stride;
+    SMLA_UNROLL for (short c = 0; c < ScoreTile::kCols; c++) {
+      const int j = j0 + ScoreTile::col(c, fn);
+      if (j <= pr) out[j] = acc.at(r, c);
+    }
+  }
+}
