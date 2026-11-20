@@ -73,6 +73,83 @@ kernel void ds_hc_mix(device const bfloat* streams [[buffer(0)]], device const f
     for (int j = 0; j < 4; j++) o[8 + 4 * i + j] = c[i][j];
 }
 
+// ds_hc_mix split in two (06:40): ds_hc_part spreads the 24 dot products of length 4H over K/512 threadgroups per
+// row (partials [T, S, 25], the 25th = sum of squares); ds_hc_fin sums them and runs ds_hc_mix's tail, one thread per
+// row. ds_hc_mix read the 2 MB fp32 projection with one threadgroup per row (~4 ms of a 50 ms decode step).
+struct HcPartArgs { int H, S; };
+kernel void ds_hc_part(device const bfloat* streams [[buffer(0)]], device const float* fn [[buffer(1)]],
+                       device float* part [[buffer(2)]], constant HcPartArgs& p [[buffer(3)]],
+                       uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                       uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  const int K = 4 * p.H, s = tg.x, t = tg.y;
+  device const bfloat* x = streams + (size_t)t * K;
+  float acc[24], ss = 0.f;
+  for (int j = 0; j < 24; j++) acc[j] = 0.f;
+  for (int k = s * 512 + tid; k < min(K, (s + 1) * 512); k += 256) {
+    const float v = float(x[k]);
+    ss += v * v;
+    for (int j = 0; j < 24; j++) acc[j] += v * fn[(size_t)j * K + k];
+  }
+  threadgroup float sh[8][25];
+  ss = simd_sum(ss);
+  for (int j = 0; j < 24; j++) acc[j] = simd_sum(acc[j]);
+  if (lane == 0) {
+    sh[sg][24] = ss;
+    for (int j = 0; j < 24; j++) sh[sg][j] = acc[j];
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid < 25) {
+    float v = 0.f;
+    for (int w = 0; w < 8; w++) v += sh[w][tid];
+    part[((size_t)t * p.S + s) * 25 + tid] = v;
+  }
+}
+struct HcFinArgs { int H, iters; float eps, hc_eps; int S, T; };
+kernel void ds_hc_fin(device const float* part [[buffer(0)]], device const float* base [[buffer(1)]],
+                      device const float* scale [[buffer(2)]], device float* out [[buffer(3)]], constant HcFinArgs& p [[buffer(4)]],
+                      uint t [[thread_position_in_grid]]) {
+  if ((int)t >= p.T) return;
+  const int K = 4 * p.H;
+  float tot[25];
+  for (int j = 0; j < 25; j++) {
+    float v = 0.f;
+    for (int s = 0; s < p.S; s++) v += part[((size_t)t * p.S + s) * 25 + j];
+    tot[j] = v;
+  }
+  const float r = rsqrt(tot[24] / K + p.eps);
+  float m[24];
+  for (int j = 0; j < 24; j++) m[j] = tot[j] * r * scale[j < 4 ? 0 : j < 8 ? 1 : 2] + base[j];
+  device float* o = out + (size_t)t * 24;
+  for (int s = 0; s < 4; s++) {
+    o[s] = 1.f / (1.f + exp(-m[s])) + p.hc_eps;
+    o[4 + s] = 2.f / (1.f + exp(-m[4 + s]));
+  }
+  float c[4][4];
+  for (int i = 0; i < 4; i++) {
+    float mx = m[8 + 4 * i];
+    for (int j = 1; j < 4; j++) mx = max(mx, m[8 + 4 * i + j]);
+    float z = 0.f;
+    for (int j = 0; j < 4; j++) { c[i][j] = exp(m[8 + 4 * i + j] - mx); z += c[i][j]; }
+    for (int j = 0; j < 4; j++) c[i][j] = c[i][j] / z + p.hc_eps;
+  }
+  for (int j = 0; j < 4; j++) {
+    const float s = c[0][j] + c[1][j] + c[2][j] + c[3][j] + p.hc_eps;
+    for (int i = 0; i < 4; i++) c[i][j] /= s;
+  }
+  for (int it = 1; it < p.iters; it++) {
+    for (int i = 0; i < 4; i++) {
+      const float s = c[i][0] + c[i][1] + c[i][2] + c[i][3] + p.hc_eps;
+      for (int j = 0; j < 4; j++) c[i][j] /= s;
+    }
+    for (int j = 0; j < 4; j++) {
+      const float s = c[0][j] + c[1][j] + c[2][j] + c[3][j] + p.hc_eps;
+      for (int i = 0; i < 4; i++) c[i][j] /= s;
+    }
+  }
+  for (int i = 0; i < 4; i++)
+    for (int j = 0; j < 4; j++) o[8 + 4 * i + j] = c[i][j];
+}
+
 // x[t, h] = sum_s pre[t, s] * streams[t, s, h] (fp32 sum, bf16 out). pre = mixes + mix_off (stride 24), or stream 0
 // alone when first (layer 0's attention input). grid (H, T).
 struct HcCollapseArgs { int H, first; };

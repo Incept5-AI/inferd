@@ -333,6 +333,25 @@ struct Dsv41 {
     [cb waitUntilCompleted];
     if (cb.error) { fprintf(stderr, "deepseek_v41: GPU error: %s\n", cb.error.localizedDescription.UTF8String); exit(1); }
   }
+  // A hyper-connection's mixes for R rows (ds_hc_part + ds_hc_fin; DS_HC1=1: the one-threadgroup-per-row ds_hc_mix).
+  void hc_mix(Enc& e, const BufRef* hc, const BufRef& out, int R) {
+    static const bool one = getenv("DS_HC1") != nullptr;
+    const int K = 4 * H;
+    if (one || K % 512) {
+      struct { int H, iters; float eps, hc_eps; } ma{H, c.hc_iters, c.eps, c.hc_eps};
+      e.k("ds_hc_mix").buf(0, st).buf(1, hc[0]).buf(2, hc[1]).buf(3, hc[2]).buf(4, out).args(5, ma);
+      e.groups(MTLSizeMake(R, 1, 1), MTLSizeMake(256, 1, 1));
+      return;
+    }
+    const int S = K / 512;
+    BufRef part = tmp((size_t)R * S * 25 * 4);
+    struct { int H, S; } pa{H, S};
+    e.k("ds_hc_part").buf(0, st).buf(1, hc[0]).buf(2, part).args(3, pa);
+    e.groups(MTLSizeMake(S, R, 1), MTLSizeMake(256, 1, 1));
+    struct { int H, iters; float eps, hc_eps; int S, T; } fa{H, c.hc_iters, c.eps, c.hc_eps, S, R};
+    e.k("ds_hc_fin").buf(0, part).buf(1, hc[1]).buf(2, hc[2]).buf(3, out).args(4, fa);
+    e.threads(MTLSizeMake(R, 1, 1), MTLSizeMake(64, 1, 1));
+  }
   void norm(Enc& e, const BufRef& in, const BufRef& w, const BufRef& o, int rows, int Dn) {
     struct { int D; float eps; int is, os; } a{Dn, c.eps, Dn, Dn};
     e.k("ds_rmsnorm").buf(0, in).buf(1, w).buf(2, o).args(3, a);
@@ -376,7 +395,8 @@ struct Dsv41 {
     // One command buffer for the whole step; it is flushed (committed, waited, restarted) only where the host needs
     // GPU results (index-source layers: the top-k) or before the scratch arena grows, and at the end.
     id<MTLCommandBuffer> cb = [g.queue commandBuffer];
-    Enc e(g, cb);
+    static const bool conc = !getenv("DS_CONC") || atoi(getenv("DS_CONC"));  // DS_CONC=0: serial encoder
+    Enc e(g, cb, conc);
     int nflush = 0;
     auto flush = [&] {
       if (Enc::prof) return;  // PROF_KERNELS: every dispatch already ran on its own
@@ -402,7 +422,7 @@ struct Dsv41 {
         Layer& y = L[l];
         const int ratio = y.ratio;
         {  // this layer's scratch: window copies, pending rows, scores (+ GEMM tiles), selections
-          size_t need = 4096;
+          size_t need = 4096 + 2 * ((size_t)R * (4 * H / 512 + 1) * 25 * 4 + 256);  // + hc_mix partials (attention, FFN)
           for (int i = 0; i < n; i++) {
             const int T = ro[i + 1] - ro[i];
             need += ((size_t)(std::min(items[i].s->pos, c.window - 1) + T) * D * 2 + 256) + 2 * ((size_t)(T + 1) * D * 2 + 256);
@@ -420,8 +440,7 @@ struct Dsv41 {
         std::vector<BufRef> sc(n);
         {
           struct { int H, iters; float eps, hc_eps; } ma{H, c.hc_iters, c.eps, c.hc_eps};
-          e.k("ds_hc_mix").buf(0, st).buf(1, y.hcA[0]).buf(2, y.hcA[1]).buf(3, y.hcA[2]).buf(4, mixA).args(5, ma);
-          e.groups(MTLSizeMake(R, 1, 1), MTLSizeMake(256, 1, 1));
+          hc_mix(e, y.hcA, mixA, R);
           struct { int H, first; } ca{H, first ? 1 : 0};
           e.k("ds_hc_collapse").buf(0, st).buf(1, mixF).buf(2, x).args(3, ca);
           e.threads(MTLSizeMake(H, R, 1), MTLSizeMake(256, 1, 1));
@@ -448,61 +467,83 @@ struct Dsv41 {
         }
         double t2 = now();
         tA += t2 - t1;
-        // per sequence: compression (KV sources) and index scores (index sources)
+        // per sequence: compression (KV sources) and index scores (index sources). Phase-major (conc): each phase
+        // runs for every sequence, then one barrier, so many sequences' small kernels overlap.
         {
-          for (int i = 0; i < n; i++) {
-            DsSeq& s = *items[i].s;
-            const int T = ro[i + 1] - ro[i];
-            if (y.src) {
-              const int G0 = s.G[l];
-              if (ratio == 1) {
-                BufRef cr = s.comp[l].at((size_t)G0 * D * 2), ik = s.idxk[l].at((size_t)G0 * DI * 2);
-                norm(e, ckv.at((size_t)ro[i] * D * 2), y.cnw, cr, T, D);
-                ds_run_lin(g, e, cr, y.iwk, ik, T);  // index keys from the unroped latent
-                norm(e, ik, y.iknw, ik, T, DI);
-                rope0(e, ik, y.freqs, T, 1, DI, G0, 1.f);
-                rope0(e, cr, y.freqs, T, 1, D, G0, 1.f);
-                s.G[l] = G0 + T;
-              } else {
-                const bool odd = s.pos & 1;
-                const int nr = T + (odd ? 1 : 0), ng = nr / 2;
-                BufRef ck_ = tmp((size_t)nr * D * 2), cg_ = tmp((size_t)nr * D * 2);
-                if (odd) { copy16(e, s.pend[l], ck_, D); copy16(e, s.pend[l].at((size_t)D * 2), cg_, D); }
-                copy16(e, ckv.at((size_t)ro[i] * D * 2), ck_.at((size_t)(odd ? D : 0) * 2), (size_t)T * D);
-                copy16(e, cgt.at((size_t)ro[i] * D * 2), cg_.at((size_t)(odd ? D : 0) * 2), (size_t)T * D);
-                if (ng > 0) {
-                  BufRef cr = s.comp[l].at((size_t)G0 * D * 2), ik = s.idxk[l].at((size_t)G0 * DI * 2);
-                  struct { int G, D; } pa{ng, D};
-                  e.k("ds_pool2").buf(0, ck_).buf(1, cg_).buf(2, cr).args(3, pa);
-                  e.threads(MTLSizeMake(D, ng, 1), MTLSizeMake(256, 1, 1));
-                  norm(e, cr, y.cnw, cr, ng, D);
-                  ds_run_lin(g, e, cr, y.iwk, ik, ng);
-                  norm(e, ik, y.iknw, ik, ng, DI);
-                  rope0(e, ik, y.freqs, ng, 1, DI, G0, (float)ratio);
-                  rope0(e, cr, y.freqs, ng, 1, D, G0, (float)ratio);
-                }
-                if (nr & 1) {  // the last token waits for its partner
-                  copy16(e, ck_.at((size_t)(nr - 1) * D * 2), s.pend[l], D);
-                  copy16(e, cg_.at((size_t)(nr - 1) * D * 2), s.pend[l].at((size_t)D * 2), D);
-                }
-                s.G[l] = G0 + ng;
-              }
+          e.phases_begin();
+          struct C1 { BufRef cr, ik, ck_, cg_; int G0 = 0, T = 0, ng = 0, nr = 0; bool odd = false; };
+          std::vector<C1> cs(n);
+          if (y.src) {
+            for (int i = 0; i < n; i++) {
+              DsSeq& s = *items[i].s;
+              C1& u = cs[i];
+              u.T = ro[i + 1] - ro[i]; u.G0 = s.G[l];
+              u.cr = s.comp[l].at((size_t)u.G0 * D * 2); u.ik = s.idxk[l].at((size_t)u.G0 * DI * 2);
+              if (ratio == 1) { u.ng = u.T; continue; }
+              u.odd = s.pos & 1; u.nr = u.T + (u.odd ? 1 : 0); u.ng = u.nr / 2;
+              u.ck_ = tmp((size_t)u.nr * D * 2); u.cg_ = tmp((size_t)u.nr * D * 2);
             }
-            if (y.isrc) {
-              const int Gs = s.G[c.kv_src[l]];
-              if (Gs > 0) {
-                sc[i] = tmp((size_t)T * Gs * 4);
-                if (T >= gemm_rows && !getenv("DS_NAIVE_INDEX")) index_scores_gemm(e, iq.at((size_t)ro[i] * IH * DI * 2), s.idxk[c.kv_src[l]],
-                                                           wpf.at((size_t)ro[i] * IH * 4), sc[i], T, Gs, ratio, s.pos);
-                else {
-                  struct { int T, G, heads, Di, ratio, pos0; } sa_{T, Gs, IH, DI, ratio, s.pos};
-                  e.k("ds_index_score").buf(0, iq.at((size_t)ro[i] * IH * DI * 2)).buf(1, s.idxk[c.kv_src[l]])
-                      .buf(2, wpf.at((size_t)ro[i] * IH * 4)).buf(3, sc[i]).args(4, sa_);
-                  e.threads(MTLSizeMake(Gs, T, 1), MTLSizeMake(64, 1, 1));
+            if (ratio != 1) {
+              for (int i = 0; i < n; i++) {  // P1: gather the pending row and this step's rows
+                DsSeq& s = *items[i].s; C1& u = cs[i];
+                if (u.odd) { copy16(e, s.pend[l], u.ck_, D); copy16(e, s.pend[l].at((size_t)D * 2), u.cg_, D); }
+                copy16(e, ckv.at((size_t)ro[i] * D * 2), u.ck_.at((size_t)(u.odd ? D : 0) * 2), (size_t)u.T * D);
+                copy16(e, cgt.at((size_t)ro[i] * D * 2), u.cg_.at((size_t)(u.odd ? D : 0) * 2), (size_t)u.T * D);
+              }
+              e.bar();
+              for (int i = 0; i < n; i++) {  // P2: pool pairs; the last odd row waits for its partner
+                DsSeq& s = *items[i].s; C1& u = cs[i];
+                if (u.ng > 0) {
+                  struct { int G, D; } pa{u.ng, D};
+                  e.k("ds_pool2").buf(0, u.ck_).buf(1, u.cg_).buf(2, u.cr).args(3, pa);
+                  e.threads(MTLSizeMake(D, u.ng, 1), MTLSizeMake(256, 1, 1));
                 }
+                if (u.nr & 1) {
+                  copy16(e, u.ck_.at((size_t)(u.nr - 1) * D * 2), s.pend[l], D);
+                  copy16(e, u.cg_.at((size_t)(u.nr - 1) * D * 2), s.pend[l].at((size_t)D * 2), D);
+                }
+              }
+              e.bar();
+            }
+            for (int i = 0; i < n; i++) {  // P3: norm (ratio 1: from this step's latent rows)
+              C1& u = cs[i];
+              if (u.ng > 0) norm(e, ratio == 1 ? ckv.at((size_t)ro[i] * D * 2) : u.cr, y.cnw, u.cr, u.ng, D);
+            }
+            e.bar();
+            for (int i = 0; i < n; i++) if (cs[i].ng > 0) ds_run_lin(g, e, cs[i].cr, y.iwk, cs[i].ik, cs[i].ng);  // P4: index keys (unroped latent)
+            e.bar();
+            for (int i = 0; i < n; i++) {  // P5
+              C1& u = cs[i];
+              if (u.ng == 0) continue;
+              norm(e, u.ik, y.iknw, u.ik, u.ng, DI);
+              rope0(e, u.cr, y.freqs, u.ng, 1, D, u.G0, (float)ratio);
+            }
+            e.bar();
+            for (int i = 0; i < n; i++) if (cs[i].ng > 0) rope0(e, cs[i].ik, y.freqs, cs[i].ng, 1, DI, cs[i].G0, (float)ratio);  // P6
+            e.bar();
+            for (int i = 0; i < n; i++) items[i].s->G[l] = cs[i].G0 + cs[i].ng;
+          }
+          if (y.isrc) {  // P7: index scores
+            for (int i = 0; i < n; i++) {
+              DsSeq& s = *items[i].s;
+              const int T = ro[i + 1] - ro[i];
+              const int Gs = s.G[c.kv_src[l]];
+              if (Gs <= 0) continue;
+              sc[i] = tmp((size_t)T * Gs * 4);
+              if (T >= gemm_rows && !getenv("DS_NAIVE_INDEX")) {
+                e.autobar = true;  // a chain of dependent dispatches
+                index_scores_gemm(e, iq.at((size_t)ro[i] * IH * DI * 2), s.idxk[c.kv_src[l]], wpf.at((size_t)ro[i] * IH * 4), sc[i], T,
+                                  Gs, ratio, s.pos);
+                e.autobar = false;
+              } else {
+                struct { int T, G, heads, Di, ratio, pos0; } sa_{T, Gs, IH, DI, ratio, s.pos};
+                e.k("ds_index_score").buf(0, iq.at((size_t)ro[i] * IH * DI * 2)).buf(1, s.idxk[c.kv_src[l]])
+                    .buf(2, wpf.at((size_t)ro[i] * IH * 4)).buf(3, sc[i]).args(4, sa_);
+                e.threads(MTLSizeMake(Gs, T, 1), MTLSizeMake(64, 1, 1));
               }
             }
           }
+          e.phases_end();
         }
         double t3 = now();
         if (y.isrc) flush();  // the host needs the scores
@@ -511,14 +552,23 @@ struct Dsv41 {
         if (y.isrc) for (int i = 0; i < n; i++) select(i, l, items, ro, sc[i], selb, selsrc, cand, cand_nb);
         double t4 = now();
         tS += t4 - t3;
-        // attention per sequence, then the row-wise rest of the layer
+        // attention per sequence (phase-major as above), then the row-wise rest of the layer
         {
-          for (int i = 0; i < n; i++) {
+          e.phases_begin();
+          std::vector<BufRef> wbs(n);
+          std::vector<int> nps(n);
+          for (int i = 0; i < n; i++) {  // P1: window rows = the kept window + this step's rows
             DsSeq& s = *items[i].s;
             const int T = ro[i + 1] - ro[i], np = std::min(s.pos, c.window - 1);
-            BufRef wb = tmp((size_t)(np + T) * D * 2);
-            copy16(e, s.win[l], wb, (size_t)np * D);
-            copy16(e, kv.at((size_t)ro[i] * D * 2), wb.at((size_t)np * D * 2), (size_t)T * D);
+            nps[i] = np; wbs[i] = tmp((size_t)(np + T) * D * 2);
+            copy16(e, s.win[l], wbs[i], (size_t)np * D);
+            copy16(e, kv.at((size_t)ro[i] * D * 2), wbs[i].at((size_t)np * D * 2), (size_t)T * D);
+          }
+          e.bar();
+          for (int i = 0; i < n; i++) {  // P2: attention
+            DsSeq& s = *items[i].s;
+            const int T = ro[i + 1] - ro[i], np = nps[i];
+            const BufRef& wb = wbs[i];
             const bool has_sel = ratio > 0 && selsrc[i] == c.idx_src[l] && s.G[c.kv_src[l]] > 0;
             struct { int heads, D, W, K, pos0, wbase; float scale; } aa{NH, D, c.window, has_sel ? KSEL : 0, s.pos, s.pos - np,
                                                                           1.f / std::sqrt((float)D)};
@@ -531,9 +581,14 @@ struct Dsv41 {
                   .buf(3, y.sinks).buf(4, att.at((size_t)ro[i] * NH * D * 2)).buf(5, has_sel ? selb[i] : dummy).args(6, aa);
               e.groups(MTLSizeMake(NH, T, 1), MTLSizeMake(256, 1, 1));
             }
-            const int keep = std::min(np + T, c.window - 1);  // the window the next step needs
-            copy16(e, wb.at((size_t)(np + T - keep) * D * 2), s.win[l], (size_t)keep * D);
           }
+          e.bar();
+          for (int i = 0; i < n; i++) {  // P3: keep the window the next step needs
+            const int T = ro[i + 1] - ro[i], np = nps[i];
+            const int keep = std::min(np + T, c.window - 1);
+            copy16(e, wbs[i].at((size_t)(np + T - keep) * D * 2), items[i].s->win[l], (size_t)keep * D);
+          }
+          e.phases_end();
           rope_p(e, att, y.freqs, R, NH, D, 1);
           const int Kg = NH * D / c.o_groups;
           if (R >= 16 && !getenv("DS_NO_BF16_GEMM")) {  // wo_a: one GEMM per group (block-diagonal)
@@ -554,8 +609,7 @@ struct Dsv41 {
           e.threads(MTLSizeMake(H, R, 1), MTLSizeMake(256, 1, 1));
           // FFN
           struct { int H, iters; float eps, hc_eps; } ma{H, c.hc_iters, c.eps, c.hc_eps};
-          e.k("ds_hc_mix").buf(0, st).buf(1, y.hcF[0]).buf(2, y.hcF[1]).buf(3, y.hcF[2]).buf(4, mixF).args(5, ma);
-          e.groups(MTLSizeMake(R, 1, 1), MTLSizeMake(256, 1, 1));
+          hc_mix(e, y.hcF, mixF, R);
           struct { int H, first; } ca{H, 0};
           e.k("ds_hc_collapse").buf(0, st).buf(1, mixA).buf(2, x).args(3, ca);
           e.threads(MTLSizeMake(H, R, 1), MTLSizeMake(256, 1, 1));
