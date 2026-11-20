@@ -25,6 +25,7 @@ static int gpu_cores() {
 #include "core/consts.h"
 #include "core/step.h"
 #include "step_dev.h"
+#include "cache_store.h"
 #include "weights.h"
 #include "ane.h"
 #include "tree.h"
@@ -299,15 +300,62 @@ struct Qwen35Config {
     if (!kv8 || !kv4_ok()) { fprintf(stderr, "KV4=1 needs KV8 and a Qwen3.5-family model with 256-dim heads: ignored\n"); return false; }
     return true;
   }
-  size_t kv_block_bytes(bool kv8, bool kv4 = false) const {
-    if (glm) return (size_t)KV_BLOCK * 2 * ((size_t)layers * 576 + (size_t)glm_full_layers() * 128);
-    size_t b = 0;
-    for (int l = 0; l < layers; l++)
-      if (!is_linear(l)) b += (size_t)KV_BLOCK * layer_hkv(l) * (kv4 ? layer_dh(l) / 2 + 4 : kv8 ? layer_dh(l) + 4 : layer_dh(l) * 2) * 2;
-    b += (size_t)mtp * KV_BLOCK * hkv * (kv8 ? dh + 4 : dh * 2) * 2;  // the MTP layer (same shape as the target's)
-    b += (size_t)qsa_planes(kv8) * KV_BLOCK * hkv * (kv8 ? dh + 4 : dh * 2) * 2;  // QSA index keys (extra KV planes)
-    return b;
+  // Every cache the model keeps (refactor P9, src/core/cache.h), as Qwen35 allocates it. Paged pools in kernel-binding
+  // order (Layer::idx): the attention layers, the MTP layer, then the QSA index planes; slot state: the PLE history
+  // (ple_hist rows, Flash-Next), then conv tail and matrix state per GDN layer. The server sizes its pool from this
+  // before loading (kv_block_bytes), the model allocates through it (CacheStore).
+  core::CacheLayout cache_layout(bool kv8, bool kv4, bool state_bf16 = false, int ple_hist = 0) const {
+    using core::CacheKind, core::Precision, core::RollbackMode;
+    core::CacheLayout lay;
+    auto paged = [&](CacheKind k, int layer, const std::string& nm, int pool, int side, int planes, int row,
+                     Precision pr, bool sc, int win = 0) {
+      core::CacheSpec c;
+      c.kind = k, c.layer = layer, c.name = nm, c.pool = pool, c.side = side, c.planes = planes, c.row_elems = row;
+      c.prec = pr, c.scales = sc, c.window = win;
+      lay.specs.push_back(c);
+    };
+    auto slot = [&](CacheKind k, int layer, const std::string& nm, size_t bytes) {
+      core::CacheSpec c;
+      c.kind = k, c.layer = layer, c.name = nm, c.per_slot = bytes, c.rollback = RollbackMode::Replay;
+      lay.specs.push_back(c);
+    };
+    if (glm) {  // per layer: latent plane [slots][576] (kc); indexer keys [slots][128] (vc, full layers only)
+      for (int l = 0; l < layers; l++) {
+        paged(CacheKind::PagedLatent, l, "L" + std::to_string(l) + ".latent", l, 0, 1, 576, Precision::BF16, false);
+        if (glm_full[l])
+          paged(CacheKind::PagedIndex, l, "L" + std::to_string(l) + ".idx", l, 1, 1, 128, Precision::BF16, false);
+      }
+      return lay;
+    }
+    const Precision kp = kv4 ? Precision::I4 : kv8 ? Precision::I8 : Precision::BF16;
+    int pool = 0;
+    for (int l = 0; l < layers; l++) {
+      if (is_linear(l)) continue;
+      const bool win = sandwich() && !global(l) && window > 0;
+      const CacheKind k = win ? CacheKind::PagedWindow : CacheKind::PagedKV;
+      for (int side = 0; side < 2; side++)
+        paged(k, l, "L" + std::to_string(l) + (side ? ".v" : ".k"), pool, side, layer_hkv(l), layer_dh(l), kp, kv8,
+              win ? window : 0);
+      pool++;
+    }
+    for (int i = 0; i < mtp; i++, pool++)  // the MTP layer's pool (same shape as the target's)
+      for (int side = 0; side < 2; side++)
+        paged(CacheKind::PagedKV, -1, side ? "mtp.v" : "mtp.k", pool, side, hkv, dh, kp, kv8);
+    const int qp = qsa_planes(kv8);  // QSA index keys: extra KV planes of the target's geometry (8-bit or bf16, no KV4)
+    for (int i = 0; i < qp; i++, pool++)
+      for (int side = 0; side < 2; side++)
+        paged(CacheKind::PagedIndex, -1, "qsa" + std::to_string(i) + (side ? ".v" : ".k"), pool, side, hkv, dh,
+              kv8 ? Precision::I8 : Precision::BF16, kv8);
+    if (ple_hist) slot(CacheKind::SlotFixed, -1, "ple", (size_t)ple_hist * hc * hidden * 2);
+    for (int l = 0, i = 0; l < layers; l++) {
+      if (!is_linear(l)) continue;
+      slot(CacheKind::SlotRecurrent, l, "gdn" + std::to_string(i) + ".conv", (size_t)(conv_k - 1) * conv_dim() * 2);
+      slot(CacheKind::SlotRecurrent, l, "gdn" + std::to_string(i) + ".ssm", (size_t)lhv * ldv * ldk * (state_bf16 ? 2 : 4));
+      i++;
+    }
+    return lay;
   }
+  size_t kv_block_bytes(bool kv8, bool kv4 = false) const { return cache_layout(kv8, kv4).block_bytes(); }
   // QSA (Flash-Next): an indexer per attention layer (and the MTP layer's). qsa_topk groups of qsa_ratio tokens kept.
   bool qsa = false;
   int qsa_heads = 0, qsa_dim = 0, qsa_ratio = 0, qsa_topk = 0;
@@ -483,7 +531,9 @@ struct Qwen35 : StepDev {  // StepDev (step_dev.h): the step's device tables, un
   // TREE_SKIP (timing only, wrong results): 1 attn_tree, 2 gdn_conv_tree, 4 gdn_step_tree, 8 tree replays, 16 kv_compact
   int tree_skip = knob::i(KN::TREE_SKIP);
   bool verify = false;
-  // Recurrent state per GDN layer, KV pools per attention layer
+  // Every cache buffer (src/cache_store.h; layout: Qwen35Config::cache_layout). The vectors below are the kernels'
+  // bindings, resolved from it: recurrent state per GDN layer, KV pools per attention layer.
+  CacheStore cache;
   std::vector<BufRef> conv_state, ssm_state, kc, vc;
   // 8-bit KV (KV8=1): int8 K/V in kc/vc plus float scales per (position, kv head) in ks/vs.
   // default since 2026-10-31 (KV8=0: bf16). Gemma-4 defaults to bf16: its attention scale of 1 on normed q/k makes
@@ -546,6 +596,10 @@ struct Qwen35 : StepDev {  // StepDev (step_dev.h): the step's device tables, un
       L.push_back(ly);
     }
     if (cfg.mtp) load_mtp(ck, P, na);
+    // Every cache as data (refactor P9): the store allocates below where each buffer was allocated before (same sizes,
+    // same order) and alloc_kv resolves the kernels' kc / vc / ks / vs from it.
+    cache.set_layout(cfg.cache_layout(kv8, kv4, state_bf16, cfg.qwen4 && ple_table.W ? kPleHist : 0));
+    if (knob::present(KN::INFERD_DEBUG)) fprintf(stderr, "cache layout:\n%s", cache.L.describe().c_str());
     for (auto& ly : L) {  // attn_gqa(_row) are instantiated per (GQ, Dh); attn_paged_nax only for GQ=6, Dh=256
       if (ly.linear) continue;
       const int gq = cfg.hq / ly.hkv;
@@ -621,7 +675,7 @@ struct Qwen35 : StepDev {  // StepDev (step_dev.h): the step's device tables, un
         ple_kvout = g.alloc((size_t)B * (HH + H) * 2);
         ple_k = g.alloc((size_t)B * HH * 2);
         ple_gv = g.alloc((size_t)B * HH * 2);
-        ple_state = g.alloc((size_t)n_slots * kPleHist * HH * 2);
+        ple_state = cache.alloc_slot(g, cache.slot_spec("ple"), n_slots);  // n_slots x kPleHist x HH bf16
         memset(ple_state.ptr<char>(), 0, (size_t)n_slots * kPleHist * HH * 2);
       }
     }
@@ -780,8 +834,8 @@ struct Qwen35 : StepDev {  // StepDev (step_dev.h): the step's device tables, un
     out_row = g.alloc(std::max(max_seqs * kMaxBlock, 2 * kMaxTree) * 4);  // (token trees: up to kMaxTree rows)
     block_table = g.alloc((size_t)max_seqs * max_blocks * 4);
     for (int i = 0; i < ng; i++) {
-      conv_state.push_back(g.alloc((size_t)n_slots * (cfg.conv_k - 1) * cfg.conv_dim() * 2));
-      ssm_state.push_back(g.alloc((size_t)n_slots * cfg.lhv * cfg.ldv * cfg.ldk * state_elem()));
+      conv_state.push_back(cache.alloc_slot(g, cache.slot_spec(("gdn" + std::to_string(i) + ".conv").c_str()), n_slots));
+      ssm_state.push_back(cache.alloc_slot(g, cache.slot_spec(("gdn" + std::to_string(i) + ".ssm").c_str()), n_slots));
     }
     alloc_kv(n_blocks);
   }
@@ -1047,41 +1101,19 @@ struct Qwen35 : StepDev {  // StepDev (step_dev.h): the step's device tables, un
   // The paged KV pool (re-sized by the server when it sizes the pool from what is left of the GPU budget).
   void alloc_kv(int nb) {
     n_blocks = nb;
-    kc.clear(); vc.clear(); ks.clear(); vs.clear();
-    if (cfg.glm) {  // per layer: latent plane [slots][576] (kc), indexer-key plane [slots][128] (vc, full layers only)
-      const size_t ns = (size_t)n_blocks * KV_BLOCK;
-      for (auto& ly : L) {
-        kc.push_back(g.alloc(ns * 576 * 2));
-        vc.push_back(g.alloc(ly.glm_full ? ns * 128 * 2 : 16));
-        ks.push_back(g.alloc(16));
-        vs.push_back(g.alloc(16));
+    cache.alloc_blocks(g, nb);  // pool by pool: K, V, K scales, V scales (placeholders where absent)
+    kc = cache.kc, vc = cache.vc, ks = cache.ks, vs = cache.vs;
+    for (const Layer* ly : kv_layers())  // the layout must be what the kernels index (Layer::idx, hkv x dh)
+      if (const int si = cache.L.find(ly->idx, 0); si < 0 || (!cfg.glm && (cache.L.specs[si].planes != ly->hkv ||
+                                                                       cache.L.specs[si].row_elems != ly->dh))) {
+        fprintf(stderr, "cache layout: pool %d does not match its layer (%d x %d)\n", ly->idx, ly->hkv, ly->dh);
+        abort();
       }
-      return;
-    }
-    for (auto& ly : L) {
-      if (ly.linear) continue;
-      kc.push_back(g.alloc(kv_bytes((size_t)n_blocks * KV_BLOCK * ly.hkv * ly.dh)));
-      vc.push_back(g.alloc(kv_bytes((size_t)n_blocks * KV_BLOCK * ly.hkv * ly.dh)));
-      ks.push_back(g.alloc(kv8 ? (size_t)n_blocks * KV_BLOCK * ly.hkv * 4 : 16));
-      vs.push_back(g.alloc(kv8 ? (size_t)n_blocks * KV_BLOCK * ly.hkv * 4 : 16));
-    }
-    if (has_mtp) {  // the MTP layer's pool: same block ids and geometry, index mtp_ly.idx
-      const Layer& ly = mtp_ly;
-      kc.push_back(g.alloc(kv_bytes((size_t)n_blocks * KV_BLOCK * ly.hkv * ly.dh)));
-      vc.push_back(g.alloc(kv_bytes((size_t)n_blocks * KV_BLOCK * ly.hkv * ly.dh)));
-      ks.push_back(g.alloc(kv8 ? (size_t)n_blocks * KV_BLOCK * ly.hkv * 4 : 16));
-      vs.push_back(g.alloc(kv8 ? (size_t)n_blocks * KV_BLOCK * ly.hkv * 4 : 16));
-    }
+    if (cfg.glm) return;
     // QSA index keys: extra KV planes of the target's geometry (cfg.qsa_chunks), after every real layer's pool
     qsa_loc.clear();
     if (qsa_on) {
-      const int base = (int)kc.size(), planes = cfg.qsa_planes(kv8), H = cfg.hkv;
-      for (int i = 0; i < planes; i++) {
-        kc.push_back(g.alloc((size_t)n_blocks * KV_BLOCK * H * cfg.dh * kv_elem()));
-        vc.push_back(g.alloc((size_t)n_blocks * KV_BLOCK * H * cfg.dh * kv_elem()));
-        ks.push_back(g.alloc(kv8 ? (size_t)n_blocks * KV_BLOCK * H * 4 : 16));
-        vs.push_back(g.alloc(kv8 ? (size_t)n_blocks * KV_BLOCK * H * 4 : 16));
-      }
+      const int planes = cfg.qsa_planes(kv8), H = cfg.hkv, base = (int)kc.size() - planes;  // the last pools (layout)
       const size_t SB = (size_t)cfg.dh * kv_elem();  // bytes per slot of a head plane
       auto ch = cfg.qsa_chunks(kv8);
       const int n = cfg.qsa_layers();
@@ -1122,25 +1154,16 @@ struct Qwen35 : StepDev {  // StepDev (step_dev.h): the step's device tables, un
 
   // GPU copy of one slot's recurrent state (conv + GDN) to another: prefix-cache snapshot and restore.
   size_t ple_slot_bytes() const { return ple_state.buf ? (size_t)kPleHist * cfg.hc * cfg.hidden * 2 : 0; }
-  void encode_copy_slot(id<MTLBlitCommandEncoder> b, int src, int dst) {
-    if (const size_t ps = ple_slot_bytes())
-      [b copyFromBuffer:ple_state.buf sourceOffset:src * ps toBuffer:ple_state.buf destinationOffset:dst * ps size:ps];
-    size_t cs = (size_t)(cfg.conv_k - 1) * cfg.conv_dim() * 2, ss = (size_t)cfg.lhv * cfg.ldv * cfg.ldk * state_elem();
-    for (size_t i = 0; i < conv_state.size(); i++) {
-      [b copyFromBuffer:conv_state[i].buf sourceOffset:src * cs toBuffer:conv_state[i].buf destinationOffset:dst * cs size:cs];
-      [b copyFromBuffer:ssm_state[i].buf sourceOffset:src * ss toBuffer:ssm_state[i].buf destinationOffset:dst * ss size:ss];
-    }
-  }
-  void encode_zero_slot(id<MTLBlitCommandEncoder> b, int s) {
-    if (const size_t ps = ple_slot_bytes()) [b fillBuffer:ple_state.buf range:NSMakeRange(s * ps, ps) value:0];
-    size_t cs = (size_t)(cfg.conv_k - 1) * cfg.conv_dim() * 2, ss = (size_t)cfg.lhv * cfg.ldv * cfg.ldk * state_elem();
-    for (size_t i = 0; i < conv_state.size(); i++) {
-      [b fillBuffer:conv_state[i].buf range:NSMakeRange(s * cs, cs) value:0];
-      [b fillBuffer:ssm_state[i].buf range:NSMakeRange(s * ss, ss) value:0];
-    }
-  }
-  size_t slot_bytes() const {
-    return ple_slot_bytes() + conv_state.size() * ((size_t)(cfg.conv_k - 1) * cfg.conv_dim() * 2 + (size_t)cfg.lhv * cfg.ldv * cfg.ldk * state_elem());
+  // Slot state (PLE history, then conv + GDN per layer) through the CacheStore: snapshot, restore, reset.
+  void encode_copy_slot(id<MTLBlitCommandEncoder> b, int src, int dst) { cache.encode_copy_slot(b, src, dst); }
+  void encode_zero_slot(id<MTLBlitCommandEncoder> b, int s) { cache.encode_zero_slot(b, s); }
+  size_t slot_bytes() const { return cache.L.slot_bytes(); }
+  // The layers that own a KV pool (attention layers, then the MTP layer), Layer::idx = their pool.
+  std::vector<const Layer*> kv_layers() const {
+    std::vector<const Layer*> r;
+    for (auto& ly : L) if (!ly.linear) r.push_back(&ly);
+    if (has_mtp) r.push_back(&mtp_ly);
+    return r;
   }
 
   // Allocate what speculative verify needs: logits/argmax for every row of up to max_seqs blocks, the hidden
@@ -1185,14 +1208,7 @@ struct Qwen35 : StepDev {  // StepDev (step_dev.h): the step's device tables, un
     }
   }
 
-  void reset_slot(int s) {
-    if (const size_t ps = ple_slot_bytes()) memset(ple_state.ptr<char>() + s * ps, 0, ps);
-    for (size_t i = 0; i < conv_state.size(); i++) {
-      size_t cs = (size_t)(cfg.conv_k - 1) * cfg.conv_dim() * 2, ss = (size_t)cfg.lhv * cfg.ldv * cfg.ldk * state_elem();
-      memset(conv_state[i].ptr<char>() + s * cs, 0, cs);
-      memset(ssm_state[i].ptr<char>() + s * ss, 0, ss);
-    }
-  }
+  void reset_slot(int s) { cache.zero_slot(s); }
 
   // M <= qmv_max: our matvec (weights reused across R rows). Larger M: MLX's NAX matmul (third_party/mlx),
   // which has no residual epilogue, so mode 1 goes through `tmp` plus an add.
