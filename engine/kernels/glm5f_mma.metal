@@ -6,6 +6,7 @@
 //   softmax       online per head row, 8 threads a row
 //   O += P K      64 x 512 x 16 matmul into a cooperative fp32 64 x 512 tile (K is also V: MLA's latent)
 // Key set as g5s_mla_mq: dense while pos < 2048, else the indexer's selected windows plus the partial window.
+// Written for inferd (no code copied); the hi/lo split of P is the same idea oMLX 0.8.0's sparse_mla_nax documents.
 #include <metal_stdlib>
 #include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>

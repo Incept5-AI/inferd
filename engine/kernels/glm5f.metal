@@ -1,5 +1,6 @@
 // GLM-5.3-Flash (glm5_next): first-light kernels (correctness first, one sequence; src/glm5f.h).
-// Reference: oMLX 0.8.0's vendored mlx-vlm glm5_next (language.py) and mlx-vlm's deepseek_v4 hyper_connection.py.
+// Reference (behaviour only; no code copied): oMLX 0.8.0's vendored mlx-vlm glm5_next (language.py) and mlx-vlm's
+// deepseek_v4 hyper_connection.py, used as the numerical reference these kernels are gated against.
 // Every kernel computes in fp32 and stores bf16 where the reference stores bf16.
 #include <metal_stdlib>
 using namespace metal;

@@ -1,7 +1,7 @@
 // GLM-5.3-Flash (glm5_next / glm5_next_text) in inferd: first light (2026-11-20, branch glm5flash).
 // One sequence, the whole prompt at once, dense causal MLA (exact while the DSA indexer's candidate windows cover the
 // prefix: <= index_topk tokens, ~2048), no KV paging, no scheduler. Purpose: correct logits against oMLX 0.8.0
-// (the tool that wrote the oQ4e checkpoint), then the engine paths (paged latent KV, KDA state slots, DSA, MTP).
+// (the tool that wrote the oQ4e checkpoint; used as a numerical reference only, no code copied), then the engine paths (paged latent KV, KDA state slots, DSA, MTP).
 // Architecture: 45 layers (34 KDA linear attention, 11 NoPE MLA) with mHC hyper-connections (4 streams, Sinkhorn),
 // MoE 288 experts top 8 (sigmoid + bias, x2.5) plus a shared expert, layers 0-2 dense; clamped SwiGLU (10).
 // Weights: format-abstracted through load_qw (MLX affine 4/8-bit today; HF bf16 / FP8 / MXFP and GGUF are the
@@ -60,7 +60,29 @@ inline BufRef g5_load(Gpu& g, const Checkpoint& ck, const std::string& name) {
   return r;
 }
 
-// The format switch: every linear goes through here. Today: MLX affine (U32 packed, bf16 scales/biases, group 64).
+// MLX quantization of one tensor prefix from config.json's "quantization" block: the per-tensor override (keyed by
+// the prefix, with or without a "language_model." head) else the default. Review 20 Nov: the group was assumed 64
+// from the shapes, so a 4-bit group-128 tensor would have been taken for 8-bit group 64 and loaded as garbage.
+struct G5QSpec { int bits = 4, gs = 64; };
+inline G5QSpec g5_qspec(const Checkpoint& ck, const std::string& prefix) {
+  G5QSpec s;
+  const json::Value& c = ck.config;
+  const json::Value* q = c.has("quantization") ? &c["quantization"] : c.has("quantization_config") ? &c["quantization_config"] : nullptr;
+  if (!q) return s;
+  if (q->has("bits")) s.bits = (*q)["bits"].i();
+  if (q->has("group_size")) s.gs = (*q)["group_size"].i();
+  std::string alt = prefix.rfind("language_model.", 0) == 0 ? prefix.substr(15) : "language_model." + prefix;
+  for (const std::string& k : {prefix, alt})
+    if (q->has(k) && (*q)[k].has("bits")) {
+      s.bits = (*q)[k]["bits"].i();
+      if ((*q)[k].has("group_size")) s.gs = (*q)[k]["group_size"].i();
+      break;
+    }
+  return s;
+}
+
+// The format switch: every linear goes through here. Today: MLX affine (U32 packed, bf16 scales/biases), 4 or 8 bits,
+// any group that is a multiple of 64 (larger groups are expanded to 64 at load: each scale/bias repeated, exact).
 inline QW load_qw(Gpu& g, const Checkpoint& ck, const std::string& p) {
   auto& w = ck.info(p + ".weight");
   if (w.dtype != "U32") {
@@ -76,16 +98,35 @@ inline QW load_qw(Gpu& g, const Checkpoint& ck, const std::string& p) {
   QW r;
   r.E = rank == 3 ? (int)w.shape[0] : 1;
   const int N = (int)w.shape[rank - 2], wk = (int)w.shape[rank - 1], G = (int)sc.shape[rank - 1];
-  const int K = G * 64, bits = (int)((int64_t)wk * 32 / K);
-  if ((bits != 4 && bits != 8) || (int64_t)wk * 32 != (int64_t)K * bits) ck.reject(p + ".weight", "unsupported bits");
+  const G5QSpec qs = g5_qspec(ck, p);
+  if (qs.bits != 4 && qs.bits != 8) ck.reject(p + ".weight", "unsupported bits " + std::to_string(qs.bits) + " (4 or 8)");
+  if (qs.gs < 64 || qs.gs % 64) ck.reject(p + ".scales", "unsupported group " + std::to_string(qs.gs) + " (a multiple of 64)");
+  const int K = G * qs.gs, bits = qs.bits;
+  if ((int64_t)wk * 32 != (int64_t)K * bits)
+    ck.reject(p + ".weight", "shape disagrees with config quantization (" + std::to_string(bits) + " bits, group " +
+                             std::to_string(qs.gs) + ")");
   r.q.wq = g5_load(g, ck, p + ".weight");  // Checkpoint reads past the file cache for big checkpoints (weights.h, 1x)
-  r.q.s = g5_load(g, ck, p + ".scales");
-  r.q.b = g5_load(g, ck, p + ".biases");
+  const int rep = qs.gs / 64, G64 = G * rep;
+  if (rep == 1) {
+    r.q.s = g5_load(g, ck, p + ".scales");
+    r.q.b = g5_load(g, ck, p + ".biases");
+  } else {  // group 128/192/...: each group's scale and bias repeated for its 64-column subgroups (the codes are kept)
+    for (int which = 0; which < 2; which++) {
+      auto& ti = ck.info(p + (which ? ".biases" : ".scales"));
+      std::vector<uint16_t> src(ti.nbytes / 2);
+      ck.read_into(ti, (char*)src.data(), ti.nbytes);
+      BufRef d = g5_alloc(g, src.size() * rep * 2);
+      uint16_t* o = d.ptr<uint16_t>();
+      for (size_t i = 0; i < src.size(); i++)
+        for (int j = 0; j < rep; j++) o[i * rep + j] = src[i];
+      (which ? r.q.b : r.q.s) = d;
+    }
+  }
   r.q.N = N;
   r.q.K = K;
   r.q.bits = bits;
   r.wq_stride = (size_t)N * wk * 4;
-  r.s_stride = (size_t)N * G * 2;
+  r.s_stride = (size_t)N * G64 * 2;
   return r;
 }
 
