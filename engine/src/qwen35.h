@@ -1240,6 +1240,15 @@ struct Qwen35 {
       pf8_on = !cfg.qwen4 && g.nax && qa8_on <= 0 && g.dev.recommendedMaxWorkingSetSize >= (uint64_t)40 << 30;
     if (pf8_on > 0) pf8_prepare(pf8_list);
     if (qa8_on > 0) qa8_prepare();
+    if (!pf8_defer) log_gemm_paths();  // the server logs once it has decided PF8
+  }
+  // One line naming the resolved activation precision of every GEMM path: the evidence for an "exact path" run
+  // (W4A8=0 QA8=0 MOE_QA8=0 PF8=0 -> every int8-activation path off, bf16 activations everywhere).
+  void log_gemm_paths() const {
+    const bool w4a8 = use_w4a8, moeqa8 = moe_qa8 && qa8_on > 0;
+    fprintf(stderr, "inferd: gemm paths: W4A8 %s, QA8 %s, MOE_QA8 %s, PF8 %s -> activations %s\n", w4a8 ? "on" : "off",
+            qa8_on > 0 ? "on" : "off", moeqa8 ? "on" : "off", pf8_on > 0 ? "on" : "off",
+            w4a8 || qa8_on > 0 || moeqa8 || pf8_on > 0 ? "int8 on some paths (approximate)" : "bf16 everywhere (exact)");
   }
   // QA8 auto: on with neural accelerators for the 27B-class models unless PF8 is forced (PF8=1). It beats both MLX's
   // bf16 qmm and PF8 on the Studio (16k prefill 1,842 / 2,432 / 2,680 tok/s) without PF8's int8 copies, so an auto

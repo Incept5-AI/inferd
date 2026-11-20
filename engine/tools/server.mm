@@ -383,6 +383,7 @@ int main(int argc, char** argv) {
       pf8_why = buf;
       if (m.pf8_on > 0) m.pf8_prepare(m.pf8_list);
     }
+    m.log_gemm_paths();
     const double used = g.dev.currentAllocatedSize / gib - n_blocks * (double)block_bytes / gib;
     if (auto_kv) {
       n_blocks = (int)std::min<double>((budget - used - margin) * gib / block_bytes, 1 << 28);
