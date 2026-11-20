@@ -386,3 +386,71 @@ kernel void ds_embed4(device const int* tok [[buffer(0)]], device const bfloat* 
   const bfloat v = E[(size_t)tok[t] * p.H + h];
   for (int s = 0; s < 4; s++) streams[((size_t)t * 4 + s) * p.H + h] = v;
 }
+
+// ---- Indexer (long context, 20 Nov). Scores of every query against every visible compressed row:
+//   score[t, j] = sum_h w[t, h] * relu(<iq[t, h, :], ik[j, :]>), -inf for j >= (pos0 + t + 1) / ratio.
+// w already carries (index_head_dim * index_heads)^-0.5. One thread per (j, t); fp32 accumulation.
+struct DsIdxScoreArgs { int T, G, heads, Di, ratio, pos0; };
+kernel void ds_index_score(device const bfloat* iq [[buffer(0)]], device const bfloat* ik [[buffer(1)]],
+                           device const float* w [[buffer(2)]], device float* scores [[buffer(3)]],
+                           constant DsIdxScoreArgs& p [[buffer(4)]], uint2 gid [[thread_position_in_grid]]) {
+  const int j = gid.x, t = gid.y;
+  if (j >= p.G || t >= p.T) return;
+  device float* out = scores + (size_t)t * p.G + j;
+  if (j >= (p.pos0 + t + 1) / p.ratio) { *out = -INFINITY; return; }
+  device const bfloat* k = ik + (size_t)j * p.Di;
+  float s = 0.f;
+  for (int h = 0; h < p.heads; h++) {
+    device const bfloat* q = iq + ((size_t)t * p.heads + h) * p.Di;
+    float d = 0.f;
+    for (int i = 0; i < p.Di; i++) d += float(q[i]) * float(k[i]);
+    s += max(d, 0.f) * w[(size_t)t * p.heads + h];
+  }
+  *out = s;
+}
+
+// Attention over the window and a selected list of compressed rows (sel [T, K], -1 = none), as ds_attn_naive.
+struct DsAttnSelArgs { int heads, D, W, K, pos0; float scale; };
+kernel void ds_attn_sel(device const bfloat* q [[buffer(0)]], device const bfloat* win [[buffer(1)]],
+                        device const bfloat* comp [[buffer(2)]], device const float* sinks [[buffer(3)]],
+                        device bfloat* out [[buffer(4)]], device const int* sel [[buffer(5)]], constant DsAttnSelArgs& p [[buffer(6)]],
+                        uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                        uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  const int h = tg.x, t = tg.y, pos = p.pos0 + t;
+  device const bfloat* qr = q + ((size_t)t * p.heads + h) * p.D;
+  const float q0 = float(qr[2 * tid]), q1 = float(qr[2 * tid + 1]);
+  threadgroup float part[8];
+  float mx = sinks[h], den = 1.f, o0 = 0.f, o1 = 0.f;
+  auto visit = [&](device const bfloat* k) {
+    const float k0 = float(k[2 * tid]), k1 = float(k[2 * tid + 1]);
+    float d = simd_sum(q0 * k0 + q1 * k1);
+    if (lane == 0) part[sg] = d;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float s = 0.f;
+    for (int i = 0; i < 8; i++) s += part[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    s *= p.scale;
+    const float nm = max(mx, s), c = exp(mx - nm), e = exp(s - nm);
+    den = den * c + e;
+    o0 = o0 * c + e * k0;
+    o1 = o1 * c + e * k1;
+    mx = nm;
+  };
+  const int w0 = max(0, pos - p.W + 1);
+  for (int j = w0; j <= pos; j++) visit(win + (size_t)(j - p.pos0) * p.D);
+  device const int* sl = sel + (size_t)t * p.K;
+  for (int k = 0; k < p.K; k++) {
+    const int g = sl[k];
+    if (g >= 0) visit(comp + (size_t)g * p.D);
+  }
+  device bfloat* o = out + ((size_t)t * p.heads + h) * p.D;
+  o[2 * tid] = bfloat(o0 / den);
+  o[2 * tid + 1] = bfloat(o1 / den);
+}
+
+// Scale a [T, heads] float buffer from a bf16 linear output: w = float(x) * scale.
+struct DsScaleArgs { int n; float scale; };
+kernel void ds_bf16_to_f32_scaled(device const bfloat* x [[buffer(0)]], device float* y [[buffer(1)]],
+                                  constant DsScaleArgs& p [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+  if ((int)i < p.n) y[i] = float(x[i]) * p.scale;
+}

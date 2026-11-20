@@ -91,7 +91,7 @@ int main(int argc, char** argv) {
     tf >> B >> T;
     std::vector<int> toks(T);
     for (auto& v : toks) tf >> v;
-    if (T > 512) { fprintf(stderr, "first light: T <= 512\n"); return 1; }
+    if (T > 65536) { fprintf(stderr, "ds_fwd: T <= 65536\n"); return 1; }
     const std::string out = argv[3];
     const int H = c.hidden, D = c.head_dim, NH = c.heads, V = c.vocab;
     // E = experts in the files (REAP checkpoints prune them; config.json may still say 384 before its patch)
@@ -104,6 +104,11 @@ int main(int argc, char** argv) {
     memcpy(tok.ptr<int>(), toks.data(), (size_t)T * 4);
     std::map<int, BufRef> comp;  // kv source layer -> compressed rows [G, D]
     std::map<int, int> compG;
+    std::map<int, BufRef> idxk;  // kv source layer -> index keys [G, Di] (from the unroped latent)
+    std::map<int, BufRef> selb;  // index source layer -> selected compressed rows [T, K] (-1 = none)
+    std::vector<char> cand;      // candidate blocks of the candidate source, per (t, block): 1 = kept
+    int cand_nb = 0;
+    const int KSEL = c.idx_topk, IH = c.idx_heads, DI = c.idx_dim;
     // Engram: host hash ids, rows fetched from the table servers (one per Engram layer)
     // Engram: host hash ids; rows pread from the layer's table in the checkpoint (row = W/2 bytes + 2 x W/32 bf16)
     struct EgL { std::vector<int64_t> mult, primes, offs; const TensorInfo *tw = nullptr, *ts = nullptr, *tb = nullptr; BufRef w, sc, bi; };
@@ -234,6 +239,15 @@ int main(int argc, char** argv) {
           if (ratio > 1) cwg = load_lin(g, ck, L + "attn.compressor.wgate");
           cnw = ck.load(g, L + "attn.compressor.norm.weight");
         }
+        const bool isrc = ratio > 0 && c.idx_src[l] == l;
+        Lin iwqb, iwp, iwk;
+        BufRef iknw, iq, wpb, wpf, sc;
+        if (isrc) {
+          iwqb = load_lin(g, ck, L + "attn.indexer.wq_b");
+          iwp = load_lin(g, ck, L + "attn.indexer.weights_proj");
+          iq = buf((size_t)T * IH * DI * 2); wpb = buf((size_t)T * IH * 2); wpf = buf((size_t)T * IH * 4);
+        }
+        if (src) { iwk = load_lin(g, ck, L + "attn.indexer.wk"); iknw = ck.load(g, L + "attn.indexer.k_norm.weight"); }
         id<MTLCommandBuffer> cb = [g.queue commandBuffer];
         {
           Enc e(g, cb);
@@ -267,13 +281,81 @@ int main(int argc, char** argv) {
               } else {
                 norm(e, ckv, cnw, comp[l], G, D);
               }
+              idxk[l] = g.alloc((size_t)G * DI * 2);
+              run_lin(g, e, comp[l], iwk, idxk[l], G);   // the indexer reads the unroped latent
+              norm(e, idxk[l], iknw, idxk[l], G, DI);
+              rope(e, idxk[l], freqs, G, 1, 0, (float)ratio, 0);
               rope(e, comp[l], freqs, G, 1, 0, (float)ratio, 0);
               fq(e, comp[l], G * D, 16, 2);
             }
           }
-          struct { int heads, D, W, ratio, pos0; float scale; } aa{NH, D, c.window, ratio, 0, 1.f / std::sqrt((float)D)};
-          const BufRef& cr = ratio > 0 ? comp[c.kv_src[l]] : kv;
-          e.k("ds_attn_naive").buf(0, q).buf(1, kv).buf(2, cr).buf(3, sinks).buf(4, att).args(5, aa);
+          if (isrc && compG[c.kv_src[l]] > 0) {  // queries, head weights, scores against the source's index keys
+            const int Gs = compG[c.kv_src[l]];
+            sc = buf((size_t)T * Gs * 4);
+            run_lin(g, e, qn, iwqb, iq, T);
+            rope(e, iq, freqs, T, IH, 0, 1.f, 0);
+            run_lin(g, e, xn, iwp, wpb, T);
+            struct { int n; float scale; } wa{T * IH, 1.f / std::sqrt((float)DI * IH)};
+            e.k("ds_bf16_to_f32_scaled").buf(0, wpb).buf(1, wpf).args(2, wa);
+            e.threads(MTLSizeMake(T * IH, 1, 1), MTLSizeMake(256, 1, 1));
+            struct { int T, G, heads, Di, ratio, pos0; } sa{T, Gs, IH, DI, ratio, 0};
+            e.k("ds_index_score").buf(0, iq).buf(1, idxk[c.kv_src[l]]).buf(2, wpf).buf(3, sc).args(4, sa);
+            e.threads(MTLSizeMake(Gs, T, 1), MTLSizeMake(64, 1, 1));
+          }
+          e.end();
+        }
+        commit(cb);
+        if (isrc && compG[c.kv_src[l]] > 0) {  // top-k on the host (and the candidate blocks of the candidate source)
+          const int Gs = compG[c.kv_src[l]], NB = (Gs + c.cand_block - 1) / c.cand_block;
+          float* S = sc.ptr<float>();
+          const bool is_cand = l == c.cand_src, uses_cand = c.cand_src >= 0 && c.cand_src < l && !cand.empty();
+          if (is_cand) { cand.assign((size_t)T * NB, 1); cand_nb = NB; }
+          selb[l] = g.alloc((size_t)T * KSEL * 4);
+          int* sel = selb[l].ptr<int>();
+          std::vector<int> ord;
+          std::vector<float> bs;
+          for (int t = 0; t < T; t++) {
+            float* row = S + (size_t)t * Gs;
+            const int n = std::min(Gs, (t + 1) / ratio);
+            if (is_cand && NB > c.cand_topk_blocks) {  // keep the best blocks (block max), the newest pinned
+              bs.assign(NB, -INFINITY);
+              for (int j = 0; j < n; j++) bs[j / c.cand_block] = std::max(bs[j / c.cand_block], row[j]);
+              const int last = n > 0 ? (n - 1) / c.cand_block : -1;
+              ord.resize(NB);
+              for (int b = 0; b < NB; b++) ord[b] = b;
+              std::stable_sort(ord.begin(), ord.end(), [&](int a, int b) {
+                const float va = a == last ? INFINITY : bs[a], vb = b == last ? INFINITY : bs[b];
+                return va > vb; });
+              char* cr = &cand[(size_t)t * NB];
+              for (int r = 0; r < NB; r++) cr[ord[r]] = r < c.cand_topk_blocks && bs[ord[r]] > -INFINITY;
+            }
+            if (uses_cand) {
+              const char* cr = &cand[(size_t)t * cand_nb];
+              for (int j = 0; j < n; j++) if (!cr[j / c.cand_block]) row[j] = -INFINITY;
+            }
+            int* o = sel + (size_t)t * KSEL;
+            if (n <= KSEL) {
+              for (int k = 0; k < KSEL; k++) o[k] = k < n ? k : -1;
+              continue;
+            }
+            ord.resize(n);
+            for (int j = 0; j < n; j++) ord[j] = j;
+            std::partial_sort(ord.begin(), ord.begin() + KSEL, ord.end(), [&](int a, int b) {
+              return row[a] > row[b] || (row[a] == row[b] && a < b); });
+            std::sort(ord.begin(), ord.begin() + KSEL);
+            for (int k = 0; k < KSEL; k++) o[k] = row[ord[k]] > -INFINITY ? ord[k] : -1;
+          }
+        }
+        cb = [g.queue commandBuffer];
+        {
+          Enc e(g, cb);
+          if (ratio > 0 && selb.count(c.idx_src[l])) {
+            struct { int heads, D, W, K, pos0; float scale; } aa{NH, D, c.window, KSEL, 0, 1.f / std::sqrt((float)D)};
+            e.k("ds_attn_sel").buf(0, q).buf(1, kv).buf(2, comp[c.kv_src[l]]).buf(3, sinks).buf(4, att).buf(5, selb[c.idx_src[l]]).args(6, aa);
+          } else {  // window only (ratio 0, or no compressed row yet)
+            struct { int heads, D, W, ratio, pos0; float scale; } aa{NH, D, c.window, 0, 0, 1.f / std::sqrt((float)D)};
+            e.k("ds_attn_naive").buf(0, q).buf(1, kv).buf(2, kv).buf(3, sinks).buf(4, att).args(5, aa);
+          }
           e.groups(MTLSizeMake(NH, T, 1), MTLSizeMake(256, 1, 1));
           rope(e, att, freqs, T, NH, 0, 1.f, 1);
           struct { int groups, R, Kg; } ga{c.o_groups, c.o_lora, NH * D / c.o_groups};
