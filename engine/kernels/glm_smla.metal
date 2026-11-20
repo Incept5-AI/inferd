@@ -315,3 +315,67 @@ kernel void glm_idx_score_tc(device const bfloat* qb [[buffer(0)]], device const
     }
   }
 }
+
+// Prefill absorb / unembed on tensor ops (2026-11-20), with embed_q / unembed_out dequantized to bf16 once at load
+// (glm_dequant_mq below: the same values mlx's quantized_matmul uses). One threadgroup per (16 rows, head), 8
+// simdgroups; each simdgroup computes 32 output columns per pass, as Q.K^T in glm_smla (rows = the 16 rows, "keys" =
+// the weight's output rows, dims = its input):
+//   absorb:  qa[r][h][c]       = sum_d q_nope[r][h][d] * We[h][c][d]   (d < 192, c < 512: 2 passes per simdgroup)
+//   unembed: out[r][h*256 + j] = sum_c ol[r][h][c]     * Wu[h][j][c]   (c < 512, j < 256: 1 pass per simdgroup)
+// grid threadgroups (ceil(T / 16), 64), 256 threads.
+template <int KD, int NOUT>
+METAL_FUNC void glm_rowgemm(const device bfloat* a, long lda, int nrows, const device bfloat* w,
+                            device bfloat* out, long ldo, ushort lane, ushort g) {
+  using F = SmlaFrag;
+  using ScoreTile = SmlaTile<F, 32>;
+  const short2 cc = smla_coord<F>(lane);
+  const short fn = cc.x, fm = cc.y;
+  metal::array<const device bfloat*, 2> arow;
+  SMLA_UNROLL for (short i = 0; i < 2; i++) arow[i] = a + (long)min(fm + 8 * i, nrows - 1) * lda + F::q_offset(fn);
+  constexpr int PASSES = NOUT / (8 * 32);
+  SMLA_UNROLL for (int ps = 0; ps < PASSES; ps++) {
+    const int c0 = (ps * 8 + g) * 32;
+    metal::array<const device bfloat*, F::kKeys> wr;
+    SMLA_UNROLL for (short n = 0; n < F::kKeys; n++) wr[n] = w + (long)(c0 + F::key(n, fn, fm)) * KD + F::k_offset(fn, fm);
+    ScoreTile s;
+    SMLA_UNROLL for (short n = 0; n < ScoreTile::kN; n++) s.f[0][n] = 0;
+    _Pragma("clang loop unroll_count(4)") for (int c = 0; c < KD; c += F::kStep) smla_score_step<F, bfloat>(s, arow, wr, c);
+    SMLA_UNROLL for (short r = 0; r < 2; r++) {
+      const int ri = fm + 8 * r;
+      if (ri >= nrows) continue;
+      SMLA_UNROLL for (short c = 0; c < ScoreTile::kCols; c++) out[(long)ri * ldo + c0 + ScoreTile::col(c, fn)] = bfloat(s.at(r, c));
+    }
+  }
+}
+struct RowGemmArgs { int T, qb_stride; };
+kernel void glm_absorb_tc(device const bfloat* qb [[buffer(0)]], device const bfloat* We [[buffer(1)]],
+                          device bfloat* qa [[buffer(2)]], constant RowGemmArgs& p [[buffer(3)]],
+                          uint2 tgp [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]],
+                          ushort g [[simdgroup_index_in_threadgroup]]) {
+  const int r0 = tgp.x * 16, h = tgp.y, nr = min(16, p.T - r0);
+  glm_rowgemm<192, 512>(qb + (long)r0 * p.qb_stride + h * 256, p.qb_stride, nr, We + (long)h * 512 * 192,
+                        qa + ((long)r0 * NH + h) * DK, (long)NH * DK, lane, g);
+}
+kernel void glm_unembed_tc(device const bfloat* ol [[buffer(0)]], device const bfloat* Wu [[buffer(1)]],
+                           device bfloat* out [[buffer(2)]], constant RowGemmArgs& p [[buffer(3)]],
+                           uint2 tgp [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]],
+                           ushort g [[simdgroup_index_in_threadgroup]]) {
+  const int r0 = tgp.x * 16, h = tgp.y, nr = min(16, p.T - r0);
+  glm_rowgemm<512, 256>(ol + ((long)r0 * NH + h) * R, (long)NH * R, nr, Wu + (long)h * 256 * 512,
+                        out + (long)r0 * NH * 256 + h * 256, (long)NH * 256, lane, g);
+}
+// The q_pe part of qa (cols 512..575) for prefill steps (glm_absorb writes it inline). grid threads (64, NH, T).
+kernel void glm_qpe_copy(device const bfloat* qb [[buffer(0)]], device bfloat* qa [[buffer(1)]],
+                         constant RowGemmArgs& p [[buffer(2)]], uint3 gid [[thread_position_in_grid]]) {
+  const int d = gid.x, h = gid.y, t = gid.z;
+  qa[((long)t * NH + h) * DK + R + d] = qb[(long)t * p.qb_stride + h * 256 + 192 + d];
+}
+// MLX affine 4-bit g64 [E][N][K] -> bf16 [E][N][K] (load time). grid threads (K, N, E).
+kernel void glm_dequant_mq(device const uint* W [[buffer(0)]], device const bfloat* S [[buffer(1)]],
+                           device const bfloat* B [[buffer(2)]], device bfloat* out [[buffer(3)]],
+                           constant int2& nk [[buffer(4)]], uint3 gid [[thread_position_in_grid]]) {
+  const int k = gid.x, n = gid.y, e = gid.z, N = nk.x, K = nk.y;
+  const long r = (long)e * N + n;
+  const uint q = (W[r * (K / 8) + k / 8] >> ((k % 8) * 4)) & 15u;
+  out[r * K + k] = bfloat(float(q) * float(S[r * (K / 64) + k / 64]) + float(B[r * (K / 64) + k / 64]));
+}

@@ -375,6 +375,7 @@ struct Layer {
   // per-head 4-bit matrices, ikn_w / ikn_b the indexer key LayerNorm, ebias the router's correction bias (f32).
   QLinear qb;
   MoeW embed_q, unembed_out;
+  BufRef embed_qd, unembed_d;  // the same, dequantized to bf16 at load (prefill tensor-op GEMMs; NAX GPUs)
   BufRef ikn_w, ikn_b, ebias;
   bool glm_full = false, glm_dense = false;
 };
@@ -727,6 +728,23 @@ struct Qwen35 {
       glm_sc_bytes = std::max(glm_sc_bytes, (size_t)max_blocks * KV_BLOCK * 4);
       glm_sc = g.alloc(glm_sc_bytes);
       for (int i = 0; i < B; i++) glm_cnt.ptr<int>()[i] = -1;
+      if (g.nax && env_int("GLM_TC_ROWS", 64) > 0) {  // bf16 copies of embed_q / unembed_out for the prefill GEMMs
+        id<MTLCommandBuffer> cb = [g.queue commandBuffer];
+        Enc e(g, cb);
+        for (auto& ly : L) {
+          for (int w = 0; w < 2; w++) {
+            const MoeW& m = w ? ly.unembed_out : ly.embed_q;
+            BufRef out = g.alloc((size_t)m.E * m.N * m.K * 2);
+            int nk[2] = {m.N, m.K};
+            e.k("glm_dequant_mq").buf(0, m.wq).buf(1, m.s).buf(2, m.b).buf(3, out).args(4, nk);
+            e.threads(S3(m.K, m.N, m.E), S3(64, 4, 1));
+            (w ? ly.unembed_d : ly.embed_qd) = out;
+          }
+        }
+        e.end();
+        [cb commit];
+        [cb waitUntilCompleted];
+      }
     }
     max_out = max_seqs;
     logits = g.alloc((size_t)max_out * cfg.vocab * 2);
@@ -2751,8 +2769,18 @@ struct Qwen35 {
     e.groups(S3(T), S3(256));
     e.k("glm_q_rope").buf(0, glm_qb).buf(1, pos).args(2, ga);
     e.threads(S3(32, NH + 32, T), S3(32, 4, 1));
+    static const int tc_rows = env_int("GLM_TC_ROWS", 64);
+    const bool tc = tc_rows > 0 && T >= tc_rows && ly.embed_qd.buf;
+    struct { int T, qb_stride; } rg{T, ly.qb.N};
+    if (tc) {  // prefill: tensor-op GEMMs on the bf16 copies (kernels/glm_smla.metal)
+      e.k("glm_qpe_copy").buf(0, glm_qb).buf(1, glm_qa).args(2, rg);
+      e.threads(S3(64, NH, T), S3(64, 1, 1));
+      e.k("glm_absorb_tc").buf(0, glm_qb).buf(1, ly.embed_qd).buf(2, glm_qa).args(3, rg);
+      e.groups(S3((T + 15) / 16, NH), S3(256));
+    } else {
     e.k("glm_absorb").buf(0, glm_qb).buf(1, ly.embed_q.wq).buf(2, ly.embed_q.s).buf(3, ly.embed_q.b).buf(4, glm_qa).args(5, ga);
     e.threads(S3(576, NH, T), S3(64, 1, 1));
+    }
     if (ly.glm_full) {  // selections for this step's rows (rows with <= 2048 visible keys get cnt -1: all of them)
       if (max_ctx > 2048 && on("dsa")) {
         const int stride = (max_ctx + 255) / 256 * 256;
@@ -2816,9 +2844,14 @@ struct Qwen35 {
       e.threads(S3(512, NH, T), S3(256, 1, 1));
     }
   glm_attn_done:
+    if (tc) {
+      e.k("glm_unembed_tc").buf(0, glm_ol).buf(1, ly.unembed_d).buf(2, act).args(3, rg);
+      e.groups(S3((T + 15) / 16, NH), S3(256));
+    } else {
     e.k("glm_unembed").buf(0, glm_ol).buf(1, ly.unembed_out.wq).buf(2, ly.unembed_out.s).buf(3, ly.unembed_out.b)
         .buf(4, act);
     e.threads(S3(256, NH, T), S3(64, 1, 1));
+    }
     gemm(e, act, ly.out_proj, x, T, 1, true);
     if (!ly.glm_dense) {
       encode_moe(e, ly, T);
