@@ -33,8 +33,10 @@
 #include <fstream>
 #include <unordered_map>
 #include "core/config.h"  // plain C++: the host test includes it too
+#include "core/spec.h"    // core::DrafterSlots: the drafter's per-slot state (plain C++)
 #ifndef SPILL_HOST_TEST  // tools/spill_test.cc supplies host stubs
-#include "dflash.h"
+#include "gpu.h"
+#include "cache_store.h"
 #include "model.h"
 #endif
 
@@ -78,7 +80,7 @@ struct Sum64 {
 
 struct SpillTier {
   Model& m;
-  Drafter* d;
+  core::DrafterSlots* d;  // the drafter's per-slot state (its context rings), or none
   std::string dir;
   size_t quota, used = 0;
   struct Entry {
@@ -146,7 +148,7 @@ struct SpillTier {
 
   // The tier lives in <SPILL_DIR>/inferd-spill, which it owns: only that subdirectory is ever cleared or removed, so a
   // mistaken SPILL_DIR (a home or project directory) cannot be deleted (Codex review F04, 2026-11-01).
-  SpillTier(Model& m, Drafter* d, const std::string& base, double gib, const std::string& identity = "")
+  SpillTier(Model& m, core::DrafterSlots* d, const std::string& base, double gib, const std::string& identity = "")
       : m(m), d(d), dir(base + "/inferd-spill"), quota((size_t)(gib * (1ull << 30))) {
     persist = knob::on(KN::SPILL_PERSIST);
     // One engine per tier: an exclusive lock beside the directory (inside it would be deleted by a clear), held for the
@@ -285,9 +287,8 @@ struct SpillTier {
   // Sizes from the model's cache layout (refactor P9, src/core/cache.h): every paged spec of a block, every slot spec of
   // a sequence's state, plus the drafter's context rings. For a uniform Qwen layout these equal the pre-P9 formulas
   // (KV pools x 2 x (K + scales); GDN layers x (conv + ssm)), so the manifest below is unchanged.
-  size_t ring_bytes() const { return d ? d->slot_ring_bytes() : 0; }
   size_t block_bytes() const { return m.layout().block_bytes(); }
-  size_t state_bytes() const { return m.layout().slot_bytes() + (d ? d->nl * 2 * ring_bytes() : 0); }
+  size_t state_bytes() const { return m.layout().slot_bytes() + (d ? d->slot_state_bytes() : 0); }
 
   bool has(uint64_t h) const { return entries.count(h) != 0; }
   std::string path(char kind, uint64_t h) const {
@@ -301,13 +302,7 @@ struct SpillTier {
   template <class F> void block_regions(int b, F&& f) { m.caches().block_regions(b, f); }
   template <class F> void state_regions(int slot, F&& f) {
     m.caches().slot_regions(slot, f);
-    if (d) {
-      const size_t rb = ring_bytes();
-      for (int l = 0; l < d->nl; l++) {
-        f(d->kr[l].ptr<char>() + (size_t)slot * rb, rb);
-        f(d->vr[l].ptr<char>() + (size_t)slot * rb, rb);
-      }
-    }
+    if (d) d->slot_regions(slot, f);  // DFlash2: each layer's K then V ring of the slot
   }
 
   // Write / read a file of regions through a 64 MiB staging buffer (large sequential I/O, no page cache). The file

@@ -25,8 +25,9 @@ struct SpecCaps {
   bool trees = false;    // token-tree verify (Qwen35's GDN tree kernels; dense and MoE Qwen, not Flash-Next)
   int max_out = 0;       // output (logits) rows a step may have: verify rows + one per other sequence
   int tape_rows = 0;     // rows the recurrent rollback tapes hold: verify blocks go first in a step when < max_tokens
-  int spec_rows = 0;     // verify rows the scratch was sized for (Scheduler::spec_rows_cap or max_seqs x kMaxBlock)
+  int spec_rows = 0;     // verify rows the scratch was sized for (core::SpecSizing, or max_seqs x kMaxBlock)
   int vtop_k = 64;       // verify rows' candidates for exact speculative sampling (16 or 64)
+  size_t tape_bytes = 0;  // bytes of the recurrent rollback tapes (the server's drafter memory line)
 };
 
 // The model's step capacity: rows and sequences per step, state slots, the KV block pool and a block-table row.

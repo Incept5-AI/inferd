@@ -22,7 +22,7 @@ Start with these:
 | `engine/src/qwen35.h` | The model: fused projections, paged KV (32-token blocks, head-plane layout), GDN state slots, ragged steps (`set_batch` + `encode_step`), the kernel routing per M |
 | `engine/src/scheduler.h` | Continuous batching, chunked prefill, the prefix cache (block trie + GDN snapshots), admission, preemption, the draft-block tuner |
 | `engine/src/spill.h` | The SSD tier under the prefix cache (content-addressed blocks, per-chain state files, optional persistence) |
-| `engine/src/dflash.h`, `kernels/model/spec.metal` | The DFlash2 drafter, speculative verify / accept / replay, speculative sampling |
+| `engine/src/spec/` (`drafter.h` interfaces, `dflash2.h`), `kernels/model/spec.metal` | The DFlash2 drafter, speculative verify / accept / replay, speculative sampling |
 | `engine/src/moe.h`, `kernels/moe/moe.metal` | MoE (Qwen3.6-35B-A3B smoke port) |
 | `engine/src/ane.h`, `kernels/model/ane.metal` | The Neural Engine FFN split for prefill (`ANE_UNITS`) |
 | `engine/src/gpu.h`, `weights.h`, `json.h` | Metal device/pipelines, checkpoint loading (bits detected per tensor), a small JSON parser |

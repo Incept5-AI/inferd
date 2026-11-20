@@ -14,6 +14,8 @@ struct CacheStore;
 struct Tree;
 
 // The command-buffer policy of a step (today Qwen35's commit_early / early / cb_split / no_split_step / ane_rows).
+namespace spec { struct TargetTaps; }
+
 struct StepHooks {
   virtual ~StepHooks() = default;
   // Layers per command buffer (0 = one buffer). The scheduler turns it off for host-built tree steps.
@@ -42,7 +44,7 @@ struct Model {
   virtual void alloc_kv(int n_blocks) = 0;
 
   // Speculative verify: size the verify scratch (logits for every verify row, hidden captures at `layers`, rollback
-  // tapes) for blocks of `block` rows; rows > 0 caps the verify rows of a step (Scheduler::spec_rows_cap). A second call
+  // tapes) for blocks of `block` rows; rows > 0 caps the verify rows of a step (core::SpecSizing). A second call
   // is a no-op. set_verify(true) turns verify on (argmax for every output row, accept, rollback).
   virtual void enable_spec(const std::vector<int>& layers, int block, int rows = 0) = 0;
   virtual void set_verify(bool on) = 0;
@@ -55,6 +57,8 @@ struct Model {
   virtual void encode_step(id<MTLCommandBuffer> __strong& cb, int T, int S) = 0;
   virtual core::StepResult result(int T, int S) const = 0;
   virtual StepHooks& hooks() = 0;
+  // What a drafter may use of this model (src/spec/drafter.h); nullptr: no drafter can attach (refactor P13).
+  virtual spec::TargetTaps* taps() { return nullptr; }
 
   template <class M> M* as() { return dynamic_cast<M*>(this); }
 };

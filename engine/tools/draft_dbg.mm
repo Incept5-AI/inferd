@@ -1,7 +1,8 @@
 // draft_dbg <target> <draft> <tokens.txt> <reps>: prefill prompt 0, append drafter context, run the draft block
 // `reps` times on identical inputs; print draft tokens and buffer checksums each time.
 #include <fstream>
-#include "../src/dflash.h"
+#include "../src/qwen35.h"
+#include "../src/spec/dflash2.h"
 static uint64_t ck(const BufRef& b, size_t n) {
   const uint16_t* p = b.ptr<uint16_t>(); uint64_t h = 1469598103934665603ull;
   for (size_t i = 0; i < n; i++) { h ^= p[i]; h *= 1099511628211ull; } return h;
@@ -15,7 +16,7 @@ int main(int argc, char** argv) {
     int reps = atoi(argv[4]);
     int maxb = (T + 64) / KV_BLOCK + 2;
     Qwen35 m(g, tck, std::max(T, kMaxBlock), 1, 1, maxb, maxb);
-    Drafter d(g, m, dck);
+    DFlash2 d(g, m, dck);
     m.enable_spec(d.target_layers, d.block);
     m.verify = true;
     std::vector<int> blocks; for (int j = 0; j < maxb; j++) blocks.push_back(j);
@@ -26,7 +27,7 @@ int main(int argc, char** argv) {
     m.encode_step(cb, TT, 1); [cb commit]; [cb waitUntilCompleted];
     int staged = m.io.pred.ptr<int>()[0];
     printf("staged %d\n", staged);
-    std::vector<Drafter::CtxRow> ctx; for (int j = 0; j < T; j++) ctx.push_back({j, j, 0});
+    std::vector<spec::CtxRow> ctx; for (int j = 0; j < T; j++) ctx.push_back({j, j, 0});
     cb = [g.queue commandBuffer]; { Enc e(g, cb); d.encode_context(e, ctx, 0); e.end(); } [cb commit]; [cb waitUntilCompleted];
     {
       auto bf = [](uint16_t u) { uint32_t x = (uint32_t)u << 16; float f; memcpy(&f, &x, 4); return f; };

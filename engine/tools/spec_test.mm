@@ -3,7 +3,7 @@
 //   DFlash2 speculation, for B sequences batched together. Checks the two outputs are identical (speculation
 //   must be lossless) and reports tokens/s and tokens committed per cycle.
 // SPEC_LENS=6,5,5: chain rows per sequence (cycled over the B sequences, each 2..DRAFT_BLOCK), drafted and verified at
-// its own length (Drafter::BlockSeq::len, what the scheduler's SPEC_FILL hands out). SPEC_TRACE=<file>: the tokens each
+// its own length (DFlash2::BlockSeq::len, what the scheduler's SPEC_FILL hands out). SPEC_TRACE=<file>: the tokens each
 // sequence committed per cycle, one line per sequence ("<seq> <rows>: c c ..."). The generated tokens are the target's
 // whatever the drafts are, so the test of a ragged block is this trace against a uniform run's at the same length.
 // Outputs (both runs' token rows, plain first, for tools/tie_check.py) go to SPEC_OUT, else a fresh
@@ -14,7 +14,8 @@
 #include <fstream>
 #include <sstream>
 #include <unistd.h>
-#include "../src/dflash.h"
+#include "../src/qwen35.h"
+#include "../src/spec/dflash2.h"
 #include "../src/tree.h"
 
 static double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
@@ -34,7 +35,7 @@ static const bool tree_sim_on = knob::present(KN::TREE_SIM);
 
 // Offline tree study: for every recorded cycle, build trees from the drafter's output and walk them against the
 // greedy continuation the run produced (the target's own tokens), so acceptance per tree shape needs no verify pass.
-static void tree_sim(const std::vector<SimCycle>& sim, const std::vector<std::vector<int>>& toks, Drafter& d) {
+static void tree_sim(const std::vector<SimCycle>& sim, const std::vector<std::vector<int>>& toks, DFlash2& d) {
   std::vector<int> budgets;
   for (const char* s = knob::raw(KN::TREE_SIM); *s;) { budgets.push_back(atoi(s)); while (*s && *s != ',') s++; if (*s) s++; }
   std::vector<int> kids{1, 2, 3, 4, 8};
@@ -114,10 +115,10 @@ int main(int argc, char** argv) {
     // The run ends when the slowest sequence has n_gen tokens; until then a faster one commits up to a block per cycle.
     // Pages for only n_gen + 16 let it run into the next sequence's row of the block table and overwrite the start of
     // that sequence's prompt (2026-11-15: a 5-row sequence reached 446 tokens beside a 2-row one at 192).
-    int maxb = (T + (n_gen + 1) * Drafter::env_block() + kMaxTree) / KV_BLOCK + 2;
+    int maxb = (T + (n_gen + 1) * DFlash2::env_block() + kMaxTree) / KV_BLOCK + 2;
     Qwen35 m(g, tck, std::max(T, B * kMaxBlock), B, B, B * maxb, maxb);  // prefill one prompt per step, like the server
     double t0 = now();
-    Drafter d(g, m, dck);
+    DFlash2 d(g, m, dck);
     m.enable_spec(d.target_layers, d.block);
     printf("drafter loaded in %.1f s\n", now() - t0);
     std::vector<int> lens;
@@ -157,7 +158,7 @@ int main(int argc, char** argv) {
       for (int b = 0; b < B; b++) { m.reset_slot(b); toks[b] = prompts[b % B0]; }
       // Prefill one prompt per step and enter its rows into the drafter context, as the server does (a single step
       // over all prompts sized the per-layer tapes for T * B tokens: 177 GiB at 16 x 6k).
-      std::vector<Drafter::CtxRow> ctx;
+      std::vector<spec::CtxRow> ctx;
       for (int b = 0; b < B; b++) {
         std::vector<core::SeqStep> w{{b, &blocks[b], 0, toks[b].data(), T, false}};
         int TT = m.set_batch(core::StepHost::of(w));
@@ -199,7 +200,7 @@ int main(int argc, char** argv) {
         cb = [g.queue commandBuffer];
         std::vector<core::SeqStep> vw;
         std::vector<std::vector<int>> vt(B);
-        std::vector<Drafter::BlockSeq> bs;
+        std::vector<DFlash2::BlockSeq> bs;
         int row = 0;
         for (int b = 0; b < B; b++) {
           int L = tree_on ? tree_n : spec_on ? len_of(b) : 1;

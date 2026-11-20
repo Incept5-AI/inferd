@@ -37,6 +37,7 @@ static int gpu_cores() {
 #include "qwen4.h"
 #include "core/config.h"
 #include "ops/linear.h"
+#include "spec/drafter.h"
 
 #include "models/qwen35/args.h"
 #include "models/qwen35/config.h"
@@ -44,7 +45,7 @@ static int gpu_cores() {
 
 // Qwen35 implements the runtime's Model interface (src/model.h), its command-buffer hooks and the GEMM row tiling the
 // spec policy reads through DeviceCaps.
-struct Qwen35 : Model, StepHooks, core::RowTiling {
+struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps {
   // The step's device tables (src/step_dev.h): the backend's half of core::StepHost, owned here until the backend seam
   // (P15). The encode code names them as io's members (io.tok, io.seq_start, ...).
   StepDev io;
@@ -582,13 +583,14 @@ struct Qwen35 : Model, StepHooks, core::RowTiling {
 
   // Allocate what speculative verify needs: logits/argmax for every row of up to max_seqs blocks, the hidden
   // capture for the drafter, and a tape per GDN layer.
-  // rows > 0 (the server: Scheduler::spec_rows_cap, the most verify rows its block policy ever plans in a step)
+  // rows > 0 (the server: core::SpecSizing, the most verify rows its block policy ever plans in a step)
   // sizes the logits and the GDN tapes for those rows instead of max_seqs x block and every row of a step (max_tokens).
   // The tapes were most of the drafter's cost: 48 GDN layers x 41 KB a row x 2,304 rows = 4.3 GiB on a 16-sequence
   // mini (2026-11-02), where at most 128 rows ever need replaying. Steps with more rows than the tapes hold (a prefill
   // chunk next to verify blocks) run the GDN kernels on the ordinary scratch and copy the verify rows, which the
   // scheduler puts first, into the tapes (tape_save).
   int spec_rows = 0, tape_rows = 0;  // io.spec_end: end of the step's last speculative row (set_batch)
+  bool spec_sized = false;            // spec_rows came from core::SpecSizing (the server), not the max_seqs x 16 default
   bool tape_force = knob::on(KN::TAPE_COPY);  // test: every verify step on the copy path
   BufRef tape_xs;  // copy mode: the conv inputs of every row (tape_x's stand-in)
   // Debug (DUMP_LAYERS in decode_test check): the residual after each listed layer, for every row of the last step.
@@ -596,6 +598,18 @@ struct Qwen35 : Model, StepHooks, core::RowTiling {
     cap_layers = layers;
     hcap = g.alloc((size_t)max_tokens * layers.size() * cfg.hidden * 2);
   }
+  // Drafter taps (spec::TargetTaps, refactor P13): what DFlash2 reads and runs of this model.
+  spec::TargetTaps* taps() override { return this; }
+  const QLinear& embedding() const override { return embed; }
+  const QLinear& head() const override { return lm_head; }
+  BufRef captured() const override { return hcap; }
+  BufRef logits() const override { return io.logits; }
+  BufRef verify_tokens() const override { return io.tok; }
+  spec::TreeRows tree_rows() const override { return {io.rpos, io.tpar, io.tdep, io.tanc}; }
+  void linear(Enc& e, const BufRef& A, const QLinear& W, const BufRef& C, int M, int mode) override { gemm(e, A, W, C, M, mode); }
+  void norm(Enc& e, const BufRef& in, const BufRef& w, const BufRef& out, int rows, int D) override { rmsnorm(e, in, w, out, rows, D, D, D); }
+  void prepare_linears(const std::vector<QLinear*>& ws) override { lin.flip(ws); }
+  void reserve_scratch(int K) override { lin.reserve_a8(K); }
   void enable_spec(const std::vector<int>& layers, int block, int rows = 0) override {
     if (!tape_x.empty() || hcap.buf) return;  // already allocated (the server does it before sizing the KV pool)
     cap_layers = layers;
@@ -603,6 +617,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling {
     // n_out = verify rows + one row per other sequence in the step
     if (rows > 0) io.max_out = std::max(std::min(io.max_out, rows + max_seqs), cfg.qwen4 ? 0 : 2 * kMaxTree);
     spec_rows = rows > 0 ? rows : max_seqs * kMaxBlock;
+    spec_sized = rows > 0;  // set_batch checks every step's verify rows against it (core::SpecSizing::check)
     tape_rows = rows > 0 ? std::min(max_tokens, io.max_out) : max_tokens;
     io.alloc_verify(g, cfg.vocab);  // StepDev: logits, pred, the verify top-K scratch
     hcap = g.alloc((size_t)max_tokens * layers.size() * cfg.hidden * 2);
@@ -839,6 +854,11 @@ struct Qwen35 : Model, StepHooks, core::RowTiling {
     qsa_maxnb = 0;
     qsa_maxn = 0;
     const int T = io.fill(h, cfg.hidden, max_blocks);  // StepDev (also resets any_ext, any_sample*, samp_wide, n_out): inputs, out rows, sampling, spec_end
+    if (spec_sized) {  // the one verify-row sizing (core::SpecSizing): a step may never plan more than it sized
+      int vr = 0;
+      for (int b = 0; b < h.S(); b++) vr += h.seq_spec[b] ? h.n(b) : 0;
+      core::SpecSizing::check(vr, spec_rows, "set_batch");
+    }
     for (int b = 0; b < h.S(); b++) {
       const int n = h.n(b), pos0 = h.seq_ctx0[b], r0 = h.seq_row0[b];
       // attention mode per row: 0 single-row kernel, 1 flash (big prefill chunks), 2 multi-row kernel,
@@ -1417,6 +1437,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling {
   core::SpecCaps spec_caps() const override {
     core::SpecCaps c;
     c.trees = io.tpath.buf != nil, c.max_out = io.max_out, c.tape_rows = tape_rows, c.spec_rows = spec_rows, c.vtop_k = io.vtop_k;
+    c.tape_bytes = mem_tapes;
     return c;
   }
   core::StepResult result(int T, int S) const override { return io.result(T, S, cfg.vocab); }

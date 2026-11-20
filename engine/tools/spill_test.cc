@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "core/cache.h"  // KV_BLOCK, CacheLayout (plain C++: core/ builds without Metal)
+#include "core/spec.h"   // core::DrafterSlots (the stub drafter below)
 #include "core/model.h"  // ModelInfo
 struct Buf {
   std::vector<char> b;
@@ -97,10 +98,18 @@ struct Model {
       for (auto& b : *v) memset(b.b.data(), 0, b.b.size());
   }
 };
-struct Drafter {
+struct Drafter : core::DrafterSlots {  // DFlash2's rings, as src/spec/dflash2.h reports them to the tier
   int ring = 1, Hkv = 1, D = 1, nl = 0;
   std::vector<Buf> kr, vr;
   size_t slot_ring_bytes() const { return (size_t)ring * Hkv * D * 2; }
+  size_t slot_state_bytes() const override { return (size_t)nl * 2 * slot_ring_bytes(); }
+  void slot_regions(int slot, const std::function<void(char*, size_t)>& f) override {
+    const size_t rb = slot_ring_bytes();
+    for (int l = 0; l < nl; l++) {
+      f(kr[l].ptr<char>() + (size_t)slot * rb, rb);
+      f(vr[l].ptr<char>() + (size_t)slot * rb, rb);
+    }
+  }
 };
 #define SPILL_HOST_TEST
 #include "../src/spill.h"

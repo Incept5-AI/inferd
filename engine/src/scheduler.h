@@ -19,6 +19,8 @@
 #include <unordered_map>
 #include "spill.h"
 #include "mtp.h"
+#include "spec/dflash2.h"
+#include "spec/drafter.h"
 #include "copydraft.h"
 #include "grammar.h"
 #include "sampling.h"
@@ -225,10 +227,10 @@ struct Scheduler {
     std::vector<std::pair<int, int>> out_n;    // processed requests: (token, count) of the output (penalties)
     std::vector<uint8_t> seen;                 // repetition_penalty: tokens in prompt + output ([vocab], lazily)
     std::vector<int> seen_ids;                 //   ... and their ids
-    std::vector<Drafter::CtxRow> pend;         // last step's committed rows, to enter into the drafter context
+    std::vector<spec::CtxRow> pend;            // last step's committed rows, to enter into the drafter context
     std::mt19937_64 rng;
     std::vector<int> ext_idx;  // per prompt position: image feature row, or -1 (empty for text-only prompts)
-    bool mtp_fold = false;     // MTP: the last step left this sequence's d1 / pass-0 state on the GPU (Mtp::fold)
+    bool mtp_fold = false;     // MTP: the last step left this sequence's d1 / pass-0 state on the GPU (MtpDrafter::fold)
     CopyIndex copy;            // COPY_DRAFT: n-gram index of tokens (src/copydraft.h)
     std::vector<int> cdraft;   // COPY_DRAFT: this step's copy chain (verified instead of the MTP drafts), or empty
     int cmatch = 0;            // COPY_DRAFT: that chain's match length
@@ -251,8 +253,12 @@ struct Scheduler {
   std::vector<Seq> running;
   std::function<void(const Event&)> emit;
 
-  Drafter* d = nullptr;
-  Mtp* mtp = nullptr;  // Flash-Next's own MTP head as the drafter (src/mtp.h); exclusive with d
+  // The one drafter (src/spec/drafter.h; refactor P13), and its typed views for the drafter-specific planning: d =
+  // DFlash2 (block policy, tuner, token trees, SPEC_FILL, its block scratch), mtp = Flash-Next's MTP head (passes,
+  // folds, the copy-chain check). At most one view is set.
+  spec::Drafter* drafter = nullptr;
+  DFlash2* d = nullptr;
+  MtpDrafter* mtp = nullptr;
   std::vector<int> last_prompt;  // per planned sequence: its last row completes a greedy prompt (MTP fold)
   bool debug = knob::present(KN::INFERD_DEBUG);
   std::vector<std::pair<int, int>> spec_blocks = parse_blocks(knob::raw(KN::SPEC_BLOCKS) ? knob::raw(KN::SPEC_BLOCKS) : "");
@@ -339,22 +345,8 @@ struct Scheduler {
   // the verify scratch, the GDN tapes and the drafter's block scratch with it (Qwen35::enable_spec): 16 sequences
   // need 128 rows (16 x 8: the tuner may pick 8 for a fleet), not 16 x 16. SPEC_BLOCKS overrides the policy, so
   // then every sequence at the widest block. step() clamps chain blocks to it (the drafter's max_rows) as a guard.
-  static int spec_rows_cap(int max_seqs, int block) {
-    if (knob::raw(KN::SPEC_BLOCKS) && *knob::raw(KN::SPEC_BLOCKS)) return max_seqs * kMaxBlock;
-    // Launch knobs that size the verify scratch are range-checked (Codex review 2026-11-03, R03).
-    const int wide = (int)knob::strict(KN::SPEC_WIDE_ROWS);
-    auto inst = [](int L) { return L <= 5 ? 5 : L <= 8 ? 8 : L <= 12 ? 12 : 16; };
-    int cap = 0;
-    for (int n = 1; n <= max_seqs; n++) {
-      int L = block;
-      while (L > 8 && n * L > wide) L = L > 12 ? 12 : 8;
-      cap = std::max(cap, n * inst(L));
-    }
-    const int tn = (int)knob::strict(KN::TREE);
-    const int ts = std::min(max_seqs, (int)knob::strict(KN::TREE_SEQS));
-    if (tn > 1) cap = std::max(cap, ts * std::max(tn, inst(block)));
-    return std::min(cap, max_seqs * kMaxBlock);
-  }
+  // The cap itself moved to core::SpecSizing::cap (refactor P13: the one sizing source); the name stays for the registry.
+  static int spec_rows_cap(int max_seqs, int block) { return core::SpecSizing::cap(max_seqs, block); }
 
   // Self-tuning speculation width (SPEC_AUTO=0: the fixed rule above). The best block depends on load and context
   // (2026-10-31, Studio, 8-bit KV: 8 agents x 16k favour block 4 or 8 equally, x 128k block 8 by ~10%; 16 x 16k
@@ -562,20 +554,17 @@ struct Scheduler {
             (unsigned long long)s.req.id, spill->restore_s);
   }
 
-  Scheduler(Model& m, Gpu& g, int max_running, int step_tokens, int snap_margin = 16, Drafter* d = nullptr,
-            Mtp* mtp = nullptr)
+  Scheduler(Model& m, Gpu& g, int max_running, int step_tokens, int snap_margin = 16, spec::Drafter* drafter = nullptr)
       : m(m), mi(m.info()), dc(m.caps()), mcap(m.capacity()), g(g), max_running(max_running), step_tokens(step_tokens),
-        snap_margin(snap_margin), d(d), mtp(mtp) {
-    if (d) {
-      m.enable_spec(d->target_layers, d->block);
-      m.set_verify(true);
-    } else if (mtp) {
-      m.enable_spec({}, mtp->block);
+        snap_margin(snap_margin), drafter(drafter), d(drafter ? drafter->as_dflash2() : nullptr),
+        mtp(drafter ? drafter->as_mtp() : nullptr) {
+    if (drafter) {  // a no-op when the server already sized the verify scratch (spec::make_drafter)
+      m.enable_spec(drafter->capture_layers(), drafter->max_block());
       m.set_verify(true);
     }
     mspec = m.spec_caps();
     // Resume at any trie node only without slot state: no slot caches in the layout (GDN, PLE) and no drafter rings.
-    stateless = m.layout().stateless() && !d && !mtp && (knob::on(KN::PREFIX_ANY));
+    stateless = m.layout().stateless() && !drafter && (knob::on(KN::PREFIX_ANY));
     if (d && mi.moe) {
       // Qwen3.6-35B-A3B + DFlash2 (2026-11-04): every verify row brings its own routed experts' weights (8 rows of
       // real text: ~33 unique of 64 picks per layer), so a row costs far more than on the dense 27B and the best block
@@ -678,10 +667,10 @@ struct Scheduler {
     // off with top_p < 1, rows outside the K candidates sampled here; Codex review 2026-11-04, R03). Other sampled
     // requests decode one token per step on the host sampler, unless they opted into truncation (spec_truncate).
     static const bool spec_sample = knob::on(KN::SPEC_SAMPLE);
-    if ((d || mtp) && s.req.temperature > 0 &&
+    if (drafter && s.req.temperature > 0 &&
         !sampling::spec_exact(s.req.temperature, s.req.top_k, s.req.top_p, mspec.vtop_k) && !s.req.spec_truncate)
       stat_spec_refused++;
-    s.spec_ok = (d || mtp) &&
+    s.spec_ok = drafter &&
                 (s.req.temperature <= 0 ||
                  (spec_sample && (sampling::spec_exact(s.req.temperature, s.req.top_k, s.req.top_p, mspec.vtop_k) ||
                                   s.req.spec_truncate))) &&
@@ -1548,7 +1537,7 @@ struct Scheduler {
     for (auto& r : running) n_dec += r.decoding() && r.spec_ok;
     cur_ndec = n_dec;
     const auto t_plan = std::chrono::steady_clock::now();
-    int L = d ? d->block : mtp ? mtp->block : 1;
+    int L = drafter ? drafter->max_block() : 1;
     int tune_key = -1, tune_i = -1;
     // Wide blocks (8) for up to spec_wide agents; above that the block-5 tuning measured on the Studio (5 rows, or 4
     // when that saves a W4A8 tile) until block 8 is re-tuned under load.
@@ -1590,7 +1579,7 @@ struct Scheduler {
       tune_i = tuner.choose(tune_key, n_dec, max_block_for(n_dec), L);
       L = std::min(d->block, tuner.cand[tune_i]);
     }
-    // Guard: chain blocks within the verify scratch (spec_rows_cap already covers the policy; SPEC_BLOCKS may not)
+    // Guard: chain blocks within the verify scratch (core::SpecSizing::cap already covers the policy; SPEC_BLOCKS may not)
     if (d && !tree_nodes && n_dec > 0)
       while (L > 2 && n_dec * (L <= 5 ? 5 : L <= 8 ? 8 : L <= 12 ? 12 : 16) > d->max_rows) L--;
     // Token trees for a few greedy decoders (the drafter then drafts its full block for every sequence).
@@ -1776,15 +1765,15 @@ struct Scheduler {
     std::vector<int> dblk(who.size(), -1);   // tree steps: each sequence's block index in the drafter's rows
     if (!restores.empty() || !zeros.empty() || !gsnaps.empty()) {
       id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
-      for (auto [src, dst] : gsnaps) { m.caches().encode_copy_slot(b, src, dst); if (d) d->encode_copy_slot(b, src, dst); }
-      for (auto [src, dst] : restores) { m.caches().encode_copy_slot(b, src, dst); if (d) d->encode_copy_slot(b, src, dst); }
-      for (int z : zeros) { m.caches().encode_zero_slot(b, z); if (d) d->encode_zero_slot(b, z); }
+      for (auto [src, dst] : gsnaps) { m.caches().encode_copy_slot(b, src, dst); if (drafter) drafter->encode_copy_slot(b, src, dst); }
+      for (auto [src, dst] : restores) { m.caches().encode_copy_slot(b, src, dst); if (drafter) drafter->encode_copy_slot(b, src, dst); }
+      for (int z : zeros) { m.caches().encode_zero_slot(b, z); if (drafter) drafter->encode_zero_slot(b, z); }
       [b endEncoding];
     }
     if (d) {
       // Drafter: enter last step's committed rows into its context, then draft every greedy decoding sequence.
-      std::vector<Drafter::CtxRow> ctx;
-      std::vector<Drafter::BlockSeq> blocks;
+      std::vector<spec::CtxRow> ctx;
+      std::vector<DFlash2::BlockSeq> blocks;
       for (size_t j = 0; j < who.size(); j++) {
         Seq& s = running[who[j]];
         ctx.insert(ctx.end(), s.pend.begin(), s.pend.end());
@@ -1815,7 +1804,7 @@ struct Scheduler {
     if (mtp) {
       // MTP head: draft L - 1 tokens per speculated sequence into its verify rows, then the PLE n-gram ids of those
       // rows from the drafts. Context rows' next tokens: the prompt's for prefill rows (the GPU fills verify rows').
-      std::vector<Mtp::DraftSeq> ds;
+      std::vector<MtpDrafter::DraftSeq> ds;
       std::vector<std::array<int, 2>> h2;
       int maxn = 1;
       bool folded = mtp->fold;
@@ -1881,7 +1870,7 @@ struct Scheduler {
     }
     if (d) {
       // Prefill rows are all committed: enter them into the drafter context now, so snapshots include them.
-      std::vector<Drafter::CtxRow> ctx;
+      std::vector<spec::CtxRow> ctx;
       for (size_t j = 0; j < who.size(); j++) {
         Seq& s = running[who[j]];
         if (!s.spec_ok || work[j].spec) continue;
@@ -1902,7 +1891,7 @@ struct Scheduler {
     }
     if (!snaps.empty()) {
       id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
-      for (auto [src, dst] : snaps) { m.caches().encode_copy_slot(b, src, dst); if (d) d->encode_copy_slot(b, src, dst); }
+      for (auto [src, dst] : snaps) { m.caches().encode_copy_slot(b, src, dst); if (drafter) drafter->encode_copy_slot(b, src, dst); }
       [b endEncoding];
     }
     hk.set_split(saved_split);
@@ -1946,8 +1935,8 @@ struct Scheduler {
       return true;
     }
 
-    if (mtp && mtp->ids_check) {  // MTP_IDS_CHECK: the GPU n-gram ids against the host's hash (Mtp::report_ids)
-      std::vector<Mtp::IdsRows> rows;
+    if (mtp && mtp->ids_check) {  // MTP_IDS_CHECK: the GPU n-gram ids against the host's hash (MtpDrafter::report_ids)
+      std::vector<MtpDrafter::IdsRows> rows;
       for (size_t j = 0; j < who.size(); j++) {
         const Seq& s = running[who[j]];
         const int p0 = work[j].pos0;
@@ -2045,7 +2034,7 @@ struct Scheduler {
       s.resumed = false;
       if (s.req.prefill_only) { done.push_back({who[j], "stop"}); continue; }  // a context: computed, nothing to sample
       int out = res.out_base[j];
-      int t = ((d || mtp) && s.req.temperature <= 0 && !s.req.grammar && !s.req.processed())
+      int t = (drafter && s.req.temperature <= 0 && !s.req.grammar && !s.req.processed())
                   ? res.pred[out]
                   : sample(res.row_logits(out), s);
       if (deliver(s, &t, 1, why, &out)) done.push_back({who[j], why});

@@ -37,6 +37,7 @@
 #include <thread>
 #include "../src/scheduler.h"
 #include "../src/registry.h"
+#include "../src/spec/make.h"
 #include "../src/protocol.h"
 
 // Image features arrive as base64 little-endian bf16. Strict (Codex review 2026-11-03, R03): anything but the alphabet
@@ -295,39 +296,15 @@ int main(int argc, char** argv) {
                            n_blocks, max_blocks});
     Model& m = *model;  // the runtime's view: sizing, the scheduler, the SSD tier, the protocol
     const core::ModelInfo mi = m.info();
-    // Qwen35-specific until the drafters move behind Drafter/TargetTaps (P13) and the weight-copy policy (PF8/QA8)
-    // becomes the model's memory policy: the MTP head, the DFlash2 drafter and the PF8/QA8 decisions below.
+    // Qwen35-specific until the weight-copy policy (PF8/QA8) becomes the model's memory policy: the PF8/QA8 decisions
+    // below. (The drafters went behind spec::Drafter / TargetTaps in refactor P13.)
     Qwen35& q = *m.as<Qwen35>();
     const double after_model = g.dev.currentAllocatedSize / gib - n_blocks * (double)block_bytes / gib;  // less the KV pool
     const double pf8_in_model = q.lin.pf8_bytes / gib;  // copies made at construction (PF8=1 forced)
-    Drafter* drafter = nullptr;
-    Mtp* mtp = nullptr;
-    if (q.has_mtp) {  // MTP=1 or DRAFT=mtp on a model with an MTP head (Flash-Next): it drafts instead of DFlash2
-      mtp = new Mtp(g, q);
-      printf("inferd: MTP head drafter (block %d: %d drafts per cycle)\n", mtp->block, mtp->block - 1);
-      // Verify outputs for the widest block a sequence may take: context-copy chains (COPY_DRAFT, src/copydraft.h)
-      // verify up to kMaxBlock rows. Sized for MTP's block, 8 agents on 12-row copy chains (96 output rows) wrote
-      // logits past the 64-row buffer and corrupted other sequences' predictions (2026-11-02).
-      m.enable_spec({}, knob::on(KN::COPY_DRAFT) ? kMaxBlock : mtp->block);
-    } else if (knob::raw(KN::DRAFT) && std::string(knob::raw(KN::DRAFT)) == "mtp") {
-      fprintf(stderr, "inferd: DRAFT=mtp but this model has no MTP head; speculation off\n");
-    } else if (knob::raw(KN::DRAFT) && *knob::raw(KN::DRAFT)) {
-      static Checkpoint dck(knob::raw(KN::DRAFT));
-      // Verify rows the block policy can plan in a step: sizes the drafter's block scratch, the logits and the GDN
-      // tapes (SPEC_ROWS overrides; 0 = the old sizing, every sequence at block 16 and tapes for every step row).
-      q.spec_rows = knob::raw(KN::SPEC_ROWS) ? (int)knob::strict(KN::SPEC_ROWS, 0, 0, max_running * kMaxBlock)
-                                        : Scheduler::spec_rows_cap(max_running, Drafter::env_block(mi.moe ? 8 : kMaxBlock));
-      drafter = new Drafter(g, q, dck);
-      printf("inferd: DFlash2 drafter loaded (block %d)\n", drafter->block);
-      // The verify scratch (logits for every block row, hidden captures, GDN tapes) before the KV pool is sized, so
-      // auto sizing counts it (Codex review F03; it was allocated later by the Scheduler, on top of the budget).
-      const size_t before_spec = g.dev.currentAllocatedSize;
-      m.enable_spec(drafter->target_layers, drafter->block, q.spec_rows);
-      printf("inferd: drafter memory: %.2f GiB own (context rings %.2f for %d slots%s), %.2f GiB verify scratch (GDN tapes "
-             "%.2f for %d rows; %d output rows)\n", drafter->mem_total / gib, drafter->mem_rings / gib, m.capacity().n_slots,
-             drafter->ring8 ? ", 8-bit" : "",
-             (g.dev.currentAllocatedSize - before_spec) / gib, q.mem_tapes / gib, m.spec_caps().tape_rows, m.spec_caps().max_out);
-    }
+    // The drafter (src/spec/make.h): Flash-Next's MTP head or DFlash2 (DRAFT), behind spec::Drafter; it sizes the
+    // verify scratch now, before the KV pool. `drafter` is its DFlash2 view (the SSD tier's identity and rings).
+    std::unique_ptr<spec::Drafter> draft = spec::make_drafter(g, m, max_running);
+    DFlash2* drafter = draft ? draft->as_dflash2() : nullptr;
     const double budget = g.dev.recommendedMaxWorkingSetSize / gib;
     // The Neural Engine split's surfaces and the ANE service's own buffers are outside Metal's count (ANE_MARGIN_GIB,
     // 0.5: on the M6 wired memory with the split was ~0.3 GiB above Metal's count; 2.5 starved the KV pool, 4x slower).
@@ -449,7 +426,7 @@ int main(int argc, char** argv) {
            q.lin.pf8_on > 0 ? "" : " (not made)", n_blocks * (double)block_bytes / gib);
     printf("inferd: QA8 (int8-activation prefill GEMM on the packed 4-bit weights): %s, scratch %.2f GiB, steps >= %d rows\n",
            qa8_why.c_str(), q.lin.qa8_on > 0 ? q.lin.qa8_bytes() / gib : 0.0, q.lin.qa8_min);
-    Scheduler sch(m, g, max_running, step_tokens, 16, drafter, mtp);
+    Scheduler sch(m, g, max_running, step_tokens, 16, draft.get());
     sch.ctx_limit = max_ctx;
     {  // request line and inbox bounds (R02, see Msg): a max_ctx prompt of tokens, as image rows when there is a tower
       const double row = 64 + (ck.config.has("vision_config") ? mi.hidden * 2 * 4.0 / 3 : 0);
@@ -496,7 +473,7 @@ int main(int argc, char** argv) {
       const auto t0 = std::chrono::steady_clock::now();
       const int p0 = g.pso_created;
       const double pms0 = g.pso_ms;
-      Scheduler w(m, g, max_running, step_tokens, 16, drafter, mtp);
+      Scheduler w(m, g, max_running, step_tokens, 16, draft.get());
       w.ctx_limit = max_ctx;
       w.prefill_step = prefill_step;
       w.emit = [](const Event&) {};
@@ -521,7 +498,7 @@ int main(int argc, char** argv) {
       w.waiting.clear();
       printf("inferd: warm-up: %d + %d-token prompts, 8 tokens each (%d steps; PF8 %s, %s), %d pipelines created "
              "(%.0f ms), %.2f s (WARMUP=0 disables)\n", lens[0], lens[1], steps, q.lin.pf8_on > 0 ? "on" : "off",
-             drafter ? "DFlash2 verify" : mtp ? "MTP verify" : "no drafter", g.pso_created - p0, g.pso_ms - pms0,
+             draft ? (draft->autoregressive() ? "MTP verify" : "DFlash2 verify") : "no drafter", g.pso_created - p0, g.pso_ms - pms0,
              std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     }
     knob::print_if_requested();  // --print-config: every knob as this server resolved it, then exit

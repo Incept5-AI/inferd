@@ -1,0 +1,46 @@
+// The drafter for a loaded model (refactor P13; was inline in tools/server.mm): Flash-Next's own MTP head when the
+// model has one (MTP=1 or DRAFT=mtp), else the DFlash2 checkpoint named by DRAFT. Sizes the model's verify scratch
+// (Model::enable_spec) before the KV pool is sized, so auto sizing counts it, with the one verify-row sizing
+// (core::SpecSizing). Prints what it built, as the server did.
+#pragma once
+#include <memory>
+#include "../core/spec.h"
+#include "../mtp.h"
+#include "dflash2.h"
+#include "drafter.h"
+
+namespace spec {
+
+inline std::unique_ptr<Drafter> make_drafter(Gpu& g, Model& m, int max_running) {
+  const double gib = 1ull << 30;
+  // The MTP head is still loaded into Qwen35 (the LayerRunner move is P13b).
+  if (Qwen35* q = m.as<Qwen35>(); q && q->has_mtp) {
+    auto mtp = std::make_unique<MtpDrafter>(g, *q);
+    printf("inferd: MTP head drafter (block %d: %d drafts per cycle)\n", mtp->block, mtp->block - 1);
+    m.enable_spec(mtp->capture_layers(), mtp->verify_block());
+    return mtp;
+  }
+  if (knob::raw(KN::DRAFT) && std::string(knob::raw(KN::DRAFT)) == "mtp") {
+    fprintf(stderr, "inferd: DRAFT=mtp but this model has no MTP head; speculation off\n");
+    return nullptr;
+  }
+  if (!(knob::raw(KN::DRAFT) && *knob::raw(KN::DRAFT))) return nullptr;
+  static Checkpoint dck(knob::raw(KN::DRAFT));
+  // Verify rows the block policy can plan in a step: sizes the drafter's block scratch, the logits and the GDN
+  // tapes (SPEC_ROWS overrides; 0 = the old sizing, every sequence at block 16 and tapes for every step row).
+  const core::SpecSizing sz = core::SpecSizing::for_server(max_running, DFlash2::env_block(m.info().moe ? 8 : kMaxBlock));
+  auto d = std::make_unique<DFlash2>(g, m, dck, sz);
+  printf("inferd: DFlash2 drafter loaded (block %d)\n", d->block);
+  // The verify scratch (logits for every block row, hidden captures, GDN tapes) before the KV pool is sized, so
+  // auto sizing counts it (Codex review F03; it was allocated later by the Scheduler, on top of the budget).
+  const size_t before_spec = g.dev.currentAllocatedSize;
+  m.enable_spec(d->capture_layers(), d->max_block(), sz.rows);
+  printf("inferd: drafter memory: %.2f GiB own (context rings %.2f for %d slots%s), %.2f GiB verify scratch (GDN tapes "
+         "%.2f for %d rows; %d output rows)\n", d->mem_total / gib, d->mem_rings / gib, m.capacity().n_slots,
+         d->ring8 ? ", 8-bit" : "",
+         (g.dev.currentAllocatedSize - before_spec) / gib, m.spec_caps().tape_bytes / gib, m.spec_caps().tape_rows,
+         m.spec_caps().max_out);
+  return d;
+}
+
+}  // namespace spec

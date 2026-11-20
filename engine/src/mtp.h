@@ -18,11 +18,15 @@
 //      position. Rows past the accepted ones write junk KV at positions the next cycle rewrites before reading.
 //      Each sequence's last committed row's hx is kept per slot for the next pass 0.
 // Positions >= c written by draft passes are provisional: step 4 rewrites them.
+//
+// Refactor P13: a spec::Drafter (src/spec/drafter.h) to the runtime. Its layer still runs through Qwen35 directly
+// (the head and its pool live in Qwen35 until the LayerRunner move, P13b).
 #pragma once
 #include "qwen35.h"
 #include "core/config.h"
+#include "spec/drafter.h"
 
-struct Mtp {
+struct MtpDrafter : spec::Drafter {
   Gpu& g;
   Qwen35& m;
   int block;  // verify rows per speculated sequence (staged token + block - 1 drafts): MTP_K + 1
@@ -49,7 +53,7 @@ struct Mtp {
   core::StepHost pass_host;  // a draft pass's step (set_batch into passes[j])
   bool ids_check = knob::on(KN::MTP_IDS_CHECK);
 
-  Mtp(Gpu& g, Qwen35& m) : g(g), m(m) {
+  MtpDrafter(Gpu& g, Qwen35& m) : g(g), m(m) {
     if (!m.has_mtp) { fprintf(stderr, "MTP: the model has no MTP head loaded\n"); exit(1); }
     const int K = knob::i(KN::MTP_K);
     block = std::max(2, std::min(kMaxBlock, K + 1));
@@ -246,4 +250,16 @@ struct Mtp {
     e.k("mtp_scatter_slot").buf(0, dpred).buf(1, m.io.slot).buf(2, d1s).args(3, S);
     e.threads(S3(S), S3(64));
   }
+
+  // spec::Drafter. Its per-slot state (th, xs, d1s) is not copied with slot snapshots, as before P13 (the scheduler
+  // only took DFlash2's rings); Flash-Next is refused by the SSD tier.
+  const char* name() const override { return "MTP"; }
+  int max_block() const override { return block; }
+  bool autoregressive() const override { return true; }
+  const std::vector<int>& capture_layers() const override { static const std::vector<int> none; return none; }
+  // Verify outputs for the widest block a sequence may take: context-copy chains (COPY_DRAFT, src/copydraft.h)
+  // verify up to kMaxBlock rows. Sized for MTP's block, 8 agents on 12-row copy chains (96 output rows) wrote
+  // logits past the 64-row buffer and corrupted other sequences' predictions (2026-11-02).
+  int verify_block() const override { return knob::on(KN::COPY_DRAFT) ? kMaxBlock : block; }
+  MtpDrafter* as_mtp() override { return this; }
 };

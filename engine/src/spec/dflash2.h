@@ -5,9 +5,19 @@
 // Per cycle and sequence: append the context rows the target just committed (their captured hidden states),
 // then run the block [staged token, mask x (L-1)] and write the selected draft tokens into the target's verify
 // rows. Everything is encoded into the caller's command buffer.
+//
+// Refactor P13: a spec::Drafter that sees its target only through spec::TargetTaps (src/spec/drafter.h) and the
+// Model interface (capacity, vocabulary); its block scratch is sized by core::SpecSizing. (Was src/dflash.h, struct
+// Drafter over Qwen35&.)
 #pragma once
-#include "qwen35.h"
-#include "core/config.h"
+#include <array>
+#include <cmath>
+#include "../core/config.h"
+#include "../gpu.h"
+#include "../model.h"
+#include "../models/qwen35/args.h"  // EmbedArgs (kernels/common/core.metal), ActArgs (ops/linear.h)
+#include "../tree.h"
+#include "drafter.h"
 
 struct DynConvArgs { int H, G, group, half_, kp_stride, has_res; };
 struct Top16Args { int V, SH, PS, P0, LO; };
@@ -15,9 +25,11 @@ struct DqkArgs { int Hq, Hkv, D, ring, in_stride, with_q; float eps, theta; };
 struct DattnArgs { int Hq, Hkv, D, ring, window, splits, chunk; float scale; int seg; };
 struct GatherArgs { int cols; };
 
-struct Drafter {
+struct DFlash2 : spec::Drafter {
   Gpu& g;
-  Qwen35& tgt;
+  spec::TargetTaps& tgt;
+  const core::Capacity cap;  // the target's (max_tokens, max_seqs, n_slots)
+  const core::ModelInfo mi;  // the target's (vocab, moe)
   int H, I, Hq, Hkv, D, nl, block, trained_block, window, ring, mask_id;
   float eps, theta;
   std::vector<int> target_layers;
@@ -48,8 +60,13 @@ struct Drafter {
 
   // dflt: the widest block without DRAFT_BLOCK (kMaxBlock; MoE targets 8, see the Scheduler constructor)
   static int env_block(int dflt = kMaxBlock) { return std::clamp(knob::i(KN::DRAFT_BLOCK, dflt), 2, kMaxBlock); }
-  int max_rows = 0;  // block rows the scratch holds: tgt.spec_rows when set (the scheduler's cap), else max_seqs x kMaxBlock
-  Drafter(Gpu& g, Qwen35& tgt, const Checkpoint& ck) : g(g), tgt(tgt) {
+  int max_rows = 0;  // block rows the scratch holds: sizing.rows when set (the scheduler's cap), else max_seqs x kMaxBlock
+  static spec::TargetTaps& taps_of(Model& m) {
+    if (!m.taps()) { fprintf(stderr, "DFlash2: the target model exposes no drafter taps\n"); exit(1); }
+    return *m.taps();
+  }
+  DFlash2(Gpu& g, Model& target, const Checkpoint& ck, core::SpecSizing sizing = {})
+      : g(g), tgt(taps_of(target)), cap(target.capacity()), mi(target.info()) {
     const size_t mem0 = g.dev.currentAllocatedSize;
     const json::Value& c = ck.config;
     H = c["hidden_size"].i();
@@ -70,7 +87,7 @@ struct Drafter {
     // may pick (DRAFT_BLOCK overrides; trained_block keeps the config's value).
     trained_block = (int)dc["block_size"].i();
     // MoE targets (35B-A3B): no blocks past the trained 8 unless DRAFT_BLOCK asks (rows cost experts' weights)
-    block = env_block(tgt.cfg.experts ? std::min(trained_block, kMaxBlock) : kMaxBlock);
+    block = env_block(mi.moe ? std::min(trained_block, kMaxBlock) : kMaxBlock);
     for (auto& v : dc["target_layer_ids"].a) target_layers.push_back(v.i());
     ring = window + kMaxBlock;
     if (Hq / Hkv != 4 || D != 128 || dc["selector_rank"].i() != 256 || dc["selector_top_k"].i() != 16 ||
@@ -83,8 +100,8 @@ struct Drafter {
     const int qb = knob::i(KN::DRAFT_BITS);
     fc = load_qlinear_bf16_q8(g, ck, {"fc.weight"});
     hproj = load_qlinear_bf16_q8(g, ck, {"candidate_selector.hidden_projection.weight"});
-    tgt.lin.flip({&fc, &hproj});
-    tgt.lin.reserve_a8(fc.K);  // fc's K (target layers x hidden) is wider than any target GEMM's W4A8 scratch
+    tgt.prepare_linears({&fc, &hproj});
+    tgt.reserve_scratch(fc.K);  // fc's K (target layers x hidden) is wider than any target GEMM's W4A8 scratch
     hidden_norm = ck.load(g, "hidden_norm.weight");
     norm = ck.load(g, "norm.weight");
     pred_cb = ck.load(g, "candidate_selector.predecessor_codebook");
@@ -105,15 +122,15 @@ struct Drafter {
       ly.o = load_qlinear_bf16_q8(g, ck, {p + "self_attn.o_proj.weight"}, qb);
       ly.gate_up = load_qlinear_bf16_q8(g, ck, {p + "mlp.gate_proj.weight", p + "mlp.up_proj.weight"}, qb);
       ly.down = load_qlinear_bf16_q8(g, ck, {p + "mlp.down_proj.weight"}, qb);
-      tgt.lin.flip({&ly.kp_attn, &ly.kp_mlp, &ly.qkv, &ly.o, &ly.gate_up, &ly.down});
+      tgt.prepare_linears({&ly.kp_attn, &ly.kp_mlp, &ly.qkv, &ly.o, &ly.gate_up, &ly.down});
       layers.push_back(ly);
-      kr.push_back(g.alloc((size_t)tgt.n_slots * slot_ring_bytes()));
-      vr.push_back(g.alloc((size_t)tgt.n_slots * slot_ring_bytes()));
+      kr.push_back(g.alloc((size_t)cap.n_slots * slot_ring_bytes()));
+      vr.push_back(g.alloc((size_t)cap.n_slots * slot_ring_bytes()));
     }
-    // Block rows: the scheduler's cap on verify rows when the caller set one (Scheduler::spec_rows_cap: 128 for 16
+    // Block rows: the scheduler's cap on verify rows when the caller set one (core::SpecSizing: 128 for 16
     // sequences instead of 16 x 16), else every sequence at the widest block.
-    max_rows = tgt.spec_rows > 0 ? tgt.spec_rows : tgt.max_seqs * kMaxBlock;
-    int CT = tgt.max_tokens, BT = max_rows, R = std::max(CT, BT);
+    max_rows = sizing.rows > 0 ? sizing.rows : cap.max_seqs * kMaxBlock;
+    int CT = cap.max_tokens, BT = max_rows, R = std::max(CT, BT);
     cx = g.alloc((size_t)CT * target_layers.size() * H * 2);
     cxn = g.alloc((size_t)CT * H * 2);
     kv = g.alloc((size_t)CT * 2 * Hkv * D * 2);
@@ -134,7 +151,7 @@ struct Drafter {
     vpart = g.alloc((size_t)BT * 256 * 16 * 4);
     unary = g.alloc((size_t)BT * 16 * 4);
     {
-      const int V = tgt.cfg.vocab;
+      const int V = mi.vocab;
       dv = knob::i(KN::DRAFT_VOCAB);  // off: on agent text (Studio) acceptance fell 4.46 -> 4.15 (16k) and 5.14 -> 4.62 (64k)
       tail_lo = knob::i(KN::DRAFT_TAIL, V == 248320 ? 248032 : V);  // Qwen3.5/3.8 specials from 248044 (tile-aligned)
       if (dv <= 0 || dv >= tail_lo || tail_lo > V) dv = 0;
@@ -156,19 +173,19 @@ struct Drafter {
     b_tok = g.alloc(BT * 4);
     b_pos = g.alloc(BT * 4);
     b_tseq = g.alloc(BT * 4);
-    b_start = g.alloc(tgt.max_seqs * 4);
-    b_len = g.alloc(tgt.max_seqs * 4);
-    b_spec = g.alloc(tgt.max_seqs * 4);
-    b_slot = g.alloc(tgt.max_seqs * 4);
-    b_vstart = g.alloc(tgt.max_seqs * 4);
+    b_start = g.alloc(cap.max_seqs * 4);
+    b_len = g.alloc(cap.max_seqs * 4);
+    b_spec = g.alloc(cap.max_seqs * 4);
+    b_slot = g.alloc(cap.max_seqs * 4);
+    b_vstart = g.alloc(cap.max_seqs * 4);
     mem_total = g.dev.currentAllocatedSize - mem0;
-    mem_rings = (size_t)nl * 2 * tgt.n_slots * slot_ring_bytes();
+    mem_rings = (size_t)nl * 2 * cap.n_slots * slot_ring_bytes();
   }
 
-  // Context append: rows of the target's hidden capture (tgt.hcap) to enter into each sequence's ring, with
+  // Context append: rows of the target's hidden capture (TargetTaps::captured) to enter into each sequence's ring, with
   // their positions and slots (up to max_tokens rows). `set` picks one of two input-buffer sets so two appends
   // can share a command buffer.
-  struct CtxRow { int hcap_row, pos, slot; };
+  using CtxRow = spec::CtxRow;
   void encode_context(Enc& e, const std::vector<CtxRow>& rows, int set = 0) {
     int n = (int)rows.size();
     if (!n) return;
@@ -181,17 +198,17 @@ struct Drafter {
     }
     int cols = (int)target_layers.size() * H;
     GatherArgs ga{cols};
-    e.k("gather_rows").buf(0, tgt.hcap).buf(1, cr).buf(2, cx).args(3, ga);
+    e.k("gather_rows").buf(0, tgt.captured()).buf(1, cr).buf(2, cx).args(3, ga);
     e.threads(S3(cols, n), S3(256));
-    tgt.gemm(e, cx, fc, h, n, 0);
-    tgt.rmsnorm(e, h, hidden_norm, cxn, n, H, H, H);
+    tgt.linear(e, cx, fc, h, n, 0);
+    tgt.norm(e, h, hidden_norm, cxn, n, H);
     DqkArgs da{Hq, Hkv, D, ring, 2 * Hkv * D, 0, eps, theta};
     for (int l = 0; l < nl; l++) {
       // k|v rows of the fused qkv weight: run only the k and v parts via an offset view of the weight.
       // (rows_of offsets every buffer the view reads, the PF8 copy included: a weight copy left at the wrong offset
       // computed q rows as k/v and drafted junk, the 2026-10-31 QMST bug.)
       QLinear kvw = rows_of(layers[l].qkv, Hq * D, 2 * Hkv * D);
-      tgt.gemm(e, cxn, kvw, kv, n, 0);
+      tgt.linear(e, cxn, kvw, kv, n, 0);
       e.k(rk("draft_qk")).buf(0, kv).buf(1, layers[l].q_norm).buf(2, layers[l].k_norm).buf(3, q).buf(4, kr[l]).buf(5, vr[l])
           .buf(6, cp).buf(7, ct).buf(8, cs).args(9, da);
       e.groups(S3(Hkv, n), S3(D));
@@ -199,7 +216,7 @@ struct Drafter {
   }
 
   // A block per speculative sequence: work[i] = (slot, position of the staged token, staged token, row of
-  // the staged token in the target's verify batch). Writes the draft tokens into tgt.tok after that row.
+  // the staged token in the target's verify batch). Writes the draft tokens into the target's verify rows after it.
   // tree: the caller builds the verify rows (tree.h). vlen: verify rows the sequence takes (0 = the block): a decode that
   // lands on a snapshot boundary verifies fewer rows than the drafter drafts, and draft_select fills only those.
   // len: rows drafted for the sequence (0 = L). Lengths may differ within a step (the scheduler's SPEC_FILL): every
@@ -232,7 +249,8 @@ struct Drafter {
       T += n;
     }
     EmbedArgs ea{H};
-    e.k(tgt.embed.bits == 16 ? "embed16" : tgt.embed.bits == 8 ? "embed8" : "embed4").buf(0, b_tok).buf(1, tgt.embed.wq).buf(2, tgt.embed.s).buf(3, tgt.embed.b).buf(4, x).args(5, ea);
+    const QLinear& em = tgt.embedding();  // every precision (embed4/8/16): the drafter shares the target's table
+    e.k(em.bits == 16 ? "embed16" : em.bits == 8 ? "embed8" : "embed4").buf(0, b_tok).buf(1, em.wq).buf(2, em.s).buf(3, em.b).buf(4, x).args(5, ea);
     e.threads(S3(H, T), S3(256));
     const int G = H / 16;
     DqkArgs da{Hq, Hkv, D, ring, (Hq + 2 * Hkv) * D, 1, eps, theta};
@@ -250,10 +268,10 @@ struct Drafter {
       auto& ly = layers[l];
       // attention sub-block: conv(prepare) -> attention -> conv(finish) + residual
       if (!(skip & 1)) {
-      tgt.rmsnorm(e, x, ly.in_norm, h, T, H, H, H);
-      tgt.gemm(e, h, ly.kp_attn, kp, T, 0);
+      tgt.norm(e, x, ly.in_norm, h, T, H);
+      tgt.linear(e, h, ly.kp_attn, kp, T, 0);
       dyn_conv(e, h, ly.base_attn, 0, h2, BufRef(), T, G);
-      tgt.gemm(e, h2, ly.qkv, qkv, T, 0);
+      tgt.linear(e, h2, ly.qkv, qkv, T, 0);
       e.k(rk("draft_qk")).buf(0, qkv).buf(1, ly.q_norm).buf(2, ly.k_norm).buf(3, q).buf(4, kr[l]).buf(5, vr[l])
           .buf(6, b_pos).buf(7, b_tseq).buf(8, b_slot).args(9, da);
       e.groups(S3(Hq + Hkv, T), S3(D));
@@ -279,51 +297,51 @@ struct Drafter {
                        dr == 12 ? "draft_attn_combine12" : "draft_attn_combine16";
       e.k(ck).buf(0, part).buf(1, attn).buf(2, b_tseq).buf(3, b_start).args(4, aa);
       e.groups(S3(Hq, T), S3(D));
-      tgt.gemm(e, attn, ly.o, ao, T, 0);
+      tgt.linear(e, attn, ly.o, ao, T, 0);
       dyn_conv(e, ao, ly.base_attn, 1, x, x, T, G);
       }
       // MLP sub-block
       if (skip & 2) continue;
-      tgt.rmsnorm(e, x, ly.post_norm, h, T, H, H, H);
-      tgt.gemm(e, h, ly.kp_mlp, kp, T, 0);
+      tgt.norm(e, x, ly.post_norm, h, T, H);
+      tgt.linear(e, h, ly.kp_mlp, kp, T, 0);
       dyn_conv(e, h, ly.base_mlp, 0, h2, BufRef(), T, G);
-      tgt.gemm(e, h2, ly.gate_up, gu, T, 0);
+      tgt.linear(e, h2, ly.gate_up, gu, T, 0);
       ActArgs ac{I};
       e.k("silu_mul").buf(0, gu).buf(1, act).args(2, ac);
       e.threads(S3(I, T), S3(256));
-      tgt.gemm(e, act, ly.down, ao, T, 0);
+      tgt.linear(e, act, ly.down, ao, T, 0);
       dyn_conv(e, ao, ly.base_mlp, 1, x, x, T, G);
     }
     if (skip & 4) return;
-    tgt.rmsnorm(e, x, norm, xn, T, H, H, H);
+    tgt.norm(e, x, norm, xn, T, H);
     // Draft logits through the target's lm_head (into the target's logits buffer; the verify pass rewrites it).
     static const int sh = knob::i(KN::TOP16_SHARDS);  // 0: one threadgroup per row
     if (dv && sh > 0) {
-      const int tn = tgt.cfg.vocab - tail_lo;  // views taken here: the target flips lm_head after we are built
-      tgt.gemm(e, xn, rows_of(tgt.lm_head, 0, dv), tgt.io.logits, T, 0);
-      tgt.gemm(e, xn, rows_of(tgt.lm_head, tail_lo, tn), tlog, T, 0);
+      const int tn = mi.vocab - tail_lo;  // views taken here: the target flips lm_head after we are built
+      tgt.linear(e, xn, rows_of(tgt.head(), 0, dv), tgt.logits(), T, 0);
+      tgt.linear(e, xn, rows_of(tgt.head(), tail_lo, tn), tlog, T, 0);
       Top16Args ta{dv, sh, sh + 1, 0, 0}, tt{tn, 1, sh + 1, sh, tail_lo};
-      e.k("row_top16_shard").buf(0, tgt.io.logits).buf(1, cpart).buf(2, vpart).args(3, ta);
+      e.k("row_top16_shard").buf(0, tgt.logits()).buf(1, cpart).buf(2, vpart).args(3, ta);
       e.groups(S3(sh, T), S3(256));
       e.k("row_top16_shard").buf(0, tlog).buf(1, cpart).buf(2, vpart).args(3, tt);
       e.groups(S3(1, T), S3(256));
       e.k("top16_merge").buf(0, cpart).buf(1, vpart).buf(2, cand).buf(3, unary).args(4, ta);
       e.groups(S3(T), S3(256));
     } else if (sh > 0) {
-      tgt.gemm(e, xn, tgt.lm_head, tgt.io.logits, T, 0);
-      Top16Args ta{tgt.cfg.vocab, sh, sh, 0, 0};
-      e.k("row_top16_shard").buf(0, tgt.io.logits).buf(1, cpart).buf(2, vpart).args(3, ta);
+      tgt.linear(e, xn, tgt.head(), tgt.logits(), T, 0);
+      Top16Args ta{mi.vocab, sh, sh, 0, 0};
+      e.k("row_top16_shard").buf(0, tgt.logits()).buf(1, cpart).buf(2, vpart).args(3, ta);
       e.groups(S3(sh, T), S3(256));
       e.k("top16_merge").buf(0, cpart).buf(1, vpart).buf(2, cand).buf(3, unary).args(4, ta);
       e.groups(S3(T), S3(256));
     } else {
-      tgt.gemm(e, xn, tgt.lm_head, tgt.io.logits, T, 0);
-      e.k("row_top16").buf(0, tgt.io.logits).buf(1, cand).buf(2, unary).args(3, tgt.cfg.vocab);
+      tgt.linear(e, xn, tgt.head(), tgt.logits(), T, 0);
+      e.k("row_top16").buf(0, tgt.logits()).buf(1, cand).buf(2, unary).args(3, mi.vocab);
       e.groups(S3(T), S3(256));
     }
-    tgt.gemm(e, xn, hproj, hp, T, 0);
+    tgt.linear(e, xn, hproj, hp, T, 0);
     e.k("draft_select").buf(0, cand).buf(1, unary).buf(2, hp).buf(3, pred_cb).buf(4, succ_cb).buf(5, b_start)
-        .buf(6, b_len).buf(7, b_spec).buf(8, b_tok).buf(9, tgt.io.tok).buf(10, b_vstart);
+        .buf(6, b_len).buf(7, b_spec).buf(8, b_tok).buf(9, tgt.verify_tokens()).buf(10, b_vstart);
     e.groups(S3(S), S3(256));
   }
 
@@ -332,11 +350,12 @@ struct Drafter {
   BufRef tinfo;
   void encode_tree(Enc& e, const std::vector<std::array<int, 4>>& seqs, const TreeParams& tp, int L) {
     if (seqs.empty()) return;
-    if (!tinfo.buf) tinfo = g.alloc((size_t)tgt.max_seqs * 16);
+    if (!tinfo.buf) tinfo = g.alloc((size_t)cap.max_seqs * 16);
     for (size_t i = 0; i < seqs.size(); i++) memcpy(tinfo.ptr<int>() + i * 4, seqs[i].data(), 16);
     struct { int budget, max_kids, max_depth, block; float temp; } a{tp.budget, tp.max_kids, tp.max_depth, L, tp.temp};
+    const spec::TreeRows tr = tgt.tree_rows();
     e.k("tree_build").buf(0, cand).buf(1, unary).buf(2, hp).buf(3, pred_cb).buf(4, succ_cb).buf(5, tinfo)
-        .buf(6, tgt.io.tok).buf(7, tgt.io.rpos).buf(8, tgt.io.tpar).buf(9, tgt.io.tdep).buf(10, tgt.io.tanc).args(11, a);
+        .buf(6, tgt.verify_tokens()).buf(7, tr.rpos).buf(8, tr.tpar).buf(9, tr.tdep).buf(10, tr.tanc).args(11, a);
     e.groups(S3(seqs.size()), S3(256));
   }
 
@@ -348,7 +367,7 @@ struct Drafter {
     e.threads(S3(H, T), S3(256));
   }
 
-  void encode_zero_slot(id<MTLBlitCommandEncoder> b, int s) {
+  void encode_zero_slot(id<MTLBlitCommandEncoder> b, int s) override {
     size_t sz = slot_ring_bytes();
     for (int l = 0; l < nl; l++) {
       [b fillBuffer:kr[l].buf range:NSMakeRange(s * sz, sz) value:0];
@@ -356,11 +375,27 @@ struct Drafter {
     }
   }
 
-  void encode_copy_slot(id<MTLBlitCommandEncoder> b, int src, int dst) {
+  void encode_copy_slot(id<MTLBlitCommandEncoder> b, int src, int dst) override {
     size_t sz = slot_ring_bytes();
     for (int l = 0; l < nl; l++) {
       [b copyFromBuffer:kr[l].buf sourceOffset:src * sz toBuffer:kr[l].buf destinationOffset:dst * sz size:sz];
       [b copyFromBuffer:vr[l].buf sourceOffset:src * sz toBuffer:vr[l].buf destinationOffset:dst * sz size:sz];
+    }
+  }
+
+  // spec::Drafter
+  const char* name() const override { return "DFlash2"; }
+  int max_block() const override { return block; }
+  bool autoregressive() const override { return false; }
+  const std::vector<int>& capture_layers() const override { return target_layers; }
+  DFlash2* as_dflash2() override { return this; }
+  // The SSD tier stores each slot's context rings (K then V per layer) after the model's slot state.
+  size_t slot_state_bytes() const override { return (size_t)nl * 2 * slot_ring_bytes(); }
+  void slot_regions(int slot, const std::function<void(char*, size_t)>& f) override {
+    const size_t rb = slot_ring_bytes();
+    for (int l = 0; l < nl; l++) {
+      f(kr[l].ptr<char>() + (size_t)slot * rb, rb);
+      f(vr[l].ptr<char>() + (size_t)slot * rb, rb);
     }
   }
 };
