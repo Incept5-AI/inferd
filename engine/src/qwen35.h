@@ -1960,7 +1960,7 @@ struct Qwen35 {
   // The 35B-A3B (qwen3_5_moe) takes the same launches with its 8-bit router (moe_router8) and x += (2026-11-04): each
   // row's arithmetic is the same whatever T, so a verify block's rows compute what single-row decode computes.
   bool moe2(const Layer& ly, int T) const {
-    return T <= std::min(moe_v2, 8) && moe_act2.buf && (cfg.qwen4 ? ly.router.bits == 16 : ly.router.bits == 8) &&
+    return T <= std::min(moe_v2, 8) && moe_act2.buf && (cfg.qwen4 || cfg.glm ? ly.router.bits == 16 : ly.router.bits == 8) &&
            cfg.topk <= 16 &&
            cfg.experts <= 512 && ly.egu.bits == 4 && ly.edown.bits == 4 && (ly.gate_up.bits == 4 || ly.gate_up.bits == 8) &&
            (ly.down.bits == 4 || ly.down.bits == 8) && cfg.inter == cfg.moe_inter && cfg.moe_inter % 64 == 0 &&
@@ -2027,7 +2027,15 @@ struct Qwen35 {
       const int xd = ly.down.flipped ? (ly.down.bits == 4 ? 8 : 0x80) : 0;
       struct { int E, k, stride, T, dedup; } pa{cfg.experts, k, ly.router.N, T, moe_dedup};
       const BufRef plan = moe_stats ? moe_plan_buf.at(moe_plan_bytes() * std::clamp((int)(&ly - L.data()), 0, cfg.layers)) : moe_plan_buf;
-      e.k("moe_plan").buf(0, rlog).buf(1, ridx).buf(2, rw).buf(3, rsg).buf(4, plan).args(5, pa);
+      if (cfg.glm) {  // GLM routing (sigmoid + correction bias), then the plan from it
+        static const int rbf = getenv("GLM_ROUTER_BF16") ? atoi(getenv("GLM_ROUTER_BF16")) : 0;
+        struct { int E, k, stride; float scale; int bf16_logits; } gr{cfg.experts, k, ly.router.N, cfg.glm_route_scale, rbf};
+        e.k("moe_route_glm").buf(0, rlog).buf(1, ridx).buf(2, rw).buf(3, rsg).buf(4, ly.ebias).args(5, gr);
+        e.groups(S3(T), S3(32));
+        e.k("moe_plan_given").buf(0, ridx).buf(1, plan).args(2, pa);
+      } else {
+        e.k("moe_plan").buf(0, rlog).buf(1, ridx).buf(2, rw).buf(3, rsg).buf(4, plan).args(5, pa);
+      }
       e.groups(S3(1), S3(256));
       struct { int k, I, K, xr, T; } ga{k, cfg.moe_inter, H, xg, T};
       char nm[32];
