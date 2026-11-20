@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "core/cache.h"  // KV_BLOCK, CacheLayout (plain C++: core/ builds without Metal)
+#include "core/model.h"  // ModelInfo
 struct Buf {
   std::vector<char> b;
   template <class T> T* ptr() { return (T*)b.data(); }
@@ -34,7 +35,7 @@ struct Cfg {
   int hkv = 2, dh = 8, conv_k = 4, lhv = 2, ldv = 4, ldk = 4;
   int conv_dim() const { return 16; }
 };
-struct Qwen35 {
+struct Model {
   Cfg cfg;
   bool kv8 = false;
   std::vector<Buf> kc, vc, ks, vs, conv_state, ssm_state;
@@ -47,7 +48,7 @@ struct Qwen35 {
   size_t kv_ns() const { return NS; }
   size_t ssm_bytes() const { return (size_t)cfg.lhv * cfg.ldv * cfg.ldk * 4; }
   HostStore cache;
-  Qwen35() {
+  Model() {
     for (int l = 0; l < 2; l++) {
       kc.push_back({std::vector<char>((size_t)cfg.hkv * NS * cfg.dh * 2)});
       vc.push_back({std::vector<char>((size_t)cfg.hkv * NS * cfg.dh * 2)});
@@ -56,7 +57,7 @@ struct Qwen35 {
       conv_state.push_back({std::vector<char>(4 * (size_t)(cfg.conv_k - 1) * cfg.conv_dim() * 2)});
       ssm_state.push_back({std::vector<char>(4 * ssm_bytes())});
     }
-    // The layout Qwen35Config::cache_layout gives this geometry (bf16 KV, fp32 state).
+    // The layout ModelConfig::cache_layout gives this geometry (bf16 KV, fp32 state).
     cache.nsr = NS;
     for (int l = 0; l < 2; l++)
       for (int side = 0; side < 2; side++) {
@@ -77,7 +78,15 @@ struct Qwen35 {
         cache.scales.push_back(nullptr);
       }
   }
-  Qwen35(const Qwen35&) = delete;  // cache points into this object's buffers
+  // The Model interface (src/model.h) as the tier uses it.
+  core::ModelInfo info() const {
+    core::ModelInfo i;
+    i.kv8 = kv8, i.kv4 = kv4, i.kv4_rot = kv4_rot, i.state_bf16 = state_bf16;
+    return i;
+  }
+  const core::CacheLayout& layout() const { return cache.L; }
+  HostStore& caches() { return cache; }
+  Model(const Model&) = delete;  // cache points into this object's buffers
   void fill(int seed) {
     for (auto* v : {&kc, &vc, &conv_state, &ssm_state})
       for (auto& b : *v)
@@ -110,12 +119,12 @@ static uint64_t chain_hash(const std::vector<int>& t) {
   for (size_t i = 0; i < t.size() / KV_BLOCK; i++) h = SpillTier::extend(h, t.data() + i * KV_BLOCK);
   return h;
 }
-static bool same_block(Qwen35& a, Qwen35& b, int blk_a, int blk_b) {
+static bool same_block(Model& a, Model& b, int blk_a, int blk_b) {
   const size_t per = (size_t)KV_BLOCK * a.cfg.dh * 2;
   for (size_t l = 0; l < a.kc.size(); l++)
     for (int h = 0; h < a.cfg.hkv; h++) {
-      size_t oa = ((size_t)h * Qwen35::NS + (size_t)blk_a * KV_BLOCK) * a.cfg.dh * 2;
-      size_t ob = ((size_t)h * Qwen35::NS + (size_t)blk_b * KV_BLOCK) * a.cfg.dh * 2;
+      size_t oa = ((size_t)h * Model::NS + (size_t)blk_a * KV_BLOCK) * a.cfg.dh * 2;
+      size_t ob = ((size_t)h * Model::NS + (size_t)blk_b * KV_BLOCK) * a.cfg.dh * 2;
       if (memcmp(a.kc[l].b.data() + oa, b.kc[l].b.data() + ob, per) || memcmp(a.vc[l].b.data() + oa, b.vc[l].b.data() + ob, per))
         return false;
     }
@@ -133,7 +142,7 @@ static void flip_byte(const std::string& p, long off) {
 int main() {
   char tmpl[] = "/tmp/spill_test.XXXXXX";
   std::string base = mkdtemp(tmpl);
-  Qwen35 m, ref;
+  Model m, ref;
   m.fill(3), ref.fill(3);
   const auto t3 = toks(3, 1);
   const uint64_t h3 = chain_hash(t3);

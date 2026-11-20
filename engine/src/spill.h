@@ -35,6 +35,7 @@
 #include "core/config.h"  // plain C++: the host test includes it too
 #ifndef SPILL_HOST_TEST  // tools/spill_test.cc supplies host stubs
 #include "dflash.h"
+#include "model.h"
 #endif
 
 // Streaming 64-bit checksum (xxHash64-style: four lanes over 32-byte stripes, ~10 GB/s); the result does not depend
@@ -76,7 +77,7 @@ struct Sum64 {
 };
 
 struct SpillTier {
-  Qwen35& m;
+  Model& m;
   Drafter* d;
   std::string dir;
   size_t quota, used = 0;
@@ -145,7 +146,7 @@ struct SpillTier {
 
   // The tier lives in <SPILL_DIR>/inferd-spill, which it owns: only that subdirectory is ever cleared or removed, so a
   // mistaken SPILL_DIR (a home or project directory) cannot be deleted (Codex review F04, 2026-11-01).
-  SpillTier(Qwen35& m, Drafter* d, const std::string& base, double gib, const std::string& identity = "")
+  SpillTier(Model& m, Drafter* d, const std::string& base, double gib, const std::string& identity = "")
       : m(m), d(d), dir(base + "/inferd-spill"), quota((size_t)(gib * (1ull << 30))) {
     persist = knob::on(KN::SPILL_PERSIST);
     // One engine per tier: an exclusive lock beside the directory (inside it would be deleted by a clear), held for the
@@ -160,10 +161,11 @@ struct SpillTier {
       exit(1);
     }
     char geo[200];
-    snprintf(geo, sizeof geo, "kv8 %d block %zu state %zu kv_block %d planes format 2 (checksummed) w4a8 %s", (int)m.kv8,
+    const core::ModelInfo mi = m.info();  // the cache precision options
+    snprintf(geo, sizeof geo, "kv8 %d block %zu state %zu kv_block %d planes format 2 (checksummed) w4a8 %s", (int)mi.kv8,
              block_bytes(), state_bytes(), KV_BLOCK, knob::text(KN::W4A8, "default").c_str());
-    if (m.kv4) snprintf(geo + strlen(geo), sizeof geo - strlen(geo), " kv4 rot %d", m.kv4_rot);  // (KV8 manifests unchanged)
-    if (m.state_bf16) snprintf(geo + strlen(geo), sizeof geo - strlen(geo), " state bf16");  // (fp32 manifests unchanged)
+    if (mi.kv4) snprintf(geo + strlen(geo), sizeof geo - strlen(geo), " kv4 rot %d", mi.kv4_rot);  // (KV8 manifests unchanged)
+    if (mi.state_bf16) snprintf(geo + strlen(geo), sizeof geo - strlen(geo), " state bf16");  // (fp32 manifests unchanged)
     const std::string manifest = identity + "\n" + geo + "\n";
     if (persist && slurp(dir + "/MANIFEST") == manifest) {
       recover();
@@ -284,8 +286,8 @@ struct SpillTier {
   // a sequence's state, plus the drafter's context rings. For a uniform Qwen layout these equal the pre-P9 formulas
   // (KV pools x 2 x (K + scales); GDN layers x (conv + ssm)), so the manifest below is unchanged.
   size_t ring_bytes() const { return d ? d->slot_ring_bytes() : 0; }
-  size_t block_bytes() const { return m.cache.L.block_bytes(); }
-  size_t state_bytes() const { return m.cache.L.slot_bytes() + (d ? d->nl * 2 * ring_bytes() : 0); }
+  size_t block_bytes() const { return m.layout().block_bytes(); }
+  size_t state_bytes() const { return m.layout().slot_bytes() + (d ? d->nl * 2 * ring_bytes() : 0); }
 
   bool has(uint64_t h) const { return entries.count(h) != 0; }
   std::string path(char kind, uint64_t h) const {
@@ -296,9 +298,9 @@ struct SpillTier {
 
   // The regions of one block (every paged cache, head-plane aware: CacheStore::block_regions) and of one state slot
   // (every slot cache, then the drafter's rings), in file order: f(ptr, bytes).
-  template <class F> void block_regions(int b, F&& f) { m.cache.block_regions(b, f); }
+  template <class F> void block_regions(int b, F&& f) { m.caches().block_regions(b, f); }
   template <class F> void state_regions(int slot, F&& f) {
-    m.cache.slot_regions(slot, f);
+    m.caches().slot_regions(slot, f);
     if (d) {
       const size_t rb = ring_bytes();
       for (int l = 0; l < d->nl; l++) {

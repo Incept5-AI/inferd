@@ -133,6 +133,8 @@ struct StepDev {
     r.vhost = vhost.buf ? vhost.ptr<int>() : nullptr;
     r.out_base = out_base.buf ? out_base.ptr<int>() : nullptr;
     r.logits = logits.buf ? logits.ptr<uint16_t>() : nullptr;
+    r.tokens = tok.buf ? tok.ptr<int>() : nullptr;
+    r.path = tpath.buf ? tpath.ptr<int>() : nullptr;
     return r;
   }
 };

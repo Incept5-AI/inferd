@@ -25,6 +25,7 @@ static int gpu_cores() {
 #include "core/consts.h"
 #include "core/step.h"
 #include "step_dev.h"
+#include "model.h"
 #include "cache_store.h"
 #include "weights.h"
 #include "ane.h"
@@ -434,7 +435,9 @@ struct Layer {
   bool glm_full = false, glm_dense = false;
 };
 
-struct Qwen35 : StepDev {  // StepDev (step_dev.h): the step's device tables, until P10
+// Qwen35 implements the runtime's Model interface (src/model.h), its command-buffer hooks and the GEMM row tiling the
+// spec policy reads through DeviceCaps. StepDev (step_dev.h): the step's device tables.
+struct Qwen35 : StepDev, Model, StepHooks, core::RowTiling {
   Gpu& g;
   std::string skip = knob::raw(KN::SKIP) ? knob::raw(KN::SKIP) : "";
   // Knobs re-read by decode_test's BENCH_VARIANTS (timing several configurations on one load).
@@ -1099,7 +1102,7 @@ struct Qwen35 : StepDev {  // StepDev (step_dev.h): the step's device tables, un
   }
 
   // The paged KV pool (re-sized by the server when it sizes the pool from what is left of the GPU budget).
-  void alloc_kv(int nb) {
+  void alloc_kv(int nb) override {
     n_blocks = nb;
     cache.alloc_blocks(g, nb);  // pool by pool: K, V, K scales, V scales (placeholders where absent)
     kc = cache.kc, vc = cache.vc, ks = cache.ks, vs = cache.vs;
@@ -1157,7 +1160,7 @@ struct Qwen35 : StepDev {  // StepDev (step_dev.h): the step's device tables, un
   // Slot state (PLE history, then conv + GDN per layer) through the CacheStore: snapshot, restore, reset.
   void encode_copy_slot(id<MTLBlitCommandEncoder> b, int src, int dst) { cache.encode_copy_slot(b, src, dst); }
   void encode_zero_slot(id<MTLBlitCommandEncoder> b, int s) { cache.encode_zero_slot(b, s); }
-  size_t slot_bytes() const { return cache.L.slot_bytes(); }
+  size_t slot_bytes() const override { return cache.L.slot_bytes(); }
   // The layers that own a KV pool (attention layers, then the MTP layer), Layer::idx = their pool.
   std::vector<const Layer*> kv_layers() const {
     std::vector<const Layer*> r;
@@ -1182,7 +1185,7 @@ struct Qwen35 : StepDev {  // StepDev (step_dev.h): the step's device tables, un
     cap_layers = layers;
     hcap = g.alloc((size_t)max_tokens * layers.size() * cfg.hidden * 2);
   }
-  void enable_spec(const std::vector<int>& layers, int block, int rows = 0) {
+  void enable_spec(const std::vector<int>& layers, int block, int rows = 0) override {
     if (!tape_x.empty() || hcap.buf) return;  // already allocated (the server does it before sizing the KV pool)
     cap_layers = layers;
     max_out = std::max(max_seqs * block, cfg.qwen4 ? 0 : 2 * kMaxTree);  // token trees: up to kMaxTree rows a sequence
@@ -1582,7 +1585,7 @@ struct Qwen35 : StepDev {  // StepDev (step_dev.h): the step's device tables, un
   // Rows the wide linears compute for a step of T rows: they run whole row tiles, so rows up to this count add nothing
   // to the GEMMs (the scheduler's SPEC_FILL spends them as verify rows). T where rows are not padded. The tile stays
   // the same for every count in between (sg_tile's costs only grow with M; W4A8 and QA8 tiles are fixed per regime).
-  int fill_rows(int T) const {
+  int fill_rows(int T) const override {
     if (!g.nax) {
       if (!sg_tiles || knob::raw(KN::SG_BM) || T < sg_min || T <= wide_max) return T;
       bool sgw;
@@ -2244,7 +2247,7 @@ struct Qwen35 : StepDev {  // StepDev (step_dev.h): the step's device tables, un
   }
   // The model's part of a step: StepDev::fill uploads the generic tables, then each sequence gets its attention
   // route (rflag), flash runs, QSA rows and PLE n-gram ids, and the step its cascade / chunk tiles and tree inputs.
-  int set_batch(const core::StepHost& h) {
+  int set_batch(const core::StepHost& h) override {
     max_ctx = 1;
     any_multi = false;
     any_nax = false;
@@ -2554,8 +2557,8 @@ struct Qwen35 : StepDev {  // StepDev (step_dev.h): the step's device tables, un
   // The Neural Engine function a step of T rows takes (its row count; 0 = no split). Such a step runs while it is
   // encoded (ffn_split commits and waits per layer), so whatever the host writes for it must be in place before
   // encode_step.
-  int ane_rows(int T) const { return ane && on("ane") ? ane->rows_for(T) : 0; }
-  void commit_early(id<MTLCommandBuffer> __strong& cb) {
+  int ane_rows(int T) const override { return ane && on("ane") ? ane->rows_for(T) : 0; }
+  void commit_early(id<MTLCommandBuffer> __strong& cb) override {
     [cb commit];
     early.push_back(cb);
     cb = [g.queue commandBuffer];
@@ -3190,7 +3193,7 @@ struct Qwen35 : StepDev {  // StepDev (step_dev.h): the step's device tables, un
       }
   }
 
-  void encode_step(id<MTLCommandBuffer> __strong& cb, int T, int S) {
+  void encode_step(id<MTLCommandBuffer> __strong& cb, int T, int S) override {
     Enc e(g, cb);
     const int H = cfg.hidden;
     EmbedArgs ea{H};
@@ -3323,7 +3326,7 @@ struct Qwen35 : StepDev {  // StepDev (step_dev.h): the step's device tables, un
   }
   // Install a tree for batch sequence b (its rows must be a tree SeqWork of t.n rows): tokens after the root, rope
   // positions pos0 + depth, parents, depths, ancestor masks. Host writes: call before the verify command buffer runs.
-  void set_tree(int b, int pos0, const Tree& t) {
+  void set_tree(int b, int pos0, const Tree& t) override {
     const int t0 = seq_start.ptr<int>()[b], rows = seq_len.ptr<int>()[b];
     for (int i = t.n; i < rows; i++) {  // padding (a tree smaller than its rows): a duplicate of the root's first child,
       tok.ptr<int>()[t0 + i] = t.n > 1 ? t.tok[1] : t.tok[0];  // which tree_accept never picks over the original
@@ -3368,4 +3371,35 @@ struct Qwen35 : StepDev {  // StepDev (step_dev.h): the step's device tables, un
       }
     }
   }
+  // The Model interface (src/model.h; refactor P10): what the runtime reads, from the members above.
+  core::ModelInfo info() const override {
+    core::ModelInfo i;
+    i.family = cfg.glm ? "glm_moe_dsa" : cfg.qwen4 ? "qwen4" : cfg.gemma ? "gemma4" : cfg.glimmer ? "glimmer" : "qwen35";
+    i.vocab = cfg.vocab, i.hidden = cfg.hidden, i.moe = cfg.experts != 0;
+    i.exact_ctx_limited = cfg.qwen4 && !qsa_on;
+    i.spill = !(cfg.qwen4 || cfg.gemma || cfg.glm);  // see the server's SPILL_DIR check
+    i.kv8 = kv8, i.kv4 = kv4, i.state_bf16 = state_bf16, i.kv4_rot = kv4_rot;
+    return i;
+  }
+  core::DeviceCaps caps() const override {
+    core::DeviceCaps c;
+    c.cores = g.cores, c.tensor_units = g.nax, c.sg_tiles = sg_tiles != 0, c.w4a8 = use_w4a8, c.w4a8_max = w4a8_max;
+    c.tiling = this;  // fill_rows
+    return c;
+  }
+  core::Capacity capacity() const override { return {max_tokens, max_seqs, n_slots, n_blocks, max_blocks}; }
+  const core::CacheLayout& layout() const override { return cache.L; }
+  CacheStore& caches() override { return cache; }
+  void set_verify(bool on) override { verify = on; }
+  core::SpecCaps spec_caps() const override {
+    core::SpecCaps c;
+    c.trees = tpath.buf != nil, c.max_out = max_out, c.tape_rows = tape_rows, c.spec_rows = spec_rows, c.vtop_k = vtop_k;
+    return c;
+  }
+  core::StepResult result(int T, int S) const override { return StepDev::result(T, S, cfg.vocab); }
+  StepHooks& hooks() override { return *this; }
+  int split() const override { return cb_split; }
+  void set_split(int layers) override { cb_split = layers; }
+  void set_no_split(bool on) override { no_split_step = on; }
+  std::vector<id<MTLCommandBuffer>>& early_buffers() override { return early; }
 };

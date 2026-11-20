@@ -190,6 +190,27 @@ struct Mtp {
         .buf(6, ngtab).buf(7, ids_chk).args(8, na);
     e.threads(S3(m.ngram.heads, maxn, S), S3(m.ngram.heads, 1, 1));
   }
+  // MTP_IDS_CHECK, after the step has completed: the n-gram ids the step used (ids_fix) and the GPU hash of every row
+  // (ids_all) against the host's hash. Per sequence: its first row, position, rows and the two tokens before it.
+  struct IdsRows { int r0, p0, n, t2, t1; };
+  void report_ids(const std::vector<IdsRows>& seqs) const {
+    if (!m.ple_ids_buf.buf) return;
+    const int nh = m.ngram.heads;
+    long bad_fix = 0, bad_all = 0, rows = 0;
+    for (const IdsRows& q : seqs) {
+      const int r0 = q.r0, p0 = q.p0, n = q.n;
+      std::vector<int> t{q.t2, q.t1};
+      for (int k = 0; k < n; k++) t.push_back(m.tok.ptr<int>()[r0 + k]);  // the drafts, for verify rows
+      std::vector<int> ref((size_t)n * nh);
+      m.ngram.ids(t.data() + 2, p0, n, ref.data());
+      for (int k = 0; k < n * nh; k++) {
+        bad_fix += m.ple_ids_buf.ptr<int>()[(size_t)r0 * nh + k] != ref[k];
+        bad_all += ids_chk.ptr<int>()[(size_t)r0 * nh + k] != ref[k];
+      }
+      rows += n;
+    }
+    fprintf(stderr, "mtp ids check: %ld rows, %ld wrong ids in the step, %ld wrong from the GPU hash\n", rows, bad_fix, bad_all);
+  }
 
   // After the target step over T rows of S sequences: save each sequence's last committed hx row, then run the MTP
   // layer over every row with its next token (host-filled `next`, fixed on the GPU for speculative sequences).

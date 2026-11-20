@@ -24,6 +24,7 @@
 #include "sampling.h"
 #include "core/config.h"
 #include "core/step.h"
+#include "model.h"
 
 struct Request {
   uint64_t id;
@@ -143,9 +144,14 @@ struct PrefixCache {
 };
 
 struct Scheduler {
-  Qwen35& m;
+  Model& m;  // the model interface (src/model.h); what the runtime knows of it, read once the model is loaded:
+  const core::ModelInfo mi;
+  const core::DeviceCaps dc;   // GPU and GEMM row-tile facts for the spec policy (never the model's GEMM members)
+  const core::Capacity mcap;   // step rows and sequences, state slots, the KV pool, the block-table width
+  core::SpecCaps mspec;        // the verify scratch, as sized by enable_spec (constructor)
   Gpu& g;
   core::StepHost step_host;  // this step's rows and sequences (reused across steps)
+  core::StepResult step_res;  // its outputs (views into the model's buffers), read after the step completes
   int max_running, step_tokens, snap_margin;
   uint64_t clock = 0;
 
@@ -168,11 +174,11 @@ struct Scheduler {
     if (++grp_free[b / 4] == 4) free_groups.push_back(b / 4);
     // The lazy stacks keep stale entries for blocks taken by group or by hint; rebuild them from the flags before
     // they outgrow the pool (Codex review R03: 4 blocks left 40,004 stack entries after 10,000 cycles).
-    if (free_blocks.size() > 2 * (size_t)m.n_blocks + 64 || free_groups.size() > (size_t)m.n_blocks / 2 + 64) {
+    if (free_blocks.size() > 2 * (size_t)mcap.n_blocks + 64 || free_groups.size() > (size_t)mcap.n_blocks / 2 + 64) {
       free_blocks.clear();
       free_groups.clear();
-      for (int x = 0; x < m.n_blocks; x++) if (is_free[x]) free_blocks.push_back(x);
-      for (int gi = 0; gi < (m.n_blocks + 3) / 4; gi++) if (grp_free[gi] == 4) free_groups.push_back(gi);
+      for (int x = 0; x < mcap.n_blocks; x++) if (is_free[x]) free_blocks.push_back(x);
+      for (int gi = 0; gi < (mcap.n_blocks + 3) / 4; gi++) if (grp_free[gi] == 4) free_groups.push_back(gi);
     }
   }
   std::vector<int> free_slots;
@@ -322,7 +328,7 @@ struct Scheduler {
   // The block policy for 8-row tiles without neural accelerators (SG_TILES; dense targets, where it was measured):
   // see the constructor and step(). SG_POLICY=0: the rule from before the tiles (start at 5, tuner 4/5/8, 16-node trees).
   bool sg_policy_on = knob::strict(KN::SG_POLICY);
-  bool sg_policy() const { return sg_policy_on && !m.g.nax && m.sg_tiles && !m.cfg.experts; }
+  bool sg_policy() const { return sg_policy_on && !dc.tensor_units && dc.sg_tiles && !mi.moe; }
   int max_block_for(int n_dec) const {
     int L = d ? d->block : 1;
     while (L > 8 && n_dec * L > spec_wide_rows) L = L > 12 ? 12 : 8;
@@ -332,7 +338,7 @@ struct Scheduler {
   // drafter of widest block `block`, counted at the drafter attention's row instance (5/8/12/16). The server sizes
   // the verify scratch, the GDN tapes and the drafter's block scratch with it (Qwen35::enable_spec): 16 sequences
   // need 128 rows (16 x 8: the tuner may pick 8 for a fleet), not 16 x 16. SPEC_BLOCKS overrides the policy, so
-  // then every sequence at the widest block. step() clamps chain blocks to it (m.spec_rows) as a guard.
+  // then every sequence at the widest block. step() clamps chain blocks to it (the drafter's max_rows) as a guard.
   static int spec_rows_cap(int max_seqs, int block) {
     if (knob::raw(KN::SPEC_BLOCKS) && *knob::raw(KN::SPEC_BLOCKS)) return max_seqs * kMaxBlock;
     // Launch knobs that size the verify scratch are range-checked (Codex review 2026-11-03, R03).
@@ -438,7 +444,7 @@ struct Scheduler {
   // within 2% at 4, 6, 8, 10 and 16. 64% of the spare rows commit a token.
   // Off with neural accelerators until measured there: W4A8 runs 32-row tiles, so SPEC_FILL=5 gives 20 agents x 4 rows
   // (80 of 96) 16 fifth rows.
-  int spec_fill = (int)knob::strict(KN::SPEC_FILL, !m.g.nax && m.sg_tiles ? 8 : 0);
+  int spec_fill = (int)knob::strict(KN::SPEC_FILL, !dc.tensor_units && dc.sg_tiles ? 8 : 0);
   bool spec_fill_prio = knob::strict(KN::SPEC_FILL_PRIO);
   uint64_t stat_fill_cycles = 0, stat_fill_rows = 0, stat_fill_committed = 0;
 
@@ -556,18 +562,21 @@ struct Scheduler {
             (unsigned long long)s.req.id, spill->restore_s);
   }
 
-  Scheduler(Qwen35& m, Gpu& g, int max_running, int step_tokens, int snap_margin = 16, Drafter* d = nullptr,
+  Scheduler(Model& m, Gpu& g, int max_running, int step_tokens, int snap_margin = 16, Drafter* d = nullptr,
             Mtp* mtp = nullptr)
-      : m(m), g(g), max_running(max_running), step_tokens(step_tokens), snap_margin(snap_margin), d(d), mtp(mtp) {
+      : m(m), mi(m.info()), dc(m.caps()), mcap(m.capacity()), g(g), max_running(max_running), step_tokens(step_tokens),
+        snap_margin(snap_margin), d(d), mtp(mtp) {
     if (d) {
       m.enable_spec(d->target_layers, d->block);
-      m.verify = true;
+      m.set_verify(true);
     } else if (mtp) {
       m.enable_spec({}, mtp->block);
-      m.verify = true;
+      m.set_verify(true);
     }
-    stateless = m.conv_state.empty() && !m.ple_state.buf && !d && !mtp && (knob::on(KN::PREFIX_ANY));
-    if (d && m.cfg.experts) {
+    mspec = m.spec_caps();
+    // Resume at any trie node only without slot state: no slot caches in the layout (GDN, PLE) and no drafter rings.
+    stateless = m.layout().stateless() && !d && !mtp && (knob::on(KN::PREFIX_ANY));
+    if (d && mi.moe) {
       // Qwen3.6-35B-A3B + DFlash2 (2026-11-04): every verify row brings its own routed experts' weights (8 rows of
       // real text: ~33 unique of 64 picks per layer), so a row costs far more than on the dense 27B and the best block
       // is shorter (laptop, one stream at 4k: block 4 230-250 tok/s, 8 240-276, 16 well below; 16 agents: block 4 only
@@ -589,11 +598,11 @@ struct Scheduler {
       std::copy(mc, mc + BlockTuner::kC, tuner.cand);
     }
     knob::note(KN::TREE, tree_n, !knob::set(KN::TREE));  // the resolved value (drafter rules above)
-    block_ref.assign(m.n_blocks, 0);
-    is_free.assign(m.n_blocks, 0);
-    grp_free.assign(m.n_blocks / 4 + 1, 0);
-    for (int b = m.n_blocks - 1; b >= 0; b--) push_free(b);
-    for (int s = m.n_slots - 1; s >= 0; s--) free_slots.push_back(s);
+    block_ref.assign(mcap.n_blocks, 0);
+    is_free.assign(mcap.n_blocks, 0);
+    grp_free.assign(mcap.n_blocks / 4 + 1, 0);
+    for (int b = mcap.n_blocks - 1; b >= 0; b--) push_free(b);
+    for (int s = mcap.n_slots - 1; s >= 0; s--) free_slots.push_back(s);
   }
 
   // Image rows: prompt token ids in [vocab, vocab + kImageKeys) are content keys (frontend/vision.py image_keys) whose
@@ -605,7 +614,7 @@ struct Scheduler {
   // prompt exactly. Returns "" or the reason ("bad request: ..."; the front end answers those with HTTP 400).
   std::string invalid(const Request& r) const {
     if (r.prompt.empty()) return "bad request: empty prompt";
-    const int V = m.cfg.vocab, H = m.cfg.hidden;
+    const int V = mi.vocab, H = mi.hidden;
     size_t images = 0;
     for (int t : r.prompt) {
       if (t >= 0 && t < V) continue;
@@ -641,7 +650,7 @@ struct Scheduler {
     s.tokens = s.req.prompt;
     if (!s.req.embeds.empty()) {  // one row per image key id, in order (invalid() checked the counts)
       int k = 0;
-      for (int t : s.tokens) s.ext_idx.push_back(t >= m.cfg.vocab ? k++ : -1);
+      for (int t : s.tokens) s.ext_idx.push_back(t >= mi.vocab ? k++ : -1);
     }
     s.rng.seed(s.req.has_seed ? s.req.seed : s.req.id * 0x9E3779B97F4A7C15ull);  // seed 0 is a seed (Codex F05)
     if (s.req.prefill_only) {  // a saved context: whole KV blocks only (the tail is recomputed by each launch)
@@ -670,16 +679,16 @@ struct Scheduler {
     // requests decode one token per step on the host sampler, unless they opted into truncation (spec_truncate).
     static const bool spec_sample = knob::on(KN::SPEC_SAMPLE);
     if ((d || mtp) && s.req.temperature > 0 &&
-        !sampling::spec_exact(s.req.temperature, s.req.top_k, s.req.top_p, m.vtop_k) && !s.req.spec_truncate)
+        !sampling::spec_exact(s.req.temperature, s.req.top_k, s.req.top_p, mspec.vtop_k) && !s.req.spec_truncate)
       stat_spec_refused++;
     s.spec_ok = (d || mtp) &&
                 (s.req.temperature <= 0 ||
-                 (spec_sample && (sampling::spec_exact(s.req.temperature, s.req.top_k, s.req.top_p, m.vtop_k) ||
+                 (spec_sample && (sampling::spec_exact(s.req.temperature, s.req.top_k, s.req.top_p, mspec.vtop_k) ||
                                   s.req.spec_truncate))) &&
                 !(s.req.grammar && s.req.grammar->active && s.req.temperature > 0) &&  // see Request::grammar
                 !s.req.processed();  // per-token logits processing: host sampler, one token per step
     if (s.req.repetition_penalty != 1) {
-      s.seen.assign(m.cfg.vocab, 0);
+      s.seen.assign(mi.vocab, 0);
       for (int t : s.req.prompt) note_seen(s, t);
     }
     s.spec_at_submit = s.spec_ok;
@@ -781,10 +790,10 @@ struct Scheduler {
   int evict_batch = (int)knob::strict(KN::EVICT_BATCH);
   int alloc_block(int prefer = -1) {
     if (n_free == 0) {
-      evict(std::min<size_t>(evict_batch, m.n_blocks), 0);  // as many as it can
+      evict(std::min<size_t>(evict_batch, mcap.n_blocks), 0);  // as many as it can
       if (n_free == 0) return -1;
     }
-    int b = prefer >= 0 && prefer < m.n_blocks && is_free[prefer] ? prefer : -1;
+    int b = prefer >= 0 && prefer < mcap.n_blocks && is_free[prefer] ? prefer : -1;
     while (b < 0 && prefer < 0 && !free_groups.empty()) {  // a group start: take a whole free group
       int gi = free_groups.back();
       free_groups.pop_back();
@@ -930,7 +939,7 @@ struct Scheduler {
       int P = (int)s.tokens.size();
       // The original contract, prompt + output limit (after a preemption P also holds the output so far: Codex R05),
       // against the exact limit (Codex R02: the block-rounded test admitted more than the block table holds).
-      const long limit = ctx_limit > 0 ? std::min<long>(ctx_limit, (long)(m.max_blocks - 1) * KV_BLOCK) : (long)(m.max_blocks - 1) * KV_BLOCK;
+      const long limit = ctx_limit > 0 ? std::min<long>(ctx_limit, (long)(mcap.max_blocks - 1) * KV_BLOCK) : (long)(mcap.max_blocks - 1) * KV_BLOCK;
       // A prompt that fits but whose max_tokens would pass the window gets the room that is left (generation stops
       // there with "length"), as llama.cpp and most OpenAI-style servers do: refusing it failed every feedback round of
       // languages-benchmark at a 30k cap in a 32k window (2026-11-02). CLAMP_MAX_TOKENS=0 restores the refusal.
@@ -939,7 +948,7 @@ struct Scheduler {
         s.req.max_tokens = (int)(limit - (long)s.req.prompt.size());
       const long total = (long)s.req.prompt.size() + std::max(0, s.req.max_tokens);
       const char* why = total > limit ? "error: context too long"
-                        : m.cfg.qwen4 && !m.qsa_on && !qwen4_long && total > qwen4_exact ? "error: context too long (Flash-Next with QSA=0: 2,048 tokens without the sparse indexer; FN_ALLOW_LONG=1 runs it inexactly)"
+                        : mi.exact_ctx_limited && !qwen4_long && total > qwen4_exact ? "error: context too long (Flash-Next with QSA=0: 2,048 tokens without the sparse indexer; FN_ALLOW_LONG=1 runs it inexactly)"
                         : nullptr;
       if (why) {
         emit(Event{s.req.id, {}, true, why, P, 0, 0});
@@ -1125,7 +1134,7 @@ struct Scheduler {
   // Pins may hold at most PIN_MAX_SLOTS snapshot slots (default: half of the slots beyond max_running, at least 1) and
   // PIN_MAX_FRAC of the KV pool (0.5): the rest must keep serving running agents and the ordinary prefix cache.
   int pin_max_slots() const {
-    return knob::raw(KN::PIN_MAX_SLOTS) ? (int)knob::strict(KN::PIN_MAX_SLOTS) : std::max(1, (m.n_slots - max_running) / 2);
+    return knob::raw(KN::PIN_MAX_SLOTS) ? (int)knob::strict(KN::PIN_MAX_SLOTS) : std::max(1, (mcap.n_slots - max_running) / 2);
   }
   double pin_max_frac = knob::strictf(KN::PIN_MAX_FRAC);
 
@@ -1203,7 +1212,7 @@ struct Scheduler {
     char b[256];
     snprintf(b, sizeof b, ",\"tokens\":%zu,\"cached\":%d,\"pinned\":%s,\"gpu\":%s,\"ssd\":%s,\"kv_mib\":%.1f}", c.tokens.size(),
              c.cached, c.pinned ? "true" : "false", gpu ? "true" : "false", ssd ? "true" : "false",
-             depth * (double)m.cfg.kv_block_bytes(m.kv8, m.kv4) / 1048576.0);
+             depth * (double)m.layout().block_bytes() / 1048576.0);
     return "{\"name\":" + jstr(name) + b;
   }
   // A context save finished (or was already cached): register it under its name, pin it, write it to the SSD tier.
@@ -1232,7 +1241,7 @@ struct Scheduler {
         for (int x = id; x >= 0; x = cache.nodes.at(x).parent) add += cache.nodes.at(x).pin == 0;
         if (slots >= pin_max_slots())
           why = "error: pinned context limit reached (" + std::to_string(slots) + " snapshot slots; PIN_MAX_SLOTS)";
-        else if (blocks + add > (long)(pin_max_frac * m.n_blocks))
+        else if (blocks + add > (long)(pin_max_frac * mcap.n_blocks))
           why = "error: pinned contexts would hold more than PIN_MAX_FRAC of the KV pool";
         else {
           pin_chain(id, 1);
@@ -1335,16 +1344,16 @@ struct Scheduler {
     }
     std::unordered_set<int> act;
     for (auto& r : running) act.insert(r.blocks.begin(), r.blocks.end());
-    const double bm = m.cfg.kv_block_bytes(m.kv8, m.kv4) / 1048576.0;
+    const double bm = m.layout().block_bytes() / 1048576.0;
     char b[768];
     snprintf(b, sizeof b, "{\"kv_blocks\":%d,\"kv_free\":%zu,\"kv_running\":%zu,\"kv_cached\":%ld,\"kv_cached_only\":%ld,"
              "\"kv_pinned\":%ld,\"block_tokens\":%d,\"block_mib\":%.3f,\"slots\":%d,\"free_slots\":%zu,\"snapshots\":%d,"
              "\"session_snapshots\":%ld,\"sessions\":%zu,\"running\":%zu,\"waiting\":%zu,\"preempted\":%llu",
-             m.n_blocks, n_free, act.size(), trie, trie_only, pinned, KV_BLOCK, bm, m.n_slots, free_slots.size(),
+             mcap.n_blocks, n_free, act.size(), trie, trie_only, pinned, KV_BLOCK, bm, mcap.n_slots, free_slots.size(),
              snapshot_count, sess_snaps, sessions.size(), running.size(), waiting.size(), (unsigned long long)stat_preempted);
     std::string o = b;
     snprintf(b, sizeof b, ",\"spec_sampling\":{\"candidates\":%d,\"rows\":%llu,\"host_rows\":%llu,\"not_speculated\":%llu}",
-             m.vtop_k, (unsigned long long)stat_spec_sampled_rows, (unsigned long long)stat_spec_host_rows,
+             mspec.vtop_k, (unsigned long long)stat_spec_sampled_rows, (unsigned long long)stat_spec_host_rows,
              (unsigned long long)stat_spec_refused);
     o += b;
     if (spill) {
@@ -1368,7 +1377,7 @@ struct Scheduler {
   // A processed request's token (Request::processed): the row's logits in float, processed in vLLM's order, then
   // the same contract as sampling::sample (argmax at temperature 0; min_p cuts below p_max * min_p before top_k/top_p).
   int sample_processed(const uint16_t* lg, Seq& s) {
-    const int V = m.cfg.vocab;
+    const int V = mi.vocab;
     const Request& r = s.req;
     static thread_local std::vector<float> x;
     x.resize(V);
@@ -1404,7 +1413,7 @@ struct Scheduler {
   // Logprobs of token t under the raw logits row lg (log-softmax over the whole vocabulary), plus the top n, as JSON
   // members for its token event: ,"lp":[LP,[id,LP,...]]. -inf is written as -9999 (vLLM's convention).
   std::string logprob_json(const uint16_t* lg, int t, int n) const {
-    const int V = m.cfg.vocab;
+    const int V = mi.vocab;
     float mx = -INFINITY;
     for (int i = 0; i < V; i++) mx = std::max(mx, sampling::bf16(lg[i]));
     double Z = 0;
@@ -1432,7 +1441,7 @@ struct Scheduler {
   }
 
   int sample(const uint16_t* lg, Seq& s) {  // src/sampling.h: the one contract (top_k 0 = the whole vocabulary)
-    const int V = m.cfg.vocab;
+    const int V = mi.vocab;
     if (s.req.processed()) return sample_processed(lg, s);
     if (s.req.grammar)
       return s.req.grammar->sample(lg, V, s.req.temperature, s.req.top_p, s.req.top_k, s.rng, s.req.stop_ids);
@@ -1478,7 +1487,7 @@ struct Scheduler {
       }
       Event ev{s.req.id, {t[k]}};
       if (s.req.logprobs >= 0 && rows)
-        ev.extra = logprob_json(m.logits.ptr<uint16_t>() + (size_t)rows[k] * m.cfg.vocab, t[k], s.req.logprobs);
+        ev.extra = logprob_json(step_res.row_logits(rows[k]), t[k], s.req.logprobs);
       emit(ev);
       if (s.req.processed()) {
         if (!s.seen.empty()) note_seen(s, t[k]);
@@ -1551,27 +1560,27 @@ struct Scheduler {
     // 43.4/44.9/55.1, two 58.0/49.8/61.9, four 78.6/68.5/67.9, eight 97.4/97.1/77.4): start at 8 for one or two
     // decoders and at 4 above; SPEC_AUTO tries 2/3/4/5/8.
     if (d && sg_policy()) L = std::min(L, n_dec <= 2 ? 8 : 4);
-    else if (d && L > 5 && !m.g.nax) L = 5;
-    if (!m.g.nax) tuner.far_every = 4;
+    else if (d && L > 5 && !dc.tensor_units) L = 5;
+    if (!dc.tensor_units) tuner.far_every = 4;
     for (auto [n, l] : spec_blocks) if (n_dec > n) L = l;
     if (mtp && spec_blocks.empty() && mtp_wide > 0 && n_dec > mtp_wide) L = std::min(L, 3);
     if (mtp) L = std::max(2, std::min(L, mtp->block));
     // Without SPEC_BLOCKS: drop to L-1 when that saves a 32-row W4A8 tile in every linear layer (a tile pass costs
     // ~13-17 ms; the last draft position ~13% of the accepted tokens). 8 agents: 40 -> 32 rows, 16: 80 -> 64.
     // At 16k this took 8 agents 375 -> 406 tok/s total and 16 agents 464 -> 488.
-    if (spec_blocks.empty() && d && m.use_w4a8 && L == std::min(d->block, 5) && L > 2 && n_dec * L < m.w4a8_max &&
+    if (spec_blocks.empty() && d && dc.w4a8 && L == std::min(d->block, 5) && L > 2 && n_dec * L < dc.w4a8_max &&
         (n_dec * L + 31) / 32 > (n_dec * (L - 1) + 31) / 32)
       L--;
     // Token trees (TREE) for up to tree_seqs greedy decoders (DFlash2 only), in place of the tuner's chain block.
     bool any_greedy = false;
     for (auto& r : running) any_greedy |= r.decoding() && r.spec_ok && r.req.temperature <= 0 && r.req.logprobs < 0;
-    const bool tree_ok = d && tree_n > 1 && n_dec >= 1 && n_dec <= tree_seqs && any_greedy && m.tpath.buf;
+    const bool tree_ok = d && tree_n > 1 && n_dec >= 1 && n_dec <= tree_seqs && any_greedy && mspec.trees;
     int tree_nodes = tree_ok ? tree_n : 0;
-    if (tree_nodes) {  // every verify row needs an output row (Qwen35::max_out): trees only when theirs fit
+    if (tree_nodes) {  // every verify row needs an output row (SpecCaps::max_out): trees only when theirs fit
       int out_rows = 0;
       for (auto& r : running)
         if (r.decoding()) out_rows += !r.spec_ok ? 1 : r.req.temperature <= 0 ? tree_nodes : d->block;
-      if (out_rows > m.max_out) tree_nodes = 0;
+      if (out_rows > mspec.max_out) tree_nodes = 0;
     }
     if (spec_auto && spec_blocks.empty() && d && n_dec > 0 && !tree_nodes) {
       double ctx = 0;
@@ -1618,10 +1627,10 @@ struct Scheduler {
         if (const int need = gen_need(s); need > 0 && need < (tree_for(s) ? kMaxBlock : r)) r = tree_for(s) ? std::min(need, L) : need;
       return r;
     };
-    if (mtp) {  // every verify row needs an output row (Qwen35::max_out): drop the longest copy chains until they fit
+    if (mtp) {  // every verify row needs an output row (SpecCaps::max_out): drop the longest copy chains until they fit
       int out_rows = 0;
       for (auto& r : running) if (r.decoding()) out_rows += r.spec_ok ? rows_for(r) : 1;
-      while (out_rows > m.max_out) {
+      while (out_rows > mspec.max_out) {
         Seq* lg = nullptr;
         for (auto& r : running) if (!r.cdraft.empty() && (!lg || r.cdraft.size() > lg->cdraft.size())) lg = &r;
         if (!lg) break;
@@ -1641,7 +1650,7 @@ struct Scheduler {
       int lcap = std::max(inst(L), spec_fill);
       if (n_dec * inst(lcap) > d->max_rows) lcap = inst(L);  // the drafter's scratch holds an instance per sequence
       lcap = std::min(lcap, d->block);
-      int spare = pure ? std::min({m.fill_rows(T0), m.max_tokens, m.max_out, m.tape_rows}) - T0 : 0;
+      int spare = pure ? std::min({dc.fill_rows(T0), mcap.max_tokens, mspec.max_out, mspec.tape_rows}) - T0 : 0;
       std::vector<Seq*> el;
       if (spare > 0)
         for (auto& r : running)
@@ -1651,7 +1660,7 @@ struct Scheduler {
         any = false;
         for (Seq* r : el) {
           const int need = gen_need(*r);  // rows that can still commit: the output allowance, the block table, a snapshot
-          const int cap = std::min({lcap, r->req.max_tokens - r->generated, (m.max_blocks - 1) * KV_BLOCK - r->computed,
+          const int cap = std::min({lcap, r->req.max_tokens - r->generated, (mcap.max_blocks - 1) * KV_BLOCK - r->computed,
                                     need > 0 ? need : lcap});
           if (spare > 0 && L + r->fill < cap) r->fill++, spare--, any = true;
         }
@@ -1690,11 +1699,11 @@ struct Scheduler {
         n = rows_for(s);
         spec = s.spec_ok;
         // A verify block must stay inside the block table (Codex review R02): near the end, decode one row.
-        if (spec && s.computed + n > (m.max_blocks - 1) * KV_BLOCK) { n = 1; spec = false; s.cdraft.clear(); }
+        if (spec && s.computed + n > (mcap.max_blocks - 1) * KV_BLOCK) { n = 1; spec = false; s.cdraft.clear(); }
       }
       // Make sure the KV blocks cover the new positions.
       int need = (s.computed + n + KV_BLOCK - 1) / KV_BLOCK;
-      if (need > m.max_blocks) {  // cannot happen after the admission and width checks; never write past the table
+      if (need > mcap.max_blocks) {  // cannot happen after the admission and width checks; never write past the table
         finish(i, "error: context too long");
         i--;
         continue;
@@ -1724,7 +1733,7 @@ struct Scheduler {
         sw.temp = s.req.temperature;
         sw.top_p = s.req.top_p;
         // truncation opt-in: the K candidates stand in for "no limit" (or a larger top_k)
-        sw.top_k = s.req.spec_truncate && (s.req.top_k <= 0 || s.req.top_k > m.vtop_k) ? m.vtop_k : s.req.top_k;
+        sw.top_k = s.req.spec_truncate && (s.req.top_k <= 0 || s.req.top_k > mspec.vtop_k) ? mspec.vtop_k : s.req.top_k;
         sw.seed = (uint32_t)s.rng();
       }
       sw.mrope = s.req.mrope.data();
@@ -1738,7 +1747,7 @@ struct Scheduler {
     if (work.empty()) return false;
     // Verify blocks first: the GDN tapes hold only the first rows of a step (Qwen35::enable_spec). Rows are
     // independent of their position in the step, so this changes no output.
-    if (d && m.tape_rows < m.max_tokens) {
+    if (d && mspec.tape_rows < mcap.max_tokens) {
       std::vector<size_t> ord(work.size());
       for (size_t j = 0; j < ord.size(); j++) ord[j] = j;
       std::stable_partition(ord.begin(), ord.end(), [&](size_t j) { return work[j].spec; });
@@ -1750,8 +1759,11 @@ struct Scheduler {
       counts.swap(counts2);
     }
 
-    step_host.assign(work);  // core::StepHost, uploaded into the model's StepDev
+    step_host.assign(work);  // core::StepHost, uploaded into the model's device tables
     int T = m.set_batch(step_host);
+    int n_tree = 0;  // token-tree sequences in this step
+    for (auto& w : work) n_tree += w.tree;
+    StepHooks& hk = m.hooks();
     if (debug) {
       fprintf(stderr, "step: T=%d S=%zu restores=%zu zeros=%zu |", T, work.size(), restores.size(), zeros.size());
       for (size_t j = 0; j < work.size(); j++)
@@ -1764,9 +1776,9 @@ struct Scheduler {
     std::vector<int> dblk(who.size(), -1);   // tree steps: each sequence's block index in the drafter's rows
     if (!restores.empty() || !zeros.empty() || !gsnaps.empty()) {
       id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
-      for (auto [src, dst] : gsnaps) { m.encode_copy_slot(b, src, dst); if (d) d->encode_copy_slot(b, src, dst); }
-      for (auto [src, dst] : restores) { m.encode_copy_slot(b, src, dst); if (d) d->encode_copy_slot(b, src, dst); }
-      for (int z : zeros) { m.encode_zero_slot(b, z); if (d) d->encode_zero_slot(b, z); }
+      for (auto [src, dst] : gsnaps) { m.caches().encode_copy_slot(b, src, dst); if (d) d->encode_copy_slot(b, src, dst); }
+      for (auto [src, dst] : restores) { m.caches().encode_copy_slot(b, src, dst); if (d) d->encode_copy_slot(b, src, dst); }
+      for (int z : zeros) { m.caches().encode_zero_slot(b, z); if (d) d->encode_zero_slot(b, z); }
       [b endEncoding];
     }
     if (d) {
@@ -1779,27 +1791,27 @@ struct Scheduler {
         s.pend.clear();
         if (work[j].spec) dblk[j] = (int)blocks.size();
         if (work[j].spec)  // the last field: rows to draft (SPEC_FILL sequences verify more than L)
-          blocks.push_back({s.slot, s.computed, s.tokens[s.computed], m.seq_start.ptr<int>()[j], work[j].tree, work[j].n,
+          blocks.push_back({s.slot, s.computed, s.tokens[s.computed], step_host.seq_row0[j], work[j].tree, work[j].n,
                             work[j].tree ? 0 : std::max(L, work[j].n)});
       }
       Enc e(g, cb);
       d->encode_context(e, ctx, 0);
       d->encode_block(e, blocks, L);
-      if (m.n_tree && tree_gpu) {
+      if (n_tree && tree_gpu) {
         std::vector<std::array<int, 4>> ts;
         for (size_t j = 0; j < who.size(); j++)
-          if (work[j].tree) ts.push_back({dblk[j] * L, m.seq_start.ptr<int>()[j], work[j].pos0, work[j].n});
+          if (work[j].tree) ts.push_back({dblk[j] * L, step_host.seq_row0[j], work[j].pos0, work[j].n});
         d->encode_tree(e, ts, tree_params, L);
       }
       e.end();
-      const bool host_tree = m.n_tree && !tree_gpu;
-      if (m.cb_split || host_tree) m.commit_early(cb);  // draft on the GPU while the target step is encoded
-      if (host_tree) dcb = m.early.back();
+      const bool host_tree = n_tree && !tree_gpu;
+      if (hk.split() || host_tree) hk.commit_early(cb);  // draft on the GPU while the target step is encoded
+      if (host_tree) dcb = hk.early_buffers().back();
     }
     bool any_spec = false;
     // Tree steps keep the verify in one command buffer, committed only once the trees are in its input rows.
-    const int saved_split = m.cb_split;
-    if (m.n_tree && !tree_gpu) m.cb_split = 0;
+    const int saved_split = hk.split();
+    if (n_tree && !tree_gpu) hk.set_split(0);
     if (mtp) {
       // MTP head: draft L - 1 tokens per speculated sequence into its verify rows, then the PLE n-gram ids of those
       // rows from the drafts. Context rows' next tokens: the prompt's for prefill rows (the GPU fills verify rows').
@@ -1810,7 +1822,7 @@ struct Scheduler {
       last_prompt.assign(who.size(), 0);
       for (size_t j = 0; j < who.size(); j++) {
         Seq& s = running[who[j]];
-        const int r0 = m.seq_start.ptr<int>()[j], p0 = work[j].pos0;
+        const int r0 = step_host.seq_row0[j], p0 = work[j].pos0;
         if (work[j].spec && s.cdraft.empty()) ds.push_back({s.slot, &s.blocks, s.computed, s.tokens[s.computed], r0});
         if (work[j].spec && s.cdraft.empty()) folded &= s.mtp_fold;
         last_prompt[j] = !work[j].spec && s.computed + counts[j] == (int)s.tokens.size() && s.req.temperature <= 0;
@@ -1828,16 +1840,16 @@ struct Scheduler {
       mtp->ids_fix(e, h2, maxn, any_spec);
       if (mtp->ids_check) mtp->ids_all(e, (int)who.size(), maxn);
       e.end();
-      if (m.cb_split && any_spec) m.commit_early(cb);
+      if (hk.split() && any_spec) hk.commit_early(cb);
     }
     {
       static const bool split_pf = knob::on(KN::FN_SPLIT_PF);
       bool pf = false;
       for (auto& w : work) pf |= !w.spec && w.n > 1;
-      m.no_split_step = pf && !split_pf;
+      hk.set_no_split(pf && !split_pf);
     }
-    if (m.n_out > m.max_out) {  // would write logits past their buffer (see the server's enable_spec)
-      fprintf(stderr, "step: %d output rows > %d\n", m.n_out, m.max_out);
+    if (const int n_out = m.result(T, (int)work.size()).n_out; n_out > mspec.max_out) {  // would write logits past their buffer (see the server's enable_spec)
+      fprintf(stderr, "step: %d output rows > %d\n", n_out, mspec.max_out);
       abort();
     }
     // Host-built trees: wait for the drafter, build each tree and write it into the target's input rows.
@@ -1858,8 +1870,8 @@ struct Scheduler {
     // encode_step as below, the tree rows of a lone decoder that shared a split step with another sequence's prompt
     // chunk were verified as the previous step's tokens, and tree_accept then committed wrong tokens (an end of turn
     // after 2-3 tokens on the M4 Pro and M6, repeated tokens on an M3 Max; found 2026-11-15).
-    const bool host_trees = m.n_tree && !tree_gpu;
-    const bool trees_first = host_trees && m.ane_rows(T);
+    const bool host_trees = n_tree && !tree_gpu;
+    const bool trees_first = host_trees && hk.ane_rows(T);
     if (trees_first) install_trees();
     m.encode_step(cb, T, (int)work.size());
     if (mtp) {
@@ -1873,7 +1885,7 @@ struct Scheduler {
       for (size_t j = 0; j < who.size(); j++) {
         Seq& s = running[who[j]];
         if (!s.spec_ok || work[j].spec) continue;
-        int r0 = m.seq_start.ptr<int>()[j];
+        int r0 = step_host.seq_row0[j];
         for (int k = 0; k < counts[j]; k++) ctx.push_back({r0 + k, s.computed + k, s.slot});
       }
       Enc e(g, cb);
@@ -1890,10 +1902,10 @@ struct Scheduler {
     }
     if (!snaps.empty()) {
       id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
-      for (auto [src, dst] : snaps) { m.encode_copy_slot(b, src, dst); if (d) d->encode_copy_slot(b, src, dst); }
+      for (auto [src, dst] : snaps) { m.caches().encode_copy_slot(b, src, dst); if (d) d->encode_copy_slot(b, src, dst); }
       [b endEncoding];
     }
-    m.cb_split = saved_split;
+    hk.set_split(saved_split);
     if (host_trees && !trees_first) install_trees();
     [cb commit];
     [cb waitUntilCompleted];
@@ -1902,16 +1914,17 @@ struct Scheduler {
       fprintf(stderr, "  step %.1f ms since planning (last command buffer GPU %.1f ms)\n",
               std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_plan).count(),
               (cb.GPUEndTime - cb.GPUStartTime) * 1e3);
-    if (debug && !m.early.empty()) {
+    std::vector<id<MTLCommandBuffer>>& early = hk.early_buffers();
+    if (debug && !early.empty()) {
       fprintf(stderr, "    early command buffers (GPU start..end ms, relative to the first):");
-      const double g0 = m.early[0].GPUStartTime;
-      for (id<MTLCommandBuffer> c : m.early) fprintf(stderr, " %.1f..%.1f", (c.GPUStartTime - g0) * 1e3, (c.GPUEndTime - g0) * 1e3);
+      const double g0 = early[0].GPUStartTime;
+      for (id<MTLCommandBuffer> c : early) fprintf(stderr, " %.1f..%.1f", (c.GPUStartTime - g0) * 1e3, (c.GPUEndTime - g0) * 1e3);
       fprintf(stderr, " | last %.1f..%.1f\n", (cb.GPUStartTime - g0) * 1e3, (cb.GPUEndTime - g0) * 1e3);
     }
     NSError* err = cb.error;
-    for (id<MTLCommandBuffer> c : m.early)
+    for (id<MTLCommandBuffer> c : early)
       if (c.error) err = c.error;
-    m.early.clear();
+    early.clear();
     if (err) {  // snapshots published this step hold no valid state: drop them (Codex review R01)
       for (int id : pending_snaps)
         if (cache.nodes.count(id) && cache.nodes[id].snapshot >= 0) {
@@ -1933,35 +1946,27 @@ struct Scheduler {
       return true;
     }
 
-    if (mtp && mtp->ids_check && m.ple_ids_buf.buf) {  // MTP_IDS_CHECK: the GPU n-gram ids against the host's hash
-      const int nh = m.ngram.heads;
-      long bad_fix = 0, bad_all = 0, rows = 0;
+    if (mtp && mtp->ids_check) {  // MTP_IDS_CHECK: the GPU n-gram ids against the host's hash (Mtp::report_ids)
+      std::vector<Mtp::IdsRows> rows;
       for (size_t j = 0; j < who.size(); j++) {
-        Seq& s = running[who[j]];
-        const int r0 = m.seq_start.ptr<int>()[j], p0 = work[j].pos0, n = counts[j];
-        std::vector<int> t{p0 >= 2 ? s.tokens[p0 - 2] : 0, p0 >= 1 ? s.tokens[p0 - 1] : 0};
-        for (int k = 0; k < n; k++) t.push_back(m.tok.ptr<int>()[r0 + k]);  // the drafts, for verify rows
-        std::vector<int> ref((size_t)n * nh);
-        m.ngram.ids(t.data() + 2, p0, n, ref.data());
-        for (int k = 0; k < n * nh; k++) {
-          bad_fix += m.ple_ids_buf.ptr<int>()[(size_t)r0 * nh + k] != ref[k];
-          bad_all += mtp->ids_chk.ptr<int>()[(size_t)r0 * nh + k] != ref[k];
-        }
-        rows += n;
+        const Seq& s = running[who[j]];
+        const int p0 = work[j].pos0;
+        rows.push_back({step_host.seq_row0[j], p0, counts[j], p0 >= 2 ? s.tokens[p0 - 2] : 0, p0 >= 1 ? s.tokens[p0 - 1] : 0});
       }
-      fprintf(stderr, "mtp ids check: %ld rows, %ld wrong ids in the step, %ld wrong from the GPU hash\n", rows, bad_fix, bad_all);
+      mtp->report_ids(rows);
     }
     // Commit: speculative blocks keep their accepted prefix plus the bonus token; everything else keeps all rows
     // and samples one token after its last row.
     std::vector<std::pair<int, std::string>> done;
     std::vector<uint64_t> rollback;
-    const core::StepResult res = m.result(T, (int)work.size(), m.cfg.vocab);
+    step_res = m.result(T, (int)work.size());
+    const core::StepResult& res = step_res;
     for (size_t j = 0; j < who.size(); j++) {
       Seq& s = running[who[j]];
       std::string why;
       if (work[j].spec) {
-        int c = res.commit[j], r0 = m.seq_start.ptr<int>()[j];
-        const int* tp = m.tpath.buf ? m.tpath.ptr<int>() + j * kMaxBlock : nullptr;
+        int c = res.commit[j], r0 = step_host.seq_row0[j];
+        const int* tp = res.path ? res.path + j * kMaxBlock : nullptr;
         if (d) for (int k = 0; k < c; k++) s.pend.push_back({r0 + (work[j].tree ? tp[k] : k), s.computed + k, s.slot});
         if (work[j].tree) {
           tree_cycles++;
@@ -1998,7 +2003,7 @@ struct Scheduler {
           fprintf(stderr, "  id%llu commit %d:", (unsigned long long)s.req.id, c);
           for (int k = 0; k < c; k++) fprintf(stderr, " %d", res.emit[j * res.emit_stride + k]);
           fprintf(stderr, " | drafts:");
-          for (int k = 0; k < counts[j]; k++) fprintf(stderr, " %d", m.tok.ptr<int>()[r0 + k]);
+          for (int k = 0; k < counts[j]; k++) fprintf(stderr, " %d", res.tokens[r0 + k]);
           fprintf(stderr, "\n");
         }
         if (s.req.temperature > 0 && res.vhost[j] >= 0) {
@@ -2007,7 +2012,7 @@ struct Scheduler {
           const int row = res.vhost[j];
           res.emit[j * res.emit_stride + row] =
               sampling::sample(res.row_logits(res.out_base[j] + row),
-                               m.cfg.vocab, s.req.temperature, s.req.top_p, s.req.top_k, s.rng);
+                               mi.vocab, s.req.temperature, s.req.top_p, s.req.top_k, s.rng);
           s.mtp_fold = false;
           s.spec_host_rows++;
           stat_spec_host_rows++;

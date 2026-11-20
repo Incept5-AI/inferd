@@ -122,6 +122,8 @@ struct StepResult {
   const int* vhost = nullptr;
   const int* out_base = nullptr;
   const uint16_t* logits = nullptr;  // bf16 [n_out][vocab]
+  const int* tokens = nullptr;       // the step's row tokens [T], verify rows holding the drafts they verified
+  const int* path = nullptr;         // token trees: per sequence j the accepted nodes' rows [j * kMaxBlock ..]
   const uint16_t* row_logits(int out) const { return logits + (size_t)out * vocab; }
 };
 
