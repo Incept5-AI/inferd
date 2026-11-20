@@ -1072,3 +1072,33 @@ kernel void g5s_idx_top2(device const float* sc [[buffer(0)]], device uchar* sel
     for (int p = p0; p < p1 && before < need; p++)
       if (g5_key16(s[p]) == T) { o[p] = 1; before++; }
 }
+
+// Router logits for prefill-sized steps: one threadgroup per 16 rows, one thread per expert (E <= 512 threads), the
+// rows' activations staged 256 at a time in threadgroup memory (fp32), each expert's fp32 weights read once per tile
+// as float4: logits[r][e] = sum_i x[r][i] * W[e][i] in fp32 (g5_router read every weight row once per token row:
+// 15% of a 16k prefill step). Selection: g5_rsel. grid (ceil(R / 16)), threads = E rounded up to 32.
+kernel void g5_rlog_t(device const bfloat* x [[buffer(0)]], device const float* W [[buffer(1)]],
+                      device float* logits [[buffer(2)]], constant G5Args& a [[buffer(3)]],
+                      uint tg [[threadgroup_position_in_grid]], uint e [[thread_index_in_threadgroup]],
+                      uint nt [[threads_per_threadgroup]]) {
+  constexpr int RT = 16, KC = 256;
+  threadgroup float xs[RT][KC];
+  const int r0 = tg * RT, nr = min(RT, a.T - r0);
+  float acc[RT];
+  for (int r = 0; r < RT; r++) acc[r] = 0.f;
+  device const float4* w = (device const float4*)(W + (size_t)min((int)e, a.n - 1) * a.D);
+  for (int k0 = 0; k0 < a.D; k0 += KC) {
+    for (int i = e; i < RT * KC; i += nt) {
+      const int r = i / KC, k = i % KC;
+      xs[r][k] = r < nr ? float(x[(size_t)(r0 + r) * a.D + k0 + k]) : 0.f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int k = 0; k < KC; k += 4) {
+      const float4 wv = w[(k0 + k) / 4];
+      for (int r = 0; r < RT; r++) acc[r] += xs[r][k] * wv.x + xs[r][k + 1] * wv.y + xs[r][k + 2] * wv.z + xs[r][k + 3] * wv.w;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  if ((int)e < a.n)
+    for (int r = 0; r < nr; r++) logits[(size_t)(r0 + r) * a.n + e] = acc[r];
+}

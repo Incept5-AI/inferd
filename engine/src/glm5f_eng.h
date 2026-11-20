@@ -153,7 +153,8 @@ struct G5Engine {
     BufRef hpart = sb((size_t)R * 16 * 25 * 4), rlog = sb((size_t)R * m.E * 4);
     auto hc_pre = [&](Enc& e, const BufRef& fn, const BufRef& base, const BufRef& sc) {
       G5Args a{R, D, 0, m.sinkhorn, 0, m.eps};
-      if (small) {
+      static const bool hcp_all = !getenv("G5_HC_OLD");
+      if (small || hcp_all) {  // parallel mHC: 16 partial-sum groups per row (the per-row kernel was 4% of prefill)
         e.k("g5_hcp_part").buf(0, X).buf(1, fn).buf(2, hpart).args(3, a);
         e.groups(S3(16, R), S3(256));
         e.k("g5_hcp_fin").buf(0, X).buf(1, hpart).buf(2, base).buf(3, sc).buf(4, xc).buf(5, post).buf(6, comb).args(7, a);
@@ -315,6 +316,11 @@ struct G5Engine {
           if (small && E <= 512 && K <= 32) {
             e.k("g5_rlog").buf(0, xn).buf(1, y.router).buf(2, rlog).args(3, ra);
             e.groups(S3((E + 7) / 8, R), S3(256));
+            e.k("g5_rsel").buf(0, rlog).buf(1, y.ebias).buf(2, ridx).buf(3, rw).args(4, ra);
+            e.groups(S3(R), S3(32));
+          } else if (E <= 512 && K <= 32 && !getenv("G5_ROUTER_OLD")) {  // prefill: tiled logits GEMM + g5_rsel
+            e.k("g5_rlog_t").buf(0, xn).buf(1, y.router).buf(2, rlog).args(3, ra);
+            e.groups(S3((R + 15) / 16), S3((E + 31) / 32 * 32));
             e.k("g5_rsel").buf(0, rlog).buf(1, y.ebias).buf(2, ridx).buf(3, rw).args(4, ra);
             e.groups(S3(R), S3(32));
           } else {
