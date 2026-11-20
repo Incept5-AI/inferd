@@ -421,9 +421,12 @@ struct Dsv41 {
     [cb waitUntilCompleted];
     if (cb.error) { fprintf(stderr, "deepseek_v41: GPU error: %s\n", cb.error.localizedDescription.UTF8String); exit(1); }
   }
-  // A hyper-connection's mixes for R rows (ds_hc_part + ds_hc_fin; DS_HC1=1: the one-threadgroup-per-row ds_hc_mix).
+  // A hyper-connection's mixes for R rows.
   void hc_mix(Enc& e, const BufRef* hc, const BufRef& out, int R) {
-    static const bool one = getenv("DS_HC1") != nullptr;
+    // Default: the one-threadgroup-per-row ds_hc_mix (verified; every gate and benchmark ran it, as DS_HC1=1).
+    // DS_HC_SPLIT=1: ds_hc_part + ds_hc_fin, faster but its logits moved (cos 0.993 vs check4 at T=2048, 20 Nov 08:00):
+    // unverified, so opt-in.
+    static const bool one = !(getenv("DS_HC_SPLIT") && atoi(getenv("DS_HC_SPLIT")));
     const int K = 4 * H;
     if (one || K % 512) {
       struct { int H, iters; float eps, hc_eps; } ma{H, c.hc_iters, c.eps, c.hc_eps};
