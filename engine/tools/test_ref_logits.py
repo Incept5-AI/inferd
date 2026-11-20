@@ -50,7 +50,19 @@ class Gate(unittest.TestCase):
         self.assertTrue((eng.argmax(1) == ref.argmax(1)).all())
         code, out = self.run_bin(ref, eng)
         self.assertEqual(code, 1, out)
+        self.assertIn("KL >", out)  # caught by KL now that cosine is reported only (20 Nov)
+        code, out = self.run_bin(ref, eng, "--cos-gate")
         self.assertIn("cos <", out)
+
+    def test_cos_alone_does_not_fail(self):  # 20 Nov decision: KL + top-1 gate; cosine is information
+        ref = good_ref()
+        eng = ref.copy()
+        eng[1] += 5.0  # a constant shift: softmax (KL, top-1) unchanged, cosine drops to ~0.5
+        code, out = self.run_bin(ref, eng)
+        self.assertIn("not gated", out)
+        self.assertEqual(code, 0, out)
+        code, _ = self.run_bin(ref, eng, "--cos-gate")
+        self.assertEqual(code, 1)
 
     def test_non_finite_fails(self):
         ref = good_ref()
@@ -88,20 +100,20 @@ class Gate(unittest.TestCase):
         noise = np.random.default_rng(2).normal(0, 0.3, V).astype(np.float32)
         noise[7] = 1.0
         eng[0] += noise  # cos ~0.995: inside seq 0's allowance (0.99), outside the normal floor (0.999)
-        c0 = R.check_row(0, ref[0], eng[0], 0.999, 0.99, 0.01, 0.05)
-        c1 = R.check_row(1, ref[0], eng[0], 0.999, 0.99, 0.01, 0.05)
+        c0 = R.check_row(0, ref[0], eng[0], 0.999, 0.99, 0.01, 0.05, cos_gate=True)
+        c1 = R.check_row(1, ref[0], eng[0], 0.999, 0.99, 0.01, 0.05, cos_gate=True)
         self.assertTrue(c0[0], c0[1])
         self.assertFalse(c1[0], c1[1])
 
-    def test_long_prompt_floor(self):  # T > 48: cos >= 0.995 / KL <= 0.03 (the Studio's 2,048-token measurements)
+    def test_long_prompt_floor(self):  # --cos-gate, T > 48: cos >= 0.995 / KL <= 0.03 (Studio 2,048-token measurements)
         ref = good_ref()
         rng = np.random.default_rng(3)
         for scale, want in ((0.2, 0), (0.6, 1)):  # cos ~0.998 passes; ~0.98 fails
             eng = ref + rng.normal(0, scale, ref.shape).astype(np.float32)
             eng[:, 7] = ref[:, 7]
-            code, out = self.run_bin(ref, eng, T=2048)
+            code, out = self.run_bin(ref, eng, "--cos-gate", T=2048)
             self.assertEqual(code, want, out)
-            code_short, _ = self.run_bin(ref, eng, T=24)
+            code_short, _ = self.run_bin(ref, eng, "--cos-gate", T=24)
             self.assertEqual(code_short, 1, "the short-prompt floor (0.999) is stricter")
 
     def test_shape_mismatch_fails(self):

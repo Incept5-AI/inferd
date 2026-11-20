@@ -206,7 +206,10 @@ Every int8-activation path fails each of the four checks on its own. The median 
 - The old rule fails KV8 at v8 and c256. It passes exact here, because the 4B has no end-of-turn spikes: R1's KL max
   is 0.13, against 9.5 on the 27B.
 
-**Absolute floors.** The old floors stay as a bug tripwire: `ref_logits.py`'s cos/KL in `logits`.
+**Absolute floors.** The old floors stay as a bug tripwire, in `logits` and in the release gate. Since 20 Nov 2026
+those floors are KL + top-1 only, by the coordinator's decision. Cosine is printed beside them for information; the
+27B-calibrated cos floors failed Qwen3.5-4B at cos 0.95–0.99, with KL ≤ 0.0006 and the same top-1.
+`ref_logits.py --cos-gate` restores the cosine failure condition.
 
 ## Invariance: `invariance`
 
