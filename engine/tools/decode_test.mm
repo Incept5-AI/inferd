@@ -59,13 +59,17 @@ int main(int argc, char** argv) {
       int maxb = (T + KV_BLOCK - 1) / KV_BLOCK;
       Qwen35 m(g, ck, B * std::max(first, chunk), B, B, B * maxb, maxb);
       printf("loaded in %.1f s\n", now() - t0);
+      std::vector<int> dump_layers;  // DUMP_LAYERS=0,1,2 DUMP_FILE=x.bin: residuals after those layers, last step's rows
+      if (getenv("DUMP_LAYERS")) { dump_layers = int_list(getenv("DUMP_LAYERS")); m.debug_capture(dump_layers); }
       std::vector<std::vector<int>> blocks(B);
       for (int b = 0; b < B; b++) {
         m.reset_slot(b);
         for (int j = 0; j < maxb; j++) blocks[b].push_back(b * maxb + j);
       }
+      int last_n = 0;
       for (int t = 0; t < T; t += (t == 0 ? first : chunk)) {
         int n = std::min(t == 0 ? first : chunk, T - t);
+        last_n = n;
         std::vector<Qwen35::SeqWork> w;
         for (int b = 0; b < B; b++) w.push_back({b, &blocks[b], t, toks[b].data() + t, n});
         run(g, m, m.set_batch(w), B);
@@ -77,6 +81,12 @@ int main(int argc, char** argv) {
       }
       std::ofstream o(argv[4], std::ios::binary);
       o.write((const char*)lf.data(), lf.size() * 4);
+      if (!dump_layers.empty() && getenv("DUMP_FILE")) {  // bf16 [last step's rows, n_layers * hidden]
+        const int rows = B * last_n;
+        std::ofstream d(getenv("DUMP_FILE"), std::ios::binary);
+        d.write(m.hcap.ptr<char>(), (size_t)rows * dump_layers.size() * m.cfg.hidden * 2);
+        printf("dumped %d rows x %zu layers\n", rows, dump_layers.size());
+      }
       printf("wrote %d x %d logits (chunk %d)\n", B, m.cfg.vocab, chunk);
     } else if (mode == "bench") {
       std::vector<int> Bs = int_list(argv[3]);

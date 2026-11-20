@@ -1121,6 +1121,11 @@ struct Qwen35 {
   int spec_rows = 0, tape_rows = 0, spec_end = 0;  // spec_end: end of the step's last speculative row (set_batch)
   bool tape_force = getenv("TAPE_COPY") && atoi(getenv("TAPE_COPY"));  // test: every verify step on the copy path
   BufRef tape_xs;  // copy mode: the conv inputs of every row (tape_x's stand-in)
+  // Debug (DUMP_LAYERS in decode_test check): the residual after each listed layer, for every row of the last step.
+  void debug_capture(const std::vector<int>& layers) {
+    cap_layers = layers;
+    hcap = g.alloc((size_t)max_tokens * layers.size() * cfg.hidden * 2);
+  }
   void enable_spec(const std::vector<int>& layers, int block, int rows = 0) {
     if (!tape_x.empty() || hcap.buf) return;  // already allocated (the server does it before sizing the KV pool)
     cap_layers = layers;
@@ -2069,7 +2074,8 @@ struct Qwen35 {
       e.groups(S3(T), S3(32));
     } else if (cfg.glm) {  // GLM: sigmoid + correction bias for the pick, normalised sigmoid weights x scale, sgate 1
       moe_mv(e, xn, ly.router, rlog, T, 1, false, true);
-      struct { int E, k, stride; float scale; } gr{cfg.experts, k, ly.router.N, cfg.glm_route_scale};
+      static const int rbf = getenv("GLM_ROUTER_BF16") ? atoi(getenv("GLM_ROUTER_BF16")) : 0;
+      struct { int E, k, stride; float scale; int bf16_logits; } gr{cfg.experts, k, ly.router.N, cfg.glm_route_scale, rbf};
       e.k("moe_route_glm").buf(0, rlog).buf(1, ridx).buf(2, rw).buf(3, rsg).buf(4, ly.ebias).args(5, gr);
       e.groups(S3(T), S3(32));
     } else {
@@ -2761,6 +2767,7 @@ struct Qwen35 {
     gemm(e, act, ly.out_proj, x, T, 1, true);
     if (!ly.glm_dense) {
       encode_moe(e, ly, T);
+      capture(e, li, T);
       return;
     }
     rmsnorm_for(e, x, ly.post_norm, xn, T, H, ly.gate_up);
@@ -2770,7 +2777,9 @@ struct Qwen35 {
     e.k("silu_mul").buf(0, proj).buf(1, act).args(2, aca);
     e.threads(S3(aca.I, T), S3(256));
     a8_ready = false;
-    gemm(e, act, ly.down, x, T, 1, li + 1 < (int)L.size());
+    const bool cap = std::find(cap_layers.begin(), cap_layers.end(), li) != cap_layers.end();
+    gemm(e, act, ly.down, x, T, 1, !cap && li + 1 < (int)L.size());
+    if (cap) { flush_split(e); capture(e, li, T); }
   }
   void encode_layer(Enc& e, id<MTLCommandBuffer> __strong& cb, Layer& ly, int li, int T, int S, AttnArgs& aa,
                     const GdnArgs& ga) {

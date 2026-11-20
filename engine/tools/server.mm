@@ -270,7 +270,7 @@ int main(int argc, char** argv) {
     Gpu g(std::string(getenv("INFERD_HOME") ? getenv("INFERD_HOME") : ".") + "/build/core.metallib");
     Checkpoint ck(argv[1]);
     Qwen35Config cfg(ck.config);
-    bool kv8 = getenv("KV8") ? atoi(getenv("KV8")) != 0 : !cfg.gemma;  // must match Qwen35::kv8: int8 values + a float scale
+    bool kv8 = !cfg.glm && (getenv("KV8") ? atoi(getenv("KV8")) != 0 : !cfg.gemma);  // must match Qwen35::kv8: int8 values + a float scale
     const bool kv4 = cfg.kv4_wanted(kv8);  // must match Qwen35::kv4 (KV4=1): signed nibbles + KV8's scales
     size_t block_bytes = cfg.kv_block_bytes(kv8, kv4);
     // kv_gib <= 0: size the pool from what the model, drafter, state slots and scratch leave of Metal's working-set

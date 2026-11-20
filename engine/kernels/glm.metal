@@ -306,9 +306,10 @@ kernel void glm_topk(device const float* sc [[buffer(0)]],
   if (tid == 0) cnt[t] = atomic_load_explicit(&nout, memory_order_relaxed);
 }
 
-// GLM routing (noaux_tc, n_group 1): logits rounded to bf16 (the reference's bf16 matmul), s = sigmoid; pick the
+// GLM routing (noaux_tc, n_group 1): fp32 logits (config moe_router_dtype float32, as HF; GLM_ROUTER_BF16=1 rounds
+// them to bf16 as mlx-lm's bf16 matmul does), s = sigmoid; pick the
 // top k of s + bias; weights = s / sum(picked s) * scale; the shared expert ungated (sgate = 1). One simdgroup per row.
-struct GlmRouteArgs { int E, k, stride; float scale; };
+struct GlmRouteArgs { int E, k, stride; float scale; int bf16_logits; };
 kernel void moe_route_glm(device const float* logits [[buffer(0)]],
                           device int* idx [[buffer(1)]],
                           device float* wt [[buffer(2)]],
@@ -323,7 +324,8 @@ kernel void moe_route_glm(device const float* logits [[buffer(0)]],
   const int per = (p.E + 31) / 32;
   for (int i = 0; i < per; i++) {
     const int c = i * 32 + lane;
-    sv[i] = c < p.E ? 1.f / (1.f + exp(-bf(lg[c]))) : 0.f;
+    const float lv = c < p.E ? (p.bf16_logits ? bf(lg[c]) : lg[c]) : 0.f;
+    sv[i] = c < p.E ? 1.f / (1.f + exp(-lv)) : 0.f;
     v[i] = c < p.E ? sv[i] + bias[c] : -INFINITY;
   }
   float tot = 0;
