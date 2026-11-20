@@ -30,6 +30,7 @@ kernel void g5s_mla_mma(device const bfloat* qlat [[buffer(0)]], device const bf
   threadgroup float Ssh[H][SP];
   threadgroup bfloat Psh[H][PP], Plo[H][PP];  // P = Psh + Plo (bf16 hi/lo split: P V at ~fp32 precision)
   threadgroup float fac[H], lsum[H];
+  threadgroup int need;  // some row's reference max moved this block: rescale O
   threadgroup int wins[576];
   threadgroup atomic_int nw_;
   if (tid == 0) atomic_store_explicit(&nw_, 0, memory_order_relaxed);
@@ -67,6 +68,7 @@ kernel void g5s_mla_mma(device const bfloat* qlat [[buffer(0)]], device const bf
   const float sc2 = a.eps * 1.44269504089f;
 
   for (int b0 = 0; b0 < nw; b0 += KB / 4) {
+    if (tid == 0) need = 0;
     // gather the block's (up to) four windows: 16 keys x 512 dims, 8 bf16 per thread-load
     for (int i = tid; i < KB * L / 8; i += NT) {
       const int k = i / (L / 8), d8 = (i % (L / 8)) * 8, wi = b0 + k / 4;
@@ -95,8 +97,11 @@ kernel void g5s_mla_mma(device const bfloat* qlat [[buffer(0)]], device const bf
         bm = max(bm, v[j]);
       }
       for (int o = 1; o < LPR; o <<= 1) bm = max(bm, simd_shuffle_xor(bm, o));
-      const float mn = max(m, bm);
-      const float c = mn == -INFINITY ? 1.f : exp2(m - mn);
+      // lazy rescale: the reference max m moves only when the block's max exceeds it by > 8 (log2 units), so most
+      // blocks skip the O rescale; p = exp2(v - m) <= 2^8, exact in fp32 and in the bf16 hi/lo split.
+      const float mn = (m == -INFINITY || bm > m + 8.f) ? bm : m;
+      const float c = (mn == -INFINITY || mn == m) ? 1.f : exp2(m - mn);
+      if (c != 1.f) need = 1;
       float ps = 0.f;
       for (int j = 0; j < KPL; j++) {
         const float p = v[j] == -INFINITY ? 0.f : exp2(v[j] - mn);
@@ -111,8 +116,9 @@ kernel void g5s_mla_mma(device const bfloat* qlat [[buffer(0)]], device const bf
       if (scol == 0) fac[srow] = c;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint16_t i = 0; i < O.get_capacity(); ++i)
-      if (O.is_valid_element(i)) O[i] *= fac[O.get_multidimensional_index(i)[1]];
+    if (need)
+      for (uint16_t i = 0; i < O.get_capacity(); ++i)
+        if (O.is_valid_element(i)) O[i] *= fac[O.get_multidimensional_index(i)[1]];
     pv.run(tP, tK, O);
     if (PLO) pv.run(tPl, tK, O);
     threadgroup_barrier(mem_flags::mem_threadgroup);
