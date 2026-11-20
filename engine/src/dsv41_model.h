@@ -175,6 +175,7 @@ struct Dsv41 {
     const TensorInfo *egw = nullptr, *egs = nullptr, *egb = nullptr;
     int egfd[3] = {-1, -1, -1};
     const char* egmap[3] = {nullptr, nullptr, nullptr};  // the three table tensors, mapped read-only (DS_ENGRAM_PREAD=1: pread)
+    BufRef egrB[3];  // prefetched rows of the next step's prompt chunks (engram_prefetch)
     BufRef egr[3];  // this step's rows: packed 4-bit, scales, biases  // cached descriptors of the table files (the checkpoint's are F_NOCACHE)
     std::vector<int64_t> eg_mult, eg_primes, eg_offs;
   };
@@ -188,7 +189,8 @@ struct Dsv41 {
   // step scratch, sized for max_rows rows
   BufRef tok, posb, st, mixA, mixF, x, xn, f, qa, qn, q, kv, att, oa, ckv, cgt, iq, wpb, wpf;
   BufRef st2, mixA2, xn2, posb2, rowsel;  // CED: compaction targets (swapped with st / mixA / xn / posb) and kept rows
-  int ced_min = 0, ced_mid = -1;          // CED: rows per item from which it applies (DS_CED, 0 = off); midpoint layer
+  int ced_min = 0, ced_mid = -1;
+  size_t pf_hits = 0;                    // Engram rows served from a prefetch (all layers)          // CED: rows per item from which it applies (DS_CED, 0 = off); midpoint layer
   BufRef ridx, rw, offs, perm, inv, xs, g1, u3, act, dn, sg, su, sa, so, emb, egkv, egw_rows, egs_rows, egb_rows, lg, lgb, selpool, rlog, iota, rowof;
   BufRef dummy;
   // Per-layer scratch arena (window copies, pending-row copies, index scores and tiles, selections): reset at every
@@ -278,10 +280,11 @@ struct Dsv41 {
         for (int k = 0; k < 3; k++) {  // own descriptors with the file cache on: random 128-byte rows, hot n-grams repeat
           char path[PATH_MAX];
           if (fcntl(tis[k]->fd, F_GETPATH, path) == -1 || (y.egfd[k] = open(path, O_RDONLY)) < 0) { perror("engram table"); exit(1); }
-          // mmap: a row copy is a memcpy from the file cache instead of a pread syscall (3 x 24 per token per layer:
-          // ~300k syscalls per 2048-row step cost ~0.4 s, a third of served prefill, 20 Nov)
+          // DS_ENGRAM_MMAP=1: rows by memcpy from a read-only mapping instead of pread. Measured 20 Nov: faster once the
+          // rows are cached, but cold pages (a fresh prompt) were ~5x slower (6k-token prompt 18-22 s vs 4.3 s), so
+          // pread stays the default and the next chunk's rows are prefetched while a step runs (engram_prefetch).
           struct stat st_;
-          if (!getenv("DS_ENGRAM_PREAD") && fstat(y.egfd[k], &st_) == 0) {
+          if (getenv("DS_ENGRAM_MMAP") && atoi(getenv("DS_ENGRAM_MMAP")) && fstat(y.egfd[k], &st_) == 0) {
             void* m_ = mmap(nullptr, (size_t)st_.st_size, PROT_READ, MAP_SHARED, y.egfd[k], 0);
             if (m_ != MAP_FAILED) { madvise(m_, (size_t)st_.st_size, MADV_RANDOM); y.egmap[k] = (const char*)m_; }
           }
@@ -303,7 +306,9 @@ struct Dsv41 {
     xs = B(RK * H * 2); g1 = B(RK * I * 2); u3 = B(RK * I * 2); act = B(RK * I * 2); dn = B(RK * H * 2);
     sg = B(R * I * 2); su = B(R * I * 2); sa = B(R * I * 2); so = B(R * H * 2);
     emb = B(R * 24 * c.engram_dim * 2); egkv = B(R * 5 * H * 2);
-    for (Layer& y : L) if (y.engram) { y.egr[0] = B(R * 24 * c.engram_dim / 2); y.egr[1] = B(R * 24 * c.engram_dim / 32 * 2); y.egr[2] = B(R * 24 * c.engram_dim / 32 * 2); }
+    for (Layer& y : L)
+      if (y.engram)
+        for (BufRef* b : {y.egr, y.egrB}) { b[0] = B(R * 24 * c.engram_dim / 2); b[1] = B(R * 24 * c.engram_dim / 32 * 2); b[2] = B(R * 24 * c.engram_dim / 32 * 2); }
     lg = B((size_t)V * 4 * 64);
     lgb = B((size_t)V * 2 * 64);
     selpool = B(R * KSEL * 4);
@@ -521,7 +526,11 @@ struct Dsv41 {
       s.hist.insert(s.hist.end(), items[i].toks.begin(), items[i].toks.end());
     }
     const double te0 = CFAbsoluteTimeGetCurrent();
+    if (pf_group) dispatch_group_wait(pf_group, DISPATCH_TIME_FOREVER);  // a prefetch for this step has finished
     for (Layer& y : L) if (y.engram) engram_rows(y, items, ro, R);  // host reads first: rows depend only on tokens
+    pf.clear();
+    if (!pf_next.empty()) engram_prefetch(std::move(pf_next));  // the next step's prompt chunks, while this one runs
+    pf_next.clear();
     const double t_engram = CFAbsoluteTimeGetCurrent() - te0;
     // One command buffer for the whole step; it is flushed (committed, waited, restarted) only where the host needs
     // GPU results (index-source layers: the top-k) or before the scratch arena grows, and at the end.
@@ -891,54 +900,107 @@ struct Dsv41 {
 
   // Engram rows of every row of the step: hash ids on the host, rows pread from the table into the layer's own row
   // buffers (before the step is encoded: the rows depend only on the tokens).
-  void engram_rows(Layer& y, std::vector<Item>& items, const std::vector<int>& ro, int R) {
-    const int W = c.engram_dim, n = (int)items.size();
-    std::vector<int64_t> ids((size_t)R * 24);
-    for (int i = 0; i < n; i++) {
-      DsSeq& s = *items[i].s;
-      const int T = ro[i + 1] - ro[i];
-      for (int r = 0; r < T; r++) {
-        const int p = s.pos + r;
-        int64_t tk[4];
-        bool blocked = false;
-        for (int k = 0; k < 4; k++) {
-          blocked = blocked || p < k;
-          tk[k] = blocked ? pad : tmap[s.hist[p - k]];
-        }
-        uint64_t roll = (uint64_t)(tk[0] * y.eg_mult[0]);
-        for (int o = 1; o < 4; o++) {
-          roll ^= (uint64_t)(tk[o] * y.eg_mult[o]);
-          for (int h = 0; h < 8; h++) {
-            const int c_ = (o - 1) * 8 + h;
-            ids[(size_t)(ro[i] + r) * 24 + c_] = (int64_t)roll % y.eg_primes[c_] + y.eg_offs[c_];
-          }
+  // Engram table-row ids of T rows at positions p0.. (24 per row: 3 n-gram orders x 8 heads); tok(p) = token at p >= 0.
+  template <class F> void engram_ids(Layer& y, int p0, int T, F tok, int64_t* ids) {
+    for (int r = 0; r < T; r++) {
+      const int p = p0 + r;
+      int64_t tk[4];
+      bool blocked = false;
+      for (int k = 0; k < 4; k++) {
+        blocked = blocked || p < k;
+        tk[k] = blocked ? pad : tmap[tok(p - k)];
+      }
+      uint64_t roll = (uint64_t)(tk[0] * y.eg_mult[0]);
+      for (int o = 1; o < 4; o++) {
+        roll ^= (uint64_t)(tk[o] * y.eg_mult[o]);
+        for (int h = 0; h < 8; h++) {
+          const int c_ = (o - 1) * 8 + h;
+          ids[(size_t)r * 24 + c_] = (int64_t)roll % y.eg_primes[c_] + y.eg_offs[c_];
         }
       }
     }
-    const size_t wb = W / 2, sb = W / 32 * 2, nid = ids.size();
-    const int64_t* idp = ids.data();
-    char *pw = y.egr[0].ptr<char>(), *ps = y.egr[1].ptr<char>(), *pb = y.egr[2].ptr<char>();
-    const int fw = y.egfd[0], fs = y.egfd[1], fb = y.egfd[2];
+  }
+  // Copy the rows of ids (id < 0: skipped) into dst (packed 4-bit, scales, biases), in parallel.
+  void engram_read(Layer& y, const int64_t* idp, size_t nid, const BufRef* dst) {
+    const int W = c.engram_dim;
+    const size_t wb = W / 2, sb = W / 32 * 2;
+    char *pw = dst[0].ptr<char>(), *ps = dst[1].ptr<char>(), *pb = dst[2].ptr<char>();
     const size_t ow = y.egw->off, os_ = y.egs->off, ob = y.egb->off;
     if (y.egmap[0] && y.egmap[1] && y.egmap[2]) {
       const char *mw = y.egmap[0] + ow, *ms = y.egmap[1] + os_, *mb = y.egmap[2] + ob;
       dispatch_apply((nid + 255) / 256, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t blk) {
         for (size_t k = blk * 256; k < std::min(nid, blk * 256 + 256); k++) {
+          if (idp[k] < 0) continue;
           const size_t r = (size_t)idp[k];
           memcpy(pw + k * wb, mw + r * wb, wb); memcpy(ps + k * sb, ms + r * sb, sb); memcpy(pb + k * sb, mb + r * sb, sb);
         }
       });
       return;
     }
+    const int fw = y.egfd[0], fs = y.egfd[1], fb = y.egfd[2];
     __block bool bad = false;
     dispatch_apply((nid + 255) / 256, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t blk) {  // rows in parallel
       for (size_t k = blk * 256; k < std::min(nid, blk * 256 + 256); k++) {
+        if (idp[k] < 0) continue;
         const size_t r = (size_t)idp[k];
         if (pread(fw, pw + k * wb, wb, ow + r * wb) != (ssize_t)wb || pread(fs, ps + k * sb, sb, os_ + r * sb) != (ssize_t)sb ||
             pread(fb, pb + k * sb, sb, ob + r * sb) != (ssize_t)sb) bad = true;
       }
     });
     if (bad) { perror("engram pread"); exit(1); }
+  }
+
+  // Engram prefetch (ds_server, prefill): the next step's prompt chunks are known, so their table rows are read into
+  // egrB on a background queue while the current step runs. step() copies a prefetched chunk whose (sequence,
+  // position, tokens) match one of its items instead of reading it.
+  struct EgPrefetch { DsSeq* s; int p0; std::vector<int> toks, ctx; int row0; };
+  std::vector<EgPrefetch> pf;
+  dispatch_group_t pf_group = nullptr;
+  dispatch_queue_t pf_queue = nullptr;
+  // The caller (ds_server) sets pf_next before step(); step() consumes the previous prefetch, then starts this one.
+  // ctx: the tokens at positions p0 - 3 .. p0 + T - 1 (entries before position 0 unused).
+  std::vector<EgPrefetch> pf_next;
+  void engram_prefetch(std::vector<EgPrefetch> next) {
+    if (!pf_group) { pf_group = dispatch_group_create(); pf_queue = dispatch_queue_create("engram-prefetch", DISPATCH_QUEUE_SERIAL); }
+    dispatch_group_wait(pf_group, DISPATCH_TIME_FOREVER);  // egrB is ours again
+    int rows = 0;
+    for (auto& q : next) { q.row0 = rows; rows += (int)q.toks.size(); }
+    if (rows == 0 || rows > max_rows) { pf.clear(); return; }
+    pf = std::move(next);
+    dispatch_group_async(pf_group, pf_queue, ^{
+      for (Layer& y : L) {
+        if (!y.engram) continue;
+        std::vector<int64_t> ids((size_t)rows * 24);
+        for (auto& q : pf) {
+          const int p0 = q.p0;
+          const int* cx = q.ctx.data();
+          engram_ids(y, p0, (int)q.toks.size(), [&](int p) { return cx[p - (p0 - 3)]; }, ids.data() + (size_t)q.row0 * 24);
+        }
+        engram_read(y, ids.data(), ids.size(), y.egrB);
+      }
+    });
+  }
+
+  void engram_rows(Layer& y, std::vector<Item>& items, const std::vector<int>& ro, int R) {
+    const int W = c.engram_dim, n = (int)items.size();
+    const size_t wb = W / 2, sb = W / 32 * 2;
+    std::vector<int64_t> ids((size_t)R * 24, -1);
+    for (int i = 0; i < n; i++) {
+      DsSeq& s = *items[i].s;
+      const int T = ro[i + 1] - ro[i];
+      const EgPrefetch* hit = nullptr;
+      for (auto& q : pf) if (q.s == &s && q.p0 == s.pos && q.toks == items[i].toks) { hit = &q; break; }
+      if (hit) {  // prefetched: copy the rows
+        for (int k = 0; k < 3; k++) {
+          const size_t rb = k == 0 ? wb : sb;
+          memcpy(y.egr[k].ptr<char>() + (size_t)ro[i] * 24 * rb, y.egrB[k].ptr<char>() + (size_t)hit->row0 * 24 * rb, (size_t)T * 24 * rb);
+        }
+        pf_hits += T;
+        continue;
+      }
+      engram_ids(y, s.pos, T, [&](int p) { return s.hist[p]; }, ids.data() + (size_t)ro[i] * 24);
+    }
+    engram_read(y, ids.data(), ids.size(), y.egr);
   }
   // Dequantize the rows, project them, gate and add to the streams (encoded into the step's command buffer).
   void engram_apply(Enc& e, Layer& y, int R) {

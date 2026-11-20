@@ -56,6 +56,7 @@ int main(int argc, char** argv) {
   signal(SIGPIPE, SIG_IGN);
   const int max_running = argc > 4 ? atoi(argv[4]) : 32, step_tokens = argc > 5 ? atoi(argv[5]) : 2048;
   const int max_ctx = argc > 6 ? atoi(argv[6]) : 131072;
+  const bool no_prefetch = getenv("DS_NO_PREFETCH") != nullptr;  // Engram prefetch of the next prompt chunk (default on)
   const int seq_cap = getenv("DS_SEQ_CAP") ? atoi(getenv("DS_SEQ_CAP")) : max_ctx;  // room for later turns
   const int cache_n = getenv("DS_CACHE_SEQS") ? atoi(getenv("DS_CACHE_SEQS")) : 2 * max_running;  // finished sequences kept
   setenv("RESIDENCY", "1", 0);  // 279 GiB of weights: without a residency set every command buffer re-wires its layer
@@ -207,6 +208,25 @@ int main(int argc, char** argv) {
         }
         if (items.empty()) continue;
         logits.resize(items.size() * (size_t)m.V);
+        if (!no_prefetch) {  // Engram rows of the chunk each prefilling request takes next (the step after this one)
+          std::vector<Dsv41::EgPrefetch> next;
+          int nb = step_tokens;
+          for (auto& r : running) if (r->done_pref == (int)r->prompt.size()) nb--;  // decoding requests' rows
+          for (size_t i = 0; i < items.size() && nb > 0; i++) {
+            Req& r = *who[i];
+            if (r.done_pref >= (int)r.prompt.size()) continue;
+            const int p0 = r.done_pref + (int)items[i].toks.size(), left = (int)r.prompt.size() - p0;
+            if (left <= 0) { nb--; continue; }  // it decodes next
+            const int k = std::min(nb, left);
+            Dsv41::EgPrefetch q;
+            q.s = r.seq.get(); q.p0 = p0;
+            q.toks.assign(r.prompt.begin() + p0, r.prompt.begin() + p0 + k);
+            for (int p = p0 - 3; p < p0 + k; p++) q.ctx.push_back(p >= 0 ? r.prompt[p] : 0);
+            next.push_back(std::move(q));
+            nb -= k;
+          }
+          m.pf_next = std::move(next);
+        }
         m.step(items, logits.data());
         for (size_t i = 0; i < items.size(); i++) {
           Req& r = *who[i];
