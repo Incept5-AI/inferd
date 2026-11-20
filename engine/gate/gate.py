@@ -89,7 +89,16 @@ def engine_knobs(engine):
         for f in glob.glob(os.path.join(engine, "src", "**", "*.h"), recursive=True) + \
                 glob.glob(os.path.join(engine, "tools", "*.mm")) + glob.glob(os.path.join(HERE, "tools", "*.mm")):
             names.update(pat.findall(open(f, errors="replace").read()))
-        names.update({"CB_SPLIT", "DRAFT", "MODEL", "INFERD_DEBUG"})
+        # Since P2 the engine reads knobs through src/core/config.h (knob::...(KN::NAME)): take every registered name
+        # (X(NAME, ...)) and every KN::NAME as well, so the strip list stays complete.
+        cfg = os.path.join(engine, "src", "core", "config.h")
+        if os.path.exists(cfg):
+            names.update(re.findall(r'^\s*X\(([A-Z][A-Z0-9_]*),', open(cfg, errors="replace").read(), re.M))
+            names.update(re.findall(r' X\(([A-Z][A-Z0-9_]*), Frontend', open(cfg, errors="replace").read()))
+        for f in glob.glob(os.path.join(engine, "src", "**", "*.h"), recursive=True) + \
+                glob.glob(os.path.join(engine, "tools", "*.mm")):
+            names.update(re.findall(r'\bKN::([A-Z][A-Z0-9_]*)', open(f, errors="replace").read()))
+        names.update({"CB_SPLIT", "DRAFT", "MODEL", "INFERD_DEBUG", "INFERD_PRESET"})
         _KNOBS = sorted(names)
     return _KNOBS
 
