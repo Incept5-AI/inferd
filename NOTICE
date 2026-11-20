@@ -12,6 +12,10 @@ It includes code adapted from oMLX (https://github.com/jundot/omlx), Copyright 2
 the Apache License, Version 2.0: engine/kernels/qa8.metal (the QA8 int8-activation prefill GEMM) is a modified
 adaptation of oMLX's oq_a8_qmm_t_nax_v8 kernel and its Stage-A activation quantizer (oq_a8_nax.metal, oq_a8.metal,
 fast.py at v0.7.4.dev1, commit 4213c32). Licence, source files and the list of changes: engine/third_party/omlx/.
+The DeepSeek V4.1 branch (dsv41) also includes code copied from oMLX 0.8.0 under the same licence:
+engine/kernels/a8mx.metal (the INT8-activation sorted gather GEMM omlx_a8_gather_nax and the MXFP8-to-INT8 code
+conversion, from omlx/patches/m5_gather_qmm_a8.py) and engine/kernels/dsattn_nax.metal (the DeepSeek V4 tensor-unit
+sparse attention, from omlx/patches/deepseek_v4/sparse_attention_nax.py). Each file states its source and changes.
 
 Benchmark results in docs/, results/ and reports/ include third-party measurements and published figures; each is
 attributed where it appears. Model weights are not distributed with this repository and carry their own licences.

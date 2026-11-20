@@ -1,7 +1,8 @@
 // dsattn_nax.metal: DeepSeek V4 / V4.1 prefill sparse attention (window rows + indexer top-k pooled rows) on the
 // tensor units. The kernel body is oMLX 0.8.0's omlx/patches/deepseek_v4/sparse_attention_nax.py _SOURCE, copied
 // unchanged except: parameters come from a struct, and OT = 1 writes the output token-major [L, H, 512] (inferd's
-// layout) instead of heads-major. Copyright oMLX contributors, Apache License 2.0 (third_party/omlx/LICENSE).
+// layout) instead of heads-major. Copyright 2025 oMLX contributors (https://github.com/jundot/omlx), Apache License 2.0
+// (third_party/omlx/LICENSE; source and changes: third_party/omlx/README). Modified as described here.
 // Grid: threadgroups (L, H / 32), 256 threads.
 #include <metal_stdlib>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>

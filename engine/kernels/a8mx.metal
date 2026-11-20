@@ -1,7 +1,8 @@
 // a8mx.metal: INT8-activation (A8) sorted gather GEMM for MXFP4 routed experts (DeepSeek V4.1 prefill).
 //
 // omlx_a8_gather_nax below is copied from oMLX 0.8.0 (omlx/patches/m5_gather_qmm_a8.py, _A8_HEADER_TEMPLATE, with the
-// E2M1 pair table generated as there). Copyright oMLX contributors, Apache License 2.0 (third_party/omlx/LICENSE).
+// E2M1 pair table generated as there), and ds_mxfp8_to_int8 from _MXFP8_TO_INT8_SOURCE in the same file. Copyright 2025 oMLX contributors (https://github.com/jundot/omlx), Apache License 2.0
+// (third_party/omlx/LICENSE; source and changes: third_party/omlx/README). Modified as described here.
 // Changes: the EPI 1 epilogue uses plain float math instead of MLX's unary-op functors (never instantiated here);
 // inferd's own stage-A quantizers, tile builder (from moe_sort's offsets) and kernel entry points follow the template.
 #include <metal_stdlib>
