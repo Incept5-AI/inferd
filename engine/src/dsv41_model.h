@@ -174,7 +174,8 @@ struct Dsv41 {
     MxExperts w1, w2, w3;
     const TensorInfo *egw = nullptr, *egs = nullptr, *egb = nullptr;
     int egfd[3] = {-1, -1, -1};
-    const char* egmap[3] = {nullptr, nullptr, nullptr};  // the three table tensors, mapped read-only (DS_ENGRAM_PREAD=1: pread)
+    const char* egmap[3] = {nullptr, nullptr, nullptr};
+    char* egres[3] = {nullptr, nullptr, nullptr};  // DS_ENGRAM_RESIDENT=1: the three table tensors in host memory  // the three table tensors, mapped read-only (DS_ENGRAM_PREAD=1: pread)
     BufRef egrB[3];  // prefetched rows of the next step's prompt chunks (engram_prefetch)
     BufRef egr[3];  // this step's rows: packed 4-bit, scales, biases  // cached descriptors of the table files (the checkpoint's are F_NOCACHE)
     std::vector<int64_t> eg_mult, eg_primes, eg_offs;
@@ -288,6 +289,18 @@ struct Dsv41 {
             void* m_ = mmap(nullptr, (size_t)st_.st_size, PROT_READ, MAP_SHARED, y.egfd[k], 0);
             if (m_ != MAP_FAILED) { madvise(m_, (size_t)st_.st_size, MADV_RANDOM); y.egmap[k] = (const char*)m_; }
           }
+        }
+        if (getenv("DS_ENGRAM_RESIDENT") && atoi(getenv("DS_ENGRAM_RESIDENT"))) {  // read once, past the file cache
+          const double t0 = CFAbsoluteTimeGetCurrent();
+          size_t tot = 0;
+          for (int k = 0; k < 3; k++) {
+            void* m_ = nullptr;
+            if (posix_memalign(&m_, 16384, tis[k]->nbytes) != 0) { perror("engram resident"); exit(1); }
+            ck.read_into(*tis[k], (char*)m_, tis[k]->nbytes);
+            y.egres[k] = (char*)m_; tot += tis[k]->nbytes;
+          }
+          fprintf(stderr, "deepseek_v41: Engram tables of layer %d resident: %.1f GiB in %.1f s\n", l, tot / 1073741824.0,
+                  CFAbsoluteTimeGetCurrent() - t0);
         }
         auto& J = tj["layers"].a[ei++];
         for (auto& v : J["multipliers"].a) y.eg_mult.push_back(v.i64());
@@ -884,6 +897,16 @@ struct Dsv41 {
   // ReLU-weighted accumulate into the f32 scores (the last head applies the visibility mask).
   void index_scores_gemm(Enc& e, const BufRef& iqr, const BufRef& keys, const BufRef& wr, const BufRef& out, int T, int Gs,
                          int ratio, int pos0) {
+    // DS_INDEX_NAX (rows, 64; 0 off): oMLX's fused tensor-unit scorer, all heads per 32x32 block (exact up to fp32
+    // summation order: the head dot products are not rounded to bf16 as the GEMM path's tile is). The GEMM path
+    // re-reads and re-writes the f32 [T, Gs] scores once per index head (32x), which grows with the context.
+    static const int nax_rows = getenv("DS_INDEX_NAX") ? atoi(getenv("DS_INDEX_NAX")) : 64;
+    if (nax_rows > 0 && T >= nax_rows && DI == 128) {
+      struct { int S, P, before, pool_len, ratio, H; } na{T, Gs, pos0, Gs, ratio, IH};
+      e.k("ds_index_nax").buf(0, iqr).buf(1, keys).buf(2, wr).buf(3, out).args(4, na);
+      e.groups(MTLSizeMake((Gs + 63) / 64, (T + 63) / 64, 1), MTLSizeMake(128, 1, 1));
+      return;
+    }
     BufRef tile = tmp((size_t)T * Gs * 2);
     const int BM = 64, BN = 128, BK = 256;
     DsGemmParams gp{T, Gs, DI, IH * DI, DI, Gs, (Gs + BN - 1) / BN, (T + BM - 1) / BM, 0, 0, 0, 0, DI / BK, 0};
@@ -926,8 +949,9 @@ struct Dsv41 {
     const size_t wb = W / 2, sb = W / 32 * 2;
     char *pw = dst[0].ptr<char>(), *ps = dst[1].ptr<char>(), *pb = dst[2].ptr<char>();
     const size_t ow = y.egw->off, os_ = y.egs->off, ob = y.egb->off;
-    if (y.egmap[0] && y.egmap[1] && y.egmap[2]) {
-      const char *mw = y.egmap[0] + ow, *ms = y.egmap[1] + os_, *mb = y.egmap[2] + ob;
+    if (y.egres[0] || (y.egmap[0] && y.egmap[1] && y.egmap[2])) {
+      const char *mw = y.egres[0] ? y.egres[0] : y.egmap[0] + ow, *ms = y.egres[1] ? y.egres[1] : y.egmap[1] + os_,
+                 *mb = y.egres[2] ? y.egres[2] : y.egmap[2] + ob;
       dispatch_apply((nid + 255) / 256, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t blk) {
         for (size_t k = blk * 256; k < std::min(nid, blk * 256 + 256); k++) {
           if (idp[k] < 0) continue;

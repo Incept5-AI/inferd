@@ -15,7 +15,10 @@ fast.py at v0.7.4.dev1, commit 4213c32). Licence, source files and the list of c
 The DeepSeek V4.1 branch (dsv41) also includes code copied from oMLX 0.8.0 under the same licence:
 engine/kernels/a8mx.metal (the INT8-activation sorted gather GEMM omlx_a8_gather_nax and the MXFP8-to-INT8 code
 conversion, from omlx/patches/m5_gather_qmm_a8.py) and engine/kernels/dsattn_nax.metal (the DeepSeek V4 tensor-unit
-sparse attention, from omlx/patches/deepseek_v4/sparse_attention_nax.py). Each file states its source and changes.
+sparse attention, from omlx/patches/deepseek_v4/sparse_attention_nax.py, and the tensor-unit indexer scorer
+ds_index_nax, from omlx/patches/glm_moe_dsa/indexer_nax.py). Copyright 2025 oMLX contributors, Apache License 2.0
+(oMLX's own licence; DeepSeek's MIT licence covers only the model code oMLX vendors, none of which is copied here).
+Each file states its source and changes.
 
 Benchmark results in docs/, results/ and reports/ include third-party measurements and published figures; each is
 attributed where it appears. Model weights are not distributed with this repository and carry their own licences.

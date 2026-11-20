@@ -23,4 +23,7 @@ tarball, studio:~/.venvs/omlx080) on 2026-11-20, branch dsv41:
   kernels/dsattn_nax.metal <- omlx/patches/deepseek_v4/sparse_attention_nax.py: _SOURCE (the body of
                          omlx_dsv4_sparse_attention_nax), verbatim. Changed: parameters from a struct instead of the
                          params / scalep arrays; template switch OT writes the output token-major [L, H, 512].
+                         Also ds_index_nax <- omlx/patches/glm_moe_dsa/indexer_nax.py: _SOURCE (the indexer scorer
+                         omlx_glm_dsa_indexer_scores_nax, which oMLX's DeepSeek V4.1 prefill uses), verbatim. Changed:
+                         parameters from a struct; masked keys are always -inf.
 Both files carry a notice saying so (Apache-2.0 4(b)).
