@@ -26,8 +26,11 @@ struct Req {
   std::mt19937_64 rng;
   std::unique_ptr<DsSeq> seq;
   bool cancelled = false, finished = false;
-  int stop_tok = -1;
+  int stop_tok = -1, cached = 0;
+  std::unique_ptr<DsSnap> snap;  // the state at this prompt's end (kept with the sequence for the next turn)
 };
+// Finished sequences kept for prefix reuse (an agent's next turn re-sends the whole conversation): LRU.
+struct Cached { std::unique_ptr<DsSeq> seq; std::unique_ptr<DsSnap> snap; uint64_t used = 0; };
 
 static int sample(const float* lg, int V, Req& r) {
   if (r.temp <= 0) { int b = 0; for (int v = 1; v < V; v++) if (lg[v] > lg[b]) b = v; return b; }
@@ -53,6 +56,8 @@ int main(int argc, char** argv) {
   signal(SIGPIPE, SIG_IGN);
   const int max_running = argc > 4 ? atoi(argv[4]) : 32, step_tokens = argc > 5 ? atoi(argv[5]) : 2048;
   const int max_ctx = argc > 6 ? atoi(argv[6]) : 131072;
+  const int seq_cap = getenv("DS_SEQ_CAP") ? atoi(getenv("DS_SEQ_CAP")) : max_ctx;  // room for later turns
+  const int cache_n = getenv("DS_CACHE_SEQS") ? atoi(getenv("DS_CACHE_SEQS")) : 2 * max_running;  // finished sequences kept
   setenv("RESIDENCY", "1", 0);  // 279 GiB of weights: without a residency set every command buffer re-wires its layer
   @autoreleasepool {
     Gpu g("build/core.metallib");
@@ -79,12 +84,23 @@ int main(int argc, char** argv) {
       std::string inbuf, outbuf;
       std::deque<std::unique_ptr<Req>> waiting;
       std::list<std::unique_ptr<Req>> running;
+      std::list<Cached> cache;
+      uint64_t tick = 0;
+      auto retire = [&](Req& r) {  // keep the sequence (and its prompt-end snapshot) for the next turn, LRU-bounded
+        if (r.seq && r.snap && cache_n > 0) {
+          cache.push_back(Cached{std::move(r.seq), std::move(r.snap), ++tick});
+          while ((int)cache.size() > cache_n) {
+            auto lru = std::min_element(cache.begin(), cache.end(), [](const Cached& a, const Cached& b) { return a.used < b.used; });
+            m.free_seq(*lru->seq); m.free_snap(*lru->snap); cache.erase(lru);
+          }
+        } else if (r.seq) { m.free_seq(*r.seq); if (r.snap) m.free_snap(*r.snap); }
+      };
       bool open = true;
       auto send = [&](const std::string& s) { outbuf += s; outbuf += "\n"; };
       auto done = [&](Req& r, const std::string& why) {
         char b[256];
-        snprintf(b, sizeof b, "{\"id\":%llu,\"done\":\"%s\",\"p\":%zu,\"c\":%zu,\"cached\":0,\"spec\":0%s}", (unsigned long long)r.id,
-                 why.c_str(), r.prompt.size(), r.out.size() + (r.stop_tok >= 0 ? 1 : 0),
+        snprintf(b, sizeof b, "{\"id\":%llu,\"done\":\"%s\",\"p\":%zu,\"c\":%zu,\"cached\":%d,\"spec\":0%s}", (unsigned long long)r.id,
+                 why.c_str(), r.prompt.size(), r.out.size() + (r.stop_tok >= 0 ? 1 : 0), r.cached,
                  r.stop_tok >= 0 ? (",\"stop_tok\":" + std::to_string(r.stop_tok)).c_str() : "");
         send(b);
       };
@@ -147,7 +163,7 @@ int main(int argc, char** argv) {
         }
         // drop cancelled, admit
         for (auto it = running.begin(); it != running.end();) {
-          if ((*it)->cancelled) { done(**it, "cancelled"); m.free_seq(*(*it)->seq); it = running.erase(it); } else ++it;
+          if ((*it)->cancelled) { done(**it, "cancelled"); retire(**it); it = running.erase(it); } else ++it;
         }
         for (auto it = waiting.begin(); it != waiting.end();) {
           if ((*it)->cancelled) { done(**it, "cancelled"); it = waiting.erase(it); } else ++it;
@@ -155,8 +171,24 @@ int main(int argc, char** argv) {
         while (!waiting.empty() && (int)running.size() < max_running) {
           auto r = std::move(waiting.front());
           waiting.pop_front();
-          r->seq = std::make_unique<DsSeq>();
-          m.init_seq(*r->seq, (int)r->prompt.size() + r->max_tokens + 8);
+          // prefix reuse: the cached sequence whose prompt-end snapshot is the longest prefix of this prompt
+          auto best = cache.end();
+          for (auto it = cache.begin(); it != cache.end(); ++it) {
+            const DsSnap& sn = *it->snap;
+            if (sn.pos <= 0 || sn.pos >= (int)r->prompt.size() || it->seq->cap < (int)r->prompt.size() + r->max_tokens + 8) continue;
+            if (!std::equal(sn.hist.begin(), sn.hist.begin() + sn.pos, r->prompt.begin())) continue;
+            if (best == cache.end() || sn.pos > best->snap->pos) best = it;
+          }
+          if (best != cache.end()) {
+            r->seq = std::move(best->seq);
+            m.restore(*r->seq, *best->snap);
+            r->done_pref = r->cached = best->snap->pos;
+            r->snap = std::move(best->snap);  // reused for this prompt's own end
+            cache.erase(best);
+          } else {
+            r->seq = std::make_unique<DsSeq>();
+            m.init_seq(*r->seq, std::max((int)r->prompt.size() + r->max_tokens + 8, std::min(max_ctx, seq_cap)));
+          }
           running.push_back(std::move(r));
         }
         if (running.empty()) continue;
@@ -181,6 +213,8 @@ int main(int argc, char** argv) {
           if (r.done_pref < (int)r.prompt.size()) {
             r.done_pref += (int)items[i].toks.size();
             if (r.done_pref < (int)r.prompt.size()) continue;
+            if (!r.snap) r.snap = std::make_unique<DsSnap>();
+            m.snapshot(*r.seq, *r.snap);  // the prompt's end: where the next turn of this conversation resumes
           }
           const int t = sample(logits.data() + i * (size_t)m.V, m.V, r);
           r.out.push_back(t);
@@ -197,7 +231,7 @@ int main(int argc, char** argv) {
           }
         }
         for (auto it = running.begin(); it != running.end();) {
-          if ((*it)->finished) { m.free_seq(*(*it)->seq); it = running.erase(it); } else ++it;
+          if ((*it)->finished) { retire(**it); it = running.erase(it); } else ++it;
         }
       }
       close(fd);

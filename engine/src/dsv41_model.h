@@ -117,6 +117,17 @@ struct DsGemmParams {
   int swizzle_log, gemm_k_iterations_aligned, batch_ndim;
 };
 
+// A sequence's state at a prompt's end, enough to resume there later: the window rings and ratio-2 pending rows are
+// copied (they are overwritten as the sequence goes on); compressed rows and index keys are append-only, so their row
+// counts are all that is kept (later rows are simply rewritten).
+struct DsSnap {
+  int pos = -1;
+  std::vector<int> hist;
+  std::vector<BufRef> win;
+  std::map<int, BufRef> pend;
+  std::map<int, int> G;
+};
+
 struct DsSeq {
   int pos = 0, cap = 0;                 // tokens already cached; capacity in tokens
   std::vector<int> hist;                // every token so far (Engram)
@@ -281,6 +292,36 @@ struct Dsv41 {
         s.comp[l] = g.alloc(rows * D * 2); s.idxk[l] = g.alloc(rows * DI * 2); s.G[l] = 0;
         if (L[l].ratio == 2) s.pend[l] = g.alloc((size_t)2 * D * 2);
       }
+  }
+
+  // Snapshot / restore (prefix reuse for agents' follow-up turns).
+  void snapshot(DsSeq& s, DsSnap& sn) {
+    if (sn.win.empty()) {
+      sn.win.resize(c.layers);
+      for (int l = 0; l < c.layers; l++) sn.win[l] = g.alloc((size_t)(c.window - 1) * D * 2);
+      for (auto& [l, b] : s.pend) sn.pend[l] = g.alloc((size_t)2 * D * 2);
+    }
+    sn.pos = s.pos; sn.hist = s.hist; sn.G = s.G;
+    id<MTLCommandBuffer> cb = [g.queue commandBuffer];
+    Enc e(g, cb);
+    for (int l = 0; l < c.layers; l++) copy16(e, s.win[l], sn.win[l], (size_t)(c.window - 1) * D);
+    for (auto& [l, b] : s.pend) copy16(e, b, sn.pend[l], (size_t)2 * D);
+    e.end();
+    commit(cb);
+  }
+  void restore(DsSeq& s, const DsSnap& sn) {
+    s.pos = sn.pos; s.hist = sn.hist; s.G = sn.G;
+    id<MTLCommandBuffer> cb = [g.queue commandBuffer];
+    Enc e(g, cb);
+    for (int l = 0; l < c.layers; l++) copy16(e, sn.win[l], s.win[l], (size_t)(c.window - 1) * D);
+    for (auto& [l, b] : sn.pend) copy16(e, b, s.pend.at(l), (size_t)2 * D);
+    e.end();
+    commit(cb);
+  }
+  void free_snap(DsSnap& sn) {
+    for (auto& b : sn.win) g.release(b.buf);
+    for (auto& [l, b] : sn.pend) g.release(b.buf);
+    sn.win.clear(); sn.pend.clear();
   }
 
   void commit(id<MTLCommandBuffer> cb) {
