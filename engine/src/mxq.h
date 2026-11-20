@@ -7,6 +7,7 @@
 
 struct MxLinear {
   BufRef w, s;
+  BufRef w8, s8;  // MXFP8 only, optional: INT8 codes + rescaled E8M0 scales for the A8 prefill GEMM (ds_mxfp8_to_int8)
   int N = 0, K = 0, bits = 8;
   const char* mode() const { return bits == 8 ? "mxfp8" : "mxfp4"; }
 };

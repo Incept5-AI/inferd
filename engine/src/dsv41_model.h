@@ -65,7 +65,29 @@ inline void ds_gemm_bf16(Gpu& g, Enc& e, const BufRef& A, int lda, const BufRef&
 // DS_GEMM16_ROWS: bf16 GEMM from this many rows, 16). A GEMV re-reads the weights for every row.
 inline const int ds_qmv_rows = getenv("DS_QMV_ROWS") ? atoi(getenv("DS_QMV_ROWS")) : 8;
 inline const int ds_gemm16_rows = getenv("DS_GEMM16_ROWS") ? atoi(getenv("DS_GEMM16_ROWS")) : 16;
+// Scratch for the dense A8 path (one projection at a time: only used outside phase sections), set up by Dsv41::load.
+struct DsA8Dense { BufRef qa, sa, tiles, cnt, zero, iota; int max_rows = 0, rows = 0; };
+inline DsA8Dense ds_a8d;
+inline bool ds_a8d_ok(const DsLin& l, int T) {
+  return ds_a8d.rows > 0 && T >= ds_a8d.rows && T <= ds_a8d.max_rows && l.is_mx && l.mx.bits == 8 && l.mx.w8.buf != nil;
+}
 inline void ds_run_lin(Gpu& g, Enc& e, const BufRef& x, const DsLin& l, const BufRef& y, int T) {
+  if (l.is_mx && e.autobar && ds_a8d_ok(l, T)) {  // MXFP8 at >= DS_A8D rows: INT8 activations x INT8 codes (a8mx.metal)
+    const int K = l.K, N = l.N, mt = (T + 127) / 128 + 1;
+    struct { int R, K, ldx; } st{T, K, K};
+    e.k("ds_a8_stage_g64").buf(0, x).buf(1, ds_a8d.qa).buf(2, ds_a8d.sa).args(3, st);
+    e.groups(MTLSizeMake(K / 64, T, 1), MTLSizeMake(32, 1, 1));
+    struct { int E, M, BM, max_tiles; } ta{1, T, 128, mt};
+    e.k("ds_a8_tiles").buf(0, ds_a8d.zero).buf(1, ds_a8d.tiles).buf(2, ds_a8d.cnt).args(3, ta);
+    e.threads(MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
+    char name[32];
+    snprintf(name, sizeof name, "ds_a8_int8_%d", K / 32);
+    struct { int N, K, n_tok; float limit; } ga{N, K, T, 0.f};
+    e.k(name).buf(0, ds_a8d.qa).buf(1, ds_a8d.sa).buf(2, l.mx.w8).buf(3, l.mx.s8).buf(4, l.mx.w8).buf(5, l.mx.s8)
+        .buf(6, ds_a8d.iota).buf(7, ds_a8d.tiles).buf(8, ds_a8d.cnt).buf(9, y).args(10, ga);
+    e.groups(MTLSizeMake(N / 64, mt, 1), MTLSizeMake(32, 2, 4));
+    return;
+  }
   if (l.is_mx) { mx_gemm(g, e, x, l.mx, y, T, ds_qmv_rows); return; }
   if (T >= ds_gemm16_rows && l.K % 64 == 0 && !getenv("DS_NO_BF16_GEMM")) { ds_gemm_bf16(g, e, x, l.K, l.bf, y, l.N, T, l.N, l.K); return; }
   if (l.K % 4 == 0) {  // decode: one simdgroup per output
@@ -277,6 +299,31 @@ struct Dsv41 {
     iota = B(RK * 4); rowof = B(RK * 4);  // gather-GEMV indices: b -> b, and b -> b / topk (its row)
     for (size_t b = 0; b < RK; b++) { iota.ptr<uint32_t>()[b] = (uint32_t)b; rowof.ptr<uint32_t>()[b] = (uint32_t)(b / c.topk); }
     dummy = B(1024);
+    // Dense A8 (DS_A8D rows, 0 = off): INT8 copies of the MXFP8 projections with K / 32 in {40, 72, 160, 256} and N % 64 == 0
+    if (const char* a8d = getenv("DS_A8D"); a8d && atoi(a8d) > 0) {
+      ds_a8d.rows = atoi(a8d); ds_a8d.max_rows = (int)R;
+      size_t kmax = 0, extra = 0;
+      std::vector<DsLin*> lins;
+      for (Layer& y : L)
+        for (DsLin* d : {&y.wqa, &y.wqb, &y.wkv, &y.wob, &y.cwkv, &y.cwg, &y.iwk, &y.iwqb, &y.iwp, &y.s1, &y.s2, &y.s3})
+          if (d->is_mx && d->mx.bits == 8 && d->N % 64 == 0 && d->K % 64 == 0 &&
+              (d->K / 32 == 40 || d->K / 32 == 72 || d->K / 32 == 160 || d->K / 32 == 256)) lins.push_back(d);
+      id<MTLCommandBuffer> cb = [g.queue commandBuffer];
+      Enc e(g, cb);
+      for (DsLin* d : lins) {
+        MxLinear& m = d->mx;
+        const size_t wb = (size_t)m.N * m.K, sb = (size_t)m.N * m.K / 32;
+        m.w8 = g.alloc(wb); m.s8 = g.alloc(sb); extra += wb + sb; kmax = std::max(kmax, (size_t)m.K);
+        const int total = (int)sb;
+        e.k("ds_mxfp8_to_int8").buf(0, m.w).buf(1, m.s).buf(2, m.w8).buf(3, m.s8).args(4, total);
+        e.threads(MTLSizeMake(total, 1, 1), MTLSizeMake(256, 1, 1));
+      }
+      e.end(); commit(cb);
+      ds_a8d.qa = B(R * kmax); ds_a8d.sa = B(R * (kmax / 64) * 4); ds_a8d.tiles = B((R / 128 + 2) * 16);
+      ds_a8d.cnt = B(16); ds_a8d.zero = B(16); memset(ds_a8d.zero.ptr<char>(), 0, 16); ds_a8d.iota = iota;
+      fprintf(stderr, "deepseek_v41: dense A8 from %d rows: %zu MXFP8 projections, +%.1f GiB INT8 copies\n", ds_a8d.rows,
+              lins.size(), extra / 1073741824.0);
+    }
   }
 
   // Bytes a sequence of `cap` tokens holds in caches (for admission).
@@ -423,6 +470,10 @@ struct Dsv41 {
         const int ratio = y.ratio;
         {  // this layer's scratch: window copies, pending rows, scores (+ GEMM tiles), selections
           size_t need = 4096 + 2 * ((size_t)R * (4 * H / 512 + 1) * 25 * 4 + 256);  // + hc_mix partials (attention, FFN)
+          {  // + the A8 MoE scratch
+            const size_t RK_ = (size_t)R * c.topk, I_ = c.moe_inter, E_ = 384;
+            need += R * (size_t)H + R * 4 + RK_ * 4 + RK_ * I_ + (I_ / 64) * RK_ * 4 + ((RK_ + 31) / 32 + E_) * 16 * 2 + 16 + 8 * 256;
+          }
           for (int i = 0; i < n; i++) {
             const int T = ro[i + 1] - ro[i];
             need += ((size_t)(std::min(items[i].s->pos, c.window - 1) + T) * D * 2 + 256) + 2 * ((size_t)(T + 1) * D * 2 + 256);
@@ -572,7 +623,18 @@ struct Dsv41 {
             const bool has_sel = ratio > 0 && selsrc[i] == c.idx_src[l] && s.G[c.kv_src[l]] > 0;
             struct { int heads, D, W, K, pos0, wbase; float scale; } aa{NH, D, c.window, has_sel ? KSEL : 0, s.pos, s.pos - np,
                                                                           1.f / std::sqrt((float)D)};
-            if (attn3) {  // one simdgroup per (head, row), no barriers
+            if (attn_nax_rows > 0 && T >= attn_nax_rows && has_sel && NH % 32 == 0 && D == 512) {
+              // prefill: oMLX's tensor-unit window + top-k attention (kernels/dsattn_nax.metal), 32 heads per threadgroup
+              struct { int offset, W, ratio, NP, NS, L, K, H; float scale; } na{s.pos, c.window, std::max(ratio, 1),
+                  s.G[c.kv_src[l]], np + T, T, KSEL, NH, 1.f / std::sqrt((float)D)};
+              e.k(attn_nax_plo ? "ds_attn_nax_plo" : "ds_attn_nax").buf(0, q.at((size_t)ro[i] * NH * D * 2)).buf(1, wb)
+                  .buf(2, s.comp[c.kv_src[l]]).buf(3, selb[i]).buf(4, y.sinks).buf(5, att.at((size_t)ro[i] * NH * D * 2)).args(6, na);
+              e.groups(MTLSizeMake(T, NH / 32, 1), MTLSizeMake(256, 1, 1));
+            } else if (attn_mma_rows > 0 && T >= attn_mma_rows && NH == 64 && D == 512) {  // (slower: 3.5x) matrix tiles
+              e.k("ds_attn_mma").buf(0, q.at((size_t)ro[i] * NH * D * 2)).buf(1, wb).buf(2, ratio > 0 ? s.comp[c.kv_src[l]] : dummy)
+                  .buf(3, y.sinks).buf(4, att.at((size_t)ro[i] * NH * D * 2)).buf(5, has_sel ? selb[i] : dummy).args(6, aa);
+              e.groups(MTLSizeMake(1, T, 1), MTLSizeMake(512, 1, 1));
+            } else if (attn3) {  // one simdgroup per (head, row), no barriers
               e.k("ds_attn3").buf(0, q.at((size_t)ro[i] * NH * D * 2)).buf(1, wb).buf(2, ratio > 0 ? s.comp[c.kv_src[l]] : dummy)
                   .buf(3, y.sinks).buf(4, att.at((size_t)ro[i] * NH * D * 2)).buf(5, has_sel ? selb[i] : dummy).args(6, aa);
               e.groups(MTLSizeMake((NH + 7) / 8, T, 1), MTLSizeMake(256, 1, 1));
@@ -632,6 +694,36 @@ struct Dsv41 {
             e.threads(MTLSizeMake(I, RK, 1), MTLSizeMake(256, 1, 1));
             mx_gather_qmv(g, e, act, I, y.w2, iota, ridx, dn, RK, dummy);
             cinv = &iota;
+          } else if (a8_rows > 0 && RK >= a8_rows && H % 64 == 0 && I == 2304 && H == 5120 && y.w1.bits == 4) {
+            // prefill, A8 (kernels/a8mx.metal, oMLX's INT8-activation sorted gather): int8 token rows once, then the
+            // gate/up GEMM with the clamped SwiGLU in its epilogue, int8 hidden rows per 64-group, the down GEMM.
+            struct { int R, E; } sa_{RK, E_};
+            e.k("moe_sort").buf(0, ridx).buf(1, offs).buf(2, perm).buf(3, inv).args(4, sa_);
+            e.groups(MTLSizeMake(1, 1, 1), MTLSizeMake(1024, 1, 1));
+            BufRef qx = tmp((size_t)R * H), sx = tmp((size_t)R * 4), rmap = tmp((size_t)RK * 4);
+            BufRef qh = tmp((size_t)RK * I), sh = tmp((size_t)(I / 64) * RK * 4);
+            const int mt64 = (RK + 63) / 64 + std::min(E_, RK), mt32 = (RK + 31) / 32 + std::min(E_, RK);
+            BufRef t64 = tmp((size_t)mt64 * 16), t32 = tmp((size_t)mt32 * 16), tc = tmp(16);
+            struct { int R, K, ldx; } st1{R, H, H}, st2{RK, I, I};
+            e.k("ds_a8_stage_row").buf(0, xn).buf(1, qx).buf(2, sx).args(3, st1);
+            e.groups(MTLSizeMake(R, 1, 1), MTLSizeMake(256, 1, 1));
+            struct { int n, div; } rm{RK, K};
+            e.k("ds_a8_rmap").buf(0, perm).buf(1, rmap).args(2, rm);
+            e.threads(MTLSizeMake(RK, 1, 1), MTLSizeMake(256, 1, 1));
+            struct { int E, M, BM, max_tiles; } ta{E_, RK, 64, mt64}, tb{E_, RK, 32, mt32};
+            e.k("ds_a8_tiles").buf(0, offs).buf(1, t64).buf(2, tc).args(3, ta);
+            e.threads(MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
+            e.k("ds_a8_tiles").buf(0, offs).buf(1, t32).buf(2, tc.at(4)).args(3, tb);
+            e.threads(MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
+            struct { int N, K, n_tok; float limit; } gu{2 * I, H, R, c.swiglu_limit}, dna{H, I, RK, 0.f};
+            e.k("ds_a8_mxfp4_gu").buf(0, qx).buf(1, sx).buf(2, y.w1.w).buf(3, y.w1.s).buf(4, y.w3.w).buf(5, y.w3.s)
+                .buf(6, rmap).buf(7, t64).buf(8, tc).buf(9, act).args(10, gu);
+            e.groups(MTLSizeMake(2 * I / 64, mt64, 1), MTLSizeMake(32, 2, 2));
+            e.k("ds_a8_stage_g64").buf(0, act).buf(1, qh).buf(2, sh).args(3, st2);
+            e.groups(MTLSizeMake(I / 64, RK, 1), MTLSizeMake(32, 1, 1));
+            e.k("ds_a8_mxfp4_dn").buf(0, qh).buf(1, sh).buf(2, y.w2.w).buf(3, y.w2.s).buf(4, y.w2.w).buf(5, y.w2.s)
+                .buf(6, iota).buf(7, t32).buf(8, tc.at(4)).buf(9, dn).args(10, dna);
+            e.groups(MTLSizeMake(H / 64, mt32, 1), MTLSizeMake(32, 2, 1));
           } else {  // prefill: rows sorted by expert, MLX's gathered matmul
             struct { int R, E; } sa_{RK, E_};
             e.k("moe_sort").buf(0, ridx).buf(1, offs).buf(2, perm).buf(3, inv).args(4, sa_);
@@ -699,7 +791,15 @@ struct Dsv41 {
   }
 
   int gather_rows = getenv("DS_GATHER_ROWS") ? atoi(getenv("DS_GATHER_ROWS")) : 64;  // MoE: gather GEMVs up to this many rows
-  bool attn3 = !getenv("DS_ATTN2");  // DS_ATTN2=1: the first (barrier per key) attention kernel
+  bool attn3 = !getenv("DS_ATTN2");
+  // DS_ATTN_MMA_ROWS: sequences with at least this many rows in a step use ds_attn_mma (0 = never)
+  int attn_mma_rows = getenv("DS_ATTN_MMA_ROWS") ? atoi(getenv("DS_ATTN_MMA_ROWS")) : 0;  // simdgroup-matrix tiles: 3.5x slower, off
+  // DS_ATTN_NAX: sequences with at least this many rows use the tensor-unit sparse attention (0 = never);
+  // DS_ATTN_PLO=1 feeds P V a second (low) fp16 piece of P
+  int attn_nax_rows = getenv("DS_ATTN_NAX") ? atoi(getenv("DS_ATTN_NAX")) : 16;
+  bool attn_nax_plo = getenv("DS_ATTN_PLO") && atoi(getenv("DS_ATTN_PLO"));
+  // DS_A8: routed experts through the INT8-activation gather from this many sorted rows (top-k x rows; 0 = never)
+  int a8_rows = getenv("DS_A8") ? atoi(getenv("DS_A8")) : 256;  // DS_ATTN2=1: the first (barrier per key) attention kernel
   int gemm_rows = getenv("DS_INDEX_GEMM_ROWS") ? atoi(getenv("DS_INDEX_GEMM_ROWS")) : 16;
   // Index scores of T query rows against Gs keys: one MLX bf16 GEMM per index head into a [T, Gs] bf16 tile, then a
   // ReLU-weighted accumulate into the f32 scores (the last head applies the visibility mask).

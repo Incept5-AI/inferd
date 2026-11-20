@@ -645,6 +645,106 @@ kernel void ds_attn3(device const bfloat* q [[buffer(0)]], device const bfloat* 
   for (int i = 0; i < 16; i++) op[i] = bfloat(o[i] * inv);
 }
 
+// ds_attn_mma (20 Nov, prefill): attention of one query row over its keys (window rows, then its selected compressed
+// rows) for all 64 heads at once on 8x8 simdgroup matrices: MQA with K = V means S = Q[64 x 512] K^T and O = P K.
+// Threadgroup = 16 simdgroups (512 threads) per row; simdgroup s owns heads 8 (s & 7) .. +8 and dims 256 (s >> 3) .. +256
+// of Q (registers, pre-scaled) and O (registers). Keys come 16 at a time through threadgroup memory; the two dim halves'
+// partial scores are summed there and an online softmax (sink as the initial max, den 1) gives P. Needs heads 64, D 512.
+// Fragment layout (MLX steel): lane holds (row fm, cols fn, fn + 1) of each 8x8 matrix.
+kernel void ds_attn_mma(device const bfloat* q [[buffer(0)]], device const bfloat* win [[buffer(1)]],
+                        device const bfloat* comp [[buffer(2)]], device const float* sinks [[buffer(3)]],
+                        device bfloat* out [[buffer(4)]], device const int* sel [[buffer(5)]], constant DsAttn2Args& p [[buffer(6)]],
+                        uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                        uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  constexpr int D = 512, NHD = 64, KT = 16;
+  threadgroup bfloat kt[KT][D];
+  threadgroup float sp[2][NHD][KT];  // partial scores per dim half; [0] then holds P
+  threadgroup float mxs[NHD], dens[NHD], cf[NHD];
+  threadgroup int kval[KT];
+  const int t = tg.y, pos = p.pos0 + t;
+  const int hb = sg & 7, dh = sg >> 3;
+  const short qid = lane / 4, fm = (qid & 4) + ((lane / 2) % 4), fn = (qid & 2) * 2 + (lane % 2) * 2;
+  const int w0 = max(p.wbase, pos - p.W + 1), nw = pos - w0 + 1, K = max(p.K, 0), nk = nw + K;
+  device const int* sl = sel + (size_t)t * K;
+  simdgroup_float8x8 Qf[32], Of[32];
+  {
+    device const bfloat* qr = q + ((size_t)t * NHD + hb * 8 + fm) * D + dh * 256 + fn;
+    for (int kk = 0; kk < 32; kk++) {
+      thread auto& e = Qf[kk].thread_elements();
+      e[0] = float(qr[kk * 8]) * p.scale; e[1] = float(qr[kk * 8 + 1]) * p.scale;
+      Of[kk] = simdgroup_float8x8(0.f);
+    }
+  }
+  if (tid < NHD) { mxs[tid] = sinks[tid]; dens[tid] = 1.f; }
+  for (int i0 = 0; i0 < nk; i0 += KT) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);  // previous tile fully used
+    {  // load 16 keys: thread = (key tid >> 5, 16 dims (tid & 31) * 16)
+      const int kr = tid >> 5, d0 = (tid & 31) * 16, i = i0 + kr;
+      device const bfloat* src = nullptr;
+      if (i < nw) src = win + (size_t)(w0 + i - p.wbase) * D;
+      else if (i < nk) { const int g = sl[i - nw]; if (g >= 0) src = comp + (size_t)g * D; }
+      threadgroup bfloat* dst = &kt[kr][d0];
+      if (src) for (int j = 0; j < 16; j++) dst[j] = src[d0 + j];
+      else for (int j = 0; j < 16; j++) dst[j] = bfloat(0.f);
+      if ((tid & 31) == 0) kval[kr] = src ? 1 : 0;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int kb = 0; kb < 2; kb++) {  // S partial [8 heads x 8 keys] over this simdgroup's 256 dims
+      simdgroup_float8x8 acc = simdgroup_float8x8(0.f);
+      for (int kk = 0; kk < 32; kk++) {
+        simdgroup_float8x8 kf;  // K^T: row = dim, col = key
+        thread auto& e = kf.thread_elements();
+        const int d = dh * 256 + kk * 8 + fm;
+        e[0] = float(kt[kb * 8 + fn][d]); e[1] = float(kt[kb * 8 + fn + 1][d]);
+        simdgroup_multiply_accumulate(acc, Qf[kk], kf, acc);
+      }
+      thread auto& e = acc.thread_elements();
+      sp[dh][hb * 8 + fm][kb * 8 + fn] = e[0];
+      sp[dh][hb * 8 + fm][kb * 8 + fn + 1] = e[1];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    {  // softmax: thread = (head tid >> 3, keys 2 (tid & 7), +1); 8 lanes per head
+      const int h = tid >> 3, j = (tid & 7) * 2;
+      float s0 = sp[0][h][j] + sp[1][h][j], s1 = sp[0][h][j + 1] + sp[1][h][j + 1];
+      if (!kval[j]) s0 = -INFINITY;
+      if (!kval[j + 1]) s1 = -INFINITY;
+      float m = max(s0, s1);
+      m = max(m, simd_shuffle_xor(m, 1)); m = max(m, simd_shuffle_xor(m, 2)); m = max(m, simd_shuffle_xor(m, 4));
+      const float old = mxs[h], nm = max(old, m), c = exp(old - nm);
+      const float e0 = exp(s0 - nm), e1 = exp(s1 - nm);
+      float sum = e0 + e1;
+      sum += simd_shuffle_xor(sum, 1); sum += simd_shuffle_xor(sum, 2); sum += simd_shuffle_xor(sum, 4);
+      sp[0][h][j] = e0; sp[0][h][j + 1] = e1;
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+      if ((tid & 7) == 0) { mxs[h] = nm; dens[h] = dens[h] * c + sum; cf[h] = c; }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    {  // O = O * c + P V over this simdgroup's 256 dims
+      const float c = cf[hb * 8 + fm];
+      for (int n = 0; n < 32; n++) { thread auto& e = Of[n].thread_elements(); e[0] *= c; e[1] *= c; }
+      for (int kb = 0; kb < 2; kb++) {
+        simdgroup_float8x8 pf;  // P: row = head, col = key
+        thread auto& pe = pf.thread_elements();
+        pe[0] = sp[0][hb * 8 + fm][kb * 8 + fn]; pe[1] = sp[0][hb * 8 + fm][kb * 8 + fn + 1];
+        for (int n = 0; n < 32; n++) {
+          simdgroup_float8x8 vf;  // V: row = key, col = dim
+          thread auto& ve = vf.thread_elements();
+          const int d = dh * 256 + n * 8 + fn;
+          ve[0] = float(kt[kb * 8 + fm][d]); ve[1] = float(kt[kb * 8 + fm][d + 1]);
+          simdgroup_multiply_accumulate(Of[n], pf, vf, Of[n]);
+        }
+      }
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float inv = 1.f / dens[hb * 8 + fm];
+  device bfloat* o = out + ((size_t)t * NHD + hb * 8 + fm) * D + dh * 256 + fn;
+  for (int n = 0; n < 32; n++) {
+    thread auto& e = Of[n].thread_elements();
+    o[n * 8] = bfloat(e[0] * inv); o[n * 8 + 1] = bfloat(e[1] * inv);
+  }
+}
+
 // ---- Decode GEMVs (05:05): y[t, n] = sum_k x[t, lda * t + k] * W[n, k], one simdgroup per (n, t), lanes stride K
 // in 4-wide loads (coalesced). Threadgroup = 8 simdgroups = 8 outputs; grid (ceil(N / 8), T). bf16 out (ldy stride)
 // or f32 out.

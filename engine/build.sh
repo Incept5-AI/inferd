@@ -53,10 +53,12 @@ xcrun metal -std=metal4.0 -O3 -I third_party/mlx -c kernels/fnp_gather.metal -o 
 xcrun metal -std=metal4.0 -O3 -c kernels/tree.metal -o build/tree.air
 xcrun metal -std=metal4.0 -O3 -c kernels/pf8.metal -o build/pf8.air
 xcrun metal -std=metal4.0 -O3 -I third_party/mlx -c kernels/qa8.metal -o build/qa8.air
+xcrun metal -std=metal4.0 -O3 -I third_party/mlx -c kernels/a8mx.metal -o build/a8mx.air
+xcrun metal -std=metal4.0 -O3 -c kernels/dsattn_nax.metal -o build/dsattn_nax.air
 xcrun metal -std=metal4.0 -O3 -I third_party/mlx -c kernels/mlx_fpq.metal -o build/mlx_fpq.air
 xcrun metal -std=metal4.0 -O3 -c kernels/dsv41.metal -o build/dsv41.air
 xcrun metal -std=metal4.0 -O3 -I third_party/mlx -c kernels/mlx_fpq_nax.metal -o build/mlx_fpq_nax.air
-xcrun metallib build/tree.air build/qmvb.air build/qwen4.air build/mlx_gather.air build/moe.air build/w4a8.air build/lane.air build/ane.air build/attn_mpp.air build/qmst.air build/core.air build/mlx_qmm.air build/mlx_qmm_sg.air build/qmm_splitk.air build/spec.air build/mlx_attn.air build/attn_paged.air build/mlx_gemm.air build/mlx_gemm_splitk.air build/fnp_gather.air build/pf8.air build/qa8.air build/mlx_fpq.air build/mlx_fpq_nax.air build/dsv41.air -o build/core.metallib
+xcrun metallib build/tree.air build/qmvb.air build/qwen4.air build/mlx_gather.air build/moe.air build/w4a8.air build/lane.air build/ane.air build/attn_mpp.air build/qmst.air build/core.air build/mlx_qmm.air build/mlx_qmm_sg.air build/qmm_splitk.air build/spec.air build/mlx_attn.air build/attn_paged.air build/mlx_gemm.air build/mlx_gemm_splitk.air build/fnp_gather.air build/pf8.air build/qa8.air build/mlx_fpq.air build/mlx_fpq_nax.air build/dsv41.air build/a8mx.air build/dsattn_nax.air -o build/core.metallib
 clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framework IOKit -framework IOSurface tools/decode_test.mm -o build/decode_test
 clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framework IOKit -framework IOSurface tools/server.mm -o build/inferd
 clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framework IOKit -framework IOSurface tools/spec_test.mm -o build/spec_test
