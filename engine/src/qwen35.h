@@ -2771,7 +2771,8 @@ struct Qwen35 {
     }
     {  // split over the keys so a decode step fills the GPU (one threadgroup per row made it 372 ms, 2026-11-20)
       const int S = std::max(1, std::min({64, (glm_attn_tgs + T - 1) / T, (max_ctx + 15) / 16, glm_part_rows / T}));
-      e.k("glm_attn").buf(0, glm_qa).buf(1, kc[ly.idx]).buf(2, glm_sel).buf(3, glm_cnt).buf(4, glm_part)
+      static const bool mma = env_int("GLM_ATTN_MMA", 1) != 0;
+      e.k(mma ? "glm_attn_mma" : "glm_attn").buf(0, glm_qa).buf(1, kc[ly.idx]).buf(2, glm_sel).buf(3, glm_cnt).buf(4, glm_part)
           .buf(5, block_table).buf(6, pos).buf(7, tseq).args(8, ga).args(9, S);
       e.groups(S3(T, S), S3(1024));
       e.k("glm_attn_comb").buf(0, glm_part).buf(1, glm_ol).args(2, S);

@@ -224,6 +224,122 @@ kernel void glm_attn(device const bfloat* qa [[buffer(0)]],
   }
 }
 
+// The same attention on the matrix units (2026-11-20; GLM_ATTN_MMA=0: glm_attn above). The 64 heads are the M
+// dimension: per block of 16 keys, S [64 x 16] = Q [64 x 576] . K^T (16 simdgroups, one 8 x 8 tile each, 72 k-steps),
+// the online softmax per head on threads 0..63, then O [64 x 512] = diag(alpha) O + P [64 x 16] . V [16 x 512] (every
+// simdgroup 16 tiles of one 8-head group). Fragments are loaded and rescaled through MLX's 8 x 8 simdgroup layout (lane
+// holds row fm, columns fn and fn + 1: steel/gemm/mma.h). Writes the same partials as glm_attn (glm_attn_comb merges).
+inline short2 frag_coord(ushort lane) {
+  const short qid = lane / 4;
+  const short fm = (qid & 4) + ((lane / 2) % 4);
+  const short fn = (qid & 2) * 2 + (lane % 2) * 2;
+  return short2(fn, fm);
+}
+kernel void glm_attn_mma(device const bfloat* qa [[buffer(0)]],
+                         device const bfloat* kc [[buffer(1)]],
+                         device const int* sel [[buffer(2)]],
+                         device const int* cnt [[buffer(3)]],
+                         device float* part [[buffer(4)]],
+                         device const int* block_table [[buffer(5)]],
+                         device const int* pos [[buffer(6)]],
+                         device const int* tseq [[buffer(7)]],
+                         constant GlmArgs& a [[buffer(8)]],
+                         constant int& S [[buffer(9)]],
+                         uint2 tg [[threadgroup_position_in_grid]],
+                         uint tid [[thread_index_in_threadgroup]],
+                         uint sg [[simdgroup_index_in_threadgroup]],
+                         uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup bfloat ks[KB * DK];
+  threadgroup float sS[NH * KB];
+  threadgroup float sAl[NH], sM[NH], sL[NH];
+  const int t = tg.x, sp = tg.y;
+  const int p = pos[t], sq = tseq[t], c = cnt[t];
+  const int n = c < 0 ? p + 1 : c;
+  const int chunk = (n + S - 1) / S, k0 = sp * chunk, k1 = min(n, k0 + chunk);
+  const short2 fc = frag_coord(lane);
+  const short fn = fc.x, fm = fc.y;
+  const int hb = sg / 4, dt0 = (sg % 4) * 16;  // O: heads hb*8..+8, dim tiles dt0..dt0+15 (8 dims each)
+  simdgroup_matrix<float, 8, 8> O[16];
+  for (int i = 0; i < 16; i++) O[i] = simdgroup_matrix<float, 8, 8>(0);
+  if (tid < (uint)NH) { sM[tid] = -INFINITY; sL[tid] = 0; }
+  device const bfloat* qrow = qa + (size_t)t * NH * DK;
+  for (int base = k0; base < k1; base += KB) {
+    const int nb = min(KB, k1 - base);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int e = tid; e < KB * DK; e += 1024) {
+      const int kk = e / DK, d = e % DK;
+      if (kk < nb) {
+        const int i = base + kk, ps = c < 0 ? i : sel[(size_t)t * TOPK + i];
+        ks[e] = kc[slot_of(block_table, a.max_blocks, sq, ps) * DK + d];
+      } else {
+        ks[e] = bfloat(0.f);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg < 16) {  // S tile (heads ht*8.., keys kt*8..)
+      const int ht = sg / 2, kt = sg % 2;
+      simdgroup_matrix<float, 8, 8> acc(0), A, B;
+      device const bfloat* qh = qrow + (size_t)(ht * 8 + fm) * DK;
+      threadgroup const bfloat* k0p = ks + (kt * 8 + fn) * DK;
+      threadgroup const bfloat* k1p = ks + (kt * 8 + fn + 1) * DK;
+      for (int d = 0; d < DK; d += 8) {
+        A.thread_elements()[0] = float(qh[d + fn]);
+        A.thread_elements()[1] = float(qh[d + fn + 1]);
+        B.thread_elements()[0] = float(k0p[d + fm]);
+        B.thread_elements()[1] = float(k1p[d + fm]);
+        simdgroup_multiply_accumulate(acc, A, B, acc);
+      }
+      sS[(ht * 8 + fm) * KB + kt * 8 + fn] = acc.thread_elements()[0];
+      sS[(ht * 8 + fm) * KB + kt * 8 + fn + 1] = acc.thread_elements()[1];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < (uint)NH) {  // online softmax per head
+      const int h = tid;
+      float mb = -INFINITY;
+      for (int k = 0; k < nb; k++) mb = max(mb, sS[h * KB + k] * a.scale);
+      const float mn = max(sM[h], mb), al = exp(sM[h] - mn);
+      float l = sL[h] * al;
+      for (int k = 0; k < KB; k++) {
+        const float pk = k < nb ? exp(sS[h * KB + k] * a.scale - mn) : 0.f;
+        sS[h * KB + k] = pk;
+        l += pk;
+      }
+      sM[h] = mn; sL[h] = l; sAl[h] = al;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    {
+      const float al = sAl[hb * 8 + fm];
+      simdgroup_matrix<float, 8, 8> P0, P1, V;
+      threadgroup const float* pr = sS + (hb * 8 + fm) * KB;
+      P0.thread_elements()[0] = pr[fn];     P0.thread_elements()[1] = pr[fn + 1];
+      P1.thread_elements()[0] = pr[8 + fn]; P1.thread_elements()[1] = pr[8 + fn + 1];
+      for (int i = 0; i < 16; i++) {
+        const int dd = (dt0 + i) * 8;
+        O[i].thread_elements()[0] *= al;
+        O[i].thread_elements()[1] *= al;
+        V.thread_elements()[0] = float(ks[fm * DK + dd + fn]);
+        V.thread_elements()[1] = float(ks[fm * DK + dd + fn + 1]);
+        simdgroup_multiply_accumulate(O[i], P0, V, O[i]);
+        V.thread_elements()[0] = float(ks[(8 + fm) * DK + dd + fn]);
+        V.thread_elements()[1] = float(ks[(8 + fm) * DK + dd + fn + 1]);
+        simdgroup_multiply_accumulate(O[i], P1, V, O[i]);
+      }
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  device float* dst = part + ((size_t)(t * S + sp) * NH + hb * 8 + fm) * (DL + 2);
+  for (int i = 0; i < 16; i++) {
+    const int dd = (dt0 + i) * 8;
+    dst[dd + fn] = O[i].thread_elements()[0];
+    dst[dd + fn + 1] = O[i].thread_elements()[1];
+  }
+  if (tid < (uint)NH) {
+    device float* m = part + ((size_t)(t * S + sp) * NH + tid) * (DL + 2);
+    m[DL] = sM[tid];
+    m[DL + 1] = sL[tid];
+  }
+}
+
 // Merge the S partials of (row t, head h): out = sum_s e^(m_s - M) o_s / sum_s e^(m_s - M) l_s, bf16 [t][h][512].
 // grid threads (512, NH, T).
 kernel void glm_attn_comb(device const float* part [[buffer(0)]],
