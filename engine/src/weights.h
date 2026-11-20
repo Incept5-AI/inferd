@@ -97,7 +97,7 @@ struct Checkpoint {
     // second time beside the Metal buffers they were copied into (2026-11-03, after TensorFold #1885).
     // Default (2026-11-20): on when the checkpoint is more than 40% of RAM (GLM-5.3 4-bit, 390 GiB on a 512 GB Studio:
     // with the pages cached the load was killed for low swap at 154 GiB compressed); INFERD_NOCACHE=0/1 forces it.
-    if (nocache) fcntl(fd, F_NOCACHE, 1);
+    if (nocache) { fcntl(fd, F_NOCACHE, 1); fcntl(fd, F_RDAHEAD, 0); }  // aligned reads: read_direct
     struct stat st;
     if (fstat(fd, &st) != 0) bad(path, strerror(errno));
     const uint64_t fsize = (uint64_t)st.st_size;
@@ -188,7 +188,30 @@ struct Checkpoint {
               ti.dtype.c_str(), ti.nbytes, cap);
       exit(1);
     }
+    if (nocache) { read_direct(ti.fd, (char*)dst, ti.nbytes, ti.off); return; }
     if (!pread_all(ti.fd, dst, ti.nbytes, ti.off)) { perror("pread (checkpoint truncated or unreadable?)"); exit(1); }
+  }
+  // Uncached reads (2026-11-20, second post-mortem in the GLM log): F_NOCACHE bypasses the unified buffer cache only
+  // for page-aligned offset, length and buffer; safetensors tensors start anywhere, so plain preads of them were cached
+  // (as read-ahead) and a 390 GiB load cost twice its size. Every read goes through a page-aligned 64 MiB bounce
+  // buffer at aligned file offsets, then memcpy into the destination (one thread loads; the buffer is reused).
+  static void read_direct(int fd, char* dst, size_t n, size_t off) {
+    constexpr size_t A = 16384, CH = (size_t)64 << 20;
+    static char* bb = nullptr;
+    if (!bb && posix_memalign((void**)&bb, A, CH + A) != 0) { perror("posix_memalign"); exit(1); }
+    for (size_t done = 0; done < n;) {
+      const size_t o = off + done, a0 = o / A * A, lead = o - a0, want = std::min(n - done, CH - lead);
+      const size_t len = (lead + want + A - 1) / A * A;
+      size_t got = 0;
+      while (got < lead + want) {
+        ssize_t r = pread(fd, bb + got, len - got, a0 + got);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) { perror("pread (checkpoint truncated or unreadable?)"); exit(1); }
+        got += r;
+      }
+      memcpy(dst + done, bb + lead, want);
+      done += want;
+    }
   }
   [[noreturn]] void reject(const std::string& name, const std::string& what) const {
     fprintf(stderr, "invalid checkpoint %s: tensor %s: %s\n", dir.c_str(), name.c_str(), what.c_str());
