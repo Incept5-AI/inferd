@@ -209,6 +209,77 @@ int main(int argc, char** argv) {
     fclose(f);
     return 0;
   }
+  // gen MODEL TOKS NTOK OUT [CHUNK]: resident model, each prompt prefilled in chunks into its own blocks, then greedy
+  // decode of every sequence together (one row each per step). OUT: generated ids (one line per sequence); OUT.bin:
+  // the prompts' last-row logits (to compare with `logits`). Timings on stderr.
+  if (cmd == "gen" && argc >= 6) {
+    auto seqs = read_toks(argv[3]);
+    const int ntok = atoi(argv[4]), chunk = argc >= 7 ? atoi(argv[6]) : 1024, B = (int)seqs.size();
+    Hy4 m(g, ck);
+    const int nl = getenv("HY4_LAYERS") ? atoi(getenv("HY4_LAYERS")) : m.L;
+    m.load_all(nl);
+    int maxlen = 0;
+    for (auto& s : seqs) maxlen = std::max(maxlen, (int)s.size() + ntok);
+    const int nbs = (maxlen + 31) / 32;
+    m.reserve(std::max(chunk, B), B, nbs * 32);
+    m.alloc_caches(nbs * B);
+    std::vector<std::vector<int>> blocks(B, std::vector<int>(nbs));
+    for (int s = 0; s < B; s++)
+      for (int b = 0; b < nbs; b++) blocks[s][b] = s * nbs + b;
+    BufRef X = m.c.scratch((size_t)std::max(chunk, B) * 4 * m.D * 4);
+    auto argmax = [](const std::vector<float>& v) { return (int)(std::max_element(v.begin(), v.end()) - v.begin()); };
+    FILE* fb = fopen((std::string(argv[5]) + ".bin").c_str(), "wb");
+    double tpf = 0;
+    long npf = 0;
+    std::vector<std::vector<int>> gen(B);
+    for (int s = 0; s < B; s++) {
+      const int T = (int)seqs[s].size();
+      const double t0 = ops::OpCtx::wall();
+      int last = 0;
+      for (int p0 = 0; p0 < T; p0 += chunk) {
+        const int n = std::min(chunk, T - p0);
+        m.step({{s, p0, n, &seqs[s], &blocks[s]}}, X);
+        last = n - 1;
+      }
+      auto lg = m.head(X, last);
+      tpf += ops::OpCtx::wall() - t0;
+      npf += T;
+      fwrite(lg.data(), 4, lg.size(), fb);
+      gen[s].push_back(argmax(lg));
+      seqs[s].push_back(gen[s].back());
+    }
+    fclose(fb);
+    fprintf(stderr, "prefill: %ld tokens in %.2f s = %.1f tok/s\n", npf, tpf, npf / tpf);
+    m.c.prof_dump("prefill");
+    const double t0 = ops::OpCtx::wall();
+    for (int it = 1; it < ntok; it++) {
+      std::vector<ops::SeqWork> w;
+      for (int s = 0; s < B; s++) w.push_back({s, (int)seqs[s].size() - 1, 1, &seqs[s], &blocks[s]});
+      m.step(w, X);
+      for (int s = 0; s < B; s++) {
+        gen[s].push_back(argmax(m.head(X, s)));
+        seqs[s].push_back(gen[s].back());
+      }
+    }
+    const double dt = ops::OpCtx::wall() - t0;
+    fprintf(stderr, "decode: B=%d, %d steps in %.2f s = %.1f ms/step, %.1f tok/s per sequence, %.1f tok/s total\n", B,
+            ntok - 1, dt, dt * 1e3 / (ntok - 1), (ntok - 1) / dt, B * (ntok - 1) / dt);
+    m.c.prof_dump("decode");
+    if (Enc::prof) {  // PROF_KERNELS=1: GPU ms per kernel over prefill + decode (each dispatch alone)
+      std::vector<std::pair<double, std::string>> v;
+      double tot = 0;
+      for (auto& [k, ms] : *Enc::prof) { v.push_back({ms, k}); tot += ms; }
+      std::sort(v.rbegin(), v.rend());
+      for (auto& [ms, k] : v) if (ms > tot * 0.005) fprintf(stderr, "  %-28s %8.1f ms %5.1f%%\n", k.c_str(), ms, 100 * ms / tot);
+    }
+    FILE* f = fopen(argv[5], "w");
+    for (auto& v : gen) {
+      for (int x : v) fprintf(f, "%d ", x);
+      fprintf(f, "\n");
+    }
+    fclose(f);
+    return 0;
+  }
   if (cmd == "engram" && argc >= 6) {
     auto seqs = read_toks(argv[3]);
     Hy4 m(g, ck);

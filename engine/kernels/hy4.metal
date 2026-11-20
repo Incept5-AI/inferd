@@ -611,3 +611,195 @@ kernel void hy_lmhead(device const float* h [[buffer(0)]], device const uint* w 
   acc = simd_sum(acc);
   if (lane == 0) out[(size_t)r * a.n + v] = acc;
 }
+
+// ---- decode-shaped parallel variants (same arithmetic as the single-threadgroup kernels above).
+// Router logits: grid (E / 8, R), 256 threads: one simdgroup per expert, lanes over D. logits [R][E] f32.
+kernel void hy_rlog(device const bfloat* x [[buffer(0)]], device const bfloat* W [[buffer(1)]],
+                    device float* logits [[buffer(2)]], constant HyMoe& a [[buffer(3)]],
+                    uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
+                    uint sg [[simdgroup_index_in_threadgroup]]) {
+  const int e = tg.x * 8 + sg, r = tg.y;
+  if (e >= a.E) return;
+  device const bfloat* w = W + (size_t)e * a.D;
+  device const bfloat* xr = x + (size_t)r * a.D;
+  float d = 0;
+  for (int i = lane; i < a.D; i += 32) d += float(xr[i]) * float(w[i]);
+  d = simd_sum(d);
+  if (lane == 0) logits[(size_t)r * a.E + e] = d;
+}
+// Router selection from the logits (as hy_router): one threadgroup (256) per row.
+kernel void hy_rsel(device const float* logits [[buffer(0)]], device const float* bias [[buffer(1)]],
+                    device int* ridx [[buffer(2)]], device float* rw [[buffer(3)]], constant HyMoe& a [[buffer(4)]],
+                    uint r [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float s[512], ch[512];
+  threadgroup float rv[8];
+  threadgroup int ri[8];
+  threadgroup int pick[32];
+  for (int e = tid; e < a.E; e += 256) {
+    s[e] = sigm(logits[(size_t)r * a.E + e]);
+    ch[e] = s[e] + bias[e];
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (int k = 0; k < a.K; k++) {
+    float bv = -INFINITY;
+    int bi = 0x7fffffff;
+    for (int e = tid; e < a.E; e += 256)
+      if (ch[e] > bv || (ch[e] == bv && e < bi)) { bv = ch[e]; bi = e; }
+    for (int off = 16; off > 0; off /= 2) {
+      const float ov = simd_shuffle_down(bv, off);
+      const int oi = simd_shuffle_down(bi, off);
+      if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    }
+    if (lane == 0) { rv[sg] = bv; ri[sg] = bi; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+      float v = rv[0];
+      int i0 = ri[0];
+      for (int j = 1; j < 8; j++)
+        if (rv[j] > v || (rv[j] == v && ri[j] < i0)) { v = rv[j]; i0 = ri[j]; }
+      pick[k] = i0;
+      ch[i0] = -INFINITY;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  if (tid == 0) {
+    float z = 0;
+    for (int k = 0; k < a.K; k++) z += s[pick[k]];
+    z += 1e-20f;
+    for (int k = 0; k < a.K; k++) {
+      ridx[r * a.K + k] = pick[k];
+      rw[r * a.K + k] = s[pick[k]] / z * a.scale;
+    }
+  }
+}
+// iHC pre, part 1: grid (16 parts, R), 256 threads: part[r][p][0..M) partial mixes, [8] partial sum of squares over
+// the p-th sixteenth of the row's 4D values.
+kernel void hy_hcp_part(device const float* X [[buffer(0)]], device const float* fn [[buffer(1)]],
+                        device float* part [[buffer(2)]], constant HyHc& a [[buffer(3)]],
+                        uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                        uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+  const int W = 4 * a.D, p = tg.x, r = tg.y, len = W / 16, i0 = p * len;
+  device const float* x = X + (size_t)r * W;
+  float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+  float ss = 0;
+  for (int i = i0 + tid; i < i0 + len; i += 256) {
+    const float v = x[i];
+    ss += v * v;
+    for (int j = 0; j < a.M; j++) acc[j] += v * fn[(size_t)j * W + i];
+  }
+  threadgroup float red[8][9];
+  ss = simd_sum(ss);
+  for (int j = 0; j < 8; j++) acc[j] = simd_sum(acc[j]);
+  if (lane == 0) {
+    red[sg][8] = ss;
+    for (int j = 0; j < 8; j++) red[sg][j] = acc[j];
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid < 9) {
+    float t = 0;
+    for (int k = 0; k < 8; k++) t += red[k][tid];
+    part[((size_t)r * 16 + p) * 9 + tid] = t;
+  }
+}
+// iHC pre, part 2: one threadgroup (256) per row: sums the parts, then pre / post / collapse as hy_hc_pre.
+kernel void hy_hcp_fin(device const float* X [[buffer(0)]], device const float* part [[buffer(1)]],
+                       device const float* base [[buffer(2)]], device const float* scale [[buffer(3)]],
+                       device float* out [[buffer(4)]], device float* post [[buffer(5)]], constant HyHc& a [[buffer(6)]],
+                       uint r [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+  const int W = 4 * a.D;
+  threadgroup float mix[9];
+  if (tid < 9) {
+    float t = 0;
+    for (int p = 0; p < 16; p++) t += part[((size_t)r * 16 + p) * 9 + tid];
+    mix[tid] = t;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  device const float* x = X + (size_t)r * W;
+  const float rs = precise::rsqrt(mix[8] / W + a.eps_norm);
+  float pre[4];
+  for (int i = 0; i < 4; i++) pre[i] = sigm((mix[i] * rs) * scale[0] + base[i]) + a.eps_hc;
+  if (a.M == 8 && tid < 4) post[r * 4 + tid] = a.mag * sigm((mix[4 + tid] * rs) * scale[1] + base[4 + tid]) + a.eps_hc;
+  for (int d = tid; d < a.D; d += 256) {
+    float o = 0;
+    for (int i = 0; i < 4; i++) o += pre[i] * x[i * a.D + d];
+    out[(size_t)r * a.D + d] = o;
+  }
+}
+// lm_head, word-wise: one simdgroup per output row, each lane 8 values (one u32 word) at a time.
+kernel void hy_lmhead2(device const float* h [[buffer(0)]], device const uint* w [[buffer(1)]],
+                       device const bfloat* s [[buffer(2)]], device const bfloat* b [[buffer(3)]],
+                       device float* out [[buffer(4)]], constant HyEw& a [[buffer(5)]], uint2 tg [[threadgroup_position_in_grid]],
+                       uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+  const int v = tg.x * 8 + sg, r = tg.y;
+  if (v >= a.n) return;
+  device const float* x = h + (size_t)r * a.D;
+  device const uint* wr = w + (size_t)v * (a.D / 8);
+  float acc = 0;
+  for (int wi = lane; wi < a.D / 8; wi += 32) {
+    const uint word = wr[wi];
+    const int g = (wi * 8) >> 6;
+    const float sc = float(s[(size_t)v * (a.D / 64) + g]), bi = float(b[(size_t)v * (a.D / 64) + g]);
+    for (int j = 0; j < 8; j++) acc += (sc * float((word >> (4 * j)) & 15u) + bi) * x[wi * 8 + j];
+  }
+  acc = simd_sum(acc);
+  if (lane == 0) out[(size_t)r * a.n + v] = acc;
+}
+
+// Word-wise absorbed queries (same sums as hy_q_absorb, 8 columns per u32 read): one threadgroup (64) per (h, r);
+// thread t owns columns [8t, 8t + 8) of the dl = 512 latent.
+kernel void hy_q_absorb2(device const bfloat* q [[buffer(0)]], device const uint* kw [[buffer(1)]],
+                         device const bfloat* ks [[buffer(2)]], device const bfloat* kb [[buffer(3)]],
+                         device float* Q [[buffer(4)]], device const int* rpos [[buffer(5)]],
+                         device const float* inv [[buffer(6)]], constant HyMla& a [[buffer(7)]],
+                         uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+  const int h = tg.x, r = tg.y, dq = a.dn + a.dr, KW = a.dl / 8, KG = a.dl / 64;
+  device const bfloat* qh = q + ((size_t)r * a.H + h) * dq;
+  device float* o = Q + ((size_t)r * a.H + h) * (a.dl + a.dr);
+  threadgroup float qn[256];
+  for (int i = tid; i < a.dn; i += 64) qn[i] = float(qh[i]);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const int row0 = h * (a.dn + a.dv), g = (tid * 8) >> 6;
+  float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+  for (int d = 0; d < a.dn; d++) {
+    const size_t row = (size_t)(row0 + d);
+    const uint word = kw[row * KW + tid];
+    const float sc = float(ks[row * KG + g]), bi = float(kb[row * KG + g]), x = qn[d];
+    for (int j = 0; j < 8; j++) acc[j] += (sc * float((word >> (4 * j)) & 15u) + bi) * x;
+  }
+  for (int j = 0; j < 8; j++) o[tid * 8 + j] = acc[j];
+  if (tid < (uint)a.dr / 2) {
+    const float2 v = rope2(float(qh[a.dn + 2 * tid]), float(qh[a.dn + 2 * tid + 1]), rpos[r], inv[tid]);
+    o[a.dl + 2 * tid] = v.x;
+    o[a.dl + 2 * tid + 1] = v.y;
+  }
+}
+// Word-wise value un-absorb + gate (as hy_v_gate): simdgroup per output row v, lanes over the row's 64 words.
+kernel void hy_v_gate2(device const float* O [[buffer(0)]], device const uint* kw [[buffer(1)]],
+                       device const bfloat* ks [[buffer(2)]], device const bfloat* kb [[buffer(3)]],
+                       device const bfloat* gate [[buffer(4)]], device bfloat* out [[buffer(5)]],
+                       constant HyMla& a [[buffer(6)]], uint2 tg [[threadgroup_position_in_grid]],
+                       uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                       uint sg [[simdgroup_index_in_threadgroup]]) {
+  const int h = tg.x, r = tg.y, KW = a.dl / 8, KG = a.dl / 64;
+  threadgroup float o[512];
+  device const float* oh = O + ((size_t)r * a.H + h) * a.dl;
+  for (int i = tid; i < a.dl; i += 256) o[i] = oh[i];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const int row0 = h * (a.dn + a.dv) + a.dn;
+  for (int v = sg; v < a.dv; v += 8) {
+    const size_t row = (size_t)(row0 + v);
+    float acc = 0;
+    for (int wi = lane; wi < KW; wi += 32) {
+      const uint word = kw[row * KW + wi];
+      const int g = (wi * 8) >> 6;
+      const float sc = float(ks[row * KG + g]), bi = float(kb[row * KG + g]);
+      for (int j = 0; j < 8; j++) acc += (sc * float((word >> (4 * j)) & 15u) + bi) * o[wi * 8 + j];
+    }
+    acc = simd_sum(acc);
+    if (lane == 0) {
+      const size_t i = (size_t)r * a.H * a.dv + h * a.dv + v;
+      out[i] = bfloat(acc * sigm(float(gate[i])));
+    }
+  }
+}

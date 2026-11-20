@@ -71,8 +71,18 @@ struct IhcSpec { int D; float eps_norm, eps_hc, mag; };
 struct IhcWeights { BufRef fn, base, scale; };
 struct Ihc {
   IhcSpec sp;
+  BufRef part;        // [rows][16][9] partials for the split path (steps of <= part_rows rows)
+  int part_rows = 0;
+  void reserve(OpCtx& c, int rows) { part_rows = rows; part = c.scratch((size_t)rows * 16 * 9 * 4); }
   void pre(Enc& e, const BufRef& X, const IhcWeights& w, const BufRef& out, const BufRef& post, int R, int M = 8) const {
     HyHc a{R, sp.D, M, 0, sp.eps_norm, sp.eps_hc, sp.mag, 0};
+    if (part.buf && R <= part_rows) {  // decode-shaped: 16 partial threadgroups per row, then a finish per row
+      e.k("hy_hcp_part").buf(0, X).buf(1, w.fn).buf(2, part).args(3, a);
+      e.groups(S3(16, R), S3(256));
+      e.k("hy_hcp_fin").buf(0, X).buf(1, part).buf(2, w.base).buf(3, w.scale).buf(4, out).buf(5, post).args(6, a);
+      e.groups(S3(R), S3(256));
+      return;
+    }
     e.k("hy_hc_pre").buf(0, X).buf(1, w.fn).buf(2, w.base).buf(3, w.scale).buf(4, out).buf(5, post).args(6, a);
     e.groups(S3(R), S3(256));
   }
@@ -137,13 +147,13 @@ class LatentMqa {
     const int R = st.R;
     HyMla a = args(R, H, ks, sp.scale);
     HyStep sa = st.args();
-    e.k("hy_q_absorb").buf(0, qb).buf(1, w.kv_b.q.wq).buf(2, w.kv_b.q.s).buf(3, w.kv_b.q.b).buf(4, Q).buf(5, st.rpos)
+    e.k("hy_q_absorb2").buf(0, qb).buf(1, w.kv_b.q.wq).buf(2, w.kv_b.q.s).buf(3, w.kv_b.q.b).buf(4, Q).buf(5, st.rpos)
         .buf(6, inv).args(7, a);
-    e.groups(S3(H, R), S3(128));
+    e.groups(S3(H, R), S3(64));
     e.k("hy_lmqa").buf(0, Q).buf(1, cache).buf(2, O).buf(3, w.sinks).buf(4, st.rseq).buf(5, st.rpos).buf(6, st.btab)
         .buf(7, ks.mode == 2 ? ks.sel : st.rpos).buf(8, ks.mode == 2 ? ks.selc : st.rpos).args(9, a).args(10, sa);
     e.groups(S3(H, R), S3(256));
-    e.k("hy_v_gate").buf(0, O).buf(1, w.kv_b.q.wq).buf(2, w.kv_b.q.s).buf(3, w.kv_b.q.b).buf(4, gt).buf(5, vo).args(6, a);
+    e.k("hy_v_gate2").buf(0, O).buf(1, w.kv_b.q.wq).buf(2, w.kv_b.q.s).buf(3, w.kv_b.q.b).buf(4, gt).buf(5, vo).args(6, a);
     e.groups(S3(H, R), S3(256));
     mm(g, e, vo, w.o.q, ob, R);
     rmsnorm(e, "bbb", ob, w.post_norm, out, R, sp.D, sp.eps);
@@ -228,12 +238,12 @@ struct MoeWeights {
 class MoeOp {
  public:
   MoeSpec sp;
-  BufRef ridx, rw, sg, su, sa, sh, lin, acc, accb, ro, rows, wts, xg, gug, act, yg;
+  BufRef rlog, ridx, rw, sg, su, sa, sh, lin, acc, accb, ro, rows, wts, xg, gug, act, yg;
   int maxR = 0;
   void reserve(OpCtx& c, int rows_) {
     maxR = rows_;
     const size_t R = rows_, P = R * sp.K;
-    ridx = c.scratch(P * 4), rw = c.scratch(P * 4);
+    ridx = c.scratch(P * 4), rw = c.scratch(P * 4), rlog = c.scratch(R * sp.E * 4);
     sg = c.scratch(R * sp.I * 2), su = c.scratch(R * sp.I * 2), sa = c.scratch(R * sp.I * 2), sh = c.scratch(R * sp.D * 2);
     lin = c.scratch(R * sp.L * 2), acc = c.scratch(R * sp.L * 4), accb = c.scratch(R * sp.L * 2), ro = c.scratch(R * sp.D * 2);
     rows = c.scratch(P * 4), wts = c.scratch(P * 4), xg = c.scratch(P * sp.L * 2), gug = c.scratch(P * 2 * sp.I * 2);
@@ -242,7 +252,9 @@ class MoeOp {
   // Part 1 (one command buffer): router, shared expert, latent down projection.
   void route(Gpu& g, Enc& e, const BufRef& xn, const MoeWeights& w, int R) {
     HyMoe a{R, sp.D, sp.E, sp.K, sp.I, 0, 0, 0, sp.scale, sp.limit};
-    e.k("hy_router").buf(0, xn).buf(1, w.router).buf(2, w.bias).buf(3, ridx).buf(4, rw).args(5, a);
+    e.k("hy_rlog").buf(0, xn).buf(1, w.router).buf(2, rlog).args(3, a);
+    e.groups(S3((sp.E + 7) / 8, R), S3(256));
+    e.k("hy_rsel").buf(0, rlog).buf(1, w.bias).buf(2, ridx).buf(3, rw).args(4, a);
     e.groups(S3(R), S3(256));
     mm(g, e, xn, w.sh_g.q, sg, R);
     mm(g, e, xn, w.sh_u.q, su, R);

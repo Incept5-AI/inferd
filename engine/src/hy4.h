@@ -56,6 +56,7 @@ struct Hy4 {
   BufRef inv_sparse, inv_swa;  // rope inverse frequencies (32 each)
   BufRef xc, xn, br, post, mlp_g, mlp_u, mlp_a, mlp_d, eb, ev, ek;
   std::vector<float> eh;  // Engram rows on the host [R][1536]
+  BufRef head_h, head_hn, head_lg;
   const Checkpoint* ck = nullptr;
 
   Hy4(Gpu& g, const Checkpoint& ckp) : g(g), c(g), ck(&ckp) {
@@ -237,6 +238,7 @@ struct Hy4 {
     lmqa.reserve(c, rows, std::max(H, Hswa));
     idx.reserve(c, rows, max_ctx);
     moe_op.reserve(c, rows);
+    ihc.reserve(c, std::min(rows, 64));
     const size_t R = rows;
     xc = c.scratch(R * D * 4), xn = c.scratch(R * D * 2), br = c.scratch(R * D * 2), post = c.scratch(R * 16);
     mlp_g = c.scratch(R * inter * 2), mlp_u = c.scratch(R * inter * 2), mlp_a = c.scratch(R * inter * 2);
@@ -331,17 +333,40 @@ struct Hy4 {
 
   // Logits (f32, V) of row `row` of X: hc_head, final norm (f32), lm_head in fp32.
   std::vector<float> head(const BufRef& X, int row) {
-    BufRef h = c.scratch((size_t)D * 4), hn = c.scratch((size_t)D * 4), lg = c.scratch((size_t)V * 4);
+    if (!head_h.buf) head_h = c.scratch((size_t)D * 4), head_hn = c.scratch((size_t)D * 4), head_lg = c.scratch((size_t)V * 4);
+    const BufRef &h = head_h, &hn = head_hn, &lg = head_lg;
+    c.label = "head";
     c.run([&](Enc& e) {
       ihc.pre(e, X.at((size_t)row * 4 * D * 4), head_hc, h, post, 1, 4);
       ops::rmsnorm(e, "fbf", h, final_norm, hn, 1, D, eps);
       HyEw a{1, D, V, 0, 0};
-      e.k("hy_lmhead").buf(0, hn).buf(1, lm_head.q.wq).buf(2, lm_head.q.s).buf(3, lm_head.q.b).buf(4, lg).args(5, a);
+      e.k("hy_lmhead2").buf(0, hn).buf(1, lm_head.q.wq).buf(2, lm_head.q.s).buf(3, lm_head.q.b).buf(4, lg).args(5, a);
       e.groups(S3((V + 7) / 8, 1), S3(256));
     });
     std::vector<float> out(V);
     memcpy(out.data(), lg.ptr<float>(), (size_t)V * 4);
     return out;
+  }
+
+  // ---- Resident mode: every layer loaded once; per-layer paged caches shared by all sequences (block ids global).
+  std::vector<Layer> layers;
+  std::vector<LayerCache> caches;
+  int nl_res = 0;
+  void load_all(int nl) {
+    nl_res = nl;
+    const double t0 = ops::OpCtx::wall();
+    for (int i = 0; i < nl; i++) layers.push_back(load_layer(i));
+    fprintf(stderr, "hy4: %d layers resident in %.1f s, %.1f GiB allocated\n", nl, ops::OpCtx::wall() - t0,
+            g.dev.currentAllocatedSize / 1073741824.0);
+  }
+  void alloc_caches(int total_blocks) {
+    for (int i = 0; i < nl_res; i++) caches.push_back(alloc_cache(total_blocks, sparse[i]));
+  }
+  // One step through every resident layer; X [R][4][D] f32 holds the step's rows (embedded here).
+  void step(const std::vector<ops::SeqWork>& w, const BufRef& X) {
+    st.fill(w, pad_id, image_id, video_id);
+    embed_rows(X);
+    for (int i = 0; i < nl_res; i++) layer(i, layers[i], X, caches[i], w);
   }
 
   // Layer-streaming forward (gates on a machine that cannot hold the model): each layer is loaded into one arena, run
