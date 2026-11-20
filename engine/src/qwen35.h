@@ -33,26 +33,15 @@ static int gpu_cores() {
 #include "moe.h"
 #include "qwen4.h"
 #include "core/config.h"
+#include "ops/linear.h"
 
 // Argument structs; must match kernels/core.metal.
-struct GemmArgs { int M, N, K, xr = 0; };  // xr: XOR mask for flipped 4-bit nibbles (W4A8)
 struct EmbedArgs { int D; };
 struct NormArgs { int D, in_stride, out_stride; float eps; };
 struct GdnArgs { int S, Hk, Hv, Dk, Dv, conv_dim, proj_stride; float eps; int verify; int sig = 0; };  // sig: sigmoid output gate (Flash-Next)
 struct CapArgs { int H, stride, col0; };
 struct ReplayArgs { int conv_dim, Hk, Hv, Dk, Dv; };
 struct GatherKvArgs { int HD, n, max_blocks, seq, Dh, ns; };
-// MLX steel GEMMSpiltKParams (sic, steel/gemm/params.h)
-struct MlxSplitKParams {
-  int M, N, K, lda, ldb, ldc, tiles_n, tiles_m, split_k_partitions, split_k_partition_stride, split_k_partition_size,
-      swizzle_log, gemm_k_iterations_aligned;
-};
-// MLX steel GEMMParams (steel/gemm/params.h)
-struct MlxGemmParams {
-  int M, N, K, lda, ldb, ldd, tiles_n, tiles_m;
-  int64_t batch_stride_a, batch_stride_b, batch_stride_d;
-  int swizzle_log, gemm_k_iterations_aligned, batch_ndim;
-};
 struct GateArgs { int Hq, Dh, row0, proj_stride, gated; };
 // MLX steel AttnParams (third_party/mlx/.../steel/attn/params.h)
 struct MlxAttnParams {
@@ -62,22 +51,13 @@ struct MlxAttnParams {
   int64_t Q_strides[3], K_strides[3], V_strides[3], O_strides[3];
   int window = 0;  // patched steel_attention_nax.h: sliding window
 };
-struct ActArgs { int I; };
-struct SplitArgs { int M, N, K, k_len; };
-struct ReduceArgs { int M, N, S, add; };
 struct SplitRed { int M, N, S; };
-struct QmstArgs { int M, N, K, steps, split, spread; };
-struct A8Args { int M, K; };
-struct W4A8Args { int M, N, K, gps, split; };
-struct FlipArgs { uint32_t n32, mask; };
 struct GqaArgs { int T, Hq, Hkv, Dh, max_blocks, splits, chunk, proj_stride; float scale; int qtiles = 1;
                  int own_splits = 0; int ns = 0; int win = 0; int gated = 1; };  // ns: slots per KV head plane (n_blocks * KV_BLOCK)  // own_splits > 0: cascade step, slots [own_splits, splits) hold shared-prefix partials
 constexpr int kAttnPartRows = 8192;
 // T * splits capacity of the attention partials; kVTopShards moved to step_dev.h
 struct AttnArgs { int B, Hq, Hkv, Dh, rot, proj_stride, max_blocks; float eps, theta, scale; int ns;
                   int qs = 0, koff = 0, voff = 0, rpair = 0, rden = 0, vnorm = 0; };  // set per layer in encode_step
-constexpr int kSplitRows = 1024;
-constexpr int kSplitMaxN = 34816;  // widest output the split-K scratch is sized for (pmax)
 
 struct Qwen35Config {
   // Kernel capacities the config is checked against (validate; Codex review 2026-11-04, R02). weights_test covers the
@@ -502,22 +482,8 @@ struct Qwen35 : Model, StepHooks, core::RowTiling {
   BufRef qpack;  // packed verify queries for attn_mpp
   BufRef qscale;  // IQ: per packed row query scales
   BufRef kbeg, shrow, sh_rows_t, sh_rows_j, sh_tinfo, qpack_sh;  // cascade attention scratch
-  BufRef a8u, a8x;  // W4A8 activation scratch: uint8 [T, Kmax] and float2 (scale, sum) [T, Kmax/64]
-  int a8_kmax = 0;  // Kmax the scratch is sized for (reserve_a8 grows it for wider GEMMs, e.g. the drafter's fc)
-  // Grow the W4A8 activation scratch for a GEMM of K columns over up to max_tokens rows. The DFlash2 drafter's fc
-  // has K = 5 x hidden = 25,600 > the target's widest (17,408): until 2026-11-01 its context append overflowed
-  // a8u/a8x whenever it ran more than ~0.68 x max_tokens rows (a prompt's prefill chunk), corrupting the context
-  // ring with NaN; on the M4 Pro this drafted junk (1.0 tokens/cycle) and the server emitted garbage.
-  void reserve_a8(int K) {
-    if (!use_w4a8 || K <= a8_kmax) return;
-    g.release(a8u.buf);  // with a residency set the replaced scratch would stay allocated (refactor P1)
-    g.release(a8x.buf);
-    a8u = g.alloc((size_t)max_tokens * K);
-    a8x = g.alloc((size_t)max_tokens * (K / 64) * 8);
-    a8_kmax = K;
-  }
   BufRef rlog, ridx, rw, rsg, egu_out, eact, edown_out, sh_out, moffs, mperm, minv, mxs;  // MoE scratch
-  BufRef x, xn, tmp, splitk, attn_part, proj, conv_out, gbuf, betabuf, ybuf, act, qbuf;  // logits: StepDev
+  BufRef x, xn, tmp, attn_part, proj, conv_out, gbuf, betabuf, ybuf, act, qbuf;  // logits: StepDev
   // Step inputs and verify outputs (tok .. out_row, spec .. emit, samp .. vhost, rpos/ext/xin, logits, the tree
   // inputs): StepDev. Here: captured hidden states [T, n_cap * hidden] and the per-GDN-layer verify tapes.
   BufRef hcap;
@@ -581,12 +547,12 @@ struct Qwen35 : Model, StepHooks, core::RowTiling {
     // logit gates; speed: 16k prefill 1,039 tok/s with int8 vs 727 without (results/glm53-prefill-2026-11-20).
     if (cfg.glm) {
       const bool a8 = knob::i(KN::GLM_A8) != 0;
-      if (!knob::set(KN::W4A8)) use_w4a8 = a8;
-      if (!knob::set(KN::QA8) && !a8) qa8_on = 0;
-      if (!knob::set(KN::PF8)) pf8_on = 0;
-      knob::note(KN::W4A8, use_w4a8, !knob::set(KN::W4A8));
-      if (qa8_on >= 0) knob::note(KN::QA8, qa8_on, !knob::set(KN::QA8));
-      knob::note(KN::PF8, pf8_on, !knob::set(KN::PF8));
+      if (!knob::set(KN::W4A8)) lin.use_w4a8 = a8;
+      if (!knob::set(KN::QA8) && !a8) lin.qa8_on = 0;
+      if (!knob::set(KN::PF8)) lin.pf8_on = 0;
+      knob::note(KN::W4A8, lin.use_w4a8, !knob::set(KN::W4A8));
+      if (lin.qa8_on >= 0) knob::note(KN::QA8, lin.qa8_on, !knob::set(KN::QA8));
+      knob::note(KN::PF8, lin.pf8_on, !knob::set(KN::PF8));
       glm_a8 = a8;
     }
     knobs();
@@ -643,12 +609,13 @@ struct Qwen35 : Model, StepHooks, core::RowTiling {
     x = g.alloc((size_t)B * H * 2);
     xn = g.alloc((size_t)B * H * 2);
     tmp = g.alloc((size_t)B * H * 2);
-    splitk = g.alloc((size_t)kSplitRows * pmax * 4);  // split-K float partials, S * M <= kSplitRows
-    if (use_w4a8) {
+    lin.tmp = tmp;  // mode 1 results on the qmm paths go through it
+    lin.splitk = g.alloc((size_t)kSplitRows * pmax * 4);  // split-K float partials, S * M <= kSplitRows
+    if (lin.use_w4a8) {
       const int kmax = std::max(amax, H);
-      a8u = g.alloc((size_t)B * kmax);
-      a8x = g.alloc((size_t)B * (kmax / 64) * 8);
-      a8_kmax = kmax;
+      lin.a8u = g.alloc((size_t)B * kmax);
+      lin.a8x = g.alloc((size_t)B * (kmax / 64) * 8);
+      lin.a8_kmax = kmax;
       flip_weights();
     }
     if (!g.nax) {
@@ -660,10 +627,10 @@ struct Qwen35 : Model, StepHooks, core::RowTiling {
       // simdgroup qmm (kernels/mlx_qmm_sg.metal, what mlx_lm runs on these GPUs); 10 and 11 with SG_TILES=0. matmul2d's
       // int8 path is emulated on Apple9, so W4A8 is unused by default (w4a8_max = SG_MIN below); SG_MIN=0 routes the
       // rows above WIDE_MAX back to W4A8.
-      if (!knob::set(KN::W4A8_MAX)) w4a8_max = sg_min > 0 ? sg_min : 1 << 30;
+      if (!knob::set(KN::W4A8_MAX)) lin.w4a8_max = lin.sg_min > 0 ? lin.sg_min : 1 << 30;
       if (!knob::set(KN::FLASH_ROWS)) flash_rows = 1 << 30;
       if (!knob::set(KN::CHUNK_TILE_MAX)) chunk_tile_max = 1 << 30;
-      knob::note(KN::W4A8_MAX, w4a8_max, !knob::set(KN::W4A8_MAX));
+      knob::note(KN::W4A8_MAX, lin.w4a8_max, !knob::set(KN::W4A8_MAX));
       knob::note(KN::FLASH_ROWS, flash_rows, !knob::set(KN::FLASH_ROWS));
       knob::note(KN::CHUNK_TILE_MAX, chunk_tile_max, !knob::set(KN::CHUNK_TILE_MAX));
     }
@@ -1220,24 +1187,14 @@ struct Qwen35 : Model, StepHooks, core::RowTiling {
 
   void reset_slot(int s) { cache.zero_slot(s); }
 
-  // M <= qmv_max: our matvec (weights reused across R rows). Larger M: MLX's NAX matmul (third_party/mlx),
-  // which has no residual epilogue, so mode 1 goes through `tmp` plus an add.
-  int qmv_max = knob::i(KN::QMV_MAX);
-  int qmv_rows = knob::i(KN::QMV_ROWS);
-  int qmvt_max = knob::i(KN::QMVT_MAX);  // qmvt4 is slower than MLX's qmm so far
-  // W4A8 (kernels/w4a8.metal): 4-bit weights x int8 activations on the integer tensor path for every GEMM with
-  // M > qmv_max. W4A8=0 turns it off (bf16 activations through MLX's qmm, weights left unflipped).
-  bool use_w4a8 = knob::on(KN::W4A8);
-  int w4a8_max = knob::i(KN::W4A8_MAX);  // M >= this: MLX qmm (flip-aware; faster from ~256 rows)
-  int sg_bm = knob::i(KN::SG_BM), sg_bk = knob::i(KN::SG_BK),
-      sg_bn = knob::i(KN::SG_BN), sg_w = knob::i(KN::SG_W);  // mlx_qmm_sg tile shape (variants in mlx_qmm_sg.metal)
-  // SG_TILES (no neural accelerators; on since 2026-11-15, 0 = the 0.4.2 routing): row tiles in 8-row steps from 6
-  // rows (sg_tile below), so qmv_wide keeps 1..5 rows and mlx_qmm_sg starts at 6. Measured on an M3 Max only (30
-  // cores), so the default is on up to 40 GPU cores: the 0.4.2 thresholds were set on an 80-core M3 Ultra, where one
-  // 8-row tile of a narrow output is too few threadgroups to judge from here (SG_TILES=1 tries it there).
-  int sg_tiles = knob::i(KN::SG_TILES, g.cores <= 40);
-  int sg_min = knob::i(KN::SG_MIN, sg_tiles ? 6 : 11);  // no neural accelerators: M >= this goes to mlx_qmm_sg
-  // (bf16 activations, tile by sg_tile): faster than W4A8 from 12 rows on M3 Ultra and ~13x lower KL on the logits
+  // GEMM routing and its scratch (src/ops/linear.h, refactor P11b): every linear of the model runs through lin. Declared
+  // here, where its knob-reading members were, so they are read in the same order as before.
+  LinearOps lin{OpCtx{g, max_tokens}, cfg.qwen4};
+  void gemm(Enc& e, const BufRef& A, const QLinear& W, const BufRef& C, int M, int mode, bool defer = false) {
+    if (!on("gemm")) return;
+    lin.gemm(e, A, W, C, M, mode, defer);
+  }
+  int fill_rows(int T) const override { return lin.fill_rows(T); }
   void flip_weights() {
     std::vector<QLinear*> ws = {&lm_head};
     for (auto& l : L) for (QLinear* q : {&l.in_proj, &l.out_proj, &l.gate_up, &l.down}) ws.push_back(q);
@@ -1246,549 +1203,30 @@ struct Qwen35 : Model, StepHooks, core::RowTiling {
       for (QLinear* q : {&mtp_ly.in_proj, &mtp_ly.out_proj, &mtp_ly.gate_up, &mtp_ly.down, &mtp_fc_e, &mtp_fc_h}) ws.push_back(q);
     for (auto& l : L) if (l.has_qsa && !l.iproj_fused) ws.push_back(&l.iproj);  // fused: flipped with in_proj
     if (has_mtp && mtp_ly.has_qsa && !mtp_ly.iproj_fused) ws.push_back(&mtp_ly.iproj);
-    flip(ws);
+    lin.flip(ws);
     // not the lm_head. Flash-Next's hyper-connection / PLE projections stay on MLX's qmm (PF8_HC=1 adds them): no speed
     // gain at 16k (4,638 vs 4,681 tok/s) and the 32k tail moved to KL 0.0248 (base 0.0205).
-    pf8_list.assign(ws.begin() + 1, ws.end());
+    lin.pf8_list.assign(ws.begin() + 1, ws.end());
     if (knob::on(KN::PF8_HC))
-      for (auto& l : L) for (QLinear* q : {&l.ahc.dn, &l.ahc.up, &l.mhc.dn, &l.mhc.up, &l.ple_kv}) if (q->N > 0) pf8_list.push_back(q);
-    if (qa8_on < 0 && !pf8_defer) qa8_on = qa8_auto();  // tools; the server decides the same way (tools/server.mm)
-    if (pf8_on < 0 && !pf8_defer)  // tools; Flash-Next opt-in (PF8=1), as in the server; off where QA8 is on
-      pf8_on = !cfg.qwen4 && g.nax && qa8_on <= 0 && g.dev.recommendedMaxWorkingSetSize >= (uint64_t)40 << 30;
-    if (!pf8_defer) {  // the resolved auto values (the server notes its own decisions)
-      knob::note(KN::QA8, qa8_on, !knob::set(KN::QA8));
-      knob::note(KN::PF8, pf8_on, !knob::set(KN::PF8));
+      for (auto& l : L) for (QLinear* q : {&l.ahc.dn, &l.ahc.up, &l.mhc.dn, &l.mhc.up, &l.ple_kv}) if (q->N > 0) lin.pf8_list.push_back(q);
+    if (lin.qa8_on < 0 && !lin.pf8_defer) lin.qa8_on = lin.qa8_auto();  // tools; the server decides the same way (tools/server.mm)
+    if (lin.pf8_on < 0 && !lin.pf8_defer)  // tools; Flash-Next opt-in (PF8=1), as in the server; off where QA8 is on
+      lin.pf8_on = !cfg.qwen4 && g.nax && lin.qa8_on <= 0 && g.dev.recommendedMaxWorkingSetSize >= (uint64_t)40 << 30;
+    if (!lin.pf8_defer) {  // the resolved auto values (the server notes its own decisions)
+      knob::note(KN::QA8, lin.qa8_on, !knob::set(KN::QA8));
+      knob::note(KN::PF8, lin.pf8_on, !knob::set(KN::PF8));
     }
-    if (pf8_on > 0) pf8_prepare(pf8_list);
-    if (qa8_on > 0) qa8_prepare();
-    if (!pf8_defer) log_gemm_paths();  // the server logs once it has decided PF8
+    if (lin.pf8_on > 0) lin.pf8_prepare(lin.pf8_list);
+    if (lin.qa8_on > 0) lin.qa8_prepare();
+    if (!lin.pf8_defer) log_gemm_paths();  // the server logs once it has decided PF8
   }
   // One line naming the resolved activation precision of every GEMM path: the evidence for an "exact path" run
   // (W4A8=0 QA8=0 MOE_QA8=0 PF8=0 -> every int8-activation path off, bf16 activations everywhere).
   void log_gemm_paths() const {
-    const bool w4a8 = use_w4a8, moeqa8 = moe_qa8 && qa8_on > 0;
+    const bool w4a8 = lin.use_w4a8, moeqa8 = moe_qa8 && lin.qa8_on > 0;
     fprintf(stderr, "inferd: gemm paths: W4A8 %s, QA8 %s, MOE_QA8 %s, PF8 %s -> activations %s\n", w4a8 ? "on" : "off",
-            qa8_on > 0 ? "on" : "off", moeqa8 ? "on" : "off", pf8_on > 0 ? "on" : "off",
-            w4a8 || qa8_on > 0 || moeqa8 || pf8_on > 0 ? "int8 on some paths (approximate)" : "bf16 everywhere (exact)");
-  }
-  // QA8 auto: on with neural accelerators for the 27B-class models unless PF8 is forced (PF8=1). It beats both MLX's
-  // bf16 qmm and PF8 on the Studio (16k prefill 1,842 / 2,432 / 2,680 tok/s) without PF8's int8 copies, so an auto
-  // PF8 stays off where QA8 is on.
-  // Needs the flipped 4-bit linears flip_weights lists (W4A8=0 skips it, and an 8-bit checkpoint has none): auto is off.
-  int qa8_auto() const {
-    bool has4 = false;
-    for (const QLinear* q : pf8_list) has4 |= q->bits == 4 && q->K % 256 == 0;
-    return g.nax && !cfg.qwen4 && pf8_on <= 0 && has4 ? 1 : 0;
-  }
-  // PF8 (kernels/pf8.metal, engine-pf 2026-11-02): for steps of >= PF8_MIN rows (default 512) the linears run as
-  // one int8 x int8 matmul2d over all of K on Hadamard-rotated, per-row-scaled copies (activations rotated and
-  // quantized per row per step). The copies are built at load (int8: 2x the 4-bit weights' bytes: 27B +22.7 GiB,
-  // Flash-Next ~+3 GiB). Default (server, tools/server.mm): auto for the 27B-class models (on when the KV pool left after
-  // the copies still holds max_running x max_ctx; tools: on with >= 40 GiB working set), OFF for Flash-Next (PF8=1
-  // enables it: +9% prefill, but its 32k tail moved to KL 0.0229 vs 0.0205). PF8=0 / PF8=1 override. Studio 16k: 27B
-  // 1,841 -> 2,555 tok/s, Flash-Next 4,279 -> 4,677; M5 Pro 8k: 27B 424-463 -> 823-837 (2 Nov 2026).
-  int pf8_on = knob::i(KN::PF8);  // -1: auto (the server decides by KV room; tools by machine)
-  static inline bool pf8_defer = false;  // set by the server before construction: leave an auto PF8 undecided
-  std::vector<QLinear*> pf8_list;
-  // K <= 32,768: pf8_act holds two 512-blocks per simdgroup and launches at most 32 simdgroups (R02 audit)
-  bool pf8_eligible(const QLinear* q) const {
-    return (q->bits == 4 || q->bits == 8) && q->K % 512 == 0 && q->K <= 32768 && !q->ldk && q->N > 0;
-  }
-  size_t pf8_estimate() const {  // bytes pf8_prepare would allocate
-    size_t b = 0;
-    int mk = 0;
-    for (const QLinear* q : pf8_list)
-      if (pf8_eligible(q) && q->r8.buf == nil) { b += (size_t)q->N * q->K + (size_t)q->N * 4; mk = std::max(mk, q->K); }
-    return b + (size_t)max_tokens * mk + (size_t)max_tokens * 4;
-  }
-  int pf8_min = knob::i(KN::PF8_MIN);
-  int pf8_tile = knob::i(KN::PF8_TILE);  // 0: 128x128 (8 simdgroups), 1: 64x128, 2: 128x64
-  BufRef pf8_sgn, pf8_a, pf8_sx;
-  int pf8_maxk = 0;
-  size_t pf8_bytes = 0;
-  void pf8_prepare(const std::vector<QLinear*>& ws) {
-    if (pf8_sgn.buf == nil) {
-      pf8_sgn = g.alloc(512 * 4);
-      uint32_t h = 0x9E3779B9u;  // fixed signs (xorshift)
-      for (int i = 0; i < 512; i++) {
-        h ^= h << 13; h ^= h >> 17; h ^= h << 5;
-        pf8_sgn.ptr<float>()[i] = (h >> 7) & 1 ? 1.f : -1.f;
-      }
-    }
-    id<MTLCommandBuffer> cb = [g.queue commandBuffer];
-    Enc e(g, cb);
-    for (QLinear* q : ws) {
-      if (!pf8_eligible(q) || q->r8.buf != nil) continue;
-      id<MTLBuffer> b = g.alloc((size_t)q->N * q->K + (size_t)q->N * 4);
-      q->r8 = BufRef(b, 0);
-      q->r8s = BufRef(b, (size_t)q->N * q->K);
-      pf8_bytes += (size_t)q->N * q->K + (size_t)q->N * 4;
-      struct { int K, bits, xr; } a{q->K, q->bits, q->flipped ? (q->bits == 4 ? 8 : 0x80) : 0};
-      e.k("pf8_wrot").buf(0, q->wq).buf(1, q->s).buf(2, q->b).buf(3, pf8_sgn).buf(4, q->r8).buf(5, q->r8s).args(6, a);
-      e.groups(S3(q->N), S3(32 * std::min(16, q->K / 512)));
-      pf8_maxk = std::max(pf8_maxk, q->K);
-    }
-    e.end();
-    [cb commit];
-    [cb waitUntilCompleted];
-    if (pf8_maxk) {
-      pf8_a = g.alloc((size_t)max_tokens * pf8_maxk);
-      pf8_sx = g.alloc((size_t)max_tokens * 4);
-    }
-  }
-  bool pf8_route(const QLinear& W, int M) const {
-    return pf8_on > 0 && W.r8.buf != nil && M >= pf8_min && M <= max_tokens && !a8_ready && W.K <= pf8_maxk && W.K % 512 == 0 && g.nax;
-  }
-  void pf8(Enc& e, const BufRef& A, const QLinear& W, const BufRef& C, int M, int mode) {
-    const int nb = W.K / 512, nsg = std::min(32, (nb + 1) / 2);
-    struct { int K, lda; } aa{W.K, W.K};
-    e.k("pf8_act").buf(0, A).buf(1, pf8_sgn).buf(2, pf8_a).buf(3, pf8_sx).args(4, aa);
-    e.groups(S3(M), S3(32 * nsg));
-    struct { int M, N, K, ldc; } ga{M, W.N, W.K, W.N};
-    const int TM = pf8_tile == 1 ? 64 : 128, TN = pf8_tile == 2 ? 64 : 128, NS = pf8_tile == 0 ? 8 : 4;
-    char nm[32];
-    snprintf(nm, sizeof nm, "pf8_%dx%ds%d_m%d", TM, TN, NS, mode);
-    e.k(nm).buf(0, pf8_a).buf(1, W.r8).buf(2, pf8_sx).buf(3, W.r8s).buf(4, C).args(5, ga);
-    e.groups(S3((M + TM - 1) / TM, (W.N + TN - 1) / TN), S3(32 * NS));
-  }
-  // QA8 (kernels/qa8.metal, engine-a8 2026-11-04; after oMLX 0.7.4's oq_a8_nax, Apache-2.0): prefill GEMMs of >= QA8_MIN
-  // rows as int8 activations (one scale per row per 64-group, as W4A8) x the checkpoint's own packed 4-bit weights,
-  // decoded in registers into 16x32x16 int8 matmul2d fragments. No weight copy (PF8 needs +22.7 GiB on the 27B).
-  // QA8=0/1 forces; -1 = auto (decided by the server / the tools in qa8_auto). PF8 takes precedence where it is on.
-  // Not for Flash-Next (qwen4: mixed 4/8-bit, PF8 cost it quality there; not gated).
-  int qa8_on = knob::i(KN::QA8);
-  int qa8_min = knob::i(KN::QA8_MIN);
-  int qa8_tile = knob::i(KN::QA8_TILE);  // index into kQa8Tiles; -1: per machine
-  int qa8_rf = knob::i(KN::QA8_RF);         // 1: row tiles fastest (weight tile shared), 0: columns
-  static constexpr int kQa8Tiles[][2] = {{1, 2}, {2, 2}, {4, 2}, {2, 4}, {4, 4}, {1, 4}, {8, 2}};  // (WM, WN): 32 WM x 32 WN
-  BufRef qa8u, qa8x;
-  int qa8_kmax = 0;
-  bool qa8_route(const QLinear& W, int M) const {
-    return qa8_on > 0 && g.nax && !cfg.qwen4 && W.bits == 4 && !W.ldk && W.K % 256 == 0 && W.N % 32 == 0 && M >= qa8_min &&
-           M <= max_tokens && !a8_ready && W.K <= qa8_kmax;
-  }
-  void qa8_prepare() {  // activation scratch for the widest 4-bit linear (int8 [T, K] + float2 [K/64, T])
-    int mk = 0;
-    for (QLinear* q : pf8_list) if (q->bits == 4) mk = std::max(mk, q->K);
-    if (mk <= qa8_kmax) return;
-    qa8u = g.alloc((size_t)max_tokens * mk);
-    qa8x = g.alloc((size_t)max_tokens * (mk / 64) * 8);
-    qa8_kmax = mk;
-  }
-  size_t qa8_bytes() const { return (size_t)max_tokens * qa8_kmax + (size_t)max_tokens * (qa8_kmax / 64) * 8; }
-  void qa8(Enc& e, const BufRef& A, const QLinear& W, const BufRef& C, int M, int mode) {
-    struct { int M, K, lda; } qa{M, W.K, W.K};
-    e.k("qa8_quant").buf(0, A).buf(1, qa8u).buf(2, qa8x).args(3, qa);
-    e.threads(S3(W.K / 64 * 32, M), S3(256));
-    // Default tile per GPU size, column tiles fastest (decode_test gemmcmp at 2,048 rows, x MLX's bf16 qmm; NOTES
-    // 2026-11-04): Studio (80 cores) 128x64 1.61 (field 1.40-1.61); M5 Pro (20) 64x64 1.60 (1.46-1.60); M6 (12) 64x64
-    // 2.22 (1.85-2.30; 128x64 is its worst). The tile does not change the results (each output's sums run in order).
-    const int ti = qa8_tile >= 0 && qa8_tile < (int)(sizeof kQa8Tiles / sizeof kQa8Tiles[0]) ? qa8_tile : g.cores >= 30 ? 2 : 1;
-    const bool rf = qa8_rf >= 0 ? qa8_rf : false;
-    const int WM = kQa8Tiles[ti][0], WN = kQa8Tiles[ti][1];
-    const int BM = 32 * WM, BN = 32 * WN, tm = (M + BM - 1) / BM, tn = (W.N + BN - 1) / BN;  // N % 32 == 0
-    struct { int M, N, K; uint32_t xr; int tiles_x; } ga{M, W.N, W.K, W.flipped ? 0x88888888u : 0u, tm};
-    char nm[40];
-    snprintf(nm, sizeof nm, "qa8_%dx%d_m%d_rf%d", WM, WN, mode, rf ? 1 : 0);
-    e.k(nm).buf(0, qa8u).buf(1, W.wq).buf(2, W.s).buf(3, W.b).buf(4, qa8x).buf(5, C).args(6, ga);
-    if (rf) e.groups(S3(tm * tn), S3(32 * WM * WN));
-    else e.groups(S3(tn, tm), S3(32 * WM * WN));
-  }
-  // Flip quantized weights in place for the integer tensor path (each underlying matrix exactly once).
-  // qmst (kernels/qmst.metal): small-batch 4-bit GEMM on repacked weights (QMST=1). The repack is a copy for now.
-  int qmst_on = knob::i(KN::QMST);  // off: in the server it cut 8k decode 189 -> 111 tok/s
-  int qmst_max = knob::i(KN::QMST_MAX);
-  void repack(const std::vector<QLinear*>& ws) {
-    for (QLinear* q : ws) {
-      if (q->bits != 4 || q->K % 64 || q->rp.buf != nil) continue;
-      const int N = q->N, K = q->K, KJ = K / 32, KG = K / 64, tiles = (N + 31) / 32;
-      q->rp = g.alloc((size_t)tiles * KJ * 32 * 16);
-      q->rsb = g.alloc((size_t)tiles * KG * 32 * 4);
-      const uint32_t* W = q->wq.ptr<uint32_t>();
-      const uint16_t *S = q->s.ptr<uint16_t>(), *B = q->b.ptr<uint16_t>();
-      uint32_t* P = q->rp.ptr<uint32_t>();
-      uint16_t* PS = q->rsb.ptr<uint16_t>();
-      const uint32_t xr = q->flipped ? 0x88888888u : 0;
-      dispatch_apply(tiles, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t t) {
-        for (int c = 0; c < 32; c++) {
-          const int n = std::min((int)t * 32 + c, N - 1);
-          for (int j = 0; j < KJ; j++)
-            for (int w = 0; w < 4; w++) P[(((size_t)t * KJ + j) * 32 + c) * 4 + w] = W[(size_t)n * (K / 8) + j * 4 + w] ^ xr;
-          for (int gg = 0; gg < KG; gg++) {
-            PS[(((size_t)t * KG + gg) * 32 + c) * 2] = S[(size_t)n * KG + gg];
-            PS[(((size_t)t * KG + gg) * 32 + c) * 2 + 1] = B[(size_t)n * KG + gg];
-          }
-        }
-      });
-    }
-  }
-  // lane4 (kernels/lane.metal, LANE=1): TensorFold-style small-batch GEMM on a repacked copy (experiment).
-  // Off by default: a win in decode_test on the M5 Max (40 cores) but slower on the M5 Ultra, and drafter acceptance
-  // fell on both (2.82 -> 2.33 tokens per cycle on the Studio). The copy is the 4-bit weights again (~15 GB).
-  int lane_on = knob::i(KN::LANE);
-  int lane_max = knob::i(KN::LANE_MAX);
-  int lane_min = knob::i(KN::LANE_MIN);  // 1-2 rows stay on qmv4 (faster in the full step)
-  int lane_sk = knob::i(KN::LANE_SK);  // 0: by the tile count
-  BufRef lane_xs;
-  void repack_lane(const std::vector<QLinear*>& ws) {
-    for (QLinear* q : ws) {
-      if (q->bits != 4 || q->K % 64 || q->lp.buf != nil) continue;
-      const int N = q->N, K = q->K, KG = K / 64, tiles = (N + 31) / 32;
-      q->lp = g.alloc((size_t)tiles * KG * 1024);
-      q->lsb = g.alloc((size_t)KG * N * 4);
-      q->sbn = N;
-      const uint32_t* W = q->wq.ptr<uint32_t>();
-      const uint16_t *S = q->s.ptr<uint16_t>(), *B = q->b.ptr<uint16_t>();
-      uint32_t* P = q->lp.ptr<uint32_t>();
-      uint16_t* SB = q->lsb.ptr<uint16_t>();
-      const uint32_t xr = q->flipped ? 0 : 0x88888888u;  // the copy is always flipped (signed int4 q - 8)
-      dispatch_apply(tiles, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t t) {
-        for (int c = 0; c < 32; c++) {
-          const int n = std::min((int)t * 32 + c, N - 1);
-          for (int gg = 0; gg < KG; gg++) {
-            for (int w = 0; w < 8; w++) P[(((size_t)t * KG + gg) * 32 + c) * 8 + w] = W[(size_t)n * (K / 8) + gg * 8 + w] ^ xr;
-            if ((int)t * 32 + c < N) {
-              SB[((size_t)gg * N + n) * 2] = S[(size_t)n * KG + gg];
-              SB[((size_t)gg * N + n) * 2 + 1] = B[(size_t)n * KG + gg];
-            }
-          }
-        }
-      });
-    }
-  }
-  bool lane_route(const QLinear& W, int M) const { return lane_on && W.lp.buf != nil && M > lane_min && M <= lane_max; }
-  void lane(Enc& e, const BufRef& A, const QLinear& W, const BufRef& C, int M, int mode) {
-    const int KG = W.K / 64, tiles = (W.N + 31) / 32;
-    int sk = lane_sk;
-    if (!sk) sk = tiles >= 1000 && tiles < 5000 ? 8 : 4;  // M5 Max, M=8: 4 simdgroups per tile ~508 GB/s, 8 on gate_up
-    struct { int M, K; } xa{M, W.K};
-    e.k("lane_xsum").buf(0, A).buf(1, lane_xs).args(2, xa);
-    e.threads(S3(KG * 32, M), S3(256));
-    struct { int M, N, K, SBN; } la{M, W.N, W.K, W.sbn};
-    const int rt = 1;
-    char name[32];
-    snprintf(name, sizeof name, "lane4_s%d_m%d_r%d", sk, mode, rt);
-    e.k(name).buf(0, A).buf(1, W.lp).buf(2, W.lsb).buf(3, lane_xs).buf(4, C).args(5, la);
-    e.groups(S3((M + 16 * rt - 1) / (16 * rt), tiles), S3(32 * sk));
-  }
-  bool qmst_route(const QLinear& W, int M) const { return qmst_on && W.rp.buf != nil && M > qmv_max && M <= qmst_max; }
-  void qmst(Enc& e, const BufRef& A, const QLinear& W, const BufRef& C, int M, int mode) {
-    static int nsg = knob::i(KN::QMST_NSG);
-    static int per_core = knob::i(KN::QMST_TGS);   // split K until this many TGs per core
-    static int spread = knob::i(KN::QMST_SPREAD);
-    const int KJ = W.K / 32, tgs = (W.N + 32 * nsg - 1) / (32 * nsg);
-    int S = 1;
-    if (mode != 2)
-      while (S < 8 && tgs * S < per_core * g.cores && KJ / (S * 2) >= 16 && S * 2 * M <= kSplitRows && W.N <= kSplitMaxN) S *= 2;
-    const int steps = (KJ + S - 1) / S;
-    QmstArgs a{M, W.N, W.K, steps, S, spread};
-    char name[32];
-    snprintf(name, sizeof name, "qmst_r%d_s%d_m%d", M <= 8 ? 8 : 16, nsg, S > 1 ? 3 : mode);
-    e.k(name).buf(0, A).buf(1, W.rp).buf(2, W.rsb).buf(4, S > 1 ? splitk : C).args(5, a);
-    e.groups(S3(tgs, 1, S), S3(32 * nsg));
-    if (S > 1) {
-      ReduceArgs ra{M, W.N, S, mode == 1};
-      e.k("splitk_reduce").buf(0, splitk).buf(1, C).args(2, ra);
-      e.threads(S3(W.N, M), S3(256));
-    }
-  }
-
-  void flip(const std::vector<QLinear*>& ws) {
-    if (qmst_on) repack(ws);
-    if (lane_on) { repack_lane(ws); if (lane_xs.buf == nil) lane_xs = g.alloc((size_t)256 * 512 * 4); }
-    if (!use_w4a8) return;
-    id<MTLCommandBuffer> cb = [g.queue commandBuffer];
-    Enc e(g, cb);
-    for (QLinear* q : ws) {
-      if ((q->bits != 4 && q->bits != 8) || q->K % 512 || q->flipped) continue;
-      FlipArgs a{(uint32_t)((size_t)q->N * q->K * q->bits / 32), q->bits == 4 ? 0x88888888u : 0x80808080u};
-      e.k("w_flip").buf(0, q->wq).args(1, a);
-      e.threads(S3(a.n32), S3(256));
-      q->flipped = true;
-    }
-    e.end();
-    [cb commit];
-    [cb waitUntilCompleted];
-  }
-  void w4a8(Enc& e, const BufRef& A, const QLinear& W, const BufRef& C, int M, int mode, bool defer = false) {
-    const int kg = W.K / 64;
-    if (!a8_ready) {
-      A8Args qa{M, W.K};
-      e.k("a8_quant").buf(0, A).buf(1, a8u).buf(2, a8x).args(3, qa);
-      e.threads(S3(kg * 32, M), S3(256));
-    }
-    a8_ready = false;
-    // Row tile 32, except 16 for M <= 16 (one 5-row verify block: 22.5 -> 20.4 ms per step, more threadgroups in
-    // flight on a bandwidth-bound shape). W4A8_TM / W4A8_TN to retest.
-    static int TMe = knob::i(KN::W4A8_TM);
-    static int TNe = knob::i(KN::W4A8_TN);
-    const int TM = TMe ? TMe : M <= 16 ? 16 : 32;
-    const int TN = TM == 16 ? TNe : 128, tn = (W.N + TN - 1) / TN, tm = (M + TM - 1) / TM, tiles = tn * tm;
-    int S = 1;
-    // Split K below 480 tiles on the 80-core Ultra; small GPUs have enough tiles sooner (M5 Pro best at 60-120,
-    // M6 best without splitting: 3 x cores = 36 skips N=5120's 40 tiles).
-    static int split_below = knob::i(KN::W4A8_SPLIT_TILES, g.cores >= 60 ? 480 : 3 * g.cores);
-    static int split_cape = knob::i(KN::W4A8_SPLIT_CAP);
-    // Fewer, larger splits pay off (Ultra, 8-row verify: cap 2560 -> 480 took the step 25.4 -> 24.2 ms; 40 rows best
-    // at 960). Scaled by core count: 6x / 12x cores.
-    const int split_cap = split_cape ? split_cape : (TM == 16 ? 6 : 12) * g.cores;
-    if (mode != 2 && tiles < split_below)  // narrow outputs (N=5120: 40 tiles per 32 rows) split K over groups
-      for (int c : {8, 4, 2})
-        if (kg % c == 0 && tiles * c <= split_cap && c * M <= kSplitRows && W.N <= kSplitMaxN) { S = c; break; }
-    W4A8Args a{M, W.N, W.K, kg / S, S};
-    char name[32];
-    static int NSGe = knob::i(KN::W4A8_NSG);  // simdgroups per tile (experiment)
-    static int NSGw = knob::i(KN::W4A8_NSGW);  // simdgroups for 32/64-row tiles (experiment)
-    const int NSG = W.bits != 4 ? 4 : TM == 16 ? NSGe : TM == 64 ? 8 : NSGw;
-    if (NSG != 4) snprintf(name, sizeof name, "w4a8_%dx%ds%d_m%d", TM, TN, NSG, S > 1 ? 3 : mode);
-    else snprintf(name, sizeof name, "w%da8_%dx%d_m%d", W.bits, TM, TN, S > 1 ? 3 : mode);
-    e.k(name).buf(0, a8u).buf(1, W.wq).buf(2, W.s).buf(3, W.b).buf(5, a8x).buf(6, S > 1 ? splitk : C).args(7, a);
-    e.groups(S3(tm, tn, S), S3(32 * NSG));
-    if (S > 1 && defer) {
-      pending = PendingSplit{C, M, W.N, S};
-      return;
-    }
-    if (S > 1) {
-      ReduceArgs ra{M, W.N, S, mode == 1};
-      e.k("splitk_reduce").buf(0, splitk).buf(1, C).args(2, ra);
-      e.threads(S3(W.N, M), S3(256));
-    }
-  }
-
-  // Tile for mlx_qmm_sg by M (M3 Ultra, ms per 27B step over all linears; W4A8 in brackets): the kernel is MMA-bound
-  // (~20 ms + 2.2 ms per tile row), so the tile that pads M least wins, but a partial tile pays for MLX's bounds-checked
-  // loads, so the 1x4 copy (mlx_qmm_sgw, BM in steps of 8) is used only where M fills it exactly. 12/16 rows 2x2
-  // 16x64x16 61.5/54.0 [63.9/59.4]; 20/32 rows 2x2 32x64x16 ~89.5 [102.5/97.3]; 24 rows 1x4 24x32 81.0 [102.8];
-  // 40/48 rows 1x4 109.2/124.5, other 33..47 2x2 16x64x32 ~134 [~163 as 32x32x32]; 49..64 2x2 32x64x32 158 [161];
-  // above 64, MLX's default 32x32x32.
-  // fine (SG_TILES, 2026-11-15; M3 Max, the same measure, the table above -> this one): there the 1x4 copy costs ~15 ms
-  // + 28 ms per row tile + 5.4 ms per tile row, a partial tile as much as a full one at BM 8/16/32 and 4-6% more at BM
-  // 24/40/48/56 (their 4-per-thread loader), which still beats every coarser tile. So M rounds up to 8 rows through 56:
-  // 6/7/8 rows 109/136/136 (qmv_wide, two tiles) -> 86; 9/10 rows 162/164 -> 125; 12/16 rows 135/132 -> 125; 17/20 rows
-  // 219/220 -> 175/177; 28/32 rows 228/226 -> 217/219; 33/36 rows 343 -> 268/271; 44 rows 346 -> 318; 49/52/56 rows
-  // 402/403/404 -> 367/369/347. 57..64 rows stay 2x2 32x64x32 (406; a 64-row 1x4 tile 442, two 32-row ones 411). Above
-  // 64 rows a row tile costs kSgRow ms (5.84 / 5.57 / 5.54 / 5.66 per row) and the cheapest padded total wins: 72/80
-  // rows 605/607 -> 495/485 (two 40-row tiles), 96 rows 605 -> 574, 104/112 rows 787/788 -> 681/664 (two 56-row tiles),
-  // 120 rows 791 -> 712, 168 rows 1165 -> 975; 128 and 256 rows stay 32x32x32 (786/1540; 920/1596 in 40-row tiles);
-  // 512/1024/2048 rows 3027/6016/12016 -> 2934/5825/11453.
-  static constexpr int kSgRow[4][2] = {{32, 187}, {40, 223}, {48, 266}, {56, 317}};  // (tile rows, ms per row tile)
-  static void sg_tile(int M, bool fine, bool& sgw, int& bm, int& bk, int& bn) {
-    sgw = false, bk = 64;
-    if (fine && M <= 56) sgw = true, bm = (M + 7) / 8 * 8, bn = 32;
-    else if (fine && M > 64) {
-      int best = 0, cost = 1 << 30;
-      for (int i = 0; i < 4; i++)
-        if (const int c = (M + kSgRow[i][0] - 1) / kSgRow[i][0] * kSgRow[i][1]; c < cost) best = i, cost = c;
-      if (best) sgw = true, bm = kSgRow[best][0], bn = 32;
-      else bm = 32, bk = 32, bn = 32;
-    }
-    else if (M == 24 || M == 40 || M == 48) sgw = true, bm = M, bn = 32;
-    else if (M <= 16) bm = 16, bn = 16;
-    else if (M <= 32) bm = 32, bn = 16;
-    else if (M <= 48) bm = 16, bn = 32;
-    else if (M <= 64) bm = 32, bn = 32;
-    else bm = 32, bk = 32, bn = 32;
-  }
-  // Rows the wide linears compute for a step of T rows: they run whole row tiles, so rows up to this count add nothing
-  // to the GEMMs (the scheduler's SPEC_FILL spends them as verify rows). T where rows are not padded. The tile stays
-  // the same for every count in between (sg_tile's costs only grow with M; W4A8 and QA8 tiles are fixed per regime).
-  int fill_rows(int T) const override {
-    if (!g.nax) {
-      if (!sg_tiles || knob::raw(KN::SG_BM) || T < sg_min || T <= wide_max) return T;
-      bool sgw;
-      int bm, bk, bn;
-      sg_tile(T, true, sgw, bm, bk, bn);
-      return (T + bm - 1) / bm * bm;
-    }
-    if (use_w4a8 && T > qmv_max && T < w4a8_max) {  // w4a8: 16-row tiles through 16 rows, 32 above
-      static const int TMe = knob::i(KN::W4A8_TM);
-      const int TM = TMe ? TMe : T <= 16 ? 16 : 32;
-      return std::min((T + TM - 1) / TM * TM, w4a8_max - 1);
-    }
-    if (qa8_on > 0 && T >= qa8_min) {  // qa8: 32 * WM rows per tile, the same choice as there
-      const int ti = qa8_tile >= 0 && qa8_tile < (int)(sizeof kQa8Tiles / sizeof kQa8Tiles[0]) ? qa8_tile : g.cores >= 30 ? 2 : 1;
-      const int BM = 32 * kQa8Tiles[ti][0];
-      return std::min((T + BM - 1) / BM * BM, max_tokens);
-    }
-    return T;
-  }
-
-  // MLX's NAX quantized matmul (patched: buffer 11 = the weight row length of a K-slice view); mode 1 adds into C.
-  void mlx_qmm(Enc& e, const BufRef& A, const QLinear& W, const BufRef& C, int M, int mode, int bm) {
-    char name[48];
-    if (!g.nax) {  // no neural accelerators: MLX's simdgroup qmm (tile per sg_tile, 128 threads)
-      int bm = sg_bm, bk = sg_bk, bn = sg_bn;
-      bool sgw = sg_w;
-      if (!knob::set(KN::SG_BM)) sg_tile(M, sg_tiles, sgw, bm, bk, bn);
-      if (W.ldk && !sgw) sgw = true, bm = bm == 16 ? 16 : 32, bn = 32;  // K-slice views: only the 1x4 copy takes ldw
-      if (sgw)
-        snprintf(name, sizeof name, "mlx_qmm_sgw_b%d_al%s_%dx%d", W.bits, W.N % bn == 0 ? "true" : "false", bm, bn);
-      else if (bm == 32 && bk == 32 && bn == 32)
-        snprintf(name, sizeof name, "mlx_qmm_sg_b%d_al%s", W.bits, W.N % 32 == 0 ? "true" : "false");
-      else
-        snprintf(name, sizeof name, "mlx_qmm_sg_b%d_al%s_%dx%dx%d", W.bits, W.N % bn == 0 ? "true" : "false", bm, bk, bn);
-      const BufRef& out = mode == 1 ? tmp : C;
-      e.k(g.pso_fc(name, {{40, W.flipped}})).buf(0, W.wq).buf(1, W.s).buf(2, W.b).buf(3, A).buf(4, out).args(5, W.K).args(6, W.N).args(7, M);
-      if (sgw) { int ldw = W.ldk ? W.ldk : W.K; e.args(8, ldw); }
-      e.groups(S3((W.N + bn - 1) / bn, (M + bm - 1) / bm), S3(128));
-      if (mode == 1) {
-        ActArgs aa{W.N};
-        e.k("add_inplace").buf(0, C).buf(1, tmp).args(2, aa);
-        e.threads(S3(W.N, M), S3(256));
-      }
-      return;
-    }
-    snprintf(name, sizeof name, "mlx_qmm_b%d_bm%d_al%s", W.bits, bm, W.N % 64 == 0 ? "true" : "false");
-    const BufRef& out = mode == 1 ? tmp : C;
-    int zero = 0;
-    e.k(g.pso_fc(name, {{40, W.flipped}})).buf(0, W.wq).buf(1, W.s).buf(2, W.b).buf(3, A).buf(4, out).args(5, W.K).args(6, W.N).args(7, M);
-    e.args(8, zero).args(11, W.ldk);  // patched: activation / weight row lengths (0 = K)
-    e.groups(S3((W.N + 63) / 64, (M + bm - 1) / bm), S3(128));
-    if (mode == 1) {
-      ActArgs aa{W.N};
-      e.k("add_inplace").buf(0, C).buf(1, tmp).args(2, aa);
-      e.threads(S3(W.N, M), S3(256));
-    }
-  }
-
-  // defer: a split-K residual (mode 1) result may leave its reduce to the next rmsnorm_for of C.
-  void gemm(Enc& e, const BufRef& A, const QLinear& W, const BufRef& C, int M, int mode, bool defer = false) {
-    if (!on("gemm")) return;
-    flush_split(e);
-    // Flipped weights: qmv4/qmv8 (xr), WxA8, and MLX's qmm / our split-K (function constant 40) all flip back.
-    if (W.ldk && (M <= qmv_max || W.bits == 16 || a8_ready)) { fprintf(stderr, "K-slice view off the qmm path\n"); exit(1); }
-    if (W.ldk) { mlx_qmm(e, A, W, C, M, mode, M <= 32 ? 32 : 64); return; }  // K-slice views: MLX's qmm only
-    if (pf8_route(W, M)) { pf8(e, A, W, C, M, mode); return; }
-    if (qa8_route(W, M)) { qa8(e, A, W, C, M, mode); return; }
-    if (wide_route(W, M) && !a8_ready) { qmv_wide(e, A, W, C, M, mode); return; }
-    if (lane_route(W, M) && !a8_ready) { lane(e, A, W, C, M, mode); return; }
-    if (qmst_route(W, M) && !a8_ready) { qmst(e, A, W, C, M, mode); return; }
-    if (w4a8_route(W, M)) { w4a8(e, A, W, C, M, mode, defer && defer_split && mode == 1); return; }
-    if (a8_ready) { fprintf(stderr, "a8_ready with a non-W4A8 GEMM\n"); exit(1); }
-    GemmArgs a{M, W.N, W.K, !W.flipped ? 0 : W.bits == 4 ? 0x8888 : (int)0x80808080u};
-    char name[48];
-    if (W.bits == 16) {
-      if (M <= 2 && W.K % 512 == 0) {
-        snprintf(name, sizeof name, "gemv16_r%d_m%d", M <= 1 ? 1 : 2, mode);
-        e.k(name).buf(0, A).buf(1, W.wq).buf(4, C).args(5, a);
-        e.groups(S3((M + 1) / 2, (W.N + 7) / 8), S3(64));
-        return;
-      }
-      if (M <= 64) {
-        // Split K: a 64x64 output tile grid this small (N=5120: 80 tiles) cannot fill the GPU.
-        const int tiles_n = (W.N + 63) / 64, tiles_m = (M + 63) / 64, tiles = tiles_n * tiles_m;
-        int S = 1;
-        for (int c : {16, 8, 4, 2})
-          if (tiles * c <= 2560 && c * M <= kSplitRows && W.K / c >= 256) { S = c; break; }
-        int part = (W.K / S + 255) / 256 * 256;
-        S = (W.K + part - 1) / part;
-        MlxSplitKParams sp{M, W.N, W.K, W.K, W.K, W.N, tiles_n, tiles_m, S, M * W.N, part, 0, part / 256};
-        auto pso = g.pso_fc("mlx_gemm_splitk_bf16_nt_bm64_bn64_bk256", {{200, M % 64 == 0}, {201, W.N % 64 == 0}});
-        e.k(pso).buf(0, A).buf(1, W.wq).buf(2, splitk).args(3, sp);
-        e.groups(S3(tiles * S, 1, 1), S3(128));
-        ReduceArgs ra{M, W.N, S, mode == 1};
-        e.k("splitk_reduce").buf(0, splitk).buf(1, C).args(2, ra);
-        e.threads(S3(W.N, M), S3(256));
-        return;
-      }
-      // MLX NAX bf16 GEMM (transposed weights); mode 1 adds the result into C afterwards.
-      const bool big = M >= 512;
-      const int BM = big ? 128 : 64, BN = 128, BK = big ? 512 : 256;
-      MlxGemmParams gp{M, W.N, W.K, W.K, W.K, W.N, (W.N + BN - 1) / BN, (M + BM - 1) / BM, 0, 0, 0, 0, W.K / BK, 0};
-      auto pso = g.pso_fc(big ? "mlx_gemm_bf16_nt_bm128_bn128_bk512" : "mlx_gemm_bf16_nt_bm64_bn128_bk256",
-                          {{10, false}, {100, false}, {110, false}, {200, M % BM == 0}, {201, W.N % BN == 0},
-                           {202, W.K % BK == 0}});
-      const BufRef& out = mode == 1 ? tmp : C;
-      e.k(pso).buf(0, A).buf(1, W.wq).buf(3, out).args(4, gp);
-      e.groups(S3(gp.tiles_n, gp.tiles_m, 1), S3(big ? 512 : 256));
-      if (mode == 1) {
-        ActArgs aa{W.N};
-        e.k("add_inplace").buf(0, C).buf(1, tmp).args(2, aa);
-        e.threads(S3(W.N, M), S3(256));
-      }
-      return;
-    }
-    // Narrow output, long K (Flash-Next's hyper-connection down projections: 384 x 10,240): the GEMV gives N / 8
-    // threadgroups, too few to stream the weights at bandwidth; the split-K path below spreads K instead.
-    static const int narrow_n = knob::i(KN::QMV_NARROW_N);  // Flash-Next B=1 18.83 -> 17.02 ms
-    const bool narrow = W.N <= narrow_n && W.K >= 4096 && (W.bits == 4 || W.bits == 8);
-    if (M <= qmv_max && W.K % 64 == 0 && !narrow) {  // any K % 64 (the GEMVs skip a partial tail block)
-      int R = M <= 1 ? 1 : qmv_rows;
-      snprintf(name, sizeof name, "qmv%d_r%d_m%d", W.bits, R, mode);
-      e.k(name).buf(0, A).buf(1, W.wq).buf(2, W.s).buf(3, W.b).buf(4, C).args(5, a);
-      e.groups(S3((M + R - 1) / R, (W.N + 7) / 8), S3(64));
-      return;
-    }
-    if (W.bits == 4 && M <= qmvt_max && W.K % 512 == 0) {
-      int R = M <= 8 ? 8 : 16;
-      snprintf(name, sizeof name, "qmvt4_r%d_m%d", R, mode);
-      e.k(name).buf(0, A).buf(1, W.wq).buf(2, W.s).buf(3, W.b).buf(4, C).args(5, a);
-      e.groups(S3((M + R - 1) / R, (W.N + 7) / 8), S3(64));
-      return;
-    }
-    int bm = M <= 32 ? 32 : 64;
-    int tiles = (W.N + 63) / 64 * ((M + bm - 1) / bm);
-    if (tiles < 640 && g.nax) {  // qmm_splitk is built on the NAX tiles
-      // Narrow output: split K so the GPU has enough threadgroups, then reduce (and add the residual).
-      int S = 1;
-      for (int c : {16, 8, 4, 2})
-        if ((W.K / 64) % c == 0 && tiles * c <= 2560 && c * M <= kSplitRows) { S = c; break; }
-      if (S > 1) {
-        SplitArgs sa{M, W.N, W.K, W.K / S};
-        snprintf(name, sizeof name, "qmm_splitk_b%d_bm%d", W.bits, bm);
-        e.k(g.pso_fc(name, {{40, W.flipped}})).buf(0, W.wq).buf(1, W.s).buf(2, W.b).buf(3, A).buf(4, splitk).args(5, sa);
-        e.groups(S3((W.N + 63) / 64, (M + bm - 1) / bm, S), S3(128));
-        ReduceArgs ra{M, W.N, S, mode == 1};
-        e.k("splitk_reduce").buf(0, splitk).buf(1, C).args(2, ra);
-        e.threads(S3(W.N, M), S3(256));
-        return;
-      }
-    }
-    mlx_qmm(e, A, W, C, M, mode, bm);
-  }
-
-  // The next GEMM's int8 activations are already in a8u/a8x (written by a fused producer: rmsnorm_a8, silu_mul_a8).
-  bool a8_ready = false;
-  // A split-K residual GEMM whose reduce was deferred into the next rmsnorm (splitk_res_norm): its target buffer,
-  // rows and splits. flush_split() runs the plain reduce when something else needs the buffer first.
-  struct PendingSplit { BufRef C; int M = 0, N = 0, S = 0; } pending;
-  // Off by default: splitk_res_norm runs one threadgroup per row, and at 8 rows that is slower than the parallel
-  // splitk_reduce it replaces (Studio, 8-row verify step 23.9 -> 24.7 ms) although it saves ~290 dispatches.
-  bool defer_split = knob::on(KN::DEFER_SPLIT);
-  void flush_split(Enc& e) {
-    if (!pending.S) return;
-    ReduceArgs ra{pending.M, pending.N, pending.S, 1};
-    e.k("splitk_reduce").buf(0, splitk).buf(1, pending.C).args(2, ra);
-    e.threads(S3(pending.N, pending.M), S3(256));
-    pending.S = 0;
-  }
-  int fuse_a8 = knob::i(KN::FUSE_A8);  // 0 off, 1 silu_mul_a8, 3 also rmsnorm_a8
-  bool w4a8_route(const QLinear& W, int M) const { return W.flipped && M > qmv_max && M < w4a8_max && !qmst_route(W, M) && !lane_route(W, M) && !wide_route(W, M); }
-  // No neural accelerators (M3/M4): MLX's qmv_wide for small blocks (verify rows), whose int8 matmul2d is emulated.
-  // WIDE_MIN..WIDE_MAX rows (WIDE_MAX=0: off), WIDE_NV vectors per threadgroup (MLX caps it at 5), WIDE_KL lanes per row.
-  int wide_min = knob::i(KN::WIDE_MIN);  // M3 Ultra decode: qmv4 30.0 ms, qmv_wide 27.2
-  // WIDE_MAX: 10 with SG_TILES=0 (M3 Ultra: 8 rows 57 vs 69 ms (W4A8), 12 rows 78 vs 69); 5 with the 8-row tile (M3 Max,
-  // ms per 27B step, 3/4/5 rows 59.5/69.7/83.1 against 85-86 for the tile; two wide tiles: 6/7/8 rows 109/136/136).
-  int wide_max = knob::i(KN::WIDE_MAX, sg_tiles ? 5 : 10);
-  int wide_nv = knob::i(KN::WIDE_NV);
-  int wide_kl = knob::i(KN::WIDE_KL);  // 0: 16 lanes up to 3 rows, else 8
-  bool wide_route(const QLinear& W, int M) const {
-    return !g.nax && M >= wide_min && M <= wide_max && !W.ldk && (W.bits == 4 || W.bits == 8) && W.K % 64 == 0;
-  }
-  void qmv_wide(Enc& e, const BufRef& A, const QLinear& W, const BufRef& C, int M, int mode) {
-    const int tiles = (M + wide_nv - 1) / wide_nv, nv = (M + tiles - 1) / tiles;  // fewest tiles, smallest NV
-    char name[48];
-    const int kl = wide_kl ? wide_kl : M <= 3 ? 16 : 8;
-    snprintf(name, sizeof name, "mlx_qmv_wide_b%d_nv%d_kl%d", W.bits, nv, kl);
-    const BufRef& out = mode == 1 ? tmp : C;
-    const int rows_tg = 2 * 32 / kl;
-    e.k(g.pso_fc(name, {{40, W.flipped}})).buf(0, W.wq).buf(1, W.s).buf(2, W.b).buf(3, A).buf(4, out).args(5, W.K).args(6, W.N).args(7, M);
-    e.groups(S3(tiles, (W.N + rows_tg - 1) / rows_tg), S3(32, 2));
-    if (mode == 1) {
-      ActArgs aa{W.N};
-      e.k("add_inplace").buf(0, C).buf(1, tmp).args(2, aa);
-      e.threads(S3(W.N, M), S3(256));
-    }
+            lin.qa8_on > 0 ? "on" : "off", moeqa8 ? "on" : "off", lin.pf8_on > 0 ? "on" : "off",
+            w4a8 || lin.qa8_on > 0 || moeqa8 || lin.pf8_on > 0 ? "int8 on some paths (approximate)" : "bf16 everywhere (exact)");
   }
 
   // rmsnorm, fused with the W4A8 activation quantization when `next` (the GEMM that consumes `out`) takes that path.
@@ -1825,7 +1263,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling {
   }
   // The hyper-connection in front of a block: xn [T, H] = the streams' mix, injw [T, hc] = the injection weights.
   void hyper_pre(Enc& e, const Layer::Hyper& h, int T, bool inject, const BufRef& out) {
-    flush_split(e);
+    lin.flush_split(e);
     if (!on("hyper")) { pend_for = nullptr; return; }  // SKIP=hyper: timing only
     const int H = cfg.hidden;
     if (hc2(h, T)) {  // two launches (kernels/qwen4.metal hc_nd, hc_um), with any pending injection folded in
@@ -1843,7 +1281,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling {
           .buf(4, hnorm).buf(5, out).buf(6, injw_alt).buf(7, hx).buf(8, pend ? pend_branch : hx).buf(9, injw).args(10, ua);
       if (on("hcum")) e.groups(S3((H + 7) / 8, T), S3(256));
       pend_for = nullptr;
-      a8_ready = false;
+      lin.a8_ready = false;
       if (inject) std::swap(injw, injw_alt);
       return;
     }
@@ -1856,9 +1294,9 @@ struct Qwen35 : Model, StepHooks, core::RowTiling {
       e.k("hc_norm").buf(0, hx).buf(1, h.norm).buf(2, hnorm).args(3, na);
     }
     e.groups(S3(cfg.hc, T), S3(1024));
-    a8_ready = false;
+    lin.a8_ready = false;
     gemm(e, hnorm, h.dn, hlow, T, 0);
-    flush_split(e);
+    lin.flush_split(e);
     struct { int R, hc, stride, inject; } aa{cfg.hc_low, cfg.hc, h.dn.N, inject};
     e.k("hc_act").buf(0, hlow).buf(1, hmix).buf(2, injw).args(3, aa);
     e.threads(S3(cfg.hc_low + cfg.hc, T), S3(64));
@@ -1871,7 +1309,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling {
       return;
     }
     gemm(e, hmix, h.up, hup, T, 0);
-    flush_split(e);
+    lin.flush_split(e);
     struct { int H, hc; } ma{H, cfg.hc};
     e.k("hc_mix").buf(0, hup).buf(1, hnorm).buf(2, out).args(3, ma);
     e.threads(S3(H, T), S3(256));
@@ -1906,7 +1344,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling {
   int pend_rows = 0;
   // next: the hyper-connection that reads the streams right after this injection (nullptr: inject now).
   void hyper_inject(Enc& e, const BufRef& branch, int T, const Layer::Hyper* next = nullptr) {
-    flush_split(e);
+    lin.flush_split(e);
     if (!on("hyper")) return;
     flush_inject(e);
     // Larger steps (prefill): defer into the next hyper-connection's hc_inject_norm (FN_INJ_NORM, default on;
@@ -1931,9 +1369,9 @@ struct Qwen35 : Model, StepHooks, core::RowTiling {
         .buf(6, t.s[2]).buf(7, t.s[3]).buf(8, t.b[0]).buf(9, t.b[1]).buf(10, t.b[2]).buf(11, t.b[3])
         .buf(12, ple_ids_buf).buf(13, ple_emb).args(14, ga);
     e.threads(S3(t.W, ngram.heads, T), S3(32, 8, 1));
-    a8_ready = false;
+    lin.a8_ready = false;
     gemm(e, ple_emb, ly.ple_kv, ple_kvout, T, 0);
-    flush_split(e);
+    lin.flush_split(e);
     struct { int H, hc, in_stride; float eps; } nk{H, cfg.hc, HH + H, cfg.eps}, nq{H, cfg.hc, HH, cfg.eps};
     e.k("hc_norm").buf(0, ple_kvout).buf(1, ly.ple_nk).buf(2, ple_k).args(3, nk);
     e.groups(S3(cfg.hc, T), S3(1024));
@@ -1977,7 +1415,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling {
   }
   // rmsnorm(in) * w with its own eps into out, then x += out (sandwich norm on a block's output).
   void norm_add(Enc& e, const BufRef& in, const BufRef& w, int rows, float eps) {
-    flush_split(e);
+    lin.flush_split(e);
     const int D = cfg.hidden;
     NormArgs a{D, D, D, eps};
     e.k("rmsnorm").buf(0, in).buf(1, w).buf(2, in).args(3, a);
@@ -2040,7 +1478,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling {
   // verify rows 67 -> 58 ms (M5 Pro). The four-launch path (<= 8 rows) is unchanged. MOE_QA8=0 off.
   int moe_qa8 = 1, moe_qa8_min = 9, moe_qa8_wm = 1, moe_qa8_wn = 2;  // knobs()
   bool qa8g_route(const Layer& ly, int T) const {
-    return moe_qa8 && qa8_on > 0 && g.nax && !cfg.qwen4 && T >= moe_qa8_min && ly.egu.bits == 4 && ly.edown.bits == 4 &&
+    return moe_qa8 && lin.qa8_on > 0 && g.nax && !cfg.qwen4 && T >= moe_qa8_min && ly.egu.bits == 4 && ly.edown.bits == 4 &&
            cfg.hidden % 256 == 0 && cfg.moe_inter % 256 == 0 && cfg.experts <= 1024;
   }
   // A: activations [rows, W.K] bf16 (GA: the T token rows, sorted row m reads token mperm[m] / topk); C: [R, W.N] sorted.
@@ -2101,7 +1539,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling {
           .buf(6, ly.edown.b).buf(7, ly.down.wq).buf(8, ly.down.s).buf(9, ly.down.b).buf(10, dst).args(11, da);
       if (on("mdn")) e.groups(S3((H + 7) / 8, T), S3(256));
       if (cfg.qwen4) hyper_inject(e, blk_out, T, moe_next);
-      a8_ready = false;  // the norm's int8 rows (if it made them) are not the next GEMM's input
+      lin.a8_ready = false;  // the norm's int8 rows (if it made them) are not the next GEMM's input
       return;
     }
     // shared expert -> sh_out
@@ -2109,9 +1547,9 @@ struct Qwen35 : Model, StepHooks, core::RowTiling {
     ActArgs aca{cfg.inter};
     e.k("silu_mul").buf(0, proj).buf(1, act).args(2, aca);
     e.threads(S3(cfg.inter, T), S3(256));
-    a8_ready = false;
+    lin.a8_ready = false;
     gemm(e, act, ly.down, sh_out, T, 0);
-    flush_split(e);
+    lin.flush_split(e);
     // router
     struct { int E, k, stride, norm; } ra{cfg.experts, k, ly.router.N, 1};
     if (cfg.qwen4 && fn_router_gemm > 0 && T >= fn_router_gemm && ly.router.bits == 16) {
@@ -2120,9 +1558,9 @@ struct Qwen35 : Model, StepHooks, core::RowTiling {
       QLinear rq;
       rq.wq = rq.s = rq.b = ly.router.wq;
       rq.N = ly.router.N, rq.K = ly.router.K, rq.bits = 16;
-      a8_ready = false;
+      lin.a8_ready = false;
       gemm(e, xn, rq, rlog, T, 0);
-      flush_split(e);
+      lin.flush_split(e);
       e.k("moe_route_bf").buf(0, rlog).buf(1, ridx).buf(2, rw).buf(3, rsg).args(4, ra);
       e.groups(S3(T), S3(32));
     } else if (!cfg.qwen4 && g.nax && moe_router_gemm > 0 && T >= moe_router_gemm && ly.router.bits == 8 && ly.router.E == 1) {
@@ -2131,7 +1569,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling {
       QLinear rq;
       rq.wq = ly.router.wq, rq.s = ly.router.s, rq.b = ly.router.b;
       rq.N = ly.router.N, rq.K = ly.router.K, rq.bits = 8;
-      mlx_qmm(e, xn, rq, rlog, T, 0, T <= 32 ? 32 : 64);
+      lin.mlx_qmm(e, xn, rq, rlog, T, 0, T <= 32 ? 32 : 64);
       e.k("moe_route_bf").buf(0, rlog).buf(1, ridx).buf(2, rw).buf(3, rsg).args(4, ra);
       e.groups(S3(T), S3(32));
     } else if (cfg.glm) {  // GLM: sigmoid + correction bias for the pick, normalised sigmoid weights x scale, sgate 1
@@ -2191,30 +1629,30 @@ struct Qwen35 : Model, StepHooks, core::RowTiling {
   }
 
   void rmsnorm_for(Enc& e, const BufRef& in, const BufRef& w, const BufRef& out, int rows, int D, const QLinear& next) {
-    if (pending.S && pending.C.buf == in.buf && pending.C.off == in.off && pending.M == rows && pending.N == D && on("norm")) {
-      const bool a8 = fuse_a8 >= 3 && w4a8_route(next, rows) && D % 64 == 0;
+    if (lin.pending.S && lin.pending.C.buf == in.buf && lin.pending.C.off == in.off && lin.pending.M == rows && lin.pending.N == D && on("norm")) {
+      const bool a8 = lin.fuse_a8 >= 3 && lin.w4a8_route(next, rows) && D % 64 == 0;
       NormArgs a{D, D, D, cfg.eps};
-      SplitRed sr{rows, D, pending.S};
-      e.k(a8 ? "splitk_res_norm_a8" : "splitk_res_norm").buf(0, in).buf(1, w).buf(2, out).args(3, a).buf(4, a8u)
-          .buf(5, a8x).buf(6, splitk).args(7, sr);
+      SplitRed sr{rows, D, lin.pending.S};
+      e.k(a8 ? "splitk_res_norm_a8" : "splitk_res_norm").buf(0, in).buf(1, w).buf(2, out).args(3, a).buf(4, lin.a8u)
+          .buf(5, lin.a8x).buf(6, lin.splitk).args(7, sr);
       e.groups(S3(rows), S3(std::min(1024, (D + 31) / 32 * 32)));
-      pending.S = 0;
-      a8_ready = a8;
+      lin.pending.S = 0;
+      lin.a8_ready = a8;
       return;
     }
-    flush_split(e);
+    lin.flush_split(e);
     // FUSE_A8 < 3 turns this off. On the Studio it saves 0.5 ms per 8-row verify step (24.4 -> 23.9); an earlier
     // laptop measurement that called it slower was within that machine's run-to-run noise.
-    if (fuse_a8 < 3 || !w4a8_route(next, rows) || D % 64 || !on("norm")) { rmsnorm(e, in, w, out, rows, D, D, D); return; }
+    if (lin.fuse_a8 < 3 || !lin.w4a8_route(next, rows) || D % 64 || !on("norm")) { rmsnorm(e, in, w, out, rows, D, D, D); return; }
     NormArgs a{D, D, D, cfg.eps};
-    e.k("rmsnorm_a8").buf(0, in).buf(1, w).buf(2, out).args(3, a).buf(4, a8u).buf(5, a8x);
+    e.k("rmsnorm_a8").buf(0, in).buf(1, w).buf(2, out).args(3, a).buf(4, lin.a8u).buf(5, lin.a8x);
     e.groups(S3(rows), S3(std::min(1024, (D + 31) / 32 * 32)));
-    a8_ready = true;
+    lin.a8_ready = true;
   }
 
   void rmsnorm(Enc& e, const BufRef& in, const BufRef& w, const BufRef& out, int rows, int D, int in_stride,
                int out_stride) {
-    flush_split(e);
+    lin.flush_split(e);
     if (!on("norm")) return;
     NormArgs a{D, in_stride, out_stride, cfg.eps};
     e.k("rmsnorm").buf(0, in).buf(1, w).buf(2, out).args(3, a);
@@ -2617,7 +2055,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling {
   void ffn_split(Enc& e, id<MTLCommandBuffer> __strong& cb, int li, int T, int R) {
     Layer& ly = L[li];
     const int H = cfg.hidden, I = cfg.inter, Cg = ane->Cg, seg = AneFfn::SEG, set = li & 1;
-    flush_split(e);
+    lin.flush_split(e);
     rmsnorm(e, x, ly.post_norm, xn, T, H, H, H);
     for (size_t k = 0; k < ane->xs.size(); k++) {
       struct { int T, H, k0, st; } pa{T, H, (int)k * seg, ane->xs[k].stride / (ane->a8 ? 1 : 2)};
@@ -2736,16 +2174,16 @@ struct Qwen35 : Model, StepHooks, core::RowTiling {
     const int H = cfg.hidden, NH = cfg.hq, QL = cfg.glm_qlora;
     rmsnorm_for(e, x, ly.in_norm, xn, T, H, ly.in_proj);
     gemm(e, xn, ly.in_proj, proj, T, 0);
-    flush_split(e);
-    a8_ready = false;
+    lin.flush_split(e);
+    lin.a8_ready = false;
     {  // q_a RMSNorm (eps 1e-6, as the reference's q_a_layernorm)
       NormArgs na{QL, ly.proj, QL, 1e-6f};
       e.k("rmsnorm").buf(0, proj).buf(1, ly.q_norm).buf(2, glm_qr).args(3, na);
       e.groups(S3(T), S3(1024));
     }
     gemm(e, glm_qr, ly.qb, glm_qb, T, 0);
-    flush_split(e);
-    a8_ready = false;
+    lin.flush_split(e);
+    lin.a8_ready = false;
     GlmArgs ga{T, max_blocks, ly.proj, ly.qb.N, QL, QL + 512, QL + 576, QL + 576 + 128, NH * 256, cfg.theta,
                1.f / 16.f, 1e-6f, 1e-6f, 1.f / sqrtf(32.f) / sqrtf(128.f), ly.glm_full ? 1 : 0};  // indexer LayerNorm eps 1e-6 (HF; mlx-lm 1e-5)
     const BufRef ic = vc[ly.idx];
@@ -2846,14 +2284,14 @@ struct Qwen35 : Model, StepHooks, core::RowTiling {
     }
     rmsnorm_for(e, x, ly.post_norm, xn, T, H, ly.gate_up);
     gemm(e, xn, ly.gate_up, proj, T, 0);
-    flush_split(e);
+    lin.flush_split(e);
     ActArgs aca{ly.gate_up.N / 2};
     e.k("silu_mul").buf(0, proj).buf(1, act).args(2, aca);
     e.threads(S3(aca.I, T), S3(256));
-    a8_ready = false;
+    lin.a8_ready = false;
     const bool cap = std::find(cap_layers.begin(), cap_layers.end(), li) != cap_layers.end();
     gemm(e, act, ly.down, x, T, 1, !cap && li + 1 < (int)L.size());
-    if (cap) { flush_split(e); capture(e, li, T); }
+    if (cap) { lin.flush_split(e); capture(e, li, T); }
   }
   void encode_layer(Enc& e, id<MTLCommandBuffer> __strong& cb, Layer& ly, int li, int T, int S, AttnArgs& aa,
                     const GdnArgs& ga) {
@@ -2868,7 +2306,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling {
     gemm(e, xn, ly.in_proj, proj, T, 0);
     if (ly.has_qsa && qsa_on && on("attn") && !ly.iproj_fused) {
       // the in_proj GEMM left xn's int8 rows in a8u when both take the W4A8 path (same K): reuse them
-      if (w4a8_route(ly.in_proj, T) && w4a8_route(ly.iproj, T) && ly.in_proj.K == ly.iproj.K && on("gemm")) a8_ready = true;
+      if (lin.w4a8_route(ly.in_proj, T) && lin.w4a8_route(ly.iproj, T) && ly.in_proj.K == ly.iproj.K && on("gemm")) lin.a8_ready = true;
       gemm(e, xn, ly.iproj, qsa_proj, T, 0);
     }
     if (!ly.linear) {  // per-layer attention shape (Gemma-4 global layers differ from its sliding ones)
@@ -3161,10 +2599,10 @@ struct Qwen35 : Model, StepHooks, core::RowTiling {
     if (cfg.gemma) {
       e.k("gelu_mul").buf(0, proj).buf(1, act).args(2, aca);
       e.threads(S3(cfg.inter, T), S3(256));
-    } else if (on("act") && fuse_a8 && w4a8_route(ly.down, T) && cfg.inter % 64 == 0) {
-      e.k("silu_mul_a8").buf(0, proj).buf(1, a8u).buf(2, a8x).args(3, aca);
+    } else if (on("act") && lin.fuse_a8 && lin.w4a8_route(ly.down, T) && cfg.inter % 64 == 0) {
+      e.k("silu_mul_a8").buf(0, proj).buf(1, lin.a8u).buf(2, lin.a8x).args(3, aca);
       e.threads(S3(cfg.inter / 64 * 32, T), S3(256));
-      a8_ready = true;
+      lin.a8_ready = true;
     } else if (on("act")) {
       e.k("silu_mul").buf(0, proj).buf(1, act).args(2, aca);
       e.threads(S3(cfg.inter, T), S3(256));
@@ -3219,7 +2657,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling {
     int li = 0;
     AttnArgs aa = attn_args(T);
     for (auto& ly : L) {
-      if (cb_split && li > 0 && li % cb_split == 0 && !pending.S && !a8_ready && !(cfg.qwen4 && no_split_step)) {
+      if (cb_split && li > 0 && li % cb_split == 0 && !lin.pending.S && !lin.a8_ready && !(cfg.qwen4 && no_split_step)) {
         e.end();
         commit_early(cb);
         e.restart(cb);
@@ -3227,7 +2665,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling {
       encode_layer(e, cb, ly, li, T, S, aa, ga);
       li++;
     }
-    flush_split(e);
+    lin.flush_split(e);
     if (cfg.qwen4) {  // the final mixer folds the streams (its norm is the final norm), then the output rows
       hyper_pre(e, mixer, T, false, blk_out);
       struct { int H; } gr{H};
@@ -3384,7 +2822,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling {
   }
   core::DeviceCaps caps() const override {
     core::DeviceCaps c;
-    c.cores = g.cores, c.tensor_units = g.nax, c.sg_tiles = sg_tiles != 0, c.w4a8 = use_w4a8, c.w4a8_max = w4a8_max;
+    c.cores = g.cores, c.tensor_units = g.nax, c.sg_tiles = lin.sg_tiles != 0, c.w4a8 = lin.use_w4a8, c.w4a8_max = lin.w4a8_max;
     c.tiling = this;  // fill_rows
     return c;
   }

@@ -64,8 +64,8 @@ int main(int argc, char** argv) {
     printf("loaded in %.1f s  vocab %d  H %d R %d G %d P %d T %d  relm %d\n", now() - t0, V, H, R, G, P, T, relm);
     printf("knobs: nax %d  kv8 %d  kv4 %d  attn_iq %d  use_w4a8 %d  w4a8_max %d  qa8_on %d  pf8_on %d  moe_qa8 %d  "
            "ane %s  state_bf16 %d  qmv_max %d  flash_rows %d  chunk_tile_max %d\n",
-           (int)g.nax, (int)m.kv8, (int)m.kv4, (int)m.attn_iq, (int)m.use_w4a8, m.w4a8_max, m.qa8_on, m.pf8_on,
-           m.moe_qa8, m.ane ? "on" : "off", (int)m.state_bf16, m.qmv_max, m.flash_rows, m.chunk_tile_max);
+           (int)g.nax, (int)m.kv8, (int)m.kv4, (int)m.attn_iq, (int)m.lin.use_w4a8, m.lin.w4a8_max, m.lin.qa8_on, m.lin.pf8_on,
+           m.moe_qa8, m.ane ? "on" : "off", (int)m.state_bf16, m.lin.qmv_max, m.flash_rows, m.chunk_tile_max);
     std::vector<std::vector<int>> blocks(G);
     for (int b = 0; b < G; b++)
       for (int j = 0; j < maxb; j++) blocks[b].push_back(b * maxb + j);

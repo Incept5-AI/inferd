@@ -289,7 +289,7 @@ int main(int argc, char** argv) {
     const double gib = 1ull << 30;
     // PREFILL_STEP: rows a step may hold while nothing decodes (Scheduler::prefill_step); default 8,192 for Flash-Next
     const int prefill_step = (int)knob::strict(KN::PREFILL_STEP, family == "qwen4" ? 8192 : 0);
-    Qwen35::pf8_defer = true;  // PF8 auto: decided below, once the KV need is known
+    LinearOps::pf8_defer = true;  // PF8 auto: decided below, once the KV need is known
     std::unique_ptr<Model> model =
         make_model(g, ck, {std::max(step_tokens, prefill_step) + max_running * kMaxBlock, max_running, max_running + snapshots,
                            n_blocks, max_blocks});
@@ -299,7 +299,7 @@ int main(int argc, char** argv) {
     // becomes the model's memory policy: the MTP head, the DFlash2 drafter and the PF8/QA8 decisions below.
     Qwen35& q = *m.as<Qwen35>();
     const double after_model = g.dev.currentAllocatedSize / gib - n_blocks * (double)block_bytes / gib;  // less the KV pool
-    const double pf8_in_model = q.pf8_bytes / gib;  // copies made at construction (PF8=1 forced)
+    const double pf8_in_model = q.lin.pf8_bytes / gib;  // copies made at construction (PF8=1 forced)
     Drafter* drafter = nullptr;
     Mtp* mtp = nullptr;
     if (q.has_mtp) {  // MTP=1 or DRAFT=mtp on a model with an MTP head (Flash-Next): it drafts instead of DFlash2
@@ -354,46 +354,46 @@ int main(int argc, char** argv) {
     // QA8 is faster on the Studio and needs no copies) and before the KV pool, so its activation scratch is counted.
     std::string qa8_why;
     {
-      const bool forced = q.qa8_on >= 0;
-      if (!forced) q.qa8_on = q.qa8_auto();
-      if (q.qa8_on > 0) q.qa8_prepare();
+      const bool forced = q.lin.qa8_on >= 0;
+      if (!forced) q.lin.qa8_on = q.lin.qa8_auto();
+      if (q.lin.qa8_on > 0) q.lin.qa8_prepare();
       char buf[192];
-      if (forced) snprintf(buf, sizeof buf, "%s (QA8=%d)", q.qa8_on > 0 ? "on" : "off", q.qa8_on);
-      else snprintf(buf, sizeof buf, "%s (auto: %s)", q.qa8_on > 0 ? "on" : "off",
-                    !q.g.nax ? "no neural accelerators" : q.cfg.qwen4 ? "not for Flash-Next" : q.pf8_on > 0 ? "PF8=1 forces PF8"
-                    : q.qa8_on > 0 ? "neural accelerators, no weight copy" : "no flipped 4-bit linears (W4A8=0 or not 4-bit)");
+      if (forced) snprintf(buf, sizeof buf, "%s (QA8=%d)", q.lin.qa8_on > 0 ? "on" : "off", q.lin.qa8_on);
+      else snprintf(buf, sizeof buf, "%s (auto: %s)", q.lin.qa8_on > 0 ? "on" : "off",
+                    !q.g.nax ? "no neural accelerators" : q.cfg.qwen4 ? "not for Flash-Next" : q.lin.pf8_on > 0 ? "PF8=1 forces PF8"
+                    : q.lin.qa8_on > 0 ? "neural accelerators, no weight copy" : "no flipped 4-bit linears (W4A8=0 or not 4-bit)");
       qa8_why = buf;
-      knob::note(KN::QA8, q.qa8_on, !forced);
+      knob::note(KN::QA8, q.lin.qa8_on, !forced);
     }
     std::string pf8_why;
     {
-      const double copies = q.pf8_estimate() / gib;
+      const double copies = q.lin.pf8_estimate() / gib;
       const double need = (double)((long)max_running * max_ctx / KV_BLOCK + 1) * block_bytes / gib *
                           knob::strictf(KN::PF8_KV_FRAC);
       const double used0 = g.dev.currentAllocatedSize / gib - n_blocks * (double)block_bytes / gib;
       char buf[256];
-      if (q.pf8_on < 0 && q.cfg.qwen4) {  // Flash-Next: opt-in (32k tail KL 0.0229 vs 0.0205 off, top-1 94.8 vs 95.5%)
-        q.pf8_on = 0;
+      if (q.lin.pf8_on < 0 && q.cfg.qwen4) {  // Flash-Next: opt-in (32k tail KL 0.0229 vs 0.0205 off, top-1 94.8 vs 95.5%)
+        q.lin.pf8_on = 0;
         snprintf(buf, sizeof buf, "off (Flash-Next default; PF8=1 to enable)");
-      } else if (q.pf8_on < 0 && q.qa8_on > 0) {  // QA8 does the large steps without the copies
-        q.pf8_on = 0;
+      } else if (q.lin.pf8_on < 0 && q.lin.qa8_on > 0) {  // QA8 does the large steps without the copies
+        q.lin.pf8_on = 0;
         snprintf(buf, sizeof buf, "off (auto: QA8 is on; PF8=1 to force)");
-      } else if (q.pf8_on < 0) {
+      } else if (q.lin.pf8_on < 0) {
         // the same margin the auto KV sizing below keeps (KV_MARGIN_GIB, the ANE split, VISION_MARGIN_GIB for a vision
         // tower in the front end), so PF8 never takes room a vision checkpoint needs
         const double room = auto_kv ? budget - used0 - margin - copies
                                     : budget - g.dev.currentAllocatedSize / gib - req_blocks * (double)block_bytes / gib -
                                       copies - 0.08 * budget - vision_margin;
         const bool ok = g.nax && (auto_kv ? room >= need : room >= 0);
-        q.pf8_on = ok;
+        q.lin.pf8_on = ok;
         snprintf(buf, sizeof buf, "%s (auto: %s; KV room after copies %.1f GiB, need %.1f for %d x %d tokens)", ok ? "on" : "off",
                  !g.nax ? "no neural accelerators" : ok ? "fits" : "the copies would shrink the KV pool", room, need, max_running, max_ctx);
       } else {
-        snprintf(buf, sizeof buf, "%s (PF8=%d)", q.pf8_on > 0 ? "on" : "off", q.pf8_on);
+        snprintf(buf, sizeof buf, "%s (PF8=%d)", q.lin.pf8_on > 0 ? "on" : "off", q.lin.pf8_on);
       }
       pf8_why = buf;
-      knob::note(KN::PF8, q.pf8_on, !knob::set(KN::PF8));
-      if (q.pf8_on > 0) q.pf8_prepare(q.pf8_list);
+      knob::note(KN::PF8, q.lin.pf8_on, !knob::set(KN::PF8));
+      if (q.lin.pf8_on > 0) q.lin.pf8_prepare(q.lin.pf8_list);
     }
     q.log_gemm_paths();
     const double used = g.dev.currentAllocatedSize / gib - n_blocks * (double)block_bytes / gib;
@@ -440,15 +440,15 @@ int main(int argc, char** argv) {
     }
     if (!kv_fit.empty()) fputs(kv_fit.c_str(), stdout);
     printf("inferd: memory: GPU budget %.1f GiB; model + state + scratch %.1f, drafter %.1f, PF8 %.1f, KV %.1f%s -> %.1f allocated\n",
-           budget, after_model - pf8_in_model, used - after_model - (q.pf8_bytes / gib - pf8_in_model), q.pf8_bytes / gib, n_blocks * (double)block_bytes / gib, auto_kv ? " (auto)" : "",
+           budget, after_model - pf8_in_model, used - after_model - (q.lin.pf8_bytes / gib - pf8_in_model), q.lin.pf8_bytes / gib, n_blocks * (double)block_bytes / gib, auto_kv ? " (auto)" : "",
            g.dev.currentAllocatedSize / gib);
     printf("inferd: %s KV, %d KV blocks (%.0f GiB, %.1fM tokens), %d slots (%.1f GiB state), max ctx %d\n", mi.kv4 ? "4-bit" : mi.kv8 ? "8-bit" : "bf16", n_blocks,
            n_blocks * (double)block_bytes / (1ull << 30), n_blocks * (double)KV_BLOCK / 1e6, m.capacity().n_slots,
            m.capacity().n_slots * (double)m.slot_bytes() / (1ull << 30), max_ctx);
-    printf("inferd: PF8: %s, copies %.2f GiB%s, KV %.1f GiB\n", pf8_why.c_str(), (q.pf8_on > 0 ? q.pf8_bytes : q.pf8_estimate()) / gib,
-           q.pf8_on > 0 ? "" : " (not made)", n_blocks * (double)block_bytes / gib);
+    printf("inferd: PF8: %s, copies %.2f GiB%s, KV %.1f GiB\n", pf8_why.c_str(), (q.lin.pf8_on > 0 ? q.lin.pf8_bytes : q.lin.pf8_estimate()) / gib,
+           q.lin.pf8_on > 0 ? "" : " (not made)", n_blocks * (double)block_bytes / gib);
     printf("inferd: QA8 (int8-activation prefill GEMM on the packed 4-bit weights): %s, scratch %.2f GiB, steps >= %d rows\n",
-           qa8_why.c_str(), q.qa8_on > 0 ? q.qa8_bytes() / gib : 0.0, q.qa8_min);
+           qa8_why.c_str(), q.lin.qa8_on > 0 ? q.lin.qa8_bytes() / gib : 0.0, q.lin.qa8_min);
     Scheduler sch(m, g, max_running, step_tokens, 16, drafter, mtp);
     sch.ctx_limit = max_ctx;
     {  // request line and inbox bounds (R02, see Msg): a max_ctx prompt of tokens, as image rows when there is a tower
@@ -502,7 +502,7 @@ int main(int argc, char** argv) {
       w.emit = [](const Event&) {};
       const int vocab_ok = std::min(mi.vocab, 150000);  // ordinary text token ids
       // 637 at PF8_MIN 512: a 608-row step, a 29-row tail, a decode snapshot at 640 within the 8 generated tokens
-      const int len0 = std::min((std::max(q.pf8_min, 32) + 32 + 127) / 128 * 128 - 3, std::max(32, max_ctx - 64));
+      const int len0 = std::min((std::max(q.lin.pf8_min, 32) + 32 + 127) / 128 * 128 - 3, std::max(32, max_ctx - 64));
       const int lens[2] = {len0, 24};
       int steps = 0;
       for (int k = 0; k < 2; k++) {
@@ -520,7 +520,7 @@ int main(int argc, char** argv) {
       while (!w.running.empty()) w.finish(w.running.size() - 1, "cancelled");
       w.waiting.clear();
       printf("inferd: warm-up: %d + %d-token prompts, 8 tokens each (%d steps; PF8 %s, %s), %d pipelines created "
-             "(%.0f ms), %.2f s (WARMUP=0 disables)\n", lens[0], lens[1], steps, q.pf8_on > 0 ? "on" : "off",
+             "(%.0f ms), %.2f s (WARMUP=0 disables)\n", lens[0], lens[1], steps, q.lin.pf8_on > 0 ? "on" : "off",
              drafter ? "DFlash2 verify" : mtp ? "MTP verify" : "no drafter", g.pso_created - p0, g.pso_ms - pms0,
              std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     }

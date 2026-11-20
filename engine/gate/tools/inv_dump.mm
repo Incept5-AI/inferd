@@ -61,7 +61,7 @@ int main(int argc, char** argv) {
     Qwen35 m(g, ck, std::max(H, R), R, slots, pool, maxb);  // max_seqs = output rows (qdump: G * R)
     const int V = m.cfg.vocab;
     printf("loaded in %.1f s  vocab %d  seq %d (other %d)  P %d H %d R %d N %d  cb_split %d  kv8 %d  w4a8 %d\n",
-           now() - t0, V, seq, other, P, H, R, N, m.cb_split, (int)m.kv8, (int)m.use_w4a8);
+           now() - t0, V, seq, other, P, H, R, N, m.cb_split, (int)m.kv8, (int)m.lin.use_w4a8);
 
     auto step = [&](int slot, std::vector<int>& blocks, const std::vector<int>& tk, int pos, int n, bool spec) {
       core::SeqStep w{slot, &blocks, pos, tk.data() + pos, n};

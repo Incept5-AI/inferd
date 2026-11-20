@@ -218,7 +218,7 @@ int main(int argc, char** argv) {
       std::vector<int> Ms = int_list(argv[3]);
       int Mmax = *std::max_element(Ms.begin(), Ms.end());
       Qwen35 m(g, ck, Mmax, Mmax, 1, 1, 1);
-      if (m.qa8_kmax == 0) { m.qa8_on = 1; m.qa8_prepare(); }
+      if (m.lin.qa8_kmax == 0) { m.lin.qa8_on = 1; m.lin.qa8_prepare(); }
       struct Sh { const char* name; std::vector<QLinear*> ws; };
       std::vector<Sh> shapes = {{"gdn.in_proj", {}}, {"gdn.out_proj", {}}, {"attn.in_proj", {}}, {"attn.o_proj", {}},
                                 {"mlp.gate_up", {}}, {"mlp.down", {}}};
@@ -245,18 +245,18 @@ int main(int argc, char** argv) {
           a[i] = (uint16_t)((b + 0x7fff + ((b >> 16) & 1)) >> 16);
         }
       }
-      const int q_on = m.qa8_on;
+      const int q_on = m.lin.qa8_on;
       auto run1 = [&](const QLinear& W, const BufRef& C, int M, int mode, bool qa8, int reps, const std::vector<QLinear*>* ws) {
-        m.qa8_on = qa8 ? 1 : 0;
-        int pf = m.pf8_on;
-        if (qa8) m.pf8_on = 0;
+        m.lin.qa8_on = qa8 ? 1 : 0;
+        int pf = m.lin.pf8_on;
+        if (qa8) m.lin.pf8_on = 0;
         id<MTLCommandBuffer> cb = [g.queue commandBuffer];
         Enc e(g, cb);
         for (int r = 0; r < reps; r++) m.gemm(e, A, ws ? *(*ws)[r % ws->size()] : W, C, M, mode);
         e.end();
         [cb commit];
         [cb waitUntilCompleted];
-        m.pf8_on = pf;
+        m.lin.pf8_on = pf;
         return (cb.GPUEndTime - cb.GPUStartTime) / reps;
       };
       for (int M : Ms) {
@@ -264,7 +264,7 @@ int main(int argc, char** argv) {
         for (auto& sh : shapes) {
           if (sh.ws.empty()) continue;
           const QLinear& W = *sh.ws[0];
-          if (!m.qa8_route(W, M) && !(m.qa8_on = 1, m.qa8_route(W, M))) { printf("M=%4d %-12s N=%6d K=%6d: not routable\n", M, sh.name, W.N, W.K); continue; }
+          if (!m.lin.qa8_route(W, M) && !(m.lin.qa8_on = 1, m.lin.qa8_route(W, M))) { printf("M=%4d %-12s N=%6d K=%6d: not routable\n", M, sh.name, W.N, W.K); continue; }
           run1(W, C0, M, 0, false, 1, nullptr);  // bf16 outputs (MLX's qmm has no float epilogue)
           run1(W, C1, M, 0, true, 1, nullptr);
           auto bfv = [](uint16_t u) { uint32_t x = (uint32_t)u << 16; float f; memcpy(&f, &x, 4); return f; };
@@ -291,7 +291,7 @@ int main(int argc, char** argv) {
         }
         printf("M=%4d all 4-bit linears: default %.1f ms, QA8 %.1f ms per step (%.2fx)\n", M, t0s * 1e3, t1s * 1e3, t0s / t1s);
       }
-      m.qa8_on = q_on;
+      m.lin.qa8_on = q_on;
     } else if (mode == "gemm") {
       std::vector<int> Ms = int_list(argv[3]);
       int Mmax = *std::max_element(Ms.begin(), Ms.end());

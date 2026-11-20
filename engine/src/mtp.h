@@ -94,10 +94,10 @@ struct Mtp {
     e.groups(S3(1, T), S3(1024));
     e.k("hc_norm").buf(0, hidden).buf(1, m.mtp_norm_h).buf(2, hn).args(3, nh);
     e.groups(S3(1, T), S3(1024));
-    m.a8_ready = false;
+    m.lin.a8_ready = false;
     m.gemm(e, en, m.mtp_fc_e, fe, T, 0);
     m.gemm(e, hn, m.mtp_fc_h, fh, T * m.cfg.hc, 0);  // [T, hc * H] is [T * hc, H]: every stream separately
-    m.flush_split(e);
+    m.lin.flush_split(e);
     struct { int H, hc; } fa{H, m.cfg.hc};
     e.k("mtp_fuse").buf(0, fe).buf(1, fh).buf(2, hs).args(3, fa);
     e.threads(S3(H, T), S3(256));
@@ -109,7 +109,7 @@ struct Mtp {
     AttnArgs aa = m.attn_args(T);
     GdnArgs ga{S, m.cfg.lhk, m.cfg.lhv, m.cfg.ldk, m.cfg.ldv, m.cfg.conv_dim(), m.cfg.gdn_proj(), m.cfg.eps, 0, 1};
     m.encode_layer(e, cb, m.mtp_ly, -1, T, S, aa, ga);
-    m.flush_split(e);
+    m.lin.flush_split(e);
     std::swap(m.hx, hs);
   }
 
@@ -159,9 +159,9 @@ struct Mtp {
       std::swap(m.hx, hs);
       m.hyper_pre(e, m.mtp_mixer, S, false, m.blk_out);
       std::swap(m.hx, hs);
-      m.a8_ready = false;
+      m.lin.a8_ready = false;
       m.gemm(e, m.blk_out, lm, m.io.logits, S, 0);
-      m.flush_split(e);
+      m.lin.flush_split(e);
       e.k("row_argmax").buf(0, m.io.logits).buf(1, dpred).args(2, m.cfg.vocab);
       e.groups(S3(S), S3(1024));
       struct { int j, has_next, S; } pa{j, j + 1 < npass, S};
@@ -238,9 +238,9 @@ struct Mtp {
     std::swap(m.hx, hin);
     m.hyper_pre(e, m.mtp_mixer, S, false, m.blk_out);
     std::swap(m.hx, hin);
-    m.a8_ready = false;
+    m.lin.a8_ready = false;
     m.gemm(e, m.blk_out, m.lm_head, flog, S, 0);  // not m.logits: the host samples from it after the step
-    m.flush_split(e);
+    m.lin.flush_split(e);
     e.k("row_argmax").buf(0, flog).buf(1, dpred).args(2, m.cfg.vocab);
     e.groups(S3(S), S3(1024));
     e.k("mtp_scatter_slot").buf(0, dpred).buf(1, m.io.slot).buf(2, d1s).args(3, S);

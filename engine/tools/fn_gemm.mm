@@ -68,14 +68,14 @@ int main(int argc, char** argv) {
       for (std::string v; std::getline(vs, v, ';');) variants.push_back(v);
     }
     for (auto& var : variants) {
-      if (auto eq = var.find('='); eq != std::string::npos && var.substr(0, eq) == "W4A8_MAX") m.w4a8_max = std::stoi(var.substr(eq + 1));
-      printf("variant [%s] w4a8_max %d\n", var.c_str(), m.w4a8_max);
+      if (auto eq = var.find('='); eq != std::string::npos && var.substr(0, eq) == "W4A8_MAX") m.lin.w4a8_max = std::stoi(var.substr(eq + 1));
+      printf("variant [%s] w4a8_max %d\n", var.c_str(), m.lin.w4a8_max);
       for (int M : Ms) {
         double total = 0;
         for (auto& sh : shapes) {
           if (sh.ws.empty()) continue;
           const int n = (int)sh.ws.size();
-          double s = timeit([&](Enc& e) { for (auto* w : sh.ws) { m.a8_ready = false; m.gemm(e, A, *w, C, M, 0); m.flush_split(e); } }, n);
+          double s = timeit([&](Enc& e) { for (auto* w : sh.ws) { m.lin.a8_ready = false; m.gemm(e, A, *w, C, M, 0); m.lin.flush_split(e); } }, n);
           total += s * n;
           const QLinear& w0 = *sh.ws[0];
           printf("M=%5d %-15s N=%6d K=%6d bits %d%s  %8.3f ms x%-3d = %7.2f ms  %6.1f TFLOPS\n", M, sh.name, w0.N, w0.K,

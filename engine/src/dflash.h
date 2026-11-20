@@ -83,8 +83,8 @@ struct Drafter {
     const int qb = knob::i(KN::DRAFT_BITS);
     fc = load_qlinear_bf16_q8(g, ck, {"fc.weight"});
     hproj = load_qlinear_bf16_q8(g, ck, {"candidate_selector.hidden_projection.weight"});
-    tgt.flip({&fc, &hproj});
-    tgt.reserve_a8(fc.K);  // fc's K (target layers x hidden) is wider than any target GEMM's W4A8 scratch
+    tgt.lin.flip({&fc, &hproj});
+    tgt.lin.reserve_a8(fc.K);  // fc's K (target layers x hidden) is wider than any target GEMM's W4A8 scratch
     hidden_norm = ck.load(g, "hidden_norm.weight");
     norm = ck.load(g, "norm.weight");
     pred_cb = ck.load(g, "candidate_selector.predecessor_codebook");
@@ -105,7 +105,7 @@ struct Drafter {
       ly.o = load_qlinear_bf16_q8(g, ck, {p + "self_attn.o_proj.weight"}, qb);
       ly.gate_up = load_qlinear_bf16_q8(g, ck, {p + "mlp.gate_proj.weight", p + "mlp.up_proj.weight"}, qb);
       ly.down = load_qlinear_bf16_q8(g, ck, {p + "mlp.down_proj.weight"}, qb);
-      tgt.flip({&ly.kp_attn, &ly.kp_mlp, &ly.qkv, &ly.o, &ly.gate_up, &ly.down});
+      tgt.lin.flip({&ly.kp_attn, &ly.kp_mlp, &ly.qkv, &ly.o, &ly.gate_up, &ly.down});
       layers.push_back(ly);
       kr.push_back(g.alloc((size_t)tgt.n_slots * slot_ring_bytes()));
       vr.push_back(g.alloc((size_t)tgt.n_slots * slot_ring_bytes()));
