@@ -647,8 +647,8 @@ def cmd_notice(args):
         if COPY.search(head) and third and not named and "no code copied" not in head.lower():
             print(f"MISSING from NOTICE: {rel} ({COPY.search(head).group(0)})")
             bad += 1
-        elif CITE.search(head) and not named and "no code copied" not in head.lower() and args.verbose:
-            print(f"check: {rel} cites {CITE.search(head).group(0)} without a copy statement (design reference only?)")
+        elif CITE.search(head) and not named and args.verbose:
+            print(f"design credit: {rel} cites {CITE.search(head).group(0)} (no copied code stated; fine, not a notice)")
     print(f"notice: {'ok' if not bad else f'{bad} file(s) copy third-party code and are not named in NOTICE'}")
     return 1 if bad else 0
 

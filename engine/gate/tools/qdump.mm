@@ -1,6 +1,6 @@
-// qdump: per-position logits for the gate's quality tool (gate.py quality; from the 20 Nov quality baseline). Harness only: it
-// includes the unmodified 0.4.4 sources (commit 3f273b7, src/qwen35.h) and runs with the release's core.metallib,
-// from the release directory (cwd must hold build/core.metallib).
+// qdump: per-position logits for the gate's quality tool (gate.py quality; from the 20 Nov quality baseline). Harness
+// only: it includes this tree's engine sources (src/qwen35.h) unmodified and runs from engine/ with build/core.metallib
+// (gate/tools/build.sh builds it; the 20 Nov study built the same file against 0.4.4, commit 3f273b7).
 //
 //   qdump <model_dir> <tokens.txt> <out_dir> <H> <R> [G=1] [P=2048]
 //

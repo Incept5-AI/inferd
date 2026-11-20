@@ -231,7 +231,6 @@ to the host, fails it.
 
 | item | why, or when |
 |---|---|
-| `tools/fleet/studio_lock.sh` | Only on the Studios, which are out of bounds during P0 |
 | Spark's `check` adapter | Out of scope (PLAN §3, S1) |
 | `gate.py submit` to the queue | The queue job scripts call gate.py directly |
 | `costs/<model>.json`, cards | P7/P8 |
