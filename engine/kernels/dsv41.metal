@@ -454,3 +454,66 @@ kernel void ds_bf16_to_f32_scaled(device const bfloat* x [[buffer(0)]], device f
                                   constant DsScaleArgs& p [[buffer(2)]], uint i [[thread_position_in_grid]]) {
   if ((int)i < p.n) y[i] = float(x[i]) * p.scale;
 }
+
+// ---- Serving (multi-sequence steps, 20 Nov). RoPE with a per-row position (rows of several sequences in one step):
+// position of row r = pos[r] * scale; rotates the last 64 dims of each head (interleaved pairs), as ds_rope.
+struct DsRopePArgs { int heads, D; float scale; int inverse; };
+kernel void ds_rope_p(device bfloat* x [[buffer(0)]], device const float* freqs [[buffer(1)]], device const int* pos [[buffer(2)]],
+                      constant DsRopePArgs& p [[buffer(3)]], uint3 gid [[thread_position_in_grid]]) {
+  const int i = gid.x, h = gid.y, r = gid.z;
+  if (i >= 32 || h >= p.heads) return;
+  device bfloat* t = x + ((size_t)r * p.heads + h) * p.D + (p.D - 64) + 2 * i;
+  const float ang = float(pos[r]) * p.scale / freqs[i] * (p.inverse ? -1.f : 1.f);
+  const float c = cos(ang), s = sin(ang), a = float(t[0]), b = float(t[1]);
+  t[0] = bfloat(a * c - b * s);
+  t[1] = bfloat(a * s + b * c);
+}
+
+// Attention of one sequence's T query rows (positions pos0..pos0+T-1) over its window rows, stored contiguously from
+// absolute position wbase (win row j - wbase), and up to K selected compressed rows (sel [T, K], -1 none; K 0 = none).
+struct DsAttn2Args { int heads, D, W, K, pos0, wbase; float scale; };
+kernel void ds_attn2(device const bfloat* q [[buffer(0)]], device const bfloat* win [[buffer(1)]],
+                     device const bfloat* comp [[buffer(2)]], device const float* sinks [[buffer(3)]],
+                     device bfloat* out [[buffer(4)]], device const int* sel [[buffer(5)]], constant DsAttn2Args& p [[buffer(6)]],
+                     uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  const int h = tg.x, t = tg.y, pos = p.pos0 + t;
+  device const bfloat* qr = q + ((size_t)t * p.heads + h) * p.D;
+  const float q0 = float(qr[2 * tid]), q1 = float(qr[2 * tid + 1]);
+  threadgroup float part[8];
+  float mx = sinks[h], den = 1.f, o0 = 0.f, o1 = 0.f;
+  auto visit = [&](device const bfloat* k) {
+    const float k0 = float(k[2 * tid]), k1 = float(k[2 * tid + 1]);
+    float d = simd_sum(q0 * k0 + q1 * k1);
+    if (lane == 0) part[sg] = d;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float s = 0.f;
+    for (int i = 0; i < 8; i++) s += part[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    s *= p.scale;
+    const float nm = max(mx, s), c = exp(mx - nm), e = exp(s - nm);
+    den = den * c + e;
+    o0 = o0 * c + e * k0;
+    o1 = o1 * c + e * k1;
+    mx = nm;
+  };
+  const int w0 = max(p.wbase, pos - p.W + 1);
+  for (int j = w0; j <= pos; j++) visit(win + (size_t)(j - p.wbase) * p.D);
+  if (p.K > 0) {
+    device const int* sl = sel + (size_t)t * p.K;
+    for (int k = 0; k < p.K; k++) {
+      const int g = sl[k];
+      if (g >= 0) visit(comp + (size_t)g * p.D);
+    }
+  }
+  device bfloat* o = out + ((size_t)t * p.heads + h) * p.D;
+  o[2 * tid] = bfloat(o0 / den);
+  o[2 * tid + 1] = bfloat(o1 / den);
+}
+
+// n 16-bit values from src to dst (offsets already applied by the caller's BufRef::at).
+struct DsCopyArgs { int n; };
+kernel void ds_copy16(device const ushort* src [[buffer(0)]], device ushort* dst [[buffer(1)]], constant DsCopyArgs& p [[buffer(2)]],
+                      uint i [[thread_position_in_grid]]) {
+  if ((int)i < p.n) dst[i] = src[i];
+}

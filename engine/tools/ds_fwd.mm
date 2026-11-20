@@ -157,8 +157,9 @@ int main(int argc, char** argv) {
       e.k("ds_rmsnorm").buf(0, in).buf(1, w).buf(2, o).args(3, a);
       e.groups(MTLSizeMake(rows, 1, 1), MTLSizeMake(256, 1, 1));
     };
-    auto rope = [&](Enc& e, const BufRef& xb, const BufRef& fr, int rows, int heads, int pos0, float scale, int inverse) {
-      struct { int heads, D, pos0; float scale; int inverse; } a{heads, D, pos0, scale, inverse};
+    auto rope = [&](Enc& e, const BufRef& xb, const BufRef& fr, int rows, int heads, int pos0, float scale, int inverse,
+                    int Dh = 0) {  // Dh: head width (default the 512-wide attention head; 128 for the indexer)
+      struct { int heads, D, pos0; float scale; int inverse; } a{heads, Dh ? Dh : D, pos0, scale, inverse};
       e.k("ds_rope").buf(0, xb).buf(1, fr).args(2, a);
       e.threads(MTLSizeMake(32, heads, rows), MTLSizeMake(32, 1, 1));
     };
@@ -284,7 +285,7 @@ int main(int argc, char** argv) {
               idxk[l] = g.alloc((size_t)G * DI * 2);
               run_lin(g, e, comp[l], iwk, idxk[l], G);   // the indexer reads the unroped latent
               norm(e, idxk[l], iknw, idxk[l], G, DI);
-              rope(e, idxk[l], freqs, G, 1, 0, (float)ratio, 0);
+              rope(e, idxk[l], freqs, G, 1, 0, (float)ratio, 0, DI);
               rope(e, comp[l], freqs, G, 1, 0, (float)ratio, 0);
               fq(e, comp[l], G * D, 16, 2);
             }
@@ -293,7 +294,7 @@ int main(int argc, char** argv) {
             const int Gs = compG[c.kv_src[l]];
             sc = buf((size_t)T * Gs * 4);
             run_lin(g, e, qn, iwqb, iq, T);
-            rope(e, iq, freqs, T, IH, 0, 1.f, 0);
+            rope(e, iq, freqs, T, IH, 0, 1.f, 0, DI);
             run_lin(g, e, xn, iwp, wpb, T);
             struct { int n; float scale; } wa{T * IH, 1.f / std::sqrt((float)DI * IH)};
             e.k("ds_bf16_to_f32_scaled").buf(0, wpb).buf(1, wpf).args(2, wa);
