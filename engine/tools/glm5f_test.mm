@@ -16,6 +16,57 @@ int main(int argc, char** argv) {
   // pfbench: the prefill bar's twin (flash-hy4/scripts/ref_prefill.py): fresh random tokens, a fresh slot, chunked
   // prefill of [chunk] rows per step through the stepping engine (the server's path), one warm-up first.
   //   glm5f_test pfbench <model> <T,T,...> <chunk> [B:T,...]
+  // dcbench: decode at a real prefilled context: for each B, B fresh random T-token prompts (chunked prefill, one
+  // sequence at a time, [chunk] rows a step), then [steps] greedy decode steps over all B together.
+  //   glm5f_test dcbench <model> <B,B,...> <T> <steps> [chunk=4096]
+  if (argc >= 6 && std::string(argv[1]) == "dcbench") {
+    @autoreleasepool {
+      std::vector<int> Bs;
+      for (std::string a = argv[3]; !a.empty();) { size_t j = a.find(','); Bs.push_back(atoi(a.substr(0, j).c_str())); a = j == std::string::npos ? "" : a.substr(j + 1); }
+      const int T = atoi(argv[4]), steps = atoi(argv[5]), chunk = argc > 6 ? atoi(argv[6]) : 4096;
+      int maxB = 1;
+      for (int b : Bs) maxB = std::max(maxB, b);
+      Gpu g("build/core.metallib");
+      Checkpoint ck(argv[2]);
+      Glm5Flash m(g, ck);
+      G5Engine eng(m, maxB, (T + steps + 255) / 256 * 256, std::max(chunk, maxB));
+      printf("engine resident: %d layers, %.1f GiB\n", eng.NL, g.dev.currentAllocatedSize / 1073741824.0);
+      std::mt19937 rng(4321);
+      for (int B : Bs) {
+        std::vector<std::vector<int>> toks(B, std::vector<int>(T));
+        for (auto& r : toks) for (auto& v : r) v = 1000 + (int)(rng() % 99000);
+        std::vector<std::vector<float>> last(B);
+        const double tp = now();
+        for (int b = 0; b < B; b++) {
+          eng.reset_slot(b);
+          for (int p = 0; p < T; p += chunk) {
+            const int n = std::min(chunk, T - p);
+            auto lg = eng.step({{b, p, toks[b].data() + p, n}});
+            if (p + n == T) last[b] = lg[0];
+          }
+        }
+        const double pf = now() - tp;
+        std::vector<int> nx(B);
+        double td = 0;
+        for (int s = 0; s < steps; s++) {
+          std::vector<G5Engine::Work> w;
+          for (int b = 0; b < B; b++) {
+            const auto& l = last[b];
+            nx[b] = (int)(std::max_element(l.begin(), l.end()) - l.begin());
+          }
+          for (int b = 0; b < B; b++) w.push_back({b, T + s, &nx[b], 1});
+          const double t1 = now();
+          auto lg = eng.step(w);
+          if (s > 0) td += now() - t1;  // the first decode step compiles pipelines
+          for (int b = 0; b < B; b++) last[b] = lg[b];
+        }
+        printf("{\"engine\": \"inferd glm5f\", \"B\": %d, \"T\": %d, \"steps\": %d, \"prefill_s\": %.1f, \"ms_per_step\": %.2f, \"tok_s_per_stream\": %.1f, \"tok_s_total\": %.1f}\n",
+               B, T, steps - 1, pf, td / (steps - 1) * 1e3, (steps - 1) / td, B * (steps - 1) / td);
+        fflush(stdout);
+      }
+    }
+    return 0;
+  }
   if (argc >= 5 && std::string(argv[1]) == "pfbench") {
     @autoreleasepool {
       auto list = [](const char* a) { std::vector<std::pair<int, int>> r; std::string s(a);
