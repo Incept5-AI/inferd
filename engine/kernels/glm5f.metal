@@ -1102,3 +1102,46 @@ kernel void g5_rlog_t(device const bfloat* x [[buffer(0)]], device const float* 
   if ((int)e < a.n)
     for (int r = 0; r < nr; r++) logits[(size_t)(r0 + r) * a.n + e] = acc[r];
 }
+
+// g5s_kda with DV value rows per simdgroup: the token's gate, key and query (4 dk each per lane) are loaded once for
+// DV state rows instead of once per row (g5s_kda re-read them 128 times per head per token: 14% of a 16k prefill
+// step, L2-bound). Per row the arithmetic and its order are g5s_kda's. grid threads (32, Dl / DV, H * NS), threadgroups
+// (32, 4, 1).
+template <int DV>
+kernel void g5s_kda_v(device const bfloat* qkv [[buffer(0)]], device const float* g [[buffer(1)]],
+                      device const float* beta [[buffer(2)]], device bfloat* y [[buffer(3)]],
+                      device float* st [[buffer(4)]], device const G5Seq* sq [[buffer(5)]],
+                      constant G5Step& a [[buffer(6)]],
+                      uint3 tpg [[thread_position_in_grid]], uint3 tptg [[thread_position_in_threadgroup]]) {
+  const int Dk = 128, s = tpg.z / a.H, hv = tpg.z % a.H, dv0 = tpg.y * DV, dk = tptg.x;
+  const G5Seq q = sq[s];
+  const size_t plane = (size_t)a.R * a.C;
+  device float* S = st + (((size_t)q.slot * a.H + hv) * Dk + dv0) * Dk + 4 * dk;
+  float x[DV][4];
+  for (int v = 0; v < DV; v++) for (int i = 0; i < 4; i++) x[v][i] = S[v * Dk + i];
+  for (int r = q.r0; r < q.r0 + q.n; r++) {
+    const size_t ro = (size_t)r * a.C + hv * Dk;
+    float gv[4], kv4[4], qv[4];
+    for (int i = 0; i < 4; i++) {
+      gv[i] = g[ro + 4 * dk + i];
+      kv4[i] = float(qkv[plane + ro + 4 * dk + i]);
+      qv[i] = float(qkv[ro + 4 * dk + i]);
+    }
+    const float b = beta[(size_t)r * a.H + hv];
+    for (int v = 0; v < DV; v++) {
+      float kv = 0.f;
+      for (int i = 0; i < 4; i++) { x[v][i] *= gv[i]; kv += x[v][i] * kv4[i]; }
+      kv = simd_sum(kv);
+      const float delta = (float(qkv[2 * plane + ro + dv0 + v]) - kv) * b;
+      float o = 0.f;
+      for (int i = 0; i < 4; i++) { x[v][i] += kv4[i] * delta; o += x[v][i] * qv[i]; }
+      o = simd_sum(o);
+      if (dk == 0) y[ro + dv0 + v] = bfloat(o);
+    }
+  }
+  for (int v = 0; v < DV; v++) for (int i = 0; i < 4; i++) S[v * Dk + i] = x[v][i];
+}
+template [[host_name("g5s_kda_v4")]] kernel void g5s_kda_v<4>(device const bfloat*, device const float*, device const float*,
+    device bfloat*, device float*, device const G5Seq*, constant G5Step&, uint3, uint3);
+template [[host_name("g5s_kda_v8")]] kernel void g5s_kda_v<8>(device const bfloat*, device const float*, device const float*,
+    device bfloat*, device float*, device const G5Seq*, constant G5Step&, uint3, uint3);

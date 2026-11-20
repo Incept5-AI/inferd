@@ -214,7 +214,13 @@ struct G5Engine {
           G5Args ga_{R, C, m.Hl, 0, 0, m.lower};
           e.k("g5_kda_gates").buf(0, fb).buf(1, y.A_log).buf(2, y.dt_bias).buf(3, gf).buf(4, bb).buf(5, beta).args(6, ga_);
           e.threads(S3(C, R), S3(256));
-          if (on("kda")) {
+          static const int kdv = getenv("G5_KDA_DV") ? atoi(getenv("G5_KDA_DV")) : 4;  // value rows per simdgroup (1: g5s_kda)
+          if (on("kda") && kdv > 1 && R > 1) {
+            char nm[16];
+            snprintf(nm, sizeof nm, "g5s_kda_v%d", kdv);
+            e.k(nm).buf(0, conv).buf(1, gf).buf(2, beta).buf(3, yk).buf(4, kst[li]).buf(5, sq).args(6, st);
+            e.threads(S3(32, m.Dl / kdv, m.Hl * NS), S3(32, 4, 1));
+          } else if (on("kda")) {
             e.k("g5s_kda").buf(0, conv).buf(1, gf).buf(2, beta).buf(3, yk).buf(4, kst[li]).buf(5, sq).args(6, st);
             e.threads(S3(32, m.Dl, m.Hl * NS), S3(32, 4, 1));
           }
