@@ -143,7 +143,7 @@ struct Dsv41 {
   void arena_reserve(size_t bytes) {
     arena_off = 0;
     if (bytes <= arena_cap) return;
-    if (arena && g.resident) { [g.resident removeAllocation:arena]; [g.resident commit]; }
+    if (arena) g.release(arena);
     arena = nil;
     arena_cap = std::max(bytes, arena_cap * 3 / 2);
     arena = g.alloc(arena_cap);
