@@ -84,3 +84,8 @@ clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framew
 clang++ -std=c++20 -O2 -Isrc tools/json_test.cc -o build/json_test
 clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framework IOKit -framework IOSurface tools/weights_test.mm -o build/weights_test
 clang++ -std=c++20 -O2 -Isrc tools/spill_test.cc -o build/spill_test
+# Hy4-flash (branch hy4flash): its own metallib (hy4 kernels + core's qmv4/8 + MLX's NAX qmm) and the test tool.
+# kernels/hy4.metal is built without fast math (exact by default: precise exp/rsqrt/sin/cos, no reassociation).
+xcrun metal -std=metal4.0 -O3 -fno-fast-math -I src -c kernels/hy4.metal -o build/hy4.air
+xcrun metallib build/hy4.air build/core.air build/mlx_qmm.air build/moe.air build/mlx_gather.air -o build/hy4.metallib
+clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framework IOKit -framework IOSurface tools/hy4_test.mm -o build/hy4_test
