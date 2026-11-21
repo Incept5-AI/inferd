@@ -224,7 +224,11 @@ inline void Qwen35::encode_attn(Enc& e, Layer& ly, int T, int S, AttnArgs& aa) {
       q2.ns = qsa_ns2;
       q2.own_splits = 0;
       q2.qtiles = tk;  // the mask's stride (attn_fn MASK)
-      q2.chunk = ((tk + splits - 1) / splits + 127) / 128 * 128;
+      // split the keys a tile can really hold (each row selects at most qsa_dense_end keys), not the pool's capacity
+      // tk: from capacity, 16k decode gave chunks of 512 and only 5 of 17 splits had keys (fn-decode, 21 Nov)
+      static const bool ubound = knob::i(KN::QSA_UNION_BOUND) != 0;
+      const int ukeys = ubound ? std::min(tk, std::max(1, qsa_ulrows) * cfg.qsa_dense_end()) : tk;
+      q2.chunk = ((ukeys + splits - 1) / splits + 127) / 128 * 128;
       const bool iq = kv8 && attn_iq && qsa_maxn <= kMaxBlock;
       for (int u0 = 0; u0 < qsa_nu; u0 += qsa_umax) {
         const int n = std::min(qsa_umax, qsa_nu - u0);

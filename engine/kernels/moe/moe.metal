@@ -746,6 +746,73 @@ kernel void moe_dn2r(device const bfloat* act [[buffer(0)]], device const int* r
 MGUR(4, 8, 2) MGUR(4, 8, 4) MGUR(4, 4, 2) MGUR(4, 4, 4)
 MDNR(4, 8, 2) MDNR(4, 8, 4) MDNR(4, 4, 2) MDNR(4, 4, 4)
 
+// ---- One-row gate/up with the routing folded in (fn-decode, 21 Nov 2026; oMLX's routed decode shape) ----
+// moe_gu2r without the plan launch: every simdgroup runs moe_topk on the router logits (fp32, the same code as
+// moe_plan, so the same picks and weights) and takes pick u = tg.y; slot k is the shared expert. Threadgroup (0, 0)
+// writes ridx / rw / rsg for the down launch. T == 1 only. grid: (I / (8 * RPS), k + 1), 256 threads.
+struct MoeFoldArgs { int k, I, K, xr, T, E, stride; };
+template <int EB, int SB, int RPS>
+kernel void moe_gu2f(device const bfloat* x [[buffer(0)]], device const float* rlog [[buffer(1)]],
+                     device const uchar* EW [[buffer(2)]], device const bfloat* ES [[buffer(3)]],
+                     device const bfloat* EBi [[buffer(4)]], device const uchar* SW [[buffer(5)]],
+                     device const bfloat* SS [[buffer(6)]], device const bfloat* SBi [[buffer(7)]],
+                     device bfloat* act [[buffer(8)]], constant MoeFoldArgs& p [[buffer(9)]],
+                     device int* ridx [[buffer(10)]], device float* rw [[buffer(11)]], device float* rsg [[buffer(12)]],
+                     uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                     uint lane [[thread_index_in_simdgroup]]) {
+  const int u = tg.y, kk = p.k, I = p.I, K = p.K, G = K / 64;
+  const int n0 = (tg.x * 8 + sg) * RPS;
+  const bool shared = u >= kk;
+  int e = 0;
+  if (!shared || (tg.x == 0 && sg == 0)) {
+    int idx[16];
+    float wt[16];
+    moe_topk(rlog, p.E, kk, lane, idx, wt);
+    e = shared ? 0 : idx[u];
+    if (tg.x == 0 && tg.y == 0 && sg == 0 && lane == 0) {
+      for (int j = 0; j < kk; j++) { ridx[j] = idx[j]; rw[j] = wt[j]; }
+      rsg[0] = 1.f / (1.f + exp(-rlog[p.E]));
+    }
+  }
+  if (n0 >= I) return;
+  device const uchar* W = shared ? SW : EW;
+  device const bfloat* Sc = shared ? SS : ES;
+  device const bfloat* Bi = shared ? SBi : EBi;
+  const size_t base = shared ? 0 : (size_t)e * 2 * I;
+  const int j = shared ? kk : u;
+  float ag[RPS], au[RPS];
+#pragma unroll
+  for (int r = 0; r < RPS; r++) ag[r] = au[r] = 0;
+  for (int k = lane * 16; k < K; k += 512) {
+    float xv[16];
+    const float sx = ld16(x + k, xv);
+#pragma unroll
+    for (int r = 0; r < RPS; r++) {
+      const size_t rg = base + n0 + r, ru = rg + I;
+      if (shared) {
+        ag[r] += float(Sc[rg * G + k / 64]) * moe_dot16<SB>(W + rg * K * SB / 8, k, xv, p.xr) + float(Bi[rg * G + k / 64]) * sx;
+        au[r] += float(Sc[ru * G + k / 64]) * moe_dot16<SB>(W + ru * K * SB / 8, k, xv, p.xr) + float(Bi[ru * G + k / 64]) * sx;
+      } else {
+        ag[r] += float(Sc[rg * G + k / 64]) * moe_dot16<EB>(W + rg * K * EB / 8, k, xv, 0) + float(Bi[rg * G + k / 64]) * sx;
+        au[r] += float(Sc[ru * G + k / 64]) * moe_dot16<EB>(W + ru * K * EB / 8, k, xv, 0) + float(Bi[ru * G + k / 64]) * sx;
+      }
+    }
+  }
+#pragma unroll
+  for (int r = 0; r < RPS; r++) {
+    const float sg2 = simd_sum(ag[r]), su2 = simd_sum(au[r]);
+    if (lane == 0) {
+      const float g = float(bfloat(sg2)), uu = float(bfloat(su2));
+      act[(size_t)j * I + n0 + r] = bfloat(float(bfloat(g / (1.f + exp(-g)))) * uu);
+    }
+  }
+}
+#define MGUF(EB, SB, RPS) template [[host_name("moe_gu2f_" #EB "_" #SB "_r" #RPS)]] kernel void moe_gu2f<EB, SB, RPS>( \
+    device const bfloat*, device const float*, device const uchar*, device const bfloat*, device const bfloat*,            \
+    device const uchar*, device const bfloat*, device const bfloat*, device bfloat*, constant MoeFoldArgs&, device int*,    \
+    device float*, device float*, uint2, uint, uint);
+MGUF(4, 8, 2) MGUF(4, 8, 4) MGUF(4, 4, 2) MGUF(4, 4, 4)
+
 
 // Router logits from the 35B-A3B's 8-bit router (MoeW [1][N][K], group 64, unflipped; the shared gate is row N - 1)
 // for T <= TM rows, the weights read once: y float [T, N]. One simdgroup per output row, 16 columns per lane per

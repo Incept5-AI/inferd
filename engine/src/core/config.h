@@ -204,6 +204,8 @@ constexpr double kBig = 1e18;
   X(FN_FUSE_IPROJ, Perf, None, Atoi, 1, "", -kBig, kBig, "Flash-Next: QSA index projection fused into in_proj") \
   X(MOE_PLAN_RANK, Perf, None, Atoi, 0, "", 0, 1, "Qwen MoE routing plan: rank-form top-k (moe_plan_rk, meant byte-identical to moe_plan). OFF: Studio FN 2k B=1 11.03 -> 12.95 ms, B=4 18.6 -> 26.9 (21 Nov)") \
   X(MOE_RPS, Perf, None, Atoi, 2, "", 1, 4, "Qwen MoE (MOE_V2): outputs per simdgroup in the one-row gate/up and the down kernels (moe_gu2r / moe_dn2r, byte-identical; 1 = moe_gu2 / moe_dn2)") \
+  X(QSA_UNION_BOUND, Perf, None, Atoi, 1, "", 0, 1, "Flash-Next QSA union tiles: split the keys rows x qsa_dense_end can hold, not the pool capacity (0: the old capacity split)") \
+  X(MOE_FOLD, Perf, None, Atoi, 1, "", 0, 1, "Qwen MoE one-row decode: routing (moe_topk, fp32) folded into the gate/up launch (moe_gu2f), no moe_plan launch") \
   X(FN_NATIVE_HC, Perf, None, Atoi, 0, "", 0, 1, "Flash-Next: hyper-connection kernels on native-width weights (hc_ndn / hc_umn, byte-identical). OFF: Studio FN 2k B=1 +0.6 ms (21 Nov; the runtime-width unpack costs more than the 0.25 GiB it saves)") \
   X(FN_NATIVE_DEC, Perf, None, Atoi, 1, "", 0, 1, "Flash-Next: decode GEMVs (M <= 2) of linears widened to 8 bits read each part at its native 4/5/6 bits (qmvs, byte-identical to qmv8; a native copy of those weights, ~1.5 GiB)") \
   X(QSA_SC_MB, Perf, None, Int, 64, "", 1, 1 << 16, "QSA score scratch (MiB)") \
