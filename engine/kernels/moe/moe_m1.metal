@@ -1,0 +1,525 @@
+// MoE decode kernels for 1..8 rows (refactor P23 MoeOp small-M path, 02 §2.4), in TensorFold 1.3.2's shape
+// (results/tf-glm5f-decode-2026-11-21 §3; design only, no TF code): three launches per MoE layer.
+//   1. m1_logits: router logits for every row (each router row read once for all rows). With ROUTE, the last
+//      threadgroup to finish also routes every row (top-k, weights) and writes the step's plan: the unique experts in
+//      ascending id order and, per unique expert, each row's pick index (or -1).
+//   2. m1_gu: gate/up + SwiGLU of every (row, pick) and of the shared expert (the last slot of the same launch). Slot z
+//      = one unique expert, its weights read once for every row that picked it. REPLAY (one row): no plan; every
+//      simdgroup replays row 0's top-k from the logits and takes pick z (TF's pick form).
+//   3. m1_dn: down of every (row, pick) and of the shared expert -> y [R][TOPK][DO] and ysh [R][SDO], bf16.
+//   The weighted combine reads y in pick order (fixed): m1_comb_* below, or folded into the next op's prologue
+//   (m1_comb_hcx_g5: GLM-5.3-Flash's combine inside the mHC expand that follows the MoE anyway).
+// Weight rows: 8 bytes a lane a step (kernels/common/qdot.h), RPS rows a simdgroup, NSG simdgroups a threadgroup,
+// compile-time K/N per model (the Cfg structs).
+//
+// Exact class: fp32 sums in a fixed order, the reference's bf16 rounding points (per model, ACT_*), lowest-index ties in
+// the top-k. Bits of a row depend only on that row's inputs: batch invariant, and REPLAY == plan. Build with
+// -fno-fast-math -ffp-contract=off (precise exp; no contraction outside the explicit fma()s).
+#include "../common/qdot.h"
+
+enum : int { SC_SIGMOID = 0, SC_SOFTMAX = 1 };  // sigmoid(l) + bias, renormalised x scale | softmax, renormalised
+enum : int { ACT_DIV = 0, ACT_MUL = 1 };          // bf16(bf16(g/(1+e^-g)) * u) (GLM, Qwen) | bf16(g * sig(g) * u) (Hy4)
+enum : int { WT_F32 = 0, WT_BF16 = 1, WT_Q8 = 2 };  // router weight type
+
+// Per-model shapes. KI/N: routed expert input/intermediate width; GES: rows per expert in the gate (and up) stack (N:
+// separate gate and up stacks; 2N: one [E][2N][KI] stack, up = rows N..2N-1); DO: routed output width. S*: the shared
+// expert (input SKI, intermediate SN, output SDO; gate and up separate buffers, or stacked by the caller's offsets).
+// LS: logits per row (E, plus the shared-gate row for Qwen).
+struct CfgG5P {  // GLM-5.3-Flash, pipenetwork 4-bit
+  static constant constexpr int D = 4096, KI = 4096, N = 2048, GES = 2048, DO = 4096, SKI = 4096, SN = 2048, SDO = 4096;
+  static constant constexpr int E = 288, TOPK = 8, LS = 288, RB = 4, SB = 4, WT = WT_F32, SCORE = SC_SIGMOID, ACTR = ACT_DIV,
+                       ACTS = ACT_DIV;
+  static constant constexpr bool HYEPS = false, SHGATE = false, SFLIP = false;
+};
+struct CfgG5J {  // GLM-5.3-Flash, Jundot oQ4e: 8-bit shared expert (Metal has no derived classes: a full copy)
+  static constant constexpr int D = 4096, KI = 4096, N = 2048, GES = 2048, DO = 4096, SKI = 4096, SN = 2048, SDO = 4096;
+  static constant constexpr int E = 288, TOPK = 8, LS = 288, RB = 4, SB = 8, WT = WT_F32, SCORE = SC_SIGMOID, ACTR = ACT_DIV,
+                       ACTS = ACT_DIV;
+  static constant constexpr bool HYEPS = false, SHGATE = false, SFLIP = false;
+};
+struct CfgHy4 {  // Hy4-flash: routed experts on the 1536-wide latent, shared on the full width
+  static constant constexpr int D = 3072, KI = 1536, N = 1536, GES = 3072, DO = 1536, SKI = 3072, SN = 1536, SDO = 3072;
+  static constant constexpr int E = 512, TOPK = 16, LS = 512, RB = 4, SB = 4, WT = WT_BF16, SCORE = SC_SIGMOID, ACTR = ACT_MUL,
+                       ACTS = ACT_MUL;
+  static constant constexpr bool HYEPS = true, SHGATE = false, SFLIP = false;
+};
+struct CfgQ35 {  // Qwen3.6-35B-A3B: 8-bit router + shared-gate row, 8-bit shared expert (stacked gate|up)
+  static constant constexpr int D = 2048, KI = 2048, N = 512, GES = 1024, DO = 2048, SKI = 2048, SN = 512, SDO = 2048;
+  static constant constexpr int E = 256, TOPK = 8, LS = 257, RB = 4, SB = 8, WT = WT_Q8, SCORE = SC_SOFTMAX, ACTR = ACT_DIV,
+                       ACTS = ACT_DIV;
+  static constant constexpr bool HYEPS = false, SHGATE = true, SFLIP = false;
+};
+struct CfgQ35F {  // as CfgQ35 with the shared expert flipped at load (W8A8 on)
+  static constant constexpr int D = 2048, KI = 2048, N = 512, GES = 1024, DO = 2048, SKI = 2048, SN = 512, SDO = 2048;
+  static constant constexpr int E = 256, TOPK = 8, LS = 257, RB = 4, SB = 8, WT = WT_Q8, SCORE = SC_SOFTMAX, ACTR = ACT_DIV,
+                       ACTS = ACT_DIV;
+  static constant constexpr bool HYEPS = false, SHGATE = true, SFLIP = true;
+};
+
+constant constexpr int PB = 8;  // plan rows per unique expert (B <= 8)
+// plan: [0] unique count; [1, 1 + umax) unique experts (ascending id); [1 + umax + u * PB + r] row r's pick index of
+// unique expert u, or -1. umax = min(E, R * TOPK).
+struct M1Args { int R, umax; float scale, rlim, slim; int pad; };
+
+template <int ACT> inline bfloat swiglu_act(float gv, float uv, float lim) {
+  const float g = min(float(bfloat(gv)), lim), u = clamp(float(bfloat(uv)), -lim, lim);
+  if (ACT == ACT_DIV) return bfloat(float(bfloat(g / (1.f + exp(-g)))) * u);
+  const float t = g * sigmoid_f(g);
+  return bfloat(t * u);
+}
+
+// ---- routing of one row (every lane gets the same picks and weights), as g5_rsel / hy_rsel / moe_topk.
+template <class C>
+inline void route_row(device const float* l, device const float* bias, uint lane, float scale, thread int* pick,
+                      thread float* wt, thread float& sgate) {
+  constexpr int PER = (C::E + 31) / 32;
+  float s[PER], v[PER];
+  if (C::SCORE == SC_SIGMOID) {
+#pragma unroll
+    for (int i = 0; i < PER; i++) {
+      const int e = (int)lane + 32 * i;
+      s[i] = e < C::E ? sigmoid_f(l[e]) : 0.f;
+      v[i] = e < C::E ? s[i] + bias[e] : -INFINITY;
+    }
+    float tot = 0.f;
+    for (int k = 0; k < C::TOPK; k++) {
+      float bv = -INFINITY;
+      int be = 0x7fffffff;
+#pragma unroll
+      for (int i = 0; i < PER; i++)
+        if (v[i] > bv) { bv = v[i]; be = (int)lane + 32 * i; }
+      for (int off = 16; off > 0; off /= 2) {  // argmax, ties: the lowest expert index
+        const float ov = simd_shuffle_xor(bv, (ushort)off);
+        const int oe = simd_shuffle_xor(be, (ushort)off);
+        if (ov > bv || (ov == bv && oe < be)) { bv = ov; be = oe; }
+      }
+      const int ii = be >> 5;
+      float sv = 0.f;
+#pragma unroll
+      for (int i = 0; i < PER; i++)
+        if (i == ii) { sv = s[i]; if ((be & 31) == (int)lane) v[i] = -INFINITY; }
+      sv = simd_shuffle(sv, (ushort)(be & 31));
+      pick[k] = be;
+      wt[k] = sv;
+      tot += sv;
+    }
+    const float z = C::HYEPS ? tot + 1e-20f : tot;
+    for (int k = 0; k < C::TOPK; k++) wt[k] = wt[k] / z * scale;
+    sgate = 0.f;
+  } else {  // softmax over E (fp32), top-k of the probabilities, renormalised (moe_topk)
+    float mx = -INFINITY;
+#pragma unroll
+    for (int i = 0; i < PER; i++) {
+      const int e = (int)lane + 32 * i;
+      v[i] = e < C::E ? l[e] : -INFINITY;
+      mx = max(mx, v[i]);
+    }
+    mx = simd_max(mx);
+    float sum = 0.f;
+#pragma unroll
+    for (int i = 0; i < PER; i++) { v[i] = exp(v[i] - mx); sum += v[i]; }
+    sum = simd_sum(sum);
+    float tot = 0.f;
+    for (int k = 0; k < C::TOPK; k++) {
+      float best = -1.f;
+      int bi = 0;
+#pragma unroll
+      for (int i = 0; i < PER; i++)
+        if (v[i] > best) { best = v[i]; bi = i * 32 + (int)lane; }
+      const float m = simd_max(best);
+      const int who = simd_min(best == m ? bi : 1 << 30);
+#pragma unroll
+      for (int i = 0; i < PER; i++)
+        if (i == (who >> 5) && (who & 31) == (int)lane) v[i] = -1.f;
+      pick[k] = who;
+      wt[k] = m / sum;
+      tot += wt[k];
+    }
+    for (int k = 0; k < C::TOPK; k++) wt[k] = wt[k] / tot;
+    sgate = C::SHGATE ? sigmoid_f(l[C::E]) : 0.f;
+  }
+}
+
+// ---- launch 1: router logits [R][LS] fp32 (+ ROUTE: the last threadgroup routes and plans).
+// 256 threads = 8 simdgroups; SPLIT simdgroups per logit row (K split, partials added in order); grid ceil(LS / (8 /
+// SPLIT)). ctr: one int, 0 between calls (the last threadgroup resets it).
+template <class C, int WT, int SPLIT, int MAXB>
+inline void logit_dot(device const bfloat* x, device const void* W, device const bfloat* WS, device const bfloat* WZ,
+                      int n, int part, int R, uint lane, thread float* acc) {
+  constexpr int KP = C::D / SPLIT;
+  const int k0 = part * KP;
+#pragma unroll
+  for (int m = 0; m < MAXB; m++) acc[m] = 0.f;
+  if (WT == WT_F32) {
+    device const float* w = (device const float*)W + (size_t)n * C::D + k0 + lane * 4;
+    for (int i = 0; i < KP; i += 128) {
+      const float4 wv = *(device const float4*)(w + i);
+#pragma unroll
+      for (int m = 0; m < MAXB; m++) {
+        if (m >= R) break;
+        const bfloat4 xv = *(device const bfloat4*)(x + (size_t)m * C::D + k0 + i + lane * 4);
+        float a = acc[m];
+        a = fma(wv.x, float(xv.x), a); a = fma(wv.y, float(xv.y), a);
+        a = fma(wv.z, float(xv.z), a); a = fma(wv.w, float(xv.w), a);
+        acc[m] = a;
+      }
+    }
+  } else if (WT == WT_BF16) {
+    device const bfloat* w = (device const bfloat*)W + (size_t)n * C::D + k0 + lane * 8;
+    for (int i = 0; i < KP; i += 256) {
+      const bfloat4 w0 = *(device const bfloat4*)(w + i), w1 = *(device const bfloat4*)(w + i + 4);
+#pragma unroll
+      for (int m = 0; m < MAXB; m++) {
+        if (m >= R) break;
+        device const bfloat* xp = x + (size_t)m * C::D + k0 + i + lane * 8;
+        const bfloat4 x0 = *(device const bfloat4*)xp, x1 = *(device const bfloat4*)(xp + 4);
+        float a = acc[m];
+        a = fma(float(w0.x), float(x0.x), a); a = fma(float(w0.y), float(x0.y), a);
+        a = fma(float(w0.z), float(x0.z), a); a = fma(float(w0.w), float(x0.w), a);
+        a = fma(float(w1.x), float(x1.x), a); a = fma(float(w1.y), float(x1.y), a);
+        a = fma(float(w1.z), float(x1.z), a); a = fma(float(w1.w), float(x1.w), a);
+        acc[m] = a;
+      }
+    }
+  } else {  // 8-bit affine, 16 values (one uint4) a lane a step of 512
+    constexpr int KG = C::D / 64;
+    device const uchar* w = (device const uchar*)W + (size_t)n * C::D + k0 + lane * 16;
+    for (int i = 0; i < KP; i += 512) {
+      const uint4 u = *(device const uint4*)(w + i);
+      const int gi = (k0 + i + (int)lane * 16) / 64;
+      const float s = WS[(size_t)n * KG + gi], b = WZ[(size_t)n * KG + gi];
+#pragma unroll
+      for (int m = 0; m < MAXB; m++) {
+        if (m >= R) break;
+        float xt[8];
+        device const bfloat* xp = x + (size_t)m * C::D + k0 + i + lane * 16;
+        const float s0 = qload<8>(xp, xt);
+        const float d0 = qdot<8, false>(uint2(u.x, u.y), xt);
+        const float s1 = qload<8>(xp + 8, xt);
+        const float d1 = qdot<8, false>(uint2(u.z, u.w), xt);
+        acc[m] += qpart(s, b, d0 + d1, s0 + s1);
+      }
+    }
+  }
+}
+
+template <class C, int SPLIT, int MAXB, bool ROUTE>
+kernel void m1_logits(device const bfloat* x [[buffer(0)]], device const void* W [[buffer(1)]],
+                      device const bfloat* WS [[buffer(2)]], device const bfloat* WZ [[buffer(3)]],
+                      device float* logits [[buffer(4)]], device const float* bias [[buffer(5)]],
+                      device int* plan [[buffer(6)]], device int* ridx [[buffer(7)]], device float* rw [[buffer(8)]],
+                      device float* rsg [[buffer(9)]], device atomic_int* ctr [[buffer(10)]],
+                      constant M1Args& a [[buffer(11)]], uint tg [[threadgroup_position_in_grid]],
+                      uint ntg [[threadgroups_per_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                      uint lane [[thread_index_in_simdgroup]], uint tid [[thread_index_in_threadgroup]]) {
+  constexpr int RPT = 8 / SPLIT;
+  threadgroup float partial[8][MAXB];
+  threadgroup int last_tg;
+  threadgroup int tp[PB * 16];
+  const int n = (int)tg * RPT + (int)sg / SPLIT, part = (int)sg % SPLIT;
+  float acc[MAXB];
+  if (n < C::LS) logit_dot<C, C::WT, SPLIT, MAXB>(x, W, WS, WZ, n, part, a.R, lane, acc);
+#pragma unroll
+  for (int m = 0; m < MAXB; m++) {
+    const float v = simd_sum(n < C::LS ? acc[m] : 0.f);
+    if (SPLIT > 1) { if (lane == 0) partial[sg][m] = v; }
+    else if (lane == 0 && n < C::LS && m < a.R) logits[(size_t)m * C::LS + n] = v;
+  }
+  if (SPLIT > 1) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (part == 0 && n < C::LS && (int)lane < MAXB && (int)lane < a.R) {
+      float t = partial[sg][lane];
+      for (int p = 1; p < SPLIT; p++) t += partial[sg + p][lane];
+      logits[(size_t)lane * C::LS + n] = t;
+    }
+  }
+  if (!ROUTE) return;
+  // Last threadgroup: route every row, then plan (deterministic: it reads only completed logits).
+  atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+  threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+  if (tid == 0) {
+    const int prev = atomic_fetch_add_explicit(ctr, 1, memory_order_relaxed);
+    last_tg = prev == (int)ntg - 1;
+    if (last_tg) atomic_store_explicit(ctr, 0, memory_order_relaxed);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (!last_tg) return;
+  atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+  for (int r = (int)sg; r < a.R; r += 8) {
+    int pick[C::TOPK];
+    float wt[C::TOPK], sgate;
+    route_row<C>(logits + (size_t)r * C::LS, bias, lane, a.scale, pick, wt, sgate);
+    if (lane == 0) {
+      for (int k = 0; k < C::TOPK; k++) {
+        tp[r * C::TOPK + k] = pick[k];
+        ridx[r * C::TOPK + k] = pick[k];
+        rw[r * C::TOPK + k] = wt[k];
+      }
+      if (C::SHGATE) rsg[r] = sgate;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg != 0) return;
+  const int RK = a.R * C::TOPK;
+  int cnt = 0;
+  for (int e0 = 0; e0 < C::E; e0 += 32) {
+    const int e = e0 + (int)lane;
+    bool has = false;
+    if (e < C::E)
+      for (int q = 0; q < RK; q++) has |= tp[q] == e;
+    const int pre = simd_prefix_exclusive_sum(has ? 1 : 0), tot = simd_sum(has ? 1 : 0);
+    if (has) {
+      const int u = cnt + pre;
+      plan[1 + u] = e;
+      for (int r = 0; r < PB; r++) {
+        int k = -1;
+        if (r < a.R)
+          for (int j = 0; j < C::TOPK; j++)
+            if (tp[r * C::TOPK + j] == e) k = j;
+        plan[1 + a.umax + u * PB + r] = k;
+      }
+    }
+    cnt += tot;
+  }
+  if (lane == 0) plan[0] = cnt;
+}
+
+// Members of slot z: rows[m] / ks[m] (pick index) for m < MAXB; returns the expert (-1: nothing to do).
+template <class C, int MAXB, bool REPLAY>
+inline int slot_members(int z, device const float* logits, device const float* bias, device const int* plan,
+                        device const int* ridx, constant M1Args& a, uint lane, bool from_logits, thread int* rows,
+                        thread int* ks) {
+#pragma unroll
+  for (int m = 0; m < MAXB; m++) { rows[m] = -1; ks[m] = -1; }
+  if (REPLAY) {  // one row; pick z
+    int e;
+    if (from_logits) {
+      int pick[C::TOPK];
+      float wt[C::TOPK], sgate;
+      route_row<C>(logits, bias, lane, a.scale, pick, wt, sgate);
+      e = -1;
+      for (int k = 0; k < C::TOPK; k++) if (k == z) e = pick[k];
+    } else {
+      e = ridx[z];
+    }
+    rows[0] = 0; ks[0] = z;
+    return e;
+  }
+  if (z >= plan[0]) return -1;
+  const int e = plan[1 + z];
+#pragma unroll
+  for (int m = 0; m < MAXB; m++) {
+    const int k = m < a.R ? plan[1 + a.umax + z * PB + m] : -1;
+    if (k >= 0) { rows[m] = m; ks[m] = k; }
+  }
+  return e;
+}
+
+// ---- launch 2: gate/up SwiGLU. grid (ceil(max(N, SN) / (NSG * RPS)), umax + 1), NSG * 32 threads. Slot umax (REPLAY:
+// TOPK) is the shared expert, every row. Routed act [R][TOPK][N]; shared acts [R][SN]. Weights unflipped except the
+// shared expert when C::SFLIP. REPLAY writes row 0's ridx / rw / rsg from threadgroup (0, 0).
+template <class C, int NSG, int RPS, int MAXB, bool REPLAY>
+kernel void m1_gu(device const bfloat* x [[buffer(0)]], device const bfloat* xs [[buffer(1)]],
+                  device const uchar* GW [[buffer(2)]], device const bfloat* GS [[buffer(3)]], device const bfloat* GZ [[buffer(4)]],
+                  device const uchar* UW [[buffer(5)]], device const bfloat* US [[buffer(6)]], device const bfloat* UZ [[buffer(7)]],
+                  device const uchar* SGW [[buffer(8)]], device const bfloat* SGS [[buffer(9)]], device const bfloat* SGZ [[buffer(10)]],
+                  device const uchar* SUW [[buffer(11)]], device const bfloat* SUS [[buffer(12)]], device const bfloat* SUZ [[buffer(13)]],
+                  device const float* logits [[buffer(14)]], device const float* bias [[buffer(15)]],
+                  device const int* plan [[buffer(16)]], device int* ridx [[buffer(17)]], device float* rw [[buffer(18)]],
+                  device float* rsg [[buffer(19)]], device bfloat* act [[buffer(20)]], device bfloat* acts [[buffer(21)]],
+                  constant M1Args& a [[buffer(22)]], uint2 tg [[threadgroup_position_in_grid]],
+                  uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  const int z = (int)tg.y, n0 = ((int)tg.x * NSG + (int)sg) * RPS;
+  const int umax = REPLAY ? C::TOPK : a.umax;
+  float ag[RPS * MAXB], au[RPS * MAXB];
+  int rows[MAXB], ks[MAXB];
+  if (z == umax) {  // shared expert
+    if (n0 >= C::SN) return;
+#pragma unroll
+    for (int m = 0; m < MAXB; m++) rows[m] = m < a.R ? m : -1;
+    constexpr int RBY = C::SKI * C::SB / 8, KG = C::SKI / 64;
+    dot2<C::SB, C::SFLIP, C::SKI, RPS, MAXB>(xs, rows, SGW + (size_t)n0 * RBY, SGS + (size_t)n0 * KG, SGZ + (size_t)n0 * KG,
+                                              SUW + (size_t)n0 * RBY, SUS + (size_t)n0 * KG, SUZ + (size_t)n0 * KG, lane, ag, au);
+#pragma unroll
+    for (int j = 0; j < RPS; j++)
+#pragma unroll
+      for (int m = 0; m < MAXB; m++) {
+        if (rows[m] < 0) continue;
+        const float gv = simd_sum(ag[j * MAXB + m]), uv = simd_sum(au[j * MAXB + m]);
+        if (lane == 0) acts[(size_t)m * C::SN + n0 + j] = swiglu_act<C::ACTS>(gv, uv, a.slim);
+      }
+    return;
+  }
+  if (REPLAY && tg.x == 0 && z == 0 && sg == 0) {  // row 0's routing for launch 3 and the combine
+    int pick[C::TOPK];
+    float wt[C::TOPK], sgate;
+    route_row<C>(logits, bias, lane, a.scale, pick, wt, sgate);
+    if (lane == 0) {
+      for (int k = 0; k < C::TOPK; k++) { ridx[k] = pick[k]; rw[k] = wt[k]; }
+      if (C::SHGATE) rsg[0] = sgate;
+    }
+  }
+  if (n0 >= C::N) return;
+  const int e = slot_members<C, MAXB, REPLAY>(z, logits, bias, plan, ridx, a, lane, true, rows, ks);
+  if (e < 0) return;
+  constexpr int RBY = C::KI * C::RB / 8, KG = C::KI / 64;
+  const size_t row = (size_t)e * C::GES + n0;
+  dot2<C::RB, false, C::KI, RPS, MAXB>(x, rows, GW + row * RBY, GS + row * KG, GZ + row * KG, UW + row * RBY,
+                                       US + row * KG, UZ + row * KG, lane, ag, au);
+#pragma unroll
+  for (int j = 0; j < RPS; j++)
+#pragma unroll
+    for (int m = 0; m < MAXB; m++) {
+      if (rows[m] < 0) continue;
+      const float gv = simd_sum(ag[j * MAXB + m]), uv = simd_sum(au[j * MAXB + m]);
+      if (lane == 0) act[((size_t)rows[m] * C::TOPK + ks[m]) * C::N + n0 + j] = swiglu_act<C::ACTR>(gv, uv, a.rlim);
+    }
+}
+
+// ---- launch 3: down. grid (ceil(max(DO, SDO) / (NSG * RPS)), umax + 1). y [R][TOPK][DO], ysh [R][SDO] (bf16).
+// REPLAY: slot z's expert is ridx[z] (row 0, written by launch 2).
+template <class C, int NSG, int RPS, int MAXB, bool REPLAY>
+kernel void m1_dn(device const bfloat* act [[buffer(0)]], device const bfloat* acts [[buffer(1)]],
+                  device const uchar* DW [[buffer(2)]], device const bfloat* DS [[buffer(3)]], device const bfloat* DZ [[buffer(4)]],
+                  device const uchar* SDW [[buffer(5)]], device const bfloat* SDS [[buffer(6)]], device const bfloat* SDZ [[buffer(7)]],
+                  device const int* plan [[buffer(8)]], device const int* ridx [[buffer(9)]],
+                  device bfloat* y [[buffer(10)]], device bfloat* ysh [[buffer(11)]], constant M1Args& a [[buffer(12)]],
+                  uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                  uint lane [[thread_index_in_simdgroup]]) {
+  const int z = (int)tg.y, n0 = ((int)tg.x * NSG + (int)sg) * RPS;
+  const int umax = REPLAY ? C::TOPK : a.umax;
+  float acc[RPS * MAXB];
+  int rows[MAXB], ks[MAXB];
+  if (z == umax) {
+    if (n0 >= C::SDO) return;
+#pragma unroll
+    for (int m = 0; m < MAXB; m++) rows[m] = m < a.R ? m : -1;
+    constexpr int RBY = C::SN * C::SB / 8, KG = C::SN / 64;
+    dot1<C::SB, C::SFLIP, C::SN, RPS, MAXB>(acts, rows, SDW + (size_t)n0 * RBY, SDS + (size_t)n0 * KG,
+                                             SDZ + (size_t)n0 * KG, lane, acc);
+#pragma unroll
+    for (int j = 0; j < RPS; j++)
+#pragma unroll
+      for (int m = 0; m < MAXB; m++) {
+        if (rows[m] < 0) continue;
+        const float v = simd_sum(acc[j * MAXB + m]);
+        if (lane == 0) ysh[(size_t)m * C::SDO + n0 + j] = bfloat(v);
+      }
+    return;
+  }
+  if (n0 >= C::DO) return;
+  const int e = slot_members<C, MAXB, REPLAY>(z, nullptr, nullptr, plan, ridx, a, lane, false, rows, ks);
+  if (e < 0) return;
+  int arow[MAXB];
+#pragma unroll
+  for (int m = 0; m < MAXB; m++) arow[m] = rows[m] < 0 ? -1 : rows[m] * C::TOPK + ks[m];
+  constexpr int RBY = C::N * C::RB / 8, KG = C::N / 64;
+  const size_t row = (size_t)e * C::DO + n0;
+  dot1<C::RB, false, C::N, RPS, MAXB>(act, arow, DW + row * RBY, DS + row * KG, DZ + row * KG, lane, acc);
+#pragma unroll
+  for (int j = 0; j < RPS; j++)
+#pragma unroll
+    for (int m = 0; m < MAXB; m++) {
+      if (rows[m] < 0) continue;
+      const float v = simd_sum(acc[j * MAXB + m]);
+      if (lane == 0) y[(size_t)arow[m] * C::DO + n0 + j] = bfloat(v);
+    }
+}
+
+// ---- the combine, in pick order (k = 0 .. TOPK-1, fp32 fma), per model. These are the "fold into the next op" pieces:
+// m1_comb_val gives one output element; a consumer kernel calls it in its prologue instead of reading a combined row.
+template <class C>
+inline float m1_comb_val(device const bfloat* y, device const float* rw, int t, int d) {
+  float v = 0.f;
+  for (int k = 0; k < C::TOPK; k++) v = fma(rw[t * C::TOPK + k], float(y[((size_t)t * C::TOPK + k) * C::DO + d]), v);
+  return v;
+}
+// GLM-5.3-Flash: the combine folded into the mHC expand (g5_hc_expand with r = bf16(bf16(sum) + shared)):
+// X[t][i][d] = bf16(post[t][i] * r + sum_j comb[t][j][i] * X[t][j][d]). grid threads (D, R).
+struct M1Comb { int R, D; };
+kernel void m1_comb_hcx_g5(device bfloat* X [[buffer(0)]], device const bfloat* y [[buffer(1)]],
+                           device const bfloat* ysh [[buffer(2)]], device const float* rw [[buffer(3)]],
+                           device const float* post [[buffer(4)]], device const float* comb [[buffer(5)]],
+                           constant M1Comb& a [[buffer(6)]], uint2 gid [[thread_position_in_grid]]) {
+  const int d = (int)gid.x, t = (int)gid.y;
+  if (d >= a.D || t >= a.R) return;
+  const float rv = float(bfloat(float(bfloat(m1_comb_val<CfgG5P>(y, rw, t, d))) + float(ysh[(size_t)t * a.D + d])));
+  device bfloat* xr = X + (size_t)t * 4 * a.D;
+  float res[4];
+  for (int j = 0; j < 4; j++) res[j] = float(xr[(size_t)j * a.D + d]);
+  for (int i = 0; i < 4; i++) {
+    float v = post[t * 4 + i] * rv;
+    for (int j = 0; j < 4; j++) v = fma(comb[t * 16 + j * 4 + i], res[j], v);
+    xr[(size_t)i * a.D + d] = bfloat(v);
+  }
+}
+// The same combine alone (out [R][D] = bf16(bf16(sum) + shared)), for checks and for consumers other than the mHC.
+kernel void m1_comb_g5(device bfloat* out [[buffer(0)]], device const bfloat* y [[buffer(1)]],
+                       device const bfloat* ysh [[buffer(2)]], device const float* rw [[buffer(3)]],
+                       constant M1Comb& a [[buffer(4)]], uint2 gid [[thread_position_in_grid]]) {
+  const int d = (int)gid.x, t = (int)gid.y;
+  if (d >= a.D || t >= a.R) return;
+  out[(size_t)t * a.D + d] = bfloat(float(bfloat(m1_comb_val<CfgG5P>(y, rw, t, d))) + float(ysh[(size_t)t * a.D + d]));
+}
+// Hy4: the routed combine on the latent (accb = bf16(sum), the input of routed_expert_up_proj); the shared expert's
+// output joins after that projection, in the combine norm. grid threads (L, R).
+kernel void m1_comb_hy4(device bfloat* out [[buffer(0)]], device const bfloat* y [[buffer(1)]],
+                        device const float* rw [[buffer(2)]], constant M1Comb& a [[buffer(3)]],
+                        uint2 gid [[thread_position_in_grid]]) {
+  const int d = (int)gid.x, t = (int)gid.y;
+  if (d >= a.D || t >= a.R) return;
+  out[(size_t)t * a.D + d] = bfloat(m1_comb_val<CfgHy4>(y, rw, t, d));
+}
+// Qwen MoE: x[t][d] = bf16(x + bf16(sum_k w_k y_k + sigmoid_gate * shared)) (the residual add of moe_dn2). grid (D, R).
+kernel void m1_comb_q35(device bfloat* x [[buffer(0)]], device const bfloat* y [[buffer(1)]],
+                        device const bfloat* ysh [[buffer(2)]], device const float* rw [[buffer(3)]],
+                        device const float* rsg [[buffer(4)]], constant M1Comb& a [[buffer(5)]],
+                        uint2 gid [[thread_position_in_grid]]) {
+  const int d = (int)gid.x, t = (int)gid.y;
+  if (d >= a.D || t >= a.R) return;
+  const float v = fma(rsg[t], float(ysh[(size_t)t * a.D + d]), m1_comb_val<CfgQ35>(y, rw, t, d));
+  device bfloat& o = x[(size_t)t * a.D + d];
+  o = bfloat(float(o) + float(bfloat(v)));
+}
+
+// Harness helper: a 256 MiB stream that evicts the system-level cache before a cold call.
+kernel void m1_thrash(device const float4* x [[buffer(0)]], device float4* y [[buffer(1)]], uint i [[thread_position_in_grid]]) {
+  y[i] = x[i] * 1.0001f;
+}
+
+// ---- instances: m1_logits_<cfg>_s<SPLIT>_b<MAXB>[_r], m1_gu_<cfg>_n<NSG>_r<RPS>_b<MAXB>[_rep], m1_dn_... the same.
+#define M1_LOG(CF, cf, S, B, RT, sfx)                                                                                       \
+  template [[host_name("m1_logits_" #cf "_s" #S "_b" #B sfx)]] kernel void m1_logits<CF, S, B, RT>(                     \
+      device const bfloat*, device const void*, device const bfloat*, device const bfloat*, device float*,              \
+      device const float*, device int*, device int*, device float*, device float*, device atomic_int*,                  \
+      constant M1Args&, uint, uint, uint, uint, uint);
+#define M1_LOGS(CF, cf, S)                                                                                                 \
+  M1_LOG(CF, cf, S, 1, false, "") M1_LOG(CF, cf, S, 2, false, "") M1_LOG(CF, cf, S, 4, false, "")                         \
+  M1_LOG(CF, cf, S, 8, false, "") M1_LOG(CF, cf, S, 1, true, "_r") M1_LOG(CF, cf, S, 2, true, "_r")                       \
+  M1_LOG(CF, cf, S, 4, true, "_r") M1_LOG(CF, cf, S, 8, true, "_r")
+#define M1_GU(CF, cf, NS, RP, B, REP, sfx)                                                                                 \
+  template [[host_name("m1_gu_" #cf "_n" #NS "_r" #RP "_b" #B sfx)]] kernel void m1_gu<CF, NS, RP, B, REP>(             \
+      device const bfloat*, device const bfloat*, device const uchar*, device const bfloat*, device const bfloat*,      \
+      device const uchar*, device const bfloat*, device const bfloat*, device const uchar*, device const bfloat*,       \
+      device const bfloat*, device const uchar*, device const bfloat*, device const bfloat*, device const float*,       \
+      device const float*, device const int*, device int*, device float*, device float*, device bfloat*, device bfloat*, \
+      constant M1Args&, uint2, uint, uint);
+#define M1_DN(CF, cf, NS, RP, B, REP, sfx)                                                                                 \
+  template [[host_name("m1_dn_" #cf "_n" #NS "_r" #RP "_b" #B sfx)]] kernel void m1_dn<CF, NS, RP, B, REP>(             \
+      device const bfloat*, device const bfloat*, device const uchar*, device const bfloat*, device const bfloat*,      \
+      device const uchar*, device const bfloat*, device const bfloat*, device const int*, device const int*,            \
+      device bfloat*, device bfloat*, constant M1Args&, uint2, uint, uint);
+#define M1_SHAPE(CF, cf, NS, RP)                                                                                           \
+  M1_GU(CF, cf, NS, RP, 1, false, "") M1_GU(CF, cf, NS, RP, 2, false, "") M1_GU(CF, cf, NS, RP, 4, false, "")             \
+  M1_GU(CF, cf, NS, RP, 8, false, "") M1_GU(CF, cf, NS, RP, 1, true, "_rep")                                             \
+  M1_DN(CF, cf, NS, RP, 1, false, "") M1_DN(CF, cf, NS, RP, 2, false, "") M1_DN(CF, cf, NS, RP, 4, false, "")             \
+  M1_DN(CF, cf, NS, RP, 8, false, "") M1_DN(CF, cf, NS, RP, 1, true, "_rep")
+#define M1_CFG(CF, cf)                                                                                                     \
+  M1_LOGS(CF, cf, 1) M1_LOGS(CF, cf, 2) M1_LOGS(CF, cf, 4)                                                               \
+  M1_SHAPE(CF, cf, 1, 1) M1_SHAPE(CF, cf, 1, 2) M1_SHAPE(CF, cf, 1, 4) M1_SHAPE(CF, cf, 2, 2) M1_SHAPE(CF, cf, 4, 2)    \
+  M1_SHAPE(CF, cf, 2, 4)
+M1_CFG(CfgG5P, g5p)
+M1_CFG(CfgG5J, g5j)
+M1_CFG(CfgHy4, hy4)
+M1_CFG(CfgQ35, q35)
+M1_CFG(CfgQ35F, q35f)
