@@ -6,6 +6,7 @@
 #pragma once
 #include "glm5f.h"
 #include "core/config.h"
+#include "ops/gather.h"
 
 struct G5Seq { int slot, p0, r0, n; };
 struct G5Step { int R, NS, C, H, cap, capP; float eps; };
@@ -67,6 +68,7 @@ struct G5Engine {
 
   // MLX's gathered quantized matmul over expert-sorted rows (kernels/moe/mlx_gather.metal; unflipped weights).
   void gqmm(Enc& e, const BufRef& A, const QW& W, const BufRef& C, int R) {
+    if (!g.nax) return gqmm_sg(g, e, A, W.q.wq, W.q.s, W.q.b, moffs_, C, R, W.q.N, W.q.K, W.E, W.q.bits);  // M1-M4
     const int bm = R / W.E >= 16 ? 64 : 16;
     char nm[40];
     snprintf(nm, sizeof nm, "mlx_gqmm_b%d_bm%d", W.q.bits, bm);

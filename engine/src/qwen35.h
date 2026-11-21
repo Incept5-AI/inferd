@@ -38,6 +38,7 @@ static int gpu_cores() {
 #include "qwen4.h"
 #include "core/config.h"
 #include "ops/linear.h"
+#include "ops/gather.h"
 #include "spec/drafter.h"
 #include "spec/mtp_head.h"
 
