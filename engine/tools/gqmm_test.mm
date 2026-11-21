@@ -9,6 +9,7 @@
 // simdgroups; src/ops/gather.h), and the MXFP4 pair "mxnax" (mxfp4 fp_gather_qmm_rhs_nax, bm 32) / "mxsg"
 // (fp_gather_qmm_rhs, MLX's non-NAX tiles; src/mxq.h mx_gqmm). Default: all five.
 // Prints, per op: max |err| / rms(ref) and the share of outputs off by more than 2^-7 relative (bf16 rounding is 2^-9).
+// On a no-NAX GPU Gpu refuses the NAX kernels; NAX_ON_NONAX=1 runs them anyway (they are reported, not judged).
 // Exit status (release gate, tools/release_gate.sh): 1 if moe_sort / moe_gather are not exact, or if a kernel the
 // engine routes to on this GPU (sg, mxsg on M1-M4; nax16, nax64, mxnax on M5+) has rel-rms > 1e-2 or > 0.1% bad
 // outputs. The NAX kernels on a no-NAX GPU are reported (expected garbage) but do not fail the run.
@@ -192,6 +193,10 @@ int main(int argc, char** argv) {
           printf("  %s: not in the metallib, skipped\n", name.c_str());
           continue;
         }
+        if (!g.nax && Gpu::mlx_nax_kernel(name) && !knob::on(KN::NAX_ON_NONAX)) {
+          printf("  %s: MLX-NAX kernel, refused on this no-NAX GPU (NAX_ON_NONAX=1 runs it for the record)\n", name.c_str());
+          continue;
+        }
         BufRef Ys = g.alloc((size_t)R * N * 2);
         memset(Ys.ptr<char>(), 0xff, (size_t)R * N * 2);  // NaN fill: unwritten outputs show up
         id<MTLCommandBuffer> cb = [g.queue commandBuffer];
@@ -253,6 +258,10 @@ int main(int argc, char** argv) {
                                     : "mxfp4_gather_qmm_rhs_nt_bfloat16_t_gs_32_b_4_bm_16_bn_32_bk_32_wm_1_wn_2";
         if (![g.lib newFunctionWithName:[NSString stringWithUTF8String:name.c_str()]]) {
           printf("  %s: not in the metallib, skipped\n", name.c_str());
+          continue;
+        }
+        if (!g.nax && Gpu::mlx_nax_kernel(name) && !knob::on(KN::NAX_ON_NONAX)) {
+          printf("  %s: MLX-NAX kernel, refused on this no-NAX GPU (NAX_ON_NONAX=1 runs it for the record)\n", name.c_str());
           continue;
         }
         const int bm = nx ? 32 : 16, bn = nx ? 64 : 32;
