@@ -3,6 +3,7 @@
 // deepseek_v4 hyper_connection.py, used as the numerical reference these kernels are gated against.
 // Every kernel computes in fp32 and stores bf16 where the reference stores bf16.
 #include <metal_stdlib>
+#include "g5_keylist.h"
 using namespace metal;
 
 struct G5Args { int T, D, H, n, stride; float eps; };
@@ -240,18 +241,12 @@ kernel void g5_mla_attn(device const bfloat* qlat [[buffer(0)]], device const bf
   threadgroup int keys[2304];
   threadgroup float q[512];
   threadgroup float red[8];
-  threadgroup atomic_int nk;
-  if (tid == 0) atomic_store_explicit(&nk, 0, memory_order_relaxed);
+  threadgroup int ktot[16];
   device const bfloat* qr = qlat + ((size_t)h * a.T + t) * L;
   for (int i = tid; i < L; i += 256) q[i] = float(qr[i]);
+  // ascending key list (g5_keylist.h; was an atomic append, nondeterministic order)
+  const int n = g5_key_list<256>(keys, 2304, sel + (size_t)t * a.n, t, a.n == 0, ktot, tid, lane, sg);
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  const int tail0 = (t + 1) / 4 * 4;
-  for (int s = tid; s <= t; s += 256) {
-    bool ok = a.n == 0 || s >= tail0 || sel[(size_t)t * a.n + s / 4];
-    if (ok) { int i = atomic_fetch_add_explicit(&nk, 1, memory_order_relaxed); if (i < 2304) keys[i] = s; }
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  const int n = min(atomic_load_explicit(&nk, memory_order_relaxed), 2304);
   float mx = -INFINITY;
   for (int i = tid; i < n; i += 256) {
     device const bfloat* kr = lat + (size_t)keys[i] * L;
@@ -627,20 +622,12 @@ kernel void g5s_mla_attn(device const bfloat* qlat [[buffer(0)]], device const b
   threadgroup int keys[2304];
   threadgroup float qv[512];
   threadgroup float red[8];
-  threadgroup atomic_int nk;
-  if (tid == 0) atomic_store_explicit(&nk, 0, memory_order_relaxed);
+  threadgroup int ktot[16];
   device const bfloat* lat = cache + (size_t)sq[rs[r]].slot * a.cap * L;
   device const bfloat* qr = qlat + ((size_t)h * a.R + r) * L;
   for (int i = tid; i < L; i += 256) qv[i] = float(qr[i]);
+  const int n = g5_key_list<256>(keys, 2304, sel + (size_t)r * a.capP, pos, pos < 2048, ktot, tid, lane, sg);
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  const int tail0 = (pos + 1) / 4 * 4;
-  const bool dense = pos < 2048;
-  for (int s = tid; s <= pos; s += 256) {
-    bool ok = dense || s >= tail0 || sel[(size_t)r * a.capP + s / 4];
-    if (ok) { int i = atomic_fetch_add_explicit(&nk, 1, memory_order_relaxed); if (i < 2304) keys[i] = s; }
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  const int n = min(atomic_load_explicit(&nk, memory_order_relaxed), 2304);
   float mx = -INFINITY;
   for (int i = tid; i < n; i += 256) {
     device const bfloat* kr = lat + (size_t)keys[i] * L;
@@ -965,23 +952,21 @@ kernel void g5s_mla_mq(device const bfloat* qlat [[buffer(0)]], device const bfl
                        uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
   const int r = gid.x, h = gid.y * 8 + sg, L = 512, pos = rp[r];
   threadgroup int keys[2304];
-  threadgroup atomic_int nk;
-  if (tid == 0) atomic_store_explicit(&nk, 0, memory_order_relaxed);
+  threadgroup int ktot[16];
+  // ascending key list (g5_keylist.h; was an atomic append, nondeterministic order)
+  const int n = g5_key_list<256>(keys, 2304, sel + (size_t)r * a.capP, pos, pos < 2048, ktot, tid, lane, sg);
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  const int tail0 = (pos + 1) / 4 * 4;
-  const bool dense = pos < 2048;
-  for (int s = tid; s <= pos; s += 256) {
-    bool ok = dense || s >= tail0 || sel[(size_t)r * a.capP + s / 4];
-    if (ok) { int i = atomic_fetch_add_explicit(&nk, 1, memory_order_relaxed); if (i < 2304) keys[i] = s; }
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  const int n = min(atomic_load_explicit(&nk, memory_order_relaxed), 2304);
   device const bfloat* lat = cache + (size_t)sq[rs[r]].slot * a.cap * L + lane * 16;
   device const bfloat* qr = qlat + ((size_t)h * a.R + r) * L + lane * 16;
   float q[16], acc[16];
   for (int j = 0; j < 16; j++) { q[j] = float(qr[j]) * a.eps; acc[j] = 0.f; }
   float m = -INFINITY, l = 0.f;
-  for (int i = 0; i < n; i++) {
+  // Each head starts its pass at its own fixed point of the list (h / H of the way in) and wraps: the order per head
+  // is fixed (deterministic), and the 64 heads of a decode row do not all read the same key row at the same moment
+  // (with one ascending list for every head, decode B=1 ran 3.5% slower than with the old atomic lists' scattered
+  // orders, 21 Nov).
+  const int i0 = n > 0 ? int((long)h * n / a.H) : 0;
+  for (int c_ = 0, i = i0; c_ < n; c_++, i = i + 1 == n ? 0 : i + 1) {
     device const bfloat* kr = lat + (size_t)keys[i] * L;
     float kv[16], part = 0.f;
     for (int j = 0; j < 16; j++) { kv[j] = float(kr[j]); part += q[j] * kv[j]; }

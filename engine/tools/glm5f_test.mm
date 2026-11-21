@@ -48,6 +48,7 @@ int main(int argc, char** argv) {
         const double pf = now() - tp;
         std::vector<int> nx(B);
         double td = 0;
+        if (Enc::prof) Enc::prof->clear();
         for (int s = 0; s < steps; s++) {
           std::vector<G5Engine::Work> w;
           for (int b = 0; b < B; b++) {
@@ -63,6 +64,14 @@ int main(int argc, char** argv) {
         printf("{\"engine\": \"inferd glm5f\", \"B\": %d, \"T\": %d, \"steps\": %d, \"prefill_s\": %.1f, \"ms_per_step\": %.2f, \"tok_s_per_stream\": %.1f, \"tok_s_total\": %.1f}\n",
                B, T, steps - 1, pf, td / (steps - 1) * 1e3, (steps - 1) / td, B * (steps - 1) / td);
         fflush(stdout);
+        if (Enc::prof) {  // PROF_KERNELS=1: GPU ms per kernel over the decode steps (each dispatch alone), largest first
+          std::vector<std::pair<double, std::string>> v;
+          double tot = 0;
+          for (auto& [k, ms] : *Enc::prof) { v.push_back({ms, k}); tot += ms; }
+          std::sort(v.rbegin(), v.rend());
+          fprintf(stderr, "decode kernels B=%d T=%d steps=%d: total GPU %.1f ms\n", B, T, steps, tot);
+          for (auto& [ms, k] : v) fprintf(stderr, "  %9.2f ms %5.1f%%  %s\n", ms, 100 * ms / tot, k.c_str());
+        }
       }
     }
     return 0;

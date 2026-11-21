@@ -395,6 +395,9 @@ kernel void glm_idx_score(device const bfloat* qb [[buffer(0)]],
 
 // Top-TOPK positions of each row's scores (radix select on the order-preserving uint of the float), one threadgroup
 // (1024 threads) per row. Rows with pos + 1 <= TOPK: cnt = -1 (attend to every visible key).
+// Deterministic (21 Nov 2026): ties at the threshold go to the lowest positions, and sel lists the chosen positions in
+// ascending order. Until then both the tie winners and the list order came from atomic counters (PLAN §4 #14), so
+// two identical runs differed by max|dlogit| ~1.2.
 inline uint ordkey(float f) { const uint u = as_type<uint>(f); return (u & 0x80000000u) ? ~u : (u | 0x80000000u); }
 kernel void glm_topk(device const float* sc [[buffer(0)]],
                      device int* sel [[buffer(1)]],
@@ -402,14 +405,15 @@ kernel void glm_topk(device const float* sc [[buffer(0)]],
                      device const int* pos [[buffer(3)]],
                      constant int2& rr [[buffer(4)]],
                      uint r [[threadgroup_position_in_grid]],
-                     uint tid [[thread_index_in_threadgroup]]) {
+                     uint tid [[thread_index_in_threadgroup]],
+                     uint lane [[thread_index_in_simdgroup]],
+                     uint sg [[simdgroup_index_in_threadgroup]]) {
   const int t = rr.x + r, n = pos[t] + 1;
   if (n <= TOPK) { if (tid == 0) cnt[t] = -1; return; }
   device const float* s = sc + (size_t)r * rr.y;
   threadgroup atomic_uint hist[256];
   threadgroup uint pre[2];  // prefix found so far, how many still needed among keys with that prefix
-  threadgroup atomic_int nout;
-  if (tid == 0) { pre[0] = 0; pre[1] = TOPK; atomic_store_explicit(&nout, 0, memory_order_relaxed); }
+  if (tid == 0) { pre[0] = 0; pre[1] = TOPK; }
   for (int shift = 24; shift >= 0; shift -= 8) {
     if (tid < 256) atomic_store_explicit(&hist[tid], 0, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -433,17 +437,31 @@ kernel void glm_topk(device const float* sc [[buffer(0)]],
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
   const uint thr = pre[0], ties = pre[1];
-  threadgroup atomic_int ntie;
-  if (tid == 0) atomic_store_explicit(&ntie, 0, memory_order_relaxed);
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  for (int j = tid; j < n; j += 1024) {
-    const uint k = ordkey(s[j]);
-    bool take = k > thr;
-    if (k == thr) take = atomic_fetch_add_explicit(&ntie, 1, memory_order_relaxed) < (int)ties;
-    if (take) sel[(size_t)t * TOPK + atomic_fetch_add_explicit(&nout, 1, memory_order_relaxed)] = j;
+  // Ordered compaction, 1024 positions a pass: a position's output index is (keys above thr before it) + min(ties
+  // before it, ties), so the first `ties` equal keys win and sel ascends. One packed prefix (above | equal << 16; a
+  // pass has <= 1024 of each) per simdgroup, simdgroup totals double-buffered so each pass needs one barrier.
+  threadgroup uint tot[2][32];
+  uint gt0 = 0, eq0 = 0;  // keys above / equal to thr in earlier passes
+  for (int b = 0, it = 0; b < n; b += 1024, it ^= 1) {
+    const int j = b + int(tid);
+    const uint k = j < n ? ordkey(s[j]) : 0u;
+    const uint gt = j < n && k > thr, eq = j < n && k == thr;
+    const uint v = gt | (eq << 16);
+    const uint ex = simd_prefix_exclusive_sum(v), st = simd_sum(v);
+    if (lane == 0) tot[it][sg] = st;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint before = ex, all = 0;
+    for (uint i = 0; i < 32; i++) {
+      const uint w = tot[it][i];
+      all += w;
+      if (i < sg) before += w;
+    }
+    const uint gtb = gt0 + (before & 0xffffu), eqb = eq0 + (before >> 16);
+    if (gt || (eq && eqb < ties)) sel[(size_t)t * TOPK + gtb + min(eqb, ties)] = j;
+    gt0 += all & 0xffffu;
+    eq0 += all >> 16;
   }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (tid == 0) cnt[t] = atomic_load_explicit(&nout, memory_order_relaxed);
+  if (tid == 0) cnt[t] = int(gt0 + min(eq0, ties));
 }
 
 // GLM routing (noaux_tc, n_group 1): fp32 logits (config moe_router_dtype float32, as HF; GLM_ROUTER_BF16=1 rounds
