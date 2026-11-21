@@ -1,11 +1,10 @@
 // MoE decode kernels for 1..8 rows (refactor P23 MoeOp small-M path, 02 §2.4), in TensorFold 1.3.2's shape
 // (results/tf-glm5f-decode-2026-11-21 §3; design only, no TF code): three launches per MoE layer.
-//   1. m1_logits: router logits for every row (each router row read once for all rows). With ROUTE, the last
-//      threadgroup to finish also routes every row (top-k, weights) and writes the step's plan: the unique experts in
-//      ascending id order and, per unique expert, each row's pick index (or -1).
-//   2. m1_gu: gate/up + SwiGLU of every (row, pick) and of the shared expert (the last slot of the same launch). Slot z
-//      = one unique expert, its weights read once for every row that picked it. REPLAY (one row): no plan; every
-//      simdgroup replays row 0's top-k from the logits and takes pick z (TF's pick form).
+//   1. m1_logits: router logits for every row (each router row read once for all rows). (ROUTE, a last-threadgroup
+//      route + unique-expert plan, is kept for the record only: unreliable on the M5 Ultra and slower; see m1_gu.)
+//   2. m1_gu: gate/up + SwiGLU of every (row, pick) and of each row's shared expert, in one launch (slot = row x pick,
+//      or row x shared). Each threadgroup replays its row's top-k from the logits (TF's pick form, now at every B):
+//      no select or plan launch.
 //   3. m1_dn: down of every (row, pick) and of the shared expert -> y [R][TOPK][DO] and ysh [R][SDO], bf16.
 //   The weighted combine reads y in pick order (fixed): m1_comb_* below, or folded into the next op's prologue
 //   (m1_comb_hcx_g5: GLM-5.3-Flash's combine inside the mHC expand that follows the MoE anyway).
@@ -13,7 +12,7 @@
 // compile-time K/N per model (the Cfg structs).
 //
 // Exact class: fp32 sums in a fixed order, the reference's bf16 rounding points (per model, ACT_*), lowest-index ties in
-// the top-k. Bits of a row depend only on that row's inputs: batch invariant, and REPLAY == plan. Build with
+// the top-k. Bits of a row depend only on that row's inputs: batch invariant. Build with
 // -fno-fast-math -ffp-contract=off (precise exp; no contraction outside the explicit fma()s).
 #include "../common/qdot.h"
 
@@ -82,6 +81,7 @@ inline void route_row(device const float* l, device const float* bias, uint lane
       v[i] = e < C::E ? s[i] + bias[e] : -INFINITY;
     }
     float tot = 0.f;
+    #pragma unroll
     for (int k = 0; k < C::TOPK; k++) {
       float bv = -INFINITY;
       int be = 0x7fffffff;
@@ -104,6 +104,7 @@ inline void route_row(device const float* l, device const float* bias, uint lane
       tot += sv;
     }
     const float z = C::HYEPS ? tot + 1e-20f : tot;
+    #pragma unroll
     for (int k = 0; k < C::TOPK; k++) wt[k] = wt[k] / z * scale;
     sgate = 0.f;
   } else {  // softmax over E (fp32), top-k of the probabilities, renormalised (moe_topk)
@@ -120,6 +121,7 @@ inline void route_row(device const float* l, device const float* bias, uint lane
     for (int i = 0; i < PER; i++) { v[i] = exp(v[i] - mx); sum += v[i]; }
     sum = simd_sum(sum);
     float tot = 0.f;
+    #pragma unroll
     for (int k = 0; k < C::TOPK; k++) {
       float best = -1.f;
       int bi = 0;
@@ -135,9 +137,86 @@ inline void route_row(device const float* l, device const float* bias, uint lane
       wt[k] = m / sum;
       tot += wt[k];
     }
+    #pragma unroll
     for (int k = 0; k < C::TOPK; k++) wt[k] = wt[k] / tot;
     sgate = C::SHGATE ? sigmoid_f(l[C::E]) : 0.f;
   }
+}
+
+// ---- the same routing by a whole threadgroup (NT threads): each thread ranks its experts against all E (ties: the lower
+// index first) and writes expert e to slot rank(e) < TOPK. Scores, choice values and the weight sums use the same
+// expressions and orders as route_row, so the picks, weights and gate are bit-identical to it; the dependent chain is ~E
+// threadgroup-memory compares instead of TOPK rounds of a shuffle butterfly. tv / ts: E floats; tw: TOPK + 1 (the
+// last: the shared gate). Every thread must call it (barriers).
+template <class C, int NT>
+inline void route_rank(device const float* l, device const float* bias, uint tid, uint sg, uint lane, float scale,
+                       threadgroup float* tv, threadgroup float* ts, threadgroup int* tp, threadgroup float* tw) {
+  constexpr int PER = (C::E + 31) / 32;
+  if (C::SCORE == SC_SIGMOID) {
+    for (int e = (int)tid; e < C::E; e += NT) { const float sv = sigmoid_f(l[e]); ts[e] = sv; tv[e] = sv + bias[e]; }
+  } else {
+    if (sg == 0) {
+      float mx = -INFINITY;
+#pragma unroll
+      for (int i = 0; i < PER; i++) { const int e = (int)lane + 32 * i; mx = max(mx, e < C::E ? l[e] : -INFINITY); }
+      mx = simd_max(mx);
+      if (lane == 0) tw[C::TOPK] = mx;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float mx = tw[C::TOPK];
+    for (int e = (int)tid; e < C::E; e += NT) { const float v = exp(l[e] - mx); tv[e] = v; ts[e] = v; }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (int e = (int)tid; e < C::E; e += NT) {
+    const float v = tv[e];
+    int rank = 0;
+    for (int j = 0; j < C::E; j += 4) {
+      const float4 o = *(threadgroup const float4*)(tv + j);
+      rank += (o.x > v || (o.x == v && j < e)) + (o.y > v || (o.y == v && j + 1 < e)) +
+              (o.z > v || (o.z == v && j + 2 < e)) + (o.w > v || (o.w == v && j + 3 < e));
+    }
+    if (rank < C::TOPK) tp[rank] = e;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0) {
+    float sum = 0.f;
+    if (C::SCORE == SC_SOFTMAX) {
+#pragma unroll
+      for (int i = 0; i < PER; i++) { const int e = (int)lane + 32 * i; sum += e < C::E ? tv[e] : 0.f; }
+      sum = simd_sum(sum);
+    }
+    if (lane == 0) {
+      float tot = 0.f;
+      if (C::SCORE == SC_SIGMOID) {
+#pragma unroll
+        for (int k = 0; k < C::TOPK; k++) { tw[k] = ts[tp[k]]; tot += tw[k]; }
+        const float z = C::HYEPS ? tot + 1e-20f : tot;
+#pragma unroll
+        for (int k = 0; k < C::TOPK; k++) tw[k] = tw[k] / z * scale;
+      } else {
+#pragma unroll
+        for (int k = 0; k < C::TOPK; k++) { tw[k] = tv[tp[k]] / sum; tot += tw[k]; }
+#pragma unroll
+        for (int k = 0; k < C::TOPK; k++) tw[k] = tw[k] / tot;
+        tw[C::TOPK] = C::SHGATE ? sigmoid_f(l[C::E]) : 0.f;
+      }
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+// Routing launch, rank form: one threadgroup (256) per row -> ridx / rw / rsg.
+template <class C>
+kernel void m1_route2(device const float* logits [[buffer(0)]], device const float* bias [[buffer(1)]],
+                      device int* ridx [[buffer(2)]], device float* rw [[buffer(3)]], device float* rsg [[buffer(4)]],
+                      constant M1Args& a [[buffer(5)]], uint r [[threadgroup_position_in_grid]],
+                      uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+                      uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup float tv[C::E], ts[C::E], tw[C::TOPK + 1];
+  threadgroup int tp[C::TOPK];
+  route_rank<C, 256>(logits + (size_t)r * C::LS, bias, tid, sg, lane, a.scale, tv, ts, tp, tw);
+  if ((int)tid < C::TOPK) { ridx[r * C::TOPK + tid] = tp[tid]; rw[r * C::TOPK + tid] = tw[tid]; }
+  if (C::SHGATE && tid == 0) rsg[r] = tw[C::TOPK];
 }
 
 // ---- launch 1: router logits [R][LS] fp32 (+ ROUTE: the last threadgroup routes and plans).
@@ -250,6 +329,7 @@ kernel void m1_logits(device const bfloat* x [[buffer(0)]], device const void* W
     float wt[C::TOPK], sgate;
     route_row<C>(logits + (size_t)r * C::LS, bias, lane, a.scale, pick, wt, sgate);
     if (lane == 0) {
+      #pragma unroll
       for (int k = 0; k < C::TOPK; k++) {
         tp[r * C::TOPK + k] = pick[k];
         ridx[r * C::TOPK + k] = pick[k];
@@ -284,27 +364,11 @@ kernel void m1_logits(device const bfloat* x [[buffer(0)]], device const void* W
   if (lane == 0) plan[0] = cnt;
 }
 
-// Members of slot z: rows[m] / ks[m] (pick index) for m < MAXB; returns the expert (-1: nothing to do).
-template <class C, int MAXB, bool REPLAY>
-inline int slot_members(int z, device const float* logits, device const float* bias, device const int* plan,
-                        device const int* ridx, constant M1Args& a, uint lane, bool from_logits, thread int* rows,
-                        thread int* ks) {
+// Members of slot z (plan mode): rows[m] / ks[m] (pick index) for m < MAXB; returns the expert (-1: nothing to do).
+template <class C, int MAXB>
+inline int plan_members(int z, device const int* plan, constant M1Args& a, thread int* rows, thread int* ks) {
 #pragma unroll
   for (int m = 0; m < MAXB; m++) { rows[m] = -1; ks[m] = -1; }
-  if (REPLAY) {  // one row; pick z
-    int e;
-    if (from_logits) {
-      int pick[C::TOPK];
-      float wt[C::TOPK], sgate;
-      route_row<C>(logits, bias, lane, a.scale, pick, wt, sgate);
-      e = -1;
-      for (int k = 0; k < C::TOPK; k++) if (k == z) e = pick[k];
-    } else {
-      e = ridx[z];
-    }
-    rows[0] = 0; ks[0] = z;
-    return e;
-  }
   if (z >= plan[0]) return -1;
   const int e = plan[1 + z];
 #pragma unroll
@@ -315,10 +379,18 @@ inline int slot_members(int z, device const float* logits, device const float* b
   return e;
 }
 
-// ---- launch 2: gate/up SwiGLU. grid (ceil(max(N, SN) / (NSG * RPS)), umax + 1), NSG * 32 threads. Slot umax (REPLAY:
-// TOPK) is the shared expert, every row. Routed act [R][TOPK][N]; shared acts [R][SN]. Weights unflipped except the
-// shared expert when C::SFLIP. REPLAY writes row 0's ridx / rw / rsg from threadgroup (0, 0).
-template <class C, int NSG, int RPS, int MAXB, bool REPLAY>
+// ---- launch 2: gate/up SwiGLU. Two slot modes:
+// PICK (the default; TF's pick form, every B): slot z < R * TOPK is row z / TOPK's pick z % TOPK; slot R * TOPK + r is
+//   row r's shared expert. Simdgroup 0 of each threadgroup replays the row's top-k from the logits (route_row) and
+//   shares the expert through threadgroup memory; threadgroup (0, r * TOPK) writes row r's ridx / rw / rsg for launch 3
+//   and the combine. One row per slot (MAXB 1): no plan launch, no cross-threadgroup dependency; duplicate experts across
+//   rows are read once per pick (in flight together, so mostly from cache).
+// plan (MAXB rows, slot = unique expert from m1_logits' route; slot umax = the shared expert for every row). The
+//   last-threadgroup route it depends on is NOT reliable on the M5 Ultra (stale logits across dies, 21 Nov): kept only
+//   for the record.
+// grid (ceil(max(N, SN) / (NSG * RPS)), PICK ? R * (TOPK + 1) : umax + 1), NSG * 32 threads. Routed act [R][TOPK][N];
+// shared acts [R][SN]. Weights unflipped except the shared expert when C::SFLIP.
+template <class C, int NSG, int RPS, int MAXB, int MODE>
 kernel void m1_gu(device const bfloat* x [[buffer(0)]], device const bfloat* xs [[buffer(1)]],
                   device const uchar* GW [[buffer(2)]], device const bfloat* GS [[buffer(3)]], device const bfloat* GZ [[buffer(4)]],
                   device const uchar* UW [[buffer(5)]], device const bfloat* US [[buffer(6)]], device const bfloat* UZ [[buffer(7)]],
@@ -329,14 +401,16 @@ kernel void m1_gu(device const bfloat* x [[buffer(0)]], device const bfloat* xs 
                   device float* rsg [[buffer(19)]], device bfloat* act [[buffer(20)]], device bfloat* acts [[buffer(21)]],
                   constant M1Args& a [[buffer(22)]], uint2 tg [[threadgroup_position_in_grid]],
                   uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  constexpr bool PICK = MODE != 0;
+  threadgroup int t_e;
   const int z = (int)tg.y, n0 = ((int)tg.x * NSG + (int)sg) * RPS;
-  const int umax = REPLAY ? C::TOPK : a.umax;
+  const int nrouted = PICK ? a.R * C::TOPK : a.umax;
   float ag[RPS * MAXB], au[RPS * MAXB];
   int rows[MAXB], ks[MAXB];
-  if (z == umax) {  // shared expert
+  if (z >= nrouted) {  // shared expert: PICK one row per slot, plan every row
     if (n0 >= C::SN) return;
 #pragma unroll
-    for (int m = 0; m < MAXB; m++) rows[m] = m < a.R ? m : -1;
+    for (int m = 0; m < MAXB; m++) rows[m] = PICK ? (m == 0 ? z - nrouted : -1) : (m < a.R ? m : -1);
     constexpr int RBY = C::SKI * C::SB / 8, KG = C::SKI / 64;
     dot2<C::SB, C::SFLIP, C::SKI, RPS, MAXB>(xs, rows, SGW + (size_t)n0 * RBY, SGS + (size_t)n0 * KG, SGZ + (size_t)n0 * KG,
                                               SUW + (size_t)n0 * RBY, SUS + (size_t)n0 * KG, SUZ + (size_t)n0 * KG, lane, ag, au);
@@ -346,22 +420,54 @@ kernel void m1_gu(device const bfloat* x [[buffer(0)]], device const bfloat* xs 
       for (int m = 0; m < MAXB; m++) {
         if (rows[m] < 0) continue;
         const float gv = simd_sum(ag[j * MAXB + m]), uv = simd_sum(au[j * MAXB + m]);
-        if (lane == 0) acts[(size_t)m * C::SN + n0 + j] = swiglu_act<C::ACTS>(gv, uv, a.slim);
+        if (lane == 0) acts[(size_t)rows[m] * C::SN + n0 + j] = swiglu_act<C::ACTS>(gv, uv, a.slim);
       }
     return;
   }
-  if (REPLAY && tg.x == 0 && z == 0 && sg == 0) {  // row 0's routing for launch 3 and the combine
-    int pick[C::TOPK];
-    float wt[C::TOPK], sgate;
-    route_row<C>(logits, bias, lane, a.scale, pick, wt, sgate);
-    if (lane == 0) {
-      for (int k = 0; k < C::TOPK; k++) { ridx[k] = pick[k]; rw[k] = wt[k]; }
-      if (C::SHGATE) rsg[0] = sgate;
+  int e;
+  threadgroup float t_v[MODE == 3 ? C::E : 1], t_s[MODE == 3 ? C::E : 1], t_w[C::TOPK + 1];
+  threadgroup int t_p[C::TOPK];
+  if (MODE == 3) {  // the threadgroup replays its row's routing in rank form
+    const int r = z / C::TOPK, k = z % C::TOPK;
+    route_rank<C, NSG * 32>(logits + (size_t)r * C::LS, bias, sg * 32 + lane, sg, lane, a.scale, t_v, t_s, t_p, t_w);
+    e = t_p[k];
+    if (tg.x == 0 && k == 0 && sg == 0 && lane < (uint)C::TOPK) {
+      ridx[r * C::TOPK + lane] = t_p[lane];
+      rw[r * C::TOPK + lane] = t_w[lane];
+      if (C::SHGATE && lane == 0) rsg[r] = t_w[C::TOPK];
     }
+#pragma unroll
+    for (int m = 0; m < MAXB; m++) { rows[m] = m == 0 ? r : -1; ks[m] = m == 0 ? k : -1; }
+  } else if (MODE == 2) {  // routed by m1_route / m1_route2
+    e = ridx[z];
+#pragma unroll
+    for (int m = 0; m < MAXB; m++) { rows[m] = m == 0 ? z / C::TOPK : -1; ks[m] = m == 0 ? z % C::TOPK : -1; }
+  } else if (PICK) {
+    const int r = z / C::TOPK, k = z % C::TOPK;
+    if (sg == 0) {
+      int pick[C::TOPK];
+      float wt[C::TOPK], sgate;
+      route_row<C>(logits + (size_t)r * C::LS, bias, lane, a.scale, pick, wt, sgate);
+      int ek = -1;
+      #pragma unroll
+      for (int kk = 0; kk < C::TOPK; kk++) if (kk == k) ek = pick[kk];
+      if (lane == 0) {
+        t_e = ek;
+        if (tg.x == 0 && k == 0) {
+          #pragma unroll
+          for (int kk = 0; kk < C::TOPK; kk++) { ridx[r * C::TOPK + kk] = pick[kk]; rw[r * C::TOPK + kk] = wt[kk]; }
+          if (C::SHGATE) rsg[r] = sgate;
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    e = t_e;
+#pragma unroll
+    for (int m = 0; m < MAXB; m++) { rows[m] = m == 0 ? r : -1; ks[m] = m == 0 ? k : -1; }
+  } else {
+    e = plan_members<C, MAXB>(z, plan, a, rows, ks);
   }
-  if (n0 >= C::N) return;
-  const int e = slot_members<C, MAXB, REPLAY>(z, logits, bias, plan, ridx, a, lane, true, rows, ks);
-  if (e < 0) return;
+  if (n0 >= C::N || e < 0) return;
   constexpr int RBY = C::KI * C::RB / 8, KG = C::KI / 64;
   const size_t row = (size_t)e * C::GES + n0;
   dot2<C::RB, false, C::KI, RPS, MAXB>(x, rows, GW + row * RBY, GS + row * KG, GZ + row * KG, UW + row * RBY,
@@ -376,9 +482,27 @@ kernel void m1_gu(device const bfloat* x [[buffer(0)]], device const bfloat* xs 
     }
 }
 
-// ---- launch 3: down. grid (ceil(max(DO, SDO) / (NSG * RPS)), umax + 1). y [R][TOPK][DO], ysh [R][SDO] (bf16).
-// REPLAY: slot z's expert is ridx[z] (row 0, written by launch 2).
-template <class C, int NSG, int RPS, int MAXB, bool REPLAY>
+// ---- the 4-launch variant's routing: one simdgroup per row (top-k, weights, shared gate) -> ridx / rw / rsg; then
+// m1_gu MODE 2 and m1_dn read ridx (pick slots, no replay). grid R threadgroups of 32 threads.
+template <class C>
+kernel void m1_route(device const float* logits [[buffer(0)]], device const float* bias [[buffer(1)]],
+                     device int* ridx [[buffer(2)]], device float* rw [[buffer(3)]], device float* rsg [[buffer(4)]],
+                     constant M1Args& a [[buffer(5)]], uint r [[threadgroup_position_in_grid]],
+                     uint lane [[thread_index_in_simdgroup]]) {
+  int pick[C::TOPK];
+  float wt[C::TOPK], sgate;
+  route_row<C>(logits + (size_t)r * C::LS, bias, lane, a.scale, pick, wt, sgate);
+  if (lane < (uint)C::TOPK) {
+    #pragma unroll
+    for (int k = 0; k < C::TOPK; k++)
+      if (k == (int)lane) { ridx[r * C::TOPK + k] = pick[k]; rw[r * C::TOPK + k] = wt[k]; }
+  }
+  if (C::SHGATE && lane == 0) rsg[r] = sgate;
+}
+
+// ---- launch 3: down. Slots as launch 2 (PICK: the expert is ridx[r * TOPK + k], written by launch 2). grid
+// (ceil(max(DO, SDO) / (NSG * RPS)), PICK ? R * (TOPK + 1) : umax + 1). y [R][TOPK][DO], ysh [R][SDO] (bf16).
+template <class C, int NSG, int RPS, int MAXB, int MODE>
 kernel void m1_dn(device const bfloat* act [[buffer(0)]], device const bfloat* acts [[buffer(1)]],
                   device const uchar* DW [[buffer(2)]], device const bfloat* DS [[buffer(3)]], device const bfloat* DZ [[buffer(4)]],
                   device const uchar* SDW [[buffer(5)]], device const bfloat* SDS [[buffer(6)]], device const bfloat* SDZ [[buffer(7)]],
@@ -386,14 +510,15 @@ kernel void m1_dn(device const bfloat* act [[buffer(0)]], device const bfloat* a
                   device bfloat* y [[buffer(10)]], device bfloat* ysh [[buffer(11)]], constant M1Args& a [[buffer(12)]],
                   uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                   uint lane [[thread_index_in_simdgroup]]) {
+  constexpr bool PICK = MODE != 0;
   const int z = (int)tg.y, n0 = ((int)tg.x * NSG + (int)sg) * RPS;
-  const int umax = REPLAY ? C::TOPK : a.umax;
+  const int nrouted = PICK ? a.R * C::TOPK : a.umax;
   float acc[RPS * MAXB];
   int rows[MAXB], ks[MAXB];
-  if (z == umax) {
+  if (z >= nrouted) {
     if (n0 >= C::SDO) return;
 #pragma unroll
-    for (int m = 0; m < MAXB; m++) rows[m] = m < a.R ? m : -1;
+    for (int m = 0; m < MAXB; m++) rows[m] = PICK ? (m == 0 ? z - nrouted : -1) : (m < a.R ? m : -1);
     constexpr int RBY = C::SN * C::SB / 8, KG = C::SN / 64;
     dot1<C::SB, C::SFLIP, C::SN, RPS, MAXB>(acts, rows, SDW + (size_t)n0 * RBY, SDS + (size_t)n0 * KG,
                                              SDZ + (size_t)n0 * KG, lane, acc);
@@ -403,12 +528,19 @@ kernel void m1_dn(device const bfloat* act [[buffer(0)]], device const bfloat* a
       for (int m = 0; m < MAXB; m++) {
         if (rows[m] < 0) continue;
         const float v = simd_sum(acc[j * MAXB + m]);
-        if (lane == 0) ysh[(size_t)m * C::SDO + n0 + j] = bfloat(v);
+        if (lane == 0) ysh[(size_t)rows[m] * C::SDO + n0 + j] = bfloat(v);
       }
     return;
   }
   if (n0 >= C::DO) return;
-  const int e = slot_members<C, MAXB, REPLAY>(z, nullptr, nullptr, plan, ridx, a, lane, false, rows, ks);
+  int e;
+  if (PICK) {
+#pragma unroll
+    for (int m = 0; m < MAXB; m++) { rows[m] = m == 0 ? z / C::TOPK : -1; ks[m] = m == 0 ? z % C::TOPK : -1; }
+    e = ridx[z];
+  } else {
+    e = plan_members<C, MAXB>(z, plan, a, rows, ks);
+  }
   if (e < 0) return;
   int arow[MAXB];
 #pragma unroll
@@ -431,6 +563,7 @@ kernel void m1_dn(device const bfloat* act [[buffer(0)]], device const bfloat* a
 template <class C>
 inline float m1_comb_val(device const bfloat* y, device const float* rw, int t, int d) {
   float v = 0.f;
+  #pragma unroll
   for (int k = 0; k < C::TOPK; k++) v = fma(rw[t * C::TOPK + k], float(y[((size_t)t * C::TOPK + k) * C::DO + d]), v);
   return v;
 }
@@ -510,14 +643,20 @@ kernel void m1_thrash(device const float4* x [[buffer(0)]], device float4* y [[b
       device const uchar*, device const bfloat*, device const bfloat*, device const int*, device const int*,            \
       device bfloat*, device bfloat*, constant M1Args&, uint2, uint, uint);
 #define M1_SHAPE(CF, cf, NS, RP)                                                                                           \
-  M1_GU(CF, cf, NS, RP, 1, false, "") M1_GU(CF, cf, NS, RP, 2, false, "") M1_GU(CF, cf, NS, RP, 4, false, "")             \
-  M1_GU(CF, cf, NS, RP, 8, false, "") M1_GU(CF, cf, NS, RP, 1, true, "_rep")                                             \
-  M1_DN(CF, cf, NS, RP, 1, false, "") M1_DN(CF, cf, NS, RP, 2, false, "") M1_DN(CF, cf, NS, RP, 4, false, "")             \
-  M1_DN(CF, cf, NS, RP, 8, false, "") M1_DN(CF, cf, NS, RP, 1, true, "_rep")
+  M1_GU(CF, cf, NS, RP, 1, 0, "") M1_GU(CF, cf, NS, RP, 2, 0, "") M1_GU(CF, cf, NS, RP, 4, 0, "")             \
+  M1_GU(CF, cf, NS, RP, 8, 0, "") M1_GU(CF, cf, NS, RP, 1, 1, "_pk") M1_GU(CF, cf, NS, RP, 1, 2, "_px") M1_GU(CF, cf, NS, RP, 1, 3, "_pr")                                             \
+  M1_DN(CF, cf, NS, RP, 1, 0, "") M1_DN(CF, cf, NS, RP, 2, 0, "") M1_DN(CF, cf, NS, RP, 4, 0, "")             \
+  M1_DN(CF, cf, NS, RP, 8, 0, "") M1_DN(CF, cf, NS, RP, 1, 1, "_pk")
+#define M1_RT(CF, cf)                                                                                                       \
+  template [[host_name("m1_route_" #cf)]] kernel void m1_route<CF>(device const float*, device const float*, device int*, \
+      device float*, device float*, constant M1Args&, uint, uint);
 #define M1_CFG(CF, cf)                                                                                                     \
+  M1_RT(CF, cf)                                                                                                            \
+  template [[host_name("m1_route2_" #cf)]] kernel void m1_route2<CF>(device const float*, device const float*, device int*, \
+      device float*, device float*, constant M1Args&, uint, uint, uint, uint);                                             \
   M1_LOGS(CF, cf, 1) M1_LOGS(CF, cf, 2) M1_LOGS(CF, cf, 4)                                                               \
   M1_SHAPE(CF, cf, 1, 1) M1_SHAPE(CF, cf, 1, 2) M1_SHAPE(CF, cf, 1, 4) M1_SHAPE(CF, cf, 2, 2) M1_SHAPE(CF, cf, 4, 2)    \
-  M1_SHAPE(CF, cf, 2, 4)
+  M1_SHAPE(CF, cf, 2, 4) M1_SHAPE(CF, cf, 8, 2) M1_SHAPE(CF, cf, 4, 1) M1_SHAPE(CF, cf, 8, 1)
 M1_CFG(CfgG5P, g5p)
 M1_CFG(CfgG5J, g5j)
 M1_CFG(CfgHy4, hy4)

@@ -194,17 +194,23 @@ static void kreset(const KData& d, KBufs& b, const Seqs& S) {
   memset(b.yn.contents, 0, b.yn.length); memset(b.out.contents, 0, b.out.length); memset(b.P.contents, 0, b.P.length);
 }
 
-struct KShape { int in_r = 2, in_n = 2, out_r = 2, out_n = 2, nsg = 16; };
+struct KShape { int in_r = 2, in_n = 2, out_r = 2, out_n = 2, nsg = 16, rg = 0; };  // rg 0: auto (rows per simdgroup <= 2)
+// row groups (studio-512 sweep, 21 Nov): in_proj 1 up to 2 rows then rows / 2; o_proj one row per simdgroup
+static int rgroups(const KShape& s, int mb, bool out = false) { const int g = s.rg ? s.rg : out ? mb : (mb <= 2 ? 1 : mb / 2); return std::min(g, mb); }
+static std::string qname(int bits, int K, int r, int n, int mb, int g) {
+  char nm[64]; snprintf(nm, sizeof nm, "qmvf%d_k%d_r%d_n%d_b%d%s", bits, K, r, n, mb / g, g > 1 ? ("_g" + std::to_string(g)).c_str() : "");
+  return nm;
+}
 static int maxb(int B) { return B <= 1 ? 1 : B <= 2 ? 2 : B <= 4 ? 4 : 8; }
 // parts: 1 in_proj, 2 kda_step, 4 o_proj
 static void enc_new(Enc& e, const KData& d, KBufs& b, const Seqs& S, const KShape& s, int parts = 7) {
   const int R = S.R, mb = maxb(R);
   char nm[64];
   if (parts & 1) {
-    snprintf(nm, sizeof nm, "qmvf%d_k%d_r%d_n%d_b%d", d.bits, D, s.in_r, s.in_n, mb);
+    const int g = rgroups(s, mb);
     const QmvfArgs a{R, PS};
-    e.k(nm).buf(0, BufRef(d.x)).buf(1, d.win.W()).buf(2, d.win.S()).buf(3, d.win.Z()).buf(4, BufRef(b.P)).args(5, a);
-    e.groups(S3((PS + s.in_r * s.in_n - 1) / (s.in_r * s.in_n)), S3(32 * s.in_n));
+    e.k(qname(d.bits, D, s.in_r, s.in_n, mb, g).c_str()).buf(0, BufRef(d.x)).buf(1, d.win.W()).buf(2, d.win.S()).buf(3, d.win.Z()).buf(4, BufRef(b.P)).args(5, a);
+    e.groups(S3((PS + s.in_r * s.in_n - 1) / (s.in_r * s.in_n)), S3(32 * s.in_n * g));
   }
   if (parts & 2) {
     snprintf(nm, sizeof nm, "kda_step%d_n%d", d.bits, s.nsg);
@@ -216,10 +222,10 @@ static void enc_new(Enc& e, const KData& d, KBufs& b, const Seqs& S, const KShap
     e.groups(S3(H, S.NS), S3(32 * s.nsg));
   }
   if (parts & 4) {
-    snprintf(nm, sizeof nm, "qmvf%d_k%d_r%d_n%d_b%d", d.bits, C, s.out_r, s.out_n, mb);
+    const int g = rgroups(s, mb, true);
     const QmvfArgs a{R, D};
-    e.k(nm).buf(0, BufRef(b.yn)).buf(1, d.wo.W()).buf(2, d.wo.S()).buf(3, d.wo.Z()).buf(4, BufRef(b.out)).args(5, a);
-    e.groups(S3((D + s.out_r * s.out_n - 1) / (s.out_r * s.out_n)), S3(32 * s.out_n));
+    e.k(qname(d.bits, C, s.out_r, s.out_n, mb, g).c_str()).buf(0, BufRef(b.yn)).buf(1, d.wo.W()).buf(2, d.wo.S()).buf(3, d.wo.Z()).buf(4, BufRef(b.out)).args(5, a);
+    e.groups(S3((D + s.out_r * s.out_n - 1) / (s.out_r * s.out_n)), S3(32 * s.out_n * g));
   }
 }
 
@@ -315,6 +321,7 @@ int main(int argc, char** argv) {
       else if (a == "--in") { auto v = parse_list(argv[++i]); shp.in_r = v[0]; shp.in_n = v[1]; }
       else if (a == "--out") { auto v = parse_list(argv[++i]); shp.out_r = v[0]; shp.out_n = v[1]; }
       else if (a == "--nsg") shp.nsg = atoi(argv[++i]);
+      else if (a == "--rg") shp.rg = atoi(argv[++i]);
       else if (a == "--iters") g_iters = atoi(argv[++i]);
       else if (a == "--no-time") timing = false;
       else if (a == "--no-old") old = false;
@@ -343,6 +350,19 @@ int main(int argc, char** argv) {
         const int qs[][2] = {{1, 2}, {2, 1}, {2, 2}, {4, 1}, {4, 2}};
         for (int B : Bs) {
           const Seqs S = make_seqs(B, seq2);
+          for (int g : {1, 2, 4, 8}) {
+            if (g > maxb(B)) continue;
+            for (int part = 1; part <= 4; part *= 4) {
+              KShape s = shp; s.rg = g;
+              kreset(d, b2, S);
+              run([&](Enc& e) { enc_new(e, d, b2, S, s); });
+              bool inv = true;
+              for (int i = 0; i < S.NS; i++) inv &= seq_bytes(b2, S, i) == seqs8[i];
+              const double t = timing ? time_cold([&](Enc& e) { enc_new(e, d, b2, S, s, part); }) : 0;
+              printf("| %d | %s | rg %d | %.1f | %s |\n", B, part == 1 ? "in_proj" : "o_proj", g, t, inv ? "yes" : "NO");
+              if (!inv) fails.push_back("rg inv");
+            }
+          }
           for (auto& q : qs) {
             KShape s = shp; s.in_r = q[0]; s.in_n = q[1];
             kreset(d, b2, S);
@@ -438,6 +458,9 @@ int main(int argc, char** argv) {
               t3 = time_cold([&](Enc& e) { enc_new(e, d, b2, S, shp, 4); });
             }
           }
+          if (timing && !isold && getenv("DK_PARTS"))  // launch pairs (diagnosing chain vs sum-of-parts)
+            for (int pm : {3, 6, 5, 7})
+              fprintf(stderr, "kda %d-bit B%d parts %d: %.1f us\n", bits, B, pm, time_cold([&](Enc& e) { enc_new(e, d, b2, S, shp, pm); }));
           auto f1 = [&](double v) { char s[32]; snprintf(s, sizeof s, "%.1f", v); return isold ? std::string("-") : std::string(s); };
           printf("| %d | %s | %d | %.1f | %s | %s | %s | %s | %.2e | %s | %.2e | %.2e | %.1e / %.1e | %s | %s | %s |\n", B,
                  isold ? "old" : "new", isold ? 15 : 3, t, f1(t1).c_str(), f1(t2).c_str(), f1(t3).c_str(), o.yn.ulps().c_str(),

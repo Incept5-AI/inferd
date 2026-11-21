@@ -338,21 +338,31 @@ static void reset_inputs(const MData& d, Bufs& b) {  // in-place outputs start f
 
 // ---- new chain
 struct NewK { std::string lg, gu, dn; };
-static NewK new_names(const MCase& c, int B, bool rep, const Shape& s, bool flip) {
+// mode 0: plan (record only); 1: pick + replay in gu (simdgroup argmax; 3 launches); 2: m1_route + pick (4 launches);
+// 3: pick + rank-form replay by the whole gu threadgroup (3 launches); 4: m1_route2 (rank form) + pick (4 launches)
+static int g_pr_nsg = 8;  // mode 3: gu threadgroups of this many simdgroups (the rank replay needs threads); 0: --gu
+static Shape shape_for(int mode, Shape s) { if (mode == 3 && g_pr_nsg) s.gn = g_pr_nsg; return s; }
+static NewK new_names(const MCase& c, int B, int mode, const Shape& s0, bool flip) {
+  const Shape s = shape_for(mode, s0);
+  const bool rep = mode != 0;
   const std::string cf = std::string(c.name == std::string("g5p") ? "g5p" : c.name) + (flip ? "f" : "");
   char lg[64], gu[64], dn[64];
   const int mb = rep ? 1 : maxb(B);
-  snprintf(lg, sizeof lg, "m1_logits_%s_s%d_b%d%s", cf.c_str(), s.split, mb, rep ? "" : "_r");
-  snprintf(gu, sizeof gu, "m1_gu_%s_n%d_r%d_b%d%s", cf.c_str(), s.gn, s.gr, mb, rep ? "_rep" : "");
-  snprintf(dn, sizeof dn, "m1_dn_%s_n%d_r%d_b%d%s", cf.c_str(), s.dn, s.dr, mb, rep ? "_rep" : "");
+  snprintf(lg, sizeof lg, "m1_logits_%s_s%d_b%d%s", cf.c_str(), s.split, maxb(B), rep ? "" : "_r");
+  snprintf(gu, sizeof gu, "m1_gu_%s_n%d_r%d_b%d%s", cf.c_str(), s.gn, s.gr, mb, (mode == 2 || mode == 4) ? "_px" : mode == 3 ? "_pr" : rep ? "_pk" : "");
+  snprintf(dn, sizeof dn, "m1_dn_%s_n%d_r%d_b%d%s", cf.c_str(), s.dn, s.dr, mb, rep ? "_pk" : "");
   return {lg, gu, dn};
 }
 // parts: 1 logits, 2 gu, 4 dn, 8 combine
-static void enc_new(Enc& e, const MData& d, Bufs& b, int B, bool rep, const Shape& s, bool flip, int parts = 15) {
+// parts: 1 logits (+ route launch in mode 2), 2 gu, 4 dn, 8 combine
+static void enc_new(Enc& e, const MData& d, Bufs& b, int B, int mode, const Shape& s0, bool flip, int parts = 15) {
+  const Shape s = shape_for(mode, s0);
+  const bool rep = mode != 0;
   const MCase& c = *d.c;
-  const int umax = rep ? c.TOPK : std::min(c.E, B * c.TOPK);
+  const int umax = std::min(c.E, B * c.TOPK);
+  const int slots = rep ? B * (c.TOPK + 1) : umax + 1;
   const M1Args a{B, umax, c.scale, c.rlim, c.slim, 0};
-  const NewK nk = new_names(c, B, rep, s, flip);
+  const NewK nk = new_names(c, B, mode, s, flip);
   const QWt& sg = flip ? d.sgate_f : d.sgate;
   const QWt& sd = flip ? d.sdown_f : d.sdown;
   const QWt& su = c.stk_s ? sg : d.sup;
@@ -363,6 +373,13 @@ static void enc_new(Enc& e, const MData& d, Bufs& b, int B, bool rep, const Shap
         .buf(4, BufRef(b.logits)).buf(5, BufRef(d.bias)).buf(6, BufRef(b.plan)).buf(7, BufRef(b.ridx))
         .buf(8, BufRef(b.rw)).buf(9, BufRef(b.rsg)).buf(10, BufRef(b.ctr)).args(11, a);
     e.groups(S3((c.LS + 8 / s.split - 1) / (8 / s.split)), S3(256));
+    if (mode == 2 || mode == 4) {
+      char rn[32];
+      snprintf(rn, sizeof rn, "m1_route%s_%s%s", mode == 4 ? "2" : "", c.name, flip ? "f" : "");
+      e.k(rn).buf(0, BufRef(b.logits)).buf(1, BufRef(d.bias)).buf(2, BufRef(b.ridx)).buf(3, BufRef(b.rw))
+          .buf(4, BufRef(b.rsg)).args(5, a);
+      e.groups(S3(B), S3(mode == 4 ? 256 : 32));
+    }
   }
   if (parts & 2) {
     e.k(nk.gu.c_str()).buf(0, BufRef(d.x)).buf(1, BufRef(d.xs))
@@ -373,14 +390,14 @@ static void enc_new(Enc& e, const MData& d, Bufs& b, int B, bool rep, const Shap
         .buf(14, BufRef(b.logits)).buf(15, BufRef(d.bias)).buf(16, BufRef(b.plan)).buf(17, BufRef(b.ridx))
         .buf(18, BufRef(b.rw)).buf(19, BufRef(b.rsg)).buf(20, BufRef(b.act)).buf(21, BufRef(b.acts)).args(22, a);
     const int rows = std::max(c.N, c.SN), per = s.gn * s.gr;
-    e.groups(S3((rows + per - 1) / per, umax + 1), S3(32 * s.gn));
+    e.groups(S3((rows + per - 1) / per, slots), S3(32 * s.gn));
   }
   if (parts & 4) {
     e.k(nk.dn.c_str()).buf(0, BufRef(b.act)).buf(1, BufRef(b.acts)).buf(2, d.down.W()).buf(3, d.down.S()).buf(4, d.down.Z())
         .buf(5, sd.W()).buf(6, sd.S()).buf(7, sd.Z()).buf(8, BufRef(b.plan)).buf(9, BufRef(b.ridx))
         .buf(10, BufRef(b.y)).buf(11, BufRef(b.ysh)).args(12, a);
     const int rows = std::max(c.DO, c.SDO), per = s.dn * s.dr;
-    e.groups(S3((rows + per - 1) / per, umax + 1), S3(32 * s.dn));
+    e.groups(S3((rows + per - 1) / per, slots), S3(32 * s.dn));
   }
   if (parts & 8) {
     if (c.kind == 0) {
@@ -590,7 +607,8 @@ int main(int argc, char** argv) {
     std::vector<int> Bs = {1, 2, 4, 8};
     std::vector<std::string> only;
     Shape shp;
-    bool timing = true, old = true, sweep = false;
+    bool timing = true, old = true, sweep = false, with_plan = false;
+    int smode = 1;  // --sweep-mode 1..4
     for (int i = 1; i < argc; i++) {
       std::string a = argv[i];
       if (a == "--b") Bs = parse_list(argv[++i]);
@@ -602,6 +620,9 @@ int main(int argc, char** argv) {
       else if (a == "--no-time") timing = false;
       else if (a == "--no-old") old = false;
       else if (a == "--sweep") sweep = true;
+      else if (a == "--plan") with_plan = true;
+      else if (a == "--sweep-mode") smode = atoi(argv[++i]);
+      else if (a == "--gu-nsg-pr") g_pr_nsg = atoi(argv[++i]);
       else libpath = argv[i];
     }
     G = new Gpu(libpath);
@@ -619,32 +640,32 @@ int main(int argc, char** argv) {
       std::vector<RowBytes> rows8;  // row r's bytes at B = 8 (plan path)
       {
         reset_inputs(d, b);
-        run([&](Enc& e) { enc_new(e, d, b, 8, false, shp, false); });
+        run([&](Enc& e) { enc_new(e, d, b, 8, 1, shp, false); });
         for (int r = 0; r < 8; r++) rows8.push_back(row_bytes(c, b, r));
       }
       if (sweep) {  // per-kernel shapes: timing of each kernel alone, and their bits against the default shape
         printf("\n## %s: kernel shapes (cold us per call; inv = bytes equal the default shape's)\n\n", c.name);
         printf("| B | kernel | shape | us cold | inv |\n|---|---|---|---|---|\n");
-        const int sh[][2] = {{1, 1}, {1, 2}, {1, 4}, {2, 2}, {4, 2}, {2, 4}};
+        const int sh[][2] = {{1, 1}, {1, 2}, {1, 4}, {2, 2}, {4, 2}, {2, 4}, {8, 2}, {4, 1}, {8, 1}};
         for (int B : Bs) {
           for (int split : {1, 2, 4}) {
             Shape s = shp;
             s.split = split;
             reset_inputs(d, b2);
-            run([&](Enc& e) { enc_new(e, d, b2, B, false, s, false); });
+            run([&](Enc& e) { enc_new(e, d, b2, B, smode, s, false); });
             const bool inv = same_bytes(b.logits, b2.logits, 0) && memcmp(P<float>(b2.logits), P<float>(b2.logits), 4) == 0;
             (void)inv;
-            const double t = timing ? time_cold([&](Enc& e) { enc_new(e, d, b2, B, false, s, false, 1); }) : 0;
+            const double t = timing ? time_cold([&](Enc& e) { enc_new(e, d, b2, B, smode, s, false, 1); }) : 0;
             printf("| %d | logits+route | split %d | %.1f | - |\n", B, split, t);
           }
           for (auto& g : sh) {
             Shape s = shp;
             s.gn = g[0]; s.gr = g[1];
             reset_inputs(d, b2);
-            run([&](Enc& e) { enc_new(e, d, b2, B, false, s, false); });
+            run([&](Enc& e) { enc_new(e, d, b2, B, smode, s, false); });
             bool inv = true;
             for (int r = 0; r < B; r++) inv &= row_bytes(c, b2, r).v == rows8[r].v;
-            const double t = timing ? time_cold([&](Enc& e) { enc_new(e, d, b2, B, false, s, false, 2); }) : 0;
+            const double t = timing ? time_cold([&](Enc& e) { enc_new(e, d, b2, B, smode, s, false, 2); }) : 0;
             printf("| %d | gu | %d x %d | %.1f | %s |\n", B, g[0], g[1], t, inv ? "yes" : "NO");
             if (!inv) fails.push_back(std::string(c.name) + " gu shape inv");
           }
@@ -652,10 +673,10 @@ int main(int argc, char** argv) {
             Shape s = shp;
             s.dn = g[0]; s.dr = g[1];
             reset_inputs(d, b2);
-            run([&](Enc& e) { enc_new(e, d, b2, B, false, s, false); });
+            run([&](Enc& e) { enc_new(e, d, b2, B, smode, s, false); });
             bool inv = true;
             for (int r = 0; r < B; r++) inv &= row_bytes(c, b2, r).v == rows8[r].v;
-            const double t = timing ? time_cold([&](Enc& e) { enc_new(e, d, b2, B, false, s, false, 4); }) : 0;
+            const double t = timing ? time_cold([&](Enc& e) { enc_new(e, d, b2, B, smode, s, false, 4); }) : 0;
             printf("| %d | dn | %d x %d | %.1f | %s |\n", B, g[0], g[1], t, inv ? "yes" : "NO");
             if (!inv) fails.push_back(std::string(c.name) + " dn shape inv");
           }
@@ -666,15 +687,18 @@ int main(int argc, char** argv) {
       printf("| B | impl | launches | us cold | GB/s | logits | gu | dn | comb | pick rows bad | act ulp | y ulp | ysh ulp | out ulp | out max abs | out max rel | det | inv |\n");
       printf("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n");
       for (int B : Bs) {
-        std::vector<std::pair<std::string, int>> impls = {{"new", 0}};
-        if (B == 1) impls.push_back({"new-rep", 1});
+        // kind: 1 new (pick + replay, 3 launches), 4 new-r (route + pick, 4 launches), 2 new-flip (q35, mode 2),
+        // 0 new-plan, 3 old
+        std::vector<std::pair<std::string, int>> impls = {{"new", 1}, {"new-r", 4}, {"new-pr", 5}, {"new-rr", 6}};
         if (c.kind == 2) impls.push_back({"new-flip", 2});
+        if (with_plan) impls.push_back({"new-plan", 0});
         if (old) impls.push_back({"old", 3});
         for (auto& [nm, kind] : impls) {
-          const bool rep = kind == 1, flip = kind == 2, isold = kind == 3;
+          const bool flip = kind == 2, isold = kind == 3;
+          const int mode = kind == 0 ? 0 : kind == 1 ? 1 : kind == 5 ? 3 : kind == 6 ? 4 : 2;
           auto chain = [&](Enc& e, Bufs& bb) {
             if (isold) enc_old(e, d, bb, B, false);
-            else enc_new(e, d, bb, B, rep, shp, flip);
+            else enc_new(e, d, bb, B, mode, shp, flip);
           };
           reset_inputs(d, b);
           run([&](Enc& e) { chain(e, b); });
@@ -705,13 +729,13 @@ int main(int argc, char** argv) {
           if (timing) {
             t = time_cold([&](Enc& e) { chain(e, b2); });
             if (!isold) {
-              tl = time_cold([&](Enc& e) { enc_new(e, d, b2, B, rep, shp, flip, 1); });
-              tg = time_cold([&](Enc& e) { enc_new(e, d, b2, B, rep, shp, flip, 2); });
-              td = time_cold([&](Enc& e) { enc_new(e, d, b2, B, rep, shp, flip, 4); });
-              tc = time_cold([&](Enc& e) { enc_new(e, d, b2, B, rep, shp, flip, 8); });
+              tl = time_cold([&](Enc& e) { enc_new(e, d, b2, B, mode, shp, flip, 1); });
+              tg = time_cold([&](Enc& e) { enc_new(e, d, b2, B, mode, shp, flip, 2); });
+              td = time_cold([&](Enc& e) { enc_new(e, d, b2, B, mode, shp, flip, 4); });
+              tc = time_cold([&](Enc& e) { enc_new(e, d, b2, B, mode, shp, flip, 8); });
             }
           }
-          const int launches = isold ? old_launches(c) : 4;
+          const int launches = isold ? old_launches(c) : (mode == 2 || mode == 4) ? 5 : 4;  // incl. the combine (folded in GLM)
           auto f1 = [](double v) { char s[32]; snprintf(s, sizeof s, "%.1f", v); return std::string(s); };
           printf("| %d | %s | %d | %.1f | %.0f | %s | %s | %s | %s | %d | %s | %s | %s | %s | %.2e | %.2e | %s | %s |\n", B,
                  nm.c_str(), launches, t, t > 0 ? gbps(d, b, B, t, !isold) : 0.0, isold ? "-" : f1(tl).c_str(),
