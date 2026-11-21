@@ -62,16 +62,30 @@ struct StepHost {
   std::vector<Sampling> seq_samp;
   std::vector<Media> seq_media;
   std::vector<int> logit_rows;  // rows whose logits are wanted, in output order
+  // The kCtxBefore tokens before each sequence's first row (Flash-Next's PLE n-grams read tok[-1], tok[-2]): [S][2],
+  // oldest first; entries before position 0 are 0 (never read). The producer's token pointer has them readable when
+  // ctx0 >= 1, 2 (its sequence history); `tokens` holds only this step's rows (2026-11-21: P9a read tok[-1] / tok[-2]
+  // from `tokens` itself, i.e. the previous sequence's row, or before the vector for sequence 0: wrong n-gram
+  // contexts and run-to-run nondeterminism on Flash-Next).
+  static constexpr int kCtxBefore = 2;
+  std::vector<int> seq_before;
 
   int S() const { return (int)seq_slot.size(); }
   int T() const { return (int)tokens.size(); }
   int n(int s) const { return seq_row0[s + 1] - seq_row0[s]; }
   const int* toks(int s) const { return tokens.data() + seq_row0[s]; }
+  const int* before(int s) const { return seq_before.data() + (size_t)s * kCtxBefore; }
+  // Sequence s's kCtxBefore preceding tokens then its rows, contiguous: out.data() + kCtxBefore is a token pointer
+  // with tok[-1], tok[-2] readable (Flash-Next's NGram::ids; tools/stephost_test.mm checks it against the histories).
+  void context(int s, std::vector<int>& out) const {
+    out.assign(before(s), before(s) + kCtxBefore);
+    out.insert(out.end(), toks(s), toks(s) + n(s));
+  }
 
   void clear() {
     tokens.clear(); row_seq.clear(); row_pos.clear(); row_cacheable.clear();
     seq_slot.clear(); seq_row0.clear(); seq_ctx0.clear(); seq_spec.clear(); seq_npend.clear();
-    seq_tree.clear(); seq_blocks.clear(); seq_samp.clear(); seq_media.clear(); logit_rows.clear();
+    seq_tree.clear(); seq_blocks.clear(); seq_samp.clear(); seq_media.clear(); logit_rows.clear(); seq_before.clear();
   }
   // Spark's form: tokens at positions ctx0.., want_logits 0 none, 1 last row, 2 all rows; spec: a verify block;
   // npend: accepted rows of this slot's last verify still to fold (deferred-fold backends; 0 on Metal).
@@ -87,6 +101,7 @@ struct StepHost {
       row_cacheable.push_back(1);
       if (want_logits == 2 || (want_logits == 1 && i == n - 1)) logit_rows.push_back(r0 + i);
     }
+    for (int k = kCtxBefore; k >= 1; k--) seq_before.push_back(ctx0 >= k ? toks[-k] : 0);
     seq_slot.push_back(slot);
     seq_ctx0.push_back(ctx0);
     seq_spec.push_back(spec);

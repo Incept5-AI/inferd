@@ -53,6 +53,7 @@ sha() { shasum -a 256 "$1" 2>/dev/null | cut -c1-16; }
 step "host: grammar" ./build/grammar_test
 step "host: json" ./build/json_test
 step "host: spill" ./build/spill_test
+step "host: stephost" ./build/stephost_test
 step "host: weights" ./build/weights_test
 step "host: GEMM route table = the pre-P12 routing" ./build/route_test
 step "gpu: speculative sampler = the sampling contract" ./build/spec_sample_test

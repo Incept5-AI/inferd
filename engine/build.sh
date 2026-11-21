@@ -83,6 +83,7 @@ clang++ -std=c++20 -O2 -Isrc tools/json_test.cc -o build/json_test
 clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framework IOKit -framework IOSurface tools/weights_test.mm -o build/weights_test
 clang++ -std=c++20 -O2 -Isrc tools/spill_test.cc -o build/spill_test
 clang++ -std=c++20 -O2 -Isrc tools/route_test.cc -o build/route_test  # host-only: the GEMM route table vs the pre-P12 chain (P12)
+clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation tools/stephost_test.mm -o build/stephost_test  # host-only: StepHost context before rows (Flash-Next PLE n-grams)
 # Hy4-flash (branch hy4flash): its own metallib (hy4 kernels + core's qmv4/8 + MLX's NAX qmm) and the test tool.
 # kernels/model/hy4.metal is built without fast math (exact by default: precise exp/rsqrt/sin/cos, no reassociation).
 xcrun metal -std=metal4.0 -O3 -fno-fast-math -I src -c kernels/model/hy4.metal -o build/hy4.air
