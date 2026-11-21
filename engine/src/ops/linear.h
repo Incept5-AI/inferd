@@ -336,6 +336,18 @@ struct LinearOps : route::RoutePolicy {
   // capability table (route.h) aborts a route that would give them to a kernel that cannot.
   void gemm(Enc& e, const BufRef& A, const QLinear& W, const BufRef& C, int M, int mode, bool defer = false) {
     flush_split(e);
+    // FN_NATIVE_VERIFY (fn-decode): 3-4 rows (MTP verify blocks) of a native-width linear on qmvs, every row per
+    // weight read, instead of MLX's qmm on the widened 8-bit copy (fp32 accumulation, a different order)
+    static const bool nat_ver = knob::i(KN::FN_NATIVE_VERIFY) != 0;
+    if (nat_ver && W.nsegs && W.bits == 8 && M >= 3 && M <= 4 && !a8_ready) {
+      GemmArgs an{M, W.N, W.K, 0};
+      struct { int n; } sa{W.nsegs};
+      char nm[24];
+      snprintf(nm, sizeof nm, "qmvs_r4_m%d", mode);
+      e.k(nm).buf(0, A).buf(1, W.nat).buf(2, W.s).buf(3, W.b).buf(4, C).args(5, an).buf(6, W.segs).args(7, sa);
+      e.groups(S3(1, (W.N + 7) / 8), S3(64));
+      return;
+    }
     const route::Shape sh = shape(W);
     const route::Kern k = pick(sh, M, a8_ready);
     if (record) note_shape(sh);

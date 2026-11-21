@@ -456,6 +456,7 @@ kernel void qmvs(device const bfloat* A [[buffer(0)]],
       device void*, constant GemmArgs&, device const int4*, constant SegArgs&, uint2, uint, uint);
 QVS(1, 0) QVS(1, 1) QVS(1, 2)
 QVS(2, 0) QVS(2, 1) QVS(2, 2)
+QVS(4, 0) QVS(4, 1) QVS(4, 2)  // FN_NATIVE_VERIFY: 3-4 row verify blocks on native widths
 
 // ---------------------------------------------------------------------------------------------
 // Embedding lookup from a 4-bit table. grid (D/256 groups... ) : one thread per output element.
