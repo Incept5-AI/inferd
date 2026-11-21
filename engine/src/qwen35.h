@@ -705,6 +705,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   BufRef hx, hnorm, hup, hlow, hmix, injw;
   Layer::Hyper mixer;
   NGram ngram;
+  std::vector<int> ple_ctx;  // set_batch: a sequence's context before its rows + its rows (ngram.ids input)
   PleTable ple_table;
   static constexpr int kPleHist = 9;  // (conv kernel 4 - 1) * dilation 3
   BufRef ple_ids_buf, ple_emb, ple_kvout, ple_k, ple_gv, ple_state;
@@ -911,7 +912,10 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
       attn_units += nd < n ? (mode == 0 ? n : n - nd)
                     : mode == 0 ? n : mode == 1 ? 0 : mode == 3 ? tiles : mode == 6 ? (n + 7) / 8 : 1;
       if (fl) flash.push_back({b, r0, nd, pos0 + nd});
-      if (ple_ids_buf.buf) ngram.ids(h.toks(b), pos0, n, ple_ids_buf.ptr<int>() + (size_t)r0 * ngram.heads);
+      if (ple_ids_buf.buf) {  // the n-grams read the tokens before the first row: the sequence's context, not h.toks(b)
+        h.context(b, ple_ctx);
+        ngram.ids(ple_ctx.data() + core::StepHost::kCtxBefore, pos0, n, ple_ids_buf.ptr<int>() + (size_t)r0 * ngram.heads);
+      }
       for (int j = 0; j < n; j++) {
         const int t = r0 + j, p = pos0 + j;
         rflag.ptr<int>()[t] = j < nd ? mode : 7;
