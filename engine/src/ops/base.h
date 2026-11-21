@@ -1,5 +1,5 @@
 // Op layer basics (refactor/02-ops-kernels.md §2.1-2.3, first cut for Hy4-flash; branch hy4flash, 20 Nov 2026).
-// OpCtx (device + scratch arena + command-buffer runner), QW (a quantized linear or a stack of them, with its format),
+// OpCtx (src/ops/ctx.h: device + step capacity + scratch arena + command-buffer runner), QW (a quantized linear or a stack of them, with its format),
 // tensor loads and the exact-profile linear route. QW / load_qw / the arena / mm are adapted from glm5flash's
 // src/glm5f.h (51e477a..56c5f0f, same authors); the route is the `exact` table: qmv4/8 for M <= 8 (K % 512),
 // MLX's NAX qmm otherwise. No int8-activation kernel is routed here (exact by default).
@@ -12,6 +12,7 @@
 #include <string>
 #include <vector>
 #include "../weights.h"
+#include "ctx.h"
 #include "hy4_args.h"
 
 namespace ops {
@@ -34,71 +35,6 @@ struct QW {
     r.s = q.s.at((size_t)e * s_stride);
     r.b = q.b.at((size_t)e * s_stride);
     return r;
-  }
-};
-
-// Weight arena: streamed layers read into one preallocated buffer (reset per layer), never fresh Metal allocations
-// (on the 256 freed per-layer buffers were not returned: glm5f, 20 Nov).
-struct Arena {
-  id<MTLBuffer> b = nil;
-  size_t cap = 0, off = 0;
-  BufRef take(size_t n) {
-    const size_t o = (off + 255) & ~(size_t)255;
-    if (o + n > cap) { fprintf(stderr, "ops: arena of %.2f GiB too small\n", cap / 1073741824.0); exit(1); }
-    off = o + n;
-    return BufRef(b, o);
-  }
-};
-
-struct OpCtx {
-  Gpu& g;
-  Arena* arena = nullptr;  // when set, loads go to the arena
-  explicit OpCtx(Gpu& g) : g(g) {}
-  BufRef alloc(size_t n) { return arena ? arena->take(n) : BufRef(g.alloc(std::max<size_t>(n, 16))); }
-  BufRef scratch(size_t n) { return BufRef(g.alloc(std::max<size_t>(n, 16))); }  // never from the arena
-
-  // One command buffer, committed and waited (HY_PROF=1: wall time per label). The autorelease pool matters: the
-  // command buffer retains every bound buffer.
-  std::map<std::string, std::pair<double, long>> prof;
-  const char* label = "other";
-  static double wall() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
-  // async: commit without waiting (one queue runs in order); sync() waits for the last committed buffer.
-  id<MTLCommandBuffer> last = nil;
-  bool gpu_time = getenv("HY_GPU_TIME") && atoi(getenv("HY_GPU_TIME"));
-  double gpu_s = 0;  // summed GPU start -> end of committed command buffers (HY_GPU_TIME=1)
-  void sync() {
-    if (!last) return;
-    [last waitUntilCompleted];
-    if (last.error) { fprintf(stderr, "ops: GPU error: %s\n", last.error.localizedDescription.UTF8String); exit(1); }
-    last = nil;
-  }
-  void run(const std::function<void(Enc&)>& f, bool async = false) {
-    static const bool profiling = getenv("HY_PROF") && atoi(getenv("HY_PROF"));
-    if (profiling) async = false;
-    const double t0 = profiling ? wall() : 0;
-    @autoreleasepool {
-      id<MTLCommandBuffer> cb = [g.queue commandBuffer];
-      Enc e(g, cb);
-      f(e);
-      e.end();
-      if (gpu_time) {
-        double* acc = &gpu_s;
-        [cb addCompletedHandler:^(id<MTLCommandBuffer> b) { *acc += b.GPUEndTime - b.GPUStartTime; }];
-      }
-      [cb commit];
-      last = cb;
-      if (!async) sync();
-    }
-    if (profiling) { auto& p = prof[label]; p.first += wall() - t0; p.second++; }
-  }
-  void prof_dump(const char* tag) {
-    if (prof.empty()) return;
-    double tot = 0;
-    for (auto& [k, v] : prof) tot += v.first;
-    fprintf(stderr, "prof %s: total %.1f ms:", tag, tot * 1e3);
-    for (auto& [k, v] : prof) fprintf(stderr, " %s %.1f ms (%ld)", k.c_str(), v.first * 1e3, v.second);
-    fprintf(stderr, "\n");
-    prof.clear();
   }
 };
 

@@ -653,7 +653,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
 
   // GEMM routing and its scratch (src/ops/linear.h, refactor P11b): every linear of the model runs through lin. Declared
   // here, where its knob-reading members were, so they are read in the same order as before.
-  LinearOps lin{OpCtx{g, max_tokens}, cfg.qwen4};
+  LinearOps lin{OpCtx(g, max_tokens), cfg.qwen4};
   void gemm(Enc& e, const BufRef& A, const QLinear& W, const BufRef& C, int M, int mode, bool defer = false) {
     if (!on("gemm")) return;
     lin.gemm(e, A, W, C, M, mode, defer);
