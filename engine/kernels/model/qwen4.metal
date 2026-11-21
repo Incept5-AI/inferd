@@ -542,6 +542,145 @@ template [[host_name("hc_um4")]] kernel void hc_um<4>(device const float*, devic
     device const bfloat*, device const bfloat*, device bfloat*, device float*, device bfloat*, device const bfloat*,
     device const float*, constant HcUmArgs&, uint2, uint, uint, uint);
 
+
+// ---- Native-width hyper-connection weights (fn-decode, FN_NATIVE_DEC, 21 Nov 2026) ----
+// hc_nd8 / hc_um8 read the loader's widened 8-bit copy. The n variants read each part's packed rows at their own
+// width (segs: {row_end, bits, byte offset, 0} per part, as qmvs) and repack 8 values into a uint2 of bytes, then run
+// hc_dot8<8>'s float code unchanged: byte-identical outputs. Unflipped (xr 0).
+inline uint2 hc_ld8n(device const uchar* row, int k, int bits) {
+  // values k..k+7 (k % 8 == 0) of a little-endian bit stream of `bits`-bit values: 8 * bits bits from byte k * bits / 8
+  device const uchar* b = row + (size_t)k * bits / 8;
+  ulong v = 0;
+  for (int i = 0; i < bits; i++) v |= ulong(b[i]) << (8 * i);
+  const uint m = (1u << bits) - 1;
+  uint q[8];
+#pragma unroll
+  for (int i = 0; i < 8; i++) q[i] = uint(v >> (i * bits)) & m;
+  return uint2(q[0] | q[1] << 8 | q[2] << 16 | q[3] << 24, q[4] | q[5] << 8 | q[6] << 16 | q[7] << 24);
+}
+inline float hc_dot8n(device const uchar* w, int bits, int k, threadgroup const bfloat* x, int xr, thread float& sx) {
+  float q = 0, s = 0;
+  const uint2 u = hc_ld8n(w, k, bits) ^ uint2(uint(xr) * 0x01010101u);
+#pragma unroll
+  for (int i = 0; i < 4; i++) {
+    const float a = x[k + i], b = x[k + 4 + i];
+    q += float((u.x >> (8 * i)) & 0xffu) * a + float((u.y >> (8 * i)) & 0xffu) * b;
+    s += a + b;
+  }
+  sx = s;
+  return q;
+}
+// the row n of a segmented native linear with K columns: its bits and its packed row
+inline device const uchar* seg_row(device const uchar* W, device const int4* segs, int nseg, int n, int K, thread int& bits) {
+  int start = 0;
+  for (int i = 0; i < nseg; i++) {
+    const int4 sd = segs[i];
+    if (n < sd.x) { bits = sd.y; return W + (size_t)(uint)sd.z + (size_t)(n - start) * ((size_t)K * sd.y / 8); }
+    start = sd.x;
+  }
+  bits = 8;
+  return W;
+}
+kernel void hc_ndn(device const bfloat* hx [[buffer(0)]], device const bfloat* branch [[buffer(1)]],
+                   device const float* injw [[buffer(2)]], device const bfloat* nw [[buffer(3)]],
+                   device const uchar* W [[buffer(4)]], device const bfloat* S [[buffer(5)]],
+                   device const bfloat* B [[buffer(6)]], device bfloat* xn [[buffer(7)]],
+                   device float* parts [[buffer(8)]], constant HcNdArgs& p [[buffer(9)]],
+                   device const int4* segs [[buffer(10)]], constant int& nseg [[buffer(11)]],
+                   uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                   uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup bfloat xs[4096];
+  threadgroup float part[8];
+  const int g = tg.x, s = tg.y, t = tg.z, H = p.H, K = p.hc * H;
+  device const bfloat* xr = hx + (size_t)t * K + s * H;
+  device const bfloat* br = branch + (size_t)t * H;
+  const float wi = p.pend ? injw[t * p.hc + s] : 0.f;
+  float ss = 0;
+  for (int i = tid; i < H; i += 256) {
+    float v = xr[i];
+    if (p.pend) v = float(bfloat(v + float(bfloat(float(br[i]) * wi))));
+    xs[i] = bfloat(v);
+    ss += v * v;
+  }
+  ss = simd_sum(ss);
+  if (lane == 0) part[sg] = ss;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float tot = 0;
+  for (int i = 0; i < 8; i++) tot += part[i];
+  const float r = rsqrt(tot / H + p.eps);
+  device bfloat* o = xn + (size_t)t * K + s * H;
+  for (int i = tid; i < H; i += 256) {
+    const bfloat y = bfloat(float(xs[i]) * r * (1.f + float(nw[s * H + i])));
+    xs[i] = y;
+    if (i / 256 == g) o[i] = y;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const int n = g * 8 + sg;
+  if (n >= p.NR) return;
+  const int KG = K / 64;
+  int bits;
+  device const uchar* w = seg_row(W, segs, nseg, n, K, bits) + (size_t)s * H * bits / 8;
+  device const bfloat* sc = S + (size_t)n * KG + s * H / 64;
+  device const bfloat* bi = B + (size_t)n * KG + s * H / 64;
+  float acc = 0;
+  for (int k = lane * 8; k < H; k += 256) {
+    float sx;
+    const float q = hc_dot8n(w, bits, k, xs, 0, sx);
+    acc += float(sc[k / 64]) * q + float(bi[k / 64]) * sx;
+  }
+  acc = simd_sum(acc);
+  if (lane == 0) parts[((size_t)t * p.hc + s) * p.NR + n] = acc;
+}
+kernel void hc_umn(device const float* parts [[buffer(0)]], device const uchar* W [[buffer(1)]],
+                   device const bfloat* S [[buffer(2)]], device const bfloat* B [[buffer(3)]],
+                   device const bfloat* normed [[buffer(4)]], device bfloat* out [[buffer(5)]],
+                   device float* inj_new [[buffer(6)]], device bfloat* hx [[buffer(7)]],
+                   device const bfloat* branch [[buffer(8)]], device const float* inj_old [[buffer(9)]],
+                   constant HcUmArgs& p [[buffer(10)]], device const int4* segs [[buffer(11)]],
+                   constant int& nseg [[buffer(12)]], uint2 tg [[threadgroup_position_in_grid]],
+                   uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+                   uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup bfloat am[1024];
+  const int t = tg.y, H = p.H, R = p.R, K = p.hc * H;
+  device const float* pp = parts + (size_t)t * p.hc * p.NR;
+  for (int j = tid; j < R; j += 256) {
+    float o = 0;
+    for (int s = 0; s < p.hc; s++) o += pp[s * p.NR + j];
+    const float v = float(bfloat(float(bfloat(o)) / p.hc));
+    am[j] = bfloat(v / (1.f + exp(-v)));
+  }
+  if (p.inject && tg.x == 0 && (int)tid < p.hc) {
+    float o = 0;
+    for (int s = 0; s < p.hc; s++) o += pp[s * p.NR + R + tid];
+    const float v = float(bfloat(float(bfloat(o)) / p.hc));
+    inj_new[t * p.hc + tid] = float(bfloat(2.f * float(bfloat(1.f / (1.f + exp(-v))))));
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const int h = tg.x * 8 + sg;
+  if (h >= H) return;
+  if (p.pend && (int)lane < p.hc) {
+    device bfloat& v = hx[(size_t)t * K + lane * H + h];
+    v = bfloat(float(v) + float(bfloat(float(branch[(size_t)t * H + h]) * inj_old[t * p.hc + lane])));
+  }
+  const int G = R / 64, s = lane / 8, sub = lane % 8;
+  const size_t n = (size_t)s * H + h;
+  int bits;
+  device const uchar* w = seg_row(W, segs, nseg, (int)n, R, bits);
+  float d = 0;
+  for (int k = sub * 8; k < R; k += 64) {
+    float sx;
+    const float q = hc_dot8n(w, bits, k, am, 0, sx);
+    d += float(S[n * G + k / 64]) * q + float(B[n * G + k / 64]) * sx;
+  }
+  d += simd_shuffle_xor(d, 4);
+  d += simd_shuffle_xor(d, 2);
+  d += simd_shuffle_xor(d, 1);
+  const float m = float(bfloat(1.f / (1.f + exp(-float(bfloat(d))))));
+  const float pr = float(bfloat(m * float(normed[(size_t)t * K + n])));
+  const float p1 = simd_shuffle(pr, 8), p2 = simd_shuffle(pr, 16), p3 = simd_shuffle(pr, 24);
+  if (lane == 0) out[(size_t)t * H + h] = bfloat((((pr + p1) + p2) + p3) / p.hc);
+}
+
 // ---- Flash-Next verify attention on the tensor units (FN_MPP; Qwen35::encode_layer) ----
 // attn_mpp (kernels/attn/attn_mpp.metal, written for 6 query heads per kv head) with the group size GQ a template
 // parameter: Flash-Next's 12 heads per kv head x up to 4 rows = the same 48 packed rows. Rows of mode 4 (set_batch).

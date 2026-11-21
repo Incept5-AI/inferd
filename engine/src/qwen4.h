@@ -145,7 +145,8 @@ inline QLinear load_qlinear_any(Gpu& g, const Checkpoint& ck, const std::vector<
     row += n;
   }
   static const bool nat_on = knob::i(KN::FN_NATIVE_DEC) != 0;
-  bool nat = native && nat_on && tb == 8 && !force8 && pad_n <= row && !(q.flipped);
+  // force8 + padding: the hyper-connection linears (hc_ndn / hc_umn never read the padding rows)
+  bool nat = native && nat_on && tb == 8 && (force8 || pad_n <= row) && !(q.flipped);
   bool narrow = false;
   for (size_t i = 0; nat && i < prefixes.size(); i++) {
     if (ns[i] % 4) nat = false;  // qmvs takes a simdgroup's 4 rows from one part

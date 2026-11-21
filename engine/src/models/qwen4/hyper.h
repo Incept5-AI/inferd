@@ -7,9 +7,9 @@ inline Layer::Hyper Qwen35::load_hyper(const Checkpoint& ck, const std::string& 
   Layer::Hyper h;
   h.norm = ck.load(g, p + "hc_norm.weight");
   // 8-bit even with Q4_NATIVE56 (the two-launch kernels read 4/8-bit; these weights are ~3% of a step's bytes)
-  if (inject) h.dn = load_qlinear_any(g, ck, {p + "input_mix_weight_down", p + "block_inject_weight"}, 384, true);
-  else h.dn = load_qlinear_any(g, ck, {p + "input_mix_weight_down"}, 384, true);
-  h.up = load_qlinear_any(g, ck, {p + "input_mix_weight_up"}, 0, true);
+  if (inject) h.dn = load_qlinear_any(g, ck, {p + "input_mix_weight_down", p + "block_inject_weight"}, 384, true, false, true);
+  else h.dn = load_qlinear_any(g, ck, {p + "input_mix_weight_down"}, 384, true, false, true);
+  h.up = load_qlinear_any(g, ck, {p + "input_mix_weight_up"}, 0, true, false, true);
   return h;
 }
 
@@ -23,11 +23,21 @@ inline void Qwen35::hyper_pre(Enc& e, const Layer::Hyper& h, int T, bool inject,
     const int NR = cfg.hc_low + (inject ? cfg.hc : 0);
     const int xd = h.dn.flipped ? (h.dn.bits == 4 ? 8 : 0x80) : 0, xu = h.up.flipped ? (h.up.bits == 4 ? 8 : 0x80) : 0;
     struct { int H, hc, NR, pend, xr; float eps; } na{H, cfg.hc, NR, pend, xd, cfg.eps};
+    const bool nat = h.dn.nsegs && h.up.nsegs && h.dn.bits == 8 && h.up.bits == 8;  // FN_NATIVE_DEC (byte-identical)
+    if (on("hcnd") && nat) {
+      e.k("hc_ndn").buf(0, hx).buf(1, pend ? pend_branch : hx).buf(2, injw).buf(3, h.norm)
+          .buf(4, h.dn.nat).buf(5, h.dn.s).buf(6, h.dn.b).buf(7, hnorm).buf(8, hparts).args(9, na).buf(10, h.dn.segs)
+          .args(11, h.dn.nsegs);
+    } else
     if (on("hcnd"))  // SKIP=hcnd / hcum / mrouter / mgu / mdn: timing only
     e.k(h.dn.bits == 4 ? "hc_nd4" : "hc_nd8").buf(0, hx).buf(1, pend ? pend_branch : hx).buf(2, injw).buf(3, h.norm)
         .buf(4, h.dn.wq).buf(5, h.dn.s).buf(6, h.dn.b).buf(7, hnorm).buf(8, hparts).args(9, na);
     if (on("hcnd")) e.groups(S3((NR + 7) / 8, cfg.hc, T), S3(256));
     struct { int H, hc, R, NR, pend, inject, xr; } ua{H, cfg.hc, cfg.hc_low, NR, pend, inject, xu};
+    if (on("hcum") && nat) e.k("hc_umn").buf(0, hparts).buf(1, h.up.nat).buf(2, h.up.s).buf(3, h.up.b)
+        .buf(4, hnorm).buf(5, out).buf(6, injw_alt).buf(7, hx).buf(8, pend ? pend_branch : hx).buf(9, injw).args(10, ua)
+        .buf(11, h.up.segs).args(12, h.up.nsegs);
+    else
     if (on("hcum")) e.k(h.up.bits == 4 ? "hc_um4" : "hc_um8").buf(0, hparts).buf(1, h.up.wq).buf(2, h.up.s).buf(3, h.up.b)
         .buf(4, hnorm).buf(5, out).buf(6, injw_alt).buf(7, hx).buf(8, pend ? pend_branch : hx).buf(9, injw).args(10, ua);
     if (on("hcum")) e.groups(S3((H + 7) / 8, T), S3(256));
