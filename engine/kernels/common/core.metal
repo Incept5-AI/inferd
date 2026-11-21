@@ -322,44 +322,39 @@ QV8(2, 0) QV8(2, 1) QV8(2, 2)
 // Native-width decode GEMV for a fused linear whose parts the loader widened to 8 bits (Flash-Next's oQ4e: 4/5/6-bit
 // parts stacked into one 8-bit in_proj, 21 Nov 2026, fn-decode). Reads each part's packed rows at their own width
 // (segs: one int4 per part {row_end, bits, byte offset, 0}, rows in units of 4) with the widened linear's 64-group
-// scales and biases, and computes EXACTLY qmv8's arithmetic: the 16 values of a lane are repacked into a uint4 of bytes
-// and the float code below is qmv8's, character for character, so the outputs are byte-identical to qmv8 on the
-// widened copy. Unflipped (the native copy is never flipped). grid as qmv8: (ceil(M/R), ceil(N/8)), 64 threads.
+// scales and biases, and computes EXACTLY qmv8's arithmetic: the 16 values of a lane are extracted as integers
+// and the float code below is qmv8's expression on the same integer values, so the outputs are byte-identical to
+// qmv8 on the widened copy. Unflipped (the native copy is never flipped). grid as qmv8: (ceil(M/R), ceil(N/8)), 64 threads.
 struct SegArgs { int n; };
+// The 16 values of a lane's chunk as integers (values i at bit i * BITS of a little-endian stream; constant shifts).
 template <int BITS>
-inline uint4 qmvs_load(device const uchar* w) {
-  if (BITS == 8) return *(device const uint4*)w;
-  uint4 o;
-  if (BITS == 4) {
-    const uint2 v = *(device const uint2*)w;  // 16 nibbles
-#pragma unroll
-    for (int q = 0; q < 2; q++) {
-      const uint a = v[q];
-      o[2 * q] = (a & 0xf) | ((a >> 4) & 0xf) << 8 | ((a >> 8) & 0xf) << 16 | ((a >> 12) & 0xf) << 24;
-      o[2 * q + 1] = ((a >> 16) & 0xf) | ((a >> 20) & 0xf) << 8 | ((a >> 24) & 0xf) << 16 | (a >> 28) << 24;
-    }
-    return o;
-  }
-  device const ushort* wp = (device const ushort*)w;  // 16 * BITS bits = BITS ushorts (2-byte aligned)
-  ulong lo = 0, hi = 0;
-#pragma unroll
-  for (int u = 0; u < BITS; u++) {
-    const ulong v = wp[u];
-    if (u < 4) lo |= v << (16 * u);
-    else hi |= v << (16 * (u - 4));
-  }
+inline void qmvs_vals(device const uchar* w, thread uint* q) {
   constexpr uint MASK = (1u << BITS) - 1;
-  uint q8[16];
+  if (BITS == 8) {
+    const uint4 v = *(device const uint4*)w;
 #pragma unroll
-  for (int i = 0; i < 16; i++) {
-    const int b = i * BITS;
-    if (b + BITS <= 64) q8[i] = uint(lo >> b) & MASK;
-    else if (b >= 64) q8[i] = uint(hi >> (b - 64)) & MASK;
-    else q8[i] = uint((lo >> b) | (hi << (64 - b))) & MASK;
+    for (int i = 0; i < 16; i++) q[i] = (v[i / 4] >> (8 * (i % 4))) & 0xffu;
+  } else if (BITS == 4) {
+    const uint2 v = *(device const uint2*)w;
+#pragma unroll
+    for (int i = 0; i < 16; i++) q[i] = (v[i / 8] >> (4 * (i % 8))) & 0xfu;
+  } else {  // 5 / 6 bits: BITS ushorts (2-byte aligned) as two 64-bit words
+    device const ushort* wp = (device const ushort*)w;
+    ulong lo = 0, hi = 0;
+#pragma unroll
+    for (int u = 0; u < BITS; u++) {
+      const ulong v = wp[u];
+      if (u < 4) lo |= v << (16 * u);
+      else hi |= v << (16 * (u - 4));
+    }
+#pragma unroll
+    for (int i = 0; i < 16; i++) {
+      const int b = i * BITS;
+      if (b + BITS <= 64) q[i] = uint(lo >> b) & MASK;
+      else if (b >= 64) q[i] = uint(hi >> (b - 64)) & MASK;
+      else q[i] = uint((lo >> b) | (hi << (64 - b))) & MASK;
+    }
   }
-#pragma unroll
-  for (int q = 0; q < 4; q++) o[q] = q8[4 * q] | q8[4 * q + 1] << 8 | q8[4 * q + 2] << 16 | q8[4 * q + 3] << 24;
-  return o;
 }
 template <int BITS, int R, int MODE>
 inline void qmvs_body(device const bfloat* A, device const uchar* wbase, device const bfloat* S, device const bfloat* Bz,
@@ -393,16 +388,16 @@ inline void qmvs_body(device const bfloat* A, device const uchar* wbase, device 
 #pragma unroll
     for (int j = 0; j < ROWS; j++) {
       if (row0 + j >= N) break;
-      uint4 w = qmvs_load<BITS>(ws + (size_t)j * rowb);
+      uint qv[16];
+      qmvs_vals<BITS>(ws + (size_t)j * rowb, qv);
       float s = sp[(size_t)j * kg], b = bp[(size_t)j * kg];
 #pragma unroll
       for (int r = 0; r < R; r++) {
         float acc = 0;
 #pragma unroll
-        for (int q = 0; q < 4; q++) {
-          uint u = w[q] ^ uint(p.xr);
-          acc += xt[r][4 * q] * float(u & 0xff) + xt[r][4 * q + 1] * float((u >> 8) & 0xff) +
-                 xt[r][4 * q + 2] * float((u >> 16) & 0xff) + xt[r][4 * q + 3] * float(u >> 24);
+        for (int q = 0; q < 4; q++) {  // qmv8's expression on the same integer values (xr is 0 here)
+          acc += xt[r][4 * q] * float(qv[4 * q]) + xt[r][4 * q + 1] * float(qv[4 * q + 1]) +
+                 xt[r][4 * q + 2] * float(qv[4 * q + 2]) + xt[r][4 * q + 3] * float(qv[4 * q + 3]);
         }
         res[r][j] += s * acc + b * xs[r];
       }
