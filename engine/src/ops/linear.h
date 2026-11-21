@@ -397,6 +397,14 @@ struct LinearOps : route::RoutePolicy {
       // !narrow need): the GEMV gives N / 8 threadgroups, too few to stream the weights at bandwidth; split-K spreads K.
       case Kern::Qmv: {  // any K % 64 (the GEMVs skip a partial tail block)
         int R = M <= 1 ? 1 : qmv_rows;
+        if (W.nsegs && W.bits == 8 && R <= 2) {  // FN_NATIVE_DEC: the parts at their native widths (byte-identical)
+          GemmArgs an{M, W.N, W.K, 0};
+          struct { int n; } sa{W.nsegs};
+          snprintf(name, sizeof name, "qmvs_r%d_m%d", R, mode);
+          e.k(name).buf(0, A).buf(1, W.nat).buf(2, W.s).buf(3, W.b).buf(4, C).args(5, an).buf(6, W.segs).args(7, sa);
+          e.groups(S3((M + R - 1) / R, (W.N + 7) / 8), S3(64));
+          return;
+        }
         snprintf(name, sizeof name, "qmv%d_r%d_m%d", W.bits, R, mode);
         e.k(name).buf(0, A).buf(1, W.wq).buf(2, W.s).buf(3, W.b).buf(4, C).args(5, a);
         e.groups(S3((M + R - 1) / R, (W.N + 7) / 8), S3(64));

@@ -319,6 +319,149 @@ GV16(1, 0) GV16(1, 1) GV16(2, 0) GV16(2, 1)
 QV8(1, 0) QV8(1, 1) QV8(1, 2)
 QV8(2, 0) QV8(2, 1) QV8(2, 2)
 
+// Native-width decode GEMV for a fused linear whose parts the loader widened to 8 bits (Flash-Next's oQ4e: 4/5/6-bit
+// parts stacked into one 8-bit in_proj, 21 Nov 2026, fn-decode). Reads each part's packed rows at their own width
+// (segs: one int4 per part {row_end, bits, byte offset, 0}, rows in units of 4) with the widened linear's 64-group
+// scales and biases, and computes EXACTLY qmv8's arithmetic: the 16 values of a lane are repacked into a uint4 of bytes
+// and the float code below is qmv8's, character for character, so the outputs are byte-identical to qmv8 on the
+// widened copy. Unflipped (the native copy is never flipped). grid as qmv8: (ceil(M/R), ceil(N/8)), 64 threads.
+struct SegArgs { int n; };
+template <int BITS>
+inline uint4 qmvs_load(device const uchar* w) {
+  if (BITS == 8) return *(device const uint4*)w;
+  uint4 o;
+  if (BITS == 4) {
+    const uint2 v = *(device const uint2*)w;  // 16 nibbles
+#pragma unroll
+    for (int q = 0; q < 2; q++) {
+      const uint a = v[q];
+      o[2 * q] = (a & 0xf) | ((a >> 4) & 0xf) << 8 | ((a >> 8) & 0xf) << 16 | ((a >> 12) & 0xf) << 24;
+      o[2 * q + 1] = ((a >> 16) & 0xf) | ((a >> 20) & 0xf) << 8 | ((a >> 24) & 0xf) << 16 | (a >> 28) << 24;
+    }
+    return o;
+  }
+  device const ushort* wp = (device const ushort*)w;  // 16 * BITS bits = BITS ushorts (2-byte aligned)
+  ulong lo = 0, hi = 0;
+#pragma unroll
+  for (int u = 0; u < BITS; u++) {
+    const ulong v = wp[u];
+    if (u < 4) lo |= v << (16 * u);
+    else hi |= v << (16 * (u - 4));
+  }
+  constexpr uint MASK = (1u << BITS) - 1;
+  uint q8[16];
+#pragma unroll
+  for (int i = 0; i < 16; i++) {
+    const int b = i * BITS;
+    if (b + BITS <= 64) q8[i] = uint(lo >> b) & MASK;
+    else if (b >= 64) q8[i] = uint(hi >> (b - 64)) & MASK;
+    else q8[i] = uint((lo >> b) | (hi << (64 - b))) & MASK;
+  }
+#pragma unroll
+  for (int q = 0; q < 4; q++) o[q] = q8[4 * q] | q8[4 * q + 1] << 8 | q8[4 * q + 2] << 16 | q8[4 * q + 3] << 24;
+  return o;
+}
+template <int BITS, int R, int MODE>
+inline void qmvs_body(device const bfloat* A, device const uchar* wbase, device const bfloat* S, device const bfloat* Bz,
+                      device void* Cv, constant GemmArgs& p, int row0, int m0, uint lane) {
+  constexpr int ROWS = 4, VPT = 16, BLOCK = 32 * VPT;
+  const int M = p.M, N = p.N, K = p.K;
+  const int kg = K / G;
+  const size_t rowb = (size_t)K * BITS / 8;
+  device const uchar* ws = wbase + lane * (VPT * BITS / 8);
+  device const bfloat* sp = S + (size_t)row0 * kg + lane / 4;
+  device const bfloat* bp = Bz + (size_t)row0 * kg + lane / 4;
+  device const bfloat* xp = A + (size_t)m0 * K + lane * VPT;
+  float res[R][ROWS];
+#pragma unroll
+  for (int r = 0; r < R; r++)
+#pragma unroll
+    for (int j = 0; j < ROWS; j++) res[r][j] = 0;
+  for (int k = 0; k < K; k += BLOCK) {
+    if (k + (int)lane * VPT >= K) { ws += BLOCK * BITS / 8; sp += BLOCK / G; bp += BLOCK / G; xp += BLOCK; continue; }
+    float xt[R][VPT], xs[R];
+#pragma unroll
+    for (int r = 0; r < R; r++) {
+      xs[r] = 0;
+      bool ok = m0 + r < M;
+#pragma unroll
+      for (int i = 0; i < VPT; i++) {
+        xt[r][i] = ok ? float(xp[r * K + i]) : 0.f;
+        xs[r] += xt[r][i];
+      }
+    }
+#pragma unroll
+    for (int j = 0; j < ROWS; j++) {
+      if (row0 + j >= N) break;
+      uint4 w = qmvs_load<BITS>(ws + (size_t)j * rowb);
+      float s = sp[(size_t)j * kg], b = bp[(size_t)j * kg];
+#pragma unroll
+      for (int r = 0; r < R; r++) {
+        float acc = 0;
+#pragma unroll
+        for (int q = 0; q < 4; q++) {
+          uint u = w[q] ^ uint(p.xr);
+          acc += xt[r][4 * q] * float(u & 0xff) + xt[r][4 * q + 1] * float((u >> 8) & 0xff) +
+                 xt[r][4 * q + 2] * float((u >> 16) & 0xff) + xt[r][4 * q + 3] * float(u >> 24);
+        }
+        res[r][j] += s * acc + b * xs[r];
+      }
+    }
+    ws += BLOCK * BITS / 8;
+    sp += BLOCK / G;
+    bp += BLOCK / G;
+    xp += BLOCK;
+  }
+#pragma unroll
+  for (int r = 0; r < R; r++) {
+#pragma unroll
+    for (int j = 0; j < ROWS; j++) {
+      float v = simd_sum(res[r][j]);
+      int m = m0 + r, n = row0 + j;
+      if (lane != 0 || m >= M || n >= N) continue;
+      size_t o = (size_t)m * N + n;
+      if (MODE == 2) ((device float*)Cv)[o] = v;
+      else if (MODE == 1) ((device bfloat*)Cv)[o] = bfloat(v + float(((device bfloat*)Cv)[o]));
+      else ((device bfloat*)Cv)[o] = bfloat(v);
+    }
+  }
+}
+template <int R, int MODE>
+kernel void qmvs(device const bfloat* A [[buffer(0)]],
+                 device const uchar* Wn [[buffer(1)]],
+                 device const bfloat* S [[buffer(2)]],
+                 device const bfloat* Bz [[buffer(3)]],
+                 device void* Cv [[buffer(4)]],
+                 constant GemmArgs& p [[buffer(5)]],
+                 device const int4* segs [[buffer(6)]],
+                 constant SegArgs& sa [[buffer(7)]],
+                 uint2 tg [[threadgroup_position_in_grid]],
+                 uint sg [[simdgroup_index_in_threadgroup]],
+                 uint lane [[thread_index_in_simdgroup]]) {
+  const int row0 = tg.y * 8 + sg * 4, m0 = tg.x * R;
+  if (row0 >= p.N) return;
+  int start = 0;
+  for (int i = 0; i < sa.n; i++) {
+    const int4 sd = segs[i];
+    if (row0 < sd.x) {
+      device const uchar* wb = Wn + (size_t)(uint)sd.z + (size_t)(row0 - start) * ((size_t)p.K * sd.y / 8);
+      switch (sd.y) {
+        case 4: qmvs_body<4, R, MODE>(A, wb, S, Bz, Cv, p, row0, m0, lane); return;
+        case 5: qmvs_body<5, R, MODE>(A, wb, S, Bz, Cv, p, row0, m0, lane); return;
+        case 6: qmvs_body<6, R, MODE>(A, wb, S, Bz, Cv, p, row0, m0, lane); return;
+        default: qmvs_body<8, R, MODE>(A, wb, S, Bz, Cv, p, row0, m0, lane); return;
+      }
+    }
+    start = sd.x;
+  }
+}
+#define QVS(R, MODE)                                                                             \
+  template [[host_name("qmvs_r" #R "_m" #MODE)]] kernel void qmvs<R, MODE>(                       \
+      device const bfloat*, device const uchar*, device const bfloat*, device const bfloat*,     \
+      device void*, constant GemmArgs&, device const int4*, constant SegArgs&, uint2, uint, uint);
+QVS(1, 0) QVS(1, 1) QVS(1, 2)
+QVS(2, 0) QVS(2, 1) QVS(2, 2)
+
 // ---------------------------------------------------------------------------------------------
 // Embedding lookup from a 4-bit table. grid (D/256 groups... ) : one thread per output element.
 struct EmbedArgs { int D; };
