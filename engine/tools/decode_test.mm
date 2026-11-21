@@ -44,7 +44,7 @@ static double run(Gpu& g, Qwen35& m, int T, int S) {
   // encode, commit -> kernel start (driver), kernel start -> GPU start (scheduling / residency), GPU, GPU end -> wake.
   static const bool st = knob::on(KN::STEP_TIMES);
   if (st)
-    fprintf(stderr, "step T=%d: encode %.1f ms, commit->kernel %.1f, kernel->gpu %.1f, gpu %.1f, gpu end->wake %.1f, wall %.1f\n", T,
+    fprintf(stderr, "step T=%d: encode %.3f ms, commit->kernel %.1f, kernel->gpu %.1f, gpu %.1f, gpu end->wake %.1f, wall %.1f\n", T,
             (h1 - h0) * 1e3, (cb.kernelStartTime - h1) * 1e3, (cb.GPUStartTime - cb.kernelStartTime) * 1e3,
             (cb.GPUEndTime - cb.GPUStartTime) * 1e3, (h2 - cb.GPUEndTime) * 1e3, (h2 - h0) * 1e3);
   return cb.GPUEndTime - cb.GPUStartTime;

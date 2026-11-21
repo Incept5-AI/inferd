@@ -4,6 +4,8 @@
 // P12: the routing is data (route::RoutePolicy, src/ops/route.h: one parser, the route table, capabilities, the
 // INFERD_DEBUG dump); LinearOps is the policy plus its Metal dispatch and scratch.
 #pragma once
+#include <array>
+#include <unordered_map>
 #include <algorithm>
 #include <set>
 #include <vector>
@@ -42,6 +44,34 @@ struct LinearOps : route::RoutePolicy {
   ~LinearOps() { if (record) dump_recorded(); }
   LinearOps(const LinearOps&) = delete;
   LinearOps& operator=(const LinearOps&) = delete;
+  // Pipelines cached per (kernel site, its name parameters) at first use (refactor P16): the per-call snprintf, the
+  // name string and the by-name / function-constant map lookups go. The key is the exact parameter list (no hashing
+  // collisions: the map compares keys whole).
+  struct PKey {
+    std::array<int16_t, 8> v{};
+    bool operator==(const PKey& o) const { return v == o.v; }
+  };
+  struct PKeyHash {
+    size_t operator()(const PKey& k) const {
+      uint64_t h = 1469598103934665603ull;
+      for (int16_t x : k.v) { h ^= (uint16_t)x; h *= 1099511628211ull; }
+      return h;
+    }
+  };
+  std::unordered_map<PKey, Enc::Pso, PKeyHash> pcache;
+  // site: a small id per call site; v: the values the kernel name / function constants are built from; make() runs once
+  // per key and returns {pipeline, histogram name}.
+  template <class F> const Enc::Pso& pso(int site, std::initializer_list<int> v, F&& make) {
+    PKey k;
+    k.v[0] = (int16_t)site;
+    int i = 1;
+    for (int x : v) k.v[i++] = (int16_t)x;
+    auto it = pcache.find(k);
+    if (it != pcache.end()) return it->second;
+    return pcache.emplace(k, make()).first->second;
+  }
+  Enc::Pso named(const char* nm) { return Enc::Pso{g.pso(nm), nm}; }
+  Enc::Pso fc(const char* nm, const std::vector<std::pair<int, bool>>& fcs) { return Enc::Pso{g.pso_fc(nm, fcs), ""}; }
   BufRef splitk;  // split-K float partials, S * M <= kSplitRows
   BufRef tmp;     // the model's [max_tokens, hidden] bf16 scratch: mode 1 (add into C) goes through it on the qmm paths
   BufRef a8u, a8x;  // W4A8 activation scratch: uint8 [T, Kmax] and float2 (scale, sum) [T, Kmax/64]
@@ -128,9 +158,11 @@ struct LinearOps : route::RoutePolicy {
     e.groups(S3(M), S3(32 * nsg));
     struct { int M, N, K, ldc; } ga{M, W.N, W.K, W.N};
     const int TM = pf8_tile == 1 ? 64 : 128, TN = pf8_tile == 2 ? 64 : 128, NS = pf8_tile == 0 ? 8 : 4;
-    char nm[32];
-    snprintf(nm, sizeof nm, "pf8_%dx%ds%d_m%d", TM, TN, NS, mode);
-    e.k(nm).buf(0, pf8_a).buf(1, W.r8).buf(2, pf8_sx).buf(3, W.r8s).buf(4, C).args(5, ga);
+    e.k(pso(1, {TM, TN, NS, mode}, [&] {
+      char nm[32];
+      snprintf(nm, sizeof nm, "pf8_%dx%ds%d_m%d", TM, TN, NS, mode);
+      return named(nm);
+    })).buf(0, pf8_a).buf(1, W.r8).buf(2, pf8_sx).buf(3, W.r8s).buf(4, C).args(5, ga);
     e.groups(S3((M + TM - 1) / TM, (W.N + TN - 1) / TN), S3(32 * NS));
   }
   // QA8 (kernels/linear/qa8.metal, engine-a8 2026-11-04; after oMLX 0.7.4's oq_a8_nax, Apache-2.0): prefill GEMMs of >= QA8_MIN
@@ -163,9 +195,11 @@ struct LinearOps : route::RoutePolicy {
     const int WM = kQa8Tiles[ti][0], WN = kQa8Tiles[ti][1];
     const int BM = 32 * WM, BN = 32 * WN, tm = (M + BM - 1) / BM, tn = (W.N + BN - 1) / BN;  // N % 32 == 0
     struct { int M, N, K; uint32_t xr; int tiles_x; } ga{M, W.N, W.K, W.flipped ? 0x88888888u : 0u, tm};
-    char nm[40];
-    snprintf(nm, sizeof nm, "qa8_%dx%d_m%d_rf%d", WM, WN, mode, rf ? 1 : 0);
-    e.k(nm).buf(0, qa8u).buf(1, W.wq).buf(2, W.s).buf(3, W.b).buf(4, qa8x).buf(5, C).args(6, ga);
+    e.k(pso(2, {WM, WN, mode, rf}, [&] {
+      char nm[40];
+      snprintf(nm, sizeof nm, "qa8_%dx%d_m%d_rf%d", WM, WN, mode, rf ? 1 : 0);
+      return named(nm);
+    })).buf(0, qa8u).buf(1, W.wq).buf(2, W.s).buf(3, W.b).buf(4, qa8x).buf(5, C).args(6, ga);
     if (rf) e.groups(S3(tm * tn), S3(32 * WM * WN));
     else e.groups(S3(tn, tm), S3(32 * WM * WN));
   }
@@ -210,13 +244,16 @@ struct LinearOps : route::RoutePolicy {
       for (int c : {8, 4, 2})
         if (kg % c == 0 && tiles * c <= split_cap && c * M <= kSplitRows && W.N <= kSplitMaxN) { S = c; break; }
     W4A8Args a{M, W.N, W.K, kg / S, S};
-    char name[32];
     const int NSGe = route::lazy_w4a8_nsg();  // simdgroups per tile (experiment)
     const int NSGw = route::lazy_w4a8_nsgw();  // simdgroups for 32/64-row tiles (experiment)
     const int NSG = W.bits != 4 ? 4 : TM == 16 ? NSGe : TM == 64 ? 8 : NSGw;
-    if (NSG != 4) snprintf(name, sizeof name, "w4a8_%dx%ds%d_m%d", TM, TN, NSG, S > 1 ? 3 : mode);
-    else snprintf(name, sizeof name, "w%da8_%dx%d_m%d", W.bits, TM, TN, S > 1 ? 3 : mode);
-    e.k(name).buf(0, a8u).buf(1, W.wq).buf(2, W.s).buf(3, W.b).buf(5, a8x).buf(6, S > 1 ? splitk : C).args(7, a);
+    const int md = S > 1 ? 3 : mode;
+    e.k(pso(3, {TM, TN, NSG, W.bits, md}, [&] {
+      char name[32];
+      if (NSG != 4) snprintf(name, sizeof name, "w4a8_%dx%ds%d_m%d", TM, TN, NSG, md);
+      else snprintf(name, sizeof name, "w%da8_%dx%d_m%d", W.bits, TM, TN, md);
+      return named(name);
+    })).buf(0, a8u).buf(1, W.wq).buf(2, W.s).buf(3, W.b).buf(5, a8x).buf(6, S > 1 ? splitk : C).args(7, a);
     e.groups(S3(tm, tn, S), S3(32 * NSG));
     if (S > 1 && defer) {
       pending = PendingSplit{C, M, W.N, S};
@@ -295,14 +332,17 @@ struct LinearOps : route::RoutePolicy {
       bool sgw = sg_w;
       if (!knob::set(KN::SG_BM)) sg_tile(M, sg_tiles, sgw, bm, bk, bn);
       if (W.ldk && !sgw) sgw = true, bm = bm == 16 ? 16 : 32, bn = 32;  // K-slice views: only the 1x4 copy takes ldw
-      if (sgw)
-        snprintf(name, sizeof name, "mlx_qmm_sgw_b%d_al%s_%dx%d", W.bits, W.N % bn == 0 ? "true" : "false", bm, bn);
-      else if (bm == 32 && bk == 32 && bn == 32)
-        snprintf(name, sizeof name, "mlx_qmm_sg_b%d_al%s", W.bits, W.N % 32 == 0 ? "true" : "false");
-      else
-        snprintf(name, sizeof name, "mlx_qmm_sg_b%d_al%s_%dx%dx%d", W.bits, W.N % bn == 0 ? "true" : "false", bm, bk, bn);
       const BufRef& out = mode == 1 ? tmp : C;
-      e.k(g.pso_fc(name, {{40, W.flipped}})).buf(0, W.wq).buf(1, W.s).buf(2, W.b).buf(3, A).buf(4, out).args(5, W.K).args(6, W.N).args(7, M);
+      e.k(pso(4, {sgw, W.bits, sgw ? W.N % bn == 0 : bm == 32 && bk == 32 && bn == 32 ? W.N % 32 == 0 : W.N % bn == 0, bm, bk, bn,
+                  W.flipped}, [&] {
+        if (sgw)
+          snprintf(name, sizeof name, "mlx_qmm_sgw_b%d_al%s_%dx%d", W.bits, W.N % bn == 0 ? "true" : "false", bm, bn);
+        else if (bm == 32 && bk == 32 && bn == 32)
+          snprintf(name, sizeof name, "mlx_qmm_sg_b%d_al%s", W.bits, W.N % 32 == 0 ? "true" : "false");
+        else
+          snprintf(name, sizeof name, "mlx_qmm_sg_b%d_al%s_%dx%dx%d", W.bits, W.N % bn == 0 ? "true" : "false", bm, bk, bn);
+        return fc(name, {{40, W.flipped}});
+      })).buf(0, W.wq).buf(1, W.s).buf(2, W.b).buf(3, A).buf(4, out).args(5, W.K).args(6, W.N).args(7, M);
       if (sgw) { int ldw = W.ldk ? W.ldk : W.K; e.args(8, ldw); }
       e.groups(S3((W.N + bn - 1) / bn, (M + bm - 1) / bm), S3(128));
       if (mode == 1) {
@@ -312,10 +352,12 @@ struct LinearOps : route::RoutePolicy {
       }
       return;
     }
-    snprintf(name, sizeof name, "mlx_qmm_b%d_bm%d_al%s", W.bits, bm, W.N % 64 == 0 ? "true" : "false");
     const BufRef& out = mode == 1 ? tmp : C;
     int zero = 0;
-    e.k(g.pso_fc(name, {{40, W.flipped}})).buf(0, W.wq).buf(1, W.s).buf(2, W.b).buf(3, A).buf(4, out).args(5, W.K).args(6, W.N).args(7, M);
+    e.k(pso(5, {W.bits, bm, W.N % 64 == 0, W.flipped}, [&] {
+      snprintf(name, sizeof name, "mlx_qmm_b%d_bm%d_al%s", W.bits, bm, W.N % 64 == 0 ? "true" : "false");
+      return fc(name, {{40, W.flipped}});
+    })).buf(0, W.wq).buf(1, W.s).buf(2, W.b).buf(3, A).buf(4, out).args(5, W.K).args(6, W.N).args(7, M);
     e.args(8, zero).args(11, W.ldk);  // patched: activation / weight row lengths (0 = K)
     e.groups(S3((W.N + 63) / 64, (M + bm - 1) / bm), S3(128));
     if (mode == 1) {
@@ -353,8 +395,10 @@ struct LinearOps : route::RoutePolicy {
     char name[48];
     switch (k) {
       case Kern::Gemv16: {
-        snprintf(name, sizeof name, "gemv16_r%d_m%d", M <= 1 ? 1 : 2, mode);
-        e.k(name).buf(0, A).buf(1, W.wq).buf(4, C).args(5, a);
+        e.k(pso(6, {M <= 1 ? 1 : 2, mode}, [&] {
+          snprintf(name, sizeof name, "gemv16_r%d_m%d", M <= 1 ? 1 : 2, mode);
+          return named(name);
+        })).buf(0, A).buf(1, W.wq).buf(4, C).args(5, a);
         e.groups(S3((M + 1) / 2, (W.N + 7) / 8), S3(64));
         return;
       }
@@ -367,8 +411,9 @@ struct LinearOps : route::RoutePolicy {
         int part = (W.K / S + 255) / 256 * 256;
         S = (W.K + part - 1) / part;
         MlxSplitKParams sp{M, W.N, W.K, W.K, W.K, W.N, tiles_n, tiles_m, S, M * W.N, part, 0, part / 256};
-        auto pso = g.pso_fc("mlx_gemm_splitk_bf16_nt_bm64_bn64_bk256", {{200, M % 64 == 0}, {201, W.N % 64 == 0}});
-        e.k(pso).buf(0, A).buf(1, W.wq).buf(2, splitk).args(3, sp);
+        e.k(pso(7, {M % 64 == 0, W.N % 64 == 0}, [&] {
+          return fc("mlx_gemm_splitk_bf16_nt_bm64_bn64_bk256", {{200, M % 64 == 0}, {201, W.N % 64 == 0}});
+        })).buf(0, A).buf(1, W.wq).buf(2, splitk).args(3, sp);
         e.groups(S3(tiles * S, 1, 1), S3(128));
         ReduceArgs ra{M, W.N, S, mode == 1};
         e.k("splitk_reduce").buf(0, splitk).buf(1, C).args(2, ra);
@@ -380,11 +425,11 @@ struct LinearOps : route::RoutePolicy {
         const bool big = M >= 512;
         const int BM = big ? 128 : 64, BN = 128, BK = big ? 512 : 256;
         MlxGemmParams gp{M, W.N, W.K, W.K, W.K, W.N, (W.N + BN - 1) / BN, (M + BM - 1) / BM, 0, 0, 0, 0, W.K / BK, 0};
-        auto pso = g.pso_fc(big ? "mlx_gemm_bf16_nt_bm128_bn128_bk512" : "mlx_gemm_bf16_nt_bm64_bn128_bk256",
-                            {{10, false}, {100, false}, {110, false}, {200, M % BM == 0}, {201, W.N % BN == 0},
-                             {202, W.K % BK == 0}});
         const BufRef& out = mode == 1 ? tmp : C;
-        e.k(pso).buf(0, A).buf(1, W.wq).buf(3, out).args(4, gp);
+        e.k(pso(8, {big, M % BM == 0, W.N % BN == 0, W.K % BK == 0}, [&] {
+          return fc(big ? "mlx_gemm_bf16_nt_bm128_bn128_bk512" : "mlx_gemm_bf16_nt_bm64_bn128_bk256",
+                    {{10, false}, {100, false}, {110, false}, {200, M % BM == 0}, {201, W.N % BN == 0}, {202, W.K % BK == 0}});
+        })).buf(0, A).buf(1, W.wq).buf(3, out).args(4, gp);
         e.groups(S3(gp.tiles_n, gp.tiles_m, 1), S3(big ? 512 : 256));
         if (mode == 1) {
           ActArgs aa{W.N};
@@ -397,8 +442,10 @@ struct LinearOps : route::RoutePolicy {
       // !narrow need): the GEMV gives N / 8 threadgroups, too few to stream the weights at bandwidth; split-K spreads K.
       case Kern::Qmv: {  // any K % 64 (the GEMVs skip a partial tail block)
         int R = M <= 1 ? 1 : qmv_rows;
-        snprintf(name, sizeof name, "qmv%d_r%d_m%d", W.bits, R, mode);
-        e.k(name).buf(0, A).buf(1, W.wq).buf(2, W.s).buf(3, W.b).buf(4, C).args(5, a);
+        e.k(pso(9, {W.bits, R, mode}, [&] {
+          snprintf(name, sizeof name, "qmv%d_r%d_m%d", W.bits, R, mode);
+          return named(name);
+        })).buf(0, A).buf(1, W.wq).buf(2, W.s).buf(3, W.b).buf(4, C).args(5, a);
         e.groups(S3((M + R - 1) / R, (W.N + 7) / 8), S3(64));
         return;
       }
@@ -406,8 +453,10 @@ struct LinearOps : route::RoutePolicy {
         // Narrow output: split K so the GPU has enough threadgroups, then reduce (and add the residual).
         const int bm = M <= 32 ? 32 : 64, S = qmm_split(sh, M);
         SplitArgs sa{M, W.N, W.K, W.K / S};
-        snprintf(name, sizeof name, "qmm_splitk_b%d_bm%d", W.bits, bm);
-        e.k(g.pso_fc(name, {{40, W.flipped}})).buf(0, W.wq).buf(1, W.s).buf(2, W.b).buf(3, A).buf(4, splitk).args(5, sa);
+        e.k(pso(10, {W.bits, bm, W.flipped}, [&] {
+          snprintf(name, sizeof name, "qmm_splitk_b%d_bm%d", W.bits, bm);
+          return fc(name, {{40, W.flipped}});
+        })).buf(0, W.wq).buf(1, W.s).buf(2, W.b).buf(3, A).buf(4, splitk).args(5, sa);
         e.groups(S3((W.N + 63) / 64, (M + bm - 1) / bm, S), S3(128));
         ReduceArgs ra{M, W.N, S, mode == 1};
         e.k("splitk_reduce").buf(0, splitk).buf(1, C).args(2, ra);
@@ -455,12 +504,14 @@ struct LinearOps : route::RoutePolicy {
   }
   void qmv_wide(Enc& e, const BufRef& A, const QLinear& W, const BufRef& C, int M, int mode) {
     const int tiles = (M + wide_nv - 1) / wide_nv, nv = (M + tiles - 1) / tiles;  // fewest tiles, smallest NV
-    char name[48];
     const int kl = wide_kl ? wide_kl : M <= 3 ? 16 : 8;
-    snprintf(name, sizeof name, "mlx_qmv_wide_b%d_nv%d_kl%d", W.bits, nv, kl);
     const BufRef& out = mode == 1 ? tmp : C;
     const int rows_tg = 2 * 32 / kl;
-    e.k(g.pso_fc(name, {{40, W.flipped}})).buf(0, W.wq).buf(1, W.s).buf(2, W.b).buf(3, A).buf(4, out).args(5, W.K).args(6, W.N).args(7, M);
+    e.k(pso(11, {W.bits, nv, kl, W.flipped}, [&] {
+      char name[48];
+      snprintf(name, sizeof name, "mlx_qmv_wide_b%d_nv%d_kl%d", W.bits, nv, kl);
+      return fc(name, {{40, W.flipped}});
+    })).buf(0, W.wq).buf(1, W.s).buf(2, W.b).buf(3, A).buf(4, out).args(5, W.K).args(6, W.N).args(7, M);
     e.groups(S3(tiles, (W.N + rows_tg - 1) / rows_tg), S3(32, 2));
     if (mode == 1) {
       ActArgs aa{W.N};

@@ -18,9 +18,11 @@ inline MoeW Qwen35::load_router16(const Checkpoint& ck, const std::string& p) {
 
 inline void Qwen35::moe_mv(Enc& e, const BufRef& in, const MoeW& W, const BufRef& out, int R, int div, bool use_idx, bool outf) {
   struct { int N, K, div, use_idx; } a{W.N, W.K, div, use_idx};
-  char nm[16];
-  snprintf(nm, sizeof nm, "moe_qmv%d%s", W.bits, outf ? "f" : "");
-  e.k(nm).buf(0, in).buf(1, W.wq).buf(2, W.s).buf(3, W.b).buf(4, ridx).buf(5, out).args(6, a);
+  e.k(lin.pso(20, {W.bits, outf}, [&] {
+    char nm[16];
+    snprintf(nm, sizeof nm, "moe_qmv%d%s", W.bits, outf ? "f" : "");
+    return lin.named(nm);
+  })).buf(0, in).buf(1, W.wq).buf(2, W.s).buf(3, W.b).buf(4, ridx).buf(5, out).args(6, a);
   e.groups(S3((W.N + 7) / 8, R), S3(256));
 }
 
@@ -35,9 +37,12 @@ inline bool Qwen35::moe2(const Layer& ly, int T) const {
 inline void Qwen35::gqmm(Enc& e, const BufRef& A, const MoeW& W, const BufRef& C, int R) {
   int bm = R / cfg.experts >= 16 ? 64 : 16;  // rows per expert on average
   if (cfg.qwen4 && fn_gqmm_bm) bm = fn_gqmm_bm;  // FN_GQMM_BM (16 / 64): Flash-Next prefill experiments
-  char nm[40];
-  snprintf(nm, sizeof nm, "mlx_gqmm_b%d_bm%d%s", W.bits, bm, cfg.qwen4 && fn_gqmm_sfx ? fn_gqmm_sfx : "");
-  e.k(g.pso_fc(nm, {{40, false}, {200, false}, {201, W.N % 64 == 0}, {202, W.K % 64 == 0}}))
+  // FN_GQMM_SFX is fixed for the process, so (bits, bm, alignment) is the whole key.
+  e.k(lin.pso(21, {W.bits, bm, W.N % 64 == 0, W.K % 64 == 0}, [&] {
+        char nm[40];
+        snprintf(nm, sizeof nm, "mlx_gqmm_b%d_bm%d%s", W.bits, bm, cfg.qwen4 && fn_gqmm_sfx ? fn_gqmm_sfx : "");
+        return lin.fc(nm, {{40, false}, {200, false}, {201, W.N % 64 == 0}, {202, W.K % 64 == 0}});
+      }))
       .buf(0, A).buf(1, W.wq).buf(2, W.s).buf(3, W.b).buf(4, moffs).buf(5, C).args(6, R).args(7, W.N).args(8, W.K)
       .args(9, W.E);
   const int tiles = (R + bm - 1) / bm + std::min(W.E, R);
@@ -61,9 +66,11 @@ inline void Qwen35::qa8g(Enc& e, const BufRef& A, int rows, const MoeW& W, const
   e.threads(S3(W.K / 64 * 32, rows), S3(256));
   const int WM = moe_qa8_wm, WN = moe_qa8_wn, BM = 32 * WM, BN = 32 * WN;
   struct { int M, N, K; uint32_t xr; int E, div, MQ; } a{R, W.N, W.K, 0u, W.E, cfg.topk, rows};
-  char nm[32];
-  snprintf(nm, sizeof nm, "qa8g_%dx%d_ga%d", WM, WN, ga ? 1 : 0);
-  e.k(nm).buf(0, qa).buf(1, W.wq).buf(2, W.s).buf(3, W.b).buf(4, qx).buf(5, C).args(6, a).buf(7, moffs).buf(8, mperm);
+  e.k(lin.pso(25, {WM, WN, ga}, [&] {
+    char nm[32];
+    snprintf(nm, sizeof nm, "qa8g_%dx%d_ga%d", WM, WN, ga ? 1 : 0);
+    return lin.named(nm);
+  })).buf(0, qa).buf(1, W.wq).buf(2, W.s).buf(3, W.b).buf(4, qx).buf(5, C).args(6, a).buf(7, moffs).buf(8, mperm);
   e.groups(S3((W.N + BN - 1) / BN, (R + BM - 1) / BM + std::min(W.E, R)), S3(32 * WM * WN));
 }
 
@@ -77,9 +84,12 @@ inline void Qwen35::encode_moe(Enc& e, const Layer& ly, int T) {
   if (moe2(ly, T)) {  // four launches: router GEMV; routing plan; gate/up SwiGLU (routed and shared); down + combine
     struct { int N, K, T; } r1{ly.router.N, H, T};
     if (on("mrouter") && ly.router.bits == 8) {
-      char rn[24];
-      snprintf(rn, sizeof rn, "moe_router8_t%d", T <= 1 ? 1 : T <= 2 ? 2 : T <= 4 ? 4 : 8);
-      e.k(rn).buf(0, xn).buf(1, ly.router.wq).buf(2, ly.router.s).buf(3, ly.router.b).buf(4, rlog).args(5, r1);
+      const int rt = T <= 1 ? 1 : T <= 2 ? 2 : T <= 4 ? 4 : 8;
+      e.k(lin.pso(22, {rt}, [&] {
+        char rn[24];
+        snprintf(rn, sizeof rn, "moe_router8_t%d", rt);
+        return lin.named(rn);
+      })).buf(0, xn).buf(1, ly.router.wq).buf(2, ly.router.s).buf(3, ly.router.b).buf(4, rlog).args(5, r1);
       e.groups(S3((ly.router.N + 7) / 8), S3(256));
     } else if (on("mrouter")) {
       e.k("moe_router16").buf(0, xn).buf(1, ly.router.wq).buf(2, rlog).args(3, r1);
@@ -100,15 +110,20 @@ inline void Qwen35::encode_moe(Enc& e, const Layer& ly, int T) {
     }
     e.groups(S3(1), S3(256));
     struct { int k, I, K, xr, T; } ga{k, cfg.moe_inter, H, xg, T};
-    char nm[32];
-    snprintf(nm, sizeof nm, "moe_gu2_%d_%d_t%d", ly.egu.bits, ly.gate_up.bits,
-             T <= 1 ? 1 : T <= 2 ? 2 : T <= 4 ? 4 : 8);
-    e.k(nm).buf(0, xn).buf(1, plan).buf(2, ly.egu.wq).buf(3, ly.egu.s).buf(4, ly.egu.b).buf(5, ly.gate_up.wq)
+    const int gt = T <= 1 ? 1 : T <= 2 ? 2 : T <= 4 ? 4 : 8;
+    e.k(lin.pso(23, {ly.egu.bits, ly.gate_up.bits, gt}, [&] {
+      char nm[32];
+      snprintf(nm, sizeof nm, "moe_gu2_%d_%d_t%d", ly.egu.bits, ly.gate_up.bits, gt);
+      return lin.named(nm);
+    })).buf(0, xn).buf(1, plan).buf(2, ly.egu.wq).buf(3, ly.egu.s).buf(4, ly.egu.b).buf(5, ly.gate_up.wq)
         .buf(6, ly.gate_up.s).buf(7, ly.gate_up.b).buf(8, moe_act2).args(9, ga);
     if (on("mgu")) e.groups(S3(cfg.moe_inter / 8, T * k + T), S3(256));
     struct { int k, I, H, xr, assign; } da{k, cfg.moe_inter, H, xd, cfg.qwen4};
-    snprintf(nm, sizeof nm, "moe_dn2_%d_%d", ly.edown.bits, ly.down.bits);
-    e.k(nm).buf(0, moe_act2).buf(1, ridx).buf(2, rw).buf(3, rsg).buf(4, ly.edown.wq).buf(5, ly.edown.s)
+    e.k(lin.pso(24, {ly.edown.bits, ly.down.bits}, [&] {
+      char nm[32];
+      snprintf(nm, sizeof nm, "moe_dn2_%d_%d", ly.edown.bits, ly.down.bits);
+      return lin.named(nm);
+    })).buf(0, moe_act2).buf(1, ridx).buf(2, rw).buf(3, rsg).buf(4, ly.edown.wq).buf(5, ly.edown.s)
         .buf(6, ly.edown.b).buf(7, ly.down.wq).buf(8, ly.down.s).buf(9, ly.down.b).buf(10, dst).args(11, da);
     if (on("mdn")) e.groups(S3((H + 7) / 8, T), S3(256));
     if (cfg.qwen4) hyper_inject(e, blk_out, T, moe_next);

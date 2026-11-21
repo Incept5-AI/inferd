@@ -179,13 +179,16 @@ inline void Qwen35::encode_attn(Enc& e, Layer& ly, int T, int S, AttnArgs& aa) {
       if (cfg.qwen4 || (r == 48 ? !any_mpp : !any_mpp32)) continue;
       const bool iq = kv8 && attn_iq;
       // KV4: row-major query packs (_rm), Q is the left operand of S = Q K^T there
-      e.k((std::string(iq ? (r == 48 ? "q_pack_i8_48" : "q_pack_i8_32") : (r == 48 ? "q_pack48" : "q_pack32")) +
-           (kv4 ? "_rm" : "")).c_str()).buf(0, qbuf)
+      // Names from fixed tables (refactor P16: no string built per call; the same names as before).
+      static const char* const kPack[2][2][2] = {{{"q_pack32", "q_pack32_rm"}, {"q_pack48", "q_pack48_rm"}},
+                                                 {{"q_pack_i8_32", "q_pack_i8_32_rm"}, {"q_pack_i8_48", "q_pack_i8_48_rm"}}};
+      static const char* const kMpp[2][3][2] = {
+          {{"attn_mpp8_r32", "attn_mpp8_r32_iq"}, {"attn_mpp8_kv8_r32", "attn_mpp8_kv8_r32_iq"}, {"attn_mpp8_kv4_r32", "attn_mpp8_kv4_r32_iq"}},
+          {{"attn_mpp8", "attn_mpp8_iq"}, {"attn_mpp8_kv8", "attn_mpp8_kv8_iq"}, {"attn_mpp8_kv4", "attn_mpp8_kv4_iq"}}};
+      e.k(kPack[iq][r == 48][kv4]).buf(0, qbuf)
           .buf(1, qpack).buf(2, io.seq_start).buf(3, io.seq_len).args(4, qa).buf(5, qscale);
       e.groups(S3(ly.hkv * r, S), S3(256));
-      const char* kvn = kv4 ? "_kv4" : kv8 ? "_kv8" : "";
-      std::string nm = std::string("attn_mpp8") + kvn + (r == 48 ? "" : "_r32");
-      e.k((iq ? nm + "_iq" : nm).c_str()).buf(0, qpack).buf(1, kc[ly.idx]).buf(2, vc[ly.idx])
+      e.k(kMpp[r == 48][kv4 ? 2 : kv8 ? 1 : 0][iq]).buf(0, qpack).buf(1, kc[ly.idx]).buf(2, vc[ly.idx])
           .buf(3, io.block_table).buf(4, pos).buf(5, io.seq_start).buf(6, attn_part).args(7, qa).buf(8, rflag)
           .buf(9, io.seq_len).buf(10, ks[ly.idx]).buf(11, vs[ly.idx]).buf(12, kbeg).buf(13, qscale);
       e.groups(S3(ly.hkv, S, splits), S3(256));

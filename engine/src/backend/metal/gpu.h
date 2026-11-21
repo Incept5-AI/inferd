@@ -4,6 +4,7 @@
 #import <Metal/Metal.h>
 #import <IOKit/IOKitLib.h>
 #include <cstdio>
+#include <cstring>
 #include <map>
 #include <unordered_map>
 #include <string>
@@ -105,6 +106,23 @@ struct Gpu {
     return p;
   }
   std::unordered_map<void*, std::string> pso_names;
+  // Pipelines by the address of the kernel-name string (refactor P16): Enc::k(name) hashes a pointer and compares the
+  // name with the one cached there (strcmp, no allocation) instead of building a std::string and walking the by-name
+  // map. A name built in a reused buffer (snprintf on the stack) fails the compare and falls back to pso(name), which
+  // then replaces the entry; string literals always hit.
+  struct LitEntry { const char* name; id<MTLComputePipelineState> p; char text[64]; };
+  std::unordered_map<const void*, LitEntry> lit_psos;
+  id<MTLComputePipelineState> pso_ptr(const char* name) {
+    auto it = lit_psos.find(name);
+    if (it != lit_psos.end() && strcmp(it->second.text, name) == 0) return it->second.p;
+    id<MTLComputePipelineState> p = pso(name);
+    if (strlen(name) < sizeof(LitEntry::text)) {
+      LitEntry& en = lit_psos[name];
+      en.name = name, en.p = p;
+      strcpy(en.text, name);
+    }
+    return p;
+  }
 
   id<MTLBuffer> alloc(size_t bytes) {
     id<MTLBuffer> b = [dev newBufferWithLength:std::max<size_t>(bytes, 16) options:MTLResourceStorageModeShared];
@@ -167,8 +185,17 @@ struct Enc {
   Enc& k(const char* name) {
     if (hist) (*hist)[name]++;
     if (prof) pname = name;
-    [e setComputePipelineState:g.pso(name)];
+    [e setComputePipelineState:g.pso_ptr(name)];
     return *this;
+  }
+  // A pipeline an op cached at its first use (refactor P16: per (op, shape bucket), no name built per call). `hist` is
+  // the kernel name the dispatch histogram counts (the name the call site used to pass to k(name)); null for pipelines
+  // with function constants, which k(pso) never counted.
+  struct Pso { id<MTLComputePipelineState> p = nil; std::string hist; };
+  Enc& k(const Pso& c) {
+    if (hist && !c.hist.empty()) (*hist)[c.hist]++;
+    if (prof && !c.hist.empty()) { pname = c.hist; [e setComputePipelineState:c.p]; return *this; }
+    return k(c.p);
   }
   Enc& k(id<MTLComputePipelineState> p) {
     if (prof) { auto it = g.pso_names.find((__bridge void*)p); pname = it != g.pso_names.end() ? it->second : "(pipeline)"; }
