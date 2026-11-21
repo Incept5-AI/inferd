@@ -12,6 +12,7 @@
 static double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
 int main(int argc, char** argv) {
+  knob::init(argc, argv, "qsa_stats");  // the preset layer (exact by default; --preset fast | legacy), like decode_test
   setvbuf(stdout, nullptr, _IONBF, 0);
   if (argc < 4) { fprintf(stderr, "usage: see header\n"); return 1; }
   const int L = atoi(argv[3]), chunk = argc > 4 ? atoi(argv[4]) : 2048;

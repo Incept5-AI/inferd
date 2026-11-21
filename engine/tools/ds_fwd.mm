@@ -69,6 +69,7 @@ static std::vector<float> rope_freqs(const Dsv41Config& c, bool yarn) {
 }
 
 int main(int argc, char** argv) {
+  knob::init(argc, argv, "ds_fwd");  // the preset layer (exact by default; --preset fast | legacy), like decode_test
   if (argc < 4) { fprintf(stderr, "usage: ds_fwd MODEL_DIR TOKENS OUT_PREFIX [--layers N] [--engram A,B --tables J] [--dump]\n"); return 1; }
   @autoreleasepool {
     Gpu g("build/core.metallib");

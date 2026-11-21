@@ -35,6 +35,7 @@ static void run(Gpu& g, Qwen35& m, int T, int S) {
 }
 
 int main(int argc, char** argv) {
+  knob::init(argc, argv, "qdump");  // the preset layer (exact by default; --preset fast | legacy), like decode_test
   setvbuf(stdout, nullptr, _IONBF, 0);
   if (argc < 6) { fprintf(stderr, "usage: qdump <model> <tokens.txt> <out_dir> <H> <R> [G] [P]\n"); return 1; }
   @autoreleasepool {

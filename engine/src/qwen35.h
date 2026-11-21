@@ -74,7 +74,10 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     fn_qsa_splits = knob::i(KN::FN_QSA_SPLITS);
     fn_inj_norm = knob::i(KN::FN_INJ_NORM);  // 4 measured no faster (16k prefill) once batches hold 128 tiles
     moe_router_gemm = knob::i(KN::MOE_ROUTER_GEMM);  // the 35B's router as a GEMM from this many rows (0 off)
-    moe_qa8 = knob::i(KN::MOE_QA8, cfg.glm && !glm_a8 ? 0 : 1), moe_qa8_min = knob::i(KN::MOE_QA8_MIN);
+    // MOE_QA8: an opt-in (21 Nov). GLM-5.3 takes it from GLM_A8 unless the user sets it (a preset's 0 does not count).
+    if (cfg.glm && !knob::user_set(KN::MOE_QA8)) { moe_qa8 = glm_a8; knob::note(KN::MOE_QA8, moe_qa8, !knob::set(KN::MOE_QA8)); }
+    else moe_qa8 = knob::i(KN::MOE_QA8);
+    moe_qa8_min = knob::i(KN::MOE_QA8_MIN);
     moe_qa8_wm = knob::i(KN::MOE_QA8_WM), moe_qa8_wn = knob::i(KN::MOE_QA8_WN);
   }
   int moe_router_gemm = 64;
@@ -174,11 +177,13 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     // GEMM paths (W4A8 3..255 rows, QA8 dense >= 256 rows, QA8G routed experts, PF8) are off unless asked for, by
     // GLM_A8=1 (all of them, the earlier default) or each knob explicitly. Measured cost on 4k/16k prefill: none on the
     // logit gates; speed: 16k prefill 1,039 tok/s with int8 vs 727 without (results/glm53-prefill-2026-11-20).
+    // Since 21 Nov every preset sets these knobs (to 0, or legacy's old values), so only a user's own setting
+    // overrides GLM_A8 (knob::user_set); QA8 under GLM_A8 is "where it applies" (-1).
     if (cfg.glm) {
       const bool a8 = knob::i(KN::GLM_A8) != 0;
-      if (!knob::set(KN::W4A8)) lin.use_w4a8 = a8;
-      if (!knob::set(KN::QA8) && !a8) lin.qa8_on = 0;
-      if (!knob::set(KN::PF8)) lin.pf8_on = 0;
+      if (!knob::user_set(KN::W4A8)) lin.use_w4a8 = a8;
+      if (!knob::user_set(KN::QA8)) lin.qa8_on = a8 ? -1 : 0;
+      if (!knob::user_set(KN::PF8)) lin.pf8_on = 0;
       knob::note(KN::W4A8, lin.use_w4a8, !knob::set(KN::W4A8));
       if (lin.qa8_on >= 0) knob::note(KN::QA8, lin.qa8_on, !knob::set(KN::QA8));
       knob::note(KN::PF8, lin.pf8_on, !knob::set(KN::PF8));

@@ -47,6 +47,7 @@ static void copy_block(Gpu& g, Qwen35& m, int src, int dst) {
 }
 
 int main(int argc, char** argv) {
+  knob::init(argc, argv, "qsa_bench");  // the preset layer (exact by default; --preset fast | legacy), like decode_test
   setvbuf(stdout, nullptr, _IONBF, 0);
   if (argc < 5) { fprintf(stderr, "usage: see header\n"); return 1; }
   const int L = atoi(argv[3]), R = argc > 5 ? atoi(argv[5]) : 1;

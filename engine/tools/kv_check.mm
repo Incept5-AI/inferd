@@ -18,6 +18,7 @@ static void run(Gpu& g, Qwen35& m, int T, int S) {
 }
 
 int main(int argc, char** argv) {
+  knob::init(argc, argv, "kv_check");  // the preset layer (exact by default; --preset fast | legacy), like decode_test
   setvbuf(stdout, nullptr, _IONBF, 0);
   if (argc < 5) { fprintf(stderr, "usage: see header\n"); return 1; }
   const int N = atoi(argv[4]), R = argc > 5 ? atoi(argv[5]) : 1, chunk = argc > 6 ? atoi(argv[6]) : 2048;

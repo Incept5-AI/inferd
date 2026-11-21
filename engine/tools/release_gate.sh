@@ -13,7 +13,7 @@
 #      Each chunk runs twice: with one command buffer per step (CB_SPLIT=0, the tools' default) and with the server's
 #      encoding (CB_SPLIT=16: a buffer committed every 16 layers), which the gate never ran before 2026-11-20 (P3); the
 #      log notes whether the two gave the same bytes. "Chunk 1" advances the 4 sequences together, so its steps are
-#      M = 4 rows (W4A8 under the default preset), not single-row decode: gate/gate.py quality's c1 path (2 sequences
+#      M = 4 rows (W4A8 under the old defaults, `--preset legacy`; bf16 under the default `exact`), not single-row decode: gate/gate.py quality's c1 path (2 sequences
 #      per step, qmv4) is the decode path. The mlx_lm reference is computed once (gate/refs/lastref.py, the same
 #      computation `ref_logits.py compare` runs inline) and every chunk is compared with `compare-bin`.
 #   3. decode_test bench 1,16,64 at 2048 (recorded; compare with the previous release by hand). Skipped, with a note,

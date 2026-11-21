@@ -138,7 +138,7 @@ What each machine taught us:
 | Split-K for narrow GEMM outputs | follows the GPU core count (below 480 tiles on ≥ 60 cores, else 3 × cores) | same rule | M6: no split (162 → 138.5 ms for 5-row GEMMs); M5 Pro 71.6 → 66.4 ms | automatic |
 | `lane4` (TensorFold-style repacked GEMM for 3–16 rows) | slower: W4A8 already runs those rows at ~815 GB/s (M=5 19.6 vs 20.9 ms); end to end 16k × 1 147 → 125 tok/s | 12–15% faster per step (8 rows 35.9 → 31.5 ms) | not tried (it needs a weight copy, which the minis cannot afford) | off (`LANE=0`) |
 | Verify attention on whole-tile matmuls (`attn_mpp`) | on; needs bf16 KV at first, 8-bit KV variant since 31 Oct | on | the minis' early 8-bit KV runs used the older kernel | on |
-| 8-bit KV | default (halves KV memory; 10–12% faster verify steps at 64k–128k) | default | default (memory) | on; bf16 for Gemma-4 |
+| 8-bit KV | halves KV memory; 10–12% faster verify steps at 64k–128k | same | needed for memory | `--preset fast` (since 21 Nov 2026; `exact`, the default, is bf16); bf16 for Gemma-4 |
 | Residency set over every buffer | no measured gain (`RESIDENCY=1` opt-in) | – | required with the Neural Engine split | on only with `ANE_UNITS` |
 | Neural Engine FFN split | not used | no gain | M6: on (24 units); M5 Pro: off | 20 units on a 96 GB 30-core M3 Max since 15 Nov; 26 units on M4 / M4 Pro (on in 0.4.0–0.4.1 and since 0.4.4); off elsewhere (`ANE_UNITS` opt-in) |
 | Drafter linears | 4-bit (`DRAFT_BITS=4`) | 4-bit | 4-bit (the fleet scripts once pinned 8-bit; 4-bit gives 0.8 GiB back for KV) | 4-bit |

@@ -161,7 +161,10 @@ decodes (when a step ends on a block boundary, at most every 64 tokens, and at i
 agent's next turn resumes near the end of its previous answer; snapshots made redundant by a newer one on the same
 chain are evicted first. Pure-attention models (Muse Glimmer, Gemma-4) need no snapshots for their cached prefixes.
 
-KV is 8-bit by default (`KV8=0` for bf16, which halves the pool). `KV4=1` stores it in 4 bits (Qwen3.5-family models
+**KV is bf16 by default** (the `exact` preset, since 21 November 2026), which holds roughly half the tokens of 8-bit KV
+in the same memory. For agent capacity run `--preset fast` (or `KV8=1`): 8-bit KV with no detectable cost on the 27B,
+9B and 4B (it stays off for Gemma-4, where it has one); the server's KV-room messages say so when the preset chose bf16.
+`KV4=1` stores it in 4 bits (Qwen3.5-family models
 with 256-dim heads: the 27B, 9B, 35B-A3B), twice the tokens again: K and V are Hadamard-rotated per head before
 quantizing (the queries rotate alike; the output is rotated back), one scale per token and head. It is not lossless:
 on the 27B at 8k-32k it adds ~0.006 nats of KL against mlx_lm (8-bit KV: ~0.0014) and moves top-1 agreement from
@@ -179,7 +182,8 @@ the pool runs dry mid-turn the newest sequence is preempted and resumes from its
   written to the SSD tier content-addressed and restored at ~2 GB/s on a later match.
 - **Self-tuning speculation.** The draft block (4, 5 or 8) is chosen per load regime from measured step times and
   acceptance, so 1 agent and 32 agents each get the block that maximises their throughput.
-- **Integer verify path.** W4A8 linears and int8 query × int8 KV attention on the tensor units, head-plane KV pages.
+- **Integer verify path (opt-in).** W4A8 linears (`W4A8=1`) and int8 query × int8 KV attention (`--preset fast`) on
+  the tensor units, head-plane KV pages.
 
 ## Numbers (31 October 2026, M5 Ultra, Qwen3.8-27B 4-bit, agents with 512-token turns)
 
@@ -213,17 +217,38 @@ kind when it changes outputs (exact, approx, drafter-only, model-defined), its d
 one-line doc. `inferd ... --print-config` (also `decode_test`, `spec_test`, `ds_server`, `glm5f_server`) prints every
 knob as that run resolved it, with a correctness hash, then exits; inferd prints after its warm-up, the test tools after
 their run. An unknown knob-like name in the environment (`DRAFT_BLOK=8`) and a value that does not parse cleanly
-(`W4A8_MAX=64k`, read as 64 as before) get a start-up warning. `--preset exact` (or `INFERD_PRESET=exact`) turns every
-approximation off (`KV8`, `W4A8`, `QA8`, `PF8`, `MOE_QA8`, `ATTN_IQ`, `ANE_UNITS`, ...; the environment still wins);
-`fast`, the default, is today's settings.
+(`W4A8_MAX=64k`, read as 64 as before) get a start-up warning.
 
-`KV8` (default 1), `KV4` (4-bit KV, opt-in, 0: twice the tokens of 8-bit KV at a measured accuracy cost, see above),
+**Presets** (`--preset NAME` or `INFERD_PRESET`; an explicit knob in the environment always wins; the server's first
+log line names the preset):
+
+| preset | what it turns on | cost | gain |
+|---|---|---|---|
+| `exact` (**the default** since 21 Nov 2026) | nothing: bf16 KV, bf16 activations, every approximation off | inside mlx_lm's band on every measured model | — |
+| `fast` | `KV8` + `ATTN_IQ` (the same on every Mac class) | no detectable cost on the 27B, 9B, 4B (KV8 stays off for Gemma-4) | ~2× the KV tokens; 8-stream decode −5 to −26% step time |
+| `legacy` | the defaults before 21 Nov (KV8, ATTN_IQ, W4A8, QA8 / PF8 auto rules, MOE_QA8, the ANE machine rule) | see the opt-ins below | for comparing with older numbers only |
+
+**Opt-ins with a measured cost** (in no preset; never switched on automatically; costs from
+results/p0-2026-11-20 and results/p0-minis-2026-11-21, "D10" = the exact-pass rule):
+
+| knob | what | cost | gain |
+|---|---|---|---|
+| `W4A8=1` | int8 activations for 3..`W4A8_MAX` rows (QA8, MOE_QA8, PF8 need it) | 27B dKL +0.011; 4B/9B 4-bit fail D10 (median ×2.1–2.7) | 8-stream decode / verify −21 to −28% step time (27B) |
+| `QA8=1` (`-1`: where it applies) | int8-activation prefill GEMM, ≥ `QA8_MIN` rows | 27B dKL +0.013–0.016; 4B/9B 4-bit fail D10; Gemma ×1.73 | prefill +34–53% (27B Studio), +41–63% (minis) |
+| `MOE_QA8=1` | int8 activations for routed experts (needs QA8 on) | 35B dKL +0.0004–0.0019, not significant | part of the 35B's +28–37% prefill |
+| `PF8=1` (`-1`: the old room rule) | rotated int8 prefill GEMM with int8 weight copies | 9B 8-bit fails D10 (×3.3) | 9B 8-bit prefill +53–65% (M5 Pro) |
+| `ANE_UNITS=N` (`-1`: the old machine rule) | FFN units on the Neural Engine during prefill (fp16, rotated W8A8) | 27B on M4 Pro: none detectable vs mlx_lm | 27B prefill +65–71% (M4 Pro) |
+| `GLM_A8=1` | GLM-5.3: W4A8, QA8, QA8G | significant at v8 / c256 (inside the band) | B=16 decode +15% |
+| `G5_QA8=1` | GLM-5.3-Flash int8-activation GEMMs | not separable from run-to-run noise before 21 Nov | prefill +19–25% (with its default attention) |
+| `DS_A8=256 DS_A8D=256` | DeepSeek V4.1 int8 experts / down projections | level with exact on 7 positions (one prompt) | served prefill +11–13% |
+
+`KV8` (1 in `fast`, 0 in `exact`), `KV4` (4-bit KV, opt-in, 0: twice the tokens of 8-bit KV at a measured accuracy cost, see above),
 `STATE_BF16` (0.4.2, opt-in, 0: the Gated DeltaNet state stored in bf16, arithmetic still fp32; half the state memory and
 traffic, +3-7% total tok/s at 8-16 agents on the M5 Pro, M6 and Studio, and the M6's slowest 16k first token at 16
 agents 55 s → 6 s; KL vs mlx_lm +0.0001-0.0003),
-`RING8` (8-bit drafter context rings: drafts only, the output stays exact; 1, 0 = bf16), `ATTN_IQ` (int8 queries, 1; 0 under `KV4`), `SPEC_AUTO` (self-tuning block, 1), `DRAFT_BLOCK` (widest block, 16; the drafter's trained block is 8),
+`RING8` (8-bit drafter context rings: drafts only, the output stays exact; 1, 0 = bf16), `ATTN_IQ` (int8 queries, 1 in `fast`, 0 in `exact` and under `KV4`), `SPEC_AUTO` (self-tuning block, 1), `DRAFT_BLOCK` (widest block, 16; the drafter's trained block is 8),
 `SPEC_BLOCKS` (fixed block by load, e.g. `8:4,16:3`), `ADMIT_RESERVE` (generated tokens budgeted per admitted turn,
-512), `SPILL_DIR`/`SPILL_GIB`, `W4A8` (1), `INFERD_DEBUG` (per-step logs and the tuner table), `SPILL_DEBUG`,
+512), `SPILL_DIR`/`SPILL_GIB`, `W4A8` (opt-in, above), `INFERD_DEBUG` (per-step logs and the tuner table), `SPILL_DEBUG`,
 `SPEC_ROWS` (verify rows to size the drafter and GDN tapes for; default from the block policy, 0 = the old
 max_running x 16 sizing), `SNAP_GEN` (decode snapshot interval, 128; 0 off; taken only for requests the front end marks, see `INFERD_GEN_SNAP`), `SNAP_GEN_FORCE` (N > 0: with N or more decoders, shorten blocks to land
 every `SNAP_GEN`; 0, default: cost 4-6%), `SNAP_REDUNDANT` (evict snapshots superseded on their chain first, 1), `PREFIX_ANY` (pure-attention models resume at any cached block without a snapshot slot, 1),
@@ -235,9 +260,9 @@ tuner 2/3/4/5/8, 8-node trees), `SPEC_FILL` (the spare rows of a step's last GEM
 up to this many a sequence; 8 with `SG_TILES`, 0 with neural accelerators until measured there; +8-15% at 3, 5 and 7
 streams on the M3 Max), `SPEC_FILL_PRIO` (best acceptance first, 1).
 `QA8` (int8-activation prefill GEMMs on the checkpoint's packed 4-bit weights, no copy; adapted from oMLX's
-`oq_a8_nax`, see NOTICE; -1 auto = on with neural accelerators except Flash-Next, and an auto `PF8` then stays off;
-0/1 force), `QA8_MIN` (rows, 256), `QA8_TILE` (tile index; default 2 = 128x64 on 30+ GPU cores, 1 = 64x64 below), `QA8_RF` (grid order, 0 = column tiles fastest).
-`MOE_QA8` (Qwen3.6-35B-A3B: routed experts on int8 activations in prefill and verify steps of 16+ rows, 1),
+`oq_a8_nax`, see NOTICE; an opt-in, 0 by default: 1 force, -1 = where it applies (neural accelerators, not Flash-Next;
+an auto `PF8=-1` then stays off)), `QA8_MIN` (rows, 256), `QA8_TILE` (tile index; default 2 = 128x64 on 30+ GPU cores, 1 = 64x64 below), `QA8_RF` (grid order, 0 = column tiles fastest).
+`MOE_QA8` (Qwen3.6-35B-A3B: routed experts on int8 activations in prefill and verify steps of 16+ rows; opt-in, 0),
 `MOE_ROUTER_GEMM` (rows from which the 35B's router is a GEMM, 64; 0 off), `DRAFT_ATTN_MMA` (drafter attention on
 simdgroup matrices for blocks of up to 8 rows, 1).
 `WARMUP` (inferd runs two throwaway requests before it listens, so the first real request does not pay for the

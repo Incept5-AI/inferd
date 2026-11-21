@@ -171,6 +171,7 @@ static int inventory(const Checkpoint& ck) {
 }
 
 int main(int argc, char** argv) {
+  knob::init(argc, argv, "hy4_test");  // the preset layer (exact by default; --preset fast | legacy), like decode_test
   if (argc < 3) { fprintf(stderr, "usage: hy4_test mult|inv|logits|engram MODEL ...\n"); return 1; }
   const std::string cmd = argv[1];
   Checkpoint ck(argv[2]);

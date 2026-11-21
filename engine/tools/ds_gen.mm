@@ -9,6 +9,7 @@
 #include "../src/dsv41_model.h"
 
 int main(int argc, char** argv) {
+  knob::init(argc, argv, "ds_gen");  // the preset layer (exact by default; --preset fast | legacy), like decode_test
   if (argc < 5) { fprintf(stderr, "usage: ds_gen MODEL TOKENS TABLES OUT [--chunk C] [--gen N] [--pair] [--T n]\n"); return 1; }
   setenv("RESIDENCY", "1", 0);  // 279 GiB of weights: without a residency set every command buffer re-wires its layer
   @autoreleasepool {

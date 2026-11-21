@@ -13,7 +13,8 @@ gate/
   gate.py          CLI: freeze, check --bytes, logits, refs, tokens, quality, invariance, notice
   criteria.py      per-position metrics, band, tau, block bootstrap, top-K coarse KL, the exact-pass rule
   refcache.py      reference cache: <checkpoint id>/<tokens sha>/<kind>/ with meta.json
-  presets.py       engine environments (exact, fast, one option at a time) until P2's --preset
+  presets.py       engine environments (exact, fast = --preset fast, legacy = the pre-21-Nov defaults, one option at a time);
+                   pre-21-Nov baselines' preset-less `fast` runs are checked under INFERD_PRESET=legacy
   refs/            reference adapters, moved in unchanged (shims stay at tools/):
                    ref_logits.py, tie_check.py, glm_ref.py, glm_ref_stream.py, dsv41_ref.py (+README),
                    ref_glm5f.py, ref_hy4.py, ref_dump.py (per-position R0/R1), make_tokens.py, fetch_texts.sh,
@@ -120,7 +121,7 @@ gate.py quality reproduce-qb --qb results/quality-baseline-2026-11-20
 **What qdump does.**
 - It writes the logits of every tail position.
 - In the `c1` path, two sequences advance per step (M = 2, qmv4), so `c1` is real decode. The release gate's
-  "chunk 1" is M = 4, which is W4A8 under `fast`.
+  "chunk 1" is M = 4, which was W4A8 under the old defaults (`legacy`).
 
 **Outputs.** `summary-<path>.md` holds the 20 Nov table, then the P4 verdict section. `quality.json` holds every
 statistic.

@@ -9,6 +9,7 @@
 static double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
 int main(int argc, char** argv) {
+  knob::init(argc, argv, "glm5f_test");  // the preset layer (exact by default; --preset fast | legacy), like decode_test
   // check: the streaming whole-prompt forward (layer-major). step: the resident stepping engine (src/glm5f_eng.h),
   // every sequence prefilled together in ragged chunks of [chunk] rows each (default 256), caches in slots.
   // decode: stepping engine, prefill every sequence (one chunk of T rows each), then argv[5] greedy decode steps

@@ -39,6 +39,7 @@ static void wait_step(Qwen35& m, id<MTLCommandBuffer> cb) {
 }
 
 int main(int argc, char** argv) {
+  knob::init(argc, argv, "inv_dump");  // the preset layer (exact by default; --preset fast | legacy), like decode_test
   setvbuf(stdout, nullptr, _IONBF, 0);
   if (argc < 8) { fprintf(stderr, "usage: inv_dump <model> <tokens.txt> <out_dir> <seq> <P> <H> <R> [N]\n"); return 1; }
   @autoreleasepool {

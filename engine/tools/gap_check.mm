@@ -11,6 +11,7 @@
 #include "../src/qwen35.h"
 
 int main(int argc, char** argv) {
+  knob::init(argc, argv, "gap_check");  // the preset layer (exact by default; --preset fast | legacy), like decode_test
   setvbuf(stdout, nullptr, _IONBF, 0);
   if (argc < 3) { fprintf(stderr, "usage: see header\n"); return 1; }
   const int chunk = argc > 3 ? atoi(argv[3]) : 2048;

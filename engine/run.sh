@@ -25,8 +25,8 @@
 #                               (default ~/Library/Caches/inferd/spill-<port>); refuses while a server runs on the port
 # The engine socket is no longer /tmp/inferd-<port>.sock: use `run.sh stop` / `run.sh status`, not lsof on a path.
 # Env: MODEL (checkpoint dir, required to start), DRAFT (DFlash2 dir; speculation off without it), DRAFT_BITS, PY (python
-# with the front end's packages, default python3), SPILL_DIR/SPILL_GIB (SSD tier), VISION, plus the engine knobs in
-# README.md. INFERD_LOGS (default ~/inference/logs), INFERD_RUN_DIR (owner-only directory for the engine socket and pid
+# with the front end's packages, default python3), SPILL_DIR/SPILL_GIB (SSD tier), VISION, INFERD_PRESET (exact, the
+# default; fast = 8-bit KV, ~2x the KV tokens; legacy), plus the engine knobs in README.md. INFERD_LOGS (default ~/inference/logs), INFERD_RUN_DIR (owner-only directory for the engine socket and pid
 # files, default $TMPDIR/inferd-<uid>), INFERD_HOST (front end bind address, default 127.0.0.1; anything else needs
 # INFERD_API_KEY; not HOST, which zsh sets to the machine name),
 # INFERD_API_KEY (bearer token for every HTTP endpoint), STOP_WAIT (seconds to wait for a graceful stop, 60).

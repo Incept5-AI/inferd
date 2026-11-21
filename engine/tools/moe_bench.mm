@@ -8,6 +8,7 @@
 #include "../src/backend/metal/gpu.h"
 
 int main(int argc, char** argv) {
+  knob::init(argc, argv, "moe_bench");  // the preset layer (exact by default; --preset fast | legacy), like decode_test
   if (argc < 4) { fprintf(stderr, "usage: moe_bench <kernel> <T> <unique> [layers] [reps]\n"); return 1; }
   @autoreleasepool {
     Gpu g("build/core.metallib");

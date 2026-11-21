@@ -258,6 +258,8 @@ int main(int argc, char** argv) {
   // exits without listening), warnings for unknown knob names.
   knob::init(argc, argv, "inferd");
   if (argc < 3) { fprintf(stderr, "usage: inferd <model_dir> <socket> [max_running] [step_tokens] [kv_gib] [snapshots] [max_ctx]\n"); return 1; }
+  // The quality preset (exact by default since 21 Nov; fast = exact + KV8 + ATTN_IQ): named first, so a log says it.
+  printf("inferd: preset %s: %s\n", knob::g_preset.c_str(), knob::preset_summary(knob::g_preset));
   // Launch arguments are range-checked (Codex review 2026-11-03, R03: atoi/atof fed unchecked values into the
   // allocation sizes and int arithmetic below).
   int max_running = argc > 3 ? (int)knob_int("max_running", argv[3], 1, 4096) : 64;
@@ -336,7 +338,8 @@ int main(int argc, char** argv) {
       if (!forced) q.lin.qa8_on = q.lin.qa8_auto();
       if (q.lin.qa8_on > 0) q.lin.qa8_prepare();
       char buf[192];
-      if (forced) snprintf(buf, sizeof buf, "%s (QA8=%d)", q.lin.qa8_on > 0 ? "on" : "off", q.lin.qa8_on);
+      if (forced) snprintf(buf, sizeof buf, "%s (QA8=%d%s)", q.lin.qa8_on > 0 ? "on" : "off", q.lin.qa8_on,
+                           q.lin.qa8_on > 0 ? "" : "; an opt-in: W4A8=1 QA8=1, cost in --print-config");
       else snprintf(buf, sizeof buf, "%s (auto: %s)", q.lin.qa8_on > 0 ? "on" : "off",
                     !q.g.nax ? "no neural accelerators" : q.cfg.qwen4 ? "not for Flash-Next" : q.lin.pf8_on > 0 ? "PF8=1 forces PF8"
                     : q.lin.qa8_on > 0 ? "neural accelerators, no weight copy" : "no flipped 4-bit linears (W4A8=0 or not 4-bit)");
@@ -367,7 +370,8 @@ int main(int argc, char** argv) {
         snprintf(buf, sizeof buf, "%s (auto: %s; KV room after copies %.1f GiB, need %.1f for %d x %d tokens)", ok ? "on" : "off",
                  !g.nax ? "no neural accelerators" : ok ? "fits" : "the copies would shrink the KV pool", room, need, max_running, max_ctx);
       } else {
-        snprintf(buf, sizeof buf, "%s (PF8=%d)", q.lin.pf8_on > 0 ? "on" : "off", q.lin.pf8_on);
+        snprintf(buf, sizeof buf, "%s (PF8=%d%s)", q.lin.pf8_on > 0 ? "on" : "off", q.lin.pf8_on,
+                 q.lin.pf8_on > 0 ? "" : "; an opt-in, never automatic: W4A8=1 PF8=1, or PF8=-1 for the room rule");
       }
       pf8_why = buf;
       knob::note(KN::PF8, q.lin.pf8_on, !knob::set(KN::PF8));
@@ -375,11 +379,15 @@ int main(int argc, char** argv) {
     }
     q.log_gemm_paths();
     const double used = g.dev.currentAllocatedSize / gib - n_blocks * (double)block_bytes / gib;
+    // With bf16 KV (the exact preset's default), 8-bit KV holds about twice the tokens in the same memory.
+    // The hint goes on every message about KV room while the preset (not the user or a model rule) chose bf16.
+    const std::string kv8_hint = !mi.kv8 && !mi.kv4 && knob::g_from_preset.count("KV8")
+        ? std::string(" (bf16 KV from --preset ") + knob::g_preset + ": --preset fast or KV8=1 holds ~2x the tokens)" : "";
     if (auto_kv) {
       n_blocks = (int)std::min<double>((budget - used - margin) * gib / block_bytes, 1 << 28);
       if (n_blocks < 64) {  // Codex review F03: never force a pool the budget does not hold
         fprintf(stderr, "inferd: no room for a KV pool: budget %.1f GiB, %.1f used, %.1f margin (lower max_running/snapshots, "
-                        "or set kv_gib explicitly)\n", budget, used, margin);
+                        "or set kv_gib explicitly)%s\n", budget, used, margin, kv8_hint.c_str());
         return 1;
       }
       m.alloc_kv(n_blocks);
@@ -396,27 +404,30 @@ int main(int argc, char** argv) {
       const int fit_blocks = (int)std::min<double>((budget - used) * gib / block_bytes, 1 << 28);
       const bool fit = knob::on(KN::KV_FIT);
       n_blocks = req_blocks;
-      char buf[320];
+      char buf[512];
       if (req_blocks > fit_blocks && fit) {
         if (fit_blocks < 64) {
           fprintf(stderr, "inferd: no room for a KV pool inside the GPU budget (%.1f GiB, %.1f used): lower max_running or "
-                          "snapshots, or KV_FIT=0 to allocate over it\n", budget, used);
+                          "snapshots, or KV_FIT=0 to allocate over it%s\n", budget, used, kv8_hint.c_str());
           return 1;
         }
         n_blocks = fit_blocks;
         snprintf(buf, sizeof buf, "inferd: KV pool lowered from %.1f to %.1f GiB to stay inside the GPU budget (%.1f GiB, "
-                 "KV_FIT=1)\n", req_blocks * (double)block_bytes / gib, n_blocks * (double)block_bytes / gib, budget);
+                 "KV_FIT=1)%s\n", req_blocks * (double)block_bytes / gib, n_blocks * (double)block_bytes / gib, budget, kv8_hint.c_str());
         kv_fit = buf;
       } else if (req_blocks > fit_blocks) {
         snprintf(buf, sizeof buf, "inferd: WARNING: the allocation is %.1f GiB over the GPU budget (%.1f GiB): expect stalls "
                  "or GPU out-of-memory errors. Lower snapshots first (%.2f GiB a slot), then kv_gib, or pass 0 for kv_gib to "
-                 "size the pool automatically (KV_FIT=1 lowers the pool to fit)\n",
-                 (req_blocks - fit_blocks) * (double)block_bytes / gib, budget, m.slot_bytes() / gib);
+                 "size the pool automatically (KV_FIT=1 lowers the pool to fit)%s\n",
+                 (req_blocks - fit_blocks) * (double)block_bytes / gib, budget, m.slot_bytes() / gib, kv8_hint.c_str());
         kv_fit = buf;
       }
       m.alloc_kv(n_blocks);
     }
     if (!kv_fit.empty()) fputs(kv_fit.c_str(), stdout);
+    if (!kv8_hint.empty() && (double)n_blocks * KV_BLOCK < (double)max_running * max_ctx)
+      printf("inferd: note: the KV pool holds %.1fM tokens, less than max_running x max_ctx = %.1fM%s\n",
+             n_blocks * (double)KV_BLOCK / 1e6, (double)max_running * max_ctx / 1e6, kv8_hint.c_str());
     printf("inferd: memory: GPU budget %.1f GiB; model + state + scratch %.1f, drafter %.1f, PF8 %.1f, KV %.1f%s -> %.1f allocated\n",
            budget, after_model - pf8_in_model, used - after_model - (q.lin.pf8_bytes / gib - pf8_in_model), q.lin.pf8_bytes / gib, n_blocks * (double)block_bytes / gib, auto_kv ? " (auto)" : "",
            g.dev.currentAllocatedSize / gib);

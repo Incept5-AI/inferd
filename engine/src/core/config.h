@@ -15,9 +15,11 @@
 // approximation: off in the `exact` preset), DrafterOnly (changes drafts, never outputs) or ModelDefined (the model's
 // own rule, e.g. QSA sparsity).
 //
-// Presets: a preset is a layer under the environment. `fast` is today's defaults (an empty layer) and is the default
-// until P7. `exact` turns every Approx option off. Select with --preset NAME or INFERD_PRESET; it is applied in init()
-// by setting the preset's knobs in the environment where the environment does not already set them.
+// Presets: a preset is a layer under the environment. `exact` (the default since 21 Nov) turns every Approx option off;
+// `fast` is exact + KV8 + ATTN_IQ, the options with no measurable cost; `legacy` reproduces the pre-21-Nov defaults
+// for comparisons. Every int8-activation path is a named opt-in in no preset. Select with --preset NAME or
+// INFERD_PRESET; it is applied in init() by setting the preset's knobs in the environment where the environment does
+// not already set them (so an explicit knob always wins over the preset).
 #pragma once
 #include <atomic>
 #include <cerrno>
@@ -79,19 +81,19 @@ constexpr double kBig = 1e18;
 // clang-format off
 #define INFERD_KNOBS(X) \
   /* ---- correctness: options that change outputs or numerics ---- */ \
-  X(KV8, Correctness, Approx, Flag, 1, "on; off for Gemma-4; GLM-5.3 always bf16 latents", 0, 1, "8-bit KV values + a float scale per (slot, kv head); 0 = bf16 KV") \
+  X(KV8, Correctness, Approx, Flag, 1, "on in `fast`; off in `exact` (the default preset); off for Gemma-4; GLM-5.3 always bf16 latents", 0, 1, "8-bit KV values + a float scale per (slot, kv head); 0 = bf16 KV. In `fast`: no detectable cost on the 27B / 4B / 9B (P0 20-21 Nov); Gemma-4 31B median KL x1.8-2.0, so its rule keeps it off. Halves KV bytes (~2x the agent capacity); 8-stream decode -5 to -26% step time") \
   X(KV4, Correctness, Approx, Flag, 0, "", 0, 1, "4-bit KV (needs KV8; Qwen3.5 family with 256-dim heads), Hadamard-rotated") \
   X(KV4_ROT, Correctness, Approx, Atoi, 3, "", 0, 3, "KV4 rotations: 1 K+q, 2 V, 3 both") \
-  X(ATTN_IQ, Correctness, Approx, Flag, 1, "on unless KV4", 0, 1, "int8 queries in verify attention with KV8") \
-  X(W4A8, Correctness, Approx, Flag, 1, "on; off for GLM-5.3 unless GLM_A8", 0, 1, "int8 activations x 4/8-bit weights for 3..W4A8_MAX rows (weights flipped at load)") \
+  X(ATTN_IQ, Correctness, Approx, Flag, 1, "on with KV8 (`fast`) unless KV4; off in `exact`", 0, 1, "int8 queries in verify attention with KV8. In `fast`: no measurable cost (27B; a no-op on the 35B / 4B / 9B shapes)") \
+  X(W4A8, Correctness, Approx, Flag, 0, "", 0, 1, "OPT-IN, not in any preset (21 Nov): int8 activations x 4/8-bit weights for 3..W4A8_MAX rows (weights flipped at load; QA8 / MOE_QA8 / PF8 need it). Cost: 27B dKL +0.011 [+0.002, +0.025]; 4B / 9B 4-bit fail D10 (median x2.1-2.7); 35B x1.25. Gain: 8-stream decode / verify -21 to -28% step time (27B, Studio)") \
   X(FUSE_A8, Correctness, Approx, Atoi, 3, "", 0, 3, "fuse the W4A8 activation quantisation: 0 off, 1 silu_mul_a8, 3 also rmsnorm_a8") \
-  X(QA8, Correctness, Approx, Atoi, -1, "", -1, 1, "int8-activation prefill GEMM on packed 4-bit weights (>= QA8_MIN rows): -1 auto (NAX, not Flash-Next, not with PF8=1; off for GLM-5.3 unless GLM_A8), 0/1 force") \
-  X(PF8, Correctness, Approx, Atoi, -1, "", -1, 1, "rotated int8 prefill GEMM with int8 weight copies: -1 auto (server: by KV room, off where QA8 is on, off for Flash-Next; tools: by machine), 0/1 force") \
-  X(MOE_QA8, Correctness, Approx, Atoi, 1, "1; 0 for GLM-5.3 unless GLM_A8", 0, 1, "int8 activations for routed experts (QA8G) from MOE_QA8_MIN rows") \
-  X(GLM_A8, Correctness, Approx, Flag, 0, "", 0, 1, "GLM-5.3: turn on every int8-activation path (W4A8, QA8, QA8G, PF8). Joins `fast` at P7 (GLM_A8=1)") \
+  X(QA8, Correctness, Approx, Atoi, 0, "", -1, 1, "OPT-IN: int8-activation prefill GEMM on packed 4-bit weights (>= QA8_MIN rows; needs W4A8=1): 1 force, -1 where it applies (NAX, not Flash-Next, not with PF8=1), 0 off. Cost: 27B dKL +0.013-0.016; 4B / 9B 4-bit fail D10 (x2.5-3.0); Gemma-4 x1.73, 35B x1.34. Gain: prefill +34-53% (27B, Studio), +41-63% (9B / 4B, minis)") \
+  X(PF8, Correctness, Approx, Atoi, 0, "", -1, 1, "OPT-IN, never automatic since 21 Nov: rotated int8 prefill GEMM with int8 weight copies (needs W4A8=1): 1 force, -1 the old room rule (server: by KV room, off where QA8 is on, off for Flash-Next; tools: NAX and a >= 40 GiB budget), 0 off. Cost: 9B 8-bit fails D10 (median x3.3, M5 Pro). Gain: prefill +53-65% (9B 8-bit, M5 Pro)") \
+  X(MOE_QA8, Correctness, Approx, Atoi, 0, "", 0, 1, "OPT-IN: int8 activations for routed experts (QA8G) from MOE_QA8_MIN rows (needs QA8 on). Cost: 35B dKL +0.0004 / +0.0019, not significant (Studio P0)") \
+  X(GLM_A8, Correctness, Approx, Flag, 0, "", 0, 1, "OPT-IN, GLM-5.3: turn on the int8-activation paths (W4A8, QA8 where it applies, QA8G) unless set explicitly. Cost: significant at v8 / c256 (P0 20 Nov, inside the band); gain: B=16 decode +15%") \
   X(GLM_ROUTER_BF16, Correctness, Approx, Atoi, 0, "", 0, 1, "GLM-5.3: bf16 router logits instead of fp32") \
   X(STATE_BF16, Correctness, Approx, Flag, 0, "", 0, 1, "GDN recurrent state in bf16 instead of fp32 (not lossless)") \
-  X(ANE_UNITS, Correctness, Approx, Atoi, 0, "26 on M4 / M4 Pro (<= 20 cores, no NAX), 20 on the 96 GB 30-core M3 Max (27B), 0 elsewhere", 0, 1024, "FFN units split onto the Neural Engine during prefill (fp16 there)") \
+  X(ANE_UNITS, Correctness, Approx, Atoi, 0, "", -1, 1024, "OPT-IN since 21 Nov: FFN units split onto the Neural Engine during prefill (fp16 there, rotated W8A8): N units, -1 = the old machine rule (26 on M4 / M4 Pro <= 20 cores without NAX, 20 on the 96 GB 30-core M3 Max 27B, 0 elsewhere), 0 off. Cost: 27B on M4 Pro no detectable cost vs mlx_lm; a no-op on the 9B / 4B (hidden % 2560). Gain: 27B prefill +65-71% on M4 Pro") \
   X(ANE_A8, Correctness, Approx, Flag, 1, "", 0, 1, "ANE split: int8 rotated activations for gate/up") \
   X(ANE_A8D, Correctness, Approx, Flag, 0, "", 0, 1, "ANE split: int8 activations for down too (overflows on the laptop)") \
   X(Q4_NATIVE56, Correctness, Exact, Flag, 0, "", 0, 1, "mixed-width linears: keep native 5/6 bits instead of widening to 8 (both exact)") \
@@ -112,19 +114,19 @@ constexpr double kBig = 1e18;
   X(DRAFT_BITS, Correctness, DrafterOnly, Atoi, 4, "", 4, 8, "drafter linears' bits (4 or 8)") \
   X(DRAFT_VOCAB, Correctness, DrafterOnly, Atoi, 0, "", 0, 1 << 20, "drafter head restricted to the first N vocabulary rows (0 off)") \
   X(COPY_DRAFT, Correctness, DrafterOnly, Atoi, 1, "", 0, 1, "context-copy drafts") \
-  X(DS_A8, Correctness, Approx, Atoi, 0, "", 0, 1 << 20, "DeepSeek V4.1: int8-activation expert GEMMs from this many rows (0 off). Joins `fast` at P7 (DS_A8=256)") \
-  X(DS_A8D, Correctness, Approx, Atoi, 0, "", 0, 1 << 20, "DeepSeek V4.1: int8 activations for the down projection too, from this many rows. Joins `fast` at P7 (DS_A8D=256)") \
+  X(DS_A8, Correctness, Approx, Atoi, 0, "", 0, 1 << 20, "OPT-IN, DeepSeek V4.1: int8-activation expert GEMMs from this many rows (0 off; measured at 256). Cost: KL level with exact on the 7-position P0 set (9.3e-4 vs 9.9e-4 mean, one prompt); gain: served prefill +11-13% (with DS_A8D)") \
+  X(DS_A8D, Correctness, Approx, Atoi, 0, "", 0, 1 << 20, "OPT-IN, DeepSeek V4.1: int8 activations for the down projection too, from this many rows (measured at 256 with DS_A8)") \
   X(DS_CED, Correctness, Approx, Atoi, 0, "", 0, 1 << 20, "DeepSeek V4.1: compressed-cache prefill (CED; never cacheable). A separate named option: not in `fast`") \
-  X(DS_ATTN_NAX, Correctness, Approx, Atoi, 16, "", 0, 1 << 20, "DeepSeek V4.1: NAX sparse attention (fp16 P) from this many rows (0 off)") \
+  X(DS_ATTN_NAX, Correctness, Approx, Atoi, 0, "", 0, 1 << 20, "OPT-IN since 21 Nov (was 16): DeepSeek V4.1 NAX sparse attention (fp16 P) from this many rows (0 off). Cost not measured (PLAN §4 #15)") \
   X(DS_ATTN_PLO, Correctness, Exact, Flag, 0, "", 0, 1, "DeepSeek V4.1: hi/lo split of P in the NAX attention (closer to fp32)") \
-  X(G5_QA8, Correctness, Approx, Flag, 0, "", 0, 1, "GLM-5.3-Flash: int8-activation GEMMs. Joins `fast` at P7 (G5_QA8=1)") \
+  X(G5_QA8, Correctness, Approx, Flag, 0, "", 0, 1, "OPT-IN, GLM-5.3-Flash: int8-activation GEMMs (>= 256 rows). Cost not separable before the 21 Nov determinism fix (inside the run-to-run spread); gain with g5s_mla_mma: prefill +19-25% (P0 20 Nov)") \
   X(G5_MMA, Correctness, Exact, Atoi, 16, "", 0, 1 << 20, "GLM-5.3-Flash: g5s_mla_mma prefill attention (hi/lo P) at steps of >= 64 rows, this many simdgroups (16 or 8; 0 = g5s_mla_mq). Default 16 since 21 Nov (user): quality indistinguishable from mq across 11 wide-set runs") \
   X(G5_MMA_P16, Correctness, Approx, Flag, 0, "", 0, 1, "GLM-5.3-Flash g5s_mla_mma: bf16 P instead of the hi/lo split") \
   \
   /* ---- ops / deployment ---- */ \
   X(INFERD_HOME, Ops, None, Str, 0, "", -kBig, kBig, "install directory: build/core.metallib is read from here (default .)") \
   X(INFERD_NOCACHE, Ops, None, Flag, 1, "", 0, 1, "read the checkpoint past the file cache (aligned reads); 0 caches (warns when > 25% of RAM or > 50% of free memory)") \
-  X(INFERD_PRESET, Ops, None, Str, 0, "", -kBig, kBig, "quality preset: fast (today's defaults; the default until P7) or exact") \
+  X(INFERD_PRESET, Ops, None, Str, 0, "", -kBig, kBig, "quality preset: exact (the default), fast (exact + KV8 + ATTN_IQ) or legacy (the pre-21-Nov defaults, comparisons only)") \
   X(INFERD_MAX_LINE_MIB, Ops, None, Int, 0, "a max_ctx prompt as image rows when there is a tower, 64..4096", 1, 1 << 16, "largest request line (MiB)") \
   X(INFERD_INBOX_MIB, Ops, None, Int, 0, "max(512, INFERD_MAX_LINE_MIB's default)", 1, 1 << 16, "bytes queued from one client (MiB)") \
   X(INFERD_OUT_MIB, Ops, None, Int, 64, "", 1, 1 << 16, "bytes queued to one client before it is dropped (MiB)") \
@@ -404,7 +406,7 @@ struct Seen {
 };
 inline Seen g_seen[kN];
 inline std::string g_program = "tool";   // "inferd" for the server (CB_SPLIT's default)
-inline std::string g_preset = "fast";
+inline std::string g_preset = "exact";
 inline std::set<std::string> g_from_preset;  // knobs the preset layer set
 inline bool g_print = false;
 
@@ -422,6 +424,9 @@ inline const char* raw(K k) {
   return env(k);
 }
 inline bool set(K k) { return raw(k) != nullptr; }
+// Set by the user (environment), not by the preset layer: for meta-options such as GLM_A8 that turn on knobs a preset
+// set to 0.
+inline bool user_set(K k) { return set(k) && !g_from_preset.count(def(k).name); }
 // i(): getenv ? atoi : default.
 inline int i(K k, int dflt, bool ctx = true) {
   const char* v = env(k);
@@ -478,7 +483,8 @@ inline bool is_server() { return g_program == "inferd"; }
 
 // ---- presets ----
 struct PresetSet { const char* knob; const char* value; };
-// exact: every Approx option off (01 §7.1, 04 §2.1). Model-defined sparsity stays as the model has it.
+// exact (the default since 21 Nov, user decision "exact by default, no exceptions"): every Approx option off (01 §7.1,
+// 04 §2.1). Model-defined sparsity stays as the model has it.
 inline const std::vector<PresetSet>& preset_exact() {
   static const std::vector<PresetSet> p = {
       {"KV8", "0"}, {"KV4", "0"}, {"ATTN_IQ", "0"}, {"W4A8", "0"}, {"QA8", "0"}, {"PF8", "0"}, {"MOE_QA8", "0"},
@@ -487,12 +493,35 @@ inline const std::vector<PresetSet>& preset_exact() {
       {"G5_MMA_P16", "0"}};
   return p;
 }
-// fast: today's defaults (an empty layer) until P7. Decided 20 Nov (main): at P7 `fast` also takes the branch models'
-// approximations that are opt-in today: GLM_A8=1 (GLM-5.3), G5_QA8=1 (GLM-5.3-Flash; its g5s_mla_mma attention is the default in both presets since 21 Nov), DS_A8=256 and
-// DS_A8D=256 (DeepSeek; row thresholds). DS_CED stays a separate named option, not in `fast`.
+// fast (user decision 21 Nov): exact plus only the options with no measurable cost on the machine class, which are
+// KV8 and ATTN_IQ, the same on every class. KV8 and ATTN_IQ are left to their registry defaults (on) and model rules
+// (KV8 stays off for Gemma-4, where it has a cost; ATTN_IQ off under KV4). Every int8-activation path (W4A8, QA8,
+// MOE_QA8, PF8, ANE_UNITS, GLM_A8, G5_QA8, DS_A8 / DS_A8D) is a separately named opt-in with its cost in the registry
+// row, in no preset.
 inline const std::vector<PresetSet>& preset_fast() {
-  static const std::vector<PresetSet> p = {};
+  static const std::vector<PresetSet> p = {
+      {"KV4", "0"}, {"W4A8", "0"}, {"QA8", "0"}, {"PF8", "0"}, {"MOE_QA8", "0"}, {"GLM_A8", "0"},
+      {"GLM_ROUTER_BF16", "0"}, {"STATE_BF16", "0"}, {"ANE_UNITS", "0"}, {"QSA_DENSE", "0"}, {"FN_ALLOW_LONG", "0"},
+      {"DS_A8", "0"}, {"DS_A8D", "0"}, {"DS_CED", "0"}, {"DS_ATTN_NAX", "0"}, {"G5_QA8", "0"}, {"G5_MMA_P16", "0"}};
   return p;
+}
+// legacy: the defaults before 21 Nov (0.4.4's set: KV8, ATTN_IQ, W4A8, QA8 and PF8 by their old auto rules, MOE_QA8,
+// the ANE split by its machine rule). For comparing with older numbers and byte baselines only (the gate maps a
+// baseline's preset-less `fast` runs to it). GLM-5.3 keeps its old (exact) default under it.
+inline const std::vector<PresetSet>& preset_legacy() {
+  static const std::vector<PresetSet> p = {
+      {"W4A8", "1"}, {"QA8", "-1"}, {"PF8", "-1"}, {"MOE_QA8", "1"}, {"ANE_UNITS", "-1"}};
+  return p;
+}
+inline const std::vector<PresetSet>* preset_layer(const std::string& n) {
+  return n == "exact" ? &preset_exact() : n == "fast" ? &preset_fast() : n == "legacy" ? &preset_legacy() : nullptr;
+}
+// One line for logs: the preset and what it turns on.
+inline const char* preset_summary(const std::string& n) {
+  return n == "exact" ? "every approximation off: bf16 KV, bf16 activations (--preset fast or KV8=1 for 8-bit KV, ~2x the KV tokens)"
+       : n == "fast" ? "exact + KV8 + ATTN_IQ (int8-activation paths are separate opt-ins)"
+       : n == "legacy" ? "the pre-21-Nov defaults (KV8, ATTN_IQ, W4A8, QA8 / PF8 auto, MOE_QA8, ANE rule): comparisons only"
+       : "";
 }
 
 inline int find(const std::string& name) {
@@ -623,7 +652,7 @@ inline void warn_values() {
 inline void init(int& argc, char** argv, const char* program) {
   g_program = program;
   const char* pe = getenv("INFERD_PRESET");
-  std::string preset = pe && *pe ? pe : "fast";
+  std::string preset = pe && *pe ? pe : "exact";
   int w = 1;
   for (int r = 1; r < argc; r++) {
     const std::string a = argv[r];
@@ -634,8 +663,8 @@ inline void init(int& argc, char** argv, const char* program) {
   }
   argc = w;
   argv[argc] = nullptr;
-  const std::vector<PresetSet>* layer = preset == "fast" ? &preset_fast() : preset == "exact" ? &preset_exact() : nullptr;
-  if (!layer) { fprintf(stderr, "inferd: unknown preset %s (fast or exact)\n", preset.c_str()); exit(1); }
+  const std::vector<PresetSet>* layer = preset_layer(preset);
+  if (!layer) { fprintf(stderr, "inferd: unknown preset %s (exact, fast or legacy)\n", preset.c_str()); exit(1); }
   g_preset = preset;
   for (auto& s : *layer)
     if (!getenv(s.knob)) { setenv(s.knob, s.value, 0); g_from_preset.insert(s.knob); }

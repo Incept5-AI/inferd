@@ -1,16 +1,19 @@
-"""presets.py: engine environments the gate runs under, until P2's config registry gives `--preset exact|fast`.
+"""presets.py: engine environments the gate runs under.
 
-Knob names are inferd main's (CLAUDE.md "Env knobs"); P2 must keep them or update this file in the same commit.
-`exact` turns off every default approximation (04-quality.md section 1.2); `fast` is the engine's defaults (0.4.4's set:
-KV8, ATTN_IQ, W4A8, QA8, MOE_QA8, and the ANE split where it is on). PF8=0 everywhere: with W4A8 on and QA8 off the
-tools auto-enable PF8. QA8 and MOE_QA8 run only on flipped weights (W4A8=1), hence the W4A8_MAX=3 controls
-(results/quality-baseline-2026-11-20 "Surprising" 5).
+Knob names are the registry's (src/core/config.h); keep them in step with it. `exact` turns off every approximation
+(04-quality.md section 1.2) explicitly, as the engine's default preset (since 21 Nov) also does. `fast` is the engine's
+`--preset fast` (exact + KV8 + ATTN_IQ). `legacy` is the engine's `--preset legacy`: the defaults before 21 Nov (0.4.4's
+set: KV8, ATTN_IQ, W4A8, QA8 and PF8 by their auto rules, MOE_QA8, the ANE split by its machine rule). Baselines frozen
+before 21 Nov recorded their `fast` runs with no preset, i.e. those old defaults: `gate.py check` runs such a run under
+`legacy` (see presets.legacy_env). PF8=0 in the single-option configs: QA8 and MOE_QA8 run only on flipped weights
+(W4A8=1), hence the W4A8_MAX=3 controls (results/quality-baseline-2026-11-20 "Surprising" 5).
 """
 EXACT = "KV8=0 ATTN_IQ=0 W4A8=0 QA8=0 PF8=0 MOE_QA8=0 ANE_UNITS=0"
 
 CFG = {
     "exact": EXACT,
-    "fast": "",  # the engine's defaults
+    "fast": "INFERD_PRESET=fast",  # exact + KV8 + ATTN_IQ (since 21 Nov)
+    "legacy": "INFERD_PRESET=legacy",  # the pre-21-Nov defaults (old baselines' preset-less `fast`)
     "kv8": "KV8=1 ATTN_IQ=0 W4A8=0 QA8=0 PF8=0 MOE_QA8=0 ANE_UNITS=0",
     "kv8iq": "KV8=1 ATTN_IQ=1 W4A8=0 QA8=0 PF8=0 MOE_QA8=0 ANE_UNITS=0",
     "w4a8": "KV8=0 ATTN_IQ=0 W4A8=1 QA8=0 PF8=0 MOE_QA8=0 ANE_UNITS=0",
@@ -21,7 +24,7 @@ CFG = {
     "pf8": "KV8=0 ATTN_IQ=0 W4A8=1 W4A8_MAX=3 QA8=0 PF8=1 MOE_QA8=0 ANE_UNITS=0",
     "statebf16": EXACT + " STATE_BF16=1",
     "kv4": "KV8=0 KV4=1 ATTN_IQ=0 W4A8=0 QA8=0 PF8=0 MOE_QA8=0 ANE_UNITS=0",
-    "fastkv8": "KV8=1",  # defaults + 8-bit KV (Gemma, whose default is bf16 KV)
+    "fastkv8": "INFERD_PRESET=legacy KV8=1",  # the old defaults + 8-bit KV (Gemma, whose default is bf16 KV)
 }
 
 # qdump paths: history [0, P) in H-row steps, scored tail [P, T) in R-row blocks, G sequences per step, RELM=1
@@ -49,3 +52,11 @@ def env_of(cfg):
     """'A=1 B=2' -> {'A': '1', 'B': '2'}; unknown config names raise."""
     s = CFG[cfg]
     return dict(kv.split("=", 1) for kv in s.split())
+
+
+def legacy_env(run):
+    """A baseline run's env as frozen; a pre-21-Nov `fast` run (no INFERD_PRESET: the old defaults) gets the legacy preset."""
+    env = dict(run.get("env", {}))
+    if run.get("preset") in ("fast", "fastkv8") and "INFERD_PRESET" not in env:
+        env["INFERD_PRESET"] = "legacy"
+    return env

@@ -10,7 +10,9 @@ inline int Qwen35::ane_units_default() const {
 }
 
 inline int Qwen35::ane_units_rule() const {
-  if (const char* v = knob::raw(KN::ANE_UNITS)) return atoi(v);
+  // An opt-in since 21 Nov: unset or 0 = off, N = N units, -1 = the machine rule below (the old default).
+  const char* v = knob::raw(KN::ANE_UNITS);
+  if (!v || atoi(v) >= 0) return v ? atoi(v) : 0;
   const std::string name = g.dev.name.UTF8String;
   const bool m3max30 = name.find("Apple M3 Max") != std::string::npos && g.cores == 30;
   const bool roomy = g.dev.recommendedMaxWorkingSetSize > (64ull << 30);

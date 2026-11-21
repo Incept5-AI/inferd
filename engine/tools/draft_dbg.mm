@@ -8,6 +8,7 @@ static uint64_t ck(const BufRef& b, size_t n) {
   for (size_t i = 0; i < n; i++) { h ^= p[i]; h *= 1099511628211ull; } return h;
 }
 int main(int argc, char** argv) {
+  knob::init(argc, argv, "draft_dbg");  // the preset layer (exact by default; --preset fast | legacy), like decode_test
   @autoreleasepool {
     Gpu g("build/core.metallib");
     Checkpoint tck(argv[1]), dck(argv[2]);

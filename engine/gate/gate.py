@@ -289,6 +289,7 @@ def cmd_check(args):
     os.makedirs(logd, exist_ok=True)
     res = dict(baseline=base, date=stamp, machine=mach, build=build_info(engine), runs=[])
     bad = 0
+    legacy_noted = False
     for r in man["runs"]:
         if args.only and not any(s in r["id"] for s in args.only.split(",")):
             continue
@@ -297,6 +298,11 @@ def cmd_check(args):
         if r["kind"] == "spec" and not args.draft:
             print(f"{r['id']:<44} skipped (no --draft)")
             continue
+        if presets.legacy_env(r) != r.get("env", {}):  # a pre-21-Nov `fast` run: the old defaults = --preset legacy
+            if not legacy_noted:
+                print("note: runs frozen as `fast` without a preset (before 21 Nov) run under INFERD_PRESET=legacy")
+                legacy_noted = True
+            r = dict(r, env=presets.legacy_env(r))
         tmp = tempfile.mkdtemp(prefix="gate-")
         o = os.path.join(tmp, "out.bin") if r["kind"] == "check" else tmp
         rc, secs = run_one(engine, r, subs, o, os.path.join(logd, r["id"] + ".log"), guard_wrap(args, r["id"]))

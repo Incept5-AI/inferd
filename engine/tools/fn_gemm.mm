@@ -16,6 +16,7 @@ static std::vector<int> int_list(const char* s) {
 }
 
 int main(int argc, char** argv) {
+  knob::init(argc, argv, "fn_gemm");  // the preset layer (exact by default; --preset fast | legacy), like decode_test
   setvbuf(stdout, nullptr, _IONBF, 0);
   if (argc < 3) { fprintf(stderr, "usage: see header\n"); return 1; }
   @autoreleasepool {

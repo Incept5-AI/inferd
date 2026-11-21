@@ -4,6 +4,7 @@
 #include "../src/dsv41.h"
 
 int main(int argc, char** argv) {
+  knob::init(argc, argv, "ds_inv");  // the preset layer (exact by default; --preset fast | legacy), like decode_test
   if (argc < 2) { fprintf(stderr, "usage: ds_inv MODEL_DIR\n"); return 1; }
   Checkpoint ck(argv[1]);
   if (!Dsv41Config::is(ck.config)) { fprintf(stderr, "not a deepseek_v41 checkpoint\n"); return 1; }

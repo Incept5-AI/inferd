@@ -31,6 +31,7 @@ static std::vector<double> contract(const std::vector<float>& l, float t, float 
 }
 
 int main(int argc, char** argv) {
+  knob::init(argc, argv, "spec_gtest");  // the preset layer (exact by default; --preset fast | legacy), like decode_test
   const int N = argc > 1 ? atoi(argv[1]) : 100000;
   const uint32_t salt = argc > 2 ? (uint32_t)atoi(argv[2]) : 0;  // a different seed stream (repeat the test independently)
   @autoreleasepool {
