@@ -383,7 +383,50 @@ def cmd_tokens(args):
         argv = [py, os.path.join(HERE, "refs", "ref_logits.py"), "make", args.model, args.out, str(args.B), str(args.T)]
     else:
         argv = [py, os.path.join(HERE, "refs", "make_tokens.py"), args.model, args.out, str(args.T)]
-    return subprocess.run(argv).returncode
+    rc = subprocess.run(argv).returncode
+    if rc == 0 and args.set == "qb" and not args.no_pin:
+        pin_qb(args.out)
+    return rc
+
+
+# make_tokens.py reads seqs 3 and 4 from the running interpreter's stdlib (argparse.py, asyncio/base_events.py) and
+# seq 5 from the installed mlx's ops.h, so those three depend on the Python patch level and the mlx version (cpython
+# 3.13.18 gave a different seq 4 than 3.13.12/3.13.14 on 21 Nov). The stored sets in gate/tokens/qb/ are the pin:
+# when every OTHER sequence of a fresh set equals a stored set's (same tokenizer and chat template), the stored file
+# replaces it, so every machine scores identical tokens. A new tokenizer: add its make_tokens.py output there
+# (gzip -9n FILE > NAME.txt.gz; NAME.txt.json beside it, model = the checkpoint's basename).
+QB_PINNED = os.path.join(HERE, "tokens", "qb")
+QB_ENV_SEQS = (3, 4, 5)
+
+
+def read_token_text(text):
+    lines = text.split("\n")
+    B, T = map(int, lines[0].split())
+    return [lines[1 + b].split() for b in range(B)], T
+
+
+def pin_qb(out):
+    import gzip
+    fresh, T = read_token_text(open(out).read())
+    for gz in sorted(glob.glob(os.path.join(QB_PINNED, "*.txt.gz"))):
+        name = os.path.basename(gz)[:-len(".txt.gz")]
+        text = gzip.open(gz, "rt").read()
+        ref, rT = read_token_text(text)
+        if rT != T or len(ref) != len(fresh):
+            continue
+        if all(ref[b] == fresh[b] for b in range(len(ref)) if b not in QB_ENV_SEQS):
+            env = [b for b in QB_ENV_SEQS if b < len(ref) and ref[b] != fresh[b]]
+            meta = json.load(open(gz[:-3] + ".json"))
+            with open(out, "w") as f:
+                f.write(text)
+            json.dump(meta, open(out + ".json", "w"), indent=1)
+            print(f"tokens: pinned to gate/tokens/qb/{name} (sha256 {meta['sha256'][:16]}); "
+                  f"this interpreter's set differed in seqs {env or 'none'}")
+            return name
+    print("tokens: no stored qb set matches this tokenizer: the set is NOT pinned (seqs 3-5 depend on the Python "
+          "patch level and the mlx version); store it in gate/tokens/qb/ before comparing across machines",
+          file=sys.stderr)
+    return None
 
 
 # ----------------------------------------------------------------------------------------------------------------------
@@ -726,6 +769,7 @@ def main(argv=None):
     t.add_argument("--B", type=int, default=4)
     t.add_argument("--T", type=int, default=2048)
     t.add_argument("--py")
+    t.add_argument("--no-pin", action="store_true", help="qb: keep this interpreter's set (no stored-set pin)")
 
     q = sub.add_parser("quality")
     q.add_argument("action", choices=("run", "score", "summarize", "reproduce-qb"))

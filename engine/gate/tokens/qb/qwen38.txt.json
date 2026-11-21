@@ -1,0 +1,92 @@
+{
+ "T": 2560,
+ "model": "Qwen3.8-27B-MLX-4bit",
+ "seqs": [
+  {
+   "seq": 0,
+   "domain": "prose",
+   "source": "hamlet",
+   "sha256": "c567fa562a9ef0eb",
+   "head": "ACT I\n Scene I. Elsinore. A platform before the Castle\n Scene II. Elsinore. A"
+  },
+  {
+   "seq": 1,
+   "domain": "prose",
+   "source": "wikitext-2 test, article 0",
+   "sha256": "33a50d7607477503",
+   "head": " = Robert Boulter = \n Robert Boulter is an English film , television and theatre actor . He had a guest @"
+  },
+  {
+   "seq": 2,
+   "domain": "prose",
+   "source": "wikitext-2 test, article 20",
+   "sha256": "a0ec5b7ae1ee9c13",
+   "head": " = Operation Eastern Exit = \n Operation Eastern Exit was the codename given to the military evacuation of the United States embassy in"
+  },
+  {
+   "seq": 3,
+   "domain": "code",
+   "source": "cpython argparse.py",
+   "sha256": "1bcef0528e3e81eb",
+   "head": "ttribute,\n    '_kwarg_names', or by inspecting the instance __dict__.\n    \"\"\"\n\n   "
+  },
+  {
+   "seq": 4,
+   "domain": "code",
+   "source": "cpython asyncio/base_events.py",
+   "sha256": "76e65d11e44920fb",
+   "head": "mat_pipe(fd):\n    if fd == subprocess.PIPE:\n        return '<pipe>'\n    elif fd == subprocess"
+  },
+  {
+   "seq": 5,
+   "domain": "code",
+   "source": "mlx ops.h",
+   "sha256": "af0cc58e31f47d4a",
+   "head": "// Copyright \u00a9 2023-2024 Apple Inc.\n\n#pragma once\n\n#include <optional>"
+  },
+  {
+   "seq": 6,
+   "domain": "math",
+   "source": "gsm8k test",
+   "sha256": "a84b5ff1ef0178f7",
+   "head": "Question: Janet\u2019s ducks lay 16 eggs per day. She eats three for breakfast every morning and bakes muff"
+  },
+  {
+   "seq": 7,
+   "domain": "math",
+   "source": "MATH intermediate_algebra test",
+   "sha256": "bffdf147f1322cee",
+   "head": "Problem: Suppose that $x,$ $y,$ and $z$ are complex numbers such that \\[\\begin{aligned"
+  },
+  {
+   "seq": 8,
+   "domain": "math",
+   "source": "MATH number_theory test",
+   "sha256": "260d22f5cdf7e191",
+   "head": "Problem: A positive multiple of 45 less than 1000 is randomly selected. What is the probability"
+  },
+  {
+   "seq": 9,
+   "domain": "chat",
+   "source": "ultrachat test_sft long #0",
+   "sha256": "8743bc1c09ca7310",
+   "head": "<|im_start|>user\nWrite a 90-minute romantic drama script in a classic Hollywood style about a successful businesswoman in her"
+  },
+  {
+   "seq": 10,
+   "domain": "chat",
+   "source": "ultrachat test_sft long #1",
+   "sha256": "855c89167d10c1fb",
+   "head": "<|im_start|>user\nWrite a 70,000 word fantasy novel about a hidden world of magic and mythical creatures"
+  },
+  {
+   "seq": 11,
+   "domain": "chat",
+   "source": "ultrachat test_sft long #2",
+   "sha256": "0ab75ef11ba15ab6",
+   "head": "<|im_start|>user\nWrite a 500-word fictional short story in third person point of view about a 30"
+  }
+ ],
+ "pinned": "qwen38",
+ "sha256": "1a0fba7f1d05f6e82cada06aeffc7c6cfc9f897282e70c95bf0e150c4f28ccbc"
+}

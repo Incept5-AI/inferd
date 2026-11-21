@@ -107,6 +107,8 @@ from that form, and it is exact when K = V (tested).
 
 ```zsh
 gate.py tokens --model M --out qb.txt --set qb --T 2560          # make_tokens.py: 12 seqs, prose/code/math/chat
+# the qb set is pinned: when seqs 0-2 and 6-11 match a stored set in tokens/qb/ (qwen35, qwen38, gemma4), that file is
+# written instead, because seqs 3-5 come from the interpreter's stdlib and the installed mlx (--no-pin keeps the fresh set)
 gate.py quality run --model M --tokens qb.txt --out Q --refs r0,r1,r1c512 --paths c1,v8,c256,c2048 \
     [--cfgs "v8=exact fast w4a8"] [--repeat exact:c2048] [--drop-dumps]
 gate.py quality summarize --tokens qb.txt --out Q                # CPU only, from the per-position .npz

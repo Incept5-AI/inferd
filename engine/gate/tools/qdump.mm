@@ -12,9 +12,11 @@
 // ordinary step of that many rows.
 //   out_dir/s<b>.bf16: raw bf16 logits [T - P, vocab] of sequence b (row j = position P + j).
 // QD_RELM=1: recompute each scored row's lm_head from the final-normed hidden state xn in slices of <= 2 rows (qmv4,
-// what serving runs for a prompt's last row and for decode). Use it for prefill-chunk paths, where the step's own
-// lm_head would see M = R rows and take W4A8 / QA8 / MLX qmm, which no served prefill does. Leave it off for verify
-// paths (R = 4..8): a served verify step runs its lm_head on M = R rows, so the in-step logits are the real ones.
+// what serving runs for a prompt's last row and for decode), then the model's final logit softcap when it has one
+// (Gemma-4, Glimmer: encode_step applies it after its own lm_head; before 21 Nov the RELM rows missed it). Use it for
+// prefill-chunk paths, where the step's own lm_head would see M = R rows and take W4A8 / QA8 / MLX qmm, which no
+// served prefill does. Leave it off for verify paths (R = 4..8): a served verify step runs its lm_head on M = R rows,
+// so the in-step logits are the real ones.
 // QD_SEQS="0,3,5": only those sequences. DISPATCH_HIST=1 prints the kernel histogram at the end (route evidence).
 #include <chrono>
 #include <fstream>
@@ -103,6 +105,11 @@ int main(int argc, char** argv) {
             const int rr = std::min(2, m.io.n_out - r);
             m.gemm(e, BufRef(m.xn.buf, m.xn.off + (size_t)r * Hd * 2), m.lm_head,
                    BufRef(m.io.logits.buf, m.io.logits.off + (size_t)r * V * 2), rr, 0);
+          }
+          if (m.cfg.softcap > 0) {  // as encode_step does after its lm_head (Gemma-4, Glimmer): mult, then cap*tanh
+            struct { int n; float mult, cap; } sa{V, m.cfg.out_mult, m.cfg.softcap};
+            e.k("logit_softcap").buf(0, m.io.logits).args(1, sa);
+            e.threads(S3(V, m.io.n_out), S3(256));
           }
           e.end();
           [cb commit];

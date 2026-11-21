@@ -1,0 +1,92 @@
+{
+ "T": 2560,
+ "model": "gemma-4-31b-it-4bit",
+ "seqs": [
+  {
+   "seq": 0,
+   "domain": "prose",
+   "source": "hamlet",
+   "sha256": "74050f1a0fb81e69",
+   "head": "ACT I\n Scene I. Elsinore. A platform before the Castle\n Scene II. Elsinore. A"
+  },
+  {
+   "seq": 1,
+   "domain": "prose",
+   "source": "wikitext-2 test, article 0",
+   "sha256": "928235566ef50425",
+   "head": " = Robert Boulter = \n Robert Boulter is an English film , television and theatre actor . He had a guest"
+  },
+  {
+   "seq": 2,
+   "domain": "prose",
+   "source": "wikitext-2 test, article 20",
+   "sha256": "ae941657d67c4ad6",
+   "head": " = Operation Eastern Exit = \n Operation Eastern Exit was the codename given to the military evacuation of the United States embassy"
+  },
+  {
+   "seq": 3,
+   "domain": "code",
+   "source": "cpython argparse.py",
+   "sha256": "7af357f80e1d0d78",
+   "head": "ttribute,\n    '_kwarg_names', or by inspecting the instance __dict__.\n    \"\"\"\n\n    "
+  },
+  {
+   "seq": 4,
+   "domain": "code",
+   "source": "cpython asyncio/base_events.py",
+   "sha256": "69cb1b617c231173",
+   "head": "mat_pipe(fd):\n    if fd == subprocess.PIPE:\n        return '<pipe>'\n    elif"
+  },
+  {
+   "seq": 5,
+   "domain": "code",
+   "source": "mlx ops.h",
+   "sha256": "d629c48ddeef7ecc",
+   "head": "// Copyright \u00a9 2023-2024 Apple Inc.\n\n#pragma once\n\n#include <"
+  },
+  {
+   "seq": 6,
+   "domain": "math",
+   "source": "gsm8k test",
+   "sha256": "6bcf545c6e6a0663",
+   "head": "Question: Janet\u2019s ducks lay 16 eggs per day. She eats three for breakfast every morning and bakes"
+  },
+  {
+   "seq": 7,
+   "domain": "math",
+   "source": "MATH intermediate_algebra test",
+   "sha256": "7b86912f813333ba",
+   "head": "Problem: Suppose that $x,$ $y,$ and $z$ are complex numbers such that \\[\\begin{aligned"
+  },
+  {
+   "seq": 8,
+   "domain": "math",
+   "source": "MATH number_theory test",
+   "sha256": "a538c70acdb46d59",
+   "head": "Problem: A positive multiple of 45 less than 1000 is randomly selected. What is the probability"
+  },
+  {
+   "seq": 9,
+   "domain": "chat",
+   "source": "ultrachat test_sft long #0",
+   "sha256": "d51543baa6876b97",
+   "head": "<bos><|turn>user\nWrite a 90-minute romantic drama script in a classic Hollywood style about a successful businesswoman in"
+  },
+  {
+   "seq": 10,
+   "domain": "chat",
+   "source": "ultrachat test_sft long #1",
+   "sha256": "ef02c7afb745d773",
+   "head": "<bos><|turn>user\nWrite a 70,000 word fantasy novel about a hidden world of magic and mythical"
+  },
+  {
+   "seq": 11,
+   "domain": "chat",
+   "source": "ultrachat test_sft long #2",
+   "sha256": "bddc30c2149d5b4a",
+   "head": "<bos><|turn>user\nWrite a 500-word fictional short story in third person point of view about a "
+  }
+ ],
+ "pinned": "gemma4",
+ "sha256": "6ee23bd1549b7732b65194479f44f0ea4ac7c58bb6ce046627950bc5251e3c52"
+}
