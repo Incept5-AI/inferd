@@ -1,9 +1,11 @@
-// lmqa_bench: standalone check and timing of the LatentMqa decode prototype (kernels/attn/latent_mqa_decode.metal)
-// against an fp64 CPU reference and each model's current decode kernel, on random inputs at the real shapes.
+// lmqa_bench: check and timing of the LatentMqa decode kernels through their host wrapper (src/ops/lmqa_decode.h:
+// fp32 path latent_mqa_decode.metal, NAX path latent_mqa_nax.metal) against an fp64 CPU reference and each model's
+// current decode kernel, on random inputs at the real shapes.
 //
-//   lmqa_bench [metallib] [--ctx 2048,16384,65536] [--b 1,8] [--case glm53,...] [--sweep] [--C n] [--iters n]
+//   lmqa_bench [metallib] [--ctx 2048,16384,65536] [--b 1,8,16,32] [--case glm53,...] [--paths f32,nax]
+//              [--HG 16,32,64] [--pf 0,1] [--C n] [--iters n] [--no-time] [--no-old]
 //
-// Cases (decode, one query row per sequence, row r at position ctx - 1 - 3r):
+// Cases (decode, one query row per sequence, row r at position ctx - 1 - 3r, up to 32 rows):
 //   glm53      GLM-5.3: 64 heads, key 576 / value 512, top-2048 positions (dense while pos < 2048); old: glm_attn_mma +
 //              glm_attn_comb (S = min(64, 256 / T)), bf16 q and out
 //   glm5f      GLM-5.3-Flash: 64 heads, 512 / 512 (NoPE), 512 selected pools of 4 + the partial tail (dense while pos <
@@ -13,12 +15,12 @@
 //   ds-sel     DeepSeek V4.1: 64 heads, 512 / 512, sinks, 128-row window + 512 compressed rows (-1 = none); old: ds_attn3,
 //              one dispatch per sequence (concurrent encoder at B > 1, as DS_CONC)
 //   ds-win     DeepSeek window-only layers (128 keys)
-// New kernel: lmqa_split (key chunks of C, groups of HG heads) + lmqa_combine. Reports max abs error and the max
-// norm-wise relative error over (row, head) vs fp64, byte identity across two runs, batch invariance (row 0 at B = 1
-// vs B = 8) and HG invariance, and GPU time per call: "cold" = one command buffer per call after a 256 MiB stream
-// (median), "warm" = back-to-back calls in one command buffer.
-#import <Foundation/Foundation.h>
-#import <Metal/Metal.h>
+// Each variant (path x HG x QREG at the case's fixed C) reports the max abs error and the max norm-wise relative error
+// over (row, head) vs fp64 (native output type, and f32 output), byte identity across two runs ("det"), and "inv":
+// every row's f32-out bytes equal the same row from every other B, HG and QREG of the same path. Timing (GPU time per
+// call): "cold" = in-stream difference after a 256 MiB stream (median of 5), "warm" = back-to-back calls in one
+// command buffer. Without neural accelerators the NAX path is skipped, and the last line counts NAX pipelines (0).
+#include "../src/ops/lmqa_decode.h"
 #include <dispatch/dispatch.h>
 #include <algorithm>
 #include <cmath>
@@ -43,7 +45,6 @@ struct Rng {
 };
 
 // ---- argument structs (layouts as in the kernels)
-struct LmqaArgs { int R, H, S, C, q_rs, q_hs, o_rs, o_hs, window, grp, list_stride, bsa, bsb; float scale; };
 struct GlmArgs { int T, max_blocks, proj_stride, qb_stride, lat_off, kpe_off, ik_off, iw_off, iq_off; float theta, scale, eps_lat, eps_ik, iw_scale; int full; };
 struct G5Seq { int slot, p0, r0, n; };
 struct G5Step { int R, NS, C, H, cap, capP; float eps; };
@@ -51,51 +52,40 @@ struct HyMla { int R, H, dn, dr, dv, dl, mode, window, sel_stride, pad; float sc
 struct HyStep { int R, S, bstride, pad; };
 struct DsAttn2Args { int heads, D, W, K, pos0, wbase; float scale; };
 
-static id<MTLDevice> dev;
-static id<MTLCommandQueue> queue;
-static id<MTLLibrary> lib;
-static std::map<std::string, id<MTLComputePipelineState>> psos;
-static id<MTLComputePipelineState> pso(const std::string& n) {
-  auto it = psos.find(n);
-  if (it != psos.end()) return it->second;
-  id<MTLFunction> f = [lib newFunctionWithName:[NSString stringWithUTF8String:n.c_str()]];
-  if (!f) { fprintf(stderr, "no kernel %s\n", n.c_str()); exit(1); }
-  NSError* err = nil;
-  id<MTLComputePipelineState> p = [dev newComputePipelineStateWithFunction:f error:&err];
-  if (!p) { fprintf(stderr, "pso %s: %s\n", n.c_str(), err.localizedDescription.UTF8String); exit(1); }
-  return psos[n] = p;
-}
-static id<MTLBuffer> mk(size_t n) { return [dev newBufferWithLength:std::max<size_t>(n, 16) options:MTLResourceStorageModeShared]; }
+static Gpu* G;
+static id<MTLComputePipelineState> pso(const std::string& n) { return G->pso(n); }
+static id<MTLBuffer> mk(size_t n) { return [G->dev newBufferWithLength:std::max<size_t>(n, 16) options:MTLResourceStorageModeShared]; }
 template <class T> static id<MTLBuffer> up(const std::vector<T>& v) {
   id<MTLBuffer> b = mk(v.size() * sizeof(T));
   if (!v.empty()) memcpy(b.contents, v.data(), v.size() * sizeof(T));
   return b;
 }
-typedef id<MTLComputeCommandEncoder> Enc;
-static void B(Enc e, int i, id<MTLBuffer> b, size_t off = 0) { [e setBuffer:b offset:off atIndex:i]; }
-template <class T> static void V(Enc e, int i, const T& v) { [e setBytes:&v length:sizeof(T) atIndex:i]; }
-static void G(Enc e, int x, int y, int z, int t) { [e dispatchThreadgroups:MTLSizeMake(x, y, z) threadsPerThreadgroup:MTLSizeMake(t, 1, 1)]; }
+typedef id<MTLComputeCommandEncoder> RawEnc;
+static void B(RawEnc e, int i, id<MTLBuffer> b, size_t off = 0) { [e setBuffer:b offset:off atIndex:i]; }
+template <class T> static void V(RawEnc e, int i, const T& v) { [e setBytes:&v length:sizeof(T) atIndex:i]; }
+static void G3(RawEnc e, int x, int y, int z, int t) { [e dispatchThreadgroups:MTLSizeMake(x, y, z) threadsPerThreadgroup:MTLSizeMake(t, 1, 1)]; }
 
 static id<MTLBuffer> thr_x, thr_y;
 static const size_t THR = 256ull << 20;
-using EncFn = std::function<void(Enc)>;
+using EncFn = std::function<void(Enc&)>;
 static double median(std::vector<double> v) { std::sort(v.begin(), v.end()); return v[v.size() / 2]; }
 // In-stream cold: one command buffer of N x (256 MiB stream, call) minus one of N x (stream); per call. The call then
 // starts with a cold system-level cache, as inside a real step, without a command buffer's start-up cost.
-static void thrash(Enc e) {
+static void thrash(RawEnc e) {
   [e setComputePipelineState:pso("lmqa_thrash")];
   B(e, 0, thr_x); B(e, 1, thr_y);
   [e dispatchThreads:MTLSizeMake(THR / 16, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 }
 static double cb_time(const EncFn& f, bool conc, int iters, bool with_call) {
-  id<MTLCommandBuffer> cb = [queue commandBuffer];
-  Enc e = conc ? [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent] : [cb computeCommandEncoder];
+  id<MTLCommandBuffer> cb = [G->queue commandBuffer];
+  Enc e(*G, cb, conc);
+  e.phases_begin();  // the harness places its own barriers
   for (int i = 0; i < iters; i++) {
-    thrash(e);
-    if (conc) [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
-    if (with_call) { f(e); if (conc) [e memoryBarrierWithScope:MTLBarrierScopeBuffers]; }
+    thrash(e.e);
+    e.bar();
+    if (with_call) { f(e); e.bar(); }
   }
-  [e endEncoding];
+  e.end();
   [cb commit];
   [cb waitUntilCompleted];
   return (cb.GPUEndTime - cb.GPUStartTime) * 1e6;
@@ -111,13 +101,11 @@ static double time_cold(const EncFn& f, bool conc, int iters) {
 static double time_warm(const EncFn& f, bool conc, int iters) {
   double best = 1e30;
   for (int rep = 0; rep < 3; rep++) {
-    id<MTLCommandBuffer> cb = [queue commandBuffer];
-    Enc e = conc ? [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent] : [cb computeCommandEncoder];
-    for (int i = 0; i < iters; i++) {
-      f(e);
-      if (conc) [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
-    }
-    [e endEncoding];
+    id<MTLCommandBuffer> cb = [G->queue commandBuffer];
+    Enc e(*G, cb, conc);
+    e.phases_begin();
+    for (int i = 0; i < iters; i++) { f(e); e.bar(); }
+    e.end();
     [cb commit];
     [cb waitUntilCompleted];
     best = std::min(best, (cb.GPUEndTime - cb.GPUStartTime) * 1e6 / iters);
@@ -125,10 +113,11 @@ static double time_warm(const EncFn& f, bool conc, int iters) {
   return best;
 }
 static void run(const EncFn& f, bool conc) {
-  id<MTLCommandBuffer> cb = [queue commandBuffer];
-  Enc e = conc ? [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent] : [cb computeCommandEncoder];
+  id<MTLCommandBuffer> cb = [G->queue commandBuffer];
+  Enc e(*G, cb, conc);
+  e.phases_begin();
   f(e);
-  [e endEncoding];
+  e.end();
   [cb commit];
   [cb waitUntilCompleted];
   if (cb.error) { fprintf(stderr, "GPU error: %s\n", cb.error.localizedDescription.UTF8String); exit(1); }
@@ -136,16 +125,16 @@ static void run(const EncFn& f, bool conc) {
 
 // ---- cases
 enum Kind { GLM, G5, HYS, HYW, DSS, DSW };
-struct Case { const char* name; Kind k; int H, DK; bool qf32, of32, sink; int window, grp; float scale; int layers; };
+struct Case { const char* name; Kind k; int H, DK; bool qf32, of32, sink; int window, grp; float scale; int layers, C; };
 static const Case CASES[] = {
-    {"glm53", GLM, 64, 576, false, false, false, 0, 1, 1.f / 16.f, 78},
-    {"glm5f", G5, 64, 512, false, false, false, 0, 4, 1.f / 16.f, 11},
-    {"hy4-sparse", HYS, 32, 576, true, true, true, 0, 4, 0.0721688f, 12},
-    {"hy4-swa", HYW, 64, 576, true, true, true, 512, 1, 0.0721688f, 30},
-    {"ds-sel", DSS, 64, 512, false, false, true, 128, 1, 0.0441942f, 38},
-    {"ds-win", DSW, 64, 512, false, false, true, 128, 1, 0.0441942f, 2},
+    {"glm53", GLM, 64, 576, false, false, false, 0, 1, 1.f / 16.f, 78, 64},
+    {"glm5f", G5, 64, 512, false, false, false, 0, 4, 1.f / 16.f, 11, 64},
+    {"hy4-sparse", HYS, 32, 576, true, true, true, 0, 4, 0.0721688f, 12, 64},
+    {"hy4-swa", HYW, 64, 576, true, true, true, 512, 1, 0.0721688f, 30, 32},
+    {"ds-sel", DSS, 64, 512, false, false, true, 128, 1, 0.0441942f, 38, 32},
+    {"ds-win", DSW, 64, 512, false, false, true, 128, 1, 0.0441942f, 2, 32},
 };
-constexpr int DV = 512, BMAX = 8;
+constexpr int DV = 512, BMAX = 32;
 
 // One (case, ctx): BMAX sequences with their caches, lists and queries (row r = sequence r).
 struct Data {
@@ -166,7 +155,19 @@ struct Data {
 };
 
 static void fill_rows(std::vector<bf16>& v, size_t row0, size_t nrows, int DK, Rng& g) {
-  for (size_t i = row0 * DK; i < (row0 + nrows) * DK; i++) v[i] = f2bf(g.g());
+  if (nrows < 65536) {
+    for (size_t i = row0 * DK; i < (row0 + nrows) * DK; i++) v[i] = f2bf(g.g());
+    return;
+  }
+  // large fills: parallel, one generator per 16k-row piece seeded from g (deterministic)
+  const uint64_t seed = g.next();
+  const size_t piece = 16384, np = (nrows + piece - 1) / piece;
+  bf16* vp = v.data();
+  dispatch_apply(np, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t k) {
+    Rng h(seed + k);
+    const size_t a = (row0 + k * piece) * DK, b = (row0 + std::min(nrows, (k + 1) * piece)) * DK;
+    for (size_t i = a; i < b; i++) vp[i] = f2bf(h.g());
+  });
 }
 
 static Data make(const Case& c, int ctx) {
@@ -378,12 +379,10 @@ struct Path {
   std::function<std::vector<float>()> read;
 };
 
-static bool g_quiet = false;
-static std::vector<const char*> VARS = {"", "_r"};
 static int g_iters = 30;
 
 struct Bufs {  // per (case, ctx, B): native query and output buffers, partials
-  id<MTLBuffer> q, part_o, part_ml, out_old, out_new, out_new32, glm_part, glm_sel, glm_cnt, rpos, rseq, g5_sel, g5_sq,
+  id<MTLBuffer> q, scratch, out_old, out_new, out_new32, glm_part, glm_sel, glm_cnt, rpos, rseq, g5_sel, g5_sq,
       hy_sel, hy_selc, ds_win, ds_sel, dummy;
 };
 
@@ -418,9 +417,8 @@ static Bufs make_bufs(const Data& d, int R) {
   b.out_old = mk(outn * 4);
   b.out_new = mk(outn * 4);
   b.out_new32 = mk(outn * 4);
-  const int maxS = (2304 + 31) / 32 + 1;
-  b.part_o = mk((size_t)R * c.H * maxS * DV * 4);
-  b.part_ml = mk((size_t)R * c.H * maxS * 2 * 4);
+  const int maxS = (2304 + 15) / 16 + 1;  // any C >= 16
+  b.scratch = mk((size_t)R * c.H * maxS * (DV + 2) * 4 + 256 + (size_t)3 * R * c.H * c.DK * 2);
   std::vector<int> rpos(d.pos, d.pos + R), rseq(R);
   for (int r = 0; r < R; r++) rseq[r] = r;
   b.rpos = up(rpos);
@@ -454,37 +452,41 @@ static Path old_path(const Data& d, Bufs& b, int R) {
     const int S = std::max(1, std::min({64, (256 + R - 1) / R, (d.ctx + 15) / 16, std::max(R, 256) / R}));
     GlmArgs ga{};
     ga.T = R; ga.max_blocks = d.bsa; ga.scale = c.scale;
-    p.enc = [=, &d](Enc e) {
+    p.enc = [=, &d](Enc& en) {
+      RawEnc e = en.e;
       [e setComputePipelineState:pso("glm_attn_mma")];
       B(e, 0, b.q); B(e, 1, d.bA); B(e, 2, b.glm_sel); B(e, 3, b.glm_cnt); B(e, 4, b.glm_part); B(e, 5, d.bbta);
       B(e, 6, b.rpos); B(e, 7, b.rseq); V(e, 8, ga); V(e, 9, S);
-      G(e, R, S, 1, 1024);
+      G3(e, R, S, 1, 1024);
       [e setComputePipelineState:pso("glm_attn_comb")];
       B(e, 0, b.glm_part); B(e, 1, b.out_old); V(e, 2, S);
       [e dispatchThreads:MTLSizeMake(512, c.H, R) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     };
   } else if (c.k == G5) {
     G5Step st{R, R, 0, c.H, d.bsa * 32, d.capP, c.scale};
-    p.enc = [=, &d](Enc e) {
+    p.enc = [=, &d](Enc& en) {
+      RawEnc e = en.e;
       [e setComputePipelineState:pso("g5s_mla_mq")];
       B(e, 0, b.q); B(e, 1, d.bA); B(e, 2, b.out_old); B(e, 3, b.g5_sel); B(e, 4, b.rseq); B(e, 5, b.rpos); B(e, 6, b.g5_sq);
       V(e, 7, st);
-      G(e, R, c.H / 8, 1, 256);
+      G3(e, R, c.H / 8, 1, 256);
     };
   } else if (c.k == HYS || c.k == HYW) {
     HyMla ha{R, c.H, 128, 64, 128, 512, c.k == HYW ? 1 : 2, c.window, d.hy_ss, 0, c.scale};
     HyStep hs{R, R, d.bsa, 0};
-    p.enc = [=, &d](Enc e) {
+    p.enc = [=, &d](Enc& en) {
+      RawEnc e = en.e;
       [e setComputePipelineState:pso("hy_lmqa")];
       B(e, 0, b.q); B(e, 1, d.bA); B(e, 2, b.out_old); B(e, 3, d.bsinks); B(e, 4, b.rseq); B(e, 5, b.rpos); B(e, 6, d.bbta);
       B(e, 7, b.hy_sel); B(e, 8, b.hy_selc); V(e, 9, ha); V(e, 10, hs);
-      G(e, c.H, R, 1, 256);
+      G3(e, c.H, R, 1, 256);
     };
   } else {
     p.conc = R > 1;
     const bool sel = c.k == DSS;
     const size_t gcap = (size_t)d.bsb * 32;
-    p.enc = [=, &d](Enc e) {
+    p.enc = [=, &d](Enc& en) {
+      RawEnc e = en.e;
       [e setComputePipelineState:pso("ds_attn3")];
       for (int r = 0; r < R; r++) {
         DsAttn2Args aa{c.H, 512, 128, sel ? 512 : 0, d.pos[r], d.ds_wbase[r], c.scale};
@@ -493,7 +495,7 @@ static Path old_path(const Data& d, Bufs& b, int R) {
         B(e, 3, d.bsinks); B(e, 4, b.out_old, (size_t)r * c.H * 512 * 2);
         if (sel) B(e, 5, b.ds_sel, (size_t)r * 512 * 4); else B(e, 5, b.dummy);
         V(e, 6, aa);
-        G(e, (c.H + 7) / 8, 1, 1, 256);
+        G3(e, (c.H + 7) / 8, 1, 1, 256);
       }
     };
   }
@@ -508,34 +510,39 @@ static int max_keys(const Data& d, int R) {
   return m;
 }
 
-static Path new_path(const Data& d, Bufs& b, int R, int HG, int C, bool f32out, const char* var = "") {
+static ops::LmqaShape shape_of(const Case& c, bool f32out) {
+  ops::LmqaShape s;
+  s.H = c.H; s.DK = c.DK; s.DV = DV;
+  s.q_f32 = c.qf32; s.out_f32 = f32out || c.of32; s.sinks = c.sink;
+  s.window = c.window; s.grp = c.grp; s.scale = c.scale; s.C = c.C;
+  return s;
+}
+
+// The new kernels through LatentMqaDecode with an explicit plan.
+static Path new_path(const Data& d, Bufs& b, int R, const ops::LatentMqaDecode& dec, const ops::LmqaPlan& pl, bool f32out) {
   const Case& c = *d.c;
   Path p;
   const bool hr = c.k == G5 && !f32out;
   const bool of32 = f32out || c.of32;
-  LmqaArgs a{};
-  a.R = R; a.H = c.H; a.C = C; a.S = (max_keys(d, R) + C - 1) / C;
-  a.q_rs = hr || c.k == G5 ? 512 : c.H * c.DK;
-  a.q_hs = c.k == G5 ? R * 512 : c.DK;
-  a.o_rs = hr ? 512 : c.H * DV;
-  a.o_hs = hr ? R * DV : DV;
-  a.window = c.window; a.grp = c.grp; a.list_stride = d.ls; a.bsa = d.bsa; a.bsb = d.bsb; a.scale = c.scale;
-  char sn[64], cn[64];
-  snprintf(sn, sizeof sn, "lmqa_split_h%d_d%d_%s%s", HG, c.DK, c.qf32 ? "f" : "b", var);
-  snprintf(cn, sizeof cn, "lmqa_combine_%s_s%d", of32 ? "f" : "b", c.sink ? 1 : 0);
+  ops::LmqaIO io;
+  io.q = BufRef(b.q);
+  io.q_rs = c.k == G5 ? 512 : c.H * c.DK;
+  io.q_hs = c.k == G5 ? R * 512 : c.DK;
+  io.cache_a = BufRef(d.bA); io.bt_a = BufRef(d.bbta); io.bs_a = d.bsa;
+  io.cache_b = BufRef(d.bB); io.bt_b = BufRef(d.bbtb); io.bs_b = d.bsb;
+  io.list = BufRef(d.blist); io.count = BufRef(d.bcnt); io.list_stride = d.ls;
+  io.row_seq = BufRef(b.rseq); io.row_pos = BufRef(b.rpos);
+  if (c.sink) io.sinks = BufRef(d.bsinks);
   id<MTLBuffer> out = f32out ? b.out_new32 : b.out_new;
-  const std::string sname = sn, cname = cn;
+  io.out = BufRef(out);
+  io.o_rs = hr ? 512 : c.H * DV;
+  io.o_hs = hr ? R * DV : DV;
+  io.scratch = BufRef(b.scratch);
+  if (pl.scratch_bytes > b.scratch.length) { fprintf(stderr, "scratch too small\n"); exit(1); }
   p.out = out;
   p.out_bytes = (size_t)R * c.H * DV * (of32 ? 4 : 2);
-  p.enc = [=, &d](Enc e) {
-    [e setComputePipelineState:pso(sname)];
-    B(e, 0, b.q); B(e, 1, d.bA); B(e, 2, d.bB); B(e, 3, d.blist); B(e, 4, b.rseq); B(e, 5, b.rpos); B(e, 6, d.bcnt);
-    B(e, 7, d.bbta); B(e, 8, d.bbtb); B(e, 9, b.part_o); B(e, 10, b.part_ml); V(e, 11, a);
-    G(e, a.S, c.H / HG, R, 16 * HG);
-    [e setComputePipelineState:pso(cname)];
-    B(e, 0, b.part_o); B(e, 1, b.part_ml); B(e, 2, d.bsinks); B(e, 3, out); V(e, 4, a);
-    G(e, c.H, R, 1, 128);
-  };
+  const ops::LatentMqaDecode* dp = &dec;
+  p.enc = [=](Enc& e) { dp->encode(e, pl, io); };
   p.read = [=]() { return read_out(out, of32, R, c.H, hr); };
   return p;
 }
@@ -559,120 +566,123 @@ static std::vector<int> parse_list(const char* s) {
   for (const char* p = s; *p;) { v.push_back(atoi(p)); while (*p && *p != ',') p++; if (*p) p++; }
   return v;
 }
+static std::vector<std::string> parse_names(const char* s) {
+  std::vector<std::string> v;
+  std::string cur;
+  for (const char* p = s;; p++) {
+    if (*p == ',' || !*p) { if (!cur.empty()) v.push_back(cur); cur.clear(); if (!*p) break; }
+    else cur += *p;
+  }
+  return v;
+}
+
+struct Variant { int path, HG, qreg, pf; std::string name; };
 
 int main(int argc, char** argv) {
   @autoreleasepool {
     const char* libpath = "build/lmqa.metallib";
-    std::vector<int> ctxs = {2048, 16384, 65536}, Bs = {1, 8};
-    std::vector<std::string> only;
-    bool sweep = false;
-    int Cfix = 0, HGfix = 0;
+    std::vector<int> ctxs = {2048, 16384, 65536}, Bs = {1, 8, 16, 32}, HGs = {16, 32, 64}, PFs = {0, 1};
+    std::vector<std::string> only, paths = {"f32", "nax"};
+    bool timing = true, old = true;
+    int Cfix = 0;
     for (int i = 1; i < argc; i++) {
       std::string a = argv[i];
       if (a == "--ctx") ctxs = parse_list(argv[++i]);
       else if (a == "--b") Bs = parse_list(argv[++i]);
-      else if (a == "--case") { const char* s = argv[++i]; std::string cur; for (const char* p = s;; p++) { if (*p == ',' || !*p) { only.push_back(cur); cur.clear(); if (!*p) break; } else cur += *p; } }
-      else if (a == "--sweep") sweep = true;
+      else if (a == "--case") only = parse_names(argv[++i]);
+      else if (a == "--paths") paths = parse_names(argv[++i]);
+      else if (a == "--HG") HGs = parse_list(argv[++i]);
+      else if (a == "--pf") PFs = parse_list(argv[++i]);
       else if (a == "--C") Cfix = atoi(argv[++i]);
-      else if (a == "--HG") HGfix = atoi(argv[++i]);
-      else if (a == "--qreg") VARS = {atoi(argv[++i]) ? "_r" : ""};
       else if (a == "--iters") g_iters = atoi(argv[++i]);
+      else if (a == "--no-time") timing = false;
+      else if (a == "--no-old") old = false;
       else libpath = argv[i];
     }
-    dev = MTLCreateSystemDefaultDevice();
-    queue = [dev newCommandQueue];
-    NSError* err = nil;
-    lib = [dev newLibraryWithURL:[NSURL fileURLWithPath:[NSString stringWithUTF8String:libpath]] error:&err];
-    if (!lib) { fprintf(stderr, "metallib: %s\n", err.localizedDescription.UTF8String); return 1; }
+    for (int b : Bs) if (b < 1 || b > BMAX) { fprintf(stderr, "B must be 1..%d\n", BMAX); return 1; }
+    G = new Gpu(libpath);
+    const bool want_nax = std::find(paths.begin(), paths.end(), "nax") != paths.end();
     thr_x = mk(THR); thr_y = mk(THR);
-    printf("# lmqa_bench on %s\n", dev.name.UTF8String);
-    printf("| case | ctx | B | keys | old us cold | old us warm | new HG,C | new us cold | new us warm | split-only warm | speedup cold | old max abs | old max rel | new max abs | new max rel | new f32 max abs | new f32 max rel | old det | new det | new B1==B8 row0 | HG-inv |\n");
-    printf("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n");
-    for (const Case& c : CASES) {
-      if (!only.empty() && std::find(only.begin(), only.end(), c.name) == only.end()) continue;
+    printf("# lmqa_bench on %s (%d GPU cores, neural accelerators: %s)\n", G->dev.name.UTF8String, G->cores, G->nax ? "yes" : "no");
+    if (want_nax && !G->nax) printf("# no neural accelerators: the NAX path is skipped, only the fp32 path runs\n");
+    printf("| case | ctx | B | keys | impl | C | us cold | us warm | max abs | max rel | f32-out max rel | det | inv |\n");
+    printf("|---|---|---|---|---|---|---|---|---|---|---|---|---|\n");
+    std::vector<std::string> inv_fail;
+    long inv_checked = 0;
+    for (const Case& c0 : CASES) {
+      if (!only.empty() && std::find(only.begin(), only.end(), c0.name) == only.end()) continue;
+      Case c = c0;
+      if (Cfix) c.C = Cfix;
+      ops::LatentMqaDecode dec(*G, shape_of(c, false), ops::LmqaPolicy::Fastest);
+      ops::LatentMqaDecode dec32(*G, shape_of(c, true), ops::LmqaPolicy::Fastest);
+      std::vector<Variant> vars;
+      for (const std::string& pn : paths) {
+        const int path = pn == "nax" ? 1 : 0;
+        if (path == 1 && !G->nax) continue;
+        for (int hg : HGs) {
+          if (hg > c.H || (path == 1 && hg > 32)) continue;
+          for (int qr = 0; qr < (path ? 1 : 2); qr++)
+            for (int pf : PFs) {
+              char nm[48];
+              snprintf(nm, sizeof nm, "%s HG%d%s%s", path ? "nax" : "f32", hg, qr ? "_r" : "", pf ? "_p" : "");
+              vars.push_back({path, hg, qr, pf, nm});
+            }
+        }
+      }
       for (int ctx : ctxs) {
         Data d = make(c, ctx);
-        std::vector<uint8_t> row0_b1;  // new kernel row 0 output at B = 1 (f32 out)
+        d.c = &c;
+        std::map<std::string, std::vector<std::vector<uint8_t>>> rows;  // path -> row -> f32-out bytes
         for (int R : Bs) {
           Bufs b = make_bufs(d, R);
           std::vector<double> ref = reference(d, R);
           const int nk = max_keys(d, R);
-          Path po = old_path(d, b, R);
-          const bool odet = same_twice(po);
-          Err eo = compare(po.read(), ref, R, c.H);
-          const double oc = time_cold(po.enc, po.conc, g_iters), ow = time_warm(po.enc, po.conc, 50);
-          // candidate configurations
-          std::vector<int> HGs, Cs;
-          for (int hg : {8, 16, 32, 64}) if (hg <= c.H && (!HGfix || hg == HGfix)) HGs.push_back(hg);
-          if (Cfix) Cs = {Cfix}; else if (sweep) Cs = {32, 64, 128, 256}; else Cs = {64};
-          struct Res { int HG, C; const char* var; double cold, warm; Err e, e32; bool det, inv; };
-          std::vector<Res> res;
-          for (int C : Cs) {
-            std::vector<uint8_t> first;
-            for (int hgv = 0; hgv < (int)HGs.size() * (int)VARS.size(); hgv++) {
-              const int hg = HGs[hgv / VARS.size()];
-              const char* var = VARS[hgv % VARS.size()];
-              char sn[64];
-              snprintf(sn, sizeof sn, "lmqa_split_h%d_d%d_%s%s", hg, c.DK, c.qf32 ? "f" : "b", var);
-              if ((int)pso(sn).maxTotalThreadsPerThreadgroup < 16 * hg) {
-                fprintf(stderr, "  %s: max %d threads < %d, skipped\n", sn, (int)pso(sn).maxTotalThreadsPerThreadgroup, 16 * hg);
-                continue;
-              }
-              Path pn = new_path(d, b, R, hg, C, false, var), p32 = new_path(d, b, R, hg, C, true, var);
-              Res x{hg, C, var, 0, 0, {}, {}, false, true};
-              x.det = same_twice(pn) && same_twice(p32);
-              x.e = compare(pn.read(), ref, R, c.H);
-              x.e32 = compare(p32.read(), ref, R, c.H);
-              std::vector<uint8_t> s = snap(p32);
-              if (first.empty()) first = s; else x.inv = s == first;
-              x.cold = time_cold(pn.enc, false, g_iters);
-              x.warm = time_warm(pn.enc, false, 50);
-              res.push_back(x);
-              if (sweep && !g_quiet)
-                fprintf(stderr, "  %s ctx %d B %d HG %d%s C %d: cold %.1f warm %.1f us, rel %.2e det %d inv %d\n", c.name, ctx, R, hg, var, C,
-                        x.cold, x.warm, x.e32.rel, x.det, x.inv);
+          if (old) {
+            Path po = old_path(d, b, R);
+            const bool odet = same_twice(po);
+            Err eo = compare(po.read(), ref, R, c.H);
+            double oc = 0, ow = 0;
+            if (timing) { oc = time_cold(po.enc, po.conc, g_iters); ow = time_warm(po.enc, po.conc, 50); }
+            printf("| %s | %d | %d | %d | old | - | %.1f | %.1f | %.2e | %.2e | - | %s | - |\n", c.name, ctx, R, nk, oc, ow,
+                   eo.abs, eo.rel, odet ? "yes" : "NO");
+            fflush(stdout);
+          }
+          for (const Variant& v : vars) {
+            const ops::LmqaPlan pl = dec.plan(R, nk, v.path, v.HG, v.qreg, v.pf), pl32 = dec32.plan(R, nk, v.path, v.HG, v.qreg, v.pf);
+            Path pn = new_path(d, b, R, dec, pl, false), p32 = new_path(d, b, R, dec32, pl32, true);
+            const bool det = same_twice(pn) && same_twice(p32);
+            const Err e = compare(pn.read(), ref, R, c.H), e32 = compare(p32.read(), ref, R, c.H);
+            // invariance: each row's f32-out bytes equal every other run of the same path (any B, HG, QREG)
+            const std::string key = v.path ? "nax" : "f32";
+            auto& rv = rows[key];
+            if (rv.empty()) rv.resize(BMAX);
+            const size_t rb = (size_t)c.H * DV * 4;
+            bool inv = true;
+            for (int r = 0; r < R; r++) {
+              std::vector<uint8_t> x((uint8_t*)p32.out.contents + r * rb, (uint8_t*)p32.out.contents + (r + 1) * rb);
+              if (rv[r].empty()) rv[r] = x;
+              else { inv_checked++; if (rv[r] != x) inv = false; }
             }
+            if (!inv) {
+              char m[160];
+              snprintf(m, sizeof m, "%s ctx %d B %d %s", c.name, ctx, R, v.name.c_str());
+              inv_fail.push_back(m);
+            }
+            double tc = 0, tw = 0;
+            if (timing) { tc = time_cold(pn.enc, false, g_iters); tw = time_warm(pn.enc, false, 50); }
+            printf("| %s | %d | %d | %d | %s | %d | %.1f | %.1f | %.2e | %.2e | %.2e | %s | %s |\n", c.name, ctx, R, nk,
+                   v.name.c_str(), c.C, tc, tw, e.abs, e.rel, e32.rel, det ? "yes" : "NO", inv ? "yes" : "NO");
+            fflush(stdout);
           }
-          bool inv_all = true;
-          for (auto& x : res) inv_all = inv_all && x.inv;
-          const Res* best = &res[0];
-          for (auto& x : res) if (x.cold < best->cold) best = &x;
-          double split_warm = 0;
-          {  // split kernel alone (warm), to show the combine's share
-            Path pn = new_path(d, b, R, best->HG, best->C, false);
-            char sn[64];
-            snprintf(sn, sizeof sn, "lmqa_split_h%d_d%d_%s%s", best->HG, c.DK, c.qf32 ? "f" : "b", best->var);
-            const std::string sname = sn;
-            LmqaArgs a{};
-            a.R = R; a.H = c.H; a.C = best->C; a.S = (nk + best->C - 1) / best->C;
-            a.q_rs = c.k == G5 ? 512 : c.H * c.DK; a.q_hs = c.k == G5 ? R * 512 : c.DK;
-            a.window = c.window; a.grp = c.grp; a.list_stride = d.ls; a.bsa = d.bsa; a.bsb = d.bsb; a.scale = c.scale;
-            const int HG = best->HG;
-            EncFn f = [=, &d](Enc e) {
-              [e setComputePipelineState:pso(sname)];
-              B(e, 0, b.q); B(e, 1, d.bA); B(e, 2, d.bB); B(e, 3, d.blist); B(e, 4, b.rseq); B(e, 5, b.rpos); B(e, 6, d.bcnt);
-              B(e, 7, d.bbta); B(e, 8, d.bbtb); B(e, 9, b.part_o); B(e, 10, b.part_ml); V(e, 11, a);
-              G(e, a.S, c.H / HG, R, 16 * HG);
-            };
-            split_warm = time_warm(f, false, 50);
-          }
-          // batch invariance at the best config's C (f32 output, row 0)
-          std::string binv = "-";
-          {
-            Path p32 = new_path(d, b, R, best->HG, Cfix ? Cfix : 64, true);
-            run(p32.enc, false);
-            std::vector<uint8_t> r0((uint8_t*)p32.out.contents, (uint8_t*)p32.out.contents + (size_t)c.H * DV * 4);
-            if (R == 1) row0_b1 = r0;
-            else if (!row0_b1.empty()) binv = r0 == row0_b1 ? "yes" : "NO";
-          }
-          printf("| %s | %d | %d | %d | %.1f | %.1f | %d%s,%d | %.1f | %.1f | %.1f | %.1fx | %.2e | %.2e | %.2e | %.2e | %.2e | %.2e | %s | %s | %s | %s |\n",
-                 c.name, ctx, R, nk, oc, ow, best->HG, best->var, best->C, best->cold, best->warm, split_warm, oc / best->cold, eo.abs, eo.rel,
-                 best->e.abs, best->e.rel, best->e32.abs, best->e32.rel, odet ? "yes" : "NO", best->det ? "yes" : "NO",
-                 binv.c_str(), inv_all ? "yes" : "NO");
-          fflush(stdout);
         }
       }
     }
+    int nax_psos = 0;
+    for (auto& [k, v] : G->psos) if (k.find("nax") != std::string::npos || k.find("qsplit") != std::string::npos) nax_psos++;
+    printf("\n# invariance: %ld row comparisons (same path, any B / HG / QREG), %zu mismatching variants%s\n", inv_checked,
+           inv_fail.size(), inv_fail.empty() ? "" : ":");
+    for (auto& m : inv_fail) printf("#   %s\n", m.c_str());
+    printf("# NAX pipelines created: %d\n", nax_psos);
   }
   return 0;
 }

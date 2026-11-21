@@ -1,16 +1,10 @@
-// LatentMqa decode (prototype, branch lmqa, 21 Nov 2026; refactor/02-ops-kernels.md §2.5, P25 decode path).
+// LatentMqa decode, fp32 path (branch lmqa, 21 Nov 2026; refactor/02-ops-kernels.md §2.5, P25 decode path).
 //
 // Multi-query attention over one shared latent row per token: H query heads, one key row of width DK (512, or 512
 // latent + 64 rope = 576) per token, values = the first DV (512) columns of the same row. One kernel family for
 // GLM-5.3 (glm_attn_mma), GLM-5.3-Flash (g5s_mla_mq), Hy4 (hy_lmqa, sparse + SWA) and DeepSeek V4.1 (ds_attn3).
 //
-// Key set of row r (the same for every head), in this order:
-//   1. window part on cache A: positions lo .. pos, lo = max(0, pos - window + 1) when window > 0, else 0 .. pos when
-//      the row has no list (cnt[r] < 0: dense), else none;
-//   2. list part on cache B: cnt[r] keys; key j is position grp * list[r][j / grp] + j % grp (grp 1: positions or
-//      compressed rows; grp 4: pooled groups, the query's partial group last). A list entry < 0 is a masked key.
-// Caches A and B are paged: row of (seq, p) = bt[seq * bs + p / 32] * 32 + p % 32 (an unpaged cache is one table of
-// consecutive blocks). They may be the same buffer.
+// Key set, caches and the argument block: lmqa_common.h. The NAX variant (tensor units, B >= 8): latent_mqa_nax.metal.
 //
 // Split-K (flash-decoding): the key list is cut into fixed chunks of C keys (C % 16 == 0, independent of the batch
 // and of the grid), one threadgroup per (chunk, group of HG heads, row). A threadgroup stages 16 keys at a time in
@@ -24,43 +18,7 @@
 // Exact class: bf16 inputs (and f32 queries) are widened exactly to fp32; scores, P and P.V accumulate in fp32; no
 // atomics; every reduction has a fixed order. The output bits depend only on the inputs and C (not on HG, the batch,
 // the grid or the run), so results are run-to-run and batch invariant for a fixed C.
-#include <metal_stdlib>
-using namespace metal;
-
-struct LmqaArgs {
-  int R, H;            // rows, query heads
-  int S, C;            // chunks in the grid (ceil(max keys / C)), keys per chunk (multiple of 16, <= 256)
-  int q_rs, q_hs;      // query element strides: row, head
-  int o_rs, o_hs;      // output element strides: row, head (lmqa_combine)
-  int window, grp;     // window on cache A (0: dense when no list), list group size
-  int list_stride;     // list entries per row
-  int bsa, bsb;        // block-table row strides of caches A and B (blocks per sequence)
-  float scale;         // score scale
-};
-
-constant constexpr int LKB = 16;   // keys per block
-constant constexpr int LMAXC = 256;
-
-inline void lmqa_counts(constant LmqaArgs& a, int pos, int cnt, thread int& lo, thread int& nw, thread int& nl) {
-  nl = max(cnt, 0);
-  lo = 0;
-  nw = 0;
-  if (a.window > 0) { lo = max(0, pos - a.window + 1); nw = pos - lo + 1; }
-  else if (cnt < 0) nw = pos + 1;
-}
-
-// Row index of key j as 2 * cache row + (0: A, 1: B); -1 masked.
-inline int lmqa_key(constant LmqaArgs& a, int r, int seq, int j, int lo, int nw, device const int* list,
-                    device const int* bta, device const int* btb) {
-  if (j < nw) {
-    const int p = lo + j;
-    return 2 * (bta[seq * a.bsa + (p >> 5)] * 32 + (p & 31));
-  }
-  const int jj = j - nw, e = list[(size_t)r * a.list_stride + jj / a.grp];
-  if (e < 0) return -1;
-  const int p = e * a.grp + jj % a.grp;
-  return 2 * (btb[seq * a.bsb + (p >> 5)] * 32 + (p & 31)) + 1;
-}
+#include "lmqa_common.h"
 
 // MLX steel 8 x 8 fragment layout: lane holds (row fm, columns fn, fn + 1).
 inline short2 lmqa_frag(ushort lane) {
@@ -71,7 +29,7 @@ inline short2 lmqa_frag(ushort lane) {
 // Threadgroup = HG / 2 simdgroups (16 * HG threads). grid threadgroups (S, H / HG, R). QREG: the simdgroup's query
 // fragments (DK / 16 x 2 floats a lane) stay in registers instead of being re-read from device memory per key block;
 // the same arithmetic, so the same bits.
-template <int HG, int DK, int DV, typename QT, bool QREG>
+template <int HG, int DK, int DV, typename QT, bool QREG, bool PF>
 kernel void lmqa_split(device const QT* Q [[buffer(0)]], device const bfloat* ca [[buffer(1)]],
                        device const bfloat* cb [[buffer(2)]], device const int* list [[buffer(3)]],
                        device const int* rseq [[buffer(4)]], device const int* rpos [[buffer(5)]],
@@ -104,6 +62,11 @@ kernel void lmqa_split(device const QT* Q [[buffer(0)]], device const bfloat* ca
   }
   for (int j = tid; j < k1 - k0; j += NT) krow[j] = lmqa_key(a, r, seq, k0 + j, lo, nw, list, bta, btb);
   if (tid < (uint)HG) { sM[tid] = -INFINITY; sL[tid] = 0.f; }
+  LmqaPrefetch<DK, NT> pf;  // PF: the next block's keys are fetched into registers while this one is computed
+  if (PF) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    pf.fetch(krow, min(LKB, k1 - k0), ca, cb, tid);
+  }
 
   const short2 fc = lmqa_frag(lane);
   const short fn = fc.x, fm = fc.y;
@@ -121,17 +84,10 @@ kernel void lmqa_split(device const QT* Q [[buffer(0)]], device const bfloat* ca
   for (int base = k0; base < k1; base += LKB) {
     const int nb = min(LKB, k1 - base);
     threadgroup_barrier(mem_flags::mem_threadgroup);  // krow ready / previous block consumed
-    for (int e = tid; e < LKB * DK / 8; e += NT) {  // 16-byte loads; masked or missing keys are zero
-      const int kk = e / (DK / 8), c8 = e % (DK / 8);
-      const int kr = kk < nb ? krow[base - k0 + kk] : -1;
-      uint4 v = uint4(0);
-      if (kr >= 0) {
-        device const bfloat* src = ((kr & 1) ? cb : ca) + (size_t)(kr >> 1) * DK;
-        v = ((device const uint4*)src)[c8];
-      }
-      ksv[kk * (KS / 8) + c8] = v;
-    }
+    if (PF) pf.template store<KS>(ksv, tid);
+    else lmqa_stage<DK, KS, NT>(ksv, krow + (base - k0), nb, ca, cb, tid);  // masked or missing keys are zero
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (PF && base + LKB < k1) pf.fetch(krow + (base + LKB - k0), min(LKB, k1 - base - LKB), ca, cb, tid);
     {  // S partial: heads sht*8.., keys skt*8.., dims [hf * DH, +DH)
       simdgroup_matrix<float, 8, 8> acc(0), A, B;
       threadgroup const bfloat* kp0 = ks + (skt * 8 + fn) * KS + hf * DH;
@@ -199,11 +155,12 @@ kernel void lmqa_split(device const QT* Q [[buffer(0)]], device const bfloat* ca
   if (tid < (uint)HG) { ml[(size_t)tid * a.S * 2] = sM[tid]; ml[(size_t)tid * a.S * 2 + 1] = sL[tid]; }
 }
 
-#define LMQA_SPLIT1(hg, dk, qt, qn, qr, rn)                                                                            \
-  template [[host_name("lmqa_split_h" #hg "_d" #dk "_" qn rn)]] kernel void lmqa_split<hg, dk, 512, qt, qr>(          \
+#define LMQA_SPLIT2(hg, dk, qt, qn, qr, rn, pf, pn)                                                                    \
+  template [[host_name("lmqa_split_h" #hg "_d" #dk "_" qn rn pn)]] kernel void lmqa_split<hg, dk, 512, qt, qr, pf>(   \
       device const qt*, device const bfloat*, device const bfloat*, device const int*, device const int*,              \
       device const int*, device const int*, device const int*, device const int*, device float*, device float*,       \
       constant LmqaArgs&, uint3, uint, uint, uint);
+#define LMQA_SPLIT1(hg, dk, qt, qn, qr, rn) LMQA_SPLIT2(hg, dk, qt, qn, qr, rn, false, "") LMQA_SPLIT2(hg, dk, qt, qn, qr, rn, true, "_p")
 #define LMQA_SPLIT(hg, dk, qt, qn) LMQA_SPLIT1(hg, dk, qt, qn, false, "") LMQA_SPLIT1(hg, dk, qt, qn, true, "_r")
 #define LMQA_SPLIT_HG(dk, qt, qn) LMQA_SPLIT(8, dk, qt, qn) LMQA_SPLIT(16, dk, qt, qn) LMQA_SPLIT(32, dk, qt, qn) LMQA_SPLIT(64, dk, qt, qn)
 LMQA_SPLIT_HG(512, bfloat, "b")
