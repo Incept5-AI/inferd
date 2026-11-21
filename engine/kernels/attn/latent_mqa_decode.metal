@@ -84,8 +84,10 @@ kernel void lmqa_split(device const QT* Q [[buffer(0)]], device const bfloat* ca
   constexpr int DH = DK / 2;            // dims per S half
   constexpr int VT = DV / 32;           // O tiles per simdgroup (4 simdgroups per head tile, DV / 4 dims each)
   static_assert(HG % 8 == 0 && DK % 16 == 0 && DV % 32 == 0, "shape");
-  threadgroup uint4 ksv[LKB * DK / 8];  // 16 key rows, bf16
-  threadgroup float sS[2][HG][LKB];     // partial scores per dim half; sS[0] then holds P
+  constexpr int KS = DK + 8;            // staged row stride (bf16): +16 bytes so the 16 rows fall in different banks
+  constexpr int SP = LKB + 1;           // score row stride (floats), padded for the same reason
+  threadgroup uint4 ksv[LKB * KS / 8];  // 16 key rows, bf16
+  threadgroup float sS[2][HG][SP];      // partial scores per dim half; sS[0] then holds P
   threadgroup float sM[HG], sL[HG], sAl[HG];
   threadgroup int krow[LMAXC];
   threadgroup const bfloat* ks = (threadgroup const bfloat*)ksv;
@@ -127,13 +129,13 @@ kernel void lmqa_split(device const QT* Q [[buffer(0)]], device const bfloat* ca
         device const bfloat* src = ((kr & 1) ? cb : ca) + (size_t)(kr >> 1) * DK;
         v = ((device const uint4*)src)[c8];
       }
-      ksv[e] = v;
+      ksv[kk * (KS / 8) + c8] = v;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     {  // S partial: heads sht*8.., keys skt*8.., dims [hf * DH, +DH)
       simdgroup_matrix<float, 8, 8> acc(0), A, B;
-      threadgroup const bfloat* kp0 = ks + (skt * 8 + fn) * DK + hf * DH;
-      threadgroup const bfloat* kp1 = kp0 + DK;
+      threadgroup const bfloat* kp0 = ks + (skt * 8 + fn) * KS + hf * DH;
+      threadgroup const bfloat* kp1 = kp0 + KS;
       for (int d = 0; d < DH; d += 8) {
         if (QREG) {
           A.thread_elements()[0] = qreg[d / 8][0];
@@ -176,11 +178,11 @@ kernel void lmqa_split(device const QT* Q [[buffer(0)]], device const bfloat* ca
         const int dd = oq * (DV / 4) + i * 8;
         O[i].thread_elements()[0] *= al;
         O[i].thread_elements()[1] *= al;
-        V.thread_elements()[0] = float(ks[fm * DK + dd + fn]);
-        V.thread_elements()[1] = float(ks[fm * DK + dd + fn + 1]);
+        V.thread_elements()[0] = float(ks[fm * KS + dd + fn]);
+        V.thread_elements()[1] = float(ks[fm * KS + dd + fn + 1]);
         simdgroup_multiply_accumulate(O[i], P0, V, O[i]);
-        V.thread_elements()[0] = float(ks[(8 + fm) * DK + dd + fn]);
-        V.thread_elements()[1] = float(ks[(8 + fm) * DK + dd + fn + 1]);
+        V.thread_elements()[0] = float(ks[(8 + fm) * KS + dd + fn]);
+        V.thread_elements()[1] = float(ks[(8 + fm) * KS + dd + fn + 1]);
         simdgroup_multiply_accumulate(O[i], P1, V, O[i]);
       }
     }
