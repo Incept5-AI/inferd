@@ -2,7 +2,7 @@
 // ds_hc_expand) on deterministic streams [T, 4, H] and sublayer output f [T, H]; writes inputs and outputs for
 // tools/ds_hctest.py (the MLX reference's HyperConnection / _collapse / _expand).
 #include <fstream>
-#include "../src/gpu.h"
+#include "../src/backend/metal/gpu.h"
 #include "../src/weights.h"
 
 int main(int argc, char** argv) {

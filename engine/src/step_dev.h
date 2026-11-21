@@ -11,7 +11,7 @@
 #include <cstring>
 #include "core/config.h"
 #include "core/step.h"
-#include "gpu.h"
+#include "backend/metal/gpu.h"
 
 constexpr int kVTopShards = 64;  // verify rows' sharded top-16 (speculative sampling)
 

@@ -10,7 +10,7 @@
 //   own linears for W4A8) and runs them over a hidden-state buffer the drafter owns, inside the step's command buffer.
 //   The drafter (models/qwen4/mtp.h) never encodes a target layer itself.
 #pragma once
-#include "../gpu.h"
+#include "../backend/metal/gpu.h"
 #include "../weights.h"
 #include "../models/qwen35/layer.h"
 

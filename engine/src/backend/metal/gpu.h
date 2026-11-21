@@ -9,7 +9,7 @@
 #include <string>
 #include <chrono>
 #include <vector>
-#include "core/config.h"
+#include "../../core/config.h"
 
 struct Gpu {
   id<MTLDevice> dev;

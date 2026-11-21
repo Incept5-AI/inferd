@@ -1,7 +1,7 @@
 // disp_test: GPU cost of a chain of N tiny dependent dispatches in one compute encoder (how much each kernel
 // boundary costs when a step is ~1,400 small kernels): serial encoder vs a concurrent one with a buffer barrier
 // between dispatches. usage: disp_test [N=1000]
-#include "../src/gpu.h"
+#include "../src/backend/metal/gpu.h"
 #include <chrono>
 int main(int argc, char** argv) {
   int N = argc > 1 ? atoi(argv[1]) : 1000;

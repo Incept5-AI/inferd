@@ -1,6 +1,6 @@
 // disp_lat <n>: time n dependent tiny dispatches (scale_rows on 2,560 values) in one command buffer, serial vs
 // concurrent encoder: the fixed cost per dispatch that bounds small-model decode steps.
-#include "../src/gpu.h"
+#include "../src/backend/metal/gpu.h"
 int main(int argc, char** argv) {
   @autoreleasepool {
     Gpu g("build/core.metallib");

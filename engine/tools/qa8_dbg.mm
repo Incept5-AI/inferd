@@ -1,6 +1,6 @@
 // qa8_dbg <M> <N> <K> [WM WN] [rf]: random flipped 4-bit weights + bf16 activations; qa8_quant + qa8 GEMM (float out);
 // compare to a CPU reference computed from the same int8 activations (exact up to fp32 rounding) and to bf16 math.
-#include "../src/gpu.h"
+#include "../src/backend/metal/gpu.h"
 #include <random>
 #include <vector>
 static float bf(uint16_t u) { uint32_t x = (uint32_t)u << 16; float f; memcpy(&f, &x, 4); return f; }

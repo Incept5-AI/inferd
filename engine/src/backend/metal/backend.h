@@ -11,7 +11,7 @@
 #include <optional>
 #include <string>
 #include "../../core/backend.h"
-#include "../../gpu.h"
+#include "gpu.h"
 
 namespace metal {
 

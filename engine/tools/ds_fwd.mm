@@ -10,7 +10,7 @@
 #include <cmath>
 #include <fstream>
 #include <sstream>
-#include "../src/gpu.h"
+#include "../src/backend/metal/gpu.h"
 #include "../src/mxq.h"
 #include "../src/dsv41.h"
 #include "../src/qwen4.h"

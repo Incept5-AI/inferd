@@ -6,7 +6,7 @@
 // in the support or observed, and gate.py invariance computes the G-test.
 //   build/spec_gtest [N=100000] > counts.jsonl        (from engine/; no model, any Mac with the build)
 #include <random>
-#include "../../src/gpu.h"
+#include "../../src/backend/metal/gpu.h"
 #include "../../src/core/sampling.h"
 
 static uint16_t tobf(float f) { uint32_t x; memcpy(&x, &f, 4); return (uint16_t)((x + 0x7fff + ((x >> 16) & 1)) >> 16); }

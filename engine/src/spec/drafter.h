@@ -13,7 +13,7 @@
 #include "../core/consts.h"
 #include "../core/drafter.h"
 #include "../core/spec.h"
-#include "../gpu.h"
+#include "../backend/metal/gpu.h"
 #include "../weights.h"
 
 namespace spec {

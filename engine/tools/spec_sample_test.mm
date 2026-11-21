@@ -8,7 +8,7 @@
 //      likely token or not (chi-square); a row whose nucleus does not fit in K is handed to the host (host[b] = 0).
 //   build/spec_sample_test        (from engine/, after ./build.sh)
 #include <random>
-#include "../src/gpu.h"
+#include "../src/backend/metal/gpu.h"
 #include "../src/core/sampling.h"
 
 static uint16_t tobf(float f) { uint32_t x; memcpy(&x, &f, 4); return (uint16_t)((x + 0x7fff + ((x >> 16) & 1)) >> 16); }

@@ -7,7 +7,7 @@
 #include <cstring>
 #include <vector>
 #include "core/cache.h"
-#include "gpu.h"
+#include "backend/metal/gpu.h"
 
 struct CacheStore {
   core::CacheLayout L;

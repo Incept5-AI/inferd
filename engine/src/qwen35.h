@@ -25,7 +25,7 @@ static int gpu_cores() {
 #include <string>
 #include <thread>
 #include <vector>
-#include "gpu.h"
+#include "backend/metal/gpu.h"
 #include "core/consts.h"
 #include "core/step.h"
 #include "step_dev.h"

@@ -1,6 +1,6 @@
 // ds_inv MODEL_DIR: DeepSeek-V4.1 stage-1 check. Parses the config (layer maps, Engram, MoE) and prints every tensor
 // family of the checkpoint with its dtype, shape and quantization mode, so the loader's coverage can be audited.
-#include "../src/gpu.h"
+#include "../src/backend/metal/gpu.h"
 #include "../src/dsv41.h"
 
 int main(int argc, char** argv) {

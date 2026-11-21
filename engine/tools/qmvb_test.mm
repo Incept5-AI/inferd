@@ -1,7 +1,7 @@
 // qmvb_test <bits> <M> <N> <K>: random MLX-packed <bits>-bit weights (group 64) and bf16 activations through the
 // qmv<bits> kernel, compared with a CPU reference. Checks the 5/6-bit GEMV (kernels/linear/qmvb.metal).
 #include <random>
-#include "../src/gpu.h"
+#include "../src/backend/metal/gpu.h"
 static float bf(uint16_t u) { uint32_t x = (uint32_t)u << 16; float f; memcpy(&f, &x, 4); return f; }
 static uint16_t tobf(float f) { uint32_t x; memcpy(&x, &f, 4); return (uint16_t)((x + 0x7fff + ((x >> 16) & 1)) >> 16); }
 struct GemmArgs { int M, N, K, xr; };

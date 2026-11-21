@@ -3,7 +3,7 @@
 // tools/ds_moetest.py (mx.gather_qmm on the same tensors).
 #include <algorithm>
 #include <fstream>
-#include "../src/gpu.h"
+#include "../src/backend/metal/gpu.h"
 #include "../src/mxq.h"
 
 int main(int argc, char** argv) {

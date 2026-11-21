@@ -25,7 +25,7 @@ Start with these:
 | `engine/src/spec/` (`drafter.h` interfaces, `dflash2.h`), `kernels/model/spec.metal` | The DFlash2 drafter, speculative verify / accept / replay, speculative sampling |
 | `engine/src/moe.h`, `kernels/moe/moe.metal` | MoE (Qwen3.6-35B-A3B smoke port) |
 | `engine/src/ane.h`, `kernels/model/ane.metal` | The Neural Engine FFN split for prefill (`ANE_UNITS`) |
-| `engine/src/gpu.h`, `weights.h`, `json.h` | Metal device/pipelines, checkpoint loading (bits detected per tensor), a small JSON parser |
+| `engine/src/backend/metal/gpu.h`, `weights.h`, `json.h` | Metal device/pipelines, checkpoint loading (bits detected per tensor), a small JSON parser |
 | `engine/kernels/common/core.metal` | Our kernels: `qmv4/8`, embeddings, norms, GDN, attention prep, `attn_gqa` + `attn_combine` |
 | `engine/kernels/linear/w4a8.metal` | W4A8 / W8A8 GEMMs: int8 activations × the checkpoint's 4-/8-bit weights on the integer tensor path |
 | `engine/kernels/attn/attn_paged.metal`, `attn_mpp.metal` | Paged NAX verify attention, and the `matmul2d` verify/cascade/chunk-tile attention |

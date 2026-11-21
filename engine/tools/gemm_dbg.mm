@@ -1,5 +1,5 @@
 // gemm_dbg <bits> <M> <N> <K> <TM> [S] [NSG]: random flipped weights + bf16 activations; a8_quant + w{bits}a8 kernel; compare to CPU.
-#include "../src/gpu.h"
+#include "../src/backend/metal/gpu.h"
 #include <random>
 static float bf(uint16_t u) { uint32_t x = (uint32_t)u << 16; float f; memcpy(&f, &x, 4); return f; }
 static uint16_t tobf(float f) { uint32_t x; memcpy(&x, &f, 4); return (uint16_t)((x + 0x7fff + ((x >> 16) & 1)) >> 16); }

@@ -13,7 +13,7 @@
 #include <array>
 #include <cmath>
 #include "../core/config.h"
-#include "../gpu.h"
+#include "../backend/metal/gpu.h"
 #include "../core/model.h"
 #include "../backend/metal/backend.h"
 #include "../models/qwen35/args.h"  // EmbedArgs (kernels/common/core.metal), ActArgs (ops/linear.h)

@@ -19,7 +19,7 @@
 #include <fstream>
 #include <string>
 #include <vector>
-#include "gpu.h"
+#include "backend/metal/gpu.h"
 #include "core/config.h"
 
 @protocol AneModelP

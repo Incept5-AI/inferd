@@ -3,7 +3,7 @@
 // tools/ds_mxtest.py to compare with mx.quantized_matmul on the same tensors.
 #include <cmath>
 #include <fstream>
-#include "../src/gpu.h"
+#include "../src/backend/metal/gpu.h"
 #include "../src/mxq.h"
 
 int main(int argc, char** argv) {

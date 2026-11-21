@@ -2,7 +2,7 @@
 // oMLX's DeepSeek-V4.1 checkpoints: weights U32 [N, K * bits / 32], scales U8 [N, K / 32]. Run with MLX's vendored
 // FP-quantized kernels (kernels/mlx_fpq*.metal): fp_qmv_fast / fp_qmv for a few rows, fp_qmm_t_nax above.
 #pragma once
-#include "gpu.h"
+#include "backend/metal/gpu.h"
 #include "ops/route.h"
 #include "weights.h"
 

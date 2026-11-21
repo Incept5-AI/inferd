@@ -5,7 +5,7 @@
 //   launches go into one command buffer, so the time per launch includes the dispatch boundaries a real step has.
 #include <chrono>
 #include <random>
-#include "../src/gpu.h"
+#include "../src/backend/metal/gpu.h"
 
 int main(int argc, char** argv) {
   if (argc < 4) { fprintf(stderr, "usage: moe_bench <kernel> <T> <unique> [layers] [reps]\n"); return 1; }

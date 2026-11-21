@@ -9,7 +9,7 @@
 #include <functional>
 #include <map>
 #include <string>
-#include "../gpu.h"
+#include "../backend/metal/gpu.h"
 
 namespace ops {
 

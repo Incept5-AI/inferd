@@ -12,7 +12,7 @@
 #include <fstream>
 #include <sstream>
 #include <vector>
-#include "gpu.h"
+#include "backend/metal/gpu.h"
 #include "core/json.h"
 #include "core/config.h"
 

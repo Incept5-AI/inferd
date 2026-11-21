@@ -23,7 +23,7 @@
 #include <unistd.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
-#include "gpu.h"
+#include "backend/metal/gpu.h"
 #include "mxq.h"
 #include "dsv41.h"
 #include "core/config.h"

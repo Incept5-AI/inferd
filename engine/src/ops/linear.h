@@ -8,7 +8,7 @@
 #include <set>
 #include <vector>
 #include "../core/config.h"
-#include "../gpu.h"
+#include "../backend/metal/gpu.h"
 #include "../weights.h"
 #include "ctx.h"
 #include "route.h"

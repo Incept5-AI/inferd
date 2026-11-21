@@ -109,7 +109,7 @@ flowchart LR
 
 | path | role |
 |---|---|
-| `engine/src/gpu.h` | Metal wrapper: device, queue, pipeline cache (`pso`, `pso_fc` with boolean function constants), `alloc` (shared storage), the encoder helper `Enc`, optional `MTLResidencySet`, GPU core count from the IORegistry |
+| `engine/src/backend/metal/gpu.h` | Metal wrapper: device, queue, pipeline cache (`pso`, `pso_fc` with boolean function constants), `alloc` (shared storage), the encoder helper `Enc`, optional `MTLResidencySet`, GPU core count from the IORegistry |
 | `engine/src/weights.h` | safetensors loader (`Checkpoint`), `QLinear` (fused affine 4/8-bit or bf16 linear), views `rows_of` / `kslice_of`, load-time bf16→8/4-bit quantizer for the drafter |
 | `engine/src/qwen35.h` | the model (`Qwen35Config`, `Layer`, `Qwen35`): buffers, KV pool, state slots, GEMM routing, `set_batch`, `encode_step`, attention planning, MoE FFN, ANE split |
 | `engine/src/moe.h` | MoE weight stacks (`MoeW`, `load_moe`) |
