@@ -10,6 +10,7 @@
 #include <metal_stdlib>
 #include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+#include "g5_keylist.h"
 using namespace metal;
 using namespace mpp::tensor_ops;
 using DT2 = dextents<int32_t, 2>;
@@ -33,18 +34,11 @@ kernel void g5s_mla_mma(device const bfloat* qlat [[buffer(0)]], device const bf
   threadgroup float fac[H], lsum[H];
   threadgroup int need;  // some row's reference max moved this block: rescale O
   threadgroup int wins[576];
-  threadgroup atomic_int nw_;
-  if (tid == 0) atomic_store_explicit(&nw_, 0, memory_order_relaxed);
+  threadgroup int tot[2 * NSG];
+  // The row's 4-token windows in ascending order (g5_keylist.h; was an atomic append, nondeterministic order): every
+  // complete window while dense, else the selected ones; plus the partial window.
+  const int nw = g5_win_list<NT>(wins, 576, sel + (size_t)r * a.capP, pos, pos < 2048, tot, uint(tid), lane, sg);
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  // The row's 4-token windows: every complete window while dense, else the selected ones; plus the partial window.
-  const int tailw = (pos + 1) / 4, lastw = pos / 4;
-  const bool dense = pos < 2048;
-  for (int w = tid; w <= lastw; w += NT) {
-    const bool ok = dense || w >= tailw || sel[(size_t)r * a.capP + w];
-    if (ok) { const int i = atomic_fetch_add_explicit(&nw_, 1, memory_order_relaxed); if (i < 576) wins[i] = w; }
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  const int nw = min(atomic_load_explicit(&nw_, memory_order_relaxed), 576);
   device const bfloat* lat = cache + (size_t)sq[rs[r]].slot * a.cap * L;
 
   // Q: rows = heads (stride R * 512), cols = the 512 latent dims.

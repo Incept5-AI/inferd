@@ -118,7 +118,7 @@ constexpr double kBig = 1e18;
   X(DS_ATTN_NAX, Correctness, Approx, Atoi, 16, "", 0, 1 << 20, "DeepSeek V4.1: NAX sparse attention (fp16 P) from this many rows (0 off)") \
   X(DS_ATTN_PLO, Correctness, Exact, Flag, 0, "", 0, 1, "DeepSeek V4.1: hi/lo split of P in the NAX attention (closer to fp32)") \
   X(G5_QA8, Correctness, Approx, Flag, 0, "", 0, 1, "GLM-5.3-Flash: int8-activation GEMMs. Joins `fast` at P7 (G5_QA8=1)") \
-  X(G5_MMA, Correctness, Approx, Atoi, 0, "", 0, 1 << 20, "GLM-5.3-Flash: g5s_mla_mma prefill attention from this many rows (0 = g5s_mla_mq). Joins `fast` at P7 (G5_MMA=16)") \
+  X(G5_MMA, Correctness, Exact, Atoi, 16, "", 0, 1 << 20, "GLM-5.3-Flash: g5s_mla_mma prefill attention (hi/lo P) at steps of >= 64 rows, this many simdgroups (16 or 8; 0 = g5s_mla_mq). Default 16 since 21 Nov (user): quality indistinguishable from mq across 11 wide-set runs") \
   X(G5_MMA_P16, Correctness, Approx, Flag, 0, "", 0, 1, "GLM-5.3-Flash g5s_mla_mma: bf16 P instead of the hi/lo split") \
   \
   /* ---- ops / deployment ---- */ \
@@ -484,11 +484,11 @@ inline const std::vector<PresetSet>& preset_exact() {
       {"KV8", "0"}, {"KV4", "0"}, {"ATTN_IQ", "0"}, {"W4A8", "0"}, {"QA8", "0"}, {"PF8", "0"}, {"MOE_QA8", "0"},
       {"GLM_A8", "0"}, {"GLM_ROUTER_BF16", "0"}, {"STATE_BF16", "0"}, {"ANE_UNITS", "0"}, {"QSA_DENSE", "0"},
       {"FN_ALLOW_LONG", "0"}, {"DS_A8", "0"}, {"DS_A8D", "0"}, {"DS_CED", "0"}, {"DS_ATTN_NAX", "0"}, {"G5_QA8", "0"},
-      {"G5_MMA", "0"}, {"G5_MMA_P16", "0"}};
+      {"G5_MMA_P16", "0"}};
   return p;
 }
 // fast: today's defaults (an empty layer) until P7. Decided 20 Nov (main): at P7 `fast` also takes the branch models'
-// approximations that are opt-in today: GLM_A8=1 (GLM-5.3), G5_QA8=1 and G5_MMA=16 (GLM-5.3-Flash), DS_A8=256 and
+// approximations that are opt-in today: GLM_A8=1 (GLM-5.3), G5_QA8=1 (GLM-5.3-Flash; its g5s_mla_mma attention is the default in both presets since 21 Nov), DS_A8=256 and
 // DS_A8D=256 (DeepSeek; row thresholds). DS_CED stays a separate named option, not in `fast`.
 inline const std::vector<PresetSet>& preset_fast() {
   static const std::vector<PresetSet> p = {};
