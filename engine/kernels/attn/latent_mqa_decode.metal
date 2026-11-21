@@ -68,8 +68,10 @@ inline short2 lmqa_frag(ushort lane) {
   return short2((qid & 2) * 2 + (lane % 2) * 2, (qid & 4) + ((lane / 2) % 4));
 }
 
-// Threadgroup = HG / 2 simdgroups (16 * HG threads). grid threadgroups (S, H / HG, R).
-template <int HG, int DK, int DV, typename QT>
+// Threadgroup = HG / 2 simdgroups (16 * HG threads). grid threadgroups (S, H / HG, R). QREG: the simdgroup's query
+// fragments (DK / 16 x 2 floats a lane) stay in registers instead of being re-read from device memory per key block;
+// the same arithmetic, so the same bits.
+template <int HG, int DK, int DV, typename QT, bool QREG>
 kernel void lmqa_split(device const QT* Q [[buffer(0)]], device const bfloat* ca [[buffer(1)]],
                        device const bfloat* cb [[buffer(2)]], device const int* list [[buffer(3)]],
                        device const int* rseq [[buffer(4)]], device const int* rpos [[buffer(5)]],
@@ -110,6 +112,9 @@ kernel void lmqa_split(device const QT* Q [[buffer(0)]], device const bfloat* ca
   simdgroup_matrix<float, 8, 8> O[VT];
   for (int i = 0; i < VT; i++) O[i] = simdgroup_matrix<float, 8, 8>(0);
   device const QT* qh = Q + (size_t)r * a.q_rs + (size_t)(h0 + sht * 8 + fm) * a.q_hs + hf * DH;
+  float qreg[QREG ? DH / 8 : 1][2];
+  if (QREG)
+    for (int i = 0; i < DH / 8; i++) { qreg[i][0] = float(qh[8 * i + fn]); qreg[i][1] = float(qh[8 * i + fn + 1]); }
 
   for (int base = k0; base < k1; base += LKB) {
     const int nb = min(LKB, k1 - base);
@@ -130,8 +135,13 @@ kernel void lmqa_split(device const QT* Q [[buffer(0)]], device const bfloat* ca
       threadgroup const bfloat* kp0 = ks + (skt * 8 + fn) * DK + hf * DH;
       threadgroup const bfloat* kp1 = kp0 + DK;
       for (int d = 0; d < DH; d += 8) {
-        A.thread_elements()[0] = float(qh[d + fn]);
-        A.thread_elements()[1] = float(qh[d + fn + 1]);
+        if (QREG) {
+          A.thread_elements()[0] = qreg[d / 8][0];
+          A.thread_elements()[1] = qreg[d / 8][1];
+        } else {
+          A.thread_elements()[0] = float(qh[d + fn]);
+          A.thread_elements()[1] = float(qh[d + fn + 1]);
+        }
         B.thread_elements()[0] = float(kp0[d + fm]);
         B.thread_elements()[1] = float(kp1[d + fm]);
         simdgroup_multiply_accumulate(acc, A, B, acc);
@@ -140,24 +150,20 @@ kernel void lmqa_split(device const QT* Q [[buffer(0)]], device const bfloat* ca
       sS[hf][sht * 8 + fm][skt * 8 + fn + 1] = acc.thread_elements()[1];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid < (uint)HG) {  // online softmax of head tid over this block (fixed order)
-      const int h = tid;
-      float s[LKB];
-      float mb = -INFINITY;
-      for (int k = 0; k < LKB; k++) {
-        const bool ok = k < nb && krow[base - k0 + k] >= 0;
-        s[k] = ok ? (sS[0][h][k] + sS[1][h][k]) * a.scale : -INFINITY;
-        mb = max(mb, s[k]);
-      }
+    {  // online softmax: thread (head tid / 16, key tid % 16); a head's 16 keys are one half of a simdgroup, reduced
+       // by an xor butterfly (every lane gets the same bits)
+      const int h = tid >> 4, k = tid & 15;
+      const bool ok = k < nb && krow[base - k0 + k] >= 0;
+      const float s = ok ? (sS[0][h][k] + sS[1][h][k]) * a.scale : -INFINITY;
+      float mb = s;
+      for (ushort off = 8; off > 0; off >>= 1) mb = max(mb, simd_shuffle_xor(mb, off));
       const float mo = sM[h], mn = max(mo, mb);
       const float al = mn == -INFINITY ? 1.f : precise::exp(mo - mn);
-      float l = sL[h] * al;
-      for (int k = 0; k < LKB; k++) {
-        const float p = s[k] == -INFINITY ? 0.f : precise::exp(s[k] - mn);
-        sS[0][h][k] = p;
-        l += p;
-      }
-      sM[h] = mn; sL[h] = l; sAl[h] = al;
+      const float p = ok ? precise::exp(s - mn) : 0.f;
+      sS[0][h][k] = p;
+      float ps = p;
+      for (ushort off = 8; off > 0; off >>= 1) ps += simd_shuffle_xor(ps, off);
+      if (k == 0) { sM[h] = mn; sL[h] = sL[h] * al + ps; sAl[h] = al; }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     {  // O = diag(al) O + P . V
@@ -191,11 +197,12 @@ kernel void lmqa_split(device const QT* Q [[buffer(0)]], device const bfloat* ca
   if (tid < (uint)HG) { ml[(size_t)tid * a.S * 2] = sM[tid]; ml[(size_t)tid * a.S * 2 + 1] = sL[tid]; }
 }
 
-#define LMQA_SPLIT(hg, dk, qt, qn)                                                                                     \
-  template [[host_name("lmqa_split_h" #hg "_d" #dk "_" qn)]] kernel void lmqa_split<hg, dk, 512, qt>(                \
+#define LMQA_SPLIT1(hg, dk, qt, qn, qr, rn)                                                                            \
+  template [[host_name("lmqa_split_h" #hg "_d" #dk "_" qn rn)]] kernel void lmqa_split<hg, dk, 512, qt, qr>(          \
       device const qt*, device const bfloat*, device const bfloat*, device const int*, device const int*,              \
       device const int*, device const int*, device const int*, device const int*, device float*, device float*,       \
       constant LmqaArgs&, uint3, uint, uint, uint);
+#define LMQA_SPLIT(hg, dk, qt, qn) LMQA_SPLIT1(hg, dk, qt, qn, false, "") LMQA_SPLIT1(hg, dk, qt, qn, true, "_r")
 #define LMQA_SPLIT_HG(dk, qt, qn) LMQA_SPLIT(8, dk, qt, qn) LMQA_SPLIT(16, dk, qt, qn) LMQA_SPLIT(32, dk, qt, qn) LMQA_SPLIT(64, dk, qt, qn)
 LMQA_SPLIT_HG(512, bfloat, "b")
 LMQA_SPLIT_HG(576, bfloat, "b")
@@ -211,23 +218,27 @@ kernel void lmqa_combine(device const float* po [[buffer(0)]], device const floa
                          uint tid [[thread_index_in_threadgroup]]) {
   constexpr int NT = 128, PER = DV / NT;
   threadgroup float w[1024];
-  threadgroup float sh[2];
+  threadgroup float wl[1024];
+  threadgroup float red[4];
   const int h = tg.x, r = tg.y;
   device const float* ml = pml + ((size_t)r * a.H + h) * a.S * 2;
-  if (tid == 0) {  // fixed order, one thread
-    float M = SINK ? sinks[h] : -INFINITY;
-    for (int s = 0; s < a.S; s++) M = max(M, ml[2 * s]);
-    float den = SINK ? precise::exp(sinks[h] - M) : 0.f;
-    for (int s = 0; s < a.S; s++) {
-      const float m = ml[2 * s];
-      const float ws = m == -INFINITY ? 0.f : precise::exp(m - M);
-      w[s] = ws;
-      den += ws * ml[2 * s + 1];
-    }
-    sh[0] = den;
+  float mx = -INFINITY;
+  for (int s = tid; s < a.S; s += NT) mx = max(mx, ml[2 * s]);
+  mx = simd_max(mx);
+  if (tid % 32 == 0) red[tid / 32] = mx;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float M = SINK ? sinks[h] : -INFINITY;
+  for (int i = 0; i < 4; i++) M = max(M, red[i]);  // max is exact: order-free
+  for (int s = tid; s < a.S; s += NT) {
+    const float m = ml[2 * s];
+    const float ws = m == -INFINITY ? 0.f : precise::exp(m - M);
+    w[s] = ws;
+    wl[s] = ws * ml[2 * s + 1];
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  const float den = sh[0];
+  float den = SINK ? precise::exp(sinks[h] - M) : 0.f;
+  for (int s = 0; s < a.S; s++) den += wl[s];  // fixed order (every thread the same)
+
   device const float* o = po + ((size_t)r * a.H + h) * a.S * DV + tid;
   float num[PER];
   for (int i = 0; i < PER; i++) num[i] = 0.f;
@@ -240,12 +251,12 @@ kernel void lmqa_combine(device const float* po [[buffer(0)]], device const floa
   for (int i = 0; i < PER; i++) dst[i * NT] = OT(den > 0.f ? num[i] / den : 0.f);
 }
 #define LMQA_COMB(ot, on, sink)                                                                                         \
-  template [[host_name("lmqa_combine_" on "_s" #sink)]] kernel void lmqa_combine<512, ot, sink>(                       \
+  template [[host_name("lmqa_combine_" on "_s" #sink)]] kernel void lmqa_combine<512, ot, bool(sink)>(                       \
       device const float*, device const float*, device const float*, device ot*, constant LmqaArgs&, uint2, uint);
-LMQA_COMB(bfloat, "b", false)
-LMQA_COMB(bfloat, "b", true)
-LMQA_COMB(float, "f", false)
-LMQA_COMB(float, "f", true)
+LMQA_COMB(bfloat, "b", 0)
+LMQA_COMB(bfloat, "b", 1)
+LMQA_COMB(float, "f", 0)
+LMQA_COMB(float, "f", 1)
 
 // Harness helper: stream a large buffer so the next measured call starts with a cold system-level cache.
 kernel void lmqa_thrash(device const float4* x [[buffer(0)]], device float4* y [[buffer(1)]],

@@ -80,23 +80,31 @@ static id<MTLBuffer> thr_x, thr_y;
 static const size_t THR = 256ull << 20;
 using EncFn = std::function<void(Enc)>;
 static double median(std::vector<double> v) { std::sort(v.begin(), v.end()); return v[v.size() / 2]; }
+// In-stream cold: one command buffer of N x (256 MiB stream, call) minus one of N x (stream); per call. The call then
+// starts with a cold system-level cache, as inside a real step, without a command buffer's start-up cost.
+static void thrash(Enc e) {
+  [e setComputePipelineState:pso("lmqa_thrash")];
+  B(e, 0, thr_x); B(e, 1, thr_y);
+  [e dispatchThreads:MTLSizeMake(THR / 16, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+}
+static double cb_time(const EncFn& f, bool conc, int iters, bool with_call) {
+  id<MTLCommandBuffer> cb = [queue commandBuffer];
+  Enc e = conc ? [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent] : [cb computeCommandEncoder];
+  for (int i = 0; i < iters; i++) {
+    thrash(e);
+    if (conc) [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    if (with_call) { f(e); if (conc) [e memoryBarrierWithScope:MTLBarrierScopeBuffers]; }
+  }
+  [e endEncoding];
+  [cb commit];
+  [cb waitUntilCompleted];
+  return (cb.GPUEndTime - cb.GPUStartTime) * 1e6;
+}
 static double time_cold(const EncFn& f, bool conc, int iters) {
   std::vector<double> t;
-  for (int i = 0; i < iters + 2; i++) {
-    id<MTLCommandBuffer> c0 = [queue commandBuffer];
-    Enc e0 = [c0 computeCommandEncoder];
-    [e0 setComputePipelineState:pso("lmqa_thrash")];
-    B(e0, 0, thr_x); B(e0, 1, thr_y);
-    [e0 dispatchThreads:MTLSizeMake(THR / 16, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-    [e0 endEncoding];
-    [c0 commit];
-    id<MTLCommandBuffer> cb = [queue commandBuffer];
-    Enc e = conc ? [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent] : [cb computeCommandEncoder];
-    f(e);
-    [e endEncoding];
-    [cb commit];
-    [cb waitUntilCompleted];
-    if (i >= 2) t.push_back((cb.GPUEndTime - cb.GPUStartTime) * 1e6);
+  for (int rep = 0; rep < 5; rep++) {
+    const double a = cb_time(f, conc, iters, false), b = cb_time(f, conc, iters, true);
+    t.push_back((b - a) / iters);
   }
   return median(t);
 }
@@ -371,7 +379,8 @@ struct Path {
 };
 
 static bool g_quiet = false;
-static int g_iters = 15;
+static std::vector<const char*> VARS = {"", "_r"};
+static int g_iters = 30;
 
 struct Bufs {  // per (case, ctx, B): native query and output buffers, partials
   id<MTLBuffer> q, part_o, part_ml, out_old, out_new, out_new32, glm_part, glm_sel, glm_cnt, rpos, rseq, g5_sel, g5_sq,
@@ -499,7 +508,7 @@ static int max_keys(const Data& d, int R) {
   return m;
 }
 
-static Path new_path(const Data& d, Bufs& b, int R, int HG, int C, bool f32out) {
+static Path new_path(const Data& d, Bufs& b, int R, int HG, int C, bool f32out, const char* var = "") {
   const Case& c = *d.c;
   Path p;
   const bool hr = c.k == G5 && !f32out;
@@ -512,7 +521,7 @@ static Path new_path(const Data& d, Bufs& b, int R, int HG, int C, bool f32out) 
   a.o_hs = hr ? R * DV : DV;
   a.window = c.window; a.grp = c.grp; a.list_stride = d.ls; a.bsa = d.bsa; a.bsb = d.bsb; a.scale = c.scale;
   char sn[64], cn[64];
-  snprintf(sn, sizeof sn, "lmqa_split_h%d_d%d_%s", HG, c.DK, c.qf32 ? "f" : "b");
+  snprintf(sn, sizeof sn, "lmqa_split_h%d_d%d_%s%s", HG, c.DK, c.qf32 ? "f" : "b", var);
   snprintf(cn, sizeof cn, "lmqa_combine_%s_s%d", of32 ? "f" : "b", c.sink ? 1 : 0);
   id<MTLBuffer> out = f32out ? b.out_new32 : b.out_new;
   const std::string sname = sn, cname = cn;
@@ -566,6 +575,7 @@ int main(int argc, char** argv) {
       else if (a == "--sweep") sweep = true;
       else if (a == "--C") Cfix = atoi(argv[++i]);
       else if (a == "--HG") HGfix = atoi(argv[++i]);
+      else if (a == "--qreg") VARS = {atoi(argv[++i]) ? "_r" : ""};
       else if (a == "--iters") g_iters = atoi(argv[++i]);
       else libpath = argv[i];
     }
@@ -576,8 +586,8 @@ int main(int argc, char** argv) {
     if (!lib) { fprintf(stderr, "metallib: %s\n", err.localizedDescription.UTF8String); return 1; }
     thr_x = mk(THR); thr_y = mk(THR);
     printf("# lmqa_bench on %s\n", dev.name.UTF8String);
-    printf("| case | ctx | B | keys | old us cold | old us warm | new HG,C | new us cold | new us warm | speedup cold | old max abs | old max rel | new max abs | new max rel | new f32 max abs | new f32 max rel | old det | new det | new B1==B8 row0 | HG-inv |\n");
-    printf("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n");
+    printf("| case | ctx | B | keys | old us cold | old us warm | new HG,C | new us cold | new us warm | split-only warm | speedup cold | old max abs | old max rel | new max abs | new max rel | new f32 max abs | new f32 max rel | old det | new det | new B1==B8 row0 | HG-inv |\n");
+    printf("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n");
     for (const Case& c : CASES) {
       if (!only.empty() && std::find(only.begin(), only.end(), c.name) == only.end()) continue;
       for (int ctx : ctxs) {
@@ -595,19 +605,21 @@ int main(int argc, char** argv) {
           std::vector<int> HGs, Cs;
           for (int hg : {8, 16, 32, 64}) if (hg <= c.H && (!HGfix || hg == HGfix)) HGs.push_back(hg);
           if (Cfix) Cs = {Cfix}; else if (sweep) Cs = {32, 64, 128, 256}; else Cs = {64};
-          struct Res { int HG, C; double cold, warm; Err e, e32; bool det, inv; };
+          struct Res { int HG, C; const char* var; double cold, warm; Err e, e32; bool det, inv; };
           std::vector<Res> res;
           for (int C : Cs) {
             std::vector<uint8_t> first;
-            for (int hg : HGs) {
+            for (int hgv = 0; hgv < (int)HGs.size() * (int)VARS.size(); hgv++) {
+              const int hg = HGs[hgv / VARS.size()];
+              const char* var = VARS[hgv % VARS.size()];
               char sn[64];
-              snprintf(sn, sizeof sn, "lmqa_split_h%d_d%d_%s", hg, c.DK, c.qf32 ? "f" : "b");
+              snprintf(sn, sizeof sn, "lmqa_split_h%d_d%d_%s%s", hg, c.DK, c.qf32 ? "f" : "b", var);
               if ((int)pso(sn).maxTotalThreadsPerThreadgroup < 16 * hg) {
                 fprintf(stderr, "  %s: max %d threads < %d, skipped\n", sn, (int)pso(sn).maxTotalThreadsPerThreadgroup, 16 * hg);
                 continue;
               }
-              Path pn = new_path(d, b, R, hg, C, false), p32 = new_path(d, b, R, hg, C, true);
-              Res x{hg, C, 0, 0, {}, {}, false, true};
+              Path pn = new_path(d, b, R, hg, C, false, var), p32 = new_path(d, b, R, hg, C, true, var);
+              Res x{hg, C, var, 0, 0, {}, {}, false, true};
               x.det = same_twice(pn) && same_twice(p32);
               x.e = compare(pn.read(), ref, R, c.H);
               x.e32 = compare(p32.read(), ref, R, c.H);
@@ -617,7 +629,7 @@ int main(int argc, char** argv) {
               x.warm = time_warm(pn.enc, false, 50);
               res.push_back(x);
               if (sweep && !g_quiet)
-                fprintf(stderr, "  %s ctx %d B %d HG %d C %d: cold %.1f warm %.1f us, rel %.2e det %d inv %d\n", c.name, ctx, R, hg, C,
+                fprintf(stderr, "  %s ctx %d B %d HG %d%s C %d: cold %.1f warm %.1f us, rel %.2e det %d inv %d\n", c.name, ctx, R, hg, var, C,
                         x.cold, x.warm, x.e32.rel, x.det, x.inv);
             }
           }
@@ -625,6 +637,25 @@ int main(int argc, char** argv) {
           for (auto& x : res) inv_all = inv_all && x.inv;
           const Res* best = &res[0];
           for (auto& x : res) if (x.cold < best->cold) best = &x;
+          double split_warm = 0;
+          {  // split kernel alone (warm), to show the combine's share
+            Path pn = new_path(d, b, R, best->HG, best->C, false);
+            char sn[64];
+            snprintf(sn, sizeof sn, "lmqa_split_h%d_d%d_%s%s", best->HG, c.DK, c.qf32 ? "f" : "b", best->var);
+            const std::string sname = sn;
+            LmqaArgs a{};
+            a.R = R; a.H = c.H; a.C = best->C; a.S = (nk + best->C - 1) / best->C;
+            a.q_rs = c.k == G5 ? 512 : c.H * c.DK; a.q_hs = c.k == G5 ? R * 512 : c.DK;
+            a.window = c.window; a.grp = c.grp; a.list_stride = d.ls; a.bsa = d.bsa; a.bsb = d.bsb; a.scale = c.scale;
+            const int HG = best->HG;
+            EncFn f = [=, &d](Enc e) {
+              [e setComputePipelineState:pso(sname)];
+              B(e, 0, b.q); B(e, 1, d.bA); B(e, 2, d.bB); B(e, 3, d.blist); B(e, 4, b.rseq); B(e, 5, b.rpos); B(e, 6, d.bcnt);
+              B(e, 7, d.bbta); B(e, 8, d.bbtb); B(e, 9, b.part_o); B(e, 10, b.part_ml); V(e, 11, a);
+              G(e, a.S, c.H / HG, R, 16 * HG);
+            };
+            split_warm = time_warm(f, false, 50);
+          }
           // batch invariance at the best config's C (f32 output, row 0)
           std::string binv = "-";
           {
@@ -634,8 +665,8 @@ int main(int argc, char** argv) {
             if (R == 1) row0_b1 = r0;
             else if (!row0_b1.empty()) binv = r0 == row0_b1 ? "yes" : "NO";
           }
-          printf("| %s | %d | %d | %d | %.1f | %.1f | %d,%d | %.1f | %.1f | %.1fx | %.2e | %.2e | %.2e | %.2e | %.2e | %.2e | %s | %s | %s | %s |\n",
-                 c.name, ctx, R, nk, oc, ow, best->HG, best->C, best->cold, best->warm, oc / best->cold, eo.abs, eo.rel,
+          printf("| %s | %d | %d | %d | %.1f | %.1f | %d%s,%d | %.1f | %.1f | %.1f | %.1fx | %.2e | %.2e | %.2e | %.2e | %.2e | %.2e | %s | %s | %s | %s |\n",
+                 c.name, ctx, R, nk, oc, ow, best->HG, best->var, best->C, best->cold, best->warm, split_warm, oc / best->cold, eo.abs, eo.rel,
                  best->e.abs, best->e.rel, best->e32.abs, best->e32.rel, odet ? "yes" : "NO", best->det ? "yes" : "NO",
                  binv.c_str(), inv_all ? "yes" : "NO");
           fflush(stdout);
