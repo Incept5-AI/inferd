@@ -188,5 +188,5 @@ Front end (`frontend/serve.py`): the endpoints above, context rendering (`render
   survive with `SPILL_PERSIST=1`, and saving the same context again restores it from SSD instead of recomputing it).
 - Session marks are not persisted across engine restarts.
 - Text only: contexts with images are refused.
-- Without an SSD tier (no `SPILL_DIR`, and always on Flash-Next and Gemma-4) `persist: "ssd"` keeps the context in
+- Without an SSD tier (no `SPILL_DIR`, and always on Flash-Next and GLM-5.3) `persist: "ssd"` keeps the context in
   memory only (`resident.ssd: false`), and the offload endpoints answer HTTP 400.

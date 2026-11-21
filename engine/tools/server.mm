@@ -440,8 +440,9 @@ int main(int argc, char** argv) {
     if (knob::raw(KN::SPILL_DIR) && *knob::raw(KN::SPILL_DIR) && !mi.spill) {
       // Codex review R09 / plan §4 #5. Since P9 the tier writes what the cache layout describes (per-layer KV shapes,
       // GLM-5.3's latent and indexer planes, Flash-Next's PLE history), but each model stays refused until a restored
-      // turn is shown identical on it (Gemma: no checkpoint on the gate machines yet; GLM-5.3: not deterministic until
-      // its TopK tie fix; Flash-Next: its MTP fold state is not in the layout).
+      // turn is shown identical on it (GLM-5.3: not deterministic until its TopK tie fix; Flash-Next: its MTP fold
+      // state is not in the layout). Gemma-4 is enabled since 21 Nov: P9c's region walk round-trips the 31B's
+      // restored-turn logits bit-identically (exact / fast / KV8, 1- and 8-row tails; results/p0-minis-2026-11-21).
       fprintf(stderr, "inferd: SPILL_DIR ignored: the SSD tier does not support this model yet\n");
     } else if (knob::raw(KN::SPILL_DIR) && *knob::raw(KN::SPILL_DIR)) {
       double gib = knob::strictf(KN::SPILL_GIB);

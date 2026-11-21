@@ -1432,7 +1432,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     i.family = cfg.family();
     i.vocab = cfg.vocab, i.hidden = cfg.hidden, i.moe = cfg.experts != 0;
     i.exact_ctx_limited = cfg.qwen4 && !qsa_on;
-    i.spill = !(cfg.qwen4 || cfg.gemma || cfg.glm);  // see the server's SPILL_DIR check
+    i.spill = !(cfg.qwen4 || cfg.glm);  // see the server's SPILL_DIR check (Gemma enabled 21 Nov: restored turns proven identical)
     i.kv8 = kv8, i.kv4 = kv4, i.state_bf16 = state_bf16, i.kv4_rot = kv4_rot;
     return i;
   }
