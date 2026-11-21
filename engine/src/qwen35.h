@@ -21,6 +21,7 @@ static int gpu_cores() {
   return n;
 }
 #include <array>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -38,6 +39,7 @@ static int gpu_cores() {
 #include "core/config.h"
 #include "ops/linear.h"
 #include "spec/drafter.h"
+#include "spec/mtp_head.h"
 
 #include "models/qwen35/args.h"
 #include "models/qwen35/config.h"
@@ -45,7 +47,7 @@ static int gpu_cores() {
 
 // Qwen35 implements the runtime's Model interface (src/model.h), its command-buffer hooks and the GEMM row tiling the
 // spec policy reads through DeviceCaps.
-struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps {
+struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::LayerRunner {
   // The step's device tables (src/step_dev.h): the backend's half of core::StepHost, owned here until the backend seam
   // (P15). The encode code names them as io's members (io.tok, io.seq_start, ...).
   StepDev io;
@@ -311,7 +313,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps {
     attn_part = g.alloc((size_t)std::max(kAttnPartRows, B) * cfg.hq * (cfg.max_dh() + 2) * 4);
     if (qsa_on) {
       for (auto& ly : L) if (!ly.linear && !ly.has_qsa) { fprintf(stderr, "QSA: an attention layer has no indexer\n"); exit(1); }
-      if (has_mtp && !mtp_ly.has_qsa) { fprintf(stderr, "QSA: the MTP layer has no indexer\n"); exit(1); }
+      if (mtp_head && !mtp_head->ly.has_qsa) { fprintf(stderr, "QSA: the MTP layer has no indexer\n"); exit(1); }
       const int Di = cfg.qsa_dim, Hi = cfg.qsa_heads;
       qsa_proj = g.alloc((size_t)B * (Hi + 1) * Di * 2);
       qsa_iq = g.alloc((size_t)B * Hi * Di * 4);
@@ -503,15 +505,25 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps {
   void check_linear(const QLinear& q, const std::string& name, int n, int k) const;
   void check_layer(const Checkpoint& ck, const std::string& p, const Layer& ly) const;
 
-  // Flash-Next MTP head (mtp.*, MTP=1): pre-fusion norms and projections, one gated-attention + MoE decoder layer with
-  // its own KV pool (index na, one past the target's attention layers), and its own final hyper-connection mixer.
-  // Shares embed_tokens and lm_head with the target. Driven by src/mtp.h.
-  bool has_mtp = false;
-  Layer mtp_ly;
-  Layer::Hyper mtp_mixer;
-  QLinear mtp_fc_e, mtp_fc_h;
-  BufRef mtp_norm_e, mtp_norm_h;  // raw (zero-centred) weights: hc_norm applies 1 + w
+  // Flash-Next MTP head (mtp.*, MTP=1): a spec::MtpHead (src/spec/mtp_head.h), loaded here at the same point as
+  // before P13b (same allocation order) and flipped with this model's linears; its layer's KV pool is the
+  // CacheLayout pool one past the target's attention layers. Driven by models/qwen4/mtp.h through spec::LayerRunner.
+  std::unique_ptr<spec::MtpHead> mtp_head;
   void load_mtp(const Checkpoint& ck, const std::string& P, int na);
+  // spec::LayerRunner: the head's layer / mixer on the drafter's hidden buffer in place of hx (as MtpDrafter did).
+  void run_layer(Enc& e, id<MTLCommandBuffer> __strong& cb, Layer& ly, BufRef& hidden, int T, int S) override {
+    std::swap(hx, hidden);
+    AttnArgs aa = attn_args(T);
+    GdnArgs ga{S, cfg.lhk, cfg.lhv, cfg.ldk, cfg.ldv, cfg.conv_dim(), cfg.gdn_proj(), cfg.eps, 0, 1};
+    encode_layer(e, cb, ly, -1, T, S, aa, ga);
+    lin.flush_split(e);
+    std::swap(hx, hidden);
+  }
+  void run_mixer(Enc& e, const Layer::Hyper& mx, BufRef& hidden, int T, const BufRef& out) override {
+    std::swap(hx, hidden);
+    hyper_pre(e, mx, T, false, out);
+    std::swap(hx, hidden);
+  }
 
   // The paged KV pool (re-sized by the server when it sizes the pool from what is left of the GPU budget).
   void alloc_kv(int nb) override {
@@ -577,7 +589,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps {
   std::vector<const Layer*> kv_layers() const {
     std::vector<const Layer*> r;
     for (auto& ly : L) if (!ly.linear) r.push_back(&ly);
-    if (has_mtp) r.push_back(&mtp_ly);
+    if (mtp_head) r.push_back(&mtp_head->ly);
     return r;
   }
 
@@ -651,10 +663,10 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps {
     std::vector<QLinear*> ws = {&lm_head};
     for (auto& l : L) for (QLinear* q : {&l.in_proj, &l.out_proj, &l.gate_up, &l.down}) ws.push_back(q);
     if (cfg.glm) for (auto& l : L) ws.push_back(&l.qb);
-    if (has_mtp)
-      for (QLinear* q : {&mtp_ly.in_proj, &mtp_ly.out_proj, &mtp_ly.gate_up, &mtp_ly.down, &mtp_fc_e, &mtp_fc_h}) ws.push_back(q);
+    if (spec::MtpHead* h = mtp_head.get())
+      for (QLinear* q : {&h->ly.in_proj, &h->ly.out_proj, &h->ly.gate_up, &h->ly.down, &h->fc_e, &h->fc_h}) ws.push_back(q);
     for (auto& l : L) if (l.has_qsa && !l.iproj_fused) ws.push_back(&l.iproj);  // fused: flipped with in_proj
-    if (has_mtp && mtp_ly.has_qsa && !mtp_ly.iproj_fused) ws.push_back(&mtp_ly.iproj);
+    if (mtp_head && mtp_head->ly.has_qsa && !mtp_head->ly.iproj_fused) ws.push_back(&mtp_head->ly.iproj);
     lin.flip(ws);
     // not the lm_head. Flash-Next's hyper-connection / PLE projections stay on MLX's qmm (PF8_HC=1 adds them): no speed
     // gain at 16k (4,638 vs 4,681 tok/s) and the 32k tail moved to KL 0.0248 (base 0.0205).

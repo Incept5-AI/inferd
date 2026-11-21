@@ -18,7 +18,7 @@
 #include <random>
 #include <unordered_map>
 #include "spill.h"
-#include "mtp.h"
+#include "spec/mtp.h"
 #include "spec/dflash2.h"
 #include "spec/drafter.h"
 #include "copydraft.h"

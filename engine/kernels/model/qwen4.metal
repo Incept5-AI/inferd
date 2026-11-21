@@ -265,7 +265,7 @@ kernel void ple_ids_gpu(device const int* tok [[buffer(0)]], device const int* s
   ids[t * p.heads + h] = int(r + off);
 }
 
-// ---- MTP head (src/mtp.h) ----
+// ---- MTP head (src/models/qwen4/mtp.h) ----
 
 // x[t, s * H + h] = fe[t, h] + fh[t, s * H + h]: the embedding projection broadcast to every stream plus each
 // stream's hidden projection. grid (H, T).

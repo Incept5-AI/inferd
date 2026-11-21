@@ -188,13 +188,14 @@ inline void Qwen35::load_mtp(const Checkpoint& ck, const std::string& P, int na)
   if (mp.empty()) { fprintf(stderr, "MTP: no mtp.* tensors in the checkpoint\n"); exit(1); }
   int la = 0;
   while (la < cfg.layers && cfg.is_linear(la)) la++;  // an attention layer's index for the per-layer config
-  mtp_ly = load_layer(ck, mp + "layers.0.", la, false);
-  mtp_ly.idx = na;
-  mtp_mixer = load_hyper(ck, mp + "hyper_connection_mixer.", false);
-  mtp_fc_e = load_qlinear_any(g, ck, {mp + "fc_embedding"});
-  mtp_fc_h = load_qlinear_any(g, ck, {mp + "fc_hidden"});
-  mtp_norm_e = ck.load(g, mp + "pre_fc_norm_embedding.weight");
-  mtp_norm_h = ck.load(g, mp + "pre_fc_norm_hidden.weight");
-  has_mtp = true;
+  auto h = std::make_unique<spec::MtpHead>();
+  h->ly = load_layer(ck, mp + "layers.0.", la, false);
+  h->ly.idx = na;
+  h->mixer = load_hyper(ck, mp + "hyper_connection_mixer.", false);
+  h->fc_e = load_qlinear_any(g, ck, {mp + "fc_embedding"});
+  h->fc_h = load_qlinear_any(g, ck, {mp + "fc_hidden"});
+  h->norm_e = ck.load(g, mp + "pre_fc_norm_embedding.weight");
+  h->norm_h = ck.load(g, mp + "pre_fc_norm_hidden.weight");
+  mtp_head = std::move(h);
   fprintf(stderr, "MTP head loaded from %s* (KV pool %d)\n", mp.c_str(), na);
 }

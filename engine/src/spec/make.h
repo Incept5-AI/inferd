@@ -5,7 +5,7 @@
 #pragma once
 #include <memory>
 #include "../core/spec.h"
-#include "../mtp.h"
+#include "../models/qwen4/mtp.h"
 #include "dflash2.h"
 #include "drafter.h"
 
@@ -13,9 +13,9 @@ namespace spec {
 
 inline std::unique_ptr<Drafter> make_drafter(Gpu& g, Model& m, int max_running) {
   const double gib = 1ull << 30;
-  // The MTP head is still loaded into Qwen35 (the LayerRunner move is P13b).
-  if (Qwen35* q = m.as<Qwen35>(); q && q->has_mtp) {
-    auto mtp = std::make_unique<MtpDrafter>(g, *q);
+  // The MTP head (spec::MtpHead) is loaded by the target and runs through its spec::LayerRunner (P13b).
+  if (Qwen35* q = m.as<Qwen35>(); q && q->mtp_head) {
+    auto mtp = std::make_unique<MtpHeadDrafter>(g, *q);
     printf("inferd: MTP head drafter (block %d: %d drafts per cycle)\n", mtp->block, mtp->block - 1);
     m.enable_spec(mtp->capture_layers(), mtp->verify_block());
     return mtp;
