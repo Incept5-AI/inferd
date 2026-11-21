@@ -367,6 +367,87 @@ kernel void moe_plan(device const float* rlog [[buffer(0)]], device int* ridx [[
   plan[0] = c;
 }
 
+// moe_plan with a rank-form top-k (fn-decode, 21 Nov 2026): byte-identical outputs to moe_plan. Simdgroup t computes
+// row t's max, exp and sum exactly as moe_topk; the exp'd values go to threadgroup memory and every thread ranks its
+// experts (rank = how many beat it: a larger value, or equal and a lower index = moe_topk's argmax order), stopping
+// once the rank reaches k. Lane 0 of simdgroup t then forms the weights in pick order with moe_topk's expressions.
+// The k dependent simd max/min rounds were most of moe_plan's ~25 us.
+kernel void moe_plan_rk(device const float* rlog [[buffer(0)]], device int* ridx [[buffer(1)]],
+                        device float* rw [[buffer(2)]], device float* rsg [[buffer(3)]], device int* plan [[buffer(4)]],
+                        constant MoePlanArgs& p [[buffer(5)]], uint tid [[thread_index_in_threadgroup]],
+                        uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup int tidx[8 * 16];
+  threadgroup float tval[8 * 16];
+  threadgroup float vv[8][512];
+  threadgroup float tsum[8];
+  threadgroup short mark[512];
+  const int T = p.T, kk = p.k, NU = T * kk, E = p.E;
+  for (int i = tid; i < E; i += 256) mark[i] = -1;
+  device int* upick = plan + 1 + NU;
+  for (int i = tid; i < NU * 8; i += 256) upick[i] = -1;
+  if ((int)sg < T) {  // moe_topk's softmax numerators and sum, unchanged
+    device const float* l = rlog + (size_t)sg * p.stride;
+    constexpr int MAXV = 16;
+    float v[MAXV];
+    const int per = (E + 31) / 32;
+    float mx = -INFINITY;
+    for (int i = 0; i < per; i++) {
+      const int c = i * 32 + lane;
+      v[i] = c < E ? l[c] : -INFINITY;
+      mx = max(mx, v[i]);
+    }
+    mx = simd_max(mx);
+    float sum = 0;
+    for (int i = 0; i < per; i++) { v[i] = exp(v[i] - mx); sum += v[i]; }
+    sum = simd_sum(sum);
+    for (int i = 0; i < per; i++) {
+      const int c = i * 32 + lane;
+      if (c < E) vv[sg][c] = v[i];
+    }
+    if (lane == 0) { tsum[sg] = sum; rsg[sg] = 1.f / (1.f + exp(-l[E])); }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (int q = tid; q < T * E; q += 256) {
+    const int t = q / E, e = q % E;
+    const float x = vv[t][e];
+    int r = 0;
+    for (int f = 0; f < E && r < kk; f++) {
+      const float y = vv[t][f];
+      r += (y > x || (y == x && f < e)) ? 1 : 0;
+    }
+    if (r < kk) { tidx[t * kk + r] = e; tval[t * kk + r] = x; }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if ((int)sg < T && lane == 0) {  // moe_topk's weights: m / sum in pick order, then / tot
+    const float sum = tsum[sg];
+    float wt[16];
+    float tot = 0;
+    for (int j = 0; j < kk; j++) {
+      const float m = tval[sg * kk + j];
+      wt[j] = m / sum;
+      tot += m / sum;
+    }
+    for (int j = 0; j < kk; j++) wt[j] /= tot;
+    for (int j = 0; j < kk; j++) {
+      ridx[sg * kk + j] = tidx[sg * kk + j];
+      rw[sg * kk + j] = wt[j];
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+  if (tid != 0) return;
+  int c = 0;
+  for (int q = 0; q < NU; q++) {
+    const int e = tidx[q];
+    int u;
+    if (!p.dedup) u = c++;
+    else if (mark[e] < 0) { mark[e] = short(c); u = c++; }
+    else u = mark[e];
+    plan[1 + u] = e;
+    upick[u * 8 + q / kk] = q % kk;
+  }
+  plan[0] = c;
+}
+
 // Launch 2b: the gate/up SwiGLU of every pick, each unique expert's weights read once for every row that picked it.
 // Slots (grid y): [0, T * k) the plan's unique experts (threadgroups past the unique count exit), [T * k, T * k + T)
 // the shared expert of row y - T * k. Output columns n = tg.x * 8 + simdgroup: act[(t * (k + 1) + j) * I + n] =

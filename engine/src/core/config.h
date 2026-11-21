@@ -202,6 +202,7 @@ constexpr double kBig = 1e18;
   X(FN_ROUTER_GEMM, Perf, None, Atoi, 64, "", -kBig, kBig, "Flash-Next router as a GEMM from this many rows") \
   X(FN_INJ_NORM, Perf, None, Atoi, 1, "", -kBig, kBig, "Flash-Next fused injection norm") \
   X(FN_FUSE_IPROJ, Perf, None, Atoi, 1, "", -kBig, kBig, "Flash-Next: QSA index projection fused into in_proj") \
+  X(MOE_PLAN_RANK, Perf, None, Atoi, 1, "", 0, 1, "Qwen MoE (Flash-Next, 35B-A3B) routing plan: rank-form top-k (moe_plan_rk, byte-identical to moe_plan's argmax rounds)") \
   X(FN_NATIVE_DEC, Perf, None, Atoi, 1, "", 0, 1, "Flash-Next: decode GEMVs (M <= 2) of linears widened to 8 bits read each part at its native 4/5/6 bits (qmvs, byte-identical to qmv8; a native copy of those weights, ~1.5 GiB)") \
   X(QSA_SC_MB, Perf, None, Int, 64, "", 1, 1 << 16, "QSA score scratch (MiB)") \
   X(QSA_GATHER, Perf, None, Atoi, 1, "", -kBig, kBig, "QSA gathered attention") \

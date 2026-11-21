@@ -96,7 +96,8 @@ inline void Qwen35::encode_moe(Enc& e, const Layer& ly, int T) {
       e.groups(S3(T), S3(32));
       e.k("moe_plan_given").buf(0, ridx).buf(1, plan).args(2, pa);
     } else {
-      e.k("moe_plan").buf(0, rlog).buf(1, ridx).buf(2, rw).buf(3, rsg).buf(4, plan).args(5, pa);
+      static const bool rk = knob::i(KN::MOE_PLAN_RANK) != 0 && cfg.experts <= 512;
+      e.k(rk ? "moe_plan_rk" : "moe_plan").buf(0, rlog).buf(1, ridx).buf(2, rw).buf(3, rsg).buf(4, plan).args(5, pa);
     }
     e.groups(S3(1), S3(256));
     struct { int k, I, K, xr, T; } ga{k, cfg.moe_inter, H, xg, T};
