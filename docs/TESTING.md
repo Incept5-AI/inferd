@@ -74,7 +74,7 @@ On the minis, `agents.py` runs N:N fleets: M6 at 8 to 64 agents (8k and 16k), M5
 | Feature | Coverage | How it was checked / what is missing |
 |---|---|---|
 | Greedy speculative decoding (DFlash2) | **Tested** | `spec_test` matches plain decode except near-ties (§2.2), plus acceptance on agent text (4–5.5 tokens/cycle). |
-| Speculative *sampling* (temperature > 0) | **Light** | One distribution check (400 samples) and the 48-test coding suite. Exact by construction since 2026-11-04 (top-k 1–64; top-p with rows beyond 64 candidates sampled on the host). `spec_sample_test` (GPU, no model) checks the top-K order and the accept/resample distribution against `src/sampling.h` by chi-square; `grammar_test` checks the host sampler (top-k 0, 16, 20, top-p cuts, unconstrained and under a grammar). |
+| Speculative *sampling* (temperature > 0) | **Light** | One distribution check (400 samples) and the 48-test coding suite. Exact by construction since 2026-11-04 (top-k 1–64; top-p with rows beyond 64 candidates sampled on the host). `spec_sample_test` (GPU, no model) checks the top-K order and the accept/resample distribution against `src/core/sampling.h` by chi-square; `grammar_test` checks the host sampler (top-k 0, 16, 20, top-p cuts, unconstrained and under a grammar). |
 | Self-tuning draft block (`SPEC_AUTO`) | **Tested** | Studio and mini A/Bs. |
 | 8-bit KV (default) vs bf16 KV | **Tested** (27B) | ⚠ It breaks Gemma-4. Each new model needs its own check. |
 | Prefix cache (block trie + GDN snapshots) | **Tested** | Fleets reach 93–99% cache hits. |

@@ -9,6 +9,9 @@
 // prefill is split at a snapshot point a little before its end (chat templates re-render the previous turn's
 // tail differently, so follow-up turns diverge a few tokens early) and the slot is copied to a snapshot there.
 // A new request resumes from the deepest trie node that carries a snapshot.
+//
+// Plain C++ (refactor P15, src/core/): the model, the drafter and slot copies record into the step's
+// ops::StepRecorder from the backend; no Metal type appears here (tools/core_check.sh).
 #pragma once
 #include <unordered_set>
 #include <chrono>
@@ -17,23 +20,24 @@
 #include <functional>
 #include <random>
 #include <unordered_map>
-#include "spill.h"
-#include "spec/mtp.h"
-#include "spec/dflash2.h"
-#include "spec/drafter.h"
+#include "backend.h"  // ops::Backend / StepRecorder: the scheduler records steps through the backend seam (P15)
+#include "config.h"
 #include "copydraft.h"
+#include "drafter.h"
 #include "grammar.h"
-#include "sampling.h"
-#include "core/config.h"
-#include "core/step.h"
 #include "model.h"
+#include "mtp.h"
+#include "sampling.h"
+#include "spill.h"
+#include "step.h"
+#include "tree.h"
 
 struct Request {
   uint64_t id;
   std::vector<int> prompt;
   int max_tokens = 256;
   float temperature = 0, top_p = 1;
-  int top_k = 0;  // 0: no limit (src/sampling.h: the one contract for every sampler)
+  int top_k = 0;  // 0: no limit (src/core/sampling.h: the one contract for every sampler)
   // Opt-in approximation (Codex review 2026-11-04, R03): speculate a sampled request the GPU sampler cannot draw
   // exactly (top_k above its K = 64 candidates, or top_k off with top_p 1) by truncating each speculative step to the
   // top K (before 2026-11-04 every sampled request was truncated to 16, silently).
@@ -57,7 +61,7 @@ struct Request {
   std::vector<int> mrope;
   int rope_delta = 0;
   std::vector<uint16_t> embeds;
-  // Structured output: a JSON Schema matcher (src/grammar.h). Host-sampled tokens are drawn under it. Greedy requests
+  // Structured output: a JSON Schema matcher (src/core/grammar.h). Host-sampled tokens are drawn under it. Greedy requests
   // stay speculative: a block's committed tokens are checked against it, and the first rejected one is replaced by that
   // row's masked argmax (exact); if drafts past it were already folded into the state, the sequence is re-queued to
   // re-prefill its prompt + output (Scheduler::step, rollback). Sampled requests are speculated only while the grammar
@@ -146,12 +150,12 @@ struct PrefixCache {
 };
 
 struct Scheduler {
-  Model& m;  // the model interface (src/model.h); what the runtime knows of it, read once the model is loaded:
+  Model& m;  // the model interface (src/core/model.h); what the runtime knows of it, read once the model is loaded:
   const core::ModelInfo mi;
   const core::DeviceCaps dc;   // GPU and GEMM row-tile facts for the spec policy (never the model's GEMM members)
   const core::Capacity mcap;   // step rows and sequences, state slots, the KV pool, the block-table width
   core::SpecCaps mspec;        // the verify scratch, as sized by enable_spec (constructor)
-  Gpu& g;
+  ops::Backend& be;
   core::StepHost step_host;  // this step's rows and sequences (reused across steps)
   core::StepResult step_res;  // its outputs (views into the model's buffers), read after the step completes
   int max_running, step_tokens, snap_margin;
@@ -231,7 +235,7 @@ struct Scheduler {
     std::mt19937_64 rng;
     std::vector<int> ext_idx;  // per prompt position: image feature row, or -1 (empty for text-only prompts)
     bool mtp_fold = false;     // MTP: the last step left this sequence's d1 / pass-0 state on the GPU (MtpDrafter::fold)
-    CopyIndex copy;            // COPY_DRAFT: n-gram index of tokens (src/copydraft.h)
+    CopyIndex copy;            // COPY_DRAFT: n-gram index of tokens (src/core/copydraft.h)
     std::vector<int> cdraft;   // COPY_DRAFT: this step's copy chain (verified instead of the MTP drafts), or empty
     int cmatch = 0;            // COPY_DRAFT: that chain's match length
     int fill = 0;              // SPEC_FILL: verify rows on top of the step's block (spare rows of the last row tile)
@@ -253,11 +257,11 @@ struct Scheduler {
   std::vector<Seq> running;
   std::function<void(const Event&)> emit;
 
-  // The one drafter (src/spec/drafter.h; refactor P13), and its typed views for the drafter-specific planning: d =
-  // DFlash2 (block policy, tuner, token trees, SPEC_FILL, its block scratch), mtp = Flash-Next's MTP head (passes,
-  // folds, the copy-chain check). At most one view is set.
+  // The one drafter (src/core/drafter.h; refactor P13), and its typed views for the drafter-specific planning: d =
+  // the block drafter, DFlash2 (block policy, tuner, token trees, SPEC_FILL, its block scratch), mtp = Flash-Next's MTP
+  // head (passes, folds, the copy-chain check). At most one view is set.
   spec::Drafter* drafter = nullptr;
-  DFlash2* d = nullptr;
+  spec::BlockDrafter* d = nullptr;
   MtpDrafter* mtp = nullptr;
   std::vector<int> last_prompt;  // per planned sequence: its last row completes a greedy prompt (MTP fold)
   bool debug = knob::present(KN::INFERD_DEBUG);
@@ -418,7 +422,7 @@ struct Scheduler {
     }
   } tuner;
   bool spec_auto = knob::on(KN::SPEC_AUTO);
-  // Token trees (TREE=<nodes>, up to kMaxBlock; src/tree.h): with at most tree_seqs greedy decoders, each verifies
+  // Token trees (TREE=<nodes>, up to kMaxBlock; src/core/tree.h): with at most tree_seqs greedy decoders, each verifies
   // a draft tree built on the host from the drafter's per-position candidates instead of a chain. Fleets keep chains.
   // Default 16 nodes (TREE=0: chains only). Single stream, Studio, fixed prompts: 213 -> 231 tok/s (2026-11-02).
   int tree_n = (int)knob::strict(KN::TREE);
@@ -554,9 +558,10 @@ struct Scheduler {
             (unsigned long long)s.req.id, spill->restore_s);
   }
 
-  Scheduler(Model& m, Gpu& g, int max_running, int step_tokens, int snap_margin = 16, spec::Drafter* drafter = nullptr)
-      : m(m), mi(m.info()), dc(m.caps()), mcap(m.capacity()), g(g), max_running(max_running), step_tokens(step_tokens),
-        snap_margin(snap_margin), drafter(drafter), d(drafter ? drafter->as_dflash2() : nullptr),
+  Scheduler(Model& m, ops::Backend& be, int max_running, int step_tokens, int snap_margin = 16,
+            spec::Drafter* drafter = nullptr)
+      : m(m), mi(m.info()), dc(m.caps()), mcap(m.capacity()), be(be), max_running(max_running), step_tokens(step_tokens),
+        snap_margin(snap_margin), drafter(drafter), d(drafter ? drafter->as_block() : nullptr),
         mtp(drafter ? drafter->as_mtp() : nullptr) {
     if (drafter) {  // a no-op when the server already sized the verify scratch (spec::make_drafter)
       m.enable_spec(drafter->capture_layers(), drafter->max_block());
@@ -663,7 +668,7 @@ struct Scheduler {
       s.req.max_tokens = std::min(s.req.max_tokens, room);
     }
     // Sampled requests are speculated too (speculative sampling on the GPU, spec_accept_s) unless SPEC_SAMPLE=0, but only
-    // where that sampler draws the requested distribution exactly (src/sampling.h spec_exact: top_k 1..K, or top_k
+    // where that sampler draws the requested distribution exactly (src/core/sampling.h spec_exact: top_k 1..K, or top_k
     // off with top_p < 1, rows outside the K candidates sampled here; Codex review 2026-11-04, R03). Other sampled
     // requests decode one token per step on the host sampler, unless they opted into truncation (spec_truncate).
     static const bool spec_sample = knob::on(KN::SPEC_SAMPLE);
@@ -1429,7 +1434,7 @@ struct Scheduler {
     return o + "]]";
   }
 
-  int sample(const uint16_t* lg, Seq& s) {  // src/sampling.h: the one contract (top_k 0 = the whole vocabulary)
+  int sample(const uint16_t* lg, Seq& s) {  // src/core/sampling.h: the one contract (top_k 0 = the whole vocabulary)
     const int V = mi.vocab;
     if (s.req.processed()) return sample_processed(lg, s);
     if (s.req.grammar)
@@ -1590,7 +1595,7 @@ struct Scheduler {
     // The drafter drafts its whole block and the tree takes what it needs: a tree of n nodes is at most n - 1 deep.
     if (use_tree) L = std::min(d->block, tree_nodes);
     for (auto& r : running) r.cdraft.clear(), r.fill = 0;
-    if (mtp && copy_on && (!copy_solo || n_dec == 1)) {  // context-copy chains (src/copydraft.h)
+    if (mtp && copy_on && (!copy_solo || n_dec == 1)) {  // context-copy chains (src/core/copydraft.h)
       static const int ng = knob::i(KN::COPY_NG);
       for (auto& r : running) {
         if (!r.decoding() || !r.spec_ok || r.req.temperature > 0) continue;
@@ -1599,7 +1604,7 @@ struct Scheduler {
         const int n = r.copy.propose(r.tokens, r.computed, std::min(copy_k, kMaxBlock - 1), r.cdraft, match);
         bool use = copy_on == 1 ? n >= L - 1 : n > L - 1;
         if (use && copy_check)
-          use = r.mtp_fold ? r.cdraft[0] == mtp->d1s.ptr<int>()[r.slot] : match >= copy_trust;
+          use = r.mtp_fold ? r.cdraft[0] == mtp->d1()[r.slot] : match >= copy_trust;
         if (use && copy_on == 1) {  // adaptive: the length with the best expected tokens per ms, or MTP
           const int k = copy_pol.choose(match, n, L);
           use = k > 0;
@@ -1760,20 +1765,19 @@ struct Scheduler {
                 work[j].spec ? " spec" : "");
       fprintf(stderr, "\n");
     }
-    id<MTLCommandBuffer> cb = [g.queue commandBuffer];
-    id<MTLCommandBuffer> dcb = nil;          // tree steps: the drafter's command buffer
+    std::unique_ptr<ops::StepRecorder> rp = be.begin_step();
+    ops::StepRecorder& rec = *rp;
     std::vector<int> dblk(who.size(), -1);   // tree steps: each sequence's block index in the drafter's rows
-    if (!restores.empty() || !zeros.empty() || !gsnaps.empty()) {
-      id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
-      for (auto [src, dst] : gsnaps) { m.caches().encode_copy_slot(b, src, dst); if (drafter) drafter->encode_copy_slot(b, src, dst); }
-      for (auto [src, dst] : restores) { m.caches().encode_copy_slot(b, src, dst); if (drafter) drafter->encode_copy_slot(b, src, dst); }
-      for (int z : zeros) { m.caches().encode_zero_slot(b, z); if (drafter) drafter->encode_zero_slot(b, z); }
-      [b endEncoding];
+    if (!restores.empty() || !zeros.empty() || !gsnaps.empty()) {  // one copy pass, before anything computes
+      for (auto [src, dst] : gsnaps) { m.copy_slot(rec, src, dst); if (drafter) drafter->copy_slot(rec, src, dst); }
+      for (auto [src, dst] : restores) { m.copy_slot(rec, src, dst); if (drafter) drafter->copy_slot(rec, src, dst); }
+      for (int z : zeros) { m.zero_slot(rec, z); if (drafter) drafter->zero_slot(rec, z); }
+      rec.end_pass();
     }
     if (d) {
       // Drafter: enter last step's committed rows into its context, then draft every greedy decoding sequence.
       std::vector<spec::CtxRow> ctx;
-      std::vector<DFlash2::BlockSeq> blocks;
+      std::vector<spec::BlockSeq> blocks;
       for (size_t j = 0; j < who.size(); j++) {
         Seq& s = running[who[j]];
         ctx.insert(ctx.end(), s.pend.begin(), s.pend.end());
@@ -1783,19 +1787,17 @@ struct Scheduler {
           blocks.push_back({s.slot, s.computed, s.tokens[s.computed], step_host.seq_row0[j], work[j].tree, work[j].n,
                             work[j].tree ? 0 : std::max(L, work[j].n)});
       }
-      Enc e(g, cb);
-      d->encode_context(e, ctx, 0);
-      d->encode_block(e, blocks, L);
+      d->encode_context(rec, ctx, 0);  // one compute pass: context, blocks, GPU trees
+      d->encode_block(rec, blocks, L);
       if (n_tree && tree_gpu) {
         std::vector<std::array<int, 4>> ts;
         for (size_t j = 0; j < who.size(); j++)
           if (work[j].tree) ts.push_back({dblk[j] * L, step_host.seq_row0[j], work[j].pos0, work[j].n});
-        d->encode_tree(e, ts, tree_params, L);
+        d->encode_tree(rec, ts, tree_params, L);
       }
-      e.end();
+      rec.end_pass();
       const bool host_tree = n_tree && !tree_gpu;
-      if (hk.split() || host_tree) hk.commit_early(cb);  // draft on the GPU while the target step is encoded
-      if (host_tree) dcb = hk.early_buffers().back();
+      if (hk.split() || host_tree) rec.flush();  // draft on the GPU while the target step is encoded (host trees wait on it)
     }
     bool any_spec = false;
     // Tree steps keep the verify in one command buffer, committed only once the trees are in its input rows.
@@ -1818,18 +1820,18 @@ struct Scheduler {
         any_spec |= work[j].spec;
         maxn = std::max(maxn, counts[j]);
         h2.push_back({p0 >= 1 ? s.tokens[p0 - 1] : 0, p0 >= 2 ? s.tokens[p0 - 2] : 0});
+        int* next = mtp->next_rows();
         for (int k = 0; k < counts[j]; k++) {
           const int p = p0 + k;
-          mtp->next.ptr<int>()[r0 + k] = !work[j].spec && p + 1 < (int)s.tokens.size() ? s.tokens[p + 1] : 0;
+          next[r0 + k] = !work[j].spec && p + 1 < (int)s.tokens.size() ? s.tokens[p + 1] : 0;
         }
       }
-      Enc e(g, cb);
       static const bool skip_draft = knob::on(KN::MTP_SKIP_DRAFT);  // test: junk drafts
-      if (!skip_draft) mtp->encode_draft(e, cb, ds, L - 1, folded);
-      mtp->ids_fix(e, h2, maxn, any_spec);
-      if (mtp->ids_check) mtp->ids_all(e, (int)who.size(), maxn);
-      e.end();
-      if (hk.split() && any_spec) hk.commit_early(cb);
+      if (!skip_draft) mtp->encode_draft(rec, ds, L - 1, folded);  // one compute pass: drafts and n-gram ids
+      mtp->ids_fix(rec, h2, maxn, any_spec);
+      if (mtp->ids_check) mtp->ids_all(rec, (int)who.size(), maxn);
+      rec.end_pass();
+      if (hk.split() && any_spec) rec.flush();
     }
     {
       static const bool split_pf = knob::on(KN::FN_SPLIT_PF);
@@ -1843,13 +1845,12 @@ struct Scheduler {
     }
     // Host-built trees: wait for the drafter, build each tree and write it into the target's input rows.
     auto install_trees = [&] {
-      [dcb waitUntilCompleted];
+      rec.wait_flushed();  // host point: the drafter's flushed work
       for (size_t j = 0; j < who.size(); j++) {
         if (!work[j].tree) continue;
         Seq& s = running[who[j]];
         const int r = dblk[j];
-        DraftOut o{d->cand.ptr<int>(), d->unary.ptr<float>(), d->hp.ptr<uint16_t>(), d->pred_cb.ptr<uint16_t>(),
-                   d->succ_cb.ptr<uint16_t>(), r * L, L};
+        const DraftOut o = d->draft_out(r * L, L);
         Tree t;
         build_tree(o, s.tokens[s.computed], tree_params, t);
         m.set_tree((int)j, s.computed, t);
@@ -1862,11 +1863,10 @@ struct Scheduler {
     const bool host_trees = n_tree && !tree_gpu;
     const bool trees_first = host_trees && hk.ane_rows(T);
     if (trees_first) install_trees();
-    m.encode_step(cb, T, (int)work.size());
+    m.encode_step(rec, T, (int)work.size());
     if (mtp) {
-      Enc e(g, cb);
-      mtp->encode_context(e, cb, T, (int)work.size(), any_spec, last_prompt);
-      e.end();
+      mtp->encode_context(rec, T, (int)work.size(), any_spec, last_prompt);
+      rec.end_pass();
     }
     if (d) {
       // Prefill rows are all committed: enter them into the drafter context now, so snapshots include them.
@@ -1877,9 +1877,8 @@ struct Scheduler {
         int r0 = step_host.seq_row0[j];
         for (int k = 0; k < counts[j]; k++) ctx.push_back({r0 + k, s.computed + k, s.slot});
       }
-      Enc e(g, cb);
-      d->encode_context(e, ctx, 1);
-      e.end();
+      d->encode_context(rec, ctx, 1);
+      rec.end_pass();
     }
     // Snapshots are decided after planning: a sequence snapshots when this step ends exactly at its point.
     for (size_t j = 0; j < who.size(); j++) {
@@ -1889,32 +1888,21 @@ struct Scheduler {
       take_snapshots(s, snaps);
       s.computed -= counts[j];
     }
-    if (!snaps.empty()) {
-      id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
-      for (auto [src, dst] : snaps) { m.caches().encode_copy_slot(b, src, dst); if (drafter) drafter->encode_copy_slot(b, src, dst); }
-      [b endEncoding];
+    if (!snaps.empty()) {  // one copy pass
+      for (auto [src, dst] : snaps) { m.copy_slot(rec, src, dst); if (drafter) drafter->copy_slot(rec, src, dst); }
+      rec.end_pass();
     }
     hk.set_split(saved_split);
     if (host_trees && !trees_first) install_trees();
-    [cb commit];
-    [cb waitUntilCompleted];
+    rec.submit();
+    rec.wait();
     if (debug) fprintf(stderr, "[%.3f s] ", std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count());
     if (debug)
       fprintf(stderr, "  step %.1f ms since planning (last command buffer GPU %.1f ms)\n",
-              std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_plan).count(),
-              (cb.GPUEndTime - cb.GPUStartTime) * 1e3);
-    std::vector<id<MTLCommandBuffer>>& early = hk.early_buffers();
-    if (debug && !early.empty()) {
-      fprintf(stderr, "    early command buffers (GPU start..end ms, relative to the first):");
-      const double g0 = early[0].GPUStartTime;
-      for (id<MTLCommandBuffer> c : early) fprintf(stderr, " %.1f..%.1f", (c.GPUStartTime - g0) * 1e3, (c.GPUEndTime - g0) * 1e3);
-      fprintf(stderr, " | last %.1f..%.1f\n", (cb.GPUStartTime - g0) * 1e3, (cb.GPUEndTime - g0) * 1e3);
-    }
-    NSError* err = cb.error;
-    for (id<MTLCommandBuffer> c : early)
-      if (c.error) err = c.error;
-    early.clear();
-    if (err) {  // snapshots published this step hold no valid state: drop them (Codex review R01)
+              std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_plan).count(), rec.gpu_ms());
+    if (debug) rec.report_parts(stderr);
+    const std::string err = rec.error();  // every submission of the step (empty: none)
+    if (!err.empty()) {  // snapshots published this step hold no valid state: drop them (Codex review R01)
       for (int id : pending_snaps)
         if (cache.nodes.count(id) && cache.nodes[id].snapshot >= 0) {
           free_slots.push_back(cache.nodes[id].snapshot);
@@ -1922,15 +1910,15 @@ struct Scheduler {
           snapshot_count--;
         }
     }
-    if (err && stateless) {  // every node is a resume point: drop those this step was writing (and their subtrees)
+    if (!err.empty() && stateless) {  // every node is a resume point: drop those this step was writing (and their subtrees)
       std::vector<int> bad(pending_nodes.begin(), pending_nodes.end());
       std::sort(bad.begin(), bad.end(), std::greater<int>());  // children have larger ids than their parents
       for (int id : bad) drop_subtree(id);
     }
     pending_nodes.clear();
     pending_snaps.clear();
-    if (err) {
-      fprintf(stderr, "step failed: %s\n", err.localizedDescription.UTF8String);
+    if (!err.empty()) {
+      fprintf(stderr, "step failed: %s\n", err.c_str());
       for (int i = (int)running.size() - 1; i >= 0; i--) finish(i, "error");
       return true;
     }
@@ -2010,7 +1998,7 @@ struct Scheduler {
         std::vector<int> lp_rows;  // logprobs: committed token k is scored by verify row k (chains only, tree_for)
         if (s.req.logprobs >= 0)
           for (int k = 0; k < c; k++) lp_rows.push_back(res.out_base[j] + (work[j].tree ? tp[k] : k));
-        if (s.req.grammar) {  // structured output: the committed tokens must pass the grammar (src/grammar.h)
+        if (s.req.grammar) {  // structured output: the committed tokens must pass the grammar (src/core/grammar.h)
           const int* e = res.emit + j * res.emit_stride;
           const bool sampled = s.req.temperature > 0;
           const int ok = s.req.grammar->advance(e, c, s.req.stop_ids, sampled);

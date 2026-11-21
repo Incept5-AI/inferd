@@ -1,5 +1,5 @@
 // inv_dump: the gate's bit-identity invariance runs (refactor step P4; 04-quality.md section 2.1 "Invariance suite").
-// Harness only: it includes the engine sources of this tree (src/qwen35.h, src/spill.h) unmodified, drives them the
+// Harness only: it includes the engine sources of this tree (src/qwen35.h, src/core/spill.h) unmodified, drives them the
 // way the scheduler does, and runs from engine/ (cwd must hold build/core.metallib). No engine hook is needed.
 //
 //   inv_dump <model_dir> <tokens.txt> <out_dir> <seq> <P> <H> <R> [N]
@@ -25,7 +25,7 @@
 #include <sstream>
 #include <sys/stat.h>
 #include "../../src/qwen35.h"
-#include "../../src/spill.h"
+#include "../../src/core/spill.h"
 
 static double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
@@ -33,9 +33,9 @@ static void wait_step(Qwen35& m, id<MTLCommandBuffer> cb) {
   [cb commit];
   [cb waitUntilCompleted];
   if (cb.error) { fprintf(stderr, "step: %s\n", cb.error.localizedDescription.UTF8String); exit(1); }
-  for (id<MTLCommandBuffer> e : m.early)  // CB_SPLIT: committed earlier on the same queue, so already complete
+  for (id<MTLCommandBuffer> e : m.g.early)  // CB_SPLIT: committed earlier on the same queue, so already complete
     if (e.error) { fprintf(stderr, "early buffer: %s\n", e.error.localizedDescription.UTF8String); exit(1); }
-  m.early.clear();
+  m.g.early.clear();
 }
 
 int main(int argc, char** argv) {

@@ -237,7 +237,7 @@ It also reports whether `base` matches across CB_SPLIT settings.
 **`batch`: batch composition is within the band.** It runs the decode path alone (G = 1) and with G − 1 other
 sequences in the same steps. Each run is scored against R0 by the exact-pass rule.
 
-**`gtest`: speculative sampling against `src/sampling.h`.** It uses `spec_sample_test`'s rows, cases and kernels at
+**`gtest`: speculative sampling against `src/core/sampling.h`.** It uses `spec_sample_test`'s rows, cases and kernels at
 10⁵ draws. Cells with expected count < 5 are pooled. A case passes at p > 0.01. A draw outside the support, or handed
 to the host, fails it.
 

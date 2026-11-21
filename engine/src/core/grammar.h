@@ -977,7 +977,7 @@ struct Matcher {
     return n;
   }
 
-  // Sample one token from bf16 logits under the grammar and advance past it. The contract (src/sampling.h, the same as
+  // Sample one token from bf16 logits under the grammar and advance past it. The contract (src/core/sampling.h, the same as
   // the unconstrained sampler's): greedy = the argmax over the allowed tokens; sampling = the allowed tokens only, the
   // top_k of them by logit (top_k 0: all of them), softmax at `temp`, the top_p nucleus, a draw. Sampled requests are
   // not speculated while the grammar is active (Scheduler: the GPU's speculative sampler sees only 16 candidates per

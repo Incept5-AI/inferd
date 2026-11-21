@@ -130,7 +130,7 @@ def _gen_default(key, ok):
 # (Qwen3.8: top_k 20, top_p 0.95; Gemma-4: 64, 0.95), else no limit and 1.0. Temperature stays 0.7 when omitted. With
 # top_k <= 64 the default sampled request is drawn exactly on the speculative path.
 DEFAULT_TOP_K = int(_gen_default("top_k", lambda v: v == int(v) and 0 <= v <= 1 << 20) or 0)
-SPEC_CANDIDATES = 64  # the engine's speculative candidates per row (SPEC_TOPK; src/sampling.h kSpecTopK)
+SPEC_CANDIDATES = 64  # the engine's speculative candidates per row (SPEC_TOPK; src/core/sampling.h kSpecTopK)
 DEFAULT_TOP_P = float(_gen_default("top_p", lambda v: 0 < v <= 1) or 1.0)
 eos = gen_cfg.get("eos_token_id", gen_cfg.get("text_config", {}).get("eos_token_id", []))
 _end = [tok.convert_tokens_to_ids(t) for t in ("<|im_end|>", "<|eot|>", "<end_of_turn>", "<turn|>") if t in tok.get_vocab()]
@@ -222,7 +222,7 @@ class Engine:
         self.check_socket(args.socket)
         reader, self.writer = await asyncio.open_unix_connection(args.socket, limit=1 << 24)
         asyncio.create_task(self.pump(reader))
-        self.writer.write(await asyncio.to_thread(structured.vocab_op, tok))  # for constrained JSON (src/grammar.h)
+        self.writer.write(await asyncio.to_thread(structured.vocab_op, tok))  # for constrained JSON (src/core/grammar.h)
         await self.writer.drain()
 
     alive = False
@@ -2031,7 +2031,7 @@ async def complete(body, prompts=None):
            "top_k": max(0, top_k), "stop": stop_ids}
     if body.get("seed") is not None:
         gen["seed"] = int(body["seed"])
-    # vLLM's logits processing (src/scheduler.h Request: host sampler, never speculated; only fields that change
+    # vLLM's logits processing (src/core/scheduler.h Request: host sampler, never speculated; only fields that change
     # anything are sent, so a request at the defaults keeps the speculative path).
     for k, neutral in (("presence_penalty", 0), ("frequency_penalty", 0), ("repetition_penalty", 1), ("min_p", 0)):
         if body.get(k) is not None and float(body[k]) != neutral:
@@ -2043,7 +2043,7 @@ async def complete(body, prompts=None):
     n_lp = (int(body.get("top_logprobs") or 0) if body.get("logprobs") else None) if chat else body.get("logprobs")
     if n_lp is not None:
         gen["logprobs"] = int(n_lp)
-    # Sampling contract (Codex review 2026-11-04, R03; src/sampling.h): top_k 0 / -1 is no limit, over the whole
+    # Sampling contract (Codex review 2026-11-04, R03; src/core/sampling.h): top_k 0 / -1 is no limit, over the whole
     # vocabulary, on every path. The speculative sampler sees 64 candidates per row: exact for top_k 1..64 and, with
     # top_k off, for top_p < 1 (a row whose nucleus does not fit is sampled by the engine's host sampler: "spec_host").
     # top_k above 64, or off with top_p 1, decodes one token per step unless the request opts into truncation to the
@@ -2466,7 +2466,7 @@ async def structured_chat(body):
         return JSONResponse({"error": {"message": str(e), "type": "invalid_request_error",
                                        "param": "response_format"}}, status_code=400)
     plain = {k: v for k, v in body.items() if k not in ("response_format", "stream", "stream_options", "_grammar")}
-    # strict: true -> constrained decoding in the engine (src/grammar.h), validated afterwards all the same (the grammar
+    # strict: true -> constrained decoding in the engine (src/core/grammar.h), validated afterwards all the same (the grammar
     # loosens anyOf/oneOf, numeric bounds, uniqueItems...); "constrained" in the request overrides either way.
     constrained = spec is not None and bool(policy.get("constrained", spec["strict"]))
     if constrained:

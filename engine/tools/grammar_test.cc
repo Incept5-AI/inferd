@@ -1,8 +1,8 @@
-// Unit test for src/grammar.h (no GPU, no model): schema -> matcher, fed character by character.
+// Unit test for src/core/grammar.h (no GPU, no model): schema -> matcher, fed character by character.
 //   clang++ -std=c++20 -O2 tools/grammar_test.cc -o build/grammar_test && build/grammar_test
 #include <chrono>
 #include <cstdio>
-#include "../src/grammar.h"
+#include "../src/core/grammar.h"
 
 static int fails = 0, runs = 0;
 
@@ -255,7 +255,7 @@ int main() {
     freq("digits, top_p 0.9, top_k 3, temp 1.3", S, b, lg, al, 1.3f, 0.9f, 3);
   }
 
-  // ---- the unconstrained sampler (Codex review 2026-11-04, R03): the same contract (src/sampling.h), top_k 0 = no
+  // ---- the unconstrained sampler (Codex review 2026-11-04, R03): the same contract (src/core/sampling.h), top_k 0 = no
   // limit. Broad logits: 40 tokens near the top and a long tail, so top_k 0 / 16 / 20 and top_p cut in different places.
   auto ufreq = [&](const char* name, const std::vector<float>& logits, float temp, float top_p, int top_k) {
     std::vector<uint16_t> lg;

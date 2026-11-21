@@ -32,13 +32,9 @@
 #include <filesystem>
 #include <fstream>
 #include <unordered_map>
-#include "core/config.h"  // plain C++: the host test includes it too
-#include "core/spec.h"    // core::DrafterSlots: the drafter's per-slot state (plain C++)
-#ifndef SPILL_HOST_TEST  // tools/spill_test.cc supplies host stubs
-#include "gpu.h"
-#include "cache_store.h"
-#include "model.h"
-#endif
+#include "config.h"
+#include "model.h"  // core::CacheView: the model's cache layout and regions (plain C++ since P15)
+#include "spec.h"   // core::DrafterSlots: the drafter's per-slot state
 
 // Streaming 64-bit checksum (xxHash64-style: four lanes over 32-byte stripes, ~10 GB/s); the result does not depend
 // on how the input is split into add() calls.
@@ -79,7 +75,7 @@ struct Sum64 {
 };
 
 struct SpillTier {
-  Model& m;
+  core::CacheView& m;
   core::DrafterSlots* d;  // the drafter's per-slot state (its context rings), or none
   std::string dir;
   size_t quota, used = 0;
@@ -148,7 +144,7 @@ struct SpillTier {
 
   // The tier lives in <SPILL_DIR>/inferd-spill, which it owns: only that subdirectory is ever cleared or removed, so a
   // mistaken SPILL_DIR (a home or project directory) cannot be deleted (Codex review F04, 2026-11-01).
-  SpillTier(Model& m, core::DrafterSlots* d, const std::string& base, double gib, const std::string& identity = "")
+  SpillTier(core::CacheView& m, core::DrafterSlots* d, const std::string& base, double gib, const std::string& identity = "")
       : m(m), d(d), dir(base + "/inferd-spill"), quota((size_t)(gib * (1ull << 30))) {
     persist = knob::on(KN::SPILL_PERSIST);
     // One engine per tier: an exclusive lock beside the directory (inside it would be deleted by a clear), held for the
@@ -297,11 +293,11 @@ struct SpillTier {
     return dir + b;
   }
 
-  // The regions of one block (every paged cache, head-plane aware: CacheStore::block_regions) and of one state slot
-  // (every slot cache, then the drafter's rings), in file order: f(ptr, bytes).
-  template <class F> void block_regions(int b, F&& f) { m.caches().block_regions(b, f); }
+  // The regions of one block (every paged cache, head-plane aware: core::CacheView::block_regions) and of one state
+  // slot (every slot cache, then the drafter's rings), in file order: f(ptr, bytes).
+  template <class F> void block_regions(int b, F&& f) { m.block_regions(b, f); }
   template <class F> void state_regions(int slot, F&& f) {
-    m.caches().slot_regions(slot, f);
+    m.slot_regions(slot, f);
     if (d) d->slot_regions(slot, f);  // DFlash2: each layer's K then V ring of the slot
   }
 

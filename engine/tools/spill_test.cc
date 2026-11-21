@@ -1,4 +1,4 @@
-// Host test of the SSD tier (src/spill.h) with stub model buffers: round trip, checksums, quota accounting with token
+// Host test of the SSD tier (src/core/spill.h) with stub model buffers: round trip, checksums, quota accounting with token
 // files, persistence/recovery, malformed names, the directory lock and content identity (Codex review 2026-11-02, S07);
 // failed writes (quota exhaustion, a read-only directory, a disabled tier, a short write) are reported as failures and
 // leave no entry, files or quota behind, so callers that acknowledge persistence can trust the status (2026-11-03, R05).
@@ -15,7 +15,7 @@
 
 #include "core/cache.h"  // KV_BLOCK, CacheLayout (plain C++: core/ builds without Metal)
 #include "core/spec.h"   // core::DrafterSlots (the stub drafter below)
-#include "core/model.h"  // ModelInfo
+#include "core/model.h"  // ModelInfo, core::CacheView (what the tier takes of a model)
 struct Buf {
   std::vector<char> b;
   template <class T> T* ptr() { return (T*)b.data(); }
@@ -36,7 +36,7 @@ struct Cfg {
   int hkv = 2, dh = 8, conv_k = 4, lhv = 2, ldv = 4, ldk = 4;
   int conv_dim() const { return 16; }
 };
-struct Model {
+struct StubModel final : core::CacheView {
   Cfg cfg;
   bool kv8 = false;
   std::vector<Buf> kc, vc, ks, vs, conv_state, ssm_state;
@@ -49,7 +49,7 @@ struct Model {
   size_t kv_ns() const { return NS; }
   size_t ssm_bytes() const { return (size_t)cfg.lhv * cfg.ldv * cfg.ldk * 4; }
   HostStore cache;
-  Model() {
+  StubModel() {
     for (int l = 0; l < 2; l++) {
       kc.push_back({std::vector<char>((size_t)cfg.hkv * NS * cfg.dh * 2)});
       vc.push_back({std::vector<char>((size_t)cfg.hkv * NS * cfg.dh * 2)});
@@ -79,15 +79,16 @@ struct Model {
         cache.scales.push_back(nullptr);
       }
   }
-  // The Model interface (src/model.h) as the tier uses it.
-  core::ModelInfo info() const {
+  // core::CacheView: what the tier uses of a model.
+  core::ModelInfo info() const override {
     core::ModelInfo i;
     i.kv8 = kv8, i.kv4 = kv4, i.kv4_rot = kv4_rot, i.state_bf16 = state_bf16;
     return i;
   }
-  const core::CacheLayout& layout() const { return cache.L; }
-  HostStore& caches() { return cache; }
-  Model(const Model&) = delete;  // cache points into this object's buffers
+  const core::CacheLayout& layout() const override { return cache.L; }
+  void block_regions(int b, const core::RegionFn& f) override { cache.block_regions(b, f); }
+  void slot_regions(int s, const core::RegionFn& f) override { cache.slot_regions(s, f); }
+  StubModel(const StubModel&) = delete;  // cache points into this object's buffers
   void fill(int seed) {
     for (auto* v : {&kc, &vc, &conv_state, &ssm_state})
       for (auto& b : *v)
@@ -111,8 +112,7 @@ struct Drafter : core::DrafterSlots {  // DFlash2's rings, as src/spec/dflash2.h
     }
   }
 };
-#define SPILL_HOST_TEST
-#include "../src/spill.h"
+#include "../src/core/spill.h"
 
 extern "C" const char* __asan_default_options() { return "exitcode=99"; }
 static int fails = 0, total = 0;
@@ -128,12 +128,12 @@ static uint64_t chain_hash(const std::vector<int>& t) {
   for (size_t i = 0; i < t.size() / KV_BLOCK; i++) h = SpillTier::extend(h, t.data() + i * KV_BLOCK);
   return h;
 }
-static bool same_block(Model& a, Model& b, int blk_a, int blk_b) {
+static bool same_block(StubModel& a, StubModel& b, int blk_a, int blk_b) {
   const size_t per = (size_t)KV_BLOCK * a.cfg.dh * 2;
   for (size_t l = 0; l < a.kc.size(); l++)
     for (int h = 0; h < a.cfg.hkv; h++) {
-      size_t oa = ((size_t)h * Model::NS + (size_t)blk_a * KV_BLOCK) * a.cfg.dh * 2;
-      size_t ob = ((size_t)h * Model::NS + (size_t)blk_b * KV_BLOCK) * a.cfg.dh * 2;
+      size_t oa = ((size_t)h * StubModel::NS + (size_t)blk_a * KV_BLOCK) * a.cfg.dh * 2;
+      size_t ob = ((size_t)h * StubModel::NS + (size_t)blk_b * KV_BLOCK) * a.cfg.dh * 2;
       if (memcmp(a.kc[l].b.data() + oa, b.kc[l].b.data() + ob, per) || memcmp(a.vc[l].b.data() + oa, b.vc[l].b.data() + ob, per))
         return false;
     }
@@ -151,7 +151,7 @@ static void flip_byte(const std::string& p, long off) {
 int main() {
   char tmpl[] = "/tmp/spill_test.XXXXXX";
   std::string base = mkdtemp(tmpl);
-  Model m, ref;
+  StubModel m, ref;
   m.fill(3), ref.fill(3);
   const auto t3 = toks(3, 1);
   const uint64_t h3 = chain_hash(t3);

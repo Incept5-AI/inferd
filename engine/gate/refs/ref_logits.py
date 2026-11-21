@@ -29,7 +29,7 @@ SHORT = [REPEAT * 8,
          "Paris est la capitale de la France et la plus grande ville du pays. " * 6]
 
 
-CORPUS = ("docs/ARCHITECTURE.md", "docs/RESULTS.md", "engine/src/scheduler.h", "docs/EXPERIMENTS.md")
+CORPUS = ("docs/ARCHITECTURE.md", "docs/RESULTS.md", "engine/src/core/scheduler.h", "docs/EXPERIMENTS.md")
 
 
 # A release tarball has no sources: tools/package.sh copies the docs to tools/corpus/, and the code text is the shipped

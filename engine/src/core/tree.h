@@ -20,8 +20,8 @@
 #include <cstring>
 #include <queue>
 #include <vector>
-#include "core/config.h"
-#include "core/consts.h"  // kMaxTree: most nodes per tree (the ancestor mask is a uint32)
+#include "config.h"
+#include "consts.h"  // kMaxTree: most nodes per tree (the ancestor mask is a uint32)
 
 struct Tree {
   int n = 0;

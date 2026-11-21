@@ -114,10 +114,10 @@ flowchart LR
 | `engine/src/qwen35.h` | the model (`Qwen35Config`, `Layer`, `Qwen35`): buffers, KV pool, state slots, GEMM routing, `set_batch`, `encode_step`, attention planning, MoE FFN, ANE split |
 | `engine/src/moe.h` | MoE weight stacks (`MoeW`, `load_moe`) |
 | `engine/src/dflash.h` | the DFlash2 drafter (`Drafter`): context append and draft block |
-| `engine/src/scheduler.h` | `Scheduler`: admission, step planning, prefix trie (`PrefixCache`), snapshots, eviction, preemption, `BlockTuner`, sampling, commit |
-| `engine/src/spill.h` | `SpillTier`: content-addressed SSD tier, persistence |
+| `engine/src/core/scheduler.h` | `Scheduler`: admission, step planning, prefix trie (`PrefixCache`), snapshots, eviction, preemption, `BlockTuner`, sampling, commit |
+| `engine/src/core/spill.h` | `SpillTier`: content-addressed SSD tier, persistence |
 | `engine/src/ane.h` | `AneFfn`: private AppleNeuralEngine client, MIL program generation, IOSurface buffers |
-| `engine/src/json.h` | minimal JSON parser |
+| `engine/src/core/json.h` | minimal JSON parser |
 | `engine/kernels/{common,linear,moe,attn,model}/*.metal` | kernels by family (section 17) |
 | `engine/third_party/mlx` | vendored MLX v0.32.3 Metal kernel headers, MIT, with our patches (section 18) |
 | `engine/tools/server.mm` | `inferd` |
@@ -393,7 +393,7 @@ slots:  [ running seq 0 | running seq 1 | ... | snapshot A | snapshot B | ... | 
 
 ## 10. The scheduler
 
-`Scheduler::step()` (`src/scheduler.h`) runs once per engine step:
+`Scheduler::step()` (`src/core/scheduler.h`) runs once per engine step:
 
 1. **Admit** waiting requests (in order) while fewer than `max_running` are running:
    - reject a prompt whose `prompt + max_tokens` exceeds `max_ctx`;
@@ -467,7 +467,7 @@ chain, `pin_snap` on its end: never evicted, not counted as free by `fits`); `se
 snapshot (`Node::sess`), which `evict_key` orders after every unmarked prefix; `no_cache` requests take no snapshot
 points. `ctx_offload` / `session_offload` spill a chain and free its unshared tail (`drop_chain`).
 
-### SSD tier (`src/spill.h`)
+### SSD tier (`src/core/spill.h`)
 
 ```
 SPILL_DIR/
@@ -544,7 +544,7 @@ sequenceDiagram
   1..64 draws from the full top-k set; with top-k off and top-p < 1, `verify_zpart` sums each row's softmax normaliser
   over the whole vocabulary (64 shards) and the nucleus is cut against it, so it is exact whenever the nucleus fits in
   the 64 candidates; a row where it does not is handed to the host (`vhost`), which samples it from the full logits
-  under `src/sampling.h` and replaces the placeholder (counted: `spec_host` in the done event, `spec_sampling` in
+  under `src/core/sampling.h` and replaces the placeholder (counted: `spec_host` in the done event, `spec_sampling` in
   `/v1/cache`). `Scheduler::submit` does not speculate the rest (top-k above 64, or off with top-p 1): one token per
   step on the host sampler, unless the request opts into truncation to the 64 (`spec_truncate`; front end
   `"inferd": {"spec_sampling": "truncate"}`). Before, the host path silently capped "no limit" at 1,024 candidates and

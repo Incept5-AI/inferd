@@ -80,6 +80,18 @@ struct CacheStore {
       [b fillBuffer:data[i].buf range:NSMakeRange(s * c.per_slot, c.per_slot) value:0];
     }
   }
+  // A copy of paged block src into block dst (every paged spec and its scales, head-plane aware): a snapshot that does
+  // not end on a block keeps a private copy of its partial last block (refactor P15, 01 §7.3 copy_page).
+  void encode_copy_page(id<MTLBlitCommandEncoder> b, int src, int dst) const {
+    struct R { int s; bool sc; size_t off, n; };
+    std::vector<R> rs, rd;
+    L.walk_block(src, ns(), [&](int s, bool sc, size_t off, size_t n) { rs.push_back({s, sc, off, n}); });
+    L.walk_block(dst, ns(), [&](int s, bool sc, size_t off, size_t n) { rd.push_back({s, sc, off, n}); });
+    for (size_t i = 0; i < rs.size() && i < rd.size(); i++) {
+      const BufRef& r = (rs[i].sc ? scales : data)[rs[i].s];
+      [b copyFromBuffer:r.buf sourceOffset:r.off + rs[i].off toBuffer:r.buf destinationOffset:r.off + rd[i].off size:rs[i].n];
+    }
+  }
   void zero_slot(int s) {
     for (size_t i = 0; i < L.specs.size(); i++) {
       const core::CacheSpec& c = L.specs[i];

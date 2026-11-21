@@ -1,4 +1,4 @@
-// spec_sample_test: the GPU speculative sampler against the one sampling contract (src/sampling.h; Codex review
+// spec_sample_test: the GPU speculative sampler against the one sampling contract (src/core/sampling.h; Codex review
 // 2026-11-04, R03). No model: random bf16 logits rows of the 27B's vocabulary.
 //   1. row_top{16,64}_shard_v + top{16,64}_merge_v give exactly the contract's top K of each row (logit descending,
 //      ties by token id: bf16 logits tie often, and a different tie order changed the support at the K-th place), and
@@ -9,7 +9,7 @@
 //   build/spec_sample_test        (from engine/, after ./build.sh)
 #include <random>
 #include "../src/gpu.h"
-#include "../src/sampling.h"
+#include "../src/core/sampling.h"
 
 static uint16_t tobf(float f) { uint32_t x; memcpy(&x, &f, 4); return (uint16_t)((x + 0x7fff + ((x >> 16) & 1)) >> 16); }
 struct Top16Args { int V, SH, PS, P0, LO; };

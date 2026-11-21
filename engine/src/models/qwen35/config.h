@@ -7,7 +7,7 @@
 #include <vector>
 #include "../../core/cache.h"
 #include "../../core/config.h"
-#include "../../json.h"
+#include "../../core/json.h"
 #include "args.h"
 
 struct Qwen35Config {

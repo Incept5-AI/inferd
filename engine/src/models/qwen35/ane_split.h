@@ -22,7 +22,7 @@ inline int Qwen35::ane_units_rule() const {
 
 inline void Qwen35::commit_early(id<MTLCommandBuffer> __strong& cb) {
   [cb commit];
-  early.push_back(cb);
+  g.early.push_back(cb);
   cb = [g.queue commandBuffer];
 }
 

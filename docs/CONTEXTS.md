@@ -1,6 +1,6 @@
 # Agent contexts and sessions
 
-> **Status: implemented** (merged 2 Nov 2026, `engine/src/scheduler.h`, `tools/server.mm`, `frontend/serve.py`).
+> **Status: implemented** (merged 2 Nov 2026, `engine/src/core/scheduler.h`, `tools/server.mm`, `frontend/serve.py`).
 
 inferd's prefix cache works implicitly: any prompt that shares a prefix with an earlier one resumes from the deepest
 cached snapshot (docs/ARCHITECTURE.md, section 11). That is enough for an agent's own follow-up turns, but it does
@@ -167,7 +167,7 @@ on one new document wait for one prefill (fan-out), system-prompt and branch-poi
 end of answers, an SSD tier that receives evicted snapshot chains and restores them on a prefix match (persistent
 across restarts with `SPILL_PERSIST=1`), per-agent `max_context` and `priority`.
 
-Engine changes (`src/scheduler.h`, `src/spill.h`, `tools/server.mm`):
+Engine changes (`src/core/scheduler.h`, `src/core/spill.h`, `tools/server.mm`):
 - trie nodes carry `pin` (chain), `pin_snap` (snapshot) and `sess` marks; eviction (`evict`, `redundant_victim`)
   skips pinned nodes and orders by (session mark, LRU); KV admission (`fits`) does not count pinned blocks as free;
 - `prefill_only` requests: compute whole blocks, snapshot at the end, finish without sampling, register and pin

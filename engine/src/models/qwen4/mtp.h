@@ -20,13 +20,14 @@
 // Positions >= c written by draft passes are provisional: step 4 rewrites them.
 //
 // Refactor P13: a spec::Drafter (src/spec/drafter.h) to the runtime; P13b: the scheduler sees only MtpDrafter
-// (src/spec/mtp.h). The head's weights are a spec::MtpHead (src/spec/mtp_head.h) and its layer and mixer run through
+// (src/core/mtp.h). The head's weights are a spec::MtpHead (src/spec/mtp_head.h) and its layer and mixer run through
 // the target's spec::LayerRunner. Step planning (pass batches, the step's io rows, the n-gram table) still reads
 // Qwen35 directly: this file is Flash-Next model code.
 #pragma once
 #include "../../qwen35.h"
 #include "../../core/config.h"
-#include "../../spec/mtp.h"
+#include "../../core/mtp.h"
+#include "../../backend/metal/backend.h"
 #include "../../spec/mtp_head.h"
 
 struct MtpHeadDrafter final : MtpDrafter {
@@ -48,6 +49,8 @@ struct MtpHeadDrafter final : MtpDrafter {
   BufRef flog;            // the fold's logits [max_seqs, vocab]
   BufRef xs;              // per slot: the folded row's MTP output [HH]
   BufRef lastp;           // per main sequence: 1 = its last row is a completed greedy prompt (next = the target's argmax)
+  BufRef next;            // [max_tokens] context rows' next tokens (host-filled: MtpDrafter::next_rows)
+  BufRef d1s;             // per slot: the folded row's argmax (the next cycle's first draft: MtpDrafter::d1)
   std::vector<Qwen35::BatchState> passes;
   core::StepHost pass_host;  // a draft pass's step (set_batch into passes[j])
 
@@ -113,8 +116,24 @@ struct MtpHeadDrafter final : MtpDrafter {
 
   // MtpDrafter::encode_draft. folded: every sequence's d1 and pass-0 state are in d1s / xs (from the last step's
   // context pass).
+  int* next_rows() override { return next.ptr<int>(); }
+  const int* d1() const override { return d1s.ptr<int>(); }
+  // MtpDrafter on the step recorder: the same calls on its open compute pass and command buffer.
+  void encode_draft(ops::StepRecorder& r, const std::vector<DraftSeq>& ds, int npass, bool folded = false) override {
+    metal::StepRecorder& mr = metal::rec(r);
+    encode_draft(mr.enc(), mr.cb, ds, npass, folded);
+  }
+  void ids_fix(ops::StepRecorder& r, const std::vector<std::array<int, 2>>& h2, int maxn, bool any_spec) override {
+    ids_fix(metal::rec(r).enc(), h2, maxn, any_spec);
+  }
+  void ids_all(ops::StepRecorder& r, int S, int maxn) override { ids_all(metal::rec(r).enc(), S, maxn); }
+  void encode_context(ops::StepRecorder& r, int T, int S, bool any_spec, const std::vector<int>& last_prompt) override {
+    metal::StepRecorder& mr = metal::rec(r);
+    encode_context(mr.enc(), mr.cb, T, S, any_spec, last_prompt);
+  }
+
   void encode_draft(Enc& e, id<MTLCommandBuffer> __strong& cb, const std::vector<DraftSeq>& ds, int npass,
-                    bool folded = false) override {
+                    bool folded = false) {
     const int S = (int)ds.size();
     if (!S || npass <= 0) return;
     npass = std::min(npass, kMaxBlock);
@@ -168,7 +187,7 @@ struct MtpHeadDrafter final : MtpDrafter {
 
   // Recompute the PLE n-gram ids of speculative sequences' rows (main batch) from the drafts now in m.tok.
   // h2[b] = {token at pos0 - 1, token at pos0 - 2} of main sequence b (anything when that position is < 0).
-  void ids_fix(Enc& e, const std::vector<std::array<int, 2>>& h2, int maxn, bool any_spec) override {
+  void ids_fix(Enc& e, const std::vector<std::array<int, 2>>& h2, int maxn, bool any_spec) {
     if (!m.ple_ids_buf.buf || h2.empty()) return;
     const int S = (int)h2.size();
     for (int b = 0; b < S; b++) { hist.ptr<int>()[2 * b] = h2[b][0]; hist.ptr<int>()[2 * b + 1] = h2[b][1]; }
@@ -179,7 +198,7 @@ struct MtpHeadDrafter final : MtpDrafter {
     e.threads(S3(m.ngram.heads, maxn, S), S3(m.ngram.heads, 1, 1));
   }
   // MTP_IDS_CHECK: the GPU ids of every row (into ids_chk), for comparison with the host's after the step.
-  void ids_all(Enc& e, int S, int maxn) override {
+  void ids_all(Enc& e, int S, int maxn) {
     if (!ids_chk.buf) return;
     struct { int heads_per, ngram, heads, eos, all; } na{m.ngram.heads_per, m.ngram.ngram, m.ngram.heads, m.ngram.eos, 1};
     e.k("ple_ids_gpu").buf(0, m.io.tok).buf(1, m.io.seq_start).buf(2, m.io.seq_len).buf(3, m.io.spec).buf(4, m.io.pos).buf(5, hist)
@@ -211,7 +230,7 @@ struct MtpHeadDrafter final : MtpDrafter {
   // layer over every row with its next token (host-filled `next`, fixed on the GPU for speculative sequences).
   // last_prompt[b]: sequence b's last row completes a greedy prompt (its next token is the target's argmax).
   void encode_context(Enc& e, id<MTLCommandBuffer> __strong& cb, int T, int S, bool any_spec,
-                      const std::vector<int>& last_prompt) override {
+                      const std::vector<int>& last_prompt) {
     struct { int HH; } sa{HH};
     e.k("mtp_save_h").buf(0, m.hx).buf(1, m.io.commit).buf(2, m.io.seq_start).buf(3, m.io.slot).buf(4, th).args(5, sa);
     e.threads(S3(HH, S), S3(256));

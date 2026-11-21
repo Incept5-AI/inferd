@@ -2,7 +2,7 @@
 //   {"op":"gen","id":N,"tokens":[...],"max_tokens":N,"temperature":T,"top_p":P,"top_k":K (0: no limit),"stop":[...],"seed":S,
 //    "spec_truncate":1 (sampled requests the GPU sampler cannot draw exactly, top_k > 64 or top_k 0 with top_p 1:
 //    speculate with each step cut to the top 64; otherwise they decode one token per step on the exact host
-//    sampler, src/sampling.h),
+//    sampler, src/core/sampling.h),
 //    "max_context":C,"priority":R,"snap_at":[pos...],"gen_snap":1}   (optional: context cap, preemption priority, positions
 //    worth a prefix-cache snapshot, e.g. the end of the system prompt)
 //    OpenAI / vLLM extras (optional): "presence_penalty","frequency_penalty","repetition_penalty","min_p","min_tokens",
@@ -18,7 +18,7 @@
 //   {"op":"session_drop"|"session_offload","id":N,"session":"<agent>"}, {"op":"stats","id":N} (+ "stats":{...}).
 //   {"op":"vocab","hex":["<token bytes as hex>",...],"special":[ids...]}   (once per connection, before any
 //   "json_schema" request: the vocabulary as bytes for structured output; "gen" then takes "json_schema":{...}
-//   (the token stream is constrained to it, src/grammar.h) and "think_end":ID (unconstrained until that token))
+//   (the token stream is constrained to it, src/core/grammar.h) and "think_end":ID (unconstrained until that token))
 // and writes events: {"id":N,"t":[tok]} per token, then {"id":N,"done":"stop|length|...","p":P,"c":C,"cached":K,"spec":0|1}
 // ("spec": admitted to speculative decoding; "spec_host": N speculative rows sampled on the host, present when N > 0;
 // "stop_tok": the stop id that ended it). Every line that names an id ends in exactly one done event; a line that
@@ -35,10 +35,11 @@
 #include <list>
 #include <mutex>
 #include <thread>
-#include "../src/scheduler.h"
+#include "../src/core/scheduler.h"
 #include "../src/registry.h"
 #include "../src/spec/make.h"
-#include "../src/protocol.h"
+#include "../src/core/protocol.h"
+#include "../src/backend/metal/backend.h"
 
 // Image features arrive as base64 little-endian bf16. Strict (Codex review 2026-11-03, R03): anything but the alphabet
 // and trailing '=' padding, or an odd byte count, is a bad request (stray bytes used to be skipped and a trailing odd
@@ -117,7 +118,7 @@ static void compile_schema(Msg& m) {
 }
 static bool client_gone = false;
 
-using proto::tail_id;  // src/protocol.h
+using proto::tail_id;  // src/core/protocol.h
 
 static void push_msg(Msg m) {
   {
@@ -302,9 +303,9 @@ int main(int argc, char** argv) {
     const double after_model = g.dev.currentAllocatedSize / gib - n_blocks * (double)block_bytes / gib;  // less the KV pool
     const double pf8_in_model = q.lin.pf8_bytes / gib;  // copies made at construction (PF8=1 forced)
     // The drafter (src/spec/make.h): Flash-Next's MTP head or DFlash2 (DRAFT), behind spec::Drafter; it sizes the
-    // verify scratch now, before the KV pool. `drafter` is its DFlash2 view (the SSD tier's identity and rings).
+    // verify scratch now, before the KV pool. `drafter` is its block-drafter view (the SSD tier's identity and rings).
     std::unique_ptr<spec::Drafter> draft = spec::make_drafter(g, m, max_running);
-    DFlash2* drafter = draft ? draft->as_dflash2() : nullptr;
+    spec::BlockDrafter* drafter = draft ? draft->as_block() : nullptr;
     const double budget = g.dev.recommendedMaxWorkingSetSize / gib;
     // The Neural Engine split's surfaces and the ANE service's own buffers are outside Metal's count (ANE_MARGIN_GIB,
     // 0.5: on the M6 wired memory with the split was ~0.3 GiB above Metal's count; 2.5 starved the KV pool, 4x slower).
@@ -426,7 +427,8 @@ int main(int argc, char** argv) {
            q.lin.pf8_on > 0 ? "" : " (not made)", n_blocks * (double)block_bytes / gib);
     printf("inferd: QA8 (int8-activation prefill GEMM on the packed 4-bit weights): %s, scratch %.2f GiB, steps >= %d rows\n",
            qa8_why.c_str(), q.lin.qa8_on > 0 ? q.lin.qa8_bytes() / gib : 0.0, q.lin.qa8_min);
-    Scheduler sch(m, g, max_running, step_tokens, 16, draft.get());
+    metal::Backend backend(g);  // the device facet the scheduler records steps through (refactor P15)
+    Scheduler sch(m, backend, max_running, step_tokens, 16, draft.get());
     sch.ctx_limit = max_ctx;
     {  // request line and inbox bounds (R02, see Msg): a max_ctx prompt of tokens, as image rows when there is a tower
       const double row = 64 + (ck.config.has("vision_config") ? mi.hidden * 2 * 4.0 / 3 : 0);
@@ -474,7 +476,7 @@ int main(int argc, char** argv) {
       const auto t0 = std::chrono::steady_clock::now();
       const int p0 = g.pso_created;
       const double pms0 = g.pso_ms;
-      Scheduler w(m, g, max_running, step_tokens, 16, draft.get());
+      Scheduler w(m, backend, max_running, step_tokens, 16, draft.get());
       w.ctx_limit = max_ctx;
       w.prefill_step = prefill_step;
       w.emit = [](const Event&) {};
@@ -599,7 +601,7 @@ int main(int argc, char** argv) {
               continue;
             }
           }
-          if (v["op"].s == "vocab") {  // structured output: the vocabulary as bytes (src/grammar.h)
+          if (v["op"].s == "vocab") {  // structured output: the vocabulary as bytes (src/core/grammar.h)
             auto vb = std::make_shared<gram::Vocab>();
             for (auto& h : v["hex"].a) {
               std::string b;
@@ -652,7 +654,7 @@ int main(int argc, char** argv) {
           for (auto& t : arr_field(v, "mrope")) r.mrope.push_back(t.i());
           if (v.has("rope_delta")) r.rope_delta = v["rope_delta"].i();
           if (v.has("embeds")) r.embeds = base64_u16(str_field(v, "embeds", SIZE_MAX));
-          if (v.has("json_schema")) {  // structured output (src/grammar.h); a schema needs the "vocab" op first
+          if (v.has("json_schema")) {  // structured output (src/core/grammar.h); a schema needs the "vocab" op first
             if (!gram::vocab()) {
               sch.emit(Event{id, {}, true, "error: json_schema needs the vocab op first", (int)r.prompt.size(), 0, 0});
               continue;

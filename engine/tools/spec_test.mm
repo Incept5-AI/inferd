@@ -16,7 +16,7 @@
 #include <unistd.h>
 #include "../src/qwen35.h"
 #include "../src/spec/dflash2.h"
-#include "../src/tree.h"
+#include "../src/core/tree.h"
 
 static double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
@@ -180,7 +180,7 @@ int main(int argc, char** argv) {
       }
       id<MTLCommandBuffer> cb;
       std::vector<int> vrow(B);
-      // TREE=<nodes>: verify a token tree per sequence (src/tree.h) instead of a chain of d.block rows.
+      // TREE=<nodes>: verify a token tree per sequence (src/core/tree.h) instead of a chain of d.block rows.
       static const int tree_n = knob::raw(KN::TREE) ? std::min(atoi(knob::raw(KN::TREE)), kMaxTree) : 0;
       static const TreeParams tparams = TreeParams::from_env(tree_n);
       const bool tree_on = spec_on && tree_n > 1;

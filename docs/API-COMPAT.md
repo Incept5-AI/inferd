@@ -79,7 +79,7 @@ inferd's own endpoints (`/v1/contexts`, `/v1/sessions`, `/v1/cache`) are in [CON
 **Cost of logits processing.** `min_p`, the three penalties, `logit_bias` and `min_tokens` change each token's
 distribution with state the GPU's speculative sampler cannot see inside a block, so a request that uses any of them
 (with a value that changes something) decodes one token per step on the engine's host sampler, never speculated: for
-one stream that is roughly the plain-decode speed (no drafter gain). Other requests are unaffected (`src/scheduler.h`,
+one stream that is roughly the plain-decode speed (no drafter gain). Other requests are unaffected (`src/core/scheduler.h`,
 `Request::processed`). `logprobs` keeps speculation; it switches off token-tree verification for that request (chains
 only) and costs a host pass over the vocabulary per token.
 

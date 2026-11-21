@@ -29,11 +29,12 @@ static int gpu_cores() {
 #include "core/consts.h"
 #include "core/step.h"
 #include "step_dev.h"
-#include "model.h"
+#include "core/model.h"
+#include "backend/metal/backend.h"
 #include "cache_store.h"
 #include "weights.h"
 #include "ane.h"
-#include "tree.h"
+#include "core/tree.h"
 #include "moe.h"
 #include "qwen4.h"
 #include "core/config.h"
@@ -45,7 +46,7 @@ static int gpu_cores() {
 #include "models/qwen35/config.h"
 #include "models/qwen35/layer.h"
 
-// Qwen35 implements the runtime's Model interface (src/model.h), its command-buffer hooks and the GEMM row tiling the
+// Qwen35 implements the runtime's Model interface (src/core/model.h), its command-buffer hooks and the GEMM row tiling the
 // spec policy reads through DeviceCaps.
 struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::LayerRunner {
   // The step's device tables (src/step_dev.h): the backend's half of core::StepHost, owned here until the backend seam
@@ -124,7 +125,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   std::vector<int> cap_layers;
   std::vector<BufRef> tape_x, tape_c, tape_g, tape_b;
   size_t mem_tapes = 0;  // bytes of the GDN verify tapes (enable_spec)
-  // Token trees (TREE, src/tree.h, kernels/attn/tree.metal; 2026-11-02). A sequence with `tree` verifies a draft tree in
+  // Token trees (TREE, src/core/tree.h, kernels/attn/tree.metal; 2026-11-02). A sequence with `tree` verifies a draft tree in
   // DFS preorder instead of a chain: per row trow (node index, -1 elsewhere), tpar (parent node), tdep (depth), tanc
   // (ancestor mask); apos = the attention position (pos0 - 1 for tree rows: the main kernels see only the committed
   // context, attn_tree the ancestors); seq_len_g / spec_g hide tree sequences from the chain GDN kernels and replays.
@@ -1022,9 +1023,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
 
   // One forward pass over T token rows from S sequences (inputs from set_batch). K/V and recurrent state are
   // updated in place; logits for each sequence's last token land in `logits` as bfloat [S, vocab].
-  // Command buffers committed early in this step (the GPU starts on them while the CPU encodes the rest; ~1,400
-  // dispatches take ~1 ms to encode). The caller waits on its final buffer and checks these for errors.
-  std::vector<id<MTLCommandBuffer>> early;
+  // Command buffers committed early in this step: Gpu::early (the caller waits on its final buffer and checks those).
   // Layers per command buffer (0 = one buffer). The server sets 16 (CB_SPLIT overrides); the test tools keep one
   // buffer so their GPU timing covers the whole step.
   int cb_split = knob::i(KN::CB_SPLIT, knob::is_server() ? 16 : 0);  // decided once (was set again in server.mm)
@@ -1057,7 +1056,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   // encoded (ffn_split commits and waits per layer), so whatever the host writes for it must be in place before
   // encode_step.
   int ane_rows(int T) const override { return ane && on("ane") ? ane->rows_for(T) : 0; }
-  void commit_early(id<MTLCommandBuffer> __strong& cb) override;
+  void commit_early(id<MTLCommandBuffer> __strong& cb);
 
   // The layer's ANE weights into weight set `set`: rotated int8 rows of gate [Cg, I) and up [I + Cg, 2I) (W8A8) or
   // plain int8 rows (W8A16), and down's rows over input columns [Cg, I), each with per-row scales.
@@ -1314,7 +1313,14 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
       }
   }
 
-  void encode_step(id<MTLCommandBuffer> __strong& cb, int T, int S) override {
+  // The step recorded into the runtime's recorder: its own passes on the recorder's command buffer (CB_SPLIT commits go
+  // to Gpu::early, as the recorder's flushes do).
+  void encode_step(ops::StepRecorder& r, int T, int S) override {
+    metal::StepRecorder& mr = metal::rec(r);
+    mr.end_pass();
+    encode_step(mr.cb, T, S);
+  }
+  void encode_step(id<MTLCommandBuffer> __strong& cb, int T, int S) {
     Enc e(g, cb);
     const int H = cfg.hidden;
     EmbedArgs ea{H};
@@ -1426,7 +1432,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   void set_tree(int b, int pos0, const Tree& t) override;
   // After tree_accept: replay the GDN layers along each accepted path, and move the path's KV into place.
   void encode_tree_commit(Enc& e);
-  // The Model interface (src/model.h; refactor P10): what the runtime reads, from the members above.
+  // The Model interface (src/core/model.h; refactor P10): what the runtime reads, from the members above.
   core::ModelInfo info() const override {
     core::ModelInfo i;
     i.family = cfg.family();
@@ -1444,7 +1450,14 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   }
   core::Capacity capacity() const override { return {max_tokens, max_seqs, n_slots, n_blocks, max_blocks}; }
   const core::CacheLayout& layout() const override { return cache.L; }
-  CacheStore& caches() override { return cache; }
+  CacheStore& caches() { return cache; }
+  void block_regions(int b, const core::RegionFn& f) override { cache.block_regions(b, f); }
+  void slot_regions(int s, const core::RegionFn& f) override { cache.slot_regions(s, f); }
+  void copy_slot(ops::StepRecorder& r, int src, int dst) override { cache.encode_copy_slot(metal::rec(r).blit(), src, dst); }
+  void zero_slot(ops::StepRecorder& r, int s) override { cache.encode_zero_slot(metal::rec(r).blit(), s); }
+  void copy_page(ops::StepRecorder& r, int src_block, int dst_block) override {
+    cache.encode_copy_page(metal::rec(r).blit(), src_block, dst_block);
+  }
   void set_verify(bool on) override { verify = on; }
   core::SpecCaps spec_caps() const override {
     core::SpecCaps c;
@@ -1457,7 +1470,6 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   int split() const override { return cb_split; }
   void set_split(int layers) override { cb_split = layers; }
   void set_no_split(bool on) override { no_split_step = on; }
-  std::vector<id<MTLCommandBuffer>>& early_buffers() override { return early; }
 };
 
 // Member definitions by area (refactor P11c).

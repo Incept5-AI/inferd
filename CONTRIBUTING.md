@@ -20,8 +20,8 @@ Start with these:
 | Path | What it is |
 |---|---|
 | `engine/src/qwen35.h` | The model: fused projections, paged KV (32-token blocks, head-plane layout), GDN state slots, ragged steps (`set_batch` + `encode_step`), the kernel routing per M |
-| `engine/src/scheduler.h` | Continuous batching, chunked prefill, the prefix cache (block trie + GDN snapshots), admission, preemption, the draft-block tuner |
-| `engine/src/spill.h` | The SSD tier under the prefix cache (content-addressed blocks, per-chain state files, optional persistence) |
+| `engine/src/core/scheduler.h` | Continuous batching, chunked prefill, the prefix cache (block trie + GDN snapshots), admission, preemption, the draft-block tuner |
+| `engine/src/core/spill.h` | The SSD tier under the prefix cache (content-addressed blocks, per-chain state files, optional persistence) |
 | `engine/src/spec/` (`drafter.h` interfaces, `dflash2.h`), `kernels/model/spec.metal` | The DFlash2 drafter, speculative verify / accept / replay, speculative sampling |
 | `engine/src/moe.h`, `kernels/moe/moe.metal` | MoE (Qwen3.6-35B-A3B smoke port) |
 | `engine/src/ane.h`, `kernels/model/ane.metal` | The Neural Engine FFN split for prefill (`ANE_UNITS`) |
@@ -119,7 +119,7 @@ curl localhost:8300/v1/chat/completions -H 'Content-Type: application/json' \
 - Sizing per machine is in `engine/README.md`. For example, a 64 GB Mac uses `8300 16 1024 24 30 147456` with
   `SPILL_DIR=… SPILL_GIB=96`, and a 32 GB Mac uses `8300 4 1024 3 8 40960` with an SSD tier. **On the Mac Studio,
   give an explicit KV size**: auto sizing (`kv_gib` 0) has hung it with a small model.
-- Without `DRAFT`, speculation is off. Requests with `temperature` > 0 use speculative sampling where it is exact: `top_k` 1–64 (the GPU sampler sees each verify row's top 64 logits), or `top_k` off with `top_p` < 1 (the nucleus is placed against the full softmax; a row whose nucleus does not fit in the 64 is sampled by the host, `inferd.sampling.host_sampled_rows`). `top_k` above 64, or off with `top_p` 1, decodes one token per step on the host sampler (the full distribution); `"inferd": {"spec_sampling": "truncate"}` opts into truncation to the 64 candidates instead. Omitted `top_k` / `top_p` come from the checkpoint's `generation_config.json` (Qwen3.8: 20 / 0.95), so the default sampled request is speculated. The response's `inferd.sampling` reports the effective settings (src/sampling.h, Codex review 2026-11-04 R03). When
+- Without `DRAFT`, speculation is off. Requests with `temperature` > 0 use speculative sampling where it is exact: `top_k` 1–64 (the GPU sampler sees each verify row's top 64 logits), or `top_k` off with `top_p` < 1 (the nucleus is placed against the full softmax; a row whose nucleus does not fit in the 64 is sampled by the host, `inferd.sampling.host_sampled_rows`). `top_k` above 64, or off with `top_p` 1, decodes one token per step on the host sampler (the full distribution); `"inferd": {"spec_sampling": "truncate"}` opts into truncation to the 64 candidates instead. Omitted `top_k` / `top_p` come from the checkpoint's `generation_config.json` (Qwen3.8: 20 / 0.95), so the default sampled request is speculated. The response's `inferd.sampling` reports the effective settings (src/core/sampling.h, Codex review 2026-11-04 R03). When
   `temperature` is absent, the front end defaults it to 0.7 (`top_k`/`top_p` from generation_config.json): pass `0` for greedy.
 - API: `/v1/chat/completions` (streaming or not, `usage.prompt_tokens_details.cached_tokens`, `reasoning_content` when
   thinking is on; `chat_template_kwargs: {"enable_thinking": false}` turns thinking off), `/v1/models` and `/health`.

@@ -103,7 +103,7 @@ class FakeInferd:
                 return self.send({"id": rid, "done": "cancelled", "p": 0, "c": 0, "cached": 0})
             for t in self.tokens[:m.get("max_tokens", 4096)]:
                 self.send({"id": rid, "t": [t]})
-            # "spec" as the engine reports it with a drafter loaded (src/sampling.h spec_exact, or the opt-in)
+            # "spec" as the engine reports it with a drafter loaded (src/core/sampling.h spec_exact, or the opt-in)
             k, temp, p = m.get("top_k", 0), m.get("temperature", 0), m.get("top_p", 1)
             spec = int(temp <= 0 or 1 <= k <= 64 or (k == 0 and p < 1) or bool(m.get("spec_truncate")))
             self.send({"id": rid, "done": "stop", "p": len(m.get("tokens", [])), "c": len(self.tokens), "cached": 0,

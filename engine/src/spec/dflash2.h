@@ -14,9 +14,10 @@
 #include <cmath>
 #include "../core/config.h"
 #include "../gpu.h"
-#include "../model.h"
+#include "../core/model.h"
+#include "../backend/metal/backend.h"
 #include "../models/qwen35/args.h"  // EmbedArgs (kernels/common/core.metal), ActArgs (ops/linear.h)
-#include "../tree.h"
+#include "../core/tree.h"
 #include "drafter.h"
 
 struct DynConvArgs { int H, G, group, half_, kp_stride, has_res; };
@@ -25,12 +26,12 @@ struct DqkArgs { int Hq, Hkv, D, ring, in_stride, with_q; float eps, theta; };
 struct DattnArgs { int Hq, Hkv, D, ring, window, splits, chunk; float scale; int seg; };
 struct GatherArgs { int cols; };
 
-struct DFlash2 : spec::Drafter {
+struct DFlash2 : spec::BlockDrafter {
   Gpu& g;
   spec::TargetTaps& tgt;
   const core::Capacity cap;  // the target's (max_tokens, max_seqs, n_slots)
   const core::ModelInfo mi;  // the target's (vocab, moe)
-  int H, I, Hq, Hkv, D, nl, block, trained_block, window, ring, mask_id;
+  int H, I, Hq, Hkv, D, nl, trained_block, window, ring, mask_id;  // block, max_rows: spec::BlockDrafter
   float eps, theta;
   std::vector<int> target_layers;
   QLinear fc, hproj;
@@ -60,7 +61,6 @@ struct DFlash2 : spec::Drafter {
 
   // dflt: the widest block without DRAFT_BLOCK (kMaxBlock; MoE targets 8, see the Scheduler constructor)
   static int env_block(int dflt = kMaxBlock) { return std::clamp(knob::i(KN::DRAFT_BLOCK, dflt), 2, kMaxBlock); }
-  int max_rows = 0;  // block rows the scratch holds: sizing.rows when set (the scheduler's cap), else max_seqs x kMaxBlock
   static spec::TargetTaps& taps_of(Model& m) {
     if (!m.taps()) { fprintf(stderr, "DFlash2: the target model exposes no drafter taps\n"); exit(1); }
     return *m.taps();
@@ -222,7 +222,7 @@ struct DFlash2 : spec::Drafter {
   // len: rows drafted for the sequence (0 = L). Lengths may differ within a step (the scheduler's SPEC_FILL): every
   // kernel takes a sequence's rows from b_start / b_len, so each sequence drafts as in a uniform block of its own
   // length; the attention instance, its splits and the segment test are those of the longest block.
-  struct BlockSeq { int slot, pos, staged, vrow; bool tree = false; int vlen = 0; int len = 0; };
+  using BlockSeq = spec::BlockSeq;
   int rows_of_seq(const BlockSeq& s, int L) const { return s.len > 0 ? std::min(s.len, this->block) : L; }
   void encode_block(Enc& e, const std::vector<BlockSeq>& seqs, int L = 0) {
     const int dflt = L > 0 ? L : this->block;
@@ -367,7 +367,7 @@ struct DFlash2 : spec::Drafter {
     e.threads(S3(H, T), S3(256));
   }
 
-  void encode_zero_slot(id<MTLBlitCommandEncoder> b, int s) override {
+  void encode_zero_slot(id<MTLBlitCommandEncoder> b, int s) {
     size_t sz = slot_ring_bytes();
     for (int l = 0; l < nl; l++) {
       [b fillBuffer:kr[l].buf range:NSMakeRange(s * sz, sz) value:0];
@@ -375,7 +375,7 @@ struct DFlash2 : spec::Drafter {
     }
   }
 
-  void encode_copy_slot(id<MTLBlitCommandEncoder> b, int src, int dst) override {
+  void encode_copy_slot(id<MTLBlitCommandEncoder> b, int src, int dst) {
     size_t sz = slot_ring_bytes();
     for (int l = 0; l < nl; l++) {
       [b copyFromBuffer:kr[l].buf sourceOffset:src * sz toBuffer:kr[l].buf destinationOffset:dst * sz size:sz];
@@ -383,12 +383,28 @@ struct DFlash2 : spec::Drafter {
     }
   }
 
+  // spec::BlockDrafter: the same calls on the step recorder's open compute pass (copies: its blit pass).
+  void encode_context(ops::StepRecorder& r, const std::vector<CtxRow>& rows, int set = 0) override {
+    encode_context(metal::rec(r).enc(), rows, set);
+  }
+  void encode_block(ops::StepRecorder& r, const std::vector<BlockSeq>& seqs, int L = 0) override {
+    encode_block(metal::rec(r).enc(), seqs, L);
+  }
+  void encode_tree(ops::StepRecorder& r, const std::vector<std::array<int, 4>>& seqs, const TreeParams& tp, int L) override {
+    encode_tree(metal::rec(r).enc(), seqs, tp, L);
+  }
+  DraftOut draft_out(int row0, int L) const override {
+    return DraftOut{cand.ptr<int>(), unary.ptr<float>(), hp.ptr<uint16_t>(), pred_cb.ptr<uint16_t>(), succ_cb.ptr<uint16_t>(),
+                    row0, L};
+  }
+  void zero_slot(ops::StepRecorder& r, int s) override { encode_zero_slot(metal::rec(r).blit(), s); }
+  void copy_slot(ops::StepRecorder& r, int src, int dst) override { encode_copy_slot(metal::rec(r).blit(), src, dst); }
+
   // spec::Drafter
   const char* name() const override { return "DFlash2"; }
   int max_block() const override { return block; }
   bool autoregressive() const override { return false; }
   const std::vector<int>& capture_layers() const override { return target_layers; }
-  DFlash2* as_dflash2() override { return this; }
   // The SSD tier stores each slot's context rings (K then V per layer) after the model's slot state.
   size_t slot_state_bytes() const override { return (size_t)nl * 2 * slot_ring_bytes(); }
   void slot_regions(int slot, const std::function<void(char*, size_t)>& f) override {

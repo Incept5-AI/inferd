@@ -8,6 +8,7 @@
 #include <unordered_map>
 #include <string>
 #include <chrono>
+#include <vector>
 #include "core/config.h"
 
 struct Gpu {
@@ -21,6 +22,10 @@ struct Gpu {
   // vendor (mlx_qmm, mlx_attn) compute wrong results at prefill sizes, so callers route around them. NAX_GPU=0/1
   // overrides the detection.
   bool nax = true;
+  // Command buffers committed early in the current step (the GPU starts on them while the CPU encodes the rest; ~1,400
+  // dispatches take ~1 ms to encode): CB_SPLIT commits and the step recorder's flushes (src/backend/metal/backend.h).
+  // Whoever waits on the step's final buffer checks these for errors, then clears the list.
+  std::vector<id<MTLCommandBuffer>> early;
 
   explicit Gpu(const std::string& metallib) {
     dev = MTLCreateSystemDefaultDevice();

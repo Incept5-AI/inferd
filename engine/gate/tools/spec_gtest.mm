@@ -2,12 +2,12 @@
 // section 2.1: "spec_sample_test at 10^5 draws per (T, top_k, top_p) cell, G-test p > 0.01"). Harness only, no model.
 // The same rows, cases, kernels and seeds as tools/spec_sample_test.mm part 2 (spec_accept_s's first emitted token for
 // N sequences sharing one verify block with draft d), but N is a parameter and nothing is judged here: it writes, per
-// case, one JSON line with the contract's probabilities (src/sampling.h, double) and the observed counts of every token
+// case, one JSON line with the contract's probabilities (src/core/sampling.h, double) and the observed counts of every token
 // in the support or observed, and gate.py invariance computes the G-test.
 //   build/spec_gtest [N=100000] > counts.jsonl        (from engine/; no model, any Mac with the build)
 #include <random>
 #include "../../src/gpu.h"
-#include "../../src/sampling.h"
+#include "../../src/core/sampling.h"
 
 static uint16_t tobf(float f) { uint32_t x; memcpy(&x, &f, 4); return (uint16_t)((x + 0x7fff + ((x >> 16) & 1)) >> 16); }
 struct Top16Args { int V, SH, PS, P0, LO; };

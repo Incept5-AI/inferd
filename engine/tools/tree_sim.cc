@@ -1,13 +1,13 @@
 // tree_sim <codebooks> <a.cycles> [b.cycles ...]: offline token-tree study on the CPU (no GPU, no model).
 //   The .cycles files come from spec_test with TREE_SIM=... TREE_SIM_DUMP=<prefix> (the drafter's per-position
 //   candidates of every cycle of a chain run, plus the run's greedy output). For each tree shape it builds the
-//   tree (src/tree.h) and walks it against the output, so it reports the tokens a tree verify would commit per cycle.
+//   tree (src/core/tree.h) and walks it against the output, so it reports the tokens a tree verify would commit per cycle.
 //   Env: SIM_BUDGETS (12,16), SIM_KIDS (4), SIM_TEMPS (1,1.5,2), SIM_DEPTHS (15).
 // Build: clang++ -std=c++20 -O2 tools/tree_sim.cc -o build/tree_sim
 #include <cstdio>
 #include <string>
 #include <vector>
-#include "../src/tree.h"
+#include "../src/core/tree.h"
 
 struct Cyc { int b, pos0, staged, commit; std::vector<int> cand; std::vector<float> unary; std::vector<uint16_t> hp; };
 struct Run { std::string name; int block; std::vector<Cyc> cyc; std::vector<std::vector<int>> toks; };

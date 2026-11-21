@@ -5,8 +5,8 @@
 #pragma once
 #include <memory>
 #include <string>
-#include "json.h"
-#include "model.h"
+#include "core/json.h"
+#include "core/model.h"
 #include "qwen35.h"
 
 // The model family of a checkpoint config (ModelInfo::family).

@@ -1,8 +1,17 @@
 // What the runtime (scheduler, spill tier, server) knows about a loaded model and the GPU it runs on (refactor P10;
-// 01-model-runtime.md §2.3 and §7.2, PLAN.md §2). Plain C++: no Metal or backend headers. The model interface itself
-// (src/model.h) still names Metal command buffers until the StepRecorder seam (P15).
+// 01-model-runtime.md §2.3 and §7.2, PLAN.md §2), and the model interface itself (Model; P15: a step records into an
+// ops::StepRecorder, src/core/backend.h). Plain C++: no Metal or backend headers.
 #pragma once
+#include <cstddef>
+#include <functional>
 #include <string>
+#include <vector>
+#include "cache.h"
+#include "step.h"
+
+struct Tree;  // src/core/tree.h
+namespace ops { struct StepRecorder; }
+namespace spec { struct TargetTaps; }
 
 namespace core {
 
@@ -55,4 +64,63 @@ struct DeviceCaps {
   int fill_rows(int T) const { return tiling ? tiling->fill_rows(T) : T; }
 };
 
+// What the SSD tier needs of a model: the cache options and layout, and the bytes of a block's / a slot's regions in
+// the spill file's order (core::CacheLayout::walk_block / walk_slot). f(ptr, bytes).
+using RegionFn = std::function<void(char*, size_t)>;
+struct CacheView {
+  virtual ~CacheView() = default;
+  virtual ModelInfo info() const = 0;
+  virtual const CacheLayout& layout() const = 0;
+  virtual void block_regions(int b, const RegionFn& f) = 0;
+  virtual void slot_regions(int s, const RegionFn& f) = 0;
+};
+
 }  // namespace core
+
+// The step policy a model exposes to the scheduler (command-buffer splitting, the Neural Engine split).
+struct StepHooks {
+  virtual ~StepHooks() = default;
+  // Layers per submission (0 = one). The scheduler turns it off for host-built tree steps.
+  virtual int split() const = 0;
+  virtual void set_split(int layers) = 0;
+  // This step runs as one submission (Flash-Next prompt steps).
+  virtual void set_no_split(bool) = 0;
+  // Rows of the Neural Engine split a step of T rows takes (0 = none). Such a step runs while it is recorded, so
+  // anything the host writes into its inputs must be in place before encode_step.
+  virtual int ane_rows(int T) const = 0;
+};
+
+// The model interface the runtime drives (refactor P10 / P15; 01-model-runtime.md §2.3, PLAN.md §2 "Model call"). The
+// scheduler, the SSD tier and the server hold a Model&; Qwen35 (src/qwen35.h) implements it. A step: set_batch(StepHost)
+// plans and uploads it, encode_step records it into the step's recorder, result() reads it back after the wait.
+struct Model : core::CacheView {
+  virtual core::DeviceCaps caps() const = 0;
+  virtual core::Capacity capacity() const = 0;
+  virtual size_t slot_bytes() const = 0;  // state bytes of one slot (layout().slot_bytes())
+  // (Re)allocate the paged KV pool for n blocks (the server sizes it from what the rest leaves of the GPU budget).
+  virtual void alloc_kv(int n_blocks) = 0;
+  // Slot state (prefix snapshots, restores, resets) and paged blocks (snapshots that do not end on a block: a private
+  // copy of the partial block), recorded into the step.
+  virtual void copy_slot(ops::StepRecorder& r, int src, int dst) = 0;
+  virtual void zero_slot(ops::StepRecorder& r, int s) = 0;
+  virtual void copy_page(ops::StepRecorder& r, int src_block, int dst_block) = 0;
+
+  // Speculative verify: size the verify scratch (logits for every verify row, hidden captures at `layers`, rollback
+  // tapes) for blocks of `block` rows; rows > 0 caps the verify rows of a step (core::SpecSizing). A second call
+  // is a no-op. set_verify(true) turns verify on (argmax for every output row, accept, rollback).
+  virtual void enable_spec(const std::vector<int>& layers, int block, int rows = 0) = 0;
+  virtual void set_verify(bool on) = 0;
+  virtual core::SpecCaps spec_caps() const = 0;
+
+  // One step: plan and upload h (returns its token rows T), install host-built token trees for verify sequence b,
+  // record the forward pass (and the verify head), then read the outputs once the step has completed.
+  virtual int set_batch(const core::StepHost& h) = 0;
+  virtual void set_tree(int b, int pos0, const Tree& t) = 0;
+  virtual void encode_step(ops::StepRecorder& r, int T, int S) = 0;
+  virtual core::StepResult result(int T, int S) const = 0;
+  virtual StepHooks& hooks() = 0;
+  // What a drafter may use of this model (src/spec/drafter.h); nullptr: no drafter can attach (refactor P13).
+  virtual spec::TargetTaps* taps() { return nullptr; }
+
+  template <class M> M* as() { return dynamic_cast<M*>(this); }
+};

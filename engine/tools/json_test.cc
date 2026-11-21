@@ -1,10 +1,10 @@
-// Host tests for src/json.h (strict RFC 8259 syntax, range-checked integers; Codex review 2026-11-02, S08).
+// Host tests for src/core/json.h (strict RFC 8259 syntax, range-checked integers; Codex review 2026-11-02, S08).
 //   clang++ -std=c++20 -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer -Isrc tools/json_test.cc \
 //     -o build/json_test && build/json_test
 #include <cstdio>
 #include <string>
-#include "../src/json.h"
-#include "../src/protocol.h"
+#include "../src/core/json.h"
+#include "../src/core/protocol.h"
 
 static int fails = 0, total = 0;
 

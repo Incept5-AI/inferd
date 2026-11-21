@@ -13,7 +13,7 @@
 #include <sstream>
 #include <vector>
 #include "gpu.h"
-#include "json.h"
+#include "core/json.h"
 #include "core/config.h"
 
 struct TensorInfo {

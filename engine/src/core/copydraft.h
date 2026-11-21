@@ -12,7 +12,7 @@
 #include <cstring>
 #include <unordered_map>
 #include <vector>
-#include "core/config.h"
+#include "config.h"
 
 struct CopyIndex {
   std::unordered_map<uint64_t, int> last;  // n-gram key -> the most recent position its last token sits at
