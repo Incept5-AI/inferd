@@ -152,7 +152,11 @@ struct MtpHeadDrafter final : MtpDrafter {
       m.set_batch(pass_host);
       passes[j] = m.save_batch();
     }
-    const QLinear& lm = m.lm_head;
+    // MTP_DVOCAB (drafter-only, fn-decode): draft from the first N vocabulary rows of the lm_head (BPE ids are roughly
+    // by frequency); a draft outside them is simply rejected by verify. 0 = the full vocabulary.
+    static const int dv0 = knob::i(KN::MTP_DVOCAB);
+    const int dvoc = dv0 > 0 && dv0 < m.cfg.vocab ? dv0 / 64 * 64 : m.cfg.vocab;
+    const QLinear lm = dvoc < m.cfg.vocab ? rows_of(m.lm_head, 0, dvoc) : m.lm_head;
     int j0 = 0;
     if (folded) {  // d1 into the verify row and pass 1's token; pass 1's hidden = the folded row's MTP state
       m.load_batch(passes[0]);
@@ -175,7 +179,7 @@ struct MtpHeadDrafter final : MtpDrafter {
       m.lin.a8_ready = false;
       m.gemm(e, m.blk_out, lm, m.io.logits, S, 0);
       m.lin.flush_split(e);
-      e.k("row_argmax").buf(0, m.io.logits).buf(1, dpred).args(2, m.cfg.vocab);
+      e.k("row_argmax").buf(0, m.io.logits).buf(1, dpred).args(2, dvoc);
       e.groups(S3(S), S3(1024));
       struct { int j, has_next, S; } pa{j, j + 1 < npass, S};
       e.k("mtp_put").buf(0, dpred).buf(1, j + 1 < npass ? passes[j + 1].tok : dpred).buf(2, main.tok).buf(3, vrow)
@@ -249,9 +253,11 @@ struct MtpHeadDrafter final : MtpDrafter {
     e.threads(S3(HH, S), S3(256));
     run.run_mixer(e, head.mixer, hin, S, m.blk_out);
     m.lin.a8_ready = false;
-    m.gemm(e, m.blk_out, m.lm_head, flog, S, 0);  // not m.logits: the host samples from it after the step
+    static const int dv0 = knob::i(KN::MTP_DVOCAB);
+    const int dvoc = dv0 > 0 && dv0 < m.cfg.vocab ? dv0 / 64 * 64 : m.cfg.vocab;
+    m.gemm(e, m.blk_out, dvoc < m.cfg.vocab ? rows_of(m.lm_head, 0, dvoc) : m.lm_head, flog, S, 0);  // not m.logits: the host samples from it
     m.lin.flush_split(e);
-    e.k("row_argmax").buf(0, flog).buf(1, dpred).args(2, m.cfg.vocab);
+    e.k("row_argmax").buf(0, flog).buf(1, dpred).args(2, dvoc);
     e.groups(S3(S), S3(1024));
     e.k("mtp_scatter_slot").buf(0, dpred).buf(1, m.io.slot).buf(2, d1s).args(3, S);
     e.threads(S3(S), S3(64));
