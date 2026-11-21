@@ -99,7 +99,7 @@ inline void Qwen35::encode_moe(Enc& e, const Layer& ly, int T) {
     // MOE_FOLD (fn-decode): one row, the routing folded into gate/up (moe_gu2f): no plan launch
     static const int rps0 = knob::i(KN::MOE_RPS);
     static const bool fold_on = knob::i(KN::MOE_FOLD) != 0;
-    const bool fold = fold_on && !cfg.glm && !moe_stats && T == 1 && (rps0 == 2 || rps0 == 4) && ly.egu.bits == 4 &&
+    const bool fold = fold_on && !cfg.glm && !moe_stats && T == 1 && (rps0 == 1 || rps0 == 2 || rps0 == 4) && ly.egu.bits == 4 &&
                       cfg.moe_inter % (8 * rps0) == 0 && cfg.experts <= 512 && k <= 16;
     if (cfg.glm) {
     } else if (!fold) {
@@ -110,9 +110,9 @@ inline void Qwen35::encode_moe(Enc& e, const Layer& ly, int T) {
     struct { int k, I, K, xr, T; } ga{k, cfg.moe_inter, H, xg, T};
     char nm[32];
     // MOE_RPS (fn-decode): RPS outputs per simdgroup in moe_gu2r (one row) / moe_dn2r, byte-identical; 1 = moe_gu2/dn2
-    static const int rps = knob::i(KN::MOE_RPS);
+    static const int rps = knob::i(KN::MOE_RPS), rpsd = knob::i(KN::MOE_RPS_DN);
     const bool gur = (rps == 2 || rps == 4) && T == 1 && ly.egu.bits == 4 && cfg.moe_inter % (8 * rps) == 0;
-    const bool dnr = (rps == 2 || rps == 4) && ly.edown.bits == 4 && H % (8 * rps) == 0;
+    const bool dnr = (rpsd == 2 || rpsd == 4) && ly.edown.bits == 4 && H % (8 * rpsd) == 0;
     if (fold) {
       struct { int k, I, K, xr, T, E, stride; } fa{k, cfg.moe_inter, H, xg, T, cfg.experts, ly.router.N};
       snprintf(nm, sizeof nm, "moe_gu2f_%d_%d_r%d", ly.egu.bits, ly.gate_up.bits, rps);
@@ -128,11 +128,11 @@ inline void Qwen35::encode_moe(Enc& e, const Layer& ly, int T) {
     if (on("mgu")) e.groups(S3(cfg.moe_inter / (8 * (gur ? rps : 1)), T * k + T), S3(256));
     }
     struct { int k, I, H, xr, assign; } da{k, cfg.moe_inter, H, xd, cfg.qwen4};
-    if (dnr) snprintf(nm, sizeof nm, "moe_dn2r_%d_%d_r%d", ly.edown.bits, ly.down.bits, rps);
+    if (dnr) snprintf(nm, sizeof nm, "moe_dn2r_%d_%d_r%d", ly.edown.bits, ly.down.bits, rpsd);
     else snprintf(nm, sizeof nm, "moe_dn2_%d_%d", ly.edown.bits, ly.down.bits);
     e.k(nm).buf(0, moe_act2).buf(1, ridx).buf(2, rw).buf(3, rsg).buf(4, ly.edown.wq).buf(5, ly.edown.s)
         .buf(6, ly.edown.b).buf(7, ly.down.wq).buf(8, ly.down.s).buf(9, ly.down.b).buf(10, dst).args(11, da);
-    if (on("mdn")) e.groups(S3((H + 8 * (dnr ? rps : 1) - 1) / (8 * (dnr ? rps : 1)), T), S3(256));
+    if (on("mdn")) e.groups(S3((H + 8 * (dnr ? rpsd : 1) - 1) / (8 * (dnr ? rpsd : 1)), T), S3(256));
     if (cfg.qwen4) hyper_inject(e, blk_out, T, moe_next);
     lin.a8_ready = false;  // the norm's int8 rows (if it made them) are not the next GEMM's input
     return;

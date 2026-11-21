@@ -743,7 +743,7 @@ kernel void moe_dn2r(device const bfloat* act [[buffer(0)]], device const int* r
     device const bfloat*, device const int*, device const float*, device const float*, device const uchar*,               \
     device const bfloat*, device const bfloat*, device const uchar*, device const bfloat*, device const bfloat*,          \
     device bfloat*, constant MoeDnArgs&, uint2, uint, uint);
-MGUR(4, 8, 2) MGUR(4, 8, 4) MGUR(4, 4, 2) MGUR(4, 4, 4)
+MGUR(4, 8, 1) MGUR(4, 8, 2) MGUR(4, 8, 4) MGUR(4, 4, 1) MGUR(4, 4, 2) MGUR(4, 4, 4)
 MDNR(4, 8, 2) MDNR(4, 8, 4) MDNR(4, 4, 2) MDNR(4, 4, 4)
 
 // ---- One-row gate/up with the routing folded in (fn-decode, 21 Nov 2026; oMLX's routed decode shape) ----
@@ -763,17 +763,19 @@ kernel void moe_gu2f(device const bfloat* x [[buffer(0)]], device const float* r
   const int u = tg.y, kk = p.k, I = p.I, K = p.K, G = K / 64;
   const int n0 = (tg.x * 8 + sg) * RPS;
   const bool shared = u >= kk;
-  int e = 0;
-  if (!shared || (tg.x == 0 && sg == 0)) {
+  threadgroup int te;
+  if (sg == 0 && (!shared || tg.x == 0)) {  // one simdgroup per threadgroup routes (moe_topk, fp32)
     int idx[16];
     float wt[16];
     moe_topk(rlog, p.E, kk, lane, idx, wt);
-    e = shared ? 0 : idx[u];
-    if (tg.x == 0 && tg.y == 0 && sg == 0 && lane == 0) {
+    if (lane == 0) te = shared ? 0 : idx[u];
+    if (tg.x == 0 && tg.y == 0 && lane == 0) {
       for (int j = 0; j < kk; j++) { ridx[j] = idx[j]; rw[j] = wt[j]; }
       rsg[0] = 1.f / (1.f + exp(-rlog[p.E]));
     }
   }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const int e = shared ? 0 : te;
   if (n0 >= I) return;
   device const uchar* W = shared ? SW : EW;
   device const bfloat* Sc = shared ? SS : ES;
@@ -811,7 +813,7 @@ kernel void moe_gu2f(device const bfloat* x [[buffer(0)]], device const float* r
     device const bfloat*, device const float*, device const uchar*, device const bfloat*, device const bfloat*,            \
     device const uchar*, device const bfloat*, device const bfloat*, device bfloat*, constant MoeFoldArgs&, device int*,    \
     device float*, device float*, uint2, uint, uint);
-MGUF(4, 8, 2) MGUF(4, 8, 4) MGUF(4, 4, 2) MGUF(4, 4, 4)
+MGUF(4, 8, 1) MGUF(4, 8, 2) MGUF(4, 8, 4) MGUF(4, 4, 1) MGUF(4, 4, 2) MGUF(4, 4, 4)
 
 
 // Router logits from the 35B-A3B's 8-bit router (MoeW [1][N][K], group 64, unflipped; the shared gate is row N - 1)
