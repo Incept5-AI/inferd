@@ -102,16 +102,22 @@ inline void Qwen35::encode_moe(Enc& e, const Layer& ly, int T) {
     e.groups(S3(1), S3(256));
     struct { int k, I, K, xr, T; } ga{k, cfg.moe_inter, H, xg, T};
     char nm[32];
-    snprintf(nm, sizeof nm, "moe_gu2_%d_%d_t%d", ly.egu.bits, ly.gate_up.bits,
+    // MOE_RPS (fn-decode): RPS outputs per simdgroup in moe_gu2r (one row) / moe_dn2r, byte-identical; 1 = moe_gu2/dn2
+    static const int rps = knob::i(KN::MOE_RPS);
+    const bool gur = (rps == 2 || rps == 4) && T == 1 && ly.egu.bits == 4 && cfg.moe_inter % (8 * rps) == 0;
+    const bool dnr = (rps == 2 || rps == 4) && ly.edown.bits == 4 && H % (8 * rps) == 0;
+    if (gur) snprintf(nm, sizeof nm, "moe_gu2r_%d_%d_r%d", ly.egu.bits, ly.gate_up.bits, rps);
+    else snprintf(nm, sizeof nm, "moe_gu2_%d_%d_t%d", ly.egu.bits, ly.gate_up.bits,
              T <= 1 ? 1 : T <= 2 ? 2 : T <= 4 ? 4 : 8);
     e.k(nm).buf(0, xn).buf(1, plan).buf(2, ly.egu.wq).buf(3, ly.egu.s).buf(4, ly.egu.b).buf(5, ly.gate_up.wq)
         .buf(6, ly.gate_up.s).buf(7, ly.gate_up.b).buf(8, moe_act2).args(9, ga);
-    if (on("mgu")) e.groups(S3(cfg.moe_inter / 8, T * k + T), S3(256));
+    if (on("mgu")) e.groups(S3(cfg.moe_inter / (8 * (gur ? rps : 1)), T * k + T), S3(256));
     struct { int k, I, H, xr, assign; } da{k, cfg.moe_inter, H, xd, cfg.qwen4};
-    snprintf(nm, sizeof nm, "moe_dn2_%d_%d", ly.edown.bits, ly.down.bits);
+    if (dnr) snprintf(nm, sizeof nm, "moe_dn2r_%d_%d_r%d", ly.edown.bits, ly.down.bits, rps);
+    else snprintf(nm, sizeof nm, "moe_dn2_%d_%d", ly.edown.bits, ly.down.bits);
     e.k(nm).buf(0, moe_act2).buf(1, ridx).buf(2, rw).buf(3, rsg).buf(4, ly.edown.wq).buf(5, ly.edown.s)
         .buf(6, ly.edown.b).buf(7, ly.down.wq).buf(8, ly.down.s).buf(9, ly.down.b).buf(10, dst).args(11, da);
-    if (on("mdn")) e.groups(S3((H + 7) / 8, T), S3(256));
+    if (on("mdn")) e.groups(S3((H + 8 * (dnr ? rps : 1) - 1) / (8 * (dnr ? rps : 1)), T), S3(256));
     if (cfg.qwen4) hyper_inject(e, blk_out, T, moe_next);
     lin.a8_ready = false;  // the norm's int8 rows (if it made them) are not the next GEMM's input
     return;
