@@ -287,9 +287,9 @@ struct G5Engine {
             e.k("g5s_mla_attn").buf(0, qlat).buf(1, lat[li]).buf(2, olat).buf(3, isel).buf(4, rs).buf(5, rp).buf(6, sq).args(7, sa);
             e.groups(S3(R, H), S3(256));
           } else {  // MQA-shaped: one simdgroup per head, online softmax, one pass over the key list
-            // Default 0 = g5s_mla_mq (the more faithful kernel: wide-set KL vs fp32 0.0044 against 0.0111 for mma, user
-            // 20 Nov). G5_MMA=16 (or 8) opts into g5s_mla_mma (~+15% prefill), part of the `fast` preset until P25
-            // fixes its P precision.
+            // Default G5_MMA=16 = g5s_mla_mma (~+15% prefill; user 21 Nov): the 20 Nov choice of g5s_mla_mq rested on one
+            // low wide-set draw (0.0044); across 11 runs the two kernels are indistinguishable (P0 README). G5_MMA=0
+            // selects g5s_mla_mq.
             static const int mma = knob::i(KN::G5_MMA);
             if (on("attn") && mma && R >= 64) {  // prefill-sized steps: one threadgroup per row, all heads, tensor ops
               char nm[24];
