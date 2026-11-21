@@ -829,6 +829,108 @@ kernel void gdn_out_norm(device const bfloat* y [[buffer(0)]],
   out[base + tid] = bfloat(nx * (p.sig ? float(bfloat(1.f / (1.f + exp(-z)))) : z / (1.f + exp(-z))));
 }
 
+
+// ---- Flash-Next GDN decode in two launches (fn-decode, 21 Nov 2026): one row per sequence, no verify ----
+// gdn_cp1 = gdn_conv + gdn_prep: threadgroup (c / 128, b) runs the conv of its 128 channels (state update included),
+// then L2-normalises them when they are a q or k head; threadgroup conv_dim / 128 does the gates. Same math and
+// bf16 rounding points as the two kernels. grid (conv_dim / 128 + 1, S), 128 threads (Dk = Dv = 128).
+kernel void gdn_cp1(device const bfloat* proj [[buffer(0)]], device bfloat* conv_state [[buffer(1)]],
+                    device const bfloat* w [[buffer(2)]], device bfloat* out [[buffer(3)]],
+                    device const int* slot [[buffer(4)]], constant GdnArgs& p [[buffer(5)]],
+                    device const bfloat* A_log [[buffer(6)]], device const bfloat* dt_bias [[buffer(7)]],
+                    device float* g_out [[buffer(8)]], device float* beta_out [[buffer(9)]],
+                    uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup float scratch[32];
+  const int b = tg.y, hb = tg.x, c = hb * 128 + tid;
+  if (c >= p.conv_dim) {  // gates
+    for (int i = tid; i < p.Hv; i += 128) {
+      device const bfloat* row = proj + (size_t)b * p.proj_stride + p.conv_dim + p.Hv * p.Dv;
+      float bb = row[i], aa = row[p.Hv + i];
+      beta_out[b * p.Hv + i] = float(bfloat(1.f / (1.f + exp(-bb))));
+      float sp = float(bfloat(aa + float(dt_bias[i])));
+      sp = sp > 20.f ? sp : log(1.f + exp(sp));
+      g_out[b * p.Hv + i] = exp(-exp(float(A_log[i])) * sp);
+    }
+    return;
+  }
+  device bfloat* st = conv_state + (size_t)slot[b] * 3 * p.conv_dim;
+  float s0 = st[c], s1 = st[p.conv_dim + c], s2 = st[2 * p.conv_dim + c];
+  device const bfloat* wc = w + (size_t)c * 4;
+  float w0 = wc[0], w1 = wc[1], w2 = wc[2], w3 = wc[3];
+  float x = proj[(size_t)b * p.proj_stride + c];
+  float y = float(bfloat(w0 * s0 + w1 * s1 + w2 * s2 + w3 * x));
+  const bfloat ys = bfloat(y / (1.f + exp(-y)));
+  st[c] = bfloat(s1);
+  st[p.conv_dim + c] = bfloat(s2);
+  st[2 * p.conv_dim + c] = bfloat(x);
+  device bfloat* o = out + (size_t)b * p.conv_dim;
+  if (hb < 2 * p.Hk) {  // gdn_prep's q / k normalisation
+    const float xv = float(ys);
+    float inv = rsqrt(float(p.Dk));
+    float rms_eps = 1e-6f * inv * inv;
+    float r = rsqrt(tg_sum(xv * xv, scratch, tid, 128) / p.Dk + rms_eps);
+    float scale = hb < p.Hk ? inv * inv : inv;
+    o[c] = bfloat(scale * float(bfloat(xv * r)));
+  } else {
+    o[c] = ys;
+  }
+}
+
+// gdn_so1 = gdn_step + gdn_out_norm: threadgroup (hv, b) of 1,024 threads; simdgroup s owns value rows 4s..4s+3 (the
+// recurrence of gdn_step, state in registers), the rows go to threadgroup memory, then gdn_out_norm's gated RMSNorm.
+template <typename ST>
+kernel void gdn_so1(device const bfloat* conv_out [[buffer(0)]], device const float* g [[buffer(1)]],
+                    device const float* beta [[buffer(2)]], device ST* state [[buffer(3)]],
+                    device const int* slot [[buffer(4)]], constant GdnArgs& p [[buffer(5)]],
+                    device const bfloat* proj [[buffer(6)]], device const bfloat* nw [[buffer(7)]],
+                    device bfloat* out [[buffer(8)]],
+                    uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup bfloat yt[128];
+  threadgroup float scratch[32];
+  const int hv = tg.x, b = tg.y, hk = hv / (p.Hv / p.Hk);
+  constexpr int NPT = 4;
+  device const bfloat* row = conv_out + (size_t)b * p.conv_dim;
+  device const bfloat* q = row + hk * p.Dk;
+  device const bfloat* k = row + p.Hk * p.Dk + hk * p.Dk;
+  const float gg = g[b * p.Hv + hv], bt = beta[b * p.Hv + hv];
+  float kk[NPT], qq[NPT];
+#pragma unroll
+  for (int i = 0; i < NPT; i++) { kk[i] = k[NPT * lane + i]; qq[i] = q[NPT * lane + i]; }
+  for (int r = 0; r < 4; r++) {
+    const int dv = sg * 4 + r;
+    device ST* st = state + (((size_t)slot[b] * p.Hv + hv) * p.Dv + dv) * p.Dk;
+    float s[NPT];
+#pragma unroll
+    for (int i = 0; i < NPT; i++) s[i] = float(st[NPT * lane + i]);
+    float v = row[2 * p.Hk * p.Dk + hv * p.Dv + dv];
+    float kv = 0;
+#pragma unroll
+    for (int i = 0; i < NPT; i++) { s[i] *= gg; kv += s[i] * kk[i]; }
+    kv = simd_sum(kv);
+    float delta = (v - kv) * bt, o = 0;
+#pragma unroll
+    for (int i = 0; i < NPT; i++) { s[i] += kk[i] * delta; o += s[i] * qq[i]; }
+    o = simd_sum(o);
+    if (lane == 0) yt[dv] = bfloat(o);
+#pragma unroll
+    for (int i = 0; i < NPT; i++) st[NPT * lane + i] = ST(s[i]);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float x = tid < (uint)p.Dv ? float(yt[tid]) : 0.f;
+  float rr = rsqrt(tg_sum(x * x, scratch, tid, 1024) / p.Dv + p.eps);
+  if (tid >= (uint)p.Dv) return;
+  float nx = float(bfloat(x * rr * float(nw[tid])));
+  float z = proj[(size_t)b * p.proj_stride + p.conv_dim + hv * p.Dv + tid];
+  out[((size_t)b * p.Hv + hv) * p.Dv + tid] = bfloat(nx * (p.sig ? float(bfloat(1.f / (1.f + exp(-z)))) : z / (1.f + exp(-z))));
+}
+template [[host_name("gdn_so1")]] kernel void gdn_so1<float>(device const bfloat*, device const float*, device const float*,
+    device float*, device const int*, constant GdnArgs&, device const bfloat*, device const bfloat*, device bfloat*, uint2,
+    uint, uint, uint);
+template [[host_name("gdn_so1_s16")]] kernel void gdn_so1<bfloat>(device const bfloat*, device const float*, device const float*,
+    device bfloat*, device const int*, constant GdnArgs&, device const bfloat*, device const bfloat*, device bfloat*, uint2,
+    uint, uint, uint);
+
 // ---------------------------------------------------------------------------------------------
 // MLP activation: h = silu(gate) * up, where gu = [gate (I) | up (I)] per row.
 struct ActArgs { int I; };

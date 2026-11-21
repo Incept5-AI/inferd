@@ -144,7 +144,9 @@ inline QLinear load_qlinear_any(Gpu& g, const Checkpoint& ck, const std::vector<
       }
     row += n;
   }
-  static const bool nat_on = knob::i(KN::FN_NATIVE_DEC) != 0;
+  // Only without W4A8 (exact / fast presets): with int8 activations the widened copy is flipped and multi-row steps
+  // dominate (the 160-agent config runs legacy), so the native copy would only cost memory there.
+  static const bool nat_on = knob::i(KN::FN_NATIVE_DEC) != 0 && knob::i(KN::W4A8) == 0;
   // force8 + padding: the hyper-connection linears (hc_ndn / hc_umn never read the padding rows)
   bool nat = native && nat_on && tb == 8 && (force8 || pad_n <= row) && !(q.flipped);
   bool narrow = false;
