@@ -347,6 +347,8 @@ def cmd_repeat(args):
             rc, secs = run_one(engine, r, subs, o, os.path.join(out, "logs", f"{r['id']}.r{i + 1}.log"),
                                guard_wrap(args, f"{r['id']}.r{i + 1}"))
             hs.append(refcache.sha256_file(o) if rc == 0 else f"rc {rc}")
+            if rc == 0 and i == 0:  # keep the first repeat's logits (M gate: ref_logits.py compare-bin)
+                shutil.copyfile(o, os.path.join(out, r["id"] + ".bin"))
             shutil.rmtree(tmp, ignore_errors=True)
         same = len(set(hs)) == 1 and not hs[0].startswith("rc")
         bad += not same
