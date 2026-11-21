@@ -78,6 +78,14 @@ inline MxExperts load_mx_experts(Gpu& g, const Checkpoint& ck, const std::string
 // C [R, N] = rows of A [R, K] sorted by expert, each times its expert's W^T; offs[e] = the first row of expert e
 // (kernels/moe/moe.metal moe_sort). MLX's fp_gather_qmm_rhs_nax (rows per tile bm 32 or 64).
 inline void mx_gqmm(Gpu& g, Enc& e, const BufRef& A, const MxExperts& W, const BufRef& offs, const BufRef& C, int R) {
+  if (!g.nax) {  // M1-M4: the NAX gathered qmm is wrong there (src/ops/gather.h); MLX's non-NAX fp_gather_qmm_rhs
+    char name[160];
+    snprintf(name, sizeof name, "%s_gather_qmm_rhs_nt_bfloat16_t_gs_32_b_%d_bm_16_bn_32_bk_32_wm_1_wn_2", W.mode(), W.bits);
+    e.k(g.pso_fc(name, {{201, W.N % 32 == 0}, {202, W.K % 32 == 0}}))
+        .buf(0, A).buf(1, W.w).buf(2, W.s).buf(4, offs).buf(5, C).args(6, R).args(7, W.N).args(8, W.K).args(9, W.E);
+    e.groups(MTLSizeMake((W.N + 31) / 32, std::min(R, (R + 15) / 16 + W.E - 1), 1), MTLSizeMake(32, 2, 1));
+    return;
+  }
   const int bm = R / std::max(W.E, 1) >= 16 ? 64 : 32;
   char name[160];
   snprintf(name, sizeof name, "%s_gather_qmm_rhs_nax_nt_bfloat16_t_gs_32_b_%d_bm_%d_bn_64_bk_64_wm_2_wn_2", W.mode(), W.bits, bm);

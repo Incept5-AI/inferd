@@ -39,6 +39,7 @@ static int gpu_cores() {
 #include "qwen4.h"
 #include "core/config.h"
 #include "ops/linear.h"
+#include "ops/gather.h"
 #include "spec/drafter.h"
 #include "spec/mtp_head.h"
 
@@ -895,7 +896,10 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
       bool fl = use_gqa && !nax && !ct && n >= flash_rows;
       // Flash-Next (GQ 12): blocks of fn_mpp_min..4 rows on attn_fn (kernels/model/qwen4.metal), mode 4
       const bool fnm = fn_mpp && !fl && !ct && n >= fn_mpp_min && n <= 48 / gq;
-      int mode = fl ? 1 : ct ? 6 : fnm ? 4 : n > 1 ? (mppk ? 4 : mpp32 ? 5 : nax ? 3 : 2) : 0;
+      // attn_paged_nax (mode 3) is MLX-NAX code (NAXTile mma) and wrong on M1-M4 (35B-A3B, last step of 8 rows: KL up
+      // to 5.8, top-1 wrong; results/m4-35b-moe-fix-2026-11-21): there such runs take the multi-row attn_gqa (mode 2).
+      // attn_mpp (modes 4/5, the 27B's 2..8-row runs) is our own matmul2d and stays.
+      int mode = fl ? 1 : ct ? 6 : fnm ? 4 : n > 1 ? (mppk ? 4 : mpp32 ? 5 : nax && g.nax ? 3 : 2) : 0;
       // QSA: rows past the dense end attend to their selected groups (mode 7, attn_qsa); the sequence's dense rows
       // (a prefix of it) go to flash when there are flash_rows of them, else to the single-row kernel.
       const int nd = qsa_on && !qsa_dense ? std::clamp(cfg.qsa_dense_end() - pos0, 0, n) : n;

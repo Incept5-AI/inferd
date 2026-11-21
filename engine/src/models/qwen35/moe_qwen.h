@@ -35,6 +35,10 @@ inline bool Qwen35::moe2(const Layer& ly, int T) const {
 }
 
 inline void Qwen35::gqmm(Enc& e, const BufRef& A, const MoeW& W, const BufRef& C, int R) {
+  if (!g.nax) {  // M1-M4: the NAX gathered qmm is wrong there (src/ops/gather.h)
+    gqmm_sg(g, e, A, W.wq, W.s, W.b, moffs, C, R, W.N, W.K, W.E, W.bits);
+    return;
+  }
   int bm = R / cfg.experts >= 16 ? 64 : 16;  // rows per expert on average
   if (cfg.qwen4 && fn_gqmm_bm) bm = fn_gqmm_bm;  // FN_GQMM_BM (16 / 64): Flash-Next prefill experiments
   // FN_GQMM_SFX is fixed for the process, so (bits, bm, alignment) is the whole key.

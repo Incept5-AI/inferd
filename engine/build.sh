@@ -65,6 +65,7 @@ clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framew
 clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framework IOKit -framework IOSurface tools/server.mm -o build/inferd
 clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framework IOKit -framework IOSurface tools/spec_test.mm -o build/spec_test
 clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framework IOKit -framework IOSurface tools/moe_bench.mm -o build/moe_bench  # MoE launch timing (35B-A3B shapes)
+clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framework IOKit -framework IOSurface tools/gqmm_test.mm -o build/gqmm_test  # sorted-MoE chain per op (moe_sort, moe_gather, gathered qmm)
 clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framework IOKit -framework IOSurface tools/kv_check.mm -o build/kv_check
 clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framework IOKit -framework IOSurface tools/glm5f_test.mm -o build/glm5f_test  # GLM-5.3-Flash first light
 clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framework IOKit -framework IOSurface tools/glm5f_server.mm -o build/glm5f_server  # GLM-5.3-Flash engine server
@@ -88,6 +89,6 @@ zsh tools/core_check.sh  # host-only: src/core/*.h compile as plain C++ with no 
 # Hy4-flash (branch hy4flash): its own metallib (hy4 kernels + core's qmv4/8 + MLX's NAX qmm) and the test tool.
 # kernels/model/hy4.metal is built without fast math (exact by default: precise exp/rsqrt/sin/cos, no reassociation).
 xcrun metal -std=metal4.0 -O3 -fno-fast-math -I src -c kernels/model/hy4.metal -o build/hy4.air
-xcrun metallib build/hy4.air build/core.air build/mlx_qmm.air build/moe.air build/mlx_gather.air -o build/hy4.metallib
+xcrun metallib build/hy4.air build/core.air build/mlx_qmm.air build/mlx_qmm_sg.air build/moe.air build/mlx_gather.air -o build/hy4.metallib
 clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framework IOKit -framework IOSurface tools/hy4_test.mm -o build/hy4_test
 gate/tools/build.sh  # the gate harness tools: qdump, inv_dump, spec_gtest (refactor P3/P4)

@@ -25,6 +25,10 @@ CFG = {
     "statebf16": EXACT + " STATE_BF16=1",
     "kv4": "KV8=0 KV4=1 ATTN_IQ=0 W4A8=0 QA8=0 PF8=0 MOE_QA8=0 ANE_UNITS=0",
     "fastkv8": "INFERD_PRESET=legacy KV8=1",  # the old defaults + 8-bit KV (Gemma, whose default is bf16 KV)
+    # MoE: the per-row GEMV path at every size instead of the expert-sorted gathered qmm (the sorted-vs-unsorted
+    # control, results/m4-35b-moe-fix-2026-11-21)
+    "nosort": EXACT + " MOE_SORT_MIN=100000000",
+    "fastnosort": "INFERD_PRESET=legacy MOE_SORT_MIN=100000000",  # the old defaults, per-row MoE
 }
 
 # qdump paths: history [0, P) in H-row steps, scored tail [P, T) in R-row blocks, G sequences per step, RELM=1

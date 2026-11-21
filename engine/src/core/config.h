@@ -101,6 +101,7 @@ constexpr double kBig = 1e18;
   X(QSA_DENSE, Correctness, Approx, Atoi, 0, "", 0, 1, "Flash-Next: every row attends densely (deviation from the model's rule; A/B and timing)") \
   X(FN_ALLOW_LONG, Correctness, Approx, Flag, 0, "", 0, 1, "Flash-Next: allow contexts past the trained length") \
   X(NAX_GPU, Correctness, Exact, Flag, 1, "the GPU's Apple10 family (neural accelerators)", 0, 1, "force the NAX (M5+) or no-NAX code paths") \
+  X(NAX_ON_NONAX, Debug, None, Flag, 0, "", 0, 1, "allow MLX-NAX kernels on a GPU without neural accelerators (wrong results; experiments only)") \
   X(MOE_DEDUP, Correctness, Exact, Atoi, 1, "", 0, 1, "MoE: deduplicate repeated expert rows") \
   X(PREFIX_ANY, Correctness, Exact, Flag, 1, "", 0, 1, "stateless models resume at any trie node") \
   X(CLAMP_MAX_TOKENS, Correctness, Exact, Flag, 1, "", 0, 1, "clamp a request's max_tokens to the context limit") \

@@ -9,6 +9,7 @@
 #pragma once
 #include <algorithm>
 #include "base.h"
+#include "gather.h"
 
 namespace ops {
 
@@ -296,6 +297,7 @@ class MoeOp {
     moffs = c.scratch((size_t)sp.E * 4 + 16), mperm = c.scratch((size_t)maxR * sp.K * 4), minv = c.scratch((size_t)maxR * sp.K * 4);
   }
   void gqmm(Gpu& g, Enc& e, const BufRef& A, const QW& W, const BufRef& C, int R) {
+    if (!g.nax) return gqmm_sg(g, e, A, W.q.wq, W.q.s, W.q.b, moffs, C, R, W.q.N, W.q.K, W.E, W.q.bits);  // M1-M4
     const int bm = R / W.E >= 16 ? 64 : 16;
     char nm[40];
     snprintf(nm, sizeof nm, "mlx_gqmm_b%d_bm%d", W.q.bits, bm);
