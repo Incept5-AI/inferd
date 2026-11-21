@@ -6,6 +6,8 @@
   gate.py check --bytes --baseline DIR --model M [--only SUBSTR]
                      re-run every recorded run and compare byte for byte; exit 1 on any difference. This is the gate
                      of every no-behaviour-change refactor step
+  gate.py repeat     --model M --tokens T --out DIR [--n 3] [--chunks 1,24,256,1536] [--presets fast]
+                     same-build byte repeats (every model, Flash-Next included: no model is exempt from byte gates)
   gate.py logits     --model M --tokens T [--chunks ...] [--kind last:mlx_lm] [--cb-split 0,16] [--preset fast]
                      the release gate's logits step against a CACHED reference (refcache; compare-bin thresholds)
   gate.py refs make|path|import|verify|pack ...       the reference cache (refcache.py)
@@ -326,6 +328,40 @@ def cmd_check(args):
     json.dump(res, open(os.path.join(logd, "check.json"), "w"), indent=1)
     n = len(res["runs"])
     print(f"check --bytes: {n - bad}/{n} runs byte-identical to {base} ({logd}/check.json)")
+    return 1 if bad else 0
+
+
+def cmd_repeat(args):
+    """Same-build byte repeats: every decode_test check run (presets x CB_SPLIT x chunks) N times; exit 1 unless all N
+    outputs of each run are identical. Added 2026-11-21 after Flash-Next was gated for a week as "not run-to-run
+    deterministic" when the cause was a host bug (StepHost lost the n-gram context, P9a): a model is only excused from
+    the byte gates by a failing repeat that has been explained, never by default."""
+    engine = os.path.abspath(args.engine)
+    args.short_chunks, args.qdump_paths, args.inv, args.draft, args.qb_tokens = "", "", "", None, None
+    runs = [r for r in plan_runs(args) if r["kind"] == "check"]
+    out = os.path.abspath(args.out)
+    os.makedirs(os.path.join(out, "logs"), exist_ok=True)
+    subs = {"$MODEL": os.path.abspath(args.model), "$TOK:long": os.path.abspath(args.tokens)}
+    res = dict(date=datetime.datetime.now().isoformat(timespec="seconds"), machine=machine(), build=build_info(engine),
+               model=os.path.abspath(args.model), tokens=refcache.sha256_file(args.tokens), n=args.n, runs=[])
+    bad = 0
+    for r in runs:
+        hs = []
+        for i in range(args.n):
+            tmp = tempfile.mkdtemp(prefix="gate-")
+            o = os.path.join(tmp, "out.bin")
+            rc, secs = run_one(engine, r, subs, o, os.path.join(out, "logs", f"{r['id']}.r{i + 1}.log"),
+                               guard_wrap(args, f"{r['id']}.r{i + 1}"))
+            hs.append(refcache.sha256_file(o) if rc == 0 else f"rc {rc}")
+            if rc == 0 and i == 0:  # keep the first repeat's logits (M gate: ref_logits.py compare-bin)
+                shutil.copyfile(o, os.path.join(out, r["id"] + ".bin"))
+            shutil.rmtree(tmp, ignore_errors=True)
+        same = len(set(hs)) == 1 and not hs[0].startswith("rc")
+        bad += not same
+        res["runs"].append(dict(id=r["id"], identical=same, sha256=hs))
+        print(f"{r['id']:<44} {'identical' if same else 'DIFFERS':>9}  {' '.join(h[:12] for h in hs)}", flush=True)
+        json.dump(res, open(os.path.join(out, "repeat.json"), "w"), indent=1)
+    print(f"repeat: {len(runs) - bad}/{len(runs)} runs byte-identical over {args.n} repeats ({out}/repeat.json)")
     return 1 if bad else 0
 
 
@@ -745,6 +781,15 @@ def main(argv=None):
     c.add_argument("--draft")
     c.add_argument("--only", default="")
 
+    rp = sub.add_parser("repeat")
+    rp.add_argument("--model", required=True)
+    rp.add_argument("--tokens", required=True, help="token file (decode_test check), e.g. 4 x 2048")
+    rp.add_argument("--out", required=True)
+    rp.add_argument("--n", type=int, default=3)
+    rp.add_argument("--presets", default="fast")
+    rp.add_argument("--cb-split", default="0")
+    rp.add_argument("--chunks", default="1,24,256,1536")
+
     lg = sub.add_parser("logits")
     lg.add_argument("--model", required=True)
     lg.add_argument("--tokens", required=True)
@@ -819,7 +864,7 @@ def main(argv=None):
     a = ap.parse_args(argv)
     if a.cmd == "invariance" and a.action == "run" and a.N == 100000:
         a.N = 64  # tail rows for inv_dump (100000 is the G-test's draw count)
-    return {"freeze": cmd_freeze, "check": cmd_check, "logits": cmd_logits, "refs": cmd_refs, "tokens": cmd_tokens,
+    return {"freeze": cmd_freeze, "check": cmd_check, "repeat": cmd_repeat, "logits": cmd_logits, "refs": cmd_refs, "tokens": cmd_tokens,
             "quality": cmd_quality, "invariance": cmd_invariance, "notice": cmd_notice}[a.cmd](a)
 
 
