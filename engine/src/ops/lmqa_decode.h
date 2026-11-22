@@ -32,6 +32,7 @@
 #include <cstdlib>
 #include <string>
 #include "../backend/metal/gpu.h"
+#include "../core/config.h"
 
 namespace ops {
 
@@ -154,7 +155,7 @@ class LatentMqaDecode {
     p.QS = use_nax && sh.q_f32 ? 3 : 1;
     p.R = B;
     p.C = big && route.big_c ? route.big_c : sh.C;
-    p.S = std::max(1, (max_keys + sh.C - 1) / sh.C);
+    p.S = std::max(1, (max_keys + p.C - 1) / p.C);  // the plan's chunk (big_c on prefill-sized steps)
     if (p.S > 1024) { fprintf(stderr, "LatentMqaDecode: %d keys > 1024 chunks of %d\n", max_keys, sh.C); exit(1); }
     const size_t po = (size_t)B * sh.H * p.S * sh.DV * 4, pml = (size_t)B * sh.H * p.S * 2 * 4;
     p.off_ml = po;
@@ -201,11 +202,10 @@ class LatentMqaDecode {
   // 21 Nov measurements give the same answer (fp32 path), see LmqaRoute.
   static LmqaRoute default_route(const LmqaShape&, Gpu&) {
     LmqaRoute r{};
-    auto env = [](const char* n, int d) { const char* v = getenv(n); return v ? atoi(v) : d; };
-    r.big_min = env("LMQA_PF_MIN", r.big_min);
-    r.big_c = env("LMQA_PF_C", 0);
-    r.big_hg = env("LMQA_PF_HG", 0);
-    r.big_nax = env("LMQA_PF_NAX", 0) != 0;
+    r.big_min = knob::i(KN::LMQA_PF_MIN, r.big_min);
+    r.big_c = knob::i(KN::LMQA_PF_C, 0);
+    r.big_hg = knob::i(KN::LMQA_PF_HG, 0);
+    r.big_nax = knob::on(KN::LMQA_PF_NAX);
     if (r.big_c && (r.big_c % 16 || r.big_c < 16 || r.big_c > 256)) { fprintf(stderr, "LMQA_PF_C: 16..256, multiple of 16\n"); exit(1); }
     return r;
   }

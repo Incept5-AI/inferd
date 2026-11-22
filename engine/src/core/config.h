@@ -334,6 +334,11 @@ constexpr double kBig = 1e18;
   X(HY_ABS_MM, Perf, None, Atoi, 16, "", 0, kBig, "Hy4: q absorb / v un-absorb + gate as tiled fp32 GEMMs per head from this many rows (0 = the per-row kernels)") \
   X(HY_IDX_F32, Correctness, None, Flag, 0, "", 0, 1, "Hy4: indexer q projection / head weights / token keys kept in fp32 (the reference's precision; test arm)") \
   X(HY_RLOG_MM, Perf, None, Atoi, 16, "", 0, kBig, "Hy4: router logits as a tiled fp32 GEMM from this many rows (0 = hy_rlog per-row dots)") \
+  X(HY_PF_C, Correctness, Exact, Atoi, 256, "", 0, 256, "Hy4: prefill-sized steps (>= 16 rows) attend in chunks of this many keys (multiple of 16; 0 = the decode chunk 32 / 64). Prefill rows get other bits than decode rows; fp32 class unchanged") \
+  X(LMQA_PF_MIN, Correctness, Exact, Atoi, 1 << 30, "", 1, 1 << 30, "LatentMqaDecode: rows from which LMQA_PF_C / LMQA_PF_NAX / LMQA_PF_HG apply (test arms; default off)") \
+  X(LMQA_PF_C, Correctness, Exact, Atoi, 0, "", 0, 256, "LatentMqaDecode: key chunk of prefill-sized steps (0 = the shape's chunk)") \
+  X(LMQA_PF_NAX, Correctness, Exact, Flag, 0, "", 0, 1, "LatentMqaDecode: the NAX path on prefill-sized steps") \
+  X(LMQA_PF_HG, Perf, None, Atoi, 0, "", 0, 64, "LatentMqaDecode: head group of prefill-sized steps (0 = the route's)") \
   X(HY_LMQA, Perf, None, Flag, 1, "", 0, 1, "Hy4: decode attention (< HY_MQ_MIN rows) on ops::LatentMqaDecode (split-K, fp32, fixed order); 0 = the old hy_lmqa") \
   \
   /* ---- debug / profiling ---- */ \
