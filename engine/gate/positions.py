@@ -9,7 +9,9 @@ way, against references the lanes already made (it points at them and does not r
   hy4-8k    Hy4-flash     1 x 576 (seq8k rows 7167..7742)             ref_blk.py fp32 l41 .npy / -      streams (hy4 head)
   glm5f     GLM-5.3-Flash 8 x 1,023 = 8,184 (wide-j3k rows 2048..3070) ref_glm5f_pos.py TF32 off / on   streams (glm5f head)
   ink300    Inkling 2     4 x 30 (every 10th of 300)                  ref_inkling.py f32 / bf16         f32 rows
-  ink1400   Inkling 2     2 x 70 (every 20th of 1,400)                ref_inkling.py f32 / -            f32 rows
+  ink1400   Inkling 2     2 x 70 (every 20th of 1,400)                ref_inkling.py f32 / bf16         f32 rows
+  ink8k     Inkling 2     2 x 512 (every 16th of 8,192)               ref_inkling.py f32 / bf16         f32 rows
+  ink8k0    Inkling 2     1 x 512 (ink8k sequence 0, the one with R1) ref_inkling.py f32 / bf16         f32 rows
   fn-r0q    Flash-Next    tail [P, T) per sequence                    refcache tail:r0q / tail:r1       qdump tail dir
   27b-r0    Qwen3.8-27B   tail [P, T) per sequence                    refcache tail:r0 / tail:r1        qdump tail dir
   qb        small models  12 x 512 (the 20 Nov qb sets)               refcache tail:r0 / tail:r1        qdump tail dir
@@ -77,7 +79,14 @@ SETS = {
                    note="Inkling (results/inkling2-mini-2026-11-22): ref_inkling.py logits ... ALL.bin 10 / ink_test "
                         "logits ... ALL.bin 10; rows = positions S-1, 2S-1, ... per sequence"),
     "ink1400": dict(ref_class="fp32-act", model=H("~/models/Inkling-2-Mini"), toks=H("~/inference/inkling/toks1400.txt"), host="mini-m5-pro-2",
-                    r0=H("~/inference/inkling/ref1400_all.bin"), form="f32rows", stride=20, note="as ink300, 2 x 1400"),
+                    r0=H("~/inference/inkling/ref1400_all.bin"), r1=H("~/inference/inkling/r1_1400_all.bin"), form="f32rows", stride=20, note="as ink300, 2 x 1400"),
+    "ink8k": dict(ref_class="fp32-act", model=H("~/models/Inkling-2-Mini"), toks=H("~/inference/inkling/toks8k.txt"), host="mini-m5-pro-2",
+                  r0=H("~/inference/inkling/ref8k_all.bin"), r1=H("~/inference/inkling/r1_8k_all.bin"), form="f32rows", stride=16,
+                  note="Inkling #18 (results/inkling2-mini-2026-11-22): 2 x 8192 of toks16k.txt (real text + code), every 16th "
+                       "position (1,024): past the 1,024 sliding window and the rings"),
+    "ink8k0": dict(ref_class="fp32-act", model=H("~/models/Inkling-2-Mini"), toks=H("~/inference/inkling/toks8k_s0.txt"), host="mini-m5-pro-2",
+                   r0=H("~/inference/inkling/ref8k_s0_all.bin"), r1=H("~/inference/inkling/r1_8k_s0_all.bin"), form="f32rows", stride=16,
+                   note="ink8k sequence 0 (the one with an R1): 512 positions"),
     "fn-r0q": dict(ref_class="fp32-act", model=H("~/models/Qwen3.8-Flash-Next-oQ4e-mtp"), toks=None, host="studio-256", form="tail",
                    r0_kind="tail:r0q", r1_kind="tail:r1", P=2048,
                    note="Flash-Next: R0 = the r0q oracle (fn-decode 81f5069: fp32 params, scales and biases, packed "
