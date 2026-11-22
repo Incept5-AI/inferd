@@ -90,6 +90,56 @@ class Metrics(unittest.TestCase):
         self.assertFalse(v["pass"])
         self.assertFalse(v["checks"]["median"])
 
+    def _small(self, kl, units):
+        n = len(kl)
+        top0 = np.zeros(n, np.int64)
+        return dict(seq=np.arange(n) // (n // units), pos=np.arange(n), kl=kl, top0=top0, topc=top0.copy(),
+                    margin=np.zeros(n), nll0=np.ones(n), nllc=np.ones(n), cos=np.ones(n))
+
+    def test_median_floor(self):
+        """ink8k0-like: 512 positions, half near-certain (KL ~1e-7), median ~5e-6. An arm with R1's distribution
+        has a point ratio near 1 but a ratio upper bound > 1.25 (too few positions); the floor passes it. The same
+        arm 2x worse at every position, still below the floor in absolute terms, fails; so does a near-R1 arm whose
+        median sits above the floor."""
+        r = np.random.default_rng(7)
+        n, units = 512, 128
+        conf = r.random(n) < 0.48
+        base = np.where(conf, np.exp(r.standard_normal(n) - 15), np.exp(r.standard_normal(n) * 2.0 - 9.0))
+        r1 = self._small(base, units)
+        tau = 1.0
+        band = criteria.band_stats(r1, [], tau)
+        near = self._small(base * np.exp(r.standard_normal(n) * 1.0), units)
+        v = criteria.verdict(near, r1, band, tau)
+        self.assertGreater(v["median_ratio_hi"], 1.25)  # the old rule's failure
+        self.assertLessEqual(v["median_ratio"], 1.25)
+        self.assertLessEqual(v["kl_median_hi"], criteria.RULE["median_floor"])
+        self.assertTrue(v["checks"]["median"])
+        self.assertTrue(v["median_by_floor"])
+        worse = criteria.verdict(self._small(near["kl"] * 2.0, units), r1, band, tau)
+        self.assertLessEqual(worse["kl_median_hi"], criteria.RULE["median_floor"])
+        self.assertGreater(worse["median_ratio"], 1.25)
+        self.assertFalse(worse["checks"]["median"])
+        self.assertFalse(worse["median_by_floor"])
+        big = criteria.verdict(self._small(near["kl"] * 100.0, units), self._small(base * 100.0, units), band, tau)
+        self.assertAlmostEqual(big["median_ratio"], v["median_ratio"], places=9)
+        self.assertGreater(big["kl_median_hi"], criteria.RULE["median_floor"])
+        self.assertFalse(big["checks"]["median"])
+        r0like = self._small(r.standard_normal(n) * 1e-14, units)  # R1 == R0 (ink8k ran with --r1 = R0): no floor pass
+        self.assertFalse(criteria.verdict(near, r0like, criteria.band_stats(r0like, [], tau), tau)["checks"]["median"])
+
+    def test_floor_keeps_old_numbers(self):
+        """The floor's bootstrap is drawn last: D, the median ratio and their intervals are those of the old rule."""
+        r = np.random.default_rng(3)
+        base = np.exp(r.standard_normal(1200) * 2 - 9)
+        r1, x = self._positions(base, 1), self._positions(base * np.exp(r.standard_normal(1200) * 0.3), 2)
+        band = criteria.band_stats(r1, [], 1.0)
+        v = criteria.verdict(x, r1, band, 1.0)
+        rng = np.random.default_rng(1)
+        D, Dlo, Dhi = criteria.boot(*criteria.pair(x, r1, lambda q: q["kl"]), rng)
+        mr = criteria.boot_stat(x, r1, lambda ix, iy: float(np.median(x["kl"][ix]) / np.median(r1["kl"][iy])), rng)
+        self.assertEqual((v["D"], v["D_lo"], v["D_hi"]), (D, Dlo, Dhi))
+        self.assertEqual((v["median_ratio"], v["median_ratio_lo"], v["median_ratio_hi"]), mr)
+
 
 class QB(unittest.TestCase):
     @unittest.skipUnless(os.environ.get("GATE_QB"), "set GATE_QB to results/quality-baseline-2026-11-20")

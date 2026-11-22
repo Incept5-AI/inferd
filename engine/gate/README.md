@@ -168,7 +168,9 @@ At this n, a bound tied to the mean measures those few positions, not the engine
 ### The proposed rule
 
 `criteria.RULE`; `verdict()` applies it. **Exact passes** when all four checks hold:
-1. **Median.** The bootstrap upper bound of median KL(x) / median KL(R1) is ≤ 1.25.
+1. **Median.** The bootstrap upper bound of median KL(x) / median KL(R1) is ≤ 1.25. **Floor** (`median_floor`, 22 Nov):
+   when the bootstrap upper bound of the arm's own median KL is ≤ 5e-5 nats, the point ratio ≤ 1.25 is enough
+   (the verdict records `median_by_floor`). Below it see "The median floor".
 2. **Mean.** The upper bound of mean D is ≤ 1.0 × mean KL(R1). The candidate's mean distance is therefore never more
    than twice R1's, with 95% confidence.
 3. **Tail.** KL p99 is ≤ 1.25 × the largest p99 in the band.
@@ -208,6 +210,34 @@ Every int8-activation path fails each of the four checks on its own. The median 
 - `fast`, W4A8 and QA8 fail the median, mean and p99 checks. Their median ratio lower bounds are ≥ 1.93.
 - The old rule fails KV8 at v8 and c256. It passes exact here, because the 4B has no end-of-turn spikes: R1's KL max
   is 0.13, against 9.5 on the 27B.
+
+### The median floor (22 Nov, D10 amendment)
+
+**Why.** On `ink8k0` (Inkling 2, 512 positions of one 8k sequence, mini-m5-pro-2) the decode arm c1 failed D10 on the
+median leg alone: median 2.31e-5 against R1's 2.47e-5, point ratio 0.93, upper bound 1.29. Its mean, p99 and flips
+pass. A 512-position set cannot show a median ratio ≤ 1.25 with 95% confidence (the interval is [0.61, 1.29] for an
+arm R1-like at every other leg), and at a median of 2.5e-5 nats the difference is immaterial. The medians are not
+at a rounding floor: rounding R0's own logits to bf16 costs a median KL of 6e-7 there.
+
+**The rule.** The median leg passes when the ratio's upper bound is ≤ 1.25, or when the point ratio is ≤ 1.25 *and*
+the upper bound of the arm's median KL is ≤ 5e-5 nats (about 0.005% of perplexity per token). The floor never passes
+an arm whose measured median is worse than 1.25 × R1's; it only waives the confidence requirement below 5e-5.
+It is drawn after the other statistics, so every pre-floor number is unchanged.
+
+**Why 5e-5.** It is below 1.25 × R1's median on every 12 × 512 set (smallest R1 median: the 9B 8-bit, 6.6e-5),
+so it cannot bind there. The lowest median of any arm that fails the median leg against a real R1 is 1.76e-4
+(9B 8-bit W4A8 v8; point ratio 2.65), 3.5× above it.
+
+**Checked** against every stored D10 run with per-position data (379 verdicts: the qb sets of P0 on the minis and
+studio-256, the 20 Nov 27B baseline, the 27B tail:r0 runs, the Inkling sets, GLM-5.3 wide / l8 / ms4 / long16k):
+one overall verdict changes, `ink8k0` c1 (fail → pass). `ink8k0` c1024
+now passes the median leg but still fails on the mean (one position at KL 0.926). Every known-approximate arm
+(`fast`, W4A8, QA8, PF8, `INK_W8=1/3`, ANE 33 units) keeps its verdict. The alternatives were rejected on the same
+data:
+- a paired median of D: passes 57 failing runs, `fast` and W4A8 among them;
+- a ratio with a floored denominator (1e-4): passes runs at medians near 1e-4, such as the 27B on the M4 Pro;
+- a floor at 5% of R1's mean: passes Gemma `fast` and W4A8 v8;
+- R1's 52.5th percentile as the bound: passes Gemma W4A8.
 
 **Absolute floors.** The old floors stay as a bug tripwire, in `logits` and in the release gate. Since 20 Nov 2026
 those floors are KL + top-1 only, by the coordinator's decision. Cosine is printed beside them for information; the

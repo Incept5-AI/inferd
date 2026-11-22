@@ -239,6 +239,7 @@ def qb_table(meta, r1, bands, exact, runs, title=""):
 
 RULE = dict(
     median_ratio_max=1.25,  # median KL(x) / median KL(R1), bootstrap upper bound
+    median_floor=5e-5,      # ... or, below this median KL (nats, bootstrap upper bound), the point ratio <= median_ratio_max
     mean_ratio_max=1.0,     # upper bound of mean D <= this x mean KL(R1): never more than twice R1's mean distance
     p99_ratio_max=1.25,     # KL p99 <= this x the band's largest p99
     flip_q=0.99,            # material flips <= the 99% Poisson quantile at the band's largest material-flip count
@@ -279,14 +280,24 @@ def verdict(z, r1, band, tau, rule=RULE, seed=1):
     p99 = float(np.percentile(z["kl"], 99))
     kl_r1 = float(r1["kl"].mean())
     flip_cap = poisson_q(max(bm, 1) * len(z["kl"]) / max(1, band[0]["n"]), rule["flip_q"])
+    # Median floor (D10 amendment, 22 Nov): when the arm's median KL is below median_floor nats with 95% confidence, the
+    # median leg asks only that the point ratio be <= median_ratio_max. Drawn after the statistics above, so their
+    # resamples (and every pre-floor number) are unchanged.
+    # The point test is median(x) <= 1.25 x median(R1), not mr <= 1.25: a degenerate R1 (R1 == R0, median <= 0) gives a
+    # negative ratio, and must not pass.
+    _, _, jy = np.intersect1d(key(z), key(r1), return_indices=True)
+    km, kmlo, kmhi = boot_stat(z, r1, lambda ix, iy: float(np.median(z["kl"][ix])), rng)
+    by_floor = bool(mrhi > rule["median_ratio_max"] and kmhi <= rule.get("median_floor", 0.0)
+                    and km <= rule["median_ratio_max"] * float(np.median(r1["kl"][jy])))
     checks = {
-        "median": mrhi <= rule["median_ratio_max"],
+        "median": mrhi <= rule["median_ratio_max"] or by_floor,
         "mean": Dhi <= rule["mean_ratio_max"] * kl_r1,
         "p99": p99 <= rule["p99_ratio_max"] * bp99,
         "material_flips": m <= flip_cap,
     }
     return dict(D=D, D_lo=Dlo, D_hi=Dhi, D_median=dmed, median_ratio=mr, median_ratio_lo=mrlo, median_ratio_hi=mrhi,
-                kl_mean=float(z["kl"].mean()), kl_median=float(np.median(z["kl"])), kl_p99=p99, flips=f, material=m,
+                kl_mean=float(z["kl"].mean()), kl_median=float(np.median(z["kl"])), kl_median_hi=kmhi,
+                median_by_floor=bool(by_floor), kl_p99=p99, flips=f, material=m,
                 flip_cap=flip_cap, band_p99=bp99, kl_r1=kl_r1, old_rule=bool(Dhi <= 0.1 * kl_r1),
                 checks=checks, **{"pass": all(checks.values())})
 
@@ -295,7 +306,8 @@ def verdict_table(r1, members, runs, rule=RULE):
     """Markdown: the band, then one verdict row per run (medians, material flips and the rule beside the means)."""
     tau = tau_of(r1)
     band = band_stats(r1, members, tau)
-    L = [f"tau = {tau:.4f}. Rule: median-ratio UB <= {rule['median_ratio_max']}, mean D UB <= {rule['mean_ratio_max']} x "
+    L = [f"tau = {tau:.4f}. Rule: median-ratio UB <= {rule['median_ratio_max']} (or point ratio <= that when the median "
+         f"KL UB <= {rule.get('median_floor', 0.0):g}), mean D UB <= {rule['mean_ratio_max']} x "
          f"KL(R1), p99 <= {rule['p99_ratio_max']} x band p99, material flips <= Poisson {rule['flip_q']} quantile of "
          "the band's.", "",
          "| band member | KL mean | KL median | KL p99 | flips | material |", "|---|---|---|---|---|---|"]
@@ -311,7 +323,8 @@ def verdict_table(r1, members, runs, rule=RULE):
                  f"[{v['median_ratio_lo']:.3f}, {v['median_ratio_hi']:.3f}] | {v['D_median']:+.2e} | {v['D']:+.5f} "
                  f"[{v['D_lo']:+.5f}, {v['D_hi']:+.5f}] | {v['flips']} ({v['material']}, {v['flip_cap']}) | "
                  f"{'pass' if v['old_rule'] else 'FAIL'} | {'pass' if v['pass'] else 'FAIL'} | "
-                 f"{', '.join(k for k, ok in v['checks'].items() if not ok) or '-'} |")
+                 f"{', '.join(k for k, ok in v['checks'].items() if not ok) or '-'}"
+                 f"{' (median by floor)' if v['median_by_floor'] else ''} |")
     return "\n".join(L) + "\n", out
 
 
