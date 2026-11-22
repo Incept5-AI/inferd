@@ -467,6 +467,56 @@ kernel void glm_topk(device const float* sc [[buffer(0)]],
 // GLM routing (noaux_tc, n_group 1): fp32 logits (config moe_router_dtype float32, as HF; GLM_ROUTER_BF16=1 rounds
 // them to bf16 as mlx-lm's bf16 matmul does), s = sigmoid; pick the
 // top k of s + bias; weights = s / sum(picked s) * scale; the shared expert ungated (sgate = 1). One simdgroup per row.
+#ifndef GLM_ROUTE_DYN
+#define GLM_ROUTE_DYN 0  // 1: the runtime-indexed form everywhere (A/B only)
+#endif
+// One row's routing (moe_route_glm's expressions). PER > 0 (IDEAS #53, from FN): the trip count is a compile-time
+// constant and the picked element is cleared by an unrolled compare instead of v[who / 32], so v[] and sv[] stay in
+// registers (a runtime index puts them in stack memory). PER = 0: the runtime form. Same comparisons, same arithmetic:
+// identical picks and weights.
+template <int PER>
+inline void glm_route_row(device const float* lg, device const float* bias, device int* idx, device float* wt,
+                          device float* sgate, const int E, const int K, const float scale, const int bf16_logits,
+                          int t, uint lane) {
+  struct { int E, k; float scale; int bf16_logits; } p{E, K, scale, bf16_logits};
+  constexpr int MAXV = PER > 0 ? PER : 16;
+  float sv[MAXV], v[MAXV];
+  const int per = PER > 0 ? PER : (p.E + 31) / 32;
+#pragma unroll
+  for (int i = 0; i < MAXV; i++) {
+    if (i >= per) break;
+    const int c = i * 32 + lane;
+    const float lv = c < p.E ? (p.bf16_logits ? bf(lg[c]) : lg[c]) : 0.f;
+    sv[i] = c < p.E ? 1.f / (1.f + exp(-lv)) : 0.f;
+    v[i] = c < p.E ? sv[i] + bias[c] : -INFINITY;
+  }
+  float tot = 0;
+  for (int j = 0; j < p.k; j++) {
+    float best = -INFINITY, bs = 0;
+    int bi = 1 << 30;
+#pragma unroll
+    for (int i = 0; i < MAXV; i++) {
+      if (i >= per) break;
+      if (v[i] > best) { best = v[i]; bi = i * 32 + lane; bs = sv[i]; }
+    }
+    const float mx = simd_max(best);
+    const int who = simd_min(best == mx ? bi : 1 << 30);
+    const float s = simd_shuffle(bs, (ushort)(who & 31));
+    if (PER > 0) {
+      const bool mine = (who & 31) == (int)lane;
+#pragma unroll
+      for (int i = 0; i < MAXV; i++) v[i] = (mine && i == who / 32) ? -INFINITY : v[i];
+    } else if ((who & 31) == (int)lane) {
+      v[who / 32] = -INFINITY;
+    }
+    tot += s;
+    if (lane == 0) { idx[t * p.k + j] = who; wt[t * p.k + j] = s; }
+  }
+  if (lane == 0) {
+    for (int j = 0; j < p.k; j++) wt[t * p.k + j] = wt[t * p.k + j] / tot * p.scale;
+    sgate[t] = 1.f;
+  }
+}
 struct GlmRouteArgs { int E, k, stride; float scale; int bf16_logits; };
 kernel void moe_route_glm(device const float* logits [[buffer(0)]],
                           device int* idx [[buffer(1)]],
@@ -477,32 +527,8 @@ kernel void moe_route_glm(device const float* logits [[buffer(0)]],
                           uint t [[threadgroup_position_in_grid]],
                           uint lane [[thread_index_in_simdgroup]]) {
   device const float* lg = logits + (size_t)t * p.stride;
-  constexpr int MAXV = 16;
-  float sv[MAXV], v[MAXV];
-  const int per = (p.E + 31) / 32;
-  for (int i = 0; i < per; i++) {
-    const int c = i * 32 + lane;
-    const float lv = c < p.E ? (p.bf16_logits ? bf(lg[c]) : lg[c]) : 0.f;
-    sv[i] = c < p.E ? 1.f / (1.f + exp(-lv)) : 0.f;
-    v[i] = c < p.E ? sv[i] + bias[c] : -INFINITY;
-  }
-  float tot = 0;
-  for (int j = 0; j < p.k; j++) {
-    float best = -INFINITY, bs = 0;
-    int bi = 1 << 30;
-    for (int i = 0; i < per; i++)
-      if (v[i] > best) { best = v[i]; bi = i * 32 + lane; bs = sv[i]; }
-    const float mx = simd_max(best);
-    const int who = simd_min(best == mx ? bi : 1 << 30);
-    const float s = simd_shuffle(bs, (ushort)(who & 31));
-    if ((who & 31) == (int)lane) v[who / 32] = -INFINITY;
-    tot += s;
-    if (lane == 0) { idx[t * p.k + j] = who; wt[t * p.k + j] = s; }
-  }
-  if (lane == 0) {
-    for (int j = 0; j < p.k; j++) wt[t * p.k + j] = wt[t * p.k + j] / tot * p.scale;
-    sgate[t] = 1.f;
-  }
+  if (p.E == 256 && !GLM_ROUTE_DYN) glm_route_row<8>(lg, bias, idx, wt, sgate, p.E, p.k, p.scale, p.bf16_logits, t, lane);
+  else glm_route_row<0>(lg, bias, idx, wt, sgate, p.E, p.k, p.scale, p.bf16_logits, t, lane);
 }
 
 // glm53-decode step 2 (GLM_ROUTE_FUSE): the decode-step (T <= 8) router and routing in two launches instead of three,
@@ -555,32 +581,8 @@ kernel void glm_route_plan(device const float* logits [[buffer(0)]],
   if ((int)sg < p.T) {
     const int t = sg;
     device const float* lg = logits + (size_t)t * p.stride;
-    constexpr int MAXV = 16;
-    float sv[MAXV], v[MAXV];
-    const int per = (p.E + 31) / 32;
-    for (int i = 0; i < per; i++) {
-      const int c = i * 32 + lane;
-      const float lv = c < p.E ? (p.bf16_logits ? bf(lg[c]) : lg[c]) : 0.f;
-      sv[i] = c < p.E ? 1.f / (1.f + exp(-lv)) : 0.f;
-      v[i] = c < p.E ? sv[i] + bias[c] : -INFINITY;
-    }
-    float tot = 0;
-    for (int j = 0; j < p.k; j++) {
-      float best = -INFINITY, bs = 0;
-      int bi = 1 << 30;
-      for (int i = 0; i < per; i++)
-        if (v[i] > best) { best = v[i]; bi = i * 32 + lane; bs = sv[i]; }
-      const float mx = simd_max(best);
-      const int who = simd_min(best == mx ? bi : 1 << 30);
-      const float s = simd_shuffle(bs, (ushort)(who & 31));
-      if ((who & 31) == (int)lane) v[who / 32] = -INFINITY;
-      tot += s;
-      if (lane == 0) { idx[t * p.k + j] = who; wt[t * p.k + j] = s; }
-    }
-    if (lane == 0) {
-      for (int j = 0; j < p.k; j++) wt[t * p.k + j] = wt[t * p.k + j] / tot * p.scale;
-      sgate[t] = 1.f;
-    }
+    if (p.E == 256 && !GLM_ROUTE_DYN) glm_route_row<8>(lg, bias, idx, wt, sgate, p.E, p.k, p.scale, p.bf16_logits, t, lane);
+    else glm_route_row<0>(lg, bias, idx, wt, sgate, p.E, p.k, p.scale, p.bf16_logits, t, lane);
   }
   device int* upick = plan + 1 + NU;
   for (int i = tid; i < NU * 8; i += 256) upick[i] = -1;
