@@ -3,12 +3,13 @@
 // and served numbers come from the same client as the other engines (hy4-decode lane, 21 Nov 2026). First serving
 // path, modelled on glm5f_server: every layer resident, Engram tables resident (HY_ENGRAM_RESIDENT=1 is set here unless
 // the caller set it), continuous batching of decode rows plus prefill chunks in one ragged step, one slot per running
-// request. Prefix reuse (hy4-scale, 22 Nov; HY4_PREFIX_MIN=0 off): a slot keeps the tokens whose KV it holds when its
-// request ends; a new request takes the free slot with the longest common prefix (>= HY4_PREFIX_MIN tokens, default 256)
-// and resumes at that prefix rounded down to HY4_PREFIX_ALIGN (32) tokens, at most the prompt's last token. Every cached
-// row is a row this engine computed for the same tokens at the same position (as prefill or as a decode row), so the
-// class is unchanged; a resumed request's rows can differ in bits from a fresh prefill of the same prompt (decode rows
-// were computed on the decode path).
+// request. Prefix reuse (hy4-scale, 22 Nov; HY4_PREFIX_MIN=0 off): a slot remembers the tokens whose KV it holds when its
+// request ends, and a new request takes the free slot with the longest common prefix (>= HY4_PREFIX_MIN tokens, 256).
+// Default (exact): only rows computed in full prefill chunks of prefill_rows rows starting at a multiple of prefill_rows
+// are reused, resuming at such a multiple: the reused rows are bit for bit what a cold prefill computes (same tokens,
+// positions, step shape and earlier rows), and the rest is prefilled in the same chunks as cold, so a resumed request
+// equals a cold one (served alone; co-batched steps as #76). HY4_PREFIX_FAST=1: also reuse decode-computed rows
+// (generated replies), resuming at HY4_PREFIX_ALIGN (32): fewer rows to prefill, other bits than a cold prefill.
 //   hy4_server <model_dir> <socket> [max_running=4] [max_ctx=135168] [prefill_rows=2048]
 #include <chrono>
 #include <deque>
@@ -29,7 +30,7 @@ struct Req {
   std::set<int> stop;
   std::mt19937_64 rng{0};
   bool decoding = false, cancelled = false, finished = false;
-  int next = -1, cached = 0;  // cached: prompt tokens reused from the slot (prefix reuse)
+  int next = -1, cached = 0, xok = 0;  // cached: prompt tokens reused; xok: rows [0, xok) from full aligned prefill chunks
 };
 
 static void send_line(int fd, const std::string& s) {
@@ -87,7 +88,9 @@ int main(int argc, char** argv) {
     std::vector<bool> slot_busy(max_running, false);
     std::vector<std::vector<int>> slot_kv(max_running);  // tokens whose KV the slot holds (positions 0 ..), for reuse
     const int pfx_min = getenv("HY4_PREFIX_MIN") ? atoi(getenv("HY4_PREFIX_MIN")) : 256;
-    const int pfx_align = std::max(1, getenv("HY4_PREFIX_ALIGN") ? atoi(getenv("HY4_PREFIX_ALIGN")) : 32);
+    const bool pfx_fast = getenv("HY4_PREFIX_FAST") && atoi(getenv("HY4_PREFIX_FAST"));
+    const int pfx_align = pfx_fast ? std::max(1, getenv("HY4_PREFIX_ALIGN") ? atoi(getenv("HY4_PREFIX_ALIGN")) : 32) : pf_rows;
+    std::vector<int> slot_xok(max_running, 0);  // exact mode: rows [0, xok) were computed in full aligned prefill chunks
     long long pfx_reqs = 0, pfx_toks = 0;
     fprintf(stderr, "hy4_server: loaded in %.0f s; %d slots x %d tokens, prefill chunks of %d rows; %.1f GiB allocated (budget %.1f)\n",
             now() - t0, max_running, cap, pf_rows, g.dev.currentAllocatedSize / 1073741824.0,
@@ -169,13 +172,14 @@ int main(int argc, char** argv) {
             const size_t n = std::min(kv.size(), r->prompt.size());
             size_t l = 0;
             while (l < n && kv[l] == r->prompt[l]) l++;
-            if ((int)l > blen) best = s, blen = (int)l;
+            const int eff = pfx_fast ? (int)l : std::min((int)l, slot_xok[s]);  // what this slot can give
+            if (eff > blen) best = s, blen = eff;
           }
           slot_busy[best] = true, r->slot = best;
           int keep = std::min(blen, (int)r->prompt.size() - 1) / pfx_align * pfx_align;
           if (pfx_min <= 0 || keep < pfx_min) keep = 0;
           r->fed.assign(r->prompt.begin(), r->prompt.begin() + keep);
-          r->cached = keep;
+          r->cached = keep, r->xok = keep;
           slot_kv[best].resize(keep);  // rows from `keep` on are rewritten by this request
           if (keep) pfx_reqs++, pfx_toks += keep;
           running.push_back(r);
@@ -200,6 +204,7 @@ int main(int argc, char** argv) {
           const int pos = (int)r->fed.size(), n = std::min((int)r->prompt.size() - pos, budget);
           if (n <= 0) continue;
           budget -= n;
+          if (pos == r->xok && pos % pf_rows == 0 && n == pf_rows) r->xok = pos + n;  // a full aligned chunk
           r->fed.insert(r->fed.end(), r->prompt.begin() + pos, r->prompt.begin() + pos + n);
           W.push_back({r->slot, pos, n, &r->fed, &blocks[r->slot]});
           who.push_back(r);
@@ -256,12 +261,13 @@ int main(int argc, char** argv) {
                               std::to_string(r->gen.size()) + ",\"cached\":0}");
           }
           slot_kv[r->slot] = r->fed;  // every fed token's row was computed (fed only grows right before a step)
+          slot_xok[r->slot] = r->xok;
           slot_busy[r->slot] = false;
           running.erase(running.begin() + i);
           delete r;
         }
       }
-      for (auto* r : running) { slot_kv[r->slot] = r->fed; slot_busy[r->slot] = false; delete r; }
+      for (auto* r : running) { slot_kv[r->slot] = r->fed, slot_xok[r->slot] = r->xok; slot_busy[r->slot] = false; delete r; }
       for (auto* r : waiting) delete r;
       close(fd);
       fprintf(stderr, "hy4_server: client gone after %llu steps; prefix reuse %lld requests, %lld tokens\n",
