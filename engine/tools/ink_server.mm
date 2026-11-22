@@ -39,9 +39,10 @@ struct Req {
   double t_verify = 0, t_plain = 0; int n_plain = 0;
   InkDepth dep;
   std::vector<int> drafts;
+  std::vector<float> pre_logits;  // an exact repeat of a snapshot's prompt: its last row's logits (no prefill step)
 };
 // snap: tokens at the state snapshot (a prompt's end), snapst: the conv states there
-struct Slot { long long owner = -1; std::vector<int> toks, snap; std::vector<char> snapst, snapdr; double used = 0; };  // snapdr: the drafter's rings
+struct Slot { long long owner = -1; std::vector<int> toks, snap; std::vector<char> snapst, snapdr; std::vector<float> snaplg; double used = 0; };  // snapdr: the drafter's rings
 
 static void send_line(int fd, const std::string& s) {
   std::string out = s + "\n";
@@ -120,7 +121,8 @@ int main(int argc, char** argv) {
       bool alive = true;
       uint64_t steps = 0;
       double tdraft = 0;  // the last drafter pass (priced into the drafted rounds' time)
-      InkCost cost;       // round time per depth, shared by the requests (InkDepth)
+      std::map<int, InkCost> costs;  // round time per depth, shared by the requests, per number of decoding requests
+                                     // (a B=1 round prices a B=4 round wrongly: ctxbench N=4 prose ran 25.6 vs 45.7 plain)
       while (alive) {
         // Read whatever arrived (block only when idle).
         pollfd p{fd, POLLIN, 0};
@@ -175,9 +177,16 @@ int main(int argc, char** argv) {
           Req* r = waiting.front();
           if (r->cancelled) { waiting.pop_front(); delete r; continue; }
           int best = -1, best_len = 0, lru = -1;
-          bool best_snap = false;
+          bool best_snap = false, exact = false;
           for (int s = 0; s < nslot; s++) {
             if (slots[s].owner != -1) continue;
+            // the same prompt again (ctxbench --prime, a retried request): the snapshot plus its last row's logits
+            const auto& sn0 = slots[s].snap;
+            if (!exact && sn0.size() == r->prompt.size() && !slots[s].snaplg.empty() && sn0 == r->prompt &&
+                (int)slots[s].toks.size() - (int)sn0.size() + 8 < m.ring_cap - m.cfg.window) {
+              best = s; best_len = (int)sn0.size(); best_snap = true; exact = true;
+            }
+            if (exact) continue;
             const auto& t = slots[s].toks;
             if (!t.empty() && t.size() < r->prompt.size() && (int)t.size() > best_len &&
                 std::equal(t.begin(), t.end(), r->prompt.begin())) { best = s; best_len = (int)t.size(); best_snap = false; }
@@ -201,12 +210,12 @@ int main(int argc, char** argv) {
             slots[s].toks = slots[s].snap;
           }
           if (best >= 0) { r->fed = slots[s].toks; r->cached = best_len; }
+          if (exact) r->pre_logits = slots[s].snaplg;
           else {
             r->fed.clear(); m.zero_slot(s); slots[s].toks.clear(); slots[s].snap.clear();
             if (dr) dr->reset_slot(s);
           }
           waiting.pop_front();
-          r->dep.share(&cost);
           running.push_back(r);
         }
         if (running.empty()) continue;
@@ -236,6 +245,11 @@ int main(int argc, char** argv) {
             continue;
           }
           const int pos = (int)r->fed.size(), left = (int)r->prompt.size() - pos;
+          if (left == 0 && !r->pre_logits.empty()) {  // exact repeat: no rows, the saved logits
+            W.push_back({r->slot, pos, nullptr, 0, 0, -1});
+            who.push_back(r);
+            continue;
+          }
           const int n = std::min(left, budget);
           if (n <= 0) continue;
           budget -= n;
@@ -250,6 +264,7 @@ int main(int argc, char** argv) {
           std::vector<int> tok, p0, n, sl, rows, tp;
           for (size_t i = 0; i < W.size(); i++) {
             auto& w = W[i];
+            if (!w.n) continue;
             const int r0 = (int)tok.size();
             for (int j = 0; j < w.n; j++) tok.push_back(w.toks[j]);
             p0.push_back(w.pos); n.push_back(w.n); sl.push_back(w.slot); tp.push_back(w.tape);
@@ -258,11 +273,14 @@ int main(int argc, char** argv) {
             else rows.push_back((int)tok.size() - 1);
           }
           const double t0 = now();
-          m.set_step(tok, p0, n, sl, &tp);
-          m.run(rows);
+          if (!tok.empty()) {
+            m.set_step(tok, p0, n, sl, &tp);
+            m.run(rows);
+          }
           tstep = now() - t0;
           for (size_t i = 0; i < W.size(); i++)
-            lg[i].assign(m.logits.ptr<float>() + (size_t)lrow0[i] * m.cfg.Vu,
+            if (!W[i].n) lg[i].swap(who[i]->pre_logits);
+            else lg[i].assign(m.logits.ptr<float>() + (size_t)lrow0[i] * m.cfg.Vu,
                          m.logits.ptr<float>() + (size_t)(lrow0[i] + W[i].k + 1) * m.cfg.Vu);
           steps++;
         }
@@ -289,8 +307,9 @@ int main(int argc, char** argv) {
           }
           for (int j = 0; j < (k ? a + 1 : W[i].n); j++) r->fed.push_back(W[i].toks[j]);
           if (!r->decoding && r->fed.size() < r->prompt.size()) continue;  // more prompt to go
-          if (!r->decoding) {  // the prompt's end: snapshot the conv states for follow-up turns
+          if (!r->decoding && W[i].n) {  // the prompt's end: snapshot the conv states (+ logits) for follow-up turns
             slots[r->slot].snap = r->fed;
+            slots[r->slot].snaplg = lg[i];
             m.save_slot_state(r->slot, slots[r->slot].snapst);
             if (dr) dr->save_slot(r->slot, slots[r->slot].snapdr);
           }
@@ -332,9 +351,11 @@ int main(int argc, char** argv) {
         // drafts for the next step (one drafter pass for every greedy decoding request; depth chosen per request)
         if (!to_draft.empty()) {
           std::vector<int> an, ps, sl;
-          int kmax = 0;
+          int kmax = 0, ndec = 0;
           std::vector<int> kk;
+          for (auto* r : running) ndec += !r->cancelled && r->decoding;
           for (auto* r : to_draft) {
+            r->dep.share(&costs[ndec]);
             const int k = r->dep.choose(KM);
             kk.push_back(k);
             kmax = std::max(kmax, k);

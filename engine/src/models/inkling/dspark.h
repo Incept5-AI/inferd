@@ -46,7 +46,7 @@ struct InkDepth {
   // and the controller never left k = 2 on the M6.
   double ph = 0, pt = 0;
   double rate(int j) const {
-    const double a = (ph + 3) / (pt + 4);
+    const double a = (ph + 1) / (pt + 2);  // starts at 0.5: a request's first rounds stay shallow until it shows acceptance
     return (hit[j] + 8 * a) / (tot[j] + 8);
   }
   double tmodel(int k) const {
@@ -65,8 +65,10 @@ struct InkDepth {
   mutable int nround = 0;
   // After 8 rounds without drafts, re-probe at 2 drafts (not K: a K-deep probe costs a whole 8-row verify step, which
   // on prose at the M6 made drafting slower than plain).
+  // The re-probe interval doubles (8 .. 64 rounds) while re-probes accept less than one draft (prose).
+  int probe_every = 8;
   int choose(int K) const {
-    if (zero_run >= 8) return std::min(K, 2);
+    if (zero_run >= probe_every) return std::min(K, 2);
     double best = -1; int bk = K;
     for (int k = 0; k <= K; k++) {
       double e = 1, pr = 1;
@@ -85,6 +87,7 @@ struct InkDepth {
     for (int j = 1; j <= std::min(a + 1, k); j++) { tot[j] += 1; hit[j] += j <= a; }
     if (k) { ph = ph * f + a; pt = pt * f + std::min(a + 1, k); }
     t[k] = tn[k] > 0 ? (sec < t[k] ? 0.5 * t[k] + 0.5 * sec : 0.9 * t[k] + 0.1 * sec) : sec; tn[k] += 1;
+    if (k && zero_run >= probe_every) probe_every = a >= 1 ? 8 : std::min(64, probe_every * 2);
     zero_run = k == 0 ? zero_run + 1 : 0;
   }
 };
