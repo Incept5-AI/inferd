@@ -140,9 +140,11 @@ class LatentMqa {
   int dec_rows = 0, dec_window = 0, mq_min = 16;
   int idx_group_topk = 512;  // the sparse layers' key list: <= 4 x group_topk keys (dense rows: <= 4 x group_topk too)
   void reserve_decode(OpCtx& c, int Hs, int Hw, int window, int max_sparse_keys) {
-    mq_min = getenv("HY_MQ_MIN") ? atoi(getenv("HY_MQ_MIN")) : 16;
+    // Every row count on LatentMqaDecode by default (prefill too: 16k prefill 1,070 -> 1,197 tok/s, 21 Nov hold X), so a
+    // prefill row has the same bits as the same row decoded; HY_MQ_MIN=16 restores the prefill MQA kernels (hy_lmqa_mq*).
+    mq_min = getenv("HY_MQ_MIN") ? atoi(getenv("HY_MQ_MIN")) : (1 << 30);
     if (!knob::on(KN::HY_LMQA)) return;
-    dec_rows = std::min(maxR, mq_min - 1);
+    dec_rows = std::min(maxR, mq_min - 1);  // scratch: rows x H x chunks x 2 KiB (~2.2 GB at 1,028 rows)
     dec_window = window;
     LmqaShape s;
     s.DK = sp.width(), s.DV = sp.dl, s.q_f32 = true, s.out_f32 = true, s.sinks = true, s.scale = sp.scale;
