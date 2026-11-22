@@ -18,6 +18,41 @@
 #include <cstring>
 #include "../../dsv41_model.h"
 
+// Cost-priced depth (DS_DSPARK_AUTO): k in [0, K] maximising E(k) / T(k), where E(k) = 1 + sum_{j<=k} prod_{i<=j} a_i
+// (a_i = observed rate of draft i being accepted given drafts 1..i-1 were; Beta(3, 1) prior, exponential forgetting) and
+// T(k) = the measured mean round time with k drafts (draft pass included for k > 0; seeded from k = 0 plus a per-row
+// guess until measured). Rounds that verify k drafts update a_1..a_k only up to the first rejection. Only the number of
+// verify rows changes: the output is the target's own greedy tokens whatever k is.
+struct DsDepth {
+  static constexpr int KM = 8;
+  double hit[KM + 1] = {}, tot[KM + 1] = {}, t[KM + 1] = {}, tn[KM + 1] = {};
+  int zero_run = 0;  // rounds in a row without drafts: re-probe at K after 8 (acceptance is only seen when drafting)
+  int choose(int K) const {
+    if (zero_run >= 8) return K;
+    double best = -1; int bk = K;
+    const double t0 = tn[0] > 0 ? t[0] : 0;
+    for (int k = 0; k <= K; k++) {
+      double e = 1, pr = 1;
+      for (int j = 1; j <= k; j++) { pr *= (hit[j] + 3) / (tot[j] + 4); e += pr; }
+      double tk = tn[k] > 0 ? t[k] : 0;
+      if (tk <= 0) {  // unmeasured: nearest measured k below, plus 4% a row (optimistic: gets measured)
+        int b = k; while (b >= 0 && tn[b] <= 0) b--;
+        tk = b >= 0 ? t[b] * (1 + 0.04 * (k - b)) : (t0 > 0 ? t0 : 1) * (1 + 0.04 * k);
+      }
+      const double v = e / tk;
+      if (v > best) { best = v; bk = k; }
+    }
+    return bk;
+  }
+  void update(int k, int a, double sec) {
+    const double f = 0.98;  // forget: ~50 rounds
+    for (int j = 1; j <= k; j++) { hit[j] *= f; tot[j] *= f; }
+    for (int j = 1; j <= std::min(a + 1, k); j++) { tot[j] += 1; hit[j] += j <= a; }
+    t[k] = tn[k] > 0 ? 0.8 * t[k] + 0.2 * sec : sec; tn[k] += 1;
+    zero_run = k == 0 ? zero_run + 1 : 0;
+  }
+};
+
 struct DsDraft {
   Dsv41& m;
   Gpu& g;

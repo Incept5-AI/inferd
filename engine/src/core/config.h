@@ -133,6 +133,7 @@ constexpr double kBig = 1e18;
   X(DS_INDEX_DEC, Correctness, Exact, Flag, 1, "", 0, 1, "DeepSeek V4.1: indexer scores of decode rows (< DS_INDEX_GEMM_ROWS) through ds_index_dec (fp32, fixed order); 0 = ds_index_score") \
   X(DS_CONE, Correctness, Exact, Flag, 0, "", 0, 1, "DeepSeek V4.1: exact prefill cone (the decoder half of a prompt chunk on its last window + 19 x 127 rows only; bit-identical to every row when gated)") \
   X(DS_DSPARK, Correctness, DrafterOnly, Atoi, 0, "", 0, 8, "DeepSeek V4.1 server: DSpark drafts (the checkpoint's mtp.0-2) for a greedy request decoding alone, verifying up to this many a round (0 off); output identical") \
+  X(DS_DSPARK_AUTO, Correctness, DrafterOnly, Flag, 0, "", 0, 1, "DeepSeek V4.1 DSpark: cost-priced depth (TF's idea, our estimator): each round verifies the k <= K drafts that maximise expected tokens / expected round time, from per-position acceptance rates and measured verify times kept online; 0 = always K") \
   X(DS_ATTN_HL, Correctness, Exact, Atoi, 16, "", 0, 1 << 20, "DeepSeek V4.1: tensor-unit prefill attention with P as bf16 hi + lo (P25 HiLo, fp32-class: tools/ds_attn_test) from this many rows (0 = ds_attn3)") \
   X(DS_ROUTER_RANK, Correctness, Exact, Flag, 1, "", 0, 1, "DeepSeek V4.1: expert routing in rank form (ds_router_rank: the same picks, ranks counted in parallel; 0 = ds_router_topk)") \
   X(DS_ROWS_NC, Perf, None, Atoi, 0, "", 0, 4, "DeepSeek V4.1: one-row row-kernel calls compute this many columns a lane group (2 or 4; other values: ds_rows); same bits") \

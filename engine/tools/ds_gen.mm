@@ -79,13 +79,15 @@ int main(int argc, char** argv) {
     if (dr) {  // DSpark: draft, verify [anchor, d1 .. dk], keep the matching prefix + the target's bonus token
       DsSeq& s = seqs[0];
       int anchor = argmax(logits.data()), P = T, rounds = 0, acc = 0;
-      std::vector<int> hist_a(dr->W + 1, 0);
+      std::vector<int> hist_a(dr->W + 1, 0), hist_k(dr->W + 1, 0);
+      const bool autok = knob::on(KN::DS_DSPARK_AUTO);
+      DsDepth dd;
       out[0].push_back(anchor);
       double tdr = 0, tver = 0;
       while ((int)out[0].size() < N) {
         int d[8], pk[8];
         const double ta = CFAbsoluteTimeGetCurrent();
-        const int k = std::min(dk, dr->W);
+        const int k = autok ? dd.choose(std::min(dk, dr->W)) : std::min(dk, dr->W);
         if (k > 0) dr->draft(s, anchor, P, d);
         const double tb = CFAbsoluteTimeGetCurrent();
         std::vector<Dsv41::Item> items{{&s, {anchor}, true}};
@@ -96,6 +98,7 @@ int main(int argc, char** argv) {
         m.verify_keep(s, P, a + 1);
         dr->ingest(s, 0, P, a + 1);
         tver += CFAbsoluteTimeGetCurrent() - tb; tdr += tb - ta;
+        dd.update(k, a, CFAbsoluteTimeGetCurrent() - ta); hist_k[k]++;
         for (int j = 0; j < a; j++) out[0].push_back(d[j]);
         out[0].push_back(pk[a]);
         anchor = pk[a]; P += a + 1; rounds++; acc += a; hist_a[a]++;
@@ -106,6 +109,8 @@ int main(int argc, char** argv) {
              "verify+keep+ingest %.1f ms a round; accepted histogram:", dk, N, rounds, (double)N / rounds, acc, td, N / td,
              tdr / rounds * 1e3, tver / rounds * 1e3);
       for (int a = 0; a <= dr->W; a++) printf(" %d", hist_a[a]);
+      printf("; depth histogram:");
+      for (int a = 0; a <= dr->W; a++) printf(" %d", hist_k[a]);
       printf("\n");
       N = 0;  // the plain loop below runs no steps
     }

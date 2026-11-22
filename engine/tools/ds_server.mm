@@ -75,6 +75,8 @@ int main(int argc, char** argv) {
     std::unique_ptr<DsDraft> dr;
     if (dspark_k > 0) { dr = std::make_unique<DsDraft>(m); dr->load(); }
     size_t sp_rounds = 0, sp_acc = 0;
+    const bool sp_auto = knob::on(KN::DS_DSPARK_AUTO);
+    DsDepth sp_depth;
     printf("ds_server: deepseek_v41 loaded in %.1f s; max_running %d, step_tokens %d, max_ctx %d\n",
            CFAbsoluteTimeGetCurrent() - t0, max_running, step_tokens, max_ctx);
     fflush(stdout);
@@ -221,12 +223,14 @@ int main(int argc, char** argv) {
         };
         if (dr && running.size() == 1 && waiting.empty()) {  // DSpark round: one greedy request decoding alone
           Req& r = *running.front();
-          const int k = std::min({dspark_k, dr->W, r.max_tokens - (int)r.out.size() - 1});
-          if (r.done_pref == (int)r.prompt.size() && r.temp <= 0 && k > 0) {
+          const int kmax = std::min({dspark_k, dr->W, r.max_tokens - (int)r.out.size() - 1});
+          const int k = sp_auto && kmax > 0 ? sp_depth.choose(kmax) : kmax;
+          if (r.done_pref == (int)r.prompt.size() && r.temp <= 0 && kmax > 0) {
+            const double ta = CFAbsoluteTimeGetCurrent();
             DsSeq& s = *r.seq;
             const int anchor = r.out.back(), P = s.pos;
             int d[8], pk[8];
-            dr->draft(s, anchor, P, d);
+            if (k > 0) dr->draft(s, anchor, P, d);
             std::vector<Dsv41::Item> vi{{&s, {anchor}, true}};
             for (int j = 0; j < k; j++) vi[0].toks.push_back(d[j]);
             m.step(vi, nullptr, pk);
@@ -235,8 +239,14 @@ int main(int argc, char** argv) {
             m.verify_keep(s, P, a + 1);
             dr->ingest(s, 0, P, a + 1);
             sp_rounds++; sp_acc += a;
+            sp_depth.update(k, a, CFAbsoluteTimeGetCurrent() - ta);
             for (int j = 0; j <= a && !r.finished; j++) emit(r, j < a ? d[j] : pk[a]);
-            if (r.finished) { retire(r); running.clear(); }
+            if (r.finished) {
+              printf("ds_server: dspark %zu rounds, %zu drafts accepted (%.2f tokens a round, all requests so far)\n", sp_rounds,
+                     sp_acc, sp_rounds ? 1.0 + (double)sp_acc / sp_rounds : 0.0);
+              fflush(stdout);
+              retire(r); running.clear();
+            }
             continue;
           }
         }
