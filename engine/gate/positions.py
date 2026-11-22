@@ -13,6 +13,12 @@ way, against references the lanes already made (it points at them and does not r
   fn-r0q    Flash-Next    tail [P, T) per sequence                    refcache tail:r0q / tail:r1       qdump tail dir
   27b-r0    Qwen3.8-27B   tail [P, T) per sequence                    refcache tail:r0 / tail:r1        qdump tail dir
   qb        small models  12 x 512 (the 20 Nov qb sets)               refcache tail:r0 / tail:r1        qdump tail dir
+Reference class (ref_class, printed in the report header as R0:<class>): fp32-act = activations stay fp32 between
+ops (hy4-8k ref_blk fp32 CPU, ink* torch f32, fn-r0q oracle, tail:r0 = ref_dump.py r0 with the whole model in fp32);
+bf16-io = fp32 accumulation but bf16 activations stored between ops, the engine's own rounding points (ds2047
+mlx_vlm fakequant off, glm5f oMLX TF32 off). A bf16-io R0 cannot show errors that come from rounding an activation to
+bf16 (Hy4's fp32-act set exposed a long-context tail, KL 4-24, suspected bf16 indexer projections, that a bf16-io set
+would hide): sparse-indexer models (GLM-F, DS, GLM-5.3) need an fp32-act long-context set too (IDEAS #25 r0q cast).
 Paths are per machine (SETS below; the gate runs on the machine that holds the set). --model / --toks / --r0 / --r1
 override them.
 
@@ -50,35 +56,35 @@ H = os.path.expanduser
 # Set registry. form: f32rows (raw float32 rows of V logits), npz (key, slice), tail (qdump/ref_dump s<b>.f32/.bf16 dir
 # or a refcache tail kind), streams_glm5f / streams_hy4 (final-layer streams through the model's fp32 head).
 SETS = {
-    "ds2047": dict(model=H("~/models/DeepSeek-V4.1-Flash-1017-oQ4e-mtp"), toks=H("~/inference/results/dsv41/tok2048.txt"),
+    "ds2047": dict(ref_class="bf16-io", model=H("~/models/DeepSeek-V4.1-Flash-1017-oQ4e-mtp"), toks=H("~/inference/results/dsv41/tok2048.txt"),
                    host="studio-512", r0=H("~/inference/results/dsv41/t2048/ref.npz"), r0_form="npz",
                    r0_key="logits", r0_rows=(1, 2048), form="f32rows", positions=(1, 2048),
                    note="DS 2,047 (results/ds-decode-2026-11-21 qat.sh/qat.py): ds_gen --tail 2047 q<QAT>.tail.bin; "
                         "R0 = dsv41_ref t2048 (fakequant off). No R1: A/B against a base arm only"),
-    "hy4-8k": dict(model=H("~/models/Hy4-flash-MLX-4bit-MTP"), toks=H("~/inference/ref/hy4/seq8k.txt"),
+    "hy4-8k": dict(ref_class="fp32-act", model=H("~/models/Hy4-flash-MLX-4bit-MTP"), toks=H("~/inference/ref/hy4/seq8k.txt"),
                    host="studio-512 (R0 made on mini-m4-pro: ~/inference/ref/hy4, copy the .npy + seq beside the dumps)",
                    r0=H("~/inference/ref/hy4/8k/l41_s0.npy"), form="streams_hy4", first_row=7167,
                    note="Hy4 576 (results/hy4-decode-2026-11-21 gate_pos.py, m4chain.sh): hy4_test logits HY4_DUMP "
                         "HY4_DUMP_LAYER=41 [T][4][3072]; rows 7167..T-2. No R1"),
-    "glm5f": dict(model=H("~/models/GLM-5.3-Flash-oQ4e-mtp"), toks=H("~/inference/results/glm5f/wide-j3k/toks.txt"),
+    "glm5f": dict(ref_class="bf16-io", model=H("~/models/GLM-5.3-Flash-oQ4e-mtp"), toks=H("~/inference/results/glm5f/wide-j3k/toks.txt"),
                   host="studio-256", r0=H("~/inference/results/glm5f-gate/r0.bin"),
                   r1=H("~/inference/results/glm5f-gate/r1.bin"), form="streams_glm5f", first_row=2048,
                   note="GLM-F 8,184 (results/glm5f-gate-2026-11-22): ref_glm5f_pos.py streams (TF32 off = R0, on = R1); "
                        "glm5f_test step G5_DUMPX G5_STEP_PF=2048 [B][T-1-F][4][D]"),
-    "ink300": dict(model=H("~/models/Inkling-2-Mini"), toks=H("~/inference/inkling/toks300.txt"), host="mini-m5-pro-2",
+    "ink300": dict(ref_class="fp32-act", model=H("~/models/Inkling-2-Mini"), toks=H("~/inference/inkling/toks300.txt"), host="mini-m5-pro-2",
                    r0=H("~/inference/inkling/ref300_all.bin"), r1=H("~/inference/inkling/r1bf16_300_all.bin"),
                    form="f32rows", stride=10,
                    note="Inkling (results/inkling2-mini-2026-11-22): ref_inkling.py logits ... ALL.bin 10 / ink_test "
                         "logits ... ALL.bin 10; rows = positions S-1, 2S-1, ... per sequence"),
-    "ink1400": dict(model=H("~/models/Inkling-2-Mini"), toks=H("~/inference/inkling/toks1400.txt"), host="mini-m5-pro-2",
+    "ink1400": dict(ref_class="fp32-act", model=H("~/models/Inkling-2-Mini"), toks=H("~/inference/inkling/toks1400.txt"), host="mini-m5-pro-2",
                     r0=H("~/inference/inkling/ref1400_all.bin"), form="f32rows", stride=20, note="as ink300, 2 x 1400"),
-    "fn-r0q": dict(model=H("~/models/Qwen3.8-Flash-Next-oQ4e-mtp"), toks=None, host="studio-256", form="tail",
+    "fn-r0q": dict(ref_class="fp32-act", model=H("~/models/Qwen3.8-Flash-Next-oQ4e-mtp"), toks=None, host="studio-256", form="tail",
                    r0_kind="tail:r0q", r1_kind="tail:r1", P=2048,
                    note="Flash-Next: R0 = the r0q oracle (fn-decode 81f5069: fp32 params, scales and biases, packed "
                         "ints kept, TF32 off); engine arms = qdump dirs"),
-    "27b-r0": dict(model=H("~/models/Qwen3.8-27B-4bit"), toks=None, host="studio-512", form="tail", r0_kind="tail:r0",
+    "27b-r0": dict(ref_class="fp32-act", model=H("~/models/Qwen3.8-27B-4bit"), toks=None, host="studio-512", form="tail", r0_kind="tail:r0",
                    r1_kind="tail:r1", P=2048, note="27B R0 (the 27B lane, studio-512): wired in when it lands"),
-    "qb": dict(model=None, toks=None, host="mini-m5-pro-2 / mini-m6-2", form="tail", r0_kind="tail:r0",
+    "qb": dict(ref_class="fp32-act", model=None, toks=None, host="mini-m5-pro-2 / mini-m6-2", form="tail", r0_kind="tail:r0",
                r1_kind="tail:r1", P=2048, note="small models' 12 x 512 qb sets (gate.py tokens --set qb); --model/--toks"),
 }
 
@@ -361,13 +367,13 @@ def run(name, arms, base=None, out=".", K=4096, over=None, log=print):
     for an, ap in arms:
         zs[an] = score_arm(S, pk, ap, rows, head, os.path.join(out, "pos-cache"))
     base = base if base in zs else (next(iter(zs)) if zs else None)
-    L = [f"## positions {name}: {len(rows)} positions ({len(np.unique(pk['seq']))} sequences), R0 {S['r0']}",
+    L = [f"## positions {name}: {len(rows)} positions ({len(np.unique(pk['seq']))} sequences), R0:{S.get('ref_class', 'unknown')} {S['r0']}",
          f"pack {d}; end-of-turn ids {eot}: {int(eotm.sum())} end-of-turn positions; bootstrap units "
          f"{'sequences' if len(np.unique(pk['seq'])) >= 8 else 'blocks of 64 positions'}; material flips: "
          + (f"R0 margin > tau = {tau:.4f} (from R1)" if tau is not None else "R0 top-1 p >= 0.5 (no R1)"), "",
          "| arm | positions | KL mean | median | p99 | max | top-1 | flips (material) | EOT: n, KL mean, max | "
          f"d mean KL vs {base} [95%] |", "|---|---|---|---|---|---|---|---|---|---|"]
-    res = dict(set=name, rows=len(rows), pack=d, eot_positions=int(eotm.sum()), tau=tau, arms={})
+    res = dict(set=name, ref_class=S.get("ref_class", "unknown"), rows=len(rows), pack=d, eot_positions=int(eotm.sum()), tau=tau, arms={})
     rng = np.random.default_rng(0)
     for an, z in ([("R1", r1)] if r1 is not None else []) + list(zs.items()):
         a = stats(z, tau, p1)
