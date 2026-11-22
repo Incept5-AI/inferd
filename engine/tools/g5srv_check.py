@@ -6,7 +6,8 @@ so the batch decodes together and shrinks as each finishes (pipeline drains and 
 extends request 1's prompt + reply (prefix resume from the slot the pipeline finished in), request 2 again with a stop
 token taken from its round-1 reply, and a sampled request (temperature 0.7, seed 5: the logits path beside greedy ones).
 Prints one JSON line per request (tokens, done reason) and a hash of everything: run once with G5_PIPE=1 and once with
-G5_PIPE=0; the hashes must match. Round 3 (when the server's max_ctx allows, LONG=1): two greedy requests at ~16.4k and
+G5_PIPE=0; the HASH lines must match (request 11 is the prefix resume of a max_tokens finish; request 15, a resume
+after a stop finish, is printed but not hashed: see below). Round 3 (when the server's max_ctx allows, LONG=1): two greedy requests at ~16.4k and
 ~18k tokens (the sequence repeated with a shifted tail: the indexer's sparse selection is active) decoding together.
     g5srv_check.py <socket> <toks.txt> [seq=1]
 """
@@ -51,6 +52,13 @@ def main():
         {"id": 13, "op": "gen", "tokens": toks[:500], "max_tokens": 50, "temperature": 0.7, "seed": 5},
     ]
     o2 = run(s, f, r2)
+    # resume after a stop finish (id 15): with G5_PIPE the slot also holds the fed-ahead stop token, so the resume
+    # point is one token later than G5_PIPE=0's: exact both ways, bits may differ -> reported apart from HASH.
+    stop_resume = {}
+    if o2[12]["done"] == "stop":
+        r2b = [{"id": 15, "op": "gen", "tokens": r2[1]["tokens"] + o2[12]["t"] + [stop2] + toks[2620:2640], "max_tokens": 40,
+                "temperature": 0}]
+        stop_resume = run(s, f, r2b)
     o3 = {}
     if os.environ.get("LONG"):
         big = (toks * 8)[:18500]
@@ -63,6 +71,10 @@ def main():
         print(line[:300])
         h.update(json.dumps([k, v["done"], v["t"]]).encode())
     print("HASH", h.hexdigest()[:16])
+    for k, v in stop_resume.items():  # after HASH: printed for the record (tail -1 stays the HASH line... see below)
+        print(json.dumps({"id": k, "done": v["done"], "n": len(v["t"]), "cached": v.get("cached"), "t": v["t"]})[:300])
+    if stop_resume:
+        print("HASH", h.hexdigest()[:16])
 
 
 if __name__ == "__main__":

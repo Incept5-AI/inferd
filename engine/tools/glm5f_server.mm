@@ -83,7 +83,7 @@ int main(int argc, char** argv) {
     // request decodes greedily and the batch is unchanged, step n + 1 (its tokens = step n's GPU picks, no logits copy)
     // is committed before step n's picks are read. A request that finishes on step n's pick was fed that pick by step
     // n + 1, so its slot's tokens include it (prefix resume stays exact). Anything else (an admission, a cancel, a
-    // sampled request, a finish, the context end) drains first: wait, take the in-flight step's picks, then the
+    // sampled request, a finish, a last max_tokens pick, the context end) drains first: wait, take the in-flight step's picks, then the
     // logits path. Bits: the same step kernels, and row_argmax keeps the host's lowest-index tie rule.
     static const bool pipe_on = knob::i(KN::G5_PIPE) && !Enc::prof && max_running <= 64;
     BufRef ring[2] = {BufRef(g.alloc((size_t)max_running * 4 + 16)), BufRef(g.alloc((size_t)max_running * 4 + 16))},
@@ -225,7 +225,12 @@ int main(int argc, char** argv) {
         if (pipe_on) {
           bool ok = !running.empty();
           for (auto* r : running) ok = ok && r->decoding && !r->cancelled && r->temperature <= 0.f && (int)r->fed.size() + 3 < cap;
-          if (pin && !(ok && pw == running)) drain();  // the batch changed (pw holds nullptr for a finished row)
+          // A row whose in-flight pick is its last (max_tokens) is not fed ahead: drain instead, so its slot ends where
+          // the logits path's does (prefix resume = the same bits as G5_PIPE=0; 22 Nov L2 gate, request 11). A stop
+          // token cannot be known ahead: that row's slot keeps the fed-ahead stop token (state and tokens agree).
+          bool last = false;
+          if (pin) for (auto* r : running) last = last || (int)r->gen.size() + 1 >= r->max_tokens;
+          if (pin && !(ok && !last && pw == running)) drain();  // the batch changed (pw holds nullptr for a finished row)
           else if (ok) {
             std::vector<G5Engine::Work> W;
             for (auto* r : running) W.push_back({r->slot, (int)r->fed.size() + (pin ? 1 : 0), nullptr, 1});
