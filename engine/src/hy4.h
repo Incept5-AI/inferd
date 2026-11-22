@@ -475,6 +475,7 @@ struct Hy4 {
   // over every sequence in chunks of `chunk` rows (exercising the paged caches and chunked prefill), then dropped.
   // HY4_LAYERS=n stops after n layers; HY4_DUMP=dir writes each sequence's streams [T][4][D] f32 after every layer
   // (HY4_DUMP_LAST=1: the last row only). Returns the last row's logits per sequence.
+  int first_moe() const { for (int i = 0; i < L; i++) if (moe[i]) return i; return -1; }
   std::vector<std::vector<float>> forward_stream(const std::vector<std::vector<int>>& seqs, int chunk) {
     const int NS = (int)seqs.size();
     int T = 0;
@@ -529,6 +530,21 @@ struct Hy4 {
           std::vector<ops::SeqWork> w{{0, p0, n, &seqs[s], &blocks}};
           c.sync(), st.fill(w, pad_id, image_id, video_id);
           layer(li, y, Xs[s].at((size_t)p0 * 4 * D * 4), cs, w);
+          // HY4_RLOG_POS=p (debug): after each MoE layer, the router logits [E] f32 and the picks [K] i32 + weights [K]
+          // f32 of sequence 0's position p, appended to HY4_DUMP/rlog_p<p>.bin (one record per MoE layer, layer order).
+          if (static const int rp = knob::i(KN::HY4_RLOG_POS, -1); rp >= 0 && s == 0 && y.moe && rp >= p0 && rp < p0 + n && dump) {
+            c.sync();
+            char fn[512];
+            snprintf(fn, sizeof fn, "%s/rlog_p%d.bin", dump, rp);
+            if (FILE* f = fopen(fn, li == first_moe() ? "wb" : "ab")) {
+              const int r = rp - p0;
+              fwrite(&li, 4, 1, f);
+              fwrite(moe_op.rlog.ptr<float>() + (size_t)r * moe_op.sp.E, 4, moe_op.sp.E, f);
+              fwrite(moe_op.ridx.ptr<int>() + (size_t)r * moe_op.sp.K, 4, moe_op.sp.K, f);
+              fwrite(moe_op.rw.ptr<float>() + (size_t)r * moe_op.sp.K, 4, moe_op.sp.K, f);
+              fclose(f);
+            }
+          }
         }
       fprintf(stderr, "layer %2d (%s%s%s) load %.1f s, run %.1f s\n", li, sparse[li] ? "sparse" : "swa", moe[li] ? ", moe" : "",
               engram_of[li] ? ", engram" : "", t1 - t0, ops::OpCtx::wall() - t1);
