@@ -20,3 +20,8 @@ struct InkRoute { int T, D, E, K; float route_scale; };
 struct InkAct { int R, I; float cap_g, cap_u; };
 struct InkComb { int T, D, K, sorted; };
 struct InkCap { int n, ld; float cap; };
+// Split-K attention: nsplit chunks of `chunk` keys per row (a row's split boundaries depend only on its own position:
+// every batch composition and chunking computes a row alike), then the in-order combine with the sink and gate.
+struct InkSplit { int T, H, Hkv, Dh, Dr, rel_extent, window, cap, nsplit, chunk; float scale; };
+struct InkComb2 { int T, H, Dh, nsplit, ldg, gate_off, sink_off; };
+struct InkTile { int H, Hkv, Dh, Dr, rel_extent, window, cap, ldg, gate_off, sink_off; float scale; };

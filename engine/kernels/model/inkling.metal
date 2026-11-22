@@ -449,3 +449,320 @@ kernel void ink_tobf16(device const float* X [[buffer(0)]], device bfloat* Y [[b
                        constant int& n [[buffer(2)]], uint i [[thread_position_in_grid]]) {
   if ((int)i < n) Y[i] = bfloat(X[i]);
 }
+
+// ---- f32-input GEMV / small GEMM: C[m][n] = sum_k A[m][k] W[n][k], A f32, W bf16, C f32 (fixed-order f32 sums).
+// The router logits (fp32 math, as transformers keeps the router in fp32) and the loop gates' rank-64 down
+// projections. K % 256 == 0. grid (ceil(M / 4), ceil(N / 8)), 256 threads; one simdgroup per output n.
+kernel void ink_mvf(device const float* A [[buffer(0)]], device const bfloat* W [[buffer(1)]],
+                    device float* C [[buffer(2)]], constant InkMv& p [[buffer(3)]],
+                    uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                    uint lane [[thread_index_in_simdgroup]]) {
+  const int n = tg.y * 8 + sg, m0 = tg.x * 4;
+  if (n >= p.N) return;
+  device const bfloat* w = W + (size_t)n * p.K;
+  float acc[4] = {0, 0, 0, 0};
+  for (int k = lane * 8; k < p.K; k += 256) {
+    const float4 w0 = float4(*(device const bfloat4*)(w + k)), w1 = float4(*(device const bfloat4*)(w + k + 4));
+    for (int i = 0; i < 4; i++) {
+      if (m0 + i >= p.M) break;
+      device const float* x = A + (size_t)(m0 + i) * p.lda + k;
+      acc[i] += dot(w0, *(device const float4*)x) + dot(w1, *(device const float4*)(x + 4));
+    }
+  }
+  for (int i = 0; i < 4; i++) {
+    if (m0 + i >= p.M) break;
+    const float v = simd_sum(acc[i]);
+    if (lane == 0) C[(size_t)(m0 + i) * p.ldc + n] = v;
+  }
+}
+
+// ---- router top-k from f32 logits: s = sigmoid(l); top-k of s + bias by rank (ties: the lower expert), weights
+// s / sum(s of the chosen) x route_scale (summed in rank order). One threadgroup of E threads per row (E <= 1024).
+kernel void ink_topk(device const float* Lg [[buffer(0)]], device const float* bias [[buffer(1)]],
+                     device int* idx [[buffer(2)]], device float* wt [[buffer(3)]], constant InkRoute& a [[buffer(4)]],
+                     uint r [[threadgroup_position_in_grid]], uint e [[thread_index_in_threadgroup]]) {
+  threadgroup float v[1024], sc[1024];
+  threadgroup int sel[16];
+  const float s = sigm(Lg[(size_t)r * a.E + e]);
+  sc[e] = s;
+  v[e] = s + bias[e];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  int rank = 0;
+  const float me = v[e];
+  for (int j = 0; j < a.E; j++) rank += (v[j] > me || (v[j] == me && j < (int)e)) ? 1 : 0;
+  if (rank < a.K) sel[rank] = e;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (e != 0) return;
+  float sum = 0;
+  for (int j = 0; j < a.K; j++) sum += sc[sel[j]];
+  for (int j = 0; j < a.K; j++) {
+    idx[r * a.K + j] = sel[j];
+    wt[r * a.K + j] = sc[sel[j]] / (sum + 1e-20f) * a.route_scale;
+  }
+}
+
+// ---- loop gate input: G[r] = [rms(h), rms(m)] (f32 [T][2D]). One threadgroup of 256 per row.
+kernel void ink_gate_cat(device const float* H [[buffer(0)]], device const float* M [[buffer(1)]],
+                         device float* G [[buffer(2)]], constant InkGate& a [[buffer(3)]],
+                         uint r [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                         uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float red[8];
+  device const float* h = H + (size_t)r * a.D;
+  device const float* m = M + (size_t)r * a.D;
+  float sh = 0, sm = 0;
+  for (int d = tid; d < a.D; d += 256) { sh = fma(h[d], h[d], sh); sm = fma(m[d], m[d], sm); }
+  const float ih = precise::rsqrt(tg_sum256(sh, red, lane, sg) / a.D + a.eps);
+  const float im = precise::rsqrt(tg_sum256(sm, red, lane, sg) / a.D + a.eps);
+  device float* g = G + (size_t)r * 2 * a.D;
+  for (int d = tid; d < a.D; d += 256) { g[d] = h[d] * ih; g[a.D + d] = m[d] * im; }
+}
+
+// ---- split-K attention (flash-decoding): the keys of each (row, query head) in nsplit chunks of `chunk` keys, one
+// threadgroup per (KV head, row, split) with H / Hkv simdgroups; partials P[(r * H + h) * nsplit + s] = {m, l, acc[Dh]}
+// (l = 0, m = -inf for an empty chunk). bias(dist) = rs . projT[dist] (projT f32 [rel_extent][Dr]).
+kernel void ink_attn_split(device const float* Q [[buffer(0)]], device const float* RS [[buffer(1)]],
+                           device const float* projT [[buffer(2)]], device const bfloat* kc [[buffer(3)]],
+                           device const bfloat* vc [[buffer(4)]], device float* P [[buffer(5)]],
+                           device const int* rseq [[buffer(6)]], device const int* rpos [[buffer(7)]],
+                           device const int* sslot [[buffer(8)]], constant InkSplit& a [[buffer(9)]],
+                           device const int* rlist [[buffer(10)]],
+                           uint3 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                           uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup float qs[3][128];
+  threadgroup float pr[3][32];
+  const int kh = tg.x, r = rlist[tg.y], s = tg.z, h = kh * (a.H / a.Hkv) + sg;
+  const int pos = rpos[r], slot = sslot[rseq[r]];
+  const int lo0 = a.window > 0 ? max(0, pos - a.window + 1) : 0;
+  const int k_lo = lo0 + s * a.chunk, k_hi = min(pos, k_lo + a.chunk - 1);
+  device float* out = P + ((size_t)(r * a.H + h) * a.nsplit + s) * (a.Dh + 2);
+  for (int d = lane; d < a.Dh; d += 32) qs[sg][d] = Q[((size_t)r * a.H + h) * a.Dh + d];
+  float rsv[16];
+  for (int j = 0; j < a.Dr; j++) rsv[j] = RS[((size_t)r * a.H + h) * a.Dr + j];
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+  float m = -INFINITY, l = 0.f;
+  float acc[4] = {0, 0, 0, 0};
+  device const bfloat* kb = kc + (size_t)slot * a.cap * a.Hkv * a.Dh + kh * a.Dh;
+  device const bfloat* vb = vc + (size_t)slot * a.cap * a.Hkv * a.Dh + kh * a.Dh;
+  const size_t rstride = (size_t)a.Hkv * a.Dh;
+  for (int k0 = k_lo; k0 <= k_hi; k0 += 32) {
+    const int kp = k0 + (int)lane;
+    float sc = -INFINITY;
+    if (kp <= k_hi) {
+      device const bfloat* k = kb + (size_t)(kp % a.cap) * rstride;
+      float dt = 0;
+      for (int d = 0; d < a.Dh; d += 4)
+        dt += dot(float4(*(device const bfloat4*)(k + d)), float4(qs[sg][d], qs[sg][d + 1], qs[sg][d + 2], qs[sg][d + 3]));
+      const int dist = pos - kp;
+      float b = 0;
+      if (dist < a.rel_extent) {
+        device const float* pt = projT + (size_t)dist * a.Dr;
+        for (int j = 0; j < a.Dr; j++) b = fma(rsv[j], pt[j], b);
+      }
+      sc = dt * a.scale + b;
+    }
+    const float cm = simd_max(sc);
+    const float mn = max(m, cm);
+    const float corr = m == -INFINITY ? 0.f : precise::exp(m - mn);
+    const float p = kp <= k_hi ? precise::exp(sc - mn) : 0.f;
+    l = l * corr + simd_sum(p);
+    for (int i = 0; i < 4; i++) acc[i] *= corr;
+    pr[sg][lane] = p;
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    const int nk = min(32, k_hi - k0 + 1);
+    for (int j = 0; j < nk; j++) {
+      const float pj = pr[sg][j];
+      const float4 vv = float4(*(device const bfloat4*)(vb + (size_t)((k0 + j) % a.cap) * rstride + lane * 4));
+      acc[0] = fma(pj, vv.x, acc[0]); acc[1] = fma(pj, vv.y, acc[1]);
+      acc[2] = fma(pj, vv.z, acc[2]); acc[3] = fma(pj, vv.w, acc[3]);
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    m = mn;
+  }
+  if (lane == 0) { out[0] = m; out[1] = l; }
+  for (int i = 0; i < 4; i++) out[2 + lane * 4 + i] = acc[i];
+}
+// Combine the splits in order with the sink (one extra logit, zero value) and the sigmoid gate; bf16 out.
+// grid (H, T), Dh threads.
+kernel void ink_attn_combine(device const float* P [[buffer(0)]], device const bfloat* G [[buffer(1)]],
+                             device bfloat* O [[buffer(2)]], constant InkComb2& a [[buffer(3)]],
+                             device const int* rlist [[buffer(4)]],
+                             uint2 tg [[threadgroup_position_in_grid]], uint d [[thread_index_in_threadgroup]]) {
+  const int h = tg.x, r = rlist[tg.y];
+  device const float* p = P + (size_t)(r * a.H + h) * a.nsplit * (a.Dh + 2);
+  const float sink = float(G[(size_t)r * a.ldg + a.sink_off + h]);
+  float m = sink;
+  for (int s = 0; s < a.nsplit; s++) m = max(m, p[s * (a.Dh + 2)]);
+  float l = precise::exp(sink - m), acc = 0;
+  for (int s = 0; s < a.nsplit; s++) {
+    device const float* q = p + s * (a.Dh + 2);
+    if (q[1] == 0.f) continue;
+    const float c = precise::exp(q[0] - m);
+    l = fma(q[1], c, l);
+    acc = fma(q[2 + d], c, acc);
+  }
+  const float g = sigm(float(G[(size_t)r * a.ldg + a.gate_off + h * a.Dh + d]));
+  O[((size_t)r * a.H + h) * a.Dh + d] = bfloat((acc / l) * g);
+}
+
+// ---- tiled prefill attention: one threadgroup per (KV head, block of up to 16 consecutive rows of one sequence);
+// 6 simdgroups = 3 query heads x 2 row tiles of 8. K / V tiles of 16 keys are staged once in threadgroup memory (f32)
+// for all 48 query vectors; S = Q K^T and O += P V on simdgroup f32 8x8 matrices; online softmax per row (lanes 0-7)
+// starting from the sink logit; bias and masks as ink_attn. Output O / l x sigmoid(gate), bf16.
+// Q rows past the block (up to row0 + 15) are read but never written: Q must have 16 rows of padding.
+kernel void ink_attn_tile(device const float* Q [[buffer(0)]], device const float* RS [[buffer(1)]],
+                          device const float* projT [[buffer(2)]], device const bfloat* G [[buffer(3)]],
+                          device const bfloat* kc [[buffer(4)]], device const bfloat* vc [[buffer(5)]],
+                          device bfloat* O [[buffer(6)]], device const int* rpos [[buffer(7)]],
+                          device const int* rseq [[buffer(8)]], device const int* sslot [[buffer(9)]],
+                          device const int2* blocks [[buffer(10)]], constant InkTile& a [[buffer(11)]],
+                          uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                          uint lane [[thread_index_in_simdgroup]], uint tid [[thread_index_in_threadgroup]]) {
+  constexpr int KT = 16, LD = 132;
+  threadgroup float buf[6 * 8 * 128];  // K and V tiles during the loop (2 x 16 x 132), the O tiles at the end
+  threadgroup float Ps[6][8][KT];
+  threadgroup float Dg[6][64];
+  threadgroup float Ls[6][8];
+  threadgroup float Pj[32 * 16];  // projT rows for this key tile's distances (dist_lo .. dist_lo + 30)
+  threadgroup float* Ks = buf;
+  threadgroup float* Vs = buf + KT * LD;
+  const int kh = tg.x;
+  const int2 bl = blocks[tg.y];
+  const int row0 = bl.x, n = bl.y;
+  const int hl = sg / 2, rb = (sg % 2) * 8, h = kh * (a.H / a.Hkv) + hl;
+  const int slot = sslot[rseq[row0]];
+  const int pos0 = rpos[row0], posN = rpos[row0 + n - 1];
+  const int k_lo = a.window > 0 ? max(0, pos0 - a.window + 1) : 0, k_hi = posN;
+  // softmax layout: lane = 4 x row (0-7 of the tile) + quarter; a quarter holds 4 of the KT = 16 keys. m and l are
+  // kept (identically) by the row's 4 lanes.
+  const int ri = lane / 4, q0 = (lane % 4) * 4;
+  const bool mine = rb + ri < n;
+  const int mpos = mine ? rpos[row0 + rb + ri] : 0;
+  float rsv[16];
+  for (int j = 0; j < 16; j++) rsv[j] = mine && j < a.Dr ? RS[((size_t)(row0 + rb + ri) * a.H + h) * a.Dr + j] : 0.f;
+  float m = mine ? float(G[(size_t)(row0 + rb + ri) * a.ldg + a.sink_off + h]) : 0.f, l = 1.f;
+  simdgroup_float8x8 Qm[16], Om[16];
+  for (int t = 0; t < 16; t++) {
+    simdgroup_load(Qm[t], Q + ((size_t)(row0 + rb) * a.H + h) * a.Dh + t * 8, (ulong)a.H * a.Dh);
+    Om[t] = simdgroup_float8x8(0);
+  }
+  device const bfloat* kb = kc + (size_t)slot * a.cap * a.Hkv * a.Dh + kh * a.Dh;
+  device const bfloat* vb = vc + (size_t)slot * a.cap * a.Hkv * a.Dh + kh * a.Dh;
+  const size_t rstride = (size_t)a.Hkv * a.Dh;
+  for (int kt = k_lo; kt <= k_hi; kt += KT) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int i = tid; i < KT * 128; i += 192) {
+      const int j = i / 128, d = i % 128, kp = kt + j;
+      const bool ok = kp <= k_hi;
+      Ks[j * LD + d] = ok ? float(kb[(size_t)(kp % a.cap) * rstride + d]) : 0.f;
+      Vs[j * LD + d] = ok ? float(vb[(size_t)(kp % a.cap) * rstride + d]) : 0.f;
+    }
+    const int dist_lo = pos0 - (kt + KT - 1);  // the smallest distance in this tile (any row of the block)
+    for (int i = tid; i < 32 * a.Dr; i += 192) {
+      const int dd = dist_lo + i / a.Dr;
+      Pj[i] = dd >= 0 && dd < a.rel_extent ? projT[(size_t)dd * a.Dr + i % a.Dr] : 0.f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int c = 0; c < KT / 8; c++) {
+      simdgroup_float8x8 S = simdgroup_float8x8(0), Kt;
+      for (int t = 0; t < 16; t++) {
+        simdgroup_load(Kt, Ks + c * 8 * LD + t * 8, LD, ulong2(0, 0), true);
+        simdgroup_multiply_accumulate(S, Qm[t], Kt, S);
+      }
+      simdgroup_store(S, &Ps[sg][0][c * 8], KT);
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    bool rescale;
+    {
+      float sc[4], mx = -INFINITY;
+      for (int jj = 0; jj < 4; jj++) {
+        const int kp = kt + q0 + jj, dist = mpos - kp;
+        const bool ok = mine && kp <= k_hi && dist >= 0 && (a.window <= 0 || dist < a.window);
+        float b = 0;
+        if (ok && dist < a.rel_extent) {
+          threadgroup const float* pt = Pj + (dist - dist_lo) * a.Dr;
+          for (int q = 0; q < a.Dr; q++) b = fma(rsv[q], pt[q], b);
+        }
+        sc[jj] = ok ? Ps[sg][ri][q0 + jj] * a.scale + b : -INFINITY;
+        mx = max(mx, sc[jj]);
+      }
+      mx = max(mx, simd_shuffle_xor(mx, 1));
+      mx = max(mx, simd_shuffle_xor(mx, 2));
+      const float mn = max(m, mx), corr = precise::exp(m - mn);
+      float ps = 0;
+      for (int jj = 0; jj < 4; jj++) {
+        const float p = sc[jj] == -INFINITY ? 0.f : precise::exp(sc[jj] - mn);
+        Ps[sg][ri][q0 + jj] = p;
+        ps += p;
+      }
+      ps += simd_shuffle_xor(ps, 1);
+      ps += simd_shuffle_xor(ps, 2);
+      l = l * corr + ps;
+      m = mn;
+      if (lane % 4 == 0)
+        for (int j = 0; j < 8; j++) Dg[sg][ri * 8 + j] = j == ri ? corr : 0.f;
+      rescale = !simd_all(corr == 1.f);
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    simdgroup_float8x8 Dm, Pm[2], Vt;
+    simdgroup_load(Dm, Dg[sg], 8);
+    simdgroup_load(Pm[0], &Ps[sg][0][0], KT);
+    simdgroup_load(Pm[1], &Ps[sg][0][8], KT);
+    for (int t = 0; t < 16; t++) {
+      simdgroup_float8x8 o = Om[t];
+      if (rescale) simdgroup_multiply(o, Dm, Om[t]);
+      for (int kk = 0; kk < 2; kk++) {
+        simdgroup_load(Vt, Vs + kk * 8 * LD + t * 8, LD);
+        simdgroup_multiply_accumulate(o, Pm[kk], Vt, o);
+      }
+      Om[t] = o;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  threadgroup float* Ot = buf + sg * 8 * 128;
+  for (int t = 0; t < 16; t++) simdgroup_store(Om[t], Ot + t * 8, 128);
+  if (lane % 4 == 0) Ls[sg][ri] = l;
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+  for (int i = lane; i < 8 * 128; i += 32) {
+    const int rr = i / 128, d = i % 128;
+    if (rb + rr >= n) continue;
+    const int row = row0 + rb + rr;
+    const float g = sigm(float(G[(size_t)row * a.ldg + a.gate_off + h * a.Dh + d]));
+    O[((size_t)row * a.H + h) * a.Dh + d] = bfloat((Ot[i] / Ls[sg][rr]) * g);
+  }
+}
+
+// ---- loop gate mix, tiled: one thread per column, 16 rows per threadgroup (the rank-64 weights of a column are read
+// once per 16 rows). Same f32 fma order as ink_gate_mix (k ascending): bit-identical. grid (ceil(D / 256), ceil(T / 16)).
+kernel void ink_gate_mix16(device const float* H [[buffer(0)]], device const float* M [[buffer(1)]],
+                           device const float* Dd [[buffer(2)]], device const bfloat* Wf [[buffer(3)]],
+                           device const bfloat* Wg [[buffer(4)]], device float* O [[buffer(5)]],
+                           constant InkGate& a [[buffer(6)]], uint2 tg [[threadgroup_position_in_grid]],
+                           uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup float ds[16][64];
+  const int r0 = tg.y * 16, nr = min(16, a.T - r0), c = tg.x * 256 + tid;
+  for (int i = tid; i < 16 * a.R; i += 256) { const int rr = i / a.R, k = i % a.R; ds[rr][k] = rr < nr ? Dd[(size_t)(r0 + rr) * a.R + k] : 0.f; }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (c >= a.D) return;
+  float f[16], g[16];
+  for (int rr = 0; rr < 16; rr++) { f[rr] = 0; g[rr] = 0; }
+  for (int k = 0; k < a.R; k++) {
+    const float wf = float(Wf[(size_t)c * a.R + k]), wg = float(Wg[(size_t)c * a.R + k]);
+    for (int rr = 0; rr < 16; rr++) { f[rr] = fma(wf, ds[rr][k], f[rr]); g[rr] = fma(wg, ds[rr][k], g[rr]); }
+  }
+  for (int rr = 0; rr < nr; rr++) {
+    const size_t i = (size_t)(r0 + rr) * a.D + c;
+    O[i] = (1.f - precise::tanh(f[rr])) * H[i] + precise::tanh(g[rr]) * M[i];
+  }
+}
+
+// ---- relative-bias table for the tiled attention: B[r][h][dist] = rs[r][h] . projT[dist] (same f32 fma order as the
+// split kernel's inline bias). grid (rel_extent, T * H).
+kernel void ink_relbias(device const float* RS [[buffer(0)]], device const float* projT [[buffer(1)]],
+                        device float* B [[buffer(2)]], constant int2& a [[buffer(3)]],
+                        uint2 gid [[thread_position_in_grid]]) {
+  const int d = gid.x, rh = gid.y, Dr = a.y;
+  if (d >= a.x) return;
+  float b = 0;
+  for (int j = 0; j < Dr; j++) b = fma(RS[(size_t)rh * Dr + j], projT[(size_t)d * Dr + j], b);
+  B[(size_t)rh * a.x + d] = b;
+}

@@ -153,6 +153,7 @@ int main(int argc, char** argv) {
       std::vector<int> rows(B);
       for (int s = 0; s < B; s++) rows[s] = s;
       double td = 0;
+      if (Enc::prof && getenv("INK_PROF_DECODE")) Enc::prof->clear();  // profile the decode steps only
       for (int i = 0; i < N + 2; i++) {
         std::vector<int> tok(B, 1234 + i);
         m.set_step(tok, pos, ones, slot);
@@ -163,6 +164,13 @@ int main(int argc, char** argv) {
       }
       printf("B=%d ctx=%d: prefill %.1f tok/s (%.2f s per sequence), decode %.2f ms/step = %.1f tok/s per sequence, %.1f aggregate\n",
              B, ctx, (double)B * ctx / tp, tp / B, td / N * 1e3, N / td, (double)B * N / td);
+    }
+    if (Enc::prof) {  // PROF_KERNELS=1: GPU ms per kernel name over the whole run (every dispatch alone)
+      std::vector<std::pair<double, std::string>> v;
+      double tot = 0;
+      for (auto& [k, t] : *Enc::prof) { v.push_back({t, k}); tot += t; }
+      std::sort(v.rbegin(), v.rend());
+      for (auto& [t, k] : v) printf("  %8.1f ms %5.1f%%  %s\n", t, 100 * t / tot, k.c_str());
     }
     return 0;
   }

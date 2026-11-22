@@ -80,7 +80,7 @@ struct Inkling {
     BufRef in_norm, q_norm, k_norm, v_norm, post_norm;
     BufRef Wq, Wk, Wv, Wo;  // bf16: Wq = [q | gate | rel | sink] rows; Wk / Wv = [k or v | dynamic taps (global)]
     int nq = 0, nk = 0;     // rows of Wq / Wk (= Wv)
-    BufRef qscale, rscale, relproj, kconv, vconv, aconv, mconv;  // convs f32
+    BufRef qscale, rscale, relproj, projT, kconv, vconv, aconv, mconv;  // convs f32; projT f32 [rel_extent][Dr]
     BufRef router, rbias;
     Experts w13, w2;
     Gate gq, gk, gv, gm;
@@ -97,7 +97,10 @@ struct Inkling {
   BufRef blocks, h0, h1, pre_h, prev_blk, prev_h, aout, msg, gated, mlp_in, resid, ymoe;
   BufRef xq, xk, xv, xm, xmf, dd, Gq, Gk, Gv, qf, rs, ob, op;
   BufRef idx, wt, xs, gu, hh, ye, offs, perm, inv;
-  BufRef fin_b, logits;
+  BufRef fin_b, logits, gcat, rlog, apart, tblocks, srows;
+  int n_tblocks = 0, n_srows = 0;
+  static constexpr int kChunk = 256;  // split-K attention: keys per split
+  int max_split = 1;
   int T = 0, S = 0;
   std::vector<int> h_rseq, h_rpos, h_rloc, h_srow0, h_sn, h_sslot;
 
@@ -206,6 +209,13 @@ struct Inkling {
       y.qscale = b16(ck, a + "q_l2_clip.scale");
       y.rscale = b16(ck, a + "rel_l2_clip.scale");
       y.relproj = b16(ck, a + "rel_logits_proj.proj");
+      {
+        auto pj = ops::read_f32(ck, a + "rel_logits_proj.proj");  // [Dr][rel_extent] -> [rel_extent][Dr]
+        y.projT = c.alloc(pj.size() * 4);
+        float* t = y.projT.ptr<float>();
+        for (int j = 0; j < cfg.Dr; j++)
+          for (int d = 0; d < cfg.rel_extent; d++) t[(size_t)d * cfg.Dr + j] = pj[(size_t)j * cfg.rel_extent + d];
+      }
       y.aconv = f32(ck, p + "attn_sconv.weight");
       y.mconv = f32(ck, p + "mlp_sconv.weight");
       y.router = b16(ck, p + "mlp.gate.weight");
@@ -254,7 +264,7 @@ struct Inkling {
     auto f = [&](size_t n) { return c.scratch(n * 4); };
     auto b = [&](size_t n) { return c.scratch(n * 2); };
     auto i = [&](size_t n) { return c.scratch(n * 4); };
-    rseq = i(T); rpos = i(T); rloc = i(T); toks = i(T);
+    rseq = i(T); rpos = i(T); rloc = i(T); toks = i(T); tblocks = i(2 * T); srows = i(T);
     srow0 = i(max_seqs); sn = i(max_seqs); sslot = i(max_seqs);
     lhs = i(R); iota = i(R);
     for (size_t r = 0; r < R; r++) { lhs.ptr<int>()[r] = (int)(r / cfg.K); iota.ptr<int>()[r] = (int)r; }
@@ -262,10 +272,15 @@ struct Inkling {
     aout = f(3 * T * D); msg = f(4 * T * D); gated = f(3 * T * D); mlp_in = f(T * D); resid = f(T * D); ymoe = f(T * D);
     xq = b(T * D); xk = b(T * D); xv = b(T * D); xm = b(T * D); xmf = f(T * D); dd = f(T * cfg.rank);
     Gq = b(T * L[0].nq); Gk = b(T * (cfg.Hkv * cfg.Dh + 32)); Gv = b(T * (cfg.Hkv * cfg.Dh + 32));
-    qf = f(T * cfg.H * cfg.Dh); rs = f(T * cfg.H * cfg.Dr); ob = b(T * cfg.H * cfg.Dh); op = b(T * D);
+    qf = f((T + 16) * cfg.H * cfg.Dh);  // + 16 rows: ink_attn_tile reads whole 8-row tiles
+    rs = f(T * cfg.H * cfg.Dr); ob = b(T * cfg.H * cfg.Dh); op = b(T * D);
     idx = i(R); wt = f(R); xs = b(R * D); gu = b(R * 2 * cfg.I); hh = b(R * cfg.I); ye = b(R * D);
     offs = i(cfg.E + 1); perm = i(R); inv = i(R);
     fin_b = b(T * D);
+    gcat = f(T * 2 * D);
+    rlog = f(T * cfg.E);
+    max_split = (std::max(max_ctx, cfg.window) + kChunk - 1) / kChunk;
+    apart = f(T * cfg.H * (size_t)max_split * (cfg.Dh + 2));
     logits = f((size_t)std::max(max_seqs, 1) * cfg.Vu);
   }
 
@@ -297,12 +312,25 @@ struct Inkling {
     e.k("ink_rmsnorm").buf(0, X).buf(1, w).buf(2, Yb).buf(3, Yf ? *Yf : Yb).args(4, a);
     e.groups(MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
   }
+  // f32 GEMV: C [M][N] = A [M][K] (f32) x W^T (bf16), f32 out.
+  void mvf(Enc& e, const BufRef& A, const BufRef& W, const BufRef& C, int M, int N, int K) {
+    InkMv p{M, N, K, K, N};
+    e.k("ink_mvf").buf(0, A).buf(1, W).buf(2, C).args(3, p);
+    e.groups(MTLSizeMake((M + 3) / 4, (N + 7) / 8, 1), MTLSizeMake(256, 1, 1));
+  }
   void gate_mix(Enc& e, const Gate& G, const BufRef& Hs, const BufRef& M, const BufRef& O, int T) {
     InkGate a{T, cfg.D, cfg.rank, cfg.eps};
-    e.k("ink_gate_down").buf(0, Hs).buf(1, M).buf(2, G.down).buf(3, dd).args(4, a);
+    e.k("ink_gate_cat").buf(0, Hs).buf(1, M).buf(2, gcat).args(3, a);
     e.groups(MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
-    e.k("ink_gate_mix").buf(0, Hs).buf(1, M).buf(2, dd).buf(3, G.forget).buf(4, G.gain).buf(5, O).args(6, a);
-    e.threads(MTLSizeMake(cfg.D, T, 1), MTLSizeMake(256, 1, 1));
+    mvf(e, gcat, G.down, dd, T, cfg.rank, 2 * cfg.D);
+    static const bool old = getenv("INK_GATE_OLD") != nullptr;
+    if (old) {
+      e.k("ink_gate_mix").buf(0, Hs).buf(1, M).buf(2, dd).buf(3, G.forget).buf(4, G.gain).buf(5, O).args(6, a);
+      e.threads(MTLSizeMake(cfg.D, T, 1), MTLSizeMake(256, 1, 1));
+      return;
+    }
+    e.k("ink_gate_mix16").buf(0, Hs).buf(1, M).buf(2, dd).buf(3, G.forget).buf(4, G.gain).buf(5, O).args(6, a);
+    e.groups(MTLSizeMake((cfg.D + 255) / 256, (T + 15) / 16, 1), MTLSizeMake(256, 1, 1));
   }
   void copyf(Enc& e, const BufRef& X, const BufRef& Y, int n) {
     e.k("ink_copy").buf(0, X).buf(1, Y).args(2, n);
@@ -347,8 +375,9 @@ struct Inkling {
   void moe(Enc& e, const Layer& y, int T) {
     const int R = T * cfg.K, D = cfg.D, I = cfg.I;
     InkRoute ra{T, D, cfg.E, cfg.K, cfg.route_scale};
-    e.k("ink_route").buf(0, xmf).buf(1, y.router).buf(2, y.rbias).buf(3, idx).buf(4, wt).args(5, ra);
-    e.groups(MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
+    mvf(e, xmf, y.router, rlog, T, cfg.E, D);
+    e.k("ink_topk").buf(0, rlog).buf(1, y.rbias).buf(2, idx).buf(3, wt).args(4, ra);
+    e.groups(MTLSizeMake(T, 1, 1), MTLSizeMake(cfg.E, 1, 1));
     InkAct aa{R, I, cfg.cap_g, cfg.cap_u};
     const bool sorted = T > 8;
     if (!sorted) {
@@ -423,11 +452,29 @@ struct Inkling {
     conv_state(e, Gk, false, st_k, kvC, y.nk, app);
     conv_state(e, Gv, false, st_v, kvC, y.nk, app);
     // attention
-    InkAttn at{T, cfg.H, cfg.Hkv, cfg.Dh, cfg.Dr, cfg.rel_extent, y.global ? 0 : cfg.window, cap_of(l), y.nq, qcols,
-               2 * qcols + cfg.H * cfg.Dr, app, cfg.napps(), 1.f / std::sqrt((float)cfg.Dh)};
-    e.k("ink_attn").buf(0, qf).buf(1, rs).buf(2, y.relproj).buf(3, Gq).buf(4, kc[app]).buf(5, vc[app]).buf(6, ob)
-        .buf(7, rseq).buf(8, rpos).buf(9, sslot).args(10, at);
-    e.groups(MTLSizeMake(cfg.Hkv, T, 1), MTLSizeMake(32 * (cfg.H / cfg.Hkv), 1, 1));
+    if (n_srows) {
+      int maxkeys = 1;
+      for (int i = 0; i < n_srows; i++) {
+        const int r = srows.ptr<int>()[i];
+        maxkeys = std::max(maxkeys, y.global ? h_rpos[r] + 1 : std::min(cfg.window, h_rpos[r] + 1));
+      }
+      const int ns = (maxkeys + kChunk - 1) / kChunk;
+      InkSplit sa{T, cfg.H, cfg.Hkv, cfg.Dh, cfg.Dr, cfg.rel_extent, y.global ? 0 : cfg.window, cap_of(l), ns, kChunk,
+                  1.f / std::sqrt((float)cfg.Dh)};
+      e.k("ink_attn_split").buf(0, qf).buf(1, rs).buf(2, y.projT).buf(3, kc[app]).buf(4, vc[app]).buf(5, apart)
+          .buf(6, rseq).buf(7, rpos).buf(8, sslot).args(9, sa).buf(10, srows);
+      e.groups(MTLSizeMake(cfg.Hkv, n_srows, ns), MTLSizeMake(32 * (cfg.H / cfg.Hkv), 1, 1));
+      InkComb2 ca{T, cfg.H, cfg.Dh, ns, y.nq, qcols, 2 * qcols + cfg.H * cfg.Dr};
+      e.k("ink_attn_combine").buf(0, apart).buf(1, Gq).buf(2, ob).args(3, ca).buf(4, srows);
+      e.groups(MTLSizeMake(cfg.H, n_srows, 1), MTLSizeMake(cfg.Dh, 1, 1));
+    }
+    if (n_tblocks) {
+      InkTile ta{cfg.H, cfg.Hkv, cfg.Dh, cfg.Dr, cfg.rel_extent, y.global ? 0 : cfg.window, cap_of(l), y.nq, qcols,
+                 2 * qcols + cfg.H * cfg.Dr, 1.f / std::sqrt((float)cfg.Dh)};
+      e.k("ink_attn_tile").buf(0, qf).buf(1, rs).buf(2, y.projT).buf(3, Gq).buf(4, kc[app]).buf(5, vc[app]).buf(6, ob)
+          .buf(7, rpos).buf(8, rseq).buf(9, sslot).buf(10, tblocks).args(11, ta);
+      e.groups(MTLSizeMake(cfg.Hkv, n_tblocks, 1), MTLSizeMake(192, 1, 1));
+    }
     lin(e, ob, y.Wo, op, T, D, qcols);
     // post-attention conv and the residual
     post_conv(e, op, false, st_a, y.aconv, boundary ? nullptr : &h_in, resid, app, T);
@@ -452,6 +499,21 @@ struct Inkling {
     for (int s = 0; s < S; s++) {
       h_srow0[s] = r;
       for (int i = 0; i < n[s]; i++, r++) { h_rseq[r] = s; h_rpos[r] = p0[s] + i; h_rloc[r] = i; }
+    }
+    // attention routing: sequences with >= 16 rows in the step go to the tiled kernel in blocks of 16 rows; the rest
+    // (decode rows, short chunks) to the split-K kernel.
+    n_tblocks = n_srows = 0;
+    for (int s = 0; s < S; s++) {
+      static const bool split_only = getenv("INK_SPLIT_ONLY") != nullptr;
+      if (n[s] >= 16 && !split_only) {
+        for (int i = 0; i < n[s]; i += 16) {
+          tblocks.ptr<int>()[2 * n_tblocks] = h_srow0[s] + i;
+          tblocks.ptr<int>()[2 * n_tblocks + 1] = std::min(16, n[s] - i);
+          n_tblocks++;
+        }
+      } else {
+        for (int i = 0; i < n[s]; i++) srows.ptr<int>()[n_srows++] = h_srow0[s] + i;
+      }
     }
     memcpy(toks.ptr<int>(), tok.data(), T * 4);
     memcpy(rseq.ptr<int>(), h_rseq.data(), T * 4);
