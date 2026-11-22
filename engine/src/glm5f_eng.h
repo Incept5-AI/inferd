@@ -225,7 +225,14 @@ struct G5Engine {
   BufRef sb(size_t bytes) {
     bytes = std::max<size_t>(bytes, 16);
     if (pool_i == pool[pp].size()) { pool[pp].push_back({}); pool_sz[pp].push_back(0); }
-    if (pool_sz[pp][pool_i] < bytes) { pool[pp][pool_i] = BufRef(g.alloc(bytes)); pool_sz[pp][pool_i] = bytes; }
+    if (pool_sz[pp][pool_i] < bytes) {
+      // The replaced buffer leaves the residency set (RESIDENCY=1 keeps every alloc() until release()): without this, each
+      // growth leaked the old buffer, and a served B=8 priming (changing step shapes) grew ~5 GiB in 13 s into the guard
+      // floor (sb_now2 H3, 22 Nov 21:10). Safe: step() waited for this pool's last user before the first sb() call.
+      if (pool[pp][pool_i].buf) g.release(pool[pp][pool_i].buf);
+      pool[pp][pool_i] = BufRef(g.alloc(bytes));
+      pool_sz[pp][pool_i] = bytes;
+    }
     return pool[pp][pool_i++];
   }
   // Pipelined decode (refactor P19d, TF's submission shape): step(W, tok_src, pick_out) encodes the whole step into one
