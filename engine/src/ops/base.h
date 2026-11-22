@@ -128,7 +128,7 @@ inline uint16_t f_to_bf16(float f) { uint32_t u; memcpy(&u, &f, 4); u += 0x7fff 
 // sibling matrices (same input, same K and bits) in one launch. Exact class; a row's bits do not depend on the shape
 // (RPS x NSG), the batch or its siblings. Shape from HY_QMVM_SHAPE "RPS,NSG" (default 2,4); bench tools may change it.
 // max: the largest row count routed here (HY_QMVM_MAX, default 8); rows are taken MPS (4) at a time, and from ysplit
-// rows on, each group of mps (4; 2 or 8: HY_QMVM_MPS) rows is its own threadgroup row (grid y; weights re-read per group, mostly from cache): more
+// rows on, each group of mps (4; 2, 8 or 16: HY_QMVM_MPS) rows is its own threadgroup row (grid y; weights re-read per group, mostly from cache): more
 // threadgroups in flight for the latency-bound narrow outputs. Neither changes a row's bits.
 struct QmvmCfg { bool on = false; int rps = 2, nsg = 4, max = 8, ysplit = 1 << 30, mps = 4; };
 inline QmvmCfg qmvm_cfg;
@@ -143,7 +143,7 @@ inline void mm_multi(Enc& e, const BufRef& A, std::initializer_list<MmOut> outs,
   const int n = (int)outs.size(), K = o[0].W->K, bits = o[0].W->bits, P = qmvm_cfg.rps * qmvm_cfg.nsg;
   char nm[48];
   const bool s24 = qmvm_cfg.rps == 2 && qmvm_cfg.nsg == 4;  // the 2- and 8-row passes exist for shape 2 x 4 only
-  const int mps = M == 1 ? 1 : s24 && qmvm_cfg.mps == 8 && M > 4 ? 8 : s24 && qmvm_cfg.mps == 2 ? 2 : 4;
+  const int mps = M == 1 ? 1 : s24 && qmvm_cfg.mps == 16 && M > 8 ? 16 : s24 && qmvm_cfg.mps >= 8 && M > 4 ? 8 : s24 && qmvm_cfg.mps == 2 ? 2 : 4;
   snprintf(nm, sizeof nm, "qmvm%d_k%d_r%d_n%d_b%d", bits, K, qmvm_cfg.rps, qmvm_cfg.nsg, mps);
   struct { int R, N0, N1, N2; } a{M, o[0].W->N, n > 1 ? o[1].W->N : 0, n > 2 ? o[2].W->N : 0};
   e.k(nm).buf(0, A);
