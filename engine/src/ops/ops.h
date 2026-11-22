@@ -346,8 +346,14 @@ class MoeOp {
   // Part 1 (one command buffer): router, shared expert, latent down projection.
   void route(Gpu& g, Enc& e, const BufRef& xn, const MoeWeights& w, int R) {
     HyMoe a{R, sp.D, sp.E, sp.K, sp.I, 0, 0, 0, sp.scale, sp.limit};
-    e.k("hy_rlog").buf(0, xn).buf(1, w.router).buf(2, rlog).args(3, a);
-    e.groups(S3((sp.E + 7) / 8, R), S3(256));
+    static const int rmm = knob::i(KN::HY_RLOG_MM, 16);  // tiled fp32 GEMM router from this many rows (0 off)
+    if (rmm > 0 && R >= rmm && sp.D % 32 == 0 && sp.E % 32 == 0) {
+      e.k("hy_rlog_mm").buf(0, xn).buf(1, w.router).buf(2, rlog).args(3, a);
+      e.groups(S3(sp.E / 32, (R + 31) / 32), S3(128));
+    } else {
+      e.k("hy_rlog").buf(0, xn).buf(1, w.router).buf(2, rlog).args(3, a);
+      e.groups(S3((sp.E + 7) / 8, R), S3(256));
+    }
     e.k("hy_rsel").buf(0, rlog).buf(1, w.bias).buf(2, ridx).buf(3, rw).args(4, a);
     e.groups(S3(R), S3(256));
     mm(g, e, xn, w.sh_g.q, sg, R);

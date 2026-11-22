@@ -1257,3 +1257,39 @@ template [[host_name("hy_idx_score")]] kernel void hy_idx_score<bfloat>(device c
     device float*, device const int*, device const int*, device const int*, constant HyIdx&, constant HyStep&, uint2);
 template [[host_name("hy_idx_score_f")]] kernel void hy_idx_score<float>(device const float*, device const float*, device const float*,
     device float*, device const int*, device const int*, device const int*, constant HyIdx&, constant HyStep&, uint2);
+
+// hy_rlog_mm: router logits for prefill-sized steps as a tiled fp32 GEMM, logits[r][e] = sum_k x[r][k] * W[e][k]
+// (bf16 x bf16 products, exact in fp32; fp32 accumulation on 8 x 8 simdgroup matrices; another fixed summation order
+// than hy_rlog's per-row dot: exact class). 32 rows x 32 experts a threadgroup, 32-deep K steps, 4 simdgroups.
+// grid (E / 32, ceil(R / 32)), 128 threads. Requires D % 32 == 0, E % 32 == 0.
+kernel void hy_rlog_mm(device const bfloat* x [[buffer(0)]], device const bfloat* W [[buffer(1)]],
+                       device float* logits [[buffer(2)]], constant HyMoe& a [[buffer(3)]],
+                       uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                       uint sg [[simdgroup_index_in_threadgroup]]) {
+  const int n0 = tg.x * 32, r0 = tg.y * 32;
+  threadgroup float As[32][36], Bs[32][36];
+  simdgroup_float8x8 acc[2][2];
+  for (int i = 0; i < 2; i++) for (int j = 0; j < 2; j++) acc[i][j] = simdgroup_float8x8(0);
+  const int sr = (sg >> 1) * 16, sc = (sg & 1) * 16;
+  for (int k0 = 0; k0 < a.D; k0 += 32) {
+    for (int e = tid; e < 32 * 32; e += 128) {
+      const int i = e >> 5, j = e & 31, r = r0 + i;
+      As[i][j] = r < a.R ? float(x[(size_t)r * a.D + k0 + j]) : 0.f;
+      Bs[i][j] = float(W[(size_t)(n0 + j) * a.D + k0 + i]);  // B[k][n] = W[n][k]
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int kk = 0; kk < 32; kk += 8) {
+      simdgroup_float8x8 am[2], bm[2];
+      for (int i = 0; i < 2; i++) simdgroup_load(am[i], &As[sr + 8 * i][kk], 36);
+      for (int j = 0; j < 2; j++) simdgroup_load(bm[j], &Bs[kk][sc + 8 * j], 36);
+      for (int i = 0; i < 2; i++) for (int j = 0; j < 2; j++) simdgroup_multiply_accumulate(acc[i][j], am[i], bm[j], acc[i][j]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  for (int i = 0; i < 2; i++) for (int j = 0; j < 2; j++) simdgroup_store(acc[i][j], &As[sr + 8 * i][sc + 8 * j], 36);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (int e = tid; e < 32 * 32; e += 128) {
+    const int i = e >> 5, j = e & 31, r = r0 + i;
+    if (r < a.R) logits[(size_t)r * a.E + n0 + j] = As[i][j];
+  }
+}
