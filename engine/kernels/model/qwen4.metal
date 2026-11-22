@@ -424,7 +424,10 @@ inline float hc_dot8(device const uchar* w, int k, threadgroup const bfloat* x, 
   sx = s;
   return q;
 }
-template <int BITS>
+// RPS (HC_RPS, fn-decode 22 Nov): each simdgroup computes RPS output rows (hc_nd) / RPS values of h (hc_um) one after
+// the other with the RPS = 1 code unchanged per output (byte-identical), so fewer threadgroups re-normalise a stream
+// (hc_nd) or rebuild the activations (hc_um).
+template <int BITS, int RPS = 1>
 kernel void hc_nd(device const bfloat* hx [[buffer(0)]], device const bfloat* branch [[buffer(1)]],
                   device const float* injw [[buffer(2)]], device const bfloat* nw [[buffer(3)]],
                   device const uchar* W [[buffer(4)]], device const bfloat* S [[buffer(5)]],
@@ -458,7 +461,8 @@ kernel void hc_nd(device const bfloat* hx [[buffer(0)]], device const bfloat* br
     if (i / 256 == g) o[i] = y;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  const int n = g * 8 + sg;
+  for (int r = 0; r < RPS; r++) {
+  const int n = (g * 8 + sg) * RPS + r;
   if (n >= p.NR) return;
   const int KG = K / 64;
   device const uchar* w = W + (size_t)n * K * BITS / 8 + (size_t)s * H * BITS / 8;
@@ -472,6 +476,7 @@ kernel void hc_nd(device const bfloat* hx [[buffer(0)]], device const bfloat* br
   }
   acc = simd_sum(acc);
   if (lane == 0) parts[((size_t)t * p.hc + s) * p.NR + n] = acc;
+  }
 }
 template [[host_name("hc_nd8")]] kernel void hc_nd<8>(device const bfloat*, device const bfloat*, device const float*,
     device const bfloat*, device const uchar*, device const bfloat*, device const bfloat*, device bfloat*, device float*,
@@ -486,7 +491,7 @@ template [[host_name("hc_nd4")]] kernel void hc_nd<4>(device const bfloat*, devi
 // injection hx[t, s * H + h] += bf16(branch[t, h] * inj_old[t, s]) first (branch may alias xn_out: each h is read and
 // then written by the same simdgroup). grid: threadgroups (ceil(H / 8), T), 256 threads.
 struct HcUmArgs { int H, hc, R, NR, pend, inject, xr; };
-template <int BITS>
+template <int BITS, int RPS = 1>
 kernel void hc_um(device const float* parts [[buffer(0)]], device const uchar* W [[buffer(1)]],
                   device const bfloat* S [[buffer(2)]], device const bfloat* B [[buffer(3)]],
                   device const bfloat* normed [[buffer(4)]], device bfloat* out [[buffer(5)]],
@@ -511,7 +516,8 @@ kernel void hc_um(device const float* parts [[buffer(0)]], device const uchar* W
     inj_new[t * p.hc + tid] = float(bfloat(2.f * float(bfloat(1.f / (1.f + exp(-v))))));
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  const int h = tg.x * 8 + sg;
+  for (int r = 0; r < RPS; r++) {
+  const int h = (tg.x * 8 + sg) * RPS + r;
   if (h >= H) return;
   if (p.pend && (int)lane < p.hc) {
     device bfloat& v = hx[(size_t)t * K + lane * H + h];
@@ -534,6 +540,7 @@ kernel void hc_um(device const float* parts [[buffer(0)]], device const uchar* W
   const float pr = float(bfloat(m * float(normed[(size_t)t * K + n])));
   const float p1 = simd_shuffle(pr, 8), p2 = simd_shuffle(pr, 16), p3 = simd_shuffle(pr, 24);
   if (lane == 0) out[(size_t)t * H + h] = bfloat((((pr + p1) + p2) + p3) / p.hc);
+  }
 }
 template [[host_name("hc_um8")]] kernel void hc_um<8>(device const float*, device const uchar*, device const bfloat*,
     device const bfloat*, device const bfloat*, device bfloat*, device float*, device bfloat*, device const bfloat*,
@@ -541,6 +548,15 @@ template [[host_name("hc_um8")]] kernel void hc_um<8>(device const float*, devic
 template [[host_name("hc_um4")]] kernel void hc_um<4>(device const float*, device const uchar*, device const bfloat*,
     device const bfloat*, device const bfloat*, device bfloat*, device float*, device bfloat*, device const bfloat*,
     device const float*, constant HcUmArgs&, uint2, uint, uint, uint);
+#define HC_RPS_INST(B, R)                                                                                            \
+  template [[host_name("hc_nd" #B "_r" #R)]] kernel void hc_nd<B, R>(device const bfloat*, device const bfloat*,       \
+      device const float*, device const bfloat*, device const uchar*, device const bfloat*, device const bfloat*,      \
+      device bfloat*, device float*, constant HcNdArgs&, uint3, uint, uint, uint);                                     \
+  template [[host_name("hc_um" #B "_r" #R)]] kernel void hc_um<B, R>(device const float*, device const uchar*,         \
+      device const bfloat*, device const bfloat*, device const bfloat*, device bfloat*, device float*, device bfloat*, \
+      device const bfloat*, device const float*, constant HcUmArgs&, uint2, uint, uint, uint);
+HC_RPS_INST(8, 2) HC_RPS_INST(8, 4) HC_RPS_INST(4, 2) HC_RPS_INST(4, 4)
+
 
 
 // ---- Native-width hyper-connection weights (fn-decode, FN_NATIVE_DEC, 21 Nov 2026) ----

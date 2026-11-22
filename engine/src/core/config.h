@@ -301,6 +301,7 @@ constexpr double kBig = 1e18;
   X(MOE_PLAN_RANK, Perf, None, Atoi, 0, "", 0, 1, "Qwen MoE routing plan: rank-form top-k (moe_plan_rk, meant byte-identical to moe_plan). OFF: Studio FN 2k B=1 11.03 -> 12.95 ms, B=4 18.6 -> 26.9 (21 Nov)") \
   X(MOE_RPS, Perf, None, Atoi, 2, "", 1, 4, "Qwen MoE one-row gate/up: outputs per simdgroup (moe_gu2r / moe_gu2f; 2: Studio FN 2k B=1 10.56 -> 10.33 ms)") \
   X(MOE_RPS_DN, Perf, None, Atoi, 1, "", 1, 4, "Qwen MoE down: outputs per simdgroup (moe_dn2r; 1 = moe_dn2). 2 was slower on the Studio (21 Nov)") \
+  X(HC_RPS, Perf, None, Atoi, 1, "", 1, 4, "Flash-Next two-launch hyper-connection (hc_nd / hc_um, 8-/4-bit copies): output rows per simdgroup, 1, 2 or 4 (byte-identical; fewer threadgroups re-normalise a stream)") \
   X(QSA_UNION_BOUND, Perf, None, Atoi, 1, "", 0, 1, "Flash-Next QSA union tiles: split the keys rows x qsa_dense_end can hold, not the pool capacity (0: the old capacity split)") \
   X(MOE_FOLD, Perf, None, Atoi, 1, "", 0, 1, "Qwen MoE one-row decode: routing (moe_topk, fp32) folded into the gate/up launch (moe_gu2f), no moe_plan launch") \
   X(GDN_FUSE2, Perf, None, Atoi, 1, "", 0, 1, "Flash-Next GDN decode (one row per sequence, no verify): conv+prep and step+out-norm in two launches (gdn_cp1 / gdn_so1)") \
