@@ -1,0 +1,232 @@
+// hy4_server: Hy4-flash behind inferd's engine socket protocol (the subset frontend/serve.py uses: "gen" with tokens /
+// max_tokens / temperature / top_p / top_k / stop / seed, "cancel", "stats", "vocab"), so serve.py serves it unchanged
+// and served numbers come from the same client as the other engines (hy4-decode lane, 21 Nov 2026). First serving
+// path, modelled on glm5f_server: every layer resident, Engram tables resident (HY_ENGRAM_RESIDENT=1 is set here unless
+// the caller set it), continuous batching of decode rows plus prefill chunks in one ragged step, one slot per running
+// request (no prefix reuse yet: a request always prefills from position 0).
+//   hy4_server <model_dir> <socket> [max_running=4] [max_ctx=135168] [prefill_rows=1024]
+#include <chrono>
+#include <deque>
+#include <poll.h>
+#include <random>
+#include <set>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include "../src/hy4.h"
+
+static double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+
+struct Req {
+  long long id;
+  std::vector<int> prompt, gen, fed;  // fed: every token whose KV is in the slot (prompt, then generated)
+  int max_tokens = 256, top_k = 0, slot = -1;
+  float temperature = 0.f, top_p = 1.f;
+  std::set<int> stop;
+  std::mt19937_64 rng{0};
+  bool decoding = false, cancelled = false, finished = false;
+  int next = -1;
+};
+
+static void send_line(int fd, const std::string& s) {
+  std::string out = s + "\n";
+  size_t off = 0;
+  while (off < out.size()) {
+    ssize_t n = send(fd, out.data() + off, out.size() - off, 0);
+    if (n < 0) { if (errno == EINTR || errno == EAGAIN) { poll(nullptr, 0, 1); continue; } return; }
+    off += (size_t)n;
+  }
+}
+
+static int sample(const float* lg, int V, Req& r) {
+  int best = 0;
+  for (int i = 1; i < V; i++) if (lg[i] > lg[best]) best = i;
+  if (r.temperature <= 0.f) return best;
+  std::vector<std::pair<float, int>> c(V);
+  for (int i = 0; i < V; i++) c[i] = {lg[i] / r.temperature, i};
+  int k = std::min(r.top_k > 0 ? r.top_k : V, 1024);
+  std::partial_sort(c.begin(), c.begin() + k, c.end(), [](auto& a, auto& b) { return a.first > b.first; });
+  double mx = c[0].first, sum = 0;
+  std::vector<double> p(k);
+  for (int i = 0; i < k; i++) sum += p[i] = std::exp(c[i].first - mx);
+  double cum = 0;
+  int kk = k;
+  for (int i = 0; i < k; i++) { cum += p[i] / sum; if (cum >= r.top_p) { kk = i + 1; break; } }
+  double tot = 0;
+  for (int i = 0; i < kk; i++) tot += p[i];
+  double u = std::uniform_real_distribution<double>(0, tot)(r.rng);
+  for (int i = 0; i < kk; i++) { u -= p[i]; if (u <= 0) return c[i].second; }
+  return c[kk - 1].second;
+}
+
+int main(int argc, char** argv) {
+  setenv("HY_ENGRAM_RESIDENT", getenv("HY_ENGRAM_RESIDENT") ? getenv("HY_ENGRAM_RESIDENT") : "1", 1);
+  knob::init(argc, argv, "hy4_server");
+  if (argc < 3) { fprintf(stderr, "usage: hy4_server <model_dir> <socket> [max_running] [max_ctx] [prefill_rows]\n"); return 1; }
+  const int max_running = argc > 3 ? atoi(argv[3]) : 4, max_ctx = argc > 4 ? atoi(argv[4]) : 135168;
+  const int pf_rows = argc > 5 ? atoi(argv[5]) : 1024;
+  @autoreleasepool {
+    NSString* exe = [[NSBundle mainBundle] executablePath];
+    std::string dir = [[exe stringByDeletingLastPathComponent] UTF8String];
+    Gpu g(dir + "/hy4.metallib");
+    const double t0 = now();
+    Checkpoint ck(argv[1]);
+    Hy4 m(g, ck);
+    m.load_all(m.L);
+    const int nbs = (max_ctx + 31) / 32, cap = nbs * 32, maxR = pf_rows + max_running;
+    m.reserve(maxR, max_running, cap);
+    m.alloc_caches(nbs * max_running);
+    std::vector<std::vector<int>> blocks(max_running, std::vector<int>(nbs));
+    for (int s = 0; s < max_running; s++)
+      for (int b = 0; b < nbs; b++) blocks[s][b] = s * nbs + b;
+    BufRef X = m.c.scratch((size_t)maxR * 4 * m.D * 4);
+    std::vector<bool> slot_busy(max_running, false);
+    fprintf(stderr, "hy4_server: loaded in %.0f s; %d slots x %d tokens, prefill chunks of %d rows; %.1f GiB allocated (budget %.1f)\n",
+            now() - t0, max_running, cap, pf_rows, g.dev.currentAllocatedSize / 1073741824.0,
+            g.dev.recommendedMaxWorkingSetSize / 1073741824.0);
+    knob::print_if_requested();
+    int ls = socket(AF_UNIX, SOCK_STREAM, 0);
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    strncpy(addr.sun_path, argv[2], sizeof addr.sun_path - 1);
+    unlink(argv[2]);
+    if (bind(ls, (sockaddr*)&addr, sizeof addr) || listen(ls, 4)) { perror("socket"); return 1; }
+    fprintf(stderr, "hy4_server: listening on %s\n", argv[2]);
+    for (;;) {
+      int fd = accept(ls, nullptr, nullptr);
+      if (fd < 0) continue;
+      std::string inbuf;
+      std::deque<Req*> waiting;
+      std::vector<Req*> running;
+      bool alive = true;
+      uint64_t steps = 0;
+      while (alive) {
+        pollfd p{fd, POLLIN, 0};
+        const bool idle = waiting.empty() && running.empty();
+        if (poll(&p, 1, idle ? -1 : 0) > 0) {
+          char b[1 << 16];
+          ssize_t n = recv(fd, b, sizeof b, 0);
+          if (n <= 0) { alive = false; break; }
+          inbuf.append(b, n);
+        }
+        for (size_t nl; (nl = inbuf.find('\n')) != std::string::npos;) {
+          std::string line = inbuf.substr(0, nl);
+          inbuf.erase(0, nl + 1);
+          if (line.empty()) continue;
+          json::Value v;
+          try { v = json::parse(line); } catch (...) { alive = false; break; }
+          const long long id = v["id"].exact ? v["id"].ll : (long long)v["id"].n;
+          const std::string op = v.has("op") ? v["op"].s : "gen";
+          char head[64];
+          snprintf(head, sizeof head, "{\"id\":%lld,", id);
+          if (op == "cancel") {
+            for (auto* r : running) if (r->id == id) r->cancelled = true;
+            for (auto* r : waiting) if (r->id == id) r->cancelled = true;
+            continue;
+          }
+          if (op == "stats") { send_line(fd, std::string(head) + "\"done\":\"ok\",\"stats\":{}}"); continue; }
+          if (op == "vocab") continue;
+          if (op != "gen" || v.has("ctx") || v.has("json_schema") || v.has("embeds")) {
+            send_line(fd, std::string(head) + "\"done\":\"error: not supported by hy4_server\",\"p\":0,\"c\":0,\"cached\":0}");
+            continue;
+          }
+          Req* r = new Req;
+          r->id = id;
+          for (auto& t : v["tokens"].a) r->prompt.push_back((int)t.n);
+          if (v.has("max_tokens")) r->max_tokens = (int)v["max_tokens"].n;
+          if (v.has("temperature")) r->temperature = (float)v["temperature"].n;
+          if (v.has("top_p")) r->top_p = (float)v["top_p"].n;
+          if (v.has("top_k")) r->top_k = (int)v["top_k"].n;
+          if (v.has("seed")) r->rng.seed((uint64_t)v["seed"].n);
+          for (auto& t : v["stop"].a) r->stop.insert((int)t.n);
+          if (r->prompt.empty() || (int)r->prompt.size() + r->max_tokens + 1 > cap) {
+            send_line(fd, std::string(head) + "\"done\":\"error: prompt too long for max_context\",\"p\":0,\"c\":0,\"cached\":0}");
+            delete r;
+            continue;
+          }
+          waiting.push_back(r);
+        }
+        if (!alive) break;
+        while (!waiting.empty() && (int)running.size() < max_running) {
+          Req* r = waiting.front();
+          waiting.pop_front();
+          if (r->cancelled) { delete r; continue; }
+          for (int s = 0; s < max_running; s++)
+            if (!slot_busy[s]) { slot_busy[s] = true, r->slot = s; break; }
+          running.push_back(r);
+        }
+        if (running.empty()) continue;
+        // One ragged step: decode rows first (rows 0 .. nd-1, so their logits come from the batched heads), then
+        // prefill chunks up to pf_rows.
+        std::vector<ops::SeqWork> W;
+        std::vector<Req*> who;
+        for (auto* r : running)
+          if (!r->cancelled && r->decoding) {
+            r->fed.push_back(r->next);
+            W.push_back({r->slot, (int)r->fed.size() - 1, 1, &r->fed, &blocks[r->slot]});
+            who.push_back(r);
+          }
+        const int nd = (int)W.size();
+        int budget = pf_rows;
+        std::vector<int> last_row;
+        int row = nd;
+        for (auto* r : running) {
+          if (r->cancelled || r->decoding) continue;
+          const int pos = (int)r->fed.size(), n = std::min((int)r->prompt.size() - pos, budget);
+          if (n <= 0) continue;
+          budget -= n;
+          r->fed.insert(r->fed.end(), r->prompt.begin() + pos, r->prompt.begin() + pos + n);
+          W.push_back({r->slot, pos, n, &r->fed, &blocks[r->slot]});
+          who.push_back(r);
+          last_row.push_back(row + n - 1);
+          row += n;
+        }
+        if (W.empty()) continue;
+        m.step(W, X, nd);
+        steps++;
+        for (size_t i = 0; i < W.size(); i++) {
+          Req* r = who[i];
+          if (!r->decoding && r->fed.size() < r->prompt.size()) continue;  // more prompt to go
+          std::vector<float> lgv;
+          const float* lg;
+          if ((int)i < nd) lg = m.logits((int)i);
+          else { lgv = m.head(X, last_row[i - nd]); lg = lgv.data(); }
+          r->decoding = true;
+          const int t = sample(lg, m.V, *r);
+          char head[64];
+          snprintf(head, sizeof head, "{\"id\":%lld,", r->id);
+          std::string why;
+          if (r->stop.count(t)) why = "stop";
+          else {
+            r->gen.push_back(t);
+            send_line(fd, std::string(head) + "\"t\":[" + std::to_string(t) + "]}");
+            if ((int)r->gen.size() >= r->max_tokens || (int)r->fed.size() + 2 >= cap) why = "length";
+          }
+          if (why.empty()) { r->next = t; continue; }
+          std::string done = std::string(head) + "\"done\":\"" + why + "\",\"p\":" + std::to_string(r->prompt.size()) +
+                             ",\"c\":" + std::to_string(r->gen.size()) + ",\"cached\":0,\"spec\":0";
+          if (why == "stop") done += ",\"stop_tok\":" + std::to_string(t);
+          send_line(fd, done + "}");
+          r->finished = true;
+        }
+        for (size_t i = 0; i < running.size();) {
+          Req* r = running[i];
+          if (!r->cancelled && !r->finished) { i++; continue; }
+          if (!r->finished) {
+            char head[64];
+            snprintf(head, sizeof head, "{\"id\":%lld,", r->id);
+            send_line(fd, std::string(head) + "\"done\":\"cancelled\",\"p\":" + std::to_string(r->prompt.size()) + ",\"c\":" +
+                              std::to_string(r->gen.size()) + ",\"cached\":0}");
+          }
+          slot_busy[r->slot] = false;
+          running.erase(running.begin() + i);
+          delete r;
+        }
+      }
+      for (auto* r : running) { slot_busy[r->slot] = false; delete r; }
+      for (auto* r : waiting) delete r;
+      close(fd);
+      fprintf(stderr, "hy4_server: client gone after %llu steps\n", (unsigned long long)steps);
+    }
+  }
+  return 0;
+}
