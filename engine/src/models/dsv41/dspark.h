@@ -16,19 +16,76 @@
 //            DeepSeek decode kernel is per row with fixed order), so greedy output is identical with drafts on or off.
 //            Dsv41::verify_keep rolls back the rejected tail; ingest() then takes the kept rows' taps.
 #pragma once
+#include <algorithm>
 #include <cstring>
+#include <vector>
 #include "../../dsv41_model.h"
 
 // Cost-priced depth (DS_DSPARK_AUTO): k in [0, K] maximising E(k) / T(k), where E(k) = 1 + sum_{j<=k} prod_{i<=j} a_i
-// (a_i = observed rate of draft i being accepted given drafts 1..i-1 were; Beta(3, 1) prior, exponential forgetting) and
-// T(k) = the measured mean round time with k drafts (draft pass included for k > 0; seeded from k = 0 plus a per-row
-// guess until measured). Rounds that verify k drafts update a_1..a_k only up to the first rejection. Only the number of
-// verify rows changes: the output is the target's own greedy tokens whatever k is.
+// (a_i = observed rate of draft i being accepted given drafts 1..i-1 were; exponential forgetting) and T(k) the round time
+// with k drafts (draft pass included for k > 0). Rounds that verify k drafts update a_1..a_k only up to the first
+// rejection. Only the number of verify rows changes: the output is the target's own greedy tokens whatever k is.
+//   mode 1 (the first version): Beta(3, 1) prior; T(k) = the measured mean, else a line a + b k through the measured
+//          points (dp1: picks 4 on code where fixed 3 is 2% faster; trails the best fixed depth by 3-7%).
+//   mode 2 (dp2): acceptance is measured at full depth on every drafted round, whatever k it verified: greedy output does
+//          not depend on k, so once the target's tokens past a round's anchor are known, the number of that round's W
+//          drafts that match them (L) is known too (note() + resolve()). E(k) = 1 + sum_{j<=k} P(L >= j) over the
+//          resolved rounds (forgetting 0.98), with no prior and no exploration for acceptance. T(k) only from measured
+//          rounds at exactly k (the median of the last 9), never a line: a depth is a candidate once it has 3, and the pick moves only
+//          to a depth priced 2% better (round-time noise is ~1-3%). Start at min(3, K). A neighbour of the pick with fewer than 3 times is run every 2nd round; measured neighbours every
+//          16th, alternating below/above, so the adjacent times stay current. new_request() clears the acceptance
+//          (code and prose differ) and keeps the times (a property of the machine and the context length).
 struct DsDepth {
-  static constexpr int KM = 8;
+  static constexpr int KM = 8, NS = 9;
+  static constexpr double kHyst = 0.02;  // mode 2: move off the current depth only for a 2% better price
+  int mode = 1;
   double hit[KM + 1] = {}, tot[KM + 1] = {}, t[KM + 1] = {}, tn[KM + 1] = {};
-  int zero_run = 0;  // rounds in a row without drafts: re-probe at K after 8 (acceptance is only seen when drafting)
-  // Round time with k drafts: measured if this k has been run, else a line a + b k through the measured points
+  int zero_run = 0;  // mode 1: rounds in a row without drafts: re-probe at K after 8 (acceptance is only seen when drafting)
+  // mode 2
+  float ts[KM + 1][NS] = {};  // the last NS round times at each k
+  int tc[KM + 1] = {}, cur = -1, rounds = 0, dir = -1, nd = 0;
+  double cl[KM + 2] = {}, ctot = 0;  // full-depth accepted-length counts (forgetting)
+  struct Note { size_t at; int n; int d[KM]; };
+  std::vector<Note> pend;
+  explicit DsDepth(int mode_ = 1) : mode(mode_) {}
+  void new_request() {
+    if (mode != 2) return;
+    for (int j = 0; j <= KM + 1; j++) cl[j] = 0;
+    ctot = 0; pend.clear();
+  }
+  // mode 2: drafts d[0..n) predict the output stream from index `at` on.
+  void note(size_t at, const int* d, int n) {
+    if (mode != 2) return;
+    Note x{at, std::min(n, KM), {}};
+    for (int j = 0; j < x.n; j++) x.d[j] = d[j];
+    nd = std::max(nd, x.n);
+    pend.push_back(x);
+  }
+  // mode 2: resolve every note whose accepted length the known output stream decides.
+  void resolve(const std::vector<int>& out) {
+    if (mode != 2) return;
+    size_t w = 0;
+    for (size_t i = 0; i < pend.size(); i++) {
+      const Note& x = pend[i];
+      int L = 0;
+      while (L < x.n && x.at + L < out.size() && out[x.at + L] == x.d[L]) L++;
+      if (L == x.n || x.at + L < out.size()) {
+        for (int j = 0; j <= KM + 1; j++) cl[j] *= 0.98;
+        ctot = ctot * 0.98 + 1; cl[L] += 1;
+      } else {
+        pend[w++] = x;
+      }
+    }
+    pend.resize(w);
+  }
+  double tmed(int k) const {
+    const int n = std::min(tc[k], NS);
+    float v[NS];
+    for (int i = 0; i < n; i++) v[i] = ts[k][i];
+    std::sort(v, v + n);
+    return n & 1 ? v[n / 2] : 0.5 * (v[n / 2 - 1] + v[n / 2]);
+  }
+  // Round time with k drafts (mode 1): measured if this k has been run, else a line a + b k through the measured points
   // (least squares over every measured k; one point: b = 0.2 a, about a verify row's share of a B=1 step).
   double tmodel(int k) const {
     if (tn[k] > 0) return t[k];
@@ -40,7 +97,8 @@ struct DsDepth {
     else { b = (n * skt - sk * st) / (n * skk - sk * sk); a = (st - b * sk) / n; if (b < 0) b = 0; }
     return std::max(1e-4, a + b * k);
   }
-  int choose(int K) const {
+  int choose(int K) {
+    if (mode == 2) return choose2(K);
     if (zero_run >= 8) return K;
     double best = -1; int bk = K;
     for (int k = 0; k <= K; k++) {
@@ -51,7 +109,41 @@ struct DsDepth {
     }
     return bk;
   }
+  // mode 2: expected tokens a round at depth k from the full-depth counts.
+  double expect(int k) const {
+    double e = 1, ge = ctot;  // ge = weight of rounds with L >= j
+    for (int j = 1; j <= k; j++) { ge -= cl[j - 1]; e += ge / ctot; }
+    return e;
+  }
+  int choose2(int K) {
+    rounds++;
+    if (cur < 0) cur = std::min(3, std::max(K, 1));
+    if (ctot >= 4) {
+      double bv = -1, vc = -1; int bk = -1;
+      const int c0 = std::min(cur, K);
+      for (int k = 0; k <= K; k++) {
+        if (tc[k] < 3 || (k > nd && nd > 0)) continue;
+        const double v = expect(k) / tmed(k);
+        if (k == c0) vc = v;
+        if (v > bv) { bv = v; bk = k; }
+      }
+      if (bk >= 0 && (vc < 0 || bv > vc * (1 + kHyst))) cur = bk;
+    }
+    const int c = std::min(cur, K);
+    // a neighbour: unmeasured ones every 2nd round, measured ones every 16th (alternating sides)
+    const int lo = c - 1, hi = c + 1;
+    const bool nlo = lo >= 0 && tc[lo] < 3, nhi = hi <= K && tc[hi] < 3;
+    if ((nlo || nhi) && rounds % 2 == 0) return nhi && (!nlo || (rounds / 2) % 2) ? hi : lo;
+    if (rounds % 16 == 0) {
+      dir = -dir;
+      int n = c + dir;
+      if (n < 0 || n > K) n = c - dir;
+      if (n >= 0 && n <= K) return n;
+    }
+    return c;
+  }
   void update(int k, int a, double sec) {
+    if (mode == 2) { ts[k][tc[k] % NS] = (float)sec; tc[k]++; return; }
     const double f = 0.98;  // forget: ~50 rounds
     for (int j = 1; j <= k; j++) { hit[j] *= f; tot[j] *= f; }
     for (int j = 1; j <= std::min(a + 1, k); j++) { tot[j] += 1; hit[j] += j <= a; }

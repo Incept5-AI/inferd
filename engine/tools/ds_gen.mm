@@ -81,15 +81,16 @@ int main(int argc, char** argv) {
       DsSeq& s = seqs[0];
       int anchor = argmax(logits.data()), P = T, rounds = 0, acc = 0;
       std::vector<int> hist_a(dr->W + 1, 0), hist_k(dr->W + 1, 0);
-      const bool autok = knob::on(KN::DS_DSPARK_AUTO);
-      DsDepth dd;
+      const int automode = knob::i(KN::DS_DSPARK_AUTO);
+      const bool autok = automode != 0;
+      DsDepth dd(automode);
       out[0].push_back(anchor);
       double tdr = 0, tver = 0;
       while ((int)out[0].size() < N) {
         int d[8], pk[8];
         const double ta = CFAbsoluteTimeGetCurrent();
         const int k = autok ? dd.choose(std::min(dk, dr->W)) : std::min(dk, dr->W);
-        if (k > 0) dr->draft(s, anchor, P, d);
+        if (k > 0) { dr->draft(s, anchor, P, d); dd.note(out[0].size(), d, dr->W); }
         const double tb = CFAbsoluteTimeGetCurrent();
         std::vector<Dsv41::Item> items{{&s, {anchor}, true}};
         for (int j = 0; j < k; j++) items[0].toks.push_back(d[j]);
@@ -102,6 +103,7 @@ int main(int argc, char** argv) {
         dd.update(k, a, CFAbsoluteTimeGetCurrent() - ta); hist_k[k]++;
         for (int j = 0; j < a; j++) out[0].push_back(d[j]);
         out[0].push_back(pk[a]);
+        dd.resolve(out[0]);
         anchor = pk[a]; P += a + 1; rounds++; acc += a; hist_a[a]++;
       }
       out[0].resize(N);
