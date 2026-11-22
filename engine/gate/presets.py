@@ -35,6 +35,11 @@ CFG = {
     "tiled": EXACT + " WXA16_TILED=2",  # tile-major repack: wxa16t for 1..16 rows (decode row included), qmmt above
     "hl1": EXACT + " ATTN_HILO=1",  # HiLo P in attn_mpp / attn_shared (bf16 KV)
     "hl3": EXACT + " ATTN_HILO=3",  # HiLo P and q
+    # q27-single session 5 (22 Nov): the Neural Engine FFN split with N of 34 units (prefill steps of >= 512 rows),
+    # W8A16 (ANE_A8=0) or rotated W8A8 gate/up (ANE_A8=1, the knob's default)
+    "ane32w": "KV8=0 ATTN_IQ=0 W4A8=0 QA8=0 PF8=0 MOE_QA8=0 ANE_UNITS=32 ANE_A8=0",
+    "ane33w": "KV8=0 ATTN_IQ=0 W4A8=0 QA8=0 PF8=0 MOE_QA8=0 ANE_UNITS=33 ANE_A8=0",
+    "ane32": "KV8=0 ATTN_IQ=0 W4A8=0 QA8=0 PF8=0 MOE_QA8=0 ANE_UNITS=32 ANE_A8=1",
 }
 
 # qdump paths: history [0, P) in H-row steps, scored tail [P, T) in R-row blocks, G sequences per step, RELM=1
