@@ -272,6 +272,7 @@ struct DsSnap {
   std::vector<BufRef> dring;  // DSpark's context rings (when the sequence has them)
   std::map<int, BufRef> pend;
   std::map<int, int> G;
+  bool dec_stale = false;  // taken after a chunk that skipped the decoder half (DS_CONE): not restorable
 };
 
 // Window rows live in a per-layer ring: position p at row p % kDsRing (p20-ds: the decode attention reads them in place
@@ -373,8 +374,12 @@ struct Dsv41 {
   void load(const std::string& tables_json, int max_rows_) {
     c.parse(ck.config);
     max_rows = max_rows_;
-    if (knob::on(KN::DS_CONE))  // the cone's rows (window + (layers - 1 - mid) x (window - 1)) must fit a step
-      max_rows = std::max(max_rows, c.window + (c.layers - 1 - c.layers / 2) * (c.window - 1));
+    // DS_CONE: a prompt's last chunk grows to the cone's rows (window + (layers - 1 - mid) x (window - 1)) from the
+    // midpoint on, and every other row of the step (decode rows, other chunks) sits beside it, so the step's rows after
+    // the cone reach max_rows_ - 1 + cone rows. L4c (IDEAS #89): max(max_rows_, cone) overflowed every per-row scratch
+    // buffer by the step's decode rows (mu1: 1 + 2541 rows into 2541; junk, then NaN logits).
+    if (knob::on(KN::DS_CONE))
+      max_rows = max_rows_ + c.window + (c.layers - 1 - c.layers / 2) * (c.window - 1);
     H = c.hidden; D = c.head_dim; NH = c.heads; V = c.vocab; IH = c.idx_heads; DI = c.idx_dim; KSEL = c.idx_topk;
     const std::string P = "language_model.";
     json::Value tj = json::parse(Checkpoint::slurp(tables_json));
@@ -596,7 +601,7 @@ struct Dsv41 {
       sn.dring.clear();
       for (size_t k = 0; k < s.dring.size(); k++) sn.dring.push_back(g.alloc((size_t)kDsRing * D * 2));
     }
-    sn.pos = s.pos; sn.hist = s.hist; sn.G = s.G;
+    sn.pos = s.pos; sn.hist = s.hist; sn.G = s.G; sn.dec_stale = s.dec_stale;
     id<MTLCommandBuffer> cb = [g.queue commandBuffer];
     Enc e(g, cb);
     for (int l = 0; l < c.layers; l++) copy16(e, s.win[l], sn.win[l], (size_t)kDsRing * D);
@@ -606,7 +611,9 @@ struct Dsv41 {
     commit(cb);
   }
   void restore(DsSeq& s, const DsSnap& sn) {
+    if (sn.dec_stale) { fprintf(stderr, "deepseek_v41: restore of a snapshot taken mid-prompt (DS_CONE tail not kept)\n"); abort(); }
     s.pos = sn.pos; s.hist = sn.hist; s.G = sn.G;
+    s.tail_end = -1; s.tail_n = 0; s.dec_stale = false;  // the cone's tail ring is not part of a snapshot
     id<MTLCommandBuffer> cb = [g.queue commandBuffer];
     Enc e(g, cb);
     for (int l = 0; l < c.layers; l++) copy16(e, sn.win[l], s.win[l], (size_t)kDsRing * D);
@@ -737,6 +744,17 @@ struct Dsv41 {
   // prompt_end (DS_CONE): this chunk ends the prompt (or whatever the caller will read next), so the decoder half runs
   // on its cone; false skips the decoder half for the chunk (one throwaway row) and only saves the midpoint's input rows.
   struct Item { DsSeq* s; std::vector<int> toks; bool all_rows = false; bool prompt_end = true; };
+  // The rows an item keeps from the midpoint on: kc of its own last rows, nt tail rows saved by its earlier chunks.
+  // Decode / verify rows and chunks after a full decoder pass read valid rings (no tail rows; the cone may still drop a
+  // long chunk's early rows); a chunk that skips the decoder half keeps one throwaway row; after a skipped chunk, the
+  // prompt's last chunk reaches into the tail.
+  void cone_plan(const Item& it, int T, int& kc, int& nt) const {
+    const DsSeq& s = *it.s;
+    const int avail = s.tail_end == s.pos ? s.tail_n : 0;
+    nt = 0;
+    if (!it.prompt_end) kc = 1;
+    else { kc = std::min(T, cone_rows); nt = s.dec_stale ? std::min(cone_rows - kc, avail) : 0; }
+  }
   std::vector<int> rows_out;  // per item: rows it had at the step's end (DS_CONE shrinks a prompt chunk to its cone)
   static constexpr int kVerifyMax = 8;
   // Testing (ds_gen --all, the 2,047-position prefill gate): when set, a one-item step writes the fp32 logits of every
@@ -828,6 +846,22 @@ struct Dsv41 {
     for (int i = 0; i < n; i++) { ro[i + 1] = ro[i] + (int)items[i].toks.size(); pos0[i] = items[i].s->pos; }
     int R = ro[n];  // CED (below) shrinks it to the kept rows from the midpoint layer on
     if (R > max_rows) { fprintf(stderr, "deepseek_v41: step of %d rows > %d\n", R, max_rows); abort(); }
+    // DS_CONE: the step runs the cone when any row is a prompt chunk's (more rows than items, a chunk that skips the
+    // decoder half, or a stale sequence's last chunk, which needs its tail rows even at one row). Its rows from the
+    // midpoint on are checked against the scratch before anything is encoded.
+    bool cone_step = false;
+    const int R_in = R;
+    if (cone_mid > 0) {
+      int R2 = 0;
+      for (int i = 0; i < n; i++) {
+        int kc, nt;
+        cone_plan(items[i], ro[i + 1] - ro[i], kc, nt);
+        R2 += kc + nt;
+        cone_step = cone_step || !items[i].prompt_end || items[i].s->dec_stale;
+      }
+      cone_step = cone_step || R > n;
+      if (cone_step && R2 > max_rows) { fprintf(stderr, "deepseek_v41: step of %d rows after the cone > %d\n", R2, max_rows); abort(); }
+    }
     for (int i = 0; i < n; i++) {
       DsSeq& s = *items[i].s;
       if (s.pos + (int)items[i].toks.size() > s.cap) { fprintf(stderr, "deepseek_v41: sequence over its capacity\n"); abort(); }
@@ -951,7 +985,7 @@ struct Dsv41 {
             e.threads(MTLSizeMake(H, R, 1), MTLSizeMake(256, 1, 1));
             norm(e, x, y.anw, xn, R, H);
           }
-          if (cone_mid > 0 && l == cone_mid && R > n) {  // exact cone (DS_CONE): compress every row, keep each item's cone
+          if (cone_step && l == cone_mid) {  // exact cone (DS_CONE): compress every row, keep each item's cone
             ds_run_lin(g, e, xn, y.cwkv, ckv, R);  // the midpoint is ratio 1 (no gate)
             e.phases_begin();
             compress_rows(e, y, l, items, ro, n);
@@ -968,13 +1002,8 @@ struct Dsv41 {
             };
             std::vector<int> ro2(n + 1, 0), nt(n, 0), kc(n, 0), keep;
             for (int i = 0; i < n; i++) {
-              DsSeq& s = *items[i].s;
-              const int T = ro[i + 1] - ro[i], p0 = s.pos;
-              const int avail = s.tail_end == p0 ? s.tail_n : 0;
-              // decode / verify rows and chunks after a full decoder pass read valid rings: no tail rows needed (the
-              // cone may still drop a long chunk's early rows); after a skipped chunk the cone reaches into the tail
-              if (!items[i].prompt_end) kc[i] = 1;
-              else { kc[i] = std::min(T, cone_rows); nt[i] = s.dec_stale ? std::min(cone_rows - kc[i], avail) : 0; }
+              const int T = ro[i + 1] - ro[i];
+              cone_plan(items[i], T, kc[i], nt[i]);
               ro2[i + 1] = ro2[i] + nt[i] + kc[i];
               for (int r = T - kc[i]; r < T; r++) keep.push_back(ro[i] + r);
             }
@@ -1499,8 +1528,8 @@ struct Dsv41 {
     }
     if (picks) memcpy(picks, pks.ptr<int>(), (size_t)n * 4);
     e.end();
-    if (prof) fprintf(stderr, "step %d rows x %d seqs: %.1f ms (%d flushes; encode %.1f ms, top-k %.1f ms, head+tail %.1f ms; engram reads %.1f ms before)\n", R, n,
-                      (now() - tstep) * 1e3, nflush, (tA + tC) * 1e3, tS * 1e3, (now() - th) * 1e3, t_engram * 1e3);
+    if (prof) fprintf(stderr, "step %d rows x %d seqs: %.1f ms (%d flushes; encode %.1f ms, top-k %.1f ms, head+tail %.1f ms; engram reads %.1f ms before; %d rows in)\n", R, n,
+                      (now() - tstep) * 1e3, nflush, (tA + tC) * 1e3, tS * 1e3, (now() - th) * 1e3, t_engram * 1e3, R_in);
     rows_out.resize(n);
     for (int i = 0; i < n; i++) { items[i].s->pos += ro[i + 1] - ro[i]; rows_out[i] = ro[i + 1] - ro[i]; }
   }
