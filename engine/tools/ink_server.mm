@@ -11,7 +11,10 @@
 // requests; cost-priced depth per request (INK_DSPARK_K = max drafts, default 7); a step verifies at most 8 rows
 // (INK_SPEC_ROWS), where every verify row is computed as a one-row decode is: drafted output == plain output.
 #include <chrono>
+#include <condition_variable>
 #include <deque>
+#include <mutex>
+#include <thread>
 #include <fstream>
 #include <functional>
 #include <poll.h>
@@ -133,27 +136,56 @@ int main(int argc, char** argv) {
     for (;;) {
       int fd = accept(ls, nullptr, nullptr);
       if (fd < 0) continue;
-      std::string inbuf;
+      // Input lines come from a reader thread (22 Nov): reading at most one recv per step delivered a 9k-token request
+      // (~60 KB of JSON) through macOS's 8 KB AF_UNIX buffer over ~8 steps, so 4 agents' turns reached the engine
+      // 0.6-1 s apart (decode steps) and quick64's priming prompts 9 s apart (prefill steps): most of the measured
+      // first-token time. The main server (tools/server.mm) already reads on its own thread.
+      std::mutex in_mu;
+      std::condition_variable in_cv;
+      std::deque<std::string> in_lines;
+      bool in_eof = false;
+      std::thread in_thr([&, fd] {
+        std::string buf;
+        char b[1 << 16];
+        for (;;) {
+          ssize_t n = recv(fd, b, sizeof b, 0);
+          if (n < 0 && errno == EINTR) continue;
+          if (n <= 0) break;
+          buf.append(b, n);
+          std::lock_guard<std::mutex> lk(in_mu);
+          bool any = false;
+          for (size_t nl; (nl = buf.find('\n')) != std::string::npos;) { in_lines.push_back(buf.substr(0, nl)); buf.erase(0, nl + 1); any = true; }
+          if (any) in_cv.notify_one();
+        }
+        std::lock_guard<std::mutex> lk(in_mu);
+        in_eof = true;
+        in_cv.notify_one();
+      });
       std::deque<Req*> waiting;
       std::vector<Req*> running;
       bool alive = true;
       uint64_t steps = 0;
       double tdraft = 0;  // the last drafter pass (priced into the drafted rounds' time)
+      // Server-wide acceptance prior (22 Nov): a new request starts from the pooled per-draft rate and re-probe interval
+      // of the requests that finished before it, not from 0.5 and 8. Fresh prose requests at N=4 spent their first
+      // rounds learning that drafts do not pay (ctxbench 128-token replies: 26 of 117 steps carried verify rows).
+      // INK_SPEC_PRIOR=0: off. Capped at the strength of 16 drafts, and the inherited interval at 32.
+      static const bool prior_on = !getenv("INK_SPEC_PRIOR") || atoi(getenv("INK_SPEC_PRIOR"));
+      double pr_h = 0, pr_t = 0;
+      int pr_every = 8;
       std::map<int, InkCost> costs;  // round time per depth, shared by the requests, per number of decoding requests
                                      // (a B=1 round prices a B=4 round wrongly: ctxbench N=4 prose ran 25.6 vs 45.7 plain)
       while (alive) {
-        // Read whatever arrived (block only when idle).
-        pollfd p{fd, POLLIN, 0};
+        // Take whatever lines arrived (block only when idle).
         const bool idle = waiting.empty() && running.empty();
-        if (poll(&p, 1, idle ? -1 : 0) > 0) {
-          char b[1 << 16];
-          ssize_t n = recv(fd, b, sizeof b, 0);
-          if (n <= 0) { alive = false; break; }
-          inbuf.append(b, n);
+        std::deque<std::string> lines;
+        {
+          std::unique_lock<std::mutex> lk(in_mu);
+          if (idle) in_cv.wait(lk, [&] { return !in_lines.empty() || in_eof; });
+          lines.swap(in_lines);
+          if (lines.empty() && in_eof) { alive = false; break; }
         }
-        for (size_t nl; (nl = inbuf.find('\n')) != std::string::npos;) {
-          std::string line = inbuf.substr(0, nl);
-          inbuf.erase(0, nl + 1);
+        for (auto& line : lines) {
           if (line.empty()) continue;
           json::Value v;
           try { v = json::parse(line); } catch (...) { alive = false; break; }
@@ -348,6 +380,10 @@ int main(int argc, char** argv) {
             if (dr) dr->save_slot(r->slot, slots[r->slot].snapdr);
           }
           if (trace && !r->decoding) fprintf(stderr, "TR %.1f first %lld ttft_ms=%.1f\n", (now() - tz) * 1e3, r->id, (now() - r->t_arrive) * 1e3);
+          if (!r->decoding && dr && prior_on && pr_t > 0) {
+            const double sc = pr_t > 16 ? 16 / pr_t : 1;
+            r->dep.ph = pr_h * sc; r->dep.pt = pr_t * sc; r->dep.probe_every = std::min(pr_every, 32);
+          }
           r->decoding = true;
           if (!k) {
             emit.push_back(sample(lg[i], *r));
@@ -357,13 +393,22 @@ int main(int argc, char** argv) {
           snprintf(head, sizeof head, "{\"id\":%lld,", r->id);
           std::string why;
           int t = -1;
-          for (int e : emit) {
-            t = e;
-            if (r->stop.count(t)) { why = "stop"; break; }
+          int jstop = -1;
+          for (int j = 0; j < (int)emit.size(); j++) {
+            t = emit[j];
+            if (r->stop.count(t)) { why = "stop"; jstop = j; break; }
             r->gen.push_back(t);
             send_line(fd, std::string(head) + "\"t\":[" + std::to_string(t) + "]}");
-            if ((int)r->gen.size() >= r->max_tokens) { why = "length"; break; }
-            if ((int)r->fed.size() + 1 + KM >= cap) { why = "length"; break; }
+            if ((int)r->gen.size() >= r->max_tokens) { why = "length"; jstop = j; break; }
+            if ((int)r->fed.size() + 1 + KM >= cap) { why = "length"; jstop = j; break; }
+          }
+          // A drafted round that ends the request keeps only the rows a plain decode would have fed: next and the
+          // drafts before the stopping token (jstop + 1 of a + 1). The slot's tokens then end where the reply does, so
+          // the follow-up turn resumes from them; the accepted surplus used to make every such follow-up fall back to
+          // the prompt-end snapshot and re-prefill the whole reply (M6 quick64: 5 of 8 follow-ups, +0.6 s each).
+          if (k && jstop >= 0 && jstop < a) {
+            r->fed.resize(r->fed.size() - (a - jstop));
+            m.set_commit_keep(W[i].slot, jstop + 1);
           }
           if (why.empty()) {
             r->next = t;
@@ -383,6 +428,11 @@ int main(int argc, char** argv) {
             std::string ds = "ink_server: req " + std::to_string(r->id) + " depth[";
             for (int j = 1; j < 8 && r->dtot[j]; j++) ds += (j > 1 ? "," : "") + std::string("d") + std::to_string(j) + "=" + std::to_string(r->dh[j]) + "/" + std::to_string(r->dtot[j]);
             fprintf(stderr, "%s]\n", ds.c_str());
+          }
+          if (dr && prior_on && r->dep.pt > 0) {  // fold this request's pooled acceptance into the server's prior
+            pr_h = pr_t > 0 ? 0.5 * pr_h + 0.5 * r->dep.ph : r->dep.ph;
+            pr_t = pr_t > 0 ? 0.5 * pr_t + 0.5 * r->dep.pt : r->dep.pt;
+            pr_every = r->dep.probe_every;
           }
           send_line(fd, done + "}");
           r->cancelled = true;  // finished: released below
@@ -451,6 +501,8 @@ int main(int argc, char** argv) {
       }
       for (auto* r : running) { slots[r->slot].owner = -1; slots[r->slot].toks.clear(); delete r; }
       for (auto* r : waiting) delete r;
+      shutdown(fd, SHUT_RDWR);  // ends the reader's recv
+      in_thr.join();
       close(fd);
       fprintf(stderr, "ink_server: client gone after %llu steps\n", (unsigned long long)steps);
     }

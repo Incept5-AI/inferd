@@ -349,6 +349,10 @@ struct Inkling {
     tape = c.scratch((size_t)cfg.napps() * 4 * rows * cfg.D * 4);
   }
   void commit(int slot, int row, int keep) { h_ckeep.insert(h_ckeep.end(), {slot, row, keep}); }
+  void set_commit_keep(int slot, int keep) {  // a finished request keeps fewer of its verify rows (ink_server)
+    for (size_t i = 0; i < h_ckeep.size(); i += 3)
+      if (h_ckeep[i] == slot) h_ckeep[i + 2] = keep;
+  }
   void drop_commits(int slot) {  // before a slot's state is replaced (zero_slot, a snapshot restore)
     std::vector<int> k;
     for (size_t i = 0; i < h_ckeep.size(); i += 3)

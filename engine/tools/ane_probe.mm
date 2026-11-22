@@ -4,7 +4,7 @@
 // serves every layer. Computes y = down(silu(gate x) * up x) for C intermediate channels over R tokens, checks a few
 // outputs against the CPU, and times evaluations. Design after Splash's AneFfn (github.com/incoai/splash, Apache-2.0,
 // runtime/ane/Program.mm, runtime/ops/AneFfn.cpp); this is our own minimal client.
-//   ane_probe <R> <C> [reps]      R tokens (multiple of 64), C channels (multiple of 512); hidden 5120
+//   ane_probe <R> <C> [reps]      R tokens (multiple of 64), C channels (multiple of 512); hidden 5120 (ANE_H)
 #import <Foundation/Foundation.h>
 #import <IOSurface/IOSurface.h>
 #include <dlfcn.h>
@@ -41,7 +41,8 @@
          procedureIndex:(NSNumber*)procedure sharedEvents:(id)events transactionHandle:(NSNumber*)transaction;
 @end
 
-static const int H = 5120, SEG = 2560, DSEG = 2560;
+// hidden H and segment widths: ANE_H (default 5120: the 27B; Inkling 2304), SEG = DSEG = H / 2 when H > 2560 else H
+static int H = 5120, SEG = 2560, DSEG = 2560;
 static double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
 // A surface of `rows` rows of `width` elements (1 = int8, 2 = fp16), rows padded to 64 bytes.
@@ -74,6 +75,7 @@ int main(int argc, char** argv) {
   @autoreleasepool {
     if (argc < 3) { fprintf(stderr, "usage: ane_probe <R> <C> [reps]\n"); return 1; }
     const int R = atoi(argv[1]), C = atoi(argv[2]), reps = argc > 3 ? atoi(argv[3]) : 10;
+    if (getenv("ANE_H")) { H = atoi(getenv("ANE_H")); SEG = DSEG = H > 2560 ? H / 2 : H; }
     const bool a8 = getenv("A8") && atoi(getenv("A8"));  // int8 activations (dequantized in the program)
     if (!dlopen("/System/Library/PrivateFrameworks/AppleNeuralEngine.framework/AppleNeuralEngine", RTLD_NOW)) {
       fprintf(stderr, "AppleNeuralEngine: %s\n", dlerror()); return 1;
