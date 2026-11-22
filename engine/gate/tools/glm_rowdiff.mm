@@ -12,6 +12,7 @@
 #include <chrono>
 #include <fstream>
 #include <sstream>
+#include <sys/stat.h>
 #include "../../src/qwen35.h"
 
 static void run(Gpu& g, Qwen35& m, int T, int S) {
@@ -56,7 +57,12 @@ int main(int argc, char** argv) {
         dl.push_back(c == std::string::npos ? -1 : std::stoi(t.substr(c + 1)));
       } }
     const int H = 2048, maxb = (T + KV_BLOCK - 1) / KV_BLOCK;
-    Qwen35 m(g, ck, H, 2, 1, maxb, maxb);
+    // RD_MAXSEQS=1: build as qdump does for R=1 (max_seqs 1) and run only the K=1 arms (construction check);
+    // RD_OUT=dir: row 0's logits of every arm to dir/s<seq>.k<arm>.bf16 (compare with qdump's dumps)
+    const int ms = getenv("RD_MAXSEQS") ? atoi(getenv("RD_MAXSEQS")) : 2;
+    const char* rdout = getenv("RD_OUT");
+    if (rdout) mkdir(rdout, 0755);
+    Qwen35 m(g, ck, H, ms, 1, maxb, maxb);
     const int NL = m.cfg.layers, Hd = m.cfg.hidden, V = m.cfg.vocab;
     std::vector<int> all(NL);
     for (int l = 0; l < NL; l++) all[l] = l;
@@ -87,7 +93,9 @@ int main(int argc, char** argv) {
       const int s = seqs[si];
       dbg.layer = si < dl.size() ? dl[si] : -1;
       std::vector<Arm> arms;
-      for (int K : {1, 2, 1}) {
+      std::vector<int> ks = ms >= 2 ? std::vector<int>{1, 2, 1} : std::vector<int>{1, 1, 1};
+      for (size_t ai = 0; ai < ks.size(); ai++) {
+        const int K = ks[ai];
         m.reset_slot(0);
         for (int t = 0; t < P; t += H) {
           const int k = std::min(H, P - t);
@@ -113,6 +121,10 @@ int main(int argc, char** argv) {
         }
         const uint16_t* lg = m.io.logits.ptr<uint16_t>();
         a.lg.assign(lg, lg + V);
+        if (rdout) {
+          FILE* fo = fopen((std::string(rdout) + "/s" + std::to_string(s) + ".k" + std::to_string(ai) + ".bf16").c_str(), "wb");
+          if (fo) { fwrite(lg, 2, V, fo); fclose(fo); }
+        }
         const float* sc = m.glm_sc.ptr<float>();
         a.sc.assign(sc, sc + P + 1);
         a.cnt = m.glm_cnt.ptr<int>()[0];
@@ -133,9 +145,9 @@ int main(int argc, char** argv) {
         for (int i = 0; i < V; i++) nd += a.lg[i] != c.lg[i];
         int sd = 0;
         for (int j = 0; j <= P; j++) sd += memcmp(&a.sc[j], &c.sc[j], 4) != 0;
-        printf("seq %d arm K=1 vs %s: first layer differing: residual %d, latent KV row %d, indexer key row %d; logits %d of %d "
+        printf("seq %d arm 0 (K=1) vs arm %d (K=%d): first layer differing: residual %d, latent KV row %d, indexer key row %d; logits %d of %d "
                "differ; last layer: idx scores %d of %d differ, cnt %d / %d, sel %s\n",
-               s, b == 1 ? "K=2" : "K=1 (repeat)", first(a.hc, c.hc, Hd), first(a.kv, c.kv, 576), first(a.ik, c.ik, 128), nd, V,
+               s, b, ks[b], first(a.hc, c.hc, Hd), first(a.kv, c.kv, 576), first(a.ik, c.ik, 128), nd, V,
                sd, P + 1, a.cnt, c.cnt, a.sel == c.sel ? "same" : "DIFFERS");
         if (b == 1) {
           const int L0 = first(a.hc, c.hc, Hd);
