@@ -252,6 +252,9 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
       lin.a8x = g.alloc((size_t)B * (kmax / 64) * 8);
       lin.a8_kmax = kmax;
       flip_weights();
+    } else if (lin.wx_tiled < 0) {  // auto: dense Qwen3.5/3.6/3.8 on NAX GPUs (27B D10 pass vs R0, results/q27-single-2026-11-21)
+      lin.wx_tiled = g.nax && cfg.experts == 0 && !cfg.qwen4 && !cfg.glm && !cfg.gemma && !cfg.glimmer ? 2 : 0;
+      if (lin.wx_tiled) tile_weights();
     } else if (lin.wx_tiled) {
       tile_weights();  // WXA16_TILED (prototype): exact preset, unflipped weights
     }

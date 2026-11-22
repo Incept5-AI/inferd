@@ -404,10 +404,10 @@ struct LinearOps : route::RoutePolicy {
     e.k(name).buf(0, A).buf(1, W.wq).buf(2, W.s).buf(3, W.b).buf(5, wxp_xs).buf(6, C).args(7, a);
     e.groups(S3((M + TM - 1) / TM, (W.N + 127) / 128, 1), S3(32 * NSG));
   }
-  const int wx_tiled = knob::i(KN::WXA16_TILED);
+  int wx_tiled = knob::i(KN::WXA16_TILED);  // -1: the model decides (Qwen35: dense Qwen on NAX, exact)
   // Move 4-bit linears tile-major in place (through one scratch copy, released after): values unchanged, layout only.
   void tile(const std::vector<QLinear*>& ws) {
-    if (!wx_tiled || !g.nax) return;
+    if (wx_tiled <= 0 || !g.nax) return;
     size_t mx = 0;
     for (QLinear* q : ws) if (q->bits == 4 && !q->flipped && !q->ldk && q->K % 64 == 0 && q->N % 32 == 0) mx = std::max(mx, (size_t)q->N * q->K / 2);
     if (!mx) return;

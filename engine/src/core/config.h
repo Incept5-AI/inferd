@@ -213,7 +213,7 @@ constexpr double kBig = 1e18;
   X(WXA16P_TM, Experiment, None, Atoi, 64, "", 32, 64, "wxa16 prefill row tile (32/64)") \
   X(WXA16P_NSG, Experiment, None, Atoi, 4, "", 4, 8, "wxa16 prefill simdgroups (64-row tile: 4/8)") \
   X(WXA16_STAGE, Experiment, None, Atoi, 0, "", 0, 8, "wxa16 4-bit: stage KS groups of raw codes in threadgroup memory (0 = read the tensor from device memory)") \
-  X(WXA16_TILED, Experiment, None, Atoi, 0, "", 0, 8, "prototype: move the target's 4-bit linears tile-major at load (memory neutral after a one-matrix scratch) and run every GEMM on them through wxa16t with this many simdgroups (tiles) per threadgroup (1/2/4/8); exact preset only") \
+  X(WXA16_TILED, Perf, None, Atoi, -1, "-1 auto: 2 on NAX GPUs for dense Qwen3.5/3.6/3.8 checkpoints with unflipped weights (the exact preset); 0 elsewhere", -1, 8, "tile-major 4-bit linears at load (memory neutral; values unchanged) run through wxa16t (1..16 rows: the decode row has the verify rows' bits) and qmmt (prefill: MLX qmm's bits); n = tiles per threadgroup. D10 vs fp32 R0 (27B, 21-22 Nov): pass on c1 / v8 / c2048, c1 closer to R0 than the base") \
   X(WXA16T_PTM, Experiment, None, Atoi, 0, "", 0, 64, "tile-major prefill: 0 = qmmt (MLX qmm with a tile-major loader, MLX bits); 16 = the decode tile; 32 / 64 = wxa16t row tiles (slow)") \
   X(WXA16T_PNSG, Experiment, None, Atoi, 4, "", 4, 8, "tile-major prefill: simdgroups (tiles) per threadgroup") \
   X(WXA16_SPLIT, Perf, None, Atoi, -1, "", -1, 16, "wxa16 split-K: -1 by shape (tiles < 3 x cores), else forced") \
