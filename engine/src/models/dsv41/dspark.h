@@ -72,6 +72,7 @@ struct DsDraft {
   const bool head16 = knob::on(KN::DS_DSPARK_HEAD16);
   const bool phases = knob::on(KN::DS_DRAFT_PHASES);
   const int vocab = knob::i(KN::DS_DSPARK_VOCAB);
+  FILE* dump = nullptr;  // DS_DSPARK_DUMP: records for tools/ds_dspark_ref.py (int32 header, then the payload)
 
   DsDraft(Dsv41& m_) : m(m_), g(m_.g) {}
 
@@ -124,6 +125,10 @@ struct DsDraft {
     m.taps_on = true;
     if (m.ced_min > 0) { fprintf(stderr, "dspark: not with DS_CED\n"); exit(1); }
     if (!m.lmqa || W > 8 || W * K > (int)(m.max_rows * m.c.topk)) { fprintf(stderr, "dspark: needs DS_LMQA and W <= 8\n"); exit(1); }
+    if (const char* dp = knob::raw(KN::DS_DSPARK_DUMP); dp && *dp) {
+      dump = fopen(dp, "wb");
+      if (!dump) { fprintf(stderr, "dspark: cannot write %s\n", dp); exit(1); }
+    }
     fprintf(stderr, "dspark: 3 stages, block %d, %d experts top-%d, taps at layers %d %d %d\n", W, E, K, tl[0], tl[1], tl[2]);
   }
   void init_seq(DsSeq& s) {
@@ -143,6 +148,11 @@ struct DsDraft {
     if (n <= 0) return;
     for (int i = 0; i < n; i++) ipos.ptr<int>()[i] = p0 + i;
     const int H = m.H, D = m.D;
+    if (dump) {  // 'I', p0, n, H; taps bf16 [n, 3, H]
+      const int hd[4] = {'I', p0, n, H};
+      fwrite(hd, 4, 4, dump);
+      fwrite(m.taps.ptr<char>() + (size_t)row0 * 3 * H * 2, 2, (size_t)n * 3 * H, dump);
+    }
     id<MTLCommandBuffer> cb = [g.queue commandBuffer];
     Enc e(g, cb);
     m.fq8(e, m.taps.at((size_t)row0 * 3 * H * 2), tapq, (size_t)n * 3 * H);
@@ -319,5 +329,18 @@ struct DsDraft {
     e.end();
     m.commit(cb);
     memcpy(out, drafts.ptr<int>(), (size_t)W * 4);
+    if (dump) {  // 'D', anchor, P, W, V, H; drafts [W]; candidates [W, 64] (-1 none); their logits f32 [W, 64]; head rows bf16 [W, H]
+      const int hd[6] = {'D', anchor, P, W, V, H};
+      fwrite(hd, 4, 6, dump);
+      fwrite(out, 4, W, dump);
+      const int* cd = cand.ptr<int>();
+      std::vector<float> cv((size_t)W * 64);
+      for (int i = 0; i < W; i++)
+        for (int j = 0; j < 64; j++) { const int c = cd[i * 64 + j]; cv[i * 64 + j] = c >= 0 ? m.lg.ptr<float>()[(size_t)i * V + c] : -INFINITY; }
+      fwrite(cd, 4, (size_t)W * 64, dump);
+      fwrite(cv.data(), 4, cv.size(), dump);
+      fwrite(m.xn.ptr<char>(), 2, (size_t)W * H, dump);
+      fflush(dump);
+    }
   }
 };
