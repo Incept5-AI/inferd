@@ -2,6 +2,11 @@
 // path with DIFFERENT sequences (p20-ds; catches a sequence reading another's cache, e.g. a batch stride left at 0).
 // Prefills the first B prompts of TOKS ("B T" then rows), snapshots each, decodes all B together for N greedy steps,
 // then restores each sequence and decodes it alone on the same tokens: every step's logits must be bit-identical.
+// --mixed (L4b, mu1's n = 2 failure): the server's mixed steps. Sequence 0 is prefilled and snapshotted; then each of
+// N steps holds sequence 0's decode row first and, while sequence 1's prompt lasts, its next chunk of C - 1 rows (as
+// ds_server: decode rows first, prefill up to the step budget; prompt_end on the last chunk); then sequence 0 is
+// restored and decoded alone on the same tokens: its N logits rows must be bit-identical and finite.
+#include <cmath>
 #include <fstream>
 #include "../src/dsv41_model.h"
 int main(int argc, char** argv) {
@@ -10,12 +15,14 @@ int main(int argc, char** argv) {
   setenv("RESIDENCY", "1", 0);
   @autoreleasepool {
     int B = 8, Tm = 2048, N = 16, C = 2048;
+    bool mixed = false;
     for (int i = 4; i < argc; i++) {
       std::string a = argv[i];
       if (a == "--nseq" && i + 1 < argc) B = atoi(argv[++i]);
       else if (a == "--T" && i + 1 < argc) Tm = atoi(argv[++i]);
       else if (a == "--gen" && i + 1 < argc) N = atoi(argv[++i]);
       else if (a == "--chunk" && i + 1 < argc) C = atoi(argv[++i]);
+      else if (a == "--mixed") mixed = true;
     }
     std::ifstream tf(argv[2]);
     int nb, T;
@@ -34,6 +41,48 @@ int main(int argc, char** argv) {
     std::vector<float> lg((size_t)B * V);
     std::vector<int> first(B);
     auto amax = [&](const float* r) { int b = 0; for (int v = 1; v < V; v++) if (r[v] > r[b]) b = v; return b; };
+    if (mixed) {
+      std::vector<DsSeq> s(2);
+      DsSnap sn0;
+      std::vector<float> lg((size_t)C * V);
+      auto amax = [&](const float* r) { int b = 0; for (int v = 1; v < V; v++) if (r[v] > r[b]) b = v; return b; };
+      for (int b = 0; b < 2; b++) m.init_seq(s[b], T + N + 16);
+      for (int p = 0; p < T; p += C) {
+        std::vector<Dsv41::Item> it{{&s[0], std::vector<int>(toks[0].begin() + p, toks[0].begin() + std::min(T, p + C))}};
+        m.step(it, lg.data());
+      }
+      int cur = amax(lg.data());
+      m.snapshot(s[0], sn0);
+      std::vector<int> in;
+      std::vector<std::vector<float>> L;
+      int p1 = 0, nmix = 0, nonfin = 0;
+      for (int k = 0; k < N; k++) {
+        std::vector<Dsv41::Item> it{{&s[0], {cur}}};
+        if (p1 < T) {
+          const int e = std::min(T, p1 + C - 1);
+          it.push_back({&s[1], std::vector<int>(toks[1].begin() + p1, toks[1].begin() + e), false, e == T});
+          p1 = e; nmix++;
+        }
+        in.push_back(cur);
+        m.step(it, lg.data());
+        L.emplace_back(lg.begin(), lg.begin() + V);
+        for (int v = 0; v < V; v++) nonfin += !std::isfinite(lg[v]);
+        cur = amax(lg.data());
+        printf("mixed step %d: seq 0 pick %d%s\n", k, cur, it.size() > 1 ? " (with a seq 1 chunk)" : "");
+      }
+      m.restore(s[0], sn0);
+      int diff = 0;
+      for (int k = 0; k < N; k++) {
+        std::vector<Dsv41::Item> it{{&s[0], {in[k]}}};
+        m.step(it, lg.data());
+        const bool d = memcmp(lg.data(), L[k].data(), (size_t)V * 4) != 0;
+        diff += d;
+        if (d) printf("  step %d differs alone (alone pick %d)\n", k, amax(lg.data()));
+      }
+      printf("ds_batch_test --mixed: %d of %d decode steps of seq 0 differ alone vs beside seq 1's prefill (%d mixed steps, T %d, chunk %d); %d non-finite logits\n",
+             diff, N, nmix, T, C, nonfin);
+      return diff || nonfin ? 1 : 0;
+    }
     for (int b = 0; b < B; b++) {
       m.init_seq(s[b], T + N + 16);
       for (int p = 0; p < T; p += C) {
