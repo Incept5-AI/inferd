@@ -1043,11 +1043,12 @@ struct Dsv41 {
             }
             struct { int heads, D, W, K, pos0, wbase; float scale; } aa{NH, D, c.window, has_sel ? KSEL : 0, s.pos, s.pos - np,
                                                                           1.f / std::sqrt((float)D)};
-            if (attn_nax_rows > 0 && T >= attn_nax_rows && has_sel && NH % 32 == 0 && D == 512) {
+            const bool hl = !(attn_nax_rows > 0 && T >= attn_nax_rows) && attn_hl_rows > 0 && T >= attn_hl_rows;
+            if (((attn_nax_rows > 0 && T >= attn_nax_rows) || hl) && has_sel && NH % 32 == 0 && D == 512) {
               // prefill: oMLX's tensor-unit window + top-k attention (kernels/attn/dsattn_nax.metal), 32 heads per threadgroup
               struct { int offset, W, ratio, NP, NS, L, K, H; float scale; } na{s.pos, c.window, std::max(ratio, 1),
                   s.G[c.kv_src[l]], np + T, T, KSEL, NH, 1.f / std::sqrt((float)D)};
-              e.k(attn_nax_plo ? "ds_attn_nax_plo" : "ds_attn_nax").buf(0, q.at((size_t)ro[i] * NH * D * 2)).buf(1, wb)
+              e.k(hl ? "ds_attn_nax_hl" : attn_nax_plo ? "ds_attn_nax_plo" : "ds_attn_nax").buf(0, q.at((size_t)ro[i] * NH * D * 2)).buf(1, wb)
                   .buf(2, s.comp[c.kv_src[l]]).buf(3, selb[i]).buf(4, y.sinks).buf(5, att.at((size_t)ro[i] * NH * D * 2)).args(6, na);
               e.groups(MTLSizeMake(T, NH / 32, 1), MTLSizeMake(256, 1, 1));
             } else if (attn_mma_rows > 0 && T >= attn_mma_rows && NH == 64 && D == 512) {  // (slower: 3.5x) matrix tiles
@@ -1306,6 +1307,11 @@ struct Dsv41 {
   // DS_ATTN_PLO=1 feeds P V a second (low) fp16 piece of P
   int attn_nax_rows = knob::i(KN::DS_ATTN_NAX);
   bool attn_nax_plo = knob::on(KN::DS_ATTN_PLO);
+  // DS_ATTN_HL (p20-ds, P25's exact prefill attention): sequences with at least this many rows use the tensor-unit
+  // sparse attention with bf16 x bf16 -> fp32 scores and P split into bf16 hi + lo (ds_attn_nax_hl). On random data at
+  // DeepSeek's shape it differs from the fp32 ds_attn3 by bf16 output rounding only (0.1-0.2% of outputs, 1 ulp;
+  // fp16 P: 1.5-8%), 5-8x faster (tools/ds_attn_test). An explicit DS_ATTN_NAX takes precedence.
+  int attn_hl_rows = knob::i(KN::DS_ATTN_HL);
   // DS_A8 (opt-in, approximate: activations rounded to int8 per row / per 64-group): routed experts through the
   // INT8-activation gather from this many sorted rows (top-k x rows). Default 0: the exact bf16-activation path.
   int a8_rows = knob::i(KN::DS_A8);  // DS_ATTN2=1: the first (barrier per key) attention kernel

@@ -10,7 +10,7 @@ using namespace metal;
 using namespace mpp::tensor_ops;
 
 struct DsNaxAttnArgs { int offset, W, ratio, NP, NS, L, K, H; float scale; };
-template <typename T, int QT, int PLO, int OT>
+template <typename T, int QT, int PLO, int OT, typename PT = half>
 [[kernel]] void ds_attn_nax(device const T* q [[buffer(0)]], device const T* kv [[buffer(1)]], device const T* pooled [[buffer(2)]],
                             device const uint* topk [[buffer(3)]], device const float* sinks [[buffer(4)]],
                             device T* out [[buffer(5)]], constant DsNaxAttnArgs& params [[buffer(6)]],
@@ -60,8 +60,8 @@ template <typename T, int QT, int PLO, int OT>
     threadgroup float red_sum[2][4][16];
     // P pieces per (head group, 16-slot step, lane): the 8 values of the
     // lane's fragment slots (rows fm, fm + 8 x slots fn .. fn + 3).
-    threadgroup half p_hi[2][BK / 16][32 * 8];
-    threadgroup half p_lo[2][BK / 16][32 * 8];
+    threadgroup PT p_hi[2][BK / 16][32 * 8];  // (p20-ds: PT = P's type, half as oMLX, or bfloat for the bf16 hi/lo split)
+    threadgroup PT p_lo[2][BK / 16][32 * 8];
 
     constexpr auto qk_desc = matmul2d_descriptor(
         16, 32, 16, false, true, true,
@@ -72,9 +72,9 @@ template <typename T, int QT, int PLO, int OT>
         matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<pv_desc, execution_simdgroup> pv_op;
 
-    auto pa = pv_op.template get_left_input_cooperative_tensor<half, T, float>();
-    auto pm = pv_op.template get_left_input_cooperative_tensor<half, T, float>();
-    auto pb = pv_op.template get_right_input_cooperative_tensor<half, T, float>();
+    auto pa = pv_op.template get_left_input_cooperative_tensor<PT, T, float>();
+    auto pm = pv_op.template get_left_input_cooperative_tensor<PT, T, float>();
+    auto pb = pv_op.template get_right_input_cooperative_tensor<PT, T, float>();
     auto o0 = pv_op.template get_destination_cooperative_tensor<
         metal::remove_addrspace_t<decltype(pa)>, metal::remove_addrspace_t<decltype(pb)>, float>();
     auto o1 = pv_op.template get_destination_cooperative_tensor<
@@ -211,22 +211,22 @@ template <typename T, int QT, int PLO, int OT>
         // ---- P of this quarter, once: exp, fp16 hi + lo pieces, row sums.
         float rs[2] = {0.0f, 0.0f};
         for (short tn = 0; tn < 2; ++tn) {
-            vec<half, 8> h, lo;
+            vec<PT, 8> h, lo;
             for (short i = 0; i < 2; ++i) {
                 for (short j = 0; j < 4; ++j) {
                     const float e = ok[tn][j]
                         ? exp(float(sc[tn * 8 + i * 4 + j]) * scale - mnew[i])
                         : 0.0f;
-                    const half hi = half(e);
+                    const PT hi = PT(e);
                     h[i * 4 + j] = hi;
-                    lo[i * 4 + j] = PLO ? half(e - float(hi)) : half(0.0f);
+                    lo[i * 4 + j] = PLO ? PT(e - float(hi)) : PT(0.0f);
                     rs[i] += e;
                 }
             }
             const int ks = j4 * 2 + tn;
-            *(threadgroup vec<half, 8>*)(&p_hi[hg][ks][lane * 8]) = h;
+            *(threadgroup vec<PT, 8>*)(&p_hi[hg][ks][lane * 8]) = h;
             if (PLO) {
-                *(threadgroup vec<half, 8>*)(&p_lo[hg][ks][lane * 8]) = lo;
+                *(threadgroup vec<PT, 8>*)(&p_lo[hg][ks][lane * 8]) = lo;
             }
         }
         for (short i = 0; i < 2; ++i) {
@@ -257,12 +257,12 @@ template <typename T, int QT, int PLO, int OT>
         }
         const int n_ks = (tile_slots + 15) / 16;
         for (short ks = 0; ks < n_ks; ++ks) {
-            const vec<half, 8> h = *(const threadgroup vec<half, 8>*)(&p_hi[hg][ks][lane * 8]);
+            const vec<PT, 8> h = *(const threadgroup vec<PT, 8>*)(&p_hi[hg][ks][lane * 8]);
             for (short e = 0; e < 8; ++e) {
                 pa[e] = h[e];
             }
             if (PLO) {
-                const vec<half, 8> lo = *(const threadgroup vec<half, 8>*)(&p_lo[hg][ks][lane * 8]);
+                const vec<PT, 8> lo = *(const threadgroup vec<PT, 8>*)(&p_lo[hg][ks][lane * 8]);
                 for (short e = 0; e < 8; ++e) {
                     pm[e] = lo[e];
                 }
@@ -326,6 +326,9 @@ template <typename T, int QT, int PLO, int OT>
 template [[host_name("ds_attn_nax")]] [[kernel]] void ds_attn_nax<bfloat, 1, 0, 1>(device const bfloat*, device const bfloat*,
     device const bfloat*, device const uint*, device const float*, device bfloat*, constant DsNaxAttnArgs&, uint3, uint, uint);
 template [[host_name("ds_attn_nax_plo")]] [[kernel]] void ds_attn_nax<bfloat, 1, 1, 1>(device const bfloat*, device const bfloat*,
+    device const bfloat*, device const uint*, device const float*, device bfloat*, constant DsNaxAttnArgs&, uint3, uint, uint);
+// p20-ds: P as a bf16 hi + lo pair (the P25 HiLo split): fp32 range, 16 mantissa bits.
+template [[host_name("ds_attn_nax_hl")]] [[kernel]] void ds_attn_nax<bfloat, 1, 1, 1, bfloat>(device const bfloat*, device const bfloat*,
     device const bfloat*, device const uint*, device const float*, device bfloat*, constant DsNaxAttnArgs&, uint3, uint, uint);
 
 // ds_index_nax: DeepSeek V4.1 indexer scores on the tensor units, score[s, p] = sum_h relu(q[s, h] . k[p]) * w[s, h]
