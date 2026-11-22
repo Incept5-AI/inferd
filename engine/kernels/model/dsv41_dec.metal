@@ -954,6 +954,75 @@ DS_ROWSC_L(1, "bf16", bfloat, "b")
 DS_ROWSC_L(1, "bf16", float, "f")
 DS_ROWSC_L(2, "m8b", bfloat, "b")
 
+// ds_rowsx (p20-ds, verify row cost; env DS_ROWS_X=1): ds_rowsc's MXFP8 path (wt 0) with the loops turned so each
+// weight is decoded to fp32 once per lane group, not once per row: per 32-group, 4 chunks of 8 elements; per chunk the
+// NC columns' 8 weights are decoded, then every row loads its 8 x values and extends its NC chains. Each (row, column)
+// chain is still gs = fma(w_i, x_i, gs) over i = 0..31 in order, then acc = fma(gs, sc, acc) over the lane's groups in
+// order, and the same xor butterfly: the bits equal ds_rows / ds_rows1 / ds_rowsc (float(half(e4m3)) == ds_e4m3h).
+// Registers: gs + acc 2 x RT x NC, codes 8 x NC, weights 8 x NC, x 8 (ds_rowsc held 32 halves a column + 32 x floats).
+template <int LPC, int NC, int RT, typename O>
+kernel void ds_rowsx(device const uint* W [[buffer(0)]], device const uchar* S [[buffer(1)]], device const ushort* X [[buffer(2)]],
+                     device O* Y [[buffer(3)]], constant DsRowsArgs& a [[buffer(4)]], uint3 tg [[threadgroup_position_in_grid]],
+                     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  constexpr int CPS = 32 / LPC;
+  const int li = lane % LPC, n0 = ((tg.x * 8 + sg) * CPS + lane / LPC) * NC, r0 = tg.y * RT, z = tg.z;
+  const int nr = min(RT, a.T - r0);
+  if (n0 >= a.N) return;
+  const int ncl = min(NC, a.N - n0);
+  float acc[RT][NC];
+  for (int r = 0; r < RT; r++)
+    for (int c = 0; c < NC; c++) acc[r][c] = 0.f;
+  device const ushort* xb = X + z * a.xz + (size_t)r0 * a.ldx;
+  const int nG = a.K / 32;
+  device const uint4* wr = (device const uint4*)(W + z * a.wz + (size_t)n0 * (a.K / 4));
+  device const uchar* sr = S + z * a.sz + (size_t)n0 * nG;
+  const int wstride = a.K / 16;
+  for (int g = li; g < nG; g += LPC) {
+    uint cw[NC][8];
+    float sc[NC];
+    for (int c = 0; c < NC; c++) {
+      const int cc = min(c, ncl - 1);
+      const uint4 c0 = wr[cc * wstride + 2 * g], c1 = wr[cc * wstride + 2 * g + 1];
+      sc[c] = ds_e8m0(sr[(size_t)cc * nG + g]) * 256.f;
+      cw[c][0] = c0.x; cw[c][1] = c0.y; cw[c][2] = c0.z; cw[c][3] = c0.w;
+      cw[c][4] = c1.x; cw[c][5] = c1.y; cw[c][6] = c1.z; cw[c][7] = c1.w;
+    }
+    float gs[RT][NC];
+    for (int r = 0; r < RT; r++)
+      for (int c = 0; c < NC; c++) gs[r][c] = 0.f;
+    for (int q = 0; q < 4; q++) {  // elements 8q .. 8q+7: code words 2q, 2q+1
+      float w[NC][8];
+      for (int c = 0; c < NC; c++)
+        for (int j = 0; j < 2; j++)
+          for (int b = 0; b < 4; b++) w[c][4 * j + b] = ds_e4m3h((cw[c][2 * q + j] >> (8 * b)) & 0xFFu);
+      for (int r = 0; r < RT; r++) {
+        if (r >= nr) break;
+        const uint4 xv = ((device const uint4*)(xb + (size_t)r * a.ldx + g * 32))[q];
+        const uint xw[4] = {xv.x, xv.y, xv.z, xv.w};
+        float xf[8];
+        for (int i = 0; i < 4; i++) { xf[2 * i] = ds_bf(ushort(xw[i] & 0xFFFFu)); xf[2 * i + 1] = ds_bf(ushort(xw[i] >> 16)); }
+        for (int c = 0; c < NC; c++)
+          for (int i = 0; i < 8; i++) gs[r][c] = fma(w[c][i], xf[i], gs[r][c]);
+      }
+    }
+    for (int r = 0; r < RT; r++)
+      for (int c = 0; c < NC; c++) acc[r][c] = fma(gs[r][c], sc[c], acc[r][c]);
+  }
+  for (int r = 0; r < RT; r++)
+    for (int c = 0; c < NC; c++)
+      for (int o = LPC / 2; o > 0; o >>= 1) acc[r][c] += simd_shuffle_xor(acc[r][c], o);
+  if (li == 0)
+    for (int r = 0; r < nr; r++)
+      for (int c = 0; c < ncl; c++) Y[z * a.yz + (size_t)(r0 + r) * a.ldy + n0 + c] = O(acc[r][c]);
+}
+#define DS_ROWSX(lpc, nc, rt, ot, on)                                                                                    \
+  template [[host_name("ds_rowsx_mx8_l" #lpc "_c" #nc "_r" #rt "_" on)]] kernel void ds_rowsx<lpc, nc, rt, ot>(          \
+      device const uint*, device const uchar*, device const ushort*, device ot*, constant DsRowsArgs&, uint3, uint, uint);
+#define DS_ROWSX_R(lpc, nc, ot, on) DS_ROWSX(lpc, nc, 2, ot, on) DS_ROWSX(lpc, nc, 4, ot, on) DS_ROWSX(lpc, nc, 6, ot, on) \
+  DS_ROWSX(lpc, nc, 8, ot, on)
+#define DS_ROWSX_L(nc, ot, on) DS_ROWSX_R(32, nc, ot, on) DS_ROWSX_R(8, nc, ot, on) DS_ROWSX_R(4, nc, ot, on)
+DS_ROWSX_L(2, bfloat, "b") DS_ROWSX_L(4, bfloat, "b") DS_ROWSX_L(2, float, "f") DS_ROWSX_L(4, float, "f")
+
 // ds_rows with U groups' weight loads issued ahead of their arithmetic (more bytes in flight per lane: a LPC 32 column
 // of K 5120 is only 5 iterations a lane). The arithmetic and its order are ds_rows' exactly (groups g = li, li + LPC,
 // ... in ascending order), so the bits equal ds_rows / ds_rows1 / ds_rowsc. grid as ds_rows.

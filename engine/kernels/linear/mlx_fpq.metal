@@ -270,13 +270,13 @@ instantiate_quantized(nvfp4, gather_qmv_fast, bfloat16_t, 16, 4)
 constant constexpr int XMR = 8;
 struct DsXArgs { int K, N, xdiv, maxg; long wstr, sstr; };
 kernel void ds_xplan(device const int* ridx [[buffer(0)]], device int* plan [[buffer(1)]], constant int& np [[buffer(2)]],
-                     constant int& maxg [[buffer(3)]], uint tid [[thread_position_in_grid]]) {
+                     constant int& maxg [[buffer(3)]], constant int& cap [[buffer(4)]], uint tid [[thread_position_in_grid]]) {
   if (tid != 0) return;
   int ng = 0;
   for (int p = 0; p < np; p++) {
     const int e = ridx[p];
     int g = -1;
-    for (int q = 0; q < ng; q++) if (plan[1 + 2 * q] == e && plan[2 + 2 * q] < XMR) { g = q; break; }
+    for (int q = 0; q < ng; q++) if (plan[1 + 2 * q] == e && plan[2 + 2 * q] < cap) { g = q; break; }
     if (g < 0) { g = ng++; plan[1 + 2 * g] = e; plan[2 + 2 * g] = 0; }
     plan[1 + 2 * maxg + XMR * g + plan[2 + 2 * g]] = p;
     plan[2 + 2 * g] += 1;
@@ -285,7 +285,8 @@ kernel void ds_xplan(device const int* ridx [[buffer(0)]], device int* plan [[bu
 }
 // DUAL: two matrices of the same shape on the same x (gate and up) in one launch: grid y covers N / 8 of each; the second
 // half reads w2 / s2 and writes y2. Same per-output arithmetic.
-template <typename T, int group_size, int bits, bool FAST, bool DUAL = false>
+// MR (p20-ds verify row cost, IDEAS #59): the most pairs a group holds (ds_xplan's cap); accumulators sized for it.
+template <typename T, int group_size, int bits, bool FAST, bool DUAL = false, int MR = XMR>
 [[kernel]] void ds_xqmv(const device uint32_t* w_ [[buffer(0)]], const device uint8_t* scales_ [[buffer(1)]],
                         const device T* x [[buffer(2)]], const device int* plan [[buffer(3)]], device T* y_ [[buffer(4)]],
                         constant DsXArgs& a [[buffer(5)]], const device uint32_t* w2 [[buffer(6)]],
@@ -320,12 +321,12 @@ template <typename T, int group_size, int bits, bool FAST, bool DUAL = false>
                              simd_lid * packs_per_thread * bytes_per_pack;
   const device uint8_t* sc = scales + ex * a.sstr + out_row * in_vec_size_g + simd_lid / scale_step_per_thread;
   thread U x_thread[values_per_thread];
-  thread U result[XMR][results_per_simdgroup];
-  for (int j = 0; j < XMR; j++)
+  thread U result[MR][results_per_simdgroup];
+  for (int j = 0; j < MR; j++)
     for (int r = 0; r < results_per_simdgroup; r++) result[j][r] = 0;
   int k = 0;
   for (; FAST ? k < in_vec_size : k < in_vec_size - block_size; k += block_size) {
-    for (int j = 0; j < XMR; j++) {
+    for (int j = 0; j < MR; j++) {
       if (j >= n) break;
       const device T* xp = x + (size_t)(pairs[j] / a.xdiv) * in_vec_size + k + simd_lid * values_per_thread;
       load_vector<T, U, values_per_thread>(xp, x_thread);
@@ -342,7 +343,7 @@ template <typename T, int group_size, int bits, bool FAST, bool DUAL = false>
   if (!FAST) {
     const int remaining = clamp(static_cast<int>(in_vec_size - k - simd_lid * values_per_thread), 0, values_per_thread);
     if (remaining > 0)
-      for (int j = 0; j < XMR; j++) {
+      for (int j = 0; j < MR; j++) {
         if (j >= n) break;
         const device T* xp = x + (size_t)(pairs[j] / a.xdiv) * in_vec_size + k + simd_lid * values_per_thread;
         load_vector_safe<T, U, values_per_thread>(xp, x_thread, remaining);
@@ -354,7 +355,7 @@ template <typename T, int group_size, int bits, bool FAST, bool DUAL = false>
         }
       }
   }
-  for (int j = 0; j < XMR; j++) {
+  for (int j = 0; j < MR; j++) {
     if (j >= n) break;
     device T* yp = y + (size_t)pairs[j] * out_vec_size + out_row;
     for (int row = 0; row < results_per_simdgroup; row++) {
@@ -371,4 +372,12 @@ DS_XQMV_INST("ds_xqmv_fast_mxfp4", true, false)
 DS_XQMV_INST("ds_xqmv_mxfp4", false, false)
 DS_XQMV_INST("ds_xqmv2_fast_mxfp4", true, true)
 DS_XQMV_INST("ds_xqmv2_mxfp4", false, true)
+#define DS_XQMV_INSTM(name, fast, dual, mr) \
+  template [[host_name(name)]] [[kernel]] void ds_xqmv<bfloat16_t, 32, 4, fast, dual, mr>( \
+      const device uint32_t*, const device uint8_t*, const device bfloat16_t*, const device int*, device bfloat16_t*, \
+      constant DsXArgs&, const device uint32_t*, const device uint8_t*, device bfloat16_t*, uint3, uint, uint);
+DS_XQMV_INSTM("ds_xqmv_fast_mxfp4_m2", true, false, 2) DS_XQMV_INSTM("ds_xqmv_mxfp4_m2", false, false, 2)
+DS_XQMV_INSTM("ds_xqmv2_fast_mxfp4_m2", true, true, 2) DS_XQMV_INSTM("ds_xqmv2_mxfp4_m2", false, true, 2)
+DS_XQMV_INSTM("ds_xqmv_fast_mxfp4_m4", true, false, 4) DS_XQMV_INSTM("ds_xqmv_mxfp4_m4", false, false, 4)
+DS_XQMV_INSTM("ds_xqmv2_fast_mxfp4_m4", true, true, 4) DS_XQMV_INSTM("ds_xqmv2_mxfp4_m4", false, true, 4)
 

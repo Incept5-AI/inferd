@@ -117,7 +117,9 @@ inline void ds_rows_run(Gpu& g, Enc& e, int wt, const BufRef& W, const BufRef& S
     auto& q = pm[wt][lim][mc == 4][rim][f32];
     if (!q) {
       char n[64];
-      snprintf(n, sizeof n, "ds_rowsc_%s_l%d_c%d_r%d_%s", wtn[wt], lpcm, mc, RTm, f32 ? "f" : "b");
+      static const bool rx = getenv("DS_ROWS_X") && atoi(getenv("DS_ROWS_X")) > 0;  // env while config.h is frozen
+      if (rx && wt == 0) snprintf(n, sizeof n, "ds_rowsx_mx8_l%d_c%d_r%d_%s", lpcm, mc, RTm, f32 ? "f" : "b");
+      else snprintf(n, sizeof n, "ds_rowsc_%s_l%d_c%d_r%d_%s", wtn[wt], lpcm, mc, RTm, f32 ? "f" : "b");
       q = g.pso_ptr(n);
       g.pso_names[(__bridge void*)q] = n;
     }
@@ -334,23 +336,32 @@ inline void mx_gather_qmv(Gpu& g, Enc& e, const BufRef& x, int ldx, const MxExpe
 // ds_xqmv; plan from ds_xplan, built once per layer). x row of pair p = p / xdiv; y row = p. Needs ldx == K.
 constexpr int kXMR = 8;
 inline size_t ds_xplan_ints(int np) { return 1 + 2 * (size_t)np + (size_t)kXMR * np; }
-inline void ds_xplan_run(Enc& e, const BufRef& ridx, const BufRef& plan, int np) {
-  e.k("ds_xplan").buf(0, ridx).buf(1, plan).args(2, np).args(3, np);
+// mr: the most pairs one expert can have (the rows of the call: a row picks an expert once), 2 / 4 / 8 (IDEAS #59: the
+// kernels' accumulators are sized for it; env DS_XQMV_MR=0 keeps 8). The plan, the per-pair arithmetic and bits are the same.
+inline int ds_xmr(int rows) {
+  static const bool off = getenv("DS_XQMV_MR") && atoi(getenv("DS_XQMV_MR")) == 0;
+  return off || rows > 4 ? kXMR : rows > 2 ? 4 : 2;
+}
+inline void ds_xplan_run(Enc& e, const BufRef& ridx, const BufRef& plan, int np, int mr = kXMR) {
+  e.k("ds_xplan").buf(0, ridx).buf(1, plan).args(2, np).args(3, np).args(4, mr);
   e.threads(MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
 }
-inline void ds_xqmv_run(Enc& e, const BufRef& x, const MxExperts& W, const BufRef& plan, const BufRef& y, int np, int xdiv) {
+inline void ds_xqmv_run(Enc& e, const BufRef& x, const MxExperts& W, const BufRef& plan, const BufRef& y, int np, int xdiv,
+                        int mr = kXMR) {
   const bool fast = route::RoutePolicy::mx_qmv_fast(W.N, W.K, W.bits);
   struct { int K, N, xdiv, maxg; long wstr, sstr; } a{W.K, W.N, xdiv, np, (long)W.N * W.K * W.bits / 32, (long)W.N * W.K / 32};
-  e.k(fast ? "ds_xqmv_fast_mxfp4" : "ds_xqmv_mxfp4").buf(0, W.w).buf(1, W.s).buf(2, x).buf(3, plan).buf(4, y).args(5, a)
+  const std::string sfx = mr == kXMR ? "" : "_m" + std::to_string(mr);
+  e.k((std::string(fast ? "ds_xqmv_fast_mxfp4" : "ds_xqmv_mxfp4") + sfx).c_str()).buf(0, W.w).buf(1, W.s).buf(2, x).buf(3, plan).buf(4, y).args(5, a)
       .buf(6, W.w).buf(7, W.s).buf(8, y);
   e.groups(MTLSizeMake(np, (W.N + 7) / 8, 1), MTLSizeMake(32, 2, 1));
 }
 // gate and up (same shape, same x) in one launch
 inline void ds_xqmv2_run(Enc& e, const BufRef& x, const MxExperts& W, const MxExperts& W2, const BufRef& plan, const BufRef& y,
-                         const BufRef& y2, int np, int xdiv) {
+                         const BufRef& y2, int np, int xdiv, int mr = kXMR) {
   const bool fast = route::RoutePolicy::mx_qmv_fast(W.N, W.K, W.bits);
   struct { int K, N, xdiv, maxg; long wstr, sstr; } a{W.K, W.N, xdiv, np, (long)W.N * W.K * W.bits / 32, (long)W.N * W.K / 32};
-  e.k(fast ? "ds_xqmv2_fast_mxfp4" : "ds_xqmv2_mxfp4").buf(0, W.w).buf(1, W.s).buf(2, x).buf(3, plan).buf(4, y).args(5, a)
+  const std::string sfx = mr == kXMR ? "" : "_m" + std::to_string(mr);
+  e.k((std::string(fast ? "ds_xqmv2_fast_mxfp4" : "ds_xqmv2_mxfp4") + sfx).c_str()).buf(0, W.w).buf(1, W.s).buf(2, x).buf(3, plan).buf(4, y).args(5, a)
       .buf(6, W2.w).buf(7, W2.s).buf(8, y2);
   e.groups(MTLSizeMake(np, 2 * ((W.N + 7) / 8), 1), MTLSizeMake(32, 2, 1));
 }
@@ -1501,10 +1512,11 @@ struct Dsv41 {
           if (R <= gather_rows && xqmv_rows > 0 && R >= xqmv_rows && y.w1.bits == 4) {
             // several rows: each expert's weights once for every pair that picked it (same per-pair bits as below)
             BufRef plan = tmp(ds_xplan_ints(RK) * 4);
-            ds_xplan_run(e, ridx, plan, RK);
-            ds_xqmv2_run(e, xe, y.w1, y.w3, plan, g1, u3, RK, K);
+            const int mr = ds_xmr(R);
+            ds_xplan_run(e, ridx, plan, RK, mr);
+            ds_xqmv2_run(e, xe, y.w1, y.w3, plan, g1, u3, RK, K, mr);
             swiglu_routed(iota);
-            ds_xqmv_run(e, act, y.w2, plan, dn, RK, 1);
+            ds_xqmv_run(e, act, y.w2, plan, dn, RK, 1, mr);
             cinv = &iota;
           } else if (R <= gather_rows) {  // decode: one GEMV per (row, expert), outputs in (row, slot) order
             mx_gather_qmv(g, e, xe, H, y.w1, rowof, ridx, g1, RK, dummy);
