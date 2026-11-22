@@ -120,5 +120,5 @@ clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framew
 # MLX's FP-quantized gathered kernels for the NVFP4 / MXFP8 experts and moe_sort / moe_gather) and the test tool.
 xcrun metal -std=metal4.0 -O3 -fno-fast-math -I src -c kernels/model/inkling.metal -o build/inkling.air
 xcrun metal -std=metal4.0 -O3 -I third_party/mlx -c kernels/model/inkling_gqmv.metal -o build/inkling_gqmv.air  # MLX's flags (bit-equal to fp_gather_qmv)
-xcrun metal -std=metal4.0 -O3 -fno-fast-math -I src -c kernels/model/inkling_dspark.metal -o build/inkling_dspark.air  # the DSpark drafter
+xcrun metal -std=metal4.0 -O3 "${EXACT[@]}" -I src -c kernels/model/inkling_dspark.metal -o build/inkling_dspark.air  # the DSpark drafter (= "$EXACT"; drafts only, the target's bits are unaffected)
 gate/tools/build.sh  # the gate harness tools: qdump, inv_dump, spec_gtest (refactor P3/P4)
