@@ -3,7 +3,7 @@
 // glm5f_server.mm (branch inkling, 22 Nov 2026): continuous batching of decode rows plus prefill chunks in one ragged
 // step, and prefix resume when a prompt extends a free slot's processed tokens (no snapshots yet: the conv states and
 // sliding rings are updated in place).
-//   ink_server <model_dir> <socket> [max_running=8] [max_ctx=16896] [slots=max_running*3/2] [prefill_rows=512]
+//   ink_server <model_dir> <socket> [max_running=8] [max_ctx=16896] [slots=max_running*3/2] [prefill_rows=1024]
 #include <chrono>
 #include <deque>
 #include <fstream>
@@ -67,7 +67,7 @@ int main(int argc, char** argv) {
   knob::init(argc, argv, "ink_server");  // --preset, --print-config (printed once loaded)
   if (argc < 3) { fprintf(stderr, "usage: ink_server <model_dir> <socket> [max_running] [max_ctx] [slots] [prefill_rows]\n"); return 1; }
   const int max_running = argc > 3 ? atoi(argv[3]) : 8, max_ctx = argc > 4 ? atoi(argv[4]) : 16896;
-  const int nslot = argc > 5 ? atoi(argv[5]) : max_running * 3 / 2, pf_rows = argc > 6 ? atoi(argv[6]) : 512;
+  const int nslot = argc > 5 ? atoi(argv[5]) : max_running * 3 / 2, pf_rows = argc > 6 ? atoi(argv[6]) : 1024;  // IDEAS #17: 1024 > 512 on the M6 (each step re-reads the experts)
   @autoreleasepool {
     NSString* exe = [[NSBundle mainBundle] executablePath];
     Gpu g(std::string([[exe stringByDeletingLastPathComponent] UTF8String]) + "/inkling.metallib");

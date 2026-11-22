@@ -97,7 +97,7 @@ struct Inkling {
   BufRef blocks, h0, h1, pre_h, prev_blk, prev_h, aout, msg, gated, mlp_in, resid, ymoe;
   BufRef xq, xk, xv, xm, xmf, dd, Gq, Gk, Gv, qf, rs, ob, op;
   BufRef idx, wt, xs, gu, hh, ye, offs, perm, inv;
-  BufRef fin_b, logits, gcat, rlog, apart, tblocks, srows;
+  BufRef fin_b, logits, gcat, rlog, apart, tblocks, srows, qp;
   int n_tblocks = 0, n_srows = 0;
   static constexpr int kChunk = 256;  // split-K attention: keys per split
   int max_split = 1;
@@ -106,7 +106,7 @@ struct Inkling {
 
   Inkling(Gpu& g, const Checkpoint& ck, int max_tokens, int max_seqs, int n_slots, int max_ctx)
       : g(g), c(g, max_tokens), cfg(ck.config), max_tokens(max_tokens), max_seqs(max_seqs), n_slots(n_slots),
-        max_ctx(max_ctx) {
+        max_ctx((max_ctx + 31) / 32 * 32) {  // whole 32-row pages (ink_attn_nax reads pages)
     ring_cap = (cfg.window - 1 + max_tokens + 31) / 32 * 32;
     load(ck);
     alloc_caches();
@@ -279,6 +279,7 @@ struct Inkling {
     fin_b = b(T * D);
     gcat = f(T * 2 * D);
     rlog = f(T * cfg.E);
+    qp = b((T / 16 + max_seqs + 1) * (size_t)cfg.Hkv * 48 * cfg.Dh * 2);  // ink_q_pack: hi and lo
     max_split = (std::max(max_ctx, cfg.window) + kChunk - 1) / kChunk;
     apart = f(T * cfg.H * (size_t)max_split * (cfg.Dh + 2));
     logits = f((size_t)std::max(max_seqs, 1) * cfg.Vu);
@@ -468,7 +469,23 @@ struct Inkling {
       e.k("ink_attn_combine").buf(0, apart).buf(1, Gq).buf(2, ob).args(3, ca).buf(4, srows);
       e.groups(MTLSizeMake(cfg.H, n_srows, 1), MTLSizeMake(cfg.Dh, 1, 1));
     }
-    if (n_tblocks) {
+    // prefill blocks: NAX tiles (default on NAX GPUs; INK_ATTN=tile: the f32 simdgroup kernel). INK_QHL=0 rounds q to
+    // bf16 (as R1) instead of the hi/lo split.
+    static const int nax_mode = [] {
+      const char* v = getenv("INK_ATTN");
+      return v && !strcmp(v, "tile") ? 0 : 1;
+    }();
+    static const bool qhl = !getenv("INK_QHL") || atoi(getenv("INK_QHL")) != 0;
+    if (n_tblocks && nax_mode && g.nax) {
+      const int qlo = qhl ? n_tblocks * cfg.Hkv * 48 * cfg.Dh : 0;
+      InkNax na{cfg.H, cfg.Hkv, cfg.Dh, cfg.Dr, cfg.rel_extent, y.global ? 0 : cfg.window, cap_of(l), y.nq, qcols,
+                2 * qcols + cfg.H * cfg.Dr, qlo, 1.f / std::sqrt((float)cfg.Dh)};
+      e.k("ink_q_pack").buf(0, qf).buf(1, qp).buf(2, tblocks).args(3, na);
+      e.groups(MTLSizeMake(cfg.Hkv, n_tblocks, 1), MTLSizeMake(256, 1, 1));
+      e.k(qhl ? "ink_attn_nax_qhl" : "ink_attn_nax").buf(0, qp).buf(1, rs).buf(2, y.projT).buf(3, Gq).buf(4, kc[app])
+          .buf(5, vc[app]).buf(6, ob).buf(7, rpos).buf(8, rseq).buf(9, sslot).buf(10, tblocks).args(11, na);
+      e.groups(MTLSizeMake(cfg.Hkv, n_tblocks, 1), MTLSizeMake(256, 1, 1));
+    } else if (n_tblocks) {
       InkTile ta{cfg.H, cfg.Hkv, cfg.Dh, cfg.Dr, cfg.rel_extent, y.global ? 0 : cfg.window, cap_of(l), y.nq, qcols,
                  2 * qcols + cfg.H * cfg.Dr, 1.f / std::sqrt((float)cfg.Dh)};
       e.k("ink_attn_tile").buf(0, qf).buf(1, rs).buf(2, y.projT).buf(3, Gq).buf(4, kc[app]).buf(5, vc[app]).buf(6, ob)

@@ -25,3 +25,6 @@ struct InkCap { int n, ld; float cap; };
 struct InkSplit { int T, H, Hkv, Dh, Dr, rel_extent, window, cap, nsplit, chunk; float scale; };
 struct InkComb2 { int T, H, Dh, nsplit, ldg, gate_off, sink_off; };
 struct InkTile { int H, Hkv, Dh, Dr, rel_extent, window, cap, ldg, gate_off, sink_off; float scale; };
+// NAX prefill attention (ink_attn_nax): blocks of up to 16 rows x the 3 query heads of a KV head = 48 packed rows.
+// qp: per block and KV head, Q packed transposed [Dh][48] bf16 (hi; then lo at + qlo elements when QHL).
+struct InkNax { int H, Hkv, Dh, Dr, rel_extent, window, cap, ldg, gate_off, sink_off, qlo; float scale; };

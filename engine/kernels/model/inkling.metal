@@ -766,3 +766,213 @@ kernel void ink_relbias(device const float* RS [[buffer(0)]], device const float
   for (int j = 0; j < Dr; j++) b = fma(RS[(size_t)rh * Dr + j], projT[(size_t)d * Dr + j], b);
   B[(size_t)rh * a.x + d] = b;
 }
+
+// =====================================================================================================================
+// NAX prefill attention (IDEAS #30 / #13, 22 Nov): the tiled path on the GPU's tensor units. One threadgroup (8
+// simdgroups) per (KV head, block of up to 16 consecutive rows of one sequence): 16 rows x 3 query heads = 48 packed
+// rows (packed row = 3 r + head). Modelled on Flash-Next's attn_fn (PHL), with Inkling's cache layout (position rows
+// [slot][cap][Hkv][Dh], a ring of cap rows for the sliding layers), relative bias, sinks and output gate.
+//   S^T = K Q^T on matmul2d (K the left operand, rows of 32-position pages; Q packed transposed [Dh][48] bf16). QHL:
+//     Q is split hi = bf16(q), lo = bf16(q - hi) and S = K hi^T + K lo^T (K is exact bf16 from the cache): the scores
+//     carry ~16 mantissa bits of q, like the f32 kernels' f32 q. Without QHL q is rounded to bf16 (R1 does this).
+//   scores, bias (rs . projT[dist], f32 fma in j order), masks, online softmax: f32, log2 domain, lazy rescale (2^8).
+//   P V with HiLo P: hi = bf16(p), lo = bf16(p - hi), both into the f32 O (fixed order).
+// Pages: a 64-key half is one 64-row matmul when its two 32-row pages are physically adjacent, else two; a page that
+// lies wholly past the last key is replaced by the first page of the half (its keys are masked: P = 0).
+// cap and every page start are multiples of 32, so a page never wraps the ring.
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace mpp::tensor_ops;
+using InkDT2 = dextents<int32_t, 2>;
+
+// Pack Q (f32 [T][H][Dh], already scaled / clipped / log-scaled by ink_qprep) for ink_attn_nax. grid (Hkv, blocks),
+// 256 threads. Padding rows (r >= n) are zero.
+kernel void ink_q_pack(device const float* Q [[buffer(0)]], device bfloat* qp [[buffer(1)]],
+                       device const int2* blocks [[buffer(2)]], constant InkNax& a [[buffer(3)]],
+                       uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+  constexpr int R = 48, GQ = 3;
+  const int kh = tg.x, b = tg.y;
+  const int2 bl = blocks[b];
+  device bfloat* hi = qp + ((size_t)b * a.Hkv + kh) * R * a.Dh;
+  for (int i = tid; i < R * a.Dh; i += 256) {
+    const int d = i / R, pr = i % R, r = pr / GQ, h = kh * GQ + pr % GQ;
+    const float v = r < bl.y ? Q[((size_t)(bl.x + r) * a.H + h) * a.Dh + d] : 0.f;
+    const bfloat vh = bfloat(v);
+    hi[i] = vh;
+    if (a.qlo) hi[a.qlo + i] = bfloat(v - float(vh));
+  }
+}
+
+template <bool QHL>
+kernel void ink_attn_nax(device const bfloat* qp [[buffer(0)]], device const float* RSv [[buffer(1)]],
+                         device const float* projT [[buffer(2)]], device const bfloat* G [[buffer(3)]],
+                         device const bfloat* kc [[buffer(4)]], device const bfloat* vc [[buffer(5)]],
+                         device bfloat* O [[buffer(6)]], device const int* rpos [[buffer(7)]],
+                         device const int* rseq [[buffer(8)]], device const int* sslot [[buffer(9)]],
+                         device const int2* blocks [[buffer(10)]], constant InkNax& a [[buffer(11)]],
+                         uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                         uint lane [[thread_index_in_simdgroup]]) {
+  constexpr int NSG = 8, R = 48, GQ = 3, D = 128, PG = 32, BK = 64, RS = 56, BKP = BK + 8, NPJ = BK + 16;
+  constexpr int LPR = 4, KPL = BK / LPR, DR = 16;
+  threadgroup float Ssh[BK][RS];
+  threadgroup bfloat Psh[2][R][BKP];  // [0] = hi, [1] = lo
+  threadgroup bfloat Pj[NPJ][DR];     // projT rows (exact bf16 values) for this half's distances
+  threadgroup float fac[R], lsh[R];
+  threadgroup int need_rescale[2];  // per half parity: a reset for the next half cannot race a late read
+  const int tid = int(sg) * 32 + int(lane);
+  const int kh = tg.x;
+  const int2 bl = blocks[tg.y];
+  const int row0 = bl.x, n = bl.y;
+  const int slot = sslot[rseq[row0]];
+  const int pos0 = rpos[row0], posN = rpos[row0 + n - 1];
+  const int p1 = posN + 1;
+  const int k_lo = a.window > 0 ? max(0, pos0 - a.window + 1) : 0;
+  const int ld = a.Hkv * D;
+  device const bfloat* kb = kc + (size_t)slot * a.cap * ld + kh * D;
+  device const bfloat* vb = vc + (size_t)slot * a.cap * ld + kh * D;
+
+  device const bfloat* qb = qp + ((size_t)tg.y * a.Hkv + kh) * R * D;
+  auto tQ = tensor<device bfloat, InkDT2, tensor_inline>((device bfloat*)qb, InkDT2(R, D));
+  auto tQl = tensor<device bfloat, InkDT2, tensor_inline>((device bfloat*)qb + a.qlo, InkDT2(R, D));
+  constexpr auto dqk = matmul2d_descriptor(PG, R, D, false, false, false);
+  matmul2d<dqk, execution_simdgroups<NSG>> qk;
+  constexpr auto dqka = matmul2d_descriptor(PG, R, D, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<dqka, execution_simdgroups<NSG>> qka;
+  constexpr auto dqk2 = matmul2d_descriptor(BK, R, D, false, false, false);
+  matmul2d<dqk2, execution_simdgroups<NSG>> qk2;
+  constexpr auto dqk2a = matmul2d_descriptor(BK, R, D, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<dqk2a, execution_simdgroups<NSG>> qk2a;
+  constexpr auto dpv = matmul2d_descriptor(R, D, PG, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<dpv, execution_simdgroups<NSG>> pv;
+
+  auto kpages = [&](int p, int np) {  // np pages from position p (a multiple of 32): rows p % cap ..
+    return tensor<device bfloat, InkDT2, tensor_inline>((device bfloat*)kb + (size_t)(p % a.cap) * ld, InkDT2(D, np * PG),
+                                                       array<int32_t, 2>{1, ld});
+  };
+  auto vpage = [&](int p) {
+    return tensor<device bfloat, InkDT2, tensor_inline>((device bfloat*)vb + (size_t)(p % a.cap) * ld, InkDT2(D, PG),
+                                                       array<int32_t, 2>{1, ld});
+  };
+  auto ppage = [&](int buf, int half_) {
+    return tensor<threadgroup bfloat, InkDT2, tensor_inline>(&Psh[buf][0][half_ * PG], InkDT2(PG, R), array<int32_t, 2>{1, BKP});
+  };
+  auto sdst = [&](int k0, int nk) {
+    return tensor<threadgroup float, InkDT2, tensor_inline>(&Ssh[k0][0], InkDT2(R, nk), array<int32_t, 2>{1, RS});
+  };
+  using QT = decltype(tQ);
+  using KT = decltype(kpages(0, 1));
+  using PT = decltype(ppage(0, 0));
+  using VT = decltype(vpage(0));
+  auto Oc = pv.template get_destination_cooperative_tensor<PT, VT, float>();
+  for (uint16_t i = 0; i < Oc.get_capacity(); ++i) Oc[i] = 0;
+  auto s2 = qk2.template get_destination_cooperative_tensor<KT, QT, float>();
+  auto s0 = qk.template get_destination_cooperative_tensor<KT, QT, float>();
+
+  // softmax lanes: LPR = 4 consecutive threads per packed row (192 of 256 threads), keys scol + 4 i of each half.
+  const int srow = tid / LPR, scol = tid % LPR;
+  const bool sact = srow < R;
+  const int rr = srow / GQ, h = kh * GQ + srow % GQ;
+  const bool mine = sact && rr < n;
+  const int mpos = mine ? rpos[row0 + rr] : 0;
+  float rsv[DR];
+  for (int j = 0; j < DR; j++) rsv[j] = mine && j < a.Dr ? RSv[((size_t)(row0 + rr) * a.H + h) * a.Dr + j] : 0.f;
+  constexpr float LOG2E = 1.44269504088896340736f;
+  float m1 = mine ? float(G[(size_t)(row0 + rr) * a.ldg + a.sink_off + h]) * LOG2E : 0.f, l1 = 1.f;
+
+  const int g_lo = k_lo & ~(PG - 1);
+  for (int base = g_lo; base < p1; base += BK) {
+    // projT rows for distances [dlo, dlo + NPJ): dist = pos - k, pos in [pos0, posN], k in [base, base + 63]
+    const int dlo = pos0 - base - (BK - 1);
+    const bool any_bias = dlo < a.rel_extent;
+    if (any_bias)
+      for (int i = tid; i < NPJ * DR; i += 256) {
+        const int dd = dlo + i / DR, j = i % DR;
+        Pj[i / DR][j] = dd >= 0 && dd < a.rel_extent && j < a.Dr ? bfloat(projT[(size_t)dd * a.Dr + j]) : bfloat(0.f);
+      }
+    const int pa = base, pb = base + PG < p1 ? base + PG : base;
+    if (base + BK <= p1 && (base % a.cap) + BK <= a.cap) {
+      auto k2 = kpages(base, 2);
+      qk2.run(k2, tQ, s2);
+      if constexpr (QHL) qk2a.run(k2, tQl, s2);
+      auto d2 = sdst(0, BK);
+      s2.store(d2);
+    } else {
+      auto ka = kpages(pa, 1), kbp = kpages(pb, 1);
+      qk.run(ka, tQ, s0);
+      if constexpr (QHL) qka.run(ka, tQl, s0);
+      auto da = sdst(0, PG), db = sdst(PG, PG);
+      s0.store(da);
+      qk.run(kbp, tQ, s0);
+      if constexpr (QHL) qka.run(kbp, tQl, s0);
+      s0.store(db);
+    }
+    const int par = ((base - g_lo) / BK) & 1;
+    if (tid == 0) need_rescale[par] = 0;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sact) {
+      float v[KPL];
+      float bm = -INFINITY;
+      for (int i = 0; i < KPL; i++) {
+        const int k = scol + i * LPR, kp = base + k, dist = mpos - kp;
+        // a replaced second page (pb = base) has kp >= p1 > mpos here: masked by dist >= 0
+        const bool vis = mine && kp >= k_lo && dist >= 0 && (a.window <= 0 || dist < a.window);
+        float b = 0.f;
+        if (vis && dist < a.rel_extent) {
+          threadgroup const bfloat* pt = Pj[dist - dlo];
+          for (int j = 0; j < DR; j++) b = fma(rsv[j], float(pt[j]), b);
+        }
+        const float x = (Ssh[k][srow] * a.scale + b) * LOG2E;
+        v[i] = vis ? x : -INFINITY;
+        bm = max(bm, v[i]);
+      }
+      for (int o = 1; o < LPR; o <<= 1) bm = max(bm, simd_shuffle_xor(bm, (ushort)o));
+      float f = 1.f;
+      if (bm > m1 + 8.f) {
+        f = exp2(m1 - bm);
+        if (scol == 0) need_rescale[par] = 1;
+        m1 = bm;
+      }
+      float sum = 0;
+      for (int i = 0; i < KPL; i++) {
+        const int k = scol + i * LPR;
+        const float e = v[i] == -INFINITY ? 0.f : exp2(v[i] - m1);
+        sum += e;
+        const bfloat phi = bfloat(e);
+        Psh[0][srow][k] = phi;
+        Psh[1][srow][k] = bfloat(e - float(phi));
+      }
+      for (int o = 1; o < LPR; o <<= 1) sum += simd_shuffle_xor(sum, (ushort)o);
+      l1 = l1 * f + sum;
+      if (scol == 0) fac[srow] = f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (need_rescale[par])
+      for (uint16_t i = 0; i < Oc.get_capacity(); ++i)
+        if (Oc.is_valid_element(i)) Oc[i] *= fac[Oc.get_multidimensional_index(i)[1]];
+    auto va = vpage(pa), vbp = vpage(pb);
+    auto ha = ppage(0, 0), la = ppage(1, 0), hb = ppage(0, 1), lb = ppage(1, 1);
+    pv.run(ha, va, Oc);
+    pv.run(la, va, Oc);
+    pv.run(hb, vbp, Oc);
+    pv.run(lb, vbp, Oc);
+    // no barrier: Ssh / Pj / Psh / fac of the next half are written only after its post-S barrier or are read before
+    // this half's post-softmax barrier
+  }
+  if (sact && scol == 0) lsh[srow] = l1;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint16_t i = 0; i < Oc.get_capacity(); ++i) {
+    if (!Oc.is_valid_element(i)) continue;
+    auto ix = Oc.get_multidimensional_index(i);
+    const int d = ix[0], pr = ix[1], r = pr / GQ;
+    if (r >= n) continue;
+    const int row = row0 + r, hh = kh * GQ + pr % GQ;
+    const float g = sigm(float(G[(size_t)row * a.ldg + a.gate_off + hh * D + d]));
+    O[((size_t)row * a.H + hh) * D + d] = bfloat((Oc[i] / lsh[pr]) * g);
+  }
+}
+template [[host_name("ink_attn_nax")]] kernel void ink_attn_nax<false>(device const bfloat*, device const float*,
+    device const float*, device const bfloat*, device const bfloat*, device const bfloat*, device bfloat*,
+    device const int*, device const int*, device const int*, device const int2*, constant InkNax&, uint2, uint, uint);
+template [[host_name("ink_attn_nax_qhl")]] kernel void ink_attn_nax<true>(device const bfloat*, device const float*,
+    device const float*, device const bfloat*, device const bfloat*, device const bfloat*, device bfloat*,
+    device const int*, device const int*, device const int*, device const int2*, constant InkNax&, uint2, uint, uint);

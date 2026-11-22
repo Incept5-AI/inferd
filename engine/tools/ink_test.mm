@@ -7,7 +7,8 @@
 //   ink_test bench MODEL CTX B[,B...] [N]         B sequences prefill CTX tokens each (chunks of max_tokens), then N
 //                                                 decode steps of all B together: prefill tok/s and decode ms/step
 //   ink_test repeat MODEL TOKS CHUNK              the logits run twice in one process: byte-identical?
-// Env: INK_MAX_TOKENS (step rows, default 512), INK_MAX_CTX (default 8192 + 512).
+//   ink_test batch MODEL TOKS CHUNK [NDEC]        batch invariance: sequences alone vs together (prefill + decode)
+// Env: INK_MAX_TOKENS (step rows, default 1024), INK_MAX_CTX (default 8192 + 512).
 #include <chrono>
 #include <cstdio>
 #include "../src/ops/linear.h"
@@ -61,7 +62,7 @@ int main(int argc, char** argv) {
   NSString* exe = [[NSBundle mainBundle] executablePath];
   std::string dir = [[exe stringByDeletingLastPathComponent] UTF8String];
   Gpu g(dir + "/inkling.metallib");
-  const int max_tokens = envi("INK_MAX_TOKENS", 512), max_ctx = envi("INK_MAX_CTX", 8192 + 512);
+  const int max_tokens = envi("INK_MAX_TOKENS", 1024), max_ctx = envi("INK_MAX_CTX", 8192 + 512);
   if (cmd == "logits" || cmd == "repeat") {
     auto seqs = read_toks(argv[3]);
     const int chunk = atoi(argv[cmd == "logits" ? 5 : 4]);
@@ -91,6 +92,53 @@ int main(int argc, char** argv) {
     fclose(f);
     if (stride) { f = fopen(argv[6], "wb"); fwrite(all.data(), 4, all.size(), f); fclose(f); }
     return 0;
+  }
+  if (cmd == "batch") {
+    // ink_test batch MODEL TOKS CHUNK [NDEC]: every sequence prefilled alone (slot 0), then all together in shared steps
+    // (one slot each, CHUNK rows per sequence per step), then NDEC decode steps of fixed tokens alone vs together. The
+    // logits of each sequence must be byte-identical (batch invariance).
+    auto seqs = read_toks(argv[3]);
+    const int chunk = atoi(argv[4]), ndec = argc > 5 ? atoi(argv[5]) : 4;
+    const int B = (int)seqs.size(), Tn = (int)seqs[0].size();
+    Inkling m(g, ck, B * chunk, B, B, Tn + ndec + chunk + 8);
+    const int Vu = m.cfg.Vu;
+    auto lg = [&](int k) { return std::vector<float>(m.logits.ptr<float>() + (size_t)k * m.cfg.Vu, m.logits.ptr<float>() + (size_t)(k + 1) * m.cfg.Vu); };
+    std::vector<std::vector<std::vector<float>>> solo(B), tog(B);
+    for (int b = 0; b < B; b++) {
+      m.zero_slot(b);
+      for (int p0 = 0; p0 < Tn; p0 += chunk) {
+        const int n = std::min(chunk, Tn - p0);
+        m.set_step(std::vector<int>(seqs[b].begin() + p0, seqs[b].begin() + p0 + n), {p0}, {n}, {b});
+        m.run({n - 1});
+      }
+      solo[b].push_back(lg(0));
+      for (int i = 0; i < ndec; i++) { m.set_step({1000 + 7 * i + b}, {Tn + i}, {1}, {b}); m.run({0}); solo[b].push_back(lg(0)); }
+    }
+    for (int b = 0; b < B; b++) m.zero_slot(b);
+    for (int p0 = 0; p0 < Tn; p0 += chunk) {
+      const int n = std::min(chunk, Tn - p0);
+      std::vector<int> tok, p0s, ns, sl, rows;
+      for (int b = 0; b < B; b++) {
+        tok.insert(tok.end(), seqs[b].begin() + p0, seqs[b].begin() + p0 + n);
+        p0s.push_back(p0); ns.push_back(n); sl.push_back(b); rows.push_back(b * n + n - 1);
+      }
+      m.set_step(tok, p0s, ns, sl);
+      m.run(rows);
+    }
+    for (int b = 0; b < B; b++) tog[b].push_back(lg(b));
+    for (int i = 0; i < ndec; i++) {
+      std::vector<int> tok, p0s, ns(B, 1), sl, rows;
+      for (int b = 0; b < B; b++) { tok.push_back(1000 + 7 * i + b); p0s.push_back(Tn + i); sl.push_back(b); rows.push_back(b); }
+      m.set_step(tok, p0s, ns, sl);
+      m.run(rows);
+      for (int b = 0; b < B; b++) tog[b].push_back(lg(b));
+    }
+    int bad = 0;
+    for (int b = 0; b < B; b++)
+      for (size_t k = 0; k < solo[b].size(); k++)
+        if (memcmp(solo[b][k].data(), tog[b][k].data(), (size_t)Vu * 4)) { bad++; fprintf(stderr, "seq %d step %zu differs\n", b, k); }
+    printf("batch: %s (%d sequences x %zu outputs, chunk %d)\n", bad ? "DIFFERENT" : "byte-identical", B, solo[0].size(), chunk);
+    return bad ? 1 : 0;
   }
   if (cmd == "gen") {
     std::vector<int> ids;
@@ -154,16 +202,21 @@ int main(int argc, char** argv) {
       for (int s = 0; s < B; s++) rows[s] = s;
       double td = 0;
       if (Enc::prof && getenv("INK_PROF_DECODE")) Enc::prof->clear();  // profile the decode steps only
+      double gpu0 = 0;
+      uint64_t d0 = 0;
       for (int i = 0; i < N + 2; i++) {
         std::vector<int> tok(B, 1234 + i);
         m.set_step(tok, pos, ones, slot);
         const double t0 = now();
         m.run(rows);
         if (i >= 2) td += now() - t0;  // two warm-up steps
+        if (i == 1) { gpu0 = m.c.gpu_s; d0 = Enc::dispatches; }
         for (auto& p : pos) p++;
       }
       printf("B=%d ctx=%d: prefill %.1f tok/s (%.2f s per sequence), decode %.2f ms/step = %.1f tok/s per sequence, %.1f aggregate\n",
              B, ctx, (double)B * ctx / tp, tp / B, td / N * 1e3, N / td, (double)B * N / td);
+      printf("  decode: %.0f dispatches/step, GPU busy %.2f ms/step (HY_GPU_TIME=1), wall %.2f\n",
+             (double)(Enc::dispatches - d0) / N, (m.c.gpu_s - gpu0) / N * 1e3, td / N * 1e3);
     }
     if (Enc::prof) {  // PROF_KERNELS=1: GPU ms per kernel name over the whole run (every dispatch alone)
       std::vector<std::pair<double, std::string>> v;
