@@ -400,29 +400,29 @@ kernel void hc_inject_norm(device bfloat* hx [[buffer(0)]], device const bfloat*
 // at every T >= 2 (fewer threadgroups in flight; the weights are cache-resident), 2026-11-01.
 // Weights: QLinear rows (MLX affine, group 64, 4- or 8-bit, xr = flip mask).
 struct HcNdArgs { int H, hc, NR, pend, xr; float eps; };
-template <int BITS>
-inline float hc_dot8(device const uchar* w, int k, threadgroup const bfloat* x, int xr, thread float& sx) {
-  // 8 consecutive weights at column k of row w (bytes), dotted with x[k..k+8); sx = sum of those x
+// 8 values as bytes (u.x = values 0-3, u.y = 4-7, already unflipped) dotted with x[k..k+8); sx = sum of those x.
+// The one float code of every hyper GEMV, whatever the stored width (FN_HC4: 4-bit rows give the widened rows' bytes).
+inline float hc_dot_u2(uint2 u, int k, threadgroup const bfloat* x, thread float& sx) {
   float q = 0, s = 0;
-  if (BITS == 8) {
-    const uint2 u = *(device const uint2*)(w + k) ^ uint2(uint(xr) * 0x01010101u);
 #pragma unroll
-    for (int i = 0; i < 4; i++) {
-      const float a = x[k + i], b = x[k + 4 + i];
-      q += float((u.x >> (8 * i)) & 0xffu) * a + float((u.y >> (8 * i)) & 0xffu) * b;
-      s += a + b;
-    }
-  } else {
-    const uint u = *(device const uint*)(w + k / 2) ^ (uint(xr & 15) * 0x11111111u);
-#pragma unroll
-    for (int i = 0; i < 8; i++) {
-      const float a = x[k + i];
-      q += float((u >> (4 * i)) & 15u) * a;
-      s += a;
-    }
+  for (int i = 0; i < 4; i++) {
+    const float a = x[k + i], b = x[k + 4 + i];
+    q += float((u.x >> (8 * i)) & 0xffu) * a + float((u.y >> (8 * i)) & 0xffu) * b;
+    s += a + b;
   }
   sx = s;
   return q;
+}
+template <int BITS>
+inline float hc_dot8(device const uchar* w, int k, threadgroup const bfloat* x, int xr, thread float& sx) {
+  // 8 consecutive weights at column k of row w (bytes), dotted with x[k..k+8); sx = sum of those x
+  if (BITS == 8) return hc_dot_u2(*(device const uint2*)(w + k) ^ uint2(uint(xr) * 0x01010101u), k, x, sx);
+  // 4-bit (fn-decode 22 Nov): the nibbles spread to bytes, then the 8-bit code (identical bits to the widened copy)
+  const uint v = *(device const uint*)(w + k / 2) ^ (uint(xr & 15) * 0x11111111u);
+  const uint lo = (v & 0x0f0f0f0fu), hi = (v >> 4) & 0x0f0f0f0fu;  // lo bytes: values 0,2,4,6; hi: 1,3,5,7
+  const uint2 u = uint2((lo & 0xffu) | (hi & 0xffu) << 8 | ((lo >> 8) & 0xffu) << 16 | ((hi >> 8) & 0xffu) << 24,
+                        ((lo >> 16) & 0xffu) | ((hi >> 16) & 0xffu) << 8 | (lo >> 24) << 16 | (hi >> 24) << 24);
+  return hc_dot_u2(u, k, x, sx);
 }
 // RPS (HC_RPS, fn-decode 22 Nov): each simdgroup computes RPS output rows (hc_nd) / RPS values of h (hc_um) one after
 // the other with the RPS = 1 code unchanged per output (byte-identical), so fewer threadgroups re-normalise a stream

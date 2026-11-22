@@ -6,11 +6,14 @@
 inline Layer::Hyper Qwen35::load_hyper(const Checkpoint& ck, const std::string& p, bool inject) {
   Layer::Hyper h;
   h.norm = ck.load(g, p + "hc_norm.weight");
-  // 8-bit even with Q4_NATIVE56 (the two-launch kernels read 4/8-bit; these weights are ~3% of a step's bytes)
+  // 8-bit even with Q4_NATIVE56 (the two-launch kernels read 4/8-bit). FN_HC4 (fn-decode 22 Nov): a weight whose parts
+  // are all 4-bit keeps 4 bits (load_qlinear_any's keep), ~60% of the oQ4e hyper weights; hc_dot8<4> gives the widened
+  // copy's bits, so the hyper outputs are unchanged and the step reads ~0.2 GiB less.
   static const bool nhc = knob::i(KN::FN_NATIVE_HC) != 0;  // native copies for hc_ndn / hc_umn (off: slower)
-  if (inject) h.dn = load_qlinear_any(g, ck, {p + "input_mix_weight_down", p + "block_inject_weight"}, 384, true, false, nhc);
-  else h.dn = load_qlinear_any(g, ck, {p + "input_mix_weight_down"}, 384, true, false, nhc);
-  h.up = load_qlinear_any(g, ck, {p + "input_mix_weight_up"}, 0, true, false, nhc);
+  static const bool hc4 = knob::i(KN::FN_HC4) != 0 && !nhc;
+  if (inject) h.dn = load_qlinear_any(g, ck, {p + "input_mix_weight_down", p + "block_inject_weight"}, 384, !hc4, hc4, nhc);
+  else h.dn = load_qlinear_any(g, ck, {p + "input_mix_weight_down"}, 384, !hc4, hc4, nhc);
+  h.up = load_qlinear_any(g, ck, {p + "input_mix_weight_up"}, 0, !hc4, hc4, nhc);
   return h;
 }
 

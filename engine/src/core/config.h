@@ -307,6 +307,7 @@ constexpr double kBig = 1e18;
   X(GDN_FUSE2, Perf, None, Atoi, 1, "", 0, 1, "Flash-Next GDN decode (one row per sequence, no verify): conv+prep and step+out-norm in two launches (gdn_cp1 / gdn_so1)") \
   X(FN_NATIVE_VERIFY, Perf, None, Atoi, 0, "", 0, 1, "Flash-Next: 3-4 row steps (MTP verify) of native-width linears on qmvs (one weight read for all rows) instead of qmm on the widened copy") \
   X(MTP_DVOCAB, Perf, DrafterOnly, Atoi, 0, "", 0, 1 << 20, "MTP drafts from the first N vocabulary rows of the lm_head (drafter-only: outputs unchanged, a draft outside N is rejected); 0 = full vocabulary") \
+  X(FN_HC4, Perf, None, Atoi, 1, "", 0, 1, "Flash-Next: hyper-connection weights whose parts are all 4-bit stay 4-bit (hc_nd4 / hc_um4 spread nibbles to bytes and run the 8-bit float code: byte-identical to the widened copy, half its bytes); 0 = widen every hyper weight to 8 bits") \
   X(FN_NATIVE_HC, Perf, None, Atoi, 0, "", 0, 1, "Flash-Next: hyper-connection kernels on native-width weights (hc_ndn / hc_umn, byte-identical). OFF: Studio FN 2k B=1 +0.6 ms (21 Nov; the runtime-width unpack costs more than the 0.25 GiB it saves)") \
   X(FN_NATIVE_DEC, Perf, None, Atoi, 1, "", 0, 1, "Flash-Next: decode GEMVs (M <= 2) of linears widened to 8 bits read each part at its native 4/5/6 bits (qmvs, byte-identical to qmv8; a native copy of those weights, ~1.5 GiB)") \
   X(QSA_SC_MB, Perf, None, Int, 64, "", 1, 1 << 16, "QSA score scratch (MiB)") \

@@ -293,34 +293,48 @@ kernel void moe_router16(device const bfloat* x [[buffer(0)]], device const bflo
 }
 
 // Softmax over E logits (fp32) and the top-k in descending order, renormalised: one simdgroup (as moe_route).
-inline void moe_topk(device const float* l, int E, int k, uint lane, thread int* idx, thread float* wt) {
+// E <= 512. Register form (fn-decode 22 Nov): every loop over the lane's 16 slots is unrolled with the runtime bound
+// (per) as a predicate and the cleared slot chosen by predicate, so v[] stays in registers (the old runtime trip count
+// and v[who / 32] = -1 kept it in stack memory: ~10 us of every call). Same comparisons, order and arithmetic as
+// before: identical picks and weights. rounds < k makes only picks 0 .. rounds - 1 (the same as a full run's first
+// rounds) and leaves the weights unnormalised.
+inline void moe_topk(device const float* l, int E, int k, uint lane, thread int* idx, thread float* wt, int rounds = -1) {
   constexpr int MAXV = 16;
+  if (rounds < 0) rounds = k;
   float v[MAXV];
   const int per = (E + 31) / 32;
   float mx = -INFINITY;
-  for (int i = 0; i < per; i++) {
+#pragma unroll
+  for (int i = 0; i < MAXV; i++) {
     const int c = i * 32 + lane;
-    v[i] = c < E ? l[c] : -INFINITY;
-    mx = max(mx, v[i]);
+    v[i] = i < per && c < E ? l[c] : -INFINITY;
+    if (i < per) mx = max(mx, v[i]);
   }
   mx = simd_max(mx);
   float sum = 0;
-  for (int i = 0; i < per; i++) { v[i] = exp(v[i] - mx); sum += v[i]; }
+#pragma unroll
+  for (int i = 0; i < MAXV; i++)
+    if (i < per) { v[i] = exp(v[i] - mx); sum += v[i]; }
   sum = simd_sum(sum);
   float tot = 0;
-  for (int j = 0; j < k; j++) {
+  for (int j = 0; j < rounds; j++) {
     float best = -1;
     int bi = 0;
-    for (int i = 0; i < per; i++)
-      if (v[i] > best) { best = v[i]; bi = i * 32 + lane; }
+#pragma unroll
+    for (int i = 0; i < MAXV; i++)
+      if (i < per && v[i] > best) { best = v[i]; bi = i * 32 + lane; }
     const float m = simd_max(best);
     const int who = simd_min(best == m ? bi : 1 << 30);
-    if ((who & 31) == (int)lane) v[who / 32] = -1;
+    const bool mine = (who & 31) == (int)lane;
+#pragma unroll
+    for (int i = 0; i < MAXV; i++)
+      if (mine && i == who / 32) v[i] = -1;
     idx[j] = who;
     wt[j] = m / sum;
     tot += m / sum;
   }
-  for (int j = 0; j < k; j++) wt[j] /= tot;
+  if (rounds == k)
+    for (int j = 0; j < k; j++) wt[j] /= tot;
 }
 
 // Launch 2a (moe_plan, one threadgroup): routing of every row (simdgroup t: softmax + top-k of row t from the router
@@ -767,7 +781,8 @@ kernel void moe_gu2f(device const bfloat* x [[buffer(0)]], device const float* r
   if (sg == 0 && (!shared || tg.x == 0)) {  // one simdgroup per threadgroup routes (moe_topk, fp32)
     int idx[16];
     float wt[16];
-    moe_topk(rlog, p.E, kk, lane, idx, wt);
+    // pick u needs only rounds 0 .. u; threadgroup (0, 0) writes every pick and weight for the down launch
+    moe_topk(rlog, p.E, kk, lane, idx, wt, tg.x == 0 && tg.y == 0 ? kk : shared ? 0 : u + 1);
     if (lane == 0) te = shared ? 0 : idx[u];
     if (tg.x == 0 && tg.y == 0 && lane == 0) {
       for (int j = 0; j < kk; j++) { ridx[j] = idx[j]; rw[j] = wt[j]; }
