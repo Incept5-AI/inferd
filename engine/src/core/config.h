@@ -124,6 +124,8 @@ constexpr double kBig = 1e18;
   X(G5_MMA, Correctness, Exact, Atoi, 16, "", 0, 1 << 20, "GLM-5.3-Flash: g5s_mla_mma prefill attention (hi/lo P) at steps of >= 64 rows, this many simdgroups (16 or 8; 0 = g5s_mla_mq). Default 16 since 21 Nov (user): quality indistinguishable from mq across 11 wide-set runs") \
   X(G5_MMA_P16, Correctness, Approx, Flag, 0, "", 0, 1, "GLM-5.3-Flash g5s_mla_mma: bf16 P instead of the hi/lo split") \
   X(G5_LMQA, Correctness, Exact, Atoi, 1, "", 0, 1, "GLM-5.3-Flash: attention of steps < 64 rows (decode) on LatentMqaDecode (split-K over keys, fp32 S/P/PV, fixed-order combine: byte-deterministic and batch invariant; refactor P19a) instead of g5s_mla_mq (0)") \
+  X(FN_ATTN_P16, Correctness, Approx, Flag, 0, "", 0, 1, "Flash-Next attn_fn (decode / verify rows, QSA tiles): bf16 P instead of the hi/lo split (PPrec HiLo, the exact default since 22 Nov); on in `legacy`") \
+  X(FN_ROUTER_BF16, Correctness, Approx, Flag, 0, "", 0, 1, "Flash-Next prefill (>= FN_ROUTER_GEMM rows): bf16 router logits (the bf16 GEMM) instead of fp32 (split-K GEMM, fp32 out, as decode); on in `legacy`") \
   \
   /* ---- ops / deployment ---- */ \
   X(INFERD_HOME, Ops, None, Str, 0, "", -kBig, kBig, "install directory: build/core.metallib is read from here (default .)") \
@@ -204,6 +206,16 @@ constexpr double kBig = 1e18;
   X(FN_ROUTER_GEMM, Perf, None, Atoi, 64, "", -kBig, kBig, "Flash-Next router as a GEMM from this many rows") \
   X(FN_INJ_NORM, Perf, None, Atoi, 1, "", -kBig, kBig, "Flash-Next fused injection norm") \
   X(FN_FUSE_IPROJ, Perf, None, Atoi, 1, "", -kBig, kBig, "Flash-Next: QSA index projection fused into in_proj") \
+  X(MOE_PLAN_RANK, Perf, None, Atoi, 0, "", 0, 1, "Qwen MoE routing plan: rank-form top-k (moe_plan_rk, meant byte-identical to moe_plan). OFF: Studio FN 2k B=1 11.03 -> 12.95 ms, B=4 18.6 -> 26.9 (21 Nov)") \
+  X(MOE_RPS, Perf, None, Atoi, 2, "", 1, 4, "Qwen MoE one-row gate/up: outputs per simdgroup (moe_gu2r / moe_gu2f; 2: Studio FN 2k B=1 10.56 -> 10.33 ms)") \
+  X(MOE_RPS_DN, Perf, None, Atoi, 1, "", 1, 4, "Qwen MoE down: outputs per simdgroup (moe_dn2r; 1 = moe_dn2). 2 was slower on the Studio (21 Nov)") \
+  X(QSA_UNION_BOUND, Perf, None, Atoi, 1, "", 0, 1, "Flash-Next QSA union tiles: split the keys rows x qsa_dense_end can hold, not the pool capacity (0: the old capacity split)") \
+  X(MOE_FOLD, Perf, None, Atoi, 1, "", 0, 1, "Qwen MoE one-row decode: routing (moe_topk, fp32) folded into the gate/up launch (moe_gu2f), no moe_plan launch") \
+  X(GDN_FUSE2, Perf, None, Atoi, 1, "", 0, 1, "Flash-Next GDN decode (one row per sequence, no verify): conv+prep and step+out-norm in two launches (gdn_cp1 / gdn_so1)") \
+  X(FN_NATIVE_VERIFY, Perf, None, Atoi, 0, "", 0, 1, "Flash-Next: 3-4 row steps (MTP verify) of native-width linears on qmvs (one weight read for all rows) instead of qmm on the widened copy") \
+  X(MTP_DVOCAB, Perf, DrafterOnly, Atoi, 0, "", 0, 1 << 20, "MTP drafts from the first N vocabulary rows of the lm_head (drafter-only: outputs unchanged, a draft outside N is rejected); 0 = full vocabulary") \
+  X(FN_NATIVE_HC, Perf, None, Atoi, 0, "", 0, 1, "Flash-Next: hyper-connection kernels on native-width weights (hc_ndn / hc_umn, byte-identical). OFF: Studio FN 2k B=1 +0.6 ms (21 Nov; the runtime-width unpack costs more than the 0.25 GiB it saves)") \
+  X(FN_NATIVE_DEC, Perf, None, Atoi, 1, "", 0, 1, "Flash-Next: decode GEMVs (M <= 2) of linears widened to 8 bits read each part at its native 4/5/6 bits (qmvs, byte-identical to qmv8; a native copy of those weights, ~1.5 GiB)") \
   X(QSA_SC_MB, Perf, None, Int, 64, "", 1, 1 << 16, "QSA score scratch (MiB)") \
   X(QSA_GATHER, Perf, None, Atoi, 1, "", -kBig, kBig, "QSA gathered attention") \
   X(QSA_GATHER_MAX, Perf, None, Atoi, 128, "", -kBig, kBig, "QSA gathered attention: max sequences") \
@@ -492,7 +504,7 @@ inline const std::vector<PresetSet>& preset_exact() {
       {"KV8", "0"}, {"KV4", "0"}, {"ATTN_IQ", "0"}, {"W4A8", "0"}, {"QA8", "0"}, {"PF8", "0"}, {"MOE_QA8", "0"},
       {"GLM_A8", "0"}, {"GLM_ROUTER_BF16", "0"}, {"STATE_BF16", "0"}, {"ANE_UNITS", "0"}, {"QSA_DENSE", "0"},
       {"FN_ALLOW_LONG", "0"}, {"DS_A8", "0"}, {"DS_A8D", "0"}, {"DS_CED", "0"}, {"DS_ATTN_NAX", "0"}, {"G5_QA8", "0"},
-      {"G5_MMA_P16", "0"}};
+      {"G5_MMA_P16", "0"}, {"FN_ATTN_P16", "0"}, {"FN_ROUTER_BF16", "0"}};
   return p;
 }
 // fast (user decision 21 Nov): exact plus only the options with no measurable cost on the machine class, which are
@@ -504,7 +516,8 @@ inline const std::vector<PresetSet>& preset_fast() {
   static const std::vector<PresetSet> p = {
       {"KV4", "0"}, {"W4A8", "0"}, {"QA8", "0"}, {"PF8", "0"}, {"MOE_QA8", "0"}, {"GLM_A8", "0"},
       {"GLM_ROUTER_BF16", "0"}, {"STATE_BF16", "0"}, {"ANE_UNITS", "0"}, {"QSA_DENSE", "0"}, {"FN_ALLOW_LONG", "0"},
-      {"DS_A8", "0"}, {"DS_A8D", "0"}, {"DS_CED", "0"}, {"DS_ATTN_NAX", "0"}, {"G5_QA8", "0"}, {"G5_MMA_P16", "0"}};
+      {"DS_A8", "0"}, {"DS_A8D", "0"}, {"DS_CED", "0"}, {"DS_ATTN_NAX", "0"}, {"G5_QA8", "0"}, {"G5_MMA_P16", "0"},
+      {"FN_ATTN_P16", "0"}, {"FN_ROUTER_BF16", "0"}};
   return p;
 }
 // legacy: the defaults before 21 Nov (0.4.4's set: KV8, ATTN_IQ, W4A8, QA8 and PF8 by their old auto rules, MOE_QA8,
@@ -512,7 +525,8 @@ inline const std::vector<PresetSet>& preset_fast() {
 // baseline's preset-less `fast` runs to it). GLM-5.3 keeps its old (exact) default under it.
 inline const std::vector<PresetSet>& preset_legacy() {
   static const std::vector<PresetSet> p = {
-      {"W4A8", "1"}, {"QA8", "-1"}, {"PF8", "-1"}, {"MOE_QA8", "1"}, {"ANE_UNITS", "-1"}};
+      {"W4A8", "1"}, {"QA8", "-1"}, {"PF8", "-1"}, {"MOE_QA8", "1"}, {"ANE_UNITS", "-1"}, {"FN_ATTN_P16", "1"},
+      {"FN_ROUTER_BF16", "1"}};
   return p;
 }
 inline const std::vector<PresetSet>* preset_layer(const std::string& n) {

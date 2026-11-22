@@ -584,6 +584,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   // a sequence share one attn_fn tile over the union of their selections, with a per-key row mask (attn_fn MASK).
   // qsa_ustart / qsa_ulen: the step's tiles (host); qsa_ulist / qsa_ucnt: unions; qsa_gmask: mask bytes per key.
   int qsa_umax = 0, qsa_P2 = 0, qsa_nu = 0;
+  int qsa_ulrows = 0;  // the most rows in one union tile this step (bounds the union: rows x qsa_dense_end keys)
   BufRef qsa_ustart, qsa_ulen, qsa_ulist, qsa_ucnt, qsa_gmask;
 
   // GPU copy of one slot's recurrent state (conv + GDN) to another: prefix-cache snapshot and restore.
@@ -938,6 +939,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     }
     tree_batch(h, T);
     qsa_nu = 0;
+    qsa_ulrows = 0;
     if (qsa_nsp && qsa_umax) {  // union tiles: runs of <= 4 consecutive sparse rows of one sequence
       const int* rw = qsa_rows.ptr<int>();
       for (int i = 0; i < qsa_nsp;) {
@@ -945,6 +947,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
         while (n < 4 && i + n < qsa_nsp && rw[i + n] == rw[i] + n && io.tseq.ptr<int>()[rw[i + n]] == io.tseq.ptr<int>()[rw[i]]) n++;
         qsa_ustart.ptr<int>()[qsa_nu] = rw[i];
         qsa_ulen.ptr<int>()[qsa_nu++] = n;
+        qsa_ulrows = std::max(qsa_ulrows, n);
         i += n;
       }
     }

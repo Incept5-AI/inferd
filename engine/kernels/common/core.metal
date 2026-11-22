@@ -319,6 +319,145 @@ GV16(1, 0) GV16(1, 1) GV16(2, 0) GV16(2, 1)
 QV8(1, 0) QV8(1, 1) QV8(1, 2)
 QV8(2, 0) QV8(2, 1) QV8(2, 2)
 
+// Native-width decode GEMV for a fused linear whose parts the loader widened to 8 bits (Flash-Next's oQ4e: 4/5/6-bit
+// parts stacked into one 8-bit in_proj, 21 Nov 2026, fn-decode). Reads each part's packed rows at their own width
+// (segs: one int4 per part {row_end, bits, byte offset, 0}, rows in units of 4) with the widened linear's 64-group
+// scales and biases, and computes EXACTLY qmv8's arithmetic: the 16 values of a lane are extracted as integers
+// and the float code below is qmv8's expression on the same integer values, so the outputs are byte-identical to
+// qmv8 on the widened copy. Unflipped (the native copy is never flipped). grid as qmv8: (ceil(M/R), ceil(N/8)), 64 threads.
+struct SegArgs { int n; };
+// The 16 values of a lane's chunk as integers (values i at bit i * BITS of a little-endian stream; constant shifts).
+template <int BITS>
+inline void qmvs_vals(device const uchar* w, thread uint* q) {
+  constexpr uint MASK = (1u << BITS) - 1;
+  if (BITS == 8) {
+    const uint4 v = *(device const uint4*)w;
+#pragma unroll
+    for (int i = 0; i < 16; i++) q[i] = (v[i / 4] >> (8 * (i % 4))) & 0xffu;
+  } else if (BITS == 4) {
+    const uint2 v = *(device const uint2*)w;
+#pragma unroll
+    for (int i = 0; i < 16; i++) q[i] = (v[i / 8] >> (4 * (i % 8))) & 0xfu;
+  } else {  // 5 / 6 bits: BITS ushorts (2-byte aligned) as two 64-bit words
+    device const ushort* wp = (device const ushort*)w;
+    ulong lo = 0, hi = 0;
+#pragma unroll
+    for (int u = 0; u < BITS; u++) {
+      const ulong v = wp[u];
+      if (u < 4) lo |= v << (16 * u);
+      else hi |= v << (16 * (u - 4));
+    }
+#pragma unroll
+    for (int i = 0; i < 16; i++) {
+      const int b = i * BITS;
+      if (b + BITS <= 64) q[i] = uint(lo >> b) & MASK;
+      else if (b >= 64) q[i] = uint(hi >> (b - 64)) & MASK;
+      else q[i] = uint((lo >> b) | (hi << (64 - b))) & MASK;
+    }
+  }
+}
+template <int BITS, int R, int MODE>
+inline void qmvs_body(device const bfloat* A, device const uchar* wbase, device const bfloat* S, device const bfloat* Bz,
+                      device void* Cv, constant GemmArgs& p, int row0, int m0, uint lane) {
+  constexpr int ROWS = 4, VPT = 16, BLOCK = 32 * VPT;
+  const int M = p.M, N = p.N, K = p.K;
+  const int kg = K / G;
+  const size_t rowb = (size_t)K * BITS / 8;
+  device const uchar* ws = wbase + lane * (VPT * BITS / 8);
+  device const bfloat* sp = S + (size_t)row0 * kg + lane / 4;
+  device const bfloat* bp = Bz + (size_t)row0 * kg + lane / 4;
+  device const bfloat* xp = A + (size_t)m0 * K + lane * VPT;
+  float res[R][ROWS];
+#pragma unroll
+  for (int r = 0; r < R; r++)
+#pragma unroll
+    for (int j = 0; j < ROWS; j++) res[r][j] = 0;
+  for (int k = 0; k < K; k += BLOCK) {
+    if (k + (int)lane * VPT >= K) { ws += BLOCK * BITS / 8; sp += BLOCK / G; bp += BLOCK / G; xp += BLOCK; continue; }
+    float xt[R][VPT], xs[R];
+#pragma unroll
+    for (int r = 0; r < R; r++) {
+      xs[r] = 0;
+      bool ok = m0 + r < M;
+#pragma unroll
+      for (int i = 0; i < VPT; i++) {
+        xt[r][i] = ok ? float(xp[r * K + i]) : 0.f;
+        xs[r] += xt[r][i];
+      }
+    }
+#pragma unroll
+    for (int j = 0; j < ROWS; j++) {
+      if (row0 + j >= N) break;
+      uint qv[16];
+      qmvs_vals<BITS>(ws + (size_t)j * rowb, qv);
+      float s = sp[(size_t)j * kg], b = bp[(size_t)j * kg];
+#pragma unroll
+      for (int r = 0; r < R; r++) {
+        float acc = 0;
+#pragma unroll
+        for (int q = 0; q < 4; q++) {  // qmv8's expression on the same integer values (xr is 0 here)
+          acc += xt[r][4 * q] * float(qv[4 * q]) + xt[r][4 * q + 1] * float(qv[4 * q + 1]) +
+                 xt[r][4 * q + 2] * float(qv[4 * q + 2]) + xt[r][4 * q + 3] * float(qv[4 * q + 3]);
+        }
+        res[r][j] += s * acc + b * xs[r];
+      }
+    }
+    ws += BLOCK * BITS / 8;
+    sp += BLOCK / G;
+    bp += BLOCK / G;
+    xp += BLOCK;
+  }
+#pragma unroll
+  for (int r = 0; r < R; r++) {
+#pragma unroll
+    for (int j = 0; j < ROWS; j++) {
+      float v = simd_sum(res[r][j]);
+      int m = m0 + r, n = row0 + j;
+      if (lane != 0 || m >= M || n >= N) continue;
+      size_t o = (size_t)m * N + n;
+      if (MODE == 2) ((device float*)Cv)[o] = v;
+      else if (MODE == 1) ((device bfloat*)Cv)[o] = bfloat(v + float(((device bfloat*)Cv)[o]));
+      else ((device bfloat*)Cv)[o] = bfloat(v);
+    }
+  }
+}
+template <int R, int MODE>
+kernel void qmvs(device const bfloat* A [[buffer(0)]],
+                 device const uchar* Wn [[buffer(1)]],
+                 device const bfloat* S [[buffer(2)]],
+                 device const bfloat* Bz [[buffer(3)]],
+                 device void* Cv [[buffer(4)]],
+                 constant GemmArgs& p [[buffer(5)]],
+                 device const int4* segs [[buffer(6)]],
+                 constant SegArgs& sa [[buffer(7)]],
+                 uint2 tg [[threadgroup_position_in_grid]],
+                 uint sg [[simdgroup_index_in_threadgroup]],
+                 uint lane [[thread_index_in_simdgroup]]) {
+  const int row0 = tg.y * 8 + sg * 4, m0 = tg.x * R;
+  if (row0 >= p.N) return;
+  int start = 0;
+  for (int i = 0; i < sa.n; i++) {
+    const int4 sd = segs[i];
+    if (row0 < sd.x) {
+      device const uchar* wb = Wn + (size_t)(uint)sd.z + (size_t)(row0 - start) * ((size_t)p.K * sd.y / 8);
+      switch (sd.y) {
+        case 4: qmvs_body<4, R, MODE>(A, wb, S, Bz, Cv, p, row0, m0, lane); return;
+        case 5: qmvs_body<5, R, MODE>(A, wb, S, Bz, Cv, p, row0, m0, lane); return;
+        case 6: qmvs_body<6, R, MODE>(A, wb, S, Bz, Cv, p, row0, m0, lane); return;
+        default: qmvs_body<8, R, MODE>(A, wb, S, Bz, Cv, p, row0, m0, lane); return;
+      }
+    }
+    start = sd.x;
+  }
+}
+#define QVS(R, MODE)                                                                             \
+  template [[host_name("qmvs_r" #R "_m" #MODE)]] kernel void qmvs<R, MODE>(                       \
+      device const bfloat*, device const uchar*, device const bfloat*, device const bfloat*,     \
+      device void*, constant GemmArgs&, device const int4*, constant SegArgs&, uint2, uint, uint);
+QVS(1, 0) QVS(1, 1) QVS(1, 2)
+QVS(2, 0) QVS(2, 1) QVS(2, 2)
+QVS(4, 0) QVS(4, 1) QVS(4, 2)  // FN_NATIVE_VERIFY: 3-4 row verify blocks on native widths
+
 // ---------------------------------------------------------------------------------------------
 // Embedding lookup from a 4-bit table. grid (D/256 groups... ) : one thread per output element.
 struct EmbedArgs { int D; };
@@ -690,6 +829,108 @@ kernel void gdn_out_norm(device const bfloat* y [[buffer(0)]],
   float z = proj[(size_t)b * p.proj_stride + p.conv_dim + hv * p.Dv + tid];
   out[base + tid] = bfloat(nx * (p.sig ? float(bfloat(1.f / (1.f + exp(-z)))) : z / (1.f + exp(-z))));
 }
+
+
+// ---- Flash-Next GDN decode in two launches (fn-decode, 21 Nov 2026): one row per sequence, no verify ----
+// gdn_cp1 = gdn_conv + gdn_prep: threadgroup (c / 128, b) runs the conv of its 128 channels (state update included),
+// then L2-normalises them when they are a q or k head; threadgroup conv_dim / 128 does the gates. Same math and
+// bf16 rounding points as the two kernels. grid (conv_dim / 128 + 1, S), 128 threads (Dk = Dv = 128).
+kernel void gdn_cp1(device const bfloat* proj [[buffer(0)]], device bfloat* conv_state [[buffer(1)]],
+                    device const bfloat* w [[buffer(2)]], device bfloat* out [[buffer(3)]],
+                    device const int* slot [[buffer(4)]], constant GdnArgs& p [[buffer(5)]],
+                    device const bfloat* A_log [[buffer(6)]], device const bfloat* dt_bias [[buffer(7)]],
+                    device float* g_out [[buffer(8)]], device float* beta_out [[buffer(9)]],
+                    uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup float scratch[32];
+  const int b = tg.y, hb = tg.x, c = hb * 128 + tid;
+  if (c >= p.conv_dim) {  // gates
+    for (int i = tid; i < p.Hv; i += 128) {
+      device const bfloat* row = proj + (size_t)b * p.proj_stride + p.conv_dim + p.Hv * p.Dv;
+      float bb = row[i], aa = row[p.Hv + i];
+      beta_out[b * p.Hv + i] = float(bfloat(1.f / (1.f + exp(-bb))));
+      float sp = float(bfloat(aa + float(dt_bias[i])));
+      sp = sp > 20.f ? sp : log(1.f + exp(sp));
+      g_out[b * p.Hv + i] = exp(-exp(float(A_log[i])) * sp);
+    }
+    return;
+  }
+  device bfloat* st = conv_state + (size_t)slot[b] * 3 * p.conv_dim;
+  float s0 = st[c], s1 = st[p.conv_dim + c], s2 = st[2 * p.conv_dim + c];
+  device const bfloat* wc = w + (size_t)c * 4;
+  float w0 = wc[0], w1 = wc[1], w2 = wc[2], w3 = wc[3];
+  float x = proj[(size_t)b * p.proj_stride + c];
+  float y = float(bfloat(w0 * s0 + w1 * s1 + w2 * s2 + w3 * x));
+  const bfloat ys = bfloat(y / (1.f + exp(-y)));
+  st[c] = bfloat(s1);
+  st[p.conv_dim + c] = bfloat(s2);
+  st[2 * p.conv_dim + c] = bfloat(x);
+  device bfloat* o = out + (size_t)b * p.conv_dim;
+  if (hb < 2 * p.Hk) {  // gdn_prep's q / k normalisation
+    const float xv = float(ys);
+    float inv = rsqrt(float(p.Dk));
+    float rms_eps = 1e-6f * inv * inv;
+    float r = rsqrt(tg_sum(xv * xv, scratch, tid, 128) / p.Dk + rms_eps);
+    float scale = hb < p.Hk ? inv * inv : inv;
+    o[c] = bfloat(scale * float(bfloat(xv * r)));
+  } else {
+    o[c] = ys;
+  }
+}
+
+// gdn_so1 = gdn_step + gdn_out_norm: threadgroup (hv, b) of 1,024 threads; simdgroup s owns value rows 4s..4s+3 (the
+// recurrence of gdn_step, state in registers), the rows go to threadgroup memory, then gdn_out_norm's gated RMSNorm.
+template <typename ST>
+kernel void gdn_so1(device const bfloat* conv_out [[buffer(0)]], device const float* g [[buffer(1)]],
+                    device const float* beta [[buffer(2)]], device ST* state [[buffer(3)]],
+                    device const int* slot [[buffer(4)]], constant GdnArgs& p [[buffer(5)]],
+                    device const bfloat* proj [[buffer(6)]], device const bfloat* nw [[buffer(7)]],
+                    device bfloat* out [[buffer(8)]],
+                    uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup bfloat yt[128];
+  threadgroup float scratch[32];
+  const int hv = tg.x, b = tg.y, hk = hv / (p.Hv / p.Hk);
+  constexpr int NPT = 4;
+  device const bfloat* row = conv_out + (size_t)b * p.conv_dim;
+  device const bfloat* q = row + hk * p.Dk;
+  device const bfloat* k = row + p.Hk * p.Dk + hk * p.Dk;
+  const float gg = g[b * p.Hv + hv], bt = beta[b * p.Hv + hv];
+  float kk[NPT], qq[NPT];
+#pragma unroll
+  for (int i = 0; i < NPT; i++) { kk[i] = k[NPT * lane + i]; qq[i] = q[NPT * lane + i]; }
+  for (int r = 0; r < 4; r++) {
+    const int dv = sg * 4 + r;
+    device ST* st = state + (((size_t)slot[b] * p.Hv + hv) * p.Dv + dv) * p.Dk;
+    float s[NPT];
+#pragma unroll
+    for (int i = 0; i < NPT; i++) s[i] = float(st[NPT * lane + i]);
+    float v = row[2 * p.Hk * p.Dk + hv * p.Dv + dv];
+    float kv = 0;
+#pragma unroll
+    for (int i = 0; i < NPT; i++) { s[i] *= gg; kv += s[i] * kk[i]; }
+    kv = simd_sum(kv);
+    float delta = (v - kv) * bt, o = 0;
+#pragma unroll
+    for (int i = 0; i < NPT; i++) { s[i] += kk[i] * delta; o += s[i] * qq[i]; }
+    o = simd_sum(o);
+    if (lane == 0) yt[dv] = bfloat(o);
+#pragma unroll
+    for (int i = 0; i < NPT; i++) st[NPT * lane + i] = ST(s[i]);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float x = tid < (uint)p.Dv ? float(yt[tid]) : 0.f;
+  float rr = rsqrt(tg_sum(x * x, scratch, tid, 1024) / p.Dv + p.eps);
+  if (tid >= (uint)p.Dv) return;
+  float nx = float(bfloat(x * rr * float(nw[tid])));
+  float z = proj[(size_t)b * p.proj_stride + p.conv_dim + hv * p.Dv + tid];
+  out[((size_t)b * p.Hv + hv) * p.Dv + tid] = bfloat(nx * (p.sig ? float(bfloat(1.f / (1.f + exp(-z)))) : z / (1.f + exp(-z))));
+}
+template [[host_name("gdn_so1")]] kernel void gdn_so1<float>(device const bfloat*, device const float*, device const float*,
+    device float*, device const int*, constant GdnArgs&, device const bfloat*, device const bfloat*, device bfloat*, uint2,
+    uint, uint, uint);
+template [[host_name("gdn_so1_s16")]] kernel void gdn_so1<bfloat>(device const bfloat*, device const float*, device const float*,
+    device bfloat*, device const int*, constant GdnArgs&, device const bfloat*, device const bfloat*, device bfloat*, uint2,
+    uint, uint, uint);
 
 // ---------------------------------------------------------------------------------------------
 // MLP activation: h = silu(gate) * up, where gu = [gate (I) | up (I)] per row.

@@ -18,6 +18,19 @@ inline void Qwen35::encode_gdn(Enc& e, Layer& ly, int T, int S, const GdnArgs& g
   // them as empty (seq_len_g) and are not dispatched at all when every sequence is a tree (an empty dispatch still
   // costs a few us: ~400 of them were 1 ms of a tree cycle).
   const BufRef& sl = n_tree ? io.seq_len_g : io.seq_len;
+  // GDN_FUSE2 (fn-decode): one row per sequence, no verify / tree / prefill path: conv + prep and step + out-norm as
+  // two launches (gdn_cp1, gdn_so1) instead of four, same math.
+  static const bool fuse2 = knob::i(KN::GDN_FUSE2) != 0;
+  if (fuse2 && cfg.qwen4 && !verify && !n_tree && !tree_only && !fpf && T == S && cfg.ldk == 128 && cfg.ldv == 128 &&
+      cfg.conv_dim() % 128 == 0) {
+    e.k("gdn_cp1").buf(0, proj).buf(1, conv_state[ly.idx]).buf(2, ly.conv_w).buf(3, conv_out).buf(4, io.slot).args(5, ga)
+        .buf(6, ly.A_log).buf(7, ly.dt_bias).buf(8, gbuf).buf(9, betabuf);
+    e.groups(S3(cfg.conv_dim() / 128 + 1, S), S3(128));
+    e.k(state_bf16 ? "gdn_so1_s16" : "gdn_so1").buf(0, conv_out).buf(1, gbuf).buf(2, betabuf).buf(3, ssm_state[ly.idx])
+        .buf(4, io.slot).args(5, ga).buf(6, proj).buf(7, ly.gdn_norm).buf(8, act);
+    e.groups(S3(cfg.lhv, S), S3(1024));
+    return;
+  }
   if (fpf) {
     e.k("gdn_conv_pf").buf(0, proj).buf(1, conv_state[ly.idx]).buf(2, ly.conv_w).buf(3, co).buf(4, io.slot)
         .args(5, ga).buf(6, io.seq_start).buf(7, io.tseq).buf(8, tx);
