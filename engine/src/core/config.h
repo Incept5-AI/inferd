@@ -332,6 +332,7 @@ constexpr double kBig = 1e18;
   X(DS_PROF, Debug, None, Present, 0, "", 0, 1, "DeepSeek per-section timing") \
   X(HY4_LAYERS, Debug, None, Atoi, 0, "all layers", -kBig, kBig, "Hy4: run only the first N layers") \
   X(HY4_DUMP, Debug, None, Str, 0, "", -kBig, kBig, "Hy4 dump file") \
+  X(HY4_DUMP_LAYER, Debug, None, Atoi, -1, "every layer", -kBig, kBig, "Hy4: HY4_DUMP writes only this 0-based layer's streams") \
   X(HY4_DUMP_LAST, Debug, None, Flag, 0, "", 0, 1, "Hy4: dump the last row only") \
   X(HY4_TEACH, Debug, None, Str, 0, "", -kBig, kBig, "Hy4: teacher-forced residual file") \
   \
