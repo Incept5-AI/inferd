@@ -267,6 +267,7 @@ struct Hy4 {
     moe_op.reserve_sorted(c);
     moe_op.reserve_m1(c, nullptr);
     ihc.reserve(c, std::min(rows, 64));
+    ihc.fuse = knob::on(KN::HY_HC_FUSE);
     const size_t R = rows;
     xc = c.scratch(R * D * 4), xn = c.scratch(R * D * 2), br = c.scratch(R * D * 2), post = c.scratch(R * 16);
     mlp_g = c.scratch(R * inter * 2), mlp_u = c.scratch(R * inter * 2), mlp_a = c.scratch(R * inter * 2);
@@ -348,8 +349,16 @@ struct Hy4 {
     }
   }
   // The layer's kernels into e (Engram rows already in ebl[li]). With HY_HOST_MOE the MoE stops after the router.
-  void layer_enc(Enc& e, int li, const Layer& y, const BufRef& X, const LayerCache& lc, const std::vector<ops::SeqWork>& work) {
+  // pend_in: the previous layer left its last hc_post pending (its output in br, coefficients in post), to be fused into
+  // this layer's first pre; defer_out: leave this layer's last hc_post pending the same way (only inside one encoder,
+  // and only when the caller fuses it next). Both need ihc.fusable(R).
+  void layer_enc(Enc& e, int li, const Layer& y, const BufRef& X, const LayerCache& lc, const std::vector<ops::SeqWork>& work,
+                 bool pend_in = false, bool defer_out = false) {
     const int R = st.R;
+    const bool fz = ihc.fusable(R);
+    if (!fz) pend_in = false;  // the previous layer deferred nothing (fusable depends on R only)
+    else if (pend_in && engram[li]) ihc.post(e, X, br, post, R), pend_in = false;  // Engram mixes into X first
+    auto end_post = [&] { if (!(defer_out && fz)) ihc.post(e, X, br, post, R); };
     const bool gpu_moe = !host_moe();  // <= 8 rows: GPU-planned; larger: GPU-sorted + gathered qmm
     const int Hl = y.sparse ? H : Hswa;
     const BufRef& inv = y.sparse ? inv_sparse : inv_swa;
@@ -363,8 +372,8 @@ struct Hy4 {
             .buf(6, y.e_nk).buf(7, y.e_nq).buf(8, X).buf(9, st.mask).args(10, ea);
         e.groups(S3(R), S3(256));
       }
-      ihc.pre(e, X, y.ahc, xc, post, R);
-      ops::rmsnorm(e, "fbb", xc, y.in_norm, xn, R, D, eps);
+      if (fz) ihc.pre_norm(e, X, y.ahc, xn, post, R, y.in_norm, eps, pend_in ? &br : nullptr);
+      else ihc.pre(e, X, y.ahc, xc, post, R), ops::rmsnorm(e, "fbb", xc, y.in_norm, xn, R, D, eps);
       lmqa.project(g, e, xn, y.at, R);
       lmqa.write(e, lc.lat, y.at, st, inv, Hl);
       ops::KeySet ks;
@@ -377,9 +386,8 @@ struct Hy4 {
         ks.mode = 1, ks.window = window;
       }
       lmqa.attend(g, e, lc.lat, y.at, st, ks, inv, Hl, br);
-      ihc.post(e, X, br, post, R);
-      ihc.pre(e, X, y.fhc, xc, post, R);
-      ops::rmsnorm(e, "fbb", xc, y.post_norm, xn, R, D, eps);
+      if (fz) ihc.pre_norm(e, X, y.fhc, xn, post, R, y.post_norm, eps, &br);
+      else ihc.post(e, X, br, post, R), ihc.pre(e, X, y.fhc, xc, post, R), ops::rmsnorm(e, "fbb", xc, y.post_norm, xn, R, D, eps);
       if (!y.moe) {
         ops::mm(g, e, xn, y.gate.q, mlp_g, R);
         ops::mm(g, e, xn, y.up.q, mlp_u, R);
@@ -388,16 +396,16 @@ struct Hy4 {
         e.threads(S3(inter, R), S3(256));
         ops::mm(g, e, mlp_a, y.down.q, mlp_d, R);
         ops::rmsnorm(e, "bbb", mlp_d, y.fc2_norm, br, R, D, eps);
-        ihc.post(e, X, br, post, R);
+        end_post();
       } else if (gpu_moe && moe_op.m1_ok(y.mo, R)) {
         moe_op.decode_m1(g, e, xn, y.mo, R, br);
-        ihc.post(e, X, br, post, R);
+        end_post();
       } else {
         moe_op.route(g, e, xn, y.mo, R);
         if (gpu_moe) {
           if (R <= ops::MoeOp::kGpuRows) moe_op.experts_gpu(g, e, y.mo, R, br);
           else moe_op.experts_sorted(g, e, y.mo, R, br);
-          ihc.post(e, X, br, post, R);
+          end_post();
         }
       }
     }
@@ -455,7 +463,7 @@ struct Hy4 {
     c.label = "step";
     c.run([&](Enc& e) {
       embed_enc(e, X);
-      for (int i = 0; i < nl_res; i++) layer_enc(e, i, layers[i], X, caches[i], w);
+      for (int i = 0; i < nl_res; i++) layer_enc(e, i, layers[i], X, caches[i], w, i > 0, i + 1 < nl_res);
       if (nheads) heads_enc(e, X, nheads);
     }, nheads == 0);
   }

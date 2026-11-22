@@ -1053,3 +1053,73 @@ kernel void hy_v_gate8(device const float* O [[buffer(0)]], device const uint* k
     }
   }
 }
+
+// ---- Fused iHC for decode-shaped steps (hy4-decode, 21 Nov): the same arithmetic as the unfused kernels, in fewer launches.
+// hy_hcp_part_post: the previous sublayer's hc_post (X[r][i][d] = post[r][i] * br[r][d] + X[r][i][d], written back)
+// applied to this threadgroup's slice, then hy_hcp_part's partials over the updated values. Each X element belongs to
+// exactly one threadgroup, so the update and its read stay inside one threadgroup. grid (16, R), 256 threads.
+kernel void hy_hcp_part_post(device float* X [[buffer(0)]], device const float* fn [[buffer(1)]],
+                             device float* part [[buffer(2)]], constant HyHc& a [[buffer(3)]],
+                             device const bfloat* br [[buffer(4)]], device const float* postc [[buffer(5)]],
+                             uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                             uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+  const int W = 4 * a.D, p = tg.x, r = tg.y, len = W / 16, i0 = p * len;
+  device float* x = X + (size_t)r * W;
+  float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+  float ss = 0;
+  for (int i = i0 + tid; i < i0 + len; i += 256) {
+    const int s = i / a.D, d = i - s * a.D;
+    const float b = float(br[(size_t)r * a.D + d]);
+    const float v = postc[r * 4 + s] * b + x[i];
+    x[i] = v;
+    ss += v * v;
+    for (int j = 0; j < a.M; j++) acc[j] += v * fn[(size_t)j * W + i];
+  }
+  threadgroup float red[8][9];
+  ss = simd_sum(ss);
+  for (int j = 0; j < 8; j++) acc[j] = simd_sum(acc[j]);
+  if (lane == 0) {
+    red[sg][8] = ss;
+    for (int j = 0; j < 8; j++) red[sg][j] = acc[j];
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid < 9) {
+    float t = 0;
+    for (int k = 0; k < 8; k++) t += red[k][tid];
+    part[((size_t)r * 16 + p) * 9 + tid] = t;
+  }
+}
+// hy_hcp_fin_norm: hy_hcp_fin, then the RMSNorm that follows it (hy_rmsnorm "fbb": the same per-thread order of the
+// sum of squares, so the same bits) straight to bf16 xn; the f32 collapse is not written. D <= 4096.
+kernel void hy_hcp_fin_norm(device const float* X [[buffer(0)]], device const float* part [[buffer(1)]],
+                            device const float* base [[buffer(2)]], device const float* scale [[buffer(3)]],
+                            device bfloat* out [[buffer(4)]], device float* post [[buffer(5)]], constant HyHc& a [[buffer(6)]],
+                            device const bfloat* nw [[buffer(7)]], uint r [[threadgroup_position_in_grid]],
+                            uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                            uint sg [[simdgroup_index_in_threadgroup]]) {
+  const int W = 4 * a.D;
+  threadgroup float mix[9];
+  threadgroup float red[8];
+  if (tid < 9) {
+    float t = 0;
+    for (int p = 0; p < 16; p++) t += part[((size_t)r * 16 + p) * 9 + tid];
+    mix[tid] = t;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  device const float* x = X + (size_t)r * W;
+  const float rs = precise::rsqrt(mix[8] / W + a.eps_norm);
+  float pre[4];
+  for (int i = 0; i < 4; i++) pre[i] = sigm((mix[i] * rs) * scale[0] + base[i]) + a.eps_hc;
+  if (a.M == 8 && tid < 4) post[r * 4 + tid] = a.mag * sigm((mix[4 + tid] * rs) * scale[1] + base[4 + tid]) + a.eps_hc;
+  float ov[16];
+  float ss = 0;
+  for (int k = 0, d = tid; d < a.D; d += 256, k++) {
+    float o = 0;
+    for (int i = 0; i < 4; i++) o += pre[i] * x[i * a.D + d];
+    ov[k] = o;
+    ss += o * o;
+  }
+  ss = tg_sum256(ss, red, tid, lane, sg);
+  const float rn = precise::rsqrt(ss / a.D + a.pad2);  // pad2: the RMSNorm's eps
+  for (int k = 0, d = tid; d < a.D; d += 256, k++) out[(size_t)r * a.D + d] = bfloat(float(nw[d]) * (ov[k] * rn));
+}

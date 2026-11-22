@@ -296,6 +296,7 @@ constexpr double kBig = 1e18;
   X(G5_KDA_DV, Perf, None, Atoi, 1, "", -kBig, kBig, "GLM-5.3-Flash KDA value split") \
   X(HY_ENGRAM_PREFETCH, Perf, None, Flag, 1, "", 0, 1, "Hy4: Engram prefetch") \
   X(HY_M1, Perf, None, Flag, 1, "", 0, 1, "Hy4: MoE of decode steps (<= 8 rows) on the decodek kernels (m1_logits / m1_route2 / m1_gu / m1_dn / m1_comb_hy4); 0 = the hy_xm chain") \
+  X(HY_HC_FUSE, Perf, None, Flag, 1, "", 0, 1, "Hy4: decode steps fuse hc_post into the next hc_pre's partials and the RMSNorm into its finish (bit-identical); 0 = separate launches") \
   X(HY_LMQA, Perf, None, Flag, 1, "", 0, 1, "Hy4: decode attention (< HY_MQ_MIN rows) on ops::LatentMqaDecode (split-K, fp32, fixed order); 0 = the old hy_lmqa") \
   \
   /* ---- debug / profiling ---- */ \

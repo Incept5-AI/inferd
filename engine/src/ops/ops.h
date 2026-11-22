@@ -90,6 +90,21 @@ struct Ihc {
     e.k("hy_hc_pre").buf(0, X).buf(1, w.fn).buf(2, w.base).buf(3, w.scale).buf(4, out).buf(5, post).args(6, a);
     e.groups(S3(R), S3(256));
   }
+  // Decode-shaped steps (R <= part_rows, HY_HC_FUSE=1): pre + the RMSNorm after it in two launches (hy_hcp_part or,
+  // with a pending post from the previous sublayer (pend_br = its branch output, coefficients in post),
+  // hy_hcp_part_post; then hy_hcp_fin_norm -> xn bf16). Bits equal post + pre + rmsnorm "fbb".
+  bool fuse = true;
+  bool fusable(int R) const { return fuse && part.buf && R <= part_rows; }
+  void pre_norm(Enc& e, const BufRef& X, const IhcWeights& w, const BufRef& xn, const BufRef& post, int R,
+                const BufRef& nw, float neps, const BufRef* pend_br) const {
+    HyHc a{R, sp.D, 8, 0, sp.eps_norm, sp.eps_hc, sp.mag, neps};
+    if (pend_br) e.k("hy_hcp_part_post").buf(0, X).buf(1, w.fn).buf(2, part).args(3, a).buf(4, *pend_br).buf(5, post);
+    else e.k("hy_hcp_part").buf(0, X).buf(1, w.fn).buf(2, part).args(3, a);
+    e.groups(S3(16, R), S3(256));
+    e.k("hy_hcp_fin_norm").buf(0, X).buf(1, part).buf(2, w.base).buf(3, w.scale).buf(4, xn).buf(5, post).args(6, a)
+        .buf(7, nw);
+    e.groups(S3(R), S3(256));
+  }
   void post(Enc& e, const BufRef& X, const BufRef& br, const BufRef& post, int R) const {
     HyEw a{R, sp.D, 0, 0, 0};
     e.k("hy_hc_post").buf(0, X).buf(1, br).buf(2, post).args(3, a);
