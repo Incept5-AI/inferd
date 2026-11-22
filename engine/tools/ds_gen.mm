@@ -111,19 +111,35 @@ int main(int argc, char** argv) {
       double tdr = 0, tver = 0;
       const double pso_ms0 = g.pso_ms;
       const int pso_n0 = (int)g.pso_created;
+      // DS_EARLY=1 (env while config.h is frozen): drafts behind the verify (Dsv41::after_picks, DsDraft::encode_chain)
+      const bool early = getenv("DS_EARLY") && atoi(getenv("DS_EARLY")) > 0;
+      bool have = false;  // nd: this round's drafts, made by the previous round's chain
+      int nd[8], chained = 0, early_bad = 0;
       while ((int)out[0].size() < N) {
         int d[8], pk[8];
         const double ta = CFAbsoluteTimeGetCurrent();
         const int k = autok ? dd.choose(std::min(dk, dr->W)) : std::min(dk, dr->W);
-        if (k > 0) { dr->draft(s, anchor, P, d); dd.note(out[0].size(), d, dr->W); }
+        if (k > 0) {
+          if (have) { memcpy(d, nd, sizeof nd); chained++; } else dr->draft(s, anchor, P, d);
+          dd.note(out[0].size(), d, dr->W);
+        }
         const double tb = CFAbsoluteTimeGetCurrent();
         std::vector<Dsv41::Item> items{{&s, {anchor}, true}};
         for (int j = 0; j < k; j++) items[0].toks.push_back(d[j]);
+        const bool chain = early && k > 0;
+        if (chain) { dr->reserve(); m.after_picks = [&](Enc& e) { dr->encode_chain(e, s, P, k); }; }
         m.step(items, nullptr, pk);
+        m.after_picks = nullptr;
         int a = 0;
         while (a < k && d[a] == pk[a]) a++;
+        have = chain;
+        if (chain) {
+          const int* er = dr->early_res.ptr<int>();
+          if (er[0] != a || er[1] != pk[a]) { early_bad++; have = false; }
+          memcpy(nd, dr->drafts.ptr<int>(), (size_t)dr->W * 4);
+        }
         m.verify_keep(s, P, a + 1);
-        dr->ingest(s, 0, P, a + 1);
+        if (!chain) dr->ingest(s, 0, P, a + 1);
         tver += CFAbsoluteTimeGetCurrent() - tb; tdr += tb - ta;
         dd.update(k, a, CFAbsoluteTimeGetCurrent() - ta); hist_k[k]++;
         for (int j = 0; j < a; j++) out[0].push_back(d[j]);
@@ -139,7 +155,9 @@ int main(int argc, char** argv) {
       for (int a = 0; a <= dr->W; a++) printf(" %d", hist_a[a]);
       printf("; depth histogram:");
       for (int a = 0; a <= dr->W; a++) printf(" %d", hist_k[a]);
-      printf("; pipelines made in the loop: %d (%.1f ms)\n", (int)g.pso_created - pso_n0, g.pso_ms - pso_ms0);
+      printf("; pipelines made in the loop: %d (%.1f ms)", (int)g.pso_created - pso_n0, g.pso_ms - pso_ms0);
+      if (early) printf("; early: %d rounds took chained drafts, %d chains disagreed with the host", chained, early_bad);
+      printf("\n");
       if (dd.mode == 2) {
         printf("depth table (mode 2): resolved %.1f;", dd.ctot);
         for (int k = 0; k <= dr->W; k++)

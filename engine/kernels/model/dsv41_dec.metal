@@ -209,6 +209,21 @@ kernel void ds_argmax_fin(device const float* pv [[buffer(0)]], device const int
   if (lane == 0) pick[r] = bi;
 }
 
+// ---- DSpark drafts behind the verify (p20-ds, DS_EARLY): right after a verify's picks, on the GPU, the number of
+// drafts they accept (the host's rule: tok[1 + j] == picks[j] in order) and the next pass's block inputs (the bonus pick
+// as anchor at P + acc + 1, noise after it). The host computes the same count from the same picks and checks res[0].
+struct DsEarlyArgs { int k, P, W, noise; };
+kernel void ds_early_accept(device const int* tok [[buffer(0)]], device const int* picks [[buffer(1)]],
+                            device int* dtok [[buffer(2)]], device int* dpos [[buffer(3)]], device int* dposm1 [[buffer(4)]],
+                            device int* anchor [[buffer(5)]], device int* res [[buffer(6)]],
+                            constant DsEarlyArgs& a [[buffer(7)]], uint i [[thread_position_in_grid]]) {
+  int acc = 0;
+  while (acc < a.k && tok[acc + 1] == picks[acc]) acc++;
+  const int b = picks[acc], P1 = a.P + acc + 1;
+  if ((int)i < a.W) { dtok[i] = i == 0 ? b : a.noise; dpos[i] = P1 + (int)i; dposm1[i] = P1 - 1; }
+  if (i == 0) { anchor[0] = b; res[0] = acc; res[1] = b; }
+}
+
 // ---- Fused hyper-connection boundary (p20-ds step 2, TF's mixSums -> prenorm shape): two launches replace
 // ds_hc_mix + ds_hc_collapse + ds_rmsnorm at every sublayer.
 //   ds_mhc_part: grid (S = 4H / 512, rows), 256 threads: the 24 mix dot products and the sum of squares over one

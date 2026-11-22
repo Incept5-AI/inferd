@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <functional>
 #include <map>
 #include <memory>
 #include <vector>
@@ -453,6 +454,10 @@ struct Dsv41 {
   std::unique_ptr<ops::LatentMqaDecode> lmqa;
   BufRef bt_ring, bt_iota, zint, selcnt, candmask, pkv, pki, pks;  // + greedy picks: partials, picks
   std::vector<id<MTLCommandBuffer>> inflight;  // this step's committed, unwaited buffers (DS_COMMIT_EVERY)
+  // DS_EARLY (p20-ds, drafts behind the verify): when set, a DSpark verify step (all_rows items) commits its head and
+  // picks without waiting and encodes this into the next command buffer (picks -> acceptance, drafter ingest and the
+  // next draft pass, all on the GPU); the step then waits for that buffer. Cleared by the caller.
+  std::function<void(Enc&)> after_picks;
   int commit_every = knob::i(KN::DS_COMMIT_EVERY);
   size_t candmask_cap = 0;
   static constexpr int kDsTab = 1 << 16;  // block-table entries: positions < 2M
@@ -1620,6 +1625,10 @@ struct Dsv41 {
         hr += nr;
       }
       pick(lg, false, hr, 0);
+      if (after_picks) {  // DS_EARLY: the verify's buffer runs while the host encodes the chain behind it
+        if (!Enc::prof) { e.end(); [cb commit]; inflight.push_back(cb); cb = [g.queue commandBuffer]; e.restart(cb); }
+        after_picks(e);
+      }
       finish();
       memcpy(picks, pks.ptr<int>(), (size_t)hr * 4);
       picks = nullptr;  // written

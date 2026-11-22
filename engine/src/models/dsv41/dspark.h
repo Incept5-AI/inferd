@@ -355,6 +355,14 @@ struct DsDraft {
     }
     id<MTLCommandBuffer> cb = [g.queue commandBuffer];
     Enc e(g, cb);
+    encode_ingest(e, s, row0, p0, n);
+    e.end();
+    m.commit(cb);
+  }
+  // ingest()'s kernels into the caller's encoder (ipos is written by the host: nothing may be in flight that reads it).
+  void encode_ingest(Enc& e, DsSeq& s, int row0, int p0, int n) {
+    const int H = m.H, D = m.D;
+    for (int i = 0; i < n; i++) ipos.ptr<int>()[i] = p0 + i;
     m.fq8(e, m.taps.at((size_t)row0 * 3 * H * 2), tapq, (size_t)n * 3 * H);
     ds_run_lin(g, e, tapq, main_proj, mainx, n);
     m.norm(e, mainx, main_norm, mainx, n, H);
@@ -367,24 +375,53 @@ struct DsDraft {
       m.fq8(e, m.kv, m.kv, (size_t)n * D);
       m.ring_write(e, m.kv, p0, n, s.dring[st]);
     }
-    e.end();
-    m.commit(cb);
   }
 
   // W drafts after `anchor` (the committed-but-unverified token at position P); out[0 .. W-1].
   void draft(DsSeq& s, int anchor, int P, int* out) {
-    const int H = m.H, D = m.D, NH = m.NH, I = m.c.moe_inter, RK = W * K;
-    const int V = vocab > 0 && vocab < m.V ? vocab & ~63 : m.V;  // DS_DSPARK_VOCAB: a prefix of the head (rows of 64)
     for (int i = 0; i < W; i++) {
       dtok.ptr<int>()[i] = i == 0 ? anchor : noise;
       dpos.ptr<int>()[i] = P + i;
       dposm1.ptr<int>()[i] = P - 1;
     }
     anchor_b.ptr<int>()[0] = anchor;
-    const ops::LmqaPlan lp = m.lmqa->plan(W, m.c.window + W);
-    m.arena_reserve(lp.scratch_bytes + 4 * ((size_t)W * (4 * H / 512 + 1) * 25 * 4 + 256) + 65536);
+    reserve();
     id<MTLCommandBuffer> cb = [g.queue commandBuffer];
     Enc e(g, cb, phases);
+    encode_pass(e, s);
+    e.end();
+    m.commit(cb);
+    memcpy(out, drafts.ptr<int>(), (size_t)W * 4);
+    if (dump) dump_pass(anchor, P, out);
+  }
+  size_t pass_bytes() const {
+    return m.lmqa->plan(W, m.c.window + W).scratch_bytes + 4 * ((size_t)W * (4 * m.H / 512 + 1) * 25 * 4 + 256) + 65536;
+  }
+  void reserve() { m.arena_reserve(pass_bytes()); }  // between steps: the arena never moves under work in flight
+
+  // DS_EARLY (drafts behind the verify, TF #3404's shape): encoded right behind a DSpark verify of [anchor, d1 .. dk] at
+  // P (Dsv41::after_picks): the drafts the verify's picks accept and the bonus (ds_early_accept, the host's rule), the
+  // drafter ingest of all k + 1 verify rows at P .. P + k, then the next pass at P + acc + 1 from the bonus. Rows past
+  // the accepted ones land at positions >= the next anchor's, which no pass reads before they are ingested again when
+  // committed (the ring holds 256 positions, a pass reads the 128 before its anchor). The host reads early_res (the
+  // count, the bonus) and checks them against its own; drafts[] then holds the next round's drafts.
+  BufRef early_res;
+  void encode_chain(Enc& e, DsSeq& s, int P, int k) {
+    if (!early_res.buf) early_res = g.alloc(64);
+    struct { int k, P, W, noise; } a{k, P, W, noise};
+    e.k("ds_early_accept").buf(0, m.tok).buf(1, m.pks).buf(2, dtok).buf(3, dpos).buf(4, dposm1).buf(5, anchor_b)
+        .buf(6, early_res).args(7, a);
+    e.threads(MTLSizeMake(W, 1, 1), MTLSizeMake(32, 1, 1));
+    encode_ingest(e, s, 0, P, k + 1);
+    m.arena_reserve(pass_bytes());  // resets the offset only: reserve() before the step made it large enough
+    encode_pass(e, s);
+  }
+
+  // The pass's kernels: block inputs dtok / dpos / dposm1 / anchor_b already on the GPU; drafts -> drafts[0 .. W-1].
+  void encode_pass(Enc& e, DsSeq& s) {
+    const int H = m.H, D = m.D, NH = m.NH, I = m.c.moe_inter, RK = W * K;
+    const int V = vocab > 0 && vocab < m.V ? vocab & ~63 : m.V;  // DS_DSPARK_VOCAB: a prefix of the head (rows of 64)
+    const ops::LmqaPlan lp = m.lmqa->plan(W, m.c.window + W);
     {
       struct { int H; } a{H};
       e.k("ds_embed4").buf(0, dtok).buf(1, m.embed).buf(2, m.st).args(3, a);
@@ -574,10 +611,11 @@ struct DsDraft {
         }
       }
     }
-    e.end();
-    m.commit(cb);
-    memcpy(out, drafts.ptr<int>(), (size_t)W * 4);
-    if (dump) {  // 'D', anchor, P, W, V, H; drafts [W]; candidates [W, 64] (-1 none); their logits f32 [W, 64]; head rows bf16 [W, H]
+  }
+  void dump_pass(int anchor, int P, const int* out) {
+    const int H = m.H;
+    const int V = vocab > 0 && vocab < m.V ? vocab & ~63 : m.V;
+    {  // 'D', anchor, P, W, V, H; drafts [W]; candidates [W, 64] (-1 none); their logits f32 [W, 64]; head rows bf16 [W, H]
       const int hd[6] = {'D', anchor, P, W, V, H};
       fwrite(hd, 4, 6, dump);
       fwrite(out, 4, W, dump);

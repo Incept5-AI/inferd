@@ -81,6 +81,13 @@ int main(int argc, char** argv) {
     DsDepth sp_depth(sp_mode, knob::i(KN::DS_DSPARK_AUTO_KMAX));
     unsigned long long sp_last = ~0ull;
     size_t sp_hk[9] = {};
+    // DS_EARLY=1 (env while config.h is frozen): drafts behind the verify. A round's verify step encodes the next
+    // round's drafter pass right behind its picks (DsDraft::encode_chain); the next round takes those drafts when it is
+    // the same request at the position the chain drafted for.
+    const bool sp_early = getenv("DS_EARLY") && atoi(getenv("DS_EARLY")) > 0;
+    uint64_t ch_id = 0;
+    int ch_pos = -1, ch_d[8];
+    size_t sp_chained = 0, sp_early_bad = 0;
     printf("ds_server: deepseek_v41 loaded in %.1f s; max_running %d, step_tokens %d, max_ctx %d\n",
            CFAbsoluteTimeGetCurrent() - t0, max_running, step_tokens, max_ctx);
     fflush(stdout);
@@ -245,14 +252,26 @@ int main(int argc, char** argv) {
             DsSeq& s = *r.seq;
             const int anchor = r.out.back(), P = s.pos;
             int d[8], pk[8];
-            if (k > 0) { dr->draft(s, anchor, P, d); sp_depth.note(r.out.size(), d, dr->W); }
+            if (k > 0) {
+              if (ch_id == r.id && ch_pos == P) { memcpy(d, ch_d, sizeof d); sp_chained++; } else dr->draft(s, anchor, P, d);
+              sp_depth.note(r.out.size(), d, dr->W);
+            }
+            ch_pos = -1;
             std::vector<Dsv41::Item> vi{{&s, {anchor}, true}};
             for (int j = 0; j < k; j++) vi[0].toks.push_back(d[j]);
+            const bool chain = sp_early && k > 0;
+            if (chain) { dr->reserve(); m.after_picks = [&](Enc& e) { dr->encode_chain(e, s, P, k); }; }
             m.step(vi, nullptr, pk);
+            m.after_picks = nullptr;
             int a = 0;
             while (a < k && d[a] == pk[a]) a++;
+            if (chain) {
+              const int* er = dr->early_res.ptr<int>();
+              if (er[0] == a && er[1] == pk[a]) { ch_id = r.id; ch_pos = P + a + 1; memcpy(ch_d, dr->drafts.ptr<int>(), (size_t)dr->W * 4); }
+              else sp_early_bad++;
+            }
             m.verify_keep(s, P, a + 1);
-            dr->ingest(s, 0, P, a + 1);
+            if (!chain) dr->ingest(s, 0, P, a + 1);
             sp_rounds++; sp_acc += a; sp_hk[k]++;
             sp_depth.update(k, a, CFAbsoluteTimeGetCurrent() - ta);
             for (int j = 0; j <= a && !r.finished; j++) emit(r, j < a ? d[j] : pk[a]);
@@ -262,6 +281,7 @@ int main(int argc, char** argv) {
                      sp_acc, sp_rounds ? 1.0 + (double)sp_acc / sp_rounds : 0.0);
               printf("ds_server: dspark depth histogram (all requests so far):");
               for (int j = 0; j <= 8; j++) printf(" %zu", sp_hk[j]);
+              if (sp_early) printf("; early: %zu rounds took chained drafts, %zu chains disagreed", sp_chained, sp_early_bad);
               printf("\n");
               fflush(stdout);
               retire(r); running.clear();
