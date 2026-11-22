@@ -17,7 +17,8 @@
 // GLM has no PLE: ids_fix / ids_all / report_ids do nothing.
 // Exactness: drafts only choose which tokens the target verifies; the output is the target's. Verify rows run the
 // target at T = 2 (depth 1); GLM_ROWS2 / GLM_GU_ROWS give those rows the one-row step's bits (glm53-decode, 22 Nov).
-// Context-copy chains (COPY_DRAFT) verify longer blocks, whose kernels are not row-invariant: run with COPY_DRAFT=0.
+// Context-copy chains (COPY_DRAFT) verify longer blocks, whose kernels are not row-invariant: off unless COPY_DRAFT is set
+// (MtpDrafter::copy_ok).
 #pragma once
 #include "../../qwen35.h"
 #include "../../core/config.h"
@@ -45,6 +46,7 @@ struct GlmMtpDrafter final : MtpDrafter {
   GlmMtpDrafter(Gpu& g, Qwen35& m) : g(g), m(m), head(head_of(m)) {
     const int K = knob::user_set(KN::MTP_K) ? knob::i(KN::MTP_K) : 1;  // depth 1 by default for GLM
     block = std::max(2, std::min(kMaxBlock, K + 1));
+    copy_ok = false;  // copy chains verify > 2 rows, whose kernels are not row-invariant (COPY_DRAFT=1 opts in)
     H = m.cfg.hidden;
     const size_t R = m.max_tokens;
     th = g.alloc((size_t)m.n_slots * H * 2);

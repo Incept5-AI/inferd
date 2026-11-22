@@ -563,6 +563,7 @@ struct Scheduler {
       : m(m), mi(m.info()), dc(m.caps()), mcap(m.capacity()), be(be), max_running(max_running), step_tokens(step_tokens),
         snap_margin(snap_margin), drafter(drafter), d(drafter ? drafter->as_block() : nullptr),
         mtp(drafter ? drafter->as_mtp() : nullptr) {
+    if (mtp && !mtp->copy_ok && !knob::user_set(KN::COPY_DRAFT)) copy_on = 0;  // MtpDrafter::copy_ok (GLM-5.3)
     if (drafter) {  // a no-op when the server already sized the verify scratch (spec::make_drafter)
       m.enable_spec(drafter->capture_layers(), drafter->max_block());
       m.set_verify(true);

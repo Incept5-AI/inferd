@@ -14,6 +14,9 @@ struct MtpDrafter : spec::Drafter {
   // uses a fold when the sequence's staged token is the one the GPU assumed (Seq::mtp_fold).
   bool fold = knob::on(KN::MTP_FOLD);
   bool ids_check = knob::on(KN::MTP_IDS_CHECK);
+  // Context-copy chains (COPY_DRAFT) verify blocks longer than the MTP block. false: the target's verify rows are only
+  // exact up to the MTP block (GLM-5.3: T <= 2 under GLM_ROWS2), so COPY_DRAFT defaults to off unless the user sets it.
+  bool copy_ok = true;
   // Host views: [max_tokens] context rows' next tokens (host-filled before the step), and per slot the folded row's
   // argmax (the next cycle's first draft; read after the step).
   virtual int* next_rows() = 0;
