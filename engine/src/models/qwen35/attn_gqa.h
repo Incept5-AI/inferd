@@ -264,16 +264,24 @@ inline void Qwen35::encode_attn(Enc& e, Layer& ly, int T, int S, AttnArgs& aa) {
         const int n = std::min(qsa_umax, qsa_nu - u0);
         const BufRef us = qsa_ustart.at((size_t)u0 * 4), ul = qsa_ulen.at((size_t)u0 * 4);
         struct { int K, ratio, cap; } ua{cfg.qsa_topk, cfg.qsa_ratio, cap};
-        e.k("qsa_union").buf(0, qsa_sel).buf(1, us).buf(2, ul).buf(3, pos).buf(4, qsa_ulist).buf(5, qsa_ucnt).args(6, ua);
-        e.groups(S3(n), S3(1024));
+        static const bool ug2 = knob::i(KN::QSA_UG2) != 0;
+        // c23: steps whose tiles are all one row (plain decode) skip qsa_union; qsa_ugather2 reads qsa_sel directly
+        const bool one = ug2 && qsa_ulrows == 1;
+        if (!one) {
+          e.k("qsa_union").buf(0, qsa_sel).buf(1, us).buf(2, ul).buf(3, pos).buf(4, qsa_ulist).buf(5, qsa_ucnt).args(6, ua);
+          e.groups(S3(n), S3(1024));
+        }
         struct { int ratio, max_blocks, ns, ns2, P, D, nu, cap; } ug{cfg.qsa_ratio, max_blocks, kv_ns(), qsa_ns2, qsa_P2,
                                                                     ly.dh, n, cap};
-        static const bool ug2 = knob::i(KN::QSA_UG2) != 0;
         static const int ug2y = knob::i(KN::QSA_UG2_Y);
         e.k(ug2 ? (kv8 ? "qsa_ugather2_kv8" : "qsa_ugather2") : kv8 ? "qsa_ugather_kv8" : "qsa_ugather").buf(0, kc[ly.idx]).buf(1, vc[ly.idx]).buf(2, ks[ly.idx])
             .buf(3, vs[ly.idx]).buf(4, qsa_gk).buf(5, qsa_gv).buf(6, qsa_gks).buf(7, qsa_gvs).buf(8, us).buf(9, ul)
             .buf(10, qsa_ulist).buf(11, qsa_ucnt).buf(12, io.block_table).buf(13, pos).buf(14, io.tseq).buf(15, qsa_gpos)
             .buf(16, qsa_gflag).buf(17, qsa_gmask).args(18, ug);
+        if (ug2) {
+          struct { int one, K; } oa{one ? 1 : 0, cfg.qsa_topk};
+          e.buf(19, qsa_sel).args(20, oa);
+        }
         if (ug2) {  // c23: 16-byte units, keys grid-strided; a tile holds <= rows x 4 K groups' tokens + its tail span
           const int U = ly.dh * (kv8 ? 1 : 2) / 16, ty = 256 / U;
           const int hold = std::min(tk, std::max(1, qsa_ulrows) * 4 * cfg.qsa_topk + 4 * cfg.qsa_ratio);
