@@ -620,17 +620,27 @@ struct G5Engine {
           e.k(nm).buf(0, xn).buf(1, y.router).buf(2, y.router).buf(3, y.router).buf(4, rlog).buf(5, y.ebias)
               .buf(6, plan).buf(7, ridx).buf(8, rw).buf(9, rw).buf(10, plan).args(11, ma);
           e.groups(S3((E + 3) / 4), S3(256));
-          snprintf(nm, sizeof nm, "m1_gu_%s_n8_r2_b1_pr", m1cfg);  // slots: R x 8 picks, then R shared experts
+          // P19l (same bits): G5_M1_ROUTE, rows > 1 route once in m1_route2 (rank form) instead of every gu threadgroup
+          // replaying the row's top-k; G5_M1_SHR, one shared-expert slot computes every row.
+          static const bool shr_on = knob::i(KN::G5_M1_SHR), rr_on = knob::i(KN::G5_M1_ROUTE);
+          const bool shr = shr_on && R > 1, rr = rr_on && R > 1;
+          const int nsl = shr ? R * K + 1 : R * (K + 1);
+          if (rr) {
+            snprintf(nm, sizeof nm, "m1_route2_%s", m1cfg);
+            e.k(nm).buf(0, rlog).buf(1, y.ebias).buf(2, ridx).buf(3, rw).buf(4, rw).args(5, ma);
+            e.groups(S3(R), S3(256));
+          }
+          snprintf(nm, sizeof nm, "m1_gu_%s_n8_r2_b1_p%s%s", m1cfg, rr ? "x" : "r", shr ? "s" : "");  // slots: R x 8 picks, then the shared expert(s)
           e.k(nm).buf(0, xn).buf(1, xn).buf(2, y.sw_gate.q.wq).buf(3, y.sw_gate.q.s).buf(4, y.sw_gate.q.b)
               .buf(5, y.sw_up.q.wq).buf(6, y.sw_up.q.s).buf(7, y.sw_up.q.b).buf(8, y.gate.q.wq).buf(9, y.gate.q.s)
               .buf(10, y.gate.q.b).buf(11, y.up.q.wq).buf(12, y.up.q.s).buf(13, y.up.q.b).buf(14, rlog)
               .buf(15, y.ebias).buf(16, plan).buf(17, ridx).buf(18, rw).buf(19, rw).buf(20, ag).buf(21, act).args(22, ma);
-          e.groups(S3(MI / 16, R * (K + 1)), S3(256));
-          snprintf(nm, sizeof nm, "m1_dn_%s_n1_r2_b1_pk", m1cfg);
+          e.groups(S3(MI / 16, nsl), S3(256));
+          snprintf(nm, sizeof nm, "m1_dn_%s_n1_r2_b1_pk%s", m1cfg, shr ? "s" : "");
           e.k(nm).buf(0, ag).buf(1, act).buf(2, y.sw_down.q.wq).buf(3, y.sw_down.q.s).buf(4, y.sw_down.q.b)
               .buf(5, y.down.q.wq).buf(6, y.down.q.s).buf(7, y.down.q.b).buf(8, plan).buf(9, ridx).buf(10, yg)
               .buf(11, sh).args(12, ma);
-          e.groups(S3(D / 2, R * (K + 1)), S3(32));
+          e.groups(S3(D / 2, nsl), S3(32));
           const M1Comb ca{R, D};
           if (use_bd) pend = 2;  // folded into the next boundary (or the expand before the head)
           else e.k("m1_comb_hcx_g5").buf(0, X).buf(1, yg).buf(2, sh).buf(3, rw).buf(4, post).buf(5, comb).args(6, ca);

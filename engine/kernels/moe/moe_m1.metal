@@ -339,7 +339,10 @@ inline int plan_members(int z, device const int* plan, constant M1Args& a, threa
 //   for the record.
 // grid (ceil(max(N, SN) / (NSG * RPS)), PICK ? R * (TOPK + 1) : umax + 1), NSG * 32 threads. Routed act [R][TOPK][N];
 // shared acts [R][SN]. Weights unflipped except the shared expert when C::SFLIP.
-template <class C, int NSG, int RPS, int MAXB, int MODE>
+// SH > 1 (PICK modes; refactor P19l): one shared-expert slot runs every row (rows m < R, at most SH) on one pass over
+// the shared weights instead of R slots each reading them; dot2 accumulates each row on its own, so the bits are the
+// same. grid y = R * TOPK + 1 then.
+template <class C, int NSG, int RPS, int MAXB, int MODE, int SH = 1>
 kernel void m1_gu(device const bfloat* x [[buffer(0)]], device const bfloat* xs [[buffer(1)]],
                   device const uchar* GW [[buffer(2)]], device const bfloat* GS [[buffer(3)]], device const bfloat* GZ [[buffer(4)]],
                   device const uchar* UW [[buffer(5)]], device const bfloat* US [[buffer(6)]], device const bfloat* UZ [[buffer(7)]],
@@ -356,20 +359,24 @@ kernel void m1_gu(device const bfloat* x [[buffer(0)]], device const bfloat* xs 
   const int nrouted = PICK ? a.R * C::TOPK : a.umax;
   float ag[RPS * MAXB], au[RPS * MAXB];
   int rows[MAXB], ks[MAXB];
-  if (z >= nrouted) {  // shared expert: PICK one row per slot, plan every row
+  if (z >= nrouted) {  // shared expert: PICK one row per slot (SH > 1: every row), plan every row
     if (n0 >= C::SN) return;
+    constexpr int SM = PICK && SH > 1 ? SH : MAXB;
+    float sag[RPS * SM], sau[RPS * SM];
+    int srows[SM];
 #pragma unroll
-    for (int m = 0; m < MAXB; m++) rows[m] = PICK ? (m == 0 ? z - nrouted : -1) : (m < a.R ? m : -1);
+    for (int m = 0; m < SM; m++)
+      srows[m] = PICK && SH == 1 ? (m == 0 ? z - nrouted : -1) : (m < a.R ? m : -1);
     constexpr int RBY = C::SKI * C::SB / 8, KG = C::SKI / 64;
-    dot2<C::SB, C::SFLIP, C::SKI, RPS, MAXB>(xs, rows, SGW + (size_t)n0 * RBY, SGS + (size_t)n0 * KG, SGZ + (size_t)n0 * KG,
-                                              SUW + (size_t)n0 * RBY, SUS + (size_t)n0 * KG, SUZ + (size_t)n0 * KG, lane, ag, au);
+    dot2<C::SB, C::SFLIP, C::SKI, RPS, SM>(xs, srows, SGW + (size_t)n0 * RBY, SGS + (size_t)n0 * KG, SGZ + (size_t)n0 * KG,
+                                            SUW + (size_t)n0 * RBY, SUS + (size_t)n0 * KG, SUZ + (size_t)n0 * KG, lane, sag, sau);
 #pragma unroll
     for (int j = 0; j < RPS; j++)
 #pragma unroll
-      for (int m = 0; m < MAXB; m++) {
-        if (rows[m] < 0) continue;
-        const float gv = simd_sum(ag[j * MAXB + m]), uv = simd_sum(au[j * MAXB + m]);
-        if (lane == 0) acts[(size_t)rows[m] * C::SN + n0 + j] = swiglu_act<C::ACTS>(gv, uv, a.slim);
+      for (int m = 0; m < SM; m++) {
+        if (srows[m] < 0) continue;
+        const float gv = simd_sum(sag[j * SM + m]), uv = simd_sum(sau[j * SM + m]);
+        if (lane == 0) acts[(size_t)srows[m] * C::SN + n0 + j] = swiglu_act<C::ACTS>(gv, uv, a.slim);
       }
     return;
   }
@@ -451,7 +458,7 @@ kernel void m1_route(device const float* logits [[buffer(0)]], device const floa
 
 // ---- launch 3: down. Slots as launch 2 (PICK: the expert is ridx[r * TOPK + k], written by launch 2). grid
 // (ceil(max(DO, SDO) / (NSG * RPS)), PICK ? R * (TOPK + 1) : umax + 1). y [R][TOPK][DO], ysh [R][SDO] (bf16).
-template <class C, int NSG, int RPS, int MAXB, int MODE>
+template <class C, int NSG, int RPS, int MAXB, int MODE, int SH = 1>  // SH: as m1_gu
 kernel void m1_dn(device const bfloat* act [[buffer(0)]], device const bfloat* acts [[buffer(1)]],
                   device const uchar* DW [[buffer(2)]], device const bfloat* DS [[buffer(3)]], device const bfloat* DZ [[buffer(4)]],
                   device const uchar* SDW [[buffer(5)]], device const bfloat* SDS [[buffer(6)]], device const bfloat* SDZ [[buffer(7)]],
@@ -466,18 +473,22 @@ kernel void m1_dn(device const bfloat* act [[buffer(0)]], device const bfloat* a
   int rows[MAXB], ks[MAXB];
   if (z >= nrouted) {
     if (n0 >= C::SDO) return;
+    constexpr int SM = PICK && SH > 1 ? SH : MAXB;
+    float sacc[RPS * SM];
+    int srows[SM];
 #pragma unroll
-    for (int m = 0; m < MAXB; m++) rows[m] = PICK ? (m == 0 ? z - nrouted : -1) : (m < a.R ? m : -1);
+    for (int m = 0; m < SM; m++)
+      srows[m] = PICK && SH == 1 ? (m == 0 ? z - nrouted : -1) : (m < a.R ? m : -1);
     constexpr int RBY = C::SN * C::SB / 8, KG = C::SN / 64;
-    dot1<C::SB, C::SFLIP, C::SN, RPS, MAXB>(acts, rows, SDW + (size_t)n0 * RBY, SDS + (size_t)n0 * KG,
-                                             SDZ + (size_t)n0 * KG, lane, acc);
+    dot1<C::SB, C::SFLIP, C::SN, RPS, SM>(acts, srows, SDW + (size_t)n0 * RBY, SDS + (size_t)n0 * KG,
+                                           SDZ + (size_t)n0 * KG, lane, sacc);
 #pragma unroll
     for (int j = 0; j < RPS; j++)
 #pragma unroll
-      for (int m = 0; m < MAXB; m++) {
-        if (rows[m] < 0) continue;
-        const float v = simd_sum(acc[j * MAXB + m]);
-        if (lane == 0) ysh[(size_t)rows[m] * C::SDO + n0 + j] = bfloat(v);
+      for (int m = 0; m < SM; m++) {
+        if (srows[m] < 0) continue;
+        const float v = simd_sum(sacc[j * SM + m]);
+        if (lane == 0) ysh[(size_t)srows[m] * C::SDO + n0 + j] = bfloat(v);
       }
     return;
   }
@@ -605,6 +616,26 @@ kernel void m1_thrash(device const float4* x [[buffer(0)]], device float4* y [[b
   M1_SHAPE(CF, cf, 2, 4) M1_SHAPE(CF, cf, 8, 2) M1_SHAPE(CF, cf, 4, 1) M1_SHAPE(CF, cf, 8, 1)
 M1_CFG(CfgG5P, g5p)
 M1_CFG(CfgG5J, g5j)
+// P19l: GLM-5.3-Flash decode shapes with one shared slot for every row
+#define M1_SHR(CF, cf)                                                                                                     \
+  template [[host_name("m1_gu_" #cf "_n8_r2_b1_prs")]] kernel void m1_gu<CF, 8, 2, 1, 3, 8>(                             \
+      device const bfloat*, device const bfloat*, device const uchar*, device const bfloat*, device const bfloat*,      \
+      device const uchar*, device const bfloat*, device const bfloat*, device const uchar*, device const bfloat*,       \
+      device const bfloat*, device const uchar*, device const bfloat*, device const bfloat*, device const float*,       \
+      device const float*, device const int*, device int*, device float*, device float*, device bfloat*, device bfloat*, \
+      constant M1Args&, uint2, uint, uint);                                                                            \
+  template [[host_name("m1_gu_" #cf "_n8_r2_b1_pxs")]] kernel void m1_gu<CF, 8, 2, 1, 2, 8>(                             \
+      device const bfloat*, device const bfloat*, device const uchar*, device const bfloat*, device const bfloat*,      \
+      device const uchar*, device const bfloat*, device const bfloat*, device const uchar*, device const bfloat*,       \
+      device const bfloat*, device const uchar*, device const bfloat*, device const bfloat*, device const float*,       \
+      device const float*, device const int*, device int*, device float*, device float*, device bfloat*, device bfloat*, \
+      constant M1Args&, uint2, uint, uint);                                                                            \
+  template [[host_name("m1_dn_" #cf "_n1_r2_b1_pks")]] kernel void m1_dn<CF, 1, 2, 1, 1, 8>(                              \
+      device const bfloat*, device const bfloat*, device const uchar*, device const bfloat*, device const bfloat*,      \
+      device const uchar*, device const bfloat*, device const bfloat*, device const int*, device const int*,            \
+      device bfloat*, device bfloat*, constant M1Args&, uint2, uint, uint);
+M1_SHR(CfgG5P, g5p)
+M1_SHR(CfgG5J, g5j)
 M1_CFG(CfgHy4, hy4)
 M1_CFG(CfgQ35, q35)
 M1_CFG(CfgQ35F, q35f)

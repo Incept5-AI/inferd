@@ -341,7 +341,8 @@ struct NewK { std::string lg, gu, dn; };
 // mode 0: plan (record only); 1: pick + replay in gu (simdgroup argmax; 3 launches); 2: m1_route + pick (4 launches);
 // 3: pick + rank-form replay by the whole gu threadgroup (3 launches); 4: m1_route2 (rank form) + pick (4 launches)
 static int g_pr_nsg = 8;  // mode 3: gu threadgroups of this many simdgroups (the rank replay needs threads); 0: --gu
-static Shape shape_for(int mode, Shape s) { if (mode == 3 && g_pr_nsg) s.gn = g_pr_nsg; return s; }
+// 5: mode 3 with one shared slot for every row at B > 1 (refactor P19l: m1_gu ..._prs / m1_dn ..._pks)
+static Shape shape_for(int mode, Shape s) { if ((mode == 3 || mode == 5) && g_pr_nsg) s.gn = g_pr_nsg; return s; }
 static NewK new_names(const MCase& c, int B, int mode, const Shape& s0, bool flip) {
   const Shape s = shape_for(mode, s0);
   const bool rep = mode != 0;
@@ -349,8 +350,9 @@ static NewK new_names(const MCase& c, int B, int mode, const Shape& s0, bool fli
   char lg[64], gu[64], dn[64];
   const int mb = rep ? 1 : maxb(B);
   snprintf(lg, sizeof lg, "m1_logits_%s_s%d_b%d", cf.c_str(), s.split, maxb(B));  // mode 0 (plan) has no route since the _r removal
-  snprintf(gu, sizeof gu, "m1_gu_%s_n%d_r%d_b%d%s", cf.c_str(), s.gn, s.gr, mb, (mode == 2 || mode == 4) ? "_px" : mode == 3 ? "_pr" : rep ? "_pk" : "");
-  snprintf(dn, sizeof dn, "m1_dn_%s_n%d_r%d_b%d%s", cf.c_str(), s.dn, s.dr, mb, rep ? "_pk" : "");
+  const bool shr = mode == 5 && B > 1;
+  snprintf(gu, sizeof gu, "m1_gu_%s_n%d_r%d_b%d%s", cf.c_str(), s.gn, s.gr, mb, (mode == 2 || mode == 4) ? "_px" : shr ? "_prs" : (mode == 3 || mode == 5) ? "_pr" : rep ? "_pk" : "");
+  snprintf(dn, sizeof dn, "m1_dn_%s_n%d_r%d_b%d%s", cf.c_str(), s.dn, s.dr, mb, shr ? "_pks" : rep ? "_pk" : "");
   return {lg, gu, dn};
 }
 // parts: 1 logits, 2 gu, 4 dn, 8 combine
@@ -360,7 +362,7 @@ static void enc_new(Enc& e, const MData& d, Bufs& b, int B, int mode, const Shap
   const bool rep = mode != 0;
   const MCase& c = *d.c;
   const int umax = std::min(c.E, B * c.TOPK);
-  const int slots = rep ? B * (c.TOPK + 1) : umax + 1;
+  const int slots = mode == 5 && B > 1 ? B * c.TOPK + 1 : rep ? B * (c.TOPK + 1) : umax + 1;
   const M1Args a{B, umax, c.scale, c.rlim, c.slim, 0};
   const NewK nk = new_names(c, B, mode, s, flip);
   const QWt& sg = flip ? d.sgate_f : d.sgate;
@@ -689,13 +691,13 @@ int main(int argc, char** argv) {
       for (int B : Bs) {
         // kind: 1 new (pick + replay, 3 launches), 4 new-r (route + pick, 4 launches), 2 new-flip (q35, mode 2),
         // 0 new-plan, 3 old
-        std::vector<std::pair<std::string, int>> impls = {{"new", 1}, {"new-r", 4}, {"new-pr", 5}, {"new-rr", 6}};
+        std::vector<std::pair<std::string, int>> impls = {{"new", 1}, {"new-r", 4}, {"new-pr", 5}, {"new-rr", 6}, {"new-prs", 7}};
         if (c.kind == 2) impls.push_back({"new-flip", 2});
         if (with_plan) impls.push_back({"new-plan", 0});
         if (old) impls.push_back({"old", 3});
         for (auto& [nm, kind] : impls) {
           const bool flip = kind == 2, isold = kind == 3;
-          const int mode = kind == 0 ? 0 : kind == 1 ? 1 : kind == 5 ? 3 : kind == 6 ? 4 : 2;
+          const int mode = kind == 0 ? 0 : kind == 1 ? 1 : kind == 5 ? 3 : kind == 6 ? 4 : kind == 7 ? 5 : 2;
           auto chain = [&](Enc& e, Bufs& bb) {
             if (isold) enc_old(e, d, bb, B, false);
             else enc_new(e, d, bb, B, mode, shp, flip);
