@@ -1475,8 +1475,11 @@ struct Dsv41 {
     }
     const int fw = y.egfd[0], fs = y.egfd[1], fb = y.egfd[2];
     __block bool bad = false;
-    dispatch_apply((nid + 255) / 256, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t blk) {  // rows in parallel
-      for (size_t k = blk * 256; k < std::min(nid, blk * 256 + 256); k++) {
+    // rows in parallel. A decode step has 24 ids a layer: one id a block (p20-ds, 22 Nov), so cold rows (fresh text, the
+    // pages not cached) are read concurrently instead of 72 serial preads (~8 ms a served token at 16k).
+    const size_t bs_ = nid <= 1024 ? 1 : 256;
+    dispatch_apply((nid + bs_ - 1) / bs_, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t blk) {
+      for (size_t k = blk * bs_; k < std::min(nid, blk * bs_ + bs_); k++) {
         if (idp[k] < 0) continue;
         const size_t r = (size_t)idp[k];
         if (pread(fw, pw + k * wb, wb, ow + r * wb) != (ssize_t)wb || pread(fs, ps + k * sb, sb, os_ + r * sb) != (ssize_t)sb ||
