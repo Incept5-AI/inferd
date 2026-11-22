@@ -361,6 +361,7 @@ int main(int argc, char** argv) {
       for (int s = 0; s < B; s++) {
         const int T = (int)seqs[s].size();
         m.c.sync();
+        m.engram_s = 0;
         const double t0 = ops::OpCtx::wall();
         int last = 0;
         for (int p0 = 0; p0 < T; p0 += chunk) {
@@ -368,7 +369,6 @@ int main(int argc, char** argv) {
           m.step({{s, p0, n, &seqs[s], &blocks[s]}}, X);
           last = n - 1;
         }
-        if (s == 0) m.engram_s = 0;
         auto lg = m.head(X, last);
         if (s == 0) pf0 = ops::OpCtx::wall() - t0, pfe = m.engram_s;
         gen[s].push_back(argmax(lg));
