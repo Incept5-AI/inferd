@@ -287,6 +287,82 @@ int main(int argc, char** argv) {
     fclose(f);
     return 0;
   }
+  // bench MODEL TOKS NTOK CHUNK BLIST [OUT]: resident model; for each B in BLIST (e.g. 1,4): prefill the first B
+  // sequences of TOKS (each its own blocks, CHUNK rows a step; sequence 0's prefill is timed alone), then 4 warm decode
+  // steps and NTOK timed greedy steps of all B together. One line per B: "bench B=.. ctx=.. prefill .. tok/s ..
+  // decode .. ms/step". OUT.B<b>.txt: the generated ids (prompt's argmax first), one line per sequence (byte gates).
+  if (cmd == "bench" && argc >= 7) {
+    auto seqs0 = read_toks(argv[3]);
+    const int ntok = atoi(argv[4]), chunk = atoi(argv[5]), warm = 4;
+    std::vector<int> Bs;
+    for (const char* p = argv[6]; *p;) { Bs.push_back(atoi(p)); while (*p && *p != ',') p++; if (*p) p++; }
+    int maxB = 0;
+    for (int b : Bs) maxB = std::max(maxB, b);
+    if ((int)seqs0.size() < maxB) {  // fewer sequences than rows: repeat them (same text, separate caches)
+      const size_t n0 = seqs0.size();
+      for (int s = (int)n0; s < maxB; s++) seqs0.push_back(seqs0[s % n0]);
+    }
+    Hy4 m(g, ck);
+    m.load_all(m.L);
+    int maxlen = 0;
+    for (int s = 0; s < maxB; s++) maxlen = std::max(maxlen, (int)seqs0[s].size() + ntok + warm + 1);
+    const int nbs = (maxlen + 31) / 32;
+    m.reserve(std::max(chunk, maxB), maxB, nbs * 32);
+    m.alloc_caches(nbs * maxB);
+    std::vector<std::vector<int>> blocks(maxB, std::vector<int>(nbs));
+    for (int s = 0; s < maxB; s++)
+      for (int b = 0; b < nbs; b++) blocks[s][b] = s * nbs + b;
+    BufRef X = m.c.scratch((size_t)std::max(chunk, maxB) * 4 * m.D * 4);
+    auto argmax = [](const std::vector<float>& v) { return (int)(std::max_element(v.begin(), v.end()) - v.begin()); };
+    for (int B : Bs) {
+      auto seqs = seqs0;
+      std::vector<std::vector<int>> gen(B);
+      double pf0 = 0;
+      for (int s = 0; s < B; s++) {
+        const int T = (int)seqs[s].size();
+        m.c.sync();
+        const double t0 = ops::OpCtx::wall();
+        int last = 0;
+        for (int p0 = 0; p0 < T; p0 += chunk) {
+          const int n = std::min(chunk, T - p0);
+          m.step({{s, p0, n, &seqs[s], &blocks[s]}}, X);
+          last = n - 1;
+        }
+        auto lg = m.head(X, last);
+        if (s == 0) pf0 = ops::OpCtx::wall() - t0;
+        gen[s].push_back(argmax(lg));
+        seqs[s].push_back(gen[s].back());
+      }
+      double t0 = 0;
+      const uint64_t d0 = Enc::dispatches;
+      for (int it = 0; it < warm + ntok; it++) {
+        if (it == warm) m.c.sync(), t0 = ops::OpCtx::wall();
+        std::vector<ops::SeqWork> w;
+        for (int s = 0; s < B; s++) w.push_back({s, (int)seqs[s].size() - 1, 1, &seqs[s], &blocks[s]});
+        m.step(w, X);
+        for (int s = 0; s < B; s++) {
+          gen[s].push_back(argmax(m.head(X, s)));
+          seqs[s].push_back(gen[s].back());
+        }
+      }
+      const double dt = ops::OpCtx::wall() - t0;
+      const int T0 = (int)seqs0[0].size();
+      printf("bench B=%d ctx=%d prefill %.1f tok/s (%.2f s) decode %.2f ms/step %.1f tok/s/seq %.1f tok/s total "
+             "(%d steps, %.0f dispatches/step incl. warm)\n", B, T0, T0 / pf0, pf0, dt * 1e3 / ntok, ntok / dt,
+             B * ntok / dt, ntok, (double)(Enc::dispatches - d0) / (warm + ntok));
+      fflush(stdout);
+      if (argc >= 8) {
+        FILE* f = fopen((std::string(argv[7]) + ".B" + std::to_string(B) + ".txt").c_str(), "w");
+        for (auto& v : gen) {
+          for (int x : v) fprintf(f, "%d ", x);
+          fprintf(f, "\n");
+        }
+        fclose(f);
+      }
+    }
+    m.c.prof_dump("bench");
+    return 0;
+  }
   if (cmd == "engram" && argc >= 6) {
     auto seqs = read_toks(argv[3]);
     Hy4 m(g, ck);
