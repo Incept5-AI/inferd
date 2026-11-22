@@ -280,11 +280,21 @@ kernel void ds_xplan(device const int* ridx [[buffer(0)]], device int* plan [[bu
   }
   plan[0] = ng;
 }
-template <typename T, int group_size, int bits, bool FAST>
-[[kernel]] void ds_xqmv(const device uint32_t* w [[buffer(0)]], const device uint8_t* scales [[buffer(1)]],
-                        const device T* x [[buffer(2)]], const device int* plan [[buffer(3)]], device T* y [[buffer(4)]],
-                        constant DsXArgs& a [[buffer(5)]], uint3 tid [[threadgroup_position_in_grid]],
+// DUAL: two matrices of the same shape on the same x (gate and up) in one launch: grid y covers N / 8 of each; the second
+// half reads w2 / s2 and writes y2. Same per-output arithmetic.
+template <typename T, int group_size, int bits, bool FAST, bool DUAL = false>
+[[kernel]] void ds_xqmv(const device uint32_t* w_ [[buffer(0)]], const device uint8_t* scales_ [[buffer(1)]],
+                        const device T* x [[buffer(2)]], const device int* plan [[buffer(3)]], device T* y_ [[buffer(4)]],
+                        constant DsXArgs& a [[buffer(5)]], const device uint32_t* w2 [[buffer(6)]],
+                        const device uint8_t* s2 [[buffer(7)]], device T* y2 [[buffer(8)]],
+                        uint3 tid_ [[threadgroup_position_in_grid]],
                         uint simd_gid [[simdgroup_index_in_threadgroup]], uint simd_lid [[thread_index_in_simdgroup]]) {
+  const int ny = (a.N + 7) / 8;
+  const bool second = DUAL && (int)tid_.y >= ny;
+  const device uint32_t* w = second ? w2 : w_;
+  const device uint8_t* scales = second ? s2 : scales_;
+  device T* y = second ? y2 : y_;
+  const uint3 tid = uint3(tid_.x, second ? tid_.y - ny : tid_.y, tid_.z);
   const int gi = tid.x;
   if (gi >= plan[0]) return;
   const int ex = plan[1 + 2 * gi], n = plan[2 + 2 * gi];
@@ -350,9 +360,11 @@ template <typename T, int group_size, int bits, bool FAST>
     }
   }
 }
-template [[host_name("ds_xqmv_fast_mxfp4")]] [[kernel]] void ds_xqmv<bfloat16_t, 32, 4, true>(
-    const device uint32_t*, const device uint8_t*, const device bfloat16_t*, const device int*, device bfloat16_t*,
-    constant DsXArgs&, uint3, uint, uint);
-template [[host_name("ds_xqmv_mxfp4")]] [[kernel]] void ds_xqmv<bfloat16_t, 32, 4, false>(
-    const device uint32_t*, const device uint8_t*, const device bfloat16_t*, const device int*, device bfloat16_t*,
-    constant DsXArgs&, uint3, uint, uint);
+#define DS_XQMV_INST(name, fast, dual) \
+  template [[host_name(name)]] [[kernel]] void ds_xqmv<bfloat16_t, 32, 4, fast, dual>( \
+      const device uint32_t*, const device uint8_t*, const device bfloat16_t*, const device int*, device bfloat16_t*, \
+      constant DsXArgs&, const device uint32_t*, const device uint8_t*, device bfloat16_t*, uint3, uint, uint);
+DS_XQMV_INST("ds_xqmv_fast_mxfp4", true, false)
+DS_XQMV_INST("ds_xqmv_mxfp4", false, false)
+DS_XQMV_INST("ds_xqmv2_fast_mxfp4", true, true)
+DS_XQMV_INST("ds_xqmv2_mxfp4", false, true)

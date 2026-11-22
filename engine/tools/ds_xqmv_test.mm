@@ -27,25 +27,29 @@ int main(int argc, char** argv) {
           for (int j = 0; j < 6; j++) ridx.ptr<int>()[r * 6 + j] = ex[j];
         }
         for (int p = 0; p < np; p++) lhs.ptr<uint32_t>()[p] = p / sh.xdiv;
-        double t[2] = {};
-        for (int v = 0; v < 2; v++) {
+        BufRef y2 = g.alloc((size_t)np * N * 2), y3 = g.alloc((size_t)np * N * 2);
+        double t[3] = {};
+        for (int v = 0; v < 3; v++) {
           for (int rep = 0; rep < 2; rep++) {
             const int n = rep ? 20 : 1;
             id<MTLCommandBuffer> cb = [g.queue commandBuffer];
             Enc e(g, cb);
             for (int it = 0; it < n; it++) {
               if (v == 0) mx_gather_qmv(g, e, x, K, W, lhs, ridx, y0, np, dummy);
-              else { ds_xplan_run(e, ridx, plan, np); ds_xqmv_run(e, x, W, plan, y1, np, sh.xdiv); }
+              else if (v == 1) { ds_xplan_run(e, ridx, plan, np); ds_xqmv_run(e, x, W, plan, y1, np, sh.xdiv); }
+              else { ds_xplan_run(e, ridx, plan, np); ds_xqmv2_run(e, x, W, W, plan, y2, y3, np, sh.xdiv); }
             }
             e.end(); [cb commit]; [cb waitUntilCompleted];
             if (rep) t[v] = (cb.GPUEndTime - cb.GPUStartTime) / n * 1e6;
           }
         }
         size_t diff = 0;
-        for (size_t i = 0; i < (size_t)np * N; i++) diff += y0.ptr<uint16_t>()[i] != y1.ptr<uint16_t>()[i];
+        for (size_t i = 0; i < (size_t)np * N; i++)
+          diff += (y0.ptr<uint16_t>()[i] != y1.ptr<uint16_t>()[i]) + (y0.ptr<uint16_t>()[i] != y2.ptr<uint16_t>()[i]) +
+                  (y0.ptr<uint16_t>()[i] != y3.ptr<uint16_t>()[i]);
         fails += diff != 0;
-        printf("%s N %d K %d rows %d (%d pairs): %zu outputs differ; gather %.1f us, xqmv %.1f us\n", diff ? "FAIL" : "ok  ", N, K,
-               R, np, diff, t[0], t[1]);
+        printf("%s N %d K %d rows %d (%d pairs): %zu outputs differ; gather %.1f us, xqmv %.1f us, xqmv2 (both halves) %.1f us\n",
+               diff ? "FAIL" : "ok  ", N, K, R, np, diff, t[0], t[1], t[2]);
       }
     }
     printf("ds_xqmv_test: %d failures\n", fails);

@@ -217,8 +217,7 @@ struct DsDraft {
       if (m.xqmv_rows > 0 && y.w1.bits == 4) {  // each expert once for the block's rows that picked it
         plan = m.tmp(ds_xplan_ints(RK) * 4);
         ds_xplan_run(e, m.ridx, plan, RK);
-        ds_xqmv_run(e, m.xq, y.w1, plan, m.g1, RK, K);
-        ds_xqmv_run(e, m.xq, y.w3, plan, m.u3, RK, K);
+        ds_xqmv2_run(e, m.xq, y.w1, y.w3, plan, m.g1, m.u3, RK, K);
       } else {
         mx_gather_qmv(g, e, m.xq, H, y.w1, rowof3, m.ridx, m.g1, RK, m.dummy);
         mx_gather_qmv(g, e, m.xq, H, y.w3, rowof3, m.ridx, m.u3, RK, m.dummy);

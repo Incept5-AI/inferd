@@ -184,8 +184,18 @@ inline void ds_xplan_run(Enc& e, const BufRef& ridx, const BufRef& plan, int np)
 inline void ds_xqmv_run(Enc& e, const BufRef& x, const MxExperts& W, const BufRef& plan, const BufRef& y, int np, int xdiv) {
   const bool fast = route::RoutePolicy::mx_qmv_fast(W.N, W.K, W.bits);
   struct { int K, N, xdiv, maxg; long wstr, sstr; } a{W.K, W.N, xdiv, np, (long)W.N * W.K * W.bits / 32, (long)W.N * W.K / 32};
-  e.k(fast ? "ds_xqmv_fast_mxfp4" : "ds_xqmv_mxfp4").buf(0, W.w).buf(1, W.s).buf(2, x).buf(3, plan).buf(4, y).args(5, a);
+  e.k(fast ? "ds_xqmv_fast_mxfp4" : "ds_xqmv_mxfp4").buf(0, W.w).buf(1, W.s).buf(2, x).buf(3, plan).buf(4, y).args(5, a)
+      .buf(6, W.w).buf(7, W.s).buf(8, y);
   e.groups(MTLSizeMake(np, (W.N + 7) / 8, 1), MTLSizeMake(32, 2, 1));
+}
+// gate and up (same shape, same x) in one launch
+inline void ds_xqmv2_run(Enc& e, const BufRef& x, const MxExperts& W, const MxExperts& W2, const BufRef& plan, const BufRef& y,
+                         const BufRef& y2, int np, int xdiv) {
+  const bool fast = route::RoutePolicy::mx_qmv_fast(W.N, W.K, W.bits);
+  struct { int K, N, xdiv, maxg; long wstr, sstr; } a{W.K, W.N, xdiv, np, (long)W.N * W.K * W.bits / 32, (long)W.N * W.K / 32};
+  e.k(fast ? "ds_xqmv2_fast_mxfp4" : "ds_xqmv2_mxfp4").buf(0, W.w).buf(1, W.s).buf(2, x).buf(3, plan).buf(4, y).args(5, a)
+      .buf(6, W2.w).buf(7, W2.s).buf(8, y2);
+  e.groups(MTLSizeMake(np, 2 * ((W.N + 7) / 8), 1), MTLSizeMake(32, 2, 1));
 }
 
 // YaRN RoPE "frequencies" (the per-pair divisor of the position) as mlx's YarnRoPE, dims = rope_dim.
@@ -1192,8 +1202,7 @@ struct Dsv41 {
             // several rows: each expert's weights once for every pair that picked it (same per-pair bits as below)
             BufRef plan = tmp(ds_xplan_ints(RK) * 4);
             ds_xplan_run(e, ridx, plan, RK);
-            ds_xqmv_run(e, xe, y.w1, plan, g1, RK, K);
-            ds_xqmv_run(e, xe, y.w3, plan, u3, RK, K);
+            ds_xqmv2_run(e, xe, y.w1, y.w3, plan, g1, u3, RK, K);
             swiglu_routed(iota);
             ds_xqmv_run(e, act, y.w2, plan, dn, RK, 1);
             cinv = &iota;
