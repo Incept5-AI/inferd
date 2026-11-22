@@ -299,6 +299,7 @@ constexpr double kBig = 1e18;
   X(HY_HC_FUSE, Perf, None, Flag, 1, "", 0, 1, "Hy4: decode steps fuse hc_post into the next hc_pre's partials and the RMSNorm into its finish (bit-identical); 0 = separate launches") \
   X(HY_QMVM, Perf, None, Flag, 1, "", 0, 1, "Hy4: decode linears (<= 8 rows) on qmvm (qdot.h rows; q_a / kv_a / gate in one launch); 0 = qmv4/8") \
   X(HY_QMVM_SHAPE, Tool, None, Str, 0, "", -kBig, kBig, "Hy4: qmvm rows per simdgroup, simdgroups (\"2,4\")") \
+  X(HY_QABS4, Perf, None, Flag, 1, "", 0, 1, "Hy4: decode q absorb with the nope reduction split over 4 thread groups (hy_q_absorb4); 0 = hy_q_absorb2") \
   X(HY_LMQA, Perf, None, Flag, 1, "", 0, 1, "Hy4: decode attention (< HY_MQ_MIN rows) on ops::LatentMqaDecode (split-K, fp32, fixed order); 0 = the old hy_lmqa") \
   \
   /* ---- debug / profiling ---- */ \

@@ -1123,3 +1123,46 @@ kernel void hy_hcp_fin_norm(device const float* X [[buffer(0)]], device const fl
   const float rn = precise::rsqrt(ss / a.D + a.pad2);  // pad2: the RMSNorm's eps
   for (int k = 0, d = tid; d < a.D; d += 256, k++) out[(size_t)r * a.D + d] = bfloat(float(nw[d]) * (ov[k] * rn));
 }
+
+// hy_q_absorb4: hy_q_absorb2 with the 192-row nope reduction split over 4 groups of 64 threads (48 rows each), the four
+// partials added in group order (fixed): 4x the threads per (head, row) for decode-sized steps. Same products; another
+// fixed summation order (exact class). grid (H, R), 256 threads. Requires dl == 512 and dn % 4 == 0.
+kernel void hy_q_absorb4(device const bfloat* q [[buffer(0)]], device const uint* kw [[buffer(1)]],
+                         device const bfloat* ks [[buffer(2)]], device const bfloat* kb [[buffer(3)]],
+                         device float* Q [[buffer(4)]], device const int* rpos [[buffer(5)]],
+                         device const float* inv [[buffer(6)]], constant HyMla& a [[buffer(7)]],
+                         uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+  const int h = tg.x, r = tg.y, dq = a.dn + a.dr, KW = a.dl / 8, KG = a.dl / 64;
+  const int t = tid & 63, part = tid >> 6, per = a.dn / 4;
+  device const bfloat* qh = q + ((size_t)r * a.H + h) * dq;
+  device float* o = Q + ((size_t)r * a.H + h) * (a.dl + a.dr);
+  threadgroup float qn[256];
+  threadgroup float red[3][512];
+  for (int i = tid; i < a.dn; i += 256) qn[i] = float(qh[i]);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const int row0 = h * (a.dn + a.dv), g = (t * 8) >> 6;
+  float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+  for (int d = part * per; d < (part + 1) * per; d++) {
+    const size_t row = (size_t)(row0 + d);
+    const uint word = kw[row * KW + t];
+    const float sc = float(ks[row * KG + g]), bi = float(kb[row * KG + g]), x = qn[d];
+    for (int j = 0; j < 8; j++) acc[j] += (sc * float((word >> (4 * j)) & 15u) + bi) * x;
+  }
+  if (part > 0)
+    for (int j = 0; j < 8; j++) red[part - 1][t * 8 + j] = acc[j];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (part == 0) {
+    for (int j = 0; j < 8; j++) {
+      float v = acc[j];
+      v += red[0][t * 8 + j];
+      v += red[1][t * 8 + j];
+      v += red[2][t * 8 + j];
+      o[t * 8 + j] = v;
+    }
+    if (t < a.dr / 2) {
+      const float2 v = rope2(float(qh[a.dn + 2 * t]), float(qh[a.dn + 2 * t + 1]), rpos[r], inv[t]);
+      o[a.dl + 2 * t] = v.x;
+      o[a.dl + 2 * t + 1] = v.y;
+    }
+  }
+}

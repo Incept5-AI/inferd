@@ -197,9 +197,11 @@ class LatentMqa {
     HyMla a = args(R, H, ks, sp.scale);
     HyStep sa = st.args();
     const bool blk = R >= 16;  // prefill: 8 rows per threadgroup (kv_b decoded once per 8 rows)
-    e.k("hy_q_absorb2").buf(0, qb).buf(1, w.kv_b.q.wq).buf(2, w.kv_b.q.s).buf(3, w.kv_b.q.b)
+    static const bool qa4 = knob::on(KN::HY_QABS4);
+    const bool use4 = qa4 && R < mq_min && sp.dl == 512 && sp.dn % 4 == 0;
+    e.k(use4 ? "hy_q_absorb4" : "hy_q_absorb2").buf(0, qb).buf(1, w.kv_b.q.wq).buf(2, w.kv_b.q.s).buf(3, w.kv_b.q.b)
         .buf(4, Q).buf(5, st.rpos).buf(6, inv).args(7, a);
-    e.groups(S3(H, R), S3(64));  // (hy_q_absorb8, 8 rows a threadgroup, measured slower: 64 accumulators)
+    e.groups(S3(H, R), S3(use4 ? 256 : 64));  // (hy_q_absorb8, 8 rows a threadgroup, measured slower: 64 accumulators)
     // Prefill-sized steps: one threadgroup per row for all heads (keys read once per row); decode: LatentMqaDecode
     // (split-K over keys, all heads per key block), or with HY_LMQA=0 the old one-threadgroup-per-(head, row) kernel.
     const bool mq = R >= mq_min && H % 32 == 0 && H <= 64 && sp.width() == 576 && ks.mode != 0;
