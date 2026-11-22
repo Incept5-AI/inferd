@@ -619,8 +619,8 @@ struct G5Engine {
           const int mb = R <= 1 ? 1 : R <= 2 ? 2 : R <= 4 ? 4 : 8;
           const M1Args ma{R, std::min(E, R * K), m.scale_r, m.limit, m.limit, 0};
           char nm[48];
-          snprintf(nm, sizeof nm, "m1_logits_%s_s2_b%d", m1cfg, mb);  // plan / ctr / rsg: unused here
-          e.k(nm).buf(0, xn).buf(1, y.router).buf(2, y.router).buf(3, y.router).buf(4, rlog).buf(5, y.ebias)
+          snprintf(nm, sizeof nm, "m1_logits_%s_s2_b%d%s", m1cfg, mb, y.routerh.buf ? "h" : "");  // plan / ctr / rsg: unused here
+          e.k(nm).buf(0, xn).buf(1, y.routerh.buf ? y.routerh : y.router).buf(2, y.router).buf(3, y.router).buf(4, rlog).buf(5, y.ebias)
               .buf(6, plan).buf(7, ridx).buf(8, rw).buf(9, rw).buf(10, plan).args(11, ma);
           e.groups(S3((E + 3) / 4), S3(256));
           // P19l (same bits): G5_M1_ROUTE, rows > 1 route once in m1_route2 (rank form) instead of every gu threadgroup

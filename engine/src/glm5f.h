@@ -186,6 +186,7 @@ struct Glm5Flash {
     bool linear = false, moe = false;
     BufRef in_norm, post_norm, ahc_fn, ahc_base, ahc_scale, fhc_fn, fhc_base, fhc_scale;
     BufRef ahc_fnh, fhc_fnh;  // bf16 copies of the fn matrices (P19q), empty unless bf16-exact
+    BufRef routerh;           // bf16 copy of the fp32 router (#67 b; m1 decode), empty unless bf16-exact
     QW q, k, v, fa, ga, b, fb, gb, o;          // KDA
     BufRef conv_w, A_log, dt_bias, onorm;
     QW q_a, q_b, kv_a, eq, uo, o_mla;           // MLA
@@ -311,6 +312,7 @@ struct Glm5Flash {
       y.sw_up = load_qw(g, ck, m + "switch_mlp.up_proj");
       y.sw_down = load_qw(g, ck, m + "switch_mlp.down_proj");
       y.router = load_f32(g, ck, m + "gate.weight");
+      if (knob::i(KN::G5_M1)) y.routerh = load_f32_as_b16(g, ck, m + "gate.weight");  // m1_logits_*h (#67 b)
       y.ebias = load_f32(g, ck, m + "gate.e_score_correction_bias");
     } else {
       y.gate = load_qw(g, ck, m + "gate_proj");

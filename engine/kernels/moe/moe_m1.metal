@@ -18,7 +18,8 @@
 
 enum : int { SC_SIGMOID = 0, SC_SOFTMAX = 1 };  // sigmoid(l) + bias, renormalised x scale | softmax, renormalised
 enum : int { ACT_DIV = 0, ACT_MUL = 1 };          // bf16(bf16(g/(1+e^-g)) * u) (GLM, Qwen) | bf16(g * sig(g) * u) (Hy4)
-enum : int { WT_F32 = 0, WT_BF16 = 1, WT_Q8 = 2 };  // router weight type
+enum : int { WT_F32 = 0, WT_BF16 = 1, WT_Q8 = 2, WT_F32H = 3 };  // router weight type; WT_F32H: an fp32 router whose
+// values are all bf16-exact, stored bf16 (half the bytes) and read in WT_F32's order: the same operands, the same bits (#67)
 
 // Per-model shapes. KI/N: routed expert input/intermediate width; GES: rows per expert in the gate (and up) stack (N:
 // separate gate and up stacks; 2N: one [E][2N][KI] stack, up = rows N..2N-1); DO: routed output width. S*: the shared
@@ -230,10 +231,11 @@ inline void logit_dot(device const bfloat* x, device const void* W, device const
   const int k0 = part * KP;
 #pragma unroll
   for (int m = 0; m < MAXB; m++) acc[m] = 0.f;
-  if (WT == WT_F32) {
+  if (WT == WT_F32 || WT == WT_F32H) {
     device const float* w = (device const float*)W + (size_t)n * C::D + k0 + lane * 4;
+    device const bfloat* wh = (device const bfloat*)W + (size_t)n * C::D + k0 + lane * 4;
     for (int i = 0; i < KP; i += 128) {
-      const float4 wv = *(device const float4*)(w + i);
+      const float4 wv = WT == WT_F32H ? float4(*(device const bfloat4*)(wh + i)) : *(device const float4*)(w + i);
 #pragma unroll
       for (int m = 0; m < MAXB; m++) {
         if (m >= R) break;
@@ -283,7 +285,7 @@ inline void logit_dot(device const bfloat* x, device const void* W, device const
   }
 }
 
-template <class C, int SPLIT, int MAXB>
+template <class C, int SPLIT, int MAXB, int WTO = -1>  // WTO: the router's storage when it differs from C::WT (WT_F32H)
 kernel void m1_logits(device const bfloat* x [[buffer(0)]], device const void* W [[buffer(1)]],
                       device const bfloat* WS [[buffer(2)]], device const bfloat* WZ [[buffer(3)]],
                       device float* logits [[buffer(4)]], device const float* bias [[buffer(5)]],
@@ -296,7 +298,7 @@ kernel void m1_logits(device const bfloat* x [[buffer(0)]], device const void* W
   threadgroup float partial[8][MAXB];
   const int n = (int)tg * RPT + (int)sg / SPLIT, part = (int)sg % SPLIT;
   float acc[MAXB];
-  if (n < C::LS) logit_dot<C, C::WT, SPLIT, MAXB>(x, W, WS, WZ, n, part, a.R, lane, acc);
+  if (n < C::LS) logit_dot<C, WTO < 0 ? C::WT : WTO, SPLIT, MAXB>(x, W, WS, WZ, n, part, a.R, lane, acc);
 #pragma unroll
   for (int m = 0; m < MAXB; m++) {
     const float v = simd_sum(n < C::LS ? acc[m] : 0.f);
@@ -636,6 +638,15 @@ M1_CFG(CfgG5J, g5j)
       device bfloat*, device bfloat*, constant M1Args&, uint2, uint, uint);
 M1_SHR(CfgG5P, g5p)
 M1_SHR(CfgG5J, g5j)
+// #67: GLM-5.3-Flash's fp32 router stored bf16 (every value bf16-exact): m1_logits_<cfg>_s<S>_b<B>h
+#define M1_LOGH(CF, cf, S, B)                                                                                              \
+  template [[host_name("m1_logits_" #cf "_s" #S "_b" #B "h")]] kernel void m1_logits<CF, S, B, WT_F32H>(                \
+      device const bfloat*, device const void*, device const bfloat*, device const bfloat*, device float*,              \
+      device const float*, device int*, device int*, device float*, device float*, device int*,                         \
+      constant M1Args&, uint, uint, uint, uint, uint);
+#define M1_LOGHS(CF, cf) M1_LOGH(CF, cf, 2, 1) M1_LOGH(CF, cf, 2, 2) M1_LOGH(CF, cf, 2, 4) M1_LOGH(CF, cf, 2, 8)
+M1_LOGHS(CfgG5P, g5p)
+M1_LOGHS(CfgG5J, g5j)
 M1_CFG(CfgHy4, hy4)
 M1_CFG(CfgQ35, q35)
 M1_CFG(CfgQ35F, q35f)
