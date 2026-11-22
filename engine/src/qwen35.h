@@ -1327,9 +1327,13 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
       return;
     }
     rmsnorm_for(e, x, ly.post_norm, xn, T, H, ly.gate_up);
-    gemm(e, xn, ly.gate_up, proj, T, 0);
+    // QMMT_GLU: silu(gate) * up in the gate_up epilogue (tile-major prefill steps; same bits as gemm + silu_mul)
+    const bool glu = !cfg.gemma && on("gemm") && on("act") && !(lin.fuse_a8 && lin.w4a8_route(ly.down, T)) &&
+                     ly.gate_up.N == 2 * cfg.inter && lin.glu(e, xn, ly.gate_up, act, T);
+    if (!glu) gemm(e, xn, ly.gate_up, proj, T, 0);
     ActArgs aca{cfg.inter};
-    if (cfg.gemma) {
+    if (glu) {
+    } else if (cfg.gemma) {
       e.k("gelu_mul").buf(0, proj).buf(1, act).args(2, aca);
       e.threads(S3(cfg.inter, T), S3(256));
     } else if (on("act") && lin.fuse_a8 && lin.w4a8_route(ly.down, T) && cfg.inter % 64 == 0) {

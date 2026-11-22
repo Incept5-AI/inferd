@@ -23,6 +23,14 @@ constant bool qmmt_add_v = is_function_constant_defined(qmmt_add) && qmmt_add;
 // bits are unchanged
 constant bool qmmt_swz [[function_constant(44)]];
 constant bool qmmt_swz_v = is_function_constant_defined(qmmt_swz) && qmmt_swz;
+// QMMT_GLU (session 6, Splash's `_g` epilogue): the gate_up linear ([gate; up] rows, N = 2I) writes silu(gate) * up
+// straight into the [M, I] activation. A threadgroup takes 32 gate rows (c..c+31, simdgroup column 0) and the matching
+// 32 up rows (I+c.., column 1); the gate simdgroup hands its bf16-rounded tile to its up partner through threadgroup
+// memory in fragment order, and the up simdgroup applies silu_mul's exact expression (kernels/common/core.metal). Every
+// accumulator keeps MLX's K order and op shape, so the bits equal the gate_up store followed by silu_mul. 32-row tiles
+// (not t64), N % 64 == 0, BN 64.
+constant bool qmmt_glu [[function_constant(45)]];
+constant bool qmmt_glu_v = is_function_constant_defined(qmmt_glu) && qmmt_glu;
 
 template <
     typename T,
@@ -86,11 +94,16 @@ struct TiledBlockLoader {
         bi(n_reads* thread_idx / BCOLS_PACKED),
         bj((n_reads * thread_idx) % BCOLS_PACKED),
         dst(dst_ + bi * dst_ld + bj * pack_factor),
-        src(src_ + row_off(y_col + bi, src_ld / group_size, N_) + bj * bytes_per_pack),
-        scales(scales_ + srow_off(y_col + bi, src_ld / group_size, N_) - (size_t)y_col * (src_ld / group_size)),
-        biases(biases_ + srow_off(y_col + bi, src_ld / group_size, N_) - (size_t)y_col * (src_ld / group_size)),
+        src(src_ + row_off(rmap(y_col, bi, N_), src_ld / group_size, N_) + bj * bytes_per_pack),
+        scales(scales_ + srow_off(rmap(y_col, bi, N_), src_ld / group_size, N_) - (size_t)y_col * (src_ld / group_size)),
+        biases(biases_ + srow_off(rmap(y_col, bi, N_), src_ld / group_size, N_) - (size_t)y_col * (src_ld / group_size)),
         s_step(qmmt_t64_v ? (y_col + bi < (N_ & ~63) ? 64 : 32) : qmmt_st_v ? 32 : 1) {
     static_assert(BCOLS == group_size && group_size == 64 && bits == 4 && reduction_dim == 1, "tile-major: BK = group = 64, 4-bit");
+  }
+  // weight row of tile row bi (QMMT_GLU: rows 0..31 gate c + bi, rows 32..63 up I + c + bi - 32, with y_col = c)
+  static int rmap(int y_col, int bi, int N) {
+    if (qmmt_glu_v) return bi < 32 ? y_col + bi : N / 2 + y_col + bi - 32;
+    return y_col + bi;
   }
   // element offset of row n's group-0 scale (t64: tile-major scales, [(n / 64 * kg + g) * 64 + n % 64], tail [n64 * kg +
   // g * 32 + n - n64]; else MLX's [n * kg + g])
@@ -223,14 +236,15 @@ METAL_FUNC void qmmt_nax_tgp_impl(
   const int K_w = LDW * bytes_per_pack / pack_factor;
   const int K_g = LDW / group_size;
   const int y_row = tid.y * BM;
-  const int y_col = tid.x * BN;
+  const int y_col = qmmt_glu_v ? tid.x * 32 : tid.x * BN;
+  const int ldy = qmmt_glu_v ? N / 2 : N;  // QMMT_GLU: the output is the [M, I] activation
 
   auto wl = (const device uint8_t*)w;
 
   x += y_row * static_cast<int64_t>(LDX);
   scales += y_col * K_g;
   biases += y_col * K_g;
-  y += y_row * static_cast<int64_t>(N) + y_col;
+  y += y_row * static_cast<int64_t>(ldy) + y_col;
 
   // Make the weight loader
   loader_w_t loader_w(wl, scales, biases, LDW, Ws, simd_gid, simd_lid, y_col, N);
@@ -307,6 +321,31 @@ METAL_FUNC void qmmt_nax_tgp_impl(
 
       // Store results to device memory
       threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (qmmt_glu_v) {
+        // gate simdgroup (column 0) -> threadgroup memory (bf16, fragment order) -> its up partner (column 1)
+        threadgroup T* G = Ws + (simd_gid / WN) * (Dtile.kNumFrags * Dtile.kElemsPerFrag * 32);
+        const bool gate = (simd_gid % WN) == 0;
+        if (gate) {
+          STEEL_PRAGMA_UNROLL
+          for (short f = 0; f < Dtile.kNumFrags; ++f)
+            STEEL_PRAGMA_UNROLL
+            for (short i = 0; i < Dtile.kElemsPerFrag; ++i)
+              G[(f * Dtile.kElemsPerFrag + i) * 32 + simd_lid] = T(Dtile.val_frags[f][i]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (gate) return;
+        STEEL_PRAGMA_UNROLL
+        for (short f = 0; f < Dtile.kNumFrags; ++f)
+          STEEL_PRAGMA_UNROLL
+          for (short i = 0; i < Dtile.kElemsPerFrag; ++i) {
+            const float g = float(G[(f * Dtile.kElemsPerFrag + i) * 32 + simd_lid]);
+            const float u = float(T(Dtile.val_frags[f][i]));
+            Dtile.val_frags[f][i] = float(T(float(T(g / (1.f + exp(-g)))) * u));
+          }
+        if constexpr (kAlignedM.value) Dtile.store(y + tm * ldy, ldy);
+        else Dtile.store_safe(y + tm * ldy, ldy, short2(SN, sgp_sm));
+        return;
+      }
       if (qmmt_add_v) {
         NAXTile<AccumType, TM, TN> Ctile;
         if constexpr (kAlignedM.value && kAlignedN.value) Ctile.load(y + tm * N + tn, N);

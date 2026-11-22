@@ -447,6 +447,22 @@ struct LinearOps : route::RoutePolicy {
     fprintf(stderr, "inferd: WXA16_TILED: %d linears moved tile-major, %d of them in 64-row tiles (scratch %.2f GiB, released)\n", n,
             n64, mx / 1073741824.0);
   }
+  // QMMT_GLU: the gate_up linear ([gate; up], N = 2I) with silu(gate) * up in qmmt's epilogue, into C = [M, I]. Returns
+  // false (nothing encoded) when the step does not take qmmt or the layout does not fit; the caller then runs gemm +
+  // silu_mul. Same bits as that pair.
+  bool glu(Enc& e, const BufRef& A, const QLinear& W, const BufRef& C, int M) {
+    static const int on = knob::i(KN::QMMT_GLU);
+    static const int ptm = knob::i(KN::WXA16T_PTM), rmax = knob::i(KN::WXA16T_RMAX);
+    static const int qbm = knob::i(KN::QMMT_BM), qswz = knob::i(KN::QMMT_SWZ);
+    if (!on || !W.tiled || W.t64 || W.ldk || W.bits != 4 || W.N % 64 || !(M > rmax && ptm == 0)) return false;
+    flush_split(e);
+    const int bm = M <= 32 ? 32 : qbm >= 128 && M >= 128 ? 128 : 64;
+    char qn[48];
+    snprintf(qn, sizeof qn, "qmmt_b4_bm%d_altrue", bm);
+    e.k(g.pso_fc(qn, {{40, false}, {41, false}, {42, W.stile}, {43, false}, {44, qswz != 0}, {45, true}})).buf(0, W.wq).buf(1, W.s).buf(2, W.b).buf(3, A).buf(4, C).args(5, W.K).args(6, W.N).args(7, M).args(8, 0);
+    e.groups(S3(W.N / 64, (M + bm - 1) / bm), S3(128));
+    return true;
+  }
   void wxa16t(Enc& e, const BufRef& A, const QLinear& W, const BufRef& C, int M, int mode) {
     const int kg = W.K / 64;
     // group sums for up to max_tokens rows x 1,024 groups, allocated once (a reallocation mid-step would free a
