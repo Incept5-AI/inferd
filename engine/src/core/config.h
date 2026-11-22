@@ -411,6 +411,12 @@ constexpr double kBig = 1e18;
   X(HY_HC_FUSE, Perf, None, Flag, 1, "", 0, 1, "Hy4: decode steps fuse hc_post into the next hc_pre's partials and the RMSNorm into its finish (bit-identical); 0 = separate launches") \
   X(HY_QMVM, Perf, None, Flag, 1, "", 0, 1, "Hy4: decode linears (<= 8 rows) on qmvm (qdot.h rows; q_a / kv_a / gate in one launch); 0 = qmv4/8") \
   X(HY_QMVM_SHAPE, Tool, None, Str, 0, "", -kBig, kBig, "Hy4: qmvm rows per simdgroup, simdgroups (\"2,4\")") \
+  X(HY_QMVM_MAX, Perf, None, Atoi, 8, "", 1, kBig, "Hy4: the largest step (rows) whose linears run on qmvm (a row's bits as at B = 1); larger steps: MLX's NAX qmm") \
+  X(HY_QMVM_YSPLIT, Perf, None, Atoi, 1 << 30, "", 1, kBig, "Hy4: from this many rows qmvm gives each group of HY_QMVM_MPS rows its own threadgroup row (same bits)") \
+  X(HY_QMVM_MPS, Perf, None, Atoi, 4, "", 4, 8, "Hy4: qmvm rows per pass over the weights (4 or 8; same bits)") \
+  X(HY_M1_MAX, Perf, None, Atoi, 8, "", 0, kBig, "Hy4: the largest step (rows) whose MoE runs on the m1 kernels (a row's bits as at B = 1); larger: router + GPU-sorted gathered qmm") \
+  X(HY_M1_SH, Perf, None, Atoi, 1, "", 1, 16, "Hy4: m1 shared expert, one slot per this many rows (1, 2, 4, 8, 16; same bits)") \
+  X(HY_PF_MIN, Correctness, Exact, Atoi, 16, "", 1, kBig, "Hy4: steps of at least this many rows attend in HY_PF_C chunks (prefill rows get other bits than decode rows)") \
   X(HY_QABS4, Perf, None, Flag, 1, "", 0, 1, "Hy4: decode q absorb with the nope reduction split over 4 thread groups (hy_q_absorb4); 0 = hy_q_absorb2") \
   X(HY_ABS_MM, Perf, None, Atoi, 16, "", 0, kBig, "Hy4: q absorb / v un-absorb + gate as tiled fp32 GEMMs per head from this many rows (0 = the per-row kernels)") \
   X(HY_IDX_F32, Correctness, None, Flag, 0, "", 0, 1, "Hy4: indexer q projection / head weights / token keys kept in fp32 (the reference's precision; test arm)") \

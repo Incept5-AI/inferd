@@ -138,6 +138,7 @@ class LatentMqa {
   std::unique_ptr<LatentMqaDecode> dec_sp, dec_sw;
   BufRef dscr, zcnt;
   int dec_rows = 0, dec_window = 0, mq_min = 16;
+  int amm_min = -1;  // HY_ABS_MM (read at the first attend; a bench may set it)
   int idx_group_topk = 512;  // the sparse layers' key list: <= 4 x group_topk keys (dense rows: <= 4 x group_topk too)
   void reserve_decode(OpCtx& c, int Hs, int Hw, int window, int max_sparse_keys) {
     // Every row count on LatentMqaDecode by default (prefill too: 16k prefill 1,070 -> 1,197 tok/s, 21 Nov hold X), so a
@@ -201,7 +202,7 @@ class LatentMqa {
     const bool blk = R >= 16;  // prefill: 8 rows per threadgroup (kv_b decoded once per 8 rows)
     static const bool qa4 = knob::on(KN::HY_QABS4);
     const bool use4 = qa4 && R < mq_min && sp.dl == 512 && sp.dn % 4 == 0;
-    static const int amm_min = knob::i(KN::HY_ABS_MM, 16);  // tiled fp32 GEMM absorbs from this many rows (0 off)
+    if (amm_min < 0) amm_min = knob::i(KN::HY_ABS_MM, 16);  // tiled fp32 GEMM absorbs from this many rows (0 off)
     const bool amm = amm_min > 0 && R >= amm_min && sp.dl == 512 && sp.dn % 32 == 0 && sp.dv % 32 == 0;
     if (amm) {
       e.k("hy_absorb_mm_q").buf(0, qb).buf(1, w.kv_b.q.wq).buf(2, w.kv_b.q.s).buf(3, w.kv_b.q.b).buf(4, Q).buf(5, gt)
@@ -346,7 +347,7 @@ class MoeOp {
   // Part 1 (one command buffer): router, shared expert, latent down projection.
   void route(Gpu& g, Enc& e, const BufRef& xn, const MoeWeights& w, int R) {
     HyMoe a{R, sp.D, sp.E, sp.K, sp.I, 0, 0, 0, sp.scale, sp.limit};
-    static const int rmm = knob::i(KN::HY_RLOG_MM, 16);  // tiled fp32 GEMM router from this many rows (0 off)
+    const int rmm = rlog_mm;  // tiled fp32 GEMM router from this many rows (0 off)
     if (rmm > 0 && R >= rmm && sp.D % 32 == 0 && sp.E % 32 == 0) {
       e.k("hy_rlog_mm").buf(0, xn).buf(1, w.router).buf(2, rlog).args(3, a);
       e.groups(S3(sp.E / 32, (R + 31) / 32), S3(128));
@@ -426,41 +427,54 @@ class MoeOp {
   // bits do not depend on B. Shapes: gu / dn 1 simdgroup x 2 rows, router split 2 (the prototype's measured best).
   BufRef rsg, ctr;
   bool m1 = false;
+  // Mid-M (hy4-scale, 22 Nov): the m1 path up to m1_max rows (HY_M1_MAX; pick slots work at any R, the logits run 16
+  // rows a launch past 8); sh_rows > 1 (HY_M1_SH): one shared-expert slot per sh rows (each slot reads the shared weights
+  // once for its rows; dot2 / dot1 accumulate each row alone, so a row's bits do not change). rlog_mm: HY_RLOG_MM.
+  int m1_max = 8, sh_rows = 1, rlog_mm = 16;
   struct M1Args { int R, umax; float scale, rlim, slim; int pad; };
   struct M1Comb { int R, D; };
   void reserve_m1(OpCtx& c, const MoeWeights* any) {
     m1 = knob::on(KN::HY_M1) && sp.D == 3072 && sp.E == 512 && sp.K == 16 && sp.I == 1536 && sp.L == 1536;
+    m1_max = knob::i(KN::HY_M1_MAX, 8), sh_rows = knob::i(KN::HY_M1_SH, 1), rlog_mm = knob::i(KN::HY_RLOG_MM, 16);
     rsg = c.scratch((size_t)maxR * 4), ctr = c.scratch(16);
     memset(ctr.ptr<char>(), 0, 16);
     (void)any;
   }
   bool m1_ok(const MoeWeights& w, int R) const {
-    return m1 && R <= kGpuRows && w.gu.q.bits == 4 && w.dn.q.bits == 4 && w.sh_g.q.bits == 4 && w.sh_u.q.bits == 4 &&
+    return m1 && R <= std::min(m1_max, maxR) && w.gu.q.bits == 4 && w.dn.q.bits == 4 && w.sh_g.q.bits == 4 && w.sh_u.q.bits == 4 &&
            w.sh_d.q.bits == 4 && w.gu.f.group == 64 && w.dn.f.group == 64 && w.sh_g.f.group == 64 &&
            w.sh_u.f.group == 64 && w.sh_d.f.group == 64;
   }
   void decode_m1(Gpu& g, Enc& e, const BufRef& xn, const MoeWeights& w, int R, const BufRef& out) {
     mm(g, e, xn, w.lat_dn.q, lin, R);
     const M1Args a{R, std::min(sp.E, R * sp.K), sp.scale, sp.limit, INFINITY, 0};
-    const int mb = R <= 1 ? 1 : R <= 2 ? 2 : R <= 4 ? 4 : 8;
     char nm[40];
-    snprintf(nm, sizeof nm, "m1_logits_hy4_s2_b%d", mb);
-    e.k(nm).buf(0, xn).buf(1, w.router).buf(2, w.router).buf(3, w.router).buf(4, rlog).buf(5, w.bias).buf(6, ctr)
-        .buf(7, ridx).buf(8, rw).buf(9, rsg).buf(10, ctr).args(11, a);
-    e.groups(S3((sp.E + 3) / 4), S3(256));
+    for (int r0 = 0; r0 < R; r0 += 16) {  // a logit's sum does not depend on MAXB or on the other rows
+      const int n = std::min(16, R - r0), mb = n <= 1 ? 1 : n <= 2 ? 2 : n <= 4 ? 4 : n <= 8 ? 8 : 16;
+      const M1Args ac{n, std::min(sp.E, n * sp.K), sp.scale, sp.limit, INFINITY, 0};
+      snprintf(nm, sizeof nm, "m1_logits_hy4_s2_b%d", mb);
+      e.k(nm).buf(0, xn.at((size_t)r0 * sp.D * 2)).buf(1, w.router).buf(2, w.router).buf(3, w.router)
+          .buf(4, rlog.at((size_t)r0 * sp.E * 4)).buf(5, w.bias).buf(6, ctr).buf(7, ridx).buf(8, rw).buf(9, rsg).buf(10, ctr)
+          .args(11, ac);
+      e.groups(S3((sp.E + 3) / 4), S3(256));
+    }
+    // shared-expert slots after the R * K pick slots: one per row (sh 1), or one per sh rows
+    const int sslots = sh_rows > 1 ? (R + sh_rows - 1) / sh_rows : R;
     e.k("m1_route2_hy4").buf(0, rlog).buf(1, w.bias).buf(2, ridx).buf(3, rw).buf(4, rsg).args(5, a);
     e.groups(S3(R), S3(256));
     const size_t urow = (size_t)sp.I * (sp.L * 4 / 8), us = (size_t)sp.I * (sp.L / 64) * 2;  // up half of [2I][L]
-    e.k("m1_gu_hy4_n1_r2_b1_px").buf(0, lin).buf(1, xn).buf(2, w.gu.q.wq).buf(3, w.gu.q.s).buf(4, w.gu.q.b)
+    if (sh_rows > 1) snprintf(nm, sizeof nm, "m1_gu_hy4_n1_r2_b1_pxm%d", sh_rows);
+    e.k(sh_rows > 1 ? nm : "m1_gu_hy4_n1_r2_b1_px").buf(0, lin).buf(1, xn).buf(2, w.gu.q.wq).buf(3, w.gu.q.s).buf(4, w.gu.q.b)
         .buf(5, w.gu.q.wq.at(urow)).buf(6, w.gu.q.s.at(us)).buf(7, w.gu.q.b.at(us))
         .buf(8, w.sh_g.q.wq).buf(9, w.sh_g.q.s).buf(10, w.sh_g.q.b).buf(11, w.sh_u.q.wq).buf(12, w.sh_u.q.s)
         .buf(13, w.sh_u.q.b).buf(14, rlog).buf(15, w.bias).buf(16, ctr).buf(17, ridx).buf(18, rw).buf(19, rsg)
         .buf(20, act).buf(21, sa).args(22, a);
-    e.groups(S3((std::max(sp.I, sp.I) + 1) / 2, R * (sp.K + 1)), S3(32));
-    e.k("m1_dn_hy4_n1_r2_b1_pk").buf(0, act).buf(1, sa).buf(2, w.dn.q.wq).buf(3, w.dn.q.s).buf(4, w.dn.q.b)
+    e.groups(S3((std::max(sp.I, sp.I) + 1) / 2, R * sp.K + sslots), S3(32));
+    if (sh_rows > 1) snprintf(nm, sizeof nm, "m1_dn_hy4_n1_r2_b1_pkm%d", sh_rows);
+    e.k(sh_rows > 1 ? nm : "m1_dn_hy4_n1_r2_b1_pk").buf(0, act).buf(1, sa).buf(2, w.dn.q.wq).buf(3, w.dn.q.s).buf(4, w.dn.q.b)
         .buf(5, w.sh_d.q.wq).buf(6, w.sh_d.q.s).buf(7, w.sh_d.q.b).buf(8, ctr).buf(9, ridx).buf(10, yg).buf(11, sh)
         .args(12, a);
-    e.groups(S3((std::max(sp.L, sp.D) + 1) / 2, R * (sp.K + 1)), S3(32));
+    e.groups(S3((std::max(sp.L, sp.D) + 1) / 2, R * sp.K + sslots), S3(32));
     const M1Comb ca{R, sp.L};
     e.k("m1_comb_hy4").buf(0, accb).buf(1, yg).buf(2, rw).args(3, ca);
     e.threads(S3(sp.L, R), S3(256));

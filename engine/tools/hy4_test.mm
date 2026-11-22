@@ -423,6 +423,99 @@ int main(int argc, char** argv) {
         }
         ops::qmvm_cfg = keep;
       }
+      // HY_BENCH_ARMS="name:KNOB=v,KNOB=v;name2:..." (hy4-scale): the decode timed again per arm (2 warm + ntok steps from
+      // the same point, settings applied in process, defaults restored after each); tokens compared with the first arm's
+      // ("same" = every row's tokens equal). Knobs: HY_M1_MAX, HY_M1_SH, HY_RLOG_MM, HY_QMVM_MAX, HY_QMVM_YSPLIT,
+      // HY_QMVM_MPS, HY_ABS_MM, HY_PF_MIN. HY_BENCH_ARM_PROF=n: n profiled steps per arm ("aprof" lines).
+      if (const char* arms = getenv("HY_BENCH_ARMS")) {
+        struct Def { int m1_max, sh, rlog, qmax, qys, qmps, amm, pfmin; };
+        auto* dsp = m.lmqa.dec_sp.get();
+        auto* dsw = m.lmqa.dec_sw.get();
+        if (m.lmqa.amm_min < 0) m.lmqa.amm_min = knob::i(KN::HY_ABS_MM, 16);
+        const Def d0{m.moe_op.m1_max, m.moe_op.sh_rows, m.moe_op.rlog_mm, ops::qmvm_cfg.max, ops::qmvm_cfg.ysplit,
+                     ops::qmvm_cfg.mps, m.lmqa.amm_min, dsp ? dsp->route.big_min : 0};
+        auto restore = [&] {
+          m.moe_op.m1_max = d0.m1_max, m.moe_op.sh_rows = d0.sh, m.moe_op.rlog_mm = d0.rlog;
+          ops::qmvm_cfg.max = d0.qmax, ops::qmvm_cfg.ysplit = d0.qys, ops::qmvm_cfg.mps = d0.qmps;
+          m.lmqa.amm_min = d0.amm;
+          for (auto* dk : {dsp, dsw}) if (dk) dk->route.big_min = d0.pfmin;
+        };
+        auto set = [&](const std::string& k, int v) {
+          if (k == "HY_M1_MAX") m.moe_op.m1_max = v;
+          else if (k == "HY_M1_SH") m.moe_op.sh_rows = v;
+          else if (k == "HY_RLOG_MM") m.moe_op.rlog_mm = v;
+          else if (k == "HY_QMVM_MAX") ops::qmvm_cfg.max = v;
+          else if (k == "HY_QMVM_YSPLIT") ops::qmvm_cfg.ysplit = v;
+          else if (k == "HY_QMVM_MPS") ops::qmvm_cfg.mps = v;
+          else if (k == "HY_ABS_MM") m.lmqa.amm_min = v;
+          else if (k == "HY_PF_MIN") { for (auto* dk : {dsp, dsw}) if (dk) dk->route.big_min = v; }
+          else { fprintf(stderr, "HY_BENCH_ARMS: unknown knob %s\n", k.c_str()); exit(1); }
+        };
+        std::vector<std::vector<int>> ref;
+        const int aprof = getenv("HY_BENCH_ARM_PROF") ? atoi(getenv("HY_BENCH_ARM_PROF")) : 0;
+        std::string all = arms;
+        size_t p = 0;
+        while (p < all.size()) {
+          size_t q = all.find(';', p);
+          if (q == std::string::npos) q = all.size();
+          const std::string arm = all.substr(p, q - p);
+          p = q + 1;
+          const size_t c = arm.find(':');
+          const std::string name = arm.substr(0, c);
+          restore();
+          if (c != std::string::npos)
+            for (size_t a = c + 1; a < arm.size();) {
+              size_t b = arm.find(',', a);
+              if (b == std::string::npos) b = arm.size();
+              const std::string kv = arm.substr(a, b - a);
+              const size_t eq = kv.find('=');
+              if (eq != std::string::npos) set(kv.substr(0, eq), atoi(kv.c_str() + eq + 1));
+              a = b + 1;
+            }
+          auto sq = seqs;
+          double ts = 0;
+          const uint64_t da = Enc::dispatches;
+          for (int it = 0; it < 2 + ntok; it++) {
+            if (it == 2) m.c.sync(), ts = ops::OpCtx::wall();
+            std::vector<ops::SeqWork> w;
+            for (int s = 0; s < B; s++) w.push_back({s, (int)sq[s].size() - 1, 1, &sq[s], &blocks[s]});
+            m.step(w, X, B);
+            for (int s = 0; s < B; s++) sq[s].push_back(argmaxp(m.logits(s), m.V));
+          }
+          const double dts = ops::OpCtx::wall() - ts;
+          int ndiff = 0;
+          if (ref.empty()) ref = sq;
+          else for (int s = 0; s < B; s++) ndiff += ref[s] != sq[s];
+          printf("arm B=%d %-12s %.2f ms/step %.1f tok/s total %.0f dispatches/step %s (%s)\n", B, name.c_str(),
+                 dts * 1e3 / ntok, B * ntok / dts, (double)(Enc::dispatches - da) / (2 + ntok),
+                 ndiff ? ("DIFF rows " + std::to_string(ndiff)).c_str() : "same", arm.c_str());
+          fflush(stdout);
+          if (aprof > 0) {
+            auto* pm = new std::map<std::string, double>;
+            auto* hm = new std::map<std::string, uint64_t>;
+            Enc::prof = pm, Enc::hist = hm;
+            for (int it = 0; it < aprof; it++) {
+              std::vector<ops::SeqWork> w;
+              for (int s = 0; s < B; s++) w.push_back({s, (int)sq[s].size() - 1, 1, &sq[s], &blocks[s]});
+              m.step(w, X, B);
+              for (int s = 0; s < B; s++) sq[s].push_back(argmaxp(m.logits(s), m.V));
+            }
+            m.c.sync();
+            Enc::prof = nullptr, Enc::hist = nullptr;
+            std::vector<std::pair<double, std::string>> v;
+            double tot = 0;
+            for (auto& [k, ms] : *pm) v.push_back({ms / aprof, k}), tot += ms / aprof;
+            std::sort(v.rbegin(), v.rend());
+            for (auto& [ms, k] : v)
+              if (ms >= 0.05) printf("aprof B=%d %s %-34s %8.3f ms/step %6.1f calls/step\n", B, name.c_str(), k.c_str(), ms,
+                                     (double)(*hm)[k] / aprof);
+            printf("aprof B=%d %s total %.2f ms/step isolated\n", B, name.c_str(), tot);
+            fflush(stdout);
+            delete pm, delete hm;
+          }
+        }
+        restore();
+      }
       // HY_BENCH_PROF=n: n more decode steps with every dispatch timed alone (Enc::prof, isolated GPU ms; overstates
       // the real step), after the timed steps (their bits and times are untouched). Lines "kprof B=.. name ms/step calls/step".
       if (const char* pe = getenv("HY_BENCH_PROF"); pe && atoi(pe) > 0) {

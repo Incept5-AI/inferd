@@ -268,7 +268,7 @@ struct Hy4 {
     // keep the decode chunk; prefill rows get other bits than decode rows.
     if (static const int pfc = knob::i(KN::HY_PF_C, 256); pfc > 0 && !knob::raw(KN::LMQA_PF_C))
       for (auto* dk : {lmqa.dec_sp.get(), lmqa.dec_sw.get()})
-        if (dk) dk->route.big_min = 16, dk->route.big_c = pfc;
+        if (dk) dk->route.big_min = knob::i(KN::HY_PF_MIN, 16), dk->route.big_c = pfc;
     moe_op.reserve(c, rows);
     moe_op.reserve_gpu(c);
     moe_op.reserve_sorted(c);
@@ -277,6 +277,9 @@ struct Hy4 {
     ihc.fuse = knob::on(KN::HY_HC_FUSE);
     ops::qmvm_cfg.on = knob::on(KN::HY_QMVM);
     if (const char* q = getenv("HY_QMVM_SHAPE")) sscanf(q, "%d,%d", &ops::qmvm_cfg.rps, &ops::qmvm_cfg.nsg);
+    ops::qmvm_cfg.max = knob::i(KN::HY_QMVM_MAX, 8);
+    ops::qmvm_cfg.ysplit = knob::i(KN::HY_QMVM_YSPLIT, 1 << 30);
+    ops::qmvm_cfg.mps = knob::i(KN::HY_QMVM_MPS, 4);
     const size_t R = rows;
     xc = c.scratch(R * D * 4), xn = c.scratch(R * D * 2), br = c.scratch(R * D * 2), post = c.scratch(R * 16);
     mlp_g = c.scratch(R * inter * 2), mlp_u = c.scratch(R * inter * 2), mlp_a = c.scratch(R * inter * 2);
@@ -368,7 +371,7 @@ struct Hy4 {
     if (!fz) pend_in = false;  // the previous layer deferred nothing (fusable depends on R only)
     else if (pend_in && engram[li]) ihc.post(e, X, br, post, R), pend_in = false;  // Engram mixes into X first
     auto end_post = [&] { if (!(defer_out && fz)) ihc.post(e, X, br, post, R); };
-    const bool gpu_moe = !host_moe();  // <= 8 rows: GPU-planned; larger: GPU-sorted + gathered qmm
+    const bool gpu_moe = !host_moe();  // <= HY_M1_MAX rows (8): m1 pick slots; larger: GPU-sorted + gathered qmm
     const int Hl = y.sparse ? H : Hswa;
     const BufRef& inv = y.sparse ? inv_sparse : inv_swa;
     {
