@@ -32,6 +32,7 @@ struct G5Engine {
   const char* m1cfg = nullptr;
   struct M1Args { int R, umax; float scale, rlim, slim; int pad; };  // kernels/moe/moe_m1.metal
   struct M1Comb { int R, D; };
+  struct G5bArgs { int R, D, n; float eps, neps; int pad; };  // kernels/model/g5_mhc.metal (P19e)
   // KDA layers of steps <= 8 rows as qmvf (stacked in_proj) -> kda_step -> qmvf (o_proj) (G5_KDA_FUSE=1, the default;
   // refactor P19c). kin[i]: layer i's q|k|v|f_a|g_a|b rows stacked at load (the six QLinears become views into it, so
   // prefill-sized steps read the same bytes); N = 0 where the shapes or bits do not fit kernels/recur/kda_decode.metal.
@@ -274,6 +275,24 @@ struct G5Engine {
       e.k("g5_hc_expand").buf(0, X).buf(1, r_).buf(2, post).buf(3, comb).args(4, a);
       e.threads(S3(D, R), S3(256));
     };
+    // P19e (G5_HC_FUSE=1, steps <= 8 rows): an mHC boundary is g5b_part (the pending expand of the previous branch, in
+    // place: 1 = r_, 2 = the MoE combine of yg / sh / rw; then the mix partials) + g5b_fin (mixes, collapse and the next
+    // RMSNorm -> xn): 2 launches instead of expand, hcp_part, hcp_fin and rmsnorm.
+    static const bool hc_fuse = knob::i(KN::G5_HC_FUSE);
+    const bool use_bd = hc_fuse && R <= 8;
+    int pend = 0;
+    auto boundary = [&](Enc& e, const BufRef& fn, const BufRef& base, const BufRef& sc, const BufRef& nw) {
+      const G5bArgs ba{R, D, m.sinkhorn, m.eps, m.eps, 0};
+      char nm[16];
+      snprintf(nm, sizeof nm, "g5b_part%d", pend);
+      e.k(nm).buf(0, X).buf(1, fn).buf(2, hpart).buf(3, r_).buf(4, yg).buf(5, sh).buf(6, rw).buf(7, post).buf(8, comb)
+          .args(9, ba);
+      e.groups(S3(16, R), S3(256));
+      e.k("g5b_fin").buf(0, X).buf(1, hpart).buf(2, base).buf(3, sc).buf(4, nw).buf(5, xn).buf(6, post).buf(7, comb)
+          .args(8, ba);
+      e.groups(S3(R), S3(256));
+      pend = 0;
+    };
     auto mlp = [&](Enc& e, const Glm5Flash::Layer& y, const BufRef& in, const BufRef& out, int M) {
       m.mm(e, in, y.gate.q, gt, M);
       m.mm(e, in, y.up.q, up, M);
@@ -298,8 +317,11 @@ struct G5Engine {
       const Glm5Flash::Layer& y = Ly[li];
       m.prof_label = y.linear ? (y.moe ? "kda+moe-gate" : "kda+mlp") : "mla+moe-gate";
       m.run([&](Enc& e) {
-        hc_pre(e, y.ahc_fn, y.ahc_base, y.ahc_scale);
-        rmsnorm(e, xc, y.in_norm, xn, R, D);
+        if (use_bd) boundary(e, y.ahc_fn, y.ahc_base, y.ahc_scale, y.in_norm);
+        else {
+          hc_pre(e, y.ahc_fn, y.ahc_base, y.ahc_scale);
+          rmsnorm(e, xc, y.in_norm, xn, R, D);
+        }
         if (y.linear && use_kf && kin[li].N) {  // P19c: 3 launches
           const QLinear& w = kin[li];
           const int mb = R <= 1 ? 1 : R <= 2 ? 2 : R <= 4 ? 4 : 8, gi = mb <= 2 ? 1 : mb / 2;
@@ -456,12 +478,18 @@ struct G5Engine {
           e.threads(S3(dvh, R, H), S3(256));
           m.mm(e, orows, y.o_mla.q, r_, R);
         }
-        hc_expand(e);
-        hc_pre(e, y.fhc_fn, y.fhc_base, y.fhc_scale);
-        rmsnorm(e, xc, y.post_norm, xn, R, D);
+        if (use_bd) {
+          pend = 1;
+          boundary(e, y.fhc_fn, y.fhc_base, y.fhc_scale, y.post_norm);
+        } else {
+          hc_expand(e);
+          hc_pre(e, y.fhc_fn, y.fhc_base, y.fhc_scale);
+          rmsnorm(e, xc, y.post_norm, xn, R, D);
+        }
         if (!y.moe) {
           mlp(e, y, xn, r_, R);
-          hc_expand(e);
+          if (use_bd) pend = 1;
+          else hc_expand(e);
         } else if (use_m1) {  // P19b: 3 launches + the combine folded into the mHC expand
           const int mb = R <= 1 ? 1 : R <= 2 ? 2 : R <= 4 ? 4 : 8;
           const M1Args ma{R, std::min(E, R * K), m.scale_r, m.limit, m.limit, 0};
@@ -482,8 +510,9 @@ struct G5Engine {
               .buf(11, sh).args(12, ma);
           e.groups(S3(D / 2, R * (K + 1)), S3(32));
           const M1Comb ca{R, D};
-          e.k("m1_comb_hcx_g5").buf(0, X).buf(1, yg).buf(2, sh).buf(3, rw).buf(4, post).buf(5, comb).args(6, ca);
-          e.threads(S3(D, R), S3(256));
+          if (use_bd) pend = 2;  // folded into the next boundary (or the expand before the head)
+          else e.k("m1_comb_hcx_g5").buf(0, X).buf(1, yg).buf(2, sh).buf(3, rw).buf(4, post).buf(5, comb).args(6, ca);
+          if (!use_bd) e.threads(S3(D, R), S3(256));
         } else {
           G5Args ra{R, D, K, E, 0, m.scale_r};
           if (small && E <= 512 && K <= 32) {
@@ -580,6 +609,14 @@ struct G5Engine {
       });
     }
     m.async_runs = false;
+    if (pend) m.run([&](Enc& e) {  // the last layer's expand (P19e)
+      if (pend == 1) hc_expand(e);
+      else {
+        const M1Comb ca{R, D};
+        e.k("m1_comb_hcx_g5").buf(0, X).buf(1, yg).buf(2, sh).buf(3, rw).buf(4, post).buf(5, comb).args(6, ca);
+        e.threads(S3(D, R), S3(256));
+      }
+    });
     m.prof_label = "head";
     BufRef hm = sb((size_t)R * D * 2), hl = sb((size_t)NS * D * 2), hn = sb((size_t)NS * D * 2), lg = sb((size_t)NS * m.V * 2);
     m.run([&](Enc& e) {

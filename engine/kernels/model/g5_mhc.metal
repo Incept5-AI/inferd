@@ -1,0 +1,134 @@
+// GLM-5.3-Flash mHC boundary in two launches (refactor P19e; TF 1.3.2's hc_core.boundary shape, design only:
+// results/tf-glm5f-decode-2026-11-21 §2 / §5 #4). Replaces, at decode-sized steps, the four launches
+//   g5_hc_expand (or m1_comb_hcx_g5) -> g5_hcp_part -> g5_hcp_fin -> g5_rmsnorm
+// with
+//   g5b_part<MODE>: the pending expand of the previous branch, in place (MODE 1: r [R][D]; MODE 2: the MoE combine
+//                   bf16(bf16(sum_k w_k y_k) + shared), as m1_comb_hcx_g5; MODE 0: none), then the 24 mix dot products
+//                   and the sum of squares of the 4 x D streams -> 16 partials per row;
+//   g5b_fin:        the mixes (pre, post, Sinkhorn comb) as g5_hcp_fin, the collapsed row and the next RMSNorm -> xn.
+// Each part threadgroup owns all 4 streams of a range of d, so the in-place expand never races another threadgroup.
+// Exact class: fp32 with explicit fma in fixed orders, the reference's bf16 rounding points (X, collapsed row, the
+// norm's x * r), batch invariant (nothing crosses rows). Build with -fno-fast-math -ffp-contract=off.
+#include <metal_stdlib>
+using namespace metal;
+
+struct G5bArgs { int R, D, n; float eps, neps; int pad; };  // n: Sinkhorn iterations; eps: mHC norm; neps: RMSNorm
+
+// grid (16, R) threadgroups of 256: chunk c covers d in [c * D / 16, (c + 1) * D / 16) of every stream.
+template <int MODE>
+kernel void g5b_part(device bfloat* X [[buffer(0)]], device const float* fn [[buffer(1)]], device float* part [[buffer(2)]],
+                     device const bfloat* r [[buffer(3)]], device const bfloat* y [[buffer(4)]],
+                     device const bfloat* ysh [[buffer(5)]], device const float* rw [[buffer(6)]],
+                     device const float* post [[buffer(7)]], device const float* comb [[buffer(8)]],
+                     constant G5bArgs& a [[buffer(9)]], uint2 tg [[threadgroup_position_in_grid]],
+                     uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                     uint sg [[simdgroup_index_in_threadgroup]]) {
+  constexpr int TOPK = 8;
+  const int D = a.D, W = 4 * D, c = (int)tg.x, t = (int)tg.y, CH = D / 16;
+  device bfloat* xr = X + (size_t)t * W;
+  threadgroup float red[8][25];
+  float acc[25];
+  for (int j = 0; j < 25; j++) acc[j] = 0.f;
+  for (int d = c * CH + (int)tid; d < (c + 1) * CH; d += 256) {
+    float xs[4];
+    for (int s = 0; s < 4; s++) xs[s] = float(xr[(size_t)s * D + d]);
+    if (MODE != 0) {
+      float rv;
+      if (MODE == 1) {
+        rv = float(r[(size_t)t * D + d]);
+      } else {
+        float v = 0.f;
+        for (int k = 0; k < TOPK; k++) v = fma(rw[t * TOPK + k], float(y[((size_t)t * TOPK + k) * D + d]), v);
+        rv = float(bfloat(float(bfloat(v)) + float(ysh[(size_t)t * D + d])));
+      }
+      float nx[4];
+      for (int i = 0; i < 4; i++) {
+        float v = post[t * 4 + i] * rv;
+        for (int j = 0; j < 4; j++) v = fma(comb[t * 16 + j * 4 + i], xs[j], v);
+        nx[i] = float(bfloat(v));
+      }
+      for (int i = 0; i < 4; i++) { xs[i] = nx[i]; xr[(size_t)i * D + d] = bfloat(nx[i]); }
+    }
+    for (int s = 0; s < 4; s++) {
+      const float v = xs[s];
+      acc[24] = fma(v, v, acc[24]);
+      device const float* f = fn + (size_t)s * D + d;
+      for (int j = 0; j < 24; j++) acc[j] = fma(v, f[(size_t)j * W], acc[j]);
+    }
+  }
+  for (int j = 0; j < 25; j++) { const float s = simd_sum(acc[j]); if (lane == 0) red[sg][j] = s; }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid < 25) {
+    float s = 0.f;
+    for (int k = 0; k < 8; k++) s += red[k][tid];
+    part[((size_t)t * 16 + c) * 25 + tid] = s;
+  }
+}
+
+// grid R threadgroups of 256 (D <= 8192). xn = bf16(w * bf16(xc * rsqrt(mean xc^2 + neps))), xc = bf16(sum_i pre_i X_i).
+kernel void g5b_fin(device const bfloat* X [[buffer(0)]], device const float* part [[buffer(1)]],
+                    device const float* base [[buffer(2)]], device const float* scale [[buffer(3)]],
+                    device const bfloat* nw [[buffer(4)]], device bfloat* xn [[buffer(5)]], device float* post [[buffer(6)]],
+                    device float* comb [[buffer(7)]], constant G5bArgs& a [[buffer(8)]],
+                    uint t [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+  const int D = a.D, W = 4 * D;
+  threadgroup float tg_pre[4], red[8];
+  if (tid == 0) {
+    float m[25];
+    for (int j = 0; j < 25; j++) { float s = 0.f; for (int c = 0; c < 16; c++) s += part[((size_t)t * 16 + c) * 25 + j]; m[j] = s; }
+    const float rr = rsqrt(m[24] / W + a.eps);
+    for (int j = 0; j < 24; j++) m[j] *= rr;
+    const float eps = 1e-6f;
+    for (int i = 0; i < 4; i++) {
+      tg_pre[i] = 1.f / (1.f + exp(-fma(m[i], scale[0], base[i]))) + eps;
+      post[(size_t)t * 4 + i] = 2.f / (1.f + exp(-fma(m[4 + i], scale[1], base[4 + i])));
+    }
+    float cm[4][4];
+    for (int i = 0; i < 4; i++) {
+      float mx = -INFINITY;
+      for (int j = 0; j < 4; j++) { cm[i][j] = fma(m[8 + i * 4 + j], scale[2], base[8 + i * 4 + j]); mx = max(mx, cm[i][j]); }
+      float s = 0.f;
+      for (int j = 0; j < 4; j++) { cm[i][j] = exp(cm[i][j] - mx); s += cm[i][j]; }
+      for (int j = 0; j < 4; j++) cm[i][j] = cm[i][j] / s + eps;
+    }
+    for (int j = 0; j < 4; j++) { float s = 0.f; for (int i = 0; i < 4; i++) s += cm[i][j]; for (int i = 0; i < 4; i++) cm[i][j] /= s + eps; }
+    for (int it = 1; it < a.n; it++) {
+      for (int i = 0; i < 4; i++) { float s = 0.f; for (int j = 0; j < 4; j++) s += cm[i][j]; for (int j = 0; j < 4; j++) cm[i][j] /= s + eps; }
+      for (int j = 0; j < 4; j++) { float s = 0.f; for (int i = 0; i < 4; i++) s += cm[i][j]; for (int i = 0; i < 4; i++) cm[i][j] /= s + eps; }
+    }
+    for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) comb[(size_t)t * 16 + i * 4 + j] = cm[i][j];
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  device const bfloat* xr = X + (size_t)t * W;
+  constexpr int PT = 32;  // values a thread (D <= 256 * PT)
+  float xc[PT], ss = 0.f;
+  for (int k = 0; k < PT; k++) {
+    const int d = (int)tid + 256 * k;
+    if (d >= D) break;
+    float v = 0.f;
+    for (int i = 0; i < 4; i++) v = fma(tg_pre[i], float(xr[(size_t)i * D + d]), v);
+    xc[k] = float(bfloat(v));
+    ss = fma(xc[k], xc[k], ss);
+  }
+  ss = simd_sum(ss);
+  if (lane == 0) red[sg] = ss;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float tot = 0.f;
+  for (int s = 0; s < 8; s++) tot += red[s];
+  const float rn = rsqrt(tot / D + a.neps);
+  for (int k = 0; k < PT; k++) {
+    const int d = (int)tid + 256 * k;
+    if (d >= D) break;
+    xn[(size_t)t * D + d] = bfloat(float(nw[d]) * float(bfloat(xc[k] * rn)));
+  }
+}
+
+#define G5B_PART(MODE)                                                                                                  \
+  template [[host_name("g5b_part" #MODE)]] kernel void g5b_part<MODE>(                                                 \
+      device bfloat*, device const float*, device float*, device const bfloat*, device const bfloat*,                  \
+      device const bfloat*, device const float*, device const float*, device const float*, constant G5bArgs&, uint2,   \
+      uint, uint, uint);
+G5B_PART(0)
+G5B_PART(1)
+G5B_PART(2)
