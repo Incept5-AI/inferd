@@ -32,6 +32,36 @@ struct G5Engine {
   const char* m1cfg = nullptr;
   struct M1Args { int R, umax; float scale, rlim, slim; int pad; };  // kernels/moe/moe_m1.metal
   struct M1Comb { int R, D; };
+  // KDA layers of steps <= 8 rows as qmvf (stacked in_proj) -> kda_step -> qmvf (o_proj) (G5_KDA_FUSE=1, the default;
+  // refactor P19c). kin[i]: layer i's q|k|v|f_a|g_a|b rows stacked at load (the six QLinears become views into it, so
+  // prefill-sized steps read the same bytes); N = 0 where the shapes or bits do not fit kernels/recur/kda_decode.metal.
+  std::vector<QLinear> kin;
+  struct QmvfArgs { int R, N; };
+  struct KdaArgs { int R, NS, PS, pad; float lower, eps; };
+  bool stack_kda(Glm5Flash::Layer& y) {
+    QLinear* p[6] = {&y.q.q, &y.k.q, &y.v.q, &y.fa.q, &y.ga.q, &y.b.q};
+    const int C = m.Hl * m.Dl, want[6] = {C, C, C, m.Dl, m.Dl, m.Hl}, bits = p[0]->bits, K = p[0]->K;
+    if (m.Hl != 64 || m.Dl != 128 || K != m.D || (bits != 4 && bits != 8)) return false;
+    if (y.fb.q.bits != y.gb.q.bits || (y.fb.q.bits != 4 && y.fb.q.bits != 8) || y.fb.q.K != 128 || y.gb.q.K != 128 ||
+        y.fb.q.N != C || y.gb.q.N != C || y.o.q.K != C || y.o.q.N != m.D || (y.o.q.bits != 4 && y.o.q.bits != 8))
+      return false;
+    int N = 0;
+    for (int i = 0; i < 6; i++) {
+      if (p[i]->bits != bits || p[i]->K != K || p[i]->N != want[i] || p[i]->flipped || p[i]->ldk) return false;
+      N += p[i]->N;
+    }
+    const size_t rb = (size_t)K * bits / 8, gb = (size_t)K / 64 * 2;
+    QLinear w = *p[0];
+    w.N = N, w.wq = m.buf(N * rb), w.s = m.buf(N * gb), w.b = m.buf(N * gb);
+    for (int i = 0, r0 = 0; i < 6; r0 += p[i]->N, i++) {
+      memcpy(w.wq.ptr<char>() + r0 * rb, p[i]->wq.ptr<char>(), p[i]->N * rb);
+      memcpy(w.s.ptr<char>() + r0 * gb, p[i]->s.ptr<char>(), p[i]->N * gb);
+      memcpy(w.b.ptr<char>() + r0 * gb, p[i]->b.ptr<char>(), p[i]->N * gb);
+      p[i]->wq = w.wq.at(r0 * rb), p[i]->s = w.s.at(r0 * gb), p[i]->b = w.b.at(r0 * gb);  // the originals are released
+    }
+    kin.back() = w;
+    return true;
+  }
 
   G5Engine(Glm5Flash& m, int nslot, int cap, int Rmax) : m(m), g(m.g), nslot(nslot), cap(cap), capP(cap / 4), Rmax(Rmax) {
     const int C = m.Hl * m.Dl;
@@ -39,6 +69,8 @@ struct G5Engine {
     m.qa8_reserve(Rmax, std::max({m.inter, m.Hm * m.dv, m.D, 8192}));  // widest K of a dense projection (QA8 scratch)
     for (int i = 0; i < NL; i++) {
       Ly.push_back(m.load_layer(i));
+      kin.push_back({});
+      if (m.linear[i] && knob::i(KN::G5_KDA_FUSE)) stack_kda(Ly.back());
       if (m.linear[i]) {
         kst.push_back(m.buf((size_t)nslot * m.Hl * 128 * 128 * 4));
         ktail.push_back(m.buf((size_t)nslot * 3 * 3 * C * 2));
@@ -158,6 +190,8 @@ struct G5Engine {
            ga = sb((size_t)R * m.Dl * 2), bb = sb((size_t)R * m.Hl * 2), fb = sb((size_t)R * C * 2),
            gbuf = sb((size_t)R * C * 2), gf = sb((size_t)R * C * 4), beta = sb((size_t)R * m.Hl * 4),
            yk = sb((size_t)R * C * 2), yn = sb((size_t)R * C * 2);
+    const bool use_kf = R <= 8;  // P19c, for the layers with kin[li].N
+    BufRef kP = sb(use_kf ? (size_t)R * (3 * C + 2 * m.Dl + m.Hl) * 2 : 16);
     BufRef qa = sb((size_t)R * m.qlora * 2), qan = sb((size_t)R * m.qlora * 2), qb = sb((size_t)R * H * dq * 2),
            kva = sb((size_t)R * kv * 2), lr = sb((size_t)R * kv * 2), qlat = sb((size_t)H * R * kv * 2),
            olat = sb((size_t)H * R * kv * 2), oh = sb((size_t)H * R * dvh * 2), orows = sb((size_t)R * H * dvh * 2),
@@ -237,7 +271,28 @@ struct G5Engine {
       m.run([&](Enc& e) {
         hc_pre(e, y.ahc_fn, y.ahc_base, y.ahc_scale);
         rmsnorm(e, xc, y.in_norm, xn, R, D);
-        if (y.linear) {
+        if (y.linear && use_kf && kin[li].N) {  // P19c: 3 launches
+          const QLinear& w = kin[li];
+          const int mb = R <= 1 ? 1 : R <= 2 ? 2 : R <= 4 ? 4 : 8, gi = mb <= 2 ? 1 : mb / 2;
+          char nm[48];
+          // row groups (decodek sweep): in_proj 1 up to 2 rows, then rows / 2; o_proj one row a simdgroup
+          snprintf(nm, sizeof nm, "qmvf%d_k%d_r2_n2_b%d", w.bits, w.K, mb / gi);
+          if (gi > 1) snprintf(nm + strlen(nm), sizeof nm - strlen(nm), "_g%d", gi);
+          const QmvfArgs qa{R, w.N};
+          e.k(nm).buf(0, xn).buf(1, w.wq).buf(2, w.s).buf(3, w.b).buf(4, kP).args(5, qa);
+          e.groups(S3((w.N + 3) / 4), S3(64 * gi));
+          snprintf(nm, sizeof nm, "kda_step%d_n16", y.fb.q.bits);
+          const KdaArgs ka{R, NS, w.N, 0, m.lower, m.eps};
+          e.k(nm).buf(0, kP).buf(1, y.conv_w).buf(2, ktail[li]).buf(3, y.fb.q.wq).buf(4, y.fb.q.s).buf(5, y.fb.q.b)
+              .buf(6, y.gb.q.wq).buf(7, y.gb.q.s).buf(8, y.gb.q.b).buf(9, y.A_log).buf(10, y.dt_bias).buf(11, y.onorm)
+              .buf(12, kst[li]).buf(13, sq).buf(14, yn).args(15, ka);
+          e.groups(S3(m.Hl, NS), S3(32 * 16));
+          snprintf(nm, sizeof nm, "qmvf%d_k%d_r2_n2_b1", y.o.q.bits, C);
+          if (mb > 1) snprintf(nm + strlen(nm), sizeof nm - strlen(nm), "_g%d", mb);
+          const QmvfArgs oa{R, D};
+          e.k(nm).buf(0, yn).buf(1, y.o.q.wq).buf(2, y.o.q.s).buf(3, y.o.q.b).buf(4, r_).args(5, oa);
+          e.groups(S3((D + 3) / 4), S3(64 * mb));
+        } else if (y.linear) {
           for (int p = 0; p < 3; p++) m.mm(e, xn, (p == 0 ? y.q : p == 1 ? y.k : y.v).q, qkv.at((size_t)p * R * C * 2), R);
           m.mm(e, xn, y.fa.q, fa, R);
           m.mm(e, xn, y.ga.q, ga, R);

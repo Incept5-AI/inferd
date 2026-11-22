@@ -133,6 +133,7 @@ constexpr double kBig = 1e18;
   X(FN_ATTN_P16, Correctness, Approx, Flag, 0, "", 0, 1, "Flash-Next attn_fn (decode / verify rows, QSA tiles): bf16 P instead of the hi/lo split (PPrec HiLo, the exact default since 22 Nov); on in `legacy`") \
   X(FN_ROUTER_BF16, Correctness, Approx, Flag, 0, "", 0, 1, "Flash-Next prefill (>= FN_ROUTER_GEMM rows): bf16 router logits (the bf16 GEMM) instead of fp32 (split-K GEMM, fp32 out, as decode); on in `legacy`") \
   X(G5_M1, Correctness, Exact, Atoi, 1, "", 0, 1, "GLM-5.3-Flash: MoE layers of steps <= 8 rows (decode) on the m1 kernels (router logits, gate/up + shared expert with the top-k replayed in rank form, down; the combine folded into the mHC expand: 3 launches + the expand, fp32 fixed-order sums, built exact; refactor P19b) instead of the g5_rlog / g5_rsel / shared MLP / g5m_* chain (0)") \
+  X(G5_KDA_FUSE, Correctness, Exact, Atoi, 1, "", 0, 1, "GLM-5.3-Flash: KDA layers of steps <= 8 rows (decode) as 3 launches: qmvf on the q|k|v|f_a|g_a|b in_proj stacked at load, the fused kda_step (f_b/g_b, conv, L2 norms, gates, delta rule, output norm; state in registers), qmvf o_proj; built exact (refactor P19c) instead of the 15-launch chain (0)") \
   \
   /* ---- ops / deployment ---- */ \
   X(INFERD_HOME, Ops, None, Str, 0, "", -kBig, kBig, "install directory: build/core.metallib is read from here (default .)") \

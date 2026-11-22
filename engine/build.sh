@@ -69,7 +69,10 @@ xcrun metal -std=metal4.0 -O3 "${EXACT[@]}" -c kernels/attn/latent_mqa_decode.me
 xcrun metal -std=metal4.0 -O3 "${EXACT[@]}" -c kernels/attn/latent_mqa_nax.metal -o build/lmqa_nax.air
 # MoE decode m1 kernels (GLM-5.3-Flash steps <= 8 rows; refactor P19b): exact build, as lmqa
 xcrun metal -std=metal4.0 -O3 "${EXACT[@]}" -Wno-sometimes-uninitialized -c kernels/moe/moe_m1.metal -o build/moe_m1.air
-xcrun metallib build/lmqa.air build/lmqa_nax.air build/moe_m1.air build/tree.air build/qmvb.air build/qwen4.air build/mlx_gather.air build/moe.air build/w4a8.air build/ane.air build/attn_mpp.air build/core.air build/mlx_qmm.air build/mlx_qmm_sg.air build/qmm_splitk.air build/spec.air build/mlx_attn.air build/attn_paged.air build/mlx_gemm.air build/mlx_gemm_splitk.air build/fnp_gather.air build/pf8.air build/qa8.air build/glm.air build/glm_smla.air build/glm5f.air build/glm5f_mma.air build/mlx_fpq.air build/mlx_fpq_nax.air build/dsv41.air build/a8mx.air build/dsattn_nax.air -o build/core.metallib
+# GLM-5.3-Flash fused KDA decode (refactor P19c): qmvf + kda_step, exact build
+xcrun metal -std=metal4.0 -O3 "${EXACT[@]}" -c kernels/linear/qmv_fast.metal -o build/qmv_fast.air
+xcrun metal -std=metal4.0 -O3 "${EXACT[@]}" -c kernels/recur/kda_decode.metal -o build/kda_decode.air
+xcrun metallib build/lmqa.air build/lmqa_nax.air build/moe_m1.air build/qmv_fast.air build/kda_decode.air build/tree.air build/qmvb.air build/qwen4.air build/mlx_gather.air build/moe.air build/w4a8.air build/ane.air build/attn_mpp.air build/core.air build/mlx_qmm.air build/mlx_qmm_sg.air build/qmm_splitk.air build/spec.air build/mlx_attn.air build/attn_paged.air build/mlx_gemm.air build/mlx_gemm_splitk.air build/fnp_gather.air build/pf8.air build/qa8.air build/glm.air build/glm_smla.air build/glm5f.air build/glm5f_mma.air build/mlx_fpq.air build/mlx_fpq_nax.air build/dsv41.air build/a8mx.air build/dsattn_nax.air -o build/core.metallib
 clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framework IOKit -framework IOSurface tools/decode_test.mm -o build/decode_test
 clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framework IOKit -framework IOSurface tools/server.mm -o build/inferd
 clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framework IOKit -framework IOSurface tools/spec_test.mm -o build/spec_test
