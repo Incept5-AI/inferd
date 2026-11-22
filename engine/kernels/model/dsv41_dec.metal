@@ -428,3 +428,68 @@ DS_ROWS_L(0, "mx8", bfloat, "b")
 DS_ROWS_L(0, "mx8", float, "f")
 DS_ROWS_L(1, "bf16", bfloat, "b")
 DS_ROWS_L(1, "bf16", float, "f")
+
+// ---- DeepSeek's QAT activation rounding (p20-ds step 4; mlx_vlm deepseek_v41/fakequant.py, the official kernel.py
+// semantics). One lane per element, one simdgroup per 32-element block (FP8 and FP4-ue8m0); FP4-e4m3 blocks of 16
+// are half a simdgroup. n a multiple of 32. out may be in.
+//   ds_fq8:  scale 2^ceil(log2(max(amax, 1e-4) / 448)) by IEEE bits; v = clamp(x / scale, +-448) rounded to E4M3
+//            (rint on the E4M3 grid, step floored at 2^-9); the fp8 round-trip kernel of fakequant.py, verbatim.
+//   ds_fq4 mode 0 (indexer q/k): block 32, scale 2^ceil(log2(max(amax, 6 * 2^-126) / 6)).
+//          mode 1 (compressed KV): block 16, scale = E4M3(max(amax, 6 * 2^-9) / 6) (round to nearest even).
+//          v = clamp(x / scale, +-6) rounded to E2M1 {0, .5, 1, 1.5, 2, 3, 4, 6} (ties to even), times scale.
+struct DsFqArgs2 { int n, mode; };
+inline float ds_e4m3_round(float v) {  // |v| <= 448: nearest E4M3 value, ties to even
+  const uint vb = as_type<uint>(fabs(v));
+  const uint qe = (uint)max(int(vb >> 23) - 3, 118);
+  const float step = as_type<float>(qe << 23);
+  return rint(v / step) * step;
+}
+kernel void ds_fq8(device const bfloat* x [[buffer(0)]], device bfloat* y [[buffer(1)]], constant DsFqArgs2& a [[buffer(2)]],
+                   uint i [[thread_position_in_grid]]) {
+  if ((int)i >= a.n) return;  // n % 32 == 0: whole simdgroups leave together
+  const float value = float(x[i]);
+  const float amax = max(simd_max(fabs(value)), 1e-4f);
+  const uint bits = as_type<uint>(amax * (1.0f / 448.0f));
+  const uint ex = (bits >> 23) + ((bits & 0x7fffffu) != 0);
+  const float scale = as_type<float>(ex << 23);
+  const float v = clamp(value / scale, -448.0f, 448.0f);
+  y[i] = bfloat(ds_e4m3_round(v) * scale);
+}
+inline float ds_e2m1(float v) {
+  const float m = fabs(v);
+  const int idx = (m > 0.25f) + (m > 1.25f) + (m > 2.5f) + (m > 5.0f) + (m >= 0.75f) + (m >= 1.75f) + (m >= 3.5f);
+  const float lut[8] = {0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f};
+  return v > 0.f ? lut[idx] : v < 0.f ? -lut[idx] : 0.f;
+}
+kernel void ds_fq4(device const bfloat* x [[buffer(0)]], device bfloat* y [[buffer(1)]], constant DsFqArgs2& a [[buffer(2)]],
+                   uint i [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+  if ((int)i >= a.n) return;
+  const float value = float(x[i]);
+  float m = fabs(value);
+  if (a.mode == 1) {  // 16-element blocks: reduce within each half of the simdgroup
+    for (int o = 8; o > 0; o >>= 1) m = max(m, simd_shuffle_xor(m, o));
+  } else m = simd_max(m);
+  float scale;
+  if (a.mode == 1) {
+    scale = ds_e4m3_round(max(m, 6.0f * 0x1p-9f) / 6.0f);
+  } else {
+    const uint bits = as_type<uint>(max(m, 6.0f * 0x1p-126f) * (1.0f / 6.0f));
+    const int ex = int((bits >> 23) & 0xFFu) - 127 + ((bits & 0x7fffffu) != 0);
+    scale = as_type<float>(uint(ex + 127) << 23);
+  }
+  y[i] = bfloat(ds_e2m1(clamp(value / scale, -6.0f, 6.0f)) * scale);
+}
+// QAT routed SwiGLU: a[b, i] = FP8-rounding input of the down projection = bf16(bf16(swiglu(g, u)) * w[map[b]]) (the
+// reference weights the activation before the bf16 cast); the caller then runs ds_fq8 on a. grid (I, rows).
+struct DsSwigluWArgs { int I; float limit; };
+kernel void ds_swiglu_w(device const bfloat* gate [[buffer(0)]], device const bfloat* up [[buffer(1)]], device bfloat* a [[buffer(2)]],
+                        device const float* w [[buffer(3)]], device const int* map [[buffer(4)]],
+                        constant DsSwigluWArgs& p [[buffer(5)]], uint2 gid [[thread_position_in_grid]]) {
+  const int i = gid.x, r = gid.y;
+  if (i >= p.I) return;
+  const size_t o = (size_t)r * p.I + i;
+  float g = float(gate[o]), u = float(up[o]);
+  if (p.limit > 0.f) { g = min(g, p.limit); u = clamp(u, -p.limit, p.limit); }
+  const float act = float(bfloat(g / (1.f + exp(-g)) * u));
+  a[o] = bfloat(act * w[map[r]]);
+}

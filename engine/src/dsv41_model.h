@@ -374,6 +374,8 @@ struct Dsv41 {
     lgb = B((size_t)V * 2 * 64);
     selpool = B(R * KSEL * 4);
     selcnt = B(R * 4);
+    xq = B(R * H * 2); ones = B(RK * 4);
+    for (size_t b = 0; b < RK; b++) ones.ptr<float>()[b] = 1.f;
     pkv = B(std::max<size_t>(R, 64) * 64 * 4); pki = B(std::max<size_t>(R, 64) * 64 * 4); pks = B(R * 4);
     zint = B(R * 4);
     memset(zint.ptr<char>(), 0, R * 4);
@@ -518,6 +520,22 @@ struct Dsv41 {
     e.groups(MTLSizeMake(R, 1, 1), MTLSizeMake(256, 1, 1));
   }
   bool mhc_fused = knob::on(KN::DS_MHC_FUSED);
+  // DS_QAT (p20-ds step 4): DeepSeek's official activation rounding (fakequant.py / kernel.py): FP8 inputs of the FP8
+  // linears and experts, FP8 window key, FP4 compressed KV (e4m3 scales, 16) and indexer q / k (ue8m0, 32), FP8 o
+  // before wo_a and wo_b, FP8 Engram rows; routed expert outputs weighted before the down projection's rounding.
+  // 0 = bf16 activations (the pre-21-Nov engine, named "bf16act").
+  bool qat = knob::on(KN::DS_QAT);
+  BufRef xq, ones;
+  void fq8(Enc& e, const BufRef& in, const BufRef& out, size_t n) {
+    struct { int n, mode; } a{(int)n, 0};
+    e.k("ds_fq8").buf(0, in).buf(1, out).args(2, a);
+    e.threads(MTLSizeMake(n, 1, 1), MTLSizeMake(256, 1, 1));
+  }
+  void fq4(Enc& e, const BufRef& x_, size_t n, int mode) {
+    struct { int n, mode; } a{(int)n, mode};
+    e.k("ds_fq4").buf(0, x_).buf(1, x_).args(2, a);
+    e.threads(MTLSizeMake(n, 1, 1), MTLSizeMake(256, 1, 1));
+  }
   void norm(Enc& e, const BufRef& in, const BufRef& w, const BufRef& o, int rows, int Dn) {
     struct { int D; float eps; int is, os; } a{Dn, c.eps, Dn, Dn};
     e.k("ds_rmsnorm").buf(0, in).buf(1, w).buf(2, o).args(3, a);
@@ -610,7 +628,13 @@ struct Dsv41 {
             }
             e.bar();
             for (int i = 0; i < n; i++) if (cs[i].ng > 0) rope0(e, cs[i].ik, y.freqs, cs[i].ng, 1, DI, cs[i].G0, (float)ratio);  // P6
+            if (qat)  // QAT: compressed KV FP4 (e4m3 scales, 16), after its RoPE (P5)
+              for (int i = 0; i < n; i++) if (cs[i].ng > 0) fq4(e, cs[i].cr, (size_t)cs[i].ng * D, 1);
             e.bar();
+            if (qat) {  // QAT: index keys FP4 (ue8m0, 32), after their RoPE (P6)
+              for (int i = 0; i < n; i++) if (cs[i].ng > 0) fq4(e, cs[i].ik, (size_t)cs[i].ng * DI, 0);
+              e.bar();
+            }
             for (int i = 0; i < n; i++) items[i].s->G[l] = cs[i].G0 + cs[i].ng;
           }
   }
@@ -751,13 +775,17 @@ struct Dsv41 {
             gather(st, st2, 4 * H / 2); gather(mixA, mixA2, 24); gather(xn, xn2, H / 2); gather(posb, posb2, 1);
             ro = ro2; R = R2;
           }
-          ds_run_lin(g, e, xn, y.wqa, qa, R);
+          const BufRef& xl = qat ? xq : xn;  // QAT: FP8 input of the FP8 linears
+          if (qat) fq8(e, xn, xq, (size_t)R * H);
+          ds_run_lin(g, e, xl, y.wqa, qa, R);
           norm(e, qa, y.qnw, qn, R, c.q_lora);
+          if (qat) fq8(e, qn, qn, (size_t)R * c.q_lora);  // feeds wq_b and the indexer's wq_b only
           ds_run_lin(g, e, qn, y.wqb, q, R);
           rope_p(e, q, y.freqs, R, NH, D, 0);
-          ds_run_lin(g, e, xn, y.wkv, kv, R);
+          ds_run_lin(g, e, xl, y.wkv, kv, R);
           norm(e, kv, y.kvnw, kv, R, D);
           rope_p(e, kv, y.freqs, R, 1, D, 0);
+          if (qat) fq8(e, kv, kv, (size_t)R * D);  // the window key, rope tail included
           if (y.src && !compressed_early) {
             ds_run_lin(g, e, xn, y.cwkv, ckv, R);
             if (ratio > 1) ds_run_lin(g, e, xn, y.cwg, cgt, R);
@@ -765,6 +793,7 @@ struct Dsv41 {
           if (y.isrc) {
             ds_run_lin(g, e, qn, y.iwqb, iq, R);
             rope_p(e, iq, y.freqs, R, IH, DI, 0);
+            if (qat) fq4(e, iq, (size_t)R * IH * DI, 0);
             ds_run_lin(g, e, xn, y.iwp, wpb, R);
             struct { int n; float scale; } wa{R * IH, 1.f / std::sqrt((float)DI * IH)};
             e.k("ds_bf16_to_f32_scaled").buf(0, wpb).buf(1, wpf).args(2, wa);
@@ -883,6 +912,7 @@ struct Dsv41 {
           }
           e.phases_end();
           rope_p(e, att, y.freqs, R, NH, D, 1);
+          if (qat) fq8(e, att, att, (size_t)R * NH * D);  // o before wo_a (the official code; mlx-vlm omits it)
           const int Kg = NH * D / c.o_groups;
           if (R >= 16 && !knob::present(KN::DS_NO_BF16_GEMM)) {  // wo_a: one GEMM per group (block-diagonal)
             for (int gi = 0; gi < c.o_groups; gi++)
@@ -900,6 +930,7 @@ struct Dsv41 {
               e.groups(MTLSizeMake((c.o_lora + 7) / 8, R, 1), MTLSizeMake(256, 1, 1));
             }
           }
+          if (qat) fq8(e, oa, oa, (size_t)R * c.o_groups * c.o_lora);
           ds_run_lin(g, e, oa, y.wob, f, R);
           struct { int H; } ea{H};
           e.k("ds_hc_expand").buf(0, st).buf(1, mixA).buf(2, f).args(3, ea);
@@ -929,11 +960,24 @@ struct Dsv41 {
           }
           struct { int I; float lim; } swa{I, c.swiglu_limit};
           const BufRef* cinv = &inv;
+          const bool qx = qat && !(R > gather_rows && a8_rows > 0 && RK >= a8_rows);  // (the A8 opt-in keeps its own rounding)
+          const BufRef& xe = qx ? xq : xn;  // QAT: FP8 expert / shared-expert input (the router reads xn)
+          if (qx) fq8(e, xn, xq, (size_t)R * H);
+          // QAT: the routed activation is weighted, rounded to bf16, then FP8 (map: act row -> its routing slot)
+          auto swiglu_routed = [&](const BufRef& map) {
+            if (qx) {
+              e.k("ds_swiglu_w").buf(0, g1).buf(1, u3).buf(2, act).buf(3, rw).buf(4, map).args(5, swa);
+              e.threads(MTLSizeMake(I, RK, 1), MTLSizeMake(256, 1, 1));
+              fq8(e, act, act, (size_t)RK * I);
+            } else {
+              e.k("ds_swiglu").buf(0, g1).buf(1, u3).buf(2, act).args(3, swa);
+              e.threads(MTLSizeMake(I, RK, 1), MTLSizeMake(256, 1, 1));
+            }
+          };
           if (R <= gather_rows) {  // decode: one GEMV per (row, expert), outputs in (row, slot) order
-            mx_gather_qmv(g, e, xn, H, y.w1, rowof, ridx, g1, RK, dummy);
-            mx_gather_qmv(g, e, xn, H, y.w3, rowof, ridx, u3, RK, dummy);
-            e.k("ds_swiglu").buf(0, g1).buf(1, u3).buf(2, act).args(3, swa);
-            e.threads(MTLSizeMake(I, RK, 1), MTLSizeMake(256, 1, 1));
+            mx_gather_qmv(g, e, xe, H, y.w1, rowof, ridx, g1, RK, dummy);
+            mx_gather_qmv(g, e, xe, H, y.w3, rowof, ridx, u3, RK, dummy);
+            swiglu_routed(iota);
             mx_gather_qmv(g, e, act, I, y.w2, iota, ridx, dn, RK, dummy);
             cinv = &iota;
           } else if (a8_rows > 0 && RK >= a8_rows && H % 64 == 0 && I == 2304 && H == 5120 && y.w1.bits == 4) {
@@ -971,25 +1015,26 @@ struct Dsv41 {
             e.k("moe_sort").buf(0, ridx).buf(1, offs).buf(2, perm).buf(3, inv).args(4, sa_);
             e.groups(MTLSizeMake(1, 1, 1), MTLSizeMake(1024, 1, 1));
             struct { int K, div; } gta{H, K};
-            e.k("moe_gather").buf(0, xn).buf(1, perm).buf(2, xs).args(3, gta);
+            e.k("moe_gather").buf(0, xe).buf(1, perm).buf(2, xs).args(3, gta);
             e.threads(MTLSizeMake(H, RK, 1), MTLSizeMake(256, 1, 1));
             mx_gqmm(g, e, xs, y.w1, offs, g1, RK);
             mx_gqmm(g, e, xs, y.w3, offs, u3, RK);
-            e.k("ds_swiglu").buf(0, g1).buf(1, u3).buf(2, act).args(3, swa);
-            e.threads(MTLSizeMake(I, RK, 1), MTLSizeMake(256, 1, 1));
+            swiglu_routed(perm);
             mx_gqmm(g, e, act, y.w2, offs, dn, RK);
           }
-          ds_run_lin(g, e, xn, y.s1, sg, R);
-          ds_run_lin(g, e, xn, y.s3, su, R);
+          ds_run_lin(g, e, xe, y.s1, sg, R);
+          ds_run_lin(g, e, xe, y.s3, su, R);
           e.k("ds_swiglu").buf(0, sg).buf(1, su).buf(2, sa).args(3, swa);
           e.threads(MTLSizeMake(I, R, 1), MTLSizeMake(256, 1, 1));
+          if (qx) fq8(e, sa, sa, (size_t)R * I);
           ds_run_lin(g, e, sa, y.s2, so, R);
+          const BufRef& cw = qx ? ones : rw;  // QAT: the routing weights are already in the routed rows
           struct { int H, k; } cba{H, K};
           if (mhc_fused) {  // combine + expand in one launch
-            e.k("ds_comb_expand").buf(0, dn).buf(1, *cinv).buf(2, rw).buf(3, so).buf(4, st).buf(5, mixF).args(6, cba);
+            e.k("ds_comb_expand").buf(0, dn).buf(1, *cinv).buf(2, cw).buf(3, so).buf(4, st).buf(5, mixF).args(6, cba);
             e.threads(MTLSizeMake(H, R, 1), MTLSizeMake(256, 1, 1));
           } else {
-            e.k("ds_moe_combine").buf(0, dn).buf(1, *cinv).buf(2, rw).buf(3, so).buf(4, f).args(5, cba);
+            e.k("ds_moe_combine").buf(0, dn).buf(1, *cinv).buf(2, cw).buf(3, so).buf(4, f).args(5, cba);
             e.threads(MTLSizeMake(H, R, 1), MTLSizeMake(256, 1, 1));
             e.k("ds_hc_expand").buf(0, st).buf(1, mixF).buf(2, f).args(3, ea);
             e.threads(MTLSizeMake(H, R, 1), MTLSizeMake(256, 1, 1));
@@ -1223,6 +1268,7 @@ struct Dsv41 {
     struct { int rows, D; } da{R * 24, W};
     e.k("ds_engram_dequant").buf(0, y.egr[0]).buf(1, y.egr[1]).buf(2, y.egr[2]).buf(3, emb).args(4, da);
     e.threads(MTLSizeMake(W, R * 24, 1), MTLSizeMake(256, 1, 1));
+    if (qat) fq8(e, emb, emb, (size_t)R * 24 * W);  // QAT: FP8 rows into the Engram projection
     ds_run_lin(g, e, emb, y.egwkv, egkv, R);
     struct { int H; float eps; } ga{H, c.eps};
     e.k("ds_engram_gate").buf(0, st).buf(1, egkv).buf(2, y.egqw).buf(3, y.egkw).args(4, ga);
