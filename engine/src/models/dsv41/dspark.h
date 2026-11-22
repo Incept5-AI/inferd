@@ -343,7 +343,8 @@ struct DsDraft {
     struct { int H; } ea{H};
     BufRef scr = m.tmp(lp.scratch_bytes);
     // DS_DRAFT_PHASES: independent dispatches between explicit barriers (row-kernel linears only: one dispatch each)
-    const bool ph = phases && e.conc && W <= 8 && m.xqmv_rows <= 0 && !dxq;
+    // (DS_DSPARK_XQMV adds one level: the plan after the router, then gate/up, swiglu, down from the plan)
+    const bool ph = phases && e.conc && W <= 8 && m.xqmv_rows <= 0;
     for (int st = 0; st < 3; st++) {
       Dsv41::Layer& y = S[st];
       m.mhc(e, y.hcA, m.mixA, m.mixF, y.anw, m.xn, W, st == 0);
@@ -407,6 +408,29 @@ struct DsDraft {
         ds_run_lin(g, e, m.xq, y.s1, m.sg, W);
         ds_run_lin(g, e, m.xq, y.s3, m.su, W);
         e.bar();
+        if (dxq) {  // router -> plan -> gate/up -> swiglu_w -> fq8 -> down, the shared expert beside it
+          BufRef plan = m.tmp(ds_xplan_ints(RK) * 4);
+          ds_xplan_run(e, m.ridx, plan, RK);
+          e.k("ds_swiglu").buf(0, m.sg).buf(1, m.su).buf(2, m.sa).args(3, swa);
+          e.threads(MTLSizeMake(I, W, 1), MTLSizeMake(256, 1, 1));
+          e.bar();
+          ds_xqmv2_run(e, m.xq, y.w1, y.w3, plan, m.g1, m.u3, RK, K);
+          m.fq8(e, m.sa, m.sa, (size_t)W * I);
+          e.bar();
+          e.k("ds_swiglu_w").buf(0, m.g1).buf(1, m.u3).buf(2, m.act).buf(3, m.rw).buf(4, m.iota).args(5, swa);
+          e.threads(MTLSizeMake(I, RK, 1), MTLSizeMake(256, 1, 1));
+          ds_run_lin(g, e, m.sa, y.s2, m.so, W);
+          e.bar();
+          m.fq8(e, m.act, m.act, (size_t)RK * I);
+          e.bar();
+          ds_xqmv_run(e, m.act, y.w2, plan, m.dn, RK, 1);
+          e.bar();
+          struct { int H, k; } cba{H, K};
+          e.k("ds_comb_expand").buf(0, m.dn).buf(1, m.iota).buf(2, m.ones).buf(3, m.so).buf(4, m.st).buf(5, m.mixF).args(6, cba);
+          e.threads(MTLSizeMake(H, W, 1), MTLSizeMake(256, 1, 1));
+          e.phases_end();
+          continue;
+        }
         mx_gather_qmv(g, e, m.xq, H, y.w1, rowof3, m.ridx, m.g1, RK, m.dummy);
         mx_gather_qmv(g, e, m.xq, H, y.w3, rowof3, m.ridx, m.u3, RK, m.dummy);
         e.k("ds_swiglu").buf(0, m.sg).buf(1, m.su).buf(2, m.sa).args(3, swa);
