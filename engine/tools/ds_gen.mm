@@ -112,8 +112,8 @@ int main(int argc, char** argv) {
       const double busy0 = m.gpu_busy;
       const double pso_ms0 = g.pso_ms;
       const int pso_n0 = (int)g.pso_created;
-      // DS_EARLY=1 (env while config.h is frozen): drafts behind the verify (Dsv41::after_picks, DsDraft::encode_chain)
-      const bool early = getenv("DS_EARLY") && atoi(getenv("DS_EARLY")) > 0;
+      // DS_EARLY (default 1): drafts behind the verify (Dsv41::after_picks, DsDraft::encode_chain)
+      const bool early = knob::i(KN::DS_EARLY) > 0;
       bool have = false;  // nd: this round's drafts, made by the previous round's chain
       int nd[8], chained = 0, early_bad = 0;
       while ((int)out[0].size() < N) {

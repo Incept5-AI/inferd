@@ -262,7 +262,7 @@ inline bool ds_mx8_from_bf16(Gpu& g, const BufRef& bf, size_t n, BufRef& codes, 
   });
   return bad_.load() == 0;
 }
-inline const bool ds_woa8 = getenv("DS_WOA8") && atoi(getenv("DS_WOA8")) > 0;
+inline bool ds_woa8_on() { static const bool v = knob::i(KN::DS_WOA8) > 0; return v; }
 inline bool ds_rows_ok(const DsLin& l, int T) {
   if (ds_rows_max <= 0 || T > std::min(ds_rows_max, 8)) return false;
   if (l.is_mx) return l.mx.bits == 8 && l.K % 128 == 0 && l.N % 8 == 0;
@@ -554,7 +554,7 @@ struct Dsv41 {
       y.anw = ck.load(g, p + "attn_norm.weight"); y.qnw = ck.load(g, p + "attn.q_norm.weight");
       y.kvnw = ck.load(g, p + "attn.kv_norm.weight"); y.fnw = ck.load(g, p + "ffn_norm.weight");
       y.sinks = ck.load(g, p + "attn.attn_sink"); y.woa = ck.load(g, p + "attn.wo_a.weight");
-      if (ds_woa8) {
+      if (ds_woa8_on()) {
         const size_t nw = (size_t)c.o_groups * c.o_lora * (c.heads * c.head_dim / c.o_groups);
         if (!ds_mx8_from_bf16(g, y.woa, nw, y.woa8, y.woa8s)) {
           fprintf(stderr, "DS_WOA8: layer %d wo_a is not exactly MXFP8; keeping bf16 rows\n", l);

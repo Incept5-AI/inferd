@@ -81,10 +81,10 @@ int main(int argc, char** argv) {
     DsDepth sp_depth(sp_mode, knob::i(KN::DS_DSPARK_AUTO_KMAX));
     unsigned long long sp_last = ~0ull;
     size_t sp_hk[9] = {};
-    // DS_EARLY=1 (env while config.h is frozen): drafts behind the verify. A round's verify step encodes the next
+    // DS_EARLY (default 1): drafts behind the verify. A round's verify step encodes the next
     // round's drafter pass right behind its picks (DsDraft::encode_chain); the next round takes those drafts when it is
     // the same request at the position the chain drafted for.
-    const bool sp_early = getenv("DS_EARLY") && atoi(getenv("DS_EARLY")) > 0;
+    const bool sp_early = knob::i(KN::DS_EARLY) > 0;
     uint64_t ch_id = 0;
     int ch_pos = -1, ch_d[8];
     size_t sp_chained = 0, sp_early_bad = 0;

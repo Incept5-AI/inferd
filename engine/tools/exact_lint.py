@@ -20,6 +20,7 @@ import re
 import sys
 
 ALLOW_CONTRACT = {
+    "kernels/model/dsv41_mma.metal": "DeepSeek DSpark drafter tiles (DS_DSPARK_MMA, L4b): drafts only, never the output; the gated drafts (mm1) were built this way",
     "kernels/model/hy4.metal": "Hy4 (built -fno-fast-math since hy4flash); moves to $EXACT with a gated Hy4 step",
     "kernels/model/inkling.metal": "Inkling fp32 kernels (L6); moves to $EXACT with a gated Inkling step",
 }
