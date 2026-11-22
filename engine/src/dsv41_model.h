@@ -185,8 +185,20 @@ inline void ds_run_lin(Gpu& g, Enc& e, const BufRef& x, const DsLin& l, const Bu
 inline void mx_gather_qmv(Gpu& g, Enc& e, const BufRef& x, int ldx, const MxExperts& W, const BufRef& lhs, const BufRef& rhs,
                           const BufRef& y, int B, const BufRef& dummy) {
   char name[128];
+  const bool fast = route::RoutePolicy::mx_qmv_fast(W.N, W.K, W.bits);
+  static const int gq = knob::i(KN::DS_GQMV);  // ds_gqmv: MLX's arithmetic, loads first (RPS * 10 + NSG; 1 = 42)
+  if (gq > 0 && W.bits == 4 && std::string(W.mode()) == "mxfp4" && ((W.K == 5120 && fast) || (W.K == 2304 && !fast))) {
+    const int rps = gq == 1 ? 4 : gq / 10, nsg = gq == 1 ? 2 : gq % 10;
+    if (rps > 0 && nsg > 0 && W.N % (rps * nsg) == 0) {
+      snprintf(name, sizeof name, "ds_gqmv_k%d_r%d_s%d", W.K, rps, nsg);
+      const int N = W.N;
+      e.k(name).buf(0, W.w).buf(1, W.s).buf(2, x).buf(3, lhs).buf(4, rhs).buf(5, y).args(6, N).args(7, ldx);
+      e.groups(MTLSizeMake(1, N / (rps * nsg), B), MTLSizeMake(32, nsg, 1));
+      return;
+    }
+  }
   // qmv_fast's rule (route.h, as mx_gemm): the down projection (K 2304) is not a multiple of its K step.
-  snprintf(name, sizeof name, "%s_gather_qmv%s_bfloat16_t_gs_32_b_%d", W.mode(), route::RoutePolicy::mx_qmv_fast(W.N, W.K, W.bits) ? "_fast" : "", W.bits);
+  snprintf(name, sizeof name, "%s_gather_qmv%s_bfloat16_t_gs_32_b_%d", W.mode(), fast ? "_fast" : "", W.bits);
   const int K = W.K, N = W.N, one = 1;
   const int xshape[3] = {B, 1, K}, wshape[3] = {W.E, N, K}, bshape[1] = {B};
   const int64_t xstr[1] = {ldx}, wstr[1] = {(int64_t)N * K * W.bits / 32}, sstr[1] = {(int64_t)N * K / 32}, lstr[1] = {1}, rstr[1] = {1};

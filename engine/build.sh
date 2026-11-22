@@ -91,7 +91,7 @@ clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framew
 clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framework IOKit -framework IOSurface tools/qsa_stats.mm -o build/decode_test_qsastats
 clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framework IOKit -framework IOSurface tools/qa8_dbg.mm -o build/qa8_dbg  # QA8 kernel vs CPU
 clang++ -std=c++20 -O2 tools/tree_sim.cc -o build/tree_sim
-for t in ds_fwd ds_gen ds_server ds_inv ds_hctest ds_mxtest ds_moetest ds_sel_test ds_rows_test ds_idx_test ds_attn_test ds_mhc_bench ds_route_test ds_batch_test ds_fq_test ds_xqmv_test ds_rowsc_test; do clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framework IOKit -framework IOSurface tools/$t.mm -o build/$t; done  # DeepSeek V4.1 port tools
+for t in ds_fwd ds_gen ds_server ds_inv ds_hctest ds_mxtest ds_moetest ds_sel_test ds_rows_test ds_idx_test ds_attn_test ds_mhc_bench ds_route_test ds_batch_test ds_fq_test ds_xqmv_test ds_rowsc_test ds_gqmv_test; do clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framework IOKit -framework IOSurface tools/$t.mm -o build/$t; done  # DeepSeek V4.1 port tools
 clang++ -std=c++20 -O2 tools/grammar_test.cc -o build/grammar_test  # host-only: src/core/grammar.h (structured output)
 clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framework IOKit -framework IOSurface tools/spec_sample_test.mm -o build/spec_sample_test  # GPU, no model: speculative sampler vs src/core/sampling.h
 # Host-only tests (Codex review 2026-11-02, S07/S08): strict JSON reader, safetensors header validation, SSD tier.
