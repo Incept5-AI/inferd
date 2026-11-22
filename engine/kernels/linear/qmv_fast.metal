@@ -1,0 +1,49 @@
+// Decode qmv with compile-time K (refactor P22 per-shape qmv): y[m][n] = bf16(sum_k W[n][k] x[m][k]) for up to MAXB
+// input rows, each weight row read once for all rows. 8 bytes a lane a step (kernels/common/qdot.h), RPS output rows a
+// simdgroup, NSG simdgroups a threadgroup. Used for GLM-5.3-Flash's stacked KDA in_proj (q|k|v|f_a|g_a|b, 4096 ->
+// 24,896: stacking rows leaves each row's sum unchanged) and o_proj (8192 -> 4096).
+// Exact class, batch invariant (a row's sum never depends on the other rows). Build with -fno-fast-math
+// -ffp-contract=off.
+#include "../common/qdot.h"
+
+struct QmvfArgs { int R, N; };
+// grid: ceil(N / (RPS * NSG)) threadgroups, NSG * RG * 32 threads. N % RPS == 0. RG row groups: simdgroup sg takes
+// columns of group sg / RG and input rows [(sg % RG) * MPS, + MPS); the RG simdgroups of a column group read the same
+// weight rows (DRAM once, the others from cache), which spreads the per-row work at B > 2 over more simdgroups. A row's
+// arithmetic does not depend on RG, MPS, RPS or NSG.
+template <int BITS, int K, int RPS, int NSG, int MPS, int RG, bool FLIP>
+kernel void qmvf(device const bfloat* x [[buffer(0)]], device const uchar* W [[buffer(1)]],
+                 device const bfloat* S [[buffer(2)]], device const bfloat* Z [[buffer(3)]], device bfloat* y [[buffer(4)]],
+                 constant QmvfArgs& a [[buffer(5)]], uint tg [[threadgroup_position_in_grid]],
+                 uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  const int cg = (int)sg / RG, rg = (int)sg % RG;
+  const int n0 = ((int)tg * NSG + cg) * RPS;
+  if (n0 >= a.N) return;
+  constexpr int RBY = K * BITS / 8, KG = K / 64;
+  int rows[MPS];
+#pragma unroll
+  for (int m = 0; m < MPS; m++) rows[m] = rg * MPS + m < a.R ? rg * MPS + m : -1;
+  if (rows[0] < 0) return;
+  float acc[RPS * MPS];
+  dot1<BITS, FLIP, K, RPS, MPS>(x, rows, W + (size_t)n0 * RBY, S + (size_t)n0 * KG, Z + (size_t)n0 * KG, lane, acc);
+#pragma unroll
+  for (int j = 0; j < RPS; j++)
+#pragma unroll
+    for (int m = 0; m < MPS; m++) {
+      if (rows[m] < 0) continue;
+      const float v = simd_sum(acc[j * MPS + m]);
+      if (lane == 0) y[(size_t)rows[m] * a.N + n0 + j] = bfloat(v);
+    }
+}
+
+// qmvf<bits>_k<K>_r<RPS>_n<NSG>_b<MPS>[_g<RG>]: _b = rows per simdgroup (B <= MPS * RG)
+#define QF(BITS, K, RP, NS, B, RG, sfx)                                                                                \
+  template [[host_name("qmvf" #BITS "_k" #K "_r" #RP "_n" #NS "_b" #B sfx)]] kernel void qmvf<BITS, K, RP, NS, B, RG, false>( \
+      device const bfloat*, device const uchar*, device const bfloat*, device const bfloat*, device bfloat*,          \
+      constant QmvfArgs&, uint, uint, uint);
+#define QF_B(BITS, K, RP, NS)                                                                                           \
+  QF(BITS, K, RP, NS, 1, 1, "") QF(BITS, K, RP, NS, 2, 1, "") QF(BITS, K, RP, NS, 4, 1, "") QF(BITS, K, RP, NS, 8, 1, "") \
+  QF(BITS, K, RP, NS, 1, 2, "_g2") QF(BITS, K, RP, NS, 1, 4, "_g4") QF(BITS, K, RP, NS, 1, 8, "_g8")                    \
+  QF(BITS, K, RP, NS, 2, 2, "_g2") QF(BITS, K, RP, NS, 2, 4, "_g4") QF(BITS, K, RP, NS, 4, 2, "_g2")
+#define QF_K(BITS, K) QF_B(BITS, K, 1, 2) QF_B(BITS, K, 2, 1) QF_B(BITS, K, 2, 2) QF_B(BITS, K, 4, 1) QF_B(BITS, K, 4, 2)
+QF_K(4, 4096) QF_K(8, 4096) QF_K(4, 8192) QF_K(8, 8192)
