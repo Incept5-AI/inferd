@@ -26,6 +26,12 @@ struct G5Engine {
   static constexpr int kLmqaWins = 520;  // list entries per row: the indexer's 512 windows + the partial one (+ pad)
   struct Work { int slot, pos0; const int* toks; int n; };
   int NL;  // layers resident and run (G5_LAYERS=n: the first n, then the head: debug)
+  // MoE layers of steps <= 8 rows on kernels/moe/moe_m1.metal (G5_M1=1, the default; refactor P19b): the kernels are
+  // compiled for GLM-5.3-Flash's shapes, "g5p" (4-bit shared expert) or "g5j" (8-bit shared expert); nullptr = other
+  // shapes or bits (the g5m_* chain).
+  const char* m1cfg = nullptr;
+  struct M1Args { int R, umax; float scale, rlim, slim; int pad; };  // kernels/moe/moe_m1.metal
+  struct M1Comb { int R, D; };
 
   G5Engine(Glm5Flash& m, int nslot, int cap, int Rmax) : m(m), g(m.g), nslot(nslot), cap(cap), capP(cap / 4), Rmax(Rmax) {
     const int C = m.Hl * m.Dl;
@@ -54,6 +60,18 @@ struct G5Engine {
       lm_bt = m.buf((size_t)nslot * (cap / 32) * 4);
       for (int i = 0; i < nslot * (cap / 32); i++) lm_bt.ptr<int>()[i] = i;  // slot s, block b -> s * cap / 32 + b
     }
+    if (knob::i(KN::G5_M1) && m.D == 4096 && m.E == 288 && m.topk == 8 && m.moe_inter == 2048)
+      for (const auto& y : Ly) {
+        if (!y.moe) continue;
+        const bool rt4 = y.sw_gate.q.bits == 4 && y.sw_up.q.bits == 4 && y.sw_down.q.bits == 4 &&
+                         y.sw_gate.q.N == 2048 && y.sw_gate.q.K == 4096 && y.sw_down.q.N == 4096 && y.sw_down.q.K == 2048;
+        const int sb = y.gate.q.bits;
+        const bool sh = y.up.q.bits == sb && y.down.q.bits == sb && (sb == 4 || sb == 8) && y.gate.q.N == 2048 &&
+                        y.gate.q.K == 4096 && y.down.q.N == 4096 && y.down.q.K == 2048;
+        const char* c = rt4 && sh ? (sb == 4 ? "g5p" : "g5j") : nullptr;
+        if (!c || (m1cfg && strcmp(m1cfg, c))) { m1cfg = nullptr; break; }  // one config for every MoE layer
+        m1cfg = c;
+      }
   }
   // A new sequence in this slot: zero its recurrent state and conv tail (attention caches are overwritten by position).
   void reset_slot(int s) {
@@ -160,6 +178,7 @@ struct G5Engine {
     const bool gpu_moe = R <= 64 && !knob::present(KN::G5_HOST_MOE);
     static const bool host_sorted_off = knob::present(KN::G5_HOST_MOE);
     const bool sorted_moe = !gpu_moe && !host_sorted_off;  // larger steps: GPU expert sort + gathered qmm
+    const bool use_m1 = gpu_moe && m1cfg && R <= 8;  // P19b (G5_SKIP's experts / shared / router do not apply)
     BufRef moffs = sb((size_t)m.E * 4 + 16), mperm = sb((size_t)R * m.topk * 4), minv = sb((size_t)R * m.topk * 4);
     moffs_ = moffs;
     BufRef gt = sb((size_t)R * I * 2), up = sb((size_t)R * I * 2), act = sb((size_t)R * I * 2), sh = sb((size_t)R * D * 2),
@@ -359,6 +378,28 @@ struct G5Engine {
         if (!y.moe) {
           mlp(e, y, xn, r_, R);
           hc_expand(e);
+        } else if (use_m1) {  // P19b: 3 launches + the combine folded into the mHC expand
+          const int mb = R <= 1 ? 1 : R <= 2 ? 2 : R <= 4 ? 4 : 8;
+          const M1Args ma{R, std::min(E, R * K), m.scale_r, m.limit, m.limit, 0};
+          char nm[48];
+          snprintf(nm, sizeof nm, "m1_logits_%s_s2_b%d", m1cfg, mb);  // plan / ctr / rsg: unused here
+          e.k(nm).buf(0, xn).buf(1, y.router).buf(2, y.router).buf(3, y.router).buf(4, rlog).buf(5, y.ebias)
+              .buf(6, plan).buf(7, ridx).buf(8, rw).buf(9, rw).buf(10, plan).args(11, ma);
+          e.groups(S3((E + 3) / 4), S3(256));
+          snprintf(nm, sizeof nm, "m1_gu_%s_n8_r2_b1_pr", m1cfg);  // slots: R x 8 picks, then R shared experts
+          e.k(nm).buf(0, xn).buf(1, xn).buf(2, y.sw_gate.q.wq).buf(3, y.sw_gate.q.s).buf(4, y.sw_gate.q.b)
+              .buf(5, y.sw_up.q.wq).buf(6, y.sw_up.q.s).buf(7, y.sw_up.q.b).buf(8, y.gate.q.wq).buf(9, y.gate.q.s)
+              .buf(10, y.gate.q.b).buf(11, y.up.q.wq).buf(12, y.up.q.s).buf(13, y.up.q.b).buf(14, rlog)
+              .buf(15, y.ebias).buf(16, plan).buf(17, ridx).buf(18, rw).buf(19, rw).buf(20, ag).buf(21, act).args(22, ma);
+          e.groups(S3(MI / 16, R * (K + 1)), S3(256));
+          snprintf(nm, sizeof nm, "m1_dn_%s_n1_r2_b1_pk", m1cfg);
+          e.k(nm).buf(0, ag).buf(1, act).buf(2, y.sw_down.q.wq).buf(3, y.sw_down.q.s).buf(4, y.sw_down.q.b)
+              .buf(5, y.down.q.wq).buf(6, y.down.q.s).buf(7, y.down.q.b).buf(8, plan).buf(9, ridx).buf(10, yg)
+              .buf(11, sh).args(12, ma);
+          e.groups(S3(D / 2, R * (K + 1)), S3(32));
+          const M1Comb ca{R, D};
+          e.k("m1_comb_hcx_g5").buf(0, X).buf(1, yg).buf(2, sh).buf(3, rw).buf(4, post).buf(5, comb).args(6, ca);
+          e.threads(S3(D, R), S3(256));
         } else {
           G5Args ra{R, D, K, E, 0, m.scale_r};
           if (small && E <= 512 && K <= 32) {
