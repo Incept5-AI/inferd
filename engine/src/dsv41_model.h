@@ -563,7 +563,7 @@ struct Dsv41 {
            bool first_) {
     const int S = 4 * H / 512;
     BufRef part = tmp((size_t)R * S * 25 * 4);
-    struct { int H, S, iters; float eps, hc_eps; int first; } a{H, S, c.hc_iters, c.eps, c.hc_eps, first_ ? 1 : 0};
+    struct { int H, S, iters; float eps, hc_eps; int first, skip; } a{H, S, c.hc_iters, c.eps, c.hc_eps, first_ ? 1 : 0, 0};
     e.k("ds_mhc_part").buf(0, st).buf(1, hc[0]).buf(2, part).args(3, a);
     e.groups(MTLSizeMake(S, R, 1), MTLSizeMake(256, 1, 1));
     e.k("ds_mhc_pre").buf(0, st).buf(1, part).buf(2, hc[1]).buf(3, hc[2]).buf(4, mix_out).buf(5, mix_prev).buf(6, w)

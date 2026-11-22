@@ -219,7 +219,7 @@ kernel void ds_argmax_fin(device const float* pv [[buffer(0)]], device const int
 //                the PREVIOUS boundary's mixes (mix_prev; layer 0's attention: stream 0) to x (rounded to bf16, as the
 //                three-kernel path stores it) and RMS-norms x with w -> y. The norm's reduction is ds_rmsnorm's.
 // The collapse and norm are the old kernels' arithmetic; the mixes' summation order is new (fp32, fixed).
-struct DsMhcArgs { int H, S, iters; float eps, hc_eps; int first; };
+struct DsMhcArgs { int H, S, iters; float eps, hc_eps; int first, skip; };  // skip: bench only (1 tail, 2 collapse, 4 partial sums)
 kernel void ds_mhc_part(device const bfloat* streams [[buffer(0)]], device const float* fn [[buffer(1)]],
                         device float* part [[buffer(2)]], constant DsMhcArgs& p [[buffer(3)]],
                         uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
@@ -256,9 +256,12 @@ kernel void ds_mhc_pre(device const bfloat* streams [[buffer(0)]], device const 
   const int K = 4 * p.H, H = p.H;
   threadgroup float tot[25];
   threadgroup float nrm[8];
+  threadgroup float pt[64 * 25];  // the partials, staged (S <= 64): every thread loads a few, then 25 ordered sums
+  for (int i = tid; i < p.S * 25; i += 256) pt[i] = part[(size_t)t * p.S * 25 + i];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
   if (tid < 25) {
     float v = 0.f;
-    for (int s = 0; s < p.S; s++) v += part[((size_t)t * p.S + s) * 25 + tid];
+    if (!(p.skip & 4)) for (int s = 0; s < p.S; s++) v += pt[s * 25 + tid];
     tot[tid] = v;
   }
   // collapse with the previous boundary's pre, then the RMS norm (ds_rmsnorm's order)
@@ -266,6 +269,7 @@ kernel void ds_mhc_pre(device const bfloat* streams [[buffer(0)]], device const 
   device const float* pre = mix_prev + (size_t)t * 24;
   const float p0 = pre[0], p1 = pre[1], p2 = pre[2], p3 = pre[3];
   float ss = 0.f;
+  if (!(p.skip & 2))
   for (int h = tid; h < H; h += 256) {
     const float v = p.first ? float(st[h]) : float(bfloat(p0 * float(st[h]) + p1 * float(st[H + h]) + p2 * float(st[2 * H + h]) +
                                                           p3 * float(st[3 * H + h])));
@@ -277,12 +281,13 @@ kernel void ds_mhc_pre(device const bfloat* streams [[buffer(0)]], device const 
   float nt = 0.f;
   for (int i = 0; i < 8; i++) nt += nrm[i];
   const float r = rsqrt(nt / H + p.eps);
+  if (!(p.skip & 2))
   for (int h = tid; h < H; h += 256) {
     const float v = p.first ? float(st[h]) : float(bfloat(p0 * float(st[h]) + p1 * float(st[H + h]) + p2 * float(st[2 * H + h]) +
                                                           p3 * float(st[3 * H + h])));
     y[(size_t)t * H + h] = bfloat(v * r * float(w[h]));
   }
-  if (tid >= 32) return;
+  if (tid >= 32 || (p.skip & 1)) return;
   // the mixes of this boundary (ds_hc_mix's tail), one simdgroup: lane l < 8 the pre / post sigmoids, lane 4i + j < 16
   // the Sinkhorn element (i, j). Every sum reads its four terms by shuffle in ds_hc_mix's order (((a + b) + c) + d).
   const float rr = rsqrt(tot[24] / K + p.eps);
