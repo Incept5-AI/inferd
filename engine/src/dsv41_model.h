@@ -84,6 +84,24 @@ inline const int ds_rows_max = knob::i(KN::DS_ROWS);
 // Element strides: ldx / ldy per row, xz / wz / sz / yz per z (wz in weight elements; MXFP8: bytes of codes).
 inline void ds_rows_run(Gpu& g, Enc& e, int wt, const BufRef& W, const BufRef& S, const BufRef& x, int ldx, const BufRef& y,
                         int ldy, int N, int K, int T, bool f32, int Z = 1, long xz = 0, long wz = 0, long sz = 0, long yz = 0) {
+  static const int nc1 = knob::i(KN::DS_ROWS_NC);  // one-row calls: columns a lane group (2 or 4; else ds_rows)
+  if (T == 1 && (nc1 == 2 || nc1 == 4)) {
+    static id<MTLComputePipelineState> p1[2][3][2][2] = {};
+    const int chunk1 = wt == 0 ? 32 : 16, ncg = K / chunk1;
+    const int li1 = ncg % 32 == 0 ? 0 : ncg % 8 == 0 ? 1 : 2, lpc1 = li1 == 0 ? 32 : li1 == 1 ? 8 : 4;
+    auto& q = p1[wt][li1][nc1 == 4][f32];
+    if (!q) {
+      char n[64];
+      snprintf(n, sizeof n, "ds_rows1_%s_l%d_c%d_%s", wt == 0 ? "mx8" : "bf16", lpc1, nc1, f32 ? "f" : "b");
+      q = g.pso_ptr(n);
+      g.pso_names[(__bridge void*)q] = n;
+    }
+    struct { int N, K, T, ldx, ldy; long xz, wz, sz, yz; } a1{N, K, 1, ldx, ldy, xz, wt == 0 ? wz / 4 : wz, sz, yz};
+    e.k(q).buf(0, W).buf(1, wt == 0 ? S : W).buf(2, x).buf(3, y).args(4, a1);
+    const int cols = 8 * (32 / lpc1) * nc1;
+    e.groups(MTLSizeMake((N + cols - 1) / cols, 1, Z), MTLSizeMake(256, 1, 1));
+    return;
+  }
   static id<MTLComputePipelineState> pc[2][3][4][2] = {};
   const int chunk = wt == 0 ? 32 : 16, nc = K / chunk;
   const int li = nc % 32 == 0 ? 0 : nc % 8 == 0 ? 1 : 2, lpc = li == 0 ? 32 : li == 1 ? 8 : 4;

@@ -72,6 +72,17 @@ int main(int argc, char** argv) {
               inv = inv && (sh.f32 ? Y.ptr<float>()[o] == Y1.ptr<float>()[o1] : Y.ptr<uint16_t>()[o] == Y1.ptr<uint16_t>()[o1]);
             }
           }
+      double gbs = 0;
+      {  // bandwidth: 20 back-to-back calls in one command buffer
+        id<MTLCommandBuffer> cb2 = [g.queue commandBuffer];
+        Enc e2(g, cb2);
+        for (int it = 0; it < 20; it++)
+          ds_rows_run(g, e2, sh.wt, W, S, X, K, Y, N, N, K, T, sh.f32, Z, (long)T * K, (long)N * K, (long)N * K / 32, (long)T * N);
+        e2.end(); [cb2 commit]; [cb2 waitUntilCompleted];
+        const double s = (cb2.GPUEndTime - cb2.GPUStartTime) / 20;
+        gbs = (double)wn * (sh.wt == 0 ? 1.03125 : 2.0) / s / 1e9;
+        printf("     %.1f us a call, %.0f GB/s of weights\n", s * 1e6, gbs);
+      }
       const double tol = sh.f32 ? 1e-5 : 8e-3;
       const bool ok = maxrel < tol && inv;
       bad += !ok;

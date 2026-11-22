@@ -627,3 +627,73 @@ kernel void ds_router_rank(device const float* logits [[buffer(0)]], device cons
     }
   }
 }
+
+// One-row variant of ds_rows (decode at B = 1): NC columns a lane group share each x load (x is 2 bytes a value
+// against MXFP8's 1, so ds_rows at one column a lane group moved twice the weights' bytes through L1). Per column the
+// arithmetic and its order are ds_rows' exactly (same per-lane chains, same butterfly), so its bits equal ds_rows at
+// any RT: one-row decode and multi-row verify agree bit for bit. grid (ceil(N / (8 * (32 / LPC) * NC)), 1, Z).
+template <int WT, int LPC, int NC, typename O>
+kernel void ds_rows1(device const uint* W [[buffer(0)]], device const uchar* S [[buffer(1)]], device const ushort* X [[buffer(2)]],
+                     device O* Y [[buffer(3)]], constant DsRowsArgs& a [[buffer(4)]], uint3 tg [[threadgroup_position_in_grid]],
+                     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  constexpr int CPS = 32 / LPC;
+  const int li = lane % LPC, n0 = ((tg.x * 8 + sg) * CPS + lane / LPC) * NC, z = tg.z;
+  if (n0 >= a.N) return;  // whole lane groups leave together
+  float acc[NC];
+  for (int c = 0; c < NC; c++) acc[c] = 0.f;
+  device const ushort* xb = X + z * a.xz;
+  if (WT == 0) {
+    const int nG = a.K / 32;
+    for (int g = li; g < nG; g += LPC) {
+      float xf[32];
+      device const uint4* xr = (device const uint4*)(xb + g * 32);
+      for (int q = 0; q < 4; q++) {
+        const uint4 xv = xr[q];
+        const uint xw[4] = {xv.x, xv.y, xv.z, xv.w};
+        for (int i = 0; i < 4; i++) { xf[8 * q + 2 * i] = ds_bf(ushort(xw[i] & 0xFFFFu)); xf[8 * q + 2 * i + 1] = ds_bf(ushort(xw[i] >> 16)); }
+      }
+      for (int c = 0; c < NC; c++) {
+        const int n = n0 + c;
+        if (n >= a.N) break;
+        device const uint4* wr = (device const uint4*)(W + z * a.wz + (size_t)n * (a.K / 4));
+        const uint4 c0 = wr[2 * g], c1 = wr[2 * g + 1];
+        const float sc = ds_e8m0(S[z * a.sz + (size_t)n * nG + g]) * 256.f;
+        const uint cw[8] = {c0.x, c0.y, c0.z, c0.w, c1.x, c1.y, c1.z, c1.w};
+        float gs = 0.f;
+        for (int i = 0; i < 8; i++)
+          for (int b = 0; b < 4; b++) gs = fma(ds_e4m3h((cw[i] >> (8 * b)) & 0xFFu), xf[4 * i + b], gs);
+        acc[c] = fma(gs, sc, acc[c]);
+      }
+    }
+  } else {
+    const int nC = a.K / 16;
+    for (int g = li; g < nC; g += LPC) {
+      device const uint4* xr = (device const uint4*)(xb + g * 16);
+      const uint4 x0 = xr[0], x1 = xr[1];
+      const uint xw[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
+      for (int c = 0; c < NC; c++) {
+        const int n = n0 + c;
+        if (n >= a.N) break;
+        device const uint4* wr = (device const uint4*)((device const ushort*)W + z * a.wz + (size_t)n * a.K);
+        const uint4 c0 = wr[2 * g], c1 = wr[2 * g + 1];
+        const uint cw[8] = {c0.x, c0.y, c0.z, c0.w, c1.x, c1.y, c1.z, c1.w};
+        float s = acc[c];
+        for (int i = 0; i < 8; i++) {
+          s = fma(ds_bf(ushort(cw[i] & 0xFFFFu)), ds_bf(ushort(xw[i] & 0xFFFFu)), s);
+          s = fma(ds_bf(ushort(cw[i] >> 16)), ds_bf(ushort(xw[i] >> 16)), s);
+        }
+        acc[c] = s;
+      }
+    }
+  }
+  for (int c = 0; c < NC; c++)
+    for (int o = LPC / 2; o > 0; o >>= 1) acc[c] += simd_shuffle_xor(acc[c], o);
+  if (li == 0)
+    for (int c = 0; c < NC && n0 + c < a.N; c++) Y[z * a.yz + n0 + c] = O(acc[c]);
+}
+#define DS_ROWS1(wt, wn, lpc, nc, ot, on)                                                                                  \
+  template [[host_name("ds_rows1_" wn "_l" #lpc "_c" #nc "_" on)]] kernel void ds_rows1<wt, lpc, nc, ot>(                  \
+      device const uint*, device const uchar*, device const ushort*, device ot*, constant DsRowsArgs&, uint3, uint, uint);
+#define DS_ROWS1_L(wt, wn, nc, ot, on) DS_ROWS1(wt, wn, 32, nc, ot, on) DS_ROWS1(wt, wn, 8, nc, ot, on) DS_ROWS1(wt, wn, 4, nc, ot, on)
+DS_ROWS1_L(0, "mx8", 2, bfloat, "b") DS_ROWS1_L(0, "mx8", 4, bfloat, "b") DS_ROWS1_L(0, "mx8", 2, float, "f") DS_ROWS1_L(0, "mx8", 4, float, "f")
+DS_ROWS1_L(1, "bf16", 2, bfloat, "b") DS_ROWS1_L(1, "bf16", 4, bfloat, "b") DS_ROWS1_L(1, "bf16", 2, float, "f") DS_ROWS1_L(1, "bf16", 4, float, "f")
