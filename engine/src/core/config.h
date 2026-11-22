@@ -261,8 +261,9 @@ constexpr double kBig = 1e18;
   X(WXA16T_V64, Perf, None, Atoi, 4, "", 0, 6, "wxa16t variant on 64-row tiles (every row count): 0 plain, 2 two matmuls in flight, 4 shared activation tile, 6 both") \
   X(WXA16T_NSG64, Perf, None, Atoi, 4, "", 2, 8, "64-row tiles per threadgroup (2 / 4 / 8)") \
   X(QMMT_ADD, Perf, None, Atoi, 1, "", 0, 1, "qmmt (tile-major prefill linears): the residual add of o_proj / out_proj / down in the GEMM epilogue (same bits as the scratch + add_inplace pair it replaces)") \
-  X(QMMT_BM, Perf, None, Atoi, 64, "", 32, 128, "qmmt row tile for steps of >= 128 rows: 64 (MLX) or 128 (same bits per element; less dequantization per MMA)") \
-  X(QMMT_SWZ, Perf, None, Atoi, 0, "", 0, 1, "qmmt dispatch order: 1 = row blocks fastest (threadgroups in flight share a weight tile); same bits") \
+  X(QMMT_BM, Perf, None, Atoi, 128, "", 32, 128, "qmmt row tile for steps of >= 128 rows: 128 (default since session 5: half the dequantization per MMA; all linears per 512-row step M5 Pro 877-909 -> 861 ms, M6 1450-1461 -> 1377) or 64 (MLX's); same bits per element (logits identical at chunks 1536 / 1000 on both minis)") \
+  X(QMMT_SWZ, Perf, None, Atoi, 1, "", 0, 1, "qmmt dispatch order: 1 (default since session 5) = row blocks fastest, so the threadgroups in flight share a weight tile (M6 1024-row steps 3407-3468 -> 2809-2818 ms alone; with QMMT_BM=128: M5 Pro 512 rows 861 -> 856, M6 1377 -> 1372); 0 = MLX's order; same bits") \
+  X(QMMT_BN, Perf, None, Atoi, 64, "", 64, 128, "qmmt output columns per threadgroup for steps of >= 64 rows: 64 (MLX) or 128 (8 simdgroups; same bits per element)") \
   X(WXA16T_RMAX, Perf, None, Atoi, 16, "", 16, 64, "tile-major linears run wxa16t (row-invariant bits) up to this many rows (16-row tiles side by side); above it qmmt (MLX qmm bits)") \
   X(WXA16T_PNSG, Experiment, None, Atoi, 4, "", 4, 8, "tile-major prefill: simdgroups (tiles) per threadgroup") \
   X(WXA16_SPLIT, Perf, None, Atoi, -1, "", -1, 16, "wxa16 split-K: -1 by shape (tiles < 3 x cores), else forced") \

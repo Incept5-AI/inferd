@@ -465,15 +465,17 @@ struct LinearOps : route::RoutePolicy {
       // per MMA; each output element keeps the same K order and op shape (bits as at 64)
       static const int qbm = knob::i(KN::QMMT_BM), qswz = knob::i(KN::QMMT_SWZ);
       const int bm = M <= 32 ? 32 : qbm >= 128 && M >= 128 ? 128 : 64;
-      char qn[40];
-      snprintf(qn, sizeof qn, "qmmt_b4_bm%d_al%s", bm, W.N % 64 == 0 ? "true" : "false");
+      static const int qbn = knob::i(KN::QMMT_BN);
+      const int bn = qbn >= 128 && bm >= 64 ? 128 : 64;
+      char qn[48];
+      snprintf(qn, sizeof qn, bn == 128 ? "qmmt_b4_bm%d_bn128_al%s" : "qmmt_b4_bm%d_al%s", bm, W.N % bn == 0 ? "true" : "false");
       // mode 1 (residual add): in the epilogue (QMMT_ADD, default on; same bits as the scratch + add_inplace pair)
       static const bool qadd = knob::i(KN::QMMT_ADD) != 0;
       const bool fadd = mode == 1 && qadd;
       const BufRef& out = mode == 1 && !fadd ? tmp : C;
       const int ldw = W.ldk;  // a K-slice view (the GPU's share of the Neural Engine FFN split): the full row's groups
       e.k(g.pso_fc(qn, {{40, false}, {41, W.t64}, {42, W.stile}, {43, fadd}, {44, qswz != 0}})).buf(0, W.wq).buf(1, W.s).buf(2, W.b).buf(3, A).buf(4, out).args(5, W.K).args(6, W.N).args(7, M).args(8, ldw);
-      e.groups(S3((W.N + 63) / 64, (M + bm - 1) / bm), S3(128));
+      e.groups(S3((W.N + bn - 1) / bn, (M + bm - 1) / bm), S3(bn == 128 ? 256 : 128));
       if (mode == 1 && !fadd) {
         ActArgs aa{W.N};
         e.k("add_inplace").buf(0, C).buf(1, tmp).args(2, aa);

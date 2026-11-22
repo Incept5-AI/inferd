@@ -330,7 +330,7 @@ METAL_FUNC void qmmt_nax_tgp_impl(
   });
 }
 
-template <int BM, bool aligned_N>
+template <int BM, bool aligned_N, int BN = 64, int WN = 2>
 [[kernel]] void qmmt(const device uint32_t* w [[buffer(0)]], const device bfloat16_t* scales [[buffer(1)]],
                      const device bfloat16_t* biases [[buffer(2)]], const device bfloat16_t* x [[buffer(3)]],
                      device bfloat16_t* y [[buffer(4)]], const constant int& K [[buffer(5)]],
@@ -341,12 +341,18 @@ template <int BM, bool aligned_N>
                      uint simd_gid [[simdgroup_index_in_threadgroup]], uint simd_lid [[thread_index_in_simdgroup]]) {
   uint3 tid = tid0;
   if (qmmt_swz_v) { const uint id = tid0.y * ntg.x + tid0.x; tid = uint3(id / ntg.y, id % ntg.y, tid0.z); }
-  constexpr int BK = 64, BN = 64, BK_padded = BK + 16 / sizeof(bfloat16_t);
+  constexpr int BK = 64, BK_padded = BK + 16 / sizeof(bfloat16_t);
   threadgroup bfloat16_t Ws[BN * BK_padded];
-  qmmt_nax_tgp_impl<bfloat16_t, 64, 4, aligned_N, BM, BK, BN, 2, 2>(w, scales, biases, x, y, Ws, K, N, M, tid, lid,
-                                                                    simd_gid, simd_lid, 0, LDW);
+  qmmt_nax_tgp_impl<bfloat16_t, 64, 4, aligned_N, BM, BK, BN, 2, WN>(w, scales, biases, x, y, Ws, K, N, M, tid, lid,
+                                                                     simd_gid, simd_lid, 0, LDW);
 }
 #define QMMT(bm, al) template [[host_name("qmmt_b4_bm" #bm "_al" #al)]] [[kernel]] void qmmt<bm, al>( \
     const device uint32_t*, const device bfloat16_t*, const device bfloat16_t*, const device bfloat16_t*,       \
     device bfloat16_t*, const constant int&, const constant int&, const constant int&, const constant int&, uint3, uint3, uint, uint, uint);
 QMMT(32, true) QMMT(32, false) QMMT(64, true) QMMT(64, false) QMMT(128, true) QMMT(128, false)
+// QMMT_BN=128 (session 5, opt-in): 128 output columns per threadgroup (8 simdgroups, WN 4): each activation row block is
+// read by half as many threadgroups; per-element K order and op shape as at 64 (same bits)
+#define QMMTN(bm, al) template [[host_name("qmmt_b4_bm" #bm "_bn128_al" #al)]] [[kernel]] void qmmt<bm, al, 128, 4>( \
+    const device uint32_t*, const device bfloat16_t*, const device bfloat16_t*, const device bfloat16_t*,       \
+    device bfloat16_t*, const constant int&, const constant int&, const constant int&, const constant int&, uint3, uint3, uint, uint, uint);
+QMMTN(64, true) QMMTN(64, false) QMMTN(128, true) QMMTN(128, false)
