@@ -14,12 +14,13 @@ inline int Qwen35::ane_units_rule() const {
   const char* v = knob::raw(KN::ANE_UNITS);
   if (!v || atoi(v) >= 0) return v ? atoi(v) : 0;
   if (atoi(v) == -2) {
-    // -2 = the `ane` preset's rule (session 6), by the ANE's speed against the GPU's, measured on the 27B only
-    // (inter = 34 x 512): M6-class NAX GPUs (<= 12 cores, an ANE ~2x the M5 Pro's) take 32 units (served 16k prefill
-    // +25%); 13-20 cores (M5 Pro) 12 units (8k +12-19%; 32 units served -28%); larger GPUs none (unmeasured).
-    const int u = !g.nax || cfg.inter != 34 * 512 ? 0 : g.cores <= 12 ? 32 : g.cores <= 20 ? 12 : 0;
+    // -2 = the `ane` preset's rule (session 6), measured on the 27B only (inter = 34 x 512): M6-class NAX GPUs
+    // (<= 12 cores, an ANE ~2x the M5 Pro's) take 32 units (D10 pass; served 16k prefill +25%). Elsewhere off: on the
+    // M5 Pro 32 units lose 28% served, and the counts that gain there (12, 16) fail D10 (12: mean D UB +0.0091 >
+    // KL(R1); 16: median-ratio UB 1.41 > 1.25).
+    const int u = g.nax && cfg.inter == 34 * 512 && g.cores <= 12 ? 32 : 0;
     fprintf(stderr, "inferd: ane preset: %d Neural Engine units on this %d-core GPU%s\n", u, g.cores,
-            u ? "" : " (the split is measured only on the 27B on M6 / M5 Pro GPUs: off)");
+            u ? "" : " (off: the split passes D10 and gains only on the 27B on M6-class GPUs)");
     return u;
   }
   const std::string name = g.dev.name.UTF8String;

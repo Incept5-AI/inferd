@@ -99,7 +99,7 @@ constexpr double kBig = 1e18;
   X(GLM_A8, Correctness, Approx, Flag, 0, "", 0, 1, "OPT-IN, GLM-5.3: turn on the int8-activation paths (W4A8, QA8 where it applies, QA8G) unless set explicitly. Cost: significant at v8 / c256 (P0 20 Nov, inside the band); gain: B=16 decode +15%") \
   X(GLM_ROUTER_BF16, Correctness, Approx, Atoi, 0, "", 0, 1, "GLM-5.3: bf16 router logits instead of fp32") \
   X(STATE_BF16, Correctness, Approx, Flag, 0, "", 0, 1, "GDN recurrent state in bf16 instead of fp32 (not lossless)") \
-  X(ANE_UNITS, Correctness, Approx, Atoi, 0, "", -2, 1024, "OPT-IN since 21 Nov: FFN units split onto the Neural Engine during prefill (fp16 there, rotated W8A8): N units, -2 = the `ane` preset's rule (27B: 32 on <= 12-core NAX GPUs, 12 on 13-20 cores, else 0), -1 = the old machine rule (26 on M4 / M4 Pro <= 20 cores without NAX, 20 on the 96 GB 30-core M3 Max 27B, 0 elsewhere), 0 off. Cost: 27B on M4 Pro no detectable cost vs mlx_lm; a no-op on the 9B / 4B (hidden % 2560). Gain: 27B prefill +65-71% on M4 Pro") \
+  X(ANE_UNITS, Correctness, Approx, Atoi, 0, "", -2, 1024, "OPT-IN since 21 Nov: FFN units split onto the Neural Engine during prefill (fp16 there, rotated W8A8): N units, -2 = the `ane` preset's rule (27B: 32 on <= 12-core NAX GPUs, else 0), -1 = the old machine rule (26 on M4 / M4 Pro <= 20 cores without NAX, 20 on the 96 GB 30-core M3 Max 27B, 0 elsewhere), 0 off. Cost: 27B on M4 Pro no detectable cost vs mlx_lm; a no-op on the 9B / 4B (hidden % 2560). Gain: 27B prefill +65-71% on M4 Pro") \
   X(ANE_A8, Correctness, Approx, Flag, 1, "", 0, 1, "ANE split: int8 rotated activations for gate/up") \
   X(ANE_A8D, Correctness, Approx, Flag, 0, "", 0, 1, "ANE split: int8 activations for down too (overflows on the laptop)") \
   X(Q4_NATIVE56, Correctness, Exact, Flag, 0, "", 0, 1, "mixed-width linears: keep native 5/6 bits instead of widening to 8 (both exact)") \
@@ -677,17 +677,17 @@ inline const std::vector<PresetSet>& preset_legacy() {
 }
 // ane (q27-single session 6, the coordinator's named opt-in): exact everywhere except the Neural Engine FFN split in
 // prefill steps of >= 512 rows with rotated W8A8 gate/up (the faster and closer of the two passing settings); units by
-// GPU (ANE_UNITS=-2): 32 on M6-class GPUs (<= 12 cores), 12 on the M5 Pro, none elsewhere.
+// GPU (ANE_UNITS=-2): 32 on M6-class GPUs (<= 12 cores), none elsewhere (M5 Pro: 32 loses, 12 / 16 fail D10).
 // Cost (27B, D10 vs fp32 R0, M5 Pro ANE, 12 seqs x 512 positions at c2048): KL mean 0.00642 vs exact 0.00519, mean D
 // +0.00111 [-0.00063, +0.00400], 1 material flip: inside the R1 band (W8A16 +0.00134, 2 flips; 33 units fail).
-// Gain: M6 8k prefill at 1024-row steps 425 tok/s vs 337 for the best exact step (+26%), served 16k +25%; M5 Pro 12
-// units 8k +12-19% (32 units served -28%). Cost on 32 GB: the 1024-row step's scratch leaves 1.9 GiB of KV instead of
+// Gain: M6 8k prefill at 1024-row steps 425 tok/s vs 337 for the best exact step (+26%), served 16k +25%. The D10 was
+// run on the M5 Pro's ANE (the M6 has no room for R0); counts 12 / 16 fail it there, so the margin is thin. Cost on 32 GB: the 1024-row step's scratch leaves 1.9 GiB of KV instead of
 // 3.0 (bf16). Tuned for the 27B (34 units of 512 channels). run.sh gives it 1024-row steps on 32 GB Macs.
 inline const std::vector<PresetSet>& preset_ane() {
   static const std::vector<PresetSet> p = [] {
     std::vector<PresetSet> v;
     for (const PresetSet& x : preset_exact()) if (std::string(x.knob) != "ANE_UNITS") v.push_back(x);
-    v.push_back({"ANE_UNITS", "-2"});  // the preset's rule: 32 units on M6-class GPUs, 12 on the M5 Pro (ane_split.h)
+    v.push_back({"ANE_UNITS", "-2"});  // the preset's rule: 32 units on M6-class GPUs, else off (ane_split.h)
     v.push_back({"ANE_A8", "1"});
     return v;
   }();
@@ -701,7 +701,7 @@ inline const std::vector<PresetSet>* preset_layer(const std::string& n) {
 inline const char* preset_summary(const std::string& n) {
   return n == "exact" ? "every approximation off: bf16 KV, bf16 activations (--preset fast or KV8=1 for 8-bit KV, ~2x the KV tokens)"
        : n == "fast" ? "exact + KV8 + ATTN_IQ (int8-activation paths are separate opt-ins)"
-       : n == "ane" ? "exact + the Neural Engine FFN split (W8A8; 32 units on M6-class GPUs, 12 on the M5 Pro) in prefill steps >= 512 rows: an approximation (D10 inside the R1 band), opt-in"
+       : n == "ane" ? "exact + the Neural Engine FFN split (W8A8; 32 units on M6-class GPUs, off elsewhere) in prefill steps >= 512 rows: an approximation (D10 inside the R1 band), opt-in"
        : n == "legacy" ? "the pre-21-Nov defaults (KV8, ATTN_IQ, W4A8, QA8 / PF8 auto, MOE_QA8, ANE rule): comparisons only"
        : "";
 }
