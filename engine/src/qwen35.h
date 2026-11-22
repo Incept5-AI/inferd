@@ -47,6 +47,7 @@ static int gpu_cores() {
 #include "models/qwen35/args.h"
 #include "models/qwen35/config.h"
 #include "models/qwen35/layer.h"
+#include "models/qwen35/glm_mtp_head.h"
 
 // Qwen35 implements the runtime's Model interface (src/core/model.h), its command-buffer hooks and the GEMM row tiling the
 // spec policy reads through DeviceCaps.
@@ -213,6 +214,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
       L.push_back(ly);
     }
     if (cfg.mtp) load_mtp(ck, P, na);
+    if (cfg.glm_mtp) load_glm_mtp(knob::raw(KN::GLM_MTP), na);  // GLM-5.3 MTP layer (glm53-decode): pool na
     if (cfg.qwen4 && knob::i(KN::FN_STILE)) {  // IDEAS #65: tile-major scale copies for the decode GEMVs
       size_t bytes = 0;
       static const bool ng = knob::i(KN::FN_STILE) >= 2;  // native group-128 scales for the native-width parts
@@ -452,7 +454,11 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
       if (g.nax && knob::i(KN::GLM_TC_ROWS) > 0) {  // bf16 copies of embed_q / unembed_out for the prefill GEMMs
         id<MTLCommandBuffer> cb = [g.queue commandBuffer];
         Enc e(g, cb);
-        for (auto& ly : L) {
+        std::vector<Layer*> tl;
+        for (auto& ly : L) tl.push_back(&ly);
+        if (glm_mtp_head) tl.push_back(&glm_mtp_head->ly);
+        for (Layer* lp : tl) {
+          Layer& ly = *lp;
           for (int w = 0; w < 2; w++) {
             const MoeW& m = w ? ly.unembed_out : ly.embed_q;
             BufRef out = g.alloc((size_t)m.E * m.N * m.K * 2);
@@ -564,8 +570,19 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   // CacheLayout pool one past the target's attention layers. Driven by models/qwen4/mtp.h through spec::LayerRunner.
   std::unique_ptr<spec::MtpHead> mtp_head;
   void load_mtp(const Checkpoint& ck, const std::string& P, int na);
+  // GLM-5.3 MTP layer (GLM_MTP=<dir>, models/qwen35/glm_mtp_head.h): loaded and quantized here, KV pool `pool`; driven by
+  // models/qwen35/glm_mtp.h (GlmMtpDrafter) through run_layer.
+  std::unique_ptr<GlmMtpHead> glm_mtp_head;
+  void load_glm_mtp(const std::string& dir, int pool);
   // spec::LayerRunner: the head's layer / mixer on the drafter's hidden buffer in place of hx (as MtpDrafter did).
   void run_layer(Enc& e, id<MTLCommandBuffer> __strong& cb, Layer& ly, BufRef& hidden, int T, int S) override {
+    if (cfg.glm) {  // GLM-5.3's MTP layer: on the drafter's hidden rows in place of the residual x
+      std::swap(x, hidden);
+      encode_layer_glm(e, ly, -1, T);
+      lin.flush_split(e);
+      std::swap(x, hidden);
+      return;
+    }
     std::swap(hx, hidden);
     AttnArgs aa = attn_args(T);
     GdnArgs ga{S, cfg.lhk, cfg.lhv, cfg.ldk, cfg.ldv, cfg.conv_dim(), cfg.gdn_proj(), cfg.eps, 0, 1};
@@ -652,6 +669,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     std::vector<const Layer*> r;
     for (auto& ly : L) if (!ly.linear) r.push_back(&ly);
     if (mtp_head) r.push_back(&mtp_head->ly);
+    if (glm_mtp_head) r.push_back(&glm_mtp_head->ly);
     return r;
   }
 
@@ -733,6 +751,8 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     if (cfg.glm) for (auto& l : L) ws.push_back(&l.qb);
     if (spec::MtpHead* h = mtp_head.get())
       for (QLinear* q : {&h->ly.in_proj, &h->ly.out_proj, &h->ly.gate_up, &h->ly.down, &h->fc_e, &h->fc_h}) ws.push_back(q);
+    if (GlmMtpHead* h = glm_mtp_head.get())
+      for (QLinear* q : {&h->ly.in_proj, &h->ly.out_proj, &h->ly.gate_up, &h->ly.down, &h->ly.qb, &h->eh}) ws.push_back(q);
     for (auto& l : L) if (l.has_qsa && !l.iproj_fused) ws.push_back(&l.iproj);  // fused: flipped with in_proj
     if (mtp_head && mtp_head->ly.has_qsa && !mtp_head->ly.iproj_fused) ws.push_back(&mtp_head->ly.iproj);
     lin.flip(ws);
@@ -1628,6 +1648,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
 
 // Member definitions by area (refactor P11c).
 #include "models/qwen35/load.h"
+#include "models/qwen35/glm_mtp_load.h"
 #include "models/qwen4/hyper.h"
 #include "models/qwen35/moe_qwen.h"
 #include "models/qwen35/attn_gqa.h"

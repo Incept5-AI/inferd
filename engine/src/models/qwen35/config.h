@@ -168,6 +168,7 @@ struct Qwen35Config {
   int glm_qlora = 0, glm_dense = 0, glm_dense_inter = 0;
   float glm_route_scale = 1;
   std::vector<char> glm_full;  // per layer: runs the indexer
+  int glm_mtp = 0;             // GLM_MTP: the MTP layer loaded (pool `layers`: latent + indexer keys)
   int glm_full_layers() const { int n = 0; for (char f : glm_full) n += f; return n; }
   void parse_glm(const json::Value& c) {
     glm = true;
@@ -196,6 +197,9 @@ struct Qwen35Config {
     if (!shape) bad_config("glm_moe_dsa: only the GLM-5.3 attention shapes are implemented (kernels/model/glm.metal)");
     for (auto& v : c["indexer_types"].a) glm_full.push_back(v.s == "full");
     if ((int)glm_full.size() != layers || !glm_full[0]) bad_config("indexer_types");
+    // GLM_MTP=<dir>: the MTP layer (num_nextn_predict_layers 1, a full GLM layer with its own indexer) as a drafter; its
+    // latent KV and indexer keys are one more pool after the target's layers (cache_layout).
+    if (const char* d = knob::raw(KN::GLM_MTP); d && *d) glm_mtp = 1;
   }
   // Dense attention families (no GDN): Muse Glimmer. kind per layer: 0 GDN, 1 sliding attention, 2 full attention.
   bool glimmer = false, gemma = false;
@@ -258,6 +262,10 @@ struct Qwen35Config {
         paged(CacheKind::PagedLatent, l, "L" + std::to_string(l) + ".latent", l, 0, 1, 576, Precision::BF16, false);
         if (glm_full[l])
           paged(CacheKind::PagedIndex, l, "L" + std::to_string(l) + ".idx", l, 1, 1, 128, Precision::BF16, false);
+      }
+      if (glm_mtp) {  // the MTP layer (always a full indexer layer)
+        paged(CacheKind::PagedLatent, -1, "mtp.latent", layers, 0, 1, 576, Precision::BF16, false);
+        paged(CacheKind::PagedIndex, -1, "mtp.idx", layers, 1, 1, 128, Precision::BF16, false);
       }
       return lay;
     }
