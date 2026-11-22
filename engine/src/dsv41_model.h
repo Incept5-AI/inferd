@@ -14,6 +14,7 @@
 // layer costs one GPU round trip.
 #pragma once
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <map>
 #include <memory>
@@ -86,7 +87,8 @@ inline const int ds_rows_max = knob::i(KN::DS_ROWS);
 inline void ds_rows_run(Gpu& g, Enc& e, int wt, const BufRef& W, const BufRef& S, const BufRef& x, int ldx, const BufRef& y,
                         int ldy, int N, int K, int T, bool f32, int Z = 1, long xz = 0, long wz = 0, long sz = 0, long yz = 0) {
   static const int nc1 = knob::i(KN::DS_ROWS_NC);  // one-row calls: columns a lane group (2 or 4; else ds_rows)
-  if (T == 1 && (nc1 == 2 || nc1 == 4)) {
+  static const char* const wtn[3] = {"mx8", "bf16", "m8b"};  // wt 2: MXFP8 codes of a bf16 tensor, bf16 arithmetic
+  if (T == 1 && wt != 2 && (nc1 == 2 || nc1 == 4)) {
     static id<MTLComputePipelineState> p1[2][3][2][2] = {};
     const int chunk1 = wt == 0 ? 32 : 16, ncg = K / chunk1;
     const int li1 = ncg % 32 == 0 ? 0 : ncg % 8 == 0 ? 1 : 2, lpc1 = li1 == 0 ? 32 : li1 == 1 ? 8 : 4;
@@ -107,24 +109,24 @@ inline void ds_rows_run(Gpu& g, Enc& e, int wt, const BufRef& W, const BufRef& S
   static const int mcb = knob::i(KN::DS_ROWS_MCB);  // the same for bf16 weights (0: as DS_ROWS_MC)
   const int mc = wt == 1 && mcb > 0 && (mc8 == 2 || mc8 == 4) ? mcb : mc8;
   if (T >= 2 && T <= 8 && (mc == 2 || mc == 4)) {
-    static id<MTLComputePipelineState> pm[2][3][2][4][2] = {};
+    static id<MTLComputePipelineState> pm[3][3][2][4][2] = {};
     const int chunkm = wt == 0 ? 32 : 16, ncg = K / chunkm;
     const int lim = ncg % 32 == 0 ? 0 : ncg % 8 == 0 ? 1 : 2, lpcm = lim == 0 ? 32 : lim == 1 ? 8 : 4;
     const int rim = T <= 2 ? 0 : T <= 4 ? 1 : T <= 6 ? 2 : 3, RTm = rim == 0 ? 2 : rim == 1 ? 4 : rim == 2 ? 6 : 8;
     auto& q = pm[wt][lim][mc == 4][rim][f32];
     if (!q) {
       char n[64];
-      snprintf(n, sizeof n, "ds_rowsc_%s_l%d_c%d_r%d_%s", wt == 0 ? "mx8" : "bf16", lpcm, mc, RTm, f32 ? "f" : "b");
+      snprintf(n, sizeof n, "ds_rowsc_%s_l%d_c%d_r%d_%s", wtn[wt], lpcm, mc, RTm, f32 ? "f" : "b");
       q = g.pso_ptr(n);
       g.pso_names[(__bridge void*)q] = n;
     }
     struct { int N, K, T, ldx, ldy; long xz, wz, sz, yz; } am{N, K, T, ldx, ldy, xz, wt == 0 ? wz / 4 : wz, sz, yz};
-    e.k(q).buf(0, W).buf(1, wt == 0 ? S : W).buf(2, x).buf(3, y).args(4, am);
+    e.k(q).buf(0, W).buf(1, wt != 1 ? S : W).buf(2, x).buf(3, y).args(4, am);
     const int cols = 8 * (32 / lpcm) * mc;
     e.groups(MTLSizeMake((N + cols - 1) / cols, (T + RTm - 1) / RTm, Z), MTLSizeMake(256, 1, 1));
     return;
   }
-  static id<MTLComputePipelineState> pc[2][3][4][2] = {};
+  static id<MTLComputePipelineState> pc[3][3][4][2] = {};
   static const int ru = knob::i(KN::DS_ROWS_U);  // loads issued ahead (2 or 4: ds_rowsu; else ds_rows)
   const int chunk = wt == 0 ? 32 : 16, nc = K / chunk;
   const int li = nc % 32 == 0 ? 0 : nc % 8 == 0 ? 1 : 2, lpc = li == 0 ? 32 : li == 1 ? 8 : 4;
@@ -134,13 +136,13 @@ inline void ds_rows_run(Gpu& g, Enc& e, int wt, const BufRef& W, const BufRef& S
   auto& p = pc[wt][li][ri][f32];
   if (!p) {
     char n[64];
-    if (ru == 2 || ru == 4) snprintf(n, sizeof n, "ds_rowsu%d_%s_l%d_r%d_%s", ru, wt == 0 ? "mx8" : "bf16", lpc, RT, f32 ? "f" : "b");
-    else snprintf(n, sizeof n, "ds_rows_%s_l%d_r%d_%s", wt == 0 ? "mx8" : "bf16", lpc, RT, f32 ? "f" : "b");
+    if ((ru == 2 || ru == 4) && wt != 2) snprintf(n, sizeof n, "ds_rowsu%d_%s_l%d_r%d_%s", ru, wt == 0 ? "mx8" : "bf16", lpc, RT, f32 ? "f" : "b");
+    else snprintf(n, sizeof n, "ds_rows_%s_l%d_r%d_%s", wtn[wt], lpc, RT, f32 ? "f" : "b");
     p = g.pso_ptr(n);
     g.pso_names[(__bridge void*)p] = n;  // PROF_KERNELS names it
   }
   struct { int N, K, T, ldx, ldy; long xz, wz, sz, yz; } a{N, K, T, ldx, ldy, xz, wt == 0 ? wz / 4 : wz, sz, yz};
-  e.k(p).buf(0, W).buf(1, wt == 0 ? S : W).buf(2, x).buf(3, y).args(4, a);
+  e.k(p).buf(0, W).buf(1, wt != 1 ? S : W).buf(2, x).buf(3, y).args(4, a);
   const int cols = 8 * (32 / lpc);
   e.groups(MTLSizeMake((N + cols - 1) / cols, (T + RT - 1) / RT, Z), MTLSizeMake(256, 1, 1));
 }
@@ -191,6 +193,73 @@ inline void ds_tile_mx8(const BufRef& w, const BufRef& s, int Z, int N, int K, i
   ds_tile_bytes(s.ptr<uint8_t>(), Z, N, K / 32, TN, 1, 1);
 }
 inline void ds_tile_bf16(const BufRef& w, int Z, int N, int K) { ds_tile_bytes(w.ptr<uint8_t>(), Z, N, K, 32, 64, 2); }
+// DS_WOA8 (env, opt-in while config.h is frozen): a lossless MXFP8 re-encode of a bf16 tensor at load (attn.wo_a: the
+// oQ4e checkpoint stores it as bf16, but every value is the release checkpoint's E4M3 code x E8M0 32 x 32 block scale,
+// checked 22 Nov on layers 0/3/21/39). Per 32-group of a row: the smallest power-of-two scale that fits the group's
+// amax under 448, then every value must encode exactly; on any miss it returns false and the caller keeps bf16. The
+// row kernels' wt 2 (ds_rows / ds_rowsc "m8b") decode code x scale to the same fp32 value and run wt 1's fma order,
+// so outputs are bit-identical at half the weight bytes.
+inline bool ds_e4m3_enc(float x, uint8_t& code) {  // exact only
+  const uint8_t sg = std::signbit(x) ? 0x80 : 0;
+  const float a = std::fabs(x);
+  if (a == 0.f) { code = sg; return true; }
+  int e;
+  const float fr = std::frexp(a, &e);  // a = fr * 2^e, fr in [0.5, 1)
+  int E = e - 1;                       // a = (2 fr) 2^E
+  if (E >= -6) {
+    if (E > 8) return false;
+    const float m8 = (std::ldexp(a, -E) - 1.f) * 8.f;
+    const int m = (int)m8;
+    if ((float)m != m8 || (E == 8 && m == 7)) return false;
+    code = sg | (uint8_t)((E + 7) << 3) | (uint8_t)m;
+    return true;
+  }
+  const float m8 = std::ldexp(a, 9);  // subnormal: m x 2^-9
+  const int m = (int)m8;
+  if ((float)m != m8 || m < 1 || m > 7) return false;
+  code = sg | (uint8_t)m;
+  return true;
+}
+inline bool ds_mx8_from_bf16(Gpu& g, const BufRef& bf, size_t n, BufRef& codes, BufRef& scales) {
+  codes = g.alloc(n);
+  scales = g.alloc(n / 32);
+  const uint16_t* w = bf.ptr<uint16_t>();
+  uint8_t* c = codes.ptr<uint8_t>();
+  uint8_t* sc = scales.ptr<uint8_t>();
+  std::atomic<long> bad_{0};
+  std::atomic<long>* bad = &bad_;
+  const size_t nG = n / 32, chunk = 4096;
+  dispatch_apply((nG + chunk - 1) / chunk, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t t) {
+    for (size_t gi = t * chunk; gi < std::min(nG, (t + 1) * chunk); gi++) {
+      float v[32], amax = 0.f;
+      for (int i = 0; i < 32; i++) {
+        const uint32_t u = (uint32_t)w[gi * 32 + i] << 16;
+        memcpy(&v[i], &u, 4);
+        amax = std::max(amax, std::fabs(v[i]));
+      }
+      int k = 0;
+      if (amax > 0.f) {
+        int e;
+        std::frexp(amax, &e);
+        k = (e - 1) - 8;                          // amax / 2^k in [256, 512)
+        if (std::ldexp(amax, -k) > 448.f) k++;
+      }
+      if (k + 127 < 1 || k + 127 > 254) { (*bad)++; continue; }
+      sc[gi] = (uint8_t)(k + 127);
+      for (int i = 0; i < 32; i++) {
+        uint8_t q;
+        if (!ds_e4m3_enc(std::ldexp(v[i], -k), q)) { (*bad)++; break; }
+        c[gi * 32 + i] = q;
+        // the kernel's decode: E4M3 as fp16 / 256, times 2^k * 256
+        const uint16_t hb = (uint16_t)(((q & 0x80u) << 8) | ((q & 0x7Fu) << 7));
+        const float dec = (float)(*(const __fp16*)&hb) * std::ldexp(1.f, k + 8);
+        if (memcmp(&dec, &v[i], 4) != 0) { (*bad)++; break; }
+      }
+    }
+  });
+  return bad_.load() == 0;
+}
+inline const bool ds_woa8 = getenv("DS_WOA8") && atoi(getenv("DS_WOA8")) > 0;
 inline bool ds_rows_ok(const DsLin& l, int T) {
   if (ds_rows_max <= 0 || T > std::min(ds_rows_max, 8)) return false;
   if (l.is_mx) return l.mx.bits == 8 && l.K % 128 == 0 && l.N % 8 == 0;
@@ -353,6 +422,7 @@ struct Dsv41 {
     int ratio = 0;
     bool src = false, isrc = false, engram = false;
     DsLin wqa, wqb, wkv, wob, cwkv, cwg, iwqb, iwp, iwk, s1, s2, s3, egwkv;
+    BufRef woa8, woa8s;  // DS_WOA8: wo_a as MXFP8 codes / E8M0 scales (empty: bf16 rows)
     BufRef hcA[3], hcF[3], anw, qnw, kvnw, fnw, sinks, woa, cnw, iknw, gw, gb, egqw, egkw, freqs;
     MxExperts w1, w2, w3;
     const TensorInfo *egw = nullptr, *egs = nullptr, *egb = nullptr;
@@ -453,6 +523,13 @@ struct Dsv41 {
       y.anw = ck.load(g, p + "attn_norm.weight"); y.qnw = ck.load(g, p + "attn.q_norm.weight");
       y.kvnw = ck.load(g, p + "attn.kv_norm.weight"); y.fnw = ck.load(g, p + "ffn_norm.weight");
       y.sinks = ck.load(g, p + "attn.attn_sink"); y.woa = ck.load(g, p + "attn.wo_a.weight");
+      if (ds_woa8) {
+        const size_t nw = (size_t)c.o_groups * c.o_lora * (c.heads * c.head_dim / c.o_groups);
+        if (!ds_mx8_from_bf16(g, y.woa, nw, y.woa8, y.woa8s)) {
+          fprintf(stderr, "DS_WOA8: layer %d wo_a is not exactly MXFP8; keeping bf16 rows\n", l);
+          y.woa8 = y.woa8s = BufRef{};
+        }
+      }
       y.wqa = ds_load_lin(g, ck, p + "attn.wq_a"); y.wqb = ds_load_lin(g, ck, p + "attn.wq_b");
       y.wkv = ds_load_lin(g, ck, p + "attn.wkv"); y.wob = ds_load_lin(g, ck, p + "attn.wo_b");
       if (y.src) {
@@ -1316,6 +1393,10 @@ struct Dsv41 {
                            oa.at((size_t)gi * c.o_lora * 2), c.o_groups * c.o_lora, R, c.o_lora, Kg);
           } else if (ds_rows_max > 0 && R <= std::min(ds_rows_max, 8) && Kg % 64 == 0 && c.o_lora % 8 == 0) {
             // decode: every group in one row-kernel launch (z = group)
+            if (y.woa8.buf != nil)  // DS_WOA8: same bits, half the bytes
+              ds_rows_run(g, e, 2, y.woa8, y.woa8s, att, NH * D, oa, c.o_groups * c.o_lora, c.o_lora, Kg, R, false, c.o_groups,
+                          Kg, (long)c.o_lora * Kg, (long)c.o_lora * Kg / 32, c.o_lora);
+            else
             ds_rows_run(g, e, 1, y.woa, y.woa, att, NH * D, oa, c.o_groups * c.o_lora, c.o_lora, Kg, R, false, c.o_groups, Kg,
                         (long)c.o_lora * Kg, 0, c.o_lora);
           } else {  // decode: a GEMV per group

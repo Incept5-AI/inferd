@@ -405,6 +405,30 @@ kernel void ds_rows(device const uint* W [[buffer(0)]], device const uchar* S [[
         acc[r] = fma(gs, sc, acc[r]);
       }
     }
+  } else if (WT == 2) {  // bf16 arithmetic on MXFP8 codes of a bf16 tensor (lossless re-encode): WT 1's bits exactly
+    const int nC = a.K / 16;
+    device const uint4* wr = (device const uint4*)((device const uchar*)W + z * a.wz + (size_t)n * a.K);
+    device const uchar* sr = S + z * a.sz + (size_t)n * (a.K / 32);
+    for (int g = li; g < nC; g += LPC) {
+      const uint4 c = wr[g];
+      const float sc = ds_e8m0(sr[g >> 1]) * 256.f;
+      const uint cw[4] = {c.x, c.y, c.z, c.w};
+      float wv[16];
+      for (int i = 0; i < 4; i++)
+        for (int b = 0; b < 4; b++) wv[4 * i + b] = ds_e4m3h((cw[i] >> (8 * b)) & 0xFFu) * sc;
+      for (int r = 0; r < RT; r++) {
+        if (r >= nr) break;
+        device const uint4* xr = (device const uint4*)(xb + (size_t)r * a.ldx + g * 16);
+        const uint4 x0 = xr[0], x1 = xr[1];
+        const uint xw[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
+        float s = acc[r];
+        for (int i = 0; i < 8; i++) {
+          s = fma(wv[2 * i], ds_bf(ushort(xw[i] & 0xFFFFu)), s);
+          s = fma(wv[2 * i + 1], ds_bf(ushort(xw[i] >> 16)), s);
+        }
+        acc[r] = s;
+      }
+    }
   } else {
     const int nC = a.K / 16;
     device const uint4* wr = (device const uint4*)((device const ushort*)W + z * a.wz + (size_t)n * a.K);
@@ -440,6 +464,7 @@ DS_ROWS_L(0, "mx8", bfloat, "b")
 DS_ROWS_L(0, "mx8", float, "f")
 DS_ROWS_L(1, "bf16", bfloat, "b")
 DS_ROWS_L(1, "bf16", float, "f")
+DS_ROWS_L(2, "m8b", bfloat, "b")
 
 // ---- DeepSeek's QAT activation rounding (p20-ds step 4; mlx_vlm deepseek_v41/fakequant.py, the official kernel.py
 // semantics). One lane per element, one simdgroup per 32-element block (FP8 and FP4-ue8m0); FP4-e4m3 blocks of 16
@@ -835,6 +860,35 @@ kernel void ds_rowsc(device const uint* W [[buffer(0)]], device const uchar* S [
         }
       }
     }
+  } else if (WT == 2) {  // MXFP8 codes of a bf16 tensor, WT 1's arithmetic (see ds_rows)
+    const int nC = a.K / 16;
+    device const uint4* wr = (device const uint4*)((device const uchar*)W + z * a.wz + (size_t)n0 * a.K);
+    device const uchar* sr = S + z * a.sz + (size_t)n0 * (a.K / 32);
+    const int wstride = a.K / 16;
+    for (int g = li; g < nC; g += LPC) {
+      float wv[NC][16];
+      for (int c = 0; c < NC; c++) {
+        const int cc = min(c, ncl - 1);
+        const uint4 cv = wr[cc * wstride + g];
+        const float sc = ds_e8m0(sr[(size_t)cc * (a.K / 32) + (g >> 1)]) * 256.f;
+        const uint cw[4] = {cv.x, cv.y, cv.z, cv.w};
+        for (int i = 0; i < 4; i++)
+          for (int b = 0; b < 4; b++) wv[c][4 * i + b] = ds_e4m3h((cw[i] >> (8 * b)) & 0xFFu) * sc;
+      }
+      for (int r = 0; r < RT; r++) {
+        if (r >= nr) break;
+        device const uint4* xr = (device const uint4*)(xb + (size_t)r * a.ldx + g * 16);
+        const uint4 x0 = xr[0], x1 = xr[1];
+        const uint xw[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
+        float xf[16];
+        for (int i = 0; i < 8; i++) { xf[2 * i] = ds_bf(ushort(xw[i] & 0xFFFFu)); xf[2 * i + 1] = ds_bf(ushort(xw[i] >> 16)); }
+        for (int c = 0; c < NC; c++) {
+          float s = acc[r][c];
+          for (int i = 0; i < 16; i++) s = fma(wv[c][i], xf[i], s);
+          acc[r][c] = s;
+        }
+      }
+    }
   } else {
     const int nC = a.K / 16;
     device const uint4* wr = (device const uint4*)((device const ushort*)W + z * a.wz + (size_t)n0 * a.K);
@@ -883,6 +937,7 @@ DS_ROWSC_L(0, "mx8", bfloat, "b")
 DS_ROWSC_L(0, "mx8", float, "f")
 DS_ROWSC_L(1, "bf16", bfloat, "b")
 DS_ROWSC_L(1, "bf16", float, "f")
+DS_ROWSC_L(2, "m8b", bfloat, "b")
 
 // ds_rows with U groups' weight loads issued ahead of their arithmetic (more bytes in flight per lane: a LPC 32 column
 // of K 5120 is only 5 iterations a lane). The arithmetic and its order are ds_rows' exactly (groups g = li, li + LPC,
