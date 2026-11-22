@@ -27,19 +27,25 @@ struct DsDepth {
   static constexpr int KM = 8;
   double hit[KM + 1] = {}, tot[KM + 1] = {}, t[KM + 1] = {}, tn[KM + 1] = {};
   int zero_run = 0;  // rounds in a row without drafts: re-probe at K after 8 (acceptance is only seen when drafting)
+  // Round time with k drafts: measured if this k has been run, else a line a + b k through the measured points
+  // (least squares over every measured k; one point: b = 0.2 a, about a verify row's share of a B=1 step).
+  double tmodel(int k) const {
+    if (tn[k] > 0) return t[k];
+    double n = 0, sk = 0, st = 0, skk = 0, skt = 0;
+    for (int j = 0; j <= KM; j++) if (tn[j] > 0) { n++; sk += j; st += t[j]; skk += j * j; skt += j * t[j]; }
+    if (n == 0) return 1 + 0.2 * k;
+    double a, b;
+    if (n == 1 || n * skk - sk * sk == 0) { a = st / (n * 1 + 0.2 * sk); b = 0.2 * a; }
+    else { b = (n * skt - sk * st) / (n * skk - sk * sk); a = (st - b * sk) / n; if (b < 0) b = 0; }
+    return std::max(1e-4, a + b * k);
+  }
   int choose(int K) const {
     if (zero_run >= 8) return K;
     double best = -1; int bk = K;
-    const double t0 = tn[0] > 0 ? t[0] : 0;
     for (int k = 0; k <= K; k++) {
       double e = 1, pr = 1;
       for (int j = 1; j <= k; j++) { pr *= (hit[j] + 3) / (tot[j] + 4); e += pr; }
-      double tk = tn[k] > 0 ? t[k] : 0;
-      if (tk <= 0) {  // unmeasured: nearest measured k below, plus 4% a row (optimistic: gets measured)
-        int b = k; while (b >= 0 && tn[b] <= 0) b--;
-        tk = b >= 0 ? t[b] * (1 + 0.04 * (k - b)) : (t0 > 0 ? t0 : 1) * (1 + 0.04 * k);
-      }
-      const double v = e / tk;
+      const double v = e / tmodel(k);
       if (v > best) { best = v; bk = k; }
     }
     return bk;
