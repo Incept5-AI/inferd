@@ -663,6 +663,9 @@ struct Dsv41 {
   struct Item { DsSeq* s; std::vector<int> toks; bool all_rows = false; bool prompt_end = true; };
   std::vector<int> rows_out;  // per item: rows it had at the step's end (DS_CONE shrinks a prompt chunk to its cone)
   static constexpr int kVerifyMax = 8;
+  // Testing (ds_gen --all, the 2,047-position prefill gate): when set, a one-item step writes the fp32 logits of every
+  // row (the decode head's row kernels, 64 rows a pass) to all_out [R, V]; needs DS_CONE=0 (the cone drops rows).
+  float* all_out = nullptr;
   // DSpark taps: the mean of the 4 streams entering each of these layers, per row, bf16 [R, 3, H] (taps_on).
   bool taps_on = false;
   int tap_l[3] = {-1, -1, -1};
@@ -1270,7 +1273,17 @@ struct Dsv41 {
     };
     bool any_all = false;
     for (auto& it : items) any_all = any_all || it.all_rows;
-    if (any_all) {  // DSpark verify: picks for every row of all_rows items (the last row of the others), row kernels
+    if (all_out) {  // testing: every row's logits (one item)
+      if (n != 1 || cone_mid > 0 || ds_rows_max <= 0) { fprintf(stderr, "deepseek_v41: all_out needs one item, DS_CONE=0, DS_ROWS\n"); abort(); }
+      for (int r0 = 0; r0 < R; r0 += 64) {
+        const int m = std::min(64, R - r0);
+        ds_rows_run(g, e, 1, head, head, xn.at((size_t)r0 * H * 2), H, lg, V, V, H, m, true);
+        finish();
+        memcpy(all_out + (size_t)r0 * V, lg.ptr<float>(), (size_t)m * V * 4);
+      }
+      if (out) memcpy(out, all_out + (size_t)(R - 1) * V, (size_t)V * 4);
+      if (picks) { fprintf(stderr, "deepseek_v41: all_out takes no picks\n"); abort(); }
+    } else if (any_all) {  // DSpark verify: picks for every row of all_rows items (the last row of the others), row kernels
       int hr = 0;
       for (int i = 0; i < n; i++) {
         const int T = ro[i + 1] - ro[i], nr = items[i].all_rows ? T : 1, r0 = ro[i + 1] - nr;

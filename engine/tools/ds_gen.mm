@@ -9,6 +9,8 @@
 // reference that stores every position. The last one is also OUT_PREFIX.logits.bin.
 // --draft K (p20-ds step 5): greedy generation with DSpark drafts, verifying up to K (<= 5) drafts a round; prints the
 // tokens (comparable with a run without --draft: they must be identical), rounds and accepted drafts.
+// --all (p20-ds): the prompt through the prefill path (chunks of C) writing every position's logits (f32 [T, V]) to
+// OUT_PREFIX.all.bin: the prefill half of the 2,047-position gate (allpos.py). Needs DS_CONE=0.
 #include <algorithm>
 #include <fstream>
 #include "../src/dsv41_model.h"
@@ -20,7 +22,7 @@ int main(int argc, char** argv) {
   setenv("RESIDENCY", "1", 0);  // 279 GiB of weights: without a residency set every command buffer re-wires its layer
   @autoreleasepool {
     int C = 512, N = 16, Tmax = 0, nseq = 1, tail = 0, dk = -1;
-    bool pair = false;
+    bool pair = false, all = false;
     for (int i = 5; i < argc; i++) {
       std::string a = argv[i];
       if (a == "--chunk" && i + 1 < argc) C = atoi(argv[++i]);
@@ -30,6 +32,7 @@ int main(int argc, char** argv) {
       else if (a == "--tail" && i + 1 < argc) tail = atoi(argv[++i]);
       else if (a == "--draft" && i + 1 < argc) dk = atoi(argv[++i]);
       else if (a == "--nseq" && i + 1 < argc) nseq = atoi(argv[++i]);
+      else if (a == "--all") all = true;
     }
     std::ifstream tf(argv[2]);
     int B, T;
@@ -49,19 +52,22 @@ int main(int argc, char** argv) {
     for (auto& s : seqs) { m.init_seq(s, T + N + 16); if (dr) dr->init_seq(s); }
     std::vector<float> logits((size_t)nseq * m.V);
     const double t1 = CFAbsoluteTimeGetCurrent();
-    std::vector<float> tl;
+    std::vector<float> tl, al(all ? (size_t)T * m.V : 0);
     for (int p = 0; p < T;) {
       const int e = p >= T - tail ? p + 1 : std::min(T - tail, p + C);
       std::vector<Dsv41::Item> items;
       const bool pend = e >= T - tail;  // DS_CONE: only the prompt's last chunk (or a tail row) runs the decoder half
       for (auto& s : seqs) items.push_back({&s, std::vector<int>(toks.begin() + p, toks.begin() + e), false, pend});
+      if (all) m.all_out = al.data() + (size_t)p * m.V;
       m.step(items, logits.data());
+      m.all_out = nullptr;
       if (dr && (pend || m.cone_mid < 0)) { const int n = m.rows_out[0], k = std::min(n, 128); dr->ingest(seqs[0], n - k, e - k, k); }
       if (p >= T - tail) tl.insert(tl.end(), logits.begin(), logits.begin() + m.V);
       p = e;
     }
     if (tail > 0) std::ofstream(std::string(argv[4]) + ".tail.bin", std::ios::binary).write((char*)tl.data(), tl.size() * 4);
     const double tp = CFAbsoluteTimeGetCurrent() - t1;
+    if (all) std::ofstream(std::string(argv[4]) + ".all.bin", std::ios::binary).write((char*)al.data(), al.size() * 4);
     std::ofstream(std::string(argv[4]) + ".logits.bin", std::ios::binary).write((char*)logits.data(), (size_t)m.V * 4);
     auto argmax = [&](const float* r) { int b = 0; for (int v = 1; v < m.V; v++) if (r[v] > r[b]) b = v; return b; };
     printf("prefill %d tokens in chunks of %d: %.2f s (%.0f tok/s); last position top-1 %d\n", T, C, tp, T * nseq / tp,
