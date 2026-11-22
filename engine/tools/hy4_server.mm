@@ -217,7 +217,16 @@ int main(int argc, char** argv) {
         int row = nd;
         for (auto* r : running) {
           if (r->cancelled || r->decoding) continue;
-          const int pos = (int)r->fed.size(), n = std::min((int)r->prompt.size() - pos, budget);
+          const int pos = (int)r->fed.size();
+          int n = std::min((int)r->prompt.size() - pos, budget);
+          // exact prefix reuse: a request's piece never crosses a prefill_rows boundary, and a piece that does not fit the
+          // step's remaining budget waits for the next step (the first prefill of a step always fits), so every full
+          // aligned block is computed as one full chunk and stays reusable when several requests prefill together.
+          if (!pfx_fast && pfx_min > 0) {
+            const int want = std::min((int)r->prompt.size() - pos, pf_rows - pos % pf_rows);
+            if (want > budget) continue;
+            n = want;
+          }
           if (n <= 0) continue;
           budget -= n;
           if (pos == r->xok && pos % pf_rows == 0 && n == pf_rows) r->xok = pos + n;  // a full aligned chunk
