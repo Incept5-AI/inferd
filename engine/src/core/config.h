@@ -308,6 +308,7 @@ constexpr double kBig = 1e18;
   X(DS_INDEX_NAX, Perf, None, Atoi, 64, "", -kBig, kBig, "DeepSeek indexer on NAX from this many rows") \
   X(DS_CONC, Perf, None, Flag, 1, "", 0, 1, "DeepSeek: phase-major kernels on a concurrent encoder (0: serial)") \
   X(DS_DEC_PHASES, Perf, None, Flag, 0, "", 0, 1, "DeepSeek: decode-sized steps (row kernels, no QAT) overlap the independent dispatches of a layer (q/kv/compressor/indexer projections; router, shared and routed experts) between explicit barriers on the concurrent encoder; scheduling only, same bits") \
+  X(DS_DSPARK_VOCAB, Perf, None, Atoi, 0, "", 0, 1 << 20, "DeepSeek DSpark: the drafter's head scores only the first N vocabulary ids (drafter only: verification and output unchanged; 0 = full vocabulary). IDEAS #9") \
   X(DS_DRAFT_PHASES, Perf, None, Flag, 0, "", 0, 1, "DeepSeek DSpark: the drafter pass on a concurrent encoder, its independent dispatches overlapping between explicit barriers (scheduling only, same draft bits)") \
   X(DS_COMMIT_EVERY, Perf, None, Atoi, 4, "", 0, 1 << 10, "DeepSeek: commit a step's command buffer after layer 0 and then every N layers, without waiting (0: one buffer). Default 4 since 22 Nov: B=1 16k 26.9 -> 25.8 ms (tm1: 4 and 10 equal)") \
   X(DS_HC_SPLIT, Perf, None, Flag, 0, "", 0, 1, "DeepSeek: split hyper-connection mix (default: one kernel)") \

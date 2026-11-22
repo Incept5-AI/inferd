@@ -71,6 +71,7 @@ struct DsDraft {
   static constexpr int kIngestMax = 256;
   const bool head16 = knob::on(KN::DS_DSPARK_HEAD16);
   const bool phases = knob::on(KN::DS_DRAFT_PHASES);
+  const int vocab = knob::i(KN::DS_DSPARK_VOCAB);
 
   DsDraft(Dsv41& m_) : m(m_), g(m_.g) {}
 
@@ -162,7 +163,8 @@ struct DsDraft {
 
   // W drafts after `anchor` (the committed-but-unverified token at position P); out[0 .. W-1].
   void draft(DsSeq& s, int anchor, int P, int* out) {
-    const int H = m.H, D = m.D, NH = m.NH, V = m.V, I = m.c.moe_inter, RK = W * K;
+    const int H = m.H, D = m.D, NH = m.NH, I = m.c.moe_inter, RK = W * K;
+    const int V = vocab > 0 && vocab < m.V ? vocab & ~63 : m.V;  // DS_DSPARK_VOCAB: a prefix of the head (rows of 64)
     for (int i = 0; i < W; i++) {
       dtok.ptr<int>()[i] = i == 0 ? anchor : noise;
       dpos.ptr<int>()[i] = P + i;
