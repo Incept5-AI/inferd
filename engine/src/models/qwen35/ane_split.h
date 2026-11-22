@@ -31,40 +31,40 @@ inline void Qwen35::commit_early(id<MTLCommandBuffer> __strong& cb) {
 inline void Qwen35::ane_requant(Enc& e, Layer& ly, int set) {
   const int H = cfg.hidden, I = cfg.inter, Cg = ane->Cg, C = ane->C, seg = AneFfn::SEG;
   AneFfn::WSet& w = ane->ws[set];
-  struct AW { int K, n0, c0, cn, flip, scst, ost, q0, qn; };
+  struct AW { int K, n0, c0, cn, flip, scst, ost, q0, qn, tl, st; };
   const int fl = ly.gate_up.flipped ? 8 : 0;
   for (int up = 0; up < 2; up++) {
     AneSurf& sc = up ? w.su : w.sg;
     auto& o = up ? w.wu : w.wg;
     if (ane->a8) {
-      AW a{H, up * I + Cg, 0, H, fl, sc.stride / 2, o[0].stride, 0, 0};
+      AW a{H, up * I + Cg, 0, H, fl, sc.stride / 2, o[0].stride, 0, 0, ly.gate_up.tiled, ly.gate_up.stile};
       e.k("ane_req_rot").buf(0, ly.gate_up.wq).buf(1, ly.gate_up.s).buf(2, ly.gate_up.b).buf(3, sc.buf).args(4, a)
           .buf(5, o[0].buf).buf(6, o[1].buf);
       e.groups(S3(C), S3(256));
       continue;
     }
-    AW a{H, up * I + Cg, 0, H, fl, sc.stride / 2, 0, 0, 0};
+    AW a{H, up * I + Cg, 0, H, fl, sc.stride / 2, 0, 0, 0, ly.gate_up.tiled, ly.gate_up.stile};
     e.k("ane_rowscale").buf(0, ly.gate_up.wq).buf(1, ly.gate_up.s).buf(2, ly.gate_up.b).buf(3, sc.buf).args(4, a);
     e.groups(S3(C), S3(256));
     for (size_t k = 0; k < o.size(); k++) {
-      AW q{H, up * I + Cg, 0, H, fl, sc.stride / 2, o[k].stride, (int)k * seg, seg};
+      AW q{H, up * I + Cg, 0, H, fl, sc.stride / 2, o[k].stride, (int)k * seg, seg, ly.gate_up.tiled, ly.gate_up.stile};
       e.k("ane_quant").buf(0, ly.gate_up.wq).buf(1, ly.gate_up.s).buf(2, ly.gate_up.b).buf(3, sc.buf).buf(5, o[k].buf).args(4, q);
       e.threads(S3(seg / 8, C), S3(256));
     }
   }
   const int fd = ly.down.flipped ? 8 : 0;
   if (ane->a8d) {  // rotated per 512-block like the program's intermediate
-    AW a{I, 0, Cg, C, fd, w.sd.stride / 2, w.wd[0].stride, 0, 0};
+    AW a{I, 0, Cg, C, fd, w.sd.stride / 2, w.wd[0].stride, 0, 0, ly.down.tiled, ly.down.stile};
     e.k("ane_req_rot_cols").buf(0, ly.down.wq).buf(1, ly.down.s).buf(2, ly.down.b).buf(3, w.sd.buf).args(4, a);
     for (int i = 0; i < 7; i++) e.buf(5 + i, w.wd[std::min<size_t>(i, w.wd.size() - 1)].buf);
     e.groups(S3(H), S3(256));
     return;
   }
-  AW a{I, 0, Cg, C, fd, w.sd.stride / 2, 0, 0, 0};
+  AW a{I, 0, Cg, C, fd, w.sd.stride / 2, 0, 0, 0, ly.down.tiled, ly.down.stile};
   e.k("ane_rowscale").buf(0, ly.down.wq).buf(1, ly.down.s).buf(2, ly.down.b).buf(3, w.sd.buf).args(4, a);
   e.groups(S3(H), S3(256));
   for (size_t i = 0, q0 = 0; i < w.wd.size(); q0 += ane->dw[i], i++) {
-    AW q{I, 0, Cg, C, fd, w.sd.stride / 2, w.wd[i].stride, (int)q0, ane->dw[i]};
+    AW q{I, 0, Cg, C, fd, w.sd.stride / 2, w.wd[i].stride, (int)q0, ane->dw[i], ly.down.tiled, ly.down.stile};
     e.k("ane_quant").buf(0, ly.down.wq).buf(1, ly.down.s).buf(2, ly.down.b).buf(3, w.sd.buf).buf(5, w.wd[i].buf).args(4, q);
     e.threads(S3(ane->dw[i] / 8, H), S3(256));
   }

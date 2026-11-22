@@ -378,6 +378,13 @@ inline QLinear kslice_of(const QLinear& q, int k0, int kn) {
   r.st = r.bt = BufRef();
   r.stn = false;
   r.K = kn;
+  if (q.tiled) {  // 32-row tiles (WXA16_TILED): group g of a tile at g * 1 KB, its scales at g * 32 when tile-major; qmmt only
+    if (q.t64 || q.ldk || k0 % 64) { fprintf(stderr, "kslice_of: K-slices of 64-row tiles or of a slice are not supported\n"); exit(1); }
+    r.wq = q.wq.at((size_t)k0 / 64 * 1024);
+    r.s = q.s.at((size_t)k0 / 64 * (q.stile ? 32 : 1) * 2);
+    r.b = q.b.at((size_t)k0 / 64 * (q.stile ? 32 : 1) * 2);
+    return r;
+  }
   r.wq = q.wq.at((size_t)k0 * q.bits / 8);
   r.s = q.s.at((size_t)k0 / 64 * 2);
   r.b = q.b.at((size_t)k0 / 64 * 2);

@@ -16,12 +16,22 @@ kernel void ane_pack_x(device const bfloat* xn [[buffer(0)]], device half* out [
 // its nibbles were flipped for W4A8), columns [c0, c0 + cn). ane_rowscale: one threadgroup (256) per row writes
 // sc[row * scst] = 128 * max|w| / 127 (the program dequantizes int8 by 1/128). ane_quant: one thread per 8 columns
 // writes round(w * 127 / max|w|) into out[row * ost + (column - c0 - q0)] for columns [c0 + q0, c0 + q0 + qn).
-struct AneWArgs { int K, n0, c0, cn, flip, scst, ost, q0, qn; };
-inline float ane_w(device const uint* Wq, device const bfloat* S, device const bfloat* B, int K, int n, int k,
-                   int flip, thread uint& word, thread int& wk) {
-  if (k / 8 != wk) { wk = k / 8; word = Wq[(size_t)n * (K / 8) + wk]; }
-  const int q = int((word >> (4 * (k % 8))) & 15u) ^ flip;
-  const size_t gi = (size_t)n * (K / 64) + k / 64;
+struct AneWArgs { int K, n0, c0, cn, flip, scst, ost, q0, qn, tl, st; };
+// Weight addressing: MLX rows (tl 0) or WXA16_TILED's 32-row tiles (tl 1: row n's group-g run of 8 words at
+// ((n / 32 * kg + g) * 32 + n % 32) * 8), scales / biases MLX [n][kg] (st 0) or tile-major [(n / 32 * kg + g) * 32 + n % 32].
+inline size_t ane_wi(constant AneWArgs& p, int n, int w) {  // word w (= k / 8) of row n
+  if (!p.tl) return (size_t)n * (p.K / 8) + w;
+  return ((size_t)(n / 32) * (p.K / 64) + w / 8) * 256 + (n % 32) * 8 + w % 8;
+}
+inline size_t ane_si(constant AneWArgs& p, int n, int g) {
+  if (!p.st) return (size_t)n * (p.K / 64) + g;
+  return ((size_t)(n / 32) * (p.K / 64) + g) * 32 + n % 32;
+}
+inline float ane_w(device const uint* Wq, device const bfloat* S, device const bfloat* B, constant AneWArgs& p, int n, int k,
+                   thread uint& word, thread int& wk) {
+  if (k / 8 != wk) { wk = k / 8; word = Wq[ane_wi(p, n, wk)]; }
+  const int q = int((word >> (4 * (k % 8))) & 15u) ^ p.flip;
+  const size_t gi = ane_si(p, n, k / 64);
   return float(S[gi]) * float(q) + float(B[gi]);
 }
 kernel void ane_rowscale(device const uint* Wq [[buffer(0)]], device const bfloat* S [[buffer(1)]],
@@ -35,7 +45,7 @@ kernel void ane_rowscale(device const uint* Wq [[buffer(0)]], device const bfloa
   uint word = 0;
   int wk = -1;
   for (int k = p.c0 + tid * 8; k < p.c0 + p.cn; k += 256 * 8)
-    for (int j = 0; j < 8; j++) m = max(m, fabs(ane_w(Wq, S, B, p.K, n, k + j, p.flip, word, wk)));
+    for (int j = 0; j < 8; j++) m = max(m, fabs(ane_w(Wq, S, B, p, n, k + j, word, wk)));
   m = simd_max(m);
   if (lane == 0) red[sg] = m;
   threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -55,7 +65,7 @@ kernel void ane_quant(device const uint* Wq [[buffer(0)]], device const bfloat* 
   uint word = 0;
   int wk = -1;
   device char* o = out + (size_t)row * p.ost + gid.x * 8;
-  for (int j = 0; j < 8; j++) o[j] = char(clamp(rint(ane_w(Wq, S, B, p.K, n, k + j, p.flip, word, wk) * inv), -127.f, 127.f));
+  for (int j = 0; j < 8; j++) o[j] = char(clamp(rint(ane_w(Wq, S, B, p, n, k + j, word, wk) * inv), -127.f, 127.f));
 }
 
 // x[t, h] += y[h][t] for t < T (the ANE's partial down projection into the residual). grid (H, T).
@@ -134,8 +144,8 @@ kernel void ane_req_rot(device const uint* Wq [[buffer(0)]], device const bfloat
   threadgroup float red[8];
   const int n = p.n0 + row;
   for (int w = tid; w < p.K / 8; w += 256) {
-    const uint word = Wq[(size_t)n * (p.K / 8) + w];
-    const size_t gi = (size_t)n * (p.K / 64) + w / 8;
+    const uint word = Wq[ane_wi(p, n, w)];
+    const size_t gi = ane_si(p, n, w / 8);
     const float s = float(S[gi]), b = float(B[gi]);
     for (int j = 0; j < 8; j++) v[w * 8 + j] = (s * float(int((word >> (4 * j)) & 15u) ^ p.flip) + b) * ane_sign(w * 8 + j);
   }
@@ -170,8 +180,8 @@ kernel void ane_req_rot_cols(device const uint* Wq [[buffer(0)]], device const b
     for (int b = 0; b < p.cn / 512; b++) {
       for (int i = tid; i < 512; i += 256) {
         const int k = p.c0 + b * 512 + i;
-        const uint word = Wq[(size_t)n * (p.K / 8) + k / 8];
-        const size_t gi = (size_t)n * (p.K / 64) + k / 64;
+        const uint word = Wq[ane_wi(p, n, k / 8)];
+        const size_t gi = ane_si(p, n, k / 64);
         v[i] = (float(S[gi]) * float(int((word >> (4 * (k % 8))) & 15u) ^ p.flip) + float(B[gi])) * ane_sign(k);
       }
       ane_fwht(v, 1, tid);

@@ -14,6 +14,15 @@ constant bool qmmt_t64_v = is_function_constant_defined(qmmt_t64) && qmmt_t64;
 // tile-major scales / biases in the codes' tile order (WXA16T_STILE; always with the 64-row layout)
 constant bool qmmt_st [[function_constant(42)]];
 constant bool qmmt_st_v = (is_function_constant_defined(qmmt_st) && qmmt_st) || qmmt_t64_v;
+// residual epilogue (session 5): y = bf16(float(y) + float(bf16(acc))), the bits of a store into a scratch followed by
+// add_inplace (kernels/common/core.metal), without the scratch round trip and the extra dispatch
+constant bool qmmt_add [[function_constant(43)]];
+constant bool qmmt_add_v = is_function_constant_defined(qmmt_add) && qmmt_add;
+// QMMT_SWZ (session 5): dispatch order with the row blocks fastest (threadgroup id -> (id / gy, id % gy)), so the
+// threadgroups in flight share one weight column tile instead of one activation row block; each tile's arithmetic and
+// bits are unchanged
+constant bool qmmt_swz [[function_constant(44)]];
+constant bool qmmt_swz_v = is_function_constant_defined(qmmt_swz) && qmmt_swz;
 
 template <
     typename T,
@@ -298,6 +307,17 @@ METAL_FUNC void qmmt_nax_tgp_impl(
 
       // Store results to device memory
       threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (qmmt_add_v) {
+        NAXTile<AccumType, TM, TN> Ctile;
+        if constexpr (kAlignedM.value && kAlignedN.value) Ctile.load(y + tm * N + tn, N);
+        else if (kAlignedM.value && sgp_sn == SN) Ctile.load(y + tm * N + tn, N);
+        else { Ctile.clear(); Ctile.load_safe(y + tm * N + tn, N, short2(sgp_sn, sgp_sm)); }
+        STEEL_PRAGMA_UNROLL
+        for (short f = 0; f < Dtile.kNumFrags; ++f)
+          STEEL_PRAGMA_UNROLL
+          for (short i = 0; i < Dtile.kElemsPerFrag; ++i)
+            Dtile.val_frags[f][i] = float(T(Dtile.val_frags[f][i])) + Ctile.val_frags[f][i];
+      }
 
       if constexpr (kAlignedM.value && kAlignedN.value) {
         Dtile.store(y + tm * N + tn, N);
@@ -315,14 +335,18 @@ template <int BM, bool aligned_N>
                      const device bfloat16_t* biases [[buffer(2)]], const device bfloat16_t* x [[buffer(3)]],
                      device bfloat16_t* y [[buffer(4)]], const constant int& K [[buffer(5)]],
                      const constant int& N [[buffer(6)]], const constant int& M [[buffer(7)]],
-                     uint3 tid [[threadgroup_position_in_grid]], uint lid [[thread_index_in_threadgroup]],
+                     const constant int& LDW [[buffer(8)]],
+                     uint3 tid0 [[threadgroup_position_in_grid]], uint3 ntg [[threadgroups_per_grid]],
+                     uint lid [[thread_index_in_threadgroup]],
                      uint simd_gid [[simdgroup_index_in_threadgroup]], uint simd_lid [[thread_index_in_simdgroup]]) {
+  uint3 tid = tid0;
+  if (qmmt_swz_v) { const uint id = tid0.y * ntg.x + tid0.x; tid = uint3(id / ntg.y, id % ntg.y, tid0.z); }
   constexpr int BK = 64, BN = 64, BK_padded = BK + 16 / sizeof(bfloat16_t);
   threadgroup bfloat16_t Ws[BN * BK_padded];
   qmmt_nax_tgp_impl<bfloat16_t, 64, 4, aligned_N, BM, BK, BN, 2, 2>(w, scales, biases, x, y, Ws, K, N, M, tid, lid,
-                                                                    simd_gid, simd_lid, 0, 0);
+                                                                    simd_gid, simd_lid, 0, LDW);
 }
 #define QMMT(bm, al) template [[host_name("qmmt_b4_bm" #bm "_al" #al)]] [[kernel]] void qmmt<bm, al>( \
     const device uint32_t*, const device bfloat16_t*, const device bfloat16_t*, const device bfloat16_t*,       \
-    device bfloat16_t*, const constant int&, const constant int&, const constant int&, uint3, uint, uint, uint);
-QMMT(32, true) QMMT(32, false) QMMT(64, true) QMMT(64, false)
+    device bfloat16_t*, const constant int&, const constant int&, const constant int&, const constant int&, uint3, uint3, uint, uint, uint);
+QMMT(32, true) QMMT(32, false) QMMT(64, true) QMMT(64, false) QMMT(128, true) QMMT(128, false)

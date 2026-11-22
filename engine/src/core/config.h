@@ -260,6 +260,9 @@ constexpr double kBig = 1e18;
   X(WXA16T_64ROWS, Perf, None, Atoi, 3, "", 1, 1 << 20, "64-row-tile linears take 64-column ops from this many rows (fewer: 32-column ops on each half tile)") \
   X(WXA16T_V64, Perf, None, Atoi, 4, "", 0, 6, "wxa16t variant on 64-row tiles (every row count): 0 plain, 2 two matmuls in flight, 4 shared activation tile, 6 both") \
   X(WXA16T_NSG64, Perf, None, Atoi, 4, "", 2, 8, "64-row tiles per threadgroup (2 / 4 / 8)") \
+  X(QMMT_ADD, Perf, None, Atoi, 1, "", 0, 1, "qmmt (tile-major prefill linears): the residual add of o_proj / out_proj / down in the GEMM epilogue (same bits as the scratch + add_inplace pair it replaces)") \
+  X(QMMT_BM, Perf, None, Atoi, 64, "", 32, 128, "qmmt row tile for steps of >= 128 rows: 64 (MLX) or 128 (same bits per element; less dequantization per MMA)") \
+  X(QMMT_SWZ, Perf, None, Atoi, 0, "", 0, 1, "qmmt dispatch order: 1 = row blocks fastest (threadgroups in flight share a weight tile); same bits") \
   X(WXA16T_RMAX, Perf, None, Atoi, 16, "", 16, 64, "tile-major linears run wxa16t (row-invariant bits) up to this many rows (16-row tiles side by side); above it qmmt (MLX qmm bits)") \
   X(WXA16T_PNSG, Experiment, None, Atoi, 4, "", 4, 8, "tile-major prefill: simdgroups (tiles) per threadgroup") \
   X(WXA16_SPLIT, Perf, None, Atoi, -1, "", -1, 16, "wxa16 split-K: -1 by shape (tiles < 3 x cores), else forced") \

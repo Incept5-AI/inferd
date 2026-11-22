@@ -454,23 +454,34 @@ struct LinearOps : route::RoutePolicy {
     if (!wxp_xs.buf) { wxp_cap = (size_t)max_tokens * 1024 * 4; wxp_xs = g.alloc(wxp_cap); }
     if (kg > 1024 || M > max_tokens) { fprintf(stderr, "wxa16t: M=%d K=%d over the group-sum scratch\n", M, W.K); exit(1); }
     struct { int M, K; } xa{M, W.K};
-    e.k("wxa16_xsum").buf(0, A).buf(1, wxp_xs).args(2, xa);
-    e.threads(S3(kg * 32, M), S3(256));
     static const int ptm = knob::i(KN::WXA16T_PTM), pnsg = knob::i(KN::WXA16T_PNSG), rmax = knob::i(KN::WXA16T_RMAX);
+    // qmmt reads no group sums: the xsum pass is skipped for it (session 5: 0.8% of an exact prefill step, M5 Pro)
+    if (!(M > rmax && ptm == 0)) {
+      e.k("wxa16_xsum").buf(0, A).buf(1, wxp_xs).args(2, xa);
+      e.threads(S3(kg * 32, M), S3(256));
+    }
     if (M > rmax && ptm == 0) {  // qmmt: MLX's qmm arithmetic, tile-major loader (same bits as mlx_qmm_b4 at this bm)
-      const int bm = M <= 32 ? 32 : 64;
+      // QMMT_BM 128 (opt-in, session 5): 128-row tiles (4 x 2 16x16 accumulators per simdgroup) halve the dequantization
+      // per MMA; each output element keeps the same K order and op shape (bits as at 64)
+      static const int qbm = knob::i(KN::QMMT_BM), qswz = knob::i(KN::QMMT_SWZ);
+      const int bm = M <= 32 ? 32 : qbm >= 128 && M >= 128 ? 128 : 64;
       char qn[40];
       snprintf(qn, sizeof qn, "qmmt_b4_bm%d_al%s", bm, W.N % 64 == 0 ? "true" : "false");
-      const BufRef& out = mode == 1 ? tmp : C;
-      e.k(g.pso_fc(qn, {{40, false}, {41, W.t64}, {42, W.stile}})).buf(0, W.wq).buf(1, W.s).buf(2, W.b).buf(3, A).buf(4, out).args(5, W.K).args(6, W.N).args(7, M);
+      // mode 1 (residual add): in the epilogue (QMMT_ADD, default on; same bits as the scratch + add_inplace pair)
+      static const bool qadd = knob::i(KN::QMMT_ADD) != 0;
+      const bool fadd = mode == 1 && qadd;
+      const BufRef& out = mode == 1 && !fadd ? tmp : C;
+      const int ldw = W.ldk;  // a K-slice view (the GPU's share of the Neural Engine FFN split): the full row's groups
+      e.k(g.pso_fc(qn, {{40, false}, {41, W.t64}, {42, W.stile}, {43, fadd}, {44, qswz != 0}})).buf(0, W.wq).buf(1, W.s).buf(2, W.b).buf(3, A).buf(4, out).args(5, W.K).args(6, W.N).args(7, M).args(8, ldw);
       e.groups(S3((W.N + 63) / 64, (M + bm - 1) / bm), S3(128));
-      if (mode == 1) {
+      if (mode == 1 && !fadd) {
         ActArgs aa{W.N};
         e.k("add_inplace").buf(0, C).buf(1, tmp).args(2, aa);
         e.threads(S3(W.N, M), S3(256));
       }
       return;
     }
+    if (W.ldk) { fprintf(stderr, "wxa16t: a K-slice view needs qmmt (M=%d <= WXA16T_RMAX)\n", M); exit(1); }
     if (M > rmax && ptm > 16) {
       if (W.t64 || W.stile) { fprintf(stderr, "wxa16t: WXA16T_PTM row tiles read 32-row tiles with MLX scales only\n"); exit(1); }  // prefill-sized steps: larger row tiles (bits differ from the 16-row tile; prefill only)
       const int TM = ptm >= 64 ? 64 : 32, PN = pnsg >= 8 ? 8 : 4, ptg = (W.N / 32 + PN - 1) / PN;
