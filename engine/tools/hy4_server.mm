@@ -207,6 +207,18 @@ int main(int argc, char** argv) {
           if (why == "stop") done += ",\"stop_tok\":" + std::to_string(t);
           send_line(fd, done + "}");
           r->finished = true;
+          // HY4_SERVER_IDS=dir: the request's prompt ids and generated ids (served text == engine greedy checks)
+          if (const char* dd = getenv("HY4_SERVER_IDS")) {
+            char fn[512];
+            snprintf(fn, sizeof fn, "%s/req%lld.txt", dd, r->id);
+            if (FILE* f = fopen(fn, "w")) {
+              for (int t : r->prompt) fprintf(f, "%d ", t);
+              fprintf(f, "\n");
+              for (int t : r->gen) fprintf(f, "%d ", t);
+              fprintf(f, "\n");
+              fclose(f);
+            }
+          }
         }
         for (size_t i = 0; i < running.size();) {
           Req* r = running[i];
