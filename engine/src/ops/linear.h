@@ -404,6 +404,61 @@ struct LinearOps : route::RoutePolicy {
     e.k(name).buf(0, A).buf(1, W.wq).buf(2, W.s).buf(3, W.b).buf(5, wxp_xs).buf(6, C).args(7, a);
     e.groups(S3((M + TM - 1) / TM, (W.N + 127) / 128, 1), S3(32 * NSG));
   }
+  const int wx_tiled = knob::i(KN::WXA16_TILED);
+  // Move 4-bit linears tile-major in place (through one scratch copy, released after): values unchanged, layout only.
+  void tile(const std::vector<QLinear*>& ws) {
+    if (!wx_tiled || !g.nax) return;
+    size_t mx = 0;
+    for (QLinear* q : ws) if (q->bits == 4 && !q->flipped && !q->ldk && q->K % 64 == 0 && q->N % 32 == 0) mx = std::max(mx, (size_t)q->N * q->K / 2);
+    if (!mx) return;
+    BufRef tmpw = g.alloc(mx);
+    int n = 0;
+    for (QLinear* q : ws) {
+      if (q->bits != 4 || q->flipped || q->ldk || q->K % 64 || q->N % 32 || q->tiled) continue;
+      id<MTLCommandBuffer> cb = [g.queue commandBuffer];
+      Enc e(g, cb);
+      const uint32_t nv = (uint32_t)((size_t)q->N * q->K / 32);
+      e.k("copy_u4").buf(0, q->wq).buf(1, tmpw).args(2, nv);
+      e.threads(S3(nv), S3(256));
+      struct { uint32_t N, K; } ra{(uint32_t)q->N, (uint32_t)q->K};
+      e.k("tile_repack").buf(0, tmpw).buf(1, q->wq).args(2, ra);
+      e.threads(S3(nv), S3(256));
+      e.end();
+      [cb commit];
+      [cb waitUntilCompleted];
+      q->tiled = true;
+      n++;
+    }
+    g.release(tmpw.buf);
+    fprintf(stderr, "inferd: WXA16_TILED: %d linears moved tile-major (scratch %.2f GiB, released)\n", n, mx / 1073741824.0);
+  }
+  void wxa16t(Enc& e, const BufRef& A, const QLinear& W, const BufRef& C, int M, int mode) {
+    const int kg = W.K / 64;
+    // group sums for up to max_tokens rows x 1,024 groups, allocated once (a reallocation mid-step would free a
+    // buffer an encoded dispatch still reads)
+    if (!wxp_xs.buf) { wxp_cap = (size_t)max_tokens * 1024 * 4; wxp_xs = g.alloc(wxp_cap); }
+    if (kg > 1024 || M > max_tokens) { fprintf(stderr, "wxa16t: M=%d K=%d over the group-sum scratch\n", M, W.K); exit(1); }
+    struct { int M, K; } xa{M, W.K};
+    e.k("wxa16_xsum").buf(0, A).buf(1, wxp_xs).args(2, xa);
+    e.threads(S3(kg * 32, M), S3(256));
+    const int NSG = wx_tiled >= 8 ? 8 : wx_tiled >= 4 ? 4 : wx_tiled >= 2 ? 2 : 1;
+    const int tgs = (W.N / 32 + NSG - 1) / NSG;
+    int S = 1;  // by shape only
+    if (wx_split >= 0) S = wx_split > 1 && kg % wx_split == 0 && W.N <= kSplitMaxN ? wx_split : 1;
+    else if (tgs < route::lazy_w4a8_split_tiles(g.cores) && W.N <= kSplitMaxN)
+      for (int c : {8, 4, 2}) if (kg % c == 0 && tgs * c <= 6 * g.cores) { S = c; break; }
+    if (S > 1 && S * M > kSplitRows) S = 1;  // (prefill-sized M: no split; changes bits only between M classes > 64)
+    struct { int M, N, K, gps, split; } a{M, W.N, W.K, kg / S, S};
+    char name[32];
+    snprintf(name, sizeof name, "w4a16t_s%d_m%d", NSG, S > 1 ? 3 : mode);
+    e.k(name).buf(0, A).buf(1, W.wq).buf(2, W.s).buf(3, W.b).buf(5, wxp_xs).buf(6, S > 1 ? splitk : C).args(7, a);
+    e.groups(S3((M + 15) / 16, tgs, S), S3(32 * NSG));
+    if (S > 1) {
+      ReduceArgs ra{M, W.N, S, mode == 1};
+      e.k("splitk_reduce").buf(0, splitk).buf(1, C).args(2, ra);
+      e.threads(S3(W.N, M), S3(256));
+    }
+  }
   bool wx_takes(const QLinear& W, int M) const {
     return g.nax && wx_min > 0 && M >= wx_min && M <= wx_max && !W.flipped && !W.ldk && (W.bits == 4 || W.bits == 8) &&
            W.K % 64 == 0 && W.N % 32 == 0 && !a8_ready;
@@ -467,6 +522,7 @@ struct LinearOps : route::RoutePolicy {
       e.groups(S3(1, (W.N + 7) / 8), S3(64));
       return;
     }
+    if (W.tiled) { wxa16t(e, A, W, C, M, mode); return; }  // every M: only wxa16t reads the tile-major layout
     if (wx_takes(W, M)) { wxa16(e, A, W, C, M, mode); return; }
     if (wxp_takes(W, M)) { wxa16p(e, A, W, C, M, mode); return; }
     const route::Shape sh = shape(W);

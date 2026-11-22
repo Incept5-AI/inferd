@@ -252,6 +252,8 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
       lin.a8x = g.alloc((size_t)B * (kmax / 64) * 8);
       lin.a8_kmax = kmax;
       flip_weights();
+    } else if (lin.wx_tiled) {
+      tile_weights();  // WXA16_TILED (prototype): exact preset, unflipped weights
     }
     if (!g.nax) {
       // No GPU neural accelerators (M3/M4): MLX's NAX qmm (M >= W4A8_MAX) and flash attention (chunks of more than
@@ -667,6 +669,12 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     lin.gemm(e, A, W, C, M, mode, defer);
   }
   int fill_rows(int T) const override { return lin.fill_rows(T); }
+  void tile_weights() {
+    std::vector<QLinear*> ws;
+    if (lm_head.wq.buf != embed.wq.buf) ws.push_back(&lm_head);  // a tied lm_head shares the embedding table: keep it
+    for (auto& l : L) for (QLinear* q : {&l.in_proj, &l.out_proj, &l.gate_up, &l.down}) ws.push_back(q);
+    lin.tile(ws);
+  }
   void flip_weights() {
     std::vector<QLinear*> ws = {&lm_head};
     for (auto& l : L) for (QLinear* q : {&l.in_proj, &l.out_proj, &l.gate_up, &l.down}) ws.push_back(q);

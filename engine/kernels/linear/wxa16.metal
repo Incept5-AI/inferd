@@ -164,3 +164,81 @@ kernel void wxa16s_gemm(device const bfloat* A [[buffer(0)]], device const uint*
       device void*, constant Wxa16Args&, uint3, uint);
 #define WXS4(TN, NSG, KS) WXS(TN, 0, NSG, KS) WXS(TN, 1, NSG, KS) WXS(TN, 2, NSG, KS) WXS(TN, 3, NSG, KS)
 WXS4(128, 4, 4) WXS4(64, 2, 4) WXS4(64, 4, 8) WXS4(128, 4, 2) WXS4(64, 4, 16) WXS4(64, 2, 16) WXS4(64, 2, 8) WXS4(32, 1, 16) WXS4(32, 1, 32) WXS4(32, 1, 8)
+
+// ---- Tile-major 4-bit layout (WXA16_TILED, prototype) -------------------------------------------------------------
+// Rows (output columns n) in tiles of 32; per tile, per 64-group g, one contiguous 1 KB block holding the 32 rows'
+// 32-byte code runs for that group: byte offset ((t * kg + g) * 32 + c) * 32 for row t * 32 + c. Values are the
+// checkpoint's bytes, moved; a row block that starts at a multiple of 32 rows keeps its MLX byte offset (rows_of).
+// tile_repack: dst (the weight buffer) from src (a copy of it in MLX layout). grid: N * K / 32 threads (16 B each).
+struct RepackArgs { uint N, K; };
+kernel void tile_repack(device const uint4* src [[buffer(0)]], device uint4* dst [[buffer(1)]],
+                        constant RepackArgs& p [[buffer(2)]], uint gid [[thread_position_in_grid]]) {
+  const uint kg = p.K / 64, total = p.N * p.K / 32;  // 16-byte vectors
+  if (gid >= total) return;
+  const uint part = gid & 1, c = (gid >> 1) & 31, blk = gid >> 6;  // dst order: block, row in tile, half
+  const uint t = blk / kg, g = blk % kg, n = t * 32 + c;
+  dst[gid] = src[(size_t)n * kg * 2 + g * 2 + part];
+}
+
+// wxa16 on the tile-major layout: each simdgroup owns one 32-row tile and streams its contiguous 1 KB group blocks
+// straight from device memory into a 16 x 32 x 64 matmul2d (one simdgroup), same epilogue and group order as
+// wxa16_gemm<32, MODE, 4, 1> (so the same bits as that instance, by construction of the op shape).
+// grid (ceil(M/16), ceil(N/32 / NSG), S), 32 * NSG threads.
+template <int MODE, int NSG>
+kernel void wxa16t_gemm(device const bfloat* A [[buffer(0)]], device const uchar* Wq [[buffer(1)]],
+                        device const bfloat* S [[buffer(2)]], device const bfloat* B [[buffer(3)]],
+                        device const float* XS [[buffer(5)]], device void* Cv [[buffer(6)]],
+                        constant Wxa16Args& p [[buffer(7)]], uint3 tg [[threadgroup_position_in_grid]],
+                        uint sg [[simdgroup_index_in_threadgroup]]) {
+  constexpr int TM = 16, TN = 32;
+  const int M = p.M, N = p.N, K = p.K, kg = K / G;
+  const int t = tg.y * NSG + sg;
+  if (t * TN >= N) return;
+  const int n0 = t * TN, m0 = tg.x * TM;
+  const int g0 = tg.z * p.gps, g1 = min(kg, g0 + p.gps);
+  auto tA = tensor<device bfloat, DT2, tensor_inline>((device bfloat*)A, DT2(K, M));
+  constexpr auto desc = matmul2d_descriptor(TM, TN, G, false, true, false);
+  matmul2d<desc, execution_simdgroups<1>> op;
+  device const uchar* wt = Wq + (size_t)t * kg * 1024;
+  using AT = decltype(tA.slice(0, 0));
+  using WT = tensor<device uint4b_format, DT2, tensor_inline>;
+  auto part = op.template get_destination_cooperative_tensor<AT, WT, float>();
+  auto acc = op.template get_destination_cooperative_tensor<AT, WT, float>();
+  const int cap = acc.get_capacity();
+  int nn[64], mm[64];
+  for (uint16_t i = 0; i < cap; ++i) {
+    acc[i] = 0;
+    auto ix = acc.get_multidimensional_index(i);
+    nn[i] = min(n0 + ix[0], N - 1) * kg;
+    mm[i] = min(m0 + ix[1], M - 1) * kg;
+  }
+  for (int g = g0; g < g1; g++) {
+    auto mA = tA.slice(g * G, m0);
+    WT mW((device uchar*)(wt + (size_t)g * 1024), DT2(G, TN));
+    op.run(mA, mW, part);
+    for (uint16_t i = 0; i < cap; ++i) {
+      const float sw = float(S[nn[i] + g]), bw = float(B[nn[i] + g]);
+      acc[i] = fma(bw, XS[mm[i] + g], fma(sw, part[i], acc[i]));
+    }
+  }
+  for (uint16_t i = 0; i < cap; ++i) {
+    auto ix = acc.get_multidimensional_index(i);
+    const int n = n0 + ix[0], m = m0 + ix[1];
+    if (!acc.is_valid_element(i) || n >= N || m >= M) continue;
+    const size_t o = (size_t)m * N + n;
+    if (MODE == 3) ((device float*)Cv)[(size_t)tg.z * M * N + o] = acc[i];
+    else if (MODE == 2) ((device float*)Cv)[o] = acc[i];
+    else if (MODE == 1) ((device bfloat*)Cv)[o] = bfloat(acc[i] + float(((device bfloat*)Cv)[o]));
+    else ((device bfloat*)Cv)[o] = bfloat(acc[i]);
+  }
+}
+#define WXT(MODE, NSG)                                                                                                  \
+  template [[host_name("w4a16t_s" #NSG "_m" #MODE)]] kernel void wxa16t_gemm<MODE, NSG>(                               \
+      device const bfloat*, device const uchar*, device const bfloat*, device const bfloat*, device const float*,  \
+      device void*, constant Wxa16Args&, uint3, uint);
+WXT(0, 1) WXT(1, 1) WXT(2, 1) WXT(3, 1) WXT(0, 2) WXT(1, 2) WXT(2, 2) WXT(3, 2) WXT(0, 4) WXT(1, 4) WXT(2, 4) WXT(3, 4)
+WXT(0, 8) WXT(1, 8) WXT(2, 8) WXT(3, 8)
+kernel void copy_u4(device const uint4* src [[buffer(0)]], device uint4* dst [[buffer(1)]], constant uint& n [[buffer(2)]],
+                    uint gid [[thread_position_in_grid]]) {
+  if (gid < n) dst[gid] = src[gid];
+}

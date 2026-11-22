@@ -29,6 +29,9 @@ CFG = {
     # control, results/m4-35b-moe-fix-2026-11-21)
     "nosort": EXACT + " MOE_SORT_MIN=100000000",
     "fastnosort": "INFERD_PRESET=legacy MOE_SORT_MIN=100000000",  # the old defaults, per-row MoE
+    # q27-single (21 Nov): wxa16 on every 1..16-row linear (decode row included), and on verify rows only (3..16)
+    "wxa16": EXACT + " WXA16_MIN=1 WXA16_STAGE=8 WXA16_TN=64",
+    "wxa16v": EXACT + " WXA16_MIN=3 WXA16_STAGE=8 WXA16_TN=64",
 }
 
 # qdump paths: history [0, P) in H-row steps, scored tail [P, T) in R-row blocks, G sequences per step, RELM=1
