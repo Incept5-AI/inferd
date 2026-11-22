@@ -1,5 +1,5 @@
 // ds_rowsc_test [metallib]: the multi-row row kernels (DS_ROWS_MC: ds_rowsc, NC columns a lane group; else ds_rows)
-// against one-row calls, at DeepSeek V4.1's dense shapes. For every T in 2..8 every row's output must equal, bit for
+// against one-row calls, at DeepSeek V4.1's dense shapes. For every T in 2..32 every row's output must equal, bit for
 // bit, a one-row call on that row alone (the decode path; DS_ROWS_NC picks its kernel). Then times each T (20 calls in
 // one command buffer, weights larger than the SLC cycled over 4 copies) and prints GB/s of weights and the ratio to
 // one row. Run it once per DS_ROWS_MC value to compare kernels; no model needed.
@@ -18,11 +18,11 @@ int main(int argc, char** argv) {
         {"wq_a", 0, 1280, 5120, 1, false},  {"wkv", 0, 512, 5120, 1, false},     {"wq_b", 0, 32768, 1280, 1, false},
         {"wo_b", 0, 5120, 8192, 1, false},  {"sh_w13", 0, 4608, 5120, 1, false}, {"sh_w2", 0, 5120, 2304, 1, false},
         {"wo_a", 1, 1024, 4096, 8, false},  {"head", 1, 129280, 5120, 1, true},  {"cmp", 1, 1024, 5120, 1, false}};
-    const std::vector<int> Ts = {1, 2, 3, 4, 5, 6, 8};
+    const std::vector<int> Ts = {1, 2, 3, 4, 5, 6, 8, 12, 16, 24, 32};  // > 8: tiles of the 8-row instance (DS_ROWS up to 32)
     int bad = 0;
-    double tot1 = 0, totT[9] = {0};
+    double tot1 = 0, totT[33] = {0};
     for (auto& sh : shapes) {
-      const int N = sh.N, K = sh.K, Z = sh.Z, Tm = 8;
+      const int N = sh.N, K = sh.K, Z = sh.Z, Tm = 32;
       const size_t wn = (size_t)Z * N * K, wb = sh.wt == 0 ? wn : wn * 2, sb = std::max<size_t>(16, wn / 32);
       const int copies = wb > (64u << 20) ? 1 : 4;  // small matrices: cycle copies so the SLC does not serve them
       std::vector<BufRef> Ws, Ss;

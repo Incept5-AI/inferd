@@ -109,7 +109,7 @@ inline void ds_rows_run(Gpu& g, Enc& e, int wt, const BufRef& W, const BufRef& S
   static const int mc8 = knob::i(KN::DS_ROWS_MC);  // multi-row calls: columns a lane group (2 or 4; else ds_rows)
   static const int mcb = knob::i(KN::DS_ROWS_MCB);  // the same for bf16 weights (0: as DS_ROWS_MC)
   const int mc = wt == 1 && mcb > 0 && (mc8 == 2 || mc8 == 4) ? mcb : mc8;
-  if (T >= 2 && T <= 8 && (mc == 2 || mc == 4)) {
+  if (T >= 2 && (mc == 2 || mc == 4)) {  // T > 8: the 8-row instance, one row tile a grid row (same per-row bits)
     static id<MTLComputePipelineState> pm[3][3][2][4][2] = {};
     const int chunkm = wt == 0 ? 32 : 16, ncg = K / chunkm;
     const int lim = ncg % 32 == 0 ? 0 : ncg % 8 == 0 ? 1 : 2, lpcm = lim == 0 ? 32 : lim == 1 ? 8 : 4;
@@ -263,8 +263,11 @@ inline bool ds_mx8_from_bf16(Gpu& g, const BufRef& bf, size_t n, BufRef& codes, 
   return bad_.load() == 0;
 }
 inline bool ds_woa8_on() { static const bool v = knob::i(KN::DS_WOA8) > 0; return v; }
+// The most rows a step runs on the row kernels (DS_ROWS, <= 32; above 8 rows the 8-row instances tile the rows, so a
+// row's bits do not depend on the step's row count: IDEAS #76's rule).
+inline int ds_rows_cap() { return ds_rows_max > 0 ? std::min(ds_rows_max, 32) : 0; }
 inline bool ds_rows_ok(const DsLin& l, int T) {
-  if (ds_rows_max <= 0 || T > std::min(ds_rows_max, 8)) return false;
+  if (T > ds_rows_cap()) return false;
   if (l.is_mx) return l.mx.bits == 8 && l.K % 128 == 0 && l.N % 8 == 0;
   return l.K % 64 == 0 && l.N % 8 == 0;
 }
@@ -1440,11 +1443,11 @@ struct Dsv41 {
           rope_p(e, att, y.freqs, R, NH, D, 1);
           if (qat) fq8(e, att, att, (size_t)R * NH * D);  // o before wo_a (the official code; mlx-vlm omits it)
           const int Kg = NH * D / c.o_groups;
-          if (R >= 16 && !knob::present(KN::DS_NO_BF16_GEMM)) {  // wo_a: one GEMM per group (block-diagonal)
+          if (R >= 16 && R > ds_rows_cap() && !knob::present(KN::DS_NO_BF16_GEMM)) {  // wo_a: one GEMM per group (block-diagonal)
             for (int gi = 0; gi < c.o_groups; gi++)
               ds_gemm_bf16(g, e, att.at((size_t)gi * Kg * 2), NH * D, y.woa.at((size_t)gi * c.o_lora * Kg * 2),
                            oa.at((size_t)gi * c.o_lora * 2), c.o_groups * c.o_lora, R, c.o_lora, Kg);
-          } else if (ds_rows_max > 0 && R <= std::min(ds_rows_max, 8) && Kg % 64 == 0 && c.o_lora % 8 == 0) {
+          } else if (R <= ds_rows_cap() && Kg % 64 == 0 && c.o_lora % 8 == 0) {
             // decode: every group in one row-kernel launch (z = group)
             if (y.woa8.buf != nil)  // DS_WOA8: same bits, half the bytes
               ds_rows_run(g, e, 2, y.woa8, y.woa8s, att, NH * D, oa, c.o_groups * c.o_lora, c.o_lora, Kg, R, false, c.o_groups,
@@ -1480,7 +1483,7 @@ struct Dsv41 {
           struct { int I; float lim; } swa{I, c.swiglu_limit};
           // DS_DEC_PHASES: router, shared expert and routed experts as 5 dependency levels (same kernels, same bits)
           const bool phf = dec_phases && e.conc && !qat && R <= gather_rows && !(xqmv_rows > 0 && R >= xqmv_rows) && !router_rank &&
-                           ds_rows_max > 0 && R <= std::min(ds_rows_max, 8) && H % 64 == 0 && E_ % 8 == 0 &&
+                           R <= ds_rows_cap() && H % 64 == 0 && E_ % 8 == 0 &&
                            ds_rows_ok(y.s1, R) && ds_rows_ok(y.s3, R) && ds_rows_ok(y.s2, R) && mhc_fused;
           if (phf) {
             e.phases_begin();
@@ -1512,7 +1515,7 @@ struct Dsv41 {
             e.phases_end();
           } else {
           {  // router logits as a GEMV, then the selection (one simdgroup per row)
-            if (ds_rows_max > 0 && R <= std::min(ds_rows_max, 8) && H % 64 == 0 && E_ % 8 == 0)
+            if (R <= ds_rows_cap() && H % 64 == 0 && E_ % 8 == 0)
               ds_rows_run(g, e, 1, y.gw, y.gw, xn, H, rlog, E_, E_, H, R, true);
             else {
               struct { int N, K, lda, ldy; } gv{E_, H, H, E_};
