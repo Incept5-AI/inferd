@@ -102,7 +102,9 @@ inline void ds_rows_run(Gpu& g, Enc& e, int wt, const BufRef& W, const BufRef& S
     e.groups(MTLSizeMake((N + cols - 1) / cols, 1, Z), MTLSizeMake(256, 1, 1));
     return;
   }
-  static const int mc = knob::i(KN::DS_ROWS_MC);  // multi-row calls: columns a lane group (2 or 4; else ds_rows)
+  static const int mc8 = knob::i(KN::DS_ROWS_MC);  // multi-row calls: columns a lane group (2 or 4; else ds_rows)
+  static const int mcb = knob::i(KN::DS_ROWS_MCB);  // the same for bf16 weights (0: as DS_ROWS_MC)
+  const int mc = wt == 1 && mcb > 0 && (mc8 == 2 || mc8 == 4) ? mcb : mc8;
   if (T >= 2 && T <= 8 && (mc == 2 || mc == 4)) {
     static id<MTLComputePipelineState> pm[2][3][2][4][2] = {};
     const int chunkm = wt == 0 ? 32 : 16, ncg = K / chunkm;

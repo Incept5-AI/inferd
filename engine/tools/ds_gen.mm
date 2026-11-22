@@ -109,6 +109,8 @@ int main(int argc, char** argv) {
       DsDepth dd(automode);
       out[0].push_back(anchor);
       double tdr = 0, tver = 0;
+      const double pso_ms0 = g.pso_ms;
+      const int pso_n0 = (int)g.pso_created;
       while ((int)out[0].size() < N) {
         int d[8], pk[8];
         const double ta = CFAbsoluteTimeGetCurrent();
@@ -137,7 +139,13 @@ int main(int argc, char** argv) {
       for (int a = 0; a <= dr->W; a++) printf(" %d", hist_a[a]);
       printf("; depth histogram:");
       for (int a = 0; a <= dr->W; a++) printf(" %d", hist_k[a]);
-      printf("\n");
+      printf("; pipelines made in the loop: %d (%.1f ms)\n", (int)g.pso_created - pso_n0, g.pso_ms - pso_ms0);
+      if (dd.mode == 2) {
+        printf("depth table (mode 2): resolved %.1f;", dd.ctot);
+        for (int k = 0; k <= dr->W; k++)
+          if (dd.tc[k] > 0) printf(" k%d: n %d, T %.2f ms, E %.3f, E/T %.1f;", k, dd.tc[k], dd.tmed(k) * 1e3, dd.expect(k), dd.expect(k) / dd.tmed(k));
+        printf("\n");
+      }
       N = 0;  // the plain loop below runs no steps
     }
     for (int k = 0; k < N; k++) {
