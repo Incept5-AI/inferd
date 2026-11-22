@@ -549,8 +549,11 @@ struct Hy4 {
       fprintf(stderr, "layer %2d (%s%s%s) load %.1f s, run %.1f s\n", li, sparse[li] ? "sparse" : "swa", moe[li] ? ", moe" : "",
               engram_of[li] ? ", engram" : "", t1 - t0, ops::OpCtx::wall() - t1);
       c.sync();
-      static const int dump_layer = knob::i(KN::HY4_DUMP_LAYER, -1);
-      if (dump && (dump_layer < 0 || dump_layer == li))
+      // HY4_DUMP_LAYER: one 0-based layer, or a comma list ("5,11,17"); unset = every layer
+      static const std::string dl_s = knob::raw(KN::HY4_DUMP_LAYER) ? knob::raw(KN::HY4_DUMP_LAYER) : "";
+      bool dump_this = dl_s.empty();
+      for (const char* q = dl_s.c_str(); *q;) { dump_this |= atoi(q) == li; while (*q && *q != ',') q++; if (*q) q++; }
+      if (dump && dump_this)
         for (int s = 0; s < NS; s++) {
           char fn[512];
           snprintf(fn, sizeof fn, "%s/eng_l%02d_s%d.bin", dump, li, s);
