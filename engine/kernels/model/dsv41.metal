@@ -783,18 +783,29 @@ template [[host_name("ds_gemv_f32")]] kernel void ds_gemv<float>(device const bf
 kernel void ds_router_topk(device const float* logits [[buffer(0)]], device const float* bias [[buffer(1)]],
                            device int* idx [[buffer(2)]], device float* wts [[buffer(3)]], constant DsRouterArgs& p [[buffer(4)]],
                            uint t [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+  // (p20-ds, 22 Nov) each lane's scores are computed once (E <= 1024: 32 a lane), not once per pick; the picks are
+  // marked in a per-lane bit mask. Same values, same comparisons, same order: the same bits as before.
   device const float* lr = logits + (size_t)t * p.E;
+  float vv[32], ss[32];
+  const int ne = (p.E - (int)lane + 31) / 32;
+  for (int i = 0; i < 32; i++) {
+    if (i >= ne) break;
+    const int e = (int)lane + 32 * i;
+    const float l = lr[e], sc = sqrt(l > 20.f ? l : log(1.f + exp(l)));
+    ss[i] = sc; vv[i] = sc + bias[e];
+  }
+  uint used = 0u;
   int ch[16];
   float chs[16], sum = 0.f;
   for (int j = 0; j < p.k; j++) {
     float bv = -INFINITY, bs = 0.f;
     int best = 0x7fffffff;
-    for (int e = lane; e < p.E; e += 32) {
-      bool used = false;
-      for (int i = 0; i < j; i++) used |= ch[i] == e;
-      if (used) continue;
-      const float l = lr[e], sc = sqrt(l > 20.f ? l : log(1.f + exp(l))), v = sc + bias[e];
-      if (v > bv || (v == bv && e < best)) { bv = v; best = e; bs = sc; }
+    for (int i = 0; i < 32; i++) {
+      if (i >= ne) break;
+      if (used & (1u << i)) continue;
+      const int e = (int)lane + 32 * i;
+      const float v = vv[i];
+      if (v > bv || (v == bv && e < best)) { bv = v; best = e; bs = ss[i]; }
     }
     for (int o = 16; o > 0; o >>= 1) {  // argmax across lanes, ties to the lowest expert
       const float ov = simd_shuffle_down(bv, o), os = simd_shuffle_down(bs, o);
@@ -802,6 +813,7 @@ kernel void ds_router_topk(device const float* logits [[buffer(0)]], device cons
       if (ov > bv || (ov == bv && oe < best)) { bv = ov; best = oe; bs = os; }
     }
     best = simd_broadcast(best, 0); bs = simd_broadcast(bs, 0);
+    if (best % 32 == (int)lane) used |= 1u << (best / 32);
     ch[j] = best; chs[j] = bs; sum += bs;
   }
   if (lane < (uint)p.k) {
