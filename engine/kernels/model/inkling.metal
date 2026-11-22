@@ -1214,7 +1214,7 @@ inline float ink_e2m1(uint c) {
 
 // grid (N / (SPR * NSG * IT), max distinct), threads (32, NSG). x row of pair p: p / xdiv (stride ldx); y row p (stride N).
 // CV = values per chunk (16: 8-byte 4-bit loads; 8: 4-byte loads, MLX's lane shape); 9 chunks per lane, LPR = K / CV / 9.
-template <int K, int BITS, int NSG, int IT, int CV>
+template <int K, int BITS, int NSG, int IT, int CV, int PM = 8>
 [[kernel]] void ink_ggv(const device uint8_t* w [[buffer(0)]], const device uint8_t* scales [[buffer(1)]],
                         const device float* gscale [[buffer(2)]], const device bfloat* x [[buffer(3)]],
                         const device int* grp [[buffer(4)]], device bfloat* y [[buffer(5)]],
@@ -1251,16 +1251,16 @@ template <int K, int BITS, int NSG, int IT, int CV>
   const float gs = BITS == 4 ? gscale[e] / (448.f * 6.f) : 1.f;
   // chunk-major: each chunk's weights are dequantized once and applied to every pair (up to 8) of this expert;
   // a pair's expression is the same whatever cnt is (the same fma chain per chunk, the same chunk order)
-  int pp[8];
-  const device ushort* xr[8];
+  int pp[PM];
+  const device ushort* xr[PM];
 #pragma unroll
-  for (int q = 0; q < 8; q++) {
+  for (int q = 0; q < PM; q++) {
     pp[q] = direct ? u : q < cnt ? grp[3 + u * 10 + q] : 0;
     xr[q] = (const device ushort*)x + (size_t)(pp[q] / xdiv) * ldx;
   }
-  float acc[8][IT];
+  float acc[PM][IT];
 #pragma unroll
-  for (int q = 0; q < 8; q++)
+  for (int q = 0; q < PM; q++)
 #pragma unroll
     for (int it = 0; it < IT; it++) acc[q][it] = 0.f;
 #pragma unroll
@@ -1274,7 +1274,7 @@ template <int K, int BITS, int NSG, int IT, int CV>
         wf[it][i] = BITS == 4 ? ink_e2m1_lut[(wv[it][c][i / 8] >> (4 * (i % 8))) & 15u]
                               : ink_e4m3((wv[it][c][(i / 4) % WPC] >> (8 * (i % 4))) & 255u);
 #pragma unroll
-    for (int q = 0; q < 8; q++) {
+    for (int q = 0; q < PM; q++) {
       if (q >= cnt) break;
       float xf[CV];
 #pragma unroll
@@ -1294,7 +1294,7 @@ template <int K, int BITS, int NSG, int IT, int CV>
     }
   }
 #pragma unroll
-  for (int q = 0; q < 8; q++) {
+  for (int q = 0; q < PM; q++) {
     if (q >= cnt) break;
 #pragma unroll
     for (int it = 0; it < IT; it++) {
@@ -1306,9 +1306,11 @@ template <int K, int BITS, int NSG, int IT, int CV>
   }
 }
 #define INK_GGV(k, bits, nsg, it) INK_GGVC(k, bits, nsg, it, 16) INK_GGVC(k, bits, nsg, it, 8)
-#define INK_GGVC(k, bits, nsg, it, cv)                                                                                \
-  template [[host_name("ink_ggv_k" #k "_b" #bits "_s" #nsg "_i" #it "_c" #cv)]] [[kernel]] void ink_ggv<k, bits, nsg, it, cv>( \
+#define INK_GGVC(k, bits, nsg, it, cv) INK_GGVP(k, bits, nsg, it, cv, 8, ) INK_GGVP(k, bits, nsg, it, cv, 1, _p1) INK_GGVP(k, bits, nsg, it, cv, 2, _p2) INK_GGVP(k, bits, nsg, it, cv, 4, _p4)
+#define INK_GGVP(k, bits, nsg, it, cv, pm, sfx)                                                                       \
+  template [[host_name("ink_ggv_k" #k "_b" #bits "_s" #nsg "_i" #it "_c" #cv #sfx)]] [[kernel]] void ink_ggv<k, bits, nsg, it, cv, pm>( \
       const device uint8_t*, const device uint8_t*, const device float*, const device bfloat*, const device int*,     \
       device bfloat*, constant int&, constant int&, constant int&, constant int&, uint3, uint, uint);
 #define INK_GGV_K(k, bits) INK_GGV(k, bits, 4, 1) INK_GGV(k, bits, 4, 2) INK_GGV(k, bits, 2, 2) INK_GGV(k, bits, 8, 1) INK_GGV(k, bits, 8, 2) INK_GGV(k, bits, 2, 4)
 INK_GGV_K(2304, 4) INK_GGV_K(1152, 4) INK_GGV_K(2304, 8) INK_GGV_K(1152, 8)
+

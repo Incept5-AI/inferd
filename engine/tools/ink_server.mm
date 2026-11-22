@@ -41,6 +41,7 @@ struct Req {
   InkDepth dep;
   std::vector<int> drafts;
   std::vector<float> pre_logits;  // an exact repeat of a snapshot's prompt: its last row's logits (no prefill step)
+  double t_arrive = 0;
 };
 // snap: tokens at the state snapshot (a prompt's end), snapst: the conv states there
 struct Slot { long long owner = -1; std::vector<int> toks, snap; std::vector<char> snapst, snapdr; std::vector<float> snaplg; double used = 0; };  // snapdr: the drafter's rings
@@ -103,6 +104,10 @@ int main(int argc, char** argv) {
     const bool spec_mixed = getenv("INK_SPEC_MIXED") && atoi(getenv("INK_SPEC_MIXED"));
     const int spec_maxb = getenv("INK_SPEC_MAXB") ? atoi(getenv("INK_SPEC_MAXB")) : joint_on ? 8 : 2;
     InkJoint joint;
+    // INK_TRACE=1: one stderr line per step (rows by kind, step and drafter ms) and per request event (arrive, admit,
+    // first token), times in ms since the server started: the first-token analysis of drafted multi-agent runs
+    static const bool trace = getenv("INK_TRACE") && atoi(getenv("INK_TRACE"));
+    const double tz = now();
     Inkling m(g, ck, pf_rows + max_running + spec_rows, max_running, nslot, cap, max_running + spec_rows);
     std::unique_ptr<InkDraft> dr;
     if (dspark) {
@@ -182,6 +187,8 @@ int main(int argc, char** argv) {
             delete r;
             continue;
           }
+          r->t_arrive = now();
+          if (trace) fprintf(stderr, "TR %.1f arrive %lld p=%zu\n", (r->t_arrive - tz) * 1e3, id, r->prompt.size());
           waiting.push_back(r);
         }
         if (!alive) break;
@@ -228,6 +235,7 @@ int main(int argc, char** argv) {
             r->fed.clear(); m.zero_slot(s); slots[s].toks.clear(); slots[s].snap.clear();
             if (dr) dr->reset_slot(s);
           }
+          if (trace) fprintf(stderr, "TR %.1f admit %lld slot=%d cached=%d%s\n", (now() - tz) * 1e3, r->id, s, r->cached, exact ? " exact" : "");
           waiting.pop_front();
           running.push_back(r);
         }
@@ -297,6 +305,12 @@ int main(int argc, char** argv) {
           }
           tstep = now() - t0;
           if (!step_pf && step_dec) joint.step_seen(step_dec, step_rows, tstep);
+          if (trace) {
+            int pfr = 0, nv = 0;
+            for (size_t i = 0; i < W.size(); i++) if (!who[i]->decoding) pfr += W[i].n; else nv += W[i].k;
+            fprintf(stderr, "TR %.1f step dec=%d vrows=%d pf=%d ms=%.1f draft_ms=%.1f\n", (now() - tz) * 1e3, step_dec, nv, pfr,
+                    tstep * 1e3, tdraft * 1e3);
+          }
           for (size_t i = 0; i < W.size(); i++)
             if (!W[i].n) lg[i].swap(who[i]->pre_logits);
             else lg[i].assign(m.logits.ptr<float>() + (size_t)lrow0[i] * m.cfg.Vu,
@@ -333,6 +347,7 @@ int main(int argc, char** argv) {
             m.save_slot_state(r->slot, slots[r->slot].snapst);
             if (dr) dr->save_slot(r->slot, slots[r->slot].snapdr);
           }
+          if (trace && !r->decoding) fprintf(stderr, "TR %.1f first %lld ttft_ms=%.1f\n", (now() - tz) * 1e3, r->id, (now() - r->t_arrive) * 1e3);
           r->decoding = true;
           if (!k) {
             emit.push_back(sample(lg[i], *r));
@@ -414,6 +429,7 @@ int main(int argc, char** argv) {
             dr->draft(an, ps, sl, kmax, out);
             tdraft = now() - t0;
             joint.draft_seen((int)who_d.size(), kmax, tdraft);
+            if (trace) fprintf(stderr, "TR %.1f draft n=%zu kmax=%d ms=%.1f\n", (now() - tz) * 1e3, who_d.size(), kmax, tdraft * 1e3);
             for (size_t j = 0; j < who_d.size(); j++) to_draft[who_d[j]]->drafts.assign(out[j].begin(), out[j].begin() + kk[who_d[j]]);
           }
         }

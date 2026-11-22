@@ -554,10 +554,21 @@ struct Inkling {
   // grouped expert GEMV (kernels/model/inkling.metal ink_ggv): grp from ink_group; R pairs bound the distinct experts
   void ggv_mv(Enc& e, const BufRef& x, int ldx, int xdiv, const Experts& W, const BufRef& y, int R, int cfgv) {
     static const int cv = getenv("INK_GGV_CV") ? atoi(getenv("INK_GGV_CV")) : 16;  // values per lane chunk: 16 or 8
-    const int nsg = cfgv / 10, it = cfgv % 10, lpr = W.K / cv / 9, rtg = (32 / lpr) * nsg * it;
+    const int direct = R == cfg.K, T = R / cfg.K;
+    // INK_GGV1: the config of a one-row step (direct), default 41 (IT = 1: M6 B=1 nvfp4 -10% GPU time vs 42)
+    static const int cfg1 = getenv("INK_GGV1") ? atoi(getenv("INK_GGV1")) : 41;
+    if (direct) cfgv = cfg1;
+    const int nsg = cfgv / 10, it = cfgv % 10, lpr = W.K / cv / 9;
+    const int rtg = (32 / lpr) * nsg * it;
     char name[64];
-    snprintf(name, sizeof name, "ink_ggv_k%d_b%d_s%d_i%d_c%d", W.K, W.fp4 ? 4 : 8, nsg, it, cv);
-    const int direct = R == cfg.K;
+    // PM = the most pairs one expert can have = the step's rows (a row's experts are distinct), rounded up to 1/2/4/8:
+    // the same expression, fewer live registers (acc[PM][IT], the pair pointers). M6 B=1: the register pressure of
+    // PM = 8 was the whole gap to MLX's kernel. INK_GGV_PM=0 forces PM = 8.
+    static const bool pmon = !getenv("INK_GGV_PM") || atoi(getenv("INK_GGV_PM"));
+    const int pm = !pmon ? 8 : T <= 1 ? 1 : T <= 2 ? 2 : T <= 4 ? 4 : 8;
+    char sfx[8] = "";
+    if (pm < 8) snprintf(sfx, sizeof sfx, "_p%d", pm);
+    snprintf(name, sizeof name, "ink_ggv_k%d_b%d_s%d_i%d_c%d%s", W.K, W.fp4 ? 4 : 8, nsg, it, cv, sfx);
     e.k(name).buf(0, W.w).buf(1, W.s).buf(2, W.gs).buf(3, x).buf(4, direct ? idx : grp).buf(5, y).args(6, W.N).args(7, ldx)
         .args(8, xdiv).args(9, direct);
     e.groups(MTLSizeMake(W.N / rtg, std::min(R, cfg.E), 1), MTLSizeMake(32, nsg, 1));
@@ -587,14 +598,14 @@ struct Inkling {
     const bool sorted = T > 8;
     // INK_GGV = NSG * 10 + IT of the grouped expert GEMV (default 42; every NSG / IT gives the same bits,
     // INK_GGV_CV=8 other ones); 0 = MLX's per-pair fp_gather_qmv (the pre-22 Nov bits).
-    // M6 2k: B=1 44.4 vs 42.4 ms, B=4 66.8 vs 83.1, B=8 99 vs 138.
-    // Default by chip tier: on a base chip (M6, small system cache) duplicate expert reads go to DRAM and grouping
-    // pays; on Pro/Max/Ultra the cache already serves them (M5 Pro: B=4 49.1 vs 49.0 ms) and the kernel is 2-5% slower
-    // at B=1, so MLX's kernel stays the default there.
-    static const int ggv = getenv("INK_GGV") ? atoi(getenv("INK_GGV")) : [&] {
-      const std::string n = [[g.dev name] UTF8String];
-      const int v = n.find(" Pro") == std::string::npos && n.find(" Max") == std::string::npos && n.find(" Ultra") == std::string::npos ? 42 : 0;
-      fprintf(stderr, "inkling: expert GEMV %s on %s (INK_GGV to override)\n", v ? "grouped (ink_ggv 42)" : "MLX per-pair", n.c_str());
+    // M6 2k (b28, per-row-count PM instantiations): B=1 42.5 vs 42.3-42.8 ms, B=2 48.4 vs 56.1, B=4 61.1 vs 83.5,
+    // B=8 100 vs 138 (before PM: 44.4 / 51.3 / 67.5 / 100).
+    // Default on every chip since b29 (PM instantiations): M5 Pro 2k B=1 28.2 vs 28.5-28.6 ms, B=2 33.6 vs 35.5,
+    // B=4 43.8 vs 49.0, B=8 71.1 vs 75.8 (before PM the Pro gained nothing: its system cache serves duplicate reads, and
+    // the PM = 8 kernel was 2-5% slower at B=1). One expert path and one set of bits on every machine.
+    static const int ggv = [&] {
+      const int v = getenv("INK_GGV") ? atoi(getenv("INK_GGV")) : 42;
+      fprintf(stderr, "inkling: expert GEMV %s (INK_GGV to override)\n", v ? "grouped (ink_ggv)" : "MLX per-pair");
       return v;
     }();
     if (!sorted && ggv) {
