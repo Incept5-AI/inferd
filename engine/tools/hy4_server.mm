@@ -100,14 +100,17 @@ int main(int argc, char** argv) {
       bool alive = true;
       uint64_t steps = 0;
       while (alive) {
+        // Drain everything readable before the next step (macOS AF_UNIX hands over ~8 KB a recv: one recv per step let a
+        // long prompt trickle in over many steps while another request was decoding). Block only when idle.
         pollfd p{fd, POLLIN, 0};
         const bool idle = waiting.empty() && running.empty();
-        if (poll(&p, 1, idle ? -1 : 0) > 0) {
+        for (int wait = idle ? -1 : 0; poll(&p, 1, wait) > 0; wait = 0) {
           char b[1 << 16];
           ssize_t n = recv(fd, b, sizeof b, 0);
           if (n <= 0) { alive = false; break; }
           inbuf.append(b, n);
         }
+        if (!alive) break;
         for (size_t nl; (nl = inbuf.find('\n')) != std::string::npos;) {
           std::string line = inbuf.substr(0, nl);
           inbuf.erase(0, nl + 1);
