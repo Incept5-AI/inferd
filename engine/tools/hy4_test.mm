@@ -351,6 +351,33 @@ int main(int argc, char** argv) {
              "(%d steps, %.0f dispatches/step incl. warm)\n", B, T0, T0 / pf0, pf0, dt * 1e3 / ntok, ntok / dt,
              B * ntok / dt, ntok, (double)(Enc::dispatches - d0) / (warm + ntok));
       fflush(stdout);
+      // HY_BENCH_PROF=n: n more decode steps with every dispatch timed alone (Enc::prof, isolated GPU ms; overstates
+      // the real step), after the timed steps (their bits and times are untouched). Lines "kprof B=.. name ms/step calls/step".
+      if (const char* pe = getenv("HY_BENCH_PROF"); pe && atoi(pe) > 0) {
+        const int np = atoi(pe);
+        auto* pm = new std::map<std::string, double>;
+        auto* hm = new std::map<std::string, uint64_t>;
+        Enc::prof = pm, Enc::hist = hm;
+        for (int it = 0; it < np; it++) {
+          std::vector<ops::SeqWork> w;
+          for (int s = 0; s < B; s++) w.push_back({s, (int)seqs[s].size() - 1, 1, &seqs[s], &blocks[s]});
+          m.step(w, X);
+          for (int s = 0; s < B; s++) {
+            gen[s].push_back(argmax(m.head(X, s)));
+            seqs[s].push_back(gen[s].back());
+          }
+        }
+        m.c.sync();
+        Enc::prof = nullptr, Enc::hist = nullptr;
+        std::vector<std::pair<double, std::string>> v;
+        double tot = 0;
+        for (auto& [k, ms] : *pm) v.push_back({ms / np, k}), tot += ms / np;
+        std::sort(v.rbegin(), v.rend());
+        for (auto& [ms, k] : v)
+          printf("kprof B=%d %-34s %8.3f ms/step %6.1f calls/step\n", B, k.c_str(), ms, (double)(*hm)[k] / np);
+        printf("kprof B=%d total %.2f ms/step isolated\n", B, tot);
+        delete pm, delete hm;
+      }
       if (argc >= 8) {
         FILE* f = fopen((std::string(argv[7]) + ".B" + std::to_string(B) + ".txt").c_str(), "w");
         for (auto& v : gen) {

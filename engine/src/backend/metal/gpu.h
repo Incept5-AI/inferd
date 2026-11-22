@@ -221,7 +221,11 @@ struct Enc {
     return k(c.p);
   }
   Enc& k(id<MTLComputePipelineState> p) {
-    if (prof) { auto it = g.pso_names.find((__bridge void*)p); pname = it != g.pso_names.end() ? it->second : "(pipeline)"; }
+    if (prof || hist) {
+      auto it = g.pso_names.find((__bridge void*)p);
+      pname = it != g.pso_names.end() ? it->second : "(pipeline)";
+      if (hist) (*hist)[pname]++;
+    }
     [e setComputePipelineState:p];
     return *this;
   }
