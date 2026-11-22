@@ -977,3 +977,64 @@ DS_ROWSU_L(0, "mx8", bfloat, "b")
 DS_ROWSU_L(0, "mx8", float, "f")
 DS_ROWSU_L(1, "bf16", bfloat, "b")
 DS_ROWSU_L(1, "bf16", float, "f")
+
+// ---- ds_gq1 (p20-ds, 22 Nov, experiment): the routed experts' mxfp4 gather GEMV with each lane owning whole 32-groups
+// (one 16-byte weight load and one E8M0 scale a group and row; the group's 32 activations loaded once for the RPS rows),
+// every weight load of a lane issued before its arithmetic. Per output (pair, row) the arithmetic is fixed: a group's 32
+// products in index order (fma chain), times the scale, fma'd into the lane's sum over its groups g = lane, lane + 32,
+// ...; then the xor butterfly. It does not depend on the number of pairs in the call or on their rows, so verify rows
+// equal decode rows. Not MLX's bits (MLX splits a group across lanes). grid (N / (RPS * NSG), 1, pairs), (32, NSG).
+constant float ds_e2m1_lut[8] = {0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f};
+template <int K, int RPS, int NSG>
+kernel void ds_gq1(device const uchar* w [[buffer(0)]], device const uchar* scales [[buffer(1)]], device const ushort* x [[buffer(2)]],
+                   device const uint* lhs [[buffer(3)]], device const uint* rhs [[buffer(4)]], device bfloat* y [[buffer(5)]],
+                   constant int& N [[buffer(6)]], constant int& ldx [[buffer(7)]], uint3 tg [[threadgroup_position_in_grid]],
+                   uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  constexpr int NG = K / 32, NI = (NG + 31) / 32;
+  const int b = tg.z, row0 = (tg.x * NSG + sg) * RPS;
+  device const uchar* wb = w + ((size_t)rhs[b] * N + row0) * (K / 2);
+  device const uchar* sb = scales + ((size_t)rhs[b] * N + row0) * NG;
+  device const ushort* xb = x + (size_t)lhs[b] * ldx;
+  uint4 wv[NI][RPS];
+  uchar sv[NI][RPS];
+  for (int it = 0; it < NI; it++) {
+    const int g = min(it * 32 + int(lane), NG - 1);
+    for (int r = 0; r < RPS; r++) {
+      wv[it][r] = *(device const uint4*)(wb + (size_t)r * (K / 2) + g * 16);
+      sv[it][r] = sb[(size_t)r * NG + g];
+    }
+  }
+  float acc[RPS];
+  for (int r = 0; r < RPS; r++) acc[r] = 0.f;
+  for (int it = 0; it < NI; it++) {
+    const int g = it * 32 + int(lane);
+    if (g >= NG) break;
+    float xf[32];
+    device const uint4* xr = (device const uint4*)(xb + g * 32);
+    for (int q = 0; q < 4; q++) {
+      const uint4 v = xr[q];
+      const uint vv[4] = {v.x, v.y, v.z, v.w};
+      for (int i = 0; i < 4; i++) { xf[8 * q + 2 * i] = ds_bf(ushort(vv[i] & 0xFFFFu)); xf[8 * q + 2 * i + 1] = ds_bf(ushort(vv[i] >> 16)); }
+    }
+    for (int r = 0; r < RPS; r++) {
+      const uint ww[4] = {wv[it][r].x, wv[it][r].y, wv[it][r].z, wv[it][r].w};
+      float d = 0.f;
+      for (int i = 0; i < 4; i++)
+        for (int n = 0; n < 8; n++) {
+          const uint c = (ww[i] >> (4 * n)) & 0xFu;
+          const float v = (c & 8u) ? -ds_e2m1_lut[c & 7u] : ds_e2m1_lut[c & 7u];
+          d = fma(v, xf[8 * i + n], d);
+        }
+      acc[r] = fma(d, ds_e8m0(sv[it][r]), acc[r]);
+    }
+  }
+  for (int r = 0; r < RPS; r++) {
+    for (int o = 16; o > 0; o >>= 1) acc[r] += simd_shuffle_xor(acc[r], o);
+    if (lane == 0) y[(size_t)b * N + row0 + r] = bfloat(acc[r]);
+  }
+}
+#define DS_GQ1(k, rps, nsg) template [[host_name("ds_gq1_k" #k "_r" #rps "_s" #nsg)]] kernel void ds_gq1<k, rps, nsg>( \
+    device const uchar*, device const uchar*, device const ushort*, device const uint*, device const uint*, device bfloat*, \
+    constant int&, constant int&, uint3, uint, uint);
+DS_GQ1(5120, 1, 4) DS_GQ1(5120, 2, 4) DS_GQ1(5120, 4, 2) DS_GQ1(5120, 2, 8) DS_GQ1(5120, 1, 8)
+DS_GQ1(2304, 1, 4) DS_GQ1(2304, 2, 4) DS_GQ1(2304, 4, 2) DS_GQ1(2304, 2, 8) DS_GQ1(2304, 1, 8)

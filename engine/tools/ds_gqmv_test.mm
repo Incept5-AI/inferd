@@ -83,6 +83,31 @@ int main(int argc, char** argv) {
           printf(" | r%d s%d %.1f us (%.0f GB/s)%s", v[0], v[1], t, mb / t * 1e3, diff ? " DIFF" : "");
           if (diff) printf(" [%zu differ]", diff);
         }
+        {  // ds_gq1 (whole groups a lane; not MLX's bits): max |diff| relative to max |y|, and time
+          const int gv[][2] = {{1, 4}, {2, 4}, {4, 2}, {2, 8}, {1, 8}};
+          for (auto& v : gv) {
+            auto gq = [&](Enc& e, const BufRef& rhs, const BufRef& y) {
+              char name[64];
+              snprintf(name, sizeof name, "ds_gq1_k%d_r%d_s%d", K, v[0], v[1]);
+              e.k(name).buf(0, w).buf(1, s).buf(2, x).buf(3, lhs).buf(4, rhs).buf(5, y).args(6, N).args(7, K);
+              e.groups(MTLSizeMake(N / (v[0] * v[1]), 1, np), MTLSizeMake(32, v[1], 1));
+            };
+            {
+              id<MTLCommandBuffer> cb = [g.queue commandBuffer];
+              Enc e(g, cb);
+              gq(e, rh[0], y1);
+              e.end(); [cb commit]; [cb waitUntilCompleted];
+            }
+            auto bf = [](uint16_t b) { uint32_t u = (uint32_t)b << 16; float f; memcpy(&f, &u, 4); return f; };
+            double dm = 0, ym = 0;
+            for (size_t i = 0; i < (size_t)np * N; i++) {
+              dm = std::max(dm, (double)std::fabs(bf(y0.ptr<uint16_t>()[i]) - bf(y1.ptr<uint16_t>()[i])));
+              ym = std::max(ym, (double)std::fabs(bf(y0.ptr<uint16_t>()[i])));
+            }
+            const double t = timeit([&](Enc& e, const BufRef& r) { gq(e, r, y1); });
+            printf(" | gq1 r%d s%d %.1f us (%.0f GB/s, err %.1e)", v[0], v[1], t, mb / t * 1e3, dm / ym);
+          }
+        }
         printf("\n");
       }
     }
