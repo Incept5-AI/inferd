@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <cmath>
 #include <map>
+#include <memory>
 #include <vector>
 #include <dispatch/dispatch.h>
 #include <fcntl.h>
@@ -27,6 +28,7 @@
 #include "mxq.h"
 #include "dsv41.h"
 #include "core/config.h"
+#include "ops/lmqa_decode.h"
 
 struct DsLin {
   MxLinear mx;
@@ -74,7 +76,40 @@ inline DsA8Dense ds_a8d;
 inline bool ds_a8d_ok(const DsLin& l, int T) {
   return ds_a8d.rows > 0 && T >= ds_a8d.rows && T <= ds_a8d.max_rows && l.is_mx && l.mx.bits == 8 && l.mx.w8.buf != nil;
 }
+// DS_ROWS (p20-ds step 3): steps of at most this many rows run the decode row kernels (kernels/model/dsv41_dec.metal
+// ds_rows: 32 B of weights per lane, every row of the step from one weight read, fixed fp32 order). 0 = MLX qmv /
+// ds_gemv.
+inline const int ds_rows_max = knob::i(KN::DS_ROWS);
+// y[z][r][n] = x[z][r] . W[z][n] for T <= 8 rows: wt 0 MXFP8 (W codes, S scales), 1 bf16 (S unused); f32 or bf16 out.
+// Element strides: ldx / ldy per row, xz / wz / sz / yz per z (wz in weight elements; MXFP8: bytes of codes).
+inline void ds_rows_run(Gpu& g, Enc& e, int wt, const BufRef& W, const BufRef& S, const BufRef& x, int ldx, const BufRef& y,
+                        int ldy, int N, int K, int T, bool f32, int Z = 1, long xz = 0, long wz = 0, long sz = 0, long yz = 0) {
+  static id<MTLComputePipelineState> pc[2][3][4][2] = {};
+  const int chunk = wt == 0 ? 32 : 16, nc = K / chunk;
+  const int li = nc % 32 == 0 ? 0 : nc % 8 == 0 ? 1 : 2, lpc = li == 0 ? 32 : li == 1 ? 8 : 4;
+  const int ri = T <= 1 ? 0 : T <= 2 ? 1 : T <= 4 ? 2 : 3, RT = 1 << ri;
+  auto& p = pc[wt][li][ri][f32];
+  if (!p) {
+    char n[64];
+    snprintf(n, sizeof n, "ds_rows_%s_l%d_r%d_%s", wt == 0 ? "mx8" : "bf16", lpc, RT, f32 ? "f" : "b");
+    p = g.pso_ptr(n);
+  }
+  struct { int N, K, T, ldx, ldy; long xz, wz, sz, yz; } a{N, K, T, ldx, ldy, xz, wt == 0 ? wz / 4 : wz, sz, yz};
+  e.k(p).buf(0, W).buf(1, wt == 0 ? S : W).buf(2, x).buf(3, y).args(4, a);
+  const int cols = 8 * (32 / lpc);
+  e.groups(MTLSizeMake((N + cols - 1) / cols, (T + RT - 1) / RT, Z), MTLSizeMake(256, 1, 1));
+}
+inline bool ds_rows_ok(const DsLin& l, int T) {
+  if (ds_rows_max <= 0 || T > std::min(ds_rows_max, 8)) return false;
+  if (l.is_mx) return l.mx.bits == 8 && l.K % 128 == 0 && l.N % 8 == 0;
+  return l.K % 64 == 0 && l.N % 8 == 0;
+}
 inline void ds_run_lin(Gpu& g, Enc& e, const BufRef& x, const DsLin& l, const BufRef& y, int T) {
+  if (ds_rows_ok(l, T)) {
+    if (l.is_mx) ds_rows_run(g, e, 0, l.mx.w, l.mx.s, x, l.K, y, l.N, l.N, l.K, T, false);
+    else ds_rows_run(g, e, 1, l.bf, l.bf, x, l.K, y, l.N, l.N, l.K, T, false);
+    return;
+  }
   if (l.is_mx && e.autobar && ds_a8d_ok(l, T)) {  // MXFP8 at >= DS_A8D rows: INT8 activations x INT8 codes (a8mx.metal)
     const int K = l.K, N = l.N, mt = (T + 127) / 128 + 1;
     struct { int R, K, ldx; } st{T, K, K};
@@ -157,10 +192,14 @@ struct DsSnap {
   std::map<int, int> G;
 };
 
+// Window rows live in a per-layer ring: position p at row p % kDsRing (p20-ds: the decode attention reads them in place
+// through a block table; the prefill kernels copy them out). kDsRing >= window - 1 + the largest step that takes the
+// in-place path (DS_LMQA rows).
+constexpr int kDsRing = 256;
 struct DsSeq {
   int pos = 0, cap = 0;                 // tokens already cached; capacity in tokens
   std::vector<int> hist;                // every token so far (Engram)
-  std::vector<BufRef> win;              // per layer: the last min(pos, W-1) window rows, [W-1, D]
+  std::vector<BufRef> win;              // per layer: ring of the window rows, [kDsRing, D] (position p at row p % kDsRing)
   std::map<int, BufRef> comp, idxk;     // per KV source: compressed rows [cap/ratio, D], index keys [cap/ratio, Di]
   std::map<int, int> G;                 // per KV source: rows written
   std::map<int, BufRef> pend;           // ratio-2 sources: [2, D] = kv_c | gate of the pending odd token
@@ -195,6 +234,14 @@ struct Dsv41 {
   size_t pf_hits = 0;                    // Engram rows served from a prefetch (all layers)          // CED: rows per item from which it applies (DS_CED, 0 = off); midpoint layer
   BufRef ridx, rw, offs, perm, inv, xs, g1, u3, act, dn, sg, su, sa, so, emb, egkv, egw_rows, egs_rows, egb_rows, lg, lgb, selpool, rlog, iota, rowof;
   BufRef dummy;
+  // p20-ds decode: LatentMqa attention (one op for both layer kinds: window 128 + an optional list), GPU selection
+  std::unique_ptr<ops::LatentMqaDecode> lmqa;
+  BufRef bt_ring, bt_iota, zint, selcnt, candmask, pkv, pki, pks;  // + greedy picks: partials, picks
+  std::vector<id<MTLCommandBuffer>> inflight;  // this step's committed, unwaited buffers (DS_COMMIT_EVERY)
+  int commit_every = knob::i(KN::DS_COMMIT_EVERY);
+  size_t candmask_cap = 0;
+  static constexpr int kDsTab = 1 << 16;  // block-table entries: positions < 2M
+  size_t chk_rows = 0, chk_bad = 0;       // DS_TOPK_CHECK: rows compared, rows that differ
   // Per-layer scratch arena (window copies, pending-row copies, index scores and tiles, selections): reset at every
   // layer, grown only between layers. Nothing is allocated inside a step, so a residency set over every buffer (which
   // never forgets an allocation) does not grow.
@@ -326,6 +373,19 @@ struct Dsv41 {
     lg = B((size_t)V * 4 * 64);
     lgb = B((size_t)V * 2 * 64);
     selpool = B(R * KSEL * 4);
+    selcnt = B(R * 4);
+    pkv = B(std::max<size_t>(R, 64) * 64 * 4); pki = B(std::max<size_t>(R, 64) * 64 * 4); pks = B(R * 4);
+    zint = B(R * 4);
+    memset(zint.ptr<char>(), 0, R * 4);
+    bt_ring = B(kDsTab * 4); bt_iota = B(kDsTab * 4);
+    for (int j = 0; j < kDsTab; j++) { bt_ring.ptr<int>()[j] = j % (kDsRing / 32); bt_iota.ptr<int>()[j] = j; }
+    if (lmqa_rows > 0) {
+      ops::LmqaShape ls;
+      ls.H = NH; ls.DK = D; ls.DV = D; ls.q_f32 = false; ls.out_f32 = false; ls.sinks = true;
+      ls.window = c.window; ls.grp = 1; ls.scale = 1.f / std::sqrt((float)D); ls.C = 32;
+      lmqa = std::make_unique<ops::LatentMqaDecode>(g, ls);
+      if (lmqa_rows > kDsRing - c.window + 1) lmqa_rows = kDsRing - c.window + 1;
+    }
     rlog = B(R * (size_t)c.experts * 4);
     iota = B(RK * 4); rowof = B(RK * 4);  // gather-GEMV indices: b -> b, and b -> b / topk (its row)
     for (size_t b = 0; b < RK; b++) { iota.ptr<uint32_t>()[b] = (uint32_t)b; rowof.ptr<uint32_t>()[b] = (uint32_t)(b / c.topk); }
@@ -370,7 +430,7 @@ struct Dsv41 {
 
   // Bytes a sequence of `cap` tokens holds in caches (for admission).
   size_t seq_bytes(int cap) const {
-    size_t b = (size_t)c.layers * (c.window - 1) * D * 2;
+    size_t b = (size_t)c.layers * kDsRing * D * 2;
     for (int l = 0; l < c.layers; l++)
       if (L[l].src) b += (size_t)(cap / L[l].ratio + 1) * (D + DI) * 2 + 4 * D;
     return b;
@@ -378,7 +438,7 @@ struct Dsv41 {
   void init_seq(DsSeq& s, int cap) {
     s.pos = 0; s.cap = cap; s.hist.clear();
     s.win.assign(c.layers, BufRef());
-    for (int l = 0; l < c.layers; l++) s.win[l] = g.alloc((size_t)(c.window - 1) * D * 2);
+    for (int l = 0; l < c.layers; l++) s.win[l] = g.alloc((size_t)kDsRing * D * 2);
     for (int l = 0; l < c.layers; l++)
       if (L[l].src) {
         const size_t rows = cap / L[l].ratio + 1;
@@ -391,13 +451,13 @@ struct Dsv41 {
   void snapshot(DsSeq& s, DsSnap& sn) {
     if (sn.win.empty()) {
       sn.win.resize(c.layers);
-      for (int l = 0; l < c.layers; l++) sn.win[l] = g.alloc((size_t)(c.window - 1) * D * 2);
+      for (int l = 0; l < c.layers; l++) sn.win[l] = g.alloc((size_t)kDsRing * D * 2);
       for (auto& [l, b] : s.pend) sn.pend[l] = g.alloc((size_t)2 * D * 2);
     }
     sn.pos = s.pos; sn.hist = s.hist; sn.G = s.G;
     id<MTLCommandBuffer> cb = [g.queue commandBuffer];
     Enc e(g, cb);
-    for (int l = 0; l < c.layers; l++) copy16(e, s.win[l], sn.win[l], (size_t)(c.window - 1) * D);
+    for (int l = 0; l < c.layers; l++) copy16(e, s.win[l], sn.win[l], (size_t)kDsRing * D);
     for (auto& [l, b] : s.pend) copy16(e, b, sn.pend[l], (size_t)2 * D);
     e.end();
     commit(cb);
@@ -406,7 +466,7 @@ struct Dsv41 {
     s.pos = sn.pos; s.hist = sn.hist; s.G = sn.G;
     id<MTLCommandBuffer> cb = [g.queue commandBuffer];
     Enc e(g, cb);
-    for (int l = 0; l < c.layers; l++) copy16(e, sn.win[l], s.win[l], (size_t)(c.window - 1) * D);
+    for (int l = 0; l < c.layers; l++) copy16(e, sn.win[l], s.win[l], (size_t)kDsRing * D);
     for (auto& [l, b] : sn.pend) copy16(e, b, s.pend.at(l), (size_t)2 * D);
     e.end();
     commit(cb);
@@ -444,6 +504,20 @@ struct Dsv41 {
     e.k("ds_hc_fin").buf(0, part).buf(1, hc[1]).buf(2, hc[2]).buf(3, out).args(4, fa);
     e.threads(MTLSizeMake(R, 1, 1), MTLSizeMake(64, 1, 1));
   }
+  // DS_MHC_FUSED (p20-ds): one boundary in two launches (kernels/model/dsv41_dec.metal): the mixes of `hc` into
+  // mix_out; the streams collapsed with mix_prev's pre (stream 0 when first), RMS-normed with w into y.
+  void mhc(Enc& e, const BufRef* hc, const BufRef& mix_out, const BufRef& mix_prev, const BufRef& w, const BufRef& y, int R,
+           bool first_) {
+    const int S = 4 * H / 512;
+    BufRef part = tmp((size_t)R * S * 25 * 4);
+    struct { int H, S, iters; float eps, hc_eps; int first; } a{H, S, c.hc_iters, c.eps, c.hc_eps, first_ ? 1 : 0};
+    e.k("ds_mhc_part").buf(0, st).buf(1, hc[0]).buf(2, part).args(3, a);
+    e.groups(MTLSizeMake(S, R, 1), MTLSizeMake(256, 1, 1));
+    e.k("ds_mhc_pre").buf(0, st).buf(1, part).buf(2, hc[1]).buf(3, hc[2]).buf(4, mix_out).buf(5, mix_prev).buf(6, w)
+        .buf(7, y).args(8, a);
+    e.groups(MTLSizeMake(R, 1, 1), MTLSizeMake(256, 1, 1));
+  }
+  bool mhc_fused = knob::on(KN::DS_MHC_FUSED);
   void norm(Enc& e, const BufRef& in, const BufRef& w, const BufRef& o, int rows, int Dn) {
     struct { int D; float eps; int is, os; } a{Dn, c.eps, Dn, Dn};
     e.k("ds_rmsnorm").buf(0, in).buf(1, w).buf(2, o).args(3, a);
@@ -464,6 +538,22 @@ struct Dsv41 {
     struct { int n; } a{(int)n};
     e.k("ds_copy16").buf(0, src).buf(1, dst).args(2, a);
     e.threads(MTLSizeMake(n, 1, 1), MTLSizeMake(256, 1, 1));
+  }
+
+  // Ring <-> contiguous rows (at most two copies each: the ring wraps once).
+  void ring_read(Enc& e, const BufRef& ring, int p0, int n, const BufRef& dst) {
+    for (int k = 0; k < n;) {
+      const int r = (p0 + k) % kDsRing, m = std::min(n - k, kDsRing - r);
+      copy16(e, ring.at((size_t)r * D * 2), dst.at((size_t)k * D * 2), (size_t)m * D);
+      k += m;
+    }
+  }
+  void ring_write(Enc& e, const BufRef& src, int p0, int n, const BufRef& ring) {  // n <= kDsRing
+    for (int k = 0; k < n;) {
+      const int r = (p0 + k) % kDsRing, m = std::min(n - k, kDsRing - r);
+      copy16(e, src.at((size_t)k * D * 2), ring.at((size_t)r * D * 2), (size_t)m * D);
+      k += m;
+    }
   }
 
   struct Item { DsSeq* s; std::vector<int> toks; };
@@ -526,8 +616,9 @@ struct Dsv41 {
   }
 
 
-  // One step over several sequences; writes each item's last-row logits (f32, V each) to out[i * V].
-  void step(std::vector<Item>& items, float* out) {
+  // One step over several sequences; writes each item's last-row logits (f32, V each) to out[i * V] (out may be null),
+  // and with picks, each item's greedy token (argmax on the GPU, ties to the lower id) to picks[i].
+  void step(std::vector<Item>& items, float* out, int* picks = nullptr) {
     const int n = (int)items.size();
     std::vector<int> ro(n + 1, 0), pos0(n);
     for (int i = 0; i < n; i++) { ro[i + 1] = ro[i] + (int)items[i].toks.size(); pos0[i] = items[i].s->pos; }
@@ -549,6 +640,20 @@ struct Dsv41 {
     if (!pf_next.empty()) engram_prefetch(std::move(pf_next));  // the next step's prompt chunks, while this one runs
     pf_next.clear();
     const double t_engram = CFAbsoluteTimeGetCurrent() - te0;
+    // GPU candidate masks: one row of NB bytes per step row (NB of the candidate source after this step's rows)
+    int cstride = 16;
+    if (gpu_topk && c.cand_src >= 0 && c.cand_block > 0) {
+      const int cs_ = c.kv_src[c.cand_src], cr_ = std::max(L[c.cand_src].ratio, 1);
+      for (int i = 0; i < n; i++) {
+        const int Gc = items[i].s->G[cs_] + (ro[i + 1] - ro[i]) / cr_ + 1;
+        cstride = std::max(cstride, ((Gc + c.cand_block - 1) / c.cand_block + 15) & ~15);
+      }
+      if ((size_t)R * cstride > candmask_cap) {  // between steps: nothing in flight
+        if (candmask.buf) g.release(candmask.buf);
+        candmask_cap = (size_t)R * cstride * 3 / 2;
+        candmask = g.alloc(candmask_cap);
+      }
+    }
     // One command buffer for the whole step; it is flushed (committed, waited, restarted) only where the host needs
     // GPU results (index-source layers: the top-k) or before the scratch arena grows, and at the end.
     id<MTLCommandBuffer> cb = [g.queue commandBuffer];
@@ -578,6 +683,7 @@ struct Dsv41 {
     double tA = 0, tB = 0, tS = 0, tC = 0;
     auto now = [] { return CFAbsoluteTimeGetCurrent(); };
     const double tstep = now();
+    inflight.clear();
     std::vector<std::vector<int>> selv(n);
     std::vector<BufRef> selb(n);
     std::vector<int> selsrc(n, -1);
@@ -596,6 +702,7 @@ struct Dsv41 {
           for (int i = 0; i < n; i++) {
             const int T = ro[i + 1] - ro[i];
             need += ((size_t)(std::min(items[i].s->pos, c.window - 1) + T) * D * 2 + 256) + 2 * ((size_t)(T + 1) * D * 2 + 256);
+            if (lmqa && T <= lmqa_rows) need += lmqa->plan(T, c.window + KSEL).scratch_bytes + 256;
             if (ratio > 0) {
               const int ks = c.kv_src[l];
               const size_t Gs = (size_t)items[i].s->G[ks] + T + 1;
@@ -611,11 +718,14 @@ struct Dsv41 {
         std::vector<BufRef> sc(n);
         {
           struct { int H, iters; float eps, hc_eps; } ma{H, c.hc_iters, c.eps, c.hc_eps};
-          hc_mix(e, y.hcA, mixA, R);
-          struct { int H, first; } ca{H, first ? 1 : 0};
-          e.k("ds_hc_collapse").buf(0, st).buf(1, mixF).buf(2, x).args(3, ca);
-          e.threads(MTLSizeMake(H, R, 1), MTLSizeMake(256, 1, 1));
-          norm(e, x, y.anw, xn, R, H);
+          if (mhc_fused) mhc(e, y.hcA, mixA, mixF, y.anw, xn, R, first);
+          else {
+            hc_mix(e, y.hcA, mixA, R);
+            struct { int H, first; } ca{H, first ? 1 : 0};
+            e.k("ds_hc_collapse").buf(0, st).buf(1, mixF).buf(2, x).args(3, ca);
+            e.threads(MTLSizeMake(H, R, 1), MTLSizeMake(256, 1, 1));
+            norm(e, x, y.anw, xn, R, H);
+          }
           if (ced_any && l == ced_mid) {  // CED: compress every row now, then keep each CED item's last window rows
             ds_run_lin(g, e, xn, y.cwkv, ckv, R);  // the midpoint is ratio 1 (no gate)
             e.phases_begin();
@@ -692,10 +802,12 @@ struct Dsv41 {
           e.phases_end();
         }
         double t3 = now();
-        if (y.isrc) flush();  // the host needs the scores
+        if (y.isrc && gpu_topk) gpu_select(e, l, items, ro, sc, selb, selsrc, cand_nb, cstride);
+        if (y.isrc && (!gpu_topk || topk_check)) flush();  // the host needs the scores
         tB += now() - t3;
         t3 = now();
-        if (y.isrc) for (int i = 0; i < n; i++) select(i, l, items, ro, sc[i], selb, selsrc, cand, cand_nb);
+        if (y.isrc && !gpu_topk) for (int i = 0; i < n; i++) select(i, l, items, ro, sc[i], selb, selsrc, cand, cand_nb);
+        if (y.isrc && gpu_topk && topk_check) check_select(l, items, ro, sc, cand, cstride);
         double t4 = now();
         tS += t4 - t3;
         // attention per sequence (phase-major as above), then the row-wise rest of the layer
@@ -703,11 +815,18 @@ struct Dsv41 {
           e.phases_begin();
           std::vector<BufRef> wbs(n);
           std::vector<int> nps(n);
+          std::vector<char> inpl(n, 0);  // in place: LatentMqa decode over the ring (rows written before attention)
           for (int i = 0; i < n; i++) {  // P1: window rows = the kept window + this step's rows
             DsSeq& s = *items[i].s;
             const int T = ro[i + 1] - ro[i], np = ced[i] && l >= ced_mid ? 0 : std::min(s.pos, c.window - 1);
-            nps[i] = np; wbs[i] = tmp((size_t)(np + T) * D * 2);
-            copy16(e, s.win[l], wbs[i], (size_t)np * D);
+            nps[i] = np;
+            if (lmqa && T <= lmqa_rows && !(ced[i] && l >= ced_mid)) {
+              inpl[i] = 1;
+              ring_write(e, kv.at((size_t)ro[i] * D * 2), s.pos, T, s.win[l]);
+              continue;
+            }
+            wbs[i] = tmp((size_t)(np + T) * D * 2);
+            ring_read(e, s.win[l], s.pos - np, np, wbs[i]);
             copy16(e, kv.at((size_t)ro[i] * D * 2), wbs[i].at((size_t)np * D * 2), (size_t)T * D);
           }
           e.bar();
@@ -716,6 +835,23 @@ struct Dsv41 {
             const int T = ro[i + 1] - ro[i], np = nps[i];
             const BufRef& wb = wbs[i];
             const bool has_sel = ratio > 0 && selsrc[i] == c.idx_src[l] && s.G[c.kv_src[l]] > 0;
+            if (inpl[i]) {
+              const ops::LmqaPlan lp = lmqa->plan(T, c.window + (has_sel ? KSEL : 0));
+              ops::LmqaIO io;
+              io.q = q.at((size_t)ro[i] * NH * D * 2); io.q_rs = NH * D; io.q_hs = D;
+              io.cache_a = s.win[l]; io.bt_a = bt_ring; io.bs_a = kDsTab;
+              io.cache_b = has_sel ? s.comp[c.kv_src[l]] : s.win[l]; io.bt_b = bt_iota; io.bs_b = kDsTab;
+              io.list = has_sel ? selb[i] : zint; io.count = has_sel ? selcnt.at((size_t)ro[i] * 4) : zint;
+              io.list_stride = KSEL;
+              io.row_seq = zint; io.row_pos = posb.at((size_t)ro[i] * 4);
+              io.sinks = y.sinks;
+              io.out = att.at((size_t)ro[i] * NH * D * 2); io.o_rs = NH * D; io.o_hs = D;
+              io.scratch = tmp(lp.scratch_bytes);
+              e.autobar = true;  // split -> combine depend on each other
+              lmqa->encode(e, lp, io);
+              e.autobar = false;
+              continue;
+            }
             struct { int heads, D, W, K, pos0, wbase; float scale; } aa{NH, D, c.window, has_sel ? KSEL : 0, s.pos, s.pos - np,
                                                                           1.f / std::sqrt((float)D)};
             if (attn_nax_rows > 0 && T >= attn_nax_rows && has_sel && NH % 32 == 0 && D == 512) {
@@ -740,10 +876,10 @@ struct Dsv41 {
             }
           }
           e.bar();
-          for (int i = 0; i < n; i++) {  // P3: keep the window the next step needs
-            const int T = ro[i + 1] - ro[i], np = nps[i];
-            const int keep = std::min(np + T, c.window - 1);
-            copy16(e, wbs[i].at((size_t)(np + T - keep) * D * 2), items[i].s->win[l], (size_t)keep * D);
+          for (int i = 0; i < n; i++) {  // P3: this step's rows into the ring (in-place items wrote theirs in P1)
+            if (inpl[i]) continue;
+            const int T = ro[i + 1] - ro[i], keep = std::min(T, kDsRing);
+            ring_write(e, kv.at((size_t)(ro[i] + T - keep) * D * 2), items[i].s->pos + T - keep, keep, items[i].s->win[l]);
           }
           e.phases_end();
           rope_p(e, att, y.freqs, R, NH, D, 1);
@@ -752,6 +888,10 @@ struct Dsv41 {
             for (int gi = 0; gi < c.o_groups; gi++)
               ds_gemm_bf16(g, e, att.at((size_t)gi * Kg * 2), NH * D, y.woa.at((size_t)gi * c.o_lora * Kg * 2),
                            oa.at((size_t)gi * c.o_lora * 2), c.o_groups * c.o_lora, R, c.o_lora, Kg);
+          } else if (ds_rows_max > 0 && R <= std::min(ds_rows_max, 8) && Kg % 64 == 0 && c.o_lora % 8 == 0) {
+            // decode: every group in one row-kernel launch (z = group)
+            ds_rows_run(g, e, 1, y.woa, y.woa, att, NH * D, oa, c.o_groups * c.o_lora, c.o_lora, Kg, R, false, c.o_groups, Kg,
+                        (long)c.o_lora * Kg, 0, c.o_lora);
           } else {  // decode: a GEMV per group
             for (int gi = 0; gi < c.o_groups; gi++) {
               struct { int N, K, lda, ldy; } gv{c.o_lora, Kg, NH * D, c.o_groups * c.o_lora};
@@ -766,17 +906,24 @@ struct Dsv41 {
           e.threads(MTLSizeMake(H, R, 1), MTLSizeMake(256, 1, 1));
           // FFN
           struct { int H, iters; float eps, hc_eps; } ma{H, c.hc_iters, c.eps, c.hc_eps};
-          hc_mix(e, y.hcF, mixF, R);
-          struct { int H, first; } ca{H, 0};
-          e.k("ds_hc_collapse").buf(0, st).buf(1, mixA).buf(2, x).args(3, ca);
-          e.threads(MTLSizeMake(H, R, 1), MTLSizeMake(256, 1, 1));
-          norm(e, x, y.fnw, xn, R, H);
+          if (mhc_fused) mhc(e, y.hcF, mixF, mixA, y.fnw, xn, R, false);
+          else {
+            hc_mix(e, y.hcF, mixF, R);
+            struct { int H, first; } ca{H, 0};
+            e.k("ds_hc_collapse").buf(0, st).buf(1, mixA).buf(2, x).args(3, ca);
+            e.threads(MTLSizeMake(H, R, 1), MTLSizeMake(256, 1, 1));
+            norm(e, x, y.fnw, xn, R, H);
+          }
           const int E_ = y.w1.E, K = c.topk, RK = R * K, I = c.moe_inter;
           struct { int E, H, k; float rs; } ra{E_, H, K, c.routed_scale};
           {  // router logits as a GEMV, then the selection (one simdgroup per row)
-            struct { int N, K, lda, ldy; } gv{E_, H, H, E_};
-            e.k("ds_gemv_f32").buf(0, xn).buf(1, y.gw).buf(2, rlog).args(3, gv);
-            e.groups(MTLSizeMake((E_ + 7) / 8, R, 1), MTLSizeMake(256, 1, 1));
+            if (ds_rows_max > 0 && R <= std::min(ds_rows_max, 8) && H % 64 == 0 && E_ % 8 == 0)
+              ds_rows_run(g, e, 1, y.gw, y.gw, xn, H, rlog, E_, E_, H, R, true);
+            else {
+              struct { int N, K, lda, ldy; } gv{E_, H, H, E_};
+              e.k("ds_gemv_f32").buf(0, xn).buf(1, y.gw).buf(2, rlog).args(3, gv);
+              e.groups(MTLSizeMake((E_ + 7) / 8, R, 1), MTLSizeMake(256, 1, 1));
+            }
             e.k("ds_router_topk").buf(0, rlog).buf(1, y.gb).buf(2, ridx).buf(3, rw).args(4, ra);
             e.groups(MTLSizeMake(R, 1, 1), MTLSizeMake(32, 1, 1));
           }
@@ -838,13 +985,23 @@ struct Dsv41 {
           e.threads(MTLSizeMake(I, R, 1), MTLSizeMake(256, 1, 1));
           ds_run_lin(g, e, sa, y.s2, so, R);
           struct { int H, k; } cba{H, K};
-          e.k("ds_moe_combine").buf(0, dn).buf(1, *cinv).buf(2, rw).buf(3, so).buf(4, f).args(5, cba);
-          e.threads(MTLSizeMake(H, R, 1), MTLSizeMake(256, 1, 1));
-          e.k("ds_hc_expand").buf(0, st).buf(1, mixF).buf(2, f).args(3, ea);
-          e.threads(MTLSizeMake(H, R, 1), MTLSizeMake(256, 1, 1));
+          if (mhc_fused) {  // combine + expand in one launch
+            e.k("ds_comb_expand").buf(0, dn).buf(1, *cinv).buf(2, rw).buf(3, so).buf(4, st).buf(5, mixF).args(6, cba);
+            e.threads(MTLSizeMake(H, R, 1), MTLSizeMake(256, 1, 1));
+          } else {
+            e.k("ds_moe_combine").buf(0, dn).buf(1, *cinv).buf(2, rw).buf(3, so).buf(4, f).args(5, cba);
+            e.threads(MTLSizeMake(H, R, 1), MTLSizeMake(256, 1, 1));
+            e.k("ds_hc_expand").buf(0, st).buf(1, mixF).buf(2, f).args(3, ea);
+            e.threads(MTLSizeMake(H, R, 1), MTLSizeMake(256, 1, 1));
+          }
         }
         tC += now() - t4;
         first = false;
+      }
+      // DS_COMMIT_EVERY (p20-ds): commit layer 0 alone, then every N layers, without waiting, so the GPU starts while
+      // the host encodes the rest (one queue: the buffers run in order). 0 = one buffer for the step.
+      if (commit_every > 0 && !Enc::prof && l + 1 < c.layers && (l == 0 || (l + 1) % commit_every == 0)) {
+        e.end(); [cb commit]; inflight.push_back(cb); cb = [g.queue commandBuffer]; e.restart(cb);
       }
     }
     // final collapse, norm, head on each item's last row
@@ -855,37 +1012,67 @@ struct Dsv41 {
       norm(e, x, fnorm, xn, R, H);
     }
     const double th = now();
+    // greedy picks on the GPU: argmax of each row's logits (ds_argmax_part over P chunks, then ds_argmax_fin)
+    auto pick = [&](const BufRef& lgr, bool bf, int m, int base) {
+      struct { int V, ld, P, chunk; } aa{V, V, 64, (V + 63) / 64};
+      e.k(bf ? "ds_argmax_part_bf16" : "ds_argmax_part_f32").buf(0, lgr).buf(1, pkv).buf(2, pki).args(3, aa);
+      e.groups(MTLSizeMake(aa.P, m, 1), MTLSizeMake(256, 1, 1));
+      e.k("ds_argmax_fin").buf(0, pkv).buf(1, pki).buf(2, pks.at((size_t)base * 4)).args(3, aa);
+      e.groups(MTLSizeMake(m, 1, 1), MTLSizeMake(32, 1, 1));
+    };
+    auto finish = [&] {  // the step's last buffer: commit, wait (earlier ones ran first: one queue), check them all
+      e.end(); commit(cb);
+      for (id<MTLCommandBuffer> b : inflight)
+        if (b.error) { fprintf(stderr, "deepseek_v41: GPU error: %s\n", b.error.localizedDescription.UTF8String); exit(1); }
+      inflight.clear();
+      cb = [g.queue commandBuffer]; e.restart(cb);
+    };
     if (n >= 8 && !knob::present(KN::DS_NO_BF16_GEMM)) {  // many sequences: gather their last rows, one head GEMM (bf16 logits)
       for (int base = 0; base < n; base += 64) {
         const int m = std::min(64, n - base);
         for (int k = 0; k < m; k++) copy16(e, xn.at((size_t)(ro[base + k + 1] - 1) * H * 2), x.at((size_t)k * H * 2), H);
         ds_gemm_bf16(g, e, x, H, head, lgb, V, m, V, H);
-        flush();
-        const uint16_t* src = lgb.ptr<uint16_t>();
-        for (size_t k = 0; k < (size_t)m * V; k++) {
-          const uint32_t u = (uint32_t)src[k] << 16;
-          memcpy(out + (size_t)base * V + k, &u, 4);
+        if (picks) pick(lgb, true, m, base);
+        finish();
+        if (out) {
+          const uint16_t* src = lgb.ptr<uint16_t>();
+          for (size_t k = 0; k < (size_t)m * V; k++) {
+            const uint32_t u = (uint32_t)src[k] << 16;
+            memcpy(out + (size_t)base * V + k, &u, 4);
+          }
         }
       }
     } else for (int base = 0; base < n; base += 64) {  // lg holds 64 rows of logits
       const int m = std::min(64, n - base);
       for (int k = 0; k < m; k++) {
         const int i = base + k;
+        if (ds_rows_max > 0 && H % 64 == 0 && V % 8 == 0) {
+          ds_rows_run(g, e, 1, head, head, xn.at((size_t)(ro[i + 1] - 1) * H * 2), H, lg.at((size_t)k * V * 4), V, V, H, 1, true);
+          continue;
+        }
         struct { int N, K, lda, ldy; } gv{V, H, H, V};
         e.k("ds_gemv_f32").buf(0, xn.at((size_t)(ro[i + 1] - 1) * H * 2)).buf(1, head).buf(2, lg.at((size_t)k * V * 4)).args(3, gv);
         e.groups(MTLSizeMake((V + 7) / 8, 1, 1), MTLSizeMake(256, 1, 1));
       }
-      flush();
-      memcpy(out + (size_t)base * V, lg.ptr<float>(), (size_t)m * V * 4);
+      if (picks) pick(lg, false, m, base);
+      finish();
+      if (out) memcpy(out + (size_t)base * V, lg.ptr<float>(), (size_t)m * V * 4);
     }
+    if (picks) memcpy(picks, pks.ptr<int>(), (size_t)n * 4);
     e.end();
-    commit(cb);  // empty: the last flush ran the step
     if (prof) fprintf(stderr, "step %d rows x %d seqs: %.1f ms (%d flushes; encode %.1f ms, top-k %.1f ms, head+tail %.1f ms; engram reads %.1f ms before)\n", R, n,
                       (now() - tstep) * 1e3, nflush, (tA + tC) * 1e3, tS * 1e3, (now() - th) * 1e3, t_engram * 1e3);
     for (int i = 0; i < n; i++) items[i].s->pos += ro[i + 1] - ro[i];
   }
 
   int gather_rows = knob::i(KN::DS_GATHER_ROWS);  // MoE: gather GEMVs up to this many rows
+  // DS_LMQA (p20-ds): sequences with at most this many rows in a step attend through ops::LatentMqaDecode (split-K
+  // fp32, deterministic, window rows read in place from the ring); 0 = ds_attn3 / the prefill kernels for every row.
+  int lmqa_rows = knob::i(KN::DS_LMQA);
+  // DS_GPU_TOPK (p20-ds): the indexer's top-k and the candidate blocks on the GPU (kernels/model/dsv41_dec.metal), no
+  // mid-step flush; 0 = the host partial_sort. DS_TOPK_CHECK=1: both, compared row by row (flushes; testing only).
+  bool gpu_topk = knob::on(KN::DS_GPU_TOPK);
+  bool topk_check = knob::on(KN::DS_TOPK_CHECK);
   bool attn3 = !knob::present(KN::DS_ATTN2);
   // DS_ATTN_MMA_ROWS: sequences with at least this many rows in a step use ds_attn_mma (0 = never)
   int attn_mma_rows = knob::i(KN::DS_ATTN_MMA_ROWS);  // simdgroup-matrix tiles: 3.5x slower, off
@@ -1042,9 +1229,80 @@ struct Dsv41 {
     e.groups(MTLSizeMake(4, R, 1), MTLSizeMake(256, 1, 1));
   }
 
+  // GPU top-k of every sequence's index scores (and the candidate blocks at the candidate source): no host round trip.
+  // cand_nb[i] > 0: the sequence's candidate mask (rows at candmask + ro[i] * cstride) applies at later index layers.
+  void gpu_select(Enc& e, int l, std::vector<Item>& items, const std::vector<int>& ro, const std::vector<BufRef>& sc,
+                  std::vector<BufRef>& selb, std::vector<int>& selsrc, std::vector<int>& cand_nb, int cstride) {
+    const int n = (int)items.size(), ratio = L[l].ratio;
+    const bool is_cand = l == c.cand_src;
+    e.phases_begin();
+    if (is_cand)
+      for (int i = 0; i < n; i++) {
+        const int T = ro[i + 1] - ro[i], Gs = items[i].s->G[c.kv_src[l]];
+        cand_nb[i] = 0;
+        if (Gs <= 0) continue;
+        const int NB = (Gs + c.cand_block - 1) / c.cand_block;
+        if (NB <= c.cand_topk_blocks) continue;  // every block kept: no mask
+        DsSelArgs a{Gs, KSEL, ratio, items[i].s->pos, c.cand_block, NB, cstride, c.cand_topk_blocks};
+        e.k("ds_cand_blocks").buf(0, sc[i]).buf(1, candmask.at((size_t)ro[i] * cstride)).args(2, a);
+        e.groups(MTLSizeMake(T, 1, 1), MTLSizeMake(1024, 1, 1));
+        cand_nb[i] = NB;
+      }
+    e.bar();
+    for (int i = 0; i < n; i++) {
+      const int T = ro[i + 1] - ro[i], Gs = items[i].s->G[c.kv_src[l]];
+      if (Gs <= 0) continue;
+      const bool uses = c.cand_src >= 0 && c.cand_src < l && cand_nb[i] > 0;
+      DsSelArgs a{Gs, KSEL, ratio, items[i].s->pos, c.cand_block, uses ? cand_nb[i] : 0, cstride, uses ? 1 : 0};
+      selb[i] = selpool.at((size_t)ro[i] * KSEL * 4);
+      selsrc[i] = l;
+      e.k("ds_topk_sel").buf(0, sc[i]).buf(1, uses ? candmask.at((size_t)ro[i] * cstride) : dummy).buf(2, selb[i])
+          .buf(3, selcnt.at((size_t)ro[i] * 4)).args(4, a);
+      e.groups(MTLSizeMake(T, 1, 1), MTLSizeMake(1024, 1, 1));
+    }
+    e.phases_end();
+  }
+  struct DsSelArgs { int G, K, ratio, pos0, cb, cnb, cstride, use_cand; };
+  // DS_TOPK_CHECK: the host selection of the same scores (after the flush), compared with the GPU's lists (valid keys in
+  // order) and, at the candidate source, its masks. chk_cand / chk_nb: the host's candidate state within the step.
+  std::vector<std::vector<char>> chk_cand;
+  std::vector<int> chk_nb;
+  void check_select(int l, std::vector<Item>& items, const std::vector<int>& ro, std::vector<BufRef>& sc,
+                    std::vector<std::vector<char>>&, int cstride) {
+    const int n = (int)items.size();
+    if (l <= c.cand_src || chk_cand.size() != (size_t)n) { chk_cand.assign(n, {}); chk_nb.assign(n, 0); }
+    std::vector<BufRef> sb(n);
+    std::vector<int> ss(n, -1);
+    for (int i = 0; i < n; i++) {
+      const int T = ro[i + 1] - ro[i], Gs = items[i].s->G[c.kv_src[l]];
+      if (Gs <= 0) continue;
+      std::vector<int> hs((size_t)T * KSEL), hc(T);
+      select(i, l, items, ro, sc[i], sb, ss, chk_cand, chk_nb, hs.data(), hc.data());
+      const int* gs = selpool.ptr<int>() + (size_t)ro[i] * KSEL;
+      const int* gc = selcnt.ptr<int>() + ro[i];
+      size_t bad = 0;
+      for (int t = 0; t < T; t++) {
+        std::vector<int> a, b;
+        for (int k = 0; k < KSEL; k++) if (hs[(size_t)t * KSEL + k] >= 0) a.push_back(hs[(size_t)t * KSEL + k]);
+        for (int k = 0; k < gc[t]; k++) b.push_back(gs[(size_t)t * KSEL + k]);
+        bool ok = a == b;
+        for (int k = gc[t]; k < KSEL; k++) ok = ok && gs[(size_t)t * KSEL + k] == -1;
+        if (l == c.cand_src && chk_nb[i] > c.cand_topk_blocks) {
+          const unsigned char* gm = candmask.ptr<unsigned char>() + (size_t)(ro[i] + t) * cstride;
+          for (int b_ = 0; b_ < chk_nb[i]; b_++) ok = ok && (gm[b_] != 0) == (chk_cand[i][(size_t)t * chk_nb[i] + b_] != 0);
+        }
+        bad += !ok;
+      }
+      chk_rows += T; chk_bad += bad;
+      if (bad) fprintf(stderr, "DS_TOPK_CHECK: layer %d seq %d: %zu of %d rows differ (G %d, pos %d)\n", l, i, bad, T, Gs, items[i].s->pos);
+    }
+  }
+
   // Host top-k of one sequence's index scores (and the candidate blocks when l is the candidate source).
+  // sel_to / cnt_to (DS_TOPK_CHECK): write the lists there instead of the selection pool.
   void select(int i, int l, std::vector<Item>& items, const std::vector<int>& ro, BufRef& sc, std::vector<BufRef>& selb,
-              std::vector<int>& selsrc, std::vector<std::vector<char>>& cand, std::vector<int>& cand_nb) {
+              std::vector<int>& selsrc, std::vector<std::vector<char>>& cand, std::vector<int>& cand_nb,
+              int* sel_to = nullptr, int* cnt_to = nullptr) {
     DsSeq& s = *items[i].s;
     const int T = ro[i + 1] - ro[i], ratio = L[l].ratio, Gs = s.G[c.kv_src[l]];
     if (Gs <= 0) return;
@@ -1053,7 +1311,8 @@ struct Dsv41 {
     if (is_cand) { cand[i].assign((size_t)T * NB, 1); cand_nb[i] = NB; }
     selb[i] = selpool.at((size_t)ro[i] * KSEL * 4);  // read by later layers too: not in the per-layer arena
     selsrc[i] = l;
-    int* sel = selb[i].ptr<int>();
+    int* sel = sel_to ? sel_to : selb[i].ptr<int>();
+    int* cnt = cnt_to ? cnt_to : selcnt.ptr<int>() + ro[i];
     float* S = sc.ptr<float>();
     const int pos = s.pos, KS = KSEL;
     char* candp = is_cand || uses_cand ? cand[i].data() : nullptr;
@@ -1081,6 +1340,7 @@ struct Dsv41 {
         for (int j = 0; j < nv && j / c.cand_block < cnb; j++) if (!cr[j / c.cand_block]) row[j] = -INFINITY;
       }
       int* o = sel + (size_t)t * KS;
+      cnt[t] = std::min(nv, KS);  // -1 entries inside are masked keys
       if (nv <= KS) {
         for (int k = 0; k < KS; k++) o[k] = k < nv ? k : -1;
         return;

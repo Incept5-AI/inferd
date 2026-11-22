@@ -4,6 +4,9 @@
 // position's logits (f32 [V]) to OUT_PREFIX.logits.bin, then greedy-decode N tokens. --pair runs two copies of the
 // sequence in the same steps and reports whether the two agree bit for bit (batching must not change a sequence).
 // Compare the logits with tools/ds_compare.py-style checks against dsv41_ref.py / ds_fwd at the same T.
+// --tail N (p20-ds): prefill the first T-N tokens, then feed the last N prompt tokens one row per step (the decode path,
+// teacher-forced) and write their logits (f32 [N, V]) to OUT_PREFIX.tail.bin: positions T-N .. T-1, comparable with a
+// reference that stores every position. The last one is also OUT_PREFIX.logits.bin.
 #include <algorithm>
 #include <fstream>
 #include "../src/dsv41_model.h"
@@ -13,7 +16,7 @@ int main(int argc, char** argv) {
   if (argc < 5) { fprintf(stderr, "usage: ds_gen MODEL TOKENS TABLES OUT [--chunk C] [--gen N] [--pair] [--T n]\n"); return 1; }
   setenv("RESIDENCY", "1", 0);  // 279 GiB of weights: without a residency set every command buffer re-wires its layer
   @autoreleasepool {
-    int C = 512, N = 16, Tmax = 0, nseq = 1;
+    int C = 512, N = 16, Tmax = 0, nseq = 1, tail = 0;
     bool pair = false;
     for (int i = 5; i < argc; i++) {
       std::string a = argv[i];
@@ -21,6 +24,7 @@ int main(int argc, char** argv) {
       else if (a == "--gen" && i + 1 < argc) N = atoi(argv[++i]);
       else if (a == "--T" && i + 1 < argc) Tmax = atoi(argv[++i]);
       else if (a == "--pair") { pair = true; nseq = 2; }
+      else if (a == "--tail" && i + 1 < argc) tail = atoi(argv[++i]);
       else if (a == "--nseq" && i + 1 < argc) nseq = atoi(argv[++i]);
     }
     std::ifstream tf(argv[2]);
@@ -39,11 +43,16 @@ int main(int argc, char** argv) {
     for (auto& s : seqs) m.init_seq(s, T + N + 16);
     std::vector<float> logits((size_t)nseq * m.V);
     const double t1 = CFAbsoluteTimeGetCurrent();
-    for (int p = 0; p < T; p += C) {
+    std::vector<float> tl;
+    for (int p = 0; p < T;) {
+      const int e = p >= T - tail ? p + 1 : std::min(T - tail, p + C);
       std::vector<Dsv41::Item> items;
-      for (auto& s : seqs) items.push_back({&s, std::vector<int>(toks.begin() + p, toks.begin() + std::min(T, p + C))});
+      for (auto& s : seqs) items.push_back({&s, std::vector<int>(toks.begin() + p, toks.begin() + e)});
       m.step(items, logits.data());
+      if (p >= T - tail) tl.insert(tl.end(), logits.begin(), logits.begin() + m.V);
+      p = e;
     }
+    if (tail > 0) std::ofstream(std::string(argv[4]) + ".tail.bin", std::ios::binary).write((char*)tl.data(), tl.size() * 4);
     const double tp = CFAbsoluteTimeGetCurrent() - t1;
     std::ofstream(std::string(argv[4]) + ".logits.bin", std::ios::binary).write((char*)logits.data(), (size_t)m.V * 4);
     auto argmax = [&](const float* r) { int b = 0; for (int v = 1; v < m.V; v++) if (r[v] > r[b]) b = v; return b; };
@@ -70,6 +79,7 @@ int main(int argc, char** argv) {
       printf("\n");
     }
     if (pair) printf("pair: generated tokens identical: %s\n", out[0] == out[1] ? "yes" : "NO");
+    if (knob::on(KN::DS_TOPK_CHECK)) printf("topk check: %zu rows compared, %zu differ\n", m.chk_rows, m.chk_bad);
     if (Enc::prof) {  // PROF_KERNELS=1: GPU ms per kernel over the whole run, largest first
       std::vector<std::pair<double, std::string>> v;
       double tot = 0;

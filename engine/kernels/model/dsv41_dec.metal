@@ -1,0 +1,430 @@
+// DeepSeek V4.1 decode kernels (p20-ds, 21 Nov 2026). Sparse selection on the GPU: the indexer's top-k key list and the candidate
+// source's block mask, replacing the host partial_sort (src/dsv41_model.h Dsv41::select) and its mid-step flushes.
+//
+// Same sets as the host, bit for bit:
+//   * top-k: the K largest scores of keys j < nv = min(G, (pos + 1) / ratio), ties to the lower index; keys of blocks the
+//     candidate mask drops count as -inf; -inf keys are never emitted. nv <= K: every key 0 .. nv-1 (as the host).
+//   * candidate blocks (only when NB = ceil(G / cb) > Kb): block b's value is the max over its keys j < nv; the block
+//     holding key nv-1 ranks first; the Kb best blocks (ties to the lower block) with a value > -inf are kept.
+// The list is emitted in ascending key order and front-packed (count[r] entries, then -1): the order the host's sort
+// produced, so every attention kernel walks the same keys in the same order.
+//
+// Method: one 1024-thread threadgroup per row. Scores map to order-preserving 32-bit keys (-0 folded into +0, as the
+// host's float compare treats them). A 3-pass radix select (11/11/10 bits, threadgroup histograms; counts are exact,
+// so the atomics' order does not matter) finds the K-th key tau and how many keys equal to tau are needed; one
+// ascending pass then keeps keys > tau and the first `need` keys == tau, with threadgroup prefix sums for the output
+// positions. Nothing crosses threadgroups. Built with -fno-fast-math -ffp-contract=off (no float arithmetic beyond max).
+#include <metal_stdlib>
+using namespace metal;
+
+constant constexpr uint DS_NEGKEY = 0x007FFFFFu;  // the key of -inf
+
+inline uint ds_fkey(float f) {
+  if (f == 0.f) f = 0.f;  // -0 == +0 for the host's compare
+  const uint u = as_type<uint>(f);
+  return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+
+// Exclusive prefix sum over the 1024 threads (32 simdgroups); total of all threads in `total`. sc: 33 uints.
+inline uint ds_tg_scan(uint v, threadgroup uint* sc, uint sg, uint lane, thread uint& total) {
+  const uint x = simd_prefix_exclusive_sum(v);
+  if (lane == 31) sc[sg] = x + v;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0) {
+    const uint t = sc[lane], e = simd_prefix_exclusive_sum(t);
+    sc[lane] = e;
+    if (lane == 31) sc[32] = e + t;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const uint r = x + sc[sg];
+  total = sc[32];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  return r;
+}
+
+// The K-th largest key of n (K <= n) and how many keys equal to it belong to the top K.
+template <class KS>
+inline void ds_radix_select(thread const KS& ks, int n, uint K, threadgroup atomic_uint* hist, threadgroup uint* sc,
+                            uint tid, uint sg, uint lane, thread uint& tau, thread uint& need) {
+  uint prefix = 0, pmask = 0, k = K;
+  const int shifts[3] = {21, 10, 0}, bits[3] = {11, 11, 10};
+  for (int ps = 0; ps < 3; ps++) {
+    const uint nb = 1u << bits[ps], sh = shifts[ps];
+    for (uint b = tid; b < 2048; b += 1024) atomic_store_explicit(&hist[b], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int j = tid; j < n; j += 1024) {
+      const uint key = ks.key(j);
+      if ((key & pmask) == prefix) atomic_fetch_add_explicit(&hist[(key >> sh) & (nb - 1)], 1u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint u0 = 2 * tid, u1 = 2 * tid + 1;  // positions in descending digit order
+    const uint h0 = u0 < nb ? atomic_load_explicit(&hist[nb - 1 - u0], memory_order_relaxed) : 0u;
+    const uint h1 = u1 < nb ? atomic_load_explicit(&hist[nb - 1 - u1], memory_order_relaxed) : 0u;
+    uint tot;
+    const uint ex = ds_tg_scan(h0 + h1, sc, sg, lane, tot);
+    if (ex < k && k <= ex + h0 + h1) {
+      if (ex + h0 >= k) { sc[40] = nb - 1 - u0; sc[41] = ex; }
+      else { sc[40] = nb - 1 - u1; sc[41] = ex + h0; }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint d = sc[40], above = sc[41];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    k -= above;
+    prefix |= d << sh;
+    pmask |= (nb - 1) << sh;
+  }
+  tau = prefix;
+  need = k;
+}
+
+struct DsSelArgs {
+  int G, K, ratio, pos0;  // keys (compressed rows), keys to pick, compression ratio, first row's position
+  int cb, cnb, cstride;   // candidate block size, blocks in the mask, mask row stride (bytes)
+  int use_cand;           // apply the candidate mask (top-k) / blocks to keep (candidate kernel: Kb)
+};
+
+struct DsScoreKeys {
+  device const float* row;
+  device const uchar* cm;
+  int cb, cnb;
+  bool use;
+  uint key(int j) const {
+    if (use && j / cb < cnb && !cm[j / cb]) return DS_NEGKEY;
+    return ds_fkey(row[j]);
+  }
+};
+
+struct DsBlockKeys {
+  device const float* row;
+  int nv, cb, last;
+  uint real(int b) const {
+    float m = -INFINITY;
+    const int j1 = min(nv, (b + 1) * cb);
+    for (int j = b * cb; j < j1; j++) { const float v = row[j]; m = m < v ? v : m; }
+    return ds_fkey(m);
+  }
+  uint key(int b) const { return b == last ? 0xFFFFFFFFu : real(b); }
+};
+
+// Top-K key lists of T rows of one sequence: grid (T), 1024 threads.
+kernel void ds_topk_sel(device const float* scores [[buffer(0)]], device const uchar* cmask [[buffer(1)]],
+                        device int* list [[buffer(2)]], device int* count [[buffer(3)]], constant DsSelArgs& a [[buffer(4)]],
+                        uint t [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                        uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup atomic_uint hist[2048];
+  threadgroup uint sc[48];
+  const int nv = min(a.G, (a.pos0 + int(t) + 1) / a.ratio), K = a.K;
+  device int* o = list + (size_t)t * K;
+  if (nv <= K) {
+    for (int k = tid; k < K; k += 1024) o[k] = k < nv ? k : -1;
+    if (tid == 0) count[t] = nv;
+    return;
+  }
+  DsScoreKeys ks{scores + (size_t)t * a.G, cmask + (size_t)t * a.cstride, a.cb, a.cnb, a.use_cand != 0};
+  uint tau, need;
+  ds_radix_select(ks, nv, (uint)K, hist, sc, tid, sg, lane, tau, need);
+  uint base_out = 0, base_eq = 0;
+  for (int t0 = 0; t0 < nv; t0 += 1024) {
+    const int j = t0 + tid;
+    const uint key = j < nv ? ks.key(j) : 0u;
+    const bool gt = j < nv && key > tau, eq = j < nv && key == tau;
+    uint eqt, ot;
+    const uint ex = ds_tg_scan(eq ? 1u : 0u, sc, sg, lane, eqt);
+    const bool take = (gt || (eq && base_eq + ex < need)) && key != DS_NEGKEY;
+    const uint ox = ds_tg_scan(take ? 1u : 0u, sc, sg, lane, ot);
+    if (take) o[base_out + ox] = j;
+    base_eq += eqt;
+    base_out += ot;
+  }
+  for (int k = base_out + tid; k < K; k += 1024) o[k] = -1;
+  if (tid == 0) count[t] = (int)base_out;
+}
+
+// Candidate-block masks of T rows (the candidate source layer), when NB > Kb (a.use_cand = Kb): grid (T), 1024 threads.
+// mask row t: NB bytes at cmask + t * cstride.
+kernel void ds_cand_blocks(device const float* scores [[buffer(0)]], device uchar* cmask [[buffer(1)]],
+                           constant DsSelArgs& a [[buffer(2)]], uint t [[threadgroup_position_in_grid]],
+                           uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+                           uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup atomic_uint hist[2048];
+  threadgroup uint sc[48];
+  const int nv = min(a.G, (a.pos0 + int(t) + 1) / a.ratio), NB = (a.G + a.cb - 1) / a.cb, Kb = a.use_cand;
+  DsBlockKeys ks{scores + (size_t)t * a.G, nv, a.cb, nv > 0 ? (nv - 1) / a.cb : -1};
+  device uchar* m = cmask + (size_t)t * a.cstride;
+  uint tau, need;
+  ds_radix_select(ks, NB, (uint)Kb, hist, sc, tid, sg, lane, tau, need);
+  uint base_eq = 0;
+  for (int t0 = 0; t0 < NB; t0 += 1024) {
+    const int b = t0 + tid;
+    const uint key = b < NB ? ks.key(b) : 0u;
+    const bool gt = b < NB && key > tau, eq = b < NB && key == tau;
+    uint eqt;
+    const uint ex = ds_tg_scan(eq ? 1u : 0u, sc, sg, lane, eqt);
+    const bool take = gt || (eq && base_eq + ex < need);
+    if (b < NB) m[b] = take && ks.real(b) != DS_NEGKEY ? 1 : 0;
+    base_eq += eqt;
+  }
+}
+
+// ---- Greedy picks on the GPU (p20-ds step 2): argmax of each row's logits, ties to the lower id (the host's
+// first-max rule). Two launches, nothing handed between threadgroups inside one: ds_argmax_part (grid (P, rows), 256
+// threads) leaves each chunk's best (value, id); ds_argmax_fin (grid (rows), 32 threads) takes the best of the P.
+// max with the lower-id tie rule is a total order, so the result does not depend on the reduction order.
+struct DsArgmaxArgs { int V, ld, P, chunk; };
+inline void ds_best(thread float& v, thread int& i, float v2, int i2) {
+  if (v2 > v || (v2 == v && i2 < i)) { v = v2; i = i2; }
+}
+template <typename T>
+kernel void ds_argmax_part(device const T* lg [[buffer(0)]], device float* pv [[buffer(1)]], device int* pi [[buffer(2)]],
+                           constant DsArgmaxArgs& a [[buffer(3)]], uint2 tg [[threadgroup_position_in_grid]],
+                           uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+                           uint lane [[thread_index_in_simdgroup]]) {
+  const int r = tg.y, p = tg.x, j0 = p * a.chunk, j1 = min(a.V, j0 + a.chunk);
+  device const T* x = lg + (size_t)r * a.ld;
+  float bv = -INFINITY;
+  int bi = 0x7fffffff;
+  for (int j = j0 + tid; j < j1; j += 256) ds_best(bv, bi, float(x[j]), j);
+  for (int o = 16; o > 0; o >>= 1) ds_best(bv, bi, simd_shuffle_xor(bv, o), simd_shuffle_xor(bi, o));
+  threadgroup float tv[8];
+  threadgroup int ti[8];
+  if (lane == 0) { tv[sg] = bv; ti[sg] = bi; }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid == 0) {
+    for (int s = 1; s < 8; s++) ds_best(bv, bi, tv[s], ti[s]);
+    pv[(size_t)r * a.P + p] = bv;
+    pi[(size_t)r * a.P + p] = bi;
+  }
+}
+template [[host_name("ds_argmax_part_f32")]] kernel void ds_argmax_part<float>(device const float*, device float*, device int*,
+    constant DsArgmaxArgs&, uint2, uint, uint, uint);
+template [[host_name("ds_argmax_part_bf16")]] kernel void ds_argmax_part<bfloat>(device const bfloat*, device float*, device int*,
+    constant DsArgmaxArgs&, uint2, uint, uint, uint);
+kernel void ds_argmax_fin(device const float* pv [[buffer(0)]], device const int* pi [[buffer(1)]], device int* pick [[buffer(2)]],
+                          constant DsArgmaxArgs& a [[buffer(3)]], uint r [[threadgroup_position_in_grid]],
+                          uint lane [[thread_index_in_threadgroup]]) {
+  float bv = -INFINITY;
+  int bi = 0x7fffffff;
+  for (int p = lane; p < a.P; p += 32) ds_best(bv, bi, pv[(size_t)r * a.P + p], pi[(size_t)r * a.P + p]);
+  for (int o = 16; o > 0; o >>= 1) ds_best(bv, bi, simd_shuffle_xor(bv, o), simd_shuffle_xor(bi, o));
+  if (lane == 0) pick[r] = bi;
+}
+
+// ---- Fused hyper-connection boundary (p20-ds step 2, TF's mixSums -> prenorm shape): two launches replace
+// ds_hc_mix + ds_hc_collapse + ds_rmsnorm at every sublayer.
+//   ds_mhc_part: grid (S = 4H / 512, rows), 256 threads: the 24 mix dot products and the sum of squares over one
+//                512-wide slice of the 4 streams -> part [rows, S, 25] (fp32, fixed order: lane-strided, simd_sum,
+//                8 simdgroups summed in order).
+//   ds_mhc_pre:  grid (rows), 256 threads: sums the S partials in slice order and finishes the mixes (as ds_hc_mix:
+//                pre/post sigmoids, Sinkhorn on comb) -> mix_out; independently collapses the streams with the pre of
+//                the PREVIOUS boundary's mixes (mix_prev; layer 0's attention: stream 0) to x (rounded to bf16, as the
+//                three-kernel path stores it) and RMS-norms x with w -> y. The norm's reduction is ds_rmsnorm's.
+// The collapse and norm are the old kernels' arithmetic; the mixes' summation order is new (fp32, fixed).
+struct DsMhcArgs { int H, S, iters; float eps, hc_eps; int first; };
+kernel void ds_mhc_part(device const bfloat* streams [[buffer(0)]], device const float* fn [[buffer(1)]],
+                        device float* part [[buffer(2)]], constant DsMhcArgs& p [[buffer(3)]],
+                        uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                        uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  const int K = 4 * p.H, s = tg.x, t = tg.y;
+  device const bfloat* x = streams + (size_t)t * K;
+  float acc[24], ss = 0.f;
+  for (int j = 0; j < 24; j++) acc[j] = 0.f;
+  for (int k = s * 512 + tid; k < min(K, (s + 1) * 512); k += 256) {
+    const float v = float(x[k]);
+    ss = fma(v, v, ss);
+    for (int j = 0; j < 24; j++) acc[j] = fma(v, fn[(size_t)j * K + k], acc[j]);
+  }
+  threadgroup float sh[8][25];
+  ss = simd_sum(ss);
+  for (int j = 0; j < 24; j++) acc[j] = simd_sum(acc[j]);
+  if (lane == 0) {
+    sh[sg][24] = ss;
+    for (int j = 0; j < 24; j++) sh[sg][j] = acc[j];
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid < 25) {
+    float v = 0.f;
+    for (int w = 0; w < 8; w++) v += sh[w][tid];
+    part[((size_t)t * p.S + s) * 25 + tid] = v;
+  }
+}
+kernel void ds_mhc_pre(device const bfloat* streams [[buffer(0)]], device const float* part [[buffer(1)]],
+                       device const float* base [[buffer(2)]], device const float* scale [[buffer(3)]],
+                       device float* mix_out [[buffer(4)]], device const float* mix_prev [[buffer(5)]],
+                       device const bfloat* w [[buffer(6)]], device bfloat* y [[buffer(7)]], constant DsMhcArgs& p [[buffer(8)]],
+                       uint t [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                       uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  const int K = 4 * p.H, H = p.H;
+  threadgroup float tot[25];
+  threadgroup float nrm[8];
+  if (tid < 25) {
+    float v = 0.f;
+    for (int s = 0; s < p.S; s++) v += part[((size_t)t * p.S + s) * 25 + tid];
+    tot[tid] = v;
+  }
+  // collapse with the previous boundary's pre, then the RMS norm (ds_rmsnorm's order)
+  device const bfloat* st = streams + (size_t)t * K;
+  device const float* pre = mix_prev + (size_t)t * 24;
+  const float p0 = pre[0], p1 = pre[1], p2 = pre[2], p3 = pre[3];
+  float ss = 0.f;
+  for (int h = tid; h < H; h += 256) {
+    const float v = p.first ? float(st[h]) : float(bfloat(p0 * float(st[h]) + p1 * float(st[H + h]) + p2 * float(st[2 * H + h]) +
+                                                          p3 * float(st[3 * H + h])));
+    ss += v * v;
+  }
+  ss = simd_sum(ss);
+  if (lane == 0) nrm[sg] = ss;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float nt = 0.f;
+  for (int i = 0; i < 8; i++) nt += nrm[i];
+  const float r = rsqrt(nt / H + p.eps);
+  for (int h = tid; h < H; h += 256) {
+    const float v = p.first ? float(st[h]) : float(bfloat(p0 * float(st[h]) + p1 * float(st[H + h]) + p2 * float(st[2 * H + h]) +
+                                                          p3 * float(st[3 * H + h])));
+    y[(size_t)t * H + h] = bfloat(v * r * float(w[h]));
+  }
+  if (tid != 0) return;
+  // the mixes of this boundary (ds_hc_mix's tail)
+  const float rr = rsqrt(tot[24] / K + p.eps);
+  float m[24];
+  for (int j = 0; j < 24; j++) m[j] = tot[j] * rr * scale[j < 4 ? 0 : j < 8 ? 1 : 2] + base[j];
+  device float* o = mix_out + (size_t)t * 24;
+  for (int s = 0; s < 4; s++) {
+    o[s] = 1.f / (1.f + exp(-m[s])) + p.hc_eps;
+    o[4 + s] = 2.f / (1.f + exp(-m[4 + s]));
+  }
+  float c[4][4];
+  for (int i = 0; i < 4; i++) {
+    float mx = m[8 + 4 * i];
+    for (int j = 1; j < 4; j++) mx = max(mx, m[8 + 4 * i + j]);
+    float z = 0.f;
+    for (int j = 0; j < 4; j++) { c[i][j] = exp(m[8 + 4 * i + j] - mx); z += c[i][j]; }
+    for (int j = 0; j < 4; j++) c[i][j] = c[i][j] / z + p.hc_eps;
+  }
+  for (int j = 0; j < 4; j++) {
+    const float s = c[0][j] + c[1][j] + c[2][j] + c[3][j] + p.hc_eps;
+    for (int i = 0; i < 4; i++) c[i][j] /= s;
+  }
+  for (int it = 1; it < p.iters; it++) {
+    for (int i = 0; i < 4; i++) {
+      const float s = c[i][0] + c[i][1] + c[i][2] + c[i][3] + p.hc_eps;
+      for (int j = 0; j < 4; j++) c[i][j] /= s;
+    }
+    for (int j = 0; j < 4; j++) {
+      const float s = c[0][j] + c[1][j] + c[2][j] + c[3][j] + p.hc_eps;
+      for (int i = 0; i < 4; i++) c[i][j] /= s;
+    }
+  }
+  for (int i = 0; i < 4; i++)
+    for (int j = 0; j < 4; j++) o[8 + 4 * i + j] = c[i][j];
+}
+
+// Routed combine + shared expert + hyper-connection expand in one launch (ds_moe_combine then ds_hc_expand, the same
+// arithmetic: f rounded to bf16 as it was stored). grid (H, rows).
+struct DsCombExpArgs { int H, k; };
+kernel void ds_comb_expand(device const bfloat* routed [[buffer(0)]], device const int* inv [[buffer(1)]],
+                           device const float* wts [[buffer(2)]], device const bfloat* shared [[buffer(3)]],
+                           device bfloat* streams [[buffer(4)]], device const float* mixes [[buffer(5)]],
+                           constant DsCombExpArgs& p [[buffer(6)]], uint2 gid [[thread_position_in_grid]]) {
+  const int h = gid.x, t = gid.y;
+  if (h >= p.H) return;
+  float s = 0.f;
+  for (int j = 0; j < p.k; j++) s += wts[t * p.k + j] * float(routed[(size_t)inv[t * p.k + j] * p.H + h]);
+  const float fv = float(bfloat(s + float(shared[(size_t)t * p.H + h])));
+  device bfloat* st = streams + (size_t)t * 4 * p.H + h;
+  device const float* m = mixes + (size_t)t * 24;
+  float in[4];
+  for (int i = 0; i < 4; i++) in[i] = float(st[i * p.H]);
+  for (int j = 0; j < 4; j++) {
+    float v = m[4 + j] * fv;
+    for (int i = 0; i < 4; i++) v += m[8 + 4 * i + j] * in[i];
+    st[j * p.H] = bfloat(v);
+  }
+}
+
+// ---- Decode row kernels (p20-ds step 3, TF's fp8_rows shape): y[z][r][n] = sum_k x[z][r][k] * W[z][n][k] for up to RT
+// rows at once (weights read once for all of them), 32 bytes of weights per lane per iteration.
+//   WT 0: MXFP8 (E4M3 codes, 4 per uint32, E8M0 scale per 32): one 32-group per lane-iteration; the group's products
+//         are one fp32 fma chain, scaled once (2^(e-127) * 256: the code is decoded as fp16 bits, 2^-8 of its value,
+//         exact) and fma'd into the lane's sum.
+//   WT 1: bf16 weights, 16 per lane-iteration, one fp32 fma chain per lane.
+// LPC lanes share a column (32: K long enough; 8 or 4: short K) and meet in a fixed xor butterfly; a simdgroup covers
+// 32 / LPC columns, a threadgroup 8 simdgroups. Every row's bits depend only on (K, LPC): batch invariant in RT and T.
+// grid (ceil(N / (8 * 32 / LPC)), ceil(T / RT), Z).
+struct DsRowsArgs { int N, K, T, ldx, ldy; long xz, wz, sz, yz; };
+inline float ds_bf(ushort u) { return as_type<float>(uint(u) << 16); }
+inline float ds_e8m0(uchar b) { return b == 0 ? as_type<float>(0x00400000u) : as_type<float>(uint(b) << 23); }
+inline float ds_e4m3h(uint b) {  // E4M3 byte -> its value / 256, exactly (fp16 with the same mantissa)
+  return float(as_type<half>(ushort(((b & 0x80u) << 8) | ((b & 0x7Fu) << 7))));
+}
+template <int WT, int LPC, int RT, typename O>
+kernel void ds_rows(device const uint* W [[buffer(0)]], device const uchar* S [[buffer(1)]], device const ushort* X [[buffer(2)]],
+                    device O* Y [[buffer(3)]], constant DsRowsArgs& a [[buffer(4)]], uint3 tg [[threadgroup_position_in_grid]],
+                    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  constexpr int CPS = 32 / LPC;
+  const int li = lane % LPC, n = (tg.x * 8 + sg) * CPS + lane / LPC, r0 = tg.y * RT, z = tg.z;
+  const int nr = min(RT, a.T - r0);
+  if (n >= a.N) return;  // whole column groups leave together (LPC divides 32)
+  float acc[RT];
+  for (int r = 0; r < RT; r++) acc[r] = 0.f;
+  device const ushort* xb = X + z * a.xz + (size_t)r0 * a.ldx;
+  if (WT == 0) {
+    const int nG = a.K / 32;
+    device const uint4* wr = (device const uint4*)(W + z * a.wz + (size_t)n * (a.K / 4));
+    device const uchar* sr = S + z * a.sz + (size_t)n * nG;
+    for (int g = li; g < nG; g += LPC) {
+      const uint4 c0 = wr[2 * g], c1 = wr[2 * g + 1];
+      const float sc = ds_e8m0(sr[g]) * 256.f;
+      float wv[32];
+      const uint cw[8] = {c0.x, c0.y, c0.z, c0.w, c1.x, c1.y, c1.z, c1.w};
+      for (int i = 0; i < 8; i++)
+        for (int b = 0; b < 4; b++) wv[4 * i + b] = ds_e4m3h((cw[i] >> (8 * b)) & 0xFFu);
+      for (int r = 0; r < RT; r++) {
+        if (r >= nr) break;
+        device const uint4* xr = (device const uint4*)(xb + (size_t)r * a.ldx + g * 32);
+        float gs = 0.f;
+        for (int q = 0; q < 4; q++) {
+          const uint4 xv = xr[q];
+          const uint xw[4] = {xv.x, xv.y, xv.z, xv.w};
+          for (int i = 0; i < 4; i++) {
+            gs = fma(wv[8 * q + 2 * i], ds_bf(ushort(xw[i] & 0xFFFFu)), gs);
+            gs = fma(wv[8 * q + 2 * i + 1], ds_bf(ushort(xw[i] >> 16)), gs);
+          }
+        }
+        acc[r] = fma(gs, sc, acc[r]);
+      }
+    }
+  } else {
+    const int nC = a.K / 16;
+    device const uint4* wr = (device const uint4*)((device const ushort*)W + z * a.wz + (size_t)n * a.K);
+    for (int g = li; g < nC; g += LPC) {
+      const uint4 c0 = wr[2 * g], c1 = wr[2 * g + 1];
+      const uint cw[8] = {c0.x, c0.y, c0.z, c0.w, c1.x, c1.y, c1.z, c1.w};
+      for (int r = 0; r < RT; r++) {
+        if (r >= nr) break;
+        device const uint4* xr = (device const uint4*)(xb + (size_t)r * a.ldx + g * 16);
+        const uint4 x0 = xr[0], x1 = xr[1];
+        const uint xw[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
+        float s = acc[r];
+        for (int i = 0; i < 8; i++) {
+          s = fma(ds_bf(ushort(cw[i] & 0xFFFFu)), ds_bf(ushort(xw[i] & 0xFFFFu)), s);
+          s = fma(ds_bf(ushort(cw[i] >> 16)), ds_bf(ushort(xw[i] >> 16)), s);
+        }
+        acc[r] = s;
+      }
+    }
+  }
+  for (int r = 0; r < RT; r++)
+    for (int o = LPC / 2; o > 0; o >>= 1) acc[r] += simd_shuffle_xor(acc[r], o);
+  if (li == 0)
+    for (int r = 0; r < nr; r++) Y[z * a.yz + (size_t)(r0 + r) * a.ldy + n] = O(acc[r]);
+}
+#define DS_ROWS(wt, wn, lpc, rt, ot, on)                                                                                    \
+  template [[host_name("ds_rows_" wn "_l" #lpc "_r" #rt "_" on)]] kernel void ds_rows<wt, lpc, rt, ot>(                     \
+      device const uint*, device const uchar*, device const ushort*, device ot*, constant DsRowsArgs&, uint3, uint, uint);
+#define DS_ROWS_R(wt, wn, lpc, ot, on) DS_ROWS(wt, wn, lpc, 1, ot, on) DS_ROWS(wt, wn, lpc, 2, ot, on) \
+  DS_ROWS(wt, wn, lpc, 4, ot, on) DS_ROWS(wt, wn, lpc, 8, ot, on)
+#define DS_ROWS_L(wt, wn, ot, on) DS_ROWS_R(wt, wn, 32, ot, on) DS_ROWS_R(wt, wn, 8, ot, on) DS_ROWS_R(wt, wn, 4, ot, on)
+DS_ROWS_L(0, "mx8", bfloat, "b")
+DS_ROWS_L(0, "mx8", float, "f")
+DS_ROWS_L(1, "bf16", bfloat, "b")
+DS_ROWS_L(1, "bf16", float, "f")
