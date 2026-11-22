@@ -757,7 +757,7 @@ kernel void glm_sk_comb(device const float* part [[buffer(0)]], device bfloat* x
   float v = part[(size_t)m * p.N + n];
   for (int z = 1; z < p.SK; z++) v += part[((size_t)z * p.M + m) * p.N + n];
   device bfloat& o = x[(size_t)m * p.N + n];
-  o = bfloat(v + float(o));
+  o = p.xr >= 0x10000 ? bfloat(v) : bfloat(v + float(o));  // xr bit 16: mode 0 (write, as qmv4 m0); else add (m1)
 }
 
 // glm53-decode step 5 (GLM_AU_SG): absorb and unembed for steps of T <= 8 rows with one simdgroup per weight row,

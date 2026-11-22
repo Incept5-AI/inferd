@@ -365,6 +365,7 @@ constexpr double kBig = 1e18;
   X(GLM_OPROJ_SK, Correctness, Exact, Atoi, 0, "", 0, 16, "GLM-5.3: attention output projection at steps of <= 2 rows as a split-K matvec over this many K slices (qmv4's arithmetic per slice, fp32 partials summed in slice order; 0/1 = qmv4). glm53-decode lane") \
   X(GLM_AU_SG, Correctness, Exact, Atoi, 0, "", 0, 1, "GLM-5.3: absorb / unembed at steps of <= 8 rows with one simdgroup per weight row, weights read once for every row (fp32, a different summation order than glm_absorb / glm_unembed). glm53-decode lane") \
   X(GLM_GU_ROWS, Correctness, Exact, Atoi, 0, "", 0, 1, "GLM-5.3 decode MoE gate/up with 32-byte lane loads (glm_gu_rows; exact class, a different summation order than moe_gu2). glm53-decode lane") \
+  X(GLM_INPROJ_SK, Correctness, Exact, Atoi, 0, "", 0, 16, "GLM-5.3: the fused input projection (q_a | kv_a | indexer k | head weights; K 6,144) at steps of <= 2 rows as a split-K matvec over this many K slices (0/1 = qmv4). glm53-decode lane") \
   X(GLM_SMLA_ROWS, Perf, None, Atoi, 64, "", -kBig, kBig, "GLM-5.3 sparse MLA prefill kernel from this many rows") \
   X(TOP16_SHARDS, Perf, None, Atoi, 64, "", -kBig, kBig, "drafter top-16: shards per row (0: one threadgroup)") \
   X(DRAFT_BLOCK, Perf, None, Atoi, 16, "16 (8 for MoE targets); clamped to 2..16", -kBig, kBig, "drafter block size") \

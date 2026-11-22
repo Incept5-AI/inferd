@@ -435,7 +435,12 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
       // GLM_LMQA keys, fixed-order combine (run-to-run deterministic and batch invariant). Key set = glm_attn's: every
       // visible key (glm_cnt < 0) or the indexer's ascending top-2048 (glm_sel). Planned for 2,048 keys at every step:
       // the most any row attends to, and chunks past a row's keys add exactly 0, so the bits do not depend on the step.
-      if (glm_oproj_sk > 1) { glm_skp_bytes = (size_t)glm_oproj_sk * 2 * cfg.hidden * 4; glm_skp = g.alloc(glm_skp_bytes); }
+      if (glm_oproj_sk > 1 || glm_inproj_sk > 1) {
+        int n = 0;
+        for (auto& ly : L) n = std::max(n, ly.in_proj.N);
+        glm_skp_bytes = (size_t)std::max(glm_oproj_sk, glm_inproj_sk) * 2 * std::max(cfg.hidden, n) * 4;
+        glm_skp = g.alloc(glm_skp_bytes);
+      }
       if (const int C = knob::i(KN::GLM_LMQA); C > 0) {
         ops::LmqaShape ls;
         ls.H = cfg.hq, ls.DK = 576, ls.DV = 512, ls.C = C, ls.scale = 1.f / 16.f;
@@ -611,7 +616,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   int glm_lm_rows = 0;  // most rows a LatentMqaDecode step takes (its scratch is sized for them)
   BufRef glm_skp;  // split-K partials of the attention output projection (GLM_OPROJ_SK)
   size_t glm_skp_bytes = 0;
-  int glm_oproj_sk = knob::i(KN::GLM_OPROJ_SK);
+  int glm_oproj_sk = knob::i(KN::GLM_OPROJ_SK), glm_inproj_sk = knob::i(KN::GLM_INPROJ_SK);
   int glm_part_rows = 0, glm_attn_tgs = knob::i(KN::GLM_ATTN_TGS);  // threadgroups to aim for in a step's attention
   size_t glm_sc_bytes = 0;
   bool qsa_on = cfg.qsa;
@@ -1157,6 +1162,19 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   // in L, or -1 for a layer outside it (the MTP head's), which has no ANE split, capture or PLE.
   // GLM-5.3 layer (kernels/model/glm.metal): MLA attention, absorbed for every row, over each row's visible keys or, above
   // 2048 visible keys, the indexer's top 2048 (full layers select, shared layers reuse the last selection of this step).
+  // A 4-bit linear at <= 2 rows as a split-K matvec over SK slices (glm53-decode steps 4 / 4b: GLM_OPROJ_SK, GLM_INPROJ_SK):
+  // glm_qmv4_sk (qmv4's per-lane arithmetic per K slice, fp32 partials), then glm_sk_comb in slice order: mode 0 writes
+  // C = bf16(sum), mode 1 adds into C. false: not taken (the caller runs gemm()).
+  bool glm_gemv_sk(Enc& e, const BufRef& A, const QLinear& W, const BufRef& C, int T, int mode, int SK) {
+    if (SK <= 1 || T > 2 || lin.a8_ready || W.bits != 4 || W.K % (512 * SK) != 0 || (size_t)SK * T * W.N * 4 > glm_skp_bytes) return false;
+    lin.flush_split(e);
+    struct { int M, N, K, xr, SK; } ka{T, W.N, W.K, (!W.flipped ? 0 : 0x8888) | (mode == 0 ? 0x10000 : 0), SK};
+    e.k(T == 1 ? "glm_qmv4_sk_r1" : "glm_qmv4_sk_r2").buf(0, A).buf(1, W.wq).buf(2, W.s).buf(3, W.b).buf(4, glm_skp).args(5, ka);
+    e.groups(S3(1, (W.N + 7) / 8, SK), S3(64));
+    e.k("glm_sk_comb").buf(0, glm_skp).buf(1, C).args(2, ka);
+    e.threads(S3(W.N, T), S3(256));
+    return true;
+  }
   struct GlmArgs {
     int T, max_blocks, proj_stride, qb_stride, lat_off, kpe_off, ik_off, iw_off, iq_off;
     float theta, scale, eps_lat, eps_ik, iw_scale;
@@ -1165,7 +1183,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   void encode_layer_glm(Enc& e, Layer& ly, int li, int T) {
     const int H = cfg.hidden, NH = cfg.hq, QL = cfg.glm_qlora;
     rmsnorm_for(e, x, ly.in_norm, xn, T, H, ly.in_proj);
-    gemm(e, xn, ly.in_proj, proj, T, 0);
+    if (!glm_gemv_sk(e, xn, ly.in_proj, proj, T, 0, glm_inproj_sk)) gemm(e, xn, ly.in_proj, proj, T, 0);
     lin.flush_split(e);
     lin.a8_ready = false;
     {  // q_a RMSNorm (eps 1e-6, as the reference's q_a_layernorm)
@@ -1294,18 +1312,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     e.threads(S3(256, NH, T), S3(64, 1, 1));
     }
     // Attention output projection (K 16,384) at decode-sized steps: split-K (glm53-decode step 4, GLM_OPROJ_SK slices)
-    if (const int SK = glm_oproj_sk; SK > 1 && T <= 2 && ly.out_proj.bits == 4 && ly.out_proj.K % (512 * SK) == 0 &&
-        (size_t)SK * T * ly.out_proj.N * 4 <= glm_skp_bytes) {
-      lin.flush_split(e);
-      struct { int M, N, K, xr, SK; } ka{T, ly.out_proj.N, ly.out_proj.K, !ly.out_proj.flipped ? 0 : 0x8888, SK};
-      e.k(T == 1 ? "glm_qmv4_sk_r1" : "glm_qmv4_sk_r2").buf(0, act).buf(1, ly.out_proj.wq).buf(2, ly.out_proj.s)
-          .buf(3, ly.out_proj.b).buf(4, glm_skp).args(5, ka);
-      e.groups(S3(1, (ly.out_proj.N + 7) / 8, SK), S3(64));
-      e.k("glm_sk_comb").buf(0, glm_skp).buf(1, x).args(2, ka);
-      e.threads(S3(ly.out_proj.N, T), S3(256));
-    } else {
-      gemm(e, act, ly.out_proj, x, T, 1, true);
-    }
+    if (!glm_gemv_sk(e, act, ly.out_proj, x, T, 1, glm_oproj_sk)) gemm(e, act, ly.out_proj, x, T, 1, true);
     if (!ly.glm_dense) {
       encode_moe(e, ly, T);
       capture(e, li, T);
