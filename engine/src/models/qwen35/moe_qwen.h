@@ -157,7 +157,7 @@ inline void Qwen35::encode_moe(Enc& e, const Layer& ly, int T) {
     const bool ggr = cfg.glm && glm_gur && ly.egu.bits == 4 && ly.gate_up.bits == 4 && H % 2048 == 0;
     if (ggr) {
       char gn[24];
-      snprintf(gn, sizeof gn, "glm_gu_rows_t%d", gt);
+      snprintf(gn, sizeof gn, "glm_gu_rows_t%d", gt == 1 && (glm_rows2 & 4) ? 2 : gt);  // GLM_ROWS2 bit 4
       e.k(gn).buf(0, xn).buf(1, plan).buf(2, ly.egu.wq).buf(3, ly.egu.s).buf(4, ly.egu.b).buf(5, ly.gate_up.wq)
           .buf(6, ly.gate_up.s).buf(7, ly.gate_up.b).buf(8, moe_act2).args(9, ga);
     } else

@@ -688,7 +688,7 @@ struct LinearOps : route::RoutePolicy {
       // Narrow output, long K (Flash-Next's hyper-connection down projections: 384 x 10,240) leaves qmv (the route's
       // !narrow need): the GEMV gives N / 8 threadgroups, too few to stream the weights at bandwidth; split-K spreads K.
       case Kern::Qmv: {  // any K % 64 (the GEMVs skip a partial tail block)
-        int R = M <= 1 ? 1 : qmv_rows;
+        int R = M <= 1 ? qmv_min_rows : qmv_rows;  // qmv_min_rows 2: GLM-5.3 GLM_ROWS2 (one-row steps on the R = 2 code)
         // FN_STILE (IDEAS #65): one/two rows read the tile-major scale copy (qmvst / qmv4t / qmv8t, the same bits)
         const bool st = W.st.buf != nil && R <= 2 && (W.bits == 4 || W.bits == 8);
         if (W.nsegs && W.bits == 8 && R <= 2) {  // FN_NATIVE_DEC: the parts at their native widths (byte-identical)

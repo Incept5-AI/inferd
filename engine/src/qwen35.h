@@ -435,6 +435,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
       // GLM_LMQA keys, fixed-order combine (run-to-run deterministic and batch invariant). Key set = glm_attn's: every
       // visible key (glm_cnt < 0) or the indexer's ascending top-2048 (glm_sel). Planned for 2,048 keys at every step:
       // the most any row attends to, and chunks past a row's keys add exactly 0, so the bits do not depend on the step.
+      if (glm_rows2 & 2) lin.qmv_min_rows = 2;  // GLM_ROWS2 bit 2: the shared GEMV at M = 1 on qmv4_r2
       if (glm_oproj_sk > 1 || glm_inproj_sk > 1) {
         int n = 0;
         for (auto& ly : L) n = std::max(n, ly.in_proj.N);
@@ -617,6 +618,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   BufRef glm_skp;  // split-K partials of the attention output projection (GLM_OPROJ_SK)
   size_t glm_skp_bytes = 0;
   int glm_oproj_sk = knob::i(KN::GLM_OPROJ_SK), glm_inproj_sk = knob::i(KN::GLM_INPROJ_SK);
+  int glm_rows2 = knob::i(KN::GLM_ROWS2);  // verify == plain: one-row steps on the two-row instantiations (bits in config.h)
   int glm_part_rows = 0, glm_attn_tgs = knob::i(KN::GLM_ATTN_TGS);  // threadgroups to aim for in a step's attention
   size_t glm_sc_bytes = 0;
   bool qsa_on = cfg.qsa;
@@ -1172,7 +1174,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     if (SK <= 1 || T > 2 || lin.a8_ready || W.bits != 4 || W.K % (512 * SK) != 0 || (size_t)SK * T * W.N * 4 > glm_skp_bytes) return false;
     lin.flush_split(e);
     struct { int M, N, K, xr, SK; } ka{T, W.N, W.K, (!W.flipped ? 0 : 0x8888) | (mode == 0 ? 0x10000 : 0), SK};
-    e.k(T == 1 ? "glm_qmv4_sk_r1" : "glm_qmv4_sk_r2").buf(0, A).buf(1, W.wq).buf(2, W.s).buf(3, W.b).buf(4, glm_skp).args(5, ka);
+    e.k(T == 1 && !(glm_rows2 & 1) ? "glm_qmv4_sk_r1" : "glm_qmv4_sk_r2").buf(0, A).buf(1, W.wq).buf(2, W.s).buf(3, W.b).buf(4, glm_skp).args(5, ka);
     e.groups(S3(1, (W.N + 7) / 8, SK), S3(64));
     e.k("glm_sk_comb").buf(0, glm_skp).buf(1, C).args(2, ka);
     e.threads(S3(W.N, T), S3(256));
@@ -1283,7 +1285,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
         goto glm_attn_done;
       }
       if (glm_lmqa && T <= glm_lm_rows) {
-        const ops::LmqaPlan lp = glm_lmqa->plan(T, 2048);
+        const ops::LmqaPlan lp = (glm_rows2 & 8) ? glm_lmqa->plan(T, 2048, -1, 0, 0, 0) : glm_lmqa->plan(T, 2048);
         ops::LmqaIO lio;
         lio.q = glm_qa, lio.q_rs = NH * 576, lio.q_hs = 576;
         lio.cache_a = kc[ly.idx], lio.bt_a = io.block_table, lio.bs_a = max_blocks;

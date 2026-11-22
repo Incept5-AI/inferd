@@ -145,6 +145,7 @@ struct RoutePolicy {
   // which has no residual epilogue, so mode 1 goes through `tmp` plus an add.
   int qmv_max = knob::i(KN::QMV_MAX);
   int qmv_rows = knob::i(KN::QMV_ROWS);
+  int qmv_min_rows = 1;  // rows of the GEMV instantiation at M = 1 (2: GLM-5.3 GLM_ROWS2; set by the model)
   // W4A8 (kernels/linear/w4a8.metal): 4-bit weights x int8 activations on the integer tensor path for every GEMM with
   // M > qmv_max. W4A8=0 turns it off (bf16 activations through MLX's qmm, weights left unflipped).
   bool use_w4a8 = knob::on(KN::W4A8);
