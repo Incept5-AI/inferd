@@ -152,7 +152,11 @@ struct DFlash2 : spec::BlockDrafter {
     unary = g.alloc((size_t)BT * 16 * 4);
     {
       const int V = mi.vocab;
-      dv = knob::i(KN::DRAFT_VOCAB);  // off: on agent text (Studio) acceptance fell 4.46 -> 4.15 (16k) and 5.14 -> 4.62 (64k)
+      // 2 Nov: off (on agent text the Studio's acceptance fell 4.46 -> 4.15 at 16k and 5.14 -> 4.62 at 64k). 22 Nov: on
+      // for the 248,320-token Qwen vocabulary. quick64 16 x 16k showed no loss on either mini (M5 Pro 168.2 vs 168.4,
+      // M6 68.1 vs 66.5 tok/s, 32/32 answers), and the served single-stream bar was +1-4% on both. DRAFT_VOCAB=0 restores
+      // the full head. Drafter only: verification is unchanged.
+      dv = knob::set(KN::DRAFT_VOCAB) ? knob::i(KN::DRAFT_VOCAB) : V == 248320 ? 98304 : 0;
       tail_lo = knob::i(KN::DRAFT_TAIL, V == 248320 ? 248032 : V);  // Qwen3.5/3.8 specials from 248044 (tile-aligned)
       if (dv <= 0 || dv >= tail_lo || tail_lo > V) dv = 0;
       if (dv) {

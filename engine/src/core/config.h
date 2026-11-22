@@ -155,7 +155,7 @@ constexpr double kBig = 1e18;
   X(MTP_FOLD, Correctness, DrafterOnly, Flag, 1, "", 0, 1, "MTP: fold the head's norms into its weights") \
   X(RING8, Correctness, DrafterOnly, Flag, 1, "", 0, 1, "8-bit drafter context rings") \
   X(DRAFT_BITS, Correctness, DrafterOnly, Atoi, 4, "", 4, 8, "drafter linears' bits (4 or 8)") \
-  X(DRAFT_VOCAB, Correctness, DrafterOnly, Atoi, 0, "", 0, 1 << 20, "drafter head restricted to the first N vocabulary rows (0 off)") \
+  X(DRAFT_VOCAB, Correctness, DrafterOnly, Atoi, 0, "98304 for the 248320-token Qwen vocabulary (22 Nov), else 0", 0, 1 << 20, "drafter head restricted to the first N vocabulary rows (0 off)") \
   X(COPY_DRAFT, Correctness, DrafterOnly, Atoi, 1, "", 0, 1, "context-copy drafts") \
   X(DS_A8, Correctness, Approx, Atoi, 0, "", 0, 1 << 20, "OPT-IN, DeepSeek V4.1: int8-activation expert GEMMs from this many rows (0 off; measured at 256). Cost: KL level with exact on the 7-position P0 set (9.3e-4 vs 9.9e-4 mean, one prompt); gain: served prefill +11-13% (with DS_A8D)") \
   X(DS_A8D, Correctness, Approx, Atoi, 0, "", 0, 1 << 20, "OPT-IN, DeepSeek V4.1: int8 activations for the down projection too, from this many rows (measured at 256 with DS_A8)") \
