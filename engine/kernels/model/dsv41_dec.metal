@@ -44,22 +44,22 @@ inline uint ds_tg_scan(uint v, threadgroup uint* sc, uint sg, uint lane, thread 
 
 // The K-th largest key of n (K <= n) and how many keys equal to it belong to the top K.
 template <class KS>
-inline void ds_radix_select(thread const KS& ks, int n, uint K, threadgroup atomic_uint* hist, threadgroup uint* sc,
+inline void ds_radix_select(thread const KS& ks, int n, uint K, threadgroup atomic_uint* hist, threadgroup uint* sc,  // exact-lint: ok integer histogram counts (order-free)
                             uint tid, uint sg, uint lane, thread uint& tau, thread uint& need) {
   uint prefix = 0, pmask = 0, k = K;
   const int shifts[3] = {21, 10, 0}, bits[3] = {11, 11, 10};
   for (int ps = 0; ps < 3; ps++) {
     const uint nb = 1u << bits[ps], sh = shifts[ps];
-    for (uint b = tid; b < 2048; b += 1024) atomic_store_explicit(&hist[b], 0u, memory_order_relaxed);
+    for (uint b = tid; b < 2048; b += 1024) atomic_store_explicit(&hist[b], 0u, memory_order_relaxed);  // exact-lint: ok integer histogram counts (order-free)
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (int j = tid; j < n; j += 1024) {
       const uint key = ks.key(j);
-      if ((key & pmask) == prefix) atomic_fetch_add_explicit(&hist[(key >> sh) & (nb - 1)], 1u, memory_order_relaxed);
+      if ((key & pmask) == prefix) atomic_fetch_add_explicit(&hist[(key >> sh) & (nb - 1)], 1u, memory_order_relaxed);  // exact-lint: ok integer histogram counts (order-free)
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint u0 = 2 * tid, u1 = 2 * tid + 1;  // positions in descending digit order
-    const uint h0 = u0 < nb ? atomic_load_explicit(&hist[nb - 1 - u0], memory_order_relaxed) : 0u;
-    const uint h1 = u1 < nb ? atomic_load_explicit(&hist[nb - 1 - u1], memory_order_relaxed) : 0u;
+    const uint h0 = u0 < nb ? atomic_load_explicit(&hist[nb - 1 - u0], memory_order_relaxed) : 0u;  // exact-lint: ok integer histogram counts (order-free)
+    const uint h1 = u1 < nb ? atomic_load_explicit(&hist[nb - 1 - u1], memory_order_relaxed) : 0u;  // exact-lint: ok integer histogram counts (order-free)
     uint tot;
     const uint ex = ds_tg_scan(h0 + h1, sc, sg, lane, tot);
     if (ex < k && k <= ex + h0 + h1) {
@@ -111,7 +111,7 @@ kernel void ds_topk_sel(device const float* scores [[buffer(0)]], device const u
                         device int* list [[buffer(2)]], device int* count [[buffer(3)]], constant DsSelArgs& a [[buffer(4)]],
                         uint t [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
                         uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-  threadgroup atomic_uint hist[2048];
+  threadgroup atomic_uint hist[2048];  // exact-lint: ok integer histogram counts (order-free)
   threadgroup uint sc[48];
   const int nv = min(a.G, (a.pos0 + int(t) + 1) / a.ratio), K = a.K;
   device int* o = list + (size_t)t * K;
@@ -146,7 +146,7 @@ kernel void ds_cand_blocks(device const float* scores [[buffer(0)]], device ucha
                            constant DsSelArgs& a [[buffer(2)]], uint t [[threadgroup_position_in_grid]],
                            uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
                            uint lane [[thread_index_in_simdgroup]]) {
-  threadgroup atomic_uint hist[2048];
+  threadgroup atomic_uint hist[2048];  // exact-lint: ok integer histogram counts (order-free)
   threadgroup uint sc[48];
   const int nv = min(a.G, (a.pos0 + int(t) + 1) / a.ratio), NB = (a.G + a.cb - 1) / a.cb, Kb = a.use_cand;
   DsBlockKeys ks{scores + (size_t)t * a.G, nv, a.cb, nv > 0 ? (nv - 1) / a.cb : -1};
