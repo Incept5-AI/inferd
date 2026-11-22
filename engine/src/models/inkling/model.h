@@ -23,6 +23,7 @@
 // ring_cap rows, ring_cap >= 1023 + max_tokens).
 #pragma once
 #include <cmath>
+#include <dispatch/dispatch.h>
 #include <functional>
 #include <memory>
 #include <string>
@@ -86,9 +87,16 @@ struct Inkling {
     BufRef router, rbias;
     Experts w13, w2;
     Gate gq, gk, gv, gm;
+    struct Q8 { BufRef q, s; } Wq8, Wk8, Wv8, Wo8;  // INK_W8 & 1: 8-bit copies (the `fast` preset)
   };
   std::vector<Layer> L;
   BufRef embed, embed_norm, final_norm, final_q, unembed, msgq;  // msgq f32 [nloop][4][D]
+  // INK_W8 (an approximation, off in `exact`; the `fast` preset's Inkling option): 1 = 8-bit copies of the attention
+  // projections for steps of <= 8 rows (decode and verify; prefill keeps the bf16 GEMM), 2 = an 8-bit head, 3 = both.
+  // Symmetric int8, a half scale per 64 weights of a row, quantized at load (the bf16 tensors stay: prefill and the
+  // drafter read them).
+  const int w8 = getenv("INK_W8") ? atoi(getenv("INK_W8")) : 0;
+  Layer::Q8 unembed8;
 
   // caches
   std::vector<BufRef> kc, vc;           // per app
@@ -116,6 +124,7 @@ struct Inkling {
     ring_cap = (cfg.window - 1 + max_tokens + 31) / 32 * 32;
     cfg_root = ck.config;
     load(ck);
+    load_w8();
     alloc_caches();
     alloc_scratch();
   }
@@ -236,6 +245,43 @@ struct Inkling {
         y.gm = gate(ck, p + "controllers.mlp");
       }
     }
+  }
+  Layer::Q8 quant8(const BufRef& W, int N, int K) {
+    Layer::Q8 o{c.alloc((size_t)N * K), c.alloc((size_t)N * (K / 64) * 2)};
+    const uint16_t* w = W.ptr<uint16_t>();
+    int8_t* q = o.q.ptr<int8_t>();
+    __fp16* sc = o.s.ptr<__fp16>();
+    const int G = K / 64;
+    dispatch_apply((size_t)N, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t n) {
+      for (int gi = 0; gi < G; gi++) {
+        float v[64], mx = 0;
+        for (int j = 0; j < 64; j++) {
+          const uint32_t b = (uint32_t)w[n * K + gi * 64 + j] << 16;
+          memcpy(&v[j], &b, 4);
+          mx = std::max(mx, std::fabs(v[j]));
+        }
+        const __fp16 sh = (__fp16)(mx / 127.f);
+        const float s = (float)sh;
+        sc[n * G + gi] = sh;
+        for (int j = 0; j < 64; j++)
+          q[n * K + gi * 64 + j] = (int8_t)(s > 0 ? std::max(-127.f, std::min(127.f, std::rint(v[j] / s))) : 0.f);
+      }
+    });
+    return o;
+  }
+  void load_w8() {
+    if (!w8) return;
+    const int D = cfg.D, qcols = cfg.H * cfg.Dh;
+    if (w8 & 1)
+      for (auto& y : L) {
+        y.Wq8 = quant8(y.Wq, y.nq, D);
+        y.Wk8 = quant8(y.Wk, y.nk, D);
+        y.Wv8 = quant8(y.Wv, y.nk, D);
+        y.Wo8 = quant8(y.Wo, D, qcols);
+      }
+    if (w8 & 2) unembed8 = quant8(unembed, cfg.Vu, D);
+    fprintf(stderr, "inkling: INK_W8=%d (8-bit%s%s; an approximation, the `fast` preset)\n", w8,
+            w8 & 1 ? " attention projections" : "", w8 & 2 ? " head" : "");
   }
   size_t kv_bytes_per_token_global() const { return (size_t)2 * 8 * cfg.Hkv * cfg.Dh * 2; }
   void alloc_caches() {
@@ -405,6 +451,14 @@ struct Inkling {
         .buf(0, A).buf(1, W).buf(3, C).args(4, gp);
     e.groups(MTLSizeMake(gp.tiles_n, gp.tiles_m, 1), MTLSizeMake(big ? 512 : 256, 1, 1));
   }
+  // lin with an 8-bit copy (ink_mv8): M <= 8 rows (or the head), 4 or 8 rows per threadgroup, every row alike.
+  void lin8(Enc& e, const BufRef& A, const Layer::Q8& W, const BufRef& C, int M, int N, int K, bool f32out = false) {
+    InkMv p{M, N, K, K, N};
+    const int R = M <= 4 ? 4 : 8;
+    e.k(R == 4 ? (f32out ? "ink_mv8_m2" : "ink_mv8_m0") : (f32out ? "ink_mv8_r8_m2" : "ink_mv8_r8_m0"))
+        .buf(0, A).buf(1, W.q).buf(2, C).args(3, p).buf(4, W.s);
+    e.groups(MTLSizeMake((M + R - 1) / R, (N + 7) / 8, 1), MTLSizeMake(256, 1, 1));
+  }
   void attnres(Enc& e, const BufRef& B, int nb, const BufRef& P, const BufRef& Qw, int Q, const BufRef& O, int T) {
     InkRow a{T, cfg.D, cfg.eps, nb, Q, max_tokens * cfg.D, max_tokens * cfg.D};
     e.k("ink_attnres").buf(0, B).buf(1, P).buf(2, Qw).buf(3, O).args(4, a);
@@ -430,8 +484,12 @@ struct Inkling {
   void gate_down(Enc& e, const Gate& G, int k, int T) { mvf(e, gcat[k], G.down, dd3[k], T, cfg.rank, 2 * cfg.D); }
   void gate_mix3(Enc& e, const Gate& G, const BufRef& Hs, const BufRef& M, const BufRef& O, int k, int T) {
     InkGate a{T, cfg.D, cfg.rank, cfg.eps};
-    e.k("ink_gate_mix16").buf(0, Hs).buf(1, M).buf(2, dd3[k]).buf(3, G.forget).buf(4, G.gain).buf(5, O).args(6, a);
-    e.groups(MTLSizeMake((cfg.D + 255) / 256, (T + 15) / 16, 1), MTLSizeMake(256, 1, 1));
+    // rows per threadgroup by step size (every form gives the same bits): INK_GMIX=0 keeps the 16-row form always
+    static const bool small = !getenv("INK_GMIX") || atoi(getenv("INK_GMIX")) != 0;
+    const int rt = !small || T > 8 ? 16 : T == 1 ? 1 : T <= 4 ? 4 : 8, tw = rt == 16 ? 256 : 64;
+    e.k(rt == 16 ? "ink_gate_mix16" : rt == 1 ? "ink_gate_mix_r1" : rt == 4 ? "ink_gate_mix_r4" : "ink_gate_mix_r8")
+        .buf(0, Hs).buf(1, M).buf(2, dd3[k]).buf(3, G.forget).buf(4, G.gain).buf(5, O).args(6, a);
+    e.groups(MTLSizeMake((cfg.D + tw - 1) / tw, (T + rt - 1) / rt, 1), MTLSizeMake(tw, 1, 1));
   }
   void gate_mix(Enc& e, const Gate& G, const BufRef& Hs, const BufRef& M, const BufRef& O, int T) {
     gate_cat(e, Hs, M, 0, T);
@@ -691,10 +749,17 @@ struct Inkling {
       }
     });
     const int kvC = cfg.Hkv * cfg.Dh;
+    const bool a8 = (w8 & 1) && T <= 8;
     lvl(e, [&] {
-      lin(e, xq, y.Wq, Gq, T, y.nq, D);
-      lin(e, shared ? xq : xk, y.Wk, Gk, T, y.nk, D);
-      lin(e, shared ? xq : xv, y.Wv, Gv, T, y.nk, D);
+      if (a8) {
+        lin8(e, xq, y.Wq8, Gq, T, y.nq, D);
+        lin8(e, shared ? xq : xk, y.Wk8, Gk, T, y.nk, D);
+        lin8(e, shared ? xq : xv, y.Wv8, Gv, T, y.nk, D);
+      } else {
+        lin(e, xq, y.Wq, Gq, T, y.nq, D);
+        lin(e, shared ? xq : xk, y.Wk, Gk, T, y.nk, D);
+        lin(e, shared ? xq : xv, y.Wv, Gv, T, y.nk, D);
+      }
     });
     e.phases_begin();  // L: q prep and the K / V convs (closed below)
     // q / relative states
@@ -768,7 +833,8 @@ struct Inkling {
         e.groups(MTLSizeMake(cfg.Hkv, n_tblocks, 1), MTLSizeMake(256, 1, 1));
       }
     });
-    lin(e, ob, y.Wo, op, T, D, qcols);
+    if (a8) lin8(e, ob, y.Wo8, op, T, D, qcols);
+    else lin(e, ob, y.Wo, op, T, D, qcols);
     // post-attention conv and the residual
     BufRef mi = mlp_in;
     if (fuse_on()) {  // post-attention conv + MLP attnres (+ the post norm) in one row kernel
@@ -876,7 +942,8 @@ struct Inkling {
     for (size_t i = 0; i < out_rows.size();) {
       size_t j = i + 1;
       while (j < out_rows.size() && out_rows[j] == out_rows[j - 1] + 1) j++;
-      lin(e, fin_b.at((size_t)out_rows[i] * D * 2), unembed, lg.at(i * (size_t)cfg.Vu * 4), (int)(j - i), cfg.Vu, D, true);
+      if (w8 & 2) lin8(e, fin_b.at((size_t)out_rows[i] * D * 2), unembed8, lg.at(i * (size_t)cfg.Vu * 4), (int)(j - i), cfg.Vu, D, true);
+      else lin(e, fin_b.at((size_t)out_rows[i] * D * 2), unembed, lg.at(i * (size_t)cfg.Vu * 4), (int)(j - i), cfg.Vu, D, true);
       i = j;
     }
     if (!out_rows.empty()) {

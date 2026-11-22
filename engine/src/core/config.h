@@ -104,6 +104,7 @@ constexpr double kBig = 1e18;
   X(ANE_A8D, Correctness, Approx, Flag, 0, "", 0, 1, "ANE split: int8 activations for down too (overflows on the laptop)") \
   X(Q4_NATIVE56, Correctness, Exact, Flag, 0, "", 0, 1, "mixed-width linears: keep native 5/6 bits instead of widening to 8 (both exact)") \
   X(QSA, Correctness, ModelDefined, Flag, 1, "", 0, 1, "Flash-Next QSA sparse-attention indexer (0: every attention layer dense)") \
+  X(INK_W8, Correctness, Approx, Atoi, 0, "3 in `fast`; 0 in `exact`", 0, 3, "Inkling 2 Mini: 8-bit copies (symmetric int8, half scale per 64) for decode / verify steps: 1 attention projections, 2 head, 3 both. M6 B=1 2k decode 23.4 -> 30.9 tok/s (16k 21.4 -> 27.6). Cost on ink1400 (paired vs exact): head dKL +0.00003 [+0.00001, +0.00005] (D10 pass); attention dKL +0.00146 [+0.00048, +0.00279] (D10 median fails, 1 material flip of 140)") \
   X(QSA_DENSE, Correctness, Approx, Atoi, 0, "", 0, 1, "Flash-Next: every row attends densely (deviation from the model's rule; A/B and timing)") \
   X(FN_ALLOW_LONG, Correctness, Approx, Flag, 0, "", 0, 1, "Flash-Next: allow contexts past the trained length") \
   X(NAX_GPU, Correctness, Exact, Flag, 1, "the GPU's Apple10 family (neural accelerators)", 0, 1, "force the NAX (M5+) or no-NAX code paths") \
@@ -591,7 +592,7 @@ inline const std::vector<PresetSet>& preset_exact() {
       {"KV8", "0"}, {"KV4", "0"}, {"ATTN_IQ", "0"}, {"W4A8", "0"}, {"QA8", "0"}, {"PF8", "0"}, {"MOE_QA8", "0"},
       {"GLM_A8", "0"}, {"GLM_ROUTER_BF16", "0"}, {"STATE_BF16", "0"}, {"ANE_UNITS", "0"}, {"QSA_DENSE", "0"},
       {"FN_ALLOW_LONG", "0"}, {"DS_A8", "0"}, {"DS_A8D", "0"}, {"DS_CED", "0"}, {"DS_ATTN_NAX", "0"}, {"G5_QA8", "0"},
-      {"G5_MMA_P16", "0"}, {"FN_ATTN_P16", "0"}, {"FN_ROUTER_BF16", "0"}};
+      {"G5_MMA_P16", "0"}, {"FN_ATTN_P16", "0"}, {"FN_ROUTER_BF16", "0"}, {"INK_W8", "0"}};
   return p;
 }
 // fast (user decision 21 Nov): exact plus only the options with no measurable cost on the machine class, which are
@@ -604,7 +605,8 @@ inline const std::vector<PresetSet>& preset_fast() {
       {"KV4", "0"}, {"W4A8", "0"}, {"QA8", "0"}, {"PF8", "0"}, {"MOE_QA8", "0"}, {"GLM_A8", "0"},
       {"GLM_ROUTER_BF16", "0"}, {"STATE_BF16", "0"}, {"ANE_UNITS", "0"}, {"QSA_DENSE", "0"}, {"FN_ALLOW_LONG", "0"},
       {"DS_A8", "0"}, {"DS_A8D", "0"}, {"DS_CED", "0"}, {"DS_ATTN_NAX", "0"}, {"G5_QA8", "0"}, {"G5_MMA_P16", "0"},
-      {"FN_ATTN_P16", "0"}, {"FN_ROUTER_BF16", "0"}};
+      {"FN_ATTN_P16", "0"}, {"FN_ROUTER_BF16", "0"},
+      {"INK_W8", "3"}};  // Inkling's 8-bit decode weights: the one fast-only option with a measured (non-zero) cost (registry row)
   return p;
 }
 // legacy: the defaults before 21 Nov (0.4.4's set: KV8, ATTN_IQ, W4A8, QA8 and PF8 by their old auto rules, MOE_QA8,

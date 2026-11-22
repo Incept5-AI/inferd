@@ -21,6 +21,22 @@ inline float tg_sum256(float v, threadgroup float* red, uint lane, uint sg) {
   return t;
 }
 
+// n sums at once (n <= 24): the same arithmetic as n tg_sum256 calls in a row (each value: simd_sum, then red[0..7]
+// added in order), with one barrier pair instead of n. red holds 8 n floats.
+inline void tg_sum256_n(thread float* v, int n, threadgroup float* red, uint lane, uint sg) {
+  for (int j = 0; j < n; j++) {
+    const float t = simd_sum(v[j]);
+    if (lane == 0) red[j * 8 + sg] = t;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (int j = 0; j < n; j++) {
+    float t = 0;
+    for (int i = 0; i < 8; i++) t += red[j * 8 + i];
+    v[j] = t;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
 // ---- embed: X[r] = embed_norm(embed[tok[r]]) (f32). One threadgroup of 256 per row.
 kernel void ink_embed(device const int* tok [[buffer(0)]], device const bfloat* E [[buffer(1)]],
                       device const bfloat* w [[buffer(2)]], device float* X [[buffer(3)]],
@@ -43,36 +59,44 @@ kernel void ink_attnres(device const float* B [[buffer(0)]], device const float*
                         constant InkRow& a [[buffer(4)]], uint r [[threadgroup_position_in_grid]],
                         uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
                         uint sg [[simdgroup_index_in_threadgroup]]) {
-  threadgroup float red[8];
-  const int ns = a.nb + 1;  // <= 6
+  // The reductions of all states (and then of all queries x states) are batched (tg_sum256_n): the same sums as one
+  // tg_sum256 each, so the same bits, with 2 barrier pairs instead of ns + Q ns.
+  threadgroup float red[8 * 24];
+  const int ns = a.nb + 1;  // <= 6, Q <= 4
   float inv[6];
   for (int i = 0; i < ns; i++) {
     device const float* s = i < a.nb ? B + (size_t)i * a.blk_stride + (size_t)r * a.D : P + (size_t)r * a.D;
     float ss = 0;
     for (int d = tid; d < a.D; d += 256) ss = fma(s[d], s[d], ss);
-    inv[i] = precise::rsqrt(tg_sum256(ss, red, lane, sg) / a.D + a.eps);
+    inv[i] = ss;
   }
+  tg_sum256_n(inv, ns, red, lane, sg);
+  for (int i = 0; i < ns; i++) inv[i] = precise::rsqrt(inv[i] / a.D + a.eps);
   const float scale = 1.f / precise::sqrt((float)a.D);
+  float sc[24];
   for (int q = 0; q < a.Q; q++) {
     device const float* qv = Qw + (size_t)q * a.D;
-    float sc[6];
-    float m = -INFINITY;
     for (int i = 0; i < ns; i++) {
       device const float* s = i < a.nb ? B + (size_t)i * a.blk_stride + (size_t)r * a.D : P + (size_t)r * a.D;
       float dt = 0;
       for (int d = tid; d < a.D; d += 256) dt = fma(qv[d], s[d] * inv[i], dt);
-      sc[i] = tg_sum256(dt, red, lane, sg) * scale;
-      m = max(m, sc[i]);
+      sc[q * ns + i] = dt;
     }
+  }
+  tg_sum256_n(sc, a.Q * ns, red, lane, sg);
+  for (int q = 0; q < a.Q; q++) {
+    thread float* c = sc + q * ns;
+    float m = -INFINITY;
+    for (int i = 0; i < ns; i++) { c[i] = c[i] * scale; m = max(m, c[i]); }
     float z = 0;
-    for (int i = 0; i < ns; i++) { sc[i] = precise::exp(sc[i] - m); z += sc[i]; }
-    for (int i = 0; i < ns; i++) sc[i] = sc[i] / z;
+    for (int i = 0; i < ns; i++) { c[i] = precise::exp(c[i] - m); z += c[i]; }
+    for (int i = 0; i < ns; i++) c[i] = c[i] / z;
     device float* o = O + (size_t)q * a.out_stride + (size_t)r * a.D;
     for (int d = tid; d < a.D; d += 256) {
       float acc = 0;
       for (int i = 0; i < ns; i++) {
         device const float* s = i < a.nb ? B + (size_t)i * a.blk_stride + (size_t)r * a.D : P + (size_t)r * a.D;
-        acc = fma(sc[i], s[d] * inv[i], acc);
+        acc = fma(c[i], s[d] * inv[i], acc);
       }
       o[d] = acc;
     }
@@ -136,6 +160,47 @@ INK_MV16("ink_mv16_m0", 0, 4)
 INK_MV16("ink_mv16_m2", 2, 4)
 INK_MV16("ink_mv16_r8_m0", 0, 8)
 INK_MV16("ink_mv16_r8_m2", 2, 8)
+
+// ---- `fast` preset (INK_W8, an approximation): 8-bit copies of the bf16 attention projections / the head, quantized
+// at load (symmetric int8, one half scale per 64 weights of a row: w ~ s q). Same shape and per-row expression as
+// ink_mv16 (lanes over K, 8 values each; acc += s (w0 . x0 + w1 . x1)), so verify rows still equal one-row decode.
+template <int MODE, int R>
+kernel void ink_mv8(device const bfloat* A [[buffer(0)]], device const char* W [[buffer(1)]],
+                    device void* Cv [[buffer(2)]], constant InkMv& p [[buffer(3)]], device const half* S [[buffer(4)]],
+                    uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                    uint lane [[thread_index_in_simdgroup]]) {
+  const int n = tg.y * 8 + sg, m0 = tg.x * R;
+  if (n >= p.N) return;
+  device const char* w = W + (size_t)n * p.K;
+  device const half* sc = S + (size_t)n * (p.K / 64);
+  float acc[R];
+  for (int i = 0; i < R; i++) acc[i] = 0;
+  for (int k = lane * 8; k < p.K; k += 256) {
+    const float4 w0 = float4(*(device const char4*)(w + k)), w1 = float4(*(device const char4*)(w + k + 4));
+    const float s = float(sc[k / 64]);
+    for (int i = 0; i < R; i++) {
+      if (m0 + i >= p.M) break;
+      device const bfloat* x = A + (size_t)(m0 + i) * p.lda + k;
+      const float4 x0 = float4(*(device const bfloat4*)x), x1 = float4(*(device const bfloat4*)(x + 4));
+      acc[i] = fma(s, dot(w0, x0) + dot(w1, x1), acc[i]);
+    }
+  }
+  for (int i = 0; i < R; i++) {
+    if (m0 + i >= p.M) break;
+    const float v = simd_sum(acc[i]);
+    if (lane != 0) continue;
+    const size_t o = (size_t)(m0 + i) * p.ldc + n;
+    if (MODE == 2) ((device float*)Cv)[o] = v;
+    else ((device bfloat*)Cv)[o] = bfloat(v);
+  }
+}
+#define INK_MV8(NAME, MODE, R)                                                                                      \
+  template [[host_name(NAME)]] kernel void ink_mv8<MODE, R>(device const bfloat*, device const char*, device void*, \
+                                                           constant InkMv&, device const half*, uint2, uint, uint);
+INK_MV8("ink_mv8_m0", 0, 4)
+INK_MV8("ink_mv8_m2", 2, 4)
+INK_MV8("ink_mv8_r8_m0", 0, 8)
+INK_MV8("ink_mv8_r8_m2", 2, 8)
 
 // ---- loop message gate (Inkling2LoopMessageGate), part 1: d[r] = Wd . [rms(h), rms(m)] (rank R, f32).
 kernel void ink_gate_down(device const float* H [[buffer(0)]], device const float* M [[buffer(1)]],
@@ -786,29 +851,39 @@ kernel void ink_attn_tile(device const float* Q [[buffer(0)]], device const floa
   }
 }
 
-// ---- loop gate mix, tiled: one thread per column, 16 rows per threadgroup (the rank-64 weights of a column are read
-// once per 16 rows). Same f32 fma order as ink_gate_mix (k ascending): bit-identical. grid (ceil(D / 256), ceil(T / 16)).
+// ---- loop gate mix, tiled: one thread per column, RT rows per threadgroup (the rank-64 weights of a column are read
+// once per RT rows). Same f32 fma order as ink_gate_mix (k ascending) for every RT: bit-identical. RT 16 (TW 256) for
+// prefill; RT 1 / 4 / 8 with 64-thread threadgroups for decode and verify steps (the 16-row form computed 16 rows of
+// fmas for a one-row step on 9 threadgroups). grid (ceil(D / TW), ceil(T / RT)).
+template <int RT, int TW>
 kernel void ink_gate_mix16(device const float* H [[buffer(0)]], device const float* M [[buffer(1)]],
                            device const float* Dd [[buffer(2)]], device const bfloat* Wf [[buffer(3)]],
                            device const bfloat* Wg [[buffer(4)]], device float* O [[buffer(5)]],
                            constant InkGate& a [[buffer(6)]], uint2 tg [[threadgroup_position_in_grid]],
                            uint tid [[thread_index_in_threadgroup]]) {
-  threadgroup float ds[16][64];
-  const int r0 = tg.y * 16, nr = min(16, a.T - r0), c = tg.x * 256 + tid;
-  for (int i = tid; i < 16 * a.R; i += 256) { const int rr = i / a.R, k = i % a.R; ds[rr][k] = rr < nr ? Dd[(size_t)(r0 + rr) * a.R + k] : 0.f; }
+  threadgroup float ds[RT][64];
+  const int r0 = tg.y * RT, nr = min(RT, a.T - r0), c = tg.x * TW + tid;
+  for (int i = tid; i < RT * a.R; i += TW) { const int rr = i / a.R, k = i % a.R; ds[rr][k] = rr < nr ? Dd[(size_t)(r0 + rr) * a.R + k] : 0.f; }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (c >= a.D) return;
-  float f[16], g[16];
-  for (int rr = 0; rr < 16; rr++) { f[rr] = 0; g[rr] = 0; }
+  float f[RT], g[RT];
+  for (int rr = 0; rr < RT; rr++) { f[rr] = 0; g[rr] = 0; }
   for (int k = 0; k < a.R; k++) {
     const float wf = float(Wf[(size_t)c * a.R + k]), wg = float(Wg[(size_t)c * a.R + k]);
-    for (int rr = 0; rr < 16; rr++) { f[rr] = fma(wf, ds[rr][k], f[rr]); g[rr] = fma(wg, ds[rr][k], g[rr]); }
+    for (int rr = 0; rr < RT; rr++) { f[rr] = fma(wf, ds[rr][k], f[rr]); g[rr] = fma(wg, ds[rr][k], g[rr]); }
   }
   for (int rr = 0; rr < nr; rr++) {
     const size_t i = (size_t)(r0 + rr) * a.D + c;
     O[i] = (1.f - precise::tanh(f[rr])) * H[i] + precise::tanh(g[rr]) * M[i];
   }
 }
+#define INK_GMIX(NAME, RT, TW)                                                                                      \
+  template [[host_name(NAME)]] kernel void ink_gate_mix16<RT, TW>(device const float*, device const float*,      \
+      device const float*, device const bfloat*, device const bfloat*, device float*, constant InkGate&, uint2, uint);
+INK_GMIX("ink_gate_mix16", 16, 256)
+INK_GMIX("ink_gate_mix_r1", 1, 64)
+INK_GMIX("ink_gate_mix_r4", 4, 64)
+INK_GMIX("ink_gate_mix_r8", 8, 64)
 
 // ---- relative-bias table for the tiled attention: B[r][h][dist] = rs[r][h] . projT[dist] (same f32 fma order as the
 // split kernel's inline bias). grid (rel_extent, T * H).
@@ -1049,7 +1124,7 @@ kernel void ink_rowfuse(device const T* X [[buffer(0)]], device const float* ST 
                         device float* Yf [[buffer(17)]], constant InkFuse& a [[buffer(18)]],
                         uint r [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
                         uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
-  threadgroup float red[8];
+  threadgroup float red[8 * 18];
   device float* p = P + (size_t)r * a.D;
   if (a.conv) {  // ink_post_conv, column by column
     const int loc = rloc[r];
@@ -1068,48 +1143,60 @@ kernel void ink_rowfuse(device const T* X [[buffer(0)]], device const float* ST 
   }
   if (a.copy_off >= 0)
     for (int c = tid; c < a.D; c += 256) B[(size_t)a.copy_off + (size_t)r * a.D + c] = p[c];
-  // ink_attnres
-  const int ns = a.nb + 1;
+  // ink_attnres, then the norms: the reductions batched (tg_sum256_n, the same sums as one tg_sum256 each, so the
+  // same bits): 3 barrier pairs instead of ns + Q (ns + 1).
+  const int ns = a.nb + 1;  // <= 6, Q <= 3
   float inv[6];
   for (int i = 0; i < ns; i++) {
     device const float* s = i < a.nb ? B + (size_t)i * a.blk_stride + (size_t)r * a.D : p;
     float ss = 0;
     for (int d = tid; d < a.D; d += 256) ss = fma(s[d], s[d], ss);
-    inv[i] = precise::rsqrt(tg_sum256(ss, red, lane, sg) / a.D + a.eps);
+    inv[i] = ss;
   }
+  tg_sum256_n(inv, ns, red, lane, sg);
+  for (int i = 0; i < ns; i++) inv[i] = precise::rsqrt(inv[i] / a.D + a.eps);
   const float scale = 1.f / precise::sqrt((float)a.D);
+  float sc[18];
   for (int q = 0; q < a.Q; q++) {
     device const float* qv = Qw + (size_t)q * a.D;
-    float sc[6];
-    float m = -INFINITY;
     for (int i = 0; i < ns; i++) {
       device const float* s = i < a.nb ? B + (size_t)i * a.blk_stride + (size_t)r * a.D : p;
       float dt = 0;
       for (int d = tid; d < a.D; d += 256) dt = fma(qv[d], s[d] * inv[i], dt);
-      sc[i] = tg_sum256(dt, red, lane, sg) * scale;
-      m = max(m, sc[i]);
+      sc[q * ns + i] = dt;
     }
+  }
+  tg_sum256_n(sc, a.Q * ns, red, lane, sg);
+  float ov[3][9];  // D <= 2304
+  float ssq[3];
+  for (int q = 0; q < a.Q; q++) {
+    thread float* c = sc + q * ns;
+    float m = -INFINITY;
+    for (int i = 0; i < ns; i++) { c[i] = c[i] * scale; m = max(m, c[i]); }
     float z = 0;
-    for (int i = 0; i < ns; i++) { sc[i] = precise::exp(sc[i] - m); z += sc[i]; }
-    for (int i = 0; i < ns; i++) sc[i] = sc[i] / z;
-    float ov[9];  // D <= 2304
+    for (int i = 0; i < ns; i++) { c[i] = precise::exp(c[i] - m); z += c[i]; }
+    for (int i = 0; i < ns; i++) c[i] = c[i] / z;
     float ss = 0;
     for (int d = tid, k = 0; d < a.D; d += 256, k++) {
       float acc = 0;
       for (int i = 0; i < ns; i++) {
         device const float* s = i < a.nb ? B + (size_t)i * a.blk_stride + (size_t)r * a.D : p;
-        acc = fma(sc[i], s[d] * inv[i], acc);
+        acc = fma(c[i], s[d] * inv[i], acc);
       }
-      ov[k] = acc;
+      ov[q][k] = acc;
       if (a.write_o) O[(size_t)q * a.out_stride + (size_t)r * a.D + d] = acc;
       ss = fma(acc, acc, ss);
     }
-    if (a.norm) {  // ink_rmsnorm of output q with gamma q
-      const float rs = precise::rsqrt(tg_sum256(ss, red, lane, sg) / a.D + a.eps);
+    ssq[q] = ss;
+  }
+  if (a.norm) {  // ink_rmsnorm of output q with gamma q
+    tg_sum256_n(ssq, a.Q, red, lane, sg);
+    for (int q = 0; q < a.Q; q++) {
+      const float rs = precise::rsqrt(ssq[q] / a.D + a.eps);
       device const bfloat* w = q == 0 ? g0 : q == 1 ? g1 : g2;
       device bfloat* Yb = q == 0 ? Y0 : q == 1 ? Y1 : Y2;
       for (int d = tid, k = 0; d < a.D; d += 256, k++) {
-        const float y = float(w[d]) * (ov[k] * rs);
+        const float y = float(w[d]) * (ov[q][k] * rs);
         Yb[(size_t)r * a.D + d] = bfloat(y);
         if (q == 0 && a.norm_f32) Yf[(size_t)r * a.D + d] = y;
       }
