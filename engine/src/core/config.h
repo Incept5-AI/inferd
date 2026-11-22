@@ -214,6 +214,8 @@ constexpr double kBig = 1e18;
   X(WXA16P_NSG, Experiment, None, Atoi, 4, "", 4, 8, "wxa16 prefill simdgroups (64-row tile: 4/8)") \
   X(WXA16_STAGE, Experiment, None, Atoi, 0, "", 0, 8, "wxa16 4-bit: stage KS groups of raw codes in threadgroup memory (0 = read the tensor from device memory)") \
   X(WXA16_TILED, Experiment, None, Atoi, 0, "", 0, 8, "prototype: move the target's 4-bit linears tile-major at load (memory neutral after a one-matrix scratch) and run every GEMM on them through wxa16t with this many simdgroups (tiles) per threadgroup (1/2/4/8); exact preset only") \
+  X(WXA16T_PTM, Experiment, None, Atoi, 64, "", 16, 64, "tile-major prefill: row tile for M > 16 (16 = the decode tile, 32, 64)") \
+  X(WXA16T_PNSG, Experiment, None, Atoi, 4, "", 4, 8, "tile-major prefill: simdgroups (tiles) per threadgroup") \
   X(WXA16_SPLIT, Perf, None, Atoi, -1, "", -1, 16, "wxa16 split-K: -1 by shape (tiles < 3 x cores), else forced") \
   X(QMV_MAX, Perf, None, Atoi, 2, "", -kBig, kBig, "rows up to which qmv4/qmv8 run (R >= 4 spills registers)") \
   X(QMV_ROWS, Perf, None, Atoi, 2, "", -kBig, kBig, "rows per qmv dispatch") \

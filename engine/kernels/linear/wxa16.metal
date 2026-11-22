@@ -184,13 +184,13 @@ kernel void tile_repack(device const uint4* src [[buffer(0)]], device uint4* dst
 // straight from device memory into a 16 x 32 x 64 matmul2d (one simdgroup), same epilogue and group order as
 // wxa16_gemm<32, MODE, 4, 1> (so the same bits as that instance, by construction of the op shape).
 // grid (ceil(M/16), ceil(N/32 / NSG), S), 32 * NSG threads.
-template <int MODE, int NSG>
+template <int MODE, int NSG, int TM = 16>
 kernel void wxa16t_gemm(device const bfloat* A [[buffer(0)]], device const uchar* Wq [[buffer(1)]],
                         device const bfloat* S [[buffer(2)]], device const bfloat* B [[buffer(3)]],
                         device const float* XS [[buffer(5)]], device void* Cv [[buffer(6)]],
                         constant Wxa16Args& p [[buffer(7)]], uint3 tg [[threadgroup_position_in_grid]],
                         uint sg [[simdgroup_index_in_threadgroup]]) {
-  constexpr int TM = 16, TN = 32;
+  constexpr int TN = 32;
   const int M = p.M, N = p.N, K = p.K, kg = K / G;
   const int t = tg.y * NSG + sg;
   if (t * TN >= N) return;
@@ -242,3 +242,11 @@ kernel void copy_u4(device const uint4* src [[buffer(0)]], device uint4* dst [[b
                     uint gid [[thread_position_in_grid]]) {
   if (gid < n) dst[gid] = src[gid];
 }
+
+// Prefill row tiles on the tile-major layout (TM 32 / 64 rows per simdgroup; the weight block is read once per row tile).
+#define WXTP(TM, MODE, NSG)                                                                                             \
+  template [[host_name("w4a16t" #TM "_s" #NSG "_m" #MODE)]] kernel void wxa16t_gemm<MODE, NSG, TM>(                     \
+      device const bfloat*, device const uchar*, device const bfloat*, device const bfloat*, device const float*,  \
+      device void*, constant Wxa16Args&, uint3, uint);
+WXTP(32, 0, 4) WXTP(32, 1, 4) WXTP(32, 2, 4) WXTP(64, 0, 4) WXTP(64, 1, 4) WXTP(64, 2, 4)
+WXTP(32, 0, 8) WXTP(32, 1, 8) WXTP(32, 2, 8) WXTP(64, 0, 8) WXTP(64, 1, 8) WXTP(64, 2, 8)

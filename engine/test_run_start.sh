@@ -92,7 +92,7 @@ chmod +x $T/venv/bin/python
 R=$E/run.sh SOCK1=$T/run/inferd-$P1.sock
 
 # --- the sizing from memory (docs/MACHINES.md), each tier and its edges
-for ram want spill in 32 "16 1024 0 8 32768" 64 47 "16 1024 0 8 32768" 64 48 "16 1024 0 30 147456" 96 \
+for ram want spill in 32 "16 512 0 8 32768" 64 47 "16 512 0 8 32768" 64 48 "16 1024 0 30 147456" 96 \
                       64 "16 1024 0 30 147456" 96 127 "16 1024 0 30 147456" 96 128 "16 1024 24 30 147456" 96 \
                       255 "16 1024 24 30 147456" 96 256 "64 2048 140 192 262144" off 512 "64 2048 140 192 262144" off; do
   out=$(INFERD_RAM_GB=$ram $R start --port $P1 --model 27b --dry-run 2>&1); rc=$?
@@ -311,7 +311,7 @@ out=$(INFERD_RAM_GB=32 $R start --model 27b --port $P1 --spill off 2>&1); rc=$?
 check "named start comes up" eval '(( rc == 0 )) && has "up on 127.0.0.1:$P1"'
 check "named start reports its sizing" eval 'has "sized for a 32 GB Mac: agents 16, KV auto, snapshots 8, max context 32768"'
 rec=$(<$REC/inferd-inferd-$P1.sock.txt 2>/dev/null)
-check "engine got the dry run's arguments" eval '[[ ${${(f)rec}[1]} == "argv $M/Qwen3.8-27B-4bit $SOCK1 16 1024 0 8 32768" && $dry == *" ./build/inferd $M/Qwen3.8-27B-4bit $SOCK1 16 1024 0 8 32768" ]]'
+check "engine got the dry run's arguments" eval '[[ ${${(f)rec}[1]} == "argv $M/Qwen3.8-27B-4bit $SOCK1 16 512 0 8 32768" && $dry == *" ./build/inferd $M/Qwen3.8-27B-4bit $SOCK1 16 512 0 8 32768" ]]'
 check "engine got the drafter and no SSD tier" eval '[[ ${${(f)rec}[2]} == "env DRAFT=$M/Qwen3.8-27B-DFlash2 MTP=unset SPILL_DIR= SPILL_GIB=unset" ]]'
 check "front end got the model, socket and port" eval '[[ $(<$REC/serve-$P1.txt) == "-I frontend/serve.py --model $M/Qwen3.8-27B-4bit --socket $SOCK1 --host 127.0.0.1 --port $P1" ]]'
 out=$($R status $P1 2>&1); rc=$?;  check "status after a named start exits 0" test $rc -eq 0

@@ -441,6 +441,16 @@ struct LinearOps : route::RoutePolicy {
     struct { int M, K; } xa{M, W.K};
     e.k("wxa16_xsum").buf(0, A).buf(1, wxp_xs).args(2, xa);
     e.threads(S3(kg * 32, M), S3(256));
+    static const int ptm = knob::i(KN::WXA16T_PTM), pnsg = knob::i(KN::WXA16T_PNSG);
+    if (M > 16 && ptm > 16) {  // prefill-sized steps: larger row tiles (bits differ from the 16-row tile; prefill only)
+      const int TM = ptm >= 64 ? 64 : 32, PN = pnsg >= 8 ? 8 : 4, ptg = (W.N / 32 + PN - 1) / PN;
+      struct { int M, N, K, gps, split; } pa{M, W.N, W.K, kg, 1};
+      char pn[32];
+      snprintf(pn, sizeof pn, "w4a16t%d_s%d_m%d", TM, PN, mode);
+      e.k(pn).buf(0, A).buf(1, W.wq).buf(2, W.s).buf(3, W.b).buf(5, wxp_xs).buf(6, C).args(7, pa);
+      e.groups(S3((M + TM - 1) / TM, ptg, 1), S3(32 * PN));
+      return;
+    }
     const int NSG = wx_tiled >= 8 ? 8 : wx_tiled >= 4 ? 4 : wx_tiled >= 2 ? 2 : 1;
     const int tgs = (W.N / 32 + NSG - 1) / NSG;
     int S = 1;  // by shape only

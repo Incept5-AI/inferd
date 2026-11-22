@@ -34,7 +34,7 @@
 # front end's limits.
 # VISION=1 when the server will take images: auto KV sizing then leaves ~1 GiB (budgets <= 64 GiB) for the front end's
 # MLX vision tower; without it, image work on a full 32-64 GB machine can hit a GPU out-of-memory step failure.
-# Small machines: kv_gib 0 sizes the pool from what is left. 32 GB (M6): `run.sh 8300 16 1024 0 8 32768` with DRAFT
+# Small machines: kv_gib 0 sizes the pool from what is left. 32 GB (M6): `run.sh 8300 16 512 0 8 32768` with DRAFT
 # set and SPILL_DIR on (the drafter wins there: 1 stream 39 vs 9.5 tok/s, 16 agents x 8k 89 vs 64; README "Sizing").
 # M3/M4 (no neural accelerators): keep the drafter on for 1-8 agents (1.3-1.7x); at 16 agents on and off are level in
 # total throughput (M4 Pro 4k, 2 trials each: 74 / 68 vs 64 / 68 tok/s), and DRAFT unset halves the first-token wait.
@@ -55,7 +55,9 @@ need() {  # a check that stops a start; a dry run reports it and goes on
 }
 sizing() {  # RAM GB -> RUNNING STEP KV SNAPS MAXCTX, SPILL_DEF (SSD tier GiB, 0 none), SIZING (docs/MACHINES.md)
   if (( $1 < 48 )); then  # Mac mini M6, 32 GB: run.sh's own 32 GB line, auto KV beside the drafter, the SSD tier on
-    RUNNING=16 STEP=1024 KV=0 SNAPS=8 MAXCTX=32768 SPILL_DEF=64 SIZING="32 GB Mac"
+    # step 512 (q27-single, 21 Nov, M6, exact): server prefill 4k/16k/32k 269/257/245 -> 312/289/268 tok/s, decode
+    # unchanged; quick64 16 x 16k prime 1,038 -> 940 s, rounds level (results/q27-single-2026-11-21)
+    RUNNING=16 STEP=512 KV=0 SNAPS=8 MAXCTX=32768 SPILL_DEF=64 SIZING="32 GB Mac"
   elif (( $1 < 128 )); then  # Mac mini M5 Pro, 64 GB: its README row with auto KV (as its measured fleets ran)
     RUNNING=16 STEP=1024 KV=0 SNAPS=30 MAXCTX=147456 SPILL_DEF=96 SIZING="64 GB Mac"
   elif (( $1 < 256 )); then  # MacBook Pro M5 Max, 128 GB: "as the M5 Pro row", with its explicit 24 GiB pool
