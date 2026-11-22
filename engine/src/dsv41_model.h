@@ -289,6 +289,8 @@ struct Dsv41 {
   void load(const std::string& tables_json, int max_rows_) {
     c.parse(ck.config);
     max_rows = max_rows_;
+    if (knob::on(KN::DS_CONE))  // the cone's rows (window + (layers - 1 - mid) x (window - 1)) must fit a step
+      max_rows = std::max(max_rows, c.window + (c.layers - 1 - c.layers / 2) * (c.window - 1));
     H = c.hidden; D = c.head_dim; NH = c.heads; V = c.vocab; IH = c.idx_heads; DI = c.idx_dim; KSEL = c.idx_topk;
     const std::string P = "language_model.";
     json::Value tj = json::parse(Checkpoint::slurp(tables_json));

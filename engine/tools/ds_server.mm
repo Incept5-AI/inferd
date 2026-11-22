@@ -4,6 +4,9 @@
 // up to step_tokens rows a step), greedy or host-sampled tokens (temperature / top_p / top_k / seed), stop ids,
 // max_tokens, cancel. No prefix cache, speculation (DSpark), structured output or logprobs yet: "vocab" is accepted and
 // ignored, other ops answer an error.
+// p20-ds (21 Nov): greedy steps take GPU picks (no logits copy); DS_CONE marks a prompt's last chunk (prompt_end);
+// DS_DSPARK=K: a greedy request decoding alone runs DSpark rounds (draft, verify up to K drafts, keep the matching
+// prefix + the target's token): its output is identical to plain decoding.
 // usage: ds_server MODEL_DIR SOCKET TABLES_JSON [max_running=32] [step_tokens=2048] [max_ctx=131072]
 #include <poll.h>
 #include <sys/socket.h>
@@ -15,6 +18,7 @@
 #include <memory>
 #include <random>
 #include "../src/dsv41_model.h"
+#include "../src/models/dsv41/dspark.h"
 
 struct Req {
   uint64_t id = 0;
@@ -67,6 +71,10 @@ int main(int argc, char** argv) {
     Dsv41 m(g, ck);
     const double t0 = CFAbsoluteTimeGetCurrent();
     m.load(argv[3], step_tokens + max_running);
+    const int dspark_k = knob::i(KN::DS_DSPARK);
+    std::unique_ptr<DsDraft> dr;
+    if (dspark_k > 0) { dr = std::make_unique<DsDraft>(m); dr->load(); }
+    size_t sp_rounds = 0, sp_acc = 0;
     printf("ds_server: deepseek_v41 loaded in %.1f s; max_running %d, step_tokens %d, max_ctx %d\n",
            CFAbsoluteTimeGetCurrent() - t0, max_running, step_tokens, max_ctx);
     fflush(stdout);
@@ -191,10 +199,47 @@ int main(int argc, char** argv) {
           } else {
             r->seq = std::make_unique<DsSeq>();
             m.init_seq(*r->seq, std::max((int)r->prompt.size() + r->max_tokens + 8, std::min(max_ctx, seq_cap)));
+            if (dr) dr->init_seq(*r->seq);
           }
           running.push_back(std::move(r));
         }
         if (running.empty()) continue;
+        // emit one generated token of r (stop ids and max_tokens end it)
+        auto emit = [&](Req& r, int t) {
+          r.out.push_back(t);
+          const bool stop = std::find(r.stop.begin(), r.stop.end(), t) != r.stop.end();
+          if (!stop) {  // a stop id is not a token of the reply: it goes in the done event (as tools/server.mm)
+            char b[96];
+            snprintf(b, sizeof b, "{\"id\":%llu,\"t\":[%d]}", (unsigned long long)r.id, t);
+            send(b);
+          }
+          if (stop || (int)r.out.size() >= r.max_tokens) {
+            if (stop) { r.out.pop_back(); r.stop_tok = t; }
+            done(r, stop ? "stop" : "length");
+            r.finished = true;
+          }
+        };
+        if (dr && running.size() == 1 && waiting.empty()) {  // DSpark round: one greedy request decoding alone
+          Req& r = *running.front();
+          const int k = std::min({dspark_k, dr->W, r.max_tokens - (int)r.out.size() - 1});
+          if (r.done_pref == (int)r.prompt.size() && r.temp <= 0 && k > 0) {
+            DsSeq& s = *r.seq;
+            const int anchor = r.out.back(), P = s.pos;
+            int d[8], pk[8];
+            dr->draft(s, anchor, P, d);
+            std::vector<Dsv41::Item> vi{{&s, {anchor}, true}};
+            for (int j = 0; j < k; j++) vi[0].toks.push_back(d[j]);
+            m.step(vi, nullptr, pk);
+            int a = 0;
+            while (a < k && d[a] == pk[a]) a++;
+            m.verify_keep(s, P, a + 1);
+            dr->ingest(s, 0, P, a + 1);
+            sp_rounds++; sp_acc += a;
+            for (int j = 0; j <= a && !r.finished; j++) emit(r, j < a ? d[j] : pk[a]);
+            if (r.finished) { retire(r); running.clear(); }
+            continue;
+          }
+        }
         // one step: decode rows first, then prefill chunks up to the budget
         std::vector<Dsv41::Item> items;
         std::vector<Req*> who;
@@ -204,7 +249,8 @@ int main(int argc, char** argv) {
         for (auto& r : running) {
           if (r->done_pref == (int)r->prompt.size() || budget <= 0) continue;
           const int k = std::min(budget, (int)r->prompt.size() - r->done_pref);
-          items.push_back({r->seq.get(), std::vector<int>(r->prompt.begin() + r->done_pref, r->prompt.begin() + r->done_pref + k)});
+          items.push_back({r->seq.get(), std::vector<int>(r->prompt.begin() + r->done_pref, r->prompt.begin() + r->done_pref + k), false,
+                           r->done_pref + k == (int)r->prompt.size()});
           who.push_back(r.get());
           budget -= k;
         }
@@ -229,7 +275,18 @@ int main(int argc, char** argv) {
           }
           m.pf_next = std::move(next);
         }
-        m.step(items, logits.data());
+        bool greedy = true;
+        for (Req* q : who) greedy = greedy && q->temp <= 0;
+        std::vector<int> picks(items.size());
+        if (greedy) m.step(items, nullptr, picks.data());  // GPU argmax, no logits copy
+        else m.step(items, logits.data());
+        if (dr)  // DSpark context: the last rows of every prompt chunk (taps rows follow the items' rows at the step's end)
+          for (size_t i = 0, r0 = 0; i < items.size(); r0 += m.rows_out[i], i++) {
+            Req& q = *who[i];
+            if (q.done_pref >= (int)q.prompt.size() || (m.cone_mid > 0 && !items[i].prompt_end)) continue;
+            const int n = m.rows_out[i], kk = std::min(n, 128), end = q.done_pref + (int)items[i].toks.size();
+            dr->ingest(*q.seq, (int)r0 + n - kk, end - kk, kk);
+          }
         for (size_t i = 0; i < items.size(); i++) {
           Req& r = *who[i];
           if (r.done_pref < (int)r.prompt.size()) {
@@ -238,19 +295,7 @@ int main(int argc, char** argv) {
             if (!r.snap) r.snap = std::make_unique<DsSnap>();
             m.snapshot(*r.seq, *r.snap);  // the prompt's end: where the next turn of this conversation resumes
           }
-          const int t = sample(logits.data() + i * (size_t)m.V, m.V, r);
-          r.out.push_back(t);
-          const bool stop = std::find(r.stop.begin(), r.stop.end(), t) != r.stop.end();
-          if (!stop) {  // a stop id is not a token of the reply: it goes in the done event (as tools/server.mm)
-            char b[96];
-            snprintf(b, sizeof b, "{\"id\":%llu,\"t\":[%d]}", (unsigned long long)r.id, t);
-            send(b);
-          }
-          if (stop || (int)r.out.size() >= r.max_tokens) {
-            if (stop) { r.out.pop_back(); r.stop_tok = t; }
-            done(r, stop ? "stop" : "length");
-            r.finished = true;
-          }
+          emit(r, greedy ? picks[i] : sample(logits.data() + i * (size_t)m.V, m.V, r));
         }
         for (auto it = running.begin(); it != running.end();) {
           if ((*it)->finished) { retire(**it); it = running.erase(it); } else ++it;
