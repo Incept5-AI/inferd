@@ -160,6 +160,64 @@ int main(int argc, char** argv) {
     printf("gqreal: %d calls differ\n", bad_calls);
     return 0;
   }
+  if (cmd == "experts") {
+    // ink_test experts MODEL TOKS B NGEN [PREFIX]: prices a grouped expert GEMV. The first B sequences (PREFIX tokens
+    // each) decode NGEN greedy steps together; every layer application's top-k ids are dumped. Prints the mean number
+    // of distinct experts per application (a) across the B rows of one step (multi-agent decode) and (b) over w
+    // consecutive tokens of one sequence (a w-row verify block), against the K x rows a per-row GEMV reads.
+    auto seqs = read_toks(argv[3]);
+    const int B = atoi(argv[4]), NG = atoi(argv[5]);
+    const int P = argc > 6 ? std::min(atoi(argv[6]), (int)seqs[0].size()) : (int)seqs[0].size();
+    Inkling m(g, ck, max_tokens, B, B, P + NG + 64);
+    const int A = m.cfg.napps(), K = m.cfg.K, E = m.cfg.E, Vu = m.cfg.Vu;
+    m.idx_dump = m.c.scratch((size_t)A * max_tokens * K * 4);
+    std::vector<int> nxt(B), pos(B, P), sl(B), ones(B, 1), rows(B);
+    auto argmax = [&](const float* l) { int a = 0; for (int v = 1; v < Vu; v++) if (l[v] > l[a]) a = v; return a; };
+    for (int b = 0; b < B; b++) {
+      m.zero_slot(b);
+      for (int p0 = 0; p0 < P; p0 += max_tokens) {
+        const int n = std::min(max_tokens, P - p0);
+        m.set_step(std::vector<int>(seqs[b].begin() + p0, seqs[b].begin() + p0 + n), {p0}, {n}, {b});
+        m.run(p0 + n == P ? std::vector<int>{n - 1} : std::vector<int>{});
+      }
+      nxt[b] = argmax(m.logits.ptr<float>());
+      sl[b] = b; rows[b] = b;
+    }
+    std::vector<int> dump((size_t)NG * A * B * K);  // [step][app][b][k]
+    for (int i = 0; i < NG; i++) {
+      m.set_step(nxt, pos, ones, sl);
+      m.run(rows);
+      memcpy(dump.data() + (size_t)i * A * B * K, m.idx_dump.ptr<int>(), (size_t)A * B * K * 4);  // app stride = T*K = B*K
+      for (int b = 0; b < B; b++) { nxt[b] = argmax(m.logits.ptr<float>() + (size_t)b * Vu); pos[b]++; }
+    }
+    auto at = [&](int i, int a, int b, int k) { return dump[(((size_t)i * A + a) * B + b) * K + k]; };
+    auto fp4 = [&](int a) { const int l = a < m.cfg.L ? a : m.cfg.core_start + (a - m.cfg.L) % m.cfg.nloop(); return l < 20; };
+    // (a) across rows
+    for (int nb = 2; nb <= B; nb *= 2) {
+      double d = 0, d4 = 0; int n = 0, n4 = 0;
+      for (int i = 0; i < NG; i++)
+        for (int a = 0; a < A; a++) {
+          std::vector<char> seen(E, 0); int c = 0;
+          for (int b = 0; b < nb; b++) for (int k = 0; k < K; k++) if (!seen[at(i, a, b, k)]++) c++;
+          d += c; n++; if (fp4(a)) { d4 += c; n4++; }
+        }
+      printf("rows %d: %.2f distinct experts per application of %d (%.0f%% of a per-row read; NVFP4 apps %.2f)\n", nb,
+             d / n, nb * K, 100. * d / n / (nb * K), d4 / n4);
+    }
+    // (b) consecutive tokens of one sequence
+    for (int w = 2; w <= 8; w++) {
+      double d = 0; int n = 0;
+      for (int b = 0; b < B; b++)
+        for (int i = 0; i + w <= NG; i++)
+          for (int a = 0; a < A; a++) {
+            std::vector<char> seen(E, 0); int c = 0;
+            for (int j = 0; j < w; j++) for (int k = 0; k < K; k++) if (!seen[at(i + j, a, b, k)]++) c++;
+            d += c; n++;
+          }
+      printf("verify block of %d tokens: %.2f distinct of %d (%.0f%%)\n", w, d / n, w * K, 100. * d / n / (w * K));
+    }
+    return 0;
+  }
   if (cmd == "batch") {
     // ink_test batch MODEL TOKS CHUNK [NDEC]: every sequence prefilled alone (slot 0), then all together in shared steps
     // (one slot each, CHUNK rows per sequence per step), then NDEC decode steps of fixed tokens alone vs together. The

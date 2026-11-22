@@ -92,6 +92,76 @@ struct InkDepth {
   }
 };
 
+// Joint depth (IDEAS #50, 22 Nov): one decision per step for every decoding request together. On a bandwidth-limited
+// box each verify row adds its own experts' bytes to a step that all decoding requests share, so a per-request
+// controller (above) cannot see what its drafts cost the others (M6, 4 agents: prose drafted 29-31 vs 46 tok/s plain).
+// The step's tokens are E = sum_i E_i(k_i) (each request's own acceptance rates, InkDepth::rate); its time is the
+// measured decode-only step time at nd decoding requests and R = nd + sum k_i rows, plus the drafter pass (measured
+// by drafting requests and depth). Rows are added greedily by the largest marginal expected token (optimal for a cost
+// that depends on R only) and the best E / T seen is kept. Every 8th step probes one row past the best.
+struct InkJoint {
+  static constexpr int NR = 9, KM = 7;
+  double st[NR][NR] = {}, sn[NR][NR] = {};  // decode-only step time [nd][R]
+  double dt[NR][KM + 1] = {}, dn[NR][KM + 1] = {};  // drafter pass [requests][depth]
+  int nstep = 0;
+  static void robust(double& t, double& n, double s) { t = n > 0 ? (s < t ? 0.5 * t + 0.5 * s : 0.9 * t + 0.1 * s) : s; n += 1; }
+  void step_seen(int nd, int R, double s) { if (nd > 0 && nd < NR && R < NR) robust(st[nd][R], sn[nd][R], s); }
+  void draft_seen(int n, int k, double s) { if (n > 0 && n < NR && k > 0 && k <= KM) robust(dt[n][k], dn[n][k], s); }
+  // a line through the measured points of row tab[a][*] (x from lo..hi), else the default
+  static double line(const double* t, const double* tn, int lo, int hi, int x, double def0, double defslope) {
+    if (tn[x] > 0) return t[x];
+    double n = 0, sx = 0, sy = 0, sxx = 0, sxy = 0;
+    for (int j = lo; j <= hi; j++) if (tn[j] > 0) { n++; sx += j; sy += t[j]; sxx += j * j; sxy += j * t[j]; }
+    if (n == 0) return def0 + defslope * (x - lo);
+    if (n == 1 || n * sxx - sx * sx == 0) return sy / n + defslope * (x - sx / n);
+    double b = (n * sxy - sx * sy) / (n * sxx - sx * sx);
+    if (b < 0.25 * defslope) b = 0.25 * defslope;
+    return std::max(1e-4, (sy - b * sx) / n + b * x);
+  }
+  double step_t(int nd, int R) const {
+    // default slope per extra row: a third of a one-row step (M6: ~16 of 48 ms)
+    const double base = sn[nd][nd] > 0 ? st[nd][nd] : (sn[1][1] > 0 ? st[1][1] * (1 + 0.4 * (nd - 1)) : 0.05 * (1 + 0.4 * (nd - 1)));
+    const double slope = (sn[1][1] > 0 ? st[1][1] : 0.05) / 3;
+    return line(st[nd], sn[nd], nd, NR - 1, R, base, slope);
+  }
+  double draft_t(int n, int k) const {
+    if (!k) return 0;
+    const double base = 0.25 * step_t(n, n);
+    return line(dt[n], dn[n], 1, KM, k, base, 0.1 * base);
+  }
+  // ks[i]: depth for request i (rates from d[i]); rows: the step's row budget (nd + sum k <= rows)
+  // ndec: decoding requests in the step (>= d.size(): sampled requests decode without drafts)
+  std::vector<int> choose(const std::vector<const InkDepth*>& d, int ndec, int Kmax, int rows, bool explore = true) {
+    const int nd = (int)d.size();
+    std::vector<int> k(nd, 0), best(nd, 0);
+    if (nd <= 0 || ndec >= NR) return best;
+    std::vector<double> pr(nd, 1.0);
+    double E = ndec, bestv = E / step_t(ndec, ndec);
+    int R = ndec, kmax = 0, bestR = ndec;
+    std::vector<std::vector<int>> path;
+    for (;;) {
+      int bi = -1; double bm = 0;
+      for (int i = 0; i < nd; i++) {
+        if (k[i] >= Kmax || R >= rows) continue;
+        const double m = pr[i] * d[i]->rate(k[i] + 1);
+        if (m > bm) { bm = m; bi = i; }
+      }
+      if (bi < 0) break;
+      pr[bi] *= d[bi]->rate(k[bi] + 1);
+      k[bi]++; R++; E += bm; kmax = std::max(kmax, k[bi]);
+      path.push_back(k);
+      const double v = E / (step_t(ndec, R) + draft_t(nd, kmax));
+      if (v > bestv) { bestv = v; best = k; bestR = R; }
+    }
+    // exploration: every 8th step one row past the best (so the next R's time is measured, not extrapolated)
+    if (explore && nstep++ % 8 == 7) {
+      const int idx = bestR - ndec;  // path[idx] is one row past best
+      if (idx < (int)path.size()) best = path[idx];
+    }
+    return best;
+  }
+};
+
 struct InkDraft {
   Inkling& m;
   Gpu& g;

@@ -98,7 +98,7 @@ struct Inkling {
   // scratch
   BufRef blocks, h0, h1, pre_h, prev_blk, prev_h, aout, msg, gated, mlp_in, resid, ymoe;
   BufRef xq, xk, xv, xm, xmf, Gq, Gk, Gv, qf, rs, ob, op;
-  BufRef idx, wt, xs, gu, hh, ye, offs, perm, inv;
+  BufRef grp, idx, wt, xs, gu, hh, ye, offs, perm, inv;
   BufRef fin_b, logits, rlog, apart, tblocks, srows, qp;
   BufRef gcat[3], dd3[3];  // loop gates: one scratch per q / k / v chain (they run side by side)
   int n_tblocks = 0, n_srows = 0;
@@ -302,7 +302,7 @@ struct Inkling {
     Gq = b(T * L[0].nq); Gk = b(T * (cfg.Hkv * cfg.Dh + 32)); Gv = b(T * (cfg.Hkv * cfg.Dh + 32));
     qf = f((T + 16) * cfg.H * cfg.Dh);  // + 16 rows: ink_attn_tile reads whole 8-row tiles
     rs = f(T * cfg.H * cfg.Dr); ob = b(T * cfg.H * cfg.Dh); op = b(T * D);
-    idx = i(R); wt = f(R); xs = b(R * D); gu = b(R * 2 * cfg.I); hh = b(R * cfg.I); ye = b(R * D);
+    grp = i(1 + 10 * 64); idx = i(R); wt = f(R); xs = b(R * D); gu = b(R * 2 * cfg.I); hh = b(R * cfg.I); ye = b(R * D);
     offs = i(cfg.E + 1); perm = i(R); inv = i(R);
     fin_b = b(T * D);
     for (int k = 0; k < 3; k++) { gcat[k] = f(T * 2 * D); dd3[k] = f(T * cfg.rank); }
@@ -551,6 +551,17 @@ struct Inkling {
         .args(15, sstr).args(16, one).args(17, bshape).args(18, lstr).args(19, rstr);
     e.groups(MTLSizeMake(1, (N + 7) / 8, B), MTLSizeMake(32, 2, 1));
   }
+  // grouped expert GEMV (kernels/model/inkling.metal ink_ggv): grp from ink_group; R pairs bound the distinct experts
+  void ggv_mv(Enc& e, const BufRef& x, int ldx, int xdiv, const Experts& W, const BufRef& y, int R, int cfgv) {
+    static const int cv = getenv("INK_GGV_CV") ? atoi(getenv("INK_GGV_CV")) : 16;  // values per lane chunk: 16 or 8
+    const int nsg = cfgv / 10, it = cfgv % 10, lpr = W.K / cv / 9, rtg = (32 / lpr) * nsg * it;
+    char name[64];
+    snprintf(name, sizeof name, "ink_ggv_k%d_b%d_s%d_i%d_c%d", W.K, W.fp4 ? 4 : 8, nsg, it, cv);
+    const int direct = R == cfg.K;
+    e.k(name).buf(0, W.w).buf(1, W.s).buf(2, W.gs).buf(3, x).buf(4, direct ? idx : grp).buf(5, y).args(6, W.N).args(7, ldx)
+        .args(8, xdiv).args(9, direct);
+    e.groups(MTLSizeMake(W.N / rtg, std::min(R, cfg.E), 1), MTLSizeMake(32, nsg, 1));
+  }
   void gather_mm(Enc& e, const BufRef& A, const Experts& W, const BufRef& C, int R) {
     const int bm = R / cfg.E >= 16 ? 64 : 32;
     char name[192];
@@ -560,15 +571,42 @@ struct Inkling {
         .buf(0, A).buf(1, W.w).buf(2, W.s).buf(3, W.gs).buf(4, offs).buf(5, C).args(6, R).args(7, W.N).args(8, W.K).args(9, cfg.E);
     e.groups(MTLSizeMake((W.N + 63) / 64, std::min(R, (R + bm - 1) / bm + cfg.E - 1), 1), MTLSizeMake(32, 2, 2));
   }
-  void moe(Enc& e, const Layer& y, int T) {
+  // tests (ink_test experts): when set, every layer application's top-k ids go to idx_dump [app][T][K] (int)
+  BufRef idx_dump;
+  void moe(Enc& e, const Layer& y, int T, int app = 0) {
     const int R = T * cfg.K, D = cfg.D, I = cfg.I;
     InkRoute ra{T, D, cfg.E, cfg.K, cfg.route_scale};
     mvf(e, xmf, y.router, rlog, T, cfg.E, D);
     e.k("ink_topk").buf(0, rlog).buf(1, y.rbias).buf(2, idx).buf(3, wt).args(4, ra);
     e.groups(MTLSizeMake(T, 1, 1), MTLSizeMake(cfg.E, 1, 1));
+    if (idx_dump.buf) {
+      e.k("ink_copy_u").buf(0, idx).buf(1, idx_dump.at((size_t)app * R * 4)).args(2, R);
+      e.threads(MTLSizeMake(R, 1, 1), MTLSizeMake(64, 1, 1));
+    }
     InkAct aa{R, I, cfg.cap_g, cfg.cap_u};
     const bool sorted = T > 8;
-    if (!sorted) {
+    // INK_GGV = NSG * 10 + IT of the grouped expert GEMV (default 42; every NSG / IT gives the same bits,
+    // INK_GGV_CV=8 other ones); 0 = MLX's per-pair fp_gather_qmv (the pre-22 Nov bits).
+    // M6 2k: B=1 44.4 vs 42.4 ms, B=4 66.8 vs 83.1, B=8 99 vs 138.
+    // Default by chip tier: on a base chip (M6, small system cache) duplicate expert reads go to DRAM and grouping
+    // pays; on Pro/Max/Ultra the cache already serves them (M5 Pro: B=4 49.1 vs 49.0 ms) and the kernel is 2-5% slower
+    // at B=1, so MLX's kernel stays the default there.
+    static const int ggv = getenv("INK_GGV") ? atoi(getenv("INK_GGV")) : [&] {
+      const std::string n = [[g.dev name] UTF8String];
+      const int v = n.find(" Pro") == std::string::npos && n.find(" Max") == std::string::npos && n.find(" Ultra") == std::string::npos ? 42 : 0;
+      fprintf(stderr, "inkling: expert GEMV %s on %s (INK_GGV to override)\n", v ? "grouped (ink_ggv 42)" : "MLX per-pair", n.c_str());
+      return v;
+    }();
+    if (!sorted && ggv) {
+      if (T > 1) {  // one row's K experts are distinct: no grouping
+        e.k("ink_group").buf(0, idx).buf(1, grp).args(2, R);
+        e.threads(MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
+      }
+      ggv_mv(e, xm, D, cfg.K, y.w13, gu, R, ggv);
+      e.k("ink_swiglu").buf(0, gu).buf(1, hh).args(2, aa);
+      e.threads(MTLSizeMake(I, R, 1), MTLSizeMake(256, 1, 1));
+      ggv_mv(e, hh, I, 1, y.w2, ye, R, ggv);
+    } else if (!sorted) {
       gather_mv(e, xm, D, y.w13, lhs, idx, gu, R);
       e.k("ink_swiglu").buf(0, gu).buf(1, hh).args(2, aa);
       e.threads(MTLSizeMake(I, R, 1), MTLSizeMake(256, 1, 1));
@@ -733,7 +771,7 @@ struct Inkling {
       if (msgs) { gate_mix(e, y.gm, mlp_in, msg.at(3 * TD), gated, T); mi = gated; }
       rmsnorm(e, mi, y.post_norm, xm, T, &xmf);
     }
-    moe(e, y, T);
+    moe(e, y, T, app);
     pc_pend = PostConv{true, true, true, ymoe, st_m, y.mconv, resid, h_out, app};  // run by the next layer or settle()
     if (!fuse_on()) settle(e);
   }

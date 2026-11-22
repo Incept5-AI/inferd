@@ -37,6 +37,7 @@ struct Req {
   int spec = 0;   // drafts accepted
   int rounds = 0, drafted = 0;  // drafted rounds, drafts verified
   double t_verify = 0, t_plain = 0; int n_plain = 0;
+  int dh[8] = {}, dtot[8] = {};  // per-depth drafts accepted / reached (oMLX's MTP depth[dN=a/d] log)
   InkDepth dep;
   std::vector<int> drafts;
   std::vector<float> pre_logits;  // an exact repeat of a snapshot's prompt: its last row's logits (no prefill step)
@@ -94,7 +95,14 @@ int main(int argc, char** argv) {
     // INK_SPEC_MAXB: no drafts while more than this many requests decode (default 2). On the M6 a verify row costs
     // ~16 ms of expert reads: at 4 agents even one draft each lost (ctxbench N=4 prose 29-31 vs 46 tok/s plain), and the
     // per-request depth controller cannot see it because the step time is shared. A joint controller is the next step.
-    const int spec_maxb = getenv("INK_SPEC_MAXB") ? atoi(getenv("INK_SPEC_MAXB")) : 2;
+    // INK_SPEC_JOINT (default 1): one depth decision per step for all decoding requests (InkJoint, IDEAS #50), priced by
+    // the measured step time at that many rows; INK_SPEC_MAXB then defaults to no cap. 0: the per-request controller.
+    // INK_SPEC_MIXED=1 lets drafts ride in steps that carry a prefill chunk (default: no drafts while a prompt is
+    // being prefilled or one waits for a slot; those rows take the GEMM / sorted-MoE paths).
+    const bool joint_on = !getenv("INK_SPEC_JOINT") || atoi(getenv("INK_SPEC_JOINT"));
+    const bool spec_mixed = getenv("INK_SPEC_MIXED") && atoi(getenv("INK_SPEC_MIXED"));
+    const int spec_maxb = getenv("INK_SPEC_MAXB") ? atoi(getenv("INK_SPEC_MAXB")) : joint_on ? 8 : 2;
+    InkJoint joint;
     Inkling m(g, ck, pf_rows + max_running + spec_rows, max_running, nslot, cap, max_running + spec_rows);
     std::unique_ptr<InkDraft> dr;
     if (dspark) {
@@ -102,7 +110,8 @@ int main(int argc, char** argv) {
       dr->load(ck);
       dr->attach();
       m.enable_tape(spec_rows);
-      fprintf(stderr, "ink_server: DSpark drafter on (max %d drafts, %d verify rows per step)\n", KM, spec_rows);
+      fprintf(stderr, "ink_server: DSpark drafter on (max %d drafts, %d verify rows per step, %s depth, max %d decoding)\n",
+              KM, spec_rows, joint_on ? "joint" : "per-request", spec_maxb);
     }
     fprintf(stderr, "ink_server: loaded in %.0f s; %d slots x %d tokens, max_running %d; %.1f GiB allocated (budget %.1f)\n",
             now() - t0, nslot, cap, max_running, g.dev.currentAllocatedSize / 1073741824.0,
@@ -264,6 +273,11 @@ int main(int argc, char** argv) {
         std::vector<std::vector<float>> lg(W.size());
         std::vector<int> lrow0(W.size());
         double tstep = 0;
+        int step_dec = 0, step_rows = 0;
+        bool step_pf = false;
+        for (size_t i = 0; i < W.size(); i++) {
+          if (who[i]->decoding) { step_dec++; step_rows += W[i].n; } else if (W[i].n) step_pf = true;
+        }
         if (!W.empty()) {
           std::vector<int> tok, p0, n, sl, rows, tp;
           for (size_t i = 0; i < W.size(); i++) {
@@ -282,6 +296,7 @@ int main(int argc, char** argv) {
             m.run(rows);
           }
           tstep = now() - t0;
+          if (!step_pf && step_dec) joint.step_seen(step_dec, step_rows, tstep);
           for (size_t i = 0; i < W.size(); i++)
             if (!W[i].n) lg[i].swap(who[i]->pre_logits);
             else lg[i].assign(m.logits.ptr<float>() + (size_t)lrow0[i] * m.cfg.Vu,
@@ -308,6 +323,7 @@ int main(int argc, char** argv) {
             r->dep.update(k, a, tstep + tdraft);
             r->spec += a;
             r->rounds++; r->drafted += k; r->t_verify += tstep + tdraft;
+            for (int j = 1; j <= std::min(k, a + 1) && j < 8; j++) { r->dtot[j]++; r->dh[j] += j <= a; }
           }
           for (int j = 0; j < (k ? a + 1 : W[i].n); j++) r->fed.push_back(W[i].toks[j]);
           if (!r->decoding && r->fed.size() < r->prompt.size()) continue;  // more prompt to go
@@ -348,6 +364,11 @@ int main(int argc, char** argv) {
                     "%d plain steps (%.1f ms)\n", r->id, r->rounds, r->rounds ? (double)r->spec / r->rounds : 0.,
                     r->rounds ? (double)r->drafted / r->rounds : 0., r->rounds ? r->t_verify / r->rounds * 1e3 : 0., tdraft * 1e3,
                     r->n_plain, r->n_plain ? r->t_plain / r->n_plain * 1e3 : 0.);
+          if (dr && r->rounds) {
+            std::string ds = "ink_server: req " + std::to_string(r->id) + " depth[";
+            for (int j = 1; j < 8 && r->dtot[j]; j++) ds += (j > 1 ? "," : "") + std::string("d") + std::to_string(j) + "=" + std::to_string(r->dh[j]) + "/" + std::to_string(r->dtot[j]);
+            fprintf(stderr, "%s]\n", ds.c_str());
+          }
           send_line(fd, done + "}");
           r->cancelled = true;  // finished: released below
           r->next = -2;
@@ -357,12 +378,24 @@ int main(int argc, char** argv) {
           std::vector<int> an, ps, sl;
           int kmax = 0, ndec = 0;
           std::vector<int> kk;
-          for (auto* r : running) ndec += !r->cancelled && r->decoding;
-          if (ndec > spec_maxb) to_draft.clear();
-          for (auto* r : to_draft) {
+          bool pf_next = !waiting.empty() && (int)running.size() < max_running;
+          for (auto* r : running) {
+            ndec += !r->cancelled && r->decoding;
+            pf_next |= !r->cancelled && !r->decoding;
+          }
+          if (ndec > spec_maxb || (pf_next && !spec_mixed)) to_draft.clear();
+          if (joint_on && !to_draft.empty()) {
+            std::vector<const InkDepth*> d;
+            for (auto* r : to_draft) d.push_back(&r->dep);
+            kk = joint.choose(d, ndec, KM, spec_rows);
+            for (size_t i = 0; i < to_draft.size(); i++)  // re-probe a request that has not drafted for a while
+              if (to_draft[i]->dep.zero_run >= to_draft[i]->dep.probe_every && !kk[i]) kk[i] = std::min(KM, 2);
+          }
+          for (size_t i = 0; i < to_draft.size(); i++) {
+            Req* r = to_draft[i];
             r->dep.share(&costs[ndec]);
-            const int k = r->dep.choose(KM);
-            kk.push_back(k);
+            const int k = joint_on ? kk[i] : r->dep.choose(KM);
+            if (!joint_on) kk.push_back(k);
             kmax = std::max(kmax, k);
             an.push_back(r->next); ps.push_back((int)r->fed.size()); sl.push_back(r->slot);
           }
@@ -371,6 +404,7 @@ int main(int argc, char** argv) {
             const double t0 = now();
             dr->draft(an, ps, sl, kmax, out);
             tdraft = now() - t0;
+            joint.draft_seen((int)to_draft.size(), kmax, tdraft);
             for (size_t i = 0; i < to_draft.size(); i++) to_draft[i]->drafts.assign(out[i].begin(), out[i].begin() + kk[i]);
           }
         }

@@ -495,6 +495,10 @@ kernel void ink_copy(device const float* X [[buffer(0)]], device float* Y [[buff
                      constant int& n [[buffer(2)]], uint i [[thread_position_in_grid]]) {
   if ((int)i < n) Y[i] = X[i];
 }
+kernel void ink_copy_u(device const uint* X [[buffer(0)]], device uint* Y [[buffer(1)]],
+                       constant int& n [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+  if ((int)i < n) Y[i] = X[i];
+}
 // ---- f32 -> bf16 (gathered-expert inputs are bf16 rows). grid (n).
 kernel void ink_tobf16(device const float* X [[buffer(0)]], device bfloat* Y [[buffer(1)]],
                        constant int& n [[buffer(2)]], uint i [[thread_position_in_grid]]) {
@@ -1166,3 +1170,145 @@ kernel void ink_mv16k(device const bfloat* A [[buffer(0)]], device const bfloat*
       device const bfloat*, device const bfloat*, device void*, constant InkMv&, uint2, uint, uint);
 INK_MV16K(2304, 0, 1) INK_MV16K(2304, 0, 2) INK_MV16K(2304, 0, 4) INK_MV16K(3072, 0, 1) INK_MV16K(3072, 0, 2)
 INK_MV16K(3072, 0, 4) INK_MV16K(2304, 2, 1) INK_MV16K(2304, 2, 2) INK_MV16K(2304, 2, 4)
+
+// ---- grouped expert GEMV (IDEAS #3/#27, 22 Nov): the routed experts of a step of <= 8 rows, each expert's weights
+// read ONCE for every row that selected it. ink_group lists the distinct experts of the step's (row, expert) pairs;
+// ink_ggv runs one threadgroup row-block per (distinct expert, output rows) and loops over that expert's pairs.
+// The arithmetic of one (pair, output) is fixed, whatever the number of rows or how they share experts:
+//   lane li of the LPR lanes on a row owns chunks j = c * LPR + li (c = 0..8) of 16 values; per chunk
+//   part = fma chain over the 16 values (x_i * w_i), lane acc = fma(scale_j, part, acc) in chunk order; the LPR lane
+//   partials are summed by a fixed xor butterfly; NVFP4 then multiplies by amax / 2688 (MLX's order).
+// So a verify row and a multi-agent row compute exactly what a one-row decode computes (drafted == plain, batch
+// invariance), and no step reads an expert twice. Exact dequantization (e2m1 x e4m3, e4m3 x e8m0), fp32 throughout.
+// K = 2304 (w13) or 1152 (w2): K / 16 = 144 or 72 chunks, 9 per lane, so LPR = 16 or 8.
+// grp layout: [0] = distinct experts nu; entry u at 1 + u * 10: expert, count, pairs[8] (ascending).
+kernel void ink_group(device const int* idx [[buffer(0)]], device int* grp [[buffer(1)]],
+                      constant int& R [[buffer(2)]], uint t [[thread_position_in_grid]]) {
+  if (t) return;
+  short slot[128];
+  for (int e = 0; e < 128; e++) slot[e] = -1;
+  int nu = 0;
+  for (int p = 0; p < R; p++) {
+    const int e = idx[p];
+    int u = slot[e];
+    if (u < 0) { u = slot[e] = nu++; grp[1 + u * 10] = e; grp[2 + u * 10] = 0; }
+    const int c = grp[2 + u * 10];
+    grp[3 + u * 10 + c] = p;
+    grp[2 + u * 10] = c + 1;
+  }
+  grp[0] = nu;
+}
+
+inline float ink_e4m3(uint v) {  // exact OCP e4m3 (finite codes)
+  const uint s = (v & 0x80u) << 24, ex = (v >> 3) & 15u, m = v & 7u;
+  if (ex == 0) { const float f = float(m) * 0.001953125f; return s ? -f : f; }  // m * 2^-9
+  return as_type<float>(s | ((ex + 120u) << 23) | (m << 20));
+}
+inline float ink_e8m0(uint v) { return v ? as_type<float>(v << 23) : as_type<float>(0x00400000u); }
+constant float ink_e2m1_lut[16] = {0.f, .5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f, -0.f, -.5f, -1.f, -1.5f, -2.f, -3.f, -4.f, -6.f};
+// exact e2m1: magnitude m = 0..7 -> 0, .5, 1, 1.5, 2, 3, 4, 6 (m >= 2: float bits (m << 22) + bits(0.5))
+inline float ink_e2m1(uint c) {
+  const uint m = c & 7u, s = (c & 8u) << 28;
+  return as_type<float>(s | (m >= 2u ? (m << 22) + 0x3F000000u : (m ? 0x3F000000u : 0u)));
+}
+
+// grid (N / (SPR * NSG * IT), max distinct), threads (32, NSG). x row of pair p: p / xdiv (stride ldx); y row p (stride N).
+// CV = values per chunk (16: 8-byte 4-bit loads; 8: 4-byte loads, MLX's lane shape); 9 chunks per lane, LPR = K / CV / 9.
+template <int K, int BITS, int NSG, int IT, int CV>
+[[kernel]] void ink_ggv(const device uint8_t* w [[buffer(0)]], const device uint8_t* scales [[buffer(1)]],
+                        const device float* gscale [[buffer(2)]], const device bfloat* x [[buffer(3)]],
+                        const device int* grp [[buffer(4)]], device bfloat* y [[buffer(5)]],
+                        constant int& N [[buffer(6)]], constant int& ldx [[buffer(7)]], constant int& xdiv [[buffer(8)]],
+                        constant int& direct [[buffer(9)]],
+                        uint3 tid [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                        uint lane [[thread_index_in_simdgroup]]) {
+  constexpr int NC = 9, LPR = K / CV / NC, SPR = 32 / LPR;  // chunks per lane, lanes per row, rows per simdgroup
+  constexpr int WPC = CV * BITS / 32;                       // 32-bit words per chunk
+  constexpr int KB = K * BITS / 8, KS = BITS == 4 ? K / 16 : K / 32, GS = BITS == 4 ? 16 : 32;
+  // direct (a one-row step: its K experts are distinct): grp is the step's idx, threadgroup u takes pair u
+  const int u = tid.y;
+  if (!direct && u >= grp[0]) return;
+  const int e = direct ? grp[u] : grp[1 + u * 10], cnt = direct ? 1 : grp[2 + u * 10];
+  const int li = lane % LPR, sub = lane / LPR;
+  const int row0 = tid.x * (SPR * NSG * IT) + sg * (SPR * IT) + sub;
+  uint wv[IT][NC][WPC];
+  float sv[IT][NC];
+#pragma unroll
+  for (int it = 0; it < IT; it++) {
+    const int row = row0 + it * SPR;
+    const device uint* wr = (const device uint*)(w + (size_t)e * N * KB + (size_t)row * KB);
+    const device uint8_t* sr = scales + (size_t)e * N * KS + (size_t)row * KS;
+#pragma unroll
+    for (int c = 0; c < NC; c++) {
+      const int j = c * LPR + li;
+      if (WPC == 1) wv[it][c][0] = wr[j];
+      else if (WPC == 2) { const uint2 q = *(const device uint2*)(wr + j * 2); wv[it][c][0] = q.x; wv[it][c][1 % WPC] = q.y; }
+      else { const uint4 q = *(const device uint4*)(wr + j * 4); wv[it][c][0] = q.x; wv[it][c][1 % WPC] = q.y; wv[it][c][2 % WPC] = q.z; wv[it][c][3 % WPC] = q.w; }
+      const uint sb = sr[j * CV / GS];
+      sv[it][c] = BITS == 4 ? ink_e4m3(sb) : ink_e8m0(sb);
+    }
+  }
+  const float gs = BITS == 4 ? gscale[e] / (448.f * 6.f) : 1.f;
+  // chunk-major: each chunk's weights are dequantized once and applied to every pair (up to 8) of this expert;
+  // a pair's expression is the same whatever cnt is (the same fma chain per chunk, the same chunk order)
+  int pp[8];
+  const device ushort* xr[8];
+#pragma unroll
+  for (int q = 0; q < 8; q++) {
+    pp[q] = direct ? u : q < cnt ? grp[3 + u * 10 + q] : 0;
+    xr[q] = (const device ushort*)x + (size_t)(pp[q] / xdiv) * ldx;
+  }
+  float acc[8][IT];
+#pragma unroll
+  for (int q = 0; q < 8; q++)
+#pragma unroll
+    for (int it = 0; it < IT; it++) acc[q][it] = 0.f;
+#pragma unroll
+  for (int c = 0; c < NC; c++) {
+    const int j = c * LPR + li;
+    float wf[IT][CV];
+#pragma unroll
+    for (int it = 0; it < IT; it++)
+#pragma unroll
+      for (int i = 0; i < CV; i++)
+        wf[it][i] = BITS == 4 ? ink_e2m1_lut[(wv[it][c][i / 8] >> (4 * (i % 8))) & 15u]
+                              : ink_e4m3((wv[it][c][(i / 4) % WPC] >> (8 * (i % 4))) & 255u);
+#pragma unroll
+    for (int q = 0; q < 8; q++) {
+      if (q >= cnt) break;
+      float xf[CV];
+#pragma unroll
+      for (int h = 0; h < CV / 8; h++) {
+        const uint4 xa = *(const device uint4*)(xr[q] + j * CV + 8 * h);
+        const uint xw[4] = {xa.x, xa.y, xa.z, xa.w};
+#pragma unroll
+        for (int i = 0; i < 4; i++) { xf[8 * h + 2 * i] = as_type<float>(xw[i] << 16); xf[8 * h + 2 * i + 1] = as_type<float>(xw[i] & 0xffff0000u); }
+      }
+#pragma unroll
+      for (int it = 0; it < IT; it++) {
+        float part = 0.f;
+#pragma unroll
+        for (int i = 0; i < CV; i++) part = fma(xf[i], wf[it][i], part);
+        acc[q][it] = fma(sv[it][c], part, acc[q][it]);
+      }
+    }
+  }
+#pragma unroll
+  for (int q = 0; q < 8; q++) {
+    if (q >= cnt) break;
+#pragma unroll
+    for (int it = 0; it < IT; it++) {
+      float v = acc[q][it];
+#pragma unroll
+      for (int off = LPR / 2; off >= 1; off /= 2) v = v + simd_shuffle_xor(v, (ushort)off);
+      if (li == 0) y[(size_t)pp[q] * N + row0 + it * SPR] = bfloat(BITS == 4 ? v * gs : v);
+    }
+  }
+}
+#define INK_GGV(k, bits, nsg, it) INK_GGVC(k, bits, nsg, it, 16) INK_GGVC(k, bits, nsg, it, 8)
+#define INK_GGVC(k, bits, nsg, it, cv)                                                                                \
+  template [[host_name("ink_ggv_k" #k "_b" #bits "_s" #nsg "_i" #it "_c" #cv)]] [[kernel]] void ink_ggv<k, bits, nsg, it, cv>( \
+      const device uint8_t*, const device uint8_t*, const device float*, const device bfloat*, const device int*,     \
+      device bfloat*, constant int&, constant int&, constant int&, constant int&, uint3, uint, uint);
+#define INK_GGV_K(k, bits) INK_GGV(k, bits, 4, 1) INK_GGV(k, bits, 4, 2) INK_GGV(k, bits, 2, 2) INK_GGV(k, bits, 8, 1) INK_GGV(k, bits, 8, 2) INK_GGV(k, bits, 2, 4)
+INK_GGV_K(2304, 4) INK_GGV_K(1152, 4) INK_GGV_K(2304, 8) INK_GGV_K(1152, 8)
