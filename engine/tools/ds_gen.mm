@@ -106,7 +106,7 @@ int main(int argc, char** argv) {
       std::vector<int> hist_a(dr->W + 1, 0), hist_k(dr->W + 1, 0);
       const int automode = knob::i(KN::DS_DSPARK_AUTO);
       const bool autok = automode != 0;
-      DsDepth dd(automode);
+      DsDepth dd(automode, knob::i(KN::DS_DSPARK_AUTO_KMAX));
       out[0].push_back(anchor);
       double tdr = 0, tver = 0;
       const double pso_ms0 = g.pso_ms;

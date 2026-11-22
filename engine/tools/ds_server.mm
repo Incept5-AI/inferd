@@ -77,7 +77,7 @@ int main(int argc, char** argv) {
     size_t sp_rounds = 0, sp_acc = 0;
     const int sp_mode = knob::i(KN::DS_DSPARK_AUTO);
     const bool sp_auto = sp_mode != 0;
-    DsDepth sp_depth(sp_mode);
+    DsDepth sp_depth(sp_mode, knob::i(KN::DS_DSPARK_AUTO_KMAX));
     unsigned long long sp_last = ~0ull;
     size_t sp_hk[9] = {};
     printf("ds_server: deepseek_v41 loaded in %.1f s; max_running %d, step_tokens %d, max_ctx %d\n",

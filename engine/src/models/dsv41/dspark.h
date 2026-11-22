@@ -47,7 +47,7 @@ struct DsDepth {
   double cl[KM + 2] = {}, ctot = 0;  // full-depth accepted-length counts (forgetting)
   struct Note { size_t at; int n; int d[KM]; };
   std::vector<Note> pend;
-  explicit DsDepth(int mode_ = 1) : mode(mode_) {}
+  explicit DsDepth(int mode_ = 1, int kcap_ = 3) : mode(mode_), kcap(kcap_ > 0 ? kcap_ : 8) {}
   void new_request() {
     if (mode != 2) return;
     for (int j = 0; j <= KM + 1; j++) cl[j] = 0;
@@ -115,7 +115,9 @@ struct DsDepth {
     for (int j = 1; j <= k; j++) { ge -= cl[j - 1]; e += ge / ctot; }
     return e;
   }
+  int kcap = 3;  // mode 2: deepest depth tried (DS_DSPARK_AUTO_KMAX; dp3: code's best is 3, prose's 2, 4-5 never win)
   int choose2(int K) {
+    K = std::min(K, kcap);
     rounds++;
     if (cur < 0) cur = std::min(3, std::max(K, 1));
     if (ctot >= 4) {
