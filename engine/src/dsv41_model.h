@@ -35,6 +35,7 @@ struct DsLin {
   BufRef bf;
   int N = 0, K = 0;
   bool is_mx = false;
+  bool tiled = false;  // repacked tile-major (ds_tile_mx8, 32-row tiles): only ds_mm8t may read it
 };
 inline DsLin ds_load_lin(Gpu& g, const Checkpoint& ck, const std::string& p) {
   DsLin l;
@@ -143,6 +144,51 @@ inline void ds_rows_run(Gpu& g, Enc& e, int wt, const BufRef& W, const BufRef& S
   const int cols = 8 * (32 / lpc);
   e.groups(MTLSizeMake((N + cols - 1) / cols, (T + RT - 1) / RT, Z), MTLSizeMake(256, 1, 1));
 }
+// ds_mm8 / ds_mm16 (kernels/model/dsv41_mma.metal): the same product on matmul2d row tiles (TM 8 or 16 rows, KSG
+// simdgroups split K inside a threadgroup, summed in a fixed order; KC groups of activations staged a chunk, mx8 only).
+// N % 32 == 0, K % 64 == 0, T <= TM. wz in weight elements (bytes of codes for mx8), sz in scale bytes.
+struct DsMmCfg { int tm = 8, ksg = 4, kc = 2, tn = 0; };  // tn: 0 MLX layout, 32 / 64 tile-major (ds_tile_*)
+inline void ds_mm_run(Gpu& g, Enc& e, int wt, const BufRef& W, const BufRef& S, const BufRef& x, int ldx, const BufRef& y,
+                      int ldy, int N, int K, int T, bool f32, int Z, long xz, long wz, long sz, long yz, DsMmCfg c) {
+  char n[64];
+  if (wt == 0) {
+    if (c.tn) snprintf(n, sizeof n, "ds_mm8t%d_m%d_s%d_k%d_%s", c.tn, c.tm, c.ksg, c.kc, f32 ? "f" : "b");
+    else snprintf(n, sizeof n, "ds_mm8_m%d_s%d_k%d_%s", c.tm, c.ksg, c.kc, f32 ? "f" : "b");
+  } else snprintf(n, sizeof n, "ds_mm16%s_m%d_s%d_%s", c.tn ? "t" : "", c.tm, c.ksg, f32 ? "f" : "b");
+  static std::map<std::string, id<MTLComputePipelineState>> cache;
+  auto& q = cache[n];
+  if (!q) {
+    q = g.pso_ptr(n);
+    g.pso_names[(__bridge void*)q] = n;
+  }
+  struct { int N, K, T, ldx, ldy; long xz, wz, sz, yz; } am{N, K, T, ldx, ldy, xz, wz, sz, yz};
+  e.k(q).buf(0, W).buf(1, wt == 0 ? S : W).buf(2, x).buf(3, y).args(4, am);
+  const int tn = wt == 0 && c.tn == 64 ? 64 : 32;
+  e.groups(MTLSizeMake(N / tn, 1, Z), MTLSizeMake(32 * c.ksg, 1, 1));
+}
+// Tile-major repack in place (host, unified memory; the GPU must not be using the buffers). mx8: codes [Z][N][K] ->
+// per tile of TN rows and 32-group one TN x 32 block; scales [Z][N][K/32] -> per (tile, group) TN bytes. bf16 [Z][N][K]
+// -> per tile of 32 rows and 64-group one 32 x 64 block.
+inline void ds_tile_bytes(uint8_t* base, int Z, int N, int K, int TN, int gb, int es) {
+  // generic: rows of K elements of es bytes, groups of gb elements; block (t, g) = TN rows x gb elements
+  const size_t rowb = (size_t)K * es, mat = (size_t)N * rowb, blk = (size_t)gb * es;
+  const int nG = K / gb;
+  std::vector<uint8_t> tmp(mat);
+  for (int z = 0; z < Z; z++) {
+    uint8_t* m = base + z * mat;
+    memcpy(tmp.data(), m, mat);
+    dispatch_apply((size_t)(N / TN), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t t) {
+      for (int g = 0; g < nG; g++)
+        for (int c = 0; c < TN; c++)
+          memcpy(m + (((size_t)t * nG + g) * TN + c) * blk, tmp.data() + ((size_t)t * TN + c) * rowb + (size_t)g * blk, blk);
+    });
+  }
+}
+inline void ds_tile_mx8(const BufRef& w, const BufRef& s, int Z, int N, int K, int TN) {
+  ds_tile_bytes(w.ptr<uint8_t>(), Z, N, K, TN, 32, 1);
+  ds_tile_bytes(s.ptr<uint8_t>(), Z, N, K / 32, TN, 1, 1);
+}
+inline void ds_tile_bf16(const BufRef& w, int Z, int N, int K) { ds_tile_bytes(w.ptr<uint8_t>(), Z, N, K, 32, 64, 2); }
 inline bool ds_rows_ok(const DsLin& l, int T) {
   if (ds_rows_max <= 0 || T > std::min(ds_rows_max, 8)) return false;
   if (l.is_mx) return l.mx.bits == 8 && l.K % 128 == 0 && l.N % 8 == 0;

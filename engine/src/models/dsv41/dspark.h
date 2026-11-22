@@ -171,6 +171,24 @@ struct DsDraft {
   const bool dxq = knob::on(KN::DS_DSPARK_XQMV);
   const bool head8 = knob::on(KN::DS_DSPARK_HEAD8);
   const bool mkfuse = knob::on(KN::DS_DSPARK_MKFUSE);
+  const bool mma = knob::on(KN::DS_DSPARK_MMA);
+  const int mma_ksg = knob::i(KN::DS_MMA_KSG);
+  bool woa_tiled = false, gw_tiled = false, h8_tiled = false;
+  DsMmCfg mcfg(bool bf16) const { return DsMmCfg{8, mma_ksg, 2, bf16 ? 0 : 32}; }
+  // A drafter linear at W rows: the matmul2d row tile when its weights were repacked (DS_DSPARK_MMA), else as before.
+  void dl(Enc& e, const BufRef& x, const DsLin& l, const BufRef& y) {
+    if (l.tiled) ds_mm_run(g, e, 0, l.mx.w, l.mx.s, x, l.K, y, l.N, l.N, l.K, W, false, 1, 0, 0, 0, 0, mcfg(false));
+    else ds_run_lin(g, e, x, l, y, W);
+  }
+  void gate(Enc& e, Dsv41::Layer& y) {  // router logits (fp32), E x H bf16
+    if (gw_tiled) ds_mm_run(g, e, 1, y.gw, y.gw, m.xn, m.H, m.rlog, E, E, m.H, W, true, 1, 0, 0, 0, 0, DsMmCfg{8, mma_ksg, 2, 32});
+    else ds_rows_run(g, e, 1, y.gw, y.gw, m.xn, m.H, m.rlog, E, E, m.H, W, true);
+  }
+  void tile_lin(DsLin& l) {
+    if (!l.is_mx || l.mx.bits != 8 || l.N % 32 || l.K % 64) return;
+    ds_tile_mx8(l.mx.w, l.mx.s, 1, l.N, l.K, 32);
+    l.tiled = true;
+  }
   MxLinear h8;  // DS_DSPARK_HEAD8: the head's first V' rows as MXFP8 (E4M3 codes, E8M0 scale per 32)
 
   // An E4M3 code of x (|x| <= 448 after scaling), round to nearest even.
@@ -275,6 +293,19 @@ struct DsDraft {
       make_head8(V8);
       fprintf(stderr, "dspark: MXFP8 head copy, %d rows, %.1f s\n", V8, CFAbsoluteTimeGetCurrent() - t0);
     }
+    if (mma) {  // drafter-only weights, repacked in place (wkv stays: ingest reads it through the MLX kernels)
+      const double t0 = CFAbsoluteTimeGetCurrent();
+      const int Kg = m.NH * m.D / m.c.o_groups;
+      for (int st = 0; st < 3; st++) {
+        Dsv41::Layer& y = S[st];
+        for (DsLin* l : {&y.wqa, &y.wqb, &y.wob, &y.s1, &y.s2, &y.s3}) tile_lin(*l);
+        ds_tile_bf16(y.woa, m.c.o_groups, m.c.o_lora, Kg);
+        ds_tile_bf16(y.gw, 1, E, m.H);
+      }
+      woa_tiled = gw_tiled = true;
+      if (head8 && h8.N % 32 == 0) { ds_tile_mx8(h8.w, h8.s, 1, h8.N, h8.K, 32); h8_tiled = true; }
+      fprintf(stderr, "dspark: matmul2d row tiles (DS_DSPARK_MMA), weights tile-major in %.1f s\n", CFAbsoluteTimeGetCurrent() - t0);
+    }
     if (m.ced_min > 0) { fprintf(stderr, "dspark: not with DS_CED\n"); exit(1); }
     if (!m.lmqa || W > 8 || W * K > (int)(m.max_rows * m.c.topk)) { fprintf(stderr, "dspark: needs DS_LMQA and W <= 8\n"); exit(1); }
     if (const char* dp = knob::raw(KN::DS_DSPARK_DUMP); dp && *dp) {
@@ -354,8 +385,8 @@ struct DsDraft {
       m.fq8(e, m.xn, m.xq, (size_t)W * H);
       if (ph && ds_rows_ok(y.wqa, W) && ds_rows_ok(y.wkv, W) && ds_rows_ok(y.wqb, W)) {
         e.phases_begin();
-        ds_run_lin(g, e, m.xq, y.wqa, m.qa, W);
-        ds_run_lin(g, e, m.xq, y.wkv, m.kv, W);
+        dl(e, m.xq, y.wqa, m.qa);
+        dl(e, m.xq, y.wkv, m.kv);
         e.bar();
         m.norm(e, m.qa, y.qnw, m.qn, W, m.c.q_lora);
         m.norm(e, m.kv, y.kvnw, m.kv, W, D);
@@ -363,18 +394,18 @@ struct DsDraft {
         m.fq8(e, m.qn, m.qn, (size_t)W * m.c.q_lora);
         rope(e, m.kv, dpos, W, 1, 0);
         e.bar();
-        ds_run_lin(g, e, m.qn, y.wqb, m.q, W);
+        dl(e, m.qn, y.wqb, m.q);
         m.fq8(e, m.kv, m.kv, (size_t)W * D);
         e.bar();
         rope(e, m.q, dpos, W, NH, 0);
         e.phases_end();
       } else {
-      ds_run_lin(g, e, m.xq, y.wqa, m.qa, W);
+      dl(e, m.xq, y.wqa, m.qa);
       m.norm(e, m.qa, y.qnw, m.qn, W, m.c.q_lora);
       m.fq8(e, m.qn, m.qn, (size_t)W * m.c.q_lora);
-      ds_run_lin(g, e, m.qn, y.wqb, m.q, W);
+      dl(e, m.qn, y.wqb, m.q);
       rope(e, m.q, dpos, W, NH, 0);
-      ds_run_lin(g, e, m.xq, y.wkv, m.kv, W);
+      dl(e, m.xq, y.wkv, m.kv);
       m.norm(e, m.kv, y.kvnw, m.kv, W, D);
       rope(e, m.kv, dpos, W, 1, 0);
       m.fq8(e, m.kv, m.kv, (size_t)W * D);
@@ -392,10 +423,14 @@ struct DsDraft {
       rope(e, m.att, dpos, W, NH, 1);
       m.fq8(e, m.att, m.att, (size_t)W * NH * D);
       const int Kg = NH * D / m.c.o_groups;
-      ds_rows_run(g, e, 1, y.woa, y.woa, m.att, NH * D, m.oa, m.c.o_groups * m.c.o_lora, m.c.o_lora, Kg, W, false,
-                  m.c.o_groups, Kg, (long)m.c.o_lora * Kg, 0, m.c.o_lora);
+      if (woa_tiled)
+        ds_mm_run(g, e, 1, y.woa, y.woa, m.att, NH * D, m.oa, m.c.o_groups * m.c.o_lora, m.c.o_lora, Kg, W, false,
+                  m.c.o_groups, Kg, (long)m.c.o_lora * Kg, 0, m.c.o_lora, DsMmCfg{8, mma_ksg, 2, 32});
+      else
+        ds_rows_run(g, e, 1, y.woa, y.woa, m.att, NH * D, m.oa, m.c.o_groups * m.c.o_lora, m.c.o_lora, Kg, W, false,
+                    m.c.o_groups, Kg, (long)m.c.o_lora * Kg, 0, m.c.o_lora);
       m.fq8(e, m.oa, m.oa, (size_t)W * m.c.o_groups * m.c.o_lora);
-      ds_run_lin(g, e, m.oa, y.wob, m.f, W);
+      dl(e, m.oa, y.wob, m.f);
       e.k("ds_hc_expand").buf(0, m.st).buf(1, m.mixA).buf(2, m.f).args(3, ea);
       e.threads(MTLSizeMake(H, W, 1), MTLSizeMake(256, 1, 1));
       // FFN
@@ -403,13 +438,13 @@ struct DsDraft {
       if (ph && ds_rows_ok(y.s1, W) && ds_rows_ok(y.s3, W) && ds_rows_ok(y.s2, W) && y.w1.bits == 4) {
         struct { int E, H, k; float rs; } ra{E, H, K, m.c.routed_scale};
         e.phases_begin();
-        ds_rows_run(g, e, 1, y.gw, y.gw, m.xn, H, m.rlog, E, E, H, W, true);
+        gate(e, y);
         m.fq8(e, m.xn, m.xq, (size_t)W * H);
         e.bar();
         e.k("ds_router_topk").buf(0, m.rlog).buf(1, y.gb).buf(2, m.ridx).buf(3, m.rw).args(4, ra);
         e.groups(MTLSizeMake(W, 1, 1), MTLSizeMake(32, 1, 1));
-        ds_run_lin(g, e, m.xq, y.s1, m.sg, W);
-        ds_run_lin(g, e, m.xq, y.s3, m.su, W);
+        dl(e, m.xq, y.s1, m.sg);
+        dl(e, m.xq, y.s3, m.su);
         e.bar();
         if (dxq) {  // router -> plan -> gate/up -> swiglu_w -> fq8 -> down, the shared expert beside it
           BufRef plan = m.tmp(ds_xplan_ints(RK) * 4);
@@ -422,7 +457,7 @@ struct DsDraft {
           e.bar();
           e.k("ds_swiglu_w").buf(0, m.g1).buf(1, m.u3).buf(2, m.act).buf(3, m.rw).buf(4, m.iota).args(5, swa);
           e.threads(MTLSizeMake(I, RK, 1), MTLSizeMake(256, 1, 1));
-          ds_run_lin(g, e, m.sa, y.s2, m.so, W);
+          dl(e, m.sa, y.s2, m.so);
           e.bar();
           m.fq8(e, m.act, m.act, (size_t)RK * I);
           e.bar();
@@ -444,7 +479,7 @@ struct DsDraft {
         m.fq8(e, m.sa, m.sa, (size_t)W * I);
         e.bar();
         m.fq8(e, m.act, m.act, (size_t)RK * I);
-        ds_run_lin(g, e, m.sa, y.s2, m.so, W);
+        dl(e, m.sa, y.s2, m.so);
         e.bar();
         mx_gather_qmv(g, e, m.act, I, y.w2, m.iota, m.ridx, m.dn, RK, m.dummy);
         e.bar();
@@ -454,7 +489,7 @@ struct DsDraft {
         e.phases_end();
         continue;
       }
-      ds_rows_run(g, e, 1, y.gw, y.gw, m.xn, H, m.rlog, E, E, H, W, true);
+      gate(e, y);
       struct { int E, H, k; float rs; } ra{E, H, K, m.c.routed_scale};
       e.k("ds_router_topk").buf(0, m.rlog).buf(1, y.gb).buf(2, m.ridx).buf(3, m.rw).args(4, ra);
       e.groups(MTLSizeMake(W, 1, 1), MTLSizeMake(32, 1, 1));
@@ -473,12 +508,12 @@ struct DsDraft {
       m.fq8(e, m.act, m.act, (size_t)RK * I);
       if (plan.buf) ds_xqmv_run(e, m.act, y.w2, plan, m.dn, RK, 1);
       else mx_gather_qmv(g, e, m.act, I, y.w2, m.iota, m.ridx, m.dn, RK, m.dummy);
-      ds_run_lin(g, e, m.xq, y.s1, m.sg, W);
-      ds_run_lin(g, e, m.xq, y.s3, m.su, W);
+      dl(e, m.xq, y.s1, m.sg);
+      dl(e, m.xq, y.s3, m.su);
       e.k("ds_swiglu").buf(0, m.sg).buf(1, m.su).buf(2, m.sa).args(3, swa);
       e.threads(MTLSizeMake(I, W, 1), MTLSizeMake(256, 1, 1));
       m.fq8(e, m.sa, m.sa, (size_t)W * I);
-      ds_run_lin(g, e, m.sa, y.s2, m.so, W);
+      dl(e, m.sa, y.s2, m.so);
       struct { int H, k; } cba{H, K};
       e.k("ds_comb_expand").buf(0, m.dn).buf(1, m.iota).buf(2, m.ones).buf(3, m.so).buf(4, m.st).buf(5, m.mixF).args(6, cba);
       e.threads(MTLSizeMake(H, W, 1), MTLSizeMake(256, 1, 1));
@@ -494,7 +529,8 @@ struct DsDraft {
         e.k("ds_bf16_to_f32_scaled").buf(0, m.lgb).buf(1, m.lg).args(2, sa);
         e.threads(MTLSizeMake((size_t)W * V, 1, 1), MTLSizeMake(256, 1, 1));
       } else if (head8)
-        ds_rows_run(g, e, 0, h8.w, h8.s, m.xn, H, m.lg, V, V, H, W, true);
+        if (h8_tiled) ds_mm_run(g, e, 0, h8.w, h8.s, m.xn, H, m.lg, V, V, H, W, true, 1, 0, 0, 0, 0, mcfg(false));
+        else ds_rows_run(g, e, 0, h8.w, h8.s, m.xn, H, m.lg, V, V, H, W, true);
       else
         ds_rows_run(g, e, 1, m.head, m.head, m.xn, H, m.lg, V, V, H, W, true);
       if (top64 || dump) {  // the top-64 candidates (the old rule's input; the dump's record)
