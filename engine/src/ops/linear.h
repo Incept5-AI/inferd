@@ -359,13 +359,16 @@ struct LinearOps : route::RoutePolicy {
       return fc(name, {{40, W.flipped}});
     })).buf(0, W.wq).buf(1, W.s).buf(2, W.b).buf(3, A).buf(4, out).args(5, W.K).args(6, W.N).args(7, M);
     e.args(8, zero).args(11, W.ldk);  // patched: activation / weight row lengths (0 = K)
-    e.groups(S3((W.N + 63) / 64, (M + bm - 1) / bm), S3(128));
+    e.groups(S3((W.N + 63) / 64, (M + bm - 1) / bm), S3(bm == 16 ? 64 : 128));
     if (mode == 1) {
       ActArgs aa{W.N};
       e.k("add_inplace").buf(0, C).buf(1, tmp).args(2, aa);
       e.threads(S3(W.N, M), S3(256));
     }
   }
+  // NAX qmm row tile by M: 16 (QMM_BM16, 2 simdgroups: same bits as the 32-row tile's rows 0..15), 32, 64.
+  const bool qmm_bm16 = knob::on(KN::QMM_BM16);
+  int qmm_bm(int M) const { return M <= 16 && qmm_bm16 ? 16 : M <= 32 ? 32 : 64; }
 
   // The routing's view of a linear (route.h).
   static route::Shape shape(const QLinear& W) {
@@ -376,6 +379,80 @@ struct LinearOps : route::RoutePolicy {
   // defer: a split-K residual (mode 1) result may leave its reduce to the next rmsnorm_for of C.
   // Flipped weights: qmv4/qmv8 (xr), WxA8, and MLX's qmm / our split-K (function constant 40) all flip back; the
   // capability table (route.h) aborts a route that would give them to a kernel that cannot.
+  // WxA16 (kernels/linear/wxa16.metal): bf16 activations x unflipped 4/8-bit weights on matmul2d, 16-row tiles, fp32
+  // accumulation and an fma epilogue; a row's bits do not depend on the other rows or on M (the split depends on the
+  // weight shape only). WXA16_MIN..WXA16_MAX rows on NAX GPUs; WXA16_MIN = 1 also takes the decode row.
+  const int wx_min = knob::i(KN::WXA16_MIN), wx_max = knob::i(KN::WXA16_MAX);
+  const int wx_tn = knob::i(KN::WXA16_TN), wx_nsg = knob::i(KN::WXA16_NSG), wx_split = knob::i(KN::WXA16_SPLIT);
+  BufRef wx_xs;  // float [16, K/64] group sums of the activations
+  const int wxp_min = knob::i(KN::WXA16P_MIN), wxp_tm = knob::i(KN::WXA16P_TM), wxp_nsg = knob::i(KN::WXA16P_NSG);
+  BufRef wxp_xs; size_t wxp_cap = 0;
+  bool wxp_takes(const QLinear& W, int M) const {
+    return g.nax && wxp_min > 0 && M >= wxp_min && !W.flipped && !W.ldk && W.bits == 4 && W.K % 64 == 0 && W.N % 32 == 0 && !a8_ready;
+  }
+  void wxa16p(Enc& e, const BufRef& A, const QLinear& W, const BufRef& C, int M, int mode) {
+    const int kg = W.K / 64;
+    const size_t need = (size_t)M * kg * 4;
+    if (need > wxp_cap) { if (wxp_xs.buf) g.release(wxp_xs.buf); wxp_xs = g.alloc(need); wxp_cap = need; }
+    struct { int M, K; } xa{M, W.K};
+    e.k("wxa16_xsum").buf(0, A).buf(1, wxp_xs).args(2, xa);
+    e.threads(S3(kg * 32, M), S3(256));
+    const int TM = wxp_tm == 32 ? 32 : 64, NSG = TM == 32 ? 4 : wxp_nsg == 8 ? 8 : 4;
+    struct { int M, N, K, gps, split; } a{M, W.N, W.K, kg, 1};
+    char name[40];
+    snprintf(name, sizeof name, "w4a16p_%dx128s%d_m%d", TM, NSG, mode);
+    e.k(name).buf(0, A).buf(1, W.wq).buf(2, W.s).buf(3, W.b).buf(5, wxp_xs).buf(6, C).args(7, a);
+    e.groups(S3((M + TM - 1) / TM, (W.N + 127) / 128, 1), S3(32 * NSG));
+  }
+  bool wx_takes(const QLinear& W, int M) const {
+    return g.nax && wx_min > 0 && M >= wx_min && M <= wx_max && !W.flipped && !W.ldk && (W.bits == 4 || W.bits == 8) &&
+           W.K % 64 == 0 && W.N % 32 == 0 && !a8_ready;
+  }
+  int wx_splits(const QLinear& W) const {  // by shape only: the same rows get the same bits at every M
+    const int kg = W.K / 64, TN = W.bits == 8 && wx_tn == 256 ? 128 : wx_tn, tiles = (W.N + TN - 1) / TN;
+    if (wx_split >= 0) return wx_split > 1 && kg % wx_split == 0 && W.N <= kSplitMaxN ? wx_split : 1;
+    if (tiles >= route::lazy_w4a8_split_tiles(g.cores) || W.N > kSplitMaxN) return 1;
+    for (int c : {8, 4, 2})
+      if (kg % c == 0 && tiles * c <= 6 * g.cores) return c;
+    return 1;
+  }
+  void wxa16(Enc& e, const BufRef& A, const QLinear& W, const BufRef& C, int M, int mode) {
+    const int kg = W.K / 64;
+    if (!wx_xs.buf) wx_xs = g.alloc((size_t)16 * 1024 * 4);
+    if (kg > 1024) { fprintf(stderr, "wxa16: K=%d over the group-sum scratch\n", W.K); exit(1); }
+    struct { int M, K; } xa{M, W.K};
+    e.k("wxa16_xsum").buf(0, A).buf(1, wx_xs).args(2, xa);
+    e.threads(S3(kg * 32, M), S3(256));
+    const int TN = W.bits == 8 && wx_tn == 256 ? 128 : wx_tn;
+    const int NSG = TN == 32 ? 1 : TN == 64 ? std::min(wx_nsg, 2) : TN == 256 ? 4 : wx_nsg >= 4 ? 4 : 2;
+    const int S = wx_splits(W);
+    struct { int M, N, K, gps, split; } a{M, W.N, W.K, kg / S, S};
+    char name[40];
+    static const int stage = knob::i(KN::WXA16_STAGE);
+    if (stage && W.bits == 4) {
+      // instances (TN, NSG, KS): (128,4,2|4) (64,2,4|8|16) (64,4,8|16) (32,1,8|16|32); WXA16_TN / _NSG / _STAGE pick
+      const int sTN = wx_tn, KS = stage, sNSG = sTN == 32 ? 1 : sTN == 128 ? 4 : wx_nsg >= 4 ? 4 : 2;
+      const int sS = wx_splits(W);
+      snprintf(name, sizeof name, "w4a16s_%ds%dk%d_m%d", sTN, sNSG, KS, sS > 1 ? 3 : mode);
+      struct { int M, N, K, gps, split; } as{M, W.N, W.K, kg / sS, sS};
+      e.k(name).buf(0, A).buf(1, W.wq).buf(2, W.s).buf(3, W.b).buf(5, wx_xs).buf(6, sS > 1 ? splitk : C).args(7, as);
+      e.groups(S3((M + 15) / 16, (W.N + sTN - 1) / sTN, sS), S3(32 * sNSG));
+      if (sS > 1) {
+        ReduceArgs ra{M, W.N, sS, mode == 1};
+        e.k("splitk_reduce").buf(0, splitk).buf(1, C).args(2, ra);
+        e.threads(S3(W.N, M), S3(256));
+      }
+      return;
+    }
+    snprintf(name, sizeof name, "w%da16_%ds%d_m%d", W.bits, TN, W.bits == 8 && TN == 128 ? 4 : NSG, S > 1 ? 3 : mode);
+    e.k(name).buf(0, A).buf(1, W.wq).buf(2, W.s).buf(3, W.b).buf(5, wx_xs).buf(6, S > 1 ? splitk : C).args(7, a);
+    e.groups(S3((M + 15) / 16, (W.N + TN - 1) / TN, S), S3(32 * (W.bits == 8 && TN == 128 ? 4 : NSG)));
+    if (S > 1) {
+      ReduceArgs ra{M, W.N, S, mode == 1};
+      e.k("splitk_reduce").buf(0, splitk).buf(1, C).args(2, ra);
+      e.threads(S3(W.N, M), S3(256));
+    }
+  }
   void gemm(Enc& e, const BufRef& A, const QLinear& W, const BufRef& C, int M, int mode, bool defer = false) {
     flush_split(e);
     // FN_NATIVE_VERIFY (fn-decode): 3-4 rows (MTP verify blocks) of a native-width linear on qmvs, every row per
@@ -390,6 +467,8 @@ struct LinearOps : route::RoutePolicy {
       e.groups(S3(1, (W.N + 7) / 8), S3(64));
       return;
     }
+    if (wx_takes(W, M)) { wxa16(e, A, W, C, M, mode); return; }
+    if (wxp_takes(W, M)) { wxa16p(e, A, W, C, M, mode); return; }
     const route::Shape sh = shape(W);
     const route::Kern k = pick(sh, M, a8_ready);
     if (record) note_shape(sh);
@@ -473,20 +552,20 @@ struct LinearOps : route::RoutePolicy {
       }
       case Kern::QmmSplitK: {  // qmm_splitk is built on the NAX tiles
         // Narrow output: split K so the GPU has enough threadgroups, then reduce (and add the residual).
-        const int bm = M <= 32 ? 32 : 64, S = qmm_split(sh, M);
+        const int bm = qmm_bm(M), S = qmm_split(sh, M);
         SplitArgs sa{M, W.N, W.K, W.K / S};
         e.k(pso(10, {W.bits, bm, W.flipped}, [&] {
           snprintf(name, sizeof name, "qmm_splitk_b%d_bm%d", W.bits, bm);
           return fc(name, {{40, W.flipped}});
         })).buf(0, W.wq).buf(1, W.s).buf(2, W.b).buf(3, A).buf(4, splitk).args(5, sa);
-        e.groups(S3((W.N + 63) / 64, (M + bm - 1) / bm, S), S3(128));
+        e.groups(S3((W.N + 63) / 64, (M + bm - 1) / bm, S), S3(bm == 16 ? 64 : 128));
         ReduceArgs ra{M, W.N, S, mode == 1};
         e.k("splitk_reduce").buf(0, splitk).buf(1, C).args(2, ra);
         e.threads(S3(W.N, M), S3(256));
         return;
       }
       case Kern::MlxQmm:
-      case Kern::MlxQmmSg: mlx_qmm(e, A, W, C, M, mode, M <= 32 ? 32 : 64); return;  // K-slice views too
+      case Kern::MlxQmmSg: mlx_qmm(e, A, W, C, M, mode, g.nax ? qmm_bm(M) : M <= 32 ? 32 : 64); return;  // K-slice views too
       default: fprintf(stderr, "route: %s is not a LinearOps kernel\n", route::cap(k).name); exit(1);
     }
   }

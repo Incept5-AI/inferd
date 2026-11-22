@@ -92,6 +92,10 @@ template <typename T, int group_size, int bits, int BM, int BK = 64, int BN = 64
 #define SPLITK(bits, bm) \
   instantiate_kernel("qmm_splitk_b" #bits "_bm" #bm, qmm_splitk, bfloat16_t, 64, bits, bm)
 SPLITK(4, 32) SPLITK(4, 64) SPLITK(8, 32) SPLITK(8, 64) SPLITK(5, 32) SPLITK(5, 64) SPLITK(6, 32) SPLITK(6, 64)
+// 16-row tiles (QMM_BM16): WM 1 x WN 2, the 32-row tile's per-simdgroup work for rows 0..15 (same bits).
+#define SPLITK16(bits) \
+  instantiate_kernel("qmm_splitk_b" #bits "_bm16", qmm_splitk, bfloat16_t, 64, bits, 16, 64, 64, 1, 2)
+SPLITK16(4) SPLITK16(8) SPLITK16(5) SPLITK16(6)
 
 // out[m, n] (+)= sum_s part[s, m, n]. grid (N, M).
 struct ReduceArgs { int M, N, S, add; };

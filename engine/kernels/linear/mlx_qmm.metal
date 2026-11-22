@@ -12,3 +12,8 @@ QMM(4, 32, true) QMM(4, 32, false) QMM(4, 64, true) QMM(4, 64, false)
 QMM(8, 32, true) QMM(8, 32, false) QMM(8, 64, true) QMM(8, 64, false)
 QMM(5, 32, true) QMM(5, 32, false) QMM(5, 64, true) QMM(5, 64, false)
 QMM(6, 32, true) QMM(6, 32, false) QMM(6, 64, true) QMM(6, 64, false)
+// 16-row tiles (QMM_BM16, q27-single 2026-11-21): 2 simdgroups (WM 1 x WN 2), each the same 16 x 32 sub-tile as in the
+// 32-row tile, so rows 0..15 get the same instructions and bits; the 32-row tile at M <= 16 spent half its MMAs on padding.
+#define QMM16(bits, al) \
+  instantiate_kernel("mlx_qmm_b" #bits "_bm16_al" #al, affine_qmm_t_nax, bfloat16_t, 64, bits, al, false, 16, 64, 64, 1, 2)
+QMM16(4, true) QMM16(4, false) QMM16(8, true) QMM16(8, false) QMM16(5, true) QMM16(5, false) QMM16(6, true) QMM16(6, false)

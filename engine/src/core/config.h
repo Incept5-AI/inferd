@@ -204,6 +204,16 @@ constexpr double kBig = 1e18;
   X(QA8_TILE, Perf, None, Atoi, -1, "", -1, 6, "QA8 tile (index into kQa8Tiles; -1 per machine)") \
   X(QA8_RF, Perf, None, Atoi, -1, "", -1, 1, "QA8 rasterisation: 1 row tiles fastest, 0 columns, -1 auto") \
   X(PF8_MIN, Perf, None, Atoi, 512, "", -kBig, kBig, "PF8 from this many rows") \
+  X(QMM_BM16, Perf, None, Flag, 1, "", 0, 1, "NAX qmm / split-K with a 16-row tile (2 simdgroups) for M <= 16: the 32-row tile's second half only multiplied padding; same per-simdgroup work, same bits") \
+  X(WXA16_MIN, Perf, None, Atoi, 0, "0 (opt-in until gated)", 0, 16, "rows from which bf16-activation GEMMs on the neural accelerators (wxa16) take 4/8-bit linears on NAX GPUs (exact: fp32 accumulation, no weight copy); 1 = the decode row too, so verify rows get the decode row's bits; 0 off") \
+  X(WXA16_MAX, Perf, None, Atoi, 16, "", 0, 16, "most rows wxa16 takes (its tile is 16 rows)") \
+  X(WXA16_TN, Perf, None, Atoi, 128, "", 32, 256, "wxa16 column tile (32/64/128/256)") \
+  X(WXA16_NSG, Perf, None, Atoi, 4, "", 1, 4, "wxa16 simdgroups per tile") \
+  X(WXA16P_MIN, Experiment, None, Atoi, 0, "", 0, 1 << 20, "prefill experiment: rows from which 4-bit linears use wxa16 prefill tiles (0 off)") \
+  X(WXA16P_TM, Experiment, None, Atoi, 64, "", 32, 64, "wxa16 prefill row tile (32/64)") \
+  X(WXA16P_NSG, Experiment, None, Atoi, 4, "", 4, 8, "wxa16 prefill simdgroups (64-row tile: 4/8)") \
+  X(WXA16_STAGE, Experiment, None, Atoi, 0, "", 0, 8, "wxa16 4-bit: stage KS groups of raw codes in threadgroup memory (0 = read the tensor from device memory)") \
+  X(WXA16_SPLIT, Perf, None, Atoi, -1, "", -1, 16, "wxa16 split-K: -1 by shape (tiles < 3 x cores), else forced") \
   X(QMV_MAX, Perf, None, Atoi, 2, "", -kBig, kBig, "rows up to which qmv4/qmv8 run (R >= 4 spills registers)") \
   X(QMV_ROWS, Perf, None, Atoi, 2, "", -kBig, kBig, "rows per qmv dispatch") \
   X(QMV_NARROW_N, Perf, None, Atoi, 512, "", -kBig, kBig, "outputs below which qmv takes the narrow path") \

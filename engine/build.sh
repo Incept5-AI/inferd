@@ -46,6 +46,7 @@ xcrun metal -std=metal4.0 -O3 -c kernels/attn/attn_mpp.metal -o build/attn_mpp.a
 xcrun metal -std=metal4.0 -O3 -c kernels/moe/moe.metal -o build/moe.air
 xcrun metal -std=metal4.0 -O3 -c kernels/model/qwen4.metal -o build/qwen4.air
 xcrun metal -std=metal4.0 -O3 -c kernels/linear/qmvb.metal -o build/qmvb.air
+xcrun metal -std=metal4.0 -O3 -c kernels/linear/wxa16.metal -o build/wxa16.air
 xcrun metal -std=metal4.0 -O3 -I third_party/mlx -c kernels/moe/mlx_gather.metal -o build/mlx_gather.air
 xcrun metal -std=metal4.0 -O3 -I third_party/mlx -c kernels/moe/fnp_gather.metal -o build/fnp_gather.air
 xcrun metal -std=metal4.0 -O3 -c kernels/attn/tree.metal -o build/tree.air
@@ -77,7 +78,7 @@ xcrun metal -std=metal4.0 -O3 "${EXACT[@]}" -c kernels/recur/kda_decode.metal -o
 xcrun metal -std=metal4.0 -O3 "${EXACT[@]}" -c kernels/model/g5_mhc.metal -o build/g5_mhc.air
 # DeepSeek V4.1 decode kernels (p20-ds; refactor L4), exact build
 xcrun metal -std=metal4.0 -O3 "${EXACT[@]}" -c kernels/model/dsv41_dec.metal -o build/dsv41_dec.air
-xcrun metallib build/lmqa.air build/lmqa_nax.air build/tree.air build/qmvb.air build/qwen4.air build/mlx_gather.air build/moe.air build/w4a8.air build/ane.air build/attn_mpp.air build/core.air build/mlx_qmm.air build/mlx_qmm_sg.air build/qmm_splitk.air build/spec.air build/mlx_attn.air build/attn_paged.air build/mlx_gemm.air build/mlx_gemm_splitk.air build/fnp_gather.air build/pf8.air build/qa8.air build/glm.air build/glm_smla.air build/glm5f.air build/glm5f_mma.air build/mlx_fpq.air build/mlx_fpq_nax.air build/dsv41.air build/dsv41_dec.air build/dsv41_gqmv.air build/a8mx.air build/dsattn_nax.air build/moe_m1.air build/qmv_fast.air build/kda_decode.air build/g5_mhc.air -o build/core.metallib
+xcrun metallib build/tree.air build/qmvb.air build/wxa16.air build/qwen4.air build/mlx_gather.air build/moe.air build/w4a8.air build/ane.air build/attn_mpp.air build/core.air build/mlx_qmm.air build/mlx_qmm_sg.air build/qmm_splitk.air build/spec.air build/mlx_attn.air build/attn_paged.air build/mlx_gemm.air build/mlx_gemm_splitk.air build/fnp_gather.air build/pf8.air build/qa8.air build/glm.air build/glm_smla.air build/glm5f.air build/glm5f_mma.air build/mlx_fpq.air build/mlx_fpq_nax.air build/dsv41.air build/a8mx.air build/dsattn_nax.air build/lmqa.air build/lmqa_nax.air build/dsv41_dec.air build/dsv41_gqmv.air build/moe_m1.air build/qmv_fast.air build/kda_decode.air build/g5_mhc.air -o build/core.metallib
 clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framework IOKit -framework IOSurface tools/decode_test.mm -o build/decode_test
 clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framework IOKit -framework IOSurface tools/server.mm -o build/inferd
 clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framework IOKit -framework IOSurface tools/spec_test.mm -o build/spec_test
