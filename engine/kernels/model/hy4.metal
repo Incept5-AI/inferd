@@ -1166,3 +1166,76 @@ kernel void hy_q_absorb4(device const bfloat* q [[buffer(0)]], device const uint
     }
   }
 }
+
+// ---- Prefill-sized absorbs as tiled fp32 GEMMs per head (hy4-decode, 22 Nov): the per-(head, row) kernels re-dequantize
+// a head's 192 x 512 (q) or 256 x 512 (v) kv_b slab for every row (~0.15 TFLOP/s at 1,024 rows). Here a threadgroup
+// takes 32 rows x 32 columns of one head, stages A (f32) and the dequantized weights (s * q + b in fp32, the same
+// dequant as hy_dq4 / the old kernels) in threadgroup memory 32 deep, and accumulates on 8 x 8 fp32 simdgroup matrices.
+// fp32 throughout (exact class; another fixed summation order). 4 simdgroups, each a 16 x 16 quarter of the tile.
+//   QABS (TR = false): Q[r][h][n] = sum_k qn[r][h][k] * W[h * (dn + dv) + k][n],  k < dn (192), n < dl (512); f32 out.
+//   VGATE (TR = true): out[r][h * dv + n] = bf16(sum_k O[r][h][k] * W[h * (dn + dv) + dn + n][k] * sigmoid(gate)),
+//                      k < dl (512), n < dv (256).
+template <bool TR, typename TA>
+kernel void hy_absorb_mm(device const TA* A [[buffer(0)]], device const uint* kw [[buffer(1)]],
+                         device const bfloat* ks [[buffer(2)]], device const bfloat* kb [[buffer(3)]],
+                         device float* Q [[buffer(4)]], device const bfloat* gate [[buffer(5)]],
+                         device bfloat* out [[buffer(6)]], constant HyMla& a [[buffer(7)]],
+                         uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                         uint sg [[simdgroup_index_in_threadgroup]]) {
+  const int n0 = tg.x * 32, r0 = tg.y * 32, h = tg.z;
+  const int K = TR ? a.dl : a.dn, N = TR ? a.dv : a.dl, KW = a.dl / 8, KG = a.dl / 64;
+  const int row0 = h * (a.dn + a.dv) + (TR ? a.dn : 0);
+  const int a_rs = TR ? a.H * a.dl : a.H * (a.dn + a.dr), a_off = TR ? h * a.dl : h * (a.dn + a.dr);
+  threadgroup float As[32][36], Bs[32][36];
+  simdgroup_float8x8 acc[2][2];
+  for (int i = 0; i < 2; i++) for (int j = 0; j < 2; j++) acc[i][j] = simdgroup_float8x8(0);
+  const int sr = (sg >> 1) * 16, sc = (sg & 1) * 16;
+  for (int k0 = 0; k0 < K; k0 += 32) {
+    for (int e = tid; e < 32 * 32; e += 128) {
+      const int i = e >> 5, j = e & 31, r = r0 + i;
+      As[i][j] = r < a.R ? float(A[(size_t)r * a_rs + a_off + k0 + j]) : 0.f;
+      // B[k][n]: QABS W[row0 + k][n]; VGATE W[row0 + n][k]
+      const int wr = TR ? row0 + n0 + j : row0 + k0 + i, wc = TR ? k0 + i : n0 + j;
+      const uint word = kw[(size_t)wr * KW + (wc >> 3)];
+      const size_t gi = (size_t)wr * KG + (wc >> 6);
+      Bs[i][j] = float(ks[gi]) * float((word >> (4 * (wc & 7))) & 15u) + float(kb[gi]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int kk = 0; kk < 32; kk += 8) {
+      simdgroup_float8x8 am[2], bm[2];
+      for (int i = 0; i < 2; i++) simdgroup_load(am[i], &As[sr + 8 * i][kk], 36);
+      for (int j = 0; j < 2; j++) simdgroup_load(bm[j], &Bs[kk][sc + 8 * j], 36);
+      for (int i = 0; i < 2; i++) for (int j = 0; j < 2; j++) simdgroup_multiply_accumulate(acc[i][j], am[i], bm[j], acc[i][j]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  // epilogue through threadgroup memory (row bounds, gate)
+  for (int i = 0; i < 2; i++) for (int j = 0; j < 2; j++) simdgroup_store(acc[i][j], &As[sr + 8 * i][sc + 8 * j], 36);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (int e = tid; e < 32 * 32; e += 128) {
+    const int i = e >> 5, j = e & 31, r = r0 + i, n = n0 + j;
+    if (r >= a.R || n >= N) continue;
+    const float v = As[i][j];
+    if (TR) {
+      const size_t o = (size_t)r * a.H * a.dv + h * a.dv + n;
+      out[o] = bfloat(v * sigm(float(gate[o])));
+    } else {
+      Q[((size_t)r * a.H + h) * (a.dl + a.dr) + n] = v;
+    }
+  }
+}
+template [[host_name("hy_absorb_mm_q")]] kernel void hy_absorb_mm<false, bfloat>(device const bfloat*, device const uint*,
+    device const bfloat*, device const bfloat*, device float*, device const bfloat*, device bfloat*, constant HyMla&, uint3, uint, uint);
+template [[host_name("hy_absorb_mm_v")]] kernel void hy_absorb_mm<true, float>(device const float*, device const uint*,
+    device const bfloat*, device const bfloat*, device float*, device const bfloat*, device bfloat*, constant HyMla&, uint3, uint, uint);
+// The roped part of Q for the GEMM path: Q[r][h][dl + i] = rope(q_pe) as hy_q_absorb2. grid threads (dr / 2, H, R).
+kernel void hy_q_rope(device const bfloat* q [[buffer(0)]], device float* Q [[buffer(1)]], device const int* rpos [[buffer(2)]],
+                      device const float* inv [[buffer(3)]], constant HyMla& a [[buffer(4)]], uint3 gid [[thread_position_in_grid]]) {
+  const int t = gid.x, h = gid.y, r = gid.z;
+  if (t >= a.dr / 2 || h >= a.H || r >= a.R) return;
+  device const bfloat* qh = q + ((size_t)r * a.H + h) * (a.dn + a.dr);
+  device float* o = Q + ((size_t)r * a.H + h) * (a.dl + a.dr);
+  const float2 v = rope2(float(qh[a.dn + 2 * t]), float(qh[a.dn + 2 * t + 1]), rpos[r], inv[t]);
+  o[a.dl + 2 * t] = v.x;
+  o[a.dl + 2 * t + 1] = v.y;
+}

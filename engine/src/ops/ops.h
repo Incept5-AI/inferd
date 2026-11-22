@@ -201,9 +201,19 @@ class LatentMqa {
     const bool blk = R >= 16;  // prefill: 8 rows per threadgroup (kv_b decoded once per 8 rows)
     static const bool qa4 = knob::on(KN::HY_QABS4);
     const bool use4 = qa4 && R < mq_min && sp.dl == 512 && sp.dn % 4 == 0;
-    e.k(use4 ? "hy_q_absorb4" : "hy_q_absorb2").buf(0, qb).buf(1, w.kv_b.q.wq).buf(2, w.kv_b.q.s).buf(3, w.kv_b.q.b)
-        .buf(4, Q).buf(5, st.rpos).buf(6, inv).args(7, a);
-    e.groups(S3(H, R), S3(use4 ? 256 : 64));  // (hy_q_absorb8, 8 rows a threadgroup, measured slower: 64 accumulators)
+    static const int amm_min = knob::i(KN::HY_ABS_MM, 16);  // tiled fp32 GEMM absorbs from this many rows (0 off)
+    const bool amm = amm_min > 0 && R >= amm_min && sp.dl == 512 && sp.dn % 32 == 0 && sp.dv % 32 == 0;
+    if (amm) {
+      e.k("hy_absorb_mm_q").buf(0, qb).buf(1, w.kv_b.q.wq).buf(2, w.kv_b.q.s).buf(3, w.kv_b.q.b).buf(4, Q).buf(5, gt)
+          .buf(6, vo).args(7, a);
+      e.groups(S3(sp.dl / 32, (R + 31) / 32, H), S3(128));
+      e.k("hy_q_rope").buf(0, qb).buf(1, Q).buf(2, st.rpos).buf(3, inv).args(4, a);
+      e.threads(S3(sp.dr / 2, H, R), S3(32, 1, 1));
+    } else {
+      e.k(use4 ? "hy_q_absorb4" : "hy_q_absorb2").buf(0, qb).buf(1, w.kv_b.q.wq).buf(2, w.kv_b.q.s).buf(3, w.kv_b.q.b)
+          .buf(4, Q).buf(5, st.rpos).buf(6, inv).args(7, a);
+      e.groups(S3(H, R), S3(use4 ? 256 : 64));  // (hy_q_absorb8, 8 rows a threadgroup, measured slower: 64 accumulators)
+    }
     // Prefill-sized steps: one threadgroup per row for all heads (keys read once per row); decode: LatentMqaDecode
     // (split-K over keys, all heads per key block), or with HY_LMQA=0 the old one-threadgroup-per-(head, row) kernel.
     const bool mq = R >= mq_min && H % 32 == 0 && H <= 64 && sp.width() == 576 && ks.mode != 0;
@@ -227,9 +237,15 @@ class LatentMqa {
       if (mq) e.groups(S3(R), S3(1024));
       else e.groups(S3(H, R), S3(256));
     }
-    e.k(blk ? "hy_v_gate8" : "hy_v_gate2").buf(0, O).buf(1, w.kv_b.q.wq).buf(2, w.kv_b.q.s).buf(3, w.kv_b.q.b)
-        .buf(4, gt).buf(5, vo).args(6, a);
-    e.groups(S3(H, blk ? (R + 7) / 8 : R), S3(256));
+    if (amm) {
+      e.k("hy_absorb_mm_v").buf(0, O).buf(1, w.kv_b.q.wq).buf(2, w.kv_b.q.s).buf(3, w.kv_b.q.b).buf(4, Q).buf(5, gt)
+          .buf(6, vo).args(7, a);
+      e.groups(S3(sp.dv / 32, (R + 31) / 32, H), S3(128));
+    } else {
+      e.k(blk ? "hy_v_gate8" : "hy_v_gate2").buf(0, O).buf(1, w.kv_b.q.wq).buf(2, w.kv_b.q.s).buf(3, w.kv_b.q.b)
+          .buf(4, gt).buf(5, vo).args(6, a);
+      e.groups(S3(H, blk ? (R + 7) / 8 : R), S3(256));
+    }
     mm(g, e, vo, w.o.q, ob, R);
     rmsnorm(e, "bbb", ob, w.post_norm, out, R, sp.D, sp.eps);
   }
