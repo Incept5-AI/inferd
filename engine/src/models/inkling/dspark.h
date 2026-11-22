@@ -137,7 +137,7 @@ struct InkJoint {
     if (nd <= 0 || ndec >= NR) return best;
     std::vector<double> pr(nd, 1.0);
     double E = ndec, bestv = E / step_t(ndec, ndec);
-    int R = ndec, kmax = 0, bestR = ndec;
+    int R = ndec, kmax = 0, bestR = ndec, ndr = 0;
     std::vector<std::vector<int>> path;
     for (;;) {
       int bi = -1; double bm = 0;
@@ -148,13 +148,17 @@ struct InkJoint {
       }
       if (bi < 0) break;
       pr[bi] *= d[bi]->rate(k[bi] + 1);
+      ndr += k[bi] == 0;  // the drafter pass runs for the drafting requests only
       k[bi]++; R++; E += bm; kmax = std::max(kmax, k[bi]);
       path.push_back(k);
-      const double v = E / (step_t(ndec, R) + draft_t(nd, kmax));
+      const double v = E / (step_t(ndec, R) + draft_t(ndr, kmax));
       if (v > bestv) { bestv = v; best = k; bestR = R; }
     }
     // exploration: every 8th step one row past the best (so the next R's time is measured, not extrapolated)
-    if (explore && nstep++ % 8 == 7) {
+    // (only while drafting already pays: probing up from k = 0 costs a drafter pass; per-request re-probes cover it)
+    bool drafting = false;
+    for (int v : best) drafting |= v > 0;
+    if (explore && drafting && nstep++ % 8 == 7) {
       const int idx = bestR - ndec;  // path[idx] is one row past best
       if (idx < (int)path.size()) best = path[idx];
     }

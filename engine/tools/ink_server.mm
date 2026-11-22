@@ -388,15 +388,24 @@ int main(int argc, char** argv) {
             std::vector<const InkDepth*> d;
             for (auto* r : to_draft) d.push_back(&r->dep);
             kk = joint.choose(d, ndec, KM, spec_rows);
-            for (size_t i = 0; i < to_draft.size(); i++)  // re-probe a request that has not drafted for a while
-              if (to_draft[i]->dep.zero_run >= to_draft[i]->dep.probe_every && !kk[i]) kk[i] = std::min(KM, 2);
+            // re-probe at most one request per step: the one longest past its probe interval
+            int pi = -1, pz = 0;
+            for (size_t i = 0; i < to_draft.size(); i++) {
+              const int z = to_draft[i]->dep.zero_run - to_draft[i]->dep.probe_every;
+              if (!kk[i] && z >= 0 && (pi < 0 || z > pz)) { pi = (int)i; pz = z; }
+            }
+            if (pi >= 0) kk[pi] = std::min(KM, 2);
           }
+          // the drafter pass runs for the drafting requests only (the rings are written by every target step)
+          std::vector<int> who_d;
           for (size_t i = 0; i < to_draft.size(); i++) {
             Req* r = to_draft[i];
             r->dep.share(&costs[ndec]);
             const int k = joint_on ? kk[i] : r->dep.choose(KM);
             if (!joint_on) kk.push_back(k);
+            if (!k) continue;
             kmax = std::max(kmax, k);
+            who_d.push_back((int)i);
             an.push_back(r->next); ps.push_back((int)r->fed.size()); sl.push_back(r->slot);
           }
           if (kmax) {
@@ -404,8 +413,8 @@ int main(int argc, char** argv) {
             const double t0 = now();
             dr->draft(an, ps, sl, kmax, out);
             tdraft = now() - t0;
-            joint.draft_seen((int)to_draft.size(), kmax, tdraft);
-            for (size_t i = 0; i < to_draft.size(); i++) to_draft[i]->drafts.assign(out[i].begin(), out[i].begin() + kk[i]);
+            joint.draft_seen((int)who_d.size(), kmax, tdraft);
+            for (size_t j = 0; j < who_d.size(); j++) to_draft[who_d[j]]->drafts.assign(out[j].begin(), out[j].begin() + kk[who_d[j]]);
           }
         }
         for (size_t i = 0; i < running.size();) {
