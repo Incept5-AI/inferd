@@ -91,6 +91,10 @@ int main(int argc, char** argv) {
     const bool dspark = getenv("INK_DSPARK") && atoi(getenv("INK_DSPARK"));
     const int KM = std::min(7, getenv("INK_DSPARK_K") ? atoi(getenv("INK_DSPARK_K")) : 7);
     const int spec_rows = getenv("INK_SPEC_ROWS") ? atoi(getenv("INK_SPEC_ROWS")) : 8;
+    // INK_SPEC_MAXB: no drafts while more than this many requests decode (default 2). On the M6 a verify row costs
+    // ~16 ms of expert reads: at 4 agents even one draft each lost (ctxbench N=4 prose 29-31 vs 46 tok/s plain), and the
+    // per-request depth controller cannot see it because the step time is shared. A joint controller is the next step.
+    const int spec_maxb = getenv("INK_SPEC_MAXB") ? atoi(getenv("INK_SPEC_MAXB")) : 2;
     Inkling m(g, ck, pf_rows + max_running + spec_rows, max_running, nslot, cap, max_running + spec_rows);
     std::unique_ptr<InkDraft> dr;
     if (dspark) {
@@ -354,6 +358,7 @@ int main(int argc, char** argv) {
           int kmax = 0, ndec = 0;
           std::vector<int> kk;
           for (auto* r : running) ndec += !r->cancelled && r->decoding;
+          if (ndec > spec_maxb) to_draft.clear();
           for (auto* r : to_draft) {
             r->dep.share(&costs[ndec]);
             const int k = r->dep.choose(KM);
