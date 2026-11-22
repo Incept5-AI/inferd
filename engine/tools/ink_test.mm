@@ -417,17 +417,6 @@ int main(int argc, char** argv) {
            out.size() / (t2 - t1));
     return 0;
   }
-  if (cmd == "layout") {  // I1 shaping: the core descriptors of this model (caches by (layer, pass), attention, formats)
-    Inkling m(g, ck, 1024, 1, 1, argc > 3 ? atoi(argv[3]) : 8192);
-    const core::CacheLayout lay = m.cache_layout();
-    printf("%s", lay.describe().c_str());
-    printf("%zu specs, multipass %d, slot bytes %zu, geometry %016llx\n", lay.specs.size(), (int)lay.multipass(), lay.slot_bytes(),
-           (unsigned long long)lay.geometry_hash());
-    printf("attention: global %s; sliding %s\n", m.attn_spec(5).describe().c_str(), m.attn_spec(0).describe().c_str());
-    for (int l : {0, 1}) printf("experts layer %d: w13 %s, %zu bytes per expert\n", l, Inkling::fmt_of(m.L[l].w13).name().c_str(),
-                                Inkling::fmt_of(m.L[l].w13).matrix_bytes(m.L[l].w13.N, m.L[l].w13.K));
-    return 0;
-  }
   if (cmd == "bench") {
     const int ctx = atoi(argv[3]);
     std::vector<int> Bs;

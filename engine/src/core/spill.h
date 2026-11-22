@@ -164,8 +164,6 @@ struct SpillTier {
              block_bytes(), state_bytes(), KV_BLOCK, knob::text(KN::W4A8, "default").c_str());
     if (mi.kv4) snprintf(geo + strlen(geo), sizeof geo - strlen(geo), " kv4 rot %d", mi.kv4_rot);  // (KV8 manifests unchanged)
     if (mi.state_bf16) snprintf(geo + strlen(geo), sizeof geo - strlen(geo), " state bf16");  // (fp32 manifests unchanged)
-    if (m.layout().multipass())  // per-pass caches (I1): the layout itself (single-pass manifests unchanged)
-      snprintf(geo + strlen(geo), sizeof geo - strlen(geo), " layout %016llx", (unsigned long long)m.layout().geometry_hash());
     const std::string manifest = identity + "\n" + geo + "\n";
     if (persist && slurp(dir + "/MANIFEST") == manifest) {
       recover();
