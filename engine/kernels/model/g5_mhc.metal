@@ -65,8 +65,9 @@ kernel void g5b_part(device bfloat* X [[buffer(0)]], device const float* fn [[bu
   }
 }
 
-// grid R threadgroups of 256 (D <= 8192). xn = bf16(w * bf16(xc * rsqrt(mean xc^2 + neps))), xc = bf16(sum_i pre_i X_i).
-kernel void g5b_fin(device const bfloat* X [[buffer(0)]], device const float* part [[buffer(1)]],
+// g5b_fin_ser: the first P19e version (one thread computes the mixes and the Sinkhorn; ~30 us a boundary at B=1,
+// laptop), kept to byte-check g5b_fin. grid R threadgroups of 256 (D <= 8192). xn = bf16(w * bf16(xc * rsqrt(mean xc^2 + neps))), xc = bf16(sum_i pre_i X_i).
+kernel void g5b_fin_ser(device const bfloat* X [[buffer(0)]], device const float* part [[buffer(1)]],
                     device const float* base [[buffer(2)]], device const float* scale [[buffer(3)]],
                     device const bfloat* nw [[buffer(4)]], device bfloat* xn [[buffer(5)]], device float* post [[buffer(6)]],
                     device float* comb [[buffer(7)]], constant G5bArgs& a [[buffer(8)]],
@@ -98,6 +99,74 @@ kernel void g5b_fin(device const bfloat* X [[buffer(0)]], device const float* pa
       for (int j = 0; j < 4; j++) { float s = 0.f; for (int i = 0; i < 4; i++) s += cm[i][j]; for (int i = 0; i < 4; i++) cm[i][j] /= s + eps; }
     }
     for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) comb[(size_t)t * 16 + i * 4 + j] = cm[i][j];
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  device const bfloat* xr = X + (size_t)t * W;
+  constexpr int PT = 32;  // values a thread (D <= 256 * PT)
+  float xc[PT], ss = 0.f;
+  for (int k = 0; k < PT; k++) {
+    const int d = (int)tid + 256 * k;
+    if (d >= D) break;
+    float v = 0.f;
+    for (int i = 0; i < 4; i++) v = fma(tg_pre[i], float(xr[(size_t)i * D + d]), v);
+    xc[k] = float(bfloat(v));
+    ss = fma(xc[k], xc[k], ss);
+  }
+  ss = simd_sum(ss);
+  if (lane == 0) red[sg] = ss;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float tot = 0.f;
+  for (int s = 0; s < 8; s++) tot += red[s];
+  const float rn = rsqrt(tot / D + a.neps);
+  for (int k = 0; k < PT; k++) {
+    const int d = (int)tid + 256 * k;
+    if (d >= D) break;
+    xn[(size_t)t * D + d] = bfloat(float(nw[d]) * float(bfloat(xc[k] * rn)));
+  }
+}
+
+// grid R threadgroups of 256 (D <= 8192). xn = bf16(w * bf16(xc * rsqrt(mean xc^2 + neps))), xc = bf16(sum_i pre_i X_i).
+// The mixes and the Sinkhorn run on simdgroup 0, one lane per value (P19o): lane j sums mix j's 16 partials, lanes
+// 0..15 own comb element (i = lane / 4, j = lane % 4) and form each row / column sum from shuffles in g5b_fin_ser's
+// order (0 + v0 + v1 + v2 + v3), so every value is computed by the same operations in the same order: bytes equal
+// g5b_fin_ser's (~30 us -> a few us a boundary: the serial version spent its time on ~700 IEEE divisions in one thread).
+kernel void g5b_fin(device const bfloat* X [[buffer(0)]], device const float* part [[buffer(1)]],
+                    device const float* base [[buffer(2)]], device const float* scale [[buffer(3)]],
+                    device const bfloat* nw [[buffer(4)]], device bfloat* xn [[buffer(5)]], device float* post [[buffer(6)]],
+                    device float* comb [[buffer(7)]], constant G5bArgs& a [[buffer(8)]],
+                    uint t [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+  const int D = a.D, W = 4 * D;
+  threadgroup float tg_pre[4], red[8];
+  if (sg == 0) {
+    const int L = (int)lane;
+    float mj = 0.f;
+    if (L < 25) for (int c = 0; c < 16; c++) mj += part[((size_t)t * 16 + c) * 25 + L];
+    const float rr = rsqrt(simd_shuffle(mj, 24) / W + a.eps);
+    mj *= rr;
+    const float eps = 1e-6f;
+    if (L < 4) tg_pre[L] = 1.f / (1.f + exp(-fma(mj, scale[0], base[L]))) + eps;
+    else if (L < 8) post[(size_t)t * 4 + L - 4] = 2.f / (1.f + exp(-fma(mj, scale[1], base[L])));
+    const int q = L & 15, i = q >> 2, j = q & 3;
+    float c = fma(simd_shuffle(mj, (ushort)(8 + q)), scale[2], base[8 + q]);
+    float mx = -INFINITY;
+    for (int k = 0; k < 4; k++) mx = max(mx, simd_shuffle(c, (ushort)(i * 4 + k)));
+    c = exp(c - mx);
+    float s = 0.f;
+    for (int k = 0; k < 4; k++) s += simd_shuffle(c, (ushort)(i * 4 + k));
+    c = c / s + eps;
+    s = 0.f;
+    for (int k = 0; k < 4; k++) s += simd_shuffle(c, (ushort)(k * 4 + j));
+    c /= s + eps;
+    for (int it = 1; it < a.n; it++) {
+      s = 0.f;
+      for (int k = 0; k < 4; k++) s += simd_shuffle(c, (ushort)(i * 4 + k));
+      c /= s + eps;
+      s = 0.f;
+      for (int k = 0; k < 4; k++) s += simd_shuffle(c, (ushort)(k * 4 + j));
+      c /= s + eps;
+    }
+    if (L < 16) comb[(size_t)t * 16 + L] = c;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   device const bfloat* xr = X + (size_t)t * W;
