@@ -839,3 +839,132 @@ GLM_AU(1)
 GLM_AU(2)
 GLM_AU(4)
 GLM_AU(8)
+
+// glm53-decode step 3b (GLM_DN_PAR=2): the MoE down projection + combine with every weight row read by a whole
+// simdgroup in 32-byte lane loads (moe_dn2 / glm_dn_par read each 1 KB row in 64-byte segments: 8 lanes x 8 bytes).
+// Threadgroup = one simdgroup per slot (8 routed + shared) x 4 outputs h0..h0+3; lane l holds the 64 activations of
+// group l (I = 2,048 = 32 groups of 64) and reads its group's 32 bytes of each row: s * sum(q x) + b * sum(x), then
+// simd_sum -> bf16 d (as moe_dn2 rounds it). Combine: tot = sum_j w_j d_j in slot order, out = bf16(o + bf16(tot)).
+// Exact class (fp32; a different summation order than moe_dn2). grid: threadgroups (H / 4, T), 32 * (k + 1) threads.
+struct GlmDn2Args { int k, I, H, xr; };
+kernel void glm_dn_rows(device const bfloat* act [[buffer(0)]], device const int* ridx [[buffer(1)]],
+                        device const float* rw [[buffer(2)]], device const float* rsg [[buffer(3)]],
+                        device const uchar* EW [[buffer(4)]], device const bfloat* ES [[buffer(5)]],
+                        device const bfloat* EBi [[buffer(6)]], device const uchar* SW [[buffer(7)]],
+                        device const bfloat* SS [[buffer(8)]], device const bfloat* SBi [[buffer(9)]],
+                        device bfloat* out [[buffer(10)]], constant GlmDn2Args& p [[buffer(11)]],
+                        uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                        uint lane [[thread_index_in_simdgroup]], uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup float dj[4][12];
+  const int t = tg.y, I = p.I, H = p.H, h0 = tg.x * 4, j = sg, G = I / 64;
+  device const bfloat* xr = act + ((size_t)t * (p.k + 1) + j) * I + lane * 64;
+  float xv[64], sx = 0;
+#pragma unroll
+  for (int i = 0; i < 64; i++) { xv[i] = xr[i]; sx += xv[i]; }
+  const bool routed = j < p.k;
+  const size_t rb = routed ? (size_t)ridx[t * p.k + j] * H : 0;
+  const uint xm = routed ? 0u : uint(p.xr & 15) * 0x11111111u;
+  for (int hh = 0; hh < 4; hh++) {
+    const int h = h0 + hh;
+    const size_t r = routed ? rb + h : (size_t)h;
+    device const uchar* W = routed ? EW : SW;
+    const float s = routed ? float(ES[r * G + lane]) : float(SS[r * G + lane]);
+    const float b = routed ? float(EBi[r * G + lane]) : float(SBi[r * G + lane]);
+    device const uint4* wp = (device const uint4*)(W + r * (I / 2) + lane * 32);
+    const uint4 u0 = wp[0] ^ uint4(xm), u1 = wp[1] ^ uint4(xm);
+    const uint w[8] = {u0.x, u0.y, u0.z, u0.w, u1.x, u1.y, u1.z, u1.w};
+    float q = 0;
+#pragma unroll
+    for (int a = 0; a < 8; a++)
+#pragma unroll
+      for (int i = 0; i < 8; i++) q += float((w[a] >> (4 * i)) & 15u) * xv[8 * a + i];
+    const float d = simd_sum(s * q + b * sx);
+    if (lane == 0) dj[hh][j] = float(bfloat(d));
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid >= 4) return;
+  const int h = h0 + tid;
+  float tot = 0;
+  for (int jj = 0; jj <= p.k; jj++) tot += (jj < p.k ? rw[t * p.k + jj] : rsg[t]) * dj[tid][jj];
+  device bfloat& o = out[(size_t)t * H + h];
+  o = bfloat(float(o) + float(bfloat(tot)));
+}
+
+// glm53-decode step 3c (GLM_GU_ROWS): moe_gu2's gate/up SwiGLU with 32-byte lane loads: lane l takes groups l, l + 32,
+// l + 64 of the K = 6,144 row (64 values, one scale / bias each), so a simdgroup reads 1 KB of a row per step instead
+// of 256 B. Plan, slots, shared expert and the output rounding as moe_gu2 (act = bf16(bf16(silu(bf16 g))) * bf16 u)).
+// Exact class (fp32; a different summation order). grid: threadgroups (I / 8, T * k + T), 256 threads. TM >= T.
+struct GlmGuArgs { int k, I, K, xr, T; };
+template <int TM>
+kernel void glm_gu_rows(device const bfloat* x [[buffer(0)]], device const int* plan [[buffer(1)]],
+                        device const uchar* EW [[buffer(2)]], device const bfloat* ES [[buffer(3)]],
+                        device const bfloat* EBi [[buffer(4)]], device const uchar* SW [[buffer(5)]],
+                        device const bfloat* SS [[buffer(6)]], device const bfloat* SBi [[buffer(7)]],
+                        device bfloat* act [[buffer(8)]], constant GlmGuArgs& p [[buffer(9)]],
+                        uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                        uint lane [[thread_index_in_simdgroup]]) {
+  const int u = tg.y, T = p.T, kk = p.k, NU = T * kk, I = p.I, K = p.K, G = K / 64;
+  const int n = tg.x * 8 + sg;
+  if (n >= I) return;
+  int pick[TM];
+  bool shared = u >= NU;
+  size_t rg, ru;
+  device const uchar* W;
+  device const bfloat* Sc;
+  device const bfloat* Bi;
+  uint xm = 0;
+  if (shared) {
+    const int t = u - NU;
+    for (int i = 0; i < TM; i++) pick[i] = i == t ? kk : -1;
+    rg = n; ru = n + I; W = SW; Sc = SS; Bi = SBi; xm = uint(p.xr & 15) * 0x11111111u;
+  } else {
+    if (u >= plan[0]) return;
+    const int e = plan[1 + u];
+    device const int* upick = plan + 1 + NU + u * 8;
+    for (int i = 0; i < TM; i++) pick[i] = i < T ? upick[i] : -1;
+    rg = (size_t)e * 2 * I + n; ru = rg + I; W = EW; Sc = ES; Bi = EBi;
+  }
+  float ag[TM], au[TM];
+  for (int t = 0; t < TM; t++) ag[t] = au[t] = 0;
+  for (int gq = lane; gq < G; gq += 32) {
+    const float sgv = Sc[rg * G + gq], bgv = Bi[rg * G + gq], suv = Sc[ru * G + gq], buv = Bi[ru * G + gq];
+    device const uint4* wg = (device const uint4*)(W + rg * (K / 2) + gq * 32);
+    device const uint4* wu = (device const uint4*)(W + ru * (K / 2) + gq * 32);
+    const uint4 g0 = wg[0] ^ uint4(xm), g1 = wg[1] ^ uint4(xm), u0 = wu[0] ^ uint4(xm), u1 = wu[1] ^ uint4(xm);
+    const uint wgw[8] = {g0.x, g0.y, g0.z, g0.w, g1.x, g1.y, g1.z, g1.w};
+    const uint wuw[8] = {u0.x, u0.y, u0.z, u0.w, u1.x, u1.y, u1.z, u1.w};
+    for (int t = 0; t < TM; t++) {
+      if (pick[t] < 0) continue;
+      device const bfloat* xr = x + (size_t)t * K + gq * 64;
+      float dg = 0, du = 0, sx = 0;
+#pragma unroll
+      for (int a = 0; a < 8; a++)
+#pragma unroll
+        for (int i = 0; i < 8; i++) {
+          const float xv = xr[8 * a + i];
+          sx += xv;
+          dg += float((wgw[a] >> (4 * i)) & 15u) * xv;
+          du += float((wuw[a] >> (4 * i)) & 15u) * xv;
+        }
+      ag[t] += sgv * dg + bgv * sx;
+      au[t] += suv * du + buv * sx;
+    }
+  }
+  for (int t = 0; t < TM; t++) {
+    if (pick[t] < 0) continue;
+    const float g = float(bfloat(simd_sum(ag[t]))), uu = float(bfloat(simd_sum(au[t])));
+    if (lane == 0) act[((size_t)t * (kk + 1) + pick[t]) * I + n] = bfloat(float(bfloat(g / (1.f + exp(-g)))) * uu);
+  }
+}
+template [[host_name("glm_gu_rows_t1")]] kernel void glm_gu_rows<1>(device const bfloat*, device const int*, device const uchar*,
+    device const bfloat*, device const bfloat*, device const uchar*, device const bfloat*, device const bfloat*, device bfloat*,
+    constant GlmGuArgs&, uint2, uint, uint);
+template [[host_name("glm_gu_rows_t2")]] kernel void glm_gu_rows<2>(device const bfloat*, device const int*, device const uchar*,
+    device const bfloat*, device const bfloat*, device const uchar*, device const bfloat*, device const bfloat*, device bfloat*,
+    constant GlmGuArgs&, uint2, uint, uint);
+template [[host_name("glm_gu_rows_t4")]] kernel void glm_gu_rows<4>(device const bfloat*, device const int*, device const uchar*,
+    device const bfloat*, device const bfloat*, device const uchar*, device const bfloat*, device const bfloat*, device bfloat*,
+    constant GlmGuArgs&, uint2, uint, uint);
+template [[host_name("glm_gu_rows_t8")]] kernel void glm_gu_rows<8>(device const bfloat*, device const int*, device const uchar*,
+    device const bfloat*, device const bfloat*, device const uchar*, device const bfloat*, device const bfloat*, device bfloat*,
+    constant GlmGuArgs&, uint2, uint, uint);

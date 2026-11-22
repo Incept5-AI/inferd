@@ -361,9 +361,10 @@ constexpr double kBig = 1e18;
   X(GLM_IDX_TC, Perf, None, Atoi, 1, "", -kBig, kBig, "GLM-5.3 tensor-op indexer scores") \
   X(GLM_LMQA, Correctness, Exact, Atoi, 64, "", 0, 256, "GLM-5.3: decode attention (steps < GLM_SMLA_ROWS rows) on LatentMqaDecode with chunks of this many keys (multiple of 16; 0 = glm_attn_mma split + combine). glm53-decode lane") \
   X(GLM_ROUTE_FUSE, Perf, None, Atoi, 0, "", 0, 1, "GLM-5.3 decode steps (<= 8 rows): router GEMV one row per threadgroup + routing and plan in one launch (same bits as moe_router16 -> moe_route_glm -> moe_plan_given). glm53-decode lane") \
-  X(GLM_DN_PAR, Perf, None, Atoi, 0, "", 0, 1, "GLM-5.3 decode MoE down + combine with every slot in parallel (glm_dn_par: moe_dn2's expressions and order, meant to give the same bits). glm53-decode lane") \
+  X(GLM_DN_PAR, Correctness, Exact, Atoi, 0, "", 0, 2, "GLM-5.3 decode MoE down + combine: 1 = glm_dn_par (every slot in parallel, moe_dn2's expressions; NOT byte-identical: fast-math contraction differs, 1-5 outputs in 1e4); 2 = glm_dn_rows (each weight row read by a whole simdgroup in 32-byte lane loads; exact class, a different summation order). glm53-decode lane") \
   X(GLM_OPROJ_SK, Correctness, Exact, Atoi, 0, "", 0, 16, "GLM-5.3: attention output projection at steps of <= 2 rows as a split-K matvec over this many K slices (qmv4's arithmetic per slice, fp32 partials summed in slice order; 0/1 = qmv4). glm53-decode lane") \
   X(GLM_AU_SG, Correctness, Exact, Atoi, 0, "", 0, 1, "GLM-5.3: absorb / unembed at steps of <= 8 rows with one simdgroup per weight row, weights read once for every row (fp32, a different summation order than glm_absorb / glm_unembed). glm53-decode lane") \
+  X(GLM_GU_ROWS, Correctness, Exact, Atoi, 0, "", 0, 1, "GLM-5.3 decode MoE gate/up with 32-byte lane loads (glm_gu_rows; exact class, a different summation order than moe_gu2). glm53-decode lane") \
   X(GLM_SMLA_ROWS, Perf, None, Atoi, 64, "", -kBig, kBig, "GLM-5.3 sparse MLA prefill kernel from this many rows") \
   X(TOP16_SHARDS, Perf, None, Atoi, 64, "", -kBig, kBig, "drafter top-16: shards per row (0: one threadgroup)") \
   X(DRAFT_BLOCK, Perf, None, Atoi, 16, "16 (8 for MoE targets); clamped to 2..16", -kBig, kBig, "drafter block size") \

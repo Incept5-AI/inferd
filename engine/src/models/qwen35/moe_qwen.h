@@ -148,13 +148,21 @@ inline void Qwen35::encode_moe(Enc& e, const Layer& ly, int T) {
       if (on("mgu")) e.groups(S3(cfg.moe_inter / (8 * rps), k + 1), S3(256));
     } else {
     const int gt = T <= 1 ? 1 : T <= 2 ? 2 : T <= 4 ? 4 : 8;
+    static const bool glm_gur = knob::i(KN::GLM_GU_ROWS) != 0;  // glm53-decode step 3c: 32-byte lane loads (glm_gu_rows)
+    const bool ggr = cfg.glm && glm_gur && ly.egu.bits == 4 && ly.gate_up.bits == 4 && H % 2048 == 0;
+    if (ggr) {
+      char gn[24];
+      snprintf(gn, sizeof gn, "glm_gu_rows_t%d", gt);
+      e.k(gn).buf(0, xn).buf(1, plan).buf(2, ly.egu.wq).buf(3, ly.egu.s).buf(4, ly.egu.b).buf(5, ly.gate_up.wq)
+          .buf(6, ly.gate_up.s).buf(7, ly.gate_up.b).buf(8, moe_act2).args(9, ga);
+    } else
     e.k(lin.pso(gur ? 27 : 23, {ly.egu.bits, ly.gate_up.bits, gur ? rps : gt}, [&] {
       if (gur) snprintf(nm, sizeof nm, "moe_gu2r_%d_%d_r%d", ly.egu.bits, ly.gate_up.bits, rps);
       else snprintf(nm, sizeof nm, "moe_gu2_%d_%d_t%d", ly.egu.bits, ly.gate_up.bits, gt);
       return lin.named(nm);
     })).buf(0, xn).buf(1, plan).buf(2, ly.egu.wq).buf(3, ly.egu.s).buf(4, ly.egu.b).buf(5, ly.gate_up.wq)
         .buf(6, ly.gate_up.s).buf(7, ly.gate_up.b).buf(8, moe_act2).args(9, ga);
-    if (on("mgu")) e.groups(S3(cfg.moe_inter / (8 * (gur ? rps : 1)), T * k + T), S3(256));
+    if (on("mgu")) e.groups(S3(cfg.moe_inter / (8 * (gur && !ggr ? rps : 1)), T * k + T), S3(256));
     }
     struct { int k, I, H, xr, assign; } da{k, cfg.moe_inter, H, xd, cfg.qwen4};
     // MOE_DN_HB (fn-decode 22 Nov): moe_dn2b, threadgroups over runs of HB outputs of every slot
@@ -163,8 +171,14 @@ inline void Qwen35::encode_moe(Enc& e, const Layer& ly, int T) {
                      (ly.down.bits == 4 || ly.down.bits == 8);
     // GLM-5.3 (glm53-decode step 3, GLM_DN_PAR): every slot of the down projection in parallel, moe_dn2's expressions
     // and summation order (kernels/model/glm.metal glm_dn_par).
-    static const bool glm_dnp = knob::i(KN::GLM_DN_PAR) != 0;
-    if (cfg.glm && glm_dnp && ly.edown.bits == 4 && ly.down.bits == 4 && k <= 11 && cfg.moe_inter % 128 == 0) {
+    static const int glm_dnp = knob::i(KN::GLM_DN_PAR);
+    if (cfg.glm && glm_dnp == 2 && ly.edown.bits == 4 && ly.down.bits == 4 && k <= 11 && cfg.moe_inter == 2048 && H % 4 == 0) {
+      // step 3b: every weight row read by a whole simdgroup in 32-byte lane loads (glm_dn_rows)
+      struct { int k, I, H, xr; } d2{k, cfg.moe_inter, H, xd};
+      e.k("glm_dn_rows").buf(0, moe_act2).buf(1, ridx).buf(2, rw).buf(3, rsg).buf(4, ly.edown.wq).buf(5, ly.edown.s)
+          .buf(6, ly.edown.b).buf(7, ly.down.wq).buf(8, ly.down.s).buf(9, ly.down.b).buf(10, dst).args(11, d2);
+      if (on("mdn")) e.groups(S3(H / 4, T), S3(32 * (k + 1)));
+    } else if (cfg.glm && glm_dnp == 1 && ly.edown.bits == 4 && ly.down.bits == 4 && k <= 11 && cfg.moe_inter % 128 == 0) {
       e.k("glm_dn_par").buf(0, moe_act2).buf(1, ridx).buf(2, rw).buf(3, rsg).buf(4, ly.edown.wq).buf(5, ly.edown.s)
           .buf(6, ly.edown.b).buf(7, ly.down.wq).buf(8, ly.down.s).buf(9, ly.down.b).buf(10, dst).args(11, da);
       if (on("mdn")) e.groups(S3(H, T), S3(96));
