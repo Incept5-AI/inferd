@@ -490,6 +490,15 @@ int main(int argc, char** argv) {
                  dts * 1e3 / ntok, B * ntok / dts, (double)(Enc::dispatches - da) / (2 + ntok),
                  ndiff ? ("DIFF rows " + std::to_string(ndiff)).c_str() : "same", arm.c_str());
           fflush(stdout);
+          if (argc >= 8) {  // OUT.B<b>.<arm>.txt: this arm's tokens after the prompt (main run's first), one line per row
+            FILE* f = fopen((std::string(argv[7]) + ".B" + std::to_string(B) + "." + name + ".txt").c_str(), "w");
+            for (int s = 0; s < B; s++) {
+              const size_t p0 = (only >= 0 && s == 0 ? seqs0[only] : seqs0[s]).size();
+              for (size_t i = p0; i < sq[s].size(); i++) fprintf(f, "%d ", sq[s][i]);
+              fprintf(f, "\n");
+            }
+            fclose(f);
+          }
           if (aprof > 0) {
             auto* pm = new std::map<std::string, double>;
             auto* hm = new std::map<std::string, uint64_t>;
