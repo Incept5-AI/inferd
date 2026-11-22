@@ -305,6 +305,7 @@ constexpr double kBig = 1e18;
   X(DS_CONC, Perf, None, Flag, 1, "", 0, 1, "DeepSeek: phase-major kernels on a concurrent encoder (0: serial)") \
   X(DS_COMMIT_EVERY, Perf, None, Atoi, 4, "", 0, 1 << 10, "DeepSeek: commit a step's command buffer after layer 0 and then every N layers, without waiting (0: one buffer). Default 4 since 22 Nov: B=1 16k 26.9 -> 25.8 ms (tm1: 4 and 10 equal)") \
   X(DS_HC_SPLIT, Perf, None, Flag, 0, "", 0, 1, "DeepSeek: split hyper-connection mix (default: one kernel)") \
+  X(DS_ENGRAM_ASYNC, Perf, None, Flag, 0, "", 0, 1, "DeepSeek Engram: a decode / verify step's row reads run in the background, each Engram layer (1, 14) waiting for its rows just before it is encoded (the same rows: same bits)") \
   X(DS_ENGRAM_MMAP, Perf, None, Flag, 0, "", 0, 1, "DeepSeek Engram rows by memcpy from a mapping instead of pread") \
   X(DS_ENGRAM_RESIDENT, Perf, None, Flag, 0, "", 0, 1, "DeepSeek Engram tables held in host memory") \
   X(DS_NO_PREFETCH, Perf, None, Present, 0, "", 0, 1, "DeepSeek server: no Engram prefetch of the next chunk") \

@@ -262,6 +262,7 @@ struct DsSeq {
 
 struct Dsv41 {
   struct Layer {
+    dispatch_group_t eg_grp = nullptr;  // DS_ENGRAM_ASYNC: this layer's row reads in flight during the step's encode
     int ratio = 0;
     bool src = false, isrc = false, engram = false;
     DsLin wqa, wqb, wkv, wob, cwkv, cwg, iwqb, iwp, iwk, s1, s2, s3, egwkv;
@@ -789,7 +790,17 @@ struct Dsv41 {
     }
     const double te0 = CFAbsoluteTimeGetCurrent();
     if (pf_group) dispatch_group_wait(pf_group, DISPATCH_TIME_FOREVER);  // a prefetch for this step has finished
-    for (Layer& y : L) if (y.engram) engram_rows(y, items, ro, R);  // host reads first: rows depend only on tokens
+    // host reads first: rows depend only on tokens. DS_ENGRAM_ASYNC (decode and verify steps, no prefetch involved):
+    // the reads run in the background and each Engram layer waits for its own rows just before it is encoded, so they
+    // overlap the encode and the earlier layers' GPU work (DS_COMMIT_EVERY commits them as it goes).
+    eg_async_step = engram_async && pf.empty() && pf_next.empty();
+    for (Layer& y : L) if (y.engram) {
+      if (eg_async_step) {
+        if (!y.eg_grp) y.eg_grp = dispatch_group_create();
+        Layer* yp = &y; std::vector<Item>* ip = &items; const std::vector<int>* rp = &ro; const int Rr = R;
+        dispatch_group_async(y.eg_grp, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ engram_rows(*yp, *ip, *rp, Rr); });
+      } else engram_rows(y, items, ro, R);
+    }
     pf.clear();
     if (!pf_next.empty()) engram_prefetch(std::move(pf_next));  // the next step's prompt chunks, while this one runs
     pf_next.clear();
@@ -869,7 +880,10 @@ struct Dsv41 {
         }
         double t1 = now();
         bool compressed_early = false;
-        if (y.engram) engram_apply(e, y, R);
+        if (y.engram) {
+          if (eg_async_step) dispatch_group_wait(y.eg_grp, DISPATCH_TIME_FOREVER);
+          engram_apply(e, y, R);
+        }
         if (taps_on)
           for (int k = 0; k < 3; k++)
             if (l == tap_l[k]) {
@@ -1381,6 +1395,7 @@ struct Dsv41 {
   }
 
   int gather_rows = knob::i(KN::DS_GATHER_ROWS);
+  bool engram_async = knob::on(KN::DS_ENGRAM_ASYNC), eg_async_step = false;
   int xqmv_rows = knob::i(KN::DS_XQMV);  // MoE: gather GEMVs up to this many rows
   // DS_LMQA (p20-ds): sequences with at most this many rows in a step attend through ops::LatentMqaDecode (split-K
   // fp32, deterministic, window rows read in place from the ring); 0 = ds_attn3 / the prefill kernels for every row.
