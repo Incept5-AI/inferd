@@ -772,9 +772,10 @@ struct Dsv41 {
         const int Gc = items[i].s->G[cs_] + (ro[i + 1] - ro[i]) / cr_ + 1;
         cstride = std::max(cstride, ((Gc + c.cand_block - 1) / c.cand_block + 15) & ~15);
       }
-      if ((size_t)R * cstride > candmask_cap) {  // between steps: nothing in flight
+      const size_t cm_rows = std::max(R, cone_mid > 0 ? std::min(max_rows, R + cone_rows) : R);  // a cone adds tail rows
+      if (cm_rows * cstride > candmask_cap) {  // between steps: nothing in flight
         if (candmask.buf) g.release(candmask.buf);
-        candmask_cap = (size_t)R * cstride * 3 / 2;
+        candmask_cap = cm_rows * cstride * 3 / 2;
         candmask = g.alloc(candmask_cap);
       }
     }
