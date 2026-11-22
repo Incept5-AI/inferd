@@ -238,10 +238,7 @@ kernel void wxa16t_gemm(device const bfloat* A [[buffer(0)]], device const uchar
       device void*, constant Wxa16Args&, uint3, uint);
 WXT(0, 1) WXT(1, 1) WXT(2, 1) WXT(3, 1) WXT(0, 2) WXT(1, 2) WXT(2, 2) WXT(3, 2) WXT(0, 4) WXT(1, 4) WXT(2, 4) WXT(3, 4)
 WXT(0, 8) WXT(1, 8) WXT(2, 8) WXT(3, 8)
-kernel void copy_u4(device const uint4* src [[buffer(0)]], device uint4* dst [[buffer(1)]], constant uint& n [[buffer(2)]],
-                    uint gid [[thread_position_in_grid]]) {
-  if (gid < n) dst[gid] = src[gid];
-}
+// copy_u4 (the tiled repack copy) lives in kernels/common/core.metal, shared with MID_SNAP (same metallib).
 
 // Prefill row tiles on the tile-major layout (TM 32 / 64 rows per simdgroup; the weight block is read once per row tile).
 #define WXTP(TM, MODE, NSG)                                                                                             \

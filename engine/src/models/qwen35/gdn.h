@@ -68,7 +68,7 @@ inline void Qwen35::encode_gdn(Enc& e, Layer& ly, int T, int S, const GdnArgs& g
       run(io.seq_start, ms_tab.at(4));
       const size_t ps = (size_t)cfg.lhv * cfg.ldv * cfg.ldk * state_elem();
       const uint nv = (uint)(ps / 16);
-      e.k("fn_copy_u4").buf(0, ssm_state[ly.idx].at((size_t)ms_src * ps)).buf(1, ssm_state[ly.idx].at((size_t)ms_dst * ps)).args(2, nv);
+      e.k("copy_u4").buf(0, ssm_state[ly.idx].at((size_t)ms_src * ps)).buf(1, ssm_state[ly.idx].at((size_t)ms_dst * ps)).args(2, nv);
       e.threads(S3(nv), S3(256));
       run(ms_tab.at(8), ms_tab.at(12));
     } else {

@@ -1780,10 +1780,9 @@ kernel void scale_rows(device bfloat* x [[buffer(0)]], constant ScaleArgs& p [[b
   v = bfloat(float(v) * p.s);
 }
 
-// A plain uint4 copy (MID_SNAP: the fp32 GDN state at the mid-step snapshot point into the snapshot slot). Named
-// fn_copy_u4 so it cannot collide with L5's copy_u4 (kernels/linear/wxa16.metal, the same body) when FN lands on top;
-// convergence: keep one shared copy_u4 in core.metal and point gdn.h back at it.
-kernel void fn_copy_u4(device const uint4* src [[buffer(0)]], device uint4* dst [[buffer(1)]], constant uint& n [[buffer(2)]],
+// A plain uint4 copy, shared: MID_SNAP (the fp32 GDN state at the mid-step snapshot point into the snapshot slot, gdn.h)
+// and the WXA16_TILED load-time repack (ops/linear.h). One definition per metallib (was fn_copy_u4 + wxa16.metal's copy_u4).
+kernel void copy_u4(device const uint4* src [[buffer(0)]], device uint4* dst [[buffer(1)]], constant uint& n [[buffer(2)]],
                     uint gid [[thread_position_in_grid]]) {
   if (gid < n) dst[gid] = src[gid];
 }
