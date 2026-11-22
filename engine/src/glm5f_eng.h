@@ -251,7 +251,7 @@ struct G5Engine {
     std::unique_ptr<Enc> penc;
     if (pick_out) {
       pcb = [g.queue commandBuffer];
-      penc = std::make_unique<Enc>(g, pcb);
+      penc = std::make_unique<Enc>(g, pcb, Glm5Flash::conc_enc());
       m.open_enc = penc.get();
     }
     const int NS = (int)W.size(), C = m.Hl * m.Dl, D = m.D, H = m.Hm, kv = m.kvlora, dq = m.dqk, dvh = m.dv;
@@ -364,10 +364,18 @@ struct G5Engine {
             .args(9, ba);
         e.groups(S3(bd2 ? 128 : 16, R), S3(bd2 ? 128 : 256));
       }
+      static const int bdsk_on = knob::i(KN::G5_BDSK);
+      const int bdsk = !bd2 ? 0 : bdsk_on == 2 && !(e.conc && e.autobar) ? 1 : bdsk_on;  // P19u (PROF_KERNELS: serial -> 1)
       if (on("bdfin")) {
-        e.k(bd2 ? "g5b_fin1k2" : f1k ? "g5b_fin1k" : "g5b_fin").buf(0, X).buf(1, hpart).buf(2, base).buf(3, sc).buf(4, nw).buf(5, xn).buf(6, post)
-            .buf(7, comb).args(8, ba);
-        e.groups(S3(R), S3(f1k ? 1024 : 256));
+        e.k(bdsk == 1 ? "g5b_fin1k4" : bdsk == 2 ? "g5b_fin1k3" : bd2 ? "g5b_fin1k2" : f1k ? "g5b_fin1k" : "g5b_fin").buf(0, X).buf(1, hpart)
+            .buf(2, base).buf(3, sc).buf(4, nw).buf(5, xn).buf(6, post).buf(7, comb).args(8, ba);
+        e.groups(S3(R, bdsk == 1 ? 2 : 1), S3(f1k ? 1024 : 256));
+      }
+      if (bdsk == 2 && on("bdsk")) {  // no barrier after it: it overlaps the next dispatch, whose barrier orders it before
+        e.autobar = false;            // the next boundary's expand (the only reader of comb) and before hpart is rewritten
+        e.k("g5b_sk2").buf(1, hpart).buf(2, base).buf(3, sc).buf(7, comb).args(8, ba);
+        e.groups(S3(R), S3(416));
+        e.autobar = true;
       }
       pend = 0;
     };

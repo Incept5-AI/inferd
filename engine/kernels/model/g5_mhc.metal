@@ -401,6 +401,131 @@ kernel void g5b_fin1k2(device const bfloat* X [[buffer(0)]], device const float*
   }
 }
 
+// P19u (G5_BDSK): g5b_fin1k2's work in two independent parts, same bytes. g5b_fin3_body = g5b_fin1k2 without the
+// Sinkhorn (simdgroup 0: the mix sums, pre, post; then the collapse and the RMSNorm -> xn); g5b_sk_body = the Sinkhorn
+// comb from the same partials (the same sums in the same order, then g5b_fin1k2's comb code). comb is read only by the
+// next boundary's expand, so the Sinkhorn's dependent chain need not precede the collapse: G5_BDSK=1 runs both in one
+// launch on two threadgroups a row (g5b_fin1k4); G5_BDSK=2 dispatches g5b_sk2 without a barrier before the next kernel
+// on a concurrent encoder (g5b_fin1k3 + g5b_sk2). Nothing crosses threadgroups.
+struct G5bFinTg { float tg_pre[4], red[8], xs[4096], cs[16][25]; };
+static inline void g5b_fin3_body(device const bfloat* X, device const float* part, device const float* base,
+                                 device const float* scale, device const bfloat* nw, device bfloat* xn, device float* post,
+                                 constant G5bArgs& a, uint t, uint tid, uint lane, uint sg, threadgroup G5bFinTg& m) {
+  constexpr int D = 4096, W = 4 * D, PT = D / 1024;
+  device const bfloat* xr = X + (size_t)t * W;
+  float xv[PT][4];
+#pragma unroll
+  for (int k = 0; k < PT; k++)
+#pragma unroll
+    for (int i = 0; i < 4; i++) xv[k][i] = float(xr[(size_t)i * D + (int)tid + 1024 * k]);
+  if (tid < 400) {  // chunk c's value j: its 8 simdgroup sums from 0 in order (g5b_part's red loop)
+    const int c = (int)tid / 25, j = (int)tid % 25;
+    device const float* p = part + ((size_t)t * 128 + c * 8) * 25 + j;
+    float s = 0.f;
+    for (int k = 0; k < 8; k++) s += p[k * 25];
+    m.cs[c][j] = s;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0) {
+    const int L = (int)lane;
+    float mj = 0.f;
+    if (L < 25) for (int c = 0; c < 16; c++) mj += m.cs[c][L];
+    const float rr = rsqrt(simd_shuffle(mj, 24) / W + a.eps);
+    mj *= rr;
+    const float eps = 1e-6f;
+    if (L < 4) m.tg_pre[L] = 1.f / (1.f + exp(-fma(mj, scale[0], base[L]))) + eps;
+    else if (L < 8) post[(size_t)t * 4 + L - 4] = 2.f / (1.f + exp(-fma(mj, scale[1], base[L])));
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma unroll
+  for (int k = 0; k < PT; k++) {
+    float v = 0.f;
+#pragma unroll
+    for (int i = 0; i < 4; i++) v = fma(m.tg_pre[i], xv[k][i], v);
+    m.xs[(int)tid + 1024 * k] = float(bfloat(v));
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid < 256) {
+    float ss = 0.f;
+    for (int k = 0; k < D / 256; k++) { const float c = m.xs[(int)tid + 256 * k]; ss = fma(c, c, ss); }
+    ss = simd_sum(ss);
+    if (lane == 0) m.red[sg] = ss;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float tot = 0.f;
+  for (int s = 0; s < 8; s++) tot += m.red[s];
+  const float rn = rsqrt(tot / D + a.neps);
+#pragma unroll
+  for (int k = 0; k < PT; k++) {
+    const int d = (int)tid + 1024 * k;
+    xn[(size_t)t * D + d] = bfloat(float(nw[d]) * float(bfloat(m.xs[d] * rn)));
+  }
+}
+// The Sinkhorn comb from the partials (every thread of the threadgroup reaches the one barrier; >= 400 threads).
+static inline void g5b_sk_body(device const float* part, device const float* base, device const float* scale,
+                               device float* comb, constant G5bArgs& a, uint t, uint tid, uint lane, uint sg,
+                               threadgroup G5bFinTg& m) {
+  constexpr int D = 4096, W = 4 * D;
+  if (tid < 400) {
+    const int c = (int)tid / 25, j = (int)tid % 25;
+    device const float* p = part + ((size_t)t * 128 + c * 8) * 25 + j;
+    float s = 0.f;
+    for (int k = 0; k < 8; k++) s += p[k * 25];
+    m.cs[c][j] = s;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg != 0) return;
+  const int L = (int)lane;
+  float mj = 0.f;
+  if (L < 25) for (int c = 0; c < 16; c++) mj += m.cs[c][L];
+  const float rr = rsqrt(simd_shuffle(mj, 24) / W + a.eps);
+  mj *= rr;
+  const float eps = 1e-6f;
+  const int q = L & 15, i = q >> 2, j = q & 3;
+  float c = fma(simd_shuffle(mj, (ushort)(8 + q)), scale[2], base[8 + q]);
+  float mx = -INFINITY;
+  for (int k = 0; k < 4; k++) mx = max(mx, simd_shuffle(c, (ushort)(i * 4 + k)));
+  c = exp(c - mx);
+  float s = 0.f;
+  for (int k = 0; k < 4; k++) s += simd_shuffle(c, (ushort)(i * 4 + k));
+  c = c / s + eps;
+  s = 0.f;
+  for (int k = 0; k < 4; k++) s += simd_shuffle(c, (ushort)(k * 4 + j));
+  c /= s + eps;
+  for (int it = 1; it < a.n; it++) {
+    s = 0.f;
+    for (int k = 0; k < 4; k++) s += simd_shuffle(c, (ushort)(i * 4 + k));
+    c /= s + eps;
+    s = 0.f;
+    for (int k = 0; k < 4; k++) s += simd_shuffle(c, (ushort)(k * 4 + j));
+    c /= s + eps;
+  }
+  if (L < 16) comb[(size_t)t * 16 + L] = c;
+}
+#define G5B_FINARGS                                                                                                    \
+  device const bfloat *X [[buffer(0)]], device const float *part [[buffer(1)]], device const float *base [[buffer(2)]], \
+      device const float *scale [[buffer(3)]], device const bfloat *nw [[buffer(4)]], device bfloat *xn [[buffer(5)]],  \
+      device float *post [[buffer(6)]], device float *comb [[buffer(7)]], constant G5bArgs &a [[buffer(8)]]
+kernel void g5b_fin1k3(G5B_FINARGS, uint t [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                       uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup G5bFinTg m;
+  g5b_fin3_body(X, part, base, scale, nw, xn, post, a, t, tid, lane, sg, m);
+}
+kernel void g5b_sk2(G5B_FINARGS, uint t [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup G5bFinTg m;
+  g5b_sk_body(part, base, scale, comb, a, t, tid, lane, sg, m);
+}
+// g5b_fin1k4 (P19u, G5_BDSK=1): grid (R, 2) threadgroups of 1024: y = 0 runs g5b_fin1k3 (collapse + RMSNorm -> xn,
+// post), y = 1 runs the Sinkhorn comb. Two independent threadgroups a row (nothing passes between them), one launch:
+// the Sinkhorn's dependent chain runs beside the collapse instead of before it. Same bytes as g5b_fin1k2.
+kernel void g5b_fin1k4(G5B_FINARGS, uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                       uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup G5bFinTg m;
+  if (tg.y == 0) g5b_fin3_body(X, part, base, scale, nw, xn, post, a, tg.x, tid, lane, sg, m);
+  else g5b_sk_body(part, base, scale, comb, a, tg.x, tid, lane, sg, m);
+}
+
 #define G5B_PART2(MODE, FT, sfx)                                                                                        \
   template [[host_name("g5b_part2" #MODE sfx)]] kernel void g5b_part2<MODE, FT>(                                       \
       device bfloat*, device const FT*, device float*, device const bfloat*, device const bfloat*,                     \
