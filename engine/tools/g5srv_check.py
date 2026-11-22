@@ -1,0 +1,62 @@
+#!/usr/bin/env python3
+"""g5srv_check: glm5f_server greedy outputs over its engine socket (refactor P19j: pipelined greedy decode).
+
+Round 1: four greedy requests at once (prompts of 300..2,600 tokens from a toks.txt sequence, max_tokens 40/70/100/130),
+so the batch decodes together and shrinks as each finishes (pipeline drains and restarts). Round 2: a follow-up that
+extends request 1's prompt + reply (prefix resume from the slot the pipeline finished in), request 2 again with a stop
+token taken from its round-1 reply, and a sampled request (temperature 0.7, seed 5: the logits path beside greedy ones).
+Prints one JSON line per request (tokens, done reason) and a hash of everything: run once with G5_PIPE=1 and once with
+G5_PIPE=0; the hashes must match.
+    g5srv_check.py <socket> <toks.txt> [seq=1]
+"""
+import hashlib, json, socket, sys
+
+
+def conn(path):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.connect(path)
+    return s, s.makefile("r")
+
+
+def run(s, f, reqs):
+    out = {r["id"]: {"t": [], "done": None} for r in reqs}
+    for r in reqs:
+        s.sendall((json.dumps(r) + "\n").encode())
+    left = len(reqs)
+    while left:
+        v = json.loads(f.readline())
+        o = out[v["id"]]
+        if "t" in v:
+            o["t"] += v["t"]
+        if "done" in v:
+            o["done"] = v["done"]
+            o["cached"] = v.get("cached")
+            left -= 1
+    return out
+
+
+def main():
+    sock, tf = sys.argv[1], sys.argv[2]
+    seq = int(sys.argv[3]) if len(sys.argv) > 3 else 1
+    toks = [int(x) for x in open(tf).read().split("\n")[1 + seq].split()]
+    s, f = conn(sock)
+    lens, mts = [300, 1100, 1900, 2600], [40, 70, 100, 130]
+    r1 = [{"id": i + 1, "op": "gen", "tokens": toks[:n], "max_tokens": m, "temperature": 0} for i, (n, m) in enumerate(zip(lens, mts))]
+    o1 = run(s, f, r1)
+    stop2 = o1[2]["t"][len(o1[2]["t"]) // 2]
+    r2 = [
+        {"id": 11, "op": "gen", "tokens": r1[0]["tokens"] + o1[1]["t"] + toks[2600:2620], "max_tokens": 60, "temperature": 0},
+        {"id": 12, "op": "gen", "tokens": r1[1]["tokens"], "max_tokens": 70, "temperature": 0, "stop": [stop2]},
+        {"id": 13, "op": "gen", "tokens": toks[:500], "max_tokens": 50, "temperature": 0.7, "seed": 5},
+    ]
+    o2 = run(s, f, r2)
+    h = hashlib.sha256()
+    for k, v in sorted({**o1, **o2}.items()):
+        line = json.dumps({"id": k, "done": v["done"], "n": len(v["t"]), "cached": v.get("cached"), "t": v["t"]})
+        print(line[:300])
+        h.update(json.dumps([k, v["done"], v["t"]]).encode())
+    print("HASH", h.hexdigest()[:16])
+
+
+if __name__ == "__main__":
+    main()

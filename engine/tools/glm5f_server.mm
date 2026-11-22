@@ -79,6 +79,15 @@ int main(int argc, char** argv) {
             g.dev.recommendedMaxWorkingSetSize / 1073741824.0);
     std::vector<Slot> slots(nslot);
     const bool no_snap = knob::present(KN::G5_NO_SNAP);
+    // Pipelined greedy decode (refactor P19j, G5_PIPE, the submission shape of glm5f_test dcbench): while every running
+    // request decodes greedily and the batch is unchanged, step n + 1 (its tokens = step n's GPU picks, no logits copy)
+    // is committed before step n's picks are read. A request that finishes on step n's pick was fed that pick by step
+    // n + 1, so its slot's tokens include it (prefix resume stays exact). Anything else (an admission, a cancel, a
+    // sampled request, a finish, the context end) drains first: wait, take the in-flight step's picks, then the
+    // logits path. Bits: the same step kernels, and row_argmax keeps the host's lowest-index tie rule.
+    static const bool pipe_on = knob::i(KN::G5_PIPE) && !Enc::prof && max_running <= 64;
+    BufRef ring[2] = {BufRef(g.alloc((size_t)max_running * 4 + 16)), BufRef(g.alloc((size_t)max_running * 4 + 16))},
+           first(g.alloc((size_t)max_running * 4 + 16));
     knob::print_if_requested();
     int ls = socket(AF_UNIX, SOCK_STREAM, 0);
     sockaddr_un addr{};
@@ -94,11 +103,54 @@ int main(int argc, char** argv) {
       std::deque<Req*> waiting;
       std::vector<Req*> running;
       bool alive = true;
-      uint64_t steps = 0;
+      uint64_t steps = 0, psteps = 0;
+      std::vector<Req*> pw;  // the in-flight pipelined step's rows (nullptr: finished, its pick is ignored)
+      bool pin = false;      // a pipelined step is in flight; its picks go to ring[pk]
+      int pk = 0;
+      // A sampled token for r: stream it, or finish r (stop / length). Returns true when r finished.
+      auto emit = [&](Req* r, int t) {
+        char head[64];
+        snprintf(head, sizeof head, "{\"id\":%lld,", r->id);
+        std::string why;
+        if (r->stop.count(t)) why = "stop";
+        else {
+          r->gen.push_back(t);
+          send_line(fd, std::string(head) + "\"t\":[" + std::to_string(t) + "]}");
+          if ((int)r->gen.size() >= r->max_tokens) why = "length";
+          else if ((int)r->fed.size() + 1 >= cap) why = "length";
+        }
+        if (why.empty()) { r->next = t; return false; }
+        std::string done = std::string(head) + "\"done\":\"" + why + "\",\"p\":" + std::to_string(r->prompt.size()) +
+                           ",\"c\":" + std::to_string(r->gen.size()) + ",\"cached\":" + std::to_string(r->cached) + ",\"spec\":0";
+        if (why == "stop") done += ",\"stop_tok\":" + std::to_string(t);
+        send_line(fd, done + "}");
+        r->cancelled = true;  // finished: released below
+        r->next = -2;
+        return true;
+      };
+      // Take the picks of the pipelined step whose rows are pw (in ring[k]). ahead: the next pipelined step (the same
+      // rows) is already committed, so it feeds each pick: a request finishing here keeps that token in its slot.
+      auto take = [&](int k, bool ahead) {
+        for (size_t i = 0; i < pw.size(); i++) {
+          Req* r = pw[i];
+          if (!r) continue;
+          r->fed.push_back(r->next);
+          if (r->cancelled) { if (ahead) pw[i] = nullptr; continue; }
+          const int t = ring[k].ptr<int>()[i];
+          if (emit(r, t) && ahead) { r->fed.push_back(t); pw[i] = nullptr; }
+        }
+      };
+      auto drain = [&]() {
+        if (!pin) return;
+        eng.wait_last();
+        take(pk, false);
+        pw.clear();
+        pin = false;
+      };
       while (alive) {
         // Read whatever arrived (block only when idle).
         pollfd p{fd, POLLIN, 0};
-        const bool idle = waiting.empty() && running.empty();
+        const bool idle = waiting.empty() && running.empty() && !pin;
         if (poll(&p, 1, idle ? -1 : 0) > 0) {
           char b[1 << 16];
           ssize_t n = recv(fd, b, sizeof b, 0);
@@ -159,6 +211,7 @@ int main(int argc, char** argv) {
             if (lru < 0 || slots[s].used < slots[lru].used) lru = s;
           }
           if (best < 0 && lru < 0) break;
+          drain();  // the in-flight step may still write slot state
           const int s = best >= 0 ? best : lru;
           slots[s].owner = r->id;
           r->slot = s;
@@ -168,7 +221,30 @@ int main(int argc, char** argv) {
           waiting.pop_front();
           running.push_back(r);
         }
+        if (running.empty() && !pin) continue;
+        if (pipe_on) {
+          bool ok = !running.empty();
+          for (auto* r : running) ok = ok && r->decoding && !r->cancelled && r->temperature <= 0.f && (int)r->fed.size() + 3 < cap;
+          if (pin && !(ok && pw == running)) drain();  // the batch changed (pw holds nullptr for a finished row)
+          else if (ok) {
+            std::vector<G5Engine::Work> W;
+            for (auto* r : running) W.push_back({r->slot, (int)r->fed.size() + (pin ? 1 : 0), nullptr, 1});
+            if (!pin) {  // the first pipelined step: the host's tokens
+              for (size_t i = 0; i < running.size(); i++) first.ptr<int>()[i] = running[i]->next;
+              eng.step(W, &first, &ring[0]);
+              pw = running, pk = 0, pin = true;
+            } else {
+              eng.step(W, &ring[pk], &ring[pk ^ 1]);
+              eng.wait_prev();  // the previous step is done: take its picks while this one runs
+              take(pk, true);
+              pk ^= 1;
+            }
+            steps++, psteps++;
+          }
+        }
+        if (pin) goto release;
         if (running.empty()) continue;
+        {
         // One step: every decoding request's token, then prefill chunks up to pf_rows.
         std::vector<G5Engine::Work> W;
         std::vector<Req*> who;
@@ -197,25 +273,10 @@ int main(int argc, char** argv) {
           if (!r->decoding && r->fed.size() < r->prompt.size()) continue;  // more prompt to go
           if (!r->decoding && !no_snap) { eng.snap(r->slot, true); slots[r->slot].snap = r->prompt; }
           r->decoding = true;
-          const int t = sample(lg[i], *r);
-          char head[64];
-          snprintf(head, sizeof head, "{\"id\":%lld,", r->id);
-          std::string why;
-          if (r->stop.count(t)) why = "stop";
-          else {
-            r->gen.push_back(t);
-            send_line(fd, std::string(head) + "\"t\":[" + std::to_string(t) + "]}");
-            if ((int)r->gen.size() >= r->max_tokens) why = "length";
-            else if ((int)r->fed.size() + 1 >= cap) why = "length";
-          }
-          if (why.empty()) { r->next = t; continue; }
-          std::string done = std::string(head) + "\"done\":\"" + why + "\",\"p\":" + std::to_string(r->prompt.size()) +
-                             ",\"c\":" + std::to_string(r->gen.size()) + ",\"cached\":" + std::to_string(r->cached) + ",\"spec\":0";
-          if (why == "stop") done += ",\"stop_tok\":" + std::to_string(t);
-          send_line(fd, done + "}");
-          r->cancelled = true;  // finished: released below
-          r->next = -2;
+          emit(r, sample(lg[i], *r));
         }
+        }
+      release:
         for (size_t i = 0; i < running.size();) {
           Req* r = running[i];
           if (!r->cancelled) { i++; continue; }
@@ -232,10 +293,12 @@ int main(int argc, char** argv) {
           delete r;
         }
       }
+      if (pin) { eng.wait_last(); pw.clear(); pin = false; }
       for (auto* r : running) { slots[r->slot].owner = -1; slots[r->slot].toks.clear(); delete r; }
       for (auto* r : waiting) delete r;
       close(fd);
-      fprintf(stderr, "glm5f_server: client gone after %llu steps\n", (unsigned long long)steps);
+      fprintf(stderr, "glm5f_server: client gone after %llu steps (%llu pipelined)\n", (unsigned long long)steps,
+              (unsigned long long)psteps);
     }
   }
   return 0;
