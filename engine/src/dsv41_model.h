@@ -93,6 +93,7 @@ inline void ds_rows_run(Gpu& g, Enc& e, int wt, const BufRef& W, const BufRef& S
     char n[64];
     snprintf(n, sizeof n, "ds_rows_%s_l%d_r%d_%s", wt == 0 ? "mx8" : "bf16", lpc, RT, f32 ? "f" : "b");
     p = g.pso_ptr(n);
+    g.pso_names[(__bridge void*)p] = n;  // PROF_KERNELS names it
   }
   struct { int N, K, T, ldx, ldy; long xz, wz, sz, yz; } a{N, K, T, ldx, ldy, xz, wt == 0 ? wz / 4 : wz, sz, yz};
   e.k(p).buf(0, W).buf(1, wt == 0 ? S : W).buf(2, x).buf(3, y).args(4, a);
