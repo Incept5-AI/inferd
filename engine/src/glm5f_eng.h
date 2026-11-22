@@ -51,7 +51,9 @@ struct G5Engine {
       memcpy(w.wq.ptr<char>() + r0 * rb, p[i]->wq.ptr<char>(), p[i]->N * rb);
       memcpy(w.s.ptr<char>() + r0 * gb, p[i]->s.ptr<char>(), p[i]->N * gb);
       memcpy(w.b.ptr<char>() + r0 * gb, p[i]->b.ptr<char>(), p[i]->N * gb);
-      p[i]->wq = w.wq.at(r0 * rb), p[i]->s = w.s.at(r0 * gb), p[i]->b = w.b.at(r0 * gb);  // the originals are released
+      // The originals are dropped; with RESIDENCY=1 the residency set would keep them allocated until released.
+      if (!g5_arena && !p[i]->wq.off && !p[i]->s.off && !p[i]->b.off) { g.release(p[i]->wq.buf); g.release(p[i]->s.buf); g.release(p[i]->b.buf); }
+      p[i]->wq = w.wq.at(r0 * rb), p[i]->s = w.s.at(r0 * gb), p[i]->b = w.b.at(r0 * gb);
     }
     return w;
   }
@@ -105,20 +107,9 @@ struct G5Engine {
     if (y.fb.q.bits != y.gb.q.bits || (y.fb.q.bits != 4 && y.fb.q.bits != 8) || y.fb.q.K != 128 || y.gb.q.K != 128 ||
         y.fb.q.N != C || y.gb.q.N != C || y.o.q.K != C || y.o.q.N != m.D || (y.o.q.bits != 4 && y.o.q.bits != 8))
       return false;
-    int N = 0;
-    for (int i = 0; i < 6; i++) {
+    for (int i = 0; i < 6; i++)
       if (p[i]->bits != bits || p[i]->K != K || p[i]->N != want[i] || p[i]->flipped || p[i]->ldk) return false;
-      N += p[i]->N;
-    }
-    const size_t rb = (size_t)K * bits / 8, gb = (size_t)K / 64 * 2;
-    QLinear w = *p[0];
-    w.N = N, w.wq = m.buf(N * rb), w.s = m.buf(N * gb), w.b = m.buf(N * gb);
-    for (int i = 0, r0 = 0; i < 6; r0 += p[i]->N, i++) {
-      memcpy(w.wq.ptr<char>() + r0 * rb, p[i]->wq.ptr<char>(), p[i]->N * rb);
-      memcpy(w.s.ptr<char>() + r0 * gb, p[i]->s.ptr<char>(), p[i]->N * gb);
-      memcpy(w.b.ptr<char>() + r0 * gb, p[i]->b.ptr<char>(), p[i]->N * gb);
-      p[i]->wq = w.wq.at(r0 * rb), p[i]->s = w.s.at(r0 * gb), p[i]->b = w.b.at(r0 * gb);  // the originals are released
-    }
+    const QLinear w = stack_rows({p[0], p[1], p[2], p[3], p[4], p[5]});
     kin.back() = w;
     return true;
   }
