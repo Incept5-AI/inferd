@@ -1517,8 +1517,9 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   BufRef ms_tab;  // int[4]: dst slot, rows before the point, start of the second part, its rows
   bool mid_snap_ok(int T) const override {
     // Flash-Next (fn-decode 22 Nov): + the PLE conv history at the point (ple_conv writes it into the slot); QSA keys
-    // and pools live in the KV blocks (the point is block-aligned), MTP stays off. FN opt-in until gated: MID_SNAP=2.
-    static const bool fn_ms = knob::i(KN::MID_SNAP) >= 2;
+    // and pools live in the KV blocks (the point is block-aligned), MTP stays off. Default on since fn-decode c21
+    // (22 Nov): snapshot bytes identical; served text = an uncached prompt's (one step, no tail); 2k TTFT -8%.
+    static const bool fn_ms = knob::i(KN::MID_SNAP) >= 1;
     return (cfg.qwen4 ? fn_ms : !ple_state.buf) && !cfg.sandwich() && !cfg.mtp && !state_bf16 && !conv_state.empty() &&
            (gdn_pf_all || cfg.qwen4) && fn_gdn_pf > 0 && T >= fn_gdn_pf && cfg.ldk == 128 && fn_gdn_r > 1 && cfg.ldv % (4 * fn_gdn_r) == 0 &&
            cfg.conv_k == 4 && T <= max_tokens;
