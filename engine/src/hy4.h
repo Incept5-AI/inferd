@@ -55,8 +55,7 @@ struct Hy4 {
   ops::MoeOp moe_op;
   ops::StepDev st;
   BufRef inv_sparse, inv_swa;  // rope inverse frequencies (32 each)
-  BufRef xc, xn, br, post, mlp_g, mlp_u, mlp_a, mlp_d, eb, ev, ek;
-  std::vector<float> eh;  // Engram rows on the host [R][1536]
+  BufRef xc, xn, br, post, mlp_g, mlp_u, mlp_a, mlp_d, ev, ek;
   BufRef head_h, head_hn, head_lg;
   double engram_s = 0;
   dispatch_group_t pf_group = nullptr;
@@ -272,8 +271,41 @@ struct Hy4 {
     xc = c.scratch(R * D * 4), xn = c.scratch(R * D * 2), br = c.scratch(R * D * 2), post = c.scratch(R * 16);
     mlp_g = c.scratch(R * inter * 2), mlp_u = c.scratch(R * inter * 2), mlp_a = c.scratch(R * inter * 2);
     mlp_d = c.scratch(R * D * 2);
-    eb = c.scratch(R * 1536 * 2), ev = c.scratch(R * D * 2), ek = c.scratch(R * 4 * D * 2);
-    eh.resize(R * 1536);
+    ev = c.scratch(R * D * 2), ek = c.scratch(R * 4 * D * 2);
+    ebl.assign(L, BufRef());
+    for (int i = 0; i < L; i++)
+      if (engram[i]) ebl[i] = c.scratch(R * 1536 * 2);
+    int ne = 0;
+    for (int i = 0; i < L; i++) ne += engram[i] != nullptr;
+    ehl.resize((size_t)ne * R * 1536);
+    head_h = c.scratch(R * D * 4), head_hn = c.scratch(R * D * 4), head_lg = c.scratch(R * (size_t)V * 4);
+  }
+  // Engram rows of every Engram layer for the step's rows, looked up on the host before the step is encoded (they
+  // depend only on the token ids), so a step needs no host sync between layers: bf16 into ebl[layer].
+  std::vector<BufRef> ebl;
+  std::vector<float> ehl;
+  void lookup_engram(const std::vector<int>& lis, const std::vector<ops::SeqWork>& work) {
+    if (lis.empty()) return;
+    if (pf_group) dispatch_group_wait(pf_group, DISPATCH_TIME_FOREVER);
+    const int R = st.R, nl = (int)lis.size();
+    const ops::SeqWork* wp = work.data();
+    const int *rs = st.h_rseq.data(), *rp = st.h_rpos.data(), *lp = lis.data();
+    float* out = ehl.data();
+    const ops::HashedEmbedding* const* hes = nullptr;
+    std::vector<const ops::HashedEmbedding*> hv(nl);
+    for (int k = 0; k < nl; k++) hv[k] = engram[lis[k]].get();
+    hes = hv.data();
+    const double te = ops::OpCtx::wall();
+    dispatch_apply((size_t)R * nl, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
+      const int k = (int)(i / R), r = (int)(i % R);
+      hes[k]->lookup(wp[rs[r]].toks->data(), rp[r], out + ((size_t)k * R + r) * 1536);
+    });
+    engram_s += ops::OpCtx::wall() - te;
+    for (int k = 0; k < nl; k++) {
+      uint16_t* d = ebl[lp[k]].ptr<uint16_t>();
+      const float* f = out + (size_t)k * R * 1536;
+      for (size_t i = 0; i < (size_t)R * 1536; i++) d[i] = ops::f_to_bf16(f[i]);
+    }
   }
 
   // Caches of one layer: latent rows [blocks * 32][576] bf16; sparse layers: token keys [blocks * 32][128] f32 and
@@ -287,39 +319,43 @@ struct Hy4 {
   }
 
   // Embedding of the step's rows into X [R][4][D] f32 (rows in step order).
+  void embed_enc(Enc& e, const BufRef& X) {
+    HyEw a{st.R, D, 0, 0, 0};
+    e.k("hy_embed4").buf(0, st.tok).buf(1, embed.q.wq).buf(2, embed.q.s).buf(3, embed.q.b).buf(4, X).args(5, a);
+    e.threads(S3(D, st.R), S3(256));
+  }
   void embed_rows(const BufRef& X) {
-    c.run([&](Enc& e) {
-      HyEw a{st.R, D, 0, 0, 0};
-      e.k("hy_embed4").buf(0, st.tok).buf(1, embed.q.wq).buf(2, embed.q.s).buf(3, embed.q.b).buf(4, X).args(5, a);
-      e.threads(S3(D, st.R), S3(256));
-    });
+    c.run([&](Enc& e) { embed_enc(e, X); });
   }
 
   // One layer over the current step (st filled): X [R][4][D] f32, the layer's caches.
+  static bool host_moe() { static const bool h = knob::on(KN::HY_HOST_MOE); return h; }
+  // One layer over the current step (st filled), standalone: Engram rows looked up here (host sync), its own command
+  // buffer(s). Used by the layer-streaming forward and the host-MoE experiment; step() encodes every layer into one.
   void layer(int li, const Layer& y, const BufRef& X, const LayerCache& lc, const std::vector<ops::SeqWork>& work) {
-    const int R = st.R;
-    static const bool host_moe = knob::on(KN::HY_HOST_MOE);
-    const bool gpu_moe = !host_moe;  // <= 8 rows: GPU-planned; larger: GPU-sorted + gathered qmm
-    const int Hl = y.sparse ? H : Hswa;
-    const BufRef& inv = y.sparse ? inv_sparse : inv_swa;
-    if (engram[li]) {  // host lookups (rows independent), then bf16 for the projections
-      c.sync();  // the previous Engram layer's command buffer may still read eb
-      if (pf_group) dispatch_group_wait(pf_group, DISPATCH_TIME_FOREVER);
-      const ops::HashedEmbedding* he = engram[li].get();
-      const ops::SeqWork* wp = work.data();
-      const int *rs = st.h_rseq.data(), *rp = st.h_rpos.data();
-      float* out = eh.data();
-      const double te = ops::OpCtx::wall();
-      dispatch_apply((size_t)R, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t r) {
-        he->lookup(wp[rs[r]].toks->data(), rp[r], out + r * 1536);
-      });
-      engram_s += ops::OpCtx::wall() - te;
-      uint16_t* d = eb.ptr<uint16_t>();
-      for (size_t i = 0; i < (size_t)R * 1536; i++) d[i] = ops::f_to_bf16(eh[i]);
+    if (engram[li]) {
+      c.sync();  // the previous step's command buffer may still read the Engram rows
+      lookup_engram({li}, work);
     }
     c.label = "attn";
-    c.run([&](Enc& e) {
+    c.run([&](Enc& e) { layer_enc(e, li, y, X, lc, work); }, !y.moe || !host_moe());
+    if (y.moe && host_moe()) {
+      c.label = "moe";
+      c.run([&](Enc& e) {
+        moe_op.experts(g, e, y.mo, st.R, br);
+        ihc.post(e, X, br, post, st.R);
+      });
+    }
+  }
+  // The layer's kernels into e (Engram rows already in ebl[li]). With HY_HOST_MOE the MoE stops after the router.
+  void layer_enc(Enc& e, int li, const Layer& y, const BufRef& X, const LayerCache& lc, const std::vector<ops::SeqWork>& work) {
+    const int R = st.R;
+    const bool gpu_moe = !host_moe();  // <= 8 rows: GPU-planned; larger: GPU-sorted + gathered qmm
+    const int Hl = y.sparse ? H : Hswa;
+    const BufRef& inv = y.sparse ? inv_sparse : inv_swa;
+    {
       if (engram[li]) {
+        const BufRef& eb = ebl[li];
         ops::mm(g, e, eb, y.e_v.q, ev, R);
         for (int s = 0; s < 4; s++) ops::mm(g, e, eb, y.e_k[s].q, ek.at((size_t)s * R * D * 2), R);
         HyEngram ea{R, D, 0, 0, FLT_EPSILON};
@@ -364,13 +400,6 @@ struct Hy4 {
           ihc.post(e, X, br, post, R);
         }
       }
-    }, !y.moe || gpu_moe);
-    if (y.moe && !gpu_moe) {
-      c.label = "moe";
-      c.run([&](Enc& e) {
-        moe_op.experts(g, e, y.mo, R, br);
-        ihc.post(e, X, br, post, R);
-      });
     }
   }
 
@@ -378,18 +407,19 @@ struct Hy4 {
   std::vector<float> head(const BufRef& X, int row) {
     c.sync();
     if (!head_h.buf) head_h = c.scratch((size_t)D * 4), head_hn = c.scratch((size_t)D * 4), head_lg = c.scratch((size_t)V * 4);
-    const BufRef &h = head_h, &hn = head_hn, &lg = head_lg;
     c.label = "head";
-    c.run([&](Enc& e) {
-      ihc.pre(e, X.at((size_t)row * 4 * D * 4), head_hc, h, post, 1, 4);
-      ops::rmsnorm(e, "fbf", h, final_norm, hn, 1, D, eps);
-      HyEw a{1, D, V, 0, 0};
-      e.k("hy_lmhead2").buf(0, hn).buf(1, lm_head.q.wq).buf(2, lm_head.q.s).buf(3, lm_head.q.b).buf(4, lg).args(5, a);
-      e.groups(S3((V + 7) / 8, 1), S3(256));
-    });
+    c.run([&](Enc& e) { heads_enc(e, X.at((size_t)row * 4 * D * 4), 1); });
     std::vector<float> out(V);
-    memcpy(out.data(), lg.ptr<float>(), (size_t)V * 4);
+    memcpy(out.data(), head_lg.ptr<float>(), (size_t)V * 4);
     return out;
+  }
+  // Logits of rows [0, n) of X into head_lg [n][V] (each row's bits as head(X, row)).
+  void heads_enc(Enc& e, const BufRef& X, int n) {
+    ihc.pre(e, X, head_hc, head_h, post, n, 4);
+    ops::rmsnorm(e, "fbf", head_h, final_norm, head_hn, n, D, eps);
+    HyEw a{1, D, V, 0, 0};
+    e.k("hy_lmhead2").buf(0, head_hn).buf(1, lm_head.q.wq).buf(2, lm_head.q.s).buf(3, lm_head.q.b).buf(4, head_lg).args(5, a);
+    e.groups(S3((V + 7) / 8, n), S3(256));
   }
 
   // ---- Resident mode: every layer loaded once; per-layer paged caches shared by all sequences (block ids global).
@@ -407,12 +437,29 @@ struct Hy4 {
     for (int i = 0; i < nl_res; i++) caches.push_back(alloc_cache(total_blocks, sparse[i]));
   }
   // One step through every resident layer; X [R][4][D] f32 holds the step's rows (embedded here).
-  void step(const std::vector<ops::SeqWork>& w, const BufRef& X) {
+  // One command buffer per step (HY_HOST_MOE: one per layer): Engram rows of every layer looked up first, then embed,
+  // every layer and, with nheads > 0, the logits of rows [0, nheads) (head_lg, read after the step's wait).
+  void step(const std::vector<ops::SeqWork>& w, const BufRef& X, int nheads = 0) {
     c.sync(), st.fill(w, pad_id, image_id, video_id);
-    prefetch_engram(w);
-    embed_rows(X);
-    for (int i = 0; i < nl_res; i++) layer(i, layers[i], X, caches[i], w);
+    if (host_moe()) {
+      prefetch_engram(w);
+      embed_rows(X);
+      for (int i = 0; i < nl_res; i++) layer(i, layers[i], X, caches[i], w);
+      if (nheads) { c.sync(); c.run([&](Enc& e) { heads_enc(e, X, nheads); }); }
+      return;
+    }
+    std::vector<int> lis;
+    for (int i = 0; i < nl_res; i++)
+      if (engram[i]) lis.push_back(i);
+    lookup_engram(lis, w);
+    c.label = "step";
+    c.run([&](Enc& e) {
+      embed_enc(e, X);
+      for (int i = 0; i < nl_res; i++) layer_enc(e, i, layers[i], X, caches[i], w);
+      if (nheads) heads_enc(e, X, nheads);
+    }, nheads == 0);
   }
+  const float* logits(int row) const { return head_lg.ptr<float>() + (size_t)row * V; }
 
   // Layer-streaming forward (gates on a machine that cannot hold the model): each layer is loaded into one arena, run
   // over every sequence in chunks of `chunk` rows (exercising the paged caches and chunked prefill), then dropped.

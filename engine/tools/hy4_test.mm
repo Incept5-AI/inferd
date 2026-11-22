@@ -314,6 +314,7 @@ int main(int argc, char** argv) {
       for (int b = 0; b < nbs; b++) blocks[s][b] = s * nbs + b;
     BufRef X = m.c.scratch((size_t)std::max(chunk, maxB) * 4 * m.D * 4);
     auto argmax = [](const std::vector<float>& v) { return (int)(std::max_element(v.begin(), v.end()) - v.begin()); };
+    auto argmaxp = [](const float* v, int n) { return (int)(std::max_element(v, v + n) - v); };
     for (int B : Bs) {
       auto seqs = seqs0;
       std::vector<std::vector<int>> gen(B);
@@ -339,9 +340,9 @@ int main(int argc, char** argv) {
         if (it == warm) m.c.sync(), t0 = ops::OpCtx::wall();
         std::vector<ops::SeqWork> w;
         for (int s = 0; s < B; s++) w.push_back({s, (int)seqs[s].size() - 1, 1, &seqs[s], &blocks[s]});
-        m.step(w, X);
+        m.step(w, X, B);
         for (int s = 0; s < B; s++) {
-          gen[s].push_back(argmax(m.head(X, s)));
+          gen[s].push_back(argmaxp(m.logits(s), m.V));
           seqs[s].push_back(gen[s].back());
         }
       }
@@ -361,9 +362,9 @@ int main(int argc, char** argv) {
         for (int it = 0; it < np; it++) {
           std::vector<ops::SeqWork> w;
           for (int s = 0; s < B; s++) w.push_back({s, (int)seqs[s].size() - 1, 1, &seqs[s], &blocks[s]});
-          m.step(w, X);
+          m.step(w, X, B);
           for (int s = 0; s < B; s++) {
-            gen[s].push_back(argmax(m.head(X, s)));
+            gen[s].push_back(argmaxp(m.logits(s), m.V));
             seqs[s].push_back(gen[s].back());
           }
         }
