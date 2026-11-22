@@ -701,8 +701,11 @@ struct LinearOps : route::RoutePolicy {
           e.groups(S3((M + R - 1) / R, (W.N + 7) / 8), S3(64));
           return;
         }
-        e.k(pso(9, {W.bits, R, mode, st}, [&] {
-          snprintf(name, sizeof name, st ? "qmv%dt_r%d_m%d" : "qmv%d_r%d_m%d", W.bits, R, mode);
+        // GLM-5.3: rows independent of R (glm_qx.metal). st (FN_STILE's tile-major scales) exists only on Flash-Next
+        // linears, so the two never meet; st wins if they ever do (pso key 1 = st, 2 = strict).
+        const bool sx = qmv_strict && !st && W.bits == 4 && R <= 2;
+        e.k(pso(9, {W.bits, R, mode, st ? 1 : sx ? 2 : 0}, [&] {
+          snprintf(name, sizeof name, st ? "qmv%dt_r%d_m%d" : sx ? "glm_qmv%dx_r%d_m%d" : "qmv%d_r%d_m%d", W.bits, R, mode);
           return named(name);
         })).buf(0, A).buf(1, W.wq).buf(2, st ? W.st : W.s).buf(3, st ? W.bt : W.b).buf(4, C).args(5, a);
         e.groups(S3((M + R - 1) / R, (W.N + 7) / 8), S3(64));

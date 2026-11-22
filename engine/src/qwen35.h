@@ -438,6 +438,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
       // visible key (glm_cnt < 0) or the indexer's ascending top-2048 (glm_sel). Planned for 2,048 keys at every step:
       // the most any row attends to, and chunks past a row's keys add exactly 0, so the bits do not depend on the step.
       if (glm_rows2 & 2) lin.qmv_min_rows = 2;  // GLM_ROWS2 bit 2: the shared GEMV at M = 1 on qmv4_r2
+      if (glm_rows2 & 32) lin.qmv_strict = true;  // bit 32: the 4-bit GEMV at M <= 2 on glm_qmv4x (strict math)
       if (glm_oproj_sk > 1 || glm_inproj_sk > 1) {
         int n = 0;
         for (auto& ly : L) n = std::max(n, ly.in_proj.N);
@@ -1194,7 +1195,8 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     if (SK <= 1 || T > 2 || lin.a8_ready || W.bits != 4 || W.K % (512 * SK) != 0 || (size_t)SK * T * W.N * 4 > glm_skp_bytes) return false;
     lin.flush_split(e);
     struct { int M, N, K, xr, SK; } ka{T, W.N, W.K, (!W.flipped ? 0 : 0x8888) | (mode == 0 ? 0x10000 : 0), SK};
-    e.k(T == 1 && !(glm_rows2 & 1) ? "glm_qmv4_sk_r1" : "glm_qmv4_sk_r2").buf(0, A).buf(1, W.wq).buf(2, W.s).buf(3, W.b).buf(4, glm_skp).args(5, ka);
+    e.k((glm_rows2 & 16) ? (T == 1 ? "glm_qmv4x_sk_r1" : "glm_qmv4x_sk_r2")  // bit 16: strict math (glm_qx.metal)
+                         : T == 1 && !(glm_rows2 & 1) ? "glm_qmv4_sk_r1" : "glm_qmv4_sk_r2").buf(0, A).buf(1, W.wq).buf(2, W.s).buf(3, W.b).buf(4, glm_skp).args(5, ka);
     e.groups(S3(1, (W.N + 7) / 8, SK), S3(64));
     e.k("glm_sk_comb").buf(0, glm_skp).buf(1, C).args(2, ka);
     e.threads(S3(W.N, T), S3(256));
