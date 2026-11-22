@@ -267,12 +267,14 @@ class Indexer {
   IndexSpec sp;
   BufRef tkr, iq, iqr, iw, sc, sel, selc, kcnt;
   int maxR = 0, Gs = 0;
+  bool f32 = false;  // HY_IDX_F32: q projection, head weights and token keys in fp32 (as the reference)
   void reserve(OpCtx& c, int rows, int max_ctx) {
     maxR = rows;
     Gs = max_ctx / sp.ratio + 1;
     const size_t R = rows;
-    tkr = c.scratch(R * sp.Dh * 2), iq = c.scratch(R * sp.H * sp.Dh * 2), iqr = c.scratch(R * sp.H * sp.Dh * 4);
-    iw = c.scratch(R * sp.H * 2), sc = c.scratch(R * Gs * 4);
+    f32 = knob::on(KN::HY_IDX_F32);
+    tkr = c.scratch(R * sp.Dh * 4), iq = c.scratch(R * sp.H * sp.Dh * 4), iqr = c.scratch(R * sp.H * sp.Dh * 4);
+    iw = c.scratch(R * sp.H * 4), sc = c.scratch(R * Gs * 4);
     sel = c.scratch(R * sp.group_topk * 4), selc = c.scratch(R * 4), kcnt = c.scratch(R * 4);
   }
   HyIdx args(int R, int S) const {
@@ -284,8 +286,9 @@ class Indexer {
             const BufRef& inv, int max_rows_per_seq) {
     HyIdx a = args(st.R, st.S);
     HyStep sa = st.args();
-    mm(g, e, xn, w.k.q, tkr, st.R);
-    e.k("hy_tk_write").buf(0, tkr).buf(1, w.tk_norm).buf(2, tk).buf(3, st.rseq).buf(4, st.rpos).buf(5, st.btab).args(6, a).args(7, sa);
+    if (f32) mm_f32(e, xn, w.k.q, tkr, st.R);
+    else mm(g, e, xn, w.k.q, tkr, st.R);
+    e.k(f32 ? "hy_tk_write_f" : "hy_tk_write").buf(0, tkr).buf(1, w.tk_norm).buf(2, tk).buf(3, st.rseq).buf(4, st.rpos).buf(5, st.btab).args(6, a).args(7, sa);
     e.groups(S3(st.R), S3(128));
     e.k("hy_pool").buf(0, tk).buf(1, w.Wv).buf(2, w.Wg).buf(3, w.ape).buf(4, w.key_norm).buf(5, gk).buf(6, st.sp0)
         .buf(7, st.sn).buf(8, st.btab).buf(9, inv).args(10, a).args(11, sa);
@@ -299,11 +302,11 @@ class Indexer {
     static const bool force_dense = getenv("HY_FORCE_DENSE") && atoi(getenv("HY_FORCE_DENSE"));  // debug only
     if (force_dense) { KeySet d; d.mode = 0; return d; }
     if (st.max_pos >= sp.candidate_topk) {  // some row has more than group_topk - 1 closed groups
-      mm(g, e, qr, w.q.q, iq, st.R);
-      mm(g, e, xn, w.w.q, iw, st.R);
-      e.k("hy_iq_rope").buf(0, iq).buf(1, iqr).buf(2, st.rpos).buf(3, inv).args(4, a);
+      if (f32) mm_f32(e, qr, w.q.q, iq, st.R), mm_f32(e, xn, w.w.q, iw, st.R);
+      else mm(g, e, qr, w.q.q, iq, st.R), mm(g, e, xn, w.w.q, iw, st.R);
+      e.k(f32 ? "hy_iq_rope_f" : "hy_iq_rope").buf(0, iq).buf(1, iqr).buf(2, st.rpos).buf(3, inv).args(4, a);
       e.threads(S3(sp.Dh, sp.H, st.R), S3(128));
-      e.k("hy_idx_score").buf(0, iqr).buf(1, iw).buf(2, gk).buf(3, sc).buf(4, st.rseq).buf(5, st.rpos).buf(6, st.btab)
+      e.k(f32 ? "hy_idx_score_f" : "hy_idx_score").buf(0, iqr).buf(1, iw).buf(2, gk).buf(3, sc).buf(4, st.rseq).buf(5, st.rpos).buf(6, st.btab)
           .args(7, a).args(8, sa);
       e.threads(S3(std::min(Gs, st.max_pos / sp.ratio + 1), st.R), S3(256));
     }

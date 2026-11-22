@@ -301,6 +301,7 @@ constexpr double kBig = 1e18;
   X(HY_QMVM_SHAPE, Tool, None, Str, 0, "", -kBig, kBig, "Hy4: qmvm rows per simdgroup, simdgroups (\"2,4\")") \
   X(HY_QABS4, Perf, None, Flag, 1, "", 0, 1, "Hy4: decode q absorb with the nope reduction split over 4 thread groups (hy_q_absorb4); 0 = hy_q_absorb2") \
   X(HY_ABS_MM, Perf, None, Atoi, 16, "", 0, kBig, "Hy4: q absorb / v un-absorb + gate as tiled fp32 GEMMs per head from this many rows (0 = the per-row kernels)") \
+  X(HY_IDX_F32, Correctness, None, Flag, 0, "", 0, 1, "Hy4: indexer q projection / head weights / token keys kept in fp32 (the reference's precision; test arm)") \
   X(HY_LMQA, Perf, None, Flag, 1, "", 0, 1, "Hy4: decode attention (< HY_MQ_MIN rows) on ops::LatentMqaDecode (split-K, fp32, fixed order); 0 = the old hy_lmqa") \
   \
   /* ---- debug / profiling ---- */ \

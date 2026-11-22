@@ -280,7 +280,8 @@ kernel void hy_v_gate(device const float* O [[buffer(0)]], device const uint* kw
 
 // ---- sparse: compressed indexer (HYV4FlashCompressedIndexer).
 // Token keys: tk[crow] = token_key_norm(x) (f32, 128). One threadgroup (128) per row.
-kernel void hy_tk_write(device const bfloat* x [[buffer(0)]], device const bfloat* w [[buffer(1)]],
+template <typename TX>
+kernel void hy_tk_write(device const TX* x [[buffer(0)]], device const bfloat* w [[buffer(1)]],
                         device float* tk [[buffer(2)]], device const int* rseq [[buffer(3)]],
                         device const int* rpos [[buffer(4)]], device const int* btab [[buffer(5)]],
                         constant HyIdx& a [[buffer(6)]], constant HyStep& st [[buffer(7)]],
@@ -346,11 +347,12 @@ kernel void hy_pool(device const float* tk [[buffer(0)]], device const float* Wv
 }
 
 // Indexer queries: iqr[r][h][c] = q (f32), trailing a.rope channels roped at the row's position. grid (128, H, R).
-kernel void hy_iq_rope(device const bfloat* iq [[buffer(0)]], device float* iqr [[buffer(1)]],
+template <typename TX>
+kernel void hy_iq_rope(device const TX* iq [[buffer(0)]], device float* iqr [[buffer(1)]],
                        device const int* rpos [[buffer(2)]], device const float* inv [[buffer(3)]],
                        constant HyIdx& a [[buffer(4)]], uint3 gid [[thread_position_in_grid]]) {
   const int c = gid.x, h = gid.y, r = gid.z;
-  device const bfloat* x = iq + ((size_t)r * a.H + h) * 128;
+  device const TX* x = iq + ((size_t)r * a.H + h) * 128;
   const int r0 = 128 - a.rope;
   float out = float(x[c]);
   if (c >= r0) {
@@ -363,7 +365,8 @@ kernel void hy_iq_rope(device const bfloat* iq [[buffer(0)]], device float* iqr 
 
 // Group scores for row r over its closed groups g < pos / 4: sc[r][g] = sum_h w_h * relu(q_h . K_g), w_h = iw[r][h] *
 // wscale. grid (G_stride, R) threads (one per group).
-kernel void hy_idx_score(device const float* iqr [[buffer(0)]], device const bfloat* iw [[buffer(1)]],
+template <typename TW>
+kernel void hy_idx_score(device const float* iqr [[buffer(0)]], device const TW* iw [[buffer(1)]],
                          device const float* gk [[buffer(2)]], device float* sc [[buffer(3)]],
                          device const int* rseq [[buffer(4)]], device const int* rpos [[buffer(5)]],
                          device const int* btab [[buffer(6)]], constant HyIdx& a [[buffer(7)]],
@@ -1239,3 +1242,18 @@ kernel void hy_q_rope(device const bfloat* q [[buffer(0)]], device float* Q [[bu
   o[a.dl + 2 * t] = v.x;
   o[a.dl + 2 * t + 1] = v.y;
 }
+
+// The indexer consumers for bf16 (the default) or fp32 linear outputs (HY_IDX_F32: the query projection, head weights
+// and token keys kept in fp32 as the reference keeps them).
+template [[host_name("hy_tk_write")]] kernel void hy_tk_write<bfloat>(device const bfloat*, device const bfloat*, device float*,
+    device const int*, device const int*, device const int*, constant HyIdx&, constant HyStep&, uint, uint, uint, uint);
+template [[host_name("hy_tk_write_f")]] kernel void hy_tk_write<float>(device const float*, device const bfloat*, device float*,
+    device const int*, device const int*, device const int*, constant HyIdx&, constant HyStep&, uint, uint, uint, uint);
+template [[host_name("hy_iq_rope")]] kernel void hy_iq_rope<bfloat>(device const bfloat*, device float*, device const int*,
+    device const float*, constant HyIdx&, uint3);
+template [[host_name("hy_iq_rope_f")]] kernel void hy_iq_rope<float>(device const float*, device float*, device const int*,
+    device const float*, constant HyIdx&, uint3);
+template [[host_name("hy_idx_score")]] kernel void hy_idx_score<bfloat>(device const float*, device const bfloat*, device const float*,
+    device float*, device const int*, device const int*, device const int*, constant HyIdx&, constant HyStep&, uint2);
+template [[host_name("hy_idx_score_f")]] kernel void hy_idx_score<float>(device const float*, device const float*, device const float*,
+    device float*, device const int*, device const int*, device const int*, constant HyIdx&, constant HyStep&, uint2);

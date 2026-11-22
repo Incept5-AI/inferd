@@ -151,6 +151,21 @@ inline void mm_multi(Enc& e, const BufRef& A, std::initializer_list<MmOut> outs,
   e.args(13, a);
   e.groups(S3(tgs), S3(32 * qmvm_cfg.nsg));
 }
+// fp32 outputs at any row count (qmvmf: the qdot.h rows, every row looped; used where the reference keeps a linear's
+// output in fp32, Hy4's indexer under HY_IDX_F32). K in {3072, 1024}; shape 2 x 4.
+inline void mm_f32(Enc& e, const BufRef& A, const QLinear& W, const BufRef& C, int M) {
+  if ((W.K != 3072 && W.K != 1024) || (W.bits != 4 && W.bits != 8) || W.flipped || W.N % 2) {
+    fprintf(stderr, "mm_f32: unsupported linear (K %d, bits %d)\n", W.K, W.bits);
+    exit(1);
+  }
+  char nm[48];
+  snprintf(nm, sizeof nm, "qmvmf%d_k%d_r2_n4_b%d", W.bits, W.K, M == 1 ? 1 : 4);
+  struct { int R, N0, N1, N2; } a{M, W.N, 0, 0};
+  e.k(nm).buf(0, A);
+  for (int j = 0; j < 3; j++) e.buf(1 + 4 * j, W.wq).buf(2 + 4 * j, W.s).buf(3 + 4 * j, W.b).buf(4 + 4 * j, C);
+  e.args(13, a);
+  e.groups(S3((W.N + 7) / 8), S3(128));
+}
 inline void mm(Gpu& g, Enc& e, const BufRef& A, const QLinear& W, const BufRef& C, int M, int lda = 0) {
   char name[48];
   if (lda == 0 && qmvm_ok(W, M)) { mm_multi(e, A, {{&W, C}}, M); return; }
