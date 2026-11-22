@@ -434,6 +434,7 @@ int main(int argc, char** argv) {
         if (m.lmqa.amm_min < 0) m.lmqa.amm_min = knob::i(KN::HY_ABS_MM, 16);
         const Def d0{m.moe_op.m1_max, m.moe_op.sh_rows, m.moe_op.rlog_mm, ops::qmvm_cfg.max, ops::qmvm_cfg.ysplit,
                      ops::qmvm_cfg.mps, m.lmqa.amm_min, dsp ? dsp->route.big_min : 0};
+        int clean = 0, clean0 = getenv("HY_BENCH_ARM_CLEAN") ? atoi(getenv("HY_BENCH_ARM_CLEAN")) : 0;
         auto restore = [&] {
           m.moe_op.m1_max = d0.m1_max, m.moe_op.sh_rows = d0.sh, m.moe_op.rlog_mm = d0.rlog;
           ops::qmvm_cfg.max = d0.qmax, ops::qmvm_cfg.ysplit = d0.qys, ops::qmvm_cfg.mps = d0.qmps;
@@ -449,7 +450,26 @@ int main(int argc, char** argv) {
           else if (k == "HY_QMVM_MPS") ops::qmvm_cfg.mps = v;
           else if (k == "HY_ABS_MM") m.lmqa.amm_min = v;
           else if (k == "HY_PF_MIN") { for (auto* dk : {dsp, dsw}) if (dk) dk->route.big_min = v; }
+          else if (k == "CLEAN") clean = v;
           else { fprintf(stderr, "HY_BENCH_ARMS: unknown knob %s\n", k.c_str()); exit(1); }
+        };
+        // CLEAN=1 (per arm) / HY_BENCH_ARM_CLEAN=1: before the arm, zero every cache row from the arms' start position on
+        // (latents; sparse layers' token keys and the group keys of groups from there), so the arm sees the memory a
+        // first run sees (a debug check for reads beyond a row's position).
+        auto zero_future = [&] {
+          m.c.sync();
+          for (int s = 0; s < B; s++) {
+            const int p0 = (int)seqs[s].size() - 1, p1 = std::min((int)blocks[s].size() * 32, p0 + 64 + 2 + ntok);
+            for (int li = 0; li < m.nl_res; li++) {
+              auto& lc = m.caches[li];
+              for (int p = p0; p < p1; p++) {
+                const size_t row = (size_t)blocks[s][p / 32] * 32 + p % 32;
+                memset(lc.lat.ptr<char>() + row * 576 * 2, 0, 576 * 2);
+                if (lc.tk.buf) memset(lc.tk.ptr<char>() + row * 128 * 4, 0, 128 * 4);
+                if (lc.gk.buf && p % 4 == 0) memset(lc.gk.ptr<char>() + (row / 4) * 128 * 4, 0, 128 * 4);
+              }
+            }
+          }
         };
         std::vector<std::vector<int>> ref;
         const int aprof = getenv("HY_BENCH_ARM_PROF") ? atoi(getenv("HY_BENCH_ARM_PROF")) : 0;
@@ -463,6 +483,7 @@ int main(int argc, char** argv) {
           const size_t c = arm.find(':');
           const std::string name = arm.substr(0, c);
           restore();
+          clean = clean0;
           if (c != std::string::npos)
             for (size_t a = c + 1; a < arm.size();) {
               size_t b = arm.find(',', a);
@@ -472,6 +493,7 @@ int main(int argc, char** argv) {
               if (eq != std::string::npos) set(kv.substr(0, eq), atoi(kv.c_str() + eq + 1));
               a = b + 1;
             }
+          if (clean) zero_future();
           auto sq = seqs;
           double ts = 0;
           const uint64_t da = Enc::dispatches;
