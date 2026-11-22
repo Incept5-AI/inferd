@@ -82,8 +82,12 @@ SETS = {
                    r0_kind="tail:r0q", r1_kind="tail:r1", P=2048,
                    note="Flash-Next: R0 = the r0q oracle (fn-decode 81f5069: fp32 params, scales and biases, packed "
                         "ints kept, TF32 off); engine arms = qdump dirs"),
-    "27b-r0": dict(ref_class="fp32-act", model=H("~/models/Qwen3.8-27B-4bit"), toks=None, host="studio-512", form="tail", r0_kind="tail:r0",
-                   r1_kind="tail:r1", P=2048, note="27B R0 (the 27B lane, studio-512): wired in when it lands"),
+    "27b-r0": dict(ref_class="fp32-act", model=H("~/models/Qwen3.8-27B-4bit"), toks=H("~/inference/q27s/tok27/qb.txt"),
+                   host="studio-512 (r0 only) / mini-m5-pro (r0, r1, r1c512; --model ~/models/Qwen3.8-27B-MLX-4bit)",
+                   form="tail", r0_kind="tail:r0", r1_kind="tail:r1", P=2048,
+                   note="27B R0 (results/q27-single-2026-11-21, 22 Nov: r0job.sh + r0_part.py on studio-512, ckpt "
+                        "5ff0eac76f35f56e): ref_dump.py r0 (fp32 dequantized, TF32 off), the 12 qb sequences, tail "
+                        "[2048, T); arms = qdump tail dirs. The D16 tile-major verdict (c1 / v8 / c2048) was made on it"),
     "qb": dict(ref_class="fp32-act", model=None, toks=None, host="mini-m5-pro-2 / mini-m6-2", form="tail", r0_kind="tail:r0",
                r1_kind="tail:r1", P=2048, note="small models' 12 x 512 qb sets (gate.py tokens --set qb); --model/--toks"),
 }
