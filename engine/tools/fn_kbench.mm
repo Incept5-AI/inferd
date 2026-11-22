@@ -10,6 +10,7 @@
 //   Prints us per launch (per chain for moe / hc) and GB/s of the weights read.
 #include <chrono>
 #include <functional>
+#include <random>
 #include <sstream>
 #include "../src/backend/metal/gpu.h"
 
@@ -211,7 +212,7 @@ int main(int argc, char** argv) {
         auto one = [&](const std::string& kn, Lw& l, Gpu& gg) {
           id<MTLCommandBuffer> cb = [gg.queue commandBuffer];
           Enc e(gg, cb);
-          router(e, l);
+          if (!getenv("KB_RLOG")) router(e, l);  // KB_RLOG=sigma: router logits ~N(0, sigma) filled on the host
           if (kn.find("gu2") != std::string::npos) gu2f(e, l, kn, kn.back() - '0');
           else if (kn.find("dn2") != std::string::npos) {  // real activations and picks first (the production gate/up)
             gu2f(e, l, "moe_gu2f_4_8_r2", 2);
@@ -227,6 +228,10 @@ int main(int argc, char** argv) {
         int bad = 0;
         for (int li = 0; li < NL; li++) {
           if (getenv("KB_WIDE")) fill_wide(x, 110, 16); else fill_bf16(x, 0x3f80, 127);
+          if (const char* rs_ = getenv("KB_RLOG")) {
+            std::mt19937 gen(li * 7 + 1); std::normal_distribution<float> nd(0.f, atof(rs_));
+            float* rl = L[li].rlog.ptr<float>(); for (int i = 0; i <= E; i++) rl[i] = nd(gen);
+          }
           for (int t = 0; t < 2; t++) {  // the same inputs for both (reset the in-place buffers)
             uint64_t seed = rs; (void)seed;
           }
