@@ -8,11 +8,16 @@
 //                                                 decode steps of all B together: prefill tok/s and decode ms/step
 //   ink_test repeat MODEL TOKS CHUNK              the logits run twice in one process: byte-identical?
 //   ink_test batch MODEL TOKS CHUNK [NDEC]        batch invariance: sequences alone vs together (prefill + decode)
+//   ink_test spec MODEL TOKS B NGEN [K] [PREFIX]  drafted == plain (D15): the first B sequences (PREFIX tokens each)
+//                                                 decoded greedily together, plain and with the DSpark drafter (K
+//                                                 drafts per round, 0 = cost-priced depth); every emitted token and the
+//                                                 logits row behind it must be byte-identical. B (K + 1) <= 8.
 // Env: INK_MAX_TOKENS (step rows, default 1024), INK_MAX_CTX (default 8192 + 512).
 #include <chrono>
 #include <cstdio>
 #include "../src/ops/linear.h"
 #include "../src/models/inkling/model.h"
+#include "../src/models/inkling/dspark.h"
 
 static double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
@@ -202,6 +207,123 @@ int main(int argc, char** argv) {
     printf("batch: %s (%d sequences x %zu outputs, chunk %d)\n", bad ? "DIFFERENT" : "byte-identical", B, solo[0].size(), chunk);
     return bad ? 1 : 0;
   }
+  if (cmd == "spec") {
+    auto seqs = read_toks(argv[3]);
+    const int B = atoi(argv[4]), NG = atoi(argv[5]), Kfix = argc > 6 ? atoi(argv[6]) : 0;
+    const int P = argc > 7 ? std::min(atoi(argv[7]), (int)seqs[0].size()) : (int)seqs[0].size();
+    const int KM = Kfix > 0 ? Kfix : 7;
+    if (B > (int)seqs.size() || B * (KM + 1) > 8) { fprintf(stderr, "spec: need B <= sequences and B (K + 1) <= 8\n"); return 1; }
+    Inkling m(g, ck, max_tokens, B, B, P + NG + 64, B * 8);
+    InkDraft dr(m, B);
+    dr.load(ck);
+    m.enable_tape(B * 8);
+    const int Vu = m.cfg.Vu;
+    auto hash = [&](const float* l) { uint64_t h = 1469598103934665603ull; const uint8_t* p = (const uint8_t*)l;
+      for (size_t i = 0; i < (size_t)Vu * 4; i++) h = (h ^ p[i]) * 1099511628211ull; return h; };
+    auto argmax = [&](const float* l) { int a = 0; for (int v = 1; v < Vu; v++) if (l[v] > l[a]) a = v; return a; };
+    auto prefill = [&](int b) {
+      m.zero_slot(b);
+      dr.reset_slot(b);
+      for (int p0 = 0; p0 < P; p0 += max_tokens) {
+        const int n = std::min(max_tokens, P - p0);
+        m.set_step(std::vector<int>(seqs[b].begin() + p0, seqs[b].begin() + p0 + n), {p0}, {n}, {b});
+        m.run(p0 + n == P ? std::vector<int>{n - 1} : std::vector<int>{});
+      }
+      return argmax(m.logits.ptr<float>());
+    };
+    std::vector<std::vector<int>> ptok(B), stok(B);
+    std::vector<std::vector<uint64_t>> ph(B), sh(B);
+    // plain (taps on too: they only copy)
+    std::vector<int> nxt(B), pos(B, P);
+    for (int b = 0; b < B; b++) nxt[b] = prefill(b);
+    double t0 = now();
+    for (int i = 0; i < NG; i++) {
+      std::vector<int> sl(B), ones(B, 1), rows(B);
+      for (int b = 0; b < B; b++) { sl[b] = b; rows[b] = b; }
+      m.set_step(nxt, pos, ones, sl);
+      m.run(rows);
+      for (int b = 0; b < B; b++) {
+        const float* l = m.logits.ptr<float>() + (size_t)b * Vu;
+        ptok[b].push_back(nxt[b]);
+        ph[b].push_back(hash(l));
+        nxt[b] = argmax(l);
+        pos[b]++;
+      }
+    }
+    const double tplain = now() - t0;
+    dr.attach();
+    for (int b = 0; b < B; b++) { nxt[b] = prefill(b); pos[b] = P; }
+    std::vector<InkDepth> dep(B);
+    std::vector<std::vector<int>> drafts;
+    std::vector<int> sl(B);
+    for (int b = 0; b < B; b++) sl[b] = b;
+    int rounds = 0, acc_sum = 0, drafted = 0;
+    std::vector<int> hist(9, 0);
+    t0 = now();
+    bool going = true;
+    while (going) {
+      std::vector<int> ks(B);
+      int kmax = 0;
+      for (int b = 0; b < B; b++) { ks[b] = Kfix > 0 ? Kfix : dep[b].choose(KM); kmax = std::max(kmax, ks[b]); }
+      const double tr0 = now();
+      if (kmax) dr.draft(nxt, pos, sl, kmax, drafts);
+      std::vector<int> tok, p0s, ns, tr, rows;
+      for (int b = 0; b < B; b++) {
+        tok.push_back(nxt[b]);
+        for (int j = 0; j < ks[b]; j++) tok.push_back(drafts[b][j]);
+        p0s.push_back(pos[b]); ns.push_back(ks[b] + 1); tr.push_back(ks[b] ? b * 8 : -1);
+      }
+      for (int r = 0; r < (int)tok.size(); r++) rows.push_back(r);
+      m.set_step(tok, p0s, ns, sl, &tr);
+      m.run(rows);
+      const double dt = now() - tr0;
+      int r = 0;
+      going = false;
+      for (int b = 0; b < B; b++) {
+        int a = 0;
+        for (int i = 0; i <= ks[b]; i++) {
+          const float* l = m.logits.ptr<float>() + (size_t)(r + i) * Vu;
+          const int t = argmax(l);
+          if ((int)stok[b].size() < NG) { stok[b].push_back(i ? drafts[b][i - 1] : nxt[b]); sh[b].push_back(hash(l)); }
+          if (i < ks[b] && drafts[b][i] == t) { a++; continue; }
+          nxt[b] = t;
+          break;
+        }
+        if (ks[b]) m.commit(b, b * 8, a + 1);
+        pos[b] += a + 1;
+        r += ks[b] + 1;
+        dep[b].update(ks[b], a, dt);
+        if (ks[b]) { rounds++; acc_sum += a; drafted += ks[b]; hist[a]++; }
+        if ((int)stok[b].size() < NG) going = true;
+      }
+    }
+    const double tspec = now() - t0;
+    int bad = 0;
+    for (int b = 0; b < B; b++)
+      for (int i = 0; i < NG; i++)
+        if (ptok[b][i] != stok[b][i] || ph[b][i] != sh[b][i]) {
+          if (bad < 5) fprintf(stderr, "seq %d token %d: plain %d / %016llx, drafted %d / %016llx\n", b, i, ptok[b][i],
+                               (unsigned long long)ph[b][i], stok[b][i], (unsigned long long)sh[b][i]);
+          bad++;
+        }
+    printf("spec: %s (B=%d, %d tokens each, prefix %d, K %s)\n", bad ? "DIFFERENT" : "drafted == plain (tokens and logits bytes)",
+           B, NG, P, Kfix > 0 ? std::to_string(Kfix).c_str() : "auto");
+    printf("  acceptance: %.2f of %.2f drafts per round (%d rounds), %.2f tokens per round; hist", rounds ? (double)acc_sum / rounds : 0.,
+           rounds ? (double)drafted / rounds : 0., rounds, rounds ? 1. + (double)acc_sum / rounds : 0.);
+    for (int i = 0; i <= KM; i++) printf(" %d", hist[i]);
+    printf("\n  plain %.1f tok/s per sequence, drafted %.1f (%.2fx)\n", NG / tplain, NG / tspec, tplain / tspec);
+    if (Kfix <= 0) {  // the depth controller's view at the end
+      const InkDepth& d = dep[0];
+      double e = 1, pr = 1;
+      for (int k = 0; k <= KM; k++) {
+        if (k) { pr *= d.rate(k); e += pr; }
+        printf("  k=%d: a_k %.3f (%.1f/%.1f) E %.2f T %.1f ms (n %.0f) E/T %.2f\n", k, k ? d.rate(k) : 1.,
+               d.hit[k], d.tot[k], e, d.tmodel(k) * 1e3, d.tn[k], e / d.tmodel(k) / 1e3);
+      }
+    }
+    if (getenv("INK_SPEC_PRINT")) { printf("  ids:"); for (int v : stok[0]) printf(" %d", v); printf("\n"); }
+    return bad ? 1 : 0;
+  }
   if (cmd == "gen") {
     std::vector<int> ids;
     for (char* p = argv[3]; *p;) { char* e; long v = strtol(p, &e, 10); if (e == p) break; ids.push_back((int)v); p = e; }
@@ -242,6 +364,8 @@ int main(int argc, char** argv) {
     int Bmax = 1;
     for (int b : Bs) Bmax = std::max(Bmax, b);
     Inkling m(g, ck, max_tokens, Bmax, Bmax, ctx + N + max_tokens);
+    std::unique_ptr<InkDraft> dr;
+    if (getenv("INK_BENCH_DSPARK")) { dr.reset(new InkDraft(m, Bmax)); dr->load(ck); dr->attach(); }  // the context update's prefill cost
     for (int B : Bs) {
       std::vector<int> pos(B, 0);
       double tp = 0;

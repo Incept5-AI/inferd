@@ -14,7 +14,8 @@ struct InkQ { int T, H, Dh, Dr, ldq, ldr; float thr_q, thr_r, alpha, n_floor; in
 // conv state [slot][app][3][C] f32, cache rows [slot][cap][Hkv][Dh] bf16 (ring: cap = ring size, row = pos % cap).
 struct InkKv { int T, C, ld, dyn, dyn_off, Hkv, Dh, app, napps, cap, is_key; float thr, eps, div; };
 struct InkConv { int T, C, app, napps, add; float div; };                         // post-attn / post-mlp conv
-struct InkState { int S, C, ld, app, napps; };                                   // conv state update
+// conv state update; trows > 0: sequences with stape[s] >= 0 write their rows to the tape (drafted verify) instead
+struct InkState { int S, C, ld, app, napps, kind, trows, tD; };
 struct InkAttn { int T, H, Hkv, Dh, Dr, rel_extent, window, cap, ldg, gate_off, sink_off, app, napps; float scale; };
 struct InkRoute { int T, D, E, K; float route_scale; };
 struct InkAct { int R, I; float cap_g, cap_u; };

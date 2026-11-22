@@ -98,27 +98,29 @@ kernel void ink_rmsnorm(device const float* X [[buffer(0)]], device const bfloat
 }
 
 // ---- bf16 GEMV / small GEMM: C[m][n] = sum_k A[m][k] W[n][k] (f32 accumulate, fixed order); K % 256 == 0.
-// One simdgroup per output n (lanes over K, 8 values each), up to 4 rows per threadgroup; MODE 0 bf16 out, 2 f32 out.
-// grid (ceil(M / 4), ceil(N / 8)), 256 threads.
-template <int MODE>
+// One simdgroup per output n (lanes over K, 8 values each), up to R rows per threadgroup (one weight read per R rows);
+// MODE 0 bf16 out, 2 f32 out. Every row's sum is the same expression whatever R and M (R = 4 or 8 give the same bits:
+// the verify rows of a drafted step equal one-row decode). grid (ceil(M / R), ceil(N / 8)), 256 threads.
+template <int MODE, int R>
 kernel void ink_mv16(device const bfloat* A [[buffer(0)]], device const bfloat* W [[buffer(1)]],
                      device void* Cv [[buffer(2)]], constant InkMv& p [[buffer(3)]],
                      uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                      uint lane [[thread_index_in_simdgroup]]) {
-  const int n = tg.y * 8 + sg, m0 = tg.x * 4;
+  const int n = tg.y * 8 + sg, m0 = tg.x * R;
   if (n >= p.N) return;
   device const bfloat* w = W + (size_t)n * p.K;
-  float acc[4] = {0, 0, 0, 0};
+  float acc[R];
+  for (int i = 0; i < R; i++) acc[i] = 0;
   for (int k = lane * 8; k < p.K; k += 256) {
     const float4 w0 = float4(*(device const bfloat4*)(w + k)), w1 = float4(*(device const bfloat4*)(w + k + 4));
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < R; i++) {
       if (m0 + i >= p.M) break;
       device const bfloat* x = A + (size_t)(m0 + i) * p.lda + k;
       const float4 x0 = float4(*(device const bfloat4*)x), x1 = float4(*(device const bfloat4*)(x + 4));
       acc[i] += dot(w0, x0) + dot(w1, x1);
     }
   }
-  for (int i = 0; i < 4; i++) {
+  for (int i = 0; i < R; i++) {
     if (m0 + i >= p.M) break;
     const float v = simd_sum(acc[i]);
     if (lane != 0) continue;
@@ -127,10 +129,13 @@ kernel void ink_mv16(device const bfloat* A [[buffer(0)]], device const bfloat* 
     else ((device bfloat*)Cv)[o] = bfloat(v);
   }
 }
-template [[host_name("ink_mv16_m0")]] kernel void ink_mv16<0>(device const bfloat*, device const bfloat*, device void*,
-                                                               constant InkMv&, uint2, uint, uint);
-template [[host_name("ink_mv16_m2")]] kernel void ink_mv16<2>(device const bfloat*, device const bfloat*, device void*,
-                                                               constant InkMv&, uint2, uint, uint);
+#define INK_MV16(NAME, MODE, R)                                                                                     \
+  template [[host_name(NAME)]] kernel void ink_mv16<MODE, R>(device const bfloat*, device const bfloat*, device void*, \
+                                                            constant InkMv&, uint2, uint, uint);
+INK_MV16("ink_mv16_m0", 0, 4)
+INK_MV16("ink_mv16_m2", 2, 4)
+INK_MV16("ink_mv16_r8_m0", 0, 8)
+INK_MV16("ink_mv16_r8_m2", 2, 8)
 
 // ---- loop message gate (Inkling2LoopMessageGate), part 1: d[r] = Wd . [rms(h), rms(m)] (rank R, f32).
 kernel void ink_gate_down(device const float* H [[buffer(0)]], device const float* M [[buffer(1)]],
@@ -247,15 +252,23 @@ kernel void ink_kv_conv(device const bfloat* L [[buffer(0)]], device const float
 }
 
 // ---- conv state update: the last 3 inputs of each sequence (old state, then this step's rows). grid (C, S).
+// A sequence with stape[s] >= 0 (a drafted verify block) leaves its state alone: its rows go to the tape at row
+// stape[s] (f32 [napps][4 kinds][trows][tD]) and ink_conv_commit applies the accepted ones after the host decides.
 template <typename T>
 kernel void ink_conv_state(device const T* L [[buffer(0)]], device float* ST [[buffer(1)]],
                            device const int* srow0 [[buffer(2)]], device const int* sn [[buffer(3)]],
                            device const int* sslot [[buffer(4)]], constant InkState& a [[buffer(5)]],
+                           device const int* stape [[buffer(6)]], device float* tape [[buffer(7)]],
                            uint2 gid [[thread_position_in_grid]]) {
   const int c = gid.x, s = gid.y;
   if (c >= a.C) return;
-  device float* st = ST + ((size_t)sslot[s] * a.napps + a.app) * 3 * a.C;
   const int n = sn[s], r0 = srow0[s];
+  if (a.trows && stape[s] >= 0) {
+    device float* t = tape + ((size_t)(a.app * 4 + a.kind) * a.trows + stape[s]) * a.tD;
+    for (int i = 0; i < n; i++) t[(size_t)i * a.tD + c] = float(L[(size_t)(r0 + i) * a.ld + c]);
+    return;
+  }
+  device float* st = ST + ((size_t)sslot[s] * a.napps + a.app) * 3 * a.C;
   float old[3] = {st[c], st[a.C + c], st[2 * a.C + c]};
   float nw[3];
   for (int i = 0; i < 3; i++) {
@@ -265,9 +278,47 @@ kernel void ink_conv_state(device const T* L [[buffer(0)]], device float* ST [[b
   for (int i = 0; i < 3; i++) st[i * a.C + c] = nw[i];
 }
 template [[host_name("ink_conv_state_b16")]] kernel void ink_conv_state<bfloat>(device const bfloat*, device float*,
-    device const int*, device const int*, device const int*, constant InkState&, uint2);
+    device const int*, device const int*, device const int*, constant InkState&, device const int*, device float*, uint2);
 template [[host_name("ink_conv_state_f32")]] kernel void ink_conv_state<float>(device const float*, device float*,
-    device const int*, device const int*, device const int*, constant InkState&, uint2);
+    device const int*, device const int*, device const int*, constant InkState&, device const int*, device float*, uint2);
+
+// ---- drafted verify rollback: state = the last 3 of (state, the first keep[i] tape rows), for every app and conv
+// kind (0 k, 1 v: C = kvC; 2 post-attention, 3 post-MLP: C = D). The same values ink_conv_state writes for a step of
+// keep rows. grid (D, n, napps * 4); ck[i] = {slot, tape row, keep}.
+kernel void ink_conv_commit(device float* SK [[buffer(0)]], device float* SV [[buffer(1)]],
+                            device float* SA [[buffer(2)]], device float* SM [[buffer(3)]],
+                            device const float* tape [[buffer(4)]], device const int* ck [[buffer(5)]],
+                            constant InkState& a [[buffer(6)]], uint3 gid [[thread_position_in_grid]]) {
+  const int c = gid.x, i = gid.y, app = gid.z / 4, kind = gid.z % 4;
+  const int C = kind < 2 ? a.C : a.ld;  // a.C = kvC, a.ld = D
+  if (c >= C) return;
+  const int slot = ck[3 * i], t0 = ck[3 * i + 1], n = ck[3 * i + 2];
+  device float* ST = kind == 0 ? SK : kind == 1 ? SV : kind == 2 ? SA : SM;
+  device float* st = ST + ((size_t)slot * a.napps + app) * 3 * C;
+  device const float* t = tape + ((size_t)(app * 4 + kind) * a.trows + t0) * a.tD;
+  float old[3] = {st[c], st[C + c], st[2 * C + c]};
+  float nw[3];
+  for (int j = 0; j < 3; j++) {
+    const int k = n - 3 + j;
+    nw[j] = k >= 0 ? t[(size_t)k * a.tD + c] : old[3 + k];
+  }
+  for (int j = 0; j < 3; j++) st[j * C + c] = nw[j];
+}
+
+// ---- drafter taps: Y[r][j][d] = bf16(X[r][d]) (the partial block sum entering a target layer visit, or the final
+// norm output). grid (D, T).
+kernel void ink_tap_f32(device const float* X [[buffer(0)]], device bfloat* Y [[buffer(1)]],
+                        constant int2& a [[buffer(2)]], uint2 gid [[thread_position_in_grid]]) {
+  const int d = gid.x, r = gid.y, D = a.x;
+  if (d >= D) return;
+  Y[((size_t)r * 4 + a.y) * D + d] = bfloat(X[(size_t)r * D + d]);
+}
+kernel void ink_tap_b16(device const bfloat* X [[buffer(0)]], device bfloat* Y [[buffer(1)]],
+                        constant int2& a [[buffer(2)]], uint2 gid [[thread_position_in_grid]]) {
+  const int d = gid.x, r = gid.y, D = a.x;
+  if (d >= D) return;
+  Y[((size_t)r * 4 + a.y) * D + d] = X[(size_t)r * D + d];
+}
 
 // ---- post-attention / post-MLP short convolution on the residual width: c = (conv(x) + x) / sqrt(5);
 // out = add ? base + c : c. grid (C, T).

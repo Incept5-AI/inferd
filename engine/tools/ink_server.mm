@@ -4,6 +4,12 @@
 // step, and prefix resume when a prompt extends a free slot's processed tokens (no snapshots yet: the conv states and
 // sliding rings are updated in place).
 //   ink_server <model_dir> <socket> [max_running=8] [max_ctx=16896] [slots=max_running*3/2] [prefill_rows=1024]
+// Prefix resume (22 Nov): a prompt resumes from a free slot whose processed tokens it extends, or from the slot's
+// snapshot at its last prompt's end (the conv states saved there; K/V rows are position-indexed), which is what a
+// follow-up turn hits when the template re-renders the reply differently from the generated tokens.
+// INK_DSPARK=1: drafted decoding with the checkpoint's DSpark drafter (src/models/inkling/dspark.h) for greedy
+// requests; cost-priced depth per request (INK_DSPARK_K = max drafts, default 7); a step verifies at most 8 rows
+// (INK_SPEC_ROWS), where every verify row is computed as a one-row decode is: drafted output == plain output.
 #include <chrono>
 #include <deque>
 #include <fstream>
@@ -15,6 +21,7 @@
 #include <sys/un.h>
 #include "../src/ops/linear.h"
 #include "../src/models/inkling/model.h"
+#include "../src/models/inkling/dspark.h"
 
 static double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
@@ -27,8 +34,14 @@ struct Req {
   std::mt19937_64 rng{0};
   bool decoding = false, cancelled = false;
   int next = -1;  // the sampled token to feed next (decode)
+  int spec = 0;   // drafts accepted
+  int rounds = 0, drafted = 0;  // drafted rounds, drafts verified
+  double t_verify = 0, t_plain = 0; int n_plain = 0;
+  InkDepth dep;
+  std::vector<int> drafts;
 };
-struct Slot { long long owner = -1; std::vector<int> toks, snap; double used = 0; };  // snap: tokens at the state snapshot (a prompt's end)
+// snap: tokens at the state snapshot (a prompt's end), snapst: the conv states there
+struct Slot { long long owner = -1; std::vector<int> toks, snap; std::vector<char> snapst, snapdr; double used = 0; };  // snapdr: the drafter's rings
 
 static void send_line(int fd, const std::string& s) {
   std::string out = s + "\n";
@@ -74,7 +87,18 @@ int main(int argc, char** argv) {
     double t0 = now();
     Checkpoint ck(argv[1]);
     const int cap = (max_ctx + 255) / 256 * 256;
-    Inkling m(g, ck, pf_rows + max_running, max_running, nslot, cap);
+    const bool dspark = getenv("INK_DSPARK") && atoi(getenv("INK_DSPARK"));
+    const int KM = std::min(7, getenv("INK_DSPARK_K") ? atoi(getenv("INK_DSPARK_K")) : 7);
+    const int spec_rows = getenv("INK_SPEC_ROWS") ? atoi(getenv("INK_SPEC_ROWS")) : 8;
+    Inkling m(g, ck, pf_rows + max_running + spec_rows, max_running, nslot, cap, max_running + spec_rows);
+    std::unique_ptr<InkDraft> dr;
+    if (dspark) {
+      dr.reset(new InkDraft(m, max_running));
+      dr->load(ck);
+      dr->attach();
+      m.enable_tape(spec_rows);
+      fprintf(stderr, "ink_server: DSpark drafter on (max %d drafts, %d verify rows per step)\n", KM, spec_rows);
+    }
     fprintf(stderr, "ink_server: loaded in %.0f s; %d slots x %d tokens, max_running %d; %.1f GiB allocated (budget %.1f)\n",
             now() - t0, nslot, cap, max_running, g.dev.currentAllocatedSize / 1073741824.0,
             g.dev.recommendedMaxWorkingSetSize / 1073741824.0);
@@ -95,6 +119,8 @@ int main(int argc, char** argv) {
       std::vector<Req*> running;
       bool alive = true;
       uint64_t steps = 0;
+      double tdraft = 0;  // the last drafter pass (priced into the drafted rounds' time)
+      InkCost cost;       // round time per depth, shared by the requests (InkDepth)
       while (alive) {
         // Read whatever arrived (block only when idle).
         pollfd p{fd, POLLIN, 0};
@@ -149,80 +175,178 @@ int main(int argc, char** argv) {
           Req* r = waiting.front();
           if (r->cancelled) { waiting.pop_front(); delete r; continue; }
           int best = -1, best_len = 0, lru = -1;
+          bool best_snap = false;
           for (int s = 0; s < nslot; s++) {
             if (slots[s].owner != -1) continue;
             const auto& t = slots[s].toks;
             if (!t.empty() && t.size() < r->prompt.size() && (int)t.size() > best_len &&
-                std::equal(t.begin(), t.end(), r->prompt.begin())) { best = s; best_len = (int)t.size(); }
+                std::equal(t.begin(), t.end(), r->prompt.begin())) { best = s; best_len = (int)t.size(); best_snap = false; }
+            // the snapshot: valid while the sliding rings still hold its last window (tokens fed after it, verify rows
+            // included, stay under ring_cap - window)
+            const auto& sn = slots[s].snap;
+            if (!sn.empty() && sn.size() < r->prompt.size() && (int)sn.size() > best_len &&
+                (int)t.size() - (int)sn.size() + 8 < m.ring_cap - m.cfg.window &&
+                std::equal(sn.begin(), sn.end(), r->prompt.begin())) { best = s; best_len = (int)sn.size(); best_snap = true; }
             if (lru < 0 || slots[s].used < slots[lru].used) lru = s;
           }
           if (best < 0 && lru < 0) break;
           const int s = best >= 0 ? best : lru;
           slots[s].owner = r->id;
           r->slot = s;
+          if (best < 0) m.drop_commits(s);  // a finished request's last verify: its state is replaced
+          if (best >= 0 && best_snap) {
+            m.drop_commits(s);
+            m.load_slot_state(s, slots[s].snapst);
+            if (dr) dr->load_slot(s, slots[s].snapdr);
+            slots[s].toks = slots[s].snap;
+          }
           if (best >= 0) { r->fed = slots[s].toks; r->cached = best_len; }
-          else { r->fed.clear(); m.zero_slot(s); slots[s].toks.clear(); }
+          else {
+            r->fed.clear(); m.zero_slot(s); slots[s].toks.clear(); slots[s].snap.clear();
+            if (dr) dr->reset_slot(s);
+          }
           waiting.pop_front();
+          r->dep.share(&cost);
           running.push_back(r);
         }
         if (running.empty()) continue;
         // One step: every decoding request's token, then prefill chunks up to pf_rows.
-        struct Work { int slot, pos; const int* toks; int n; };
+        struct Work { int slot, pos; const int* toks; int n, k, tape; };
         std::vector<Work> W;
         std::vector<Req*> who;
-        std::vector<int> owned;  // decode tokens need storage that outlives this block
-        owned.reserve(running.size());
+        std::vector<std::vector<int>> owned(running.size());  // decode / verify tokens outlive this block
+        int oi = 0, budget = pf_rows, vrows = 0, trow = 0;
         for (auto* r : running) {
           if (r->cancelled || !r->decoding) continue;
-          owned.push_back(r->next);
+          vrows++;
         }
-        int oi = 0, budget = pf_rows;
         for (auto* r : running) {
           if (r->cancelled) continue;
-          if (r->decoding) { W.push_back({r->slot, (int)r->fed.size(), &owned[oi++], 1}); who.push_back(r); continue; }
+          if (r->decoding) {
+            auto& o = owned[oi++];
+            o.assign(1, r->next);
+            int k = std::min((int)r->drafts.size(), spec_rows - vrows);  // verify rows beyond the 8-row budget: fewer drafts
+            if (k < 0) k = 0;
+            vrows += k;
+            o.insert(o.end(), r->drafts.begin(), r->drafts.begin() + k);
+            int tp = -1;
+            if (k) { tp = trow; trow += k + 1; }
+            W.push_back({r->slot, (int)r->fed.size(), o.data(), k + 1, k, tp});
+            who.push_back(r);
+            continue;
+          }
           const int pos = (int)r->fed.size(), left = (int)r->prompt.size() - pos;
           const int n = std::min(left, budget);
           if (n <= 0) continue;
           budget -= n;
-          W.push_back({r->slot, pos, r->prompt.data() + pos, n});
+          W.push_back({r->slot, pos, r->prompt.data() + pos, n, 0, -1});
           who.push_back(r);
         }
+        // logits: every verify row of a drafted request, the last row of the others
         std::vector<std::vector<float>> lg(W.size());
+        std::vector<int> lrow0(W.size());
+        double tstep = 0;
         if (!W.empty()) {
-          std::vector<int> tok, p0, n, sl, rows;
-          for (auto& w : W) {
+          std::vector<int> tok, p0, n, sl, rows, tp;
+          for (size_t i = 0; i < W.size(); i++) {
+            auto& w = W[i];
+            const int r0 = (int)tok.size();
             for (int j = 0; j < w.n; j++) tok.push_back(w.toks[j]);
-            p0.push_back(w.pos); n.push_back(w.n); sl.push_back(w.slot); rows.push_back((int)tok.size() - 1);
+            p0.push_back(w.pos); n.push_back(w.n); sl.push_back(w.slot); tp.push_back(w.tape);
+            lrow0[i] = (int)rows.size();
+            if (w.k) for (int j = 0; j <= w.k; j++) rows.push_back(r0 + j);
+            else rows.push_back((int)tok.size() - 1);
           }
-          m.set_step(tok, p0, n, sl);
+          const double t0 = now();
+          m.set_step(tok, p0, n, sl, &tp);
           m.run(rows);
+          tstep = now() - t0;
           for (size_t i = 0; i < W.size(); i++)
-            lg[i].assign(m.logits.ptr<float>() + i * m.cfg.Vu, m.logits.ptr<float>() + (i + 1) * m.cfg.Vu);
+            lg[i].assign(m.logits.ptr<float>() + (size_t)lrow0[i] * m.cfg.Vu,
+                         m.logits.ptr<float>() + (size_t)(lrow0[i] + W[i].k + 1) * m.cfg.Vu);
           steps++;
         }
+        std::vector<Req*> to_draft;
         for (size_t i = 0; i < W.size(); i++) {
           Req* r = who[i];
-          for (int j = 0; j < W[i].n; j++) r->fed.push_back(W[i].toks[j]);
+          const int Vu = m.cfg.Vu, k = W[i].k;
+          const bool was_dec = r->decoding;
+          // verify: row j's target token; the drafts are accepted while they equal it (greedy only)
+          int a = 0;
+          std::vector<int> emit;
+          if (k) {
+            for (int j = 0; j <= k; j++) {
+              const std::vector<float> row(lg[i].begin() + (size_t)j * Vu, lg[i].begin() + (size_t)(j + 1) * Vu);
+              const int t = sample(row, *r);
+              emit.push_back(t);
+              if (j < k && W[i].toks[j + 1] == t) { a++; continue; }
+              break;
+            }
+            m.commit(W[i].slot, W[i].tape, a + 1);
+            r->dep.update(k, a, tstep + tdraft);
+            r->spec += a;
+            r->rounds++; r->drafted += k; r->t_verify += tstep + tdraft;
+          }
+          for (int j = 0; j < (k ? a + 1 : W[i].n); j++) r->fed.push_back(W[i].toks[j]);
           if (!r->decoding && r->fed.size() < r->prompt.size()) continue;  // more prompt to go
+          if (!r->decoding) {  // the prompt's end: snapshot the conv states for follow-up turns
+            slots[r->slot].snap = r->fed;
+            m.save_slot_state(r->slot, slots[r->slot].snapst);
+            if (dr) dr->save_slot(r->slot, slots[r->slot].snapdr);
+          }
           r->decoding = true;
-          const int t = sample(lg[i], *r);
+          if (!k) {
+            emit.push_back(sample(lg[i], *r));
+            if (dr && was_dec && r->temperature <= 0.f) { r->dep.update(0, 0, tstep); r->t_plain += tstep; r->n_plain++; }
+          }
           char head[64];
           snprintf(head, sizeof head, "{\"id\":%lld,", r->id);
           std::string why;
-          if (r->stop.count(t)) why = "stop";
-          else {
+          int t = -1;
+          for (int e : emit) {
+            t = e;
+            if (r->stop.count(t)) { why = "stop"; break; }
             r->gen.push_back(t);
             send_line(fd, std::string(head) + "\"t\":[" + std::to_string(t) + "]}");
-            if ((int)r->gen.size() >= r->max_tokens) why = "length";
-            else if ((int)r->fed.size() + 1 >= cap) why = "length";
+            if ((int)r->gen.size() >= r->max_tokens) { why = "length"; break; }
+            if ((int)r->fed.size() + 1 + KM >= cap) { why = "length"; break; }
           }
-          if (why.empty()) { r->next = t; continue; }
+          if (why.empty()) {
+            r->next = t;
+            r->drafts.clear();
+            if (dr && r->temperature <= 0.f) to_draft.push_back(r);
+            continue;
+          }
           std::string done = std::string(head) + "\"done\":\"" + why + "\",\"p\":" + std::to_string(r->prompt.size()) +
-                             ",\"c\":" + std::to_string(r->gen.size()) + ",\"cached\":" + std::to_string(r->cached) + ",\"spec\":0";
+                             ",\"c\":" + std::to_string(r->gen.size()) + ",\"cached\":" + std::to_string(r->cached) + ",\"spec\":" + std::to_string(r->spec);
           if (why == "stop") done += ",\"stop_tok\":" + std::to_string(t);
+          if (dr && (r->rounds || r->n_plain))
+            fprintf(stderr, "ink_server: req %lld: %d drafted rounds, %.2f of %.2f drafts accepted (%.1f ms per round incl. draft %.1f), "
+                    "%d plain steps (%.1f ms)\n", r->id, r->rounds, r->rounds ? (double)r->spec / r->rounds : 0.,
+                    r->rounds ? (double)r->drafted / r->rounds : 0., r->rounds ? r->t_verify / r->rounds * 1e3 : 0., tdraft * 1e3,
+                    r->n_plain, r->n_plain ? r->t_plain / r->n_plain * 1e3 : 0.);
           send_line(fd, done + "}");
           r->cancelled = true;  // finished: released below
           r->next = -2;
+        }
+        // drafts for the next step (one drafter pass for every greedy decoding request; depth chosen per request)
+        if (!to_draft.empty()) {
+          std::vector<int> an, ps, sl;
+          int kmax = 0;
+          std::vector<int> kk;
+          for (auto* r : to_draft) {
+            const int k = r->dep.choose(KM);
+            kk.push_back(k);
+            kmax = std::max(kmax, k);
+            an.push_back(r->next); ps.push_back((int)r->fed.size()); sl.push_back(r->slot);
+          }
+          if (kmax) {
+            std::vector<std::vector<int>> out;
+            const double t0 = now();
+            dr->draft(an, ps, sl, kmax, out);
+            tdraft = now() - t0;
+            for (size_t i = 0; i < to_draft.size(); i++) to_draft[i]->drafts.assign(out[i].begin(), out[i].begin() + kk[i]);
+          }
         }
         for (size_t i = 0; i < running.size();) {
           Req* r = running[i];

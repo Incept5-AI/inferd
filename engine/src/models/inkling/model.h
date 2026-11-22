@@ -71,7 +71,8 @@ struct Inkling {
   Gpu& g;
   ops::OpCtx c;
   InkConfig cfg;
-  int max_tokens, max_seqs, n_slots, max_ctx, ring_cap;
+  json::Value cfg_root;
+  int max_tokens, max_seqs, n_slots, max_ctx, ring_cap, max_out;
 
   struct Experts { BufRef w, s, gs; int N = 0, K = 0; bool fp4 = true; };
   struct Gate { BufRef down, forget, gain; };
@@ -108,10 +109,12 @@ struct Inkling {
   int T = 0, S = 0;
   std::vector<int> h_rseq, h_rpos, h_rloc, h_srow0, h_sn, h_sslot;
 
-  Inkling(Gpu& g, const Checkpoint& ck, int max_tokens, int max_seqs, int n_slots, int max_ctx)
+  // max_out: logits rows a step may ask for (default max_seqs; a drafted step wants every verify row)
+  Inkling(Gpu& g, const Checkpoint& ck, int max_tokens, int max_seqs, int n_slots, int max_ctx, int max_out = 0)
       : g(g), c(g, max_tokens), cfg(ck.config), max_tokens(max_tokens), max_seqs(max_seqs), n_slots(n_slots),
-        max_ctx((max_ctx + 31) / 32 * 32) {  // whole 32-row pages (ink_attn_nax reads pages)
+        max_ctx((max_ctx + 31) / 32 * 32), max_out(std::max(max_out, max_seqs)) {  // whole 32-row pages (ink_attn_nax reads pages)
     ring_cap = (cfg.window - 1 + max_tokens + 31) / 32 * 32;
+    cfg_root = ck.config;
     load(ck);
     alloc_caches();
     alloc_scratch();
@@ -263,6 +266,27 @@ struct Inkling {
     memset(st_a.ptr<char>() + (size_t)s * A * 3 * cfg.D * 4, 0, (size_t)A * 3 * cfg.D * 4);
     memset(st_m.ptr<char>() + (size_t)s * A * 3 * cfg.D * 4, 0, (size_t)A * 3 * cfg.D * 4);
   }
+  // Prefix-cache snapshots: a slot's conv states (the only per-sequence state that is not position-indexed; the K/V
+  // rows are, and a resume at length n reads only positions < n). Host copies of the shared buffers, taken between
+  // steps.
+  size_t slot_state_bytes() const { return (size_t)cfg.napps() * 3 * (2 * cfg.Hkv * cfg.Dh + 2 * cfg.D) * 4; }
+  void save_slot_state(int s, std::vector<char>& out) const {
+    const int A = cfg.napps();
+    const size_t kv = (size_t)A * 3 * cfg.Hkv * cfg.Dh * 4, dd = (size_t)A * 3 * cfg.D * 4;
+    out.resize(2 * kv + 2 * dd);
+    memcpy(out.data(), st_k.ptr<char>() + (size_t)s * kv, kv);
+    memcpy(out.data() + kv, st_v.ptr<char>() + (size_t)s * kv, kv);
+    memcpy(out.data() + 2 * kv, st_a.ptr<char>() + (size_t)s * dd, dd);
+    memcpy(out.data() + 2 * kv + dd, st_m.ptr<char>() + (size_t)s * dd, dd);
+  }
+  void load_slot_state(int s, const std::vector<char>& in) {
+    const int A = cfg.napps();
+    const size_t kv = (size_t)A * 3 * cfg.Hkv * cfg.Dh * 4, dd = (size_t)A * 3 * cfg.D * 4;
+    memcpy(st_k.ptr<char>() + (size_t)s * kv, in.data(), kv);
+    memcpy(st_v.ptr<char>() + (size_t)s * kv, in.data() + kv, kv);
+    memcpy(st_a.ptr<char>() + (size_t)s * dd, in.data() + 2 * kv, dd);
+    memcpy(st_m.ptr<char>() + (size_t)s * dd, in.data() + 2 * kv + dd, dd);
+  }
   void alloc_scratch() {
     const size_t T = max_tokens, D = cfg.D, R = T * cfg.K;
     auto f = [&](size_t n) { return c.scratch(n * 4); };
@@ -286,7 +310,65 @@ struct Inkling {
     qp = b((T / 16 + max_seqs + 1) * (size_t)cfg.Hkv * 48 * cfg.Dh * 2);  // ink_q_pack: hi and lo
     max_split = (std::max(max_ctx, cfg.window) + kChunk - 1) / kChunk;
     apart = f(T * cfg.H * (size_t)max_split * (cfg.Dh + 2));
-    logits = f((size_t)std::max(max_seqs, 1) * cfg.Vu);
+    logits = f((size_t)std::max(max_out, 1) * cfg.Vu);
+    stape = i(max_seqs);
+    for (int s = 0; s < max_seqs; s++) stape.ptr<int>()[s] = -1;
+    ckeep = i(3 * max_seqs);
+  }
+
+  // ---- drafted decoding (src/models/inkling/dspark.h). Taps: the partial block sum entering the target layer visits
+  // tap_visit[0..2] and the final norm output, bf16 [T][4][D] per step (taps_on). Conv-state tape: a verify block's
+  // conv inputs go to `tape` (rows [stape[s], + n)) instead of the state, and commit() applies the accepted rows at the
+  // start of the next command buffer (encode_commit). K/V rows of rejected positions stay in the caches: they are
+  // position-indexed and rewritten before any row attends to them.
+  bool taps_on = false;
+  BufRef taps;
+  int tap_visit[3] = {5, 23, 41};
+  BufRef tape, stape, ckeep;
+  int tape_rows = 0;
+  std::vector<int> h_stape, h_ckeep;  // per step: tape row of each sequence (-1: in place); pending commits {slot, row, keep}
+  std::function<void(Enc&)> after_encode;  // the drafter's context update (dspark.h)
+  int visit(int l, int p) const {
+    if (l < cfg.core_start) return l;
+    if (l < cfg.core_end) return cfg.core_start + (p - 1) * cfg.nloop() + (l - cfg.core_start);
+    return l + (cfg.passes - 1) * cfg.nloop();
+  }
+  void enable_taps() {
+    if (taps.buf) return;
+    taps = c.scratch((size_t)max_tokens * 4 * cfg.D * 2);
+    const json::Value& root = cfg_root;
+    if (root.has("mtp_config") && root["mtp_config"].has("target_layer_ids")) {
+      auto& t = root["mtp_config"]["target_layer_ids"].a;
+      if (t.size() != 4 || (int)t[3].n != cfg.napps()) { fprintf(stderr, "inkling: unexpected DSpark target_layer_ids\n"); exit(1); }
+      for (int i = 0; i < 3; i++) tap_visit[i] = (int)t[i].n;
+    }
+    taps_on = true;
+  }
+  void enable_tape(int rows) {
+    tape_rows = rows;
+    tape = c.scratch((size_t)cfg.napps() * 4 * rows * cfg.D * 4);
+  }
+  void commit(int slot, int row, int keep) { h_ckeep.insert(h_ckeep.end(), {slot, row, keep}); }
+  void drop_commits(int slot) {  // before a slot's state is replaced (zero_slot, a snapshot restore)
+    std::vector<int> k;
+    for (size_t i = 0; i < h_ckeep.size(); i += 3)
+      if (h_ckeep[i] != slot) k.insert(k.end(), h_ckeep.begin() + i, h_ckeep.begin() + i + 3);
+    h_ckeep.swap(k);
+  }
+  void encode_commit(Enc& e) {
+    if (h_ckeep.empty()) return;
+    const int n = (int)h_ckeep.size() / 3;
+    memcpy(ckeep.ptr<int>(), h_ckeep.data(), h_ckeep.size() * 4);
+    InkState a{0, cfg.Hkv * cfg.Dh, cfg.D, 0, cfg.napps(), 0, tape_rows, cfg.D};
+    e.k("ink_conv_commit").buf(0, st_k).buf(1, st_v).buf(2, st_a).buf(3, st_m).buf(4, tape).buf(5, ckeep).args(6, a);
+    e.threads(MTLSizeMake(cfg.D, n, cfg.napps() * 4), MTLSizeMake(256, 1, 1));
+    h_ckeep.clear();
+  }
+  void tap(Enc& e, const BufRef& X, int j, bool b16) {
+    const int D = cfg.D;
+    const int ja[2] = {D, j};
+    e.k(b16 ? "ink_tap_b16" : "ink_tap_f32").buf(0, X).buf(1, taps).args(2, ja);
+    e.threads(MTLSizeMake(D, T, 1), MTLSizeMake(256, 1, 1));
   }
 
   // ---- dispatch helpers
@@ -304,8 +386,11 @@ struct Inkling {
         e.groups(MTLSizeMake((M + 3) / 4, (N + 8 * nps - 1) / (8 * nps), 1), MTLSizeMake(256, 1, 1));
         return;
       }
-      e.k(f32out ? "ink_mv16_m2" : "ink_mv16_m0").buf(0, A).buf(1, W).buf(2, C).args(3, p);
-      e.groups(MTLSizeMake((M + 3) / 4, (N + 7) / 8, 1), MTLSizeMake(256, 1, 1));
+      // 4 rows per threadgroup up to M 4, else 8 (one weight read per 8 rows; the same bits per row)
+      const int R = M <= 4 ? 4 : 8;
+      e.k(R == 4 ? (f32out ? "ink_mv16_m2" : "ink_mv16_m0") : (f32out ? "ink_mv16_r8_m2" : "ink_mv16_r8_m0"))
+          .buf(0, A).buf(1, W).buf(2, C).args(3, p);
+      e.groups(MTLSizeMake((M + R - 1) / R, (N + 7) / 8, 1), MTLSizeMake(256, 1, 1));
       return;
     }
     const bool big = M >= 512;
@@ -395,13 +480,17 @@ struct Inkling {
     PostConv q = pc;
     pend.push_back([this, q](Enc& e2) { conv_state(e2, q.X, q.f32, q.ST, cfg.D, cfg.D, q.app); });
   }
+  int kind_of(const BufRef& ST) const {
+    return ST.buf == st_k.buf ? 0 : ST.buf == st_v.buf ? 1 : ST.buf == st_a.buf ? 2 : 3;
+  }
   void copyf(Enc& e, const BufRef& X, const BufRef& Y, int n) {
     e.k("ink_copy").buf(0, X).buf(1, Y).args(2, n);
     e.threads(MTLSizeMake(n, 1, 1), MTLSizeMake(256, 1, 1));
   }
   void conv_state(Enc& e, const BufRef& X, bool f32in, const BufRef& ST, int C, int ld, int app) {
-    InkState a{S, C, ld, app, cfg.napps()};
-    e.k(f32in ? "ink_conv_state_f32" : "ink_conv_state_b16").buf(0, X).buf(1, ST).buf(2, srow0).buf(3, sn).buf(4, sslot).args(5, a);
+    InkState a{S, C, ld, app, cfg.napps(), kind_of(ST), tape_on ? tape_rows : 0, cfg.D};
+    e.k(f32in ? "ink_conv_state_f32" : "ink_conv_state_b16").buf(0, X).buf(1, ST).buf(2, srow0).buf(3, sn).buf(4, sslot).args(5, a)
+        .buf(6, stape).buf(7, tape_on ? tape : ST);
     e.threads(MTLSizeMake(C, S, 1), MTLSizeMake(256, 1, 1));
   }
   // The conv itself; its state update (reads X, writes ST) is deferred to pend.
@@ -528,6 +617,11 @@ struct Inkling {
       if (msgs) attnres(e, prev_blk, 1, prev_h, msgq.at((size_t)(l - cfg.core_start) * 4 * D * 4), 4, msg, T);
     });
     if (pc.on) pend_state(pc);
+    if (taps_on) {  // the partial block sum entering this visit (written by L1 when fused)
+      const int v = visit(l, pass);
+      for (int j = 0; j < 3; j++)
+        if (tap_visit[j] == v) { if (!fused && pc_pend.on) settle(e); tap(e, h_in, j, false); }
+    }
     if (msgs) {  // the q / k / v gates side by side, three levels
       const Gate* G3[3] = {&y.gq, &y.gk, &y.gv};
       const BufRef in3[3] = {aq, ak, av};
@@ -646,9 +740,19 @@ struct Inkling {
 
   // ---- a step. Sequences s = 0..S-1 with rows [srow0[s], srow0[s] + sn[s]) of `tok`, starting at position p0[s],
   // cache slot slot[s]. out_rows: the rows whose logits are wanted (f32 [n][Vu] in `logits` after run()).
+  bool tape_on = false;  // this step has drafted verify blocks (stape)
   void set_step(const std::vector<int>& tok, const std::vector<int>& p0, const std::vector<int>& n,
-                const std::vector<int>& slot) {
+                const std::vector<int>& slot, const std::vector<int>* tape_row = nullptr) {
     S = (int)n.size();
+    tape_on = false;
+    for (int s = 0; s < S; s++) {
+      const int t = tape_row ? (*tape_row)[s] : -1;
+      if (t >= 0) {
+        tape_on = true;
+        if (!tape.buf || t + n[s] > tape_rows) { fprintf(stderr, "inkling: tape rows exceeded\n"); exit(1); }
+      }
+      stape.ptr<int>()[s] = t;
+    }
     T = (int)tok.size();
     h_rseq.assign(T, 0); h_rpos.assign(T, 0); h_rloc.assign(T, 0);
     h_srow0.assign(S, 0); h_sn = n; h_sslot = slot;
@@ -683,6 +787,7 @@ struct Inkling {
   void encode(Enc& e, const std::vector<int>& out_rows, BufRef out = BufRef()) {
     const int D = cfg.D;
     const size_t TD = (size_t)max_tokens * D * 4;
+    encode_commit(e);  // a previous drafted step's accepted conv states (before anything reads them)
     {
       InkRow a{T, D, cfg.eps, 0, 0, 0, 0};
       e.k("ink_embed").buf(0, toks).buf(1, embed).buf(2, embed_norm).buf(3, blocks).args(4, a);
@@ -710,6 +815,8 @@ struct Inkling {
     settle(e);  // the last layer's post conv and deferred states (nothing pending outlives a step)
     attnres(e, blocks, cfg.L / cfg.block, h, final_q, 1, mlp_in, T);
     rmsnorm(e, mlp_in, final_norm, fin_b, T);
+    if (taps_on) tap(e, fin_b, 3, true);
+    if (after_encode) after_encode(e);
     BufRef lg = out.buf ? out : logits;
     // the head: one GEMV over each run of consecutive output rows (ink_mv16 reads the 0.92 GB head once per 4 rows and
     // computes every row alike, so the bits do not depend on the grouping)
