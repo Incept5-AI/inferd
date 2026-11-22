@@ -315,6 +315,26 @@ int main(int argc, char** argv) {
     BufRef X = m.c.scratch((size_t)std::max(chunk, maxB) * 4 * m.D * 4);
     auto argmax = [](const std::vector<float>& v) { return (int)(std::max_element(v.begin(), v.end()) - v.begin()); };
     auto argmaxp = [](const float* v, int n) { return (int)(std::max_element(v, v + n) - v); };
+    // HY_BENCH_PPROF=1: one prefill step (the first CHUNK rows of sequence 0 from position 0) with every dispatch timed
+    // alone first; lines "pprof name ms calls" (isolated GPU ms for the step). The timed runs below start from scratch.
+    if (const char* pe = getenv("HY_BENCH_PPROF"); pe && atoi(pe) > 0) {
+      auto* pm = new std::map<std::string, double>;
+      auto* hm = new std::map<std::string, uint64_t>;
+      const int n = std::min(chunk, (int)seqs0[0].size());
+      m.step({{0, 0, n, &seqs0[0], &blocks[0]}}, X);  // warm
+      m.c.sync();
+      Enc::prof = pm, Enc::hist = hm;
+      m.step({{0, 0, n, &seqs0[0], &blocks[0]}}, X);
+      m.c.sync();
+      Enc::prof = nullptr, Enc::hist = nullptr;
+      std::vector<std::pair<double, std::string>> v;
+      double tot = 0;
+      for (auto& [k, ms] : *pm) v.push_back({ms, k}), tot += ms;
+      std::sort(v.rbegin(), v.rend());
+      for (auto& [ms, k] : v) printf("pprof rows=%d %-34s %8.3f ms %6llu calls\n", n, k.c_str(), ms, (unsigned long long)(*hm)[k]);
+      printf("pprof rows=%d total %.2f ms isolated (%.0f tok/s if serial)\n", n, tot, n / tot * 1e3);
+      delete pm, delete hm;
+    }
     for (int B : Bs) {
       auto seqs = seqs0;
       std::vector<std::vector<int>> gen(B);
