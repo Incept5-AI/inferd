@@ -13,7 +13,13 @@
 // frontend/serve.py or run.sh (registered so the unknown-knob warning stays quiet).
 // Options (01 §7.1): a Correctness knob says whether it is Exact (no numeric deviation by construction), Approx (an
 // approximation: off in the `exact` preset), DrafterOnly (changes drafts, never outputs) or ModelDefined (the model's
-// own rule, e.g. QSA sparsity).
+// own rule, e.g. QSA sparsity), or ActQAT.
+// ActQAT (refactor C2, REPLAN (b) #10; user decisions 21 Nov ~22:15): a checkpoint trained with activation QAT (FP8 / FP4
+// act_quant in the model's own forward) is run exactly WITHOUT the activation quantisation: bf16 activations on the
+// dequantised weights (DeepSeek's exact = bf16 activations, closest to the fp32 reference; Inkling dequantises with no
+// activation quantisation). Applying the model's activation QAT is an ActQAT option: default 0, no context rule, and on
+// in no preset (exact, fast and legacy all leave it off), so it is only ever a named opt-in with its measured cost in
+// the doc. Checked at compile time (act_qat_ok below) and by build/registry_test.
 //
 // Presets: a preset is a layer under the environment. `exact` (the default since 21 Nov) turns every Approx option off;
 // `fast` is exact + KV8 + ATTN_IQ, the options with no measurable cost; `legacy` reproduces the pre-21-Nov defaults
@@ -60,7 +66,7 @@ inline double knob_num(const char* name, const char* v, double lo, double hi) {
 namespace knob {
 
 enum class Cls : uint8_t { Correctness, Ops, Perf, Debug, Experiment, Tool, Frontend };
-enum class Opt : uint8_t { None, Exact, Approx, DrafterOnly, ModelDefined };
+enum class Opt : uint8_t { None, Exact, Approx, DrafterOnly, ModelDefined, ActQAT };
 // Atoi: atoi(value) (no range check; out-of-range values only warn). Flag: atoi(value) != 0. Present: set at all (any
 // value, even 0, turns it on). Str: the string. Atof: atof(value). Int / Num: range-checked, exit on a bad value.
 enum class Parse : uint8_t { Atoi, Flag, Present, Str, Atof, Int, Num };
@@ -400,6 +406,14 @@ inline constexpr Def kDefs[] = {
 constexpr size_t kN = (size_t)K::kCount;
 static_assert(sizeof(kDefs) / sizeof(kDefs[0]) == kN);
 inline const Def& def(K k) { return kDefs[(size_t)k]; }
+// The ActQAT rule (above): default 0, no context-dependent default, a Correctness knob.
+constexpr bool act_qat_ok() {
+  for (size_t j = 0; j < kN; j++)
+    if (kDefs[j].opt == Opt::ActQAT && (kDefs[j].dflt != 0 || kDefs[j].rule[0] || kDefs[j].cls != Cls::Correctness))
+      return false;
+  return true;
+}
+static_assert(act_qat_ok(), "an ActQAT knob must default to 0 with no rule (exact = no activation quantisation)");
 
 // What a run resolved: 0 never read, 1 read as a string, 2 resolved to `v`, 3 resolved from a reader-supplied default.
 struct Seen {
@@ -536,7 +550,7 @@ inline const char* cls_name(Cls c) {
   return n[(int)c];
 }
 inline const char* opt_name(Opt o) {
-  static const char* n[] = {"-", "exact", "approx", "drafter-only", "model-defined"};
+  static const char* n[] = {"-", "exact", "approx", "drafter-only", "model-defined", "act-qat"};
   return n[(int)o];
 }
 

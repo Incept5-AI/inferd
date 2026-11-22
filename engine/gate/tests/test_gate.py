@@ -144,5 +144,63 @@ class Cache(unittest.TestCase):
                 refcache.ROOT = old
 
 
+class C2(unittest.TestCase):
+    """C2 tooling: batch bytes compare, served-overhead verdict, exact-kernel lint."""
+    def test_batch_bytes_dirs(self):
+        import gate
+        with tempfile.TemporaryDirectory() as d:
+            a, b = os.path.join(d, "a"), os.path.join(d, "b")
+            os.makedirs(a), os.makedirs(b)
+            x = rand_logits(3, 8, 1).view(np.uint32) >> 16
+            x.astype(np.uint16).tofile(os.path.join(a, "s0.bf16"))
+            x.astype(np.uint16).tofile(os.path.join(b, "s0.bf16"))
+            y = x.copy()
+            y[2, 5] ^= 1
+            x.astype(np.uint16).tofile(os.path.join(a, "s1.bf16"))
+            y.astype(np.uint16).tofile(os.path.join(b, "s1.bf16"))
+            rows = {f: (same, why) for f, same, why in gate.compare_dump_dirs(a, b)}
+            self.assertTrue(rows["s0.bf16"][0])
+            self.assertFalse(rows["s1.bf16"][0])
+            self.assertIn("first at element 21", rows["s1.bf16"][1])
+            rc = gate.main(["invariance", "batch", "--dirs", f"{a},{a}", "--out", os.path.join(d, "o")])
+            self.assertEqual(rc, 0)
+            rc = gate.main(["invariance", "batch", "--dirs", f"{a},{b}", "--out", os.path.join(d, "o")])
+            self.assertEqual(rc, 1)
+
+    def test_overhead(self):
+        import gate
+        self.assertTrue(gate.overhead_verdict(10.4, 10.0, 1.05)[1])
+        self.assertFalse(gate.overhead_verdict(10.6, 10.0, 1.05)[1])
+        self.assertEqual(gate.main(["overhead", "--engine-ms", "20", "--served-ms", "20.9"]), 0)
+        self.assertEqual(gate.main(["overhead", "--engine-ms", "20", "--served-ms", "21.2"]), 1)
+
+    def test_exact_lint(self):
+        sys.path.insert(0, os.path.join(ENGINE, "tools"))
+        import exact_lint
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, "kernels"))
+            k = lambda n, t: open(os.path.join(d, "kernels", n), "w").write(t)
+            k("a.metal", "kernel void f(device atomic_int* c) {}\n")
+            k("b.metal", "threadgroup atomic_uint h[4]; // exact-lint: ok integer counts\n")
+            k("c.metal", "threadgroup atomic_uint h[4];\n")
+            k("d.metal", "kernel void g() {}\n")
+            open(os.path.join(d, "build.sh"), "w").write(
+                'EXACT=(-fno-fast-math -ffp-contract=off)\n'
+                'xcrun metal -O3 "${EXACT[@]}" -c kernels/a.metal -o x\n'
+                'xcrun metal -O3 "${EXACT[@]}" -c kernels/b.metal -o x\n'
+                'xcrun metal -O3 -fno-fast-math -ffp-contract=off -c kernels/c.metal -o x\n'
+                'xcrun metal -O3 -fno-fast-math -c kernels/d.metal -o x\n'
+                'xcrun metal -O3 -c kernels/e.metal -o x\n')
+            srcs, _, bad = exact_lint.lint(d)
+            self.assertEqual(sorted(srcs), ["kernels/a.metal", "kernels/b.metal", "kernels/c.metal", "kernels/d.metal"])
+            text = "\n".join(bad)
+            self.assertIn("a.metal:1: device-scope", text)
+            self.assertNotIn("b.metal", text)
+            self.assertIn("c.metal:1: threadgroup atomic", text)
+            self.assertIn("d.metal: built -fno-fast-math without -ffp-contract=off", text)
+            self.assertEqual(len(bad), 3)
+        self.assertEqual(exact_lint.lint(ENGINE)[2], [])  # this tree is clean
+
+
 if __name__ == "__main__":
     unittest.main()

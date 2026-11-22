@@ -60,9 +60,13 @@ xcrun metal -std=metal4.0 -O3 -c kernels/attn/dsattn_nax.metal -o build/dsattn_n
 xcrun metal -std=metal4.0 -O3 -I third_party/mlx -c kernels/linear/mlx_fpq.metal -o build/mlx_fpq.air
 xcrun metal -std=metal4.0 -O3 -c kernels/model/dsv41.metal -o build/dsv41.air
 xcrun metal -std=metal4.0 -O3 -I third_party/mlx -c kernels/linear/mlx_fpq_nax.metal -o build/mlx_fpq_nax.air
-# LatentMqa decode (src/ops/lmqa_decode.h): no fast math and no FP contraction (bit-exact by construction, PLAN §8)
-xcrun metal -std=metal4.0 -O3 -fno-fast-math -ffp-contract=off -c kernels/attn/latent_mqa_decode.metal -o build/lmqa.air
-xcrun metal -std=metal4.0 -O3 -fno-fast-math -ffp-contract=off -c kernels/attn/latent_mqa_nax.metal -o build/lmqa_nax.air
+# Exact kernels (refactor C2): no fast math AND no FP contraction (-fno-fast-math alone still contracts to FMA, so the
+# bits would follow the compiler's choices). Build every exact kernel with "${EXACT[@]}"; tools/exact_lint.py (run at
+# the end) checks that, and that no exact source has a cross-threadgroup handoff (device atomics / device-scope fences).
+EXACT=(-fno-fast-math -ffp-contract=off)
+# LatentMqa decode (src/ops/lmqa_decode.h): bit-exact by construction (PLAN §8)
+xcrun metal -std=metal4.0 -O3 "${EXACT[@]}" -c kernels/attn/latent_mqa_decode.metal -o build/lmqa.air
+xcrun metal -std=metal4.0 -O3 "${EXACT[@]}" -c kernels/attn/latent_mqa_nax.metal -o build/lmqa_nax.air
 xcrun metallib build/lmqa.air build/lmqa_nax.air build/tree.air build/qmvb.air build/qwen4.air build/mlx_gather.air build/moe.air build/w4a8.air build/ane.air build/attn_mpp.air build/core.air build/mlx_qmm.air build/mlx_qmm_sg.air build/qmm_splitk.air build/spec.air build/mlx_attn.air build/attn_paged.air build/mlx_gemm.air build/mlx_gemm_splitk.air build/fnp_gather.air build/pf8.air build/qa8.air build/glm.air build/glm_smla.air build/glm5f.air build/glm5f_mma.air build/mlx_fpq.air build/mlx_fpq_nax.air build/dsv41.air build/a8mx.air build/dsattn_nax.air -o build/core.metallib
 clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framework IOKit -framework IOSurface tools/decode_test.mm -o build/decode_test
 clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framework IOKit -framework IOSurface tools/server.mm -o build/inferd
@@ -86,9 +90,11 @@ clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framew
 clang++ -std=c++20 -O2 -Isrc tools/json_test.cc -o build/json_test
 clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framework IOKit -framework IOSurface tools/weights_test.mm -o build/weights_test
 clang++ -std=c++20 -O2 -Isrc tools/spill_test.cc -o build/spill_test
+clang++ -std=c++20 -O2 -Isrc tools/registry_test.cc -o build/registry_test  # host-only: option-kind rules (ActQAT, Approx off under exact) (C2)
 clang++ -std=c++20 -O2 -Isrc tools/route_test.cc -o build/route_test  # host-only: the GEMM route table vs the pre-P12 chain (P12)
 clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation tools/stephost_test.mm -o build/stephost_test  # host-only: StepHost context before rows (Flash-Next PLE n-grams)
 zsh tools/core_check.sh  # host-only: src/core/*.h compile as plain C++ with no Metal include (P15)
+python3 tools/exact_lint.py  # host-only: exact-kernel flags and no cross-threadgroup handoff (C2)
 # Hy4-flash (branch hy4flash): its own metallib (hy4 kernels + core's qmv4/8 + MLX's NAX qmm) and the test tool.
 # kernels/model/hy4.metal is built without fast math (exact by default: precise exp/rsqrt/sin/cos, no reassociation).
 xcrun metal -std=metal4.0 -O3 -fno-fast-math -I src -c kernels/model/hy4.metal -o build/hy4.air

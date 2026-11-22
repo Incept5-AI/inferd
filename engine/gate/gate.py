@@ -14,6 +14,9 @@
   gate.py tokens     --model M --out T --set gate|qb [--B 4 --T 2048]
   gate.py quality run|score|summarize|reproduce-qb ... per-position quality (qdump + criteria.py; P4)
   gate.py invariance run|gtest|batch ...              bit-identity scenarios, the spec-sampling G-test, batch band (P4)
+  gate.py invariance batch --bytes --model M --tokens T [--groups 1,8] [--H 256 --R 1]   (C2)
+                     a row alone == the same row in a batch, byte for byte (or --dirs A,B: any model's own dumps)
+  gate.py overhead   --engine-ms X (--served-ms Y | --url U)   served ms/token <= 1.05 x engine ms/step (C2)
 
 Engine binaries come from --engine (default: this tree's engine/, after ./build.sh and gate/tools/build.sh). Every
 model-loading process can be wrapped in tools/guard.sh (--guard LOG). One model at a time: on a mini, run under the
@@ -604,7 +607,7 @@ def cmd_invariance(args):
     if args.action == "gtest":
         return gtest(engine, out, args.N, args.salt)
     if args.action == "batch":
-        return batch_band(args, engine, out)
+        return batch_bytes(args, engine, out) if args.bytes or args.dirs else batch_band(args, engine, out)
     bad = 0
     res = []
     for p in args.presets.split(","):
@@ -715,6 +718,106 @@ def batch_band(args, engine, out):
     open(os.path.join(out, "batch.md"), "w").write(vt + "\n" + "\n".join(lines) + "\n")
     ok = all(v["pass"] for _, v in ver)
     print(f"batch composition: {'within band' if ok else 'OUTSIDE the band'}")
+    return 0 if ok else 1
+
+
+def compare_dump_dirs(a, b):
+    """Every dump file present in both directories, byte for byte: [(file, identical, why)]."""
+    rows = []
+    fa = {f for f in os.listdir(a) if f.endswith((".bf16", ".f32", ".bin"))}
+    fb = {f for f in os.listdir(b) if f.endswith((".bf16", ".f32", ".bin"))}
+    for f in sorted(fa & fb):
+        same = refcache.sha256_file(os.path.join(a, f)) == refcache.sha256_file(os.path.join(b, f))
+        why = "" if same else first_diff(os.path.join(a, f), os.path.join(b, f), f.endswith(".bf16"))
+        rows.append((f, same, why))
+    for f in sorted(fa ^ fb):
+        rows.append((f, False, "only in " + (a if f in fa else b)))
+    return rows
+
+
+def batch_bytes(args, engine, out):
+    """Batch invariance as bytes (C2): a sequence's logits run alone (G = first of --groups) equal the same sequence's
+    logits run with G - 1 others in the same ragged steps, byte for byte (qdump s<b>.bf16 per sequence). No reference
+    needed. --dirs A,B compares two dump directories made by any model's own tool (same file names) instead."""
+    if args.dirs:
+        a, b = [os.path.abspath(d) for d in args.dirs.split(",")]
+        pairs = [(f"{os.path.basename(a)} vs {os.path.basename(b)}", compare_dump_dirs(a, b))]
+    else:
+        subs = {"$MODEL": os.path.abspath(args.model), "$TOK:qb": os.path.abspath(args.tokens)}
+        Gs = [int(x) for x in args.groups.split(",")]
+        dirs = {}
+        for G in Gs:
+            name = f"batchb-{args.preset}-H{args.H}-R{args.R}-G{G}"
+            env = dict(presets.env_of(args.preset), QD_RELM="0", CB_SPLIT=args.cb_split.split(",")[0])
+            run = dict(id=name, kind="qdump", env=env,
+                       argv=["qdump", "$MODEL", "$TOK:qb", "$OUTDIR", str(args.H), str(args.R), str(G), str(args.P)])
+            o = dirs[G] = os.path.join(out, name)
+            if not os.path.exists(o) or args.force:
+                rc, secs = run_one(engine, run, subs, o, os.path.join(out, name + ".log"), guard_wrap(args, name))
+                if rc:
+                    raise SystemExit(f"{name}: qdump failed rc {rc}")
+        pairs = [(f"G={G} vs G={Gs[0]}", compare_dump_dirs(dirs[Gs[0]], dirs[G])) for G in Gs[1:]]
+    bad = 0
+    res = []
+    for label, rows in pairs:
+        for f, same, why in rows:
+            bad += not same
+            res.append(dict(pair=label, file=f, identical=same, why=why))
+            print(f"{label}: {f:<12} {'bit-identical' if same else 'DIFFERS: ' + why}")
+    json.dump(dict(preset=args.preset, H=args.H, R=args.R, P=args.P, rows=res),
+              open(os.path.join(out, "batch-bytes.json"), "w"), indent=1)
+    print(f"batch invariance (bytes): {'PASS' if not bad and res else 'FAIL' if bad else 'NOTHING COMPARED'}"
+          f" ({len(res) - bad}/{len(res)} identical)")
+    return 0 if res and not bad else 1
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# served overhead (C2): the server adds no more than 5% to the engine's own step time
+
+def served_ms_per_token(url, model, prompt, n, timeout=600):
+    """Greedy streamed completion through the OpenAI front end: ms between the first and last content chunk per
+    token after the first (decode only; the prompt's prefill is in the first token's latency, which is excluded)."""
+    import urllib.request
+    body = json.dumps(dict(model=model, stream=True, max_tokens=n, temperature=0, ignore_eos=True,
+                           stream_options={"include_usage": True},
+                           messages=[dict(role="user", content=prompt)])).encode()
+    req = urllib.request.Request(url.rstrip("/") + "/v1/chat/completions", body, {"Content-Type": "application/json"})
+    stamps, ntok = [], None
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        for raw in r:
+            line = raw.decode().strip()
+            if not line.startswith("data:") or line == "data: [DONE]":
+                continue
+            ev = json.loads(line[5:])
+            if ev.get("usage"):
+                ntok = ev["usage"].get("completion_tokens")
+            if any((c.get("delta") or {}).get("content") for c in ev.get("choices", [])):
+                stamps.append(time.perf_counter())
+    n_after = (ntok or len(stamps)) - 1
+    if len(stamps) < 2 or n_after < 1:
+        raise SystemExit("overhead: fewer than 2 content chunks streamed")
+    return 1000.0 * (stamps[-1] - stamps[0]) / n_after, ntok or len(stamps)
+
+
+def overhead_verdict(served_ms, engine_ms, limit):
+    r = served_ms / engine_ms
+    return r, r <= limit
+
+
+def cmd_overhead(args):
+    if args.served_ms:
+        served, n = args.served_ms, None
+    else:
+        if not args.url:
+            raise SystemExit("overhead: --served-ms or --url")
+        prompt = open(args.prompt_file).read() if args.prompt_file else "Count from 1 to 10000, one number a line."
+        served, n = served_ms_per_token(args.url, args.served_model, prompt, args.n)
+    r, ok = overhead_verdict(served, args.engine_ms, args.limit)
+    print(f"served {served:.3f} ms/token" + (f" over {n} tokens" if n else "") + f", engine {args.engine_ms:.3f} ms/step: "
+          f"x{r:.3f} (limit x{args.limit}): {'PASS' if ok else 'FAIL'}")
+    if args.out:
+        json.dump(dict(served_ms=served, engine_ms=args.engine_ms, ratio=r, limit=args.limit, tokens=n, ok=ok),
+                  open(args.out, "w"), indent=1)
     return 0 if ok else 1
 
 
@@ -859,13 +962,24 @@ def main(argv=None):
     i.add_argument("--salt", type=int, default=0)
     i.add_argument("--keep", action="store_true")
     i.add_argument("--force", action="store_true")
+    i.add_argument("--bytes", action="store_true", help="batch: rows alone == the same rows in a batch, byte for byte")
+    i.add_argument("--dirs", default="", help="batch --bytes: compare two existing dump dirs 'ALONE,BATCHED'")
+    o = sub.add_parser("overhead")
+    o.add_argument("--engine-ms", type=float, required=True, help="the engine's own ms/step at B=1 (its bench)")
+    o.add_argument("--served-ms", type=float, help="served ms/token, measured elsewhere")
+    o.add_argument("--url", help="a running front end (measures greedy streamed decode)")
+    o.add_argument("--served-model", default="default")
+    o.add_argument("--prompt-file")
+    o.add_argument("--n", type=int, default=256)
+    o.add_argument("--limit", type=float, default=1.05)
+    o.add_argument("--out")
     n = sub.add_parser("notice")
     n.add_argument("--verbose", action="store_true")
     a = ap.parse_args(argv)
     if a.cmd == "invariance" and a.action == "run" and a.N == 100000:
         a.N = 64  # tail rows for inv_dump (100000 is the G-test's draw count)
     return {"freeze": cmd_freeze, "check": cmd_check, "repeat": cmd_repeat, "logits": cmd_logits, "refs": cmd_refs, "tokens": cmd_tokens,
-            "quality": cmd_quality, "invariance": cmd_invariance, "notice": cmd_notice}[a.cmd](a)
+            "quality": cmd_quality, "invariance": cmd_invariance, "overhead": cmd_overhead, "notice": cmd_notice}[a.cmd](a)
 
 
 if __name__ == "__main__":
