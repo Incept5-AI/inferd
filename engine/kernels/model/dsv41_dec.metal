@@ -536,3 +536,56 @@ kernel void ds_index_dec(device const bfloat* iq [[buffer(0)]], device const bfl
   }
   if (tid % 8 == 0 && j < p.G) scores[(size_t)t * p.G + j] = live ? s : -INFINITY;
 }
+
+// ---- DSpark (p20-ds step 5) ----
+// Taps: tap[t, slot, h] = bf16(mean of the 4 streams entering the tapped layer) (fp32 sum / 4). grid (H, rows).
+struct DsTapArgs { int H, slot; };
+kernel void ds_tap(device const bfloat* st [[buffer(0)]], device bfloat* tap [[buffer(1)]], constant DsTapArgs& p [[buffer(2)]],
+                   uint2 gid [[thread_position_in_grid]]) {
+  const int h = gid.x, t = gid.y;
+  if (h >= p.H) return;
+  device const bfloat* s = st + (size_t)t * 4 * p.H + h;
+  const float v = (((float(s[0]) + float(s[p.H])) + float(s[2 * p.H])) + float(s[3 * p.H])) / 4.f;
+  tap[((size_t)t * 3 + p.slot) * p.H + h] = bfloat(v);
+}
+// Markov chain over the drafter's top-64 candidates (TF's form): for i < w, z_c = logits[i, c] + <mhead[c], membed[prev]>
+// (bf16 products, fp32 sum in order) for the 64 candidates c of row i; d_i = argmax z (ties to the lower id), prev = d_i
+// (prev starts at the anchor). One threadgroup of 64 threads.
+struct DsMarkovArgs { int V, w, R, K; };
+kernel void ds_markov(device const float* lg [[buffer(0)]], device const int* cand [[buffer(1)]],
+                      device const bfloat* mhead [[buffer(2)]], device const bfloat* membed [[buffer(3)]],
+                      device const int* anchor [[buffer(4)]], device int* drafts [[buffer(5)]], constant DsMarkovArgs& p [[buffer(6)]],
+                      uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float bv[2];
+  threadgroup int bi[2];
+  threadgroup int prev_s;
+  if (tid == 0) prev_s = anchor[0];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (int i = 0; i < p.w; i++) {
+    const int prev = prev_s, c = cand[i * p.K + tid];
+    float v = -INFINITY;
+    int id = 0x7fffffff;
+    if (c >= 0) {
+      device const bfloat* a = mhead + (size_t)c * p.R;
+      device const bfloat* b = membed + (size_t)prev * p.R;
+      float z = 0.f;
+      for (int k = 0; k < p.R; k++) z += float(a[k]) * float(b[k]);
+      v = lg[(size_t)i * p.V + c] + z;
+      id = c;
+    }
+    for (int o = 16; o > 0; o >>= 1) {
+      const float v2 = simd_shuffle_xor(v, o);
+      const int i2 = simd_shuffle_xor(id, o);
+      if (v2 > v || (v2 == v && i2 < id)) { v = v2; id = i2; }
+    }
+    if (tid % 32 == 0) { bv[sg] = v; bi[sg] = id; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+      float v0 = bv[0]; int i0 = bi[0];
+      if (bv[1] > v0 || (bv[1] == v0 && bi[1] < i0)) { v0 = bv[1]; i0 = bi[1]; }
+      drafts[i] = i0;
+      prev_s = i0;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+}

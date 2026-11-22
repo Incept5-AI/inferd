@@ -1,0 +1,213 @@
+// DSpark: DeepSeek V4.1 Flash's own drafter (the checkpoint's mtp.0-2 stages), p20-ds step 5 (21 Nov 2026).
+// Spec with citations into oMLX 0.8.0 and TensorFold 1.3.2: results/ds-decode-2026-11-21 (README, "DSpark").
+//
+//   taps:    the mean of the 4 streams entering target layers 37, 38, 39 (Dsv41::taps_on), bf16 [rows, 3, H].
+//   ingest:  main_x = act_quant(main_norm(main_proj(act_quant(taps)))); per stage s, key k_s[p] =
+//            act_quant(rope(kv_norm_s(wkv_s(main_x[p])), p)) into the sequence's ring dring[s] (position p at row
+//            p % kDsRing). Only committed positions are ingested (prompt: the last 128 rows of every chunk).
+//   draft:   block [anchor, noise x (w-1)] at positions P .. P+w-1, the target's embedding in all 4 streams; 3 stages,
+//            each a target-style layer (mHC, window attention, MoE 128 experts top-3 + shared expert) with no
+//            compressor; every block row attends to the context keys P-128 .. P-1 plus all w block keys (no causal mask
+//            inside the block); act_quant on every FP8-linear input, the keys and o. Head: collapse with the last
+//            stage's FFN pre, mtp.2.norm, the target's head (fp32). Drafts: top-64 per row, then the rank-256 Markov
+//            bias of the previous token (anchor first) added to those 64, argmax (ties to the lower id), in order.
+//   verify:  the target runs [anchor, d1 .. dk] as one all_rows item; every row is bit-equal to a one-row decode (every
+//            DeepSeek decode kernel is per row with fixed order), so greedy output is identical with drafts on or off.
+//            Dsv41::verify_keep rolls back the rejected tail; ingest() then takes the kept rows' taps.
+#pragma once
+#include <cstring>
+#include "../../dsv41_model.h"
+
+struct DsDraft {
+  Dsv41& m;
+  Gpu& g;
+  Dsv41::Layer S[3];
+  DsLin main_proj;
+  BufRef main_norm, norm2, mhead, membed, freqs;
+  int W = 5, noise = 0, R = 256, E = 128, K = 3;
+  // buffers
+  BufRef dtok, dpos, dposm1, blist, bcnt, anchor_b, drafts, cand, ccnt, rowof3, ipos, tapq, mainx;
+  static constexpr int kIngestMax = 256;
+
+  DsDraft(Dsv41& m_) : m(m_), g(m_.g) {}
+
+  void load() {
+    const json::Value& root = m.ck.config;
+    const json::Value& cj = root.has("text_config") ? root["text_config"] : root;
+    W = cj.has("dspark_block_size") ? cj["dspark_block_size"].i() : 5;
+    noise = cj.has("dspark_noise_token_id") ? cj["dspark_noise_token_id"].i() : 128799;
+    R = cj.has("dspark_markov_rank") ? cj["dspark_markov_rank"].i() : 256;
+    E = cj.has("dspark_n_routed_experts") ? cj["dspark_n_routed_experts"].i() : 128;
+    K = cj.has("dspark_num_experts_per_tok") ? cj["dspark_num_experts_per_tok"].i() : 3;
+    int tl[3] = {37, 38, 39};
+    if (cj.has("dspark_target_layer_ids"))
+      for (int k = 0; k < 3; k++) tl[k] = cj["dspark_target_layer_ids"].a[k].i();
+    const std::string P = "language_model.mtp.";
+    std::vector<float> fr = ds_rope_freqs(m.c, false);
+    freqs = g.alloc(fr.size() * 4);
+    memcpy(freqs.ptr<float>(), fr.data(), fr.size() * 4);
+    for (int s = 0; s < 3; s++) {
+      const std::string p = P + std::to_string(s) + ".";
+      Dsv41::Layer& y = S[s];
+      const char* hn[3] = {"_fn", "_base", "_scale"};
+      for (int i = 0; i < 3; i++) { y.hcA[i] = m.ck.load(g, p + "hc_attn" + hn[i]); y.hcF[i] = m.ck.load(g, p + "hc_ffn" + hn[i]); }
+      y.anw = m.ck.load(g, p + "attn_norm.weight"); y.qnw = m.ck.load(g, p + "attn.q_norm.weight");
+      y.kvnw = m.ck.load(g, p + "attn.kv_norm.weight"); y.fnw = m.ck.load(g, p + "ffn_norm.weight");
+      y.sinks = m.ck.load(g, p + "attn.attn_sink"); y.woa = m.ck.load(g, p + "attn.wo_a.weight");
+      y.wqa = ds_load_lin(g, m.ck, p + "attn.wq_a"); y.wqb = ds_load_lin(g, m.ck, p + "attn.wq_b");
+      y.wkv = ds_load_lin(g, m.ck, p + "attn.wkv"); y.wob = ds_load_lin(g, m.ck, p + "attn.wo_b");
+      y.gw = m.ck.load(g, p + "ffn.gate.weight"); y.gb = m.ck.load(g, p + "ffn.gate.bias");
+      y.w1 = load_mx_experts(g, m.ck, p + "ffn.experts.w1", 4);
+      y.w3 = load_mx_experts(g, m.ck, p + "ffn.experts.w3", 4);
+      y.w2 = load_mx_experts(g, m.ck, p + "ffn.experts.w2", 4);
+      y.s1 = ds_load_lin(g, m.ck, p + "ffn.shared_experts.w1"); y.s3 = ds_load_lin(g, m.ck, p + "ffn.shared_experts.w3");
+      y.s2 = ds_load_lin(g, m.ck, p + "ffn.shared_experts.w2");
+      if (y.w1.E != E) { fprintf(stderr, "dspark: stage %d has %d experts, config %d\n", s, y.w1.E, E); exit(1); }
+    }
+    main_proj = ds_load_lin(g, m.ck, P + "0.main_proj");
+    main_norm = m.ck.load(g, P + "0.main_norm.weight");
+    norm2 = m.ck.load(g, P + "2.norm.weight");
+    mhead = m.ck.load(g, P + "2.markov_head.head.weight");
+    membed = m.ck.load(g, P + "2.markov_head.embed.weight");
+    auto B = [&](size_t n) { return g.alloc(std::max<size_t>(n, 16)); };
+    dtok = B(64); dpos = B(64); dposm1 = B(64); blist = B(64); bcnt = B(64); anchor_b = B(16); drafts = B(64);
+    cand = B((size_t)W * 64 * 4); ccnt = B(64); rowof3 = B((size_t)W * K * 4); ipos = B(kIngestMax * 4);
+    tapq = B((size_t)kIngestMax * 3 * m.H * 2); mainx = B((size_t)kIngestMax * m.H * 2);
+    for (int i = 0; i < 16; i++) { blist.ptr<int>()[i] = i; bcnt.ptr<int>()[i] = W; }
+    for (int b = 0; b < W * K; b++) rowof3.ptr<int>()[b] = b / K;
+    m.taps = B((size_t)m.max_rows * 3 * m.H * 2);
+    for (int k = 0; k < 3; k++) m.tap_l[k] = tl[k];
+    m.taps_on = true;
+    if (m.ced_min > 0) { fprintf(stderr, "dspark: not with DS_CED\n"); exit(1); }
+    if (!m.lmqa || W > 8 || W * K > (int)(m.max_rows * m.c.topk)) { fprintf(stderr, "dspark: needs DS_LMQA and W <= 8\n"); exit(1); }
+    fprintf(stderr, "dspark: 3 stages, block %d, %d experts top-%d, taps at layers %d %d %d\n", W, E, K, tl[0], tl[1], tl[2]);
+  }
+  void init_seq(DsSeq& s) {
+    s.dring.assign(3, BufRef());
+    for (auto& b : s.dring) b = g.alloc((size_t)kDsRing * m.D * 2);
+  }
+
+  void rope(Enc& e, const BufRef& x, const BufRef& pos, int rows, int heads, int inverse) {
+    struct { int heads, D; float scale; int inverse; } a{heads, m.D, 1.f, inverse};
+    e.k("ds_rope_p").buf(0, x).buf(1, freqs).buf(2, pos).args(3, a);
+    e.threads(MTLSizeMake(32, heads, rows), MTLSizeMake(32, 1, 1));
+  }
+
+  // The context keys of n committed positions p0 .. p0+n-1 from target tap rows row0 .. (one command buffer).
+  void ingest(DsSeq& s, int row0, int p0, int n) {
+    if (n > kIngestMax) { row0 += n - kIngestMax; p0 += n - kIngestMax; n = kIngestMax; }
+    if (n <= 0) return;
+    for (int i = 0; i < n; i++) ipos.ptr<int>()[i] = p0 + i;
+    const int H = m.H, D = m.D;
+    id<MTLCommandBuffer> cb = [g.queue commandBuffer];
+    Enc e(g, cb);
+    m.fq8(e, m.taps.at((size_t)row0 * 3 * H * 2), tapq, (size_t)n * 3 * H);
+    ds_run_lin(g, e, tapq, main_proj, mainx, n);
+    m.norm(e, mainx, main_norm, mainx, n, H);
+    m.fq8(e, mainx, mainx, (size_t)n * H);
+    for (int st = 0; st < 3; st++) {
+      Dsv41::Layer& y = S[st];
+      ds_run_lin(g, e, mainx, y.wkv, m.kv, n);
+      m.norm(e, m.kv, y.kvnw, m.kv, n, D);
+      rope(e, m.kv, ipos, n, 1, 0);
+      m.fq8(e, m.kv, m.kv, (size_t)n * D);
+      m.ring_write(e, m.kv, p0, n, s.dring[st]);
+    }
+    e.end();
+    m.commit(cb);
+  }
+
+  // W drafts after `anchor` (the committed-but-unverified token at position P); out[0 .. W-1].
+  void draft(DsSeq& s, int anchor, int P, int* out) {
+    const int H = m.H, D = m.D, NH = m.NH, V = m.V, I = m.c.moe_inter, RK = W * K;
+    for (int i = 0; i < W; i++) {
+      dtok.ptr<int>()[i] = i == 0 ? anchor : noise;
+      dpos.ptr<int>()[i] = P + i;
+      dposm1.ptr<int>()[i] = P - 1;
+    }
+    anchor_b.ptr<int>()[0] = anchor;
+    const ops::LmqaPlan lp = m.lmqa->plan(W, m.c.window + W);
+    m.arena_reserve(lp.scratch_bytes + 4 * ((size_t)W * (4 * H / 512 + 1) * 25 * 4 + 256) + 65536);
+    id<MTLCommandBuffer> cb = [g.queue commandBuffer];
+    Enc e(g, cb);
+    {
+      struct { int H; } a{H};
+      e.k("ds_embed4").buf(0, dtok).buf(1, m.embed).buf(2, m.st).args(3, a);
+      e.threads(MTLSizeMake(H, W, 1), MTLSizeMake(256, 1, 1));
+    }
+    struct { int I; float lim; } swa{I, m.c.swiglu_limit};
+    struct { int H; } ea{H};
+    BufRef scr = m.tmp(lp.scratch_bytes);
+    for (int st = 0; st < 3; st++) {
+      Dsv41::Layer& y = S[st];
+      m.mhc(e, y.hcA, m.mixA, m.mixF, y.anw, m.xn, W, st == 0);
+      m.fq8(e, m.xn, m.xq, (size_t)W * H);
+      ds_run_lin(g, e, m.xq, y.wqa, m.qa, W);
+      m.norm(e, m.qa, y.qnw, m.qn, W, m.c.q_lora);
+      m.fq8(e, m.qn, m.qn, (size_t)W * m.c.q_lora);
+      ds_run_lin(g, e, m.qn, y.wqb, m.q, W);
+      rope(e, m.q, dpos, W, NH, 0);
+      ds_run_lin(g, e, m.xq, y.wkv, m.kv, W);
+      m.norm(e, m.kv, y.kvnw, m.kv, W, D);
+      rope(e, m.kv, dpos, W, 1, 0);
+      m.fq8(e, m.kv, m.kv, (size_t)W * D);
+      ops::LmqaIO io;
+      io.q = m.q; io.q_rs = NH * D; io.q_hs = D;
+      io.cache_a = s.dring[st]; io.bt_a = m.bt_ring; io.bs_a = Dsv41::kDsTab;
+      io.cache_b = m.kv; io.bt_b = m.bt_iota; io.bs_b = Dsv41::kDsTab;
+      io.list = blist; io.count = bcnt; io.list_stride = 0;
+      io.row_seq = m.zint; io.row_pos = dposm1;
+      io.sinks = y.sinks;
+      io.out = m.att; io.o_rs = NH * D; io.o_hs = D;
+      io.scratch = scr;
+      m.lmqa->encode(e, lp, io);
+      rope(e, m.att, dpos, W, NH, 1);
+      m.fq8(e, m.att, m.att, (size_t)W * NH * D);
+      const int Kg = NH * D / m.c.o_groups;
+      ds_rows_run(g, e, 1, y.woa, y.woa, m.att, NH * D, m.oa, m.c.o_groups * m.c.o_lora, m.c.o_lora, Kg, W, false,
+                  m.c.o_groups, Kg, (long)m.c.o_lora * Kg, 0, m.c.o_lora);
+      m.fq8(e, m.oa, m.oa, (size_t)W * m.c.o_groups * m.c.o_lora);
+      ds_run_lin(g, e, m.oa, y.wob, m.f, W);
+      e.k("ds_hc_expand").buf(0, m.st).buf(1, m.mixA).buf(2, m.f).args(3, ea);
+      e.threads(MTLSizeMake(H, W, 1), MTLSizeMake(256, 1, 1));
+      // FFN
+      m.mhc(e, y.hcF, m.mixF, m.mixA, y.fnw, m.xn, W, false);
+      ds_rows_run(g, e, 1, y.gw, y.gw, m.xn, H, m.rlog, E, E, H, W, true);
+      struct { int E, H, k; float rs; } ra{E, H, K, m.c.routed_scale};
+      e.k("ds_router_topk").buf(0, m.rlog).buf(1, y.gb).buf(2, m.ridx).buf(3, m.rw).args(4, ra);
+      e.groups(MTLSizeMake(W, 1, 1), MTLSizeMake(32, 1, 1));
+      m.fq8(e, m.xn, m.xq, (size_t)W * H);
+      mx_gather_qmv(g, e, m.xq, H, y.w1, rowof3, m.ridx, m.g1, RK, m.dummy);
+      mx_gather_qmv(g, e, m.xq, H, y.w3, rowof3, m.ridx, m.u3, RK, m.dummy);
+      e.k("ds_swiglu_w").buf(0, m.g1).buf(1, m.u3).buf(2, m.act).buf(3, m.rw).buf(4, m.iota).args(5, swa);
+      e.threads(MTLSizeMake(I, RK, 1), MTLSizeMake(256, 1, 1));
+      m.fq8(e, m.act, m.act, (size_t)RK * I);
+      mx_gather_qmv(g, e, m.act, I, y.w2, m.iota, m.ridx, m.dn, RK, m.dummy);
+      ds_run_lin(g, e, m.xq, y.s1, m.sg, W);
+      ds_run_lin(g, e, m.xq, y.s3, m.su, W);
+      e.k("ds_swiglu").buf(0, m.sg).buf(1, m.su).buf(2, m.sa).args(3, swa);
+      e.threads(MTLSizeMake(I, W, 1), MTLSizeMake(256, 1, 1));
+      m.fq8(e, m.sa, m.sa, (size_t)W * I);
+      ds_run_lin(g, e, m.sa, y.s2, m.so, W);
+      struct { int H, k; } cba{H, K};
+      e.k("ds_comb_expand").buf(0, m.dn).buf(1, m.iota).buf(2, m.ones).buf(3, m.so).buf(4, m.st).buf(5, m.mixF).args(6, cba);
+      e.threads(MTLSizeMake(H, W, 1), MTLSizeMake(256, 1, 1));
+    }
+    {  // head: collapse with the last FFN pre, mtp.2.norm, the target's head
+      struct { int H, first; } ca{H, 0};
+      e.k("ds_hc_collapse").buf(0, m.st).buf(1, m.mixF).buf(2, m.x).args(3, ca);
+      e.threads(MTLSizeMake(H, W, 1), MTLSizeMake(256, 1, 1));
+      m.norm(e, m.x, norm2, m.xn, W, H);
+      ds_rows_run(g, e, 1, m.head, m.head, m.xn, H, m.lg, V, V, H, W, true);
+      struct { int G, K, ratio, pos0, cb, cnb, cstride, use_cand; } ta{V, 64, 1, V, 8, 0, 16, 0};
+      e.k("ds_topk_sel").buf(0, m.lg).buf(1, m.dummy).buf(2, cand).buf(3, ccnt).args(4, ta);
+      e.groups(MTLSizeMake(W, 1, 1), MTLSizeMake(1024, 1, 1));
+      struct { int V, w, R, K; } mk{V, W, R, 64};
+      e.k("ds_markov").buf(0, m.lg).buf(1, cand).buf(2, mhead).buf(3, membed).buf(4, anchor_b).buf(5, drafts).args(6, mk);
+      e.groups(MTLSizeMake(1, 1, 1), MTLSizeMake(64, 1, 1));
+    }
+    e.end();
+    m.commit(cb);
+    memcpy(out, drafts.ptr<int>(), (size_t)W * 4);
+  }
+};

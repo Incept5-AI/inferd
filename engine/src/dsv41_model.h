@@ -203,6 +203,11 @@ struct DsSeq {
   std::map<int, BufRef> comp, idxk;     // per KV source: compressed rows [cap/ratio, D], index keys [cap/ratio, Di]
   std::map<int, int> G;                 // per KV source: rows written
   std::map<int, BufRef> pend;           // ratio-2 sources: [2, D] = kv_c | gate of the pending odd token
+  // DSpark verify (p20-ds step 5): ratio-2 sources' compressor inputs of the last verify step ([kVerifyMax + 1] rows of
+  // kv_c, then as many of gate; row 0 = position vk0), so a rejected tail can rebuild the pending row.
+  std::map<int, BufRef> vk;
+  int vk0 = 0;
+  std::vector<BufRef> dring;            // DSpark: per drafter stage, its context keys [kDsRing, D] by position
 };
 
 struct Dsv41 {
@@ -449,6 +454,29 @@ struct Dsv41 {
       }
   }
 
+  // DSpark verify: after a step that ran T rows of s as one all_rows item from position p0, keep only the first `keep`
+  // rows (the anchor and the accepted drafts). The window ring needs nothing (later positions overwrite their rows);
+  // compressed rows and index keys are cut to the kept groups; a ratio-2 source whose kept end is odd gets its pending
+  // row back from the step's saved compressor inputs; Engram's token history is cut.
+  void verify_keep(DsSeq& s, int p0, int keep) {
+    const int q = p0 + keep;
+    s.pos = q;
+    s.hist.resize(q);
+    id<MTLCommandBuffer> cb = [g.queue commandBuffer];
+    Enc e(g, cb);
+    for (int l = 0; l < c.layers; l++) {
+      if (!L[l].src) continue;
+      s.G[l] = q / L[l].ratio;
+      if (L[l].ratio == 2 && (q & 1)) {
+        const int r = (q - 1) - s.vk0;
+        copy16(e, s.vk.at(l).at((size_t)r * D * 2), s.pend.at(l), D);
+        copy16(e, s.vk.at(l).at((size_t)(kVerifyMax + 1 + r) * D * 2), s.pend.at(l).at((size_t)D * 2), D);
+      }
+    }
+    e.end();
+    commit(cb);
+  }
+
   // Snapshot / restore (prefix reuse for agents' follow-up turns).
   void snapshot(DsSeq& s, DsSnap& sn) {
     if (sn.win.empty()) {
@@ -575,7 +603,14 @@ struct Dsv41 {
     }
   }
 
-  struct Item { DsSeq* s; std::vector<int> toks; };
+  // all_rows (DSpark verify): picks for every row of the item, not only the last; it also keeps the ratio-2 compressor
+  // inputs so verify_keep() can roll a rejected tail back.
+  struct Item { DsSeq* s; std::vector<int> toks; bool all_rows = false; };
+  static constexpr int kVerifyMax = 8;
+  // DSpark taps: the mean of the 4 streams entering each of these layers, per row, bf16 [R, 3, H] (taps_on).
+  bool taps_on = false;
+  int tap_l[3] = {-1, -1, -1};
+  BufRef taps;
   // KV-source compression of every item's rows (phases P1..P6 of step's per-sequence section; the caller is inside a
   // phase section). Appends compressed rows and index keys and advances s.G[l].
   void compress_rows(Enc& e, Layer& y, int l, std::vector<Item>& items, const std::vector<int>& ro, int n) {
@@ -600,6 +635,15 @@ struct Dsv41 {
                 copy16(e, cgt.at((size_t)ro[i] * D * 2), u.cg_.at((size_t)(u.odd ? D : 0) * 2), (size_t)u.T * D);
               }
               e.bar();
+              for (int i = 0; i < n; i++)  // verify items: keep the compressor inputs for verify_keep()
+                if (items[i].all_rows && cs[i].nr <= kVerifyMax + 1) {
+                  DsSeq& s = *items[i].s; C1& u = cs[i];
+                  BufRef& v = s.vk[l];
+                  if (!v.buf) v = g.alloc((size_t)2 * (kVerifyMax + 1) * D * 2);
+                  copy16(e, u.ck_, v, (size_t)u.nr * D);
+                  copy16(e, u.cg_, v.at((size_t)(kVerifyMax + 1) * D * 2), (size_t)u.nr * D);
+                  s.vk0 = s.pos - (u.odd ? 1 : 0);
+                }
               for (int i = 0; i < n; i++) {  // P2: pool pairs; the last odd row waits for its partner
                 DsSeq& s = *items[i].s; C1& u = cs[i];
                 if (u.ng > 0) {
@@ -740,6 +784,13 @@ struct Dsv41 {
         double t1 = now();
         bool compressed_early = false;
         if (y.engram) engram_apply(e, y, R);
+        if (taps_on)
+          for (int k = 0; k < 3; k++)
+            if (l == tap_l[k]) {
+              struct { int H, slot; } ta{H, k};
+              e.k("ds_tap").buf(0, st).buf(1, taps).args(2, ta);
+              e.threads(MTLSizeMake(H, R, 1), MTLSizeMake(256, 1, 1));
+            }
         std::vector<BufRef> sc(n);
         {
           struct { int H, iters; float eps, hc_eps; } ma{H, c.hc_iters, c.eps, c.hc_eps};
@@ -1076,13 +1127,28 @@ struct Dsv41 {
       e.groups(MTLSizeMake(m, 1, 1), MTLSizeMake(32, 1, 1));
     };
     auto finish = [&] {  // the step's last buffer: commit, wait (earlier ones ran first: one queue), check them all
-      e.end(); commit(cb);
+      if (!Enc::prof) e.end();  // (PROF_KERNELS: every dispatch already ran; its encoder ends once, below)
+      commit(cb);
       for (id<MTLCommandBuffer> b : inflight)
         if (b.error) { fprintf(stderr, "deepseek_v41: GPU error: %s\n", b.error.localizedDescription.UTF8String); exit(1); }
       inflight.clear();
       cb = [g.queue commandBuffer]; e.restart(cb);
     };
-    if (n >= 8 && !knob::present(KN::DS_NO_BF16_GEMM)) {  // many sequences: gather their last rows, one head GEMM (bf16 logits)
+    bool any_all = false;
+    for (auto& it : items) any_all = any_all || it.all_rows;
+    if (any_all) {  // DSpark verify: picks for every row of all_rows items (the last row of the others), row kernels
+      int hr = 0;
+      for (int i = 0; i < n; i++) {
+        const int T = ro[i + 1] - ro[i], nr = items[i].all_rows ? T : 1, r0 = ro[i + 1] - nr;
+        if (hr + nr > 64 || !picks) { fprintf(stderr, "deepseek_v41: all_rows needs picks and <= 64 head rows\n"); abort(); }
+        ds_rows_run(g, e, 1, head, head, xn.at((size_t)r0 * H * 2), H, lg.at((size_t)hr * V * 4), V, V, H, nr, true);
+        hr += nr;
+      }
+      pick(lg, false, hr, 0);
+      finish();
+      memcpy(picks, pks.ptr<int>(), (size_t)hr * 4);
+      picks = nullptr;  // written
+    } else if (n >= 8 && !knob::present(KN::DS_NO_BF16_GEMM)) {  // many sequences: gather their last rows, one head GEMM (bf16 logits)
       for (int base = 0; base < n; base += 64) {
         const int m = std::min(64, n - base);
         for (int k = 0; k < m; k++) copy16(e, xn.at((size_t)(ro[base + k + 1] - 1) * H * 2), x.at((size_t)k * H * 2), H);
@@ -1097,7 +1163,8 @@ struct Dsv41 {
           }
         }
       }
-    } else for (int base = 0; base < n; base += 64) {  // lg holds 64 rows of logits
+    } else
+    for (int base = 0; base < n; base += 64) {  // lg holds 64 rows of logits
       const int m = std::min(64, n - base);
       for (int k = 0; k < m; k++) {
         const int i = base + k;

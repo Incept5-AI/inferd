@@ -7,16 +7,19 @@
 // --tail N (p20-ds): prefill the first T-N tokens, then feed the last N prompt tokens one row per step (the decode path,
 // teacher-forced) and write their logits (f32 [N, V]) to OUT_PREFIX.tail.bin: positions T-N .. T-1, comparable with a
 // reference that stores every position. The last one is also OUT_PREFIX.logits.bin.
+// --draft K (p20-ds step 5): greedy generation with DSpark drafts, verifying up to K (<= 5) drafts a round; prints the
+// tokens (comparable with a run without --draft: they must be identical), rounds and accepted drafts.
 #include <algorithm>
 #include <fstream>
 #include "../src/dsv41_model.h"
+#include "../src/models/dsv41/dspark.h"
 
 int main(int argc, char** argv) {
   knob::init(argc, argv, "ds_gen");  // the preset layer (exact by default; --preset fast | legacy), like decode_test
   if (argc < 5) { fprintf(stderr, "usage: ds_gen MODEL TOKENS TABLES OUT [--chunk C] [--gen N] [--pair] [--T n]\n"); return 1; }
   setenv("RESIDENCY", "1", 0);  // 279 GiB of weights: without a residency set every command buffer re-wires its layer
   @autoreleasepool {
-    int C = 512, N = 16, Tmax = 0, nseq = 1, tail = 0;
+    int C = 512, N = 16, Tmax = 0, nseq = 1, tail = 0, dk = -1;
     bool pair = false;
     for (int i = 5; i < argc; i++) {
       std::string a = argv[i];
@@ -25,6 +28,7 @@ int main(int argc, char** argv) {
       else if (a == "--T" && i + 1 < argc) Tmax = atoi(argv[++i]);
       else if (a == "--pair") { pair = true; nseq = 2; }
       else if (a == "--tail" && i + 1 < argc) tail = atoi(argv[++i]);
+      else if (a == "--draft" && i + 1 < argc) dk = atoi(argv[++i]);
       else if (a == "--nseq" && i + 1 < argc) nseq = atoi(argv[++i]);
     }
     std::ifstream tf(argv[2]);
@@ -39,8 +43,10 @@ int main(int argc, char** argv) {
     const double t0 = CFAbsoluteTimeGetCurrent();
     m.load(argv[3], nseq * std::max(C, 1));
     fprintf(stderr, "loaded in %.1f s\n", CFAbsoluteTimeGetCurrent() - t0);
+    std::unique_ptr<DsDraft> dr;
+    if (dk >= 0) { dr = std::make_unique<DsDraft>(m); dr->load(); if (nseq != 1) { fprintf(stderr, "--draft: one sequence\n"); return 1; } }
     std::vector<DsSeq> seqs(nseq);
-    for (auto& s : seqs) m.init_seq(s, T + N + 16);
+    for (auto& s : seqs) { m.init_seq(s, T + N + 16); if (dr) dr->init_seq(s); }
     std::vector<float> logits((size_t)nseq * m.V);
     const double t1 = CFAbsoluteTimeGetCurrent();
     std::vector<float> tl;
@@ -49,6 +55,7 @@ int main(int argc, char** argv) {
       std::vector<Dsv41::Item> items;
       for (auto& s : seqs) items.push_back({&s, std::vector<int>(toks.begin() + p, toks.begin() + e)});
       m.step(items, logits.data());
+      if (dr) { const int n = e - p, k = std::min(n, 128); dr->ingest(seqs[0], n - k, e - k, k); }
       if (p >= T - tail) tl.insert(tl.end(), logits.begin(), logits.begin() + m.V);
       p = e;
     }
@@ -62,6 +69,39 @@ int main(int argc, char** argv) {
                      memcmp(logits.data(), logits.data() + m.V, (size_t)m.V * 4) ? "NO" : "yes");
     std::vector<std::vector<int>> out(nseq);
     const double t2 = CFAbsoluteTimeGetCurrent();
+    if (dr) {  // DSpark: draft, verify [anchor, d1 .. dk], keep the matching prefix + the target's bonus token
+      DsSeq& s = seqs[0];
+      int anchor = argmax(logits.data()), P = T, rounds = 0, acc = 0;
+      std::vector<int> hist_a(dr->W + 1, 0);
+      out[0].push_back(anchor);
+      double tdr = 0, tver = 0;
+      while ((int)out[0].size() < N) {
+        int d[8], pk[8];
+        const double ta = CFAbsoluteTimeGetCurrent();
+        const int k = std::min(dk, dr->W);
+        if (k > 0) dr->draft(s, anchor, P, d);
+        const double tb = CFAbsoluteTimeGetCurrent();
+        std::vector<Dsv41::Item> items{{&s, {anchor}, true}};
+        for (int j = 0; j < k; j++) items[0].toks.push_back(d[j]);
+        m.step(items, nullptr, pk);
+        int a = 0;
+        while (a < k && d[a] == pk[a]) a++;
+        m.verify_keep(s, P, a + 1);
+        dr->ingest(s, 0, P, a + 1);
+        tver += CFAbsoluteTimeGetCurrent() - tb; tdr += tb - ta;
+        for (int j = 0; j < a; j++) out[0].push_back(d[j]);
+        out[0].push_back(pk[a]);
+        anchor = pk[a]; P += a + 1; rounds++; acc += a; hist_a[a]++;
+      }
+      out[0].resize(N);
+      const double td = CFAbsoluteTimeGetCurrent() - t2;
+      printf("draft K=%d: %d tokens in %d rounds (%.2f tokens a round, %d drafts accepted), %.2f s (%.1f tok/s); drafter %.1f ms, "
+             "verify+keep+ingest %.1f ms a round; accepted histogram:", dk, N, rounds, (double)N / rounds, acc, td, N / td,
+             tdr / rounds * 1e3, tver / rounds * 1e3);
+      for (int a = 0; a <= dr->W; a++) printf(" %d", hist_a[a]);
+      printf("\n");
+      N = 0;  // the plain loop below runs no steps
+    }
     for (int k = 0; k < N; k++) {
       std::vector<Dsv41::Item> items;
       for (int s = 0; s < nseq; s++) {
