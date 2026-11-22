@@ -969,7 +969,8 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   struct BatchState {
     BufRef tok, pos, tseq, slot, block_table, seq_start, seq_len, out_row, spec, samp, out_base, rflag, rpos, ext,
         ple_ids, qsa_rows, qsa_ustart, qsa_ulen;
-    int qsa_nu = 0;
+    int qsa_nu = 0, qsa_ulrows = 0;  // qsa_ulrows sizes the union tiles' key split (QSA_UNION_BOUND): MTP's drafter
+                                     // passes call set_batch between the target's set_batch and its encode
     int max_ctx = 1, attn_units = 1, nax_tiles = 1, n_out = 0, sh_tiles = 0, qsa_nsp = 0, qsa_maxnb = 0, qsa_maxn = 0;
     bool any_multi = false, any_nax = false, any_mpp = false, any_mpp32 = false, any_chunk = false, any_ext = false,
          any_sample = false, any_sample_full = false, samp_wide = false, cascade = false;
@@ -978,7 +979,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   BatchState save_batch() const {
     BatchState b{io.tok, io.pos, io.tseq, io.slot, io.block_table, io.seq_start, io.seq_len, io.out_row, io.spec, io.samp, io.out_base, rflag, io.rpos, io.ext,
                  ple_ids_buf, qsa_rows, qsa_ustart, qsa_ulen};
-    b.qsa_nu = qsa_nu;
+    b.qsa_nu = qsa_nu; b.qsa_ulrows = qsa_ulrows;
     b.qsa_nsp = qsa_nsp; b.qsa_maxnb = qsa_maxnb; b.qsa_maxn = qsa_maxn;
     b.max_ctx = max_ctx; b.attn_units = attn_units; b.nax_tiles = nax_tiles; b.n_out = io.n_out; b.sh_tiles = sh_tiles;
     b.any_multi = any_multi; b.any_nax = any_nax; b.any_mpp = any_mpp; b.any_mpp32 = any_mpp32;
@@ -990,7 +991,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     io.tok = b.tok; io.pos = b.pos; io.tseq = b.tseq; io.slot = b.slot; io.block_table = b.block_table; io.seq_start = b.seq_start;
     io.seq_len = b.seq_len; io.out_row = b.out_row; io.spec = b.spec; io.samp = b.samp; io.out_base = b.out_base; rflag = b.rflag;
     io.rpos = b.rpos; io.ext = b.ext; ple_ids_buf = b.ple_ids; qsa_rows = b.qsa_rows;
-    qsa_ustart = b.qsa_ustart; qsa_ulen = b.qsa_ulen; qsa_nu = b.qsa_nu;
+    qsa_ustart = b.qsa_ustart; qsa_ulen = b.qsa_ulen; qsa_nu = b.qsa_nu; qsa_ulrows = b.qsa_ulrows;
     qsa_nsp = b.qsa_nsp; qsa_maxnb = b.qsa_maxnb; qsa_maxn = b.qsa_maxn;
     max_ctx = b.max_ctx; attn_units = b.attn_units; nax_tiles = b.nax_tiles; io.n_out = b.n_out; sh_tiles = b.sh_tiles;
     any_multi = b.any_multi; any_nax = b.any_nax; any_mpp = b.any_mpp; any_mpp32 = b.any_mpp32;
