@@ -66,6 +66,11 @@ struct LmqaRoute {
   bool invariant_nax = false;  // Invariant: the path for every B
   int f32_hg = 16, nax_hg = 16;
   bool f32_b1_qreg = true, f32_b1_pf = true, nax_pf = false;
+  // Prefill-sized steps (B >= big_min rows; env LMQA_PF_MIN, default off): chunk big_c keys instead of shape.C
+  // (LMQA_PF_C; fewer partials to write and merge) and/or the NAX path (LMQA_PF_NAX=1, head group LMQA_PF_HG).
+  // Prefill rows then have other bits than decode rows of the same position (a different C / path).
+  int big_min = 1 << 30, big_c = 0, big_hg = 0;
+  bool big_nax = false;
 };
 
 struct LmqaPlan {
@@ -138,9 +143,17 @@ class LatentMqaDecode {
     if (qreg_override >= 0) p.qreg = qreg_override;
     p.pf = use_nax ? route.nax_pf : B == 1 && route.f32_b1_pf;
     if (pf_override >= 0) p.pf = pf_override;
+    const bool big = B >= route.big_min;
+    if (big && route.big_nax && path_override < 0) {
+      use_nax = nax;
+      p.path = use_nax ? LmqaPath::Nax : LmqaPath::F32;
+      p.HG = std::min({use_nax ? route.nax_hg : route.f32_hg, sh.H, use_nax ? 32 : 64});
+      p.qreg = false, p.pf = use_nax ? route.nax_pf : false;
+    }
+    if (big && route.big_hg && hg_override == 0) p.HG = std::min({route.big_hg, sh.H, use_nax ? 32 : 64});
     p.QS = use_nax && sh.q_f32 ? 3 : 1;
     p.R = B;
-    p.C = sh.C;
+    p.C = big && route.big_c ? route.big_c : sh.C;
     p.S = std::max(1, (max_keys + sh.C - 1) / sh.C);
     if (p.S > 1024) { fprintf(stderr, "LatentMqaDecode: %d keys > 1024 chunks of %d\n", max_keys, sh.C); exit(1); }
     const size_t po = (size_t)B * sh.H * p.S * sh.DV * 4, pml = (size_t)B * sh.H * p.S * 2 * 4;
@@ -186,7 +199,16 @@ class LatentMqaDecode {
 
   // The route table per GPU class. Without neural accelerators the NAX path does not exist; on M5-class GPUs the
   // 21 Nov measurements give the same answer (fp32 path), see LmqaRoute.
-  static LmqaRoute default_route(const LmqaShape&, Gpu&) { return LmqaRoute{}; }
+  static LmqaRoute default_route(const LmqaShape&, Gpu&) {
+    LmqaRoute r{};
+    auto env = [](const char* n, int d) { const char* v = getenv(n); return v ? atoi(v) : d; };
+    r.big_min = env("LMQA_PF_MIN", r.big_min);
+    r.big_c = env("LMQA_PF_C", 0);
+    r.big_hg = env("LMQA_PF_HG", 0);
+    r.big_nax = env("LMQA_PF_NAX", 0) != 0;
+    if (r.big_c && (r.big_c % 16 || r.big_c < 16 || r.big_c > 256)) { fprintf(stderr, "LMQA_PF_C: 16..256, multiple of 16\n"); exit(1); }
+    return r;
+  }
 
  private:
   id<MTLComputePipelineState> f32_pso[3][2][2] = {}, nax_pso[2][2] = {}, qsplit_pso = nil, comb_pso = nil;

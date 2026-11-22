@@ -262,6 +262,13 @@ struct Hy4 {
     lmqa.idx_group_topk = idx.sp.group_topk;
     lmqa.reserve_decode(c, H, Hswa, window, std::min(max_ctx, 4 * idx.sp.group_topk));
     idx.reserve(c, rows, max_ctx);
+    // Prefill-sized steps (>= 16 rows, where the q absorb also switches to its GEMM) run the attention with chunks of
+    // HY_PF_C (256; 0: the decode chunk) keys: 8x / 4x fewer partials to write and merge than the decode chunks of
+    // 32 / 64 (2k prefill 1,671 -> 1,938 tok/s, 16k 1,455 -> 1,712; hy4-pf 22 Nov). Decode and verify rows (< 16)
+    // keep the decode chunk; prefill rows get other bits than decode rows.
+    if (static const int pfc = getenv("HY_PF_C") ? atoi(getenv("HY_PF_C")) : 256; pfc > 0 && !getenv("LMQA_PF_C"))
+      for (auto* dk : {lmqa.dec_sp.get(), lmqa.dec_sw.get()})
+        if (dk) dk->route.big_min = 16, dk->route.big_c = pfc;
     moe_op.reserve(c, rows);
     moe_op.reserve_gpu(c);
     moe_op.reserve_sorted(c);
