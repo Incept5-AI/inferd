@@ -309,6 +309,20 @@ struct Glm5Flash {
   void mm(Enc& e, const BufRef& A, const QLinear& W, const BufRef& C, int M, int lda = 0) {
     char name[48];
     // Decode-sized: inferd's qmv4 / qmv8 (2-row tiles; K % 512; contiguous rows) instead of MLX's 32-row tiles.
+    // Decode-sized, compile-time K (refactor P19g, G5_QMVF=1): qmvf (kernels/linear/qmv_fast.metal), one weight read for
+    // every row, row groups past 2 rows; ~2x qmv4's bandwidth on the small decode linears. Exact class (fp32 fma sums).
+    static const bool use_qf = knob::i(KN::G5_QMVF);
+    if (use_qf && lda == 0 && M <= 8 && !W.flipped && !W.ldk && (W.bits == 4 || W.bits == 8) && W.N % 2 == 0 &&
+        (W.K == 1536 || W.K == 4096 || W.K == 8192 || W.K == 12288 || W.K == 16384)) {
+      const int mb = M <= 1 ? 1 : M <= 2 ? 2 : M <= 4 ? 4 : 8;
+      const int gi = W.N <= 8192 ? mb : mb <= 2 ? 1 : mb / 2;  // narrow outputs: one row a simdgroup (decodek o_proj)
+      snprintf(name, sizeof name, "qmvf%d_k%d_r2_n2_b%d", W.bits, W.K, mb / gi);
+      if (gi > 1) snprintf(name + strlen(name), sizeof name - strlen(name), "_g%d", gi);
+      struct { int R, N; } qa{M, W.N};
+      e.k(name).buf(0, A).buf(1, W.wq).buf(2, W.s).buf(3, W.b).buf(4, C).args(5, qa);
+      e.groups(S3((W.N + 3) / 4), S3(64 * gi));
+      return;
+    }
     static const bool use_qmv = !knob::present(KN::G5_NO_QMV);
     // (qmvt4's 8-row tiles were slower at 8 rows: 26.3 vs 23.3 ms per 8-layer step, 20 Nov.)
     if (use_qmv && lda == 0 && M <= 8 && W.K % 512 == 0 && (W.bits == 4 || W.bits == 8)) {

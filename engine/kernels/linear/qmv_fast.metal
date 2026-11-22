@@ -47,3 +47,6 @@ kernel void qmvf(device const bfloat* x [[buffer(0)]], device const uchar* W [[b
   QF(BITS, K, RP, NS, 2, 2, "_g2") QF(BITS, K, RP, NS, 2, 4, "_g4") QF(BITS, K, RP, NS, 4, 2, "_g2")
 #define QF_K(BITS, K) QF_B(BITS, K, 1, 2) QF_B(BITS, K, 2, 1) QF_B(BITS, K, 2, 2) QF_B(BITS, K, 4, 1) QF_B(BITS, K, 4, 2)
 QF_K(4, 4096) QF_K(8, 4096) QF_K(4, 8192) QF_K(8, 8192)
+// GLM-5.3-Flash decode linears through Glm5Flash::mm (refactor P19g): q_b / indexer q (K 1536), dense down (12288), MLA
+// o_proj (16384); r2_n2 shapes only
+QF_B(4, 1536, 2, 2) QF_B(8, 1536, 2, 2) QF_B(4, 12288, 2, 2) QF_B(8, 12288, 2, 2) QF_B(4, 16384, 2, 2) QF_B(8, 16384, 2, 2)

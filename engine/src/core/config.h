@@ -136,6 +136,7 @@ constexpr double kBig = 1e18;
   X(G5_KDA_FUSE, Correctness, Exact, Atoi, 1, "", 0, 1, "GLM-5.3-Flash: KDA layers of steps <= 8 rows (decode) as 3 launches: qmvf on the q|k|v|f_a|g_a|b in_proj stacked at load, the fused kda_step (f_b/g_b, conv, L2 norms, gates, delta rule, output norm; state in registers), qmvf o_proj; built exact (refactor P19c) instead of the 15-launch chain (0)") \
   X(G5_PIPE, Correctness, Exact, Atoi, 1, "", 0, 1, "GLM-5.3-Flash greedy decode loops (glm5f_test dcbench): one command buffer a step, GPU argmax into a pick ring feeding the next step, step n+1 committed before step n's pick is read (refactor P19d); 0 = host logits and host argmax") \
   X(G5_HC_FUSE, Correctness, Exact, Atoi, 1, "", 0, 1, "GLM-5.3-Flash: mHC boundaries of steps <= 8 rows in 2 launches (g5b_part: the pending expand / MoE combine in place + mix partials; g5b_fin: mixes, collapse and the next RMSNorm), built exact (refactor P19e); 0 = expand, hcp_part, hcp_fin, rmsnorm") \
+  X(G5_QMVF, Correctness, Exact, Atoi, 1, "", 0, 1, "GLM-5.3-Flash: linears of <= 8 rows with K in {1536, 4096, 8192, 12288, 16384} on qmvf (compile-time K, one weight read for every row, row groups; refactor P19g) instead of qmv4 / qmv8 (0)") \
   \
   /* ---- ops / deployment ---- */ \
   X(INFERD_HOME, Ops, None, Str, 0, "", -kBig, kBig, "install directory: build/core.metallib is read from here (default .)") \
