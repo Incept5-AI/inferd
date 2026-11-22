@@ -315,6 +315,14 @@ int main(int argc, char** argv) {
     BufRef X = m.c.scratch((size_t)std::max(chunk, maxB) * 4 * m.D * 4);
     auto argmax = [](const std::vector<float>& v) { return (int)(std::max_element(v.begin(), v.end()) - v.begin()); };
     auto argmaxp = [](const float* v, int n) { return (int)(std::max_element(v, v + n) - v); };
+    {  // warm-up (pipelines, first allocations): one prefill step of 256 rows and 2 decode steps on slot 0, untimed;
+       // every timed run below starts again from position 0
+      auto w0 = seqs0[0];
+      const int n = std::min(256, (int)w0.size() - 1);
+      m.step({{0, 0, n, &w0, &blocks[0]}}, X);
+      for (int i = 0; i < 2; i++) m.step({{0, n + i, 1, &w0, &blocks[0]}}, X, 1);
+      m.c.sync();
+    }
     // HY_BENCH_PPROF=1: one prefill step (the first CHUNK rows of sequence 0 from position 0) with every dispatch timed
     // alone first; lines "pprof name ms calls" (isolated GPU ms for the step). The timed runs below start from scratch.
     if (const char* pe = getenv("HY_BENCH_PPROF"); pe && atoi(pe) > 0) {
