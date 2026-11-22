@@ -469,7 +469,11 @@ struct LinearOps : route::RoutePolicy {
     const int tgs = (W.N / 32 + NSG - 1) / NSG;
     int S = 1;  // by shape only
     if (wx_split >= 0) S = wx_split > 1 && kg % wx_split == 0 && W.N <= kSplitMaxN ? wx_split : 1;
-    else if (tgs < route::lazy_w4a8_split_tiles(g.cores) && W.N <= kSplitMaxN)
+    else if (g.cores >= 16 && W.N <= kSplitMaxN) {  // 16+ cores (M5 Pro, 20): split up to 4 while it fills the GPU
+      // M5 Pro, decode_test bench at 2k, 1 / 16 rows: the < 3 x cores rule 65.3 / 82.2 ms, S = 4 on every shape 60.1 /
+      // 74.8 (qmv4 at 1 row 58.6). By shape and machine only, so a row's bits still do not depend on M.
+      for (int c : {4, 2}) if (kg % c == 0 && tgs * c <= 64 * g.cores) { S = c; break; }
+    } else if (tgs < route::lazy_w4a8_split_tiles(g.cores) && W.N <= kSplitMaxN)
       for (int c : {8, 4, 2}) if (kg % c == 0 && tgs * c <= 6 * g.cores) { S = c; break; }
     if (S > 1 && S * M > kSplitRows) S = 1;  // (prefill-sized M: no split; changes bits only between M classes > 64)
     struct { int M, N, K, gps, split; } a{M, W.N, W.K, kg / S, S};
