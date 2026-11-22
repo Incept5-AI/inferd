@@ -367,7 +367,11 @@ struct Glm5Flash {
     prof.clear();
   }
   bool async_runs = false;  // commit without waiting (a later run's wait covers it: one queue runs in order)
+  // open_enc (G5Engine's pipelined decode, refactor P19d): run() encodes into this caller-owned encoder, so a whole
+  // step is one command buffer that the caller commits.
+  Enc* open_enc = nullptr;
   void run(const std::function<void(Enc&)>& f) {
+    if (open_enc) { f(*open_enc); return; }
     static const bool profiling = knob::on(KN::G5_PROF);
     const double t0 = profiling ? wall() : 0;
     @autoreleasepool {

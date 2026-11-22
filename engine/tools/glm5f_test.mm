@@ -50,20 +50,56 @@ int main(int argc, char** argv) {
         std::vector<int> nx(B);
         double td = 0;
         if (Enc::prof) Enc::prof->clear();
-        for (int s = 0; s < steps; s++) {
-          std::vector<G5Engine::Work> w;
-          for (int b = 0; b < B; b++) {
-            const auto& l = last[b];
-            nx[b] = (int)(std::max_element(l.begin(), l.end()) - l.begin());
-          }
-          for (int b = 0; b < B; b++) w.push_back({b, T + s, &nx[b], 1});
-          const double t1 = now();
-          auto lg = eng.step(w);
-          if (s > 0) td += now() - t1;  // the first decode step compiles pipelines
-          for (int b = 0; b < B; b++) last[b] = lg[b];
+        // picks: FNV-1a over every step's input tokens and the last step's picks (pipelined == host loop when equal)
+        uint64_t ph = 1469598103934665603ull;
+        auto hp = [&](int t) { ph = (ph ^ (uint32_t)t) * 1099511628211ull; };
+        for (int b = 0; b < B; b++) {
+          const auto& l = last[b];
+          nx[b] = (int)(std::max_element(l.begin(), l.end()) - l.begin());
         }
-        printf("{\"engine\": \"inferd glm5f\", \"B\": %d, \"T\": %d, \"steps\": %d, \"prefill_s\": %.1f, \"ms_per_step\": %.2f, \"tok_s_per_stream\": %.1f, \"tok_s_total\": %.1f}\n",
-               B, T, steps - 1, pf, td / (steps - 1) * 1e3, (steps - 1) / td, B * (steps - 1) / td);
+        // G5_PIPE=1 (default): one command buffer a step, GPU argmax into a 2-slot pick ring that feeds the next step,
+        // step n + 1 committed before step n's picks are read (refactor P19d). 0: host logits + host argmax.
+        static const bool pipe = knob::i(KN::G5_PIPE) && !Enc::prof;
+        if (pipe) {
+          BufRef ring[2] = {BufRef(g.alloc(B * 4)), BufRef(g.alloc(B * 4))}, first(g.alloc(B * 4));
+          auto mk = [&](int s, const int* tk) {
+            std::vector<G5Engine::Work> w;
+            for (int b = 0; b < B; b++) w.push_back({b, T + s, tk ? tk + b : nullptr, 1});
+            return w;
+          };
+          for (int b = 0; b < B; b++) hp(nx[b]);
+          memcpy(first.ptr<int>(), nx.data(), B * 4);
+          eng.step(mk(0, nx.data()), &first, &ring[0]);
+          eng.wait_last();  // the first decode step compiles pipelines
+          const double t1 = now();
+          for (int s = 1; s < steps; s++) {
+            eng.step(mk(s, nullptr), &ring[(s - 1) & 1], &ring[s & 1]);
+            eng.wait_prev();  // step s - 1 done: its picks are this step's inputs
+            for (int b = 0; b < B; b++) hp(ring[(s - 1) & 1].ptr<int>()[b]);
+          }
+          eng.wait_last();
+          td = now() - t1;
+          for (int b = 0; b < B; b++) hp(ring[(steps - 1) & 1].ptr<int>()[b]);
+        } else {
+          for (int s = 0; s < steps; s++) {
+            std::vector<G5Engine::Work> w;
+            if (s > 0)
+              for (int b = 0; b < B; b++) {
+                const auto& l = last[b];
+                nx[b] = (int)(std::max_element(l.begin(), l.end()) - l.begin());
+              }
+            for (int b = 0; b < B; b++) { w.push_back({b, T + s, &nx[b], 1}); hp(nx[b]); }
+            const double t1 = now();
+            auto lg = eng.step(w);
+            if (s > 0) td += now() - t1;  // the first decode step compiles pipelines
+            for (int b = 0; b < B; b++) last[b] = lg[b];
+          }
+          for (int b = 0; b < B; b++) hp((int)(std::max_element(last[b].begin(), last[b].end()) - last[b].begin()));
+        }
+
+        printf("{\"engine\": \"inferd glm5f\", \"B\": %d, \"T\": %d, \"steps\": %d, \"prefill_s\": %.1f, \"ms_per_step\": %.2f, \"tok_s_per_stream\": %.1f, \"tok_s_total\": %.1f, \"pipe\": %d, \"picks\": \"%016llx\"}\n",
+               B, T, steps - 1, pf, td / (steps - 1) * 1e3, (steps - 1) / td, B * (steps - 1) / td, (int)pipe,
+               (unsigned long long)ph);
         fflush(stdout);
         if (Enc::prof) {  // PROF_KERNELS=1: GPU ms per kernel over the decode steps (each dispatch alone), largest first
           std::vector<std::pair<double, std::string>> v;

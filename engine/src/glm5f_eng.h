@@ -152,17 +152,45 @@ struct G5Engine {
   // One step: last-row logits (V floats) for every work item.
   // Scratch reused across steps in call order (fresh per-step Metal allocations were not returned to the system,
   // 20 Nov): a buffer is reallocated only when a step needs more than it holds.
-  std::vector<BufRef> pool;
-  std::vector<size_t> pool_sz;
+  // Two pools: a pipelined step (pick_out) encodes while the previous one still runs, so consecutive pipelined steps
+  // alternate pools (the host writes row tables into its scratch); every other step uses pool 0 and waits.
+  std::vector<BufRef> pool[2];
+  std::vector<size_t> pool_sz[2];
   size_t pool_i = 0;
+  int pp = 0;
+  unsigned npipe = 0;
   BufRef sb(size_t bytes) {
     bytes = std::max<size_t>(bytes, 16);
-    if (pool_i == pool.size()) { pool.push_back({}); pool_sz.push_back(0); }
-    if (pool_sz[pool_i] < bytes) { pool[pool_i] = BufRef(g.alloc(bytes)); pool_sz[pool_i] = bytes; }
-    return pool[pool_i++];
+    if (pool_i == pool[pp].size()) { pool[pp].push_back({}); pool_sz[pp].push_back(0); }
+    if (pool_sz[pp][pool_i] < bytes) { pool[pp][pool_i] = BufRef(g.alloc(bytes)); pool_sz[pp][pool_i] = bytes; }
+    return pool[pp][pool_i++];
   }
-  std::vector<std::vector<float>> step(const std::vector<Work>& W) {
+  // Pipelined decode (refactor P19d, TF's submission shape): step(W, tok_src, pick_out) encodes the whole step into one
+  // command buffer, reads each row's token from tok_src (one row per work item, in order) instead of W's host tokens,
+  // writes each item's greedy pick (row_argmax: lowest index on ties, as the host's max_element) to pick_out, commits
+  // and returns at once (no logits). The caller commits step n + 1 (tok_src = step n's pick_out) before it waits for
+  // step n: wait_prev() waits for the step before the last one committed, wait_last() for the last.
+  id<MTLCommandBuffer> inflight = nil, inflight_prev = nil;
+  static void wait_cb(id<MTLCommandBuffer> cb) {
+    if (!cb) return;
+    [cb waitUntilCompleted];
+    if (cb.error) { fprintf(stderr, "glm5f: GPU error: %s\n", cb.error.localizedDescription.UTF8String); exit(1); }
+  }
+  void wait_prev() { wait_cb(inflight_prev); inflight_prev = nil; }
+  void wait_last() { wait_cb(inflight_prev); wait_cb(inflight); inflight_prev = inflight = nil; }
+  std::vector<std::vector<float>> step(const std::vector<Work>& W, const BufRef* tok_src = nullptr,
+                                       const BufRef* pick_out = nullptr) {
     pool_i = 0;
+    pp = pick_out ? (int)(npipe++ & 1) : 0;
+    if (!pick_out) wait_last();
+    else wait_prev();  // the step two back used this pool
+    id<MTLCommandBuffer> pcb = nil;
+    std::unique_ptr<Enc> penc;
+    if (pick_out) {
+      pcb = [g.queue commandBuffer];
+      penc = std::make_unique<Enc>(g, pcb);
+      m.open_enc = penc.get();
+    }
     const int NS = (int)W.size(), C = m.Hl * m.Dl, D = m.D, H = m.Hm, kv = m.kvlora, dq = m.dqk, dvh = m.dv;
     int R = 0;
     for (auto& w : W) R += w.n;
@@ -175,7 +203,7 @@ struct G5Engine {
       if (w.pos0 + w.n > cap) { fprintf(stderr, "glm5f: context %d > cap %d\n", w.pos0 + w.n, cap); exit(1); }
       sq.ptr<G5Seq>()[s] = {w.slot, w.pos0, r, w.n};
       for (int i = 0; i < w.n; i++, r++) {
-        tk.ptr<int>()[r] = w.toks[i];
+        if (!tok_src) tk.ptr<int>()[r] = w.toks[i];
         rs.ptr<int>()[r] = s;
         rp.ptr<int>()[r] = w.pos0 + i;
         any_long |= w.pos0 + i >= 2048;
@@ -210,6 +238,7 @@ struct G5Engine {
     // Decode-sized steps run the routed experts on the GPU (no host sync, each unique expert's weights read once per
     // step); prefill-sized steps group rows by expert on the host (one GEMM per expert).
     const bool gpu_moe = R <= 64 && !knob::present(KN::G5_HOST_MOE);
+    if (pick_out && (!gpu_moe || R != NS)) { fprintf(stderr, "glm5f: a pipelined step needs one row per item, <= 64 rows, GPU MoE\n"); exit(1); }
     static const bool host_sorted_off = knob::present(KN::G5_HOST_MOE);
     const bool sorted_moe = !gpu_moe && !host_sorted_off;  // larger steps: GPU expert sort + gathered qmm
     const bool use_m1 = gpu_moe && m1cfg && R <= 8;  // P19b (G5_SKIP's experts / shared / router do not apply)
@@ -258,7 +287,7 @@ struct G5Engine {
       EmbedArgs ea{D};
       char nm[16];
       snprintf(nm, sizeof nm, "embed%d", m.embed.q.bits);
-      e.k(nm).buf(0, tk).buf(1, m.embed.q.wq).buf(2, m.embed.q.s).buf(3, m.embed.q.b).buf(4, e0).args(5, ea);
+      e.k(nm).buf(0, tok_src ? *tok_src : tk).buf(1, m.embed.q.wq).buf(2, m.embed.q.s).buf(3, m.embed.q.b).buf(4, e0).args(5, ea);
       e.threads(S3(D, R), S3(256));
       G5Args a{R, D, 0, 0, 0, 0};
       e.k("g5_tile4").buf(0, e0).buf(1, X).args(2, a);
@@ -562,7 +591,20 @@ struct G5Engine {
       e.threads(S3(D, NS), S3(256));
       rmsnorm(e, hl, m.final_norm, hn, NS, D);
       m.mm(e, hn, m.lm_head.q, lg, NS);
+      if (pick_out) {
+        const int V = m.V;
+        e.k("row_argmax").buf(0, lg).buf(1, *pick_out).args(2, V);
+        e.groups(S3(NS), S3(1024));
+      }
     });
+    if (pick_out) {
+      m.open_enc = nullptr;
+      penc->end();
+      [pcb commit];
+      inflight_prev = inflight;
+      inflight = pcb;
+      return {};
+    }
     std::vector<std::vector<float>> out(NS, std::vector<float>(m.V));
     for (int s = 0; s < NS; s++)
       for (int i = 0; i < m.V; i++) {
