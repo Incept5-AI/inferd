@@ -1359,14 +1359,18 @@ struct Dsv41 {
             e.k("ds_swiglu").buf(0, sg).buf(1, su).buf(2, sa).args(3, swa);
             e.threads(MTLSizeMake(I, R, 1), MTLSizeMake(256, 1, 1));
             e.bar();
-            mx_gather_qmv(g, e, xn, H, y.w1, rowof, ridx, g1, RK, dummy);
-            mx_gather_qmv(g, e, xn, H, y.w3, rowof, ridx, u3, RK, dummy);
+            // DS_XSKIP (timing only, outputs wrong): 1 drops the routed gate/up and down GEMVs, 2 only down, 3 only gate/up
+            static const int xskip = getenv("DS_XSKIP") ? atoi(getenv("DS_XSKIP")) : 0;
+            if (xskip != 1 && xskip != 3) {
+              mx_gather_qmv(g, e, xn, H, y.w1, rowof, ridx, g1, RK, dummy);
+              mx_gather_qmv(g, e, xn, H, y.w3, rowof, ridx, u3, RK, dummy);
+            }
             ds_run_lin(g, e, sa, y.s2, so, R);
             e.bar();
             e.k("ds_swiglu").buf(0, g1).buf(1, u3).buf(2, act).args(3, swa);
             e.threads(MTLSizeMake(I, RK, 1), MTLSizeMake(256, 1, 1));
             e.bar();
-            mx_gather_qmv(g, e, act, I, y.w2, iota, ridx, dn, RK, dummy);
+            if (xskip != 1 && xskip != 2) mx_gather_qmv(g, e, act, I, y.w2, iota, ridx, dn, RK, dummy);
             e.bar();
             struct { int H, k; } cba{H, K};
             e.k("ds_comb_expand").buf(0, dn).buf(1, iota).buf(2, rw).buf(3, so).buf(4, st).buf(5, mixF).args(6, cba);
