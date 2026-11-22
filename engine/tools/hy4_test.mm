@@ -357,7 +357,7 @@ int main(int argc, char** argv) {
       auto seqs = seqs0;
       if (only >= 0) seqs[0] = seqs0[only];
       std::vector<std::vector<int>> gen(B);
-      double pf0 = 0;
+      double pf0 = 0, pfe = 0;
       for (int s = 0; s < B; s++) {
         const int T = (int)seqs[s].size();
         m.c.sync();
@@ -368,8 +368,9 @@ int main(int argc, char** argv) {
           m.step({{s, p0, n, &seqs[s], &blocks[s]}}, X);
           last = n - 1;
         }
+        if (s == 0) m.engram_s = 0;
         auto lg = m.head(X, last);
-        if (s == 0) pf0 = ops::OpCtx::wall() - t0;
+        if (s == 0) pf0 = ops::OpCtx::wall() - t0, pfe = m.engram_s;
         gen[s].push_back(argmax(lg));
         seqs[s].push_back(gen[s].back());
       }
@@ -387,8 +388,8 @@ int main(int argc, char** argv) {
       }
       const double dt = ops::OpCtx::wall() - t0;
       const int T0 = (int)seqs0[0].size();
-      printf("bench B=%d ctx=%d prefill %.1f tok/s (%.2f s) decode %.2f ms/step %.1f tok/s/seq %.1f tok/s total "
-             "(%d steps, %.0f dispatches/step incl. warm)\n", B, T0, T0 / pf0, pf0, dt * 1e3 / ntok, ntok / dt,
+      printf("bench B=%d ctx=%d prefill %.1f tok/s (%.2f s, Engram host %.2f s) decode %.2f ms/step %.1f tok/s/seq %.1f tok/s total "
+             "(%d steps, %.0f dispatches/step incl. warm)\n", B, T0, T0 / pf0, pf0, pfe, dt * 1e3 / ntok, ntok / dt,
              B * ntok / dt, ntok, (double)(Enc::dispatches - d0) / (warm + ntok));
       fflush(stdout);
       // HY_BENCH_SHAPES="r,n;r,n;...": the decode timed again (ntok steps after 2 warm) per qmvm shape; the tokens must
