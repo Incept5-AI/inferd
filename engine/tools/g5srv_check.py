@@ -6,10 +6,11 @@ so the batch decodes together and shrinks as each finishes (pipeline drains and 
 extends request 1's prompt + reply (prefix resume from the slot the pipeline finished in), request 2 again with a stop
 token taken from its round-1 reply, and a sampled request (temperature 0.7, seed 5: the logits path beside greedy ones).
 Prints one JSON line per request (tokens, done reason) and a hash of everything: run once with G5_PIPE=1 and once with
-G5_PIPE=0; the hashes must match.
+G5_PIPE=0; the hashes must match. Round 3 (when the server's max_ctx allows, LONG=1): two greedy requests at ~16.4k and
+~18k tokens (the sequence repeated with a shifted tail: the indexer's sparse selection is active) decoding together.
     g5srv_check.py <socket> <toks.txt> [seq=1]
 """
-import hashlib, json, socket, sys
+import hashlib, json, os, socket, sys
 
 
 def conn(path):
@@ -50,8 +51,14 @@ def main():
         {"id": 13, "op": "gen", "tokens": toks[:500], "max_tokens": 50, "temperature": 0.7, "seed": 5},
     ]
     o2 = run(s, f, r2)
+    o3 = {}
+    if os.environ.get("LONG"):
+        big = (toks * 8)[:18500]
+        r3 = [{"id": 21, "op": "gen", "tokens": big[:16400], "max_tokens": 80, "temperature": 0},
+              {"id": 22, "op": "gen", "tokens": big[100:18100], "max_tokens": 60, "temperature": 0}]
+        o3 = run(s, f, r3)
     h = hashlib.sha256()
-    for k, v in sorted({**o1, **o2}.items()):
+    for k, v in sorted({**o1, **o2, **o3}.items()):
         line = json.dumps({"id": k, "done": v["done"], "n": len(v["t"]), "cached": v.get("cached"), "t": v["t"]})
         print(line[:300])
         h.update(json.dumps([k, v["done"], v["t"]]).encode())
