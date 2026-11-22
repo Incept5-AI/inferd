@@ -130,13 +130,17 @@ int main(int argc, char** argv) {
         if (!open) break;
         pollfd p{fd, POLLIN, 0};
         const bool idle = waiting.empty() && running.empty();
-        while (poll(&p, 1, idle ? 1000 : 0) > 0) {
+        // Drain everything readable, not one read a step: a large request comes through the 8 KB AF_UNIX buffer in
+        // pieces, and one read per engine step stretched it over many steps (first-token time; Inkling lane, 22 Nov).
+        // While a line is incomplete, wait up to 5 ms for each next piece (the writer refills as fast as we drain).
+        for (int to = idle ? 1000 : 0; poll(&p, 1, to) > 0;) {
           char b[1 << 16];
           ssize_t k = read(fd, b, sizeof b);
           if (k <= 0) { open = false; break; }
           inbuf.append(b, k);
-          if (!idle) break;
-          if (inbuf.find('\n') != std::string::npos) break;
+          const bool partial = inbuf.back() != '\n';
+          to = partial ? 5 : 0;
+          if (idle && !partial) break;
         }
         if (!open) break;
         size_t nl;
