@@ -232,6 +232,7 @@ struct DsSeq {
   // saved row, tail_n = how many consecutive rows before it are saved.
   BufRef tail_st, tail_mix;
   int tail_end = -1, tail_n = 0;
+  bool dec_stale = false;  // a chunk skipped the decoder half (prompt_end false): the decoder rings are stale until a cone
 };
 
 struct Dsv41 {
@@ -493,7 +494,7 @@ struct Dsv41 {
         if (L[l].ratio == 2) s.pend[l] = g.alloc((size_t)2 * D * 2);
       }
     if (cone_mid > 0 && !s.tail_st.buf) { s.tail_st = g.alloc((size_t)cone_ring * 4 * H * 2); s.tail_mix = g.alloc((size_t)cone_ring * 24 * 4); }
-    s.tail_end = -1; s.tail_n = 0;
+    s.tail_end = -1; s.tail_n = 0; s.dec_stale = false;
   }
 
   // DSpark verify: after a step that ran T rows of s as one all_rows item from position p0, keep only the first `keep`
@@ -878,8 +879,10 @@ struct Dsv41 {
               DsSeq& s = *items[i].s;
               const int T = ro[i + 1] - ro[i], p0 = s.pos;
               const int avail = s.tail_end == p0 ? s.tail_n : 0;
+              // decode / verify rows and chunks after a full decoder pass read valid rings: no tail rows needed (the
+              // cone may still drop a long chunk's early rows); after a skipped chunk the cone reaches into the tail
               if (!items[i].prompt_end) kc[i] = 1;
-              else { kc[i] = std::min(T, cone_rows); nt[i] = std::min(cone_rows - kc[i], avail); }
+              else { kc[i] = std::min(T, cone_rows); nt[i] = s.dec_stale ? std::min(cone_rows - kc[i], avail) : 0; }
               ro2[i + 1] = ro2[i] + nt[i] + kc[i];
               for (int r = T - kc[i]; r < T; r++) keep.push_back(ro[i] + r);
             }
@@ -906,6 +909,7 @@ struct Dsv41 {
               ringcp(mixF.at((size_t)(ro[i] + T - k) * 24 * 4), s.tail_mix, p0 + T - k, k, 48, true);
               s.tail_n = std::min(cone_ring, (s.tail_end == p0 ? s.tail_n : 0) + T);
               s.tail_end = p0 + T;
+              s.dec_stale = !items[i].prompt_end;
             }
             e.phases_end();
             for (int i = 0; i < n; i++) {
