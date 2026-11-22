@@ -71,7 +71,11 @@ def main():
         print(line[:300])
         h.update(json.dumps([k, v["done"], v["t"]]).encode())
     print("HASH", h.hexdigest()[:16])
-    for k, v in stop_resume.items():  # after HASH: printed for the record (tail -1 stays the HASH line... see below)
+    if stop_resume:
+        print("NOTE: id 15 (resume after a stop-token finish) is not hashed: with G5_PIPE the stop token was fed ahead by a "
+              "decode-row step, without it the follow-up's prefill chunk feeds it; both exact, bits may differ (a known "
+              "decode-row vs prefill-chunk difference; fixed for good when rows are path-invariant, refactor X5)")
+    for k, v in stop_resume.items():  # printed for the record; the HASH line is repeated last (tail -1)
         print(json.dumps({"id": k, "done": v["done"], "n": len(v["t"]), "cached": v.get("cached"), "t": v["t"]})[:300])
     if stop_resume:
         print("HASH", h.hexdigest()[:16])
