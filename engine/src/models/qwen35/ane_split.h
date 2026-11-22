@@ -13,6 +13,15 @@ inline int Qwen35::ane_units_rule() const {
   // An opt-in since 21 Nov: unset or 0 = off, N = N units, -1 = the machine rule below (the old default).
   const char* v = knob::raw(KN::ANE_UNITS);
   if (!v || atoi(v) >= 0) return v ? atoi(v) : 0;
+  if (atoi(v) == -2) {
+    // -2 = the `ane` preset's rule (session 6), by the ANE's speed against the GPU's, measured on the 27B only
+    // (inter = 34 x 512): M6-class NAX GPUs (<= 12 cores, an ANE ~2x the M5 Pro's) take 32 units (served 16k prefill
+    // +25%); 13-20 cores (M5 Pro) 12 units (8k +12-19%; 32 units served -28%); larger GPUs none (unmeasured).
+    const int u = !g.nax || cfg.inter != 34 * 512 ? 0 : g.cores <= 12 ? 32 : g.cores <= 20 ? 12 : 0;
+    fprintf(stderr, "inferd: ane preset: %d Neural Engine units on this %d-core GPU%s\n", u, g.cores,
+            u ? "" : " (the split is measured only on the 27B on M6 / M5 Pro GPUs: off)");
+    return u;
+  }
   const std::string name = g.dev.name.UTF8String;
   const bool m3max30 = name.find("Apple M3 Max") != std::string::npos && g.cores == 30;
   const bool roomy = g.dev.recommendedMaxWorkingSetSize > (64ull << 30);

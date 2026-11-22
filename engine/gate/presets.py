@@ -40,6 +40,8 @@ CFG = {
     "ane32w": "KV8=0 ATTN_IQ=0 W4A8=0 QA8=0 PF8=0 MOE_QA8=0 ANE_UNITS=32 ANE_A8=0",
     "ane33w": "KV8=0 ATTN_IQ=0 W4A8=0 QA8=0 PF8=0 MOE_QA8=0 ANE_UNITS=33 ANE_A8=0",
     "ane": "INFERD_PRESET=ane",  # session 6: the named opt-in preset (= ane32)
+    "ane12": "KV8=0 ATTN_IQ=0 W4A8=0 QA8=0 PF8=0 MOE_QA8=0 ANE_UNITS=12 ANE_A8=1",  # session 6: the M5 Pro's best count
+    "ane16": "KV8=0 ATTN_IQ=0 W4A8=0 QA8=0 PF8=0 MOE_QA8=0 ANE_UNITS=16 ANE_A8=1",
     "ane32": "KV8=0 ATTN_IQ=0 W4A8=0 QA8=0 PF8=0 MOE_QA8=0 ANE_UNITS=32 ANE_A8=1",
 }
 

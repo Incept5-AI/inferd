@@ -47,7 +47,7 @@ struct Gpu {
     const char* au = knob::raw(KN::ANE_UNITS);
     // Also on by default without neural accelerators: on the M3 Ultra (2026-11-01) a 140 GiB KV pool without it made
     // every server step pay for the pool (4k follow-up 2.8 tok/s; 100 with the set; 77 with a 64 GiB pool and no set).
-    const bool rs_on = rs ? atoi(rs) : (au && atoi(au) > 0) || !nax;
+    const bool rs_on = rs ? atoi(rs) : (au && (atoi(au) > 0 || atoi(au) == -2)) || !nax;  // -2: the ane preset
     knob::note(KN::RESIDENCY, rs_on, !rs);
     if (rs_on) {  // otherwise opt-in on M5: no gain (16 x 6k spec, 2026-10-30)
       MTLResidencySetDescriptor* d = [MTLResidencySetDescriptor new];
