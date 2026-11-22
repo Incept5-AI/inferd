@@ -109,6 +109,7 @@ inline void Qwen35::encode_moe(Enc& e, const Layer& ly, int T) {
       e.k("moe_router16").buf(0, xn).buf(1, ly.router.wq).buf(2, rlog).args(3, r1);
       e.groups(S3((ly.router.N + 3) / 4), S3(256));
     }
+    if (glm_dbg && cfg.glm) glm_dbg(glm_dbg_ctx, e, (int)(&ly - L.data()), 6, T);  // glm_rowdiff
     const int xg = ly.gate_up.flipped ? (ly.gate_up.bits == 4 ? 8 : 0x80) : 0;
     const int xd = ly.down.flipped ? (ly.down.bits == 4 ? 8 : 0x80) : 0;
     struct { int E, k, stride, T, dedup; } pa{cfg.experts, k, ly.router.N, T, moe_dedup};
@@ -135,6 +136,7 @@ inline void Qwen35::encode_moe(Enc& e, const Layer& ly, int T) {
       e.k(rk ? "moe_plan_rk" : "moe_plan").buf(0, rlog).buf(1, ridx).buf(2, rw).buf(3, rsg).buf(4, plan).args(5, pa);
     }
     if (!fold) e.groups(S3(1), S3(256));
+    if (glm_dbg && cfg.glm) glm_dbg(glm_dbg_ctx, e, (int)(&ly - L.data()), 7, T);  // glm_rowdiff
     struct { int k, I, K, xr, T; } ga{k, cfg.moe_inter, H, xg, T};
     char nm[32];
     // MOE_RPS (fn-decode): RPS outputs per simdgroup in moe_gu2r (one row) / moe_dn2r, byte-identical; 1 = moe_gu2/dn2
@@ -167,6 +169,7 @@ inline void Qwen35::encode_moe(Enc& e, const Layer& ly, int T) {
         .buf(6, ly.gate_up.s).buf(7, ly.gate_up.b).buf(8, moe_act2).args(9, ga);
     if (on("mgu")) e.groups(S3(cfg.moe_inter / (8 * (gur && !ggr ? rps : 1)), T * k + T), S3(256));
     }
+    if (glm_dbg && cfg.glm) glm_dbg(glm_dbg_ctx, e, (int)(&ly - L.data()), 8, T);  // glm_rowdiff
     struct { int k, I, H, xr, assign; } da{k, cfg.moe_inter, H, xd, cfg.qwen4};
     // MOE_DN_HB (fn-decode 22 Nov): moe_dn2b, threadgroups over runs of HB outputs of every slot
     const int dhb = moe_dn_hb;

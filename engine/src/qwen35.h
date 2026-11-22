@@ -841,6 +841,9 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   // verify block picks ~27 distinct experts of 40 (0.68), 8 rows 0.53 (mlx_vlm router, 700 tokens).
   int moe_v2 = 0;
   BufRef moe_act2;  // [8, topk + 1, moe_inter]
+  // Debug (gate/tools/glm_rowdiff): called at numbered points inside a GLM-5.3 layer's encode when set; null otherwise.
+  void (*glm_dbg)(void* ctx, Enc& e, int li, int stage, int T) = nullptr;
+  void* glm_dbg_ctx = nullptr;
   int moe_dedup = 1, moe_stats = 0;
   size_t moe_plan_bytes() const { return (size_t)(1 + 8 * cfg.topk * 9) * 4; }
   // MOE_STATS: unique routed experts of layer li in the last step that took the four-launch path
@@ -1186,6 +1189,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     if (!glm_gemv_sk(e, xn, ly.in_proj, proj, T, 0, glm_inproj_sk)) gemm(e, xn, ly.in_proj, proj, T, 0);
     lin.flush_split(e);
     lin.a8_ready = false;
+    if (glm_dbg) glm_dbg(glm_dbg_ctx, e, li, 0, T);
     {  // q_a RMSNorm (eps 1e-6, as the reference's q_a_layernorm)
       NormArgs na{QL, ly.proj, QL, 1e-6f};
       e.k("rmsnorm").buf(0, proj).buf(1, ly.q_norm).buf(2, glm_qr).args(3, na);
@@ -1194,6 +1198,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     gemm(e, glm_qr, ly.qb, glm_qb, T, 0);
     lin.flush_split(e);
     lin.a8_ready = false;
+    if (glm_dbg) glm_dbg(glm_dbg_ctx, e, li, 1, T);
     GlmArgs ga{T, max_blocks, ly.proj, ly.qb.N, QL, QL + 512, QL + 576, QL + 576 + 128, NH * 256, cfg.theta,
                1.f / 16.f, 1e-6f, 1e-6f, 1.f / sqrtf(32.f) / sqrtf(128.f), ly.glm_full ? 1 : 0};  // indexer LayerNorm eps 1e-6 (HF; mlx-lm 1e-5)
     const BufRef ic = vc[ly.idx];
@@ -1221,6 +1226,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     e.k("glm_absorb").buf(0, glm_qb).buf(1, ly.embed_q.wq).buf(2, ly.embed_q.s).buf(3, ly.embed_q.b).buf(4, glm_qa).args(5, ga);
     e.threads(S3(576, NH, T), S3(64, 1, 1));
     }
+    if (glm_dbg) glm_dbg(glm_dbg_ctx, e, li, 2, T);
     if (ly.glm_full) {  // selections for this step's rows (rows with <= 2048 visible keys get cnt -1: all of them)
       if (max_ctx > 2048 && on("dsa")) {
         const int stride = (max_ctx + 255) / 256 * 256;
@@ -1297,6 +1303,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
       e.threads(S3(512, NH, T), S3(256, 1, 1));
     }
   glm_attn_done:
+    if (glm_dbg) glm_dbg(glm_dbg_ctx, e, li, 3, T);
     if (tc) {
       e.k("glm_unembed_tc").buf(0, glm_ol).buf(1, ly.unembed_d).buf(2, act).args(3, rg);
       e.groups(S3((T + 15) / 16, NH), S3(256));
@@ -1311,8 +1318,10 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
         .buf(4, act);
     e.threads(S3(256, NH, T), S3(64, 1, 1));
     }
+    if (glm_dbg) glm_dbg(glm_dbg_ctx, e, li, 4, T);
     // Attention output projection (K 16,384) at decode-sized steps: split-K (glm53-decode step 4, GLM_OPROJ_SK slices)
     if (!glm_gemv_sk(e, act, ly.out_proj, x, T, 1, glm_oproj_sk)) gemm(e, act, ly.out_proj, x, T, 1, true);
+    if (glm_dbg) { lin.flush_split(e); glm_dbg(glm_dbg_ctx, e, li, 5, T); }
     if (!ly.glm_dense) {
       encode_moe(e, ly, T);
       capture(e, li, T);
