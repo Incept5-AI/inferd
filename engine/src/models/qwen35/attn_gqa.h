@@ -3,6 +3,12 @@
 // qwen35.h after the struct, not on its own.
 #pragma once
 
+// attn_fn's PPrec: the hi/lo-P instance (`_hl`) unless FN_ATTN_P16 (bf16 P, the old default; `legacy` sets it).
+inline std::string fn_attn_name(const char* base) {
+  static const bool p16 = knob::i(KN::FN_ATTN_P16) != 0;
+  return p16 ? std::string(base) : std::string(base) + "_hl";
+}
+
 inline void Qwen35::plan_cascade(const core::StepHost& h, int T) {
   if (cascade) memset(shrow.ptr<int>(), 0, (size_t)max_tokens * 4);
   cascade = false;
@@ -170,7 +176,7 @@ inline void Qwen35::encode_attn(Enc& e, Layer& ly, int T, int S, AttnArgs& aa) {
       e.k(iq ? "fn_q_pack_i8_g12" : "fn_q_pack_g12").buf(0, qbuf).buf(1, qpack).buf(2, io.seq_start).buf(3, io.seq_len)
           .args(4, qa).buf(5, qscale);
       e.groups(S3(ly.hkv * 48, S), S3(256));
-      e.k(iq ? "attn_fn_g12_kv8_iq" : kv8 ? "attn_fn_g12_kv8" : "attn_fn_g12").buf(0, qpack).buf(1, kc[ly.idx])
+      e.k(fn_attn_name(iq ? "attn_fn_g12_kv8_iq" : kv8 ? "attn_fn_g12_kv8" : "attn_fn_g12").c_str()).buf(0, qpack).buf(1, kc[ly.idx])
           .buf(2, vc[ly.idx]).buf(3, io.block_table).buf(4, pos).buf(5, io.seq_start).buf(6, attn_part).args(7, qa)
           .buf(8, rflag).buf(9, io.seq_len).buf(10, ks[ly.idx]).buf(11, vs[ly.idx]).buf(12, kbeg).buf(13, qscale);
       e.groups(S3(ly.hkv, S, splits), S3(256));
@@ -246,7 +252,7 @@ inline void Qwen35::encode_attn(Enc& e, Layer& ly, int T, int S, AttnArgs& aa) {
         e.k(iq ? "fn_q_pack_i8_g12" : "fn_q_pack_g12").buf(0, qbuf).buf(1, qsa_gq).buf(2, us).buf(3, ul).args(4, q2)
             .buf(5, qsa_gqs);
         e.groups(S3(ly.hkv * 48, n), S3(256));
-        e.k(iq ? "attn_fn_g12_kv8_iq_m" : kv8 ? "attn_fn_g12_kv8_m" : "attn_fn_g12_m").buf(0, qsa_gq).buf(1, qsa_gk)
+        e.k(fn_attn_name(iq ? "attn_fn_g12_kv8_iq_m" : kv8 ? "attn_fn_g12_kv8_m" : "attn_fn_g12_m").c_str()).buf(0, qsa_gq).buf(1, qsa_gk)
             .buf(2, qsa_gv).buf(3, qsa_gbt).buf(4, qsa_gpos).buf(5, us).buf(6, attn_part).args(7, q2)
             .buf(8, qsa_gflag).buf(9, ul).buf(10, qsa_gks).buf(11, qsa_gvs).buf(12, qsa_gmask).buf(13, qsa_gqs);
         e.groups(S3(ly.hkv, n, splits), S3(256));
@@ -273,7 +279,7 @@ inline void Qwen35::encode_attn(Enc& e, Layer& ly, int T, int S, AttnArgs& aa) {
         e.k(iq ? "fn_q_pack_i8_g12" : "fn_q_pack_g12").buf(0, qbuf).buf(1, qsa_gq).buf(2, qsa_gstart)
             .buf(3, qsa_glen).args(4, q2).buf(5, qsa_gqs);
         e.groups(S3(ly.hkv * 48, n), S3(256));
-        e.k(iq ? "attn_fn_g12_kv8_iq" : kv8 ? "attn_fn_g12_kv8" : "attn_fn_g12").buf(0, qsa_gq).buf(1, qsa_gk)
+        e.k(fn_attn_name(iq ? "attn_fn_g12_kv8_iq" : kv8 ? "attn_fn_g12_kv8" : "attn_fn_g12").c_str()).buf(0, qsa_gq).buf(1, qsa_gk)
             .buf(2, qsa_gv).buf(3, qsa_gbt).buf(4, qsa_gpos).buf(5, qsa_gstart).buf(6, attn_part).args(7, q2)
             .buf(8, qsa_gflag).buf(9, qsa_glen).buf(10, qsa_gks).buf(11, qsa_gvs).buf(12, qsa_gkb).buf(13, qsa_gqs);
         e.groups(S3(ly.hkv, n, splits), S3(256));

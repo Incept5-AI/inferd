@@ -122,6 +122,8 @@ constexpr double kBig = 1e18;
   X(G5_QA8, Correctness, Approx, Flag, 0, "", 0, 1, "OPT-IN, GLM-5.3-Flash: int8-activation GEMMs (>= 256 rows). Cost not separable before the 21 Nov determinism fix (inside the run-to-run spread); gain with g5s_mla_mma: prefill +19-25% (P0 20 Nov)") \
   X(G5_MMA, Correctness, Exact, Atoi, 16, "", 0, 1 << 20, "GLM-5.3-Flash: g5s_mla_mma prefill attention (hi/lo P) at steps of >= 64 rows, this many simdgroups (16 or 8; 0 = g5s_mla_mq). Default 16 since 21 Nov (user): quality indistinguishable from mq across 11 wide-set runs") \
   X(G5_MMA_P16, Correctness, Approx, Flag, 0, "", 0, 1, "GLM-5.3-Flash g5s_mla_mma: bf16 P instead of the hi/lo split") \
+  X(FN_ATTN_P16, Correctness, Approx, Flag, 0, "", 0, 1, "Flash-Next attn_fn (decode / verify rows, QSA tiles): bf16 P instead of the hi/lo split (PPrec HiLo, the exact default since 22 Nov); on in `legacy`") \
+  X(FN_ROUTER_BF16, Correctness, Approx, Flag, 0, "", 0, 1, "Flash-Next prefill (>= FN_ROUTER_GEMM rows): bf16 router logits (the bf16 GEMM) instead of fp32 (split-K GEMM, fp32 out, as decode); on in `legacy`") \
   \
   /* ---- ops / deployment ---- */ \
   X(INFERD_HOME, Ops, None, Str, 0, "", -kBig, kBig, "install directory: build/core.metallib is read from here (default .)") \
@@ -500,7 +502,7 @@ inline const std::vector<PresetSet>& preset_exact() {
       {"KV8", "0"}, {"KV4", "0"}, {"ATTN_IQ", "0"}, {"W4A8", "0"}, {"QA8", "0"}, {"PF8", "0"}, {"MOE_QA8", "0"},
       {"GLM_A8", "0"}, {"GLM_ROUTER_BF16", "0"}, {"STATE_BF16", "0"}, {"ANE_UNITS", "0"}, {"QSA_DENSE", "0"},
       {"FN_ALLOW_LONG", "0"}, {"DS_A8", "0"}, {"DS_A8D", "0"}, {"DS_CED", "0"}, {"DS_ATTN_NAX", "0"}, {"G5_QA8", "0"},
-      {"G5_MMA_P16", "0"}};
+      {"G5_MMA_P16", "0"}, {"FN_ATTN_P16", "0"}, {"FN_ROUTER_BF16", "0"}};
   return p;
 }
 // fast (user decision 21 Nov): exact plus only the options with no measurable cost on the machine class, which are
@@ -512,7 +514,8 @@ inline const std::vector<PresetSet>& preset_fast() {
   static const std::vector<PresetSet> p = {
       {"KV4", "0"}, {"W4A8", "0"}, {"QA8", "0"}, {"PF8", "0"}, {"MOE_QA8", "0"}, {"GLM_A8", "0"},
       {"GLM_ROUTER_BF16", "0"}, {"STATE_BF16", "0"}, {"ANE_UNITS", "0"}, {"QSA_DENSE", "0"}, {"FN_ALLOW_LONG", "0"},
-      {"DS_A8", "0"}, {"DS_A8D", "0"}, {"DS_CED", "0"}, {"DS_ATTN_NAX", "0"}, {"G5_QA8", "0"}, {"G5_MMA_P16", "0"}};
+      {"DS_A8", "0"}, {"DS_A8D", "0"}, {"DS_CED", "0"}, {"DS_ATTN_NAX", "0"}, {"G5_QA8", "0"}, {"G5_MMA_P16", "0"},
+      {"FN_ATTN_P16", "0"}, {"FN_ROUTER_BF16", "0"}};
   return p;
 }
 // legacy: the defaults before 21 Nov (0.4.4's set: KV8, ATTN_IQ, W4A8, QA8 and PF8 by their old auto rules, MOE_QA8,
@@ -520,7 +523,8 @@ inline const std::vector<PresetSet>& preset_fast() {
 // baseline's preset-less `fast` runs to it). GLM-5.3 keeps its old (exact) default under it.
 inline const std::vector<PresetSet>& preset_legacy() {
   static const std::vector<PresetSet> p = {
-      {"W4A8", "1"}, {"QA8", "-1"}, {"PF8", "-1"}, {"MOE_QA8", "1"}, {"ANE_UNITS", "-1"}};
+      {"W4A8", "1"}, {"QA8", "-1"}, {"PF8", "-1"}, {"MOE_QA8", "1"}, {"ANE_UNITS", "-1"}, {"FN_ATTN_P16", "1"},
+      {"FN_ROUTER_BF16", "1"}};
   return p;
 }
 inline const std::vector<PresetSet>* preset_layer(const std::string& n) {

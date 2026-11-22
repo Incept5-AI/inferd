@@ -147,9 +147,21 @@ inline void Qwen35::encode_moe(Enc& e, const Layer& ly, int T) {
   lin.flush_split(e);
   // router
   struct { int E, k, stride, norm; } ra{cfg.experts, k, ly.router.N, 1};
-  if (cfg.qwen4 && fn_router_gemm > 0 && T >= fn_router_gemm && ly.router.bits == 16) {
-    // Flash-Next prefill: the bf16 router as a GEMM with bf16 logits (as the reference's nn.Linear), 83 -> 3 ms
-    // per 2,048-row chunk (moe_qmv16f is a per-row GEMV)
+  static const bool fn_rbf = knob::i(KN::FN_ROUTER_BF16) != 0;
+  if (cfg.qwen4 && fn_router_gemm > 0 && T >= fn_router_gemm && ly.router.bits == 16 && !fn_rbf &&
+      ly.router.K % 256 == 0) {
+    // Flash-Next prefill, exact (fn-decode 22 Nov): fp32 router logits as decode has them (moe_router16 / moe_qmv16f),
+    // from MLX's NAX split-K bf16 GEMM with one partition writing its fp32 tile straight into rlog ([T][N], ldc N)
+    const int N = ly.router.N, K = ly.router.K, tn = (N + 63) / 64, tm = (T + 63) / 64;
+    MlxSplitKParams sp{T, N, K, K, K, N, tn, tm, 1, T * N, K, 0, K / 256};
+    auto pso = g.pso_fc("mlx_gemm_splitk_bf16_nt_bm64_bn64_bk256", {{200, T % 64 == 0}, {201, N % 64 == 0}});
+    e.k(pso).buf(0, xn).buf(1, ly.router.wq).buf(2, rlog).args(3, sp);
+    e.groups(S3(tn * tm, 1, 1), S3(128));
+    e.k("moe_route").buf(0, rlog).buf(1, ridx).buf(2, rw).buf(3, rsg).args(4, ra);
+    e.groups(S3(T), S3(32));
+  } else if (cfg.qwen4 && fn_router_gemm > 0 && T >= fn_router_gemm && ly.router.bits == 16) {
+    // Flash-Next prefill, FN_ROUTER_BF16 (`legacy`): the bf16 router as a GEMM with bf16 logits (as the reference's
+    // nn.Linear), 83 -> 3 ms per 2,048-row chunk (moe_qmv16f is a per-row GEMV)
     QLinear rq;
     rq.wq = rq.s = rq.b = ly.router.wq;
     rq.N = ly.router.N, rq.K = ly.router.K, rq.bits = 16;

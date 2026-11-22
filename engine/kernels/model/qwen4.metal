@@ -729,7 +729,11 @@ template [[host_name("fn_q_pack_i8_g12")]] kernel void fn_q_pack_i8<12>(device c
 
 // MASK (QSA union tiles): kbeg holds one byte per gathered key and sequence b (stride p.qtiles), bit r set when row
 // r of the tile attends to that key; otherwise as below.
-template <int NSG, bool KV8, int GQ, bool IQ, int R = 48, bool SH = false, bool MASK = false>
+// PHL (PPrec HiLo, fn-decode 22 Nov): P is split into two bf16 halves, hi = bf16(p) and lo = bf16(p - hi) (~16
+// mantissa bits), and P V runs on both (hi then lo, a fixed order) into the fp32 O; the softmax sum stays fp32. The
+// two halves use Psh's two buffers (no double buffering: the barrier after the next half's S store already orders
+// every simdgroup's P V reads before the next P writes); need_rescale keeps its per-half toggle.
+template <int NSG, bool KV8, int GQ, bool IQ, int R = 48, bool SH = false, bool MASK = false, bool PHL = false>
 kernel void attn_fn(device const void* qp [[buffer(0)]], device const void* Kc [[buffer(1)]],
                      device const void* Vc [[buffer(2)]], device const int* block_table [[buffer(3)]],
                      device const int* pos [[buffer(4)]], device const int* seq_start [[buffer(5)]],
@@ -900,7 +904,10 @@ kernel void attn_fn(device const void* qp [[buffer(0)]], device const void* Kc [
           const int k = scol + i * LPR;
           const float e = v[i] == -INFINITY ? 0.f : exp2(v[i] - m1);
           sum += e;
-          Psh[buf][srow][k] = bfloat(KV8 ? e * vsh[h * BK + k] : e);
+          const float pe = KV8 ? e * vsh[h * BK + k] : e;
+          const bfloat phi = bfloat(pe);
+          Psh[PHL ? 0 : buf][srow][k] = phi;
+          if constexpr (PHL) Psh[1][srow][k] = bfloat(pe - float(phi));
         }
         for (int o = 1; o < LPR; o <<= 1) sum += simd_shuffle_xor(sum, (ushort)o);
         l1 = l1 * f + sum;
@@ -910,10 +917,18 @@ kernel void attn_fn(device const void* qp [[buffer(0)]], device const void* Kc [
       if (need_rescale[buf])
         for (uint16_t i = 0; i < O.get_capacity(); ++i)
           if (O.is_valid_element(i)) O[i] *= fac[O.get_multidimensional_index(i)[1]];
-      auto pa = ppage(buf, 0), pb = ppage(buf, 1);
       auto va = vpage(bt[2 * h]), vb = vpage(bt[2 * h + 1]);
-      pv.run(pa, va, O);
-      pv.run(pb, vb, O);
+      if constexpr (PHL) {
+        auto ha = ppage(0, 0), la = ppage(1, 0), hb = ppage(0, 1), lb = ppage(1, 1);
+        pv.run(ha, va, O);
+        pv.run(la, va, O);
+        pv.run(hb, vb, O);
+        pv.run(lb, vb, O);
+      } else {
+        auto pa = ppage(buf, 0), pb = ppage(buf, 1);
+        pv.run(pa, va, O);
+        pv.run(pb, vb, O);
+      }
       buf ^= 1;
     }
   }
@@ -953,6 +968,14 @@ kernel void attn_fn(device const void* qp [[buffer(0)]], device const void* Kc [
       device const int*, device const int*, device const float*, device const float*, device const int*,          \
       device const float*, uint3, uint, uint);
 ATTN_FN(false, false, "attn_fn_g12") ATTN_FN(true, false, "attn_fn_g12_kv8") ATTN_FN(true, true, "attn_fn_g12_kv8_iq")
+#define ATTN_FN_H(KV8, IQ, MASK, NAME)                                                                          \
+  template [[host_name(NAME)]] kernel void attn_fn<8, KV8, 12, IQ, 48, false, MASK, true>(device const void*,     \
+      device const void*, device const void*, device const int*, device const int*, device const int*, device float*, \
+      constant GqaArgs&, device const int*, device const int*, device const float*, device const float*,          \
+      device const int*, device const float*, uint3, uint, uint);
+ATTN_FN_H(false, false, false, "attn_fn_g12_hl") ATTN_FN_H(true, false, false, "attn_fn_g12_kv8_hl")
+ATTN_FN_H(true, true, false, "attn_fn_g12_kv8_iq_hl") ATTN_FN_H(false, false, true, "attn_fn_g12_m_hl")
+ATTN_FN_H(true, false, true, "attn_fn_g12_kv8_m_hl") ATTN_FN_H(true, true, true, "attn_fn_g12_kv8_iq_m_hl")
 #define ATTN_FN_M(KV8, IQ, NAME)                                                                                \
   template [[host_name(NAME)]] kernel void attn_fn<8, KV8, 12, IQ, 48, false, true>(device const void*,          \
       device const void*, device const void*, device const int*, device const int*, device const int*, device float*, \
