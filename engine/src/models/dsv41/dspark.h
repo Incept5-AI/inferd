@@ -63,6 +63,7 @@ struct DsDraft {
   // buffers
   BufRef dtok, dpos, dposm1, blist, bcnt, anchor_b, drafts, cand, ccnt, rowof3, ipos, tapq, mainx;
   static constexpr int kIngestMax = 256;
+  const bool head16 = knob::on(KN::DS_DSPARK_HEAD16);
 
   DsDraft(Dsv41& m_) : m(m_), g(m_.g) {}
 
@@ -233,7 +234,13 @@ struct DsDraft {
       e.k("ds_hc_collapse").buf(0, m.st).buf(1, m.mixF).buf(2, m.x).args(3, ca);
       e.threads(MTLSizeMake(H, W, 1), MTLSizeMake(256, 1, 1));
       m.norm(e, m.x, norm2, m.xn, W, H);
-      ds_rows_run(g, e, 1, m.head, m.head, m.xn, H, m.lg, V, V, H, W, true);
+      if (head16) {  // drafter-only: the bf16 GEMM (bf16 logits, widened) instead of the fp32 row kernels at W rows
+        ds_gemm_bf16(g, e, m.xn, H, m.head, m.lgb, V, W, V, H);
+        struct { int n; float scale; } sa{W * V, 1.f};
+        e.k("ds_bf16_to_f32_scaled").buf(0, m.lgb).buf(1, m.lg).args(2, sa);
+        e.threads(MTLSizeMake((size_t)W * V, 1, 1), MTLSizeMake(256, 1, 1));
+      } else
+        ds_rows_run(g, e, 1, m.head, m.head, m.xn, H, m.lg, V, V, H, W, true);
       struct { int G, K, ratio, pos0, cb, cnb, cstride, use_cand; } ta{V, 64, 1, V, 8, 0, 16, 0};
       e.k("ds_topk_sel").buf(0, m.lg).buf(1, m.dummy).buf(2, cand).buf(3, ccnt).args(4, ta);
       e.groups(MTLSizeMake(W, 1, 1), MTLSizeMake(1024, 1, 1));
