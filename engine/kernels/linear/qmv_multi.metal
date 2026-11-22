@@ -49,7 +49,8 @@ kernel void qmvm(device const bfloat* x [[buffer(0)]],
       device const uchar*, device const bfloat*, device const bfloat*, device bfloat*, device const uchar*,            \
       device const bfloat*, device const bfloat*, device bfloat*, constant QmvmArgs&, uint2, uint2, uint, uint);
 #define QM_K(BITS, K) QM(BITS, K, 2, 2, 1) QM(BITS, K, 2, 2, 4) QM(BITS, K, 4, 2, 1) QM(BITS, K, 4, 2, 4) \
-  QM(BITS, K, 2, 4, 1) QM(BITS, K, 2, 4, 4) QM(BITS, K, 1, 4, 1) QM(BITS, K, 1, 4, 4) QM(BITS, K, 2, 4, 8) QM(BITS, K, 2, 4, 2) QM(BITS, K, 2, 4, 16)
+  QM(BITS, K, 2, 4, 1) QM(BITS, K, 2, 4, 4) QM(BITS, K, 1, 4, 1) QM(BITS, K, 1, 4, 4) QM(BITS, K, 2, 4, 8) QM(BITS, K, 2, 4, 2) QM(BITS, K, 2, 4, 16) \
+  QM(BITS, K, 4, 4, 1) QM(BITS, K, 4, 4, 4) QM(BITS, K, 4, 2, 2) QM(BITS, K, 4, 4, 2) QM(BITS, K, 8, 2, 1) QM(BITS, K, 8, 2, 4) QM(BITS, K, 8, 2, 2)
 // Hy4-flash's decode K: hidden 3072, q_lora 1024, kv_lora 512 (not used: kv_b is absorbed), latent / shared 1536,
 // o_proj 8192 (sparse) / 16384 (SWA), dense MLP 13824; 8-bit for checkpoints that keep some linears at 8 bits.
 QM_K(4, 3072) QM_K(4, 1024) QM_K(4, 1536) QM_K(4, 8192) QM_K(4, 16384) QM_K(4, 13824)

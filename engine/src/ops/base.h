@@ -142,8 +142,8 @@ inline void mm_multi(Enc& e, const BufRef& A, std::initializer_list<MmOut> outs,
   const MmOut* o = outs.begin();
   const int n = (int)outs.size(), K = o[0].W->K, bits = o[0].W->bits, P = qmvm_cfg.rps * qmvm_cfg.nsg;
   char nm[48];
-  const bool s24 = qmvm_cfg.rps == 2 && qmvm_cfg.nsg == 4;  // the 2- and 8-row passes exist for shape 2 x 4 only
-  const int mps = M == 1 ? 1 : s24 && qmvm_cfg.mps == 16 && M > 8 ? 16 : s24 && qmvm_cfg.mps >= 8 && M > 4 ? 8 : s24 && qmvm_cfg.mps == 2 ? 2 : 4;
+  const bool s24 = qmvm_cfg.rps == 2 && qmvm_cfg.nsg == 4;  // the 8- and 16-row passes exist for shape 2 x 4 only
+  const int mps = M == 1 ? 1 : s24 && qmvm_cfg.mps == 16 && M > 8 ? 16 : s24 && qmvm_cfg.mps >= 8 && M > 4 ? 8 : qmvm_cfg.mps == 2 ? 2 : 4;
   snprintf(nm, sizeof nm, "qmvm%d_k%d_r%d_n%d_b%d", bits, K, qmvm_cfg.rps, qmvm_cfg.nsg, mps);
   struct { int R, N0, N1, N2; } a{M, o[0].W->N, n > 1 ? o[1].W->N : 0, n > 2 ? o[2].W->N : 0};
   e.k(nm).buf(0, A);
