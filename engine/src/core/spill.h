@@ -33,6 +33,21 @@
 #include <fstream>
 #include <unordered_map>
 #include "config.h"
+
+// Portability (Spark lane: core/ builds on Linux for backend/cuda). macOS: st_mtimespec and F_NOCACHE, as before.
+// Linux: st_mtim, and no per-fd uncached flag (POSIX_FADV_NOREUSE is advisory only; the tier's files are written and
+// read in whole, so the page-cache cost is bounded by SPILL_GIB).
+namespace spill_os {
+#ifdef __APPLE__
+inline long long mtime_sec_(const struct stat& s) { return s.st_mtimespec.tv_sec; }
+inline long long mtime_nsec_(const struct stat& s) { return s.st_mtimespec.tv_nsec; }
+inline void no_cache_(int fd) { fcntl(fd, F_NOCACHE, 1); }
+#else
+inline long long mtime_sec_(const struct stat& s) { return s.st_mtim.tv_sec; }
+inline long long mtime_nsec_(const struct stat& s) { return s.st_mtim.tv_nsec; }
+inline void no_cache_(int fd) { posix_fadvise(fd, 0, 0, POSIX_FADV_NOREUSE); }
+#endif
+}  // namespace spill_os
 #include "model.h"  // core::CacheView: the model's cache layout and regions (plain C++ since P15)
 #include "spec.h"   // core::DrafterSlots: the drafter's per-slot state
 
@@ -122,7 +137,7 @@ struct SpillTier {
       int fd = open((d + "/" + n).c_str(), O_RDONLY | O_CLOEXEC);
       struct stat st;
       if (fd < 0 || fstat(fd, &st) != 0) { if (fd >= 0) close(fd); h.add("?", 1); continue; }
-      const uint64_t meta[3] = {(uint64_t)st.st_size, (uint64_t)st.st_mtimespec.tv_sec, (uint64_t)st.st_mtimespec.tv_nsec};
+      const uint64_t meta[3] = {(uint64_t)st.st_size, (uint64_t)spill_os::mtime_sec_(st), (uint64_t)spill_os::mtime_nsec_(st)};
       h.add(meta, sizeof meta);
       uint64_t hlen = 0;
       if (pread(fd, &hlen, 8, 0) == 8 && hlen <= (100ull << 20) && hlen + 8 <= (uint64_t)st.st_size) {
@@ -322,7 +337,7 @@ struct SpillTier {
   template <class R> bool write_file(const std::string& p, R&& regions) {
     int fd = open(p.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
     if (fd < 0) return false;
-    fcntl(fd, F_NOCACHE, 1);  // keep the page cache out of the way (on a 32 GB machine it competes with the GPU)
+    spill_os::no_cache_(fd);  // keep the page cache out of the way (on a 32 GB machine it competes with the GPU)
     static std::vector<char> buf(64 << 20);
     size_t fill = 0;
     bool ok = true;
@@ -353,7 +368,7 @@ struct SpillTier {
   template <class R> bool read_file(const std::string& p, R&& regions) {
     int fd = open(p.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
-    fcntl(fd, F_NOCACHE, 1);
+    spill_os::no_cache_(fd);
     static std::vector<char> buf(64 << 20);
     size_t have = 0, pos = 0;
     bool ok = true;
