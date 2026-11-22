@@ -416,6 +416,8 @@ def cmd_logits(args):
     for cb in [int(x) for x in args.cb_split.split(",")]:
         for c in args.chunks.split(","):
             env = dict(presets.env_of(args.preset), CB_SPLIT=str(cb))
+            # GATE_EXTRA_ENV="K=V ..." (22 Nov): knobs on top of the preset (child_env drops inherited engine knobs)
+            env.update(dict(kv.split("=", 1) for kv in os.environ.get("GATE_EXTRA_ENV", "").split()))
             run = dict(id=f"{args.preset}.cb{cb}.c{c}", kind="check", env=env,
                        argv=["decode_test", "check", "$MODEL", args.tokens, "$OUT", c])
             tmp = tempfile.mkdtemp(prefix="gate-")
