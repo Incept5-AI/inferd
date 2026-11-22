@@ -26,7 +26,7 @@
 # The engine socket is no longer /tmp/inferd-<port>.sock: use `run.sh stop` / `run.sh status`, not lsof on a path.
 # Env: MODEL (checkpoint dir, required to start), DRAFT (DFlash2 dir; speculation off without it), DRAFT_BITS, PY (python
 # with the front end's packages, default python3), SPILL_DIR/SPILL_GIB (SSD tier), VISION, INFERD_PRESET (exact, the
-# default; fast = 8-bit KV, ~2x the KV tokens; legacy), plus the engine knobs in README.md. INFERD_LOGS (default ~/inference/logs), INFERD_RUN_DIR (owner-only directory for the engine socket and pid
+# default; fast = 8-bit KV, ~2x the KV tokens; ane = exact + the Neural Engine FFN split in prefill, an approximation, 1024-row steps; legacy), plus the engine knobs in README.md. INFERD_LOGS (default ~/inference/logs), INFERD_RUN_DIR (owner-only directory for the engine socket and pid
 # files, default $TMPDIR/inferd-<uid>), INFERD_HOST (front end bind address, default 127.0.0.1; anything else needs
 # INFERD_API_KEY; not HOST, which zsh sets to the machine name),
 # INFERD_API_KEY (bearer token for every HTTP endpoint), STOP_WAIT (seconds to wait for a graceful stop, 60).
@@ -143,6 +143,9 @@ elif [[ ${1:-} == start ]]; then
      grep -q -E '"(num_experts|n_routed_experts|num_local_experts)": *[1-9]' $MODEL/config.json; then
     STEP=1024
   fi
+  # The ane preset's Neural Engine split needs prefill steps of >= 1024 rows to pay (M6 8k: 294 tok/s at 512 rows,
+  # 425 at 1024, against 337 for exact at 512; results/q27-single-2026-11-21).
+  (( STEP == 512 )) && [[ ${INFERD_PRESET:-} == ane ]] && STEP=1024
   if [[ $o_draft == none ]]; then
     DRAFT=
     (( ${MI_MTP:-0} )) && MTP=0

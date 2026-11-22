@@ -39,6 +39,7 @@ CFG = {
     # W8A16 (ANE_A8=0) or rotated W8A8 gate/up (ANE_A8=1, the knob's default)
     "ane32w": "KV8=0 ATTN_IQ=0 W4A8=0 QA8=0 PF8=0 MOE_QA8=0 ANE_UNITS=32 ANE_A8=0",
     "ane33w": "KV8=0 ATTN_IQ=0 W4A8=0 QA8=0 PF8=0 MOE_QA8=0 ANE_UNITS=33 ANE_A8=0",
+    "ane": "INFERD_PRESET=ane",  # session 6: the named opt-in preset (= ane32)
     "ane32": "KV8=0 ATTN_IQ=0 W4A8=0 QA8=0 PF8=0 MOE_QA8=0 ANE_UNITS=32 ANE_A8=1",
 }
 

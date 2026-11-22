@@ -209,7 +209,7 @@ constexpr double kBig = 1e18;
   /* ---- ops / deployment ---- */ \
   X(INFERD_HOME, Ops, None, Str, 0, "", -kBig, kBig, "install directory: build/core.metallib is read from here (default .)") \
   X(INFERD_NOCACHE, Ops, None, Flag, 1, "", 0, 1, "read the checkpoint past the file cache (aligned reads); 0 caches (warns when > 25% of RAM or > 50% of free memory)") \
-  X(INFERD_PRESET, Ops, None, Str, 0, "", -kBig, kBig, "quality preset: exact (the default), fast (exact + KV8 + ATTN_IQ) or legacy (the pre-21-Nov defaults, comparisons only)") \
+  X(INFERD_PRESET, Ops, None, Str, 0, "", -kBig, kBig, "quality preset: exact (the default), fast (exact + KV8 + ATTN_IQ), ane (exact + the 32-unit Neural Engine FFN split in prefill, an approximation) or legacy (the pre-21-Nov defaults, comparisons only)") \
   X(INFERD_MAX_LINE_MIB, Ops, None, Int, 0, "a max_ctx prompt as image rows when there is a tower, 64..4096", 1, 1 << 16, "largest request line (MiB)") \
   X(INFERD_INBOX_MIB, Ops, None, Int, 0, "max(512, INFERD_MAX_LINE_MIB's default)", 1, 1 << 16, "bytes queued from one client (MiB)") \
   X(INFERD_OUT_MIB, Ops, None, Int, 64, "", 1, 1 << 16, "bytes queued to one client before it is dropped (MiB)") \
@@ -675,13 +675,31 @@ inline const std::vector<PresetSet>& preset_legacy() {
       {"FN_ROUTER_BF16", "1"}};
   return p;
 }
+// ane (q27-single session 6, the coordinator's named opt-in): exact everywhere except the Neural Engine FFN split in
+// prefill steps of >= 512 rows, 32 units with rotated W8A8 gate/up (the faster and closer of the two passing settings).
+// Cost (27B, D10 vs fp32 R0, M5 Pro ANE, 12 seqs x 512 positions at c2048): KL mean 0.00642 vs exact 0.00519, mean D
+// +0.00111 [-0.00063, +0.00400], 1 material flip: inside the R1 band (W8A16 +0.00134, 2 flips; 33 units fail).
+// Gain: M6 8k prefill at 1024-row steps 425 tok/s vs 337 for the best exact step (+26%); M5 Pro ~+5%. Tuned for the 27B
+// (34 units of 512 channels); a no-op where the split does not apply. run.sh gives it 1024-row steps on 32 GB Macs.
+inline const std::vector<PresetSet>& preset_ane() {
+  static const std::vector<PresetSet> p = [] {
+    std::vector<PresetSet> v;
+    for (const PresetSet& x : preset_exact()) if (std::string(x.knob) != "ANE_UNITS") v.push_back(x);
+    v.push_back({"ANE_UNITS", "32"});
+    v.push_back({"ANE_A8", "1"});
+    return v;
+  }();
+  return p;
+}
 inline const std::vector<PresetSet>* preset_layer(const std::string& n) {
-  return n == "exact" ? &preset_exact() : n == "fast" ? &preset_fast() : n == "legacy" ? &preset_legacy() : nullptr;
+  return n == "exact" ? &preset_exact() : n == "fast" ? &preset_fast() : n == "legacy" ? &preset_legacy()
+       : n == "ane" ? &preset_ane() : nullptr;
 }
 // One line for logs: the preset and what it turns on.
 inline const char* preset_summary(const std::string& n) {
   return n == "exact" ? "every approximation off: bf16 KV, bf16 activations (--preset fast or KV8=1 for 8-bit KV, ~2x the KV tokens)"
        : n == "fast" ? "exact + KV8 + ATTN_IQ (int8-activation paths are separate opt-ins)"
+       : n == "ane" ? "exact + the Neural Engine FFN split (32 units, W8A8) in prefill steps >= 512 rows: an approximation (D10 inside the R1 band), opt-in"
        : n == "legacy" ? "the pre-21-Nov defaults (KV8, ATTN_IQ, W4A8, QA8 / PF8 auto, MOE_QA8, ANE rule): comparisons only"
        : "";
 }
@@ -826,7 +844,7 @@ inline void init(int& argc, char** argv, const char* program) {
   argc = w;
   argv[argc] = nullptr;
   const std::vector<PresetSet>* layer = preset_layer(preset);
-  if (!layer) { fprintf(stderr, "inferd: unknown preset %s (exact, fast or legacy)\n", preset.c_str()); exit(1); }
+  if (!layer) { fprintf(stderr, "inferd: unknown preset %s (exact, fast, ane or legacy)\n", preset.c_str()); exit(1); }
   g_preset = preset;
   for (auto& s : *layer)
     if (!getenv(s.knob)) { setenv(s.knob, s.value, 0); g_from_preset.insert(s.knob); }
