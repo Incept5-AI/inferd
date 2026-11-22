@@ -598,3 +598,73 @@ kernel void glm_route_plan(device const float* logits [[buffer(0)]],
   }
   plan[0] = c;
 }
+
+// glm53-decode step 3 (GLM_DN_PAR): moe_dn2's down projection + combine with every slot in parallel. moe_dn2 gives one
+// output h a simdgroup whose four 8-lane groups walk slots j = g, g + 4, g + 8 in turn (3 dependent passes for GLM's
+// 8 routed + 1 shared slots; ~470 GB/s at one row). Here one output h has a 96-thread threadgroup: 12 eight-lane groups,
+// group j <= k computes slot j's dot with moe_dn2's exact lane partition, order and in-group reduction; then one thread
+// forms moe_dn2's sums in its order: acc_g = ((0 + w_g d_g) + w_{g+4} d_{g+4}) + w_{g+8} d_{g+8}, total
+// (acc_0 + acc_1) + (acc_2 + acc_3). Same expressions, meant to give the same bits (checked by dumps).
+// Routed down: MoeW [E][H][I] 4-bit; shared down: QLinear [H][I] 4-bit (xr). grid: threadgroups (H, T), 96 threads.
+inline float glm_dot16_4(device const uchar* w, int k, thread const float* x, int xr) {
+  float q = 0;
+  const uint2 u = *(device const uint2*)(w + k / 2) ^ uint2(uint(xr & 15) * 0x11111111u);
+#pragma unroll
+  for (int i = 0; i < 8; i++) q += float((u.x >> (4 * i)) & 15u) * x[i] + float((u.y >> (4 * i)) & 15u) * x[8 + i];
+  return q;
+}
+inline float glm_ld16(device const bfloat* p, thread float* x) {
+  float s = 0;
+#pragma unroll
+  for (int i = 0; i < 16; i++) { x[i] = p[i]; s += x[i]; }
+  return s;
+}
+struct GlmDnArgs { int k, I, H, xr, assign; };
+kernel void glm_dn_par(device const bfloat* act [[buffer(0)]], device const int* ridx [[buffer(1)]],
+                       device const float* rw [[buffer(2)]], device const float* rsg [[buffer(3)]],
+                       device const uchar* EW [[buffer(4)]], device const bfloat* ES [[buffer(5)]],
+                       device const bfloat* EBi [[buffer(6)]], device const uchar* SW [[buffer(7)]],
+                       device const bfloat* SS [[buffer(8)]], device const bfloat* SBi [[buffer(9)]],
+                       device bfloat* out [[buffer(10)]], constant GlmDnArgs& p [[buffer(11)]],
+                       uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                       uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup float dj[12];
+  const int t = tg.y, I = p.I, H = p.H, R = (p.k + 1) * I, h = tg.x;
+  const int G = I / 64, j = tid / 8, sub = lane % 8;
+  device const bfloat* ar = act + (size_t)t * R;
+  if (j <= p.k) {
+    float d = 0;
+    device const bfloat* xj = ar + j * I;
+    if (j < p.k) {
+      const size_t r = (size_t)ridx[t * p.k + j] * H + h;
+      device const uchar* w = EW + r * I * 4 / 8;
+      for (int k = sub * 16; k < I; k += 128) {
+        float xv[16];
+        const float sx = glm_ld16(xj + k, xv);
+        d += float(ES[r * G + k / 64]) * glm_dot16_4(w, k, xv, 0) + float(EBi[r * G + k / 64]) * sx;
+      }
+    } else {
+      device const uchar* w = SW + (size_t)h * I * 4 / 8;
+      for (int k = sub * 16; k < I; k += 128) {
+        float xv[16];
+        const float sx = glm_ld16(xj + k, xv);
+        d += float(SS[(size_t)h * G + k / 64]) * glm_dot16_4(w, k, xv, p.xr) + float(SBi[(size_t)h * G + k / 64]) * sx;
+      }
+    }
+    d += simd_shuffle_xor(d, 4);
+    d += simd_shuffle_xor(d, 2);
+    d += simd_shuffle_xor(d, 1);
+    if (sub == 0) dj[j] = float(bfloat(d));
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid != 0) return;
+  float a[4];
+  for (int g = 0; g < 4; g++) {
+    float acc = 0;
+    for (int jj = g; jj <= p.k; jj += 4) acc += (jj < p.k ? rw[t * p.k + jj] : rsg[t]) * dj[jj];
+    a[g] = acc;
+  }
+  const float tot = (a[0] + a[1]) + (a[2] + a[3]);
+  device bfloat& o = out[(size_t)t * H + h];
+  o = p.assign ? bfloat(tot) : bfloat(float(o) + float(bfloat(tot)));
+}

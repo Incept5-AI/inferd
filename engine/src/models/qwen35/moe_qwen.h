@@ -161,6 +161,14 @@ inline void Qwen35::encode_moe(Enc& e, const Layer& ly, int T) {
     const int dhb = moe_dn_hb;
     const bool dnb = !dnr && (dhb == 8 || dhb == 16 || dhb == 32) && H % dhb == 0 && k + 1 <= 16 && ly.edown.bits == 4 &&
                      (ly.down.bits == 4 || ly.down.bits == 8);
+    // GLM-5.3 (glm53-decode step 3, GLM_DN_PAR): every slot of the down projection in parallel, moe_dn2's expressions
+    // and summation order (kernels/model/glm.metal glm_dn_par).
+    static const bool glm_dnp = knob::i(KN::GLM_DN_PAR) != 0;
+    if (cfg.glm && glm_dnp && ly.edown.bits == 4 && ly.down.bits == 4 && k <= 11 && cfg.moe_inter % 128 == 0) {
+      e.k("glm_dn_par").buf(0, moe_act2).buf(1, ridx).buf(2, rw).buf(3, rsg).buf(4, ly.edown.wq).buf(5, ly.edown.s)
+          .buf(6, ly.edown.b).buf(7, ly.down.wq).buf(8, ly.down.s).buf(9, ly.down.b).buf(10, dst).args(11, da);
+      if (on("mdn")) e.groups(S3(H, T), S3(96));
+    } else {
     e.k(lin.pso(dnb ? 29 : dnr ? 28 : 24, {ly.edown.bits, ly.down.bits, dnb ? dhb : dnr ? rpsd : 1}, [&] {
       if (dnb) snprintf(nm, sizeof nm, "moe_dn2b_%d_%d_h%d", ly.edown.bits, ly.down.bits, dhb);
       else if (dnr) snprintf(nm, sizeof nm, "moe_dn2r_%d_%d_r%d", ly.edown.bits, ly.down.bits, rpsd);
@@ -170,6 +178,7 @@ inline void Qwen35::encode_moe(Enc& e, const Layer& ly, int T) {
         .buf(6, ly.edown.b).buf(7, ly.down.wq).buf(8, ly.down.s).buf(9, ly.down.b).buf(10, dst).args(11, da);
     if (on("mdn") && dnb) e.groups(S3(H / dhb, T), S3(256));
     else if (on("mdn")) e.groups(S3((H + 8 * (dnr ? rpsd : 1) - 1) / (8 * (dnr ? rpsd : 1)), T), S3(256));
+    }
     if (cfg.qwen4) hyper_inject(e, blk_out, T, moe_next);
     lin.a8_ready = false;  // the norm's int8 rows (if it made them) are not the next GEMM's input
     return;
