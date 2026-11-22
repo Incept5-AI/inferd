@@ -763,9 +763,11 @@ struct Dsv41 {
     sn.win.clear(); sn.pend.clear(); sn.dring.clear();
   }
 
+  double gpu_busy = 0;  // seconds of GPU time over every waited command buffer (DSpark round accounting in ds_gen)
   void commit(id<MTLCommandBuffer> cb) {
     [cb commit];
     [cb waitUntilCompleted];
+    gpu_busy += cb.GPUEndTime - cb.GPUStartTime;
     if (cb.error) { fprintf(stderr, "deepseek_v41: GPU error: %s\n", cb.error.localizedDescription.UTF8String); exit(1); }
   }
   // A hyper-connection's mixes for R rows.
@@ -1599,8 +1601,10 @@ struct Dsv41 {
     auto finish = [&] {  // the step's last buffer: commit, wait (earlier ones ran first: one queue), check them all
       if (!Enc::prof) e.end();  // (PROF_KERNELS: every dispatch already ran; its encoder ends once, below)
       commit(cb);
-      for (id<MTLCommandBuffer> b : inflight)
+      for (id<MTLCommandBuffer> b : inflight) {
         if (b.error) { fprintf(stderr, "deepseek_v41: GPU error: %s\n", b.error.localizedDescription.UTF8String); exit(1); }
+        gpu_busy += b.GPUEndTime - b.GPUStartTime;
+      }
       inflight.clear();
       cb = [g.queue commandBuffer]; e.restart(cb);
     };

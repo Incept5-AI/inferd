@@ -109,6 +109,7 @@ int main(int argc, char** argv) {
       DsDepth dd(automode, knob::i(KN::DS_DSPARK_AUTO_KMAX));
       out[0].push_back(anchor);
       double tdr = 0, tver = 0;
+      const double busy0 = m.gpu_busy;
       const double pso_ms0 = g.pso_ms;
       const int pso_n0 = (int)g.pso_created;
       // DS_EARLY=1 (env while config.h is frozen): drafts behind the verify (Dsv41::after_picks, DsDraft::encode_chain)
@@ -157,6 +158,7 @@ int main(int argc, char** argv) {
       for (int a = 0; a <= dr->W; a++) printf(" %d", hist_k[a]);
       printf("; pipelines made in the loop: %d (%.1f ms)", (int)g.pso_created - pso_n0, g.pso_ms - pso_ms0);
       if (early) printf("; early: %d rounds took chained drafts, %d chains disagreed with the host", chained, early_bad);
+      printf("; GPU busy %.2f ms a round of %.2f", (m.gpu_busy - busy0) / rounds * 1e3, td / rounds * 1e3);
       printf("\n");
       if (dd.mode == 2) {
         printf("depth table (mode 2): resolved %.1f;", dd.ctot);
