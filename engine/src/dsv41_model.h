@@ -525,6 +525,7 @@ struct Dsv41 {
   // before wo_a and wo_b, FP8 Engram rows; routed expert outputs weighted before the down projection's rounding.
   // 0 = bf16 activations (the pre-21-Nov engine, named "bf16act").
   bool qat = knob::on(KN::DS_QAT);
+  bool index_dec = knob::on(KN::DS_INDEX_DEC);  // decode-row indexer scores through ds_index_dec
   BufRef xq, ones;
   void fq8(Enc& e, const BufRef& in, const BufRef& out, size_t n) {
     struct { int n, mode; } a{(int)n, 0};
@@ -820,6 +821,11 @@ struct Dsv41 {
                 index_scores_gemm(e, iq.at((size_t)ro[i] * IH * DI * 2), s.idxk[c.kv_src[l]], wpf.at((size_t)ro[i] * IH * 4), sc[i], T,
                                   Gs, ratio, s.pos);
                 e.autobar = false;
+              } else if (index_dec && DI == 128 && IH <= 32) {  // decode rows: ds_index_dec (32 keys a threadgroup)
+                struct { int T, G, heads, Di, ratio, pos0; } sa_{T, Gs, IH, DI, ratio, s.pos};
+                e.k("ds_index_dec").buf(0, iq.at((size_t)ro[i] * IH * DI * 2)).buf(1, s.idxk[c.kv_src[l]])
+                    .buf(2, wpf.at((size_t)ro[i] * IH * 4)).buf(3, sc[i]).args(4, sa_);
+                e.groups(MTLSizeMake((Gs + 31) / 32, T, 1), MTLSizeMake(256, 1, 1));
               } else {
                 struct { int T, G, heads, Di, ratio, pos0; } sa_{T, Gs, IH, DI, ratio, s.pos};
                 e.k("ds_index_score").buf(0, iq.at((size_t)ro[i] * IH * DI * 2)).buf(1, s.idxk[c.kv_src[l]])
@@ -859,6 +865,7 @@ struct Dsv41 {
             copy16(e, kv.at((size_t)ro[i] * D * 2), wbs[i].at((size_t)np * D * 2), (size_t)T * D);
           }
           e.bar();
+          std::vector<std::pair<ops::LmqaPlan, ops::LmqaIO>> lio;
           for (int i = 0; i < n; i++) {  // P2: attention
             DsSeq& s = *items[i].s;
             const int T = ro[i + 1] - ro[i], np = nps[i];
@@ -876,9 +883,8 @@ struct Dsv41 {
               io.sinks = y.sinks;
               io.out = att.at((size_t)ro[i] * NH * D * 2); io.o_rs = NH * D; io.o_hs = D;
               io.scratch = tmp(lp.scratch_bytes);
-              e.autobar = true;  // split -> combine depend on each other
-              lmqa->encode(e, lp, io);
-              e.autobar = false;
+              lmqa->encode_split(e, lp, io);  // the combines follow every split after one barrier (below)
+              lio.push_back({lp, io});
               continue;
             }
             struct { int heads, D, W, K, pos0, wbase; float scale; } aa{NH, D, c.window, has_sel ? KSEL : 0, s.pos, s.pos - np,
@@ -905,6 +911,10 @@ struct Dsv41 {
             }
           }
           e.bar();
+          if (!lio.empty()) {  // P2b: the LatentMqa combines
+            for (auto& [lp, io] : lio) lmqa->encode_combine(e, lp, io);
+            e.bar();
+          }
           for (int i = 0; i < n; i++) {  // P3: this step's rows into the ring (in-place items wrote theirs in P1)
             if (inpl[i]) continue;
             const int T = ro[i + 1] - ro[i], keep = std::min(T, kDsRing);

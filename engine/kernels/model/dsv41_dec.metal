@@ -493,3 +493,46 @@ kernel void ds_swiglu_w(device const bfloat* gate [[buffer(0)]], device const bf
   const float act = float(bfloat(g / (1.f + exp(-g)) * u));
   a[o] = bfloat(act * w[map[r]]);
 }
+
+struct DsIdxScoreArgs2 { int T, G, heads, Di, ratio, pos0; };
+// ---- Indexer scores for decode rows (p20-ds): score[t, j] = sum_h w[t, h] * relu(<iq[t, h, :], ik[j, :]>), -inf for
+// j >= (pos0 + t + 1) / ratio. 32 keys per threadgroup of 256: 8 lanes per key, 16 dims each held in registers; the
+// row's queries staged once in threadgroup memory (fp32). Per head: a 16-term fma chain per lane, an xor butterfly over
+// the key's 8 lanes, relu, then w[h] * that added in head order (fixed fp32 order). heads <= 32, Di == 128.
+// grid (ceil(G / 32), T).
+kernel void ds_index_dec(device const bfloat* iq [[buffer(0)]], device const bfloat* ik [[buffer(1)]],
+                         device const float* w [[buffer(2)]], device float* scores [[buffer(3)]],
+                         constant DsIdxScoreArgs2& p [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
+                         uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup float qs[32 * 128];
+  threadgroup float ws[32];
+  const int t = tg.y, H = p.heads;
+  for (int i = tid; i < H * 128; i += 256) qs[i] = float(iq[(size_t)t * H * 128 + i]);
+  if (tid < (uint)H) ws[tid] = w[(size_t)t * H + tid];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const int j = tg.x * 32 + tid / 8, d0 = (tid % 8) * 16;
+  const int nv = min(p.G, (p.pos0 + t + 1) / p.ratio);
+  float kr[16];
+  const bool live = j < nv;
+  if (live) {
+    device const uint4* kp = (device const uint4*)(ik + (size_t)j * 128 + d0);
+    const uint4 a = kp[0], b = kp[1];
+    const uint u[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+    for (int i = 0; i < 8; i++) {
+      kr[2 * i] = as_type<float>(u[i] << 16);
+      kr[2 * i + 1] = as_type<float>(u[i] & 0xFFFF0000u);
+    }
+  } else
+    for (int i = 0; i < 16; i++) kr[i] = 0.f;
+  float s = 0.f;
+  for (int h = 0; h < H; h++) {
+    threadgroup const float* q = qs + h * 128 + d0;
+    float d = 0.f;
+    for (int i = 0; i < 16; i++) d = fma(q[i], kr[i], d);
+    d += simd_shuffle_xor(d, 4);
+    d += simd_shuffle_xor(d, 2);
+    d += simd_shuffle_xor(d, 1);
+    s = fma(max(d, 0.f), ws[h], s);
+  }
+  if (tid % 8 == 0 && j < p.G) scores[(size_t)t * p.G + j] = live ? s : -INFINITY;
+}

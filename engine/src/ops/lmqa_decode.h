@@ -152,6 +152,12 @@ class LatentMqaDecode {
 
   // Split kernel (and the f32-query split on the NAX path), then the combine, into e (in order).
   void encode(Enc& e, const LmqaPlan& p, const LmqaIO& io) const {
+    encode_split(e, p, io);
+    encode_combine(e, p, io);
+  }
+  // The two halves, for callers that batch several independent decodes on a concurrent encoder: every split, one
+  // barrier, every combine (a NAX plan with f32 queries keeps its query split inside encode_split, in order).
+  void encode_split(Enc& e, const LmqaPlan& p, const LmqaIO& io) const {
     const LmqaArgs a = args(p, io);
     const int hi = p.HG == 16 ? 0 : p.HG == 32 ? 1 : 2;
     if (p.path == LmqaPath::Nax) {
@@ -170,6 +176,9 @@ class LatentMqaDecode {
       bind_split(e, io.q, io, p, a);
       e.groups(S3(p.S, sh.H / p.HG, p.R), S3(16 * p.HG));
     }
+  }
+  void encode_combine(Enc& e, const LmqaPlan& p, const LmqaIO& io) const {
+    const LmqaArgs a = args(p, io);
     e.k(comb_pso).buf(0, io.scratch).buf(1, io.scratch.at(p.off_ml)).buf(2, io.sinks.buf ? io.sinks : io.scratch)
         .buf(3, io.out).args(4, a);
     e.groups(S3(sh.H, p.R), S3(128));
