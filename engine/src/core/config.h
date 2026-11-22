@@ -356,6 +356,7 @@ constexpr double kBig = 1e18;
   X(EVICT_BATCH, Perf, None, Int, 64, "", 1, 1 << 24, "snapshots evicted per batch") \
   X(FANOUT_MIN, Perf, None, Atoi, 1024, "", -kBig, kBig, "shared tokens worth waiting for") \
   X(SNAP_BRANCH_MIN, Perf, None, Int, 256, "", 0, 1 << 30, "snapshot where a prompt branches (0 off)") \
+  X(MID_SNAP, Perf, None, Atoi, 1, "", -kBig, kBig, "lone prompt's end snapshot inside its last chunk (0 off)") \
   X(SNAP_GEN, Perf, None, Int, 128, "", 0, 1 << 24, "decode snapshot interval (rounded down to KV blocks)") \
   X(PIN_MAX_SLOTS, Perf, None, Int, 0, "max(1, (slots - max_running) / 2)", 0, 1 << 24, "pinned snapshot slots") \
   X(PIN_MAX_FRAC, Perf, None, Num, 0.5, "", 0, 1, "pinned fraction of the KV pool") \

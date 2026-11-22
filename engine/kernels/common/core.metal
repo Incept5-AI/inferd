@@ -1779,3 +1779,11 @@ kernel void scale_rows(device bfloat* x [[buffer(0)]], constant ScaleArgs& p [[b
   device bfloat& v = x[(size_t)gid.y * p.n + gid.x];
   v = bfloat(float(v) * p.s);
 }
+
+// A plain uint4 copy (MID_SNAP: the fp32 GDN state at the mid-step snapshot point into the snapshot slot). Named
+// fn_copy_u4 so it cannot collide with L5's copy_u4 (kernels/linear/wxa16.metal, the same body) when FN lands on top;
+// convergence: keep one shared copy_u4 in core.metal and point gdn.h back at it.
+kernel void fn_copy_u4(device const uint4* src [[buffer(0)]], device uint4* dst [[buffer(1)]], constant uint& n [[buffer(2)]],
+                    uint gid [[thread_position_in_grid]]) {
+  if (gid < n) dst[gid] = src[gid];
+}

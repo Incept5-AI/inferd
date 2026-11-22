@@ -463,6 +463,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     io.seq_len = g.alloc(max_seqs * 4);
     io.out_row = g.alloc(std::max(max_seqs * kMaxBlock, 2 * kMaxTree) * 4);  // (token trees: up to kMaxTree rows)
     io.block_table = g.alloc((size_t)max_seqs * max_blocks * 4);
+    ms_tab = g.alloc(16);
     for (int i = 0; i < ng; i++) {
       conv_state.push_back(cache.alloc_slot(g, cache.slot_spec(("gdn" + std::to_string(i) + ".conv").c_str()), n_slots));
       ssm_state.push_back(cache.alloc_slot(g, cache.slot_spec(("gdn" + std::to_string(i) + ".ssm").c_str()), n_slots));
@@ -886,6 +887,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   // The model's part of a step: StepDev::fill (io) uploads the generic tables, then each sequence gets its attention
   // route (rflag), flash runs, QSA rows and PLE n-gram ids, and the step its cascade / chunk tiles and tree inputs.
   int set_batch(const core::StepHost& h) override {
+    ms_dst = -1;  // a mid-step snapshot is armed per step (set_mid_snap after this)
     max_ctx = 1;
     any_multi = false;
     any_nax = false;
@@ -1362,6 +1364,14 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     encode_step(mr.cb, T, S);
   }
   void encode_step(id<MTLCommandBuffer> __strong& cb, int T, int S) {
+    if (ms_dst >= 0) {  // mid-step snapshot (set_mid_snap): a lone sequence, rows on both sides of the point
+      if (S != 1 || ms_row < 3 || ms_row >= T || ms_src < 0 || !mid_snap_ok(T)) {
+        fprintf(stderr, "mid-step snapshot: unsupported step (S %d, T %d, row %d)\n", S, T, ms_row);
+        abort();
+      }
+      int* t = ms_tab.ptr<int>();
+      t[0] = ms_dst, t[1] = ms_row, t[2] = ms_row, t[3] = T - ms_row;  // S == 1: the sequence's rows start at 0
+    }
     Enc e(g, cb);
     const int H = cfg.hidden;
     EmbedArgs ea{H};
@@ -1444,7 +1454,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
       const BufRef& spec = n_tree ? io.spec_g : io.spec;  // tree sequences replay along their path (below)
       ReplayArgs ra{cfg.conv_dim(), cfg.lhk, cfg.lhv, cfg.ldk, cfg.ldv};
       if (ple_tape.buf) {
-        struct { int C, K, D, verify; } pc{cfg.hc * H, 4, 3, 1};
+        struct { int C, K, D, verify, ms; } pc{cfg.hc * H, 4, 3, 1, 0};
         e.k("ple_conv_replay").buf(0, ple_tape).buf(1, ple_state).buf(2, io.slot).buf(3, io.seq_start).buf(4, io.commit)
             .buf(5, spec).args(6, pc);
         e.threads(S3(pc.C, S), S3(256));
@@ -1499,6 +1509,21 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   void copy_page(ops::StepRecorder& r, int src_block, int dst_block) override {
     cache.encode_copy_page(metal::rec(r).blit(), src_block, dst_block);
   }
+  // Mid-step snapshot (core::Model, MID_SNAP): the GDN prefill kernels (GDN_PF_ALL path) run a lone sequence's chunk
+  // in two parts and copy the fp32 state between them (lossless: the outputs are those of one run); the conv state at
+  // the point is written straight into the snapshot slot. Slot state must be GDN conv + fp32 ssm only. Verify mode
+  // (a drafter attached) is fine: the chunk is a prefill (spec[0] = 0), so both parts store their state.
+  int ms_src = -1, ms_row = 0, ms_dst = -1;
+  BufRef ms_tab;  // int[4]: dst slot, rows before the point, start of the second part, its rows
+  bool mid_snap_ok(int T) const override {
+    // Flash-Next (fn-decode 22 Nov): + the PLE conv history at the point (ple_conv writes it into the slot); QSA keys
+    // and pools live in the KV blocks (the point is block-aligned), MTP stays off. FN opt-in until gated: MID_SNAP=2.
+    static const bool fn_ms = knob::i(KN::MID_SNAP) >= 2;
+    return (cfg.qwen4 ? fn_ms : !ple_state.buf) && !cfg.sandwich() && !cfg.mtp && !state_bf16 && !conv_state.empty() &&
+           (gdn_pf_all || cfg.qwen4) && fn_gdn_pf > 0 && T >= fn_gdn_pf && cfg.ldk == 128 && fn_gdn_r > 1 && cfg.ldv % (4 * fn_gdn_r) == 0 &&
+           cfg.conv_k == 4 && T <= max_tokens;
+  }
+  void set_mid_snap(int src, int row, int dst) override { ms_src = src, ms_row = row, ms_dst = dst; }
   void set_verify(bool on) override { verify = on; }
   core::SpecCaps spec_caps() const override {
     core::SpecCaps c;

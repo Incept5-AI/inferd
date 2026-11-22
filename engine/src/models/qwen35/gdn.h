@@ -31,10 +31,16 @@ inline void Qwen35::encode_gdn(Enc& e, Layer& ly, int T, int S, const GdnArgs& g
     e.groups(S3(cfg.lhv, S), S3(1024));
     return;
   }
+  const bool ms = ms_dst >= 0;  // mid-step snapshot armed (encode_step checked it: S == 1, this path, fp32 state)
   if (fpf) {
     e.k("gdn_conv_pf").buf(0, proj).buf(1, conv_state[ly.idx]).buf(2, ly.conv_w).buf(3, co).buf(4, io.slot)
         .args(5, ga).buf(6, io.seq_start).buf(7, io.tseq).buf(8, tx);
     e.threads(S3(cfg.conv_dim(), T), S3(256));
+    if (ms) {  // the conv state at the mid-step snapshot point, straight into its slot (ms_tab[0], rows ms_tab[1] >= 3)
+      e.k("gdn_conv_pf_state").buf(0, proj).buf(1, conv_state[ly.idx]).buf(4, ms_tab).args(5, ga).buf(6, io.seq_start)
+          .buf(7, ms_tab.at(4)).buf(9, io.spec);
+      e.threads(S3(cfg.conv_dim(), 1), S3(256));
+    }
     e.k("gdn_conv_pf_state").buf(0, proj).buf(1, conv_state[ly.idx]).buf(4, io.slot).args(5, ga).buf(6, io.seq_start)
         .buf(7, io.seq_len).buf(9, io.spec);
     e.threads(S3(cfg.conv_dim(), S), S3(256));
@@ -53,9 +59,21 @@ inline void Qwen35::encode_gdn(Enc& e, Layer& ly, int T, int S, const GdnArgs& g
   if (fpf && fn_gdn_r > 1) {
     char sn[24];
     snprintf(sn, sizeof sn, "gdn_step_r%d%s", fn_gdn_r, state_bf16 ? "_s16" : "");
-    e.k(sn).buf(0, co).buf(1, gb).buf(2, bb).buf(3, ssm_state[ly.idx]).buf(4, ybuf).buf(5, io.slot)
-        .args(6, ga).buf(7, io.seq_start).buf(8, io.seq_len).buf(9, io.spec);
-    e.threads(S3(32, cfg.ldv / fn_gdn_r, S * cfg.lhv), S3(32, 4, 1));
+    auto run = [&](const BufRef& start, const BufRef& len) {
+      e.k(sn).buf(0, co).buf(1, gb).buf(2, bb).buf(3, ssm_state[ly.idx]).buf(4, ybuf).buf(5, io.slot)
+          .args(6, ga).buf(7, start).buf(8, len).buf(9, io.spec);
+      e.threads(S3(32, cfg.ldv / fn_gdn_r, S * cfg.lhv), S3(32, 4, 1));
+    };
+    if (ms) {  // mid-step snapshot: the rows before the point, a copy of the fp32 state, then the rest from it
+      run(io.seq_start, ms_tab.at(4));
+      const size_t ps = (size_t)cfg.lhv * cfg.ldv * cfg.ldk * state_elem();
+      const uint nv = (uint)(ps / 16);
+      e.k("fn_copy_u4").buf(0, ssm_state[ly.idx].at((size_t)ms_src * ps)).buf(1, ssm_state[ly.idx].at((size_t)ms_dst * ps)).args(2, nv);
+      e.threads(S3(nv), S3(256));
+      run(ms_tab.at(8), ms_tab.at(12));
+    } else {
+      run(io.seq_start, io.seq_len);
+    }
   } else if (!tree_only) {
     e.k(sk("gdn_step")).buf(0, co).buf(1, gb).buf(2, bb).buf(3, ssm_state[ly.idx]).buf(4, ybuf).buf(5, io.slot)
         .args(6, ga).buf(7, io.seq_start).buf(8, sl).buf(9, io.spec);

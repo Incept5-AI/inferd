@@ -143,13 +143,14 @@ kernel void ple_gate(device const bfloat* keys [[buffer(0)]], device const bfloa
 // [nslots, (K - 1) * D, C]. w [C, K]. grid (C, S).
 // Verify steps (p.verify): the inputs also go to tape [T, C], and speculative sequences (spec[b]) keep their state
 // (ple_conv_replay advances it over the committed rows).
-struct PleConvArgs { int C, K, D, verify; };
+struct PleConvArgs { int C, K, D, verify, ms; };  // ms: MID_SNAP armed (ms_tab: {dst slot, rows before the point})
 kernel void ple_conv(device const bfloat* normed [[buffer(0)]], device const bfloat* gv [[buffer(1)]],
                      device const bfloat* w [[buffer(2)]], device bfloat* state [[buffer(3)]],
                      device bfloat* hx [[buffer(4)]], device const int* slot [[buffer(5)]],
                      device const int* seq_start [[buffer(6)]], device const int* seq_len [[buffer(7)]],
                      constant PleConvArgs& p [[buffer(8)]], device bfloat* tape [[buffer(9)]],
-                     device const int* spec [[buffer(10)]], uint2 gid [[thread_position_in_grid]]) {
+                     device const int* spec [[buffer(10)]], device const int* ms [[buffer(11)]],
+                     uint2 gid [[thread_position_in_grid]]) {
   const int c = gid.x, b = gid.y;
   if (c >= p.C) return;
   const int L = (p.K - 1) * p.D;  // 9 for K 4, D 3
@@ -171,6 +172,10 @@ kernel void ple_conv(device const bfloat* normed [[buffer(0)]], device const bfl
     hx[i] = bfloat(float(hx[i]) + out);
     for (int j = 0; j < L - 1; j++) hist[j] = hist[j + 1];
     hist[L - 1] = x;
+    if (p.ms && b == 0 && r + 1 == ms[1]) {  // MID_SNAP (S == 1): the history after the rows before the point
+      device bfloat* sd = state + (size_t)ms[0] * L * p.C;
+      for (int i = 0; i < L; i++) sd[(size_t)i * p.C + c] = bfloat(hist[i]);
+    }
   }
   if (p.verify && spec[b]) return;
   for (int i = 0; i < L; i++) st[(size_t)i * p.C + c] = bfloat(hist[i]);

@@ -119,6 +119,12 @@ struct Model : core::CacheView {
   virtual void encode_step(ops::StepRecorder& r, int T, int S) = 0;
   virtual core::StepResult result(int T, int S) const = 0;
   virtual StepHooks& hooks() = 0;
+  // Mid-step snapshot (MID_SNAP, q27-single session 7, IDEAS #78): a lone prefill chunk of T rows may run past its
+  // snapshot point when mid_snap_ok(T); set_mid_snap(src, row, dst), after set_batch, arms the next encode_step to
+  // also write slot src's recurrent state after `row` of the chunk's rows into slot dst. Without it the prompt-end
+  // snapshot ends a step and the last 16-47 prompt rows pay a step of their own (M5 Pro 27B: ~195 ms per request).
+  virtual bool mid_snap_ok(int /*T*/) const { return false; }
+  virtual void set_mid_snap(int /*src*/, int /*row*/, int /*dst*/) {}
   // What a drafter may use of this model (src/spec/drafter.h); nullptr: no drafter can attach (refactor P13).
   virtual spec::TargetTaps* taps() { return nullptr; }
 

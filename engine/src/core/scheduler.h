@@ -833,6 +833,11 @@ struct Scheduler {
   // 2026-11-01). A sequence whose KV match runs >= SNAP_BRANCH_MIN tokens past its deepest snapshot snapshots at the
   // branch point (the next sibling resumes there), and front-end hints of at least that many tokens are honoured.
   int branch_min = (int)knob::strict(KN::SNAP_BRANCH_MIN);  // 0: off
+  // MID_SNAP (q27-single session 7, IDEAS #78): a lone prompt's last snapshot point no longer ends a step. The chunk
+  // that reaches it runs on to the prompt's end and the model writes the state at the point mid-step
+  // (Model::set_mid_snap); before, the 16-47 rows after it paid a step of their own (M5 Pro 27B 2k: ~195 ms of a
+  // 4.0 s TTFT; M6 ~150 ms). Lone sequence only (no decoders, no MTP), so multi-agent steps are unchanged.
+  int mid_snap = knob::i(KN::MID_SNAP);
   // Decode snapshots (2026-11-02): a sequence whose request has gen_snap (the front end sets it with thinking off)
   // snapshots while it decodes: whenever a step ends on a block boundary at least SNAP_GEN / 2
   // positions after its last one, and (SNAP_GEN_FORCE) optionally by shortening blocks to land every SNAP_GEN. Before this, a turn's
@@ -1520,6 +1525,7 @@ struct Scheduler {
     // Plan: decoding sequences first (a draft block of d->block rows for greedy ones, else 1 row), then
     // prefill chunks under the remaining token budget.
     std::vector<core::SeqStep> work;
+    int ms_row = 0;  // MID_SNAP: this step's lone prompt snapshots after ms_row of its rows
     std::vector<int> who, counts;
     int budget = step_tokens;
     // PREFILL_STEP (server): while nothing decodes, prefill chunks may fill a larger step (the model's activations are
@@ -1679,7 +1685,7 @@ struct Scheduler {
         if (!r.decoding() && r.prefilling() && (int)r.tokens.size() - r.computed <= prefill_short) short_left += chunk_want(r);
     for (size_t i = 0; i < running.size(); i++) {
       Seq& s = running[i];
-      int n;
+      int n, ms_cand = 0;
       bool spec = false;
       if (!s.decoding()) {
         if (budget <= 0) continue;
@@ -1687,6 +1693,11 @@ struct Scheduler {
         const int avail = sh ? budget : budget - std::min(short_left, budget * 3 / 4);  // long ones keep >= 1/4
         if (avail <= 0) continue;
         n = std::min(avail, chunk_want(s));
+        if (mid_snap > 0 && running.size() == 1 && !mtp && (!drafter || d) && s.pend.empty() && s.snap_pts.size() == 1 &&
+            n == s.next_snap() - s.computed && n >= 3) {
+          const int rest = (int)s.tokens.size() - s.computed;
+          if (rest > n && rest <= avail && m.mid_snap_ok(rest)) ms_cand = n, n = rest;
+        }
         budget -= n;
         if (sh) short_left -= n;
       } else {
@@ -1737,6 +1748,7 @@ struct Scheduler {
       sw.ext_idx = s.ext_idx.data();
       sw.ext_len = (int)s.ext_idx.size();
       work.push_back(sw);
+      if (ms_cand) ms_row = ms_cand;
     }
     if (work.empty()) return false;
     // Verify blocks first: the GDN tapes hold only the first rows of a step (Qwen35::enable_spec). Rows are
@@ -1755,11 +1767,25 @@ struct Scheduler {
 
     step_host.assign(work);  // core::StepHost, uploaded into the model's device tables
     int T = m.set_batch(step_host);
+    int ms_dst = -1;  // MID_SNAP: the snapshot slot written mid-step, rows before the point ms_row
+    if (ms_row > 0) {
+      if (work.size() != 1) { fprintf(stderr, "step: mid-step snapshot beside other sequences\n"); abort(); }
+      Seq& s = running[who[0]];
+      s.snap_pts.erase(s.snap_pts.begin());
+      std::vector<std::pair<int, int>> ms;
+      snapshot_at(s, s.computed + ms_row, ms);  // trie entry now; no slot when an identical prefix has one
+      if (!ms.empty()) {
+        ms_dst = ms[0].second;
+        m.set_mid_snap(s.slot, ms_row, ms_dst);
+      }
+    }
     int n_tree = 0;  // token-tree sequences in this step
     for (auto& w : work) n_tree += w.tree;
     StepHooks& hk = m.hooks();
     if (debug) {
-      fprintf(stderr, "step: T=%d S=%zu restores=%zu zeros=%zu |", T, work.size(), restores.size(), zeros.size());
+      fprintf(stderr, "step: T=%d S=%zu restores=%zu zeros=%zu", T, work.size(), restores.size(), zeros.size());
+      if (ms_row > 0) fprintf(stderr, " mid-snap@%d->%d", ms_row, ms_dst);
+      fprintf(stderr, " |");
       for (size_t j = 0; j < work.size(); j++)
         fprintf(stderr, " [id%llu pos%d n%d%s]", (unsigned long long)running[who[j]].req.id, work[j].pos0, work[j].n,
                 work[j].spec ? " spec" : "");
@@ -1876,6 +1902,15 @@ struct Scheduler {
         if (!s.spec_ok || work[j].spec) continue;
         int r0 = step_host.seq_row0[j];
         for (int k = 0; k < counts[j]; k++) ctx.push_back({r0 + k, s.computed + k, s.slot});
+      }
+      if (ms_dst >= 0) {  // MID_SNAP: the snapshot's ring holds the rows before the point (sets 0 and 1: the step's
+                          // opening append was empty, planning checked s.pend)
+        const size_t k = std::min(ctx.size(), (size_t)ms_row);
+        d->encode_context(rec, std::vector<spec::CtxRow>(ctx.begin(), ctx.begin() + k), 0);
+        rec.end_pass();
+        drafter->copy_slot(rec, running[who[0]].slot, ms_dst);
+        rec.end_pass();
+        ctx.erase(ctx.begin(), ctx.begin() + k);
       }
       d->encode_context(rec, ctx, 1);
       rec.end_pass();

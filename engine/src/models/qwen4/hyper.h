@@ -146,8 +146,8 @@ inline void Qwen35::encode_ple(Enc& e, const Layer& ly, int T, int S) {
   e.groups(S3(cfg.hc, T), S3(1024));
   // Verify steps keep speculative sequences' conv history and tape the conv inputs; ple_conv_replay advances the
   // history over the committed rows once acceptance is known (like gdn_conv / gdn_conv_replay).
-  struct { int C, K, D, verify; } pc{HH, 4, 3, verify && ple_tape.buf ? 1 : 0};
+  struct { int C, K, D, verify, ms; } pc{HH, 4, 3, verify && ple_tape.buf ? 1 : 0, ms_dst >= 0 ? 1 : 0};  // ms: MID_SNAP
   e.k("ple_conv").buf(0, hnorm).buf(1, ple_gv).buf(2, ly.ple_conv).buf(3, ple_state).buf(4, hx).buf(5, io.slot)
-      .buf(6, io.seq_start).buf(7, io.seq_len).args(8, pc).buf(9, pc.verify ? ple_tape : hnorm).buf(10, io.spec);
+      .buf(6, io.seq_start).buf(7, io.seq_len).args(8, pc).buf(9, pc.verify ? ple_tape : hnorm).buf(10, io.spec).buf(11, ms_tab);
   e.threads(S3(HH, S), S3(256));
 }
