@@ -976,3 +976,142 @@ template [[host_name("ink_attn_nax")]] kernel void ink_attn_nax<false>(device co
 template [[host_name("ink_attn_nax_qhl")]] kernel void ink_attn_nax<true>(device const bfloat*, device const float*,
     device const float*, device const bfloat*, device const bfloat*, device const bfloat*, device bfloat*,
     device const int*, device const int*, device const int*, device const int2*, constant InkNax&, uint2, uint, uint);
+
+// ---- fused row kernel (IDEAS #26 fusion, 22 Nov): one threadgroup of 256 per row. Bit-identical to ink_post_conv
+// (per element), then ink_attnres, then ink_rmsnorm per output: every thread touches the same columns d = tid + 256 k
+// in the same order, and the reductions are the same tg_sum256 calls. P is written to device memory and read back by
+// the thread that wrote it. Buffers: X (conv input, T), ST conv state, cw taps, base, P, B blocks, Qw queries, O,
+// rseq, rloc, sslot, gamma q/k/v, Yb q/k/v (bf16), Yf (f32, output 0 only).
+template <typename T>
+kernel void ink_rowfuse(device const T* X [[buffer(0)]], device const float* ST [[buffer(1)]],
+                        device const float* cw [[buffer(2)]], device const float* base [[buffer(3)]],
+                        device float* P [[buffer(4)]], device float* B [[buffer(5)]],
+                        device const float* Qw [[buffer(6)]], device float* O [[buffer(7)]],
+                        device const int* rseq [[buffer(8)]], device const int* rloc [[buffer(9)]],
+                        device const int* sslot [[buffer(10)]], device const bfloat* g0 [[buffer(11)]],
+                        device const bfloat* g1 [[buffer(12)]], device const bfloat* g2 [[buffer(13)]],
+                        device bfloat* Y0 [[buffer(14)]], device bfloat* Y1 [[buffer(15)]], device bfloat* Y2 [[buffer(16)]],
+                        device float* Yf [[buffer(17)]], constant InkFuse& a [[buffer(18)]],
+                        uint r [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                        uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float red[8];
+  device float* p = P + (size_t)r * a.D;
+  if (a.conv) {  // ink_post_conv, column by column
+    const int loc = rloc[r];
+    device const float* st = ST + ((size_t)sslot[rseq[r]] * a.napps + a.app) * 3 * a.D;
+    for (int c = tid; c < a.D; c += 256) {
+      float acc = 0;
+      for (int j = 0; j < 4; j++) {
+        const int lag = 3 - j;
+        const float x = lag <= loc ? float(X[(size_t)(r - lag) * a.D + c]) : st[(3 - (lag - loc)) * a.D + c];
+        acc = fma(cw[c * 4 + j], x, acc);
+      }
+      const size_t i = (size_t)r * a.D + c;
+      const float y = (acc + float(X[i])) / a.cdiv;
+      p[c] = a.add ? base[i] + y : y;
+    }
+  }
+  if (a.copy_off >= 0)
+    for (int c = tid; c < a.D; c += 256) B[(size_t)a.copy_off + (size_t)r * a.D + c] = p[c];
+  // ink_attnres
+  const int ns = a.nb + 1;
+  float inv[6];
+  for (int i = 0; i < ns; i++) {
+    device const float* s = i < a.nb ? B + (size_t)i * a.blk_stride + (size_t)r * a.D : p;
+    float ss = 0;
+    for (int d = tid; d < a.D; d += 256) ss = fma(s[d], s[d], ss);
+    inv[i] = precise::rsqrt(tg_sum256(ss, red, lane, sg) / a.D + a.eps);
+  }
+  const float scale = 1.f / precise::sqrt((float)a.D);
+  for (int q = 0; q < a.Q; q++) {
+    device const float* qv = Qw + (size_t)q * a.D;
+    float sc[6];
+    float m = -INFINITY;
+    for (int i = 0; i < ns; i++) {
+      device const float* s = i < a.nb ? B + (size_t)i * a.blk_stride + (size_t)r * a.D : p;
+      float dt = 0;
+      for (int d = tid; d < a.D; d += 256) dt = fma(qv[d], s[d] * inv[i], dt);
+      sc[i] = tg_sum256(dt, red, lane, sg) * scale;
+      m = max(m, sc[i]);
+    }
+    float z = 0;
+    for (int i = 0; i < ns; i++) { sc[i] = precise::exp(sc[i] - m); z += sc[i]; }
+    for (int i = 0; i < ns; i++) sc[i] = sc[i] / z;
+    float ov[9];  // D <= 2304
+    float ss = 0;
+    for (int d = tid, k = 0; d < a.D; d += 256, k++) {
+      float acc = 0;
+      for (int i = 0; i < ns; i++) {
+        device const float* s = i < a.nb ? B + (size_t)i * a.blk_stride + (size_t)r * a.D : p;
+        acc = fma(sc[i], s[d] * inv[i], acc);
+      }
+      ov[k] = acc;
+      if (a.write_o) O[(size_t)q * a.out_stride + (size_t)r * a.D + d] = acc;
+      ss = fma(acc, acc, ss);
+    }
+    if (a.norm) {  // ink_rmsnorm of output q with gamma q
+      const float rs = precise::rsqrt(tg_sum256(ss, red, lane, sg) / a.D + a.eps);
+      device const bfloat* w = q == 0 ? g0 : q == 1 ? g1 : g2;
+      device bfloat* Yb = q == 0 ? Y0 : q == 1 ? Y1 : Y2;
+      for (int d = tid, k = 0; d < a.D; d += 256, k++) {
+        const float y = float(w[d]) * (ov[k] * rs);
+        Yb[(size_t)r * a.D + d] = bfloat(y);
+        if (q == 0 && a.norm_f32) Yf[(size_t)r * a.D + d] = y;
+      }
+    }
+  }
+}
+#define INK_ROWFUSE(T, NAME)                                                                                        \
+  template [[host_name(NAME)]] kernel void ink_rowfuse<T>(device const T*, device const float*, device const float*, \
+      device const float*, device float*, device float*, device const float*, device float*, device const int*,       \
+      device const int*, device const int*, device const bfloat*, device const bfloat*, device const bfloat*,         \
+      device bfloat*, device bfloat*, device bfloat*, device float*, constant InkFuse&, uint, uint, uint, uint);
+INK_ROWFUSE(bfloat, "ink_rowfuse_b16") INK_ROWFUSE(float, "ink_rowfuse_f32")
+
+// ---- ink_mv16 with K a compile-time constant and a lane's weight loads issued first (the #27 shape for bf16): the
+// lane's NI = K / 256 pairs of bfloat4 go to registers before any arithmetic; then the same per-row expression and
+// k order as ink_mv16 (acc += dot(w0, x0) + dot(w1, x1), k ascending, simd_sum), so the outputs are bit-identical.
+// NPS outputs per simdgroup (rows n, n + 1, ...), 8 simdgroups. grid (ceil(M / 4), ceil(N / (8 NPS))), 256 threads.
+template <int K, int MODE, int NPS>
+kernel void ink_mv16k(device const bfloat* A [[buffer(0)]], device const bfloat* W [[buffer(1)]],
+                      device void* Cv [[buffer(2)]], constant InkMv& p [[buffer(3)]],
+                      uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                      uint lane [[thread_index_in_simdgroup]]) {
+  constexpr int NI = K / 256;
+  const int n0 = (tg.y * 8 + sg) * NPS, m0 = tg.x * 4;
+  if (n0 >= p.N) return;
+  bfloat4 wv[NPS][NI][2];
+#pragma unroll
+  for (int j = 0; j < NPS; j++) {
+    device const bfloat* w = W + (size_t)min(n0 + j, p.N - 1) * K + lane * 8;
+#pragma unroll
+    for (int it = 0; it < NI; it++) {
+      wv[j][it][0] = *(device const bfloat4*)(w + it * 256);
+      wv[j][it][1] = *(device const bfloat4*)(w + it * 256 + 4);
+    }
+  }
+  for (int i = 0; i < 4; i++) {
+    if (m0 + i >= p.M) break;
+    device const bfloat* x = A + (size_t)(m0 + i) * p.lda + lane * 8;
+    float acc[NPS];
+    for (int j = 0; j < NPS; j++) acc[j] = 0;
+#pragma unroll
+    for (int it = 0; it < NI; it++) {
+      const float4 x0 = float4(*(device const bfloat4*)(x + it * 256)), x1 = float4(*(device const bfloat4*)(x + it * 256 + 4));
+#pragma unroll
+      for (int j = 0; j < NPS; j++) acc[j] += dot(float4(wv[j][it][0]), x0) + dot(float4(wv[j][it][1]), x1);
+    }
+    for (int j = 0; j < NPS; j++) {
+      const float v = simd_sum(acc[j]);
+      if (lane != 0 || n0 + j >= p.N) continue;
+      const size_t o = (size_t)(m0 + i) * p.ldc + n0 + j;
+      if (MODE == 2) ((device float*)Cv)[o] = v;
+      else ((device bfloat*)Cv)[o] = bfloat(v);
+    }
+  }
+}
+#define INK_MV16K(K, MODE, NPS)                                                                                     \
+  template [[host_name("ink_mv16k_" #K "_m" #MODE "_n" #NPS)]] kernel void ink_mv16k<K, MODE, NPS>(                  \
+      device const bfloat*, device const bfloat*, device void*, constant InkMv&, uint2, uint, uint);
+INK_MV16K(2304, 0, 1) INK_MV16K(2304, 0, 2) INK_MV16K(2304, 0, 4) INK_MV16K(3072, 0, 1) INK_MV16K(3072, 0, 2)
+INK_MV16K(3072, 0, 4) INK_MV16K(2304, 2, 1) INK_MV16K(2304, 2, 2) INK_MV16K(2304, 2, 4)

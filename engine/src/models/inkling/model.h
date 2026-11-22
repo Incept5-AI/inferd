@@ -23,6 +23,7 @@
 // ring_cap rows, ring_cap >= 1023 + max_tokens).
 #pragma once
 #include <cmath>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -95,11 +96,14 @@ struct Inkling {
   BufRef rseq, rpos, rloc, srow0, sn, sslot, toks, lhs, iota;
   // scratch
   BufRef blocks, h0, h1, pre_h, prev_blk, prev_h, aout, msg, gated, mlp_in, resid, ymoe;
-  BufRef xq, xk, xv, xm, xmf, dd, Gq, Gk, Gv, qf, rs, ob, op;
+  BufRef xq, xk, xv, xm, xmf, Gq, Gk, Gv, qf, rs, ob, op;
   BufRef idx, wt, xs, gu, hh, ye, offs, perm, inv;
-  BufRef fin_b, logits, gcat, rlog, apart, tblocks, srows, qp;
+  BufRef fin_b, logits, rlog, apart, tblocks, srows, qp;
+  BufRef gcat[3], dd3[3];  // loop gates: one scratch per q / k / v chain (they run side by side)
   int n_tblocks = 0, n_srows = 0;
-  static constexpr int kChunk = 256;  // split-K attention: keys per split
+  // split-K decode attention: keys per split (INK_SPLIT, a multiple of 32; default 64: M5 Pro 2k decode 31.4 -> 35.1 tok/s vs 256). A row's splits depend only on
+  // its own position, so any fixed value is batch-invariant; changing it changes the combine order (re-gate).
+  const int kChunk = getenv("INK_SPLIT") ? atoi(getenv("INK_SPLIT")) : 64;
   int max_split = 1;
   int T = 0, S = 0;
   std::vector<int> h_rseq, h_rpos, h_rloc, h_srow0, h_sn, h_sslot;
@@ -270,14 +274,14 @@ struct Inkling {
     for (size_t r = 0; r < R; r++) { lhs.ptr<int>()[r] = (int)(r / cfg.K); iota.ptr<int>()[r] = (int)r; }
     blocks = f(4 * T * D); h0 = f(T * D); h1 = f(T * D); pre_h = f(T * D); prev_blk = f(T * D); prev_h = f(T * D);
     aout = f(3 * T * D); msg = f(4 * T * D); gated = f(3 * T * D); mlp_in = f(T * D); resid = f(T * D); ymoe = f(T * D);
-    xq = b(T * D); xk = b(T * D); xv = b(T * D); xm = b(T * D); xmf = f(T * D); dd = f(T * cfg.rank);
+    xq = b(T * D); xk = b(T * D); xv = b(T * D); xm = b(T * D); xmf = f(T * D);
     Gq = b(T * L[0].nq); Gk = b(T * (cfg.Hkv * cfg.Dh + 32)); Gv = b(T * (cfg.Hkv * cfg.Dh + 32));
     qf = f((T + 16) * cfg.H * cfg.Dh);  // + 16 rows: ink_attn_tile reads whole 8-row tiles
     rs = f(T * cfg.H * cfg.Dr); ob = b(T * cfg.H * cfg.Dh); op = b(T * D);
     idx = i(R); wt = f(R); xs = b(R * D); gu = b(R * 2 * cfg.I); hh = b(R * cfg.I); ye = b(R * D);
     offs = i(cfg.E + 1); perm = i(R); inv = i(R);
     fin_b = b(T * D);
-    gcat = f(T * 2 * D);
+    for (int k = 0; k < 3; k++) { gcat[k] = f(T * 2 * D); dd3[k] = f(T * cfg.rank); }
     rlog = f(T * cfg.E);
     qp = b((T / 16 + max_seqs + 1) * (size_t)cfg.Hkv * 48 * cfg.Dh * 2);  // ink_q_pack: hi and lo
     max_split = (std::max(max_ctx, cfg.window) + kChunk - 1) / kChunk;
@@ -291,6 +295,15 @@ struct Inkling {
   void lin(Enc& e, const BufRef& A, const BufRef& W, const BufRef& C, int M, int N, int K, bool f32out = false) {
     if (M <= 8 || f32out) {
       InkMv p{M, N, K, K, N};
+      // INK_MVK = outputs per simdgroup of the compile-time-K variant (1, 2, 4; default 0 = the runtime-K kernel: no gain on the M6)
+      static const int nps = getenv("INK_MVK") ? atoi(getenv("INK_MVK")) : 0;
+      if (nps && (K == 2304 || (K == 3072 && !f32out))) {
+        char name[48];
+        snprintf(name, sizeof name, "ink_mv16k_%d_m%d_n%d", K, f32out ? 2 : 0, nps);
+        e.k(name).buf(0, A).buf(1, W).buf(2, C).args(3, p);
+        e.groups(MTLSizeMake((M + 3) / 4, (N + 8 * nps - 1) / (8 * nps), 1), MTLSizeMake(256, 1, 1));
+        return;
+      }
       e.k(f32out ? "ink_mv16_m2" : "ink_mv16_m0").buf(0, A).buf(1, W).buf(2, C).args(3, p);
       e.groups(MTLSizeMake((M + 3) / 4, (N + 7) / 8, 1), MTLSizeMake(256, 1, 1));
       return;
@@ -319,19 +332,68 @@ struct Inkling {
     e.k("ink_mvf").buf(0, A).buf(1, W).buf(2, C).args(3, p);
     e.groups(MTLSizeMake((M + 3) / 4, (N + 7) / 8, 1), MTLSizeMake(256, 1, 1));
   }
-  void gate_mix(Enc& e, const Gate& G, const BufRef& Hs, const BufRef& M, const BufRef& O, int T) {
+  // Loop gate, three dependent stages (cat: rms(h), rms(m); down: f32 GEMV to rank; mix). k = scratch index.
+  void gate_cat(Enc& e, const BufRef& Hs, const BufRef& M, int k, int T) {
     InkGate a{T, cfg.D, cfg.rank, cfg.eps};
-    e.k("ink_gate_cat").buf(0, Hs).buf(1, M).buf(2, gcat).args(3, a);
+    e.k("ink_gate_cat").buf(0, Hs).buf(1, M).buf(2, gcat[k]).args(3, a);
     e.groups(MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
-    mvf(e, gcat, G.down, dd, T, cfg.rank, 2 * cfg.D);
-    static const bool old = getenv("INK_GATE_OLD") != nullptr;
-    if (old) {
-      e.k("ink_gate_mix").buf(0, Hs).buf(1, M).buf(2, dd).buf(3, G.forget).buf(4, G.gain).buf(5, O).args(6, a);
-      e.threads(MTLSizeMake(cfg.D, T, 1), MTLSizeMake(256, 1, 1));
-      return;
-    }
-    e.k("ink_gate_mix16").buf(0, Hs).buf(1, M).buf(2, dd).buf(3, G.forget).buf(4, G.gain).buf(5, O).args(6, a);
+  }
+  void gate_down(Enc& e, const Gate& G, int k, int T) { mvf(e, gcat[k], G.down, dd3[k], T, cfg.rank, 2 * cfg.D); }
+  void gate_mix3(Enc& e, const Gate& G, const BufRef& Hs, const BufRef& M, const BufRef& O, int k, int T) {
+    InkGate a{T, cfg.D, cfg.rank, cfg.eps};
+    e.k("ink_gate_mix16").buf(0, Hs).buf(1, M).buf(2, dd3[k]).buf(3, G.forget).buf(4, G.gain).buf(5, O).args(6, a);
     e.groups(MTLSizeMake((cfg.D + 255) / 256, (T + 15) / 16, 1), MTLSizeMake(256, 1, 1));
+  }
+  void gate_mix(Enc& e, const Gate& G, const BufRef& Hs, const BufRef& M, const BufRef& O, int T) {
+    gate_cat(e, Hs, M, 0, T);
+    gate_down(e, G, 0, T);
+    gate_mix3(e, G, Hs, M, O, 0, T);
+  }
+  // Dependency levels (IDEAS #26): the dispatches inside lvl() are independent and run without barriers between
+  // them (concurrent encoder, INK_LEVELS=1, the default); everywhere else a barrier follows every dispatch, so the
+  // order is the serial one. Same kernels, same bits. Conv-state updates are deferred into the next level that does
+  // not touch their buffers (pend).
+  std::vector<std::function<void(Enc&)>> pend;
+  template <class F> void lvl(Enc& e, F f) {
+    e.phases_begin();
+    f();
+    for (auto& p : pend) p(e);
+    pend.clear();
+    e.phases_end();
+  }
+  void flush(Enc& e) { for (auto& p : pend) p(e); pend.clear(); }
+
+  // A post conv not yet run: the post-MLP conv of the previous layer, folded into the next layer's first row kernel
+  // (INK_FUSE=1, default) or run alone by settle().
+  struct PostConv { bool on = false, f32 = false, add = false; BufRef X, ST, w, base, out; int app = 0; };
+  PostConv pc_pend;
+  static bool fuse_on() { static const bool f = !getenv("INK_FUSE") || atoi(getenv("INK_FUSE")) != 0; return f; }
+  void settle(Enc& e) {
+    if (pc_pend.on) {
+      PostConv pc = pc_pend;
+      pc_pend.on = false;
+      post_conv(e, pc.X, pc.f32, pc.ST, pc.w, pc.add ? &pc.base : nullptr, pc.out, pc.app, T);
+    }
+    flush(e);
+  }
+  // ink_rowfuse: [pc -> P] [P -> blocks + copy_off] attnres(blocks, nb, P, Qw, Q) [-> O] [norms -> Y[q] (+ Yf)].
+  // The conv's state update goes to pend after the call (the caller's level must end first).
+  void rowfuse(Enc& e, const PostConv* pc, const BufRef& P, long copy_off, int nb, const BufRef& Qw, int Q,
+               const BufRef* O, const BufRef* gam, const BufRef* Y, const BufRef* Yf, int T) {
+    const bool f32 = pc && pc->f32;
+    InkFuse a{T, cfg.D, cfg.eps, nb, Q, max_tokens * cfg.D, max_tokens * cfg.D, pc ? 1 : 0, pc && pc->add ? 1 : 0,
+              pc ? pc->app : 0, cfg.napps(), (float)std::sqrt((double)(cfg.conv + 1)), (int)copy_off, O ? 1 : 0,
+              gam ? 1 : 0, Yf ? 1 : 0};
+    e.k(f32 ? "ink_rowfuse_f32" : "ink_rowfuse_b16").buf(0, pc ? pc->X : P).buf(1, pc ? pc->ST : P).buf(2, pc ? pc->w : P)
+        .buf(3, pc && pc->add ? pc->base : P).buf(4, P).buf(5, blocks).buf(6, Qw).buf(7, O ? *O : P).buf(8, rseq)
+        .buf(9, rloc).buf(10, sslot).buf(11, gam ? gam[0] : Qw).buf(12, gam && Q > 1 ? gam[1] : Qw)
+        .buf(13, gam && Q > 2 ? gam[2] : Qw).buf(14, Y ? Y[0] : P).buf(15, Y && Q > 1 ? Y[1] : P)
+        .buf(16, Y && Q > 2 ? Y[2] : P).buf(17, Yf ? *Yf : P).args(18, a);
+    e.groups(MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
+  }
+  void pend_state(const PostConv& pc) {
+    PostConv q = pc;
+    pend.push_back([this, q](Enc& e2) { conv_state(e2, q.X, q.f32, q.ST, cfg.D, cfg.D, q.app); });
   }
   void copyf(Enc& e, const BufRef& X, const BufRef& Y, int n) {
     e.k("ink_copy").buf(0, X).buf(1, Y).args(2, n);
@@ -342,18 +404,54 @@ struct Inkling {
     e.k(f32in ? "ink_conv_state_f32" : "ink_conv_state_b16").buf(0, X).buf(1, ST).buf(2, srow0).buf(3, sn).buf(4, sslot).args(5, a);
     e.threads(MTLSizeMake(C, S, 1), MTLSizeMake(256, 1, 1));
   }
+  // The conv itself; its state update (reads X, writes ST) is deferred to pend.
   void post_conv(Enc& e, const BufRef& X, bool f32in, const BufRef& ST, const BufRef& w, const BufRef* base,
                  const BufRef& O, int app, int T) {
     InkConv a{T, cfg.D, app, cfg.napps(), base ? 1 : 0, (float)std::sqrt((double)(cfg.conv + 1))};
     e.k(f32in ? "ink_post_conv_f32" : "ink_post_conv_b16").buf(0, X).buf(1, ST).buf(2, w).buf(3, base ? *base : O)
         .buf(4, O).buf(5, rseq).buf(6, rloc).buf(7, sslot).args(8, a);
     e.threads(MTLSizeMake(cfg.D, T, 1), MTLSizeMake(256, 1, 1));
-    conv_state(e, X, f32in, ST, cfg.D, cfg.D, app);
+    BufRef x = X, st = ST;
+    pend.push_back([this, x, f32in, st, app](Enc& e2) { conv_state(e2, x, f32in, st, cfg.D, cfg.D, app); });
   }
 
   // Experts: x bf16 [T][D] -> ymoe f32 [T][D] (weighted sum of the top-k outputs).
+  int gq_force = -1;  // tests: overrides INK_GQMV
+  // tests (ink_test gqreal): every gather_mv also runs ink_gqmv (gq_check) into chk_out and copies MLX's output to
+  // chk_ref, call after call (chk_n calls, chk_rows[i] x chk_N[i] bf16 each)
+  int gq_check = 0, chk_n = 0;
+  size_t chk_off = 0;
+  BufRef chk_out, chk_ref;
+  std::vector<int> chk_rows, chk_N;
   void gather_mv(Enc& e, const BufRef& x, int ldx, const Experts& W, const BufRef& lhs_, const BufRef& rhs, const BufRef& y, int B) {
+    if (gq_check && gq_force == 0) {
+      const int saved = gq_check;
+      gq_check = 0;
+      gq_force = saved;
+      gather_mv(e, x, ldx, W, lhs_, rhs, chk_out.at(chk_off * 2), B);
+      gq_force = 0;
+      gather_mv(e, x, ldx, W, lhs_, rhs, y, B);
+      gq_check = saved;
+      e.k("ink_copy").buf(0, y).buf(1, chk_ref.at(chk_off * 2)).args(2, B * W.N / 2);  // bf16 pairs as floats
+      e.threads(MTLSizeMake(B * W.N / 2, 1, 1), MTLSizeMake(256, 1, 1));
+      chk_off += (size_t)B * W.N;
+      chk_n++;
+      chk_rows.push_back(B);
+      chk_N.push_back(W.N);
+      return;
+    }
     char name[128];
+    // INK_GQMV = RPS * 10 + NSG: ink_gqmv (kernels/model/inkling_gqmv.metal: MLX's arithmetic, compile-time K, loads
+    // first; bit-equal to the MLX kernel below); 0 = MLX's fp_gather_qmv.
+    static const int gq_env = getenv("INK_GQMV") ? atoi(getenv("INK_GQMV")) : 0;
+    const int gq = gq_force >= 0 ? gq_force : gq_env;
+    if (gq && (W.K == 2304 || W.K == 1152)) {
+      const int rps = gq / 10, nsg = gq % 10;
+      snprintf(name, sizeof name, "ink_gqmv_k%d_b%d_r%d_s%d", W.K, W.fp4 ? 4 : 8, rps, nsg);
+      e.k(name).buf(0, W.w).buf(1, W.s).buf(2, W.gs).buf(3, x).buf(4, lhs_).buf(5, rhs).buf(6, y).args(7, W.N).args(8, ldx);
+      e.groups(MTLSizeMake(1, W.N / (rps * nsg), B), MTLSizeMake(32, nsg, 1));
+      return;
+    }
     snprintf(name, sizeof name, "%s_gather_qmv_bfloat16_t_gs_%d_b_%d%s", W.fp4 ? "nvfp4" : "mxfp8", W.fp4 ? 16 : 32,
              W.fp4 ? 4 : 8, W.fp4 ? "_hgs" : "");
     const int K = W.K, N = W.N, one = 1, bits = W.fp4 ? 4 : 8, gsz = W.fp4 ? 16 : 32;
@@ -410,32 +508,48 @@ struct Inkling {
     const bool boundary = l % blk == 0, msgs = y.loop && pass > 1;
     const size_t TD = (size_t)max_tokens * D * 4;
     const int nb_before = boundary ? l / blk : l / blk + 1;
-    if (boundary && !(l == 0)) copyf(e, h_in, blocks.at((size_t)(l / blk) * TD), T * D);
-    // attention inputs
+    // L1: the block copy, the attention-residual inputs, the messages (+ the previous layer's deferred conv state)
     BufRef aq = h_in, ak = h_in, av = h_in;
-    if (l > 0) {
-      attnres(e, blocks, nb_before, h_in, y.attn_q, y.global ? 3 : 1, aout, T);
-      aq = aout;
-      ak = y.global ? aout.at(TD) : aout;
-      av = y.global ? aout.at(2 * TD) : aout;
-    }
-    if (msgs) {
-      attnres(e, prev_blk, 1, prev_h, msgq.at((size_t)(l - cfg.core_start) * 4 * D * 4), 4, msg, T);
-      gate_mix(e, y.gq, aq, msg, gated, T);
-      gate_mix(e, y.gk, ak, msg.at(TD), gated.at(TD), T);
-      gate_mix(e, y.gv, av, msg.at(2 * TD), gated.at(2 * TD), T);
+    if (l > 0) { aq = aout; ak = y.global ? aout.at(TD) : aout; av = y.global ? aout.at(2 * TD) : aout; }
+    const bool shared = !y.global && !msgs;  // one normed input for q, k and v
+    const bool fused = fuse_on() && l > 0;     // L1 = one row kernel (+ the previous layer's post conv, + norms)
+    PostConv pc = pc_pend;
+    pc_pend.on = false;
+    if (!fused && pc.on) { pc_pend = pc; settle(e); pc.on = false; }
+    lvl(e, [&] {
+      if (fused) {
+        const BufRef gam[3] = {y.global ? y.q_norm : y.in_norm, y.k_norm, y.v_norm}, Y3[3] = {xq, xk, xv};
+        rowfuse(e, pc.on ? &pc : nullptr, h_in, boundary ? (long)(l / blk) * max_tokens * D : -1, nb_before, y.attn_q,
+                y.global ? 3 : 1, msgs ? &aout : nullptr, msgs ? nullptr : gam, msgs ? nullptr : Y3, nullptr, T);
+      } else {
+        if (boundary && !(l == 0)) copyf(e, h_in, blocks.at((size_t)(l / blk) * TD), T * D);
+        if (l > 0) attnres(e, blocks, nb_before, h_in, y.attn_q, y.global ? 3 : 1, aout, T);
+      }
+      if (msgs) attnres(e, prev_blk, 1, prev_h, msgq.at((size_t)(l - cfg.core_start) * 4 * D * 4), 4, msg, T);
+    });
+    if (pc.on) pend_state(pc);
+    if (msgs) {  // the q / k / v gates side by side, three levels
+      const Gate* G3[3] = {&y.gq, &y.gk, &y.gv};
+      const BufRef in3[3] = {aq, ak, av};
+      lvl(e, [&] { for (int k = 0; k < 3; k++) gate_cat(e, in3[k], msg.at(k * TD), k, T); });
+      lvl(e, [&] { for (int k = 0; k < 3; k++) gate_down(e, *G3[k], k, T); });
+      lvl(e, [&] { for (int k = 0; k < 3; k++) gate_mix3(e, *G3[k], in3[k], msg.at(k * TD), gated.at(k * TD), k, T); });
       aq = gated; ak = gated.at(TD); av = gated.at(2 * TD);
     }
-    const bool shared = !y.global && !msgs;  // one normed input for q, k and v
-    rmsnorm(e, aq, y.global ? y.q_norm : y.in_norm, xq, T);
-    if (!shared) {
-      rmsnorm(e, ak, y.global ? y.k_norm : y.in_norm, xk, T);
-      rmsnorm(e, av, y.global ? y.v_norm : y.in_norm, xv, T);
-    }
+    if (!fused || msgs) lvl(e, [&] {
+      rmsnorm(e, aq, y.global ? y.q_norm : y.in_norm, xq, T);
+      if (!shared) {
+        rmsnorm(e, ak, y.global ? y.k_norm : y.in_norm, xk, T);
+        rmsnorm(e, av, y.global ? y.v_norm : y.in_norm, xv, T);
+      }
+    });
     const int kvC = cfg.Hkv * cfg.Dh;
-    lin(e, xq, y.Wq, Gq, T, y.nq, D);
-    lin(e, shared ? xq : xk, y.Wk, Gk, T, y.nk, D);
-    lin(e, shared ? xq : xv, y.Wv, Gv, T, y.nk, D);
+    lvl(e, [&] {
+      lin(e, xq, y.Wq, Gq, T, y.nq, D);
+      lin(e, shared ? xq : xk, y.Wk, Gk, T, y.nk, D);
+      lin(e, shared ? xq : xv, y.Wv, Gv, T, y.nk, D);
+    });
+    e.phases_begin();  // L: q prep and the K / V convs (closed below)
     // q / relative states
     const int qcols = cfg.H * cfg.Dh;  // Wq rows: q [0, qcols), gate [qcols, 2 qcols), rel [2 qcols, + H Dr), sink
     InkQ qa{T, cfg.H, cfg.Dh, cfg.Dr, y.nq, 2 * qcols, cfg.thr_q, cfg.thr_r, cfg.alpha, cfg.n_floor, y.global ? 1 : 0};
@@ -450,58 +564,84 @@ struct Inkling {
           .buf(3, kv ? vc[app] : kc[app]).buf(4, rseq).buf(5, rpos).buf(6, rloc).buf(7, sslot).args(8, ka);
       e.groups(MTLSizeMake(cfg.Hkv, T, 1), MTLSizeMake(cfg.Dh, 1, 1));
     }
-    conv_state(e, Gk, false, st_k, kvC, y.nk, app);
-    conv_state(e, Gv, false, st_v, kvC, y.nk, app);
-    // attention
+    e.phases_end();
+    pend.push_back([this, kvC, &y, app](Enc& e2) {  // after the convs read the old state
+      conv_state(e2, Gk, false, st_k, kvC, y.nk, app);
+      conv_state(e2, Gv, false, st_v, kvC, y.nk, app);
+    });
+    // attention: two levels (split | q pack | tile, + the deferred conv states; then combine | NAX)
+    int ns = 0;
     if (n_srows) {
       int maxkeys = 1;
       for (int i = 0; i < n_srows; i++) {
         const int r = srows.ptr<int>()[i];
         maxkeys = std::max(maxkeys, y.global ? h_rpos[r] + 1 : std::min(cfg.window, h_rpos[r] + 1));
       }
-      const int ns = (maxkeys + kChunk - 1) / kChunk;
-      InkSplit sa{T, cfg.H, cfg.Hkv, cfg.Dh, cfg.Dr, cfg.rel_extent, y.global ? 0 : cfg.window, cap_of(l), ns, kChunk,
-                  1.f / std::sqrt((float)cfg.Dh)};
-      e.k("ink_attn_split").buf(0, qf).buf(1, rs).buf(2, y.projT).buf(3, kc[app]).buf(4, vc[app]).buf(5, apart)
-          .buf(6, rseq).buf(7, rpos).buf(8, sslot).args(9, sa).buf(10, srows);
-      e.groups(MTLSizeMake(cfg.Hkv, n_srows, ns), MTLSizeMake(32 * (cfg.H / cfg.Hkv), 1, 1));
-      InkComb2 ca{T, cfg.H, cfg.Dh, ns, y.nq, qcols, 2 * qcols + cfg.H * cfg.Dr};
-      e.k("ink_attn_combine").buf(0, apart).buf(1, Gq).buf(2, ob).args(3, ca).buf(4, srows);
-      e.groups(MTLSizeMake(cfg.H, n_srows, 1), MTLSizeMake(cfg.Dh, 1, 1));
+      ns = (maxkeys + kChunk - 1) / kChunk;
     }
-    // prefill blocks: NAX tiles (default on NAX GPUs; INK_ATTN=tile: the f32 simdgroup kernel). INK_QHL=0 rounds q to
-    // bf16 (as R1) instead of the hi/lo split.
     static const int nax_mode = [] {
       const char* v = getenv("INK_ATTN");
       return v && !strcmp(v, "tile") ? 0 : 1;
     }();
     static const bool qhl = !getenv("INK_QHL") || atoi(getenv("INK_QHL")) != 0;
-    if (n_tblocks && nax_mode && g.nax) {
-      const int qlo = qhl ? n_tblocks * cfg.Hkv * 48 * cfg.Dh : 0;
-      InkNax na{cfg.H, cfg.Hkv, cfg.Dh, cfg.Dr, cfg.rel_extent, y.global ? 0 : cfg.window, cap_of(l), y.nq, qcols,
-                2 * qcols + cfg.H * cfg.Dr, qlo, 1.f / std::sqrt((float)cfg.Dh)};
-      e.k("ink_q_pack").buf(0, qf).buf(1, qp).buf(2, tblocks).args(3, na);
-      e.groups(MTLSizeMake(cfg.Hkv, n_tblocks, 1), MTLSizeMake(256, 1, 1));
-      e.k(qhl ? "ink_attn_nax_qhl" : "ink_attn_nax").buf(0, qp).buf(1, rs).buf(2, y.projT).buf(3, Gq).buf(4, kc[app])
-          .buf(5, vc[app]).buf(6, ob).buf(7, rpos).buf(8, rseq).buf(9, sslot).buf(10, tblocks).args(11, na);
-      e.groups(MTLSizeMake(cfg.Hkv, n_tblocks, 1), MTLSizeMake(256, 1, 1));
-    } else if (n_tblocks) {
-      InkTile ta{cfg.H, cfg.Hkv, cfg.Dh, cfg.Dr, cfg.rel_extent, y.global ? 0 : cfg.window, cap_of(l), y.nq, qcols,
-                 2 * qcols + cfg.H * cfg.Dr, 1.f / std::sqrt((float)cfg.Dh)};
-      e.k("ink_attn_tile").buf(0, qf).buf(1, rs).buf(2, y.projT).buf(3, Gq).buf(4, kc[app]).buf(5, vc[app]).buf(6, ob)
-          .buf(7, rpos).buf(8, rseq).buf(9, sslot).buf(10, tblocks).args(11, ta);
-      e.groups(MTLSizeMake(cfg.Hkv, n_tblocks, 1), MTLSizeMake(192, 1, 1));
-    }
+    const bool nax = n_tblocks && nax_mode && g.nax;
+    const int qlo = qhl ? n_tblocks * cfg.Hkv * 48 * cfg.Dh : 0;
+    InkNax na{cfg.H, cfg.Hkv, cfg.Dh, cfg.Dr, cfg.rel_extent, y.global ? 0 : cfg.window, cap_of(l), y.nq, qcols,
+              2 * qcols + cfg.H * cfg.Dr, qlo, 1.f / std::sqrt((float)cfg.Dh)};
+    lvl(e, [&] {
+      if (n_srows) {
+      InkSplit sa{T, cfg.H, cfg.Hkv, cfg.Dh, cfg.Dr, cfg.rel_extent, y.global ? 0 : cfg.window, cap_of(l), ns, kChunk,
+                  1.f / std::sqrt((float)cfg.Dh)};
+      e.k("ink_attn_split").buf(0, qf).buf(1, rs).buf(2, y.projT).buf(3, kc[app]).buf(4, vc[app]).buf(5, apart)
+          .buf(6, rseq).buf(7, rpos).buf(8, sslot).args(9, sa).buf(10, srows);
+      e.groups(MTLSizeMake(cfg.Hkv, n_srows, ns), MTLSizeMake(32 * (cfg.H / cfg.Hkv), 1, 1));
+      }
+      if (nax) {
+        e.k("ink_q_pack").buf(0, qf).buf(1, qp).buf(2, tblocks).args(3, na);
+        e.groups(MTLSizeMake(cfg.Hkv, n_tblocks, 1), MTLSizeMake(256, 1, 1));
+      } else if (n_tblocks) {
+        InkTile ta{cfg.H, cfg.Hkv, cfg.Dh, cfg.Dr, cfg.rel_extent, y.global ? 0 : cfg.window, cap_of(l), y.nq, qcols,
+                   2 * qcols + cfg.H * cfg.Dr, 1.f / std::sqrt((float)cfg.Dh)};
+        e.k("ink_attn_tile").buf(0, qf).buf(1, rs).buf(2, y.projT).buf(3, Gq).buf(4, kc[app]).buf(5, vc[app]).buf(6, ob)
+            .buf(7, rpos).buf(8, rseq).buf(9, sslot).buf(10, tblocks).args(11, ta);
+        e.groups(MTLSizeMake(cfg.Hkv, n_tblocks, 1), MTLSizeMake(192, 1, 1));
+      }
+    });
+    // prefill blocks go to the NAX tiles by default on NAX GPUs (INK_ATTN=tile: the f32 simdgroup kernel); INK_QHL=0
+    // rounds q to bf16 (as R1) instead of the hi/lo split.
+    lvl(e, [&] {
+      if (n_srows) {
+        InkComb2 ca{T, cfg.H, cfg.Dh, ns, y.nq, qcols, 2 * qcols + cfg.H * cfg.Dr};
+        e.k("ink_attn_combine").buf(0, apart).buf(1, Gq).buf(2, ob).args(3, ca).buf(4, srows);
+        e.groups(MTLSizeMake(cfg.H, n_srows, 1), MTLSizeMake(cfg.Dh, 1, 1));
+      }
+      if (nax) {
+        e.k(qhl ? "ink_attn_nax_qhl" : "ink_attn_nax").buf(0, qp).buf(1, rs).buf(2, y.projT).buf(3, Gq).buf(4, kc[app])
+            .buf(5, vc[app]).buf(6, ob).buf(7, rpos).buf(8, rseq).buf(9, sslot).buf(10, tblocks).args(11, na);
+        e.groups(MTLSizeMake(cfg.Hkv, n_tblocks, 1), MTLSizeMake(256, 1, 1));
+      }
+    });
     lin(e, ob, y.Wo, op, T, D, qcols);
     // post-attention conv and the residual
-    post_conv(e, op, false, st_a, y.aconv, boundary ? nullptr : &h_in, resid, app, T);
-    // MLP input
-    attnres(e, blocks, l / blk + 1, resid, y.mlp_q, 1, mlp_in, T);
     BufRef mi = mlp_in;
-    if (msgs) { gate_mix(e, y.gm, mlp_in, msg.at(3 * TD), gated, T); mi = gated; }
-    rmsnorm(e, mi, y.post_norm, xm, T, &xmf);
+    if (fuse_on()) {  // post-attention conv + MLP attnres (+ the post norm) in one row kernel
+      PostConv pa{true, false, !boundary, op, st_a, y.aconv, h_in, resid, app};
+      lvl(e, [&] {
+        rowfuse(e, &pa, resid, -1, l / blk + 1, y.mlp_q, 1, msgs ? &mlp_in : nullptr, msgs ? nullptr : &y.post_norm,
+                msgs ? nullptr : &xm, msgs ? nullptr : &xmf, T);
+      });
+      pend_state(pa);
+      if (msgs) { gate_mix(e, y.gm, mlp_in, msg.at(3 * TD), gated, T); mi = gated; rmsnorm(e, mi, y.post_norm, xm, T, &xmf); }
+    } else {
+      post_conv(e, op, false, st_a, y.aconv, boundary ? nullptr : &h_in, resid, app, T);
+      // MLP input (+ the deferred post-attention conv state)
+      lvl(e, [&] { attnres(e, blocks, l / blk + 1, resid, y.mlp_q, 1, mlp_in, T); });
+      if (msgs) { gate_mix(e, y.gm, mlp_in, msg.at(3 * TD), gated, T); mi = gated; }
+      rmsnorm(e, mi, y.post_norm, xm, T, &xmf);
+    }
     moe(e, y, T);
-    post_conv(e, ymoe, true, st_m, y.mconv, &resid, h_out, app, T);
+    pc_pend = PostConv{true, true, true, ymoe, st_m, y.mconv, resid, h_out, app};  // run by the next layer or settle()
+    if (!fuse_on()) settle(e);
   }
 
   // ---- a step. Sequences s = 0..S-1 with rows [srow0[s], srow0[s] + sn[s]) of `tok`, starting at position p0[s],
@@ -555,9 +695,11 @@ struct Inkling {
       nx = (nx.buf == h0.buf && nx.off == h0.off) ? h1 : h0;
     };
     for (int l = 0; l < cfg.core_start; l++) run(l, 1);
+    settle(e);
     copyf(e, h, pre_h, T * D);
     for (int p = 1; p <= cfg.passes; p++) {
       if (p > 1) {
+        settle(e);
         copyf(e, blocks.at((size_t)(cfg.core_start / cfg.block + 1) * TD), prev_blk, T * D);
         copyf(e, h, prev_h, T * D);
         copyf(e, pre_h, h, T * D);
@@ -565,11 +707,17 @@ struct Inkling {
       for (int l = cfg.core_start; l < cfg.core_end; l++) run(l, p);
     }
     for (int l = cfg.core_end; l < cfg.L; l++) run(l, 1);
+    settle(e);  // the last layer's post conv and deferred states (nothing pending outlives a step)
     attnres(e, blocks, cfg.L / cfg.block, h, final_q, 1, mlp_in, T);
     rmsnorm(e, mlp_in, final_norm, fin_b, T);
     BufRef lg = out.buf ? out : logits;
-    for (size_t i = 0; i < out_rows.size(); i++) {
-      lin(e, fin_b.at((size_t)out_rows[i] * D * 2), unembed, lg.at(i * (size_t)cfg.Vu * 4), 1, cfg.Vu, D, true);
+    // the head: one GEMV over each run of consecutive output rows (ink_mv16 reads the 0.92 GB head once per 4 rows and
+    // computes every row alike, so the bits do not depend on the grouping)
+    for (size_t i = 0; i < out_rows.size();) {
+      size_t j = i + 1;
+      while (j < out_rows.size() && out_rows[j] == out_rows[j - 1] + 1) j++;
+      lin(e, fin_b.at((size_t)out_rows[i] * D * 2), unembed, lg.at(i * (size_t)cfg.Vu * 4), (int)(j - i), cfg.Vu, D, true);
+      i = j;
     }
     if (!out_rows.empty()) {
       InkCap ca{cfg.Vu, cfg.Vu, cfg.final_cap};
@@ -577,7 +725,22 @@ struct Inkling {
       e.threads(MTLSizeMake(cfg.Vu, out_rows.size(), 1), MTLSizeMake(256, 1, 1));
     }
   }
+  // One command buffer per step. INK_LEVELS=1 (default): a concurrent encoder with the dependency levels above;
+  // 0: the serial encoder (every dispatch ordered after the previous one). Same bits either way.
   void run(const std::vector<int>& out_rows, BufRef out = BufRef()) {
-    c.run([&](Enc& e) { encode(e, out_rows, out); });
+    static const bool levels = !getenv("INK_LEVELS") || atoi(getenv("INK_LEVELS")) != 0;
+    @autoreleasepool {
+      id<MTLCommandBuffer> cb = [g.queue commandBuffer];
+      Enc e(g, cb, levels);
+      encode(e, out_rows, out);
+      e.end();
+      if (c.gpu_time) {
+        double* acc = &c.gpu_s;
+        [cb addCompletedHandler:^(id<MTLCommandBuffer> b) { *acc += b.GPUEndTime - b.GPUStartTime; }];
+      }
+      [cb commit];
+      [cb waitUntilCompleted];
+      if (cb.error) { fprintf(stderr, "inkling: GPU error: %s\n", cb.error.localizedDescription.UTF8String); exit(1); }
+    }
   }
 };

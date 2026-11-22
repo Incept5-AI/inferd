@@ -119,4 +119,5 @@ clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framew
 # Inkling 2 Mini (branch inkling): its own metallib (inkling kernels, built without fast math, + MLX's NAX bf16 GEMM,
 # MLX's FP-quantized gathered kernels for the NVFP4 / MXFP8 experts and moe_sort / moe_gather) and the test tool.
 xcrun metal -std=metal4.0 -O3 -fno-fast-math -I src -c kernels/model/inkling.metal -o build/inkling.air
+xcrun metal -std=metal4.0 -O3 -I third_party/mlx -c kernels/model/inkling_gqmv.metal -o build/inkling_gqmv.air  # MLX's flags (bit-equal to fp_gather_qmv)
 gate/tools/build.sh  # the gate harness tools: qdump, inv_dump, spec_gtest (refactor P3/P4)

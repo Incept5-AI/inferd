@@ -28,3 +28,12 @@ struct InkTile { int H, Hkv, Dh, Dr, rel_extent, window, cap, ldg, gate_off, sin
 // NAX prefill attention (ink_attn_nax): blocks of up to 16 rows x the 3 query heads of a KV head = 48 packed rows.
 // qp: per block and KV head, Q packed transposed [Dh][48] bf16 (hi; then lo at + qlo elements when QHL).
 struct InkNax { int H, Hkv, Dh, Dr, rel_extent, window, cap, ldg, gate_off, sink_off, qlo; float scale; };
+// Fused row kernel (ink_rowfuse, IDEAS #26 fusion): [post conv -> P] [copy P to a block] attnres (Q queries over nb
+// blocks + P) [-> O] [RMS norm of each output with its gamma -> bf16 (+ f32 for the first)]. Same arithmetic as
+// ink_post_conv, ink_attnres and ink_rmsnorm run in sequence.
+struct InkFuse {
+  int T, D; float eps; int nb, Q, blk_stride, out_stride;  // attnres (as InkRow)
+  int conv, add, app, napps; float cdiv;                    // post conv: P = (add ? base : 0) + conv(X)
+  int copy_off;                                             // >= 0: also write P to blocks + copy_off floats
+  int write_o, norm, norm_f32;                              // outputs
+};

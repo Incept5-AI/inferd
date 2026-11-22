@@ -93,6 +93,68 @@ int main(int argc, char** argv) {
     if (stride) { f = fopen(argv[6], "wb"); fwrite(all.data(), 4, all.size(), f); fclose(f); }
     return 0;
   }
+  if (cmd == "gqcmp") {
+    // ink_test gqcmp MODEL [GQ=42]: MLX's fp_gather_qmv vs ink_gqmv on random bf16 inputs, 64 (row, expert) pairs, for
+    // layer 0 (NVFP4) and layer 20 (MXFP8), w13 (K 2304) and w2 (K 1152): outputs that differ and the max ulp distance.
+    const int gq = argc > 3 ? atoi(argv[3]) : 42, P = 64;
+    Inkling m(g, ck, 64, 1, 1, 64);
+    uint32_t st = 12345;
+    auto rnd = [&]() { st = st * 1664525u + 1013904223u; return (st >> 8) / 16777216.f; };
+    for (int i = 0; i < P * 2304; i++) {
+      const float v = (rnd() - 0.5f) * 4.f;
+      uint32_t u; memcpy(&u, &v, 4);
+      m.xs.ptr<uint16_t>()[i] = (uint16_t)(u >> 16);
+    }
+    for (int i = 0; i < P; i++) { m.idx.ptr<int>()[i] = (int)(rnd() * 128) % 128; m.iota.ptr<int>()[i] = i; }
+    for (int l : {0, 20})
+      for (int which = 0; which < 2; which++) {
+        const auto& W = which ? m.L[l].w2 : m.L[l].w13;
+        std::vector<uint16_t> out[2];
+        for (int v = 0; v < 2; v++) {
+          m.gq_force = v ? gq : 0;
+          m.c.run([&](Enc& e) { m.gather_mv(e, m.xs, W.K, W, m.iota, m.idx, m.ye, P); });
+          out[v].assign(m.ye.ptr<uint16_t>(), m.ye.ptr<uint16_t>() + (size_t)P * W.N);
+        }
+        int diff = 0, maxu = 0;
+        for (size_t i = 0; i < out[0].size(); i++)
+          if (out[0][i] != out[1][i]) { diff++; maxu = std::max(maxu, std::abs((int)(int16_t)out[0][i] - (int)(int16_t)out[1][i])); }
+        printf("layer %d %s (K %d, %s): %d of %zu outputs differ, max %d bf16 ulp\n", l, which ? "w2" : "w13", W.K,
+               W.fp4 ? "nvfp4" : "mxfp8", diff, out[0].size(), maxu);
+      }
+    return 0;
+  }
+  if (cmd == "gqreal") {
+    // ink_test gqreal MODEL TOKS [GQ=42]: prefill the first sequence, then 2 decode steps with every gather GEMV run
+    // by both MLX's kernel and ink_gqmv on the model's real activations; prints the calls whose outputs differ.
+    auto seqs = read_toks(argv[3]);
+    const int gq = argc > 4 ? atoi(argv[4]) : 42, npre = argc > 5 ? atoi(argv[5]) : 256, nst = argc > 6 ? atoi(argv[6]) : 2;
+    Inkling m(g, ck, 256, 1, 1, 1024);
+    m.chk_out = m.c.scratch((size_t)200 * 8 * 2304 * 2);
+    m.chk_ref = m.c.scratch((size_t)200 * 8 * 2304 * 2);
+    m.zero_slot(0);
+    const int n = std::min(npre, (int)seqs[0].size());
+    m.set_step(std::vector<int>(seqs[0].begin(), seqs[0].begin() + n), {0}, {n}, {0});
+    m.run({n - 1});
+    int bad_calls = 0;
+    for (int st = 0; st < nst; st++) {
+      m.gq_check = gq; m.gq_force = 0; m.chk_n = 0; m.chk_off = 0; m.chk_rows.clear(); m.chk_N.clear();
+      m.set_step({seqs[0][n + st]}, {n + st}, {1}, {0});
+      m.run({0});
+      m.gq_check = 0; m.gq_force = -1;
+      size_t off = 0;
+      for (int i = 0; i < m.chk_n; i++) {
+        const size_t cnt = (size_t)m.chk_rows[i] * m.chk_N[i];
+        const uint16_t* a = m.chk_ref.ptr<uint16_t>() + off; const uint16_t* b = m.chk_out.ptr<uint16_t>() + off;
+        int d = 0, maxu = 0, first = -1;
+        for (size_t k = 0; k < cnt; k++) if (a[k] != b[k]) { if (first < 0) first = (int)k; d++; maxu = std::max(maxu, std::abs((int)(int16_t)a[k] - (int)(int16_t)b[k])); }
+        if (d) { bad_calls++; printf("step %d call %d (N %d): %d of %zu differ, max %d ulp, first %d: mlx %04x ink %04x\n", st, i, m.chk_N[i], d, cnt, maxu, first, a[first], b[first]); }
+        off += cnt;
+      }
+      if (st < 2) printf("step %d: %d calls checked\n", st, m.chk_n);
+    }
+    printf("gqreal: %d calls differ\n", bad_calls);
+    return 0;
+  }
   if (cmd == "batch") {
     // ink_test batch MODEL TOKS CHUNK [NDEC]: every sequence prefilled alone (slot 0), then all together in shared steps
     // (one slot each, CHUNK rows per sequence per step), then NDEC decode steps of fixed tokens alone vs together. The
