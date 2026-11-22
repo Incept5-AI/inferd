@@ -157,7 +157,8 @@ struct DFlash2 : spec::BlockDrafter {
       // M6 68.1 vs 66.5 tok/s, 32/32 answers), and the served single-stream bar was +1-4% on both. DRAFT_VOCAB=0 restores
       // the full head. Drafter only: verification is unchanged.
       dv = knob::set(KN::DRAFT_VOCAB) ? knob::i(KN::DRAFT_VOCAB) : V == 248320 ? 98304 : 0;
-      tail_lo = knob::i(KN::DRAFT_TAIL, V == 248320 ? 248032 : V);  // Qwen3.5/3.8 specials from 248044 (tile-aligned)
+      // Qwen3.5/3.8 specials from 248044; the view must start on a weight tile (64 rows under WXA16T_64)
+      tail_lo = knob::i(KN::DRAFT_TAIL, V == 248320 ? (knob::i(KN::WXA16T_64) > 0 ? 248000 : 248032) : V);
       if (dv <= 0 || dv >= tail_lo || tail_lo > V) dv = 0;
       if (dv) {
         tlog = g.alloc((size_t)BT * (V - tail_lo) * 2);

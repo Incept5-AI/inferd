@@ -8,6 +8,12 @@
 #include "mlx/backend/metal/kernels/steel/gemm/loader.h"
 #include "mlx/backend/metal/kernels/quantized_nax.h"
 using namespace mlx::steel;
+// WXA16T_64: the weights are in 64-row tiles (2 KB group blocks; a 32-row tail tile with 1 KB blocks when N % 64 == 32).
+constant bool qmmt_t64 [[function_constant(41)]];
+constant bool qmmt_t64_v = is_function_constant_defined(qmmt_t64) && qmmt_t64;
+// tile-major scales / biases in the codes' tile order (WXA16T_STILE; always with the 64-row layout)
+constant bool qmmt_st [[function_constant(42)]];
+constant bool qmmt_st_v = (is_function_constant_defined(qmmt_st) && qmmt_st) || qmmt_t64_v;
 
 template <
     typename T,
@@ -50,6 +56,7 @@ struct TiledBlockLoader {
   const device uint8_t* src;
   const device T* scales;
   const device T* biases;
+  const int s_step;  // scale step per group (t64: the tile's row count)
 
   // tile-major codes: row n's group-g run of 32 bytes at ((n / 32 * kg + g) * 32 + n % 32) * 32 (q27-single)
   TiledBlockLoader(
@@ -60,20 +67,41 @@ struct TiledBlockLoader {
       threadgroup T* dst_,
       ushort simd_group_id [[simdgroup_index_in_threadgroup]],
       ushort simd_lane_id [[thread_index_in_simdgroup]],
-      const int y_col) thread
+      const int y_col,
+      const int N_ = 0) thread
       : src_ld(src_ld_),
-        tile_stride(1024),
+        tile_stride(qmmt_t64_v && y_col + n_reads * (simd_group_id * 32 + simd_lane_id) / BCOLS_PACKED < (N_ & ~63) ? 2048 : 1024),
         group_step_cnt(0),
         group_stride(BROWS* src_ld / group_size),
         thread_idx(simd_group_id * 32 + simd_lane_id),
         bi(n_reads* thread_idx / BCOLS_PACKED),
         bj((n_reads * thread_idx) % BCOLS_PACKED),
         dst(dst_ + bi * dst_ld + bj * pack_factor),
-        src(src_ + (size_t)((y_col + bi) / 32) * (src_ld / group_size) * 1024 + ((y_col + bi) % 32) * 32 +
-            bj * bytes_per_pack),
-        scales(scales_ + bi * src_ld / group_size),
-        biases(biases_ + bi * src_ld / group_size) {
+        src(src_ + row_off(y_col + bi, src_ld / group_size, N_) + bj * bytes_per_pack),
+        scales(scales_ + srow_off(y_col + bi, src_ld / group_size, N_) - (size_t)y_col * (src_ld / group_size)),
+        biases(biases_ + srow_off(y_col + bi, src_ld / group_size, N_) - (size_t)y_col * (src_ld / group_size)),
+        s_step(qmmt_t64_v ? (y_col + bi < (N_ & ~63) ? 64 : 32) : qmmt_st_v ? 32 : 1) {
     static_assert(BCOLS == group_size && group_size == 64 && bits == 4 && reduction_dim == 1, "tile-major: BK = group = 64, 4-bit");
+  }
+  // element offset of row n's group-0 scale (t64: tile-major scales, [(n / 64 * kg + g) * 64 + n % 64], tail [n64 * kg +
+  // g * 32 + n - n64]; else MLX's [n * kg + g])
+  static size_t srow_off(int n, int kg, int N) {
+    if (qmmt_t64_v) {
+      const int n64 = N & ~63;
+      if (n < n64) return (size_t)(n / 64) * kg * 64 + n % 64;
+      return (size_t)n64 * kg + (n - n64);
+    }
+    if (qmmt_st_v) return (size_t)(n / 32) * kg * 32 + n % 32;
+    return (size_t)n * kg;
+  }
+  // byte offset of row n's group-0 run
+  static size_t row_off(int n, int kg, int N) {
+    if (qmmt_t64_v) {
+      const int n64 = N & ~63;
+      if (n < n64) return (size_t)(n / 64) * kg * 2048 + (n % 64) * 32;
+      return (size_t)n64 * kg * 32 + (n - n64) * 32;
+    }
+    return (size_t)(n / 32) * kg * 1024 + (n % 32) * 32;
   }
 
   void load_unsafe() const thread {
@@ -123,8 +151,8 @@ struct TiledBlockLoader {
           biases++;
         }
       } else {
-        scales++;
-        biases++;
+        scales += s_step;
+        biases += s_step;
       }
     } else {
       scales += group_stride;
@@ -196,7 +224,7 @@ METAL_FUNC void qmmt_nax_tgp_impl(
   y += y_row * static_cast<int64_t>(N) + y_col;
 
   // Make the weight loader
-  loader_w_t loader_w(wl, scales, biases, LDW, Ws, simd_gid, simd_lid, y_col);
+  loader_w_t loader_w(wl, scales, biases, LDW, Ws, simd_gid, simd_lid, y_col, N);
 
   constexpr short SM = BM / WM;
   constexpr short SN = BN / WN;

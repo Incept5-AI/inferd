@@ -253,6 +253,14 @@ constexpr double kBig = 1e18;
   X(WXA16T_PTM, Experiment, None, Atoi, 0, "", 0, 64, "tile-major prefill: 0 = qmmt (MLX qmm with a tile-major loader, MLX bits); 16 = the decode tile; 32 / 64 = wxa16t row tiles (slow)") \
   X(WXA16T_V, Perf, None, Atoi, 6, "6 (22 Nov: 16-row linears M6 115.6 -> 104.1 ms, M5 Pro ~72 -> 66.7 ms per step at NSG 8; byte-identical)", 0, 15, "wxa16t variant for rows >= 3 (lever 2, same bits): 1 stage scale/bias/group sums in threadgroup memory, 2 two matmuls in flight, 8 four, 4 share the activation tile across the threadgroup; 0 = wxa16t_gemm") \
   X(WXA16T_VNSG, Perf, None, Atoi, 8, "", 0, 8, "tiles per threadgroup for the WXA16T_V variant (0: as WXA16_TILED)") \
+  X(WXA16T_64, Perf, None, Atoi, 0, "", 0, 1 << 30, "lever 1 (22 Nov): tile-major linears with at least this many output rows go in 64-row tiles and run 16 x 64 x 64 ops at every row count (same bits as the 32-row tiles); 0 off") \
+  X(WXA16T_STILE, Perf, None, Atoi, 8192, "8192 (22 Nov: M5 Pro all linears 1 / 16 rows 55.6 / 66.1 -> 54.1 / 61.4 ms, M6 98.6 / 103.8 -> 97.5 / 101.2; byte-identical)", 0, 1 << 30, "tile-major linears with at least this many output rows also get tile-major scales and biases (same values, same bits; a group's 32 scales on one cache line instead of 32); 0 off") \
+  X(WXA16T_SV, Perf, None, Atoi, 0, "0 on 16+ core GPUs (M5 Pro), else 4", 0, 14, "wxa16t variant for rows >= 3 on linears with tile-major scales (V bits as WXA16T_V; the staged epilogue bit is ignored)") \
+  X(WXA16T_SNSG, Perf, None, Atoi, 4, "4 on 16+ core GPUs, else 8", 1, 8, "tiles per threadgroup for that variant") \
+  X(WXA16T_64ROWS, Perf, None, Atoi, 3, "", 1, 1 << 20, "64-row-tile linears take 64-column ops from this many rows (fewer: 32-column ops on each half tile)") \
+  X(WXA16T_V64, Perf, None, Atoi, 4, "", 0, 6, "wxa16t variant on 64-row tiles (every row count): 0 plain, 2 two matmuls in flight, 4 shared activation tile, 6 both") \
+  X(WXA16T_NSG64, Perf, None, Atoi, 4, "", 2, 8, "64-row tiles per threadgroup (2 / 4 / 8)") \
+  X(WXA16T_RMAX, Perf, None, Atoi, 16, "", 16, 64, "tile-major linears run wxa16t (row-invariant bits) up to this many rows (16-row tiles side by side); above it qmmt (MLX qmm bits)") \
   X(WXA16T_PNSG, Experiment, None, Atoi, 4, "", 4, 8, "tile-major prefill: simdgroups (tiles) per threadgroup") \
   X(WXA16_SPLIT, Perf, None, Atoi, -1, "", -1, 16, "wxa16 split-K: -1 by shape (tiles < 3 x cores), else forced") \
   X(QMV_MAX, Perf, None, Atoi, 2, "", -kBig, kBig, "rows up to which qmv4/qmv8 run (R >= 4 spills registers)") \

@@ -272,6 +272,8 @@ struct Checkpoint {
 struct QLinear {
   BufRef wq, s, b;
   int ldk = 0;     // a K-slice view (kslice_of): the full matrix's row length (MLX qmm only); 0 = K
+  bool stile = false;    // WXA16T_STILE / WXA16T_64: scales and biases tile-major in the codes' tile order
+  bool t64 = false;      // WXA16T_64: tile-major in 64-row tiles (a 32-row tail tile when N % 64 == 32)
   bool tiled = false;    // WXA16_TILED (prototype): 4-bit codes moved tile-major (kernels/linear/wxa16.metal); only wxa16t reads them
   bool flipped = false;  // W4A8/W8A8: values flipped in place to signed (4-bit q ^ 8, 8-bit q ^ 0x80); readers flip back
   BufRef r8, r8s;  // PF8 (large prefill steps): Hadamard-rotated int8 copy [N][K] and its per-row scales (kernels/linear/pf8.metal)
@@ -348,6 +350,10 @@ inline void add_stile(Gpu& g, QLinear& q, bool native_groups = false) {
 
 // Output rows [lo, lo + n) of a linear, sharing its buffers (a view: nothing is copied or flipped again).
 inline QLinear rows_of(const QLinear& q, int lo, int n) {
+  if (q.tiled && (lo % (q.t64 ? 64 : 32) || (n % (q.t64 ? 64 : 32) && lo + n != q.N))) {
+    fprintf(stderr, "rows_of: rows [%d, %d) of a %d-row tile-major linear are not tile-aligned\n", lo, lo + n, q.t64 ? 64 : 32);
+    exit(1);
+  }
   QLinear r = q;
   r.nsegs = 0;  // a row view has no native-width copy
   r.N = n;

@@ -248,14 +248,27 @@ WXT(0, 8) WXT(1, 8) WXT(2, 8) WXT(3, 8)
 //      the NSG tiles (each simdgroup otherwise re-reads 2 KB of A per 1 KB weight block);
 //   8: four groups' matmuls in flight before their epilogues (with 2: GC = 8 groups per chunk).
 // grid (ceil(M/16), ceil(N/32 / NSG), S), 32 * NSG threads.
-template <int MODE, int NSG, int V>
+// TN 64 (lever 1, 22 Nov): 16 x 64 x 64 ops on the 64-row tile layout (WXA16T_64: a tensor's rows in 64-row tiles,
+// tile T's group-g block of 2 KB at (T * kg + g) * 2048, row r of it at r * 32; when N % 64 == 32 the last 32 rows form
+// one 32-row tile at the same place a 64-row tile would start, with 1 KB blocks). The op computes every element with
+// the bits of the 16 x 32 x 64 op (micro op64: 0 of 2.4 M outputs differ on M5 Max / M5 Pro / M6, wide-range bf16), so
+// TN does not change a row's bits; it only issues half the ops (M5 Pro 16-row gate_up 517 -> 376 us).
+// Function constants (pso_fc): 41 = the codes are in 64-row tiles (a TN 32 simdgroup then reads one half of a 64-row
+// block: 1 KB at +0 or +1 KB, group stride 2 KB); 42 = scales / biases tile-major in the codes' tile order. Neither
+// changes a value or the arithmetic order, only addresses.
+constant bool wx_l64_fc [[function_constant(41)]];
+constant bool wx_st_fc [[function_constant(42)]];
+constant bool wx_l64 = is_function_constant_defined(wx_l64_fc) && wx_l64_fc;
+constant bool wx_st = is_function_constant_defined(wx_st_fc) && wx_st_fc;
+template <int MODE, int NSG, int V, int TN = 32>
 kernel void wxa16t_v(device const bfloat* A [[buffer(0)]], device const uchar* Wq [[buffer(1)]],
                      device const bfloat* S [[buffer(2)]], device const bfloat* B [[buffer(3)]],
                      device const float* XS [[buffer(5)]], device void* Cv [[buffer(6)]],
                      constant Wxa16Args& p [[buffer(7)]], uint3 tg [[threadgroup_position_in_grid]],
                      uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
   constexpr bool STG = V & 1, PAIR = V & 2, TGA = V & 4, QUAD = V & 8;
-  constexpr int TN = 32, TM = 16, GC = QUAD && PAIR ? 8 : 4, AP = GC * G + 8;  // A pitch (bf16), padded
+  static_assert(TN == 32 || !STG, "the staged epilogue is laid out for 32 columns");
+  constexpr int TM = 16, GC = QUAD && PAIR ? 8 : 4, AP = GC * G + 8;  // A pitch (bf16), padded
   constexpr int NP = QUAD ? 4 : PAIR ? 2 : 1;
   threadgroup float ep[STG ? NSG : 1][STG ? GC : 1][80];      // [0,32) scale, [32,64) bias, [64,80) group sums
   threadgroup bfloat As[TGA ? TM : 1][TGA ? AP : 1];
@@ -267,7 +280,21 @@ kernel void wxa16t_v(device const bfloat* A [[buffer(0)]], device const uchar* W
   auto tA = tensor<device bfloat, DT2, tensor_inline>((device bfloat*)A, DT2(K, M));
   constexpr auto desc = matmul2d_descriptor(TM, TN, G, false, true, false);
   matmul2d<desc, execution_simdgroups<1>> op;
-  device const uchar* wt = Wq + (size_t)(act ? t : 0) * kg * 1024;
+  const int tr = act ? min(TN, N - n0) : TN;  // rows in this tile (TN 64: the last tile may hold 32)
+  // Codes: base and group stride of this simdgroup's rows. Scales (tile-major, wx_st): base and group stride in
+  // elements; a group's TN values sit on 1-2 cache lines instead of TN (MLX's [N][kg] rows; the separate scale and
+  // bias rows made a 16-row 64-column op ~13% slower, micro op64 e1/e3/e5).
+  size_t wb, sb;
+  int ws, ss;
+  {
+    const int n64 = wx_l64 ? N & ~63 : 0;
+    if (wx_l64 && n0 < n64) wb = (size_t)(n0 / 64) * kg * 2048 + (n0 % 64) * 32, ws = 2048, sb = (size_t)(n0 / 64) * kg * 64 + n0 % 64, ss = 64;
+    else if (wx_l64) wb = (size_t)n64 * kg * 32, ws = 1024, sb = (size_t)n64 * kg, ss = 32;  // the 32-row tail tile
+    else wb = (size_t)(n0 / 32) * kg * 1024, ws = 1024, sb = (size_t)(n0 / 32) * kg * 32, ss = 32;
+  }
+  device const uchar* wt = Wq + wb;
+  device const bfloat* St = S + (wx_st ? sb : 0);
+  device const bfloat* Bt = B + (wx_st ? sb : 0);
   using AT = metal::conditional_t<TGA, tensor<threadgroup bfloat, DT2, tensor_inline>, decltype(tA.slice(0, 0))>;
   using WT = tensor<device uint4b_format, DT2, tensor_inline>;
   auto pa = op.template get_destination_cooperative_tensor<AT, WT, float>();
@@ -276,11 +303,11 @@ kernel void wxa16t_v(device const bfloat* A [[buffer(0)]], device const uchar* W
   auto pd = op.template get_destination_cooperative_tensor<AT, WT, float>();
   auto acc = op.template get_destination_cooperative_tensor<AT, WT, float>();
   const int cap = acc.get_capacity();
-  int nn[64], mm[64];
+  int nn[TN == 64 ? 32 : 64], mm[TN == 64 ? 32 : 64];
   for (uint16_t i = 0; i < cap; ++i) {
     acc[i] = 0;
     auto ix = acc.get_multidimensional_index(i);
-    nn[i] = STG ? ix[0] : min(n0 + ix[0], N - 1) * kg;   // STG: the column / row inside the tile
+    nn[i] = STG ? ix[0] : wx_st ? min(int(ix[0]), tr - 1) : min(n0 + ix[0], N - 1) * kg;  // STG: the column inside the tile
     mm[i] = STG ? ix[1] : min(m0 + ix[1], M - 1) * kg;
   }
   auto amat = [&](int g, int j) {
@@ -292,6 +319,8 @@ kernel void wxa16t_v(device const bfloat* A [[buffer(0)]], device const uchar* W
       float sw, bw, xs;
       if constexpr (STG) {
         sw = ep[sg][j][nn[i]], bw = ep[sg][j][32 + nn[i]], xs = ep[sg][j][64 + mm[i]];
+      } else if (wx_st) {
+        sw = float(St[g * ss + nn[i]]), bw = float(Bt[g * ss + nn[i]]), xs = XS[mm[i] + g];
       } else {
         sw = float(S[nn[i] + g]), bw = float(B[nn[i] + g]), xs = XS[mm[i] + g];
       }
@@ -312,7 +341,7 @@ kernel void wxa16t_v(device const bfloat* A [[buffer(0)]], device const uchar* W
           *(threadgroup uint4*)(&As[r][c * 8]) = x;
         }
       }
-      if constexpr (STG) {
+      if constexpr (STG) {  // (row-major scales only: the host never sets wx_st with V & 1)
         const int nl = min(n0 + int(lane), N - 1) * kg, ml = min(m0 + int(lane % 16), M - 1) * kg;
         for (int j = 0; j < ng; j++) {
           ep[sg][j][lane] = float(S[nl + gc + j]);
@@ -327,9 +356,14 @@ kernel void wxa16t_v(device const bfloat* A [[buffer(0)]], device const uchar* W
     for (int j = 0; j < ng; j += NP) {
       const int g = gc + j, nj = min(NP, ng - j);
       auto run1 = [&](int jj, thread auto& part) {
-        WT w((device uchar*)(wt + (size_t)(g + jj) * 1024), DT2(G, TN));
         auto ma = amat(g + jj, j + jj);
-        op.run(ma, w, part);
+        if (TN == 32 || tr == TN) {  // compile-time extents: a runtime column count made the op slower (M5 Pro)
+          WT w((device uchar*)(wt + (size_t)(g + jj) * ws), DT2(G, TN));
+          op.run(ma, w, part);
+        } else {  // the 32-row tail tile of a 64-row layout
+          WT w((device uchar*)(wt + (size_t)(g + jj) * ws), DT2(G, 32));
+          op.run(ma, w, part);
+        }
       };
       run1(0, pa);
       if (NP > 1 && nj > 1) run1(1, pb);
@@ -359,7 +393,56 @@ kernel void wxa16t_v(device const bfloat* A [[buffer(0)]], device const uchar* W
       device void*, constant Wxa16Args&, uint3, uint, uint);
 #define WXTV4(NSG, V) WXTV(0, NSG, V) WXTV(1, NSG, V) WXTV(2, NSG, V) WXTV(3, NSG, V)
 #define WXTVN(V) WXTV4(1, V) WXTV4(2, V) WXTV4(4, V) WXTV4(8, V)
-WXTVN(1) WXTVN(2) WXTVN(3) WXTVN(4) WXTVN(5) WXTVN(6) WXTVN(7) WXTVN(8) WXTVN(10) WXTVN(12) WXTVN(14)
+WXTVN(0) WXTVN(1) WXTVN(2) WXTVN(3) WXTVN(4) WXTVN(5) WXTVN(6) WXTVN(7) WXTVN(8) WXTVN(10) WXTVN(12) WXTVN(14)
+#define WXTV64(MODE, NSG, V)                                                                                            \
+  template [[host_name("w4a16t64_s" #NSG "_m" #MODE "_v" #V)]] kernel void wxa16t_v<MODE, NSG, V, 64>(                 \
+      device const bfloat*, device const uchar*, device const bfloat*, device const bfloat*, device const float*,  \
+      device void*, constant Wxa16Args&, uint3, uint, uint);
+#define WXTV64M(NSG, V) WXTV64(0, NSG, V) WXTV64(1, NSG, V) WXTV64(2, NSG, V) WXTV64(3, NSG, V)
+#define WXTV64N(V) WXTV64M(2, V) WXTV64M(4, V) WXTV64M(8, V)
+WXTV64N(0) WXTV64N(2) WXTV64N(4) WXTV64N(6)
+// tile_repack_s64: scales or biases ([N][kg] bf16) into the same tile order: element (n, g) at ((n / 64) * kg + g) * 64 +
+// n % 64, or n64 * kg + g * 32 + (n - n64) in the 32-row tail tile. grid: N * kg threads.
+// tile_repack_s32 (l64 = 0): the 32-row order, (n, g) at ((n / 32) * kg + g) * 32 + n % 32.
+struct RepackSArgs { uint N, K, l64; };
+kernel void tile_repack_s64(device const ushort* src [[buffer(0)]], device ushort* dst [[buffer(1)]],
+                            constant RepackSArgs& p [[buffer(2)]], uint gid [[thread_position_in_grid]]) {
+  const uint kg = p.K / 64, n64 = p.l64 ? p.N & ~63u : 0;
+  if (!p.l64) {
+    if (gid >= p.N * kg) return;
+    const uint blk = gid / 32;
+    dst[gid] = src[(size_t)(blk / kg * 32 + gid % 32) * kg + blk % kg];
+    return;
+  }
+  if (gid >= p.N * kg) return;
+  uint n, g;
+  if (gid < n64 * kg) {
+    const uint blk = gid / 64;
+    n = blk / kg * 64 + gid % 64, g = blk % kg;
+  } else {
+    const uint v = gid - n64 * kg;
+    n = n64 + v % 32, g = v / 32;
+  }
+  dst[gid] = src[(size_t)n * kg + g];
+}
+// tile_repack64: the 64-row tile layout above from a copy in MLX layout. grid: N * K / 32 threads (16 B each).
+kernel void tile_repack64(device const uint4* src [[buffer(0)]], device uint4* dst [[buffer(1)]],
+                          constant RepackArgs& p [[buffer(2)]], uint gid [[thread_position_in_grid]]) {
+  const uint kg = p.K / 64, total = p.N * p.K / 32, n64 = p.N & ~63u;
+  if (gid >= total) return;
+  const uint part = gid & 1;
+  const uint tail0 = n64 * kg * 2;  // first 16-byte vector of the 32-row tail tile
+  uint n, g;
+  if (gid < tail0) {
+    const uint c = (gid >> 1) & 63, blk = gid >> 7, t = blk / kg;
+    g = blk % kg, n = t * 64 + c;
+  } else {
+    const uint v = gid - tail0, c = (v >> 1) & 31;
+    g = v >> 6, n = n64 + c;
+  }
+  dst[gid] = src[(size_t)n * kg * 2 + g * 2 + part];
+}
+
 // copy_u4 (the tiled repack copy) lives in kernels/common/core.metal, shared with MID_SNAP (same metallib).
 
 // Prefill row tiles on the tile-major layout (TM 32 / 64 rows per simdgroup; the weight block is read once per row tile).

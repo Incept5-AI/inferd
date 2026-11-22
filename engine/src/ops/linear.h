@@ -412,7 +412,9 @@ struct LinearOps : route::RoutePolicy {
     for (QLinear* q : ws) if (q->bits == 4 && !q->flipped && !q->ldk && q->K % 64 == 0 && q->N % 32 == 0) mx = std::max(mx, (size_t)q->N * q->K / 2);
     if (!mx) return;
     BufRef tmpw = g.alloc(mx);
-    int n = 0;
+    const int t64_min = knob::i(KN::WXA16T_64);
+    const int stile_min = knob::i(KN::WXA16T_STILE);
+    int n = 0, n64 = 0;
     for (QLinear* q : ws) {
       if (q->bits != 4 || q->flipped || q->ldk || q->K % 64 || q->N % 32 || q->tiled) continue;
       id<MTLCommandBuffer> cb = [g.queue commandBuffer];
@@ -421,16 +423,29 @@ struct LinearOps : route::RoutePolicy {
       e.k("copy_u4").buf(0, q->wq).buf(1, tmpw).args(2, nv);
       e.threads(S3(nv), S3(256));
       struct { uint32_t N, K; } ra{(uint32_t)q->N, (uint32_t)q->K};
-      e.k("tile_repack").buf(0, tmpw).buf(1, q->wq).args(2, ra);
+      q->t64 = t64_min > 0 && q->N >= t64_min;
+      e.k(q->t64 ? "tile_repack64" : "tile_repack").buf(0, tmpw).buf(1, q->wq).args(2, ra);
       e.threads(S3(nv), S3(256));
+      q->stile = q->t64 || (stile_min > 0 && q->N >= stile_min);
+      if (q->stile) {  // scales and biases tile-major too (read by wxa16t_v and qmmt with function constant 42)
+        const uint32_t ns = (uint32_t)((size_t)q->N * (q->K / 64)), nsv = ns / 8;
+        struct { uint32_t N, K, l64; } rs{(uint32_t)q->N, (uint32_t)q->K, q->t64};
+        for (BufRef* sb : {&q->s, &q->b}) {
+          e.k("copy_u4").buf(0, *sb).buf(1, tmpw).args(2, nsv);
+          e.threads(S3(nsv), S3(256));
+          e.k("tile_repack_s64").buf(0, tmpw).buf(1, *sb).args(2, rs);
+          e.threads(S3(ns), S3(256));
+        }
+      }
       e.end();
       [cb commit];
       [cb waitUntilCompleted];
       q->tiled = true;
-      n++;
+      n++, n64 += q->t64;
     }
     g.release(tmpw.buf);
-    fprintf(stderr, "inferd: WXA16_TILED: %d linears moved tile-major (scratch %.2f GiB, released)\n", n, mx / 1073741824.0);
+    fprintf(stderr, "inferd: WXA16_TILED: %d linears moved tile-major, %d of them in 64-row tiles (scratch %.2f GiB, released)\n", n,
+            n64, mx / 1073741824.0);
   }
   void wxa16t(Enc& e, const BufRef& A, const QLinear& W, const BufRef& C, int M, int mode) {
     const int kg = W.K / 64;
@@ -441,13 +456,13 @@ struct LinearOps : route::RoutePolicy {
     struct { int M, K; } xa{M, W.K};
     e.k("wxa16_xsum").buf(0, A).buf(1, wxp_xs).args(2, xa);
     e.threads(S3(kg * 32, M), S3(256));
-    static const int ptm = knob::i(KN::WXA16T_PTM), pnsg = knob::i(KN::WXA16T_PNSG);
-    if (M > 16 && ptm == 0) {  // qmmt: MLX's qmm arithmetic, tile-major loader (same bits as mlx_qmm_b4 at this bm)
+    static const int ptm = knob::i(KN::WXA16T_PTM), pnsg = knob::i(KN::WXA16T_PNSG), rmax = knob::i(KN::WXA16T_RMAX);
+    if (M > rmax && ptm == 0) {  // qmmt: MLX's qmm arithmetic, tile-major loader (same bits as mlx_qmm_b4 at this bm)
       const int bm = M <= 32 ? 32 : 64;
       char qn[40];
       snprintf(qn, sizeof qn, "qmmt_b4_bm%d_al%s", bm, W.N % 64 == 0 ? "true" : "false");
       const BufRef& out = mode == 1 ? tmp : C;
-      e.k(g.pso_fc(qn, {{40, false}})).buf(0, W.wq).buf(1, W.s).buf(2, W.b).buf(3, A).buf(4, out).args(5, W.K).args(6, W.N).args(7, M);
+      e.k(g.pso_fc(qn, {{40, false}, {41, W.t64}, {42, W.stile}})).buf(0, W.wq).buf(1, W.s).buf(2, W.b).buf(3, A).buf(4, out).args(5, W.K).args(6, W.N).args(7, M);
       e.groups(S3((W.N + 63) / 64, (M + bm - 1) / bm), S3(128));
       if (mode == 1) {
         ActArgs aa{W.N};
@@ -456,7 +471,8 @@ struct LinearOps : route::RoutePolicy {
       }
       return;
     }
-    if (M > 16 && ptm > 16) {  // prefill-sized steps: larger row tiles (bits differ from the 16-row tile; prefill only)
+    if (M > rmax && ptm > 16) {
+      if (W.t64 || W.stile) { fprintf(stderr, "wxa16t: WXA16T_PTM row tiles read 32-row tiles with MLX scales only\n"); exit(1); }  // prefill-sized steps: larger row tiles (bits differ from the 16-row tile; prefill only)
       const int TM = ptm >= 64 ? 64 : 32, PN = pnsg >= 8 ? 8 : 4, ptg = (W.N / 32 + PN - 1) / PN;
       struct { int M, N, K, gps, split; } pa{M, W.N, W.K, kg, 1};
       char pn[32];
@@ -468,10 +484,22 @@ struct LinearOps : route::RoutePolicy {
     // Rows >= 3 (verify blocks) may take a restructured variant (WXA16T_V / WXA16T_VNSG): every variant and every NSG
     // computes each output element with the same op shape, group order and epilogue, so the choice may depend on M
     // without changing a row's bits (byte-checked). The split count below uses the NSG-2 tile count, never NSG.
+    // 17..WXA16T_RMAX rows: 16-row tiles side by side (grid.x), every row with the same bits as a 1-row step.
     static const int wxv = knob::i(KN::WXA16T_V), vnsg = knob::i(KN::WXA16T_VNSG);
-    const int v = M >= 3 ? wxv : 0;
-    const int NSG = v > 0 && vnsg > 0 ? vnsg : wx_tiled >= 8 ? 8 : wx_tiled >= 4 ? 4 : wx_tiled >= 2 ? 2 : 1;
-    const int tgs = (W.N / 32 + NSG - 1) / NSG;
+    static const int v64 = knob::i(KN::WXA16T_V64), nsg64 = knob::i(KN::WXA16T_NSG64), rows64 = knob::i(KN::WXA16T_64ROWS);
+    // 64-row layout (WXA16T_64 linears): rows >= WXA16T_64ROWS take 16 x 64 x 64 ops (wxa16t_v<.., 64>), fewer rows
+    // 16 x 32 x 64 ops on each half of a 64-row block (more simdgroups for the bandwidth-bound 1-row step). Tile-major
+    // scales (stile) need wxa16t_v (V without the staged epilogue). Neither choice changes a row's bits.
+    // Tile-major scales (wide linears, WXA16T_STILE): two matmuls in flight without the shared activation tile is best
+    // there (M5 Pro 16 rows: gate_up 0.462 -> 0.422 ms, gdn.in_proj 0.237 -> 0.213); the narrow (N = 5120) linears keep
+    // MLX's scale rows and V 6 / NSG 8 (tile-major scales made down 0.193 -> 0.202 ms at 1 row).
+    // M6 (10 cores, already ~1.05x a 1-row pass at 16 rows): V 4 / NSG 8, 103.8 -> 101.2 ms; V 0 103.1
+    static const int sv = knob::set(KN::WXA16T_SV) ? knob::i(KN::WXA16T_SV) : g.cores >= 16 ? 0 : 4;
+    static const int snsg = knob::set(KN::WXA16T_SNSG) ? knob::i(KN::WXA16T_SNSG) : g.cores >= 16 ? 4 : 8;
+    const bool tn64 = W.t64 && M >= rows64, vk = W.stile || W.t64;
+    const int v = tn64 ? v64 : M >= 3 ? (vk ? sv & ~1 : wxv) : 0;
+    const int NSG = tn64 ? nsg64 : v > 0 && vk ? snsg : v > 0 && vnsg > 0 ? vnsg : wx_tiled >= 8 ? 8 : wx_tiled >= 4 ? 4 : wx_tiled >= 2 ? 2 : 1;
+    const int tgs = ((tn64 ? (W.N + 63) / 64 : W.N / 32) + NSG - 1) / NSG;
     const int tgs2 = (W.N / 32 + 1) / 2;  // the split rule's tile count (as at NSG 2), independent of the variant
     int S = 1;  // by shape only
     if (wx_split >= 0) S = wx_split > 1 && kg % wx_split == 0 && W.N <= kSplitMaxN ? wx_split : 1;
@@ -484,9 +512,12 @@ struct LinearOps : route::RoutePolicy {
     if (S > 1 && S * M > kSplitRows) S = 1;  // (prefill-sized M: no split; changes bits only between M classes > 64)
     struct { int M, N, K, gps, split; } a{M, W.N, W.K, kg / S, S};
     char name[32];
-    if (v > 0) snprintf(name, sizeof name, "w4a16t_s%d_m%d_v%d", NSG, S > 1 ? 3 : mode, v);
+    if (tn64) snprintf(name, sizeof name, "w4a16t64_s%d_m%d_v%d", NSG, S > 1 ? 3 : mode, v);
+    else if (v > 0 || vk) snprintf(name, sizeof name, "w4a16t_s%d_m%d_v%d", NSG, S > 1 ? 3 : mode, v);
     else snprintf(name, sizeof name, "w4a16t_s%d_m%d", NSG, S > 1 ? 3 : mode);
-    e.k(name).buf(0, A).buf(1, W.wq).buf(2, W.s).buf(3, W.b).buf(5, wxp_xs).buf(6, S > 1 ? splitk : C).args(7, a);
+    // wxa16t_v declares function constants 41 / 42, so it must be specialised even when both are false
+    auto pso = tn64 || v > 0 || vk ? g.pso_fc(name, {{41, W.t64}, {42, W.stile}}) : g.pso(name);
+    e.k(pso).buf(0, A).buf(1, W.wq).buf(2, W.s).buf(3, W.b).buf(5, wxp_xs).buf(6, S > 1 ? splitk : C).args(7, a);
     e.groups(S3((M + 15) / 16, tgs, S), S3(32 * NSG));
     if (S > 1) {
       ReduceArgs ra{M, W.N, S, mode == 1};
