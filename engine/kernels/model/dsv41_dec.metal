@@ -607,7 +607,10 @@ kernel void ds_markov(device const float* lg [[buffer(0)]], device const int* ca
 // 256 threads. prev = anchor (i = 0) or drafts[i - 1]; for every id c of this threadgroup's chunk,
 // z_c = lg[i, c] + <mhead[c], membed[prev]> (one simdgroup per id: 8 bf16 a lane, simd_sum), best (z, id) with ties to
 // the lower id -> pv[p], pi[p]; ds_argmax_fin then writes drafts[i]. Drafter only (never the target's output).
-struct DsMarkovFullArgs { int V, P, chunk, row; };
+// fuse (DS_DSPARK_MKFUSE): row i's partials go to pv/pi + i * P, and for i > 0 every threadgroup first reduces row
+// i - 1's P partials itself (the same total order as ds_argmax_fin: larger z, ties to the lower id, so the same pick
+// whatever the reduction order) and threadgroup 0 writes drafts[i - 1]: one ds_argmax_fin for the last row only.
+struct DsMarkovFullArgs { int V, P, chunk, row, fuse; };
 kernel void ds_markov_part(device const float* lg [[buffer(0)]], device const bfloat* mhead [[buffer(1)]],
                            device const bfloat* membed [[buffer(2)]], device const int* anchor [[buffer(3)]],
                            device const int* drafts [[buffer(4)]], device float* pv [[buffer(5)]], device int* pi [[buffer(6)]],
@@ -615,7 +618,26 @@ kernel void ds_markov_part(device const float* lg [[buffer(0)]], device const bf
                            uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
                            uint lane [[thread_index_in_simdgroup]]) {
   constexpr int R = 256;
-  const int prev = a.row == 0 ? anchor[0] : drafts[a.row - 1];
+  threadgroup float tv[8];
+  threadgroup int ti[8];
+  int prev;
+  if (a.fuse && a.row > 0) {
+    device const float* qv = pv + (size_t)(a.row - 1) * a.P;
+    device const int* qi = pi + (size_t)(a.row - 1) * a.P;
+    float v = -INFINITY;
+    int i = 0x7fffffff;
+    for (int q = (int)tid; q < a.P; q += 256) ds_best(v, i, qv[q], qi[q]);
+    for (int o = 16; o > 0; o >>= 1) ds_best(v, i, simd_shuffle_xor(v, o), simd_shuffle_xor(i, o));
+    if (lane == 0) { tv[sg] = v; ti[sg] = i; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int s = 0; s < 8; s++) ds_best(v, i, tv[s], ti[s]);
+    prev = i;
+    if (p == 0 && tid == 0) ((device int*)drafts)[a.row - 1] = i;
+    threadgroup_barrier(mem_flags::mem_threadgroup);  // tv/ti are reused below
+  } else {
+    prev = a.row == 0 ? anchor[0] : drafts[a.row - 1];
+  }
+  if (a.fuse) { pv += (size_t)a.row * a.P; pi += (size_t)a.row * a.P; }
   float e[8];
   {
     device const bfloat* em = membed + (size_t)prev * R + lane * 8;
@@ -632,8 +654,6 @@ kernel void ds_markov_part(device const float* lg [[buffer(0)]], device const bf
     d = simd_sum(d);
     ds_best(bv, bi, x[c] + d, c);
   }
-  threadgroup float tv[8];
-  threadgroup int ti[8];
   if (lane == 0) { tv[sg] = bv; ti[sg] = bi; }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (tid == 0) {

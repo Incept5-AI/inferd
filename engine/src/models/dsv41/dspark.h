@@ -168,6 +168,7 @@ struct DsDraft {
   const bool top64 = knob::on(KN::DS_DSPARK_TOP64);
   const bool dxq = knob::on(KN::DS_DSPARK_XQMV);
   const bool head8 = knob::on(KN::DS_DSPARK_HEAD8);
+  const bool mkfuse = knob::on(KN::DS_DSPARK_MKFUSE);
   MxLinear h8;  // DS_DSPARK_HEAD8: the head's first V' rows as MXFP8 (E4M3 codes, E8M0 scale per 32)
 
   // An E4M3 code of x (|x| <= 448 after scaling), round to nearest even.
@@ -257,7 +258,7 @@ struct DsDraft {
     membed = m.ck.load(g, P + "2.markov_head.embed.weight");
     auto B = [&](size_t n) { return g.alloc(std::max<size_t>(n, 16)); };
     dtok = B(64); dpos = B(64); dposm1 = B(64); blist = B(64); bcnt = B(64); anchor_b = B(16); drafts = B(64);
-    mkv = B(kMkP * 4); mki = B(kMkP * 4);
+    mkv = B((size_t)W * kMkP * 4); mki = B((size_t)W * kMkP * 4);
     if (R != 256) { fprintf(stderr, "dspark: Markov rank %d (ds_markov_part needs 256)\n", R); exit(1); }
     cand = B((size_t)W * 64 * 4); ccnt = B(64); rowof3 = B((size_t)W * K * 4); ipos = B(kIngestMax * 4);
     tapq = B((size_t)kIngestMax * 3 * m.H * 2); mainx = B((size_t)kIngestMax * m.H * 2);
@@ -506,12 +507,14 @@ struct DsDraft {
       } else {  // the whole vocabulary (prefix V): per row, chunk bests then the argmax's final pass into drafts[i]
         const int chunk = (V + kMkP - 1) / kMkP;
         for (int i = 0; i < W; i++) {
-          struct { int V, P, chunk, row; } ma{V, kMkP, chunk, i};
+          struct { int V, P, chunk, row, fuse; } ma{V, kMkP, chunk, i, mkfuse ? 1 : 0};
           e.k("ds_markov_part").buf(0, m.lg).buf(1, mhead).buf(2, membed).buf(3, anchor_b).buf(4, drafts).buf(5, mkv)
               .buf(6, mki).args(7, ma);
           e.groups(MTLSizeMake(kMkP, 1, 1), MTLSizeMake(256, 1, 1));
+          if (mkfuse && i + 1 < W) continue;  // the next row's threadgroups finish this one
+          const size_t off = mkfuse ? (size_t)i * kMkP * 4 : 0;
           struct { int V, ld, P, chunk; } fa{V, V, kMkP, chunk};
-          e.k("ds_argmax_fin").buf(0, mkv).buf(1, mki).buf(2, drafts.at((size_t)i * 4)).args(3, fa);
+          e.k("ds_argmax_fin").buf(0, mkv.at(off)).buf(1, mki.at(off)).buf(2, drafts.at((size_t)i * 4)).args(3, fa);
           e.groups(MTLSizeMake(1, 1, 1), MTLSizeMake(32, 1, 1));
         }
       }
