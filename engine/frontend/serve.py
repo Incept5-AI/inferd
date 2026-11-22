@@ -137,6 +137,11 @@ _end = [tok.convert_tokens_to_ids(t) for t in ("<|im_end|>", "<|eot|>", "<end_of
 STOP = sorted(set(i for i in (eos if isinstance(eos, list) else [eos]) + _end if i is not None))
 THINK_START = "<think>"
 THINK_END = "</think>"
+# Model-family profile (frontend/profiles, branch inkling for refactor L6): None for every model but those with their
+# own reply format (Inkling 2: segment markers instead of <think>); serve.py consults it in render, split, drain_split
+# and the non-streaming split, and is otherwise unchanged.
+import profiles  # noqa: E402
+PROFILE = profiles.select(args.model)
 
 
 def _answers_rerendered():
@@ -668,6 +673,8 @@ def render(body):
     if force:
         kw["enable_thinking"] = False
     thinking = kw.get("enable_thinking", True)
+    if PROFILE:  # the profile maps the switches onto its template and splits the reply itself
+        kw, thinking = PROFILE.template_kwargs(kw), False
     # vLLM's template fields: continue_final_message (the reply continues the last assistant message),
     # add_generation_prompt (default true), documents, chat_template (refused unless trusted, check_chat).
     cont = bool(body.get("continue_final_message"))
@@ -692,6 +699,8 @@ def render(body):
     if not thinking and agp and not cont and text.endswith(THINK_START) and \
             "enable_thinking" not in (getattr(tok, "chat_template", None) or ""):
         text += THINK_END
+    if PROFILE:
+        text = PROFILE.prompt(text, kw)
     if force:
         text += force
     out = {"tokens": encode_cached(text)}
@@ -782,6 +791,8 @@ class Detok:
 def drain_split(split, state, tail):
     """At the terminal event: route the detokenizer's held tail, then release the reasoning text split() held back
     as a possible partial </think> (it ended inside the reasoning). Streamed and non-streamed text then agree."""
+    if globals().get("PROFILE"):
+        return PROFILE.drain(state, tail)
     r, c = split(state, tail)
     if state["reasoning"] and state["buf"]:
         r, state["buf"] = (r or "") + state["buf"], ""
@@ -2146,6 +2157,8 @@ async def complete(body, prompts=None):
 
     def split(state, piece):
         """Route text to reasoning_content until </think>, then to content."""
+        if globals().get("PROFILE"):
+            return PROFILE.split(state, piece)
         if not state["reasoning"]:
             return None, piece
         state["buf"] += piece
@@ -2402,7 +2415,9 @@ async def complete(body, prompts=None):
         evs.append(ev)
         text = tok.decode(out, skip_special_tokens=False)
         reasoning = None
-        if thinking and THINK_END in text:
+        if PROFILE:
+            reasoning, text = PROFILE.final(text)
+        elif thinking and THINK_END in text:
             reasoning, text = text.split(THINK_END, 1)
             text = text.lstrip("\n")
         elif thinking:  # cut off inside the reasoning (max_tokens): it is all reasoning, as the stream reports it
