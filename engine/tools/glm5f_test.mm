@@ -233,18 +233,40 @@ int main(int argc, char** argv) {
     if (!stepping) lgs = m.forward_all(toks);  // layer-major: one layer resident at a time
     else {
       const int chunk = argc > 5 ? atoi(argv[5]) : 256;
-      G5Engine eng(m, B, (T + 255) / 256 * 256, B * chunk);
+      G5Engine eng(m, B, (T + 255) / 256 * 256, B * std::max(chunk, getenv("G5_STEP_PF") ? 256 : 0));
       printf("engine resident: %d layers, %.1f GiB allocated\n", eng.NL, g.dev.currentAllocatedSize / 1073741824.0);
       for (int b = 0; b < B; b++) eng.reset_slot(b);
       lgs.resize(B);
       // G5_LASTDEC=1: the last token alone in a decode-sized step (the GPU MoE path), the rest in prefill chunks.
       const int TP = getenv("G5_LASTDEC") ? T - 1 : T;
-      for (int t = 0; t < TP; t += chunk) {
+      // G5_DUMPX=file (G5_DUMPX_FROM=F, default 2048): the final streams of every row at positions F .. T-2 (row t
+      // predicts token t + 1), f32 [B][T-1-F][4][D], for the per-position gate (tools/g5_gate_pos.py, refactor P19).
+      const char* dx = getenv("G5_DUMPX");
+      const int DF = getenv("G5_DUMPX_FROM") ? atoi(getenv("G5_DUMPX_FROM")) : 2048, DN = std::max(0, T - 1 - DF);
+      std::vector<float> xd(dx ? (size_t)B * DN * 4 * m.D : 0);
+      // G5_STEP_PF=N: positions < N in prefill chunks of 256 rows a sequence, then [chunk] (the gate: prefill, then
+      // teacher-forced decode-shaped steps over the scored positions).
+      const int SPF = getenv("G5_STEP_PF") ? atoi(getenv("G5_STEP_PF")) : 0;
+      for (int t = 0, n = 0; t < TP; t += n) {
         std::vector<G5Engine::Work> w;
-        const int n = std::min(chunk, TP - t);
+        n = t < SPF ? std::min(256, SPF - t) : std::min(chunk, TP - t);
         for (int b = 0; b < B; b++) w.push_back({b, t, toks[b].data() + t, n});
         auto o = eng.step(w);
         if (t + n == T) lgs = o;
+        if (dx)
+          for (int b = 0; b < B; b++)
+            for (int i = 0; i < n; i++) {
+              const int p = t + i;
+              if (p < DF || p > T - 2) continue;
+              const uint16_t* src = eng.last_X.ptr<uint16_t>() + ((size_t)(b * n + i) * 4 * m.D);
+              float* dst = xd.data() + ((size_t)b * DN + (p - DF)) * 4 * m.D;
+              for (int k = 0; k < 4 * m.D; k++) { uint32_t u = (uint32_t)src[k] << 16; memcpy(dst + k, &u, 4); }
+            }
+      }
+      if (dx) {
+        std::ofstream xo(dx, std::ios::binary);
+        xo.write((const char*)xd.data(), xd.size() * 4);
+        printf("G5_DUMPX: wrote %d x %d x 4 x %d streams (positions %d .. %d)\n", B, DN, m.D, DF, T - 2);
       }
       if (TP < T) {
         std::vector<G5Engine::Work> w;

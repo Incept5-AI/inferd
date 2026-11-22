@@ -221,6 +221,7 @@ struct G5Engine {
     if (env == 1 || env == 2 || env == 4) return env;
     return (long)livP * R <= 8192 ? 4 : 2;
   }
+  BufRef last_X;
   BufRef sb(size_t bytes) {
     bytes = std::max<size_t>(bytes, 16);
     if (pool_i == pool[pp].size()) { pool[pp].push_back({}); pool_sz[pp].push_back(0); }
@@ -274,7 +275,9 @@ struct G5Engine {
       maxwin = std::max(maxwin, w.n / 4 + 2);
     }
     const G5Step st{R, NS, C, m.Hl, cap, capP, 0};
-    BufRef X = sb((size_t)R * 4 * D * 2), e0 = sb((size_t)R * D * 2), xc = sb((size_t)R * D * 2),
+    BufRef X = sb((size_t)R * 4 * D * 2);
+    last_X = X;  // the final streams [R][4][D] bf16 once the step is done (glm5f_test G5_DUMPX)
+    BufRef e0 = sb((size_t)R * D * 2), xc = sb((size_t)R * D * 2),
            xn = sb((size_t)R * D * 2), r_ = sb((size_t)R * D * 2), post = sb((size_t)R * 16), comb = sb((size_t)R * 64);
     BufRef qkv = sb((size_t)3 * R * C * 2), conv = sb((size_t)3 * R * C * 2), fa = sb((size_t)R * m.Dl * 2),
            ga = sb((size_t)R * m.Dl * 2), bb = sb((size_t)R * m.Hl * 2), fb = sb((size_t)R * C * 2),
