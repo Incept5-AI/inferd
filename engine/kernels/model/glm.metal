@@ -668,3 +668,94 @@ kernel void glm_dn_par(device const bfloat* act [[buffer(0)]], device const int*
   device bfloat& o = out[(size_t)t * H + h];
   o = p.assign ? bfloat(tot) : bfloat(float(o) + float(bfloat(tot)));
 }
+
+// glm53-decode step 4 (GLM_OPROJ_SK): GLM-5.3's attention output projection (K = 64 x 256 = 16,384, N = 6,144) at M <= 2
+// rows as a split-K matvec. qmv4 there runs 768 threadgroups that each walk all 16,384 columns (~109 us per call,
+// ~470 GB/s). glm_qmv4_sk: qmv4's per-lane arithmetic (16 values a lane, x pre-scaled by 16^-j, 4 output rows per
+// simdgroup) over the K slice tg.z of SK (each slice a multiple of 512 columns); fp32 partials part[z][m][n].
+// glm_sk_comb: x[m][n] = bf16(((p_0 + p_1) + ...) + x[m][n]) in slice order (deterministic, batch invariant per row).
+// grid: threadgroups (ceil(M / R), ceil(N / 8), SK), 64 threads; comb threads (N, M).
+struct GlmSkArgs { int M, N, K, xr, SK; };
+template <int R>
+kernel void glm_qmv4_sk(device const bfloat* A [[buffer(0)]], device const uint* Wq [[buffer(1)]],
+                        device const bfloat* S [[buffer(2)]], device const bfloat* Bz [[buffer(3)]],
+                        device float* part [[buffer(4)]], constant GlmSkArgs& p [[buffer(5)]],
+                        uint3 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                        uint lane [[thread_index_in_simdgroup]]) {
+  constexpr int ROWS = 4, VPT = 16, BLOCK = 32 * VPT, GQ = 64;
+  const int M = p.M, N = p.N, K = p.K;
+  const int row0 = tg.y * 8 + sg * ROWS, m0 = tg.x * R;
+  if (row0 >= N) return;
+  const int KS = K / p.SK, kb = tg.z * KS, ke = kb + KS;
+  const int kq = K / 4, kg = K / GQ;
+  device const ushort* ws = (device const ushort*)Wq + (size_t)row0 * kq + kb / 4 + lane * 4;
+  device const bfloat* sp = S + (size_t)row0 * kg + kb / GQ + lane / 4;
+  device const bfloat* bp = Bz + (size_t)row0 * kg + kb / GQ + lane / 4;
+  device const bfloat* xp = A + (size_t)m0 * K + kb + lane * VPT;
+  float res[R][ROWS];
+#pragma unroll
+  for (int r = 0; r < R; r++)
+#pragma unroll
+    for (int j = 0; j < ROWS; j++) res[r][j] = 0;
+  for (int k = kb; k < ke; k += BLOCK) {
+    float xt[R][VPT], xs[R];
+#pragma unroll
+    for (int r = 0; r < R; r++) {
+      xs[r] = 0;
+      bool ok = m0 + r < M;
+#pragma unroll
+      for (int i = 0; i < VPT; i += 4) {
+        float a0 = ok ? float(xp[r * K + i]) : 0.f, a1 = ok ? float(xp[r * K + i + 1]) : 0.f;
+        float a2 = ok ? float(xp[r * K + i + 2]) : 0.f, a3 = ok ? float(xp[r * K + i + 3]) : 0.f;
+        xs[r] += a0 + a1 + a2 + a3;
+        xt[r][i] = a0;
+        xt[r][i + 1] = a1 / 16.f;
+        xt[r][i + 2] = a2 / 256.f;
+        xt[r][i + 3] = a3 / 4096.f;
+      }
+    }
+#pragma unroll
+    for (int j = 0; j < ROWS; j++) {
+      if (row0 + j >= N) break;
+      device const ushort* w = ws + (size_t)j * kq;
+      const ushort xr = ushort(p.xr);
+      ushort w0 = w[0] ^ xr, w1 = w[1] ^ xr, w2 = w[2] ^ xr, w3 = w[3] ^ xr;
+      float s = sp[(size_t)j * kg], b = bp[(size_t)j * kg];
+#pragma unroll
+      for (int r = 0; r < R; r++) {
+        float acc = xt[r][0] * (w0 & 0xf) + xt[r][1] * (w0 & 0xf0) + xt[r][2] * (w0 & 0xf00) + xt[r][3] * (w0 & 0xf000) +
+                    xt[r][4] * (w1 & 0xf) + xt[r][5] * (w1 & 0xf0) + xt[r][6] * (w1 & 0xf00) + xt[r][7] * (w1 & 0xf000) +
+                    xt[r][8] * (w2 & 0xf) + xt[r][9] * (w2 & 0xf0) + xt[r][10] * (w2 & 0xf00) + xt[r][11] * (w2 & 0xf000) +
+                    xt[r][12] * (w3 & 0xf) + xt[r][13] * (w3 & 0xf0) + xt[r][14] * (w3 & 0xf00) + xt[r][15] * (w3 & 0xf000);
+        res[r][j] += s * acc + b * xs[r];
+      }
+    }
+    ws += BLOCK / 4;
+    sp += BLOCK / GQ;
+    bp += BLOCK / GQ;
+    xp += BLOCK;
+  }
+#pragma unroll
+  for (int r = 0; r < R; r++) {
+#pragma unroll
+    for (int j = 0; j < ROWS; j++) {
+      float v = simd_sum(res[r][j]);
+      int m = m0 + r, n = row0 + j;
+      if (lane != 0 || m >= M || n >= N) continue;
+      part[((size_t)tg.z * M + m) * N + n] = v;
+    }
+  }
+}
+template [[host_name("glm_qmv4_sk_r1")]] kernel void glm_qmv4_sk<1>(device const bfloat*, device const uint*,
+    device const bfloat*, device const bfloat*, device float*, constant GlmSkArgs&, uint3, uint, uint);
+template [[host_name("glm_qmv4_sk_r2")]] kernel void glm_qmv4_sk<2>(device const bfloat*, device const uint*,
+    device const bfloat*, device const bfloat*, device float*, constant GlmSkArgs&, uint3, uint, uint);
+kernel void glm_sk_comb(device const float* part [[buffer(0)]], device bfloat* x [[buffer(1)]],
+                        constant GlmSkArgs& p [[buffer(2)]], uint2 gid [[thread_position_in_grid]]) {
+  const int n = gid.x, m = gid.y;
+  if (n >= p.N || m >= p.M) return;
+  float v = part[(size_t)m * p.N + n];
+  for (int z = 1; z < p.SK; z++) v += part[((size_t)z * p.M + m) * p.N + n];
+  device bfloat& o = x[(size_t)m * p.N + n];
+  o = bfloat(v + float(o));
+}

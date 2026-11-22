@@ -435,6 +435,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
       // GLM_LMQA keys, fixed-order combine (run-to-run deterministic and batch invariant). Key set = glm_attn's: every
       // visible key (glm_cnt < 0) or the indexer's ascending top-2048 (glm_sel). Planned for 2,048 keys at every step:
       // the most any row attends to, and chunks past a row's keys add exactly 0, so the bits do not depend on the step.
+      if (glm_oproj_sk > 1) { glm_skp_bytes = (size_t)glm_oproj_sk * 2 * cfg.hidden * 4; glm_skp = g.alloc(glm_skp_bytes); }
       if (const int C = knob::i(KN::GLM_LMQA); C > 0) {
         ops::LmqaShape ls;
         ls.H = cfg.hq, ls.DK = 576, ls.DV = 512, ls.C = C, ls.scale = 1.f / 16.f;
@@ -608,6 +609,9 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   std::unique_ptr<ops::LatentMqaDecode> glm_lmqa;  // GLM_LMQA > 0: decode attention (glm53-decode)
   BufRef glm_lm_scr;
   int glm_lm_rows = 0;  // most rows a LatentMqaDecode step takes (its scratch is sized for them)
+  BufRef glm_skp;  // split-K partials of the attention output projection (GLM_OPROJ_SK)
+  size_t glm_skp_bytes = 0;
+  int glm_oproj_sk = knob::i(KN::GLM_OPROJ_SK);
   int glm_part_rows = 0, glm_attn_tgs = knob::i(KN::GLM_ATTN_TGS);  // threadgroups to aim for in a step's attention
   size_t glm_sc_bytes = 0;
   bool qsa_on = cfg.qsa;
@@ -1277,7 +1281,19 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
         .buf(4, act);
     e.threads(S3(256, NH, T), S3(64, 1, 1));
     }
-    gemm(e, act, ly.out_proj, x, T, 1, true);
+    // Attention output projection (K 16,384) at decode-sized steps: split-K (glm53-decode step 4, GLM_OPROJ_SK slices)
+    if (const int SK = glm_oproj_sk; SK > 1 && T <= 2 && ly.out_proj.bits == 4 && ly.out_proj.K % (512 * SK) == 0 &&
+        (size_t)SK * T * ly.out_proj.N * 4 <= glm_skp_bytes) {
+      lin.flush_split(e);
+      struct { int M, N, K, xr, SK; } ka{T, ly.out_proj.N, ly.out_proj.K, !ly.out_proj.flipped ? 0 : 0x8888, SK};
+      e.k(T == 1 ? "glm_qmv4_sk_r1" : "glm_qmv4_sk_r2").buf(0, act).buf(1, ly.out_proj.wq).buf(2, ly.out_proj.s)
+          .buf(3, ly.out_proj.b).buf(4, glm_skp).args(5, ka);
+      e.groups(S3(1, (ly.out_proj.N + 7) / 8, SK), S3(64));
+      e.k("glm_sk_comb").buf(0, glm_skp).buf(1, x).args(2, ka);
+      e.threads(S3(ly.out_proj.N, T), S3(256));
+    } else {
+      gemm(e, act, ly.out_proj, x, T, 1, true);
+    }
     if (!ly.glm_dense) {
       encode_moe(e, ly, T);
       capture(e, li, T);

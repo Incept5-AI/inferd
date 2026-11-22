@@ -362,6 +362,7 @@ constexpr double kBig = 1e18;
   X(GLM_LMQA, Correctness, Exact, Atoi, 64, "", 0, 256, "GLM-5.3: decode attention (steps < GLM_SMLA_ROWS rows) on LatentMqaDecode with chunks of this many keys (multiple of 16; 0 = glm_attn_mma split + combine). glm53-decode lane") \
   X(GLM_ROUTE_FUSE, Perf, None, Atoi, 0, "", 0, 1, "GLM-5.3 decode steps (<= 8 rows): router GEMV one row per threadgroup + routing and plan in one launch (same bits as moe_router16 -> moe_route_glm -> moe_plan_given). glm53-decode lane") \
   X(GLM_DN_PAR, Perf, None, Atoi, 0, "", 0, 1, "GLM-5.3 decode MoE down + combine with every slot in parallel (glm_dn_par: moe_dn2's expressions and order, meant to give the same bits). glm53-decode lane") \
+  X(GLM_OPROJ_SK, Correctness, Exact, Atoi, 0, "", 0, 16, "GLM-5.3: attention output projection at steps of <= 2 rows as a split-K matvec over this many K slices (qmv4's arithmetic per slice, fp32 partials summed in slice order; 0/1 = qmv4). glm53-decode lane") \
   X(GLM_SMLA_ROWS, Perf, None, Atoi, 64, "", -kBig, kBig, "GLM-5.3 sparse MLA prefill kernel from this many rows") \
   X(TOP16_SHARDS, Perf, None, Atoi, 64, "", -kBig, kBig, "drafter top-16: shards per row (0: one threadgroup)") \
   X(DRAFT_BLOCK, Perf, None, Atoi, 16, "16 (8 for MoE targets); clamped to 2..16", -kBig, kBig, "drafter block size") \
