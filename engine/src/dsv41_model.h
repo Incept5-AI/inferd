@@ -321,6 +321,19 @@ inline void mx_gather_qmv(Gpu& g, Enc& e, const BufRef& x, int ldx, const MxExpe
       return;
     }
   }
+  // DS_XL (env, timing while config.h is frozen): ds_xl, MLX's gather bodies with PF * 10 + NSG (e.g. 14: next block's
+  // loads first, 4 simdgroups); DS_XL_K restricts it to one projection's K. Row-major weights and scales (no repack).
+  static const int xl = getenv("DS_XL") ? atoi(getenv("DS_XL")) : 0;
+  static const int xlk = getenv("DS_XL_K") ? atoi(getenv("DS_XL_K")) : 0;
+  if (xl > 0 && (xlk == 0 || xlk == W.K) && W.bits == 4 && std::string(W.mode()) == "mxfp4" && W.N % (4 * (xl % 10)) == 0 &&
+      W.K % 32 == 0 && (!fast || W.K % 512 == 0)) {
+    snprintf(name, sizeof name, "ds_xl_s%d_w0_s0_f%d_p%d", xl % 10, fast ? 1 : 0, xl / 10);
+    const int K = W.K, N = W.N;
+    const int64_t l = ldx;
+    e.k(name).buf(0, W.w).buf(1, W.s).buf(2, x).buf(3, lhs).buf(4, rhs).buf(5, y).args(6, K).args(7, N).args(8, l);
+    e.groups(MTLSizeMake(1, N / (4 * (xl % 10)), B), MTLSizeMake(32, xl % 10, 1));
+    return;
+  }
   // qmv_fast's rule (route.h, as mx_gemm): the down projection (K 2304) is not a multiple of its K step.
   snprintf(name, sizeof name, "%s_gather_qmv%s_bfloat16_t_gs_32_b_%d", W.mode(), fast ? "_fast" : "", W.bits);
   const int K = W.K, N = W.N, one = 1;
