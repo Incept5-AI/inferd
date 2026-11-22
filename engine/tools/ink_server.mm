@@ -172,6 +172,9 @@ int main(int argc, char** argv) {
       // INK_SPEC_PRIOR=0: off. Capped at the strength of 16 drafts, and the inherited interval at 32.
       static const bool prior_on = !getenv("INK_SPEC_PRIOR") || atoi(getenv("INK_SPEC_PRIOR"));
       double pr_h = 0, pr_t = 0;
+      static const bool gprobe = !getenv("INK_SPEC_GPROBE") || atoi(getenv("INK_SPEC_GPROBE"));
+      int g_zero = 0, g_every = 8;
+      long long probe_id = -1;
       int pr_every = 8;
       std::map<int, InkCost> costs;  // round time per depth, shared by the requests, per number of decoding requests
                                      // (a B=1 round prices a B=4 round wrongly: ctxbench N=4 prose ran 25.6 vs 45.7 plain)
@@ -367,6 +370,7 @@ int main(int argc, char** argv) {
             }
             m.commit(W[i].slot, W[i].tape, a + 1);
             r->dep.update(k, a, tstep + tdraft);
+            if (r->id == probe_id) { g_every = a >= 1 ? 8 : std::min(64, 2 * g_every); probe_id = -1; }
             r->spec += a;
             r->rounds++; r->drafted += k; r->t_verify += tstep + tdraft;
             for (int j = 1; j <= std::min(k, a + 1) && j < 8; j++) { r->dtot[j]++; r->dh[j] += j <= a; }
@@ -453,13 +457,20 @@ int main(int argc, char** argv) {
             std::vector<const InkDepth*> d;
             for (auto* r : to_draft) d.push_back(&r->dep);
             kk = joint.choose(d, ndec, KM, spec_rows);
-            // re-probe at most one request per step: the one longest past its probe interval
+            // re-probe at most one request per step: the one longest past its probe interval. With INK_SPEC_GPROBE
+            // (default 1) the interval is server-wide: one probe per g_every steps without drafts, doubling (8 .. 64)
+            // while probes accept less than one draft. Per request, 4 prose agents probed 4x as often (ctxbench N=4:
+            // 18-30 of ~120 steps carried a 2-draft probe, ~34 ms each with the drafter pass).
+            bool any = false;
+            for (int v : kk) any |= v > 0;
+            g_zero = any ? 0 : g_zero + 1;
             int pi = -1, pz = 0;
             for (size_t i = 0; i < to_draft.size(); i++) {
-              const int z = to_draft[i]->dep.zero_run - to_draft[i]->dep.probe_every;
+              const int z = to_draft[i]->dep.zero_run - (gprobe ? 0 : to_draft[i]->dep.probe_every);
               if (!kk[i] && z >= 0 && (pi < 0 || z > pz)) { pi = (int)i; pz = z; }
             }
-            if (pi >= 0) kk[pi] = std::min(KM, 2);
+            if (gprobe && (any || g_zero < g_every)) pi = -1;
+            if (pi >= 0) { kk[pi] = std::min(KM, 2); probe_id = to_draft[pi]->id; g_zero = 0; }
           }
           // the drafter pass runs for the drafting requests only (the rings are written by every target step)
           std::vector<int> who_d;
