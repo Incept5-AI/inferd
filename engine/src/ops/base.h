@@ -124,8 +124,36 @@ inline uint16_t f_to_bf16(float f) { uint32_t u; memcpy(&u, &f, 4); u += 0x7fff 
 
 // The linear op, exact profile (02 §2.3): C[M][N] (bf16) = A[M][K] (bf16) W^T; lda = A's row length (0 = K).
 // M <= 8 with contiguous rows and K % 512: inferd's qmv4/8 (one read of W for up to 2 rows a tile); else MLX's NAX qmm.
+// qmvm (kernels/linear/qmv_multi.metal, HY_QMVM=1): decode rows (M <= 8) on the qdot.h row kernel, up to three
+// sibling matrices (same input, same K and bits) in one launch. Exact class; a row's bits do not depend on the shape
+// (RPS x NSG), the batch or its siblings. Shape from HY_QMVM_SHAPE "RPS,NSG" (default 2,4); bench tools may change it.
+struct QmvmCfg { bool on = false; int rps = 2, nsg = 4; };
+inline QmvmCfg qmvm_cfg;
+inline bool qmvm_k(int K) { return K == 3072 || K == 1024 || K == 1536 || K == 8192 || K == 16384 || K == 13824; }
+inline bool qmvm_ok(const QLinear& W, int M) {
+  return qmvm_cfg.on && M >= 1 && M <= 8 && qmvm_k(W.K) && (W.bits == 4 || W.bits == 8) && !W.flipped && W.ldk == 0 &&
+         W.N % qmvm_cfg.rps == 0;
+}
+struct MmOut { const QLinear* W; BufRef C; };
+inline void mm_multi(Enc& e, const BufRef& A, std::initializer_list<MmOut> outs, int M) {
+  const MmOut* o = outs.begin();
+  const int n = (int)outs.size(), K = o[0].W->K, bits = o[0].W->bits, P = qmvm_cfg.rps * qmvm_cfg.nsg;
+  char nm[48];
+  snprintf(nm, sizeof nm, "qmvm%d_k%d_r%d_n%d_b%d", bits, K, qmvm_cfg.rps, qmvm_cfg.nsg, M == 1 ? 1 : 4);
+  struct { int R, N0, N1, N2; } a{M, o[0].W->N, n > 1 ? o[1].W->N : 0, n > 2 ? o[2].W->N : 0};
+  e.k(nm).buf(0, A);
+  int tgs = 0;
+  for (int j = 0; j < 3; j++) {
+    const MmOut& m = o[j < n ? j : 0];
+    e.buf(1 + 4 * j, m.W->wq).buf(2 + 4 * j, m.W->s).buf(3 + 4 * j, m.W->b).buf(4 + 4 * j, m.C);
+    if (j < n) tgs += (m.W->N + P - 1) / P;
+  }
+  e.args(13, a);
+  e.groups(S3(tgs), S3(32 * qmvm_cfg.nsg));
+}
 inline void mm(Gpu& g, Enc& e, const BufRef& A, const QLinear& W, const BufRef& C, int M, int lda = 0) {
   char name[48];
+  if (lda == 0 && qmvm_ok(W, M)) { mm_multi(e, A, {{&W, C}}, M); return; }
   static const bool use_qmv = !getenv("HY_NO_QMV");
   if (use_qmv && lda == 0 && M <= 8 && W.K % 512 == 0 && (W.bits == 4 || W.bits == 8)) {
     const int R = M <= 1 ? 1 : 2;

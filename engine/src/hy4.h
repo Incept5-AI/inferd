@@ -268,6 +268,8 @@ struct Hy4 {
     moe_op.reserve_m1(c, nullptr);
     ihc.reserve(c, std::min(rows, 64));
     ihc.fuse = knob::on(KN::HY_HC_FUSE);
+    ops::qmvm_cfg.on = knob::on(KN::HY_QMVM);
+    if (const char* q = getenv("HY_QMVM_SHAPE")) sscanf(q, "%d,%d", &ops::qmvm_cfg.rps, &ops::qmvm_cfg.nsg);
     const size_t R = rows;
     xc = c.scratch(R * D * 4), xn = c.scratch(R * D * 2), br = c.scratch(R * D * 2), post = c.scratch(R * 16);
     mlp_g = c.scratch(R * inter * 2), mlp_u = c.scratch(R * inter * 2), mlp_a = c.scratch(R * inter * 2);

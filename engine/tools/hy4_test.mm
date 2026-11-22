@@ -352,6 +352,37 @@ int main(int argc, char** argv) {
              "(%d steps, %.0f dispatches/step incl. warm)\n", B, T0, T0 / pf0, pf0, dt * 1e3 / ntok, ntok / dt,
              B * ntok / dt, ntok, (double)(Enc::dispatches - d0) / (warm + ntok));
       fflush(stdout);
+      // HY_BENCH_SHAPES="r,n;r,n;...": the decode timed again (ntok steps after 2 warm) per qmvm shape; the tokens must
+      // equal across shapes (a row's bits do not depend on the shape). Lines "shape B=.. r,n .. ms/step same|DIFF".
+      if (const char* sh = getenv("HY_BENCH_SHAPES")) {
+        const ops::QmvmCfg keep = ops::qmvm_cfg;
+        for (const char* p = sh; *p;) {
+          int r = 0, n = 0;
+          if (sscanf(p, "%d,%d", &r, &n) != 2) break;
+          ops::qmvm_cfg.rps = r, ops::qmvm_cfg.nsg = n;
+          auto sq = seqs;
+          bool same = true;
+          double ts = 0;
+          for (int it = 0; it < 2 + ntok; it++) {
+            if (it == 2) m.c.sync(), ts = ops::OpCtx::wall();
+            std::vector<ops::SeqWork> w;
+            for (int s = 0; s < B; s++) w.push_back({s, (int)sq[s].size() - 1, 1, &sq[s], &blocks[s]});
+            m.step(w, X, B);
+            for (int s = 0; s < B; s++) sq[s].push_back(argmaxp(m.logits(s), m.V));
+          }
+          const double dts = ops::OpCtx::wall() - ts;
+          // tokens of the first run of this B continue from seqs; a shape run continues from the same point, so its first
+          // 2 + ntok tokens must equal the main run's tokens after it: compare with a rerun at the original shape instead
+          static std::vector<std::vector<int>> ref;
+          if (r == keep.rps && n == keep.nsg) ref = sq;
+          else if (!ref.empty()) for (int s = 0; s < B; s++) same &= ref[s] == sq[s];
+          printf("shape B=%d %d,%d %.2f ms/step %s\n", B, r, n, dts * 1e3 / ntok, ref.empty() ? "(no ref)" : same ? "same" : "DIFF");
+          fflush(stdout);
+          while (*p && *p != ';') p++;
+          if (*p) p++;
+        }
+        ops::qmvm_cfg = keep;
+      }
       // HY_BENCH_PROF=n: n more decode steps with every dispatch timed alone (Enc::prof, isolated GPU ms; overstates
       // the real step), after the timed steps (their bits and times are untouched). Lines "kprof B=.. name ms/step calls/step".
       if (const char* pe = getenv("HY_BENCH_PROF"); pe && atoi(pe) > 0) {

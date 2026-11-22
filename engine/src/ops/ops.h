@@ -168,6 +168,13 @@ class LatentMqa {
   }
   // Projections from the normed input xn [R][D]: q_resid (qr, also the indexer's input), q, latent row source, gate.
   void project(Gpu& g, Enc& e, const BufRef& xn, const LatentWeights& w, int R) {
+    if (qmvm_ok(w.q_a.q, R) && qmvm_ok(w.kv_a.q, R) && qmvm_ok(w.gate.q, R) && w.q_a.q.bits == w.kv_a.q.bits &&
+        w.q_a.q.bits == w.gate.q.bits) {  // the three siblings on xn in one launch
+      mm_multi(e, xn, {{&w.q_a.q, qa}, {&w.kv_a.q, kva}, {&w.gate.q, gt}}, R);
+      rmsnorm(e, "bbb", qa, w.q_a_norm, qr, R, sp.qlora, sp.eps);
+      mm(g, e, qr, w.q_b.q, qb, R);
+      return;
+    }
     mm(g, e, xn, w.q_a.q, qa, R);
     rmsnorm(e, "bbb", qa, w.q_a_norm, qr, R, sp.qlora, sp.eps);
     mm(g, e, qr, w.q_b.q, qb, R);
