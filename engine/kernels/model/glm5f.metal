@@ -522,6 +522,55 @@ kernel void g5s_cache_put(device const bfloat* x [[buffer(0)]], device bfloat* c
   if (i >= W || r >= a.R) return;
   cache[((size_t)sq[rs[r]].slot * a.cap + rp[r]) * W + i] = x[(size_t)r * W + i];
 }
+// MLA per-row norms and cache writes of a decode-sized step in one launch (refactor P19k, G5_MLA_NORMS). Part 0: q_a
+// RMSNorm -> qan (g5_rmsnorm); part 1: kv_a RMSNorm -> the latent cache row (g5_rmsnorm + g5s_cache_put); part 2: the
+// indexer key's LayerNorm(128) -> the index-key cache row (g5_layernorm128 + g5s_cache_put, simdgroup 0); part 3: the
+// pool-gate row -> the gate cache row (g5s_cache_put). Each part keeps the replaced kernel's threads and expressions.
+// grid (R, 4), 256 threads.
+struct G5Mn { int qlora, kv, cap; float eps; };
+kernel void g5_mla_norms(device const bfloat* qa [[buffer(0)]], device const bfloat* wqa [[buffer(1)]],
+                         device bfloat* qan [[buffer(2)]], device const bfloat* kva [[buffer(3)]],
+                         device const bfloat* wkv [[buffer(4)]], device bfloat* lat [[buffer(5)]],
+                         device const bfloat* ikr [[buffer(6)]], device const bfloat* ikw [[buffer(7)]],
+                         device const bfloat* ikb [[buffer(8)]], device bfloat* ikc [[buffer(9)]],
+                         device const bfloat* igs [[buffer(10)]], device bfloat* igc [[buffer(11)]],
+                         device const int* rs [[buffer(12)]], device const int* rp [[buffer(13)]],
+                         device const G5Seq* sq [[buffer(14)]], constant G5Mn& a [[buffer(15)]],
+                         uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                         uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+  const int t = tg.x, part = tg.y;
+  const size_t crow = (size_t)sq[rs[t]].slot * a.cap + rp[t];
+  if (part <= 1) {
+    threadgroup float red[8];
+    const int D = part == 0 ? a.qlora : a.kv;
+    device const bfloat* xr = (part == 0 ? qa : kva) + (size_t)t * D;
+    device const bfloat* w = part == 0 ? wqa : wkv;
+    device bfloat* out = part == 0 ? qan + (size_t)t * D : lat + crow * D;
+    float ss = 0.f;
+    for (int i = tid; i < D; i += 256) { float v = float(xr[i]); ss += v * v; }
+    ss = simd_sum(ss);
+    if (lane == 0) red[sg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot = 0.f;
+    for (int s = 0; s < 8; s++) tot += red[s];
+    const float r = rsqrt(tot / D + a.eps);
+    for (int i = tid; i < D; i += 256) out[i] = bfloat(float(w[i]) * float(bfloat(float(xr[i]) * r)));
+  } else if (part == 2) {
+    if (sg != 0) return;
+    float v[4], s = 0.f;
+    for (int i = 0; i < 4; i++) { v[i] = float(ikr[(size_t)t * 128 + lane * 4 + i]); s += v[i]; }
+    const float mean = simd_sum(s) / 128.f;
+    float ss = 0.f;
+    for (int i = 0; i < 4; i++) { v[i] -= mean; ss += v[i] * v[i]; }
+    const float r = rsqrt(simd_sum(ss) / 128.f + 1e-6f);
+    for (int i = 0; i < 4; i++) {
+      int d = lane * 4 + i;
+      ikc[crow * 128 + d] = bfloat(v[i] * r * float(ikw[d]) + float(ikb[d]));
+    }
+  } else if (tid < 128) {
+    igc[crow * 128 + tid] = igs[(size_t)t * 128 + tid];
+  }
+}
 // Pools for the windows completed this step: p in [floor(p0 / 4), floor((p0 + n) / 4)), from the slot's index-key and
 // gate caches ([slots][cap][128]) into pools [slots][capP][128]. grid (128, windows <= R / 4 + 1, NS).
 kernel void g5s_pool(device const bfloat* kc [[buffer(0)]], device const bfloat* gc [[buffer(1)]],

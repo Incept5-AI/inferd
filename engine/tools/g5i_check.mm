@@ -177,6 +177,48 @@ int main(int argc, char** argv) {
         }
       }
     }
+    {  // P19k: g5_mla_norms vs g5_rmsnorm x2 + g5_layernorm128 + 3 g5s_cache_put (bytes)
+      const int R = 8, ql = 768, kv = 512, mcap = 4096;
+      const float eps = 1e-6f;
+      BufRef qa = bfbuf((size_t)R * ql, 2.f), wqa = bfbuf(ql, 0.5f), kva = bfbuf((size_t)R * kv, 3.f), wkv = bfbuf(kv, 0.5f);
+      BufRef ikr = bfbuf((size_t)R * 128, 1.5f), ikw = bfbuf(128, 0.5f), ikb = bfbuf(128, 0.2f), igs = bfbuf((size_t)R * 128, 1.f);
+      BufRef rs(g.alloc(R * 4)), rp(g.alloc(R * 4)), sq(g.alloc(R * sizeof(G5Seq)));
+      for (int r = 0; r < R; r++) { rs.ptr<int>()[r] = r; rp.ptr<int>()[r] = 100 + 37 * r; sq.ptr<G5Seq>()[r] = {(r * 3) % 8, 100 + 37 * r, r, 1}; }
+      auto zb = [&](size_t n) { BufRef b(g.alloc(n)); memset(b.ptr<char>(), 0, n); return b; };
+      BufRef qan0 = zb((size_t)R * ql * 2), lat0 = zb((size_t)8 * mcap * kv * 2), ikc0 = zb((size_t)8 * mcap * 256), igc0 = zb((size_t)8 * mcap * 256);
+      BufRef qan1 = zb((size_t)R * ql * 2), lat1 = zb((size_t)8 * mcap * kv * 2), ikc1 = zb((size_t)8 * mcap * 256), igc1 = zb((size_t)8 * mcap * 256);
+      BufRef lr = zb((size_t)R * kv * 2), ikn = zb((size_t)R * 256);
+      G5Step st{R, R, 0, 0, mcap, mcap / 4, 0};
+      int W512 = 512, W128 = 128;
+      run([&](Enc& e) {
+        G5Args a1{R, ql, 0, 0, ql, eps};
+        e.k("g5_rmsnorm").buf(0, qa).buf(1, wqa).buf(2, qan0).args(3, a1);
+        e.groups(S3(R), S3(256));
+        G5Args a2{R, kv, 0, 0, kv, eps};
+        e.k("g5_rmsnorm").buf(0, kva).buf(1, wkv).buf(2, lr).args(3, a2);
+        e.groups(S3(R), S3(256));
+        e.k("g5s_cache_put").buf(0, lr).buf(1, lat0).buf(2, rs).buf(3, rp).buf(4, sq).args(5, st).args(6, W512);
+        e.threads(S3(512, R), S3(256));
+        e.k("g5_layernorm128").buf(0, ikr).buf(1, ikw).buf(2, ikb).buf(3, ikn);
+        e.groups(S3(R), S3(32));
+        e.k("g5s_cache_put").buf(0, ikn).buf(1, ikc0).buf(2, rs).buf(3, rp).buf(4, sq).args(5, st).args(6, W128);
+        e.threads(S3(128, R), S3(128));
+        e.k("g5s_cache_put").buf(0, igs).buf(1, igc0).buf(2, rs).buf(3, rp).buf(4, sq).args(5, st).args(6, W128);
+        e.threads(S3(128, R), S3(128));
+      });
+      run([&](Enc& e) {
+        struct { int qlora, kv, cap; float eps; } na{ql, kv, mcap, eps};
+        e.k("g5_mla_norms").buf(0, qa).buf(1, wqa).buf(2, qan1).buf(3, kva).buf(4, wkv).buf(5, lat1).buf(6, ikr).buf(7, ikw)
+            .buf(8, ikb).buf(9, ikc1).buf(10, igs).buf(11, igc1).buf(12, rs).buf(13, rp).buf(14, sq).args(15, na);
+        e.groups(S3(R, 4), S3(256));
+      });
+      const bool ok = !memcmp(qan0.ptr<char>(), qan1.ptr<char>(), (size_t)R * ql * 2) &&
+                      !memcmp(lat0.ptr<char>(), lat1.ptr<char>(), (size_t)8 * mcap * kv * 2) &&
+                      !memcmp(ikc0.ptr<char>(), ikc1.ptr<char>(), (size_t)8 * mcap * 256) &&
+                      !memcmp(igc0.ptr<char>(), igc1.ptr<char>(), (size_t)8 * mcap * 256);
+      printf("mla_norms (P19k): %s\n", ok ? "identical bytes" : "DIFFER");
+      fails += !ok;
+    }
     printf(fails ? "FAIL (%d)\n" : "PASS\n", fails);
     return fails ? 1 : 0;
   }

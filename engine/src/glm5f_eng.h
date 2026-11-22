@@ -11,6 +11,7 @@
 
 struct G5Seq { int slot, p0, r0, n; };
 struct G5Step { int R, NS, C, H, cap, capP; float eps; };
+struct G5Mn { int qlora, kv, cap; float eps; };
 struct G5Mh { int N, K, xsh, xsr, osh, osr; };
 
 struct G5Engine {
@@ -450,6 +451,23 @@ struct G5Engine {
             const BufRef outs[4] = {qa, kva, ikr, iwb};
             for (const Stack& st : xa_st[li]) enc_seg(e, st, xn, outs, R);
           } else m.mm(e, xn, y.q_a.q, qa, R);
+          static const bool mla_norms = knob::i(KN::G5_MLA_NORMS);
+          int W512 = 512, W128 = 128;
+          G5Args gm{R, D, 128, 0, 0, 0};
+          if (mla_norms && R <= 8) {  // P19k: the norms and the three cache writes in one launch
+            if (!xs) { m.mm(e, xn, y.kv_a.q, kva, R); m.mm(e, xn, y.ik.q, ikr, R); }
+            e.k("g5_mm_raw").buf(0, xn).buf(1, y.igate).buf(2, igs).args(3, gm);
+            e.groups(S3(128, R), S3(32));
+            const G5Mn na{m.qlora, kv, cap, m.eps};
+            e.k("g5_mla_norms").buf(0, qa).buf(1, y.q_a_norm).buf(2, qan).buf(3, kva).buf(4, y.kv_a_norm).buf(5, lat[li])
+                .buf(6, ikr).buf(7, y.ik_w).buf(8, y.ik_b).buf(9, ikc[li]).buf(10, igs).buf(11, igc[li]).buf(12, rs)
+                .buf(13, rp).buf(14, sq).args(15, na);
+            e.groups(S3(R, 4), S3(256));
+            if (qs) {
+              const BufRef outs[2] = {qb, iqb};
+              enc_seg(e, qr_st[li], qan, outs, R);
+            } else m.mm(e, qan, y.q_b.q, qb, R);
+          } else {
           rmsnorm(e, qa, y.q_a_norm, qan, R, m.qlora);
           if (qs) {
             const BufRef outs[2] = {qb, iqb};
@@ -457,20 +475,19 @@ struct G5Engine {
           } else m.mm(e, qan, y.q_b.q, qb, R);
           if (!xs) m.mm(e, xn, y.kv_a.q, kva, R);
           rmsnorm(e, kva, y.kv_a_norm, lr, R, kv);
-          int W512 = 512, W128 = 128;
           e.k("g5s_cache_put").buf(0, lr).buf(1, lat[li]).buf(2, rs).buf(3, rp).buf(4, sq).args(5, st).args(6, W512);
           e.threads(S3(512, R), S3(256));
           // Indexer keys and pool gates are cached for every row (later steps select over them).
           if (!xs) m.mm(e, xn, y.ik.q, ikr, R);
           e.k("g5_layernorm128").buf(0, ikr).buf(1, y.ik_w).buf(2, y.ik_b).buf(3, ikn);
           e.groups(S3(R), S3(32));
-          G5Args gm{R, D, 128, 0, 0, 0};
           e.k("g5_mm_raw").buf(0, xn).buf(1, y.igate).buf(2, igs).args(3, gm);
           e.groups(S3(128, R), S3(32));
           e.k("g5s_cache_put").buf(0, ikn).buf(1, ikc[li]).buf(2, rs).buf(3, rp).buf(4, sq).args(5, st).args(6, W128);
           e.threads(S3(128, R), S3(128));
           e.k("g5s_cache_put").buf(0, igs).buf(1, igc[li]).buf(2, rs).buf(3, rp).buf(4, sq).args(5, st).args(6, W128);
           e.threads(S3(128, R), S3(128));
+          }
           e.k("g5s_pool").buf(0, ikc[li]).buf(1, igc[li]).buf(2, y.iape).buf(3, pools[li]).buf(4, sq).args(5, st);
           e.threads(S3(128, maxwin, NS), S3(128));
           if (any_long) {
@@ -568,15 +585,19 @@ struct G5Engine {
           if (small) {
             char nm[16];
             snprintf(nm, sizeof nm, "g5_mhqmv%d", y.uo.q.bits);
-            G5Mh mp{dvh, kv, R * kv, kv, R * dvh, dvh};
-            e.k(nm).buf(0, olat).buf(1, y.uo.q.wq).buf(2, y.uo.q.s).buf(3, y.uo.q.b).buf(4, oh).args(5, mp);
+            // P19k (G5_MLA_NORMS): write [R][H][dvh] rows directly (no g5_heads_to_rows; same values)
+            const bool rows = mla_norms && R <= 8;
+            G5Mh mp{dvh, kv, R * kv, kv, rows ? dvh : R * dvh, rows ? H * dvh : dvh};
+            e.k(nm).buf(0, olat).buf(1, y.uo.q.wq).buf(2, y.uo.q.s).buf(3, y.uo.q.b).buf(4, rows ? orows : oh).args(5, mp);
             e.groups(S3(dvh / 8, H, R), S3(256));
           } else
             for (int h = 0; h < H; h++)
               m.mm(e, olat.at((size_t)h * R * kv * 2), y.uo.at(h), oh.at((size_t)h * R * dvh * 2), R);
-          G5Args ta{R, dvh, H, 0, 0, 0};
-          e.k("g5_heads_to_rows").buf(0, oh).buf(1, orows).args(2, ta);
-          e.threads(S3(dvh, R, H), S3(256));
+          if (!(small && mla_norms && R <= 8)) {
+            G5Args ta{R, dvh, H, 0, 0, 0};
+            e.k("g5_heads_to_rows").buf(0, oh).buf(1, orows).args(2, ta);
+            e.threads(S3(dvh, R, H), S3(256));
+          }
           m.mm(e, orows, y.o_mla.q, r_, R);
         }
         if (use_bd) {
