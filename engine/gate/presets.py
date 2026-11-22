@@ -32,6 +32,7 @@ CFG = {
     # q27-single (21 Nov): wxa16 on every 1..16-row linear (decode row included), and on verify rows only (3..16)
     "wxa16": EXACT + " WXA16_MIN=1 WXA16_STAGE=8 WXA16_TN=64",
     "wxa16v": EXACT + " WXA16_MIN=3 WXA16_STAGE=8 WXA16_TN=64",
+    "tiled": EXACT + " WXA16_TILED=2",  # tile-major repack: wxa16t for 1..16 rows (decode row included), qmmt above
 }
 
 # qdump paths: history [0, P) in H-row steps, scored tail [P, T) in R-row blocks, G sequences per step, RELM=1
