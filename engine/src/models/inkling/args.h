@@ -1,0 +1,22 @@
+// Argument structs shared by kernels/model/inkling.metal and src/models/inkling/ (Inkling 2 Mini, 22 Nov 2026).
+// Plain structs of int/float only: the same layout in Metal and C++.
+#pragma once
+
+// Per-row step tables (buffers): rseq[r] = the row's sequence index in the step, rpos[r] = its position,
+// rloc[r] = its index inside its sequence's rows of this step; per sequence: srow0[s] (first row), sn[s] (rows),
+// sslot[s] (cache slot).
+
+struct InkRow { int T, D; float eps; int nb, Q, blk_stride, out_stride; };     // attn-res, rmsnorm, embed
+struct InkMv { int M, N, K, lda, ldc; };                                         // bf16 GEMV
+struct InkGate { int T, D, R; float eps; };                                      // loop message gates
+struct InkQ { int T, H, Dh, Dr, ldq, ldr; float thr_q, thr_r, alpha, n_floor; int logscale; };
+// KV conv: lin = the K/V linear outputs (row stride ld; the dynamic conv taps at column dyn_off of the same rows),
+// conv state [slot][app][3][C] f32, cache rows [slot][cap][Hkv][Dh] bf16 (ring: cap = ring size, row = pos % cap).
+struct InkKv { int T, C, ld, dyn, dyn_off, Hkv, Dh, app, napps, cap, is_key; float thr, eps, div; };
+struct InkConv { int T, C, app, napps, add; float div; };                         // post-attn / post-mlp conv
+struct InkState { int S, C, ld, app, napps; };                                   // conv state update
+struct InkAttn { int T, H, Hkv, Dh, Dr, rel_extent, window, cap, ldg, gate_off, sink_off, app, napps; float scale; };
+struct InkRoute { int T, D, E, K; float route_scale; };
+struct InkAct { int R, I; float cap_g, cap_u; };
+struct InkComb { int T, D, K, sorted; };
+struct InkCap { int n, ld; float cap; };

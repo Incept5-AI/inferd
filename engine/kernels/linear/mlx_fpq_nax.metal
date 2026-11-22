@@ -117,4 +117,6 @@
   instantiate_quantized_modes(type, mxfp4, 32, 4)
 
 instantiate_quantized_types(bfloat16_t)
+// NVFP4 gathered NAX qmm (with and without a global scale): Inkling 2 Mini's experts (22 Nov 2026).
+instantiate_quantized_all_rhs(bfloat16_t, nvfp4, 16, 4)
 // clang-format on

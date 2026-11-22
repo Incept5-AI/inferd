@@ -116,4 +116,7 @@ xcrun metal -std=metal4.0 -O3 "${EXACT[@]}" -c kernels/linear/qmv_multi.metal -o
 xcrun metallib build/hy4.air build/qmv_multi.air build/moe_m1.air build/lmqa.air build/lmqa_nax.air build/core.air build/mlx_qmm.air build/mlx_qmm_sg.air build/moe.air build/mlx_gather.air -o build/hy4.metallib
 clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framework IOKit -framework IOSurface tools/hy4_test.mm -o build/hy4_test
 clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framework IOKit -framework IOSurface tools/hy4_server.mm -o build/hy4_server  # Hy4 engine server (serve.py front end)
+# Inkling 2 Mini (branch inkling): its own metallib (inkling kernels, built without fast math, + MLX's NAX bf16 GEMM,
+# MLX's FP-quantized gathered kernels for the NVFP4 / MXFP8 experts and moe_sort / moe_gather) and the test tool.
+xcrun metal -std=metal4.0 -O3 -fno-fast-math -I src -c kernels/model/inkling.metal -o build/inkling.air
 gate/tools/build.sh  # the gate harness tools: qdump, inv_dump, spec_gtest (refactor P3/P4)

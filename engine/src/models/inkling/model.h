@@ -1,0 +1,504 @@
+// Inkling 2 Mini (thinkingmachines/Inkling-2-Mini, model_type inkling2_loop) in inferd: the model (branch inkling,
+// 22 Nov 2026). Text only. Reference: transformers 5.24.0 models/inkling2_loop (gate/refs/ref_inkling.py runs it in
+// fp32 on CPU). Correctness first: simple fp32 kernels (kernels/model/inkling.metal) plus MLX's NAX bf16 GEMM for
+// the bf16 linears and MLX's FP-quantized gathered kernels for the experts.
+//
+// Exact by default (refactor PLAN §1): the checkpoint's own weights, read natively (no conversion: the NVFP4 bytes are
+// MLX's nvfp4 layout and the MXFP8 bytes its mxfp8 layout; the per-expert NVFP4 factor amax / 2688 is MLX's global
+// scale divided by 448 x 6, the same f32 division); fp32 residual stream, block states, attention-residual and
+// attention softmaxes, convolutions, router and loop gates; bf16 only at the linears' inputs and outputs (as
+// transformers' bf16 path and MLX). The checkpoint's QAT recipe (NVFP4 / MXFP8 activation quantization of the expert
+// inputs) is NOT applied: the official code does not apply it either.
+//
+// Architecture (config.json text_config; README of results/inkling2-mini-2026-11-22):
+//   24 layers, D 2304, 24 q heads / 8 KV heads x 128, no RoPE: a relative bias from per-head 16-dim states x a
+//   [16][1024] profile bank, per-token sinks, sigmoid output gate; q/k L2-clipped, v RMS-normalised without gamma;
+//   k/v short convolutions (k = 4; dynamic taps in the global layers 5/11/17/23), post-attention and post-MLP
+//   convolutions on the residual; block attention residuals over blocks of 6 layers; layers 6..17 run 3 passes,
+//   passes 2-3 restart from the pre-loop state with 4 messages per loop layer from the previous pass (rank-64 gates);
+//   MoE 128 x top 8 (sigmoid + bias, scale 8), softcapped SwiGLU; experts NVFP4 (layers 0-19) / MXFP8 (20-23);
+//   final logit softcap 30, vocabulary unpadded to 200,058.
+// Caches: 48 layer applications ("apps", HF's cache layer order: layers 0..23, then pass 2's loop layers, then pass
+// 3's), each with its own K/V and 4 conv states; 8 apps are global (linear K/V to max_ctx), 40 sliding (a ring of
+// ring_cap rows, ring_cap >= 1023 + max_tokens).
+#pragma once
+#include <cmath>
+#include <memory>
+#include <string>
+#include <vector>
+#include "../../ops/base.h"
+#include "../../ops/linear.h"  // MlxGemmParams
+#include "args.h"
+
+struct InkConfig {
+  int D = 2304, L = 24, H = 24, Hkv = 8, Dh = 128, V = 201024, Vu = 200058, Dr = 16, rel_extent = 1024, window = 1024;
+  int E = 128, K = 8, I = 1152, conv = 4, core_start = 6, core_end = 18, passes = 3, rank = 64, block = 6;
+  float eps = 1e-6f, thr_q = 22.627416997969522f, thr_r = 8.f, alpha = 0.1f, n_floor = 8192.f, cap_g = 4.f,
+        cap_u = 25.f, route_scale = 8.f, final_cap = 30.f;
+  std::vector<bool> global;  // per layer
+  explicit InkConfig(const json::Value& root) {
+    const json::Value& c = root.has("text_config") ? root["text_config"] : root;
+    auto gi = [&](const char* k, int& v) { if (c.has(k)) v = (int)c[k].n; };
+    auto gf = [&](const char* k, float& v) { if (c.has(k)) v = (float)c[k].n; };
+    gi("hidden_size", D); gi("num_hidden_layers", L); gi("num_attention_heads", H); gi("num_key_value_heads", Hkv);
+    gi("head_dim", Dh); gi("vocab_size", V); gi("unpadded_vocab_size", Vu); gi("d_rel", Dr); gi("rel_extent", rel_extent);
+    gi("sliding_window_size", window); gi("n_routed_experts", E); gi("num_experts_per_tok", K); gi("intermediate_size", I);
+    gi("sconv_kernel_size", conv); gi("n_layers_per_attn_res_block", block);
+    gf("rms_norm_eps", eps); gf("qk_l2_clip_threshold", thr_q); gf("rel_l2_clip_threshold", thr_r);
+    gf("log_scaling_alpha", alpha); gf("log_scaling_n_floor", n_floor); gf("mlp_gate_softcap", cap_g);
+    gf("mlp_up_softcap", cap_u); gf("route_scale", route_scale); gf("final_logit_softcapping", final_cap);
+    if (c.has("loop_config")) {
+      const json::Value& l = c["loop_config"];
+      if (l.has("core_start")) core_start = (int)l["core_start"].n;
+      if (l.has("core_end")) core_end = (int)l["core_end"].n;
+      if (l.has("num_passes")) passes = (int)l["num_passes"].n;
+      if (l.has("gate_rank")) rank = (int)l["gate_rank"].n;
+    }
+    global.assign(L, true);
+    if (c.has("local_layer_ids"))
+      for (auto& v : c["local_layer_ids"].a) global[(int)v.n] = false;
+    else
+      for (int i = 0; i < L; i++) global[i] = (i + 1) % 6 == 0;
+  }
+  int nloop() const { return core_end - core_start; }
+  int napps() const { return L + (passes - 1) * nloop(); }
+  // HF's cache layer of layer l in pass p (p = 1 .. passes; pass 1 / non-loop layers: l itself).
+  int app(int l, int p) const { return p <= 1 || l < core_start || l >= core_end ? l : L + (p - 2) * nloop() + (l - core_start); }
+};
+
+struct Inkling {
+  Gpu& g;
+  ops::OpCtx c;
+  InkConfig cfg;
+  int max_tokens, max_seqs, n_slots, max_ctx, ring_cap;
+
+  struct Experts { BufRef w, s, gs; int N = 0, K = 0; bool fp4 = true; };
+  struct Gate { BufRef down, forget, gain; };
+  struct Layer {
+    bool global = false, loop = false;
+    BufRef attn_q, mlp_q;  // f32 [1 or 3][D], [D]
+    BufRef in_norm, q_norm, k_norm, v_norm, post_norm;
+    BufRef Wq, Wk, Wv, Wo;  // bf16: Wq = [q | gate | rel | sink] rows; Wk / Wv = [k or v | dynamic taps (global)]
+    int nq = 0, nk = 0;     // rows of Wq / Wk (= Wv)
+    BufRef qscale, rscale, relproj, kconv, vconv, aconv, mconv;  // convs f32
+    BufRef router, rbias;
+    Experts w13, w2;
+    Gate gq, gk, gv, gm;
+  };
+  std::vector<Layer> L;
+  BufRef embed, embed_norm, final_norm, final_q, unembed, msgq;  // msgq f32 [nloop][4][D]
+
+  // caches
+  std::vector<BufRef> kc, vc;           // per app
+  BufRef st_k, st_v, st_a, st_m;        // conv states [slot][app][3][C] f32
+  // step tables
+  BufRef rseq, rpos, rloc, srow0, sn, sslot, toks, lhs, iota;
+  // scratch
+  BufRef blocks, h0, h1, pre_h, prev_blk, prev_h, aout, msg, gated, mlp_in, resid, ymoe;
+  BufRef xq, xk, xv, xm, xmf, dd, Gq, Gk, Gv, qf, rs, ob, op;
+  BufRef idx, wt, xs, gu, hh, ye, offs, perm, inv;
+  BufRef fin_b, logits;
+  int T = 0, S = 0;
+  std::vector<int> h_rseq, h_rpos, h_rloc, h_srow0, h_sn, h_sslot;
+
+  Inkling(Gpu& g, const Checkpoint& ck, int max_tokens, int max_seqs, int n_slots, int max_ctx)
+      : g(g), c(g, max_tokens), cfg(ck.config), max_tokens(max_tokens), max_seqs(max_seqs), n_slots(n_slots),
+        max_ctx(max_ctx) {
+    ring_cap = (cfg.window - 1 + max_tokens + 31) / 32 * 32;
+    load(ck);
+    alloc_caches();
+    alloc_scratch();
+  }
+
+  // ---- loading (native formats; nothing converted but bf16 -> f32 for the small f32 parameters)
+  static void put_rows(const Checkpoint& ck, const std::string& name, BufRef dst, size_t byte_off) {
+    auto& ti = ck.info(name);
+    if (ti.dtype != "BF16") ck.reject(name, "expected BF16");
+    ck.read_into(ti, dst.ptr<char>() + byte_off, ti.nbytes);
+  }
+  BufRef f32(const Checkpoint& ck, const std::string& n) { return ops::load_f32(c, ck, n); }
+  BufRef b16(const Checkpoint& ck, const std::string& n) { return ops::load_b16(c, ck, n); }
+  BufRef cat_b16(const Checkpoint& ck, const std::vector<std::string>& names, int& rows) {
+    size_t bytes = 0;
+    rows = 0;
+    for (auto& n : names) { bytes += ck.info(n).nbytes; rows += (int)ck.info(n).shape[0]; }
+    BufRef b = c.alloc(bytes);
+    size_t off = 0;
+    for (auto& n : names) { put_rows(ck, n, b, off); off += ck.info(n).nbytes; }
+    return b;
+  }
+  // Static conv taps [C][1][4] -> f32 [C][4]; dynamic static_w [4][C] -> f32 [4][C] (both as stored).
+  Experts experts(const Checkpoint& ck, const std::string& p) {
+    Experts x;
+    auto& w = ck.info(p + "_weight");
+    auto& s = ck.info(p + "_weight_scale");
+    x.N = (int)w.shape[1];
+    x.fp4 = w.dtype == "U8";
+    x.K = x.fp4 ? (int)w.shape[2] * 2 : (int)w.shape[2];
+    if (x.fp4) {
+      if (s.dtype != "F8_E4M3" || s.shape[2] * 16 != x.K) ck.reject(p, "NVFP4: expected E4M3 scales per 16");
+      auto den = ops::read_f32(ck, p + "_weight_outer_scale_denominator");
+      if (den.size() != 1 || den[0] != 2688.f) ck.reject(p, "NVFP4: outer scale denominator must be 448 x 6");
+      x.gs = f32(ck, p + "_weight_amax");  // MLX nvfp4 global scale: dequant = e2m1 x e4m3 x (gs / 2688)
+    } else {
+      if (w.dtype != "F8_E4M3" || s.dtype != "U8" || s.shape[2] * 32 != x.K) ck.reject(p, "MXFP8: expected E8M0 scales per 32");
+      x.gs = c.alloc(16);
+    }
+    x.w = ops::load_raw(c, ck, p + "_weight");
+    x.s = ops::load_raw(c, ck, p + "_weight_scale");
+    return x;
+  }
+  Gate gate(const Checkpoint& ck, const std::string& p) {
+    return {b16(ck, p + ".down_weight"), b16(ck, p + ".forget_weight"), b16(ck, p + ".gain_weight")};
+  }
+  void load(const Checkpoint& ck) {
+    const std::string P = "model.llm.";
+    embed = ops::load_raw(c, ck, P + "embed.weight");
+    embed_norm = b16(ck, P + "embed_norm.weight");
+    final_norm = b16(ck, P + "norm.weight");
+    final_q = f32(ck, P + "attn_res.output_query");
+    unembed = ops::load_raw(c, ck, P + "unembed.weight");  // [V][D] bf16; rows >= Vu are padding (never read)
+    {
+      const int n = cfg.nloop(), D = cfg.D;
+      auto q = ops::read_f32(ck, P + "middle_cycle_cross_pass_queries");      // [2n][D]: (q, mlp) per loop layer
+      auto kv = ops::read_f32(ck, P + "middle_cycle_cross_pass_kv_queries");  // [2n][D]: (k, v)
+      msgq = c.alloc((size_t)n * 4 * D * 4);
+      float* m = msgq.ptr<float>();
+      for (int i = 0; i < n; i++) {
+        memcpy(m + ((size_t)i * 4 + 0) * D, q.data() + (size_t)(2 * i) * D, D * 4);
+        memcpy(m + ((size_t)i * 4 + 1) * D, kv.data() + (size_t)(2 * i) * D, D * 4);
+        memcpy(m + ((size_t)i * 4 + 2) * D, kv.data() + (size_t)(2 * i + 1) * D, D * 4);
+        memcpy(m + ((size_t)i * 4 + 3) * D, q.data() + (size_t)(2 * i + 1) * D, D * 4);
+      }
+    }
+    L.resize(cfg.L);
+    for (int l = 0; l < cfg.L; l++) {
+      Layer& y = L[l];
+      const std::string p = P + "layers." + std::to_string(l) + ".";
+      y.global = cfg.global[l];
+      y.loop = l >= cfg.core_start && l < cfg.core_end;
+      if (l > 0) y.attn_q = f32(ck, P + "attn_res.attn_queries." + std::to_string(l - 1));
+      y.mlp_q = f32(ck, P + "attn_res.mlp_queries." + std::to_string(l));
+      if (y.global) {
+        y.q_norm = b16(ck, p + "q_input_norm.weight");
+        y.k_norm = b16(ck, p + "k_input_norm.weight");
+        y.v_norm = b16(ck, p + "v_input_norm.weight");
+      } else {
+        y.in_norm = b16(ck, p + "attn_norm.weight");
+      }
+      y.post_norm = b16(ck, p + "mlp_norm.weight");
+      const std::string a = p + "attn.";
+      y.Wq = cat_b16(ck, {a + "wq_du.weight", a + "gate_attn.weight", a + "wr_du.weight", a + "attn_sink_proj.weight"}, y.nq);
+      if (y.global) {
+        y.Wk = cat_b16(ck, {a + "wk_dv.weight", a + "k_sconv.weight_proj"}, y.nk);
+        int nv;
+        y.Wv = cat_b16(ck, {a + "wv_dv.weight", a + "v_sconv.weight_proj"}, nv);
+        y.kconv = f32(ck, a + "k_sconv.static_w");
+        y.vconv = f32(ck, a + "v_sconv.static_w");
+      } else {
+        y.Wk = cat_b16(ck, {a + "wk_dv.weight"}, y.nk);
+        int nv;
+        y.Wv = cat_b16(ck, {a + "wv_dv.weight"}, nv);
+        y.kconv = f32(ck, a + "k_sconv.weight");
+        y.vconv = f32(ck, a + "v_sconv.weight");
+      }
+      y.Wo = ops::load_raw(c, ck, a + "wo_ud.weight");
+      y.qscale = b16(ck, a + "q_l2_clip.scale");
+      y.rscale = b16(ck, a + "rel_l2_clip.scale");
+      y.relproj = b16(ck, a + "rel_logits_proj.proj");
+      y.aconv = f32(ck, p + "attn_sconv.weight");
+      y.mconv = f32(ck, p + "mlp_sconv.weight");
+      y.router = b16(ck, p + "mlp.gate.weight");
+      y.rbias = f32(ck, p + "mlp.gate.bias");
+      y.w13 = experts(ck, p + "mlp.experts.w13");
+      y.w2 = experts(ck, p + "mlp.experts.w2");
+      if (y.loop) {
+        y.gq = gate(ck, p + "controllers.attn");
+        y.gk = gate(ck, p + "controllers.k");
+        y.gv = gate(ck, p + "controllers.v");
+        y.gm = gate(ck, p + "controllers.mlp");
+      }
+    }
+  }
+  size_t kv_bytes_per_token_global() const { return (size_t)2 * 8 * cfg.Hkv * cfg.Dh * 2; }
+  void alloc_caches() {
+    const int A = cfg.napps();
+    kc.resize(A);
+    vc.resize(A);
+    for (int l = 0; l < cfg.L; l++)
+      for (int p = 1; p <= cfg.passes; p++) {
+        if (p > 1 && !L[l].loop) continue;
+        const int ap = cfg.app(l, p);
+        const size_t cap = L[l].global ? max_ctx : ring_cap;
+        const size_t bytes = (size_t)n_slots * cap * cfg.Hkv * cfg.Dh * 2;
+        kc[ap] = c.scratch(bytes);
+        vc[ap] = c.scratch(bytes);
+      }
+    const size_t kvC = (size_t)cfg.Hkv * cfg.Dh;
+    st_k = c.scratch((size_t)n_slots * A * 3 * kvC * 4);
+    st_v = c.scratch((size_t)n_slots * A * 3 * kvC * 4);
+    st_a = c.scratch((size_t)n_slots * A * 3 * cfg.D * 4);
+    st_m = c.scratch((size_t)n_slots * A * 3 * cfg.D * 4);
+  }
+  int cap_of(int l) const { return L[l].global ? max_ctx : ring_cap; }
+  void zero_slot(int s) {
+    const int A = cfg.napps();
+    const size_t kvC = (size_t)cfg.Hkv * cfg.Dh;
+    memset(st_k.ptr<char>() + (size_t)s * A * 3 * kvC * 4, 0, (size_t)A * 3 * kvC * 4);
+    memset(st_v.ptr<char>() + (size_t)s * A * 3 * kvC * 4, 0, (size_t)A * 3 * kvC * 4);
+    memset(st_a.ptr<char>() + (size_t)s * A * 3 * cfg.D * 4, 0, (size_t)A * 3 * cfg.D * 4);
+    memset(st_m.ptr<char>() + (size_t)s * A * 3 * cfg.D * 4, 0, (size_t)A * 3 * cfg.D * 4);
+  }
+  void alloc_scratch() {
+    const size_t T = max_tokens, D = cfg.D, R = T * cfg.K;
+    auto f = [&](size_t n) { return c.scratch(n * 4); };
+    auto b = [&](size_t n) { return c.scratch(n * 2); };
+    auto i = [&](size_t n) { return c.scratch(n * 4); };
+    rseq = i(T); rpos = i(T); rloc = i(T); toks = i(T);
+    srow0 = i(max_seqs); sn = i(max_seqs); sslot = i(max_seqs);
+    lhs = i(R); iota = i(R);
+    for (size_t r = 0; r < R; r++) { lhs.ptr<int>()[r] = (int)(r / cfg.K); iota.ptr<int>()[r] = (int)r; }
+    blocks = f(4 * T * D); h0 = f(T * D); h1 = f(T * D); pre_h = f(T * D); prev_blk = f(T * D); prev_h = f(T * D);
+    aout = f(3 * T * D); msg = f(4 * T * D); gated = f(3 * T * D); mlp_in = f(T * D); resid = f(T * D); ymoe = f(T * D);
+    xq = b(T * D); xk = b(T * D); xv = b(T * D); xm = b(T * D); xmf = f(T * D); dd = f(T * cfg.rank);
+    Gq = b(T * L[0].nq); Gk = b(T * (cfg.Hkv * cfg.Dh + 32)); Gv = b(T * (cfg.Hkv * cfg.Dh + 32));
+    qf = f(T * cfg.H * cfg.Dh); rs = f(T * cfg.H * cfg.Dr); ob = b(T * cfg.H * cfg.Dh); op = b(T * D);
+    idx = i(R); wt = f(R); xs = b(R * D); gu = b(R * 2 * cfg.I); hh = b(R * cfg.I); ye = b(R * D);
+    offs = i(cfg.E + 1); perm = i(R); inv = i(R);
+    fin_b = b(T * D);
+    logits = f((size_t)std::max(max_seqs, 1) * cfg.Vu);
+  }
+
+  // ---- dispatch helpers
+  // C [M][N] = A [M][K] x W^T, bf16 weights; out bf16 (or f32 for f32out). M <= 8: ink_mv16 (fixed-order f32 sums,
+  // every row computed alike); else MLX's NAX bf16 GEMM.
+  void lin(Enc& e, const BufRef& A, const BufRef& W, const BufRef& C, int M, int N, int K, bool f32out = false) {
+    if (M <= 8 || f32out) {
+      InkMv p{M, N, K, K, N};
+      e.k(f32out ? "ink_mv16_m2" : "ink_mv16_m0").buf(0, A).buf(1, W).buf(2, C).args(3, p);
+      e.groups(MTLSizeMake((M + 3) / 4, (N + 7) / 8, 1), MTLSizeMake(256, 1, 1));
+      return;
+    }
+    const bool big = M >= 512;
+    const int BM = big ? 128 : 64, BN = 128, BK = big ? 512 : 256;
+    MlxGemmParams gp{M, N, K, K, K, N, (N + BN - 1) / BN, (M + BM - 1) / BM, 0, 0, 0, 0, K / BK, 0};
+    e.k(g.pso_fc(big ? "mlx_gemm_bf16_nt_bm128_bn128_bk512" : "mlx_gemm_bf16_nt_bm64_bn128_bk256",
+                 {{10, false}, {100, false}, {110, false}, {200, M % BM == 0}, {201, N % BN == 0}, {202, K % BK == 0}}))
+        .buf(0, A).buf(1, W).buf(3, C).args(4, gp);
+    e.groups(MTLSizeMake(gp.tiles_n, gp.tiles_m, 1), MTLSizeMake(big ? 512 : 256, 1, 1));
+  }
+  void attnres(Enc& e, const BufRef& B, int nb, const BufRef& P, const BufRef& Qw, int Q, const BufRef& O, int T) {
+    InkRow a{T, cfg.D, cfg.eps, nb, Q, max_tokens * cfg.D, max_tokens * cfg.D};
+    e.k("ink_attnres").buf(0, B).buf(1, P).buf(2, Qw).buf(3, O).args(4, a);
+    e.groups(MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
+  }
+  void rmsnorm(Enc& e, const BufRef& X, const BufRef& w, const BufRef& Yb, int T, const BufRef* Yf = nullptr) {
+    InkRow a{T, cfg.D, cfg.eps, 0, Yf ? 1 : 0, 0, 0};
+    e.k("ink_rmsnorm").buf(0, X).buf(1, w).buf(2, Yb).buf(3, Yf ? *Yf : Yb).args(4, a);
+    e.groups(MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
+  }
+  void gate_mix(Enc& e, const Gate& G, const BufRef& Hs, const BufRef& M, const BufRef& O, int T) {
+    InkGate a{T, cfg.D, cfg.rank, cfg.eps};
+    e.k("ink_gate_down").buf(0, Hs).buf(1, M).buf(2, G.down).buf(3, dd).args(4, a);
+    e.groups(MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
+    e.k("ink_gate_mix").buf(0, Hs).buf(1, M).buf(2, dd).buf(3, G.forget).buf(4, G.gain).buf(5, O).args(6, a);
+    e.threads(MTLSizeMake(cfg.D, T, 1), MTLSizeMake(256, 1, 1));
+  }
+  void copyf(Enc& e, const BufRef& X, const BufRef& Y, int n) {
+    e.k("ink_copy").buf(0, X).buf(1, Y).args(2, n);
+    e.threads(MTLSizeMake(n, 1, 1), MTLSizeMake(256, 1, 1));
+  }
+  void conv_state(Enc& e, const BufRef& X, bool f32in, const BufRef& ST, int C, int ld, int app) {
+    InkState a{S, C, ld, app, cfg.napps()};
+    e.k(f32in ? "ink_conv_state_f32" : "ink_conv_state_b16").buf(0, X).buf(1, ST).buf(2, srow0).buf(3, sn).buf(4, sslot).args(5, a);
+    e.threads(MTLSizeMake(C, S, 1), MTLSizeMake(256, 1, 1));
+  }
+  void post_conv(Enc& e, const BufRef& X, bool f32in, const BufRef& ST, const BufRef& w, const BufRef* base,
+                 const BufRef& O, int app, int T) {
+    InkConv a{T, cfg.D, app, cfg.napps(), base ? 1 : 0, (float)std::sqrt((double)(cfg.conv + 1))};
+    e.k(f32in ? "ink_post_conv_f32" : "ink_post_conv_b16").buf(0, X).buf(1, ST).buf(2, w).buf(3, base ? *base : O)
+        .buf(4, O).buf(5, rseq).buf(6, rloc).buf(7, sslot).args(8, a);
+    e.threads(MTLSizeMake(cfg.D, T, 1), MTLSizeMake(256, 1, 1));
+    conv_state(e, X, f32in, ST, cfg.D, cfg.D, app);
+  }
+
+  // Experts: x bf16 [T][D] -> ymoe f32 [T][D] (weighted sum of the top-k outputs).
+  void gather_mv(Enc& e, const BufRef& x, int ldx, const Experts& W, const BufRef& lhs_, const BufRef& rhs, const BufRef& y, int B) {
+    char name[128];
+    snprintf(name, sizeof name, "%s_gather_qmv_bfloat16_t_gs_%d_b_%d%s", W.fp4 ? "nvfp4" : "mxfp8", W.fp4 ? 16 : 32,
+             W.fp4 ? 4 : 8, W.fp4 ? "_hgs" : "");
+    const int K = W.K, N = W.N, one = 1, bits = W.fp4 ? 4 : 8, gsz = W.fp4 ? 16 : 32;
+    const int xshape[3] = {B, 1, K}, wshape[3] = {cfg.E, N, K}, bshape[1] = {B};
+    const int64_t xstr[1] = {ldx}, wstr[1] = {(int64_t)N * K * bits / 32}, sstr[1] = {(int64_t)N * K / gsz}, lstr[1] = {1}, rstr[1] = {1};
+    e.k(name).buf(0, W.w).buf(1, W.s).buf(2, W.gs).buf(3, x).buf(4, lhs_).buf(5, rhs).buf(6, y)
+        .args(7, K).args(8, N).args(9, one).args(10, xshape).args(11, xstr).args(12, one).args(13, wshape).args(14, wstr)
+        .args(15, sstr).args(16, one).args(17, bshape).args(18, lstr).args(19, rstr);
+    e.groups(MTLSizeMake(1, (N + 7) / 8, B), MTLSizeMake(32, 2, 1));
+  }
+  void gather_mm(Enc& e, const BufRef& A, const Experts& W, const BufRef& C, int R) {
+    const int bm = R / cfg.E >= 16 ? 64 : 32;
+    char name[192];
+    snprintf(name, sizeof name, "%s_gather_qmm_rhs_nax_nt_bfloat16_t_gs_%d_b_%d_bm_%d_bn_64_bk_64_wm_2_wn_2%s",
+             W.fp4 ? "nvfp4" : "mxfp8", W.fp4 ? 16 : 32, W.fp4 ? 4 : 8, bm, W.fp4 ? "_hgs" : "");
+    e.k(g.pso_fc(name, {{200, false}, {201, W.N % 64 == 0}, {202, W.K % 64 == 0}}))
+        .buf(0, A).buf(1, W.w).buf(2, W.s).buf(3, W.gs).buf(4, offs).buf(5, C).args(6, R).args(7, W.N).args(8, W.K).args(9, cfg.E);
+    e.groups(MTLSizeMake((W.N + 63) / 64, std::min(R, (R + bm - 1) / bm + cfg.E - 1), 1), MTLSizeMake(32, 2, 2));
+  }
+  void moe(Enc& e, const Layer& y, int T) {
+    const int R = T * cfg.K, D = cfg.D, I = cfg.I;
+    InkRoute ra{T, D, cfg.E, cfg.K, cfg.route_scale};
+    e.k("ink_route").buf(0, xmf).buf(1, y.router).buf(2, y.rbias).buf(3, idx).buf(4, wt).args(5, ra);
+    e.groups(MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
+    InkAct aa{R, I, cfg.cap_g, cfg.cap_u};
+    const bool sorted = T > 8;
+    if (!sorted) {
+      gather_mv(e, xm, D, y.w13, lhs, idx, gu, R);
+      e.k("ink_swiglu").buf(0, gu).buf(1, hh).args(2, aa);
+      e.threads(MTLSizeMake(I, R, 1), MTLSizeMake(256, 1, 1));
+      gather_mv(e, hh, I, y.w2, iota, idx, ye, R);
+    } else {
+      struct { int R, E; } sa{R, cfg.E};
+      e.k("moe_sort").buf(0, idx).buf(1, offs).buf(2, perm).buf(3, inv).args(4, sa);
+      e.groups(MTLSizeMake(1, 1, 1), MTLSizeMake(1024, 1, 1));
+      struct { int K, div; } ga{D, cfg.K};
+      e.k("moe_gather").buf(0, xm).buf(1, perm).buf(2, xs).args(3, ga);
+      e.threads(MTLSizeMake(D, R, 1), MTLSizeMake(256, 1, 1));
+      gather_mm(e, xs, y.w13, gu, R);
+      e.k("ink_swiglu").buf(0, gu).buf(1, hh).args(2, aa);
+      e.threads(MTLSizeMake(I, R, 1), MTLSizeMake(256, 1, 1));
+      gather_mm(e, hh, y.w2, ye, R);
+    }
+    InkComb ca{T, D, cfg.K, sorted ? 1 : 0};
+    e.k("ink_combine").buf(0, ye).buf(1, wt).buf(2, inv).buf(3, ymoe).args(4, ca);
+    e.threads(MTLSizeMake(D, T, 1), MTLSizeMake(256, 1, 1));
+  }
+
+  // ---- one decoder layer application. h_in -> h_out (f32 [T][D]); nb_before = blocks before this layer.
+  void layer(Enc& e, int l, int pass, const BufRef& h_in, const BufRef& h_out, int T) {
+    const Layer& y = L[l];
+    const int D = cfg.D, app = cfg.app(l, pass), blk = cfg.block;
+    const bool boundary = l % blk == 0, msgs = y.loop && pass > 1;
+    const size_t TD = (size_t)max_tokens * D * 4;
+    const int nb_before = boundary ? l / blk : l / blk + 1;
+    if (boundary && !(l == 0)) copyf(e, h_in, blocks.at((size_t)(l / blk) * TD), T * D);
+    // attention inputs
+    BufRef aq = h_in, ak = h_in, av = h_in;
+    if (l > 0) {
+      attnres(e, blocks, nb_before, h_in, y.attn_q, y.global ? 3 : 1, aout, T);
+      aq = aout;
+      ak = y.global ? aout.at(TD) : aout;
+      av = y.global ? aout.at(2 * TD) : aout;
+    }
+    if (msgs) {
+      attnres(e, prev_blk, 1, prev_h, msgq.at((size_t)(l - cfg.core_start) * 4 * D * 4), 4, msg, T);
+      gate_mix(e, y.gq, aq, msg, gated, T);
+      gate_mix(e, y.gk, ak, msg.at(TD), gated.at(TD), T);
+      gate_mix(e, y.gv, av, msg.at(2 * TD), gated.at(2 * TD), T);
+      aq = gated; ak = gated.at(TD); av = gated.at(2 * TD);
+    }
+    const bool shared = !y.global && !msgs;  // one normed input for q, k and v
+    rmsnorm(e, aq, y.global ? y.q_norm : y.in_norm, xq, T);
+    if (!shared) {
+      rmsnorm(e, ak, y.global ? y.k_norm : y.in_norm, xk, T);
+      rmsnorm(e, av, y.global ? y.v_norm : y.in_norm, xv, T);
+    }
+    const int kvC = cfg.Hkv * cfg.Dh;
+    lin(e, xq, y.Wq, Gq, T, y.nq, D);
+    lin(e, shared ? xq : xk, y.Wk, Gk, T, y.nk, D);
+    lin(e, shared ? xq : xv, y.Wv, Gv, T, y.nk, D);
+    // q / relative states
+    const int qcols = cfg.H * cfg.Dh;  // Wq rows: q [0, qcols), gate [qcols, 2 qcols), rel [2 qcols, + H Dr), sink
+    InkQ qa{T, cfg.H, cfg.Dh, cfg.Dr, y.nq, 2 * qcols, cfg.thr_q, cfg.thr_r, cfg.alpha, cfg.n_floor, y.global ? 1 : 0};
+    e.k("ink_qprep").buf(0, Gq).buf(1, y.qscale).buf(2, y.rscale).buf(3, rpos).buf(4, qf).buf(5, rs).args(6, qa);
+    e.groups(MTLSizeMake(cfg.H, T, 1), MTLSizeMake(32, 1, 1));
+    // K / V convs into the cache
+    const float div = (float)std::sqrt((double)((y.global ? 2 : 1) * cfg.conv + 1));
+    for (int kv = 0; kv < 2; kv++) {
+      InkKv ka{T, kvC, y.nk, y.global ? 1 : 0, kvC, cfg.Hkv, cfg.Dh, app, cfg.napps(), cap_of(l), kv == 0 ? 1 : 0,
+               cfg.thr_q, cfg.eps, div};
+      e.k("ink_kv_conv").buf(0, kv ? Gv : Gk).buf(1, kv ? st_v : st_k).buf(2, kv ? y.vconv : y.kconv)
+          .buf(3, kv ? vc[app] : kc[app]).buf(4, rseq).buf(5, rpos).buf(6, rloc).buf(7, sslot).args(8, ka);
+      e.groups(MTLSizeMake(cfg.Hkv, T, 1), MTLSizeMake(cfg.Dh, 1, 1));
+    }
+    conv_state(e, Gk, false, st_k, kvC, y.nk, app);
+    conv_state(e, Gv, false, st_v, kvC, y.nk, app);
+    // attention
+    InkAttn at{T, cfg.H, cfg.Hkv, cfg.Dh, cfg.Dr, cfg.rel_extent, y.global ? 0 : cfg.window, cap_of(l), y.nq, qcols,
+               2 * qcols + cfg.H * cfg.Dr, app, cfg.napps(), 1.f / std::sqrt((float)cfg.Dh)};
+    e.k("ink_attn").buf(0, qf).buf(1, rs).buf(2, y.relproj).buf(3, Gq).buf(4, kc[app]).buf(5, vc[app]).buf(6, ob)
+        .buf(7, rseq).buf(8, rpos).buf(9, sslot).args(10, at);
+    e.groups(MTLSizeMake(cfg.Hkv, T, 1), MTLSizeMake(32 * (cfg.H / cfg.Hkv), 1, 1));
+    lin(e, ob, y.Wo, op, T, D, qcols);
+    // post-attention conv and the residual
+    post_conv(e, op, false, st_a, y.aconv, boundary ? nullptr : &h_in, resid, app, T);
+    // MLP input
+    attnres(e, blocks, l / blk + 1, resid, y.mlp_q, 1, mlp_in, T);
+    BufRef mi = mlp_in;
+    if (msgs) { gate_mix(e, y.gm, mlp_in, msg.at(3 * TD), gated, T); mi = gated; }
+    rmsnorm(e, mi, y.post_norm, xm, T, &xmf);
+    moe(e, y, T);
+    post_conv(e, ymoe, true, st_m, y.mconv, &resid, h_out, app, T);
+  }
+
+  // ---- a step. Sequences s = 0..S-1 with rows [srow0[s], srow0[s] + sn[s]) of `tok`, starting at position p0[s],
+  // cache slot slot[s]. out_rows: the rows whose logits are wanted (f32 [n][Vu] in `logits` after run()).
+  void set_step(const std::vector<int>& tok, const std::vector<int>& p0, const std::vector<int>& n,
+                const std::vector<int>& slot) {
+    S = (int)n.size();
+    T = (int)tok.size();
+    h_rseq.assign(T, 0); h_rpos.assign(T, 0); h_rloc.assign(T, 0);
+    h_srow0.assign(S, 0); h_sn = n; h_sslot = slot;
+    int r = 0;
+    for (int s = 0; s < S; s++) {
+      h_srow0[s] = r;
+      for (int i = 0; i < n[s]; i++, r++) { h_rseq[r] = s; h_rpos[r] = p0[s] + i; h_rloc[r] = i; }
+    }
+    memcpy(toks.ptr<int>(), tok.data(), T * 4);
+    memcpy(rseq.ptr<int>(), h_rseq.data(), T * 4);
+    memcpy(rpos.ptr<int>(), h_rpos.data(), T * 4);
+    memcpy(rloc.ptr<int>(), h_rloc.data(), T * 4);
+    memcpy(srow0.ptr<int>(), h_srow0.data(), S * 4);
+    memcpy(sn.ptr<int>(), n.data(), S * 4);
+    memcpy(sslot.ptr<int>(), slot.data(), S * 4);
+  }
+  void encode(Enc& e, const std::vector<int>& out_rows, BufRef out = BufRef()) {
+    const int D = cfg.D;
+    const size_t TD = (size_t)max_tokens * D * 4;
+    {
+      InkRow a{T, D, cfg.eps, 0, 0, 0, 0};
+      e.k("ink_embed").buf(0, toks).buf(1, embed).buf(2, embed_norm).buf(3, blocks).args(4, a);
+      e.groups(MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
+    }
+    BufRef h = blocks, nx = h0;
+    auto run = [&](int l, int pass) {
+      layer(e, l, pass, h, nx, T);
+      h = nx;
+      nx = (nx.buf == h0.buf && nx.off == h0.off) ? h1 : h0;
+    };
+    for (int l = 0; l < cfg.core_start; l++) run(l, 1);
+    copyf(e, h, pre_h, T * D);
+    for (int p = 1; p <= cfg.passes; p++) {
+      if (p > 1) {
+        copyf(e, blocks.at((size_t)(cfg.core_start / cfg.block + 1) * TD), prev_blk, T * D);
+        copyf(e, h, prev_h, T * D);
+        copyf(e, pre_h, h, T * D);
+      }
+      for (int l = cfg.core_start; l < cfg.core_end; l++) run(l, p);
+    }
+    for (int l = cfg.core_end; l < cfg.L; l++) run(l, 1);
+    attnres(e, blocks, cfg.L / cfg.block, h, final_q, 1, mlp_in, T);
+    rmsnorm(e, mlp_in, final_norm, fin_b, T);
+    BufRef lg = out.buf ? out : logits;
+    for (size_t i = 0; i < out_rows.size(); i++) {
+      lin(e, fin_b.at((size_t)out_rows[i] * D * 2), unembed, lg.at(i * (size_t)cfg.Vu * 4), 1, cfg.Vu, D, true);
+    }
+    if (!out_rows.empty()) {
+      InkCap ca{cfg.Vu, cfg.Vu, cfg.final_cap};
+      e.k("ink_softcap").buf(0, lg).args(1, ca);
+      e.threads(MTLSizeMake(cfg.Vu, out_rows.size(), 1), MTLSizeMake(256, 1, 1));
+    }
+  }
+  void run(const std::vector<int>& out_rows, BufRef out = BufRef()) {
+    c.run([&](Enc& e) { encode(e, out_rows, out); });
+  }
+};

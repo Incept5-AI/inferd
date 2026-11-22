@@ -254,6 +254,9 @@
   instantiate_quantized_modes(type, mxfp4, 32, 4)
 
 instantiate_quantized_types(bfloat16_t)
+// NVFP4 (group 16, E4M3 scales, per-matrix f32 global scale) gathered GEMVs: Inkling 2 Mini's experts (22 Nov 2026).
+instantiate_quantized(nvfp4, gather_qmv, bfloat16_t, 16, 4)
+instantiate_quantized(nvfp4, gather_qmv_fast, bfloat16_t, 16, 4)
 // clang-format on
 
 // ---- p20-ds (22 Nov): expert GEMV with each expert's weights read once for all the (row, pick) pairs that chose it
