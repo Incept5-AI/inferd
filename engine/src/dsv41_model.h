@@ -267,6 +267,7 @@ struct DsSnap {
   int pos = -1;
   std::vector<int> hist;
   std::vector<BufRef> win;
+  std::vector<BufRef> dring;  // DSpark's context rings (when the sequence has them)
   std::map<int, BufRef> pend;
   std::map<int, int> G;
 };
@@ -588,11 +589,17 @@ struct Dsv41 {
       for (int l = 0; l < c.layers; l++) sn.win[l] = g.alloc((size_t)kDsRing * D * 2);
       for (auto& [l, b] : s.pend) sn.pend[l] = g.alloc((size_t)2 * D * 2);
     }
+    if (sn.dring.size() != s.dring.size()) {
+      for (auto& b : sn.dring) g.release(b.buf);
+      sn.dring.clear();
+      for (size_t k = 0; k < s.dring.size(); k++) sn.dring.push_back(g.alloc((size_t)kDsRing * D * 2));
+    }
     sn.pos = s.pos; sn.hist = s.hist; sn.G = s.G;
     id<MTLCommandBuffer> cb = [g.queue commandBuffer];
     Enc e(g, cb);
     for (int l = 0; l < c.layers; l++) copy16(e, s.win[l], sn.win[l], (size_t)kDsRing * D);
     for (auto& [l, b] : s.pend) copy16(e, b, sn.pend[l], (size_t)2 * D);
+    for (size_t k = 0; k < s.dring.size(); k++) copy16(e, s.dring[k], sn.dring[k], (size_t)kDsRing * D);
     e.end();
     commit(cb);
   }
@@ -602,13 +609,17 @@ struct Dsv41 {
     Enc e(g, cb);
     for (int l = 0; l < c.layers; l++) copy16(e, sn.win[l], s.win[l], (size_t)kDsRing * D);
     for (auto& [l, b] : sn.pend) copy16(e, b, s.pend.at(l), (size_t)2 * D);
+    // DSpark's context keys as of the snapshot: without them a resumed prompt shorter than the window would draft
+    // over keys a later turn's decode wrote into the same ring rows
+    for (size_t k = 0; k < sn.dring.size() && k < s.dring.size(); k++) copy16(e, sn.dring[k], s.dring[k], (size_t)kDsRing * D);
     e.end();
     commit(cb);
   }
   void free_snap(DsSnap& sn) {
     for (auto& b : sn.win) g.release(b.buf);
     for (auto& [l, b] : sn.pend) g.release(b.buf);
-    sn.win.clear(); sn.pend.clear();
+    for (auto& b : sn.dring) g.release(b.buf);
+    sn.win.clear(); sn.pend.clear(); sn.dring.clear();
   }
 
   void commit(id<MTLCommandBuffer> cb) {
