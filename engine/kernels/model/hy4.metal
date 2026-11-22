@@ -408,13 +408,14 @@ inline int tg_excl1024(int v, threadgroup int* red, uint lane, uint sg) {
   threadgroup_barrier(mem_flags::mem_threadgroup);
   return base + incl - v;
 }
+// kcnt[r]: the row's key count for ops::LatentMqaDecode (grp 4 over sel, own partial group last; -1 = dense).
 kernel void hy_idx_top(device const float* sc [[buffer(0)]], device int* sel [[buffer(1)]], device int* selc [[buffer(2)]],
-                       device const int* rpos [[buffer(3)]], constant HyIdx& a [[buffer(4)]],
+                       device const int* rpos [[buffer(3)]], constant HyIdx& a [[buffer(4)]], device int* kcnt [[buffer(5)]],
                        uint r [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
                        uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
   const int G = rpos[r] / 4, k = a.topk;
   if (G <= k) {
-    if (tid == 0) selc[r] = -1;
+    if (tid == 0) selc[r] = -1, kcnt[r] = -1;
     return;
   }
   threadgroup int red[32];
@@ -456,6 +457,7 @@ kernel void hy_idx_top(device const float* sc [[buffer(0)]], device int* sel [[b
   if (tid == 0) {
     o[k] = G;
     selc[r] = k + 1;
+    kcnt[r] = 4 * k + (rpos[r] & 3) + 1;
   }
 }
 

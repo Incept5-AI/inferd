@@ -260,6 +260,8 @@ struct Hy4 {
     const int nb = (max_ctx + 31) / 32;
     st.reserve(c, rows, seqs, nb);
     lmqa.reserve(c, rows, std::max(H, Hswa));
+    lmqa.idx_group_topk = idx.sp.group_topk;
+    lmqa.reserve_decode(c, H, Hswa, window, std::min(max_ctx, 4 * idx.sp.group_topk));
     idx.reserve(c, rows, max_ctx);
     moe_op.reserve(c, rows);
     moe_op.reserve_gpu(c);

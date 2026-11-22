@@ -8,8 +8,11 @@
 // Every op allocates its scratch in reserve() only (no allocation inside an encode: residency-set rule, 02 §2.9).
 #pragma once
 #include <algorithm>
+#include <memory>
+#include "../core/config.h"
 #include "base.h"
 #include "gather.h"
+#include "lmqa_decode.h"
 
 namespace ops {
 
@@ -106,7 +109,7 @@ struct LatentWeights {
 };
 struct KeySet {
   int mode = 0, window = 0;  // 0 dense, 1 window, 2 list (sel / selc per row)
-  BufRef sel, selc;
+  BufRef sel, selc, kcnt;    // kcnt: keys per row for LatentMqaDecode (mode 2)
   int sel_stride = 0;
 };
 class LatentMqa {
@@ -114,6 +117,29 @@ class LatentMqa {
   LatentSpec sp;  // H = the widest layer's head count at reserve()
   BufRef qa, qr, qb, kva, Q, O, gt, vo, ob;
   int maxR = 0;
+  // Decode rows (R < mq_min): ops::LatentMqaDecode (results/lmqa-proto-2026-11-21), one shape per layer kind, built at
+  // reserve(). Fixed C per kind (64 for the sparse layers' <= 2,048 keys, 32 for the 512-key window), fp32 path,
+  // Invariant policy: a row's bits do not depend on B. HY_LMQA=0: the old hy_lmqa.
+  std::unique_ptr<LatentMqaDecode> dec_sp, dec_sw;
+  BufRef dscr, zcnt;
+  int dec_rows = 0, dec_window = 0, mq_min = 16;
+  int idx_group_topk = 512;  // the sparse layers' key list: <= 4 x group_topk keys (dense rows: <= 4 x group_topk too)
+  void reserve_decode(OpCtx& c, int Hs, int Hw, int window, int max_sparse_keys) {
+    mq_min = getenv("HY_MQ_MIN") ? atoi(getenv("HY_MQ_MIN")) : 16;
+    if (!knob::on(KN::HY_LMQA)) return;
+    dec_rows = std::min(maxR, mq_min - 1);
+    dec_window = window;
+    LmqaShape s;
+    s.DK = sp.width(), s.DV = sp.dl, s.q_f32 = true, s.out_f32 = true, s.sinks = true, s.scale = sp.scale;
+    s.H = Hs, s.window = 0, s.grp = 4, s.C = 64;
+    dec_sp = std::make_unique<LatentMqaDecode>(c.g, s);
+    s.H = Hw, s.window = window, s.grp = 1, s.C = 32;
+    dec_sw = std::make_unique<LatentMqaDecode>(c.g, s);
+    const size_t n = std::max(dec_sp->plan(dec_rows, max_sparse_keys).scratch_bytes, dec_sw->plan(dec_rows, window).scratch_bytes);
+    dscr = c.scratch(n);
+    zcnt = c.scratch((size_t)maxR * 4);
+    memset(zcnt.ptr<char>(), 0, (size_t)maxR * 4);
+  }
   void reserve(OpCtx& c, int rows, int Hmax) {
     maxR = rows;
     const size_t R = rows;
@@ -152,14 +178,29 @@ class LatentMqa {
     e.k("hy_q_absorb2").buf(0, qb).buf(1, w.kv_b.q.wq).buf(2, w.kv_b.q.s).buf(3, w.kv_b.q.b)
         .buf(4, Q).buf(5, st.rpos).buf(6, inv).args(7, a);
     e.groups(S3(H, R), S3(64));  // (hy_q_absorb8, 8 rows a threadgroup, measured slower: 64 accumulators)
-    // Prefill-sized steps: one threadgroup per row for all heads (keys read once per row); decode: one per (head, row).
-    static const int mq_min = getenv("HY_MQ_MIN") ? atoi(getenv("HY_MQ_MIN")) : 16;
+    // Prefill-sized steps: one threadgroup per row for all heads (keys read once per row); decode: LatentMqaDecode
+    // (split-K over keys, all heads per key block), or with HY_LMQA=0 the old one-threadgroup-per-(head, row) kernel.
     const bool mq = R >= mq_min && H % 32 == 0 && H <= 64 && sp.width() == 576 && ks.mode != 0;
-    e.k(mq ? (H == 32 ? "hy_lmqa_mq1" : "hy_lmqa_mq2") : "hy_lmqa").buf(0, Q).buf(1, cache).buf(2, O).buf(3, w.sinks)
-        .buf(4, st.rseq).buf(5, st.rpos).buf(6, st.btab)
-        .buf(7, ks.mode == 2 ? ks.sel : st.rpos).buf(8, ks.mode == 2 ? ks.selc : st.rpos).args(9, a).args(10, sa);
-    if (mq) e.groups(S3(R), S3(1024));
-    else e.groups(S3(H, R), S3(256));
+    LatentMqaDecode* dk = ks.mode == 2 ? dec_sp.get() : ks.mode == 1 ? dec_sw.get() : nullptr;
+    if (!mq && dk && R <= dec_rows && dk->sh.H == H && (ks.mode != 1 || ks.window == dec_window)) {
+      const int maxk = ks.mode == 2 ? std::min(st.max_pos + 1, 4 * idx_group_topk) : std::min(st.max_pos + 1, ks.window);
+      const LmqaPlan p = dk->plan(R, maxk);
+      LmqaIO io;
+      io.q = Q, io.q_rs = H * sp.width(), io.q_hs = sp.width();
+      io.cache_a = cache, io.bt_a = st.btab, io.bs_a = st.bstride;
+      io.cache_b = cache, io.bt_b = st.btab, io.bs_b = st.bstride;
+      io.list = ks.mode == 2 ? ks.sel : zcnt, io.count = ks.mode == 2 ? ks.kcnt : zcnt;
+      io.list_stride = ks.mode == 2 ? ks.sel_stride : 1;
+      io.row_seq = st.rseq, io.row_pos = st.rpos, io.sinks = w.sinks;
+      io.out = O, io.o_rs = H * sp.dl, io.o_hs = sp.dl, io.scratch = dscr;
+      dk->encode(e, p, io);
+    } else {
+      e.k(mq ? (H == 32 ? "hy_lmqa_mq1" : "hy_lmqa_mq2") : "hy_lmqa").buf(0, Q).buf(1, cache).buf(2, O).buf(3, w.sinks)
+          .buf(4, st.rseq).buf(5, st.rpos).buf(6, st.btab)
+          .buf(7, ks.mode == 2 ? ks.sel : st.rpos).buf(8, ks.mode == 2 ? ks.selc : st.rpos).args(9, a).args(10, sa);
+      if (mq) e.groups(S3(R), S3(1024));
+      else e.groups(S3(H, R), S3(256));
+    }
     e.k(blk ? "hy_v_gate8" : "hy_v_gate2").buf(0, O).buf(1, w.kv_b.q.wq).buf(2, w.kv_b.q.s).buf(3, w.kv_b.q.b)
         .buf(4, gt).buf(5, vo).args(6, a);
     e.groups(S3(H, blk ? (R + 7) / 8 : R), S3(256));
@@ -182,7 +223,7 @@ struct IndexWeights {
 class Indexer {
  public:
   IndexSpec sp;
-  BufRef tkr, iq, iqr, iw, sc, sel, selc;
+  BufRef tkr, iq, iqr, iw, sc, sel, selc, kcnt;
   int maxR = 0, Gs = 0;
   void reserve(OpCtx& c, int rows, int max_ctx) {
     maxR = rows;
@@ -190,7 +231,7 @@ class Indexer {
     const size_t R = rows;
     tkr = c.scratch(R * sp.Dh * 2), iq = c.scratch(R * sp.H * sp.Dh * 2), iqr = c.scratch(R * sp.H * sp.Dh * 4);
     iw = c.scratch(R * sp.H * 2), sc = c.scratch(R * Gs * 4);
-    sel = c.scratch(R * sp.group_topk * 4), selc = c.scratch(R * 4);
+    sel = c.scratch(R * sp.group_topk * 4), selc = c.scratch(R * 4), kcnt = c.scratch(R * 4);
   }
   HyIdx args(int R, int S) const {
     return HyIdx{R, S, sp.H, sp.Dh, sp.rope, Gs, sp.group_topk - 1, sp.group_topk, sp.wscale(), sp.eps};
@@ -224,10 +265,10 @@ class Indexer {
           .args(7, a).args(8, sa);
       e.threads(S3(std::min(Gs, st.max_pos / sp.ratio + 1), st.R), S3(256));
     }
-    e.k("hy_idx_top").buf(0, sc).buf(1, sel).buf(2, selc).buf(3, st.rpos).args(4, a);
+    e.k("hy_idx_top").buf(0, sc).buf(1, sel).buf(2, selc).buf(3, st.rpos).args(4, a).buf(5, kcnt);
     e.groups(S3(st.R), S3(1024));
     KeySet ks;
-    ks.mode = 2, ks.sel = sel, ks.selc = selc, ks.sel_stride = sp.group_topk;
+    ks.mode = 2, ks.sel = sel, ks.selc = selc, ks.kcnt = kcnt, ks.sel_stride = sp.group_topk;
     return ks;
   }
 };
