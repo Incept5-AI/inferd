@@ -142,6 +142,7 @@ def main():
         stats["ref_acc"].append(ra)
         stats["ref64_acc"].append(r64)
         stats["same_drafts"] += int(list(drafts) == ref64)
+        stats["same_full"] = stats.get("same_full", 0) + int(list(drafts) == ref)
         fd = next((i for i in range(W) if drafts[i] != ref64[i]), W)
         stats["first_diff_row"].append(fd)
         for i in range(W):
@@ -165,6 +166,7 @@ def main():
         "ref top-64 Markov (TF rule)": [float(np.mean(stats["ref64_acc"])), hist(stats["ref64_acc"])],
         "ref full-vocab Markov (oMLX rule)": [float(np.mean(stats["ref_acc"])), hist(stats["ref_acc"])],
         "rounds with identical 5 drafts (ours vs ref top-64)": stats["same_drafts"],
+        "rounds with identical 5 drafts (ours vs ref full vocabulary)": stats.get("same_full", 0),
         "first differing row histogram": hist(stats["first_diff_row"]),
         "per row: raw top-1 equal": [stats["row_top1_same"][i] / n for i in range(W)],
         "per row: head-input cos (median, min)": [[float(np.median(c)), float(np.min(c))] for c in stats["row_cos_xn"][:W]],

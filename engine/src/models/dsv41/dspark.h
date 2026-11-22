@@ -9,8 +9,9 @@
 //            each a target-style layer (mHC, window attention, MoE 128 experts top-3 + shared expert) with no
 //            compressor; every block row attends to the context keys P-128 .. P-1 plus all w block keys (no causal mask
 //            inside the block); act_quant on every FP8-linear input, the keys and o. Head: collapse with the last
-//            stage's FFN pre, mtp.2.norm, the target's head (fp32). Drafts: top-64 per row, then the rank-256 Markov
-//            bias of the previous token (anchor first) added to those 64, argmax (ties to the lower id), in order.
+//            stage's FFN pre, mtp.2.norm, the target's head (fp32). Drafts: the rank-256 Markov bias of the previous
+//            token (anchor first) added to every logit of the row (ds_markov_part; DS_DSPARK_TOP64: to the top 64 only),
+//            argmax (ties to the lower id), in order.
 //   verify:  the target runs [anchor, d1 .. dk] as one all_rows item; every row is bit-equal to a one-row decode (every
 //            DeepSeek decode kernel is per row with fixed order), so greedy output is identical with drafts on or off.
 //            Dsv41::verify_keep rolls back the rejected tail; ingest() then takes the kept rows' taps.
@@ -72,6 +73,9 @@ struct DsDraft {
   const bool head16 = knob::on(KN::DS_DSPARK_HEAD16);
   const bool phases = knob::on(KN::DS_DRAFT_PHASES);
   const int vocab = knob::i(KN::DS_DSPARK_VOCAB);
+  const bool top64 = knob::on(KN::DS_DSPARK_TOP64);
+  static constexpr int kMkP = 512;  // ds_markov_part threadgroups a row
+  BufRef mkv, mki;
   FILE* dump = nullptr;  // DS_DSPARK_DUMP: records for tools/ds_dspark_ref.py (int32 header, then the payload)
 
   DsDraft(Dsv41& m_) : m(m_), g(m_.g) {}
@@ -116,6 +120,8 @@ struct DsDraft {
     membed = m.ck.load(g, P + "2.markov_head.embed.weight");
     auto B = [&](size_t n) { return g.alloc(std::max<size_t>(n, 16)); };
     dtok = B(64); dpos = B(64); dposm1 = B(64); blist = B(64); bcnt = B(64); anchor_b = B(16); drafts = B(64);
+    mkv = B(kMkP * 4); mki = B(kMkP * 4);
+    if (R != 256) { fprintf(stderr, "dspark: Markov rank %d (ds_markov_part needs 256)\n", R); exit(1); }
     cand = B((size_t)W * 64 * 4); ccnt = B(64); rowof3 = B((size_t)W * K * 4); ipos = B(kIngestMax * 4);
     tapq = B((size_t)kIngestMax * 3 * m.H * 2); mainx = B((size_t)kIngestMax * m.H * 2);
     for (int i = 0; i < 16; i++) { blist.ptr<int>()[i] = i; bcnt.ptr<int>()[i] = W; }
@@ -319,12 +325,27 @@ struct DsDraft {
         e.threads(MTLSizeMake((size_t)W * V, 1, 1), MTLSizeMake(256, 1, 1));
       } else
         ds_rows_run(g, e, 1, m.head, m.head, m.xn, H, m.lg, V, V, H, W, true);
-      struct { int G, K, ratio, pos0, cb, cnb, cstride, use_cand; } ta{V, 64, 1, V, 8, 0, 16, 0};
-      e.k("ds_topk_sel").buf(0, m.lg).buf(1, m.dummy).buf(2, cand).buf(3, ccnt).args(4, ta);
-      e.groups(MTLSizeMake(W, 1, 1), MTLSizeMake(1024, 1, 1));
-      struct { int V, w, R, K; } mk{V, W, R, 64};
-      e.k("ds_markov").buf(0, m.lg).buf(1, cand).buf(2, mhead).buf(3, membed).buf(4, anchor_b).buf(5, drafts).args(6, mk);
-      e.groups(MTLSizeMake(1, 1, 1), MTLSizeMake(64, 1, 1));
+      if (top64 || dump) {  // the top-64 candidates (the old rule's input; the dump's record)
+        struct { int G, K, ratio, pos0, cb, cnb, cstride, use_cand; } ta{V, 64, 1, V, 8, 0, 16, 0};
+        e.k("ds_topk_sel").buf(0, m.lg).buf(1, m.dummy).buf(2, cand).buf(3, ccnt).args(4, ta);
+        e.groups(MTLSizeMake(W, 1, 1), MTLSizeMake(1024, 1, 1));
+      }
+      if (top64) {
+        struct { int V, w, R, K; } mk{V, W, R, 64};
+        e.k("ds_markov").buf(0, m.lg).buf(1, cand).buf(2, mhead).buf(3, membed).buf(4, anchor_b).buf(5, drafts).args(6, mk);
+        e.groups(MTLSizeMake(1, 1, 1), MTLSizeMake(64, 1, 1));
+      } else {  // the whole vocabulary (prefix V): per row, chunk bests then the argmax's final pass into drafts[i]
+        const int chunk = (V + kMkP - 1) / kMkP;
+        for (int i = 0; i < W; i++) {
+          struct { int V, P, chunk, row; } ma{V, kMkP, chunk, i};
+          e.k("ds_markov_part").buf(0, m.lg).buf(1, mhead).buf(2, membed).buf(3, anchor_b).buf(4, drafts).buf(5, mkv)
+              .buf(6, mki).args(7, ma);
+          e.groups(MTLSizeMake(kMkP, 1, 1), MTLSizeMake(256, 1, 1));
+          struct { int V, ld, P, chunk; } fa{V, V, kMkP, chunk};
+          e.k("ds_argmax_fin").buf(0, mkv).buf(1, mki).buf(2, drafts.at((size_t)i * 4)).args(3, fa);
+          e.groups(MTLSizeMake(1, 1, 1), MTLSizeMake(32, 1, 1));
+        }
+      }
     }
     e.end();
     m.commit(cb);

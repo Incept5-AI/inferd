@@ -602,6 +602,47 @@ kernel void ds_markov(device const float* lg [[buffer(0)]], device const int* ca
   }
 }
 
+// Markov chain over the WHOLE vocabulary (22 Nov: the checkpoint's rule, oMLX's and TF's since #3405; the top-64 form
+// above lost ~40% of prose acceptance, results/ds-decode-2026-11-21 dr1). Row i of the chain, part 1 of 2: grid (P),
+// 256 threads. prev = anchor (i = 0) or drafts[i - 1]; for every id c of this threadgroup's chunk,
+// z_c = lg[i, c] + <mhead[c], membed[prev]> (one simdgroup per id: 8 bf16 a lane, simd_sum), best (z, id) with ties to
+// the lower id -> pv[p], pi[p]; ds_argmax_fin then writes drafts[i]. Drafter only (never the target's output).
+struct DsMarkovFullArgs { int V, P, chunk, row; };
+kernel void ds_markov_part(device const float* lg [[buffer(0)]], device const bfloat* mhead [[buffer(1)]],
+                           device const bfloat* membed [[buffer(2)]], device const int* anchor [[buffer(3)]],
+                           device const int* drafts [[buffer(4)]], device float* pv [[buffer(5)]], device int* pi [[buffer(6)]],
+                           constant DsMarkovFullArgs& a [[buffer(7)]], uint p [[threadgroup_position_in_grid]],
+                           uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+                           uint lane [[thread_index_in_simdgroup]]) {
+  constexpr int R = 256;
+  const int prev = a.row == 0 ? anchor[0] : drafts[a.row - 1];
+  float e[8];
+  {
+    device const bfloat* em = membed + (size_t)prev * R + lane * 8;
+    for (int k = 0; k < 8; k++) e[k] = float(em[k]);
+  }
+  device const float* x = lg + (size_t)a.row * a.V;
+  const int j0 = (int)p * a.chunk, j1 = min(a.V, j0 + a.chunk);
+  float bv = -INFINITY;
+  int bi = 0x7fffffff;
+  for (int c = j0 + (int)sg; c < j1; c += 8) {
+    device const bfloat* h = mhead + (size_t)c * R + lane * 8;
+    float d = 0.f;
+    for (int k = 0; k < 8; k++) d = fma(float(h[k]), e[k], d);
+    d = simd_sum(d);
+    ds_best(bv, bi, x[c] + d, c);
+  }
+  threadgroup float tv[8];
+  threadgroup int ti[8];
+  if (lane == 0) { tv[sg] = bv; ti[sg] = bi; }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid == 0) {
+    for (int s = 0; s < 8; s++) ds_best(bv, bi, tv[s], ti[s]);
+    pv[p] = bv;
+    pi[p] = bi;
+  }
+}
+
 // Router selection in rank form (p20-ds; decodek's route_rank idea): the same picks and weights as ds_router_topk
 // (score s = sqrt(softplus(l)), choice value s + bias, ties to the lower expert; weight = s / (sum of the picks' s in
 // pick order + 1e-20) * route_scale), but every expert's rank is counted in parallel: expert e is pick rank(e) when
