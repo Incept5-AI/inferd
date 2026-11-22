@@ -4,7 +4,7 @@
 // path, modelled on glm5f_server: every layer resident, Engram tables resident (HY_ENGRAM_RESIDENT=1 is set here unless
 // the caller set it), continuous batching of decode rows plus prefill chunks in one ragged step, one slot per running
 // request (no prefix reuse yet: a request always prefills from position 0).
-//   hy4_server <model_dir> <socket> [max_running=4] [max_ctx=135168] [prefill_rows=1024]
+//   hy4_server <model_dir> <socket> [max_running=4] [max_ctx=135168] [prefill_rows=2048]
 #include <chrono>
 #include <deque>
 #include <poll.h>
@@ -63,7 +63,7 @@ int main(int argc, char** argv) {
   knob::init(argc, argv, "hy4_server");
   if (argc < 3) { fprintf(stderr, "usage: hy4_server <model_dir> <socket> [max_running] [max_ctx] [prefill_rows]\n"); return 1; }
   const int max_running = argc > 3 ? atoi(argv[3]) : 4, max_ctx = argc > 4 ? atoi(argv[4]) : 135168;
-  const int pf_rows = argc > 5 ? atoi(argv[5]) : 1024;
+  const int pf_rows = argc > 5 ? atoi(argv[5]) : 2048;  // 2048: expert tiles fill (16k prefill +3% over 1024)
   @autoreleasepool {
     NSString* exe = [[NSBundle mainBundle] executablePath];
     std::string dir = [[exe stringByDeletingLastPathComponent] UTF8String];
