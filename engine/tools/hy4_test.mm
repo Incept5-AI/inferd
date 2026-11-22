@@ -434,6 +434,7 @@ int main(int argc, char** argv) {
         if (m.lmqa.amm_min < 0) m.lmqa.amm_min = knob::i(KN::HY_ABS_MM, 16);
         const Def d0{m.moe_op.m1_max, m.moe_op.sh_rows, m.moe_op.rlog_mm, ops::qmvm_cfg.max, ops::qmvm_cfg.ysplit,
                      ops::qmvm_cfg.mps, m.lmqa.amm_min, dsp ? dsp->route.big_min : 0, ops::qmvm_cfg.rps, ops::qmvm_cfg.nsg, ops::qmvm_cfg.yrps, ops::qmvm_cfg.ynsg};
+        int poisonc = 0, poisons = 0;
         int clean = 0, clean0 = getenv("HY_BENCH_ARM_CLEAN") ? atoi(getenv("HY_BENCH_ARM_CLEAN")) : 0;
         auto restore = [&] {
           m.moe_op.m1_max = d0.m1_max, m.moe_op.sh_rows = d0.sh, m.moe_op.rlog_mm = d0.rlog;
@@ -452,6 +453,8 @@ int main(int argc, char** argv) {
           else if (k == "HY_ABS_MM") m.lmqa.amm_min = v;
           else if (k == "HY_PF_MIN") { for (auto* dk : {dsp, dsw}) if (dk) dk->route.big_min = v; }
           else if (k == "CLEAN") clean = v;
+          else if (k == "POISONC") poisonc = v, clean = v ? 1 : clean;
+          else if (k == "POISONS") poisons = v;
           else if (k == "HY_QMVM_RPS") ops::qmvm_cfg.rps = v;
           else if (k == "HY_QMVM_NSG") ops::qmvm_cfg.nsg = v;
           else if (k == "HY_QMVM_YRPS") ops::qmvm_cfg.yrps = v;
@@ -461,6 +464,18 @@ int main(int argc, char** argv) {
         // CLEAN=1 (per arm) / HY_BENCH_ARM_CLEAN=1: before the arm, zero every cache row from the arms' start position on
         // (latents; sparse layers' token keys and the group keys of groups from there), so the arm sees the memory a
         // first run sees (a debug check for reads beyond a row's position).
+        // POISONC=1: as CLEAN but the rows are filled with 0xff bytes (NaN in bf16 / f32), so a read of a row beyond a
+        // row's position turns its logits NaN. POISONS=1: before every step, every step scratch buffer (all c.scratch
+        // allocations but the caches, the rope tables and the zero counts) is filled with 0xff: a read of a value not
+        // written earlier in the same step turns NaN. Arms report steps with NaN logits.
+        std::set<void*> keep_scr;
+        for (auto& lc : m.caches) for (const BufRef* b : {&lc.lat, &lc.tk, &lc.gk}) if (b->buf) keep_scr.insert((__bridge void*)b->buf);
+        for (const BufRef* b : {&m.inv_sparse, &m.inv_swa, &m.lmqa.zcnt, &m.moe_op.ctr}) if (b->buf) keep_scr.insert((__bridge void*)b->buf);
+        auto poison_scratch = [&] {
+          m.c.sync();
+          for (auto& [b, n] : m.c.scratch_list)
+            if (!keep_scr.count((__bridge void*)b)) memset(b.contents, 0xff, n);
+        };
         auto zero_future = [&] {
           m.c.sync();
           for (int s = 0; s < B; s++) {
@@ -469,9 +484,10 @@ int main(int argc, char** argv) {
               auto& lc = m.caches[li];
               for (int p = p0; p < p1; p++) {
                 const size_t row = (size_t)blocks[s][p / 32] * 32 + p % 32;
-                memset(lc.lat.ptr<char>() + row * 576 * 2, 0, 576 * 2);
-                if (lc.tk.buf) memset(lc.tk.ptr<char>() + row * 128 * 4, 0, 128 * 4);
-                if (lc.gk.buf && p % 4 == 0) memset(lc.gk.ptr<char>() + (row / 4) * 128 * 4, 0, 128 * 4);
+                const int fill = poisonc ? 0xff : 0;
+                memset(lc.lat.ptr<char>() + row * 576 * 2, fill, 576 * 2);
+                if (lc.tk.buf) memset(lc.tk.ptr<char>() + row * 128 * 4, fill, 128 * 4);
+                if (lc.gk.buf && p % 4 == 0) memset(lc.gk.ptr<char>() + (row / 4) * 128 * 4, fill, 128 * 4);
               }
             }
           }
@@ -488,7 +504,7 @@ int main(int argc, char** argv) {
           const size_t c = arm.find(':');
           const std::string name = arm.substr(0, c);
           restore();
-          clean = clean0;
+          clean = clean0, poisonc = 0, poisons = 0;
           if (c != std::string::npos)
             for (size_t a = c + 1; a < arm.size();) {
               size_t b = arm.find(',', a);
@@ -502,13 +518,22 @@ int main(int argc, char** argv) {
           auto sq = seqs;
           double ts = 0;
           const uint64_t da = Enc::dispatches;
+          int nan_steps = 0, first_nan = -1;
           for (int it = 0; it < 2 + ntok; it++) {
+            if (poisons) poison_scratch();
             if (it == 2) m.c.sync(), ts = ops::OpCtx::wall();
             std::vector<ops::SeqWork> w;
             for (int s = 0; s < B; s++) w.push_back({s, (int)sq[s].size() - 1, 1, &sq[s], &blocks[s]});
             m.step(w, X, B);
-            for (int s = 0; s < B; s++) sq[s].push_back(argmaxp(m.logits(s), m.V));
+            bool nan = false;
+            for (int s = 0; s < B; s++) {
+              const float* lg = m.logits(s);
+              if (poisonc || poisons) for (int v = 0; v < m.V; v++) if (lg[v] != lg[v]) { nan = true; break; }
+              sq[s].push_back(argmaxp(lg, m.V));
+            }
+            if (nan) { nan_steps++; if (first_nan < 0) first_nan = it; }
           }
+          if (poisonc || poisons) printf("poison B=%d %s: NaN logits in %d of %d steps (first at step %d)\n", B, name.c_str(), nan_steps, 2 + ntok, first_nan);
           const double dts = ops::OpCtx::wall() - ts;
           int ndiff = 0;
           if (ref.empty()) ref = sq;

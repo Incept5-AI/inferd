@@ -91,7 +91,11 @@ int main(int argc, char** argv) {
     const bool pfx_fast = getenv("HY4_PREFIX_FAST") && atoi(getenv("HY4_PREFIX_FAST"));
     const int pfx_align = pfx_fast ? std::max(1, getenv("HY4_PREFIX_ALIGN") ? atoi(getenv("HY4_PREFIX_ALIGN")) : 32) : pf_rows;
     std::vector<int> slot_xok(max_running, 0);  // exact mode: rows [0, xok) were computed in full aligned prefill chunks
-    long long pfx_reqs = 0, pfx_toks = 0;
+    long long pfx_reqs = 0, pfx_toks = 0, nan_rows = 0;
+    // HY4_POISON_FREE=1 (debug gate): at admission, a slot's cache rows from the resume point on are filled with 0xff
+    // (NaN), so any read of a row the request has not written yet (a stale row of an earlier occupant, or a row beyond a
+    // position) makes its logits NaN; rows with NaN logits are counted and logged.
+    const bool poison_free = getenv("HY4_POISON_FREE") && atoi(getenv("HY4_POISON_FREE"));
     fprintf(stderr, "hy4_server: loaded in %.0f s; %d slots x %d tokens, prefill chunks of %d rows; %.1f GiB allocated (budget %.1f)\n",
             now() - t0, max_running, cap, pf_rows, g.dev.currentAllocatedSize / 1073741824.0,
             g.dev.recommendedMaxWorkingSetSize / 1073741824.0);
@@ -181,6 +185,18 @@ int main(int argc, char** argv) {
           r->fed.assign(r->prompt.begin(), r->prompt.begin() + keep);
           r->cached = keep, r->xok = keep;
           slot_kv[best].resize(keep);  // rows from `keep` on are rewritten by this request
+          if (poison_free) {
+            m.c.sync();
+            for (int li = 0; li < m.nl_res; li++) {
+              auto& lc = m.caches[li];
+              for (int p = keep; p < cap; p++) {
+                const size_t row = (size_t)blocks[best][p / 32] * 32 + p % 32;
+                memset(lc.lat.ptr<char>() + row * 576 * 2, 0xff, 576 * 2);
+                if (lc.tk.buf) memset(lc.tk.ptr<char>() + row * 128 * 4, 0xff, 128 * 4);
+                if (lc.gk.buf && p % 4 == 0) memset(lc.gk.ptr<char>() + (row / 4) * 128 * 4, 0xff, 128 * 4);
+              }
+            }
+          }
           if (keep) pfx_reqs++, pfx_toks += keep;
           running.push_back(r);
         }
@@ -222,6 +238,11 @@ int main(int argc, char** argv) {
           if ((int)i < nd) lg = m.logits((int)i);
           else { lgv = m.head(X, last_row[i - nd]); lg = lgv.data(); }
           r->decoding = true;
+          if (poison_free) {
+            bool nan = false;
+            for (int v = 0; v < m.V && !nan; v++) nan = lg[v] != lg[v];
+            if (nan) { nan_rows++; fprintf(stderr, "hy4_server: NaN logits (request %lld, position %zu, %lld so far)\n", r->id, r->fed.size() - 1, nan_rows); }
+          }
           const int t = sample(lg, m.V, *r);
           char head[64];
           snprintf(head, sizeof head, "{\"id\":%lld,", r->id);
@@ -270,8 +291,8 @@ int main(int argc, char** argv) {
       for (auto* r : running) { slot_kv[r->slot] = r->fed, slot_xok[r->slot] = r->xok; slot_busy[r->slot] = false; delete r; }
       for (auto* r : waiting) delete r;
       close(fd);
-      fprintf(stderr, "hy4_server: client gone after %llu steps; prefix reuse %lld requests, %lld tokens\n",
-              (unsigned long long)steps, pfx_reqs, pfx_toks);
+      fprintf(stderr, "hy4_server: client gone after %llu steps; prefix reuse %lld requests, %lld tokens; NaN logit rows %lld\n",
+              (unsigned long long)steps, pfx_reqs, pfx_toks, nan_rows);
     }
   }
   return 0;

@@ -9,6 +9,7 @@
 #include <functional>
 #include <map>
 #include <string>
+#include <vector>
 #include "../backend/metal/gpu.h"
 
 namespace ops {
@@ -32,7 +33,13 @@ struct OpCtx {
   Arena* arena = nullptr;  // when set, loads go to the arena
   explicit OpCtx(Gpu& g, int max_tokens = 0) : g(g), max_tokens(max_tokens) {}
   BufRef alloc(size_t n) { return arena ? arena->take(n) : BufRef(g.alloc(std::max<size_t>(n, 16))); }
-  BufRef scratch(size_t n) { return BufRef(g.alloc(std::max<size_t>(n, 16))); }  // never from the arena
+  BufRef scratch(size_t n) {  // never from the arena
+    BufRef b(g.alloc(std::max<size_t>(n, 16)));
+    scratch_list.push_back({b.buf, std::max<size_t>(n, 16)});
+    return b;
+  }
+  // Every scratch allocation (debug: a bench can poison step scratch between steps to find reads of stale values).
+  std::vector<std::pair<id<MTLBuffer>, size_t>> scratch_list;
 
   // One command buffer, committed and waited (HY_PROF=1: wall time per label). The autorelease pool matters: the
   // command buffer retains every bound buffer.
