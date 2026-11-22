@@ -1295,6 +1295,17 @@ struct Dsv41 {
       finish();
       memcpy(picks, pks.ptr<int>(), (size_t)hr * 4);
       picks = nullptr;  // written
+    } else if (n >= 8 && ds_rows_max > 0 && H % 64 == 0 && V % 8 == 0) {
+      // many sequences: gather their last rows, then the row kernels in 8-row tiles (fp32 logits, the same bits as one
+      // row alone: batch invariant). The bf16 GEMM below rounded the logits to bf16 at >= 8 sequences (ds_batch_test).
+      for (int base = 0; base < n; base += 64) {
+        const int m = std::min(64, n - base);
+        for (int k = 0; k < m; k++) copy16(e, xn.at((size_t)(ro[base + k + 1] - 1) * H * 2), x.at((size_t)k * H * 2), H);
+        ds_rows_run(g, e, 1, head, head, x, H, lg, V, V, H, m, true);
+        if (picks) pick(lg, false, m, base);
+        finish();
+        if (out) memcpy(out + (size_t)base * V, lg.ptr<float>(), (size_t)m * V * 4);
+      }
     } else if (n >= 8 && !knob::present(KN::DS_NO_BF16_GEMM)) {  // many sequences: gather their last rows, one head GEMM (bf16 logits)
       for (int base = 0; base < n; base += 64) {
         const int m = std::min(64, n - base);
