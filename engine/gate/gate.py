@@ -110,9 +110,41 @@ def engine_knobs(engine):
     return _KNOBS
 
 
+_WARNED = set()
+
+
+def extra_env(engine):
+    """GATE_EXTRA_ENV="K=V ..." (refactor C2c, 22 Nov): engine knobs applied on top of every run's recorded env. The
+    caller's own environment never reaches the engine (child_env strips every engine knob, so baselines stay clean),
+    which made `KNOB=x gate.py ...` arms silently run the default build; this is the explicit way to run an arm.
+    Unknown names are an error (a typo would otherwise be a silent no-op)."""
+    raw = os.environ.get("GATE_EXTRA_ENV", "").split()
+    if not raw:
+        return {}
+    knobs = set(engine_knobs(engine))
+    out = {}
+    for kv in raw:
+        if "=" not in kv:
+            raise SystemExit(f"gate: GATE_EXTRA_ENV entry {kv!r} is not K=V")
+        k, v = kv.split("=", 1)
+        if k not in knobs:
+            raise SystemExit(f"gate: GATE_EXTRA_ENV names {k}, which is not an engine knob of {engine}")
+        out[k] = v
+    return out
+
+
 def child_env(engine, env):
-    e = {k: v for k, v in os.environ.items() if k not in set(engine_knobs(engine))}
+    knobs = set(engine_knobs(engine))
+    dropped = sorted(k for k in os.environ if k in knobs and k not in env)
+    extra = extra_env(engine)
+    lost = [k for k in dropped if k not in extra]
+    if lost and tuple(lost) not in _WARNED:
+        _WARNED.add(tuple(lost))
+        print(f"gate: WARNING: engine knobs in the caller's environment are NOT passed to the engine: {', '.join(lost)} "
+              "(an arm must use GATE_EXTRA_ENV=\"K=V ...\")", file=sys.stderr)
+    e = {k: v for k, v in os.environ.items() if k not in knobs}
     e.update(env)
+    e.update(extra)
     return e
 
 
@@ -196,6 +228,8 @@ def plan_runs(args):
 
 
 def cmd_freeze(args):
+    if os.environ.get("GATE_EXTRA_ENV"):
+        raise SystemExit("gate freeze: GATE_EXTRA_ENV is set; a baseline records only preset envs (unset it)")
     engine = os.path.abspath(args.engine)
     cid = refcache.ckpt_id(args.model)
     mach = machine()

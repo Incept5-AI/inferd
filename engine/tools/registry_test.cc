@@ -3,6 +3,7 @@
 //   2. Approx: the `exact` preset turns every Approx knob off, i.e. it is 0 by default with no rule, or preset_exact
 //      sets it to 0, or it only refines a parent Approx knob that exact turns off (kSub below, with the parent named).
 //   3. Every preset entry names a registered knob.
+// registry_test --print-config: print the knob table as resolved from the environment (no GPU, no model).
 // Build: clang++ -std=c++20 -O2 -Isrc tools/registry_test.cc -o build/registry_test (build.sh).
 #include <cstdio>
 #include <map>
@@ -14,8 +15,11 @@ static const std::map<std::string, std::string> kSub = {
     {"KV4_ROT", "KV4"}, {"FUSE_A8", "W4A8"}, {"ANE_A8", "ANE_UNITS"}, {"ANE_A8D", "ANE_UNITS"},
 };
 
-int main() {
+int main(int argc, char** argv) {
   using namespace knob;
+  // --print-config: the resolved registry for this process's environment (host-only; gate tests check that an arm's
+  // env reaches the engine, refactor C2c).
+  if (argc > 1 && std::string(argv[1]) == "--print-config") { print_config(stdout); return 0; }
   int bad = 0, nq = 0, na = 0;
   auto in = [](const std::vector<PresetSet>& p, const std::string& k) -> const char* {
     for (auto& s : p) if (k == s.knob) return s.value;

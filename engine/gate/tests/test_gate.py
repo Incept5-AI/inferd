@@ -250,5 +250,48 @@ class C1(unittest.TestCase):
                 positions.SETS.pop("synt", None)
 
 
+class C2c(unittest.TestCase):
+    """gate.py child_env (22 Nov, FN lane): the caller's engine knobs never reach the engine; GATE_EXTRA_ENV does, and an
+    arm run through it changes the config the engine resolves (registry_test --print-config, host-only)."""
+    def setUp(self):
+        import gate
+        self.g = gate
+        self.saved = {k: os.environ.get(k) for k in ("GATE_EXTRA_ENV", "ADMIT_RESERVE")}
+
+    def tearDown(self):
+        for k, v in self.saved.items():
+            os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+
+    def test_child_env(self):
+        os.environ.pop("GATE_EXTRA_ENV", None)
+        os.environ["ADMIT_RESERVE"] = "77"
+        self.assertNotIn("ADMIT_RESERVE", self.g.child_env(ENGINE, {"CB_SPLIT": "0"}))
+        os.environ["GATE_EXTRA_ENV"] = "ADMIT_RESERVE=99"
+        e = self.g.child_env(ENGINE, {"CB_SPLIT": "0"})
+        self.assertEqual((e["ADMIT_RESERVE"], e["CB_SPLIT"]), ("99", "0"))
+        os.environ["GATE_EXTRA_ENV"] = "NOT_A_KNOB_XYZ=1"
+        with self.assertRaises(SystemExit):
+            self.g.child_env(ENGINE, {})
+
+    def test_arm_changes_resolved_config(self):
+        tool = os.path.join(ENGINE, "build", "registry_test")
+        if not os.path.exists(tool):
+            self.skipTest("build/registry_test missing (./build.sh)")
+
+        def resolved(extra):
+            os.environ["ADMIT_RESERVE"] = "77"  # inherited: must be ignored
+            if extra:
+                os.environ["GATE_EXTRA_ENV"] = extra
+            else:
+                os.environ.pop("GATE_EXTRA_ENV", None)
+            out = subprocess.run([tool, "--print-config"], env=self.g.child_env(ENGINE, {}), capture_output=True,
+                                 text=True, check=True).stdout
+            return next(l.split("\t")[1:3] for l in out.splitlines() if l.startswith("ADMIT_RESERVE\t"))
+        self.assertEqual(resolved(""), ["512", "default"])
+        v, src = resolved("ADMIT_RESERVE=99")
+        self.assertEqual(v, "99")
+        self.assertNotEqual(src, "default")
+
+
 if __name__ == "__main__":
     unittest.main()
