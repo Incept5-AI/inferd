@@ -457,6 +457,108 @@ kernel void qmvs(device const bfloat* A [[buffer(0)]],
 QVS(1, 0) QVS(1, 1) QVS(1, 2)
 QVS(2, 0) QVS(2, 1) QVS(2, 2)
 QVS(4, 0) QVS(4, 1) QVS(4, 2)  // FN_NATIVE_VERIFY: 3-4 row verify blocks on native widths
+// qmvs with the activations held as bf16 in registers (fn-decode 22 Nov, verify rows): the same values and float code
+// per row as qmvs, half the activation registers (qmvs R = 4 spills).
+template <int BITS, int R, int MODE>
+inline void qmvs_bodyh(device const bfloat* A, device const uchar* wbase, device const bfloat* S, device const bfloat* Bz,
+                      device void* Cv, constant GemmArgs& p, int row0, int m0, uint lane) {
+  constexpr int ROWS = 4, VPT = 16, BLOCK = 32 * VPT;
+  const int M = p.M, N = p.N, K = p.K;
+  const int kg = K / G;
+  const size_t rowb = (size_t)K * BITS / 8;
+  device const uchar* ws = wbase + lane * (VPT * BITS / 8);
+  device const bfloat* sp = S + (size_t)row0 * kg + lane / 4;
+  device const bfloat* bp = Bz + (size_t)row0 * kg + lane / 4;
+  device const bfloat* xp = A + (size_t)m0 * K + lane * VPT;
+  float res[R][ROWS];
+#pragma unroll
+  for (int r = 0; r < R; r++)
+#pragma unroll
+    for (int j = 0; j < ROWS; j++) res[r][j] = 0;
+  for (int k = 0; k < K; k += BLOCK) {
+    if (k + (int)lane * VPT >= K) { ws += BLOCK * BITS / 8; sp += BLOCK / G; bp += BLOCK / G; xp += BLOCK; continue; }
+    bfloat xt[R][VPT];
+    float xs[R];
+#pragma unroll
+    for (int r = 0; r < R; r++) {
+      xs[r] = 0;
+      bool ok = m0 + r < M;
+#pragma unroll
+      for (int i = 0; i < VPT; i++) {
+        xt[r][i] = ok ? xp[r * K + i] : bfloat(0.f);
+        xs[r] += float(xt[r][i]);
+      }
+    }
+#pragma unroll
+    for (int j = 0; j < ROWS; j++) {
+      if (row0 + j >= N) break;
+      uint qv[16];
+      qmvs_vals<BITS>(ws + (size_t)j * rowb, qv);
+      float s = sp[(size_t)j * kg], b = bp[(size_t)j * kg];
+#pragma unroll
+      for (int r = 0; r < R; r++) {
+        float acc = 0;
+#pragma unroll
+        for (int q = 0; q < 4; q++) {  // qmv8's expression on the same integer values (xr is 0 here)
+          acc += float(xt[r][4 * q]) * float(qv[4 * q]) + float(xt[r][4 * q + 1]) * float(qv[4 * q + 1]) +
+                 float(xt[r][4 * q + 2]) * float(qv[4 * q + 2]) + float(xt[r][4 * q + 3]) * float(qv[4 * q + 3]);
+        }
+        res[r][j] += s * acc + b * xs[r];
+      }
+    }
+    ws += BLOCK * BITS / 8;
+    sp += BLOCK / G;
+    bp += BLOCK / G;
+    xp += BLOCK;
+  }
+#pragma unroll
+  for (int r = 0; r < R; r++) {
+#pragma unroll
+    for (int j = 0; j < ROWS; j++) {
+      float v = simd_sum(res[r][j]);
+      int m = m0 + r, n = row0 + j;
+      if (lane != 0 || m >= M || n >= N) continue;
+      size_t o = (size_t)m * N + n;
+      if (MODE == 2) ((device float*)Cv)[o] = v;
+      else if (MODE == 1) ((device bfloat*)Cv)[o] = bfloat(v + float(((device bfloat*)Cv)[o]));
+      else ((device bfloat*)Cv)[o] = bfloat(v);
+    }
+  }
+}
+template <int R, int MODE>
+kernel void qmvsh(device const bfloat* A [[buffer(0)]],
+                 device const uchar* Wn [[buffer(1)]],
+                 device const bfloat* S [[buffer(2)]],
+                 device const bfloat* Bz [[buffer(3)]],
+                 device void* Cv [[buffer(4)]],
+                 constant GemmArgs& p [[buffer(5)]],
+                 device const int4* segs [[buffer(6)]],
+                 constant SegArgs& sa [[buffer(7)]],
+                 uint2 tg [[threadgroup_position_in_grid]],
+                 uint sg [[simdgroup_index_in_threadgroup]],
+                 uint lane [[thread_index_in_simdgroup]]) {
+  const int row0 = tg.y * 8 + sg * 4, m0 = tg.x * R;
+  if (row0 >= p.N) return;
+  int start = 0;
+  for (int i = 0; i < sa.n; i++) {
+    const int4 sd = segs[i];
+    if (row0 < sd.x) {
+      device const uchar* wb = Wn + (size_t)(uint)sd.z + (size_t)(row0 - start) * ((size_t)p.K * sd.y / 8);
+      switch (sd.y) {
+        case 4: qmvs_bodyh<4, R, MODE>(A, wb, S, Bz, Cv, p, row0, m0, lane); return;
+        case 5: qmvs_bodyh<5, R, MODE>(A, wb, S, Bz, Cv, p, row0, m0, lane); return;
+        case 6: qmvs_bodyh<6, R, MODE>(A, wb, S, Bz, Cv, p, row0, m0, lane); return;
+        default: qmvs_bodyh<8, R, MODE>(A, wb, S, Bz, Cv, p, row0, m0, lane); return;
+      }
+    }
+    start = sd.x;
+  }
+}
+#define QVSH(R, MODE)                                                                             \
+  template [[host_name("qmvsh_r" #R "_m" #MODE)]] kernel void qmvsh<R, MODE>(                     \
+      device const bfloat*, device const uchar*, device const bfloat*, device const bfloat*,     \
+      device void*, constant GemmArgs&, device const int4*, constant SegArgs&, uint2, uint, uint);
+QVSH(2, 0) QVSH(2, 1) QVSH(2, 2)
 
 // ---------------------------------------------------------------------------------------------
 // Embedding lookup from a 4-bit table. grid (D/256 groups... ) : one thread per output element.

@@ -133,20 +133,24 @@ int main(int argc, char** argv) {
             QB.push_back(A((size_t)QN * (QK / 64) * 2)); fill_bf16(QB.back(), 0xbc00, 255);
           }
           seg = A(16); int* sp = seg.ptr<int>(); sp[0] = QN; sp[1] = bits; sp[2] = 0; sp[3] = 0;
-          xq = A((size_t)QK * 2 * 2); yq = A((size_t)QN * 4 * 2); qb = bits;
+          xq = A((size_t)QK * 2 * 8); yq = A((size_t)QN * 4 * 8); qb = bits;
           if (getenv("KB_WIDE")) fill_wide(xq, 110, 16); else fill_bf16(xq, 0x3f80, 127);
         }
         static int qi = 0;
-        f = [&](Enc& e, Lw& l) { struct { int M, N, K, xr; } an{1, QN, QK, 0}; struct { int n; } sa{1};
-          e.k(getenv("KB_QMVS") ? getenv("KB_QMVS") : "qmvs_r1_m0").buf(0, xq).buf(1, QW[qi % NQ]).buf(2, QS[qi % NQ]).buf(3, QB[qi % NQ]).buf(4, yq).args(5, an)
+        static const char* qname = nullptr;  // KB_QCMP: KB_QMVS_A for the first run (its grid from KB_RA)
+        static const int QM = getenv("KB_M") ? atoi(getenv("KB_M")) : 1;
+        f = [&](Enc& e, Lw& l) { struct { int M, N, K, xr; } an{QM, QN, QK, 0}; struct { int n; } sa{1};
+          const char* qn = qname ? qname : getenv("KB_QMVS") ? getenv("KB_QMVS") : "qmvs_r1_m0";
+          const int QR = atoi(strstr(qn, "_r") + 2);
+          e.k(qn).buf(0, xq).buf(1, QW[qi % NQ]).buf(2, QS[qi % NQ]).buf(3, QB[qi % NQ]).buf(4, yq).args(5, an)
               .buf(6, seg).args(7, sa); qi++;
-          e.groups(S3(1, QN / 8), S3(64)); };
+          e.groups(S3((QM + QR - 1) / QR, QN / 8), S3(64)); };
         bytes = (double)QN * QK * bits / 8 + (double)QN * QK / 64 * 4;
         if (getenv("KB_QCMP")) {  // run once on weight copy 0 with library A and with build/, compare y
           auto run1 = [&](Gpu& gg) { memset(yq.buf.contents, 0, yq.buf.length); id<MTLCommandBuffer> cb = [gg.queue commandBuffer]; Enc e(gg, cb);
             qi = 0; f(e, L[0]); e.end(); [cb commit]; [cb waitUntilCompleted];
             return std::vector<uint8_t>((uint8_t*)yq.buf.contents, (uint8_t*)yq.buf.contents + yq.buf.length); };
-          auto ya = run1(gb ? *gb : g), yb = run1(g);
+          qname = getenv("KB_QMVS_A"); auto ya = run1(gb ? *gb : g); qname = nullptr; auto yb = run1(g);
           printf("%s: %s\n", c.c_str(), ya == yb ? "identical bytes" : "DIFFERS");
           continue;
         }

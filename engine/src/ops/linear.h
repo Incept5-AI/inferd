@@ -540,14 +540,17 @@ struct LinearOps : route::RoutePolicy {
     flush_split(e);
     // FN_NATIVE_VERIFY (fn-decode): 3-4 rows (MTP verify blocks) of a native-width linear on qmvs, every row per
     // weight read, instead of MLX's qmm on the widened 8-bit copy (fp32 accumulation, a different order)
-    static const bool nat_ver = knob::i(KN::FN_NATIVE_VERIFY) != 0;
-    if (nat_ver && W.nsegs && W.bits == 8 && M >= 3 && M <= 4 && !a8_ready) {
+    // 2 (default, 22 Nov): qmvsh_r2 (bf16 activations in registers, 2 rows per threadgroup column; each row's bits
+    // equal qmvs_r1's, so verify rows get the decode rows' dense outputs); 1: qmvs_r4 (spills, slower)
+    static const int nat_ver = knob::i(KN::FN_NATIVE_VERIFY);
+    if (nat_ver && W.nsegs && W.bits == 8 && M >= 3 && M <= (nat_ver == 2 ? 8 : 4) && !a8_ready) {
       GemmArgs an{M, W.N, W.K, 0};
       struct { int n; } sa{W.nsegs};
       char nm[24];
-      snprintf(nm, sizeof nm, "qmvs_r4_m%d", mode);
+      const int R = nat_ver == 2 ? 2 : 4;
+      snprintf(nm, sizeof nm, nat_ver == 2 ? "qmvsh_r2_m%d" : "qmvs_r4_m%d", mode);
       e.k(nm).buf(0, A).buf(1, W.nat).buf(2, W.s).buf(3, W.b).buf(4, C).args(5, an).buf(6, W.segs).args(7, sa);
-      e.groups(S3(1, (W.N + 7) / 8), S3(64));
+      e.groups(S3((M + R - 1) / R, (W.N + 7) / 8), S3(64));
       return;
     }
     if (W.tiled) { wxa16t(e, A, W, C, M, mode); return; }  // every M: only wxa16t reads the tile-major layout
