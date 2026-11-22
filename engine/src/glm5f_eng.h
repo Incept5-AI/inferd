@@ -39,6 +39,65 @@ struct G5Engine {
   std::vector<QLinear> kin;
   struct QmvfArgs { int R, N; };
   struct KdaArgs { int R, NS, PS, pad; float lower, eps; };
+  // Stack sibling linears (same K and bits) row-wise into one buffer; the parts become views into it (P19c / P19h).
+  QLinear stack_rows(const std::vector<QLinear*>& p) {
+    const int bits = p[0]->bits, K = p[0]->K;
+    int N = 0;
+    for (auto* q : p) N += q->N;
+    const size_t rb = (size_t)K * bits / 8, gb = (size_t)K / 64 * 2;
+    QLinear w = *p[0];
+    w.N = N, w.wq = m.buf(N * rb), w.s = m.buf(N * gb), w.b = m.buf(N * gb);
+    for (size_t i = 0, r0 = 0; i < p.size(); r0 += p[i]->N, i++) {
+      memcpy(w.wq.ptr<char>() + r0 * rb, p[i]->wq.ptr<char>(), p[i]->N * rb);
+      memcpy(w.s.ptr<char>() + r0 * gb, p[i]->s.ptr<char>(), p[i]->N * gb);
+      memcpy(w.b.ptr<char>() + r0 * gb, p[i]->b.ptr<char>(), p[i]->N * gb);
+      p[i]->wq = w.wq.at(r0 * rb), p[i]->s = w.s.at(r0 * gb), p[i]->b = w.b.at(r0 * gb);  // the originals are released
+    }
+    return w;
+  }
+  // MLA sibling stacks for steps <= 8 rows (G5_MLA_STACK=1; refactor P19h, TF's x_proj / qr_proj): xa = runs of equal
+  // bits over q_a | kv_a | indexer wk | indexer weights_proj (outputs qa, kva, ikr, iwb), qr = q_b | indexer wq_b (qb,
+  // iqb; steps with the indexer only). part[i]: the output slot of the run's i-th piece (0 qa, 1 kva, 2 ikr, 3 iwb |
+  // 0 qb, 1 iqb).
+  struct Stack { QLinear w; int np = 0, part[4] = {0, 0, 0, 0}, bound[4] = {0, 0, 0, 0}; };
+  std::vector<std::vector<Stack>> xa_st;
+  std::vector<Stack> qr_st;
+  void stack_mla(Glm5Flash::Layer& y) {
+    QLinear* xa[4] = {&y.q_a.q, &y.kv_a.q, &y.ik.q, &y.iw.q};
+    for (auto* q : xa) if (q->K != 4096 || (q->bits != 4 && q->bits != 8) || q->flipped || q->ldk || q->N % 4) return;
+    QLinear* qr[2] = {&y.q_b.q, &y.iq.q};
+    for (int i = 0; i < 4;) {
+      int j = i;
+      while (j < 4 && xa[j]->bits == xa[i]->bits) j++;
+      Stack st;
+      std::vector<QLinear*> p(xa + i, xa + j);
+      for (int k = i, n = 0; k < j; k++) { st.part[st.np] = k; n += xa[k]->N; st.bound[st.np++] = n; }
+      st.w = stack_rows(p);
+      xa_st.back().push_back(st);
+      i = j;
+    }
+    if (qr[0]->K == 1536 && qr[1]->K == 1536 && qr[0]->bits == qr[1]->bits && (qr[0]->bits == 4 || qr[0]->bits == 8) &&
+        !qr[0]->flipped && !qr[1]->flipped && !qr[0]->ldk && !qr[1]->ldk && qr[0]->N % 4 == 0 && qr[1]->N % 4 == 0) {
+      Stack st;
+      st.np = 2, st.part[0] = 0, st.part[1] = 1, st.bound[0] = qr[0]->N, st.bound[1] = qr[0]->N + qr[1]->N;
+      st.w = stack_rows({qr[0], qr[1]});
+      qr_st.back() = st;
+    }
+  }
+  struct QmvfSegArgs { int R, N, n1, n2, n3, pad; };
+  void enc_seg(Enc& e, const Stack& st, const BufRef& x, const BufRef* outs, int R) {
+    const int mb = R <= 1 ? 1 : R <= 2 ? 2 : R <= 4 ? 4 : 8, gi = st.w.N <= 8192 ? mb : mb <= 2 ? 1 : mb / 2;
+    char nm[48];
+    snprintf(nm, sizeof nm, "qmvf_seg%d_k%d_b%d", st.w.bits, st.w.K, mb / gi);
+    if (gi > 1) snprintf(nm + strlen(nm), sizeof nm - strlen(nm), "_g%d", gi);
+    const int N = st.w.N;
+    const QmvfSegArgs a{R, N, st.np > 1 ? st.bound[0] : N, st.np > 2 ? st.bound[1] : N, st.np > 3 ? st.bound[2] : N, 0};
+    const BufRef& o0 = outs[st.part[0]];
+    e.k(nm).buf(0, x).buf(1, st.w.wq).buf(2, st.w.s).buf(3, st.w.b).buf(4, o0).args(5, a)
+        .buf(6, st.np > 1 ? outs[st.part[1]] : o0).buf(7, st.np > 2 ? outs[st.part[2]] : o0)
+        .buf(8, st.np > 3 ? outs[st.part[3]] : o0);
+    e.groups(S3((N + 3) / 4), S3(64 * gi));
+  }
   bool stack_kda(Glm5Flash::Layer& y) {
     QLinear* p[6] = {&y.q.q, &y.k.q, &y.v.q, &y.fa.q, &y.ga.q, &y.b.q};
     const int C = m.Hl * m.Dl, want[6] = {C, C, C, m.Dl, m.Dl, m.Hl}, bits = p[0]->bits, K = p[0]->K;
@@ -71,7 +130,10 @@ struct G5Engine {
     for (int i = 0; i < NL; i++) {
       Ly.push_back(m.load_layer(i));
       kin.push_back({});
+      xa_st.push_back({});
+      qr_st.push_back({});
       if (m.linear[i] && knob::i(KN::G5_KDA_FUSE)) stack_kda(Ly.back());
+      if (!m.linear[i] && knob::i(KN::G5_MLA_STACK)) stack_mla(Ly.back());
       if (m.linear[i]) {
         kst.push_back(m.buf((size_t)nslot * m.Hl * 128 * 128 * 4));
         ktail.push_back(m.buf((size_t)nslot * 3 * 3 * C * 2));
@@ -378,16 +440,23 @@ struct G5Engine {
           e.groups(S3(m.Hl, R), S3(32));
           m.mm(e, yn, y.o.q, r_, R);
         } else {
-          m.mm(e, xn, y.q_a.q, qa, R);
+          const bool xs = R <= 8 && !xa_st[li].empty(), qs = R <= 8 && any_long && qr_st[li].w.N;  // P19h
+          if (xs) {
+            const BufRef outs[4] = {qa, kva, ikr, iwb};
+            for (const Stack& st : xa_st[li]) enc_seg(e, st, xn, outs, R);
+          } else m.mm(e, xn, y.q_a.q, qa, R);
           rmsnorm(e, qa, y.q_a_norm, qan, R, m.qlora);
-          m.mm(e, qan, y.q_b.q, qb, R);
-          m.mm(e, xn, y.kv_a.q, kva, R);
+          if (qs) {
+            const BufRef outs[2] = {qb, iqb};
+            enc_seg(e, qr_st[li], qan, outs, R);
+          } else m.mm(e, qan, y.q_b.q, qb, R);
+          if (!xs) m.mm(e, xn, y.kv_a.q, kva, R);
           rmsnorm(e, kva, y.kv_a_norm, lr, R, kv);
           int W512 = 512, W128 = 128;
           e.k("g5s_cache_put").buf(0, lr).buf(1, lat[li]).buf(2, rs).buf(3, rp).buf(4, sq).args(5, st).args(6, W512);
           e.threads(S3(512, R), S3(256));
           // Indexer keys and pool gates are cached for every row (later steps select over them).
-          m.mm(e, xn, y.ik.q, ikr, R);
+          if (!xs) m.mm(e, xn, y.ik.q, ikr, R);
           e.k("g5_layernorm128").buf(0, ikr).buf(1, y.ik_w).buf(2, y.ik_b).buf(3, ikn);
           e.groups(S3(R), S3(32));
           G5Args gm{R, D, 128, 0, 0, 0};
@@ -400,8 +469,8 @@ struct G5Engine {
           e.k("g5s_pool").buf(0, ikc[li]).buf(1, igc[li]).buf(2, y.iape).buf(3, pools[li]).buf(4, sq).args(5, st);
           e.threads(S3(128, maxwin, NS), S3(128));
           if (any_long) {
-            m.mm(e, qan, y.iq.q, iqb, R);
-            m.mm(e, xn, y.iw.q, iwb, R);
+            if (!qs) m.mm(e, qan, y.iq.q, iqb, R);
+            if (!xs) m.mm(e, xn, y.iw.q, iwb, R);
             G5Step ss = st;
             ss.eps = 1.f / std::sqrt(32.f) / std::sqrt(128.f);
             static const bool idx_mma = !knob::present(KN::G5_IDX_SCALAR);

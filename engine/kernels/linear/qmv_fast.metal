@@ -50,3 +50,44 @@ QF_K(4, 4096) QF_K(8, 4096) QF_K(4, 8192) QF_K(8, 8192)
 // GLM-5.3-Flash decode linears through Glm5Flash::mm (refactor P19g): q_b / indexer q (K 1536), dense down (12288), MLA
 // o_proj (16384); r2_n2 shapes only
 QF_B(4, 1536, 2, 2) QF_B(8, 1536, 2, 2) QF_B(4, 12288, 2, 2) QF_B(8, 12288, 2, 2) QF_B(4, 16384, 2, 2) QF_B(8, 16384, 2, 2)
+
+// qmvf_seg: qmvf over stacked sibling projections whose outputs go to separate buffers (refactor P19h; TF's x_proj
+// stacking). Output column n < a.n1 -> y0[m][n], < a.n2 -> y1[m][n - n1], < a.n3 -> y2[..], else y3[..] (each [R][width]
+// contiguous). Every boundary is a multiple of RPS, so a simdgroup's columns never straddle two outputs. The arithmetic
+// is qmvf's: bytes equal the separate qmvf calls on the unstacked rows.
+struct QmvfSegArgs { int R, N, n1, n2, n3, pad; };
+template <int BITS, int K, int RPS, int NSG, int MPS, int RG>
+kernel void qmvf_seg(device const bfloat* x [[buffer(0)]], device const uchar* W [[buffer(1)]],
+                     device const bfloat* S [[buffer(2)]], device const bfloat* Z [[buffer(3)]], device bfloat* y0 [[buffer(4)]],
+                     constant QmvfSegArgs& a [[buffer(5)]], device bfloat* y1 [[buffer(6)]], device bfloat* y2 [[buffer(7)]],
+                     device bfloat* y3 [[buffer(8)]], uint tg [[threadgroup_position_in_grid]],
+                     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  const int cg = (int)sg / RG, rg = (int)sg % RG;
+  const int n0 = ((int)tg * NSG + cg) * RPS;
+  if (n0 >= a.N) return;
+  constexpr int RBY = K * BITS / 8, KG = K / 64;
+  int rows[MPS];
+#pragma unroll
+  for (int m = 0; m < MPS; m++) rows[m] = rg * MPS + m < a.R ? rg * MPS + m : -1;
+  if (rows[0] < 0) return;
+  float acc[RPS * MPS];
+  dot1<BITS, false, K, RPS, MPS>(x, rows, W + (size_t)n0 * RBY, S + (size_t)n0 * KG, Z + (size_t)n0 * KG, lane, acc);
+  device bfloat* yo = n0 < a.n1 ? y0 : n0 < a.n2 ? y1 : n0 < a.n3 ? y2 : y3;
+  const int c0 = n0 < a.n1 ? 0 : n0 < a.n2 ? a.n1 : n0 < a.n3 ? a.n2 : a.n3;
+  const int wd = (n0 < a.n1 ? a.n1 : n0 < a.n2 ? a.n2 : n0 < a.n3 ? a.n3 : a.N) - c0;
+#pragma unroll
+  for (int j = 0; j < RPS; j++)
+#pragma unroll
+    for (int m = 0; m < MPS; m++) {
+      if (rows[m] < 0) continue;
+      const float v = simd_sum(acc[j * MPS + m]);
+      if (lane == 0) yo[(size_t)rows[m] * wd + n0 - c0 + j] = bfloat(v);
+    }
+}
+#define QS(BITS, K, B, RG, sfx)                                                                                         \
+  template [[host_name("qmvf_seg" #BITS "_k" #K "_b" #B sfx)]] kernel void qmvf_seg<BITS, K, 2, 2, B, RG>(               \
+      device const bfloat*, device const uchar*, device const bfloat*, device const bfloat*, device bfloat*,            \
+      constant QmvfSegArgs&, device bfloat*, device bfloat*, device bfloat*, uint, uint, uint);
+#define QS_K(BITS, K) QS(BITS, K, 1, 1, "") QS(BITS, K, 2, 1, "") QS(BITS, K, 2, 2, "_g2") QS(BITS, K, 2, 4, "_g4") \
+  QS(BITS, K, 1, 2, "_g2") QS(BITS, K, 1, 4, "_g4") QS(BITS, K, 1, 8, "_g8")
+QS_K(4, 4096) QS_K(8, 4096) QS_K(4, 1536) QS_K(8, 1536)
