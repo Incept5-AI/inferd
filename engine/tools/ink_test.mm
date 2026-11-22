@@ -316,6 +316,7 @@ int main(int argc, char** argv) {
     std::vector<int> sl(B);
     for (int b = 0; b < B; b++) sl[b] = b;
     int rounds = 0, acc_sum = 0, drafted = 0;
+    double t_draft = 0;  // drafter passes (the ANE study's bound for a drafter moved off the GPU)
     std::vector<int> hist(9, 0);
     t0 = now();
     bool going = true;
@@ -325,6 +326,7 @@ int main(int argc, char** argv) {
       for (int b = 0; b < B; b++) { ks[b] = Kfix > 0 ? Kfix : dep[b].choose(KM); kmax = std::max(kmax, ks[b]); }
       const double tr0 = now();
       if (kmax) dr.draft(nxt, pos, sl, kmax, drafts);
+      t_draft += now() - tr0;
       std::vector<int> tok, p0s, ns, tr, rows;
       for (int b = 0; b < B; b++) {
         tok.push_back(nxt[b]);
@@ -369,7 +371,8 @@ int main(int argc, char** argv) {
     printf("  acceptance: %.2f of %.2f drafts per round (%d rounds), %.2f tokens per round; hist", rounds ? (double)acc_sum / rounds : 0.,
            rounds ? (double)drafted / rounds : 0., rounds, rounds ? 1. + (double)acc_sum / rounds : 0.);
     for (int i = 0; i <= KM; i++) printf(" %d", hist[i]);
-    printf("\n  plain %.1f tok/s per sequence, drafted %.1f (%.2fx)\n", NG / tplain, NG / tspec, tplain / tspec);
+    printf("\n  plain %.1f tok/s per sequence, drafted %.1f (%.2fx); drafter passes %.2f s of %.2f (%.1f%%)\n", NG / tplain, NG / tspec,
+           tplain / tspec, t_draft, tspec, 100 * t_draft / tspec);
     if (Kfix <= 0) {  // the depth controller's view at the end
       const InkDepth& d = dep[0];
       double e = 1, pr = 1;
@@ -412,6 +415,17 @@ int main(int argc, char** argv) {
     for (int v : out) printf(" %d", v);
     printf("\nprefill %zu tokens %.2f s, decode %zu tokens %.2f s (%.1f tok/s)\n", ids.size(), t1 - t0, out.size(), t2 - t1,
            out.size() / (t2 - t1));
+    return 0;
+  }
+  if (cmd == "layout") {  // I1 shaping: the core descriptors of this model (caches by (layer, pass), attention, formats)
+    Inkling m(g, ck, 1024, 1, 1, argc > 3 ? atoi(argv[3]) : 8192);
+    const core::CacheLayout lay = m.cache_layout();
+    printf("%s", lay.describe().c_str());
+    printf("%zu specs, multipass %d, slot bytes %zu, geometry %016llx\n", lay.specs.size(), (int)lay.multipass(), lay.slot_bytes(),
+           (unsigned long long)lay.geometry_hash());
+    printf("attention: global %s; sliding %s\n", m.attn_spec(5).describe().c_str(), m.attn_spec(0).describe().c_str());
+    for (int l : {0, 1}) printf("experts layer %d: w13 %s, %zu bytes per expert\n", l, Inkling::fmt_of(m.L[l].w13).name().c_str(),
+                                Inkling::fmt_of(m.L[l].w13).matrix_bytes(m.L[l].w13.N, m.L[l].w13.K));
     return 0;
   }
   if (cmd == "bench") {

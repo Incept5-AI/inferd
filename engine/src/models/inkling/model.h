@@ -30,6 +30,9 @@
 #include "../../ops/base.h"
 #include "../../ops/linear.h"  // MlxGemmParams
 #include "args.h"
+#include "../../core/attn.h"
+#include "../../core/cache.h"
+#include "../../core/fmt.h"
 
 struct InkConfig {
   int D = 2304, L = 24, H = 24, Hkv = 8, Dh = 128, V = 201024, Vu = 200058, Dr = 16, rel_extent = 1024, window = 1024;
@@ -258,6 +261,38 @@ struct Inkling {
     st_m = c.scratch((size_t)n_slots * A * 3 * cfg.D * 4);
   }
   int cap_of(int l) const { return L[l].global ? max_ctx : ring_cap; }
+  // ---- I1 shaping (22 Nov): this model's caches, attention and expert formats as core descriptors (not yet driving the
+  // runtime). Every cache layer is keyed by (layer, pass): passes 2..3 of layers 6..17 have their own K/V and conv states.
+  core::CacheLayout cache_layout() const {
+    core::CacheLayout lay;
+    const size_t kvrow = (size_t)cfg.Hkv * cfg.Dh * 2, kvC = (size_t)cfg.Hkv * cfg.Dh;
+    for (int l = 0; l < cfg.L; l++)
+      for (int p = 1; p <= cfg.passes; p++) {
+        if (p > 1 && !L[l].loop) continue;
+        for (int side = 0; side < 2; side++) {
+          core::CacheSpec c;
+          c.layer = l; c.pass = L[l].loop ? p : 0; c.side = side;
+          c.name = "A" + std::to_string(cfg.app(l, p)) + ".L" + std::to_string(l) + (side ? ".v" : ".k");
+          if (L[l].global) { c.kind = core::CacheKind::SlotFixed; c.per_slot = (size_t)max_ctx * kvrow; }
+          else { c.kind = core::CacheKind::SlotRing; c.window = cfg.window; c.per_slot = (size_t)ring_cap * kvrow; c.rollback = core::RollbackMode::Ring; }
+          lay.specs.push_back(c);
+        }
+        core::CacheSpec cv;  // the 4 short convolutions' last 3 inputs (K, V: Hkv x Dh; attn / mlp residual: D), f32
+        cv.kind = core::CacheKind::SlotRecurrent; cv.layer = l; cv.pass = L[l].loop ? p : 0;
+        cv.name = "A" + std::to_string(cfg.app(l, p)) + ".L" + std::to_string(l) + ".conv";
+        cv.per_slot = (size_t)3 * (2 * kvC + 2 * cfg.D) * 4; cv.rollback = core::RollbackMode::Replay;  // the verify tape
+        lay.specs.push_back(cv);
+      }
+    return lay;
+  }
+  core::AttnGqaSpec attn_spec(int l) const {
+    core::AttnGqaSpec a;
+    a.H = cfg.H; a.Hkv = cfg.Hkv; a.Dh = cfg.Dh; a.pos = core::PosKind::None; a.window = L[l].global ? 0 : cfg.window;
+    a.bias = core::BiasKind::RelPerHead; a.bias_dim = cfg.Dr; a.bias_extent = cfg.rel_extent;
+    a.sinks = true; a.out_gate = true; a.p = core::PPrec::HiLo;  // prefill NAX tiles: HiLo P (+ HiLo q); decode split-K: f32
+    return a;
+  }
+  static core::FmtSpec fmt_of(const Experts& W) { return W.fp4 ? core::FmtSpec::nvfp4() : core::FmtSpec::mxfp8(); }
   void zero_slot(int s) {
     const int A = cfg.napps();
     const size_t kvC = (size_t)cfg.Hkv * cfg.Dh;

@@ -44,6 +44,8 @@ enum class RollbackMode : uint8_t {
 struct CacheSpec {
   CacheKind kind = CacheKind::PagedKV;
   int layer = -1;     // model layer, or -1 (MTP head, QSA planes)
+  int pass = 0;       // loop pass of a layer that runs more than once per token with its own cache (Inkling: layers
+                      // 6..17 run 3 passes, 48 cache layers from 24; I1). 0 = single-pass models (unchanged hashes)
   std::string name;   // "L3.k", "gdn7.ssm", "mtp.v", "qsa0.k" (debug, describe())
   // Paged kinds. pool / side: the model's KV pool (its kernels bind kc/vc/ks/vs[pool]) and side (0: K -> kc/ks,
   // 1: V -> vc/vs). A pool without a side-1 spec, or a spec without scales, binds a 16-byte placeholder.
@@ -116,6 +118,21 @@ struct CacheLayout {
     for (size_t i = 0; i < specs.size(); i++)
       if (!specs[i].paged()) f((int)i, (size_t)s * specs[i].per_slot, specs[i].per_slot);
   }
+  bool multipass() const { for (auto& s : specs) if (s.pass) return true; return false; }
+  // FNV-1a over every spec's geometry (kind, layer, pass, pool, side, planes, rows, row width, precision, scales, window,
+  // per-slot bytes, rollback): the spill manifest adds it for layouts whose totals alone cannot tell them apart
+  // (multi-pass), so a cache from another layout never loads.
+  uint64_t geometry_hash() const {
+    uint64_t h = 1469598103934665603ull;
+    auto mix = [&](uint64_t v) { for (int i = 0; i < 8; i++) { h ^= (v >> (8 * i)) & 255; h *= 1099511628211ull; } };
+    for (auto& s : specs) {
+      mix((uint64_t)s.kind); mix((uint64_t)(int64_t)s.layer); mix((uint64_t)s.pass); mix((uint64_t)(int64_t)s.pool);
+      mix((uint64_t)s.side); mix((uint64_t)s.planes); mix((uint64_t)s.rows_per_block); mix((uint64_t)s.row_elems);
+      mix((uint64_t)s.prec); mix((uint64_t)s.scales); mix((uint64_t)s.window); mix((uint64_t)s.per_slot);
+      mix((uint64_t)s.rollback);
+    }
+    return h;
+  }
   // One line per spec (INFERD_DEBUG, spill geometry for non-Qwen layouts later).
   std::string describe() const {
     static const char* kn[] = {"PagedKV", "PagedLatent", "PagedIndex", "PagedPooled", "PagedWindow", "SlotRecurrent",
@@ -124,13 +141,15 @@ struct CacheLayout {
     std::string o;
     char b[200];
     for (auto& s : specs) {
+      if (s.pass) { snprintf(b, sizeof b, "[pass %d] ", s.pass); o += b; }
       if (s.paged())
         snprintf(b, sizeof b, "%s %s pool %d side %d planes %d x %d rows x %d %s%s%s\n", s.name.c_str(), kn[(int)s.kind],
                  s.pool, s.side, s.planes, s.rows_per_block, s.row_elems, pn[(int)s.prec], s.scales ? " +scales" : "",
                  s.window ? (" window " + std::to_string(s.window)).c_str() : "");
       else
-        snprintf(b, sizeof b, "%s %s %zu B/slot%s\n", s.name.c_str(), kn[(int)s.kind], s.per_slot,
-                 s.rollback == RollbackMode::Replay ? " replay" : "");
+        snprintf(b, sizeof b, "%s %s %zu B/slot%s%s\n", s.name.c_str(), kn[(int)s.kind], s.per_slot,
+                 s.rollback == RollbackMode::Replay ? " replay" : s.rollback == RollbackMode::Ring ? " ring" : "",
+                 s.window ? (" window " + std::to_string(s.window)).c_str() : "");
       o += b;
     }
     return o;
