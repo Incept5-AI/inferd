@@ -36,7 +36,8 @@ kernel void qmvf(device const bfloat* x [[buffer(0)]], device const uchar* W [[b
     }
 }
 
-// qmvf<bits>_k<K>_r<RPS>_n<NSG>_b<MPS>[_g<RG>]: _b = rows per simdgroup (B <= MPS * RG)
+// qmvf<bits>_k<K>_r<RPS>_n<NSG>_b<MPS>[_g<RG>]: _b = rows per simdgroup (B <= MPS * RG). _b1_g16 / _b2_g8 / _b2_g16:
+// 16 and 32 rows (refactor P20, G5_FASTR).
 #define QF(BITS, K, RP, NS, B, RG, sfx)                                                                                \
   template [[host_name("qmvf" #BITS "_k" #K "_r" #RP "_n" #NS "_b" #B sfx)]] kernel void qmvf<BITS, K, RP, NS, B, RG, false>( \
       device const bfloat*, device const uchar*, device const bfloat*, device const bfloat*, device bfloat*,          \
@@ -44,7 +45,8 @@ kernel void qmvf(device const bfloat* x [[buffer(0)]], device const uchar* W [[b
 #define QF_B(BITS, K, RP, NS)                                                                                           \
   QF(BITS, K, RP, NS, 1, 1, "") QF(BITS, K, RP, NS, 2, 1, "") QF(BITS, K, RP, NS, 4, 1, "") QF(BITS, K, RP, NS, 8, 1, "") \
   QF(BITS, K, RP, NS, 1, 2, "_g2") QF(BITS, K, RP, NS, 1, 4, "_g4") QF(BITS, K, RP, NS, 1, 8, "_g8")                    \
-  QF(BITS, K, RP, NS, 2, 2, "_g2") QF(BITS, K, RP, NS, 2, 4, "_g4") QF(BITS, K, RP, NS, 4, 2, "_g2")
+  QF(BITS, K, RP, NS, 2, 2, "_g2") QF(BITS, K, RP, NS, 2, 4, "_g4") QF(BITS, K, RP, NS, 4, 2, "_g2")                    \
+  QF(BITS, K, RP, NS, 1, 16, "_g16") QF(BITS, K, RP, NS, 2, 8, "_g8") QF(BITS, K, RP, NS, 2, 16, "_g16")
 #define QF_K(BITS, K) QF_B(BITS, K, 1, 2) QF_B(BITS, K, 2, 1) QF_B(BITS, K, 2, 2) QF_B(BITS, K, 4, 1) QF_B(BITS, K, 4, 2)
 QF_K(4, 4096) QF_K(8, 4096) QF_K(4, 8192) QF_K(8, 8192)
 // GLM-5.3-Flash decode linears through Glm5Flash::mm (refactor P19g): q_b / indexer q (K 1536), dense down (12288), MLA
@@ -89,5 +91,6 @@ kernel void qmvf_seg(device const bfloat* x [[buffer(0)]], device const uchar* W
       device const bfloat*, device const uchar*, device const bfloat*, device const bfloat*, device bfloat*,            \
       constant QmvfSegArgs&, device bfloat*, device bfloat*, device bfloat*, uint, uint, uint);
 #define QS_K(BITS, K) QS(BITS, K, 1, 1, "") QS(BITS, K, 2, 1, "") QS(BITS, K, 2, 2, "_g2") QS(BITS, K, 2, 4, "_g4") \
-  QS(BITS, K, 1, 2, "_g2") QS(BITS, K, 1, 4, "_g4") QS(BITS, K, 1, 8, "_g8")
+  QS(BITS, K, 1, 2, "_g2") QS(BITS, K, 1, 4, "_g4") QS(BITS, K, 1, 8, "_g8")                                          \
+  QS(BITS, K, 1, 16, "_g16") QS(BITS, K, 2, 8, "_g8") QS(BITS, K, 2, 16, "_g16")  // refactor P20: 16 / 32 rows
 QS_K(4, 4096) QS_K(8, 4096) QS_K(4, 1536) QS_K(8, 1536)

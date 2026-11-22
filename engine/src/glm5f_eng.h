@@ -89,10 +89,12 @@ struct G5Engine {
   }
   struct QmvfSegArgs { int R, N, n1, n2, n3, pad; };
   void enc_seg(Enc& e, const Stack& st, const BufRef& x, const BufRef* outs, int R) {
-    const int mb = R <= 1 ? 1 : R <= 2 ? 2 : R <= 4 ? 4 : 8, gi = st.w.N <= 8192 ? mb : mb <= 2 ? 1 : mb / 2;
-    char nm[48];
-    snprintf(nm, sizeof nm, "qmvf_seg%d_k%d_b%d", st.w.bits, st.w.K, mb / gi);
-    if (gi > 1) snprintf(nm + strlen(nm), sizeof nm - strlen(nm), "_g%d", gi);
+    const int mb = Glm5Flash::rbucket(R);
+    int b, gi;
+    Glm5Flash::qf_tile(mb, st.w.N <= 8192, b, gi);
+    char nm[48], pre[32];
+    snprintf(pre, sizeof pre, "qmvf_seg%d_k%d", st.w.bits, st.w.K);
+    Glm5Flash::qf_name(nm, sizeof nm, pre, mb, st.w.N <= 8192);
     const int N = st.w.N;
     const QmvfSegArgs a{R, N, st.np > 1 ? st.bound[0] : N, st.np > 2 ? st.bound[1] : N, st.np > 3 ? st.bound[2] : N, 0};
     const BufRef& o0 = outs[st.part[0]];
@@ -290,7 +292,8 @@ struct G5Engine {
            ga = sb((size_t)R * m.Dl * 2), bb = sb((size_t)R * m.Hl * 2), fb = sb((size_t)R * C * 2),
            gbuf = sb((size_t)R * C * 2), gf = sb((size_t)R * C * 4), beta = sb((size_t)R * m.Hl * 4),
            yk = sb((size_t)R * C * 2), yn = sb((size_t)R * C * 2);
-    const bool use_kf = R <= 8;  // P19c, for the layers with kin[li].N
+    const int FR = Glm5Flash::fastr();  // P20: the decode fast paths take steps of <= FR rows (8, 16 or 32)
+    const bool use_kf = R <= FR;  // P19c, for the layers with kin[li].N
     BufRef kP = sb(use_kf ? (size_t)R * (3 * C + 2 * m.Dl + m.Hl) * 2 : 16);
     BufRef qa = sb((size_t)R * m.qlora * 2), qan = sb((size_t)R * m.qlora * 2), qb = sb((size_t)R * H * dq * 2),
            kva = sb((size_t)R * kv * 2), lr = sb((size_t)R * kv * 2), qlat = sb((size_t)H * R * kv * 2),
@@ -320,7 +323,7 @@ struct G5Engine {
     if (pick_out && (!gpu_moe || R != NS)) { fprintf(stderr, "glm5f: a pipelined step needs one row per item, <= 64 rows, GPU MoE\n"); exit(1); }
     static const bool host_sorted_off = knob::present(KN::G5_HOST_MOE);
     const bool sorted_moe = !gpu_moe && !host_sorted_off;  // larger steps: GPU expert sort + gathered qmm
-    const bool use_m1 = gpu_moe && m1cfg && R <= 8;  // P19b (G5_SKIP's experts / shared / router do not apply)
+    const bool use_m1 = gpu_moe && m1cfg && R <= FR;  // P19b (G5_SKIP's experts / shared / router do not apply)
     BufRef moffs = sb((size_t)m.E * 4 + 16), mperm = sb((size_t)R * m.topk * 4), minv = sb((size_t)R * m.topk * 4);
     moffs_ = moffs;
     BufRef gt = sb((size_t)R * I * 2), up = sb((size_t)R * I * 2), act = sb((size_t)R * I * 2), sh = sb((size_t)R * D * 2),
@@ -334,7 +337,7 @@ struct G5Engine {
       e.groups(S3(n), S3(256));
     };
     const bool small = R <= 64;  // decode-sized: the parallel mHC / router / per-head kernels
-    BufRef hpart = sb((size_t)R * (R <= 8 ? 128 : 16) * 25 * 4), rlog = sb((size_t)R * m.E * 4);
+    BufRef hpart = sb((size_t)R * (R <= FR ? 128 : 16) * 25 * 4), rlog = sb((size_t)R * m.E * 4);
     auto hc_pre = [&](Enc& e, const BufRef& fn, const BufRef& base, const BufRef& sc) {
       G5Args a{R, D, 0, m.sinkhorn, 0, m.eps};
       static const bool hcp_all = !knob::present(KN::G5_HC_OLD);
@@ -357,7 +360,7 @@ struct G5Engine {
     // place: 1 = r_, 2 = the MoE combine of yg / sh / rw; then the mix partials) + g5b_fin (mixes, collapse and the next
     // RMSNorm -> xn): 2 launches instead of expand, hcp_part, hcp_fin and rmsnorm.
     static const bool hc_fuse = knob::i(KN::G5_HC_FUSE);
-    const bool use_bd = hc_fuse && R <= 8;
+    const bool use_bd = hc_fuse && R <= FR;
     int pend = 0;
     auto boundary = [&](Enc& e, const BufRef& fn, const BufRef& fnh, const BufRef& base, const BufRef& sc, const BufRef& nw) {
       const G5bArgs ba{R, D, m.sinkhorn, m.eps, m.eps, 0};
@@ -417,11 +420,13 @@ struct G5Engine {
         }
         if (y.linear && use_kf && kin[li].N) {  // P19c: 3 launches
           const QLinear& w = kin[li];
-          const int mb = R <= 1 ? 1 : R <= 2 ? 2 : R <= 4 ? 4 : 8, gi = mb <= 2 ? 1 : mb / 2;
-          char nm[48];
-          // row groups (decodek sweep): in_proj 1 up to 2 rows, then rows / 2; o_proj one row a simdgroup
-          snprintf(nm, sizeof nm, "qmvf%d_k%d_r2_n2_b%d", w.bits, w.K, mb / gi);
-          if (gi > 1) snprintf(nm + strlen(nm), sizeof nm - strlen(nm), "_g%d", gi);
+          const int mb = Glm5Flash::rbucket(R);
+          int ib, gi;
+          Glm5Flash::qf_tile(mb, false, ib, gi);
+          char nm[48], pre[32];
+          // row groups (decodek sweep): in_proj 1 up to 2 rows, then 2 rows a group; o_proj one row a simdgroup
+          snprintf(pre, sizeof pre, "qmvf%d_k%d_r2_n2", w.bits, w.K);
+          Glm5Flash::qf_name(nm, sizeof nm, pre, mb, false);
           const QmvfArgs qa{R, w.N};
           e.k(nm).buf(0, xn).buf(1, w.wq).buf(2, w.s).buf(3, w.b).buf(4, kP).args(5, qa);
           e.groups(S3((w.N + 3) / 4), S3(64 * gi));
@@ -431,11 +436,13 @@ struct G5Engine {
               .buf(6, y.gb.q.wq).buf(7, y.gb.q.s).buf(8, y.gb.q.b).buf(9, y.A_log).buf(10, y.dt_bias).buf(11, y.onorm)
               .buf(12, kst[li]).buf(13, sq).buf(14, yn).args(15, ka);
           e.groups(S3(m.Hl, NS), S3(32 * 16));
-          snprintf(nm, sizeof nm, "qmvf%d_k%d_r2_n2_b1", y.o.q.bits, C);
-          if (mb > 1) snprintf(nm + strlen(nm), sizeof nm - strlen(nm), "_g%d", mb);
+          snprintf(pre, sizeof pre, "qmvf%d_k%d_r2_n2", y.o.q.bits, C);
+          Glm5Flash::qf_name(nm, sizeof nm, pre, mb, true);
+          int ob, og;
+          Glm5Flash::qf_tile(mb, true, ob, og);
           const QmvfArgs oa{R, D};
           e.k(nm).buf(0, yn).buf(1, y.o.q.wq).buf(2, y.o.q.s).buf(3, y.o.q.b).buf(4, r_).args(5, oa);
-          e.groups(S3((D + 3) / 4), S3(64 * mb));
+          e.groups(S3((D + 3) / 4), S3(64 * og));
         } else if (y.linear) {
           for (int p = 0; p < 3; p++) m.mm(e, xn, (p == 0 ? y.q : p == 1 ? y.k : y.v).q, qkv.at((size_t)p * R * C * 2), R);
           m.mm(e, xn, y.fa.q, fa, R);
@@ -471,7 +478,7 @@ struct G5Engine {
           e.groups(S3(m.Hl, R), S3(32));
           m.mm(e, yn, y.o.q, r_, R);
         } else {
-          const bool xs = R <= 8 && !xa_st[li].empty(), qs = R <= 8 && any_long && qr_st[li].w.N;  // P19h
+          const bool xs = R <= FR && !xa_st[li].empty(), qs = R <= FR && any_long && qr_st[li].w.N;  // P19h
           if (xs) {
             const BufRef outs[4] = {qa, kva, ikr, iwb};
             for (const Stack& st : xa_st[li]) enc_seg(e, st, xn, outs, R);
@@ -479,7 +486,7 @@ struct G5Engine {
           static const bool mla_norms = knob::i(KN::G5_MLA_NORMS);
           int W512 = 512, W128 = 128;
           G5Args gm{R, D, 128, 0, 0, 0};
-          if (mla_norms && R <= 8) {  // P19k: the norms and the three cache writes in one launch
+          if (mla_norms && R <= FR) {  // P19k: the norms and the three cache writes in one launch
             if (!xs) { m.mm(e, xn, y.kv_a.q, kva, R); m.mm(e, xn, y.ik.q, ikr, R); }
             if (on("mmraw")) {
               e.k("g5_mm_raw").buf(0, xn).buf(1, y.igate).buf(2, igs).args(3, gm);
@@ -613,14 +620,14 @@ struct G5Engine {
             char nm[16];
             snprintf(nm, sizeof nm, "g5_mhqmv%d", y.uo.q.bits);
             // P19k (G5_MLA_NORMS): write [R][H][dvh] rows directly (no g5_heads_to_rows; same values)
-            const bool rows = mla_norms && R <= 8;
+            const bool rows = mla_norms && R <= FR;
             G5Mh mp{dvh, kv, R * kv, kv, rows ? dvh : R * dvh, rows ? H * dvh : dvh};
             e.k(nm).buf(0, olat).buf(1, y.uo.q.wq).buf(2, y.uo.q.s).buf(3, y.uo.q.b).buf(4, rows ? orows : oh).args(5, mp);
             e.groups(S3(dvh / 8, H, R), S3(256));
           } else
             for (int h = 0; h < H; h++)
               m.mm(e, olat.at((size_t)h * R * kv * 2), y.uo.at(h), oh.at((size_t)h * R * dvh * 2), R);
-          if (!(small && mla_norms && R <= 8)) {
+          if (!(small && mla_norms && R <= FR)) {
             G5Args ta{R, dvh, H, 0, 0, 0};
             e.k("g5_heads_to_rows").buf(0, oh).buf(1, orows).args(2, ta);
             e.threads(S3(dvh, R, H), S3(256));
@@ -640,7 +647,7 @@ struct G5Engine {
           if (use_bd) pend = 1;
           else hc_expand(e);
         } else if (use_m1) {  // P19b: 3 launches + the combine folded into the mHC expand
-          const int mb = R <= 1 ? 1 : R <= 2 ? 2 : R <= 4 ? 4 : 8;
+          const int mb = Glm5Flash::rbucket(R);
           const M1Args ma{R, std::min(E, R * K), m.scale_r, m.limit, m.limit, 0};
           char nm[48];
           snprintf(nm, sizeof nm, "m1_logits_%s_s2_b%d%s", m1cfg, mb, y.routerh.buf ? "h" : "");  // plan / ctr / rsg: unused here
@@ -652,7 +659,7 @@ struct G5Engine {
           // P19l (same bits): G5_M1_ROUTE, rows > 1 route once in m1_route2 (rank form) instead of every gu threadgroup
           // replaying the row's top-k; G5_M1_SHR, one shared-expert slot computes every row.
           static const bool shr_on = knob::i(KN::G5_M1_SHR), rr_on = knob::i(KN::G5_M1_ROUTE);
-          const bool shr = shr_on && R > 1, rr = rr_on && R > 1;
+          const bool shr = shr_on && R > 1 && R <= 8, rr = rr_on && R > 1;  // the _prs / _pks instances: SH 8
           const int nsl = shr ? R * K + 1 : R * (K + 1);
           if (rr) {
             snprintf(nm, sizeof nm, "m1_route2_%s", m1cfg);

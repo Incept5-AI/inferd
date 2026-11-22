@@ -322,6 +322,26 @@ struct Glm5Flash {
     return y;
   }
 
+  // Decode fast paths (refactor P20, G5_FASTR): the largest step they take (8, 16 or 32 rows), the row bucket a kernel
+  // instance is compiled for, and qmvf's row tiling. A row's arithmetic does not depend on any of these (dot1 sums each
+  // row on its own, in the same order), so bucket and tile choices keep every row's bits.
+  static int fastr() {
+    static const int v = knob::i(KN::G5_FASTR);
+    return v <= 8 ? 8 : v <= 16 ? 16 : 32;
+  }
+  static int rbucket(int R) { return R <= 1 ? 1 : R <= 2 ? 2 : R <= 4 ? 4 : R <= 8 ? 8 : R <= 16 ? 16 : 32; }
+  // qmvf_<..>_b<b>[_g<gi>]: gi row groups of b rows (64 * gi threads, so gi <= 16). Narrow outputs (N <= 8192: the
+  // o_proj, decodek sweep): one row a simdgroup; wide outputs: 1 group up to 2 rows, then 2 rows a group.
+  static void qf_tile(int mb, bool narrow, int& b, int& gi) {
+    gi = narrow ? std::min(mb, 16) : mb <= 2 ? 1 : std::min(mb / 2, 16);
+    b = mb / gi;
+  }
+  static void qf_name(char* nm, size_t n, const char* pre, int mb, bool narrow) {
+    int b, gi;
+    qf_tile(mb, narrow, b, gi);
+    snprintf(nm, n, "%s_b%d", pre, b);
+    if (gi > 1) snprintf(nm + strlen(nm), n - strlen(nm), "_g%d", gi);
+  }
   // MLX's NAX quantized matmul (unflipped weights): C[M][N] = A[M][K] W^T; lda = A's row length (0 = K).
   void mm(Enc& e, const BufRef& A, const QLinear& W, const BufRef& C, int M, int lda = 0) {
     char name[48];
@@ -329,12 +349,14 @@ struct Glm5Flash {
     // Decode-sized, compile-time K (refactor P19g, G5_QMVF=1): qmvf (kernels/linear/qmv_fast.metal), one weight read for
     // every row, row groups past 2 rows; ~2x qmv4's bandwidth on the small decode linears. Exact class (fp32 fma sums).
     static const bool use_qf = knob::i(KN::G5_QMVF);
-    if (use_qf && lda == 0 && M <= 8 && !W.flipped && !W.ldk && (W.bits == 4 || W.bits == 8) && W.N % 2 == 0 &&
+    if (use_qf && lda == 0 && M <= fastr() && !W.flipped && !W.ldk && (W.bits == 4 || W.bits == 8) && W.N % 2 == 0 &&
         (W.K == 1536 || W.K == 4096 || W.K == 8192 || W.K == 12288 || W.K == 16384)) {
-      const int mb = M <= 1 ? 1 : M <= 2 ? 2 : M <= 4 ? 4 : 8;
-      const int gi = W.N <= 8192 ? mb : mb <= 2 ? 1 : mb / 2;  // narrow outputs: one row a simdgroup (decodek o_proj)
-      snprintf(name, sizeof name, "qmvf%d_k%d_r2_n2_b%d", W.bits, W.K, mb / gi);
-      if (gi > 1) snprintf(name + strlen(name), sizeof name - strlen(name), "_g%d", gi);
+      const int mb = rbucket(M);
+      int b, gi;
+      qf_tile(mb, W.N <= 8192, b, gi);
+      char pre[32];
+      snprintf(pre, sizeof pre, "qmvf%d_k%d_r2_n2", W.bits, W.K);
+      qf_name(name, sizeof name, pre, mb, W.N <= 8192);
       struct { int R, N; } qa{M, W.N};
       e.k(name).buf(0, A).buf(1, W.wq).buf(2, W.s).buf(3, W.b).buf(4, C).args(5, qa);
       e.groups(S3((W.N + 3) / 4), S3(64 * gi));

@@ -122,6 +122,66 @@ int main(int argc, char** argv) {
     }
     return 0;
   }
+  // invstep (refactor P20, batch invariance of decode-shaped steps): B sequences from <tokens.txt>, each prefilled ALONE
+  // in 256-row chunks up to position PF (the same work whatever the grouping), then teacher-forced decode steps of one
+  // row a sequence from PF to T, with the sequences run in groups of g (one group a batch, one row each a step) for
+  // every g in <g,g,...>. Per g and sequence: FNV-1a over every decode step's bf16 logits, and the last step's logits
+  // (f32 [B][V]) in <out_prefix>-g<g>.bin. Every g must give every sequence the same hash.
+  //   glm5f_test invstep <model> <tokens.txt> <out_prefix> <g,g,...> [PF=2048]
+  if (argc >= 6 && std::string(argv[1]) == "invstep") {
+    @autoreleasepool {
+      std::vector<int> Gs;
+      for (std::string a = argv[5]; !a.empty();) { size_t j = a.find(','); Gs.push_back(atoi(a.substr(0, j).c_str())); a = j == std::string::npos ? "" : a.substr(j + 1); }
+      std::ifstream f(argv[3]);
+      int B, T;
+      f >> B >> T;
+      std::vector<std::vector<int>> toks(B, std::vector<int>(T));
+      for (auto& r : toks) for (auto& v : r) f >> v;
+      const int PF = argc > 6 ? atoi(argv[6]) : 2048;
+      int maxG = 1;
+      for (int gg : Gs) maxG = std::max(maxG, std::min(gg, B));
+      Gpu g("build/core.metallib");
+      Checkpoint ck(argv[2]);
+      Glm5Flash m(g, ck);
+      G5Engine eng(m, maxG, (T + 255) / 256 * 256, std::max(256, maxG));
+      printf("engine resident: %d layers, %.1f GiB; B=%d T=%d PF=%d\n", eng.NL, g.dev.currentAllocatedSize / 1073741824.0, B, T, PF);
+      for (int G : Gs) {
+        G = std::min(G, B);
+        std::vector<uint64_t> h(B, 1469598103934665603ull);
+        std::vector<float> all((size_t)B * m.V);
+        const double t0 = now();
+        double td = 0;
+        int nsteps = 0;
+        for (int b0 = 0; b0 < B; b0 += G) {
+          const int n = std::min(G, B - b0);
+          for (int i = 0; i < n; i++) {  // prefill alone: slot i holds sequence b0 + i
+            eng.reset_slot(i);
+            for (int p = 0; p < PF; p += 256) eng.step({{i, p, toks[b0 + i].data() + p, std::min(256, PF - p)}});
+          }
+          for (int t = PF; t < T; t++) {
+            std::vector<G5Engine::Work> w;
+            for (int i = 0; i < n; i++) w.push_back({i, t, toks[b0 + i].data() + t, 1});
+            const double t1 = now();
+            auto o = eng.step(w);
+            td += now() - t1, nsteps++;
+            for (int i = 0; i < n; i++) {
+              for (float v : o[i]) { uint32_t u; memcpy(&u, &v, 4); h[b0 + i] = (h[b0 + i] ^ (u >> 16)) * 1099511628211ull; }
+              if (t == T - 1) memcpy(all.data() + (size_t)(b0 + i) * m.V, o[i].data(), (size_t)m.V * 4);
+            }
+          }
+        }
+        printf("{\"invstep\": %d, \"B\": %d, \"T\": %d, \"PF\": %d, \"s\": %.1f, \"ms_per_step\": %.2f, \"hash\": [", G, B, T, PF,
+               now() - t0, td / std::max(1, nsteps) * 1e3);
+        for (int b = 0; b < B; b++) printf("%s\"%016llx\"", b ? ", " : "", (unsigned long long)h[b]);
+        printf("]}\n");
+        fflush(stdout);
+        const std::string out = std::string(argv[4]) + "-g" + std::to_string(G) + ".bin";
+        std::ofstream o(out, std::ios::binary);
+        o.write((const char*)all.data(), all.size() * 4);
+      }
+    }
+    return 0;
+  }
   if (argc >= 5 && std::string(argv[1]) == "pfbench") {
     @autoreleasepool {
       auto list = [](const char* a) { std::vector<std::pair<int, int>> r; std::string s(a);

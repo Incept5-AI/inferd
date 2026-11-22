@@ -650,7 +650,8 @@ M1_SHR(CfgG5J, g5j)
       device const bfloat*, device const void*, device const bfloat*, device const bfloat*, device float*,              \
       device const float*, device int*, device int*, device float*, device float*, device int*,                         \
       constant M1Args&, uint, uint, uint, uint, uint);
-#define M1_LOGHS(CF, cf) M1_LOGH(CF, cf, 2, 1) M1_LOGH(CF, cf, 2, 2) M1_LOGH(CF, cf, 2, 4) M1_LOGH(CF, cf, 2, 8)
+#define M1_LOGHS(CF, cf) M1_LOGH(CF, cf, 2, 1) M1_LOGH(CF, cf, 2, 2) M1_LOGH(CF, cf, 2, 4) M1_LOGH(CF, cf, 2, 8)      \
+  M1_LOGH(CF, cf, 2, 16) M1_LOGH(CF, cf, 2, 32) M1_LOG(CF, cf, 2, 16) M1_LOG(CF, cf, 2, 32)  // P20: 16 / 32 rows
 M1_LOGHS(CfgG5P, g5p)
 M1_LOGHS(CfgG5J, g5j)
 M1_CFG(CfgHy4, hy4)
