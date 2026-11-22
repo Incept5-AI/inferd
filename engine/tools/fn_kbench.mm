@@ -122,6 +122,35 @@ int main(int argc, char** argv) {
         f = [&, T](Enc& e, Lw& l) { struct { int E, k, stride, T, dedup; } pa{E, k, E + 1, T, 1};
           e.k("moe_plan").buf(0, l.rlog).buf(1, ridx).buf(2, rw).buf(3, rsg).buf(4, plan).args(5, pa); e.groups(S3(1), S3(256)); };
         bytes = 0; }
+      else if (c.rfind("qmvs", 0) == 0) {  // qmvs on one native segment of 4/5/6/8 bits, N 16,384 x K 2,560 (an in_proj)
+        const int bits = atoi(c.c_str() + 4), QN = 16384, QK = 2560, NQ = 8;
+        static std::vector<BufRef> QW, QS, QB; static BufRef seg, xq, yq; static int qb = 0;
+        if (qb != bits) {
+          QW.clear(); QS.clear(); QB.clear();
+          for (int i = 0; i < NQ; i++) {
+            QW.push_back(A((size_t)QN * QK * bits / 8)); fill_u32(QW.back());
+            QS.push_back(A((size_t)QN * (QK / 64) * 2)); fill_bf16(QS.back(), 0x3c00, 255);
+            QB.push_back(A((size_t)QN * (QK / 64) * 2)); fill_bf16(QB.back(), 0xbc00, 255);
+          }
+          seg = A(16); int* sp = seg.ptr<int>(); sp[0] = QN; sp[1] = bits; sp[2] = 0; sp[3] = 0;
+          xq = A((size_t)QK * 2 * 2); yq = A((size_t)QN * 4 * 2); qb = bits;
+          if (getenv("KB_WIDE")) fill_wide(xq, 110, 16); else fill_bf16(xq, 0x3f80, 127);
+        }
+        static int qi = 0;
+        f = [&](Enc& e, Lw& l) { struct { int M, N, K, xr; } an{1, QN, QK, 0}; struct { int n; } sa{1};
+          e.k(getenv("KB_QMVS") ? getenv("KB_QMVS") : "qmvs_r1_m0").buf(0, xq).buf(1, QW[qi % NQ]).buf(2, QS[qi % NQ]).buf(3, QB[qi % NQ]).buf(4, yq).args(5, an)
+              .buf(6, seg).args(7, sa); qi++;
+          e.groups(S3(1, QN / 8), S3(64)); };
+        bytes = (double)QN * QK * bits / 8 + (double)QN * QK / 64 * 4;
+        if (getenv("KB_QCMP")) {  // run once on weight copy 0 with library A and with build/, compare y
+          auto run1 = [&](Gpu& gg) { memset(yq.buf.contents, 0, yq.buf.length); id<MTLCommandBuffer> cb = [gg.queue commandBuffer]; Enc e(gg, cb);
+            qi = 0; f(e, L[0]); e.end(); [cb commit]; [cb waitUntilCompleted];
+            return std::vector<uint8_t>((uint8_t*)yq.buf.contents, (uint8_t*)yq.buf.contents + yq.buf.length); };
+          auto ya = run1(gb ? *gb : g), yb = run1(g);
+          printf("%s: %s\n", c.c_str(), ya == yb ? "identical bytes" : "DIFFERS");
+          continue;
+        }
+      }
       else if (c == "nop") { f = [&](Enc& e, Lw& l) { struct { int H, hc; } ma{32, HC};
           e.k("hc_inject").buf(0, hx).buf(1, out).buf(2, injw).args(3, ma); e.threads(S3(32, 1), S3(32)); }; bytes = 0; }
       else if (c == "hcnd4") { f = [&](Enc& e, Lw& l) { hcnd(e, l, "hc_nd4", 1); }; bytes = hd_b * 1.125 / 2 / 1.0625; }

@@ -58,7 +58,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   Gpu& g;
   std::string skip = knob::raw(KN::SKIP) ? knob::raw(KN::SKIP) : "";
   // Knobs re-read by decode_test's BENCH_VARIANTS (timing several configurations on one load).
-  int moe_dn_hb = 16;  // MOE_DN_HB (moe_dn2b), re-read by knobs() (BENCH_VARIANTS)
+  int moe_dn_hb = 8;  // MOE_DN_HB (moe_dn2b), re-read by knobs() (BENCH_VARIANTS)
   void knobs() {
     hc_v2 = knob::i(KN::HC_V2);
     // Qwen3.6-35B-A3B (2026-11-04): up to 8 rows (one DFlash2 verify block), 8-bit router through moe_router8
