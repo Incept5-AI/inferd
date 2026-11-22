@@ -36,6 +36,13 @@ int main(int argc, char** argv) {
       for (int B : Bs) {
         std::vector<std::vector<int>> toks(B, std::vector<int>(T));
         for (auto& r : toks) for (auto& v : r) v = 1000 + (int)(rng() % 99000);
+        // G5_SKIPS="-;bdpart;-;..." (timing only): repeat prefill + decode per skip set (G5Engine::on; "-" = nothing
+        // skipped; the prefill always runs unskipped, so every set decodes from the same state). Unset: one run.
+        std::vector<std::string> sets{""};
+        if (getenv("G5_SKIPS")) { sets.clear(); std::string a = getenv("G5_SKIPS");
+          for (size_t i = 0; i <= a.size();) { size_t j = a.find(';', i); if (j == std::string::npos) j = a.size(); sets.push_back(a.substr(i, j - i)); i = j + 1; } }
+        for (const std::string& set : sets) {
+        if (!set.empty()) G5Engine::skip() = "";
         std::vector<std::vector<float>> last(B);
         const double tp = now();
         for (int b = 0; b < B; b++) {
@@ -47,6 +54,7 @@ int main(int argc, char** argv) {
           }
         }
         const double pf = now() - tp;
+        if (!set.empty()) G5Engine::skip() = set == "-" ? "" : "," + set + ",";
         std::vector<int> nx(B);
         double td = 0;
         if (Enc::prof) Enc::prof->clear();
@@ -97,9 +105,9 @@ int main(int argc, char** argv) {
           for (int b = 0; b < B; b++) hp((int)(std::max_element(last[b].begin(), last[b].end()) - last[b].begin()));
         }
 
-        printf("{\"engine\": \"inferd glm5f\", \"B\": %d, \"T\": %d, \"steps\": %d, \"prefill_s\": %.1f, \"ms_per_step\": %.2f, \"tok_s_per_stream\": %.1f, \"tok_s_total\": %.1f, \"pipe\": %d, \"picks\": \"%016llx\"}\n",
+        printf("{\"engine\": \"inferd glm5f\", \"B\": %d, \"T\": %d, \"steps\": %d, \"prefill_s\": %.1f, \"ms_per_step\": %.2f, \"tok_s_per_stream\": %.1f, \"tok_s_total\": %.1f, \"pipe\": %d, \"picks\": \"%016llx\"%s%s%s}\n",
                B, T, steps - 1, pf, td / (steps - 1) * 1e3, (steps - 1) / td, B * (steps - 1) / td, (int)pipe,
-               (unsigned long long)ph);
+               (unsigned long long)ph, set.empty() ? "" : ", \"skip\": \"", set.c_str(), set.empty() ? "" : "\"");
         fflush(stdout);
         if (Enc::prof) {  // PROF_KERNELS=1: GPU ms per kernel over the decode steps (each dispatch alone), largest first
           std::vector<std::pair<double, std::string>> v;
@@ -109,6 +117,7 @@ int main(int argc, char** argv) {
           fprintf(stderr, "decode kernels B=%d T=%d steps=%d: total GPU %.1f ms\n", B, T, steps, tot);
           for (auto& [ms, k] : v) fprintf(stderr, "  %9.2f ms %5.1f%%  %s\n", ms, 100 * ms / tot, k.c_str());
         }
+        }  // skip sets
       }
     }
     return 0;

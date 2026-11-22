@@ -268,6 +268,151 @@ kernel void g5b_fin1k(device const bfloat* X [[buffer(0)]], device const float* 
   }
 }
 
+// g5b_part2 (P19t): g5b_part on 8x the threadgroups, same bytes. g5b_part's unit of summation is one simdgroup: for
+// D = 4096 (CH = 256) each thread owns one d, its 25 values are fma chains over the 4 streams in order, then simd_sum
+// over 32 consecutive d, then the 8 simdgroups of a chunk in order, then the 16 chunks in order (g5b_fin). Here a
+// threadgroup owns one such simdgroup range (c2 = 0..127 -> d in [32 c2, 32 c2 + 32)) and splits the 25 values over 4
+// simdgroups (6, 6, 6, 7 values); the expand of stream i is done by simdgroup i into threadgroup memory (same ops as
+// g5b_part's nx[i]), and each simd_sum lands in part2[t][c2][j]. g5b_fin1k2 adds the 8 simd_sums of a chunk from 0 in
+// order, then the 16 chunks from 0 in order: g5b_part + g5b_fin's sequence. D = 4096 only (one d a thread).
+template <int MODE, typename FT>
+kernel void g5b_part2(device bfloat* X [[buffer(0)]], device const FT* fn [[buffer(1)]], device float* part [[buffer(2)]],
+                      device const bfloat* r [[buffer(3)]], device const bfloat* y [[buffer(4)]],
+                      device const bfloat* ysh [[buffer(5)]], device const float* rw [[buffer(6)]],
+                      device const float* post [[buffer(7)]], device const float* comb [[buffer(8)]],
+                      constant G5bArgs& a [[buffer(9)]], uint2 tg [[threadgroup_position_in_grid]],
+                      uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+  constexpr int TOPK = 8, D = 4096, W = 4 * D;
+  const int c2 = (int)tg.x, t = (int)tg.y, d = c2 * 32 + (int)lane, i = (int)sg;
+  device bfloat* xr = X + (size_t)t * W;
+  threadgroup float xs[4][32];
+  if (MODE == 0) {
+    xs[i][lane] = float(xr[(size_t)i * D + d]);
+  } else {
+    float x4[4];
+    for (int s = 0; s < 4; s++) x4[s] = float(xr[(size_t)s * D + d]);
+    float rv;
+    if (MODE == 1) {
+      rv = float(r[(size_t)t * D + d]);
+    } else {
+      float v = 0.f;
+      for (int k = 0; k < TOPK; k++) v = fma(rw[t * TOPK + k], float(y[((size_t)t * TOPK + k) * D + d]), v);
+      rv = float(bfloat(float(bfloat(v)) + float(ysh[(size_t)t * D + d])));
+    }
+    float v = post[t * 4 + i] * rv;
+    for (int j = 0; j < 4; j++) v = fma(comb[t * 16 + j * 4 + i], x4[j], v);
+    xs[i][lane] = float(bfloat(v));
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);  // every simdgroup has read the old streams before any is rewritten
+  if (MODE != 0) xr[(size_t)i * D + d] = bfloat(xs[i][lane]);
+  const int j0 = 6 * i, nj = i == 3 ? 7 : 6;  // simdgroup 3: mixes 18..23 and the sum of squares (24)
+  float acc[7];
+  for (int q = 0; q < 7; q++) acc[q] = 0.f;
+  for (int s = 0; s < 4; s++) {
+    const float v = xs[s][lane];
+    device const FT* f = fn + (size_t)s * D + d;
+    for (int q = 0; q < 6; q++) acc[q] = fma(v, float(f[(size_t)(j0 + q) * W]), acc[q]);
+    if (i == 3) acc[6] = fma(v, v, acc[6]);
+  }
+  device float* pp = part + ((size_t)t * 128 + c2) * 25 + j0;
+  for (int q = 0; q < 7; q++) {
+    if (q >= nj) break;
+    const float s = simd_sum(acc[q]);
+    if (lane == 0) pp[q] = s;
+  }
+}
+
+// g5b_fin1k2: g5b_fin1k over g5b_part2's 128 x 25 partials a row (same bytes as g5b_part + g5b_fin1k).
+kernel void g5b_fin1k2(device const bfloat* X [[buffer(0)]], device const float* part [[buffer(1)]],
+                       device const float* base [[buffer(2)]], device const float* scale [[buffer(3)]],
+                       device const bfloat* nw [[buffer(4)]], device bfloat* xn [[buffer(5)]], device float* post [[buffer(6)]],
+                       device float* comb [[buffer(7)]], constant G5bArgs& a [[buffer(8)]],
+                       uint t [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                       uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+  constexpr int D = 4096, W = 4 * D, PT = D / 1024;
+  threadgroup float tg_pre[4], red[8], xs[D], cs[16][25];
+  device const bfloat* xr = X + (size_t)t * W;
+  float xv[PT][4];
+#pragma unroll
+  for (int k = 0; k < PT; k++)
+#pragma unroll
+    for (int i = 0; i < 4; i++) xv[k][i] = float(xr[(size_t)i * D + (int)tid + 1024 * k]);
+  if (tid < 400) {  // chunk c's value j: its 8 simdgroup sums from 0 in order (g5b_part's red loop)
+    const int c = (int)tid / 25, j = (int)tid % 25;
+    device const float* p = part + ((size_t)t * 128 + c * 8) * 25 + j;
+    float s = 0.f;
+    for (int k = 0; k < 8; k++) s += p[k * 25];
+    cs[c][j] = s;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0) {
+    const int L = (int)lane;
+    float mj = 0.f;
+    if (L < 25) for (int c = 0; c < 16; c++) mj += cs[c][L];
+    const float rr = rsqrt(simd_shuffle(mj, 24) / W + a.eps);
+    mj *= rr;
+    const float eps = 1e-6f;
+    if (L < 4) tg_pre[L] = 1.f / (1.f + exp(-fma(mj, scale[0], base[L]))) + eps;
+    else if (L < 8) post[(size_t)t * 4 + L - 4] = 2.f / (1.f + exp(-fma(mj, scale[1], base[L])));
+    const int q = L & 15, i = q >> 2, j = q & 3;
+    float c = fma(simd_shuffle(mj, (ushort)(8 + q)), scale[2], base[8 + q]);
+    float mx = -INFINITY;
+    for (int k = 0; k < 4; k++) mx = max(mx, simd_shuffle(c, (ushort)(i * 4 + k)));
+    c = exp(c - mx);
+    float s = 0.f;
+    for (int k = 0; k < 4; k++) s += simd_shuffle(c, (ushort)(i * 4 + k));
+    c = c / s + eps;
+    s = 0.f;
+    for (int k = 0; k < 4; k++) s += simd_shuffle(c, (ushort)(k * 4 + j));
+    c /= s + eps;
+    for (int it = 1; it < a.n; it++) {
+      s = 0.f;
+      for (int k = 0; k < 4; k++) s += simd_shuffle(c, (ushort)(i * 4 + k));
+      c /= s + eps;
+      s = 0.f;
+      for (int k = 0; k < 4; k++) s += simd_shuffle(c, (ushort)(k * 4 + j));
+      c /= s + eps;
+    }
+    if (L < 16) comb[(size_t)t * 16 + L] = c;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma unroll
+  for (int k = 0; k < PT; k++) {
+    float v = 0.f;
+#pragma unroll
+    for (int i = 0; i < 4; i++) v = fma(tg_pre[i], xv[k][i], v);
+    xs[(int)tid + 1024 * k] = float(bfloat(v));
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid < 256) {
+    float ss = 0.f;
+    for (int k = 0; k < D / 256; k++) { const float c = xs[(int)tid + 256 * k]; ss = fma(c, c, ss); }
+    ss = simd_sum(ss);
+    if (lane == 0) red[sg] = ss;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float tot = 0.f;
+  for (int s = 0; s < 8; s++) tot += red[s];
+  const float rn = rsqrt(tot / D + a.neps);
+#pragma unroll
+  for (int k = 0; k < PT; k++) {
+    const int d = (int)tid + 1024 * k;
+    xn[(size_t)t * D + d] = bfloat(float(nw[d]) * float(bfloat(xs[d] * rn)));
+  }
+}
+
+#define G5B_PART2(MODE, FT, sfx)                                                                                        \
+  template [[host_name("g5b_part2" #MODE sfx)]] kernel void g5b_part2<MODE, FT>(                                       \
+      device bfloat*, device const FT*, device float*, device const bfloat*, device const bfloat*,                     \
+      device const bfloat*, device const float*, device const float*, device const float*, constant G5bArgs&, uint2,   \
+      uint, uint);
+G5B_PART2(0, float, "")
+G5B_PART2(1, float, "")
+G5B_PART2(2, float, "")
+G5B_PART2(0, bfloat, "h")
+G5B_PART2(1, bfloat, "h")
+G5B_PART2(2, bfloat, "h")
+
 #define G5B_PART(MODE, FT, sfx)                                                                                         \
   template [[host_name("g5b_part" #MODE sfx)]] kernel void g5b_part<MODE, FT>(                                         \
       device bfloat*, device const FT*, device float*, device const bfloat*, device const bfloat*,                     \

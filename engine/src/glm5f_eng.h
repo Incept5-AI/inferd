@@ -197,7 +197,7 @@ struct G5Engine {
   }
   BufRef moffs_;
   // G5_SKIP=a,b,...: leave out named parts of a step (timing only: the logits are garbage). kda, conv, attn, idx,
-  // experts, shared, hc, router.
+  // idxtop, experts, shared, bdpart / bdfin (the fused mHC boundary's launches), mmraw (indexer pool gate), router (m1).
   static std::string& skip() { static std::string sk = knob::raw(KN::G5_SKIP) ? std::string(",") + knob::raw(KN::G5_SKIP) + "," : ""; return sk; }
   static bool on(const char* part) {
     const std::string& sk = skip();
@@ -327,7 +327,7 @@ struct G5Engine {
       e.groups(S3(n), S3(256));
     };
     const bool small = R <= 64;  // decode-sized: the parallel mHC / router / per-head kernels
-    BufRef hpart = sb((size_t)R * 16 * 25 * 4), rlog = sb((size_t)R * m.E * 4);
+    BufRef hpart = sb((size_t)R * (R <= 8 ? 128 : 16) * 25 * 4), rlog = sb((size_t)R * m.E * 4);
     auto hc_pre = [&](Enc& e, const BufRef& fn, const BufRef& base, const BufRef& sc) {
       G5Args a{R, D, 0, m.sinkhorn, 0, m.eps};
       static const bool hcp_all = !knob::present(KN::G5_HC_OLD);
@@ -355,14 +355,20 @@ struct G5Engine {
     auto boundary = [&](Enc& e, const BufRef& fn, const BufRef& fnh, const BufRef& base, const BufRef& sc, const BufRef& nw) {
       const G5bArgs ba{R, D, m.sinkhorn, m.eps, m.eps, 0};
       char nm[16];
-      snprintf(nm, sizeof nm, "g5b_part%d%s", pend, fnh.buf ? "h" : "");  // P19q: bf16 fn when it is exact (same operands)
-      e.k(nm).buf(0, X).buf(1, fnh.buf ? fnh : fn).buf(2, hpart).buf(3, r_).buf(4, yg).buf(5, sh).buf(6, rw).buf(7, post).buf(8, comb)
-          .args(9, ba);
-      e.groups(S3(16, R), S3(256));
       const bool f1k = D == 4096;  // P19s: g5b_fin1k (1024 threads, same bytes)
-      e.k(f1k ? "g5b_fin1k" : "g5b_fin").buf(0, X).buf(1, hpart).buf(2, base).buf(3, sc).buf(4, nw).buf(5, xn).buf(6, post)
-          .buf(7, comb).args(8, ba);
-      e.groups(S3(R), S3(f1k ? 1024 : 256));
+      static const bool bd2_on = knob::i(KN::G5_BD2);
+      const bool bd2 = f1k && bd2_on;  // P19t: g5b_part2 on 128 threadgroups + g5b_fin1k2 (same bytes)
+      snprintf(nm, sizeof nm, "g5b_part%s%d%s", bd2 ? "2" : "", pend, fnh.buf ? "h" : "");  // P19q: bf16 fn when it is exact (same operands)
+      if (on("bdpart")) {
+        e.k(nm).buf(0, X).buf(1, fnh.buf ? fnh : fn).buf(2, hpart).buf(3, r_).buf(4, yg).buf(5, sh).buf(6, rw).buf(7, post).buf(8, comb)
+            .args(9, ba);
+        e.groups(S3(bd2 ? 128 : 16, R), S3(bd2 ? 128 : 256));
+      }
+      if (on("bdfin")) {
+        e.k(bd2 ? "g5b_fin1k2" : f1k ? "g5b_fin1k" : "g5b_fin").buf(0, X).buf(1, hpart).buf(2, base).buf(3, sc).buf(4, nw).buf(5, xn).buf(6, post)
+            .buf(7, comb).args(8, ba);
+        e.groups(S3(R), S3(f1k ? 1024 : 256));
+      }
       pend = 0;
     };
     auto mlp = [&](Enc& e, const Glm5Flash::Layer& y, const BufRef& in, const BufRef& out, int M) {
@@ -460,8 +466,10 @@ struct G5Engine {
           G5Args gm{R, D, 128, 0, 0, 0};
           if (mla_norms && R <= 8) {  // P19k: the norms and the three cache writes in one launch
             if (!xs) { m.mm(e, xn, y.kv_a.q, kva, R); m.mm(e, xn, y.ik.q, ikr, R); }
-            e.k("g5_mm_raw").buf(0, xn).buf(1, y.igate).buf(2, igs).args(3, gm);
-            e.groups(S3(128, R), S3(32));
+            if (on("mmraw")) {
+              e.k("g5_mm_raw").buf(0, xn).buf(1, y.igate).buf(2, igs).args(3, gm);
+              e.groups(S3(128, R), S3(32));
+            }
             const G5Mn na{m.qlora, kv, cap, m.eps};
             e.k("g5_mla_norms").buf(0, qa).buf(1, y.q_a_norm).buf(2, qan).buf(3, kva).buf(4, y.kv_a_norm).buf(5, lat[li])
                 .buf(6, ikr).buf(7, y.ik_w).buf(8, y.ik_b).buf(9, ikc[li]).buf(10, igs).buf(11, igc[li]).buf(12, rs)
@@ -621,9 +629,11 @@ struct G5Engine {
           const M1Args ma{R, std::min(E, R * K), m.scale_r, m.limit, m.limit, 0};
           char nm[48];
           snprintf(nm, sizeof nm, "m1_logits_%s_s2_b%d%s", m1cfg, mb, y.routerh.buf ? "h" : "");  // plan / ctr / rsg: unused here
-          e.k(nm).buf(0, xn).buf(1, y.routerh.buf ? y.routerh : y.router).buf(2, y.router).buf(3, y.router).buf(4, rlog).buf(5, y.ebias)
-              .buf(6, plan).buf(7, ridx).buf(8, rw).buf(9, rw).buf(10, plan).args(11, ma);
-          e.groups(S3((E + 3) / 4), S3(256));
+          if (on("router")) {
+            e.k(nm).buf(0, xn).buf(1, y.routerh.buf ? y.routerh : y.router).buf(2, y.router).buf(3, y.router).buf(4, rlog).buf(5, y.ebias)
+                .buf(6, plan).buf(7, ridx).buf(8, rw).buf(9, rw).buf(10, plan).args(11, ma);
+            e.groups(S3((E + 3) / 4), S3(256));
+          }
           // P19l (same bits): G5_M1_ROUTE, rows > 1 route once in m1_route2 (rank form) instead of every gu threadgroup
           // replaying the row's top-k; G5_M1_SHR, one shared-expert slot computes every row.
           static const bool shr_on = knob::i(KN::G5_M1_SHR), rr_on = knob::i(KN::G5_M1_ROUTE);
