@@ -504,3 +504,97 @@ kernel void moe_route_glm(device const float* logits [[buffer(0)]],
     sgate[t] = 1.f;
   }
 }
+
+// glm53-decode step 2 (GLM_ROUTE_FUSE): the decode-step (T <= 8) router and routing in two launches instead of three,
+// with the same bits as moe_router16 -> moe_route_glm -> moe_plan_given.
+// glm_router16w: moe_router16's per-row arithmetic unchanged (two simdgroups split K in halves, 4 values a lane, the
+// halves summed in the same order), one row per 64-thread threadgroup: 256 threadgroups for GLM's 256 experts instead of
+// 64 (moe_router16 at B=1: 19 us for 3 MB, ~165 GB/s).
+struct GlmRouterArgs { int N, K, T; };
+kernel void glm_router16w(device const bfloat* x [[buffer(0)]], device const bfloat* W [[buffer(1)]],
+                          device float* y [[buffer(2)]], constant GlmRouterArgs& p [[buffer(3)]],
+                          uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                          uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup float part[2][8];
+  const int n = tg, hk = sg & 1, K2 = p.K / 2;
+  float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+  if (n < p.N) {
+    device const bfloat* w = W + (size_t)n * p.K + hk * K2;
+    for (int k = lane * 4; k < K2; k += 128) {
+      const float w0 = w[k], w1 = w[k + 1], w2 = w[k + 2], w3 = w[k + 3];
+      for (int t = 0; t < p.T; t++) {
+        device const bfloat* xr = x + (size_t)t * p.K + hk * K2 + k;
+        acc[t] += w0 * float(xr[0]) + w1 * float(xr[1]) + w2 * float(xr[2]) + w3 * float(xr[3]);
+      }
+    }
+  }
+  for (int t = 0; t < p.T; t++) {
+    const float v = simd_sum(acc[t]);
+    if (lane == 0) part[sg][t] = v;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (hk == 0 && lane < (uint)p.T && n < p.N) y[(size_t)lane * p.N + n] = part[0][lane] + part[1][lane];
+}
+
+// glm_route_plan: moe_route_glm for rows 0..T-1 (simdgroup t routes row t, the same code) then moe_plan_given's plan
+// (thread 0, the same loop) in one 256-thread threadgroup; T <= 8.
+struct GlmRoutePlanArgs { int E, k, stride; float scale; int bf16_logits; int T, dedup; };
+kernel void glm_route_plan(device const float* logits [[buffer(0)]],
+                           device int* idx [[buffer(1)]],
+                           device float* wt [[buffer(2)]],
+                           device float* sgate [[buffer(3)]],
+                           device const float* bias [[buffer(4)]],
+                           device int* plan [[buffer(5)]],
+                           constant GlmRoutePlanArgs& p [[buffer(6)]],
+                           uint tid [[thread_index_in_threadgroup]],
+                           uint sg [[simdgroup_index_in_threadgroup]],
+                           uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup short mark[512];
+  const int NU = p.T * p.k;
+  for (int i = tid; i < p.E; i += 256) mark[i] = -1;
+  if ((int)sg < p.T) {
+    const int t = sg;
+    device const float* lg = logits + (size_t)t * p.stride;
+    constexpr int MAXV = 16;
+    float sv[MAXV], v[MAXV];
+    const int per = (p.E + 31) / 32;
+    for (int i = 0; i < per; i++) {
+      const int c = i * 32 + lane;
+      const float lv = c < p.E ? (p.bf16_logits ? bf(lg[c]) : lg[c]) : 0.f;
+      sv[i] = c < p.E ? 1.f / (1.f + exp(-lv)) : 0.f;
+      v[i] = c < p.E ? sv[i] + bias[c] : -INFINITY;
+    }
+    float tot = 0;
+    for (int j = 0; j < p.k; j++) {
+      float best = -INFINITY, bs = 0;
+      int bi = 1 << 30;
+      for (int i = 0; i < per; i++)
+        if (v[i] > best) { best = v[i]; bi = i * 32 + lane; bs = sv[i]; }
+      const float mx = simd_max(best);
+      const int who = simd_min(best == mx ? bi : 1 << 30);
+      const float s = simd_shuffle(bs, (ushort)(who & 31));
+      if ((who & 31) == (int)lane) v[who / 32] = -INFINITY;
+      tot += s;
+      if (lane == 0) { idx[t * p.k + j] = who; wt[t * p.k + j] = s; }
+    }
+    if (lane == 0) {
+      for (int j = 0; j < p.k; j++) wt[t * p.k + j] = wt[t * p.k + j] / tot * p.scale;
+      sgate[t] = 1.f;
+    }
+  }
+  device int* upick = plan + 1 + NU;
+  for (int i = tid; i < NU * 8; i += 256) upick[i] = -1;
+  threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+  if (tid != 0) return;
+  int c = 0;
+  for (int q = 0; q < NU; q++) {
+    const int e = idx[q];
+    int u;
+    if (!p.dedup) u = c++;
+    else if (mark[e] < 0) { mark[e] = short(c); u = c++; }
+    else u = mark[e];
+    plan[1 + u] = e;
+    upick[u * 8 + q / p.k] = q % p.k;
+  }
+  plan[0] = c;
+}

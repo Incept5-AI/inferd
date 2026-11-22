@@ -87,7 +87,14 @@ inline void Qwen35::encode_moe(Enc& e, const Layer& ly, int T) {
   else rmsnorm_for(e, x, ly.post_norm, xn, T, H, ly.gate_up);
   if (moe2(ly, T)) {  // four launches: router GEMV; routing plan; gate/up SwiGLU (routed and shared); down + combine
     struct { int N, K, T; } r1{ly.router.N, H, T};
-    if (on("mrouter") && ly.router.bits == 8) {
+    // GLM-5.3 decode steps (glm53-decode step 2, GLM_ROUTE_FUSE): the same bits in two launches instead of three: the
+    // router GEMV with one row per threadgroup (glm_router16w), then routing + plan together (glm_route_plan).
+    static const bool glm_fuse = knob::i(KN::GLM_ROUTE_FUSE) != 0;
+    const bool gfuse = cfg.glm && glm_fuse && T <= 8 && ly.router.bits == 16 && cfg.experts <= 512;
+    if (gfuse && on("mrouter")) {
+      e.k("glm_router16w").buf(0, xn).buf(1, ly.router.wq).buf(2, rlog).args(3, r1);
+      e.groups(S3(ly.router.N), S3(64));
+    } else if (on("mrouter") && ly.router.bits == 8) {
       const int rt = T <= 1 ? 1 : T <= 2 ? 2 : T <= 4 ? 4 : 8;
       e.k(lin.pso(22, {rt}, [&] {
         char rn[24];
@@ -103,7 +110,11 @@ inline void Qwen35::encode_moe(Enc& e, const Layer& ly, int T) {
     const int xd = ly.down.flipped ? (ly.down.bits == 4 ? 8 : 0x80) : 0;
     struct { int E, k, stride, T, dedup; } pa{cfg.experts, k, ly.router.N, T, moe_dedup};
     const BufRef plan = moe_stats ? moe_plan_buf.at(moe_plan_bytes() * std::clamp((int)(&ly - L.data()), 0, cfg.layers)) : moe_plan_buf;
-    if (cfg.glm) {  // GLM routing (sigmoid + correction bias), then the plan from it
+    if (gfuse) {
+      static const int rbf = knob::i(KN::GLM_ROUTER_BF16);
+      struct { int E, k, stride; float scale; int bf16_logits, T, dedup; } gp{cfg.experts, k, ly.router.N, cfg.glm_route_scale, rbf, T, moe_dedup};
+      e.k("glm_route_plan").buf(0, rlog).buf(1, ridx).buf(2, rw).buf(3, rsg).buf(4, ly.ebias).buf(5, plan).args(6, gp);
+    } else if (cfg.glm) {  // GLM routing (sigmoid + correction bias), then the plan from it
       static const int rbf = knob::i(KN::GLM_ROUTER_BF16);
       struct { int E, k, stride; float scale; int bf16_logits; } gr{cfg.experts, k, ly.router.N, cfg.glm_route_scale, rbf};
       e.k("moe_route_glm").buf(0, rlog).buf(1, ridx).buf(2, rw).buf(3, rsg).buf(4, ly.ebias).args(5, gr);
