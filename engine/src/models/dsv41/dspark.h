@@ -75,6 +75,50 @@ struct DsDraft {
   const int vocab = knob::i(KN::DS_DSPARK_VOCAB);
   const bool top64 = knob::on(KN::DS_DSPARK_TOP64);
   const bool dxq = knob::on(KN::DS_DSPARK_XQMV);
+  const bool head8 = knob::on(KN::DS_DSPARK_HEAD8);
+  MxLinear h8;  // DS_DSPARK_HEAD8: the head's first V' rows as MXFP8 (E4M3 codes, E8M0 scale per 32)
+
+  // An E4M3 code of x (|x| <= 448 after scaling), round to nearest even.
+  static uint8_t e4m3(float x) {
+    uint8_t sgn = std::signbit(x) ? 0x80 : 0;
+    float a = std::fabs(x);
+    if (!(a > 0)) return sgn;
+    if (a >= 448.f) return sgn | 0x7E;
+    int ex;
+    std::frexp(a, &ex);  // a = f * 2^ex, f in [0.5, 1)
+    int e = ex - 1;      // a in [2^e, 2^(e+1))
+    if (e < -6) e = -6;  // subnormals share the step 2^-9
+    const float step = std::ldexp(1.f, e - 3);
+    float q = std::nearbyint(a / step);  // mantissa steps (8 per binade); FE_TONEAREST: ties to even
+    if (q >= 16.f) { e++; q = 8.f; }
+    if (e > 8 || (e == 8 && q > 14.f)) return sgn | 0x7E;
+    if (e == -6 && q < 8.f) return sgn | (uint8_t)q;  // subnormal
+    return sgn | (uint8_t)(((e + 7) << 3) | ((int)q - 8));
+  }
+  void make_head8(int V) {
+    const int H = m.H;
+    h8.bits = 8; h8.N = V; h8.K = H;
+    h8.w = g.alloc((size_t)V * H);
+    h8.s = g.alloc((size_t)V * H / 32);
+    const uint16_t* src = m.head.ptr<uint16_t>();
+    uint8_t* w = h8.w.ptr<uint8_t>();
+    uint8_t* sc = h8.s.ptr<uint8_t>();
+    dispatch_apply((size_t)V, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t r) {
+      for (int g0 = 0; g0 < H; g0 += 32) {
+        float v[32], amax = 0.f;
+        for (int k = 0; k < 32; k++) {
+          uint32_t b = (uint32_t)src[r * H + g0 + k] << 16;
+          memcpy(&v[k], &b, 4);
+          amax = std::max(amax, std::fabs(v[k]));
+        }
+        int sx = amax > 0 ? (int)std::ceil(std::log2(amax / 448.f)) : -127;
+        sx = std::max(-127, std::min(127, sx));
+        sc[(r * H + g0) / 32] = (uint8_t)(sx + 127);
+        const float inv = std::ldexp(1.f, -sx);
+        for (int k = 0; k < 32; k++) w[r * H + g0 + k] = e4m3(v[k] * inv);
+      }
+    });
+  }
   static constexpr int kMkP = 512;  // ds_markov_part threadgroups a row
   BufRef mkv, mki;
   FILE* dump = nullptr;  // DS_DSPARK_DUMP: records for tools/ds_dspark_ref.py (int32 header, then the payload)
@@ -130,6 +174,12 @@ struct DsDraft {
     m.taps = B((size_t)m.max_rows * 3 * m.H * 2);
     for (int k = 0; k < 3; k++) m.tap_l[k] = tl[k];
     m.taps_on = true;
+    if (head8) {
+      const int V8 = vocab > 0 && vocab < m.V ? vocab & ~63 : m.V;
+      const double t0 = CFAbsoluteTimeGetCurrent();
+      make_head8(V8);
+      fprintf(stderr, "dspark: MXFP8 head copy, %d rows, %.1f s\n", V8, CFAbsoluteTimeGetCurrent() - t0);
+    }
     if (m.ced_min > 0) { fprintf(stderr, "dspark: not with DS_CED\n"); exit(1); }
     if (!m.lmqa || W > 8 || W * K > (int)(m.max_rows * m.c.topk)) { fprintf(stderr, "dspark: needs DS_LMQA and W <= 8\n"); exit(1); }
     if (const char* dp = knob::raw(KN::DS_DSPARK_DUMP); dp && *dp) {
@@ -324,7 +374,9 @@ struct DsDraft {
         struct { int n; float scale; } sa{W * V, 1.f};
         e.k("ds_bf16_to_f32_scaled").buf(0, m.lgb).buf(1, m.lg).args(2, sa);
         e.threads(MTLSizeMake((size_t)W * V, 1, 1), MTLSizeMake(256, 1, 1));
-      } else
+      } else if (head8)
+        ds_rows_run(g, e, 0, h8.w, h8.s, m.xn, H, m.lg, V, V, H, W, true);
+      else
         ds_rows_run(g, e, 1, m.head, m.head, m.xn, H, m.lg, V, V, H, W, true);
       if (top64 || dump) {  // the top-64 candidates (the old rule's input; the dump's record)
         struct { int G, K, ratio, pos0, cb, cnb, cstride, use_cand; } ta{V, 64, 1, V, 8, 0, 16, 0};
