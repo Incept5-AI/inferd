@@ -442,6 +442,20 @@ struct LinearOps : route::RoutePolicy {
     e.k("wxa16_xsum").buf(0, A).buf(1, wxp_xs).args(2, xa);
     e.threads(S3(kg * 32, M), S3(256));
     static const int ptm = knob::i(KN::WXA16T_PTM), pnsg = knob::i(KN::WXA16T_PNSG);
+    if (M > 16 && ptm == 0) {  // qmmt: MLX's qmm arithmetic, tile-major loader (same bits as mlx_qmm_b4 at this bm)
+      const int bm = M <= 32 ? 32 : 64;
+      char qn[40];
+      snprintf(qn, sizeof qn, "qmmt_b4_bm%d_al%s", bm, W.N % 64 == 0 ? "true" : "false");
+      const BufRef& out = mode == 1 ? tmp : C;
+      e.k(g.pso_fc(qn, {{40, false}})).buf(0, W.wq).buf(1, W.s).buf(2, W.b).buf(3, A).buf(4, out).args(5, W.K).args(6, W.N).args(7, M);
+      e.groups(S3((W.N + 63) / 64, (M + bm - 1) / bm), S3(128));
+      if (mode == 1) {
+        ActArgs aa{W.N};
+        e.k("add_inplace").buf(0, C).buf(1, tmp).args(2, aa);
+        e.threads(S3(W.N, M), S3(256));
+      }
+      return;
+    }
     if (M > 16 && ptm > 16) {  // prefill-sized steps: larger row tiles (bits differ from the 16-row tile; prefill only)
       const int TM = ptm >= 64 ? 64 : 32, PN = pnsg >= 8 ? 8 : 4, ptg = (W.N / 32 + PN - 1) / PN;
       struct { int M, N, K, gps, split; } pa{M, W.N, W.K, kg, 1};
