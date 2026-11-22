@@ -5,6 +5,9 @@
 // resume: a request whose prompt extends a cached slot's processed tokens continues from that slot (agent follow-ups).
 //   glm5f_server <model_dir> <socket> [max_running=16] [max_ctx=20480] [slots=max_running*3/2] [prefill_rows=2048]
 #include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 #include <deque>
 #include <fstream>
 #include <functional>
@@ -100,6 +103,23 @@ int main(int argc, char** argv) {
       int fd = accept(ls, nullptr, nullptr);
       if (fd < 0) continue;
       std::string inbuf;
+      // A reader thread takes everything the client sends as it arrives (22 Nov; tools/server.mm's shape): one recv per
+      // engine step through macOS's 8 KB AF_UNIX buffer spread a 60 KB request over ~8 steps and delayed admissions.
+      std::mutex in_mu;
+      std::condition_variable in_cv;
+      std::string in_shared;
+      bool in_eof = false;
+      std::thread reader([&] {
+        char b[1 << 16];
+        for (;;) {
+          const ssize_t n = recv(fd, b, sizeof b, 0);
+          if (n < 0 && errno == EINTR) continue;
+          std::lock_guard<std::mutex> lk(in_mu);
+          if (n <= 0) { in_eof = true; in_cv.notify_one(); return; }
+          in_shared.append(b, (size_t)n);
+          if (memchr(b, '\n', (size_t)n)) in_cv.notify_one();
+        }
+      });
       std::deque<Req*> waiting;
       std::vector<Req*> running;
       bool alive = true;
@@ -148,15 +168,17 @@ int main(int argc, char** argv) {
         pin = false;
       };
       while (alive) {
-        // Read whatever arrived (block only when idle).
-        pollfd p{fd, POLLIN, 0};
+        // Take whatever the reader has (block only when idle, until a whole line or the end arrives).
         const bool idle = waiting.empty() && running.empty() && !pin;
-        if (poll(&p, 1, idle ? -1 : 0) > 0) {
-          char b[1 << 16];
-          ssize_t n = recv(fd, b, sizeof b, 0);
-          if (n <= 0) { alive = false; break; }
-          inbuf.append(b, n);
+        bool eof = false;
+        {
+          std::unique_lock<std::mutex> lk(in_mu);
+          if (idle) in_cv.wait(lk, [&] { return in_eof || in_shared.find('\n') != std::string::npos; });
+          inbuf += in_shared;
+          in_shared.clear();
+          eof = in_eof;
         }
+        if (eof && inbuf.find('\n') == std::string::npos) { alive = false; break; }
         for (size_t nl; (nl = inbuf.find('\n')) != std::string::npos;) {
           std::string line = inbuf.substr(0, nl);
           inbuf.erase(0, nl + 1);
@@ -301,6 +323,8 @@ int main(int argc, char** argv) {
       if (pin) { eng.wait_last(); pw.clear(); pin = false; }
       for (auto* r : running) { slots[r->slot].owner = -1; slots[r->slot].toks.clear(); delete r; }
       for (auto* r : waiting) delete r;
+      shutdown(fd, SHUT_RDWR);  // ends the reader's recv if the client is still connected
+      reader.join();
       close(fd);
       fprintf(stderr, "glm5f_server: client gone after %llu steps (%llu pipelined)\n", (unsigned long long)steps,
               (unsigned long long)psteps);
