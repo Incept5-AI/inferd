@@ -41,6 +41,10 @@ struct Drafter : core::DrafterSlots {
   // Its per-slot state follows the target's slot copies and resets (prefix snapshots, restores, new sequences).
   virtual void zero_slot(ops::StepRecorder& r, int s) { (void)r, (void)s; }
   virtual void copy_slot(ops::StepRecorder& r, int src, int dst) { (void)r, (void)src, (void)dst; }
+  // true: the drafter's per-slot state is rebuilt by the step that prefills a resumed prompt's uncached tail, and its
+  // own KV lives in the target's paged pools, so a stateless target may still resume at any trie node with it loaded
+  // (GLM-5.3's MTP layer). false: resumes need slot snapshots (DFlash2 rings, Flash-Next's PLE state).
+  virtual bool stateless_resume() const { return false; }
   // The drafter-specific views (nullptr when it is the other kind).
   virtual BlockDrafter* as_block() { return nullptr; }
   virtual MtpDrafter* as_mtp() { return nullptr; }

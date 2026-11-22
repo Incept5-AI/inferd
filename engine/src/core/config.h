@@ -378,6 +378,7 @@ constexpr double kBig = 1e18;
   X(ATTN_HILO, Correctness, Exact, Atoi, 0, "", 0, 3, "bf16-KV verify / chunk attention (attn_mpp, attn_shared): 1 = P as bf16 hi + lo (two P V matmuls), 3 = also q as hi + lo (two S matmuls); IDEAS #13/#35, opt-in until measured") \
   X(DRAFT_ATTN_MMA16, Perf, DrafterOnly, Flag, 1, "on (22 Nov: drafter block M5 Pro 13.1 -> 11.0 ms, M6 18.7 -> 15.0; tokens per cycle unchanged)", 0, 1, "drafter attention for 16-row blocks on simdgroup matrices (8 simdgroups; drafts only)") \
   X(MTP_K, Perf, None, Atoi, 3, "", -kBig, kBig, "MTP drafts per cycle") \
+  X(MTP_MAX_DEC, Perf, None, Atoi, -1, "-1: the drafter's default (GLM-5.3 4, else 0)", -1, 1 << 16, "MTP: above this many decoding sequences, decode without drafts (0 = no limit)") \
   X(MTP_WIDE, Perf, None, Int, 96, "", 0, 1 << 16, "above this many decoders Flash-Next verifies 3 rows") \
   X(SPEC_AUTO, Perf, None, Flag, 1, "", 0, 1, "self-tuning draft block per load regime") \
   X(SPEC_BLOCKS, Perf, None, Str, 0, "", -kBig, kBig, "fixed draft block per decoder count (overrides the tile-aware rule)") \

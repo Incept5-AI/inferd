@@ -570,7 +570,7 @@ struct Scheduler {
     }
     mspec = m.spec_caps();
     // Resume at any trie node only without slot state: no slot caches in the layout (GDN, PLE) and no drafter rings.
-    stateless = m.layout().stateless() && !drafter && (knob::on(KN::PREFIX_ANY));
+    stateless = m.layout().stateless() && (!drafter || drafter->stateless_resume()) && (knob::on(KN::PREFIX_ANY));
     if (d && mi.moe) {
       // Qwen3.6-35B-A3B + DFlash2 (2026-11-04): every verify row brings its own routed experts' weights (8 rows of
       // real text: ~33 unique of 64 picks per layer), so a row costs far more than on the dense 27B and the best block
@@ -1702,8 +1702,9 @@ struct Scheduler {
         budget -= n;
         if (sh) short_left -= n;
       } else {
-        n = rows_for(s);
-        spec = s.spec_ok;
+        spec = s.spec_ok && !(mtp && mtp->max_dec > 0 && n_dec > mtp->max_dec);  // MtpDrafter::max_dec
+        n = spec ? rows_for(s) : 1;
+        if (!spec) s.cdraft.clear();
         // A verify block must stay inside the block table (Codex review R02): near the end, decode one row.
         if (spec && s.computed + n > (mcap.max_blocks - 1) * KV_BLOCK) { n = 1; spec = false; s.cdraft.clear(); }
       }

@@ -46,7 +46,8 @@ struct GlmMtpDrafter final : MtpDrafter {
   GlmMtpDrafter(Gpu& g, Qwen35& m) : g(g), m(m), head(head_of(m)) {
     const int K = knob::user_set(KN::MTP_K) ? knob::i(KN::MTP_K) : 1;  // depth 1 by default for GLM
     block = std::max(2, std::min(kMaxBlock, K + 1));
-    copy_ok = false;  // copy chains verify > 2 rows, whose kernels are not row-invariant (COPY_DRAFT=1 opts in)
+    copy_ok = false;
+    max_dec = knob::i(KN::MTP_MAX_DEC) >= 0 ? knob::i(KN::MTP_MAX_DEC) : 4;  // provisional: B=8 lost (mtp2), B=2/4 to measure  // copy chains verify > 2 rows, whose kernels are not row-invariant (COPY_DRAFT=1 opts in)
     H = m.cfg.hidden;
     const size_t R = m.max_tokens;
     th = g.alloc((size_t)m.n_slots * H * 2);
@@ -99,6 +100,9 @@ struct GlmMtpDrafter final : MtpDrafter {
     e.groups(S3(S), S3(1024));
   }
 
+  // Per-slot state (th, xs, d1s) is written by every step from its last committed row, and the MTP KV is a paged pool:
+  // a resumed prompt's uncached tail rebuilds it, so GLM keeps resuming at any trie node (as plain decoding does).
+  bool stateless_resume() const override { return true; }
   int* next_rows() override { return next.ptr<int>(); }
   const int* d1() const override { return d1s.ptr<int>(); }
   void encode_draft(ops::StepRecorder& r, const std::vector<DraftSeq>& ds, int npass, bool folded = false) override {
