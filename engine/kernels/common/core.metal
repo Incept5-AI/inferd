@@ -1186,6 +1186,8 @@ constant bool kv4 = is_function_constant_defined(kv4_fc) && kv4_fc;
 // transform before quantizing spreads a head's outlier channels over all dims, so one per-token scale fits. Scores
 // are unchanged (q and k rotate alike); a rotated V makes the attention output rotated, and the combine / gate
 // kernels rotate it back (the transform is its own inverse) before the gate.
+constant bool qhl_fc [[function_constant(24)]];  // ATTN_HILO & 2: attn_prep also writes q's bf16 remainder
+constant bool qhl = is_function_constant_defined(qhl_fc) && qhl_fc;
 constant bool kv4_rk_fc [[function_constant(22)]];
 constant bool kv4_rv_fc [[function_constant(23)]];
 constant bool kv4_rk = kv4 && is_function_constant_defined(kv4_rk_fc) && kv4_rk_fc;
@@ -1237,6 +1239,7 @@ kernel void attn_prep(device const bfloat* proj [[buffer(0)]],
                       device float* Ks [[buffer(10)]],
                       device float* Vs [[buffer(11)]],
                       device const int* rpos [[buffer(12)]],
+                      device bfloat* q_lo [[buffer(13), function_constant(qhl)]],
                       uint2 tg [[threadgroup_position_in_grid]],
                       uint tid [[thread_index_in_threadgroup]],
                       uint2 ntg2 [[threads_per_threadgroup]]) {
@@ -1270,6 +1273,7 @@ kernel void attn_prep(device const bfloat* proj [[buffer(0)]],
   if (kv4_rk) val = tg_hadamard(xn, val, tid, p.Dh);
   if (isq) {
     q_out[((size_t)b * p.Hq + h) * p.Dh + tid] = bfloat(val);
+    if (qhl) q_lo[((size_t)b * p.Hq + h) * p.Dh + tid] = bfloat(val - float(bfloat(val)));
   } else {
     int blk = block_table[tseq[b] * p.max_blocks + ps / BLK], off = ps % BLK;
     const size_t si = (size_t)kh * p.ns + (size_t)blk * BLK + off, o = si * p.Dh + tid;

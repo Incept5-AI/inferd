@@ -238,6 +238,128 @@ kernel void wxa16t_gemm(device const bfloat* A [[buffer(0)]], device const uchar
       device void*, constant Wxa16Args&, uint3, uint);
 WXT(0, 1) WXT(1, 1) WXT(2, 1) WXT(3, 1) WXT(0, 2) WXT(1, 2) WXT(2, 2) WXT(3, 2) WXT(0, 4) WXT(1, 4) WXT(2, 4) WXT(3, 4)
 WXT(0, 8) WXT(1, 8) WXT(2, 8) WXT(3, 8)
+// wxa16t_v (lever 2, 22 Nov): wxa16t_gemm with the same per-element arithmetic (same op shape, group order and
+// epilogue fma chain, so the same bits), restructured for 20+ core GPUs where the 16-row step reached only ~0.81 of
+// the 1-row bandwidth. V bits:
+//   1: the epilogue's per-group scale / bias (32 columns) and group sums (16 rows) are staged once per chunk of GC
+//      groups in threadgroup memory instead of 3 device loads per accumulator element per group;
+//   2: two groups' matmuls are issued before their two epilogues (independent work for the tensor units);
+//   4: the activation tile (16 rows x GC groups) is loaded once per threadgroup into threadgroup memory and shared by
+//      the NSG tiles (each simdgroup otherwise re-reads 2 KB of A per 1 KB weight block);
+//   8: four groups' matmuls in flight before their epilogues (with 2: GC = 8 groups per chunk).
+// grid (ceil(M/16), ceil(N/32 / NSG), S), 32 * NSG threads.
+template <int MODE, int NSG, int V>
+kernel void wxa16t_v(device const bfloat* A [[buffer(0)]], device const uchar* Wq [[buffer(1)]],
+                     device const bfloat* S [[buffer(2)]], device const bfloat* B [[buffer(3)]],
+                     device const float* XS [[buffer(5)]], device void* Cv [[buffer(6)]],
+                     constant Wxa16Args& p [[buffer(7)]], uint3 tg [[threadgroup_position_in_grid]],
+                     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  constexpr bool STG = V & 1, PAIR = V & 2, TGA = V & 4, QUAD = V & 8;
+  constexpr int TN = 32, TM = 16, GC = QUAD && PAIR ? 8 : 4, AP = GC * G + 8;  // A pitch (bf16), padded
+  constexpr int NP = QUAD ? 4 : PAIR ? 2 : 1;
+  threadgroup float ep[STG ? NSG : 1][STG ? GC : 1][80];      // [0,32) scale, [32,64) bias, [64,80) group sums
+  threadgroup bfloat As[TGA ? TM : 1][TGA ? AP : 1];
+  const int M = p.M, N = p.N, K = p.K, kg = K / G;
+  const int t = tg.y * NSG + sg;
+  const bool act = t * TN < N;
+  const int n0 = act ? t * TN : 0, m0 = tg.x * TM;
+  const int g0 = tg.z * p.gps, g1 = min(kg, g0 + p.gps);
+  auto tA = tensor<device bfloat, DT2, tensor_inline>((device bfloat*)A, DT2(K, M));
+  constexpr auto desc = matmul2d_descriptor(TM, TN, G, false, true, false);
+  matmul2d<desc, execution_simdgroups<1>> op;
+  device const uchar* wt = Wq + (size_t)(act ? t : 0) * kg * 1024;
+  using AT = metal::conditional_t<TGA, tensor<threadgroup bfloat, DT2, tensor_inline>, decltype(tA.slice(0, 0))>;
+  using WT = tensor<device uint4b_format, DT2, tensor_inline>;
+  auto pa = op.template get_destination_cooperative_tensor<AT, WT, float>();
+  auto pb = op.template get_destination_cooperative_tensor<AT, WT, float>();
+  auto pc = op.template get_destination_cooperative_tensor<AT, WT, float>();
+  auto pd = op.template get_destination_cooperative_tensor<AT, WT, float>();
+  auto acc = op.template get_destination_cooperative_tensor<AT, WT, float>();
+  const int cap = acc.get_capacity();
+  int nn[64], mm[64];
+  for (uint16_t i = 0; i < cap; ++i) {
+    acc[i] = 0;
+    auto ix = acc.get_multidimensional_index(i);
+    nn[i] = STG ? ix[0] : min(n0 + ix[0], N - 1) * kg;   // STG: the column / row inside the tile
+    mm[i] = STG ? ix[1] : min(m0 + ix[1], M - 1) * kg;
+  }
+  auto amat = [&](int g, int j) {
+    if constexpr (TGA) return tensor<threadgroup bfloat, DT2, tensor_inline>(&As[0][j * G], DT2(G, TM), array<int32_t, 2>{1, AP});
+    else return tA.slice(g * G, m0);
+  };
+  auto epi = [&](thread auto& part, int g, int j) {
+    for (uint16_t i = 0; i < cap; ++i) {
+      float sw, bw, xs;
+      if constexpr (STG) {
+        sw = ep[sg][j][nn[i]], bw = ep[sg][j][32 + nn[i]], xs = ep[sg][j][64 + mm[i]];
+      } else {
+        sw = float(S[nn[i] + g]), bw = float(B[nn[i] + g]), xs = XS[mm[i] + g];
+      }
+      acc[i] = fma(bw, xs, fma(sw, part[i], acc[i]));
+    }
+  };
+  const int tid = int(sg) * 32 + int(lane);
+  for (int gc = g0; gc < g1; gc += GC) {
+    const int ng = min(GC, g1 - gc);
+    if constexpr (TGA || STG) {
+      if constexpr (TGA) threadgroup_barrier(mem_flags::mem_threadgroup);
+      else simdgroup_barrier(mem_flags::mem_threadgroup);
+      if constexpr (TGA) {  // 16 rows x ng * 64 bf16, 16-byte vectors
+        const int nv = TM * ng * (G / 8);
+        for (int v = tid; v < nv; v += NSG * 32) {
+          const int r = v / (ng * (G / 8)), c = v % (ng * (G / 8)), m = m0 + r;
+          uint4 x = m < M ? *(device const uint4*)(A + (size_t)m * K + gc * G + c * 8) : uint4(0);
+          *(threadgroup uint4*)(&As[r][c * 8]) = x;
+        }
+      }
+      if constexpr (STG) {
+        const int nl = min(n0 + int(lane), N - 1) * kg, ml = min(m0 + int(lane % 16), M - 1) * kg;
+        for (int j = 0; j < ng; j++) {
+          ep[sg][j][lane] = float(S[nl + gc + j]);
+          ep[sg][j][32 + lane] = float(B[nl + gc + j]);
+          if (lane < 16) ep[sg][j][64 + lane] = XS[ml + gc + j];
+        }
+      }
+      if constexpr (TGA) threadgroup_barrier(mem_flags::mem_threadgroup);
+      else simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (!act) continue;
+    for (int j = 0; j < ng; j += NP) {
+      const int g = gc + j, nj = min(NP, ng - j);
+      auto run1 = [&](int jj, thread auto& part) {
+        WT w((device uchar*)(wt + (size_t)(g + jj) * 1024), DT2(G, TN));
+        auto ma = amat(g + jj, j + jj);
+        op.run(ma, w, part);
+      };
+      run1(0, pa);
+      if (NP > 1 && nj > 1) run1(1, pb);
+      if (NP > 2 && nj > 2) run1(2, pc);
+      if (NP > 3 && nj > 3) run1(3, pd);
+      epi(pa, g, j);
+      if (NP > 1 && nj > 1) epi(pb, g + 1, j + 1);
+      if (NP > 2 && nj > 2) epi(pc, g + 2, j + 2);
+      if (NP > 3 && nj > 3) epi(pd, g + 3, j + 3);
+    }
+  }
+  if (!act) return;
+  for (uint16_t i = 0; i < cap; ++i) {
+    auto ix = acc.get_multidimensional_index(i);
+    const int n = n0 + ix[0], m = m0 + ix[1];
+    if (!acc.is_valid_element(i) || n >= N || m >= M) continue;
+    const size_t o = (size_t)m * N + n;
+    if (MODE == 3) ((device float*)Cv)[(size_t)tg.z * M * N + o] = acc[i];
+    else if (MODE == 2) ((device float*)Cv)[o] = acc[i];
+    else if (MODE == 1) ((device bfloat*)Cv)[o] = bfloat(acc[i] + float(((device bfloat*)Cv)[o]));
+    else ((device bfloat*)Cv)[o] = bfloat(acc[i]);
+  }
+}
+#define WXTV(MODE, NSG, V)                                                                                              \
+  template [[host_name("w4a16t_s" #NSG "_m" #MODE "_v" #V)]] kernel void wxa16t_v<MODE, NSG, V>(                       \
+      device const bfloat*, device const uchar*, device const bfloat*, device const bfloat*, device const float*,  \
+      device void*, constant Wxa16Args&, uint3, uint, uint);
+#define WXTV4(NSG, V) WXTV(0, NSG, V) WXTV(1, NSG, V) WXTV(2, NSG, V) WXTV(3, NSG, V)
+#define WXTVN(V) WXTV4(1, V) WXTV4(2, V) WXTV4(4, V) WXTV4(8, V)
+WXTVN(1) WXTVN(2) WXTVN(3) WXTVN(4) WXTVN(5) WXTVN(6) WXTVN(7) WXTVN(8) WXTVN(10) WXTVN(12) WXTVN(14)
 // copy_u4 (the tiled repack copy) lives in kernels/common/core.metal, shared with MID_SNAP (same metallib).
 
 // Prefill row tiles on the tile-major layout (TM 32 / 64 rows per simdgroup; the weight block is read once per row tile).

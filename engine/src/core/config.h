@@ -251,6 +251,8 @@ constexpr double kBig = 1e18;
   X(WXA16_STAGE, Experiment, None, Atoi, 0, "", 0, 8, "wxa16 4-bit: stage KS groups of raw codes in threadgroup memory (0 = read the tensor from device memory)") \
   X(WXA16_TILED, Perf, None, Atoi, -1, "-1 auto: 2 on NAX GPUs for dense Qwen3.5/3.6/3.8 checkpoints with unflipped weights (the exact preset); 0 elsewhere", -1, 8, "tile-major 4-bit linears at load (memory neutral; values unchanged) run through wxa16t (1..16 rows: the decode row has the verify rows' bits) and qmmt (prefill: MLX qmm's bits); n = tiles per threadgroup. D10 vs fp32 R0 (27B, 21-22 Nov): pass on c1 / v8 / c2048, c1 closer to R0 than the base") \
   X(WXA16T_PTM, Experiment, None, Atoi, 0, "", 0, 64, "tile-major prefill: 0 = qmmt (MLX qmm with a tile-major loader, MLX bits); 16 = the decode tile; 32 / 64 = wxa16t row tiles (slow)") \
+  X(WXA16T_V, Perf, None, Atoi, 6, "6 (22 Nov: 16-row linears M6 115.6 -> 104.1 ms, M5 Pro ~72 -> 66.7 ms per step at NSG 8; byte-identical)", 0, 15, "wxa16t variant for rows >= 3 (lever 2, same bits): 1 stage scale/bias/group sums in threadgroup memory, 2 two matmuls in flight, 8 four, 4 share the activation tile across the threadgroup; 0 = wxa16t_gemm") \
+  X(WXA16T_VNSG, Perf, None, Atoi, 8, "", 0, 8, "tiles per threadgroup for the WXA16T_V variant (0: as WXA16_TILED)") \
   X(WXA16T_PNSG, Experiment, None, Atoi, 4, "", 4, 8, "tile-major prefill: simdgroups (tiles) per threadgroup") \
   X(WXA16_SPLIT, Perf, None, Atoi, -1, "", -1, 16, "wxa16 split-K: -1 by shape (tiles < 3 x cores), else forced") \
   X(QMV_MAX, Perf, None, Atoi, 2, "", -kBig, kBig, "rows up to which qmv4/qmv8 run (R >= 4 spills registers)") \
@@ -328,6 +330,8 @@ constexpr double kBig = 1e18;
   X(DRAFT_SEG, Perf, None, Atoi, -1, "", -kBig, kBig, "drafter segment (-1 auto)") \
   X(DRAFT_TAIL, Perf, None, Atoi, 0, "248032 for the 248320 vocabulary, else the vocabulary", -kBig, kBig, "drafter head rows from which specials start") \
   X(DRAFT_ATTN_MMA, Perf, None, Flag, 1, "", 0, 1, "drafter attention on simdgroup matrices") \
+  X(ATTN_HILO, Correctness, Exact, Atoi, 0, "", 0, 3, "bf16-KV verify / chunk attention (attn_mpp, attn_shared): 1 = P as bf16 hi + lo (two P V matmuls), 3 = also q as hi + lo (two S matmuls); IDEAS #13/#35, opt-in until measured") \
+  X(DRAFT_ATTN_MMA16, Perf, DrafterOnly, Flag, 1, "on (22 Nov: drafter block M5 Pro 13.1 -> 11.0 ms, M6 18.7 -> 15.0; tokens per cycle unchanged)", 0, 1, "drafter attention for 16-row blocks on simdgroup matrices (8 simdgroups; drafts only)") \
   X(MTP_K, Perf, None, Atoi, 3, "", -kBig, kBig, "MTP drafts per cycle") \
   X(MTP_WIDE, Perf, None, Int, 96, "", 0, 1 << 16, "above this many decoders Flash-Next verifies 3 rows") \
   X(SPEC_AUTO, Perf, None, Flag, 1, "", 0, 1, "self-tuning draft block per load regime") \

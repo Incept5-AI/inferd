@@ -419,7 +419,10 @@ kernel void draft_attn_mma(device const bfloat* q [[buffer(0)]],
                            uint sg [[simdgroup_index_in_threadgroup]],
                            uint lane [[thread_index_in_simdgroup]]) {
   constexpr int NQT = DMAXR * DGQ, CH = 64, NSG = (NQT + 7) / 8;
-  threadgroup float sS[NSG][CH][8], sP[NSG][8][CH], sML[NSG][2][8];
+  // DMAXR 16 (lever 3, 22 Nov): 8 simdgroups; P aliases the scores' buffer (each lane reads its 16 scores into registers
+  // before any lane writes P), which keeps the threadgroup memory under 32 KB. 5 / 8 keep separate buffers.
+  constexpr bool AL = DMAXR > 8;
+  threadgroup float sS[NSG][CH][8], sP[AL ? 1 : NSG][8][CH], sML[NSG][2][8];
   const int kh = tg.x, b = tg.y, z = tg.z, v0 = int(sg) * 8;
   const int R = min(seq_len[b], DMAXR), r0 = seq_start[b], q0 = pos[seq_start[b]];
   const int hi = q0 + R, lo = max(0, q0 - p.window + 1);
@@ -441,6 +444,7 @@ kernel void draft_attn_mma(device const bfloat* q [[buffer(0)]],
     }
     return float2(*(device const bfloat2*)((isv ? vbase : kbase) + rp * rs + d));
   };
+  threadgroup float* sPg = AL ? &sS[sg][0][0] : &sP[AL ? 0 : sg][0][0];  // P[q][key] at q * CH + key
   simdgroup_float8x8 O[DD / 8];
   for (int i = 0; i < DD / 8; i++) O[i] = simdgroup_float8x8(0.f);
   if (p1 > p0) {
@@ -476,9 +480,10 @@ kernel void draft_attn_mma(device const bfloat* q [[buffer(0)]],
       mx = max(mx, simd_shuffle_xor(mx, 8));
       mx = max(mx, simd_shuffle_xor(mx, 16));
       float sum = 0;
+      if (AL) simdgroup_barrier(mem_flags::mem_threadgroup);
       for (int j = 0; j < 16; j++) {
         const float e = s[j] == -INFINITY ? 0.f : exp(s[j] - mx);
-        sP[sg][qv][part0 + j] = e;
+        sPg[qv * CH + part0 + j] = e;
         sum += e;
       }
       sum += simd_shuffle_xor(sum, 8);
@@ -489,7 +494,7 @@ kernel void draft_attn_mma(device const bfloat* q [[buffer(0)]],
     for (int kt = 0; kt < CH / 8; kt++) {
       if (p0 + 8 * kt >= p1) break;
       simdgroup_float8x8 pf, vf;
-      simdgroup_load(pf, &sP[sg][0][8 * kt], CH);
+      simdgroup_load(pf, sPg + 8 * kt, CH);
       const int key = min(p0 + 8 * kt + fm, p1 - 1);
       for (int dt = 0; dt < DD / 8; dt++) {
         const float2 vv = ld(true, key, 8 * dt + fn);
@@ -518,6 +523,9 @@ kernel void draft_attn_mma(device const bfloat* q [[buffer(0)]],
   }
 }
 template [[host_name("draft_attn_mma5")]] kernel void draft_attn_mma<5>(device const bfloat*, device const bfloat*,
+    device const bfloat*, device const int*, device const int*, device const int*, device const int*, device float*,
+    constant DattnArgs&, uint3, uint, uint);
+template [[host_name("draft_attn_mma16")]] kernel void draft_attn_mma<16>(device const bfloat*, device const bfloat*,
     device const bfloat*, device const int*, device const int*, device const int*, device const int*, device float*,
     constant DattnArgs&, uint3, uint, uint);
 template [[host_name("draft_attn_mma8")]] kernel void draft_attn_mma<8>(device const bfloat*, device const bfloat*,

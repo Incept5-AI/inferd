@@ -116,9 +116,11 @@ inline void Qwen35::encode_flash(Enc& e, const Layer& ly, const Qwen35::FlashSeq
 inline void Qwen35::encode_attn(Enc& e, Layer& ly, int T, int S, AttnArgs& aa) {
   char sfx[16];
   snprintf(sfx, sizeof sfx, "_g%d_d%d", cfg.hq / ly.hkv, ly.dh);
-  e.k(kvk("attn_prep")).buf(0, proj).buf(1, ly.q_norm).buf(2, ly.k_norm).buf(3, qbuf).buf(4, kc[ly.idx])
+  const bool qhl = attn_hilo & 2;  // ATTN_HILO 3: q's bf16 remainder too (bf16 KV only)
+  e.k(qhl ? g.pso_fc("attn_prep", {{20, false}, {24, true}}) : kvk("attn_prep")).buf(0, proj).buf(1, ly.q_norm).buf(2, ly.k_norm).buf(3, qbuf).buf(4, kc[ly.idx])
       .buf(5, vc[ly.idx]).buf(6, io.block_table).buf(7, io.pos).args(8, aa).buf(9, io.tseq).buf(10, ks[ly.idx])
       .buf(11, vs[ly.idx]).buf(12, io.rpos);
+  if (qhl) e.buf(13, qlo);
   e.groups(S3(cfg.hq + ly.hkv, T), S3(ly.dh));
   if (ly.has_qsa && qsa_on) encode_qsa(e, ly, T);
   if (use_gqa) {
@@ -194,25 +196,44 @@ inline void Qwen35::encode_attn(Enc& e, Layer& ly, int T, int S, AttnArgs& aa) {
       e.k(kPack[iq][r == 48][kv4]).buf(0, qbuf)
           .buf(1, qpack).buf(2, io.seq_start).buf(3, io.seq_len).args(4, qa).buf(5, qscale);
       e.groups(S3(ly.hkv * r, S), S3(256));
-      e.k(kMpp[r == 48][kv4 ? 2 : kv8 ? 1 : 0][iq]).buf(0, qpack).buf(1, kc[ly.idx]).buf(2, vc[ly.idx])
+      if (qhl) {
+        e.k(r == 48 ? "q_pack48" : "q_pack32").buf(0, qlo).buf(1, qpack_lo).buf(2, io.seq_start).buf(3, io.seq_len).args(4, qa);
+        e.groups(S3(ly.hkv * r, S), S3(256));
+      }
+      // ATTN_HILO (bf16 KV only, so never iq): its own names, [r == 48][q hi/lo too]
+      static const char* const kHl[2][2] = {{"attn_mpp8_r32_hl1", "attn_mpp8_r32_hl3"}, {"attn_mpp8_hl1", "attn_mpp8_hl3"}};
+      e.k(attn_hilo ? kHl[r == 48][qhl] : kMpp[r == 48][kv4 ? 2 : kv8 ? 1 : 0][iq]).buf(0, qpack).buf(1, kc[ly.idx]).buf(2, vc[ly.idx])
           .buf(3, io.block_table).buf(4, pos).buf(5, io.seq_start).buf(6, attn_part).args(7, qa).buf(8, rflag)
-          .buf(9, io.seq_len).buf(10, ks[ly.idx]).buf(11, vs[ly.idx]).buf(12, kbeg).buf(13, qscale);
+          .buf(9, io.seq_len).buf(10, ks[ly.idx]).buf(11, vs[ly.idx]).buf(12, kbeg).buf(13, qscale)
+          .buf(14, qhl ? qpack_lo : qpack);
       e.groups(S3(ly.hkv, S, splits), S3(256));
     }
     if (any_chunk) {
       e.k(kv4 ? "q_pack_sh_rm" : "q_pack_sh").buf(0, qbuf).buf(1, qpack_sh).buf(2, sh_rows_t).buf(3, sh_rows_j).args(4, qa);
       e.groups(S3(ly.hkv * 48, sh_tiles), S3(256));
-      e.k(kv4 ? "attn_shared_kv4" : kv8 ? "attn_shared_kv8" : "attn_shared").buf(0, qpack_sh).buf(1, kc[ly.idx]).buf(2, vc[ly.idx])
+      if (qhl) {
+        e.k("q_pack_sh").buf(0, qlo).buf(1, qpack_sh_lo).buf(2, sh_rows_t).buf(3, sh_rows_j).args(4, qa);
+        e.groups(S3(ly.hkv * 48, sh_tiles), S3(256));
+      }
+      e.k(kv4 ? "attn_shared_kv4" : kv8 ? "attn_shared_kv8" : attn_hilo ? (qhl ? "attn_shared_hl3" : "attn_shared_hl1") : "attn_shared")
+          .buf(0, qpack_sh).buf(1, kc[ly.idx]).buf(2, vc[ly.idx])
           .buf(3, io.block_table).buf(4, pos).buf(5, sh_tinfo).buf(6, attn_part).args(7, qa).buf(8, sh_rows_t)
-          .buf(9, sh_rows_j).buf(10, ks[ly.idx]).buf(11, vs[ly.idx]).buf(12, kbeg).buf(13, qscale);
+          .buf(9, sh_rows_j).buf(10, ks[ly.idx]).buf(11, vs[ly.idx]).buf(12, kbeg).buf(13, qscale)
+          .buf(14, qhl ? qpack_sh_lo : qpack_sh);
       e.groups(S3(ly.hkv, sh_tiles, splits), S3(256));
     }
     if (casc) {
       e.k(kv4 ? "q_pack_sh_rm" : "q_pack_sh").buf(0, qbuf).buf(1, qpack_sh).buf(2, sh_rows_t).buf(3, sh_rows_j).args(4, qa);
       e.groups(S3(ly.hkv * 48, sh_tiles), S3(256));
-      e.k(kv4 ? "attn_shared_kv4" : kv8 ? "attn_shared_kv8" : "attn_shared").buf(0, qpack_sh).buf(1, kc[ly.idx]).buf(2, vc[ly.idx])
+      if (qhl) {
+        e.k("q_pack_sh").buf(0, qlo).buf(1, qpack_sh_lo).buf(2, sh_rows_t).buf(3, sh_rows_j).args(4, qa);
+        e.groups(S3(ly.hkv * 48, sh_tiles), S3(256));
+      }
+      e.k(kv4 ? "attn_shared_kv4" : kv8 ? "attn_shared_kv8" : attn_hilo ? (qhl ? "attn_shared_hl3" : "attn_shared_hl1") : "attn_shared")
+          .buf(0, qpack_sh).buf(1, kc[ly.idx]).buf(2, vc[ly.idx])
           .buf(3, io.block_table).buf(4, pos).buf(5, sh_tinfo).buf(6, attn_part).args(7, qa).buf(8, sh_rows_t)
-          .buf(9, sh_rows_j).buf(10, ks[ly.idx]).buf(11, vs[ly.idx]).buf(12, kbeg).buf(13, qscale);
+          .buf(9, sh_rows_j).buf(10, ks[ly.idx]).buf(11, vs[ly.idx]).buf(12, kbeg).buf(13, qscale)
+          .buf(14, qhl ? qpack_sh_lo : qpack_sh);
       e.groups(S3(ly.hkv, sh_tiles, sh_splits), S3(256));
     }
     if (any_nax) {

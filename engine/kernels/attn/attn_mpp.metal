@@ -82,7 +82,10 @@ template [[host_name("q_pack32")]] kernel void q_pack<32>(device const bfloat*, 
 // KV4 (with KV8's scales): 4-bit K/V pages as int4b_format tensors. S = Q K^T with Q row-major (q_pack*_rm /
 // q_pack_sh_rm) as the left operand and the K pages as the transposed right operand (int4 is right-only), stored into
 // Ssh key-major element by element; P V takes the 4-bit V pages directly.
-template <int NSG, bool KV8, int R = 48, bool SH = false, bool IQ = false, bool KV4 = false>  // R: packed rows, 48 (8 rows x 6 heads or an SH tile), 32 (<= 5 rows)
+// HL (ATTN_HILO, bf16 KV only, 22 Nov; IDEAS #13/#35): bit 1 = P as bf16 hi + bf16 lo, both multiplied into the fp32
+// O in a fixed order (P single-buffered then, to stay within 32 KB); bit 2 = q as hi + lo (qp_lo, buffer 14), S^T =
+// K hi^T + K lo^T added in fp32.
+template <int NSG, bool KV8, int R = 48, bool SH = false, bool IQ = false, bool KV4 = false, int HL = 0>  // R: packed rows, 48 (8 rows x 6 heads or an SH tile), 32 (<= 5 rows)
 kernel void attn_mpp(device const void* qp [[buffer(0)]], device const void* Kc [[buffer(1)]],
                      device const void* Vc [[buffer(2)]], device const int* block_table [[buffer(3)]],
                      device const int* pos [[buffer(4)]], device const int* seq_start [[buffer(5)]],
@@ -90,9 +93,12 @@ kernel void attn_mpp(device const void* qp [[buffer(0)]], device const void* Kc 
                      device const int* rflag [[buffer(8)]], device const int* seq_len [[buffer(9)]],
                      device const float* Ks [[buffer(10)]], device const float* Vs [[buffer(11)]],
                      device const int* kbeg [[buffer(12)]], device const float* qsc [[buffer(13)]],
+                     device const void* qpl [[buffer(14)]],
                      uint3 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                      uint lane [[thread_index_in_simdgroup]]) {
   constexpr int D = 256, PG = 32, BK = 64, GK = 128;
+  constexpr bool PHL = HL & 1, QHL = HL & 2;
+  static_assert(!HL || (!KV8 && !KV4 && !IQ), "HiLo: bf16 KV only");
   const int kh = tg.x, b = tg.y, z = tg.z;
   int r0 = 0, nrows = 0, Lmax, p0, p1, bseq = b;
   if constexpr (SH) {
@@ -125,7 +131,8 @@ kernel void attn_mpp(device const void* qp [[buffer(0)]], device const void* Kc 
   // row index contiguous). Row pitch RS and P's pitch BKP are padded so the softmax lanes hit distinct banks.
   constexpr int RS = R == 48 ? 56 : 36, BKP = BK + 8;
   threadgroup metal::conditional_t<IQ, int32_t, float> Ssh[BK][RS];
-  threadgroup bfloat Psh[2][R][BKP];  // double-buffered: P V of one half may still be reading while the next writes
+  threadgroup bfloat Psh[PHL ? 1 : 2][R][BKP];  // double-buffered: P V of one half may still be reading while the next writes
+  threadgroup bfloat Plo[PHL ? R : 1][PHL ? BKP : 1];  // HiLo P: the remainder p - bf16(p)
   threadgroup float fac[R];
   threadgroup int need_rescale[2];   // per buffer, so a reset for the next half cannot race a late read
   threadgroup float ksh[KV8 ? GK : 1], vsh[KV8 ? GK : 1];  // KV8: the group's key / value scales, loaded once
@@ -138,6 +145,7 @@ kernel void attn_mpp(device const void* qp [[buffer(0)]], device const void* Kc 
   using ACC = metal::conditional_t<IQ, int32_t, float>;
   auto tQ = tensor<device QE, DT2, tensor_inline>((device QE*)qp + ((size_t)b * p.Hkv + kh) * R * D,
                                                  KV4 ? DT2(D, R) : DT2(R, D));  // KV4: [R][D] (left), else [D][R]
+  auto tQl = tensor<device QE, DT2, tensor_inline>((device QE*)qpl + ((size_t)b * p.Hkv + kh) * R * D, DT2(R, D));
   if constexpr (IQ) {
     if (tid < R) qsh[tid] = qsc[((size_t)b * p.Hkv + kh) * R + tid];
   }
@@ -162,6 +170,9 @@ kernel void attn_mpp(device const void* qp [[buffer(0)]], device const void* Kc 
   auto ppage = [&](int buf, int half_) {
     return tensor<threadgroup bfloat, DT2, tensor_inline>(&Psh[buf][0][half_ * PG], DT2(PG, R), array<int32_t, 2>{1, BKP});
   };
+  auto plpage = [&](int half_) {
+    return tensor<threadgroup bfloat, DT2, tensor_inline>(&Plo[0][half_ * PG], DT2(PG, R), array<int32_t, 2>{1, BKP});
+  };
   using QT = decltype(tQ);
   using KT = decltype(kpages(0, 1));
   using PT = decltype(ppage(0, 0));
@@ -170,6 +181,8 @@ kernel void attn_mpp(device const void* qp [[buffer(0)]], device const void* Kc 
   for (uint16_t i = 0; i < O.get_capacity(); ++i) O[i] = 0;
   auto s2 = qk2.template get_destination_cooperative_tensor<KT, QT, ACC>();
   auto s0 = qk.template get_destination_cooperative_tensor<KT, QT, ACC>();
+  auto s2l = qk2.template get_destination_cooperative_tensor<KT, QT, ACC>();
+  auto s0l = qk.template get_destination_cooperative_tensor<KT, QT, ACC>();
   // KV4: S = Q K^T (rows x keys); its destination index is (key, row), written into Ssh[key][row] by hand.
   constexpr auto dqk4 = matmul2d_descriptor(R, PG, D, false, true, false);
   matmul2d<dqk4, execution_simdgroups<NSG>> qk4;
@@ -244,13 +257,25 @@ kernel void attn_mpp(device const void* qp [[buffer(0)]], device const void* Kc 
         auto k2 = kpages(bt[2 * h], 2);
         auto d2 = sdst(0, BK);
         qk2.run(k2, tQ, s2);
+        if constexpr (QHL) {
+          qk2.run(k2, tQl, s2l);
+          for (uint16_t i = 0; i < s2.get_capacity(); ++i) s2[i] += s2l[i];
+        }
         s2.store(d2);
       } else {
         auto ka = kpages(bt[2 * h], 1), kb = kpages(bt[2 * h + 1], 1);
         auto da = sdst(0, PG), db = sdst(PG, PG);
         qk.run(ka, tQ, s0);
+        if constexpr (QHL) {
+          qk.run(ka, tQl, s0l);
+          for (uint16_t i = 0; i < s0.get_capacity(); ++i) s0[i] += s0l[i];
+        }
         s0.store(da);
         qk.run(kb, tQ, s0);
+        if constexpr (QHL) {
+          qk.run(kb, tQl, s0l);
+          for (uint16_t i = 0; i < s0.get_capacity(); ++i) s0[i] += s0l[i];
+        }
         s0.store(db);
       }
       if (sg == 0 && lane == 0) need_rescale[buf] = 0;
@@ -280,6 +305,7 @@ kernel void attn_mpp(device const void* qp [[buffer(0)]], device const void* Kc 
           const float e = v[i] == -INFINITY ? 0.f : exp2(v[i] - m1);
           sum += e;
           Psh[buf][srow][k] = bfloat(KV8 ? e * vsh[h * BK + k] : e);
+          if constexpr (PHL) Plo[srow][k] = bfloat(e - float(bfloat(e)));
         }
         for (int o = 1; o < LPR; o <<= 1) sum += simd_shuffle_xor(sum, (ushort)o);
         l1 = l1 * f + sum;
@@ -292,8 +318,10 @@ kernel void attn_mpp(device const void* qp [[buffer(0)]], device const void* Kc 
       auto pa = ppage(buf, 0), pb = ppage(buf, 1);
       auto va = vpage(bt[2 * h]), vb = vpage(bt[2 * h + 1]);
       pv.run(pa, va, O);
+      if constexpr (PHL) { auto la = plpage(0); pv.run(la, va, O); }
       pv.run(pb, vb, O);
-      buf ^= 1;
+      if constexpr (PHL) { auto lb = plpage(1); pv.run(lb, vb, O); }
+      if (!PHL) buf ^= 1;
     }
   }
 
@@ -330,12 +358,19 @@ kernel void attn_mpp(device const void* qp [[buffer(0)]], device const void* Kc 
   template [[host_name(NAME)]] kernel void attn_mpp<8, true, R, SH, IQ, true>(device const void*, device const void*, \
       device const void*, device const int*, device const int*, device const int*, device float*, constant GqaArgs&, \
       device const int*, device const int*, device const float*, device const float*, device const int*,          \
-      device const float*, uint3, uint, uint);
+      device const float*, device const void*, uint3, uint, uint);
 #define ATTN_MPP(KV8, R, NAME, SH, IQ)                                                                          \
   template [[host_name(NAME)]] kernel void attn_mpp<8, KV8, R, SH, IQ>(device const void*, device const void*,     \
       device const void*, device const int*, device const int*, device const int*, device float*, constant GqaArgs&, \
       device const int*, device const int*, device const float*, device const float*, device const int*,          \
-      device const float*, uint3, uint, uint);
+      device const float*, device const void*, uint3, uint, uint);
+#define ATTN_MPPH(R, NAME, SH, HL)                                                                              \
+  template [[host_name(NAME)]] kernel void attn_mpp<8, false, R, SH, false, false, HL>(device const void*,       \
+      device const void*, device const void*, device const int*, device const int*, device const int*, device float*, \
+      constant GqaArgs&, device const int*, device const int*, device const float*, device const float*,            \
+      device const int*, device const float*, device const void*, uint3, uint, uint);
+ATTN_MPPH(48, "attn_mpp8_hl1", false, 1) ATTN_MPPH(32, "attn_mpp8_r32_hl1", false, 1) ATTN_MPPH(48, "attn_shared_hl1", true, 1)
+ATTN_MPPH(48, "attn_mpp8_hl3", false, 3) ATTN_MPPH(32, "attn_mpp8_r32_hl3", false, 3) ATTN_MPPH(48, "attn_shared_hl3", true, 3)
 ATTN_MPP(false, 48, "attn_mpp8", false, false) ATTN_MPP(true, 48, "attn_mpp8_kv8", false, false)
 ATTN_MPP(false, 32, "attn_mpp8_r32", false, false) ATTN_MPP(true, 32, "attn_mpp8_kv8_r32", false, false)
 ATTN_MPP(true, 48, "attn_mpp8_kv8_iq", false, true) ATTN_MPP(true, 32, "attn_mpp8_kv8_r32_iq", false, true)

@@ -115,6 +115,9 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   int max_tokens, max_seqs, n_slots, n_blocks, max_blocks;
   // Activations (sized for max_tokens; logits for max_seqs)
   BufRef qpack;  // packed verify queries for attn_mpp
+  // ATTN_HILO (bf16 KV only): 1 = HiLo P in attn_mpp / attn_shared, 3 = HiLo q too (q_lo from attn_prep, packed beside qpack)
+  int attn_hilo = 0;
+  BufRef qlo, qpack_lo, qpack_sh_lo;
   BufRef qscale;  // IQ: per packed row query scales
   BufRef kbeg, shrow, sh_rows_t, sh_rows_j, sh_tinfo, qpack_sh;  // cascade attention scratch
   BufRef rlog, ridx, rw, rsg, egu_out, eact, edown_out, sh_out, moffs, mperm, minv, mxs;  // MoE scratch
@@ -401,6 +404,12 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     ybuf = g.alloc((size_t)B * cfg.lhv * cfg.ldv * 2);
     act = g.alloc((size_t)B * amax * 2);
     qbuf = g.alloc((size_t)B * cfg.hq * cfg.max_dh() * 2);
+    attn_hilo = kv8 || kv4 || cfg.qwen4 ? 0 : knob::i(KN::ATTN_HILO);
+    if (attn_hilo & 2) {
+      qlo = g.alloc((size_t)B * cfg.hq * cfg.max_dh() * 2);
+      qpack_lo = g.alloc(qpack.buf.length);
+      qpack_sh_lo = g.alloc(qpack_sh.buf.length);
+    }
     if (cfg.glm) {
       int qbn = 0;
       for (auto& ly : L) qbn = std::max(qbn, ly.qb.N);

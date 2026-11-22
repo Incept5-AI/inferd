@@ -33,6 +33,8 @@ CFG = {
     "wxa16": EXACT + " WXA16_MIN=1 WXA16_STAGE=8 WXA16_TN=64",
     "wxa16v": EXACT + " WXA16_MIN=3 WXA16_STAGE=8 WXA16_TN=64",
     "tiled": EXACT + " WXA16_TILED=2",  # tile-major repack: wxa16t for 1..16 rows (decode row included), qmmt above
+    "hl1": EXACT + " ATTN_HILO=1",  # HiLo P in attn_mpp / attn_shared (bf16 KV)
+    "hl3": EXACT + " ATTN_HILO=3",  # HiLo P and q
 }
 
 # qdump paths: history [0, P) in H-row steps, scored tail [P, T) in R-row blocks, G sequences per step, RELM=1

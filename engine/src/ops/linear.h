@@ -465,20 +465,27 @@ struct LinearOps : route::RoutePolicy {
       e.groups(S3((M + TM - 1) / TM, ptg, 1), S3(32 * PN));
       return;
     }
-    const int NSG = wx_tiled >= 8 ? 8 : wx_tiled >= 4 ? 4 : wx_tiled >= 2 ? 2 : 1;
+    // Rows >= 3 (verify blocks) may take a restructured variant (WXA16T_V / WXA16T_VNSG): every variant and every NSG
+    // computes each output element with the same op shape, group order and epilogue, so the choice may depend on M
+    // without changing a row's bits (byte-checked). The split count below uses the NSG-2 tile count, never NSG.
+    static const int wxv = knob::i(KN::WXA16T_V), vnsg = knob::i(KN::WXA16T_VNSG);
+    const int v = M >= 3 ? wxv : 0;
+    const int NSG = v > 0 && vnsg > 0 ? vnsg : wx_tiled >= 8 ? 8 : wx_tiled >= 4 ? 4 : wx_tiled >= 2 ? 2 : 1;
     const int tgs = (W.N / 32 + NSG - 1) / NSG;
+    const int tgs2 = (W.N / 32 + 1) / 2;  // the split rule's tile count (as at NSG 2), independent of the variant
     int S = 1;  // by shape only
     if (wx_split >= 0) S = wx_split > 1 && kg % wx_split == 0 && W.N <= kSplitMaxN ? wx_split : 1;
     else if (g.cores >= 16 && W.N <= kSplitMaxN) {  // 16+ cores (M5 Pro, 20): split up to 4 while it fills the GPU
       // M5 Pro, decode_test bench at 2k, 1 / 16 rows: the < 3 x cores rule 65.3 / 82.2 ms, S = 4 on every shape 60.1 /
       // 74.8 (qmv4 at 1 row 58.6). By shape and machine only, so a row's bits still do not depend on M.
-      for (int c : {4, 2}) if (kg % c == 0 && tgs * c <= 64 * g.cores) { S = c; break; }
-    } else if (tgs < route::lazy_w4a8_split_tiles(g.cores) && W.N <= kSplitMaxN)
-      for (int c : {8, 4, 2}) if (kg % c == 0 && tgs * c <= 6 * g.cores) { S = c; break; }
+      for (int c : {4, 2}) if (kg % c == 0 && tgs2 * c <= 64 * g.cores) { S = c; break; }
+    } else if (tgs2 < route::lazy_w4a8_split_tiles(g.cores) && W.N <= kSplitMaxN)
+      for (int c : {8, 4, 2}) if (kg % c == 0 && tgs2 * c <= 6 * g.cores) { S = c; break; }
     if (S > 1 && S * M > kSplitRows) S = 1;  // (prefill-sized M: no split; changes bits only between M classes > 64)
     struct { int M, N, K, gps, split; } a{M, W.N, W.K, kg / S, S};
     char name[32];
-    snprintf(name, sizeof name, "w4a16t_s%d_m%d", NSG, S > 1 ? 3 : mode);
+    if (v > 0) snprintf(name, sizeof name, "w4a16t_s%d_m%d_v%d", NSG, S > 1 ? 3 : mode, v);
+    else snprintf(name, sizeof name, "w4a16t_s%d_m%d", NSG, S > 1 ? 3 : mode);
     e.k(name).buf(0, A).buf(1, W.wq).buf(2, W.s).buf(3, W.b).buf(5, wxp_xs).buf(6, S > 1 ? splitk : C).args(7, a);
     e.groups(S3((M + 15) / 16, tgs, S), S3(32 * NSG));
     if (S > 1) {
