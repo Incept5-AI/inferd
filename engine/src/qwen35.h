@@ -1193,6 +1193,12 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
       e.threads(S3(64, NH, T), S3(64, 1, 1));
       e.k("glm_absorb_tc").buf(0, glm_qb).buf(1, ly.embed_qd).buf(2, glm_qa).args(3, rg);
       e.groups(S3((T + 15) / 16, NH), S3(256));
+    } else if (static const bool au = knob::i(KN::GLM_AU_SG) != 0; au && T <= 8) {  // glm53-decode step 5
+      const int tm = T <= 1 ? 1 : T <= 2 ? 2 : T <= 4 ? 4 : 8;
+      char nm[32];
+      snprintf(nm, sizeof nm, "glm_absorb_sg_t%d", tm);
+      e.k(nm).buf(0, glm_qb).buf(1, ly.embed_q.wq).buf(2, ly.embed_q.s).buf(3, ly.embed_q.b).buf(4, glm_qa).args(5, ga);
+      e.groups(S3(512 / 8 + 1, NH), S3(256));
     } else {
     e.k("glm_absorb").buf(0, glm_qb).buf(1, ly.embed_q.wq).buf(2, ly.embed_q.s).buf(3, ly.embed_q.b).buf(4, glm_qa).args(5, ga);
     e.threads(S3(576, NH, T), S3(64, 1, 1));
@@ -1276,6 +1282,12 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     if (tc) {
       e.k("glm_unembed_tc").buf(0, glm_ol).buf(1, ly.unembed_d).buf(2, act).args(3, rg);
       e.groups(S3((T + 15) / 16, NH), S3(256));
+    } else if (static const bool au = knob::i(KN::GLM_AU_SG) != 0; au && T <= 8) {  // glm53-decode step 5
+      const int tm = T <= 1 ? 1 : T <= 2 ? 2 : T <= 4 ? 4 : 8;
+      char nm[32];
+      snprintf(nm, sizeof nm, "glm_unembed_sg_t%d", tm);
+      e.k(nm).buf(0, glm_ol).buf(1, ly.unembed_out.wq).buf(2, ly.unembed_out.s).buf(3, ly.unembed_out.b).buf(4, act).args(5, ga);
+      e.groups(S3(256 / 8, NH), S3(256));
     } else {
     e.k("glm_unembed").buf(0, glm_ol).buf(1, ly.unembed_out.wq).buf(2, ly.unembed_out.s).buf(3, ly.unembed_out.b)
         .buf(4, act);

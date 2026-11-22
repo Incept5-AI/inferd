@@ -759,3 +759,83 @@ kernel void glm_sk_comb(device const float* part [[buffer(0)]], device bfloat* x
   device bfloat& o = x[(size_t)m * p.N + n];
   o = bfloat(v + float(o));
 }
+
+// glm53-decode step 5 (GLM_AU_SG): absorb and unembed for steps of T <= 8 rows with one simdgroup per weight row,
+// the weights read once for every row (glm_absorb / glm_unembed: one thread per output walking its whole row,
+// ~250 / ~210 GB/s at one row). Per lane: s * sum(q_i x_i) + b * sum(x_i) over its values of one 64-group, then
+// simd_sum; fp32 throughout, bf16 output as before (exact class; a different summation order).
+// absorb: qa[t][h][c] = sum_{d<192} q_nope[t][h][d] * We[h][c][d] (We row = 24 words: lanes 0..23 one word each),
+//         qa[t][h][512 + i] = q_pe (copied by the c >= 512 threads of the old kernel: here lanes of the extra rows).
+// grid: threadgroups (512 / 8 + 1, NH), 256 threads (8 simdgroups, one weight row c each; the extra group copies q_pe).
+template <int TM>
+kernel void glm_absorb_sg(device const bfloat* qb [[buffer(0)]], device const uint* W [[buffer(1)]],
+                          device const bfloat* S [[buffer(2)]], device const bfloat* B [[buffer(3)]],
+                          device bfloat* qa [[buffer(4)]], constant GlmArgs& a [[buffer(5)]],
+                          uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                          uint lane [[thread_index_in_simdgroup]], uint tid [[thread_index_in_threadgroup]]) {
+  const int h = tg.y, T = a.T;
+  if ((int)tg.x == DL / 8) {  // q_pe copy: 64 values per row
+    for (int e = tid; e < T * DR; e += 256) {
+      const int t = e / DR, i = e % DR;
+      qa[((size_t)t * NH + h) * DK + DL + i] = qb[(size_t)t * a.qb_stride + h * (DN + DR) + DN + i];
+    }
+    return;
+  }
+  const int c = tg.x * 8 + sg;
+  const size_t r = (size_t)h * DL + c;
+  float acc[TM];
+  for (int t = 0; t < TM; t++) acc[t] = 0;
+  if (lane < DN / 8) {
+    const uint w = W[r * (DN / 8) + lane];
+    const float s = S[r * (DN / 64) + lane / 8], b = B[r * (DN / 64) + lane / 8];
+    for (int t = 0; t < TM; t++) {
+      if (t >= T) break;
+      device const bfloat* q = qb + (size_t)t * a.qb_stride + h * (DN + DR) + lane * 8;
+      float qx = 0, sx = 0;
+      for (int i = 0; i < 8; i++) { const float x = q[i]; qx += float((w >> (4 * i)) & 15u) * x; sx += x; }
+      acc[t] = s * qx + b * sx;
+    }
+  }
+  for (int t = 0; t < TM; t++) {
+    if (t >= T) break;
+    const float v = simd_sum(acc[t]);
+    if (lane == 0) qa[((size_t)t * NH + h) * DK + c] = bfloat(v);
+  }
+}
+// unembed: out[t][h * 256 + j] = sum_{c<512} ol[t][h][c] * Wu[h][j][c] (row = 64 words: lane l words 2l, 2l + 1, group
+// l / 4). grid: threadgroups (256 / 8, NH), 256 threads (one weight row j per simdgroup).
+template <int TM>
+kernel void glm_unembed_sg(device const bfloat* ol [[buffer(0)]], device const uint* W [[buffer(1)]],
+                           device const bfloat* S [[buffer(2)]], device const bfloat* B [[buffer(3)]],
+                           device bfloat* out [[buffer(4)]], constant GlmArgs& a [[buffer(5)]],
+                           uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                           uint lane [[thread_index_in_simdgroup]]) {
+  const int h = tg.y, j = tg.x * 8 + sg, T = a.T;
+  const size_t r = (size_t)h * DV + j;
+  const uint2 w = *(device const uint2*)(W + r * (DL / 8) + 2 * lane);
+  const float s = S[r * (DL / 64) + lane / 4], b = B[r * (DL / 64) + lane / 4];
+  float acc[TM];
+  for (int t = 0; t < TM; t++) {
+    acc[t] = 0;
+    if (t >= T) continue;
+    device const bfloat* x = ol + ((size_t)t * NH + h) * DL + lane * 16;
+    float qx = 0, sx = 0;
+    for (int i = 0; i < 8; i++) { const float v = x[i]; qx += float((w.x >> (4 * i)) & 15u) * v; sx += v; }
+    for (int i = 0; i < 8; i++) { const float v = x[8 + i]; qx += float((w.y >> (4 * i)) & 15u) * v; sx += v; }
+    acc[t] = s * qx + b * sx;
+  }
+  for (int t = 0; t < TM; t++) {
+    if (t >= T) break;
+    const float v = simd_sum(acc[t]);
+    if (lane == 0) out[(size_t)t * NH * DV + h * DV + j] = bfloat(v);
+  }
+}
+#define GLM_AU(TM) \
+  template [[host_name("glm_absorb_sg_t" #TM)]] kernel void glm_absorb_sg<TM>(device const bfloat*, device const uint*, \
+      device const bfloat*, device const bfloat*, device bfloat*, constant GlmArgs&, uint2, uint, uint, uint); \
+  template [[host_name("glm_unembed_sg_t" #TM)]] kernel void glm_unembed_sg<TM>(device const bfloat*, device const uint*, \
+      device const bfloat*, device const bfloat*, device bfloat*, constant GlmArgs&, uint2, uint, uint);
+GLM_AU(1)
+GLM_AU(2)
+GLM_AU(4)
+GLM_AU(8)
