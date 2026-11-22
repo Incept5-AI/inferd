@@ -40,6 +40,7 @@ static int gpu_cores() {
 #include "core/config.h"
 #include "ops/linear.h"
 #include "ops/gather.h"
+#include "ops/lmqa_decode.h"  // GLM-5.3 decode attention (glm53-decode, GLM_LMQA)
 #include "spec/drafter.h"
 #include "spec/mtp_head.h"
 
@@ -430,6 +431,17 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
       glm_sc_bytes = std::max(glm_sc_bytes, (size_t)max_blocks * KV_BLOCK * 4);
       glm_sc = g.alloc(glm_sc_bytes);
       for (int i = 0; i < B; i++) glm_cnt.ptr<int>()[i] = -1;
+      // Decode attention (steps < GLM_SMLA_ROWS rows) on LatentMqaDecode: fp32 S / P / PV split over chunks of
+      // GLM_LMQA keys, fixed-order combine (run-to-run deterministic and batch invariant). Key set = glm_attn's: every
+      // visible key (glm_cnt < 0) or the indexer's ascending top-2048 (glm_sel). Planned for 2,048 keys at every step:
+      // the most any row attends to, and chunks past a row's keys add exactly 0, so the bits do not depend on the step.
+      if (const int C = knob::i(KN::GLM_LMQA); C > 0) {
+        ops::LmqaShape ls;
+        ls.H = cfg.hq, ls.DK = 576, ls.DV = 512, ls.C = C, ls.scale = 1.f / 16.f;
+        glm_lmqa = std::make_unique<ops::LatentMqaDecode>(g, ls);  // LmqaPolicy::Invariant: the fp32 path at every B
+        glm_lm_rows = std::min(B, std::max(1, knob::i(KN::GLM_SMLA_ROWS) - 1));
+        glm_lm_scr = g.alloc(glm_lmqa->plan(glm_lm_rows, 2048).scratch_bytes);
+      }
       if (g.nax && knob::i(KN::GLM_TC_ROWS) > 0) {  // bf16 copies of embed_q / unembed_out for the prefill GEMMs
         id<MTLCommandBuffer> cb = [g.queue commandBuffer];
         Enc e(g, cb);
@@ -593,6 +605,9 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   // [B, 64, 512]; indexer head weights [B, 32] f32; selections [B, 2048] / counts [B] (-1: all visible keys);
   // indexer scores (row groups x context, f32).
   BufRef glm_qr, glm_qb, glm_qa, glm_ol, glm_iw, glm_sel, glm_cnt, glm_sc, glm_part, glm_slots, glm_nk, glm_rb;
+  std::unique_ptr<ops::LatentMqaDecode> glm_lmqa;  // GLM_LMQA > 0: decode attention (glm53-decode)
+  BufRef glm_lm_scr;
+  int glm_lm_rows = 0;  // most rows a LatentMqaDecode step takes (its scratch is sized for them)
   int glm_part_rows = 0, glm_attn_tgs = knob::i(KN::GLM_ATTN_TGS);  // threadgroups to aim for in a step's attention
   size_t glm_sc_bytes = 0;
   bool qsa_on = cfg.qsa;
@@ -1231,6 +1246,19 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
         const float sc = 1.f / 16.f;
         e.k("glm_smla").buf(0, glm_qa).buf(1, kc[ly.idx]).buf(2, glm_slots).buf(3, glm_nk).buf(4, glm_ol).args(5, sc);
         e.groups(S3(1, T * (NH / 16)), S3(256));
+        goto glm_attn_done;
+      }
+      if (glm_lmqa && T <= glm_lm_rows) {
+        const ops::LmqaPlan lp = glm_lmqa->plan(T, 2048);
+        ops::LmqaIO lio;
+        lio.q = glm_qa, lio.q_rs = NH * 576, lio.q_hs = 576;
+        lio.cache_a = kc[ly.idx], lio.bt_a = io.block_table, lio.bs_a = max_blocks;
+        lio.cache_b = kc[ly.idx], lio.bt_b = io.block_table, lio.bs_b = max_blocks;
+        lio.list = glm_sel, lio.count = glm_cnt, lio.list_stride = 2048;
+        lio.row_seq = io.tseq, lio.row_pos = io.pos;
+        lio.out = glm_ol, lio.o_rs = NH * 512, lio.o_hs = 512;
+        lio.scratch = glm_lm_scr;
+        glm_lmqa->encode(e, lp, lio);
         goto glm_attn_done;
       }
       static const bool mma = knob::i(KN::GLM_ATTN_MMA) != 0;
