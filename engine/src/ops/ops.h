@@ -42,6 +42,10 @@ struct StepDev {
     for (int s = 0; s < S; s++) {
       auto& q = w[s];
       if (R + q.n > maxR || s >= maxS || (int)q.blocks->size() > bstride) { fprintf(stderr, "step: over capacity\n"); exit(1); }
+      if (q.p0 < 0 || q.p0 + q.n > (int)q.blocks->size() * 32) {  // a position past the sequence's blocks would index the
+        fprintf(stderr, "step: positions [%d, %d) past the sequence's %zu blocks\n", q.p0, q.p0 + q.n, q.blocks->size());
+        exit(1);  // next sequence's block-table row (IDEAS #94)
+      }
       sp0.ptr<int>()[s] = q.p0;
       sn.ptr<int>()[s] = q.n;
       for (size_t b = 0; b < q.blocks->size(); b++) btab.ptr<int>()[s * bstride + b] = (*q.blocks)[b];

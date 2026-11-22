@@ -314,7 +314,12 @@ int main(int argc, char** argv) {
     Hy4 m(g, ck);
     m.load_all(m.L);
     int maxlen = 0;
-    for (int s = 0; s < maxB; s++) maxlen = std::max(maxlen, (int)seqs0[s].size() + ntok + warm + 1);
+    // room for the main run and, after it, the decode re-runs (HY_BENCH_ARMS / HY_BENCH_SHAPES restart from the main
+    // run's end: 2 + ntok more positions; their profiled steps and HY_BENCH_PROF extend further). Before this fix, arms ran past
+    // the reserved blocks and wrote other sequences' first blocks (hy4-scale 22 Nov, IDEAS #94).
+    const int extra = 2 + ntok + std::max(getenv("HY_BENCH_ARM_PROF") ? atoi(getenv("HY_BENCH_ARM_PROF")) : 0,
+                                          getenv("HY_BENCH_PROF") ? atoi(getenv("HY_BENCH_PROF")) : 0) + 8;
+    for (int s = 0; s < maxB; s++) maxlen = std::max(maxlen, (int)seqs0[s].size() + ntok + warm + 1 + extra);
     const int nbs = (maxlen + 31) / 32;
     m.reserve(std::max(chunk, maxB), maxB, nbs * 32);
     m.alloc_caches(nbs * maxB);
