@@ -209,6 +209,15 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
       L.push_back(ly);
     }
     if (cfg.mtp) load_mtp(ck, P, na);
+    if (cfg.qwen4 && knob::i(KN::FN_STILE)) {  // IDEAS #65: tile-major scale copies for the decode GEMVs
+      size_t bytes = 0;
+      auto st = [&](QLinear& q) { add_stile(g, q); if (q.st.buf != nil) bytes += q.st.buf.length; };
+      st(lm_head);
+      for (auto& ly : L) { st(ly.in_proj); st(ly.out_proj); st(ly.gate_up); st(ly.down); st(ly.ple_kv); st(ly.iproj); st(ly.qb); }
+      if (spec::MtpHead* h = mtp_head.get())
+        for (QLinear* q : {&h->ly.in_proj, &h->ly.out_proj, &h->ly.gate_up, &h->ly.down, &h->ly.iproj, &h->fc_e, &h->fc_h}) st(*q);
+      if (knob::present(KN::INFERD_DEBUG)) fprintf(stderr, "FN_STILE: %.1f MiB of tile-major scales\n", bytes / 1048576.0);
+    }
     // Every cache as data (refactor P9): the store allocates below where each buffer was allocated before (same sizes,
     // same order) and alloc_kv resolves the kernels' kc / vc / ks / vs from it.
     cache.set_layout(cfg.cache_layout(kv8, kv4, state_bf16, cfg.qwen4 && ple_table.W ? kPleHist : 0));

@@ -125,13 +125,19 @@ int main(int argc, char** argv) {
         bytes = 0; }
       else if (c.rfind("qmvs", 0) == 0) {  // qmvs on one native segment of 4/5/6/8 bits, N 16,384 x K 2,560 (an in_proj)
         const int bits = atoi(c.c_str() + 4), QN = 16384, QK = 2560, NQ = 8;
-        static std::vector<BufRef> QW, QS, QB; static BufRef seg, xq, yq; static int qb = 0;
+        static std::vector<BufRef> QW, QS, QB, QST, QBT; static BufRef seg, xq, yq; static int qb = 0;
         if (qb != bits) {
-          QW.clear(); QS.clear(); QB.clear();
+          QW.clear(); QS.clear(); QB.clear(); QST.clear(); QBT.clear();
+          // tile-major copies ([N/8][kg][8], IDEAS #65) for the qmvst / qmvsth kernels
+          auto tm = [&](BufRef src) { const int kg = QK / 64; BufRef d = A(src.buf.length); const uint16_t* a = src.ptr<uint16_t>();
+            uint16_t* o = d.ptr<uint16_t>(); for (int n = 0; n < QN; n++) for (int gi = 0; gi < kg; gi++)
+              o[((size_t)(n / 8) * kg + gi) * 8 + n % 8] = a[(size_t)n * kg + gi]; return d; };
           for (int i = 0; i < NQ; i++) {
             QW.push_back(A((size_t)QN * QK * bits / 8)); fill_u32(QW.back());
             QS.push_back(A((size_t)QN * (QK / 64) * 2)); fill_bf16(QS.back(), 0x3c00, 255);
             QB.push_back(A((size_t)QN * (QK / 64) * 2)); fill_bf16(QB.back(), 0xbc00, 255);
+            if (getenv("KB_WIDE")) { fill_wide(QS.back(), 110, 16); fill_wide(QB.back(), 110, 16); }
+            QST.push_back(tm(QS.back())); QBT.push_back(tm(QB.back()));
           }
           seg = A(16); int* sp = seg.ptr<int>(); sp[0] = QN; sp[1] = bits; sp[2] = 0; sp[3] = 0;
           xq = A((size_t)QK * 2 * 8); yq = A((size_t)QN * 4 * 8); qb = bits;
@@ -143,7 +149,8 @@ int main(int argc, char** argv) {
         f = [&](Enc& e, Lw& l) { struct { int M, N, K, xr; } an{QM, QN, QK, 0}; struct { int n; } sa{1};
           const char* qn = qname ? qname : getenv("KB_QMVS") ? getenv("KB_QMVS") : "qmvs_r1_m0";
           const int QR = atoi(strstr(qn, "_r") + 2);
-          e.k(qn).buf(0, xq).buf(1, QW[qi % NQ]).buf(2, QS[qi % NQ]).buf(3, QB[qi % NQ]).buf(4, yq).args(5, an)
+          const bool st = strstr(qn, "qmvst") != nullptr;
+          e.k(qn).buf(0, xq).buf(1, QW[qi % NQ]).buf(2, st ? QST[qi % NQ] : QS[qi % NQ]).buf(3, st ? QBT[qi % NQ] : QB[qi % NQ]).buf(4, yq).args(5, an)
               .buf(6, seg).args(7, sa); qi++;
           e.groups(S3((QM + QR - 1) / QR, QN / 8), S3(64)); };
         bytes = (double)QN * QK * bits / 8 + (double)QN * QK / 64 * 4;

@@ -280,7 +280,28 @@ struct QLinear {
   // nat = each part's packed rows, segs = one int4 per part {row_end, bits, byte offset, 0}; nsegs 0 = none.
   BufRef nat, segs;
   int nsegs = 0;
+  // FN_STILE (IDEAS #65): s / b copied tile-major, [N/8][K/64][8], for the decode GEMVs; st.buf nil = none.
+  BufRef st, bt;
 };
+
+// Tile-major copies of a 4-/8-bit linear's scales and biases (FN_STILE): row n, group j at ((n / 8) * kg + j) * 8 + n % 8.
+// Rows past N in the last tile stay zero (the GEMVs never read them).
+inline void add_stile(Gpu& g, QLinear& q) {
+  if ((q.bits != 4 && q.bits != 8) || q.K % 64 || q.N < 8 || q.ldk) return;
+  const int N = q.N, kg = q.K / 64, NT = (N + 7) / 8;
+  id<MTLBuffer> buf = g.alloc((size_t)NT * 8 * kg * 4);
+  memset(buf.contents, 0, buf.length);
+  q.st = BufRef(buf, 0);
+  q.bt = BufRef(buf, (size_t)NT * 8 * kg * 2);
+  const uint16_t *S = q.s.ptr<uint16_t>(), *B = q.b.ptr<uint16_t>();
+  uint16_t *ST = q.st.ptr<uint16_t>(), *BT = q.bt.ptr<uint16_t>();
+  for (int n = 0; n < N; n++)
+    for (int j = 0; j < kg; j++) {
+      const size_t o = ((size_t)(n / 8) * kg + j) * 8 + n % 8;
+      ST[o] = S[(size_t)n * kg + j];
+      BT[o] = B[(size_t)n * kg + j];
+    }
+}
 
 // Output rows [lo, lo + n) of a linear, sharing its buffers (a view: nothing is copied or flipped again).
 inline QLinear rows_of(const QLinear& q, int lo, int n) {
@@ -292,6 +313,9 @@ inline QLinear rows_of(const QLinear& q, int lo, int n) {
   r.wq = q.wq.at((size_t)lo * q.K * q.bits / 8);
   r.s = q.s.at((size_t)lo * (q.K / 64) * 2);
   r.b = q.b.at((size_t)lo * (q.K / 64) * 2);
+  // a tile-major view starts on a whole tile ((lo / 8) * kg * 8 = lo * kg entries); otherwise none
+  if (q.st.buf != nil && lo % 8 == 0) { r.st = q.st.at((size_t)lo * (q.K / 64) * 2); r.bt = q.bt.at((size_t)lo * (q.K / 64) * 2); }
+  else r.st = r.bt = BufRef();
   return r;
 }
 
@@ -301,6 +325,7 @@ inline QLinear kslice_of(const QLinear& q, int k0, int kn) {
   QLinear r = q;
   r.nsegs = 0;
   r.ldk = q.ldk ? q.ldk : q.K;
+  r.st = r.bt = BufRef();
   r.K = kn;
   r.wq = q.wq.at((size_t)k0 * q.bits / 8);
   r.s = q.s.at((size_t)k0 / 64 * 2);
