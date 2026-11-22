@@ -57,6 +57,7 @@ int main(int argc, char** argv) {
     int rti = 0;
     BufRef x = A((size_t)H * 2 * 8), xn = A((size_t)K4 * 2 * 8), act = A((size_t)(k + 1) * I * 2 * 8), out = A((size_t)H * 2 * 8);
     BufRef hx = A((size_t)K4 * 2 * 8), parts = A((size_t)HC * NR * 4 * 8), injw = A(64 * 4), injw2 = A(64 * 4), rlog = A((size_t)(E + 1) * 4 * 8);
+    BufRef plan = A((size_t)(1 + 8 * 16 * 9) * 4);
     BufRef ridx = A(64 * 4), rw = A(64 * 4), rsg = A(64 * 4), hn = A((size_t)K4 * 2 * 8);
     fill_bf16(x, 0x3f80, 127); fill_bf16(hx, 0x3f80, 127);
     if (getenv("KB_WIDE")) { fill_wide(x, 110, 16); fill_wide(hx); fill_wide(out); }
@@ -111,10 +112,18 @@ int main(int argc, char** argv) {
       else if (c.rfind("gu2fx", 0) == 0) { int r = rp("gu2fx"); f = [&, r](Enc& e, Lw& l) { gu2f(e, l, "moe_gu2fx_4_8_r" + std::to_string(r), r); }; bytes = gu_b; }
       else if (c.rfind("gu2f", 0) == 0) { int r = rp("gu2f"); f = [&, r](Enc& e, Lw& l) { gu2f(e, l, "moe_gu2f_4_8_r" + std::to_string(r), r); }; bytes = gu_b; }
       else if (c == "dn2") { f = [&](Enc& e, Lw& l) { dn(e, l, "moe_dn2_4_8", 1); }; bytes = dn_b; }
-      else if (c == "dn2x") { f = [&](Enc& e, Lw& l) { dn(e, l, "moe_dn2x_4_8", 1); }; bytes = dn_b; }
+      else if (c.rfind("dn2b", 0) == 0) { const int hb = atoi(c.c_str() + 4); f = [&, hb](Enc& e, Lw& l) {
+          dn(e, l, "moe_dn2b_4_8_h" + std::to_string(hb), hb / 8); }; bytes = dn_b; }
       else if (c.rfind("dn2r", 0) == 0) { int r = rp("dn2r"); f = [&, r](Enc& e, Lw& l) { dn(e, l, "moe_dn2r_4_8_r" + std::to_string(r), r); }; bytes = dn_b; }
       else if (c == "hcnd") { f = [&](Enc& e, Lw& l) { hcnd(e, l, "hc_nd8", 1); }; bytes = hd_b; }
       else if (c == "hcum") { f = [&](Enc& e, Lw& l) { hcum(e, l, "hc_um8", 1); }; bytes = hu_b; }
+      else if (c == "plan4" || c == "plan1") {  // moe_plan (T rows: the verify path's routing) on the layer's router logits
+        const int T = c == "plan4" ? 4 : 1;
+        f = [&, T](Enc& e, Lw& l) { struct { int E, k, stride, T, dedup; } pa{E, k, E + 1, T, 1};
+          e.k("moe_plan").buf(0, l.rlog).buf(1, ridx).buf(2, rw).buf(3, rsg).buf(4, plan).args(5, pa); e.groups(S3(1), S3(256)); };
+        bytes = 0; }
+      else if (c == "nop") { f = [&](Enc& e, Lw& l) { struct { int H, hc; } ma{32, HC};
+          e.k("hc_inject").buf(0, hx).buf(1, out).buf(2, injw).args(3, ma); e.threads(S3(32, 1), S3(32)); }; bytes = 0; }
       else if (c == "hcnd4") { f = [&](Enc& e, Lw& l) { hcnd(e, l, "hc_nd4", 1); }; bytes = hd_b * 1.125 / 2 / 1.0625; }
       else if (c == "hcum4") { f = [&](Enc& e, Lw& l) { hcum(e, l, "hc_um4", 1); }; bytes = hu_b * 1.125 / 2 / 1.0625; }
       else if (c == "hc4") { f = [&](Enc& e, Lw& l) { hcnd(e, l, "hc_nd4", 1); hcum(e, l, "hc_um4", 1); }; bytes = (hd_b + hu_b) * 1.125 / 2 / 1.0625; }
@@ -161,20 +170,25 @@ int main(int argc, char** argv) {
         printf("cmphc4: %s\n", bad ? "DIFFERS" : "identical bytes on every layer (4-bit vs widened, new vs A)");
         continue;
       }
-      else if (c.rfind("cmp:", 0) == 0) {  // cmp:A:B  run case A's and case B's first kernel on every layer, compare outputs
+      else if (c.rfind("cmp:", 0) == 0) {  // cmp:A:B
+        const size_t c1 = c.find(':', 4);
+        const std::string ka = c.substr(4, c1 - 4), kb = c.substr(c1 + 1);  // run A and B on every layer, compare outputs
         auto one = [&](const std::string& kn, Lw& l, Gpu& gg) {
           id<MTLCommandBuffer> cb = [gg.queue commandBuffer];
           Enc e(gg, cb);
           router(e, l);
           if (kn.find("gu2") != std::string::npos) gu2f(e, l, kn, kn.back() - '0');
-          else if (kn.find("dn2") != std::string::npos) dn(e, l, kn, 1);
+          else if (kn.find("dn2") != std::string::npos) {  // real activations and picks first (the production gate/up)
+            gu2f(e, l, "moe_gu2f_4_8_r2", 2);
+            const size_t hp = kn.find("_h");
+            dn(e, l, kn, hp == std::string::npos ? 1 : atoi(kn.c_str() + hp + 2) / 8);
+          }
           else if (kn.find("hc_nd") != std::string::npos) hcnd(e, l, kn.c_str(), 1);
           else hcum(e, l, kn.c_str(), 1);
           e.end(); [cb commit]; [cb waitUntilCompleted];
         };
-        const size_t c1 = c.find(':', 4);
-        const std::string ka = c.substr(4, c1 - 4), kb = c.substr(c1 + 1);
         std::vector<BufRef> outs{act, ridx, rw, rsg, out, hn, parts, xn, hx, injw2};
+        if (ka.find("dn2") != std::string::npos) outs = {out};  // act etc. are the shared gate/up's
         int bad = 0;
         for (int li = 0; li < NL; li++) {
           if (getenv("KB_WIDE")) fill_wide(x, 110, 16); else fill_bf16(x, 0x3f80, 127);
@@ -201,7 +215,10 @@ int main(int argc, char** argv) {
       std::vector<double> ts;
       for (int it = 0; it < 9; it++) {
         id<MTLCommandBuffer> cb = [g.queue commandBuffer];
-        Enc e(g, cb);
+        // KB_CONC=1: concurrent encoder with a barrier after every dispatch (Enc's conc mode); 2: no barriers at all
+        static const int conc = getenv("KB_CONC") ? atoi(getenv("KB_CONC")) : 0;
+        Enc e(g, cb, conc > 0);
+        if (conc == 2) e.autobar = false;
         for (int r = 0; r < reps; r++) {
           // the step's experts differ per layer: router logits from the layer's own table
           f(e, L[r % NL]);

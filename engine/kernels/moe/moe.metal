@@ -905,3 +905,67 @@ kernel void moe_plan_given(device const int* ridx [[buffer(0)]], device int* pla
   }
   plan[0] = c;
 }
+
+// ---- fn-decode (22 Nov): moe_dn2 with each threadgroup covering HB consecutive outputs of every slot (moe_dn2b) ----
+// moe_dn2 gives each simdgroup one output h and all k + 1 slots: a threadgroup reads 11 scattered 8-row pieces.
+// Here 8-lane group q of the threadgroup takes (slot j, output h0 + hh) pairs in order q, q + 32, ...: pair = j * HB + hh,
+// so the groups read whole runs of HB consecutive rows of each slot's matrix. Every (h, j) dot is moe_dn2's (lanes
+// sub * 16 + 128 i, the same xor reduction), and the combine reproduces moe_dn2's order: a_g = sum over j = g, g + 4,
+// g + 8 of w_j * bf16(d_j), tot = (a_0 + a_1) + (a_2 + a_3). Any T (rows are independent), k + 1 <= 16. grid: (H / HB, T), 256 threads.
+template <int EB, int SB, int HB>
+kernel void moe_dn2b(device const bfloat* act [[buffer(0)]], device const int* ridx [[buffer(1)]],
+                     device const float* rw [[buffer(2)]], device const float* rsg [[buffer(3)]],
+                     device const uchar* EW [[buffer(4)]], device const bfloat* ES [[buffer(5)]],
+                     device const bfloat* EBi [[buffer(6)]], device const uchar* SW [[buffer(7)]],
+                     device const bfloat* SS [[buffer(8)]], device const bfloat* SBi [[buffer(9)]],
+                     device bfloat* out [[buffer(10)]], constant MoeDnArgs& p [[buffer(11)]],
+                     uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup float dj[HB][17];
+  const int t = tg.y, I = p.I, H = p.H, R = (p.k + 1) * I, h0 = tg.x * HB;
+  const int G = I / 64, q0 = tid / 8, sub = tid % 8, NP = (p.k + 1) * HB;
+  device const bfloat* ar = act + (size_t)t * R;
+  for (int q = q0; q < NP; q += 32) {
+    const int j = q / HB, hh = q % HB, h = h0 + hh;
+    device const bfloat* xj = ar + j * I;
+    float d = 0;
+    if (j < p.k) {
+      const size_t r = (size_t)ridx[t * p.k + j] * H + h;
+      device const uchar* w = EW + r * I * EB / 8;
+      for (int k = sub * 16; k < I; k += 128) {
+        float xv[16];
+        const float sx = ld16(xj + k, xv);
+        d += float(ES[r * G + k / 64]) * moe_dot16<EB>(w, k, xv, 0) + float(EBi[r * G + k / 64]) * sx;
+      }
+    } else {
+      device const uchar* w = SW + (size_t)h * I * SB / 8;
+      for (int k = sub * 16; k < I; k += 128) {
+        float xv[16];
+        const float sx = ld16(xj + k, xv);
+        d += float(SS[(size_t)h * G + k / 64]) * moe_dot16<SB>(w, k, xv, p.xr) + float(SBi[(size_t)h * G + k / 64]) * sx;
+      }
+    }
+    d += simd_shuffle_xor(d, 4);
+    d += simd_shuffle_xor(d, 2);
+    d += simd_shuffle_xor(d, 1);
+    if (sub == 0) dj[hh][j] = float(bfloat(d));
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  // the combine as moe_dn2 forms it: lane 8 g + i holds group g's sum for output hh = sg * 4 + i ... one output per
+  // 8-lane group (lanes of a group agree), then the same two xor shuffles (no reassociation across a shuffle)
+  const int sg = tid / 32, lane = tid % 32, grp = lane / 8;
+  for (int hh = sg; hh < HB; hh += 8) {
+    float acc = 0;
+    for (int j = grp; j <= p.k; j += 4) acc += (j < p.k ? rw[t * p.k + j] : rsg[t]) * dj[hh][j];
+    acc += simd_shuffle_xor(acc, 8);
+    acc += simd_shuffle_xor(acc, 16);
+    if (lane == 0) {
+      device bfloat& o = out[(size_t)t * H + h0 + hh];
+      o = p.assign ? bfloat(acc) : bfloat(float(o) + float(bfloat(acc)));
+    }
+  }
+}
+#define MDNB(EB, SB, HB) template [[host_name("moe_dn2b_" #EB "_" #SB "_h" #HB)]] kernel void moe_dn2b<EB, SB, HB>( \
+    device const bfloat*, device const int*, device const float*, device const float*, device const uchar*,          \
+    device const bfloat*, device const bfloat*, device const uchar*, device const bfloat*, device const bfloat*,     \
+    device bfloat*, constant MoeDnArgs&, uint2, uint);
+MDNB(4, 8, 8) MDNB(4, 8, 16) MDNB(4, 8, 32) MDNB(4, 4, 8) MDNB(4, 4, 16) MDNB(4, 4, 32)

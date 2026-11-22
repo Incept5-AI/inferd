@@ -146,13 +146,19 @@ inline void Qwen35::encode_moe(Enc& e, const Layer& ly, int T) {
     if (on("mgu")) e.groups(S3(cfg.moe_inter / (8 * (gur ? rps : 1)), T * k + T), S3(256));
     }
     struct { int k, I, H, xr, assign; } da{k, cfg.moe_inter, H, xd, cfg.qwen4};
-    e.k(lin.pso(dnr ? 28 : 24, {ly.edown.bits, ly.down.bits, dnr ? rpsd : 1}, [&] {
-      if (dnr) snprintf(nm, sizeof nm, "moe_dn2r_%d_%d_r%d", ly.edown.bits, ly.down.bits, rpsd);
+    // MOE_DN_HB (fn-decode 22 Nov): moe_dn2b, threadgroups over runs of HB outputs of every slot
+    const int dhb = moe_dn_hb;
+    const bool dnb = !dnr && (dhb == 8 || dhb == 16 || dhb == 32) && H % dhb == 0 && k + 1 <= 16 && ly.edown.bits == 4 &&
+                     (ly.down.bits == 4 || ly.down.bits == 8);
+    e.k(lin.pso(dnb ? 29 : dnr ? 28 : 24, {ly.edown.bits, ly.down.bits, dnb ? dhb : dnr ? rpsd : 1}, [&] {
+      if (dnb) snprintf(nm, sizeof nm, "moe_dn2b_%d_%d_h%d", ly.edown.bits, ly.down.bits, dhb);
+      else if (dnr) snprintf(nm, sizeof nm, "moe_dn2r_%d_%d_r%d", ly.edown.bits, ly.down.bits, rpsd);
       else snprintf(nm, sizeof nm, "moe_dn2_%d_%d", ly.edown.bits, ly.down.bits);
       return lin.named(nm);
     })).buf(0, moe_act2).buf(1, ridx).buf(2, rw).buf(3, rsg).buf(4, ly.edown.wq).buf(5, ly.edown.s)
         .buf(6, ly.edown.b).buf(7, ly.down.wq).buf(8, ly.down.s).buf(9, ly.down.b).buf(10, dst).args(11, da);
-    if (on("mdn")) e.groups(S3((H + 8 * (dnr ? rpsd : 1) - 1) / (8 * (dnr ? rpsd : 1)), T), S3(256));
+    if (on("mdn") && dnb) e.groups(S3(H / dhb, T), S3(256));
+    else if (on("mdn")) e.groups(S3((H + 8 * (dnr ? rpsd : 1) - 1) / (8 * (dnr ? rpsd : 1)), T), S3(256));
     if (cfg.qwen4) hyper_inject(e, blk_out, T, moe_next);
     lin.a8_ready = false;  // the norm's int8 rows (if it made them) are not the next GEMM's input
     return;

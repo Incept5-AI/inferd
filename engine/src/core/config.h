@@ -300,6 +300,7 @@ constexpr double kBig = 1e18;
   X(FN_FUSE_IPROJ, Perf, None, Atoi, 1, "", -kBig, kBig, "Flash-Next: QSA index projection fused into in_proj") \
   X(MOE_PLAN_RANK, Perf, None, Atoi, 0, "", 0, 1, "Qwen MoE routing plan: rank-form top-k (moe_plan_rk, meant byte-identical to moe_plan). OFF: Studio FN 2k B=1 11.03 -> 12.95 ms, B=4 18.6 -> 26.9 (21 Nov)") \
   X(MOE_RPS, Perf, None, Atoi, 2, "", 1, 4, "Qwen MoE one-row gate/up: outputs per simdgroup (moe_gu2r / moe_gu2f; 2: Studio FN 2k B=1 10.56 -> 10.33 ms)") \
+  X(MOE_DN_HB, Perf, None, Atoi, 16, "", 0, 32, "Qwen MoE down + combine (moe_dn2b): each threadgroup takes 8 / 16 / 32 consecutive outputs of every slot, so expert rows are read in runs (byte-identical to moe_dn2; laptop FN shapes 31 -> 22 us at 16); 0 = moe_dn2") \
   X(MOE_RPS_DN, Perf, None, Atoi, 1, "", 1, 4, "Qwen MoE down: outputs per simdgroup (moe_dn2r; 1 = moe_dn2). 2 was slower on the Studio (21 Nov)") \
   X(HC_RPS, Perf, None, Atoi, 1, "", 1, 4, "Flash-Next two-launch hyper-connection (hc_nd / hc_um, 8-/4-bit copies): output rows per simdgroup, 1, 2 or 4 (byte-identical; fewer threadgroups re-normalise a stream)") \
   X(QSA_UNION_BOUND, Perf, None, Atoi, 1, "", 0, 1, "Flash-Next QSA union tiles: split the keys rows x qsa_dense_end can hold, not the pool capacity (0: the old capacity split)") \
