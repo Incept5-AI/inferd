@@ -15,9 +15,13 @@ way, against references the lanes already made (it points at them and does not r
   inkdec    Inkling 2     32 x 64 = 2,048 (every 8th of 512)          ref_inkling.py f32 / bf16         f32 rows
   fn-r0q    Flash-Next    tail [P, T) per sequence                    refcache tail:r0q / tail:r1       qdump tail dir
   27b-r0    Qwen3.8-27B   tail [P, T) per sequence                    refcache tail:r0 / tail:r1        qdump tail dir
+  glm53-wide GLM-5.3      12 x 512 (wide 2,560, rows 2048..2559)       glm_ref_tail.py r0 / r1 (P0)      qdump tail dir
+  glm53-l8  GLM-5.3       8 x 512 (16,384, rows 15872..16383)         glm_ref_tail.py r0 / r1 (22 Nov)  qdump tail dir
   qb        small models  12 x 512 (the 20 Nov qb sets)               refcache tail:r0 / tail:r1        qdump tail dir
 Reference class (ref_class, printed in the report header as R0:<class>): fp32-act = activations stay fp32 between
-ops (hy4-8k ref_blk fp32 CPU, ink* torch f32, fn-r0q oracle, tail:r0 = ref_dump.py r0 with the whole model in fp32);
+ops (hy4-8k ref_blk fp32 CPU, ink* torch f32, fn-r0q oracle, tail:r0 = ref_dump.py r0 with the whole model in fp32,
+glm53-* = glm_ref_tail.py r0: mlx-lm's GLM-5.3 graph streamed one layer at a time, every quantized linear / switch
+linear / embedding dequantized to fp32 (scales and biases promoted first), all else fp32, TF32 off);
 bf16-io = fp32 accumulation but bf16 activations stored between ops, the engine's own rounding points (ds2047
 mlx_vlm fakequant off, glm5f oMLX TF32 off). A bf16-io R0 cannot show errors that come from rounding an activation to
 bf16 (Hy4's fp32-act set exposed a long-context tail, KL 4-24, suspected bf16 indexer projections, that a bf16-io set
@@ -103,6 +107,18 @@ SETS = {
                    note="27B R0 (results/q27-single-2026-11-21, 22 Nov: r0job.sh + r0_part.py on studio-512, ckpt "
                         "5ff0eac76f35f56e): ref_dump.py r0 (fp32 dequantized, TF32 off), the 12 qb sequences, tail "
                         "[2048, T); arms = qdump tail dirs. The D16 tile-major verdict (c1 / v8 / c2048) was made on it"),
+    # GLM-5.3 (glm53-decode lane, results/glm53-decode-2026-11-22): engine arms are qdump dirs (H 2048, R 1: one-row decode
+    # steps over the tail, every scored row on the sparse top-2048 path); wide G=2, l8 G=1. R0 / R1 = glm_ref_tail.py r0
+    # (fp32-act, dequantized fp32 layers) / r1 (mlx bf16, fp32 router), layer-streamed on studio-512.
+    "glm53-wide": dict(ref_class="fp32-act", model=H("~/models/GLM-5.3-4bit"), toks=H("~/inference/qbase/glm53-toks.txt"),
+                       host="studio-512", form="tail", P=2048, r0=H("~/inference/qbase/dumps/glm53/wide/r0"),
+                       r1=H("~/inference/qbase/dumps/glm53/wide/r1"),
+                       note="GLM-5.3 wide (P0 2026-11-20): 12 x 2,560 prose/code/math/chat, tail [2048, 2560)"),
+    "glm53-l8": dict(ref_class="fp32-act", model=H("~/models/GLM-5.3-4bit"), toks=H("~/inference/qbase/glm53-long8.txt"),
+                     host="studio-512", form="tail", P=15872, r0=H("~/inference/qbase/dumps/glm53/long8/r0"),
+                     r1=H("~/inference/qbase/dumps/glm53/long8/r1"),
+                     note="GLM-5.3 long8 (22 Nov, mk_long8.py): 8 x 16,384 (2 prose, 2 code, math, 2 chat, agent), "
+                          "tail [15872, 16384): every row on the sparse path"),
     "qb": dict(ref_class="fp32-act", model=None, toks=None, host="mini-m5-pro-2 / mini-m6-2", form="tail", r0_kind="tail:r0",
                r1_kind="tail:r1", P=2048, note="small models' 12 x 512 qb sets (gate.py tokens --set qb); --model/--toks"),
 }
@@ -378,6 +394,9 @@ def run(name, arms, base=None, out=".", K=4096, over=None, log=print):
     p1 = np.exp(pk["lp"][:, 0].astype(np.float64))
     cache = os.path.join(d, "arms")
     r1 = None
+    if S.get("r1") and not os.path.exists(S["r1"]):  # a registered R1 not made yet (GLM-5.3 long8): no D10, said so
+        log(f"positions {name}: R1 {S['r1']} missing: no D10 verdict, paired CIs only")
+        S["r1"] = None
     if S.get("r1"):
         r1 = score_arm(S, pk, S["r1"], rows, head, cache)
     tau = criteria.tau_of(r1) if r1 is not None else None
