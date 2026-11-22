@@ -586,7 +586,8 @@ struct Dsv41 {
   // before wo_a and wo_b, FP8 Engram rows; routed expert outputs weighted before the down projection's rounding.
   // 0 = bf16 activations (the pre-21-Nov engine, named "bf16act").
   bool qat = knob::on(KN::DS_QAT);
-  bool index_dec = knob::on(KN::DS_INDEX_DEC);  // decode-row indexer scores through ds_index_dec
+  bool index_dec = knob::on(KN::DS_INDEX_DEC);
+  bool router_rank = knob::on(KN::DS_ROUTER_RANK);  // routing through ds_router_rank  // decode-row indexer scores through ds_index_dec
   BufRef xq, ones;
   void fq8(Enc& e, const BufRef& in, const BufRef& out, size_t n) {
     struct { int n, mode; } a{(int)n, 0};
@@ -1121,8 +1122,13 @@ struct Dsv41 {
               e.k("ds_gemv_f32").buf(0, xn).buf(1, y.gw).buf(2, rlog).args(3, gv);
               e.groups(MTLSizeMake((E_ + 7) / 8, R, 1), MTLSizeMake(256, 1, 1));
             }
-            e.k("ds_router_topk").buf(0, rlog).buf(1, y.gb).buf(2, ridx).buf(3, rw).args(4, ra);
-            e.groups(MTLSizeMake(R, 1, 1), MTLSizeMake(32, 1, 1));
+            if (router_rank && E_ <= 1024 && K <= 16) {  // the same picks, every expert's rank in parallel
+              e.k("ds_router_rank").buf(0, rlog).buf(1, y.gb).buf(2, ridx).buf(3, rw).args(4, ra);
+              e.groups(MTLSizeMake(R, 1, 1), MTLSizeMake(128, 1, 1));
+            } else {
+              e.k("ds_router_topk").buf(0, rlog).buf(1, y.gb).buf(2, ridx).buf(3, rw).args(4, ra);
+              e.groups(MTLSizeMake(R, 1, 1), MTLSizeMake(32, 1, 1));
+            }
           }
           struct { int I; float lim; } swa{I, c.swiglu_limit};
           const BufRef* cinv = &inv;

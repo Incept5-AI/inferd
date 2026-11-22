@@ -594,3 +594,36 @@ kernel void ds_markov(device const float* lg [[buffer(0)]], device const int* ca
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 }
+
+// Router selection in rank form (p20-ds; decodek's route_rank idea): the same picks and weights as ds_router_topk
+// (score s = sqrt(softplus(l)), choice value s + bias, ties to the lower expert; weight = s / (sum of the picks' s in
+// pick order + 1e-20) * route_scale), but every expert's rank is counted in parallel: expert e is pick rank(e) when
+// rank(e) < k. One threadgroup of 128 per row, E <= 1024.
+struct DsRouterArgs2 { int E, H, k; float route_scale; };
+kernel void ds_router_rank(device const float* logits [[buffer(0)]], device const float* bias [[buffer(1)]],
+                           device int* idx [[buffer(2)]], device float* wts [[buffer(3)]], constant DsRouterArgs2& p [[buffer(4)]],
+                           uint t [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup float v[1024], sc[1024];
+  threadgroup int pick[16];
+  device const float* lr = logits + (size_t)t * p.E;
+  for (int e = tid; e < p.E; e += 128) {
+    const float l = lr[e], s = sqrt(l > 20.f ? l : log(1.f + exp(l)));
+    sc[e] = s; v[e] = s + bias[e];
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (int e = tid; e < p.E; e += 128) {
+    const float ve = v[e];
+    int rank = 0;
+    for (int j = 0; j < p.E && rank < p.k; j++) rank += (v[j] > ve || (v[j] == ve && j < e)) ? 1 : 0;
+    if (rank < p.k) pick[rank] = e;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid == 0) {
+    float sum = 0.f;
+    for (int j = 0; j < p.k; j++) sum += sc[pick[j]];
+    for (int j = 0; j < p.k; j++) {
+      idx[(size_t)t * p.k + j] = pick[j];
+      wts[(size_t)t * p.k + j] = sc[pick[j]] / (sum + 1e-20f) * p.route_scale;
+    }
+  }
+}
