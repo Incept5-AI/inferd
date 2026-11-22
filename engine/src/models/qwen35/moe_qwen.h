@@ -109,27 +109,50 @@ inline void Qwen35::encode_moe(Enc& e, const Layer& ly, int T) {
       e.k("moe_route_glm").buf(0, rlog).buf(1, ridx).buf(2, rw).buf(3, rsg).buf(4, ly.ebias).args(5, gr);
       e.groups(S3(T), S3(32));
       e.k("moe_plan_given").buf(0, ridx).buf(1, plan).args(2, pa);
-    } else {
-      e.k("moe_plan").buf(0, rlog).buf(1, ridx).buf(2, rw).buf(3, rsg).buf(4, plan).args(5, pa);
     }
-    e.groups(S3(1), S3(256));
+    // MOE_FOLD (fn-decode): one row, the routing folded into gate/up (moe_gu2f): no plan launch
+    static const int rps0 = knob::i(KN::MOE_RPS);
+    static const bool fold_on = knob::i(KN::MOE_FOLD) != 0;
+    const bool fold = fold_on && !cfg.glm && !moe_stats && T == 1 && (rps0 == 1 || rps0 == 2 || rps0 == 4) && ly.egu.bits == 4 &&
+                      cfg.moe_inter % (8 * rps0) == 0 && cfg.experts <= 512 && k <= 16;
+    if (cfg.glm) {
+    } else if (!fold) {
+      static const bool rk = knob::i(KN::MOE_PLAN_RANK) != 0 && cfg.experts <= 512;
+      e.k(rk ? "moe_plan_rk" : "moe_plan").buf(0, rlog).buf(1, ridx).buf(2, rw).buf(3, rsg).buf(4, plan).args(5, pa);
+    }
+    if (!fold) e.groups(S3(1), S3(256));
     struct { int k, I, K, xr, T; } ga{k, cfg.moe_inter, H, xg, T};
+    char nm[32];
+    // MOE_RPS (fn-decode): RPS outputs per simdgroup in moe_gu2r (one row) / moe_dn2r, byte-identical; 1 = moe_gu2/dn2
+    static const int rps = knob::i(KN::MOE_RPS), rpsd = knob::i(KN::MOE_RPS_DN);
+    const bool gur = (rps == 2 || rps == 4) && T == 1 && ly.egu.bits == 4 && cfg.moe_inter % (8 * rps) == 0;
+    const bool dnr = (rpsd == 2 || rpsd == 4) && ly.edown.bits == 4 && H % (8 * rpsd) == 0;
+    if (fold) {
+      struct { int k, I, K, xr, T, E, stride; } fa{k, cfg.moe_inter, H, xg, T, cfg.experts, ly.router.N};
+      e.k(lin.pso(26, {ly.egu.bits, ly.gate_up.bits, rps}, [&] {
+        snprintf(nm, sizeof nm, "moe_gu2f_%d_%d_r%d", ly.egu.bits, ly.gate_up.bits, rps);
+        return lin.named(nm);
+      })).buf(0, xn).buf(1, rlog).buf(2, ly.egu.wq).buf(3, ly.egu.s).buf(4, ly.egu.b).buf(5, ly.gate_up.wq)
+          .buf(6, ly.gate_up.s).buf(7, ly.gate_up.b).buf(8, moe_act2).args(9, fa).buf(10, ridx).buf(11, rw).buf(12, rsg);
+      if (on("mgu")) e.groups(S3(cfg.moe_inter / (8 * rps), k + 1), S3(256));
+    } else {
     const int gt = T <= 1 ? 1 : T <= 2 ? 2 : T <= 4 ? 4 : 8;
-    e.k(lin.pso(23, {ly.egu.bits, ly.gate_up.bits, gt}, [&] {
-      char nm[32];
-      snprintf(nm, sizeof nm, "moe_gu2_%d_%d_t%d", ly.egu.bits, ly.gate_up.bits, gt);
+    e.k(lin.pso(gur ? 27 : 23, {ly.egu.bits, ly.gate_up.bits, gur ? rps : gt}, [&] {
+      if (gur) snprintf(nm, sizeof nm, "moe_gu2r_%d_%d_r%d", ly.egu.bits, ly.gate_up.bits, rps);
+      else snprintf(nm, sizeof nm, "moe_gu2_%d_%d_t%d", ly.egu.bits, ly.gate_up.bits, gt);
       return lin.named(nm);
     })).buf(0, xn).buf(1, plan).buf(2, ly.egu.wq).buf(3, ly.egu.s).buf(4, ly.egu.b).buf(5, ly.gate_up.wq)
         .buf(6, ly.gate_up.s).buf(7, ly.gate_up.b).buf(8, moe_act2).args(9, ga);
-    if (on("mgu")) e.groups(S3(cfg.moe_inter / 8, T * k + T), S3(256));
+    if (on("mgu")) e.groups(S3(cfg.moe_inter / (8 * (gur ? rps : 1)), T * k + T), S3(256));
+    }
     struct { int k, I, H, xr, assign; } da{k, cfg.moe_inter, H, xd, cfg.qwen4};
-    e.k(lin.pso(24, {ly.edown.bits, ly.down.bits}, [&] {
-      char nm[32];
-      snprintf(nm, sizeof nm, "moe_dn2_%d_%d", ly.edown.bits, ly.down.bits);
+    e.k(lin.pso(dnr ? 28 : 24, {ly.edown.bits, ly.down.bits, dnr ? rpsd : 1}, [&] {
+      if (dnr) snprintf(nm, sizeof nm, "moe_dn2r_%d_%d_r%d", ly.edown.bits, ly.down.bits, rpsd);
+      else snprintf(nm, sizeof nm, "moe_dn2_%d_%d", ly.edown.bits, ly.down.bits);
       return lin.named(nm);
     })).buf(0, moe_act2).buf(1, ridx).buf(2, rw).buf(3, rsg).buf(4, ly.edown.wq).buf(5, ly.edown.s)
         .buf(6, ly.edown.b).buf(7, ly.down.wq).buf(8, ly.down.s).buf(9, ly.down.b).buf(10, dst).args(11, da);
-    if (on("mdn")) e.groups(S3((H + 7) / 8, T), S3(256));
+    if (on("mdn")) e.groups(S3((H + 8 * (dnr ? rpsd : 1) - 1) / (8 * (dnr ? rpsd : 1)), T), S3(256));
     if (cfg.qwen4) hyper_inject(e, blk_out, T, moe_next);
     lin.a8_ready = false;  // the norm's int8 rows (if it made them) are not the next GEMM's input
     return;
@@ -144,9 +167,21 @@ inline void Qwen35::encode_moe(Enc& e, const Layer& ly, int T) {
   lin.flush_split(e);
   // router
   struct { int E, k, stride, norm; } ra{cfg.experts, k, ly.router.N, 1};
-  if (cfg.qwen4 && fn_router_gemm > 0 && T >= fn_router_gemm && ly.router.bits == 16) {
-    // Flash-Next prefill: the bf16 router as a GEMM with bf16 logits (as the reference's nn.Linear), 83 -> 3 ms
-    // per 2,048-row chunk (moe_qmv16f is a per-row GEMV)
+  static const bool fn_rbf = knob::i(KN::FN_ROUTER_BF16) != 0;
+  if (cfg.qwen4 && fn_router_gemm > 0 && T >= fn_router_gemm && ly.router.bits == 16 && !fn_rbf &&
+      ly.router.K % 256 == 0) {
+    // Flash-Next prefill, exact (fn-decode 22 Nov): fp32 router logits as decode has them (moe_router16 / moe_qmv16f),
+    // from MLX's NAX split-K bf16 GEMM with one partition writing its fp32 tile straight into rlog ([T][N], ldc N)
+    const int N = ly.router.N, K = ly.router.K, tn = (N + 63) / 64, tm = (T + 63) / 64;
+    MlxSplitKParams sp{T, N, K, K, K, N, tn, tm, 1, T * N, K, 0, K / 256};
+    auto pso = g.pso_fc("mlx_gemm_splitk_bf16_nt_bm64_bn64_bk256", {{200, T % 64 == 0}, {201, N % 64 == 0}});
+    e.k(pso).buf(0, xn).buf(1, ly.router.wq).buf(2, rlog).args(3, sp);
+    e.groups(S3(tn * tm, 1, 1), S3(128));
+    e.k("moe_route").buf(0, rlog).buf(1, ridx).buf(2, rw).buf(3, rsg).args(4, ra);
+    e.groups(S3(T), S3(32));
+  } else if (cfg.qwen4 && fn_router_gemm > 0 && T >= fn_router_gemm && ly.router.bits == 16) {
+    // Flash-Next prefill, FN_ROUTER_BF16 (`legacy`): the bf16 router as a GEMM with bf16 logits (as the reference's
+    // nn.Linear), 83 -> 3 ms per 2,048-row chunk (moe_qmv16f is a per-row GEMV)
     QLinear rq;
     rq.wq = rq.s = rq.b = ly.router.wq;
     rq.N = ly.router.N, rq.K = ly.router.K, rq.bits = 16;

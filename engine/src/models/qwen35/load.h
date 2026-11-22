@@ -120,8 +120,8 @@ inline Layer Qwen35::load_layer(const Checkpoint& ck, const std::string& p, int 
   }
   if (ly.linear) {
     std::string a = p + "linear_attn.";
-    ly.in_proj = load_qlinear_any(g, ck, {a + "in_proj_qkv", a + "in_proj_z", a + "in_proj_b", a + "in_proj_a"}, 0, false, !cfg.qwen4);
-    ly.out_proj = load_qlinear_any(g, ck, {a + "out_proj"}, 0, false, !cfg.qwen4);
+    ly.in_proj = load_qlinear_any(g, ck, {a + "in_proj_qkv", a + "in_proj_z", a + "in_proj_b", a + "in_proj_a"}, 0, false, !cfg.qwen4, cfg.qwen4);
+    ly.out_proj = load_qlinear_any(g, ck, {a + "out_proj"}, 0, false, !cfg.qwen4, cfg.qwen4);
     ly.conv_w = ck.load(g, a + "conv1d.weight");
     ly.A_log = ck.load_bf16(g, a + "A_log");
     ly.dt_bias = ck.load(g, a + "dt_bias");
@@ -153,8 +153,8 @@ inline Layer Qwen35::load_layer(const Checkpoint& ck, const std::string& p, int 
         const bool p1 = plain({a + "q_proj", a + "k_proj", a + "v_proj"}), p2 = plain({ix + "index_qk_proj"});
         fuse = p1 == p2 && (p1 || !(knob::on(KN::Q4_NATIVE56)));
       }
-      if (fuse) ly.in_proj = load_qlinear_any(g, ck, {a + "q_proj", a + "k_proj", a + "v_proj", ix + "index_qk_proj"});
-      else ly.in_proj = load_qlinear_any(g, ck, {a + "q_proj", a + "k_proj", a + "v_proj"});
+      if (fuse) ly.in_proj = load_qlinear_any(g, ck, {a + "q_proj", a + "k_proj", a + "v_proj", ix + "index_qk_proj"}, 0, false, false, true);
+      else ly.in_proj = load_qlinear_any(g, ck, {a + "q_proj", a + "k_proj", a + "v_proj"}, 0, false, false, true);
       ly.q_norm = load_norm(ck, a + "q_norm.weight", 1.f);
       ly.k_norm = load_norm(ck, a + "k_norm.weight", 1.f);
       if (cfg.qsa) {
@@ -163,7 +163,7 @@ inline Layer Qwen35::load_layer(const Checkpoint& ck, const std::string& p, int 
           ly.iproj_fused = ly.in_proj.N - (cfg.qsa_heads + 1) * cfg.qsa_dim;
           ly.iproj = rows_of(ly.in_proj, ly.iproj_fused, (cfg.qsa_heads + 1) * cfg.qsa_dim);
         } else {
-          ly.iproj = load_qlinear_any(g, ck, {ix + "index_qk_proj"});
+          ly.iproj = load_qlinear_any(g, ck, {ix + "index_qk_proj"}, 0, false, false, true);
         }
         ly.iqn = ck.load(g, ix + "q_layernorm.weight");
         ly.ikn = ck.load(g, ix + "k_layernorm.weight");
@@ -174,7 +174,7 @@ inline Layer Qwen35::load_layer(const Checkpoint& ck, const std::string& p, int 
       ly.q_norm = ck.load(g, a + "q_norm.weight");
       ly.k_norm = ck.load(g, a + "k_norm.weight");
     }
-    ly.out_proj = load_qlinear_any(g, ck, {a + "o_proj"}, 0, false, !cfg.qwen4);
+    ly.out_proj = load_qlinear_any(g, ck, {a + "o_proj"}, 0, false, !cfg.qwen4, cfg.qwen4);
     ly.proj = ly.in_proj.N;
   }
   check_layer(ck, p, ly);

@@ -367,6 +367,87 @@ kernel void moe_plan(device const float* rlog [[buffer(0)]], device int* ridx [[
   plan[0] = c;
 }
 
+// moe_plan with a rank-form top-k (fn-decode, 21 Nov 2026): byte-identical outputs to moe_plan. Simdgroup t computes
+// row t's max, exp and sum exactly as moe_topk; the exp'd values go to threadgroup memory and every thread ranks its
+// experts (rank = how many beat it: a larger value, or equal and a lower index = moe_topk's argmax order), stopping
+// once the rank reaches k. Lane 0 of simdgroup t then forms the weights in pick order with moe_topk's expressions.
+// The k dependent simd max/min rounds were most of moe_plan's ~25 us.
+kernel void moe_plan_rk(device const float* rlog [[buffer(0)]], device int* ridx [[buffer(1)]],
+                        device float* rw [[buffer(2)]], device float* rsg [[buffer(3)]], device int* plan [[buffer(4)]],
+                        constant MoePlanArgs& p [[buffer(5)]], uint tid [[thread_index_in_threadgroup]],
+                        uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup int tidx[8 * 16];
+  threadgroup float tval[8 * 16];
+  threadgroup float vv[8][512];
+  threadgroup float tsum[8];
+  threadgroup short mark[512];
+  const int T = p.T, kk = p.k, NU = T * kk, E = p.E;
+  for (int i = tid; i < E; i += 256) mark[i] = -1;
+  device int* upick = plan + 1 + NU;
+  for (int i = tid; i < NU * 8; i += 256) upick[i] = -1;
+  if ((int)sg < T) {  // moe_topk's softmax numerators and sum, unchanged
+    device const float* l = rlog + (size_t)sg * p.stride;
+    constexpr int MAXV = 16;
+    float v[MAXV];
+    const int per = (E + 31) / 32;
+    float mx = -INFINITY;
+    for (int i = 0; i < per; i++) {
+      const int c = i * 32 + lane;
+      v[i] = c < E ? l[c] : -INFINITY;
+      mx = max(mx, v[i]);
+    }
+    mx = simd_max(mx);
+    float sum = 0;
+    for (int i = 0; i < per; i++) { v[i] = exp(v[i] - mx); sum += v[i]; }
+    sum = simd_sum(sum);
+    for (int i = 0; i < per; i++) {
+      const int c = i * 32 + lane;
+      if (c < E) vv[sg][c] = v[i];
+    }
+    if (lane == 0) { tsum[sg] = sum; rsg[sg] = 1.f / (1.f + exp(-l[E])); }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (int q = tid; q < T * E; q += 256) {
+    const int t = q / E, e = q % E;
+    const float x = vv[t][e];
+    int r = 0;
+    for (int f = 0; f < E && r < kk; f++) {
+      const float y = vv[t][f];
+      r += (y > x || (y == x && f < e)) ? 1 : 0;
+    }
+    if (r < kk) { tidx[t * kk + r] = e; tval[t * kk + r] = x; }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if ((int)sg < T && lane == 0) {  // moe_topk's weights: m / sum in pick order, then / tot
+    const float sum = tsum[sg];
+    float wt[16];
+    float tot = 0;
+    for (int j = 0; j < kk; j++) {
+      const float m = tval[sg * kk + j];
+      wt[j] = m / sum;
+      tot += m / sum;
+    }
+    for (int j = 0; j < kk; j++) wt[j] /= tot;
+    for (int j = 0; j < kk; j++) {
+      ridx[sg * kk + j] = tidx[sg * kk + j];
+      rw[sg * kk + j] = wt[j];
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+  if (tid != 0) return;
+  int c = 0;
+  for (int q = 0; q < NU; q++) {
+    const int e = tidx[q];
+    int u;
+    if (!p.dedup) u = c++;
+    else if (mark[e] < 0) { mark[e] = short(c); u = c++; }
+    else u = mark[e];
+    plan[1 + u] = e;
+    upick[u * 8 + q / kk] = q % kk;
+  }
+  plan[0] = c;
+}
+
 // Launch 2b: the gate/up SwiGLU of every pick, each unique expert's weights read once for every row that picked it.
 // Slots (grid y): [0, T * k) the plan's unique experts (threadgroups past the unique count exit), [T * k, T * k + T)
 // the shared expert of row y - T * k. Output columns n = tg.x * 8 + simdgroup: act[(t * (k + 1) + j) * I + n] =
@@ -549,6 +630,191 @@ template [[host_name("moe_dn2_4_4")]] kernel void moe_dn2<4, 4>(device const bfl
     device const float*, device const float*, device const uchar*, device const bfloat*, device const bfloat*,
     device const uchar*, device const bfloat*, device const bfloat*, device bfloat*, constant MoeDnArgs&, uint2, uint,
     uint);
+// ---- RPS output rows per simdgroup (fn-decode, 21 Nov 2026): moe_gu2 at one row and moe_dn2 ----
+// Each simdgroup serves RPS consecutive outputs and loads x once per K step for all of them; every output's float code
+// (moe_dot16 / ld16 and the accumulation order) is moe_gu2's / moe_dn2's unchanged, so the bytes are identical. At one
+// row a simdgroup used to stream only 5 K steps of one output, which kept the experts' reads far below bandwidth.
+// grid: gu (I / (8 * RPS), k + 1), dn (H / (8 * RPS), T); 256 threads.
+template <int EB, int SB, int RPS>
+kernel void moe_gu2r(device const bfloat* x [[buffer(0)]], device const int* plan [[buffer(1)]],
+                     device const uchar* EW [[buffer(2)]], device const bfloat* ES [[buffer(3)]],
+                     device const bfloat* EBi [[buffer(4)]], device const uchar* SW [[buffer(5)]],
+                     device const bfloat* SS [[buffer(6)]], device const bfloat* SBi [[buffer(7)]],
+                     device bfloat* act [[buffer(8)]], constant MoeGuArgs& p [[buffer(9)]],
+                     uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                     uint lane [[thread_index_in_simdgroup]]) {
+  const int u = tg.y, kk = p.k, NU = kk, I = p.I, K = p.K, G = K / 64;  // T == 1
+  const int n0 = (tg.x * 8 + sg) * RPS;
+  if (n0 >= I) return;
+  const bool shared = u >= NU;
+  if (!shared && u >= plan[0]) return;
+  const int e = shared ? 0 : plan[1 + u];
+  const int j = shared ? kk : plan[1 + NU + u * 8];
+  device const uchar* W = shared ? SW : EW;
+  device const bfloat* Sc = shared ? SS : ES;
+  device const bfloat* Bi = shared ? SBi : EBi;
+  const size_t base = shared ? 0 : (size_t)e * 2 * I;
+  float ag[RPS], au[RPS];
+#pragma unroll
+  for (int r = 0; r < RPS; r++) ag[r] = au[r] = 0;
+  for (int k = lane * 16; k < K; k += 512) {
+    float xv[16];
+    const float sx = ld16(x + k, xv);
+#pragma unroll
+    for (int r = 0; r < RPS; r++) {
+      const size_t rg = base + n0 + r, ru = rg + I;
+      if (shared) {
+        ag[r] += float(Sc[rg * G + k / 64]) * moe_dot16<SB>(W + rg * K * SB / 8, k, xv, p.xr) + float(Bi[rg * G + k / 64]) * sx;
+        au[r] += float(Sc[ru * G + k / 64]) * moe_dot16<SB>(W + ru * K * SB / 8, k, xv, p.xr) + float(Bi[ru * G + k / 64]) * sx;
+      } else {
+        ag[r] += float(Sc[rg * G + k / 64]) * moe_dot16<EB>(W + rg * K * EB / 8, k, xv, 0) + float(Bi[rg * G + k / 64]) * sx;
+        au[r] += float(Sc[ru * G + k / 64]) * moe_dot16<EB>(W + ru * K * EB / 8, k, xv, 0) + float(Bi[ru * G + k / 64]) * sx;
+      }
+    }
+  }
+#pragma unroll
+  for (int r = 0; r < RPS; r++) {
+    const float sg2 = simd_sum(ag[r]), su2 = simd_sum(au[r]);
+    if (lane == 0) {
+      const float g = float(bfloat(sg2)), uu = float(bfloat(su2));
+      act[(size_t)j * I + n0 + r] = bfloat(float(bfloat(g / (1.f + exp(-g)))) * uu);
+    }
+  }
+}
+template <int EB, int SB, int RPS>
+kernel void moe_dn2r(device const bfloat* act [[buffer(0)]], device const int* ridx [[buffer(1)]],
+                     device const float* rw [[buffer(2)]], device const float* rsg [[buffer(3)]],
+                     device const uchar* EW [[buffer(4)]], device const bfloat* ES [[buffer(5)]],
+                     device const bfloat* EBi [[buffer(6)]], device const uchar* SW [[buffer(7)]],
+                     device const bfloat* SS [[buffer(8)]], device const bfloat* SBi [[buffer(9)]],
+                     device bfloat* out [[buffer(10)]], constant MoeDnArgs& p [[buffer(11)]],
+                     uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                     uint lane [[thread_index_in_simdgroup]]) {
+  const int t = tg.y, I = p.I, H = p.H, R = (p.k + 1) * I;
+  const int h0 = (tg.x * 8 + sg) * RPS;
+  if (h0 >= H) return;
+  const int G = I / 64, grp = lane / 8, sub = lane % 8;
+  device const bfloat* ar = act + (size_t)t * R;
+  float acc[RPS];
+#pragma unroll
+  for (int q = 0; q < RPS; q++) acc[q] = 0;
+  for (int j = grp; j <= p.k; j += 4) {
+    float d[RPS];
+#pragma unroll
+    for (int q = 0; q < RPS; q++) d[q] = 0;
+    device const bfloat* xj = ar + j * I;
+    const bool sh = j >= p.k;
+    const size_t r0 = sh ? (size_t)h0 : (size_t)ridx[t * p.k + j] * H + h0;
+    for (int k = sub * 16; k < I; k += 128) {
+      float xv[16];
+      const float sx = ld16(xj + k, xv);
+#pragma unroll
+      for (int q = 0; q < RPS; q++) {
+        const size_t r = r0 + q;
+        if (!sh) d[q] += float(ES[r * G + k / 64]) * moe_dot16<EB>(EW + r * I * EB / 8, k, xv, 0) + float(EBi[r * G + k / 64]) * sx;
+        else d[q] += float(SS[r * G + k / 64]) * moe_dot16<SB>(SW + r * I * SB / 8, k, xv, p.xr) + float(SBi[r * G + k / 64]) * sx;
+      }
+    }
+    const float wj = sh ? rsg[t] : rw[t * p.k + j];
+#pragma unroll
+    for (int q = 0; q < RPS; q++) {
+      float v = d[q];
+      v += simd_shuffle_xor(v, 4);
+      v += simd_shuffle_xor(v, 2);
+      v += simd_shuffle_xor(v, 1);
+      acc[q] += wj * float(bfloat(v));
+    }
+  }
+#pragma unroll
+  for (int q = 0; q < RPS; q++) {
+    float a = acc[q];
+    a += simd_shuffle_xor(a, 8);
+    a += simd_shuffle_xor(a, 16);
+    if (lane == 0) {
+      device bfloat& o = out[(size_t)t * H + h0 + q];
+      o = p.assign ? bfloat(a) : bfloat(float(o) + float(bfloat(a)));
+    }
+  }
+}
+#define MGUR(EB, SB, RPS) template [[host_name("moe_gu2r_" #EB "_" #SB "_r" #RPS)]] kernel void moe_gu2r<EB, SB, RPS>( \
+    device const bfloat*, device const int*, device const uchar*, device const bfloat*, device const bfloat*,             \
+    device const uchar*, device const bfloat*, device const bfloat*, device bfloat*, constant MoeGuArgs&, uint2, uint, uint);
+#define MDNR(EB, SB, RPS) template [[host_name("moe_dn2r_" #EB "_" #SB "_r" #RPS)]] kernel void moe_dn2r<EB, SB, RPS>( \
+    device const bfloat*, device const int*, device const float*, device const float*, device const uchar*,               \
+    device const bfloat*, device const bfloat*, device const uchar*, device const bfloat*, device const bfloat*,          \
+    device bfloat*, constant MoeDnArgs&, uint2, uint, uint);
+MGUR(4, 8, 1) MGUR(4, 8, 2) MGUR(4, 8, 4) MGUR(4, 4, 1) MGUR(4, 4, 2) MGUR(4, 4, 4)
+MDNR(4, 8, 2) MDNR(4, 8, 4) MDNR(4, 4, 2) MDNR(4, 4, 4)
+
+// ---- One-row gate/up with the routing folded in (fn-decode, 21 Nov 2026; oMLX's routed decode shape) ----
+// moe_gu2r without the plan launch: every simdgroup runs moe_topk on the router logits (fp32, the same code as
+// moe_plan, so the same picks and weights) and takes pick u = tg.y; slot k is the shared expert. Threadgroup (0, 0)
+// writes ridx / rw / rsg for the down launch. T == 1 only. grid: (I / (8 * RPS), k + 1), 256 threads.
+struct MoeFoldArgs { int k, I, K, xr, T, E, stride; };
+template <int EB, int SB, int RPS>
+kernel void moe_gu2f(device const bfloat* x [[buffer(0)]], device const float* rlog [[buffer(1)]],
+                     device const uchar* EW [[buffer(2)]], device const bfloat* ES [[buffer(3)]],
+                     device const bfloat* EBi [[buffer(4)]], device const uchar* SW [[buffer(5)]],
+                     device const bfloat* SS [[buffer(6)]], device const bfloat* SBi [[buffer(7)]],
+                     device bfloat* act [[buffer(8)]], constant MoeFoldArgs& p [[buffer(9)]],
+                     device int* ridx [[buffer(10)]], device float* rw [[buffer(11)]], device float* rsg [[buffer(12)]],
+                     uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                     uint lane [[thread_index_in_simdgroup]]) {
+  const int u = tg.y, kk = p.k, I = p.I, K = p.K, G = K / 64;
+  const int n0 = (tg.x * 8 + sg) * RPS;
+  const bool shared = u >= kk;
+  threadgroup int te;
+  if (sg == 0 && (!shared || tg.x == 0)) {  // one simdgroup per threadgroup routes (moe_topk, fp32)
+    int idx[16];
+    float wt[16];
+    moe_topk(rlog, p.E, kk, lane, idx, wt);
+    if (lane == 0) te = shared ? 0 : idx[u];
+    if (tg.x == 0 && tg.y == 0 && lane == 0) {
+      for (int j = 0; j < kk; j++) { ridx[j] = idx[j]; rw[j] = wt[j]; }
+      rsg[0] = 1.f / (1.f + exp(-rlog[p.E]));
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const int e = shared ? 0 : te;
+  if (n0 >= I) return;
+  device const uchar* W = shared ? SW : EW;
+  device const bfloat* Sc = shared ? SS : ES;
+  device const bfloat* Bi = shared ? SBi : EBi;
+  const size_t base = shared ? 0 : (size_t)e * 2 * I;
+  const int j = shared ? kk : u;
+  float ag[RPS], au[RPS];
+#pragma unroll
+  for (int r = 0; r < RPS; r++) ag[r] = au[r] = 0;
+  for (int k = lane * 16; k < K; k += 512) {
+    float xv[16];
+    const float sx = ld16(x + k, xv);
+#pragma unroll
+    for (int r = 0; r < RPS; r++) {
+      const size_t rg = base + n0 + r, ru = rg + I;
+      if (shared) {
+        ag[r] += float(Sc[rg * G + k / 64]) * moe_dot16<SB>(W + rg * K * SB / 8, k, xv, p.xr) + float(Bi[rg * G + k / 64]) * sx;
+        au[r] += float(Sc[ru * G + k / 64]) * moe_dot16<SB>(W + ru * K * SB / 8, k, xv, p.xr) + float(Bi[ru * G + k / 64]) * sx;
+      } else {
+        ag[r] += float(Sc[rg * G + k / 64]) * moe_dot16<EB>(W + rg * K * EB / 8, k, xv, 0) + float(Bi[rg * G + k / 64]) * sx;
+        au[r] += float(Sc[ru * G + k / 64]) * moe_dot16<EB>(W + ru * K * EB / 8, k, xv, 0) + float(Bi[ru * G + k / 64]) * sx;
+      }
+    }
+  }
+#pragma unroll
+  for (int r = 0; r < RPS; r++) {
+    const float sg2 = simd_sum(ag[r]), su2 = simd_sum(au[r]);
+    if (lane == 0) {
+      const float g = float(bfloat(sg2)), uu = float(bfloat(su2));
+      act[(size_t)j * I + n0 + r] = bfloat(float(bfloat(g / (1.f + exp(-g)))) * uu);
+    }
+  }
+}
+#define MGUF(EB, SB, RPS) template [[host_name("moe_gu2f_" #EB "_" #SB "_r" #RPS)]] kernel void moe_gu2f<EB, SB, RPS>( \
+    device const bfloat*, device const float*, device const uchar*, device const bfloat*, device const bfloat*,            \
+    device const uchar*, device const bfloat*, device const bfloat*, device bfloat*, constant MoeFoldArgs&, device int*,    \
+    device float*, device float*, uint2, uint, uint);
+MGUF(4, 8, 1) MGUF(4, 8, 2) MGUF(4, 8, 4) MGUF(4, 4, 1) MGUF(4, 4, 2) MGUF(4, 4, 4)
+
 
 // Router logits from the 35B-A3B's 8-bit router (MoeW [1][N][K], group 64, unflipped; the shared gate is row N - 1)
 // for T <= TM rows, the weights read once: y float [T, N]. One simdgroup per output row, 16 columns per lane per

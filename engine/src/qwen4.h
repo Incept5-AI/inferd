@@ -53,8 +53,10 @@ inline int check_qpart(const Checkpoint& ck, const std::string& p, const QSpec& 
 // keep: parts that are all one width of 4 or 8 bits at a group that is a multiple of 64 (the official Qwen MLX 4-bit
 // 35B-A3B: group 128) keep their width, with each scale and bias repeated per 64-group (exact), instead of being widened
 // to 8 bits (twice the bytes per token; 2026-11-04). Off for Flash-Next, whose loads stay as they were.
+// native (Flash-Next, FN_NATIVE_DEC): a widened 8-bit result also keeps each part's packed rows at their own width in
+// q.nat / q.segs for the decode GEMV qmvs (exact: the same values and scales; byte-identical outputs to qmv8).
 inline QLinear load_qlinear_any(Gpu& g, const Checkpoint& ck, const std::vector<std::string>& prefixes, int pad_n = 0,
-                                bool force8 = false, bool keep = false) {
+                                bool force8 = false, bool keep = false, bool native = false) {
   std::vector<QSpec> sp;
   bool plain = !force8 && pad_n == 0;
   bool same = keep && !force8;
@@ -141,6 +143,40 @@ inline QLinear load_qlinear_any(Gpu& g, const Checkpoint& ck, const std::vector<
         B[(size_t)(row + r) * KG + j] = br[(size_t)r * G + src_g];
       }
     row += n;
+  }
+  // Only without W4A8 (exact / fast presets): with int8 activations the widened copy is flipped and multi-row steps
+  // dominate (the 160-agent config runs legacy), so the native copy would only cost memory there.
+  static const bool nat_on = knob::i(KN::FN_NATIVE_DEC) != 0 && knob::i(KN::W4A8) == 0;
+  // force8 + padding: the hyper-connection linears (hc_ndn / hc_umn never read the padding rows)
+  bool nat = native && nat_on && tb == 8 && (force8 || pad_n <= row) && !(q.flipped);
+  bool narrow = false;
+  for (size_t i = 0; nat && i < prefixes.size(); i++) {
+    if (ns[i] % 4) nat = false;  // qmvs takes a simdgroup's 4 rows from one part
+    if (sp[i].bits < 8) narrow = true;
+  }
+  if (nat && narrow) {
+    size_t total = 0;
+    std::vector<int32_t> seg;
+    int rend = 0;
+    for (size_t i = 0; i < prefixes.size(); i++) {
+      total = (total + 15) / 16 * 16;  // 16-byte aligned parts (qmvs reads 8-bit rows as uint4)
+      rend += ns[i];
+      seg.insert(seg.end(), {rend, sp[i].bits, (int32_t)total, 0});
+      total += ck.info(prefixes[i] + ".weight").nbytes;
+    }
+    if (total < ((size_t)1 << 31)) {
+      id<MTLBuffer> nb = g.alloc(total);
+      for (size_t i = 0; i < prefixes.size(); i++) {
+        auto& wi = ck.info(prefixes[i] + ".weight");
+        if (wi.nbytes != (size_t)ns[i] * K * sp[i].bits / 8) { fprintf(stderr, "%s: packed rows\n", prefixes[i].c_str()); exit(1); }
+        ck.read_into(wi, (uint8_t*)nb.contents + seg[4 * i + 2], wi.nbytes);
+      }
+      q.nat = BufRef(nb, 0);
+      id<MTLBuffer> sb = g.alloc(seg.size() * 4);
+      memcpy(sb.contents, seg.data(), seg.size() * 4);
+      q.segs = BufRef(sb, 0);
+      q.nsegs = (int)prefixes.size();
+    }
   }
   return q;
 }

@@ -275,11 +275,16 @@ struct QLinear {
   bool flipped = false;  // W4A8/W8A8: values flipped in place to signed (4-bit q ^ 8, 8-bit q ^ 0x80); readers flip back
   BufRef r8, r8s;  // PF8 (large prefill steps): Hadamard-rotated int8 copy [N][K] and its per-row scales (kernels/linear/pf8.metal)
   int N = 0, K = 0, bits = 4;
+  // FN_NATIVE_DEC: the parts of a widened (8-bit) fused linear at their native widths, for decode GEMVs (qmvs):
+  // nat = each part's packed rows, segs = one int4 per part {row_end, bits, byte offset, 0}; nsegs 0 = none.
+  BufRef nat, segs;
+  int nsegs = 0;
 };
 
 // Output rows [lo, lo + n) of a linear, sharing its buffers (a view: nothing is copied or flipped again).
 inline QLinear rows_of(const QLinear& q, int lo, int n) {
   QLinear r = q;
+  r.nsegs = 0;  // a row view has no native-width copy
   r.N = n;
   if (q.r8.buf != nil) { r.r8 = q.r8.at((size_t)lo * q.K); r.r8s = q.r8s.at((size_t)lo * 4); }
   if (q.bits == 16) { r.wq = q.wq.at((size_t)lo * q.K * 2); r.s = r.b = r.wq; return r; }
@@ -293,6 +298,7 @@ inline QLinear rows_of(const QLinear& q, int lo, int n) {
 // keep the full matrix's length, `ldk`). The GPU's share of an FFN split with the Neural Engine (src/ane.h).
 inline QLinear kslice_of(const QLinear& q, int k0, int kn) {
   QLinear r = q;
+  r.nsegs = 0;
   r.ldk = q.ldk ? q.ldk : q.K;
   r.K = kn;
   r.wq = q.wq.at((size_t)k0 * q.bits / 8);
