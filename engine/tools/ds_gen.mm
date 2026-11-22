@@ -22,12 +22,13 @@ int main(int argc, char** argv) {
   if (argc < 5) { fprintf(stderr, "usage: ds_gen MODEL TOKENS TABLES OUT [--chunk C] [--gen N] [--pair] [--T n]\n"); return 1; }
   setenv("RESIDENCY", "1", 0);  // 279 GiB of weights: without a residency set every command buffer re-wires its layer
   @autoreleasepool {
-    int C = 512, N = 16, Tmax = 0, nseq = 1, tail = 0, dk = -1;
+    int C = 512, N = 16, Tmax = 0, nseq = 1, tail = 0, dk = -1, dbench = 0;
     bool pair = false, all = false;
     for (int i = 5; i < argc; i++) {
       std::string a = argv[i];
       if (a == "--chunk" && i + 1 < argc) C = atoi(argv[++i]);
       else if (a == "--gen" && i + 1 < argc) N = atoi(argv[++i]);
+      else if (a == "--draft-bench" && i + 1 < argc) dbench = atoi(argv[++i]);
       else if (a == "--T" && i + 1 < argc) Tmax = atoi(argv[++i]);
       else if (a == "--pair") { pair = true; nseq = 2; }
       else if (a == "--tail" && i + 1 < argc) tail = atoi(argv[++i]);
@@ -80,6 +81,28 @@ int main(int argc, char** argv) {
     if (dr) {  // DSpark: draft, verify [anchor, d1 .. dk], keep the matching prefix + the target's bonus token
       DsSeq& s = seqs[0];
       int anchor = argmax(logits.data()), P = T, rounds = 0, acc = 0;
+      if (dbench > 0) {  // --draft-bench N: the drafter alone, N passes at the prompt's end (draft() writes scratch only)
+        int d[8];
+        for (int i = 0; i < 3; i++) dr->draft(s, anchor, P, d);
+        if (Enc::prof) Enc::prof->clear();
+        const uint64_t d0 = Enc::dispatches;
+        const double tb0 = CFAbsoluteTimeGetCurrent();
+        for (int i = 0; i < dbench; i++) dr->draft(s, anchor, P, d);
+        const double tbw = (CFAbsoluteTimeGetCurrent() - tb0) / dbench;
+        printf("draft-bench: %d passes, %.3f ms a pass (wall%s), %.1f dispatches a pass; drafts:", dbench, tbw * 1e3,
+               Enc::prof ? ", PROF_KERNELS: one command buffer a dispatch" : "", (double)(Enc::dispatches - d0) / dbench);
+        for (int j = 0; j < dr->W; j++) printf(" %d", d[j]);
+        printf("\n");
+        if (Enc::prof) {
+          std::vector<std::pair<double, std::string>> v;
+          double tot = 0;
+          for (auto& [k, ms] : *Enc::prof) { v.push_back({ms / dbench, k}); tot += ms / dbench; }
+          std::sort(v.rbegin(), v.rend());
+          printf("draft-bench kernels: %.3f ms GPU a pass\n", tot);
+          for (auto& [ms, k] : v) printf("  %8.4f ms  %5.1f%%  %s\n", ms, 100 * ms / tot, k.c_str());
+        }
+        return 0;
+      }
       std::vector<int> hist_a(dr->W + 1, 0), hist_k(dr->W + 1, 0);
       const int automode = knob::i(KN::DS_DSPARK_AUTO);
       const bool autok = automode != 0;
