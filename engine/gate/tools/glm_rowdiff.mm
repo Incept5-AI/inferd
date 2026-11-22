@@ -93,7 +93,8 @@ int main(int argc, char** argv) {
       const int s = seqs[si];
       dbg.layer = si < dl.size() ? dl[si] : -1;
       std::vector<Arm> arms;
-      std::vector<int> ks = ms >= 2 ? std::vector<int>{1, 2, 1} : std::vector<int>{1, 1, 1};
+      static const int RK = getenv("RD_K") ? atoi(getenv("RD_K")) : 2;  // RD_K: rows of the verify arm (3: depth 2)
+      std::vector<int> ks = ms >= 2 ? std::vector<int>{1, RK, 1} : std::vector<int>{1, 1, 1};
       for (size_t ai = 0; ai < ks.size(); ai++) {
         const int K = ks[ai];
         m.reset_slot(0);

@@ -703,7 +703,8 @@ struct LinearOps : route::RoutePolicy {
         }
         // GLM-5.3: rows independent of R (glm_qx.metal). st (FN_STILE's tile-major scales) exists only on Flash-Next
         // linears, so the two never meet; st wins if they ever do (pso key 1 = st, 2 = strict).
-        const bool sx = qmv_strict && !st && W.bits == 4 && R <= 2;
+        const bool sx = qmv_strict && !st && W.bits == 4 && M <= 4;
+        if (sx) R = M;  // one pass over the weights for up to 4 rows (qmv_max 4 under GLM_ROWS2 bit 64)
         e.k(pso(9, {W.bits, R, mode, st ? 1 : sx ? 2 : 0}, [&] {
           snprintf(name, sizeof name, st ? "qmv%dt_r%d_m%d" : sx ? "glm_qmv%dx_r%d_m%d" : "qmv%d_r%d_m%d", W.bits, R, mode);
           return named(name);

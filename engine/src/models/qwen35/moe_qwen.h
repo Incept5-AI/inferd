@@ -153,8 +153,8 @@ inline void Qwen35::encode_moe(Enc& e, const Layer& ly, int T) {
       if (on("mgu")) e.groups(S3(cfg.moe_inter / (8 * rps), k + 1), S3(256));
     } else {
     const int gt = T <= 1 ? 1 : T <= 2 ? 2 : T <= 4 ? 4 : 8;
-    static const int glm_gur = knob::i(KN::GLM_GU_ROWS);  // glm53-decode step 3c: 32-byte lane loads (glm_gu_rows); 2: T <= 2 only
-    const bool ggr = cfg.glm && (glm_gur == 1 || (glm_gur == 2 && T <= 2)) && ly.egu.bits == 4 && ly.gate_up.bits == 4 && H % 2048 == 0;
+    static const int glm_gur = knob::i(KN::GLM_GU_ROWS);  // glm53-decode step 3c: 32-byte lane loads (glm_gu_rows); N >= 2: steps of <= N rows only
+    const bool ggr = cfg.glm && (glm_gur == 1 || (glm_gur >= 2 && T <= glm_gur)) && ly.egu.bits == 4 && ly.gate_up.bits == 4 && H % 2048 == 0;
     if (ggr) {
       char gn[24];
       snprintf(gn, sizeof gn, "glm_gu_rows_t%d", gt == 1 && (glm_rows2 & 4) ? 2 : gt);  // GLM_ROWS2 bit 4

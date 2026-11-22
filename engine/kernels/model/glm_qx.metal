@@ -109,6 +109,8 @@ kernel void glm_qmv4x(device const bfloat* A [[buffer(0)]], device const uint* W
       device void*, constant GemmArgs&, uint2, uint, uint);
 QX(1, 0) QX(1, 1) QX(1, 2)
 QX(2, 0) QX(2, 1) QX(2, 2)
+QX(3, 0) QX(3, 1) QX(3, 2)  // GLM_ROWS2 bit 64: steps of 3 / 4 rows (depth-2 verify, B = 2 verify)
+QX(4, 0) QX(4, 1) QX(4, 2)
 
 // glm_qmv4_sk, strict: the K slice tg.z of SK; fp32 partials part[z][m][n] (combined by glm_sk_comb in glm.metal).
 template <int R>
@@ -153,4 +155,8 @@ kernel void glm_qmv4x_sk(device const bfloat* A [[buffer(0)]], device const uint
 template [[host_name("glm_qmv4x_sk_r1")]] kernel void glm_qmv4x_sk<1>(device const bfloat*, device const uint*,
     device const bfloat*, device const bfloat*, device float*, constant GlmSkArgs&, uint3, uint, uint);
 template [[host_name("glm_qmv4x_sk_r2")]] kernel void glm_qmv4x_sk<2>(device const bfloat*, device const uint*,
+    device const bfloat*, device const bfloat*, device float*, constant GlmSkArgs&, uint3, uint, uint);
+template [[host_name("glm_qmv4x_sk_r3")]] kernel void glm_qmv4x_sk<3>(device const bfloat*, device const uint*,
+    device const bfloat*, device const bfloat*, device float*, constant GlmSkArgs&, uint3, uint, uint);
+template [[host_name("glm_qmv4x_sk_r4")]] kernel void glm_qmv4x_sk<4>(device const bfloat*, device const uint*,
     device const bfloat*, device const bfloat*, device float*, constant GlmSkArgs&, uint3, uint, uint);
