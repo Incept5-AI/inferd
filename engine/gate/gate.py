@@ -13,6 +13,8 @@
   gate.py refs make|path|import|verify|pack ...       the reference cache (refcache.py)
   gate.py tokens     --model M --out T --set gate|qb [--B 4 --T 2048]
   gate.py quality run|score|summarize|reproduce-qb ... per-position quality (qdump + criteria.py; P4)
+  gate.py quality positions --set NAME --arm base=DUMP [--arm x=DUMP ...] [--out DIR]   quality gate v2 (C1): many
+                     teacher-forced positions vs the set's cached R0 top-K pack; D10 vs R1, EOT apart, paired CIs
   gate.py invariance run|gtest|batch ...              bit-identity scenarios, the spec-sampling G-test, batch band (P4)
   gate.py invariance batch --bytes --model M --tokens T [--groups 1,8] [--H 256 --R 1]   (C2)
                      a row alone == the same row in a batch, byte for byte (or --dirs A,B: any model's own dumps)
@@ -490,6 +492,8 @@ def cmd_quality(args):
     a = args.action
     if a == "reproduce-qb":
         return reproduce_qb(args.qb)
+    if a == "positions":
+        return quality_positions(args)
     engine = os.path.abspath(args.engine)
     out = os.path.abspath(args.out)
     data = os.path.abspath(args.data or os.path.join(out, "data"))
@@ -542,6 +546,22 @@ def cmd_quality(args):
                 json.dump(hashes, open(os.path.join(out, f"{n}.sha256.json"), "w"), indent=1)
                 shutil.rmtree(d)
     return summarize_dir(out, args.meta or args.tokens + ".json", ref0, quality_paths(args), args.title or "")
+
+
+def quality_positions(args):
+    """C1: the many-position gate of a registered set (positions.py), arms NAME=DUMP; pass = D10 on every arm (sets
+    with R1), else exit 0 after the report (an A/B: the CI decides)."""
+    import positions
+    if not args.set:
+        raise SystemExit("quality positions: --set NAME (" + ", ".join(positions.SETS) + ")")
+    arms = [a.split("=", 1) for a in args.arm]
+    over = dict(model=args.model, toks=args.tokens, r0=args.r0, r1=args.r1, first_row=args.first_row, P=args.P_set)
+    text, res = positions.run(args.set, arms, base=args.base, out=os.path.abspath(args.out), K=args.K, over=over)
+    print(text)
+    bad = [a for a, r in res["arms"].items() if "d10" in r and not r["d10"]["pass"]]
+    if bad:
+        print("D10 FAILS: " + ", ".join(bad))
+    return 1 if bad else 0
 
 
 def summarize_dir(out, meta_path, ref0, paths, title):
@@ -926,7 +946,15 @@ def main(argv=None):
     t.add_argument("--no-pin", action="store_true", help="qb: keep this interpreter's set (no stored-set pin)")
 
     q = sub.add_parser("quality")
-    q.add_argument("action", choices=("run", "score", "summarize", "reproduce-qb"))
+    q.add_argument("action", choices=("run", "score", "summarize", "reproduce-qb", "positions"))
+    q.add_argument("--set", help="positions: a registered set (gate/positions.py SETS)")
+    q.add_argument("--arm", action="append", default=[], help="positions: NAME=DUMP (repeat); the first is the base")
+    q.add_argument("--base", help="positions: the arm the paired CIs are against (default: the first)")
+    q.add_argument("--K", type=int, default=4096, help="positions: R0 top-K kept in the pack")
+    q.add_argument("--r0")
+    q.add_argument("--r1")
+    q.add_argument("--first-row", type=int)
+    q.add_argument("--P-set", type=int, help="positions, tail sets: the tail start")
     q.add_argument("--model")
     q.add_argument("--tokens", help="qb token file (make_tokens.py); its .json beside it gives the domains")
     q.add_argument("--meta")

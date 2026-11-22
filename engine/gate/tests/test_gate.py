@@ -202,5 +202,53 @@ class C2(unittest.TestCase):
         self.assertEqual(exact_lint.lint(ENGINE)[2], [])  # this tree is clean
 
 
+class C1(unittest.TestCase):
+    """quality gate v2 (gate.py quality positions) on a synthetic f32rows set: pack, cache, D10, EOT, paired CI."""
+    def test_positions_synthetic(self):
+        import positions
+        with tempfile.TemporaryDirectory() as d:
+            V, B, T, S = 64, 8, 40, 4
+            m = os.path.join(d, "model")
+            os.makedirs(m)
+            json.dump({"eos_token_id": [7]}, open(os.path.join(m, "config.json"), "w"))
+            r = np.random.default_rng(3)
+            seqs = r.integers(0, V, (B, T))
+            seqs[0, 4] = 7  # position 3 predicts an end-of-turn token
+            toks = os.path.join(d, "t.txt")
+            open(toks, "w").write(f"{B} {T}\n" + "\n".join(" ".join(map(str, q)) for q in seqs) + "\n")
+            n = B * (T // S)
+            r0 = rand_logits(n, V, 1)
+            files = {}
+            for seed, (name, scale) in enumerate((("r0", 0), ("r1", 0.05), ("base", 0.035), ("worse", 0.4))):
+                x = r0 + scale * rand_logits(n, V, 10 + seed, 1.0)
+                files[name] = os.path.join(d, name + ".bin")
+                x.astype(np.float32).tofile(files[name])
+            positions.SETS["synt"] = dict(model=m, toks=toks, form="f32rows", stride=S, r0=files["r0"], r1=files["r1"])
+            old = refcache.ROOT
+            refcache.ROOT = os.path.join(d, "cache")
+            try:
+                out = os.path.join(d, "out")
+                text, res = positions.run("synt", [("base", files["base"]), ("worse", files["worse"])], out=out, K=16,
+                                          log=lambda *a: None)
+                self.assertEqual(res["rows"], n)
+                self.assertEqual(res["eot_positions"] >= 1, True)
+                # coarse KL at K=16 of V=64 vs the full KL: a lower bound, close
+                full = criteria.score_block(r0, np.fromfile(files["base"], np.float32).reshape(n, V),
+                                            np.full(n, -1))["kl"]
+                self.assertLessEqual(res["arms"]["base"]["mean"], full.mean() + 1e-9)
+                self.assertGreater(res["arms"]["base"]["mean"], 0.5 * full.mean())
+                self.assertTrue(res["arms"]["base"]["d10"]["pass"], res["arms"]["base"]["d10"]["checks"])
+                self.assertFalse(res["arms"]["worse"]["d10"]["pass"])
+                self.assertGreater(res["arms"]["worse"]["ci95"][0], 0)  # worse than base, CI excludes 0
+                self.assertIn("D10", text)
+                # second run: pack and arm scores come from the caches
+                os.remove(files["r0"])
+                text2, res2 = positions.run("synt", [("base", files["base"])], out=out, K=16, log=lambda *a: None)
+                self.assertEqual(res2["arms"]["base"]["mean"], res["arms"]["base"]["mean"])
+            finally:
+                refcache.ROOT = old
+                positions.SETS.pop("synt", None)
+
+
 if __name__ == "__main__":
     unittest.main()
