@@ -341,6 +341,8 @@ constexpr double kBig = 1e18;
   X(FN_SPLIT_MULTI, Perf, None, Atoi, 32, "", -kBig, kBig, "Flash-Next multi-row split") \
   X(FN_GDN_PF, Perf, None, Atoi, 16, "", -kBig, kBig, "Flash-Next GDN prefill rows") \
   X(FN_GDN_R, Perf, None, Atoi, 4, "", -kBig, kBig, "Flash-Next GDN rows per threadgroup") \
+  X(QSA_UG2, Perf, None, Atoi, 0, "", 0, 1, "Flash-Next QSA union gather: qsa_ugather2 (16-byte copies, grid-stride over the tile's keys; kernels/model/qsa_ug.metal)") \
+  X(QSA_UG2_Y, Perf, None, Atoi, 1024, "", 32, 8192, "qsa_ugather2: keys in flight per tile and kv head (capped by what the tile can hold)") \
   X(FN_ROUTER_GEMM, Perf, None, Atoi, 64, "", -kBig, kBig, "Flash-Next router as a GEMM from this many rows") \
   X(FN_INJ_NORM, Perf, None, Atoi, 1, "", -kBig, kBig, "Flash-Next fused injection norm") \
   X(FN_FUSE_IPROJ, Perf, None, Atoi, 1, "", -kBig, kBig, "Flash-Next: QSA index projection fused into in_proj") \

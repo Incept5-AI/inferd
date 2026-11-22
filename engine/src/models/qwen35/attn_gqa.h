@@ -268,11 +268,20 @@ inline void Qwen35::encode_attn(Enc& e, Layer& ly, int T, int S, AttnArgs& aa) {
         e.groups(S3(n), S3(1024));
         struct { int ratio, max_blocks, ns, ns2, P, D, nu, cap; } ug{cfg.qsa_ratio, max_blocks, kv_ns(), qsa_ns2, qsa_P2,
                                                                     ly.dh, n, cap};
-        e.k(kv8 ? "qsa_ugather_kv8" : "qsa_ugather").buf(0, kc[ly.idx]).buf(1, vc[ly.idx]).buf(2, ks[ly.idx])
+        static const bool ug2 = knob::i(KN::QSA_UG2) != 0;
+        static const int ug2y = knob::i(KN::QSA_UG2_Y);
+        e.k(ug2 ? (kv8 ? "qsa_ugather2_kv8" : "qsa_ugather2") : kv8 ? "qsa_ugather_kv8" : "qsa_ugather").buf(0, kc[ly.idx]).buf(1, vc[ly.idx]).buf(2, ks[ly.idx])
             .buf(3, vs[ly.idx]).buf(4, qsa_gk).buf(5, qsa_gv).buf(6, qsa_gks).buf(7, qsa_gvs).buf(8, us).buf(9, ul)
             .buf(10, qsa_ulist).buf(11, qsa_ucnt).buf(12, io.block_table).buf(13, pos).buf(14, io.tseq).buf(15, qsa_gpos)
             .buf(16, qsa_gflag).buf(17, qsa_gmask).args(18, ug);
-        e.threads(S3(ly.dh / 4, tk, ly.hkv * n), S3(64, 4, 1));
+        if (ug2) {  // c23: 16-byte units, keys grid-strided; a tile holds <= rows x 4 K groups' tokens + its tail span
+          const int U = ly.dh * (kv8 ? 1 : 2) / 16, ty = 256 / U;
+          const int hold = std::min(tk, std::max(1, qsa_ulrows) * 4 * cfg.qsa_topk + 4 * cfg.qsa_ratio);
+          const int Y = (std::min(ug2y, hold) + ty - 1) / ty * ty;
+          e.threads(S3(U, Y, ly.hkv * n), S3(U, ty, 1));
+        } else {
+          e.threads(S3(ly.dh / 4, tk, ly.hkv * n), S3(64, 4, 1));
+        }
         e.k(iq ? "fn_q_pack_i8_g12" : "fn_q_pack_g12").buf(0, qbuf).buf(1, qsa_gq).buf(2, us).buf(3, ul).args(4, q2)
             .buf(5, qsa_gqs);
         e.groups(S3(ly.hkv * 48, n), S3(256));
