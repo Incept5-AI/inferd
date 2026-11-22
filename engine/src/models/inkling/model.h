@@ -87,12 +87,13 @@ struct Inkling {
     BufRef router, rbias;
     Experts w13, w2;
     Gate gq, gk, gv, gm;
-    struct Q8 { BufRef q, s; } Wq8, Wk8, Wv8, Wo8;  // INK_W8 & 1: 8-bit copies (the `fast` preset)
+    struct Q8 { BufRef q, s; } Wq8, Wk8, Wv8, Wo8;  // INK_W8 & 1: 8-bit copies (INK_W8=2 is in the `fast` preset; 3 is an opt-in)
   };
   std::vector<Layer> L;
   BufRef embed, embed_norm, final_norm, final_q, unembed, msgq;  // msgq f32 [nloop][4][D]
   // INK_W8 (an approximation, off in `exact`; the `fast` preset's Inkling option): 1 = 8-bit copies of the attention
-  // projections for steps of <= 8 rows (decode and verify; prefill keeps the bf16 GEMM), 2 = an 8-bit head, 3 = both.
+  // projections for steps of <= 8 rows (decode and verify; prefill keeps the bf16 GEMM), 2 = an 8-bit head (`fast`),
+  // 3 = both (a named opt-in: D10 fails on the median).
   // Symmetric int8, a half scale per 64 weights of a row, quantized at load (the bf16 tensors stay: prefill and the
   // drafter read them).
   const int w8 = getenv("INK_W8") ? atoi(getenv("INK_W8")) : 0;
@@ -280,7 +281,7 @@ struct Inkling {
         y.Wo8 = quant8(y.Wo, D, qcols);
       }
     if (w8 & 2) unembed8 = quant8(unembed, cfg.Vu, D);
-    fprintf(stderr, "inkling: INK_W8=%d (8-bit%s%s; an approximation, the `fast` preset)\n", w8,
+    fprintf(stderr, "inkling: INK_W8=%d (8-bit%s%s; an approximation: 2 is in `fast`, 3 a named opt-in)\n", w8,
             w8 & 1 ? " attention projections" : "", w8 & 2 ? " head" : "");
   }
   size_t kv_bytes_per_token_global() const { return (size_t)2 * 8 * cfg.Hkv * cfg.Dh * 2; }
