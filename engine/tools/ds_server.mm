@@ -24,6 +24,7 @@ struct Req {
   uint64_t id = 0;
   std::vector<int> prompt, out;
   std::vector<int> stop;
+  bool bad = false;  // ended by an invalid pick (non-finite logits): its state is not reused
   int max_tokens = 16, done_pref = 0;
   float temp = 0, top_p = 1;
   int top_k = 0;
@@ -103,7 +104,7 @@ int main(int argc, char** argv) {
       std::list<Cached> cache;
       uint64_t tick = 0;
       auto retire = [&](Req& r) {  // keep the sequence (and its prompt-end snapshot) for the next turn, LRU-bounded
-        if (r.seq && r.snap && cache_n > 0) {
+        if (r.seq && r.snap && cache_n > 0 && !r.bad) {
           cache.push_back(Cached{std::move(r.seq), std::move(r.snap), ++tick});
           while ((int)cache.size() > cache_n) {
             auto lru = std::min_element(cache.begin(), cache.end(), [](const Cached& a, const Cached& b) { return a.used < b.used; });
@@ -215,6 +216,12 @@ int main(int argc, char** argv) {
         if (running.empty()) continue;
         // emit one generated token of r (stop ids and max_tokens end it)
         auto emit = [&](Req& r, int t) {
+          if (t < 0 || t >= m.V) {  // an all-NaN row argmaxes to -1: end this request, never feed the id back (Engram tmap[-1])
+            fprintf(stderr, "ds_server: request %llu: invalid token %d after %zu (non-finite logits); ended\n", (unsigned long long)r.id, t, r.out.size());
+            r.bad = true; r.finished = true;
+            done(r, "error: invalid token (non-finite logits)");
+            return;
+          }
           r.out.push_back(t);
           const bool stop = std::find(r.stop.begin(), r.stop.end(), t) != r.stop.end();
           if (!stop) {  // a stop id is not a token of the reply: it goes in the done event (as tools/server.mm)
