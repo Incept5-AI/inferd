@@ -213,12 +213,21 @@ struct DsDraft {
       e.k("ds_router_topk").buf(0, m.rlog).buf(1, y.gb).buf(2, m.ridx).buf(3, m.rw).args(4, ra);
       e.groups(MTLSizeMake(W, 1, 1), MTLSizeMake(32, 1, 1));
       m.fq8(e, m.xn, m.xq, (size_t)W * H);
-      mx_gather_qmv(g, e, m.xq, H, y.w1, rowof3, m.ridx, m.g1, RK, m.dummy);
-      mx_gather_qmv(g, e, m.xq, H, y.w3, rowof3, m.ridx, m.u3, RK, m.dummy);
+      BufRef plan;
+      if (m.xqmv_rows > 0 && y.w1.bits == 4) {  // each expert once for the block's rows that picked it
+        plan = m.tmp(ds_xplan_ints(RK) * 4);
+        ds_xplan_run(e, m.ridx, plan, RK);
+        ds_xqmv_run(e, m.xq, y.w1, plan, m.g1, RK, K);
+        ds_xqmv_run(e, m.xq, y.w3, plan, m.u3, RK, K);
+      } else {
+        mx_gather_qmv(g, e, m.xq, H, y.w1, rowof3, m.ridx, m.g1, RK, m.dummy);
+        mx_gather_qmv(g, e, m.xq, H, y.w3, rowof3, m.ridx, m.u3, RK, m.dummy);
+      }
       e.k("ds_swiglu_w").buf(0, m.g1).buf(1, m.u3).buf(2, m.act).buf(3, m.rw).buf(4, m.iota).args(5, swa);
       e.threads(MTLSizeMake(I, RK, 1), MTLSizeMake(256, 1, 1));
       m.fq8(e, m.act, m.act, (size_t)RK * I);
-      mx_gather_qmv(g, e, m.act, I, y.w2, m.iota, m.ridx, m.dn, RK, m.dummy);
+      if (plan.buf) ds_xqmv_run(e, m.act, y.w2, plan, m.dn, RK, 1);
+      else mx_gather_qmv(g, e, m.act, I, y.w2, m.iota, m.ridx, m.dn, RK, m.dummy);
       ds_run_lin(g, e, m.xq, y.s1, m.sg, W);
       ds_run_lin(g, e, m.xq, y.s3, m.su, W);
       e.k("ds_swiglu").buf(0, m.sg).buf(1, m.su).buf(2, m.sa).args(3, swa);
