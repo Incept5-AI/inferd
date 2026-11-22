@@ -306,7 +306,9 @@ inline void mx_gather_qmv(Gpu& g, Enc& e, const BufRef& x, int ldx, const MxExpe
   char name[128];
   const bool fast = route::RoutePolicy::mx_qmv_fast(W.N, W.K, W.bits);
   static const int gq = knob::i(KN::DS_GQMV);  // ds_gqmv: MLX's arithmetic, loads first (RPS * 10 + NSG; 1 = 42)
-  if (gq > 0 && W.bits == 4 && std::string(W.mode()) == "mxfp4" && ((W.K == 5120 && fast) || (W.K == 2304 && !fast))) {
+  // DS_GQMV_K (env, timing while config.h is frozen): only the projection with this K (5120 gate/up, 2304 down)
+  static const int gqk = getenv("DS_GQMV_K") ? atoi(getenv("DS_GQMV_K")) : 0;
+  if (gq > 0 && (gqk == 0 || gqk == W.K) && W.bits == 4 && std::string(W.mode()) == "mxfp4" && ((W.K == 5120 && fast) || (W.K == 2304 && !fast))) {
     const int rps = gq == 1 ? 4 : gq / 10, nsg = gq == 1 ? 2 : gq % 10;
     if (rps > 0 && nsg > 0 && W.N % (rps * nsg) == 0) {
       snprintf(name, sizeof name, "ds_gqmv_k%d_r%d_s%d", W.K, rps, nsg);
