@@ -294,8 +294,17 @@ int main(int argc, char** argv) {
   if (cmd == "bench" && argc >= 7) {
     auto seqs0 = read_toks(argv[3]);
     const int ntok = atoi(argv[4]), chunk = atoi(argv[5]), warm = 4;
-    std::vector<int> Bs;
-    for (const char* p = argv[6]; *p;) { Bs.push_back(atoi(p)); while (*p && *p != ',') p++; if (*p) p++; }
+    // BLIST entries: B (the first B sequences) or 1@k (B=1 on sequence k alone: the batch-invariance check, its tokens
+    // must equal row k of a larger B's file); files OUT.B<b>.txt / OUT.B1s<k>.txt.
+    std::vector<int> Bs, Bseq;
+    for (const char* p = argv[6]; *p;) {
+      Bs.push_back(atoi(p));
+      const char* at = p;
+      while (*at && *at != ',' && *at != '@') at++;
+      Bseq.push_back(*at == '@' ? atoi(at + 1) : -1);
+      while (*p && *p != ',') p++;
+      if (*p) p++;
+    }
     int maxB = 0;
     for (int b : Bs) maxB = std::max(maxB, b);
     if ((int)seqs0.size() < maxB) {  // fewer sequences than rows: repeat them (same text, separate caches)
@@ -343,8 +352,10 @@ int main(int argc, char** argv) {
       printf("pprof rows=%d total %.2f ms isolated (%.0f tok/s if serial)\n", n, tot, n / tot * 1e3);
       delete pm, delete hm;
     }
-    for (int B : Bs) {
+    for (size_t bi = 0; bi < Bs.size(); bi++) {
+      const int B = Bs[bi], only = Bseq[bi];
       auto seqs = seqs0;
+      if (only >= 0) seqs[0] = seqs0[only];
       std::vector<std::vector<int>> gen(B);
       double pf0 = 0;
       for (int s = 0; s < B; s++) {
@@ -439,7 +450,7 @@ int main(int argc, char** argv) {
         delete pm, delete hm;
       }
       if (argc >= 8) {
-        FILE* f = fopen((std::string(argv[7]) + ".B" + std::to_string(B) + ".txt").c_str(), "w");
+        FILE* f = fopen((std::string(argv[7]) + ".B" + std::to_string(B) + (only >= 0 ? "s" + std::to_string(only) : "") + ".txt").c_str(), "w");
         for (auto& v : gen) {
           for (int x : v) fprintf(f, "%d ", x);
           fprintf(f, "\n");
