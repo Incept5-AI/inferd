@@ -159,6 +159,8 @@ int main(int argc, char** argv) {
           e.k("hc_inject").buf(0, hx).buf(1, out).buf(2, injw).args(3, ma); e.threads(S3(32, 1), S3(32)); }; bytes = 0; }
       else if (c == "hcnd4") { f = [&](Enc& e, Lw& l) { hcnd(e, l, "hc_nd4", 1); }; bytes = hd_b * 1.125 / 2 / 1.0625; }
       else if (c == "hcum4") { f = [&](Enc& e, Lw& l) { hcum(e, l, "hc_um4", 1); }; bytes = hu_b * 1.125 / 2 / 1.0625; }
+      else if (c == "hc4r2" || c == "hc4r4") { const int r = c.back() - '0'; f = [&, r](Enc& e, Lw& l) {
+          hcnd(e, l, r == 2 ? "hc_nd4_r2" : "hc_nd4_r4", r); hcum(e, l, r == 2 ? "hc_um4_r2" : "hc_um4_r4", r); }; bytes = (hd_b + hu_b) * 1.125 / 2 / 1.0625; }
       else if (c == "hc4") { f = [&](Enc& e, Lw& l) { hcnd(e, l, "hc_nd4", 1); hcum(e, l, "hc_um4", 1); }; bytes = (hd_b + hu_b) * 1.125 / 2 / 1.0625; }
       else if (c == "hcndx") { f = [&](Enc& e, Lw& l) { hcnd(e, l, "hc_ndx8", 1); }; bytes = hd_b; }
       else if (c == "hcumx") { f = [&](Enc& e, Lw& l) { hcum(e, l, "hc_umx8", 1); }; bytes = hu_b; }
