@@ -630,7 +630,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   spec::TreeRows tree_rows() const override { return {io.rpos, io.tpar, io.tdep, io.tanc}; }
   void linear(Enc& e, const BufRef& A, const QLinear& W, const BufRef& C, int M, int mode) override { gemm(e, A, W, C, M, mode); }
   void norm(Enc& e, const BufRef& in, const BufRef& w, const BufRef& out, int rows, int D) override { rmsnorm(e, in, w, out, rows, D, D, D); }
-  void prepare_linears(const std::vector<QLinear*>& ws) override { lin.flip(ws); }
+  void prepare_linears(const std::vector<QLinear*>& ws) override { lin.flip(ws); if (!lin.use_w4a8) lin.tile(ws); }
   void reserve_scratch(int K) override { lin.reserve_a8(K); }
   void enable_spec(const std::vector<int>& layers, int block, int rows = 0) override {
     if (!tape_x.empty() || hcap.buf) return;  // already allocated (the server does it before sizing the KV pool)
