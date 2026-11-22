@@ -20,22 +20,14 @@
 #include "../../dsv41_model.h"
 
 // Cost-priced depth (DS_DSPARK_AUTO): k in [0, K] maximising E(k) / T(k), where E(k) = 1 + sum_{j<=k} prod_{i<=j} a_i
-// (a_i = observed rate of draft i being accepted given drafts 1..i-1 were, centred on the pooled rate; exponential forgetting) and
+// (a_i = observed rate of draft i being accepted given drafts 1..i-1 were; Beta(3, 1) prior, exponential forgetting) and
 // T(k) = the measured mean round time with k drafts (draft pass included for k > 0; seeded from k = 0 plus a per-row
 // guess until measured). Rounds that verify k drafts update a_1..a_k only up to the first rejection. Only the number of
 // verify rows changes: the output is the target's own greedy tokens whatever k is.
 struct DsDepth {
   static constexpr int KM = 8;
   double hit[KM + 1] = {}, tot[KM + 1] = {}, t[KM + 1] = {}, tn[KM + 1] = {};
-  int zero_run = 0;  // rounds in a row without drafts
-  // 22 Nov, ported from the Inkling lane (its InkDepth, measured on the M6: 16k auto 30.4 -> 32.7, best fixed K
-  // 32.6-33.5). Each position's rate is centred on the POOLED per-draft rate (strength 8) instead of a fixed Beta(3, 1):
-  // a depth seen only in probes read as 0.61 where fixed-K runs showed 0.9. The pool starts at 0.5.
-  double ph = 0, pt = 0;
-  double rate(int j) const {
-    const double a = (ph + 1) / (pt + 2);
-    return (hit[j] + 8 * a) / (tot[j] + 8);
-  }
+  int zero_run = 0;  // rounds in a row without drafts: re-probe at K after 8 (acceptance is only seen when drafting)
   // Round time with k drafts: measured if this k has been run, else a line a + b k through the measured points
   // (least squares over every measured k; one point: b = 0.2 a, about a verify row's share of a B=1 step).
   double tmodel(int k) const {
@@ -48,33 +40,22 @@ struct DsDepth {
     else { b = (n * skt - sk * st) / (n * skk - sk * sk); a = (st - b * sk) / n; if (b < 0) b = 0; }
     return std::max(1e-4, a + b * k);
   }
-  // Every 8th round probes the best k's neighbour (up, then down), so both neighbours' round times are measured rather
-  // than extrapolated. After probe_every rounds without drafts, re-probe at 2 drafts (not K: a K-deep probe costs a
-  // whole K+1-row verify); the interval doubles (8 .. 64) while re-probes accept less than one draft.
-  mutable int nround = 0;
-  int probe_every = 8;
   int choose(int K) const {
-    if (zero_run >= probe_every) return std::min(K, 2);
+    if (zero_run >= 8) return K;
     double best = -1; int bk = K;
     for (int k = 0; k <= K; k++) {
       double e = 1, pr = 1;
-      for (int j = 1; j <= k; j++) { pr *= rate(j); e += pr; }
+      for (int j = 1; j <= k; j++) { pr *= (hit[j] + 3) / (tot[j] + 4); e += pr; }
       const double v = e / tmodel(k);
       if (v > best) { best = v; bk = k; }
     }
-    const int phase = nround++ % 16;
-    if (phase == 7) return std::min(K, bk + 1);
-    if (phase == 15) return std::max(bk > 1 ? 1 : 0, bk - 1);
     return bk;
   }
   void update(int k, int a, double sec) {
     const double f = 0.98;  // forget: ~50 rounds
     for (int j = 1; j <= k; j++) { hit[j] *= f; tot[j] *= f; }
     for (int j = 1; j <= std::min(a + 1, k); j++) { tot[j] += 1; hit[j] += j <= a; }
-    if (k) { ph = ph * f + a; pt = pt * f + std::min(a + 1, k); }
-    // outlier-robust: a slow round (an Engram miss, a preempting process) moves the estimate by 0.1, a fast one by 0.5
-    t[k] = tn[k] > 0 ? (sec < t[k] ? 0.5 * t[k] + 0.5 * sec : 0.9 * t[k] + 0.1 * sec) : sec; tn[k] += 1;
-    if (k && zero_run >= probe_every) probe_every = a >= 1 ? 8 : std::min(64, probe_every * 2);
+    t[k] = tn[k] > 0 ? 0.8 * t[k] + 0.2 * sec : sec; tn[k] += 1;
     zero_run = k == 0 ? zero_run + 1 : 0;
   }
 };
