@@ -1085,6 +1085,148 @@ kernel void g5s_idx_top2(device const float* sc [[buffer(0)]], device uchar* sel
       if (g5_key16(s[p]) == T) { o[p] = 1; before++; }
 }
 
+// Multi-threadgroup top-512 select emitting LatentMqaDecode's key list directly (refactor P19i, G5_TOPK_ML): the same
+// windows as g5s_idx_top2 (the 512 largest 16-bit keys; ties == T in window order) and the same list as g5_lmqa_keys
+// (ascending selected windows, then the partial one), in three launches over chunks of 1,024 windows (no mask, no
+// rescan, no cross-threadgroup handoff inside a launch): g5_tk_hi histograms the high byte of each chunk, g5_tk_lo
+// sums them to the boundary bin b1 and histograms the low byte of that chunk's keys in b1, g5_tk_emit sums both to the
+// threshold T and to this chunk's list offset (keys > T and the ties before it, from the histograms of the earlier
+// chunks) and writes its windows in order. Counts are integers, so every sum is exact and order-free. Rows with pos <
+// 2048 are dense (count -1); rows with <= 512 complete windows take them all. hist [R][nch][256] uint (nch = the
+// buffer's chunk stride). grid (live chunks, R), 256 threads, each owning 4 consecutive windows of its chunk.
+constant constexpr int kTkCh = 1024;
+struct G5Tk { int nch, lstride; };
+static inline void g5_tk_bin(threadgroup uint* cnt, threadgroup uint* sh, uint start_above, uint tid) {
+  // the bin holding the 512th key from the top, and the keys in higher bins (+ start_above)
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid == 0) {
+    uint above = start_above, b = 255;
+    for (;; b--) { const uint c = cnt[b]; if (above + c >= 512 || b == 0) break; above += c; }
+    sh[0] = b; sh[1] = above;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+kernel void g5_tk_hi(device const float* sc [[buffer(0)]], device uint* h1 [[buffer(1)]],
+                     device const int* rp [[buffer(2)]], constant G5Step& a [[buffer(3)]], constant G5Tk& t [[buffer(4)]],
+                     uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+  const int r = tg.y, c = tg.x, pos = rp[r], nc = min((pos + 1) / 4, a.capP);
+  if (pos < 2048 || nc <= 512 || c * kTkCh >= nc) return;
+  threadgroup atomic_uint h[256];
+  atomic_store_explicit(&h[tid], 0u, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  device const float* s = sc + (size_t)r * a.capP;
+  for (int i = 0; i < 4; i++) {
+    const int p = c * kTkCh + i * 256 + tid;
+    if (p < nc) atomic_fetch_add_explicit(&h[g5_key16(s[p]) >> 8], 1u, memory_order_relaxed);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  h1[((size_t)r * t.nch + c) * 256 + tid] = atomic_load_explicit(&h[tid], memory_order_relaxed);
+}
+kernel void g5_tk_lo(device const float* sc [[buffer(0)]], device const uint* h1 [[buffer(1)]], device uint* h2 [[buffer(2)]],
+                     device const int* rp [[buffer(3)]], constant G5Step& a [[buffer(4)]], constant G5Tk& t [[buffer(5)]],
+                     uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+  const int r = tg.y, c = tg.x, pos = rp[r], nc = min((pos + 1) / 4, a.capP);
+  if (pos < 2048 || nc <= 512 || c * kTkCh >= nc) return;
+  const int nch = (nc + kTkCh - 1) / kTkCh;
+  threadgroup uint cnt[256], sh[2];
+  threadgroup atomic_uint h[256];
+  uint v = 0;
+  for (int i = 0; i < nch; i++) v += h1[((size_t)r * t.nch + i) * 256 + tid];
+  cnt[tid] = v;
+  atomic_store_explicit(&h[tid], 0u, memory_order_relaxed);
+  g5_tk_bin(cnt, sh, 0, tid);
+  const uint b1 = sh[0];
+  device const float* s = sc + (size_t)r * a.capP;
+  for (int i = 0; i < 4; i++) {
+    const int p = c * kTkCh + i * 256 + tid;
+    if (p < nc) {
+      const uint k = g5_key16(s[p]);
+      if ((k >> 8) == b1) atomic_fetch_add_explicit(&h[k & 255u], 1u, memory_order_relaxed);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  h2[((size_t)r * t.nch + c) * 256 + tid] = atomic_load_explicit(&h[tid], memory_order_relaxed);
+}
+kernel void g5_tk_emit(device const float* sc [[buffer(0)]], device const uint* h1 [[buffer(1)]],
+                       device const uint* h2 [[buffer(2)]], device const int* rs [[buffer(3)]],
+                       device const int* rp [[buffer(4)]], device const G5Seq* sq [[buffer(5)]],
+                       constant G5Step& a [[buffer(6)]], constant G5Tk& t [[buffer(7)]], device int* list [[buffer(8)]],
+                       device int* count [[buffer(9)]], device int* rseq [[buffer(10)]],
+                       uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                       uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+  const int r = tg.y, c = tg.x, pos = rp[r];
+  if (c == 0 && tid == 0) rseq[r] = sq[rs[r]].slot;
+  if (pos < 2048) {
+    if (c == 0 && tid == 0) count[r] = -1;
+    return;
+  }
+  const int nc = min((pos + 1) / 4, a.capP), lastw = pos / 4, part = (pos + 1) / 4 <= lastw ? 1 : 0;
+  device int* lr = list + (size_t)r * t.lstride;
+  const int nsel = min(nc, 512);
+  if (c == 0 && tid == 0) {
+    if (part && nsel < t.lstride) lr[nsel] = lastw;
+    count[r] = min(nsel + part, t.lstride) * 4 - (3 - pos % 4);
+  }
+  if (c * kTkCh >= nc) return;
+  const int w0 = c * kTkCh + 4 * (int)tid;
+  if (nc <= 512) {  // every complete window
+    for (int i = 0; i < 4; i++) if (w0 + i < nc) lr[w0 + i] = w0 + i;
+    return;
+  }
+  const int nch = (nc + kTkCh - 1) / kTkCh;
+  threadgroup uint cnt[256], sh[2];
+  threadgroup uint red[3][8];
+  uint v = 0;
+  for (int i = 0; i < nch; i++) v += h1[((size_t)r * t.nch + i) * 256 + tid];
+  cnt[tid] = v;
+  g5_tk_bin(cnt, sh, 0, tid);
+  const uint b1 = sh[0], above1 = sh[1];
+  v = 0;
+  for (int i = 0; i < nch; i++) v += h2[((size_t)r * t.nch + i) * 256 + tid];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  cnt[tid] = v;
+  g5_tk_bin(cnt, sh, above1, tid);
+  const uint lo = sh[0], T = (b1 << 8) | lo, need = 512 - sh[1];
+  // this chunk's offset: keys > T and ties == T in the chunks before it
+  uint gt = 0, ti = 0;
+  for (int i = 0; i < c; i++) {
+    const size_t o = ((size_t)r * t.nch + i) * 256 + tid;
+    gt += (tid > b1 ? h1[o] : 0u) + (tid > lo ? h2[o] : 0u);
+    ti += tid == lo ? h2[o] : 0u;
+  }
+  // this thread's windows and the counts before it inside the chunk
+  device const float* s = sc + (size_t)r * a.capP;
+  uint kk[4], mgt = 0, mti = 0;
+  for (int i = 0; i < 4; i++) {
+    kk[i] = w0 + i < nc ? g5_key16(s[w0 + i]) : 0u;
+    const bool ok = w0 + i < nc;
+    mgt += ok && kk[i] > T;
+    mti += ok && kk[i] == T;
+  }
+  const uint xg = simd_prefix_exclusive_sum(mgt), xt = simd_prefix_exclusive_sum(mti);
+  const uint sgt = simd_sum(gt), sti = simd_sum(ti), smg = simd_sum(mgt), smt = simd_sum(mti);
+  if (lane == 0) { red[0][sg] = sgt + 0u; red[1][sg] = smg; red[2][sg] = smt; }
+  threadgroup uint red_ti[8];
+  if (lane == 0) red_ti[sg] = sti;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  uint gt_before = 0, ti_before = 0, bg = xg, bt = xt;
+  for (int i = 0; i < 8; i++) {
+    gt_before += red[0][i];
+    ti_before += red_ti[i];
+    if (i < (int)sg) { bg += red[1][i]; bt += red[2][i]; }
+  }
+  // ties allowed in this chunk: need - ties before (as many as fit)
+  const uint tie_left = need > ti_before ? need - ti_before : 0u;
+  uint idx = gt_before + min(ti_before, need) + bg + min(bt, tie_left);
+  uint tseen = bt;
+  for (int i = 0; i < 4; i++) {
+    if (w0 + i >= nc) break;
+    bool take = kk[i] > T;
+    if (kk[i] == T) { take = tseen < tie_left; tseen++; }
+    if (take) { if ((int)idx < t.lstride) lr[idx] = w0 + i; idx++; }
+  }
+}
+
 // Router logits for prefill-sized steps: one threadgroup per 16 rows, one thread per expert (E <= 512 threads), the
 // rows' activations staged 256 at a time in threadgroup memory (fp32), each expert's fp32 weights read once per tile
 // as float4: logits[r][e] = sum_i x[r][i] * W[e][i] in fp32 (g5_router read every weight row once per token row:

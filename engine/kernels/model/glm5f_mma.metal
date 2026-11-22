@@ -148,6 +148,8 @@ template [[host_name("g5s_mla_mma16pl")]] kernel void g5s_mla_mma<16, true, true
 // in head order, stored as bf16. Rows of a tile must share a slot (a ragged step's rows of one sequence are
 // contiguous); a mixed tile takes the scalar path. Pools past a row's (pos + 1) / 4 are left unwritten (as
 // g5s_idx_score). grid (ceil(capP / 32), ceil(R / 4)), 128 threads (4 simdgroups).
+// FB = false (g5s_idx_mma_nofb, refactor P19i): tiles that would take the scalar fallback are left to g5s_idx_dec.
+template <bool FB>
 kernel void g5s_idx_mma(device const bfloat* q [[buffer(0)]], device const bfloat* pool [[buffer(1)]],
                         device const bfloat* w [[buffer(2)]], device float* sc [[buffer(3)]],
                         device const int* rs [[buffer(4)]], device const int* rp [[buffer(5)]],
@@ -164,6 +166,7 @@ kernel void g5s_idx_mma(device const bfloat* q [[buffer(0)]], device const bfloa
   lim = min(lim, a.capP);
   if (p0 >= lim) return;
   if (!same || nr < RT || p0 + PT > a.capP) {  // scalar fallback (edges, mixed tiles)
+    if (!FB) return;
     for (int j = tid; j < RT * PT; j += 128) {
       const int i = j / PT, p = p0 + j % PT, r = r0 + i;
       if (i >= nr || p >= min((rp[r] + 1) / 4, a.capP)) continue;
@@ -206,3 +209,79 @@ kernel void g5s_idx_mma(device const bfloat* q [[buffer(0)]], device const bfloa
     }
   }
 }
+template [[host_name("g5s_idx_mma")]] kernel void g5s_idx_mma<true>(device const bfloat*, device const bfloat*,
+    device const bfloat*, device float*, device const int*, device const int*, device const G5Seq*, constant G5Step&, uint2, uint);
+template [[host_name("g5s_idx_mma_nofb")]] kernel void g5s_idx_mma<false>(device const bfloat*, device const bfloat*,
+    device const bfloat*, device float*, device const int*, device const int*, device const G5Seq*, constant G5Step&, uint2, uint);
+
+// Decode-sized index scores (refactor P19i, G5_IDX_DEC): exactly the (row, pool) values g5s_idx_mma's scalar fallback
+// computes, with its expressions in its order (d over k ascending, then the head sum in head order), so the bits are
+// the same; but one threadgroup per (row, 32 x NPL pools) with 1,024 threads = 32 heads (simdgroups) x 32 lanes, each
+// lane NPL consecutive pools (one broadcast q load and NPL-wide pool loads per k step), the row's q ([32][128]) and the
+// pool tile (transposed, [k][pool], KC k values at a time) staged in threadgroup memory. The fallback ran 32 of 128
+// threads, each reading 32 x 128 q values and its pool row from device memory. skip = 1: the tiles g5s_idx_mma handles
+// on the tensor units (a full 4-row group of one slot, p0 + 32 <= capP, per 32-pool tile) are left to it
+// (g5s_idx_mma_nofb then runs beside this kernel), so every tile has the bits it had.
+// grid (ceil(live pools / (32 NPL)), R), 1,024 threads.
+template <int NPL>
+kernel void g5s_idx_dec(device const bfloat* q [[buffer(0)]], device const bfloat* pool [[buffer(1)]],
+                        device const bfloat* w [[buffer(2)]], device float* sc [[buffer(3)]],
+                        device const int* rs [[buffer(4)]], device const int* rp [[buffer(5)]],
+                        device const G5Seq* sq [[buffer(6)]], constant G5Step& a [[buffer(7)]],
+                        constant int& skip [[buffer(8)]], uint2 tg [[threadgroup_position_in_grid]],
+                        uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                        uint sg [[simdgroup_index_in_threadgroup]]) {
+  constexpr int PT = 32 * NPL, KC = NPL >= 4 ? 64 : 128;
+  const int r = tg.y, p0 = tg.x * PT;
+  const int lim = min((rp[r] + 1) / 4, a.capP);
+  if (p0 >= lim) return;
+  bool mma_row = false;  // this row's 4-row group takes g5s_idx_mma's tensor-op tiles (those with p + 32 <= capP)
+  if (skip) {
+    const int g0 = r & ~3, nr = min(4, a.R - g0);
+    mma_row = nr == 4;
+    for (int i = 1; i < nr; i++) mma_row = mma_row && rs[g0 + i] == rs[g0];
+    if (mma_row && p0 + PT <= a.capP) return;
+  }
+  threadgroup bfloat qs[32 * 128];
+  threadgroup float kbuf[32 * PT > KC * PT / 2 ? 32 * PT : KC * PT / 2];  // the pool tile (bf16), then the dot products
+  threadgroup bfloat* ks = (threadgroup bfloat*)kbuf;
+  device const bfloat* qr = q + (size_t)r * 4096;
+  for (int i = tid; i < 32 * 128; i += 1024) qs[i] = qr[i];
+  device const bfloat* pk = pool + ((size_t)sq[rs[r]].slot * a.capP + p0) * 128;
+  const int h = sg, j0 = lane * NPL;
+  float d[NPL];
+  for (int n = 0; n < NPL; n++) d[n] = 0.f;
+  for (int k0 = 0; k0 < 128; k0 += KC) {
+    for (int i = tid; i < PT * KC; i += 1024) {
+      const int j = i / KC, k = i % KC;
+      ks[k * PT + j] = p0 + j < lim ? pk[(size_t)j * 128 + k0 + k] : bfloat(0.f);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int k = 0; k < KC; k++) {
+      const float qv = float(qs[h * 128 + k0 + k]);
+      for (int n = 0; n < NPL; n++) d[n] += qv * float(ks[k * PT + j0 + n]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  threadgroup float* ds = kbuf;  // [32 heads][PT]
+  for (int n = 0; n < NPL; n++) ds[h * PT + j0 + n] = d[n];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid < PT) {
+    const int p = p0 + tid;
+    const bool mine = !(mma_row && (p & ~31) + 32 <= a.capP);
+    if (p < lim && mine) {
+      float tot = 0.f;
+      for (int hh = 0; hh < 32; hh++) {
+        const float wv = float(bfloat(float(w[(size_t)r * 32 + hh]) * a.eps));
+        tot += float(bfloat(wv * max(float(bfloat(ds[hh * PT + tid])), 0.f)));
+      }
+      sc[(size_t)r * a.capP + p] = float(bfloat(tot));
+    }
+  }
+}
+template [[host_name("g5s_idx_dec1")]] kernel void g5s_idx_dec<1>(device const bfloat*, device const bfloat*, device const bfloat*,
+    device float*, device const int*, device const int*, device const G5Seq*, constant G5Step&, constant int&, uint2, uint, uint, uint);
+template [[host_name("g5s_idx_dec2")]] kernel void g5s_idx_dec<2>(device const bfloat*, device const bfloat*, device const bfloat*,
+    device float*, device const int*, device const int*, device const G5Seq*, constant G5Step&, constant int&, uint2, uint, uint, uint);
+template [[host_name("g5s_idx_dec4")]] kernel void g5s_idx_dec<4>(device const bfloat*, device const bfloat*, device const bfloat*,
+    device float*, device const int*, device const int*, device const G5Seq*, constant G5Step&, constant int&, uint2, uint, uint, uint);

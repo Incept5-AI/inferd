@@ -213,6 +213,13 @@ struct G5Engine {
   size_t pool_i = 0;
   int pp = 0;
   unsigned npipe = 0;
+  // g5s_idx_dec's pools a lane (1, 2 or 4; same bits). Laptop (M5 Max) per layer: 4 at <= 8k pool-rows (16k B=1:
+  // 17.6 us vs 24.5 at 2), else 2 (128k B=1: 65 vs 80 at 4; 16k B=8: 55 vs 69). G5_IDX_NPL overrides.
+  int idx_dec_npl(int livP, int R) const {
+    static const int env = knob::i(KN::G5_IDX_NPL);
+    if (env == 1 || env == 2 || env == 4) return env;
+    return (long)livP * R <= 8192 ? 4 : 2;
+  }
   BufRef sb(size_t bytes) {
     bytes = std::max<size_t>(bytes, 16);
     if (pool_i == pool[pp].size()) { pool[pp].push_back({}); pool_sz[pp].push_back(0); }
@@ -280,6 +287,8 @@ struct G5Engine {
            iqb = sb((size_t)R * 4096 * 2), ikr = sb((size_t)R * 128 * 2), ikn = sb((size_t)R * 128 * 2),
            igs = sb((size_t)R * 128 * 2), iwb = sb((size_t)R * 32 * 2),
            isc = sb(any_long ? (size_t)R * capP * 4 : 16), isel = sb(any_long ? (size_t)R * capP : 16);
+    // P19i: live pools (grids sized by the step's largest position, not capP) and the multi-launch select's histograms.
+    const int nchP = (capP + 1023) / 1024;
     // LatentMqaDecode (decode-sized steps; fixed sizes so the pool keeps its order): key lists, counts, row slots, the
     // plan (bits do not depend on max_keys: extra chunks add exactly 0) and its partials scratch.
     int maxpos = 0;
@@ -288,6 +297,11 @@ struct G5Engine {
     const ops::LmqaPlan lm_plan = use_lmqa ? lmqa->plan(R, std::min(maxpos + 1, 4 * kLmqaWins)) : ops::LmqaPlan{};
     BufRef lm_list = sb(use_lmqa ? (size_t)R * kLmqaWins * 4 : 16), lm_count = sb((size_t)R * 4), lm_rseq = sb((size_t)R * 4),
            lm_scr = sb(use_lmqa ? lm_plan.scratch_bytes : 16);
+    static const bool tk_ml_on = knob::i(KN::G5_TOPK_ML) && !knob::present(KN::G5_OLD_ATTN);
+    const bool tk_ml = use_lmqa && tk_ml_on;  // P19i: select + key list in g5_tk_hi / lo / emit
+    const int livP = std::max(1, std::min((maxpos + 1) / 4, capP)), livCh = (livP + 1023) / 1024;
+    BufRef tk_h1 = sb(tk_ml && any_long ? (size_t)R * nchP * 1024 : 16), tk_h2 = sb(tk_ml && any_long ? (size_t)R * nchP * 1024 : 16);
+    struct { int nch, lstride; } tkargs{nchP, kLmqaWins};
     const int I = std::max(m.inter, m.moe_inter), E = m.E, K = m.topk, MI = m.moe_inter;
     // Decode-sized steps run the routed experts on the GPU (no host sync, each unique expert's weights read once per
     // step); prefill-sized steps group rows by expert on the host (one GEMM per expert).
@@ -465,14 +479,35 @@ struct G5Engine {
             G5Step ss = st;
             ss.eps = 1.f / std::sqrt(32.f) / std::sqrt(128.f);
             static const bool idx_mma = !knob::present(KN::G5_IDX_SCALAR);
-            if (on("idx") && idx_mma) {  // tensor-op scores: 4 rows x 32 pools a threadgroup
+            static const bool idx_dec = knob::i(KN::G5_IDX_DEC);
+            if (on("idx") && idx_mma && idx_dec && R < 64) {  // P19i: fallback tiles on g5s_idx_dec (same bits)
+              bool any_mma = false;  // g5s_idx_mma's tensor-op tiles: a full 4-row group of one sequence
+              for (int g0 = 0; g0 + 4 <= R && !any_mma; g0 += 4) {
+                const int* rsv = rs.ptr<int>();
+                any_mma = rsv[g0] == rsv[g0 + 1] && rsv[g0] == rsv[g0 + 2] && rsv[g0] == rsv[g0 + 3];
+              }
+              if (any_mma) {
+                e.k("g5s_idx_mma_nofb").buf(0, iqb).buf(1, pools[li]).buf(2, iwb).buf(3, isc).buf(4, rs).buf(5, rp).buf(6, sq).args(7, ss);
+                e.groups(S3((livP + 31) / 32, (R + 3) / 4), S3(128));
+              }
+              const int skip = any_mma ? 1 : 0, npl = idx_dec_npl(livP, R);
+              char nm[16];
+              snprintf(nm, sizeof nm, "g5s_idx_dec%d", npl);
+              e.k(nm).buf(0, iqb).buf(1, pools[li]).buf(2, iwb).buf(3, isc).buf(4, rs).buf(5, rp).buf(6, sq).args(7, ss).args(8, skip);
+              e.groups(S3((livP + 32 * npl - 1) / (32 * npl), R), S3(1024));
+            } else if (on("idx") && idx_mma) {  // tensor-op scores: 4 rows x 32 pools a threadgroup
               e.k("g5s_idx_mma").buf(0, iqb).buf(1, pools[li]).buf(2, iwb).buf(3, isc).buf(4, rs).buf(5, rp).buf(6, sq).args(7, ss);
               e.groups(S3((capP + 31) / 32, (R + 3) / 4), S3(128));
             } else if (on("idx")) {
               e.k("g5s_idx_score").buf(0, iqb).buf(1, pools[li]).buf(2, iwb).buf(3, isc).buf(4, rs).buf(5, rp).buf(6, sq).args(7, ss);
               e.threads(S3(capP, R), S3(256));
             }
-            if (on("idxtop")) {
+            if (on("idxtop") && tk_ml) {
+              e.k("g5_tk_hi").buf(0, isc).buf(1, tk_h1).buf(2, rp).args(3, st).args(4, tkargs);
+              e.groups(S3(livCh, R), S3(256));
+              e.k("g5_tk_lo").buf(0, isc).buf(1, tk_h1).buf(2, tk_h2).buf(3, rp).args(4, st).args(5, tkargs);
+              e.groups(S3(livCh, R), S3(256));
+            } else if (on("idxtop")) {
               static const bool top2 = !knob::present(KN::G5_TOP_BISECT);
               e.k(top2 ? "g5s_idx_top2" : "g5s_idx_top").buf(0, isc).buf(1, isel).buf(2, rp).args(3, st);
               e.groups(S3(R), S3(256));
@@ -507,9 +542,15 @@ struct G5Engine {
               e.groups(S3(R), S3(mma * 32));
             } else if (on("attn") && use_lmqa) {  // LatentMqaDecode: the same key set as g5s_mla_mq (g5_lmqa_keys)
               const int ls = kLmqaWins;
-              e.k("g5_lmqa_keys").buf(0, isel).buf(1, rs).buf(2, rp).buf(3, sq).args(4, st).buf(5, lm_list)
-                  .buf(6, lm_count).buf(7, lm_rseq).args(8, ls);
-              e.groups(S3(R), S3(256));
+              if (tk_ml) {
+                e.k("g5_tk_emit").buf(0, isc).buf(1, tk_h1).buf(2, tk_h2).buf(3, rs).buf(4, rp).buf(5, sq).args(6, st)
+                    .args(7, tkargs).buf(8, lm_list).buf(9, lm_count).buf(10, lm_rseq);
+                e.groups(S3(any_long ? livCh : 1, R), S3(256));
+              } else {
+                e.k("g5_lmqa_keys").buf(0, isel).buf(1, rs).buf(2, rp).buf(3, sq).args(4, st).buf(5, lm_list)
+                    .buf(6, lm_count).buf(7, lm_rseq).args(8, ls);
+                e.groups(S3(R), S3(256));
+              }
               ops::LmqaIO io;
               io.q = qlat, io.q_rs = kv, io.q_hs = R * kv;
               io.cache_a = lat[li], io.bt_a = lm_bt, io.bs_a = cap / 32;
