@@ -282,40 +282,40 @@ kernel void ds_mhc_pre(device const bfloat* streams [[buffer(0)]], device const 
                                                           p3 * float(st[3 * H + h])));
     y[(size_t)t * H + h] = bfloat(v * r * float(w[h]));
   }
-  if (tid != 0) return;
-  // the mixes of this boundary (ds_hc_mix's tail)
+  if (tid >= 32) return;
+  // the mixes of this boundary (ds_hc_mix's tail), one simdgroup: lane l < 8 the pre / post sigmoids, lane 4i + j < 16
+  // the Sinkhorn element (i, j). Every sum reads its four terms by shuffle in ds_hc_mix's order (((a + b) + c) + d).
   const float rr = rsqrt(tot[24] / K + p.eps);
-  float m[24];
-  for (int j = 0; j < 24; j++) m[j] = tot[j] * rr * scale[j < 4 ? 0 : j < 8 ? 1 : 2] + base[j];
   device float* o = mix_out + (size_t)t * 24;
-  for (int s = 0; s < 4; s++) {
-    o[s] = 1.f / (1.f + exp(-m[s])) + p.hc_eps;
-    o[4 + s] = 2.f / (1.f + exp(-m[4 + s]));
+  if (lane < 8) {
+    const float m = tot[lane] * rr * scale[lane < 4 ? 0 : 1] + base[lane];
+    o[lane] = lane < 4 ? 1.f / (1.f + exp(-m)) + p.hc_eps : 2.f / (1.f + exp(-m));
   }
-  float c[4][4];
-  for (int i = 0; i < 4; i++) {
-    float mx = m[8 + 4 * i];
-    for (int j = 1; j < 4; j++) mx = max(mx, m[8 + 4 * i + j]);
-    float z = 0.f;
-    for (int j = 0; j < 4; j++) { c[i][j] = exp(m[8 + 4 * i + j] - mx); z += c[i][j]; }
-    for (int j = 0; j < 4; j++) c[i][j] = c[i][j] / z + p.hc_eps;
-  }
-  for (int j = 0; j < 4; j++) {
-    const float s = c[0][j] + c[1][j] + c[2][j] + c[3][j] + p.hc_eps;
-    for (int i = 0; i < 4; i++) c[i][j] /= s;
-  }
+  const int ei = (lane & 15) >> 2, ej = lane & 3;
+  const float me = tot[8 + (lane & 15)] * rr * scale[2] + base[8 + (lane & 15)];
+  auto row4 = [&](float v, int i, thread float& a, thread float& b, thread float& c, thread float& d) {
+    a = simd_shuffle(v, ushort(4 * i)); b = simd_shuffle(v, ushort(4 * i + 1));
+    c = simd_shuffle(v, ushort(4 * i + 2)); d = simd_shuffle(v, ushort(4 * i + 3));
+  };
+  auto col4 = [&](float v, int j, thread float& a, thread float& b, thread float& c, thread float& d) {
+    a = simd_shuffle(v, ushort(j)); b = simd_shuffle(v, ushort(4 + j));
+    c = simd_shuffle(v, ushort(8 + j)); d = simd_shuffle(v, ushort(12 + j));
+  };
+  float a0, a1, a2, a3;
+  row4(me, ei, a0, a1, a2, a3);
+  const float mx = max(max(max(a0, a1), a2), a3);
+  const float ev = exp(me - mx);
+  row4(ev, ei, a0, a1, a2, a3);
+  float cv = ev / (((a0 + a1) + a2) + a3) + p.hc_eps;
+  col4(cv, ej, a0, a1, a2, a3);
+  cv /= (((a0 + a1) + a2) + a3) + p.hc_eps;
   for (int it = 1; it < p.iters; it++) {
-    for (int i = 0; i < 4; i++) {
-      const float s = c[i][0] + c[i][1] + c[i][2] + c[i][3] + p.hc_eps;
-      for (int j = 0; j < 4; j++) c[i][j] /= s;
-    }
-    for (int j = 0; j < 4; j++) {
-      const float s = c[0][j] + c[1][j] + c[2][j] + c[3][j] + p.hc_eps;
-      for (int i = 0; i < 4; i++) c[i][j] /= s;
-    }
+    row4(cv, ei, a0, a1, a2, a3);
+    cv /= (((a0 + a1) + a2) + a3) + p.hc_eps;
+    col4(cv, ej, a0, a1, a2, a3);
+    cv /= (((a0 + a1) + a2) + a3) + p.hc_eps;
   }
-  for (int i = 0; i < 4; i++)
-    for (int j = 0; j < 4; j++) o[8 + 4 * i + j] = c[i][j];
+  if (lane < 16) o[8 + lane] = cv;
 }
 
 // Routed combine + shared expert + hyper-connection expand in one launch (ds_moe_combine then ds_hc_expand, the same
