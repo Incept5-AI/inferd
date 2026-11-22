@@ -293,7 +293,17 @@ int main(int argc, char** argv) {
           who.push_back(r);
         }
         std::vector<std::vector<float>> lg;
+        static const bool dbg = knob::present(KN::INFERD_DEBUG);
+        const double t0 = dbg ? now() : 0;
         if (!W.empty()) { lg = eng.step(W); steps++; }
+        if (dbg && !W.empty()) {  // IDEAS #81: served step sizes (decode rows + each prefill chunk) and their wall time
+          std::string ch; int nd = 0;
+          for (size_t i = 0; i < W.size(); i++) {
+            if (who[i]->decoding) { nd++; continue; }
+            ch += (ch.empty() ? "" : ",") + std::to_string(W[i].pos0) + "+" + std::to_string(W[i].n);
+          }
+          fprintf(stderr, "g5srv step: decode %d, prefill [%s], %.1f ms\n", nd, ch.c_str(), (now() - t0) * 1e3);
+        }
         for (size_t i = 0; i < W.size(); i++) {
           Req* r = who[i];
           for (int j = 0; j < W[i].n; j++) r->fed.push_back(W[i].toks[j]);
