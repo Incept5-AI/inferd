@@ -193,6 +193,81 @@ kernel void g5b_fin(device const bfloat* X [[buffer(0)]], device const float* pa
   }
 }
 
+
+// g5b_fin1k (P19s): g5b_fin for D = 4096 on 1024 threads, same bytes. Simdgroup 0 runs g5b_fin's head while every
+// thread already holds its 4 x 4 stream values; the collapse runs 4 values a thread into threadgroup memory, and the
+// RMSNorm's sum of squares is then taken by threads 0..255 in g5b_fin's order (thread t: d = t + 256 k, k ascending;
+// simd_sum per simdgroup; simdgroups 0..7 in order). Studio PROF: g5b_fin 26.7 us a call (91 a step at B=1).
+kernel void g5b_fin1k(device const bfloat* X [[buffer(0)]], device const float* part [[buffer(1)]],
+                      device const float* base [[buffer(2)]], device const float* scale [[buffer(3)]],
+                      device const bfloat* nw [[buffer(4)]], device bfloat* xn [[buffer(5)]], device float* post [[buffer(6)]],
+                      device float* comb [[buffer(7)]], constant G5bArgs& a [[buffer(8)]],
+                      uint t [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                      uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+  constexpr int D = 4096, W = 4 * D, PT = D / 1024;
+  threadgroup float tg_pre[4], red[8], xs[D];
+  device const bfloat* xr = X + (size_t)t * W;
+  float xv[PT][4];
+#pragma unroll
+  for (int k = 0; k < PT; k++)
+#pragma unroll
+    for (int i = 0; i < 4; i++) xv[k][i] = float(xr[(size_t)i * D + (int)tid + 1024 * k]);
+  if (sg == 0) {
+    const int L = (int)lane;
+    float mj = 0.f;
+    if (L < 25) for (int c = 0; c < 16; c++) mj += part[((size_t)t * 16 + c) * 25 + L];
+    const float rr = rsqrt(simd_shuffle(mj, 24) / W + a.eps);
+    mj *= rr;
+    const float eps = 1e-6f;
+    if (L < 4) tg_pre[L] = 1.f / (1.f + exp(-fma(mj, scale[0], base[L]))) + eps;
+    else if (L < 8) post[(size_t)t * 4 + L - 4] = 2.f / (1.f + exp(-fma(mj, scale[1], base[L])));
+    const int q = L & 15, i = q >> 2, j = q & 3;
+    float c = fma(simd_shuffle(mj, (ushort)(8 + q)), scale[2], base[8 + q]);
+    float mx = -INFINITY;
+    for (int k = 0; k < 4; k++) mx = max(mx, simd_shuffle(c, (ushort)(i * 4 + k)));
+    c = exp(c - mx);
+    float s = 0.f;
+    for (int k = 0; k < 4; k++) s += simd_shuffle(c, (ushort)(i * 4 + k));
+    c = c / s + eps;
+    s = 0.f;
+    for (int k = 0; k < 4; k++) s += simd_shuffle(c, (ushort)(k * 4 + j));
+    c /= s + eps;
+    for (int it = 1; it < a.n; it++) {
+      s = 0.f;
+      for (int k = 0; k < 4; k++) s += simd_shuffle(c, (ushort)(i * 4 + k));
+      c /= s + eps;
+      s = 0.f;
+      for (int k = 0; k < 4; k++) s += simd_shuffle(c, (ushort)(k * 4 + j));
+      c /= s + eps;
+    }
+    if (L < 16) comb[(size_t)t * 16 + L] = c;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma unroll
+  for (int k = 0; k < PT; k++) {
+    float v = 0.f;
+#pragma unroll
+    for (int i = 0; i < 4; i++) v = fma(tg_pre[i], xv[k][i], v);
+    xs[(int)tid + 1024 * k] = float(bfloat(v));
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid < 256) {
+    float ss = 0.f;
+    for (int k = 0; k < D / 256; k++) { const float c = xs[(int)tid + 256 * k]; ss = fma(c, c, ss); }
+    ss = simd_sum(ss);
+    if (lane == 0) red[sg] = ss;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float tot = 0.f;
+  for (int s = 0; s < 8; s++) tot += red[s];
+  const float rn = rsqrt(tot / D + a.neps);
+#pragma unroll
+  for (int k = 0; k < PT; k++) {
+    const int d = (int)tid + 1024 * k;
+    xn[(size_t)t * D + d] = bfloat(float(nw[d]) * float(bfloat(xs[d] * rn)));
+  }
+}
+
 #define G5B_PART(MODE, FT, sfx)                                                                                         \
   template [[host_name("g5b_part" #MODE sfx)]] kernel void g5b_part<MODE, FT>(                                         \
       device bfloat*, device const FT*, device float*, device const bfloat*, device const bfloat*,                     \

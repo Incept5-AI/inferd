@@ -359,9 +359,10 @@ struct G5Engine {
       e.k(nm).buf(0, X).buf(1, fnh.buf ? fnh : fn).buf(2, hpart).buf(3, r_).buf(4, yg).buf(5, sh).buf(6, rw).buf(7, post).buf(8, comb)
           .args(9, ba);
       e.groups(S3(16, R), S3(256));
-      e.k("g5b_fin").buf(0, X).buf(1, hpart).buf(2, base).buf(3, sc).buf(4, nw).buf(5, xn).buf(6, post).buf(7, comb)
-          .args(8, ba);
-      e.groups(S3(R), S3(256));
+      const bool f1k = D == 4096;  // P19s: g5b_fin1k (1024 threads, same bytes)
+      e.k(f1k ? "g5b_fin1k" : "g5b_fin").buf(0, X).buf(1, hpart).buf(2, base).buf(3, sc).buf(4, nw).buf(5, xn).buf(6, post)
+          .buf(7, comb).args(8, ba);
+      e.groups(S3(R), S3(f1k ? 1024 : 256));
       pend = 0;
     };
     auto mlp = [&](Enc& e, const Glm5Flash::Layer& y, const BufRef& in, const BufRef& out, int M) {
