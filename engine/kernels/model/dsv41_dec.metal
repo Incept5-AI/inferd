@@ -704,3 +704,200 @@ kernel void ds_rows1(device const uint* W [[buffer(0)]], device const uchar* S [
 #define DS_ROWS1_L(wt, wn, nc, ot, on) DS_ROWS1(wt, wn, 32, nc, ot, on) DS_ROWS1(wt, wn, 8, nc, ot, on) DS_ROWS1(wt, wn, 4, nc, ot, on)
 DS_ROWS1_L(0, "mx8", 2, bfloat, "b") DS_ROWS1_L(0, "mx8", 4, bfloat, "b") DS_ROWS1_L(0, "mx8", 2, float, "f") DS_ROWS1_L(0, "mx8", 4, float, "f")
 DS_ROWS1_L(1, "bf16", 2, bfloat, "b") DS_ROWS1_L(1, "bf16", 4, bfloat, "b") DS_ROWS1_L(1, "bf16", 2, float, "f") DS_ROWS1_L(1, "bf16", 4, float, "f")
+
+// Multi-row, multi-column variant of ds_rows (DSpark verify blocks, 2..8 rows): a lane group of LPC lanes owns NC
+// columns and RT rows. Per group it decodes the NC columns' weights once (MXFP8 codes as fp16, exact) and, per row,
+// loads and converts that row's x chunk once for all NC columns. Per (row, column) the arithmetic and its order are
+// ds_rows' exactly (group chain over elements 0..31 / 0..15 in order, acc = fma(gs, sc, acc) over groups li, li + LPC,
+// ..., the same xor butterfly), so every row's bits equal a one-row ds_rows / ds_rows1 call: verify rows == decode.
+// grid (ceil(N / (8 * (32 / LPC) * NC)), ceil(T / RT), Z).
+template <int WT, int LPC, int NC, int RT, typename O>
+kernel void ds_rowsc(device const uint* W [[buffer(0)]], device const uchar* S [[buffer(1)]], device const ushort* X [[buffer(2)]],
+                     device O* Y [[buffer(3)]], constant DsRowsArgs& a [[buffer(4)]], uint3 tg [[threadgroup_position_in_grid]],
+                     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  constexpr int CPS = 32 / LPC;
+  const int li = lane % LPC, n0 = ((tg.x * 8 + sg) * CPS + lane / LPC) * NC, r0 = tg.y * RT, z = tg.z;
+  const int nr = min(RT, a.T - r0);
+  if (n0 >= a.N) return;  // whole lane groups leave together
+  const int ncl = min(NC, a.N - n0);
+  float acc[RT][NC];
+  for (int r = 0; r < RT; r++)
+    for (int c = 0; c < NC; c++) acc[r][c] = 0.f;
+  device const ushort* xb = X + z * a.xz + (size_t)r0 * a.ldx;
+  if (WT == 0) {
+    const int nG = a.K / 32;
+    device const uint4* wr = (device const uint4*)(W + z * a.wz + (size_t)n0 * (a.K / 4));
+    device const uchar* sr = S + z * a.sz + (size_t)n0 * nG;
+    const int wstride = a.K / 16;  // uint4s a column
+    for (int g = li; g < nG; g += LPC) {
+      half wv[NC][32];
+      float sc[NC];
+      for (int c = 0; c < NC; c++) {
+        const int cc = min(c, ncl - 1);  // a short tail group reads a valid column and drops it at the store
+        const uint4 c0 = wr[cc * wstride + 2 * g], c1 = wr[cc * wstride + 2 * g + 1];
+        sc[c] = ds_e8m0(sr[(size_t)cc * nG + g]) * 256.f;
+        const uint cw[8] = {c0.x, c0.y, c0.z, c0.w, c1.x, c1.y, c1.z, c1.w};
+        for (int i = 0; i < 8; i++)
+          for (int b = 0; b < 4; b++) {
+            const uint e = (cw[i] >> (8 * b)) & 0xFFu;
+            wv[c][4 * i + b] = as_type<half>(ushort(((e & 0x80u) << 8) | ((e & 0x7Fu) << 7)));
+          }
+      }
+      for (int r = 0; r < RT; r++) {
+        if (r >= nr) break;
+        device const uint4* xr = (device const uint4*)(xb + (size_t)r * a.ldx + g * 32);
+        float xf[32];
+        for (int q = 0; q < 4; q++) {
+          const uint4 xv = xr[q];
+          const uint xw[4] = {xv.x, xv.y, xv.z, xv.w};
+          for (int i = 0; i < 4; i++) { xf[8 * q + 2 * i] = ds_bf(ushort(xw[i] & 0xFFFFu)); xf[8 * q + 2 * i + 1] = ds_bf(ushort(xw[i] >> 16)); }
+        }
+        for (int c = 0; c < NC; c++) {
+          float gs = 0.f;
+          for (int i = 0; i < 32; i++) gs = fma(float(wv[c][i]), xf[i], gs);
+          acc[r][c] = fma(gs, sc[c], acc[r][c]);
+        }
+      }
+    }
+  } else {
+    const int nC = a.K / 16;
+    device const uint4* wr = (device const uint4*)((device const ushort*)W + z * a.wz + (size_t)n0 * a.K);
+    const int wstride = a.K / 8;
+    for (int g = li; g < nC; g += LPC) {
+      uint cw[NC][8];
+      for (int c = 0; c < NC; c++) {
+        const int cc = min(c, ncl - 1);
+        const uint4 c0 = wr[cc * wstride + 2 * g], c1 = wr[cc * wstride + 2 * g + 1];
+        cw[c][0] = c0.x; cw[c][1] = c0.y; cw[c][2] = c0.z; cw[c][3] = c0.w;
+        cw[c][4] = c1.x; cw[c][5] = c1.y; cw[c][6] = c1.z; cw[c][7] = c1.w;
+      }
+      for (int r = 0; r < RT; r++) {
+        if (r >= nr) break;
+        device const uint4* xr = (device const uint4*)(xb + (size_t)r * a.ldx + g * 16);
+        const uint4 x0 = xr[0], x1 = xr[1];
+        const uint xw[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
+        float xf[16];
+        for (int i = 0; i < 8; i++) { xf[2 * i] = ds_bf(ushort(xw[i] & 0xFFFFu)); xf[2 * i + 1] = ds_bf(ushort(xw[i] >> 16)); }
+        for (int c = 0; c < NC; c++) {
+          float s = acc[r][c];
+          for (int i = 0; i < 8; i++) {
+            s = fma(ds_bf(ushort(cw[c][i] & 0xFFFFu)), xf[2 * i], s);
+            s = fma(ds_bf(ushort(cw[c][i] >> 16)), xf[2 * i + 1], s);
+          }
+          acc[r][c] = s;
+        }
+      }
+    }
+  }
+  for (int r = 0; r < RT; r++)
+    for (int c = 0; c < NC; c++)
+      for (int o = LPC / 2; o > 0; o >>= 1) acc[r][c] += simd_shuffle_xor(acc[r][c], o);
+  if (li == 0)
+    for (int r = 0; r < nr; r++)
+      for (int c = 0; c < ncl; c++) Y[z * a.yz + (size_t)(r0 + r) * a.ldy + n0 + c] = O(acc[r][c]);
+}
+#define DS_ROWSC(wt, wn, lpc, nc, rt, ot, on)                                                                              \
+  template [[host_name("ds_rowsc_" wn "_l" #lpc "_c" #nc "_r" #rt "_" on)]] kernel void ds_rowsc<wt, lpc, nc, rt, ot>(      \
+      device const uint*, device const uchar*, device const ushort*, device ot*, constant DsRowsArgs&, uint3, uint, uint);
+#define DS_ROWSC_R(wt, wn, lpc, nc, ot, on) DS_ROWSC(wt, wn, lpc, nc, 2, ot, on) DS_ROWSC(wt, wn, lpc, nc, 4, ot, on) \
+  DS_ROWSC(wt, wn, lpc, nc, 6, ot, on) DS_ROWSC(wt, wn, lpc, nc, 8, ot, on)
+#define DS_ROWSC_C(wt, wn, lpc, ot, on) DS_ROWSC_R(wt, wn, lpc, 2, ot, on) DS_ROWSC_R(wt, wn, lpc, 4, ot, on)
+#define DS_ROWSC_L(wt, wn, ot, on) DS_ROWSC_C(wt, wn, 32, ot, on) DS_ROWSC_C(wt, wn, 8, ot, on) DS_ROWSC_C(wt, wn, 4, ot, on)
+DS_ROWSC_L(0, "mx8", bfloat, "b")
+DS_ROWSC_L(0, "mx8", float, "f")
+DS_ROWSC_L(1, "bf16", bfloat, "b")
+DS_ROWSC_L(1, "bf16", float, "f")
+
+// ds_rows with U groups' weight loads issued ahead of their arithmetic (more bytes in flight per lane: a LPC 32 column
+// of K 5120 is only 5 iterations a lane). The arithmetic and its order are ds_rows' exactly (groups g = li, li + LPC,
+// ... in ascending order), so the bits equal ds_rows / ds_rows1 / ds_rowsc. grid as ds_rows.
+template <int WT, int LPC, int RT, int U, typename O>
+kernel void ds_rowsu(device const uint* W [[buffer(0)]], device const uchar* S [[buffer(1)]], device const ushort* X [[buffer(2)]],
+                     device O* Y [[buffer(3)]], constant DsRowsArgs& a [[buffer(4)]], uint3 tg [[threadgroup_position_in_grid]],
+                     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  constexpr int CPS = 32 / LPC;
+  const int li = lane % LPC, n = (tg.x * 8 + sg) * CPS + lane / LPC, r0 = tg.y * RT, z = tg.z;
+  const int nr = min(RT, a.T - r0);
+  if (n >= a.N) return;
+  float acc[RT];
+  for (int r = 0; r < RT; r++) acc[r] = 0.f;
+  device const ushort* xb = X + z * a.xz + (size_t)r0 * a.ldx;
+  if (WT == 0) {
+    const int nG = a.K / 32;
+    device const uint4* wr = (device const uint4*)(W + z * a.wz + (size_t)n * (a.K / 4));
+    device const uchar* sr = S + z * a.sz + (size_t)n * nG;
+    for (int g0 = li; g0 < nG; g0 += LPC * U) {
+      uint4 c0[U], c1[U];
+      uchar sb[U];
+      for (int u = 0; u < U; u++) {
+        const int g = min(g0 + u * LPC, nG - 1);
+        c0[u] = wr[2 * g]; c1[u] = wr[2 * g + 1]; sb[u] = sr[g];
+      }
+      for (int u = 0; u < U; u++) {
+        const int g = g0 + u * LPC;
+        if (g >= nG) break;
+        const float sc = ds_e8m0(sb[u]) * 256.f;
+        float wv[32];
+        const uint cw[8] = {c0[u].x, c0[u].y, c0[u].z, c0[u].w, c1[u].x, c1[u].y, c1[u].z, c1[u].w};
+        for (int i = 0; i < 8; i++)
+          for (int b = 0; b < 4; b++) wv[4 * i + b] = ds_e4m3h((cw[i] >> (8 * b)) & 0xFFu);
+        for (int r = 0; r < RT; r++) {
+          if (r >= nr) break;
+          device const uint4* xr = (device const uint4*)(xb + (size_t)r * a.ldx + g * 32);
+          float gs = 0.f;
+          for (int q = 0; q < 4; q++) {
+            const uint4 xv = xr[q];
+            const uint xw[4] = {xv.x, xv.y, xv.z, xv.w};
+            for (int i = 0; i < 4; i++) {
+              gs = fma(wv[8 * q + 2 * i], ds_bf(ushort(xw[i] & 0xFFFFu)), gs);
+              gs = fma(wv[8 * q + 2 * i + 1], ds_bf(ushort(xw[i] >> 16)), gs);
+            }
+          }
+          acc[r] = fma(gs, sc, acc[r]);
+        }
+      }
+    }
+  } else {
+    const int nC = a.K / 16;
+    device const uint4* wr = (device const uint4*)((device const ushort*)W + z * a.wz + (size_t)n * a.K);
+    for (int g0 = li; g0 < nC; g0 += LPC * U) {
+      uint4 c0[U], c1[U];
+      for (int u = 0; u < U; u++) {
+        const int g = min(g0 + u * LPC, nC - 1);
+        c0[u] = wr[2 * g]; c1[u] = wr[2 * g + 1];
+      }
+      for (int u = 0; u < U; u++) {
+        const int g = g0 + u * LPC;
+        if (g >= nC) break;
+        const uint cw[8] = {c0[u].x, c0[u].y, c0[u].z, c0[u].w, c1[u].x, c1[u].y, c1[u].z, c1[u].w};
+        for (int r = 0; r < RT; r++) {
+          if (r >= nr) break;
+          device const uint4* xr = (device const uint4*)(xb + (size_t)r * a.ldx + g * 16);
+          const uint4 x0 = xr[0], x1 = xr[1];
+          const uint xw[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
+          float s = acc[r];
+          for (int i = 0; i < 8; i++) {
+            s = fma(ds_bf(ushort(cw[i] & 0xFFFFu)), ds_bf(ushort(xw[i] & 0xFFFFu)), s);
+            s = fma(ds_bf(ushort(cw[i] >> 16)), ds_bf(ushort(xw[i] >> 16)), s);
+          }
+          acc[r] = s;
+        }
+      }
+    }
+  }
+  for (int r = 0; r < RT; r++)
+    for (int o = LPC / 2; o > 0; o >>= 1) acc[r] += simd_shuffle_xor(acc[r], o);
+  if (li == 0)
+    for (int r = 0; r < nr; r++) Y[z * a.yz + (size_t)(r0 + r) * a.ldy + n] = O(acc[r]);
+}
+#define DS_ROWSU(wt, wn, lpc, rt, u, ot, on)                                                                               \
+  template [[host_name("ds_rowsu" #u "_" wn "_l" #lpc "_r" #rt "_" on)]] kernel void ds_rowsu<wt, lpc, rt, u, ot>(          \
+      device const uint*, device const uchar*, device const ushort*, device ot*, constant DsRowsArgs&, uint3, uint, uint);
+#define DS_ROWSU_R(wt, wn, lpc, u, ot, on) DS_ROWSU(wt, wn, lpc, 1, u, ot, on) DS_ROWSU(wt, wn, lpc, 2, u, ot, on) \
+  DS_ROWSU(wt, wn, lpc, 4, u, ot, on) DS_ROWSU(wt, wn, lpc, 8, u, ot, on)
+#define DS_ROWSU_U(wt, wn, lpc, ot, on) DS_ROWSU_R(wt, wn, lpc, 2, ot, on) DS_ROWSU_R(wt, wn, lpc, 4, ot, on)
+#define DS_ROWSU_L(wt, wn, ot, on) DS_ROWSU_U(wt, wn, 32, ot, on) DS_ROWSU_U(wt, wn, 8, ot, on) DS_ROWSU_U(wt, wn, 4, ot, on)
+DS_ROWSU_L(0, "mx8", bfloat, "b")
+DS_ROWSU_L(0, "mx8", float, "f")
+DS_ROWSU_L(1, "bf16", bfloat, "b")
+DS_ROWSU_L(1, "bf16", float, "f")

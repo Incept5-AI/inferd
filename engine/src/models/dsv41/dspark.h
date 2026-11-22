@@ -70,6 +70,7 @@ struct DsDraft {
   BufRef dtok, dpos, dposm1, blist, bcnt, anchor_b, drafts, cand, ccnt, rowof3, ipos, tapq, mainx;
   static constexpr int kIngestMax = 256;
   const bool head16 = knob::on(KN::DS_DSPARK_HEAD16);
+  const bool phases = knob::on(KN::DS_DRAFT_PHASES);
 
   DsDraft(Dsv41& m_) : m(m_), g(m_.g) {}
 
@@ -171,7 +172,7 @@ struct DsDraft {
     const ops::LmqaPlan lp = m.lmqa->plan(W, m.c.window + W);
     m.arena_reserve(lp.scratch_bytes + 4 * ((size_t)W * (4 * H / 512 + 1) * 25 * 4 + 256) + 65536);
     id<MTLCommandBuffer> cb = [g.queue commandBuffer];
-    Enc e(g, cb);
+    Enc e(g, cb, phases);
     {
       struct { int H; } a{H};
       e.k("ds_embed4").buf(0, dtok).buf(1, m.embed).buf(2, m.st).args(3, a);
@@ -180,10 +181,29 @@ struct DsDraft {
     struct { int I; float lim; } swa{I, m.c.swiglu_limit};
     struct { int H; } ea{H};
     BufRef scr = m.tmp(lp.scratch_bytes);
+    // DS_DRAFT_PHASES: independent dispatches between explicit barriers (row-kernel linears only: one dispatch each)
+    const bool ph = phases && e.conc && W <= 8 && m.xqmv_rows <= 0;
     for (int st = 0; st < 3; st++) {
       Dsv41::Layer& y = S[st];
       m.mhc(e, y.hcA, m.mixA, m.mixF, y.anw, m.xn, W, st == 0);
       m.fq8(e, m.xn, m.xq, (size_t)W * H);
+      if (ph && ds_rows_ok(y.wqa, W) && ds_rows_ok(y.wkv, W) && ds_rows_ok(y.wqb, W)) {
+        e.phases_begin();
+        ds_run_lin(g, e, m.xq, y.wqa, m.qa, W);
+        ds_run_lin(g, e, m.xq, y.wkv, m.kv, W);
+        e.bar();
+        m.norm(e, m.qa, y.qnw, m.qn, W, m.c.q_lora);
+        m.norm(e, m.kv, y.kvnw, m.kv, W, D);
+        e.bar();
+        m.fq8(e, m.qn, m.qn, (size_t)W * m.c.q_lora);
+        rope(e, m.kv, dpos, W, 1, 0);
+        e.bar();
+        ds_run_lin(g, e, m.qn, y.wqb, m.q, W);
+        m.fq8(e, m.kv, m.kv, (size_t)W * D);
+        e.bar();
+        rope(e, m.q, dpos, W, NH, 0);
+        e.phases_end();
+      } else {
       ds_run_lin(g, e, m.xq, y.wqa, m.qa, W);
       m.norm(e, m.qa, y.qnw, m.qn, W, m.c.q_lora);
       m.fq8(e, m.qn, m.qn, (size_t)W * m.c.q_lora);
@@ -193,6 +213,7 @@ struct DsDraft {
       m.norm(e, m.kv, y.kvnw, m.kv, W, D);
       rope(e, m.kv, dpos, W, 1, 0);
       m.fq8(e, m.kv, m.kv, (size_t)W * D);
+      }
       ops::LmqaIO io;
       io.q = m.q; io.q_rs = NH * D; io.q_hs = D;
       io.cache_a = s.dring[st]; io.bt_a = m.bt_ring; io.bs_a = Dsv41::kDsTab;
@@ -214,6 +235,37 @@ struct DsDraft {
       e.threads(MTLSizeMake(H, W, 1), MTLSizeMake(256, 1, 1));
       // FFN
       m.mhc(e, y.hcF, m.mixF, m.mixA, y.fnw, m.xn, W, false);
+      if (ph && ds_rows_ok(y.s1, W) && ds_rows_ok(y.s3, W) && ds_rows_ok(y.s2, W) && y.w1.bits == 4) {
+        struct { int E, H, k; float rs; } ra{E, H, K, m.c.routed_scale};
+        e.phases_begin();
+        ds_rows_run(g, e, 1, y.gw, y.gw, m.xn, H, m.rlog, E, E, H, W, true);
+        m.fq8(e, m.xn, m.xq, (size_t)W * H);
+        e.bar();
+        e.k("ds_router_topk").buf(0, m.rlog).buf(1, y.gb).buf(2, m.ridx).buf(3, m.rw).args(4, ra);
+        e.groups(MTLSizeMake(W, 1, 1), MTLSizeMake(32, 1, 1));
+        ds_run_lin(g, e, m.xq, y.s1, m.sg, W);
+        ds_run_lin(g, e, m.xq, y.s3, m.su, W);
+        e.bar();
+        mx_gather_qmv(g, e, m.xq, H, y.w1, rowof3, m.ridx, m.g1, RK, m.dummy);
+        mx_gather_qmv(g, e, m.xq, H, y.w3, rowof3, m.ridx, m.u3, RK, m.dummy);
+        e.k("ds_swiglu").buf(0, m.sg).buf(1, m.su).buf(2, m.sa).args(3, swa);
+        e.threads(MTLSizeMake(I, W, 1), MTLSizeMake(256, 1, 1));
+        e.bar();
+        e.k("ds_swiglu_w").buf(0, m.g1).buf(1, m.u3).buf(2, m.act).buf(3, m.rw).buf(4, m.iota).args(5, swa);
+        e.threads(MTLSizeMake(I, RK, 1), MTLSizeMake(256, 1, 1));
+        m.fq8(e, m.sa, m.sa, (size_t)W * I);
+        e.bar();
+        m.fq8(e, m.act, m.act, (size_t)RK * I);
+        ds_run_lin(g, e, m.sa, y.s2, m.so, W);
+        e.bar();
+        mx_gather_qmv(g, e, m.act, I, y.w2, m.iota, m.ridx, m.dn, RK, m.dummy);
+        e.bar();
+        struct { int H, k; } cba{H, K};
+        e.k("ds_comb_expand").buf(0, m.dn).buf(1, m.iota).buf(2, m.ones).buf(3, m.so).buf(4, m.st).buf(5, m.mixF).args(6, cba);
+        e.threads(MTLSizeMake(H, W, 1), MTLSizeMake(256, 1, 1));
+        e.phases_end();
+        continue;
+      }
       ds_rows_run(g, e, 1, y.gw, y.gw, m.xn, H, m.rlog, E, E, H, W, true);
       struct { int E, H, k; float rs; } ra{E, H, K, m.c.routed_scale};
       e.k("ds_router_topk").buf(0, m.rlog).buf(1, y.gb).buf(2, m.ridx).buf(3, m.rw).args(4, ra);

@@ -138,6 +138,9 @@ constexpr double kBig = 1e18;
   X(DS_DSPARK_AUTO, Correctness, DrafterOnly, Flag, 1, "", 0, 1, "DeepSeek V4.1 DSpark (default since 22 Nov; dsp5/dsp6: count 102, code 58-67, prose -2 to -6% vs plain): cost-priced depth (TF's idea, our estimator): each round verifies the k <= K drafts that maximise expected tokens / expected round time, from per-position acceptance rates and measured verify times kept online; 0 = always K") \
   X(DS_ATTN_HL, Correctness, Exact, Atoi, 16, "", 0, 1 << 20, "DeepSeek V4.1: tensor-unit prefill attention with P as bf16 hi + lo (P25 HiLo, fp32-class: tools/ds_attn_test) from this many rows (0 = ds_attn3)") \
   X(DS_ROUTER_RANK, Correctness, Exact, Flag, 0, "", 0, 1, "DeepSeek V4.1: expert routing in rank form (ds_router_rank: the same picks, ranks counted in parallel). Off since 22 Nov: 58.8 us a call vs ds_router_topk 23.5 (s8 / s3b PROF_KERNELS, B=1 16k)") \
+  X(DS_ROWS_U, Perf, None, Atoi, 0, "", 0, 4, "DeepSeek V4.1: ds_rows calls issue this many groups' weight loads ahead of their arithmetic (ds_rowsu, 2 or 4; other values: ds_rows); same bits") \
+  X(DS_ROWS_R1, Perf, None, Atoi, 1, "", 1, 8, "DeepSeek V4.1: one-row ds_rows calls run the instance compiled for this many rows (1, 2, 4 or 8; the extra rows are skipped); same bits") \
+  X(DS_ROWS_MC, Perf, None, Atoi, 0, "", 0, 4, "DeepSeek V4.1: multi-row (2..8) row-kernel calls compute this many columns a lane group (ds_rowsc, 2 or 4; other values: ds_rows); same bits as a one-row call") \
   X(DS_ROWS_NC, Perf, None, Atoi, 0, "", 0, 4, "DeepSeek V4.1: one-row row-kernel calls compute this many columns a lane group (2 or 4; other values: ds_rows); same bits") \
   X(DS_GPU_TOPK, Correctness, Exact, Flag, 1, "", 0, 1, "DeepSeek V4.1: indexer top-k and candidate blocks on the GPU (the host's sets bit for bit, no mid-step flush); 0 = host partial_sort") \
   X(G5_QA8, Correctness, Approx, Flag, 0, "", 0, 1, "OPT-IN, GLM-5.3-Flash: int8-activation GEMMs (>= 256 rows). Cost not separable before the 21 Nov determinism fix (inside the run-to-run spread); gain with g5s_mla_mma: prefill +19-25% (P0 20 Nov)") \
@@ -303,6 +306,8 @@ constexpr double kBig = 1e18;
   X(DS_INDEX_GEMM_ROWS, Perf, None, Atoi, 16, "", -kBig, kBig, "DeepSeek indexer GEMM from this many rows") \
   X(DS_INDEX_NAX, Perf, None, Atoi, 64, "", -kBig, kBig, "DeepSeek indexer on NAX from this many rows") \
   X(DS_CONC, Perf, None, Flag, 1, "", 0, 1, "DeepSeek: phase-major kernels on a concurrent encoder (0: serial)") \
+  X(DS_DEC_PHASES, Perf, None, Flag, 0, "", 0, 1, "DeepSeek: decode-sized steps (row kernels, no QAT) overlap the independent dispatches of a layer (q/kv/compressor/indexer projections; router, shared and routed experts) between explicit barriers on the concurrent encoder; scheduling only, same bits") \
+  X(DS_DRAFT_PHASES, Perf, None, Flag, 0, "", 0, 1, "DeepSeek DSpark: the drafter pass on a concurrent encoder, its independent dispatches overlapping between explicit barriers (scheduling only, same draft bits)") \
   X(DS_COMMIT_EVERY, Perf, None, Atoi, 4, "", 0, 1 << 10, "DeepSeek: commit a step's command buffer after layer 0 and then every N layers, without waiting (0: one buffer). Default 4 since 22 Nov: B=1 16k 26.9 -> 25.8 ms (tm1: 4 and 10 equal)") \
   X(DS_HC_SPLIT, Perf, None, Flag, 0, "", 0, 1, "DeepSeek: split hyper-connection mix (default: one kernel)") \
   X(DS_ENGRAM_ASYNC, Perf, None, Flag, 1, "", 0, 1, "DeepSeek Engram (default since 22 Nov, eg1: bit-identical, 16k prose decode 40.3 -> 42.3 tok/s): a decode / verify step's row reads run in the background, each Engram layer (1, 14) waiting for its rows just before it is encoded (the same rows: same bits)") \

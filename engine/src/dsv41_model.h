@@ -102,14 +102,37 @@ inline void ds_rows_run(Gpu& g, Enc& e, int wt, const BufRef& W, const BufRef& S
     e.groups(MTLSizeMake((N + cols - 1) / cols, 1, Z), MTLSizeMake(256, 1, 1));
     return;
   }
+  static const int mc = knob::i(KN::DS_ROWS_MC);  // multi-row calls: columns a lane group (2 or 4; else ds_rows)
+  if (T >= 2 && T <= 8 && (mc == 2 || mc == 4)) {
+    static id<MTLComputePipelineState> pm[2][3][2][4][2] = {};
+    const int chunkm = wt == 0 ? 32 : 16, ncg = K / chunkm;
+    const int lim = ncg % 32 == 0 ? 0 : ncg % 8 == 0 ? 1 : 2, lpcm = lim == 0 ? 32 : lim == 1 ? 8 : 4;
+    const int rim = T <= 2 ? 0 : T <= 4 ? 1 : T <= 6 ? 2 : 3, RTm = rim == 0 ? 2 : rim == 1 ? 4 : rim == 2 ? 6 : 8;
+    auto& q = pm[wt][lim][mc == 4][rim][f32];
+    if (!q) {
+      char n[64];
+      snprintf(n, sizeof n, "ds_rowsc_%s_l%d_c%d_r%d_%s", wt == 0 ? "mx8" : "bf16", lpcm, mc, RTm, f32 ? "f" : "b");
+      q = g.pso_ptr(n);
+      g.pso_names[(__bridge void*)q] = n;
+    }
+    struct { int N, K, T, ldx, ldy; long xz, wz, sz, yz; } am{N, K, T, ldx, ldy, xz, wt == 0 ? wz / 4 : wz, sz, yz};
+    e.k(q).buf(0, W).buf(1, wt == 0 ? S : W).buf(2, x).buf(3, y).args(4, am);
+    const int cols = 8 * (32 / lpcm) * mc;
+    e.groups(MTLSizeMake((N + cols - 1) / cols, (T + RTm - 1) / RTm, Z), MTLSizeMake(256, 1, 1));
+    return;
+  }
   static id<MTLComputePipelineState> pc[2][3][4][2] = {};
+  static const int ru = knob::i(KN::DS_ROWS_U);  // loads issued ahead (2 or 4: ds_rowsu; else ds_rows)
   const int chunk = wt == 0 ? 32 : 16, nc = K / chunk;
   const int li = nc % 32 == 0 ? 0 : nc % 8 == 0 ? 1 : 2, lpc = li == 0 ? 32 : li == 1 ? 8 : 4;
-  const int ri = T <= 1 ? 0 : T <= 2 ? 1 : T <= 4 ? 2 : 3, RT = 1 << ri;
+  static const int r1 = knob::i(KN::DS_ROWS_R1);  // the instance one-row calls use (same per-row bits at any RT)
+  const int Te = T == 1 ? r1 : T;
+  const int ri = Te <= 1 ? 0 : Te <= 2 ? 1 : Te <= 4 ? 2 : 3, RT = 1 << ri;
   auto& p = pc[wt][li][ri][f32];
   if (!p) {
     char n[64];
-    snprintf(n, sizeof n, "ds_rows_%s_l%d_r%d_%s", wt == 0 ? "mx8" : "bf16", lpc, RT, f32 ? "f" : "b");
+    if (ru == 2 || ru == 4) snprintf(n, sizeof n, "ds_rowsu%d_%s_l%d_r%d_%s", ru, wt == 0 ? "mx8" : "bf16", lpc, RT, f32 ? "f" : "b");
+    else snprintf(n, sizeof n, "ds_rows_%s_l%d_r%d_%s", wt == 0 ? "mx8" : "bf16", lpc, RT, f32 ? "f" : "b");
     p = g.pso_ptr(n);
     g.pso_names[(__bridge void*)p] = n;  // PROF_KERNELS names it
   }
@@ -632,6 +655,7 @@ struct Dsv41 {
   // before wo_a and wo_b, FP8 Engram rows; routed expert outputs weighted before the down projection's rounding.
   // 0 = bf16 activations (the pre-21-Nov engine, named "bf16act").
   bool qat = knob::on(KN::DS_QAT);
+  bool dec_phases = knob::on(KN::DS_DEC_PHASES);  // decode layers: independent dispatches overlap (same bits)
   bool index_dec = knob::on(KN::DS_INDEX_DEC);
   bool router_rank = knob::on(KN::DS_ROUTER_RANK);  // routing through ds_router_rank  // decode-row indexer scores through ds_index_dec
   BufRef xq, ones;
@@ -999,6 +1023,37 @@ struct Dsv41 {
             ro = ro2; R = R2;
           }
           const BufRef& xl = qat ? xq : xn;  // QAT: FP8 input of the FP8 linears
+          // DS_DEC_PHASES: decode-sized steps on row kernels (no scratch, one dispatch a linear) run the projections as
+          // 4 dependency levels with explicit barriers; the same kernels on the same inputs, so the same bits.
+          const bool phd = dec_phases && e.conc && !qat && ds_rows_ok(y.wqa, R) && ds_rows_ok(y.wkv, R) && ds_rows_ok(y.wqb, R) &&
+                           (!(y.src && !compressed_early) || (ds_rows_ok(y.cwkv, R) && (ratio <= 1 || ds_rows_ok(y.cwg, R)))) &&
+                           (!y.isrc || (ds_rows_ok(y.iwqb, R) && ds_rows_ok(y.iwp, R)));
+          if (phd) {
+            e.phases_begin();
+            ds_run_lin(g, e, xn, y.wqa, qa, R);
+            ds_run_lin(g, e, xn, y.wkv, kv, R);
+            if (y.src && !compressed_early) {
+              ds_run_lin(g, e, xn, y.cwkv, ckv, R);
+              if (ratio > 1) ds_run_lin(g, e, xn, y.cwg, cgt, R);
+            }
+            if (y.isrc) ds_run_lin(g, e, xn, y.iwp, wpb, R);
+            e.bar();
+            norm(e, qa, y.qnw, qn, R, c.q_lora);
+            norm(e, kv, y.kvnw, kv, R, D);
+            if (y.isrc) {
+              struct { int n; float scale; } wa{R * IH, 1.f / std::sqrt((float)DI * IH)};
+              e.k("ds_bf16_to_f32_scaled").buf(0, wpb).buf(1, wpf).args(2, wa);
+              e.threads(MTLSizeMake(R * IH, 1, 1), MTLSizeMake(256, 1, 1));
+            }
+            e.bar();
+            ds_run_lin(g, e, qn, y.wqb, q, R);
+            rope_p(e, kv, y.freqs, R, 1, D, 0);
+            if (y.isrc) ds_run_lin(g, e, qn, y.iwqb, iq, R);
+            e.bar();
+            rope_p(e, q, y.freqs, R, NH, D, 0);
+            if (y.isrc) rope_p(e, iq, y.freqs, R, IH, DI, 0);
+            e.phases_end();
+          } else {
           if (qat) fq8(e, xn, xq, (size_t)R * H);
           ds_run_lin(g, e, xl, y.wqa, qa, R);
           norm(e, qa, y.qnw, qn, R, c.q_lora);
@@ -1022,6 +1077,7 @@ struct Dsv41 {
             e.k("ds_bf16_to_f32_scaled").buf(0, wpb).buf(1, wpf).args(2, wa);
             e.threads(MTLSizeMake(R * IH, 1, 1), MTLSizeMake(256, 1, 1));
           }
+          }  // !phd
         }
         double t2 = now();
         tA += t2 - t1;
@@ -1180,6 +1236,36 @@ struct Dsv41 {
           }
           const int E_ = y.w1.E, K = c.topk, RK = R * K, I = c.moe_inter;
           struct { int E, H, k; float rs; } ra{E_, H, K, c.routed_scale};
+          struct { int I; float lim; } swa{I, c.swiglu_limit};
+          // DS_DEC_PHASES: router, shared expert and routed experts as 5 dependency levels (same kernels, same bits)
+          const bool phf = dec_phases && e.conc && !qat && R <= gather_rows && !(xqmv_rows > 0 && R >= xqmv_rows) && !router_rank &&
+                           ds_rows_max > 0 && R <= std::min(ds_rows_max, 8) && H % 64 == 0 && E_ % 8 == 0 &&
+                           ds_rows_ok(y.s1, R) && ds_rows_ok(y.s3, R) && ds_rows_ok(y.s2, R) && mhc_fused;
+          if (phf) {
+            e.phases_begin();
+            ds_rows_run(g, e, 1, y.gw, y.gw, xn, H, rlog, E_, E_, H, R, true);
+            ds_run_lin(g, e, xn, y.s1, sg, R);
+            ds_run_lin(g, e, xn, y.s3, su, R);
+            e.bar();
+            e.k("ds_router_topk").buf(0, rlog).buf(1, y.gb).buf(2, ridx).buf(3, rw).args(4, ra);
+            e.groups(MTLSizeMake(R, 1, 1), MTLSizeMake(32, 1, 1));
+            e.k("ds_swiglu").buf(0, sg).buf(1, su).buf(2, sa).args(3, swa);
+            e.threads(MTLSizeMake(I, R, 1), MTLSizeMake(256, 1, 1));
+            e.bar();
+            mx_gather_qmv(g, e, xn, H, y.w1, rowof, ridx, g1, RK, dummy);
+            mx_gather_qmv(g, e, xn, H, y.w3, rowof, ridx, u3, RK, dummy);
+            ds_run_lin(g, e, sa, y.s2, so, R);
+            e.bar();
+            e.k("ds_swiglu").buf(0, g1).buf(1, u3).buf(2, act).args(3, swa);
+            e.threads(MTLSizeMake(I, RK, 1), MTLSizeMake(256, 1, 1));
+            e.bar();
+            mx_gather_qmv(g, e, act, I, y.w2, iota, ridx, dn, RK, dummy);
+            e.bar();
+            struct { int H, k; } cba{H, K};
+            e.k("ds_comb_expand").buf(0, dn).buf(1, iota).buf(2, rw).buf(3, so).buf(4, st).buf(5, mixF).args(6, cba);
+            e.threads(MTLSizeMake(H, R, 1), MTLSizeMake(256, 1, 1));
+            e.phases_end();
+          } else {
           {  // router logits as a GEMV, then the selection (one simdgroup per row)
             if (ds_rows_max > 0 && R <= std::min(ds_rows_max, 8) && H % 64 == 0 && E_ % 8 == 0)
               ds_rows_run(g, e, 1, y.gw, y.gw, xn, H, rlog, E_, E_, H, R, true);
@@ -1196,7 +1282,6 @@ struct Dsv41 {
               e.groups(MTLSizeMake(R, 1, 1), MTLSizeMake(32, 1, 1));
             }
           }
-          struct { int I; float lim; } swa{I, c.swiglu_limit};
           const BufRef* cinv = &inv;
           const bool qx = qat && !(R > gather_rows && a8_rows > 0 && RK >= a8_rows);  // (the A8 opt-in keeps its own rounding)
           const BufRef& xe = qx ? xq : xn;  // QAT: FP8 expert / shared-expert input (the router reads xn)
@@ -1285,6 +1370,7 @@ struct Dsv41 {
             e.k("ds_hc_expand").buf(0, st).buf(1, mixF).buf(2, f).args(3, ea);
             e.threads(MTLSizeMake(H, R, 1), MTLSizeMake(256, 1, 1));
           }
+          }  // !phf
         }
         tC += now() - t4;
         first = false;
