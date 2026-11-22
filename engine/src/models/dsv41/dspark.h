@@ -74,6 +74,7 @@ struct DsDraft {
   const bool phases = knob::on(KN::DS_DRAFT_PHASES);
   const int vocab = knob::i(KN::DS_DSPARK_VOCAB);
   const bool top64 = knob::on(KN::DS_DSPARK_TOP64);
+  const bool dxq = knob::on(KN::DS_DSPARK_XQMV);
   static constexpr int kMkP = 512;  // ds_markov_part threadgroups a row
   BufRef mkv, mki;
   FILE* dump = nullptr;  // DS_DSPARK_DUMP: records for tools/ds_dspark_ref.py (int32 header, then the payload)
@@ -200,7 +201,7 @@ struct DsDraft {
     struct { int H; } ea{H};
     BufRef scr = m.tmp(lp.scratch_bytes);
     // DS_DRAFT_PHASES: independent dispatches between explicit barriers (row-kernel linears only: one dispatch each)
-    const bool ph = phases && e.conc && W <= 8 && m.xqmv_rows <= 0;
+    const bool ph = phases && e.conc && W <= 8 && m.xqmv_rows <= 0 && !dxq;
     for (int st = 0; st < 3; st++) {
       Dsv41::Layer& y = S[st];
       m.mhc(e, y.hcA, m.mixA, m.mixF, y.anw, m.xn, W, st == 0);
@@ -290,7 +291,7 @@ struct DsDraft {
       e.groups(MTLSizeMake(W, 1, 1), MTLSizeMake(32, 1, 1));
       m.fq8(e, m.xn, m.xq, (size_t)W * H);
       BufRef plan;
-      if (m.xqmv_rows > 0 && y.w1.bits == 4) {  // each expert once for the block's rows that picked it
+      if ((m.xqmv_rows > 0 || dxq) && y.w1.bits == 4) {  // each expert once for the block's rows that picked it
         plan = m.tmp(ds_xplan_ints(RK) * 4);
         ds_xplan_run(e, m.ridx, plan, RK);
         ds_xqmv2_run(e, m.xq, y.w1, y.w3, plan, m.g1, m.u3, RK, K);
