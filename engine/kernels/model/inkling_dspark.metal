@@ -197,10 +197,14 @@ kernel void ink_ds_attn(device const float* Q [[buffer(0)]], device const bfloat
   for (int g = 0; g < G; g++) O[((size_t)r * a.H + kh * G + g) * DH + tid] = bfloat(acc[g] / stat[1][g]);
 }
 
-// ---- h += y (f32). grid (n).
+// ---- h += y (f32 or bf16 y). grid (n).
 kernel void ink_ds_add(device float* H [[buffer(0)]], device const float* Y [[buffer(1)]],
                        constant int& n [[buffer(2)]], uint i [[thread_position_in_grid]]) {
   if ((int)i < n) H[i] += Y[i];
+}
+kernel void ink_ds_add_b16(device float* H [[buffer(0)]], device const bfloat* Y [[buffer(1)]],
+                           constant int& n [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+  if ((int)i < n) H[i] += float(Y[i]);
 }
 
 // ---- SwiGLU (SiLU): hh[r][i] = silu(g) * u from gu [R][2I] = [gate | up]. grid (I, R).
@@ -266,19 +270,20 @@ kernel void ink_ds_mk_gate(device const float* P [[buffer(0)]], device const bfl
 
 // ---- proposal: l = cap tanh((base[b][step] + markov[b] + fold_bias) / cap) over the unpadded vocabulary, argmax
 // (ties: the lower id). prev[b] = drafts[b][step] = the pick. grid (B), 1024 threads.
-kernel void ink_ds_pick(device const float* base [[buffer(0)]], device const float* mk [[buffer(1)]],
+template <typename TB>
+kernel void ink_ds_pick(device const TB* base [[buffer(0)]], device const float* mk [[buffer(1)]],
                         device const float* fbias [[buffer(2)]], device int* prev [[buffer(3)]],
                         device int* drafts [[buffer(4)]], constant DsMk& a [[buffer(5)]],
                         uint b [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
                         uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
   threadgroup float bv[32];
   threadgroup int bi[32];
-  device const float* x = base + ((size_t)b * (a.W - 1) + a.step) * a.Vu;
+  device const TB* x = base + ((size_t)b * (a.W - 1) + a.step) * a.Vu;
   device const float* m = mk + (size_t)b * a.Vu;
   float best = -INFINITY;
   int arg = 0x7fffffff;
   for (int v = tid; v < a.Vu; v += 1024) {
-    const float l = precise::tanh((x[v] + m[v] + fbias[v]) / a.cap) * a.cap;
+    const float l = precise::tanh((float(x[v]) + m[v] + fbias[v]) / a.cap) * a.cap;
     if (l > best) { best = l; arg = v; }  // v increases: the first max is the lowest id
   }
   for (int off = 16; off; off >>= 1) {
@@ -297,3 +302,8 @@ kernel void ink_ds_pick(device const float* base [[buffer(0)]], device const flo
     drafts[b * (a.W - 1) + a.step] = I;
   }
 }
+#define INK_DS_PICK(NAME, TB)                                                                                    \
+  template [[host_name(NAME)]] kernel void ink_ds_pick<TB>(device const TB*, device const float*, device const float*, \
+                                                           device int*, device int*, constant DsMk&, uint, uint, uint, uint);
+INK_DS_PICK("ink_ds_pick", float)
+INK_DS_PICK("ink_ds_pick_b16", bfloat)

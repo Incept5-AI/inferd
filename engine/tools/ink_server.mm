@@ -209,8 +209,8 @@ int main(int argc, char** argv) {
             if (dr) dr->load_slot(s, slots[s].snapdr);
             slots[s].toks = slots[s].snap;
           }
-          if (best >= 0) { r->fed = slots[s].toks; r->cached = best_len; }
           if (exact) r->pre_logits = slots[s].snaplg;
+          if (best >= 0) { r->fed = slots[s].toks; r->cached = best_len; }
           else {
             r->fed.clear(); m.zero_slot(s); slots[s].toks.clear(); slots[s].snap.clear();
             if (dr) dr->reset_slot(s);

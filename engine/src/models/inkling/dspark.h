@@ -284,18 +284,19 @@ struct InkDraft {
         e.k("ink_ds_attn").buf(0, Q).buf(1, BK).buf(2, qkv).buf(3, RK).buf(4, RV).buf(5, tag).buf(6, pos).buf(7, slots)
             .buf(8, ob).args(9, ba);
         e.groups(MTLSizeMake(Hkv, R, 1), MTLSizeMake(128, 1, 1));
-        m.lin(e, ob, L.Wo, y, R, D, H * Dh, true);
-        add(e, h, y, R * D);
+        linadd(e, ob, L.Wo, R, D, H * Dh);
         m.rmsnorm(e, h, L.post_ln, x, R);
         m.lin(e, x, L.Wgu, gu, R, 2 * I, D);
         e.k("ink_ds_silu").buf(0, gu).buf(1, hh).args(2, I);
         e.threads(MTLSizeMake(I, R, 1), MTLSizeMake(256, 1, 1));
-        m.lin(e, hh, L.Wd, y, R, D, I, true);
-        add(e, h, y, R * D);
+        linadd(e, hh, L.Wd, R, D, I);
       }
       e.k("ink_ds_norm_out").buf(0, h).buf(1, norm).buf(2, dh).args(3, ba);
       e.groups(MTLSizeMake(B * (W - 1), 1, 1), MTLSizeMake(256, 1, 1));
-      m.lin(e, dh, m.unembed, base, B * (W - 1), Vu, D, true);  // [B][W-1][Vu] (ldc Vu)
+      // base logits [B][W-1][Vu]: f32 GEMV up to 8 rows (one head read), else the NAX GEMM in bf16 (the ink_mv16 f32
+      // path re-reads the 0.92 GB head every 8 rows: at 4 sequences the drafter pass cost more than it saved)
+      const bool wide = B * (W - 1) > 8;
+      m.lin(e, dh, m.unembed, base, B * (W - 1), Vu, D, !wide);
       for (int s = 0; s < k; s++) {
         DsMk mk{D, W, rank, Vu, s, cap, m.cfg.final_cap};
         e.k("ink_ds_mk_in").buf(0, state).buf(1, w1).buf(2, prev).buf(3, dh).buf(4, mkr).buf(5, pos).buf(6, mkin)
@@ -305,12 +306,19 @@ struct InkDraft {
         e.k("ink_ds_mk_gate").buf(0, mkp).buf(1, rnn_b).buf(2, state).buf(3, latent).args(4, mk);
         e.groups(MTLSizeMake(B, 1, 1), MTLSizeMake(rank, 1, 1));
         m.lin(e, latent, fold, mklog, B, Vu, rank, true);
-        e.k("ink_ds_pick").buf(0, base).buf(1, mklog).buf(2, fbias).buf(3, prev).buf(4, drafts).args(5, mk);
+        e.k(wide ? "ink_ds_pick_b16" : "ink_ds_pick").buf(0, base).buf(1, mklog).buf(2, fbias).buf(3, prev).buf(4, drafts).args(5, mk);
         e.groups(MTLSizeMake(B, 1, 1), MTLSizeMake(1024, 1, 1));
       }
     });
     out.assign(B, {});
     for (int b = 0; b < B; b++) out[b].assign(drafts.ptr<int>() + b * (W - 1), drafts.ptr<int>() + b * (W - 1) + k);
+  }
+  // h += A W^T: f32 GEMV up to 8 rows; above, the NAX GEMM in bf16 (one weight read) and a bf16 add
+  void linadd(Enc& e, const BufRef& A, const BufRef& Wt, int M, int N, int K) {
+    if (M <= 8) { m.lin(e, A, Wt, y, M, N, K, true); add(e, h, y, M * N); return; }
+    m.lin(e, A, Wt, y, M, N, K);  // bf16 into y's bytes
+    e.k("ink_ds_add_b16").buf(0, h).buf(1, y).args(2, M * N);
+    e.threads(MTLSizeMake(M * N, 1, 1), MTLSizeMake(256, 1, 1));
   }
   void add(Enc& e, const BufRef& X, const BufRef& Y, int n) {
     e.k("ink_ds_add").buf(0, X).buf(1, Y).args(2, n);
