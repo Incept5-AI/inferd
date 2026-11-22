@@ -15,8 +15,8 @@ using namespace metal;
 struct G5bArgs { int R, D, n; float eps, neps; int pad; };  // n: Sinkhorn iterations; eps: mHC norm; neps: RMSNorm
 
 // grid (16, R) threadgroups of 256: chunk c covers d in [c * D / 16, (c + 1) * D / 16) of every stream.
-template <int MODE>
-kernel void g5b_part(device bfloat* X [[buffer(0)]], device const float* fn [[buffer(1)]], device float* part [[buffer(2)]],
+template <int MODE, typename FT>  // FT: the fn matrix's storage (float, or bfloat when every value is bf16-exact: P19q)
+kernel void g5b_part(device bfloat* X [[buffer(0)]], device const FT* fn [[buffer(1)]], device float* part [[buffer(2)]],
                      device const bfloat* r [[buffer(3)]], device const bfloat* y [[buffer(4)]],
                      device const bfloat* ysh [[buffer(5)]], device const float* rw [[buffer(6)]],
                      device const float* post [[buffer(7)]], device const float* comb [[buffer(8)]],
@@ -52,8 +52,8 @@ kernel void g5b_part(device bfloat* X [[buffer(0)]], device const float* fn [[bu
     for (int s = 0; s < 4; s++) {
       const float v = xs[s];
       acc[24] = fma(v, v, acc[24]);
-      device const float* f = fn + (size_t)s * D + d;
-      for (int j = 0; j < 24; j++) acc[j] = fma(v, f[(size_t)j * W], acc[j]);
+      device const FT* f = fn + (size_t)s * D + d;
+      for (int j = 0; j < 24; j++) acc[j] = fma(v, float(f[(size_t)j * W]), acc[j]);
     }
   }
   for (int j = 0; j < 25; j++) { const float s = simd_sum(acc[j]); if (lane == 0) red[sg][j] = s; }
@@ -193,11 +193,14 @@ kernel void g5b_fin(device const bfloat* X [[buffer(0)]], device const float* pa
   }
 }
 
-#define G5B_PART(MODE)                                                                                                  \
-  template [[host_name("g5b_part" #MODE)]] kernel void g5b_part<MODE>(                                                 \
-      device bfloat*, device const float*, device float*, device const bfloat*, device const bfloat*,                  \
+#define G5B_PART(MODE, FT, sfx)                                                                                         \
+  template [[host_name("g5b_part" #MODE sfx)]] kernel void g5b_part<MODE, FT>(                                         \
+      device bfloat*, device const FT*, device float*, device const bfloat*, device const bfloat*,                     \
       device const bfloat*, device const float*, device const float*, device const float*, constant G5bArgs&, uint2,   \
       uint, uint, uint);
-G5B_PART(0)
-G5B_PART(1)
-G5B_PART(2)
+G5B_PART(0, float, "")
+G5B_PART(1, float, "")
+G5B_PART(2, float, "")
+G5B_PART(0, bfloat, "h")
+G5B_PART(1, bfloat, "h")
+G5B_PART(2, bfloat, "h")

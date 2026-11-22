@@ -152,6 +152,16 @@ inline BufRef load_f32(Gpu& g, const Checkpoint& ck, const std::string& name) {
   memcpy(b.ptr<char>(), f.data(), f.size() * 4);
   return b;
 }
+// A float tensor whose every value is bf16-exact, stored as bf16 (P19q: the mHC fn matrices; Jundot keeps them fp32
+// with zero low halves, pipenetwork stores bf16). Kernels widen each value back to the same fp32 operand. Empty when
+// any value is not exact.
+inline BufRef load_f32_as_b16(Gpu& g, const Checkpoint& ck, const std::string& name) {
+  auto f = read_f32(ck, name);
+  for (float v : f) { uint32_t u; memcpy(&u, &v, 4); if (u & 0xffffu) return {}; }
+  BufRef b = g5_alloc(g, f.size() * 2);
+  for (size_t i = 0; i < f.size(); i++) { uint32_t u; memcpy(&u, &f[i], 4); b.ptr<uint16_t>()[i] = (uint16_t)(u >> 16); }
+  return b;
+}
 // A float tensor as bf16 (norm weights, conv weights).
 inline BufRef load_b16(Gpu& g, const Checkpoint& ck, const std::string& name) {
   auto f = read_f32(ck, name);
@@ -175,6 +185,7 @@ struct Glm5Flash {
   struct Layer {
     bool linear = false, moe = false;
     BufRef in_norm, post_norm, ahc_fn, ahc_base, ahc_scale, fhc_fn, fhc_base, fhc_scale;
+    BufRef ahc_fnh, fhc_fnh;  // bf16 copies of the fn matrices (P19q), empty unless bf16-exact
     QW q, k, v, fa, ga, b, fb, gb, o;          // KDA
     BufRef conv_w, A_log, dt_bias, onorm;
     QW q_a, q_b, kv_a, eq, uo, o_mla;           // MLA
@@ -255,6 +266,10 @@ struct Glm5Flash {
     y.fhc_fn = load_f32(g, ck, p + "ffn_hc.fn");
     y.fhc_base = load_f32(g, ck, p + "ffn_hc.base");
     y.fhc_scale = load_f32(g, ck, p + "ffn_hc.scale");
+    if (knob::i(KN::G5_HC_FUSE)) {  // decode-sized boundaries read the bf16 copy (P19q; ~72 MB a model)
+      y.ahc_fnh = load_f32_as_b16(g, ck, p + "attn_hc.fn");
+      y.fhc_fnh = load_f32_as_b16(g, ck, p + "ffn_hc.fn");
+    }
     const std::string a = p + "self_attn.";
     if (y.linear) {
       y.q = load_qw(g, ck, a + "q_proj");

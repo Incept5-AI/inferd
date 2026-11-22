@@ -352,11 +352,11 @@ struct G5Engine {
     static const bool hc_fuse = knob::i(KN::G5_HC_FUSE);
     const bool use_bd = hc_fuse && R <= 8;
     int pend = 0;
-    auto boundary = [&](Enc& e, const BufRef& fn, const BufRef& base, const BufRef& sc, const BufRef& nw) {
+    auto boundary = [&](Enc& e, const BufRef& fn, const BufRef& fnh, const BufRef& base, const BufRef& sc, const BufRef& nw) {
       const G5bArgs ba{R, D, m.sinkhorn, m.eps, m.eps, 0};
       char nm[16];
-      snprintf(nm, sizeof nm, "g5b_part%d", pend);
-      e.k(nm).buf(0, X).buf(1, fn).buf(2, hpart).buf(3, r_).buf(4, yg).buf(5, sh).buf(6, rw).buf(7, post).buf(8, comb)
+      snprintf(nm, sizeof nm, "g5b_part%d%s", pend, fnh.buf ? "h" : "");  // P19q: bf16 fn when it is exact (same operands)
+      e.k(nm).buf(0, X).buf(1, fnh.buf ? fnh : fn).buf(2, hpart).buf(3, r_).buf(4, yg).buf(5, sh).buf(6, rw).buf(7, post).buf(8, comb)
           .args(9, ba);
       e.groups(S3(16, R), S3(256));
       e.k("g5b_fin").buf(0, X).buf(1, hpart).buf(2, base).buf(3, sc).buf(4, nw).buf(5, xn).buf(6, post).buf(7, comb)
@@ -388,7 +388,7 @@ struct G5Engine {
       const Glm5Flash::Layer& y = Ly[li];
       m.prof_label = y.linear ? (y.moe ? "kda+moe-gate" : "kda+mlp") : "mla+moe-gate";
       m.run([&](Enc& e) {
-        if (use_bd) boundary(e, y.ahc_fn, y.ahc_base, y.ahc_scale, y.in_norm);
+        if (use_bd) boundary(e, y.ahc_fn, y.ahc_fnh, y.ahc_base, y.ahc_scale, y.in_norm);
         else {
           hc_pre(e, y.ahc_fn, y.ahc_base, y.ahc_scale);
           rmsnorm(e, xc, y.in_norm, xn, R, D);
@@ -605,7 +605,7 @@ struct G5Engine {
         }
         if (use_bd) {
           pend = 1;
-          boundary(e, y.fhc_fn, y.fhc_base, y.fhc_scale, y.post_norm);
+          boundary(e, y.fhc_fn, y.fhc_fnh, y.fhc_base, y.fhc_scale, y.post_norm);
         } else {
           hc_expand(e);
           hc_pre(e, y.fhc_fn, y.fhc_base, y.fhc_scale);
