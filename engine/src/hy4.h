@@ -266,6 +266,7 @@ struct Hy4 {
     moe_op.reserve(c, rows);
     moe_op.reserve_gpu(c);
     moe_op.reserve_sorted(c);
+    moe_op.reserve_m1(c, nullptr);
     ihc.reserve(c, std::min(rows, 64));
     const size_t R = rows;
     xc = c.scratch(R * D * 4), xn = c.scratch(R * D * 2), br = c.scratch(R * D * 2), post = c.scratch(R * 16);
@@ -351,6 +352,9 @@ struct Hy4 {
         e.threads(S3(inter, R), S3(256));
         ops::mm(g, e, mlp_a, y.down.q, mlp_d, R);
         ops::rmsnorm(e, "bbb", mlp_d, y.fc2_norm, br, R, D, eps);
+        ihc.post(e, X, br, post, R);
+      } else if (gpu_moe && moe_op.m1_ok(y.mo, R)) {
+        moe_op.decode_m1(g, e, xn, y.mo, R, br);
         ihc.post(e, X, br, post, R);
       } else {
         moe_op.route(g, e, xn, y.mo, R);

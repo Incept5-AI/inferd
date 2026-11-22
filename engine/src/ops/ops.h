@@ -367,6 +367,55 @@ class MoeOp {
     mm(g, e, accb, w.lat_up.q, ro, R);
     rmsnorm(e, "bbb", ro, w.norm, out, R, sp.D, sp.eps, 0, 0, &sh);
   }
+  // Decode steps (R <= 8), the decodek kernels (kernels/moe/moe_m1.metal, results/decodek-proto-2026-11-21, "new-rr"):
+  // latent down projection (qmv), m1_logits (router, each router row read once for all rows), m1_route2 (rank-form
+  // top-k = hy_rsel's picks and weights), m1_gu (routed gate/up on the latent + the shared expert's gate/up on the full
+  // width, one launch), m1_dn (routed + shared down), m1_comb_hy4 (bf16 latent combine in pick order), up projection,
+  // combine norm (+ shared). Exact class: fp32 sums in a fixed order, the old chain's bf16 rounding points; a row's
+  // bits do not depend on B. Shapes: gu / dn 1 simdgroup x 2 rows, router split 2 (the prototype's measured best).
+  BufRef rsg, ctr;
+  bool m1 = false;
+  struct M1Args { int R, umax; float scale, rlim, slim; int pad; };
+  struct M1Comb { int R, D; };
+  void reserve_m1(OpCtx& c, const MoeWeights* any) {
+    m1 = knob::on(KN::HY_M1) && sp.D == 3072 && sp.E == 512 && sp.K == 16 && sp.I == 1536 && sp.L == 1536;
+    rsg = c.scratch((size_t)maxR * 4), ctr = c.scratch(16);
+    memset(ctr.ptr<char>(), 0, 16);
+    (void)any;
+  }
+  bool m1_ok(const MoeWeights& w, int R) const {
+    return m1 && R <= kGpuRows && w.gu.q.bits == 4 && w.dn.q.bits == 4 && w.sh_g.q.bits == 4 && w.sh_u.q.bits == 4 &&
+           w.sh_d.q.bits == 4 && w.gu.f.group == 64 && w.dn.f.group == 64 && w.sh_g.f.group == 64 &&
+           w.sh_u.f.group == 64 && w.sh_d.f.group == 64;
+  }
+  void decode_m1(Gpu& g, Enc& e, const BufRef& xn, const MoeWeights& w, int R, const BufRef& out) {
+    mm(g, e, xn, w.lat_dn.q, lin, R);
+    const M1Args a{R, std::min(sp.E, R * sp.K), sp.scale, sp.limit, INFINITY, 0};
+    const int mb = R <= 1 ? 1 : R <= 2 ? 2 : R <= 4 ? 4 : 8;
+    char nm[40];
+    snprintf(nm, sizeof nm, "m1_logits_hy4_s2_b%d", mb);
+    e.k(nm).buf(0, xn).buf(1, w.router).buf(2, w.router).buf(3, w.router).buf(4, rlog).buf(5, w.bias).buf(6, ctr)
+        .buf(7, ridx).buf(8, rw).buf(9, rsg).buf(10, ctr).args(11, a);
+    e.groups(S3((sp.E + 3) / 4), S3(256));
+    e.k("m1_route2_hy4").buf(0, rlog).buf(1, w.bias).buf(2, ridx).buf(3, rw).buf(4, rsg).args(5, a);
+    e.groups(S3(R), S3(256));
+    const size_t urow = (size_t)sp.I * (sp.L * 4 / 8), us = (size_t)sp.I * (sp.L / 64) * 2;  // up half of [2I][L]
+    e.k("m1_gu_hy4_n1_r2_b1_px").buf(0, lin).buf(1, xn).buf(2, w.gu.q.wq).buf(3, w.gu.q.s).buf(4, w.gu.q.b)
+        .buf(5, w.gu.q.wq.at(urow)).buf(6, w.gu.q.s.at(us)).buf(7, w.gu.q.b.at(us))
+        .buf(8, w.sh_g.q.wq).buf(9, w.sh_g.q.s).buf(10, w.sh_g.q.b).buf(11, w.sh_u.q.wq).buf(12, w.sh_u.q.s)
+        .buf(13, w.sh_u.q.b).buf(14, rlog).buf(15, w.bias).buf(16, ctr).buf(17, ridx).buf(18, rw).buf(19, rsg)
+        .buf(20, act).buf(21, sa).args(22, a);
+    e.groups(S3((std::max(sp.I, sp.I) + 1) / 2, R * (sp.K + 1)), S3(32));
+    e.k("m1_dn_hy4_n1_r2_b1_pk").buf(0, act).buf(1, sa).buf(2, w.dn.q.wq).buf(3, w.dn.q.s).buf(4, w.dn.q.b)
+        .buf(5, w.sh_d.q.wq).buf(6, w.sh_d.q.s).buf(7, w.sh_d.q.b).buf(8, ctr).buf(9, ridx).buf(10, yg).buf(11, sh)
+        .args(12, a);
+    e.groups(S3((std::max(sp.L, sp.D) + 1) / 2, R * (sp.K + 1)), S3(32));
+    const M1Comb ca{R, sp.L};
+    e.k("m1_comb_hy4").buf(0, accb).buf(1, yg).buf(2, rw).args(3, ca);
+    e.threads(S3(sp.L, R), S3(256));
+    mm(g, e, accb, w.lat_up.q, ro, R);
+    rmsnorm(e, "bbb", ro, w.norm, out, R, sp.D, sp.eps, 0, 0, &sh);
+  }
   // Part 2 (after the host has read ridx / rw): routed experts, up projection, combine norm -> out [R][D] bf16.
   void experts(Gpu& g, Enc& e, const MoeWeights& w, int R, const BufRef& out) {
     std::vector<std::vector<std::pair<int, float>>> by(sp.E);
