@@ -467,6 +467,21 @@ kernel void ds_fq8(device const bfloat* x [[buffer(0)]], device bfloat* y [[buff
   const float v = clamp(value / scale, -448.0f, 448.0f);
   y[i] = bfloat(ds_e4m3_round(v) * scale);
 }
+// ds_fq8 that also writes the rounded values as half (yh) for ds_mm8h (kernels/model/dsv41_mma.metal): half(bf16 value),
+// exact whenever the block's values lie in half's range. y may be x; yh is separate.
+kernel void ds_fq8h(device const bfloat* x [[buffer(0)]], device bfloat* y [[buffer(1)]], constant DsFqArgs2& a [[buffer(2)]],
+                    device half* yh [[buffer(3)]], uint i [[thread_position_in_grid]]) {
+  if ((int)i >= a.n) return;
+  const float value = float(x[i]);
+  const float amax = max(simd_max(fabs(value)), 1e-4f);
+  const uint bits = as_type<uint>(amax * (1.0f / 448.0f));
+  const uint ex = (bits >> 23) + ((bits & 0x7fffffu) != 0);
+  const float scale = as_type<float>(ex << 23);
+  const float v = clamp(value / scale, -448.0f, 448.0f);
+  const bfloat r = bfloat(ds_e4m3_round(v) * scale);
+  y[i] = r;
+  yh[i] = half(float(r));
+}
 inline float ds_e2m1(float v) {
   const float m = fabs(v);
   const int idx = (m > 0.25f) + (m > 1.25f) + (m > 2.5f) + (m > 5.0f) + (m >= 0.75f) + (m >= 1.75f) + (m >= 3.5f);

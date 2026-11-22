@@ -147,11 +147,13 @@ inline void ds_rows_run(Gpu& g, Enc& e, int wt, const BufRef& W, const BufRef& S
 // ds_mm8 / ds_mm16 (kernels/model/dsv41_mma.metal): the same product on matmul2d row tiles (TM 8 or 16 rows, KSG
 // simdgroups split K inside a threadgroup, summed in a fixed order; KC groups of activations staged a chunk, mx8 only).
 // N % 32 == 0, K % 64 == 0, T <= TM. wz in weight elements (bytes of codes for mx8), sz in scale bytes.
-struct DsMmCfg { int tm = 8, ksg = 4, kc = 2, tn = 0; };  // tn: 0 MLX layout, 32 / 64 tile-major (ds_tile_*)
+struct DsMmCfg { int tm = 8, ksg = 4, kc = 2, tn = 0; bool ah = false; int np = 1; int ws = 0; };  // ws > 0: ds_mm8w with KS = ws (ah)  // tn: 0 MLX layout, 32 / 64 tile-major (ds_tile_*); ah: x is half (ds_mm8h, tn 32)
 inline void ds_mm_run(Gpu& g, Enc& e, int wt, const BufRef& W, const BufRef& S, const BufRef& x, int ldx, const BufRef& y,
                       int ldy, int N, int K, int T, bool f32, int Z, long xz, long wz, long sz, long yz, DsMmCfg c) {
   char n[64];
-  if (wt == 0) {
+  if (wt == 0 && c.ah && c.ws) snprintf(n, sizeof n, "ds_mm8w_m%d_s%d_k%d_%s", c.tm, c.ksg, c.ws, f32 ? "f" : "b");
+  else if (wt == 0 && c.ah) snprintf(n, sizeof n, "ds_mm8h_m%d_s%d_p%d_%s", c.tm, c.ksg, c.np, f32 ? "f" : "b");
+  else if (wt == 0) {
     if (c.tn) snprintf(n, sizeof n, "ds_mm8t%d_m%d_s%d_k%d_%s", c.tn, c.tm, c.ksg, c.kc, f32 ? "f" : "b");
     else snprintf(n, sizeof n, "ds_mm8_m%d_s%d_k%d_%s", c.tm, c.ksg, c.kc, f32 ? "f" : "b");
   } else snprintf(n, sizeof n, "ds_mm16%s_m%d_s%d_%s", c.tn ? "t" : "", c.tm, c.ksg, f32 ? "f" : "b");
@@ -740,6 +742,11 @@ struct Dsv41 {
   void fq8(Enc& e, const BufRef& in, const BufRef& out, size_t n) {
     struct { int n, mode; } a{(int)n, 0};
     e.k("ds_fq8").buf(0, in).buf(1, out).args(2, a);
+    e.threads(MTLSizeMake(n, 1, 1), MTLSizeMake(256, 1, 1));
+  }
+  void fq8h(Enc& e, const BufRef& in, const BufRef& out, const BufRef& outh, size_t n) {  // fq8 + a half copy (ds_mm8h input)
+    struct { int n, mode; } a{(int)n, 0};
+    e.k("ds_fq8h").buf(0, in).buf(1, out).args(2, a).buf(3, outh);
     e.threads(MTLSizeMake(n, 1, 1), MTLSizeMake(256, 1, 1));
   }
   void fq4(Enc& e, const BufRef& x_, size_t n, int mode) {

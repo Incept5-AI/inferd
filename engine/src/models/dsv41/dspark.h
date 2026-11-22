@@ -171,14 +171,27 @@ struct DsDraft {
   const bool dxq = knob::on(KN::DS_DSPARK_XQMV);
   const bool head8 = knob::on(KN::DS_DSPARK_HEAD8);
   const bool mkfuse = knob::on(KN::DS_DSPARK_MKFUSE);
-  const bool mma = knob::on(KN::DS_DSPARK_MMA);
+  const int mma_mode = knob::i(KN::DS_DSPARK_MMA);
+  const bool mma = mma_mode > 0, mmah = mma_mode == 2;
+  BufRef xqh, qnh, oah, sah;  // DS_DSPARK_MMA=2: half copies of the fq8-rounded inputs of the tiled MXFP8 linears
   const int mma_ksg = knob::i(KN::DS_MMA_KSG);
   bool woa_tiled = false, gw_tiled = false, h8_tiled = false;
   DsMmCfg mcfg(bool bf16) const { return DsMmCfg{8, mma_ksg, 2, bf16 ? 0 : 32}; }
   // A drafter linear at W rows: the matmul2d row tile when its weights were repacked (DS_DSPARK_MMA), else as before.
   void dl(Enc& e, const BufRef& x, const DsLin& l, const BufRef& y) {
-    if (l.tiled) ds_mm_run(g, e, 0, l.mx.w, l.mx.s, x, l.K, y, l.N, l.N, l.K, W, false, 1, 0, 0, 0, 0, mcfg(false));
+    if (l.tiled && mmah) {
+      const BufRef& xh = x.buf == m.xq.buf && x.off == m.xq.off ? xqh : x.buf == m.qn.buf && x.off == m.qn.off ? qnh
+                       : x.buf == m.oa.buf && x.off == m.oa.off ? oah : sah;
+      DsMmCfg c = mcfg(false);
+      c.ah = true;
+      ds_mm_run(g, e, 0, l.mx.w, l.mx.s, xh, l.K, y, l.N, l.N, l.K, W, false, 1, 0, 0, 0, 0, c);
+    } else if (l.tiled) ds_mm_run(g, e, 0, l.mx.w, l.mx.s, x, l.K, y, l.N, l.N, l.K, W, false, 1, 0, 0, 0, 0, mcfg(false));
     else ds_run_lin(g, e, x, l, y, W);
+  }
+  // fq8 of a tiled linear's input: with DS_DSPARK_MMA=2 also its half copy
+  void fqx(Enc& e, const BufRef& in, const BufRef& out, const BufRef& h, size_t n) {
+    if (mmah) m.fq8h(e, in, out, h, n);
+    else m.fq8(e, in, out, n);
   }
   void gate(Enc& e, Dsv41::Layer& y) {  // router logits (fp32), E x H bf16
     if (gw_tiled) ds_mm_run(g, e, 1, y.gw, y.gw, m.xn, m.H, m.rlog, E, E, m.H, W, true, 1, 0, 0, 0, 0, DsMmCfg{8, mma_ksg, 2, 32});
@@ -303,6 +316,10 @@ struct DsDraft {
         ds_tile_bf16(y.gw, 1, E, m.H);
       }
       woa_tiled = gw_tiled = true;
+      if (mmah) {
+        xqh = g.alloc((size_t)W * m.H * 2); qnh = g.alloc((size_t)W * m.c.q_lora * 2);
+        oah = g.alloc((size_t)W * m.c.o_groups * m.c.o_lora * 2); sah = g.alloc((size_t)W * m.c.moe_inter * 2);
+      }
       if (head8 && h8.N % 32 == 0) { ds_tile_mx8(h8.w, h8.s, 1, h8.N, h8.K, 32); h8_tiled = true; }
       fprintf(stderr, "dspark: matmul2d row tiles (DS_DSPARK_MMA), weights tile-major in %.1f s\n", CFAbsoluteTimeGetCurrent() - t0);
     }
@@ -382,7 +399,7 @@ struct DsDraft {
     for (int st = 0; st < 3; st++) {
       Dsv41::Layer& y = S[st];
       m.mhc(e, y.hcA, m.mixA, m.mixF, y.anw, m.xn, W, st == 0);
-      m.fq8(e, m.xn, m.xq, (size_t)W * H);
+      fqx(e, m.xn, m.xq, xqh, (size_t)W * H);
       if (ph && ds_rows_ok(y.wqa, W) && ds_rows_ok(y.wkv, W) && ds_rows_ok(y.wqb, W)) {
         e.phases_begin();
         dl(e, m.xq, y.wqa, m.qa);
@@ -391,7 +408,7 @@ struct DsDraft {
         m.norm(e, m.qa, y.qnw, m.qn, W, m.c.q_lora);
         m.norm(e, m.kv, y.kvnw, m.kv, W, D);
         e.bar();
-        m.fq8(e, m.qn, m.qn, (size_t)W * m.c.q_lora);
+        fqx(e, m.qn, m.qn, qnh, (size_t)W * m.c.q_lora);
         rope(e, m.kv, dpos, W, 1, 0);
         e.bar();
         dl(e, m.qn, y.wqb, m.q);
@@ -402,7 +419,7 @@ struct DsDraft {
       } else {
       dl(e, m.xq, y.wqa, m.qa);
       m.norm(e, m.qa, y.qnw, m.qn, W, m.c.q_lora);
-      m.fq8(e, m.qn, m.qn, (size_t)W * m.c.q_lora);
+      fqx(e, m.qn, m.qn, qnh, (size_t)W * m.c.q_lora);
       dl(e, m.qn, y.wqb, m.q);
       rope(e, m.q, dpos, W, NH, 0);
       dl(e, m.xq, y.wkv, m.kv);
@@ -429,7 +446,7 @@ struct DsDraft {
       else
         ds_rows_run(g, e, 1, y.woa, y.woa, m.att, NH * D, m.oa, m.c.o_groups * m.c.o_lora, m.c.o_lora, Kg, W, false,
                     m.c.o_groups, Kg, (long)m.c.o_lora * Kg, 0, m.c.o_lora);
-      m.fq8(e, m.oa, m.oa, (size_t)W * m.c.o_groups * m.c.o_lora);
+      fqx(e, m.oa, m.oa, oah, (size_t)W * m.c.o_groups * m.c.o_lora);
       dl(e, m.oa, y.wob, m.f);
       e.k("ds_hc_expand").buf(0, m.st).buf(1, m.mixA).buf(2, m.f).args(3, ea);
       e.threads(MTLSizeMake(H, W, 1), MTLSizeMake(256, 1, 1));
@@ -439,7 +456,7 @@ struct DsDraft {
         struct { int E, H, k; float rs; } ra{E, H, K, m.c.routed_scale};
         e.phases_begin();
         gate(e, y);
-        m.fq8(e, m.xn, m.xq, (size_t)W * H);
+        fqx(e, m.xn, m.xq, xqh, (size_t)W * H);
         e.bar();
         e.k("ds_router_topk").buf(0, m.rlog).buf(1, y.gb).buf(2, m.ridx).buf(3, m.rw).args(4, ra);
         e.groups(MTLSizeMake(W, 1, 1), MTLSizeMake(32, 1, 1));
@@ -453,7 +470,7 @@ struct DsDraft {
           e.threads(MTLSizeMake(I, W, 1), MTLSizeMake(256, 1, 1));
           e.bar();
           ds_xqmv2_run(e, m.xq, y.w1, y.w3, plan, m.g1, m.u3, RK, K);
-          m.fq8(e, m.sa, m.sa, (size_t)W * I);
+          fqx(e, m.sa, m.sa, sah, (size_t)W * I);
           e.bar();
           e.k("ds_swiglu_w").buf(0, m.g1).buf(1, m.u3).buf(2, m.act).buf(3, m.rw).buf(4, m.iota).args(5, swa);
           e.threads(MTLSizeMake(I, RK, 1), MTLSizeMake(256, 1, 1));
@@ -476,7 +493,7 @@ struct DsDraft {
         e.bar();
         e.k("ds_swiglu_w").buf(0, m.g1).buf(1, m.u3).buf(2, m.act).buf(3, m.rw).buf(4, m.iota).args(5, swa);
         e.threads(MTLSizeMake(I, RK, 1), MTLSizeMake(256, 1, 1));
-        m.fq8(e, m.sa, m.sa, (size_t)W * I);
+        fqx(e, m.sa, m.sa, sah, (size_t)W * I);
         e.bar();
         m.fq8(e, m.act, m.act, (size_t)RK * I);
         dl(e, m.sa, y.s2, m.so);
@@ -493,7 +510,7 @@ struct DsDraft {
       struct { int E, H, k; float rs; } ra{E, H, K, m.c.routed_scale};
       e.k("ds_router_topk").buf(0, m.rlog).buf(1, y.gb).buf(2, m.ridx).buf(3, m.rw).args(4, ra);
       e.groups(MTLSizeMake(W, 1, 1), MTLSizeMake(32, 1, 1));
-      m.fq8(e, m.xn, m.xq, (size_t)W * H);
+      fqx(e, m.xn, m.xq, xqh, (size_t)W * H);
       BufRef plan;
       if ((m.xqmv_rows > 0 || dxq) && y.w1.bits == 4) {  // each expert once for the block's rows that picked it
         plan = m.tmp(ds_xplan_ints(RK) * 4);
@@ -512,7 +529,7 @@ struct DsDraft {
       dl(e, m.xq, y.s3, m.su);
       e.k("ds_swiglu").buf(0, m.sg).buf(1, m.su).buf(2, m.sa).args(3, swa);
       e.threads(MTLSizeMake(I, W, 1), MTLSizeMake(256, 1, 1));
-      m.fq8(e, m.sa, m.sa, (size_t)W * I);
+      fqx(e, m.sa, m.sa, sah, (size_t)W * I);
       dl(e, m.sa, y.s2, m.so);
       struct { int H, k; } cba{H, K};
       e.k("ds_comb_expand").buf(0, m.dn).buf(1, m.iota).buf(2, m.ones).buf(3, m.so).buf(4, m.st).buf(5, m.mixF).args(6, cba);
