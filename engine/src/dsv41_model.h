@@ -208,6 +208,11 @@ struct DsSeq {
   std::map<int, BufRef> vk;
   int vk0 = 0;
   std::vector<BufRef> dring;            // DSpark: per drafter stage, its context keys [kDsRing, D] by position
+  // Exact prefill cone (DS_CONE, p20-ds step 6): the midpoint layer's input rows (4 streams, and the pre that collapses
+  // them) of the last positions, by position (ring of Dsv41::cone_ring rows); tail_end = the position after the last
+  // saved row, tail_n = how many consecutive rows before it are saved.
+  BufRef tail_st, tail_mix;
+  int tail_end = -1, tail_n = 0;
 };
 
 struct Dsv41 {
@@ -408,6 +413,20 @@ struct Dsv41 {
         fprintf(stderr, "deepseek_v41: CED prefill from %d rows: layers %d.. run on each item's last %d rows\n", ced_min, mid, c.window);
       } else fprintf(stderr, "deepseek_v41: DS_CED ignored: this layer layout has no CED midpoint\n");
     }
+    if (knob::on(KN::DS_CONE)) {
+      const int mid = c.layers / 2;
+      bool ok = L[mid].src && L[mid].ratio == 1;
+      for (int l = mid + 1; l < c.layers; l++) ok = ok && !L[l].src && !L[l].engram && (L[l].ratio == 0 || c.kv_src[l] == mid);
+      if (ok && ced_min <= 0) {
+        cone_mid = mid;
+        cone_rows = c.window + (c.layers - 1 - mid) * (c.window - 1);
+        cone_ring = (cone_rows + 31) / 32 * 32;
+        if (!st2.buf) { st2 = B(R * 4 * H * 2); mixA2 = B(R * 24 * 4); xn2 = B(R * H * 2); posb2 = B(R * 4); rowsel = B(R * 4); }
+        mixF2 = B(R * 24 * 4);
+        if ((int)R < cone_rows) { fprintf(stderr, "deepseek_v41: DS_CONE needs max_rows >= %d (have %zu)\n", cone_rows, R); exit(1); }
+        fprintf(stderr, "deepseek_v41: exact prefill cone: layers %d.. run on each prompt chunk's last %d rows\n", mid, cone_rows);
+      } else fprintf(stderr, "deepseek_v41: DS_CONE ignored (layer layout, or DS_CED set)\n");
+    }
     // Dense A8 (DS_A8D rows, 0 = off): INT8 copies of the MXFP8 projections with K / 32 in {40, 72, 160, 256} and N % 64 == 0
     if (const char* a8d = knob::raw(KN::DS_A8D); a8d && atoi(a8d) > 0) {
       ds_a8d.rows = atoi(a8d); ds_a8d.max_rows = (int)R;
@@ -452,6 +471,8 @@ struct Dsv41 {
         s.comp[l] = g.alloc(rows * D * 2); s.idxk[l] = g.alloc(rows * DI * 2); s.G[l] = 0;
         if (L[l].ratio == 2) s.pend[l] = g.alloc((size_t)2 * D * 2);
       }
+    if (cone_mid > 0 && !s.tail_st.buf) { s.tail_st = g.alloc((size_t)cone_ring * 4 * H * 2); s.tail_mix = g.alloc((size_t)cone_ring * 24 * 4); }
+    s.tail_end = -1; s.tail_n = 0;
   }
 
   // DSpark verify: after a step that ran T rows of s as one all_rows item from position p0, keep only the first `keep`
@@ -548,6 +569,15 @@ struct Dsv41 {
     e.groups(MTLSizeMake(R, 1, 1), MTLSizeMake(256, 1, 1));
   }
   bool mhc_fused = knob::on(KN::DS_MHC_FUSED);
+  // DS_CONE (p20-ds step 6, TF's exact "decoder suffix cone"): the layers after the ratio-1 midpoint read only its
+  // compressed rows and their own window, so the prompt's last row (and the last window - 1 rows every later layer's
+  // ring needs) depend only on the last cone_rows = window + (layers - 1 - mid) * (window - 1) rows of the midpoint's
+  // input. A prompt chunk runs the encoder half (and the midpoint's compression) on every row, then the decoder half on
+  // those rows only, taken from the sequence's tail ring and the chunk. The first window - 1 rows a decoder layer
+  // computes are wrong (their window reaches before the cone) and are never read by a row that is kept. Bit-identical to
+  // running every row as long as the kernels' per-row results do not depend on the row count (gated).
+  int cone_mid = -1, cone_rows = 0, cone_ring = 0;
+  BufRef mixF2;
   // DS_QAT (p20-ds step 4): DeepSeek's official activation rounding (fakequant.py / kernel.py): FP8 inputs of the FP8
   // linears and experts, FP8 window key, FP4 compressed KV (e4m3 scales, 16) and indexer q / k (ue8m0, 32), FP8 o
   // before wo_a and wo_b, FP8 Engram rows; routed expert outputs weighted before the down projection's rounding.
@@ -605,7 +635,10 @@ struct Dsv41 {
 
   // all_rows (DSpark verify): picks for every row of the item, not only the last; it also keeps the ratio-2 compressor
   // inputs so verify_keep() can roll a rejected tail back.
-  struct Item { DsSeq* s; std::vector<int> toks; bool all_rows = false; };
+  // prompt_end (DS_CONE): this chunk ends the prompt (or whatever the caller will read next), so the decoder half runs
+  // on its cone; false skips the decoder half for the chunk (one throwaway row) and only saves the midpoint's input rows.
+  struct Item { DsSeq* s; std::vector<int> toks; bool all_rows = false; bool prompt_end = true; };
+  std::vector<int> rows_out;  // per item: rows it had at the step's end (DS_CONE shrinks a prompt chunk to its cone)
   static constexpr int kVerifyMax = 8;
   // DSpark taps: the mean of the 4 streams entering each of these layers, per row, bf16 [R, 3, H] (taps_on).
   bool taps_on = false;
@@ -769,7 +802,7 @@ struct Dsv41 {
             need += R * (size_t)H + R * 4 + RK_ * 4 + RK_ * I_ + (I_ / 64) * RK_ * 4 + ((RK_ + 31) / 32 + E_) * 16 * 2 + 16 + 8 * 256;
           }
           for (int i = 0; i < n; i++) {
-            const int T = ro[i + 1] - ro[i];
+            const int T = ro[i + 1] - ro[i] + (l == cone_mid ? cone_rows : 0);  // (the cone may add tail rows)
             need += ((size_t)(std::min(items[i].s->pos, c.window - 1) + T) * D * 2 + 256) + 2 * ((size_t)(T + 1) * D * 2 + 256);
             if (lmqa && T <= lmqa_rows) need += lmqa->plan(T, c.window + KSEL).scratch_bytes + 256;
             if (ratio > 0) {
@@ -801,6 +834,74 @@ struct Dsv41 {
             e.k("ds_hc_collapse").buf(0, st).buf(1, mixF).buf(2, x).args(3, ca);
             e.threads(MTLSizeMake(H, R, 1), MTLSizeMake(256, 1, 1));
             norm(e, x, y.anw, xn, R, H);
+          }
+          if (cone_mid > 0 && l == cone_mid && R > n) {  // exact cone (DS_CONE): compress every row, keep each item's cone
+            ds_run_lin(g, e, xn, y.cwkv, ckv, R);  // the midpoint is ratio 1 (no gate)
+            e.phases_begin();
+            compress_rows(e, y, l, items, ro, n);
+            e.phases_end();
+            compressed_early = true;
+            // ring <-> rows of `w` 16-bit words each (at most two copies: the ring wraps once)
+            auto ringcp = [&](const BufRef& rows, const BufRef& ring, int p0, int nr, int w, bool to_ring) {
+              for (int k = 0; k < nr;) {
+                const int r = (p0 + k) % cone_ring, m_ = std::min(nr - k, cone_ring - r);
+                const BufRef a = rows.at((size_t)k * w * 2), b = ring.at((size_t)r * w * 2);
+                copy16(e, to_ring ? a : b, to_ring ? b : a, (size_t)m_ * w);
+                k += m_;
+              }
+            };
+            std::vector<int> ro2(n + 1, 0), nt(n, 0), kc(n, 0), keep;
+            for (int i = 0; i < n; i++) {
+              DsSeq& s = *items[i].s;
+              const int T = ro[i + 1] - ro[i], p0 = s.pos;
+              const int avail = s.tail_end == p0 ? s.tail_n : 0;
+              if (!items[i].prompt_end) kc[i] = 1;
+              else { kc[i] = std::min(T, cone_rows); nt[i] = std::min(cone_rows - kc[i], avail); }
+              ro2[i + 1] = ro2[i] + nt[i] + kc[i];
+              for (int r = T - kc[i]; r < T; r++) keep.push_back(ro[i] + r);
+            }
+            e.phases_begin();
+            for (int i = 0; i < n; i++) {  // tail rows into the new row set (they were saved by earlier chunks)
+              DsSeq& s = *items[i].s;
+              if (!nt[i]) continue;
+              ringcp(st2.at((size_t)ro2[i] * 4 * H * 2), s.tail_st, s.pos - nt[i], nt[i], 4 * H, false);
+              ringcp(mixF2.at((size_t)ro2[i] * 24 * 4), s.tail_mix, s.pos - nt[i], nt[i], 48, false);
+            }
+            memcpy(rowsel.ptr<int>(), keep.data(), keep.size() * 4);
+            for (int i = 0, k0 = 0; i < n; i++) {  // the chunk's kept rows
+              struct { int words, rows; } ga{4 * H / 2, kc[i]}, gm{24, kc[i]};
+              e.k("ds_rows_gather").buf(0, st).buf(1, st2.at((size_t)(ro2[i] + nt[i]) * 4 * H * 2)).buf(2, rowsel.at((size_t)k0 * 4)).args(3, ga);
+              e.threads(MTLSizeMake(ga.words, kc[i], 1), MTLSizeMake(256, 1, 1));
+              e.k("ds_rows_gather").buf(0, mixF).buf(1, mixF2.at((size_t)(ro2[i] + nt[i]) * 24 * 4)).buf(2, rowsel.at((size_t)k0 * 4)).args(3, gm);
+              e.threads(MTLSizeMake(gm.words, kc[i], 1), MTLSizeMake(256, 1, 1));
+              k0 += kc[i];
+            }
+            for (int i = 0; i < n; i++) {  // save this chunk's midpoint input rows for later chunks' cones
+              DsSeq& s = *items[i].s;
+              const int T = ro[i + 1] - ro[i], p0 = s.pos, k = std::min(T, cone_ring);
+              ringcp(st.at((size_t)(ro[i] + T - k) * 4 * H * 2), s.tail_st, p0 + T - k, k, 4 * H, true);
+              ringcp(mixF.at((size_t)(ro[i] + T - k) * 24 * 4), s.tail_mix, p0 + T - k, k, 48, true);
+              s.tail_n = std::min(cone_ring, (s.tail_end == p0 ? s.tail_n : 0) + T);
+              s.tail_end = p0 + T;
+            }
+            e.phases_end();
+            for (int i = 0; i < n; i++) {
+              DsSeq& s = *items[i].s;
+              const int T = ro[i + 1] - ro[i], first_p = s.pos + T - kc[i] - nt[i];
+              for (int r = 0; r < nt[i] + kc[i]; r++) posb2.ptr<int>()[ro2[i] + r] = first_p + r;
+              s.pos = first_p;  // the kept rows' first position (the step end adds their count)
+            }
+            std::swap(st, st2); std::swap(mixF, mixF2); std::swap(posb, posb2);
+            ro = ro2; R = ro2[n];
+            // the midpoint's boundary again, on the kept rows
+            if (mhc_fused) mhc(e, y.hcA, mixA, mixF, y.anw, xn, R, false);
+            else {
+              hc_mix(e, y.hcA, mixA, R);
+              struct { int H, first; } ca{H, 0};
+              e.k("ds_hc_collapse").buf(0, st).buf(1, mixF).buf(2, x).args(3, ca);
+              e.threads(MTLSizeMake(H, R, 1), MTLSizeMake(256, 1, 1));
+              norm(e, x, y.anw, xn, R, H);
+            }
           }
           if (ced_any && l == ced_mid) {  // CED: compress every row now, then keep each CED item's last window rows
             ds_run_lin(g, e, xn, y.cwkv, ckv, R);  // the midpoint is ratio 1 (no gate)
@@ -1184,7 +1285,8 @@ struct Dsv41 {
     e.end();
     if (prof) fprintf(stderr, "step %d rows x %d seqs: %.1f ms (%d flushes; encode %.1f ms, top-k %.1f ms, head+tail %.1f ms; engram reads %.1f ms before)\n", R, n,
                       (now() - tstep) * 1e3, nflush, (tA + tC) * 1e3, tS * 1e3, (now() - th) * 1e3, t_engram * 1e3);
-    for (int i = 0; i < n; i++) items[i].s->pos += ro[i + 1] - ro[i];
+    rows_out.resize(n);
+    for (int i = 0; i < n; i++) { items[i].s->pos += ro[i + 1] - ro[i]; rows_out[i] = ro[i + 1] - ro[i]; }
   }
 
   int gather_rows = knob::i(KN::DS_GATHER_ROWS);  // MoE: gather GEMVs up to this many rows

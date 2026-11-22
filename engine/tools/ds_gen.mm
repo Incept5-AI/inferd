@@ -53,9 +53,10 @@ int main(int argc, char** argv) {
     for (int p = 0; p < T;) {
       const int e = p >= T - tail ? p + 1 : std::min(T - tail, p + C);
       std::vector<Dsv41::Item> items;
-      for (auto& s : seqs) items.push_back({&s, std::vector<int>(toks.begin() + p, toks.begin() + e)});
+      const bool pend = e >= T - tail;  // DS_CONE: only the prompt's last chunk (or a tail row) runs the decoder half
+      for (auto& s : seqs) items.push_back({&s, std::vector<int>(toks.begin() + p, toks.begin() + e), false, pend});
       m.step(items, logits.data());
-      if (dr) { const int n = e - p, k = std::min(n, 128); dr->ingest(seqs[0], n - k, e - k, k); }
+      if (dr && (pend || m.cone_mid < 0)) { const int n = m.rows_out[0], k = std::min(n, 128); dr->ingest(seqs[0], n - k, e - k, k); }
       if (p >= T - tail) tl.insert(tl.end(), logits.begin(), logits.begin() + m.V);
       p = e;
     }
