@@ -123,6 +123,7 @@ constexpr double kBig = 1e18;
   X(G5_QA8, Correctness, Approx, Flag, 0, "", 0, 1, "OPT-IN, GLM-5.3-Flash: int8-activation GEMMs (>= 256 rows). Cost not separable before the 21 Nov determinism fix (inside the run-to-run spread); gain with g5s_mla_mma: prefill +19-25% (P0 20 Nov)") \
   X(G5_MMA, Correctness, Exact, Atoi, 16, "", 0, 1 << 20, "GLM-5.3-Flash: g5s_mla_mma prefill attention (hi/lo P) at steps of >= 64 rows, this many simdgroups (16 or 8; 0 = g5s_mla_mq). Default 16 since 21 Nov (user): quality indistinguishable from mq across 11 wide-set runs") \
   X(G5_MMA_P16, Correctness, Approx, Flag, 0, "", 0, 1, "GLM-5.3-Flash g5s_mla_mma: bf16 P instead of the hi/lo split") \
+  X(G5_LMQA, Correctness, Exact, Atoi, 1, "", 0, 1, "GLM-5.3-Flash: attention of steps < 64 rows (decode) on LatentMqaDecode (split-K over keys, fp32 S/P/PV, fixed-order combine: byte-deterministic and batch invariant; refactor P19a) instead of g5s_mla_mq (0)") \
   \
   /* ---- ops / deployment ---- */ \
   X(INFERD_HOME, Ops, None, Str, 0, "", -kBig, kBig, "install directory: build/core.metallib is read from here (default .)") \

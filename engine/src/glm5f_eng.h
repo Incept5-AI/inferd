@@ -7,6 +7,7 @@
 #include "glm5f.h"
 #include "core/config.h"
 #include "ops/gather.h"
+#include "ops/lmqa_decode.h"  // LatentMqaDecode (refactor P19a; Backend::latent_mqa once the P16 op factory lands)
 
 struct G5Seq { int slot, p0, r0, n; };
 struct G5Step { int R, NS, C, H, cap, capP; float eps; };
@@ -19,6 +20,10 @@ struct G5Engine {
   std::vector<Glm5Flash::Layer> Ly;
   std::vector<BufRef> kst, ktail, lat, ikc, igc, pools;
   std::vector<BufRef> snk, snt;  // per-slot snapshot of the recurrent state (KDA state + conv tail): prompt-end resume
+  // Decode attention (steps < 64 rows) on LatentMqaDecode, built at load (G5_LMQA=1, the default; refactor P19a). lm_bt: the per-slot latent cache [slot][cap][512] as a block table of consecutive blocks.
+  std::unique_ptr<ops::LatentMqaDecode> lmqa;
+  BufRef lm_bt;
+  static constexpr int kLmqaWins = 520;  // list entries per row: the indexer's 512 windows + the partial one (+ pad)
   struct Work { int slot, pos0; const int* toks; int n; };
   int NL;  // layers resident and run (G5_LAYERS=n: the first n, then the head: debug)
 
@@ -41,6 +46,13 @@ struct G5Engine {
         igc.push_back(m.buf((size_t)nslot * cap * 128 * 2));
         pools.push_back(m.buf((size_t)nslot * capP * 128 * 2));
       }
+    }
+    if (knob::i(KN::G5_LMQA) && cap % 32 == 0 && m.Hm % 16 == 0 && m.kvlora == 512) {
+      ops::LmqaShape ls;
+      ls.H = m.Hm, ls.DK = 512, ls.DV = 512, ls.grp = 4, ls.C = 64, ls.scale = 1.f / std::sqrt((float)m.dqk);
+      lmqa = std::make_unique<ops::LatentMqaDecode>(g, ls);  // LmqaPolicy::Invariant: the fp32 path at every B
+      lm_bt = m.buf((size_t)nslot * (cap / 32) * 4);
+      for (int i = 0; i < nslot * (cap / 32); i++) lm_bt.ptr<int>()[i] = i;  // slot s, block b -> s * cap / 32 + b
     }
   }
   // A new sequence in this slot: zero its recurrent state and conv tail (attention caches are overwritten by position).
@@ -134,6 +146,14 @@ struct G5Engine {
            iqb = sb((size_t)R * 4096 * 2), ikr = sb((size_t)R * 128 * 2), ikn = sb((size_t)R * 128 * 2),
            igs = sb((size_t)R * 128 * 2), iwb = sb((size_t)R * 32 * 2),
            isc = sb(any_long ? (size_t)R * capP * 4 : 16), isel = sb(any_long ? (size_t)R * capP : 16);
+    // LatentMqaDecode (decode-sized steps; fixed sizes so the pool keeps its order): key lists, counts, row slots, the
+    // plan (bits do not depend on max_keys: extra chunks add exactly 0) and its partials scratch.
+    int maxpos = 0;
+    for (auto& w : W) maxpos = std::max(maxpos, w.pos0 + w.n - 1);
+    const bool use_lmqa = lmqa && R < 64;
+    const ops::LmqaPlan lm_plan = use_lmqa ? lmqa->plan(R, std::min(maxpos + 1, 4 * kLmqaWins)) : ops::LmqaPlan{};
+    BufRef lm_list = sb(use_lmqa ? (size_t)R * kLmqaWins * 4 : 16), lm_count = sb((size_t)R * 4), lm_rseq = sb((size_t)R * 4),
+           lm_scr = sb(use_lmqa ? lm_plan.scratch_bytes : 16);
     const int I = std::max(m.inter, m.moe_inter), E = m.E, K = m.topk, MI = m.moe_inter;
     // Decode-sized steps run the routed experts on the GPU (no host sync, each unique expert's weights read once per
     // step); prefill-sized steps group rows by expert on the host (one GEMM per expert).
@@ -300,6 +320,20 @@ struct G5Engine {
               snprintf(nm, sizeof nm, "g5s_mla_mma%d%s%s", mma, plo ? "p" : "", plo && lazy ? "l" : "");
               e.k(nm).buf(0, qlat).buf(1, lat[li]).buf(2, olat).buf(3, isel).buf(4, rs).buf(5, rp).buf(6, sq).args(7, sa);
               e.groups(S3(R), S3(mma * 32));
+            } else if (on("attn") && use_lmqa) {  // LatentMqaDecode: the same key set as g5s_mla_mq (g5_lmqa_keys)
+              const int ls = kLmqaWins;
+              e.k("g5_lmqa_keys").buf(0, isel).buf(1, rs).buf(2, rp).buf(3, sq).args(4, st).buf(5, lm_list)
+                  .buf(6, lm_count).buf(7, lm_rseq).args(8, ls);
+              e.groups(S3(R), S3(256));
+              ops::LmqaIO io;
+              io.q = qlat, io.q_rs = kv, io.q_hs = R * kv;
+              io.cache_a = lat[li], io.bt_a = lm_bt, io.bs_a = cap / 32;
+              io.cache_b = lat[li], io.bt_b = lm_bt, io.bs_b = cap / 32;  // the list part reads cache B's table
+              io.list = lm_list, io.count = lm_count, io.list_stride = ls;
+              io.row_seq = lm_rseq, io.row_pos = rp;
+              io.out = olat, io.o_rs = kv, io.o_hs = R * kv;
+              io.scratch = lm_scr;
+              lmqa->encode(e, lm_plan, io);
             } else if (on("attn")) {
               e.k("g5s_mla_mq").buf(0, qlat).buf(1, lat[li]).buf(2, olat).buf(3, isel).buf(4, rs).buf(5, rp).buf(6, sq).args(7, sa);
               e.groups(S3(R, H / 8), S3(256));

@@ -981,6 +981,32 @@ kernel void g5s_mla_mq(device const bfloat* qlat [[buffer(0)]], device const bfl
   for (int j = 0; j < 16; j++) o[j] = bfloat(acc[j] * inv);
 }
 
+// Key sets for LatentMqaDecode (src/ops/lmqa_decode.h; G5_LMQA, refactor P19a): per row r the block-table row
+// (rseq[r] = the row's slot: the per-slot latent cache [slot][cap][512] is a table of consecutive 32-row blocks) and
+// the key set of g5s_mla_mq in the decoder's form: dense rows (pos < 2048) count -1 (keys 0..pos); otherwise the
+// ascending allowed windows (g5_win_each: selected complete windows, then the partial one) as a grp-4 list with
+// count = 4 * windows - (3 - pos % 4), the same keys in the same ascending order as g5_key_list. One threadgroup of
+// 256 per row.
+kernel void g5_lmqa_keys(device const uchar* sel [[buffer(0)]], device const int* rs [[buffer(1)]],
+                         device const int* rp [[buffer(2)]], device const G5Seq* sq [[buffer(3)]],
+                         constant G5Step& a [[buffer(4)]], device int* list [[buffer(5)]], device int* count [[buffer(6)]],
+                         device int* rseq [[buffer(7)]], constant int& lstride [[buffer(8)]],
+                         uint gid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                         uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+  const int r = gid, pos = rp[r];
+  threadgroup int tot[16];
+  if (tid == 0) rseq[r] = sq[rs[r]].slot;
+  if (pos < 2048) {  // uniform per threadgroup
+    if (tid == 0) count[r] = -1;
+    return;
+  }
+  device int* lr = list + (size_t)r * lstride;
+  const int nw = g5_win_each<256>(sel + (size_t)r * a.capP, pos, false, tot, tid, lane, sg, [&](int i, int w) {
+    if (i < lstride) lr[i] = w;
+  });
+  if (tid == 0) count[r] = min(nw, lstride) * 4 - (3 - pos % 4);
+}
+
 // Prefill MoE combine over expert-sorted outputs (moe_sort + MLX's gathered qmm): out[t][d] = bf16(sum_k w[t][k] *
 // y[inv[t*K+k]][d]) + shared[t][d], the same rounding as g5m_comb / g5_moe_out. a.T rows, a.D, a.H = top_k.
 kernel void g5_comb_sorted(device const bfloat* y [[buffer(0)]], device const float* w [[buffer(1)]],
