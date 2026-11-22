@@ -647,6 +647,19 @@ struct Inkling {
   }
   // tests (ink_test experts): when set, every layer application's top-k ids go to idx_dump [app][T][K] (int)
   BufRef idx_dump;
+  // tests (ink_test probe): when set, one row's per-application intermediates go to probe_dump, probe_words() 32-bit
+  // words per application: router logits [E] f32, the MLP input xmf [D] f32, the attention output ob [H Dh] bf16
+  // (as word pairs), the top-k ids [K]. Default dispatches are unchanged when unset.
+  BufRef probe_dump;
+  int probe_row = -1;
+  BufRef probe_full;  // + probe_app: the last step's whole ob [T][H Dh] bf16 at that app
+  int probe_app = -1;
+  size_t probe_words() const { return (size_t)cfg.E + cfg.D + cfg.H * cfg.Dh / 2 + cfg.K; }
+  void probe(Enc& e, const BufRef& X, size_t row_words, size_t at_words, int n, int app) {
+    if (!probe_dump.buf || probe_row < 0) return;
+    e.k("ink_copy_u").buf(0, X.at((size_t)probe_row * row_words * 4)).buf(1, probe_dump.at(((size_t)app * probe_words() + at_words) * 4)).args(2, n);
+    e.threads(MTLSizeMake(n, 1, 1), MTLSizeMake(64, 1, 1));
+  }
   void moe(Enc& e, const Layer& y, int T, int app = 0) {
     const int R = T * cfg.K, D = cfg.D, I = cfg.I;
     InkRoute ra{T, D, cfg.E, cfg.K, cfg.route_scale};
@@ -656,6 +669,11 @@ struct Inkling {
     if (idx_dump.buf) {
       e.k("ink_copy_u").buf(0, idx).buf(1, idx_dump.at((size_t)app * R * 4)).args(2, R);
       e.threads(MTLSizeMake(R, 1, 1), MTLSizeMake(64, 1, 1));
+    }
+    if (probe_dump.buf) {
+      probe(e, rlog, cfg.E, 0, cfg.E, app);
+      probe(e, xmf, D, cfg.E, D, app);
+      probe(e, idx, cfg.K, cfg.E + D + cfg.H * cfg.Dh / 2, cfg.K, app);
     }
     InkAct aa{R, I, cfg.cap_g, cfg.cap_u};
     const bool sorted = T > 8;
@@ -834,6 +852,18 @@ struct Inkling {
         e.groups(MTLSizeMake(cfg.Hkv, n_tblocks, 1), MTLSizeMake(256, 1, 1));
       }
     });
+    if (probe_dump.buf) probe(e, ob, qcols / 2, cfg.E + D, qcols / 2, app);
+    if (probe_full.buf && app == probe_app && probe_row >= 0) {  // the whole step's attention inputs + ob at one app
+      size_t at = 0;                                                    // (ink_test probe): ob, qf, rs, Gq, kc, vc, projT
+      auto cp = [&](const BufRef& X, size_t words) {
+        e.k("ink_copy_u").buf(0, X).buf(1, probe_full.at(at * 4)).args(2, (int)words);
+        e.threads(MTLSizeMake(words, 1, 1), MTLSizeMake(64, 1, 1));
+        at += words;
+      };
+      const size_t kvw = (size_t)cap_of(l) * cfg.Hkv * cfg.Dh / 2;  // slot 0
+      cp(ob, (size_t)T * qcols / 2); cp(qf, (size_t)T * qcols); cp(rs, (size_t)T * cfg.H * cfg.Dr);
+      cp(Gq, (size_t)T * y.nq / 2); cp(kc[app], kvw); cp(vc[app], kvw); cp(y.projT, (size_t)cfg.rel_extent * cfg.Dr);
+    }
     if (a8) lin8(e, ob, y.Wo8, op, T, D, qcols);
     else lin(e, ob, y.Wo, op, T, D, qcols);
     // post-attention conv and the residual

@@ -160,6 +160,46 @@ int main(int argc, char** argv) {
     printf("gqreal: %d calls differ\n", bad_calls);
     return 0;
   }
+  if (cmd == "probe") {
+    // ink_test probe MODEL TOKS POS CHUNK OUT: prefill sequence 0 in CHUNK-token steps up to and including POS; OUT gets
+    // every layer application's intermediates at POS (Inkling::probe_words() words per app: router logits, xmf, ob,
+    // top-k ids) followed by the logits at POS (f32 [Vu]).
+    auto seqs = read_toks(argv[3]);
+    const int P = atoi(argv[4]), chunk = atoi(argv[5]);
+    Inkling m(g, ck, chunk, 16, 1, P + chunk + 64);
+    const int A = m.cfg.napps(), Vu = m.cfg.Vu;
+    m.probe_dump = m.c.scratch((size_t)A * m.probe_words() * 4);
+    if (argc > 7) {  // [APP]: also the last step's whole ob at APP, written after the logits
+      m.probe_app = atoi(argv[7]);
+      const size_t qc = (size_t)m.cfg.H * m.cfg.Dh;
+      m.probe_full = m.c.scratch(((size_t)chunk * (qc / 2 + qc + m.cfg.H * m.cfg.Dr + m.L[0].nq / 2) +
+                                  (size_t)m.cap_of(m.probe_app < m.cfg.L ? m.probe_app : m.cfg.core_start) * m.cfg.Hkv * m.cfg.Dh +
+                                  (size_t)m.cfg.rel_extent * m.cfg.Dr) * 4 + (64 << 20));
+    }
+    m.zero_slot(0);
+    for (int p0 = 0; p0 <= P; p0 += chunk) {
+      const int n = std::min(chunk, (int)seqs[0].size() - p0);
+      const bool last = p0 + n > P;
+      m.probe_row = last ? P - p0 : -1;
+      m.set_step(std::vector<int>(seqs[0].begin() + p0, seqs[0].begin() + p0 + n), {p0}, {n}, {0});
+      m.run(last ? std::vector<int>{P - p0} : std::vector<int>{});
+      if (last) break;
+    }
+    FILE* f = fopen(argv[6], "wb");
+    fwrite(m.probe_dump.ptr<char>(), 4, (size_t)A * m.probe_words(), f);
+    fwrite(m.logits.ptr<float>(), 4, Vu, f);
+    if (m.probe_full.buf) {  // ob, qf, rs, Gq, kc, vc, projT of the last step (see Inkling::layer)
+      const size_t qc = (size_t)m.cfg.H * m.cfg.Dh, T = m.T;
+      const int l = m.probe_app < m.cfg.L ? m.probe_app : m.cfg.core_start + (m.probe_app - m.cfg.L) % m.cfg.nloop();
+      const size_t words = T * (qc / 2 + qc + m.cfg.H * m.cfg.Dr + m.L[l].nq / 2) + (size_t)m.cap_of(l) * m.cfg.Hkv * m.cfg.Dh +
+                           (size_t)m.cfg.rel_extent * m.cfg.Dr;
+      fwrite(m.probe_full.ptr<char>(), 4, words, f);
+      fprintf(stderr, "probe: full dump T %zu nq %d cap %d words %zu\n", T, m.L[l].nq, m.cap_of(l), words);
+    }
+    fclose(f);
+    printf("probe: %d apps x %zu words + %d logits at pos %d (chunk %d)\n", A, m.probe_words(), Vu, P, chunk);
+    return 0;
+  }
   if (cmd == "experts") {
     // ink_test experts MODEL TOKS B NGEN [PREFIX]: prices a grouped expert GEMV. The first B sequences (PREFIX tokens
     // each) decode NGEN greedy steps together; every layer application's top-k ids are dumped. Prints the mean number
