@@ -968,3 +968,34 @@ template [[host_name("glm_gu_rows_t4")]] kernel void glm_gu_rows<4>(device const
 template [[host_name("glm_gu_rows_t8")]] kernel void glm_gu_rows<8>(device const bfloat*, device const int*, device const uchar*,
     device const bfloat*, device const bfloat*, device const uchar*, device const bfloat*, device const bfloat*, device bfloat*,
     constant GlmGuArgs&, uint2, uint, uint);
+
+// glm53-decode step 2b (GLM_ROUTE_FUSE=2): the router GEMV split over K: one 256-thread threadgroup per expert row, its
+// 8 simdgroups take K / 8 consecutive columns each (4 values a lane per 128-column step), simd_sum, then the 8 partials
+// added in simdgroup order (glm_router16w: 2 simdgroups walk K / 2 each, ~20 us per call at one row). fp32 logits; a
+// different summation order than moe_router16 (exact class). grid: threadgroups N, 256 threads; T <= 8.
+kernel void glm_router_sk(device const bfloat* x [[buffer(0)]], device const bfloat* W [[buffer(1)]],
+                          device float* y [[buffer(2)]], constant GlmRouterArgs& p [[buffer(3)]],
+                          uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                          uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup float part[8][8];
+  const int n = tg, KS = p.K / 8, k0 = sg * KS;
+  float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+  device const bfloat* w = W + (size_t)n * p.K + k0;
+  for (int k = lane * 4; k < KS; k += 128) {
+    const float w0 = w[k], w1 = w[k + 1], w2 = w[k + 2], w3 = w[k + 3];
+    for (int t = 0; t < p.T; t++) {
+      device const bfloat* xr = x + (size_t)t * p.K + k0 + k;
+      acc[t] += w0 * float(xr[0]) + w1 * float(xr[1]) + w2 * float(xr[2]) + w3 * float(xr[3]);
+    }
+  }
+  for (int t = 0; t < p.T; t++) {
+    const float v = simd_sum(acc[t]);
+    if (lane == 0) part[sg][t] = v;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0 && lane < (uint)p.T) {
+    float v = part[0][lane];
+    for (int i = 1; i < 8; i++) v += part[i][lane];
+    y[(size_t)lane * p.N + n] = v;
+  }
+}

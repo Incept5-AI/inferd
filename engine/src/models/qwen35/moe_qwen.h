@@ -89,9 +89,12 @@ inline void Qwen35::encode_moe(Enc& e, const Layer& ly, int T) {
     struct { int N, K, T; } r1{ly.router.N, H, T};
     // GLM-5.3 decode steps (glm53-decode step 2, GLM_ROUTE_FUSE): the same bits in two launches instead of three: the
     // router GEMV with one row per threadgroup (glm_router16w), then routing + plan together (glm_route_plan).
-    static const bool glm_fuse = knob::i(KN::GLM_ROUTE_FUSE) != 0;
+    static const int glm_fuse = knob::i(KN::GLM_ROUTE_FUSE);  // 2: the router split over K (glm_router_sk, step 2b)
     const bool gfuse = cfg.glm && glm_fuse && T <= 8 && ly.router.bits == 16 && cfg.experts <= 512;
-    if (gfuse && on("mrouter")) {
+    if (gfuse && on("mrouter") && glm_fuse == 2 && H % 1024 == 0) {
+      e.k("glm_router_sk").buf(0, xn).buf(1, ly.router.wq).buf(2, rlog).args(3, r1);
+      e.groups(S3(ly.router.N), S3(256));
+    } else if (gfuse && on("mrouter")) {
       e.k("glm_router16w").buf(0, xn).buf(1, ly.router.wq).buf(2, rlog).args(3, r1);
       e.groups(S3(ly.router.N), S3(64));
     } else if (on("mrouter") && ly.router.bits == 8) {
