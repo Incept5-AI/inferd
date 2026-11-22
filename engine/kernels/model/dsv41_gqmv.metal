@@ -82,7 +82,22 @@ DS_GQMV_K(2304, 1)
 // the 4 rows' chunks of block b are adjacent (w byte (4t) * K/2 + b * 4 * BS/2 + r * BS/2 + j; scale (4t) * K/32 +
 // b * 4 * BS/32 + r * BS/32 + j). The first row of a tile starts where MLX's does, so only the two steps change.
 // A lane owns the same values, in the same order, through the same qdot / qdot_safe / dequantize_scale / simd_sum.
-template <int NSG, bool WT, bool ST>
+// MLX's qdot (bits 4), reading the packed weights from registers instead of device memory (PF variants).
+template <typename U, int values_per_thread>
+inline U ds_qdot_t(const thread uint8_t* w, const thread U* x_thread, U scale) {
+  U accum = 0;
+  const thread uint16_t* ws = (const thread uint16_t*)w;
+  for (int i = 0; i < (values_per_thread / 4); i++) {
+    accum +=
+        (x_thread[4 * i] * Dequantize<4>{}(ws[i]) +
+         x_thread[4 * i + 1] * Dequantize<4>{}(ws[i] >> 4) +
+         x_thread[4 * i + 2] * Dequantize<4>{}(ws[i] >> 8) +
+         x_thread[4 * i + 3] * Dequantize<4>{}(ws[i] >> 12));
+  }
+  return scale * accum;
+}
+
+template <int NSG, bool WT, bool ST, bool PF>
 METAL_FUNC void ds_xl_fast_impl(const device uint32_t* w, const device uint8_t* scales, const device bfloat16_t* x,
                                 device bfloat16_t* y, const constant int& in_vec_size, const constant int& out_vec_size,
                                 uint3 tid, uint simd_gid, uint simd_lid) {
@@ -114,6 +129,34 @@ METAL_FUNC void ds_xl_fast_impl(const device uint32_t* w, const device uint8_t* 
   x += tid.x * in_vec_size + simd_lid * values_per_thread;
   y += tid.x * out_vec_size + out_row;
 
+  if (PF) {  // the next block's weights and scales are loaded before this block's arithmetic
+    uint2 wn[results_per_simdgroup];
+    uint8_t sn[results_per_simdgroup];
+    for (int row = 0; row < results_per_simdgroup; row++) {
+      wn[row] = *(const device uint2*)(ws + row * w_row);
+      sn[row] = scales[row * s_row];
+    }
+    for (int k = 0; k < in_vec_size; k += block_size) {
+      uint2 wc[results_per_simdgroup];
+      uint8_t sc[results_per_simdgroup];
+      for (int row = 0; row < results_per_simdgroup; row++) wc[row] = wn[row], sc[row] = sn[row];
+      if (k + block_size < in_vec_size)
+        for (int row = 0; row < results_per_simdgroup; row++) {
+          wn[row] = *(const device uint2*)(ws + w_blk + row * w_row);
+          sn[row] = scales[s_blk + row * s_row];
+        }
+      load_vector<bfloat16_t, U, values_per_thread>(x, x_thread);
+
+      for (int row = 0; row < results_per_simdgroup; row++) {
+        U s = dequantize_scale<U, 32>(sc[row]);
+        result[row] += ds_qdot_t<U, values_per_thread>((const thread uint8_t*)&wc[row], x_thread, s);
+      }
+
+      ws += w_blk;
+      scales += s_blk;
+      x += block_size;
+    }
+  } else
   for (int k = 0; k < in_vec_size; k += block_size) {
     load_vector<bfloat16_t, U, values_per_thread>(x, x_thread);
 
@@ -138,7 +181,7 @@ METAL_FUNC void ds_xl_fast_impl(const device uint32_t* w, const device uint8_t* 
   }
 }
 
-template <int NSG, bool WT, bool ST>
+template <int NSG, bool WT, bool ST, bool PF>
 METAL_FUNC void ds_xl_impl(const device uint32_t* w, const device uint8_t* scales, const device bfloat16_t* x,
                            device bfloat16_t* y, const constant int& in_vec_size, const constant int& out_vec_size,
                            uint3 tid, uint simd_gid, uint simd_lid) {
@@ -179,6 +222,34 @@ METAL_FUNC void ds_xl_impl(const device uint32_t* w, const device uint8_t* scale
   y += tid.x * out_vec_size + used_out_row;
 
   int k = 0;
+  if (PF) {  // main blocks: the next block's weights and scales loaded before this block's arithmetic (tail as MLX)
+    uint wn[results_per_simdgroup];
+    uint8_t sn[results_per_simdgroup];
+    for (int row = 0; row < results_per_simdgroup; row++) {
+      wn[row] = *(const device uint*)(ws + row * w_row);
+      sn[row] = scales[row * s_row];
+    }
+    for (; k < in_vec_size - block_size; k += block_size) {
+      uint wc[results_per_simdgroup];
+      uint8_t sc[results_per_simdgroup];
+      for (int row = 0; row < results_per_simdgroup; row++) wc[row] = wn[row], sc[row] = sn[row];
+      if (k + block_size < in_vec_size - block_size)
+        for (int row = 0; row < results_per_simdgroup; row++) {
+          wn[row] = *(const device uint*)(ws + w_blk + row * w_row);
+          sn[row] = scales[s_blk + row * s_row];
+        }
+      load_vector<bfloat16_t, U, values_per_thread>(x, x_thread);
+
+      for (int row = 0; row < results_per_simdgroup; row++) {
+        U s = dequantize_scale<U, 32>(sc[row]);
+        result[row] += ds_qdot_t<U, values_per_thread>((const thread uint8_t*)&wc[row], x_thread, s);
+      }
+
+      ws += w_blk;
+      scales += s_blk;
+      x += block_size;
+    }
+  } else
   for (; k < in_vec_size - block_size; k += block_size) {
     load_vector<bfloat16_t, U, values_per_thread>(x, x_thread);
 
@@ -216,7 +287,7 @@ METAL_FUNC void ds_xl_impl(const device uint32_t* w, const device uint8_t* scale
 
 // Pair b = tid.z: x row lhs[b] (stride ldx), expert rhs[b], y row b (stride N). grid (1, N / (4 NSG), pairs), threads
 // (32, NSG, 1). The expert offsets are MLX's adjust_matrix_offsets for one batch dim (64-bit products).
-template <int NSG, bool WT, bool ST, bool FAST>
+template <int NSG, bool WT, bool ST, bool FAST, bool PF>
 [[kernel]] void ds_xl(const device uint32_t* w [[buffer(0)]], const device uint8_t* scales [[buffer(1)]],
                       const device bfloat16_t* x [[buffer(2)]], const device uint32_t* lhs [[buffer(3)]],
                       const device uint32_t* rhs [[buffer(4)]], device bfloat16_t* y [[buffer(5)]],
@@ -228,15 +299,17 @@ template <int NSG, bool WT, bool ST, bool FAST>
   w += w_idx * (int64_t(N) * K / 8);
   scales += w_idx * (int64_t(N) * K / 32);
   y += tid.z * N;
-  if (FAST) ds_xl_fast_impl<NSG, WT, ST>(w, scales, x, y, K, N, tid, simd_gid, simd_lid);
-  else ds_xl_impl<NSG, WT, ST>(w, scales, x, y, K, N, tid, simd_gid, simd_lid);
+  if (FAST) ds_xl_fast_impl<NSG, WT, ST, PF>(w, scales, x, y, K, N, tid, simd_gid, simd_lid);
+  else ds_xl_impl<NSG, WT, ST, PF>(w, scales, x, y, K, N, tid, simd_gid, simd_lid);
 }
-#define DS_XL1(nsg, wt, st, f)                                                                                             \
-  template [[host_name("ds_xl_s" #nsg "_w" #wt "_s" #st "_f" #f)]] [[kernel]] void ds_xl<nsg, wt, st, f>(                \
+#define DS_XL1(nsg, wt, st, f, pf)                                                                                         \
+  template [[host_name("ds_xl_s" #nsg "_w" #wt "_s" #st "_f" #f "_p" #pf)]] [[kernel]] void ds_xl<nsg, wt, st, f, pf>(     \
       const device uint32_t*, const device uint8_t*, const device bfloat16_t*, const device uint32_t*,                    \
       const device uint32_t*, device bfloat16_t*, const constant int&, const constant int&, const constant int64_t&,      \
       uint3, uint, uint);
-#define DS_XL2(nsg, f) DS_XL1(nsg, 0, 0, f) DS_XL1(nsg, 0, 1, f) DS_XL1(nsg, 1, 0, f) DS_XL1(nsg, 1, 1, f)
-#define DS_XL3(f) DS_XL2(2, f) DS_XL2(4, f) DS_XL2(8, f)
-DS_XL3(0)
-DS_XL3(1)
+#define DS_XL2(nsg, f, pf) DS_XL1(nsg, 0, 0, f, pf) DS_XL1(nsg, 0, 1, f, pf) DS_XL1(nsg, 1, 0, f, pf) DS_XL1(nsg, 1, 1, f, pf)
+#define DS_XL3(f, pf) DS_XL2(2, f, pf) DS_XL2(4, f, pf) DS_XL2(8, f, pf)
+DS_XL3(0, 0)
+DS_XL3(1, 0)
+DS_XL3(0, 1)
+DS_XL3(1, 1)

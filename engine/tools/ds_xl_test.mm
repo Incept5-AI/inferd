@@ -3,6 +3,7 @@
 // routed shapes: gate/up (N 2304, K 5120, fast) and down (N 5120, K 2304). E experts (DS_XL_E, default 64; use enough
 // that the call's experts do not come from cache), R rows of 6 distinct picks. Every output must be bit-identical to
 // MLX for every variant. Times each: GPU time of NC calls in one command buffer (each with fresh picks), best of 5.
+// PF 1: the next k-block's weights and scales loaded before this block's arithmetic (MLX's runtime k loop kept).
 // Tile-major copies (WT / ST) are made on the CPU here; the model would repack at load.
 #include <random>
 #include "../src/dsv41_model.h"
@@ -55,9 +56,9 @@ int main(int argc, char** argv) {
               .args(17, bshape).args(18, l1).args(19, l1);
           e.groups(MTLSizeMake(1, (N + 7) / 8, np), MTLSizeMake(32, 2, 1));
         };
-        auto mine = [&](Enc& e, const BufRef& rhs, const BufRef& y, int nsg, int wtl, int stl) {
+        auto mine = [&](Enc& e, const BufRef& rhs, const BufRef& y, int nsg, int wtl, int stl, int pf) {
           char name[64];
-          snprintf(name, sizeof name, "ds_xl_s%d_w%d_s%d_f%d", nsg, wtl, stl, sh.fast ? 1 : 0);
+          snprintf(name, sizeof name, "ds_xl_s%d_w%d_s%d_f%d_p%d", nsg, wtl, stl, sh.fast ? 1 : 0, pf);
           const int64_t ldx = K;
           e.k(name).buf(0, wtl ? wt : w).buf(1, stl ? st : s).buf(2, x).buf(3, lhs).buf(4, rhs).buf(5, y).args(6, K).args(7, N).args(8, ldx);
           e.groups(MTLSizeMake(1, N / (4 * nsg), np), MTLSizeMake(32, nsg, 1));
@@ -83,6 +84,7 @@ int main(int argc, char** argv) {
         const double tm = timeit([&](Enc& e, const BufRef& r) { mlx(e, r, y1); });
         const double mb = (double)np * N * K * (0.5 + 1.0 / 32) / 1e6;  // bytes a call (distinct picks within a row)
         printf("E %d N %d K %d rows %d: mlx %.1f us (%.0f GB/s)\n", E, N, K, R, tm, mb / tm * 1e3);
+        for (int pf : {0, 1})
         for (int nsg : {2, 4, 8})
           for (int wtl : {0, 1})
             for (int stl : {0, 1}) {
@@ -90,12 +92,12 @@ int main(int argc, char** argv) {
               for (int c : {0, 1, 2}) {
                 run1([&](Enc& e) { mlx(e, rh[c], y0); });
                 memset(y1.ptr<uint8_t>(), 0xFF, (size_t)np * N * 2);
-                run1([&](Enc& e) { mine(e, rh[c], y1, nsg, wtl, stl); });
+                run1([&](Enc& e) { mine(e, rh[c], y1, nsg, wtl, stl, pf); });
                 for (size_t i = 0; i < (size_t)np * N; i++) diff += y0.ptr<uint16_t>()[i] != y1.ptr<uint16_t>()[i];
               }
               fails += diff != 0;
-              const double t = timeit([&](Enc& e, const BufRef& r) { mine(e, r, y1, nsg, wtl, stl); });
-              printf("  s%d w%d s%d: %.1f us (%.0f GB/s, x%.3f)%s\n", nsg, wtl, stl, t, mb / t * 1e3, tm / t, diff ? " DIFF" : "");
+              const double t = timeit([&](Enc& e, const BufRef& r) { mine(e, r, y1, nsg, wtl, stl, pf); });
+              printf("  p%d s%d w%d s%d: %.1f us (%.0f GB/s, x%.3f)%s\n", pf, nsg, wtl, stl, t, mb / t * 1e3, tm / t, diff ? " DIFF" : "");
               if (diff) printf("    [%zu outputs differ]\n", diff);
             }
       }
