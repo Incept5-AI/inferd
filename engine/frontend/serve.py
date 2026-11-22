@@ -140,6 +140,7 @@ THINK_END = "</think>"
 # Model-family profile (frontend/profiles, branch inkling for refactor L6): None for every model but those with their
 # own reply format (Inkling 2: segment markers instead of <think>); serve.py consults it in render, split, drain_split
 # and the non-streaming split, and is otherwise unchanged.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # run with -I (run.sh): our own profiles/, vision.py, structured.py
 import profiles  # noqa: E402
 PROFILE = profiles.select(args.model)
 
@@ -184,7 +185,6 @@ ids = itertools.count(1)
 # Vision: only for checkpoints that carry the vision tower's weights (older mlx-community 27B 4-bit snapshots have none).
 _vision = None
 _vision_lock = threading.Lock()  # one image encode at a time (MLX in worker threads)
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # run with -I: our own vision.py
 import structured  # response_format: JSON extraction, schema validation, retries (structured.py)
 
 
