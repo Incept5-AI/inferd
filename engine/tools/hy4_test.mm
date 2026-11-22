@@ -428,17 +428,17 @@ int main(int argc, char** argv) {
       // ("same" = every row's tokens equal). Knobs: HY_M1_MAX, HY_M1_SH, HY_RLOG_MM, HY_QMVM_MAX, HY_QMVM_YSPLIT,
       // HY_QMVM_MPS, HY_ABS_MM, HY_PF_MIN. HY_BENCH_ARM_PROF=n: n profiled steps per arm ("aprof" lines).
       if (const char* arms = getenv("HY_BENCH_ARMS")) {
-        struct Def { int m1_max, sh, rlog, qmax, qys, qmps, amm, pfmin, rps, nsg; };
+        struct Def { int m1_max, sh, rlog, qmax, qys, qmps, amm, pfmin, rps, nsg, yrps, ynsg; };
         auto* dsp = m.lmqa.dec_sp.get();
         auto* dsw = m.lmqa.dec_sw.get();
         if (m.lmqa.amm_min < 0) m.lmqa.amm_min = knob::i(KN::HY_ABS_MM, 16);
         const Def d0{m.moe_op.m1_max, m.moe_op.sh_rows, m.moe_op.rlog_mm, ops::qmvm_cfg.max, ops::qmvm_cfg.ysplit,
-                     ops::qmvm_cfg.mps, m.lmqa.amm_min, dsp ? dsp->route.big_min : 0, ops::qmvm_cfg.rps, ops::qmvm_cfg.nsg};
+                     ops::qmvm_cfg.mps, m.lmqa.amm_min, dsp ? dsp->route.big_min : 0, ops::qmvm_cfg.rps, ops::qmvm_cfg.nsg, ops::qmvm_cfg.yrps, ops::qmvm_cfg.ynsg};
         int clean = 0, clean0 = getenv("HY_BENCH_ARM_CLEAN") ? atoi(getenv("HY_BENCH_ARM_CLEAN")) : 0;
         auto restore = [&] {
           m.moe_op.m1_max = d0.m1_max, m.moe_op.sh_rows = d0.sh, m.moe_op.rlog_mm = d0.rlog;
           ops::qmvm_cfg.max = d0.qmax, ops::qmvm_cfg.ysplit = d0.qys, ops::qmvm_cfg.mps = d0.qmps;
-          ops::qmvm_cfg.rps = d0.rps, ops::qmvm_cfg.nsg = d0.nsg;
+          ops::qmvm_cfg.rps = d0.rps, ops::qmvm_cfg.nsg = d0.nsg, ops::qmvm_cfg.yrps = d0.yrps, ops::qmvm_cfg.ynsg = d0.ynsg;
           m.lmqa.amm_min = d0.amm;
           for (auto* dk : {dsp, dsw}) if (dk) dk->route.big_min = d0.pfmin;
         };
@@ -454,6 +454,8 @@ int main(int argc, char** argv) {
           else if (k == "CLEAN") clean = v;
           else if (k == "HY_QMVM_RPS") ops::qmvm_cfg.rps = v;
           else if (k == "HY_QMVM_NSG") ops::qmvm_cfg.nsg = v;
+          else if (k == "HY_QMVM_YRPS") ops::qmvm_cfg.yrps = v;
+          else if (k == "HY_QMVM_YNSG") ops::qmvm_cfg.ynsg = v;
           else { fprintf(stderr, "HY_BENCH_ARMS: unknown knob %s\n", k.c_str()); exit(1); }
         };
         // CLEAN=1 (per arm) / HY_BENCH_ARM_CLEAN=1: before the arm, zero every cache row from the arms' start position on

@@ -280,6 +280,7 @@ struct Hy4 {
     ops::qmvm_cfg.max = knob::i(KN::HY_QMVM_MAX, 8);
     ops::qmvm_cfg.ysplit = knob::i(KN::HY_QMVM_YSPLIT, 1 << 30);
     ops::qmvm_cfg.mps = knob::i(KN::HY_QMVM_MPS, 4);
+    if (const char* q = knob::raw(KN::HY_QMVM_YSHAPE)) sscanf(q, "%d,%d", &ops::qmvm_cfg.yrps, &ops::qmvm_cfg.ynsg);
     const size_t R = rows;
     xc = c.scratch(R * D * 4), xn = c.scratch(R * D * 2), br = c.scratch(R * D * 2), post = c.scratch(R * 16);
     mlp_g = c.scratch(R * inter * 2), mlp_u = c.scratch(R * inter * 2), mlp_a = c.scratch(R * inter * 2);

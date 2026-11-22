@@ -413,7 +413,8 @@ constexpr double kBig = 1e18;
   X(HY_QMVM_SHAPE, Tool, None, Str, 0, "", -kBig, kBig, "Hy4: qmvm rows per simdgroup, simdgroups (\"2,4\")") \
   X(HY_QMVM_MAX, Perf, None, Atoi, 8, "", 1, kBig, "Hy4: the largest step (rows) whose linears run on qmvm (a row's bits as at B = 1); larger steps: MLX's NAX qmm") \
   X(HY_QMVM_YSPLIT, Perf, None, Atoi, 1 << 30, "", 1, kBig, "Hy4: from this many rows qmvm gives each group of HY_QMVM_MPS rows its own threadgroup row (same bits)") \
-  X(HY_QMVM_MPS, Perf, None, Atoi, 4, "", 2, 16, "Hy4: qmvm rows per pass over the weights (2, 4, 8 or 16; same bits)") \
+  X(HY_QMVM_YSHAPE, Perf, None, Str, 0, "", -kBig, kBig, "Hy4: qmvm shape \"rps,nsg\" for split steps (>= HY_QMVM_YSPLIT rows; same bits); unset = HY_QMVM_SHAPE") \
+  X(HY_QMVM_MPS, Perf, None, Atoi, 4, "", 1, 16, "Hy4: qmvm rows per pass over the weights (2, 4, 8 or 16; same bits)") \
   X(HY_M1_MAX, Perf, None, Atoi, 8, "", 0, kBig, "Hy4: the largest step (rows) whose MoE runs on the m1 kernels (a row's bits as at B = 1); larger: router + GPU-sorted gathered qmm") \
   X(HY_M1_SH, Perf, None, Atoi, 1, "", 1, 16, "Hy4: m1 shared expert, one slot per this many rows (1, 2, 4, 8, 16; same bits)") \
   X(HY_PF_MIN, Correctness, Exact, Atoi, 16, "", 1, kBig, "Hy4: steps of at least this many rows attend in HY_PF_C chunks (prefill rows get other bits than decode rows)") \
