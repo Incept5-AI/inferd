@@ -136,6 +136,13 @@ elif [[ ${1:-} == start ]]; then
       RUNNING=64 STEP=2048 KV=64 SNAPS=128 MAXCTX=65536 SPILL_DEF=0 SIZING="$SIZING, Flash-Next"
     fi
   fi
+  # The 32 GB class's 512-token step is for dense models: a MoE step re-reads every routed expert, so bigger steps
+  # win there (M6 exact prefill 8k, Qwen3.6-35B-A3B: 512 / 1024 / 2048 rows = 1,384 / 1,671 / 1,810 tok/s; the dense
+  # 27B: 282 / 269 / 220). MoE checkpoints keep 1024 (results/q27-single-2026-11-21).
+  if (( STEP == 512 )) && [[ -n ${MODEL:-} && -f $MODEL/config.json ]] &&
+     grep -q -E '"(num_experts|n_routed_experts|num_local_experts)": *[1-9]' $MODEL/config.json; then
+    STEP=1024
+  fi
   if [[ $o_draft == none ]]; then
     DRAFT=
     (( ${MI_MTP:-0} )) && MTP=0
