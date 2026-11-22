@@ -173,6 +173,21 @@ inline void mx_gather_qmv(Gpu& g, Enc& e, const BufRef& x, int ldx, const MxExpe
   e.groups(MTLSizeMake(1, (N + 7) / 8, B), MTLSizeMake(32, 2, 1));
 }
 
+// p20-ds: routed experts with each expert's weights read once for all its (row, pick) pairs (kernels/linear/mlx_fpq.metal
+// ds_xqmv; plan from ds_xplan, built once per layer). x row of pair p = p / xdiv; y row = p. Needs ldx == K.
+constexpr int kXMR = 8;
+inline size_t ds_xplan_ints(int np) { return 1 + 2 * (size_t)np + (size_t)kXMR * np; }
+inline void ds_xplan_run(Enc& e, const BufRef& ridx, const BufRef& plan, int np) {
+  e.k("ds_xplan").buf(0, ridx).buf(1, plan).args(2, np).args(3, np);
+  e.threads(MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
+}
+inline void ds_xqmv_run(Enc& e, const BufRef& x, const MxExperts& W, const BufRef& plan, const BufRef& y, int np, int xdiv) {
+  const bool fast = route::RoutePolicy::mx_qmv_fast(W.N, W.K, W.bits);
+  struct { int K, N, xdiv, maxg; long wstr, sstr; } a{W.K, W.N, xdiv, np, (long)W.N * W.K * W.bits / 32, (long)W.N * W.K / 32};
+  e.k(fast ? "ds_xqmv_fast_mxfp4" : "ds_xqmv_mxfp4").buf(0, W.w).buf(1, W.s).buf(2, x).buf(3, plan).buf(4, y).args(5, a);
+  e.groups(MTLSizeMake(np, (W.N + 7) / 8, 1), MTLSizeMake(32, 2, 1));
+}
+
 // YaRN RoPE "frequencies" (the per-pair divisor of the position) as mlx's YarnRoPE, dims = rope_dim.
 inline std::vector<float> ds_rope_freqs(const Dsv41Config& c, bool yarn) {
   const int dims = c.rope_dim;
@@ -586,11 +601,12 @@ struct Dsv41 {
     struct { int H, S, iters; float eps, hc_eps; int first, skip; } a{H, S, c.hc_iters, c.eps, c.hc_eps, first_ ? 1 : 0, 0};
     e.k("ds_mhc_part").buf(0, st).buf(1, hc[0]).buf(2, part).args(3, a);
     e.groups(MTLSizeMake(S, R, 1), MTLSizeMake(256, 1, 1));
-    e.k("ds_mhc_pre").buf(0, st).buf(1, part).buf(2, hc[1]).buf(3, hc[2]).buf(4, mix_out).buf(5, mix_prev).buf(6, w)
+    e.k(mhc_wide ? "ds_mhc_pre_w" : "ds_mhc_pre").buf(0, st).buf(1, part).buf(2, hc[1]).buf(3, hc[2]).buf(4, mix_out).buf(5, mix_prev).buf(6, w)
         .buf(7, y).args(8, a);
-    e.groups(MTLSizeMake(R, 1, 1), MTLSizeMake(256, 1, 1));
+    e.groups(MTLSizeMake(R, 1, 1), MTLSizeMake(mhc_wide ? 1024 : 256, 1, 1));
   }
   bool mhc_fused = knob::on(KN::DS_MHC_FUSED);
+  bool mhc_wide = knob::on(KN::DS_MHC_WIDE);
   // DS_CONE (p20-ds step 6, TF's exact "decoder suffix cone"): the layers after the ratio-1 midpoint read only its
   // compressed rows and their own window, so the prompt's last row (and the last window - 1 rows every later layer's
   // ring needs) depend only on the last cone_rows = window + (layers - 1 - mid) * (window - 1) rows of the midpoint's
@@ -1172,7 +1188,16 @@ struct Dsv41 {
               e.threads(MTLSizeMake(I, RK, 1), MTLSizeMake(256, 1, 1));
             }
           };
-          if (R <= gather_rows) {  // decode: one GEMV per (row, expert), outputs in (row, slot) order
+          if (R <= gather_rows && xqmv_rows > 0 && R >= xqmv_rows && y.w1.bits == 4) {
+            // several rows: each expert's weights once for every pair that picked it (same per-pair bits as below)
+            BufRef plan = tmp(ds_xplan_ints(RK) * 4);
+            ds_xplan_run(e, ridx, plan, RK);
+            ds_xqmv_run(e, xe, y.w1, plan, g1, RK, K);
+            ds_xqmv_run(e, xe, y.w3, plan, u3, RK, K);
+            swiglu_routed(iota);
+            ds_xqmv_run(e, act, y.w2, plan, dn, RK, 1);
+            cinv = &iota;
+          } else if (R <= gather_rows) {  // decode: one GEMV per (row, expert), outputs in (row, slot) order
             mx_gather_qmv(g, e, xe, H, y.w1, rowof, ridx, g1, RK, dummy);
             mx_gather_qmv(g, e, xe, H, y.w3, rowof, ridx, u3, RK, dummy);
             swiglu_routed(iota);
@@ -1346,7 +1371,8 @@ struct Dsv41 {
     for (int i = 0; i < n; i++) { items[i].s->pos += ro[i + 1] - ro[i]; rows_out[i] = ro[i + 1] - ro[i]; }
   }
 
-  int gather_rows = knob::i(KN::DS_GATHER_ROWS);  // MoE: gather GEMVs up to this many rows
+  int gather_rows = knob::i(KN::DS_GATHER_ROWS);
+  int xqmv_rows = knob::i(KN::DS_XQMV);  // MoE: gather GEMVs up to this many rows
   // DS_LMQA (p20-ds): sequences with at most this many rows in a step attend through ops::LatentMqaDecode (split-K
   // fp32, deterministic, window rows read in place from the ring); 0 = ds_attn3 / the prefill kernels for every row.
   int lmqa_rows = knob::i(KN::DS_LMQA);

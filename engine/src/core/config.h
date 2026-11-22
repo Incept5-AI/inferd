@@ -127,6 +127,7 @@ constexpr double kBig = 1e18;
   X(DS_ATTN_NAX, Correctness, Approx, Atoi, 0, "", 0, 1 << 20, "OPT-IN since 21 Nov (was 16): DeepSeek V4.1 NAX sparse attention (fp16 P) from this many rows (0 off). Cost not measured (PLAN §4 #15)") \
   X(DS_ATTN_PLO, Correctness, Exact, Flag, 0, "", 0, 1, "DeepSeek V4.1: hi/lo split of P in the NAX attention (closer to fp32)") \
   X(DS_LMQA, Correctness, Exact, Atoi, 16, "", 0, 129, "DeepSeek V4.1: sequences with at most this many rows in a step attend through ops::LatentMqaDecode (split-K fp32, deterministic; window read in place); 0 = ds_attn3") \
+  X(DS_MHC_WIDE, Correctness, Exact, Flag, 0, "", 0, 1, "DeepSeek V4.1: ds_mhc_pre with 1024 threads (collapse + norm 4x wider; the norm's fp32 sum in a new fixed order). M5 Ultra: 22 us a call at 256 threads, 13 of them the collapse + norm") \
   X(DS_MHC_FUSED, Correctness, Exact, Flag, 1, "", 0, 1, "DeepSeek V4.1: hyper-connection boundary in two launches (mixes split over the streams, collapse + norm fused) and combine + expand fused; 0 = ds_hc_mix / collapse / norm") \
   X(DS_ROWS, Correctness, Exact, Atoi, 8, "", 0, 8, "DeepSeek V4.1: steps of at most this many rows (<= 8) run the decode row kernels for MXFP8 / bf16 projections, wo_a, router and head (32 B a lane, weights read once for all rows, fixed fp32 order); 0 = MLX qmv / ds_gemv") \
   X(DS_QAT, Correctness, Approx, Flag, 0, "", 0, 1, "DeepSeek V4.1: opt-in QAT activation rounding (FP8 linear / expert inputs, FP8 window key, FP4 compressed KV and indexer q/k); costs ~1.3 ms/step at B=1 16k and is further from both references than bf16 activations over 2,047 positions (KL 6.1e-3 vs 4.8e-3 to fakequant-on). exact = bf16 activations (user, 21 Nov 22:15)") \
@@ -296,11 +297,12 @@ constexpr double kBig = 1e18;
   X(ANE_MIN_ROWS, Perf, None, Atoi, 1024, "", -kBig, kBig, "ANE split from this many rows") \
   X(DS_QMV_ROWS, Perf, None, Atoi, 8, "", -kBig, kBig, "DeepSeek: GEMV up to this many rows") \
   X(DS_GEMM16_ROWS, Perf, None, Atoi, 16, "", -kBig, kBig, "DeepSeek: bf16 GEMM from this many rows") \
+  X(DS_XQMV, Perf, None, Atoi, 0, "", 0, 64, "DeepSeek MoE: from this many rows up to DS_GATHER_ROWS (decode, DSpark verify), routed experts through ds_xqmv: each expert's weights read once for every (row, pick) that chose it, per-pair bits = mxfp4_gather_qmv[_fast] (tools/ds_xqmv_test); 0 = off") \
   X(DS_GATHER_ROWS, Perf, None, Atoi, 64, "", -kBig, kBig, "DeepSeek MoE: gather GEMVs up to this many rows") \
   X(DS_INDEX_GEMM_ROWS, Perf, None, Atoi, 16, "", -kBig, kBig, "DeepSeek indexer GEMM from this many rows") \
   X(DS_INDEX_NAX, Perf, None, Atoi, 64, "", -kBig, kBig, "DeepSeek indexer on NAX from this many rows") \
   X(DS_CONC, Perf, None, Flag, 1, "", 0, 1, "DeepSeek: phase-major kernels on a concurrent encoder (0: serial)") \
-  X(DS_COMMIT_EVERY, Perf, None, Atoi, 0, "", 0, 1 << 10, "DeepSeek: commit a step's command buffer after layer 0 and then every N layers, without waiting (0: one buffer)") \
+  X(DS_COMMIT_EVERY, Perf, None, Atoi, 4, "", 0, 1 << 10, "DeepSeek: commit a step's command buffer after layer 0 and then every N layers, without waiting (0: one buffer). Default 4 since 22 Nov: B=1 16k 26.9 -> 25.8 ms (tm1: 4 and 10 equal)") \
   X(DS_HC_SPLIT, Perf, None, Flag, 0, "", 0, 1, "DeepSeek: split hyper-connection mix (default: one kernel)") \
   X(DS_ENGRAM_MMAP, Perf, None, Flag, 0, "", 0, 1, "DeepSeek Engram rows by memcpy from a mapping instead of pread") \
   X(DS_ENGRAM_RESIDENT, Perf, None, Flag, 0, "", 0, 1, "DeepSeek Engram tables held in host memory") \

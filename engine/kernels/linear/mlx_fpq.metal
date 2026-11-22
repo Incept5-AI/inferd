@@ -255,3 +255,104 @@
 
 instantiate_quantized_types(bfloat16_t)
 // clang-format on
+
+// ---- p20-ds (22 Nov): expert GEMV with each expert's weights read once for all the (row, pick) pairs that chose it
+// (DeepSeek DSpark verify rows and B > 1 decode). Per pair, the arithmetic is fp_qmv_fast_impl's (FAST) or
+// fp_qmv_impl's main path (K not a multiple of the 512 block: the tail through qdot_safe) line for line, in the same
+// order, so each pair's output has the bits of mxfp4_gather_qmv[_fast] on that pair alone (tools/ds_xqmv_test).
+// ds_xplan (one thread) groups the pairs by expert in first-appearance order, at most XMR pairs a group:
+//   plan[0] = groups; plan[1 + 2g] = expert, plan[2 + 2g] = count; plan[1 + 2 * maxg + XMR * g + j] = pair index.
+// ds_xqmv: grid (maxg, N / 8), 64 threads (2 simdgroups x 4 outputs, as qmv). Pair p reads x row p / xdiv and writes
+// y row p. Groups past plan[0] exit.
+constant constexpr int XMR = 8;
+struct DsXArgs { int K, N, xdiv, maxg; long wstr, sstr; };
+kernel void ds_xplan(device const int* ridx [[buffer(0)]], device int* plan [[buffer(1)]], constant int& np [[buffer(2)]],
+                     constant int& maxg [[buffer(3)]], uint tid [[thread_position_in_grid]]) {
+  if (tid != 0) return;
+  int ng = 0;
+  for (int p = 0; p < np; p++) {
+    const int e = ridx[p];
+    int g = -1;
+    for (int q = 0; q < ng; q++) if (plan[1 + 2 * q] == e && plan[2 + 2 * q] < XMR) { g = q; break; }
+    if (g < 0) { g = ng++; plan[1 + 2 * g] = e; plan[2 + 2 * g] = 0; }
+    plan[1 + 2 * maxg + XMR * g + plan[2 + 2 * g]] = p;
+    plan[2 + 2 * g] += 1;
+  }
+  plan[0] = ng;
+}
+template <typename T, int group_size, int bits, bool FAST>
+[[kernel]] void ds_xqmv(const device uint32_t* w [[buffer(0)]], const device uint8_t* scales [[buffer(1)]],
+                        const device T* x [[buffer(2)]], const device int* plan [[buffer(3)]], device T* y [[buffer(4)]],
+                        constant DsXArgs& a [[buffer(5)]], uint3 tid [[threadgroup_position_in_grid]],
+                        uint simd_gid [[simdgroup_index_in_threadgroup]], uint simd_lid [[thread_index_in_simdgroup]]) {
+  const int gi = tid.x;
+  if (gi >= plan[0]) return;
+  const int ex = plan[1 + 2 * gi], n = plan[2 + 2 * gi];
+  const device int* pairs = plan + 1 + 2 * a.maxg + XMR * gi;
+  constexpr int num_simdgroups = 2;
+  constexpr int results_per_simdgroup = 4;
+  constexpr int packs_per_thread = FAST ? 2 : 1;
+  constexpr int pack_factor = get_pack_factor<32, bits>();
+  constexpr int bytes_per_pack = get_bytes_per_pack<32>();
+  constexpr int values_per_thread = pack_factor * packs_per_thread;
+  constexpr int block_size = values_per_thread * SIMD_SIZE;
+  constexpr int scale_step_per_thread = group_size / values_per_thread;
+  typedef float U;
+  const int in_vec_size = a.K, out_vec_size = a.N;
+  const int in_vec_size_w = in_vec_size * bytes_per_pack / pack_factor;
+  const int in_vec_size_g = in_vec_size / group_size;
+  const int out_row = tid.y * (num_simdgroups * results_per_simdgroup) + simd_gid * results_per_simdgroup;
+  if (out_row >= out_vec_size) return;
+  const device uint8_t* ws = (const device uint8_t*)(w + ex * a.wstr) + out_row * in_vec_size_w +
+                             simd_lid * packs_per_thread * bytes_per_pack;
+  const device uint8_t* sc = scales + ex * a.sstr + out_row * in_vec_size_g + simd_lid / scale_step_per_thread;
+  thread U x_thread[values_per_thread];
+  thread U result[XMR][results_per_simdgroup];
+  for (int j = 0; j < XMR; j++)
+    for (int r = 0; r < results_per_simdgroup; r++) result[j][r] = 0;
+  int k = 0;
+  for (; FAST ? k < in_vec_size : k < in_vec_size - block_size; k += block_size) {
+    for (int j = 0; j < XMR; j++) {
+      if (j >= n) break;
+      const device T* xp = x + (size_t)(pairs[j] / a.xdiv) * in_vec_size + k + simd_lid * values_per_thread;
+      load_vector<T, U, values_per_thread>(xp, x_thread);
+      for (int row = 0; row < results_per_simdgroup; row++) {
+        auto wl = (const device uint8_t*)(ws + row * in_vec_size_w);
+        const device auto* sl = sc + row * in_vec_size_g;
+        U s = dequantize_scale<U, group_size>(sl[0]);
+        result[j][row] += qdot<U, values_per_thread, bits>(wl, x_thread, s);
+      }
+    }
+    ws += block_size * bytes_per_pack / pack_factor;
+    sc += block_size / group_size;
+  }
+  if (!FAST) {
+    const int remaining = clamp(static_cast<int>(in_vec_size - k - simd_lid * values_per_thread), 0, values_per_thread);
+    if (remaining > 0)
+      for (int j = 0; j < XMR; j++) {
+        if (j >= n) break;
+        const device T* xp = x + (size_t)(pairs[j] / a.xdiv) * in_vec_size + k + simd_lid * values_per_thread;
+        load_vector_safe<T, U, values_per_thread>(xp, x_thread, remaining);
+        for (int row = 0; row < results_per_simdgroup; row++) {
+          auto wl = (const device uint8_t*)(ws + row * in_vec_size_w);
+          const device auto* sl = sc + row * in_vec_size_g;
+          U s = dequantize_scale<U, group_size>(sl[0]);
+          result[j][row] += qdot_safe<U, values_per_thread, bits>(wl, x_thread, s, remaining);
+        }
+      }
+  }
+  for (int j = 0; j < XMR; j++) {
+    if (j >= n) break;
+    device T* yp = y + (size_t)pairs[j] * out_vec_size + out_row;
+    for (int row = 0; row < results_per_simdgroup; row++) {
+      const U r = simd_sum(result[j][row]);
+      if (simd_lid == 0) yp[row] = static_cast<T>(r);
+    }
+  }
+}
+template [[host_name("ds_xqmv_fast_mxfp4")]] [[kernel]] void ds_xqmv<bfloat16_t, 32, 4, true>(
+    const device uint32_t*, const device uint8_t*, const device bfloat16_t*, const device int*, device bfloat16_t*,
+    constant DsXArgs&, uint3, uint, uint);
+template [[host_name("ds_xqmv_mxfp4")]] [[kernel]] void ds_xqmv<bfloat16_t, 32, 4, false>(
+    const device uint32_t*, const device uint8_t*, const device bfloat16_t*, const device int*, device bfloat16_t*,
+    constant DsXArgs&, uint3, uint, uint);

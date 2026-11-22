@@ -247,6 +247,7 @@ kernel void ds_mhc_part(device const bfloat* streams [[buffer(0)]], device const
     part[((size_t)t * p.S + s) * 25 + tid] = v;
   }
 }
+template <int TPG>
 kernel void ds_mhc_pre(device const bfloat* streams [[buffer(0)]], device const float* part [[buffer(1)]],
                        device const float* base [[buffer(2)]], device const float* scale [[buffer(3)]],
                        device float* mix_out [[buffer(4)]], device const float* mix_prev [[buffer(5)]],
@@ -255,9 +256,9 @@ kernel void ds_mhc_pre(device const bfloat* streams [[buffer(0)]], device const 
                        uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
   const int K = 4 * p.H, H = p.H;
   threadgroup float tot[25];
-  threadgroup float nrm[8];
+  threadgroup float nrm[TPG / 32];
   threadgroup float pt[64 * 25];  // the partials, staged (S <= 64): every thread loads a few, then 25 ordered sums
-  for (int i = tid; i < p.S * 25; i += 256) pt[i] = part[(size_t)t * p.S * 25 + i];
+  for (int i = tid; i < p.S * 25; i += TPG) pt[i] = part[(size_t)t * p.S * 25 + i];
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (tid < 25) {
     float v = 0.f;
@@ -270,7 +271,7 @@ kernel void ds_mhc_pre(device const bfloat* streams [[buffer(0)]], device const 
   const float p0 = pre[0], p1 = pre[1], p2 = pre[2], p3 = pre[3];
   float ss = 0.f;
   if (!(p.skip & 2))
-  for (int h = tid; h < H; h += 256) {
+  for (int h = tid; h < H; h += TPG) {
     const float v = p.first ? float(st[h]) : float(bfloat(p0 * float(st[h]) + p1 * float(st[H + h]) + p2 * float(st[2 * H + h]) +
                                                           p3 * float(st[3 * H + h])));
     ss += v * v;
@@ -279,10 +280,10 @@ kernel void ds_mhc_pre(device const bfloat* streams [[buffer(0)]], device const 
   if (lane == 0) nrm[sg] = ss;
   threadgroup_barrier(mem_flags::mem_threadgroup);
   float nt = 0.f;
-  for (int i = 0; i < 8; i++) nt += nrm[i];
+  for (int i = 0; i < TPG / 32; i++) nt += nrm[i];
   const float r = rsqrt(nt / H + p.eps);
   if (!(p.skip & 2))
-  for (int h = tid; h < H; h += 256) {
+  for (int h = tid; h < H; h += TPG) {
     const float v = p.first ? float(st[h]) : float(bfloat(p0 * float(st[h]) + p1 * float(st[H + h]) + p2 * float(st[2 * H + h]) +
                                                           p3 * float(st[3 * H + h])));
     y[(size_t)t * H + h] = bfloat(v * r * float(w[h]));
@@ -322,6 +323,12 @@ kernel void ds_mhc_pre(device const bfloat* streams [[buffer(0)]], device const 
   }
   if (lane < 16) o[8 + lane] = cv;
 }
+// TPG 256: the gated order (the norm's sum as ds_rmsnorm's); 1024 (DS_MHC_WIDE, p20-ds 22 Nov): 4x the threads for the
+// collapse + norm, which dominated the call on the M5 Ultra (13 of 22 us); the norm's sum is then over 32 simdgroups.
+template [[host_name("ds_mhc_pre")]] kernel void ds_mhc_pre<256>(device const bfloat*, device const float*, device const float*,
+    device const float*, device float*, device const float*, device const bfloat*, device bfloat*, constant DsMhcArgs&, uint, uint, uint, uint);
+template [[host_name("ds_mhc_pre_w")]] kernel void ds_mhc_pre<1024>(device const bfloat*, device const float*, device const float*,
+    device const float*, device float*, device const float*, device const bfloat*, device bfloat*, constant DsMhcArgs&, uint, uint, uint, uint);
 
 // Routed combine + shared expert + hyper-connection expand in one launch (ds_moe_combine then ds_hc_expand, the same
 // arithmetic: f rounded to bf16 as it was stored). grid (H, rows).
