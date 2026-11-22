@@ -675,7 +675,7 @@ inline const std::vector<PresetSet>& preset_legacy() {
       {"FN_ROUTER_BF16", "1"}};
   return p;
 }
-// ane (q27-single session 6, the coordinator's named opt-in): exact everywhere except the Neural Engine FFN split in
+// ane (q27-single session 6; EXPERIMENTAL, not advertised until a D10 runs on the M6's own ANE): exact everywhere except the Neural Engine FFN split in
 // prefill steps of >= 512 rows with rotated W8A8 gate/up (the faster and closer of the two passing settings); units by
 // GPU (ANE_UNITS=-2): 32 on M6-class GPUs (<= 12 cores), none elsewhere (M5 Pro: 32 loses, 12 / 16 fail D10).
 // Cost (27B, D10 vs fp32 R0, M5 Pro ANE, 12 seqs x 512 positions at c2048): KL mean 0.00642 vs exact 0.00519, mean D
@@ -701,7 +701,7 @@ inline const std::vector<PresetSet>* preset_layer(const std::string& n) {
 inline const char* preset_summary(const std::string& n) {
   return n == "exact" ? "every approximation off: bf16 KV, bf16 activations (--preset fast or KV8=1 for 8-bit KV, ~2x the KV tokens)"
        : n == "fast" ? "exact + KV8 + ATTN_IQ (int8-activation paths are separate opt-ins)"
-       : n == "ane" ? "exact + the Neural Engine FFN split (W8A8; 32 units on M6-class GPUs, off elsewhere) in prefill steps >= 512 rows: an approximation (D10 inside the R1 band), opt-in"
+       : n == "ane" ? "EXPERIMENTAL (not advertised until a D10 on the M6's own ANE): exact + the Neural Engine FFN split (W8A8; 32 units on M6-class GPUs, off elsewhere) in prefill steps >= 512 rows: an approximation (D10 inside the R1 band), opt-in"
        : n == "legacy" ? "the pre-21-Nov defaults (KV8, ATTN_IQ, W4A8, QA8 / PF8 auto, MOE_QA8, ANE rule): comparisons only"
        : "";
 }
