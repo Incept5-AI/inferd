@@ -431,6 +431,10 @@ def cmd_logits(args):
             print(f"== {run['id']} ({secs:.0f} s, sha256 {refcache.sha256_file(o, 16)}) vs {args.kind}")
             print(p.stdout.rstrip())
             bad += p.returncode != 0
+            if os.environ.get("GATE_LOGITS_SAVE"):  # keep the engine's logits (compare-bin against other references later)
+                sv = os.environ["GATE_LOGITS_SAVE"]
+                os.makedirs(sv, exist_ok=True)
+                shutil.copyfile(o, os.path.join(sv, run["id"] + ".bin"))
             shutil.rmtree(tmp, ignore_errors=True)
     print(f"logits: {'PASS' if not bad else f'{bad} FAILED'}")
     return 1 if bad else 0

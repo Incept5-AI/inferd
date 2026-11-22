@@ -107,6 +107,9 @@ def adapter_cmd(kind, model, toks, out, py, P=2048):
     if base == "last:mlx_lm":
         s = os.path.join(REFS, "lastref.py")
         return [py, s, model, toks, os.path.join(out, "last.bin")], {}, s
+    if base == "last:r0q":  # fp32 oracle at the last position, quantized weights kept packed (lastref.py load_r0q)
+        s = os.path.join(REFS, "lastref.py")
+        return [py, s, model, toks, os.path.join(out, "last.bin")], {"LASTREF_MODE": "r0q", "MLX_ENABLE_TF32": "0"}, s
     if base == "last:glm":
         s = os.path.join(REFS, "glm_ref.py")
         return [py, s, "ref", model, toks, os.path.join(out, "last.bin")] + (["--dense"] if var == "dense" else []), {}, s
