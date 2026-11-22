@@ -161,7 +161,7 @@ inline QLinear load_qlinear_any(Gpu& g, const Checkpoint& ck, const std::vector<
     for (size_t i = 0; i < prefixes.size(); i++) {
       total = (total + 15) / 16 * 16;  // 16-byte aligned parts (qmvs reads 8-bit rows as uint4)
       rend += ns[i];
-      seg.insert(seg.end(), {rend, sp[i].bits, (int32_t)total, 0});
+      seg.insert(seg.end(), {rend, sp[i].bits, (int32_t)total, sp[i].gs});  // .w: group size (FN_STILE 2)
       total += ck.info(prefixes[i] + ".weight").nbytes;
     }
     if (total < ((size_t)1 << 31)) {

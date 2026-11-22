@@ -374,16 +374,16 @@ inline void qmvs_vals(device const uchar* w, thread uint* q) {
     }
   }
 }
-template <int BITS, int R, int MODE, bool ST = false>
+template <int BITS, int R, int MODE, bool ST = false, int GS = G>
 inline void qmvs_body(device const bfloat* A, device const uchar* wbase, device const bfloat* S, device const bfloat* Bz,
-                      device void* Cv, constant GemmArgs& p, int row0, int m0, uint lane) {
+                      device void* Cv, constant GemmArgs& p, int row0, int m0, uint lane, int srow) {
   constexpr int ROWS = 4, VPT = 16, BLOCK = 32 * VPT;
   const int M = p.M, N = p.N, K = p.K;
-  const int kg = K / G;
+  const int kg = K / GS;  // GS 128 (FN_STILE 2): a native group-128 part's own scales, segment-local tiles
   const size_t rowb = (size_t)K * BITS / 8;
   device const uchar* ws = wbase + lane * (VPT * BITS / 8);
   // ST (IDEAS #65): scales/biases tile-major, [N/8][kg][8]: a threadgroup's 8 rows of one group on 16 bytes
-  const size_t sofs = ST ? ((size_t)(row0 / 8) * kg + lane / 4) * 8 + (row0 % 8) : (size_t)row0 * kg + lane / 4;
+  const size_t sofs = ST ? ((size_t)(srow / 8) * kg + lane / (GS / 16)) * 8 + (srow % 8) : (size_t)srow * kg + lane / (GS / 16);
   constexpr int SG = ST ? 8 : 1;
   const size_t sj = ST ? 1 : (size_t)kg;
   device const bfloat* sp = S + sofs;
@@ -395,7 +395,7 @@ inline void qmvs_body(device const bfloat* A, device const uchar* wbase, device 
 #pragma unroll
     for (int j = 0; j < ROWS; j++) res[r][j] = 0;
   for (int k = 0; k < K; k += BLOCK) {
-    if (k + (int)lane * VPT >= K) { ws += BLOCK * BITS / 8; sp += BLOCK / G * SG; bp += BLOCK / G * SG; xp += BLOCK; continue; }
+    if (k + (int)lane * VPT >= K) { ws += BLOCK * BITS / 8; sp += BLOCK / GS * SG; bp += BLOCK / GS * SG; xp += BLOCK; continue; }
     float xt[R][VPT], xs[R];
 #pragma unroll
     for (int r = 0; r < R; r++) {
@@ -425,8 +425,8 @@ inline void qmvs_body(device const bfloat* A, device const uchar* wbase, device 
       }
     }
     ws += BLOCK * BITS / 8;
-    sp += BLOCK / G * SG;
-    bp += BLOCK / G * SG;
+    sp += BLOCK / GS * SG;
+    bp += BLOCK / GS * SG;
     xp += BLOCK;
   }
 #pragma unroll
@@ -443,7 +443,7 @@ inline void qmvs_body(device const bfloat* A, device const uchar* wbase, device 
     }
   }
 }
-template <int R, int MODE, bool ST = false>
+template <int R, int MODE, bool ST = false, bool NS = false>
 kernel void qmvs(device const bfloat* A [[buffer(0)]],
                  device const uchar* Wn [[buffer(1)]],
                  device const bfloat* S [[buffer(2)]],
@@ -458,17 +458,31 @@ kernel void qmvs(device const bfloat* A [[buffer(0)]],
   const int row0 = tg.y * 8 + sg * 4, m0 = tg.x * R;
   if (row0 >= p.N) return;
   int start = 0;
+  size_t soff = 0;  // NS: this segment's first scale (each segment tile-major [n / 8][K / gs][8] at its own group)
   for (int i = 0; i < sa.n; i++) {
     const int4 sd = segs[i];
     if (row0 < sd.x) {
       device const uchar* wb = Wn + (size_t)(uint)sd.z + (size_t)(row0 - start) * ((size_t)p.K * sd.y / 8);
+      if (NS && sd.w == 128) {
+        device const bfloat *Sn = S + soff, *Bn = Bz + soff;
+        const int sr = row0 - start;
+        switch (sd.y) {
+          case 4: qmvs_body<4, R, MODE, true, 128>(A, wb, Sn, Bn, Cv, p, row0, m0, lane, sr); return;
+          case 5: qmvs_body<5, R, MODE, true, 128>(A, wb, Sn, Bn, Cv, p, row0, m0, lane, sr); return;
+          case 6: qmvs_body<6, R, MODE, true, 128>(A, wb, Sn, Bn, Cv, p, row0, m0, lane, sr); return;
+          default: qmvs_body<8, R, MODE, true, 128>(A, wb, Sn, Bn, Cv, p, row0, m0, lane, sr); return;
+        }
+      }
+      device const bfloat *Sn = NS ? S + soff : S, *Bn = NS ? Bz + soff : Bz;
+      const int sr = NS ? row0 - start : row0;
       switch (sd.y) {
-        case 4: qmvs_body<4, R, MODE, ST>(A, wb, S, Bz, Cv, p, row0, m0, lane); return;
-        case 5: qmvs_body<5, R, MODE, ST>(A, wb, S, Bz, Cv, p, row0, m0, lane); return;
-        case 6: qmvs_body<6, R, MODE, ST>(A, wb, S, Bz, Cv, p, row0, m0, lane); return;
-        default: qmvs_body<8, R, MODE, ST>(A, wb, S, Bz, Cv, p, row0, m0, lane); return;
+        case 4: qmvs_body<4, R, MODE, ST>(A, wb, Sn, Bn, Cv, p, row0, m0, lane, sr); return;
+        case 5: qmvs_body<5, R, MODE, ST>(A, wb, Sn, Bn, Cv, p, row0, m0, lane, sr); return;
+        case 6: qmvs_body<6, R, MODE, ST>(A, wb, Sn, Bn, Cv, p, row0, m0, lane, sr); return;
+        default: qmvs_body<8, R, MODE, ST>(A, wb, Sn, Bn, Cv, p, row0, m0, lane, sr); return;
       }
     }
+    if (NS) soff += (size_t)(sd.x - start) * (p.K / sd.w);
     start = sd.x;
   }
 }
@@ -484,18 +498,24 @@ QVS(4, 0) QVS(4, 1) QVS(4, 2)  // FN_NATIVE_VERIFY: 3-4 row verify blocks on nat
       device const bfloat*, device const uchar*, device const bfloat*, device const bfloat*,     \
       device void*, constant GemmArgs&, device const int4*, constant SegArgs&, uint2, uint, uint);
 QVST(1, 0) QVST(1, 1) QVST(1, 2) QVST(2, 0) QVST(2, 1) QVST(2, 2)
+// FN_STILE 2: native-group tile-major scales per segment (sd.w = the part's group size, 64 or 128)
+#define QVSTN(R, MODE)                                                                           \
+  template [[host_name("qmvstn_r" #R "_m" #MODE)]] kernel void qmvs<R, MODE, true, true>(         \
+      device const bfloat*, device const uchar*, device const bfloat*, device const bfloat*,     \
+      device void*, constant GemmArgs&, device const int4*, constant SegArgs&, uint2, uint, uint);
+QVSTN(1, 0) QVSTN(1, 1) QVSTN(1, 2) QVSTN(2, 0) QVSTN(2, 1) QVSTN(2, 2)
 // qmvs with the activations held as bf16 in registers (fn-decode 22 Nov, verify rows): the same values and float code
 // per row as qmvs, half the activation registers (qmvs R = 4 spills).
-template <int BITS, int R, int MODE, bool ST = false>
+template <int BITS, int R, int MODE, bool ST = false, int GS = G>
 inline void qmvs_bodyh(device const bfloat* A, device const uchar* wbase, device const bfloat* S, device const bfloat* Bz,
-                      device void* Cv, constant GemmArgs& p, int row0, int m0, uint lane) {
+                      device void* Cv, constant GemmArgs& p, int row0, int m0, uint lane, int srow) {
   constexpr int ROWS = 4, VPT = 16, BLOCK = 32 * VPT;
   const int M = p.M, N = p.N, K = p.K;
-  const int kg = K / G;
+  const int kg = K / GS;  // GS 128 (FN_STILE 2): a native group-128 part's own scales, segment-local tiles
   const size_t rowb = (size_t)K * BITS / 8;
   device const uchar* ws = wbase + lane * (VPT * BITS / 8);
   // ST (IDEAS #65): scales/biases tile-major, [N/8][kg][8]: a threadgroup's 8 rows of one group on 16 bytes
-  const size_t sofs = ST ? ((size_t)(row0 / 8) * kg + lane / 4) * 8 + (row0 % 8) : (size_t)row0 * kg + lane / 4;
+  const size_t sofs = ST ? ((size_t)(srow / 8) * kg + lane / (GS / 16)) * 8 + (srow % 8) : (size_t)srow * kg + lane / (GS / 16);
   constexpr int SG = ST ? 8 : 1;
   const size_t sj = ST ? 1 : (size_t)kg;
   device const bfloat* sp = S + sofs;
@@ -507,7 +527,7 @@ inline void qmvs_bodyh(device const bfloat* A, device const uchar* wbase, device
 #pragma unroll
     for (int j = 0; j < ROWS; j++) res[r][j] = 0;
   for (int k = 0; k < K; k += BLOCK) {
-    if (k + (int)lane * VPT >= K) { ws += BLOCK * BITS / 8; sp += BLOCK / G * SG; bp += BLOCK / G * SG; xp += BLOCK; continue; }
+    if (k + (int)lane * VPT >= K) { ws += BLOCK * BITS / 8; sp += BLOCK / GS * SG; bp += BLOCK / GS * SG; xp += BLOCK; continue; }
     bfloat xt[R][VPT];
     float xs[R];
 #pragma unroll
@@ -538,8 +558,8 @@ inline void qmvs_bodyh(device const bfloat* A, device const uchar* wbase, device
       }
     }
     ws += BLOCK * BITS / 8;
-    sp += BLOCK / G * SG;
-    bp += BLOCK / G * SG;
+    sp += BLOCK / GS * SG;
+    bp += BLOCK / GS * SG;
     xp += BLOCK;
   }
 #pragma unroll
@@ -556,7 +576,7 @@ inline void qmvs_bodyh(device const bfloat* A, device const uchar* wbase, device
     }
   }
 }
-template <int R, int MODE, bool ST = false>
+template <int R, int MODE, bool ST = false, bool NS = false>
 kernel void qmvsh(device const bfloat* A [[buffer(0)]],
                  device const uchar* Wn [[buffer(1)]],
                  device const bfloat* S [[buffer(2)]],
@@ -571,17 +591,31 @@ kernel void qmvsh(device const bfloat* A [[buffer(0)]],
   const int row0 = tg.y * 8 + sg * 4, m0 = tg.x * R;
   if (row0 >= p.N) return;
   int start = 0;
+  size_t soff = 0;  // NS: this segment's first scale (each segment tile-major [n / 8][K / gs][8] at its own group)
   for (int i = 0; i < sa.n; i++) {
     const int4 sd = segs[i];
     if (row0 < sd.x) {
       device const uchar* wb = Wn + (size_t)(uint)sd.z + (size_t)(row0 - start) * ((size_t)p.K * sd.y / 8);
+      if (NS && sd.w == 128) {
+        device const bfloat *Sn = S + soff, *Bn = Bz + soff;
+        const int sr = row0 - start;
+        switch (sd.y) {
+          case 4: qmvs_bodyh<4, R, MODE, true, 128>(A, wb, Sn, Bn, Cv, p, row0, m0, lane, sr); return;
+          case 5: qmvs_bodyh<5, R, MODE, true, 128>(A, wb, Sn, Bn, Cv, p, row0, m0, lane, sr); return;
+          case 6: qmvs_bodyh<6, R, MODE, true, 128>(A, wb, Sn, Bn, Cv, p, row0, m0, lane, sr); return;
+          default: qmvs_bodyh<8, R, MODE, true, 128>(A, wb, Sn, Bn, Cv, p, row0, m0, lane, sr); return;
+        }
+      }
+      device const bfloat *Sn = NS ? S + soff : S, *Bn = NS ? Bz + soff : Bz;
+      const int sr = NS ? row0 - start : row0;
       switch (sd.y) {
-        case 4: qmvs_bodyh<4, R, MODE, ST>(A, wb, S, Bz, Cv, p, row0, m0, lane); return;
-        case 5: qmvs_bodyh<5, R, MODE, ST>(A, wb, S, Bz, Cv, p, row0, m0, lane); return;
-        case 6: qmvs_bodyh<6, R, MODE, ST>(A, wb, S, Bz, Cv, p, row0, m0, lane); return;
-        default: qmvs_bodyh<8, R, MODE, ST>(A, wb, S, Bz, Cv, p, row0, m0, lane); return;
+        case 4: qmvs_bodyh<4, R, MODE, ST>(A, wb, Sn, Bn, Cv, p, row0, m0, lane, sr); return;
+        case 5: qmvs_bodyh<5, R, MODE, ST>(A, wb, Sn, Bn, Cv, p, row0, m0, lane, sr); return;
+        case 6: qmvs_bodyh<6, R, MODE, ST>(A, wb, Sn, Bn, Cv, p, row0, m0, lane, sr); return;
+        default: qmvs_bodyh<8, R, MODE, ST>(A, wb, Sn, Bn, Cv, p, row0, m0, lane, sr); return;
       }
     }
+    if (NS) soff += (size_t)(sd.x - start) * (p.K / sd.w);
     start = sd.x;
   }
 }
@@ -595,6 +629,11 @@ QVSH(2, 0) QVSH(2, 1) QVSH(2, 2)
       device const bfloat*, device const uchar*, device const bfloat*, device const bfloat*,     \
       device void*, constant GemmArgs&, device const int4*, constant SegArgs&, uint2, uint, uint);
 QVSTH(2, 0) QVSTH(2, 1) QVSTH(2, 2)
+#define QVSTHN(R, MODE)                                                                          \
+  template [[host_name("qmvsthn_r" #R "_m" #MODE)]] kernel void qmvsh<R, MODE, true, true>(       \
+      device const bfloat*, device const uchar*, device const bfloat*, device const bfloat*,     \
+      device void*, constant GemmArgs&, device const int4*, constant SegArgs&, uint2, uint, uint);
+QVSTHN(2, 0) QVSTHN(2, 1) QVSTHN(2, 2)
 
 // ---------------------------------------------------------------------------------------------
 // Embedding lookup from a 4-bit table. grid (D/256 groups... ) : one thread per output element.

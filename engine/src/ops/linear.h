@@ -549,7 +549,8 @@ struct LinearOps : route::RoutePolicy {
       char nm[24];
       const int R = nat_ver == 2 ? 2 : 4;
       const bool st = nat_ver == 2 && W.st.buf != nil;  // FN_STILE: tile-major scales (qmvsth, the same bits)
-      snprintf(nm, sizeof nm, nat_ver == 2 ? (st ? "qmvsth_r2_m%d" : "qmvsh_r2_m%d") : "qmvs_r4_m%d", mode);
+      if (W.stn && !st) { fprintf(stderr, "FN_STILE 2 needs FN_NATIVE_VERIFY 2\n"); exit(1); }
+      snprintf(nm, sizeof nm, nat_ver == 2 ? (st ? (W.stn ? "qmvsthn_r2_m%d" : "qmvsth_r2_m%d") : "qmvsh_r2_m%d") : "qmvs_r4_m%d", mode);
       e.k(nm).buf(0, A).buf(1, W.nat).buf(2, st ? W.st : W.s).buf(3, st ? W.bt : W.b).buf(4, C).args(5, an).buf(6, W.segs).args(7, sa);
       e.groups(S3((M + R - 1) / R, (W.N + 7) / 8), S3(64));
       return;
@@ -626,8 +627,8 @@ struct LinearOps : route::RoutePolicy {
         if (W.nsegs && W.bits == 8 && R <= 2) {  // FN_NATIVE_DEC: the parts at their native widths (byte-identical)
           GemmArgs an{M, W.N, W.K, 0};
           struct { int n; } sa{W.nsegs};
-          e.k(pso(12, {R, mode, st}, [&] {
-            snprintf(name, sizeof name, st ? "qmvst_r%d_m%d" : "qmvs_r%d_m%d", R, mode);
+          e.k(pso(12, {R, mode, st + W.stn}, [&] {
+            snprintf(name, sizeof name, W.stn ? "qmvstn_r%d_m%d" : st ? "qmvst_r%d_m%d" : "qmvs_r%d_m%d", R, mode);
             return named(name);
           })).buf(0, A).buf(1, W.nat).buf(2, st ? W.st : W.s).buf(3, st ? W.bt : W.b).buf(4, C).args(5, an).buf(6, W.segs).args(7, sa);
           e.groups(S3((M + R - 1) / R, (W.N + 7) / 8), S3(64));

@@ -277,17 +277,60 @@ struct QLinear {
   BufRef r8, r8s;  // PF8 (large prefill steps): Hadamard-rotated int8 copy [N][K] and its per-row scales (kernels/linear/pf8.metal)
   int N = 0, K = 0, bits = 4;
   // FN_NATIVE_DEC: the parts of a widened (8-bit) fused linear at their native widths, for decode GEMVs (qmvs):
-  // nat = each part's packed rows, segs = one int4 per part {row_end, bits, byte offset, 0}; nsegs 0 = none.
+  // nat = each part's packed rows, segs = one int4 per part {row_end, bits, byte offset, group size}; nsegs 0 = none.
   BufRef nat, segs;
   int nsegs = 0;
   // FN_STILE (IDEAS #65): s / b copied tile-major, [N/8][K/64][8], for the decode GEMVs; st.buf nil = none.
   BufRef st, bt;
+  // FN_STILE 2: st / bt hold each native part's scales at its own group size (segs[i].w: 64 or 128), segment-local
+  // tiles [n_i/8][K/gs_i][8] one after another (qmvstn / qmvsthn); a group-128 part reads half the scale bytes.
+  bool stn = false;
 };
 
 // Tile-major copies of a 4-/8-bit linear's scales and biases (FN_STILE): row n, group j at ((n / 8) * kg + j) * 8 + n % 8.
 // Rows past N in the last tile stay zero (the GEMVs never read them).
-inline void add_stile(Gpu& g, QLinear& q) {
+inline void add_stile(Gpu& g, QLinear& q, bool native_groups = false) {
   if ((q.bits != 4 && q.bits != 8) || q.K % 64 || q.N < 8 || q.ldk) return;
+  if (native_groups && q.nsegs && q.segs.buf != nil) {
+    // Native-group copy (FN_STILE 2): only when some part is group 128 and every part is whole 8-row tiles.
+    const int32_t* sg = q.segs.ptr<int32_t>();
+    bool any128 = false, ok = true;
+    for (int i = 0, st0 = 0; i < q.nsegs; st0 = sg[4 * i], i++) {
+      const int n = sg[4 * i] - st0, gs = sg[4 * i + 3];
+      if (n % 8 || (gs != 64 && gs != 128) || q.K % gs) ok = false;
+      if (gs == 128) any128 = true;
+    }
+    if (ok && any128) {
+      const int KG = q.K / 64;
+      size_t tot = 0;
+      for (int i = 0, st0 = 0; i < q.nsegs; st0 = sg[4 * i], i++) tot += (size_t)(sg[4 * i] - st0) * (q.K / sg[4 * i + 3]);
+      id<MTLBuffer> buf = g.alloc(tot * 4);
+      q.st = BufRef(buf, 0);
+      q.bt = BufRef(buf, tot * 2);
+      const uint16_t *S = q.s.ptr<uint16_t>(), *B = q.b.ptr<uint16_t>();
+      uint16_t *ST = q.st.ptr<uint16_t>(), *BT = q.bt.ptr<uint16_t>();
+      size_t off = 0;
+      for (int i = 0, st0 = 0; i < q.nsegs; st0 = sg[4 * i], i++) {
+        const int end = sg[4 * i], gs = sg[4 * i + 3], kg = q.K / gs, r64 = gs / 64;
+        for (int n = st0; n < end; n++)
+          for (int j = 0; j < kg; j++) {
+            const int ln = n - st0;
+            const size_t o = off + ((size_t)(ln / 8) * kg + j) * 8 + ln % 8;
+            // the widened copy repeats a group-128 scale over its two 64-groups (load_qlinear_any): check, then keep one
+            for (int t = 1; t < r64; t++)
+              if (S[(size_t)n * KG + j * r64 + t] != S[(size_t)n * KG + j * r64] || B[(size_t)n * KG + j * r64 + t] != B[(size_t)n * KG + j * r64]) {
+                fprintf(stderr, "FN_STILE 2: group-%d scales differ within a group\n", gs);
+                exit(1);
+              }
+            ST[o] = S[(size_t)n * KG + j * r64];
+            BT[o] = B[(size_t)n * KG + j * r64];
+          }
+        off += (size_t)(end - st0) * kg;
+      }
+      q.stn = true;
+      return;
+    }
+  }
   const int N = q.N, kg = q.K / 64, NT = (N + 7) / 8;
   id<MTLBuffer> buf = g.alloc((size_t)NT * 8 * kg * 4);
   memset(buf.contents, 0, buf.length);
@@ -314,7 +357,8 @@ inline QLinear rows_of(const QLinear& q, int lo, int n) {
   r.s = q.s.at((size_t)lo * (q.K / 64) * 2);
   r.b = q.b.at((size_t)lo * (q.K / 64) * 2);
   // a tile-major view starts on a whole tile ((lo / 8) * kg * 8 = lo * kg entries); otherwise none
-  if (q.st.buf != nil && lo % 8 == 0) { r.st = q.st.at((size_t)lo * (q.K / 64) * 2); r.bt = q.bt.at((size_t)lo * (q.K / 64) * 2); }
+  r.stn = false;
+  if (q.st.buf != nil && !q.stn && lo % 8 == 0) { r.st = q.st.at((size_t)lo * (q.K / 64) * 2); r.bt = q.bt.at((size_t)lo * (q.K / 64) * 2); }
   else r.st = r.bt = BufRef();
   return r;
 }
@@ -326,6 +370,7 @@ inline QLinear kslice_of(const QLinear& q, int k0, int kn) {
   r.nsegs = 0;
   r.ldk = q.ldk ? q.ldk : q.K;
   r.st = r.bt = BufRef();
+  r.stn = false;
   r.K = kn;
   r.wq = q.wq.at((size_t)k0 * q.bits / 8);
   r.s = q.s.at((size_t)k0 / 64 * 2);
