@@ -147,11 +147,21 @@ if THINK_START not in _vocab:
         if re.fullmatch(r"<think:[A-Za-z0-9_]+>", _t) and "</" + _t[1:] in _vocab:
             THINK_START, THINK_END = _t, "</" + _t[1:]
             break
-EFFORT_TEMPLATE = "'no_think'" in (getattr(tok, "chat_template", None) or "")  # reasoning_effort: no_think | high | max
+_tpl = getattr(tok, "chat_template", None) or ""
+EFFORT_TEMPLATE = "'no_think'" in _tpl  # reasoning_effort: no_think | high | max
+# Templates whose top effort is "max" and that do not know "xhigh" (think audit 23 Nov, frontend/test_template.py): the
+# DeepSeek V4.1 template we serve (the llama.cpp port in the checkpoint's -inferd view: low / medium / high / max, anything
+# else raises) answered 400 to the front end's own top level, "inferd": {"effort": "xhigh"}, and to a context saved with
+# thinking on. GLM-5.3's templates match the gate too and render the same either way (anything but low / high is Max).
+XHIGH_IS_MAX = not EFFORT_TEMPLATE and bool(re.search(r"""["']max["']""", _tpl)) and \
+    not re.search(r"""["']xhigh["']""", _tpl)
 
 
 def template_kw(kw):
-    """Map the API's switches (enable_thinking, reasoning_effort none..xhigh) onto a no_think / high / max template."""
+    """Map the API's switches (enable_thinking, reasoning_effort none..xhigh) onto the template's own: a no_think / high /
+    max template (Hy4), or xhigh -> max where the template stops at max."""
+    if XHIGH_IS_MAX and kw.get("reasoning_effort") == "xhigh":
+        return {**kw, "reasoning_effort": "max"}
     if not EFFORT_TEMPLATE:
         return kw
     kw = dict(kw)
@@ -1332,7 +1342,7 @@ def render_context(messages, tools, effort):
     """-> token ids of the context alone: the messages rendered as they will appear before any later turn."""
     msgs = _template_messages(messages) + [{"role": "user", "content": _SENT}]
     text = tok.apply_chat_template(msgs, tools=tools, add_generation_prompt=False, tokenize=False,
-                                   **effort_kwargs(effort))
+                                   **template_kw(effort_kwargs(effort)))
     i = text.find(_SENT)
     cut = max(text.rfind(m, 0, i) for m in _TURN_MARKERS) if i >= 0 else -1
     if cut <= 0:
