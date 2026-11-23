@@ -101,13 +101,21 @@ kernel void ds_rowst(device const uint* W [[buffer(0)]], device const uchar* S [
   }
   for (int p = 0; p < PPS; p++) simdgroup_store(acc[p], red + ((int)sg + 8 * p) * 64, 8);
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (tid < 64) {
-    const int n = tid / 8, r = tid % 8;
-    float q[LPC];
-    for (int l = 0; l < LPC; l++) q[l] = red[l * 64 + tid];
-    for (int o = LPC / 2; o > 0; o >>= 1)
-      for (int l = 0; l < o; l++) q[l] = q[l] + q[l + o];  // ds_rows' xor butterfly, as lane 0 sees it
-    if (r < nr && n0 + n < a.N) Y[z * a.yz + (size_t)(r0 + r) * a.ldy + n0 + n] = O(q[0]);
+  // ds_rows' xor butterfly as lane 0 sees it (step o: p[l] = p[l] + p[l + o] for l < o), four threads an output: thread
+  // s = tid % 4 runs the steps o >= 4 on the partials l = s (mod 4) (they never mix with other residues), then two
+  // shuffles finish o = 2 and o = 1 with the same operands.
+  {
+    const int c = tid / 4, s4 = tid % 4;  // c = n * 8 + r
+    constexpr int M = LPC / 4;
+    float q[M];
+    for (int i = 0; i < M; i++) q[i] = red[(s4 + 4 * i) * 64 + c];  // q[i] = p[s4 + 4 i]
+    for (int o = M / 2; o > 0; o >>= 1)
+      for (int i = 0; i < o; i++) q[i] = q[i] + q[i + o];  // p[l] + p[l + 4 o]
+    float v = q[0];                                        // p[s4] after the steps o >= 4
+    v = v + simd_shuffle_xor(v, 2);                        // o = 2: p[l] + p[l + 2] for l < 2
+    v = v + simd_shuffle_xor(v, 1);                        // o = 1
+    const int n = c / 8, r = c % 8;
+    if (s4 == 0 && r < nr && n0 + n < a.N) Y[z * a.yz + (size_t)(r0 + r) * a.ldy + n0 + n] = O(v);
   }
 }
 #define DS_ROWST(wt, wn, lpc, ot, on)                                                                                    \
