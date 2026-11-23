@@ -107,8 +107,8 @@ struct Inkling {
   // scratch
   BufRef blocks, h0, h1, pre_h, prev_blk, prev_h, aout, msg, gated, mlp_in, resid, ymoe;
   BufRef xq, xk, xv, xm, xmf, Gq, Gk, Gv, qf, rs, ob, op;
-  BufRef grp, idx, wt, xs, gu, hh, ye, offs, perm, inv;
-  BufRef fin_b, logits, rlog, apart, tblocks, srows, qp;
+  BufRef grp, idx, wt, xs, gu, hh, ye, offs, offs2, perm, inv;
+  BufRef fin_b, logits, picks, rlog, apart, tblocks, srows, qp;
   BufRef gcat[3], dd3[3];  // loop gates: one scratch per q / k / v chain (they run side by side)
   int n_tblocks = 0, n_srows = 0;
   // split-K decode attention: keys per split (INK_SPLIT, a multiple of 32; default 64: M5 Pro 2k decode 31.4 -> 35.1 tok/s vs 256). A row's splits depend only on
@@ -118,11 +118,14 @@ struct Inkling {
   int T = 0, S = 0;
   std::vector<int> h_rseq, h_rpos, h_rloc, h_srow0, h_sn, h_sslot;
 
+  static int vu_of(const Checkpoint& ck) { return InkConfig(ck.config).Vu; }
   // max_out: logits rows a step may ask for (default max_seqs; a drafted step wants every verify row)
-  Inkling(Gpu& g, const Checkpoint& ck, int max_tokens, int max_seqs, int n_slots, int max_ctx, int max_out = 0)
+  // ring_rows: rows the sliding rings keep beyond the window (default: max_tokens, one step's rows). A prefix-cache
+  // snapshot stays usable while fewer rows than that were written after it (ink_server: the reply since the prompt's end).
+  Inkling(Gpu& g, const Checkpoint& ck, int max_tokens, int max_seqs, int n_slots, int max_ctx, int max_out = 0, int ring_rows = 0)
       : g(g), c(g, max_tokens), cfg(ck.config), max_tokens(max_tokens), max_seqs(max_seqs), n_slots(n_slots),
         max_ctx((max_ctx + 31) / 32 * 32), max_out(std::max(max_out, max_seqs)) {  // whole 32-row pages (ink_attn_nax reads pages)
-    ring_cap = (cfg.window - 1 + max_tokens + 31) / 32 * 32;
+    ring_cap = (cfg.window - 1 + std::max(max_tokens, ring_rows) + 31) / 32 * 32;
     cfg_root = ck.config;
     load(ck);
     load_w8();
@@ -349,8 +352,8 @@ struct Inkling {
     Gq = b(T * L[0].nq); Gk = b(T * (cfg.Hkv * cfg.Dh + 32)); Gv = b(T * (cfg.Hkv * cfg.Dh + 32));
     qf = f((T + 16) * cfg.H * cfg.Dh);  // + 16 rows: ink_attn_tile reads whole 8-row tiles
     rs = f(T * cfg.H * cfg.Dr); ob = b(T * cfg.H * cfg.Dh); op = b(T * D);
-    grp = i(1 + 10 * 64); idx = i(R); wt = f(R); xs = b(R * D); gu = b(R * 2 * cfg.I); hh = b(R * cfg.I); ye = b(R * D);
-    offs = i(cfg.E + 1); perm = i(R); inv = i(R);
+    grp = i(1 + 10 * (T + cfg.E)); idx = i(R); wt = f(R); xs = b(R * D); gu = b(R * 2 * cfg.I); hh = b(R * cfg.I); ye = b(R * D);
+    offs = i(cfg.E + 1); offs2 = i(cfg.E + 1); perm = i(R); inv = i(R);
     fin_b = b(T * D);
     for (int k = 0; k < 3; k++) { gcat[k] = f(T * 2 * D); dd3[k] = f(T * cfg.rank); }
     rlog = f(T * cfg.E);
@@ -358,6 +361,7 @@ struct Inkling {
     max_split = (std::max(max_ctx, cfg.window) + kChunk - 1) / kChunk;
     apart = f(T * cfg.H * (size_t)max_split * (cfg.Dh + 2));
     logits = f((size_t)std::max(max_out, 1) * cfg.Vu);
+    picks = i((size_t)std::max(max_out, 1) * 2);
     stape = i(max_seqs);
     for (int s = 0; s < max_seqs; s++) stape.ptr<int>()[s] = -1;
     ckeep = i(3 * max_seqs);
@@ -426,7 +430,12 @@ struct Inkling {
   // C [M][N] = A [M][K] x W^T, bf16 weights; out bf16 (or f32 for f32out). M <= 8: ink_mv16 (fixed-order f32 sums,
   // every row computed alike); else MLX's NAX bf16 GEMM.
   void lin(Enc& e, const BufRef& A, const BufRef& W, const BufRef& C, int M, int N, int K, bool f32out = false) {
-    if (M <= 8 || f32out) {
+    if (M <= 8 || f32out) lin_row(e, A, W, C, M, N, K, f32out);
+    else lin_gemm(e, A, W, C, M, N, K);
+  }
+  // the fixed-order row kernel (ink_mv16) for any M: a row's bits never depend on M
+  void lin_row(Enc& e, const BufRef& A, const BufRef& W, const BufRef& C, int M, int N, int K, bool f32out = false) {
+    {
       InkMv p{M, N, K, K, N};
       // INK_MVK = outputs per simdgroup of the compile-time-K variant (1, 2, 4; default 0 = the runtime-K kernel: no gain on the M6)
       static const int nps = getenv("INK_MVK") ? atoi(getenv("INK_MVK")) : 0;
@@ -442,8 +451,9 @@ struct Inkling {
       e.k(R == 4 ? (f32out ? "ink_mv16_m2" : "ink_mv16_m0") : (f32out ? "ink_mv16_r8_m2" : "ink_mv16_r8_m0"))
           .buf(0, A).buf(1, W).buf(2, C).args(3, p);
       e.groups(MTLSizeMake((M + R - 1) / R, (N + 7) / 8, 1), MTLSizeMake(256, 1, 1));
-      return;
     }
+  }
+  void lin_gemm(Enc& e, const BufRef& A, const BufRef& W, const BufRef& C, int M, int N, int K) {
     const bool big = M >= 512;
     const int BM = big ? 128 : 64, BN = 128, BK = big ? 512 : 256;
     MlxGemmParams gp{M, N, K, K, K, N, (N + BN - 1) / BN, (M + BM - 1) / BM, 0, 0, 0, 0, K / BK, 0};
@@ -451,6 +461,33 @@ struct Inkling {
                  {{10, false}, {100, false}, {110, false}, {200, M % BM == 0}, {201, N % BN == 0}, {202, K % BK == 0}}))
         .buf(0, A).buf(1, W).buf(3, C).args(4, gp);
     e.groups(MTLSizeMake(gp.tiles_n, gp.tiles_m, 1), MTLSizeMake(big ? 512 : 256, 1, 1));
+  }
+  // Row classes (23 Nov, IDEAS #76 / #89). A step's rows are row-class rows (sequences with <= 8 rows in the step: decode
+  // rows, verify blocks, the last few tokens of a prompt) or chunk rows (sequences with more: prefill). When the
+  // row-class sequences come first (Td = their rows, set_step), the linears and the experts run once per class: chunk
+  // rows on the NAX GEMM / sorted gathered qmm as a step of only those rows would, and row-class rows on the
+  // fixed-order row kernels while Td <= rowk (INK_ROWK, default 8; 0 = no limit), else on the NAX kernels as a step of
+  // Td rows. So a decode row sharing a step with another request's prefill chunk computes what it computes alone, and
+  // a chunk computes what it computes without the decode rows (before: one route for the whole step by its total rows,
+  // so a co-batched decode row took the GEMM / sorted-MoE paths and served replies depended on arrival timing).
+  // Homogeneous steps are routed as before (same bits). Td = -1: a row-class sequence after a chunk (or INK_CLASS=0):
+  // the old whole-step route. (Attention is routed per sequence already: >= 16 rows tiled, else split-K.)
+  int Td = 0;
+  int rowk = getenv("INK_ROWK") ? atoi(getenv("INK_ROWK")) : 8;  // not const: ink_test bench sweeps it
+  bool row_family() const { return Td >= 0 ? (rowk == 0 || Td <= rowk) : T <= 8; }
+  void linc(Enc& e, const BufRef& A, const BufRef& W, const Layer::Q8& W8, const BufRef& C, int N, int K) {
+    const bool q8 = (w8 & 1) != 0;
+    if (Td < 0) {
+      if (q8 && T <= 8) lin8(e, A, W8, C, T, N, K);
+      else lin(e, A, W, C, T, N, K);
+      return;
+    }
+    if (Td) {
+      if (!row_family()) lin_gemm(e, A, W, C, Td, N, K);
+      else if (q8) lin8(e, A, W8, C, Td, N, K);
+      else lin_row(e, A, W, C, Td, N, K);
+    }
+    if (T > Td) lin_gemm(e, A.at((size_t)Td * K * 2), W, C.at((size_t)Td * N * 2), T - Td, N, K);
   }
   // lin with an 8-bit copy (ink_mv8): M <= 8 rows (or the head), 4 or 8 rows per threadgroup, every row alike.
   void lin8(Enc& e, const BufRef& A, const Layer::Q8& W, const BufRef& C, int M, int N, int K, bool f32out = false) {
@@ -615,7 +652,7 @@ struct Inkling {
     e.groups(MTLSizeMake(1, (N + 7) / 8, B), MTLSizeMake(32, 2, 1));
   }
   // grouped expert GEMV (kernels/model/inkling.metal ink_ggv): grp from ink_group; R pairs bound the distinct experts
-  void ggv_mv(Enc& e, const BufRef& x, int ldx, int xdiv, const Experts& W, const BufRef& y, int R, int cfgv) {
+  void ggv_mv(Enc& e, const BufRef& x, int ldx, int xdiv, const Experts& W, const BufRef& y, int R, int cfgv, const BufRef& idx) {
     static const int cv = getenv("INK_GGV_CV") ? atoi(getenv("INK_GGV_CV")) : 16;  // values per lane chunk: 16 or 8
     const int direct = R == cfg.K, T = R / cfg.K;
     // INK_GGV1: the config of a one-row step (direct), default 41 (IT = 1: M6 B=1 nvfp4 -10% GPU time vs 42)
@@ -634,9 +671,10 @@ struct Inkling {
     snprintf(name, sizeof name, "ink_ggv_k%d_b%d_s%d_i%d_c%d%s", W.K, W.fp4 ? 4 : 8, nsg, it, cv, sfx);
     e.k(name).buf(0, W.w).buf(1, W.s).buf(2, W.gs).buf(3, x).buf(4, direct ? idx : grp).buf(5, y).args(6, W.N).args(7, ldx)
         .args(8, xdiv).args(9, direct);
-    e.groups(MTLSizeMake(W.N / rtg, std::min(R, cfg.E), 1), MTLSizeMake(32, nsg, 1));
+    // groups: one per distinct expert, plus one more per 8 further pairs of an expert (ink_group; steps of > 8 rows)
+    e.groups(MTLSizeMake(W.N / rtg, R <= 8 * cfg.K ? std::min(R, cfg.E) : std::min(R, R / 8 + cfg.E), 1), MTLSizeMake(32, nsg, 1));
   }
-  void gather_mm(Enc& e, const BufRef& A, const Experts& W, const BufRef& C, int R) {
+  void gather_mm(Enc& e, const BufRef& A, const Experts& W, const BufRef& C, int R, const BufRef& offs) {
     const int bm = R / cfg.E >= 16 ? 64 : 32;
     char name[192];
     snprintf(name, sizeof name, "%s_gather_qmm_rhs_nax_nt_bfloat16_t_gs_%d_b_%d_bm_%d_bn_64_bk_64_wm_2_wn_2%s",
@@ -675,8 +713,23 @@ struct Inkling {
       probe(e, xmf, D, cfg.E, D, app);
       probe(e, idx, cfg.K, cfg.E + D + cfg.H * cfg.Dh / 2, cfg.K, app);
     }
+    // by row class (see linc): the row-class rows grouped (fixed-order ink_ggv) or sorted as a step of Td rows, the chunk
+    // rows sorted as a step of their own
+    if (Td < 0) moe_part(e, y, 0, T, T > 8, 0);
+    else {
+      if (Td) moe_part(e, y, 0, Td, !row_family(), 0);
+      if (T > Td) moe_part(e, y, Td, T - Td, true, 1);
+    }
+  }
+  // the experts of rows [r0, r0 + T) of the step; part = which offs scratch (two parts never share one)
+  void moe_part(Enc& e, const Layer& y, int r0, int T, bool sorted, int part) {
+    const int R = T * cfg.K, D = cfg.D, I = cfg.I;
+    const size_t p0 = (size_t)r0 * cfg.K;  // first pair
+    const BufRef idx = this->idx.at(p0 * 4), wt = this->wt.at(p0 * 4), xm = this->xm.at((size_t)r0 * D * 2),
+                 gu = this->gu.at(p0 * 2 * I * 2), hh = this->hh.at(p0 * I * 2), ye = this->ye.at(p0 * D * 2),
+                 xs = this->xs.at(p0 * D * 2), perm = this->perm.at(p0 * 4), inv = this->inv.at(p0 * 4),
+                 ymoe = this->ymoe.at((size_t)r0 * D * 4), offs = part ? offs2 : this->offs;
     InkAct aa{R, I, cfg.cap_g, cfg.cap_u};
-    const bool sorted = T > 8;
     // INK_GGV = NSG * 10 + IT of the grouped expert GEMV (default 42; every NSG / IT gives the same bits,
     // INK_GGV_CV=8 other ones); 0 = MLX's per-pair fp_gather_qmv (the pre-22 Nov bits).
     // M6 2k (b28, per-row-count PM instantiations): B=1 42.5 vs 42.3-42.8 ms, B=2 48.4 vs 56.1, B=4 61.1 vs 83.5,
@@ -694,10 +747,10 @@ struct Inkling {
         e.k("ink_group").buf(0, idx).buf(1, grp).args(2, R);
         e.threads(MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
       }
-      ggv_mv(e, xm, D, cfg.K, y.w13, gu, R, ggv);
+      ggv_mv(e, xm, D, cfg.K, y.w13, gu, R, ggv, idx);
       e.k("ink_swiglu").buf(0, gu).buf(1, hh).args(2, aa);
       e.threads(MTLSizeMake(I, R, 1), MTLSizeMake(256, 1, 1));
-      ggv_mv(e, hh, I, 1, y.w2, ye, R, ggv);
+      ggv_mv(e, hh, I, 1, y.w2, ye, R, ggv, idx);
     } else if (!sorted) {
       gather_mv(e, xm, D, y.w13, lhs, idx, gu, R);
       e.k("ink_swiglu").buf(0, gu).buf(1, hh).args(2, aa);
@@ -710,10 +763,10 @@ struct Inkling {
       struct { int K, div; } ga{D, cfg.K};
       e.k("moe_gather").buf(0, xm).buf(1, perm).buf(2, xs).args(3, ga);
       e.threads(MTLSizeMake(D, R, 1), MTLSizeMake(256, 1, 1));
-      gather_mm(e, xs, y.w13, gu, R);
+      gather_mm(e, xs, y.w13, gu, R, offs);
       e.k("ink_swiglu").buf(0, gu).buf(1, hh).args(2, aa);
       e.threads(MTLSizeMake(I, R, 1), MTLSizeMake(256, 1, 1));
-      gather_mm(e, hh, y.w2, ye, R);
+      gather_mm(e, hh, y.w2, ye, R, offs);
     }
     InkComb ca{T, D, cfg.K, sorted ? 1 : 0};
     e.k("ink_combine").buf(0, ye).buf(1, wt).buf(2, inv).buf(3, ymoe).args(4, ca);
@@ -768,17 +821,10 @@ struct Inkling {
       }
     });
     const int kvC = cfg.Hkv * cfg.Dh;
-    const bool a8 = (w8 & 1) && T <= 8;
     lvl(e, [&] {
-      if (a8) {
-        lin8(e, xq, y.Wq8, Gq, T, y.nq, D);
-        lin8(e, shared ? xq : xk, y.Wk8, Gk, T, y.nk, D);
-        lin8(e, shared ? xq : xv, y.Wv8, Gv, T, y.nk, D);
-      } else {
-        lin(e, xq, y.Wq, Gq, T, y.nq, D);
-        lin(e, shared ? xq : xk, y.Wk, Gk, T, y.nk, D);
-        lin(e, shared ? xq : xv, y.Wv, Gv, T, y.nk, D);
-      }
+      linc(e, xq, y.Wq, y.Wq8, Gq, y.nq, D);
+      linc(e, shared ? xq : xk, y.Wk, y.Wk8, Gk, y.nk, D);
+      linc(e, shared ? xq : xv, y.Wv, y.Wv8, Gv, y.nk, D);
     });
     e.phases_begin();  // L: q prep and the K / V convs (closed below)
     // q / relative states
@@ -864,8 +910,7 @@ struct Inkling {
       cp(ob, (size_t)T * qcols / 2); cp(qf, (size_t)T * qcols); cp(rs, (size_t)T * cfg.H * cfg.Dr);
       cp(Gq, (size_t)T * y.nq / 2); cp(kc[app], kvw); cp(vc[app], kvw); cp(y.projT, (size_t)cfg.rel_extent * cfg.Dr);
     }
-    if (a8) lin8(e, ob, y.Wo8, op, T, D, qcols);
-    else lin(e, ob, y.Wo, op, T, D, qcols);
+    linc(e, ob, y.Wo, y.Wo8, op, D, qcols);
     // post-attention conv and the residual
     BufRef mi = mlp_in;
     if (fuse_on()) {  // post-attention conv + MLP attnres (+ the post norm) in one row kernel
@@ -894,6 +939,20 @@ struct Inkling {
   void set_step(const std::vector<int>& tok, const std::vector<int>& p0, const std::vector<int>& n,
                 const std::vector<int>& slot, const std::vector<int>* tape_row = nullptr) {
     S = (int)n.size();
+    // IDEAS #89 / #94: a step must fit the per-row scratch and every position its cache (abort, never write past them)
+    {
+      long rows = 0;
+      bool bad = S > max_seqs || p0.size() != n.size() || slot.size() != n.size();
+      for (int s = 0; s < S && !bad; s++) {
+        rows += n[s];
+        bad = n[s] < 1 || p0[s] < 0 || p0[s] + n[s] > max_ctx || slot[s] < 0 || slot[s] >= n_slots;
+      }
+      if (bad || rows != (long)tok.size() || rows > max_tokens) {
+        fprintf(stderr, "inkling: step does not fit: %ld rows of %zu tokens (max %d), %d sequences (max %d), max_ctx %d, %d slots\n",
+                rows, tok.size(), max_tokens, S, max_seqs, max_ctx, n_slots);
+        abort();
+      }
+    }
     tape_on = false;
     for (int s = 0; s < S; s++) {
       const int t = tape_row ? (*tape_row)[s] : -1;
@@ -926,6 +985,18 @@ struct Inkling {
         for (int i = 0; i < n[s]; i++) srows.ptr<int>()[n_srows++] = h_srow0[s] + i;
       }
     }
+    // row classes (linc): Td = the rows of the leading row-class sequences; -1 when one follows a chunk
+    {
+      static const bool cls = !getenv("INK_CLASS") || atoi(getenv("INK_CLASS")) != 0;
+      Td = 0;
+      bool chunk = false;
+      for (int s = 0; s < S && Td >= 0; s++) {
+        if (n[s] > 8) chunk = true;
+        else if (chunk) Td = -1;
+        else Td += n[s];
+      }
+      if (!cls) Td = -1;
+    }
     memcpy(toks.ptr<int>(), tok.data(), T * 4);
     memcpy(rseq.ptr<int>(), h_rseq.data(), T * 4);
     memcpy(rpos.ptr<int>(), h_rpos.data(), T * 4);
@@ -936,6 +1007,7 @@ struct Inkling {
   }
   void encode(Enc& e, const std::vector<int>& out_rows, BufRef out = BufRef()) {
     const int D = cfg.D;
+    if ((int)out_rows.size() > max_out) { fprintf(stderr, "inkling: %zu output rows > max_out %d\n", out_rows.size(), max_out); abort(); }
     const size_t TD = (size_t)max_tokens * D * 4;
     encode_commit(e);  // a previous drafted step's accepted conv states (before anything reads them)
     {
@@ -981,8 +1053,14 @@ struct Inkling {
       InkCap ca{cfg.Vu, cfg.Vu, cfg.final_cap};
       e.k("ink_softcap").buf(0, lg).args(1, ca);
       e.threads(MTLSizeMake(cfg.Vu, out_rows.size(), 1), MTLSizeMake(256, 1, 1));
+      // the greedy pick of every output row, on the GPU (23 Nov: the server's host scan of 200k logits per row and its
+      // 0.8 MB copy per row grew with the number of agents); picks.ptr<int>()[2 i] = token, [2 i + 1] = bits of its logit
+      e.k("ink_argmax").buf(0, lg).buf(1, picks).args(2, ca);
+      e.groups(MTLSizeMake(out_rows.size(), 1, 1), MTLSizeMake(256, 1, 1));
     }
   }
+  int pick(int i) const { return picks.ptr<int>()[2 * i]; }
+  float pick_logit(int i) const { float v; memcpy(&v, picks.ptr<int>() + 2 * i + 1, 4); return v; }
   // One command buffer per step. INK_LEVELS=1 (default): a concurrent encoder with the dependency levels above;
   // 0: the serial encoder (every dispatch ordered after the previous one). Same bits either way.
   void run(const std::vector<int>& out_rows, BufRef out = BufRef()) {

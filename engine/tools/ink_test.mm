@@ -8,6 +8,8 @@
 //                                                 decode steps of all B together: prefill tok/s and decode ms/step
 //   ink_test repeat MODEL TOKS CHUNK              the logits run twice in one process: byte-identical?
 //   ink_test batch MODEL TOKS CHUNK [NDEC]        batch invariance: sequences alone vs together (prefill + decode)
+//   ink_test mixed MODEL TOKS CHUNK [NA]         mixed steps: NA decode rows beside another sequence's prefill chunks
+//                                                 vs each in steps of its own (row classes, model.h linc): byte-identical?
 //   ink_test spec MODEL TOKS B NGEN [K] [PREFIX]  drafted == plain (D15): the first B sequences (PREFIX tokens each)
 //                                                 decoded greedily together, plain and with the DSpark drafter (K
 //                                                 drafts per round, 0 = cost-priced depth); every emitted token and the
@@ -305,6 +307,62 @@ int main(int argc, char** argv) {
     printf("batch: %s (%d sequences x %zu outputs, chunk %d)\n", bad ? "DIFFERENT" : "byte-identical", B, solo[0].size(), chunk);
     return bad ? 1 : 0;
   }
+  if (cmd == "mixed") {
+    // ink_test mixed MODEL TOKS CHUNK [NA=1]: row-class invariance in mixed steps (IDEAS #76 / #89). Sequences 0..NA-1
+    // are prefilled, then decode fixed tokens; sequence NA is prefilled in chunks of CHUNK rows. Alone: every decode
+    // step holds the NA decode rows only, and the prefill runs in steps of its own. Mixed: step j holds the NA decode
+    // rows and prefill chunk j. Every decode row's logits and the prompt's last-row logits must be byte-identical.
+    auto seqs = read_toks(argv[3]);
+    const int ch = atoi(argv[4]), NA = argc > 5 ? atoi(argv[5]) : 1;
+    const int Tn = (int)seqs[0].size(), nd = (Tn + ch - 1) / ch, Vu = Inkling::vu_of(ck);
+    if ((int)seqs.size() < NA + 1) { fprintf(stderr, "mixed: need %d sequences\n", NA + 1); return 1; }
+    Inkling m(g, ck, std::max(ch, max_tokens) + NA, NA + 1, NA + 1, Tn + nd + ch + 8);
+    auto lg = [&](int k) { return std::vector<float>(m.logits.ptr<float>() + (size_t)k * Vu, m.logits.ptr<float>() + (size_t)(k + 1) * Vu); };
+    auto prefill = [&](int b, int slot) {
+      m.zero_slot(slot);
+      for (int p0 = 0; p0 < Tn; p0 += max_tokens) {
+        const int n = std::min(max_tokens, Tn - p0);
+        m.set_step(std::vector<int>(seqs[b].begin() + p0, seqs[b].begin() + p0 + n), {p0}, {n}, {slot});
+        m.run({n - 1});
+      }
+    };
+    std::vector<std::vector<std::vector<float>>> dec[2];
+    std::vector<float> last[2];
+    for (int mode = 0; mode < 2; mode++) {
+      dec[mode].assign(NA, {});
+      for (int a = 0; a < NA; a++) prefill(a, a);
+      m.zero_slot(NA);
+      for (int j = 0; j < nd; j++) {
+        const int p0 = j * ch, n = std::min(ch, Tn - p0);
+        std::vector<int> tok, p0s, ns, sl, rows;
+        for (int a = 0; a < NA; a++) { tok.push_back(1000 + 7 * j + a); p0s.push_back(Tn + j); ns.push_back(1); sl.push_back(a); rows.push_back(a); }
+        if (mode == 0) {  // alone: the decode rows, then the chunk
+          m.set_step(tok, p0s, ns, sl);
+          m.run(rows);
+          for (int a = 0; a < NA; a++) dec[0][a].push_back(lg(a));
+          m.set_step(std::vector<int>(seqs[NA].begin() + p0, seqs[NA].begin() + p0 + n), {p0}, {n}, {NA});
+          m.run({n - 1});
+          if (p0 + n == Tn) last[0] = lg(0);
+        } else {
+          tok.insert(tok.end(), seqs[NA].begin() + p0, seqs[NA].begin() + p0 + n);
+          p0s.push_back(p0); ns.push_back(n); sl.push_back(NA); rows.push_back(NA + n - 1);
+          m.set_step(tok, p0s, ns, sl);
+          m.run(rows);
+          for (int a = 0; a < NA; a++) dec[1][a].push_back(lg(a));
+          if (p0 + n == Tn) last[1] = lg(NA);
+        }
+      }
+    }
+    int bad = 0;
+    for (int a = 0; a < NA; a++)
+      for (int j = 0; j < nd; j++)
+        if (memcmp(dec[0][a][j].data(), dec[1][a][j].data(), (size_t)Vu * 4)) { bad++; if (bad <= 8) fprintf(stderr, "decode seq %d step %d differs\n", a, j); }
+    const bool pb = memcmp(last[0].data(), last[1].data(), (size_t)Vu * 4) != 0;
+    if (pb) fprintf(stderr, "the prompt's last row differs\n");
+    printf("mixed: %s (%d decode rows x %d steps beside chunks of %d: %d differ; prompt last row %s)\n",
+           bad || pb ? "DIFFERENT" : "byte-identical", NA, nd, ch, bad, pb ? "differs" : "equal");
+    return bad || pb ? 1 : 0;
+  }
   if (cmd == "spec") {
     auto seqs = read_toks(argv[3]);
     const int B = atoi(argv[4]), NG = atoi(argv[5]), Kfix = argc > 6 ? atoi(argv[6]) : 0;
@@ -464,54 +522,86 @@ int main(int argc, char** argv) {
     const int N = argc > 5 ? atoi(argv[5]) : 32;
     int Bmax = 1;
     for (int b : Bs) Bmax = std::max(Bmax, b);
-    Inkling m(g, ck, max_tokens, Bmax, Bmax, ctx + N + max_tokens);
+    Inkling m(g, ck, std::max(max_tokens, Bmax), Bmax, Bmax, ctx + (N + 2) * (int)Bs.size() * 4 + max_tokens);
     std::unique_ptr<InkDraft> dr;
     if (getenv("INK_BENCH_DSPARK")) { dr.reset(new InkDraft(m, Bmax)); dr->load(ck); dr->attach(); }  // the context update's prefill cost
-    for (int B : Bs) {
-      std::vector<int> pos(B, 0);
-      double tp = 0;
-      for (int s = 0; s < B; s++) {
-        m.zero_slot(s);
-        std::vector<int> ids(ctx);
-        for (int i = 0; i < ctx; i++) ids[i] = 1000 + (int)(((uint64_t)(i + 1) * 2654435761u + s * 97) % 150000);
-        const double t0 = now();
-        for (int p0 = 0; p0 < ctx; p0 += max_tokens) {
-          const int n = std::min(max_tokens, ctx - p0);
-          m.set_step(std::vector<int>(ids.begin() + p0, ids.begin() + p0 + n), {p0}, {n}, {s});
-          m.run(p0 + n == ctx ? std::vector<int>{n - 1} : std::vector<int>{});
-        }
-        tp += now() - t0;
-        pos[s] = ctx;
-      }
-      std::vector<int> slot(B), ones(B, 1);
-      for (int s = 0; s < B; s++) slot[s] = s;
-      std::vector<int> rows(B);
-      for (int s = 0; s < B; s++) rows[s] = s;
-      double td = 0;
-      if (Enc::prof && getenv("INK_PROF_DECODE")) Enc::prof->clear();  // profile the decode steps only
-      double gpu0 = 0;
-      uint64_t d0 = 0;
-      for (int i = 0; i < N + 2; i++) {
-        std::vector<int> tok(B, 1234 + i);
-        m.set_step(tok, pos, ones, slot);
-        const double t0 = now();
-        m.run(rows);
-        if (i >= 2) td += now() - t0;  // two warm-up steps
-        if (i == 1) { gpu0 = m.c.gpu_s; d0 = Enc::dispatches; }
-        for (auto& p : pos) p++;
-      }
-      printf("B=%d ctx=%d: prefill %.1f tok/s (%.2f s per sequence), decode %.2f ms/step = %.1f tok/s per sequence, %.1f aggregate\n",
-             B, ctx, (double)B * ctx / tp, tp / B, td / N * 1e3, N / td, (double)B * N / td);
-      printf("  decode: %.0f dispatches/step, GPU busy %.2f ms/step (HY_GPU_TIME=1), wall %.2f\n",
-             (double)(Enc::dispatches - d0) / N, (m.c.gpu_s - gpu0) / N * 1e3, td / N * 1e3);
-    }
-    if (Enc::prof) {  // PROF_KERNELS=1: GPU ms per kernel name over the whole run (every dispatch alone)
+    // Slots are prefilled once and kept across the B list (23 Nov: the scaling sweep 1..64 at 16k re-prefilled 127
+    // sequences); INK_BENCH_REFILL=1 restores a fresh prefill of every sequence per B. Decode positions continue.
+    // INK_BENCH_PF = sequences prefilled together per step (default 1; rows per sequence = max_tokens / that many).
+    const bool refill = envi("INK_BENCH_REFILL", 0);
+    const int pfb = std::max(1, envi("INK_BENCH_PF", 1));
+    std::vector<int> gpos, rowks;
+    if (const char* v = getenv("INK_BENCH_ROWKS")) for (const char* q = v; *q;) { char* e2; rowks.push_back((int)strtol(q, &e2, 10)); q = *e2 == ',' ? e2 + 1 : e2; }
+    else rowks.push_back(m.rowk);
+    auto print_prof = [&](const char* what) {
       std::vector<std::pair<double, std::string>> v;
       double tot = 0;
       for (auto& [k, t] : *Enc::prof) { v.push_back({t, k}); tot += t; }
       std::sort(v.rbegin(), v.rend());
+      printf("  profile (%s): %.1f ms\n", what, tot);
       for (auto& [t, k] : v) printf("  %8.1f ms %5.1f%%  %s\n", t, 100 * t / tot, k.c_str());
+    };
+    for (int B : Bs) {
+      if (refill) gpos.clear();
+      double tp = 0;
+      int npf = 0;
+      for (int s0 = (int)gpos.size(); s0 < B; s0 += pfb) {
+        const int nb = std::min(pfb, B - s0), per = std::max(16, max_tokens / nb / 16 * 16);
+        std::vector<std::vector<int>> ids(nb, std::vector<int>(ctx));
+        for (int j = 0; j < nb; j++) {
+          m.zero_slot(s0 + j);
+          for (int i = 0; i < ctx; i++) ids[j][i] = 1000 + (int)(((uint64_t)(i + 1) * 2654435761u + (s0 + j) * 97) % 150000);
+        }
+        const double t0 = now();
+        for (int p0 = 0; p0 < ctx; p0 += per) {
+          const int n = std::min(per, ctx - p0);
+          std::vector<int> tok, p0s, ns, sl, rows;
+          for (int j = 0; j < nb; j++) {
+            tok.insert(tok.end(), ids[j].begin() + p0, ids[j].begin() + p0 + n);
+            p0s.push_back(p0); ns.push_back(n); sl.push_back(s0 + j);
+          }
+          m.set_step(tok, p0s, ns, sl);
+          m.run(p0 + n == ctx ? std::vector<int>{n - 1} : std::vector<int>{});
+        }
+        tp += now() - t0;
+        npf += nb;
+        for (int j = 0; j < nb; j++) gpos.push_back(ctx);
+      }
+      std::vector<int> pos(gpos.begin(), gpos.begin() + B);
+      std::vector<int> slot(B), ones(B, 1);
+      for (int s = 0; s < B; s++) slot[s] = s;
+      std::vector<int> rows(B);
+      for (int s = 0; s < B; s++) rows[s] = s;
+      if (npf) printf("B=%d ctx=%d: prefill %.1f tok/s (%.2f s per sequence, %d sequences, %d a step)\n", B, ctx,
+                      (double)npf * ctx / tp, tp / npf, npf, pfb);
+      // INK_BENCH_ROWKS="8,0,1": the decode loop once per INK_ROWK value (model.h linc: 8 = the default route, 0 = the
+      // fixed-order row kernels at every B, 1 = the NAX kernels from 2 rows), same slots, positions continue
+      for (int rk : rowks) {
+        m.rowk = rk;
+        double td = 0;
+        if (Enc::prof && getenv("INK_PROF_DECODE")) Enc::prof->clear();  // profile the decode steps only
+        double gpu0 = 0;
+        uint64_t d0 = 0;
+        for (int i = 0; i < N + 2; i++) {
+          std::vector<int> tok(B);
+          for (int s = 0; s < B; s++) tok[s] = 1234 + i + 31 * s;  // distinct tokens per sequence: distinct expert sets
+          m.set_step(tok, pos, ones, slot);
+          const double t0 = now();
+          m.run(rows);
+          if (i >= 2) td += now() - t0;  // two warm-up steps
+          if (i == 1) { gpu0 = m.c.gpu_s; d0 = Enc::dispatches; }
+          for (auto& p : pos) p++;
+        }
+        printf("B=%d ctx=%d rowk=%d: decode %.2f ms/step = %.1f tok/s per sequence, %.1f aggregate\n",
+               B, pos[0], rk, td / N * 1e3, N / td, (double)B * N / td);
+        printf("  decode: %.0f dispatches/step, GPU busy %.2f ms/step (HY_GPU_TIME=1), wall %.2f\n",
+               (double)(Enc::dispatches - d0) / N, (m.c.gpu_s - gpu0) / N * 1e3, td / N * 1e3);
+        if (Enc::prof && getenv("INK_PROF_DECODE")) { char w[64]; snprintf(w, sizeof w, "decode B=%d rowk=%d, %d steps", B, rk, N + 2); print_prof(w); }
+        fflush(stdout);
+      }
+      for (int s = 0; s < B; s++) gpos[s] = pos[s];
     }
+    if (Enc::prof && !getenv("INK_PROF_DECODE")) print_prof("whole run");
     return 0;
   }
   fprintf(stderr, "unknown command %s\n", cmd.c_str());

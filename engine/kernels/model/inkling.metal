@@ -555,6 +555,35 @@ kernel void ink_softcap(device float* Lg [[buffer(0)]], constant InkCap& a [[buf
   v = precise::tanh(v / a.cap) * a.cap;
 }
 
+// ---- greedy pick per logits row (after the softcap): the first index of the row's maximum, as the host's scan
+// (lower index on ties; a NaN never wins). One threadgroup of 256 per row: thread t scans t, t + 256, ...; the 256
+// candidates are reduced in threadgroup memory by thread 0. out[row] = {index, bits of the maximum}.
+kernel void ink_argmax(device const float* Lg [[buffer(0)]], device int* out [[buffer(1)]],
+                       constant InkCap& a [[buffer(2)]], uint row [[threadgroup_position_in_grid]],
+                       uint t [[thread_index_in_threadgroup]]) {
+  threadgroup float bv[256];
+  threadgroup int bi[256];
+  device const float* x = Lg + (size_t)row * a.ld;
+  float v = -INFINITY;
+  int k = -1;
+  for (int i = t; i < a.n; i += 256) {
+    const float y = x[i];
+    if (y > v || (k < 0 && y == v)) { v = y; k = i; }
+  }
+  bv[t] = v;
+  bi[t] = k;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (t) return;
+  float m = -INFINITY;
+  int mi = -1;
+  for (int j = 0; j < 256; j++) {
+    if (bi[j] < 0) continue;
+    if (mi < 0 || bv[j] > m || (bv[j] == m && bi[j] < mi)) { m = bv[j]; mi = bi[j]; }
+  }
+  out[2 * row] = mi;
+  out[2 * row + 1] = as_type<int>(m);
+}
+
 // ---- f32 copy (block states). grid (n).
 kernel void ink_copy(device const float* X [[buffer(0)]], device float* Y [[buffer(1)]],
                      constant int& n [[buffer(2)]], uint i [[thread_position_in_grid]]) {
@@ -1268,7 +1297,8 @@ INK_MV16K(3072, 0, 4) INK_MV16K(2304, 2, 1) INK_MV16K(2304, 2, 2) INK_MV16K(2304
 // So a verify row and a multi-agent row compute exactly what a one-row decode computes (drafted == plain, batch
 // invariance), and no step reads an expert twice. Exact dequantization (e2m1 x e4m3, e4m3 x e8m0), fp32 throughout.
 // K = 2304 (w13) or 1152 (w2): K / 16 = 144 or 72 chunks, 9 per lane, so LPR = 16 or 8.
-// grp layout: [0] = distinct experts nu; entry u at 1 + u * 10: expert, count, pairs[8] (ascending).
+// grp layout: [0] = groups nu; entry u at 1 + u * 10: expert, count, pairs[8] (ascending). An expert with more than 8
+// pairs (steps of > 8 rows) gets a further group per 8 pairs: its weights are read once per group, same bits per pair.
 kernel void ink_group(device const int* idx [[buffer(0)]], device int* grp [[buffer(1)]],
                       constant int& R [[buffer(2)]], uint t [[thread_position_in_grid]]) {
   if (t) return;
@@ -1278,7 +1308,7 @@ kernel void ink_group(device const int* idx [[buffer(0)]], device int* grp [[buf
   for (int p = 0; p < R; p++) {
     const int e = idx[p];
     int u = slot[e];
-    if (u < 0) { u = slot[e] = nu++; grp[1 + u * 10] = e; grp[2 + u * 10] = 0; }
+    if (u < 0 || grp[2 + u * 10] == 8) { u = slot[e] = nu++; grp[1 + u * 10] = e; grp[2 + u * 10] = 0; }  // > 8 pairs: a further group
     const int c = grp[2 + u * 10];
     grp[3 + u * 10 + c] = p;
     grp[2 + u * 10] = c + 1;

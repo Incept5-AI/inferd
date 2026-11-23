@@ -111,7 +111,12 @@ int main(int argc, char** argv) {
     // first token), times in ms since the server started: the first-token analysis of drafted multi-agent runs
     static const bool trace = getenv("INK_TRACE") && atoi(getenv("INK_TRACE"));
     const double tz = now();
-    Inkling m(g, ck, pf_rows + max_running + spec_rows, max_running, nslot, cap, max_running + spec_rows);
+    // INK_RING_REPLY (default 1024): the longest reply after which a follow-up turn still resumes from the snapshot at
+    // its prompt's end (the sliding rings must still hold the window before it; 164 KB per row per slot). With a
+    // 256-row step the rings held 288 rows, so every follow-up after a 512-token reply re-prefilled its whole context
+    // (M6 quick64 8 x 8k: first token 17-35 s from round 2).
+    const int ring_reply = getenv("INK_RING_REPLY") ? atoi(getenv("INK_RING_REPLY")) : 1024;
+    Inkling m(g, ck, pf_rows + max_running + spec_rows, max_running, nslot, cap, max_running + spec_rows, ring_reply + 16);
     std::unique_ptr<InkDraft> dr;
     if (dspark) {
       dr.reset(new InkDraft(m, max_running));
@@ -121,8 +126,8 @@ int main(int argc, char** argv) {
       fprintf(stderr, "ink_server: DSpark drafter on (max %d drafts, %d verify rows per step, %s depth, max %d decoding)\n",
               KM, spec_rows, joint_on ? "joint" : "per-request", spec_maxb);
     }
-    fprintf(stderr, "ink_server: loaded in %.0f s; %d slots x %d tokens, max_running %d; %.1f GiB allocated (budget %.1f)\n",
-            now() - t0, nslot, cap, max_running, g.dev.currentAllocatedSize / 1073741824.0,
+    fprintf(stderr, "ink_server: loaded in %.0f s; %d slots x %d tokens, max_running %d, %d prefill rows a step, rings %d rows; %.1f GiB allocated (budget %.1f)\n",
+            now() - t0, nslot, cap, max_running, pf_rows, m.ring_cap, g.dev.currentAllocatedSize / 1073741824.0,
             g.dev.recommendedMaxWorkingSetSize / 1073741824.0);
     std::vector<Slot> slots(nslot);
     knob::print_if_requested();
@@ -254,6 +259,15 @@ int main(int argc, char** argv) {
             if (lru < 0 || slots[s].used < slots[lru].used) lru = s;
           }
           if (best < 0 && lru < 0) break;
+          if (best < 0)  // say when a usable prefix was lost to the ring (a reply longer than INK_RING_REPLY)
+            for (int s2 = 0; s2 < nslot; s2++) {
+              const auto& sn = slots[s2].snap;
+              if (slots[s2].owner == -1 && !sn.empty() && sn.size() < r->prompt.size() && std::equal(sn.begin(), sn.end(), r->prompt.begin())) {
+                fprintf(stderr, "ink_server: req %lld re-prefills %zu cached tokens: %zu tokens were written after the snapshot, the rings keep %d (INK_RING_REPLY)\n",
+                        r->id, sn.size(), slots[s2].toks.size() - sn.size(), m.ring_cap - m.cfg.window - 8);
+                break;
+              }
+            }
           const int s = best >= 0 ? best : lru;
           slots[s].owner = r->id;
           r->slot = s;
@@ -276,6 +290,9 @@ int main(int argc, char** argv) {
         }
         if (running.empty()) continue;
         // One step: every decoding request's token, then prefill chunks up to pf_rows.
+        // Row-class sequences first (decode rows, verify blocks, prompt tails of <= 8 rows), then the prefill chunks:
+        // the model routes each class as it would in a step of its own (model.h linc), so a decode row computes the same
+        // bits whether or not a prompt is being prefilled beside it.
         struct Work { int slot, pos; const int* toks; int n, k, tape; };
         std::vector<Work> W;
         std::vector<Req*> who;
@@ -286,34 +303,44 @@ int main(int argc, char** argv) {
           vrows++;
         }
         for (auto* r : running) {
-          if (r->cancelled) continue;
-          if (r->decoding) {
-            auto& o = owned[oi++];
-            o.assign(1, r->next);
-            int k = std::min((int)r->drafts.size(), spec_rows - vrows);  // verify rows beyond the 8-row budget: fewer drafts
-            if (k < 0) k = 0;
-            vrows += k;
-            o.insert(o.end(), r->drafts.begin(), r->drafts.begin() + k);
-            int tp = -1;
-            if (k) { tp = trow; trow += k + 1; }
-            W.push_back({r->slot, (int)r->fed.size(), o.data(), k + 1, k, tp});
-            who.push_back(r);
-            continue;
-          }
-          const int pos = (int)r->fed.size(), left = (int)r->prompt.size() - pos;
-          if (left == 0 && !r->pre_logits.empty()) {  // exact repeat: no rows, the saved logits
-            W.push_back({r->slot, pos, nullptr, 0, 0, -1});
-            who.push_back(r);
-            continue;
-          }
-          const int n = std::min(left, budget);
-          if (n <= 0) continue;
-          budget -= n;
-          W.push_back({r->slot, pos, r->prompt.data() + pos, n, 0, -1});
+          if (r->cancelled || !r->decoding) continue;
+          auto& o = owned[oi++];
+          o.assign(1, r->next);
+          int k = std::min((int)r->drafts.size(), spec_rows - vrows);  // verify rows beyond the 8-row budget: fewer drafts
+          if (k < 0) k = 0;
+          vrows += k;
+          o.insert(o.end(), r->drafts.begin(), r->drafts.begin() + k);
+          int tp = -1;
+          if (k) { tp = trow; trow += k + 1; }
+          W.push_back({r->slot, (int)r->fed.size(), o.data(), k + 1, k, tp});
           who.push_back(r);
         }
+        // Prefill: a request's chunks are min(left, pf_rows) rows whatever else is in the step (INK_PF_PLAN=0: the old
+        // rule, a chunk shrinks to the step's leftover rows, so chunk boundaries depended on the other requests).
+        static const bool pf_plan = !getenv("INK_PF_PLAN") || atoi(getenv("INK_PF_PLAN")) != 0;
+        std::vector<std::pair<Work, Req*>> pf;
+        for (auto* r : running) {
+          if (r->cancelled || r->decoding) continue;
+          const int pos = (int)r->fed.size(), left = (int)r->prompt.size() - pos;
+          if (left == 0 && !r->pre_logits.empty()) {  // exact repeat: no rows, the saved logits
+            pf.push_back({{r->slot, pos, nullptr, 0, 0, -1}, r});
+            continue;
+          }
+          const int n = pf_plan ? std::min(left, pf_rows) : std::min(left, budget);
+          if (n <= 0 || n > budget) continue;
+          budget -= n;
+          pf.push_back({{r->slot, pos, r->prompt.data() + pos, n, 0, -1}, r});
+        }
+        std::stable_partition(pf.begin(), pf.end(), [](const std::pair<Work, Req*>& a) { return a.first.n <= 8; });
+        for (auto& x : pf) { W.push_back(x.first); who.push_back(x.second); }
         // logits: every verify row of a drafted request, the last row of the others
+        // Greedy rows take the GPU's pick (model.h ink_argmax: the first index of the maximum, as sample() scans); the
+        // logits are copied to the host only for sampled requests and at a prompt's end (the snapshot keeps them).
+        // INK_ARGMAX_CHECK=1 copies every row and aborts if a pick differs from the host scan.
+        static const bool pick_check = getenv("INK_ARGMAX_CHECK") && atoi(getenv("INK_ARGMAX_CHECK"));
         std::vector<std::vector<float>> lg(W.size());
+        std::vector<std::vector<int>> pk(W.size());
+        std::vector<char> bad_pick(W.size(), 0);
         std::vector<int> lrow0(W.size());
         double tstep = 0;
         int step_dec = 0, step_rows = 0;
@@ -346,10 +373,26 @@ int main(int argc, char** argv) {
             fprintf(stderr, "TR %.1f step dec=%d vrows=%d pf=%d ms=%.1f draft_ms=%.1f\n", (now() - tz) * 1e3, step_dec, nv, pfr,
                     tstep * 1e3, tdraft * 1e3);
           }
-          for (size_t i = 0; i < W.size(); i++)
-            if (!W[i].n) lg[i].swap(who[i]->pre_logits);
-            else lg[i].assign(m.logits.ptr<float>() + (size_t)lrow0[i] * m.cfg.Vu,
-                         m.logits.ptr<float>() + (size_t)(lrow0[i] + W[i].k + 1) * m.cfg.Vu);
+          for (size_t i = 0; i < W.size(); i++) {
+            Req* r = who[i];
+            if (!W[i].n) { lg[i].swap(r->pre_logits); continue; }
+            const bool greedy = r->temperature <= 0.f;
+            const bool fin = !r->decoding && r->fed.size() + (size_t)W[i].n == r->prompt.size();  // the prompt's last chunk
+            if (!r->decoding && !fin) continue;  // a prompt's inner chunk: no output
+            if (greedy)
+              for (int j = 0; j <= W[i].k; j++) {
+                pk[i].push_back(m.pick(lrow0[i] + j));
+                if (!std::isfinite(m.pick_logit(lrow0[i] + j)) || pk[i].back() < 0) bad_pick[i] = 1;
+              }
+            if (!greedy || fin || pick_check)
+              lg[i].assign(m.logits.ptr<float>() + (size_t)lrow0[i] * m.cfg.Vu,
+                           m.logits.ptr<float>() + (size_t)(lrow0[i] + W[i].k + 1) * m.cfg.Vu);
+            if (pick_check && greedy)
+              for (int j = 0; j <= W[i].k; j++) {
+                const std::vector<float> row(lg[i].begin() + (size_t)j * m.cfg.Vu, lg[i].begin() + (size_t)(j + 1) * m.cfg.Vu);
+                if (sample(row, *r) != pk[i][j]) { fprintf(stderr, "ink_server: GPU pick %d != host %d (req %lld)\n", pk[i][j], sample(row, *r), r->id); abort(); }
+              }
+          }
           steps++;
         }
         std::vector<Req*> to_draft;
@@ -362,8 +405,9 @@ int main(int argc, char** argv) {
           std::vector<int> emit;
           if (k) {
             for (int j = 0; j <= k; j++) {
-              const std::vector<float> row(lg[i].begin() + (size_t)j * Vu, lg[i].begin() + (size_t)(j + 1) * Vu);
-              const int t = sample(row, *r);
+              int t;
+              if (!pk[i].empty()) t = pk[i][j];
+              else { const std::vector<float> row(lg[i].begin() + (size_t)j * Vu, lg[i].begin() + (size_t)(j + 1) * Vu); t = sample(row, *r); }
               emit.push_back(t);
               if (j < k && W[i].toks[j + 1] == t) { a++; continue; }
               break;
@@ -390,7 +434,7 @@ int main(int argc, char** argv) {
           }
           r->decoding = true;
           if (!k) {
-            emit.push_back(sample(lg[i], *r));
+            emit.push_back(!pk[i].empty() ? pk[i][0] : sample(lg[i], *r));
             if (dr && was_dec && r->temperature <= 0.f) { r->dep.update(0, 0, tstep); r->t_plain += tstep; r->n_plain++; }
           }
           char head[64];
@@ -398,6 +442,10 @@ int main(int argc, char** argv) {
           std::string why;
           int t = -1;
           int jstop = -1;
+          if (bad_pick[i]) {  // IDEAS #89: a non-finite logits row ends its request; it never becomes a token
+            fprintf(stderr, "ink_server: req %lld: non-finite logits, request ended\n", r->id);
+            why = "error: non-finite logits"; emit.clear();
+          }
           for (int j = 0; j < (int)emit.size(); j++) {
             t = emit[j];
             if (r->stop.count(t)) { why = "stop"; jstop = j; break; }
