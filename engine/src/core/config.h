@@ -135,6 +135,9 @@ constexpr double kBig = 1e18;
   X(INK_SPEC_PRIOR, Perf, None, Flag, 1, "", 0, 1, "ink_server: a new request starts from the server-wide acceptance rate and probe interval; 0 = from 0.5 and 8. Read with getenv in tools/ink_server.mm") \
   X(INK_SPEC_GPROBE, Perf, None, Flag, 1, "", 0, 1, "ink_server: one draft-probe cadence per server; 0 = per request. Read with getenv in tools/ink_server.mm") \
   X(INK_TRACE, Debug, None, Flag, 0, "", 0, 1, "ink_server: one stderr line per step (rows by kind, step and drafter ms) and per request event. Read with getenv in tools/ink_server.mm") \
+  X(INK_TRACE_EXP, Debug, None, Flag, 0, "", 0, 1, "ink_server, with INK_TRACE: each step line carries ex=U/M, the distinct (layer application, expert) pairs the step's rows selected of the M it could select (one small copy per application). M6 12 x 4k: step ms = 75.7 + 42.2 per 1,000 pairs, r = 0.93. Read with getenv in tools/ink_server.mm") \
+  X(INK_MEMLOG, Debug, None, Int, 0, "", 0, kBig, "ink_server: every N steps one stderr line with Metal's allocated size and the process footprint (IDEAS #98); 0 = off. Read with getenv in tools/ink_server.mm") \
+  X(INK_LOOP_POOL, Debug, None, Flag, 1, "", 0, 1, "ink_server: one autorelease pool per loop iteration (IDEAS #98); 0 = main's single pool, as before 23 Nov. Allocated size and footprint are flat either way on the M6 (12 x 4k, 1,536 steps). Read with getenv in tools/ink_server.mm") \
   X(INK_MAX_TOKENS, Tool, None, Atoi, 1024, "", 16, 65536, "ink_test: rows per step the model is built for (the prefill chunk of bench). Read in tools/ink_test.mm") \
   X(INK_MAX_CTX, Tool, None, Atoi, 8704, "", 256, 1048576, "ink_test: tokens per slot (logits / gen / repeat / batch). Read in tools/ink_test.mm") \
   X(INK_BENCH_PF, Tool, None, Atoi, 1, "", 1, 64, "ink_test bench: sequences prefilled together per step. Read in tools/ink_test.mm") \
