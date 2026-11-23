@@ -17,6 +17,7 @@ int main(int argc, char** argv) {
   setenv("RESIDENCY", "1", 0);
   @autoreleasepool {
     int B = 8, Tm = 2048, N = 16, C = 2048;
+    std::vector<int> rl;  // --lens a,b,...: --ragged's follow-up lengths (default 300 / 450 / 600 / 650 / 37 / 9 / 5 / 1)
     bool mixed = false, two_ends = false, split = false, ragged = false, ragged_big = false;
     for (int i = 4; i < argc; i++) {
       std::string a = argv[i];
@@ -29,6 +30,7 @@ int main(int argc, char** argv) {
       else if (a == "--split") split = true;
       else if (a == "--ragged") ragged = true;
       else if (a == "--ragged-big") ragged_big = true;
+      else if (a == "--lens" && i + 1 < argc) { for (char* t = strtok(argv[++i], ","); t; t = strtok(nullptr, ",")) rl.push_back(atoi(t)); }
     }
     std::ifstream tf(argv[2]);
     int nb, T;
@@ -109,7 +111,9 @@ int main(int argc, char** argv) {
       // snapshotted at that prompt end; then each gets a whole "next turn" of a different length (--nseq 4: 300 /
       // 450 / 600 / 650 rows, prompt_end) in ONE step, and after a restore the same chunk alone. Every sequence's
       // prompt-end logits must be bit-identical: a prefill row's bits may not depend on the other chunks of its step.
-      const int T0 = T / 2, lens[8] = {300, 450, 600, 650, 37, 9, 5, 1};
+      const int T0 = T / 2;
+      if (rl.empty()) rl = {300, 450, 600, 650, 37, 9, 5, 1};
+      auto lens = [&](int b) { return rl[b % rl.size()]; };
       std::vector<DsSeq> s(B);
       std::vector<DsSnap> sn(B);
       std::vector<float> lgp((size_t)B * V), la((size_t)V);
@@ -121,22 +125,22 @@ int main(int argc, char** argv) {
           m.step(it, la.data());
         }
         m.snapshot(s[b], sn[b]);
-        tot += lens[b % 8];
+        tot += lens(b);
       }
       std::vector<Dsv41::Item> it;
-      for (int b = 0; b < B; b++) it.push_back({&s[b], std::vector<int>(toks[b].begin() + T0, toks[b].begin() + T0 + lens[b % 8]), false, true});
+      for (int b = 0; b < B; b++) it.push_back({&s[b], std::vector<int>(toks[b].begin() + T0, toks[b].begin() + T0 + lens(b)), false, true});
       m.step(it, lgp.data());
       int diff = 0, nonfin = 0;
       for (int b = 0; b < B; b++) {
         m.restore(s[b], sn[b]);
-        std::vector<Dsv41::Item> a1{{&s[b], std::vector<int>(toks[b].begin() + T0, toks[b].begin() + T0 + lens[b % 8]), false, true}};
+        std::vector<Dsv41::Item> a1{{&s[b], std::vector<int>(toks[b].begin() + T0, toks[b].begin() + T0 + lens(b)), false, true}};
         m.step(a1, la.data());
         const float* r = lgp.data() + (size_t)b * V;
         const bool d = memcmp(r, la.data(), (size_t)V * 4) != 0;
         float md = 0;
         for (int v = 0; v < V; v++) { nonfin += !std::isfinite(r[v]); md = std::max(md, std::fabs(r[v] - la[v])); }
         diff += d;
-        printf("seq %d (%d rows): packed %s alone (max |d| %.4g, pick %d / %d)\n", b, lens[b % 8], d ? "DIFFERS from" : "equals", md, amax(r), amax(la.data()));
+        printf("seq %d (%d rows): packed %s alone (max |d| %.4g, pick %d / %d)\n", b, lens(b), d ? "DIFFERS from" : "equals", md, amax(r), amax(la.data()));
       }
       printf("ds_batch_test --ragged: %d of %d sequences differ packed (%d rows in one step) vs alone; %d non-finite logits\n", diff, B, tot, nonfin);
       return diff || nonfin ? 1 : 0;
