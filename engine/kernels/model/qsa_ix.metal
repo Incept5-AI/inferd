@@ -25,7 +25,7 @@
 using namespace metal;
 
 struct GqaArgs { int T, Hq, Hkv, Dh, max_blocks, splits, chunk, proj_stride; float scale; int qtiles, own_splits, ns, win, gated; };
-struct QsaIxArgs { int K, ratio; };
+struct QsaIxArgs { int K, ratio, dense_end; };
 
 // Sum over the 32 lanes of a simdgroup as a fixed pairwise tree ((0 + 1) + (2 + 3)) + ...; every lane ends with the
 // same bits (each level adds a commutative pair).
@@ -39,13 +39,14 @@ inline T tree32(T v) {
   return v;
 }
 
-template <int HPT, bool KV8>
+template <int HPT, bool KV8, bool ROW1>
 [[kernel, max_total_threads_per_threadgroup(1024)]] void qsa_ix(
     device const bfloat* q [[buffer(0)]], device const void* Kc [[buffer(1)]], device const void* Vc [[buffer(2)]],
     device const int* block_table [[buffer(3)]], device const int* pos [[buffer(4)]],
     device const int* tseq [[buffer(5)]], device float* part [[buffer(6)]], constant GqaArgs& p [[buffer(7)]],
     device const int* rows [[buffer(8)]], device const float* Ks [[buffer(9)]], device const float* Vs [[buffer(10)]],
     device const int* sel [[buffer(11)]], constant QsaIxArgs& qa [[buffer(12)]],
+    device const bfloat* proj [[buffer(13)]], device bfloat* outb [[buffer(14)]],
     uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
   constexpr int D = 256, BLK = 32, NSG = 32, RATIO = 4;
@@ -73,10 +74,14 @@ template <int HPT, bool KV8>
   // Units: the K selected groups (4 consecutive tokens each, contiguous in one KV block) and, when the row has an
   // incomplete tail (1..3 tokens past the last complete group), one more unit for it. Simdgroup g takes units g,
   // g + 32, ...; a unit's 4 scores come from one simd_sum, then one online-softmax step for the 4 keys.
-  const int ntail = L - nb * RATIO, nunit = qa.K + (ntail > 0 ? 1 : 0);
+  // ROW1 (decode rows): a row inside the dense window attends to every position, as units of 4 consecutive tokens
+  // from position 0 (the same code path: its "selection" is groups 0 .. nb - 1).
+  const bool dn = ROW1 && L <= qa.dense_end;
+  const int ng = dn ? nb : qa.K;
+  const int ntail = L - nb * RATIO, nunit = ng + (ntail > 0 ? 1 : 0);
   for (int u = (int)sg; u < nunit; u += NSG) {
-    const int tp = u < qa.K ? sl[u] * RATIO : nb * RATIO;
-    const int nv = u < qa.K ? RATIO : ntail;  // valid keys of the unit (the others read key 0 of it with weight 0)
+    const int tp = u < ng ? (dn ? u : sl[u]) * RATIO : nb * RATIO;
+    const int nv = u < ng ? RATIO : ntail;  // valid keys of the unit (the others read key 0 of it with weight 0)
     const size_t si = (size_t)kh * p.ns + (size_t)(bt[tp / BLK] * BLK + tp % BLK);
     const int o1i = nv > 1 ? 1 : 0, o2i = nv > 2 ? 2 : 0, o3i = nv > 3 ? 3 : 0;
     const size_t off = si * D + lane * 8;
@@ -162,28 +167,43 @@ template <int HPT, bool KV8>
       // this thread now reads simdgroup `lane`'s dimensions 8 sg + 4 half + {0..3}
       const float4 x = tree32(float4(tx[0][sg * NSG + lane], tx[1][sg * NSG + lane], tx[2][sg * NSG + lane],
                                      tx[3][sg * NSG + lane]));
-      if (lane == 0) {
+      if (lane == 0 && !ROW1) {
         device float* od = out + 8 * sg + 4 * hf;
         od[0] = x.x; od[1] = x.y; od[2] = x.z; od[3] = x.w;
       }
+      if (lane == 0 && ROW1) {  // fused attn_combine: normalise, round to bf16, apply sigmoid(gate), store
+        const int d0 = 8 * sg + 4 * hf;
+        for (int c = 0; c < 4; c++) {
+          const float gate = p.gated ? float(proj[(size_t)t * p.proj_stride + (h0 + j) * 2 * D + D + d0 + c]) : INFINITY;
+          const float o = float(bfloat(x[c] / den));
+          outb[((size_t)t * p.Hq + h0 + j) * D + d0 + c] = bfloat(o * (1.f / (1.f + exp(-gate))));
+        }
+      }
       threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    if (tid == 0) {
-      out[D] = M;
-      out[D + 1] = den;
-    }
-    for (int z = 1 + (int)tid; z < p.splits; z += NSG * 32) {  // the other splits: empty
-      out[z * stride + D] = -INFINITY;
-      out[z * stride + D + 1] = 0.f;
+    if (!ROW1) {
+      if (tid == 0) {
+        out[D] = M;
+        out[D + 1] = den;
+      }
+      for (int z = 1 + (int)tid; z < p.splits; z += NSG * 32) {  // the other splits: empty
+        out[z * stride + D] = -INFINITY;
+        out[z * stride + D + 1] = 0.f;
+      }
     }
   }
 }
 
-#define QSA_IX(HPT, KV8, NAME)                                                                                    \
-  template [[host_name(NAME)]] kernel void qsa_ix<HPT, KV8>(device const bfloat*, device const void*,            \
+#define QSA_IX(HPT, KV8, ROW1, NAME)                                                                              \
+  template [[host_name(NAME)]] kernel void qsa_ix<HPT, KV8, ROW1>(device const bfloat*, device const void*,      \
       device const void*, device const int*, device const int*, device const int*, device float*,                \
       constant GqaArgs&, device const int*, device const float*, device const float*, device const int*,         \
-      constant QsaIxArgs&, uint2, uint, uint, uint);
-QSA_IX(1, false, "qsa_ix_h1") QSA_IX(2, false, "qsa_ix_h2") QSA_IX(3, false, "qsa_ix_h3") QSA_IX(4, false, "qsa_ix_h4")
-QSA_IX(1, true, "qsa_ix_h1_kv8") QSA_IX(2, true, "qsa_ix_h2_kv8") QSA_IX(3, true, "qsa_ix_h3_kv8")
-QSA_IX(4, true, "qsa_ix_h4_kv8")
+      constant QsaIxArgs&, device const bfloat*, device bfloat*, uint2, uint, uint, uint);
+QSA_IX(1, false, false, "qsa_ix_h1") QSA_IX(2, false, false, "qsa_ix_h2") QSA_IX(3, false, false, "qsa_ix_h3")
+QSA_IX(4, false, false, "qsa_ix_h4") QSA_IX(1, true, false, "qsa_ix_h1_kv8") QSA_IX(2, true, false, "qsa_ix_h2_kv8")
+QSA_IX(3, true, false, "qsa_ix_h3_kv8") QSA_IX(4, true, false, "qsa_ix_h4_kv8")
+// attn_row1 (FN_ATTN_ROW1): one-row decode sequences. Dense inside the QSA dense window, the selection past it;
+// attn_combine fused (the row's output is stored here: the host marks these rows rflag 1, "output written directly").
+QSA_IX(1, false, true, "attn_row1_h1") QSA_IX(2, false, true, "attn_row1_h2") QSA_IX(3, false, true, "attn_row1_h3")
+QSA_IX(4, false, true, "attn_row1_h4") QSA_IX(1, true, true, "attn_row1_h1_kv8") QSA_IX(2, true, true, "attn_row1_h2_kv8")
+QSA_IX(3, true, true, "attn_row1_h3_kv8") QSA_IX(4, true, true, "attn_row1_h4_kv8")

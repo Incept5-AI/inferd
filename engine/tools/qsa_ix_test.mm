@@ -46,7 +46,7 @@ int main(int argc, char** argv) {
     for (auto& v : toks) f >> v;
     const int maxb = (L + KV_BLOCK - 1) / KV_BLOCK;
     Qwen35 m(g, ck, chunk, 1, 1, maxb, maxb);
-    if (!m.qsa_on || !m.qsa_ix) { fprintf(stderr, "no QSA / QSA_IX unavailable for this model\n"); return 1; }
+    if (!m.qsa_on || !m.ix_ok) { fprintf(stderr, "no QSA / QSA_IX unavailable for this model\n"); return 1; }
     std::vector<int> blocks;
     for (int j = 0; j < maxb; j++) blocks.push_back(j);
     const Layer* last = nullptr;
@@ -54,7 +54,9 @@ int main(int argc, char** argv) {
     const int Hq = m.cfg.hq, D = last->dh, stride = D + 2, GQ = Hq / last->hkv, K = m.cfg.qsa_topk, ratio = m.cfg.qsa_ratio;
     int Tn = 0, t0 = 0;
     bool lite = false;  // timing passes: no snapshot of the partials
+    int Lrun = L, crun = chunk;
     auto pass = [&](int ix, int hpt) {
+      const int L = Lrun, chunk = crun;
       m.qsa_ix = ix;
       m.qsa_ix_hpt = hpt;
       m.reset_slot(0);
@@ -155,6 +157,10 @@ int main(int argc, char** argv) {
     Snap ix1 = pass(1, 1);
     if (m.qsa_nix != nsp || !nsp) { fprintf(stderr, "the last chunk has %d sparse rows, %d on qsa_ix: use a chunk > 16 past the dense end\n", nsp, m.qsa_nix); return 1; }
     const Err ei = ref_err(ix1);
+    if (const char* df = getenv("QSA_IX_DUMP")) {  // the qsa_ix pass's partials, to compare two builds with cmp
+      std::ofstream o(df, std::ios::binary);
+      o.write((const char*)ix1.part.data(), ix1.part.size() * 4);
+    }
     printf("last chunk: rows %d at %d, %d sparse rows; partial splits: tiles %d, qsa_ix %d; kv8 %d; layer %d\n", Tn, t0, nsp,
            tile.splits, ix1.splits, (int)m.kv8, last->idx);
     // Tolerances relative to the largest output magnitude: fp32 accumulation for qsa_ix; the tiles carry bf16-scaled
@@ -195,7 +201,7 @@ int main(int argc, char** argv) {
       memcpy(rows2.ptr<int>(), sub.data(), sub.size() * 4);
       memset(part2.ptr<float>(), 0x55, (size_t)Tn * Hq * S2 * stride * 4);
       GqaArgs qa{Tn, Hq, last->hkv, D, m.max_blocks, S2, 0, last->proj, scale, 1, 0, m.kv_ns(), last->window, last->gated};
-      struct { int K, ratio; } aq{K, ratio};
+      struct { int K, ratio, dense_end; } aq{K, ratio, 0};
       for (int hpt : {1, 4}) {
         if (GQ % hpt) continue;
         char name[32];
@@ -221,6 +227,98 @@ int main(int argc, char** argv) {
                sub.size(), nsp, S2, ix1.splits, same ? "identical OK" : "DIFFER FAIL", empty ? "empty OK" : "NOT EMPTY FAIL");
         fails += !same + !empty;
       }
+    }
+
+    // 6. attn_row1 (FN_ATTN_ROW1's kernel: the same loop, attn_combine and the gate fused) dispatched on a sample of
+    // rows as if each were a one-row decode sequence: sparse rows of this prefill's last chunk, then dense rows of a
+    // short prefill (every position before the row). Expected value: bf16(bf16(fp64 reference) x sigmoid(gate)).
+    {
+      auto tobf = [](float f) { uint32_t u; memcpy(&u, &f, 4); u += 0x7fff + ((u >> 16) & 1); return (uint16_t)(u >> 16); };
+      auto leg = [&](const char* what, bool dense) {
+        const uint16_t* qb = m.qbuf.ptr<uint16_t>();
+        const int* sel = m.qsa_sel.ptr<int>();
+        const int* pos = m.io.pos.ptr<int>();
+        std::vector<int> rows;
+        for (int t = Tn - 1; t >= 0; t -= std::max(1, Tn / 40)) rows.push_back(t);
+        BufRef rows2 = g.alloc(rows.size() * 4), out2 = g.alloc((size_t)Tn * Hq * D * 2), part2 = g.alloc(64);
+        memcpy(rows2.ptr<int>(), rows.data(), rows.size() * 4);
+        GqaArgs qa{Tn, Hq, last->hkv, D, m.max_blocks, 1, 0, last->proj, scale, 1, 0, m.kv_ns(), last->window, last->gated};
+        struct { int K, ratio, dense_end; } aq{K, ratio, m.cfg.qsa_dense_end()};
+        std::vector<std::vector<uint16_t>> got;
+        for (int hpt : {1, 2, 4}) {
+          if (GQ % hpt) continue;
+          char name[32];
+          snprintf(name, sizeof name, "attn_row1_h%d%s", hpt, m.kv8 ? "_kv8" : "");
+          memset(out2.ptr<uint16_t>(), 0x55, (size_t)Tn * Hq * D * 2);
+          id<MTLCommandBuffer> cb = [g.queue commandBuffer];
+          Enc e(g, cb);
+          e.k(name).buf(0, m.qbuf).buf(1, m.kc[last->idx]).buf(2, m.vc[last->idx]).buf(3, m.io.block_table).buf(4, m.io.pos)
+              .buf(5, m.io.tseq).buf(6, part2).args(7, qa).buf(8, rows2).buf(9, m.ks[last->idx]).buf(10, m.vs[last->idx])
+              .buf(11, m.qsa_sel).args(12, aq).buf(13, m.proj).buf(14, out2);
+          e.groups(S3(Hq / hpt, (int)rows.size()), S3(1024));
+          e.end();
+          [cb commit];
+          [cb waitUntilCompleted];
+          got.emplace_back(out2.ptr<uint16_t>(), out2.ptr<uint16_t>() + (size_t)Tn * Hq * D);
+        }
+        bool hsame = true;
+        for (auto& v : got) hsame &= v == got[0];
+        double emax = 0, omax = 0;
+        size_t n = 0, exact = 0, bad = 0;
+        std::vector<double> ref(D);
+        for (int t : rows) {
+          const int Lp = pos[t] + 1, nb = Lp / ratio;
+          if ((Lp <= m.cfg.qsa_dense_end()) != dense) { fprintf(stderr, "leg %s: row at %d is not %s\n", what, Lp - 1, what); exit(1); }
+          std::vector<int> keys;
+          if (dense) for (int i = 0; i < Lp; i++) keys.push_back(i);
+          else {
+            for (int i = 0; i < K * ratio; i++) keys.push_back(sel[(size_t)t * K + i / ratio] * ratio + i % ratio);
+            for (int i = nb * ratio; i < Lp; i++) keys.push_back(i);
+          }
+          for (int h = 0; h < Hq; h++) {
+            const int kh = h / GQ;
+            std::vector<double> sc(keys.size());
+            double M = -INFINITY, den = 0;
+            for (size_t i = 0; i < keys.size(); i++) {
+              const size_t si = (size_t)kh * ns + (size_t)blocks[keys[i] / KV_BLOCK] * KV_BLOCK + keys[i] % KV_BLOCK;
+              double sum = 0;
+              for (int d = 0; d < D; d++) sum += (double)(bf(qb[((size_t)t * Hq + h) * D + d]) * scale) * kvv(m.kc[last->idx], m.ks[last->idx], si, d);
+              sc[i] = sum;
+              M = std::max(M, sum);
+            }
+            std::fill(ref.begin(), ref.end(), 0.0);
+            for (size_t i = 0; i < keys.size(); i++) {
+              const size_t si = (size_t)kh * ns + (size_t)blocks[keys[i] / KV_BLOCK] * KV_BLOCK + keys[i] % KV_BLOCK;
+              const double w = std::exp(sc[i] - M);
+              den += w;
+              for (int d = 0; d < D; d++) ref[d] += w * kvv(m.vc[last->idx], m.vs[last->idx], si, d);
+            }
+            for (int d = 0; d < D; d++) {
+              const double gate = last->gated ? bf(m.proj.ptr<uint16_t>()[(size_t)t * last->proj + h * 2 * D + D + d]) : INFINITY;
+              const float o = bf(tobf((float)(ref[d] / den)));
+              const uint16_t want = tobf(o * (1.f / (1.f + std::exp(-(float)gate))));
+              const uint16_t have = got[0][((size_t)t * Hq + h) * D + d];
+              const double a = bf(want), b = bf(have);
+              n++;
+              exact += want == have;
+              omax = std::max(omax, std::fabs(a));
+              emax = std::max(emax, std::fabs(a - b));
+              bad += std::fabs(a - b) > 0.01 * std::fabs(a) + 1e-6;  // two bf16 steps (rounded twice)
+            }
+          }
+        }
+        const bool ok = hsame && !bad && n;
+        printf("6. attn_row1 on %zu %s rows: %zu values, %.2f%% equal the bf16 expectation, max abs %.3g (max |out| %.3g), %zu beyond two bf16 steps; HPT 1 / 2 / 4 outputs %s %s\n",
+               rows.size(), what, n, 100.0 * exact / n, emax, omax, bad, hsame ? "byte-identical" : "DIFFER", ok ? "OK" : "FAIL");
+        fails += !ok;
+      };
+      pass(1, 1);
+      leg("sparse", false);
+      Lrun = std::min(L, 1500); crun = 500;
+      pass(1, 1);
+      leg("dense", true);
+      Lrun = L; crun = chunk;
+      lite = true; pass(1, 1); lite = false;  // back to the full prefill's state
     }
 
     // Last-row logits, qsa_ix vs the tiles (the size of the change), and QSA_IX_TIME=n: n interleaved rounds of GPU

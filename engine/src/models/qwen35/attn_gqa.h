@@ -163,10 +163,12 @@ inline void Qwen35::encode_attn(Enc& e, Layer& ly, int T, int S, AttnArgs& aa) {
     dbg_splits = splits + sh_splits;
     GqaArgs qa{T, cfg.hq, ly.hkv, ly.dh, max_blocks, splits + sh_splits, chunk, ly.proj, cfg.attn_scale(ly.dh),
                nax_tiles, casc ? splits : 0, kv_ns(), ly.window, ly.gated};
-    e.k(kvk((std::string("attn_gqa_row") + sfx).c_str())).buf(0, qbuf).buf(1, kc[ly.idx]).buf(2, vc[ly.idx]).buf(3, io.block_table)
-        .buf(4, pos).buf(5, io.tseq).buf(6, attn_part).args(7, qa).buf(8, rflag).buf(9, ks[ly.idx])
-        .buf(10, vs[ly.idx]);
-    e.groups(S3(ly.hkv, T, splits), S3(128));
+    if (!fn_row1 || n_mode0) {  // FN_ATTN_ROW1: not encoded when no row of the step is on the single-row kernel
+      e.k(kvk((std::string("attn_gqa_row") + sfx).c_str())).buf(0, qbuf).buf(1, kc[ly.idx]).buf(2, vc[ly.idx]).buf(3, io.block_table)
+          .buf(4, pos).buf(5, io.tseq).buf(6, attn_part).args(7, qa).buf(8, rflag).buf(9, ks[ly.idx])
+          .buf(10, vs[ly.idx]);
+      e.groups(S3(ly.hkv, T, splits), S3(128));
+    }
     if (any_multi) {
       e.k(kvk((std::string("attn_gqa") + sfx).c_str())).buf(0, qbuf).buf(1, kc[ly.idx]).buf(2, vc[ly.idx]).buf(3, io.block_table)
           .buf(4, pos).buf(5, io.seq_start).buf(6, attn_part).args(7, qa).buf(8, rflag).buf(9, io.seq_len)
@@ -251,13 +253,22 @@ inline void Qwen35::encode_attn(Enc& e, Layer& ly, int T, int S, AttnArgs& aa) {
     if (qsa_nix && ly.has_qsa && qsa_on && on("qsa") && on("xix")) {  // QSA_IX: prefill chunks' sparse rows, in place
       static const char* const kIx[2][4] = {{"qsa_ix_h1", "qsa_ix_h2", "qsa_ix_h3", "qsa_ix_h4"},
                                             {"qsa_ix_h1_kv8", "qsa_ix_h2_kv8", "qsa_ix_h3_kv8", "qsa_ix_h4_kv8"}};
-      struct { int K, ratio; } aq{cfg.qsa_topk, cfg.qsa_ratio};
+      struct { int K, ratio, dense_end; } aq{cfg.qsa_topk, cfg.qsa_ratio, 0};
       e.k(kIx[kv8][qsa_ix_hpt - 1]).buf(0, qbuf).buf(1, kc[ly.idx]).buf(2, vc[ly.idx]).buf(3, io.block_table).buf(4, pos)
           .buf(5, io.tseq).buf(6, attn_part).args(7, qa).buf(8, qsa_ixrows).buf(9, ks[ly.idx]).buf(10, vs[ly.idx])
           .buf(11, qsa_sel).args(12, aq);
       e.groups(S3(cfg.hq / qsa_ix_hpt, qsa_nix), S3(1024));
     }
-    const int qsa_ntile = qsa_nsp - qsa_nix;  // sparse rows on the tile / gathered paths
+    if (n_row1 && on("row1")) {  // FN_ATTN_ROW1: one-row sequences, attention + combine + gate in one launch
+      static const char* const kR1[2][4] = {{"attn_row1_h1", "attn_row1_h2", "attn_row1_h3", "attn_row1_h4"},
+                                            {"attn_row1_h1_kv8", "attn_row1_h2_kv8", "attn_row1_h3_kv8", "attn_row1_h4_kv8"}};
+      struct { int K, ratio, dense_end; } aq{cfg.qsa_topk, cfg.qsa_ratio, qsa_on && !qsa_dense ? cfg.qsa_dense_end() : 0x7fffffff};
+      e.k(kR1[kv8][qsa_ix_hpt - 1]).buf(0, qbuf).buf(1, kc[ly.idx]).buf(2, vc[ly.idx]).buf(3, io.block_table).buf(4, pos)
+          .buf(5, io.tseq).buf(6, attn_part).args(7, qa).buf(8, row1_rows).buf(9, ks[ly.idx]).buf(10, vs[ly.idx])
+          .buf(11, qsa_sel).args(12, aq).buf(13, proj).buf(14, act);
+      e.groups(S3(cfg.hq / qsa_ix_hpt, n_row1), S3(1024));
+    }
+    const int qsa_ntile = qsa_nsp - qsa_noff;  // sparse rows on the tile / gathered paths
     if (qsa_ntile && ly.has_qsa && qsa_on && qsa_nu && qsa_maxnb <= 32768 && on("qsa")) {  // union tiles on attn_fn
       const int cap = 4 * cfg.qsa_topk, tk = qsa_P2 * KV_BLOCK;
       GqaArgs q2 = qa;
@@ -309,7 +320,7 @@ inline void Qwen35::encode_attn(Enc& e, Layer& ly, int T, int S, AttnArgs& aa) {
             .buf(8, qsa_gflag).buf(9, ul).buf(10, qsa_gks).buf(11, qsa_gvs).buf(12, qsa_gmask).buf(13, qsa_gqs);
         e.groups(S3(ly.hkv, n, splits), S3(256));
       }
-    } else if (qsa_ntile && !qsa_nix && ly.has_qsa && qsa_on && qsa_gmax && on("qsa")) {  // gathered: attn_fn, qsa_gmax rows at a time
+    } else if (qsa_ntile && !qsa_noff && ly.has_qsa && qsa_on && qsa_gmax && on("qsa")) {  // gathered: attn_fn, qsa_gmax rows at a time
       const int ns2 = qsa_ns2;
       GqaArgs q2 = qa;
       q2.max_blocks = qsa_P;
@@ -336,7 +347,7 @@ inline void Qwen35::encode_attn(Enc& e, Layer& ly, int T, int S, AttnArgs& aa) {
             .buf(8, qsa_gflag).buf(9, qsa_glen).buf(10, qsa_gks).buf(11, qsa_gvs).buf(12, qsa_gkb).buf(13, qsa_gqs);
         e.groups(S3(ly.hkv, n, splits), S3(256));
       }
-    } else if (qsa_ntile && !qsa_nix && ly.has_qsa && qsa_on) {  // QSA rows (mode 7): their selected groups and tail
+    } else if (qsa_ntile && !qsa_noff && ly.has_qsa && qsa_on) {  // QSA rows (mode 7): their selected groups and tail
       struct { int K, ratio; } aq{cfg.qsa_topk, cfg.qsa_ratio};
       e.k(kv8 ? "attn_qsa_g12_d256_kv8" : "attn_qsa_g12_d256").buf(0, qbuf).buf(1, kc[ly.idx]).buf(2, vc[ly.idx])
           .buf(3, io.block_table).buf(4, pos).buf(5, io.tseq).buf(6, attn_part).args(7, qa).buf(8, qsa_rows)
@@ -350,10 +361,11 @@ inline void Qwen35::encode_attn(Enc& e, Layer& ly, int T, int S, AttnArgs& aa) {
       e.groups(S3(cfg.hq, (T + 3) / 4), S3(128));
       e.k(rvk("attn_combine_tree")).buf(0, attn_part).buf(1, proj).buf(2, act).args(3, qa).buf(4, rflag).buf(5, shrow)
           .buf(6, io.tpart).buf(7, io.trow).buf(8, tpi);
-    } else {
+      e.groups(S3(cfg.hq, T), S3(ly.dh));
+    } else if (!fn_row1 || n_direct < T) {  // FN_ATTN_ROW1: not encoded when every row stored its own output
       e.k(rvk("attn_combine")).buf(0, attn_part).buf(1, proj).buf(2, act).args(3, qa).buf(4, rflag).buf(5, shrow);
+      e.groups(S3(cfg.hq, T), S3(ly.dh));
     }
-    e.groups(S3(cfg.hq, T), S3(ly.dh));
     for (auto& f : flash) encode_flash(e, ly, f);
   } else {
     e.k("attn_decode").buf(0, qbuf).buf(1, kc[ly.idx]).buf(2, vc[ly.idx]).buf(3, io.block_table).buf(4, io.pos)

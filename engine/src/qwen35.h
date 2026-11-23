@@ -61,7 +61,15 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   std::string skip = knob::raw(KN::SKIP) ? knob::raw(KN::SKIP) : "";
   // Knobs re-read by decode_test's BENCH_VARIANTS (timing several configurations on one load).
   int moe_dn_hb = 8;  // MOE_DN_HB (moe_dn2b), re-read by knobs() (BENCH_VARIANTS)
+  bool ix_ok = false, row1_ok = false;
+  void knobs_ix() {
+    qsa_ix = ix_ok && knob::i(KN::QSA_IX);
+    fn_row1 = row1_ok && knob::i(KN::FN_ATTN_ROW1);
+    qsa_ix_hpt = knob::i(KN::QSA_IX_HPT);
+    if ((qsa_ix || fn_row1) && (cfg.hq / cfg.hkv) % qsa_ix_hpt) { fprintf(stderr, "QSA_IX_HPT=%d does not divide %d heads per kv head\n", qsa_ix_hpt, cfg.hq / cfg.hkv); exit(1); }
+  }
   void knobs() {
+    knobs_ix();
     hc_v2 = knob::i(KN::HC_V2);
     // Qwen3.6-35B-A3B (2026-11-04): up to 8 rows (one DFlash2 verify block), 8-bit router through moe_router8
     moe_v2 = knob::i(KN::MOE_V2, cfg.qwen4 ? 4 : 8);
@@ -368,10 +376,13 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
         qsa_ustart = g.alloc((size_t)B * 4);
         qsa_ulen = g.alloc((size_t)B * 4);
         qsa_ulist = g.alloc((size_t)std::max(1, qsa_umax) * 4 * cfg.qsa_topk * 4);
-        qsa_ix = knob::i(KN::QSA_IX) && qsa_umax && !kv4 && cfg.dh == 256 && cfg.qsa_ratio == 4 ? 1 : 0;  // the kernel: D 256, groups of 4
-        qsa_ix_hpt = knob::i(KN::QSA_IX_HPT);
-        if (qsa_ix && (cfg.hq / cfg.hkv) % qsa_ix_hpt) { fprintf(stderr, "QSA_IX_HPT=%d does not divide %d heads per kv head\n", qsa_ix_hpt, cfg.hq / cfg.hkv); exit(1); }
-        if (qsa_ix) qsa_ixrows = g.alloc((size_t)B * 4);
+        // QSA_IX / FN_ATTN_ROW1 (kernels/model/qsa_ix.metal: D 256, groups of 4, bf16 or 8-bit KV, no window). The row
+        // lists are allocated whenever the model is eligible, so BENCH_VARIANTS can switch the knobs on one load.
+        ix_ok = qsa_umax && !kv4 && cfg.dh == 256 && cfg.qsa_ratio == 4;
+        row1_ok = ix_ok && fn_mpp;
+        for (auto& ly : L) if (!ly.linear && ly.window) row1_ok = false;
+        if (ix_ok) { qsa_ixrows = g.alloc((size_t)B * 4); row1_rows = g.alloc((size_t)B * 4); }
+        knobs_ix();
         qsa_ucnt = g.alloc((size_t)std::max(1, qsa_umax) * 4);
         qsa_gmask = g.alloc((size_t)std::max(1, qsa_umax) * qsa_P2 * KV_BLOCK);
         qsa_gk = g.alloc(ns2 * H * cfg.dh * kv_elem());
@@ -668,6 +679,13 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   // kMaxBlock rows (prefill chunks) are listed in qsa_ixrows and take qsa_ix; the union tiles are built from the
   // other sparse rows only (qsa_isix[i]: sparse row i is on the indexed path). Needs the union path for the rest.
   int qsa_ix = 0, qsa_ix_hpt = 1, qsa_nix = 0;
+  // FN_ATTN_ROW1: one-row sequences (plain decode, MTP draft passes) take attn_row1, which stores the row's output
+  // itself: such rows get rflag 1 ("output written directly"), are listed in row1_rows, and stay off the tiles
+  // (qsa_isix 2 when sparse; they keep their place in qsa_rows for score / select). qsa_noff: sparse rows off the
+  // tiles (indexed prefill rows + sparse one-row sequences). n_mode0 / n_direct: rows on attn_gqa_row / rows whose
+  // output needs no attn_combine (flash, attn_row1): with the knob on, launches nobody needs are not encoded.
+  int fn_row1 = 0, n_row1 = 0, qsa_noff = 0, n_mode0 = 0, n_direct = 0;
+  BufRef row1_rows;
   int dbg_splits = 0;  // the last encode_attn's partial splits (tools/qsa_ix_test reads attn_part with it)
   BufRef qsa_ixrows;
   std::vector<uint8_t> qsa_isix;
@@ -973,6 +991,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     qsa_maxnb = 0;
     qsa_maxn = 0;
     qsa_nix = 0;
+    n_row1 = qsa_noff = n_mode0 = n_direct = 0;
     const int T = io.fill(h, cfg.hidden, max_blocks);  // StepDev (also resets any_ext, any_sample*, samp_wide, n_out): inputs, out rows, sampling, spec_end
     if (spec_sized) {  // the one verify-row sizing (core::SpecSizing): a step may never plan more than it sized
       int vr = 0;
@@ -1007,14 +1026,18 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
         fl = use_gqa && nd >= flash_rows;
         mode = fl ? 1 : 0;
       }
+      // FN_ATTN_ROW1: a one-row sequence (dense or sparse) takes attn_row1 and no other attention kernel
+      const bool r1 = fn_row1 && n == 1 && !h.seq_tree[b] && !fl;
+      if (r1) mode = 1;  // rflag 1: output written directly (not in `flash`)
       any_multi |= mode == 2;
       any_nax |= mode == 3;
       any_mpp |= mode == 4;
       any_mpp32 |= mode == 5;
       if (mode == 3) nax_tiles = std::max(nax_tiles, tiles);
       any_chunk |= mode == 6;
-      attn_units += nd < n ? (mode == 0 ? n : n - nd)
-                    : mode == 0 ? n : mode == 1 ? 0 : mode == 3 ? tiles : mode == 6 ? (n + 7) / 8 : 1;
+      if (!r1)
+        attn_units += nd < n ? (mode == 0 ? n : n - nd)
+                      : mode == 0 ? n : mode == 1 ? 0 : mode == 3 ? tiles : mode == 6 ? (n + 7) / 8 : 1;
       if (fl) flash.push_back({b, r0, nd, pos0 + nd});
       if (ple_ids_buf.buf) {  // the n-grams read the tokens before the first row: the sequence's context, not h.toks(b)
         h.context(b, ple_ctx);
@@ -1022,14 +1045,18 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
       }
       for (int j = 0; j < n; j++) {
         const int t = r0 + j, p = pos0 + j;
-        rflag.ptr<int>()[t] = j < nd ? mode : 7;
+        rflag.ptr<int>()[t] = r1 ? 1 : j < nd ? mode : 7;
+        n_mode0 += rflag.ptr<int>()[t] == 0;
+        n_direct += rflag.ptr<int>()[t] == 1;
+        if (r1) row1_rows.ptr<int>()[n_row1++] = t;
         if (j >= nd) {
           // QSA_IX: a prefill chunk's sparse rows take qsa_ix; qsa_maxn then describes the tile rows only
-          const bool ix = qsa_ix && qsa_ixrows.buf && n > kMaxBlock;
+          const bool ix = qsa_ix && n > kMaxBlock;
           if ((size_t)qsa_nsp >= qsa_isix.size()) qsa_isix.resize(std::max<size_t>(64, 2 * qsa_isix.size()));
-          qsa_isix[qsa_nsp] = ix;
+          qsa_isix[qsa_nsp] = ix ? 1 : r1 ? 2 : 0;
+          qsa_noff += ix || r1;
           if (ix) qsa_ixrows.ptr<int>()[qsa_nix++] = t;
-          else qsa_maxn = std::max(qsa_maxn, n);
+          else if (!r1) qsa_maxn = std::max(qsa_maxn, n);
           qsa_rows.ptr<int>()[qsa_nsp++] = t;
           qsa_maxnb = std::max(qsa_maxnb, (p + 1) / cfg.qsa_ratio);
         }
@@ -1048,15 +1075,16 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
       const int* rw = qsa_rows.ptr<int>();
       // The union path cannot take contexts past 32768 groups (encode_attn falls back to the gathered kernels, which
       // walk every sparse row): a step that still needs tiles then gives up the indexed path.
-      if (qsa_nix && qsa_nix < qsa_nsp && qsa_maxnb > 32768) {
+      if (qsa_nix && qsa_noff < qsa_nsp && qsa_maxnb > 32768) {
+        qsa_noff -= qsa_nix;
         qsa_nix = 0;
-        std::fill(qsa_isix.begin(), qsa_isix.end(), 0);
+        for (int i = 0; i < qsa_nsp; i++) if (qsa_isix[i] == 1) qsa_isix[i] = 0;
         qsa_maxn = kMaxBlock + 1;
       }
       for (int i = 0; i < qsa_nsp;) {
-        if (qsa_nix && qsa_isix[i]) { i++; continue; }
+        if (qsa_noff && qsa_isix[i]) { i++; continue; }
         int n = 1;
-        while (n < 4 && i + n < qsa_nsp && !(qsa_nix && qsa_isix[i + n]) && rw[i + n] == rw[i] + n && io.tseq.ptr<int>()[rw[i + n]] == io.tseq.ptr<int>()[rw[i]]) n++;
+        while (n < 4 && i + n < qsa_nsp && !(qsa_noff && qsa_isix[i + n]) && rw[i + n] == rw[i] + n && io.tseq.ptr<int>()[rw[i + n]] == io.tseq.ptr<int>()[rw[i]]) n++;
         qsa_ustart.ptr<int>()[qsa_nu] = rw[i];
         qsa_ulen.ptr<int>()[qsa_nu++] = n;
         qsa_ulrows = std::max(qsa_ulrows, n);
@@ -1080,8 +1108,8 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   // buffer as the main step. load_batch(other) then set_batch(...) fills `other`'s buffers.
   struct BatchState {
     BufRef tok, pos, tseq, slot, block_table, seq_start, seq_len, out_row, spec, samp, out_base, rflag, rpos, ext,
-        ple_ids, qsa_rows, qsa_ustart, qsa_ulen, qsa_ixrows;
-    int qsa_nix = 0;
+        ple_ids, qsa_rows, qsa_ustart, qsa_ulen, qsa_ixrows, row1_rows;
+    int qsa_nix = 0, n_row1 = 0, qsa_noff = 0, n_mode0 = 0, n_direct = 0;
     int qsa_nu = 0, qsa_ulrows = 0;  // qsa_ulrows sizes the union tiles' key split (QSA_UNION_BOUND): MTP's drafter
                                      // passes call set_batch between the target's set_batch and its encode
     int max_ctx = 1, attn_units = 1, nax_tiles = 1, n_out = 0, sh_tiles = 0, qsa_nsp = 0, qsa_maxnb = 0, qsa_maxn = 0;
@@ -1094,6 +1122,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
                  ple_ids_buf, qsa_rows, qsa_ustart, qsa_ulen};
     b.qsa_nu = qsa_nu; b.qsa_ulrows = qsa_ulrows;
     b.qsa_ixrows = qsa_ixrows; b.qsa_nix = qsa_nix;
+    b.row1_rows = row1_rows; b.n_row1 = n_row1; b.qsa_noff = qsa_noff; b.n_mode0 = n_mode0; b.n_direct = n_direct;
     b.qsa_nsp = qsa_nsp; b.qsa_maxnb = qsa_maxnb; b.qsa_maxn = qsa_maxn;
     b.max_ctx = max_ctx; b.attn_units = attn_units; b.nax_tiles = nax_tiles; b.n_out = io.n_out; b.sh_tiles = sh_tiles;
     b.any_multi = any_multi; b.any_nax = any_nax; b.any_mpp = any_mpp; b.any_mpp32 = any_mpp32;
@@ -1107,6 +1136,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     io.rpos = b.rpos; io.ext = b.ext; ple_ids_buf = b.ple_ids; qsa_rows = b.qsa_rows;
     qsa_ustart = b.qsa_ustart; qsa_ulen = b.qsa_ulen; qsa_nu = b.qsa_nu; qsa_ulrows = b.qsa_ulrows;
     qsa_ixrows = b.qsa_ixrows; qsa_nix = b.qsa_nix;
+    row1_rows = b.row1_rows; n_row1 = b.n_row1; qsa_noff = b.qsa_noff; n_mode0 = b.n_mode0; n_direct = b.n_direct;
     qsa_nsp = b.qsa_nsp; qsa_maxnb = b.qsa_maxnb; qsa_maxn = b.qsa_maxn;
     max_ctx = b.max_ctx; attn_units = b.attn_units; nax_tiles = b.nax_tiles; io.n_out = b.n_out; sh_tiles = b.sh_tiles;
     any_multi = b.any_multi; any_nax = b.any_nax; any_mpp = b.any_mpp; any_mpp32 = b.any_mpp32;
@@ -1122,6 +1152,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     b.samp = g.alloc(seqs * 16); b.out_base = g.alloc(seqs * 4); b.rflag = g.alloc(seqs * 4);
     b.rpos = g.alloc(seqs * 3 * 4); b.ext = g.alloc(seqs * 4);
     if (qsa_rows.buf) b.qsa_rows = g.alloc(seqs * 4);
+    if (row1_rows.buf) b.row1_rows = g.alloc(seqs * 4);
     if (qsa_ustart.buf) { b.qsa_ustart = g.alloc(seqs * 4); b.qsa_ulen = g.alloc(seqs * 4); }
     return b;
   }
