@@ -490,10 +490,12 @@ struct Inkling {
     }
     if (T > Td) lin_gemm(e, A.at((size_t)Td * K * 2), W, C.at((size_t)Td * N * 2), T - Td, N, K);
   }
-  // INK_HEAD_NAX=1 (opt-in, measured on the Studio): the head of row-class rows past the row-kernel threshold on the
-  // tensor units (kernels/model/inkling_head.metal: MLX's NAX bf16 GEMM with an f32 destination); other bits than
-  // the fixed-order ink_mv16 head, as the NAX linears are for those rows.
-  bool head_nax = getenv("INK_HEAD_NAX") && atoi(getenv("INK_HEAD_NAX"));
+  // INK_HEAD_NAX (default 1 since 23 Nov; 0 = the fixed-order ink_mv16 head at every row count): the head of
+  // row-class rows past the row-kernel threshold on the tensor units (kernels/model/inkling_head.metal: MLX's NAX bf16
+  // GEMM with an f32 destination), as the NAX linears are for those rows. Same bf16 operands and f32 sums in another
+  // order: ink_test headcmp on the real checkpoint (M5 Pro, 12 rows x 64 greedy steps) gives max |dlogit| 2.7e-5,
+  // max KL 1.8e-11 nats, 0 pick flips of 768. M5 Pro 8k: 16 rows 118 -> 106 ms a step, 32 rows 170 -> 150.
+  bool head_nax = !getenv("INK_HEAD_NAX") || atoi(getenv("INK_HEAD_NAX"));
   void head_gemm(Enc& e, const BufRef& A, const BufRef& W, const BufRef& C, int M, int N, int K) {
     const int BM = 64, BN = 128, BK = 256;
     MlxGemmParams gp{M, N, K, K, K, N, (N + BN - 1) / BN, (M + BM - 1) / BM, 0, 0, 0, 0, K / BK, 0};
