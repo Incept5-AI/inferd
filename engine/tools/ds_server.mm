@@ -82,8 +82,8 @@ int main(int argc, char** argv) {
   // Opt-in (env DS_DEC_SPLIT=1) until a served run with more decoders than DS_ROWS has exercised it.
   // DS_CLASS_PACK=1 (env, opt-in until the ragged engine test and a served gate pass): a chunk step takes further
   // prefilling requests' chunks after the turn's, in turn order, while each is cut exactly as when alone (up to
-  // step_tokens rows from its own position), is longer than 32 rows (shorter ones route as decode-shaped steps when
-  // alone) and the step stays within step_tokens rows. Wins back the chunk steps of many short follow-up turns.
+  // step_tokens rows from its own position), is longer than max(32, DS_GATHER_ROWS) rows (shorter ones take
+  // other routes when alone) and the step stays within step_tokens rows. Wins back the chunk steps of many short follow-up turns.
   const bool pack = cls && getenv("DS_CLASS_PACK") && atoi(getenv("DS_CLASS_PACK")) > 0;
   unsigned long long packed_chunks = 0;
   const bool dec_split = getenv("DS_DEC_SPLIT") && atoi(getenv("DS_DEC_SPLIT")) > 0;
@@ -374,7 +374,11 @@ int main(int argc, char** argv) {
           items.pop_back(); who.pop_back();
         }
         uint64_t turn_last = turn ? turn->adm : 0;  // the last request served by this chunk step
-        if (pass == 1 && pack && turn && items.size() == 1 && (int)items[0].toks.size() > 32) {
+        // A chunk packs only above every row threshold a step routes by: alone, a chunk of <= DS_GATHER_ROWS (64) rows
+        // takes the routed experts' gather GEMVs and packed it would take the expert GEMM (pack1 ragl: 33 and 64 rows
+        // differ, 128 / 255 / 511 / 1000 equal); the row kernels (DS_ROWS <= 32) sit below that.
+        const int pack_min = std::max(32, m.gather_rows);
+        if (pass == 1 && pack && turn && items.size() == 1 && (int)items[0].toks.size() > pack_min) {
           int used = (int)items[0].toks.size();
           std::vector<Req*> pf;  // the other prefilling requests, in turn order after `turn`
           for (auto& r : running) if (r->done_pref < (int)r->prompt.size() && r.get() != turn) pf.push_back(r.get());
@@ -384,7 +388,7 @@ int main(int argc, char** argv) {
           });
           for (Req* r : pf) {
             const int k = std::min(step_tokens, (int)r->prompt.size() - r->done_pref);  // its cut when alone
-            if (k <= 32 || used + k > step_tokens) break;  // turn order is kept: stop at the first that does not fit
+            if (k <= pack_min || used + k > step_tokens) break;  // turn order is kept: stop at the first that does not fit
             items.push_back({r->seq.get(), std::vector<int>(r->prompt.begin() + r->done_pref, r->prompt.begin() + r->done_pref + k), false,
                              r->done_pref + k == (int)r->prompt.size()});
             who.push_back(r);
