@@ -346,7 +346,8 @@ struct Glm5Flash {
   // gup=0,dnp=0,qfp=0,rr=0". gu / dn: the m1 gate-up / down instance (simdgroups a threadgroup, weight rows a simdgroup);
   // qf: qmvf's rows a simdgroup and simdgroups a threadgroup for one-row steps (K 4096 / 8192); *p: the weight read-ahead
   // in blocks (1, 3, 7); rr: route once (m1_route2) at one row too. glm5f_test dcbench G5_SHAPES sweeps sets of these.
-  struct Shape { int gu_n = 8, gu_r = 2, dn_n = 1, dn_r = 2, qf_r = 2, qf_n = 2, gup = 0, dnp = 0, qfp = 0, rr = 0; };
+  struct Shape { int gu_n = 8, gu_r = 2, dn_n = 1, dn_r = 2, qf_r = 2, qf_n = 2, gup = 0, dnp = 0, qfp = 0, rr = 0,
+                 uq = knob::i(KN::G5_M1_UNIQ), uqr = knob::i(KN::G5_M1_UNIQ_MINR); };  // uq / uqr: P21 unique-expert slots
   static Shape parse_shape(const char* c) {
     Shape h;
     for (std::string a = c ? c : ""; !a.empty();) {
@@ -364,6 +365,8 @@ struct Glm5Flash {
       else if (k == "dnp") h.dnp = atoi(v.c_str());
       else if (k == "qfp") h.qfp = atoi(v.c_str());
       else if (k == "rr") h.rr = atoi(v.c_str());
+      else if (k == "uq") h.uq = atoi(v.c_str());
+      else if (k == "uqr") h.uqr = atoi(v.c_str());
       else { fprintf(stderr, "glm5f: G5_SHAPE: bad item '%s'\n", kv.c_str()); exit(1); }
     }
     return h;

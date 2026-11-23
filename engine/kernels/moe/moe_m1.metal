@@ -330,6 +330,38 @@ inline int plan_members(int z, device const int* plan, constant M1Args& a, threa
   return e;
 }
 
+// ---- unique-expert slots (refactor P21, 23 Nov; 16 / 32 rows): m1_plan4 turns the routed picks ridx [R][TOPK] into
+// R * TOPK slots of (expert, up to MB member picks): an expert picked by c rows gets ceil(c / MB) consecutive slots, in
+// ascending expert order; the rest are empty (expert -1). m1_gu / m1_dn MODE 4 then read each slot's weights ONCE for
+// its members, instead of once per pick (pick form: 128 reads for ~104 unique experts at 16 rows, 256 for ~171 at 32).
+// plan4: [slot][1 + MB] ints: expert, then member pick indices r * TOPK + k (ascending) or -1. One threadgroup of 512
+// threads (E <= 512, R <= 64); everything shared goes through threadgroup memory behind a barrier (no
+// cross-threadgroup handoff). A member's sums are its own (dot2 / dot1 accumulate each input row separately, in the
+// same order), so every row's bits equal the pick form's.
+struct M1PlanArgs { int R, pad; };
+template <class C, int MB>
+kernel void m1_plan4(device const int* ridx [[buffer(0)]], device int* plan [[buffer(1)]],
+                     constant M1PlanArgs& a [[buffer(2)]], uint tid [[thread_index_in_threadgroup]]) {
+  constexpr int NT = 512, MAXR = 64, W = 1 + MB;
+  threadgroup int t_ns[NT];
+  const int np = a.R * C::TOPK, e = (int)tid;
+  int mem[MAXR], c = 0;
+  if (e < C::E)
+    for (int z = 0; z < np; z++)
+      if (ridx[z] == e && c < MAXR) mem[c++] = z;
+  t_ns[tid] = (c + MB - 1) / MB;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  int base = 0, total = 0;
+  for (int j = 0; j < C::E; j++) { const int n = t_ns[j]; base += j < e ? n : 0; total += n; }
+  for (int q = 0; q * MB < c; q++) {
+    device int* o = plan + (size_t)(base + q) * W;
+    o[0] = e;
+#pragma unroll
+    for (int m = 0; m < MB; m++) o[1 + m] = q * MB + m < c ? mem[q * MB + m] : -1;
+  }
+  for (int sl = total + (int)tid; sl < np; sl += NT) plan[(size_t)sl * W] = -1;
+}
+
 // ---- launch 2: gate/up SwiGLU. Two slot modes:
 // PICK (the default; TF's pick form, every B): slot z < R * TOPK is row z / TOPK's pick z % TOPK; slot R * TOPK + r is
 //   row r's shared expert. Simdgroup 0 of each threadgroup replays the row's top-k from the logits (route_row) and
@@ -403,6 +435,15 @@ kernel void m1_gu(device const bfloat* x [[buffer(0)]], device const bfloat* xs 
     e = ridx[z];
 #pragma unroll
     for (int m = 0; m < MAXB; m++) { rows[m] = m == 0 ? z / C::TOPK : -1; ks[m] = m == 0 ? z % C::TOPK : -1; }
+  } else if (MODE == 4) {  // unique-expert slots (m1_plan4): one weight read for up to MAXB member picks
+    device const int* ps = plan + (size_t)z * (1 + MAXB);
+    e = ps[0];
+#pragma unroll
+    for (int m = 0; m < MAXB; m++) {
+      const int zz = e < 0 ? -1 : ps[1 + m];
+      rows[m] = zz < 0 ? -1 : zz / C::TOPK;
+      ks[m] = zz < 0 ? -1 : zz % C::TOPK;
+    }
   } else if (PICK) {
     const int r = z / C::TOPK, k = z % C::TOPK;
     if (sg == 0) {
@@ -502,7 +543,16 @@ kernel void m1_dn(device const bfloat* act [[buffer(0)]], device const bfloat* a
   }
   if (n0 >= C::DO) return;
   int e;
-  if (PICK) {
+  if (MODE == 4) {  // unique-expert slots (m1_plan4)
+    device const int* ps = plan + (size_t)z * (1 + MAXB);
+    e = ps[0];
+#pragma unroll
+    for (int m = 0; m < MAXB; m++) {
+      const int zz = e < 0 ? -1 : ps[1 + m];
+      rows[m] = zz < 0 ? -1 : zz / C::TOPK;
+      ks[m] = zz < 0 ? -1 : zz % C::TOPK;
+    }
+  } else if (PICK) {
 #pragma unroll
     for (int m = 0; m < MAXB; m++) { rows[m] = m == 0 ? z / C::TOPK : -1; ks[m] = m == 0 ? z % C::TOPK : -1; }
     e = ridx[z];
@@ -669,6 +719,25 @@ M1_SHR(CfgG5J, g5j)
   M1_PFS(CF, cf, 8, 2) M1_PFS(CF, cf, 4, 2) M1_PFS(CF, cf, 8, 4) M1_PFS(CF, cf, 1, 2) M1_PFS(CF, cf, 2, 2) M1_PFS(CF, cf, 1, 4)
 M1_SWEEP(CfgG5P, g5p)
 M1_SWEEP(CfgG5J, g5j)
+// Unique-expert slots (refactor P21): m1_plan4_<cfg>_b<MB>, m1_gu_<cfg>_n8_r2_b<MB>_pu, m1_dn_<cfg>_n<NS>_r2_b<MB>_pu.
+#define M1_UQ(CF, cf, MB)                                                                                                  \
+  template [[host_name("m1_plan4_" #cf "_b" #MB)]] kernel void m1_plan4<CF, MB>(device const int*, device int*,          \
+      constant M1PlanArgs&, uint);                                                                                       \
+  template [[host_name("m1_gu_" #cf "_n8_r2_b" #MB "_pu")]] kernel void m1_gu<CF, 8, 2, MB, 4>(                          \
+      device const bfloat*, device const bfloat*, device const uchar*, device const bfloat*, device const bfloat*,      \
+      device const uchar*, device const bfloat*, device const bfloat*, device const uchar*, device const bfloat*,       \
+      device const bfloat*, device const uchar*, device const bfloat*, device const bfloat*, device const float*,       \
+      device const float*, device const int*, device int*, device float*, device float*, device bfloat*, device bfloat*, \
+      constant M1Args&, uint2, uint, uint);                                                                            \
+  template [[host_name("m1_dn_" #cf "_n1_r2_b" #MB "_pu")]] kernel void m1_dn<CF, 1, 2, MB, 4>(                          \
+      device const bfloat*, device const bfloat*, device const uchar*, device const bfloat*, device const bfloat*,      \
+      device const uchar*, device const bfloat*, device const bfloat*, device const int*, device const int*,            \
+      device bfloat*, device bfloat*, constant M1Args&, uint2, uint, uint);                                             \
+  template [[host_name("m1_dn_" #cf "_n2_r2_b" #MB "_pu")]] kernel void m1_dn<CF, 2, 2, MB, 4>(                          \
+      device const bfloat*, device const bfloat*, device const uchar*, device const bfloat*, device const bfloat*,      \
+      device const uchar*, device const bfloat*, device const bfloat*, device const int*, device const int*,            \
+      device bfloat*, device bfloat*, constant M1Args&, uint2, uint, uint);
+M1_UQ(CfgG5P, g5p, 2) M1_UQ(CfgG5P, g5p, 4) M1_UQ(CfgG5J, g5j, 2) M1_UQ(CfgG5J, g5j, 4)
 // #67: GLM-5.3-Flash's fp32 router stored bf16 (every value bf16-exact): m1_logits_<cfg>_s<S>_b<B>h
 #define M1_LOGH(CF, cf, S, B)                                                                                              \
   template [[host_name("m1_logits_" #cf "_s" #S "_b" #B "h")]] kernel void m1_logits<CF, S, B, WT_F32H>(                \

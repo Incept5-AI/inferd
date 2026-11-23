@@ -343,7 +343,7 @@ struct G5Engine {
            acc = sb((size_t)R * D * 4), ridx = sb((size_t)R * K * 4), rw = sb((size_t)R * K * 4),
            xg = sb((size_t)R * K * D * 2), yg = sb((size_t)R * K * D * 2), rows = sb((size_t)R * K * 4),
            wts = sb((size_t)R * K * 4), gg = sb((size_t)R * K * MI * 2), ug = sb((size_t)R * K * MI * 2),
-           ag = sb((size_t)R * K * MI * 2), plan = sb(gpu_moe ? (1 + 2 * (size_t)R * K + (size_t)R * K * R) * 4 : 16);  // decode-sized steps only
+           ag = sb((size_t)R * K * MI * 2), plan = sb(gpu_moe ? std::max<size_t>(1 + 2 * (size_t)R * K + (size_t)R * K * R, (size_t)R * K * 5) * 4 : 16);  // decode-sized steps only (m1_plan4: R * K slots of 1 + MB ints)
     auto rmsnorm = [&](Enc& e, const BufRef& in, const BufRef& w, const BufRef& out, int n, int Dn) {
       G5Args a{n, Dn, 0, 0, Dn, m.eps};
       e.k("g5_rmsnorm").buf(0, in).buf(1, w).buf(2, out).args(3, a);
@@ -674,16 +674,29 @@ struct G5Engine {
             e.k(nm).buf(0, rlog).buf(1, y.ebias).buf(2, ridx).buf(3, rw).buf(4, rw).args(5, ma);
             e.groups(S3(R), S3(256));
           }
-          const int gn = shr ? 8 : hp.gu_n, gr = shr ? 2 : hp.gu_r, dn_n = shr ? 1 : hp.dn_n, dn_r = shr ? 2 : hp.dn_r;
+          // P21 (G5_M1_UNIQ = members a slot, 2 or 4; same bits): steps of >= G5_M1_UNIQ_MINR rows read each expert once
+          // for the rows that picked it (m1_plan4 slots from ridx) instead of once per pick.
+          const int uq_mb = hp.uq, uq_minr = hp.uqr;  // (G5_SHAPE's uq / uqr override the knobs: one-process sweeps)
+          const bool uq = (uq_mb == 2 || uq_mb == 4) && rr && !shr && R >= uq_minr && R <= 64 && K == 8;
+          if (uq) {
+            struct { int R, pad; } pa{R, 0};
+            snprintf(nm, sizeof nm, "m1_plan4_%s_b%d", m1cfg, uq_mb);
+            e.k(nm).buf(0, ridx).buf(1, plan).args(2, pa);
+            e.groups(S3(1), S3(512));
+          }
+          const int gn = shr || uq ? 8 : hp.gu_n, gr = shr || uq ? 2 : hp.gu_r, dn_n = shr ? 1 : uq ? hp.dn_n <= 2 ? hp.dn_n : 1 : hp.dn_n,
+                    dn_r = shr || uq ? 2 : hp.dn_r;
           snprintf(nm, sizeof nm, "m1_gu_%s_n%d_r%d_b1_p%s%s", m1cfg, gn, gr, rr ? "x" : "r", shr ? "s" : "");  // slots: R x 8 picks, then the shared expert(s)
-          if (!shr && hp.gup) snprintf(nm + strlen(nm), sizeof nm - strlen(nm), "_f%d", hp.gup);
+          if (uq) snprintf(nm, sizeof nm, "m1_gu_%s_n8_r2_b%d_pu", m1cfg, uq_mb);
+          else if (!shr && hp.gup) snprintf(nm + strlen(nm), sizeof nm - strlen(nm), "_f%d", hp.gup);
           e.k(nm).buf(0, xn).buf(1, xn).buf(2, y.sw_gate.q.wq).buf(3, y.sw_gate.q.s).buf(4, y.sw_gate.q.b)
               .buf(5, y.sw_up.q.wq).buf(6, y.sw_up.q.s).buf(7, y.sw_up.q.b).buf(8, y.gate.q.wq).buf(9, y.gate.q.s)
               .buf(10, y.gate.q.b).buf(11, y.up.q.wq).buf(12, y.up.q.s).buf(13, y.up.q.b).buf(14, rlog)
               .buf(15, y.ebias).buf(16, plan).buf(17, ridx).buf(18, rw).buf(19, rw).buf(20, ag).buf(21, act).args(22, ma);
           e.groups(S3((MI + gn * gr - 1) / (gn * gr), nsl), S3(32 * gn));
           snprintf(nm, sizeof nm, "m1_dn_%s_n%d_r%d_b1_pk%s", m1cfg, dn_n, dn_r, shr ? "s" : "");
-          if (!shr && hp.dnp) snprintf(nm + strlen(nm), sizeof nm - strlen(nm), "_f%d", hp.dnp);
+          if (uq) snprintf(nm, sizeof nm, "m1_dn_%s_n%d_r2_b%d_pu", m1cfg, dn_n, uq_mb);
+          else if (!shr && hp.dnp) snprintf(nm + strlen(nm), sizeof nm - strlen(nm), "_f%d", hp.dnp);
           e.k(nm).buf(0, ag).buf(1, act).buf(2, y.sw_down.q.wq).buf(3, y.sw_down.q.s).buf(4, y.sw_down.q.b)
               .buf(5, y.down.q.wq).buf(6, y.down.q.s).buf(7, y.down.q.b).buf(8, plan).buf(9, ridx).buf(10, yg)
               .buf(11, sh).args(12, ma);
