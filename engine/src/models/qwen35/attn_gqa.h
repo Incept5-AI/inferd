@@ -254,10 +254,14 @@ inline void Qwen35::encode_attn(Enc& e, Layer& ly, int T, int S, AttnArgs& aa) {
       static const char* const kIx[2][4] = {{"qsa_ix_h1", "qsa_ix_h2", "qsa_ix_h3", "qsa_ix_h4"},
                                             {"qsa_ix_h1_kv8", "qsa_ix_h2_kv8", "qsa_ix_h3_kv8", "qsa_ix_h4_kv8"}};
       struct { int K, ratio, dense_end; } aq{cfg.qsa_topk, cfg.qsa_ratio, 0};
-      e.k(kIx[kv8][qsa_ix_hpt - 1]).buf(0, qbuf).buf(1, kc[ly.idx]).buf(2, vc[ly.idx]).buf(3, io.block_table).buf(4, pos)
+      e.k(qsa_ix == 2 ? "qsa_nx" : kIx[kv8][qsa_ix_hpt - 1]).buf(0, qbuf).buf(1, kc[ly.idx]).buf(2, vc[ly.idx]).buf(3, io.block_table).buf(4, pos)
           .buf(5, io.tseq).buf(6, attn_part).args(7, qa).buf(8, qsa_ixrows).buf(9, ks[ly.idx]).buf(10, vs[ly.idx])
           .buf(11, qsa_sel).args(12, aq);
-      e.groups(S3(cfg.hq / qsa_ix_hpt, qsa_nix), S3(1024));
+      if (qsa_ix == 2) {  // qsa_nx: the same bindings (it reads no KV scales), one threadgroup per (row, kv head)
+        e.groups(S3(qsa_nix, ly.hkv), S3(64));
+      } else {
+        e.groups(S3(cfg.hq / qsa_ix_hpt, qsa_nix), S3(1024));
+      }
     }
     if (n_row1 && on("row1")) {  // FN_ATTN_ROW1: one-row sequences, attention + combine + gate in one launch
       static const char* const kR1[2][4] = {{"attn_row1_h1", "attn_row1_h2", "attn_row1_h3", "attn_row1_h4"},

@@ -27,3 +27,15 @@ tarball, studio:~/.venvs/omlx080) on 2026-11-20, branch dsv41:
                          omlx_glm_dsa_indexer_scores_nax, which oMLX's DeepSeek V4.1 prefill uses), verbatim. Changed:
                          parameters from a struct; masked keys are always -inf.
 Both files carry a notice saying so (Apache-2.0 4(b)).
+
+Adapted from oMLX 0.8.2 (Apache License 2.0, the same licence text as LICENSE here; installed from its release
+wheel, studio:~/.venvs/omlx082) on 2026-11-23, branch fn-decode2:
+  kernels/model/qsa_nx.metal <- omlx/patches/mlx_vlm_qwen4_exp_compat/vendor/mlx_vlm/models/qwen4_exp/qsa_nax.py:
+                         _ATTN_SOURCE (the body of omlx_qwen4_qsa_nax_query_attention). Taken: the kernel's whole
+                         organisation (one 64-thread threadgroup per (query, kv head), 12 heads in one 16-row
+                         tensor-unit tile, two simdgroups splitting the head dim, 32 keys per step from the query's
+                         own selection, fp16 hi + lo probability pieces, the per-lane head-dim permutation).
+                         Changed: inferd's layouts (queries [T][Hq][D] through a row list; paged K / V head planes
+                         through the block table; qsa_select's selection; K from the arguments) and the output
+                         (attn_combine's partial format in split 0, the other splits marked empty) instead of the
+                         normalised bf16 store. The file carries a notice saying so (Apache-2.0 4(b)).

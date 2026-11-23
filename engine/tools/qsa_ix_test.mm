@@ -181,6 +181,46 @@ int main(int argc, char** argv) {
       printf("2b. the two passes' queries differ (earlier layers' attention bits moved them): the paths are compared through their references only\n");
     }
 
+    // 1n / 4n. qsa_nx (QSA_IX=2, tensor units; bf16 KV on NAX GPUs): against its fp64 reference, a repeat, and alone on a
+    // row subset with another split count.
+    const bool has_nx = !m.kv8 && g.nax;
+    Snap nx;
+    if (has_nx) {
+      nx = pass(2, 1);
+      const Err en = ref_err(nx);
+      const bool okn = en.e <= 2e-3 * en.omax;
+      printf("1n. qsa_nx vs its fp64 reference: max abs %.3g (max |out| %.3g, rel %.2g) %s\n", en.e, en.omax, en.e / en.omax, okn ? "OK" : "FAIL");
+      Snap nx2 = pass(2, 1);
+      const bool rep = nx2.part.size() == nx.part.size() && !memcmp(nx2.part.data(), nx.part.data(), nx.part.size() * 4);
+      std::vector<int> sub;
+      for (int i = nsp - 1; i >= 0; i -= 5) sub.push_back(srows[i]);
+      const int S2 = 3;
+      BufRef rows2 = g.alloc(sub.size() * 4), part2 = g.alloc((size_t)Tn * Hq * S2 * stride * 4);
+      memcpy(rows2.ptr<int>(), sub.data(), sub.size() * 4);
+      memset(part2.ptr<float>(), 0x55, (size_t)Tn * Hq * S2 * stride * 4);
+      GqaArgs qa{Tn, Hq, last->hkv, D, m.max_blocks, S2, 0, last->proj, scale, 1, 0, m.kv_ns(), last->window, last->gated};
+      struct { int K, ratio, dense_end; } aq{K, ratio, 0};
+      id<MTLCommandBuffer> cb = [g.queue commandBuffer];
+      Enc e(g, cb);
+      e.k("qsa_nx").buf(0, m.qbuf).buf(1, m.kc[last->idx]).buf(2, m.vc[last->idx]).buf(3, m.io.block_table).buf(4, m.io.pos)
+          .buf(5, m.io.tseq).buf(6, part2).args(7, qa).buf(8, rows2).buf(11, m.qsa_sel).args(12, aq);
+      e.groups(S3((int)sub.size(), last->hkv), S3(64));
+      e.end();
+      [cb commit];
+      [cb waitUntilCompleted];
+      bool same = true, empty = true;
+      for (int t : sub)
+        for (int h = 0; h < Hq; h++) {
+          const float* a = &nx2.part[((size_t)t * Hq + h) * nx2.splits * stride];
+          const float* b = part2.ptr<float>() + ((size_t)t * Hq + h) * S2 * stride;
+          same &= !memcmp(a, b, stride * 4);
+          for (int z = 1; z < S2; z++) empty &= b[z * stride + D] == -INFINITY && b[z * stride + D + 1] == 0.f;
+        }
+      printf("4n. qsa_nx: repeat %s; alone on %zu of %d rows (reversed), %d splits vs the full step: rows' bytes %s, other splits %s\n",
+             rep ? "byte-identical OK" : "DIFFERS FAIL", sub.size(), nsp, S2, same ? "identical OK" : "DIFFER FAIL", empty ? "empty OK" : "NOT EMPTY FAIL");
+      fails += !okn + !rep + !same + !empty;
+    }
+
     // 3. HPT and repeat: byte-identical partials (split 0 and the empty marks)
     for (int hpt : {1, 2, 3, 4}) {
       if (GQ % hpt) continue;
@@ -263,6 +303,7 @@ int main(int argc, char** argv) {
         }
         bool hsame = true;
         for (auto& v : got) hsame &= v == got[0];
+
         double emax = 0, omax = 0;
         size_t n = 0, exact = 0, bad = 0;
         std::vector<double> ref(D);
@@ -303,7 +344,7 @@ int main(int argc, char** argv) {
               exact += want == have;
               omax = std::max(omax, std::fabs(a));
               emax = std::max(emax, std::fabs(a - b));
-              bad += std::fabs(a - b) > 0.01 * std::fabs(a) + 1e-6;  // two bf16 steps (rounded twice)
+              bad += std::fabs(a - b) > 0.016 * std::fabs(a) + 1e-6;  // two bf16 steps (a bf16 step is up to 0.78% of the value; rounded twice)
             }
           }
         }
@@ -338,12 +379,20 @@ int main(int argc, char** argv) {
       const size_t aa = std::max_element(tile.logits.begin(), tile.logits.end()) - tile.logits.begin();
       const size_t ab = std::max_element(ix1.logits.begin(), ix1.logits.end()) - ix1.logits.begin();
       printf("5. last-row logits, qsa_ix vs tiles: max abs %.4g, KL(tiles || ix) %.3g, argmax %zu / %zu (%s)\n", mabs, kl, aa, ab, aa == ab ? "same" : "DIFFERENT");
+      if (has_nx) {
+        const auto ln = lsm(nx.logits);
+        double kln = 0, mn = 0;
+        for (size_t i = 0; i < la.size(); i++) { kln += std::exp(la[i]) * (la[i] - ln[i]); mn = std::max(mn, (double)std::fabs(tile.logits[i] - nx.logits[i])); }
+        const size_t an = std::max_element(nx.logits.begin(), nx.logits.end()) - nx.logits.begin();
+        printf("5n. last-row logits, qsa_nx vs tiles: max abs %.4g, KL(tiles || nx) %.3g, argmax %zu / %zu (%s)\n", mn, kln, aa, an, aa == an ? "same" : "DIFFERENT");
+      }
     }
     if (const char* tv = getenv("QSA_IX_TIME")) {
       lite = true;
       for (int r = 0; r < atoi(tv); r++) {
         printf("time round %d (L %d chunk %d, GPU s): tiles %.3f", r, L, chunk, pass(0, 1).gpu);
-        for (int hpt : {1, 2, 3, 4}) if (GQ % hpt == 0) printf("  ix_h%d %.3f", hpt, pass(1, hpt).gpu);
+        for (int hpt : {1, 2, 3, 4}) if (GQ % hpt == 0 && (hpt == 2 || !getenv("QSA_IX_TIME_FEW"))) printf("  ix_h%d %.3f", hpt, pass(1, hpt).gpu);
+        if (has_nx) printf("  nx %.3f", pass(2, 1).gpu);
         printf("\n");
       }
     }

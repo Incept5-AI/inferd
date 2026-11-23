@@ -63,10 +63,11 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   int moe_dn_hb = 8;  // MOE_DN_HB (moe_dn2b), re-read by knobs() (BENCH_VARIANTS)
   bool ix_ok = false, row1_ok = false;
   void knobs_ix() {
-    qsa_ix = ix_ok && knob::i(KN::QSA_IX);
+    qsa_ix = ix_ok ? knob::i(KN::QSA_IX) : 0;        // 1 qsa_ix (scalar, exact class), 2 qsa_nx (tensor units)
     fn_row1 = row1_ok && knob::i(KN::FN_ATTN_ROW1);
+    if (kv8 || !g.nax) qsa_ix = std::min(qsa_ix, 1);  // qsa_nx: bf16 KV, NAX GPUs
     qsa_ix_hpt = knob::i(KN::QSA_IX_HPT);
-    if ((qsa_ix || fn_row1) && (cfg.hq / cfg.hkv) % qsa_ix_hpt) { fprintf(stderr, "QSA_IX_HPT=%d does not divide %d heads per kv head\n", qsa_ix_hpt, cfg.hq / cfg.hkv); exit(1); }
+    if ((qsa_ix == 1 || fn_row1) && (cfg.hq / cfg.hkv) % qsa_ix_hpt) { fprintf(stderr, "QSA_IX_HPT=%d does not divide %d heads per kv head\n", qsa_ix_hpt, cfg.hq / cfg.hkv); exit(1); }
   }
   void knobs() {
     knobs_ix();

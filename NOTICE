@@ -18,6 +18,9 @@ conversion, from omlx/patches/m5_gather_qmm_a8.py) and engine/kernels/attn/dsatt
 sparse attention, from omlx/patches/deepseek_v4/sparse_attention_nax.py, and the tensor-unit indexer scorer
 ds_index_nax, from omlx/patches/glm_moe_dsa/indexer_nax.py). Copyright 2025 oMLX contributors, Apache License 2.0
 (oMLX's own licence; DeepSeek's MIT licence covers only the model code oMLX vendors, none of which is copied here).
+engine/kernels/model/qsa_nx.metal (Flash-Next's tensor-unit QSA prefill attention) is a modified adaptation of oMLX
+0.8.2's omlx_qwen4_qsa_nax_query_attention (omlx/patches/mlx_vlm_qwen4_exp_compat/vendor/mlx_vlm/models/qwen4_exp/
+qsa_nax.py), under the same licence.
 Each file states its source and changes.
 
 It includes code adapted from mlx-lm (https://github.com/ml-explore/mlx-lm), Copyright © 2023 Apple Inc., licensed under
