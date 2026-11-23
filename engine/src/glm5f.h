@@ -167,7 +167,14 @@ inline BufRef load_f32_as_b16(Gpu& g, const Checkpoint& ck, const std::string& n
 // Wl[j][b][lane][8] = W[j][lane + 32 * (8 * b + i)], for g5_mm_raw_lm (each lane sums the same products in the same
 // order as g5_mm_raw; a simdgroup reads 512 contiguous bytes a block instead of 64). Needs D % 256 == 0.
 inline bool g5_igate_lm(int D) { static const bool on = knob::i(KN::G5_IGATE_LM); return on && D % 256 == 0; }
-inline const char* g5_mm_raw_k(int D) { return g5_igate_lm(D) ? "g5_mm_raw_lm" : "g5_mm_raw"; }
+inline int g5_mm_raw_nj(int D) {  // gate rows a simdgroup: 1, or G5_IGATE_LM = 2 / 4
+  static const int k = knob::i(KN::G5_IGATE_LM);
+  return g5_igate_lm(D) && (k == 2 || k == 4) ? k : 1;
+}
+inline const char* g5_mm_raw_k(int D) {
+  const int nj = g5_mm_raw_nj(D);
+  return !g5_igate_lm(D) ? "g5_mm_raw" : nj == 4 ? "g5_mm_raw_lm4" : nj == 2 ? "g5_mm_raw_lm2" : "g5_mm_raw_lm";
+}
 inline void g5_lane_major(BufRef b, int H, int D) {
   uint16_t* h = b.ptr<uint16_t>();
   std::vector<uint16_t> row(D);
@@ -620,7 +627,7 @@ struct Glm5Flash {
             e.groups(S3(T), S3(32));
             G5Args ga{T, D, 128, 0, 0, 0};
             e.k(g5_mm_raw_k(D)).buf(0, xn).buf(1, y.igate).buf(2, igs).args(3, ga);
-            e.groups(S3(128, T), S3(32));
+            e.groups(S3(128 / g5_mm_raw_nj(D), T), S3(32));
             G5Args pa{T, 128, 0, NP, 0, 0};
             e.k("g5_pool").buf(0, ikn).buf(1, igs).buf(2, y.iape).buf(3, ipool).args(4, pa);
             e.threads(S3(128, NP), S3(128));

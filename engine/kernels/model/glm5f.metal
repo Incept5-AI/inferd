@@ -320,6 +320,36 @@ kernel void g5_mm_raw_lm(device const bfloat* x [[buffer(0)]], device const bflo
   v = simd_sum(v);
   if (lane == 0) out[(size_t)t * a.H + j] = bfloat(v);
 }
+// g5_mm_raw_lm with NJ outputs a simdgroup (G5_IGATE_LM = 2 / 4; the rest of the studio-512 gap): each x value is read
+// once for NJ gate rows; every output's lane sum keeps g5_mm_raw_lm's products in the same order, then the same simd_sum.
+template <int NJ>
+kernel void g5_mm_raw_lmj(device const bfloat* x [[buffer(0)]], device const bfloat* Wl [[buffer(1)]],
+                          device bfloat* out [[buffer(2)]], constant G5Args& a [[buffer(3)]],
+                          uint2 gid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+  const int j0 = gid.x * NJ, t = gid.y, nb = a.D / 256;
+  device const bfloat* xr = x + (size_t)t * a.D + lane;
+  device const bfloat4* w = (device const bfloat4*)(Wl + (size_t)j0 * a.D) + 2 * lane;
+  const size_t js = (size_t)a.D / 4;  // one gate row in bfloat4
+  float v[NJ];
+  for (int jj = 0; jj < NJ; jj++) v[jj] = 0.f;
+  for (int b = 0; b < nb; b++) {
+    float xv[8];
+    for (int i = 0; i < 8; i++) xv[i] = float(xr[(8 * b + i) * 32]);
+    for (int jj = 0; jj < NJ; jj++) {
+      const bfloat4 w0 = w[jj * js + 64 * b], w1 = w[jj * js + 64 * b + 1];
+      for (int i = 0; i < 4; i++) v[jj] += xv[i] * float(w0[i]);
+      for (int i = 0; i < 4; i++) v[jj] += xv[4 + i] * float(w1[i]);
+    }
+  }
+  for (int jj = 0; jj < NJ; jj++) {
+    const float s = simd_sum(v[jj]);
+    if (lane == 0) out[(size_t)t * a.H + j0 + jj] = bfloat(s);
+  }
+}
+template [[host_name("g5_mm_raw_lm2")]] kernel void g5_mm_raw_lmj<2>(device const bfloat*, device const bfloat*,
+    device bfloat*, constant G5Args&, uint2, uint);
+template [[host_name("g5_mm_raw_lm4")]] kernel void g5_mm_raw_lmj<4>(device const bfloat*, device const bfloat*,
+    device bfloat*, constant G5Args&, uint2, uint);
 // Pooled index keys: pool[p][i] = bf16(sum_r softmax_r(g[4p+r][i] + ape[r][i]) * k[4p+r][i]), a.n = pools.
 kernel void g5_pool(device const bfloat* k [[buffer(0)]], device const bfloat* g [[buffer(1)]],
                     device const float* ape [[buffer(2)]], device bfloat* pool [[buffer(3)]],
@@ -586,6 +616,63 @@ kernel void g5_mla_norms(device const bfloat* qa [[buffer(0)]], device const bfl
     }
   } else if (tid < 128) {
     igc[crow * 128 + tid] = igs[(size_t)t * 128 + tid];
+  }
+}
+// g5_mla_norms with the index gate folded in (G5_IGATE_FUSE=1, needs G5_IGATE_LM's lane-major gate; the rest of the
+// studio-512 gap: one launch fewer a MLA layer): grid (R, 19); parts 0..2 as g5_mla_norms, parts 3..18 compute the 128
+// gate outputs of the row (8 a threadgroup, one a simdgroup) exactly as g5_mm_raw_lm and write them to the gate cache.
+kernel void g5_mla_norms_g(device const bfloat* qa [[buffer(0)]], device const bfloat* wqa [[buffer(1)]],
+                         device bfloat* qan [[buffer(2)]], device const bfloat* kva [[buffer(3)]],
+                         device const bfloat* wkv [[buffer(4)]], device bfloat* lat [[buffer(5)]],
+                         device const bfloat* ikr [[buffer(6)]], device const bfloat* ikw [[buffer(7)]],
+                         device const bfloat* ikb [[buffer(8)]], device bfloat* ikc [[buffer(9)]],
+                         device const bfloat* x [[buffer(10)]], device bfloat* igc [[buffer(11)]],
+                         device const int* rs [[buffer(12)]], device const int* rp [[buffer(13)]],
+                         device const G5Seq* sq [[buffer(14)]], constant G5Mn& a [[buffer(15)]],
+                           device const bfloat* Wl [[buffer(16)]], constant int& Dm [[buffer(17)]],
+                         uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                         uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+  const int t = tg.x, part = tg.y;
+  const size_t crow = (size_t)sq[rs[t]].slot * a.cap + rp[t];
+  if (part <= 1) {
+    threadgroup float red[8];
+    const int D = part == 0 ? a.qlora : a.kv;
+    device const bfloat* xr = (part == 0 ? qa : kva) + (size_t)t * D;
+    device const bfloat* w = part == 0 ? wqa : wkv;
+    device bfloat* out = part == 0 ? qan + (size_t)t * D : lat + crow * D;
+    float ss = 0.f;
+    for (int i = tid; i < D; i += 256) { float v = float(xr[i]); ss += v * v; }
+    ss = simd_sum(ss);
+    if (lane == 0) red[sg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot = 0.f;
+    for (int s = 0; s < 8; s++) tot += red[s];
+    const float r = rsqrt(tot / D + a.eps);
+    for (int i = tid; i < D; i += 256) out[i] = bfloat(float(w[i]) * float(bfloat(float(xr[i]) * r)));
+  } else if (part == 2) {
+    if (sg != 0) return;
+    float v[4], s = 0.f;
+    for (int i = 0; i < 4; i++) { v[i] = float(ikr[(size_t)t * 128 + lane * 4 + i]); s += v[i]; }
+    const float mean = simd_sum(s) / 128.f;
+    float ss = 0.f;
+    for (int i = 0; i < 4; i++) { v[i] -= mean; ss += v[i] * v[i]; }
+    const float r = rsqrt(simd_sum(ss) / 128.f + 1e-6f);
+    for (int i = 0; i < 4; i++) {
+      int d = lane * 4 + i;
+      ikc[crow * 128 + d] = bfloat(v[i] * r * float(ikw[d]) + float(ikb[d]));
+    }
+  } else {  // parts 3..18: gate rows j = 8 (part - 3) + sg, g5_mm_raw_lm's lane sums in its order, then the same simd_sum
+    const int j = 8 * (part - 3) + (int)sg, nb = Dm / 256;
+    device const bfloat* xr = x + (size_t)t * Dm + lane;
+    device const bfloat4* w = (device const bfloat4*)(Wl + (size_t)j * Dm) + 2 * lane;
+    float v = 0.f;
+    for (int b = 0; b < nb; b++) {
+      const bfloat4 w0 = w[64 * b], w1 = w[64 * b + 1];
+      for (int i = 0; i < 4; i++) v += float(xr[(8 * b + i) * 32]) * float(w0[i]);
+      for (int i = 0; i < 4; i++) v += float(xr[(8 * b + 4 + i) * 32]) * float(w1[i]);
+    }
+    v = simd_sum(v);
+    if (lane == 0) igc[crow * 128 + j] = bfloat(v);
   }
 }
 // Pools for the windows completed this step: p in [floor(p0 / 4), floor((p0 + n) / 4)), from the slot's index-key and

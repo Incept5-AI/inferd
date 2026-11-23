@@ -497,15 +497,17 @@ struct G5Engine {
           G5Args gm{R, D, 128, 0, 0, 0};
           if (mla_norms && R <= FR) {  // P19k: the norms and the three cache writes in one launch
             if (!xs) { m.mm(e, xn, y.kv_a.q, kva, R); m.mm(e, xn, y.ik.q, ikr, R); }
-            if (on("mmraw")) {
+            static const bool gfuse = knob::i(KN::G5_IGATE_FUSE) && g5_igate_lm(D) && g5_mm_raw_nj(D) == 1;
+            if (on("mmraw") && !gfuse) {
               e.k(g5_mm_raw_k(D)).buf(0, xn).buf(1, y.igate).buf(2, igs).args(3, gm);
-              e.groups(S3(128, R), S3(32));
+              e.groups(S3(128 / g5_mm_raw_nj(D), R), S3(32));
             }
             const G5Mn na{m.qlora, kv, cap, m.eps};
-            e.k("g5_mla_norms").buf(0, qa).buf(1, y.q_a_norm).buf(2, qan).buf(3, kva).buf(4, y.kv_a_norm).buf(5, lat[li])
-                .buf(6, ikr).buf(7, y.ik_w).buf(8, y.ik_b).buf(9, ikc[li]).buf(10, igs).buf(11, igc[li]).buf(12, rs)
-                .buf(13, rp).buf(14, sq).args(15, na);
-            e.groups(S3(R, 4), S3(256));
+            e.k(gfuse ? "g5_mla_norms_g" : "g5_mla_norms").buf(0, qa).buf(1, y.q_a_norm).buf(2, qan).buf(3, kva)
+                .buf(4, y.kv_a_norm).buf(5, lat[li]).buf(6, ikr).buf(7, y.ik_w).buf(8, y.ik_b).buf(9, ikc[li])
+                .buf(10, gfuse ? xn : igs).buf(11, igc[li]).buf(12, rs).buf(13, rp).buf(14, sq).args(15, na);
+            if (gfuse) e.buf(16, y.igate).args(17, D);
+            e.groups(S3(R, gfuse ? 19 : 4), S3(256));
             if (qs) {
               const BufRef outs[2] = {qb, iqb};
               enc_seg(e, qr_st[li], qan, outs, R);
@@ -525,7 +527,7 @@ struct G5Engine {
           e.k("g5_layernorm128").buf(0, ikr).buf(1, y.ik_w).buf(2, y.ik_b).buf(3, ikn);
           e.groups(S3(R), S3(32));
           e.k(g5_mm_raw_k(D)).buf(0, xn).buf(1, y.igate).buf(2, igs).args(3, gm);
-          e.groups(S3(128, R), S3(32));
+          e.groups(S3(128 / g5_mm_raw_nj(D), R), S3(32));
           e.k("g5s_cache_put").buf(0, ikn).buf(1, ikc[li]).buf(2, rs).buf(3, rp).buf(4, sq).args(5, st).args(6, W128);
           e.threads(S3(128, R), S3(128));
           e.k("g5s_cache_put").buf(0, igs).buf(1, igc[li]).buf(2, rs).buf(3, rp).buf(4, sq).args(5, st).args(6, W128);
