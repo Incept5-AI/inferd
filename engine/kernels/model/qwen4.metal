@@ -486,9 +486,6 @@ kernel void hc_nd(device const bfloat* hx [[buffer(0)]], device const bfloat* br
 template [[host_name("hc_nd8")]] kernel void hc_nd<8>(device const bfloat*, device const bfloat*, device const float*,
     device const bfloat*, device const uchar*, device const bfloat*, device const bfloat*, device bfloat*, device float*,
     constant HcNdArgs&, uint3, uint, uint, uint);
-template [[host_name("hc_nd4")]] kernel void hc_nd<4>(device const bfloat*, device const bfloat*, device const float*,
-    device const bfloat*, device const uchar*, device const bfloat*, device const bfloat*, device bfloat*, device float*,
-    constant HcNdArgs&, uint3, uint, uint, uint);
 
 // Launch 2: mix[j] = silu(bf16(bf16(sum_s parts[t, s, j]) / hc)) for j < R in threadgroup memory; threadgroup 0 also
 // writes the new injection weights inj_new[t, i] = 2 sigmoid(.) of rows R + i (inject). Then, one simdgroup per h,
@@ -550,9 +547,6 @@ kernel void hc_um(device const float* parts [[buffer(0)]], device const uchar* W
 template [[host_name("hc_um8")]] kernel void hc_um<8>(device const float*, device const uchar*, device const bfloat*,
     device const bfloat*, device const bfloat*, device bfloat*, device float*, device bfloat*, device const bfloat*,
     device const float*, constant HcUmArgs&, uint2, uint, uint, uint);
-template [[host_name("hc_um4")]] kernel void hc_um<4>(device const float*, device const uchar*, device const bfloat*,
-    device const bfloat*, device const bfloat*, device bfloat*, device float*, device bfloat*, device const bfloat*,
-    device const float*, constant HcUmArgs&, uint2, uint, uint, uint);
 #define HC_RPS_INST(B, R)                                                                                            \
   template [[host_name("hc_nd" #B "_r" #R)]] kernel void hc_nd<B, R>(device const bfloat*, device const bfloat*,       \
       device const float*, device const bfloat*, device const uchar*, device const bfloat*, device const bfloat*,      \
@@ -560,7 +554,7 @@ template [[host_name("hc_um4")]] kernel void hc_um<4>(device const float*, devic
   template [[host_name("hc_um" #B "_r" #R)]] kernel void hc_um<B, R>(device const float*, device const uchar*,         \
       device const bfloat*, device const bfloat*, device const bfloat*, device bfloat*, device float*, device bfloat*, \
       device const bfloat*, device const float*, constant HcUmArgs&, uint2, uint, uint, uint);
-HC_RPS_INST(8, 2) HC_RPS_INST(8, 4) HC_RPS_INST(4, 2) HC_RPS_INST(4, 4)
+HC_RPS_INST(8, 2) HC_RPS_INST(8, 4)
 
 
 

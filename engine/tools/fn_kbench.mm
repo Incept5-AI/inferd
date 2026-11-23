@@ -165,54 +165,12 @@ int main(int argc, char** argv) {
       }
       else if (c == "nop") { f = [&](Enc& e, Lw& l) { struct { int H, hc; } ma{32, HC};
           e.k("hc_inject").buf(0, hx).buf(1, out).buf(2, injw).args(3, ma); e.threads(S3(32, 1), S3(32)); }; bytes = 0; }
-      else if (c == "hcnd4") { f = [&](Enc& e, Lw& l) { hcnd(e, l, "hc_nd4", 1); }; bytes = hd_b * 1.125 / 2 / 1.0625; }
-      else if (c == "hcum4") { f = [&](Enc& e, Lw& l) { hcum(e, l, "hc_um4", 1); }; bytes = hu_b * 1.125 / 2 / 1.0625; }
-      else if (c == "hc4r2" || c == "hc4r4") { const int r = c.back() - '0'; f = [&, r](Enc& e, Lw& l) {
-          hcnd(e, l, r == 2 ? "hc_nd4_r2" : "hc_nd4_r4", r); hcum(e, l, r == 2 ? "hc_um4_r2" : "hc_um4_r4", r); }; bytes = (hd_b + hu_b) * 1.125 / 2 / 1.0625; }
-      else if (c == "hc4") { f = [&](Enc& e, Lw& l) { hcnd(e, l, "hc_nd4", 1); hcum(e, l, "hc_um4", 1); }; bytes = (hd_b + hu_b) * 1.125 / 2 / 1.0625; }
       else if (c == "hcndx") { f = [&](Enc& e, Lw& l) { hcnd(e, l, "hc_ndx8", 1); }; bytes = hd_b; }
       else if (c == "hcumx") { f = [&](Enc& e, Lw& l) { hcum(e, l, "hc_umx8", 1); }; bytes = hu_b; }
       else if (c == "moe") { f = [&](Enc& e, Lw& l) { router(e, l); gu2f(e, l, "moe_gu2f_4_8_r2", 2); dn(e, l, "moe_dn2_4_8", 1); }; bytes = rt_b + gu_b + dn_b; }
       else if (c == "moex") { f = [&](Enc& e, Lw& l) { router(e, l); gu2f(e, l, "moe_gu2fx_4_8_r2", 2); dn(e, l, "moe_dn2x_4_8", 1); }; bytes = rt_b + gu_b + dn_b; }
       else if (c == "hc") { f = [&](Enc& e, Lw& l) { hcnd(e, l, "hc_nd8", 1); hcum(e, l, "hc_um8", 1); }; bytes = hd_b + hu_b; }
       else if (c == "hcx") { f = [&](Enc& e, Lw& l) { hcnd(e, l, "hc_ndx8", 1); hcum(e, l, "hc_umx8", 1); }; bytes = hd_b + hu_b; }
-      else if (c == "cmphc4") {  // hc_nd4 + hc_um4 on 4-bit rows vs hc_nd8 + hc_um8 (KB_LIB_A if set) on the rows widened
-        xr0 = true;
-        int bad = 0;
-        for (int li = 0; li < NL; li++) {
-          Lw w8 = L[li];
-          w8.hdn = A((size_t)NR * K4); w8.hup = A((size_t)K4 * HL);
-          auto widen = [](BufRef src, BufRef dst, size_t n) {
-            const uint8_t* a = src.ptr<uint8_t>(); uint8_t* b = dst.ptr<uint8_t>();
-            for (size_t i = 0; i < n; i++) b[i] = (a[i / 2] >> (4 * (i & 1))) & 15;
-          };
-          widen(L[li].hdn, w8.hdn, (size_t)NR * K4); widen(L[li].hup, w8.hup, (size_t)K4 * HL);
-          std::vector<uint8_t> hx0((uint8_t*)hx.buf.contents, (uint8_t*)hx.buf.contents + hx.buf.length);
-          std::vector<BufRef> outs{hn, parts, xn, hx, injw2};
-          auto run2 = [&](Gpu& gg, Lw& l, const char* a, const char* b) {
-            for (BufRef o : outs) memset(o.buf.contents, 0, o.buf.length);
-            memcpy(hx.buf.contents, hx0.data(), hx0.size());
-            id<MTLCommandBuffer> cb = [gg.queue commandBuffer];
-            Enc e(gg, cb);
-            hcnd(e, l, a, 1); hcum(e, l, b, 1);
-            e.end(); [cb commit]; [cb waitUntilCompleted];
-            std::vector<std::vector<uint8_t>> r;
-            for (BufRef o : outs) r.emplace_back((uint8_t*)o.buf.contents, (uint8_t*)o.buf.contents + o.buf.length);
-            return r;
-          };
-          auto r8 = run2(gb ? *gb : g, w8, "hc_nd8", "hc_um8");
-          auto r4 = run2(getenv("KB_OLD4") && gb ? *gb : g, L[li], "hc_nd4", "hc_um4");
-          auto r8n = run2(g, w8, "hc_nd8", "hc_um8");
-          for (size_t o = 0; o < outs.size(); o++) {
-            if (r8[o] != r4[o]) { bad++; printf("  layer %d: output %zu 4-bit differs\n", li, o); }
-            if (r8[o] != r8n[o]) { bad++; printf("  layer %d: output %zu 8-bit new lib differs\n", li, o); }
-          }
-          memcpy(hx.buf.contents, hx0.data(), hx0.size());
-        }
-        xr0 = false;
-        printf("cmphc4: %s\n", bad ? "DIFFERS" : "identical bytes on every layer (4-bit vs widened, new vs A)");
-        continue;
-      }
       else if (c.rfind("cmp:", 0) == 0) {  // cmp:A:B
         const size_t c1 = c.find(':', 4);
         const std::string ka = c.substr(4, c1 - 4), kb = c.substr(c1 + 1);  // run A and B on every layer, compare outputs
