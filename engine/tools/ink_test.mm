@@ -101,6 +101,47 @@ int main(int argc, char** argv) {
     if (stride) { f = fopen(argv[6], "wb"); fwrite(all.data(), 4, all.size(), f); fclose(f); }
     return 0;
   }
+  if (cmd == "tfdec") {
+    // ink_test tfdec MODEL TOKS ALL.bin R STRIDE: teacher-forced DECODE steps of R rows for the many-position gate.
+    // TOKS' sequences are taken R at a time (the last group is filled up with sequences from the start, whose rows are
+    // not kept); every step holds one row per sequence of the group, all at the same position, so each position's KV
+    // and logits come from the route a step of R decode rows takes (R > INK_ROWK: NAX GEMM linears + sorted gathered
+    // experts, and the NAX head with INK_HEAD_NAX; else the fixed-order row kernels). ALL.bin has `logits`' layout:
+    // [B][T / STRIDE][V] f32, the rows of positions STRIDE-1, 2*STRIDE-1, ... (`ink_test logits ... 1 ALL.bin STRIDE`
+    // is the R = 1 case). Prints the route and the mean ms per step.
+    auto seqs = read_toks(argv[3]);
+    const int R = atoi(argv[5]), stride = atoi(argv[6]);
+    const int B = (int)seqs.size(), Tn = (int)seqs[0].size(), per = Tn / stride;
+    if (R < 1 || stride < 1) { fprintf(stderr, "tfdec: R and STRIDE must be >= 1\n"); return 1; }
+    Inkling m(g, ck, std::max(R, 8), R, R, Tn + 8);
+    const int Vu = m.cfg.Vu;
+    std::vector<float> all((size_t)B * per * Vu);
+    double t_steps = 0;
+    long n_steps = 0;
+    for (int b0 = 0; b0 < B; b0 += R) {
+      std::vector<int> sq(R), sl(R), ones(R, 1), rows(R), tok(R), pos(R);
+      for (int r = 0; r < R; r++) { sq[r] = (b0 + r) % B; sl[r] = r; rows[r] = r; m.zero_slot(r); }
+      for (int p = 0; p < Tn; p++) {
+        for (int r = 0; r < R; r++) { tok[r] = seqs[sq[r]][p]; pos[r] = p; }
+        const bool out = (p + 1) % stride == 0 && (p + 1) / stride <= per;
+        const double t1 = now();
+        m.set_step(tok, pos, ones, sl);
+        m.run(out ? rows : std::vector<int>{});
+        t_steps += now() - t1; n_steps++;
+        if (out)
+          for (int r = 0; r < R && b0 + r < B; r++)
+            memcpy(all.data() + ((size_t)(b0 + r) * per + (p + 1) / stride - 1) * Vu, m.logits.ptr<float>() + (size_t)r * Vu, (size_t)Vu * 4);
+      }
+    }
+    fprintf(stderr, "tfdec: %d sequences x %d tokens in steps of %d decode rows (rowk %d: %s; head %s), %.1f ms a step\n", B, Tn, R,
+            m.rowk, m.rowk == 0 || R <= m.rowk ? "row kernels" : "NAX route", m.head_nax && !(m.rowk == 0 || R <= m.rowk) ? "NAX" : "fixed-order",
+            1e3 * t_steps / n_steps);
+    FILE* f = fopen(argv[4], "wb");
+    if (!f) { perror(argv[4]); return 1; }
+    fwrite(all.data(), 4, all.size(), f);
+    fclose(f);
+    return 0;
+  }
   if (cmd == "gqcmp") {
     // ink_test gqcmp MODEL [GQ=42]: MLX's fp_gather_qmv vs ink_gqmv on random bf16 inputs, 64 (row, expert) pairs, for
     // layer 0 (NVFP4) and layer 20 (MXFP8), w13 (K 2304) and w2 (K 1152): outputs that differ and the max ulp distance.
