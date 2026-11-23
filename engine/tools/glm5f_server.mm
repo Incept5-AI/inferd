@@ -90,6 +90,10 @@ int main(int argc, char** argv) {
     // on other slots (the largest ragged step). Then decode-only steps of max_running rows: one on the logits path, two
     // pipelined (both pools). The slots are reset afterwards, as for any new request.
     // G5_FIT_FREE_GIB=N: refuse to serve (exit 3) when the host has less than N GiB free after load and warm-up.
+    // G5_ROWCLASS (IDEAS #76, default on): each row class is a step of its own, and a decode step has at most
+    // Glm5Flash::fastr() rows (the row-invariant fast paths), so a request's bits never depend on the other requests.
+    static const bool rowclass = knob::i(KN::G5_ROWCLASS);
+    const int dec_max = rowclass ? Glm5Flash::fastr() : 1 << 30;  // decode rows a step
     if (knob::i(KN::G5_PRESIZE)) {
       const double tw = now();
       int ws = 0;
@@ -107,7 +111,7 @@ int main(int argc, char** argv) {
         }
         std::vector<G5Engine::Work> W;
         W.push_back({0, p, wt.data(), 1});
-        for (int s = 1; s < std::max(nd, 1); s++) W.push_back({s, 1, wt.data(), 1});
+        for (int s = 1; s < std::max(std::min(nd, dec_max), 1); s++) W.push_back({s, 1, wt.data(), 1});
         eng.step(W);
         ws++;
         if (knob::i(KN::G5_PIPE) && !Enc::prof && max_running <= 64) {
@@ -314,7 +318,7 @@ int main(int argc, char** argv) {
         }
         if (running.empty() && !pin) continue;
         if (pipe_on) {
-          bool ok = !running.empty();
+          bool ok = !running.empty() && (int)running.size() <= dec_max;
           for (auto* r : running) ok = ok && r->decoding && !r->cancelled && r->temperature <= 0.f && (int)r->fed.size() + 3 < cap;
           // A row whose in-flight pick is its last (max_tokens) is not fed ahead: drain instead, so its slot ends where
           // the logits path's does (prefix resume = the same bits as G5_PIPE=0; 22 Nov L2 gate, request 11). A stop
@@ -345,9 +349,9 @@ int main(int argc, char** argv) {
         // G5_ROWCLASS=1 (IDEAS #76; Inkling's and Hy4's fix): each ROW CLASS is a step of its own. The decode rows form one
         // step (the fast paths: a row's bits do not depend on the other rows), and ONE prefilling request (the oldest)
         // feeds one chunk of min(left, pf_rows) rows alone, so a prompt's chunk boundaries and its steps' kernels are
-        // the ones it gets when it is the only request: staggered replies equal alone replies. Default 0: one ragged
+        // the ones it gets when it is the only request: staggered replies equal alone replies. More decoders than
+        // G5_FASTR rows take several decode steps (above it a step leaves the row-invariant fast paths). 0: one ragged
         // step whose kernels follow its total rows and whose prefill budget is shared (chunk sizes depend on company).
-        static const bool rowclass = knob::i(KN::G5_ROWCLASS);
         static const bool dbg = knob::present(KN::INFERD_DEBUG);
         std::vector<int> owned;  // decode tokens need storage that outlives the steps
         owned.reserve(running.size());
@@ -389,8 +393,10 @@ int main(int argc, char** argv) {
           Req* pf = nullptr;  // the oldest request still prefilling (it was not decoding when this iteration began)
           for (auto* r : running) {
             if (r->cancelled) continue;
-            if (r->decoding) { W.push_back({r->slot, (int)r->fed.size(), &owned[oi++], 1}); who.push_back(r); }
-            else if (!pf) pf = r;
+            if (r->decoding) {
+              W.push_back({r->slot, (int)r->fed.size(), &owned[oi++], 1}); who.push_back(r);
+              if ((int)W.size() == dec_max) { run(W, who); W.clear(); who.clear(); }  // more decoders than one fast step takes
+            } else if (!pf) pf = r;
           }
           run(W, who);
           if (pf) {
