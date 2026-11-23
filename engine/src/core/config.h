@@ -110,6 +110,36 @@ constexpr double kBig = 1e18;
   X(INK_ROWK, Perf, None, Atoi, 8, "", 0, 64, "Inkling 2 Mini: the most row-class rows the row kernels take (above it the grouped expert GEMV / GEMM route); 0 = no limit. ink_test bench sweeps it. Read with getenv in models/inkling/model.h") \
   X(INK_RING_REPLY, Ops, None, Atoi, 1024, "", 0, 65536, "ink_server: the longest reply after which a follow-up turn still resumes from the snapshot at its prompt's end (ring slack: 164 KB per row per slot, so 1024 costs ~168 MB a slot; lower it on tight boxes, at the price of a full re-prefill after longer replies). Read with getenv in tools/ink_server.mm") \
   X(INK_ARGMAX_CHECK, Debug, None, Flag, 0, "", 0, 1, "ink_server: copy every row's logits to the host and abort if the GPU greedy pick (ink_argmax) differs from the host scan (testing). Read with getenv in tools/ink_server.mm") \
+  X(INK_SPLIT, Correctness, Exact, Atoi, 64, "", 32, 4096, "Inkling 2 Mini: keys per split of the split-K decode attention (a multiple of 32). A row's splits depend only on its own position, so any fixed value is batch-invariant, but another value changes the combine order: re-gate. Read with getenv in models/inkling/model.h") \
+  X(INK_ATTN, Correctness, Exact, Str, 0, "", -kBig, kBig, "Inkling 2 Mini prefill attention: unset = the NAX tiles on GPUs with neural accelerators; \"tile\" = the f32 simdgroup tiles (other bits). Read with getenv in models/inkling/model.h") \
+  X(INK_QHL, Correctness, Approx, Flag, 1, "", 0, 1, "Inkling 2 Mini NAX prefill attention: 1 = q split into high + low bf16 halves (the f32 q's bits); 0 rounds q to bf16 (+5% prefill, max logit error 0.54 on the 8k check). Read with getenv in models/inkling/model.h") \
+  X(INK_SPLIT_ONLY, Debug, None, Present, 0, "", 0, 1, "Inkling 2 Mini: every sequence on the split-K attention, also chunks of 16+ rows (testing; other bits than the tiled route). Read with getenv in models/inkling/model.h") \
+  X(INK_GGV, Correctness, Exact, Atoi, 42, "", 0, 88, "Inkling 2 Mini routed experts on row-class steps: NSG * 10 + IT of the grouped expert GEMV (ink_ggv); 0 = MLX's per-pair gathered qmv (other bits). Read with getenv in models/inkling/model.h") \
+  X(INK_GGV1, Perf, None, Atoi, 41, "", 11, 88, "Inkling 2 Mini: the grouped expert GEMV's config for a one-row step (same bits as INK_GGV's). Read with getenv in models/inkling/model.h") \
+  X(INK_GGV_CV, Correctness, Exact, Atoi, 16, "", 8, 16, "Inkling 2 Mini grouped expert GEMV: values per lane chunk, 16 or 8 (8 = MLX's lane shape: other bits, no faster). Read with getenv in models/inkling/model.h") \
+  X(INK_GGV_PM, Perf, None, Flag, 1, "", 0, 1, "Inkling 2 Mini grouped expert GEMV: instantiate for the step's most pairs per expert (1/2/4/8; same bits, fewer live registers); 0 forces 8. Read with getenv in models/inkling/model.h") \
+  X(INK_GQMV, Perf, None, Atoi, 0, "", 0, 88, "Inkling 2 Mini: RPS * 10 + NSG of ink_gqmv (MLX's gathered qmv arithmetic with a compile-time K; bit-equal to it) where the MLX per-pair route runs; 0 = MLX's fp_gather_qmv. Read with getenv in models/inkling/model.h") \
+  X(INK_MVK, Perf, None, Atoi, 0, "", 0, 4, "Inkling 2 Mini bf16 row GEMV: outputs per simdgroup of the compile-time-K variant (1, 2, 4); 0 = the runtime-K kernel (no gain measured on the M6). Read with getenv in models/inkling/model.h") \
+  X(INK_GMIX, Perf, None, Flag, 1, "", 0, 1, "Inkling 2 Mini loop-gate mix: rows per threadgroup by step size (same bits); 0 keeps the 16-row form. Read with getenv in models/inkling/model.h") \
+  X(INK_FUSE, Perf, None, Flag, 1, "", 0, 1, "Inkling 2 Mini: fold the previous layer's post-MLP conv into the next layer's first row kernel; 0 runs it alone. Read with getenv in models/inkling/model.h") \
+  X(INK_LEVELS, Perf, None, Flag, 1, "", 0, 1, "Inkling 2 Mini: one concurrent encoder per step with dependency levels; 0 = the serial encoder (same bits). Read with getenv in models/inkling/model.h") \
+  X(INK_DSPARK, Correctness, DrafterOnly, Flag, 0, "", 0, 1, "ink_server: draft with the checkpoint's DSpark head (mtp.safetensors) and verify on the target (drafted == plain). Read with getenv in tools/ink_server.mm") \
+  X(INK_DSPARK_K, Perf, None, Atoi, 7, "", 1, 7, "ink_server: the most drafts per round with INK_DSPARK. Read with getenv in tools/ink_server.mm") \
+  X(INK_SPEC_ROWS, Perf, None, Atoi, 8, "", 1, 8, "ink_server: verify rows per request the scratch is sized for with INK_DSPARK. Read with getenv in tools/ink_server.mm") \
+  X(INK_SPEC_JOINT, Perf, None, Flag, 1, "", 0, 1, "ink_server: one draft-depth decision per step for all decoding requests, priced by the measured step time (IDEAS #50); 0 = the per-request controller. Read with getenv in tools/ink_server.mm") \
+  X(INK_SPEC_MAXB, Perf, None, Atoi, 8, "8 with INK_SPEC_JOINT, 2 without", 0, 1024, "ink_server: no drafts while more than this many requests decode. Read with getenv in tools/ink_server.mm") \
+  X(INK_SPEC_MIXED, Perf, None, Flag, 0, "", 0, 1, "ink_server: let drafts ride in steps that carry a prefill chunk. Read with getenv in tools/ink_server.mm") \
+  X(INK_SPEC_PRIOR, Perf, None, Flag, 1, "", 0, 1, "ink_server: a new request starts from the server-wide acceptance rate and probe interval; 0 = from 0.5 and 8. Read with getenv in tools/ink_server.mm") \
+  X(INK_SPEC_GPROBE, Perf, None, Flag, 1, "", 0, 1, "ink_server: one draft-probe cadence per server; 0 = per request. Read with getenv in tools/ink_server.mm") \
+  X(INK_TRACE, Debug, None, Flag, 0, "", 0, 1, "ink_server: one stderr line per step (rows by kind, step and drafter ms) and per request event. Read with getenv in tools/ink_server.mm") \
+  X(INK_MAX_TOKENS, Tool, None, Atoi, 1024, "", 16, 65536, "ink_test: rows per step the model is built for (the prefill chunk of bench). Read in tools/ink_test.mm") \
+  X(INK_MAX_CTX, Tool, None, Atoi, 8704, "", 256, 1048576, "ink_test: tokens per slot (logits / gen / repeat / batch). Read in tools/ink_test.mm") \
+  X(INK_BENCH_PF, Tool, None, Atoi, 1, "", 1, 64, "ink_test bench: sequences prefilled together per step. Read in tools/ink_test.mm") \
+  X(INK_BENCH_REFILL, Tool, None, Flag, 0, "", 0, 1, "ink_test bench: re-prefill every slot for each B (default: slots are kept across the B list). Read in tools/ink_test.mm") \
+  X(INK_BENCH_ROWKS, Tool, None, Str, 0, "", -kBig, kBig, "ink_test bench: a comma list of INK_ROWK values, one decode loop each on the same slots. Read in tools/ink_test.mm") \
+  X(INK_BENCH_DSPARK, Tool, None, Present, 0, "", 0, 1, "ink_test bench: attach the DSpark drafter (the context update's prefill cost). Read in tools/ink_test.mm") \
+  X(INK_PROF_DECODE, Tool, None, Present, 0, "", 0, 1, "ink_test bench with PROF_KERNELS=1: profile the decode steps only, one table per B. Read in tools/ink_test.mm") \
+  X(INK_SPEC_PRINT, Tool, None, Present, 0, "", 0, 1, "ink_test spec: print the generated ids. Read in tools/ink_test.mm") \
   X(QSA_DENSE, Correctness, Approx, Atoi, 0, "", 0, 1, "Flash-Next: every row attends densely (deviation from the model's rule; A/B and timing)") \
   X(FN_ALLOW_LONG, Correctness, Approx, Flag, 0, "", 0, 1, "Flash-Next: allow contexts past the trained length") \
   X(NAX_GPU, Correctness, Exact, Flag, 1, "the GPU's Apple10 family (neural accelerators)", 0, 1, "force the NAX (M5+) or no-NAX code paths") \
