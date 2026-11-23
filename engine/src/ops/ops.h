@@ -444,7 +444,7 @@ class MoeOp {
   // Mid-M (hy4-scale, 22 Nov): the m1 path up to m1_max rows (HY_M1_MAX; pick slots work at any R, the logits run 16
   // rows a launch past 8); sh_rows > 1 (HY_M1_SH): one shared-expert slot per sh rows (each slot reads the shared weights
   // once for its rows; dot2 / dot1 accumulate each row alone, so a row's bits do not change). rlog_mm: HY_RLOG_MM.
-  int m1_max = 8, sh_rows = 1, rlog_mm = 16;
+  int m1_max = 8, sh_rows = 1, rlog_mm = 16, m1_cap = 1 << 30;  // m1_cap: per-step limit set by the model (as qmvm_cfg.cap)
   struct M1Args { int R, umax; float scale, rlim, slim; int pad; };
   struct M1Comb { int R, D; };
   void reserve_m1(OpCtx& c, const MoeWeights* any) {
@@ -455,7 +455,7 @@ class MoeOp {
     (void)any;
   }
   bool m1_ok(const MoeWeights& w, int R) const {
-    return m1 && R <= std::min(m1_max, maxR) && w.gu.q.bits == 4 && w.dn.q.bits == 4 && w.sh_g.q.bits == 4 && w.sh_u.q.bits == 4 &&
+    return m1 && R <= std::min({m1_max, m1_cap, maxR}) && w.gu.q.bits == 4 && w.dn.q.bits == 4 && w.sh_g.q.bits == 4 && w.sh_u.q.bits == 4 &&
            w.sh_d.q.bits == 4 && w.gu.f.group == 64 && w.dn.f.group == 64 && w.sh_g.f.group == 64 &&
            w.sh_u.f.group == 64 && w.sh_d.f.group == 64;
   }

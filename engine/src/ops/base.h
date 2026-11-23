@@ -130,14 +130,15 @@ inline uint16_t f_to_bf16(float f) { uint32_t u; memcpy(&u, &f, 4); u += 0x7fff 
 // max: the largest row count routed here (HY_QMVM_MAX; Hy4 default 64); rows are taken MPS (Hy4: 2) at a time, and from ysplit
 // rows on, each group of mps (4; 2, 8 or 16: HY_QMVM_MPS) rows is its own threadgroup row (grid y; weights re-read per group, mostly from cache): more
 // threadgroups in flight for the latency-bound narrow outputs. Neither changes a row's bits.
-struct QmvmCfg { bool on = false; int rps = 2, nsg = 4, max = 8, ysplit = 1 << 30, mps = 4, yrps = 0, ynsg = 0; };
+struct QmvmCfg { bool on = false; int rps = 2, nsg = 4, max = 8, ysplit = 1 << 30, mps = 4, yrps = 0, ynsg = 0, cap = 1 << 30; };
+// cap: a per-step limit on max set by the model (Hy4: 8 for steps holding a sequence with more than 8 rows, i.e. prefill pieces).
 // yrps / ynsg (HY_QMVM_YSHAPE "rps,nsg"): the shape for split steps (M >= ysplit); 0 = rps / nsg. A row's bits do not
 // depend on the shape.
 inline QmvmCfg qmvm_cfg;
 inline bool qmvm_k(int K) { return K == 3072 || K == 1024 || K == 1536 || K == 8192 || K == 16384 || K == 13824; }
 inline bool qmvm_ok(const QLinear& W, int M) {
   const int rps = M >= qmvm_cfg.ysplit && qmvm_cfg.yrps > 0 ? qmvm_cfg.yrps : qmvm_cfg.rps;
-  return qmvm_cfg.on && M >= 1 && M <= qmvm_cfg.max && qmvm_k(W.K) && (W.bits == 4 || W.bits == 8) && !W.flipped && W.ldk == 0 &&
+  return qmvm_cfg.on && M >= 1 && M <= std::min(qmvm_cfg.max, qmvm_cfg.cap) && qmvm_k(W.K) && (W.bits == 4 || W.bits == 8) && !W.flipped && W.ldk == 0 &&
          W.N % rps == 0;
 }
 struct MmOut { const QLinear* W; BufRef C; };

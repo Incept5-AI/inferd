@@ -417,6 +417,7 @@ constexpr double kBig = 1e18;
   X(HY_QMVM_MPS, Perf, None, Atoi, 2, "", 1, 16, "Hy4: qmvm rows per pass over the weights (2, 4, 8 or 16; same bits)") \
   X(HY_M1_MAX, Perf, None, Atoi, 64, "", 0, kBig, "Hy4: the largest step (rows) whose MoE runs on the m1 kernels (a row's bits as at B = 1); larger: router + GPU-sorted gathered qmm") \
   X(HY_M1_SH, Perf, None, Atoi, 1, "", 1, 16, "Hy4: m1 shared expert, one slot per this many rows (1, 2, 4, 8, 16; same bits)") \
+  X(HY_MID_DEC, Correctness, Exact, Flag, 1, "", 0, 1, "Hy4: the 9 .. HY_QMVM_MAX / HY_M1_MAX row routes only for decode-shaped steps (every sequence <= 8 rows); a step with a longer piece of one sequence keeps the 8-row limit (0: by the step's rows alone)") \
   X(HY_PF_SEQ, Correctness, Exact, Flag, 1, "", 0, 1, "Hy4: prefill-sized attention (HY_PF_C chunks, absorb GEMMs) by the step's largest rows of ONE sequence, so decode steps of any B keep the decode kernels and a row's bits as at B = 1 (0: by the step's total rows)") \
   X(HY_PF_MIN, Correctness, Exact, Atoi, 16, "", 1, kBig, "Hy4: steps of at least this many rows attend in HY_PF_C chunks (prefill rows get other bits than decode rows)") \
   X(HY_QABS4, Perf, None, Flag, 1, "", 0, 1, "Hy4: decode q absorb with the nope reduction split over 4 thread groups (hy_q_absorb4); 0 = hy_q_absorb2") \

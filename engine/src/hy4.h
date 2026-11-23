@@ -255,9 +255,11 @@ struct Hy4 {
   // Scratch for steps of up to `rows` rows and `seqs` sequences with contexts up to `max_ctx` positions.
   int maxR = 0;
   bool pf_seq = true;  // HY_PF_SEQ
+  bool mid_dec = true;  // HY_MID_DEC
   void reserve(int rows, int seqs, int max_ctx) {
     maxR = rows;
     pf_seq = knob::on(KN::HY_PF_SEQ);
+    mid_dec = knob::on(KN::HY_MID_DEC);
     const int nb = (max_ctx + 31) / 32;
     st.reserve(c, rows, seqs, nb);
     lmqa.reserve(c, rows, std::max(H, Hswa));
@@ -385,6 +387,11 @@ struct Hy4 {
       int mn = 0;
       for (auto& w : work) mn = std::max(mn, w.n);
       lmqa.seq_rows = pf_seq ? mn : -1;
+      // The mid-M row-kernel routes (9 .. HY_QMVM_MAX / HY_M1_MAX rows) are for decode-shaped steps: every sequence has
+      // <= 8 rows. A step holding a longer piece of one sequence (a short prompt, a prompt tail of 9 .. 64 rows) keeps
+      // the old 8-row limit: its rows keep their bits, and it does not crawl through the row kernels (a 36-row tail took
+      // ~1 s: l3d bench, 23 Nov). HY_MID_DEC=0: by the step's rows alone.
+      ops::qmvm_cfg.cap = moe_op.m1_cap = (mid_dec && mn > 8) ? 8 : 1 << 30;
     }
     const BufRef& inv = y.sparse ? inv_sparse : inv_swa;
     {
