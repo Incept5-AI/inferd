@@ -187,6 +187,17 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   // TREE_SKIP (timing only, wrong results): 1 attn_tree, 2 gdn_conv_tree, 4 gdn_step_tree, 8 tree replays, 16 kv_compact
   int tree_skip = knob::i(KN::TREE_SKIP);
   bool verify = false;
+  // The pick ring (refactor X1; core::StepHost::pick / seq_feed): two entries of one int per output row, the per-
+  // sequence feed table, and this step's entry (-1: none) / whether any sequence is fed.
+  BufRef pick_ring[2], feed_buf;
+  int step_pick = -1;
+  bool any_feed = false;
+  bool enable_picks() override {
+    if (pick_ring[0].buf) return true;
+    for (BufRef& r : pick_ring) r = g.alloc((size_t)std::max(io.max_out, max_seqs) * 4);
+    feed_buf = g.alloc((size_t)max_seqs * 4);
+    return true;
+  }
   // Every cache buffer (src/cache_store.h; layout: Qwen35Config::cache_layout). The vectors below are the kernels'
   // bindings, resolved from it: recurrent state per GDN layer, KV pools per attention layer.
   CacheStore cache;
@@ -1032,6 +1043,20 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     qsa_nix = 0;
     n_row1 = qsa_noff = n_mode0 = n_direct = 0;
     const int T = io.fill(h, cfg.hidden, max_blocks);  // StepDev (also resets any_ext, any_sample*, samp_wide, n_out): inputs, out rows, sampling, spec_end
+    step_pick = pick_ring[0].buf ? h.pick : -1;
+    any_feed = false;
+    if (h.pick >= 0 && !pick_ring[0].buf) { fprintf(stderr, "set_batch: picks without enable_picks\n"); abort(); }
+    for (int b = 0; b < h.S(); b++) {
+      const int f = h.seq_feed[b];
+      if (f < 0) continue;
+      if (!pick_ring[0].buf || h.pick < 0 || f >= std::max(io.max_out, max_seqs)) {  // a feed reads the other entry of this step's
+        fprintf(stderr, "set_batch: token feed %d without a pick ring entry\n", f);
+        abort();
+      }
+      any_feed = true;
+    }
+    if (any_feed)
+      for (int b = 0; b < h.S(); b++) feed_buf.ptr<int>()[b] = h.seq_feed[b];
     if (spec_sized) {  // the one verify-row sizing (core::SpecSizing): a step may never plan more than it sized
       int vr = 0;
       for (int b = 0; b < h.S(); b++) vr += h.seq_spec[b] ? h.n(b) : 0;
@@ -1155,6 +1180,8 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     bool any_multi = false, any_nax = false, any_mpp = false, any_mpp32 = false, any_chunk = false, any_ext = false,
          any_sample = false, any_sample_full = false, samp_wide = false, cascade = false;
     std::vector<FlashSeq> flash;
+    int step_pick = -1;     // the pick ring entry and the feed flag are step-wide too (X1): the drafter passes'
+    bool any_feed = false;  // set_batch must not clear the target step's
   };
   BatchState save_batch() const {
     BatchState b{io.tok, io.pos, io.tseq, io.slot, io.block_table, io.seq_start, io.seq_len, io.out_row, io.spec, io.samp, io.out_base, rflag, io.rpos, io.ext,
@@ -1167,6 +1194,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     b.any_multi = any_multi; b.any_nax = any_nax; b.any_mpp = any_mpp; b.any_mpp32 = any_mpp32;
     b.any_chunk = any_chunk; b.any_ext = io.any_ext; b.any_sample = io.any_sample; b.any_sample_full = io.any_sample_full; b.samp_wide = io.samp_wide; b.cascade = cascade;
     b.flash = flash;
+    b.step_pick = step_pick; b.any_feed = any_feed;
     return b;
   }
   void load_batch(const BatchState& b) {
@@ -1181,6 +1209,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     any_multi = b.any_multi; any_nax = b.any_nax; any_mpp = b.any_mpp; any_mpp32 = b.any_mpp32;
     any_chunk = b.any_chunk; io.any_ext = b.any_ext; io.any_sample = b.any_sample; io.any_sample_full = b.any_sample_full; io.samp_wide = b.samp_wide; cascade = b.cascade;
     flash = b.flash;
+    step_pick = b.step_pick; any_feed = b.any_feed;
   }
   // Buffers for a batch of up to `seqs` single-row sequences (no PLE ids, no cascade).
   BatchState alloc_batch(int seqs) {
@@ -1585,6 +1614,10 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     Enc e(g, cb);
     const int H = cfg.hidden;
     EmbedArgs ea{H};
+    if (any_feed) {  // fed sequences' first tokens: the previous step's picks, before anything reads io.tok
+      e.k("tok_feed").buf(0, io.tok).buf(1, io.seq_start).buf(2, feed_buf).buf(3, pick_ring[step_pick ^ 1]).args(4, S);
+      e.threads(S3(S), S3(std::min(S, 64)));
+    }
     e.k(embed.bits == 16 ? "embed16" : embed.bits == 8 ? "embed8" : "embed4").buf(0, io.tok).buf(1, embed.wq).buf(2, embed.s).buf(3, embed.b).buf(4, x).args(5, ea);
     e.threads(S3(H, T), S3(256));
     if (io.any_ext) {
@@ -1630,6 +1663,10 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
       struct { int n; float mult, cap; } sa{cfg.vocab, cfg.out_mult, cfg.softcap};
       e.k("logit_softcap").buf(0, io.logits).args(1, sa);
       e.threads(S3(cfg.vocab, io.n_out), S3(256));
+    }
+    if (step_pick >= 0) {  // the host's greedy pick of every output row (kernels/model/pipeline.metal)
+      e.k("row_pick").buf(0, io.logits).buf(1, pick_ring[step_pick]).args(2, cfg.vocab);
+      e.groups(S3(io.n_out), S3(1024));
     }
     if (verify) {
       // Argmax every output row, accept greedily, then replay each GDN layer over the committed rows.
@@ -1767,7 +1804,11 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     c.tape_bytes = mem_tapes;
     return c;
   }
-  core::StepResult result(int T, int S) const override { return io.result(T, S, cfg.vocab); }
+  core::StepResult result(int T, int S) const override {
+    core::StepResult r = io.result(T, S, cfg.vocab);
+    r.pick = step_pick >= 0 ? pick_ring[step_pick].ptr<int>() : nullptr;
+    return r;
+  }
   StepHooks& hooks() override { return *this; }
   int split() const override { return cb_split; }
   void set_split(int layers) override { cb_split = layers; }

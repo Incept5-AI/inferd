@@ -49,6 +49,7 @@ struct SeqStep {
   const uint16_t* emb = nullptr;
   const int* ext_idx = nullptr;
   int ext_len = 0;
+  int feed = -1;  // StepHost::seq_feed
 };
 
 struct StepHost {
@@ -69,6 +70,13 @@ struct StepHost {
   // contexts and run-to-run nondeterminism on Flash-Next).
   static constexpr int kCtxBefore = 2;
   std::vector<int> seq_before;
+  // The pick ring (refactor X1, StepPipeline; Model::enable_picks). A model keeps two entries of greedy picks, one
+  // int per output row. pick: the entry (0 / 1) this step writes: the host's greedy rule (the first maximum) for
+  // every output row, on the device; -1: none. seq_feed[s] >= 0: the first row of sequence s takes its token from the
+  // OTHER entry (the previous step's picks) at that output row, on the device; `tokens` then holds the same token
+  // when the host has read it, or a placeholder the backend must not use (lookahead).
+  int pick = -1;
+  std::vector<int> seq_feed;
 
   int S() const { return (int)seq_slot.size(); }
   int T() const { return (int)tokens.size(); }
@@ -86,6 +94,8 @@ struct StepHost {
     tokens.clear(); row_seq.clear(); row_pos.clear(); row_cacheable.clear();
     seq_slot.clear(); seq_row0.clear(); seq_ctx0.clear(); seq_spec.clear(); seq_npend.clear();
     seq_tree.clear(); seq_blocks.clear(); seq_samp.clear(); seq_media.clear(); logit_rows.clear(); seq_before.clear();
+    pick = -1;
+    seq_feed.clear();
   }
   // Spark's form: tokens at positions ctx0.., want_logits 0 none, 1 last row, 2 all rows; spec: a verify block;
   // npend: accepted rows of this slot's last verify still to fold (deferred-fold backends; 0 on Metal).
@@ -111,6 +121,7 @@ struct StepHost {
     seq_blocks.push_back(blocks);
     seq_samp.push_back({});
     seq_media.push_back({});
+    seq_feed.push_back(-1);
   }
   // The Metal scheduler's form: a verify block wants logits for every row, anything else for its last row.
   void add(const SeqStep& w) {
@@ -118,6 +129,7 @@ struct StepHost {
     seq_tree.back() = w.tree;
     seq_samp.back() = {w.temp, w.top_p, w.top_k, w.seed};
     seq_media.back() = {w.mrope, w.mrope_len, w.rope_delta, w.emb, w.ext_idx, w.ext_len};
+    seq_feed.back() = w.feed;
   }
   void assign(const std::vector<SeqStep>& w) {
     clear();
@@ -144,6 +156,7 @@ struct StepResult {
   const uint16_t* logits = nullptr;  // bf16 [n_out][vocab]
   const int* tokens = nullptr;       // the step's row tokens [T], verify rows holding the drafts they verified
   const int* path = nullptr;         // token trees: per sequence j the accepted nodes' rows [j * kMaxBlock ..]
+  const int* pick = nullptr;         // StepHost::pick >= 0: the greedy pick of every output row [n_out]
   const uint16_t* row_logits(int out) const { return logits + (size_t)out * vocab; }
 };
 

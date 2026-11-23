@@ -728,6 +728,9 @@ int main(int argc, char** argv) {
       printf("inferd: client disconnected (%d cached prefix blocks, %d snapshots; %.2f tokens per spec cycle; %llu preempted)\n",
              (int)sch.cache.nodes.size(), sch.snapshot_count,
              sch.stat_cycles ? (double)sch.stat_committed / sch.stat_cycles : 0.0, (unsigned long long)sch.stat_preempted);
+      if (sch.picks)
+        printf("inferd: pick ring: %llu tokens picked on the GPU, %llu fed from it%s\n", (unsigned long long)sch.stat_picks,
+               (unsigned long long)sch.stat_feeds, sch.x1_check ? " (every one checked against the host)" : "");
       if (sch.stat_spec_sampled_rows || sch.stat_spec_refused)
         printf("inferd: speculative sampling: %llu rows committed, %llu of them sampled on the host (nucleus beyond %d "
                "candidates); %llu sampled requests not speculated (not exact on the GPU)\n",

@@ -111,6 +111,9 @@ struct Model : core::CacheView {
   virtual void enable_spec(const std::vector<int>& layers, int block, int rows = 0) = 0;
   virtual void set_verify(bool on) = 0;
   virtual core::SpecCaps spec_caps() const = 0;
+  // The pick ring (refactor X1; core::StepHost::pick / seq_feed): allocate it (after enable_spec, which sizes the
+  // output rows). false: the model has none, and steps must leave pick at -1 and seq_feed empty of feeds.
+  virtual bool enable_picks() { return false; }
 
   // One step: plan and upload h (returns its token rows T), install host-built token trees for verify sequence b,
   // record the forward pass (and the verify head), then read the outputs once the step has completed.

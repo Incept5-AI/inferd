@@ -42,6 +42,9 @@ struct Formats {
 // Where one step's time went, in the backend's clock (seconds; only differences mean anything): the recorder's
 // creation, submit() and the return of wait() on the host; the first submission's driver hand-off and GPU start, the
 // last submission's GPU end, the GPU's busy time summed over the step's submissions, and their count (X1 stage 1).
+// A field a backend cannot observe stays 0 (= not measured). kernel0 / gpu0 are when the first submission was handed
+// to the driver and when it STARTED on the GPU (not when it was recorded): with a previous step still in flight
+// (lookahead) that start includes the time queued behind it.
 struct StepTimes {
   double begin = 0, submit = 0, wake = 0, kernel0 = 0, gpu0 = 0, gpu1 = 0, busy = 0;
   int subs = 0;

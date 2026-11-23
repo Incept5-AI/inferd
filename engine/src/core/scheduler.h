@@ -221,6 +221,8 @@ struct Scheduler {
     Request req;
     std::vector<int> tokens;  // prompt + generated
     int computed = 0;         // tokens whose KV/state are in the slot
+    int pick_out = -1;        // X1: the staged token is the model's pick at this output row of step pick_step
+    uint64_t pick_step = 0;
     int slot = -1;
     std::vector<int> blocks;
     int cached = 0;
@@ -301,6 +303,14 @@ struct Scheduler {
     return r;
   }
   uint64_t stat_cycles = 0, stat_committed = 0, stat_preempted = 0;
+  // StepPipeline, stage 2 (refactor X1; X1_PICK): greedy rows without a grammar or logit processing take the model's
+  // GPU pick (the host argmax's rule) instead of a host argmax over the logits, and a lone decode row is fed its token
+  // from the previous step's pick on the GPU. pick_cur: the ring entry the last step wrote; step_no: steps planned.
+  bool picks = false;
+  bool x1_check = knob::on(KN::X1_CHECK);
+  int pick_cur = 0;
+  uint64_t step_no = 0, stat_picks = 0, stat_feeds = 0;
+  static bool pick_ok(const Request& q) { return q.temperature <= 0 && !q.grammar && !q.processed(); }
   uint64_t stat_x1_tokens = 0;  // tokens delivered (X1_PROF: tokens per step)
   // X1_PROF=N (timing only; refactor X1 stage 1): where the time of a lone decoder's steps goes. Per step, in ms:
   // gap (the previous step()'s return to this entry: the server's event flush and request poll), plan (entry to the
@@ -622,6 +632,7 @@ struct Scheduler {
       m.set_verify(true);
     }
     mspec = m.spec_caps();
+    picks = knob::i(KN::X1_PICK) && m.enable_picks();  // after enable_spec: the ring holds one pick per output row
     // Resume at any trie node only without slot state: no slot caches in the layout (GDN, PLE) and no drafter rings.
     stateless = m.layout().stateless() && (!drafter || drafter->stateless_resume()) && (knob::on(KN::PREFIX_ANY));
     if (d && mi.moe) {
@@ -2093,6 +2104,8 @@ struct Scheduler {
       sw.emb = s.req.embeds.data();
       sw.ext_idx = s.ext_idx.data();
       sw.ext_len = (int)s.ext_idx.size();
+      // The staged token of a lone decode row is the previous step's pick: the model reads it from the ring.
+      if (picks && !spec && n == 1 && s.decoding() && s.pick_out >= 0 && s.pick_step == step_no) sw.feed = s.pick_out;
       work.push_back(sw);
       if (ms_cand) ms_row = ms_cand;
     }
@@ -2112,6 +2125,17 @@ struct Scheduler {
     }
 
     step_host.assign(work);  // core::StepHost, uploaded into the model's device tables
+    step_no++;
+    if (picks) {  // this step writes the other ring entry when a row will take its pick, or a row is fed from the last
+      bool want = false;
+      for (size_t j = 0; j < who.size(); j++) {
+        const Seq& s = running[who[j]];
+        want |= work[j].feed >= 0;
+        want |= !work[j].spec && s.computed + counts[j] == (int)s.tokens.size() && !s.req.prefill_only && pick_ok(s.req);
+      }
+      pick_cur ^= 1;
+      if (want) step_host.pick = pick_cur;
+    }
     int T = m.set_batch(step_host);
     int ms_dst = -1;  // MID_SNAP: the snapshot slot written mid-step, rows before the point ms_row
     if (ms_row > 0) {
@@ -2391,6 +2415,13 @@ struct Scheduler {
     step_res = m.result(T, (int)work.size());
     const core::StepResult& res = step_res;
     for (size_t j = 0; j < who.size(); j++) {
+      if (work[j].feed < 0) continue;
+      stat_feeds++;
+      const Seq& s = running[who[j]];
+      const int fed = res.tokens[step_host.seq_row0[j]], host = s.tokens[work[j].pos0];
+      if (x1_check && fed != host) { fprintf(stderr, "x1: fed token %d != host token %d (id%llu, position %d)\n", fed, host, (unsigned long long)s.req.id, work[j].pos0); abort(); }
+    }
+    for (size_t j = 0; j < who.size(); j++) {
       Seq& s = running[who[j]];
       std::string why;
       if (work[j].spec) {
@@ -2491,9 +2522,19 @@ struct Scheduler {
       s.resumed = false;
       if (s.req.prefill_only) { done.push_back({who[j], "stop"}); continue; }  // a context: computed, nothing to sample
       int out = res.out_base[j];
-      int t = (drafter && s.req.temperature <= 0 && !s.req.grammar && !s.req.processed())
+      const bool gp = res.pick && pick_ok(s.req);
+      int t = gp ? res.pick[out]
+              : (drafter && s.req.temperature <= 0 && !s.req.grammar && !s.req.processed())
                   ? res.pred[out]
                   : sample(res.row_logits(out), s);
+      if (gp) {
+        s.pick_out = out, s.pick_step = step_no;
+        stat_picks++;
+        if (x1_check) {
+          const int h = sampling::sample(res.row_logits(out), mi.vocab, 0, 1, 0, s.rng);  // greedy: the rng is not drawn
+          if (h != t) { fprintf(stderr, "x1: pick %d != host argmax %d (id%llu, position %d)\n", t, h, (unsigned long long)s.req.id, s.computed); abort(); }
+        }
+      }
       if (deliver(s, &t, 1, why, &out)) done.push_back({who[j], why});
     }
     for (size_t j = 0; j < who.size(); j++) cap_resolve(running[who[j]]);  // SNAP_CAPTURE (before finish / rollback)

@@ -475,6 +475,8 @@ constexpr double kBig = 1e18;
   \
   /* ---- debug / profiling ---- */ \
   X(INFERD_DEBUG, Debug, None, Present, 0, "", 0, 1, "scheduler and server debug log") \
+  X(X1_PICK, Correctness, Exact, Atoi, 0, "", 0, 1, "StepPipeline (refactor X1, stage 2): a greedy row without a grammar or logit processing takes its token from the GPU's pick ring (row_pick: the host argmax's rule, lowest index on ties) instead of a host argmax over the logits, and a lone decode row's token is fed from the previous step's pick on the GPU; sampled / grammar / processed rows and verify blocks are unchanged. 0 = the host argmax") \
+  X(X1_CHECK, Debug, None, Flag, 0, "", 0, 1, "StepPipeline test: every GPU pick against the host argmax of the same logits, and every GPU-fed token against the host's; abort on a difference") \
   X(X1_PROF, Debug, None, Atoi, 0, "", 0, kBig, "scheduler: where a lone decoder's step time goes (timing only): a summary line to stderr every N such steps (wall vs GPU, submissions, host waits; refactor X1)") \
   X(SKIP, Debug, None, Str, 0, "", -kBig, kBig, "skip named parts of a step (timing only; wrong results)") \
   X(PSO_LOG, Debug, None, Flag, 0, "", 0, 1, "log every pipeline creation") \

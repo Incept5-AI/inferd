@@ -82,12 +82,14 @@ xcrun metal -std=metal4.0 -O3 "${EXACT[@]}" -c kernels/linear/qmv_fast.metal -o 
 xcrun metal -std=metal4.0 -O3 "${EXACT[@]}" -c kernels/recur/kda_decode.metal -o build/kda_decode.air
 # GLM-5.3-Flash mHC boundary in 2 launches (refactor P19e), exact build
 xcrun metal -std=metal4.0 -O3 "${EXACT[@]}" -c kernels/model/g5_mhc.metal -o build/g5_mhc.air
+# StepPipeline (refactor X1): GPU greedy picks and the token feed (integer code), exact build
+xcrun metal -std=metal4.0 -O3 "${EXACT[@]}" -c kernels/model/pipeline.metal -o build/pipeline.air
 # DeepSeek V4.1 decode kernels (p20-ds; refactor L4), exact build
 xcrun metal -std=metal4.0 -O3 "${EXACT[@]}" -c kernels/model/dsv41_dec.metal -o build/dsv41_dec.air
 xcrun metal -std=metal4.0 -O3 "${EXACT[@]}" -c kernels/model/dsv41_rowst.metal -o build/dsv41_rowst.air  # DS_ROWS_T (opt-in): verify rows on 8x8 tiles, one-row bits
 xcrun metal -std=metal4.1 -O3 -fno-fast-math -c kernels/model/dsv41_mma.metal -o build/dsv41_mma.air  # p20-ds matmul2d row tiles (metal4.1: fp8 tensors); drafts only
 xcrun metal -std=metal4.0 -O3 "${EXACT[@]}" -c kernels/model/qsa_ix.metal -o build/qsa_ix.air  # QSA_IX: indexed in-place QSA prefill attention (own file)
-xcrun metallib build/tree.air build/qmvb.air build/wxa16.air build/qmm_tiled.air build/qwen4.air build/mlx_gather.air build/moe.air build/w4a8.air build/ane.air build/attn_mpp.air build/core.air build/mlx_qmm.air build/mlx_qmm_sg.air build/qmm_splitk.air build/spec.air build/mlx_attn.air build/attn_paged.air build/mlx_gemm.air build/mlx_gemm_splitk.air build/fnp_gather.air build/pf8.air build/qa8.air build/glm.air build/glm_qx.air build/glm_smla.air build/glm5f.air build/glm5f_mma.air build/glm5f_mmapf.air build/mlx_fpq.air build/mlx_fpq_nax.air build/dsv41.air build/a8mx.air build/dsattn_nax.air build/lmqa.air build/lmqa_nax.air build/dsv41_dec.air build/dsv41_mma.air build/dsv41_gqmv.air build/moe_m1.air build/qmv_fast.air build/kda_decode.air build/g5_mhc.air build/dsv41_rowst.air build/qsa_ug.air build/qsa_ix.air build/qsa_nx.air build/qsa_nx8.air -o build/core.metallib
+xcrun metallib build/tree.air build/qmvb.air build/wxa16.air build/qmm_tiled.air build/qwen4.air build/mlx_gather.air build/moe.air build/w4a8.air build/ane.air build/attn_mpp.air build/core.air build/mlx_qmm.air build/mlx_qmm_sg.air build/qmm_splitk.air build/spec.air build/mlx_attn.air build/attn_paged.air build/mlx_gemm.air build/mlx_gemm_splitk.air build/fnp_gather.air build/pf8.air build/qa8.air build/glm.air build/glm_qx.air build/glm_smla.air build/glm5f.air build/glm5f_mma.air build/glm5f_mmapf.air build/mlx_fpq.air build/mlx_fpq_nax.air build/dsv41.air build/a8mx.air build/dsattn_nax.air build/lmqa.air build/lmqa_nax.air build/dsv41_dec.air build/dsv41_mma.air build/dsv41_gqmv.air build/moe_m1.air build/qmv_fast.air build/kda_decode.air build/g5_mhc.air build/pipeline.air build/dsv41_rowst.air build/qsa_ug.air build/qsa_ix.air build/qsa_nx.air build/qsa_nx8.air -o build/core.metallib
 clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framework IOKit -framework IOSurface tools/decode_test.mm -o build/decode_test
 clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framework IOKit -framework IOSurface tools/server.mm -o build/inferd
 clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framework IOKit -framework IOSurface tools/spec_test.mm -o build/spec_test
@@ -118,6 +120,7 @@ clang++ -std=c++20 -O2 -Isrc tools/spill_test.cc -o build/spill_test
 clang++ -std=c++20 -O2 -Isrc tools/snapgap_test.cc -o build/snapgap_test  # host-only: the real Scheduler on a stub model: snapshot eviction, SNAP_KEEP_GAP (c39)
 clang++ -std=c++20 -O2 -Isrc tools/registry_test.cc -o build/registry_test  # host-only: option-kind rules (ActQAT, Approx off under exact) (C2)
 clang++ -std=c++20 -O2 -Isrc tools/route_test.cc -o build/route_test  # host-only: the GEMM route table vs the pre-P12 chain (P12)
+clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framework IOKit tools/pick_test.mm -o build/pick_test  # GPU, no model: row_pick == the host argmax (ties, zeros, NaN, inf), tok_feed (X1)
 clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation tools/stephost_test.mm -o build/stephost_test  # host-only: StepHost context before rows (Flash-Next PLE n-grams)
 zsh tools/core_check.sh  # host-only: src/core/*.h compile as plain C++ with no Metal include (P15)
 python3 tools/exact_lint.py  # host-only: exact-kernel flags and no cross-threadgroup handoff (C2)
