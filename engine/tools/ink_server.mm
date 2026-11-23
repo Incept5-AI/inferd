@@ -17,11 +17,14 @@
 #include <thread>
 #include <fstream>
 #include <functional>
+#include <map>
+#include <mach/mach.h>
 #include <poll.h>
 #include <random>
 #include <set>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include "../src/core/sampling.h"
 #include "../src/ops/linear.h"
 #include "../src/models/inkling/model.h"
 #include "../src/models/inkling/dspark.h"
@@ -33,6 +36,22 @@ struct Req {
   std::vector<int> prompt, gen, fed;  // fed: every token whose KV / state is in the slot
   int max_tokens = 256, top_k = 0, slot = -1, cached = 0;
   float temperature = 0.f, top_p = 1.f;
+  // vLLM's logits processing (IDEAS #97; the core scheduler's Request / sample_processed contract): applied to the
+  // row's logits on the host in vLLM's order: logit_bias, min_tokens (stop ids masked until that many tokens),
+  // repetition_penalty (prompt + output tokens), frequency / presence (output tokens), then temperature, min_p, top_k,
+  // top_p. A processed request takes the host sampler on every token (no GPU pick, no drafts), greedy included.
+  float presence_penalty = 0, frequency_penalty = 0, repetition_penalty = 1, min_p = 0;
+  std::vector<std::pair<int, float>> logit_bias;
+  int min_tokens = 0;
+  std::map<int, int> out_n;   // output tokens and their counts (frequency / presence)
+  std::vector<char> seen;     // repetition_penalty: tokens in prompt + output ([vocab])
+  std::vector<int> seen_ids;
+  bool processed() const {
+    return presence_penalty != 0 || frequency_penalty != 0 || repetition_penalty != 1 || min_p > 0 || !logit_bias.empty() || min_tokens > 0;
+  }
+  bool plain_greedy() const { return temperature <= 0.f && !processed(); }
+  void note_seen(int t) { if (t >= 0 && t < (int)seen.size() && !seen[t]) { seen[t] = 1; seen_ids.push_back(t); } }
+  void note_out(int t) { if (processed()) { out_n[t]++; note_seen(t); } }
   std::set<int> stop;
   std::mt19937_64 rng{0};
   bool decoding = false, cancelled = false;
@@ -49,6 +68,15 @@ struct Req {
 // snap: tokens at the state snapshot (a prompt's end), snapst: the conv states there
 struct Slot { long long owner = -1; std::vector<int> toks, snap; std::vector<char> snapst, snapdr; std::vector<float> snaplg; double used = 0; };  // snapdr: the drafter's rings
 
+extern "C" { void* objc_autoreleasePoolPush(void); void objc_autoreleasePoolPop(void*); }  // the runtime calls behind @autoreleasepool
+
+static double footprint_gib() {  // the process's physical footprint (what the memory guard and Activity Monitor see)
+  task_vm_info_data_t vm;
+  mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
+  if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vm, &n) != KERN_SUCCESS) return 0;
+  return vm.phys_footprint / 1073741824.0;
+}
+
 static void send_line(int fd, const std::string& s) {
   std::string out = s + "\n";
   size_t off = 0;
@@ -59,7 +87,31 @@ static void send_line(int fd, const std::string& s) {
   }
 }
 
+// A processed request's token: scheduler.h sample_processed on this server's f32 logits rows.
+static int sample_processed(const std::vector<float>& lg, Req& r) {
+  const int V = (int)lg.size();
+  static thread_local std::vector<float> x;
+  x.assign(lg.begin(), lg.end());
+  for (auto& [t, b] : r.logit_bias) x[t] += b;
+  if ((int)r.gen.size() < r.min_tokens)
+    for (int t : r.stop) if (t >= 0 && t < V) x[t] = -INFINITY;
+  if (r.repetition_penalty != 1)
+    for (int t : r.seen_ids) x[t] = x[t] > 0 ? x[t] / r.repetition_penalty : x[t] * r.repetition_penalty;
+  for (auto& [t, n] : r.out_n) x[t] -= r.frequency_penalty * n + r.presence_penalty;
+  int best = 0;
+  for (int i = 1; i < V; i++) if (x[i] > x[best]) best = i;
+  if (r.temperature <= 0 || !std::isfinite(x[best])) return best;
+  float lo = x[best] - sampling::kSpan * r.temperature;
+  if (r.min_p > 0) lo = std::max(lo, x[best] + r.temperature * std::log(r.min_p));
+  static thread_local std::vector<std::pair<float, int>> c;
+  c.clear();
+  for (int i = 0; i < V; i++) if (x[i] >= lo) c.push_back({x[i], i});
+  const int t = sampling::draw(c, r.temperature, r.top_p, r.top_k, r.rng);
+  return t < 0 ? best : t;
+}
+
 static int sample(const std::vector<float>& lg, Req& r) {
+  if (r.processed()) return sample_processed(lg, r);
   int best = 0;
   for (int i = 1; i < (int)lg.size(); i++) if (lg[i] > lg[best]) best = i;
   if (r.temperature <= 0.f) return best;
@@ -110,6 +162,11 @@ int main(int argc, char** argv) {
     // INK_TRACE=1: one stderr line per step (rows by kind, step and drafter ms) and per request event (arrive, admit,
     // first token), times in ms since the server started: the first-token analysis of drafted multi-agent runs
     static const bool trace = getenv("INK_TRACE") && atoi(getenv("INK_TRACE"));
+    // INK_TRACE_EXP=1 (with INK_TRACE): each step line also carries ex=U/M: the distinct (layer application, expert)
+    // pairs the step's rows selected, of the M = apps x min(rows x K, E) it could select. Every distinct pair is one
+    // expert's weights read from memory, so U is the step's expert traffic (the hypothesis: replies that start alike
+    // share experts, and a round's steps slow down as they diverge). Costs one small copy per application.
+    static const bool trace_exp = trace && getenv("INK_TRACE_EXP") && atoi(getenv("INK_TRACE_EXP"));
     const double tz = now();
     // INK_RING_REPLY (default 1024): the longest reply after which a follow-up turn still resumes from the snapshot at
     // its prompt's end (the sliding rings must still hold the window before it; 164 KB per row per slot). With a
@@ -117,6 +174,7 @@ int main(int argc, char** argv) {
     // (M6 quick64 8 x 8k: first token 17-35 s from round 2).
     const int ring_reply = getenv("INK_RING_REPLY") ? atoi(getenv("INK_RING_REPLY")) : 1024;
     Inkling m(g, ck, pf_rows + max_running + spec_rows, max_running, nslot, cap, max_running + spec_rows, ring_reply + 16);
+    if (trace_exp) m.idx_dump = m.c.scratch((size_t)m.cfg.napps() * (pf_rows + max_running + spec_rows) * m.cfg.K * 4);
     std::unique_ptr<InkDraft> dr;
     if (dspark) {
       dr.reset(new InkDraft(m, max_running));
@@ -183,7 +241,15 @@ int main(int argc, char** argv) {
       int pr_every = 8;
       std::map<int, InkCost> costs;  // round time per depth, shared by the requests, per number of decoding requests
                                      // (a B=1 round prices a B=4 round wrongly: ctxbench N=4 prose ran 25.6 vs 45.7 plain)
+      // INK_MEMLOG=N: every N steps one stderr line with Metal's allocated size and the process footprint (IDEAS #98).
+      static const int memlog = getenv("INK_MEMLOG") ? atoi(getenv("INK_MEMLOG")) : 0;
+      // INK_LOOP_POOL (default 1; 0 = the single pool of main, as before 23 Nov): one autorelease pool per loop iteration
+      // (IDEAS #98). MTLBuffer.contents is an inner-pointer method, so ARC retain-autoreleases the buffer on every
+      // BufRef::ptr call the loop makes (set_step, picks, logits); in main's pool those entries were never drained.
+      static const bool loop_pool = !getenv("INK_LOOP_POOL") || atoi(getenv("INK_LOOP_POOL"));
       while (alive) {
+        void* loop_ctx = loop_pool ? objc_autoreleasePoolPush() : nullptr;
+        struct PoolPop { void* c; ~PoolPop() { if (c) objc_autoreleasePoolPop(c); } } pool_pop{loop_ctx};
         // Take whatever lines arrived (block only when idle).
         const bool idle = waiting.empty() && running.empty();
         std::deque<std::string> lines;
@@ -222,6 +288,27 @@ int main(int argc, char** argv) {
           if (v.has("top_k")) r->top_k = (int)v["top_k"].n;
           if (v.has("seed")) r->rng.seed((uint64_t)v["seed"].n);
           for (auto& t : v["stop"].a) r->stop.insert((int)t.n);
+          {  // IDEAS #97: every sampling field serve.py forwards is honoured or refused, never dropped
+            const int V = m.cfg.Vu;
+            auto num = [&](const char* k, float& dst) { if (v.has(k)) dst = (float)v[k].n; };
+            num("presence_penalty", r->presence_penalty); num("frequency_penalty", r->frequency_penalty);
+            num("repetition_penalty", r->repetition_penalty); num("min_p", r->min_p);
+            if (v.has("min_tokens")) r->min_tokens = (int)v["min_tokens"].n;
+            if (v.has("logit_bias")) for (auto& e : v["logit_bias"].a) if (e.a.size() == 2) r->logit_bias.push_back({(int)e.a[0].n, (float)e.a[1].n});
+            auto fin = [](float x, float lo, float hi) { return std::isfinite(x) && x >= lo && x <= hi; };
+            const char* bad = nullptr;
+            if (!fin(r->presence_penalty, -2, 2) || !fin(r->frequency_penalty, -2, 2) || !fin(r->repetition_penalty, 1e-3f, 100) ||
+                !fin(r->min_p, 0, 1) || r->min_tokens < 0)
+              bad = "penalties in [-2, 2], repetition_penalty in (0, 100], min_p in [0, 1], min_tokens >= 0";
+            for (auto& [t, b] : r->logit_bias) if (t < 0 || t >= V || !fin(b, -100, 100)) bad = "logit_bias ids in [0, vocab), biases in [-100, 100]";
+            if (v.has("logprobs")) bad = "logprobs is not supported by ink_server yet";
+            if (bad) {
+              send_line(fd, std::string(head) + "\"done\":\"error: bad request: " + bad + "\",\"p\":0,\"c\":0,\"cached\":0}");
+              delete r;
+              continue;
+            }
+            if (r->repetition_penalty != 1) { r->seen.assign(V, 0); for (int t : r->prompt) r->note_seen(t); }
+          }
           if (r->prompt.empty() || (int)r->prompt.size() + r->max_tokens > cap) {
             send_line(fd, std::string(head) + "\"done\":\"error: prompt too long for max_context\",\"p\":0,\"c\":0,\"cached\":0}");
             delete r;
@@ -373,13 +460,25 @@ int main(int argc, char** argv) {
             int pfr = 0, nv = 0;
             for (size_t i = 0; i < W.size(); i++) if (!who[i]->decoding) pfr += W[i].n; else nv += W[i].k;
             // set_ms: set_step's host time inside ms; gpu_ms: the command buffer's GPU time (HY_GPU_TIME=1, else 0)
-            fprintf(stderr, "TR %.1f step dec=%d vrows=%d pf=%d ms=%.1f draft_ms=%.1f set_ms=%.2f gpu_ms=%.1f\n", (now() - tz) * 1e3, step_dec, nv, pfr,
-                    tstep * 1e3, tdraft * 1e3, tset * 1e3, (m.c.gpu_s - gpu0) * 1e3);
+            char ex[48] = "";
+            if (trace_exp && !tok.empty()) {  // idx_dump: [app][rows x K] ids, the application stride = this step's rows x K
+              const int T = (int)tok.size(), K = m.cfg.K, E = m.cfg.E, A = m.cfg.napps();
+              int uniq = 0;
+              std::vector<char> seen(E);
+              for (int a = 0; a < A; a++) {
+                std::fill(seen.begin(), seen.end(), 0);
+                const int* id = m.idx_dump.ptr<int>() + (size_t)a * T * K;
+                for (int i = 0; i < T * K; i++) if (id[i] >= 0 && id[i] < E && !seen[id[i]]) { seen[id[i]] = 1; uniq++; }
+              }
+              snprintf(ex, sizeof ex, " ex=%d/%d", uniq, A * std::min(T * K, E));
+            }
+            fprintf(stderr, "TR %.1f step dec=%d vrows=%d pf=%d ms=%.1f draft_ms=%.1f set_ms=%.2f gpu_ms=%.1f%s\n", (now() - tz) * 1e3, step_dec, nv, pfr,
+                    tstep * 1e3, tdraft * 1e3, tset * 1e3, (m.c.gpu_s - gpu0) * 1e3, ex);
           }
           for (size_t i = 0; i < W.size(); i++) {
             Req* r = who[i];
             if (!W[i].n) { lg[i].swap(r->pre_logits); continue; }
-            const bool greedy = r->temperature <= 0.f;
+            const bool greedy = r->plain_greedy();
             const bool fin = !r->decoding && r->fed.size() + (size_t)W[i].n == r->prompt.size();  // the prompt's last chunk
             if (!r->decoding && !fin) continue;  // a prompt's inner chunk: no output
             if (greedy)
@@ -397,6 +496,9 @@ int main(int argc, char** argv) {
               }
           }
           steps++;
+          if (memlog && steps % memlog == 0)
+            fprintf(stderr, "ink_server: mem steps %llu allocated %.3f GiB footprint %.3f GiB\n", (unsigned long long)steps,
+                    g.dev.currentAllocatedSize / 1073741824.0, footprint_gib());
         }
         std::vector<Req*> to_draft;
         for (size_t i = 0; i < W.size(); i++) {
@@ -438,7 +540,7 @@ int main(int argc, char** argv) {
           r->decoding = true;
           if (!k) {
             emit.push_back(!pk[i].empty() ? pk[i][0] : sample(lg[i], *r));
-            if (dr && was_dec && r->temperature <= 0.f) { r->dep.update(0, 0, tstep); r->t_plain += tstep; r->n_plain++; }
+            if (dr && was_dec && r->plain_greedy()) { r->dep.update(0, 0, tstep); r->t_plain += tstep; r->n_plain++; }
           }
           char head[64];
           snprintf(head, sizeof head, "{\"id\":%lld,", r->id);
@@ -453,6 +555,7 @@ int main(int argc, char** argv) {
             t = emit[j];
             if (r->stop.count(t)) { why = "stop"; jstop = j; break; }
             r->gen.push_back(t);
+            r->note_out(t);
             send_line(fd, std::string(head) + "\"t\":[" + std::to_string(t) + "]}");
             if ((int)r->gen.size() >= r->max_tokens) { why = "length"; jstop = j; break; }
             if ((int)r->fed.size() + 1 + KM >= cap) { why = "length"; jstop = j; break; }
@@ -468,7 +571,7 @@ int main(int argc, char** argv) {
           if (why.empty()) {
             r->next = t;
             r->drafts.clear();
-            if (dr && r->temperature <= 0.f) to_draft.push_back(r);
+            if (dr && r->plain_greedy()) to_draft.push_back(r);
             continue;
           }
           std::string done = std::string(head) + "\"done\":\"" + why + "\",\"p\":" + std::to_string(r->prompt.size()) +
@@ -566,7 +669,8 @@ int main(int argc, char** argv) {
       shutdown(fd, SHUT_RDWR);  // ends the reader's recv
       in_thr.join();
       close(fd);
-      fprintf(stderr, "ink_server: client gone after %llu steps\n", (unsigned long long)steps);
+      fprintf(stderr, "ink_server: client gone after %llu steps; %.3f GiB allocated, footprint %.3f GiB\n", (unsigned long long)steps,
+              g.dev.currentAllocatedSize / 1073741824.0, footprint_gib());
     }
   }
   return 0;
