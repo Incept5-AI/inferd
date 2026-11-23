@@ -80,6 +80,12 @@ int main(int argc, char** argv) {
   // More decoding requests than DS_ROWS: a decode round is several steps of at most DS_ROWS rows (each request one
   // row a round), so every decode step stays on the batch-invariant row kernels whatever the number of requests.
   // Opt-in (env DS_DEC_SPLIT=1) until a served run with more decoders than DS_ROWS has exercised it.
+  // DS_CLASS_PACK=1 (env, opt-in until the ragged engine test and a served gate pass): a chunk step takes further
+  // prefilling requests' chunks after the turn's, in turn order, while each is cut exactly as when alone (up to
+  // step_tokens rows from its own position), is longer than 32 rows (shorter ones route as decode-shaped steps when
+  // alone) and the step stays within step_tokens rows. Wins back the chunk steps of many short follow-up turns.
+  const bool pack = cls && getenv("DS_CLASS_PACK") && atoi(getenv("DS_CLASS_PACK")) > 0;
+  unsigned long long packed_chunks = 0;
   const bool dec_split = getenv("DS_DEC_SPLIT") && atoi(getenv("DS_DEC_SPLIT")) > 0;
   const int dec_cap = cls && dec_split && knob::i(KN::DS_ROWS) > 0 ? std::min(knob::i(KN::DS_ROWS), 32) : 1 << 30;
   setenv("RESIDENCY", "1", 0);  // 279 GiB of weights: without a residency set every command buffer re-wires its layer
@@ -367,9 +373,29 @@ int main(int argc, char** argv) {
                   items.size(), m.rows_after(items), m.max_rows, (unsigned long long)who.back()->id, items.back().toks.size());
           items.pop_back(); who.pop_back();
         }
+        uint64_t turn_last = turn ? turn->adm : 0;  // the last request served by this chunk step
+        if (pass == 1 && pack && turn && items.size() == 1 && (int)items[0].toks.size() > 32) {
+          int used = (int)items[0].toks.size();
+          std::vector<Req*> pf;  // the other prefilling requests, in turn order after `turn`
+          for (auto& r : running) if (r->done_pref < (int)r->prompt.size() && r.get() != turn) pf.push_back(r.get());
+          std::sort(pf.begin(), pf.end(), [&](Req* a, Req* b) {
+            const bool wa = a->adm < turn->adm, wb = b->adm < turn->adm;  // those before `turn` come after the wrap
+            return wa != wb ? wb : a->adm < b->adm;
+          });
+          for (Req* r : pf) {
+            const int k = std::min(step_tokens, (int)r->prompt.size() - r->done_pref);  // its cut when alone
+            if (k <= 32 || used + k > step_tokens) break;  // turn order is kept: stop at the first that does not fit
+            items.push_back({r->seq.get(), std::vector<int>(r->prompt.begin() + r->done_pref, r->prompt.begin() + r->done_pref + k), false,
+                             r->done_pref + k == (int)r->prompt.size()});
+            who.push_back(r);
+            if (!m.fits(items)) { items.pop_back(); who.pop_back(); break; }
+            used += k; turn_last = r->adm; packed_chunks++;
+          }
+        }
         if (items.empty()) continue;
         logits.resize(items.size() * (size_t)m.V);
-        if (!no_prefetch && cls) {  // Engram rows of the next step's chunk, when the next step is a chunk step
+        if (!no_prefetch && cls && pass == 1 && items.size() > 1) m.pf_next.clear();  // packed: no prediction
+        else if (!no_prefetch && cls) {  // Engram rows of the next step's chunk, when the next step is a chunk step
           // After this step: the chunk's request has moved on (or decodes); a decode step leaves the prompts as they are.
           const bool ends = turn && turn->done_pref + (int)items[0].toks.size() == (int)turn->prompt.size();
           const int nd1 = n_dec + (ends ? 1 : 0), np1 = n_pf - (ends ? 1 : 0);
@@ -413,7 +439,7 @@ int main(int argc, char** argv) {
         if (greedy) m.step(items, nullptr, picks.data());  // GPU argmax, no logits copy
         else m.step(items, logits.data());
         (pass == 0 ? steps_dec : pass == 1 ? steps_pf : steps_mix)++;
-        if (pass == 1) { dec_run = 0; last_adm = turn->adm; } else if (pass == 0 && !round_open && dec_run < (1 << 20)) dec_run++;
+        if (pass == 1) { dec_run = 0; last_adm = turn_last; } else if (pass == 0 && !round_open && dec_run < (1 << 20)) dec_run++;
         if (dr)  // DSpark context: the last rows of every prompt chunk (taps rows follow the items' rows at the step's end)
           for (size_t i = 0, r0 = 0; i < items.size(); r0 += m.rows_out[i], i++) {
             Req& q = *who[i];
@@ -437,8 +463,8 @@ int main(int argc, char** argv) {
         }  // @autoreleasepool
       }
       close(fd);
-      printf("ds_server: client disconnected; steps so far: %llu decode, %llu prompt chunk, %llu mixed (DS_CLASS %d, DS_DEC_PER_PF %d)\n",
-             steps_dec, steps_pf, steps_mix, (int)cls, dec_per_pf);
+      printf("ds_server: client disconnected; steps so far: %llu decode, %llu prompt chunk, %llu mixed (DS_CLASS %d, DS_DEC_PER_PF %d; %llu chunks packed beside another)\n",
+             steps_dec, steps_pf, steps_mix, (int)cls, dec_per_pf, packed_chunks);
       fflush(stdout);
     }
   }
