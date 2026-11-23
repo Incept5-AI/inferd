@@ -114,6 +114,12 @@ struct Model : core::CacheView {
   // The pick ring (refactor X1; core::StepHost::pick / seq_feed): allocate it (after enable_spec, which sizes the
   // output rows). false: the model has none, and steps must leave pick at -1 and seq_feed empty of feeds.
   virtual bool enable_picks() { return false; }
+  // Lookahead (refactor X1 stage 3; core::StepHost::stage / blind), a per-model capability on top of the pick ring:
+  // steps of one-row sequences may be recorded and submitted while the previous step runs, with fed tokens the host has
+  // not seen. false: the model (or this build of it) cannot, and the scheduler waits for every step before the next.
+  virtual bool enable_lookahead() { return false; }
+  // A ring entry's picks ([output row], host-readable once the step that wrote it has completed); nullptr: no ring.
+  virtual const int* picks(int entry) const { (void)entry; return nullptr; }
 
   // One step: plan and upload h (returns its token rows T), install host-built token trees for verify sequence b,
   // record the forward pass (and the verify head), then read the outputs once the step has completed.

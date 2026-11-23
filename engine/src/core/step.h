@@ -77,6 +77,12 @@ struct StepHost {
   // when the host has read it, or a placeholder the backend must not use (lookahead).
   int pick = -1;
   std::vector<int> seq_feed;
+  // Lookahead (X1 stage 3; Model::enable_lookahead): a step may be recorded and submitted while the previous one still
+  // runs. stage: the host staging set (0 / 1) the backend uploads this step's inputs into; two steps in flight
+  // together never share one. blind: the fed rows' entries in `tokens` are placeholders (the host has not read the
+  // previous step's picks): everything the backend derives from those tokens must be derived on the device.
+  int stage = 0;
+  bool blind = false;
 
   int S() const { return (int)seq_slot.size(); }
   int T() const { return (int)tokens.size(); }
@@ -96,6 +102,8 @@ struct StepHost {
     seq_tree.clear(); seq_blocks.clear(); seq_samp.clear(); seq_media.clear(); logit_rows.clear(); seq_before.clear();
     pick = -1;
     seq_feed.clear();
+    stage = 0;
+    blind = false;
   }
   // Spark's form: tokens at positions ctx0.., want_logits 0 none, 1 last row, 2 all rows; spec: a verify block;
   // npend: accepted rows of this slot's last verify still to fold (deferred-fold backends; 0 on Metal).

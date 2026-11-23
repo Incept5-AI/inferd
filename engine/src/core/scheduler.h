@@ -311,6 +311,21 @@ struct Scheduler {
   int pick_cur = 0;
   uint64_t step_no = 0, stat_picks = 0, stat_feeds = 0;
   static bool pick_ok(const Request& q) { return q.temperature <= 0 && !q.grammar && !q.processed(); }
+  // StepPipeline, stage 3 (X1_LOOK): lookahead. `flight` is a step submitted and not yet waited for: its rows are the
+  // running sequences in order (one row each, output row j for running[j]), its picks go to ring entry `ring`. While
+  // it is live a sequence's `computed` and `tokens` do not include its row. See look_ok() for when the next step may
+  // be submitted before the flight is read, and drain() for everything else.
+  bool look = false;
+  struct Flight {
+    std::unique_ptr<ops::StepRecorder> rec;
+    std::vector<uint64_t> ids;
+    int ring = 0;
+    uint64_t step = 0;
+    bool live = false;
+  } flight;
+  int look_stage = 0;
+  std::vector<std::array<int, 3>> look_tok;  // per row: the two tokens before it and its own (0 when fed blind)
+  uint64_t stat_look = 0, stat_drain = 0;
   uint64_t stat_x1_tokens = 0;  // tokens delivered (X1_PROF: tokens per step)
   // X1_PROF=N (timing only; refactor X1 stage 1): where the time of a lone decoder's steps goes. Per step, in ms:
   // gap (the previous step()'s return to this entry: the server's event flush and request poll), plan (entry to the
@@ -633,6 +648,7 @@ struct Scheduler {
     }
     mspec = m.spec_caps();
     picks = knob::i(KN::X1_PICK) && m.enable_picks();  // after enable_spec: the ring holds one pick per output row
+    look = picks && !drafter && knob::i(KN::X1_LOOK) && m.enable_lookahead();
     // Resume at any trie node only without slot state: no slot caches in the layout (GDN, PLE) and no drafter rings.
     stateless = m.layout().stateless() && (!drafter || drafter->stateless_resume()) && (knob::on(KN::PREFIX_ANY));
     if (d && mi.moe) {
@@ -761,6 +777,7 @@ struct Scheduler {
   bool idle() const { return waiting.empty() && running.empty(); }
 
   void cancel(uint64_t id) {
+    drain();  // a running sequence's slot and blocks may be in use by the step in flight
     for (auto it = waiting.begin(); it != waiting.end(); ++it)
       if (it->req.id == id) {
         emit(Event{id, {}, true, "cancelled", (int)it->req.prompt.size(), 0, 0});
@@ -1852,8 +1869,158 @@ struct Scheduler {
     return false;
   }
 
+  // Decode snapshots: a sequence whose last committed step ended on a boundary snapshots at the next step's start.
+  void note_gen_snap(Seq& s) {
+    if (s.req.gen_snap && snap_gen > 0 && s.decoding() && s.computed % KV_BLOCK == 0 &&
+        (s.computed % snap_gen == 0 || s.computed - s.last_snap >= snap_gen / 2))
+      s.snap_due = true;
+  }
+
+  // Lookahead (X1 stage 3). May the next step be submitted now, before the flight (if any) is read? Only when every
+  // running sequence is a greedy decoder whose rows need nothing from the host, nothing waits for admission, and the
+  // row the step would compute is not the first of a KV block: block boundaries (allocation, decode snapshots, the
+  // end-of-turn slot donation) are always taken with nothing in flight, so a sequence that stops on the flight's pick
+  // never has a snapshot point behind the extra row the lookahead step computed for it.
+  bool look_ok() const {
+    if (!look || !waiting.empty() || running.empty() || (int)running.size() > mcap.max_seqs) return false;
+    if (flight.live && flight.ids.size() != running.size()) return false;
+    for (size_t j = 0; j < running.size(); j++) {
+      const Seq& s = running[j];
+      if (flight.live && flight.ids[j] != s.req.id) return false;
+      if (!s.decoding() || (int)s.tokens.size() != s.computed + 1 || s.snap_due || s.req.prefill_only || !pick_ok(s.req) ||
+          s.req.logprobs >= 0 || !s.ext_idx.empty() || !s.req.mrope.empty())
+        return false;
+      const int p = s.computed + (flight.live ? 1 : 0);  // the position the next step computes for s
+      if (p % KV_BLOCK == 0 || p / KV_BLOCK >= (int)s.blocks.size()) return false;
+      if (s.generated + (flight.live ? 2 : 1) > s.req.max_tokens) return false;  // its pick would be past max_tokens
+    }
+    return true;
+  }
+  // Wait for a flight and commit its picks: one token per running sequence. `next`: a step already submitted behind
+  // it (each sequence's next row); when a sequence finishes on this flight's pick, `next` is waited for too, the
+  // finished sequences' rows in it are dropped and the others' picks committed. Returns false when the step failed
+  // (every sequence finished with an error).
+  bool commit_flight(Flight& f, Flight* next) {
+    f.rec->wait();
+    ops::StepTimes tm;
+    const bool timed = x1prof.every > 0 && running.size() == 1 && f.rec->times(tm);
+    std::string err = f.rec->error();
+    f.live = false;
+    if (!err.empty() && next) { next->rec->wait(); next->rec->error(); next->live = false; }
+    if (!err.empty()) {
+      fprintf(stderr, "step failed: %s\n", err.c_str());
+      for (int i = (int)running.size() - 1; i >= 0; i--) finish(i, "error");
+      return false;
+    }
+    const int n = (int)running.size();
+    std::vector<std::string> why(n);
+    std::vector<char> fin(n, 0);
+    bool any = false;
+    const int* pk = m.picks(f.ring);
+    for (int j = 0; j < n; j++) {
+      Seq& s = running[j];
+      const int t = pk[j];
+      s.computed++;
+      s.pick_out = j, s.pick_step = f.step;
+      stat_picks++;
+      fin[j] = deliver(s, &t, 1, why[j]);
+      any |= fin[j] != 0;
+      if (!fin[j]) note_gen_snap(s);
+    }
+    if (timed) {
+      const auto now = std::chrono::steady_clock::now();
+      if (x1prof.last_ok) {
+        typedef X1Prof P;
+        x1prof.v[P::PERIOD].push_back(std::chrono::duration<double, std::milli>(now - x1prof.last_ret).count());
+        x1prof.v[P::BUSY].push_back(tm.busy * 1e3), x1prof.v[P::SPAN].push_back((tm.gpu1 - tm.gpu0) * 1e3);
+        x1prof.v[P::ENC].push_back((tm.submit - tm.begin) * 1e3), x1prof.v[P::SUBS].push_back(tm.subs);
+        for (int i : {P::GAP, P::PLAN, P::S2G, P::WAKE, P::POST}) x1prof.v[i].push_back(0);  // not separable: they overlap the GPU
+        x1prof.v[P::TOK].push_back(1);
+        if ((int)x1prof.v[0].size() >= x1prof.every) x1prof.report("lookahead");
+      }
+      x1prof.last_ret = now, x1prof.last_ok = true;
+    }
+    if (any && next) {  // a sequence finished: its row in `next` is dropped, the others' rows are committed
+      next->rec->wait();
+      err = next->rec->error();
+      next->live = false;
+      stat_drain++;
+      if (!err.empty()) {
+        fprintf(stderr, "step failed: %s\n", err.c_str());
+        for (int i = n - 1; i >= 0; i--) finish(i, fin[i] ? why[i] : "error");
+        return false;
+      }
+      const int* pn = m.picks(next->ring);
+      for (int j = 0; j < n; j++) {
+        if (fin[j]) continue;
+        Seq& s = running[j];
+        const int t = pn[j];
+        s.computed++;
+        s.pick_out = j, s.pick_step = next->step;
+        stat_picks++;
+        fin[j] = deliver(s, &t, 1, why[j]);
+        if (!fin[j]) note_gen_snap(s);
+      }
+    }
+    for (int i = n - 1; i >= 0; i--)
+      if (fin[i]) finish(i, why[i]);
+    return true;
+  }
+  // Wait for the step in flight and commit it: afterwards every sequence is in the state the plain path expects (its
+  // staged token known to the host). Called before anything but a lookahead step touches the running set.
+  void drain() {
+    if (!flight.live) return;
+    stat_drain++;
+    commit_flight(flight, nullptr);
+    flight.rec.reset();
+  }
+  // One lookahead step: record and submit the next row of every running sequence (fed from the flight's picks, or from
+  // the host-known staged token when nothing is in flight), then wait for and commit the flight.
+  bool look_step() {
+    const bool blind = flight.live;
+    const int n = (int)running.size();
+    std::vector<core::SeqStep> work;
+    look_tok.resize(n);
+    Flight next;
+    for (int j = 0; j < n; j++) {
+      Seq& s = running[j];
+      const int p = s.computed + (blind ? 1 : 0);
+      look_tok[j] = {p >= 2 ? s.tokens[p - 2] : 0, p >= 1 ? s.tokens[p - 1] : 0, blind ? 0 : s.tokens[p]};
+      core::SeqStep sw{s.slot, &s.blocks, p, &look_tok[j][2], 1, false};
+      sw.rope_delta = s.req.rope_delta;
+      sw.feed = blind ? j : (s.pick_out >= 0 && s.pick_step == step_no ? s.pick_out : -1);
+      work.push_back(sw);
+      next.ids.push_back(s.req.id);
+    }
+    step_host.assign(work);
+    step_no++;
+    pick_cur ^= 1;
+    look_stage ^= 1;
+    step_host.pick = pick_cur;
+    step_host.stage = look_stage;
+    step_host.blind = blind;
+    StepHooks& hk = m.hooks();
+    const int saved_split = hk.split();
+    hk.set_split(0);  // one submission: the host's recording overlaps the flight, and error() stays per step
+    hk.set_no_split(false);
+    const int T = m.set_batch(step_host);
+    next.rec = be.begin_step();
+    m.encode_step(*next.rec, T, n);
+    next.rec->submit();
+    hk.set_split(saved_split);
+    next.ring = pick_cur, next.step = step_no, next.live = true;
+    stat_look++;
+    if (flight.live && !commit_flight(flight, &next)) return true;
+    flight = std::move(next);  // not live any more when commit_flight drained it
+    return true;
+  }
+
   // One engine step. Returns false when there was nothing to do.
   bool step() {
+    if (look) {
+      if (look_ok()) return look_step();
+      drain();
+    }
     const auto x1_in = std::chrono::steady_clock::now();
     std::vector<std::pair<int, int>> restores, snaps, gsnaps;
     std::vector<int> zeros;

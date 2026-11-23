@@ -603,6 +603,7 @@ int main(int argc, char** argv) {
           {  // agent contexts and sessions (Scheduler: "Agent contexts and sessions")
             const std::string& op = v["op"].s;
             std::string why, extra;
+            if (!op.empty()) sch.drain();  // cache and session operations run with nothing in flight
             if (op == "ctx_drop") why = sch.ctx_drop(str_field(v, "ctx"));
             else if (op == "ctx_offload") why = sch.ctx_offload(str_field(v, "ctx"));
             else if (op == "session_drop") why = sch.session_drop(str_field(v, "session"), false);
@@ -718,6 +719,7 @@ int main(int argc, char** argv) {
         }
         if (gone) {
           shutdown(fd, SHUT_RDWR);  // the reader returns; nothing more is written to this client
+          sch.drain();  // nothing in flight while slots and blocks are freed
           while (!sch.running.empty()) sch.finish(sch.running.size() - 1, "cancelled");
           sch.waiting.clear();
           break;
@@ -731,6 +733,9 @@ int main(int argc, char** argv) {
       if (sch.picks)
         printf("inferd: pick ring: %llu tokens picked on the GPU, %llu fed from it%s\n", (unsigned long long)sch.stat_picks,
                (unsigned long long)sch.stat_feeds, sch.x1_check ? " (every one checked against the host)" : "");
+      if (sch.look)
+        printf("inferd: lookahead: %llu steps submitted ahead, %llu drains\n", (unsigned long long)sch.stat_look,
+               (unsigned long long)sch.stat_drain);
       if (sch.stat_spec_sampled_rows || sch.stat_spec_refused)
         printf("inferd: speculative sampling: %llu rows committed, %llu of them sampled on the host (nucleus beyond %d "
                "candidates); %llu sampled requests not speculated (not exact on the GPU)\n",

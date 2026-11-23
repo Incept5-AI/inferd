@@ -189,13 +189,36 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   bool verify = false;
   // The pick ring (refactor X1; core::StepHost::pick / seq_feed): two entries of one int per output row, the per-
   // sequence feed table, and this step's entry (-1: none) / whether any sequence is fed.
-  BufRef pick_ring[2], feed_buf;
+  BufRef pick_ring[2], feed_bufs[2];  // one feed table per staging set
   int step_pick = -1;
   bool any_feed = false;
   bool enable_picks() override {
     if (pick_ring[0].buf) return true;
     for (BufRef& r : pick_ring) r = g.alloc((size_t)std::max(io.max_out, max_seqs) * 4);
-    feed_buf = g.alloc((size_t)max_seqs * 4);
+    for (BufRef& r : feed_bufs) r = g.alloc((size_t)max_seqs * 4);
+    return true;
+  }
+  const int* picks(int entry) const override { return pick_ring[entry].buf ? pick_ring[entry].ptr<int>() : nullptr; }
+  // Lookahead (X1 stage 3): a second staging set for steps of up to max_seqs one-row sequences (alloc_batch), so a
+  // step's tables can be written while the previous step still reads its own. Flash-Next: a blind step's PLE n-gram
+  // ids are computed on the GPU after tok_feed (ple_ids_gpu, the kernel MTP's drafts use) from the two tokens before
+  // each row, which the host does know. Not with the Neural Engine split (such a step runs while it is recorded) and
+  // not under PROF_KERNELS (every dispatch is its own command buffer).
+  bool look = false, step_blind = false;
+  int cur_stage = 0;  // stage_bs[2] (the two sets' buffers and flags) is declared after BatchState
+  BufRef la_hist[2], la_ngtab;
+  bool enable_lookahead() override {
+    if (look) return true;
+    if (!pick_ring[0].buf || Enc::prof || ane_rows(1) > 0) return false;
+    stage_bs[1] = alloc_batch(max_seqs);
+    if (ple_ids_buf.buf) {
+      stage_bs[1].ple_ids = g.alloc((size_t)max_seqs * ngram.heads * 4);
+      const std::vector<int64_t> t = ngram.table();
+      la_ngtab = g.alloc(t.size() * 8);
+      memcpy(la_ngtab.ptr<char>(), t.data(), t.size() * 8);
+      for (BufRef& r : la_hist) r = g.alloc((size_t)max_seqs * 2 * 4);
+    }
+    look = true;
     return true;
   }
   // Every cache buffer (src/cache_store.h; layout: Qwen35Config::cache_layout). The vectors below are the kernels'
@@ -1042,6 +1065,18 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     qsa_maxn = 0;
     qsa_nix = 0;
     n_row1 = qsa_noff = n_mode0 = n_direct = 0;
+    if (h.stage != cur_stage) {  // the other staging set (lookahead): this step's tables go into their own buffers
+      if (!look || h.stage < 0 || h.stage > 1) { fprintf(stderr, "set_batch: staging set %d without enable_lookahead\n", h.stage); abort(); }
+      if (h.stage == 1 && (h.T() > max_seqs || h.T() != h.S())) {
+        fprintf(stderr, "set_batch: staging set 1 holds one-row sequences (%d rows, %d sequences, max %d)\n", h.T(), h.S(), max_seqs);
+        abort();
+      }
+      stage_bs[cur_stage] = save_batch();
+      load_batch(stage_bs[h.stage]);
+      cur_stage = h.stage;
+    }
+    step_blind = h.blind;
+    if (h.blind && !look) { fprintf(stderr, "set_batch: a blind step without enable_lookahead\n"); abort(); }
     const int T = io.fill(h, cfg.hidden, max_blocks);  // StepDev (also resets any_ext, any_sample*, samp_wide, n_out): inputs, out rows, sampling, spec_end
     step_pick = pick_ring[0].buf ? h.pick : -1;
     any_feed = false;
@@ -1056,7 +1091,12 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
       any_feed = true;
     }
     if (any_feed)
-      for (int b = 0; b < h.S(); b++) feed_buf.ptr<int>()[b] = h.seq_feed[b];
+      for (int b = 0; b < h.S(); b++) feed_bufs[cur_stage].ptr<int>()[b] = h.seq_feed[b];
+    if (h.blind && la_hist[0].buf)  // ple_ids_gpu's history: hist[2b] = the token before the row, hist[2b + 1] the one before that
+      for (int b = 0; b < h.S(); b++) {
+        la_hist[cur_stage].ptr<int>()[2 * b] = h.before(b)[1];
+        la_hist[cur_stage].ptr<int>()[2 * b + 1] = h.before(b)[0];
+      }
     if (spec_sized) {  // the one verify-row sizing (core::SpecSizing): a step may never plan more than it sized
       int vr = 0;
       for (int b = 0; b < h.S(); b++) vr += h.seq_spec[b] ? h.n(b) : 0;
@@ -1180,9 +1220,10 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     bool any_multi = false, any_nax = false, any_mpp = false, any_mpp32 = false, any_chunk = false, any_ext = false,
          any_sample = false, any_sample_full = false, samp_wide = false, cascade = false;
     std::vector<FlashSeq> flash;
-    int step_pick = -1;     // the pick ring entry and the feed flag are step-wide too (X1): the drafter passes'
-    bool any_feed = false;  // set_batch must not clear the target step's
+    int step_pick = -1;     // the pick ring entry and the feed flags are step-wide too (X1): the drafter passes'
+    bool any_feed = false, step_blind = false;  // set_batch must not clear the target step's
   };
+  BatchState stage_bs[2];  // lookahead: the two staging sets (enable_lookahead)
   BatchState save_batch() const {
     BatchState b{io.tok, io.pos, io.tseq, io.slot, io.block_table, io.seq_start, io.seq_len, io.out_row, io.spec, io.samp, io.out_base, rflag, io.rpos, io.ext,
                  ple_ids_buf, qsa_rows, qsa_ustart, qsa_ulen};
@@ -1194,7 +1235,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     b.any_multi = any_multi; b.any_nax = any_nax; b.any_mpp = any_mpp; b.any_mpp32 = any_mpp32;
     b.any_chunk = any_chunk; b.any_ext = io.any_ext; b.any_sample = io.any_sample; b.any_sample_full = io.any_sample_full; b.samp_wide = io.samp_wide; b.cascade = cascade;
     b.flash = flash;
-    b.step_pick = step_pick; b.any_feed = any_feed;
+    b.step_pick = step_pick; b.any_feed = any_feed; b.step_blind = step_blind;
     return b;
   }
   void load_batch(const BatchState& b) {
@@ -1209,7 +1250,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     any_multi = b.any_multi; any_nax = b.any_nax; any_mpp = b.any_mpp; any_mpp32 = b.any_mpp32;
     any_chunk = b.any_chunk; io.any_ext = b.any_ext; io.any_sample = b.any_sample; io.any_sample_full = b.any_sample_full; io.samp_wide = b.samp_wide; cascade = b.cascade;
     flash = b.flash;
-    step_pick = b.step_pick; any_feed = b.any_feed;
+    step_pick = b.step_pick; any_feed = b.any_feed; step_blind = b.step_blind;
   }
   // Buffers for a batch of up to `seqs` single-row sequences (no PLE ids, no cascade).
   BatchState alloc_batch(int seqs) {
@@ -1615,8 +1656,14 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     const int H = cfg.hidden;
     EmbedArgs ea{H};
     if (any_feed) {  // fed sequences' first tokens: the previous step's picks, before anything reads io.tok
-      e.k("tok_feed").buf(0, io.tok).buf(1, io.seq_start).buf(2, feed_buf).buf(3, pick_ring[step_pick ^ 1]).args(4, S);
+      e.k("tok_feed").buf(0, io.tok).buf(1, io.seq_start).buf(2, feed_bufs[cur_stage]).buf(3, pick_ring[step_pick ^ 1]).args(4, S);
       e.threads(S3(S), S3(std::min(S, 64)));
+    }
+    if (step_blind && ple_ids_buf.buf) {  // the host hashed placeholders: every row's n-gram ids from the fed tokens
+      struct { int heads_per, ngram, heads, eos, all; } na{ngram.heads_per, ngram.ngram, ngram.heads, ngram.eos, 1};
+      e.k("ple_ids_gpu").buf(0, io.tok).buf(1, io.seq_start).buf(2, io.seq_len).buf(3, io.spec).buf(4, io.pos).buf(5, la_hist[cur_stage])
+          .buf(6, la_ngtab).buf(7, ple_ids_buf).args(8, na);
+      e.threads(S3(ngram.heads, 1, S), S3(ngram.heads, 1, 1));
     }
     e.k(embed.bits == 16 ? "embed16" : embed.bits == 8 ? "embed8" : "embed4").buf(0, io.tok).buf(1, embed.wq).buf(2, embed.s).buf(3, embed.b).buf(4, x).args(5, ea);
     e.threads(S3(H, T), S3(256));
