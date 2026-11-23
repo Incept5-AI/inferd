@@ -183,7 +183,7 @@ int main(int argc, char** argv) {
 
     // 1n / 4n. qsa_nx (QSA_IX=2, tensor units; bf16 KV on NAX GPUs): against its fp64 reference, a repeat, and alone on a
     // row subset with another split count.
-    const bool has_nx = !m.kv8 && g.nax;
+    const bool has_nx = g.nax;  // qsa_nx, or qsa_nx_kv8 under KV8=1
     Snap nx;
     if (has_nx) {
       nx = pass(2, 1);
@@ -202,8 +202,8 @@ int main(int argc, char** argv) {
       struct { int K, ratio, dense_end; } aq{K, ratio, 0};
       id<MTLCommandBuffer> cb = [g.queue commandBuffer];
       Enc e(g, cb);
-      e.k("qsa_nx").buf(0, m.qbuf).buf(1, m.kc[last->idx]).buf(2, m.vc[last->idx]).buf(3, m.io.block_table).buf(4, m.io.pos)
-          .buf(5, m.io.tseq).buf(6, part2).args(7, qa).buf(8, rows2).buf(11, m.qsa_sel).args(12, aq);
+      e.k(m.kv8 ? "qsa_nx_kv8" : "qsa_nx").buf(0, m.qbuf).buf(1, m.kc[last->idx]).buf(2, m.vc[last->idx]).buf(3, m.io.block_table).buf(4, m.io.pos)
+          .buf(5, m.io.tseq).buf(6, part2).args(7, qa).buf(8, rows2).buf(9, m.ks[last->idx]).buf(10, m.vs[last->idx]).buf(11, m.qsa_sel).args(12, aq);
       e.groups(S3((int)sub.size(), last->hkv), S3(64));
       e.end();
       [cb commit];
