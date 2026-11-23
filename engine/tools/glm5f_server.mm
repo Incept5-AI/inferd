@@ -29,6 +29,8 @@ struct Req {
   std::mt19937_64 rng{0};
   bool decoding = false, cancelled = false;
   int next = -1;  // the sampled token to feed next (decode)
+  uint64_t lh = 1469598103934665603ull;  // INFERD_DEBUG: FNV-1a over every logits row this request sampled from
+  int lhn = 0;
 };
 struct Slot { long long owner = -1; std::vector<int> toks, snap; double used = 0; };  // snap: tokens at the state snapshot (a prompt's end)
 
@@ -140,6 +142,9 @@ int main(int argc, char** argv) {
           else if ((int)r->fed.size() + 1 >= cap) why = "length";
         }
         if (why.empty()) { r->next = t; return false; }
+        if (knob::present(KN::INFERD_DEBUG))  // alone-vs-together checks: equal hashes = equal logits bytes on the logits path
+          fprintf(stderr, "g5srv req %lld: p %zu c %zu cached %d logits_hash %016llx over %d rows\n", r->id, r->prompt.size(),
+                  r->gen.size(), r->cached, (unsigned long long)r->lh, r->lhn);
         std::string done = std::string(head) + "\"done\":\"" + why + "\",\"p\":" + std::to_string(r->prompt.size()) +
                            ",\"c\":" + std::to_string(r->gen.size()) + ",\"cached\":" + std::to_string(r->cached) + ",\"spec\":0";
         if (why == "stop") done += ",\"stop_tok\":" + std::to_string(t);
@@ -273,44 +278,75 @@ int main(int argc, char** argv) {
         if (running.empty()) continue;
         {
         // One step: every decoding request's token, then prefill chunks up to pf_rows.
-        std::vector<G5Engine::Work> W;
-        std::vector<Req*> who;
-        std::vector<int> owned;  // decode tokens need storage that outlives this block
+        // G5_ROWCLASS=1 (IDEAS #76; Inkling's and Hy4's fix): each ROW CLASS is a step of its own. The decode rows form one
+        // step (the fast paths: a row's bits do not depend on the other rows), and ONE prefilling request (the oldest)
+        // feeds one chunk of min(left, pf_rows) rows alone, so a prompt's chunk boundaries and its steps' kernels are
+        // the ones it gets when it is the only request: staggered replies equal alone replies. Default 0: one ragged
+        // step whose kernels follow its total rows and whose prefill budget is shared (chunk sizes depend on company).
+        static const bool rowclass = knob::i(KN::G5_ROWCLASS);
+        static const bool dbg = knob::present(KN::INFERD_DEBUG);
+        std::vector<int> owned;  // decode tokens need storage that outlives the steps
         owned.reserve(running.size());
         for (auto* r : running) {
           if (r->cancelled || !r->decoding) continue;
           owned.push_back(r->next);
         }
-        int oi = 0, budget = pf_rows;
-        for (auto* r : running) {
-          if (r->cancelled) continue;
-          if (r->decoding) { W.push_back({r->slot, (int)r->fed.size(), &owned[oi++], 1}); who.push_back(r); continue; }
-          const int pos = (int)r->fed.size(), left = (int)r->prompt.size() - pos;
-          const int n = std::min(left, budget);
-          if (n <= 0) continue;
-          budget -= n;
-          W.push_back({r->slot, pos, r->prompt.data() + pos, n});
-          who.push_back(r);
-        }
-        std::vector<std::vector<float>> lg;
-        static const bool dbg = knob::present(KN::INFERD_DEBUG);
-        const double t0 = dbg ? now() : 0;
-        if (!W.empty()) { lg = eng.step(W); steps++; }
-        if (dbg && !W.empty()) {  // IDEAS #81: served step sizes (decode rows + each prefill chunk) and their wall time
-          std::string ch; int nd = 0;
-          for (size_t i = 0; i < W.size(); i++) {
-            if (who[i]->decoding) { nd++; continue; }
-            ch += (ch.empty() ? "" : ",") + std::to_string(W[i].pos0) + "+" + std::to_string(W[i].n);
+        auto run = [&](std::vector<G5Engine::Work>& W, std::vector<Req*>& who) {
+          if (W.empty()) return;
+          const double t0 = dbg ? now() : 0;
+          std::vector<std::vector<float>> lg = eng.step(W);
+          steps++;
+          if (dbg) {  // IDEAS #81: served step sizes (decode rows + each prefill chunk) and their wall time
+            std::string ch; int nd = 0;
+            for (size_t i = 0; i < W.size(); i++) {
+              if (who[i]->decoding) { nd++; continue; }
+              ch += (ch.empty() ? "" : ",") + std::to_string(W[i].pos0) + "+" + std::to_string(W[i].n);
+            }
+            fprintf(stderr, "g5srv step: decode %d, prefill [%s], %.1f ms\n", nd, ch.c_str(), (now() - t0) * 1e3);
           }
-          fprintf(stderr, "g5srv step: decode %d, prefill [%s], %.1f ms\n", nd, ch.c_str(), (now() - t0) * 1e3);
-        }
-        for (size_t i = 0; i < W.size(); i++) {
-          Req* r = who[i];
-          for (int j = 0; j < W[i].n; j++) r->fed.push_back(W[i].toks[j]);
-          if (!r->decoding && r->fed.size() < r->prompt.size()) continue;  // more prompt to go
-          if (!r->decoding && !no_snap) { eng.snap(r->slot, true); slots[r->slot].snap = r->prompt; }
-          r->decoding = true;
-          emit(r, sample(lg[i], *r));
+          for (size_t i = 0; i < W.size(); i++) {
+            Req* r = who[i];
+            for (int j = 0; j < W[i].n; j++) r->fed.push_back(W[i].toks[j]);
+            if (!r->decoding && r->fed.size() < r->prompt.size()) continue;  // more prompt to go
+            if (!r->decoding && !no_snap) { eng.snap(r->slot, true); slots[r->slot].snap = r->prompt; }
+            r->decoding = true;
+            if (dbg) {
+              const unsigned char* b = (const unsigned char*)lg[i].data();
+              for (size_t q = 0; q < lg[i].size() * sizeof(float); q++) r->lh = (r->lh ^ b[q]) * 1099511628211ull;
+              r->lhn++;
+            }
+            emit(r, sample(lg[i], *r));
+          }
+        };
+        std::vector<G5Engine::Work> W;
+        std::vector<Req*> who;
+        int oi = 0, budget = pf_rows;
+        if (rowclass) {
+          Req* pf = nullptr;  // the oldest request still prefilling (it was not decoding when this iteration began)
+          for (auto* r : running) {
+            if (r->cancelled) continue;
+            if (r->decoding) { W.push_back({r->slot, (int)r->fed.size(), &owned[oi++], 1}); who.push_back(r); }
+            else if (!pf) pf = r;
+          }
+          run(W, who);
+          if (pf) {
+            const int pos = (int)pf->fed.size(), n = std::min((int)pf->prompt.size() - pos, pf_rows);
+            std::vector<G5Engine::Work> W2{{pf->slot, pos, pf->prompt.data() + pos, n}};
+            std::vector<Req*> who2{pf};
+            if (n > 0) run(W2, who2);
+          }
+        } else {
+          for (auto* r : running) {
+            if (r->cancelled) continue;
+            if (r->decoding) { W.push_back({r->slot, (int)r->fed.size(), &owned[oi++], 1}); who.push_back(r); continue; }
+            const int pos = (int)r->fed.size(), left = (int)r->prompt.size() - pos;
+            const int n = std::min(left, budget);
+            if (n <= 0) continue;
+            budget -= n;
+            W.push_back({r->slot, pos, r->prompt.data() + pos, n});
+            who.push_back(r);
+          }
+          run(W, who);
         }
         }
       release:
