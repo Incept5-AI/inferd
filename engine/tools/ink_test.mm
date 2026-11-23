@@ -10,6 +10,7 @@
 //   ink_test batch MODEL TOKS CHUNK [NDEC]        batch invariance: sequences alone vs together (prefill + decode)
 //   ink_test mixed MODEL TOKS CHUNK [NA]         mixed steps: NA decode rows beside another sequence's prefill chunks
 //                                                 vs each in steps of its own (row classes, model.h linc): byte-identical?
+//   ink_test headcmp MODEL TOKS R NDEC [CHUNK]    INK_HEAD_NAX's bits: R rows decoded with the fixed-order head and the NAX head
 //   ink_test spec MODEL TOKS B NGEN [K] [PREFIX]  drafted == plain (D15): the first B sequences (PREFIX tokens each)
 //                                                 decoded greedily together, plain and with the DSpark drafter (K
 //                                                 drafts per round, 0 = cost-priced depth); every emitted token and the
@@ -306,6 +307,91 @@ int main(int argc, char** argv) {
         if (memcmp(solo[b][k].data(), tog[b][k].data(), (size_t)Vu * 4)) { bad++; fprintf(stderr, "seq %d step %zu differs\n", b, k); }
     printf("batch: %s (%d sequences x %zu outputs, chunk %d)\n", bad ? "DIFFERENT" : "byte-identical", B, solo[0].size(), chunk);
     return bad ? 1 : 0;
+  }
+  if (cmd == "headcmp") {
+    // ink_test headcmp MODEL TOKS R NDEC [CHUNK=256]: the cost in bits of INK_HEAD_NAX. R sequences (TOKS' sequences
+    // cycled, each cut 16 tokens shorter than the one before) are prefilled into two slot sets, then NDEC greedy decode
+    // steps of all R rows run on both sets with the same tokens (set A's picks): set A with the fixed-order head
+    // (ink_mv16), set B with the NAX head. Everything before the head takes the same route in both, so the hidden
+    // rows are the same bytes and only the head's arithmetic differs. Prints per-row max |dlogit|, KL(A || B),
+    // pick flips and the margin (A's top-1 minus top-2 logit) at each flip. Needs R > INK_ROWK for the NAX head to run.
+    auto seqs = read_toks(argv[3]);
+    const int R = atoi(argv[4]), ndec = atoi(argv[5]), chunk = argc > 6 ? atoi(argv[6]) : 256;
+    const int Tn = (int)seqs[0].size(), Vu0 = 0;
+    (void)Vu0;
+    Inkling m(g, ck, std::max(chunk, 2 * R), 2 * R, 2 * R, Tn + ndec + chunk + 8);
+    const int Vu = m.cfg.Vu;
+    std::vector<int> len(R);
+    std::vector<std::vector<int>> first(2, std::vector<int>(R));
+    for (int arm = 0; arm < 2; arm++)
+      for (int r = 0; r < R; r++) {
+        const auto& sq = seqs[r % seqs.size()];
+        len[r] = std::max(32, Tn - 16 * r);
+        const int sl = arm * R + r;
+        m.zero_slot(sl);
+        for (int p0 = 0; p0 < len[r]; p0 += chunk) {
+          const int n = std::min(chunk, len[r] - p0);
+          m.set_step(std::vector<int>(sq.begin() + p0, sq.begin() + p0 + n), {p0}, {n}, {sl});
+          m.run({n - 1});
+        }
+        const float* l = m.logits.ptr<float>();
+        first[arm][r] = (int)(std::max_element(l, l + Vu) - l);
+      }
+    int pre_bad = 0;
+    for (int r = 0; r < R; r++) pre_bad += first[0][r] != first[1][r];
+    std::vector<int> tok = first[0];
+    std::vector<float> la((size_t)R * Vu), lb((size_t)R * Vu);
+    double max_d = 0, max_kl = 0, sum_kl = 0, min_flip_margin = 1e9, max_flip_margin = 0;
+    std::vector<double> kls, dmaxs;
+    int flips = 0, rows_n = 0, hbad = 0;
+    for (int i = 0; i < ndec; i++) {
+      std::vector<int> rows(R), ones(R, 1), pos(R), sl(R);
+      for (int r = 0; r < R; r++) { rows[r] = r; pos[r] = len[r] + i; sl[r] = r; }
+      m.head_nax = false;
+      m.set_step(tok, pos, ones, sl);
+      m.run(rows);
+      memcpy(la.data(), m.logits.ptr<float>(), la.size() * 4);
+      for (int r = 0; r < R; r++) sl[r] = R + r;
+      m.head_nax = true;
+      m.set_step(tok, pos, ones, sl);
+      m.run(rows);
+      memcpy(lb.data(), m.logits.ptr<float>(), lb.size() * 4);
+      for (int r = 0; r < R; r++) {
+        const float *a = &la[(size_t)r * Vu], *b = &lb[(size_t)r * Vu];
+        int ia = 0, ib = 0;
+        double ma = -1e30, mb = -1e30, a2 = -1e30, d = 0;
+        for (int v = 0; v < Vu; v++) {
+          if (a[v] > ma) { a2 = ma; ma = a[v]; ia = v; } else if (a[v] > a2) a2 = a[v];
+          if (b[v] > mb) { mb = b[v]; ib = v; }
+          d = std::max(d, (double)fabsf(a[v] - b[v]));
+        }
+        double za = 0, zb = 0;
+        for (int v = 0; v < Vu; v++) { za += exp(a[v] - ma); zb += exp(b[v] - mb); }
+        double kl = 0;
+        for (int v = 0; v < Vu; v++) {
+          const double pa = exp(a[v] - ma) / za;
+          if (pa > 0) kl += pa * ((a[v] - ma - log(za)) - (b[v] - mb - log(zb)));
+        }
+        if (!std::isfinite(d) || !std::isfinite(kl)) hbad++;
+        max_d = std::max(max_d, d); max_kl = std::max(max_kl, kl); sum_kl += kl; kls.push_back(kl); dmaxs.push_back(d);
+        rows_n++;
+        if (ia != ib) {
+          flips++;
+          min_flip_margin = std::min(min_flip_margin, ma - a2); max_flip_margin = std::max(max_flip_margin, ma - a2);
+          printf("  flip: step %d row %d A picks %d B picks %d, A's margin %.5f\n", i, r, ia, ib, ma - a2);
+        }
+        tok[r] = ia;
+      }
+    }
+    std::sort(kls.begin(), kls.end()); std::sort(dmaxs.begin(), dmaxs.end());
+    printf("headcmp: %d rows (%d sequences x %d steps, rowk %d), prefill picks differing between the slot sets %d, non-finite rows %d\n",
+           rows_n, R, ndec, m.rowk, pre_bad, hbad);
+    printf("  max |dlogit|: median %.3g, max %.3g; KL(A||B) nats: median %.3g, mean %.3g, p99 %.3g, max %.3g\n",
+           dmaxs[dmaxs.size() / 2], max_d, kls[kls.size() / 2], sum_kl / rows_n, kls[(size_t)(kls.size() * 0.99)], max_kl);
+    printf("  pick flips: %d of %d", flips, rows_n);
+    if (flips) printf(" (A's margin at the flips: %.5f .. %.5f)", min_flip_margin, max_flip_margin);
+    printf("\n");
+    return hbad ? 1 : 0;
   }
   if (cmd == "mixed") {
     // ink_test mixed MODEL TOKS CHUNK [NA=1]: row-class invariance in mixed steps (IDEAS #76 / #89). Sequences 0..NA-1
