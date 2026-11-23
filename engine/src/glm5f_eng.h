@@ -225,6 +225,13 @@ struct G5Engine {
     return (long)livP * R <= 8192 ? 4 : 2;
   }
   BufRef last_X;
+  // The live step scratch (both pools): bytes and buffers.
+  size_t scratch_live(size_t* nb = nullptr) const {
+    size_t live = 0, n = 0;
+    for (int q = 0; q < 2; q++) for (size_t z : pool_sz[q]) live += z, n += z > 0;
+    if (nb) *nb = n;
+    return live;
+  }
   BufRef sb(size_t bytes) {
     bytes = std::max<size_t>(bytes, 16);
     if (pool_i == pool[pp].size()) { pool[pp].push_back({}); pool_sz[pp].push_back(0); }

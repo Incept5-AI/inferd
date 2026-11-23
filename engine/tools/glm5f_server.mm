@@ -14,6 +14,7 @@
 #include <poll.h>
 #include <random>
 #include <set>
+#include <mach/mach.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include "../src/glm5f_eng.h"
@@ -82,6 +83,66 @@ int main(int argc, char** argv) {
     fprintf(stderr, "glm5f_server: loaded in %.0f s; %d layers resident, %d slots x %d tokens, max_running %d; %.1f GiB allocated (budget %.1f)\n",
             now() - t0, eng.NL, nslot, cap, max_running, g.dev.currentAllocatedSize / 1073741824.0,
             g.dev.recommendedMaxWorkingSetSize / 1073741824.0);
+    // G5_PRESIZE=1 (IDEAS #96; 8 users on the 256 GB Studio): size the step scratch now, with the largest steps this
+    // configuration can make, so the footprint is final before the first request (with PRETOUCH=1 it is physical too)
+    // and a shape that does not fit fails here, not mid-request. Slot 0 takes prompt chunks of prefill_rows until one
+    // lies past position 2048 (the long-context paths); that last chunk shares its step with max_running decode rows
+    // on other slots (the largest ragged step). Then decode-only steps of max_running rows: one on the logits path, two
+    // pipelined (both pools). The slots are reset afterwards, as for any new request.
+    // G5_FIT_FREE_GIB=N: refuse to serve (exit 3) when the host has less than N GiB free after load and warm-up.
+    if (knob::i(KN::G5_PRESIZE)) {
+      const double tw = now();
+      int ws = 0;
+      @autoreleasepool {
+        const int nd = std::min(max_running, nslot - 1);
+        std::vector<int> wt(std::max(pf_rows, 4), 1000);
+        int p = 0;
+        for (;;) {
+          const bool last = p >= 2048 || p + 2 * pf_rows + 4 > cap;
+          std::vector<G5Engine::Work> W{{0, p, wt.data(), pf_rows}};
+          if (last) for (int s = 1; s <= nd; s++) W.push_back({s, 0, wt.data(), 1});
+          eng.step(W);
+          ws++, p += pf_rows;
+          if (last) break;
+        }
+        std::vector<G5Engine::Work> W;
+        W.push_back({0, p, wt.data(), 1});
+        for (int s = 1; s < std::max(nd, 1); s++) W.push_back({s, 1, wt.data(), 1});
+        eng.step(W);
+        ws++;
+        if (knob::i(KN::G5_PIPE) && !Enc::prof && max_running <= 64) {
+          BufRef pa(g.alloc((size_t)max_running * 4 + 16)), pb(g.alloc((size_t)max_running * 4 + 16)), pc(g.alloc((size_t)max_running * 4 + 16));
+          for (size_t i = 0; i < W.size(); i++) pa.ptr<int>()[i] = 1000, W[i].pos0++, W[i].toks = nullptr;
+          eng.step(W, &pa, &pb);
+          for (auto& w : W) w.pos0++;
+          eng.step(W, &pb, &pc);
+          eng.wait_last();
+          ws += 2;
+          g.release(pa.buf), g.release(pb.buf), g.release(pc.buf);
+        }
+        for (int s = 0; s <= nd; s++) eng.reset_slot(s);
+      }  // the pool: buffers replaced while the scratch grew are freed here
+      size_t nb = 0;
+      const size_t live = eng.scratch_live(&nb);
+      fprintf(stderr, "glm5f_server: step scratch pre-sized: %.2f GiB in %zu buffers (%d warm-up steps, %.1f s; max_running %d, "
+              "prefill_rows %d, %d slots x %d); %.1f GiB allocated\n", live / 1073741824.0, nb, ws, now() - tw, max_running,
+              pf_rows, nslot, cap, g.dev.currentAllocatedSize / 1073741824.0);
+    }
+    if (const int need = knob::i(KN::G5_FIT_FREE_GIB)) {
+      vm_statistics64_data_t vs;
+      mach_msg_type_number_t cnt = HOST_VM_INFO64_COUNT;
+      vm_size_t pg = 16384;
+      host_page_size(mach_host_self(), &pg);
+      if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&vs, &cnt) == KERN_SUCCESS) {
+        const double fr = (double)(vs.free_count - vs.speculative_count) * pg / 1073741824.0;
+        fprintf(stderr, "glm5f_server: %.1f GiB free after load (G5_FIT_FREE_GIB %d)\n", fr, need);
+        if (fr < need) {
+          fprintf(stderr, "glm5f_server: DOES NOT FIT: %.1f GiB free < %d after load (max_running %d, %d slots x %d, prefill_rows %d): "
+                  "not serving\n", fr, need, max_running, nslot, cap, pf_rows);
+          return 3;
+        }
+      }
+    }
     std::vector<Slot> slots(nslot);
     const bool no_snap = knob::present(KN::G5_NO_SNAP);
     // Pipelined greedy decode (refactor P19j, G5_PIPE, the submission shape of glm5f_test dcbench): while every running
@@ -172,7 +233,10 @@ int main(int argc, char** argv) {
         pw.clear();
         pin = false;
       };
-      while (alive) {
+      // One autorelease pool per iteration (23 Nov): a step's command buffers are autoreleased and retain every buffer
+      // bound to them, so under the one pool around main() a replaced scratch buffer was never freed: the 8-user server
+      // on the 256 GB Studio grew by the sum of every scratch buffer ever made (253 allocations, 13.5 GiB).
+      while (alive) @autoreleasepool {
         // Take whatever the reader has (block only when idle, until a whole line or the end arrives).
         const bool idle = waiting.empty() && running.empty() && !pin;
         bool eof = false;
