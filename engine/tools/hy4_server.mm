@@ -92,6 +92,9 @@ int main(int argc, char** argv) {
     const int pfx_align = pfx_fast ? std::max(1, getenv("HY4_PREFIX_ALIGN") ? atoi(getenv("HY4_PREFIX_ALIGN")) : 32) : pf_rows;
     std::vector<int> slot_xok(max_running, 0);  // exact mode: rows [0, xok) were computed in full aligned prefill chunks
     long long pfx_reqs = 0, pfx_toks = 0, nan_rows = 0;
+    std::vector<long long> slot_used(max_running, 0);  // release stamp (0: never used), for least-recently-released choice
+    long long use_clock = 0, evicted = 0;              // evicted: requests with nothing to reuse that overwrote a held slot
+    const bool log_admit = getenv("HY4_LOG_ADMIT") && atoi(getenv("HY4_LOG_ADMIT"));
     const bool cls = !getenv("HY4_CLASS") || atoi(getenv("HY4_CLASS")) != 0;  // no mixed steps (#76)
     long long steps_dec = 0, steps_pf = 0, steps_mix = 0;
     // HY4_POISON_FREE=1 (debug gate): at admission, a slot's cache rows from the resume point on are filled with 0xff
@@ -121,9 +124,14 @@ int main(int argc, char** argv) {
       while (alive) {
         // Drain everything readable before the next step (macOS AF_UNIX hands over ~8 KB a recv: one recv per step let a
         // long prompt trickle in over many steps while another request was decoding). Block only when idle.
+        // While a line is half received, wait up to 20 ms for the rest: the sender refills the 8 KB socket buffer only
+        // after it is scheduled again, so a poll of 0 ms right after a recv saw nothing and each ~1.3 s prefill step
+        // took in ~8 KB (16 x 16k-token prompts arrived over ~200 steps; late ones were admitted after early ones had
+        // finished and took their slots: quick64 16 agents, round 1 cached 0 for 14 of 16).
         pollfd p{fd, POLLIN, 0};
         const bool idle = waiting.empty() && running.empty();
-        for (int wait = idle ? -1 : 0; poll(&p, 1, wait) > 0; wait = 0) {
+        auto mid = [&] { return !inbuf.empty() && inbuf.back() != '\n' ? 20 : 0; };
+        for (int wait = idle ? -1 : mid(); poll(&p, 1, wait) > 0; wait = mid()) {
           char b[1 << 16];
           ssize_t n = recv(fd, b, sizeof b, 0);
           if (n <= 0) { alive = false; break; }
@@ -172,7 +180,10 @@ int main(int argc, char** argv) {
           Req* r = waiting.front();
           waiting.pop_front();
           if (r->cancelled) { delete r; continue; }
-          int best = -1, blen = -1;
+          // The free slot that gives the most reusable rows; between equals (usually: none) the least recently
+          // released one, never-used slots first, so a request with nothing to reuse does not evict the newest
+          // conversation (the lowest free index used to win, on a few shared template tokens).
+          int best = -1, keep = -1;
           for (int s = 0; s < max_running; s++) {
             if (slot_busy[s]) continue;
             const auto& kv = slot_kv[s];
@@ -180,11 +191,15 @@ int main(int argc, char** argv) {
             size_t l = 0;
             while (l < n && kv[l] == r->prompt[l]) l++;
             const int eff = pfx_fast ? (int)l : std::min((int)l, slot_xok[s]);  // what this slot can give
-            if (eff > blen) best = s, blen = eff;
+            int k = std::min(eff, (int)r->prompt.size() - 1) / pfx_align * pfx_align;
+            if (pfx_min <= 0 || k < pfx_min) k = 0;
+            if (k > keep || (k == keep && slot_used[s] < slot_used[best])) best = s, keep = k;
           }
           slot_busy[best] = true, r->slot = best;
-          int keep = std::min(blen, (int)r->prompt.size() - 1) / pfx_align * pfx_align;
-          if (pfx_min <= 0 || keep < pfx_min) keep = 0;
+          if (!keep && !slot_kv[best].empty()) evicted++;
+          if (log_admit)
+            fprintf(stderr, "hy4_server: admit request %lld (%zu tokens) at step %llu: slot %d (held %zu, exact %d, released %lld), cached %d\n",
+                    r->id, r->prompt.size(), (unsigned long long)steps, best, slot_kv[best].size(), slot_xok[best], slot_used[best], keep);
           r->fed.assign(r->prompt.begin(), r->prompt.begin() + keep);
           r->cached = keep, r->xok = keep;
           slot_kv[best].resize(keep);  // rows from `keep` on are rewritten by this request
@@ -317,15 +332,16 @@ int main(int argc, char** argv) {
           slot_kv[r->slot] = r->fed;  // every fed token's row was computed (fed only grows right before a step)
           slot_xok[r->slot] = r->xok;
           slot_busy[r->slot] = false;
+          slot_used[r->slot] = ++use_clock;
           running.erase(running.begin() + i);
           delete r;
         }
       }
-      for (auto* r : running) { slot_kv[r->slot] = r->fed, slot_xok[r->slot] = r->xok; slot_busy[r->slot] = false; delete r; }
+      for (auto* r : running) { slot_kv[r->slot] = r->fed, slot_xok[r->slot] = r->xok; slot_busy[r->slot] = false; slot_used[r->slot] = ++use_clock; delete r; }
       for (auto* r : waiting) delete r;
       close(fd);
-      fprintf(stderr, "hy4_server: client gone after %llu steps (%lld decode, %lld prefill, %lld mixed so far); prefix reuse %lld requests, %lld tokens; NaN logit rows %lld\n",
-              (unsigned long long)steps, steps_dec, steps_pf, steps_mix, pfx_reqs, pfx_toks, nan_rows);
+      fprintf(stderr, "hy4_server: client gone after %llu steps (%lld decode, %lld prefill, %lld mixed so far); prefix reuse %lld requests, %lld tokens, %lld held slots overwritten; NaN logit rows %lld\n",
+              (unsigned long long)steps, steps_dec, steps_pf, steps_mix, pfx_reqs, pfx_toks, evicted, nan_rows);
     }
   }
   return 0;
