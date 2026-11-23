@@ -577,7 +577,8 @@ int main(int argc, char** argv) {
       // INK_BENCH_ROWKS="8,0,1": the decode loop once per INK_ROWK value (model.h linc: 8 = the default route, 0 = the
       // fixed-order row kernels at every B, 1 = the NAX kernels from 2 rows), same slots, positions continue
       for (int rk : rowks) {
-        m.rowk = rk;
+        m.rowk = rk % 100;
+        m.dec_nax = rk >= 100;  // 100 + rowk: INK_DEC_NAX=1 (row-class rows past the threshold on the NAX attention)
         double td = 0;
         if (Enc::prof && getenv("INK_PROF_DECODE")) Enc::prof->clear();  // profile the decode steps only
         double gpu0 = 0;

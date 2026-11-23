@@ -474,6 +474,7 @@ struct Inkling {
   // the old whole-step route. (Attention is routed per sequence already: >= 16 rows tiled, else split-K.)
   int Td = 0;
   int rowk = getenv("INK_ROWK") ? atoi(getenv("INK_ROWK")) : 8;  // not const: ink_test bench sweeps it
+  bool dec_nax = getenv("INK_DEC_NAX") && atoi(getenv("INK_DEC_NAX"));
   bool row_family() const { return Td >= 0 ? (rowk == 0 || Td <= rowk) : T <= 8; }
   void linc(Enc& e, const BufRef& A, const BufRef& W, const Layer::Q8& W8, const BufRef& C, int N, int K) {
     const bool q8 = (w8 & 1) != 0;
@@ -970,21 +971,6 @@ struct Inkling {
       h_srow0[s] = r;
       for (int i = 0; i < n[s]; i++, r++) { h_rseq[r] = s; h_rpos[r] = p0[s] + i; h_rloc[r] = i; }
     }
-    // attention routing: sequences with >= 16 rows in the step go to the tiled kernel in blocks of 16 rows; the rest
-    // (decode rows, short chunks) to the split-K kernel.
-    n_tblocks = n_srows = 0;
-    for (int s = 0; s < S; s++) {
-      static const bool split_only = getenv("INK_SPLIT_ONLY") != nullptr;
-      if (n[s] >= 16 && !split_only) {
-        for (int i = 0; i < n[s]; i += 16) {
-          tblocks.ptr<int>()[2 * n_tblocks] = h_srow0[s] + i;
-          tblocks.ptr<int>()[2 * n_tblocks + 1] = std::min(16, n[s] - i);
-          n_tblocks++;
-        }
-      } else {
-        for (int i = 0; i < n[s]; i++) srows.ptr<int>()[n_srows++] = h_srow0[s] + i;
-      }
-    }
     // row classes (linc): Td = the rows of the leading row-class sequences; -1 when one follows a chunk
     {
       static const bool cls = !getenv("INK_CLASS") || atoi(getenv("INK_CLASS")) != 0;
@@ -996,6 +982,24 @@ struct Inkling {
         else Td += n[s];
       }
       if (!cls) Td = -1;
+    }
+    // attention routing: sequences with >= 16 rows in the step go to the tiled kernel in blocks of 16 rows; the rest
+    // (decode rows, short chunks) to the split-K kernel. INK_DEC_NAX=1 (opt-in, measured on the Studio): when the
+    // row-class rows are past the row-kernel threshold (they are on the NAX linears already), each row-class sequence
+    // is a block of the NAX tiled attention too (the prefill kernel; other bits than split-K).
+    const bool dnax = dec_nax && Td > 0 && !row_family() && g.nax;
+    n_tblocks = n_srows = 0;
+    for (int s = 0; s < S; s++) {
+      static const bool split_only = getenv("INK_SPLIT_ONLY") != nullptr;
+      if ((n[s] >= 16 || (dnax && n[s] <= 8 && h_srow0[s] < Td)) && !split_only) {
+        for (int i = 0; i < n[s]; i += 16) {
+          tblocks.ptr<int>()[2 * n_tblocks] = h_srow0[s] + i;
+          tblocks.ptr<int>()[2 * n_tblocks + 1] = std::min(16, n[s] - i);
+          n_tblocks++;
+        }
+      } else {
+        for (int i = 0; i < n[s]; i++) srows.ptr<int>()[n_srows++] = h_srow0[s] + i;
+      }
     }
     memcpy(toks.ptr<int>(), tok.data(), T * 4);
     memcpy(rseq.ptr<int>(), h_rseq.data(), T * 4);
