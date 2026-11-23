@@ -92,6 +92,8 @@ int main(int argc, char** argv) {
     const int pfx_align = pfx_fast ? std::max(1, getenv("HY4_PREFIX_ALIGN") ? atoi(getenv("HY4_PREFIX_ALIGN")) : 32) : pf_rows;
     std::vector<int> slot_xok(max_running, 0);  // exact mode: rows [0, xok) were computed in full aligned prefill chunks
     long long pfx_reqs = 0, pfx_toks = 0, nan_rows = 0;
+    const bool cls = !getenv("HY4_CLASS") || atoi(getenv("HY4_CLASS")) != 0;  // no mixed steps (#76)
+    long long steps_dec = 0, steps_pf = 0, steps_mix = 0;
     // HY4_POISON_FREE=1 (debug gate): at admission, a slot's cache rows from the resume point on are filled with 0xff
     // (NaN), so any read of a row the request has not written yet (a stale row of an earlier occupant, or a row beyond a
     // position) makes its logits NaN; rows with NaN logits are counted and logged.
@@ -115,6 +117,7 @@ int main(int argc, char** argv) {
       std::vector<Req*> running;
       bool alive = true;
       uint64_t steps = 0;
+      long long last_pf = -1;
       while (alive) {
         // Drain everything readable before the next step (macOS AF_UNIX hands over ~8 KB a recv: one recv per step let a
         // long prompt trickle in over many steps while another request was decoding). Block only when idle.
@@ -203,8 +206,14 @@ int main(int argc, char** argv) {
         if (running.empty()) continue;
         // One ragged step: decode rows first (rows 0 .. nd-1, so their logits come from the batched heads), then
         // prefill chunks up to pf_rows.
+        // HY4_CLASS (default 1; IDEAS #76): no mixed steps. A round is one step of every decode row (pass 0), then one
+        // step with ONE request's prefill chunk (pass 1; requests take turns), cut where it is cut when the request is
+        // alone. Kernels route by a step's rows, so a row's bits no longer depend on who shares the step: a served reply
+        // equals the same request sent alone. 0: one mixed step per round (the old rule).
+        for (int pass = cls ? 0 : 2; pass < (cls ? 2 : 3); pass++) {
         std::vector<ops::SeqWork> W;
         std::vector<Req*> who;
+        if (pass != 1)
         for (auto* r : running)
           if (!r->cancelled && r->decoding) {
             r->fed.push_back(r->next);
@@ -215,8 +224,21 @@ int main(int argc, char** argv) {
         int budget = pf_rows;
         std::vector<int> last_row;
         int row = nd;
+        Req* turn = nullptr;  // pass 1: the prefilling request after the one served last
+        if (pass == 1) {
+          Req* first = nullptr;
+          for (auto* r : running) {
+            if (r->cancelled || r->decoding) continue;
+            if (!first || r->id < first->id) first = r;
+            if (r->id > last_pf && (!turn || r->id < turn->id)) turn = r;
+          }
+          if (!turn) turn = first;
+          if (turn) last_pf = turn->id;
+        }
+        if (pass != 0)
         for (auto* r : running) {
           if (r->cancelled || r->decoding) continue;
+          if (pass == 1 && r != turn) continue;
           const int pos = (int)r->fed.size();
           int n = std::min((int)r->prompt.size() - pos, budget);
           // exact prefix reuse: a request's piece never crosses a prefill_rows boundary, and a piece that does not fit the
@@ -239,6 +261,7 @@ int main(int argc, char** argv) {
         if (W.empty()) continue;
         m.step(W, X, nd);
         steps++;
+        (nd ? (W.size() > (size_t)nd ? steps_mix : steps_dec) : steps_pf)++;
         for (size_t i = 0; i < W.size(); i++) {
           Req* r = who[i];
           if (!r->decoding && r->fed.size() < r->prompt.size()) continue;  // more prompt to go
@@ -281,6 +304,7 @@ int main(int argc, char** argv) {
             }
           }
         }
+        }  // pass
         for (size_t i = 0; i < running.size();) {
           Req* r = running[i];
           if (!r->cancelled && !r->finished) { i++; continue; }
@@ -300,8 +324,8 @@ int main(int argc, char** argv) {
       for (auto* r : running) { slot_kv[r->slot] = r->fed, slot_xok[r->slot] = r->xok; slot_busy[r->slot] = false; delete r; }
       for (auto* r : waiting) delete r;
       close(fd);
-      fprintf(stderr, "hy4_server: client gone after %llu steps; prefix reuse %lld requests, %lld tokens; NaN logit rows %lld\n",
-              (unsigned long long)steps, pfx_reqs, pfx_toks, nan_rows);
+      fprintf(stderr, "hy4_server: client gone after %llu steps (%lld decode, %lld prefill, %lld mixed so far); prefix reuse %lld requests, %lld tokens; NaN logit rows %lld\n",
+              (unsigned long long)steps, steps_dec, steps_pf, steps_mix, pfx_reqs, pfx_toks, nan_rows);
     }
   }
   return 0;
