@@ -129,6 +129,10 @@ int main(int argc, char** argv) {
         send(b);
       };
       while (open) {
+        // One pool an iteration (IDEAS #98): with only main()'s pool, every autoreleased GPU object of a step (command
+        // buffers and what they retain, MTLBuffer.contents' owners) lived until exit, so a replaced or freed buffer
+        // (sequence caches, snapshots, regrown scratch) was never returned. Allocation lifetime only.
+        @autoreleasepool {
         // flush output, read input (block only when idle)
         while (!outbuf.empty()) {
           ssize_t k = write(fd, outbuf.data(), outbuf.size());
@@ -349,6 +353,7 @@ int main(int argc, char** argv) {
         for (auto it = running.begin(); it != running.end();) {
           if ((*it)->finished) { retire(**it); it = running.erase(it); } else ++it;
         }
+        }  // @autoreleasepool
       }
       close(fd);
       printf("ds_server: client disconnected\n");
