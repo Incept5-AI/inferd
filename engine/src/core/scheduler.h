@@ -272,6 +272,7 @@ struct Scheduler {
   int adm_new = 0;                    // admit(): requests admitted this step
   uint64_t adm_hist[2][17] = {};      // MTP-only cycles: [0] drafts per cycle, [1] committed tokens (this window)
   uint64_t adm_cyc = 0, adm_tok = 0, adm_ccyc = 0, adm_ctok = 0;  // window: all cycles / copy cycles
+  uint64_t adm_drop_slot = 0, adm_drop_leaf = 0;  // evict(): snapshots dropped from an inner node / with their leaf (cumulative)
   std::vector<std::pair<int, int>> spec_blocks = parse_blocks(knob::raw(KN::SPEC_BLOCKS) ? knob::raw(KN::SPEC_BLOCKS) : "");
   static std::vector<std::pair<int, int>> parse_blocks(const std::string& v) {
     // "8:4,16:3,32:2": more than 8 decoding -> block 4, more than 16 -> 3, ...
@@ -745,6 +746,7 @@ struct Scheduler {
           free_slots.push_back(cache.nodes[r].snapshot);
           cache.nodes[r].snapshot = -1;
           snapshot_count--;
+          adm_drop_slot++;
           continue;
         }
       }
@@ -767,6 +769,7 @@ struct Scheduler {
         free_slots.push_back(cache.nodes[victim].snapshot);
         cache.nodes[victim].snapshot = -1;
         snapshot_count--;
+        adm_drop_slot++;
         if (cache.nodes[victim].sess) {  // now on SSD only (Session::ssd), for every session that marked it (R06)
           cache.nodes[victim].sess = 0;
           for (auto& [name, se] : sessions)
@@ -776,7 +779,7 @@ struct Scheduler {
       }
       PrefixCache::Node& n = cache.nodes[victim];
       if (n.snapshot != -1) spill_chain(victim);
-      if (n.snapshot >= 0) { free_slots.push_back(n.snapshot); snapshot_count--; }
+      if (n.snapshot >= 0) { free_slots.push_back(n.snapshot); snapshot_count--; adm_drop_leaf++; }
       unref_block(n.block);
       cache.erase(victim);
     }
@@ -928,6 +931,43 @@ struct Scheduler {
   }
 
   // Admit waiting requests: match the prefix cache, take a slot, plan the snapshot point.
+  // INFERD_DEBUG=adm: a request admitted with more than 1,024 rows to compute (a follow-up that did not resume near its
+  // end): where its prompt leaves the trie (the first diverging token vs the nearest cached chain), the deepest snapshot on
+  // the matched path, and the snapshots evict() has dropped so far. Divergence = the cached chain continues past the
+  // matched depth with other tokens (template / tokenization); eviction = the chain matches on but has no snapshot left.
+  void adm_miss(const Seq& s, int P, const std::vector<int>& path, int best_depth) {
+    const int mb = (int)path.size(), parent = mb ? path.back() : -1;
+    int nsnap = 0, last_snap = 0;
+    for (int i = 0; i < mb; i++)
+      if (cache.nodes.at(path[i]).snapshot >= 0) nsnap++, last_snap = (i + 1) * KV_BLOCK;
+    // the next block: the longest common prefix with any cached child of the last matched node (or of the root)
+    int kids = 0, common = 0, child_depth = 0;
+    const int base = mb * KV_BLOCK;
+    if (base + KV_BLOCK <= P)
+      for (auto& [id, n] : cache.nodes) {
+        if (n.parent != parent) continue;
+        kids++;
+        int c = 0;
+        while (c < KV_BLOCK && n.tokens[c] == s.tokens[base + c]) c++;
+        if (c > common || !child_depth) {
+          common = std::max(common, c);
+          int d = 1, cur = id;  // how far that cached chain runs below the divergence (first child each level)
+          for (bool more = true; more && d < 4096;) {
+            more = false;
+            for (auto& [id2, n2] : cache.nodes) if (n2.parent == cur) { cur = id2; d++; more = true; break; }
+          }
+          child_depth = std::max(child_depth, d);
+        }
+      }
+    fprintf(stderr, "[%.3f s] adm-miss: id%llu P %d computed %d | trie match %d tokens (%d blocks), next block: %d cached "
+            "children, best common prefix %d of %d (first diverging token at %d) | snapshots on the matched path %d, deepest at "
+            "%d, used %d | session %s | snapshots dropped so far: %llu inner, %llu with their leaf\n",
+            std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(),
+            (unsigned long long)s.req.id, P, s.computed, base, mb, kids, common, KV_BLOCK, kids ? base + common : base, nsnap,
+            last_snap, best_depth * KV_BLOCK, s.req.session.empty() ? "-" : "yes",
+            (unsigned long long)adm_drop_slot, (unsigned long long)adm_drop_leaf);
+    if (kids && child_depth) fprintf(stderr, "  adm-miss: the diverging cached chain runs %d more blocks below\n", child_depth);
+  }
   void admit(std::vector<std::pair<int, int>>& restores, std::vector<int>& zeros) {
     // ADMIT_LOOKAHEAD (engine-pf 2026-11-02, Codex review S05): when the request at the head cannot be admitted yet (KV
     // budget, a slot, or it waits for a fan-out leader), up to this many requests behind it may be admitted if they
@@ -1039,6 +1079,7 @@ struct Scheduler {
         zeros.push_back(s.slot);
       }
       adm_new++;
+      if (adm_log && !s.req.prefill_only && P - s.computed > 1024) adm_miss(s, P, path, best_depth);
       static const bool sdebug = knob::present(KN::SPILL_DEBUG);
       if (sdebug)
         fprintf(stderr, "admit id%llu: %d tokens, cached %d, %d running, %zu free slots, %zu free blocks\n",
