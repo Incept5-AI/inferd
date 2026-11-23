@@ -6,6 +6,8 @@
 // N steps holds sequence 0's decode row first and, while sequence 1's prompt lasts, its next chunk of C - 1 rows (as
 // ds_server: decode rows first, prefill up to the step budget; prompt_end on the last chunk); then sequence 0 is
 // restored and decoded alone on the same tokens: its N logits rows must be bit-identical and finite.
+// --mixed --split (IDEAS #76, ds_server's DS_CLASS): the same schedule with one class a step: sequence 0's decode row
+// in a step of its own, then sequence 1's next chunk of C rows in a step of its own. 0 steps may differ from alone.
 #include <cmath>
 #include <fstream>
 #include "../src/dsv41_model.h"
@@ -15,7 +17,7 @@ int main(int argc, char** argv) {
   setenv("RESIDENCY", "1", 0);
   @autoreleasepool {
     int B = 8, Tm = 2048, N = 16, C = 2048;
-    bool mixed = false, two_ends = false;
+    bool mixed = false, two_ends = false, split = false;
     for (int i = 4; i < argc; i++) {
       std::string a = argv[i];
       if (a == "--nseq" && i + 1 < argc) B = atoi(argv[++i]);
@@ -24,6 +26,7 @@ int main(int argc, char** argv) {
       else if (a == "--chunk" && i + 1 < argc) C = atoi(argv[++i]);
       else if (a == "--mixed") mixed = true;
       else if (a == "--two-ends") two_ends = true;
+      else if (a == "--split") split = true;
     }
     std::ifstream tf(argv[2]);
     int nb, T;
@@ -93,17 +96,19 @@ int main(int argc, char** argv) {
       int p1 = 0, nmix = 0, nonfin = 0;
       for (int k = 0; k < N; k++) {
         std::vector<Dsv41::Item> it{{&s[0], {cur}}};
+        std::vector<Dsv41::Item> it1;  // --split: sequence 1's chunk as the next step
         if (p1 < T) {
-          const int e = std::min(T, p1 + C - 1);
-          it.push_back({&s[1], std::vector<int>(toks[1].begin() + p1, toks[1].begin() + e), false, e == T});
+          const int e = std::min(T, p1 + C - (split ? 0 : 1));
+          (split ? it1 : it).push_back({&s[1], std::vector<int>(toks[1].begin() + p1, toks[1].begin() + e), false, e == T});
           p1 = e; nmix++;
         }
         in.push_back(cur);
         m.step(it, lg.data());
+        if (!it1.empty()) { std::vector<float> l1((size_t)V); m.step(it1, l1.data()); }
         L.emplace_back(lg.begin(), lg.begin() + V);
         for (int v = 0; v < V; v++) nonfin += !std::isfinite(lg[v]);
         cur = amax(lg.data());
-        printf("mixed step %d: seq 0 pick %d%s\n", k, cur, it.size() > 1 ? " (with a seq 1 chunk)" : "");
+        printf("mixed step %d: seq 0 pick %d%s\n", k, cur, it.size() > 1 ? " (with a seq 1 chunk)" : !it1.empty() ? " (then a seq 1 chunk step)" : "");
       }
       m.restore(s[0], sn0);
       int diff = 0;
@@ -114,8 +119,8 @@ int main(int argc, char** argv) {
         diff += d;
         if (d) printf("  step %d differs alone (alone pick %d)\n", k, amax(lg.data()));
       }
-      printf("ds_batch_test --mixed: %d of %d decode steps of seq 0 differ alone vs beside seq 1's prefill (%d mixed steps, T %d, chunk %d); %d non-finite logits\n",
-             diff, N, nmix, T, C, nonfin);
+      printf("ds_batch_test --mixed%s: %d of %d decode steps of seq 0 differ alone vs %s seq 1's prefill (%d %s steps, T %d, chunk %d); %d non-finite logits\n",
+             split ? " --split" : "", diff, N, split ? "interleaved with" : "beside", nmix, split ? "chunk" : "mixed", T, C, nonfin);
       return diff || nonfin ? 1 : 0;
     }
     for (int b = 0; b < B; b++) {

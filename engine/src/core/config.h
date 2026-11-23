@@ -241,6 +241,8 @@ constexpr double kBig = 1e18;
   X(SPILL_PERSIST, Ops, None, Flag, 0, "", 0, 1, "SSD tier survives restarts") \
   X(WARMUP, Ops, None, Int, 1, "", 0, 1, "warm-up requests before the socket listens") \
   X(SPEC_ROWS, Ops, None, Int, 0, "Scheduler::spec_rows_cap(max_running, drafter block)", 0, kBig, "verify rows the drafter scratch, logits and GDN tapes are sized for (0: the old sizing)") \
+  X(DS_CLASS, Correctness, Exact, Flag, 1, "", 0, 1, "DeepSeek server (IDEAS #76): no mixed steps. A step holds either every decode row or ONE request's prompt chunk (requests take turns), cut where it is cut when the request is alone, so a reply does not depend on who else is being served; 0 = decode rows and prompt chunks share a step (the old rule: kernels route by a step's rows, so a decode row beside a chunk got other bits)") \
+  X(DS_DEC_PER_PF, Ops, None, Atoi, 1, "", 1, 64, "DeepSeek server with DS_CLASS: decode steps between two prompt-chunk steps while both kinds wait (1 = alternate; more favours the decoding requests over the prefilling ones). Scheduling only: replies do not change") \
   X(DS_SEQ_CAP, Ops, None, Atoi, 0, "max_ctx", -kBig, kBig, "DeepSeek server: tokens per sequence slot") \
   X(DS_CACHE_SEQS, Ops, None, Atoi, 0, "2 x max_running", -kBig, kBig, "DeepSeek server: finished sequences kept for reuse") \
   \
