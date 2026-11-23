@@ -214,6 +214,7 @@ struct G5Engine {
   std::vector<BufRef> pool[2];
   std::vector<size_t> pool_sz[2];
   size_t pool_i = 0;
+  size_t pool_logged = 0;
   int pp = 0;
   unsigned npipe = 0;
   // g5s_idx_dec's pools a lane (1, 2 or 4; same bits). Laptop (M5 Max) per layer: 4 at <= 8k pool-rows (16k B=1:
@@ -234,6 +235,11 @@ struct G5Engine {
       if (pool[pp][pool_i].buf) g.release(pool[pp][pool_i].buf);
       pool[pp][pool_i] = BufRef(g.alloc(bytes));
       pool_sz[pp][pool_i] = bytes;
+      if (knob::raw(KN::ALLOC_LOG_MIB)) {  // the live step scratch (both pools), to size it at load (23 Nov, 256 GB Studio)
+        size_t live = 0, nb = 0;
+        for (int q = 0; q < 2; q++) for (size_t z : pool_sz[q]) live += z, nb += z > 0;
+        if (live - pool_logged >= (256u << 20)) { fprintf(stderr, "sb: live scratch %.2f GiB in %zu buffers (pool %d slot %zu -> %.1f MiB)\n", live / 1073741824.0, nb, pp, pool_i, bytes / 1048576.0); pool_logged = live; }
+      }
     }
     return pool[pp][pool_i++];
   }
