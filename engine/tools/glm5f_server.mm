@@ -159,6 +159,16 @@ int main(int argc, char** argv) {
     }
     std::vector<Slot> slots(nslot);
     const bool no_snap = knob::present(KN::G5_NO_SNAP);
+    // IDEAS #91: the snapshot point. GLM's template renders an earlier assistant turn as <think>{reasoning}</think>{answer}
+    // when its text contains </think> (models emit it in thinking-off replies), so the next prompt keeps every token of
+    // this one except its final </think>: a prompt-end snapshot never matches again and the agent re-prefilled its whole
+    // context. The start of the prompt's last chunk is still a prefix (state copied on the host between steps: no bits
+    // change); resuming there re-feeds that chunk (a follow-up's few tokens, a fresh prompt's <= prefill_rows).
+    const bool snap_chunk = !no_snap && knob::i(KN::G5_SNAP_CHUNK);
+    auto snap_before = [&](int slot, const std::vector<int>& prompt, int pos) {  // before the chunk [pos, end) runs
+      if (pos > 0) eng.snap(slot, true);  // pos 0: nothing to keep (an empty snapshot never matches)
+      slots[slot].snap.assign(prompt.begin(), prompt.begin() + pos);
+    };
     // Pipelined greedy decode (refactor P19j, G5_PIPE, the submission shape of glm5f_test dcbench): while every running
     // request decodes greedily and the batch is unchanged, step n + 1 (its tokens = step n's GPU picks, no logits copy)
     // is committed before step n's picks are read. A request that finishes on step n's pick was fed that pick by step
@@ -386,7 +396,7 @@ int main(int argc, char** argv) {
             Req* r = who[i];
             for (int j = 0; j < W[i].n; j++) r->fed.push_back(W[i].toks[j]);
             if (!r->decoding && r->fed.size() < r->prompt.size()) continue;  // more prompt to go
-            if (!r->decoding && !no_snap) { eng.snap(r->slot, true); slots[r->slot].snap = r->prompt; }
+            if (!r->decoding && !no_snap && !snap_chunk) { eng.snap(r->slot, true); slots[r->slot].snap = r->prompt; }
             r->decoding = true;
             if (dbg) {
               const unsigned char* b = (const unsigned char*)lg[i].data();
@@ -413,6 +423,7 @@ int main(int argc, char** argv) {
             const int pos = (int)pf->fed.size(), n = std::min((int)pf->prompt.size() - pos, pf_rows);
             std::vector<G5Engine::Work> W2{{pf->slot, pos, pf->prompt.data() + pos, n}};
             std::vector<Req*> who2{pf};
+            if (snap_chunk && n > 0 && pos + n == (int)pf->prompt.size()) snap_before(pf->slot, pf->prompt, pos);
             if (n > 0) run(W2, who2);
           }
         } else {
@@ -423,6 +434,7 @@ int main(int argc, char** argv) {
             const int n = std::min(left, budget);
             if (n <= 0) continue;
             budget -= n;
+            if (snap_chunk && pos + n == (int)r->prompt.size()) snap_before(r->slot, r->prompt, pos);  // no step in flight
             W.push_back({r->slot, pos, r->prompt.data() + pos, n});
             who.push_back(r);
           }
