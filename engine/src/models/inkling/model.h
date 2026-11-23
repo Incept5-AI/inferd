@@ -490,6 +490,17 @@ struct Inkling {
     }
     if (T > Td) lin_gemm(e, A.at((size_t)Td * K * 2), W, C.at((size_t)Td * N * 2), T - Td, N, K);
   }
+  // INK_HEAD_NAX=1 (opt-in, measured on the Studio): the head of row-class rows past the row-kernel threshold on the
+  // tensor units (kernels/model/inkling_head.metal: MLX's NAX bf16 GEMM with an f32 destination); other bits than
+  // the fixed-order ink_mv16 head, as the NAX linears are for those rows.
+  bool head_nax = getenv("INK_HEAD_NAX") && atoi(getenv("INK_HEAD_NAX"));
+  void head_gemm(Enc& e, const BufRef& A, const BufRef& W, const BufRef& C, int M, int N, int K) {
+    const int BM = 64, BN = 128, BK = 256;
+    MlxGemmParams gp{M, N, K, K, K, N, (N + BN - 1) / BN, (M + BM - 1) / BM, 0, 0, 0, 0, K / BK, 0};
+    e.k(g.pso_fc("ink_head_nax_bm64_bn128_bk256", {{200, M % BM == 0}, {201, N % BN == 0}, {202, K % BK == 0}}))
+        .buf(0, A).buf(1, W).buf(3, C).args(4, gp);
+    e.groups(MTLSizeMake(gp.tiles_n, gp.tiles_m, 1), MTLSizeMake(256, 1, 1));
+  }
   // lin with an 8-bit copy (ink_mv8): M <= 8 rows (or the head), 4 or 8 rows per threadgroup, every row alike.
   void lin8(Enc& e, const BufRef& A, const Layer::Q8& W, const BufRef& C, int M, int N, int K, bool f32out = false) {
     InkMv p{M, N, K, K, N};
@@ -1050,6 +1061,8 @@ struct Inkling {
       size_t j = i + 1;
       while (j < out_rows.size() && out_rows[j] == out_rows[j - 1] + 1) j++;
       if (w8 & 2) lin8(e, fin_b.at((size_t)out_rows[i] * D * 2), unembed8, lg.at(i * (size_t)cfg.Vu * 4), (int)(j - i), cfg.Vu, D, true);
+      else if (head_nax && g.nax && Td > 0 && !row_family() && out_rows[j - 1] < Td)  // row-class rows past the threshold
+        head_gemm(e, fin_b.at((size_t)out_rows[i] * D * 2), unembed, lg.at(i * (size_t)cfg.Vu * 4), (int)(j - i), cfg.Vu, D);
       else lin(e, fin_b.at((size_t)out_rows[i] * D * 2), unembed, lg.at(i * (size_t)cfg.Vu * 4), (int)(j - i), cfg.Vu, D, true);
       i = j;
     }

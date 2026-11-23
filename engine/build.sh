@@ -122,7 +122,8 @@ clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framew
 xcrun metal -std=metal4.0 -O3 -fno-fast-math -I src -c kernels/model/inkling.metal -o build/inkling.air
 xcrun metal -std=metal4.0 -O3 -I third_party/mlx -c kernels/model/inkling_gqmv.metal -o build/inkling_gqmv.air  # MLX's flags (bit-equal to fp_gather_qmv)
 xcrun metal -std=metal4.0 -O3 "${EXACT[@]}" -I src -c kernels/model/inkling_dspark.metal -o build/inkling_dspark.air  # the DSpark drafter (= "$EXACT"; drafts only, the target's bits are unaffected)
-xcrun metallib build/inkling.air build/inkling_gqmv.air build/inkling_dspark.air build/mlx_gemm.air build/mlx_fpq.air build/mlx_fpq_nax.air build/moe.air -o build/inkling.metallib
+xcrun metal -std=metal4.0 -O3 -I third_party/mlx -c kernels/model/inkling_head.metal -o build/inkling_head.air  # the NAX head with an f32 destination (INK_HEAD_NAX, opt-in; MLX's flags)
+xcrun metallib build/inkling.air build/inkling_head.air build/inkling_gqmv.air build/inkling_dspark.air build/mlx_gemm.air build/mlx_fpq.air build/mlx_fpq_nax.air build/moe.air -o build/inkling.metallib
 clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framework IOKit -framework IOSurface tools/ink_test.mm -o build/ink_test
 clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framework IOKit -framework IOSurface tools/ink_server.mm -o build/ink_server
 gate/tools/build.sh  # the gate harness tools: qdump, inv_dump, spec_gtest (refactor P3/P4)
