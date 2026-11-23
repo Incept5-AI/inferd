@@ -918,6 +918,32 @@ struct Dsv41 {
     if (!it.prompt_end) kc = 1;
     else { kc = std::min(T, cone_rows); nt = s.dec_stale ? std::min(cone_rows - kc, avail) : 0; }
   }
+  // A step's rows after the cone: what every per-row scratch buffer must hold from the midpoint on (= its rows in
+  // when no cone runs). A prompt-end chunk of a stale sequence grows to as many as cone_rows; another chunk shrinks to
+  // one row. step() aborts above max_rows; a caller that builds steps from several requests asks fits() first.
+  int rows_after(const std::vector<Item>& items, bool* cone = nullptr) const {
+    const int n = (int)items.size();
+    int R = 0, R2 = 0;
+    bool cs = false;
+    for (int i = 0; i < n; i++) {
+      const int T = (int)items[i].toks.size();
+      R += T;
+      if (cone_mid > 0) {
+        int kc, nt;
+        cone_plan(items[i], T, kc, nt);
+        R2 += kc + nt;
+        cs = cs || !items[i].prompt_end || items[i].s->dec_stale;
+      }
+    }
+    cs = cone_mid > 0 && (cs || R > n);
+    if (cone) *cone = cs;
+    return cs ? R2 : R;
+  }
+  bool fits(const std::vector<Item>& items) const {
+    int R = 0;
+    for (auto& it : items) R += (int)it.toks.size();
+    return R <= max_rows && rows_after(items) <= max_rows;
+  }
   std::vector<int> rows_out;  // per item: rows it had at the step's end (DS_CONE shrinks a prompt chunk to its cone)
   static constexpr int kVerifyMax = 8;
   // Testing (ds_gen --all, the 2,047-position prefill gate): when set, a one-item step writes the fp32 logits of every
@@ -1014,17 +1040,8 @@ struct Dsv41 {
     // midpoint on are checked against the scratch before anything is encoded.
     bool cone_step = false;
     const int R_in = R;
-    if (cone_mid > 0) {
-      int R2 = 0;
-      for (int i = 0; i < n; i++) {
-        int kc, nt;
-        cone_plan(items[i], ro[i + 1] - ro[i], kc, nt);
-        R2 += kc + nt;
-        cone_step = cone_step || !items[i].prompt_end || items[i].s->dec_stale;
-      }
-      cone_step = cone_step || R > n;
-      if (cone_step && R2 > max_rows) { fprintf(stderr, "deepseek_v41: step of %d rows after the cone > %d\n", R2, max_rows); abort(); }
-    }
+    const int R_after = rows_after(items, &cone_step);  // = R without a cone
+    if (R_after > max_rows) { fprintf(stderr, "deepseek_v41: step of %d rows after the cone > %d\n", R_after, max_rows); abort(); }
     for (int i = 0; i < n; i++) {
       DsSeq& s = *items[i].s;
       if (s.pos + (int)items[i].toks.size() > s.cap) { fprintf(stderr, "deepseek_v41: sequence over its capacity\n"); abort(); }
@@ -1059,7 +1076,10 @@ struct Dsv41 {
         const int Gc = items[i].s->G[cs_] + (ro[i + 1] - ro[i]) / cr_ + 1;
         cstride = std::max(cstride, ((Gc + c.cand_block - 1) / c.cand_block + 15) & ~15);
       }
-      const size_t cm_rows = std::max(R, cone_mid > 0 ? std::min(max_rows, R + cone_rows) : R);  // a cone adds tail rows
+      // The mask is written at the candidate source (the cone's layer, after the cone) and read by later layers, so
+      // its rows are the step's rows AFTER the cone: sized for exactly those (it was rows in + one cone, which holds
+      // only while at most one stale prompt-end chunk is in a step).
+      const size_t cm_rows = std::max(R, R_after);
       if (cm_rows * cstride > candmask_cap) {  // between steps: nothing in flight
         if (candmask.buf) g.release(candmask.buf);
         candmask_cap = cm_rows * cstride * 3 / 2;

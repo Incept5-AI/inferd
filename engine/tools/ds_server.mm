@@ -307,6 +307,15 @@ int main(int argc, char** argv) {
           who.push_back(r.get());
           budget -= k;
         }
+        // A step whose rows after the cone would pass the scratch (step rows + one cone) loses its last prompt chunks
+        // to the next step, instead of Dsv41::step aborting the server. With this loop's plan it cannot happen (only
+        // the request that follows a prompt end in a step can be mid-prompt, so a step holds at most one stale
+        // prompt-end chunk: at most 2541 + 2047 rows of 4597); the check is for plans that change.
+        while (items.size() > 1 && !m.fits(items) && who.back()->done_pref < (int)who.back()->prompt.size()) {
+          fprintf(stderr, "ds_server: step of %zu items would have %d rows after the cone (max %d): request %llu's chunk of %zu rows waits a step\n",
+                  items.size(), m.rows_after(items), m.max_rows, (unsigned long long)who.back()->id, items.back().toks.size());
+          items.pop_back(); who.pop_back();
+        }
         if (items.empty()) continue;
         logits.resize(items.size() * (size_t)m.V);
         if (!no_prefetch) {  // Engram rows of the chunk each prefilling request takes next (the step after this one)
