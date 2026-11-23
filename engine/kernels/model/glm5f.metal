@@ -1276,6 +1276,78 @@ kernel void g5_tk_emit(device const float* sc [[buffer(0)]], device const uint* 
   }
 }
 
+// One-launch top-512 select (G5_TOPK_ONE, opt-in; the studio-512 single-user gap, 23 Nov): the same threshold T, the
+// same windows and the same LatentMqaDecode key list as g5_tk_hi / g5_tk_lo / g5_tk_emit, in ONE threadgroup per row
+// (1,024 threads): both radix passes histogram in threadgroup memory, then each thread emits a contiguous run of windows
+// at its exclusive prefix of (keys > T) + min(ties == T before it, need). Every count is an integer: identical list.
+// grid (1, R), 1024 threads.
+kernel void g5_tk_one(device const float* sc [[buffer(0)]], device const int* rs [[buffer(1)]],
+                      device const int* rp [[buffer(2)]], device const G5Seq* sq [[buffer(3)]],
+                      constant G5Step& a [[buffer(4)]], constant G5Tk& t [[buffer(5)]], device int* list [[buffer(6)]],
+                      device int* count [[buffer(7)]], device int* rseq [[buffer(8)]],
+                      uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                      uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+  const int r = tg.y, pos = rp[r];
+  if (tid == 0) rseq[r] = sq[rs[r]].slot;
+  if (pos < 2048) {
+    if (tid == 0) count[r] = -1;
+    return;
+  }
+  const int nc = min((pos + 1) / 4, a.capP), lastw = pos / 4, part = (pos + 1) / 4 <= lastw ? 1 : 0;
+  device int* lr = list + (size_t)r * t.lstride;
+  const int nsel = min(nc, 512);
+  if (tid == 0) {
+    if (part && nsel < t.lstride) lr[nsel] = lastw;
+    count[r] = min(nsel + part, t.lstride) * 4 - (3 - pos % 4);
+  }
+  if (nc <= 512) {  // every complete window
+    for (int w = tid; w < nc; w += 1024) lr[w] = w;
+    return;
+  }
+  threadgroup atomic_uint h[256];
+  threadgroup uint cnt[256], sh[2];
+  threadgroup uint sgt[32], sti[32];
+  device const float* s = sc + (size_t)r * a.capP;
+  if (tid < 256) atomic_store_explicit(&h[tid], 0u, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (int p = tid; p < nc; p += 1024) atomic_fetch_add_explicit(&h[g5_key16(s[p]) >> 8], 1u, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid < 256) cnt[tid] = atomic_load_explicit(&h[tid], memory_order_relaxed);
+  g5_tk_bin(cnt, sh, 0, tid);
+  const uint b1 = sh[0], above1 = sh[1];
+  if (tid < 256) atomic_store_explicit(&h[tid], 0u, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (int p = tid; p < nc; p += 1024) {
+    const uint k = g5_key16(s[p]);
+    if ((k >> 8) == b1) atomic_fetch_add_explicit(&h[k & 255u], 1u, memory_order_relaxed);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid < 256) cnt[tid] = atomic_load_explicit(&h[tid], memory_order_relaxed);
+  g5_tk_bin(cnt, sh, above1, tid);
+  const uint T = (b1 << 8) | sh[0], need = 512 - sh[1];
+  // this thread's run [p0, p1) and the keys > T / ties == T before it
+  const int seg = (nc + 1023) / 1024, p0 = min(nc, (int)tid * seg), p1 = min(nc, p0 + seg);
+  uint mgt = 0, mti = 0;
+  for (int p = p0; p < p1; p++) {
+    const uint k = g5_key16(s[p]);
+    mgt += k > T;
+    mti += k == T;
+  }
+  const uint xg = simd_prefix_exclusive_sum(mgt), xt = simd_prefix_exclusive_sum(mti);
+  const uint tg_ = simd_sum(mgt), tt_ = simd_sum(mti);
+  if (lane == 0) { sgt[sg] = tg_; sti[sg] = tt_; }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  uint gb = xg, tb = xt;
+  for (uint i = 0; i < sg; i++) { gb += sgt[i]; tb += sti[i]; }
+  uint idx = gb + min(tb, need), tseen = tb;
+  for (int p = p0; p < p1; p++) {
+    const uint k = g5_key16(s[p]);
+    bool take = k > T;
+    if (k == T) { take = tseen < need; tseen++; }
+    if (take) { if ((int)idx < t.lstride) lr[idx] = p; idx++; }
+  }
+}
+
 // Router logits for prefill-sized steps: one threadgroup per 16 rows, one thread per expert (E <= 512 threads), the
 // rows' activations staged 256 at a time in threadgroup memory (fp32), each expert's fp32 weights read once per tile
 // as float4: logits[r][e] = sum_i x[r][i] * W[e][i] in fp32 (g5_router read every weight row once per token row:

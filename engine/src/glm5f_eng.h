@@ -327,7 +327,9 @@ struct G5Engine {
     static const bool tk_ml_on = knob::i(KN::G5_TOPK_ML) && !knob::present(KN::G5_OLD_ATTN);
     const bool tk_ml = use_lmqa && tk_ml_on;  // P19i: select + key list in g5_tk_hi / lo / emit
     const int livP = std::max(1, std::min((maxpos + 1) / 4, capP)), livCh = (livP + 1023) / 1024;
-    BufRef tk_h1 = sb(tk_ml && any_long ? (size_t)R * nchP * 1024 : 16), tk_h2 = sb(tk_ml && any_long ? (size_t)R * nchP * 1024 : 16);
+    static const bool tk_one = knob::i(KN::G5_TOPK_ONE);  // g5_tk_one: no histogram scratch (the slots keep their order)
+    BufRef tk_h1 = sb(tk_ml && any_long && !tk_one ? (size_t)R * nchP * 1024 : 16),
+           tk_h2 = sb(tk_ml && any_long && !tk_one ? (size_t)R * nchP * 1024 : 16);
     struct { int nch, lstride; } tkargs{nchP, kLmqaWins};
     const int I = std::max(m.inter, m.moe_inter), E = m.E, K = m.topk, MI = m.moe_inter;
     // Decode-sized steps run the routed experts on the GPU (no host sync, each unique expert's weights read once per
@@ -560,7 +562,11 @@ struct G5Engine {
               e.k("g5s_idx_score").buf(0, iqb).buf(1, pools[li]).buf(2, iwb).buf(3, isc).buf(4, rs).buf(5, rp).buf(6, sq).args(7, ss);
               e.threads(S3(capP, R), S3(256));
             }
-            if (on("idxtop") && tk_ml) {
+            if (on("idxtop") && tk_ml && tk_one) {  // select + key list for LatentMqaDecode, one launch
+              e.k("g5_tk_one").buf(0, isc).buf(1, rs).buf(2, rp).buf(3, sq).args(4, st).args(5, tkargs).buf(6, lm_list)
+                  .buf(7, lm_count).buf(8, lm_rseq);
+              e.groups(S3(1, R), S3(1024));
+            } else if (on("idxtop") && tk_ml) {
               e.k("g5_tk_hi").buf(0, isc).buf(1, tk_h1).buf(2, rp).args(3, st).args(4, tkargs);
               e.groups(S3(livCh, R), S3(256));
               e.k("g5_tk_lo").buf(0, isc).buf(1, tk_h1).buf(2, tk_h2).buf(3, rp).args(4, st).args(5, tkargs);
@@ -600,7 +606,9 @@ struct G5Engine {
               e.groups(S3(R), S3(mma * 32));
             } else if (on("attn") && use_lmqa) {  // LatentMqaDecode: the same key set as g5s_mla_mq (g5_lmqa_keys)
               const int ls = kLmqaWins;
-              if (tk_ml) {
+              if (tk_ml && tk_one && any_long) {
+                // g5_tk_one wrote the list at the select (idxtop)
+              } else if (tk_ml) {
                 e.k("g5_tk_emit").buf(0, isc).buf(1, tk_h1).buf(2, tk_h2).buf(3, rs).buf(4, rp).buf(5, sq).args(6, st)
                     .args(7, tkargs).buf(8, lm_list).buf(9, lm_count).buf(10, lm_rseq);
                 e.groups(S3(any_long ? livCh : 1, R), S3(256));
