@@ -449,7 +449,7 @@ class MoeOp {
   struct M1Comb { int R, D; };
   void reserve_m1(OpCtx& c, const MoeWeights* any) {
     m1 = knob::on(KN::HY_M1) && sp.D == 3072 && sp.E == 512 && sp.K == 16 && sp.I == 1536 && sp.L == 1536;
-    m1_max = knob::i(KN::HY_M1_MAX, 8), sh_rows = knob::i(KN::HY_M1_SH, 1), rlog_mm = knob::i(KN::HY_RLOG_MM, 16);
+    m1_max = knob::i(KN::HY_M1_MAX, 64), sh_rows = knob::i(KN::HY_M1_SH, 1), rlog_mm = knob::i(KN::HY_RLOG_MM, 16);
     rsg = c.scratch((size_t)maxR * 4), ctr = c.scratch(16);
     memset(ctr.ptr<char>(), 0, 16);
     (void)any;

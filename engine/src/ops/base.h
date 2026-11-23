@@ -127,7 +127,7 @@ inline uint16_t f_to_bf16(float f) { uint32_t u; memcpy(&u, &f, 4); u += 0x7fff 
 // qmvm (kernels/linear/qmv_multi.metal, HY_QMVM=1): decode rows (M <= 8) on the qdot.h row kernel, up to three
 // sibling matrices (same input, same K and bits) in one launch. Exact class; a row's bits do not depend on the shape
 // (RPS x NSG), the batch or its siblings. Shape from HY_QMVM_SHAPE "RPS,NSG" (default 2,4); bench tools may change it.
-// max: the largest row count routed here (HY_QMVM_MAX, default 8); rows are taken MPS (4) at a time, and from ysplit
+// max: the largest row count routed here (HY_QMVM_MAX; Hy4 default 64); rows are taken MPS (Hy4: 2) at a time, and from ysplit
 // rows on, each group of mps (4; 2, 8 or 16: HY_QMVM_MPS) rows is its own threadgroup row (grid y; weights re-read per group, mostly from cache): more
 // threadgroups in flight for the latency-bound narrow outputs. Neither changes a row's bits.
 struct QmvmCfg { bool on = false; int rps = 2, nsg = 4, max = 8, ysplit = 1 << 30, mps = 4, yrps = 0, ynsg = 0; };

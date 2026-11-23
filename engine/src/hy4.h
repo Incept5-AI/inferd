@@ -279,10 +279,15 @@ struct Hy4 {
     ihc.fuse = knob::on(KN::HY_HC_FUSE);
     ops::qmvm_cfg.on = knob::on(KN::HY_QMVM);
     if (const char* q = getenv("HY_QMVM_SHAPE")) sscanf(q, "%d,%d", &ops::qmvm_cfg.rps, &ops::qmvm_cfg.nsg);
-    ops::qmvm_cfg.max = knob::i(KN::HY_QMVM_MAX, 8);
-    ops::qmvm_cfg.ysplit = knob::i(KN::HY_QMVM_YSPLIT, 1 << 30);
-    ops::qmvm_cfg.mps = knob::i(KN::HY_QMVM_MPS, 4);
-    if (const char* q = knob::raw(KN::HY_QMVM_YSHAPE)) sscanf(q, "%d,%d", &ops::qmvm_cfg.yrps, &ops::qmvm_cfg.ynsg);
+    ops::qmvm_cfg.max = knob::i(KN::HY_QMVM_MAX, 64);
+    ops::qmvm_cfg.ysplit = knob::i(KN::HY_QMVM_YSPLIT, 3);
+    ops::qmvm_cfg.mps = knob::i(KN::HY_QMVM_MPS, 2);
+    // Mid-M defaults (hy4-scale L3d, m1r4y2): qmvm and m1 to 64 rows, 2-row groups split over grid y from 3 rows, 4 x 4 on
+    // split steps (B=1 keeps 2 x 4). B = 8 / 16: 54.3 / 101.6 -> 49.6 / 83.2 ms a step; every row keeps its B = 1 bits.
+    {
+      const char* q = knob::raw(KN::HY_QMVM_YSHAPE);
+      sscanf(q ? q : "4,4", "%d,%d", &ops::qmvm_cfg.yrps, &ops::qmvm_cfg.ynsg);
+    }
     const size_t R = rows;
     xc = c.scratch(R * D * 4), xn = c.scratch(R * D * 2), br = c.scratch(R * D * 2), post = c.scratch(R * 16);
     mlp_g = c.scratch(R * inter * 2), mlp_u = c.scratch(R * inter * 2), mlp_a = c.scratch(R * inter * 2);
@@ -374,7 +379,7 @@ struct Hy4 {
     if (!fz) pend_in = false;  // the previous layer deferred nothing (fusable depends on R only)
     else if (pend_in && engram[li]) ihc.post(e, X, br, post, R), pend_in = false;  // Engram mixes into X first
     auto end_post = [&] { if (!(defer_out && fz)) ihc.post(e, X, br, post, R); };
-    const bool gpu_moe = !host_moe();  // <= HY_M1_MAX rows (8): m1 pick slots; larger: GPU-sorted + gathered qmm
+    const bool gpu_moe = !host_moe();  // <= HY_M1_MAX rows (64): m1 pick slots; larger: GPU-sorted + gathered qmm
     const int Hl = y.sparse ? H : Hswa;
     {
       int mn = 0;
