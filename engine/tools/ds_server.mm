@@ -80,11 +80,13 @@ int main(int argc, char** argv) {
   // More decoding requests than DS_ROWS: a decode round is several steps of at most DS_ROWS rows (each request one
   // row a round), so every decode step stays on the batch-invariant row kernels whatever the number of requests.
   // Opt-in (env DS_DEC_SPLIT=1) until a served run with more decoders than DS_ROWS has exercised it.
-  // DS_CLASS_PACK=1 (env, opt-in until the ragged engine test and a served gate pass): a chunk step takes further
-  // prefilling requests' chunks after the turn's, in turn order, while each is cut exactly as when alone (up to
-  // step_tokens rows from its own position), is longer than max(32, DS_GATHER_ROWS) rows (shorter ones take
-  // other routes when alone) and the step stays within step_tokens rows. Wins back the chunk steps of many short follow-up turns.
-  const bool pack = cls && getenv("DS_CLASS_PACK") && atoi(getenv("DS_CLASS_PACK")) > 0;
+  // DS_CLASS_PACK (config.h, default 1 under DS_CLASS): a chunk step takes further prefilling requests' chunks after
+  // the turn's, in turn order, while each is cut exactly as when alone (up to step_tokens rows from its own position),
+  // is longer than max(32, DS_GATHER_ROWS) = 64 rows, and the step stays within step_tokens rows. The 64-row floor:
+  // alone, a chunk of <= DS_GATHER_ROWS rows runs the routed experts on the gather GEMVs; packed it would run the expert
+  // GEMM and get other bits (ds_batch_test --ragged: 33 / 64 rows differ, 65..1000 equal). Wins back the chunk steps of
+  // many short follow-up turns (quick64 16 agents 131.8 -> 139.2 tok/s). 0 = one request's chunk a step.
+  const bool pack = cls && knob::i(KN::DS_CLASS_PACK) > 0;
   unsigned long long packed_chunks = 0;
   const bool dec_split = getenv("DS_DEC_SPLIT") && atoi(getenv("DS_DEC_SPLIT")) > 0;
   const int dec_cap = cls && dec_split && knob::i(KN::DS_ROWS) > 0 ? std::min(knob::i(KN::DS_ROWS), 32) : 1 << 30;
