@@ -77,6 +77,12 @@ int main(int argc, char** argv) {
     if (pair) printf("pair: prompt logits identical across the two sequences: %s\n",
                      memcmp(logits.data(), logits.data() + m.V, (size_t)m.V * 4) ? "NO" : "yes");
     std::vector<std::vector<int>> out(nseq);
+    if (Enc::prof && N > 0 && dbench == 0) {  // PROF_KERNELS: the decode tables below count the decode loop only
+      double tot = 0;
+      for (auto& [k, ms] : *Enc::prof) tot += ms;
+      printf("prefill kernels (PROF_KERNELS, serialised): %.0f ms GPU, left out of the decode tables\n", tot);
+      Enc::prof->clear();
+    }
     const double t2 = CFAbsoluteTimeGetCurrent();
     if (dr) {  // DSpark: draft, verify [anchor, d1 .. dk], keep the matching prefix + the target's bonus token
       DsSeq& s = seqs[0];
@@ -104,6 +110,10 @@ int main(int argc, char** argv) {
         return 0;
       }
       std::vector<int> hist_a(dr->W + 1, 0), hist_k(dr->W + 1, 0);
+      // PROF_KERNELS stage split: 0 the host's draft pass (draft(); none on chained rounds), 1 the verify step (with
+      // DS_EARLY its command buffers also hold the chained ingest + next pass), 2 verify_keep + ingest (unchained rounds)
+      std::map<std::string, double> pst[3];
+      auto pmark = [&](int st) { if (!Enc::prof) return; for (auto& [kk, ms] : *Enc::prof) pst[st][kk] += ms; Enc::prof->clear(); };
       const int automode = knob::i(KN::DS_DSPARK_AUTO);
       const bool autok = automode != 0;
       DsDepth dd(automode, knob::i(KN::DS_DSPARK_AUTO_KMAX));
@@ -122,6 +132,7 @@ int main(int argc, char** argv) {
         const int k = autok ? dd.choose(std::min(dk, dr->W)) : std::min(dk, dr->W);
         if (k > 0) {
           if (have) { memcpy(d, nd, sizeof nd); chained++; } else dr->draft(s, anchor, P, d);
+          pmark(0);
           dd.note(out[0].size(), d, dr->W);
         }
         const double tb = CFAbsoluteTimeGetCurrent();
@@ -131,6 +142,7 @@ int main(int argc, char** argv) {
         if (chain) { dr->reserve(); m.after_picks = [&](Enc& e) { dr->encode_chain(e, s, P, k); }; }
         m.step(items, nullptr, pk);
         m.after_picks = nullptr;
+        pmark(1);
         int a = 0;
         while (a < k && d[a] == pk[a]) a++;
         have = chain;
@@ -141,6 +153,7 @@ int main(int argc, char** argv) {
         }
         m.verify_keep(s, P, a + 1);
         if (!chain) dr->ingest(s, 0, P, a + 1);
+        pmark(2);
         tver += CFAbsoluteTimeGetCurrent() - tb; tdr += tb - ta;
         dd.update(k, a, CFAbsoluteTimeGetCurrent() - ta); hist_k[k]++;
         for (int j = 0; j < a; j++) out[0].push_back(d[j]);
@@ -160,6 +173,23 @@ int main(int argc, char** argv) {
       if (early) printf("; early: %d rounds took chained drafts, %d chains disagreed with the host", chained, early_bad);
       printf("; GPU busy %.2f ms a round of %.2f", (m.gpu_busy - busy0) / rounds * 1e3, td / rounds * 1e3);
       printf("\n");
+      if (Enc::prof) {  // PROF_KERNELS: every dispatch ran on its own; GPU ms a round per kernel (expert GB/s from these)
+        static const char* const stn[3] = {"draft pass (host)", "verify step", "keep + ingest"};
+        for (int st = 0; st < 3; st++) {
+          std::vector<std::pair<double, std::string>> w;
+          double t = 0;
+          for (auto& [kk, ms] : pst[st]) { w.push_back({ms / rounds, kk}); t += ms / rounds; (*Enc::prof)[kk] += ms; }
+          std::sort(w.rbegin(), w.rend());
+          printf("stage %d %s (PROF_KERNELS, ms a round, serialised): %.3f\n", st, stn[st], t);
+          for (auto& [ms, kk] : w) if (ms >= 0.02) printf("  s%d %8.3f ms  %s\n", st, ms, kk.c_str());
+        }
+        std::vector<std::pair<double, std::string>> v;
+        double tot = 0;
+        for (auto& [kk, ms] : *Enc::prof) { v.push_back({ms / rounds, kk}); tot += ms / rounds; }
+        std::sort(v.rbegin(), v.rend());
+        printf("draft kernels (PROF_KERNELS, ms a round, serialised): %.3f\n", tot);
+        for (auto& [ms, kk] : v) if (ms >= 0.05) printf("  %8.3f ms  %5.1f%%  %s\n", ms, 100 * ms / tot, kk.c_str());
+      }
       if (dd.mode == 2) {
         printf("depth table (mode 2): resolved %.1f;", dd.ctot);
         for (int k = 0; k <= dr->W; k++)

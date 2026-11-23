@@ -85,6 +85,14 @@ inline bool ds_a8d_ok(const DsLin& l, int T) {
 inline const int ds_rows_max = knob::i(KN::DS_ROWS);
 // y[z][r][n] = x[z][r] . W[z][n] for T <= 8 rows: wt 0 MXFP8 (W codes, S scales), 1 bf16 (S unused); f32 or bf16 out.
 // Element strides: ldx / ldy per row, xz / wz / sz / yz per z (wz in weight elements; MXFP8: bytes of codes).
+// PROF_KERNELS only: the dense row / tile kernels' table rows also name the shape (N x K) and rows, so one kernel
+// instance shared by several projections is split by projection.
+inline void ds_prof_shape(Enc& e, int N, int K, int T) {
+  if (!Enc::prof) return;
+  char b[48];
+  snprintf(b, sizeof b, " [%dx%d T%d]", N, K, T);
+  e.pname += b;
+}
 inline void ds_rows_run(Gpu& g, Enc& e, int wt, const BufRef& W, const BufRef& S, const BufRef& x, int ldx, const BufRef& y,
                         int ldy, int N, int K, int T, bool f32, int Z = 1, long xz = 0, long wz = 0, long sz = 0, long yz = 0) {
   static const int nc1 = knob::i(KN::DS_ROWS_NC);  // one-row calls: columns a lane group (2 or 4; else ds_rows)
@@ -102,6 +110,7 @@ inline void ds_rows_run(Gpu& g, Enc& e, int wt, const BufRef& W, const BufRef& S
     }
     struct { int N, K, T, ldx, ldy; long xz, wz, sz, yz; } a1{N, K, 1, ldx, ldy, xz, wt == 0 ? wz / 4 : wz, sz, yz};
     e.k(q).buf(0, W).buf(1, wt == 0 ? S : W).buf(2, x).buf(3, y).args(4, a1);
+    ds_prof_shape(e, N, K, T);
     const int cols = 8 * (32 / lpc1) * nc1;
     e.groups(MTLSizeMake((N + cols - 1) / cols, 1, Z), MTLSizeMake(256, 1, 1));
     return;
@@ -125,6 +134,7 @@ inline void ds_rows_run(Gpu& g, Enc& e, int wt, const BufRef& W, const BufRef& S
     }
     struct { int N, K, T, ldx, ldy; long xz, wz, sz, yz; } am{N, K, T, ldx, ldy, xz, wt == 0 ? wz / 4 : wz, sz, yz};
     e.k(q).buf(0, W).buf(1, wt != 1 ? S : W).buf(2, x).buf(3, y).args(4, am);
+    ds_prof_shape(e, N, K, T);
     const int cols = 8 * (32 / lpcm) * mc;
     e.groups(MTLSizeMake((N + cols - 1) / cols, (T + RTm - 1) / RTm, Z), MTLSizeMake(256, 1, 1));
     return;
@@ -146,6 +156,7 @@ inline void ds_rows_run(Gpu& g, Enc& e, int wt, const BufRef& W, const BufRef& S
   }
   struct { int N, K, T, ldx, ldy; long xz, wz, sz, yz; } a{N, K, T, ldx, ldy, xz, wt == 0 ? wz / 4 : wz, sz, yz};
   e.k(p).buf(0, W).buf(1, wt != 1 ? S : W).buf(2, x).buf(3, y).args(4, a);
+  ds_prof_shape(e, N, K, T);
   const int cols = 8 * (32 / lpc);
   e.groups(MTLSizeMake((N + cols - 1) / cols, (T + RT - 1) / RT, Z), MTLSizeMake(256, 1, 1));
 }
@@ -170,6 +181,7 @@ inline void ds_mm_run(Gpu& g, Enc& e, int wt, const BufRef& W, const BufRef& S, 
   }
   struct { int N, K, T, ldx, ldy; long xz, wz, sz, yz; } am{N, K, T, ldx, ldy, xz, wz, sz, yz};
   e.k(q).buf(0, W).buf(1, wt == 0 ? S : W).buf(2, x).buf(3, y).args(4, am);
+  ds_prof_shape(e, N, K, T);
   const int tn = wt == 0 && c.tn == 64 ? 64 : 32;
   e.groups(MTLSizeMake(N / tn, 1, Z), MTLSizeMake(32 * c.ksg, 1, 1));
 }
