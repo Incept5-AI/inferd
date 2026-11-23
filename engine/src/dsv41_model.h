@@ -97,8 +97,8 @@ inline void ds_prof_shape(Enc& e, int N, int K, int T) {
 }
 // DS_ROWS_TCHK state (diagnostic): the reference scratch, one result slot per checked call, and each call's shape.
 inline bool ds_rowst_bypass = false;
-inline int ds_rowst_on = getenv("DS_ROWS_T") ? atoi(getenv("DS_ROWS_T")) : 0;  // tools may flip it
-inline int ds_rowst_min = getenv("DS_ROWS_T_MIN") ? std::max(2, atoi(getenv("DS_ROWS_T_MIN"))) : 2;
+inline int ds_rowst_on = knob::i(KN::DS_ROWS_T);  // tools may flip it
+inline int ds_rowst_min = std::max(2, knob::i(KN::DS_ROWS_T_MIN));
 struct DsRowstChk {
   static constexpr size_t kSlots = 1 << 18;
   BufRef ref, slots;
@@ -148,8 +148,8 @@ inline void ds_rows_run(Gpu& g, Enc& e, int wt, const BufRef& W, const BufRef& S
     e.groups(MTLSizeMake((N + cols - 1) / cols, 1, Z), MTLSizeMake(256, 1, 1));
     return;
   }
-  // DS_ROWS_T (env, opt-in; kernels/model/dsv41_rowst.metal; a bit mask of weight types: 1 MXFP8, 2 bf16, 4 MXFP8 codes
-  // of bf16 (WOA8), 7 all): multi-row calls of DS_ROWS_T_MIN (2) .. any rows on
+  // DS_ROWS_T (config.h, default 7 from 4 rows; kernels/model/dsv41_rowst.metal; a bit mask of weight types: 1 MXFP8, 2 bf16, 4 MXFP8 codes
+  // of bf16 (WOA8), 7 all): multi-row calls of DS_ROWS_T_MIN (4) .. any rows on
   // simdgroup_float8x8 tiles of 8 columns x 8 rows, the one-row kernels' bits (LPC 32 / 8; LPC 4 keeps ds_rowsc).
   // DS_ROWS_TCHK=1 (diagnostic): every such call also runs the ds_rowsc / ds_rows reference into a scratch and counts
   // differing bytes per call on the GPU (ds_rowst_report()).
@@ -169,7 +169,7 @@ inline void ds_rows_run(Gpu& g, Enc& e, int wt, const BufRef& W, const BufRef& S
       e.k(q).buf(0, W).buf(1, wt != 1 ? S : W).buf(2, x).buf(3, y).args(4, at);
       ds_prof_shape(e, N, K, T);
       e.groups(MTLSizeMake(N / 8, (T + 7) / 8, Z), MTLSizeMake(256, 1, 1));
-      static const bool chk = getenv("DS_ROWS_TCHK") && atoi(getenv("DS_ROWS_TCHK")) > 0;
+      static const bool chk = knob::on(KN::DS_ROWS_TCHK);
       if (chk && ds_rowst_chk.next < (int)ds_rowst_chk.kSlots) {
         const int es = f32 ? 4 : 2;
         const size_t need = ((size_t)(Z - 1) * yz + (size_t)(T - 1) * ldy + N) * es;
