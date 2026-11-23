@@ -207,6 +207,102 @@ int main(int argc, char** argv) {
     }
     return 0;
   }
+  // packstep (GLM-F packing, 23 Nov; DS_CLASS_PACK's ragged test for GLM-F): is a prefill chunk's every row the same
+  // when other requests' chunks share its step? Groups of items "ctx:len" ('/' between groups, ',' between items).
+  // Item i of a group uses slot i and sequence i % B of <tokens.txt>: prefilled ALONE in 256-row steps to ctx, then
+  // its chunk [ctx, ctx + len) is stepped either ALONE (one step an item) or PACKED (one step, items in the given
+  // order, each cut exactly as alone), then TAIL teacher-forced one-row steps alone (the state the chunk wrote).
+  // Per item: FNV-1a over each chunk row's final streams (last_X [R][4][D] bf16), the chunk's logits, and the tail's
+  // logits; the first differing chunk row. Every item must say "same" for a route to be packable.
+  //   glm5f_test packstep <model> <tokens.txt> <groups> [tail=4]
+  if (argc >= 5 && std::string(argv[1]) == "packstep") {
+    @autoreleasepool {
+      std::vector<std::vector<std::pair<int, int>>> groups(1);
+      for (std::string a = argv[4]; !a.empty();) {
+        size_t j = a.find_first_of(",/");
+        std::string t = a.substr(0, j);
+        size_t c = t.find(':');
+        groups.back().push_back({atoi(t.c_str()), atoi(t.c_str() + c + 1)});
+        if (j != std::string::npos && a[j] == '/') groups.emplace_back();
+        a = j == std::string::npos ? "" : a.substr(j + 1);
+      }
+      const int TAIL = argc > 5 ? atoi(argv[5]) : 4;
+      std::ifstream f(argv[3]);
+      int B, T;
+      f >> B >> T;
+      std::vector<std::vector<int>> toks(B, std::vector<int>(T));
+      for (auto& r : toks) for (auto& v : r) f >> v;
+      int maxk = 1, maxrows = 256, maxpos = 0;
+      for (auto& G : groups) {
+        int s = 0;
+        for (auto& [c, n] : G) { s += n; maxpos = std::max(maxpos, c + n + TAIL); }
+        maxk = std::max(maxk, (int)G.size()), maxrows = std::max(maxrows, s);
+      }
+      if (maxpos > T) { fprintf(stderr, "packstep: tokens.txt has %d positions, an item needs %d\n", T, maxpos); return 1; }
+      Gpu g("build/core.metallib");
+      Checkpoint ck(argv[2]);
+      Glm5Flash m(g, ck);
+      G5Engine eng(m, maxk, (maxpos + 255) / 256 * 256, maxrows);
+      printf("engine resident: %d layers, %.1f GiB; B=%d T=%d groups=%zu tail=%d fastr=%d\n", eng.NL,
+             g.dev.currentAllocatedSize / 1073741824.0, B, T, groups.size(), TAIL, Glm5Flash::fastr());
+      const size_t rowb = (size_t)4 * m.D * 2;
+      auto fnv = [](uint64_t h, const void* p, size_t nb) { auto* b = (const unsigned char*)p; for (size_t q = 0; q < nb; q++) h = (h ^ b[q]) * 1099511628211ull; return h; };
+      struct Out { std::vector<uint64_t> rows; uint64_t lg = 0, tail = 0; };
+      int differ = 0, items = 0;
+      for (size_t gi = 0; gi < groups.size(); gi++) {
+        auto& G = groups[gi];
+        const int k = (int)G.size();
+        std::vector<Out> res[2];
+        for (int arm = 0; arm < 2; arm++) {  // 0 alone, 1 packed
+          res[arm].assign(k, {});
+          for (int i = 0; i < k; i++) {
+            const int* tk = toks[i % B].data();
+            eng.reset_slot(i);
+            for (int p = 0; p < G[i].first; p += 256) eng.step({{i, p, tk + p, std::min(256, G[i].first - p)}});
+          }
+          auto take = [&](int i, const std::vector<float>& lg, int row0) {
+            Out& o = res[arm][i];
+            for (int r = 0; r < G[i].second; r++) o.rows.push_back(fnv(1469598103934665603ull, eng.last_X.ptr<char>() + (size_t)(row0 + r) * rowb, rowb));
+            o.lg = fnv(1469598103934665603ull, lg.data(), lg.size() * 4);
+          };
+          if (arm == 0)
+            for (int i = 0; i < k; i++) {
+              auto o = eng.step({{i, G[i].first, toks[i % B].data() + G[i].first, G[i].second}});
+              take(i, o[0], 0);
+            }
+          else {
+            std::vector<G5Engine::Work> W;
+            for (int i = 0; i < k; i++) W.push_back({i, G[i].first, toks[i % B].data() + G[i].first, G[i].second});
+            auto o = eng.step(W);
+            for (int i = 0, r0 = 0; i < k; r0 += G[i].second, i++) take(i, o[i], r0);
+          }
+          for (int i = 0; i < k; i++) {
+            uint64_t h = 1469598103934665603ull;
+            for (int t = 0; t < TAIL; t++) {
+              const int p = G[i].first + G[i].second + t;
+              auto o = eng.step({{i, p, toks[i % B].data() + p, 1}});
+              h = fnv(h, o[0].data(), o[0].size() * 4);
+            }
+            res[arm][i].tail = h;
+          }
+        }
+        printf("group %zu (%d items, %d rows packed):\n", gi, k, [&] { int s = 0; for (auto& x : G) s += x.second; return s; }());
+        for (int i = 0, r0 = 0; i < k; r0 += G[i].second, i++) {
+          const Out &a = res[0][i], &b = res[1][i];
+          int first = -1, nd = 0;
+          for (int r = 0; r < G[i].second; r++) if (a.rows[r] != b.rows[r]) { nd++; if (first < 0) first = r; }
+          const bool same = nd == 0 && a.lg == b.lg && a.tail == b.tail;
+          items++, differ += !same;
+          printf("  item %d ctx %d len %d (step rows %d..%d, offset %% 4 = %d): %s; rows differing %d (first %d), logits %s, tail %s\n",
+                 i, G[i].first, G[i].second, r0, r0 + G[i].second - 1, r0 % 4, same ? "same" : "DIFFERS", nd, first,
+                 a.lg == b.lg ? "same" : "DIFFER", a.tail == b.tail ? "same" : "DIFFER");
+        }
+        fflush(stdout);
+      }
+      printf("packstep: %d of %d items differ packed vs alone\n", differ, items);
+      return differ ? 2 : 0;
+    }
+  }
   if (argc >= 5 && std::string(argv[1]) == "pfbench") {
     @autoreleasepool {
       auto list = [](const char* a) { std::vector<std::pair<int, int>> r; std::string s(a);
