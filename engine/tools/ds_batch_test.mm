@@ -17,7 +17,7 @@ int main(int argc, char** argv) {
   setenv("RESIDENCY", "1", 0);
   @autoreleasepool {
     int B = 8, Tm = 2048, N = 16, C = 2048;
-    bool mixed = false, two_ends = false, split = false, ragged = false;
+    bool mixed = false, two_ends = false, split = false, ragged = false, ragged_big = false;
     for (int i = 4; i < argc; i++) {
       std::string a = argv[i];
       if (a == "--nseq" && i + 1 < argc) B = atoi(argv[++i]);
@@ -28,6 +28,7 @@ int main(int argc, char** argv) {
       else if (a == "--two-ends") two_ends = true;
       else if (a == "--split") split = true;
       else if (a == "--ragged") ragged = true;
+      else if (a == "--ragged-big") ragged_big = true;
     }
     std::ifstream tf(argv[2]);
     int nb, T;
@@ -39,13 +40,70 @@ int main(int argc, char** argv) {
     Gpu g("build/core.metallib");
     Checkpoint ck(argv[1]);
     Dsv41 m(g, ck);
-    m.load(argv[3], two_ends ? 2 * C : std::max(C, B));
+    m.load(argv[3], two_ends || ragged_big ? 2 * C : std::max(C, B));
     const int V = m.V;
     std::vector<DsSeq> s(B);
     std::vector<DsSnap> sn(B);
     std::vector<float> lg((size_t)B * V);
     std::vector<int> first(B);
     auto amax = [&](const float* r) { int b = 0; for (int v = 1; v < V; v++) if (r[v] > r[b]) b = v; return b; };
+    if (ragged_big) {
+      // A 600-row follow-up beside another request's full chunk, and beside its cone tail. f0 / f1: sequences prefilled
+      // to T0 and snapshotted (resumed turns); L: a fresh prompt of C + C / 2 rows.
+      //   step 1: {f0: 600 rows, prompt end} + {L: its first C rows, not the end}
+      //   step 2: {f1: 600 rows, prompt end} + {L: its last C / 2 rows, prompt end: stale, so the cone's tail rows}
+      // Alone: f0 and f1 restored, each its 600 rows in a step of its own; L2 = L's prompt in the same two chunks alone.
+      // The three prompt-end logits rows must be bit-identical.
+      const int T0 = std::min(T / 2, C), F = 600, TL = C + C / 2;
+      if (T < T0 + F || T < TL || nb < 3) { fprintf(stderr, "--ragged-big needs 3 prompts of %d tokens\n", std::max(T0 + F, TL)); return 1; }
+      std::vector<DsSeq> s(4);
+      DsSnap sn[2];
+      std::vector<float> l2((size_t)2 * V), la((size_t)V), lf[2], lL;
+      for (int b = 0; b < 2; b++) {
+        m.init_seq(s[b], T0 + F + 16);
+        std::vector<Dsv41::Item> it{{&s[b], std::vector<int>(toks[b].begin(), toks[b].begin() + T0), false, true}};
+        m.step(it, la.data());
+        m.snapshot(s[b], sn[b]);
+      }
+      m.init_seq(s[2], TL + 16); m.init_seq(s[3], TL + 16);
+      auto fol = [&](int b) { return Dsv41::Item{&s[b], std::vector<int>(toks[b].begin() + T0, toks[b].begin() + T0 + F), false, true}; };
+      {
+        std::vector<Dsv41::Item> it{fol(0), {&s[2], std::vector<int>(toks[2].begin(), toks[2].begin() + C), false, false}};
+        printf("step 1: %d rows in, %d after the cone\n", F + C, m.rows_after(it));
+        m.step(it, l2.data());
+        lf[0].assign(l2.begin(), l2.begin() + V);
+      }
+      {
+        std::vector<Dsv41::Item> it{fol(1), {&s[2], std::vector<int>(toks[2].begin() + C, toks[2].begin() + TL), false, true}};
+        printf("step 2: %d rows in, %d after the cone\n", F + TL - C, m.rows_after(it));
+        m.step(it, l2.data());
+        lf[1].assign(l2.begin(), l2.begin() + V);
+        lL.assign(l2.begin() + V, l2.end());
+      }
+      int diff = 0, nonfin = 0;
+      auto cmpl = [&](const char* name, const std::vector<float>& packed) {
+        const bool d = memcmp(packed.data(), la.data(), (size_t)V * 4) != 0;
+        float md = 0;
+        for (int v = 0; v < V; v++) { nonfin += !std::isfinite(packed[v]); md = std::max(md, std::fabs(packed[v] - la[v])); }
+        diff += d;
+        printf("%s: packed %s alone (max |d| %.4g, pick %d / %d)\n", name, d ? "DIFFERS from" : "equals", md, amax(packed.data()), amax(la.data()));
+      };
+      for (int b = 0; b < 2; b++) {
+        m.restore(s[b], sn[b]);
+        std::vector<Dsv41::Item> it{fol(b)};
+        m.step(it, la.data());
+        cmpl(b == 0 ? "follow-up beside a full chunk" : "follow-up beside a cone tail", lf[b]);
+      }
+      {
+        std::vector<Dsv41::Item> a1{{&s[3], std::vector<int>(toks[2].begin(), toks[2].begin() + C), false, false}};
+        m.step(a1, la.data());
+        std::vector<Dsv41::Item> a2{{&s[3], std::vector<int>(toks[2].begin() + C, toks[2].begin() + TL), false, true}};
+        m.step(a2, la.data());
+        cmpl("long prompt (chunk beside a follow-up, then its end beside one)", lL);
+      }
+      printf("ds_batch_test --ragged-big: %d of 3 prompt-end rows differ packed vs alone; %d non-finite logits\n", diff, nonfin);
+      return diff || nonfin ? 1 : 0;
+    }
     if (ragged) {
       // Follow-up turns packed into one chunk step (a DS_CLASS lever): B sequences are prefilled to T0 = T / 2 and
       // snapshotted at that prompt end; then each gets a whole "next turn" of a different length (--nseq 4: 300 /
