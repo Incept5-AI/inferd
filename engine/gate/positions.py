@@ -12,6 +12,7 @@ way, against references the lanes already made (it points at them and does not r
   ink1400   Inkling 2     2 x 70 (every 20th of 1,400)                ref_inkling.py f32 / bf16         f32 rows
   ink8k     Inkling 2     2 x 512 (every 16th of 8,192)               ref_inkling.py f32 / bf16         f32 rows
   ink8k0    Inkling 2     1 x 512 (ink8k sequence 0, the one with R1) ref_inkling.py f32 / bf16         f32 rows
+  inkdec    Inkling 2     32 x 64 = 2,048 (every 8th of 512)          ref_inkling.py f32 / bf16         f32 rows
   fn-r0q    Flash-Next    tail [P, T) per sequence                    refcache tail:r0q / tail:r1       qdump tail dir
   27b-r0    Qwen3.8-27B   tail [P, T) per sequence                    refcache tail:r0 / tail:r1        qdump tail dir
   qb        small models  12 x 512 (the 20 Nov qb sets)               refcache tail:r0 / tail:r1        qdump tail dir
@@ -87,6 +88,11 @@ SETS = {
     "ink8k0": dict(ref_class="fp32-act", model=H("~/models/Inkling-2-Mini"), toks=H("~/inference/inkling/toks8k_s0.txt"), host="mini-m5-pro-2",
                    r0=H("~/inference/inkling/ref8k_s0_all.bin"), r1=H("~/inference/inkling/r1_8k_s0_all.bin"), form="f32rows", stride=16,
                    note="ink8k sequence 0 (the one with an R1): 512 positions"),
+    "inkdec": dict(ref_class="fp32-act", model=H("~/models/Inkling-2-Mini"), toks=H("~/inference/inkling/toksdec.txt"), host="mini-m6-2",
+                   r0=H("~/inference/inkling/refdec_all.bin"), r1=H("~/inference/inkling/r1_dec_all.bin"), form="f32rows", stride=8,
+                   note="Inkling decode-route set (23 Nov, results/inkling2-mini-2026-11-22 scripts/mkdec.py): 32 x 512 tokens, "
+                        "16 code files + 16 prose documents, every 8th position (2,048). Built to judge the route of 9+ decode "
+                        "rows: ink_test tfdec ... R 8 teacher-forces real steps of R rows; logits ... 1 ALL 8 is the row kernels"),
     "fn-r0q": dict(ref_class="fp32-act", model=H("~/models/Qwen3.8-Flash-Next-oQ4e-mtp"), toks=None, host="studio-256", form="tail",
                    r0_kind="tail:r0q", r1_kind="tail:r1", P=2048,
                    note="Flash-Next: R0 = the r0q oracle (fn-decode 81f5069: fp32 params, scales and biases, packed "
