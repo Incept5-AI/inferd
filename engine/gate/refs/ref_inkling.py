@@ -13,6 +13,7 @@ stripped copy of the checkpoint without the experts (written once next to OUT, `
                                                                # S-th position's logits [B, T/S, V] (teacher-forced)
   python ref_inkling.py gen MODEL "prompt" N                   # greedy chat transcript (sanity)
 INK_DTYPE=float32 (default, R0) | bfloat16 (transformers' bf16 path: weights rounded to bf16 as its loader does).
+INK_REF_BATCH=N: N sequences per forward call (default 1).
 """
 import json, os, sys, time
 import numpy as np
@@ -150,13 +151,19 @@ def main(argv):
         B, Tn, seqs = read_tokens(argv[3])
         last, allrows = [], []
         S = int(argv[6]) if len(argv) > 6 else 0
-        for b, ids in enumerate(seqs):
+        # INK_REF_BATCH=N (23 Nov, default 1 = one forward per sequence, as every earlier reference): N sequences per
+        # forward call. The lazy experts are dequantized once per call, which is most of a short sequence's time.
+        NB = int(os.environ.get("INK_REF_BATCH", "1"))
+        for b0 in range(0, len(seqs), NB):
             t0 = time.time()
-            lg = m(input_ids=torch.tensor([ids]), use_cache=False).logits[0].float()
-            last.append(lg[-1].numpy())
-            if S:
-                allrows.append(lg[S - 1::S].numpy())
-            print(f"seq {b}: {len(ids)} tokens, {time.time() - t0:.1f} s, top-1 {int(lg[-1].argmax())}", flush=True)
+            grp = seqs[b0:b0 + NB]
+            lgs = m(input_ids=torch.tensor(grp), use_cache=False).logits.float()
+            for j, ids in enumerate(grp):
+                lg = lgs[j]
+                last.append(lg[-1].numpy())
+                if S:
+                    allrows.append(lg[S - 1::S].numpy())
+                print(f"seq {b0 + j}: {len(ids)} tokens, {(time.time() - t0) / len(grp):.1f} s, top-1 {int(lg[-1].argmax())}", flush=True)
         np.stack(last).astype(np.float32).tofile(argv[4])
         if S:
             np.stack(allrows).astype(np.float32).tofile(argv[5])
