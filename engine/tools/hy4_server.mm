@@ -122,6 +122,9 @@ int main(int argc, char** argv) {
       uint64_t steps = 0;
       long long last_pf = -1;
       while (alive) {
+        // One pool per iteration (IDEAS #98): MTLBuffer.contents retain-autoreleases and a step's command buffers retain
+        // what they bind, so under main()'s single pool a replaced GPU buffer was never freed.
+        @autoreleasepool {
         // Drain everything readable before the next step (macOS AF_UNIX hands over ~8 KB a recv: one recv per step let a
         // long prompt trickle in over many steps while another request was decoding). Block only when idle.
         // While a line is half received, wait up to 20 ms for the rest: the sender refills the 8 KB socket buffer only
@@ -198,8 +201,9 @@ int main(int argc, char** argv) {
           slot_busy[best] = true, r->slot = best;
           if (!keep && !slot_kv[best].empty()) evicted++;
           if (log_admit)
-            fprintf(stderr, "hy4_server: admit request %lld (%zu tokens) at step %llu: slot %d (held %zu, exact %d, released %lld), cached %d\n",
-                    r->id, r->prompt.size(), (unsigned long long)steps, best, slot_kv[best].size(), slot_xok[best], slot_used[best], keep);
+            fprintf(stderr, "hy4_server: admit request %lld (%zu tokens) at step %llu: slot %d (held %zu, exact %d, released %lld), cached %d; %.2f GiB allocated\n",
+                    r->id, r->prompt.size(), (unsigned long long)steps, best, slot_kv[best].size(), slot_xok[best], slot_used[best], keep,
+                    g.dev.currentAllocatedSize / 1073741824.0);
           r->fed.assign(r->prompt.begin(), r->prompt.begin() + keep);
           r->cached = keep, r->xok = keep;
           slot_kv[best].resize(keep);  // rows from `keep` on are rewritten by this request
@@ -336,12 +340,14 @@ int main(int argc, char** argv) {
           running.erase(running.begin() + i);
           delete r;
         }
+        }  // @autoreleasepool
       }
       for (auto* r : running) { slot_kv[r->slot] = r->fed, slot_xok[r->slot] = r->xok; slot_busy[r->slot] = false; slot_used[r->slot] = ++use_clock; delete r; }
       for (auto* r : waiting) delete r;
       close(fd);
-      fprintf(stderr, "hy4_server: client gone after %llu steps (%lld decode, %lld prefill, %lld mixed so far); prefix reuse %lld requests, %lld tokens, %lld held slots overwritten; NaN logit rows %lld\n",
-              (unsigned long long)steps, steps_dec, steps_pf, steps_mix, pfx_reqs, pfx_toks, evicted, nan_rows);
+      fprintf(stderr, "hy4_server: client gone after %llu steps (%lld decode, %lld prefill, %lld mixed so far); prefix reuse %lld requests, %lld tokens, %lld held slots overwritten; NaN logit rows %lld; %.2f GiB allocated\n",
+              (unsigned long long)steps, steps_dec, steps_pf, steps_mix, pfx_reqs, pfx_toks, evicted, nan_rows,
+              g.dev.currentAllocatedSize / 1073741824.0);
     }
   }
   return 0;
