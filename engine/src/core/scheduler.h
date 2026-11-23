@@ -264,7 +264,14 @@ struct Scheduler {
   spec::BlockDrafter* d = nullptr;
   MtpDrafter* mtp = nullptr;
   std::vector<int> last_prompt;  // per planned sequence: its last row completes a greedy prompt (MTP fold)
-  bool debug = knob::present(KN::INFERD_DEBUG);
+  // INFERD_DEBUG=adm: the compact admission / step-shape log only (one line per step while anything prefills or
+  // waits, MTP acceptance by draft depth per window); any other value: the full scheduler log. Host-only, no bits.
+  bool adm_log = knob::raw(KN::INFERD_DEBUG) && !strcmp(knob::raw(KN::INFERD_DEBUG), "adm");
+  bool debug = knob::present(KN::INFERD_DEBUG) && !adm_log;
+  const char* adm_why = "";           // admit(): why the first request left waiting stopped (fit / evict / leader)
+  int adm_new = 0;                    // admit(): requests admitted this step
+  uint64_t adm_hist[2][17] = {};      // MTP-only cycles: [0] drafts per cycle, [1] committed tokens (this window)
+  uint64_t adm_cyc = 0, adm_tok = 0, adm_ccyc = 0, adm_ctok = 0;  // window: all cycles / copy cycles
   std::vector<std::pair<int, int>> spec_blocks = parse_blocks(knob::raw(KN::SPEC_BLOCKS) ? knob::raw(KN::SPEC_BLOCKS) : "");
   static std::vector<std::pair<int, int>> parse_blocks(const std::string& v) {
     // "8:4,16:3,32:2": more than 8 decoding -> block 4, more than 16 -> 3, ...
@@ -987,12 +994,12 @@ struct Scheduler {
       // Without it, admission was by count alone: on the 32 GB M6 (3 GiB pool, ~96k tokens) four 33k agents were
       // all admitted, each grew until the pool was empty, and no running sequence could free a block for another:
       // 0.02 tok/s and two-hour timeouts (2026-10-31). The rest wait, their contexts parked in the trie or on SSD.
-      if (!running.empty() && !fits(s, path, best_depth)) { if (blocked()) continue; break; }
+      if (!running.empty() && !fits(s, path, best_depth)) { adm_why = "fit"; if (blocked()) continue; break; }
       // A slot for the sequence, sparing the snapshot it will start from. (Until 2026-10-30 these evictions could take
       // the matched or just-restored snapshot itself, often the only leaf with one: on the M5 Pro 16:16 fleet, agents
       // primed moments earlier re-prefilled their 16k contexts, 190k new tokens per cell instead of ~60k.)
       if (free_slots.empty()) {
-        if (!evict(0, 1, best_node)) { if (blocked()) continue; break; }
+        if (!evict(0, 1, best_node)) { adm_why = "evict"; if (blocked()) continue; break; }
         walk();
       }
       if (spill) {
@@ -1000,7 +1007,7 @@ struct Scheduler {
         restore_spilled(s, path, best_depth);
         if (spill->n_restored != before) walk();
         if (free_slots.empty()) {  // the restore took the last free slot: make room again, sparing what it restored
-          if (!evict(0, 1, best_node)) { if (blocked()) continue; break; }
+          if (!evict(0, 1, best_node)) { adm_why = "evict"; if (blocked()) continue; break; }
           walk();
         }
       }
@@ -1013,7 +1020,7 @@ struct Scheduler {
         waiting.erase(waiting.begin() + qi);
         continue;
       }
-      if (fanout_min > 0 && wait_for_leader(s, P, best_depth)) { if (blocked()) continue; break; }
+      if (fanout_min > 0 && wait_for_leader(s, P, best_depth)) { adm_why = "leader"; if (blocked()) continue; break; }
       s.slot = free_slots.back();
       free_slots.pop_back();
       const int was_cached = s.cached;
@@ -1031,6 +1038,7 @@ struct Scheduler {
       } else {
         zeros.push_back(s.slot);
       }
+      adm_new++;
       static const bool sdebug = knob::present(KN::SPILL_DEBUG);
       if (sdebug)
         fprintf(stderr, "admit id%llu: %d tokens, cached %d, %d running, %zu free slots, %zu free blocks\n",
@@ -1514,6 +1522,8 @@ struct Scheduler {
           r.last_snap = r.computed;
         }
       }
+    adm_why = "";
+    adm_new = 0;
     admit(restores, zeros);
     if (running.empty()) return false;
     // Priority also orders the work (PREFILL_PRIORITY, default on): prefill is planned in running order, so a stable
@@ -1793,6 +1803,22 @@ struct Scheduler {
                 work[j].spec ? " spec" : "");
       fprintf(stderr, "\n");
     }
+    // INFERD_DEBUG=adm: this step's shape while anything prefills or waits (printed with its time after the wait)
+    char adm_line[320] = "";
+    if (adm_log) {
+      int nd = 0, vr = 0, np = 0, pr = 0, cmin = 1 << 30, cmax = 0;
+      for (size_t j = 0; j < work.size(); j++) {
+        if (running[who[j]].decoding()) { nd++; vr += work[j].n; }
+        else { np++; pr += work[j].n; cmin = std::min(cmin, work[j].n); cmax = std::max(cmax, work[j].n); }
+      }
+      int npf = 0;
+      for (auto& r : running) npf += !r.decoding();
+      if (np || !waiting.empty() || adm_new)
+        snprintf(adm_line, sizeof adm_line, "adm: T=%d dec %d seqs %d rows | pf %d seqs %d rows (chunk %d..%d) | "
+                 "running %zu (prefilling %d) waiting %zu new %d%s%s | prio %d budget %d restores %zu",
+                 T, nd, vr, np, pr, np ? cmin : 0, cmax, running.size(), npf, waiting.size(), adm_new,
+                 *adm_why ? " why " : "", adm_why, (int)prio, budget, restores.size());
+    }
     std::unique_ptr<ops::StepRecorder> rp = be.begin_step();
     ops::StepRecorder& rec = *rp;
     std::vector<int> dblk(who.size(), -1);   // tree steps: each sequence's block index in the drafter's rows
@@ -1938,6 +1964,9 @@ struct Scheduler {
       fprintf(stderr, "  step %.1f ms since planning (last command buffer GPU %.1f ms)\n",
               std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_plan).count(), rec.gpu_ms());
     if (debug) rec.report_parts(stderr);
+    if (adm_log && adm_line[0])
+      fprintf(stderr, "[%.3f s] %s | %.1f ms (GPU %.1f)\n", std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(),
+              adm_line, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_plan).count(), rec.gpu_ms());
     const std::string err = rec.error();  // every submission of the step (empty: none)
     if (!err.empty()) {  // snapshots published this step hold no valid state: drop them (Codex review R01)
       for (int id : pending_snaps)
@@ -1998,6 +2027,23 @@ struct Scheduler {
         s.computed += c;
         stat_cycles++;
         stat_committed += c;
+        if (adm_log) {
+          adm_cyc++; adm_tok += c;
+          if (!s.cdraft.empty()) { adm_ccyc++; adm_ctok += c; }
+          else if (counts[j] > 1 && !work[j].tree) { adm_hist[0][std::min(counts[j], 16)]++; adm_hist[1][std::min(c, 16)]++; }
+          if (adm_cyc >= 5000) {  // a window: a 160-agent round is ~15-25k cycles (map windows to rounds by time)
+            fprintf(stderr, "[%.3f s] adm-spec: %llu cycles %.2f tok/cycle; copy %llu cycles %.2f tok/cycle; MTP rows/cycle",
+                    std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(),
+                    (unsigned long long)adm_cyc, (double)adm_tok / adm_cyc, (unsigned long long)adm_ccyc,
+                    adm_ccyc ? (double)adm_ctok / adm_ccyc : 0.0);
+            for (int k = 0; k <= 16; k++) if (adm_hist[0][k]) fprintf(stderr, " %d:%llu", k, (unsigned long long)adm_hist[0][k]);
+            fprintf(stderr, "; MTP committed");
+            for (int k = 0; k <= 16; k++) if (adm_hist[1][k]) fprintf(stderr, " %d:%llu", k, (unsigned long long)adm_hist[1][k]);
+            fprintf(stderr, "\n");
+            adm_cyc = adm_tok = adm_ccyc = adm_ctok = 0;
+            memset(adm_hist, 0, sizeof adm_hist);
+          }
+        }
         if (!s.cdraft.empty()) {
           stat_copy_cycles++;
           stat_copy_committed += c;
