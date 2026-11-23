@@ -204,13 +204,16 @@ class LatentMqa {
     const int R = st.R;
     HyMla a = args(R, H, ks, sp.scale);
     HyStep sa = st.args();
-    const bool blk = R >= 16;  // prefill: 8 rows per threadgroup (kv_b decoded once per 8 rows)
     static const bool qa4 = knob::on(KN::HY_QABS4);
     const bool use4 = qa4 && R < mq_min && sp.dl == 512 && sp.dn % 4 == 0;
     if (amm_min < 0) amm_min = knob::i(KN::HY_ABS_MM, 16);  // tiled fp32 GEMM absorbs from this many rows (0 off)
     // seq_rows >= 0 (Hy4 HY_PF_SEQ): the step's largest row count of one sequence decides "prefill-sized", not R, so a
     // decode step of any B keeps the decode kernels (a row's bits as at B = 1).
     const int Rs = seq_rows >= 0 ? seq_rows : R;
+    // prefill-sized: hy_v_gate8, 8 rows per threadgroup (kv_b decoded once per 8 rows). It adds a word's 8 products
+    // before accumulating, hy_v_gate2 accumulates each product: other bits. Keyed on Rs like the absorbs, or a decode
+    // step of 16+ rows (HY_PF_SEQ: no absorb GEMM) took it and its rows lost their B <= 15 bits (a7, 23 Nov: #51).
+    const bool blk = Rs >= 16;
     const bool amm = amm_min > 0 && Rs >= amm_min && sp.dl == 512 && sp.dn % 32 == 0 && sp.dv % 32 == 0;
     if (amm) {
       e.k("hy_absorb_mm_q").buf(0, qb).buf(1, w.kv_b.q.wq).buf(2, w.kv_b.q.s).buf(3, w.kv_b.q.b).buf(4, Q).buf(5, gt)
