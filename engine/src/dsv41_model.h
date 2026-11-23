@@ -14,6 +14,8 @@
 // layer costs one GPU round trip.
 #pragma once
 #include <algorithm>
+#include <array>
+#include <tuple>
 #include <atomic>
 #include <cmath>
 #include <functional>
@@ -93,6 +95,37 @@ inline void ds_prof_shape(Enc& e, int N, int K, int T) {
   snprintf(b, sizeof b, " [%dx%d T%d]", N, K, T);
   e.pname += b;
 }
+// DS_ROWS_TCHK state (diagnostic): the reference scratch, one result slot per checked call, and each call's shape.
+inline bool ds_rowst_bypass = false;
+inline int ds_rowst_on = getenv("DS_ROWS_T") ? atoi(getenv("DS_ROWS_T")) : 0;  // tools may flip it
+inline int ds_rowst_min = getenv("DS_ROWS_T_MIN") ? std::max(2, atoi(getenv("DS_ROWS_T_MIN"))) : 2;
+struct DsRowstChk {
+  static constexpr size_t kSlots = 1 << 18;
+  BufRef ref, slots;
+  size_t ref_bytes = 0;
+  int next = 0;
+  struct Sh { int wt, N, K, T; };
+  std::vector<Sh> shape;
+};
+inline DsRowstChk ds_rowst_chk;
+// Prints the DS_ROWS_TCHK totals (call after the GPU work finished): calls and differing calls per (wt, N, K, T).
+inline void ds_rowst_report() {
+  if (ds_rowst_chk.next == 0) return;
+  std::map<std::tuple<int, int, int, int>, std::array<long, 3>> m;  // calls, calls that differ, bytes that differ
+  long calls = 0, bad = 0, pend = 0;
+  const int* sl = ds_rowst_chk.slots.ptr<int>();
+  for (int i = 0; i < ds_rowst_chk.next; i++) {
+    const auto& h = ds_rowst_chk.shape[i];
+    auto& v = m[{h.wt, h.N, h.K, h.T}];
+    if (sl[i] < 0) { pend++; continue; }
+    v[0]++; calls++;
+    if (sl[i] > 0) { v[1]++; v[2] += sl[i]; bad++; }
+  }
+  printf("rowst check (DS_ROWS_TCHK): %ld calls compared, %ld differ from the reference row kernels (%ld not run)\n", calls, bad, pend);
+  for (auto& [k, v] : m)
+    printf("  wt %d N %6d K %5d T %d: %ld calls, %ld differ, %ld bytes differ\n", std::get<0>(k), std::get<1>(k), std::get<2>(k),
+           std::get<3>(k), v[0], v[1], v[2]);
+}
 inline void ds_rows_run(Gpu& g, Enc& e, int wt, const BufRef& W, const BufRef& S, const BufRef& x, int ldx, const BufRef& y,
                         int ldy, int N, int K, int T, bool f32, int Z = 1, long xz = 0, long wz = 0, long sz = 0, long yz = 0) {
   static const int nc1 = knob::i(KN::DS_ROWS_NC);  // one-row calls: columns a lane group (2 or 4; else ds_rows)
@@ -114,6 +147,54 @@ inline void ds_rows_run(Gpu& g, Enc& e, int wt, const BufRef& W, const BufRef& S
     const int cols = 8 * (32 / lpc1) * nc1;
     e.groups(MTLSizeMake((N + cols - 1) / cols, 1, Z), MTLSizeMake(256, 1, 1));
     return;
+  }
+  // DS_ROWS_T (env, opt-in; kernels/model/dsv41_rowst.metal; a bit mask of weight types: 1 MXFP8, 2 bf16, 4 MXFP8 codes
+  // of bf16 (WOA8), 7 all): multi-row calls of DS_ROWS_T_MIN (2) .. any rows on
+  // simdgroup_float8x8 tiles of 8 columns x 8 rows, the one-row kernels' bits (LPC 32 / 8; LPC 4 keeps ds_rowsc).
+  // DS_ROWS_TCHK=1 (diagnostic): every such call also runs the ds_rowsc / ds_rows reference into a scratch and counts
+  // differing bytes per call on the GPU (ds_rowst_report()).
+  if (((ds_rowst_on >> wt) & 1) && T >= ds_rowst_min && !ds_rowst_bypass && N % 8 == 0) {
+    const int chunkt = wt == 0 ? 32 : 16, nct = K / chunkt;
+    const int lpct = nct % 32 == 0 ? 32 : nct % 8 == 0 ? 8 : 0;
+    if (lpct > 0) {
+      static id<MTLComputePipelineState> pt[3][2][2] = {};
+      auto& q = pt[wt][lpct == 8][f32];
+      if (!q) {
+        char n[48];
+        snprintf(n, sizeof n, "ds_rowst_%s_l%d_%s", wtn[wt], lpct, f32 ? "f" : "b");
+        q = g.pso_ptr(n);
+        g.pso_names[(__bridge void*)q] = n;
+      }
+      struct { int N, K, T, ldx, ldy; long xz, wz, sz, yz; } at{N, K, T, ldx, ldy, xz, wt == 0 ? wz / 4 : wz, sz, yz};
+      e.k(q).buf(0, W).buf(1, wt != 1 ? S : W).buf(2, x).buf(3, y).args(4, at);
+      ds_prof_shape(e, N, K, T);
+      e.groups(MTLSizeMake(N / 8, (T + 7) / 8, Z), MTLSizeMake(256, 1, 1));
+      static const bool chk = getenv("DS_ROWS_TCHK") && atoi(getenv("DS_ROWS_TCHK")) > 0;
+      if (chk && ds_rowst_chk.next < (int)ds_rowst_chk.kSlots) {
+        const int es = f32 ? 4 : 2;
+        const size_t need = ((size_t)(Z - 1) * yz + (size_t)(T - 1) * ldy + N) * es;
+        if (!ds_rowst_chk.ref.buf || ds_rowst_chk.ref_bytes < need) {
+          ds_rowst_chk.ref_bytes = std::max(need, (size_t)64 << 20);
+          ds_rowst_chk.ref = g.alloc(ds_rowst_chk.ref_bytes);
+        }
+        if (!ds_rowst_chk.slots.buf) {
+          ds_rowst_chk.slots = g.alloc(ds_rowst_chk.kSlots * 4);
+          memset(ds_rowst_chk.slots.ptr<int>(), 0xFF, ds_rowst_chk.kSlots * 4);
+        }
+        e.bar();
+        ds_rowst_bypass = true;
+        ds_rows_run(g, e, wt, W, S, x, ldx, ds_rowst_chk.ref, ldy, N, K, T, f32, Z, xz, wz, sz, yz);
+        ds_rowst_bypass = false;
+        e.bar();
+        const int slot = ds_rowst_chk.next++;
+        ds_rowst_chk.shape.push_back({wt, N, K, T});
+        struct { int N, T, ldy, Z, es, slot; long yz; } ca{N, T, ldy, Z, es, slot, yz};
+        e.k("ds_rowst_cmp").buf(0, y).buf(1, ds_rowst_chk.ref).buf(2, ds_rowst_chk.slots).args(3, ca);
+        e.groups(MTLSizeMake(1, 1, 1), MTLSizeMake(256, 1, 1));
+        e.bar();
+      }
+      return;
+    }
   }
   static const int mc8 = knob::i(KN::DS_ROWS_MC);  // multi-row calls: columns a lane group (2 or 4; else ds_rows)
   static const int mcb = knob::i(KN::DS_ROWS_MCB);  // the same for bf16 weights (0: as DS_ROWS_MC)

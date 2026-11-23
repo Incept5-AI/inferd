@@ -216,6 +216,7 @@ int main(int argc, char** argv) {
     }
     if (pair) printf("pair: generated tokens identical: %s\n", out[0] == out[1] ? "yes" : "NO");
     if (knob::on(KN::DS_TOPK_CHECK)) printf("topk check: %zu rows compared, %zu differ\n", m.chk_rows, m.chk_bad);
+    ds_rowst_report();  // DS_ROWS_TCHK=1: tile calls against the reference row kernels, per shape
     if (Enc::prof) {  // PROF_KERNELS=1: GPU ms per kernel over the whole run, largest first
       std::vector<std::pair<double, std::string>> v;
       double tot = 0;
