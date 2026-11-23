@@ -498,7 +498,7 @@ struct G5Engine {
           if (mla_norms && R <= FR) {  // P19k: the norms and the three cache writes in one launch
             if (!xs) { m.mm(e, xn, y.kv_a.q, kva, R); m.mm(e, xn, y.ik.q, ikr, R); }
             if (on("mmraw")) {
-              e.k("g5_mm_raw").buf(0, xn).buf(1, y.igate).buf(2, igs).args(3, gm);
+              e.k(g5_mm_raw_k(D)).buf(0, xn).buf(1, y.igate).buf(2, igs).args(3, gm);
               e.groups(S3(128, R), S3(32));
             }
             const G5Mn na{m.qlora, kv, cap, m.eps};
@@ -524,7 +524,7 @@ struct G5Engine {
           if (!xs) m.mm(e, xn, y.ik.q, ikr, R);
           e.k("g5_layernorm128").buf(0, ikr).buf(1, y.ik_w).buf(2, y.ik_b).buf(3, ikn);
           e.groups(S3(R), S3(32));
-          e.k("g5_mm_raw").buf(0, xn).buf(1, y.igate).buf(2, igs).args(3, gm);
+          e.k(g5_mm_raw_k(D)).buf(0, xn).buf(1, y.igate).buf(2, igs).args(3, gm);
           e.groups(S3(128, R), S3(32));
           e.k("g5s_cache_put").buf(0, ikn).buf(1, ikc[li]).buf(2, rs).buf(3, rp).buf(4, sq).args(5, st).args(6, W128);
           e.threads(S3(128, R), S3(128));

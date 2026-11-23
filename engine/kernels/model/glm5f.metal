@@ -303,6 +303,23 @@ kernel void g5_mm_raw(device const bfloat* x [[buffer(0)]], device const bfloat*
   v = simd_sum(v);
   if (lane == 0) out[(size_t)t * a.H + j] = bfloat(v);
 }
+// g5_mm_raw on the lane-major copy of W (G5_IGATE_LM; Wl[j][b][lane][8] = W[j][lane + 32 * (8 * b + i)]): lane l sums
+// x[t][l + 32 * i] * W[j][l + 32 * i] for i = 0, 1, ... in the same order as g5_mm_raw, then the same simd_sum.
+kernel void g5_mm_raw_lm(device const bfloat* x [[buffer(0)]], device const bfloat* Wl [[buffer(1)]],
+                         device bfloat* out [[buffer(2)]], constant G5Args& a [[buffer(3)]],
+                         uint2 gid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+  const int j = gid.x, t = gid.y, nb = a.D / 256;
+  device const bfloat* xr = x + (size_t)t * a.D + lane;
+  device const bfloat4* w = (device const bfloat4*)(Wl + (size_t)j * a.D) + 2 * lane;
+  float v = 0.f;
+  for (int b = 0; b < nb; b++) {
+    const bfloat4 w0 = w[64 * b], w1 = w[64 * b + 1];
+    for (int i = 0; i < 4; i++) v += float(xr[(8 * b + i) * 32]) * float(w0[i]);
+    for (int i = 0; i < 4; i++) v += float(xr[(8 * b + 4 + i) * 32]) * float(w1[i]);
+  }
+  v = simd_sum(v);
+  if (lane == 0) out[(size_t)t * a.H + j] = bfloat(v);
+}
 // Pooled index keys: pool[p][i] = bf16(sum_r softmax_r(g[4p+r][i] + ape[r][i]) * k[4p+r][i]), a.n = pools.
 kernel void g5_pool(device const bfloat* k [[buffer(0)]], device const bfloat* g [[buffer(1)]],
                     device const float* ape [[buffer(2)]], device bfloat* pool [[buffer(3)]],

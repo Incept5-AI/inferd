@@ -163,6 +163,22 @@ inline BufRef load_f32_as_b16(Gpu& g, const Checkpoint& ck, const std::string& n
   return b;
 }
 // A float tensor as bf16 (norm weights, conv weights).
+// G5_IGATE_LM=1 (the studio-512 single-user gap, item 5): the indexer pool gate [H][D] bf16 is stored lane-major,
+// Wl[j][b][lane][8] = W[j][lane + 32 * (8 * b + i)], for g5_mm_raw_lm (each lane sums the same products in the same
+// order as g5_mm_raw; a simdgroup reads 512 contiguous bytes a block instead of 64). Needs D % 256 == 0.
+inline bool g5_igate_lm(int D) { static const bool on = knob::i(KN::G5_IGATE_LM); return on && D % 256 == 0; }
+inline const char* g5_mm_raw_k(int D) { return g5_igate_lm(D) ? "g5_mm_raw_lm" : "g5_mm_raw"; }
+inline void g5_lane_major(BufRef b, int H, int D) {
+  uint16_t* h = b.ptr<uint16_t>();
+  std::vector<uint16_t> row(D);
+  for (int j = 0; j < H; j++) {
+    uint16_t* r = h + (size_t)j * D;
+    memcpy(row.data(), r, (size_t)D * 2);
+    for (int bb = 0; bb < D / 256; bb++)
+      for (int l = 0; l < 32; l++)
+        for (int i = 0; i < 8; i++) r[(bb * 32 + l) * 8 + i] = row[l + 32 * (8 * bb + i)];
+  }
+}
 inline BufRef load_b16(Gpu& g, const Checkpoint& ck, const std::string& name) {
   auto f = read_f32(ck, name);
   BufRef b = g5_alloc(g, f.size() * 2);
@@ -301,6 +317,7 @@ struct Glm5Flash {
     y.ik_w = load_b16(g, ck, a + "indexer.k_norm.weight");
     y.ik_b = load_b16(g, ck, a + "indexer.k_norm.bias");
     y.igate = load_b16(g, ck, a + "indexer.index_kpool_compress_gate");
+    if (g5_igate_lm(D)) g5_lane_major(y.igate, 128, D);
     y.iape = load_f32(g, ck, a + "indexer.index_kpool_compress_ape");
     }
     const std::string m = p + "mlp.";
@@ -602,7 +619,7 @@ struct Glm5Flash {
             e.k("g5_layernorm128").buf(0, ikr).buf(1, y.ik_w).buf(2, y.ik_b).buf(3, ikn);
             e.groups(S3(T), S3(32));
             G5Args ga{T, D, 128, 0, 0, 0};
-            e.k("g5_mm_raw").buf(0, xn).buf(1, y.igate).buf(2, igs).args(3, ga);
+            e.k(g5_mm_raw_k(D)).buf(0, xn).buf(1, y.igate).buf(2, igs).args(3, ga);
             e.groups(S3(128, T), S3(32));
             G5Args pa{T, 128, 0, NP, 0, 0};
             e.k("g5_pool").buf(0, ikn).buf(1, igs).buf(2, y.iape).buf(3, ipool).args(4, pa);
