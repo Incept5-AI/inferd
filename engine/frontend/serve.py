@@ -137,6 +137,30 @@ _end = [tok.convert_tokens_to_ids(t) for t in ("<|im_end|>", "<|eot|>", "<end_of
 STOP = sorted(set(i for i in (eos if isinstance(eos, list) else [eos]) + _end if i is not None))
 THINK_START = "<think>"
 THINK_END = "</think>"
+# Hy4-flash (hy-scale 23 Nov): its think tokens carry a suffix ("<think:opensource>") and its template has no
+# enable_thinking switch: it reads reasoning_effort in no_think / high / max (default high). Until this fix a request with
+# enable_thinking=false was rendered with reasoning_effort:high and an OPEN think block, so the model reasoned anyway and the
+# reasoning came back as content (quick64: "We need answer user ..." replies, wrong answers copied from history).
+_vocab = tok.get_vocab()
+if THINK_START not in _vocab:
+    for _t in _vocab:
+        if re.fullmatch(r"<think:[A-Za-z0-9_]+>", _t) and "</" + _t[1:] in _vocab:
+            THINK_START, THINK_END = _t, "</" + _t[1:]
+            break
+EFFORT_TEMPLATE = "'no_think'" in (getattr(tok, "chat_template", None) or "")  # reasoning_effort: no_think | high | max
+
+
+def template_kw(kw):
+    """Map the API's switches (enable_thinking, reasoning_effort none..xhigh) onto a no_think / high / max template."""
+    if not EFFORT_TEMPLATE:
+        return kw
+    kw = dict(kw)
+    on = kw.pop("enable_thinking", True)
+    eff = kw.get("reasoning_effort")
+    kw["reasoning_effort"] = "no_think" if (not on or eff in ("none", "no_think")) else "max" if eff in ("max", "xhigh") else "high"
+    return kw
+
+
 # Model-family profile (frontend/profiles, branch inkling for refactor L6): None for every model but those with their
 # own reply format (Inkling 2: segment markers instead of <think>); serve.py consults it in render, split, drain_split
 # and the non-streaming split, and is otherwise unchanged.
@@ -160,9 +184,10 @@ def _answers_rerendered():
     u1, u2, a = ({"role": "user", "content": "Probe question one."}, {"role": "user", "content": "Probe two."},
                  "Probe answer with some words.")
     try:
-        p1 = tok.apply_chat_template([u1], add_generation_prompt=True, tokenize=False, enable_thinking=False)
+        off = template_kw({"enable_thinking": False})
+        p1 = tok.apply_chat_template([u1], add_generation_prompt=True, tokenize=False, **off)
         p2 = tok.apply_chat_template([u1, {"role": "assistant", "content": a}, u2], add_generation_prompt=True,
-                                     tokenize=False, enable_thinking=False)
+                                     tokenize=False, **off)
     except Exception:
         return True  # the old behaviour
     return p2.startswith(p1 + a)
@@ -673,6 +698,8 @@ def render(body):
     if force:
         kw["enable_thinking"] = False
     thinking = kw.get("enable_thinking", True)
+    if EFFORT_TEMPLATE:
+        thinking = template_kw(kw)["reasoning_effort"] != "no_think"
     if PROFILE:  # the profile maps the switches onto its template and splits the reply itself
         kw, thinking = PROFILE.template_kwargs(kw), False
     # vLLM's template fields: continue_final_message (the reply continues the last assistant message),
@@ -693,7 +720,7 @@ def render(body):
         return {"tokens": tokens, "mrope": mrope, "rope_delta": delta,
                 "embeds": base64.b64encode(emb).decode()}, thinking
     text = tok.apply_chat_template(body["messages"], tools=tools, add_generation_prompt=agp, tokenize=False,
-                                   **extra, **kw)
+                                   **extra, **template_kw(kw))
     # Templates without an enable_thinking switch that always open a think block (GLM-5.3: "<|assistant|><think>",
     # reasoning_effort defaulting to max): thinking off = the empty think block GLM templates use for it.
     if not thinking and agp and not cont and text.endswith(THINK_START) and \
