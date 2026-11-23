@@ -694,7 +694,7 @@ struct G5Engine {
             e.k(nm).buf(0, ridx).buf(1, plan).args(2, pa);
             e.groups(S3(1), S3(512));
           }
-          const int gn = shr || uq ? 8 : hp.gu_n, gr = shr || uq ? 2 : hp.gu_r, dn_n = shr ? 1 : uq ? hp.dn_n <= 2 ? hp.dn_n : 1 : hp.dn_n,
+          const int gn = shr || uq ? 8 : R == 1 ? hp.gu1_n : hp.gu_n, gr = shr || uq ? 2 : R == 1 ? hp.gu1_r : hp.gu_r, dn_n = shr ? 1 : uq ? hp.dn_n <= 2 ? hp.dn_n : 1 : hp.dn_n,
                     dn_r = shr || uq ? 2 : hp.dn_r;
           snprintf(nm, sizeof nm, "m1_gu_%s_n%d_r%d_b1_p%s%s", m1cfg, gn, gr, rr ? "x" : "r", shr ? "s" : "");  // slots: R x 8 picks, then the shared expert(s)
           if (uq) snprintf(nm, sizeof nm, "m1_gu_%s_n8_r2_b%d_pu", m1cfg, uq_mb);

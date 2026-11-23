@@ -369,8 +369,8 @@ struct Glm5Flash {
   // G5_SHAPE (read shapes, 23 Nov; same bits by construction, see kernels/common/qdot.h): "gu=n8_r2,dn=n1_r2,qf=r2_n2,
   // gup=0,dnp=0,qfp=0,rr=0". gu / dn: the m1 gate-up / down instance (simdgroups a threadgroup, weight rows a simdgroup);
   // qf: qmvf's rows a simdgroup and simdgroups a threadgroup for one-row steps (K 4096 / 8192); *p: the weight read-ahead
-  // in blocks (1, 3, 7); rr: route once (m1_route2) at one row too. glm5f_test dcbench G5_SHAPES sweeps sets of these.
-  struct Shape { int gu_n = 8, gu_r = 2, dn_n = 1, dn_r = 2, qf_r = 2, qf_n = 2, gup = 0, dnp = 0, qfp = 0, rr = 0,
+  // in blocks (1, 3, 7); rr: route once (m1_route2) at one row too. Defaults since 23 Nov (gap): one-row steps gu n4_r1 (gu1_*; G5_SHAPE gu= sets both), rr=1. glm5f_test dcbench G5_SHAPES sweeps sets of these.
+  struct Shape { int gu_n = 8, gu_r = 2, gu1_n = 4, gu1_r = 1, dn_n = 1, dn_r = 2, qf_r = 2, qf_n = 2, gup = 0, dnp = 0, qfp = 0, rr = 1,
                  uq = knob::i(KN::G5_M1_UNIQ), uqr = knob::i(KN::G5_M1_UNIQ_MINR); };  // uq / uqr: P21 unique-expert slots
   static Shape parse_shape(const char* c) {
     Shape h;
@@ -382,7 +382,7 @@ struct Glm5Flash {
       if (q == std::string::npos) continue;
       const std::string k = kv.substr(0, q), v = kv.substr(q + 1);
       int x = 0, y = 0;
-      if (k == "gu" && sscanf(v.c_str(), "n%d_r%d", &x, &y) == 2) h.gu_n = x, h.gu_r = y;
+      if (k == "gu" && sscanf(v.c_str(), "n%d_r%d", &x, &y) == 2) h.gu_n = h.gu1_n = x, h.gu_r = h.gu1_r = y;
       else if (k == "dn" && sscanf(v.c_str(), "n%d_r%d", &x, &y) == 2) h.dn_n = x, h.dn_r = y;
       else if (k == "qf" && sscanf(v.c_str(), "r%d_n%d", &x, &y) == 2) h.qf_r = x, h.qf_n = y;
       else if (k == "gup") h.gup = atoi(v.c_str());
