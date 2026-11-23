@@ -1,0 +1,217 @@
+// qsa_ix_test <model_dir> <tokens.txt> <L> <chunk>      (QSA_IX is forced on; KV8=1 tests the int8 KV instantiation)
+//   Equality of math for the indexed in-place QSA prefill kernel (kernels/model/qsa_ix.metal), in situ: a Flash-Next
+//   prefill of L tokens in chunks, and then the LAST attention layer's partials of the last chunk's sparse rows
+//   (attn_part, combined on the host as attn_combine does: acc / den per (row, query head)) are compared
+//     1. qsa_ix against an fp64 reference computed from the engine's own buffers (queries, paged K / V, selections),
+//     2. the union tiles (the default path) against the same reference, and qsa_ix against the tiles,
+//     3. QSA_IX_HPT 2 / 3 / 4 against 1 and a repeat against itself: byte-identical partials,
+//     4. step independence: qsa_ix dispatched alone on a subset of the rows, in another order, with another split
+//        count: every row's (acc, max, den) bytes equal the full step's, the other splits are empty.
+//   Each path is checked against a reference computed from its own pass's buffers (the two passes' queries differ
+//   in the last layer once earlier layers' attention bits differ); when the queries are byte-identical the two
+//   paths are also compared directly.
+#include <algorithm>
+#include <cmath>
+#include <fstream>
+#include "../src/qwen35.h"
+
+static float bf(uint16_t v) { uint32_t u = (uint32_t)v << 16; float f; memcpy(&f, &u, 4); return f; }
+
+struct Snap {
+  int splits = 0;
+  std::vector<float> part;      // [T][Hq][splits][D + 2]
+  std::vector<uint16_t> q;      // [T][Hq][D]
+  std::vector<double> out;      // [T][Hq][D] combined acc / den
+};
+
+int main(int argc, char** argv) {
+  setenv("QSA_IX", "1", 1);
+  knob::init(argc, argv, "qsa_ix_test");
+  setvbuf(stdout, nullptr, _IONBF, 0);
+  if (argc < 5) { fprintf(stderr, "usage: see header\n"); return 1; }
+  const int L = atoi(argv[3]), chunk = atoi(argv[4]);
+  int fails = 0;
+  @autoreleasepool {
+    Gpu g("build/core.metallib");
+    Checkpoint ck(argv[1]);
+    std::ifstream f(argv[2]);
+    int nseq, Tt;
+    f >> nseq >> Tt;
+    if (Tt < L) { fprintf(stderr, "tokens.txt has %d tokens per sequence, need %d\n", Tt, L); return 1; }
+    std::vector<int> toks(Tt);
+    for (auto& v : toks) f >> v;
+    const int maxb = (L + KV_BLOCK - 1) / KV_BLOCK;
+    Qwen35 m(g, ck, chunk, 1, 1, maxb, maxb);
+    if (!m.qsa_on || !m.qsa_ix) { fprintf(stderr, "no QSA / QSA_IX unavailable for this model\n"); return 1; }
+    std::vector<int> blocks;
+    for (int j = 0; j < maxb; j++) blocks.push_back(j);
+    const Layer* last = nullptr;
+    for (auto& ly : m.L) if (!ly.linear) last = &ly;
+    const int Hq = m.cfg.hq, D = last->dh, stride = D + 2, GQ = Hq / last->hkv, K = m.cfg.qsa_topk, ratio = m.cfg.qsa_ratio;
+    int Tn = 0, t0 = 0;
+    auto pass = [&](int ix, int hpt) {
+      m.qsa_ix = ix;
+      m.qsa_ix_hpt = hpt;
+      m.reset_slot(0);
+      for (int t = 0, n = 0; t < L; t += n) {
+        n = std::min(chunk, L - t);
+        id<MTLCommandBuffer> cb = [g.queue commandBuffer];
+        Tn = m.set_batch(core::StepHost::of({{0, &blocks, t, toks.data() + t, n}}));
+        t0 = t;
+        m.encode_step(cb, Tn, 1);
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.error) { fprintf(stderr, "step: %s\n", cb.error.localizedDescription.UTF8String); exit(1); }
+      }
+      Snap s;
+      s.splits = m.dbg_splits;
+      s.part.assign(m.attn_part.ptr<float>(), m.attn_part.ptr<float>() + (size_t)Tn * Hq * s.splits * stride);
+      s.q.assign(m.qbuf.ptr<uint16_t>(), m.qbuf.ptr<uint16_t>() + (size_t)Tn * Hq * D);
+      s.out.assign((size_t)Tn * Hq * D, 0.0);
+      for (int i = 0; i < m.qsa_nsp; i++) {
+        const int t = m.qsa_rows.ptr<int>()[i];
+        for (int h = 0; h < Hq; h++) {
+          const float* pp = &s.part[((size_t)t * Hq + h) * s.splits * stride];
+          double M = -INFINITY, den = 0;
+          for (int z = 0; z < s.splits; z++) M = std::max(M, (double)pp[z * stride + D]);
+          for (int z = 0; z < s.splits; z++) if (pp[z * stride + D] != -INFINITY) den += pp[z * stride + D + 1] * std::exp(pp[z * stride + D] - M);
+          for (int d = 0; d < D; d++) {
+            double num = 0;
+            for (int z = 0; z < s.splits; z++) if (pp[z * stride + D] != -INFINITY) num += pp[z * stride + d] * std::exp(pp[z * stride + D] - M);
+            s.out[((size_t)t * Hq + h) * D + d] = num / den;
+          }
+        }
+      }
+      return s;
+    };
+    // fp64 reference from the engine's buffers as the pass just run left them (queries, paged K / V, selections of the
+    // last attention layer): max abs error of the pass's combined outputs on a sample of rows.
+    const float scale = m.cfg.attn_scale(D);
+    const size_t ns = m.kv_ns();
+    auto kvv = [&](const BufRef& b, const BufRef& sc, size_t si, int d) -> double {
+      if (m.kv8) return (double)b.ptr<int8_t>()[si * D + d] * (double)sc.ptr<float>()[si];
+      return bf(b.ptr<uint16_t>()[si * D + d]);
+    };
+    struct Err { double e = 0, omax = 0, top = 1; size_t rows = 0; };
+    auto ref_err = [&](const Snap& sn) {
+      Err r;
+      const int nsp = m.qsa_nsp;
+      const int* rw = m.qsa_rows.ptr<int>();
+      const int* sel = m.qsa_sel.ptr<int>();
+      const int* pos = m.io.pos.ptr<int>();
+      std::vector<int> sample;
+      for (int i = 0; i < nsp; i += std::max(1, nsp / 24)) sample.push_back(rw[i]);
+      sample.push_back(rw[nsp - 1]);
+      r.rows = sample.size();
+      std::vector<double> sc, ref(D);
+      for (int t : sample) {
+        const int Lp = pos[t] + 1, nb = Lp / ratio, nsel = K * ratio, ntok = nsel + (Lp - nb * ratio);
+        for (int h = 0; h < Hq; h++) {
+          const int kh = h / GQ;
+          sc.assign(ntok, 0.0);
+          std::vector<size_t> sis(ntok);
+          double M = -INFINITY;
+          for (int i = 0; i < ntok; i++) {
+            const int tp = i < nsel ? sel[(size_t)t * K + i / ratio] * ratio + i % ratio : nb * ratio + (i - nsel);
+            sis[i] = (size_t)kh * ns + (size_t)blocks[tp / KV_BLOCK] * KV_BLOCK + tp % KV_BLOCK;
+            double s = 0;
+            for (int d = 0; d < D; d++)
+              s += (double)(bf(sn.q[((size_t)t * Hq + h) * D + d]) * scale) * kvv(m.kc[last->idx], m.ks[last->idx], sis[i], d);
+            sc[i] = s;
+            M = std::max(M, s);
+          }
+          double den = 0, top = 0;
+          std::fill(ref.begin(), ref.end(), 0.0);
+          for (int i = 0; i < ntok; i++) {
+            const double w = std::exp(sc[i] - M);
+            den += w;
+            top = std::max(top, w);
+            for (int d = 0; d < D; d++) ref[d] += w * kvv(m.vc[last->idx], m.vs[last->idx], sis[i], d);
+          }
+          r.top = std::min(r.top, top / den);
+          for (int d = 0; d < D; d++) {
+            r.omax = std::max(r.omax, std::fabs(ref[d] / den));
+            r.e = std::max(r.e, std::fabs(sn.out[((size_t)t * Hq + h) * D + d] - ref[d] / den));
+          }
+        }
+      }
+      return r;
+    };
+    Snap tile = pass(0, 1);
+    const Err et = ref_err(tile);
+    const int nsp = m.qsa_nsp;
+    std::vector<int> srows(m.qsa_rows.ptr<int>(), m.qsa_rows.ptr<int>() + nsp);
+    Snap ix1 = pass(1, 1);
+    if (m.qsa_nix != nsp || !nsp) { fprintf(stderr, "the last chunk has %d sparse rows, %d on qsa_ix: use a chunk > 16 past the dense end\n", nsp, m.qsa_nix); return 1; }
+    const Err ei = ref_err(ix1);
+    printf("last chunk: rows %d at %d, %d sparse rows; partial splits: tiles %d, qsa_ix %d; kv8 %d; layer %d\n", Tn, t0, nsp,
+           tile.splits, ix1.splits, (int)m.kv8, last->idx);
+    // Tolerances relative to the largest output magnitude: fp32 accumulation for qsa_ix; the tiles carry bf16-scaled
+    // queries and hi/lo-split bf16 weights.
+    const bool ok1 = ei.e <= 2e-5 * ei.omax, ok2 = et.e <= 2e-3 * et.omax;
+    printf("1. qsa_ix vs its fp64 reference (%zu rows x %d heads): max abs %.3g (max |out| %.3g, rel %.2g; smallest top weight share %.3g) %s\n",
+           ei.rows, Hq, ei.e, ei.omax, ei.e / ei.omax, ei.top, ok1 ? "OK" : "FAIL");
+    printf("2. union tiles vs their fp64 reference: max abs %.3g (max |out| %.3g, rel %.2g) %s\n", et.e, et.omax, et.e / et.omax, ok2 ? "OK" : "FAIL");
+    fails += !ok1 + !ok2;
+    if (tile.q == ix1.q) {  // the same inputs in both passes: compare the two paths directly on every sparse row
+      double e_it = 0;
+      for (int t : srows)
+        for (size_t i = (size_t)t * Hq * D; i < (size_t)(t + 1) * Hq * D; i++) e_it = std::max(e_it, std::fabs(ix1.out[i] - tile.out[i]));
+      const bool ok = e_it <= 2e-3 * ei.omax;
+      printf("2b. qsa_ix vs tiles, the same queries, all %d rows: max abs %.3g (rel %.2g) %s\n", nsp, e_it, e_it / ei.omax, ok ? "OK" : "FAIL");
+      fails += !ok;
+    } else {
+      printf("2b. the two passes' queries differ (earlier layers' attention bits moved them): the paths are compared through their references only\n");
+    }
+
+    // 3. HPT and repeat: byte-identical partials (split 0 and the empty marks)
+    for (int hpt : {1, 2, 3, 4}) {
+      if (GQ % hpt) continue;
+      Snap s = pass(1, hpt);
+      const bool same = s.splits == ix1.splits && s.part.size() == ix1.part.size() &&
+                        !memcmp(s.part.data(), ix1.part.data(), s.part.size() * 4);
+      printf("3. QSA_IX_HPT=%d%s vs the first qsa_ix pass: partials %s\n", hpt, hpt == 1 ? " (repeat)" : "", same ? "byte-identical OK" : "DIFFER FAIL");
+      fails += !same;
+    }
+
+    // 4. step independence: a subset of the rows, reversed, with 3 splits, into a scratch buffer
+    pass(1, 1);
+    {
+      std::vector<int> sub;
+      for (int i = nsp - 1; i >= 0; i -= 5) sub.push_back(srows[i]);
+      const int S2 = 3;
+      BufRef rows2 = g.alloc(sub.size() * 4), part2 = g.alloc((size_t)Tn * Hq * S2 * stride * 4);
+      memcpy(rows2.ptr<int>(), sub.data(), sub.size() * 4);
+      memset(part2.ptr<float>(), 0x55, (size_t)Tn * Hq * S2 * stride * 4);
+      GqaArgs qa{Tn, Hq, last->hkv, D, m.max_blocks, S2, 0, last->proj, scale, 1, 0, m.kv_ns(), last->window, last->gated};
+      struct { int K, ratio; } aq{K, ratio};
+      for (int hpt : {1, 4}) {
+        if (GQ % hpt) continue;
+        char name[32];
+        snprintf(name, sizeof name, "qsa_ix_h%d%s", hpt, m.kv8 ? "_kv8" : "");
+        id<MTLCommandBuffer> cb = [g.queue commandBuffer];
+        Enc e(g, cb);
+        e.k(name).buf(0, m.qbuf).buf(1, m.kc[last->idx]).buf(2, m.vc[last->idx]).buf(3, m.io.block_table).buf(4, m.io.pos)
+            .buf(5, m.io.tseq).buf(6, part2).args(7, qa).buf(8, rows2).buf(9, m.ks[last->idx]).buf(10, m.vs[last->idx])
+            .buf(11, m.qsa_sel).args(12, aq);
+        e.groups(S3(Hq / hpt, (int)sub.size()), S3(1024));
+        e.end();
+        [cb commit];
+        [cb waitUntilCompleted];
+        bool same = true, empty = true;
+        for (int t : sub)
+          for (int h = 0; h < Hq; h++) {
+            const float* a = &ix1.part[((size_t)t * Hq + h) * ix1.splits * stride];
+            const float* b = part2.ptr<float>() + ((size_t)t * Hq + h) * S2 * stride;
+            same &= !memcmp(a, b, stride * 4);
+            for (int z = 1; z < S2; z++) empty &= b[z * stride + D] == -INFINITY && b[z * stride + D + 1] == 0.f;
+          }
+        printf("4. %s alone on %zu of %d rows (reversed), %d splits vs the full step (%d): rows' bytes %s, other splits %s\n", name,
+               sub.size(), nsp, S2, ix1.splits, same ? "identical OK" : "DIFFER FAIL", empty ? "empty OK" : "NOT EMPTY FAIL");
+        fails += !same + !empty;
+      }
+    }
+  }
+  printf("qsa_ix_test: %s\n", fails ? "FAIL" : "PASS");
+  return fails ? 1 : 0;
+}

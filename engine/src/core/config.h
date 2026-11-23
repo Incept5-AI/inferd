@@ -342,6 +342,8 @@ constexpr double kBig = 1e18;
   X(FN_GDN_PF, Perf, None, Atoi, 16, "", -kBig, kBig, "Flash-Next GDN prefill rows") \
   X(FN_GDN_R, Perf, None, Atoi, 4, "", -kBig, kBig, "Flash-Next GDN rows per threadgroup") \
   X(QSA_UG2, Perf, None, Atoi, 0, "", 0, 1, "Flash-Next QSA union gather: qsa_ugather2 (16-byte copies, grid-stride over the tile's keys; kernels/model/qsa_ug.metal)") \
+  X(QSA_IX, Perf, None, Atoi, 0, "", 0, 1, "Flash-Next QSA prefill rows (sequences feeding more than 16 rows in the step) on the indexed in-place kernel qsa_ix (kernels/model/qsa_ix.metal, exact class: K / V read through the block table, 32 online-softmax states merged in a fixed tree; row bits independent of the step); decode / verify rows keep the union tiles. Changes prefill bits vs the tiles (softmax blocking)") \
+  X(QSA_IX_HPT, Perf, None, Atoi, 1, "", 1, 4, "qsa_ix: query heads per threadgroup (1, 2, 3 or 4; byte-identical, K / V rows shared by the heads of a threadgroup)") \
   X(QSA_UG2_Y, Perf, None, Atoi, 1024, "", 32, 8192, "qsa_ugather2: keys in flight per tile and kv head (capped by what the tile can hold)") \
   X(FN_ROUTER_GEMM, Perf, None, Atoi, 64, "", -kBig, kBig, "Flash-Next router as a GEMM from this many rows") \
   X(FN_INJ_NORM, Perf, None, Atoi, 1, "", -kBig, kBig, "Flash-Next fused injection norm") \
