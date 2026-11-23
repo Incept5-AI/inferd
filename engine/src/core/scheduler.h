@@ -301,6 +301,37 @@ struct Scheduler {
     return r;
   }
   uint64_t stat_cycles = 0, stat_committed = 0, stat_preempted = 0;
+  uint64_t stat_x1_tokens = 0;  // tokens delivered (X1_PROF: tokens per step)
+  // X1_PROF=N (timing only; refactor X1 stage 1): where the time of a lone decoder's steps goes. Per step, in ms:
+  // gap (the previous step()'s return to this entry: the server's event flush and request poll), plan (entry to the
+  // recorder), enc (recorder to the last submit), s2g (recorder to the first GPU start), span (first GPU start to last
+  // GPU end), busy (the submissions' GPU time summed; span - busy = the GPU waiting for the host inside a step), wake
+  // (last GPU end to the host running again), post (wake to return: picks, sampling, events), subs (submissions).
+  // period = gap + plan + s2g + span + wake + post is the time per step; host = period - busy.
+  struct X1Prof {
+    enum { GAP, PLAN, ENC, S2G, SPAN, BUSY, WAKE, POST, PERIOD, SUBS, TOK, N };
+    std::vector<double> v[N];
+    std::chrono::steady_clock::time_point last_ret{};
+    bool last_ok = false;
+    int every = knob::i(KN::X1_PROF);
+    static double med(std::vector<double>& a) {
+      std::nth_element(a.begin(), a.begin() + a.size() / 2, a.end());
+      return a[a.size() / 2];
+    }
+    static double mean(const std::vector<double>& a) {
+      double s = 0;
+      for (double x : a) s += x;
+      return s / a.size();
+    }
+    void report(const char* what) {
+      static const char* nm[N] = {"gap", "plan", "enc", "s2g", "span", "busy", "wake", "post", "period", "subs", "tok"};
+      fprintf(stderr, "x1prof %s %zu steps, median (mean) ms:", what, v[0].size());
+      const double host = mean(v[PERIOD]) - mean(v[BUSY]);
+      for (int i = 0; i < N; i++) { const double mn = mean(v[i]); fprintf(stderr, " %s %.3f (%.3f)", nm[i], med(v[i]), mn); }
+      fprintf(stderr, " | host (mean period - busy) %.3f\n", host);
+      for (auto& a : v) a.clear();
+    }
+  } x1prof;
   // Speculative sampling (R03): rows committed by sampled sequences, rows of those the host sampled (nucleus beyond the
   // GPU's K candidates), sampled requests not speculated because the GPU sampler cannot draw them exactly.
   uint64_t stat_spec_sampled_rows = 0, stat_spec_host_rows = 0, stat_spec_refused = 0;
@@ -1789,6 +1820,7 @@ struct Scheduler {
       s.tokens.push_back(t[k]);
       s.generated++;
       if (s.req.tail_trim && !tail_class.empty()) tail_note(s, t[k]);
+      stat_x1_tokens++;
       if (std::find(s.req.stop_ids.begin(), s.req.stop_ids.end(), t[k]) != s.req.stop_ids.end()) {
         s.stop_tok = t[k];
         why = "stop";
@@ -1811,6 +1843,7 @@ struct Scheduler {
 
   // One engine step. Returns false when there was nothing to do.
   bool step() {
+    const auto x1_in = std::chrono::steady_clock::now();
     std::vector<std::pair<int, int>> restores, snaps, gsnaps;
     std::vector<int> zeros;
     // Decode snapshots due from the last step: the slots still hold the state at that boundary; copied in this step's
@@ -1826,7 +1859,7 @@ struct Scheduler {
     adm_why = "";
     adm_new = 0;
     admit(restores, zeros);
-    if (running.empty()) return false;
+    if (running.empty()) { x1prof.last_ok = false; return false; }
     // Priority also orders the work (PREFILL_PRIORITY, default on): prefill is planned in running order, so a stable
     // sort by priority (highest first) serves an agent's prompt before lower-priority ones that arrived earlier. Within
     // one priority arrival order is kept, so preemption (lowest priority, then newest) picks the same victim.
@@ -2063,7 +2096,7 @@ struct Scheduler {
       work.push_back(sw);
       if (ms_cand) ms_row = ms_cand;
     }
-    if (work.empty()) return false;
+    if (work.empty()) { x1prof.last_ok = false; return false; }
     // Verify blocks first: the GDN tapes hold only the first rows of a step (Qwen35::enable_spec). Rows are
     // independent of their position in the step, so this changes no output.
     if (d && mspec.tape_rows < mcap.max_tokens) {
@@ -2138,6 +2171,10 @@ struct Scheduler {
                  T, nd, vr, np, pr, np ? cmin : 0, cmax, running.size(), npf, waiting.size(), adm_new,
                  *adm_why ? " why " : "", adm_why, (int)prio, budget, restores.size());
     }
+    // X1_PROF: this step is one decoding sequence alone (no admission work, no prefill rows).
+    const bool x1_lone = x1prof.every > 0 && work.size() == 1 && running.size() == 1 && running[who[0]].decoding() &&
+                         restores.empty() && zeros.empty() && gsnaps.empty();
+    const auto x1_rec = std::chrono::steady_clock::now();
     std::unique_ptr<ops::StepRecorder> rp = be.begin_step();
     ops::StepRecorder& rec = *rp;
     std::vector<int> dblk(who.size(), -1);   // tree steps: each sequence's block index in the drafter's rows
@@ -2280,6 +2317,33 @@ struct Scheduler {
     if (host_trees && !trees_first) install_trees();
     rec.submit();
     rec.wait();
+    const auto x1_wake = std::chrono::steady_clock::now();
+    ops::StepTimes x1_t;
+    const bool x1_ok = x1_lone && rec.times(x1_t);  // before error(): it clears the step's early submissions
+    struct X1Done {  // at every return below
+      Scheduler& sc;
+      bool ok;
+      const ops::StepTimes& t;
+      std::chrono::steady_clock::time_point in, rec, wake;
+      size_t tok0;
+      ~X1Done() {
+        const auto now = std::chrono::steady_clock::now();
+        auto ms = [](auto d) { return std::chrono::duration<double, std::milli>(d).count(); };
+        X1Prof& p = sc.x1prof;
+        if (ok && p.last_ok) {
+          typedef X1Prof P;
+          const double gap = ms(in - p.last_ret), plan = ms(rec - in), post = ms(now - wake);
+          const double s2g = (t.gpu0 - t.begin) * 1e3, span = (t.gpu1 - t.gpu0) * 1e3, wk = (t.wake - t.gpu1) * 1e3;
+          p.v[P::GAP].push_back(gap), p.v[P::PLAN].push_back(plan), p.v[P::ENC].push_back((t.submit - t.begin) * 1e3);
+          p.v[P::S2G].push_back(s2g), p.v[P::SPAN].push_back(span), p.v[P::BUSY].push_back(t.busy * 1e3);
+          p.v[P::WAKE].push_back(wk), p.v[P::POST].push_back(post), p.v[P::PERIOD].push_back(ms(now - p.last_ret));
+          p.v[P::SUBS].push_back(t.subs), p.v[P::TOK].push_back((double)(sc.stat_x1_tokens - tok0));
+          if ((int)p.v[0].size() >= p.every) p.report("lone decoder");
+        }
+        p.last_ret = now;
+        p.last_ok = ok;
+      }
+    } x1_done{*this, x1_ok, x1_t, x1_in, x1_rec, x1_wake, stat_x1_tokens};
     if (debug) fprintf(stderr, "[%.3f s] ", std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count());
     if (debug)
       fprintf(stderr, "  step %.1f ms since planning (last command buffer GPU %.1f ms)\n",

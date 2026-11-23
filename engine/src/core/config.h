@@ -475,6 +475,7 @@ constexpr double kBig = 1e18;
   \
   /* ---- debug / profiling ---- */ \
   X(INFERD_DEBUG, Debug, None, Present, 0, "", 0, 1, "scheduler and server debug log") \
+  X(X1_PROF, Debug, None, Atoi, 0, "", 0, kBig, "scheduler: where a lone decoder's step time goes (timing only): a summary line to stderr every N such steps (wall vs GPU, submissions, host waits; refactor X1)") \
   X(SKIP, Debug, None, Str, 0, "", -kBig, kBig, "skip named parts of a step (timing only; wrong results)") \
   X(PSO_LOG, Debug, None, Flag, 0, "", 0, 1, "log every pipeline creation") \
   X(ALLOC_LOG, Debug, None, Present, 0, "", 0, 1, "log GPU allocations >= 1 GiB") \

@@ -7,6 +7,7 @@
 // metal::rec(r).enc() / .blit() / .cb, which are the same objects the scheduler's own Enc and command buffer were.
 #pragma once
 #import <Metal/Metal.h>
+#include <mach/mach_time.h>
 #include <memory>
 #include <optional>
 #include <string>
@@ -15,13 +16,20 @@
 
 namespace metal {
 
+// CACurrentMediaTime's clock (mach_absolute_time in seconds): the base of GPUStartTime / GPUEndTime.
+inline double media_time() {
+  static const mach_timebase_info_data_t tb = [] { mach_timebase_info_data_t t; mach_timebase_info(&t); return t; }();
+  return (double)mach_absolute_time() * tb.numer / tb.denom * 1e-9;
+}
+
 struct StepRecorder final : ops::StepRecorder {
   Gpu& g;
   id<MTLCommandBuffer> cb;
   std::optional<Enc> e;
   id<MTLBlitCommandEncoder> b = nil;
   id<MTLCommandBuffer> flushed = nil;  // the last buffer flush() committed
-  explicit StepRecorder(Gpu& g) : g(g), cb([g.queue commandBuffer]) {}
+  double t_begin = 0, t_submit = 0, t_wake = 0;  // media_time(): the clock of GPUStartTime / GPUEndTime
+  explicit StepRecorder(Gpu& g) : g(g), cb([g.queue commandBuffer]), t_begin(media_time()) {}
 
   // The open compute encoder of the current pass (opened on first use; a copy pass is closed first).
   Enc& enc() {
@@ -50,8 +58,25 @@ struct StepRecorder final : ops::StepRecorder {
   void submit() override {
     end_pass();
     [cb commit];
+    t_submit = media_time();
   }
-  void wait() override { [cb waitUntilCompleted]; }
+  void wait() override {
+    [cb waitUntilCompleted];
+    t_wake = media_time();
+  }
+  bool times(ops::StepTimes& t) const override {
+    t = {};
+    t.begin = t_begin, t.submit = t_submit, t.wake = t_wake;
+    auto add = [&](id<MTLCommandBuffer> c) {
+      if (!t.subs) t.kernel0 = c.kernelStartTime, t.gpu0 = c.GPUStartTime;
+      t.gpu1 = c.GPUEndTime;
+      t.busy += c.GPUEndTime - c.GPUStartTime;
+      t.subs++;
+    };
+    for (id<MTLCommandBuffer> c : g.early) add(c);
+    add(cb);
+    return true;
+  }
   std::string error() override {
     NSError* err = cb.error;
     for (id<MTLCommandBuffer> c : g.early)

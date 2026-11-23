@@ -39,6 +39,14 @@ struct Formats {
   bool affine4 = false, affine8 = false, bf16 = false, mxfp4 = false, mxfp8 = false, fp8 = false, nvfp4 = false;
 };
 
+// Where one step's time went, in the backend's clock (seconds; only differences mean anything): the recorder's
+// creation, submit() and the return of wait() on the host; the first submission's driver hand-off and GPU start, the
+// last submission's GPU end, the GPU's busy time summed over the step's submissions, and their count (X1 stage 1).
+struct StepTimes {
+  double begin = 0, submit = 0, wake = 0, kernel0 = 0, gpu0 = 0, gpu1 = 0, busy = 0;
+  int subs = 0;
+};
+
 struct StepRecorder {
   virtual ~StepRecorder() = default;
   // Close the current pass (a compute or copy encoder on Metal). The next record opens a new one.
@@ -56,6 +64,8 @@ struct StepRecorder {
   // Debug: GPU milliseconds of the last submission, and one line of every submission's GPU start..end.
   virtual double gpu_ms() const = 0;
   virtual void report_parts(FILE* f) const = 0;
+  // After wait() and before error(): the step's times. false: the backend does not report them.
+  virtual bool times(StepTimes& t) const { (void)t; return false; }
 };
 
 // A recorded step for one shape bucket (P29+: ICB on Metal, CUDA graphs).
