@@ -41,7 +41,23 @@ int main(int argc, char** argv) {
         std::vector<std::string> sets{""};
         if (getenv("G5_SKIPS")) { sets.clear(); std::string a = getenv("G5_SKIPS");
           for (size_t i = 0; i <= a.size();) { size_t j = a.find(';', i); if (j == std::string::npos) j = a.size(); sets.push_back(a.substr(i, j - i)); i = j + 1; } }
-        for (const std::string& set : sets) {
+        // G5_SHAPES="-;gu=n4_r2;dn=n2_r2,dnp=1;...;best" (23 Nov, read shapes: same bits, so every set must print the same
+        // picks): repeat prefill + decode per G5_SHAPE set. "-" = the defaults; "best" = for each family (the set's first
+        // key: gu, dn, qf, ...) the fastest set seen so far, joined, when it beat the fastest "-" run.
+        const bool shapes = getenv("G5_SHAPES") && !getenv("G5_SKIPS");
+        std::map<std::string, std::pair<double, std::string>> fam_best;
+        double base_ms = 1e30;
+        if (shapes) { sets.clear(); std::string a = getenv("G5_SHAPES");
+          for (size_t i = 0; i <= a.size();) { size_t j = a.find(';', i); if (j == std::string::npos) j = a.size(); sets.push_back(a.substr(i, j - i)); i = j + 1; } }
+        for (std::string set : sets) {
+        if (shapes) {
+          if (set == "best") {
+            set = "";
+            for (auto& [k, v] : fam_best) if (v.first < base_ms) set += (set.empty() ? "" : ",") + v.second;
+            if (set.empty()) set = "-";
+          }
+          Glm5Flash::shape() = Glm5Flash::parse_shape(set == "-" ? "" : set.c_str());
+        } else
         if (!set.empty()) G5Engine::skip() = "";
         std::vector<std::vector<float>> last(B);
         const double tp = now();
@@ -54,7 +70,7 @@ int main(int argc, char** argv) {
           }
         }
         const double pf = now() - tp;
-        if (!set.empty()) G5Engine::skip() = set == "-" ? "" : "," + set + ",";
+        if (!set.empty() && !shapes) G5Engine::skip() = set == "-" ? "" : "," + set + ",";
         std::vector<int> nx(B);
         double td = 0;
         if (Enc::prof) Enc::prof->clear();
@@ -107,8 +123,17 @@ int main(int argc, char** argv) {
 
         printf("{\"engine\": \"inferd glm5f\", \"B\": %d, \"T\": %d, \"steps\": %d, \"prefill_s\": %.1f, \"ms_per_step\": %.2f, \"tok_s_per_stream\": %.1f, \"tok_s_total\": %.1f, \"pipe\": %d, \"picks\": \"%016llx\"%s%s%s}\n",
                B, T, steps - 1, pf, td / (steps - 1) * 1e3, (steps - 1) / td, B * (steps - 1) / td, (int)pipe,
-               (unsigned long long)ph, set.empty() ? "" : ", \"skip\": \"", set.c_str(), set.empty() ? "" : "\"");
+               (unsigned long long)ph, set.empty() ? "" : shapes ? ", \"shape\": \"" : ", \"skip\": \"", set.c_str(), set.empty() ? "" : "\"");
         fflush(stdout);
+        if (shapes) {
+          const double ms = td / (steps - 1) * 1e3;
+          if (set == "-") base_ms = std::min(base_ms, ms);
+          else if (set.find('=') != std::string::npos) {
+            const std::string fam = set.substr(0, set.find('='));
+            auto it = fam_best.find(fam);
+            if (it == fam_best.end() || ms < it->second.first) fam_best[fam] = {ms, set};
+          }
+        }
         if (Enc::prof) {  // PROF_KERNELS=1: GPU ms per kernel over the decode steps (each dispatch alone), largest first
           std::vector<std::pair<double, std::string>> v;
           double tot = 0;

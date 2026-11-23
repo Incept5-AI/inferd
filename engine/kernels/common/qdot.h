@@ -99,7 +99,10 @@ inline float sigmoid_f(float x) { return 1.f / (1.f + exp(-x)); }  // precise ex
 
 // Weight-row dot products for RPS rows of one matrix pair (gate/up) or one matrix (down), MAXB input rows.
 // rows[m]: the input row index of member m (its row in x), or -1.
-template <int BITS, bool FLIP, int K, int RPS, int MAXB>
+// PF > 0 (read-ahead, 23 Nov; studio-512's cold weight reads): the weight words of block b + PF are loaded before
+// block b is computed (blocks 0..PF before the first), so up to PF + 1 blocks of every row are in flight at once. The
+// same operands in the same order: the same bits. PF = 0 is the original loop, unchanged.
+template <int BITS, bool FLIP, int K, int RPS, int MAXB, int PF = 0>
 inline void dot2(device const bfloat* x, thread const int* rows, device const uchar* gw, device const bfloat* gs,
                  device const bfloat* gz, device const uchar* uw, device const bfloat* us, device const bfloat* uz,
                  uint lane, thread float* ag, thread float* au) {
@@ -108,6 +111,42 @@ inline void dot2(device const bfloat* x, thread const int* rows, device const uc
 #pragma unroll
   for (int i = 0; i < RPS * MAXB; i++) { ag[i] = 0.f; au[i] = 0.f; }
   gw += lane * 8; uw += lane * 8;
+  if (PF > 0) {
+    constexpr int NA = PF > 0 ? NB : 1;
+    uint2 ag_w[NA][RPS], au_w[NA][RPS];
+#pragma unroll
+    for (int q = 0; q <= PF && q < NB; q++)
+#pragma unroll
+      for (int j = 0; j < RPS; j++) {
+        ag_w[q][j] = *(device const uint2*)(gw + j * RBY + q * 256);
+        au_w[q][j] = *(device const uint2*)(uw + j * RBY + q * 256);
+      }
+#pragma unroll
+    for (int b = 0; b < NB; b++) {
+      float s0[RPS], z0[RPS], s1[RPS], z1[RPS];
+#pragma unroll
+      for (int j = 0; j < RPS; j++) {
+        if (b > 0 && b + PF < NB) {
+          ag_w[b + PF][j] = *(device const uint2*)(gw + j * RBY + (b + PF) * 256);
+          au_w[b + PF][j] = *(device const uint2*)(uw + j * RBY + (b + PF) * 256);
+        }
+        s0[j] = gs[j * KG + b * GPS + g0]; z0[j] = gz[j * KG + b * GPS + g0];
+        s1[j] = us[j * KG + b * GPS + g0]; z1[j] = uz[j * KG + b * GPS + g0];
+      }
+#pragma unroll
+      for (int m = 0; m < MAXB; m++) {
+        if (rows[m] < 0) continue;
+        float xt[V];
+        const float sx = qload<BITS>(x + (size_t)rows[m] * K + b * SK + lane * V, xt);
+#pragma unroll
+        for (int j = 0; j < RPS; j++) {
+          ag[j * MAXB + m] += qpart(s0[j], z0[j], qdot<BITS, FLIP>(ag_w[b][j], xt), sx);
+          au[j * MAXB + m] += qpart(s1[j], z1[j], qdot<BITS, FLIP>(au_w[b][j], xt), sx);
+        }
+      }
+    }
+    return;
+  }
   for (int b = 0; b < NB; b++) {
     uint2 wg[RPS], wu[RPS];
     float s0[RPS], z0[RPS], s1[RPS], z1[RPS];
@@ -131,7 +170,7 @@ inline void dot2(device const bfloat* x, thread const int* rows, device const uc
     }
   }
 }
-template <int BITS, bool FLIP, int K, int RPS, int MAXB>
+template <int BITS, bool FLIP, int K, int RPS, int MAXB, int PF = 0>  // PF: as dot2
 inline void dot1(device const bfloat* x, thread const int* rows, device const uchar* w, device const bfloat* ws,
                  device const bfloat* wz, uint lane, thread float* acc) {
   constexpr int V = QStep<BITS>::V, SK = QStep<BITS>::K, NB = K / SK, RBY = K * BITS / 8, KG = K / 64, GPS = SK / 64;
@@ -139,6 +178,32 @@ inline void dot1(device const bfloat* x, thread const int* rows, device const uc
 #pragma unroll
   for (int i = 0; i < RPS * MAXB; i++) acc[i] = 0.f;
   w += lane * 8;
+  if (PF > 0) {
+    constexpr int NA = PF > 0 ? NB : 1;
+    uint2 wa[NA][RPS];
+#pragma unroll
+    for (int q = 0; q <= PF && q < NB; q++)
+#pragma unroll
+      for (int j = 0; j < RPS; j++) wa[q][j] = *(device const uint2*)(w + j * RBY + q * 256);
+#pragma unroll
+    for (int b = 0; b < NB; b++) {
+      float s[RPS], z[RPS];
+#pragma unroll
+      for (int j = 0; j < RPS; j++) {
+        if (b > 0 && b + PF < NB) wa[b + PF][j] = *(device const uint2*)(w + j * RBY + (b + PF) * 256);
+        s[j] = ws[j * KG + b * GPS + g0]; z[j] = wz[j * KG + b * GPS + g0];
+      }
+#pragma unroll
+      for (int m = 0; m < MAXB; m++) {
+        if (rows[m] < 0) continue;
+        float xt[V];
+        const float sx = qload<BITS>(x + (size_t)rows[m] * K + b * SK + lane * V, xt);
+#pragma unroll
+        for (int j = 0; j < RPS; j++) acc[j * MAXB + m] += qpart(s[j], z[j], qdot<BITS, FLIP>(wa[b][j], xt), sx);
+      }
+    }
+    return;
+  }
   for (int b = 0; b < NB; b++) {
     uint2 wv[RPS];
     float s[RPS], z[RPS];

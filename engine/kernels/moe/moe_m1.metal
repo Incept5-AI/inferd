@@ -344,7 +344,7 @@ inline int plan_members(int z, device const int* plan, constant M1Args& a, threa
 // SH > 1 (PICK modes; refactor P19l): one shared-expert slot runs every row (rows m < R, at most SH) on one pass over
 // the shared weights instead of R slots each reading them; dot2 accumulates each row on its own, so the bits are the
 // same. grid y = R * TOPK + 1 then.
-template <class C, int NSG, int RPS, int MAXB, int MODE, int SH = 1>
+template <class C, int NSG, int RPS, int MAXB, int MODE, int SH = 1, int PF = 0>  // PF: the routed dot2's read-ahead
 kernel void m1_gu(device const bfloat* x [[buffer(0)]], device const bfloat* xs [[buffer(1)]],
                   device const uchar* GW [[buffer(2)]], device const bfloat* GS [[buffer(3)]], device const bfloat* GZ [[buffer(4)]],
                   device const uchar* UW [[buffer(5)]], device const bfloat* US [[buffer(6)]], device const bfloat* UZ [[buffer(7)]],
@@ -431,7 +431,7 @@ kernel void m1_gu(device const bfloat* x [[buffer(0)]], device const bfloat* xs 
   if (n0 >= C::N || e < 0) return;
   constexpr int RBY = C::KI * C::RB / 8, KG = C::KI / 64;
   const size_t row = (size_t)e * C::GES + n0;
-  dot2<C::RB, false, C::KI, RPS, MAXB>(x, rows, GW + row * RBY, GS + row * KG, GZ + row * KG, UW + row * RBY,
+  dot2<C::RB, false, C::KI, RPS, MAXB, PF>(x, rows, GW + row * RBY, GS + row * KG, GZ + row * KG, UW + row * RBY,
                                        US + row * KG, UZ + row * KG, lane, ag, au);
 #pragma unroll
   for (int j = 0; j < RPS; j++)
@@ -463,7 +463,7 @@ kernel void m1_route(device const float* logits [[buffer(0)]], device const floa
 
 // ---- launch 3: down. Slots as launch 2 (PICK: the expert is ridx[r * TOPK + k], written by launch 2). grid
 // (ceil(max(DO, SDO) / (NSG * RPS)), PICK ? R * (TOPK + 1) : umax + 1). y [R][TOPK][DO], ysh [R][SDO] (bf16).
-template <class C, int NSG, int RPS, int MAXB, int MODE, int SH = 1>  // SH: as m1_gu
+template <class C, int NSG, int RPS, int MAXB, int MODE, int SH = 1, int PF = 0>  // SH, PF: as m1_gu
 kernel void m1_dn(device const bfloat* act [[buffer(0)]], device const bfloat* acts [[buffer(1)]],
                   device const uchar* DW [[buffer(2)]], device const bfloat* DS [[buffer(3)]], device const bfloat* DZ [[buffer(4)]],
                   device const uchar* SDW [[buffer(5)]], device const bfloat* SDS [[buffer(6)]], device const bfloat* SDZ [[buffer(7)]],
@@ -515,7 +515,7 @@ kernel void m1_dn(device const bfloat* act [[buffer(0)]], device const bfloat* a
   for (int m = 0; m < MAXB; m++) arow[m] = rows[m] < 0 ? -1 : rows[m] * C::TOPK + ks[m];
   constexpr int RBY = C::N * C::RB / 8, KG = C::N / 64;
   const size_t row = (size_t)e * C::DO + n0;
-  dot1<C::RB, false, C::N, RPS, MAXB>(act, arow, DW + row * RBY, DS + row * KG, DZ + row * KG, lane, acc);
+  dot1<C::RB, false, C::N, RPS, MAXB, PF>(act, arow, DW + row * RBY, DS + row * KG, DZ + row * KG, lane, acc);
 #pragma unroll
   for (int j = 0; j < RPS; j++)
 #pragma unroll
@@ -644,6 +644,31 @@ M1_CFG(CfgG5J, g5j)
       device bfloat*, device bfloat*, constant M1Args&, uint2, uint, uint);
 M1_SHR(CfgG5P, g5p)
 M1_SHR(CfgG5J, g5j)
+// Read-shape sweep (23 Nov, G5_SHAPE; the 512 GB Studio's cold weight reads; same bits): more shapes, and one-row pick
+// instances with the routed dot's read-ahead (_f<PF>; the shared expert's slot keeps PF 0).
+#define M1_PF(CF, cf, NS, RP, PFN)                                                                                         \
+  template [[host_name("m1_gu_" #cf "_n" #NS "_r" #RP "_b1_pr_f" #PFN)]] kernel void m1_gu<CF, NS, RP, 1, 3, 1, PFN>(   \
+      device const bfloat*, device const bfloat*, device const uchar*, device const bfloat*, device const bfloat*,      \
+      device const uchar*, device const bfloat*, device const bfloat*, device const uchar*, device const bfloat*,       \
+      device const bfloat*, device const uchar*, device const bfloat*, device const bfloat*, device const float*,       \
+      device const float*, device const int*, device int*, device float*, device float*, device bfloat*, device bfloat*, \
+      constant M1Args&, uint2, uint, uint);                                                                            \
+  template [[host_name("m1_gu_" #cf "_n" #NS "_r" #RP "_b1_px_f" #PFN)]] kernel void m1_gu<CF, NS, RP, 1, 2, 1, PFN>(   \
+      device const bfloat*, device const bfloat*, device const uchar*, device const bfloat*, device const bfloat*,      \
+      device const uchar*, device const bfloat*, device const bfloat*, device const uchar*, device const bfloat*,       \
+      device const bfloat*, device const uchar*, device const bfloat*, device const bfloat*, device const float*,       \
+      device const float*, device const int*, device int*, device float*, device float*, device bfloat*, device bfloat*, \
+      constant M1Args&, uint2, uint, uint);                                                                            \
+  template [[host_name("m1_dn_" #cf "_n" #NS "_r" #RP "_b1_pk_f" #PFN)]] kernel void m1_dn<CF, NS, RP, 1, 1, 1, PFN>(   \
+      device const bfloat*, device const bfloat*, device const uchar*, device const bfloat*, device const bfloat*,      \
+      device const uchar*, device const bfloat*, device const bfloat*, device const int*, device const int*,            \
+      device bfloat*, device bfloat*, constant M1Args&, uint2, uint, uint);
+#define M1_PFS(CF, cf, NS, RP) M1_PF(CF, cf, NS, RP, 1) M1_PF(CF, cf, NS, RP, 3) M1_PF(CF, cf, NS, RP, 7)
+#define M1_SWEEP(CF, cf)                                                                                                   \
+  M1_SHAPE(CF, cf, 8, 4) M1_SHAPE(CF, cf, 4, 4) M1_SHAPE(CF, cf, 16, 2) M1_SHAPE(CF, cf, 16, 1) M1_SHAPE(CF, cf, 2, 1)    \
+  M1_PFS(CF, cf, 8, 2) M1_PFS(CF, cf, 4, 2) M1_PFS(CF, cf, 8, 4) M1_PFS(CF, cf, 1, 2) M1_PFS(CF, cf, 2, 2) M1_PFS(CF, cf, 1, 4)
+M1_SWEEP(CfgG5P, g5p)
+M1_SWEEP(CfgG5J, g5j)
 // #67: GLM-5.3-Flash's fp32 router stored bf16 (every value bf16-exact): m1_logits_<cfg>_s<S>_b<B>h
 #define M1_LOGH(CF, cf, S, B)                                                                                              \
   template [[host_name("m1_logits_" #cf "_s" #S "_b" #B "h")]] kernel void m1_logits<CF, S, B, WT_F32H>(                \

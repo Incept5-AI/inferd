@@ -221,6 +221,7 @@ constexpr double kBig = 1e18;
   X(G5_PRESIZE, Ops, None, Atoi, 1, "", 0, 1, "glm5f_server: size the step scratch at load with warm-up steps of the largest shapes this configuration makes (a prefill chunk past position 2048 beside max_running decode rows; decode-only steps on both pools), so the footprint is final before the first request (IDEAS #96)") \
   X(G5_FIT_FREE_GIB, Ops, None, Atoi, 0, "", 0, 4096, "glm5f_server: refuse to serve (exit 3) when the host has fewer free GiB than this after load and warm-up; use with PRETOUCH=1 and G5_PRESIZE=1 so that free is the real margin; 0 = no check") \
   X(G5_ROWCLASS, Correctness, Exact, Atoi, 1, "", 0, 1, "glm5f_server: each row class is a step of its own (decode rows; then one prefilling request's chunk of min(left, prefill_rows) rows, alone), so a request's chunk boundaries and kernels do not depend on the other requests and staggered replies equal alone replies (IDEAS #76); 0 = one ragged step with a shared prefill budget") \
+  X(G5_SHAPE, Perf, Exact, Str, 0, "", -kBig, kBig, "GLM-5.3-Flash decode read shapes, identical bits: gu=n<N>_r<R>,dn=n<N>_r<R> (m1 gate-up / down: simdgroups a threadgroup, weight rows a simdgroup), qf=r<R>_n<N> (qmvf at one row, K 4096 / 8192), gup / dnp / qfp = weight read-ahead in blocks (1, 3, 7), rr=1 (route once at one row); unset = n8_r2 / n1_r2 / r2_n2, no read-ahead") \
   X(G5_IDX_NPL, Perf, Exact, Atoi, 0, "", 0, 4, "GLM-5.3-Flash g5s_idx_dec: pools a lane (1, 2, 4; identical bits); 0 = 4 at <= 8k live pool-rows, else 2") \
   X(G5_TOPK_ML, Correctness, Exact, Atoi, 1, "", 0, 1, "GLM-5.3-Flash: top-512 select of steps < 64 rows on LatentMqaDecode in 3 multi-threadgroup launches (per-chunk radix histograms, then each chunk emits its windows of the ascending key list; no mask, no rescan; identical selection and list) (refactor P19i); 0 = g5s_idx_top2 + g5_lmqa_keys") \
   \
@@ -540,6 +541,7 @@ constexpr double kBig = 1e18;
   X(WEIGHTS_TEST_METALLIB, Tool, None, Str, 0, "", -kBig, kBig, "weights_test metallib") \
   X(WEIGHTS_TEST_VERBOSE, Tool, None, Present, 0, "", 0, 1, "weights_test: keep the children's stderr") \
   X(G5_SKIPS, Tool, None, Str, 0, "", -kBig, kBig, "glm5f_test SKIP sets") \
+  X(G5_SHAPES, Tool, None, Str, 0, "", -kBig, kBig, "glm5f_test dcbench: G5_SHAPE sets separated by ; (- = the defaults, best = each family's fastest single-family set combined)") \
   X(G5_LASTDEC, Tool, None, Present, 0, "", 0, 1, "glm5f_test last decode") \
   \
   /* ---- read by frontend/serve.py and run.sh (registered for the unknown-knob check) ---- */ \

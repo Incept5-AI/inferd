@@ -342,6 +342,48 @@ struct Glm5Flash {
     snprintf(nm, n, "%s_b%d", pre, b);
     if (gi > 1) snprintf(nm + strlen(nm), n - strlen(nm), "_g%d", gi);
   }
+  // G5_SHAPE (read shapes, 23 Nov; same bits by construction, see kernels/common/qdot.h): "gu=n8_r2,dn=n1_r2,qf=r2_n2,
+  // gup=0,dnp=0,qfp=0,rr=0". gu / dn: the m1 gate-up / down instance (simdgroups a threadgroup, weight rows a simdgroup);
+  // qf: qmvf's rows a simdgroup and simdgroups a threadgroup for one-row steps (K 4096 / 8192); *p: the weight read-ahead
+  // in blocks (1, 3, 7); rr: route once (m1_route2) at one row too. glm5f_test dcbench G5_SHAPES sweeps sets of these.
+  struct Shape { int gu_n = 8, gu_r = 2, dn_n = 1, dn_r = 2, qf_r = 2, qf_n = 2, gup = 0, dnp = 0, qfp = 0, rr = 0; };
+  static Shape parse_shape(const char* c) {
+    Shape h;
+    for (std::string a = c ? c : ""; !a.empty();) {
+      const size_t j = a.find(',');
+      const std::string kv = a.substr(0, j);
+      a = j == std::string::npos ? "" : a.substr(j + 1);
+      const size_t q = kv.find('=');
+      if (q == std::string::npos) continue;
+      const std::string k = kv.substr(0, q), v = kv.substr(q + 1);
+      int x = 0, y = 0;
+      if (k == "gu" && sscanf(v.c_str(), "n%d_r%d", &x, &y) == 2) h.gu_n = x, h.gu_r = y;
+      else if (k == "dn" && sscanf(v.c_str(), "n%d_r%d", &x, &y) == 2) h.dn_n = x, h.dn_r = y;
+      else if (k == "qf" && sscanf(v.c_str(), "r%d_n%d", &x, &y) == 2) h.qf_r = x, h.qf_n = y;
+      else if (k == "gup") h.gup = atoi(v.c_str());
+      else if (k == "dnp") h.dnp = atoi(v.c_str());
+      else if (k == "qfp") h.qfp = atoi(v.c_str());
+      else if (k == "rr") h.rr = atoi(v.c_str());
+      else { fprintf(stderr, "glm5f: G5_SHAPE: bad item '%s'\n", kv.c_str()); exit(1); }
+    }
+    return h;
+  }
+  static Shape& shape() { static Shape h = parse_shape(knob::raw(KN::G5_SHAPE)); return h; }
+  // qmvf instance + grid for a linear of M rows: the default r2_n2 tiling, or G5_SHAPE's at one row (4-bit).
+  static void qf_pick(char* nm, size_t n, int bits, int K, int N, int M, bool narrow, int& tgs, int& thr) {
+    const Shape& h = shape();
+    int b, gi, r = 2, ns = 2, pf = 0;
+    qf_tile(rbucket(M), narrow, b, gi);
+    if (M == 1 && bits == 4) {
+      if ((h.qf_r != 2 || h.qf_n != 2) && (K == 4096 || K == 8192) && N % h.qf_r == 0) r = h.qf_r, ns = h.qf_n;
+      else pf = h.qfp;
+    }
+    snprintf(nm, n, "qmvf%d_k%d_r%d_n%d_b%d", bits, K, r, ns, b);
+    if (gi > 1) snprintf(nm + strlen(nm), n - strlen(nm), "_g%d", gi);
+    if (pf) snprintf(nm + strlen(nm), n - strlen(nm), "_f%d", pf);
+    tgs = (N + r * ns - 1) / (r * ns);
+    thr = 32 * ns * gi;
+  }
   // MLX's NAX quantized matmul (unflipped weights): C[M][N] = A[M][K] W^T; lda = A's row length (0 = K).
   void mm(Enc& e, const BufRef& A, const QLinear& W, const BufRef& C, int M, int lda = 0) {
     char name[48];
@@ -351,15 +393,11 @@ struct Glm5Flash {
     static const bool use_qf = knob::i(KN::G5_QMVF);
     if (use_qf && lda == 0 && M <= fastr() && !W.flipped && !W.ldk && (W.bits == 4 || W.bits == 8) && W.N % 2 == 0 &&
         (W.K == 1536 || W.K == 4096 || W.K == 8192 || W.K == 12288 || W.K == 16384)) {
-      const int mb = rbucket(M);
-      int b, gi;
-      qf_tile(mb, W.N <= 8192, b, gi);
-      char pre[32];
-      snprintf(pre, sizeof pre, "qmvf%d_k%d_r2_n2", W.bits, W.K);
-      qf_name(name, sizeof name, pre, mb, W.N <= 8192);
+      int tgs, thr;
+      qf_pick(name, sizeof name, W.bits, W.K, W.N, M, W.N <= 8192, tgs, thr);
       struct { int R, N; } qa{M, W.N};
       e.k(name).buf(0, A).buf(1, W.wq).buf(2, W.s).buf(3, W.b).buf(4, C).args(5, qa);
-      e.groups(S3((W.N + 3) / 4), S3(64 * gi));
+      e.groups(S3(tgs), S3(thr));
       return;
     }
     static const bool use_qmv = !knob::present(KN::G5_NO_QMV);

@@ -433,29 +433,23 @@ struct G5Engine {
         }
         if (y.linear && use_kf && kin[li].N) {  // P19c: 3 launches
           const QLinear& w = kin[li];
-          const int mb = Glm5Flash::rbucket(R);
-          int ib, gi;
-          Glm5Flash::qf_tile(mb, false, ib, gi);
-          char nm[48], pre[32];
+          char nm[48];
+          int tgs, thr;
           // row groups (decodek sweep): in_proj 1 up to 2 rows, then 2 rows a group; o_proj one row a simdgroup
-          snprintf(pre, sizeof pre, "qmvf%d_k%d_r2_n2", w.bits, w.K);
-          Glm5Flash::qf_name(nm, sizeof nm, pre, mb, false);
+          Glm5Flash::qf_pick(nm, sizeof nm, w.bits, w.K, w.N, R, false, tgs, thr);
           const QmvfArgs qa{R, w.N};
           e.k(nm).buf(0, xn).buf(1, w.wq).buf(2, w.s).buf(3, w.b).buf(4, kP).args(5, qa);
-          e.groups(S3((w.N + 3) / 4), S3(64 * gi));
+          e.groups(S3(tgs), S3(thr));
           snprintf(nm, sizeof nm, "kda_step%d_n16", y.fb.q.bits);
           const KdaArgs ka{R, NS, w.N, 0, m.lower, m.eps};
           e.k(nm).buf(0, kP).buf(1, y.conv_w).buf(2, ktail[li]).buf(3, y.fb.q.wq).buf(4, y.fb.q.s).buf(5, y.fb.q.b)
               .buf(6, y.gb.q.wq).buf(7, y.gb.q.s).buf(8, y.gb.q.b).buf(9, y.A_log).buf(10, y.dt_bias).buf(11, y.onorm)
               .buf(12, kst[li]).buf(13, sq).buf(14, yn).args(15, ka);
           e.groups(S3(m.Hl, NS), S3(32 * 16));
-          snprintf(pre, sizeof pre, "qmvf%d_k%d_r2_n2", y.o.q.bits, C);
-          Glm5Flash::qf_name(nm, sizeof nm, pre, mb, true);
-          int ob, og;
-          Glm5Flash::qf_tile(mb, true, ob, og);
+          Glm5Flash::qf_pick(nm, sizeof nm, y.o.q.bits, C, D, R, true, tgs, thr);
           const QmvfArgs oa{R, D};
           e.k(nm).buf(0, yn).buf(1, y.o.q.wq).buf(2, y.o.q.s).buf(3, y.o.q.b).buf(4, r_).args(5, oa);
-          e.groups(S3((D + 3) / 4), S3(64 * og));
+          e.groups(S3(tgs), S3(thr));
         } else if (y.linear) {
           for (int p = 0; p < 3; p++) m.mm(e, xn, (p == 0 ? y.q : p == 1 ? y.k : y.v).q, qkv.at((size_t)p * R * C * 2), R);
           m.mm(e, xn, y.fa.q, fa, R);
@@ -672,24 +666,28 @@ struct G5Engine {
           // P19l (same bits): G5_M1_ROUTE, rows > 1 route once in m1_route2 (rank form) instead of every gu threadgroup
           // replaying the row's top-k; G5_M1_SHR, one shared-expert slot computes every row.
           static const bool shr_on = knob::i(KN::G5_M1_SHR), rr_on = knob::i(KN::G5_M1_ROUTE);
-          const bool shr = shr_on && R > 1 && R <= 8, rr = rr_on && R > 1;  // the _prs / _pks instances: SH 8
+          const Glm5Flash::Shape& hp = Glm5Flash::shape();  // G5_SHAPE: read shapes of the pick instances (same bits)
+          const bool shr = shr_on && R > 1 && R <= 8, rr = (rr_on && R > 1) || hp.rr;  // the _prs / _pks instances: SH 8
           const int nsl = shr ? R * K + 1 : R * (K + 1);
           if (rr) {
             snprintf(nm, sizeof nm, "m1_route2_%s", m1cfg);
             e.k(nm).buf(0, rlog).buf(1, y.ebias).buf(2, ridx).buf(3, rw).buf(4, rw).args(5, ma);
             e.groups(S3(R), S3(256));
           }
-          snprintf(nm, sizeof nm, "m1_gu_%s_n8_r2_b1_p%s%s", m1cfg, rr ? "x" : "r", shr ? "s" : "");  // slots: R x 8 picks, then the shared expert(s)
+          const int gn = shr ? 8 : hp.gu_n, gr = shr ? 2 : hp.gu_r, dn_n = shr ? 1 : hp.dn_n, dn_r = shr ? 2 : hp.dn_r;
+          snprintf(nm, sizeof nm, "m1_gu_%s_n%d_r%d_b1_p%s%s", m1cfg, gn, gr, rr ? "x" : "r", shr ? "s" : "");  // slots: R x 8 picks, then the shared expert(s)
+          if (!shr && hp.gup) snprintf(nm + strlen(nm), sizeof nm - strlen(nm), "_f%d", hp.gup);
           e.k(nm).buf(0, xn).buf(1, xn).buf(2, y.sw_gate.q.wq).buf(3, y.sw_gate.q.s).buf(4, y.sw_gate.q.b)
               .buf(5, y.sw_up.q.wq).buf(6, y.sw_up.q.s).buf(7, y.sw_up.q.b).buf(8, y.gate.q.wq).buf(9, y.gate.q.s)
               .buf(10, y.gate.q.b).buf(11, y.up.q.wq).buf(12, y.up.q.s).buf(13, y.up.q.b).buf(14, rlog)
               .buf(15, y.ebias).buf(16, plan).buf(17, ridx).buf(18, rw).buf(19, rw).buf(20, ag).buf(21, act).args(22, ma);
-          e.groups(S3(MI / 16, nsl), S3(256));
-          snprintf(nm, sizeof nm, "m1_dn_%s_n1_r2_b1_pk%s", m1cfg, shr ? "s" : "");
+          e.groups(S3((MI + gn * gr - 1) / (gn * gr), nsl), S3(32 * gn));
+          snprintf(nm, sizeof nm, "m1_dn_%s_n%d_r%d_b1_pk%s", m1cfg, dn_n, dn_r, shr ? "s" : "");
+          if (!shr && hp.dnp) snprintf(nm + strlen(nm), sizeof nm - strlen(nm), "_f%d", hp.dnp);
           e.k(nm).buf(0, ag).buf(1, act).buf(2, y.sw_down.q.wq).buf(3, y.sw_down.q.s).buf(4, y.sw_down.q.b)
               .buf(5, y.down.q.wq).buf(6, y.down.q.s).buf(7, y.down.q.b).buf(8, plan).buf(9, ridx).buf(10, yg)
               .buf(11, sh).args(12, ma);
-          e.groups(S3(D / 2, nsl), S3(32));
+          e.groups(S3((D + dn_n * dn_r - 1) / (dn_n * dn_r), nsl), S3(32 * dn_n));
           const M1Comb ca{R, D};
           if (use_bd) pend = 2;  // folded into the next boundary (or the expand before the head)
           else e.k("m1_comb_hcx_g5").buf(0, X).buf(1, yg).buf(2, sh).buf(3, rw).buf(4, post).buf(5, comb).args(6, ca);
