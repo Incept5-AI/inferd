@@ -254,8 +254,10 @@ struct Hy4 {
 
   // Scratch for steps of up to `rows` rows and `seqs` sequences with contexts up to `max_ctx` positions.
   int maxR = 0;
+  bool pf_seq = true;  // HY_PF_SEQ
   void reserve(int rows, int seqs, int max_ctx) {
     maxR = rows;
+    pf_seq = knob::on(KN::HY_PF_SEQ);
     const int nb = (max_ctx + 31) / 32;
     st.reserve(c, rows, seqs, nb);
     lmqa.reserve(c, rows, std::max(H, Hswa));
@@ -374,6 +376,11 @@ struct Hy4 {
     auto end_post = [&] { if (!(defer_out && fz)) ihc.post(e, X, br, post, R); };
     const bool gpu_moe = !host_moe();  // <= HY_M1_MAX rows (8): m1 pick slots; larger: GPU-sorted + gathered qmm
     const int Hl = y.sparse ? H : Hswa;
+    {
+      int mn = 0;
+      for (auto& w : work) mn = std::max(mn, w.n);
+      lmqa.seq_rows = pf_seq ? mn : -1;
+    }
     const BufRef& inv = y.sparse ? inv_sparse : inv_swa;
     {
       if (engram[li]) {

@@ -143,6 +143,7 @@ class LatentMqa {
   BufRef dscr, zcnt;
   int dec_rows = 0, dec_window = 0, mq_min = 16;
   int amm_min = -1;  // HY_ABS_MM (read at the first attend; a bench may set it)
+  int seq_rows = -1;  // set per step by the model: largest rows of one sequence (-1: use R)
   int idx_group_topk = 512;  // the sparse layers' key list: <= 4 x group_topk keys (dense rows: <= 4 x group_topk too)
   void reserve_decode(OpCtx& c, int Hs, int Hw, int window, int max_sparse_keys) {
     // Every row count on LatentMqaDecode by default (prefill too: 16k prefill 1,070 -> 1,197 tok/s, 21 Nov hold X), so a
@@ -207,7 +208,10 @@ class LatentMqa {
     static const bool qa4 = knob::on(KN::HY_QABS4);
     const bool use4 = qa4 && R < mq_min && sp.dl == 512 && sp.dn % 4 == 0;
     if (amm_min < 0) amm_min = knob::i(KN::HY_ABS_MM, 16);  // tiled fp32 GEMM absorbs from this many rows (0 off)
-    const bool amm = amm_min > 0 && R >= amm_min && sp.dl == 512 && sp.dn % 32 == 0 && sp.dv % 32 == 0;
+    // seq_rows >= 0 (Hy4 HY_PF_SEQ): the step's largest row count of one sequence decides "prefill-sized", not R, so a
+    // decode step of any B keeps the decode kernels (a row's bits as at B = 1).
+    const int Rs = seq_rows >= 0 ? seq_rows : R;
+    const bool amm = amm_min > 0 && Rs >= amm_min && sp.dl == 512 && sp.dn % 32 == 0 && sp.dv % 32 == 0;
     if (amm) {
       e.k("hy_absorb_mm_q").buf(0, qb).buf(1, w.kv_b.q.wq).buf(2, w.kv_b.q.s).buf(3, w.kv_b.q.b).buf(4, Q).buf(5, gt)
           .buf(6, vo).args(7, a);
@@ -225,7 +229,13 @@ class LatentMqa {
     LatentMqaDecode* dk = ks.mode == 2 ? dec_sp.get() : ks.mode == 1 ? dec_sw.get() : nullptr;
     if (!mq && dk && R <= dec_rows && dk->sh.H == H && (ks.mode != 1 || ks.window == dec_window)) {
       const int maxk = ks.mode == 2 ? std::min(st.max_pos + 1, 4 * idx_group_topk) : std::min(st.max_pos + 1, ks.window);
-      const LmqaPlan p = dk->plan(R, maxk);
+      LmqaPlan p = dk->plan(R, maxk);
+      if (seq_rows >= 0 && R >= dk->route.big_min && seq_rows < dk->route.big_min) {  // decode-shaped: the decode chunk
+        const int bm = dk->route.big_min;
+        dk->route.big_min = 1 << 30;
+        p = dk->plan(R, maxk);
+        dk->route.big_min = bm;
+      }
       LmqaIO io;
       io.q = Q, io.q_rs = H * sp.width(), io.q_hs = sp.width();
       io.cache_a = cache, io.bt_a = st.btab, io.bs_a = st.bstride;

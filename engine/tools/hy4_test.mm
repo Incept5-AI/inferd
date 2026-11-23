@@ -440,11 +440,13 @@ int main(int argc, char** argv) {
         const Def d0{m.moe_op.m1_max, m.moe_op.sh_rows, m.moe_op.rlog_mm, ops::qmvm_cfg.max, ops::qmvm_cfg.ysplit,
                      ops::qmvm_cfg.mps, m.lmqa.amm_min, dsp ? dsp->route.big_min : 0, ops::qmvm_cfg.rps, ops::qmvm_cfg.nsg, ops::qmvm_cfg.yrps, ops::qmvm_cfg.ynsg};
         int poisonc = 0, poisons = 0;
+        const bool pf_seq0 = m.pf_seq;
         int clean = 0, clean0 = getenv("HY_BENCH_ARM_CLEAN") ? atoi(getenv("HY_BENCH_ARM_CLEAN")) : 0;
         auto restore = [&] {
           m.moe_op.m1_max = d0.m1_max, m.moe_op.sh_rows = d0.sh, m.moe_op.rlog_mm = d0.rlog;
           ops::qmvm_cfg.max = d0.qmax, ops::qmvm_cfg.ysplit = d0.qys, ops::qmvm_cfg.mps = d0.qmps;
           ops::qmvm_cfg.rps = d0.rps, ops::qmvm_cfg.nsg = d0.nsg, ops::qmvm_cfg.yrps = d0.yrps, ops::qmvm_cfg.ynsg = d0.ynsg;
+          m.pf_seq = pf_seq0;
           m.lmqa.amm_min = d0.amm;
           for (auto* dk : {dsp, dsw}) if (dk) dk->route.big_min = d0.pfmin;
         };
@@ -458,6 +460,7 @@ int main(int argc, char** argv) {
           else if (k == "HY_ABS_MM") m.lmqa.amm_min = v;
           else if (k == "HY_PF_MIN") { for (auto* dk : {dsp, dsw}) if (dk) dk->route.big_min = v; }
           else if (k == "CLEAN") clean = v;
+          else if (k == "HY_PF_SEQ") m.pf_seq = v;
           else if (k == "POISONC") poisonc = v, clean = v ? 1 : clean;
           else if (k == "POISONS") poisons = v;
           else if (k == "HY_QMVM_RPS") ops::qmvm_cfg.rps = v;
