@@ -466,14 +466,17 @@ struct Inkling {
   // rows, verify blocks, the last few tokens of a prompt) or chunk rows (sequences with more: prefill). When the
   // row-class sequences come first (Td = their rows, set_step), the linears and the experts run once per class: chunk
   // rows on the NAX GEMM / sorted gathered qmm as a step of only those rows would, and row-class rows on the
-  // fixed-order row kernels while Td <= rowk (INK_ROWK, default 8; 0 = no limit), else on the NAX kernels as a step of
+  // fixed-order row kernels while Td <= rowk (INK_ROWK, default 8, or 5 on GPUs with 16+ cores; 0 = no limit), else on the NAX kernels as a step of
   // Td rows. So a decode row sharing a step with another request's prefill chunk computes what it computes alone, and
   // a chunk computes what it computes without the decode rows (before: one route for the whole step by its total rows,
   // so a co-batched decode row took the GEMM / sorted-MoE paths and served replies depended on arrival timing).
   // Homogeneous steps are routed as before (same bits). Td = -1: a row-class sequence after a chunk (or INK_CLASS=0):
   // the old whole-step route. (Attention is routed per sequence already: >= 16 rows tiled, else split-K.)
   int Td = 0;
-  int rowk = getenv("INK_ROWK") ? atoi(getenv("INK_ROWK")) : 8;  // not const: ink_test bench sweeps it
+  // Default by GPU size (23 Nov, ink_test bench, 8k / 4k contexts): on the M5 Pro (20 cores) the NAX kernels win from 6
+  // rows (ms a step, row kernels vs NAX: 6 rows 78.0 / 75.2, 7 rows 85.0 / 79.5, 8 rows 92.0 / 82.5; level at 5, and
+  // 4 rows lose 57 / 66); on the M6 (12 cores) they lose at 5-6 rows (88 / 97, 98 / 104) and are level at 7-8.
+  int rowk = getenv("INK_ROWK") ? atoi(getenv("INK_ROWK")) : g.cores >= 16 ? 5 : 8;  // not const: ink_test bench sweeps it
   bool dec_nax = getenv("INK_DEC_NAX") && atoi(getenv("INK_DEC_NAX"));
   bool row_family() const { return Td >= 0 ? (rowk == 0 || Td <= rowk) : T <= 8; }
   void linc(Enc& e, const BufRef& A, const BufRef& W, const Layer::Q8& W8, const BufRef& C, int N, int K) {
