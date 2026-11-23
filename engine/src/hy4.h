@@ -392,6 +392,7 @@ struct Hy4 {
       // the old 8-row limit: its rows keep their bits, and it does not crawl through the row kernels (a 36-row tail took
       // ~1 s: l3d bench, 23 Nov). HY_MID_DEC=0: by the step's rows alone.
       ops::qmvm_cfg.cap = moe_op.m1_cap = (mid_dec && mn > 8) ? 8 : 1 << 30;
+      ops::qmvm_cfg.plain = mid_dec && mn > 8;  // and its <= 8-row linear calls keep the pre-L3d launch shape
     }
     const BufRef& inv = y.sparse ? inv_sparse : inv_swa;
     {

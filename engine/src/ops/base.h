@@ -130,27 +130,30 @@ inline uint16_t f_to_bf16(float f) { uint32_t u; memcpy(&u, &f, 4); u += 0x7fff 
 // max: the largest row count routed here (HY_QMVM_MAX; Hy4 default 64); rows are taken MPS (Hy4: 2) at a time, and from ysplit
 // rows on, each group of mps (4; 2, 8 or 16: HY_QMVM_MPS) rows is its own threadgroup row (grid y; weights re-read per group, mostly from cache): more
 // threadgroups in flight for the latency-bound narrow outputs. Neither changes a row's bits.
-struct QmvmCfg { bool on = false; int rps = 2, nsg = 4, max = 8, ysplit = 1 << 30, mps = 4, yrps = 0, ynsg = 0, cap = 1 << 30; };
+struct QmvmCfg { bool on = false; int rps = 2, nsg = 4, max = 8, ysplit = 1 << 30, mps = 4, yrps = 0, ynsg = 0, cap = 1 << 30; bool plain = false; };
+// plain: set per step by the model with cap (Hy4: prefill-shaped steps): no grid-y split, 4-row passes, shape rps x nsg, i.e.
+// the pre-L3d launch for every qmvm call of that step (same bits; the L3d shapes are tuned for decode steps only).
 // cap: a per-step limit on max set by the model (Hy4: 8 for steps holding a sequence with more than 8 rows, i.e. prefill pieces).
 // yrps / ynsg (HY_QMVM_YSHAPE "rps,nsg"): the shape for split steps (M >= ysplit); 0 = rps / nsg. A row's bits do not
 // depend on the shape.
 inline QmvmCfg qmvm_cfg;
 inline bool qmvm_k(int K) { return K == 3072 || K == 1024 || K == 1536 || K == 8192 || K == 16384 || K == 13824; }
 inline bool qmvm_ok(const QLinear& W, int M) {
-  const int rps = M >= qmvm_cfg.ysplit && qmvm_cfg.yrps > 0 ? qmvm_cfg.yrps : qmvm_cfg.rps;
+  const int rps = !qmvm_cfg.plain && M >= qmvm_cfg.ysplit && qmvm_cfg.yrps > 0 ? qmvm_cfg.yrps : qmvm_cfg.rps;
   return qmvm_cfg.on && M >= 1 && M <= std::min(qmvm_cfg.max, qmvm_cfg.cap) && qmvm_k(W.K) && (W.bits == 4 || W.bits == 8) && !W.flipped && W.ldk == 0 &&
          W.N % rps == 0;
 }
 struct MmOut { const QLinear* W; BufRef C; };
 inline void mm_multi(Enc& e, const BufRef& A, std::initializer_list<MmOut> outs, int M) {
   const MmOut* o = outs.begin();
-  const bool ysp = M >= qmvm_cfg.ysplit && qmvm_cfg.yrps > 0;
+  const bool pl = qmvm_cfg.plain, ysp = !pl && M >= qmvm_cfg.ysplit && qmvm_cfg.yrps > 0;
+  const int cmps = pl ? 4 : qmvm_cfg.mps;
   const int rps = ysp ? qmvm_cfg.yrps : qmvm_cfg.rps, nsg = ysp ? qmvm_cfg.ynsg : qmvm_cfg.nsg;
   const int n = (int)outs.size(), K = o[0].W->K, bits = o[0].W->bits, P = rps * nsg;
   char nm[48];
   const bool s24 = rps == 2 && nsg == 4;  // the 8- and 16-row passes exist for shape 2 x 4 only
-  const int mps = M == 1 || (ysp && qmvm_cfg.mps == 1) ? 1 : s24 && qmvm_cfg.mps == 16 && M > 8 ? 16
-                : s24 && qmvm_cfg.mps >= 8 && M > 4 ? 8 : qmvm_cfg.mps == 2 ? 2 : 4;
+  const int mps = M == 1 || (ysp && cmps == 1) ? 1 : s24 && cmps == 16 && M > 8 ? 16
+                : s24 && cmps >= 8 && M > 4 ? 8 : cmps == 2 ? 2 : 4;
   snprintf(nm, sizeof nm, "qmvm%d_k%d_r%d_n%d_b%d", bits, K, rps, nsg, mps);
   struct { int R, N0, N1, N2; } a{M, o[0].W->N, n > 1 ? o[1].W->N : 0, n > 2 ? o[2].W->N : 0};
   e.k(nm).buf(0, A);
@@ -161,7 +164,7 @@ inline void mm_multi(Enc& e, const BufRef& A, std::initializer_list<MmOut> outs,
     if (j < n) tgs += (m.W->N + P - 1) / P;
   }
   e.args(13, a);
-  e.groups(S3(tgs, M >= qmvm_cfg.ysplit ? (M + mps - 1) / mps : 1), S3(32 * nsg));
+  e.groups(S3(tgs, !pl && M >= qmvm_cfg.ysplit ? (M + mps - 1) / mps : 1), S3(32 * nsg));
 }
 // fp32 outputs at any row count (qmvmf: the qdot.h rows, every row looped; used where the reference keeps a linear's
 // output in fp32, Hy4's indexer under HY_IDX_F32). K in {3072, 1024}; shape 2 x 4.
