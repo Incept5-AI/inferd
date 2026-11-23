@@ -265,7 +265,12 @@ inline bool ds_mx8_from_bf16(Gpu& g, const BufRef& bf, size_t n, BufRef& codes, 
 inline bool ds_woa8_on() { static const bool v = knob::i(KN::DS_WOA8) > 0; return v; }
 // The most rows a step runs on the row kernels (DS_ROWS, <= 32; above 8 rows the 8-row instances tile the rows, so a
 // row's bits do not depend on the step's row count: IDEAS #76's rule).
-inline int ds_rows_cap() { return ds_rows_max > 0 ? std::min(ds_rows_max, 32) : 0; }
+// DS_MID_DEC (23 Nov, as Hy4's HY_MID_DEC): the routes above 8 rows are for DECODE-SHAPED steps only, i.e. steps in
+// which every sequence has at most DS_MID_DEC (8) rows. Dsv41::step sets ds_rows_wide per step. A prompt chunk of
+// 9..32 rows (a prompt's tail) keeps the 8-row cap and so the prefill kernels and bits it had before DS_ROWS grew:
+// routing is by row class, not by the step's total rows.
+inline bool ds_rows_wide = false;
+inline int ds_rows_cap() { return ds_rows_max > 0 ? std::min(ds_rows_max, ds_rows_wide ? 32 : 8) : 0; }
 inline bool ds_rows_ok(const DsLin& l, int T) {
   if (T > ds_rows_cap()) return false;
   if (l.is_mx) return l.mx.bits == 8 && l.K % 128 == 0 && l.N % 8 == 0;
@@ -1038,6 +1043,12 @@ struct Dsv41 {
     for (int i = 0; i < n; i++) { ro[i + 1] = ro[i] + (int)items[i].toks.size(); pos0[i] = items[i].s->pos; }
     int R = ro[n];  // CED (below) shrinks it to the kept rows from the midpoint layer on
     if (R > max_rows) { fprintf(stderr, "deepseek_v41: step of %d rows > %d\n", R, max_rows); abort(); }
+    {  // decode-shaped: every sequence has at most DS_MID_DEC rows (0: any step, the cap goes by total rows)
+      static const int mid = knob::i(KN::DS_MID_DEC);
+      int mx = 0;
+      for (int i = 0; i < n; i++) mx = std::max(mx, ro[i + 1] - ro[i]);
+      ds_rows_wide = mid <= 0 || mx <= mid;
+    }
     // DS_CONE: the step runs the cone when any row is a prompt chunk's (more rows than items, a chunk that skips the
     // decoder half, or a stale sequence's last chunk, which needs its tail rows even at one row). Its rows from the
     // midpoint on are checked against the scratch before anything is encoded.
