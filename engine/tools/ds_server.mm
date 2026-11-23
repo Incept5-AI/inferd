@@ -33,6 +33,7 @@ struct Req {
   bool cancelled = false, finished = false;
   int stop_tok = -1, cached = 0;
   uint64_t adm = 0;  // admission order (DS_CLASS: prefilling requests take turns in it)
+  uint64_t dround = 0;  // DS_CLASS: the decode round this request last took a step in
   std::unique_ptr<DsSnap> snap;  // the state at this prompt's end (kept with the sequence for the next turn)
 };
 // Finished sequences kept for prefix reuse (an agent's next turn re-sends the whole conversation): LRU.
@@ -76,6 +77,11 @@ int main(int argc, char** argv) {
   const bool cls = knob::i(KN::DS_CLASS) > 0;
   const int dec_per_pf = std::max(1, knob::i(KN::DS_DEC_PER_PF));
   unsigned long long steps_dec = 0, steps_pf = 0, steps_mix = 0;
+  // More decoding requests than DS_ROWS: a decode round is several steps of at most DS_ROWS rows (each request one
+  // row a round), so every decode step stays on the batch-invariant row kernels whatever the number of requests.
+  // Opt-in (env DS_DEC_SPLIT=1) until a served run with more decoders than DS_ROWS has exercised it.
+  const bool dec_split = getenv("DS_DEC_SPLIT") && atoi(getenv("DS_DEC_SPLIT")) > 0;
+  const int dec_cap = cls && dec_split && knob::i(KN::DS_ROWS) > 0 ? std::min(knob::i(KN::DS_ROWS), 32) : 1 << 30;
   setenv("RESIDENCY", "1", 0);  // 279 GiB of weights: without a residency set every command buffer re-wires its layer
   @autoreleasepool {
     Gpu g("build/core.metallib");
@@ -121,7 +127,9 @@ int main(int argc, char** argv) {
       std::list<std::unique_ptr<Req>> running;
       std::list<Cached> cache;
       uint64_t tick = 0, adm_seq = 0, last_adm = 0;  // last_adm: the request whose chunk ran last (DS_CLASS)
-      int dec_run = 1 << 20;  // decode steps since the last chunk step (a first chunk never waits)
+      int dec_run = 1 << 20;  // decode rounds since the last chunk step (a first chunk never waits)
+      uint64_t dround = 1;
+      bool round_open = false;  // a decode round's later steps come before any chunk step
       auto retire = [&](Req& r) {  // keep the sequence (and its prompt-end snapshot) for the next turn, LRU-bounded
         if (r.seq && r.snap && cache_n > 0 && !r.bad) {
           cache.push_back(Cached{std::move(r.seq), std::move(r.snap), ++tick});
@@ -313,7 +321,7 @@ int main(int argc, char** argv) {
         // DS_CLASS: this step's class. 0 = the decode rows, 1 = one request's prompt chunk, 2 = mixed (DS_CLASS=0).
         int n_dec = 0, n_pf = 0;
         for (auto& r : running) (r->done_pref == (int)r->prompt.size() ? n_dec : n_pf)++;
-        const int pass = !cls ? 2 : n_pf == 0 ? 0 : n_dec == 0 ? 1 : dec_run >= dec_per_pf ? 1 : 0;
+        const int pass = !cls ? 2 : n_pf == 0 || (round_open && n_dec > dec_cap) ? 0 : n_dec == 0 ? 1 : dec_run >= dec_per_pf ? 1 : 0;
         // the prefilling request after the one served last, in admission order (skip: one that ends its prompt now)
         auto pf_turn = [&](uint64_t last, const Req* skip) {
           Req *first = nullptr, *next = nullptr;
@@ -325,9 +333,20 @@ int main(int argc, char** argv) {
           return next ? next : first;
         };
         Req* turn = pass == 1 ? pf_turn(last_adm, nullptr) : nullptr;
-        if (pass != 1)
-        for (auto& r : running)
-          if (r->done_pref == (int)r->prompt.size()) { items.push_back({r->seq.get(), {r->out.back()}}); who.push_back(r.get()); budget--; }
+        if (pass == 0 && n_dec > dec_cap) {  // the next dec_cap requests of this round (admission order)
+          int left = 0;
+          for (auto& r : running) left += r->done_pref == (int)r->prompt.size() && r->dround < dround;
+          if (left == 0) { dround++; left = n_dec; }
+          for (auto& r : running)
+            if (r->done_pref == (int)r->prompt.size() && r->dround < dround && (int)items.size() < dec_cap) {
+              items.push_back({r->seq.get(), {r->out.back()}}); who.push_back(r.get()); r->dround = dround;
+            }
+          round_open = left > (int)items.size();
+        } else if (pass != 1) {
+          round_open = false;
+          for (auto& r : running)
+            if (r->done_pref == (int)r->prompt.size()) { items.push_back({r->seq.get(), {r->out.back()}}); who.push_back(r.get()); budget--; }
+        }
         if (pass == 1) budget = step_tokens;
         if (pass != 0)
         for (auto& r : running) {
@@ -354,9 +373,9 @@ int main(int argc, char** argv) {
           // After this step: the chunk's request has moved on (or decodes); a decode step leaves the prompts as they are.
           const bool ends = turn && turn->done_pref + (int)items[0].toks.size() == (int)turn->prompt.size();
           const int nd1 = n_dec + (ends ? 1 : 0), np1 = n_pf - (ends ? 1 : 0);
-          const int run1 = pass == 1 ? 0 : dec_run + 1;
+          const int run1 = pass == 1 ? 0 : round_open ? -1 : dec_run + 1;  // -1: the next step is this round's
           std::vector<Dsv41::EgPrefetch> next;
-          if (np1 > 0 && (nd1 == 0 || run1 >= dec_per_pf)) {
+          if (np1 > 0 && !round_open && (nd1 == 0 || run1 >= dec_per_pf)) {
             Req* nx = pf_turn(pass == 1 ? turn->adm : last_adm, ends ? turn : nullptr);
             if (nx) {
               const int p0 = nx->done_pref + (nx == turn ? (int)items[0].toks.size() : 0);
@@ -394,7 +413,7 @@ int main(int argc, char** argv) {
         if (greedy) m.step(items, nullptr, picks.data());  // GPU argmax, no logits copy
         else m.step(items, logits.data());
         (pass == 0 ? steps_dec : pass == 1 ? steps_pf : steps_mix)++;
-        if (pass == 1) { dec_run = 0; last_adm = turn->adm; } else if (pass == 0 && dec_run < (1 << 20)) dec_run++;
+        if (pass == 1) { dec_run = 0; last_adm = turn->adm; } else if (pass == 0 && !round_open && dec_run < (1 << 20)) dec_run++;
         if (dr)  // DSpark context: the last rows of every prompt chunk (taps rows follow the items' rows at the step's end)
           for (size_t i = 0, r0 = 0; i < items.size(); r0 += m.rows_out[i], i++) {
             Req& q = *who[i];
