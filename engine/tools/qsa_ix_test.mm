@@ -7,6 +7,8 @@
 //     3. QSA_IX_HPT 2 / 3 / 4 against 1 and a repeat against itself: byte-identical partials,
 //     4. step independence: qsa_ix dispatched alone on a subset of the rows, in another order, with another split
 //        count: every row's (acc, max, den) bytes equal the full step's, the other splits are empty.
+//     5. the prefill's last-row logits, qsa_ix vs tiles (size of the change); QSA_IX_TIME=n: n interleaved rounds of
+//        GPU seconds per prefill, tiles and each QSA_IX_HPT, on the one load.
 //   Each path is checked against a reference computed from its own pass's buffers (the two passes' queries differ
 //   in the last layer once earlier layers' attention bits differ); when the queries are byte-identical the two
 //   paths are also compared directly.
@@ -22,6 +24,8 @@ struct Snap {
   std::vector<float> part;      // [T][Hq][splits][D + 2]
   std::vector<uint16_t> q;      // [T][Hq][D]
   std::vector<double> out;      // [T][Hq][D] combined acc / den
+  std::vector<float> logits;    // the prefill's last row
+  double gpu = 0;               // GPU seconds of the whole prefill
 };
 
 int main(int argc, char** argv) {
@@ -49,10 +53,12 @@ int main(int argc, char** argv) {
     for (auto& ly : m.L) if (!ly.linear) last = &ly;
     const int Hq = m.cfg.hq, D = last->dh, stride = D + 2, GQ = Hq / last->hkv, K = m.cfg.qsa_topk, ratio = m.cfg.qsa_ratio;
     int Tn = 0, t0 = 0;
+    bool lite = false;  // timing passes: no snapshot of the partials
     auto pass = [&](int ix, int hpt) {
       m.qsa_ix = ix;
       m.qsa_ix_hpt = hpt;
       m.reset_slot(0);
+      double gpu = 0;
       for (int t = 0, n = 0; t < L; t += n) {
         n = std::min(chunk, L - t);
         id<MTLCommandBuffer> cb = [g.queue commandBuffer];
@@ -62,8 +68,13 @@ int main(int argc, char** argv) {
         [cb commit];
         [cb waitUntilCompleted];
         if (cb.error) { fprintf(stderr, "step: %s\n", cb.error.localizedDescription.UTF8String); exit(1); }
+        gpu += cb.GPUEndTime - cb.GPUStartTime;
       }
       Snap s;
+      s.gpu = gpu;
+      s.logits.resize(m.cfg.vocab);
+      for (size_t i = 0; i < s.logits.size(); i++) s.logits[i] = bf(m.io.logits.ptr<uint16_t>()[i]);
+      if (lite) return s;
       s.splits = m.dbg_splits;
       s.part.assign(m.attn_part.ptr<float>(), m.attn_part.ptr<float>() + (size_t)Tn * Hq * s.splits * stride);
       s.q.assign(m.qbuf.ptr<uint16_t>(), m.qbuf.ptr<uint16_t>() + (size_t)Tn * Hq * D);
@@ -209,6 +220,33 @@ int main(int argc, char** argv) {
         printf("4. %s alone on %zu of %d rows (reversed), %d splits vs the full step (%d): rows' bytes %s, other splits %s\n", name,
                sub.size(), nsp, S2, ix1.splits, same ? "identical OK" : "DIFFER FAIL", empty ? "empty OK" : "NOT EMPTY FAIL");
         fails += !same + !empty;
+      }
+    }
+
+    // Last-row logits, qsa_ix vs the tiles (the size of the change), and QSA_IX_TIME=n: n interleaved rounds of GPU
+    // seconds per prefill for the tiles and each HPT (every pipeline is warm by now).
+    {
+      auto lsm = [](const std::vector<float>& x) {
+        std::vector<double> r(x.begin(), x.end());
+        const double mx = *std::max_element(r.begin(), r.end());
+        double z = 0;
+        for (double v : r) z += std::exp(v - mx);
+        for (double& v : r) v = v - mx - std::log(z);
+        return r;
+      };
+      const auto la = lsm(tile.logits), lb = lsm(ix1.logits);
+      double kl = 0, mabs = 0;
+      for (size_t i = 0; i < la.size(); i++) { kl += std::exp(la[i]) * (la[i] - lb[i]); mabs = std::max(mabs, (double)std::fabs(tile.logits[i] - ix1.logits[i])); }
+      const size_t aa = std::max_element(tile.logits.begin(), tile.logits.end()) - tile.logits.begin();
+      const size_t ab = std::max_element(ix1.logits.begin(), ix1.logits.end()) - ix1.logits.begin();
+      printf("5. last-row logits, qsa_ix vs tiles: max abs %.4g, KL(tiles || ix) %.3g, argmax %zu / %zu (%s)\n", mabs, kl, aa, ab, aa == ab ? "same" : "DIFFERENT");
+    }
+    if (const char* tv = getenv("QSA_IX_TIME")) {
+      lite = true;
+      for (int r = 0; r < atoi(tv); r++) {
+        printf("time round %d (L %d chunk %d, GPU s): tiles %.3f", r, L, chunk, pass(0, 1).gpu);
+        for (int hpt : {1, 2, 3, 4}) if (GQ % hpt == 0) printf("  ix_h%d %.3f", hpt, pass(1, hpt).gpu);
+        printf("\n");
       }
     }
   }
