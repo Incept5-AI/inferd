@@ -62,6 +62,9 @@ step "gpu: sorted-MoE chain (moe_sort, moe_gather, gathered qmm routed on this G
 for t in test_hardening test_structured test_tools test_stream test_image_decode test_vision; do
   step "front end: $t" zsh -c "cd frontend && $PY $t.py"
 done
+# The thinking switch against this checkpoint's own chat template (IDEAS #95; the miniature families run in every case).
+step "front end: test_template (thinking off / on / history / efforts = the template's render)" \
+  zsh -c "cd frontend && TOKENIZERS=${(q)M} $PY test_template.py"
 step "logits gate fails on bad logits (fixtures)" $PY tools/test_ref_logits.py
 step "licence notices (kernels that copy third-party code are named in NOTICE)" $PY gate/gate.py notice
 T=$(mktemp -d)
