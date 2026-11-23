@@ -360,9 +360,11 @@ int main(int argc, char** argv) {
             if (w.k) for (int j = 0; j <= w.k; j++) rows.push_back(r0 + j);
             else rows.push_back((int)tok.size() - 1);
           }
-          const double t0 = now();
+          const double t0 = now(), gpu0 = m.c.gpu_s;
+          double tset = 0;
           if (!tok.empty()) {
             m.set_step(tok, p0, n, sl, &tp);
+            tset = now() - t0;
             m.run(rows);
           }
           tstep = now() - t0;
@@ -370,8 +372,9 @@ int main(int argc, char** argv) {
           if (trace) {
             int pfr = 0, nv = 0;
             for (size_t i = 0; i < W.size(); i++) if (!who[i]->decoding) pfr += W[i].n; else nv += W[i].k;
-            fprintf(stderr, "TR %.1f step dec=%d vrows=%d pf=%d ms=%.1f draft_ms=%.1f\n", (now() - tz) * 1e3, step_dec, nv, pfr,
-                    tstep * 1e3, tdraft * 1e3);
+            // set_ms: set_step's host time inside ms; gpu_ms: the command buffer's GPU time (HY_GPU_TIME=1, else 0)
+            fprintf(stderr, "TR %.1f step dec=%d vrows=%d pf=%d ms=%.1f draft_ms=%.1f set_ms=%.2f gpu_ms=%.1f\n", (now() - tz) * 1e3, step_dec, nv, pfr,
+                    tstep * 1e3, tdraft * 1e3, tset * 1e3, (m.c.gpu_s - gpu0) * 1e3);
           }
           for (size_t i = 0; i < W.size(); i++) {
             Req* r = who[i];
