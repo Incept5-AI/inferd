@@ -87,8 +87,9 @@ int main(int argc, char** argv) {
     // configuration can make, so the footprint is final before the first request (with PRETOUCH=1 it is physical too)
     // and a shape that does not fit fails here, not mid-request. Slot 0 takes prompt chunks of prefill_rows until one
     // lies past position 2048 (the long-context paths); that last chunk shares its step with max_running decode rows
-    // on other slots (the largest ragged step). Then decode-only steps of max_running rows: one on the logits path, two
-    // pipelined (both pools). The slots are reset afterwards, as for any new request.
+    // on other slots (the largest ragged step). Then a lone 63-row chunk (the largest step on the decode-sized paths),
+    // then decode-only steps of max_running rows: one on the logits path, two pipelined (both pools). The slots are
+    // reset afterwards, as for any new request.
     // G5_FIT_FREE_GIB=N: refuse to serve (exit 3) when the host has less than N GiB free after load and warm-up.
     // G5_ROWCLASS (IDEAS #76, default on): each row class is a step of its own, and a decode step has at most
     // Glm5Flash::fastr() rows (the row-invariant fast paths), so a request's bits never depend on the other requests.
@@ -108,6 +109,15 @@ int main(int argc, char** argv) {
           eng.step(W);
           ws++, p += pf_rows;
           if (last) break;
+        }
+        // A chunk of fewer than 64 rows takes the decode-sized paths (LatentMqaDecode, the multi-launch top-512 select),
+        // whose partials scratch grows with the step's rows (4.1 MiB a row at full key lists): a follow-up turn's or a
+        // prompt's tail chunk of 17-63 rows needs more than the decode step sizes (srv1 23 Nov: one 182.2 MiB growth
+        // after "listening" = a 44-row chunk). Size it with the largest such chunk, alone, past position 2048.
+        if (const int sr = std::min(63, pf_rows); sr > std::min(nd, dec_max) && p + sr + 4 <= cap) {
+          std::vector<G5Engine::Work> S{{0, p, wt.data(), sr}};
+          eng.step(S);
+          ws++, p += sr;
         }
         std::vector<G5Engine::Work> W;
         W.push_back({0, p, wt.data(), 1});
