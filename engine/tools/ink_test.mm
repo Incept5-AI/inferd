@@ -522,7 +522,7 @@ int main(int argc, char** argv) {
     const int N = argc > 5 ? atoi(argv[5]) : 32;
     int Bmax = 1;
     for (int b : Bs) Bmax = std::max(Bmax, b);
-    Inkling m(g, ck, std::max(max_tokens, Bmax), Bmax, Bmax, ctx + (N + 2) * (int)Bs.size() * 4 + max_tokens);
+    Inkling m(g, ck, std::max(max_tokens, Bmax), Bmax, Bmax, ctx + (N + 2) * (int)Bs.size() * 12 + max_tokens);
     std::unique_ptr<InkDraft> dr;
     if (getenv("INK_BENCH_DSPARK")) { dr.reset(new InkDraft(m, Bmax)); dr->load(ck); dr->attach(); }  // the context update's prefill cost
     // Slots are prefilled once and kept across the B list (23 Nov: the scaling sweep 1..64 at 16k re-prefilled 127
@@ -530,9 +530,16 @@ int main(int argc, char** argv) {
     // INK_BENCH_PF = sequences prefilled together per step (default 1; rows per sequence = max_tokens / that many).
     const bool refill = envi("INK_BENCH_REFILL", 0);
     const int pfb = std::max(1, envi("INK_BENCH_PF", 1));
+    // INK_BENCH_ROWKS2: a second pass over the B list with these codes (the opt-in routes last: a failing kernel then
+    // costs only its own arms)
     std::vector<int> gpos, rowks;
-    if (const char* v = getenv("INK_BENCH_ROWKS")) for (const char* q = v; *q;) { char* e2; rowks.push_back((int)strtol(q, &e2, 10)); q = *e2 == ',' ? e2 + 1 : e2; }
-    else rowks.push_back(m.rowk);
+    std::vector<std::vector<int>> passes;
+    for (const char* key : {"INK_BENCH_ROWKS", "INK_BENCH_ROWKS2"}) {
+      std::vector<int> rk;
+      if (const char* v = getenv(key)) for (const char* q = v; *q;) { char* e2; rk.push_back((int)strtol(q, &e2, 10)); q = *e2 == ',' ? e2 + 1 : e2; }
+      else if (passes.empty()) rk.push_back(m.rowk);
+      if (!rk.empty()) passes.push_back(rk);
+    }
     auto print_prof = [&](const char* what) {
       std::vector<std::pair<double, std::string>> v;
       double tot = 0;
@@ -541,6 +548,8 @@ int main(int argc, char** argv) {
       printf("  profile (%s): %.1f ms\n", what, tot);
       for (auto& [t, k] : v) printf("  %8.1f ms %5.1f%%  %s\n", t, 100 * t / tot, k.c_str());
     };
+    for (auto& pass_rowks : passes) {
+    rowks = pass_rowks;
     for (int B : Bs) {
       if (refill) gpos.clear();
       double tp = 0;
@@ -602,6 +611,7 @@ int main(int argc, char** argv) {
         fflush(stdout);
       }
       for (int s = 0; s < B; s++) gpos[s] = pos[s];
+    }
     }
     if (Enc::prof && !getenv("INK_PROF_DECODE")) print_prof("whole run");
     return 0;
