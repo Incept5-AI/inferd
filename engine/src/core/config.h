@@ -444,6 +444,7 @@ constexpr double kBig = 1e18;
   X(PSO_LOG, Debug, None, Flag, 0, "", 0, 1, "log every pipeline creation") \
   X(ALLOC_LOG, Debug, None, Present, 0, "", 0, 1, "log GPU allocations >= 1 GiB") \
   X(ALLOC_LOG_MIB, Debug, None, Atof, 0, "", -kBig, kBig, "log GPU allocations >= N MiB") \
+  X(PRETOUCH, Ops, None, Flag, 0, "", 0, 1, "touch every page of each GPU buffer when it is allocated (it is zero then): the whole footprint is physical at load, so a server that does not fit fails at load rather than at its first step, when the untouched KV pool and scratch are first backed (GLM-5.3-Flash, 256 GB Studio, 23 Nov: free fell 30 GiB in the first served step)") \
   X(PROF_KERNELS, Debug, None, Present, 0, "", 0, 1, "per-kernel GPU time") \
   X(DISPATCH_HIST, Debug, None, Present, 0, "", 0, 1, "dispatch histogram") \
   X(TAPE_COPY, Debug, None, Flag, 0, "", 0, 1, "every verify step on the tape copy path (outputs must stay byte-identical)") \

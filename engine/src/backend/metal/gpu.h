@@ -147,12 +147,18 @@ struct Gpu {
     return p;
   }
 
+  const bool pretouch = knob::on(KN::PRETOUCH);
   id<MTLBuffer> alloc(size_t bytes) {
     id<MTLBuffer> b = [dev newBufferWithLength:std::max<size_t>(bytes, 16) options:MTLResourceStorageModeShared];
     if (!b) { fprintf(stderr, "alloc %zu bytes failed\n", bytes); exit(1); }
     if (knob::raw(KN::ALLOC_LOG) && bytes >= (1ull << 30)) fprintf(stderr, "alloc %.2f GiB\n", bytes / 1073741824.0);
     if (knob::raw(KN::ALLOC_LOG_MIB) && bytes >= (size_t)atof(knob::raw(KN::ALLOC_LOG_MIB)) * (1 << 20))
       fprintf(stderr, "alloc %.1f MiB (total %.2f GiB)\n", bytes / 1048576.0, dev.currentAllocatedSize / 1073741824.0);
+    if (pretouch) {  // PRETOUCH=1: back every page now (a new buffer is zero: storing 0 keeps its contents)
+      volatile char* p = (volatile char*)b.contents;
+      const size_t pg = 16384, n = b.length;
+      for (size_t i = 0; i < n; i += pg) p[i] = 0;
+    }
     if (resident) { [resident addAllocation:b]; [resident commit]; }
     return b;
   }
