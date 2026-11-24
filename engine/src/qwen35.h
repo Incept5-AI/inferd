@@ -64,8 +64,26 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   bool ix_ok = false, row1_ok = false;
   void knobs_ix() {
     qsa_ix = ix_ok ? knob::i(KN::QSA_IX) : 0;        // 1 qsa_ix (scalar, exact class), 2 qsa_nx (tensor units)
+    // QSA_IX auto (fn15, 24 Nov, main's rule): in the server, unset QSA_IX = 2 iff the GPU has neural accelerators and
+    // max_running <= 64 (single user to 64 agents: 16k TTFT -17%, 64 x 16k no regression); above 64 (the 160-agent
+    // preset) 0. An explicit QSA_IX=0/1/2 (environment or preset) wins. The test tools keep 0 (their stored references).
+    // Prefill output bits depend on it, so the server prints the resolved value and why.
+    char why[96] = "";
+    if (ix_ok && !knob::set(KN::QSA_IX) && knob::is_server()) {
+      qsa_ix = g.nax && max_seqs <= 64 ? 2 : 0;
+      snprintf(why, sizeof why, "auto: %s, max_running %d %s 64", g.nax ? "NAX GPU" : "no NAX", max_seqs,
+               max_seqs <= 64 ? "<=" : ">");
+    } else if (ix_ok) {
+      snprintf(why, sizeof why, knob::set(KN::QSA_IX) ? "set explicitly" : "default of the test tools");
+    }
     fn_row1 = row1_ok && knob::i(KN::FN_ATTN_ROW1);
     if (!g.nax) qsa_ix = std::min(qsa_ix, 1);  // qsa_nx (bf16 KV) / qsa_nx_kv8 (8-bit KV): NAX GPUs only
+    static bool said = false;
+    if (ix_ok && knob::is_server() && !said) {
+      said = true;
+      fprintf(stderr, "inferd: QSA_IX=%d (%s): Flash-Next prefill attention %s; prefill output bits depend on it\n", qsa_ix,
+              why, qsa_ix == 2 ? "on qsa_nx (tensor units)" : qsa_ix == 1 ? "on qsa_ix (scalar)" : "on the union tiles");
+    }
     qsa_ix_hpt = knob::i(KN::QSA_IX_HPT);
     if ((qsa_ix == 1 || fn_row1) && (cfg.hq / cfg.hkv) % qsa_ix_hpt) { fprintf(stderr, "QSA_IX_HPT=%d does not divide %d heads per kv head\n", qsa_ix_hpt, cfg.hq / cfg.hkv); exit(1); }
   }
