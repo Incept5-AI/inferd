@@ -197,6 +197,8 @@ struct G5Engine {
     const int tiles = (R + bm - 1) / bm + std::min(W.E, R);
     e.groups(S3((W.q.N + 63) / 64, tiles), S3(bm == 64 ? 128 : 64));
   }
+  // G5_MMA_PF=1 (opt-in, Perf/Exact): g5s_mla_mma with the key gather software-pipelined (kernels/model/glm5f_mmapf.metal)
+  static int& mma_pf() { static int v = knob::i(KN::G5_MMA_PF); return v; }
   BufRef moffs_;
   // G5_SKIP=a,b,...: leave out named parts of a step (timing only: the logits are garbage). kda, conv, attn, idx,
   // idxtop, experts, shared, bdpart / bdfin (the fused mHC boundary's launches), mmraw (indexer pool gate), router (m1).
@@ -604,6 +606,7 @@ struct G5Engine {
               static const bool plo = !knob::on(KN::G5_MMA_P16);  // P hi/lo split (default)
               static const bool lazy = knob::on(KN::G5_MMA_LAZY);  // opt-in (see the kernel)
               snprintf(nm, sizeof nm, "g5s_mla_mma%d%s%s", mma, plo ? "p" : "", plo && lazy ? "l" : "");
+              if (mma_pf() && plo && !lazy && (mma == 16 || mma == 8)) snprintf(nm, sizeof nm, "g5s_mla_mma%dp_pf", mma);
               e.k(nm).buf(0, qlat).buf(1, lat[li]).buf(2, olat).buf(3, isel).buf(4, rs).buf(5, rp).buf(6, sq).args(7, sa);
               e.groups(S3(R), S3(mma * 32));
             } else if (on("attn") && use_lmqa) {  // LatentMqaDecode: the same key set as g5s_mla_mq (g5_lmqa_keys)
