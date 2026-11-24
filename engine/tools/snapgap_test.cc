@@ -13,6 +13,9 @@
 //   3. agent B: every slot is taken, so its admission and snapshots evict through redundant_victim().
 //   4. A's follow-up: either prompt + reply minus the reply's last 2 tokens (the Qwen3.8 template's |trim) + 100 new
 //      tokens ("trimmed"), or prompt + the full reply + 100 new tokens ("exact").
+// Regression test (fn-decode §33, main 24 Nov): run by tools/release_gate.sh and the landing gate. The fleet cases force the
+// follow-up cache miss (Mechanism B) with SNAP_KEEP_LIVE=0 and require 0 misses with the default rule, at 64 agents (128
+// snapshot slots) and at the Studio's 160-agent shape (288, and the 1-per-agent edge). ~17 s, host only.
 // Asserts (14 slots): SNAP_KEEP_GAP=0 trimmed resumes far back (the bug, reproduced), SNAP_KEEP_GAP=64 trimmed
 // resumes at a snapshot >= 64 tokens before the reply's end and close to it, exact resumes at 1,600 in both settings.
 // Every run, after every step: slot accounting (free + snapshots + running == slots, every slot id exactly once,
@@ -422,6 +425,21 @@ int main() {
     FleetResult f = fleet(64, 128, 2, 1024, lab, false, 6, ls);
     CHECK(f.misses == 0, "%s: %d of %d follow-ups missed", lab, f.misses, f.followups);
   }
+  // The 160-agent shape (fn-decode §33, main 24 Nov): 160 running; the Studio preset's 288 snapshot slots and the 1-per-agent
+  // edge, where the old rule still loses chains (1-15 of 480 in the sweep) and c43 must not.
+  {
+    setenv("SNAP_KEEP_LIVE", "0", 1);
+    FleetResult f = fleet(160, 160, 3, 1024, "160 agents, 160 snapshot slots, step 1024, 6 late, SNAP_KEEP_LIVE=0", false, 6);
+    unsetenv("SNAP_KEEP_LIVE");
+    CHECK(f.misses > 0, "160 x 160 slots, SNAP_KEEP_LIVE=0: expected the old rule to miss (got %d of %d)", f.misses, f.followups);
+  }
+  for (int snaps : {160, 288})
+    for (int late : {0, 16}) {
+      char lab[96];
+      snprintf(lab, sizeof lab, "160 agents, %d snapshot slots, step 1024, %d late", snaps, late);
+      FleetResult f = fleet(160, snaps, 3, 1024, lab, false, late);
+      CHECK(f.misses == 0, "%s: %d of %d follow-ups missed", lab, f.misses, f.followups);
+    }
   // Recorded, not asserted: fewer snapshot slots than agents (the Studio's 160 agents have 128 + 160 slots).
   for (int st : {256, 1024}) {
     char lab[64];

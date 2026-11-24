@@ -54,6 +54,7 @@ sha() { shasum -a 256 "$1" 2>/dev/null | cut -c1-16; }
 step "host: grammar" ./build/grammar_test
 step "host: json" ./build/json_test
 step "host: spill" ./build/spill_test
+step "host: snapshot eviction (snapgap)" ./build/snapgap_test  # fn-decode §33: the follow-up cache-miss regression (SNAP_KEEP_LIVE)
 step "host: snapshot eviction (SNAP_KEEP_GAP)" ./build/snapgap_test
 step "host: stephost" ./build/stephost_test
 step "host: weights" ./build/weights_test
