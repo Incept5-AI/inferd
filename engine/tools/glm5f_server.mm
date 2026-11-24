@@ -210,7 +210,7 @@ int main(int argc, char** argv) {
       std::deque<Req*> waiting;
       std::vector<Req*> running;
       bool alive = true;
-      uint64_t steps = 0, psteps = 0;
+      uint64_t steps = 0, psteps = 0, packed_steps = 0, packed_chunks = 0;
       std::vector<Req*> pw;  // the in-flight pipelined step's rows (nullptr: finished, its pick is ignored)
       bool pin = false;      // a pipelined step is in flight; its picks go to ring[pk]
       int pk = 0;
@@ -424,6 +424,30 @@ int main(int argc, char** argv) {
             std::vector<G5Engine::Work> W2{{pf->slot, pos, pf->prompt.data() + pos, n}};
             std::vector<Req*> who2{pf};
             if (snap_chunk && n > 0 && pos + n == (int)pf->prompt.size()) snap_before(pf->slot, pf->prompt, pos);
+            // G5_CLASS_PACK=1 (opt-in): the chunk step also takes other prefilling requests' chunks, in turn order, each
+            // cut exactly as when its request is alone (min(left, prefill_rows), its own positions), each > 64 rows, and
+            // within prefill_rows. Alone, a chunk of <= 64 rows takes the decode-sized routes (LatentMqaDecode, GPU MoE,
+            // the "small" mHC / router, qmm bm32 / qmvf); packed it would take the prefill routes: other bits. Above 64
+            // rows a lone chunk already takes the prefill routes, so packing keeps its kernels (glm5f_test packstep).
+            // packstep (studio-256, 23 Nov): 35 / 35 chunks of 65..600 rows byte-identical packed vs alone at any
+            // step offset, short and long positions mixed; 5 / 5 chunks of 16..64 rows differ.
+            static const bool pack = knob::i(KN::G5_CLASS_PACK);
+            if (pack && n > 64) {
+              int rows = n;
+              for (auto* r : running) {
+                if (r == pf || r->cancelled || r->decoding) continue;
+                const int p2 = (int)r->fed.size(), n2 = std::min((int)r->prompt.size() - p2, pf_rows);
+                if (n2 <= 64 || rows + n2 > pf_rows) continue;
+                if (snap_chunk && p2 + n2 == (int)r->prompt.size()) snap_before(r->slot, r->prompt, p2);  // as alone (G5_SNAP_CHUNK)
+                W2.push_back({r->slot, p2, r->prompt.data() + p2, n2});
+                who2.push_back(r);
+                rows += n2;
+              }
+              if (W2.size() > 1) {
+                packed_steps++, packed_chunks += W2.size();
+                if (dbg) fprintf(stderr, "g5srv pack: %zu chunks, %d rows\n", W2.size(), rows);
+              }
+            }
             if (n > 0) run(W2, who2);
           }
         } else {
@@ -464,8 +488,9 @@ int main(int argc, char** argv) {
       shutdown(fd, SHUT_RDWR);  // ends the reader's recv if the client is still connected
       reader.join();
       close(fd);
-      fprintf(stderr, "glm5f_server: client gone after %llu steps (%llu pipelined)\n", (unsigned long long)steps,
-              (unsigned long long)psteps);
+      fprintf(stderr, "glm5f_server: client gone after %llu steps (%llu pipelined, %llu packed chunk steps of %llu chunks)\n",
+              (unsigned long long)steps, (unsigned long long)psteps, (unsigned long long)packed_steps,
+              (unsigned long long)packed_chunks);
     }
   }
   return 0;
