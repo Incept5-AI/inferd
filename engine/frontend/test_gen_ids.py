@@ -59,7 +59,8 @@ def noncanonical(tok, text):
 class GenIds(unittest.TestCase):
     def run_turn(self, mode, gen_of, done="length"):
         ns, tok = load(mode)
-        self.assertIsNotNone(ns["_REPLY_END"], "the Qwen3.8 template re-renders answers as generated")
+        if ns["_REPLY_END"] is None:  # Qwen3.5 / 3.6 drop the empty think block from earlier turns: not exact, GEN_IDS off
+            self.skipTest("this template does not re-render answers as generated (GEN_IDS stays off)")
         p1 = tok.apply_chat_template([U1], add_generation_prompt=True, tokenize=False, enable_thinking=False)
         P = ns["encode_cached"](p1)
         hdr = ns["gen_ids_begin"](P)
@@ -100,6 +101,8 @@ class GenIds(unittest.TestCase):
         ns, tok, P, G, T, canon = self.run_turn(1, lambda t: noncanonical(t, REPLY)[0], done="error: x")
         self.assertEqual(T, canon, "errors register nothing")
         ns, tok = load(1)
+        if ns["_REPLY_END"] is None:
+            return
         self.assertIsNone(ns["gen_ids_begin"](tok.encode("plain text without a header", add_special_tokens=False)))
 
 
