@@ -243,6 +243,7 @@ class Engine:
 
     def __init__(self):
         self.queues = {}
+        self.gen = {}  # INFERD_GEN_IDS: rid -> (the prompt's last header ids, generated ids so far)
         self.writer = None
         self.lock = asyncio.Lock()
         self.tasks = set()  # fire-and-forget cleanup (cancels, drops): referenced until done
@@ -279,6 +280,13 @@ class Engine:
             while line := await reader.readline():
                 ev = json.loads(line)
                 rid = ev["id"]
+                g = self.gen.get(rid)
+                if g is not None:
+                    if "t" in ev:
+                        g[1].extend(ev["t"])
+                    if "done" in ev:
+                        del self.gen[rid]
+                        gen_ids_register(g[0], g[1], ev["done"])
                 q = self.queues.get(rid)
                 if q is None:
                     continue
@@ -301,6 +309,10 @@ class Engine:
     async def submit(self, rid, body, op="gen"):
         q = asyncio.Queue()
         self.queues[rid] = q
+        if _REPLY_END and op == "gen" and "tokens" in body and not body.get("prefill_only") and not body.get("ctx"):
+            hdr = gen_ids_begin(body["tokens"])
+            if hdr is not None:
+                self.gen[rid] = (hdr, [])
         written = False
         try:
             async with self.lock:
@@ -761,6 +773,123 @@ _SEG_ENTRY = 232  # per entry beyond the string and the array: a dict slot and t
 
 _seg_lock = threading.Lock()  # render runs in worker threads
 
+# INFERD_GEN_IDS (fn-decode c38): an earlier assistant turn enters the next prompt as the token ids the engine GENERATED,
+# not as its text re-tokenised. A reply's generated ids need not be the canonical tokenisation of its text (a
+# 512-token "length" cut, code whitespace runs); the re-tokenised follow-up then leaves the cached chain inside the
+# reply and, with the shallower snapshots on that chain already evicted as redundant, re-prefills the whole context.
+# For every finished greedy-or-not "gen" request whose prompt ends in an assistant header, the header ids + generated
+# ids are registered under their exact text (hdr + reply, up to the template's turn-end special token); encode_cached
+# uses them for a piece whose text up to that token is identical. Only where it is exact: the template must re-render
+# answers as generated (GEN_SNAP's probe), the reply may hold no turn-end / turn-start token, and the turn end must be a
+# special token (split out before BPE, so the piece's ids are the concatenation). 0: off; 1: splice; 2: only log where
+# the re-tokenised text differs (no change). Requests whose reply re-tokenises identically get the same ids either way.
+_GEN_IDS = int(os.environ.get("INFERD_GEN_IDS", "0") or 0)
+_reply_ids = {}  # hdr + reply text -> (ids as array('i'), cost), least recently used first
+_reply_bytes = 0
+_REPLY_MAX_BYTES = 64 << 20
+_gen_stats = {"registered": 0, "used": 0, "differ": 0}
+
+
+def _reply_end():
+    """(turn-end text, its id, turn-start id) when splicing generated ids is exact for this template, else None."""
+    if not GEN_SNAP:
+        return None
+    u1, u2, a = ({"role": "user", "content": "Probe question one."}, {"role": "user", "content": "Probe two."},
+                 "Probe answer with some words.")
+    try:
+        p1 = tok.apply_chat_template([u1], add_generation_prompt=True, tokenize=False, enable_thinking=False)
+        p2 = tok.apply_chat_template([u1, {"role": "assistant", "content": a}, u2], add_generation_prompt=True,
+                                     tokenize=False, enable_thinking=False)
+    except Exception:
+        return None
+    if not p2.startswith(p1 + a):
+        return None
+    tail = p2[len(p1) + len(a):]
+    ids = tok.encode(tail, add_special_tokens=False)
+    end = tok.decode(ids[:1], skip_special_tokens=False) if ids else ""
+    start = tok.convert_tokens_to_ids(_SEG)
+    if not end or not tail.startswith(end) or ids[0] not in set(tok.all_special_ids) | set(getattr(tok, "added_tokens_decoder", {}) or {}) \
+            or not isinstance(start, int) or start < 0:
+        return None
+    return end, ids[0], start
+
+
+_REPLY_END = _reply_end() if _GEN_IDS else None
+if _GEN_IDS:
+    print(f"serve: INFERD_GEN_IDS={_GEN_IDS}: " + (f"generated ids for earlier replies (turn end {_REPLY_END[0]!r})"
+          if _REPLY_END else "not exact for this template: off"), file=sys.stderr, flush=True)
+
+
+def gen_ids_begin(tokens):
+    """-> the prompt's last-turn header ids (from its last turn-start token) when the prompt ends in a header, else None."""
+    if not _REPLY_END or not tokens:
+        return None
+    start = _REPLY_END[2]
+    for i in range(len(tokens) - 1, max(-1, len(tokens) - 64), -1):
+        if tokens[i] == start:
+            return list(tokens[i:])
+    return None
+
+
+def gen_ids_register(hdr, gen, done):
+    global _reply_bytes
+    if done not in ("stop", "length") or not gen:
+        return
+    end_id, start = _REPLY_END[1], _REPLY_END[2]
+    g = gen[:-1] if gen[-1] == end_id else gen
+    if not g or end_id in g or start in g:
+        return
+    # Qwen templates trim an earlier answer (|trim): the next prompt holds the reply without its leading / trailing
+    # whitespace. Register the ids of the trimmed text when it ends on a token boundary of the generated ids (the
+    # trailing whitespace tokens are then simply absent, as in the re-rendered text); a leading strip is not exact.
+    body = tok.decode(g, skip_special_tokens=False)
+    if body != body.lstrip():
+        return
+    if body != body.rstrip():
+        want, m = body.rstrip(), len(g)
+        while m > 0 and len(tok.decode(g[:m], skip_special_tokens=False)) > len(want):
+            m -= 1
+        if m == 0 or tok.decode(g[:m], skip_special_tokens=False) != want:
+            return
+        g = g[:m]
+    text = tok.decode(hdr + g, skip_special_tokens=False)
+    if not text.startswith(_SEG) or _REPLY_END[0] in text:
+        return
+    arr = array.array("i", hdr + g)
+    cost = sys.getsizeof(text) + sys.getsizeof(arr) + _SEG_ENTRY
+    with _seg_lock:
+        if text in _reply_ids:
+            _reply_bytes -= _reply_ids.pop(text)[1]
+        _reply_ids[text] = (arr, cost)
+        _reply_bytes += cost
+        _gen_stats["registered"] += 1
+        while _reply_bytes > _REPLY_MAX_BYTES:
+            _reply_bytes -= _reply_ids.pop(next(iter(_reply_ids)))[1]
+
+
+def _gen_ids_piece(piece):
+    """A piece's ids from a registered reply (and the canonical encoding of the rest), or None."""
+    k = piece.find(_REPLY_END[0])
+    if k <= 0:
+        return None
+    with _seg_lock:
+        hit = _reply_ids.get(piece[:k])
+    if hit is None:
+        return None
+    canon = tok.encode(piece[:k], add_special_tokens=False)
+    got = list(hit[0])
+    same = canon == got
+    with _seg_lock:
+        _gen_stats["used"] += 1
+        _gen_stats["differ"] += not same
+    if not same:
+        j = next((x for x in range(min(len(canon), len(got))) if canon[x] != got[x]), min(len(canon), len(got)))
+        print(f"serve: gen-ids: a reply re-tokenises differently at token {j} of {len(got)} (canonical {len(canon)}); "
+              f"{'spliced' if _GEN_IDS == 1 else 'logged only'}; totals {_gen_stats}", file=sys.stderr, flush=True)
+    if _GEN_IDS != 1:
+        return None
+    return got + tok.encode(piece[k:], add_special_tokens=False)
+
 
 def _seg_cost(piece, ids):
     """Retained bytes of one cache entry, measured (Codex review R12): the string object (1, 2 or 4 bytes per
@@ -781,7 +910,7 @@ def encode_cached(text):
             if got is not None:
                 _seg_cache[piece] = got  # most recently used last
         if got is None:
-            ids = tok.encode(piece, add_special_tokens=False)
+            ids = (_gen_ids_piece(piece) if _REPLY_END and _reply_ids else None) or tok.encode(piece, add_special_tokens=False)
             if len(piece) >= 64:  # short pieces (the generation prompt) are cheaper to encode than to keep
                 arr = array.array("i", ids)
                 cost = _seg_cost(piece, arr)

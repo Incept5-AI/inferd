@@ -516,6 +516,7 @@ constexpr double kBig = 1e18;
   X(DRAFT_ATTN_ONE, Experiment, None, Present, 0, "", 0, 1, "drafter attention one row per threadgroup") \
   X(PREFILL_PRIORITY, Experiment, None, Flag, 1, "", 0, 1, "old prefill priority rule") \
   X(SNAP_REDUNDANT, Experiment, None, Flag, 1, "", 0, 1, "evict redundant snapshots first") \
+  X(SNAP_KEEP_PE, Perf, None, Atoi, 0, "", 0, 1, "keep the newest prompt-end snapshot of each cached chain out of redundant eviction (and last in the any-snapshot fallback): a follow-up whose re-rendered history diverges inside the previous reply then resumes at the previous prompt's end instead of re-prefilling the whole context (fn-decode c38; host-only, no bits change)") \
   X(SPEC_FILL_PRIO, Experiment, None, Int, 1, "", 0, 1, "SPEC_FILL rows by priority") \
   X(TREE_GPU, Experiment, None, Flag, 0, "", 0, 1, "build token trees on the GPU") \
   X(COPY_SOLO, Experiment, None, Flag, 0, "", 0, 1, "context-copy for a lone decoder only") \

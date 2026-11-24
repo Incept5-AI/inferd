@@ -112,6 +112,7 @@ struct PrefixCache {
     int pin = 0;       // pinned contexts whose chain runs through this node: never evicted
     int pin_snap = 0;  // pinned contexts ending here: the snapshot is never dropped
     int sess = 0;      // the latest snapshot of an agent session: evicted after unmarked prefixes
+    int pe = 0;        // SNAP_KEEP_PE: the newest prompt-end snapshot on its chain (kept from redundant eviction)
   };
   std::unordered_map<int, Node> nodes;
   std::unordered_map<uint64_t, std::vector<int>> index;  // hash(parent, tokens) -> node ids
@@ -218,6 +219,7 @@ struct Scheduler {
     std::vector<int> snap_pts;  // positions to snapshot at (block-aligned, ascending): the prompt's end, plus any
                                 // shared-prefix point a fan-out follower asked for
     int next_snap() const { return snap_pts.empty() ? -1 : snap_pts.front(); }
+    int pe_pos = -1;  // SNAP_KEEP_PE: this turn's prompt-end snapshot position
     void add_snap(int pos) {
       auto it = std::lower_bound(snap_pts.begin(), snap_pts.end(), pos);
       if (it == snap_pts.end() || *it != pos) snap_pts.insert(it, pos);
@@ -745,6 +747,7 @@ struct Scheduler {
           spill_chain(r);
           free_slots.push_back(cache.nodes[r].snapshot);
           cache.nodes[r].snapshot = -1;
+          cache.nodes[r].pe = 0;
           snapshot_count--;
           adm_drop_slot++;
           continue;
@@ -758,8 +761,9 @@ struct Scheduler {
       if (victim < 0) {
         // No leaf to free; drop the oldest snapshot anywhere when a slot is what's missing.
         if (!need_slot) return false;
-        for (auto& [id, n] : cache.nodes)
-          if (n.snapshot >= 0 && !n.pin_snap && id != keep && !pending_nodes.count(id) && evict_key(n) < best) { best = evict_key(n); victim = id; }
+        for (int pass = keep_pe ? 0 : 1; pass < 2 && victim < 0; pass++)  // SNAP_KEEP_PE: prompt-end snapshots last
+          for (auto& [id, n] : cache.nodes)
+            if (n.snapshot >= 0 && !n.pin_snap && (pass || !n.pe) && id != keep && !pending_nodes.count(id) && evict_key(n) < best) { best = evict_key(n); victim = id; }
         if (victim < 0) return false;
         // Inner nodes too: an agent's turn start becomes one as soon as its next turn extends it, and a later prompt
         // that resumes there (a retry, a fork, a fleet restarting from its primed contexts) would re-prefill it all.
@@ -770,6 +774,7 @@ struct Scheduler {
         cache.nodes[victim].snapshot = -1;
         snapshot_count--;
         adm_drop_slot++;
+        cache.nodes[victim].pe = 0;
         if (cache.nodes[victim].sess) {  // now on SSD only (Session::ssd), for every session that marked it (R06)
           cache.nodes[victim].sess = 0;
           for (auto& [name, se] : sessions)
@@ -879,7 +884,7 @@ struct Scheduler {
       for (int x = n.parent; x >= 0;) {
         auto& a = cache.nodes.at(x);
         if (a.children != 1) break;
-        if (a.snapshot >= 0 && !a.pin_snap && !a.sess && x != keep && !pending_nodes.count(x) && a.last_used < best) { best = a.last_used; victim = x; }
+        if (a.snapshot >= 0 && !a.pin_snap && !a.sess && !(keep_pe && a.pe) && x != keep && !pending_nodes.count(x) && a.last_used < best) { best = a.last_used; victim = x; }
         x = a.parent;
       }
     }
@@ -1085,7 +1090,7 @@ struct Scheduler {
         fprintf(stderr, "admit id%llu: %d tokens, cached %d, %d running, %zu free slots, %zu free blocks\n",
                 (unsigned long long)s.req.id, P, s.computed, (int)running.size(), free_slots.size(), n_free);
       int sp = s.req.prefill_only ? P : (P - snap_margin) / KV_BLOCK * KV_BLOCK;
-      if (sp > s.computed && !s.req.no_cache) s.add_snap(sp);
+      if (sp > s.computed && !s.req.no_cache) s.add_snap(sp), s.pe_pos = sp;
       if (branch_min > 0 && !s.req.no_cache) {
         const int kv = (int)path.size() * KV_BLOCK;  // the trie's KV runs this far, its state only to s.computed
         if (kv - s.computed >= branch_min && kv < sp) s.add_snap(kv);
@@ -1107,6 +1112,23 @@ struct Scheduler {
     if (sa < 0 || s.computed != sa) return;
     s.snap_pts.erase(s.snap_pts.begin());
     snapshot_at(s, sa, snaps);
+    if (keep_pe && sa == s.pe_pos) mark_pe(s, sa);
+  }
+  // SNAP_KEEP_PE (fn-decode c38): flag the node at s's prompt end (if it holds a snapshot) and clear the flag on its
+  // ancestors, so each chain keeps exactly its newest prompt-end snapshot out of redundant eviction. Without it,
+  // redundant_victim drops a prompt-end snapshot as soon as a decode snapshot sits deeper on the same single-child
+  // chain, and a follow-up whose re-rendered reply diverges before that decode snapshot (re-tokenised text) finds no
+  // state on its path: the whole context re-prefills (fnadm 23 Nov: 16,992 rows for one of 64 agents).
+  bool keep_pe = knob::i(KN::SNAP_KEEP_PE) > 0;
+  void mark_pe(const Seq& s, int sa) {
+    int id = -1;
+    for (int i = 0, parent = -1; i < sa / KV_BLOCK; i++) {
+      id = cache.find(parent, s.tokens.data() + i * KV_BLOCK);
+      if (id < 0) return;
+      if (i + 1 < sa / KV_BLOCK) cache.nodes[id].pe = 0;
+      parent = id;
+    }
+    if (id >= 0 && cache.nodes[id].snapshot >= 0) cache.nodes[id].pe = 1;
   }
   // Enter s's blocks up to block-aligned position sa (where its slot's state now is) in the trie and snapshot there:
   // a copy into a free slot (snaps, encoded by the caller), or with donate the sequence's own slot (it is finishing).
