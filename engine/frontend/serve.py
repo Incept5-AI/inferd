@@ -781,9 +781,9 @@ _seg_lock = threading.Lock()  # render runs in worker threads
 # ids are registered under their exact text (hdr + reply, up to the template's turn-end special token); encode_cached
 # uses them for a piece whose text up to that token is identical. Only where it is exact: the template must re-render
 # answers as generated (GEN_SNAP's probe), the reply may hold no turn-end / turn-start token, and the turn end must be a
-# special token (split out before BPE, so the piece's ids are the concatenation). 0: off; 1: splice; 2: only log where
+# special token (split out before BPE, so the piece's ids are the concatenation). 0: off; 1 (default): splice; 2: only log where
 # the re-tokenised text differs (no change). Requests whose reply re-tokenises identically get the same ids either way.
-_GEN_IDS = int(os.environ.get("INFERD_GEN_IDS", "0") or 0)
+_GEN_IDS = int(os.environ.get("INFERD_GEN_IDS", "1") or 0)  # default 1 since fn-decode c41
 _reply_ids = {}  # hdr + reply text -> (ids as array('i'), cost), least recently used first
 _reply_bytes = 0
 _REPLY_MAX_BYTES = 64 << 20
