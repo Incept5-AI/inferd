@@ -289,7 +289,7 @@ static int scenario(int keep_gap, bool exact, int slots, bool with_c) {
 // (the server's max_running + snapshots). Each follow-up = the previous turn's prompt + its reply + new tokens (exact,
 // as with INFERD_GEN_IDS=1). A follow-up "misses" when it resumes before its previous turn's prompt-end snapshot point:
 // on the Studio that was a ~16k re-prefill beside 63 decoders.
-struct FleetResult { int misses = 0, followups = 0, worst_gap = 0; unsigned long long drop_inner = 0, drop_leaf = 0; };
+struct FleetResult { int misses = 0, followups = 0, worst_gap = 0; unsigned long long drop_inner = 0, drop_leaf = 0, refused = 0; };
 static int g_prime_mode = 0;  // 0: every prime reply 64 tokens (quick64); 1: 8-64 tokens (early finishers)
 static int prime_len(int i) { return g_prime_mode ? 8 + (i * 23) % 57 : 64; }
 static FleetResult fleet(int n, int snaps, int rounds, int step_tokens, const char* label, bool verbose = false, int late = 0,
@@ -298,7 +298,7 @@ static FleetResult fleet(int n, int snaps, int rounds, int step_tokens, const ch
          label, n, n, snaps, step_tokens, rounds, late, late_steps);
   g_prime_mode = getenv("FLEET_PRIME") ? atoi(getenv("FLEET_PRIME")) : 0;
   if (getenv("FLEET_SNAP_GEN")) setenv("SNAP_GEN", getenv("FLEET_SNAP_GEN"), 1);
-  StubModel m(n + snaps, 8192, n);
+  StubModel m(n + snaps, 16384, n);
   StubBackend be;
   Scheduler sc(m, be, /*max_running=*/n, step_tokens);
   g_scripts.clear();
@@ -316,13 +316,13 @@ static FleetResult fleet(int n, int snaps, int rounds, int step_tokens, const ch
     std::vector<uint64_t> ids(n);
     std::vector<Request> reqs(n);
     for (int i = 0; i < n; i++) {
-      const int key = 1 + i + n * k;
+      // One script per agent (key 1 + i): every turn's prompt is a prefix of it (its replies are the script's own next
+      // tokens), so follow-ups extend the cached chain exactly and up to 254 agents fit the stub's key space.
+      const int key = 1 + i;
       std::vector<int> p = conv[i];
       const int add = k == 0 ? 520 + (i * 37) % 64 : 40 + (i * 13) % 24;  // primes 520-583 tokens, new turns 40-63
       extend(p, key, (int)p.size() + add);
-      std::vector<int> script = p;
-      extend(script, key, (int)p.size() + 400);
-      g_scripts[key] = script;
+      if (k == 0) { std::vector<int> script; extend(script, key, 4000); g_scripts[key] = script; }
       Request r = req(ids[i] = 1000 * (k + 1) + i, p);
       r.max_tokens = k == 0 ? prime_len(i) : 48 + (i * 29) % 80;  // replies cut by max_tokens
       reqs[i] = r;
@@ -355,7 +355,7 @@ static FleetResult fleet(int n, int snaps, int rounds, int step_tokens, const ch
            k ? "round" : "prime", k, rmiss, k ? n : 0, rworst, (unsigned long long)sc.adm_drop_slot, (unsigned long long)sc.adm_drop_leaf);
     res.misses += rmiss, res.worst_gap = std::max(res.worst_gap, rworst);
   }
-  res.drop_inner = sc.adm_drop_slot, res.drop_leaf = sc.adm_drop_leaf;
+  res.drop_inner = sc.adm_drop_slot, res.drop_leaf = sc.adm_drop_leaf, res.refused = sc.stat_snap_refused;
   return res;
 }
 
@@ -365,6 +365,26 @@ int main() {
                         "MID_SNAP", "FANOUT_MIN", "PREFIX_ANY", "INFERD_DEBUG", "SPILL_DIR", "EVICT_BATCH", "ADMIT_RESERVE"})
     unsetenv(k);
 
+  // FLEET_SWEEP=1: the misses table only (no asserts): agents x snapshot slots x step x late arrivals, old rule vs c43.
+  if (getenv("FLEET_SWEEP")) {
+    const int n = getenv("FLEET_N") ? atoi(getenv("FLEET_N")) : 160;
+    printf("SWEEP agents %d | snapshots | step | late | old misses (r1/r2/r3 total, leaf drops) | c43 misses\n", n);
+    for (int snaps : {n / 2, (n * 3) / 4, n, (n * 5) / 4, (n * 3) / 2, (n * 9) / 5, 2 * n})
+      for (int st : {256, 1024})
+        for (int late : {0, 6, 16}) {
+          FleetResult r[2];
+          for (int kl = 0; kl < 2; kl++) {
+            setenv("SNAP_KEEP_LIVE", kl ? "1" : "0", 1);
+            r[kl] = fleet(n, snaps, 3, st, kl ? "c43" : "old", false, late);
+          }
+          unsetenv("SNAP_KEEP_LIVE");
+          printf("SWEEP %d | %d (%.2f / agent) | %d | %d | %d of %d (%llu leaf) | %d of %d (%llu leaf, %llu refused)\n", n, snaps,
+                 (double)snaps / n, st, late, r[0].misses, r[0].followups, r[0].drop_leaf, r[1].misses, r[1].followups,
+                 r[1].drop_leaf, r[1].refused);
+          fflush(stdout);
+        }
+    return 0;
+  }
   // Main case: 14 slots. A's turn fills 7 (6 snapshots + its donated slot), C's the other 7, so B's 7 slot needs
   // (admission, prompt end, 5 decode snapshots) all go through redundant_victim.
   const int off_trim = scenario(0, false, 14, true);
