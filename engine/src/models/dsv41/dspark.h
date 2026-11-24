@@ -39,7 +39,8 @@
 //          measured rounds is priced from a prior shape of the round time (kShape: studio-512 rm1, DS_ROWS_T tiles from 4
 //          rows), scaled to the best-measured depth, so no round is spent measuring depths the prior already rules out.
 //          Start at min(kStart, K); a neighbour is run every 16th round (alternating sides) only while its price is
-//          within kProbe of the pick's. rm1 showed mode 2's start-up probes (k2 / k3 at 2nd rounds) and its start at 3
+//          within kProbe (2%) of the pick's. Meant with DS_DSPARK_AUTO_KMAX=4 (dm1: KMAX 5 code 84.8 / 83.2 vs
+//          KMAX 4 85.1 / 85.7 tok/s, prose equal). rm1 showed mode 2's start-up probes (k2 / k3 at 2nd rounds) and its start at 3
 //          cost code ~3% against fixed K4 in a 256-token reply, and prose could sit at k1 for 34 rounds.
 struct DsDepth {
   static constexpr int KM = 8, NS = 9;
@@ -125,7 +126,7 @@ struct DsDepth {
   // mode 3: round time at k relative to k = 0 (studio-512 2k, rm1 medians: 20.8 / 29.8 / 34.5 / 36.8 / 40.2 / 43.4 ms;
   // past 5, +3.3 ms a row). Only a prior: measured medians replace it once a depth has 3 rounds.
   static constexpr double kShape[KM + 1] = {1.000, 1.433, 1.659, 1.769, 1.933, 2.087, 2.246, 2.405, 2.564};
-  static constexpr double kProbe = 0.03;  // mode 3: probe a neighbour priced within 3% of the pick
+  static constexpr double kProbe = 0.02;  // mode 3: probe a neighbour priced within 2% (= kHyst) of the pick (dm1: 3% spent code rounds on k3, 3.0% below k4)
   static constexpr int kStart = 4;        // mode 3: first depth (code's best; prose leaves it after 4 resolved rounds)
   double tprice(int k) const {  // mode 3: measured median, else the prior scaled to the depth with the most rounds
     if (tc[k] >= 3) return tmed(k);
