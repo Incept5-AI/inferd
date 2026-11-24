@@ -35,6 +35,12 @@
 //          to a depth priced 2% better (round-time noise is ~1-3%). Start at min(3, K). A neighbour of the pick with fewer than 3 times is run every 2nd round; measured neighbours every
 //          16th, alternating below/above, so the adjacent times stay current. new_request() clears the acceptance
 //          (code and prose differ) and keeps the times (a property of the machine and the context length).
+//   mode 3 (dm1, 24 Nov): mode 2's acceptance (full depth, per request) and measured medians, but a depth without 3
+//          measured rounds is priced from a prior shape of the round time (kShape: studio-512 rm1, DS_ROWS_T tiles from 4
+//          rows), scaled to the best-measured depth, so no round is spent measuring depths the prior already rules out.
+//          Start at min(kStart, K); a neighbour is run every 16th round (alternating sides) only while its price is
+//          within kProbe of the pick's. rm1 showed mode 2's start-up probes (k2 / k3 at 2nd rounds) and its start at 3
+//          cost code ~3% against fixed K4 in a 256-token reply, and prose could sit at k1 for 34 rounds.
 struct DsDepth {
   static constexpr int KM = 8, NS = 9;
   static constexpr double kHyst = 0.02;  // mode 2: move off the current depth only for a 2% better price
@@ -49,13 +55,13 @@ struct DsDepth {
   std::vector<Note> pend;
   explicit DsDepth(int mode_ = 1, int kcap_ = 3) : mode(mode_), kcap(kcap_ > 0 ? kcap_ : 8) {}
   void new_request() {
-    if (mode != 2) return;
+    if (mode < 2) return;
     for (int j = 0; j <= KM + 1; j++) cl[j] = 0;
     ctot = 0; pend.clear();
   }
   // mode 2: drafts d[0..n) predict the output stream from index `at` on.
   void note(size_t at, const int* d, int n) {
-    if (mode != 2) return;
+    if (mode < 2) return;
     Note x{at, std::min(n, KM), {}};
     for (int j = 0; j < x.n; j++) x.d[j] = d[j];
     nd = std::max(nd, x.n);
@@ -63,7 +69,7 @@ struct DsDepth {
   }
   // mode 2: resolve every note whose accepted length the known output stream decides.
   void resolve(const std::vector<int>& out) {
-    if (mode != 2) return;
+    if (mode < 2) return;
     size_t w = 0;
     for (size_t i = 0; i < pend.size(); i++) {
       const Note& x = pend[i];
@@ -98,7 +104,7 @@ struct DsDepth {
     return std::max(1e-4, a + b * k);
   }
   int choose(int K) {
-    if (mode == 2) return choose2(K);
+    if (mode >= 2) return choose2(K);
     if (zero_run >= 8) return K;
     double best = -1; int bk = K;
     for (int k = 0; k <= K; k++) {
@@ -116,7 +122,45 @@ struct DsDepth {
     return e;
   }
   int kcap = 3;  // mode 2: deepest depth tried (DS_DSPARK_AUTO_KMAX; dp3: code's best is 3, prose's 2, 4-5 never win)
+  // mode 3: round time at k relative to k = 0 (studio-512 2k, rm1 medians: 20.8 / 29.8 / 34.5 / 36.8 / 40.2 / 43.4 ms;
+  // past 5, +3.3 ms a row). Only a prior: measured medians replace it once a depth has 3 rounds.
+  static constexpr double kShape[KM + 1] = {1.000, 1.433, 1.659, 1.769, 1.933, 2.087, 2.246, 2.405, 2.564};
+  static constexpr double kProbe = 0.03;  // mode 3: probe a neighbour priced within 3% of the pick
+  static constexpr int kStart = 4;        // mode 3: first depth (code's best; prose leaves it after 4 resolved rounds)
+  double tprice(int k) const {  // mode 3: measured median, else the prior scaled to the depth with the most rounds
+    if (tc[k] >= 3) return tmed(k);
+    int b = -1;
+    for (int j = 0; j <= KM; j++) if (tc[j] >= 3 && (b < 0 || tc[j] > tc[b])) b = j;
+    return b < 0 ? kShape[k] : tmed(b) * kShape[k] / kShape[b];
+  }
+  int choose3(int K) {
+    K = std::min(K, kcap);
+    rounds++;
+    if (cur < 0) cur = std::min(kStart, std::max(K, 1));
+    const int K3 = nd > 0 ? std::min(K, nd) : K;
+    if (ctot >= 4) {
+      double bv = -1, vc = -1; int bk = -1;
+      const int c0 = std::min(cur, K3);
+      for (int k = 0; k <= K3; k++) {
+        const double v = expect(k) / tprice(k);
+        if (k == c0) vc = v;
+        if (v > bv) { bv = v; bk = k; }
+      }
+      if (bk >= 0 && (vc < 0 || bv > vc * (1 + kHyst))) cur = bk;
+    }
+    const int c = std::min(cur, K3);
+    if (ctot >= 4 && rounds % 16 == 0) {
+      const double vc = expect(c) / tprice(c);
+      for (int t = 0; t < 2; t++) {
+        dir = -dir;
+        const int n = c + dir;
+        if (n >= 0 && n <= K3 && expect(n) / tprice(n) >= vc * (1 - kProbe)) return n;
+      }
+    }
+    return c;
+  }
   int choose2(int K) {
+    if (mode == 3) return choose3(K);
     K = std::min(K, kcap);
     rounds++;
     if (cur < 0) cur = std::min(3, std::max(K, 1));
@@ -145,7 +189,7 @@ struct DsDepth {
     return c;
   }
   void update(int k, int a, double sec) {
-    if (mode == 2) { ts[k][tc[k] % NS] = (float)sec; tc[k]++; return; }
+    if (mode >= 2) { ts[k][tc[k] % NS] = (float)sec; tc[k]++; return; }
     const double f = 0.98;  // forget: ~50 rounds
     for (int j = 1; j <= k; j++) { hit[j] *= f; tot[j] *= f; }
     for (int j = 1; j <= std::min(a + 1, k); j++) { tot[j] += 1; hit[j] += j <= a; }

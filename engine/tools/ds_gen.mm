@@ -61,7 +61,17 @@ int main(int argc, char** argv) {
       const bool pend = e >= T - tail;  // DS_CONE: only the prompt's last chunk (or a tail row) runs the decoder half
       for (auto& s : seqs) items.push_back({&s, std::vector<int>(toks.begin() + p, toks.begin() + e), false, pend});
       if (all) m.all_out = al.data() + (size_t)p * m.V;
-      m.step(items, logits.data());
+      if (m.fits(items)) m.step(items, logits.data());
+      else {  // --nseq: B stale prompt-end chunks grow to a cone each (2k x 8: 16800 rows > rows + one cone); split the
+              // step greedily into steps that fit (a prefill row does not depend on the step's other chunks: cls2)
+        for (size_t i = 0; i < items.size();) {
+          std::vector<Dsv41::Item> part{items[i]};
+          size_t j = i + 1;
+          while (j < items.size()) { part.push_back(items[j]); if (!m.fits(part)) { part.pop_back(); break; } j++; }
+          m.step(part, logits.data() + i * m.V);
+          i = j;
+        }
+      }
       m.all_out = nullptr;
       if (dr && (pend || m.cone_mid < 0)) { const int n = m.rows_out[0], k = std::min(n, 128); dr->ingest(seqs[0], n - k, e - k, k); }
       if (p >= T - tail) tl.insert(tl.end(), logits.begin(), logits.begin() + m.V);
@@ -190,8 +200,8 @@ int main(int argc, char** argv) {
         printf("draft kernels (PROF_KERNELS, ms a round, serialised): %.3f\n", tot);
         for (auto& [ms, kk] : v) if (ms >= 0.05) printf("  %8.3f ms  %5.1f%%  %s\n", ms, 100 * ms / tot, kk.c_str());
       }
-      if (dd.mode == 2) {
-        printf("depth table (mode 2): resolved %.1f;", dd.ctot);
+      if (dd.mode >= 2) {
+        printf("depth table (mode %d): resolved %.1f;", dd.mode, dd.ctot);
         for (int k = 0; k <= dr->W; k++)
           if (dd.tc[k] > 0) printf(" k%d: n %d, T %.2f ms, E %.3f, E/T %.1f;", k, dd.tc[k], dd.tmed(k) * 1e3, dd.expect(k), dd.expect(k) / dd.tmed(k));
         printf("\n");
