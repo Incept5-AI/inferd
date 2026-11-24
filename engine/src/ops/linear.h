@@ -691,6 +691,28 @@ struct LinearOps : route::RoutePolicy {
         int R = M <= 1 ? qmv_min_rows : qmv_rows;  // qmv_min_rows 2: GLM-5.3 GLM_ROWS2 (one-row steps on the R = 2 code)
         // FN_STILE (IDEAS #65): one/two rows read the tile-major scale copy (qmvst / qmv4t / qmv8t, the same bits)
         const bool st = W.st.buf != nil && R <= 2 && (W.bits == 4 || W.bits == 8);
+        // FN_NARROW_RW (fn15): one-row steps of a narrow output (N <= FN_NARROW_RW_N; Flash-Next's 2,560 x 6,144 out /
+        // o projections: 640 simdgroups of 4 rows starve the GPU) on RW rows per simdgroup, the same per-row code
+        static const int nrw = knob::i(KN::FN_NARROW_RW), nrw_n = knob::i(KN::FN_NARROW_RW_N);
+        const int rw = (nrw == 1 || nrw == 2) && M == 1 && R == 1 && st && !W.stn && W.N <= nrw_n ? nrw : 0;
+        if (rw && W.nsegs && W.bits == 8) {
+          GemmArgs an{M, W.N, W.K, 0};
+          struct { int n; } sa{W.nsegs};
+          e.k(pso(13, {rw, mode}, [&] {
+            snprintf(name, sizeof name, "qmvst_w%d_r1_m%d", rw, mode);
+            return named(name);
+          })).buf(0, A).buf(1, W.nat).buf(2, W.st).buf(3, W.bt).buf(4, C).args(5, an).buf(6, W.segs).args(7, sa);
+          e.groups(S3(1, (W.N + 2 * rw - 1) / (2 * rw)), S3(64));
+          return;
+        }
+        if (rw && !W.nsegs && W.bits == 4) {
+          e.k(pso(14, {rw, mode}, [&] {
+            snprintf(name, sizeof name, "qmv4t_w%d_r1_m%d", rw, mode);
+            return named(name);
+          })).buf(0, A).buf(1, W.wq).buf(2, W.st).buf(3, W.bt).buf(4, C).args(5, a);
+          e.groups(S3(1, (W.N + 2 * rw - 1) / (2 * rw)), S3(64));
+          return;
+        }
         if (W.nsegs && W.bits == 8 && R <= 2) {  // FN_NATIVE_DEC: the parts at their native widths (byte-identical)
           GemmArgs an{M, W.N, W.K, 0};
           struct { int n; } sa{W.nsegs};
