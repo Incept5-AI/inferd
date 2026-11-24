@@ -738,24 +738,64 @@ struct Scheduler {
   bool redundant_evict = knob::on(KN::SNAP_REDUNDANT);  // see redundant_victim
   // LRU order with agent sessions' latest snapshots after everything else (pinned contexts are never candidates).
   static uint64_t evict_key(const PrefixCache::Node& n) { return n.last_used + (n.sess ? 1ull << 62 : 0); }
+  // SNAP_KEEP_LIVE (fn-decode c43, default on; 0 = the old rule): a missing slot is taken, in order, from (1) a redundant
+  // snapshot, counting the one the caller is about to take at `keep` (its own shallower snapshot is then swapped out),
+  // (2) a consumed snapshot: one a running sequence restored from or prefilled past (its turn will snapshot deeper or
+  // donate its slot at the end), and only then (3) the least recently used chain's last snapshot, which an opportunistic
+  // request (a decode snapshot) never takes. Before, a sequence's snapshot_at marked its whole chain pending, so it could
+  // not drop its own redundant snapshot, and the fallback took an idle agent's only snapshot: on the Studio (64 x 16k,
+  // fnmiss g2 / fx1) 58 round-1 follow-ups admitted in one step took their prompt-end snapshots that way and 5 / 9 late
+  // arrivals re-prefilled 16.5k tokens each beside 63 decoders. Host-only: which state a restore reads never changes, only
+  // which snapshots stay cached.
+  bool keep_live = knob::on(KN::SNAP_KEEP_LIVE);
+  // Drop node r's snapshot (the node and its KV stay).
+  void drop_snapshot(int r) {
+    spill_chain(r);
+    auto& n = cache.nodes[r];
+    free_slots.push_back(n.snapshot);
+    n.snapshot = -1;
+    n.pe = 0;
+    n.gap_end = -1;
+    snapshot_count--;
+    adm_drop_slot++;
+    if (n.sess) {  // now on SSD only (Session::ssd), for every session that marked it (R06)
+      n.sess = 0;
+      for (auto& [name, se] : sessions)
+        if (se.node == r) se.node = -1;
+    }
+  }
+  // (2) above: a snapshot on a running sequence's path (its block is held by a sequence besides the trie), not a branch
+  // point (other chains may resume there), least recently used first.
+  int consumed_victim(int keep) {
+    int victim = -1;
+    uint64_t best = UINT64_MAX;
+    for (auto& [id, n] : cache.nodes)
+      if (n.snapshot >= 0 && !n.pin_snap && n.children <= 1 && block_ref[n.block] > 1 && id != keep &&
+          !pending_nodes.count(id) && evict_key(n) < best)
+        best = evict_key(n), victim = id;
+    return victim;
+  }
+  uint64_t stat_snap_refused = 0;  // opportunistic snapshots not taken (SNAP_KEEP_LIVE: only chains' last snapshots left)
   // Evict least-recently-used trie leaves until `blocks` blocks and `slots` slots are free.
   // `keep`: a node whose snapshot the caller is about to use (never the victim, nor its snapshot dropped).
-  bool evict(size_t blocks, size_t slots, int keep = -1) {
+  // opportunistic: the slot is for a decode snapshot; with SNAP_KEEP_LIVE it never takes a chain's last snapshot.
+  bool evict(size_t blocks, size_t slots, int keep = -1, bool opportunistic = false) {
     while (n_free < blocks || free_slots.size() < slots) {
       int victim = -1;
       uint64_t best = UINT64_MAX;
       bool need_slot = free_slots.size() < slots;
       if (need_slot && redundant_evict) {
         if (int r = redundant_victim(keep); r >= 0) {
-          spill_chain(r);
-          free_slots.push_back(cache.nodes[r].snapshot);
-          cache.nodes[r].snapshot = -1;
-          cache.nodes[r].pe = 0;
-          cache.nodes[r].gap_end = -1;
-          snapshot_count--;
-          adm_drop_slot++;
+          drop_snapshot(r);
           continue;
         }
+      }
+      if (need_slot && keep_live) {
+        if (int r = consumed_victim(keep); r >= 0) {
+          drop_snapshot(r);
+          continue;
+        }
+        if (opportunistic) { stat_snap_refused++; return false; }
       }
       for (auto& [id, n] : cache.nodes) {
         if (n.children || n.pin || id == keep || pending_nodes.count(id)) continue;
@@ -896,15 +936,18 @@ struct Scheduler {
       }
     int victim = -1;
     uint64_t best = UINT64_MAX;
-    for (auto& [id, n] : cache.nodes) {
-      if (n.snapshot < 0) continue;
+    auto walk_up = [&](const PrefixCache::Node& n) {
       for (int x = n.parent; x >= 0;) {
         auto& a = cache.nodes.at(x);
         if (a.children != 1) break;
         if (a.snapshot >= 0 && !a.pin_snap && !a.sess && !(keep_pe && a.pe) && !kept.count(x) && x != keep && !pending_nodes.count(x) && a.last_used < best) { best = a.last_used; victim = x; }
         x = a.parent;
       }
-    }
+    };
+    for (auto& [id, n] : cache.nodes)
+      if (n.snapshot >= 0) walk_up(n);
+    // SNAP_KEEP_LIVE: `keep` is about to hold a snapshot (snapshot_at), so the ones above it on its chain are redundant.
+    if (keep_live && keep >= 0 && cache.nodes.count(keep) && cache.nodes.at(keep).snapshot < 0) walk_up(cache.nodes.at(keep));
     return victim;
   }
   int keep_gap = knob::i(KN::SNAP_KEEP_GAP);
@@ -996,11 +1039,11 @@ struct Scheduler {
       }
     fprintf(stderr, "[%.3f s] adm-miss: id%llu P %d computed %d | trie match %d tokens (%d blocks), next block: %d cached "
             "children, best common prefix %d of %d (first diverging token at %d) | snapshots on the matched path %d, deepest at "
-            "%d, used %d | session %s | snapshots dropped so far: %llu inner, %llu with their leaf\n",
+            "%d, used %d | session %s | snapshots dropped so far: %llu inner, %llu with their leaf, %llu decode snapshots refused\n",
             std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(),
             (unsigned long long)s.req.id, P, s.computed, base, mb, kids, common, KV_BLOCK, kids ? base + common : base, nsnap,
             last_snap, best_depth * KV_BLOCK, s.req.session.empty() ? "-" : "yes",
-            (unsigned long long)adm_drop_slot, (unsigned long long)adm_drop_leaf);
+            (unsigned long long)adm_drop_slot, (unsigned long long)adm_drop_leaf, (unsigned long long)stat_snap_refused);
     if (kids && child_depth) fprintf(stderr, "  adm-miss: the diverging cached chain runs %d more blocks below\n", child_depth);
   }
   void admit(std::vector<std::pair<int, int>>& restores, std::vector<int>& zeros) {
@@ -1163,16 +1206,21 @@ struct Scheduler {
   // Enter s's blocks up to block-aligned position sa (where its slot's state now is) in the trie and snapshot there:
   // a copy into a free slot (snaps, encoded by the caller), or with donate the sequence's own slot (it is finishing).
   // Returns true when the slot was donated.
-  bool snapshot_at(Seq& s, int sa, std::vector<std::pair<int, int>>& snaps, bool donate = false) {
+  // opportunistic: a decode snapshot (evict()'s SNAP_KEEP_LIVE rule (3)).
+  bool snapshot_at(Seq& s, int sa, std::vector<std::pair<int, int>>& snaps, bool donate = false, bool opportunistic = false) {
     int nb = sa / KV_BLOCK, parent = -1;
     for (int i = 0; i < nb; i++) {
       int id = cache.find(parent, s.tokens.data() + i * KV_BLOCK);
-      if (id < 0) {
+      const bool fresh = id < 0;
+      if (fresh) {
         id = cache.insert(parent, s.tokens.data() + i * KV_BLOCK, s.blocks[i]);
         block_ref[s.blocks[i]]++;
       }
       cache.nodes[id].last_used = ++clock;
-      if (!donate) pending_nodes.insert(id);  // its KV / snapshot is written by this step's command buffer (Codex R01)
+      // Its KV / snapshot is written by this step's command buffer (Codex R01). SNAP_KEEP_LIVE: only the nodes this call
+      // enters and the one it snapshots; the chain above them was written by earlier steps (or is pending already), so
+      // the sequence may drop its own shallower snapshots to make room.
+      if (!donate && (!keep_live || fresh || i + 1 == nb)) pending_nodes.insert(id);
       parent = id;
     }
     if (parent < 0) return false;
@@ -1189,7 +1237,7 @@ struct Scheduler {
       mark_session(s, parent, nb);
       return true;
     }
-    if (free_slots.empty() && !evict(0, 1, parent)) return false;
+    if (free_slots.empty() && !evict(0, 1, parent, opportunistic)) return false;
     if (!cache.nodes.count(parent)) return false;  // evicted while making room
     node.snapshot = free_slots.back();
     free_slots.pop_back();
@@ -1612,7 +1660,7 @@ struct Scheduler {
       if (r.snap_due) {
         r.snap_due = false;
         if (r.computed % KV_BLOCK == 0 && (int)r.tokens.size() == r.computed + 1) {
-          snapshot_at(r, r.computed, gsnaps);
+          snapshot_at(r, r.computed, gsnaps, false, /*opportunistic=*/true);
           r.last_snap = r.computed;
         }
       }

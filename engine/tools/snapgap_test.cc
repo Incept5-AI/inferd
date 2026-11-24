@@ -31,9 +31,9 @@ static int fails = 0, total = 0;
 #define CHECK(c, ...) do { total++; if (!(c)) { fails++; printf("FAIL (line %d): ", __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
 
 // ---- the scripted conversation: token values carry their script key (tok / kKeySpan) ----
-constexpr int kVocab = 65536, kKeySpan = 8192, kStop = kVocab - 1;  // key 7 is reserved for the stop token
+constexpr int kVocab = 65536, kKeySpan = 256, kStop = kVocab - 1;  // key 255 is reserved for the stop token
 static std::map<int, std::vector<int>> g_scripts;                   // key -> tokens at absolute positions
-static int tok(int key, int p) { return key * kKeySpan + 1 + (p * 131 + key * 7919) % 8000; }
+static int tok(int key, int p) { return key * kKeySpan + 1 + (p * 131 + key * 7919) % 250; }
 static void extend(std::vector<int>& v, int key, int upto) { for (int p = (int)v.size(); p < upto; p++) v.push_back(tok(key, p)); }
 
 // ---- stub backend ----
@@ -77,8 +77,8 @@ struct StubModel final : Model {
   std::vector<uint16_t> logits;
   std::vector<int> pred, out_base, commit, emit;
   std::string err;
-  StubModel(int slots, int blocks) {
-    cap.max_tokens = 4096, cap.max_seqs = 8, cap.n_slots = slots, cap.n_blocks = blocks, cap.max_blocks = 128;
+  StubModel(int slots, int blocks, int max_seqs = 8) {
+    cap.max_tokens = 4096, cap.max_seqs = max_seqs, cap.n_slots = slots, cap.n_blocks = blocks, cap.max_blocks = 128;
     state.resize(slots);
     core::CacheSpec kv;
     kv.name = "L0.k", kv.pool = 0, kv.row_elems = 8;
@@ -281,9 +281,87 @@ static int scenario(int keep_gap, bool exact, int slots, bool with_c) {
   return resume;
 }
 
+// ---- Fleet (fn-decode §33, Mechanism B): N agents with unique long prompts primed at once, then rounds of follow-ups ----
+// Mirrors quick64 at 64 x 16k on the Studio (scaled down): every agent's prompt is its own (a nonce at the start), all N
+// are submitted together, prefill runs in step_tokens chunks while the agents that finished their prompt decode beside
+// it (primes arriving while others decode), each turn's reply ends at max_tokens ("length", so a finish lands on a
+// block boundary only for some agents and donation is not guaranteed), and slots = N running + `snaps` snapshot slots
+// (the server's max_running + snapshots). Each follow-up = the previous turn's prompt + its reply + new tokens (exact,
+// as with INFERD_GEN_IDS=1). A follow-up "misses" when it resumes before its previous turn's prompt-end snapshot point:
+// on the Studio that was a ~16k re-prefill beside 63 decoders.
+struct FleetResult { int misses = 0, followups = 0, worst_gap = 0; unsigned long long drop_inner = 0, drop_leaf = 0; };
+static int g_prime_mode = 0;  // 0: every prime reply 64 tokens (quick64); 1: 8-64 tokens (early finishers)
+static int prime_len(int i) { return g_prime_mode ? 8 + (i * 23) % 57 : 64; }
+static FleetResult fleet(int n, int snaps, int rounds, int step_tokens, const char* label, bool verbose = false, int late = 0,
+                         int late_steps = 1) {
+  printf("\n== fleet %s: %d agents, %d running + %d snapshot slots, step %d tokens, %d follow-up rounds, %d late by %d steps ==\n",
+         label, n, n, snaps, step_tokens, rounds, late, late_steps);
+  g_prime_mode = getenv("FLEET_PRIME") ? atoi(getenv("FLEET_PRIME")) : 0;
+  if (getenv("FLEET_SNAP_GEN")) setenv("SNAP_GEN", getenv("FLEET_SNAP_GEN"), 1);
+  StubModel m(n + snaps, 8192, n);
+  StubBackend be;
+  Scheduler sc(m, be, /*max_running=*/n, step_tokens);
+  g_scripts.clear();
+  std::map<uint64_t, Done> done;
+  std::map<uint64_t, std::vector<int>> gen;
+  sc.emit = [&](const Event& e) {
+    auto& g = gen[e.id];
+    g.insert(g.end(), e.tokens.begin(), e.tokens.end());
+    if (e.done) done[e.id] = {e.cached_tokens, e.completion_tokens, e.reason};
+  };
+  std::vector<std::vector<int>> conv(n);  // agent i's conversation so far (prompt + reply of its last turn)
+  std::vector<int> pe(n, 0);              // its last turn's prompt-end snapshot point
+  FleetResult res;
+  for (int k = 0; k <= rounds; k++) {
+    std::vector<uint64_t> ids(n);
+    std::vector<Request> reqs(n);
+    for (int i = 0; i < n; i++) {
+      const int key = 1 + i + n * k;
+      std::vector<int> p = conv[i];
+      const int add = k == 0 ? 520 + (i * 37) % 64 : 40 + (i * 13) % 24;  // primes 520-583 tokens, new turns 40-63
+      extend(p, key, (int)p.size() + add);
+      std::vector<int> script = p;
+      extend(script, key, (int)p.size() + 400);
+      g_scripts[key] = script;
+      Request r = req(ids[i] = 1000 * (k + 1) + i, p);
+      r.max_tokens = k == 0 ? prime_len(i) : 48 + (i * 29) % 80;  // replies cut by max_tokens
+      reqs[i] = r;
+      conv[i] = p;
+    }
+    // Follow-ups: the last `late` agents' requests arrive `late_steps` steps after the others (HTTP stragglers: on the
+    // Studio 58 of 64 were admitted in one step and 5 the step after, once the 58 had taken their prompt-end snapshots).
+    const int n_late = k > 0 ? late : 0;
+    for (int i = 0; i < n - n_late; i++) sc.submit(reqs[i]);
+    for (int s = 0; s < late_steps && n_late; s++) { sc.step(); invariants(sc, m, label); }
+    for (int i = n - n_late; i < n; i++) sc.submit(reqs[i]);
+    run_to_idle(sc, m, label);
+    int rmiss = 0, rworst = 0;
+    for (int i = 0; i < n; i++) {
+      const Done& d = done[ids[i]];
+      CHECK(d.reason == "length", "%s: round %d agent %d finished with %s", label, k, i, d.reason.c_str());
+      if (k > 0) {
+        res.followups++;
+        const int gap = pe[i] - d.cached;
+        if (gap > 0) {
+          rmiss++, rworst = std::max(rworst, (int)conv[i].size() - d.cached);
+          if (verbose) printf("  round %d agent %d: resumed at %d, previous prompt end %d (recomputed %zu)\n", k, i, d.cached, pe[i],
+                              conv[i].size() - d.cached);
+        }
+      }
+      pe[i] = ((int)conv[i].size() - 16) / KV_BLOCK * KV_BLOCK;
+      conv[i].insert(conv[i].end(), gen[ids[i]].begin(), gen[ids[i]].end());
+    }
+    printf("  %s %d: %d of %d agents missed their cached context (largest re-prefill %d tokens); dropped so far %llu inner, %llu with their leaf\n",
+           k ? "round" : "prime", k, rmiss, k ? n : 0, rworst, (unsigned long long)sc.adm_drop_slot, (unsigned long long)sc.adm_drop_leaf);
+    res.misses += rmiss, res.worst_gap = std::max(res.worst_gap, rworst);
+  }
+  res.drop_inner = sc.adm_drop_slot, res.drop_leaf = sc.adm_drop_leaf;
+  return res;
+}
+
 int main() {
   // Only the knobs this test sets: the rest at their registry defaults.
-  for (const char* k : {"SNAP_KEEP_GAP", "SNAP_KEEP_PE", "SNAP_REDUNDANT", "SNAP_GEN", "SNAP_GEN_FORCE", "SNAP_BRANCH_MIN",
+  for (const char* k : {"SNAP_KEEP_GAP", "SNAP_KEEP_PE", "SNAP_KEEP_LIVE", "SNAP_REDUNDANT", "SNAP_GEN", "SNAP_GEN_FORCE", "SNAP_BRANCH_MIN",
                         "MID_SNAP", "FANOUT_MIN", "PREFIX_ANY", "INFERD_DEBUG", "SPILL_DIR", "EVICT_BATCH", "ADMIT_RESERVE"})
     unsetenv(k);
 
@@ -301,6 +379,36 @@ int main() {
   const int t_off_exact = scenario(0, true, 4, false);
   const int t_on_exact = scenario(64, true, 4, false);
   printf("\n4 slots (recorded): trimmed =0: %d, =64: %d | exact =0: %d, =64: %d\n", t_off_trim, t_on_trim, t_off_exact, t_on_exact);
+
+  // Fleet (Mechanism B): with as many snapshot slots as the Studio gives 64 agents (128 for 64 running), every follow-up
+  // must find its own chain's snapshot. Several prefill chunk sizes change who primes beside whom.
+  for (int st : {128, 256, 512, 1024})
+  for (int late : {0, 6}) {
+    char lab[64];
+    snprintf(lab, sizeof lab, "64 agents, step %d, %d late", st, late);
+    FleetResult f = fleet(64, 128, 2, st, lab, getenv("FLEET_VERBOSE") != nullptr, late);
+    CHECK(f.misses == 0, "%s: %d of %d follow-ups missed their cached context (largest re-prefill %d)", lab, f.misses, f.followups, f.worst_gap);
+  }
+  // The bug, reproduced: the old eviction rule (SNAP_KEEP_LIVE=0) loses late arrivals' chains.
+  {
+    setenv("SNAP_KEEP_LIVE", "0", 1);
+    FleetResult f = fleet(64, 128, 2, 1024, "64 agents, step 1024, 6 late, SNAP_KEEP_LIVE=0", false, 6);
+    unsetenv("SNAP_KEEP_LIVE");
+    CHECK(f.misses > 0, "SNAP_KEEP_LIVE=0: expected the old rule to miss (got %d of %d)", f.misses, f.followups);
+  }
+  for (int ls : {2, 3}) {
+    char lab[64];
+    snprintf(lab, sizeof lab, "64 agents, step 1024, 6 late by %d steps", ls);
+    FleetResult f = fleet(64, 128, 2, 1024, lab, false, 6, ls);
+    CHECK(f.misses == 0, "%s: %d of %d follow-ups missed", lab, f.misses, f.followups);
+  }
+  // Recorded, not asserted: fewer snapshot slots than agents (the Studio's 160 agents have 128 + 160 slots).
+  for (int st : {256, 1024}) {
+    char lab[64];
+    snprintf(lab, sizeof lab, "80 agents, 64 snapshot slots, step %d", st);
+    FleetResult f = fleet(80, 64, 2, st, lab, getenv("FLEET_VERBOSE") != nullptr);
+    printf("  recorded: %s: %d of %d follow-ups missed (largest re-prefill %d)\n", lab, f.misses, f.followups, f.worst_gap);
+  }
 
   printf("14 slots: resume positions: trimmed follow-up  SNAP_KEEP_GAP=0: %d, =64: %d | exact follow-up  =0: %d, =64: %d\n",
          off_trim, on_trim, off_exact, on_exact);
