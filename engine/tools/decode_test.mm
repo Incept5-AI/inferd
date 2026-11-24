@@ -64,11 +64,17 @@ int main(int argc, char** argv) {
     double t0 = now();
     Checkpoint ck(argv[2]);
     if (mode == "check") {
+      // An unreadable tokens file left B and T uninitialised and died in std::vector (length_error, rc 134) with no
+      // message: IDEAS #103 (a driver passed the output path as the tokens file). Check the header and every id.
       std::ifstream f(argv[3]);
-      int B, T;
-      f >> B >> T;
+      if (!f) { fprintf(stderr, "check: cannot read tokens file %s\n", argv[3]); return 1; }
+      int B = 0, T = 0;
+      if (!(f >> B >> T) || B <= 0 || T <= 0 || (int64_t)B * T > (1 << 28)) {
+        fprintf(stderr, "check: %s: header must be \"B T\" (positive, B * T <= 2^28)\n", argv[3]);
+        return 1;
+      }
       std::vector<std::vector<int>> toks(B, std::vector<int>(T));
-      for (auto& r : toks) for (auto& v : r) f >> v;
+      for (auto& r : toks) for (auto& v : r) if (!(f >> v)) { fprintf(stderr, "check: %s: fewer than B x T token ids\n", argv[3]); return 1; }
       // chunk "a" or "a,b": first step a tokens, then b per step
       int first = argc > 5 ? atoi(argv[5]) : 1, chunk = first;
       if (argc > 5 && strchr(argv[5], ',')) chunk = atoi(strchr(argv[5], ',') + 1);
