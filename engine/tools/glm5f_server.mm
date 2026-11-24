@@ -424,7 +424,7 @@ int main(int argc, char** argv) {
             std::vector<G5Engine::Work> W2{{pf->slot, pos, pf->prompt.data() + pos, n}};
             std::vector<Req*> who2{pf};
             if (snap_chunk && n > 0 && pos + n == (int)pf->prompt.size()) snap_before(pf->slot, pf->prompt, pos);
-            // G5_CLASS_PACK=1 (opt-in): the chunk step also takes other prefilling requests' chunks, in turn order, each
+            // G5_CLASS_PACK=1 (default; 0 = one request's chunk a step): the chunk step also takes other prefilling requests' chunks, in turn order, each
             // cut exactly as when its request is alone (min(left, prefill_rows), its own positions), each > 64 rows, and
             // within prefill_rows. Alone, a chunk of <= 64 rows takes the decode-sized routes (LatentMqaDecode, GPU MoE,
             // the "small" mHC / router, qmm bm32 / qmvf); packed it would take the prefill routes: other bits. Above 64
