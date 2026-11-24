@@ -113,6 +113,8 @@ struct PrefixCache {
     int pin_snap = 0;  // pinned contexts ending here: the snapshot is never dropped
     int sess = 0;      // the latest snapshot of an agent session: evicted after unmarked prefixes
     int pe = 0;        // SNAP_KEEP_PE: the newest prompt-end snapshot on its chain (kept from redundant eviction)
+    int depth = 0;     // blocks from the root, this one included
+    int gap_end = -1;  // SNAP_KEEP_GAP: this snapshot lies within K tokens before the end (token position) of a turn
   };
   std::unordered_map<int, Node> nodes;
   std::unordered_map<uint64_t, std::vector<int>> index;  // hash(parent, tokens) -> node ids
@@ -135,6 +137,7 @@ struct PrefixCache {
   int insert(int parent, const int* t, int block) {
     int id = next_id++;
     nodes[id] = Node{parent, std::vector<int>(t, t + KV_BLOCK), block};
+    nodes[id].depth = parent >= 0 ? nodes[parent].depth + 1 : 1;
     index[key(parent, t)].push_back(id);
     if (parent >= 0) nodes[parent].children++;
     return id;
@@ -748,6 +751,7 @@ struct Scheduler {
           free_slots.push_back(cache.nodes[r].snapshot);
           cache.nodes[r].snapshot = -1;
           cache.nodes[r].pe = 0;
+          cache.nodes[r].gap_end = -1;
           snapshot_count--;
           adm_drop_slot++;
           continue;
@@ -775,6 +779,7 @@ struct Scheduler {
         snapshot_count--;
         adm_drop_slot++;
         cache.nodes[victim].pe = 0;
+        cache.nodes[victim].gap_end = -1;
         if (cache.nodes[victim].sess) {  // now on SSD only (Session::ssd), for every session that marked it (R06)
           cache.nodes[victim].sess = 0;
           for (auto& [name, se] : sessions)
@@ -877,6 +882,18 @@ struct Scheduler {
   // LRU over leaves took agents' newest snapshots (leaves) while their older inner ones survived, so follow-ups
   // resumed from the document's end. Branch points (2+ children) are never redundant: other agents share them.
   int redundant_victim(int keep) {
+    // SNAP_KEEP_GAP: below a snapshot taken within K tokens of its turn's end, the newest snapshot at least K tokens
+    // before that end is the chain's resume point for a follow-up that leaves the chain near the reply's end: kept.
+    std::unordered_set<int> kept;
+    if (keep_gap > 0)
+      for (auto& [id, n] : cache.nodes) {
+        if (n.snapshot < 0 || n.gap_end < 0) continue;
+        for (int x = n.parent; x >= 0;) {
+          auto& a = cache.nodes.at(x);
+          if (a.snapshot >= 0 && a.depth * KV_BLOCK <= n.gap_end - keep_gap) { kept.insert(x); break; }
+          x = a.parent;
+        }
+      }
     int victim = -1;
     uint64_t best = UINT64_MAX;
     for (auto& [id, n] : cache.nodes) {
@@ -884,11 +901,23 @@ struct Scheduler {
       for (int x = n.parent; x >= 0;) {
         auto& a = cache.nodes.at(x);
         if (a.children != 1) break;
-        if (a.snapshot >= 0 && !a.pin_snap && !a.sess && !(keep_pe && a.pe) && x != keep && !pending_nodes.count(x) && a.last_used < best) { best = a.last_used; victim = x; }
+        if (a.snapshot >= 0 && !a.pin_snap && !a.sess && !(keep_pe && a.pe) && !kept.count(x) && x != keep && !pending_nodes.count(x) && a.last_used < best) { best = a.last_used; victim = x; }
         x = a.parent;
       }
     }
     return victim;
+  }
+  int keep_gap = knob::i(KN::SNAP_KEEP_GAP);
+  // SNAP_KEEP_GAP: a finished turn (end = e tokens) marks the deepest snapshot on its chain that lies within K of e.
+  void mark_gap(const Seq& s, int e) {
+    int mark = -1;
+    for (int i = 0, parent = -1; i < e / KV_BLOCK; i++) {
+      const int id = cache.find(parent, s.tokens.data() + i * KV_BLOCK);
+      if (id < 0) break;
+      if (cache.nodes[id].snapshot >= 0 && (i + 1) * KV_BLOCK > e - keep_gap) mark = id;
+      parent = id;
+    }
+    if (mark >= 0) cache.nodes[mark].gap_end = e;
   }
 
   int admit_reserve = (int)knob::strict(KN::ADMIT_RESERVE);  // generated tokens to budget per turn
@@ -1539,6 +1568,7 @@ struct Scheduler {
       std::vector<std::pair<int, int>> none;
       donated = snapshot_at(s, s.computed, none, true);
     }
+    if (keep_gap > 0 && (reason == "stop" || reason == "length") && s.decoding()) mark_gap(s, s.computed);
     for (int b : s.blocks) unref_block(b);
     if (!donated) free_slots.push_back(s.slot);
     running.erase(running.begin() + i);
