@@ -1020,7 +1020,10 @@ struct Scheduler {
         drop_snapshot(id, /*spill=*/false), dropped++, stat_tail_dropped++;  // never resumable: not worth the SSD tier
       parent = id;
     }
-    if (s.computed > s.stable_end) {
+    // Short: a snapshot could have been taken past stable_end. Snapshots sit only where every computed position holds a
+    // delivered token (min(computed, tokens - 1)); verify rows computed past the last delivered token (MTP at a length
+    // cut) are not a short tail (eng-c44 t1 logged 117 such "short tails" against serve.py's 30 trims).
+    if (std::min(s.computed, (int)s.tokens.size() - 1) > s.stable_end) {
       stat_tail_short++;
       deepest = deepest_snapshot(s, s.stable_end);
       if (deepest >= 0 && !s.req.session.empty()) mark_session(s, deepest, cache.nodes.at(deepest).depth);
