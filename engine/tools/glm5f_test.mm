@@ -321,6 +321,8 @@ int main(int argc, char** argv) {
       Glm5Flash m(g, ck);
       G5Engine eng(m, maxB, (maxT + 255) / 256 * 256, maxB * chunk);
       printf("engine resident: %d layers, %.1f GiB\n", eng.NL, g.dev.currentAllocatedSize / 1073741824.0);
+      if (!g.resident)  // IDEAS #104: glm5f_server runs under RESIDENCY=1; without it pfbench is ~2.2x slower and its shares wrong
+        fprintf(stderr, "pfbench: WARNING: RESIDENCY is off; the server runs with RESIDENCY=1 (IDEAS #104): numbers will not match served prefill\n");
       std::mt19937 rng(1234);
       // G5_PF_TOKS=file (tokens.txt format "B T" then rows): real tokens instead of random ones, sequence G5_PF_SEQ (0)
       // for every row b, offset by b * 997 so rows differ; the warm-up keeps random tokens. Random tokens spread the MoE
