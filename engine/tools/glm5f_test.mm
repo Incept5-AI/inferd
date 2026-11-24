@@ -322,9 +322,23 @@ int main(int argc, char** argv) {
       G5Engine eng(m, maxB, (maxT + 255) / 256 * 256, maxB * chunk);
       printf("engine resident: %d layers, %.1f GiB\n", eng.NL, g.dev.currentAllocatedSize / 1073741824.0);
       std::mt19937 rng(1234);
+      // G5_PF_TOKS=file (tokens.txt format "B T" then rows): real tokens instead of random ones, sequence G5_PF_SEQ (0)
+      // for every row b, offset by b * 997 so rows differ; the warm-up keeps random tokens. Random tokens spread the MoE
+      // routing evenly over all experts, which real text does not (24 Nov: 654 random vs 1,446 served tok/s at 16k).
+      std::vector<int> real;
+      if (const char* tf = getenv("G5_PF_TOKS")) {
+        std::ifstream f(tf); int nb, nt; f >> nb >> nt;
+        const int want = getenv("G5_PF_SEQ") ? atoi(getenv("G5_PF_SEQ")) : 0;
+        std::vector<int> row(nt);
+        for (int b = 0; b < nb; b++) { for (auto& v : row) f >> v; if (b == want) real = row; }
+        fprintf(stderr, "pfbench: real tokens from %s seq %d (%zu)\n", tf, want, real.size());
+      }
+      bool use_real = false;
       auto one = [&](int B, int T) {
         std::vector<std::vector<int>> toks(B, std::vector<int>(T));
         for (auto& r : toks) for (auto& v : r) v = 1000 + (int)(rng() % 99000);
+        if (use_real && !real.empty())
+          for (int b = 0; b < B; b++) for (int t = 0; t < T; t++) toks[b][t] = real[((size_t)b * 997 + t) % real.size()];
         for (int b = 0; b < B; b++) eng.reset_slot(b);
         m.prof.clear();
         double t0 = now();
@@ -337,6 +351,7 @@ int main(int argc, char** argv) {
         return now() - t0;
       };
       one(1, 1024);
+      use_real = true;
       // G5_SKIPS="-;kda;attn,idx;...": repeat every run per skip set (G5Engine::on; "-" = nothing skipped)
       std::vector<std::string> sets{getenv("G5_SKIP") ? getenv("G5_SKIP") : "-"};
       if (getenv("G5_SKIPS")) { sets.clear(); std::string a = getenv("G5_SKIPS");
