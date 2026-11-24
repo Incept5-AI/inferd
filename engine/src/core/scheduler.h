@@ -915,6 +915,7 @@ struct Scheduler {
       const int id = cache.find(parent, s.tokens.data() + i * KV_BLOCK);
       if (id < 0) break;
       if (cache.nodes[id].snapshot >= 0 && (i + 1) * KV_BLOCK > e - keep_gap) mark = id;
+      cache.nodes[id].gap_end = -1;  // one mark per chain, the newest turn's: older turn ends stay evictable
       parent = id;
     }
     if (mark >= 0) cache.nodes[mark].gap_end = e;
