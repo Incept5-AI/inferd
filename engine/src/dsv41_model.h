@@ -126,8 +126,21 @@ inline void ds_rowst_report() {
     printf("  wt %d N %6d K %5d T %d: %ld calls, %ld differ, %ld bytes differ\n", std::get<0>(k), std::get<1>(k), std::get<2>(k),
            std::get<3>(k), v[0], v[1], v[2]);
 }
+// Knock-outs (timing only: the output is garbage): ds_gen --kos sets this to ",a,b," between timed runs. Items: "dense"
+// (every ds_rows_run call), "NxK" (that shape), "x" (the routed experts' gather GEMVs). Empty (always, outside
+// ds_gen --kos): nothing is skipped.
+inline std::string ds_ko;
+inline bool ds_ko_hit(const char* item) { return !ds_ko.empty() && ds_ko.find(std::string(",") + item + ",") != std::string::npos; }
+inline bool ds_ko_shape(int N, int K) {
+  if (ds_ko.empty()) return false;
+  if (ds_ko_hit("dense")) return true;
+  char b[32];
+  snprintf(b, sizeof b, "%dx%d", N, K);
+  return ds_ko_hit(b);
+}
 inline void ds_rows_run(Gpu& g, Enc& e, int wt, const BufRef& W, const BufRef& S, const BufRef& x, int ldx, const BufRef& y,
                         int ldy, int N, int K, int T, bool f32, int Z = 1, long xz = 0, long wz = 0, long sz = 0, long yz = 0) {
+  if (!ds_ko.empty() && ds_ko_shape(N, K)) return;
   static const int nc1 = knob::i(KN::DS_ROWS_NC);  // one-row calls: columns a lane group (2 or 4; else ds_rows)
   static const char* const wtn[3] = {"mx8", "bf16", "m8b"};  // wt 2: MXFP8 codes of a bf16 tensor, bf16 arithmetic
   if (T == 1 && wt != 2 && (nc1 == 2 || nc1 == 4)) {
@@ -407,6 +420,7 @@ inline void ds_run_lin(Gpu& g, Enc& e, const BufRef& x, const DsLin& l, const Bu
 // x rows have stride ldx; y rows stride N. Decode-sized MoE: each expert usually serves one row.
 inline void mx_gather_qmv(Gpu& g, Enc& e, const BufRef& x, int ldx, const MxExperts& W, const BufRef& lhs, const BufRef& rhs,
                           const BufRef& y, int B, const BufRef& dummy) {
+  if (!ds_ko.empty() && ds_ko_hit("x")) return;
   char name[128];
   const bool fast = route::RoutePolicy::mx_qmv_fast(W.N, W.K, W.bits);
   static const int gq = knob::i(KN::DS_GQMV);  // ds_gqmv: MLX's arithmetic, loads first (RPS * 10 + NSG; 1 = 42)

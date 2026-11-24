@@ -24,6 +24,7 @@ int main(int argc, char** argv) {
   @autoreleasepool {
     int C = 512, N = 16, Tmax = 0, nseq = 1, tail = 0, dk = -1, dbench = 0;
     bool pair = false, all = false;
+    std::string kos;  // --kos "set;set;...": after the plain decode, knock-out timing (Dsv41 ds_ko; output garbage)
     for (int i = 5; i < argc; i++) {
       std::string a = argv[i];
       if (a == "--chunk" && i + 1 < argc) C = atoi(argv[++i]);
@@ -35,6 +36,7 @@ int main(int argc, char** argv) {
       else if (a == "--draft" && i + 1 < argc) dk = atoi(argv[++i]);
       else if (a == "--nseq" && i + 1 < argc) nseq = atoi(argv[++i]);
       else if (a == "--all") all = true;
+      else if (a == "--kos" && i + 1 < argc) kos = argv[++i];
     }
     std::ifstream tf(argv[2]);
     int B, T;
@@ -51,7 +53,9 @@ int main(int argc, char** argv) {
     std::unique_ptr<DsDraft> dr;
     if (dk >= 0) { dr = std::make_unique<DsDraft>(m); dr->load(); if (nseq != 1) { fprintf(stderr, "--draft: one sequence\n"); return 1; } }
     std::vector<DsSeq> seqs(nseq);
-    for (auto& s : seqs) { m.init_seq(s, T + N + 16); if (dr) dr->init_seq(s); }
+    int kocap = 0;  // --kos: room for every set's steps (KO_STEPS + 4 each)
+    if (!kos.empty()) kocap = (int)(std::count(kos.begin(), kos.end(), ';') + 1) * ((getenv("KO_STEPS") ? atoi(getenv("KO_STEPS")) : 64) + 4);
+    for (auto& s : seqs) { m.init_seq(s, T + N + 16 + kocap); if (dr) dr->init_seq(s); }
     std::vector<float> logits((size_t)nseq * m.V);
     const double t1 = CFAbsoluteTimeGetCurrent();
     std::vector<float> tl, al(all ? (size_t)T * m.V : 0);
@@ -219,6 +223,23 @@ int main(int argc, char** argv) {
     }
     const double td = CFAbsoluteTimeGetCurrent() - t2;
     printf("decode %d steps x %d sequences: %.2f s (%.1f tok/s per sequence, %.1f tok/s total)\n", N, nseq, td, N / td, N * nseq / td);
+    if (!kos.empty() && nseq == 1 && N > 0) {  // knock-outs: each set times KO_STEPS one-row steps fed the plain tokens
+      const int ks = getenv("KO_STEPS") ? atoi(getenv("KO_STEPS")) : 64;
+      std::vector<float> lg(m.V);
+      size_t at = 0;
+      for (size_t a = 0, b; a <= kos.size(); a = b + 1) {
+        b = kos.find(';', a); if (b == std::string::npos) b = kos.size();
+        const std::string set = kos.substr(a, b - a);
+        ds_ko = set == "-" || set.empty() ? "" : "," + set + ",";
+        for (int w = 0; w < 4; w++) { std::vector<Dsv41::Item> it{{&seqs[0], {out[0][at++ % out[0].size()]}}}; m.step(it, lg.data()); }
+        const double k0 = CFAbsoluteTimeGetCurrent();
+        for (int k = 0; k < ks; k++) { std::vector<Dsv41::Item> it{{&seqs[0], {out[0][at++ % out[0].size()]}}}; m.step(it, lg.data()); }
+        const double kt = CFAbsoluteTimeGetCurrent() - k0;
+        printf("ko %-40s %d steps: %.3f ms a step (pos %d)\n", set.c_str(), ks, kt / ks * 1e3, seqs[0].pos);
+        fflush(stdout);
+      }
+      ds_ko.clear();
+    }
     for (int s = 0; s < nseq; s++) {
       printf("seq %d:", s);
       for (int v : out[s]) printf(" %d", v);
