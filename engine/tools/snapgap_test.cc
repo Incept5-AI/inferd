@@ -21,6 +21,7 @@
 // Every run, after every step: slot accounting (free + snapshots + running == slots, every slot id exactly once,
 // snapshot_count right) and slot contents. 4-slot runs (A and B only) are printed, not asserted: see main().
 //   clang++ -std=c++20 -g -O1 -fsanitize=address,undefined -Isrc tools/snapgap_test.cc -o build/snapgap_test && build/snapgap_test
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -34,7 +35,9 @@ static int fails = 0, total = 0;
 #define CHECK(c, ...) do { total++; if (!(c)) { fails++; printf("FAIL (line %d): ", __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
 
 // ---- the scripted conversation: token values carry their script key (tok / kKeySpan) ----
-constexpr int kVocab = 65536, kKeySpan = 256, kStop = kVocab - 1;  // key 255 is reserved for the stop token
+constexpr int kVocab = 131072, kKeySpan = 256, kStop = kVocab - 1;  // key 511 is reserved for the stop token
+constexpr int kWs = 252;  // a key's whitespace token (key * kKeySpan + kWs; tok() never makes it): SNAP_TAIL cases
+static int ws_tok(int key) { return key * kKeySpan + kWs; }
 static std::map<int, std::vector<int>> g_scripts;                   // key -> tokens at absolute positions
 static int tok(int key, int p) { return key * kKeySpan + 1 + (p * 131 + key * 7919) % 250; }
 static void extend(std::vector<int>& v, int key, int upto) { for (int p = (int)v.size(); p < upto; p++) v.push_back(tok(key, p)); }
@@ -78,6 +81,7 @@ struct StubModel final : Model {
   std::vector<std::vector<int>> state;  // per slot: the tokens folded into it
   core::StepHost h;                     // the planned step (copied at set_batch)
   std::vector<uint16_t> logits;
+  std::vector<size_t> hot;  // the logits set to 1.0 last step (cleared instead of zeroing rows x vocab every step)
   std::vector<int> pred, out_base, commit, emit;
   std::string err;
   StubModel(int slots, int blocks, int max_seqs = 8) {
@@ -110,7 +114,9 @@ struct StubModel final : Model {
   int set_batch(const core::StepHost& sh) override {
     h = sh;
     const int S = h.S(), n_out = (int)h.logit_rows.size();
-    logits.assign((size_t)n_out * kVocab, 0);
+    if (logits.size() < (size_t)n_out * kVocab) logits.resize((size_t)n_out * kVocab, 0);
+    for (size_t ix : hot) logits[ix] = 0;
+    hot.clear();
     pred.assign(n_out, 0), out_base.assign(S, 0), commit.assign(S, 0), emit.assign((size_t)S * kMaxBlock, 0);
     for (int o = 0; o < n_out; o++) {
       const int r = h.logit_rows[o], t = h.tokens[r], p = h.row_pos[r];
@@ -121,6 +127,7 @@ struct StubModel final : Model {
       else if (p + 1 < (int)it->second.size()) next = it->second[p + 1];
       pred[o] = next;
       logits[(size_t)o * kVocab + next] = 0x3F80;  // bf16 1.0; every other logit 0
+      hot.push_back((size_t)o * kVocab + next);
     }
     return h.T();
   }
@@ -222,13 +229,24 @@ constexpr int P_B = 700, E_B = 1024;
 constexpr int kNew = 100, kTrimmed = 2;
 
 // One fresh Scheduler: A's turn, (C's turn,) B's turn, then A's follow-up. Returns the follow-up's resume position.
-static int scenario(int keep_gap, bool exact, int slots, bool with_c) {
+// tail (SNAP_TAIL, fn-decode c44): A's reply ends in `tail` whitespace tokens before E (ws_tok), its request is flagged
+// tail_trim and the scheduler has the whitespace classes; a trimmed follow-up then drops exactly those tokens.
+// e_a: where A's reply ends (default E_A, a block boundary: its slot is donated there unless SNAP_TAIL refuses).
+static int scenario(int keep_gap, bool exact, int slots, bool with_c, int tail = 0, int e_a = E_A) {
   setenv("SNAP_KEEP_GAP", std::to_string(keep_gap).c_str(), 1);
-  printf("\n== %d slots%s, SNAP_KEEP_GAP=%d, follow-up %s ==\n", slots, with_c ? ", agents A, C, B" : ", agents A, B", keep_gap,
-         exact ? "extends the full reply exactly" : "drops the reply's last 2 tokens (template |trim)");
+  const int kTrimmedHere = tail ? tail : kTrimmed;
+  printf("\n== %d slots%s, SNAP_KEEP_GAP=%d, follow-up %s%s, A's reply ends at %d ==\n", slots, with_c ? ", agents A, C, B" : ", agents A, B",
+         keep_gap, exact ? "extends the full reply exactly" : "drops the reply's last tokens (template |trim): ",
+         exact ? "" : std::to_string(kTrimmedHere).c_str(), e_a);
+  if (tail) printf("   tail_trim: the last %d tokens of A's reply are whitespace (SNAP_TAIL=%s)\n", tail,
+                   getenv("SNAP_TAIL") ? getenv("SNAP_TAIL") : "default");
   StubModel m(slots, 256);
   StubBackend be;
   Scheduler sc(m, be, /*max_running=*/4, /*step_tokens=*/512);
+  if (tail) {
+    sc.tail_class.assign(kVocab, 0);
+    sc.tail_class[ws_tok(kA)] = 3;
+  }
   CHECK(sc.keep_gap == keep_gap && !sc.stateless && sc.redundant_evict && sc.snap_gen == 128, "scheduler knobs as set");
   std::map<uint64_t, Done> done;
   sc.emit = [&](const Event& e) {
@@ -237,13 +255,18 @@ static int scenario(int keep_gap, bool exact, int slots, bool with_c) {
 
   // 1-2. Agent A: prompt, reply to 1,600 (a block boundary), then the stop token.
   std::vector<int> a;
-  extend(a, kA, E_A);
+  extend(a, kA, e_a);
+  for (int i = 0; i < tail; i++) a[e_a - 1 - i] = ws_tok(kA);
   g_scripts.clear();
   g_scripts[kA] = a;
-  sc.submit(req(1, std::vector<int>(a.begin(), a.begin() + P_A)));
+  {
+    Request ra = req(1, std::vector<int>(a.begin(), a.begin() + P_A));
+    ra.tail_trim = tail > 0;
+    sc.submit(ra);
+  }
   run_to_idle(sc, m, "A");
-  CHECK(done[1].reason == "stop" && done[1].completion == E_A - P_A + 1, "A: %d tokens, %s", done[1].completion, done[1].reason.c_str());
-  printf("  after A's turn (prompt %d, reply to %d):\n", P_A, E_A);
+  CHECK(done[1].reason == "stop" && done[1].completion == e_a - P_A + 1, "A: %d tokens, %s", done[1].completion, done[1].reason.c_str());
+  printf("  after A's turn (prompt %d, reply to %d):\n", P_A, e_a);
   print_trie(sc);
 
   // Agent C (same shape as B): a second chain with redundant snapshots, newer than A's, taken while slots were free.
@@ -269,7 +292,7 @@ static int scenario(int keep_gap, bool exact, int slots, bool with_c) {
 
   // 4. A's follow-up.
   const int key = exact ? kExact : kTrim;
-  std::vector<int> f(a.begin(), a.begin() + (exact ? E_A : E_A - kTrimmed));
+  std::vector<int> f(a.begin(), a.begin() + (exact ? e_a : e_a - kTrimmedHere));
   const int P_F = (int)f.size() + kNew;
   extend(f, key, P_F);
   std::vector<int> fs = f;
@@ -279,7 +302,7 @@ static int scenario(int keep_gap, bool exact, int slots, bool with_c) {
   run_to_idle(sc, m, "follow-up");
   const int resume = done[3].cached;
   printf("  follow-up: %d prompt tokens (shares %d with A's chain): resumed at %d, recomputed %d\n", P_F,
-         exact ? E_A : E_A - kTrimmed, resume, P_F - resume);
+         exact ? e_a : e_a - kTrimmedHere, resume, P_F - resume);
   print_trie(sc);
   return resume;
 }
@@ -292,7 +315,11 @@ static int scenario(int keep_gap, bool exact, int slots, bool with_c) {
 // (the server's max_running + snapshots). Each follow-up = the previous turn's prompt + its reply + new tokens (exact,
 // as with INFERD_GEN_IDS=1). A follow-up "misses" when it resumes before its previous turn's prompt-end snapshot point:
 // on the Studio that was a ~16k re-prefill beside 63 decoders.
-struct FleetResult { int misses = 0, followups = 0, worst_gap = 0; unsigned long long drop_inner = 0, drop_leaf = 0, refused = 0; };
+struct FleetResult {
+  int misses = 0, followups = 0, worst_gap = 0, worst_reread = 0;
+  unsigned long long drop_inner = 0, drop_leaf = 0, refused = 0, sig = 0, tail_short = 0, tail_refused = 0, tail_dropped = 0;
+};
+static bool g_tail_neutral = false;  // fleet(): every request tail_trim with a class table that marks no token it uses
 static int g_prime_mode = 0;  // 0: every prime reply 64 tokens (quick64); 1: 8-64 tokens (early finishers)
 static int prime_len(int i) { return g_prime_mode ? 8 + (i * 23) % 57 : 64; }
 static FleetResult fleet(int n, int snaps, int rounds, int step_tokens, const char* label, bool verbose = false, int late = 0,
@@ -304,6 +331,10 @@ static FleetResult fleet(int n, int snaps, int rounds, int step_tokens, const ch
   StubModel m(n + snaps, 16384, n);
   StubBackend be;
   Scheduler sc(m, be, /*max_running=*/n, step_tokens);
+  if (g_tail_neutral) {
+    sc.tail_class.assign(kVocab, 0);
+    sc.tail_class[ws_tok(1)] = 3;  // never generated in this scenario
+  }
   g_scripts.clear();
   std::map<uint64_t, Done> done;
   std::map<uint64_t, std::vector<int>> gen;
@@ -328,6 +359,7 @@ static FleetResult fleet(int n, int snaps, int rounds, int step_tokens, const ch
       if (k == 0) { std::vector<int> script; extend(script, key, 4000); g_scripts[key] = script; }
       Request r = req(ids[i] = 1000 * (k + 1) + i, p);
       r.max_tokens = k == 0 ? prime_len(i) : 48 + (i * 29) % 80;  // replies cut by max_tokens
+      r.tail_trim = g_tail_neutral;
       reqs[i] = r;
       conv[i] = p;
     }
@@ -342,6 +374,7 @@ static FleetResult fleet(int n, int snaps, int rounds, int step_tokens, const ch
     for (int i = 0; i < n; i++) {
       const Done& d = done[ids[i]];
       CHECK(d.reason == "length", "%s: round %d agent %d finished with %s", label, k, i, d.reason.c_str());
+      res.sig = res.sig * 1000003ull + (unsigned long long)d.cached * 31 + gen[ids[i]].size();
       if (k > 0) {
         res.followups++;
         const int gap = pe[i] - d.cached;
@@ -362,12 +395,106 @@ static FleetResult fleet(int n, int snaps, int rounds, int step_tokens, const ch
   return res;
 }
 
+// ---- Fleet with whitespace tails (SNAP_TAIL, fn-decode c44; the fnL-d1 miss, Mechanism A) ----
+// As fleet(), but every turn's reply (cut by max_tokens, "length") may end in whitespace tokens that the template strips
+// from the next prompt: agents i % 4 == 0 end in 2 whitespace tokens with the last computed position on a block boundary
+// (the end-of-turn slot is donated past the divergence: fnL-d1's id473), i % 4 == 1 in 3 with a decode snapshot due inside
+// them (the held case), i % 4 == 2 in 2 anywhere, i % 4 == 3 in none. The follow-up is the previous prompt + the reply
+// minus its whitespace + new tokens; its new tokens come from the agent's other script (keys 1 + i and 1 + n + i
+// alternate by round: the stub predicts from a row token's own script). A follow-up misses when it resumes before its
+// previous prompt end; reread = what it recomputes of the previous turn's kept reply (bounded by SNAP_GEN with the fix).
+static FleetResult fleet_tail(int n, int snaps, int rounds, int step_tokens, const char* label) {
+  printf("\n== fleet_tail %s: %d agents, %d running + %d snapshot slots, step %d tokens, %d follow-up rounds, SNAP_TAIL=%s ==\n",
+         label, n, n, snaps, step_tokens, rounds, getenv("SNAP_TAIL") ? getenv("SNAP_TAIL") : "default");
+  StubModel m(n + snaps, 16384, n);
+  StubBackend be;
+  Scheduler sc(m, be, /*max_running=*/n, step_tokens);
+  sc.tail_class.assign(kVocab, 0);
+  g_scripts.clear();
+  for (int i = 0; i < n; i++)
+    for (int key : {1 + i, 1 + n + i}) {
+      std::vector<int> script;
+      extend(script, key, 4000);
+      g_scripts[key] = script;
+      sc.tail_class[ws_tok(key)] = 3;
+    }
+  std::map<uint64_t, Done> done;
+  std::map<uint64_t, std::vector<int>> gen;
+  sc.emit = [&](const Event& e) {
+    auto& g = gen[e.id];
+    g.insert(g.end(), e.tokens.begin(), e.tokens.end());
+    if (e.done) done[e.id] = {e.cached_tokens, e.completion_tokens, e.reason};
+  };
+  std::vector<std::vector<int>> conv(n);
+  std::vector<int> pe(n, 0), kept_end(n, 0), nws(n, 0);
+  FleetResult res;
+  for (int k = 0; k <= rounds; k++) {
+    std::vector<uint64_t> ids(n);
+    for (int i = 0; i < n; i++) {
+      const int key = k % 2 ? 1 + n + i : 1 + i;
+      std::vector<int> p = conv[i];
+      extend(p, key, (int)p.size() + (k == 0 ? 520 + (i * 37) % 64 : 40 + (i * 13) % 24));
+      int mt = k == 0 ? 64 : 48 + (i * 29) % 80;
+      const int cls = getenv("TAIL_NOWS") ? 3 : i % 4, ws = cls == 1 ? 3 : cls == 3 ? 0 : 2;  // TAIL_NOWS: control, no tails
+      // computed at the finish = end - 1: on a block boundary (cls 0), or the decode snapshot boundary at end - 2 (cls 1)
+      if (cls == 0) mt += (KV_BLOCK - ((int)p.size() + mt - 1) % KV_BLOCK) % KV_BLOCK;
+      if (cls == 1) mt += (KV_BLOCK - ((int)p.size() + mt - 2) % KV_BLOCK) % KV_BLOCK;
+      const int end = (int)p.size() + mt;
+      auto& sc_key = g_scripts[key];
+      for (int j = 0; j < ws; j++) sc_key[end - 1 - j] = ws_tok(key);
+      Request r = req(ids[i] = 1000 * (k + 1) + i, p);
+      r.max_tokens = mt;
+      r.tail_trim = true;
+      conv[i] = p;
+      nws[i] = ws;
+      sc.submit(r);
+    }
+    run_to_idle(sc, m, label);
+    int rmiss = 0, rworst = 0;
+    for (int i = 0; i < n; i++) {
+      const Done& d = done[ids[i]];
+      CHECK(d.reason == "length", "%s: round %d agent %d finished with %s", label, k, i, d.reason.c_str());
+      res.sig = res.sig * 1000003ull + (unsigned long long)d.cached * 31 + gen[ids[i]].size();
+      if (k > 0) {
+        res.followups++;
+        if (pe[i] - d.cached > 0) {
+          rmiss++, rworst = std::max(rworst, (int)conv[i].size() - d.cached);
+          if (getenv("FLEET_VERBOSE")) printf("  round %d agent %d (class %d): resumed at %d, previous prompt end %d, kept reply end %d\n",
+                                             k, i, i % 4, d.cached, pe[i], kept_end[i]);
+        }
+        res.worst_reread = std::max(res.worst_reread, kept_end[i] - d.cached);
+      }
+      pe[i] = ((int)conv[i].size() - 16) / KV_BLOCK * KV_BLOCK;
+      const auto& g = gen[ids[i]];
+      CHECK((int)g.size() >= nws[i] && std::all_of(g.end() - nws[i], g.end(), [&](int t) { return sc.tail_class[t] == 3; }),
+            "%s: round %d agent %d: the reply does not end in its %d whitespace tokens", label, k, i, nws[i]);
+      conv[i].insert(conv[i].end(), g.begin(), g.end() - nws[i]);  // the template's |trim
+      kept_end[i] = (int)conv[i].size();
+    }
+    printf("  %s %d: %d of %d agents missed their cached context (largest re-prefill %d tokens); dropped so far %llu inner, %llu "
+           "with their leaf; SNAP_TAIL: %llu short tails, %llu donations refused, %llu snapshots dropped\n", k ? "round" : "prime", k,
+           rmiss, k ? n : 0, rworst, (unsigned long long)sc.adm_drop_slot, (unsigned long long)sc.adm_drop_leaf,
+           (unsigned long long)sc.stat_tail_short, (unsigned long long)sc.stat_tail_refused, (unsigned long long)sc.stat_tail_dropped);
+    res.misses += rmiss, res.worst_gap = std::max(res.worst_gap, rworst);
+  }
+  res.drop_inner = sc.adm_drop_slot, res.drop_leaf = sc.adm_drop_leaf, res.refused = sc.stat_snap_refused;
+  res.tail_short = sc.stat_tail_short, res.tail_refused = sc.stat_tail_refused, res.tail_dropped = sc.stat_tail_dropped;
+  return res;
+}
+
 int main() {
   // Only the knobs this test sets: the rest at their registry defaults.
-  for (const char* k : {"SNAP_KEEP_GAP", "SNAP_KEEP_PE", "SNAP_KEEP_LIVE", "SNAP_REDUNDANT", "SNAP_GEN", "SNAP_GEN_FORCE", "SNAP_BRANCH_MIN",
+  for (const char* k : {"SNAP_KEEP_GAP", "SNAP_KEEP_PE", "SNAP_KEEP_LIVE", "SNAP_TAIL", "SNAP_REDUNDANT", "SNAP_GEN", "SNAP_GEN_FORCE", "SNAP_BRANCH_MIN",
                         "MID_SNAP", "FANOUT_MIN", "PREFIX_ANY", "INFERD_DEBUG", "SPILL_DIR", "EVICT_BATCH", "ADMIT_RESERVE"})
     unsetenv(k);
 
+  // TAIL_ONLY=N[,SNAPS]: one SNAP_TAIL fleet (no asserts), for diagnosis (FLEET_VERBOSE=1 lists the misses).
+  if (const char* t = getenv("TAIL_ONLY")) {
+    const int n = atoi(t), snaps = strchr(t, ',') ? atoi(strchr(t, ',') + 1) : n;
+    FleetResult r = fleet_tail(n, snaps, 3, 1024, "TAIL_ONLY");
+    printf("TAIL_ONLY %d x %d: misses %d of %d, worst reread %d\n", n, snaps, r.misses, r.followups, r.worst_reread);
+    return 0;
+  }
   // FLEET_SWEEP=1: the misses table only (no asserts): agents x snapshot slots x step x late arrivals, old rule vs c43.
   if (getenv("FLEET_SWEEP")) {
     const int n = getenv("FLEET_N") ? atoi(getenv("FLEET_N")) : 160;
@@ -446,6 +573,60 @@ int main() {
     snprintf(lab, sizeof lab, "80 agents, 64 snapshot slots, step %d", st);
     FleetResult f = fleet(80, 64, 2, st, lab, getenv("FLEET_VERBOSE") != nullptr);
     printf("  recorded: %s: %d of %d follow-ups missed (largest re-prefill %d)\n", lab, f.misses, f.followups, f.worst_gap);
+  }
+
+  // ---- SNAP_TAIL (fn-decode c44): the end-of-turn miss (Mechanism A, fnL-d1) ----
+  // (a) A's reply ends in 2 whitespace tokens with its slot donated at 1,600 (past the divergence at 1,598): the follow-up
+  //     resumes at the deepest snapshot at or below 1,598, not at the prompt's start; SNAP_TAIL=0 reproduces the miss.
+  setenv("SNAP_TAIL", "0", 1);
+  const int ta_off = scenario(0, false, 14, true, 2);
+  unsetenv("SNAP_TAIL");
+  const int ta_on = scenario(0, false, 14, true, 2);
+  const int ta_exact = scenario(0, true, 14, true, 2);  // a client that sends the reply back untrimmed
+  // (b) the held case: 3 whitespace tokens with a decode snapshot due inside them (1,536), reply end 1,538.
+  setenv("SNAP_TAIL", "0", 1);
+  const int tb_off = scenario(0, false, 14, true, 3, 1538);
+  unsetenv("SNAP_TAIL");
+  const int tb_on = scenario(0, false, 14, true, 3, 1538);
+  printf("\nSNAP_TAIL scenario: (a) 2-token tail, end 1600: off %d, on %d (untrimmed follow-up %d) | (b) 3-token tail, end 1538: off %d, on %d\n",
+         ta_off, ta_on, ta_exact, tb_off, tb_on);
+  CHECK(ta_off <= P_A - 16 - KV_BLOCK * 8, "SNAP_TAIL=0: the 2-token tail follow-up resumed at %d (expected the miss)", ta_off);
+  CHECK(ta_on <= E_A - 2 && ta_on >= E_A - 2 - 128 - KV_BLOCK, "SNAP_TAIL: 2-token tail follow-up resumed at %d (want <= %d, within SNAP_GEN)", ta_on, E_A - 2);
+  CHECK(ta_exact >= ta_on && ta_exact <= E_A, "SNAP_TAIL: untrimmed follow-up resumed at %d", ta_exact);
+  CHECK(tb_off <= P_A - 16 - KV_BLOCK * 8, "SNAP_TAIL=0: the held case resumed at %d (expected the miss)", tb_off);
+  CHECK(tb_on <= 1535 && tb_on >= 1535 - 128 - KV_BLOCK, "SNAP_TAIL: held case resumed at %d (want <= 1535, within SNAP_GEN)", tb_on);
+  // (c) fleets with whitespace tails: 0 misses with SNAP_TAIL, the miss reproduced without it (160-agent shape).
+  // 160 x 160 (1 snapshot slot per agent) is the capacity edge: there the stub's tails cost 2-3 chains whole (resumed at 0, any
+  // class, also with every SNAP_TAIL part but the drop ablated) where the same fleet without tails loses none; recorded, the
+  // miss without SNAP_TAIL asserted. The Studio preset (288) must be clean (so was 240 when checked: TAIL_ONLY=160,240).
+  for (auto [n, snaps] : {std::pair{64, 128}, std::pair{160, 160}, std::pair{160, 288}}) {
+    char lab[96];
+    snprintf(lab, sizeof lab, "%d agents, %d snapshot slots, step 1024", n, snaps);
+    FleetResult on = fleet_tail(n, snaps, 3, 1024, lab);
+    setenv("SNAP_TAIL", "0", 1);
+    FleetResult off = fleet_tail(n, snaps, 3, 1024, lab);
+    unsetenv("SNAP_TAIL");
+    printf("  SNAP_TAIL fleet %s: misses on %d / off %d of %d; largest reread of the kept reply on %d (off %d); on: %llu short tails, "
+           "%llu donations refused, %llu dropped\n", lab, on.misses, off.misses, on.followups, on.worst_reread, off.worst_reread,
+           on.tail_short, on.tail_refused, on.tail_dropped);
+    if (snaps == n) {
+      CHECK(off.misses > 0 && on.misses * 20 <= off.misses, "SNAP_TAIL fleet %s (edge): on %d vs off %d misses", lab, on.misses, off.misses);
+      continue;
+    }
+    CHECK(on.misses == 0, "SNAP_TAIL fleet %s: %d of %d follow-ups missed", lab, on.misses, on.followups);
+    CHECK(on.worst_reread <= 128 + KV_BLOCK, "SNAP_TAIL fleet %s: a follow-up re-read %d tokens of its kept reply", lab, on.worst_reread);
+    CHECK(off.misses > 0, "SNAP_TAIL=0 fleet %s: expected the miss (got 0 of %d)", lab, off.followups);
+  }
+  // (d) bit-neutral where nothing is stripped: tail_trim on every request with a class table changes no resume point,
+  //     reply or eviction count (the default fleets, no whitespace tokens).
+  for (auto [n, snaps, st] : {std::tuple{64, 128, 1024}, std::tuple{160, 160, 1024}}) {
+    FleetResult a = fleet(n, snaps, 2, st, "neutral: tail_trim off", false, 6);
+    g_tail_neutral = true;
+    FleetResult b = fleet(n, snaps, 2, st, "neutral: tail_trim on", false, 6);
+    g_tail_neutral = false;
+    CHECK(a.sig == b.sig && a.misses == b.misses && a.drop_inner == b.drop_inner && a.drop_leaf == b.drop_leaf && a.refused == b.refused,
+          "SNAP_TAIL not neutral at %d x %d step %d: sig %llx / %llx, misses %d / %d, drops %llu+%llu / %llu+%llu", n, snaps, st, a.sig, b.sig,
+          a.misses, b.misses, a.drop_inner, a.drop_leaf, b.drop_inner, b.drop_leaf);
   }
 
   printf("14 slots: resume positions: trimmed follow-up  SNAP_KEEP_GAP=0: %d, =64: %d | exact follow-up  =0: %d, =64: %d\n",

@@ -56,6 +56,10 @@ struct Request {
   // The next turn's prompt will extend this one's prompt + output token for token (thinking off: the template
   // re-renders the answer exactly), so snapshots taken while decoding let that turn resume near the answer's end.
   bool gen_snap = false;
+  // The front end re-renders this turn's reply with leading / trailing whitespace stripped (the Qwen3.8 template's |trim),
+  // so the next prompt reproduces the generated ids only up to the reply's last non-whitespace content (SNAP_TAIL,
+  // Scheduler::tail_class: which tokens are whitespace comes with the "vocab" op). Snapshots past that point are useless.
+  bool tail_trim = false;
   // Multimodal: M-RoPE positions [prompt, 3], the delta for later positions, and bf16 image features
   // [n, hidden] for the prompt rows whose token id is >= vocab (in prompt order).
   std::vector<int> mrope;
@@ -248,6 +252,8 @@ struct Scheduler {
     bool resumed = false;      // preempted mid-generation: re-prefilling prompt + output before decoding again
     bool snap_due = false;     // SNAP_GEN: the last step ended exactly on a decode snapshot boundary
     int last_snap = 0;         // SNAP_GEN: position of this sequence's last decode snapshot
+    int stable_end = 0;        // SNAP_TAIL: a snapshot at or below this position is reproduced by the next turn's prompt
+    bool tail_lead = false;    // SNAP_TAIL: the reply starts with whitespace (the front end then re-tokenises it all)
     bool prefilling() const { return computed < (int)tokens.size(); }
     // Generating: only the staged (last sampled, not yet processed) token is outstanding.
     bool decoding() const { return generated > 0 && !resumed; }
@@ -656,6 +662,7 @@ struct Scheduler {
     Seq s;
     s.req = std::move(r);
     s.tokens = s.req.prompt;
+    s.stable_end = (int)s.tokens.size();
     if (!s.req.embeds.empty()) {  // one row per image key id, in order (invalid() checked the counts)
       int k = 0;
       for (int t : s.tokens) s.ext_idx.push_back(t >= mi.vocab ? k++ : -1);
@@ -749,8 +756,8 @@ struct Scheduler {
   // which snapshots stay cached.
   bool keep_live = knob::on(KN::SNAP_KEEP_LIVE);
   // Drop node r's snapshot (the node and its KV stay).
-  void drop_snapshot(int r) {
-    spill_chain(r);
+  void drop_snapshot(int r, bool spill = true) {
+    if (spill) spill_chain(r);
     auto& n = cache.nodes[r];
     free_slots.push_back(n.snapshot);
     n.snapshot = -1;
@@ -769,9 +776,11 @@ struct Scheduler {
   int consumed_victim(int keep) {
     int victim = -1;
     uint64_t best = UINT64_MAX;
+    std::unordered_set<int> held;
+    tail_held(held);
     for (auto& [id, n] : cache.nodes)
       if (n.snapshot >= 0 && !n.pin_snap && n.children <= 1 && block_ref[n.block] > 1 && id != keep &&
-          !pending_nodes.count(id) && evict_key(n) < best)
+          !pending_nodes.count(id) && !held.count(id) && evict_key(n) < best)
         best = evict_key(n), victim = id;
     return victim;
   }
@@ -934,6 +943,9 @@ struct Scheduler {
           x = a.parent;
         }
       }
+    // SNAP_TAIL: a running sequence whose newest decode snapshot is not yet confirmed (it ends in whitespace the template
+    // may strip) keeps the deepest snapshot below its stable end out of this rule until a later token confirms the newer one.
+    tail_held(kept);
     int victim = -1;
     uint64_t best = UINT64_MAX;
     auto walk_up = [&](const PrefixCache::Node& n) {
@@ -951,6 +963,75 @@ struct Scheduler {
     return victim;
   }
   int keep_gap = knob::i(KN::SNAP_KEEP_GAP);
+  // ---- SNAP_TAIL (fn-decode c44, default on; host-only) ----
+  // The end-of-turn miss (Mechanism A, fnL-d1 24 Nov): the Qwen3.8 template strips an earlier reply's trailing whitespace,
+  // so when a reply ends in whitespace the next prompt leaves the cached chain a token or two before the reply's end. If
+  // the chain's newest snapshot lies past that point (a turn ending on a block boundary donates its slot there) and the
+  // shallower ones went as redundant, the follow-up re-reads its whole context (17k tokens at 160 x 16k). With
+  // tail_trim set, each sequence tracks stable_end, the deepest position the next prompt reproduces (tail_note); the turn
+  // does not donate an end snapshot past it, drops decode snapshots past it at finish (they can never be resumed), and,
+  // while its newest decode snapshot is unconfirmed, the snapshot below it is held out of redundant eviction. Nothing
+  // changes for a reply whose tail is stable, and no slot is held after a turn ends. Cost when it hits: the follow-up
+  // re-reads from the deepest snapshot below stable_end (<= SNAP_GEN + the stripped tail) instead of its context.
+  // tail_class[id] (from the vocab op; empty = off): bit 1 the token's text ends in whitespace, bit 2 it is all whitespace,
+  // bit 4 it starts with whitespace (str.isspace, as the front end's strip).
+  bool snap_tail = knob::on(KN::SNAP_TAIL);
+  std::vector<uint8_t> tail_class;
+  uint64_t stat_tail_refused = 0, stat_tail_dropped = 0, stat_tail_held = 0, stat_tail_short = 0;
+  bool tail_on(const Seq& s) const { return snap_tail && s.req.tail_trim && s.req.gen_snap && !tail_class.empty(); }
+  void tail_note(Seq& s, int t) {
+    const int pos = (int)s.tokens.size() - 1;
+    if (std::find(s.req.stop_ids.begin(), s.req.stop_ids.end(), t) != s.req.stop_ids.end()) {
+      if (!s.tail_lead && s.stable_end == pos) s.stable_end = pos + 1;  // the turn end is reproduced after an untrimmed reply
+      return;
+    }
+    const int c = t >= 0 && t < (int)tail_class.size() ? tail_class[t] : 0;
+    if (s.generated == 1 && (c & 4)) s.tail_lead = true;
+    if (s.tail_lead || (c & 2)) return;  // leading whitespace: nothing of the reply is reproduced; all-whitespace: unknown yet
+    s.stable_end = (c & 1) ? pos : pos + 1;  // content: every earlier token stays; a whitespace-ending one itself changes
+  }
+  // Held snapshots: per running tail_trim sequence whose newest decode snapshot is unconfirmed, the deepest one at or
+  // below its stable end (redundant_victim and consumed_victim skip them).
+  void tail_held(std::unordered_set<int>& held) {
+    if (!snap_tail || tail_class.empty()) return;
+    for (auto& r : running)
+      if (r.req.tail_trim && r.req.gen_snap && r.last_snap > r.stable_end)
+        if (int h = deepest_snapshot(r, r.stable_end); h >= 0) held.insert(h), stat_tail_held++;
+  }
+  // The deepest snapshot node on s's chain at or below position `upto` (-1: none).
+  int deepest_snapshot(const Seq& s, int upto) const {
+    int best = -1;
+    for (int i = 0, parent = -1; i < upto / KV_BLOCK && (i + 1) * KV_BLOCK <= (int)s.tokens.size(); i++) {
+      const int id = cache.find(parent, s.tokens.data() + i * KV_BLOCK);
+      if (id < 0) break;
+      if (cache.nodes.at(id).snapshot >= 0) best = id;
+      parent = id;
+    }
+    return best;
+  }
+  // At a turn's end: drop the snapshots on its chain past stable_end (decode snapshots of a tail the next prompt strips).
+  void tail_finish(Seq& s) {
+    int dropped = 0, deepest = -1;
+    for (int i = 0, parent = -1; (i + 1) * KV_BLOCK <= std::min(s.computed, (int)s.tokens.size()); i++) {
+      const int id = cache.find(parent, s.tokens.data() + i * KV_BLOCK);
+      if (id < 0) break;
+      auto& n = cache.nodes.at(id);
+      if (n.snapshot >= 0 && (i + 1) * KV_BLOCK > s.stable_end && n.children <= 1 && !n.pin_snap && !pending_nodes.count(id))
+        drop_snapshot(id, /*spill=*/false), dropped++, stat_tail_dropped++;  // never resumable: not worth the SSD tier
+      parent = id;
+    }
+    if (s.computed > s.stable_end) {
+      stat_tail_short++;
+      deepest = deepest_snapshot(s, s.stable_end);
+      if (deepest >= 0 && !s.req.session.empty()) mark_session(s, deepest, cache.nodes.at(deepest).depth);
+      if (adm_log)
+        fprintf(stderr, "adm-tail: id%llu P %zu end %d stable %d%s | dropped %d snapshots past it | resume point %d | totals: "
+                "%llu short tails, %llu donations refused, %llu dropped\n", (unsigned long long)s.req.id, s.req.prompt.size(),
+                s.computed, s.stable_end, s.tail_lead ? " (leading whitespace)" : "", dropped,
+                deepest >= 0 ? cache.nodes.at(deepest).depth * KV_BLOCK : -1, (unsigned long long)stat_tail_short,
+                (unsigned long long)stat_tail_refused, (unsigned long long)stat_tail_dropped);
+    }
+  }
   // SNAP_KEEP_GAP: a finished turn (end = e tokens) marks the deepest snapshot on its chain that lies within K of e.
   void mark_gap(const Seq& s, int e) {
     int mark = -1;
@@ -1612,11 +1693,16 @@ struct Scheduler {
     // resumes at the end of this one's output. Only when every computed position holds a delivered token (a stop token
     // inside an accepted block leaves state past it).
     bool donated = false;
+    const bool tail = tail_on(s) && (reason == "stop" || reason == "length") && s.decoding();
     if (s.req.gen_snap && snap_gen > 0 && (reason == "stop" || reason == "length") && s.decoding() && s.computed > 0 &&
         s.computed % KV_BLOCK == 0 && (int)s.tokens.size() == s.computed + 1 && s.slot >= 0) {
-      std::vector<std::pair<int, int>> none;
-      donated = snapshot_at(s, s.computed, none, true);
+      if (tail && s.computed > s.stable_end) stat_tail_refused++;  // SNAP_TAIL: the next prompt leaves the chain before it
+      else {
+        std::vector<std::pair<int, int>> none;
+        donated = snapshot_at(s, s.computed, none, true);
+      }
     }
+    if (tail) tail_finish(s);
     if (keep_gap > 0 && (reason == "stop" || reason == "length") && s.decoding()) mark_gap(s, s.computed);
     for (int b : s.blocks) unref_block(b);
     if (!donated) free_slots.push_back(s.slot);
@@ -1630,6 +1716,7 @@ struct Scheduler {
     for (int k = 0; k < n; k++) {
       s.tokens.push_back(t[k]);
       s.generated++;
+      if (s.req.tail_trim && !tail_class.empty()) tail_note(s, t[k]);
       if (std::find(s.req.stop_ids.begin(), s.req.stop_ids.end(), t[k]) != s.req.stop_ids.end()) {
         s.stop_tok = t[k];
         why = "stop";

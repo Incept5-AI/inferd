@@ -3,7 +3,7 @@
 //    "spec_truncate":1 (sampled requests the GPU sampler cannot draw exactly, top_k > 64 or top_k 0 with top_p 1:
 //    speculate with each step cut to the top 64; otherwise they decode one token per step on the exact host
 //    sampler, src/core/sampling.h),
-//    "max_context":C,"priority":R,"snap_at":[pos...],"gen_snap":1}   (optional: context cap, preemption priority, positions
+//    "max_context":C,"priority":R,"snap_at":[pos...],"gen_snap":1,"tail_trim":1}   (optional: context cap, preemption priority, positions
 //    worth a prefix-cache snapshot, e.g. the end of the system prompt)
 //    OpenAI / vLLM extras (optional): "presence_penalty","frequency_penalty","repetition_penalty","min_p","min_tokens",
 //    "logit_bias":[[id,bias],...] (any of them: decoded on the host sampler, not speculated), "logprobs":N (0..20: token
@@ -19,6 +19,8 @@
 //   {"op":"vocab","hex":["<token bytes as hex>",...],"special":[ids...]}   (once per connection, before any
 //   "json_schema" request: the vocabulary as bytes for structured output; "gen" then takes "json_schema":{...}
 //   (the token stream is constrained to it, src/core/grammar.h) and "think_end":ID (unconstrained until that token))
+//   (optional "tail_ws":[[id, class],...]: whitespace tokens, class bits 1 ends in / 2 all / 4 starts with whitespace, for
+//   requests with "tail_trim":1, whose reply the next prompt re-renders stripped: Scheduler SNAP_TAIL)
 // and writes events: {"id":N,"t":[tok]} per token, then {"id":N,"done":"stop|length|...","p":P,"c":C,"cached":K,"spec":0|1}
 // ("spec": admitted to speculative decoding; "spec_host": N speculative rows sampled on the host, present when N > 0;
 // "stop_tok": the stop id that ended it). Every line that names an id ends in exactly one done event; a line that
@@ -623,6 +625,14 @@ int main(int argc, char** argv) {
             for (auto& t : v["special"].a) if (t.i() >= 0 && t.i() < (int)vb->text.size()) vb->text[t.i()] = 0;
             gram::vocab() = vb;
             printf("inferd: vocabulary for structured output: %zu tokens\n", vb->bytes.size());
+            if (v.has("tail_ws")) {  // SNAP_TAIL: [[id, class], ...] for whitespace tokens (Scheduler::tail_class)
+              sch.tail_class.assign(vb->bytes.size(), 0);
+              size_t n = 0;
+              for (auto& e : v["tail_ws"].a)
+                if (e.type == json::Value::Arr && e.a.size() == 2 && e.a[0].i() >= 0 && e.a[0].i() < (int)vb->bytes.size())
+                  sch.tail_class[e.a[0].i()] = (uint8_t)(e.a[1].i() & 7), n++;
+              printf("inferd: whitespace classes for %zu tokens (SNAP_TAIL %s)\n", n, sch.snap_tail ? "on" : "off");
+            }
             continue;
           }
           if (v.has("op") && v["op"].s != "gen") throw std::runtime_error("unknown op");
@@ -642,6 +652,7 @@ int main(int argc, char** argv) {
           for (auto& t : arr_field(v, "stop")) r.stop_ids.push_back(t.i());
           for (auto& t : arr_field(v, "snap_at")) r.snap_hints.push_back(t.i());
           if (v.has("gen_snap")) r.gen_snap = v["gen_snap"].i() != 0;  // decode snapshots (Scheduler::snap_gen)
+          if (v.has("tail_trim")) r.tail_trim = v["tail_trim"].i() != 0;  // the reply re-renders stripped (SNAP_TAIL)
           // OpenAI / vLLM extras (Request: processing on the host sampler, logprobs); ranges checked by invalid()
           if (v.has("presence_penalty")) r.presence_penalty = (float)num_field(v, "presence_penalty", -2, 2);
           if (v.has("frequency_penalty")) r.frequency_penalty = (float)num_field(v, "frequency_penalty", -2, 2);

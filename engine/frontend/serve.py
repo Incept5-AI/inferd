@@ -204,6 +204,41 @@ def _answers_rerendered():
 
 
 GEN_SNAP = _answers_rerendered()
+
+
+def _trims_answers():
+    """Does the template strip an earlier answer's leading / trailing whitespace (Qwen3.8: content|trim)? Then the next
+    prompt reproduces a reply's generated ids only up to its last non-whitespace content, and the engine must not keep its
+    only snapshot past that point (SNAP_TAIL, fn-decode c44: "tail_trim" + the vocab op's "tail_ws" classes).
+    INFERD_TAIL_TRIM=0 turns the flag off."""
+    if os.environ.get("INFERD_TAIL_TRIM", "1") == "0" or not GEN_SNAP:
+        return False
+    u1, u2 = {"role": "user", "content": "Probe question one."}, {"role": "user", "content": "Probe two."}
+    try:
+        off = template_kw({"enable_thinking": False})
+        p2 = tok.apply_chat_template([u1, {"role": "assistant", "content": "Probe answer.\n\n  "}, u2],
+                                     add_generation_prompt=True, tokenize=False, **off)
+    except Exception:
+        return False
+    return "Probe answer.\n" not in p2 and "Probe answer." in p2
+
+
+TAIL_TRIM = _trims_answers()
+# INFERD_DEBUG=adm: serve.py also logs every reply whose generated ids it cannot splice into the next prompt (the reason) and
+# every reply whose tail it trims (gen-ids lines on stderr: serve-PORT.log).
+_ADM_LOG = os.environ.get("INFERD_DEBUG", "") == "adm"
+
+
+def tail_ws_classes():
+    """[[id, class], ...] for every token whose text holds whitespace at an end: bit 1 ends in whitespace, bit 2 all
+    whitespace, bit 4 starts with whitespace (str.isspace on the token's decoded text, the template's |trim rule)."""
+    out = []
+    for i in range(len(tok)):
+        t = tok.decode([i], skip_special_tokens=False)
+        if not t or not (t[0].isspace() or t[-1].isspace()):
+            continue
+        out.append([i, (1 if t[-1].isspace() else 0) | (2 if t.isspace() else 0) | (4 if t[0].isspace() else 0)])
+    return out
 if not GEN_SNAP:
     print("serve: decode snapshots off (the chat template re-renders earlier answers differently; INFERD_GEN_SNAP=1 "
           "forces them)", file=sys.stderr, flush=True)
@@ -263,7 +298,8 @@ class Engine:
         self.check_socket(args.socket)
         reader, self.writer = await asyncio.open_unix_connection(args.socket, limit=1 << 24)
         asyncio.create_task(self.pump(reader))
-        self.writer.write(await asyncio.to_thread(structured.vocab_op, tok))  # for constrained JSON (src/core/grammar.h)
+        # for constrained JSON (src/core/grammar.h); with TAIL_TRIM also the whitespace classes (SNAP_TAIL)
+        self.writer.write(await asyncio.to_thread(structured.vocab_op, tok, {"tail_ws": tail_ws_classes()} if TAIL_TRIM else None))
         await self.writer.drain()
 
     alive = False
@@ -831,31 +867,59 @@ def gen_ids_begin(tokens):
     return None
 
 
+def _gen_skip(reason, n):
+    """A reply whose generated ids will not enter the next prompt: count it by reason (and log it under INFERD_DEBUG=adm)."""
+    with _seg_lock:
+        _gen_stats["skip"] = _gen_stats.get("skip", 0) + 1
+        _gen_stats["skip_" + reason] = _gen_stats.get("skip_" + reason, 0) + 1
+    if _ADM_LOG:
+        print(f"serve: gen-ids: not spliced ({reason}; {n} generated tokens); totals {_gen_stats}", file=sys.stderr, flush=True)
+
+
 def gen_ids_register(hdr, gen, done):
     global _reply_bytes
     if done not in ("stop", "length") or not gen:
+        if gen:
+            _gen_skip(f"finish {done}", len(gen))
         return
     end_id, start = _REPLY_END[1], _REPLY_END[2]
     g = gen[:-1] if gen[-1] == end_id else gen
     if not g or end_id in g or start in g:
+        _gen_skip("empty reply" if not g else "turn marker inside the reply", len(gen))
         return
     # Qwen templates trim an earlier answer (|trim): the next prompt holds the reply without its leading / trailing
-    # whitespace. Register the ids of the trimmed text when it ends on a token boundary of the generated ids (the
-    # trailing whitespace tokens are then simply absent, as in the re-rendered text); a leading strip is not exact.
+    # whitespace. Register the generated ids of the trimmed text: up to the trim when it falls on a token boundary (the
+    # trailing whitespace tokens are then simply absent, as in the re-rendered text); when it falls inside a token (")\n"
+    # then indentation), the generated ids before that token plus the canonical ids of the rest of its kept text, so the
+    # prompt leaves the generated ids exactly at that token, where the engine's SNAP_TAIL expects it. A leading strip
+    # shifts every position: not spliced (the engine then expects nothing of the reply to be reproduced).
     body = tok.decode(g, skip_special_tokens=False)
     if body != body.lstrip():
+        _gen_skip("leading whitespace", len(gen))
         return
+    tail = []
     if body != body.rstrip():
         want, m = body.rstrip(), len(g)
         while m > 0 and len(tok.decode(g[:m], skip_special_tokens=False)) > len(want):
             m -= 1
-        if m == 0 or tok.decode(g[:m], skip_special_tokens=False) != want:
+        kept = tok.decode(g[:m], skip_special_tokens=False)
+        if m == 0 or not want.startswith(kept):
+            _gen_skip("trim not reproducible", len(gen))
             return
+        if kept != want:  # the trim falls inside token m: its kept text re-tokenised
+            tail = tok.encode(want[len(kept):], add_special_tokens=False)
+        with _seg_lock:
+            _gen_stats["trimmed"] = _gen_stats.get("trimmed", 0) + 1
+            _gen_stats["trim_inside" if tail else "trim_boundary"] = _gen_stats.get("trim_inside" if tail else "trim_boundary", 0) + 1
+        if _ADM_LOG:
+            print(f"serve: gen-ids: trailing whitespace trimmed: {len(g) - m} of {len(g)} generated tokens dropped"
+                  f"{f', {len(tail)} re-tokenised' if tail else ''}; totals {_gen_stats}", file=sys.stderr, flush=True)
         g = g[:m]
-    text = tok.decode(hdr + g, skip_special_tokens=False)
+    text = tok.decode(hdr + g, skip_special_tokens=False) + tok.decode(tail, skip_special_tokens=False)
     if not text.startswith(_SEG) or _REPLY_END[0] in text:
+        _gen_skip("header or turn end in the text", len(gen))
         return
-    arr = array.array("i", hdr + g)
+    arr = array.array("i", hdr + g + tail)
     cost = sys.getsizeof(text) + sys.getsizeof(arr) + _SEG_ENTRY
     with _seg_lock:
         if text in _reply_ids:
@@ -2254,6 +2318,8 @@ async def complete(body, prompts=None):
     session = policy.get("session")  # validated: 1..128 characters, never truncated
     if GEN_SNAP and not thinking and not no_cache:  # the next turn re-renders this answer token for token: snapshot while decoding
         gen["gen_snap"] = 1
+        if TAIL_TRIM:
+            gen["tail_trim"] = 1
     for k in ("max_context", "priority"):
         if policy.get(k) is not None:
             gen[k] = int(policy[k])

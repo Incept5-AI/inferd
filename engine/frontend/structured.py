@@ -808,8 +808,9 @@ def _bytes_to_unicode():
     return {chr(c): b for b, c in zip(bs, cs)}
 
 
-def vocab_op(tok):
-    """-> the inferd "vocab" op line (bytes): every token id's bytes as hex, and the added/special ids (never JSON)."""
+def vocab_op(tok, extra=None):
+    """-> the inferd "vocab" op line (bytes): every token id's bytes as hex, and the added/special ids (never JSON);
+    `extra`: more fields for the same op (serve.py: "tail_ws", the engine's SNAP_TAIL classes)."""
     dec, n = _bytes_to_unicode(), len(tok)
     added = set(getattr(tok, "added_tokens_decoder", {}) or {})
     pieces = tok.convert_ids_to_tokens(list(range(n)))
@@ -826,4 +827,4 @@ def vocab_op(tok):
         else:  # sentencepiece piece
             b = p.replace("▁", " ").encode()
         hexes.append(b.hex())
-    return (json.dumps({"op": "vocab", "hex": hexes, "special": special}) + "\n").encode()
+    return (json.dumps({"op": "vocab", "hex": hexes, "special": special, **(extra or {})}) + "\n").encode()
