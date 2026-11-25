@@ -1923,10 +1923,12 @@ struct Scheduler {
       Seq& s = running[j];
       const int t = pk[j];
       s.computed++;
+      s.resumed = false;  // fn-look: as the plain path's commit (a no-op today: resumes finish on a plain step)
       s.pick_out = j, s.pick_step = f.step;
       stat_picks++;
       fin[j] = deliver(s, &t, 1, why[j]);
       any |= fin[j] != 0;
+      cap_resolve(s);  // fn-look: parity with the plain path (SNAP_CAPTURE slots exist only for verify blocks)
       if (!fin[j]) note_gen_snap(s);
     }
     if (timed) {
@@ -1958,9 +1960,11 @@ struct Scheduler {
         Seq& s = running[j];
         const int t = pn[j];
         s.computed++;
+        s.resumed = false;
         s.pick_out = j, s.pick_step = next->step;
         stat_picks++;
         fin[j] = deliver(s, &t, 1, why[j]);
+        cap_resolve(s);
         if (!fin[j]) note_gen_snap(s);
       }
     }
