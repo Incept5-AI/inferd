@@ -762,7 +762,9 @@ struct G5Engine {
             e.k("g5_router").buf(0, xn).buf(1, y.router).buf(2, y.ebias).buf(3, ridx).buf(4, rw).args(5, ra);
             e.groups(S3(R), S3(256));
           }
-          if (on("shared")) mlp(e, y, xn, sh, R);
+          // G5_PF_PHASES=3: the shared expert runs inside the routed-experts command buffer, beside the expert GEMMs
+          const bool sh3 = sorted_moe && on("experts") && pf_phases() >= 3 && e.conc && R >= 64 && !m.qa8_cap_rows;
+          if (on("shared") && !sh3) mlp(e, y, xn, sh, R);
           if (gpu_moe) {
             G5Args pa{R, 0, K, E, 0, 0};
             e.k("g5m_plan").buf(0, ridx).buf(1, plan).args(2, pa);
@@ -795,12 +797,24 @@ struct G5Engine {
           struct { int K, div; } ga{D, K};
           e.k("moe_gather").buf(0, xn).buf(1, mperm).buf(2, xg).args(3, ga);
           e.threads(S3(D, RK), S3(256));
+          // G5_PF_PHASES=3 (opt-in probe): the shared expert's gate / up, SwiGLU and down each share a phase with the
+          // routed experts' (separate scratch: gt / up / act / sh vs gg / ug / ag / yg); same kernels, same bits.
+          const bool sh3 = pf_phases() >= 3 && e.conc && R >= 64 && !m.qa8_cap_rows && on("shared");
+          if (sh3) e.phases_begin();
           gqmm(e, xg, y.sw_gate, gg, RK);
           gqmm(e, xg, y.sw_up, ug, RK);
+          if (sh3) { m.mm(e, xn, y.gate.q, gt, R); m.mm(e, xn, y.up.q, up, R); e.phases_end(); e.phases_begin(); }
           G5Args sw{RK, MI, 0, 0, 0, m.limit};
           e.k("g5_swiglu").buf(0, gg).buf(1, ug).buf(2, ag).args(3, sw);
           e.threads(S3(MI, RK), S3(256));
+          if (sh3) {
+            G5Args a{R, y.gate.q.N, 0, 0, 0, m.limit};
+            e.k("g5_swiglu").buf(0, gt).buf(1, up).buf(2, act).args(3, a);
+            e.threads(S3(y.gate.q.N, R), S3(256));
+            e.phases_end(); e.phases_begin();
+          }
           gqmm(e, ag, y.sw_down, yg, RK);
+          if (sh3) { m.mm(e, act, y.down.q, sh, R); e.phases_end(); }
           G5Args ca{R, D, K, 0, 0, 0};
           e.k("g5_comb_sorted").buf(0, yg).buf(1, rw).buf(2, minv).buf(3, sh).buf(4, r_).args(5, ca);
           e.threads(S3(D, R), S3(256));
