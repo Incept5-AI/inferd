@@ -491,13 +491,15 @@ struct Glm5Flash {
   // P19u: G5_CONC (or G5_BDSK=2) puts steps on a concurrent encoder with a barrier after every dispatch (serial order),
   // so a dispatch made with autobar off (g5b_sk2) may overlap the next one.
   static bool conc_enc() { static const bool c = knob::i(KN::G5_CONC) || knob::i(KN::G5_BDSK) == 2; return c; }
+  // G5_PF_PHASES (G5Engine sets this per step): prefill-sized steps on the concurrent encoder, decode steps unchanged.
+  bool pf_conc = false;
   void run(const std::function<void(Enc&)>& f) {
     if (open_enc) { f(*open_enc); return; }
     static const bool profiling = knob::on(KN::G5_PROF);
     const double t0 = profiling ? wall() : 0;
     @autoreleasepool {
       id<MTLCommandBuffer> cb = [g.queue commandBuffer];
-      Enc e(g, cb, conc_enc());
+      Enc e(g, cb, conc_enc() || pf_conc);
       f(e);
       e.end();
       [cb commit];

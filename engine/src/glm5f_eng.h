@@ -200,7 +200,7 @@ struct G5Engine {
   // G5_MMA_PF=1 (default since 25 Nov, Perf/Exact, identical bits; 0 = opt out): g5s_mla_mma with the key gather
   // software-pipelined (kernels/model/glm5f_mmapf.metal). glm5f_server prints the resolved value at start-up.
   static int& mma_pf() { static int v = knob::i(KN::G5_MMA_PF); return v; }
-  // G5_PF_PHASES=1 (opt-in probe, Perf/Exact, needs G5_CONC=1): at prefill-sized steps, independent GEMMs that share an
+  // G5_PF_PHASES=1 (opt-in probe, Perf/Exact; puts prefill-sized steps on the concurrent encoder itself): at prefill-sized steps, independent GEMMs that share an
   // input run in one phase of the concurrent encoder (no barrier between them), so the narrow ones overlap the wide ones.
   // Scheduling only: same kernels, same inputs, disjoint outputs, same bits. Off with QA8 (its scratch is shared).
   static int& pf_phases() { static int v = knob::i(KN::G5_PF_PHASES); return v; }
@@ -435,6 +435,7 @@ struct G5Engine {
       e.k("g5_tile4").buf(0, e0).buf(1, X).args(2, a);
       e.threads(S3(D, R), S3(256));
     });
+    m.pf_conc = pf_phases() && R >= 64 && !m.qa8_cap_rows;  // G5_PF_PHASES: a concurrent encoder for prefill-sized steps only
     m.async_runs = gpu_moe;  // no host reads until the head: commit the layers without waiting
     for (int li = 0; li < NL; li++) {
       const Glm5Flash::Layer& y = Ly[li];
