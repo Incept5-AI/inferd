@@ -83,6 +83,8 @@ int main(int argc, char** argv) {
     fprintf(stderr, "glm5f_server: loaded in %.0f s; %d layers resident, %d slots x %d tokens, max_running %d; %.1f GiB allocated (budget %.1f)\n",
             now() - t0, eng.NL, nslot, cap, max_running, g.dev.currentAllocatedSize / 1073741824.0,
             g.dev.recommendedMaxWorkingSetSize / 1073741824.0);
+    fprintf(stderr, "glm5f_server: G5_MMA_PF=%d (%s): prefill MLA attention key gather %s\n", G5Engine::mma_pf(),
+            knob::set(KN::G5_MMA_PF) ? "set explicitly" : "default", G5Engine::mma_pf() ? "pipelined (glm5f_mmapf)" : "not pipelined");
     // G5_PRESIZE=1 (IDEAS #96; 8 users on the 256 GB Studio): size the step scratch now, with the largest steps this
     // configuration can make, so the footprint is final before the first request (with PRETOUCH=1 it is physical too)
     // and a shape that does not fit fails here, not mid-request. Slot 0 takes prompt chunks of prefill_rows until one

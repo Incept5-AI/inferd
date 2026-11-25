@@ -197,7 +197,8 @@ struct G5Engine {
     const int tiles = (R + bm - 1) / bm + std::min(W.E, R);
     e.groups(S3((W.q.N + 63) / 64, tiles), S3(bm == 64 ? 128 : 64));
   }
-  // G5_MMA_PF=1 (opt-in, Perf/Exact): g5s_mla_mma with the key gather software-pipelined (kernels/model/glm5f_mmapf.metal)
+  // G5_MMA_PF=1 (default since 25 Nov, Perf/Exact, identical bits; 0 = opt out): g5s_mla_mma with the key gather
+  // software-pipelined (kernels/model/glm5f_mmapf.metal). glm5f_server prints the resolved value at start-up.
   static int& mma_pf() { static int v = knob::i(KN::G5_MMA_PF); return v; }
   BufRef moffs_;
   // G5_SKIP=a,b,...: leave out named parts of a step (timing only: the logits are garbage). kda, conv, attn, idx,
