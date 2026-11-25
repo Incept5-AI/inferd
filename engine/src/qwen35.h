@@ -84,6 +84,16 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
       fprintf(stderr, "inferd: QSA_IX=%d (%s): Flash-Next prefill attention %s; prefill output bits depend on it\n", qsa_ix,
               why, qsa_ix == 2 ? "on qsa_nx (tensor units)" : qsa_ix == 1 ? "on qsa_ix (scalar)" : "on the union tiles");
     }
+    if (cfg.qwen4 && knob::is_server()) {  // FN_NARROW_RW (default 1 since 25 Nov, identical bits): print the resolved value
+      static bool said_rw = false;
+      if (!said_rw) {
+        said_rw = true;
+        const int rw = knob::i(KN::FN_NARROW_RW);
+        fprintf(stderr, "inferd: FN_NARROW_RW=%d (%s): Flash-Next one-row narrow GEMVs (N <= %d) on %s\n", rw,
+                knob::set(KN::FN_NARROW_RW) ? "set explicitly" : "default", knob::i(KN::FN_NARROW_RW_N),
+                rw == 1 ? "1 row a simdgroup" : rw == 2 ? "2 rows a simdgroup" : "4 rows a simdgroup (off)");
+      }
+    }
     qsa_ix_hpt = knob::i(KN::QSA_IX_HPT);
     if ((qsa_ix == 1 || fn_row1) && (cfg.hq / cfg.hkv) % qsa_ix_hpt) { fprintf(stderr, "QSA_IX_HPT=%d does not divide %d heads per kv head\n", qsa_ix_hpt, cfg.hq / cfg.hkv); exit(1); }
   }
