@@ -130,6 +130,8 @@ struct Model : core::CacheView {
   // commits at least k rows; the caller checks the commit). Chains, and token trees along the accepted path.
   virtual bool replay_snap_ok() const { return false; }
   virtual void set_replay_snap(int /*b*/, int /*k*/, int /*dst*/) {}
+  // SNAP_CAPTURE_CHECK: byte-compare the recurrent state of slots a and b (0 equal, 1 different, -1 unsupported).
+  virtual int slot_compare(int /*a*/, int /*b*/) const { return -1; }
   // What a drafter may use of this model (src/spec/drafter.h); nullptr: no drafter can attach (refactor P13).
   virtual spec::TargetTaps* taps() { return nullptr; }
 

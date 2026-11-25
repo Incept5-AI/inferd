@@ -933,6 +933,7 @@ struct Scheduler {
   bool snap_capture = knob::i(KN::SNAP_CAPTURE) > 0;
   std::vector<std::pair<int, int>> cap_dcopy;  // drafter-only ring copies (src slot, dst slot) for the next step
   uint64_t stat_cap_armed = 0, stat_cap_taken = 0, stat_cap_missed = 0, stat_cap_noslot = 0;
+  uint64_t stat_cap_check_same = 0, stat_cap_check_diff = 0;  // SNAP_CAPTURE_CHECK
   void cap_release(Seq& s) {
     if (s.cap_slot >= 0) free_slots.push_back(s.cap_slot);
     s.cap_slot = s.cap_at = -1;
@@ -958,6 +959,14 @@ struct Scheduler {
     }
     auto& node = cache.nodes[parent];
     if (node.snapshot >= 0) { free_slots.push_back(slot); mark_session(s, parent, nb); return; }  // one exists already
+    // SNAP_CAPTURE_CHECK (tests): when the block committed exactly to the boundary, the stored state must equal the
+    // sequence's own end-of-step state byte for byte (the store at row k is the replay's state at its end).
+    static const bool cap_check = knob::i(KN::SNAP_CAPTURE_CHECK) > 0;
+    if (cap_check && s.computed == b) {
+      const int r = m.slot_compare(slot, s.slot);
+      if (r == 0) stat_cap_check_same++;
+      else if (r > 0) stat_cap_check_diff++;
+    }
     node.snapshot = slot;
     node.dsnap = 1;
     snapshot_count++;

@@ -1742,6 +1742,15 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   bool replay_snap_ok() const override {
     return verify && !ple_state.buf && !cfg.qwen4 && !cfg.mtp && !conv_state.empty() && cfg.conv_k == 4;
   }
+  int slot_compare(int a, int b) const override {
+    std::vector<std::pair<const char*, size_t>> ra, rb;
+    cache.slot_regions(a, [&](char* p, size_t n) { ra.push_back({p, n}); });
+    cache.slot_regions(b, [&](char* p, size_t n) { rb.push_back({p, n}); });
+    if (ra.size() != rb.size() || ra.empty()) return -1;
+    for (size_t i = 0; i < ra.size(); i++)
+      if (ra[i].second != rb[i].second || memcmp(ra[i].first, rb[i].first, ra[i].second)) return 1;
+    return 0;
+  }
   void set_replay_snap(int b, int k, int dst) override {
     if (b < 0 || b >= max_seqs) return;
     int* t = rs_tab.ptr<int>();

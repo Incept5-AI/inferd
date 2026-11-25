@@ -737,6 +737,9 @@ int main(int argc, char** argv) {
         printf("inferd: SNAP_CAPTURE: %llu replay snapshots armed, %llu taken, %llu missed (commit short of the boundary), "
                "%llu without a slot\n", (unsigned long long)sch.stat_cap_armed, (unsigned long long)sch.stat_cap_taken,
                (unsigned long long)sch.stat_cap_missed, (unsigned long long)sch.stat_cap_noslot);
+      if (sch.stat_cap_check_same || sch.stat_cap_check_diff)
+        printf("inferd: SNAP_CAPTURE_CHECK: %llu landed captures byte-identical to the sequence's state, %llu different\n",
+               (unsigned long long)sch.stat_cap_check_same, (unsigned long long)sch.stat_cap_check_diff);
       if (sch.stat_grammar_fix)
         printf("inferd: structured output: %llu block tokens replaced by the grammar, %llu re-prefills\n",
                (unsigned long long)sch.stat_grammar_fix, (unsigned long long)sch.stat_grammar_rollback);
