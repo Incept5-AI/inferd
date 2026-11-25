@@ -456,6 +456,11 @@ struct Glm5Flash {
     snprintf(name, sizeof name, "mlx_qmm_b%d_bm%d_al%s", W.bits, bm, W.N % 64 == 0 ? "true" : "false");
     int zero = 0;
     e.k(g.pso_fc(name, {{40, false}})).buf(0, W.wq).buf(1, W.s).buf(2, W.b).buf(3, A).buf(4, C).args(5, W.K).args(6, W.N).args(7, M);
+    if (Enc::prof) {  // PROF_KERNELS only: name the shape (N x K, rows) so each projection gets its own table row
+      char b[40];
+      snprintf(b, sizeof b, " [%dx%d M%d]", W.N, W.K, M);
+      e.pname += b;
+    }
     e.args(8, lda).args(11, zero);
     e.groups(S3((W.N + 63) / 64, (M + bm - 1) / bm), S3(128));
   }
