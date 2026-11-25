@@ -202,7 +202,9 @@ struct G5Engine {
   static int& mma_pf() { static int v = knob::i(KN::G5_MMA_PF); return v; }
   BufRef moffs_;
   // G5_SKIP=a,b,...: leave out named parts of a step (timing only: the logits are garbage). kda, conv, attn, idx,
-  // idxtop, experts, shared, bdpart / bdfin (the fused mHC boundary's launches), mmraw (indexer pool gate), router (m1).
+  // idxtop, experts, shared, bdpart / bdfin (the fused mHC boundary's launches), mmraw (indexer pool gate), router (m1);
+  // dense groups at prefill-sized steps (25 Nov): kdaqkv (KDA q / k / v), kdanar (KDA fa / ga / b / fb / gb), kdao (KDA o),
+  // mlaproj (q_a / kv_a / ik / q_b / iq / iw), mlahead (the per-head embed_q / unembed_out loops), mlao (MLA o_proj).
   static std::string& skip() { static std::string sk = knob::raw(KN::G5_SKIP) ? std::string(",") + knob::raw(KN::G5_SKIP) + "," : ""; return sk; }
   static bool on(const char* part) {
     const std::string& sk = skip();
@@ -456,10 +458,8 @@ struct G5Engine {
           e.k(nm).buf(0, yn).buf(1, y.o.q.wq).buf(2, y.o.q.s).buf(3, y.o.q.b).buf(4, r_).args(5, oa);
           e.groups(S3(tgs), S3(thr));
         } else if (y.linear) {
-          for (int p = 0; p < 3; p++) m.mm(e, xn, (p == 0 ? y.q : p == 1 ? y.k : y.v).q, qkv.at((size_t)p * R * C * 2), R);
-          m.mm(e, xn, y.fa.q, fa, R);
-          m.mm(e, xn, y.ga.q, ga, R);
-          m.mm(e, xn, y.b.q, bb, R);
+          if (on("kdaqkv")) for (int p = 0; p < 3; p++) m.mm(e, xn, (p == 0 ? y.q : p == 1 ? y.k : y.v).q, qkv.at((size_t)p * R * C * 2), R);
+          if (on("kdanar")) { m.mm(e, xn, y.fa.q, fa, R); m.mm(e, xn, y.ga.q, ga, R); m.mm(e, xn, y.b.q, bb, R); }
           if (on("conv")) {
             e.k("g5s_conv").buf(0, qkv).buf(1, y.conv_w).buf(2, ktail[li]).buf(3, conv).buf(4, rs).buf(5, rp).buf(6, sq).args(7, st);
             e.threads(S3(C, R, 3), S3(256));
@@ -469,8 +469,7 @@ struct G5Engine {
           G5Args ca{R, C, m.Hl, 0, 0, 0};
           e.k("g5_qk_l2").buf(0, conv).args(1, ca);
           e.groups(S3(m.Hl, R, 2), S3(32));
-          m.mm(e, fa, y.fb.q, fb, R);
-          m.mm(e, ga, y.gb.q, gbuf, R);
+          if (on("kdanar")) { m.mm(e, fa, y.fb.q, fb, R); m.mm(e, ga, y.gb.q, gbuf, R); }
           G5Args ga_{R, C, m.Hl, 0, 0, m.lower};
           e.k("g5_kda_gates").buf(0, fb).buf(1, y.A_log).buf(2, y.dt_bias).buf(3, gf).buf(4, bb).buf(5, beta).args(6, ga_);
           e.threads(S3(C, R), S3(256));
@@ -488,13 +487,13 @@ struct G5Engine {
           G5Args na{R, C, m.Hl, 0, 0, m.eps};
           e.k("g5_onorm").buf(0, yk).buf(1, gbuf).buf(2, y.onorm).buf(3, yn).args(4, na);
           e.groups(S3(m.Hl, R), S3(32));
-          m.mm(e, yn, y.o.q, r_, R);
+          if (on("kdao")) m.mm(e, yn, y.o.q, r_, R);
         } else {
           const bool xs = R <= FR && !xa_st[li].empty(), qs = R <= FR && any_long && qr_st[li].w.N;  // P19h
           if (xs) {
             const BufRef outs[4] = {qa, kva, ikr, iwb};
             for (const Stack& st : xa_st[li]) enc_seg(e, st, xn, outs, R);
-          } else m.mm(e, xn, y.q_a.q, qa, R);
+          } else if (on("mlaproj")) m.mm(e, xn, y.q_a.q, qa, R);
           static const bool mla_norms = knob::i(KN::G5_MLA_NORMS);
           int W512 = 512, W128 = 128;
           G5Args gm{R, D, 128, 0, 0, 0};
@@ -514,19 +513,19 @@ struct G5Engine {
             if (qs) {
               const BufRef outs[2] = {qb, iqb};
               enc_seg(e, qr_st[li], qan, outs, R);
-            } else m.mm(e, qan, y.q_b.q, qb, R);
+            } else if (on("mlaproj")) m.mm(e, qan, y.q_b.q, qb, R);
           } else {
           rmsnorm(e, qa, y.q_a_norm, qan, R, m.qlora);
           if (qs) {
             const BufRef outs[2] = {qb, iqb};
             enc_seg(e, qr_st[li], qan, outs, R);
-          } else m.mm(e, qan, y.q_b.q, qb, R);
-          if (!xs) m.mm(e, xn, y.kv_a.q, kva, R);
+          } else if (on("mlaproj")) m.mm(e, qan, y.q_b.q, qb, R);
+          if (!xs && on("mlaproj")) m.mm(e, xn, y.kv_a.q, kva, R);
           rmsnorm(e, kva, y.kv_a_norm, lr, R, kv);
           e.k("g5s_cache_put").buf(0, lr).buf(1, lat[li]).buf(2, rs).buf(3, rp).buf(4, sq).args(5, st).args(6, W512);
           e.threads(S3(512, R), S3(256));
           // Indexer keys and pool gates are cached for every row (later steps select over them).
-          if (!xs) m.mm(e, xn, y.ik.q, ikr, R);
+          if (!xs && on("mlaproj")) m.mm(e, xn, y.ik.q, ikr, R);
           e.k("g5_layernorm128").buf(0, ikr).buf(1, y.ik_w).buf(2, y.ik_b).buf(3, ikn);
           e.groups(S3(R), S3(32));
           e.k(g5_mm_raw_k(D)).buf(0, xn).buf(1, y.igate).buf(2, igs).args(3, gm);
@@ -539,8 +538,8 @@ struct G5Engine {
           e.k("g5s_pool").buf(0, ikc[li]).buf(1, igc[li]).buf(2, y.iape).buf(3, pools[li]).buf(4, sq).args(5, st);
           e.threads(S3(128, maxwin, NS), S3(128));
           if (any_long) {
-            if (!qs) m.mm(e, qan, y.iq.q, iqb, R);
-            if (!xs) m.mm(e, xn, y.iw.q, iwb, R);
+            if (!qs && on("mlaproj")) m.mm(e, qan, y.iq.q, iqb, R);
+            if (!xs && on("mlaproj")) m.mm(e, xn, y.iw.q, iwb, R);
             G5Step ss = st;
             ss.eps = 1.f / std::sqrt(32.f) / std::sqrt(128.f);
             static const bool idx_mma = !knob::present(KN::G5_IDX_SCALAR);
@@ -588,7 +587,7 @@ struct G5Engine {
             G5Mh mp{kv, dq, dq, H * dq, R * kv, kv};
             e.k(nm).buf(0, qb).buf(1, y.eq.q.wq).buf(2, y.eq.q.s).buf(3, y.eq.q.b).buf(4, qlat).args(5, mp);
             e.groups(S3(kv / 8, H, R), S3(256));
-          } else
+          } else if (on("mlahead"))
             for (int h = 0; h < H; h++)
               m.mm(e, qb.at((size_t)h * dq * 2), y.eq.at(h), qlat.at((size_t)h * R * kv * 2), R, H * dq);
           G5Step sa = st;
@@ -645,7 +644,7 @@ struct G5Engine {
             G5Mh mp{dvh, kv, R * kv, kv, rows ? dvh : R * dvh, rows ? H * dvh : dvh};
             e.k(nm).buf(0, olat).buf(1, y.uo.q.wq).buf(2, y.uo.q.s).buf(3, y.uo.q.b).buf(4, rows ? orows : oh).args(5, mp);
             e.groups(S3(dvh / 8, H, R), S3(256));
-          } else
+          } else if (on("mlahead"))
             for (int h = 0; h < H; h++)
               m.mm(e, olat.at((size_t)h * R * kv * 2), y.uo.at(h), oh.at((size_t)h * R * dvh * 2), R);
           if (!(small && mla_norms && R <= FR)) {
@@ -653,7 +652,7 @@ struct G5Engine {
             e.k("g5_heads_to_rows").buf(0, oh).buf(1, orows).args(2, ta);
             e.threads(S3(dvh, R, H), S3(256));
           }
-          m.mm(e, orows, y.o_mla.q, r_, R);
+          if (on("mlao")) m.mm(e, orows, y.o_mla.q, r_, R);
         }
         if (use_bd) {
           pend = 1;
