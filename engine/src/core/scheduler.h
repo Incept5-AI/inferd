@@ -943,7 +943,8 @@ struct Scheduler {
     const int b = s.cap_at, slot = s.cap_slot;
     s.cap_slot = s.cap_at = -1;
     // every position below b holds a delivered token (a stop token inside the block ends the valid rows there)
-    if (b > std::min(s.computed, (int)s.tokens.size() - 1)) { free_slots.push_back(slot); stat_cap_missed++; return; }
+    static const int cap_shift = knob::i(KN::SNAP_CAPTURE_SHIFT);  // negative control: the stored row is b + shift
+    if (b + std::max(0, cap_shift) > std::min(s.computed, (int)s.tokens.size() - 1)) { free_slots.push_back(slot); stat_cap_missed++; return; }
     const int nb = b / KV_BLOCK;
     int parent = -1;
     for (int i = 0; i < nb; i++) {
@@ -2096,7 +2097,8 @@ struct Scheduler {
         s.cap_slot = free_slots.back();
         free_slots.pop_back();
         s.cap_at = b;
-        m.set_replay_snap((int)j, k, s.cap_slot);
+        static const int cap_shift = knob::i(KN::SNAP_CAPTURE_SHIFT);  // negative control only
+        m.set_replay_snap((int)j, k + cap_shift, s.cap_slot);
         stat_cap_armed++;
       }
     StepHooks& hk = m.hooks();
