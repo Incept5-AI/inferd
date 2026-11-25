@@ -85,6 +85,11 @@ int main(int argc, char** argv) {
             g.dev.recommendedMaxWorkingSetSize / 1073741824.0);
     fprintf(stderr, "glm5f_server: G5_MMA_PF=%d (%s): prefill MLA attention key gather %s\n", G5Engine::mma_pf(),
             knob::set(KN::G5_MMA_PF) ? "set explicitly" : "default", G5Engine::mma_pf() ? "pipelined (glm5f_mmapf)" : "not pipelined");
+    fprintf(stderr, "glm5f_server: G5_PF_PHASES=%d (%s): prefill-sized steps %s\n", G5Engine::pf_phases(),
+            knob::set(KN::G5_PF_PHASES) ? "set explicitly" : "default",
+            G5Engine::pf_phases() >= 3 ? "run independent GEMMs, KDA groups and the shared expert in concurrent phases" :
+            G5Engine::pf_phases() == 2 ? "run independent GEMMs and KDA groups in concurrent phases" :
+            G5Engine::pf_phases() == 1 ? "run independent GEMMs in concurrent phases" : "serial (off)");
     // G5_PRESIZE=1 (IDEAS #96; 8 users on the 256 GB Studio): size the step scratch now, with the largest steps this
     // configuration can make, so the footprint is final before the first request (with PRETOUCH=1 it is physical too)
     // and a shape that does not fit fails here, not mid-request. Slot 0 takes prompt chunks of prefill_rows until one

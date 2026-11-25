@@ -200,7 +200,7 @@ struct G5Engine {
   // G5_MMA_PF=1 (default since 25 Nov, Perf/Exact, identical bits; 0 = opt out): g5s_mla_mma with the key gather
   // software-pipelined (kernels/model/glm5f_mmapf.metal). glm5f_server prints the resolved value at start-up.
   static int& mma_pf() { static int v = knob::i(KN::G5_MMA_PF); return v; }
-  // G5_PF_PHASES=1 (opt-in probe, Perf/Exact; puts prefill-sized steps on the concurrent encoder itself): at prefill-sized steps, independent GEMMs that share an
+  // G5_PF_PHASES (default 3 since 25 Nov, 0 = opt out; Perf/Exact; puts prefill-sized steps on the concurrent encoder itself): at prefill-sized steps, independent GEMMs that share an
   // input run in one phase of the concurrent encoder (no barrier between them), so the narrow ones overlap the wide ones.
   // Scheduling only: same kernels, same inputs, disjoint outputs, same bits. Off with QA8 (its scratch is shared).
   static int& pf_phases() { static int v = knob::i(KN::G5_PF_PHASES); return v; }
