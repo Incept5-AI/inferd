@@ -524,8 +524,17 @@ struct Scheduler {
   // Write the chain ending at node `id` (which carries a snapshot) to the SSD tier, if it is not there already. Returns
   // whether the chain is on the tier afterwards (Codex review 2026-11-03, R05): whatever acknowledges persistence (a
   // context saved with "ssd", an offload) checks it, and a session learns its entry (Session::ssd) only once it exists.
+  // INFERD_DEBUG=adm host-time accounting per step (q27-gap 25 Nov): admit, evict (spill included), spill_chain.
+  double h_admit = 0, h_evict = 0, h_spill = 0;
+  struct HostTimer {
+    double& acc;
+    std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+    explicit HostTimer(double& a) : acc(a) {}
+    ~HostTimer() { acc += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(); }
+  };
   bool spill_chain(int id, int prio = 0) {
     if (!spill) return false;
+    HostTimer ht(h_spill);
     {
       const auto& t = cache.nodes.at(id);
       if (t.snapshot == -1) return false;  // no state to write (a session mark whose snapshot was dropped)
@@ -856,6 +865,7 @@ struct Scheduler {
   // `keep`: a node whose snapshot the caller is about to use (never the victim, nor its snapshot dropped).
   // opportunistic: the slot is for a decode snapshot; with SNAP_KEEP_LIVE it never takes a chain's last snapshot.
   bool evict(size_t blocks, size_t slots, int keep = -1, bool opportunistic = false) {
+    HostTimer ht(h_evict);
     while (n_free < blocks || free_slots.size() < slots) {
       int victim = -1;
       uint64_t best = UINT64_MAX;
@@ -2045,7 +2055,11 @@ struct Scheduler {
       }
     adm_why = "";
     adm_new = 0;
-    admit(restores, zeros);
+    h_admit = h_evict = h_spill = 0;
+    {
+      HostTimer ht(h_admit);
+      admit(restores, zeros);
+    }
     if (running.empty()) { x1prof.last_ok = false; return false; }
     // Priority also orders the work (PREFILL_PRIORITY, default on): prefill is planned in running order, so a stable
     // sort by priority (highest first) serves an agent's prompt before lower-priority ones that arrived earlier. Within
@@ -2550,8 +2564,9 @@ struct Scheduler {
               std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_plan).count(), rec.gpu_ms());
     if (debug) rec.report_parts(stderr);
     if (adm_log && adm_line[0])
-      fprintf(stderr, "[%.3f s] %s | %.1f ms (GPU %.1f)\n", std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(),
-              adm_line, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_plan).count(), rec.gpu_ms());
+      fprintf(stderr, "[%.3f s] %s | %.1f ms (GPU %.1f) | host: admit %.1f, evict %.1f (spill %.1f) ms\n", std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(),
+              adm_line, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_plan).count(), rec.gpu_ms(),
+              h_admit, h_evict, h_spill);
     const std::string err = rec.error();  // every submission of the step (empty: none)
     if (!err.empty()) {  // snapshots published this step hold no valid state: drop them (Codex review R01)
       for (int id : pending_snaps)
