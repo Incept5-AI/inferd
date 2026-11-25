@@ -500,6 +500,26 @@ class SamplingFields(unittest.TestCase):
             r = run(main(why))
             self.assertEqual(r.status_code, 400, (why, r.text))
 
+    def test_return_token_ids(self):  # vLLM >= 0.10.2
+        async def main(path, body):
+            eng, fake = fresh()
+            async with client() as c:
+                return await c.post(path, json=body)
+        hello = [ord(x) for x in "hello"]
+        j = run(main("/v1/chat/completions", {**CHAT, "enable_thinking": False, "return_token_ids": True})).json()
+        self.assertEqual(j["choices"][0]["token_ids"], hello)
+        self.assertTrue(j["prompt_token_ids"])
+        j = run(main("/v1/chat/completions", {**CHAT, "enable_thinking": False})).json()
+        self.assertNotIn("token_ids", j["choices"][0])
+        self.assertNotIn("prompt_token_ids", j)
+        j = run(main("/v1/completions", {"prompt": "hi", "max_tokens": 9, "return_token_ids": True})).json()
+        self.assertEqual((j["choices"][0]["token_ids"], j["choices"][0]["prompt_token_ids"]), (hello, [104, 105]))
+        r = run(main("/v1/chat/completions", {**CHAT, "enable_thinking": False, "return_token_ids": True, "stream": True}))
+        chunks = [json.loads(ln[6:]) for ln in r.text.splitlines() if ln.startswith("data: {")]
+        self.assertTrue(chunks[0]["prompt_token_ids"])
+        self.assertEqual([t for ch in chunks for c in ch["choices"] for t in c.get("token_ids") or []], hello)
+        self.assertEqual(run(main("/v1/chat/completions", {**CHAT, "return_token_ids": "yes"})).status_code, 400)
+
     def test_return_tokens_as_token_ids_and_skip_special(self):
         async def main(extra, skip=None):
             eng, fake = fresh()

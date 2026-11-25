@@ -1319,7 +1319,7 @@ def v_sampling_extras(b, chat):
                                                        for t in sti)):
         raise _bad("stop_token_ids", "at most 64 non-negative integers")
     for k in ("ignore_eos", "include_stop_str_in_output", "skip_special_tokens", "spaces_between_special_tokens",
-              "echo", "add_special_tokens", "return_tokens_as_token_ids"):
+              "echo", "add_special_tokens", "return_tokens_as_token_ids", "return_token_ids"):
         v_type(b, k, bool, "true or false")
     v_type(b, "user", str, "a string")
     v_type(b, "metadata", dict, "an object")
@@ -2311,6 +2311,7 @@ async def complete(body, prompts=None):
     stops = parse_stop(body.get("stop"))  # validated by check_chat
     keep_stop = bool(body.get("include_stop_str_in_output"))
     as_ids = body.get("return_tokens_as_token_ids") is True  # vLLM: logprobs token strings as "token_id:<id>"
+    want_ids = body.get("return_token_ids") is True  # vLLM >= 0.10.2: prompt_token_ids + each choice's token_ids
     # skip_special_tokens: true (explicitly; absent keeps inferd's behaviour, which is vLLM's output whenever the model
     # emits no special token outside the stop ids): special tokens are left out of the text (not of the token counts,
     # logprobs or stop handling). The reasoning and tool-call markers are never left out: the text is parsed on them.
@@ -2517,6 +2518,7 @@ async def complete(body, prompts=None):
             n_p = len(prompt.get("tokens", []))
             dt, state = Detok(skip), {"reasoning": thinking, "buf": "", "tool": force, "pend": ""}
             sm, used, lps, off, first = (StopMatcher(stops, keep_stop) if stops else None), 0, [], 0, None
+            tids = []  # return_token_ids: generated ids not yet attached to a chunk
 
             def piece(delta, finish=None, **extra):
                 nonlocal off
@@ -2533,6 +2535,9 @@ async def complete(body, prompts=None):
                     lps.clear()
                 else:
                     c["logprobs"] = None
+                if want_ids and (tids or finish is not None) and (delta or finish):
+                    c["token_ids"] = tids[:]
+                    tids.clear()
                 c["finish_reason"] = finish
                 if finish is not None or not chat:
                     c["stop_reason"] = extra.pop("stop_reason", None)
@@ -2542,7 +2547,8 @@ async def complete(body, prompts=None):
             ev = None
             try:
                 if chat:
-                    yield piece({"role": "assistant", "content": ""})
+                    yield piece({"role": "assistant", "content": ""},
+                                **({"prompt_token_ids": prompt.get("tokens", [])} if want_ids else {}))
                 if echo or (not chat and body.get("echo")):
                     text0 = echo if chat else prompt.get("text") or ""
                     off = len(text0)
@@ -2553,6 +2559,8 @@ async def complete(body, prompts=None):
                     if "t" in ev:
                         used += len(ev["t"])
                         first = first or time.monotonic()
+                        if want_ids:
+                            tids.extend(ev["t"])
                         if "lp" in ev:
                             lps.append((ev["t"][0], ev["lp"][0], ev["lp"][1]))
                         r, c = split(state, "".join(dt.add(t) for t in ev["t"]))
@@ -2743,6 +2751,8 @@ async def complete(body, prompts=None):
                 text = (prompts[i // n].get("text") or "") + text
             choices.append({"index": i, "text": text, "logprobs": lp_obj, "finish_reason": finish,
                             "stop_reason": stop_reason(ev, matched)})
+            if want_ids:
+                choices[-1].update(prompt_token_ids=prompts[i // n].get("tokens", []), token_ids=list(out))
             continue
         calls = []
         if force:
@@ -2760,8 +2770,11 @@ async def complete(body, prompts=None):
             msg["reasoning_content"] = msg["reasoning"] = reasoning
         choices.append({"index": i, "message": msg, "logprobs": lp_obj, "finish_reason": finish,
                         "stop_reason": stop_reason(ev, matched)})
+        if want_ids:
+            choices[-1]["token_ids"] = list(out)
     return JSONResponse({"id": cid, "object": obj, "created": created, "model": model, "system_fingerprint": None,
-                         "choices": choices, "usage": usage(evs), "inferd": {"sampling": sampling_info(evs[0])}})
+                         "choices": choices, "usage": usage(evs), "inferd": {"sampling": sampling_info(evs[0])},
+                         **({"prompt_token_ids": prompts[0].get("tokens", [])} if want_ids and chat else {})})
 
 
 # Structured output (response_format): the instruction goes on the last user turn, the answer's JSON is extracted and
