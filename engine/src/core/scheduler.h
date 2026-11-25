@@ -441,7 +441,41 @@ struct Scheduler {
     int far_every = 1;  // set to 4 without neural accelerators (see choose)
     int cand[kC] = {4, 5, 8, 12, 16};  // MoE targets: {2, 3, 4, 5, 8} (the Scheduler constructor)
     double hits[kMaxBlock] = {}, trials[kMaxBlock] = {};
-    struct Cell { double t[kC] = {}; int n[kC] = {}; uint64_t steps = 0; };
+    struct Cell { double t[kC] = {}; int n[kC] = {}; uint64_t steps = 0;
+                  double a[kC] = {}, r[kC] = {}; uint64_t last[kC] = {}; int nr[kC] = {}; };
+    // SPEC_TUNE=2 (q27-gap, opt-in, host-only): "probe" mode. Each regime keeps an EWMA (weight SPEC_TUNE_ALPHA) of the
+    // tokens committed per ms measured at each block (r) and of the tokens per cycle (a), and takes the best block.
+    // Every SPEC_TUNE_PROBE-th step it probes the candidate measured longest ago. With SPEC_TUNE_CAP > 0, probes go only
+    // to wider blocks, and only while the best block's tokens per cycle are at least that fraction of its length.
+    // No acceptance model, so nothing lags a change of text. The 27B on the M5 Pro held block 4 through rounds 2-3 while
+    // 96-97% of its cycles committed 4/4, and those runs fell to 4.2 tok/cycle.
+    // Results (exact, SNAP_CAPTURE=1 DSNAP_SPILL=0, 4 interleaved runs per arm):
+    //   16 x 16k: default 197.2, SPEC_TUNE=2 212.3, + SPEC_TUNE_CAP=0.9 215.8 tok/s.
+    //   8 x 16k: default 177.3-191.7 (bimodal), SPEC_TUNE=2 186.2, + SPEC_TUNE_CAP=0.9 190.5 (sd 0.8).
+    int mode = knob::i(KN::SPEC_TUNE);
+    int probe_every = knob::i(KN::SPEC_TUNE_PROBE);
+    double alpha = knob::strictf(KN::SPEC_TUNE_ALPHA);
+    double cap_frac = knob::strictf(KN::SPEC_TUNE_CAP);
+    int choose_probe(Cell& c, int maxL, int dflt) {
+      int best = -1, oldest = -1;
+      for (int i = 0; i < kC; i++) {
+        if (cand[i] > maxL) continue;
+        if (c.nr[i] == 0) return i;  // every candidate measured once first (the fixed rule's block first: choose)
+        if (best < 0 || c.r[i] > c.r[best]) best = i;
+      }
+      if (best < 0) {
+        for (int i = 0; i < kC; i++) if (cand[i] == dflt) return i;
+        return 0;
+      }
+      // probing the stalest block whatever its width cost 2.7% at 8 x 16k (block 8 at 7.8 tok/cycle counted as at cap,
+      // and the probes went to blocks 4 / 5), so with SPEC_TUNE_CAP > 0 only wider blocks are probed
+      const bool capped = cap_frac <= 0 || c.a[best] >= cap_frac * cand[best];
+      if (probe_every > 0 && c.steps % probe_every == 0 && capped)
+        for (int i = 0; i < kC; i++)
+          if (cand[i] <= maxL && i != best && (cap_frac <= 0 || cand[i] > cand[best]) &&
+              (oldest < 0 || c.last[i] < c.last[oldest])) oldest = i;
+      return oldest >= 0 ? oldest : best;
+    }
     std::unordered_map<int, Cell> cells;
     static int key(int n_dec, double ctx) {
       const int nb = n_dec <= 2 ? n_dec : n_dec <= 4 ? 4 : n_dec <= 6 ? 6 : n_dec <= 8 ? 8 : n_dec <= 12 ? 12 :
@@ -460,6 +494,12 @@ struct Scheduler {
     int choose(int k, int n_dec, int maxL, int dflt) {
       Cell& c = cells[k];
       c.steps++;
+      if (mode == 2) {
+        bool any = false;
+        for (int i = 0; i < kC; i++) any |= c.nr[i] > 0;
+        if (!any) for (int i = 0; i < kC; i++) if (cand[i] == dflt && cand[i] <= maxL) return i;
+        return choose_probe(c, maxL, dflt);
+      }
       int best = -1, least = -1;
       double bs = 0;
       for (int i = 0; i < kC; i++) {
@@ -492,8 +532,18 @@ struct Scheduler {
         hits[k] = hits[k] * 0.999 + (c - 1 >= k);
       }
     }
-    void timed(int k, int i, double ms) {
+    void timed(int k, int i, double ms, double tokens = 0, int cycles = 0) {
       Cell& c = cells[k];
+      if (cycles > 0) {  // tokens per cycle at this block (EMA 0.2, as measured in q27-gap 91c96af)
+        const double y = tokens / cycles;
+        if (y > 0) c.a[i] = c.n[i] && c.a[i] > 0 ? 0.8 * c.a[i] + 0.2 * y : y;
+      }
+      if (tokens > 0 && ms > 0) {  // SPEC_TUNE=2: tokens per ms at this block (EWMA SPEC_TUNE_ALPHA)
+        const double x = tokens / ms;
+        c.r[i] = c.nr[i] ? (1 - alpha) * c.r[i] + alpha * x : x;
+        c.nr[i]++;
+        c.last[i] = c.steps;
+      }
       c.t[i] = c.n[i] ? 0.8 * c.t[i] + 0.2 * ms : ms;
       c.n[i]++;
     }
@@ -2741,7 +2791,9 @@ struct Scheduler {
         bool filled = false;
         for (size_t j = 0; j < who.size(); j++) e += tuner.expect(counts[j]), filled |= counts[j] > L;
         if (filled) ms *= who.size() * tuner.expect(L) / e;
-        tuner.timed(tune_key, tune_i, ms);
+        double cyc = 0;  // SPEC_TUNE=2: this step's committed tokens
+        for (size_t j = 0; j < who.size(); j++) cyc += step_res.commit[j];
+        tuner.timed(tune_key, tune_i, ms, cyc, (int)who.size());
         if (debug && tuner.cells[tune_key].steps % 64 == 0) {
           auto& c = tuner.cells[tune_key];
           const int* tc = tuner.cand;
