@@ -392,5 +392,29 @@ check "unchanged: stop while running" cmp -s $REC/pos-old-stop.txt $REC/pos-new-
 out=$(<$REC/pos-new-inferd.txt)
 check "positional start passes the six numbers through" eval 'has "argv $M/Qwen3.8-27B-4bit $SOCK1 16 1024 0 8 32768"'
 
+# --- the start wait never accepts the previous start's log (mini-m6-2, 25 Nov 08:23: "inferd did not start in 360 s"
+# ~1 s after the start, empty engine log). Before the fix the engine log was truncated by the forked child, so the wait
+# could read the previous start's "listening on", stop waiting, and fail on the truncated log. The race needs the child
+# to be scheduled late, so it cannot be forced from here: the construct alone (fork + `> log &`, then grep) lost it in 22
+# of 400 tries under CPU load and 0 of 400 idle, and the whole old run.sh passed 180 stressed starts of this case on
+# mini-m6 (its window is narrower). So this case exercises the condition (a stale log before every start, the CPU busy,
+# RACE_N starts, default 30, 0 skips) and guards the contract; it is not a deterministic reproduction.
+# RACE_SH=<run.sh> runs it against another copy.
+RACE_N=${RACE_N:-30} RS=${RACE_SH:-$R}
+if (( RACE_N > 0 )); then
+  [[ $RS != $R ]] && { mkdir -p $T/race/tools; cp $RS $T/race/run.sh; chmod +x $T/race/run.sh; cp -R $E/build $T/race/; cp $E/tools/models.zsh $T/race/tools/; RS=$T/race/run.sh; }
+  burn=(); for k in {1..$(( $(sysctl -n hw.ncpu) * 2 ))}; do yes > /dev/null & burn+=$!; mine+=$!; done
+  bad=0 first=
+  for k in {1..$RACE_N}; do
+    mkdir -p $T/logs; print -r -- "inferd: listening on $SOCK1 (a previous start)" > $T/logs/inferd-$P1.log
+    out=$(INFERD_RAM_GB=32 $RS start --model 27b --port $P1 --spill off 2>&1); rc=$?
+    if (( rc != 0 )) || ! has "up on 127.0.0.1:$P1"; then bad=$((bad + 1)); [[ -z $first ]] && first=$out; fi
+    $RS stop $P1 >/dev/null 2>&1
+  done
+  for p in $burn; do kill $p 2>/dev/null; done
+  out=$first
+  check "a stale 'listening on' never ends the start wait ($RACE_N starts under CPU load: $bad failed)" test $bad -eq 0
+fi
+
 print "\n$pass passed, $fail failed"
 (( fail == 0 ))

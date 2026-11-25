@@ -352,21 +352,29 @@ fi
 
 rm -f -- "$LOGF"; print -r -- "$LOGS" > "$LOGF"
 rm -f -- "$SPILLF"; print -r -- "${SPILL_DIR:-}" > "$SPILLF"
+# The logs are emptied here, before anything is launched, and the processes append to them. A `> log` on the
+# background command truncates in the forked child, so the wait below could read the previous start's "listening on"
+# before the child got to it, end at once, and then fail on the truncated log: "inferd did not start in 360 s" about
+# a second after the start, with an empty engine log (mini-m6-2 25 Nov 08:23; the same construct alone loses the race
+# in 22 of 400 starts under CPU load). Ready also needs the engine's socket, which cannot predate this start.
+: > "$LOGS/inferd-$PORT.log" && : > "$LOGS/serve-$PORT.log" || die "cannot write the logs in $LOGS"
 INFERD_HOME=$PWD DRAFT=${DRAFT:-} nohup ./build/inferd "$MODEL" "$SOCK" "$RUNNING" "$STEP" "$KV" "$SNAPS" "$MAXCTX" \
-  > "$LOGS/inferd-$PORT.log" 2>&1 < /dev/null &
+  >> "$LOGS/inferd-$PORT.log" 2>&1 < /dev/null &
 print -r -- $! > "$IPID"
 ipid=$!
+t0=$SECONDS
+ready() { [[ -S $SOCK ]] && grep -q "listening on" "$LOGS/inferd-$PORT.log" 2>/dev/null }  # the socket: removed above
 for i in {1..720}; do
-  grep -q "listening on" "$LOGS/inferd-$PORT.log" 2>/dev/null && break
+  ready && break
   alive $ipid || { print -u2 'inferd died:'; tail -5 "$LOGS/inferd-$PORT.log"; rm -f -- "$IPID"; exit 1; }
   sleep 0.5
 done
-grep -q "listening on" "$LOGS/inferd-$PORT.log" || { stop_pid $ipid inferd; die "inferd did not start in 360 s"; }
+ready || { stop_pid $ipid inferd; die "inferd did not start in $(( SECONDS - t0 )) s (it waits up to 360 s)"; }
 [[ -S $SOCK && -O $SOCK ]] || { stop_pid $ipid inferd; die "inferd's socket $SOCK is missing or not ours"; }
 [[ $(stat -f %Lp "$SOCK") == 600 ]] || print -u2 "run.sh: warning: $SOCK is not mode 600 (its directory is 700)"
 
 INFERD_MAX_MODEL_LEN=$MAXCTX nohup "$PY" -I frontend/serve.py --model "$MODEL" --socket "$SOCK" --host "$HOST" \
-  --port "$PORT" > "$LOGS/serve-$PORT.log" 2>&1 < /dev/null &  # the cap: /v1/models max_model_len (env: argv unchanged)
+  --port "$PORT" >> "$LOGS/serve-$PORT.log" 2>&1 < /dev/null &  # the cap: /v1/models max_model_len (env: argv unchanged)
 print -r -- $! > "$SPID"
 spid=$!
 [[ $HOST == (0.0.0.0|::|\[::\]) ]] && CHECK=127.0.0.1 || CHECK=$HOST
