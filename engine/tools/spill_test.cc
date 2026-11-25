@@ -148,6 +148,17 @@ static void flip_byte(const std::string& p, long off) {
   fclose(f);
 }
 
+// SPILL_ASYNC=1 runs every case through the writer thread: a spill counts once its files are on disk (wait_all, then
+// poll: a failed write drops the entry), which is what the synchronous checks below assume.
+static bool do_spill(SpillTier& st, uint64_t h, const std::vector<int>& t, const std::vector<int>& blocks, int slot) {
+  if (!st.spill(h, t, blocks, slot)) return false;
+  if (!st.async) return true;
+  st.take_pins();
+  st.wait_all();
+  st.poll();
+  return st.entries.count(h) != 0;
+}
+
 int main() {
   char tmpl[] = "/tmp/spill_test.XXXXXX";
   std::string base = mkdtemp(tmpl);
@@ -159,7 +170,7 @@ int main() {
   {  // 1. round trip, non-persistent
     unsetenv("SPILL_PERSIST");
     SpillTier st(m, nullptr, base, 1.0, "id A");
-    CHECK(st.spill(h3, t3, {0, 1, 2}, 1), "spill");
+    CHECK(do_spill(st, h3, t3, {0, 1, 2}, 1), "spill");
     CHECK(st.used == 3 * st.bfile() + st.sfile(), "quota counts block and state files with trailers");
     CHECK(SpillTier::file_size(st.path('b', st.entries[h3].bh[0])) == st.block_bytes() + SpillTier::kTrailer, "trailer");
     m.wipe();
@@ -173,11 +184,11 @@ int main() {
     CHECK(st.entries.empty() && st.n_corrupt == 1 && st.used == 0, "corrupt entry dropped, quota released");
     // a corrupted state file / truncated file
     m.fill(3);
-    CHECK(st.spill(h3, t3, {0, 1, 2}, 1), "re-spill");
+    CHECK(do_spill(st, h3, t3, {0, 1, 2}, 1), "re-spill");
     flip_byte(st.path('s', h3), 0);
     CHECK(!st.load(st.entries.at(h3), {-1, -1, -1}, 2), "corrupt state rejected");
     CHECK(st.entries.empty(), "dropped");
-    CHECK(st.spill(h3, t3, {0, 1, 2}, 1), "re-spill 2");
+    CHECK(do_spill(st, h3, t3, {0, 1, 2}, 1), "re-spill 2");
     truncate(st.path('s', h3).c_str(), (off_t)st.state_bytes());  // trailer cut off
     CHECK(!st.load(st.entries.at(h3), {-1, -1, -1}, 2), "truncated state rejected");
   }
@@ -199,7 +210,7 @@ int main() {
     m.fill(3);
     {
       SpillTier st(m, nullptr, base, 1.0, "id P");
-      CHECK(st.spill(h3, t3, {0, 1, 2}, 1), "persistent spill");
+      CHECK(do_spill(st, h3, t3, {0, 1, 2}, 1), "persistent spill");
       CHECK(st.used == 3 * st.bfile() + st.sfile() + st.tfile(3), "quota counts the token file");
       CHECK(SpillTier::file_size(st.path('t', h3)) == st.tfile(3), "token file size");
     }
@@ -218,7 +229,7 @@ int main() {
       SpillTier st(m, nullptr, base, 1.0, "id P");
       CHECK(st.n_recovered == 0 && st.used == 0, "corrupt token file not recovered, its files removed");
       m.fill(3);
-      CHECK(st.spill(h3, t3, {0, 1, 2}, 1), "spill again");
+      CHECK(do_spill(st, h3, t3, {0, 1, 2}, 1), "spill again");
     }
     {
       SpillTier st(m, nullptr, base, 1.0, "id P, weights replaced");
@@ -230,7 +241,7 @@ int main() {
       const double gib = (3 * probe.bfile() + probe.sfile() + SpillTier::kTrailer) / (double)(1ull << 30);
       probe.~SpillTier();
       new (&probe) SpillTier(m, nullptr, base, gib, "q2");
-      CHECK(!probe.spill(h3, t3, {0, 1, 2}, 1) && probe.used == 0, "token file bytes count against the quota");
+      CHECK(!do_spill(probe, h3, t3, {0, 1, 2}, 1) && probe.used == 0, "token file bytes count against the quota");
     }
     unsetenv("SPILL_PERSIST");
   }
@@ -284,31 +295,31 @@ int main() {
       const double gib = (3 * probe.bfile() + probe.sfile()) / (double)(1ull << 30);
       probe.~SpillTier();
       new (&probe) SpillTier(m, nullptr, base, gib, "q");
-      CHECK(probe.spill(h3, t3, {0, 1, 2}, 1), "first chain fits the quota");
+      CHECK(do_spill(probe, h3, t3, {0, 1, 2}, 1), "first chain fits the quota");
       probe.pinned = h3;
-      CHECK(!probe.spill(h3b, t3b, {3, 4, 5}, 1), "quota exhausted: second chain refused");
+      CHECK(!do_spill(probe, h3b, t3b, {3, 4, 5}, 1), "quota exhausted: second chain refused");
       CHECK(probe.entries.size() == 1 && probe.has(h3) && !probe.has(h3b), "refused chain has no entry");
       CHECK(probe.used == 3 * probe.bfile() + probe.sfile() && data_files(probe.dir) == 4, "refused chain left no files or quota");
       probe.pinned = 0;
     }
     {  // a quota smaller than one chain
       SpillTier st(m, nullptr, base, 1e-9, "q");
-      CHECK(!st.spill(h3, t3, {0, 1, 2}, 1) && st.entries.empty() && st.used == 0 && data_files(st.dir) == 0,
+      CHECK(!do_spill(st, h3, t3, {0, 1, 2}, 1) && st.entries.empty() && st.used == 0 && data_files(st.dir) == 0,
             "chain larger than the quota refused");
     }
     {  // disabled tier (SPILL_GIB=0): every write refused
       SpillTier st(m, nullptr, base, 0.0, "q");
-      CHECK(!st.spill(h3, t3, {0, 1, 2}, 1) && st.entries.empty() && st.used == 0 && data_files(st.dir) == 0,
+      CHECK(!do_spill(st, h3, t3, {0, 1, 2}, 1) && st.entries.empty() && st.used == 0 && data_files(st.dir) == 0,
             "zero quota refuses every chain");
     }
     if (getuid() != 0) {  // permission error: a read-only tier directory (root ignores the mode)
       SpillTier st(m, nullptr, base, 1.0, "q");
       chmod(st.dir.c_str(), 0500);
-      CHECK(!st.spill(h3, t3, {0, 1, 2}, 1), "read-only directory: spill fails");
+      CHECK(!do_spill(st, h3, t3, {0, 1, 2}, 1), "read-only directory: spill fails");
       CHECK(st.entries.empty() && st.used == 0 && st.block_refs.empty(), "read-only directory: no entry or quota");
       chmod(st.dir.c_str(), 0700);
       CHECK(data_files(st.dir) == 0, "read-only directory: no files");
-      CHECK(st.spill(h3, t3, {0, 1, 2}, 1), "writable again: spill works");
+      CHECK(do_spill(st, h3, t3, {0, 1, 2}, 1), "writable again: spill works");
     }
     {  // short write: the state file is cut by RLIMIT_FSIZE after the block files were written; all are rolled back
       SpillTier st(m, nullptr, base, 1.0, "q");
@@ -318,7 +329,7 @@ int main() {
       lim = old;
       lim.rlim_cur = (rlim_t)std::min(st.bfile(), st.sfile()) - 1;
       setrlimit(RLIMIT_FSIZE, &lim);
-      const bool ok = st.spill(h3, t3, {0, 1, 2}, 1);
+      const bool ok = do_spill(st, h3, t3, {0, 1, 2}, 1);
       setrlimit(RLIMIT_FSIZE, &old);
       CHECK(!ok && st.entries.empty() && st.used == 0 && st.block_refs.empty(), "short write: spill fails, no entry");
       CHECK(data_files(st.dir) == 0, "short write: partial files removed");

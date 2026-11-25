@@ -426,6 +426,7 @@ constexpr double kBig = 1e18;
   X(MID_SNAP, Perf, None, Atoi, 1, "", -kBig, kBig, "lone prompt's end snapshot inside its last chunk (0 off)") \
   X(SNAP_GEN, Perf, None, Int, 128, "", 0, 1 << 24, "decode snapshot interval (rounded down to KV blocks)") \
   X(DSNAP_SPILL, Perf, None, Atoi, 1, "", 0, 1, "0: a decode snapshot dropped as redundant (a deeper snapshot on its unbranched chain) is not written to the SSD tier (q27-gap 25 Nov; host-only)") \
+  X(SPILL_ASYNC, Perf, None, Atoi, 0, "", 0, 1, "SSD tier: file writes on a writer thread (the state slot copied to host memory, KV blocks pinned until written; restores and drops wait for the writer). Host-only, same bits (q27-gap 25 Nov; opt-in)") \
   X(SNAP_CAPTURE, Perf, None, Atoi, 0, "", 0, 1, "decode snapshots at the block boundary a verify block commits across: the GDN replay writes the state there into a reserved slot (q27-gap, 25 Nov; opt-in; the stored state is the replay's own, so outputs do not change; chains and token trees, Qwen3.5-class targets)") \
   X(PIN_MAX_SLOTS, Perf, None, Int, 0, "max(1, (slots - max_running) / 2)", 0, 1 << 24, "pinned snapshot slots") \
   X(PIN_MAX_FRAC, Perf, None, Num, 0.5, "", 0, 1, "pinned fraction of the KV pool") \

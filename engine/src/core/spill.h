@@ -31,6 +31,10 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <thread>
 #include <unordered_map>
 #include "config.h"
 
@@ -108,6 +112,86 @@ struct SpillTier {
   double spill_s = 0, restore_s = 0;
   size_t bytes_w = 0, bytes_r = 0;
 
+  // SPILL_ASYNC (q27-gap 25 Nov, opt-in, host-only): spill() does the index and quota work at once but leaves the file
+  // writes to one writer thread. The state slot is copied to host memory first (the slot is reused at once); the KV
+  // blocks are written from GPU memory in place, so the caller pins them (take_pins) until poll() reports the job done.
+  // A restore or drop while any job is pending waits for the writer to drain. 16 x 16k round 1 spent ~3.3 s of one
+  // step writing 14 GiB synchronously.
+  bool async = knob::i(KN::SPILL_ASYNC) > 0;
+  struct Job {
+    uint64_t h = 0;
+    std::vector<std::pair<std::string, std::vector<std::pair<const char*, size_t>>>> files;  // block files: regions in place
+    std::string state_path;
+    std::vector<char> state;  // the state slot's bytes, copied at spill time
+    std::string tok_path;      // persist: the token file (written last, renamed into place)
+    std::vector<int> tokens;
+    std::vector<int> pins;     // memory blocks the caller pinned for this job
+    bool ok = true;
+  };
+  std::mutex jmu;
+  std::condition_variable jcv;
+  std::deque<Job*> jq, jdone;
+  size_t jpending = 0;  // queued or being written (guarded by jmu)
+  std::vector<int> new_pins;  // blocks pinned by the last spill() (take_pins)
+  std::thread writer;
+  bool wstop = false;
+  size_t async_max = 8;  // queued jobs before spill() waits (each holds a 168 MiB state copy on the 27B)
+  double async_wait_s = 0;
+  void writer_loop() {
+    for (;;) {
+      Job* j;
+      {
+        std::unique_lock<std::mutex> l(jmu);
+        jcv.wait(l, [&] { return wstop || !jq.empty(); });
+        if (jq.empty()) return;
+        j = jq.front();
+        jq.pop_front();
+      }
+      for (auto& [p, regs] : j->files)
+        if (j->ok) j->ok = write_file(p, [&](auto f) { for (auto& [q, n] : regs) f(q, n); });
+      if (j->ok) j->ok = write_file(j->state_path, [&](auto f) { f(j->state.data(), j->state.size()); });
+      if (j->ok && !j->tok_path.empty()) {
+        const std::string tmp = j->tok_path + ".tmp";
+        j->ok = write_file(tmp, [&](auto f) { f((const char*)j->tokens.data(), j->tokens.size() * 4); }) &&
+                rename(tmp.c_str(), j->tok_path.c_str()) == 0;
+        if (!j->ok) unlink(tmp.c_str());
+      }
+      std::vector<char>().swap(j->state);
+      {
+        std::lock_guard<std::mutex> l(jmu);
+        jdone.push_back(j);
+        jpending--;
+      }
+      jcv.notify_all();
+    }
+  }
+  void wait_all() {  // until every queued job is written (restores, drops, shutdown)
+    if (!async) return;
+    auto t0 = std::chrono::steady_clock::now();
+    std::unique_lock<std::mutex> l(jmu);
+    jcv.wait(l, [&] { return jpending == 0; });
+    async_wait_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  }
+  std::vector<int> take_pins() { std::vector<int> v; v.swap(new_pins); return v; }
+  // Finished jobs: the blocks to unpin; a failed job's entry is dropped (its files may be torn).
+  std::vector<int> poll() {
+    std::deque<Job*> d;
+    {
+      std::lock_guard<std::mutex> l(jmu);
+      d.swap(jdone);
+    }
+    std::vector<int> unpin;
+    for (Job* j : d) {
+      unpin.insert(unpin.end(), j->pins.begin(), j->pins.end());
+      if (!j->ok && entries.count(j->h)) {
+        fprintf(stderr, "spill: async write FAILED for a %zu-block chain: entry dropped\n", j->files.size());
+        drop(j->h);
+      }
+      delete j;
+    }
+    return unpin;
+  }
+
   bool persist = false;
   size_t n_recovered = 0;
   int lock_fd = -1;
@@ -162,6 +246,7 @@ struct SpillTier {
   SpillTier(core::CacheView& m, core::DrafterSlots* d, const std::string& base, double gib, const std::string& identity = "")
       : m(m), d(d), dir(base + "/inferd-spill"), quota((size_t)(gib * (1ull << 30))) {
     persist = knob::on(KN::SPILL_PERSIST);
+    if (async) writer = std::thread([this] { writer_loop(); });
     // One engine per tier: an exclusive lock beside the directory (inside it would be deleted by a clear), held for the
     // engine's lifetime (the kernel releases it if the process dies).
     std::error_code lec;
@@ -201,6 +286,11 @@ struct SpillTier {
     }
   }
   ~SpillTier() {
+    if (writer.joinable()) {
+      { std::lock_guard<std::mutex> l(jmu); wstop = true; }
+      jcv.notify_all();
+      writer.join();
+    }
     if (!persist) std::filesystem::remove_all(dir);
     if (lock_fd >= 0) close(lock_fd);  // releases the flock
   }
@@ -402,6 +492,7 @@ struct SpillTier {
   }
 
   void drop(uint64_t h) {
+    wait_all();  // SPILL_ASYNC: no file of a pending job is unlinked under the writer
     Entry& e = entries.at(h);
     unlink(path('t', h).c_str());  // first: without it a restart ignores the rest
     unlink(path('s', h).c_str());
@@ -457,6 +548,54 @@ struct SpillTier {
         used -= bfile();
       }
     };
+    if (async) {  // SPILL_ASYNC: the index now, the files on the writer thread
+      {
+        std::unique_lock<std::mutex> l(jmu);
+        if (jpending >= async_max) {
+          auto tw = std::chrono::steady_clock::now();
+          jcv.wait(l, [&] { return jpending < async_max; });
+          async_wait_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - tw).count();
+        }
+      }
+      Job* j = new Job;
+      j->h = h;
+      for (size_t i = 0; i < blocks.size(); i++) {
+        if (block_refs.count(e.bh[i])) continue;
+        std::vector<std::pair<const char*, size_t>> regs;
+        block_regions(blocks[i], [&](const char* q, size_t n) { regs.push_back({q, n}); });
+        j->files.push_back({path('b', e.bh[i]), std::move(regs)});
+        j->pins.push_back(blocks[i]);
+        block_refs[e.bh[i]] = 0;
+        used += bfile();
+        written += bfile();
+      }
+      j->state.reserve(state_bytes());
+      state_regions(slot, [&](const char* q, size_t n) { j->state.insert(j->state.end(), q, q + n); });
+      j->state_path = path('s', h);
+      used += sfile();
+      written += sfile();
+      if (persist) {
+        j->tok_path = path('t', h);
+        j->tokens = tokens;
+        used += tfile(e.depth);
+        written += tfile(e.depth);
+      }
+      new_pins.insert(new_pins.end(), j->pins.begin(), j->pins.end());
+      {
+        std::lock_guard<std::mutex> l(jmu);
+        jq.push_back(j);
+        jpending++;
+      }
+      jcv.notify_all();
+      for (uint64_t b : e.bh) block_refs[b]++;
+      e.last = ++clock;
+      e.prio = prio;
+      entries[h] = std::move(e);
+      n_spilled++;
+      bytes_w += written;
+      spill_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+      return true;
+    }
     for (size_t i = 0; i < blocks.size(); i++) {
       if (block_refs.count(e.bh[i])) continue;
       if (!write_file(path('b', e.bh[i]), [&](auto f) { block_regions(blocks[i], f); })) { rollback(); return false; }
@@ -509,6 +648,7 @@ struct SpillTier {
 
   // Read an entry into `blocks` (one per depth; -1 = still in memory, skip) and state slot `slot`.
   bool load(const Entry& e, const std::vector<int>& blocks, int slot) {
+    wait_all();  // SPILL_ASYNC: its files (or block files it shares) may still be being written
     auto t0 = std::chrono::steady_clock::now();
     size_t read_bytes = 0;
     const uint64_t eh = e.h;

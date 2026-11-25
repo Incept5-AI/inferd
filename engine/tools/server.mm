@@ -528,6 +528,7 @@ int main(int argc, char** argv) {
       if (sch.spill && sch.spill->persist) {
         auto t0 = std::chrono::steady_clock::now();
         size_t n = sch.spill_all();
+        sch.spill->wait_all();  // SPILL_ASYNC: every queued write on disk before _exit
         printf("inferd: flushed %zu contexts to the SSD tier in %.1f s (%zu on disk, %.1f GiB)\n", n,
                std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), sch.spill->entries.size(),
                sch.spill->used / 1073741824.0);
@@ -727,6 +728,9 @@ int main(int argc, char** argv) {
       }
       rd.join();
       close(fd);
+      if (sch.spill && sch.spill->async)
+        printf("inferd: SPILL_ASYNC: %.2f s in spill() (index + state copies), %.2f s waiting for the writer\n",
+               sch.spill->spill_s, sch.spill->async_wait_s);
       printf("inferd: client disconnected (%d cached prefix blocks, %d snapshots; %.2f tokens per spec cycle; %llu preempted)\n",
              (int)sch.cache.nodes.size(), sch.snapshot_count,
              sch.stat_cycles ? (double)sch.stat_committed / sch.stat_cycles : 0.0, (unsigned long long)sch.stat_preempted);

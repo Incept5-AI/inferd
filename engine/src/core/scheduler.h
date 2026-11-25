@@ -544,6 +544,7 @@ struct Scheduler {
     }
     size_t before = spill->n_spilled;
     const bool ok = spill->spill(h, tokens, blocks, std::max(-1, cache.nodes.at(id).snapshot), prio);
+    for (int b : spill->take_pins()) block_ref[b]++;  // SPILL_ASYNC: written in place by the writer; unpinned in step()
     if (!ok)
       fprintf(stderr, "spill: FAILED to write a %zu-block chain (%.1f GiB used of %.1f)\n", blocks.size(),
               spill->used / 1073741824.0, spill->quota / 1073741824.0);
@@ -2023,6 +2024,8 @@ struct Scheduler {
 
   // One engine step. Returns false when there was nothing to do.
   bool step() {
+    if (spill && spill->async)  // SPILL_ASYNC: blocks the writer has finished with (before a lookahead step too)
+      for (int b : spill->poll()) unref_block(b);
     if (look) {
       if (look_ok()) return look_step();
       drain();
