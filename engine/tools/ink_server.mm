@@ -90,6 +90,10 @@ static int sample_processed(const std::vector<float>& lg, Req& r) {
 
 static int sample(const std::vector<float>& lg, Req& r) {
   if (r.processed()) return sample_processed(lg, r);
+  // top_k off (or above 1,024): the exact contract over the whole vocabulary (src/core/sampling.h); the code below
+  // keeps only the 1,024 best candidates (a silent truncation of "no limit" before 25 Nov, sampling lane).
+  if (r.temperature > 0.f && (r.top_k <= 0 || r.top_k > 1024))
+    return lproc::pick(lg.data(), (int)lg.size(), r.temperature, r.top_p, r.top_k, 0, r.rng);
   int best = 0;
   for (int i = 1; i < (int)lg.size(); i++) if (lg[i] > lg[best]) best = i;
   if (r.temperature <= 0.f) return best;
@@ -264,7 +268,10 @@ int main(int argc, char** argv) {
           if (v.has("temperature")) r->temperature = (float)v["temperature"].n;
           if (v.has("top_p")) r->top_p = (float)v["top_p"].n;
           if (v.has("top_k")) r->top_k = (int)v["top_k"].n;
-          if (v.has("seed")) r->rng.seed((uint64_t)v["seed"].n);
+          // seed: exactly (i64: negative and > 2^53 seeds used to collapse through a double); unseeded requests get a
+          // per-id seed (lproc::default_seed, the core scheduler's rule) instead of 0, so n > 1 choices and repeated
+          // unseeded requests are distinct draws (sampling lane, 25 Nov).
+          r->rng.seed(v.has("seed") ? (uint64_t)v["seed"].i64() : lproc::default_seed((uint64_t)id));
           for (auto& t : v["stop"].a) r->stop.insert((int)t.n);
           {  // IDEAS #97: every sampling field serve.py forwards is honoured or refused, never dropped
             const std::string bad = lproc::parse(v, r->proc, m.cfg.Vu);
