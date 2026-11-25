@@ -11,7 +11,8 @@
 #                               engine and front-end command lines and starts nothing. PY defaults to the install.sh
 #                               venv (INFERD_VENV, default ~/.venvs/inferd) when it exists. Below 256 GB the SSD
 #                               tier is on, in ~/Library/Caches/inferd/spill-<port> (SPILL_DIR/--spill override).
-#                               Options override the sizing; DRAFT/SPILL_DIR/SPILL_GIB/MTP from the env are kept.
+#                               Options override the sizing; --agents N also sets snapshots to N unless --snapshots
+#                               is given. DRAFT/SPILL_DIR/SPILL_GIB/MTP from the env are kept.
 # A release tarball (tools/package.sh) carries build/BUILD-INFO: any start refuses a build for another macOS major.
 #   run.sh models [--exact]        where each model name resolves (as install.sh --list)
 #   run.sh [port=8300] [max_running=64] [step_tokens=2048] [kv_gib=96] [snapshots=96] [max_ctx=131072]   start
@@ -159,7 +160,10 @@ elif [[ ${1:-} == start ]]; then
   fi
   [[ -n $MNAME && $o_draft != none ]] && (( ${MI_MTP:-0} )) && MTP=${MTP:-1}
   PORT=${o_port:-8300}
-  RUNNING=${o_agents:-$RUNNING} MAXCTX=${o_ctx:-$MAXCTX} KV=${o_kv:-$KV} SNAPS=${o_snaps:-$SNAPS}
+  # --agents N also sets snapshots to N unless --snapshots is given: one slot per agent is the bound snapgap_test holds
+  # with SNAP_KEEP_LIVE (0 follow-up misses at 1.0 per agent), and the class default's spare slots cost KV on small
+  # Macs (M6 4 x 16k: 16 running + 8 snapshots left 3.0 GiB of KV, 75.7 tok/s; 4 + 4: 6.0 GiB, 95.0-96.7; q27-size).
+  RUNNING=${o_agents:-$RUNNING} MAXCTX=${o_ctx:-$MAXCTX} KV=${o_kv:-$KV} SNAPS=${o_snaps:-${o_agents:-$SNAPS}}
   if [[ $o_spill == off ]]; then
     SPILL_DIR=
   elif [[ -n $o_spill ]]; then
