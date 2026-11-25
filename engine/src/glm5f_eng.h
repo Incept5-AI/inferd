@@ -471,21 +471,28 @@ struct G5Engine {
           if (on("kdanar")) { m.mm(e, xn, y.fa.q, fa, R); m.mm(e, xn, y.ga.q, ga, R); m.mm(e, xn, y.b.q, bb, R); }
           if (on("kdaqkv")) for (int p = 0; p < 3; p++) m.mm(e, xn, (p == 0 ? y.q : p == 1 ? y.k : y.v).q, qkv.at((size_t)p * R * C * 2), R);
           if (ph) e.phases_end();
+          // G5_PF_PHASES=2: phase {conv, fb, gb} (conv reads qkv / ktail; fb / gb read fa / ga), then phase {conv_tail
+          // (qkv -> ktail), qk_l2 (conv in place), kda_gates (fb, bb -> gf, beta)}: no shared outputs inside a phase.
+          const bool ph2 = ph && pf_phases() >= 2;
+          if (ph2) e.phases_begin();
           if (on("conv")) {
             e.k("g5s_conv").buf(0, qkv).buf(1, y.conv_w).buf(2, ktail[li]).buf(3, conv).buf(4, rs).buf(5, rp).buf(6, sq).args(7, st);
             e.threads(S3(C, R, 3), S3(256));
           }
+          if (ph2 && on("kdanar")) { m.mm(e, fa, y.fb.q, fb, R); m.mm(e, ga, y.gb.q, gbuf, R); }
+          if (ph2) { e.phases_end(); e.phases_begin(); }
           e.k("g5s_conv_tail").buf(0, qkv).buf(1, ktail[li]).buf(2, sq).args(3, st);
           e.threads(S3(3 * C, NS), S3(256));
           G5Args ca{R, C, m.Hl, 0, 0, 0};
           e.k("g5_qk_l2").buf(0, conv).args(1, ca);
           e.groups(S3(m.Hl, R, 2), S3(32));
-          if (ph) e.phases_begin();
-          if (on("kdanar")) { m.mm(e, fa, y.fb.q, fb, R); m.mm(e, ga, y.gb.q, gbuf, R); }
-          if (ph) e.phases_end();
+          if (ph && !ph2) e.phases_begin();
+          if (!ph2 && on("kdanar")) { m.mm(e, fa, y.fb.q, fb, R); m.mm(e, ga, y.gb.q, gbuf, R); }
+          if (ph && !ph2) e.phases_end();
           G5Args ga_{R, C, m.Hl, 0, 0, m.lower};
           e.k("g5_kda_gates").buf(0, fb).buf(1, y.A_log).buf(2, y.dt_bias).buf(3, gf).buf(4, bb).buf(5, beta).args(6, ga_);
           e.threads(S3(C, R), S3(256));
+          if (ph2) e.phases_end();
           // value rows per simdgroup: opt-in (G5_KDA_DV=4|8) at the freeze, its gate not yet run; 1 = g5s_kda
           static const int kdv = knob::i(KN::G5_KDA_DV);
           if (on("kda") && kdv > 1 && R > 1) {
