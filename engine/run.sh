@@ -11,8 +11,8 @@
 #                               engine and front-end command lines and starts nothing. PY defaults to the install.sh
 #                               venv (INFERD_VENV, default ~/.venvs/inferd) when it exists. Below 256 GB the SSD
 #                               tier is on, in ~/Library/Caches/inferd/spill-<port> (SPILL_DIR/--spill override).
-#                               Options override the sizing; --agents N also sets snapshots to N unless --snapshots
-#                               is given. DRAFT/SPILL_DIR/SPILL_GIB/MTP from the env are kept.
+#                               Options override the sizing; --agents N also sets snapshots (N on a 32 GB Mac, 2N
+#                               above) unless --snapshots is given. DRAFT/SPILL_DIR/SPILL_GIB/MTP from the env are kept.
 # A release tarball (tools/package.sh) carries build/BUILD-INFO: any start refuses a build for another macOS major.
 #   run.sh models [--exact]        where each model name resolves (as install.sh --list)
 #   run.sh [port=8300] [max_running=64] [step_tokens=2048] [kv_gib=96] [snapshots=96] [max_ctx=131072]   start
@@ -54,17 +54,17 @@ DRY=0 NAMED=0
 need() {  # a check that stops a start; a dry run reports it and goes on
   if (( DRY )); then print -u2 -r -- "run.sh: warning (dry run): $*"; else die "$*"; fi
 }
-sizing() {  # RAM GB -> RUNNING STEP KV SNAPS MAXCTX, SPILL_DEF (SSD tier GiB, 0 none), SIZING (docs/MACHINES.md)
+sizing() {  # RAM GB -> RUNNING STEP KV SNAPS MAXCTX, SPILL_DEF (SSD tier GiB, 0 none), SIZING (docs/MACHINES.md), SNAP_PER
   if (( $1 < 48 )); then  # Mac mini M6, 32 GB: run.sh's own 32 GB line, auto KV beside the drafter, the SSD tier on
     # step 512 (q27-single, 21 Nov, M6, exact): server prefill 4k/16k/32k 269/257/245 -> 312/289/268 tok/s, decode
     # unchanged; quick64 16 x 16k prime 1,038 -> 940 s, rounds level (results/q27-single-2026-11-21)
-    RUNNING=16 STEP=512 KV=0 SNAPS=8 MAXCTX=32768 SPILL_DEF=64 SIZING="32 GB Mac"
+    RUNNING=16 STEP=512 KV=0 SNAPS=8 MAXCTX=32768 SPILL_DEF=64 SIZING="32 GB Mac" SNAP_PER=1
   elif (( $1 < 128 )); then  # Mac mini M5 Pro, 64 GB: its README row with auto KV (as its measured fleets ran)
-    RUNNING=16 STEP=1024 KV=0 SNAPS=30 MAXCTX=147456 SPILL_DEF=96 SIZING="64 GB Mac"
+    RUNNING=16 STEP=1024 KV=0 SNAPS=30 MAXCTX=147456 SPILL_DEF=96 SIZING="64 GB Mac" SNAP_PER=2
   elif (( $1 < 256 )); then  # MacBook Pro M5 Max, 128 GB: "as the M5 Pro row", with its explicit 24 GiB pool
-    RUNNING=16 STEP=1024 KV=24 SNAPS=30 MAXCTX=147456 SPILL_DEF=96 SIZING="128 GB Mac"
+    RUNNING=16 STEP=1024 KV=24 SNAPS=30 MAXCTX=147456 SPILL_DEF=96 SIZING="128 GB Mac" SNAP_PER=2
   else  # Mac Studio, 256 GB+: an explicit pool, never auto (auto-sizing hung the Studio, MACHINES.md)
-    RUNNING=64 STEP=2048 KV=140 SNAPS=192 MAXCTX=262144 SPILL_DEF=0 SIZING="256 GB+ Mac (Mac Studio)"
+    RUNNING=64 STEP=2048 KV=140 SNAPS=192 MAXCTX=262144 SPILL_DEF=0 SIZING="256 GB+ Mac (Mac Studio)" SNAP_PER=2
   fi
 }
 usage() { sed -n '2,/^emulate/p' "$SELF" | sed '$d' | sed 's/^# \{0,1\}//'; }
@@ -160,10 +160,13 @@ elif [[ ${1:-} == start ]]; then
   fi
   [[ -n $MNAME && $o_draft != none ]] && (( ${MI_MTP:-0} )) && MTP=${MTP:-1}
   PORT=${o_port:-8300}
-  # --agents N also sets snapshots to N unless --snapshots is given: one slot per agent is the bound snapgap_test holds
-  # with SNAP_KEEP_LIVE (0 follow-up misses at 1.0 per agent), and the class default's spare slots cost KV on small
-  # Macs (M6 4 x 16k: 16 running + 8 snapshots left 3.0 GiB of KV, 75.7 tok/s; 4 + 4: 6.0 GiB, 95.0-96.7; q27-size).
-  RUNNING=${o_agents:-$RUNNING} MAXCTX=${o_ctx:-$MAXCTX} KV=${o_kv:-$KV} SNAPS=${o_snaps:-${o_agents:-$SNAPS}}
+  # --agents N also sets snapshots, unless --snapshots is given: N on the 32 GB class, 2N above (SNAP_PER). One slot
+  # per agent is the bound snapgap_test holds with SNAP_KEEP_LIVE (0 follow-up misses), and on the 32 GB class every
+  # spare slot is KV the agents need (M6 8 x 8k: 8 + 8 117.9 tok/s, 8 + 16 91.4, the old 16 + 8 98.3). Where KV does
+  # not bind, one per agent leaves no free slot at a turn's admission and speculation drops to ~4.25 tokens a cycle
+  # (M5 Pro 8 x 16k: 8 + 8 144.4, 8 + 16 168.7, the old 16 + 30 162.9; results/q27-size-2026-11-25).
+  RUNNING=${o_agents:-$RUNNING} MAXCTX=${o_ctx:-$MAXCTX} KV=${o_kv:-$KV}
+  if [[ -n $o_snaps ]]; then SNAPS=$o_snaps; elif [[ -n $o_agents && $o_agents == <-> ]]; then SNAPS=$(( o_agents * SNAP_PER )); fi
   if [[ $o_spill == off ]]; then
     SPILL_DIR=
   elif [[ -n $o_spill ]]; then

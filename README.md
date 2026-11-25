@@ -94,8 +94,10 @@ print(reply.choices[0].message.content)
 <details><summary><b>More on these steps</b>: other models, options, checks, macOS versions</summary>
 
 - `./run.sh status` and `./run.sh stop` manage the server; `./run.sh --help` lists everything. `--dry-run` prints the
-  command lines it resolves; `--agents`, `--context`, `--kv` and `--port` override the sizing
-  ([docs/MACHINES.md](docs/MACHINES.md)). Below 256 GB it also turns on the SSD tier, in
+  command lines it resolves; `--agents`, `--context`, `--kv`, `--snapshots` and `--port` override the sizing
+  ([docs/MACHINES.md](docs/MACHINES.md)); `--agents N` also sets snapshots, unless `--snapshots` is given: N on a
+  32 GB Mac, where every spare slot is KV the agents need (M6, 4 agents x 16k: 95 vs 72 tok/s; 8 x 8k: 120 vs 97),
+  and 2N above, where a free slot at each turn keeps speculation up (M5 Pro, 8 x 16k: 169 vs 144 at N). Below 256 GB it also turns on the SSD tier, in
   `~/Library/Caches/inferd/spill-<port>` (up to 64–96 GiB; `--spill off` to disable). The tier **stays on disk after
   `./run.sh stop`**, on purpose: agents' contexts come back from it after a restart. `./run.sh clean [port]` deletes it
   (only that port's tier, and only while no server runs there).

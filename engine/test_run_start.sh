@@ -110,12 +110,14 @@ check "a clean dry run warns about nothing" eval '[[ $out != *warning* ]]'
 check "dry run created no log or run directory" eval '[[ ! -e $T/logs && ! -e $T/run ]]'
 
 # --- options override the sizing
+out=$(INFERD_RAM_GB=256 $R start --model 27b --port $P2 --agents 4 --dry-run 2>&1)
+check "--agents N alone sets snapshots to 2N (256 GB)" eval '[[ $(line "engine    ") == *" $T/run/inferd-$P2.sock 4 2048 140 8 262144" ]]'
 out=$(INFERD_RAM_GB=256 $R start --model 27b --port $P2 --agents 4 --context 65536 --kv 3 --snapshots 6 --dry-run 2>&1)
 check "--port/--agents/--context/--kv/--snapshots" eval '[[ $(line "engine    ") == *" $T/run/inferd-$P2.sock 4 2048 3 6 65536" && $(line "front end ") == *"--port $P2" ]]'
 out=$(INFERD_RAM_GB=32 $R start --model 27b --port $P2 --agents 4 --dry-run 2>&1)
 check "--agents N alone also sets snapshots to N (32 GB)" eval '[[ $(line "engine    ") == *" $T/run/inferd-$P2.sock 4 512 0 4 32768" ]] && has "agents 4, step tokens 512, KV auto, snapshots 4,"'
 out=$(INFERD_RAM_GB=64 $R start --model 27b --port $P2 --agents 16 --dry-run 2>&1)
-check "--agents N alone also sets snapshots to N (64 GB)" eval '[[ $(line "engine    ") == *" $T/run/inferd-$P2.sock 16 1024 0 16 147456" ]]'
+check "--agents N alone sets snapshots to 2N above 32 GB (64 GB)" eval '[[ $(line "engine    ") == *" $T/run/inferd-$P2.sock 16 1024 0 32 147456" ]]'
 out=$(INFERD_RAM_GB=32 $R start --model 27b --port $P2 --agents 4 --snapshots 0 --dry-run 2>&1)
 check "--snapshots wins over --agents (also 0)" eval '[[ $(line "engine    ") == *" $T/run/inferd-$P2.sock 4 512 0 0 32768" ]]'
 out=$(INFERD_RAM_GB=32 $R start --model 27b --port $P2 --snapshots 3 --dry-run 2>&1)
