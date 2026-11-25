@@ -135,7 +135,7 @@ struct SpillTier {
   std::vector<int> new_pins;  // blocks pinned by the last spill() (take_pins)
   std::thread writer;
   bool wstop = false;
-  size_t async_max = 8;  // queued jobs before spill() waits (each holds a 168 MiB state copy on the 27B)
+  size_t async_max = (size_t)knob::i(KN::SPILL_ASYNC_MAX);  // queued jobs before spill() waits (each holds a state copy: 168 MiB on the 27B)
   double async_wait_s = 0;
   void writer_loop() {
     for (;;) {
