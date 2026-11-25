@@ -200,6 +200,10 @@ struct G5Engine {
   // G5_MMA_PF=1 (default since 25 Nov, Perf/Exact, identical bits; 0 = opt out): g5s_mla_mma with the key gather
   // software-pipelined (kernels/model/glm5f_mmapf.metal). glm5f_server prints the resolved value at start-up.
   static int& mma_pf() { static int v = knob::i(KN::G5_MMA_PF); return v; }
+  // G5_PF_PHASES=1 (opt-in probe, Perf/Exact, needs G5_CONC=1): at prefill-sized steps, independent GEMMs that share an
+  // input run in one phase of the concurrent encoder (no barrier between them), so the narrow ones overlap the wide ones.
+  // Scheduling only: same kernels, same inputs, disjoint outputs, same bits. Off with QA8 (its scratch is shared).
+  static int& pf_phases() { static int v = knob::i(KN::G5_PF_PHASES); return v; }
   BufRef moffs_;
   // G5_SKIP=a,b,...: leave out named parts of a step (timing only: the logits are garbage). kda, conv, attn, idx,
   // idxtop, experts, shared, bdpart / bdfin (the fused mHC boundary's launches), mmraw (indexer pool gate), router (m1);
@@ -410,8 +414,11 @@ struct G5Engine {
       pend = 0;
     };
     auto mlp = [&](Enc& e, const Glm5Flash::Layer& y, const BufRef& in, const BufRef& out, int M) {
+      const bool ph = pf_phases() && e.conc && M >= 64 && !m.qa8_cap_rows;
+      if (ph) e.phases_begin();
       m.mm(e, in, y.gate.q, gt, M);
       m.mm(e, in, y.up.q, up, M);
+      if (ph) e.phases_end();
       G5Args a{M, y.gate.q.N, 0, 0, 0, m.limit};
       e.k("g5_swiglu").buf(0, gt).buf(1, up).buf(2, act).args(3, a);
       e.threads(S3(y.gate.q.N, M), S3(256));
@@ -458,8 +465,11 @@ struct G5Engine {
           e.k(nm).buf(0, yn).buf(1, y.o.q.wq).buf(2, y.o.q.s).buf(3, y.o.q.b).buf(4, r_).args(5, oa);
           e.groups(S3(tgs), S3(thr));
         } else if (y.linear) {
-          if (on("kdaqkv")) for (int p = 0; p < 3; p++) m.mm(e, xn, (p == 0 ? y.q : p == 1 ? y.k : y.v).q, qkv.at((size_t)p * R * C * 2), R);
+          const bool ph = pf_phases() && e.conc && R >= 64 && !m.qa8_cap_rows;
+          if (ph) e.phases_begin();
           if (on("kdanar")) { m.mm(e, xn, y.fa.q, fa, R); m.mm(e, xn, y.ga.q, ga, R); m.mm(e, xn, y.b.q, bb, R); }
+          if (on("kdaqkv")) for (int p = 0; p < 3; p++) m.mm(e, xn, (p == 0 ? y.q : p == 1 ? y.k : y.v).q, qkv.at((size_t)p * R * C * 2), R);
+          if (ph) e.phases_end();
           if (on("conv")) {
             e.k("g5s_conv").buf(0, qkv).buf(1, y.conv_w).buf(2, ktail[li]).buf(3, conv).buf(4, rs).buf(5, rp).buf(6, sq).args(7, st);
             e.threads(S3(C, R, 3), S3(256));
@@ -469,7 +479,9 @@ struct G5Engine {
           G5Args ca{R, C, m.Hl, 0, 0, 0};
           e.k("g5_qk_l2").buf(0, conv).args(1, ca);
           e.groups(S3(m.Hl, R, 2), S3(32));
+          if (ph) e.phases_begin();
           if (on("kdanar")) { m.mm(e, fa, y.fb.q, fb, R); m.mm(e, ga, y.gb.q, gbuf, R); }
+          if (ph) e.phases_end();
           G5Args ga_{R, C, m.Hl, 0, 0, m.lower};
           e.k("g5_kda_gates").buf(0, fb).buf(1, y.A_log).buf(2, y.dt_bias).buf(3, gf).buf(4, bb).buf(5, beta).args(6, ga_);
           e.threads(S3(C, R), S3(256));
@@ -587,9 +599,13 @@ struct G5Engine {
             G5Mh mp{kv, dq, dq, H * dq, R * kv, kv};
             e.k(nm).buf(0, qb).buf(1, y.eq.q.wq).buf(2, y.eq.q.s).buf(3, y.eq.q.b).buf(4, qlat).args(5, mp);
             e.groups(S3(kv / 8, H, R), S3(256));
-          } else if (on("mlahead"))
+          } else if (on("mlahead")) {
+            const bool ph = pf_phases() && e.conc && R >= 64 && !m.qa8_cap_rows;
+            if (ph) e.phases_begin();
             for (int h = 0; h < H; h++)
               m.mm(e, qb.at((size_t)h * dq * 2), y.eq.at(h), qlat.at((size_t)h * R * kv * 2), R, H * dq);
+            if (ph) e.phases_end();
+          }
           G5Step sa = st;
           sa.eps = 1.f / std::sqrt((float)dq);
           static const bool old_attn = knob::present(KN::G5_OLD_ATTN);
@@ -644,9 +660,13 @@ struct G5Engine {
             G5Mh mp{dvh, kv, R * kv, kv, rows ? dvh : R * dvh, rows ? H * dvh : dvh};
             e.k(nm).buf(0, olat).buf(1, y.uo.q.wq).buf(2, y.uo.q.s).buf(3, y.uo.q.b).buf(4, rows ? orows : oh).args(5, mp);
             e.groups(S3(dvh / 8, H, R), S3(256));
-          } else if (on("mlahead"))
+          } else if (on("mlahead")) {
+            const bool ph = pf_phases() && e.conc && R >= 64 && !m.qa8_cap_rows;
+            if (ph) e.phases_begin();
             for (int h = 0; h < H; h++)
               m.mm(e, olat.at((size_t)h * R * kv * 2), y.uo.at(h), oh.at((size_t)h * R * dvh * 2), R);
+            if (ph) e.phases_end();
+          }
           if (!(small && mla_norms && R <= FR)) {
             G5Args ta{R, dvh, H, 0, 0, 0};
             e.k("g5_heads_to_rows").buf(0, oh).buf(1, orows).args(2, ta);
