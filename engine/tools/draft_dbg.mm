@@ -58,8 +58,11 @@ int main(int argc, char** argv) {
            (unsigned long long)ck(d.kv, (size_t)T * 2 * d.Hkv * d.D), (unsigned long long)ck(d.cxn, (size_t)T * d.H));
     int L = d.block;
     for (int r = 0; r < reps; r++) {
-      std::vector<int> vt(L, 0); vt[0] = staged;
-      std::vector<core::SeqStep> vw{{0, &blocks, T, vt.data(), L, true}};
+      // kCtxBefore history tokens in front (StepHost::add reads tok[-1], tok[-2] at ctx0 >= 2; see spec_test)
+      const int H = core::StepHost::kCtxBefore;
+      std::vector<int> vt(H + L, 0); vt[H] = staged;
+      for (int k = 1; k <= H; k++) if (T >= k) vt[H - k] = pr[T - k];
+      std::vector<core::SeqStep> vw{{0, &blocks, T, vt.data() + H, L, true}};
       m.set_batch(core::StepHost::of(vw));
       cb = [g.queue commandBuffer]; { Enc e(g, cb); d.encode_block(e, {{0, T, staged, 0}}); e.end(); } [cb commit]; [cb waitUntilCompleted];
       { size_t c = 0; for (size_t i = 0; i < (size_t)L * d.H; i++) { uint32_t u = (uint32_t)d.x.ptr<uint16_t>()[i] << 16; float v; memcpy(&v, &u, 4); c += !std::isfinite(v); } printf("x nonfinite %zu  ", c); }

@@ -205,13 +205,17 @@ int main(int argc, char** argv) {
         int row = 0;
         for (int b = 0; b < B; b++) {
           int L = tree_on ? tree_n : spec_on ? len_of(b) : 1;
-          vt[b].assign(L, 0);
-          vt[b][0] = staged[b];
+          // kCtxBefore history tokens in front: StepHost::add reads tok[-1], tok[-2] at ctx0 >= 2 (Flash-Next's n-gram
+          // history). Without them it read before the vector (SIGBUS, M4 gate of b589116; the decode_test fix a14578d).
+          const int H = core::StepHost::kCtxBefore;
+          vt[b].assign(H + L, 0);
+          for (int k = 1; k <= H; k++) if (computed[b] >= k) vt[b][H - k] = toks[b][computed[b] - k];
+          vt[b][H] = staged[b];
           if (computed[b] + L > (int)blocks[b].size() * KV_BLOCK) {  // rows past its pages land in the next sequence's
             fprintf(stderr, "spec_test: sequence %d at %d + %d rows is past its %zu KV blocks\n", b, computed[b], L, blocks[b].size());
             exit(1);
           }
-          vw.push_back({b, &blocks[b], computed[b], vt[b].data(), L, spec_on});
+          vw.push_back({b, &blocks[b], computed[b], vt[b].data() + H, L, spec_on});
           vw.back().tree = tree_on;
           bs.push_back({b, computed[b], staged[b], row, tree_on, 0, lens.empty() ? 0 : L});
           vrow[b] = row;
