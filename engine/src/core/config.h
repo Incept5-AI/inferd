@@ -487,7 +487,7 @@ constexpr double kBig = 1e18;
   X(SPILL_DEBUG, Debug, None, Present, 0, "", 0, 1, "SSD tier debug log") \
   X(SNAP_GEN_FORCE, Debug, None, Atoi, 0, "", -kBig, kBig, "force decode snapshots") \
   X(SNAP_CAPTURE_CHECK, Debug, None, Atoi, 0, "", 0, 1, "SNAP_CAPTURE test: byte-compare each capture whose block committed exactly to its boundary with the sequence's own state (counts at disconnect)") \
-  X(SNAP_CAPTURE_SHIFT, Debug, None, Atoi, 0, "", 0, 1, "SNAP_CAPTURE negative control: store the state after k + this many rows under the boundary (wrong state on purpose; tests only)") \
+  X(SNAP_CAPTURE_SHIFT, Debug, None, Atoi, 0, "", -1, 1, "SNAP_CAPTURE negative control: store the state after k + this many rows under the boundary (wrong state on purpose; tests only). -1 stays eligible where SNAP_CAPTURE_CHECK compares (computed == boundary), so CHECK must report DIFF; +1 never reaches the check") \
   X(MTP_IDS_CHECK, Debug, None, Flag, 0, "", 0, 1, "MTP: check draft ids") \
   X(MTP_SKIP_DRAFT, Debug, None, Flag, 0, "", 0, 1, "MTP: junk drafts (test)") \
   X(DRAFT_SKIP, Debug, None, Atoi, 0, "", -kBig, kBig, "drafter timing: 1 attn, 2 MLP, 4 head") \

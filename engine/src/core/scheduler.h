@@ -2101,6 +2101,8 @@ struct Scheduler {
         if (!work[j].spec || !s.req.gen_snap || s.req.temperature > 0 || s.req.grammar || s.req.no_cache) continue;
         const int b = (s.computed / KV_BLOCK + 1) * KV_BLOCK, k = b - s.computed;
         if (k >= work[j].n || b - s.last_snap < snap_gen / 2) continue;  // a block ending on b: SNAP_GEN's snap_due
+        static const int cap_shift0 = knob::i(KN::SNAP_CAPTURE_SHIFT);
+        if (k + cap_shift0 < 1) continue;  // the negative control needs a row to store after
         if (free_slots.empty() && !evict(0, 1, -1, /*opportunistic=*/true)) { stat_cap_noslot++; continue; }
         if (free_slots.empty()) { stat_cap_noslot++; continue; }
         s.cap_slot = free_slots.back();
