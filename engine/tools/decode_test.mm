@@ -118,7 +118,10 @@ int main(int argc, char** argv) {
       Qwen35 m(g, ck, Bmax * R, Bmax, Bmax, Bmax * maxb, maxb);
       printf("loaded in %.1f s\n", now() - t0);
       std::vector<std::vector<int>> blocks(Bmax);
-      std::vector<int> tk(Bmax * R);
+      // kCtxBefore readable ints in front: StepHost::add reads tok[-1], tok[-2] when ctx0 >= 2 (Flash-Next's n-gram history);
+      // without the pad it read before the vector (intermittent SIGBUS in StepHost::add, 24 Nov HC_RPS=2 and 25 Nov rwn 4)
+      std::vector<int> tkb(Bmax * R + core::StepHost::kCtxBefore);
+      int* tk = tkb.data() + core::StepHost::kCtxBefore;
       for (int b = 0; b < Bmax; b++) {
         for (int r = 0; r < R; r++) tk[b * R + r] = 1000 + b + r;
         for (int j = 0; j < maxb; j++) blocks[b].push_back(b * maxb + j);
@@ -202,12 +205,13 @@ int main(int argc, char** argv) {
       std::vector<std::vector<int>> blocks(Bmax);
       for (int b = 0; b < Bmax; b++)
         for (int j = 0; j < maxb; j++) blocks[b].push_back(b * maxb + j);
-      std::vector<int> tk(cmax);
+      std::vector<int> tkb(cmax + core::StepHost::kCtxBefore);  // front pad: see bench
+      int* tk = tkb.data() + core::StepHost::kCtxBefore;
       for (int i = 0; i < cmax; i++) tk[i] = 1000 + (i * 7919) % 100000;
       for (int B : Bs)
         for (int c : chunks) {
           std::vector<core::SeqStep> w;
-          for (int b = 0; b < B; b++) w.push_back({b, &blocks[b], L, tk.data(), c});
+          for (int b = 0; b < B; b++) w.push_back({b, &blocks[b], L, tk, c});
           std::vector<double> t;
           for (int i = 0; i < 5; i++) {
             double w0 = now();
