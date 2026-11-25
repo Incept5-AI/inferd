@@ -486,18 +486,19 @@ class SamplingFields(unittest.TestCase):
         self.assertEqual((g["bad_words"], g["allowed_token_ids"], g["repetition_penalty"]), ([[97, 98]], [104], 1.5))
 
     def test_engine_refusal_is_400(self):  # an engine that cannot honour a field answers "error: bad request: ..."
-        async def main():
+        async def main(why):
             eng, fake = fresh()
 
             async def handle(m):
                 fake.gens.append(m)
-                fake.send({"id": m["id"], "done": "error: bad request: bad_words ids must lie in [0, vocab)", "p": 0,
-                           "c": 0, "cached": 0})
+                fake.send({"id": m["id"], "done": why, "p": 0, "c": 0, "cached": 0})
             fake.handle = handle
             async with client() as c:
                 return await c.post("/v1/chat/completions", json={**CHAT, "bad_words": ["ab"]})
-        r = run(main())
-        self.assertEqual(r.status_code, 400, r.text)
+        for why in ("error: bad request: bad_words ids must lie in [0, vocab)",
+                    "error: not supported by ds_server (contexts, structured output, images)"):
+            r = run(main(why))
+            self.assertEqual(r.status_code, 400, (why, r.text))
 
     def test_return_tokens_as_token_ids_and_skip_special(self):
         async def main(extra, skip=None):

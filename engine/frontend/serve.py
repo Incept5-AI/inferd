@@ -2707,7 +2707,7 @@ async def complete(body, prompts=None):
         if str(ev["done"]).startswith("error"):
             code = 504 if ev.get("_timeout") else 503 if ("disconnected" in ev["done"] or "too slow" in ev["done"]) \
                 else 400 if ("too long" in ev["done"] or "max_context" in ev["done"] or "json_schema" in ev["done"]
-                             or "bad request" in ev["done"]) else 500
+                             or "bad request" in ev["done"] or "not supported" in ev["done"]) else 500
             return JSONResponse({"error": {"message": ev["done"], "type": "server_error" if code != 400 else
                                            "invalid_request_error", "code": "engine_error"}}, status_code=code)
         evs.append(ev)
