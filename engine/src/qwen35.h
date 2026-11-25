@@ -193,6 +193,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   int step_pick = -1;
   bool any_feed = false;
   bool enable_picks() override {
+    if (!cfg.qwen4) return false;  // fn-look (main, 25 Nov): Flash-Next only; every other family keeps the host argmax
     if (pick_ring[0].buf) return true;
     for (BufRef& r : pick_ring) r = g.alloc((size_t)std::max(io.max_out, max_seqs) * 4);
     for (BufRef& r : feed_bufs) r = g.alloc((size_t)max_seqs * 4);
@@ -208,6 +209,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   int cur_stage = 0;  // stage_bs[2] (the two sets' buffers and flags) is declared after BatchState
   BufRef la_hist[2], la_ngtab;
   bool enable_lookahead() override {
+    if (!cfg.qwen4) return false;  // fn-look: Flash-Next only
     if (look) return true;
     if (!pick_ring[0].buf || Enc::prof || ane_rows(1) > 0) return false;
     stage_bs[1] = alloc_batch(max_seqs);

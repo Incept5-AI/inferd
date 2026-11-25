@@ -647,8 +647,10 @@ struct Scheduler {
       m.set_verify(true);
     }
     mspec = m.spec_caps();
-    picks = knob::i(KN::X1_PICK) && m.enable_picks();  // after enable_spec: the ring holds one pick per output row
-    look = picks && !drafter && knob::i(KN::X1_LOOK) && m.enable_lookahead();
+    // FN_LOOKAHEAD=1 (fn-look) = X1_PICK=1 + X1_LOOK=1; the model decides whether it can (Qwen35: Flash-Next only)
+    const bool fl = knob::i(KN::FN_LOOKAHEAD) != 0;
+    picks = (knob::i(KN::X1_PICK) || fl) && m.enable_picks();  // after enable_spec: the ring holds one pick per output row
+    look = picks && !drafter && (knob::i(KN::X1_LOOK) || fl) && m.enable_lookahead();
     // Resume at any trie node only without slot state: no slot caches in the layout (GDN, PLE) and no drafter rings.
     stateless = m.layout().stateless() && (!drafter || drafter->stateless_resume()) && (knob::on(KN::PREFIX_ANY));
     if (d && mi.moe) {
