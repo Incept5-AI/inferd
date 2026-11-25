@@ -350,6 +350,76 @@ kernel void gdn_replay_tree(device const bfloat* conv_out [[buffer(0)]], device 
 template [[host_name("gdn_replay_tree")]] kernel void gdn_replay_tree<float>(device const bfloat*, device const float*, device const float*, device float*, device const int*, device const int*, device const int*, device const int*, constant ReplayArgs&, device const int*, uint3, uint);
 template [[host_name("gdn_replay_tree_s16")]] kernel void gdn_replay_tree<bfloat>(device const bfloat*, device const float*, device const float*, device bfloat*, device const int*, device const int*, device const int*, device const int*, constant ReplayArgs&, device const int*, uint3, uint);
 
+// SNAP_CAPTURE (q27-gap 25 Nov): the tree replays plus a store of the state after rs[2b] path rows into slot rs[2b + 1]
+// (see gdn_replay_snap in kernels/model/spec.metal); the replay's arithmetic is unchanged.
+kernel void gdn_conv_replay_tree_snap(device const bfloat* tape_x [[buffer(0)]], device bfloat* conv_state [[buffer(1)]],
+                                      device const int* slot [[buffer(2)]], device const int* seq_start [[buffer(3)]],
+                                      device const int* commit [[buffer(4)]], device const int* tseqs [[buffer(5)]],
+                                      constant ReplayArgs& p [[buffer(6)]], device const int* tpath [[buffer(7)]],
+                                      device const int* rs [[buffer(8)]],
+                                      uint2 gid [[thread_position_in_grid]]) {
+  const int c = gid.x, b = tseqs[gid.y];
+  if (c >= p.conv_dim) return;
+  device bfloat* st = conv_state + (size_t)slot[b] * 3 * p.conv_dim;
+  float s0 = st[c], s1 = st[p.conv_dim + c], s2 = st[2 * p.conv_dim + c];
+  const int t0 = seq_start[b], n = commit[b];
+  const int ck = rs[2 * b], cd = rs[2 * b + 1];
+  for (int j = 0; j < n; j++) {
+    s0 = s1; s1 = s2;
+    s2 = tape_x[(size_t)(t0 + tpath[b * MAX_BLOCK + j]) * p.conv_dim + c];
+    if (j + 1 == ck && cd >= 0) {
+      device bfloat* sd = conv_state + (size_t)cd * 3 * p.conv_dim;
+      sd[c] = bfloat(s0);
+      sd[p.conv_dim + c] = bfloat(s1);
+      sd[2 * p.conv_dim + c] = bfloat(s2);
+    }
+  }
+  st[c] = bfloat(s0);
+  st[p.conv_dim + c] = bfloat(s1);
+  st[2 * p.conv_dim + c] = bfloat(s2);
+}
+
+template <typename ST>
+kernel void gdn_replay_tree_snap(device const bfloat* conv_out [[buffer(0)]], device const float* g [[buffer(1)]],
+                                 device const float* beta [[buffer(2)]], device ST* state [[buffer(3)]],
+                                 device const int* slot [[buffer(4)]], device const int* seq_start [[buffer(5)]],
+                                 device const int* commit [[buffer(6)]], device const int* tseqs [[buffer(7)]],
+                                 constant ReplayArgs& p [[buffer(8)]], device const int* tpath [[buffer(9)]],
+                                 device const int* rs [[buffer(10)]],
+                                 uint3 gid [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+  const int n = gid.z, b = tseqs[n / p.Hv], hv = n % p.Hv, hk = hv / (p.Hv / p.Hk);
+  const int dv = gid.y;
+  constexpr int NPT = 4;
+  device ST* st = state + (((size_t)slot[b] * p.Hv + hv) * p.Dv + dv) * p.Dk;
+  float s[NPT];
+  for (int i = 0; i < NPT; i++) s[i] = float(st[NPT * lane + i]);
+  const int t0 = seq_start[b], nt = commit[b];
+  const int ck = rs[2 * b], cd = rs[2 * b + 1];
+  for (int j = 0; j < nt; j++) {
+    const int t = t0 + tpath[b * MAX_BLOCK + j];
+    device const bfloat* row = conv_out + (size_t)t * p.conv_dim;
+    device const bfloat* k = row + p.Hk * p.Dk + hk * p.Dk;
+    float v = row[2 * p.Hk * p.Dk + hv * p.Dv + dv];
+    float gg = g[t * p.Hv + hv], bt = beta[t * p.Hv + hv];
+    float kk[NPT], kv = 0;
+    for (int i = 0; i < NPT; i++) {
+      kk[i] = k[NPT * lane + i];
+      s[i] *= gg;
+      kv += s[i] * kk[i];
+    }
+    kv = simd_sum(kv);
+    float delta = (v - kv) * bt;
+    for (int i = 0; i < NPT; i++) s[i] += kk[i] * delta;
+    if (j + 1 == ck && cd >= 0) {
+      device ST* sd = state + (((size_t)cd * p.Hv + hv) * p.Dv + dv) * p.Dk;
+      for (int i = 0; i < NPT; i++) sd[NPT * lane + i] = ST(s[i]);
+    }
+  }
+  for (int i = 0; i < NPT; i++) st[NPT * lane + i] = ST(s[i]);
+}
+template [[host_name("gdn_replay_tree_snap")]] kernel void gdn_replay_tree_snap<float>(device const bfloat*, device const float*, device const float*, device float*, device const int*, device const int*, device const int*, device const int*, constant ReplayArgs&, device const int*, device const int*, uint3, uint);
+template [[host_name("gdn_replay_tree_snap_s16")]] kernel void gdn_replay_tree_snap<bfloat>(device const bfloat*, device const float*, device const float*, device bfloat*, device const int*, device const int*, device const int*, device const int*, constant ReplayArgs&, device const int*, device const int*, uint3, uint);
+
 
 // Move the accepted path's K/V (and 8-bit scales) of one attention layer from slots pos0 + tpath[j] to pos0 + j.
 // Path nodes ascend with i_j >= j, so walking j upward reads every source before anything overwrites it.

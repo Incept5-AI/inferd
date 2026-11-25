@@ -929,7 +929,7 @@ struct Scheduler {
   // across the next boundary gets a reserved slot and the GDN replay writes the state at the boundary into it
   // (Model::set_replay_snap); after the step, if the commit reached the boundary, the slot becomes that node's snapshot
   // (the drafter's context ring is copied from the sequence's slot at the next step's start: drafts only), else it
-  // goes back. The state is the replay's own, so no output changes. Greedy, grammar-free chains only.
+  // goes back. The state is the replay's own, so no output changes. Greedy, grammar-free chains and token trees.
   bool snap_capture = knob::i(KN::SNAP_CAPTURE) > 0;
   std::vector<std::pair<int, int>> cap_dcopy;  // drafter-only ring copies (src slot, dst slot) for the next step
   uint64_t stat_cap_armed = 0, stat_cap_taken = 0, stat_cap_missed = 0, stat_cap_noslot = 0;
@@ -2088,7 +2088,7 @@ struct Scheduler {
     if (snap_capture && d && snap_gen > 0 && m.replay_snap_ok())
       for (size_t j = 0; j < work.size(); j++) {
         Seq& s = running[who[j]];
-        if (!work[j].spec || work[j].tree || !s.req.gen_snap || s.req.temperature > 0 || s.req.grammar || s.req.no_cache) continue;
+        if (!work[j].spec || !s.req.gen_snap || s.req.temperature > 0 || s.req.grammar || s.req.no_cache) continue;
         const int b = (s.computed / KV_BLOCK + 1) * KV_BLOCK, k = b - s.computed;
         if (k >= work[j].n || b - s.last_snap < snap_gen / 2) continue;  // a block ending on b: SNAP_GEN's snap_due
         if (free_slots.empty() && !evict(0, 1, -1, /*opportunistic=*/true)) { stat_cap_noslot++; continue; }

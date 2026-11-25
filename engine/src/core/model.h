@@ -127,7 +127,7 @@ struct Model : core::CacheView {
   virtual void set_mid_snap(int /*src*/, int /*row*/, int /*dst*/) {}
   // Replay snapshot (SNAP_CAPTURE, q27-gap 25 Nov): after set_batch, arm the next encode_step's GDN replay to also write
   // verify sequence b's recurrent state after its first k committed rows into slot dst (written only when the GPU
-  // commits at least k rows; the caller checks the commit). Chain verify sequences only (no trees).
+  // commits at least k rows; the caller checks the commit). Chains, and token trees along the accepted path.
   virtual bool replay_snap_ok() const { return false; }
   virtual void set_replay_snap(int /*b*/, int /*k*/, int /*dst*/) {}
   // What a drafter may use of this model (src/spec/drafter.h); nullptr: no drafter can attach (refactor P13).

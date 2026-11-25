@@ -58,12 +58,15 @@ inline void Qwen35::encode_tree_commit(Enc& e) {
     if (ly.linear && (tree_skip & 8)) continue;
     if (!ly.linear && (tree_skip & 16)) continue;
     if (ly.linear) {
-      e.k("gdn_conv_replay_tree").buf(0, tape_x[ly.idx]).buf(1, conv_state[ly.idx]).buf(2, io.slot).buf(3, io.seq_start)
+      // SNAP_CAPTURE: the _snap variants also store the state after rs_tab's k path rows (same arithmetic)
+      e.k(rs_any ? "gdn_conv_replay_tree_snap" : "gdn_conv_replay_tree").buf(0, tape_x[ly.idx]).buf(1, conv_state[ly.idx]).buf(2, io.slot).buf(3, io.seq_start)
           .buf(4, io.commit).buf(5, io.tseqs).args(6, ra).buf(7, io.tpath);
+      if (rs_any) e.buf(8, rs_tab);
       e.threads(S3(cfg.conv_dim(), n_tree), S3(256));
-      e.k(sk("gdn_replay_tree")).buf(0, tape_c[ly.idx]).buf(1, tape_g[ly.idx]).buf(2, tape_b[ly.idx])
+      e.k(sk(rs_any ? "gdn_replay_tree_snap" : "gdn_replay_tree")).buf(0, tape_c[ly.idx]).buf(1, tape_g[ly.idx]).buf(2, tape_b[ly.idx])
           .buf(3, ssm_state[ly.idx]).buf(4, io.slot).buf(5, io.seq_start).buf(6, io.commit).buf(7, io.tseqs).args(8, ra)
           .buf(9, io.tpath);
+      if (rs_any) e.buf(10, rs_tab);
       e.threads(S3(32, cfg.ldv, n_tree * cfg.lhv), S3(32, 4, 1));
     } else {
       ca.Dh = ly.dh;
