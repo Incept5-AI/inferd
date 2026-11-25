@@ -115,6 +115,7 @@ clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framew
 # weights_test also runs every loader family on malformed-but-self-consistent checkpoints (2026-11-03, R01; it needs
 # build/core.metallib, built above) and spill_test failed writes (R05). Under ASan/UBSan: see each test's header.
 clang++ -std=c++20 -O2 -Isrc tools/json_test.cc -o build/json_test
+clang++ -std=c++20 -O2 -Isrc tools/lproc_test.cc -o build/lproc_test  # host-only: src/core/logits_proc.h (sampling lane)
 clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framework IOKit -framework IOSurface tools/weights_test.mm -o build/weights_test
 clang++ -std=c++20 -O2 -Isrc tools/spill_test.cc -o build/spill_test
 clang++ -std=c++20 -O2 -Isrc tools/snapgap_test.cc -o build/snapgap_test  # host-only: the real Scheduler on a stub model: snapshot eviction, SNAP_KEEP_GAP (c39)

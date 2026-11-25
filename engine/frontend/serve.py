@@ -560,6 +560,14 @@ async def _http_error(req, e):  # unknown routes, wrong methods: OpenAI-style JS
 # Tool calls, Qwen3.x markup (the chat template's own format):
 #   <tool_call>\n<function=NAME>\n<parameter=KEY>\nVALUE\n</parameter>\n...</function>\n</tool_call>
 TOOL_OPEN = "<tool_call>"
+# skip_special_tokens: true leaves these ids out of the text: the tokenizer's special tokens, except the reasoning and
+# tool-call markers the front end parses the text on.
+try:
+    SKIP_IDS = frozenset(i for i in getattr(tok, "all_special_ids", None) or []
+                         if tok.decode([i], skip_special_tokens=False) not in
+                         (THINK_START, THINK_END, TOOL_OPEN, "</tool_call>"))
+except Exception:  # a tokenizer without the HF surface (tests): nothing to skip
+    SKIP_IDS = frozenset()
 _TOOL_RE = re.compile(r"<tool_call>\s*<function=([^>\s]+)>(.*?)</function>\s*(?:</tool_call>|$)", re.S)
 _PARAM_RE = re.compile(r"<parameter=([^>\s]+)>\n?(.*?)\n?</parameter>", re.S)
 
@@ -997,10 +1005,12 @@ class Detok:
     the last emitted character boundary (prefix .. read offsets, the vLLM / HF TextStreamer scheme), so a long output
     costs O(n), not O(n^2) (Codex review 2026-11-02, S08). flush() returns whatever is still held at the end."""
 
-    def __init__(self):
-        self.ids, self.prefix, self.read = [], 0, 0
+    def __init__(self, skip=frozenset()):
+        self.ids, self.prefix, self.read, self.skip = [], 0, 0, skip
 
     def add(self, t):
+        if t in self.skip:  # skip_special_tokens: true
+            return ""
         self.ids.append(t)
         before = tok.decode(self.ids[self.prefix:self.read], skip_special_tokens=False)
         text = tok.decode(self.ids[self.prefix:], skip_special_tokens=False)
@@ -1253,6 +1263,8 @@ def v_tools(d):
 
 MAX_N = _env_num("INFERD_MAX_N", 16, 1, 256)  # choices per request (n)
 MAX_LOGPROBS = 20                             # top logprobs per token (vLLM's default max_logprobs)
+MAX_BAD_WORDS = 128                           # bad_words strings (each may become two token sequences, as vLLM)
+MAX_ALLOWED = 1 << 20                         # allowed_token_ids entries (the engine's limit)
 STRICT_MODEL = os.environ.get("INFERD_STRICT_MODEL") == "1"  # unknown model names: 404, as vLLM (default: accepted)
 TRUST_TEMPLATE = os.environ.get("INFERD_TRUST_REQUEST_CHAT_TEMPLATE") == "1"  # vLLM's --trust-request-chat-template
 # vLLM's structured-output fields (guided_* before 0.10, structured_outputs since): -> one response_format-style spec.
@@ -1281,6 +1293,27 @@ def v_sampling_extras(b, chat):
             if not (isinstance(k, str) and k.lstrip("-").isdigit()) or isinstance(v, bool) or \
                     not isinstance(v, (int, float)) or not math.isfinite(v) or not -100 <= v <= 100:
                 raise _bad("logit_bias", "keys are token ids, values numbers in [-100, 100]")
+    ati = v_type(b, "allowed_token_ids", list, "a non-empty list of token ids")
+    if ati is not None and (not ati or len(ati) > MAX_ALLOWED or not all(isinstance(t, int) and not isinstance(t, bool)
+                                                                       and 0 <= t < len(tok) for t in ati)):
+        raise _bad("allowed_token_ids", f"a non-empty list of at most {MAX_ALLOWED} token ids in [0, {len(tok)})")
+    bw = v_type(b, "bad_words", list, "a list of strings")
+    if bw is not None and (len(bw) > MAX_BAD_WORDS or not all(isinstance(w, str) and w.strip() and len(w) <= 1000
+                                                             for w in bw)):
+        raise _bad("bad_words", f"at most {MAX_BAD_WORDS} non-empty strings of up to 1000 characters")
+    # vLLM fields inferd does not implement: a clear 400, never silently a different request (sampling lane, 25 Nov).
+    if b.get("use_beam_search"):
+        raise _bad("use_beam_search", "beam search is not supported (vLLM V1 serves it through a separate path); "
+                   "use n / best_of sampling", "unsupported")
+    if b.get("length_penalty") is not None and b["length_penalty"] != 1:
+        raise _bad("length_penalty", "length_penalty applies to beam search only, which is not supported",
+                   "unsupported")
+    if b.get("early_stopping") not in (None, False):
+        raise _bad("early_stopping", "early_stopping applies to beam search only, which is not supported",
+                   "unsupported")
+    if b.get("logits_processors"):
+        raise _bad("logits_processors", "custom logits processors are not supported (the built-in ones are: "
+                   "logit_bias, min_p, min_tokens, the penalties, bad_words, allowed_token_ids)", "unsupported")
     sti = v_type(b, "stop_token_ids", list, "a list of token ids")
     if sti is not None and (len(sti) > 64 or not all(isinstance(t, int) and not isinstance(t, bool) and t >= 0
                                                        for t in sti)):
@@ -1299,8 +1332,8 @@ def v_sampling_extras(b, chat):
     so = b.get("stream_options") or {}
     v_type(so, "continuous_usage_stats", bool, "true or false", "stream_options.")
     if b.get("prompt_logprobs") is not None:
-        raise _bad("prompt_logprobs", "prompt logprobs are not supported (inferd keeps no logits for prompt positions)",
-                   "unsupported")
+        raise _bad("prompt_logprobs", "prompt logprobs are not supported (inferd computes logits for a prompt's last "
+                   "position only, and prefix-cached positions are not recomputed)", "unsupported")
     if b.get("cache_salt") is not None:
         raise _bad("cache_salt", "not supported: inferd's prefix cache is shared by every request (one trusted user; "
                    "README, Security and limits); use \"cache\": \"drop\" to keep a request out of it", "unsupported")
@@ -1314,6 +1347,22 @@ def v_sampling_extras(b, chat):
     else:
         v_int(b, "logprobs", 0, MAX_LOGPROBS)
     return b
+
+
+def bad_words_ids(words):
+    """vLLM's bad_words -> token sequences (SamplingParams.update_from_tokenizer): each word as written (left-stripped)
+    and, when that makes a different first token of the same length, with a leading space (the mid-text form)."""
+    out = []
+    for w in words:
+        for space in (False, True):
+            ids = tok.encode((" " if space else "") + w.lstrip(), add_special_tokens=False)
+            if not ids:
+                continue
+            if not space or (out and ids[0] != out[-1][0] and len(ids) == len(out[-1])):
+                out.append(list(ids))
+    if any(len(x) > 64 for x in out):
+        raise _bad("bad_words", "a word longer than 64 tokens")
+    return out
 
 
 def v_guided(b):
@@ -2189,27 +2238,30 @@ def _tok_str(t):
     return tok.decode([t], skip_special_tokens=False)
 
 
-def logprobs_chat(lps):
-    """Engine logprobs [(token, logprob, [id, logprob, ...])] -> OpenAI chat choices[].logprobs."""
+def logprobs_chat(lps, as_ids=False):
+    """Engine logprobs [(token, logprob, [id, logprob, ...])] -> OpenAI chat choices[].logprobs. as_ids: vLLM's
+    return_tokens_as_token_ids (each token string is "token_id:<id>")."""
     def ent(t, lp):
-        s = _tok_str(t)
+        s = f"token_id:{t}" if as_ids else _tok_str(t)
         return {"token": s, "logprob": lp, "bytes": list(s.encode("utf-8", "replace"))}
     return {"content": [dict(ent(t, lp), top_logprobs=[ent(top[k], top[k + 1]) for k in range(0, len(top), 2)])
                         for t, lp, top in lps]}
 
 
-def logprobs_text(lps, offset):
-    """-> OpenAI completions choices[].logprobs (tokens, token_logprobs, top_logprobs, text_offset) from `offset`."""
+def logprobs_text(lps, offset, as_ids=False):
+    """-> OpenAI completions choices[].logprobs (tokens, token_logprobs, top_logprobs, text_offset) from `offset`.
+    as_ids: token strings are "token_id:<id>" (text_offset still counts the decoded text)."""
     out = {"tokens": [], "token_logprobs": [], "top_logprobs": [], "text_offset": []}
+    name = (lambda t: f"token_id:{t}") if as_ids else _tok_str
     for t, lp, top in lps:
-        s = _tok_str(t)
+        s = name(t)
         out["tokens"].append(s)
         out["token_logprobs"].append(lp)
-        d = {_tok_str(top[k]): top[k + 1] for k in range(0, len(top), 2)}
+        d = {name(top[k]): top[k + 1] for k in range(0, len(top), 2)}
         d.setdefault(s, lp)  # the sampled token is always listed (vLLM)
         out["top_logprobs"].append(d)
         out["text_offset"].append(offset)
-        offset += len(s)
+        offset += len(_tok_str(t))
     return out
 
 
@@ -2258,6 +2310,11 @@ async def complete(body, prompts=None):
                         "context_prefix_mismatch").response()
     stops = parse_stop(body.get("stop"))  # validated by check_chat
     keep_stop = bool(body.get("include_stop_str_in_output"))
+    as_ids = body.get("return_tokens_as_token_ids") is True  # vLLM: logprobs token strings as "token_id:<id>"
+    # skip_special_tokens: true (explicitly; absent keeps inferd's behaviour, which is vLLM's output whenever the model
+    # emits no special token outside the stop ids): special tokens are left out of the text (not of the token counts,
+    # logprobs or stop handling). The reasoning and tool-call markers are never left out: the text is parsed on them.
+    skip = SKIP_IDS if body.get("skip_special_tokens") is True else frozenset()
     min_tokens = int(body.get("min_tokens") or 0)  # stop ids are masked and stop strings ignored until then
     user_stop_ids = [int(t) for t in body.get("stop_token_ids") or []]
     if not engine.alive:
@@ -2281,6 +2338,15 @@ async def complete(body, prompts=None):
         gen["min_tokens"] = min_tokens
     if body.get("logit_bias"):
         gen["logit_bias"] = [[int(k), float(v)] for k, v in body["logit_bias"].items()]
+    if body.get("allowed_token_ids"):
+        gen["allowed_token_ids"] = sorted(set(int(t) for t in body["allowed_token_ids"]))
+    if body.get("bad_words"):
+        try:
+            bw = bad_words_ids(body["bad_words"])
+        except ApiError as e:
+            return e.response()
+        if bw:
+            gen["bad_words"] = bw
     n_lp = (int(body.get("top_logprobs") or 0) if body.get("logprobs") else None) if chat else body.get("logprobs")
     if n_lp is not None:
         gen["logprobs"] = int(n_lp)
@@ -2449,7 +2515,7 @@ async def complete(body, prompts=None):
             """One choice's stream items: ("chunk", choice object, extra members), then ("end", ev) or ("error", msg)."""
             q, rid, prompt = qs[i], rids[i], prompts[i // n]
             n_p = len(prompt.get("tokens", []))
-            dt, state = Detok(), {"reasoning": thinking, "buf": "", "tool": force, "pend": ""}
+            dt, state = Detok(skip), {"reasoning": thinking, "buf": "", "tool": force, "pend": ""}
             sm, used, lps, off, first = (StopMatcher(stops, keep_stop) if stops else None), 0, [], 0, None
 
             def piece(delta, finish=None, **extra):
@@ -2462,7 +2528,7 @@ async def complete(body, prompts=None):
                 else:
                     c["text"] = delta.get("content", "")
                 if lps and (delta or finish):
-                    c["logprobs"] = logprobs_chat(lps) if chat else logprobs_text(lps, off)
+                    c["logprobs"] = logprobs_chat(lps, as_ids) if chat else logprobs_text(lps, off, as_ids)
                     off += sum(len(_tok_str(t)) for t, _, _ in lps) if not chat else 0
                     lps.clear()
                 else:
@@ -2599,7 +2665,7 @@ async def complete(body, prompts=None):
     async def choice_full(i):
         q, rid = qs[i], rids[i]
         out, lps, first = [], [], None
-        sm, sdt, sst, n_used = (StopMatcher(stops) if stops else None), Detok(), {"reasoning": thinking, "buf": ""}, None
+        sm, sdt, sst, n_used = (StopMatcher(stops) if stops else None), Detok(skip), {"reasoning": thinking, "buf": ""}, None
         ended = False
         try:
             while True:
@@ -2645,7 +2711,7 @@ async def complete(body, prompts=None):
             return JSONResponse({"error": {"message": ev["done"], "type": "server_error" if code != 400 else
                                            "invalid_request_error", "code": "engine_error"}}, status_code=code)
         evs.append(ev)
-        text = tok.decode(out, skip_special_tokens=False)
+        text = tok.decode([t for t in out if t not in skip] if skip else out, skip_special_tokens=False)
         reasoning = None
         if PROFILE:
             reasoning, text = PROFILE.final(text)
@@ -2658,7 +2724,7 @@ async def complete(body, prompts=None):
         if stops:
             start = 0
             if min_tokens:  # stop strings count only after min_tokens tokens: search past the text they make
-                pre = tok.decode(out[:min_tokens], skip_special_tokens=False)
+                pre = tok.decode([t for t in out[:min_tokens] if t not in skip], skip_special_tokens=False)
                 if thinking:
                     pre = pre.split(THINK_END, 1)[1].lstrip("\n") if THINK_END in pre else ""
                 start = min(len(pre), len(text))
@@ -2670,8 +2736,8 @@ async def complete(body, prompts=None):
         lp_obj = None
         if n_lp is not None:
             lps = lps[:len(out)]
-            lp_obj = logprobs_chat(lps) if chat else logprobs_text(lps, len(prompts[i // n].get("text") or "")
-                                                                    if body.get("echo") else 0)
+            lp_obj = logprobs_chat(lps, as_ids) if chat else logprobs_text(lps, len(prompts[i // n].get("text") or "")
+                                                                            if body.get("echo") else 0, as_ids)
         if not chat:
             if body.get("echo"):
                 text = (prompts[i // n].get("text") or "") + text

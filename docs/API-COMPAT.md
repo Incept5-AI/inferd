@@ -44,6 +44,8 @@ inferd's own endpoints (`/v1/contexts`, `/v1/sessions`, `/v1/cache`) are in [CON
 | `min_p` | works (host sampler, see the cost note) |
 | `presence_penalty`, `frequency_penalty`, `repetition_penalty` | works, vLLM's definitions: frequency/presence over the output tokens, repetition over prompt + output (positive logits divided, negative multiplied) |
 | `logit_bias` | works (token id -> bias in [-100, 100], added to the logits) |
+| `allowed_token_ids` | works: every other token is masked (vLLM). Ids must lie in the tokenizer's vocabulary (else 400) |
+| `bad_words` | works, vLLM's rule: each string is tokenized as written and, when that gives a different first token of the same length, with a leading space; the last token of a sequence is masked whenever the output ends with the sequence's other tokens (the prompt does not count). At most 128 strings |
 | `min_tokens` | works: stop ids are masked and stop strings are not matched until `min_tokens` tokens |
 | `n` | works, up to `INFERD_MAX_N` (16): n engine requests on one prompt (the prefix cache shares it); with `seed`, choice i uses seed + i. Streaming interleaves the choices by `index`. n > 1 with structured output: 400 |
 | `best_of` | equal to `n` (or absent): works. Any other value: 400 (vLLM V1 dropped it too) |
@@ -52,8 +54,12 @@ inferd's own endpoints (`/v1/contexts`, `/v1/sessions`, `/v1/cache`) are in [CON
 | `include_stop_str_in_output` | works |
 | `ignore_eos` | works (stop ids from `stop_token_ids` still apply, as in vLLM) |
 | `logprobs` + `top_logprobs` (chat), `logprobs` (int, completions) | works, up to 20: the raw target model's log-softmax (vLLM's default `raw_logprobs`), for every generated token (reasoning tokens included). Speculative requests stay speculative: each token's logprob comes from its verify row (they agree with plain decoding's to ~0.01 nats). Streaming chunks carry the logprobs of the tokens they release |
-| `prompt_logprobs` | rejected (400): the engine keeps no logits for prompt positions |
-| `skip_special_tokens`, `spaces_between_special_tokens` | ignored: the text never contains the stop ids, and the Qwen3.x special tokens that could appear (`<tool_call>`, `<think>`) are parsed out by the front end, so the output is what vLLM gives with the defaults |
+| `prompt_logprobs` | rejected (400): the engine computes logits for a prompt's last position only, and positions served from the prefix cache are never recomputed (logits for every prompt row would cost a vocabulary-wide head per row, ~0.5 MB each on the 27B) |
+| `return_tokens_as_token_ids` | works: logprobs token strings are `token_id:<id>` |
+| `use_beam_search`, `length_penalty` (other than 1), `early_stopping` | rejected (400): no beam search |
+| `logits_processors` | rejected (400) when non-empty: no custom processors (the built-in ones above are supported) |
+| `skip_special_tokens` | `true` (given explicitly) works: special tokens other than the reasoning and tool-call markers are left out of the text (token counts, logprobs and stops are unchanged). Absent or `false`: the text keeps them, as before; this equals vLLM's default output whenever the model emits no special token outside the stop ids (the stop ids never reach the text) |
+| `spaces_between_special_tokens` | ignored: it changes nothing with a fast (Rust) tokenizer, in vLLM too |
 | `stream`, `stream_options.include_usage`, `stream_options.continuous_usage_stats` | works (usage in every chunk with the latter) |
 | `response_format` `text` / `json_object` / `json_schema` (`strict`) | works (chat: an instruction plus validation and retries, constrained decoding when `strict`; [FEATURES.md](FEATURES.md)) |
 | `guided_json`, `structured_outputs.json` (vLLM >= 0.10), `structured_outputs.json_object` | works: as `response_format` json_schema with `strict: true` (constrained) |
@@ -76,12 +82,20 @@ inferd's own endpoints (`/v1/contexts`, `/v1/sessions`, `/v1/cache`) are in [CON
 | `lora_request` | rejected (400) |
 | unknown fields | ignored, as vLLM |
 
-**Cost of logits processing.** `min_p`, the three penalties, `logit_bias` and `min_tokens` change each token's
+**Every engine honours the same set.** The logits processing above and `logprobs` are one implementation
+(`src/core/logits_proc.h`) shared by the core engine (Qwen3.x incl. Flash-Next, GLM-5.3) and the model servers of
+GLM-5.3-Flash, DeepSeek V4.1, Hy4 and Inkling; an engine that cannot honour a field answers 400, never ignores it.
+Before 25 Nov the GLM-5.3-Flash, DeepSeek and Hy4 servers silently ignored all of them, and the DeepSeek server
+ignored `json_schema` (structured output came back unconstrained).
+
+**Cost of logits processing.** `min_p`, the three penalties, `logit_bias`, `min_tokens`, `allowed_token_ids` and
+`bad_words` change each token's
 distribution with state the GPU's speculative sampler cannot see inside a block, so a request that uses any of them
 (with a value that changes something) decodes one token per step on the engine's host sampler, never speculated: for
 one stream that is roughly the plain-decode speed (no drafter gain). Other requests are unaffected (`src/core/scheduler.h`,
-`Request::processed`). `logprobs` keeps speculation; it switches off token-tree verification for that request (chains
-only) and costs a host pass over the vocabulary per token.
+`Request::processed`). `logprobs` keeps speculation on the core engine; it switches off token-tree verification for
+that request (chains only) and costs a host pass over the vocabulary per token. On the GLM-5.3-Flash, DeepSeek and
+Inkling servers a `logprobs` request also takes the host path (no GPU picks, pipelining or drafts for it).
 
 ## Response shape
 

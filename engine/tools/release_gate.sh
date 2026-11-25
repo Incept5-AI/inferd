@@ -53,6 +53,7 @@ sha() { shasum -a 256 "$1" 2>/dev/null | cut -c1-16; }
 } | tee -a $LOG
 step "host: grammar" ./build/grammar_test
 step "host: json" ./build/json_test
+step "host: logits processing" ./build/lproc_test
 step "host: spill" ./build/spill_test
 step "host: snapshot eviction (SNAP_KEEP_LIVE / SNAP_KEEP_GAP; the follow-up cache-miss regression)" ./build/snapgap_test
 step "host: stephost" ./build/stephost_test

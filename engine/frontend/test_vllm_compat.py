@@ -23,7 +23,8 @@ EXPECT = {
     "POST /v1/completions suffix": "rejected", "POST /v1/embeddings": "rejected", "POST /v1/score": "rejected",
     "POST /v1/rerank": "rejected", "POST /rerank": "rejected", "POST /v1/audio/transcriptions": "rejected",
     "POST /v1/responses": "rejected", "GET /v1/nonexistent": "rejected", "prompt_logprobs": "rejected",
-    "guided_grammar": "rejected", "cache_salt": "rejected", "best_of > n": "rejected", "chat_template (request)": "rejected",
+    "guided_grammar": "rejected", "cache_salt": "rejected", "allowed_token_ids out of range": "rejected",
+    "use_beam_search": "rejected", "length_penalty": "rejected", "logits_processors": "rejected", "best_of > n": "rejected", "chat_template (request)": "rejected",
     "skip_special_tokens": "ignored", "spaces_between_special_tokens": "ignored", "user": "ignored",
     "metadata": "ignored", "content part audio": "rejected", "suffix": "rejected",
     # sampled + seed: the self-tuning draft block changes the random draws a request consumes (docs/API-COMPAT.md)
@@ -567,6 +568,60 @@ def _(p, live):
     return ("works", "") if "banana" in content(j) else ("ignored", repr(content(j)[:30]))
 
 
+@item("allowed_token_ids")
+def _(p, live):
+    tid = tok_id(p, " banana") if live else 98
+    if tid is None:
+        return "broken", "no token id (set PROBE_TOKENIZER)"
+    st, h, j = p.req("POST", "/v1/chat/completions", chat(p, allowed_token_ids=[tid], max_tokens=3))
+    if r := std(st, j):
+        return r
+    if not live:
+        return "works", ""
+    c = content(j)
+    return ("works", "") if c.replace("banana", "").strip() == "" and "banana" in c else ("ignored", repr(c[:30]))
+
+
+@item("bad_words")
+def _(p, live):
+    st, h, j = p.req("POST", "/v1/chat/completions", chat(p, messages=REP, max_tokens=40, bad_words=["cat"]))
+    if r := std(st, j):
+        return r
+    if not live:
+        return "works", ""
+    base = p.req("POST", "/v1/chat/completions", chat(p, messages=REP, max_tokens=40))[2]
+    if content(j) == content(base):
+        return "ignored", "same output as without it"
+    return ("works", "") if " cat" not in content(j) else ("broken", repr(content(j)[:40]))
+
+
+@item("allowed_token_ids out of range")
+def _(p, live):
+    st, h, j = p.req("POST", "/v1/chat/completions", chat(p, allowed_token_ids=[1 << 30]))
+    return std(st, j) or ("ignored", "accepted")
+
+
+for _name, _kw in (("use_beam_search", {"use_beam_search": True}), ("length_penalty", {"length_penalty": 0.5}),
+                   ("logits_processors", {"logits_processors": ["x.y"]})):
+    def _mk(kw):
+        def _(p, live):
+            st, h, j = p.req("POST", "/v1/chat/completions", chat(p, **kw))
+            return std(st, j) or ("ignored", "accepted")
+        return _
+    item(_name)(_mk(_kw))
+
+
+@item("return_tokens_as_token_ids")
+def _(p, live):
+    st, h, j = p.req("POST", "/v1/chat/completions", chat(p, logprobs=True, top_logprobs=1, max_tokens=4,
+                                                         return_tokens_as_token_ids=True))
+    if r := std(st, j):
+        return r
+    c = ((j["choices"][0].get("logprobs") or {}).get("content")) or []
+    ok = c and all(e["token"].startswith("token_id:") and e["token"][9:].isdigit() for e in c)
+    return ("works", "") if ok else ("ignored", str(c[:1])[:80])
+
+
 @item("logprobs + top_logprobs (chat)")
 def _(p, live):
     st, h, j = p.req("POST", "/v1/chat/completions", chat(p, logprobs=True, top_logprobs=3, max_tokens=6))
@@ -615,6 +670,8 @@ def _(p, live):
 
 simple("skip_special_tokens", "POST", "/v1/chat/completions", lambda p: chat(p, skip_special_tokens=False),
        lambda j, h, l: ("ignored", "accepted; stop tokens never reach the text either way"))
+simple("skip_special_tokens true", "POST", "/v1/chat/completions", lambda p: chat(p, skip_special_tokens=True),
+       lambda j, h, l: ("works", "special tokens other than the reasoning / tool markers are left out of the text"))
 simple("spaces_between_special_tokens", "POST", "/v1/chat/completions",
        lambda p: chat(p, spaces_between_special_tokens=False), lambda j, h, l: ("ignored", "accepted"))
 

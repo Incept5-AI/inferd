@@ -24,6 +24,7 @@
 #include <set>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include "../src/core/logits_proc.h"
 #include "../src/core/sampling.h"
 #include "../src/ops/linear.h"
 #include "../src/models/inkling/model.h"
@@ -36,22 +37,15 @@ struct Req {
   std::vector<int> prompt, gen, fed;  // fed: every token whose KV / state is in the slot
   int max_tokens = 256, top_k = 0, slot = -1, cached = 0;
   float temperature = 0.f, top_p = 1.f;
-  // vLLM's logits processing (IDEAS #97; the core scheduler's Request / sample_processed contract): applied to the
-  // row's logits on the host in vLLM's order: logit_bias, min_tokens (stop ids masked until that many tokens),
-  // repetition_penalty (prompt + output tokens), frequency / presence (output tokens), then temperature, min_p, top_k,
-  // top_p. A processed request takes the host sampler on every token (no GPU pick, no drafts), greedy included.
-  float presence_penalty = 0, frequency_penalty = 0, repetition_penalty = 1, min_p = 0;
-  std::vector<std::pair<int, float>> logit_bias;
-  int min_tokens = 0;
-  std::map<int, int> out_n;   // output tokens and their counts (frequency / presence)
-  std::vector<char> seen;     // repetition_penalty: tokens in prompt + output ([vocab])
-  std::vector<int> seen_ids;
-  bool processed() const {
-    return presence_penalty != 0 || frequency_penalty != 0 || repetition_penalty != 1 || min_p > 0 || !logit_bias.empty() || min_tokens > 0;
-  }
-  bool plain_greedy() const { return temperature <= 0.f && !processed(); }
-  void note_seen(int t) { if (t >= 0 && t < (int)seen.size() && !seen[t]) { seen[t] = 1; seen_ids.push_back(t); } }
-  void note_out(int t) { if (processed()) { out_n[t]++; note_seen(t); } }
+  // vLLM's logits processing (IDEAS #97; src/core/logits_proc.h, the core scheduler's contract): allowed_token_ids,
+  // bad_words, logit_bias, min_tokens, repetition / frequency / presence penalties, then temperature, min_p, top_k,
+  // top_p. A processed request, or one asking for logprobs, takes the host sampler on every token (no GPU pick, no
+  // drafts), greedy included.
+  lproc::Params proc;
+  lproc::State pst;
+  bool processed() const { return proc.active(); }
+  bool plain_greedy() const { return temperature <= 0.f && !proc.needs_row(); }
+  void note_out(int t) { pst.note(proc, t); }
   std::set<int> stop;
   std::mt19937_64 rng{0};
   bool decoding = false, cancelled = false;
@@ -87,27 +81,11 @@ static void send_line(int fd, const std::string& s) {
   }
 }
 
-// A processed request's token: scheduler.h sample_processed on this server's f32 logits rows.
+// A processed request's token: lproc (scheduler.h sample_processed's contract) on this server's f32 logits rows.
 static int sample_processed(const std::vector<float>& lg, Req& r) {
-  const int V = (int)lg.size();
-  static thread_local std::vector<float> x;
-  x.assign(lg.begin(), lg.end());
-  for (auto& [t, b] : r.logit_bias) x[t] += b;
-  if ((int)r.gen.size() < r.min_tokens)
-    for (int t : r.stop) if (t >= 0 && t < V) x[t] = -INFINITY;
-  if (r.repetition_penalty != 1)
-    for (int t : r.seen_ids) x[t] = x[t] > 0 ? x[t] / r.repetition_penalty : x[t] * r.repetition_penalty;
-  for (auto& [t, n] : r.out_n) x[t] -= r.frequency_penalty * n + r.presence_penalty;
-  int best = 0;
-  for (int i = 1; i < V; i++) if (x[i] > x[best]) best = i;
-  if (r.temperature <= 0 || !std::isfinite(x[best])) return best;
-  float lo = x[best] - sampling::kSpan * r.temperature;
-  if (r.min_p > 0) lo = std::max(lo, x[best] + r.temperature * std::log(r.min_p));
-  static thread_local std::vector<std::pair<float, int>> c;
-  c.clear();
-  for (int i = 0; i < V; i++) if (x[i] >= lo) c.push_back({x[i], i});
-  const int t = sampling::draw(c, r.temperature, r.top_p, r.top_k, r.rng);
-  return t < 0 ? best : t;
+  const std::vector<int> stop(r.stop.begin(), r.stop.end());
+  return lproc::sample_active(lg.data(), (int)lg.size(), r.proc, r.pst, (int)r.gen.size(), stop.data(), (int)stop.size(),
+                              r.temperature, r.top_p, r.top_k, r.rng);
 }
 
 static int sample(const std::vector<float>& lg, Req& r) {
@@ -289,25 +267,13 @@ int main(int argc, char** argv) {
           if (v.has("seed")) r->rng.seed((uint64_t)v["seed"].n);
           for (auto& t : v["stop"].a) r->stop.insert((int)t.n);
           {  // IDEAS #97: every sampling field serve.py forwards is honoured or refused, never dropped
-            const int V = m.cfg.Vu;
-            auto num = [&](const char* k, float& dst) { if (v.has(k)) dst = (float)v[k].n; };
-            num("presence_penalty", r->presence_penalty); num("frequency_penalty", r->frequency_penalty);
-            num("repetition_penalty", r->repetition_penalty); num("min_p", r->min_p);
-            if (v.has("min_tokens")) r->min_tokens = (int)v["min_tokens"].n;
-            if (v.has("logit_bias")) for (auto& e : v["logit_bias"].a) if (e.a.size() == 2) r->logit_bias.push_back({(int)e.a[0].n, (float)e.a[1].n});
-            auto fin = [](float x, float lo, float hi) { return std::isfinite(x) && x >= lo && x <= hi; };
-            const char* bad = nullptr;
-            if (!fin(r->presence_penalty, -2, 2) || !fin(r->frequency_penalty, -2, 2) || !fin(r->repetition_penalty, 1e-3f, 100) ||
-                !fin(r->min_p, 0, 1) || r->min_tokens < 0)
-              bad = "penalties in [-2, 2], repetition_penalty in (0, 100], min_p in [0, 1], min_tokens >= 0";
-            for (auto& [t, b] : r->logit_bias) if (t < 0 || t >= V || !fin(b, -100, 100)) bad = "logit_bias ids in [0, vocab), biases in [-100, 100]";
-            if (v.has("logprobs")) bad = "logprobs is not supported by ink_server yet";
-            if (bad) {
+            const std::string bad = lproc::parse(v, r->proc, m.cfg.Vu);
+            if (!bad.empty()) {
               send_line(fd, std::string(head) + "\"done\":\"error: bad request: " + bad + "\",\"p\":0,\"c\":0,\"cached\":0}");
               delete r;
               continue;
             }
-            if (r->repetition_penalty != 1) { r->seen.assign(V, 0); for (int t : r->prompt) r->note_seen(t); }
+            r->pst.init(r->proc, r->prompt, m.cfg.Vu);
           }
           if (r->prompt.empty() || (int)r->prompt.size() + r->max_tokens > cap) {
             send_line(fd, std::string(head) + "\"done\":\"error: prompt too long for max_context\",\"p\":0,\"c\":0,\"cached\":0}");
@@ -556,7 +522,12 @@ int main(int argc, char** argv) {
             if (r->stop.count(t)) { why = "stop"; jstop = j; break; }
             r->gen.push_back(t);
             r->note_out(t);
-            send_line(fd, std::string(head) + "\"t\":[" + std::to_string(t) + "]}");
+            std::string lp;  // logprobs: row j of this request's logits (a logprobs request is never drafted: k = 0)
+            if (r->proc.logprobs >= 0 && lg[i].size() >= (size_t)(j + 1) * Vu) {
+              const float* row = lg[i].data() + (size_t)j * Vu;
+              lp = lproc::logprob_json([row](int x) { return row[x]; }, Vu, t, r->proc.logprobs);
+            }
+            send_line(fd, std::string(head) + "\"t\":[" + std::to_string(t) + "]" + lp + "}");
             if ((int)r->gen.size() >= r->max_tokens) { why = "length"; jstop = j; break; }
             if ((int)r->fed.size() + 1 + KM >= cap) { why = "length"; jstop = j; break; }
           }

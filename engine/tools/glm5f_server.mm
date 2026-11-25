@@ -1,5 +1,6 @@
 // glm5f_server: GLM-5.3-Flash behind inferd's engine socket protocol (tools/server.mm's subset the HTTP front end uses:
-// "gen" with tokens / max_tokens / temperature / top_p / top_k / stop / seed, "cancel", "stats", "vocab"), so
+// "gen" with tokens / max_tokens / temperature / top_p / top_k / stop / seed, the logits processing fields and
+// logprobs of src/core/logits_proc.h, "cancel", "stats", "vocab"), so
 // frontend/serve.py serves it unchanged. First serving path (2026-11-20, branch glm5flash): every layer resident
 // (src/glm5f_eng.h), continuous batching of decode rows plus prefill chunks in one ragged step, and exact prefix
 // resume: a request whose prompt extends a cached slot's processed tokens continues from that slot (agent follow-ups).
@@ -18,6 +19,7 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include "../src/glm5f_eng.h"
+#include "../src/core/logits_proc.h"
 
 static double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
@@ -32,6 +34,11 @@ struct Req {
   int next = -1;  // the sampled token to feed next (decode)
   uint64_t lh = 1469598103934665603ull;  // INFERD_DEBUG: FNV-1a over every logits row this request sampled from
   int lhn = 0;
+  // vLLM's logits processing and logprobs (src/core/logits_proc.h). A request that sets any of them samples on the
+  // host from its logits row on every token: never pipelined (G5_PIPE picks are plain greedy only).
+  lproc::Params proc;
+  lproc::State pst;
+  bool plain_greedy() const { return temperature <= 0.f && !proc.needs_row(); }
 };
 struct Slot { long long owner = -1; std::vector<int> toks, snap; double used = 0; };  // snap: tokens at the state snapshot (a prompt's end)
 
@@ -46,6 +53,11 @@ static void send_line(int fd, const std::string& s) {
 }
 
 static int sample(const std::vector<float>& lg, Req& r) {
+  if (r.proc.active()) {
+    const std::vector<int> stop(r.stop.begin(), r.stop.end());
+    return lproc::sample_active(lg.data(), (int)lg.size(), r.proc, r.pst, (int)r.gen.size(), stop.data(),
+                                (int)stop.size(), r.temperature, r.top_p, r.top_k, r.rng);
+  }
   int best = 0;
   for (int i = 1; i < (int)lg.size(); i++) if (lg[i] > lg[best]) best = i;
   if (r.temperature <= 0.f) return best;
@@ -222,14 +234,21 @@ int main(int argc, char** argv) {
       bool pin = false;      // a pipelined step is in flight; its picks go to ring[pk]
       int pk = 0;
       // A sampled token for r: stream it, or finish r (stop / length). Returns true when r finished.
-      auto emit = [&](Req* r, int t) {
+      // row: the logits row t was sampled from (logprobs; null on the pipelined path, which logprobs requests never take).
+      auto emit = [&](Req* r, int t, const std::vector<float>* row = nullptr) {
         char head[64];
         snprintf(head, sizeof head, "{\"id\":%lld,", r->id);
         std::string why;
         if (r->stop.count(t)) why = "stop";
         else {
           r->gen.push_back(t);
-          send_line(fd, std::string(head) + "\"t\":[" + std::to_string(t) + "]}");
+          r->pst.note(r->proc, t);
+          std::string lp;
+          if (r->proc.logprobs >= 0 && row) {
+            const float* x = row->data();
+            lp = lproc::logprob_json([x](int i) { return x[i]; }, (int)row->size(), t, r->proc.logprobs);
+          }
+          send_line(fd, std::string(head) + "\"t\":[" + std::to_string(t) + "]" + lp + "}");
           if ((int)r->gen.size() >= r->max_tokens) why = "length";
           else if ((int)r->fed.size() + 1 >= cap) why = "length";
         }
@@ -310,6 +329,12 @@ int main(int argc, char** argv) {
           if (v.has("top_k")) r->top_k = (int)v["top_k"].n;
           if (v.has("seed")) r->rng.seed((uint64_t)v["seed"].n);
           for (auto& t : v["stop"].a) r->stop.insert((int)t.n);
+          if (const std::string bad = lproc::parse(v, r->proc, m.V); !bad.empty()) {  // honoured or refused, never dropped
+            send_line(fd, std::string(head) + "\"done\":\"error: bad request: " + bad + "\",\"p\":0,\"c\":0,\"cached\":0}");
+            delete r;
+            continue;
+          }
+          r->pst.init(r->proc, r->prompt, m.V);
           if (r->prompt.empty() || (int)r->prompt.size() + r->max_tokens > cap) {
             send_line(fd, std::string(head) + "\"done\":\"error: prompt too long for max_context\",\"p\":0,\"c\":0,\"cached\":0}");
             delete r;
@@ -346,7 +371,7 @@ int main(int argc, char** argv) {
         if (running.empty() && !pin) continue;
         if (pipe_on) {
           bool ok = !running.empty() && (int)running.size() <= dec_max;
-          for (auto* r : running) ok = ok && r->decoding && !r->cancelled && r->temperature <= 0.f && (int)r->fed.size() + 3 < cap;
+          for (auto* r : running) ok = ok && r->decoding && !r->cancelled && r->plain_greedy() && (int)r->fed.size() + 3 < cap;
           // A row whose in-flight pick is its last (max_tokens) is not fed ahead: drain instead, so its slot ends where
           // the logits path's does (prefix resume = the same bits as G5_PIPE=0; 22 Nov L2 gate, request 11). A stop
           // token cannot be known ahead: that row's slot keeps the fed-ahead stop token (state and tokens agree).
@@ -410,7 +435,7 @@ int main(int argc, char** argv) {
               for (size_t q = 0; q < lg[i].size() * sizeof(float); q++) r->lh = (r->lh ^ b[q]) * 1099511628211ull;
               r->lhn++;
             }
-            emit(r, sample(lg[i], *r));
+            emit(r, sample(lg[i], *r), &lg[i]);
           }
         };
         std::vector<G5Engine::Work> W;

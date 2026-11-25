@@ -415,6 +415,130 @@ class Validation(unittest.TestCase):
         self.assertEqual(run(main()), [400, 400, 400, 400, 200])
 
 
+class SamplingFields(unittest.TestCase):
+    """Sampling lane (25 Nov): every OpenAI / vLLM sampling field is forwarded (and so honoured by the engine, which
+    refuses what it cannot do) or answered 400; a request without them sends the engine exactly what it did before."""
+
+    def gen(self, extra, path="/v1/chat/completions", body=None):
+        async def main():
+            eng, fake = fresh()
+            async with client() as c:
+                r = await c.post(path, json=body or {**CHAT, **extra})
+            return r, (fake.gens[-1] if fake.gens else None)
+        return run(main())
+
+    def setUp(self):
+        S.tok.__class__.__len__ = lambda self: 1 << 16  # the stub vocabulary (code points) for id range checks
+
+    def test_defaults_add_nothing(self):  # exact by default: no processing field reaches the engine unless set
+        r, g = self.gen({})
+        self.assertEqual(r.status_code, 200, r.text)
+        for k in ("presence_penalty", "frequency_penalty", "repetition_penalty", "min_p", "min_tokens", "logit_bias",
+                  "allowed_token_ids", "bad_words", "logprobs"):
+            self.assertNotIn(k, g)
+        r, g = self.gen({"presence_penalty": 0, "frequency_penalty": 0, "repetition_penalty": 1, "min_p": 0,
+                         "logit_bias": {}, "bad_words": [], "length_penalty": 1, "use_beam_search": False,
+                         "early_stopping": False, "logits_processors": []})
+        self.assertEqual(r.status_code, 200, r.text)
+        for k in ("presence_penalty", "frequency_penalty", "repetition_penalty", "min_p", "logit_bias", "bad_words"):
+            self.assertNotIn(k, g)
+
+    def test_processing_fields_forwarded(self):
+        r, g = self.gen({"presence_penalty": 0.5, "frequency_penalty": -0.5, "repetition_penalty": 1.2, "min_p": 0.1,
+                         "logit_bias": {"104": 5}, "allowed_token_ids": [108, 104, 108], "min_tokens": 2})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual((g["presence_penalty"], g["frequency_penalty"], g["repetition_penalty"], g["min_p"]),
+                         (0.5, -0.5, 1.2, 0.1))
+        self.assertEqual((g["logit_bias"], g["allowed_token_ids"], g["min_tokens"]), ([[104, 5.0]], [104, 108], 2))
+
+    def test_bad_words_tokenized_as_vllm(self):
+        # the stub tokenizes by code point: "ab" -> [97, 98]; " ab" -> [32, 97, 98] has another length, so it is not
+        # added (vLLM's rule); "x" -> [120] and " x" -> [32, 120] likewise
+        r, g = self.gen({"bad_words": ["ab", " x"]})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(g["bad_words"], [[97, 98], [120]])
+        orig = S.tok.encode
+        S.tok.encode = lambda s, add_special_tokens=False: [1000 + len(s)] if s.startswith(" ") else [ord(c) for c in s]
+        try:
+            r, g = self.gen({"bad_words": ["q"]})  # " q" -> one token, a different first id, same length: both kept
+        finally:
+            S.tok.encode = orig
+        self.assertEqual(g["bad_words"], [[113], [1002]])
+
+    def test_refused_not_ignored(self):
+        for extra, param in (({"use_beam_search": True}, "use_beam_search"), ({"length_penalty": 0.8}, "length_penalty"),
+                             ({"early_stopping": True}, "early_stopping"),
+                             ({"logits_processors": ["my.proc"]}, "logits_processors"),
+                             ({"allowed_token_ids": []}, "allowed_token_ids"),
+                             ({"allowed_token_ids": [1 << 16]}, "allowed_token_ids"),
+                             ({"allowed_token_ids": ["5"]}, "allowed_token_ids"), ({"bad_words": "cat"}, "bad_words"),
+                             ({"bad_words": [""]}, "bad_words"), ({"bad_words": [5]}, "bad_words"),
+                             ({"prompt_logprobs": 1}, "prompt_logprobs")):
+            r, g = self.gen(extra)
+            self.assertEqual(r.status_code, 400, (extra, r.text))
+            self.assertEqual(r.json()["error"]["param"], param, extra)
+            self.assertIsNone(g, extra)  # nothing reached the engine
+
+    def test_completions_forward_too(self):
+        r, g = self.gen(None, "/v1/completions", {"prompt": "hi", "max_tokens": 3, "bad_words": ["ab"],
+                                                   "allowed_token_ids": [104], "repetition_penalty": 1.5})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual((g["bad_words"], g["allowed_token_ids"], g["repetition_penalty"]), ([[97, 98]], [104], 1.5))
+
+    def test_engine_refusal_is_400(self):  # an engine that cannot honour a field answers "error: bad request: ..."
+        async def main():
+            eng, fake = fresh()
+
+            async def handle(m):
+                fake.gens.append(m)
+                fake.send({"id": m["id"], "done": "error: bad request: bad_words ids must lie in [0, vocab)", "p": 0,
+                           "c": 0, "cached": 0})
+            fake.handle = handle
+            async with client() as c:
+                return await c.post("/v1/chat/completions", json={**CHAT, "bad_words": ["ab"]})
+        r = run(main())
+        self.assertEqual(r.status_code, 400, r.text)
+
+    def test_return_tokens_as_token_ids_and_skip_special(self):
+        async def main(extra, skip=None):
+            eng, fake = fresh()
+            old = S.SKIP_IDS
+            if skip is not None:
+                S.SKIP_IDS = frozenset(skip)
+
+            async def handle(m):
+                fake.gens.append(m)
+                for t in fake.tokens:
+                    ev = {"id": m["id"], "t": [t]}
+                    if "logprobs" in m:
+                        ev["lp"] = [-0.25, [t, -0.25]]
+                    fake.send(ev)
+                fake.send({"id": m["id"], "done": "stop", "p": 1, "c": len(fake.tokens), "cached": 0})
+            fake.handle = handle
+            try:
+                async with client() as c:
+                    r = await c.post("/v1/chat/completions", json={**CHAT, "enable_thinking": False, **extra})
+                    if extra.get("stream"):
+                        return "".join((json.loads(ln[6:])["choices"][0].get("delta") or {}).get("content") or ""
+                                       for ln in r.text.splitlines() if ln.startswith("data: {"))
+                    return r.json()
+            finally:
+                S.SKIP_IDS = old
+        j = run(main({"logprobs": True, "top_logprobs": 1, "return_tokens_as_token_ids": True}))
+        c = j["choices"][0]["logprobs"]["content"]
+        self.assertEqual([e["token"] for e in c], [f"token_id:{ord(x)}" for x in "hello"])
+        self.assertEqual(c[0]["top_logprobs"][0]["token"], f"token_id:{ord('h')}")
+        self.assertEqual(j["choices"][0]["message"]["content"], "hello")
+        j = run(main({"skip_special_tokens": True}, skip=[ord("l")]))  # pretend "l" is a special token
+        self.assertEqual(j["choices"][0]["message"]["content"], "heo")
+        j = run(main({"skip_special_tokens": False}, skip=[ord("l")]))
+        self.assertEqual(j["choices"][0]["message"]["content"], "hello")
+        j = run(main({}, skip=[ord("l")]))  # absent: unchanged behaviour
+        self.assertEqual(j["choices"][0]["message"]["content"], "hello")
+        self.assertEqual(run(main({"skip_special_tokens": True, "stream": True}, skip=[ord("l")])), "heo")
+        self.assertEqual(run(main({"stream": True}, skip=[ord("l")])), "hello")
+
+
 # ------------------------------------------------------------------------------------------------ R02 budgets
 class Budgets(unittest.TestCase):
     def setUp(self):

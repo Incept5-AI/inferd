@@ -5,9 +5,10 @@
 //    sampler, src/core/sampling.h),
 //    "max_context":C,"priority":R,"snap_at":[pos...],"gen_snap":1,"tail_trim":1}   (optional: context cap, preemption priority, positions
 //    worth a prefix-cache snapshot, e.g. the end of the system prompt)
-//    OpenAI / vLLM extras (optional): "presence_penalty","frequency_penalty","repetition_penalty","min_p","min_tokens",
-//    "logit_bias":[[id,bias],...] (any of them: decoded on the host sampler, not speculated), "logprobs":N (0..20: token
-//    events carry ,"lp":[logprob,[id,logprob,...top N]] under the raw target logits)
+//    OpenAI / vLLM extras (optional; src/core/logits_proc.h): "presence_penalty","frequency_penalty","repetition_penalty",
+//    "min_p","min_tokens","logit_bias":[[id,bias],...],"allowed_token_ids":[id,...],"bad_words":[[id,...],...] (any of
+//    them: decoded on the host sampler, not speculated), "logprobs":N (0..20: token events carry
+//    ,"lp":[logprob,[id,logprob,...top N]] under the raw target logits)
 //   multimodal prompts add "mrope":[t,h,w per prompt token...],"rope_delta":D,"embeds":"<base64 bf16 [n, hidden]>"
 //   (rows with token id >= vocab take the next embeds row; see frontend/vision.py)
 //   {"op":"cancel","id":N}
@@ -655,17 +656,11 @@ int main(int argc, char** argv) {
           for (auto& t : arr_field(v, "snap_at")) r.snap_hints.push_back(t.i());
           if (v.has("gen_snap")) r.gen_snap = v["gen_snap"].i() != 0;  // decode snapshots (Scheduler::snap_gen)
           if (v.has("tail_trim")) r.tail_trim = v["tail_trim"].i() != 0;  // the reply re-renders stripped (SNAP_TAIL)
-          // OpenAI / vLLM extras (Request: processing on the host sampler, logprobs); ranges checked by invalid()
-          if (v.has("presence_penalty")) r.presence_penalty = (float)num_field(v, "presence_penalty", -2, 2);
-          if (v.has("frequency_penalty")) r.frequency_penalty = (float)num_field(v, "frequency_penalty", -2, 2);
-          if (v.has("repetition_penalty")) r.repetition_penalty = (float)num_field(v, "repetition_penalty", 1e-3, 100);
-          if (v.has("min_p")) r.min_p = (float)num_field(v, "min_p", 0, 1);
-          if (v.has("min_tokens")) r.min_tokens = v["min_tokens"].i();
-          if (v.has("logprobs")) r.logprobs = v["logprobs"].i();
-          for (auto& e : arr_field(v, "logit_bias")) {  // [[id, bias], ...]
-            if (e.type != json::Value::Arr || e.a.size() != 2 || e.a[1].type != json::Value::Num)
-              throw std::runtime_error("logit_bias must be [[id, bias], ...]");
-            r.logit_bias.push_back({e.a[0].i(), (float)e.a[1].n});
+          // OpenAI / vLLM extras (src/core/logits_proc.h: processing on the host sampler, logprobs); shapes here, ranges
+          // in Scheduler::invalid (the same lproc::check).
+          if (std::string why = lproc::parse(v, r.proc, INT32_MAX); !why.empty()) {
+            sch.emit(Event{id, {}, true, "error: bad request: " + why, (int)r.prompt.size(), 0, 0});
+            continue;
           }
           if (v.has("ctx")) {  // save a context: compute, snapshot, register (no output)
             r.prefill_only = true;

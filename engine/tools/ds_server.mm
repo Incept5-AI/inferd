@@ -2,8 +2,8 @@
 // front end (frontend/serve.py) and benchmarks drive it. 2026-11-20, first serving version: src/dsv41_model.h with
 // continuous batching (every running sequence decodes one row per step; prompts are prefilled in chunks beside them,
 // up to step_tokens rows a step), greedy or host-sampled tokens (temperature / top_p / top_k / seed), stop ids,
-// max_tokens, cancel. No prefix cache, speculation (DSpark), structured output or logprobs yet: "vocab" is accepted and
-// ignored, other ops answer an error.
+// max_tokens, cancel, the logits processing fields and logprobs of src/core/logits_proc.h. No structured output,
+// contexts or images: such requests answer an error. "vocab" is accepted and ignored, other ops answer an error.
 // p20-ds (21 Nov): greedy steps take GPU picks (no logits copy); DS_CONE marks a prompt's last chunk (prompt_end);
 // DS_DSPARK=K: a greedy request decoding alone runs DSpark rounds (draft, verify up to K drafts, keep the matching
 // prefix + the target's token): its output is identical to plain decoding.
@@ -18,6 +18,7 @@
 #include <memory>
 #include <random>
 #include "../src/dsv41_model.h"
+#include "../src/core/logits_proc.h"
 #include "../src/models/dsv41/dspark.h"
 
 struct Req {
@@ -35,11 +36,19 @@ struct Req {
   uint64_t adm = 0;  // admission order (DS_CLASS: prefilling requests take turns in it)
   uint64_t dround = 0;  // DS_CLASS: the decode round this request last took a step in
   std::unique_ptr<DsSnap> snap;  // the state at this prompt's end (kept with the sequence for the next turn)
+  // vLLM's logits processing and logprobs (src/core/logits_proc.h): such a request samples on the host from its logits
+  // row on every token (no GPU picks, no DSpark rounds).
+  lproc::Params proc;
+  lproc::State pst;
+  bool plain_greedy() const { return temp <= 0 && !proc.needs_row(); }
 };
 // Finished sequences kept for prefix reuse (an agent's next turn re-sends the whole conversation): LRU.
 struct Cached { std::unique_ptr<DsSeq> seq; std::unique_ptr<DsSnap> snap; uint64_t used = 0; };
 
 static int sample(const float* lg, int V, Req& r) {
+  if (r.proc.active())
+    return lproc::sample_active(lg, V, r.proc, r.pst, (int)r.out.size(), r.stop.data(), (int)r.stop.size(), r.temp,
+                                r.top_p, r.top_k, r.rng);
   if (r.temp <= 0) { int b = 0; for (int v = 1; v < V; v++) if (lg[v] > lg[b]) b = v; return b; }
   std::vector<int> idx(V);
   for (int v = 0; v < V; v++) idx[v] = v;
@@ -214,6 +223,17 @@ int main(int argc, char** argv) {
           if (v.has("top_k")) r->top_k = v["top_k"].i();
           r->rng.seed(v.has("seed") ? (uint64_t)v["seed"].i64() : std::random_device{}());
           if (v.has("stop")) for (auto& t : v["stop"].a) if (t.type != json::Value::Arr) r->stop.push_back(t.i());
+          // Everything the front end may forward is honoured or refused, never dropped (sampling lane, 25 Nov: a
+          // json_schema used to be ignored here, so "strict" structured output came back unconstrained).
+          if (v.has("ctx") || v.has("json_schema") || v.has("embeds")) {
+            done(*r, "error: not supported by ds_server (contexts, structured output, images)");
+            continue;
+          }
+          if (const std::string bad = lproc::parse(v, r->proc, m.V); !bad.empty()) {
+            done(*r, "error: bad request: " + bad);
+            continue;
+          }
+          r->pst.init(r->proc, r->prompt, m.V);
           if (r->prompt.empty() || (int)r->prompt.size() + r->max_tokens > max_ctx) {
             Req& q = *r;
             done(q, r->prompt.empty() ? "error: empty prompt" : "error: prompt plus max_tokens exceeds max_context");
@@ -255,7 +275,7 @@ int main(int argc, char** argv) {
         }
         if (running.empty()) continue;
         // emit one generated token of r (stop ids and max_tokens end it)
-        auto emit = [&](Req& r, int t) {
+        auto emit = [&](Req& r, int t, const float* row = nullptr) {  // row: t's logits row (logprobs)
           if (t < 0 || t >= m.V) {  // an all-NaN row argmaxes to -1: end this request, never feed the id back (Engram tmap[-1])
             fprintf(stderr, "ds_server: request %llu: invalid token %d after %zu (non-finite logits); ended\n", (unsigned long long)r.id, t, r.out.size());
             r.bad = true; r.finished = true;
@@ -265,9 +285,13 @@ int main(int argc, char** argv) {
           r.out.push_back(t);
           const bool stop = std::find(r.stop.begin(), r.stop.end(), t) != r.stop.end();
           if (!stop) {  // a stop id is not a token of the reply: it goes in the done event (as tools/server.mm)
+            r.pst.note(r.proc, t);
             char b[96];
-            snprintf(b, sizeof b, "{\"id\":%llu,\"t\":[%d]}", (unsigned long long)r.id, t);
-            send(b);
+            snprintf(b, sizeof b, "{\"id\":%llu,\"t\":[%d]", (unsigned long long)r.id, t);
+            std::string ln = b;
+            if (r.proc.logprobs >= 0 && row)
+              ln += lproc::logprob_json([row](int i) { return row[i]; }, m.V, t, r.proc.logprobs);
+            send(ln + "}");
           }
           if (stop || (int)r.out.size() >= r.max_tokens) {
             if (stop) { r.out.pop_back(); r.stop_tok = t; }
@@ -280,7 +304,7 @@ int main(int argc, char** argv) {
           const int kmax = std::min({dspark_k, dr->W, r.max_tokens - (int)r.out.size() - 1});
           if (r.id != sp_last) { sp_last = r.id; sp_depth.new_request(); }
           const int k = sp_auto && kmax > 0 ? sp_depth.choose(kmax) : kmax;
-          if (r.done_pref == (int)r.prompt.size() && r.temp <= 0 && kmax > 0) {
+          if (r.done_pref == (int)r.prompt.size() && r.plain_greedy() && kmax > 0) {
             const double ta = CFAbsoluteTimeGetCurrent();
             DsSeq& s = *r.seq;
             const int anchor = r.out.back(), P = s.pos;
@@ -440,7 +464,7 @@ int main(int argc, char** argv) {
           m.pf_next = std::move(next);
         }
         bool greedy = true;
-        for (Req* q : who) greedy = greedy && q->temp <= 0;
+        for (Req* q : who) greedy = greedy && q->plain_greedy();
         std::vector<int> picks(items.size());
         if (greedy) m.step(items, nullptr, picks.data());  // GPU argmax, no logits copy
         else m.step(items, logits.data());
@@ -461,7 +485,8 @@ int main(int argc, char** argv) {
             if (!r.snap) r.snap = std::make_unique<DsSnap>();
             m.snapshot(*r.seq, *r.snap);  // the prompt's end: where the next turn of this conversation resumes
           }
-          emit(r, greedy ? picks[i] : sample(logits.data() + i * (size_t)m.V, m.V, r));
+          emit(r, greedy ? picks[i] : sample(logits.data() + i * (size_t)m.V, m.V, r),
+               greedy ? nullptr : logits.data() + i * (size_t)m.V);
         }
         for (auto it = running.begin(); it != running.end();) {
           if ((*it)->finished) { retire(**it); it = running.erase(it); } else ++it;

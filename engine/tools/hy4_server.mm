@@ -1,5 +1,6 @@
 // hy4_server: Hy4-flash behind inferd's engine socket protocol (the subset frontend/serve.py uses: "gen" with tokens /
-// max_tokens / temperature / top_p / top_k / stop / seed, "cancel", "stats", "vocab"), so serve.py serves it unchanged
+// max_tokens / temperature / top_p / top_k / stop / seed, the logits processing fields and logprobs of
+// src/core/logits_proc.h, "cancel", "stats", "vocab"), so serve.py serves it unchanged
 // and served numbers come from the same client as the other engines (hy4-decode lane, 21 Nov 2026). First serving
 // path, modelled on glm5f_server: every layer resident, Engram tables resident (HY_ENGRAM_RESIDENT=1 is set here unless
 // the caller set it), continuous batching of decode rows plus prefill chunks in one ragged step, one slot per running
@@ -19,6 +20,7 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include "../src/hy4.h"
+#include "../src/core/logits_proc.h"
 
 static double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
@@ -31,6 +33,8 @@ struct Req {
   std::mt19937_64 rng{0};
   bool decoding = false, cancelled = false, finished = false;
   int next = -1, cached = 0, xok = 0;  // cached: prompt tokens reused; xok: rows [0, xok) from full aligned prefill chunks
+  lproc::Params proc;  // vLLM's logits processing and logprobs (src/core/logits_proc.h; every row is host-sampled here)
+  lproc::State pst;
 };
 
 static void send_line(int fd, const std::string& s) {
@@ -44,6 +48,11 @@ static void send_line(int fd, const std::string& s) {
 }
 
 static int sample(const float* lg, int V, Req& r) {
+  if (r.proc.active()) {
+    const std::vector<int> stop(r.stop.begin(), r.stop.end());
+    return lproc::sample_active(lg, V, r.proc, r.pst, (int)r.gen.size(), stop.data(), (int)stop.size(), r.temperature,
+                                r.top_p, r.top_k, r.rng);
+  }
   int best = 0;
   for (int i = 1; i < V; i++) if (lg[i] > lg[best]) best = i;
   if (r.temperature <= 0.f) return best;
@@ -171,6 +180,12 @@ int main(int argc, char** argv) {
           if (v.has("top_k")) r->top_k = (int)v["top_k"].n;
           if (v.has("seed")) r->rng.seed((uint64_t)v["seed"].n);
           for (auto& t : v["stop"].a) r->stop.insert((int)t.n);
+          if (const std::string bad = lproc::parse(v, r->proc, m.V); !bad.empty()) {  // honoured or refused, never dropped
+            send_line(fd, std::string(head) + "\"done\":\"error: bad request: " + bad + "\",\"p\":0,\"c\":0,\"cached\":0}");
+            delete r;
+            continue;
+          }
+          r->pst.init(r->proc, r->prompt, m.V);
           if (r->prompt.empty() || (int)r->prompt.size() + r->max_tokens + 1 > cap) {
             send_line(fd, std::string(head) + "\"done\":\"error: prompt too long for max_context\",\"p\":0,\"c\":0,\"cached\":0}");
             delete r;
@@ -301,7 +316,10 @@ int main(int argc, char** argv) {
           if (r->stop.count(t)) why = "stop";
           else {
             r->gen.push_back(t);
-            send_line(fd, std::string(head) + "\"t\":[" + std::to_string(t) + "]}");
+            r->pst.note(r->proc, t);
+            const std::string lp = r->proc.logprobs < 0 ? std::string()
+                : lproc::logprob_json([lg](int x) { return lg[x]; }, m.V, t, r->proc.logprobs);
+            send_line(fd, std::string(head) + "\"t\":[" + std::to_string(t) + "]" + lp + "}");
             if ((int)r->gen.size() >= r->max_tokens || (int)r->fed.size() + 2 >= cap) why = "length";
           }
           if (why.empty()) { r->next = t; continue; }
