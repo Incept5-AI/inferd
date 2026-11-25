@@ -19,6 +19,7 @@ int main(int argc, char** argv) {
     Gpu g("build/core.metallib");
     Checkpoint ck(argv[1]);
     std::ifstream f(argv[2]);
+    if (!f) { fprintf(stderr, "cannot read cases file %s\n", argv[2]); return 1; }  // IDEAS #103
     struct Case { std::string tag; int a, b; std::vector<int> t; };
     std::vector<Case> cs;
     int maxT = 0;
@@ -26,10 +27,10 @@ int main(int argc, char** argv) {
       if (line.empty()) continue;
       std::istringstream is(line);
       Case c;
-      int n;
-      is >> c.tag >> c.a >> c.b >> n;
+      int n = 0;
+      if (!(is >> c.tag >> c.a >> c.b >> n) || n <= 0 || n > (1 << 24)) { fprintf(stderr, "%s: bad case line (tag a b n ids...)\n", argv[2]); return 1; }
       c.t.resize(n);
-      for (auto& v : c.t) is >> v;
+      for (auto& v : c.t) if (!(is >> v)) { fprintf(stderr, "%s: case %s has fewer than %d ids\n", argv[2], c.tag.c_str(), n); return 1; }
       maxT = std::max(maxT, n);
       cs.push_back(std::move(c));
     }

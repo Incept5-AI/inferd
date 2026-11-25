@@ -10,6 +10,7 @@
 #include <cmath>
 #include <fstream>
 #include <sstream>
+#include "tokfile.h"  // checked token-file reads (IDEAS #103)
 #include "../src/backend/metal/gpu.h"
 #include "../src/mxq.h"
 #include "../src/dsv41.h"
@@ -89,9 +90,9 @@ int main(int argc, char** argv) {
     }
     std::ifstream tf(argv[2]);
     int B, T;
-    tf >> B >> T;
+    if (!tok_header(tf, argv[2], B, T)) return 1;
     std::vector<int> toks(T);
-    for (auto& v : toks) tf >> v;
+    if (!tok_ids(tf, argv[2], toks)) return 1;
     if (T > 65536) { fprintf(stderr, "ds_fwd: T <= 65536\n"); return 1; }
     const std::string out = argv[3];
     const int H = c.hidden, D = c.head_dim, NH = c.heads, V = c.vocab;

@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cmath>
 #include <fstream>
+#include "tokfile.h"  // checked token-file reads (IDEAS #103)
 #include "../src/qwen35.h"
 
 static float bf(uint16_t v) { uint32_t u = (uint32_t)v << 16; float f; memcpy(&f, &u, 4); return f; }
@@ -40,10 +41,10 @@ int main(int argc, char** argv) {
     Checkpoint ck(argv[1]);
     std::ifstream f(argv[2]);
     int nseq, Tt;
-    f >> nseq >> Tt;
+    if (!tok_header(f, argv[2], nseq, Tt)) return 1;
     if (Tt < L) { fprintf(stderr, "tokens.txt has %d tokens per sequence, need %d\n", Tt, L); return 1; }
     std::vector<int> toks(Tt);
-    for (auto& v : toks) f >> v;
+    if (!tok_ids(f, argv[2], toks)) return 1;
     const int maxb = (L + KV_BLOCK - 1) / KV_BLOCK;
     Qwen35 m(g, ck, chunk, 1, 1, maxb, maxb);
     if (!m.qsa_on || !m.ix_ok) { fprintf(stderr, "no QSA / QSA_IX unavailable for this model\n"); return 1; }

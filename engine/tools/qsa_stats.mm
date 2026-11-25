@@ -7,6 +7,7 @@
 #include <chrono>
 #include <fstream>
 #include <set>
+#include "tokfile.h"  // checked token-file reads (IDEAS #103)
 #include "../src/qwen35.h"
 
 static double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
@@ -21,10 +22,10 @@ int main(int argc, char** argv) {
     Checkpoint ck(argv[1]);
     std::ifstream f(argv[2]);
     int nseq, T;
-    f >> nseq >> T;
+    if (!tok_header(f, argv[2], nseq, T)) return 1;
     if (T < L) { fprintf(stderr, "tokens.txt has %d tokens per sequence, need %d\n", T, L); return 1; }
     std::vector<int> toks(T);
-    for (auto& v : toks) f >> v;
+    if (!tok_ids(f, argv[2], toks)) return 1;
     const int maxb = (L + KV_BLOCK - 1) / KV_BLOCK;
     Qwen35 m(g, ck, chunk, 1, 1, maxb, maxb);
     std::vector<int> blocks;

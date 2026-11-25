@@ -14,6 +14,7 @@
 #include <fstream>
 #include <sstream>
 #include <unistd.h>
+#include "tokfile.h"  // checked token-file reads (IDEAS #103)
 #include "../src/qwen35.h"
 #include "../src/spec/dflash2.h"
 #include "../src/core/tree.h"
@@ -108,9 +109,9 @@ int main(int argc, char** argv) {
     Checkpoint tck(argv[1]), dck(argv[2]);
     std::ifstream f(argv[3]);
     int B0, T;
-    f >> B0 >> T;
+    if (!tok_header(f, argv[3], B0, T)) return 1;
     std::vector<std::vector<int>> prompts(B0, std::vector<int>(T));
-    for (auto& r : prompts) for (auto& v : r) f >> v;
+    for (auto& r : prompts) if (!tok_ids(f, argv[3], r)) return 1;
     int n_gen = atoi(argv[4]), B = argc > 5 ? atoi(argv[5]) : B0;
     // The run ends when the slowest sequence has n_gen tokens; until then a faster one commits up to a block per cycle.
     // Pages for only n_gen + 16 let it run into the next sequence's row of the block table and overwrite the start of

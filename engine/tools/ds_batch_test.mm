@@ -10,6 +10,7 @@
 // in a step of its own, then sequence 1's next chunk of C rows in a step of its own. 0 steps may differ from alone.
 #include <cmath>
 #include <fstream>
+#include "tokfile.h"  // checked token-file reads (IDEAS #103)
 #include "../src/dsv41_model.h"
 int main(int argc, char** argv) {
   knob::init(argc, argv, "ds_batch_test");
@@ -34,9 +35,9 @@ int main(int argc, char** argv) {
     }
     std::ifstream tf(argv[2]);
     int nb, T;
-    tf >> nb >> T;
+    if (!tok_header(tf, argv[2], nb, T)) return 1;
     std::vector<std::vector<int>> toks(nb, std::vector<int>(T));
-    for (auto& r : toks) for (auto& v : r) tf >> v;
+    for (auto& r : toks) if (!tok_ids(tf, argv[2], r)) return 1;
     if (nb < B) { fprintf(stderr, "need %d prompts\n", B); return 1; }
     T = std::min(T, Tm);
     Gpu g("build/core.metallib");

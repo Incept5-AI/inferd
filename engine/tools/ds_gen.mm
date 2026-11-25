@@ -13,6 +13,7 @@
 // OUT_PREFIX.all.bin: the prefill half of the 2,047-position gate (allpos.py). Needs DS_CONE=0.
 #include <algorithm>
 #include <fstream>
+#include "tokfile.h"  // checked token-file reads (IDEAS #103)
 #include "../src/dsv41_model.h"
 #include "../src/models/dsv41/dspark.h"
 
@@ -40,9 +41,9 @@ int main(int argc, char** argv) {
     }
     std::ifstream tf(argv[2]);
     int B, T;
-    tf >> B >> T;
+    if (!tok_header(tf, argv[2], B, T)) return 1;
     std::vector<int> toks(T);
-    for (auto& v : toks) tf >> v;
+    if (!tok_ids(tf, argv[2], toks)) return 1;
     if (Tmax > 0 && Tmax < T) { toks.resize(Tmax); T = Tmax; }
     Gpu g("build/core.metallib");
     Checkpoint ck(argv[1]);

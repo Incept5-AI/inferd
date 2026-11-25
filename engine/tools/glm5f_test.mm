@@ -4,6 +4,7 @@
 #include <chrono>
 #include <fstream>
 #include <functional>
+#include "tokfile.h"  // checked token-file reads (IDEAS #103)
 #include "../src/glm5f_eng.h"
 
 static double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
@@ -159,9 +160,9 @@ int main(int argc, char** argv) {
       for (std::string a = argv[5]; !a.empty();) { size_t j = a.find(','); Gs.push_back(atoi(a.substr(0, j).c_str())); a = j == std::string::npos ? "" : a.substr(j + 1); }
       std::ifstream f(argv[3]);
       int B, T;
-      f >> B >> T;
+      if (!tok_header(f, argv[3], B, T)) return 1;
       std::vector<std::vector<int>> toks(B, std::vector<int>(T));
-      for (auto& r : toks) for (auto& v : r) f >> v;
+      for (auto& r : toks) if (!tok_ids(f, argv[3], r)) return 1;
       const int PF = argc > 6 ? atoi(argv[6]) : 2048;
       int maxG = 1;
       for (int gg : Gs) maxG = std::max(maxG, std::min(gg, B));
@@ -229,9 +230,9 @@ int main(int argc, char** argv) {
       const int TAIL = argc > 5 ? atoi(argv[5]) : 4;
       std::ifstream f(argv[3]);
       int B, T;
-      f >> B >> T;
+      if (!tok_header(f, argv[3], B, T)) return 1;
       std::vector<std::vector<int>> toks(B, std::vector<int>(T));
-      for (auto& r : toks) for (auto& v : r) f >> v;
+      for (auto& r : toks) if (!tok_ids(f, argv[3], r)) return 1;
       int maxk = 1, maxrows = 256, maxpos = 0;
       for (auto& G : groups) {
         int s = 0;
@@ -368,9 +369,9 @@ int main(int argc, char** argv) {
       Glm5Flash m(g, ck);
       std::ifstream f(argv[3]);
       int B, T;
-      f >> B >> T;
+      if (!tok_header(f, argv[3], B, T)) return 1;
       std::vector<std::vector<int>> toks(B, std::vector<int>(T));
-      for (auto& r : toks) for (auto& v : r) f >> v;
+      for (auto& r : toks) if (!tok_ids(f, argv[3], r)) return 1;
       const int steps = argc > 5 ? atoi(argv[5]) : 32;
       G5Engine eng(m, B, (T + steps + 255) / 256 * 256, B * T + B);
       printf("engine resident: %d layers, %.1f GiB\n", eng.NL, g.dev.currentAllocatedSize / 1073741824.0);
@@ -414,9 +415,9 @@ int main(int argc, char** argv) {
     printf("loaded in %.1f s (%.1f GiB allocated)\n", now() - t0, g.dev.currentAllocatedSize / 1073741824.0);
     std::ifstream f(argv[3]);
     int B, T;
-    f >> B >> T;
+    if (!tok_header(f, argv[3], B, T)) return 1;
     std::vector<std::vector<int>> toks(B, std::vector<int>(T));
-    for (auto& r : toks) for (auto& v : r) f >> v;
+    for (auto& r : toks) if (!tok_ids(f, argv[3], r)) return 1;
     std::vector<float> all;
     double t1 = now();
     std::vector<std::vector<float>> lgs;

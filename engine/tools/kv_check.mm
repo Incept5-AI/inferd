@@ -5,6 +5,7 @@
 //   Writes float32 [B, N / R, vocab]; tools/kv_ref.py compares it with mlx_lm at the same positions.
 #include <chrono>
 #include <fstream>
+#include "tokfile.h"  // checked token-file reads (IDEAS #103)
 #include "../src/qwen35.h"
 
 static double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
@@ -29,9 +30,9 @@ int main(int argc, char** argv) {
     Checkpoint ck(argv[1]);
     std::ifstream f(argv[2]);
     int B, T;
-    f >> B >> T;
+    if (!tok_header(f, argv[2], B, T)) return 1;
     std::vector<std::vector<int>> toks(B, std::vector<int>(T));
-    for (auto& r : toks) for (auto& v : r) f >> v;
+    for (auto& r : toks) if (!tok_ids(f, argv[2], r)) return 1;
     const int maxb = (T + KV_BLOCK - 1) / KV_BLOCK;
     Qwen35 m(g, ck, B * std::max(chunk, R), B, B, B * maxb, maxb);
     printf("loaded in %.1f s (KV %s)\n", now() - t0, m.kv4 ? "4-bit" : m.kv8 ? "8-bit" : "bf16");

@@ -1,6 +1,7 @@
 // draft_dbg <target> <draft> <tokens.txt> <reps>: prefill prompt 0, append drafter context, run the draft block
 // `reps` times on identical inputs; print draft tokens and buffer checksums each time.
 #include <fstream>
+#include "tokfile.h"  // checked token-file reads (IDEAS #103)
 #include "../src/qwen35.h"
 #include "../src/spec/dflash2.h"
 static uint64_t ck(const BufRef& b, size_t n) {
@@ -12,8 +13,9 @@ int main(int argc, char** argv) {
   @autoreleasepool {
     Gpu g("build/core.metallib");
     Checkpoint tck(argv[1]), dck(argv[2]);
-    std::ifstream f(argv[3]); int B0, T; f >> B0 >> T;
-    std::vector<int> pr(T); for (auto& v : pr) f >> v;
+    std::ifstream f(argv[3]); int B0, T;
+    if (!tok_header(f, argv[3], B0, T)) return 1;
+    std::vector<int> pr(T); if (!tok_ids(f, argv[3], pr)) return 1;
     int reps = atoi(argv[4]);
     int maxb = (T + 64) / KV_BLOCK + 2;
     Qwen35 m(g, tck, std::max(T, kMaxBlock), 1, 1, maxb, maxb);
