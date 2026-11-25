@@ -252,6 +252,7 @@ struct Scheduler {
     bool resumed = false;      // preempted mid-generation: re-prefilling prompt + output before decoding again
     bool snap_due = false;     // SNAP_GEN: the last step ended exactly on a decode snapshot boundary
     int last_snap = 0;         // SNAP_GEN: position of this sequence's last decode snapshot
+    int cap_at = -1, cap_slot = -1;  // SNAP_CAPTURE: this step's replay snapshot (block boundary, reserved slot)
     int stable_end = 0;        // SNAP_TAIL: a snapshot at or below this position is reproduced by the next turn's prompt
     bool tail_lead = false;    // SNAP_TAIL: the reply starts with whitespace (the front end then re-tokenises it all)
     bool prefilling() const { return computed < (int)tokens.size(); }
@@ -915,6 +916,47 @@ struct Scheduler {
   // evicted, the document's) and re-read the answer and tool output (M5 Pro, 16 agents x 4k, 250-word answers: 31%
   // of follow-up prompt tokens cached with 32 snapshots).
   int snap_gen = (int)knob::strict(KN::SNAP_GEN) / KV_BLOCK * KV_BLOCK;
+  // SNAP_CAPTURE (q27-gap 25 Nov, opt-in): decode snapshots land only where a step happens to end on a block boundary,
+  // so with 8-token blocks a turn's newest one sits ~200-600 tokens before its end, and every follow-up re-reads that
+  // much (M5 Pro 27B, 8 x 16k, round 3: 3,252 rows, a 8.9 s first token). Instead, a verify block that would commit
+  // across the next boundary gets a reserved slot and the GDN replay writes the state at the boundary into it
+  // (Model::set_replay_snap); after the step, if the commit reached the boundary, the slot becomes that node's snapshot
+  // (the drafter's context ring is copied from the sequence's slot at the next step's start: drafts only), else it
+  // goes back. The state is the replay's own, so no output changes. Greedy, grammar-free chains only.
+  bool snap_capture = knob::i(KN::SNAP_CAPTURE) > 0;
+  std::vector<std::pair<int, int>> cap_dcopy;  // drafter-only ring copies (src slot, dst slot) for the next step
+  uint64_t stat_cap_armed = 0, stat_cap_taken = 0, stat_cap_missed = 0, stat_cap_noslot = 0;
+  void cap_release(Seq& s) {
+    if (s.cap_slot >= 0) free_slots.push_back(s.cap_slot);
+    s.cap_slot = s.cap_at = -1;
+  }
+  // After the step's commit and delivery: register or release s's replay snapshot.
+  void cap_resolve(Seq& s) {
+    if (s.cap_slot < 0) return;
+    const int b = s.cap_at, slot = s.cap_slot;
+    s.cap_slot = s.cap_at = -1;
+    // every position below b holds a delivered token (a stop token inside the block ends the valid rows there)
+    if (b > std::min(s.computed, (int)s.tokens.size() - 1)) { free_slots.push_back(slot); stat_cap_missed++; return; }
+    const int nb = b / KV_BLOCK;
+    int parent = -1;
+    for (int i = 0; i < nb; i++) {
+      int id = cache.find(parent, s.tokens.data() + i * KV_BLOCK);
+      if (id < 0) {
+        id = cache.insert(parent, s.tokens.data() + i * KV_BLOCK, s.blocks[i]);
+        block_ref[s.blocks[i]]++;
+      }
+      cache.nodes[id].last_used = ++clock;
+      parent = id;
+    }
+    auto& node = cache.nodes[parent];
+    if (node.snapshot >= 0) { free_slots.push_back(slot); mark_session(s, parent, nb); return; }  // one exists already
+    node.snapshot = slot;
+    snapshot_count++;
+    mark_session(s, parent, nb);
+    s.last_snap = b;
+    stat_cap_taken++;
+    if (drafter) cap_dcopy.push_back({s.slot, slot});
+  }
   // Positions to the next decode snapshot boundary for s (0: none).
   // Landing on the boundary (shortening the block that would cross it) only with SNAP_GEN_FORCE=N > 0 and N or more
   // decoders. Off by default: it cost a lone stream 2-6% (M5 Pro fixed prompts, 4k: 76.0 -> 71.6 tok/s) and the
@@ -1072,6 +1114,7 @@ struct Scheduler {
     return v;
   }
   void preempt(size_t i) {
+    cap_release(running[i]);
     Seq s = std::move(running[i]);
     running.erase(running.begin() + i);
     if (debug || knob::raw(KN::SPILL_DEBUG))
@@ -1242,6 +1285,10 @@ struct Scheduler {
       }
       adm_new++;
       if (adm_log && !s.req.prefill_only && P - s.computed > 1024) adm_miss(s, P, path, best_depth);
+      if (adm_log && !s.req.prefill_only)  // every admission's resume point (q27-gap: follow-up re-read rows)
+        fprintf(stderr, "[%.3f s] adm-resume: id%llu P %d resume %d re-read %d\n",
+                std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(),
+                (unsigned long long)s.req.id, P, s.computed, P - s.computed);
       static const bool sdebug = knob::present(KN::SPILL_DEBUG);
       if (sdebug)
         fprintf(stderr, "admit id%llu: %d tokens, cached %d, %d running, %zu free slots, %zu free blocks\n",
@@ -1683,6 +1730,7 @@ struct Scheduler {
 
   void finish(size_t i, const std::string& reason) {
     Seq& s = running[i];
+    cap_release(s);  // SNAP_CAPTURE: an unresolved reservation (a failed step) goes back
     if (s.req.prefill_only && reason == "stop") ctx_finish(s, -1);  // a context save: register / pin, then its event
     else {  // "spec": whether the request was admitted to speculative decoding (sampling contract, R03)
       Event ev{s.req.id, {}, true, reason, (int)s.req.prompt.size(), s.generated, s.cached};
@@ -2025,6 +2073,21 @@ struct Scheduler {
     }
     int n_tree = 0;  // token-tree sequences in this step
     for (auto& w : work) n_tree += w.tree;
+    // SNAP_CAPTURE: arm a replay snapshot for each greedy chain whose block may commit across its next block boundary
+    if (snap_capture && d && snap_gen > 0 && m.replay_snap_ok())
+      for (size_t j = 0; j < work.size(); j++) {
+        Seq& s = running[who[j]];
+        if (!work[j].spec || work[j].tree || !s.req.gen_snap || s.req.temperature > 0 || s.req.grammar || s.req.no_cache) continue;
+        const int b = (s.computed / KV_BLOCK + 1) * KV_BLOCK, k = b - s.computed;
+        if (k >= work[j].n || b - s.last_snap < snap_gen / 2) continue;  // a block ending on b: SNAP_GEN's snap_due
+        if (free_slots.empty() && !evict(0, 1, -1, /*opportunistic=*/true)) { stat_cap_noslot++; continue; }
+        if (free_slots.empty()) { stat_cap_noslot++; continue; }
+        s.cap_slot = free_slots.back();
+        free_slots.pop_back();
+        s.cap_at = b;
+        m.set_replay_snap((int)j, k, s.cap_slot);
+        stat_cap_armed++;
+      }
     StepHooks& hk = m.hooks();
     if (debug) {
       fprintf(stderr, "step: T=%d S=%zu restores=%zu zeros=%zu", T, work.size(), restores.size(), zeros.size());
@@ -2054,12 +2117,14 @@ struct Scheduler {
     std::unique_ptr<ops::StepRecorder> rp = be.begin_step();
     ops::StepRecorder& rec = *rp;
     std::vector<int> dblk(who.size(), -1);   // tree steps: each sequence's block index in the drafter's rows
-    if (!restores.empty() || !zeros.empty() || !gsnaps.empty()) {  // one copy pass, before anything computes
+    if (!restores.empty() || !zeros.empty() || !gsnaps.empty() || !cap_dcopy.empty()) {  // one copy pass, before anything computes
+      for (auto [src, dst] : cap_dcopy) drafter->copy_slot(rec, src, dst);  // SNAP_CAPTURE: drafter rings (first: src may be reused below)
       for (auto [src, dst] : gsnaps) { m.copy_slot(rec, src, dst); if (drafter) drafter->copy_slot(rec, src, dst); }
       for (auto [src, dst] : restores) { m.copy_slot(rec, src, dst); if (drafter) drafter->copy_slot(rec, src, dst); }
       for (int z : zeros) { m.zero_slot(rec, z); if (drafter) drafter->zero_slot(rec, z); }
       rec.end_pass();
     }
+    cap_dcopy.clear();
     if (d) {
       // Drafter: enter last step's committed rows into its context, then draft every greedy decoding sequence.
       std::vector<spec::CtxRow> ctx;
@@ -2342,6 +2407,7 @@ struct Scheduler {
                   : sample(res.row_logits(out), s);
       if (deliver(s, &t, 1, why, &out)) done.push_back({who[j], why});
     }
+    for (size_t j = 0; j < who.size(); j++) cap_resolve(running[who[j]]);  // SNAP_CAPTURE (before finish / rollback)
     // Decode-only steps (no prefill rows, no restores or snapshot copies) time the block choice.
     if (tune_i >= 0 && restores.empty() && snaps.empty() && zeros.empty()) {
       bool pure = true;

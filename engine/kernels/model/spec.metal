@@ -193,6 +193,87 @@ kernel void gdn_replay(device const bfloat* conv_out [[buffer(0)]],
 template [[host_name("gdn_replay")]] kernel void gdn_replay<float>(device const bfloat*, device const float*, device const float*, device float*, device const int*, device const int*, device const int*, device const int*, constant ReplayArgs&, uint3, uint);
 template [[host_name("gdn_replay_s16")]] kernel void gdn_replay<bfloat>(device const bfloat*, device const float*, device const float*, device bfloat*, device const int*, device const int*, device const int*, device const int*, constant ReplayArgs&, uint3, uint);
 
+// SNAP_CAPTURE (q27-gap 25 Nov): gdn_conv_replay / gdn_replay plus a store of the state after rs[2b] committed rows into
+// slot rs[2b + 1] (rs[2b] < 1: none). The replay's arithmetic is unchanged, so the slot's state at the end is as in the
+// plain kernels; the stored state is the one this replay passes through at that row.
+kernel void gdn_conv_replay_snap(device const bfloat* tape_x [[buffer(0)]],
+                                 device bfloat* conv_state [[buffer(1)]],
+                                 device const int* slot [[buffer(2)]],
+                                 device const int* seq_start [[buffer(3)]],
+                                 device const int* commit [[buffer(4)]],
+                                 device const int* spec [[buffer(5)]],
+                                 constant ReplayArgs& p [[buffer(6)]],
+                                 device const int* rs [[buffer(7)]],
+                                 uint2 gid [[thread_position_in_grid]]) {
+  int c = gid.x, b = gid.y;
+  if (c >= p.conv_dim || !spec[b]) return;
+  device bfloat* st = conv_state + (size_t)slot[b] * 3 * p.conv_dim;
+  float s0 = st[c], s1 = st[p.conv_dim + c], s2 = st[2 * p.conv_dim + c];
+  int t0 = seq_start[b], n = commit[b];
+  const int ck = rs[2 * b], cd = rs[2 * b + 1];
+  for (int j = 0; j < n; j++) {
+    s0 = s1; s1 = s2;
+    s2 = tape_x[(size_t)(t0 + j) * p.conv_dim + c];
+    if (j + 1 == ck && cd >= 0) {
+      device bfloat* sd = conv_state + (size_t)cd * 3 * p.conv_dim;
+      sd[c] = bfloat(s0);
+      sd[p.conv_dim + c] = bfloat(s1);
+      sd[2 * p.conv_dim + c] = bfloat(s2);
+    }
+  }
+  st[c] = bfloat(s0);
+  st[p.conv_dim + c] = bfloat(s1);
+  st[2 * p.conv_dim + c] = bfloat(s2);
+}
+
+template <typename ST>
+kernel void gdn_replay_snap(device const bfloat* conv_out [[buffer(0)]],
+                            device const float* g [[buffer(1)]],
+                            device const float* beta [[buffer(2)]],
+                            device ST* state [[buffer(3)]],
+                            device const int* slot [[buffer(4)]],
+                            device const int* seq_start [[buffer(5)]],
+                            device const int* commit [[buffer(6)]],
+                            device const int* spec [[buffer(7)]],
+                            constant ReplayArgs& p [[buffer(8)]],
+                            device const int* rs [[buffer(9)]],
+                            uint3 gid [[thread_position_in_grid]],
+                            uint lane [[thread_index_in_simdgroup]]) {
+  const int n = gid.z, b = n / p.Hv, hv = n % p.Hv, hk = hv / (p.Hv / p.Hk);
+  if (!spec[b]) return;
+  const int dv = gid.y;
+  constexpr int NPT = 4;
+  const size_t off = (((size_t)slot[b] * p.Hv + hv) * p.Dv + dv) * p.Dk;
+  device ST* st = state + off;
+  float s[NPT];
+  for (int i = 0; i < NPT; i++) s[i] = float(st[NPT * lane + i]);
+  int t0 = seq_start[b], nt = commit[b];
+  const int ck = rs[2 * b], cd = rs[2 * b + 1];
+  for (int j = 0; j < nt; j++) {
+    int t = t0 + j;
+    device const bfloat* row = conv_out + (size_t)t * p.conv_dim;
+    device const bfloat* k = row + p.Hk * p.Dk + hk * p.Dk;
+    float v = row[2 * p.Hk * p.Dk + hv * p.Dv + dv];
+    float gg = g[t * p.Hv + hv], bt = beta[t * p.Hv + hv];
+    float kk[NPT], kv = 0;
+    for (int i = 0; i < NPT; i++) {
+      kk[i] = k[NPT * lane + i];
+      s[i] *= gg;
+      kv += s[i] * kk[i];
+    }
+    kv = simd_sum(kv);
+    float delta = (v - kv) * bt;
+    for (int i = 0; i < NPT; i++) s[i] += kk[i] * delta;
+    if (j + 1 == ck && cd >= 0) {
+      device ST* sd = state + (((size_t)cd * p.Hv + hv) * p.Dv + dv) * p.Dk;
+      for (int i = 0; i < NPT; i++) sd[NPT * lane + i] = ST(s[i]);
+    }
+  }
+  for (int i = 0; i < NPT; i++) st[NPT * lane + i] = ST(s[i]);
+}
+template [[host_name("gdn_replay_snap")]] kernel void gdn_replay_snap<float>(device const bfloat*, device const float*, device const float*, device float*, device const int*, device const int*, device const int*, device const int*, constant ReplayArgs&, device const int*, uint3, uint);
+template [[host_name("gdn_replay_snap_s16")]] kernel void gdn_replay_snap<bfloat>(device const bfloat*, device const float*, device const float*, device bfloat*, device const int*, device const int*, device const int*, device const int*, constant ReplayArgs&, device const int*, uint3, uint);
+
 
 // dst[i, :] = src[rows[i], :]. grid (cols, n).
 struct GatherArgs { int cols; };

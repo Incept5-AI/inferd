@@ -425,6 +425,7 @@ constexpr double kBig = 1e18;
   X(SNAP_BRANCH_MIN, Perf, None, Int, 256, "", 0, 1 << 30, "snapshot where a prompt branches (0 off)") \
   X(MID_SNAP, Perf, None, Atoi, 1, "", -kBig, kBig, "lone prompt's end snapshot inside its last chunk (0 off)") \
   X(SNAP_GEN, Perf, None, Int, 128, "", 0, 1 << 24, "decode snapshot interval (rounded down to KV blocks)") \
+  X(SNAP_CAPTURE, Perf, None, Atoi, 0, "", 0, 1, "decode snapshots at the block boundary a verify block commits across: the GDN replay writes the state there into a reserved slot (q27-gap, 25 Nov; opt-in; the stored state is the replay's own, so outputs do not change; chains only, Qwen3.5-class targets)") \
   X(PIN_MAX_SLOTS, Perf, None, Int, 0, "max(1, (slots - max_running) / 2)", 0, 1 << 24, "pinned snapshot slots") \
   X(PIN_MAX_FRAC, Perf, None, Num, 0.5, "", 0, 1, "pinned fraction of the KV pool") \
   X(ANE_MIN_ROWS, Perf, None, Atoi, 1024, "", -kBig, kBig, "ANE split from this many rows") \

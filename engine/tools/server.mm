@@ -733,6 +733,10 @@ int main(int argc, char** argv) {
                "candidates); %llu sampled requests not speculated (not exact on the GPU)\n",
                (unsigned long long)sch.stat_spec_sampled_rows, (unsigned long long)sch.stat_spec_host_rows, m.spec_caps().vtop_k,
                (unsigned long long)sch.stat_spec_refused);
+      if (sch.stat_cap_armed)
+        printf("inferd: SNAP_CAPTURE: %llu replay snapshots armed, %llu taken, %llu missed (commit short of the boundary), "
+               "%llu without a slot\n", (unsigned long long)sch.stat_cap_armed, (unsigned long long)sch.stat_cap_taken,
+               (unsigned long long)sch.stat_cap_missed, (unsigned long long)sch.stat_cap_noslot);
       if (sch.stat_grammar_fix)
         printf("inferd: structured output: %llu block tokens replaced by the grammar, %llu re-prefills\n",
                (unsigned long long)sch.stat_grammar_fix, (unsigned long long)sch.stat_grammar_rollback);

@@ -544,6 +544,8 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     io.out_row = g.alloc(std::max(max_seqs * kMaxBlock, 2 * kMaxTree) * 4);  // (token trees: up to kMaxTree rows)
     io.block_table = g.alloc((size_t)max_seqs * max_blocks * 4);
     ms_tab = g.alloc(16);
+    rs_tab = g.alloc((size_t)max_seqs * 2 * 4);  // SNAP_CAPTURE: per verify sequence (k, dst slot)
+    for (int i = 0; i < 2 * max_seqs; i++) rs_tab.ptr<int>()[i] = -1;
     for (int i = 0; i < ng; i++) {
       conv_state.push_back(cache.alloc_slot(g, cache.slot_spec(("gdn" + std::to_string(i) + ".conv").c_str()), n_slots));
       ssm_state.push_back(cache.alloc_slot(g, cache.slot_spec(("gdn" + std::to_string(i) + ".ssm").c_str()), n_slots));
@@ -1007,6 +1009,11 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   // route (rflag), flash runs, QSA rows and PLE n-gram ids, and the step its cascade / chunk tiles and tree inputs.
   int set_batch(const core::StepHost& h) override {
     ms_dst = -1;  // a mid-step snapshot is armed per step (set_mid_snap after this)
+    if (rs_any) {  // replay snapshots are armed per step too (set_replay_snap after this)
+      int* t = rs_tab.ptr<int>();
+      for (int i = 0; i < 2 * max_seqs; i++) t[i] = -1;
+      rs_any = false;
+    }
     max_ctx = 1;
     any_multi = false;
     any_nax = false;
@@ -1661,11 +1668,14 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
       }
       for (auto& ly : L) {
         if (!ly.linear || tree_only || !on("replay")) continue;  // SKIP=replay: timing only (the state never advances)
-        e.k("gdn_conv_replay").buf(0, tape_x[ly.idx]).buf(1, conv_state[ly.idx]).buf(2, io.slot).buf(3, io.seq_start)
+        // SNAP_CAPTURE: the _snap variants also store the state after rs_tab's k committed rows (same arithmetic)
+        e.k(rs_any ? "gdn_conv_replay_snap" : "gdn_conv_replay").buf(0, tape_x[ly.idx]).buf(1, conv_state[ly.idx]).buf(2, io.slot).buf(3, io.seq_start)
             .buf(4, io.commit).buf(5, spec).args(6, ra);
+        if (rs_any) e.buf(7, rs_tab);
         e.threads(S3(cfg.conv_dim(), S), S3(256));
-        e.k(sk("gdn_replay")).buf(0, tape_c[ly.idx]).buf(1, tape_g[ly.idx]).buf(2, tape_b[ly.idx]).buf(3, ssm_state[ly.idx])
+        e.k(sk(rs_any ? "gdn_replay_snap" : "gdn_replay")).buf(0, tape_c[ly.idx]).buf(1, tape_g[ly.idx]).buf(2, tape_b[ly.idx]).buf(3, ssm_state[ly.idx])
             .buf(4, io.slot).buf(5, io.seq_start).buf(6, io.commit).buf(7, spec).args(8, ra);
+        if (rs_any) e.buf(9, rs_tab);
         e.threads(S3(32, cfg.ldv, S * cfg.lhv), S3(32, 4, 1));
       }
       if (n_tree) encode_tree_commit(e);
@@ -1725,6 +1735,19 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
            cfg.conv_k == 4 && T <= max_tokens;
   }
   void set_mid_snap(int src, int row, int dst) override { ms_src = src, ms_row = row, ms_dst = dst; }
+  // SNAP_CAPTURE (q27-gap 25 Nov): the chain replay kernels' _snap variants (kernels/model/spec.metal). Plain Qwen3.5-class
+  // GDN slots only (conv k 4 + ssm): no PLE history (Flash-Next / Glimmer), no MTP, no hyper-connections.
+  BufRef rs_tab;
+  bool rs_any = false;
+  bool replay_snap_ok() const override {
+    return verify && !ple_state.buf && !cfg.qwen4 && !cfg.mtp && !conv_state.empty() && cfg.conv_k == 4;
+  }
+  void set_replay_snap(int b, int k, int dst) override {
+    if (b < 0 || b >= max_seqs) return;
+    int* t = rs_tab.ptr<int>();
+    t[2 * b] = k, t[2 * b + 1] = dst;
+    rs_any = true;
+  }
   void set_verify(bool on) override { verify = on; }
   core::SpecCaps spec_caps() const override {
     core::SpecCaps c;
