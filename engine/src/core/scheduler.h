@@ -119,6 +119,7 @@ struct PrefixCache {
     int pe = 0;        // SNAP_KEEP_PE: the newest prompt-end snapshot on its chain (kept from redundant eviction)
     int depth = 0;     // blocks from the root, this one included
     int gap_end = -1;  // SNAP_KEEP_GAP: this snapshot lies within K tokens before the end (token position) of a turn
+    int dsnap = 0;     // DSNAP_SPILL: the snapshot was taken while its turn decoded (SNAP_GEN / SNAP_CAPTURE)
   };
   std::unordered_map<int, Node> nodes;
   std::unordered_map<uint64_t, std::vector<int>> index;  // hash(parent, tokens) -> node ids
@@ -572,6 +573,7 @@ struct Scheduler {
     } else {
       if (node.snapshot >= 0) { free_slots.push_back(node.snapshot); snapshot_count--; }
       node.snapshot = slot;
+      node.dsnap = 0;
       snapshot_count++;
     }
     fprintf(stderr, "spill: restored %d blocks (%d already in memory) for id%llu, %.2f s total so far\n", D, keep,
@@ -744,6 +746,7 @@ struct Scheduler {
   }
 
   bool redundant_evict = knob::on(KN::SNAP_REDUNDANT);  // see redundant_victim
+  bool dsnap_spill = knob::i(KN::DSNAP_SPILL) > 0;      // q27-gap: redundant decode snapshots to the SSD tier (1: as before)
   // LRU order with agent sessions' latest snapshots after everything else (pinned contexts are never candidates).
   static uint64_t evict_key(const PrefixCache::Node& n) { return n.last_used + (n.sess ? 1ull << 62 : 0); }
   // SNAP_KEEP_LIVE (fn-decode c43, default on; 0 = the old rule): a missing slot is taken, in order, from (1) a redundant
@@ -764,6 +767,7 @@ struct Scheduler {
     n.snapshot = -1;
     n.pe = 0;
     n.gap_end = -1;
+    n.dsnap = 0;
     snapshot_count--;
     adm_drop_slot++;
     if (n.sess) {  // now on SSD only (Session::ssd), for every session that marked it (R06)
@@ -796,7 +800,9 @@ struct Scheduler {
       bool need_slot = free_slots.size() < slots;
       if (need_slot && redundant_evict) {
         if (int r = redundant_victim(keep); r >= 0) {
-          drop_snapshot(r);
+          // DSNAP_SPILL=0: a decode snapshot under a deeper one on its unbranched chain is not worth the SSD tier (with
+          // SNAP_GEN_FORCE=1 SNAP_GEN=32 one 8 x 16k run spilled 393 such chains, 73 GiB, 12.3 s of host time)
+          drop_snapshot(r, dsnap_spill || !cache.nodes[r].dsnap);
           continue;
         }
       }
@@ -826,6 +832,7 @@ struct Scheduler {
         spill_chain(victim);
         free_slots.push_back(cache.nodes[victim].snapshot);
         cache.nodes[victim].snapshot = -1;
+        cache.nodes[victim].dsnap = 0;
         snapshot_count--;
         adm_drop_slot++;
         cache.nodes[victim].pe = 0;
@@ -951,6 +958,7 @@ struct Scheduler {
     auto& node = cache.nodes[parent];
     if (node.snapshot >= 0) { free_slots.push_back(slot); mark_session(s, parent, nb); return; }  // one exists already
     node.snapshot = slot;
+    node.dsnap = 1;
     snapshot_count++;
     mark_session(s, parent, nb);
     s.last_snap = b;
@@ -1364,12 +1372,14 @@ struct Scheduler {
     if (node.snapshot >= 0) { mark_session(s, parent, nb); return false; }  // an identical prefix already has one
     if (donate) {
       node.snapshot = s.slot;
+      node.dsnap = 0;
       snapshot_count++;
       mark_session(s, parent, nb);
       return true;
     }
     if (free_slots.empty() && !evict(0, 1, parent, opportunistic)) return false;
     if (!cache.nodes.count(parent)) return false;  // evicted while making room
+    node.dsnap = opportunistic;
     node.snapshot = free_slots.back();
     free_slots.pop_back();
     snapshot_count++;
@@ -1464,6 +1474,7 @@ struct Scheduler {
         if (x == id && n.snapshot >= 0 && !n.pin_snap && !n.sess && !busy) {
           free_slots.push_back(n.snapshot);
           n.snapshot = -1;
+          n.dsnap = 0;
           snapshot_count--;
         }
         return;
@@ -2270,6 +2281,7 @@ struct Scheduler {
         if (cache.nodes.count(id) && cache.nodes[id].snapshot >= 0) {
           free_slots.push_back(cache.nodes[id].snapshot);
           cache.nodes[id].snapshot = -1;
+          cache.nodes[id].dsnap = 0;
           snapshot_count--;
         }
     }
