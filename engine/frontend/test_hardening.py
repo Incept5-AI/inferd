@@ -443,6 +443,14 @@ class SamplingFields(unittest.TestCase):
         for k in ("presence_penalty", "frequency_penalty", "repetition_penalty", "min_p", "logit_bias", "bad_words"):
             self.assertNotIn(k, g)
 
+    def test_sampling_info_names_processing(self):
+        async def main(extra):
+            eng, fake = fresh()
+            async with client() as c:
+                return (await c.post("/v1/chat/completions", json={**CHAT, **extra})).json()["inferd"]["sampling"]
+        self.assertNotIn("processing", run(main({})))
+        self.assertEqual(run(main({"min_p": 0.1, "bad_words": ["ab"]}))["processing"], ["min_p", "bad_words"])
+
     def test_processing_fields_forwarded(self):
         r, g = self.gen({"presence_penalty": 0.5, "frequency_penalty": -0.5, "repetition_penalty": 1.2, "min_p": 0.1,
                          "logit_bias": {"104": 5}, "allowed_token_ids": [108, 104, 108], "min_tokens": 2})

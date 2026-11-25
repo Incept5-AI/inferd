@@ -2363,6 +2363,10 @@ async def complete(body, prompts=None):
     def sampling_info(ev):
         t, k, p = gen["temperature"], gen["top_k"], gen["top_p"]
         info = {"temperature": t, "top_p": p, "top_k": k or None}  # None: no limit
+        proc = [f for f in ("min_p", "presence_penalty", "frequency_penalty", "repetition_penalty", "logit_bias",
+                            "min_tokens", "allowed_token_ids", "bad_words") if f in gen]
+        if proc:  # logits processing: host sampler, one token per step, never speculated (src/core/logits_proc.h)
+            info["processing"] = proc
         if "spec" in ev:
             info["speculative"] = bool(ev["spec"])
             if ev["spec"] and t > 0 and (k > SPEC_CANDIDATES or (k == 0 and p >= 1)):
