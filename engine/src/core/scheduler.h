@@ -852,6 +852,20 @@ struct Scheduler {
       if (mini && !knob::set(KN::SPEC_TUNE_WIDE)) knob::note(KN::SPEC_TUNE_WIDE, 1, true);
       if (mini && !knob::set(KN::SPEC_TUNE_WIDE_Q)) knob::note(KN::SPEC_TUNE_WIDE_Q, tuner.wide_q, true);
     }
+    // capflip (26 Nov): the resolved snapshot-capture setting at start-up. It moves multi-agent follow-up resume points
+    // (their bits), so a log names what a run had: the knob, why it is or is not active, and DSNAP_SPILL beside it.
+    {
+      const bool cap_active = snap_capture && d && snap_gen > 0 && m.replay_snap_ok();
+      fprintf(stderr, "inferd: SNAP_CAPTURE=%d (%s; %s) DSNAP_SPILL=%d (%s)\n", (int)snap_capture,
+              knob::set(KN::SNAP_CAPTURE) ? "set" : "default",
+              cap_active ? "active: replay snapshots at block boundaries"
+              : !snap_capture ? "inactive"
+              : !d ? "inactive: no block drafter"
+              : snap_gen <= 0 ? "inactive: SNAP_GEN 0"
+                              : "inactive: the model's replay has no snapshot variant",
+              (int)knob::i(KN::DSNAP_SPILL), knob::set(KN::DSNAP_SPILL) ? "set" : "default");
+      knob::note(KN::SNAP_CAPTURE, cap_active ? 1 : 0, true);
+    }
     block_ref.assign(mcap.n_blocks, 0);
     is_free.assign(mcap.n_blocks, 0);
     grp_free.assign(mcap.n_blocks / 4 + 1, 0);
