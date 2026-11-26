@@ -110,9 +110,9 @@ struct Inkling {
   BufRef blocks, h0, h1, pre_h, prev_blk, prev_h, aout, msg, gated, mlp_in, resid, ymoe;
   BufRef xq, xk, xv, xm, xmf, Gq, Gk, Gv, qf, rs, ob, op;
   BufRef grp, idx, wt, xs, gu, hh, ye, offs, offs2, perm, inv;
-  // MOE_OGQ (ogq-all, 26 Nov; default 0 here): NVFP4 experts on oMLX's sorted gathered qmm with the per-expert global
+  // MOE_OGQ (ogq-all, 26 Nov; default 2 here, identical bits): NVFP4 experts on oMLX's sorted gathered qmm with the per-expert global
   // scale (omg_gqmm_nv4, src/ops/ogq.h; MLX's _hgs dequant), MXFP8 layers unchanged; 2 = w13 from the token rows in place.
-  static int ogq_level() { static const int v = knob::i(KN::MOE_OGQ); return v; }
+  static int ogq_level() { static const int v = [] { const int v = knob::i(KN::MOE_OGQ, 2); fprintf(stderr, "inferd: MOE_OGQ=%d (%s): %s routed experts %s\n", v, knob::set(KN::MOE_OGQ) ? "set explicitly" : "default", "Inkling NVFP4", v == 2 ? "on omg_gqmm, gate/up from the token rows in place" : v == 1 ? "on omg_gqmm" : "on MLX's gathered qmm (off)"); return v; }(); return v; }
   BufRef og_t[2][2], og_c[2], og_r[2];
   BufRef fin_b, logits, picks, rlog, apart, tblocks, srows, qp;
   BufRef gcat[3], dd3[3];  // loop gates: one scratch per q / k / v chain (they run side by side)

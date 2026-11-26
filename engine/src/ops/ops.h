@@ -412,9 +412,9 @@ class MoeOp {
       orm = c.scratch((size_t)RK * 4);
     }
   }
-  // MOE_OGQ (ogq-all, 26 Nov; default 0 here): 1 = the routed experts' gate/up and down on omg_gqmm (src/ops/ogq.h),
+  // MOE_OGQ (ogq-all, 26 Nov; default 2 here, identical bits): 1 = the routed experts' gate/up and down on omg_gqmm (src/ops/ogq.h),
   // 2 = also gate/up from the token rows in place (no moe_gather). Same bits as mlx_gqmm.
-  static int ogq_level() { static const int v = knob::i(KN::MOE_OGQ); return v; }
+  static int ogq_level() { static const int v = [] { const int v = knob::i(KN::MOE_OGQ, 2); fprintf(stderr, "inferd: MOE_OGQ=%d (%s): %s routed experts %s\n", v, knob::set(KN::MOE_OGQ) ? "set explicitly" : "default", "Hy4", v == 2 ? "on omg_gqmm, gate/up from the token rows in place" : v == 1 ? "on omg_gqmm" : "on MLX's gathered qmm (off)"); return v; }(); return v; }
   BufRef ot0, ot1, oc, orm;
   void gqmm(Gpu& g, Enc& e, const BufRef& A, const QW& W, const BufRef& C, int R) {
     if (!g.nax) return gqmm_sg(g, e, A, W.q.wq, W.q.s, W.q.b, moffs, C, R, W.q.N, W.q.K, W.E, W.q.bits);  // M1-M4

@@ -125,7 +125,10 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     // MOE_QA8: an opt-in (21 Nov). GLM-5.3 takes it from GLM_A8 unless the user sets it (a preset's 0 does not count).
     if (cfg.glm && !knob::user_set(KN::MOE_QA8)) { moe_qa8 = glm_a8; knob::note(KN::MOE_QA8, moe_qa8, !knob::set(KN::MOE_QA8)); }
     else moe_qa8 = knob::i(KN::MOE_QA8);
-    moe_ogq = knob::i(KN::MOE_OGQ, ogq_default());  // Flash-Next: 2 by default (26 Nov, same bits); other MoE targets 0
+    moe_ogq = knob::i(KN::MOE_OGQ, ogq_default());  // 2 by default on MoE targets (same bits); see ogq_default
+    if (!cfg.qwen4 && cfg.experts > 0)  // (Flash-Next prints its line with its other start-up knobs)
+      fprintf(stderr, "inferd: MOE_OGQ=%d (%s): MoE prefill %s\n", moe_ogq, knob::set(KN::MOE_OGQ) ? "set explicitly" : "default",
+              moe_ogq == 2 ? "on omg_gather with the silu*up epilogue" : moe_ogq == 1 ? "on omg_gather" : "on the gather + qmm path (off)");
     moe_qa8_min = knob::i(KN::MOE_QA8_MIN);
     if (!cfg.qwen4 && knob::is_server()) {  // GDN_TREE_NOPF (default 1 since 26 Nov, identical bits): print the resolved value
       static bool said_nopf = false;
@@ -1001,7 +1004,9 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   // verify rows 67 -> 58 ms (M5 Pro). The four-launch path (<= 8 rows) is unchanged. MOE_QA8=0 off.
   int moe_qa8 = 1, moe_qa8_min = 9, moe_qa8_wm = 1, moe_qa8_wn = 2;  // knobs()
   int moe_ogq = 0;  // MOE_OGQ (knobs())
-  int ogq_default() const { return cfg.qwen4 ? 2 : 0; }  // MOE_OGQ default: 2 on Flash-Next (main's approval 26 Nov; identical bits), 0 elsewhere
+  // MOE_OGQ default: 2 on every MoE target of this path (Flash-Next: main's approval 26 Nov; Qwen3.6-35B-A3B and GLM-5.3:
+  // ogq-all 26 Nov, identical bits in every byte leg); dense models never reach the routed experts.
+  int ogq_default() const { return cfg.experts > 0 ? 2 : 0; }
   BufRef ogq_tiles[2], ogq_cnt, ogq_rmap;  // MOE_OGQ: tile lists (gate/up, down), their counts, sorted row -> token row
   void ogq(Enc& e, const BufRef& A, const MoeW& W, const BufRef& C, int R, int T, int which, int epi);
   bool ogq_ok(const Layer& ly) const;

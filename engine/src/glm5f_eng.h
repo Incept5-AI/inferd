@@ -205,9 +205,9 @@ struct G5Engine {
   // input run in one phase of the concurrent encoder (no barrier between them), so the narrow ones overlap the wide ones.
   // Scheduling only: same kernels, same inputs, disjoint outputs, same bits. Off with QA8 (its scratch is shared).
   static int& pf_phases() { static int v = knob::i(KN::G5_PF_PHASES); return v; }
-  // MOE_OGQ (ogq-all, 26 Nov; default 0 here): 1 = the routed experts' gate / up / down on omg_gqmm (src/ops/ogq.h),
+  // MOE_OGQ (ogq-all, 26 Nov; default 2 here, identical bits): 1 = the routed experts' gate / up / down on omg_gqmm (src/ops/ogq.h),
   // 2 = also gate / up from the token rows in place (no moe_gather). Same bits as mlx_gqmm.
-  static int& ogq_level() { static int v = knob::i(KN::MOE_OGQ); return v; }
+  static int& ogq_level() { static int v = [] { const int v = knob::i(KN::MOE_OGQ, 2); fprintf(stderr, "inferd: MOE_OGQ=%d (%s): %s routed experts %s\n", v, knob::set(KN::MOE_OGQ) ? "set explicitly" : "default", "GLM-5.3-Flash", v == 2 ? "on omg_gqmm, gate/up from the token rows in place" : v == 1 ? "on omg_gqmm" : "on MLX's gathered qmm (off)"); return v; }(); return v; }
   BufRef moffs_;
   // G5_SKIP=a,b,...: leave out named parts of a step (timing only: the logits are garbage). kda, conv, attn, idx,
   // idxtop, experts, shared, bdpart / bdfin (the fused mHC boundary's launches), mmraw (indexer pool gate), router (m1);
