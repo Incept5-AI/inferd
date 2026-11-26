@@ -830,19 +830,23 @@ struct Scheduler {
       std::copy(mc, mc + BlockTuner::kC, tuner.cand);
     }
     knob::note(KN::TREE, tree_n, !knob::set(KN::TREE));  // the resolved value (drafter rules above)
-    // SPEC_TUNE=0 (q27-gap2 26 Nov): the machine rule. Probe mode with wider-only cap probes paid on the 20-core M5 Pro
-    // (27B exact, 4 interleaved runs per arm: 16 x 16k 197.2 -> 215.8, 8 x 16k 184.5 -> 190.5, 4 x 16k 146.1 -> 155.1) and
-    // not on the 10-core M6 (4 x 16k 105.2 -> 102.0, 8 x 8k level): block 4 costs ~1.05x a 1-row step there, so probes
-    // cost relatively more. Unmeasured classes (Studio, MoE, MTP, no NAX) keep mode 1.
+    // SPEC_TUNE=0: the machine rule. q27-gap2 (26 Nov) chose probe mode 2 with SPEC_TUNE_CAP 0.9 on the 16-40-core M5 Pro
+    // class and mode 1 elsewhere (the M6 lost 3% to probes). q27-gap3 (26 Nov): model mode 3 with SPEC_TUNE_WIDE beats
+    // both where measured (27B exact + SNAP_CAPTURE + SPILL_ASYNC, interleaved fresh-server runs): M5 Pro 8 x 16k mode 2
+    // 197.1 (n=6) -> mode 3 202.2 (n=4) -> + WIDE 207.0 (n=6); 16 x 16k 229.9 -> 232.1 (n=4; WIDE cannot reach 12 / 16 there);
+    // M6 (10-12 cores) 4 x 16k mode 1 108.2 -> mode 3 110.5 (n=4), 8 x 8k 134.6 -> 136.7 (n=2). So: mode 3 + WIDE for a
+    // dense DFlash2 target on a NAX GPU of at most 40 cores; unmeasured classes (Studio 80 cores, MoE, MTP, no NAX)
+    // keep mode 1.
     if (tuner.mode == 0) {
-      const bool m5p = d && !mtp && !mi.moe && dc.tensor_units && dc.cores >= 16 && dc.cores <= 40;
-      tuner.mode = m5p ? 2 : 1;
-      if (m5p && !knob::set(KN::SPEC_TUNE_CAP)) tuner.cap_frac = 0.9;
-      fprintf(stderr, "inferd: SPEC_TUNE=%d (auto: %s%s, %d GPU cores)\n", tuner.mode,
+      const bool mini = d && !mtp && !mi.moe && dc.tensor_units && dc.cores <= 40;
+      tuner.mode = mini ? 3 : 1;
+      if (mini && !knob::set(KN::SPEC_TUNE_WIDE)) tuner.wide3 = true;
+      fprintf(stderr, "inferd: SPEC_TUNE=%d%s (auto: %s%s, %d GPU cores)\n", tuner.mode,
+              mini && tuner.wide3 ? " SPEC_TUNE_WIDE=1" : "",
               d && !mtp && !mi.moe ? "dense DFlash2 target" : "not a dense DFlash2 target",
               dc.tensor_units ? ", NAX" : ", no NAX", dc.cores);
       knob::note(KN::SPEC_TUNE, tuner.mode, true);
-      if (m5p && !knob::set(KN::SPEC_TUNE_CAP)) knob::note(KN::SPEC_TUNE_CAP, tuner.cap_frac, true);
+      if (mini && !knob::set(KN::SPEC_TUNE_WIDE)) knob::note(KN::SPEC_TUNE_WIDE, 1, true);
     }
     block_ref.assign(mcap.n_blocks, 0);
     is_free.assign(mcap.n_blocks, 0);
