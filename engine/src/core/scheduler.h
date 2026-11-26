@@ -842,12 +842,15 @@ struct Scheduler {
       const bool mini = d && !mtp && !mi.moe && dc.tensor_units && dc.cores <= 40;
       tuner.mode = mini ? 3 : 1;
       if (mini && !knob::set(KN::SPEC_TUNE_WIDE)) tuner.wide3 = true;
+      // SPEC_TUNE_WIDE_Q 0.9 (5h): M5 Pro 8 x 16k 204.3 -> 206.6 (n=4, mini-m5-pro), mode 3 207.5 -> 210.2 (n=3, -2)
+      if (mini && !knob::set(KN::SPEC_TUNE_WIDE_Q)) tuner.wide_q = 0.9;
       fprintf(stderr, "inferd: SPEC_TUNE=%d%s (auto: %s%s, %d GPU cores)\n", tuner.mode,
-              mini && tuner.wide3 ? " SPEC_TUNE_WIDE=1" : "",
+              mini && tuner.wide3 ? (tuner.wide_q > 0 ? " SPEC_TUNE_WIDE=1 SPEC_TUNE_WIDE_Q=0.9" : " SPEC_TUNE_WIDE=1") : "",
               d && !mtp && !mi.moe ? "dense DFlash2 target" : "not a dense DFlash2 target",
               dc.tensor_units ? ", NAX" : ", no NAX", dc.cores);
       knob::note(KN::SPEC_TUNE, tuner.mode, true);
       if (mini && !knob::set(KN::SPEC_TUNE_WIDE)) knob::note(KN::SPEC_TUNE_WIDE, 1, true);
+      if (mini && !knob::set(KN::SPEC_TUNE_WIDE_Q)) knob::note(KN::SPEC_TUNE_WIDE_Q, tuner.wide_q, true);
     }
     block_ref.assign(mcap.n_blocks, 0);
     is_free.assign(mcap.n_blocks, 0);
