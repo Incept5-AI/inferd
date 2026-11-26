@@ -30,6 +30,7 @@
 #include <sys/stat.h>
 #include "backend/metal/gpu.h"
 #include "mxq.h"
+#include "ops/ogq.h"
 #include "dsv41.h"
 #include "core/config.h"
 #include "ops/lmqa_decode.h"
@@ -1713,12 +1714,34 @@ struct Dsv41 {
             e.k("moe_sort").buf(0, ridx).buf(1, offs).buf(2, perm).buf(3, inv).args(4, sa_);
             e.groups(MTLSizeMake(1, 1, 1), MTLSizeMake(1024, 1, 1));
             struct { int K, div; } gta{H, K};
+            // MOE_OGQ (ogq-all, default 0 here): MXFP4 experts on oMLX's sorted gathered qmm (omg_gqmm_fp4, src/ops/ogq.h;
+            // same dequant and tensor ops as mx_gqmm); 2 = w1 / w3 read the token rows in place (no moe_gather).
+            static const int ogl = knob::i(KN::MOE_OGQ);
+            auto fp4ok = [&](const MxExperts& W) { return W.bits == 4 && ogq_shape_ok(g.nax, 4, W.N, W.K, E_); };
+            const bool og = ogl > 0 && fp4ok(y.w1) && fp4ok(y.w3) && fp4ok(y.w2);
+            const bool og_map = og && ogl >= 2;
+            if (og) {
+              const OgqPlan pgu = ogq_plan(RK, E_, H), pdn = ogq_plan(RK, E_, I);
+              BufRef ot0 = tmp(ogq_list_bytes(RK, E_)), ot1 = tmp(ogq_list_bytes(RK, E_)), oc = tmp(16), orm = tmp((size_t)RK * 4);
+              ogq_tiles(e, offs, perm, ot0, oc, orm, RK, E_, pgu.bm, og_map ? K : 0);
+              ogq_tiles(e, offs, perm, ot1, oc.at(4), orm, RK, E_, pdn.bm, 0);
+              if (!og_map) {
+                e.k("moe_gather").buf(0, xe).buf(1, perm).buf(2, xs).args(3, gta);
+                e.threads(MTLSizeMake(H, RK, 1), MTLSizeMake(256, 1, 1));
+              }
+              const BufRef& a = og_map ? xe : xs;
+              ogq_gemm(e, pgu, a, y.w1.w, y.w1.s, y.w1.s, ot0, oc, orm, g1, RK, E_, I, H, og_map, true);
+              ogq_gemm(e, pgu, a, y.w3.w, y.w3.s, y.w3.s, ot0, oc, orm, u3, RK, E_, I, H, og_map, true);
+              swiglu_routed(perm);
+              ogq_gemm(e, pdn, act, y.w2.w, y.w2.s, y.w2.s, ot1, oc.at(4), orm, dn, RK, E_, H, I, false, true);
+            } else {
             e.k("moe_gather").buf(0, xe).buf(1, perm).buf(2, xs).args(3, gta);
             e.threads(MTLSizeMake(H, RK, 1), MTLSizeMake(256, 1, 1));
             mx_gqmm(g, e, xs, y.w1, offs, g1, RK);
             mx_gqmm(g, e, xs, y.w3, offs, u3, RK);
             swiglu_routed(perm);
             mx_gqmm(g, e, act, y.w2, offs, dn, RK);
+            }
           }
           ds_run_lin(g, e, xe, y.s1, sg, R);
           ds_run_lin(g, e, xe, y.s3, su, R);

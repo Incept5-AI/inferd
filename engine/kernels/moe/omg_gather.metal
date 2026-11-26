@@ -919,3 +919,48 @@ OMG_MM3(s, 0, 128, 128, 32, 8192, 1) OMG_MM3(s, 0, 128, 128, 32, 8192, 0)
 OMG_MM0M(d, 1, 64, 64, 0, 0, 1) OMG_MM0M(d, 1, 64, 64, 32, 0, 1) OMG_MM0M(d, 1, 96, 64, 32, 0, 1)
 OMG_MM0M(s, 0, 96, 128, 32, 0, 1) OMG_MM0M(s, 0, 96, 128, 32, 0, 0)
 OMG_MM0M(s, 0, 128, 128, 32, 8192, 1) OMG_MM0M(s, 0, 128, 128, 32, 8192, 0)
+
+// ---- ogq-all (26 Nov): MXFP4 experts (DeepSeek V4.1 Flash), oMLX's Fp4Q<32> operand ----
+// Same tiles, schedules and plan as omg_gqmm; the weight tile is dequantized as MLX's fp QuantizedBlockLoader does
+// (bf16(float(bf16(e8m0 scale)) * float(e2m1))), so the bits are mx_gqmm's (fp_gather_qmm_rhs_nax). Buffers as omg_gqmm
+// with 2 = the uint8 e8m0 scales and no biases. Plain outputs (EPI 0), MAP optional.
+template <int BM, int BK, int SCHED, int GX, int PAD, bool ALIGN_K, bool MAP>
+[[kernel]] void omg_gqmm_fp4(
+    const device bfloat16_t* x [[buffer(0)]],
+    const device uint32_t* w [[buffer(1)]],
+    const device uint8_t* scales [[buffer(2)]],
+    const device uint32_t* tiles [[buffer(4)]],
+    const device uint32_t* tile_count [[buffer(5)]],
+    constant int2& nk [[buffer(6)]],
+    device bfloat16_t* y [[buffer(7)]],
+    const device uint32_t* rmap [[buffer(8)]],
+    uint3 tgp [[threadgroup_position_in_grid]],
+    uint sgid [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  using T = bfloat16_t;
+  using Q = omlx_gqmm::Fp4Q<32>;
+  using G = omlx_gqmm::Geo<BM, BK>;
+  using WT = typename Q::WT;
+  constexpr int BKP = BK + 16 / sizeof(WT);
+  threadgroup WT Ws[(SCHED == 1 ? 2 : 1) * omlx_gqmm::kBN * BKP + PAD / sizeof(WT)];
+  const int N = nk.x, K = nk.y;
+  uint4 desc;
+  int y_col;
+  if (!omlx_gqmm::tile_of<GX>(tiles, tile_count[0], tgp, N, desc, y_col)) return;
+  Q q{scales};
+  if constexpr (SCHED == 1) {
+    omlx_gqmm::gather_db<T, Q, G, 0, MAP>(x, rmap, (const device uint8_t*)w, q, desc, y_col, y, N, K, Ws, sgid, lane);
+  } else {
+    omlx_gqmm::gather_seg<T, Q, G, true, ALIGN_K, 0, MAP>(x, rmap, (const device uint8_t*)w, q, desc, y_col, y, N, K, Ws,
+                                                         sgid, lane);
+  }
+}
+#define OMG_FP(sc, s, bm, bk, gx, pad, ak, map, mn) \
+  template [[host_name("omg_gqmm_fp4_" #sc #bm "_k" #bk "_x" #gx "_p" #pad "_a" #ak "_e0" mn)]] [[kernel]] void \
+  omg_gqmm_fp4<bm, bk, s, gx, pad, ak, map>(const device bfloat16_t*, const device uint32_t*, const device uint8_t*, \
+      const device uint32_t*, const device uint32_t*, constant int2&, device bfloat16_t*, const device uint32_t*, uint3, \
+      uint, uint);
+#define OMG_FP2(sc, s, bm, bk, gx, pad, ak) OMG_FP(sc, s, bm, bk, gx, pad, ak, false, "") OMG_FP(sc, s, bm, bk, gx, pad, ak, true, "m")
+OMG_FP2(d, 1, 64, 64, 0, 0, 1) OMG_FP2(d, 1, 64, 64, 32, 0, 1) OMG_FP2(d, 1, 96, 64, 32, 0, 1)
+OMG_FP2(s, 0, 96, 128, 32, 0, 1) OMG_FP2(s, 0, 96, 128, 32, 0, 0)
+OMG_FP2(s, 0, 128, 128, 32, 8192, 1) OMG_FP2(s, 0, 128, 128, 32, 8192, 0)
