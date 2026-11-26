@@ -89,13 +89,15 @@ int main(int argc, char** argv) {
         for (int j = 0; j < maxb; j++) blocks[b].push_back(b * maxb + j);
       }
       int last_n = 0;
+      double gsum = 0;  // GPU seconds over every step (ogq-all: speed from the same real-text runs as the bytes)
       for (int t = 0; t < T; t += (t == 0 ? first : chunk)) {
         int n = std::min(t == 0 ? first : chunk, T - t);
         last_n = n;
         std::vector<core::SeqStep> w;
         for (int b = 0; b < B; b++) w.push_back({b, &blocks[b], t, toks[b].data() + t, n});
-        run(g, m, m.set_batch(core::StepHost::of(w)), B);
+        gsum += run(g, m, m.set_batch(core::StepHost::of(w)), B);
       }
+      printf("check steps: GPU %.3f s (%d x %d tokens)\n", gsum, B, T);
       std::vector<float> lf((size_t)B * m.cfg.vocab);
       for (size_t i = 0; i < lf.size(); i++) {
         uint32_t u = (uint32_t)m.io.logits.ptr<uint16_t>()[i] << 16;
