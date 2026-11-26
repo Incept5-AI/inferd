@@ -964,3 +964,69 @@ template <int BM, int BK, int SCHED, int GX, int PAD, bool ALIGN_K, bool MAP>
 OMG_FP2(d, 1, 64, 64, 0, 0, 1) OMG_FP2(d, 1, 64, 64, 32, 0, 1) OMG_FP2(d, 1, 96, 64, 32, 0, 1)
 OMG_FP2(s, 0, 96, 128, 32, 0, 1) OMG_FP2(s, 0, 96, 128, 32, 0, 0)
 OMG_FP2(s, 0, 128, 128, 32, 8192, 1) OMG_FP2(s, 0, 128, 128, 32, 8192, 0)
+
+// ---- ogq-all (26 Nov): NVFP4 experts with a per-expert global scale (Inkling 2 Mini, MLX's "_hgs" kernels) ----
+// MLX's fp QuantizedBlockLoader with has_global_scale: scale = float(bf16(e4m3)) * (global_scale[expert] / (448 x 6)),
+// w = bf16(scale * float(e2m1)). Buffers as omg_gqmm_fp4 plus 3 = the f32 global scales [E].
+struct Nv4Q {
+  using WT = bfloat;
+  STEEL_CONST int kBits = 4;
+  STEEL_CONST int kGroup = 16;
+  const device uint8_t* scales;
+  float inv;
+  struct P {
+    float s;
+  };
+  METAL_FUNC void advance(const size_t n) thread {
+    scales += n;
+  }
+  METAL_FUNC P params(const int g) const thread {
+    uint8_t sb = scales[g];
+    return P{float(static_cast<bfloat>(*(thread fp8_e4m3*)(&sb))) * inv};
+  }
+  METAL_FUNC static WT dq(thread const P& p, const uint32_t q) {
+    uint8_t qb = uint8_t(q);
+    return static_cast<WT>(p.s * float(*(thread fp4_e2m1*)(&qb)));
+  }
+};
+template <int BM, int BK, int SCHED, int GX, int PAD, bool ALIGN_K, bool MAP>
+[[kernel]] void omg_gqmm_nv4(
+    const device bfloat16_t* x [[buffer(0)]],
+    const device uint32_t* w [[buffer(1)]],
+    const device uint8_t* scales [[buffer(2)]],
+    const device float* gscale [[buffer(3)]],
+    const device uint32_t* tiles [[buffer(4)]],
+    const device uint32_t* tile_count [[buffer(5)]],
+    constant int2& nk [[buffer(6)]],
+    device bfloat16_t* y [[buffer(7)]],
+    const device uint32_t* rmap [[buffer(8)]],
+    uint3 tgp [[threadgroup_position_in_grid]],
+    uint sgid [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  using T = bfloat16_t;
+  using Q = Nv4Q;
+  using G = omlx_gqmm::Geo<BM, BK>;
+  using WT = typename Q::WT;
+  constexpr int BKP = BK + 16 / sizeof(WT);
+  threadgroup WT Ws[(SCHED == 1 ? 2 : 1) * omlx_gqmm::kBN * BKP + PAD / sizeof(WT)];
+  const int N = nk.x, K = nk.y;
+  uint4 desc;
+  int y_col;
+  if (!omlx_gqmm::tile_of<GX>(tiles, tile_count[0], tgp, N, desc, y_col)) return;
+  Q q{scales, gscale[desc.y] / (F8E4M3_MAX * F4E2M1_MAX)};
+  if constexpr (SCHED == 1) {
+    omlx_gqmm::gather_db<T, Q, G, 0, MAP>(x, rmap, (const device uint8_t*)w, q, desc, y_col, y, N, K, Ws, sgid, lane);
+  } else {
+    omlx_gqmm::gather_seg<T, Q, G, true, ALIGN_K, 0, MAP>(x, rmap, (const device uint8_t*)w, q, desc, y_col, y, N, K, Ws,
+                                                         sgid, lane);
+  }
+}
+#define OMG_NV(sc, s, bm, bk, gx, pad, ak, map, mn) \
+  template [[host_name("omg_gqmm_nv4_" #sc #bm "_k" #bk "_x" #gx "_p" #pad "_a" #ak "_e0" mn)]] [[kernel]] void \
+  omg_gqmm_nv4<bm, bk, s, gx, pad, ak, map>(const device bfloat16_t*, const device uint32_t*, const device uint8_t*, \
+      const device float*, const device uint32_t*, const device uint32_t*, constant int2&, device bfloat16_t*, \
+      const device uint32_t*, uint3, uint, uint);
+#define OMG_NV2(sc, s, bm, bk, gx, pad, ak) OMG_NV(sc, s, bm, bk, gx, pad, ak, false, "") OMG_NV(sc, s, bm, bk, gx, pad, ak, true, "m")
+OMG_NV2(d, 1, 64, 64, 0, 0, 1) OMG_NV2(d, 1, 64, 64, 32, 0, 1) OMG_NV2(d, 1, 96, 64, 32, 0, 1)
+OMG_NV2(s, 0, 96, 128, 32, 0, 1) OMG_NV2(s, 0, 96, 128, 32, 0, 0)
+OMG_NV2(s, 0, 128, 128, 32, 8192, 1) OMG_NV2(s, 0, 128, 128, 32, 8192, 0)

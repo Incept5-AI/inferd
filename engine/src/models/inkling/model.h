@@ -30,6 +30,8 @@
 #include <vector>
 #include "../../ops/base.h"
 #include "../../ops/linear.h"  // MlxGemmParams
+#include "../../core/config.h"
+#include "../../ops/ogq.h"
 #include "args.h"
 
 struct InkConfig {
@@ -108,6 +110,10 @@ struct Inkling {
   BufRef blocks, h0, h1, pre_h, prev_blk, prev_h, aout, msg, gated, mlp_in, resid, ymoe;
   BufRef xq, xk, xv, xm, xmf, Gq, Gk, Gv, qf, rs, ob, op;
   BufRef grp, idx, wt, xs, gu, hh, ye, offs, offs2, perm, inv;
+  // MOE_OGQ (ogq-all, 26 Nov; default 0 here): NVFP4 experts on oMLX's sorted gathered qmm with the per-expert global
+  // scale (omg_gqmm_nv4, src/ops/ogq.h; MLX's _hgs dequant), MXFP8 layers unchanged; 2 = w13 from the token rows in place.
+  static int ogq_level() { static const int v = knob::i(KN::MOE_OGQ); return v; }
+  BufRef og_t[2][2], og_c[2], og_r[2];
   BufRef fin_b, logits, picks, rlog, apart, tblocks, srows, qp;
   BufRef gcat[3], dd3[3];  // loop gates: one scratch per q / k / v chain (they run side by side)
   int n_tblocks = 0, n_srows = 0;
@@ -354,6 +360,9 @@ struct Inkling {
     rs = f(T * cfg.H * cfg.Dr); ob = b(T * cfg.H * cfg.Dh); op = b(T * D);
     grp = i(1 + 10 * (T + cfg.E)); idx = i(R); wt = f(R); xs = b(R * D); gu = b(R * 2 * cfg.I); hh = b(R * cfg.I); ye = b(R * D);
     offs = i(cfg.E + 1); offs2 = i(cfg.E + 1); perm = i(R); inv = i(R);
+    if (ogq_level() > 0)  // MOE_OGQ: per part, the tile lists (w13, w2), their counts and the sorted row -> token row map
+      for (int p = 0; p < 2; p++) og_t[p][0] = c.scratch(ogq_list_bytes((int)R, cfg.E)), og_t[p][1] = c.scratch(ogq_list_bytes((int)R, cfg.E)),
+                                  og_c[p] = c.scratch(16), og_r[p] = i(R);
     fin_b = b(T * D);
     for (int k = 0; k < 3; k++) { gcat[k] = f(T * 2 * D); dd3[k] = f(T * cfg.rank); }
     rlog = f(T * cfg.E);
@@ -780,12 +789,23 @@ struct Inkling {
       e.k("moe_sort").buf(0, idx).buf(1, offs).buf(2, perm).buf(3, inv).args(4, sa);
       e.groups(MTLSizeMake(1, 1, 1), MTLSizeMake(1024, 1, 1));
       struct { int K, div; } ga{D, cfg.K};
-      e.k("moe_gather").buf(0, xm).buf(1, perm).buf(2, xs).args(3, ga);
-      e.threads(MTLSizeMake(D, R, 1), MTLSizeMake(256, 1, 1));
-      gather_mm(e, xs, y.w13, gu, R, offs);
+      auto ok = [&](const Experts& W) { return ogq_level() > 0 && og_r[part].buf && W.fp4 && ogq_shape_ok(g.nax, 4, W.N, W.K, cfg.E); };
+      const bool o13 = ok(y.w13), o2 = ok(y.w2), omap = o13 && ogq_level() >= 2;
+      const OgqPlan p13 = ogq_plan(R, cfg.E, y.w13.K), p2 = ogq_plan(R, cfg.E, y.w2.K);
+      if (o13) ogq_tiles(e, offs, perm, og_t[part][0], og_c[part], og_r[part], R, cfg.E, p13.bm, omap ? cfg.K : 0);
+      if (o2) ogq_tiles(e, offs, perm, og_t[part][1], og_c[part].at(4), og_r[part], R, cfg.E, p2.bm, 0);
+      if (!omap) {
+        e.k("moe_gather").buf(0, xm).buf(1, perm).buf(2, xs).args(3, ga);
+        e.threads(MTLSizeMake(D, R, 1), MTLSizeMake(256, 1, 1));
+      }
+      if (o13) ogq_gemm(e, p13, omap ? xm : xs, y.w13.w, y.w13.s, y.w13.gs, og_t[part][0], og_c[part], og_r[part], gu, R, cfg.E,
+                        y.w13.N, y.w13.K, omap, false, true);
+      else gather_mm(e, xs, y.w13, gu, R, offs);
       e.k("ink_swiglu").buf(0, gu).buf(1, hh).args(2, aa);
       e.threads(MTLSizeMake(I, R, 1), MTLSizeMake(256, 1, 1));
-      gather_mm(e, hh, y.w2, ye, R, offs);
+      if (o2) ogq_gemm(e, p2, hh, y.w2.w, y.w2.s, y.w2.gs, og_t[part][1], og_c[part].at(4), og_r[part], ye, R, cfg.E, y.w2.N,
+                       y.w2.K, false, false, true);
+      else gather_mm(e, hh, y.w2, ye, R, offs);
     }
     InkComb ca{T, D, cfg.K, sorted ? 1 : 0};
     e.k("ink_combine").buf(0, ye).buf(1, wt).buf(2, inv).buf(3, ymoe).args(4, ca);

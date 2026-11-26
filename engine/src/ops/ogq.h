@@ -44,13 +44,14 @@ inline void ogq_tiles(Enc& e, const BufRef& offs, const BufRef& perm, const BufR
 }
 
 // C[R, N] = A @ W[expert]^T over the list (A: the sorted rows [R, K], or with map the token rows read through rmap).
-// fp4: MXFP4 experts (omg_gqmm_fp4: wq the packed e2m1 codes, s the e8m0 scales of 32, b unused).
+// fp4: MXFP4 experts (omg_gqmm_fp4: wq the packed e2m1 codes, s the e8m0 scales of 32, b unused). nv4: NVFP4 experts
+// (omg_gqmm_nv4: s the e4m3 scales of 16, b the f32 per-expert global scales [E]).
 inline void ogq_gemm(Enc& e, const OgqPlan& p, const BufRef& A, const BufRef& wq, const BufRef& s, const BufRef& b,
                      const BufRef& tiles, const BufRef& cnt, const BufRef& rmap, const BufRef& C, int R, int E, int N,
-                     int K, bool map, bool fp4 = false) {
+                     int K, bool map, bool fp4 = false, bool nv4 = false) {
   char nm[64];
-  snprintf(nm, sizeof nm, "omg_gqmm_%s%c%d_k%d_x%d_p%d_a%d_e0%s", fp4 ? "fp4_" : "", p.sched ? 'd' : 's', p.bm, p.bk,
-           p.gx, p.pad, p.ak, map ? "m" : "");
+  snprintf(nm, sizeof nm, "omg_gqmm_%s%c%d_k%d_x%d_p%d_a%d_e0%s", nv4 ? "nv4_" : fp4 ? "fp4_" : "", p.sched ? 'd' : 's',
+           p.bm, p.bk, p.gx, p.pad, p.ak, map ? "m" : "");
   struct { int N, K; } nk{N, K};
   e.k(nm).buf(0, A).buf(1, wq).buf(2, s).buf(4, tiles).buf(5, cnt).args(6, nk).buf(7, C).buf(8, rmap);
   if (!fp4) e.buf(3, b);
