@@ -185,6 +185,12 @@ QVT(1, 0) QVT(1, 1) QVT(1, 2) QVT(2, 0) QVT(2, 1) QVT(2, 2)
       device const bfloat*, device const uint*, device const bfloat*, device const bfloat*,      \
       device void*, constant GemmArgs&, uint2, uint, uint);
 QVTW(1, 0) QVTW(1, 1) QVTW(1, 2) QVTW(2, 0) QVTW(2, 1) QVTW(2, 2)
+// FN_NARROW_RW2 (fn16): two-row steps (2-row verify blocks) on RW output rows per simdgroup (per-row code unchanged)
+#define QVTW2(RW, MODE)                                                                          \
+  template [[host_name("qmv4t_w" #RW "_r2_m" #MODE)]] kernel void qmv4<2, MODE, true, RW>(         \
+      device const bfloat*, device const uint*, device const bfloat*, device const bfloat*,      \
+      device void*, constant GemmArgs&, uint2, uint, uint);
+QVTW2(1, 0) QVTW2(1, 1) QVTW2(1, 2) QVTW2(2, 0) QVTW2(2, 1) QVTW2(2, 2)
 
 // 8-bit variant of qmv4 (MLX affine 8-bit, group 64: byte i of a row is element i). Same tiling: each lane takes
 // 16 consecutive values (one uint4) of a 512-value block for 4 output rows.
@@ -510,6 +516,11 @@ QVST(1, 0) QVST(1, 1) QVST(1, 2) QVST(2, 0) QVST(2, 1) QVST(2, 2)
       device const bfloat*, device const uchar*, device const bfloat*, device const bfloat*,     \
       device void*, constant GemmArgs&, device const int4*, constant SegArgs&, uint2, uint, uint);
 QVSTW(1, 0) QVSTW(1, 1) QVSTW(1, 2) QVSTW(2, 0) QVSTW(2, 1) QVSTW(2, 2)
+#define QVSTW2(RW, MODE)                                                                         \
+  template [[host_name("qmvst_w" #RW "_r2_m" #MODE)]] kernel void qmvs<2, MODE, true, false, RW>(   \
+      device const bfloat*, device const uchar*, device const bfloat*, device const bfloat*,     \
+      device void*, constant GemmArgs&, device const int4*, constant SegArgs&, uint2, uint, uint);
+QVSTW2(1, 0) QVSTW2(1, 1) QVSTW2(1, 2) QVSTW2(2, 0) QVSTW2(2, 1) QVSTW2(2, 2)
 // FN_STILE 2: native-group tile-major scales per segment (sd.w = the part's group size, 64 or 128)
 #define QVSTN(R, MODE)                                                                           \
   template [[host_name("qmvstn_r" #R "_m" #MODE)]] kernel void qmvs<R, MODE, true, true>(         \

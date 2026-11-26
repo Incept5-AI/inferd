@@ -694,20 +694,24 @@ struct LinearOps : route::RoutePolicy {
         // FN_NARROW_RW (fn15): one-row steps of a narrow output (N <= FN_NARROW_RW_N; Flash-Next's 2,560 x 6,144 out /
         // o projections: 640 simdgroups of 4 rows starve the GPU) on RW rows per simdgroup, the same per-row code
         static const int nrw = knob::i(KN::FN_NARROW_RW), nrw_n = knob::i(KN::FN_NARROW_RW_N);
-        const int rw = (nrw == 1 || nrw == 2) && M == 1 && R == 1 && st && !W.stn && W.N <= nrw_n ? nrw : 0;
+        // FN_NARROW_RW2 (fn16): the same for two-row steps (R = 2: a 2-row verify block), RW rows per simdgroup
+        static const int nrw2 = knob::i(KN::FN_NARROW_RW2), nrw2_n = knob::i(KN::FN_NARROW_RW2_N);
+        const int rw1 = (nrw == 1 || nrw == 2) && M == 1 && R == 1 && st && !W.stn && W.N <= nrw_n ? nrw : 0;
+        const int rw2 = (nrw2 == 1 || nrw2 == 2) && M == 2 && R == 2 && st && !W.stn && W.N <= nrw2_n ? nrw2 : 0;
+        const int rw = rw1 ? rw1 : rw2, rr = rw1 ? 1 : 2;
         if (rw && W.nsegs && W.bits == 8) {
           GemmArgs an{M, W.N, W.K, 0};
           struct { int n; } sa{W.nsegs};
-          e.k(pso(13, {rw, mode}, [&] {
-            snprintf(name, sizeof name, "qmvst_w%d_r1_m%d", rw, mode);
+          e.k(pso(13, {rw, mode, rr}, [&] {
+            snprintf(name, sizeof name, "qmvst_w%d_r%d_m%d", rw, rr, mode);
             return named(name);
           })).buf(0, A).buf(1, W.nat).buf(2, W.st).buf(3, W.bt).buf(4, C).args(5, an).buf(6, W.segs).args(7, sa);
           e.groups(S3(1, (W.N + 2 * rw - 1) / (2 * rw)), S3(64));
           return;
         }
         if (rw && !W.nsegs && W.bits == 4) {
-          e.k(pso(14, {rw, mode}, [&] {
-            snprintf(name, sizeof name, "qmv4t_w%d_r1_m%d", rw, mode);
+          e.k(pso(14, {rw, mode, rr}, [&] {
+            snprintf(name, sizeof name, "qmv4t_w%d_r%d_m%d", rw, rr, mode);
             return named(name);
           })).buf(0, A).buf(1, W.wq).buf(2, W.st).buf(3, W.bt).buf(4, C).args(5, a);
           e.groups(S3(1, (W.N + 2 * rw - 1) / (2 * rw)), S3(64));
