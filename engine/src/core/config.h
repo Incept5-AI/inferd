@@ -660,6 +660,7 @@ constexpr double kBig = 1e18;
   X(KO_STEPS, Tool, None, Atoi, 64, "", -kBig, kBig, "ds_gen: steps per knock-out") \
   X(QD_RELM, Tool, None, Flag, 0, "", 0, 1, "qdump: recompute the scored rows' lm_head at M <= 2") \
   X(QD_SEQS, Tool, None, Str, 0, "", -kBig, kBig, "qdump: sequences") \
+  X(QD_MID, Tool, None, Str, 0, "", -kBig, kBig, "qdump: M:RM splits the history at M ([M, P) in RM-row steps; capflip follow-up emulation)") \
   X(QSA_IX_DUMP, Tool, None, Str, 0, "", -kBig, kBig, "qsa_ix_test: dump partials") \
   X(QSA_IX_TIME, Tool, None, Str, 0, "", -kBig, kBig, "qsa_ix_test: timing") \
   X(QSA_IX_TIME_FEW, Tool, None, Present, 0, "", 0, 1, "qsa_ix_test: fewer timing arms") \
