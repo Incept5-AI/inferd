@@ -398,7 +398,7 @@ constexpr double kBig = 1e18;
   X(MTP_MAX_DEC, Perf, None, Atoi, -1, "-1: the drafter's default (GLM-5.3 4, else 0)", -1, 1 << 16, "MTP: above this many decoding sequences, decode without drafts (0 = no limit)") \
   X(MTP_WIDE, Perf, None, Int, 96, "", 0, 1 << 16, "above this many decoders Flash-Next verifies 3 rows") \
   X(SPEC_AUTO, Perf, None, Flag, 1, "", 0, 1, "self-tuning draft block per load regime") \
-  X(SPEC_TUNE, Perf, None, Atoi, 1, "", 1, 2, "SPEC_AUTO's block tuner: 1 = E(L) from the acceptance estimate / timed ms (as before); 2 = probe mode: per-regime EWMA of measured tokens per ms per block, best taken, periodic probes (SPEC_TUNE_PROBE, SPEC_TUNE_CAP) (q27-gap; host-only, opt-in)") \
+  X(SPEC_TUNE, Perf, None, Atoi, 1, "", 0, 2, "SPEC_AUTO's block tuner: 0 = auto by machine (q27-gap2 26 Nov): 2 with SPEC_TUNE_CAP 0.9 (unless set) for a dense DFlash2 target on a NAX GPU of 16-40 cores (M5 Pro class: +9.4% / +3.3% / +6.2% at 16 / 8 / 4 x 16k), else 1 (M6 10 cores: -3% at 4 x 16k; Studio, MoE, MTP and no-NAX unmeasured); 1 = E(L) from the acceptance estimate / timed ms (as before); 2 = probe mode: per-regime EWMA of measured tokens per ms per block, best taken, periodic probes (SPEC_TUNE_PROBE, SPEC_TUNE_CAP) (q27-gap; host-only, opt-in)") \
   X(SPEC_TUNE_PROBE, Perf, None, Atoi, 8, "", 0, 1 << 20, "SPEC_TUNE=2: probe a non-best block every this many steps of a regime (0 never)") \
   X(SPEC_TUNE_ALPHA, Perf, None, Num, 0.4, "", 0.01, 1, "SPEC_TUNE=2: EWMA weight of a new measurement") \
   X(SPEC_TUNE_CAP, Perf, None, Num, 0, "", 0, 1, "SPEC_TUNE=2: when > 0, probe only wider blocks, and only while the best block's tokens per cycle are at least this fraction of its length (0.9 measured; 0 = probe the stalest block)") \

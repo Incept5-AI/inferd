@@ -728,6 +728,20 @@ struct Scheduler {
       std::copy(mc, mc + BlockTuner::kC, tuner.cand);
     }
     knob::note(KN::TREE, tree_n, !knob::set(KN::TREE));  // the resolved value (drafter rules above)
+    // SPEC_TUNE=0 (q27-gap2 26 Nov): the machine rule. Probe mode with wider-only cap probes paid on the 20-core M5 Pro
+    // (27B exact, 4 interleaved runs per arm: 16 x 16k 197.2 -> 215.8, 8 x 16k 184.5 -> 190.5, 4 x 16k 146.1 -> 155.1) and
+    // not on the 10-core M6 (4 x 16k 105.2 -> 102.0, 8 x 8k level): block 4 costs ~1.05x a 1-row step there, so probes
+    // cost relatively more. Unmeasured classes (Studio, MoE, MTP, no NAX) keep mode 1.
+    if (tuner.mode == 0) {
+      const bool m5p = d && !mtp && !mi.moe && dc.tensor_units && dc.cores >= 16 && dc.cores <= 40;
+      tuner.mode = m5p ? 2 : 1;
+      if (m5p && !knob::set(KN::SPEC_TUNE_CAP)) tuner.cap_frac = 0.9;
+      fprintf(stderr, "inferd: SPEC_TUNE=%d (auto: %s%s, %d GPU cores)\n", tuner.mode,
+              d && !mtp && !mi.moe ? "dense DFlash2 target" : "not a dense DFlash2 target",
+              dc.tensor_units ? ", NAX" : ", no NAX", dc.cores);
+      knob::note(KN::SPEC_TUNE, tuner.mode, true);
+      if (m5p && !knob::set(KN::SPEC_TUNE_CAP)) knob::note(KN::SPEC_TUNE_CAP, tuner.cap_frac, true);
+    }
     block_ref.assign(mcap.n_blocks, 0);
     is_free.assign(mcap.n_blocks, 0);
     grp_free.assign(mcap.n_blocks / 4 + 1, 0);
