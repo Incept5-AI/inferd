@@ -95,6 +95,9 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
         fprintf(stderr, "inferd: QSA_UG2=%d (%s): Flash-Next QSA union gather %s\n", knob::i(KN::QSA_UG2),
                 knob::set(KN::QSA_UG2) ? "set explicitly" : "default",
                 knob::i(KN::QSA_UG2) ? "qsa_ugather2 (one-row tiles skip qsa_union)" : "qsa_union + gather (off)");
+        const int og = knob::i(KN::MOE_OGQ, ogq_default(), false);
+        fprintf(stderr, "inferd: MOE_OGQ=%d (%s): Flash-Next MoE prefill %s\n", og, knob::set(KN::MOE_OGQ) ? "set explicitly" : "default",
+                og == 2 ? "on omg_gather with the silu*up epilogue" : og == 1 ? "on omg_gather" : "on the gather + qmm path (off)");
       }
     }
     qsa_ix_hpt = knob::i(KN::QSA_IX_HPT);
@@ -122,7 +125,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     // MOE_QA8: an opt-in (21 Nov). GLM-5.3 takes it from GLM_A8 unless the user sets it (a preset's 0 does not count).
     if (cfg.glm && !knob::user_set(KN::MOE_QA8)) { moe_qa8 = glm_a8; knob::note(KN::MOE_QA8, moe_qa8, !knob::set(KN::MOE_QA8)); }
     else moe_qa8 = knob::i(KN::MOE_QA8);
-    moe_ogq = knob::i(KN::MOE_OGQ);
+    moe_ogq = knob::i(KN::MOE_OGQ, ogq_default());  // Flash-Next: 2 by default (26 Nov, same bits); other MoE targets 0
     moe_qa8_min = knob::i(KN::MOE_QA8_MIN);
     moe_qa8_wm = knob::i(KN::MOE_QA8_WM), moe_qa8_wn = knob::i(KN::MOE_QA8_WN);
   }
@@ -410,7 +413,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
       mperm = g.alloc(R * 4);
       minv = g.alloc(R * 4);
       mxs = g.alloc(R * H * 2);
-      if (knob::i(KN::MOE_OGQ)) {  // MOE_OGQ: tiles of >= 64 rows: R / 64 + E (+1) per list
+      if (knob::i(KN::MOE_OGQ, ogq_default())) {  // MOE_OGQ: tiles of >= 64 rows: R / 64 + E (+1) per list
         for (auto& t : ogq_tiles) t = g.alloc((R / 64 + cfg.experts + 2) * 16);
         ogq_cnt = g.alloc(16);
         ogq_rmap = g.alloc(R * 4);
@@ -990,6 +993,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   // verify rows 67 -> 58 ms (M5 Pro). The four-launch path (<= 8 rows) is unchanged. MOE_QA8=0 off.
   int moe_qa8 = 1, moe_qa8_min = 9, moe_qa8_wm = 1, moe_qa8_wn = 2;  // knobs()
   int moe_ogq = 0;  // MOE_OGQ (knobs())
+  int ogq_default() const { return cfg.qwen4 ? 2 : 0; }  // MOE_OGQ default: 2 on Flash-Next (main's approval 26 Nov; identical bits), 0 elsewhere
   BufRef ogq_tiles[2], ogq_cnt, ogq_rmap;  // MOE_OGQ: tile lists (gate/up, down), their counts, sorted row -> token row
   void ogq(Enc& e, const BufRef& A, const MoeW& W, const BufRef& C, int R, int T, int which, int epi);
   bool ogq_ok(const Layer& ly) const;
