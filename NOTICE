@@ -24,6 +24,8 @@ qsa_nax.py), under the same licence.
 engine/kernels/moe/omg_gather.metal (MOE_OGQ: the sorted gathered qmm for MoE prefill) is a modified adaptation of oMLX
 0.8.2's m5_gather_qmm_nax (omlx/patches/m5_gather_qmm_nax.py: the tile geometry, loader, seg / db schedules, row-mapped
 loads, gate/up pairing, grid layouts and the tile scan), under the same licence.
+engine/kernels/model/gdn_pipe.metal (FN_GDN_PIPE: the Flash-Next prefill Gated DeltaNet recurrence) is a modified adaptation
+of oMLX 0.8.2's omlx_gdn_pipelined_tb12 (omlx/custom_kernels/attention/gated_delta.py), under the same licence.
 Each file states its source and changes.
 
 It includes code adapted from mlx-lm (https://github.com/ml-explore/mlx-lm), Copyright © 2023 Apple Inc., licensed under

@@ -117,6 +117,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     qsa_dense = knob::i(KN::QSA_DENSE);
     fn_gdn_pf = knob::i(KN::FN_GDN_PF);
     fn_gdn_r = knob::i(KN::FN_GDN_R);
+    fn_gdn_pipe = knob::i(KN::FN_GDN_PIPE);
     fn_router_gemm = knob::i(KN::FN_ROUTER_GEMM);
     fn_gqmm_bm = knob::i(KN::FN_GQMM_BM);
     fn_qsa_splits = knob::i(KN::FN_QSA_SPLITS);
@@ -147,6 +148,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   // Flash-Next prefill (2026-11-02 night): GDN conv / recurrence kernels for steps of >= fn_gdn_pf rows (fn_gdn_r
   // value rows per simdgroup); the router as a bf16 GEMM for steps of >= fn_router_gemm rows. 0 turns each off.
   int fn_gdn_pf = 16, fn_gdn_r = 4, fn_router_gemm = 64;
+  int fn_gdn_pipe = 0;  // FN_GDN_PIPE
   // GDN_PF_ALL (engine-pf 2026-11-02): the Flash-Next prefill GDN kernels (conv per (channel, row), recurrence with
   // FN_GDN_R value rows per simdgroup; same arithmetic, bit-identical) for every GDN model, not just Flash-Next.
   int gdn_pf_all = knob::i(KN::GDN_PF_ALL);

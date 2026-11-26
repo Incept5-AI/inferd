@@ -52,3 +52,11 @@ Adapted from oMLX 0.8.2 (Apache License 2.0, as above; installed from its releas
                          (omg_gqmm) for affine 4-bit group-64 bf16 operands; the host picks the configuration with oMLX's
                          _plan rule (src/models/qwen35/moe_qwen.h, Qwen35::ogq). The file carries a notice saying so
                          (Apache-2.0 4(b)).
+  kernels/model/gdn_pipe.metal <- omlx/custom_kernels/attention/gated_delta.py: the kernel body of
+                         omlx_gdn_pipelined_tb12 (generated once from _pipelined_source(12) and its helpers). Taken: the
+                         whole organisation (8 lanes per value row with 16 fp32 state channels each, 16 rows per 128-thread
+                         threadgroup, 12-token blocks staged in threadgroup memory with the next block prefetched into
+                         registers, unrolled software-pipelined steps, the 4-step q.S reduce-scatter). Changed: inferd's
+                         layouts (q / k / v columns of the conv output rows, g / beta per step row, one threadgroup z per
+                         sequence with its own rows and state slot, state updated in place, verify sequences' state not
+                         written back). The file carries a notice saying so (Apache-2.0 4(b)).

@@ -64,6 +64,12 @@ inline void Qwen35::encode_gdn(Enc& e, Layer& ly, int T, int S, const GdnArgs& g
     char sn[24];
     snprintf(sn, sizeof sn, "gdn_step_r%d%s", fn_gdn_r, state_bf16 ? "_s16" : "");
     auto run = [&](const BufRef& start, const BufRef& len) {
+      if (fn_gdn_pipe && !state_bf16 && cfg.ldv % 16 == 0) {  // FN_GDN_PIPE (kernels/model/gdn_pipe.metal)
+        e.k("gdn_pipe").buf(0, co).buf(1, gb).buf(2, bb).buf(3, ssm_state[ly.idx]).buf(4, ybuf).buf(5, io.slot)
+            .args(6, ga).buf(7, start).buf(8, len).buf(9, io.spec);
+        e.groups(S3(cfg.ldv / 16, cfg.lhv, S), S3(128));
+        return;
+      }
       e.k(sn).buf(0, co).buf(1, gb).buf(2, bb).buf(3, ssm_state[ly.idx]).buf(4, ybuf).buf(5, io.slot)
           .args(6, ga).buf(7, start).buf(8, len).buf(9, io.spec);
       e.threads(S3(32, cfg.ldv / fn_gdn_r, S * cfg.lhv), S3(32, 4, 1));
