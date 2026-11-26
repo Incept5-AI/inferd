@@ -913,3 +913,9 @@ template <int BM, int BK, int SCHED, int GX, int PAD, bool ALIGN_K, int EPI, boo
 OMG_MM3(d, 1, 64, 64, 0, 0, 1) OMG_MM3(d, 1, 64, 64, 32, 0, 1) OMG_MM3(d, 1, 96, 64, 32, 0, 1)
 OMG_MM3(s, 0, 96, 128, 32, 0, 1) OMG_MM3(s, 0, 96, 128, 32, 0, 0)
 OMG_MM3(s, 0, 128, 128, 32, 8192, 1) OMG_MM3(s, 0, 128, 128, 32, 8192, 0)
+// ogq-all (26 Nov): plain outputs from the token rows read in place (EPI 0 + MAP, "_e0m"), for the per-model MoE paths
+// whose activation stays a separate kernel (GLM-5.3-Flash's clamped SwiGLU on split gate / up, Hy4's on [gate; up]).
+#define OMG_MM0M(sc, s, bm, bk, gx, pad, ak) OMG_MM(sc, s, bm, bk, gx, pad, ak, 0, true, "m")
+OMG_MM0M(d, 1, 64, 64, 0, 0, 1) OMG_MM0M(d, 1, 64, 64, 32, 0, 1) OMG_MM0M(d, 1, 96, 64, 32, 0, 1)
+OMG_MM0M(s, 0, 96, 128, 32, 0, 1) OMG_MM0M(s, 0, 96, 128, 32, 0, 0)
+OMG_MM0M(s, 0, 128, 128, 32, 8192, 1) OMG_MM0M(s, 0, 128, 128, 32, 8192, 0)

@@ -12,6 +12,7 @@
 #include "../core/config.h"
 #include "base.h"
 #include "gather.h"
+#include "ogq.h"
 #include "lmqa_decode.h"
 
 namespace ops {
@@ -405,7 +406,16 @@ class MoeOp {
   BufRef moffs, mperm, minv;
   void reserve_sorted(OpCtx& c) {
     moffs = c.scratch((size_t)sp.E * 4 + 16), mperm = c.scratch((size_t)maxR * sp.K * 4), minv = c.scratch((size_t)maxR * sp.K * 4);
+    if (ogq_level() > 0) {  // MOE_OGQ: tile lists (gate / up, down), counts, sorted row -> token row
+      const int RK = maxR * sp.K;
+      ot0 = c.scratch(ogq_list_bytes(RK, sp.E)), ot1 = c.scratch(ogq_list_bytes(RK, sp.E)), oc = c.scratch(16),
+      orm = c.scratch((size_t)RK * 4);
+    }
   }
+  // MOE_OGQ (ogq-all, 26 Nov; default 0 here): 1 = the routed experts' gate/up and down on omg_gqmm (src/ops/ogq.h),
+  // 2 = also gate/up from the token rows in place (no moe_gather). Same bits as mlx_gqmm.
+  static int ogq_level() { static const int v = knob::i(KN::MOE_OGQ); return v; }
+  BufRef ot0, ot1, oc, orm;
   void gqmm(Gpu& g, Enc& e, const BufRef& A, const QW& W, const BufRef& C, int R) {
     if (!g.nax) return gqmm_sg(g, e, A, W.q.wq, W.q.s, W.q.b, moffs, C, R, W.q.N, W.q.K, W.E, W.q.bits);  // M1-M4
     const int bm = R / W.E >= 16 ? 64 : 16;
@@ -423,13 +433,26 @@ class MoeOp {
     e.k("moe_sort").buf(0, ridx).buf(1, moffs).buf(2, mperm).buf(3, minv).args(4, sa);
     e.groups(S3(1), S3(1024));
     struct { int K, div; } ga{sp.L, sp.K};
-    e.k("moe_gather").buf(0, lin).buf(1, mperm).buf(2, xg).args(3, ga);
-    e.threads(S3(sp.L, RK), S3(256));
-    gqmm(g, e, xg, w.gu, gug, RK);
+    const bool og = ot0.buf && ogq_shape_ok(g.nax, w.gu.q.bits, w.gu.q.N, w.gu.q.K, sp.E, w.gu.q.flipped) &&
+                    ogq_shape_ok(g.nax, w.dn.q.bits, w.dn.q.N, w.dn.q.K, sp.E, w.dn.q.flipped) && w.gu.f.group == 64 &&
+                    w.dn.f.group == 64;
+    const bool og_map = og && ogq_level() >= 2;
+    const OgqPlan pgu = ogq_plan(RK, sp.E, w.gu.q.K), pdn = ogq_plan(RK, sp.E, w.dn.q.K);
+    if (og) {
+      ogq_tiles(e, moffs, mperm, ot0, oc, orm, RK, sp.E, pgu.bm, og_map ? sp.K : 0);
+      ogq_tiles(e, moffs, mperm, ot1, oc.at(4), orm, RK, sp.E, pdn.bm, 0);
+    }
+    if (!og_map) {
+      e.k("moe_gather").buf(0, lin).buf(1, mperm).buf(2, xg).args(3, ga);
+      e.threads(S3(sp.L, RK), S3(256));
+    }
+    if (og) ogq_gemm(e, pgu, og_map ? lin : xg, w.gu.q.wq, w.gu.q.s, w.gu.q.b, ot0, oc, orm, gug, RK, sp.E, w.gu.q.N, w.gu.q.K, og_map);
+    else gqmm(g, e, xg, w.gu, gug, RK);
     HyEw s{RK, sp.I, 0, 2 * sp.I, sp.limit};
     e.k("hy_swiglu").buf(0, gug).buf(1, gug).buf(2, act).args(3, s);
     e.threads(S3(sp.I, RK), S3(256));
-    gqmm(g, e, act, w.dn, yg, RK);
+    if (og) ogq_gemm(e, pdn, act, w.dn.q.wq, w.dn.q.s, w.dn.q.b, ot1, oc.at(4), orm, yg, RK, sp.E, w.dn.q.N, w.dn.q.K, false);
+    else gqmm(g, e, act, w.dn, yg, RK);
     HyMoe a{R, sp.L, sp.E, sp.K, sp.I, sp.L, 0, 0, sp.scale, sp.limit};
     e.k("hy_comb_sorted").buf(0, yg).buf(1, rw).buf(2, minv).buf(3, accb).args(4, a);
     e.threads(S3(sp.L, R), S3(256));

@@ -7,6 +7,7 @@
 #include "glm5f.h"
 #include "core/config.h"
 #include "ops/gather.h"
+#include "ops/ogq.h"
 #include "ops/lmqa_decode.h"  // LatentMqaDecode (refactor P19a; Backend::latent_mqa once the P16 op factory lands)
 
 struct G5Seq { int slot, p0, r0, n; };
@@ -204,6 +205,9 @@ struct G5Engine {
   // input run in one phase of the concurrent encoder (no barrier between them), so the narrow ones overlap the wide ones.
   // Scheduling only: same kernels, same inputs, disjoint outputs, same bits. Off with QA8 (its scratch is shared).
   static int& pf_phases() { static int v = knob::i(KN::G5_PF_PHASES); return v; }
+  // MOE_OGQ (ogq-all, 26 Nov; default 0 here): 1 = the routed experts' gate / up / down on omg_gqmm (src/ops/ogq.h),
+  // 2 = also gate / up from the token rows in place (no moe_gather). Same bits as mlx_gqmm.
+  static int& ogq_level() { static int v = knob::i(KN::MOE_OGQ); return v; }
   BufRef moffs_;
   // G5_SKIP=a,b,...: leave out named parts of a step (timing only: the logits are garbage). kda, conv, attn, idx,
   // idxtop, experts, shared, bdpart / bdfin (the fused mHC boundary's launches), mmraw (indexer pool gate), router (m1);
@@ -350,6 +354,11 @@ struct G5Engine {
     const bool use_m1 = gpu_moe && m1cfg && R <= FR;  // P19b (G5_SKIP's experts / shared / router do not apply)
     BufRef moffs = sb((size_t)m.E * 4 + 16), mperm = sb((size_t)R * m.topk * 4), minv = sb((size_t)R * m.topk * 4);
     moffs_ = moffs;
+    // MOE_OGQ (sorted steps only): the tile lists (gate / up, down), their counts and the sorted row -> token row map
+    const bool og_any = sorted_moe && ogq_level() > 0;
+    BufRef ot0, ot1, oc, orm;  // (not drawn from the pool when off: the default path's scratch layout is unchanged)
+    if (og_any) ot0 = sb(ogq_list_bytes(R * m.topk, m.E)), ot1 = sb(ogq_list_bytes(R * m.topk, m.E)), oc = sb(16),
+                orm = sb((size_t)R * m.topk * 4);
     BufRef gt = sb((size_t)R * I * 2), up = sb((size_t)R * I * 2), act = sb((size_t)R * I * 2), sh = sb((size_t)R * D * 2),
            acc = sb((size_t)R * D * 4), ridx = sb((size_t)R * K * 4), rw = sb((size_t)R * K * 4),
            xg = sb((size_t)R * K * D * 2), yg = sb((size_t)R * K * D * 2), rows = sb((size_t)R * K * 4),
@@ -795,14 +804,32 @@ struct G5Engine {
           e.k("moe_sort").buf(0, ridx).buf(1, moffs).buf(2, mperm).buf(3, minv).args(4, sa);
           e.groups(S3(1), S3(1024));
           struct { int K, div; } ga{D, K};
+          // MOE_OGQ (ogq-all, default 0): oMLX's sorted gathered qmm (src/ops/ogq.h) for the three expert GEMMs; 2 =
+          // gate / up read the token rows in place (no moe_gather). Tile lists before any phase section.
+          const bool og = og_any && ogq_shape_ok(g.nax, y.sw_gate.q.bits, MI, D, E) &&
+                          ogq_shape_ok(g.nax, y.sw_up.q.bits, MI, D, E) && ogq_shape_ok(g.nax, y.sw_down.q.bits, D, MI, E);
+          const bool og_map = og && ogq_level() >= 2;
+          const OgqPlan pgu = ogq_plan(RK, E, D), pdn = ogq_plan(RK, E, MI);
+          if (og) {
+            ogq_tiles(e, moffs, mperm, ot0, oc, orm, RK, E, pgu.bm, og_map ? K : 0);
+            ogq_tiles(e, moffs, mperm, ot1, oc.at(4), orm, RK, E, pdn.bm, 0);
+          }
+          if (!og_map) {
           e.k("moe_gather").buf(0, xn).buf(1, mperm).buf(2, xg).args(3, ga);
           e.threads(S3(D, RK), S3(256));
+          }
           // G5_PF_PHASES=3 (opt-in probe): the shared expert's gate / up, SwiGLU and down each share a phase with the
           // routed experts' (separate scratch: gt / up / act / sh vs gg / ug / ag / yg); same kernels, same bits.
           const bool sh3 = pf_phases() >= 3 && e.conc && R >= 64 && !m.qa8_cap_rows && on("shared");
           if (sh3) e.phases_begin();
+          if (og) {
+            const BufRef& a = og_map ? xn : xg;
+            ogq_gemm(e, pgu, a, y.sw_gate.q.wq, y.sw_gate.q.s, y.sw_gate.q.b, ot0, oc, orm, gg, RK, E, MI, D, og_map);
+            ogq_gemm(e, pgu, a, y.sw_up.q.wq, y.sw_up.q.s, y.sw_up.q.b, ot0, oc, orm, ug, RK, E, MI, D, og_map);
+          } else {
           gqmm(e, xg, y.sw_gate, gg, RK);
           gqmm(e, xg, y.sw_up, ug, RK);
+          }
           if (sh3) { m.mm(e, xn, y.gate.q, gt, R); m.mm(e, xn, y.up.q, up, R); e.phases_end(); e.phases_begin(); }
           G5Args sw{RK, MI, 0, 0, 0, m.limit};
           e.k("g5_swiglu").buf(0, gg).buf(1, ug).buf(2, ag).args(3, sw);
@@ -813,7 +840,8 @@ struct G5Engine {
             e.threads(S3(y.gate.q.N, R), S3(256));
             e.phases_end(); e.phases_begin();
           }
-          gqmm(e, ag, y.sw_down, yg, RK);
+          if (og) ogq_gemm(e, pdn, ag, y.sw_down.q.wq, y.sw_down.q.s, y.sw_down.q.b, ot1, oc.at(4), orm, yg, RK, E, D, MI, false);
+          else gqmm(e, ag, y.sw_down, yg, RK);
           if (sh3) { m.mm(e, act, y.down.q, sh, R); e.phases_end(); }
           G5Args ca{R, D, K, 0, 0, 0};
           e.k("g5_comb_sorted").buf(0, yg).buf(1, rw).buf(2, minv).buf(3, sh).buf(4, r_).args(5, ca);
