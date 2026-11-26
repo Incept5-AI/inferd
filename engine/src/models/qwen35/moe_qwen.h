@@ -58,6 +58,53 @@ inline void Qwen35::gqmm(Enc& e, const BufRef& A, const MoeW& W, const BufRef& C
   e.groups(S3((W.N + 63) / 64, tiles), S3(tgs));
 }
 
+// MOE_OGQ (fn-decode §42): oMLX 0.8.2's sorted gathered qmm (kernels/moe/omg_gather.metal) for the routed experts of
+// a sorted step. Affine 4-bit group-64 experts with K and N multiples of 64 on a NAX GPU, E <= 1024 (moe_sort's limit).
+inline bool Qwen35::ogq_ok(const Layer& ly) const {
+  return moe_ogq > 0 && g.nax && ogq_rmap.buf && cfg.experts <= 1024 && ly.egu.bits == 4 && ly.edown.bits == 4 &&
+         ly.egu.K % 64 == 0 && ly.egu.N % 64 == 0 && ly.edown.K % 64 == 0 && ly.edown.N % 64 == 0 &&
+         ly.egu.N == 2 * ly.edown.K;
+}
+
+// One projection: the tile list (cut from moe_sort's offsets; epi 2 also writes the sorted row -> token row map), then
+// the matmul. which: 0 gate/up, 1 down (own tile list). epi: 0 plain [R, N]; 1 silu(gate) * up of the [gate; up] rows,
+// [R, N / 2], A sorted; 2 as 1 with A the T token rows read through the row map. Plan: oMLX's _plan (mean rows per
+// expert and K; measured by oMLX on M5 Ultra).
+inline void Qwen35::ogq(Enc& e, const BufRef& A, const MoeW& W, const BufRef& C, int R, int T, int which, int epi) {
+  (void)T;
+  const int K = W.K, N = W.N, E = W.E;
+  const double per = (double)R / std::max(1, E);
+  int sched, bm, bk = 64, gx = 32, pad = 0;  // sched 1 = db, 0 = seg
+  if (per < 36 || (K < 1024 && per < 120)) sched = 1, bm = 64, gx = 0;
+  else if (K < 1024) sched = 0, bm = 96, bk = 128;
+  else if (per < 48) sched = 1, bm = 64;
+  else if (per < 96) sched = 1, bm = 96;
+  else sched = 0, bm = 128, bk = 128, pad = 8192;
+  const int ak = sched == 1 ? 1 : K % bk == 0;
+  const int max_tiles = (R + bm - 1) / bm + std::min(E, R);
+  struct { int R, E, mt, k; } tp{R, E, max_tiles, epi == 2 ? cfg.topk : 0};
+  const BufRef cnt = ogq_cnt.at((size_t)which * 4);
+  e.k(lin.pso(27, {bm}, [&] {
+        char nm[32];
+        snprintf(nm, sizeof nm, "omg_tiles_%d", bm);
+        return lin.named(nm);
+      }))
+      .buf(0, moffs).buf(1, mperm).buf(2, ogq_tiles[which]).buf(3, cnt).buf(4, ogq_rmap).args(5, tp);
+  e.groups(S3(1), S3(1024));
+  struct { int N, K; } nk{N, K};
+  e.k(lin.pso(28, {sched, bm, bk, gx, pad / 1024, ak, epi}, [&] {
+        char nm[64];
+        snprintf(nm, sizeof nm, "omg_gqmm_%c%d_k%d_x%d_p%d_a%d_e%d%s", sched ? 'd' : 's', bm, bk, gx, pad, ak, epi ? 1 : 0,
+                 epi == 2 ? "m" : "");
+        return lin.named(nm);
+      }))
+      .buf(0, A).buf(1, W.wq).buf(2, W.s).buf(3, W.b).buf(4, ogq_tiles[which]).buf(5, cnt).args(6, nk).buf(7, C)
+      .buf(8, ogq_rmap);
+  const int ncol = N / 64;
+  if (gx) e.groups(S3(gx, (max_tiles + gx - 1) / gx * ncol), S3(32, 2, bm / 32));
+  else e.groups(S3(ncol, max_tiles), S3(32, 2, bm / 32));
+}
+
 inline bool Qwen35::qa8g_route(const Layer& ly, int T) const {
   return moe_qa8 && lin.qa8_on > 0 && g.nax && !cfg.qwen4 && T >= moe_qa8_min && ly.egu.bits == 4 && ly.edown.bits == 4 &&
          cfg.hidden % 256 == 0 && cfg.moe_inter % 256 == 0 && cfg.experts <= 1024;
@@ -290,12 +337,24 @@ inline void Qwen35::encode_moe(Enc& e, const Layer& ly, int T) {
     return;
   }
   struct { int K, div; } ga{H, k};
+  if (ogq_ok(ly) && moe_ogq == 2) {  // MOE_OGQ=2: gate/up from the token rows in place, silu(gate) * up in its epilogue
+    ogq(e, xn, ly.egu, eact, R, T, 0, 2);
+    ogq(e, eact, ly.edown, edown_out, R, T, 1, 0);
+  } else if (ogq_ok(ly)) {  // MOE_OGQ=1: both projections on omg_gqmm, the gather and silu_mul as before
+    e.k("moe_gather").buf(0, xn).buf(1, mperm).buf(2, mxs).args(3, ga);
+    e.threads(S3(H, R), S3(256));
+    ogq(e, mxs, ly.egu, egu_out, R, T, 0, 0);
+    e.k("moe_silu_mul").buf(0, egu_out).buf(1, eact).args(2, ma);
+    e.threads(S3(cfg.moe_inter, R), S3(256));
+    ogq(e, eact, ly.edown, edown_out, R, T, 1, 0);
+  } else {
   e.k("moe_gather").buf(0, xn).buf(1, mperm).buf(2, mxs).args(3, ga);
   e.threads(S3(H, R), S3(256));
   gqmm(e, mxs, ly.egu, egu_out, R);
   e.k("moe_silu_mul").buf(0, egu_out).buf(1, eact).args(2, ma);
   e.threads(S3(cfg.moe_inter, R), S3(256));
   gqmm(e, eact, ly.edown, edown_out, R);
+  }
   e.k("moe_combine_sorted").buf(0, dst).buf(1, edown_out).buf(2, rw).buf(3, sh_out).buf(4, rsg).args(5, ca).buf(6, minv);
   e.threads(S3(H, T), S3(256));
   if (cfg.qwen4) hyper_inject(e, blk_out, T, moe_next);

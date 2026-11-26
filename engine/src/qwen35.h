@@ -122,6 +122,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     // MOE_QA8: an opt-in (21 Nov). GLM-5.3 takes it from GLM_A8 unless the user sets it (a preset's 0 does not count).
     if (cfg.glm && !knob::user_set(KN::MOE_QA8)) { moe_qa8 = glm_a8; knob::note(KN::MOE_QA8, moe_qa8, !knob::set(KN::MOE_QA8)); }
     else moe_qa8 = knob::i(KN::MOE_QA8);
+    moe_ogq = knob::i(KN::MOE_OGQ);
     moe_qa8_min = knob::i(KN::MOE_QA8_MIN);
     moe_qa8_wm = knob::i(KN::MOE_QA8_WM), moe_qa8_wn = knob::i(KN::MOE_QA8_WN);
   }
@@ -409,6 +410,11 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
       mperm = g.alloc(R * 4);
       minv = g.alloc(R * 4);
       mxs = g.alloc(R * H * 2);
+      if (knob::i(KN::MOE_OGQ)) {  // MOE_OGQ: tiles of >= 64 rows: R / 64 + E (+1) per list
+        for (auto& t : ogq_tiles) t = g.alloc((R / 64 + cfg.experts + 2) * 16);
+        ogq_cnt = g.alloc(16);
+        ogq_rmap = g.alloc(R * 4);
+      }
       if (cfg.topk <= 16) moe_act2 = g.alloc((size_t)8 * (cfg.topk + 1) * cfg.moe_inter * 2);
       // MOE_STATS=1: one plan per layer, so the unique-expert count of every layer's step can be read back (moe_uniq)
       moe_stats = knob::i(KN::MOE_STATS);
@@ -983,6 +989,10 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   // verify steps of >= 16 rows), instead of MLX's bf16 gathered qmm: a 1,024-row turn at 8k 386 -> 320 ms, 8 x 8
   // verify rows 67 -> 58 ms (M5 Pro). The four-launch path (<= 8 rows) is unchanged. MOE_QA8=0 off.
   int moe_qa8 = 1, moe_qa8_min = 9, moe_qa8_wm = 1, moe_qa8_wn = 2;  // knobs()
+  int moe_ogq = 0;  // MOE_OGQ (knobs())
+  BufRef ogq_tiles[2], ogq_cnt, ogq_rmap;  // MOE_OGQ: tile lists (gate/up, down), their counts, sorted row -> token row
+  void ogq(Enc& e, const BufRef& A, const MoeW& W, const BufRef& C, int R, int T, int which, int epi);
+  bool ogq_ok(const Layer& ly) const;
   bool qa8g_route(const Layer& ly, int T) const;
   // A: activations [rows, W.K] bf16 (GA: the T token rows, sorted row m reads token mperm[m] / topk); C: [R, W.N] sorted.
   void qa8g(Enc& e, const BufRef& A, int rows, const MoeW& W, const BufRef& C, int R, bool ga);

@@ -39,3 +39,16 @@ wheel, studio:~/.venvs/omlx082) on 2026-11-23, branch fn-decode2:
                          through the block table; qsa_select's selection; K from the arguments) and the output
                          (attn_combine's partial format in split 0, the other splits marked empty) instead of the
                          normalised bf16 store. The file carries a notice saying so (Apache-2.0 4(b)).
+
+Adapted from oMLX 0.8.2 (Apache License 2.0, as above; installed from its release wheel, studio:~/.venvs/omlx082) on
+2026-11-26, branch fn17:
+  kernels/moe/omg_gather.metal <- omlx/patches/m5_gather_qmm_nax.py: _MM_HEADER (namespace omlx_gqmm: Geo, AffineQ /
+                         Fp4Q, pair_row / loads_up, ActArgs, TileLoader, sub_step / sub_step_map, load_a_map, map_rows,
+                         gather_seg, gather_db, tile_of), verbatim, and the second half of _SCAN_HEADER's
+                         omlx_gqmm_tile_scan. Changed: store_act is inferd's moe_silu_mul arithmetic (bf16-rounded gate
+                         and up, g / (1 + exp(-g)) rounded, times up) instead of MLX's Sigmoid / Multiply functors; the
+                         tile list is cut from moe_sort's expert offsets (omg_tiles, which also writes the sorted row ->
+                         token row map) instead of scanning a sorted index array; entry points are Metal template kernels
+                         (omg_gqmm) for affine 4-bit group-64 bf16 operands; the host picks the configuration with oMLX's
+                         _plan rule (src/models/qwen35/moe_qwen.h, Qwen35::ogq). The file carries a notice saying so
+                         (Apache-2.0 4(b)).
