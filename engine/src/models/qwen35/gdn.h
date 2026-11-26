@@ -13,7 +13,11 @@ inline void Qwen35::encode_gdn(Enc& e, Layer& ly, int T, int S, const GdnArgs& g
   const BufRef& tx = direct ? tape_x[ly.idx] : tcopy ? tape_xs : conv_out;
   // Flash-Next prefill (FN_GDN_PF, rows per step from which; 0 off): the conv one thread per (channel, row) and
   // the recurrence with FN_GDN_R value rows per simdgroup (kernels/model/qwen4.metal; bit-identical outputs).
-  const bool fpf = (cfg.qwen4 || gdn_pf_all) && fn_gdn_pf > 0 && T >= fn_gdn_pf && cfg.ldk == 128 && cfg.ldv % (4 * fn_gdn_r) == 0;
+  // GDN_TREE_NOPF (q27-single 26 Nov): GDN_PF_ALL made a 16-node tree step (T = 16 >= FN_GDN_PF) run the prefill-path
+  // chain kernels over its tree rows as well; their outputs were all overwritten by the tree kernels below.
+  static const bool tree_nopf = knob::on(KN::GDN_TREE_NOPF);
+  const bool fpf = (cfg.qwen4 || gdn_pf_all) && fn_gdn_pf > 0 && T >= fn_gdn_pf && cfg.ldk == 128 && cfg.ldv % (4 * fn_gdn_r) == 0 &&
+                   !(tree_nopf && tree_only);
   // Token trees (TREE; never with Flash-Next): tree sequences have their own kernels below, the chain kernels see
   // them as empty (seq_len_g) and are not dispatched at all when every sequence is a tree (an empty dispatch still
   // costs a few us: ~400 of them were 1 ms of a tree cycle).
