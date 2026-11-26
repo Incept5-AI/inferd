@@ -404,6 +404,7 @@ constexpr double kBig = 1e18;
   X(SPEC_TUNE_CAP, Perf, None, Num, 0, "", 0, 1, "SPEC_TUNE=2: when > 0, probe only wider blocks, and only while the best block's tokens per cycle are at least this fraction of its length (0.9 measured; 0 = probe the stalest block)") \
   X(SPEC_TUNE_QDECAY, Perf, None, Num, 0.15, "", 0.001, 1, "SPEC_TUNE=3: per-step decay of the per-depth acceptance counts (0.15: ~7 steps of memory)") \
   X(SPEC_TUNE_WIDE, Perf, None, Flag, 0, "", 0, 1, "SPEC_TUNE=3: also offer blocks 12 / 16 while decoders x block fits the server's verify scratch (spec_rows_cap), not SPEC_WIDE_ROWS") \
+  X(SPEC_TUNE_WIDE_Q, Perf, None, Num, 0, "", 0, 1, "SPEC_TUNE_WIDE: offer blocks above 8 only while the pooled conditional draft acceptance is at least this (0 = always)") \
   X(SPEC_BLOCKS, Perf, None, Str, 0, "", -kBig, kBig, "fixed draft block per decoder count (overrides the tile-aware rule)") \
   X(SPEC_WIDE, Perf, None, Atoi, 4, "", -kBig, kBig, "above this many decoders the drafter block drops") \
   X(SPEC_WIDE_ROWS, Perf, None, Int, 32, "", 1, 1 << 16, "verify rows per wide step") \

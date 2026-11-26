@@ -488,6 +488,7 @@ struct Scheduler {
     // (Scheduler::spec_rows_cap), instead of SPEC_WIDE_ROWS (32 rows): quick64's follow-up rounds accept ~99% of 7 drafts.
     double qdecay = knob::strictf(KN::SPEC_TUNE_QDECAY);
     bool wide3 = knob::on(KN::SPEC_TUNE_WIDE);
+    double wide_q = knob::strictf(KN::SPEC_TUNE_WIDE_Q);
     double qh[kMaxBlock] = {}, qn[kMaxBlock] = {};  // depth k = 1..kMaxBlock-1: decayed accepted / reached
     struct Cost { double t[kC] = {}; int n[kC] = {}; uint64_t last[kC] = {}; uint64_t steps = 0, last_probe = 0; };
     std::unordered_map<int, Cost> costs;  // key: exact decoders * 8 + context bucket
@@ -2245,7 +2246,9 @@ struct Scheduler {
         if (r.decoding() && r.spec_ok) ctx += r.computed;
       tune_key = BlockTuner::key(n_dec, ctx / n_dec);
       int maxL = max_block_for(n_dec);
-      if (tuner.mode == 3 && tuner.wide3) {  // SPEC_TUNE_WIDE: blocks up to the verify scratch the server sized
+      // SPEC_TUNE_WIDE: blocks up to the verify scratch the server sized, while the pooled draft acceptance is at least
+      // SPEC_TUNE_WIDE_Q (12 / 16 pay only near 0.95+; below that their probes and near-tie picks cost round 1)
+      if (tuner.mode == 3 && tuner.wide3 && tuner.qbar() >= tuner.wide_q) {
         maxL = d->block;
         while (maxL > 8 && n_dec * (maxL <= 12 ? 12 : 16) > d->max_rows) maxL = maxL > 12 ? 12 : 8;
       }
