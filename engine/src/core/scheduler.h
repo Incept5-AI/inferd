@@ -470,6 +470,100 @@ struct Scheduler {
       return oldest >= 0 ? oldest : best;
     }
     std::unordered_map<int, Cell> cells;
+    // SPEC_TUNE=3 (q27-gap3 26 Nov, opt-in, host-only): "model" mode, acceptance decoupled from cost. Mode 2's per-block
+    // tokens-per-ms EWMA mixes the two: one step's committed tokens are noisy (8 agents on similar text accept together)
+    // and a block measured once during a hard stretch keeps its low rate, so the 27B at 8 x 16k (M5 Pro) ran block 4 / 5
+    // for most of round 1 although block 8 was 10-28% cheaper per committed token (q27-m5pro-gap Session 4f). Here:
+    // - Cost: the measured wall ms of a decode-only step per candidate, per cell of EXACT decoders x context bucket (the
+    //   step's rows decide its GEMM tiles: at 8 decoders block 5 = 40 rows costs ~1.37x block 4 and ~0.95x block 8).
+    //   Costs are steady, so few samples suffice; an unmeasured cell borrows the nearest decoder count's cost.
+    // - Acceptance: per draft depth k, P(draft k accepted | drafts 1..k-1 accepted), from every greedy cycle, decayed
+    //   by SPEC_TUNE_QDECAY per step. A depth not verified lately (deeper than the current block) shrinks to the pooled
+    //   rate of the depths that were (weight 4 cycles), so E(L) for a wider block follows the text instead of staying
+    //   at an old value (mode 1's lock-in: block 4 at 4.00 / 4 per cycle with depths 4-7 frozen low).
+    // - Choice: the best E(L) / T(L). An unmeasured candidate is probed when its score with an optimistic cost (the
+    //   costliest narrower block's) beats the best; every 2 x SPEC_TUNE_PROBE steps a candidate within 10% of the best
+    //   whose cost is 32+ steps old (or borrowed) is re-measured.
+    // SPEC_TUNE_WIDE=1 also offers blocks 12 / 16 while decoders x block fits the verify scratch the server sized
+    // (Scheduler::spec_rows_cap), instead of SPEC_WIDE_ROWS (32 rows): quick64's follow-up rounds accept ~99% of 7 drafts.
+    double qdecay = knob::strictf(KN::SPEC_TUNE_QDECAY);
+    bool wide3 = knob::on(KN::SPEC_TUNE_WIDE);
+    double qh[kMaxBlock] = {}, qn[kMaxBlock] = {};  // depth k = 1..kMaxBlock-1: decayed accepted / reached
+    struct Cost { double t[kC] = {}; int n[kC] = {}; uint64_t last[kC] = {}; uint64_t steps = 0, last_probe = 0; };
+    std::unordered_map<int, Cost> costs;  // key: exact decoders * 8 + context bucket
+    int ck_last = -1;
+    static int ckey(int n_dec, int k) { return std::min(n_dec, 1 << 12) * 8 + k % 8; }
+    void observe(int L, int c) {  // one greedy cycle of block L committed c tokens (c - 1 drafts accepted)
+      for (int k = 1; k < L && k < kMaxBlock; k++) {
+        qn[k] += 1;
+        if (k <= c - 1) qh[k] += 1;
+        else break;
+      }
+    }
+    double qbar() const {  // pooled conditional acceptance (prior 0.75 at weight 4)
+      double h = 3, n = 4;
+      for (int k = 1; k < kMaxBlock; k++) h += qh[k], n += qn[k];
+      return h / n;
+    }
+    double expect3(int L) const {
+      const double qb = qbar();
+      double e = 1, p = 1;
+      for (int k = 1; k < L && k < kMaxBlock; k++) e += p *= (qh[k] + 4 * qb) / (qn[k] + 4);
+      return e;
+    }
+    // Step ms of candidate i in cost cell key: 1 = measured here, 2 = borrowed from the nearest decoder count, 0 = none.
+    int cost3(int key, int i, double& t) const {
+      if (auto it = costs.find(key); it != costs.end() && it->second.n[i] > 0) return t = it->second.t[i], 1;
+      const int nd = key / 8, cb = key % 8;
+      for (int dd = 1; dd <= 64; dd++)
+        for (int s : {-1, 1}) {
+          const int m = nd + s * dd;
+          if (m < 1) continue;
+          if (auto it = costs.find(m * 8 + cb); it != costs.end() && it->second.n[i] > 0) return t = it->second.t[i], 2;
+        }
+      return 0;
+    }
+    int choose3(int key, int maxL, int dflt) {
+      for (int k = 1; k < kMaxBlock; k++) qh[k] *= 1 - qdecay, qn[k] *= 1 - qdecay;
+      ck_last = key;
+      Cost& c = costs[key];
+      c.steps++;
+      double T[kC] = {}, S[kC] = {};
+      int src[kC] = {}, best = -1;
+      for (int i = 0; i < kC; i++) {
+        if (cand[i] > maxL) continue;
+        src[i] = cost3(key, i, T[i]);
+        if (src[i]) {
+          S[i] = expect3(cand[i]) / T[i];
+          if (best < 0 || S[i] > S[best]) best = i;
+        }
+      }
+      if (best < 0) {
+        for (int i = 0; i < kC; i++) if (cand[i] == dflt) return i;
+        return 0;
+      }
+      if (c.steps - c.last_probe >= 2) {  // unmeasured candidates: probe one whose optimistic score beats the best
+        int pi = -1;
+        double ps = S[best];
+        for (int i = 0; i < kC; i++) {
+          if (cand[i] > maxL || src[i]) continue;
+          double tl = 0;
+          for (int j = 0; j < i; j++) if (src[j] && cand[j] <= maxL) tl = std::max(tl, T[j]);
+          const double so = tl > 0 ? expect3(cand[i]) / tl : 1e30;
+          if (so > ps) pi = i, ps = so;
+        }
+        if (pi >= 0) return c.last_probe = c.steps, pi;
+      }
+      const int every = 2 * std::max(1, probe_every);
+      if (c.steps % every == 0) {  // re-measure a close contender whose cost is borrowed or 32+ steps old
+        int pi = -1;
+        for (int i = 0; i < kC; i++)
+          if (i != best && src[i] && S[i] >= 0.9 * S[best] && (src[i] == 2 || c.steps - c.last[i] >= 32) &&
+              (pi < 0 || S[i] > S[pi])) pi = i;
+        if (pi >= 0) return c.last_probe = c.steps, pi;
+      }
+      return best;
+    }
     static int key(int n_dec, double ctx) {
       const int nb = n_dec <= 2 ? n_dec : n_dec <= 4 ? 4 : n_dec <= 6 ? 6 : n_dec <= 8 ? 8 : n_dec <= 12 ? 12 :
                      n_dec <= 16 ? 16 : n_dec <= 24 ? 24 : n_dec <= 32 ? 32 : 64;
@@ -487,6 +581,7 @@ struct Scheduler {
     int choose(int k, int n_dec, int maxL, int dflt) {
       Cell& c = cells[k];
       c.steps++;
+      if (mode == 3) return choose3(ckey(n_dec, k), maxL, dflt);
       if (mode == 2) {
         bool any = false;
         for (int i = 0; i < kC; i++) any |= c.nr[i] > 0;
@@ -520,12 +615,19 @@ struct Scheduler {
       return best < 0 ? 0 : best;
     }
     void accepted(int L, int c) {  // one greedy cycle of block L committed c tokens
+      if (mode == 3) observe(L, c);
       for (int k = 1; k < L; k++) {
         trials[k] = trials[k] * 0.999 + 1;
         hits[k] = hits[k] * 0.999 + (c - 1 >= k);
       }
     }
     void timed(int k, int i, double ms, double tokens = 0, int cycles = 0) {
+      if (mode == 3 && ck_last >= 0 && ms > 0) {  // SPEC_TUNE=3: step cost per exact-decoder cell
+        Cost& q = costs[ck_last];
+        q.t[i] = q.n[i] ? (1 - alpha) * q.t[i] + alpha * ms : ms;
+        q.n[i]++;
+        q.last[i] = q.steps;
+      }
       Cell& c = cells[k];
       if (cycles > 0) {  // tokens per cycle at this block (EMA 0.2, as measured in q27-gap 91c96af)
         const double y = tokens / cycles;
@@ -2138,7 +2240,12 @@ struct Scheduler {
       for (auto& r : running)
         if (r.decoding() && r.spec_ok) ctx += r.computed;
       tune_key = BlockTuner::key(n_dec, ctx / n_dec);
-      tune_i = tuner.choose(tune_key, n_dec, max_block_for(n_dec), L);
+      int maxL = max_block_for(n_dec);
+      if (tuner.mode == 3 && tuner.wide3) {  // SPEC_TUNE_WIDE: blocks up to the verify scratch the server sized
+        maxL = d->block;
+        while (maxL > 8 && n_dec * (maxL <= 12 ? 12 : 16) > d->max_rows) maxL = maxL > 12 ? 12 : 8;
+      }
+      tune_i = tuner.choose(tune_key, n_dec, maxL, L);
       L = std::min(d->block, tuner.cand[tune_i]);
     }
     // Guard: chain blocks within the verify scratch (core::SpecSizing::cap already covers the policy; SPEC_BLOCKS may not)
@@ -2749,6 +2856,17 @@ struct Scheduler {
         double cyc = 0;  // SPEC_TUNE=2: this step's committed tokens
         for (size_t j = 0; j < who.size(); j++) cyc += step_res.commit[j];
         tuner.timed(tune_key, tune_i, ms, cyc, (int)who.size());
+        if (tuner.mode == 3 && (debug || adm_log) && tuner.costs[tuner.ck_last].steps % 16 == 0) {
+          const int ck = tuner.ck_last;
+          fprintf(stderr, "tuner3: %d decoders, ctx bucket %d, step %llu: q %.3f, block E/ms(src)", n_dec, ck % 8,
+                  (unsigned long long)tuner.costs[ck].steps, tuner.qbar());
+          for (int i = 0; i < BlockTuner::kC; i++) {
+            double t = 0;
+            const int s = tuner.cost3(ck, i, t);
+            fprintf(stderr, " %d:%.2f/%.0f(%c)", tuner.cand[i], tuner.expect3(tuner.cand[i]), t, "-mb"[s]);
+          }
+          fprintf(stderr, "; ran %d, %.0f ms, %.0f tokens\n", tuner.cand[tune_i], ms, cyc);
+        }
         if (debug && tuner.cells[tune_key].steps % 64 == 0) {
           auto& c = tuner.cells[tune_key];
           const int* tc = tuner.cand;
