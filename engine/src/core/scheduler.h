@@ -1037,6 +1037,9 @@ struct Scheduler {
   // (the drafter's context ring is copied from the sequence's slot at the next step's start: drafts only), else it
   // goes back. The state is the replay's own, so no output changes. Greedy, grammar-free chains and token trees.
   bool snap_capture = knob::i(KN::SNAP_CAPTURE) > 0;
+  // SNAP_CAPTURE_GAP (q27-gap2): capture spacing; default SNAP_GEN / 2 (a boundary 32 tokens past the last snapshot was
+  // skipped, so a follow-up re-read up to 64 rows more than its new text: 8 x 16k rounds 2-3 resumed 32-64 rows short).
+  int cap_gap = knob::i(KN::SNAP_CAPTURE_GAP) > 0 ? (knob::i(KN::SNAP_CAPTURE_GAP) + KV_BLOCK - 1) / KV_BLOCK * KV_BLOCK : snap_gen / 2;
   std::vector<std::pair<int, int>> cap_dcopy;  // drafter-only ring copies (src slot, dst slot) for the next step
   uint64_t stat_cap_armed = 0, stat_cap_taken = 0, stat_cap_missed = 0, stat_cap_noslot = 0;
   uint64_t stat_cap_check_same = 0, stat_cap_check_diff = 0;  // SNAP_CAPTURE_CHECK
@@ -2335,7 +2338,7 @@ struct Scheduler {
         Seq& s = running[who[j]];
         if (!work[j].spec || !s.req.gen_snap || s.req.temperature > 0 || s.req.grammar || s.req.no_cache) continue;
         const int b = (s.computed / KV_BLOCK + 1) * KV_BLOCK, k = b - s.computed;
-        if (k >= work[j].n || b - s.last_snap < snap_gen / 2) continue;  // a block ending on b: SNAP_GEN's snap_due
+        if (k >= work[j].n || b - s.last_snap < cap_gap) continue;  // a block ending on b: SNAP_GEN's snap_due (cap_gap)
         static const int cap_shift0 = knob::i(KN::SNAP_CAPTURE_SHIFT);
         if (k + cap_shift0 < 1) continue;  // the negative control needs a row to store after
         if (free_slots.empty() && !evict(0, 1, -1, /*opportunistic=*/true)) { stat_cap_noslot++; continue; }

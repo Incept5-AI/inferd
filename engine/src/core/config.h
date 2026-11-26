@@ -433,6 +433,7 @@ constexpr double kBig = 1e18;
   X(SPILL_ASYNC, Perf, None, Atoi, 0, "", 0, 1, "SSD tier: file writes on a writer thread (the state slot copied to host memory, KV blocks pinned until written; restores and drops wait for the writer). Host-only, same bits (q27-gap 25 Nov; opt-in)") \
   X(SPILL_ASYNC_MAX, Perf, None, Atoi, 16, "", 1, 1 << 16, "SPILL_ASYNC: queued writes before a spill waits for the writer (each holds the state slot's copy in host memory)") \
   X(SNAP_CAPTURE, Perf, None, Atoi, 0, "", 0, 1, "decode snapshots at the block boundary a verify block commits across: the GDN replay writes the state there into a reserved slot (q27-gap, 25 Nov; opt-in; the stored state is the replay's own, so outputs do not change; chains and token trees, Qwen3.5-class targets)") \
+  X(SNAP_CAPTURE_GAP, Perf, None, Atoi, 0, "0 (= SNAP_GEN / 2, as before)", 0, 1 << 20, "SNAP_CAPTURE: least distance in tokens from a sequence's last snapshot to the boundary a capture is armed at (rounded up to whole KV blocks; 0 = SNAP_GEN / 2). 32 arms every block boundary, so a follow-up resumes at the last one its common prefix covers (q27-gap2 26 Nov; host-only: resume points move, as with SNAP_CAPTURE itself)") \
   X(PIN_MAX_SLOTS, Perf, None, Int, 0, "max(1, (slots - max_running) / 2)", 0, 1 << 24, "pinned snapshot slots") \
   X(PIN_MAX_FRAC, Perf, None, Num, 0.5, "", 0, 1, "pinned fraction of the KV pool") \
   X(ANE_MIN_ROWS, Perf, None, Atoi, 1024, "", -kBig, kBig, "ANE split from this many rows") \
