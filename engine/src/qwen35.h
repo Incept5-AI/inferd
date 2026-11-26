@@ -127,6 +127,14 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     else moe_qa8 = knob::i(KN::MOE_QA8);
     moe_ogq = knob::i(KN::MOE_OGQ, ogq_default());  // Flash-Next: 2 by default (26 Nov, same bits); other MoE targets 0
     moe_qa8_min = knob::i(KN::MOE_QA8_MIN);
+    if (!cfg.qwen4 && knob::is_server()) {  // GDN_TREE_NOPF (default 1 since 26 Nov, identical bits): print the resolved value
+      static bool said_nopf = false;
+      if (!said_nopf) {
+        said_nopf = true;
+        fprintf(stderr, "inferd: GDN_TREE_NOPF=%d (%s): token-tree steps %s the GDN prefill-path kernels\n", knob::on(KN::GDN_TREE_NOPF) ? 1 : 0,
+                knob::set(KN::GDN_TREE_NOPF) ? "set explicitly" : "default", knob::on(KN::GDN_TREE_NOPF) ? "skip" : "also run");
+      }
+    }
     moe_qa8_wm = knob::i(KN::MOE_QA8_WM), moe_qa8_wn = knob::i(KN::MOE_QA8_WN);
   }
   int moe_router_gemm = 64;

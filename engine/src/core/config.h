@@ -414,7 +414,7 @@ constexpr double kBig = 1e18;
   X(SPEC_FILL, Perf, None, Int, 0, "8 without NAX with SG_TILES, else 0", 0, 16, "no-NAX: spare tile rows as extra verify rows") \
   X(TREE, Perf, None, Int, 16, "16; 0 or 8 by drafter (when unset)", 0, 32, "token-tree verification nodes (single greedy stream)") \
   X(TREE_SEQS, Perf, None, Int, 1, "", 0, 1 << 16, "sequences that may use trees") \
-  X(GDN_TREE_NOPF, Perf, None, Flag, 0, "", 0, 1, "token trees: a step whose sequences are all trees does not take the GDN prefill path (GDN_PF_ALL at >= FN_GDN_PF rows: a 16-node tree step also ran gdn_conv_pf / gdn_conv_pf_state / gdn_step_r over its rows as a chain, every output then overwritten by the tree kernels); same bits; q27-single 26 Nov") \
+  X(GDN_TREE_NOPF, Perf, None, Flag, 1, "", 0, 1, "default 1 since 26 Nov (main; identical bits). token trees: a step whose sequences are all trees does not take the GDN prefill path (GDN_PF_ALL at >= FN_GDN_PF rows: a 16-node tree step also ran gdn_conv_pf / gdn_conv_pf_state / gdn_step_r over its rows as a chain, every output then overwritten by the tree kernels); same bits; q27-single 26 Nov") \
   X(TREE_KIDS, Perf, None, Atoi, 4, "", -kBig, kBig, "tree: alternatives per node") \
   X(TREE_DEPTH, Perf, None, Atoi, 15, "", -kBig, kBig, "tree: maximum depth") \
   X(TREE_TEMP, Perf, None, Atof, 1.5, "", -kBig, kBig, "tree: selector softmax temperature") \
