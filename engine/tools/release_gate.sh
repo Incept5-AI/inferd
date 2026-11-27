@@ -61,7 +61,7 @@ step "host: weights" ./build/weights_test
 step "host: GEMM route table = the pre-P12 routing" ./build/route_test
 step "gpu: speculative sampler = the sampling contract" ./build/spec_sample_test
 step "gpu: sorted-MoE chain (moe_sort, moe_gather, gathered qmm routed on this GPU) = fp64" ./build/gqmm_test
-for t in test_hardening test_structured test_tools test_stream test_image_decode test_vision; do
+for t in test_hardening test_structured test_tools test_stream test_image_decode test_vision test_served_name; do
   step "front end: $t" zsh -c "cd frontend && $PY $t.py"
 done
 # The thinking switch against this checkpoint's own chat template (IDEAS #95; the miniature families run in every case).

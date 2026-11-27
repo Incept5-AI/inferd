@@ -1,6 +1,6 @@
 # OpenAI-compatible HTTP front end for inferd (the native engine).
 # Handles chat templating and tokenization, streams tokens back as SSE; inferd does all model work.
-#   python serve.py --model <dir> --socket <run dir>/inferd.sock --port 8300 [--name qwen3.8-27b] (run.sh starts both)
+#   python serve.py --model <dir> --socket <run dir>/inferd.sock --port 8300 [--name <id>; default from config.json] (run.sh starts both)
 import argparse, array, asyncio, base64, collections, contextlib, glob, hmac, ipaddress, itertools, json, math, os, re
 import contextvars, stat, sys, threading, time, uuid
 
@@ -43,12 +43,15 @@ ap.add_argument("--model", required=True)
 ap.add_argument("--socket", default="/tmp/inferd.sock", help="inferd's Unix socket (run.sh: an owner-only directory)")
 ap.add_argument("--host", default="127.0.0.1", help="anything but loopback requires INFERD_API_KEY")
 ap.add_argument("--port", type=int, default=8300)
-ap.add_argument("--name", default="qwen3.8-27b",
-                help="served model name(s), comma-separated (vLLM's --served-model-name): the first is the id")
+ap.add_argument("--name", default=None,
+                help="served model name(s), comma-separated (vLLM's --served-model-name): the first is the id; "
+                     "default: the checkpoint's canonical id from config.json (profiles.served_name)")
 ap.add_argument("--max-model-len", type=int, default=int(os.environ.get("INFERD_MAX_MODEL_LEN") or 0),
                 help="the engine's context cap (run.sh: INFERD_MAX_MODEL_LEN); 0: unknown")
 args = ap.parse_args()
-SERVED = [n.strip() for n in args.name.split(",") if n.strip()] or ["qwen3.8-27b"]
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # run with -I (run.sh): our own profiles/
+import profiles  # noqa: E402
+SERVED = [n.strip() for n in (args.name or "").split(",") if n.strip()] or [profiles.served_name(args.model)]
 args.name = SERVED[0]
 def _version():
     """GET /version: a release tarball's build/BUILD-INFO "version" line, else this checkout's release."""

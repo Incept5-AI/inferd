@@ -61,7 +61,8 @@ for b in qdump inv_dump spec_gtest; do [[ -x build/$b ]] && cp -p build/$b $D/bu
 mkdir -p $D/tools/corpus && cp -p ../docs/ARCHITECTURE.md ../docs/RESULTS.md ../docs/EXPERIMENTS.md $D/tools/corpus/  # ref_logits.py's long prompts
 cp -p frontend/serve.py frontend/structured.py frontend/vision.py frontend/image_decode.py $D/frontend/
 cp -p frontend/test_hardening.py frontend/test_structured.py frontend/test_tools.py frontend/test_stream.py \
-  frontend/test_image_decode.py frontend/test_vision.py $D/frontend/  # run by release_gate.sh
+  frontend/test_image_decode.py frontend/test_vision.py frontend/test_served_name.py $D/frontend/  # run by release_gate.sh
+mkdir -p $D/frontend/profiles && cp -p frontend/profiles/*.py $D/frontend/profiles/  # serve.py imports profiles (served_name, Inkling)
 cp -p ../LICENSE $D/LICENSE
 cp -p third_party/mlx/LICENSE third_party/mlx/README $D/third_party/mlx/
 {
