@@ -102,7 +102,7 @@ struct InkDepth {
 // by drafting requests and depth). Rows are added greedily by the largest marginal expected token (optimal for a cost
 // that depends on R only) and the best E / T seen is kept. Every 8th step probes one row past the best.
 struct InkJoint {
-  static constexpr int NR = 17, KM = 7;  // R up to 16 rows (INK_SPEC_ROWS <= 16; was 9: R > 8 would index past the tables)
+  static constexpr int NR = 65, KM = 7;  // R up to 64 rows (INK_SPEC_ROWS <= 64; was 9: R > 8 would index past the tables)
   double st[NR][NR] = {}, sn[NR][NR] = {};  // decode-only step time [nd][R]
   double dt[NR][KM + 1] = {}, dn[NR][KM + 1] = {};  // drafter pass [requests][depth]
   int nstep = 0;
