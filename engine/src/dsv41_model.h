@@ -791,7 +791,7 @@ struct Dsv41 {
           replay_rows = std::max(c.window, rp == 1 ? c.window : rp);
           cone_rows = std::min(cone_rows, replay_rows);
           fprintf(stderr, "deepseek_v41: DS_REPLAY: decoder SWA bounded replay of %d rows (approximate; window cut at the replay start)\n", cone_rows);
-        }
+        } else fprintf(stderr, "deepseek_v41: DS_REPLAY=0: exact cone of %d decoder rows (bounded replay is in `fast`)\n", cone_rows);
         cone_ring = (cone_rows + 31) / 32 * 32;
         if (!st2.buf) { st2 = B(R * 4 * H * 2); mixA2 = B(R * 24 * 4); xn2 = B(R * H * 2); posb2 = B(R * 4); rowsel = B(R * 4); }
         mixF2 = B(R * 24 * 4);

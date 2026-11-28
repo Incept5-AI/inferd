@@ -1,6 +1,6 @@
 # inferd knobs
 
-Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 623 knobs: 67 same-bits, 112 bit-changing, 209 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 102 experimental, 133 tooling.
+Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 624 knobs: 67 same-bits, 113 bit-changing, 209 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 102 experimental, 133 tooling.
 
 Values are those after the preset layer and before any model rule; `*` = the default has a model / machine / launch rule (see the doc). `--knobs` (or `INFERD_KNOBS=1`) prints the same table from a binary; `--print-config` prints the values a loaded server resolved.
 
@@ -18,10 +18,11 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `MOE_QA8` | 0 | 0 | 1 | 0 | bit-changing | qwen moe, flash-next | OPT-IN: int8 activations for routed experts (QA8G) from MOE_QA8_MIN rows (needs QA8 on). Cost: 35B dKL +0.0004 / +0.0019, not significant (Studio P0) |
 | `ANE_UNITS` | 0 | 0 | -1 | -2 | bit-changing | qwen dense | OPT-IN since 21 Nov: FFN units split onto the Neural Engine during prefill (fp16 there, rotated W8A8): N units, -2 = the `ane` preset's rule (27B: 32 on <= 12-core NAX GPUs, else 0), -1 = the old machine rule (26 on M4 /... |
 | `INK_W8` | 0 | 2 | 0* | 0 | bit-changing | inkling | Inkling 2 Mini: 8-bit copies (symmetric int8, half scale per 64) for decode / verify steps: 1 attention projections, 2 head, 3 both. M6 B=1 2k decode 23.4 -> 25.0 tok/s with 2 (`fast`), 30.9 with 3 (16k 21.4 -> 22.7 / 27... |
+| `DS_REPLAY` | 0 | 1 | 0* | 0 | bit-changing | deepseek | DeepSeek V4.1: decoder SWA bounded replay (arXiv 2609.19969 sec. 3.2.2; Pico CED), in `fast`: with DS_CONE, a prompt end that adds >= N rows (1 = the window, 128) runs the decoder half (layers 20..39) on its last N rows ... |
 | `FN_ATTN_P16` | 0 | 0 | 1 | 0 | bit-changing | flash-next | Flash-Next attn_fn (decode / verify rows, QSA tiles): bf16 P instead of the hi/lo split (PPrec HiLo, the exact default since 22 Nov); on in `legacy` |
 | `FN_ROUTER_BF16` | 0 | 0 | 1 | 0 | bit-changing | flash-next | Flash-Next prefill (>= FN_ROUTER_GEMM rows): bf16 router logits (the bf16 GEMM) instead of fp32 (split-K GEMM, fp32 out, as decode); on in `legacy` |
 
-## correctness (112)
+## correctness (113)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -73,6 +74,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `DS_A8` | bit-changing | deepseek | 0 | 0 | 0 | 0 | OPT-IN, DeepSeek V4.1: int8-activation expert GEMMs from this many rows (0 off; measured at 256). Cost: KL level with exact on the 7-position P0 set (9.3e-4 vs 9.9e-4 mean, one prompt); gain: served prefill +11-13% (with DS_A8D) |
 | `DS_A8D` | bit-changing | deepseek | 0 | 0 | 0 | 0 | OPT-IN, DeepSeek V4.1: int8 activations for the down projection too, from this many rows (measured at 256 with DS_A8) |
 | `DS_CED` | bit-changing | deepseek | 0 | 0 | 0 | 0 | DeepSeek V4.1: compressed-cache prefill (CED; never cacheable). A separate named option: not in `fast` |
+| `DS_REPLAY` | bit-changing | deepseek | 0* | 0 | 1 | 0* | DeepSeek V4.1: decoder SWA bounded replay (arXiv 2609.19969 sec. 3.2.2; Pico CED), in `fast`: with DS_CONE, a prompt end that adds >= N rows (1 = the window, 128) runs the decoder half (layers 20..39) on its last N rows only, each decoder layer's window cut at the replay start; shorter turns continu... |
 | `DS_ATTN_NAX` | bit-changing | deepseek | 0 | 0 | 0 | 0 | OPT-IN since 21 Nov (was 16): DeepSeek V4.1 NAX sparse attention (fp16 P) from this many rows (0 off). Cost not measured (PLAN §4 #15) |
 | `DS_ATTN_PLO` | bit-changing | deepseek | 0 | 0 | 0 | 0 | DeepSeek V4.1: hi/lo split of P in the NAX attention (closer to fp32) |
 | `DS_LMQA` | bit-changing | deepseek | 16 | 16 | 16 | 16 | DeepSeek V4.1: sequences with at most this many rows in a step attend through ops::LatentMqaDecode (split-K fp32, deterministic; window read in place); 0 = ds_attn3 |
@@ -400,7 +402,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `G5_SNAP_CHUNK` | bit-changing? | glm5f | 1 | 1 | 1 | 1 | glm5f_server: take a prompt's state snapshot at the START of its last prefill chunk, not at its end (IDEAS #91): a reply containing </think> makes GLM's template re-render the previous generation prompt's final </think> as <think>reasoning</think>, so the next turn diverges at the snapshot's last to... |
 | `INFERD_HOME` | same-bits | all | - | - | - | - | install directory: build/core.metallib is read from here (default .) |
 | `INFERD_NOCACHE` | same-bits | all | 1 | 1 | 1 | 1 | read the checkpoint past the file cache (aligned reads); 0 caches (warns when > 25% of RAM or > 50% of free memory) |
-| `INFERD_PRESET` | same-bits | all | - | - | - | - | quality preset: exact (the default), fast (exact + KV8 + ATTN_IQ), ane (exact + the 32-unit Neural Engine FFN split in prefill, an approximation) or legacy (the pre-21-Nov defaults, comparisons only) |
+| `INFERD_PRESET` | same-bits | all | - | - | - | - | quality preset: exact (the default), fast (exact + KV8 + ATTN_IQ; Inkling INK_W8=2; DeepSeek DS_REPLAY=1), ane (exact + the 32-unit Neural Engine FFN split in prefill, an approximation) or legacy (the pre-21-Nov defaults, comparisons only) |
 | `INFERD_MAX_LINE_MIB` | same-bits | all | 0* | 0* | 0* | 0* | largest request line (MiB) [default: a max_ctx prompt as image rows when there is a tower, 64..4096] |
 | `INFERD_INBOX_MIB` | same-bits | all | 0* | 0* | 0* | 0* | bytes queued from one client (MiB) [default: max(512, INFERD_MAX_LINE_MIB's default)] |
 | `INFERD_OUT_MIB` | same-bits | all | 64 | 64 | 64 | 64 | bytes queued to one client before it is dropped (MiB) |

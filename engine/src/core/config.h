@@ -22,7 +22,7 @@
 // the doc. Checked at compile time (act_qat_ok below) and by build/registry_test.
 //
 // Presets: a preset is a layer under the environment. `exact` (the default since 21 Nov) turns every Approx option off;
-// `fast` is exact + KV8 + ATTN_IQ, the options with no measurable cost; `legacy` reproduces the pre-21-Nov defaults
+// `fast` is exact + KV8 + ATTN_IQ, the options with no measurable cost (plus INK_W8=2 and DeepSeek's DS_REPLAY, each KL-gated); `legacy` reproduces the pre-21-Nov defaults
 // for comparisons. Every int8-activation path is a named opt-in in no preset. Select with --preset NAME or
 // INFERD_PRESET; it is applied in init() by setting the preset's knobs in the environment where the environment does
 // not already set them (so an explicit knob always wins over the preset).
@@ -170,7 +170,7 @@ constexpr double kBig = 1e18;
   X(DS_A8, Correctness, Approx, Atoi, 0, "", 0, 1 << 20, "OPT-IN, DeepSeek V4.1: int8-activation expert GEMMs from this many rows (0 off; measured at 256). Cost: KL level with exact on the 7-position P0 set (9.3e-4 vs 9.9e-4 mean, one prompt); gain: served prefill +11-13% (with DS_A8D)") \
   X(DS_A8D, Correctness, Approx, Atoi, 0, "", 0, 1 << 20, "OPT-IN, DeepSeek V4.1: int8 activations for the down projection too, from this many rows (measured at 256 with DS_A8)") \
   X(DS_CED, Correctness, Approx, Atoi, 0, "", 0, 1 << 20, "DeepSeek V4.1: compressed-cache prefill (CED; never cacheable). A separate named option: not in `fast`") \
-  X(DS_REPLAY, Correctness, Approx, Atoi, 0, "", 0, 1 << 16, "OPT-IN, DeepSeek V4.1: decoder SWA bounded replay (arXiv 2609.19969 sec. 3.2.2; Pico ced.md): with DS_CONE, a prompt end that adds >= N rows (1 = the window, 128) runs the decoder half (layers 20..39) on its last N rows only, with every decoder layer's window cut at the replay start; turns adding fewer rows continue exactly from the decoder rings. Not exact (decoder SWA KV of layers 21..39 approximate; the model was post-trained with it). Cost / gain: results/ds-replay-2026-11-28") \
+  X(DS_REPLAY, Correctness, Approx, Atoi, 0, "1 in `fast`; 0 in `exact`", 0, 1 << 16, "DeepSeek V4.1: decoder SWA bounded replay (arXiv 2609.19969 sec. 3.2.2; Pico CED), in `fast`: with DS_CONE, a prompt end that adds >= N rows (1 = the window, 128) runs the decoder half (layers 20..39) on its last N rows only, each decoder layer's window cut at the replay start; shorter turns continue exactly; snapshots keep the 128-row tail so a resumed turn replays as a cold run. Not exact (layers 21..39 window KV approximate; the model was post-trained with it). Cost: KL over 256 teacher-forced positions after the prompt below the exact-class fp32-vs-HL attention envelope (32k 8.0e-4 vs 2.2e-3, 64k 1.4e-3 vs 2.9e-3, code16k 7.1e-4 vs 4.7e-3), greedy prose 16k 64/64 identical (results/ds-replay-2026-11-28 kl1). Gain: served prefill, same study") \
   X(DS_ATTN_NAX, Correctness, Approx, Atoi, 0, "", 0, 1 << 20, "OPT-IN since 21 Nov (was 16): DeepSeek V4.1 NAX sparse attention (fp16 P) from this many rows (0 off). Cost not measured (PLAN §4 #15)") \
   X(DS_ATTN_PLO, Correctness, Exact, Flag, 0, "", 0, 1, "DeepSeek V4.1: hi/lo split of P in the NAX attention (closer to fp32)") \
   X(DS_LMQA, Correctness, Exact, Atoi, 16, "", 0, 129, "DeepSeek V4.1: sequences with at most this many rows in a step attend through ops::LatentMqaDecode (split-K fp32, deterministic; window read in place); 0 = ds_attn3") \
@@ -245,7 +245,7 @@ constexpr double kBig = 1e18;
   /* ---- ops / deployment ---- */ \
   X(INFERD_HOME, Ops, None, Str, 0, "", -kBig, kBig, "install directory: build/core.metallib is read from here (default .)") \
   X(INFERD_NOCACHE, Ops, None, Flag, 1, "", 0, 1, "read the checkpoint past the file cache (aligned reads); 0 caches (warns when > 25% of RAM or > 50% of free memory)") \
-  X(INFERD_PRESET, Ops, None, Str, 0, "", -kBig, kBig, "quality preset: exact (the default), fast (exact + KV8 + ATTN_IQ), ane (exact + the 32-unit Neural Engine FFN split in prefill, an approximation) or legacy (the pre-21-Nov defaults, comparisons only)") \
+  X(INFERD_PRESET, Ops, None, Str, 0, "", -kBig, kBig, "quality preset: exact (the default), fast (exact + KV8 + ATTN_IQ; Inkling INK_W8=2; DeepSeek DS_REPLAY=1), ane (exact + the 32-unit Neural Engine FFN split in prefill, an approximation) or legacy (the pre-21-Nov defaults, comparisons only)") \
   X(INFERD_MAX_LINE_MIB, Ops, None, Int, 0, "a max_ctx prompt as image rows when there is a tower, 64..4096", 1, 1 << 16, "largest request line (MiB)") \
   X(INFERD_INBOX_MIB, Ops, None, Int, 0, "max(512, INFERD_MAX_LINE_MIB's default)", 1, 1 << 16, "bytes queued from one client (MiB)") \
   X(INFERD_OUT_MIB, Ops, None, Int, 64, "", 1, 1 << 16, "bytes queued to one client before it is dropped (MiB)") \
@@ -828,12 +828,13 @@ inline const std::vector<PresetSet>& preset_exact() {
 // KV8 and ATTN_IQ, the same on every class. KV8 and ATTN_IQ are left to their registry defaults (on) and model rules
 // (KV8 stays off for Gemma-4, where it has a cost; ATTN_IQ off under KV4). Every int8-activation path (W4A8, QA8,
 // MOE_QA8, PF8, ANE_UNITS, GLM_A8, G5_QA8, DS_A8 / DS_A8D) is a separately named opt-in with its cost in the registry
-// row, in no preset.
+// row, in no preset. DeepSeek V4.1: DS_REPLAY=1 (decoder SWA bounded replay; KL below the exact-class attention
+// envelope, results/ds-replay-2026-11-28).
 inline const std::vector<PresetSet>& preset_fast() {
   static const std::vector<PresetSet> p = {
       {"KV4", "0"}, {"W4A8", "0"}, {"QA8", "0"}, {"PF8", "0"}, {"MOE_QA8", "0"}, {"GLM_A8", "0"},
       {"GLM_ROUTER_BF16", "0"}, {"STATE_BF16", "0"}, {"ANE_UNITS", "0"}, {"QSA_DENSE", "0"}, {"FN_ALLOW_LONG", "0"},
-      {"DS_A8", "0"}, {"DS_A8D", "0"}, {"DS_CED", "0"}, {"DS_ATTN_NAX", "0"}, {"G5_QA8", "0"}, {"G5_MMA_P16", "0"},
+      {"DS_A8", "0"}, {"DS_A8D", "0"}, {"DS_CED", "0"}, {"DS_REPLAY", "1"}, {"DS_ATTN_NAX", "0"}, {"G5_QA8", "0"}, {"G5_MMA_P16", "0"},
       {"FN_ATTN_P16", "0"}, {"FN_ROUTER_BF16", "0"},
       {"INK_W8", "2"}};  // Inkling: the 8-bit head only (D10 passes at ~0 cost); INK_W8=3 (+ attention projections) is a named opt-in
   return p;
@@ -872,7 +873,7 @@ inline const std::vector<PresetSet>* preset_layer(const std::string& n) {
 // One line for logs: the preset and what it turns on.
 inline const char* preset_summary(const std::string& n) {
   return n == "exact" ? "every approximation off: bf16 KV, bf16 activations (--preset fast or KV8=1 for 8-bit KV, ~2x the KV tokens)"
-       : n == "fast" ? "exact + KV8 + ATTN_IQ (int8-activation paths are separate opt-ins)"
+       : n == "fast" ? "exact + KV8 + ATTN_IQ, Inkling's 8-bit head, DeepSeek's bounded replay (int8-activation paths are separate opt-ins)"
        : n == "ane" ? "EXPERIMENTAL (not advertised until a D10 on the M6's own ANE): exact + the Neural Engine FFN split (W8A8; 32 units on M6-class GPUs, off elsewhere) in prefill steps >= 512 rows: an approximation (D10 inside the R1 band), opt-in"
        : n == "legacy" ? "the pre-21-Nov defaults (KV8, ATTN_IQ, W4A8, QA8 / PF8 auto, MOE_QA8, ANE rule): comparisons only"
        : "";
