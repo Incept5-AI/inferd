@@ -870,13 +870,18 @@ struct Scheduler {
     // where it was measured) takes SNAP_CAPTURE=1 DSNAP_SPILL=0 unless set. D10 on follow-up turns (captured state vs
     // recompute, 27b-r0 6,144 positions): exact PASS on M5 Pro / M6 / M4 Pro, KV8 PASS; fast (KV8 + ATTN_IQ) FAILS the
     // median leg on all positions (M5 Pro, M6), so `fast` (and legacy / ane) keep 0 / 1 (results/capflip-2026-11-26).
-    const bool cap_exact = knob::g_preset == "exact" && d && !mtp && !mi.moe;
+    // capfast (28 Nov): `fast` too. capflip's fast failure was the gate, not the capture: CHECK + SHIFT=-1 pass under
+    // fast (KV8 + ATTN_IQ); the baseline re-read the whole reply, while fast without capture resumes from a decode
+    // snapshot with the same decoded history; on matched schedules (capture vs no-capture, same decoded reply) the
+    // difference is level, and D10 flips between equally valid fast schedules, no-capture ones included
+    // (results/capfast-2026-11-28). legacy / ane keep 0 / 1.
+    const bool cap_exact = (knob::g_preset == "exact" || knob::g_preset == "fast") && d && !mtp && !mi.moe;
     if (cap_exact && !knob::set(KN::SNAP_CAPTURE)) snap_capture = true;
     if (cap_exact && !knob::set(KN::DSNAP_SPILL)) dsnap_spill = false;
     {
       const bool cap_active = snap_capture && d && snap_gen > 0 && m.replay_snap_ok();
       fprintf(stderr, "inferd: SNAP_CAPTURE=%d (%s; %s) DSNAP_SPILL=%d (%s) SPILL_ASYNC=%d (%s)\n", (int)snap_capture,
-              knob::set(KN::SNAP_CAPTURE) ? "set" : cap_exact ? "default: exact preset, dense DFlash2 target" : "default",
+              knob::set(KN::SNAP_CAPTURE) ? "set" : cap_exact ? "default: exact / fast preset, dense DFlash2 target" : "default",
               cap_active ? "active: replay snapshots at block boundaries"
               : !snap_capture ? "inactive"
               : !d ? "inactive: no block drafter"
