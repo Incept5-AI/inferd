@@ -112,17 +112,19 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     // with the kernels it needs (NAX GPU for wxa16t, attn_gqa_row, the four-launch MoE). Resolved again on the second
     // knobs() call, once use_gqa is known.
     {
-      const bool fit = g.nax && use_gqa && cfg.experts > 0 && cfg.experts <= 512 && cfg.topk <= 16 && !cfg.qwen4 && !cfg.glm &&
-                       !cfg.gemma && !cfg.glimmer;
+      // dense Qwen (the 27B class) qualifies for an explicit ROW_INV=1 (its linears are already on wxa16t; attention is
+      // the part that routes by rows there); auto turns it on for the MoE targets only
+      const bool fit = g.nax && use_gqa && (cfg.experts == 0 || (cfg.experts <= 512 && cfg.topk <= 16)) && !cfg.qwen4 &&
+                       !cfg.glm && !cfg.gemma && !cfg.glimmer;
       const int ri = knob::i(KN::ROW_INV);
-      row_inv = ri < 0 ? (knob::g_preset == "exact" && fit) : ri > 0 && fit;
+      row_inv = ri < 0 ? (knob::g_preset == "exact" && fit && cfg.experts > 0) : ri > 0 && fit;
       row_inv_rows = knob::i(KN::ROW_INV_ROWS);
       row_inv_moe = knob::i(KN::ROW_INV_MOE);
       row_inv_attn = knob::i(KN::ROW_INV_ATTN);
-      if (ri > 0 && !fit) { fprintf(stderr, "ROW_INV=1: not a Qwen MoE target on a NAX GPU with attn_gqa (nothing changed)\n"); }
+      if (ri > 0 && !fit) { fprintf(stderr, "ROW_INV=1: not a Qwen (dense or MoE) target on a NAX GPU with attn_gqa (nothing changed)\n"); }
       knob::note(KN::ROW_INV, row_inv, ri < 0);
       static int said = -1;  // knobs() runs twice; print the final value once it changes
-      if (knob::is_server() && cfg.experts > 0 && said != row_inv && use_gqa) {
+      if (knob::is_server() && (cfg.experts > 0 || row_inv) && said != row_inv && use_gqa) {
         said = row_inv;
         fprintf(stderr, "inferd: ROW_INV=%d (%s)%s\n", row_inv, ri < 0 ? "auto" : "set explicitly",
                 row_inv ? ": decode / verify rows of steps <= ROW_INV_ROWS row-invariant (drafted == plain)" : "");
