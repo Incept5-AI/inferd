@@ -271,7 +271,17 @@ int main(int argc, char** argv) {
           // seed: exactly (i64: negative and > 2^53 seeds used to collapse through a double); unseeded requests get a
           // per-id seed (lproc::default_seed, the core scheduler's rule) instead of 0, so n > 1 choices and repeated
           // unseeded requests are distinct draws (sampling lane, 25 Nov).
-          r->rng.seed(v.has("seed") ? (uint64_t)v["seed"].i64() : lproc::default_seed((uint64_t)id));
+          // IDEAS #114: a seed outside int64 (serve.py's seed + k for n > 1) or a non-integral one used to throw out of the
+          // read loop and stop the server; lproc::seed_of reduces any integer modulo 2^64 and refuses the rest.
+          uint64_t seed = lproc::default_seed((uint64_t)id);
+          if (v.has("seed")) {
+            if (const std::string bad = lproc::seed_of(v["seed"], seed); !bad.empty()) {
+              send_line(fd, std::string(head) + "\"done\":\"error: bad request: " + bad + "\",\"p\":0,\"c\":0,\"cached\":0}");
+              delete r;
+              continue;
+            }
+          }
+          r->rng.seed(seed);
           for (auto& t : v["stop"].a) r->stop.insert((int)t.n);
           {  // IDEAS #97: every sampling field serve.py forwards is honoured or refused, never dropped
             const std::string bad = lproc::parse(v, r->proc, m.cfg.Vu);

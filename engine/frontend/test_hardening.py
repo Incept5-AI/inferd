@@ -451,6 +451,18 @@ class SamplingFields(unittest.TestCase):
         self.assertNotIn("processing", run(main({})))
         self.assertEqual(run(main({"min_p": 0.1, "bad_words": ["ab"]}))["processing"], ["min_p", "bad_words"])
 
+    def test_choice_seeds_stay_in_int64(self):  # IDEAS #114: seed + k for n > 1 used to pass 2^63 - 1 and stop the engines
+        top = (1 << 63) - 1
+        async def main():
+            eng, fake = fresh()
+            async with client() as c:
+                r = await c.post("/v1/chat/completions", json={**CHAT, "n": 3, "seed": top, "temperature": 0.7})
+            return r, [g.get("seed") for g in fake.gens[-3:]]
+        r, seeds = run(main())
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(seeds, [top, -(1 << 63), -(1 << 63) + 1])
+        self.assertEqual(S.choice_seed(-(1 << 63), 0), -(1 << 63))
+
     def test_processing_fields_forwarded(self):
         r, g = self.gen({"presence_penalty": 0.5, "frequency_penalty": -0.5, "repetition_penalty": 1.2, "min_p": 0.1,
                          "logit_bias": {"104": 5}, "allowed_token_ids": [108, 104, 108], "min_tokens": 2})

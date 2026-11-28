@@ -281,11 +281,28 @@ static void parsing() {
   CHECK(p.allowed == std::vector<int>({1, 3}), "allowed sorted unique");
 }
 
+// IDEAS #114: seeds never throw; integers wrap modulo 2^64, everything else is refused.
+static void seeds() {
+  auto S = [](const char* js, uint64_t& o) { return lproc::seed_of(json::parse(js)["seed"], o); };
+  uint64_t o = 0;
+  CHECK(S("{\"seed\":42}", o).empty() && o == 42, "seed 42");
+  CHECK(S("{\"seed\":-1}", o).empty() && o == ~0ull, "seed -1 -> 2^64 - 1");
+  CHECK(S("{\"seed\":9223372036854775807}", o).empty() && o == 9223372036854775807ull, "seed INT64_MAX");
+  CHECK(S("{\"seed\":9223372036854775808}", o).empty() && o == 9223372036854775808ull, "seed INT64_MAX + 1 (serve.py seed + k)");
+  CHECK(S("{\"seed\":18446744073709551615}", o).empty() && o == ~0ull, "seed 2^64 - 1");
+  CHECK(S("{\"seed\":18446744073709551616}", o).empty() && o == 0, "seed 2^64 wraps to 0");
+  CHECK(S("{\"seed\":1e30}", o).empty(), "seed 1e30 (integral double) wraps");
+  CHECK(!S("{\"seed\":1.5}", o).empty(), "seed 1.5 refused");
+  CHECK(!S("{\"seed\":\"x\"}", o).empty(), "seed string refused");
+  CHECK(!S("{\"seed\":true}", o).empty(), "seed bool refused");
+}
+
 int main() {
   semantics();
   parsing();
   distribution();
   history();
+  seeds();
   printf("lproc_test: %d/%d checks passed\n", checks - fails, checks);
   return fails ? 1 : 0;
 }

@@ -219,5 +219,23 @@ inline int sample_active(const float* row, int V, const Params& p, const State& 
 // An unseeded request's generator seed (the core scheduler's rule): distinct per request id, so n > 1 choices and
 // repeated unseeded requests differ, as the API promises.
 inline uint64_t default_seed(uint64_t id) { return id * 0x9E3779B97F4A7C15ull; }
+// A request's "seed" as the RNG's 64-bit seed (IDEAS #114, 28 Nov): any integer is taken modulo 2^64 (exact int64, exact
+// values up to 2^64 - 1, and larger integral numbers reduced from the double), so serve.py's seed + k for n > 1 choices can
+// never make a server throw. Returns "" or the reason (the server answers "error: bad request: ..."): a seed must be an
+// integral number. Before this the per-model servers read it with json::Value::i64(), which throws out of their read loop.
+inline std::string seed_of(const json::Value& v, uint64_t& out) {
+  if (v.type == json::Value::Num) {
+    if (v.exact) { out = (uint64_t)v.ll; return ""; }
+    if (v.uexact) { out = (uint64_t)v.ull; return ""; }
+    const double n = v.n;
+    if (std::isfinite(n) && n == std::floor(n)) {
+      double r = std::fmod(n, 18446744073709551616.0);  // 2^64; exact for integral doubles
+      if (r < 0) r += 18446744073709551616.0;
+      out = r >= 9223372036854775808.0 ? (uint64_t)(r - 9223372036854775808.0) + (1ull << 63) : (uint64_t)r;
+      return "";
+    }
+  }
+  return "seed must be an integer";
+}
 
 }  // namespace lproc

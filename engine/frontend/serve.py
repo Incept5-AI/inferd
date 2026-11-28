@@ -1155,6 +1155,12 @@ async def read_json(req):
     return b
 
 
+def choice_seed(seed, k):
+    """Choice k's engine seed for an n > 1 request: seed + k wrapped into int64 (IDEAS #114: seed + k past 2^63 - 1 used to
+    reach the engines as an out-of-range integer, and the per-model servers exited on it)."""
+    return (seed + k + (1 << 63)) % (1 << 64) - (1 << 63)
+
+
 def v_int(d, key, lo, hi, where=""):
     """d[key] as an int in [lo, hi] (integral floats accepted), None when absent or null."""
     v = d.get(key)
@@ -2411,7 +2417,7 @@ async def complete(body, prompts=None):
         for k in range(n):
             g = {**{f: v for f, v in p.items() if f != "text"}, **gen}
             if k and "seed" in g:
-                g["seed"] = g["seed"] + k  # distinct, reproducible samples per choice
+                g["seed"] = choice_seed(g["seed"], k)  # distinct, reproducible samples per choice
             if session is not None and not gens:
                 g["session"] = session  # the agent's turn: its first choice
             gens.append(g)
