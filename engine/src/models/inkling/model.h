@@ -114,6 +114,17 @@ struct Inkling {
   // scale (omg_gqmm_nv4, src/ops/ogq.h; MLX's _hgs dequant), MXFP8 layers unchanged; 2 = w13 from the token rows in place.
   static int ogq_level() { static const int v = [] { const int v = knob::i(KN::MOE_OGQ, 2); fprintf(stderr, "inferd: MOE_OGQ=%d (%s): %s routed experts %s\n", v, knob::set(KN::MOE_OGQ) ? "set explicitly" : "default", "Inkling NVFP4", v == 2 ? "on omg_gqmm, gate/up from the token rows in place" : v == 1 ? "on omg_gqmm" : "on MLX's gathered qmm (off)"); return v; }(); return v; }
   BufRef og_t[2][2], og_c[2], og_r[2];
+  // INK_TU (opt-in, bit-changing; lane ink-tu 28 Nov): the routed experts of row-class steps on the tensor units, sorted
+  // by expert, with exact weights (kernels/model/inkling_tu.metal), instead of ink_ggv. Every row-class step takes it
+  // (one decode row included), so drafted == plain and alone == batched hold under it. The plan is fixed (BM = INK_TU_BM,
+  // BK 64), never chosen by the step's size. Scratch: the tile list, its count and the sorted row -> token row map.
+  const bool tu = [] {
+    const bool v = knob::on(KN::INK_TU, false);
+    if (v) fprintf(stderr, "inkling: INK_TU=1: routed experts of row-class steps on the tensor units (exact weights; other bits than ink_ggv)\n");
+    return v;
+  }();
+  const int tu_bm = knob::i(KN::INK_TU_BM, 32) >= 64 ? 64 : 32;
+  BufRef tu_t, tu_c, tu_r;
   BufRef fin_b, logits, picks, rlog, apart, tblocks, srows, qp;
   BufRef gcat[3], dd3[3];  // loop gates: one scratch per q / k / v chain (they run side by side)
   int n_tblocks = 0, n_srows = 0;
@@ -363,6 +374,7 @@ struct Inkling {
     if (ogq_level() > 0)  // MOE_OGQ: per part, the tile lists (w13, w2), their counts and the sorted row -> token row map
       for (int p = 0; p < 2; p++) og_t[p][0] = c.scratch(ogq_list_bytes((int)R, cfg.E)), og_t[p][1] = c.scratch(ogq_list_bytes((int)R, cfg.E)),
                                   og_c[p] = c.scratch(16), og_r[p] = i(R);
+    if (tu) tu_t = c.scratch((R / 32 + cfg.E + 2) * 16), tu_c = c.scratch(16), tu_r = i(R);
     fin_b = b(T * D);
     for (int k = 0; k < 3; k++) { gcat[k] = f(T * 2 * D); dd3[k] = f(T * cfg.rank); }
     rlog = f(T * cfg.E);
@@ -762,6 +774,31 @@ struct Inkling {
       if (T > Td) moe_part(e, y, Td, T - Td, true, 1);
     }
   }
+  // INK_TU: one row-class part's experts on the tensor units. moe_sort orders the R pairs by expert, ink_tu_tiles cuts
+  // each expert's run into tu_bm-row tiles (and writes rmap = perm / K, so w13 reads the token rows of xm in place),
+  // w13 -> gu [gate; up] and w2 -> ye in sorted order; ink_combine reads them back through inv.
+  void moe_tu(Enc& e, const Layer& y, const BufRef& xm, const BufRef& idx, const BufRef& offs, const BufRef& perm,
+              const BufRef& inv, const BufRef& gu, const BufRef& hh, const BufRef& ye, int R) {
+    struct { int R, E; } sa{R, cfg.E};
+    e.k("moe_sort").buf(0, idx).buf(1, offs).buf(2, perm).buf(3, inv).args(4, sa);
+    e.groups(MTLSizeMake(1, 1, 1), MTLSizeMake(1024, 1, 1));
+    const int bm = tu_bm, mt = (R + bm - 1) / bm + std::min(cfg.E, R);
+    struct { int R, E, mt, k; } tp{R, cfg.E, mt, cfg.K};
+    e.k(bm == 32 ? "ink_tu_tiles_32" : "omg_tiles_64").buf(0, offs).buf(1, perm).buf(2, tu_t).buf(3, tu_c).buf(4, tu_r).args(5, tp);
+    e.groups(MTLSizeMake(1, 1, 1), MTLSizeMake(1024, 1, 1));
+    auto mm = [&](const Experts& W, const BufRef& A, const BufRef& C, bool map) {
+      char nm[48];
+      snprintf(nm, sizeof nm, "ink_tu_gqmm_b%d_bm%d%s", W.fp4 ? 4 : 8, bm, map ? "_m" : "");
+      const int nk[2] = {W.N, W.K};
+      e.k(nm).buf(0, A).buf(1, W.w).buf(2, W.s).buf(3, W.gs).buf(4, tu_t).buf(5, tu_c).args(6, nk).buf(7, C).buf(8, tu_r);
+      e.groups(MTLSizeMake(W.N / 64, mt, 1), MTLSizeMake(32, 2, bm / 32));
+    };
+    mm(y.w13, xm, gu, true);
+    InkAct aa{R, cfg.I, cfg.cap_g, cfg.cap_u};
+    e.k("ink_swiglu").buf(0, gu).buf(1, hh).args(2, aa);
+    e.threads(MTLSizeMake(cfg.I, R, 1), MTLSizeMake(256, 1, 1));
+    mm(y.w2, hh, ye, false);
+  }
   // the experts of rows [r0, r0 + T) of the step; part = which offs scratch (two parts never share one)
   void moe_part(Enc& e, const Layer& y, int r0, int T, bool sorted, int part) {
     const int R = T * cfg.K, D = cfg.D, I = cfg.I;
@@ -783,7 +820,9 @@ struct Inkling {
       fprintf(stderr, "inkling: expert GEMV %s (INK_GGV to override)\n", v ? "grouped (ink_ggv)" : "MLX per-pair");
       return v;
     }();
-    if (!sorted && ggv) {
+    const bool tuq = !sorted && tu;
+    if (tuq) moe_tu(e, y, xm, idx, offs, perm, inv, gu, hh, ye, R);
+    else if (!sorted && ggv) {
       if (T > 1) {  // one row's K experts are distinct: no grouping
         e.k("ink_group").buf(0, idx).buf(1, grp).args(2, R);
         e.threads(MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
@@ -820,7 +859,7 @@ struct Inkling {
                        y.w2.K, false, false, true);
       else gather_mm(e, hh, y.w2, ye, R, offs);
     }
-    InkComb ca{T, D, cfg.K, sorted ? 1 : 0};
+    InkComb ca{T, D, cfg.K, sorted || tuq ? 1 : 0};
     e.k("ink_combine").buf(0, ye).buf(1, wt).buf(2, inv).buf(3, ymoe).args(4, ca);
     e.threads(MTLSizeMake(D, T, 1), MTLSizeMake(256, 1, 1));
   }
