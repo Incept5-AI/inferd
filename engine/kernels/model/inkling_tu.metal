@@ -169,6 +169,8 @@ template <int BM, int BITS, bool MAP>
       uint, uint);
 INK_TU_MM(32, 4, false, "") INK_TU_MM(32, 4, true, "_m") INK_TU_MM(32, 8, false, "") INK_TU_MM(32, 8, true, "_m")
 INK_TU_MM(64, 4, false, "") INK_TU_MM(64, 4, true, "_m") INK_TU_MM(64, 8, false, "") INK_TU_MM(64, 8, true, "_m")
+// 128: four row simdgroups; with few rows per expert the extra simdgroups only share the weight-tile dequantization
+INK_TU_MM(128, 4, false, "") INK_TU_MM(128, 4, true, "_m") INK_TU_MM(128, 8, false, "") INK_TU_MM(128, 8, true, "_m")
 // 32-row tile lists (omg_gather.metal instantiates 64 / 96 / 128)
 template [[host_name("ink_tu_tiles_32")]] [[kernel]] void omg_tiles<32>(const device int*, const device int*,
     device uint32_t*, device uint32_t*, device uint32_t*, constant int4&, uint, uint3, uint, uint);
