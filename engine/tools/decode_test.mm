@@ -9,6 +9,12 @@
 //   Times prefilling one sequence of L tokens in chunks.
 // decode_test gemm <model_dir> <M list>
 //   Times every projection shape of layers 0 (GDN) and 3 (attention).
+// decode_test midsnap <model_dir> <tokens.txt> [first point]   (midsnap lane, 28 Nov: MID_SNAP=2's GPU check)
+//   B sequences (B >= 2) prefill their T tokens in ONE mixed step, sequence b writing its state at point
+//   k_b = first + 32 * b (default T / 2 rounded to a block) into a snapshot slot mid-step (set_mid_snaps). Reference: the same
+//   sequences in fresh slots, split at their points (one step of the rows before the points, one of the rest), as without
+//   mid-snap. Compares, byte for byte, every per-slot state region of each snapshot slot with the reference after its first
+//   step, the merged final states with the reference's final ones, and the last-row logits. Prints SAME / DIFF per item.
 #include <chrono>
 #include <random>
 #include <fstream>
@@ -112,6 +118,61 @@ int main(int argc, char** argv) {
         printf("dumped %d rows x %zu layers\n", rows, dump_layers.size());
       }
       printf("wrote %d x %d logits (chunk %d)\n", B, m.cfg.vocab, chunk);
+    } else if (mode == "midsnap") {
+      setenv("MID_SNAP", "2", 0);  // ms_tab2 is allocated at construction
+      std::ifstream f(argv[3]);
+      int B = 0, T = 0;
+      if (!f || !(f >> B >> T) || B < 2 || T < 64) { fprintf(stderr, "midsnap: tokens file needs B >= 2, T >= 64\n"); return 1; }
+      std::vector<std::vector<int>> toks(B, std::vector<int>(T));
+      for (auto& r : toks) for (auto& v : r) if (!(f >> v)) { fprintf(stderr, "midsnap: short tokens file\n"); return 1; }
+      const int first = argc > 4 ? atoi(argv[4]) : T / 2 / KV_BLOCK * KV_BLOCK;
+      std::vector<int> k(B);
+      for (int b = 0; b < B; b++) k[b] = std::min(first + KV_BLOCK * b, (T - 1) / KV_BLOCK * KV_BLOCK);
+      const int maxb = (T + KV_BLOCK - 1) / KV_BLOCK;
+      // slots: [0, B) merged, [B, 2B) snapshots, [2B, 3B) reference; blocks: merged [0, B maxb), reference [B maxb, 2B maxb)
+      Qwen35 m(g, ck, B * T, B, 3 * B, 2 * B * maxb, maxb);
+      printf("loaded in %.1f s; B %d T %d points", now() - t0, B, T);
+      for (int x : k) printf(" %d", x);
+      printf("\n");
+      std::vector<std::vector<int>> bm(B), br(B);
+      for (int b = 0; b < B; b++) {
+        for (int s : {b, B + b, 2 * B + b}) m.reset_slot(s);
+        for (int j = 0; j < maxb; j++) bm[b].push_back(b * maxb + j), br[b].push_back((B + b) * maxb + j);
+      }
+      auto logits = [&] { return std::vector<uint16_t>(m.io.logits.ptr<uint16_t>(), m.io.logits.ptr<uint16_t>() + (size_t)B * m.cfg.vocab); };
+      auto slot_bytes = [&](int s) { std::string o; m.slot_regions(s, [&](char* p, size_t n) { o.append(p, n); }); return o; };
+      // merged: one step, every sequence its T rows, a point each
+      std::vector<core::SeqStep> w;
+      for (int b = 0; b < B; b++) w.push_back({b, &bm[b], 0, toks[b].data(), T});
+      int TT = m.set_batch(core::StepHost::of(w));
+      std::vector<Model::MidSnap> ms;
+      for (int b = 0; b < B; b++) {
+        if (!m.mid_snap_ok(TT, T, k[b])) { fprintf(stderr, "midsnap: mid_snap_ok refused (T %d, row %d)\n", TT, k[b]); return 1; }
+        ms.push_back({b, k[b], B + b});
+      }
+      m.set_mid_snaps(ms.data(), B);
+      run(g, m, TT, B);
+      const auto lm = logits();
+      // reference: the rows before each point, then the rest (two steps, no mid-step snapshot)
+      w.clear();
+      for (int b = 0; b < B; b++) w.push_back({2 * B + b, &br[b], 0, toks[b].data(), k[b]});
+      run(g, m, m.set_batch(core::StepHost::of(w)), B);
+      std::vector<std::string> ref_pt(B);
+      for (int b = 0; b < B; b++) ref_pt[b] = slot_bytes(2 * B + b);
+      w.clear();
+      for (int b = 0; b < B; b++) w.push_back({2 * B + b, &br[b], k[b], toks[b].data() + k[b], T - k[b]});
+      run(g, m, m.set_batch(core::StepHost::of(w)), B);
+      const auto lr = logits();
+      int diff = 0;
+      for (int b = 0; b < B; b++) {
+        const bool sp = slot_bytes(B + b) == ref_pt[b], sf = slot_bytes(b) == slot_bytes(2 * B + b);
+        diff += !sp + !sf;
+        printf("seq %d: snapshot at %d %s (%zu bytes); final state %s\n", b, k[b], sp ? "SAME" : "DIFF", ref_pt[b].size(), sf ? "SAME" : "DIFF");
+      }
+      const bool sl = lm == lr;
+      diff += !sl;
+      printf("last-row logits %s\nMIDSNAP %s (%d differences)\n", sl ? "SAME" : "DIFF", diff ? "DIFF" : "SAME", diff);
+      return diff ? 2 : 0;
     } else if (mode == "bench") {
       std::vector<int> Bs = int_list(argv[3]);
       int L = std::stoi(argv[4]), R = argc > 5 ? atoi(argv[5]) : 1;
