@@ -448,7 +448,6 @@ constexpr double kBig = 1e18;
   X(ADMIT_RESERVE, Perf, None, Int, 512, "", 0, 1 << 24, "generated tokens budgeted per admitted turn") \
   X(ADMIT_GATHER_MS, Perf, None, Int, 0, "", 0, 10000, "an idle engine waits for requests right behind the first (gap ms; 0 off)") \
   X(ADMIT_GATHER_MAX_MS, Perf, None, Int, 100, "", 0, 60000, "ADMIT_GATHER_MS: longest wait from the first request") \
-  X(ADMIT_FIRST_ROWS, Perf, None, Int, 0, "", 0, 1 << 20, "prefill rows of the first step after idle (0 off)") \
   X(EVICT_BATCH, Perf, None, Int, 64, "", 1, 1 << 24, "snapshots evicted per batch") \
   X(FANOUT_MIN, Perf, None, Atoi, 1024, "", -kBig, kBig, "shared tokens worth waiting for") \
   X(SNAP_BRANCH_MIN, Perf, None, Int, 256, "", 0, 1 << 30, "snapshot where a prompt branches (0 off)") \

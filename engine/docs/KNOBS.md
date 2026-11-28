@@ -1,6 +1,6 @@
 # inferd knobs
 
-Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 624 knobs: 67 same-bits, 111 bit-changing, 212 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 102 experimental, 132 tooling.
+Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 623 knobs: 67 same-bits, 111 bit-changing, 211 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 102 experimental, 132 tooling.
 
 Values are those after the preset layer and before any model rule; `*` = the default has a model / machine / launch rule (see the doc). `--knobs` (or `INFERD_KNOBS=1`) prints the same table from a binary; `--print-config` prints the values a loaded server resolved.
 
@@ -137,7 +137,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `X1_LOOK` | bit-changing | all | 0 | 0 | 0 | 0 | StepPipeline (refactor X1, stage 3; needs X1_PICK=1 and no drafter): while every running request decodes greedily with no grammar, logit processing or logprobs and nothing waits, step n+1 (tokens fed from step n's picks on the GPU) is recorded and submitted before step n's picks are read. Drains (wa... |
 | `HY4_CLASS` | bit-changing | hy4 | 1 | 1 | 1 | 1 | hy4_server: no mixed steps (a decode step never shares a step with a prefill chunk, IDEAS #76: batch-invariant replies); 0 = mixed steps. Read in tools/hy4_server.mm |
 
-## perf (249)
+## perf (248)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -335,7 +335,6 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `ADMIT_RESERVE` | bit-changing? | all | 512 | 512 | 512 | 512 | generated tokens budgeted per admitted turn |
 | `ADMIT_GATHER_MS` | bit-changing? | all | 0 | 0 | 0 | 0 | an idle engine waits for requests right behind the first (gap ms; 0 off) |
 | `ADMIT_GATHER_MAX_MS` | bit-changing? | all | 100 | 100 | 100 | 100 | ADMIT_GATHER_MS: longest wait from the first request |
-| `ADMIT_FIRST_ROWS` | bit-changing? | all | 0 | 0 | 0 | 0 | prefill rows of the first step after idle (0 off) |
 | `EVICT_BATCH` | bit-changing? | all | 64 | 64 | 64 | 64 | snapshots evicted per batch |
 | `FANOUT_MIN` | bit-changing? | all | 1024 | 1024 | 1024 | 1024 | shared tokens worth waiting for |
 | `SNAP_BRANCH_MIN` | bit-changing? | all | 256 | 256 | 256 | 256 | snapshot where a prompt branches (0 off) |
