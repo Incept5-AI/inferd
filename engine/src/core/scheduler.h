@@ -387,6 +387,7 @@ struct Scheduler {
   // PREFILL_MIN: prompt rows every step keeps for prefill even when the decoders' rows use up step_tokens (a floor:
   // without it a step with many wide verify blocks can starve new prompts). 0: off.
   int prefill_min = knob::i(KN::PREFILL_MIN);
+  int first_rows = (int)knob::strict(KN::ADMIT_FIRST_ROWS);  // see step()
   // ADMIT_LOOKAHEAD (Codex S05 / R11): requests behind a head that cannot be admitted (KV budget, slot, fan-out leader)
   // may be admitted if they fit; one bypassed ADMIT_AGE times stops further bypassing (the starvation bound). Default 8
   // since 3 Nov: level on conc 16k x 8/16/32 for both models and on mixed arrivals with small KV pools; 0 off.
@@ -2218,6 +2219,7 @@ struct Scheduler {
     adm_why = "";
     adm_new = 0;
     h_admit = h_evict = h_spill = 0;
+    const bool from_idle = running.empty();  // ADMIT_FIRST_ROWS: this step starts from an idle engine
     {
       HostTimer ht(h_admit);
       admit(restores, zeros);
@@ -2385,6 +2387,10 @@ struct Scheduler {
       for (size_t i = 0; i < running.size(); i++)
         if (running[i].decoding()) budget -= rows_for(running[i]);
     if (prefill_min > 0) budget = std::max(budget, prefill_min);
+    // ADMIT_FIRST_ROWS (midsnap lane, 28 Nov; 0 off): the first step after idle holds at most this many prompt rows, so
+    // requests sent together with the first (they reach the engine a few ms apart, behind the front end's rendering)
+    // join the next step instead of waiting out a long lone one. Changes chunk boundaries of that first prompt.
+    if (first_rows > 0 && from_idle) budget = std::min(budget, first_rows);
     // Short prompts first (PREFILL_SHORT tokens, 0 off; agent-contexts prototype): in arrival order a few long prefills
     // took every step's budget and short agents admitted beside them waited for all of it (agent scenario e: helpers'
     // first token ~100 s behind three 16k researchers). Prefills with at most PREFILL_SHORT tokens left get first claim

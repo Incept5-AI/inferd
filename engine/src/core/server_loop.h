@@ -78,6 +78,9 @@ struct Engine {
   // guard(body): runs the part of an iteration after the lines are taken, and the disconnect's release / gone (server.mm:
   // under the scheduler lock its shutdown thread takes to spill every context, once a shutdown in progress has passed).
   std::function<void(const std::function<void()>&)> guard = [](const std::function<void()>& body) { body(); };
+  // ADMIT_GATHER_MS (gather_ms > 0): a request that wakes an idle loop waits for the requests right behind it (each
+  // within gather_ms of the previous, at most gather_max_ms in all) so they start in one step (Conn::gather).
+  double gather_ms = 0, gather_max_ms = 0;
   bool round_idle = false;          // round runs after every wake-up, with nothing running too (server.mm steps the scheduler)
   bool flush_before_round = false;  // events written while lines were handled go out before the round (server.mm's order)
   bool stop_at_eof = false;         // lines that arrive with the end of input are handled, then the client is dropped with
@@ -147,7 +150,10 @@ inline void serve(Engine& e, int fd, size_t max_out, double stall_s) {
     if (!conn.flush(e.name)) { alive = false; return; }
     std::deque<In> lines;
     bool eof = false;
-    if (!conn.take(lines, waiting.empty() && running.empty() && !e.busy(), &eof)) { alive = false; return; }
+    const bool idle = waiting.empty() && running.empty() && !e.busy();
+    if (!conn.take(lines, idle, &eof)) { alive = false; return; }
+    if (idle && e.gather_ms > 0 && !eof && std::any_of(lines.begin(), lines.end(), [](const In& l) { return l.gen; }))
+      conn.gather(lines, e.gather_ms, std::max(e.gather_ms, e.gather_max_ms));
     e.guard([&] {
       for (auto& in : lines) {
         if (e.op && e.op(in, tok)) continue;
