@@ -18,6 +18,8 @@
 #include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <functional>
+#include <memory>
 #include <mutex>
 #include <cmath>
 #include <cstdint>
@@ -157,22 +159,56 @@ struct OutQueue {
   }
 };
 
-// One client of a per-model server (S2): the socket made non-blocking, a reader thread (read_lines, unbounded; a read's
-// lines handed over together) and the event queue. The loop calls flush() before it waits or steps (false: drop the
-// client, its requests cancelled) and take() for the lines that arrived: it blocks only while the loop is idle, until a
-// line or the end of input (with events still queued it wakes every 20 ms to flush them). take() returns false at the
-// end of input once every line is taken. The destructor ends the reader and closes the socket.
+// One input line as the request loop takes it (S7: server.mm's Msg, generalised). Without a prep hook only `text` is
+// set. With one (server.mm), the hook parses the line on the reader thread (`v`, and `pre` for the engine's own work: a
+// compiled JSON schema) and says what it costs against the inbox (`bytes`), whether it is a "gen" (`gen`: the only
+// kind a full inbox refuses) and its id; a line refused on the reader thread carries `reject`, answered to `reject_id`
+// (none when 0).
+struct In {
+  std::string text;
+  json::Value v;
+  std::shared_ptr<void> pre;
+  size_t bytes = 0;
+  bool gen = false;
+  uint64_t id = 0;
+  std::string reject;
+  uint64_t reject_id = 0;
+};
+
+// Input bounds of a connection (Codex review 2026-11-03, R02; tools/server.mm's, moved here in S7). max_line: a longer
+// request line is discarded as it streams in and answered from the id at its tail ("error: bad request: request line
+// exceeds INFERD_MAX_LINE_MIB (N MiB)"). max_inbox: a "gen" that would overfill the lines waiting for the loop (and
+// is not the only one) is answered "error: overloaded: ..." at once; cancels and control ops always pass. prep: runs
+// on the reader thread for every non-empty line (false: the line cannot be answered, stop reading: the client is then
+// dropped); lines are handed over one at a time. Without prep (the per-model servers) a read's lines are handed over
+// together as text, empty ones included. The defaults bound nothing (the per-model servers' reading, unchanged).
+struct Bounds {
+  const char* name = "inferd";  // stderr lines
+  size_t max_line = SIZE_MAX;
+  size_t max_inbox = SIZE_MAX;
+  std::function<bool(const std::string&, In&)> prep;
+};
+
+// One client (S2; S7: server.mm's input bounds): the socket made non-blocking, a reader thread (read_lines under
+// Bounds) and the event queue. The loop calls flush() before it waits or steps (false: drop the client, its requests
+// cancelled) and take() for the lines that arrived: it blocks only while the loop is idle, until a line or the end of
+// input (with events still queued it wakes every 20 ms to flush them). take() returns false at the end of input once
+// every line is taken (and says in *at_eof whether the input had ended when it took them). hangup() ends the input and
+// output (the reader returns); the destructor ends the reader and closes the socket.
 struct Conn {
   int fd;
   size_t max_out;
   double stall_s;
+  Bounds b;
   OutQueue out;
   std::mutex mu;
   std::condition_variable cv;
-  std::deque<std::string> lines;
+  std::deque<In> lines;
+  size_t inbox_bytes = 0;
   bool eof = false;
   std::thread reader;
-  Conn(int fd_, size_t max_out_, double stall_s_) : fd(fd_), max_out(max_out_), stall_s(stall_s_) {
+  Conn(int fd_, size_t max_out_, double stall_s_, Bounds b_ = {})
+      : fd(fd_), max_out(max_out_), stall_s(stall_s_), b(std::move(b_)) {
     fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);  // writes never block the GPU loop
 #ifdef SO_NOSIGPIPE
     // A write after the client closed is an error here, never SIGPIPE (S5: hy4 / ink / glm5f never ignored the signal,
@@ -181,8 +217,23 @@ struct Conn {
     setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
 #endif
     reader = std::thread([this] {
-      std::vector<std::string> got;
-      read_lines(fd, SIZE_MAX, [&](const std::string& l) { got.push_back(l); return true; }, [](const std::string&) {},
+      std::vector<In> got;
+      read_lines(fd, b.max_line,
+                 [&](const std::string& l) {
+                   if (!b.prep) { In m; m.text = l; got.push_back(std::move(m)); return true; }
+                   if (l.empty()) return true;
+                   In m;
+                   if (!b.prep(l, m)) return false;
+                   push(std::move(m));
+                   return true;
+                 },
+                 [&](const std::string& tail) {  // an oversized line, discarded as it streamed in
+                   In r;
+                   r.reject = "error: bad request: request line exceeds INFERD_MAX_LINE_MIB (" + std::to_string(b.max_line >> 20) + " MiB)";
+                   r.reject_id = proto::tail_id(tail);
+                   fprintf(stderr, "%s: discarded an oversized request line (id%llu)\n", b.name, (unsigned long long)r.reject_id);
+                   push(std::move(r));
+                 },
                  [&] {
                    if (got.empty()) return;
                    std::lock_guard<std::mutex> lk(mu);
@@ -196,9 +247,25 @@ struct Conn {
     });
   }
   ~Conn() {
-    shutdown(fd, SHUT_RDWR);  // ends the reader's read
+    hangup();  // ends the reader's read
     reader.join();
     close(fd);
+  }
+  void hangup() { shutdown(fd, SHUT_RDWR); }
+  // One line into the inbox (server.mm's push_msg): a "gen" that would overfill it is replaced by its refusal.
+  void push(In m) {
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      if (m.reject.empty() && m.gen && !lines.empty() && inbox_bytes + m.bytes > b.max_inbox) {
+        In r;
+        r.reject = "error: overloaded: the engine's request inbox is full (INFERD_INBOX_MIB)";
+        r.reject_id = m.id;
+        m = std::move(r);
+      }
+      inbox_bytes += m.bytes;
+      lines.push_back(std::move(m));
+    }
+    cv.notify_one();
   }
   void push(const std::string& line) { out.push(line); }
   bool flush(const char* name) {
@@ -210,12 +277,14 @@ struct Conn {
     }
     return true;
   }
-  bool take(std::deque<std::string>& got, bool idle) {
+  bool take(std::deque<In>& got, bool idle, bool* at_eof = nullptr) {
     std::unique_lock<std::mutex> lk(mu);
     if (idle && !out.pending()) cv.wait(lk, [&] { return !lines.empty() || eof; });
     else if (idle) cv.wait_for(lk, std::chrono::milliseconds(20), [&] { return !lines.empty() || eof; });
     got.clear();
     got.swap(lines);
+    inbox_bytes = 0;
+    if (at_eof) *at_eof = eof;
     return !(got.empty() && eof);
   }
 };

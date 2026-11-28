@@ -5,12 +5,17 @@
 // (srv::OutQueue) against a slow reader (every byte in order, no flush blocks), a stalled reader and a size limit. Streams: plain lines, empty lines, a line split over writes, oversized lines (with and without an
 // id at their tail) under a small INFERD_MAX_LINE_MIB, a line that does not parse and has no id (server.mm drops the
 // client there), a trailing partial line at EOF, 1-byte writes and one large write.
+// S7: srv::Conn under server.mm's bounds (srv::Bounds: line size, inbox size, the reader-thread parse) against a
+// verbatim copy of server.mm's reader, push_msg and handle_line (249ba8e), on every stream and on inbox streams.
 //   build/srvconn_test
 #include <sys/socket.h>
 #include <poll.h>
 #include <unistd.h>
 #include <chrono>
 #include <cstdio>
+#include <deque>
+#include <memory>
+#include <mutex>
 #include <cstring>
 #include <string>
 #include <thread>
@@ -155,15 +160,90 @@ Events legacy_ds(int fd) {
   return ev;
 }
 
+// tools/server.mm at 249ba8e (S7 "before"): Msg, push_msg, handle_line and reader(), verbatim but for compile_schema
+// (a marker: the schema is compiled when the line is a "gen" with one) and stderr; the GPU loop's take is one swap of
+// the inbox once the reader has ended (so every overload decision is made against the same inbox).
+namespace legacy_srv {
+struct Msg {
+  json::Value v;
+  bool grammar = false;
+  std::string grammar_err;
+  size_t bytes = 0;     // what it holds against the inbox budget
+  std::string reject;   // refused by the reader (oversized line, inbox full): fail request reject_id with this
+  uint64_t reject_id = 0;
+};
+std::deque<Msg> inbox;
+size_t max_line = 256u << 20, max_inbox = 512u << 20, inbox_bytes = 0;
+void compile_schema(Msg& m) { m.grammar = true; }
+using proto::tail_id;
+void push_msg(Msg m) {
+  {
+    if (m.reject.empty() && m.v["op"].s == "gen" && !inbox.empty() && inbox_bytes + m.bytes > max_inbox) {
+      Msg r;
+      r.reject = "error: overloaded: the engine's request inbox is full (INFERD_INBOX_MIB)";
+      try { r.reject_id = (uint64_t)m.v["id"].i64(); } catch (...) {}
+      m = std::move(r);
+    }
+    inbox_bytes += m.bytes;
+    inbox.push_back(std::move(m));
+  }
+}
+using proto::plain;
+bool handle_line(const std::string& line) {
+  if (line.empty()) return true;
+  try {
+    Msg m{json::parse(line)};
+    m.bytes = line.size();
+    for (const char* k : {"tokens", "mrope", "stop", "snap_at"}) m.bytes += m.v[k].a.size() * sizeof(json::Value);
+    if (m.v["op"].s == "gen" && m.v.has("json_schema")) compile_schema(m);
+    push_msg(std::move(m));
+  } catch (std::exception& e) {
+    Msg r;
+    r.reject = "error: bad request: " + plain(e.what());
+    r.reject_id = tail_id(line);
+    if (!r.reject_id) return false;
+    push_msg(std::move(r));
+  }
+  return true;
+}
+void reader(int fd) {
+  srv::read_lines(fd, max_line, handle_line,
+                  [](const std::string& tail) {
+                    Msg r;
+                    r.reject = "error: bad request: request line exceeds INFERD_MAX_LINE_MIB (" + std::to_string(max_line >> 20) + " MiB)";
+                    r.reject_id = tail_id(tail);
+                    push_msg(std::move(r));
+                  },
+                  [] {});
+}
+}  // namespace legacy_srv
+std::string msg_str(const json::Value& v, bool schema, size_t bytes, const std::string& reject, uint64_t reject_id) {
+  if (!reject.empty()) return "reject " + std::to_string(reject_id) + " " + reject;
+  std::string id = "?";
+  try { id = std::to_string(v["id"].i64()); } catch (...) {}
+  return "msg id=" + id + " op=" + v["op"].s + " bytes=" + std::to_string(bytes) + " schema=" + std::to_string(schema);
+}
+Events legacy_inbox(int fd, size_t max_line, size_t max_inbox) {
+  legacy_srv::inbox.clear();
+  legacy_srv::inbox_bytes = 0;
+  legacy_srv::max_line = max_line;
+  legacy_srv::max_inbox = max_inbox;
+  legacy_srv::reader(fd);
+  Events ev;
+  for (auto& m : legacy_srv::inbox) ev.push_back(msg_str(m.v, m.grammar, m.bytes, m.reject, m.reject_id));
+  ev.push_back("eof");
+  return ev;
+}
+
 // ---- the shared reader, used as each server uses it ----
 // srv::Conn (S2b: hy4_server, ds_server, ink_server, glm5f_server): take() until the end, empty lines skipped by the loop.
 Events new_conn(int fd) {
   Events ev;
   {
     srv::Conn c(dup(fd), 64u << 20, 30);
-    std::deque<std::string> lines;
+    std::deque<srv::In> lines;
     while (c.take(lines, true))
-      for (auto& l : lines) if (!l.empty()) ev.push_back("line " + l);
+      for (auto& l : lines) if (!l.text.empty()) ev.push_back("line " + l.text);
   }
   ev.push_back("eof");
   return ev;
@@ -196,6 +276,49 @@ Events new_glm(int fd) {
   srv::read_lines(fd, SIZE_MAX, [&](const std::string& l) { got += l; got += '\n'; return true; }, [](const std::string&) {},
                   [&] { shared += got; got.clear(); });
   srv::for_lines(shared, [&](const std::string& l) { ev.push_back("line " + l); return true; });
+  ev.push_back("eof");
+  return ev;
+}
+
+// srv::Conn under server.mm's Bounds (S7): the prep hook is tools/server.mm's prep_line (its compile_schema as the marker
+// above); one take once the reader has ended, as legacy_inbox.
+bool prep_line(const std::string& line, srv::In& m) {
+  if (line.empty()) return true;
+  try {
+    m.v = json::parse(line);
+    m.bytes = line.size();
+    for (const char* k : {"tokens", "mrope", "stop", "snap_at"}) m.bytes += m.v[k].a.size() * sizeof(json::Value);
+    if (m.v["op"].s == "gen" && m.v.has("json_schema")) m.pre = std::make_shared<int>(1);
+    m.gen = m.v["op"].s == "gen";
+    try { m.id = (uint64_t)m.v["id"].i64(); } catch (...) {}
+  } catch (std::exception& e) {
+    srv::In r;
+    r.reject = "error: bad request: " + proto::plain(e.what());
+    r.reject_id = proto::tail_id(line);
+    if (!r.reject_id) return false;
+    m = std::move(r);
+  }
+  return true;
+}
+Events new_inbox(int fd, size_t max_line, size_t max_inbox) {
+  Events ev;
+  {
+    srv::Bounds b;
+    b.name = "srvconn_test";
+    b.max_line = max_line;
+    b.max_inbox = max_inbox;
+    b.prep = prep_line;
+    srv::Conn c(dup(fd), 64u << 20, 30, b);
+    for (;;) {
+      { std::lock_guard<std::mutex> lk(c.mu); if (c.eof) break; }
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    std::deque<srv::In> got;
+    bool eof = false;
+    c.take(got, false, &eof);
+    for (auto& m : got) ev.push_back(msg_str(m.v, m.pre != nullptr, m.bytes, m.reject, m.reject_id));
+    if (!eof) ev.push_back("no eof");
+  }
   ev.push_back("eof");
   return ev;
 }
@@ -272,6 +395,56 @@ int main() {
     checks += 2;
     if (ai != bi) { bad++; fprintf(stderr, "srvconn_test: stream %zu ink_server differs\n", k); }
     if (ag != bg) { bad++; fprintf(stderr, "srvconn_test: stream %zu glm5f_server differs\n", k); }
+  }
+  // ---- S7: server.mm's input bounds in srv::Conn (line size, inbox size, oversize and bad lines answered to the tail id,
+  // a line with no id dropping the client) vs server.mm's own reader and inbox, on every stream above and on inbox
+  // streams: gens over a small inbox (refused "overloaded" once it holds one), cancels / control ops / lines without an op
+  // passing a full inbox, schemas, an oversized gen, a bad line with an id, and a line with none (the reading ends).
+  {
+    auto gen = [](int id, int n, const char* extra = "") {
+      std::string l = "{\"op\":\"gen\",\"tokens\":[";
+      for (int i = 0; i < n; i++) l += (i ? ",7" : "7");
+      return l + "]" + extra + ",\"id\":" + std::to_string(id) + "}\n";
+    };
+    std::vector<std::vector<std::string>> inbox_streams = {
+        {gen(40, 2), gen(41, 2), gen(42, 2), "{\"op\":\"cancel\",\"id\":40}\n", gen(43, 1), "{\"op\":\"stats\",\"id\":44}\n",
+         "{\"tokens\":[1,2,3],\"id\":45}\n", gen(46, 1, ",\"json_schema\":{\"type\":\"object\"}"), gen(47, 0)},
+        {gen(50, 1), "{\"op\":\"gen\",\"tokens\":[1,,\"id\":51}\n", gen(52, 1), "{\"pad\":\"" + big + "\",\"op\":\"gen\",\"id\":53}\n", gen(54, 1)},
+        {gen(60, 1), gen(61, 1), "not json and no id\n", gen(62, 1)},
+        {gen(70, 400), gen(71, 1), "{\"op\":\"vocab\",\"hex\":[\"41\"]}\n", gen(72, 1)},
+    };
+    int nin = 0;
+    for (auto& st : inbox_streams) streams.push_back(st);
+    for (size_t k = 0; k < streams.size(); k++)
+      for (size_t mx : {kMax, (size_t)SIZE_MAX})
+        for (size_t inb : {(size_t)400, (size_t)SIZE_MAX}) {
+          const Events a = through(streams[k], [&](int fd) { return legacy_inbox(fd, mx, inb); }, 50);
+          const Events b = through(streams[k], [&](int fd) { return new_inbox(fd, mx, inb); }, 50);
+          checks++, nin++;
+          if (a != b) {
+            bad++;
+            fprintf(stderr, "srvconn_test: stream %zu server.mm inbox (max_line %zu, max_inbox %zu) differs\n", k, mx, inb);
+            for (size_t i = 0; i < std::max(a.size(), b.size()); i++)
+              fprintf(stderr, "  %-60.60s | %.60s\n", i < a.size() ? a[i].c_str() : "-", i < b.size() ? b[i].c_str() : "-");
+          }
+        }
+    {  // the bounds bite in these streams (the comparison is not vacuous)
+      const Events a = through(inbox_streams[0], [&](int fd) { return new_inbox(fd, kMax, 400); }, 50);
+      int over = 0, oversize = 0;
+      for (auto& e : a) over += e.find("overloaded") != std::string::npos;
+      const Events b2 = through(inbox_streams[1], [&](int fd) { return new_inbox(fd, kMax, SIZE_MAX); }, 50);
+      for (auto& e : b2) oversize += e.find("exceeds INFERD_MAX_LINE_MIB") != std::string::npos && e.rfind("reject 53 ", 0) == 0;
+      const Events c3 = through(inbox_streams[2], [&](int fd) { return new_inbox(fd, SIZE_MAX, SIZE_MAX); }, 50);
+      const bool dropped = c3.size() == 3 && c3[2] == "eof";  // 60, 61, then the reading ends (62 never read)
+      checks++;
+      if (!(over >= 2 && oversize == 1 && dropped)) {
+        bad++;
+        fprintf(stderr, "srvconn_test: bounds did not bite: %d overloaded, %d oversized, dropped %d\n", over, oversize, dropped);
+      }
+      printf("srvconn_test: server.mm bounds: %d streams x 4 bounds equal to server.mm's reader + inbox; %d gens refused "
+             "overloaded at a 400-byte inbox, oversized gen answered to its tail id, no-id line ends the reading\n", (int)streams.size(), over);
+    }
+    (void)nin;
   }
   // ---- the event queue (S2b): a slow reader, a stalled reader, a size limit ----
   {  // slow reader: every byte arrives in order and no flush blocks

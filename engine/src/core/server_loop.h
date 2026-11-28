@@ -91,9 +91,10 @@ inline void serve(Engine& e, int fd, size_t max_out, double stall_s) {
   bool alive = true;
   const std::function<void()> body = [&] {
     if (!conn.flush(e.name)) { alive = false; return; }
-    std::deque<std::string> lines;
+    std::deque<In> lines;
     if (!conn.take(lines, waiting.empty() && running.empty() && !e.busy())) { alive = false; return; }
-    for (auto& line : lines) {
+    for (auto& in : lines) {
+      const std::string& line = in.text;
       if (line.empty()) continue;
       Line l;
       if (!parse_line(d, line, l)) { alive = false; return; }

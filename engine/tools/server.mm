@@ -47,41 +47,36 @@
 
 using srv::base64_u16;  // image features (src/core/srv_proto.h)
 
-static std::mutex mu;
 static std::mutex sch_mu;  // held by the main thread while it works on the scheduler (the shutdown flush takes it)
 static std::atomic<bool> stopping{false};
-static std::condition_variable cv;
-// A request line, parsed (and, for structured output, its schema compiled) on the reader thread, off the GPU loop.
-struct Msg {
-  json::Value v;
+// A request line is parsed (and, for structured output, its schema compiled) on the reader thread, off the GPU loop:
+// srv::Conn's prep hook (prep_line below) fills an srv::In, whose `pre` holds the compiled schema.
+struct Schema {
   std::shared_ptr<const gram::Grammar> grammar;
   std::string grammar_err;
-  size_t bytes = 0;     // what it holds against the inbox budget
-  std::string reject;   // refused by the reader (oversized line, inbox full): fail request reject_id with this
-  uint64_t reject_id = 0;
 };
-static std::deque<Msg> inbox;
-// Bounds on what the reader buffers (Codex review 2026-11-03, R02): one request line (INFERD_MAX_LINE_MIB; default:
-// a max_ctx prompt of image rows, so every request the engine could serve fits) and the parsed requests waiting for
-// the GPU loop (INFERD_INBOX_MIB; at least one maximal line). A line over its limit is discarded as it streams in and
-// its request fails (the front end writes "id" last, so it is read from the line's tail); a "gen" that would overfill
-// the inbox fails at once with "error: overloaded". Cancels and control ops always pass. Both are per-request errors.
-static size_t max_line = 256u << 20, max_inbox = 512u << 20, inbox_bytes = 0;
+// Bounds on what the reader buffers (Codex review 2026-11-03, R02; srv::Bounds in src/core/srv_proto.h since S7): one
+// request line (INFERD_MAX_LINE_MIB; default: a max_ctx prompt of image rows, so every request the engine could serve
+// fits) and the parsed requests waiting for the GPU loop (INFERD_INBOX_MIB; at least one maximal line). A line over its
+// limit is discarded as it streams in and its request fails (the front end writes "id" last, so it is read from the
+// line's tail); a "gen" that would overfill the inbox fails at once with "error: overloaded". Cancels and control ops
+// always pass. Both are per-request errors.
+static size_t max_line = 256u << 20, max_inbox = 512u << 20;
 
 // Compiled schemas, keyed by their compact JSON text (agents repeat their schema every turn); LRU, 64 entries.
 // Compilation is bounded (gram::kMax*); any error becomes the request's error, never a crash of the engine.
-static void compile_schema(Msg& m) {
+static void compile_schema(const json::Value& v, Schema& m) {
   static std::mutex cmu;
   static std::list<std::pair<std::string, std::shared_ptr<const gram::Grammar>>> lru;
   try {
-    std::string key = gram::dump(m.v["json_schema"]);
+    std::string key = gram::dump(v["json_schema"]);
     if (key.size() > gram::kMaxSchemaBytes) throw gram::Error("schema is larger than 64 KiB");
     {
       std::lock_guard<std::mutex> l(cmu);
       for (auto it = lru.begin(); it != lru.end(); ++it)
         if (it->first == key) { lru.splice(lru.begin(), lru, it); m.grammar = it->second; return; }
     }
-    auto g = std::make_shared<const gram::Grammar>(m.v["json_schema"]);
+    auto g = std::make_shared<const gram::Grammar>(v["json_schema"]);
     std::lock_guard<std::mutex> l(cmu);
     lru.emplace_front(std::move(key), g);
     if (lru.size() > 64) lru.pop_back();
@@ -91,42 +86,30 @@ static void compile_schema(Msg& m) {
       m.grammar_err += (std::isalnum((unsigned char)*p) || strchr(" .,:;_()+*?[]{}^$|/-", *p)) ? *p : '?';
   }
 }
-static bool client_gone = false;
 
 using proto::tail_id;  // src/core/protocol.h
-
-static void push_msg(Msg m) {
-  {
-    std::lock_guard<std::mutex> l(mu);
-    if (m.reject.empty() && m.v["op"].s == "gen" && !inbox.empty() && inbox_bytes + m.bytes > max_inbox) {
-      Msg r;
-      r.reject = "error: overloaded: the engine's request inbox is full (INFERD_INBOX_MIB)";
-      try { r.reject_id = (uint64_t)m.v["id"].i64(); } catch (...) {}
-      m = std::move(r);
-    }
-    inbox_bytes += m.bytes;
-    inbox.push_back(std::move(m));
-  }
-  cv.notify_one();
-}
-
 using proto::plain;
 
-// A line that does not parse (Codex review 2026-11-04, R05: it used to be logged and dropped, so its request never
-// ended) fails its request: the id is recovered from the line's tail, where the front end writes it. A line whose id
-// cannot be recovered fails the connection (returns false): every open request then ends, rather than one waiting
-// forever.
-static bool handle_line(const std::string& line) {
+// The reader thread's work on one line (srv::Bounds::prep). A line that does not parse (Codex review 2026-11-04, R05:
+// it used to be logged and dropped, so its request never ended) fails its request: the id is recovered from the line's
+// tail, where the front end writes it. A line whose id cannot be recovered fails the connection (returns false): every
+// open request then ends, rather than one waiting forever.
+static bool prep_line(const std::string& line, srv::In& m) {
   if (line.empty()) return true;
   try {
-    Msg m{json::parse(line)};
+    m.v = json::parse(line);
     // Parsed requests are larger than their text: every array element is a json::Value.
     m.bytes = line.size();
     for (const char* k : {"tokens", "mrope", "stop", "snap_at"}) m.bytes += m.v[k].a.size() * sizeof(json::Value);
-    if (m.v["op"].s == "gen" && m.v.has("json_schema")) compile_schema(m);
-    push_msg(std::move(m));
+    if (m.v["op"].s == "gen" && m.v.has("json_schema")) {
+      auto sc = std::make_shared<Schema>();
+      compile_schema(m.v, *sc);
+      m.pre = sc;
+    }
+    m.gen = m.v["op"].s == "gen";  // the inbox bound (srv::Conn::push) refuses only these
+    try { m.id = (uint64_t)m.v["id"].i64(); } catch (...) {}
   } catch (std::exception& e) {
-    Msg r;
+    srv::In r;
     r.reject = "error: bad request: " + plain(e.what());
     r.reject_id = tail_id(line);
     if (!r.reject_id) {
@@ -134,31 +117,14 @@ static bool handle_line(const std::string& line) {
       return false;
     }
     fprintf(stderr, "bad request id%llu: %s\n", (unsigned long long)r.reject_id, e.what());
-    push_msg(std::move(r));
+    m = std::move(r);
   }
   return true;
 }
 
-static void reader(int fd) {  // the shared reader (src/core/srv_proto.h read_lines): R02 bounds, one Msg per line
-  srv::read_lines(fd, max_line, handle_line,
-                  [](const std::string& tail) {  // an oversized line, discarded as it streamed in
-                    Msg r;
-                    r.reject = "error: bad request: request line exceeds INFERD_MAX_LINE_MIB (" + std::to_string(max_line >> 20) + " MiB)";
-                    r.reject_id = tail_id(tail);
-                    fprintf(stderr, "inferd: discarded an oversized request line (id%llu)\n", (unsigned long long)r.reject_id);
-                    push_msg(std::move(r));
-                  },
-                  [] {});
-  std::lock_guard<std::mutex> l(mu);
-  client_gone = true;
-  cv.notify_one();
-}
-
-// Event output (R02; src/core/srv_proto.h flush_out): events queue in `out` and go out on the non-blocking socket
-// after every step; a client that lets more than INFERD_OUT_MIB (64) queue up, or takes nothing for INFERD_OUT_STALL_S
-// (30) while events wait, is dropped: its requests are cancelled as on a disconnect.
-static uint64_t out_sent = 0;  // bytes the client has taken (progress for the stall deadline)
-static bool flush_out(int fd, std::string& out, size_t& off) { return srv::flush_out(fd, out, off, out_sent); }
+// Event output (R02; srv::Conn's queue, src/core/srv_proto.h): events queue and go out on the non-blocking socket
+// around every step; a client that lets more than INFERD_OUT_MIB (64) queue up, or takes nothing for
+// INFERD_OUT_STALL_S (30) while events wait, is dropped: its requests are cancelled as on a disconnect.
 
 // Typed request fields (R03; src/core/srv_proto.h): ".n" read a string or an object as 0 and ".s" a number as "".
 using srv::num_field;
@@ -454,36 +420,24 @@ int main(int argc, char** argv) {
     if (ls < 0) return 1;
     printf("inferd: listening on %s\n", argv[2]);
 
+    srv::Bounds bounds;  // R02 (see max_line)
+    bounds.name = "inferd";
+    bounds.max_line = max_line;
+    bounds.max_inbox = max_inbox;
+    bounds.prep = prep_line;
     for (;;) {
       int fd = accept(ls, nullptr, nullptr);
       if (fd < 0) continue;
-      fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);  // writes never block the GPU loop (flush_out)
       {
-        std::lock_guard<std::mutex> l(mu);
-        client_gone = false;
-        inbox.clear();
-        inbox_bytes = 0;
-      }
-      std::thread rd(reader, fd);
-      std::string out;
-      size_t out_off = 0;
-      uint64_t seen_sent = out_sent;
-      auto out_progress = std::chrono::steady_clock::now();
+      srv::Conn conn(fd, max_out, out_stall, bounds);  // non-blocking socket (writes never block the GPU loop), reader thread
       sch.emit = [&](const Event& e) {  // token (+ logprobs in extra) or done event lines (src/core/srv_proto.h)
-        srv::event_line(out, e.id, e.done, e.done ? 0 : e.tokens[0], e.reason, e.prompt_tokens, e.completion_tokens,
+        srv::event_line(conn.out.out, e.id, e.done, e.done ? 0 : e.tokens[0], e.reason, e.prompt_tokens, e.completion_tokens,
                         e.cached_tokens, e.extra);
       };
       for (;;) {
-        std::deque<Msg> msgs;
-        bool gone;
-        {
-          std::unique_lock<std::mutex> l(mu);
-          if (sch.idle() && out.empty()) cv.wait(l, [] { return !inbox.empty() || client_gone; });
-          else if (sch.idle()) cv.wait_for(l, std::chrono::milliseconds(20), [] { return !inbox.empty() || client_gone; });
-          msgs.swap(inbox);
-          inbox_bytes = 0;
-          gone = client_gone;
-        }
+        std::deque<srv::In> msgs;
+        bool gone = false;
+        conn.take(msgs, sch.idle(), &gone);
         while (stopping) std::this_thread::sleep_for(std::chrono::seconds(1));  // the shutdown thread owns it now
         std::lock_guard<std::mutex> sl(sch_mu);
         for (auto& msg : msgs) try {  // a malformed field fails its request, never the engine (strict json.h throws)
@@ -505,7 +459,7 @@ int main(int argc, char** argv) {
             else if (op == "stats") why = "ok";
             if (!why.empty()) {
               extra = ",\"stats\":" + sch.stats_json();
-              out += srv::op_done(id, why, extra);
+              conn.out.out += srv::op_done(id, why, extra);
               continue;
             }
           }
@@ -570,11 +524,12 @@ int main(int argc, char** argv) {
               sch.emit(Event{id, {}, true, "error: json_schema needs the vocab op first", (int)r.prompt.size(), 0, 0});
               continue;
             }
-            if (!msg.grammar) {
-              sch.emit(Event{id, {}, true, "error: json_schema: " + msg.grammar_err, (int)r.prompt.size(), 0, 0});
+            const Schema* sc = static_cast<const Schema*>(msg.pre.get());  // compiled on the reader thread (prep_line)
+            if (!sc || !sc->grammar) {
+              sch.emit(Event{id, {}, true, "error: json_schema: " + (sc ? sc->grammar_err : std::string()), (int)r.prompt.size(), 0, 0});
               continue;
             }
-            const auto& g = msg.grammar;
+            const auto& g = sc->grammar;
             const int think_end = v.has("think_end") ? v["think_end"].i() : -1;
             if (think_end < -1 || think_end >= mi.vocab) throw std::runtime_error("think_end out of range");
             r.grammar = std::make_shared<gram::Matcher>(g, think_end);
@@ -592,29 +547,20 @@ int main(int argc, char** argv) {
           std::string why = "error: bad request: " + plain(ex.what(), 140);  // plain text, as for json_schema errors
           if (eid && msg.v["op"].s != "cancel" && msg.v["op"].s != "vocab") sch.emit(Event{eid, {}, true, why, 0, 0, 0});
         }
-        if (!gone && !flush_out(fd, out, out_off)) gone = true;  // events go out around each step, never blocking it (R02)
+        if (!gone && !conn.out.flush(fd)) gone = true;  // events go out around each step, never blocking it (R02)
         if (!gone) {
           @autoreleasepool { sch.step(); }
-          if (!flush_out(fd, out, out_off)) gone = true;
-          const auto now = std::chrono::steady_clock::now();
-          if (out.empty() || out_sent != seen_sent) out_progress = now, seen_sent = out_sent;
-          if (!gone && !out.empty() &&
-              (out.size() - out_off > max_out || std::chrono::duration<double>(now - out_progress).count() > out_stall)) {
-            fprintf(stderr, "inferd: client is not reading its events (%.1f MiB queued): dropping it, its requests cancelled\n",
-                    (out.size() - out_off) / 1048576.0);
-            gone = true;
-          }
+          if (!conn.flush("inferd")) gone = true;  // the client is gone, or not reading its events (stall / size limit)
         }
         if (gone) {
-          shutdown(fd, SHUT_RDWR);  // the reader returns; nothing more is written to this client
+          conn.hangup();  // the reader returns; nothing more is written to this client
           sch.drain();  // nothing in flight while slots and blocks are freed
           while (!sch.running.empty()) sch.finish(sch.running.size() - 1, "cancelled");
           sch.waiting.clear();
           break;
         }
       }
-      rd.join();
-      close(fd);
+      }  // ~Conn: the reader joined, the socket closed
       if (sch.spill && sch.spill->async)
         printf("inferd: SPILL_ASYNC: %.2f s in spill() (index + state copies), %.2f s waiting for the writer (%llu block "
                "allocations waited for it)\n", sch.spill->spill_s, sch.spill->async_wait_s, (unsigned long long)sch.stat_async_waits);
