@@ -62,9 +62,14 @@ inline void affine_quantize_row(Get get, int K, int bits, int gs, uint8_t* codes
       float q = std::min(std::round((v[i] - bias) / scale), n_bins);
       if (!(q > 0.f)) q = 0.f;  // Metal's float -> uchar conversion saturates (and -0 / NaN give 0)
       const uint32_t c = (uint32_t)q;
-      const size_t bit = (size_t)(g0 + i) * bits;
-      for (int b = 0; b < bits; b++)
-        if ((c >> b) & 1u) codes[(bit + b) >> 3] |= (uint8_t)(1u << ((bit + b) & 7));
+      const size_t e = (size_t)(g0 + i);
+      if (bits == 8) codes[e] = (uint8_t)c;                                  // the common widths: one store
+      else if (bits == 4) codes[e >> 1] |= (uint8_t)(c << ((e & 1) * 4));    // low nibble first
+      else {
+        const size_t bit = e * bits;
+        for (int b = 0; b < bits; b++)
+          if ((c >> b) & 1u) codes[(bit + b) >> 3] |= (uint8_t)(1u << ((bit + b) & 7));
+      }
     }
   }
 }
