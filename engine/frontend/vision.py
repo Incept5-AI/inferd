@@ -4,7 +4,7 @@
 #             can tell different images apart; inferd takes these rows' embeddings from `embeds`),
 #   embeds  - bf16 [n_image_tokens, hidden] image features in prompt order,
 #   mrope   - interleaved M-RoPE positions [L, 3] (t, h, w), and rope_delta for the generated tokens.
-import base64, glob, hashlib, importlib, io, json, types, urllib.request
+import base64, glob, hashlib, importlib, io, json, math, types, urllib.request
 
 import mlx.core as mx
 # Keep MLX's buffer cache small: the vision tower shares the GPU with inferd, whose KV pool is sized to the budget
@@ -398,11 +398,125 @@ class GlimmerVision:
         return tokens, np.array(feats.view(mx.uint16)).astype("<u2").tobytes(), None, 0
 
 
+MAX_AUDIO_BYTES = 32 << 20
+
+
+def has_audio(messages):
+    return any(isinstance(m.get("content"), list) and any(p.get("type") in ("input_audio", "audio") for p in m["content"])
+               for m in messages)
+
+
+def load_audio(part, sr):
+    """An OpenAI input_audio part ({"input_audio": {"data": base64, "format": "wav" | "mp3" | "flac" | ...}}) -> mono
+    float32 at `sr` Hz (mlx_audio's reader and resampler, as mlx_vlm's load_audio)."""
+    from mlx_audio.audio_io import read
+    from mlx_audio.utils import resample_audio
+    a = part.get("input_audio") if part.get("type") == "input_audio" else part.get("audio", part)
+    data = a.get("data") if isinstance(a, dict) else None
+    if not isinstance(data, str) or not data:
+        raise ValueError("input_audio needs base64 data (input_audio.data)")
+    if len(data) > (MAX_AUDIO_BYTES + 2) // 3 * 4 + 1024:
+        raise ValueError(f"audio larger than {MAX_AUDIO_BYTES >> 20} MiB")
+    try:
+        raw = base64.b64decode("".join(data.split()), validate=True)
+        audio, rate = read(io.BytesIO(raw), dtype="float32")
+    except Exception as e:
+        raise ValueError(f"cannot decode input_audio: {str(e)[:200]}") from None
+    audio = np.asarray(audio, dtype=np.float32)
+    if audio.ndim > 1:
+        audio = audio.mean(axis=1)
+    if rate != sr:
+        audio = np.asarray(resample_audio(audio, rate, sr), dtype=np.float32)
+    return audio
+
+
+class GemmaUnifiedMedia:
+    """Gemma-4 unified (12B; mlx_vlm models/gemma4_unified) AUDIO input. The model has no audio encoder: each 640-sample
+    frame of 16 kHz waveform (40 ms) is one soft token, embed_audio = scaleless RMS norm + a linear projection into the
+    LM width. The template's `<|audio|>` per audio part becomes <|audio> + n x <|audio|> + <audio|> (n = ceil(ms / 40),
+    at most audio_seq_length = 750, 30 s). Audio spans stay causal (mlx_vlm keeps prompts with audio causal), 1-D
+    positions, and the features bypass the sqrt(hidden) embedding scale (engine: embed_ext after it). Images on this
+    model need the Gemma-4 bidirectional vision attention in the engine: refused here until that lands."""
+    needs_render = True
+    audio = True
+
+    def __init__(self, model_dir, encode):
+        from pathlib import Path
+        from mlx_vlm.utils import load_model
+        importlib.import_module("mlx_vlm.models.gemma4_unified")
+        raw = json.load(open(f"{model_dir}/config.json"))
+        if not raw.get("audio_config"):
+            raise ValueError("this checkpoint has no audio input")
+        self.encode = encode
+        self.model = load_model(Path(model_dir), lazy=True)
+        pc = {}
+        try:
+            pc = json.load(open(f"{model_dir}/processor_config.json"))
+        except OSError:
+            pass
+        fe = pc.get("feature_extractor") or {}
+        self.sr = int(fe.get("sampling_rate", 16000))
+        self.spt = int(raw["audio_config"].get("audio_samples_per_token", 640))
+        self.ms_per_token = float(pc.get("audio_ms_per_token", 40))
+        self.max_tokens = int(pc.get("audio_seq_length", 750))
+        self.audio_token = raw["audio_token_id"]
+        self.boa = raw["boa_token_id"]
+        self.eoa = raw.get("eoa_token_id")
+        if self.eoa is None:  # '<audio|>' (not in the config of the mlx-community build)
+            from transformers import AutoTokenizer
+            self.eoa = AutoTokenizer.from_pretrained(model_dir).convert_tokens_to_ids("<audio|>")
+        self.vocab = raw.get("text_config", raw)["vocab_size"]
+        self.prep_digest = hashlib.sha256(json.dumps({"audio": raw.get("audio_config"), "sr": self.sr, "vocab": self.vocab,
+                                                      "type": "gemma4_unified"}, sort_keys=True).encode()).digest()
+
+    def prepare(self, messages, tools=None, render=None, **template_kw):
+        if has_images(messages):
+            raise ValueError("images are not supported for gemma4_unified checkpoints yet (audio is)")
+        waves, msgs = [], []
+        for m in messages:
+            c = m.get("content")
+            if isinstance(c, list):
+                parts = []
+                for p in c:
+                    if p.get("type") in ("input_audio", "audio"):
+                        waves.append(load_audio(p, self.sr)); parts.append({"type": "audio"})
+                    else:
+                        parts.append(p)
+                m = {**m, "content": parts}
+            msgs.append(m)
+        if len(waves) > _env_int("INFERD_AUDIO_MAX_COUNT", 8):
+            raise ValueError("too many audio parts in one request")
+        ids = self.encode(render(msgs))
+        if sum(t == self.audio_token for t in ids) != len(waves):
+            raise ValueError(f"the prompt has {sum(t == self.audio_token for t in ids)} audio placeholders for {len(waves)} audio parts")
+        feats_all, ntoks = [], []
+        for w in waves:
+            n = math.ceil(len(w) / self.sr * 1000 / self.ms_per_token)
+            if n > self.max_tokens:
+                raise ValueError(f"audio longer than {self.max_tokens * self.ms_per_token / 1000:g} s")
+            if n == 0:
+                raise ValueError("empty audio")
+            pad = (-len(w)) % self.spt
+            frames = np.pad(w, (0, pad)).reshape(-1, self.spt)[:n]
+            f = self.model.get_audio_features(mx.array(frames[None]))
+            feats_all.append(f.astype(mx.bfloat16)); ntoks.append(n)
+        tokens, k = [], 0
+        for t in ids:
+            if t != self.audio_token:
+                tokens.append(t); continue
+            h = hashlib.sha256(b"inferd-audio-v1" + self.prep_digest + waves[k].tobytes()).digest()
+            tokens += [self.boa] + image_keys(h, ntoks[k], self.vocab) + [self.eoa]
+            k += 1
+        emb = mx.concatenate(feats_all) if feats_all else mx.zeros((0, 1), mx.bfloat16)
+        mx.eval(emb)
+        return tokens, np.array(emb.view(mx.uint16)).astype("<u2").tobytes(), None, 0
+
+
 def load_vision(model_dir, encode=None):
     """The image adapter for this checkpoint, or ValueError naming why images are not supported."""
     raw = json.load(open(f"{model_dir}/config.json"))
     mt = raw.get("model_type", "")
-    if not raw.get("vision_config"):
+    if not raw.get("vision_config") and not raw.get("audio_config"):
         raise ValueError("this checkpoint has no vision tower; images are not supported")
     if mt in QWEN_TYPES:
         if not _tower_keys(model_dir, ("vision_tower.",)):
@@ -410,6 +524,8 @@ def load_vision(model_dir, encode=None):
         return Vision(model_dir)
     if mt == "deepseek_v41":
         return DeepseekVision(model_dir, encode)
+    if mt == "gemma4_unified":
+        return GemmaUnifiedMedia(model_dir, encode)
     if mt.startswith("muse_glimmer"):
         return GlimmerVision(model_dir, encode)
     raise ValueError(f"images are not supported for {mt} checkpoints yet")

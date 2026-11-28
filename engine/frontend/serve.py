@@ -267,7 +267,10 @@ def vision():
         if os.environ.get("VISION") != "1":  # inferd sized its KV pool without room for the tower (see run.sh)
             print("serve: loading the vision tower without VISION=1: inferd left no GPU room for it; on machines with "
                   "64 GiB or less, restart with VISION=1 before image work", file=sys.stderr, flush=True)
-        from vision import load_vision  # per model_type (vision.py): ValueError (400) when the family has no adapter
+        try:  # per model_type (vision.py): ValueError (400) when the family has no adapter
+            from vision import load_vision
+        except ImportError as e:  # MLX / mlx_vlm missing from this environment
+            raise ValueError(f"image and audio input are unavailable here ({str(e)[:120]})") from None
         _vision = load_vision(args.model, encode=encode_cached)
     return _vision
 
@@ -747,7 +750,12 @@ def _has_images(messages):
     """vision.has_images without importing vision.py: that import loads MLX (and mlx_vlm, PIL, transformers'
     processors) and creates a Metal device in this process. On a text-only first request it cost ~0.6-0.8 s of TTFT and
     stalled inferd's first command buffers by ~0.5 s more (M5 Pro, 2026-11-03), so it waits for the first image."""
-    return any(isinstance(m.get("content"), list) and any(p.get("type") in ("image_url", "image") for p in m["content"])
+    return any(isinstance(m.get("content"), list) and
+               any(p.get("type") in ("image_url", "image", "input_audio") for p in m["content"]) for m in messages)
+
+
+def _has_audio(messages):
+    return any(isinstance(m.get("content"), list) and any(p.get("type") == "input_audio" for p in m["content"])
                for m in messages)
 
 
@@ -782,6 +790,8 @@ def render(body):
                              "forced tool_choice are not supported with images")
         with _vision_lock:
             v = vision()
+            if _has_audio(body["messages"]) and not getattr(v, "audio", False):
+                raise ValueError("audio input (input_audio) is not supported for this model")
             if getattr(v, "needs_render", False):  # the served template renders the prompt, images as image parts
                 def _render(msgs):
                     t = tok.apply_chat_template(msgs, tools=tools, add_generation_prompt=True, tokenize=False,
@@ -1246,7 +1256,7 @@ def v_messages(msgs, param="messages"):
                     raise _bad(f"{p}.content[{k}]", "must be a content-part object")
                 if part.get("type") not in _PART_TYPES:
                     raise _bad(f"{p}.content[{k}].type", f"content parts of type {str(part.get('type'))[:40]!r} are "
-                               "not supported (text, image_url and their input_* forms are)", "unsupported_content")
+                               "not supported (text, image_url, input_audio and their input_* forms are)", "unsupported_content")
                 if isinstance(part.get("text"), str):
                     chars += len(part["text"])
         elif c is not None:
@@ -1269,7 +1279,7 @@ def v_messages(msgs, param="messages"):
     return msgs
 
 
-_PART_TYPES = ("text", "input_text", "output_text", "refusal", "image_url", "input_image", "image")
+_PART_TYPES = ("text", "input_text", "output_text", "refusal", "image_url", "input_image", "image", "input_audio")
 
 
 def v_tools(d):

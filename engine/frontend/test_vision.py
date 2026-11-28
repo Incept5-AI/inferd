@@ -154,5 +154,39 @@ class Adapters(unittest.TestCase):
                 vision.load_vision(self._dir({"model_type": mt, "vision_config": {"x": 1}}))
 
 
+class Audio(unittest.TestCase):
+    """input_audio decoding (vision.load_audio): base64 WAV -> mono float32 at the model's rate."""
+
+    def _wav(self, rate, n, ch=1):
+        import wave, numpy as np
+        b = io.BytesIO()
+        with wave.open(b, "wb") as w:
+            w.setnchannels(ch); w.setsampwidth(2); w.setframerate(rate)
+            t = np.arange(n) / rate
+            x = (np.sin(2 * np.pi * 440 * t) * 8000).astype("<i2")
+            w.writeframes(np.repeat(x, ch).tobytes())
+        return base64.b64encode(b.getvalue()).decode()
+
+    def test_wav_16k(self):
+        a = vision.load_audio({"type": "input_audio", "input_audio": {"data": self._wav(16000, 16000), "format": "wav"}}, 16000)
+        self.assertEqual(a.ndim, 1)
+        self.assertEqual(len(a), 16000)
+
+    def test_resample_and_downmix(self):
+        a = vision.load_audio({"type": "input_audio", "input_audio": {"data": self._wav(48000, 48000, 2), "format": "wav"}}, 16000)
+        self.assertEqual(a.ndim, 1)
+        self.assertLess(abs(len(a) - 16000), 4)
+
+    def test_bad_data(self):
+        with self.assertRaises(ValueError):
+            vision.load_audio({"type": "input_audio", "input_audio": {"data": "not-audio!", "format": "wav"}}, 16000)
+        with self.assertRaises(ValueError):
+            vision.load_audio({"type": "input_audio", "input_audio": {}}, 16000)
+
+    def test_has_audio(self):
+        self.assertTrue(vision.has_audio([{"role": "user", "content": [{"type": "input_audio", "input_audio": {}}]}]))
+        self.assertFalse(vision.has_audio([{"role": "user", "content": "hi"}]))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
