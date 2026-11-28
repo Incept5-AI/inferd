@@ -126,6 +126,7 @@ clang++ -std=c++20 -O2 -ffp-contract=off -Isrc tools/gguf_test.cc -o build/gguf_
 clang++ -std=c++20 -O2 -ffp-contract=off -Isrc tools/gguf_map_check.cc -o build/gguf_map_check  # host-only: the qwen35 GGUF map vs an MLX bf16 checkpoint
 clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framework IOKit -framework IOSurface tools/load_plan.mm -o build/load_plan  # dry-run start-up planner (headers only): run.sh plan
 clang++ -std=c++20 -O2 -Isrc tools/snapgap_test.cc -o build/snapgap_test  # host-only: the real Scheduler on a stub model: snapshot eviction, SNAP_KEEP_GAP (c39)
+clang++ -std=c++20 -O2 -Isrc tools/mtp_table_test.cc -o build/mtp_table_test  # host-only: the real Scheduler + a stub MtpDrafter: draft chains stay inside the uploaded block table (mtpguard)
 clang++ -std=c++20 -O2 -Isrc tools/registry_test.cc -o build/registry_test  # host-only: option-kind rules (ActQAT, Approx off under exact) (C2)
 clang++ -std=c++20 -O2 -Isrc tools/route_test.cc -o build/route_test  # host-only: the GEMM route table vs the pre-P12 chain (P12)
 clang++ -std=c++20 -O2 -Isrc tools/srvproto_test.cc -o build/srvproto_test  # host-only: the five servers' socket protocol vs its golden lines (Phase D S1)

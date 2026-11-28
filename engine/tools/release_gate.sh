@@ -56,6 +56,7 @@ step "host: json" ./build/json_test
 step "host: logits processing" ./build/lproc_test
 step "host: spill" ./build/spill_test
 step "host: snapshot eviction (SNAP_KEEP_LIVE / SNAP_KEEP_GAP; the follow-up cache-miss regression)" ./build/snapgap_test
+step "host: MTP draft chains vs the uploaded block table (mtp_table_test)" ./build/mtp_table_test
 step "host: stephost" ./build/stephost_test
 step "host: weights" ./build/weights_test
 step "host: GEMM route table = the pre-P12 routing" ./build/route_test

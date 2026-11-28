@@ -121,6 +121,12 @@ struct GlmMtpDrafter final : MtpDrafter {
     const int S = (int)ds.size();
     if (!S || npass <= 0) return;
     npass = std::min(npass, kMaxBlock);
+    for (int b = 0; b < S; b++)  // mtpguard: the chain writes MTP KV at pos - 1 + j for j < npass; the table must cover it
+      if (ds[b].blocks && (ds[b].pos - 1 + npass - 1) / KV_BLOCK >= (int)ds[b].blocks->size()) {
+        fprintf(stderr, "%s: slot %d draft chain reaches position %d (block %d) but only %zu blocks are allocated\n", "GlmMtpDrafter::encode_draft",
+                ds[b].slot, ds[b].pos - 1 + npass - 1, (ds[b].pos - 1 + npass - 1) / KV_BLOCK, ds[b].blocks->size());
+        abort();
+      }
     Qwen35::BatchState main = m.save_batch();
     std::vector<int> toks(S);
     for (int b = 0; b < S; b++) {

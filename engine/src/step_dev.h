@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <unordered_map>
 #include "core/config.h"
 #include "core/step.h"
 #include "backend/metal/gpu.h"
@@ -16,6 +17,8 @@
 constexpr int kVTopShards = 64;  // verify rows' sharded top-16 (speculative sampling)
 
 struct StepDev {
+  static constexpr int kBtPoison = -1;  // block-table padding: a page no pool has (kernels index it as an unsigned slot)
+  std::unordered_map<int*, int> row_hw;  // block-table row -> entries valid since its last fill (the rest is kBtPoison)
   // Per-token inputs: tok, pos, tseq (index of the token's sequence in this step).
   // Per-sequence inputs: slot, block_table row, seq_start/seq_len (its token rows), out_row (row for logits).
   BufRef tok, pos, tseq, slot, block_table, seq_start, seq_len, out_row;
@@ -62,6 +65,15 @@ struct StepDev {
         abort();
       }
       for (size_t j = 0; j < nb; j++) block_table.ptr<int>()[b * max_blocks + j] = (*bl)[j];
+      // mtpguard: entries past this step's blocks hold kBtPoison, never an earlier step's ids, so a kernel (or a drafter)
+      // that reads past the sequence's blocks reads an invalid page instead of aliasing another sequence's block.
+      // Only the tail since the row's last fill is rewritten (a first-seen row: its whole tail).
+      {
+        int* row = block_table.ptr<int>() + (size_t)b * max_blocks;
+        auto it = row_hw.try_emplace(row, max_blocks).first;
+        for (int j = (int)nb; j < it->second; j++) row[j] = kBtPoison;
+        it->second = (int)nb;
+      }
       const core::Media& md = h.seq_media[b];
       for (int t = r0; t < r0 + n; t++) {
         const int p = h.row_pos[t];
