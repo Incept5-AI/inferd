@@ -170,6 +170,7 @@ constexpr double kBig = 1e18;
   X(DS_A8, Correctness, Approx, Atoi, 0, "", 0, 1 << 20, "OPT-IN, DeepSeek V4.1: int8-activation expert GEMMs from this many rows (0 off; measured at 256). Cost: KL level with exact on the 7-position P0 set (9.3e-4 vs 9.9e-4 mean, one prompt); gain: served prefill +11-13% (with DS_A8D)") \
   X(DS_A8D, Correctness, Approx, Atoi, 0, "", 0, 1 << 20, "OPT-IN, DeepSeek V4.1: int8 activations for the down projection too, from this many rows (measured at 256 with DS_A8)") \
   X(DS_CED, Correctness, Approx, Atoi, 0, "", 0, 1 << 20, "DeepSeek V4.1: compressed-cache prefill (CED; never cacheable). A separate named option: not in `fast`") \
+  X(DS_REPLAY, Correctness, Approx, Atoi, 0, "", 0, 1 << 16, "OPT-IN, DeepSeek V4.1: decoder SWA bounded replay (arXiv 2609.19969 sec. 3.2.2; Pico ced.md): with DS_CONE, a prompt end that adds >= N rows (1 = the window, 128) runs the decoder half (layers 20..39) on its last N rows only, with every decoder layer's window cut at the replay start; turns adding fewer rows continue exactly from the decoder rings. Not exact (decoder SWA KV of layers 21..39 approximate; the model was post-trained with it). Cost / gain: results/ds-replay-2026-11-28") \
   X(DS_ATTN_NAX, Correctness, Approx, Atoi, 0, "", 0, 1 << 20, "OPT-IN since 21 Nov (was 16): DeepSeek V4.1 NAX sparse attention (fp16 P) from this many rows (0 off). Cost not measured (PLAN §4 #15)") \
   X(DS_ATTN_PLO, Correctness, Exact, Flag, 0, "", 0, 1, "DeepSeek V4.1: hi/lo split of P in the NAX attention (closer to fp32)") \
   X(DS_LMQA, Correctness, Exact, Atoi, 16, "", 0, 129, "DeepSeek V4.1: sequences with at most this many rows in a step attend through ops::LatentMqaDecode (split-K fp32, deterministic; window read in place); 0 = ds_attn3") \
@@ -819,7 +820,7 @@ inline const std::vector<PresetSet>& preset_exact() {
   static const std::vector<PresetSet> p = {
       {"KV8", "0"}, {"KV4", "0"}, {"ATTN_IQ", "0"}, {"W4A8", "0"}, {"QA8", "0"}, {"PF8", "0"}, {"MOE_QA8", "0"},
       {"GLM_A8", "0"}, {"GLM_ROUTER_BF16", "0"}, {"STATE_BF16", "0"}, {"ANE_UNITS", "0"}, {"QSA_DENSE", "0"},
-      {"FN_ALLOW_LONG", "0"}, {"DS_A8", "0"}, {"DS_A8D", "0"}, {"DS_CED", "0"}, {"DS_ATTN_NAX", "0"}, {"G5_QA8", "0"},
+      {"FN_ALLOW_LONG", "0"}, {"DS_A8", "0"}, {"DS_A8D", "0"}, {"DS_CED", "0"}, {"DS_REPLAY", "0"}, {"DS_ATTN_NAX", "0"}, {"G5_QA8", "0"},
       {"G5_MMA_P16", "0"}, {"FN_ATTN_P16", "0"}, {"FN_ROUTER_BF16", "0"}, {"INK_W8", "0"}};
   return p;
 }

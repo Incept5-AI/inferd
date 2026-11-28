@@ -783,6 +783,11 @@ struct Dsv41 {
       if (ok && ced_min <= 0) {
         cone_mid = mid;
         cone_rows = c.window + (c.layers - 1 - mid) * (c.window - 1);
+        if (const int rp = knob::i(KN::DS_REPLAY); rp > 0) {
+          replay_rows = std::max(c.window, rp == 1 ? c.window : rp);
+          cone_rows = std::min(cone_rows, replay_rows);
+          fprintf(stderr, "deepseek_v41: DS_REPLAY: decoder SWA bounded replay of %d rows (approximate; window cut at the replay start)\n", cone_rows);
+        }
         cone_ring = (cone_rows + 31) / 32 * 32;
         if (!st2.buf) { st2 = B(R * 4 * H * 2); mixA2 = B(R * 24 * 4); xn2 = B(R * H * 2); posb2 = B(R * 4); rowsel = B(R * 4); }
         mixF2 = B(R * 24 * 4);
@@ -955,6 +960,12 @@ struct Dsv41 {
   // computes are wrong (their window reaches before the cone) and are never read by a row that is kept. Bit-identical to
   // running every row as long as the kernels' per-row results do not depend on the row count (gated).
   int cone_mid = -1, cone_rows = 0, cone_ring = 0;
+  // DS_REPLAY (opt-in, approximate; arXiv 2609.19969 sec. 3.2.2 "decoder SWA bounded replay", Pico's CED): the cone
+  // shrinks to replay_rows (>= window) and a prompt end that replays (it adds >= replay_rows rows, or follows chunks that
+  // skipped the decoder half) cuts every decoder layer's window at the replay's first row: a query at position i reads
+  // window keys in [max(s, i - W + 1), i]. The midpoint's compression (every layer's global KV) stays exact for every row;
+  // only the decoder layers' window KV of the replay rows (and the rows that read it) differ from a full pass.
+  int replay_rows = 0;
   BufRef mixF2;
   // DS_QAT (p20-ds step 4): DeepSeek's official activation rounding (fakequant.py / kernel.py): FP8 inputs of the FP8
   // linears and experts, FP8 window key, FP4 compressed KV (e4m3 scales, 16) and indexer q / k (ue8m0, 32), FP8 o
@@ -1232,6 +1243,11 @@ struct Dsv41 {
     if (ced_min > 0 && ced_mid > 0)
       for (int i = 0; i < n; i++)
         if (ro[i + 1] - ro[i] >= std::max(ced_min, c.window + 1)) ced[i] = 1, ced_any = true;
+    // DS_REPLAY: which items replay (decided on the state before this step: the cone below updates dec_stale / pos)
+    std::vector<char> rpl(n, 0);
+    if (replay_rows > 0 && cone_mid > 0)
+      for (int i = 0; i < n; i++)
+        if (items[i].prompt_end && (ro[i + 1] - ro[i] >= cone_rows || items[i].s->dec_stale)) rpl[i] = 1;
     bool first = true;
     static const bool prof = knob::present(KN::DS_PROF);
     double tA = 0, tB = 0, tS = 0, tC = 0;
@@ -1490,9 +1506,10 @@ struct Dsv41 {
           std::vector<char> inpl(n, 0);  // in place: LatentMqa decode over the ring (rows written before attention)
           for (int i = 0; i < n; i++) {  // P1: window rows = the kept window + this step's rows
             DsSeq& s = *items[i].s;
-            const int T = ro[i + 1] - ro[i], np = ced[i] && l >= ced_mid ? 0 : std::min(s.pos, c.window - 1);
+            const bool cut = (ced[i] && l >= ced_mid) || (rpl[i] && l >= cone_mid);  // CED / DS_REPLAY: window starts here
+            const int T = ro[i + 1] - ro[i], np = cut ? 0 : std::min(s.pos, c.window - 1);
             nps[i] = np;
-            if (lmqa && T <= lmqa_rows && !(ced[i] && l >= ced_mid)) {
+            if (lmqa && T <= lmqa_rows && !cut) {
               inpl[i] = 1;
               ring_write(e, kv.at((size_t)ro[i] * D * 2), s.pos, T, s.win[l]);
               continue;
