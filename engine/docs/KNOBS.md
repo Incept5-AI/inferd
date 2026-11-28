@@ -1,6 +1,6 @@
 # inferd knobs
 
-Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 621 knobs: 67 same-bits, 111 bit-changing, 209 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 102 experimental, 132 tooling.
+Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 622 knobs: 67 same-bits, 112 bit-changing, 209 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 102 experimental, 132 tooling.
 
 Values are those after the preset layer and before any model rule; `*` = the default has a model / machine / launch rule (see the doc). `--knobs` (or `INFERD_KNOBS=1`) prints the same table from a binary; `--print-config` prints the values a loaded server resolved.
 
@@ -21,7 +21,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `FN_ATTN_P16` | 0 | 0 | 1 | 0 | bit-changing | flash-next | Flash-Next attn_fn (decode / verify rows, QSA tiles): bf16 P instead of the hi/lo split (PPrec HiLo, the exact default since 22 Nov); on in `legacy` |
 | `FN_ROUTER_BF16` | 0 | 0 | 1 | 0 | bit-changing | flash-next | Flash-Next prefill (>= FN_ROUTER_GEMM rows): bf16 router logits (the bf16 GEMM) instead of fp32 (split-K GEMM, fp32 out, as decode); on in `legacy` |
 
-## correctness (111)
+## correctness (112)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -114,6 +114,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `G5_TOPK_ML` | bit-changing | glm5f | 1 | 1 | 1 | 1 | GLM-5.3-Flash: top-512 select of steps < 64 rows on LatentMqaDecode in 3 multi-threadgroup launches (per-chunk radix histograms, then each chunk emits its windows of the ascending key list; no mask, no rescan; identical selection and list) (refactor P19i); 0 = g5s_idx_top2 + g5_lmqa_keys |
 | `DS_CLASS` | bit-changing | deepseek | 1 | 1 | 1 | 1 | DeepSeek server (IDEAS #76): no mixed steps. A step holds either every decode row or ONE request's prompt chunk (requests take turns), cut where it is cut when the request is alone, so a reply does not depend on who else is being served; 0 = decode rows and prompt chunks share a step (the old rule: ... |
 | `DS_CLASS_PACK` | bit-changing | deepseek | 1 | 1 | 1 | 1 | DeepSeek server with DS_CLASS: a prompt-chunk step also takes other prefilling requests' chunks, in turn order, each cut as when its request is alone, each > max(32, DS_GATHER_ROWS) = 64 rows (alone, a chunk of <= 64 rows runs the routed experts on the gather GEMVs; packed it would run the expert GE... |
+| `FN_GDN_PIPE` | bit-changing | flash-next | 0 | 0 | 0 | 0 | Flash-Next prefill (FN_GDN_PF steps): the Gated DeltaNet recurrence on oMLX 0.8.2's software-pipelined blocked-sequential kernel (kernels/model/gdn_pipe.metal: 8 lanes per value row, 12-token blocks). Same per-step fp32 math as gdn_step_r, another summation order of the two dots: output bits differ ... |
 | `GLM_LMQA` | bit-changing | glm53 | 64 | 64 | 64 | 64 | GLM-5.3: decode attention (steps < GLM_SMLA_ROWS rows) on LatentMqaDecode with chunks of this many keys (multiple of 16; 0 = glm_attn_mma split + combine). glm53-decode lane |
 | `GLM_ROUTE_FUSE` | bit-changing | glm53 | 2 | 2 | 2 | 2 | GLM-5.3 decode steps (<= 8 rows): 1 = router GEMV one row per threadgroup (moe_router16's arithmetic) + routing and plan in one launch; 2 = the same with the router split over K into 8 simdgroups (exact class, a different summation order). glm53-decode lane |
 | `GLM_DN_PAR` | bit-changing | glm53 | 2 | 2 | 2 | 2 | GLM-5.3 decode MoE down + combine: 1 = glm_dn_par (every slot in parallel, moe_dn2's expressions; NOT byte-identical: fast-math contraction differs, 1-5 outputs in 1e4); 2 = glm_dn_rows (each weight row read by a whole simdgroup in 32-byte lane loads; exact class, a different summation order). glm53... |
@@ -132,7 +133,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `LMQA_PF_MIN` | bit-changing | hy4 | 1073741824 | 1073741824 | 1073741824 | 1073741824 | LatentMqaDecode: rows from which LMQA_PF_C / LMQA_PF_NAX / LMQA_PF_HG apply (test arms; default off) |
 | `LMQA_PF_C` | bit-changing | hy4 | 0 | 0 | 0 | 0 | LatentMqaDecode: key chunk of prefill-sized steps (0 = the shape's chunk) |
 | `LMQA_PF_NAX` | bit-changing | hy4 | 0 | 0 | 0 | 0 | LatentMqaDecode: the NAX path on prefill-sized steps |
-| `FN_LOOKAHEAD` | bit-changing | flash-next | 0 | 0 | 0 | 0 | Flash-Next on Metal (fn-look): X1_PICK=1 + X1_LOOK=1, the GPU pick ring and lookahead for greedy no-grammar decode rows (no drafter); the same picks and bits; 0 = wait for every step |
+| `FN_LOOKAHEAD` | bit-changing | flash-next | 1* | 1* | 1* | 1* | Flash-Next on Metal (fn-look): X1_PICK=1 + X1_LOOK=1, the GPU pick ring and lookahead for greedy no-grammar decode rows (no drafter); the same picks and bits; 0 = opt out, wait for every step [default: default 1 since fn28 (28 Nov; same bits: served --ref MATCH, single-user exact decode +4.6% / +3.7... |
 | `X1_PICK` | bit-changing | all | 0 | 0 | 0 | 0 | StepPipeline (refactor X1, stage 2): a greedy row without a grammar or logit processing takes its token from the GPU's pick ring (row_pick: the host argmax's rule, lowest index on ties) instead of a host argmax over the logits, and a lone decode row's token is fed from the previous step's pick on th... |
 | `X1_LOOK` | bit-changing | all | 0 | 0 | 0 | 0 | StepPipeline (refactor X1, stage 3; needs X1_PICK=1 and no drafter): while every running request decodes greedily with no grammar, logit processing or logprobs and nothing waits, step n+1 (tokens fed from step n's picks on the GPU) is recorded and submitted before step n's picks are read. Drains (wa... |
 | `HY4_CLASS` | bit-changing | hy4 | 1 | 1 | 1 | 1 | hy4_server: no mixed steps (a decode step never shares a step with a prefill chunk, IDEAS #76: batch-invariant replies); 0 = mixed steps. Read in tools/hy4_server.mm |
