@@ -118,7 +118,7 @@ struct Inkling {
   // by expert, with exact weights (kernels/model/inkling_tu.metal), instead of ink_ggv. Every row-class step takes it
   // (one decode row included), so drafted == plain and alone == batched hold under it. The plan is fixed (BM = INK_TU_BM,
   // BK 64), never chosen by the step's size. Scratch: the tile list, its count and the sorted row -> token row map.
-  const bool tu = [] {
+  bool tu = [] {  // not const: ink_test tucmp toggles it
     const bool v = knob::on(KN::INK_TU, false);
     if (v) fprintf(stderr, "inkling: INK_TU=1: routed experts of row-class steps on the tensor units (exact weights; other bits than ink_ggv)\n");
     return v;

@@ -142,6 +142,44 @@ int main(int argc, char** argv) {
     fclose(f);
     return 0;
   }
+  if (cmd == "tucmp") {
+    // ink_test tucmp MODEL [T=8]: INK_TU's expert route vs ink_ggv on random bf16 inputs of T rows (random distinct
+    // experts per row), layers 0 (NVFP4) and 20 (MXFP8): the w13 outputs (bf16 ulps, matched through inv) and the
+    // combined f32 outputs (max relative difference).
+    const int T = argc > 3 ? atoi(argv[3]) : 8, K = 8;
+    Inkling m(g, ck, std::max(T, 8), T, T, 64);
+    uint32_t st = 777;
+    auto rnd = [&]() { st = st * 1664525u + 1013904223u; return (st >> 8) / 16777216.f; };
+    for (int i = 0; i < T * m.cfg.D; i++) { const float v = (rnd() - 0.5f) * 4.f; uint32_t u; memcpy(&u, &v, 4); m.xm.ptr<uint16_t>()[i] = (uint16_t)(u >> 16); }
+    for (int t = 0; t < T; t++) {
+      std::vector<int> used;
+      while ((int)used.size() < K) { const int e = (int)(rnd() * 128) % 128; if (std::find(used.begin(), used.end(), e) == used.end()) used.push_back(e); }
+      for (int k = 0; k < K; k++) { m.idx.ptr<int>()[t * K + k] = used[k]; m.wt.ptr<float>()[t * K + k] = 0.1f + rnd(); }
+    }
+    const int R = T * K, N = 2 * m.cfg.I;
+    for (int l : {0, 20}) {
+      std::vector<uint16_t> gu[2];
+      std::vector<float> y[2];
+      for (int v = 0; v < 2; v++) {
+        m.tu = v == 1;
+        m.c.run([&](Enc& e) { m.moe_part(e, m.L[l], 0, T, false, 0); });
+        gu[v].assign((size_t)R * N, 0);
+        for (int p = 0; p < R; p++) {
+          const int q = v ? m.inv.ptr<int>()[p] : p;
+          memcpy(gu[v].data() + (size_t)p * N, m.gu.ptr<uint16_t>() + (size_t)q * N, N * 2);
+        }
+        y[v].assign(m.ymoe.ptr<float>(), m.ymoe.ptr<float>() + (size_t)T * m.cfg.D);
+      }
+      long diff = 0; int maxu = 0;
+      for (size_t i = 0; i < gu[0].size(); i++)
+        if (gu[0][i] != gu[1][i]) { diff++; maxu = std::max(maxu, std::abs((int)(int16_t)gu[0][i] - (int)(int16_t)gu[1][i])); }
+      double maxr = 0, num = 0, den = 0;
+      for (size_t i = 0; i < y[0].size(); i++) { const double d = y[0][i] - y[1][i]; num += d * d; den += (double)y[0][i] * y[0][i]; maxr = std::max(maxr, std::fabs(d) / (std::fabs(y[0][i]) + 1e-3)); }
+      printf("layer %d (%s) T=%d: w13 %ld of %zu bf16 outputs differ, max %d ulp; expert sum rel. L2 %.3e, max rel %.3e\n", l,
+             m.L[l].w13.fp4 ? "nvfp4" : "mxfp8", T, diff, gu[0].size(), maxu, std::sqrt(num / den), maxr);
+    }
+    return 0;
+  }
   if (cmd == "gqcmp") {
     // ink_test gqcmp MODEL [GQ=42]: MLX's fp_gather_qmv vs ink_gqmv on random bf16 inputs, 64 (row, expert) pairs, for
     // layer 0 (NVFP4) and layer 20 (MXFP8), w13 (K 2304) and w2 (K 1152): outputs that differ and the max ulp distance.
