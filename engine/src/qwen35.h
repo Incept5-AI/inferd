@@ -91,7 +91,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
         const int rw = knob::i(KN::FN_NARROW_RW);
         fprintf(stderr, "inferd: FN_NARROW_RW=%d (%s): Flash-Next one-row narrow GEMVs (N <= %d) on %s\n", rw,
                 knob::set(KN::FN_NARROW_RW) ? "set explicitly" : "default", knob::i(KN::FN_NARROW_RW_N),
-                rw == 1 ? "1 row a simdgroup" : rw == 2 ? "2 rows a simdgroup" : "4 rows a simdgroup (off)");
+                rw == 1 ? "1 row a simdgroup" : "4 rows a simdgroup (off)");
         fprintf(stderr, "inferd: QSA_UG2=%d (%s): Flash-Next QSA union gather %s\n", knob::i(KN::QSA_UG2),
                 knob::set(KN::QSA_UG2) ? "set explicitly" : "default",
                 knob::i(KN::QSA_UG2) ? "qsa_ugather2 (one-row tiles skip qsa_union)" : "qsa_union + gather (off)");

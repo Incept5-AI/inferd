@@ -1,6 +1,6 @@
 # inferd knobs
 
-Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 617 knobs: 67 same-bits, 109 bit-changing, 209 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 102 experimental, 130 tooling.
+Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 615 knobs: 67 same-bits, 109 bit-changing, 207 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 102 experimental, 130 tooling.
 
 Values are those after the preset layer and before any model rule; `*` = the default has a model / machine / launch rule (see the doc). `--knobs` (or `INFERD_KNOBS=1`) prints the same table from a binary; `--print-config` prints the values a loaded server resolved.
 
@@ -135,7 +135,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `X1_LOOK` | bit-changing | all | 0 | 0 | 0 | 0 | StepPipeline (refactor X1, stage 3; needs X1_PICK=1 and no drafter): while every running request decodes greedily with no grammar, logit processing or logprobs and nothing waits, step n+1 (tokens fed from step n's picks on the GPU) is recorded and submitted before step n's picks are read. Drains (wa... |
 | `HY4_CLASS` | bit-changing | hy4 | 1 | 1 | 1 | 1 | hy4_server: no mixed steps (a decode step never shares a step with a prefill chunk, IDEAS #76: batch-invariant replies); 0 = mixed steps. Read in tools/hy4_server.mm |
 
-## perf (246)
+## perf (244)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -267,15 +267,13 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `MOE_RPS` | bit-changing? | qwen moe, flash-next | 2 | 2 | 2 | 2 | Qwen MoE one-row gate/up: outputs per simdgroup (moe_gu2r / moe_gu2f; 2: Studio FN 2k B=1 10.56 -> 10.33 ms) |
 | `MOE_DN_HB` | bit-changing? | qwen moe, flash-next | 8 | 8 | 8 | 8 | Qwen MoE down + combine (moe_dn2b): each threadgroup takes 8 / 16 / 32 consecutive outputs of every slot, so expert rows are read in runs (laptop FN shapes 31 -> 28 / 22 / 30 us). 8: byte-identical to moe_dn2 in every check so far; 16 / 32 differ in rare ulps (fast-math codegen, IDEAS #42: exact cla... |
 | `MOE_RPS_DN` | bit-changing? | qwen moe, flash-next | 1 | 1 | 1 | 1 | Qwen MoE down: outputs per simdgroup (moe_dn2r; 1 = moe_dn2). 2 was slower on the Studio (21 Nov) |
-| `HC_RPS` | bit-changing? | flash-next | 1 | 1 | 1 | 1 | Flash-Next two-launch hyper-connection (hc_nd / hc_um, 8-/4-bit copies): output rows per simdgroup, 1, 2 or 4 (byte-identical; fewer threadgroups re-normalise a stream) |
 | `QSA_UNION_BOUND` | bit-changing? | flash-next | 1 | 1 | 1 | 1 | Flash-Next QSA union tiles: split the keys rows x qsa_dense_end can hold, not the pool capacity (0: the old capacity split) |
 | `MOE_FOLD` | bit-changing? | qwen moe, flash-next | 1 | 1 | 1 | 1 | Qwen MoE one-row decode: routing (moe_topk, fp32) folded into the gate/up launch (moe_gu2f), no moe_plan launch |
 | `GDN_FUSE2` | bit-changing? | all | 1 | 1 | 1 | 1 | Flash-Next GDN decode (one row per sequence, no verify): conv+prep and step+out-norm in two launches (gdn_cp1 / gdn_so1) |
 | `FN_NATIVE_VERIFY` | bit-changing? | flash-next | 2 | 2 | 2 | 2 | Flash-Next: 3-8 row steps (MTP verify, small decode batches) of native-width linears on qmvsh_r2 (2: bf16 activations in registers, each row's bits = the one-row decode GEMV's; laptop 4 rows 1.45x one row) or qmvs_r4 (1: 3-4 rows, spills, slower) instead of qmm on the widened 8-bit copy (0) |
 | `FN_STILE` | same-bits | flash-next | 1 | 1 | 1 | 1 | Flash-Next: 2 = also read native group-128 parts (GDN z/b/a, out_proj, a v_proj) at their own group in the native-width decode GEMVs (qmvstn / qmvsthn: same values, half the scale bytes). 1: tile-major copies of the dense linears' scales/biases ([N/8][kg][8], IDEAS #65) for the one/two-row decode GE... |
 | `MTP_DVOCAB` | bit-changing? | flash-next, glm53 | 81920 | 81920 | 81920 | 81920 | MTP drafts from the first N vocabulary rows of the lm_head (drafter-only: outputs unchanged, a draft outside N is rejected); 0 = full vocabulary. Default 81920 since fn-decode 22 Nov (160 agents 1,630.6 vs L1 controls 1,592.9 / 1,591.4, 480/480; served drafted decode up to +9%, fn-decode-2026-11-21 ... |
-| `FN_NATIVE_HC` | bit-changing? | flash-next | 0 | 0 | 0 | 0 | Flash-Next: hyper-connection kernels on native-width weights (hc_ndn / hc_umn, byte-identical). OFF: Studio FN 2k B=1 +0.6 ms (21 Nov; the runtime-width unpack costs more than the 0.25 GiB it saves) |
-| `FN_NARROW_RW` | same-bits | flash-next | 1 | 1 | 1 | 1 | Flash-Next (tile-major scale copies, FN_STILE): one-row GEMVs of narrow outputs (N <= FN_NARROW_RW_N) on 1 or 2 output rows per simdgroup instead of 4 (qmvst_w / qmv4t_w: the same per-row code and order; fn15). Default 1 since 25 Nov (identical bits, single-user exact decode +4%); 0 = opt out |
+| `FN_NARROW_RW` | same-bits | flash-next | 1 | 1 | 1 | 1 | Flash-Next (tile-major scale copies, FN_STILE): one-row GEMVs of narrow outputs (N <= FN_NARROW_RW_N) on 1 output row per simdgroup instead of 4 (value 2, 2 rows a simdgroup, changed bits and was removed 28 Nov: now off like 0) (qmvst_w / qmv4t_w: the same per-row code and order; fn15). Default 1 si... |
 | `FN_NARROW_RW2` | same-bits | flash-next | 0 | 0 | 0 | 0 | Flash-Next (fn16): FN_NARROW_RW for two-row steps (2-row verify blocks, MTP_K=1): narrow outputs (N <= FN_NARROW_RW2_N) on 1 or 2 output rows per simdgroup (qmvst_w / qmv4t_w r2; the same per-row code and order). 0 = off |
 | `FN_NARROW_RW2_N` | same-bits | flash-next | 17000 | 17000 | 17000 | 17000 | FN_NARROW_RW2: largest N it applies to |
 | `FN_NARROW_RW_N` | same-bits | flash-next | 17000 | 17000 | 17000 | 17000 | FN_NARROW_RW: largest N it applies to (default 17000 since 25 Nov: identical bits, served exact decode +0.5-0.6% over 4096; 4096 = the old default) |

@@ -8,10 +8,10 @@ inline Layer::Hyper Qwen35::load_hyper(const Checkpoint& ck, const std::string& 
   h.norm = ck.load(g, p + "hc_norm.weight");
   // 8-bit even with Q4_NATIVE56 (the two-launch kernels read the widened 8-bit copy). FN_HC4 (4-bit weights kept
   // 4-bit) was withdrawn on 23 Nov: it moved chunk-1 bits on the real checkpoint for under 1% of a decode step.
-  static const bool nhc = knob::i(KN::FN_NATIVE_HC) != 0;  // native copies for hc_ndn / hc_umn (off: slower)
-  if (inject) h.dn = load_qlinear_any(g, ck, {p + "input_mix_weight_down", p + "block_inject_weight"}, 384, true, false, nhc);
-  else h.dn = load_qlinear_any(g, ck, {p + "input_mix_weight_down"}, 384, true, false, nhc);
-  h.up = load_qlinear_any(g, ck, {p + "input_mix_weight_up"}, 0, true, false, nhc);
+  // No native-width copies (FN_NATIVE_HC, removed 28 Nov: slower, +0.6 ms at Studio FN 2k B=1): the widened 8-bit copy.
+  if (inject) h.dn = load_qlinear_any(g, ck, {p + "input_mix_weight_down", p + "block_inject_weight"}, 384, true, false);
+  else h.dn = load_qlinear_any(g, ck, {p + "input_mix_weight_down"}, 384, true, false);
+  h.up = load_qlinear_any(g, ck, {p + "input_mix_weight_up"}, 0, true, false);
   return h;
 }
 
@@ -25,33 +25,18 @@ inline void Qwen35::hyper_pre(Enc& e, const Layer::Hyper& h, int T, bool inject,
     const int NR = cfg.hc_low + (inject ? cfg.hc : 0);
     const int xd = h.dn.flipped ? (h.dn.bits == 4 ? 8 : 0x80) : 0, xu = h.up.flipped ? (h.up.bits == 4 ? 8 : 0x80) : 0;
     struct { int H, hc, NR, pend, xr; float eps; } na{H, cfg.hc, NR, pend, xd, cfg.eps};
-    const bool nat = h.dn.nsegs && h.up.nsegs && h.dn.bits == 8 && h.up.bits == 8;  // FN_NATIVE_DEC (byte-identical)
-    // HC_RPS (fn-decode 22 Nov): output rows per simdgroup in hc_nd / hc_um (byte-identical); hc_nd's threadgroups
-    // must still cover every 256-wide strip of the normalised stream
-    static const int rps0 = knob::i(KN::HC_RPS);
-    const int rps = (rps0 == 2 || rps0 == 4) && !nat && H / 256 <= (NR + 8 * rps0 - 1) / (8 * rps0) ? rps0 : 1;
+    // One output row a simdgroup (HC_RPS, removed 28 Nov: 2 / 4 rows ran the same bits +0.51 ms slower, fn-decode 25 Nov)
     char hn[16];
-    if (rps > 1) snprintf(hn, sizeof hn, "hc_nd%d_r%d", h.dn.bits, rps);
-    else snprintf(hn, sizeof hn, "hc_nd%d", h.dn.bits);
-    if (on("hcnd") && nat) {
-      e.k("hc_ndn").buf(0, hx).buf(1, pend ? pend_branch : hx).buf(2, injw).buf(3, h.norm)
-          .buf(4, h.dn.nat).buf(5, h.dn.s).buf(6, h.dn.b).buf(7, hnorm).buf(8, hparts).args(9, na).buf(10, h.dn.segs)
-          .args(11, h.dn.nsegs);
-    } else
+    snprintf(hn, sizeof hn, "hc_nd%d", h.dn.bits);
     if (on("hcnd"))  // SKIP=hcnd / hcum / mrouter / mgu / mdn: timing only
-    e.k(hn).buf(0, hx).buf(1, pend ? pend_branch : hx).buf(2, injw).buf(3, h.norm)
-        .buf(4, h.dn.wq).buf(5, h.dn.s).buf(6, h.dn.b).buf(7, hnorm).buf(8, hparts).args(9, na);
-    if (on("hcnd")) e.groups(S3((NR + 8 * rps - 1) / (8 * rps), cfg.hc, T), S3(256));
+      e.k(hn).buf(0, hx).buf(1, pend ? pend_branch : hx).buf(2, injw).buf(3, h.norm)
+          .buf(4, h.dn.wq).buf(5, h.dn.s).buf(6, h.dn.b).buf(7, hnorm).buf(8, hparts).args(9, na);
+    if (on("hcnd")) e.groups(S3((NR + 7) / 8, cfg.hc, T), S3(256));
     struct { int H, hc, R, NR, pend, inject, xr; } ua{H, cfg.hc, cfg.hc_low, NR, pend, inject, xu};
-    if (on("hcum") && nat) e.k("hc_umn").buf(0, hparts).buf(1, h.up.nat).buf(2, h.up.s).buf(3, h.up.b)
-        .buf(4, hnorm).buf(5, out).buf(6, injw_alt).buf(7, hx).buf(8, pend ? pend_branch : hx).buf(9, injw).args(10, ua)
-        .buf(11, h.up.segs).args(12, h.up.nsegs);
-    else
-    if (rps > 1) snprintf(hn, sizeof hn, "hc_um%d_r%d", h.up.bits, rps);
-    else snprintf(hn, sizeof hn, "hc_um%d", h.up.bits);
+    snprintf(hn, sizeof hn, "hc_um%d", h.up.bits);
     if (on("hcum")) e.k(hn).buf(0, hparts).buf(1, h.up.wq).buf(2, h.up.s).buf(3, h.up.b)
         .buf(4, hnorm).buf(5, out).buf(6, injw_alt).buf(7, hx).buf(8, pend ? pend_branch : hx).buf(9, injw).args(10, ua);
-    if (on("hcum")) e.groups(S3((H + 8 * rps - 1) / (8 * rps), T), S3(256));
+    if (on("hcum")) e.groups(S3((H + 7) / 8, T), S3(256));
     pend_for = nullptr;
     lin.a8_ready = false;
     if (inject) std::swap(injw, injw_alt);

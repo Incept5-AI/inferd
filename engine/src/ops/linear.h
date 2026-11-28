@@ -691,12 +691,12 @@ struct LinearOps : route::RoutePolicy {
         int R = M <= 1 ? qmv_min_rows : qmv_rows;  // qmv_min_rows 2: GLM-5.3 GLM_ROWS2 (one-row steps on the R = 2 code)
         // FN_STILE (IDEAS #65): one/two rows read the tile-major scale copy (qmvst / qmv4t / qmv8t, the same bits)
         const bool st = W.st.buf != nil && R <= 2 && (W.bits == 4 || W.bits == 8);
-        // FN_NARROW_RW (fn15): one-row steps of a narrow output (N <= FN_NARROW_RW_N; Flash-Next's 2,560 x 6,144 out /
+        // FN_NARROW_RW (fn15; its 2-rows-a-simdgroup mode, which changed bits, removed 28 Nov): one-row steps of a narrow output (N <= FN_NARROW_RW_N; Flash-Next's 2,560 x 6,144 out /
         // o projections: 640 simdgroups of 4 rows starve the GPU) on RW rows per simdgroup, the same per-row code
         static const int nrw = knob::i(KN::FN_NARROW_RW), nrw_n = knob::i(KN::FN_NARROW_RW_N);
         // FN_NARROW_RW2 (fn16): the same for two-row steps (R = 2: a 2-row verify block), RW rows per simdgroup
         static const int nrw2 = knob::i(KN::FN_NARROW_RW2), nrw2_n = knob::i(KN::FN_NARROW_RW2_N);
-        const int rw1 = (nrw == 1 || nrw == 2) && M == 1 && R == 1 && st && !W.stn && W.N <= nrw_n ? nrw : 0;
+        const int rw1 = nrw == 1 && M == 1 && R == 1 && st && !W.stn && W.N <= nrw_n ? nrw : 0;
         const int rw2 = (nrw2 == 1 || nrw2 == 2) && M == 2 && R == 2 && st && !W.stn && W.N <= nrw2_n ? nrw2 : 0;
         const int rw = rw1 ? rw1 : rw2, rr = rw1 ? 1 : 2;
         if (rw && W.nsegs && W.bits == 8) {
