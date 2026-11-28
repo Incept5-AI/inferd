@@ -90,6 +90,10 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()' "$@"
 EOF
 chmod +x $T/venv/bin/python
 R=$E/run.sh SOCK1=$T/run/inferd-$P1.sock
+# an Inkling checkpoint and a fake build/ink_server (the same listener as the fake inferd)
+mkdir -p $M/Inkling-2-Mini
+print -r -- '{"architectures": ["Inkling2LoopForConditionalGeneration"], "model_type": "inkling2_loop", "text_config": {"model_type": "inkling2_loop_text"}}' > $M/Inkling-2-Mini/config.json
+for d in $E $O; do sed 's/inferd-\${2:t}/ink_server-${2:t}/' $d/build/inferd > $d/build/ink_server; chmod +x $d/build/ink_server; print metallib > $d/build/inkling.metallib; done
 
 # --- the sizing from memory (docs/MACHINES.md), each tier and its edges
 for ram want spill in 32 "16 512 0 8 32768" 64 47 "16 512 0 8 32768" 64 48 "16 1024 0 30 147456" 96 \
@@ -415,6 +419,33 @@ if (( RACE_N > 0 )); then
   out=$first
   check "a stale 'listening on' never ends the start wait ($RACE_N starts under CPU load: $bad failed)" test $bad -eq 0
 fi
+
+# --- Inkling (28 Nov): ink_server, and the prefill rows that fit Metal's budget (fit of the capacity lane's probes)
+IK=$M/Inkling-2-Mini
+ink() {  # ram agents ctx [env...] -> out (a dry run)
+  local ram=$1 n=$2 c=$3; shift 3
+  out=$(env INFERD_RAM_GB=$ram "$@" $R start --port $P1 --model $IK --agents $n --context $c --dry-run 2>&1)
+}
+for ram n c want in 32 4 21504 512   32 6 21504 256   32 2 75776 128   32 4 39936 128   32 2 21504 1024 \
+                    64 24 21504 1024  64 32 21504 512  64 12 75776 128; do
+  ink $ram $n $c
+  check "Inkling $ram GB, $n x $c: prefill rows $want" eval '[[ $(line "engine    ") == *" ./build/ink_server $IK $SOCK1 $n $c $n $want" ]]'
+  check "Inkling $ram GB, $n x $c: the choice is printed, no warning" eval '[[ $(line "sizing    ") == *"prefill rows $want (estimated "* && $out != *warning* ]]'
+done
+ink 32 4 39936 INFERD_PRESET=fast
+check "Inkling fast holds one session fewer: 4 x 39936 does not fit 25.0 GiB (warning, 128 rows)" eval 'has "does not fit the 25.0 GiB Metal budget" && [[ $(line "engine    ") == *" 4 39936 4 128" ]]'
+ink 32 8 75776
+check "Inkling nothing fits: warned, starts at 128 rows" eval 'has "warning: Inkling 8 x 75776 does not fit" && [[ $(line "engine    ") == *" 8 75776 8 128" ]]'
+out=$(INFERD_RAM_GB=32 $R start --port $P1 --model $IK --dry-run 2>&1)
+check "Inkling 32 GB defaults: 4 x 21504 at 512 rows, SSD tier off" eval '[[ $(line "engine    ") == *" 4 21504 4 512" && $(line "SSD tier  ") == off ]]'
+ink 32 4 21504 INFERD_METAL_GIB=30
+check "INFERD_METAL_GIB overrides the budget (30 GiB: 1024 rows)" eval '[[ $(line "engine    ") == *" 4 21504 4 1024" ]]'
+ink 32 4 21504 INK_PF_ROWS=256
+check "INK_PF_ROWS sets the rows" eval '[[ $(line "engine    ") == *" 4 21504 4 256" ]]'
+out=$(INFERD_RAM_GB=32 $R start --port $P1 --model $IK --agents 2 --context 21504 --spill off 2>&1); rc=$?
+check "Inkling real start (fake engine): up, ink_server gets its six arguments" eval '(( rc == 0 )) && has "up on 127.0.0.1:$P1" && [[ $(<$REC/ink_server-inferd-$P1.sock.txt) == "argv $IK $SOCK1 2 21504 2 1024"* ]]'
+out=$($R stop $P1 2>&1)
+check "Inkling stop stops both processes" eval 'has "stopped 2 process(es)"'
 
 print "\n$pass passed, $fail failed"
 (( fail == 0 ))

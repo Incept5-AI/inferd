@@ -13,6 +13,10 @@
 #                               tier is on, in ~/Library/Caches/inferd/spill-<port> (SPILL_DIR/--spill override).
 #                               Options override the sizing; --agents N also sets snapshots (N on a 32 GB Mac, 2N
 #                               above) unless --snapshots is given. DRAFT/SPILL_DIR/SPILL_GIB/MTP from the env are kept.
+#                               An Inkling 2 Mini checkpoint (config model_type inkling2_loop) starts build/ink_server
+#                               instead: --agents N x --context (tokens per slot, default 21504), and the largest prefill
+#                               rows (1024 / 512 / 256 / 128) whose estimated allocation fits Metal's budget (printed;
+#                               a warning when nothing fits). INFERD_METAL_GIB / INK_PF_ROWS override (see ink_size).
 # A release tarball (tools/package.sh) carries build/BUILD-INFO: any start refuses a build for another macOS major.
 #   run.sh models [--exact]        where each model name resolves (as install.sh --list)
 #   run.sh [port=8300] [max_running=64] [step_tokens=2048] [kv_gib=96] [snapshots=96] [max_ctx=131072]   start
@@ -66,6 +70,46 @@ sizing() {  # RAM GB -> RUNNING STEP KV SNAPS MAXCTX, SPILL_DEF (SSD tier GiB, 0
   else  # Mac Studio, 256 GB+: an explicit pool, never auto (auto-sizing hung the Studio, MACHINES.md)
     RUNNING=64 STEP=2048 KV=140 SNAPS=192 MAXCTX=262144 SPILL_DEF=0 SIZING="256 GB+ Mac (Mac Studio)" SNAP_PER=2
   fi
+}
+# Inkling 2 Mini (model_type inkling2_loop) is served by build/ink_server, sized here (28 Nov): N agents x a max context
+# per slot, and the prefill rows a step, the largest of 1024 / 512 / 256 / 128 whose estimated allocation fits Metal's
+# budget. The estimate (GiB) is a least-squares fit of 63 start-only probes (results/q27-inkling-64k-2026-11-28 Part B,
+# M6 and M5 Pro, 1-32 slots, 21,504-75,776 tokens, 128-1024 rows; max error 0.14 GiB):
+#   17.66 + 0.3206 N + 3.0766e-5 N ctx + 1.8196e-7 rows ctx + 4.32e-4 rows (+ 0.453 with INFERD_PRESET=fast, the 8-bit
+#   head copy; + 1.0 with INK_DSPARK=1, the drafter, not fitted), plus a 0.15 GiB margin.
+# The prefill scratch (rows x ctx) is what decides capacity on the 32 GB M6: 4 x 21,504 at 1024 rows needs 26.0 GiB of
+# its 25.0, at 512 rows 23.8. Budget: INFERD_METAL_GIB, else 25.0 below 48 GB, 51.8 below 128 GB (measured), else
+# 0.75 / 0.87 x RAM (estimates). INK_PF_ROWS sets the rows (no search). Defaults: 4 agents (32 GB), 16 (64 GB),
+# 32 (128 GB), 64 (256 GB+), max context 21,504 (a 16k agent context with room for its turns).
+ink_est() {  # N ctx rows -> estimated GiB in REPLY
+  local -F e=$(( 17.66 + 0.3206 * $1 + 3.0766e-5 * $1 * $2 + 1.8196e-7 * $3 * $2 + 4.32e-4 * $3 ))
+  [[ ${INFERD_PRESET:-} == fast ]] && e=$(( e + 0.453 ))
+  [[ ${INK_DSPARK:-0} == 1 ]] && e=$(( e + 1.0 ))
+  REPLY=$(printf %.1f $e)
+}
+ink_size() {  # -> RUNNING MAXCTX PFROWS INK_EST INK_BUDGET INK_FIT (1 fits, 0 nothing fits)
+  [[ -n $o_agents ]] || RUNNING=$(( RAM_GB < 48 ? 4 : RAM_GB < 128 ? 16 : RAM_GB < 256 ? 32 : 64 ))
+  [[ -n $o_ctx ]] || MAXCTX=21504
+  int_in agents "$RUNNING" 1 4096
+  int_in max_ctx "$MAXCTX" 256 16777216
+  local -F b
+  if [[ -n ${INFERD_METAL_GIB:-} ]]; then
+    [[ $INFERD_METAL_GIB == <->(|.<->) ]] || die "INFERD_METAL_GIB must be a number (got '$INFERD_METAL_GIB')"
+    b=$INFERD_METAL_GIB
+  else b=$(( RAM_GB < 48 ? 25.0 : RAM_GB < 128 ? 51.8 : RAM_GB < 256 ? 0.75 * RAM_GB : 0.87 * RAM_GB )); fi
+  INK_BUDGET=$(printf %.1f $b) INK_FIT=0 PFROWS= INK_EST=
+  local r
+  if [[ -n ${INK_PF_ROWS:-} ]]; then
+    int_in INK_PF_ROWS "$INK_PF_ROWS" 16 8192
+    PFROWS=$INK_PF_ROWS; ink_est $RUNNING $MAXCTX $PFROWS; INK_EST=$REPLY
+    (( INK_EST + 0.15 <= b )) && INK_FIT=1
+    return
+  fi
+  for r in 1024 512 256 128; do
+    ink_est $RUNNING $MAXCTX $r
+    if (( REPLY + 0.15 <= b )); then PFROWS=$r INK_EST=$REPLY INK_FIT=1; return; fi
+  done
+  PFROWS=128 INK_EST=$REPLY  # nothing fits: the smallest rows, and a warning
 }
 usage() { sed -n '2,/^emulate/p' "$SELF" | sed '$d' | sed 's/^# \{0,1\}//'; }
 CMD=start
@@ -166,6 +210,11 @@ elif [[ ${1:-} == start ]]; then
   # not bind, one per agent leaves no free slot at a turn's admission and speculation drops to ~4.25 tokens a cycle
   # (M5 Pro 8 x 16k: 8 + 8 144.4, 8 + 16 168.7, the old 16 + 30 162.9; results/q27-size-2026-11-25).
   RUNNING=${o_agents:-$RUNNING} MAXCTX=${o_ctx:-$MAXCTX} KV=${o_kv:-$KV}
+  INK=0
+  if [[ -n ${MODEL:-} && -f $MODEL/config.json ]] && grep -q -E '"model_type": *"inkling2_loop"' $MODEL/config.json; then
+    INK=1; ink_size; o_spill=off DRAFT=
+    SIZING="$SIZING, Inkling on a $INK_BUDGET GiB Metal budget"
+  fi
   if [[ -n $o_snaps ]]; then SNAPS=$o_snaps; elif [[ -n $o_agents && $o_agents == <-> ]]; then SNAPS=$(( o_agents * SNAP_PER )); fi
   if [[ $o_spill == off ]]; then
     SPILL_DIR=
@@ -225,7 +274,7 @@ holders() {  # pids listening on the port or holding the socket (current or lega
 }
 ours() {  # pid: our front end or engine for this port (by command line), never anything else
   local cmd=$(ps -o command= -p $1)
-  [[ $cmd == *frontend/serve.py*--port\ ${PORT}(|\ *) || $cmd == *build/inferd\ *\ ($SOCK|$LEGACY)(|\ *) ]]
+  [[ $cmd == *frontend/serve.py*--port\ ${PORT}(|\ *) || $cmd == *build/(inferd|ink_server)\ *\ ($SOCK|$LEGACY)(|\ *) ]]
 }
 stop_all() {  # -> 0, after stopping our processes on PORT; a holder we do not recognise is reported (start: fatal)
   local pid n=0 foreign=0
@@ -301,7 +350,12 @@ int_in max_ctx "$MAXCTX" 256 16777216
 [[ -n ${MODEL:-} ]] || die "set MODEL to the checkpoint directory (e.g. MODEL=~/models/Qwen3.8-27B-4bit)"
 (( ${mmiss:-0} )) || [[ -d $MODEL && -f $MODEL/config.json ]] || need "MODEL=$MODEL is not a checkpoint directory (no config.json)${mhint:-}"
 (( ${dmiss:-0} )) || [[ -z ${DRAFT:-} || -f $DRAFT/config.json ]] || need "DRAFT=$DRAFT is not a drafter directory (no config.json)${dhint:-}"
-[[ -x build/inferd && -f build/core.metallib ]] || need "build/inferd or its metallib is missing: run ./build.sh"
+if (( ${INK:-0} )); then
+  [[ -x build/ink_server && -f build/inkling.metallib ]] || need "build/ink_server or build/inkling.metallib is missing: run ./build.sh"
+  (( INK_FIT )) || print -u2 -r -- "run.sh: warning: Inkling $RUNNING x $MAXCTX does not fit the $INK_BUDGET GiB Metal budget even at 128 prefill rows (estimated $INK_EST GiB): lower --agents or --context"
+else
+  [[ -x build/inferd && -f build/core.metallib ]] || need "build/inferd or its metallib is missing: run ./build.sh"
+fi
 if [[ -f build/BUILD-INFO ]]; then  # a release tarball (tools/package.sh): its kernels are for one macOS major
   built=$(sed -n 's/^macos_target //p' build/BUILD-INFO) host=${INFERD_MACOS:-${$(sw_vers -productVersion)%%.*}}
   [[ -z $built || $built == $host ]] ||
@@ -326,9 +380,15 @@ if (( DRY )); then  # print what a start would run, and start nothing
   [[ -n $mwhy ]] && print -r -- "          ($mwhy)"
   print -r -- "drafter   $drafter"
   [[ -n $dwhy && $drafter == $DRAFT ]] && print -r -- "          ($dwhy)"
+  if (( ${INK:-0} )); then
+    print -r -- "sizing    for a $SIZING (this Mac: $RAM_GB GB): agents $RUNNING, max context $MAXCTX, prefill rows $PFROWS (estimated $INK_EST GiB)"
+    print -r -- "SSD tier  off"
+    print -r -- "engine    cd ${(q-)PWD} && INFERD_HOME=${(q-)PWD} ./build/ink_server ${(q-)MODEL} ${(q-)SOCK} $RUNNING $MAXCTX $RUNNING $PFROWS"
+  else
   print -r -- "sizing    for a $SIZING (this Mac: $RAM_GB GB): agents $RUNNING, step tokens $STEP, KV $kvs, snapshots $SNAPS, max context $MAXCTX"
   print -r -- "SSD tier  $spill"
   print -r -- "engine    cd ${(q-)PWD} && $env_line ./build/inferd ${(q-)MODEL} ${(q-)SOCK} $RUNNING $STEP $KV $SNAPS $MAXCTX"
+  fi
   print -r -- "front end ${(q-)PY} -I frontend/serve.py --model ${(q-)MODEL} --socket ${(q-)SOCK} --host ${(q-)HOST} --port $PORT"
   print -r -- "logs      $LOGS/inferd-$PORT.log $LOGS/serve-$PORT.log"
   exit 0
@@ -344,7 +404,11 @@ chmod 700 "$RUN" || die "cannot set $RUN to mode 700"
 stop_all
 (( NAMED )) && [[ -n $mwhy ]] && print -r -- "run.sh: model $MODEL ($mwhy)"
 (( NAMED )) && [[ -n $dwhy && $drafter == $DRAFT ]] && print -r -- "run.sh: drafter $DRAFT ($dwhy)"
-(( NAMED )) && print -r -- "run.sh: $MODEL, drafter $drafter; sized for a $SIZING: agents $RUNNING, KV $kvs, snapshots $SNAPS, max context $MAXCTX, SSD tier $spill"
+if (( ${INK:-0} )); then
+  print -r -- "run.sh: $MODEL (Inkling, ink_server); sized for a $SIZING: agents $RUNNING, max context $MAXCTX, prefill rows $PFROWS (estimated $INK_EST GiB)"
+else
+  (( NAMED )) && print -r -- "run.sh: $MODEL, drafter $drafter; sized for a $SIZING: agents $RUNNING, KV $kvs, snapshots $SNAPS, max context $MAXCTX, SSD tier $spill"
+fi
 if [[ -e $SOCK || -L $SOCK ]]; then  # a stale socket would let the front end start before inferd listens
   [[ -S $SOCK && -O $SOCK && ! -L $SOCK ]] || die "$SOCK exists and is not a socket owned by $USER; refusing"
   rm -f -- "$SOCK" || die "cannot remove the stale socket $SOCK"
@@ -358,8 +422,13 @@ rm -f -- "$SPILLF"; print -r -- "${SPILL_DIR:-}" > "$SPILLF"
 # a second after the start, with an empty engine log (mini-m6-2 25 Nov 08:23; the same construct alone loses the race
 # in 22 of 400 starts under CPU load). Ready also needs the engine's socket, which cannot predate this start.
 : > "$LOGS/inferd-$PORT.log" && : > "$LOGS/serve-$PORT.log" || die "cannot write the logs in $LOGS"
-INFERD_HOME=$PWD DRAFT=${DRAFT:-} nohup ./build/inferd "$MODEL" "$SOCK" "$RUNNING" "$STEP" "$KV" "$SNAPS" "$MAXCTX" \
-  >> "$LOGS/inferd-$PORT.log" 2>&1 < /dev/null &
+if (( ${INK:-0} )); then
+  INFERD_HOME=$PWD nohup ./build/ink_server "$MODEL" "$SOCK" "$RUNNING" "$MAXCTX" "$RUNNING" "$PFROWS" \
+    >> "$LOGS/inferd-$PORT.log" 2>&1 < /dev/null &
+else
+  INFERD_HOME=$PWD DRAFT=${DRAFT:-} nohup ./build/inferd "$MODEL" "$SOCK" "$RUNNING" "$STEP" "$KV" "$SNAPS" "$MAXCTX" \
+    >> "$LOGS/inferd-$PORT.log" 2>&1 < /dev/null &
+fi
 print -r -- $! > "$IPID"
 ipid=$!
 t0=$SECONDS
