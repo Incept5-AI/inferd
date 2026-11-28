@@ -30,6 +30,7 @@
 #include <cstdio>
 #include <deque>
 #include <list>
+#include <map>
 #include <mutex>
 #include <thread>
 
@@ -714,6 +715,26 @@ int main() {
       {"max_context", "prompt exceeds max_context", 0}, {"a bad field", "{\"id\":15,\"done\":\"error: bad request", 0},
       {"an unparseable line", "{\"id\":16,\"done\":\"error: bad request", 0}, {"an overloaded inbox", "error: overloaded", 1}};
   for (auto& w : want) CHECK(n1.out[w.client].find(w.needle) != std::string::npos, "the script did not produce %s (%s)", w.what, w.needle);
+  // vLLM's completion_tokens (S9): every done line's "c" is its id's token events, plus the stop token when one ended it.
+  int c_lines = 0, c_stops = 0, c_bad = 0;
+  for (auto& o : n1.out) {
+    std::map<uint64_t, int> ev;
+    for (size_t i = 0, j; (j = o.find('\n', i)) != std::string::npos; i = j + 1) {
+      json::Value v;
+      try { v = json::parse(o.substr(i, j - i)); } catch (...) { continue; }
+      const uint64_t id = (uint64_t)v["id"].n;
+      if (v.has("t")) ev[id] += (int)v["t"].a.size();
+      if (!v.has("done") || !v.has("c")) continue;
+      const int stop = v.has("stop_tok") ? 1 : 0;
+      c_lines++, c_stops += stop;
+      if ((int)v["c"].n != ev[id] + stop) {
+        c_bad++;
+        fprintf(stdout, "schedloop_test: id %llu: c=%d after %d token events%s\n", (unsigned long long)id, (int)v["c"].n,
+                ev[id], stop ? " and a stop token" : "");
+      }
+    }
+  }
+  CHECK(c_bad == 0 && c_stops > 0, "done lines whose c is not token events + stop token: %d of %d (%d stops)", c_bad, c_lines, c_stops);
   const size_t f40 = a.find(done(40));
   CHECK(f40 != std::string::npos && a.find("\"cached\":0", f40) != a.find("\"cached\"", f40), "the follow-up did not resume from the prefix cache");
   CHECK(n1.state.find("\"preempted\":0,") == std::string::npos, "no preemption: %s", n1.state.c_str());

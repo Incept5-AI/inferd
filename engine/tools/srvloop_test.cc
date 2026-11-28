@@ -327,7 +327,7 @@ struct SchedStub {
   }
   void finish(size_t i, const std::string& why) {
     SSeq& q = running[i];
-    event(q.id, true, 0, why, (int)q.prompt.size(), (int)q.gen.size(),
+    event(q.id, true, 0, why, (int)q.prompt.size(), (int)q.gen.size() + (why == "stop" ? 1 : 0),  // the Scheduler's c
           std::string(",\"spec\":0") + (why == "stop" ? ",\"stop_tok\":" + std::to_string(q.stop_tok) : ""));
     free_blocks += q.blocks;
     running.erase(running.begin() + i);
@@ -518,7 +518,8 @@ int main() {
     check(c.toks[1] == g1, "id 1: greedy tokens equal the replay", w);
     check(c.done[1]["done"].s == "length" && c.done[1]["c"].i() == 8, "id 1: length after 8", w);
     check(c.toks[2] == std::vector<int>(g1.begin(), g1.begin() + 2) && c.done[2]["done"].s == "stop" &&
-              c.done[2]["stop_tok"].i() == g1[2], "id 2: stops on its stop id, not sent", w);
+              c.done[2]["stop_tok"].i() == g1[2] && c.done[2]["c"].i() == 3,
+          "id 2: stops on its stop id, not sent, counted in c (vLLM's completion_tokens, S9)", w);
     check(c.toks[3] == replay(p3, max3) && c.done[3]["done"].s == "length", "id 3: reaches max_tokens at the context end", w);
     check(c.toks[7] == replay({42, 1}, 2) && c.done[7]["done"].s == f.nan_why && c.done[7]["c"].i() == 2,
           "id 7: a non-finite row ends it with the server's reason (Tok::end)", w);
@@ -658,7 +659,8 @@ int main() {
       same = same && c.toks[80 + k] == replay({k + 4, k + 5, k + 6}, 14) && c.done[80 + k]["done"].s == "length";
     check(same, "greedy tokens equal the replay (admission by budget, the newest preempted)", w);
     check(c.toks[85] == std::vector<int>(g85.begin(), g85.begin() + 4) && c.done[85]["done"].s == "stop" &&
-              c.done[85]["stop_tok"].i() == g85[4] && c.done[85]["spec"].i() == 0, "stop with the engine's extras", w);
+              c.done[85]["stop_tok"].i() == g85[4] && c.done[85]["spec"].i() == 0 && c.done[85]["c"].i() == 5,
+          "stop with the engine's extras", w);
     check(c.done[86]["done"].s == "error: prompt plus max_tokens exceeds the KV pool", "the engine's refusal", w);
     check(c.done[87]["done"].s == "cancelled", "a cancel through the hook", w);
     check(S.preempted > 0 && S.resumed > 0, "preemption and resumption inside the engine", w);

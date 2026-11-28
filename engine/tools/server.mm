@@ -23,6 +23,7 @@
 //   (optional "tail_ws":[[id, class],...]: whitespace tokens, class bits 1 ends in / 2 all / 4 starts with whitespace, for
 //   requests with "tail_trim":1, whose reply the next prompt re-renders stripped: Scheduler SNAP_TAIL)
 // and writes events: {"id":N,"t":[tok]} per token, then {"id":N,"done":"stop|length|...","p":P,"c":C,"cached":K,"spec":0|1}
+//   (C counts a stop token that ended the reply: vLLM's completion_tokens; the per-model servers agree since S9)
 // ("spec": admitted to speculative decoding; "spec_host": N speculative rows sampled on the host, present when N > 0;
 // "stop_tok": the stop id that ended it). Every line that names an id ends in exactly one done event; a line that
 // does not parse and has no recoverable id drops the connection (all its requests end).

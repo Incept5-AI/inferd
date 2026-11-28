@@ -78,6 +78,7 @@ DROP
 {"id":31,"done":"error: bad request: top_p must be a number","p":0,"c":0,"cached":0}
 > {"id":32,"tokens":[1],"max_tokens":3,"seed":1.5}
 {"id":32,"done":"error: bad request: seed must be an integer","p":0,"c":0,"cached":0}
+> {"id":33,"tokens":[1,2],"max_tokens":8,"stop":[6]}
 > {"tokens":[1],"max_tokens":2,"id":40.5}
 DROP
 > {"id":100,"tokens":[1,2],"max_tokens":2}
@@ -99,6 +100,7 @@ ACCEPT id=-3 max=2 temp=0 top_p=1 top_k=0 rng0=9064866732200279730 proc=0 lp=-1 
 ACCEPT id=24 max=3 temp=0 top_p=1 top_k=0 rng0=11943262052384002162 proc=1 lp=-1 pres=0 prompt=[1] stop=[]
 ACCEPT id=29 max=12 temp=0 top_p=1 top_k=0 rng0=12750557885533997170 proc=1 lp=-1 pres=0 prompt=[7,7,7] stop=[14]
 ACCEPT id=30 max=3 temp=0 top_p=1 top_k=0 rng0=3716078366516691813 proc=0 lp=0 pres=0 prompt=[1] stop=[]
+ACCEPT id=33 max=8 temp=0 top_p=1 top_k=0 rng0=15238772717215933471 proc=0 lp=-1 pres=0 prompt=[1,2] stop=[6]
 ACCEPT id=100 max=2 temp=0 top_p=1 top_k=0 rng0=11649243424288597205 proc=0 lp=-1 pres=0 prompt=[1,2] stop=[]
 ACCEPT id=101 max=2 temp=0 top_p=1 top_k=0 rng0=2587918163596336046 proc=0 lp=-1 pres=0 prompt=[1] stop=[]
 {"id":1,"t":[4]}
@@ -155,6 +157,9 @@ ACCEPT id=101 max=2 temp=0 top_p=1 top_k=0 rng0=2587918163596336046 proc=0 lp=-1
 {"id":30,"t":[5],"lp":[-2.884145,[]]}
 {"id":30,"t":[6],"lp":[-3.359492,[]]}
 {"id":30,"done":"length","p":1,"c":3,"cached":3,"spec":0}
+{"id":33,"t":[4]}
+{"id":33,"t":[5]}
+{"id":33,"done":"stop","p":2,"c":3,"cached":3,"spec":0,"stop_tok":6}
 {"id":77,"done":"error: bad request: qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq","p":2,"c":0,"cached":0,"spec":0}
 {"id":78,"done":"error: bad request: qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq","p":0,"c":0,"cached":0}
 == ink_server
@@ -214,6 +219,7 @@ DROP
 {"id":31,"done":"error: bad request: top_p must be a number","p":0,"c":0,"cached":0}
 > {"id":32,"tokens":[1],"max_tokens":3,"seed":1.5}
 {"id":32,"done":"error: bad request: seed must be an integer","p":0,"c":0,"cached":0}
+> {"id":33,"tokens":[1,2],"max_tokens":8,"stop":[6]}
 > {"tokens":[1],"max_tokens":2,"id":40.5}
 DROP
 > {"id":100,"tokens":[1,2],"max_tokens":2}
@@ -236,6 +242,7 @@ ACCEPT id=-3 max=2 temp=0 top_p=1 top_k=0 rng0=9064866732200279730 proc=0 lp=-1 
 ACCEPT id=24 max=3 temp=0 top_p=1 top_k=0 rng0=11943262052384002162 proc=1 lp=-1 pres=0 prompt=[1] stop=[]
 ACCEPT id=29 max=12 temp=0 top_p=1 top_k=0 rng0=12750557885533997170 proc=1 lp=-1 pres=0 prompt=[7,7,7] stop=[14]
 ACCEPT id=30 max=3 temp=0 top_p=1 top_k=0 rng0=3716078366516691813 proc=0 lp=0 pres=0 prompt=[1] stop=[]
+ACCEPT id=33 max=8 temp=0 top_p=1 top_k=0 rng0=15238772717215933471 proc=0 lp=-1 pres=0 prompt=[1,2] stop=[6]
 ACCEPT id=100 max=2 temp=0 top_p=1 top_k=0 rng0=11649243424288597205 proc=0 lp=-1 pres=0 prompt=[1,2] stop=[]
 ACCEPT id=101 max=2 temp=0 top_p=1 top_k=0 rng0=2587918163596336046 proc=0 lp=-1 pres=0 prompt=[1] stop=[]
 {"id":1,"t":[4]}
@@ -295,6 +302,9 @@ ACCEPT id=101 max=2 temp=0 top_p=1 top_k=0 rng0=2587918163596336046 proc=0 lp=-1
 {"id":30,"t":[5],"lp":[-2.884145,[]]}
 {"id":30,"t":[6],"lp":[-3.359492,[]]}
 {"id":30,"done":"length","p":1,"c":3,"cached":3,"spec":2}
+{"id":33,"t":[4]}
+{"id":33,"t":[5]}
+{"id":33,"done":"stop","p":2,"c":3,"cached":3,"spec":2,"stop_tok":6}
 {"id":77,"done":"error: bad request: qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq","p":2,"c":0,"cached":0,"spec":0}
 {"id":78,"done":"error: bad request: qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq","p":0,"c":0,"cached":0}
 == glm5f_server
@@ -354,6 +364,7 @@ DROP
 {"id":31,"done":"error: bad request: top_p must be a number","p":0,"c":0,"cached":0}
 > {"id":32,"tokens":[1],"max_tokens":3,"seed":1.5}
 {"id":32,"done":"error: bad request: seed must be an integer","p":0,"c":0,"cached":0}
+> {"id":33,"tokens":[1,2],"max_tokens":8,"stop":[6]}
 > {"tokens":[1],"max_tokens":2,"id":40.5}
 DROP
 > {"id":100,"tokens":[1,2],"max_tokens":2}
@@ -376,6 +387,7 @@ ACCEPT id=-3 max=2 temp=0 top_p=1 top_k=0 rng0=9064866732200279730 proc=0 lp=-1 
 ACCEPT id=24 max=3 temp=0 top_p=1 top_k=0 rng0=11943262052384002162 proc=1 lp=-1 pres=0 prompt=[1] stop=[]
 ACCEPT id=29 max=12 temp=0 top_p=1 top_k=0 rng0=12750557885533997170 proc=1 lp=-1 pres=0 prompt=[7,7,7] stop=[14]
 ACCEPT id=30 max=3 temp=0 top_p=1 top_k=0 rng0=3716078366516691813 proc=0 lp=0 pres=0 prompt=[1] stop=[]
+ACCEPT id=33 max=8 temp=0 top_p=1 top_k=0 rng0=15238772717215933471 proc=0 lp=-1 pres=0 prompt=[1,2] stop=[6]
 ACCEPT id=100 max=2 temp=0 top_p=1 top_k=0 rng0=11649243424288597205 proc=0 lp=-1 pres=0 prompt=[1,2] stop=[]
 ACCEPT id=101 max=2 temp=0 top_p=1 top_k=0 rng0=2587918163596336046 proc=0 lp=-1 pres=0 prompt=[1] stop=[]
 {"id":1,"t":[4]}
@@ -438,6 +450,9 @@ ACCEPT id=101 max=2 temp=0 top_p=1 top_k=0 rng0=2587918163596336046 proc=0 lp=-1
 {"id":30,"t":[5],"lp":[-2.884145,[]]}
 {"id":30,"t":[6],"lp":[-3.359492,[]]}
 {"id":30,"done":"length","p":1,"c":3,"cached":3,"spec":0}
+{"id":33,"t":[4]}
+{"id":33,"t":[5]}
+{"id":33,"done":"stop","p":2,"c":3,"cached":3,"spec":0,"stop_tok":6}
 {"id":77,"done":"error: bad request: qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq","p":2,"c":0,"cached":0,"spec":0}
 {"id":78,"done":"error: bad request: qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq","p":0,"c":0,"cached":0}
 == ds_server
@@ -497,6 +512,7 @@ DROP
 {"id":31,"done":"error: bad request: top_p must be a number","p":0,"c":0,"cached":0}
 > {"id":32,"tokens":[1],"max_tokens":3,"seed":1.5}
 {"id":32,"done":"error: bad request: json: integer out of range or not integral","p":0,"c":0,"cached":0}
+> {"id":33,"tokens":[1,2],"max_tokens":8,"stop":[6]}
 > {"tokens":[1],"max_tokens":2,"id":40.5}
 DROP
 > {"id":100,"tokens":[1,2],"max_tokens":2}
@@ -519,6 +535,7 @@ ACCEPT id=-3 max=2 temp=0 top_p=1 top_k=0 rng0=random_device proc=0 lp=-1 pres=0
 ACCEPT id=24 max=3 temp=0 top_p=1 top_k=0 rng0=random_device proc=1 lp=-1 pres=0 prompt=[1] stop=[]
 ACCEPT id=29 max=12 temp=0 top_p=1 top_k=0 rng0=random_device proc=1 lp=-1 pres=0 prompt=[7,7,7] stop=[14]
 ACCEPT id=30 max=3 temp=0 top_p=1 top_k=0 rng0=random_device proc=0 lp=0 pres=0 prompt=[1] stop=[]
+ACCEPT id=33 max=8 temp=0 top_p=1 top_k=0 rng0=random_device proc=0 lp=-1 pres=0 prompt=[1,2] stop=[6]
 ACCEPT id=100 max=2 temp=0 top_p=1 top_k=0 rng0=random_device proc=0 lp=-1 pres=0 prompt=[1,2] stop=[]
 ACCEPT id=101 max=2 temp=0 top_p=1 top_k=0 rng0=random_device proc=0 lp=-1 pres=0 prompt=[1] stop=[]
 {"id":1,"t":[4]}
@@ -580,11 +597,14 @@ ACCEPT id=101 max=2 temp=0 top_p=1 top_k=0 rng0=random_device proc=0 lp=-1 pres=
 {"id":29,"t":[11]}
 {"id":29,"t":[12]}
 {"id":29,"t":[13]}
-{"id":29,"done":"stop","p":3,"c":11,"cached":3,"spec":0,"stop_tok":14}
+{"id":29,"done":"stop","p":3,"c":12,"cached":3,"spec":0,"stop_tok":14}
 {"id":30,"t":[4],"lp":[-2.589767,[]]}
 {"id":30,"t":[5],"lp":[-2.884145,[]]}
 {"id":30,"t":[6],"lp":[-3.359492,[]]}
 {"id":30,"done":"length","p":1,"c":3,"cached":3,"spec":0}
+{"id":33,"t":[4]}
+{"id":33,"t":[5]}
+{"id":33,"done":"stop","p":2,"c":3,"cached":3,"spec":0,"stop_tok":6}
 {"id":77,"done":"error: bad request: qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq","p":2,"c":0,"cached":0,"spec":0}
 {"id":78,"done":"error: bad request: qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq","p":0,"c":0,"cached":0}
 == bounds hy4_server unbounded (before S8)

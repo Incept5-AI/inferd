@@ -428,7 +428,7 @@ inline const Dialect kInferd{"inferd", false, false, false, 0, true, 256, false,
 // A request's protocol state: the per-model servers' Req structs derive from it.
 struct Stream {
   long long id = 0;
-  std::vector<int> prompt, gen;  // gen: the reply's tokens (a stop id is not one)
+  std::vector<int> prompt, gen;  // gen: the reply's token events (a stop id is not one; "c" counts it: completion_tokens)
   int max_tokens = 256, top_k = 0, cached = 0;
   float temperature = 0.f, top_p = 1.f;
   std::vector<int> stop;         // stop ids (sorted and unique, except under ds: arrival order)
@@ -476,12 +476,15 @@ inline std::string tok_line(const Dialect& d, long long id, int t, const std::st
   return head(d, id) + "\"t\":[" + std::to_string(t) + "]" + lp + "}";
 }
 // A finished stream's done line (why: stop, length, error: ...). spec: drafts accepted (ink), else 0.
-// c is the reply's tokens (a stop id is not one; S3: ds counted it), the reason a JSON string whatever its text or length
-// (S3: ds wrote a 256-byte snprintf, every server the reason unescaped). ds keeps its own shape otherwise: "spec":0 and
-// a stop_tok whenever one ended the stream.
+// c is every token the stream generated, the stop id that ended it included (S9: vLLM's completion_tokens is
+// len(output.token_ids), and an EOS / stop_token_ids token is appended before its stop check and never removed; only
+// the text leaves it out. server.mm's Scheduler always counted it; S3 had made ds drop it to match the other three).
+// The reason is a JSON string whatever its text or length (S3: ds wrote a 256-byte snprintf, every server the reason
+// unescaped). ds keeps its own shape otherwise: "spec":0 and a stop_tok whenever one ended the stream.
+inline int completion_tokens(const Stream& r) { return (int)r.gen.size() + (r.stop_tok >= 0 ? 1 : 0); }
 inline std::string done_line(const Dialect& d, const Stream& r, const std::string& why, int spec = 0) {
   std::string done = head(d, r.id) + "\"done\":" + jstr(why) + ",\"p\":" + std::to_string(r.prompt.size()) +
-                     ",\"c\":" + std::to_string(r.gen.size()) + ",\"cached\":" + std::to_string(r.cached) + ",\"spec\":" +
+                     ",\"c\":" + std::to_string(completion_tokens(r)) + ",\"cached\":" + std::to_string(r.cached) + ",\"spec\":" +
                      std::to_string(d.ds ? 0 : spec);
   if (d.ds ? r.stop_tok >= 0 : why == "stop") done += ",\"stop_tok\":" + std::to_string(r.stop_tok);
   return done + "}";

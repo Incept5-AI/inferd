@@ -2596,6 +2596,10 @@ async def complete(body, prompts=None):
                     elif str(ev["done"]).startswith("error") or ev["done"] == "cancelled":
                         yield ("error", ev["done"])  # an engine failure is an error event, never a normal finish
                         return
+                    # The engine's "c" is vLLM's completion_tokens (len(output.token_ids)): the EOS / stop_token_ids token
+                    # that ended the reply counts though no token event carried it (its text is never shown), so the
+                    # finishing chunks' continuous usage ends on the same number as the final usage, as vLLM's does.
+                    used = ev.get("c", used)
                     finish = finish_map.get(ev["done"], ev["done"])
                     if not (sm and sm.done):  # flush held text: a partial UTF-8 tail and the </think> look-behind
                         r, c = drain_split(split, state, dt.flush())

@@ -93,7 +93,7 @@ flowchart LR
   - request: `{"op":"gen","id":N,"tokens":[...],"max_tokens":N,"temperature":T,"top_p":P,"top_k":K,"stop":[...],"seed":S}`;
     multimodal prompts add `"mrope"` (t, h, w per prompt token), `"rope_delta"` and `"embeds"` (base64 bf16 image
     features). `{"op":"cancel","id":N}` cancels.
-  - events: `{"id":N,"t":[tok]}` per token, then `{"id":N,"done":"stop|length|error...","p":P,"c":C,"cached":K}`.
+  - events: `{"id":N,"t":[tok]}` per token, then `{"id":N,"done":"stop|length|error...","p":P,"c":C,"cached":K}` (C: generated tokens, a stop token that ended the reply included, as vLLM's completion_tokens).
 - **`frontend/serve.py`** (FastAPI + uvicorn) owns everything textual: the chat template (Hugging Face tokenizer),
   tokenization, stop ids (from `generation_config.json` or `config.json`, plus `<|im_end|>`-style end tokens), the
   incremental UTF-8-safe detokenizer, splitting `<think>…</think>` into `reasoning_content`, SSE streaming and

@@ -1132,5 +1132,83 @@ class SamplingContract(LimSaved):  # R03: the request's settings reach the engin
 
 
 
+# ------------------------------------------------------------------------------------------------ usage (S9)
+class Usage(unittest.TestCase):
+    """completion_tokens per finish reason, as vLLM computes it (len(output.token_ids); vllm/v1/core/sched/utils.py
+    check_stop runs after the token is appended, the detokenizer only leaves the stop token out of the text): an EOS or
+    stop_token_ids stop counts the stop token (the engine's "c": token events + 1, no token event for it), a stop string
+    counts every token up to the one that completed it, a length stop is max_tokens. Streamed: include_usage gives the
+    same number, and continuous_usage_stats ends on it."""
+
+    def setUp(self):
+        S.tok.__class__.__len__ = lambda self: 1 << 16
+
+    def serve(self, body, toks, why, stop_tok=None, path="/v1/chat/completions"):
+        """The engine sends toks as token events, then done (why) with c as every engine reports it: the token events,
+        plus the stop token when one ended the reply."""
+        async def main():
+            eng, fake = fresh()
+
+            async def handle(m):
+                if m["op"] != "gen":
+                    return
+                fake.gens.append(m)
+                for t in toks:
+                    fake.send({"id": m["id"], "t": [t]})
+                ev = {"id": m["id"], "done": why, "p": len(m.get("tokens", [])),
+                      "c": len(toks) + (stop_tok is not None), "cached": 0, "spec": 0}
+                if stop_tok is not None:
+                    ev["stop_tok"] = stop_tok
+                fake.send(ev)
+            fake.handle = handle
+            async with client() as c:
+                return await c.post(path, json=body)
+        return run(main())
+
+    def check(self, body, toks, why, stop_tok, want_c, want_finish, want_reason, path="/v1/chat/completions"):
+        chat = path.endswith("chat/completions")
+        base = {**CHAT, "enable_thinking": False} if chat else {"model": "m", "prompt": "hi", "max_tokens": 64}
+        r = self.serve({**base, **body}, toks, why, stop_tok, path)
+        self.assertEqual(r.status_code, 200, r.text)
+        j = r.json()
+        ch = j["choices"][0]
+        self.assertEqual((j["usage"]["completion_tokens"], ch["finish_reason"], ch["stop_reason"]),
+                         (want_c, want_finish, want_reason), (path, body))
+        self.assertEqual(j["usage"]["total_tokens"], j["usage"]["prompt_tokens"] + want_c)
+        r = self.serve({**base, **body, "stream": True,
+                        "stream_options": {"include_usage": True, "continuous_usage_stats": True}}, toks, why, stop_tok, path)
+        chunks = [json.loads(ln[6:]) for ln in r.text.splitlines() if ln.startswith("data: {")]
+        fin = [c for c in chunks if c["choices"] and c["choices"][0]["finish_reason"] is not None]
+        self.assertEqual(len(fin), 1, r.text)
+        self.assertEqual((fin[0]["choices"][0]["finish_reason"], fin[0]["choices"][0]["stop_reason"]),
+                         (want_finish, want_reason))
+        self.assertEqual(chunks[-1]["choices"], [])
+        self.assertEqual(chunks[-1]["usage"]["completion_tokens"], want_c, (path, body, "include_usage"))
+        cont = [c["usage"]["completion_tokens"] for c in chunks if c["choices"]]
+        self.assertEqual(cont, sorted(cont))
+        self.assertEqual(fin[0]["usage"]["completion_tokens"], want_c, (path, body, "continuous_usage_stats"))
+        return j
+
+    def test_each_finish_reason(self):
+        hello = [ord(x) for x in "hello"]
+        for path in ("/v1/chat/completions", "/v1/completions"):
+            # EOS (the model's end token): counted, not shown, stop_reason null
+            j = self.check({}, hello, "stop", 2, 6, "stop", None, path)
+            text = j["choices"][0]["message"]["content"] if "message" in j["choices"][0] else j["choices"][0]["text"]
+            self.assertEqual(text, "hello")
+            # stop_token_ids: counted, stop_reason the id
+            self.check({"stop_token_ids": [ord("!")]}, hello, "stop", ord("!"), 6, "stop", ord("!"), path)
+            # a stop string: tokens up to the one that completed it ("h", "e", "l", "l"), text cut before it
+            j = self.check({"stop": ["ll"]}, hello, "stop", 2, 4, "stop", "ll", path)
+            text = j["choices"][0]["message"]["content"] if "message" in j["choices"][0] else j["choices"][0]["text"]
+            self.assertEqual(text, "he")
+            # length: max_tokens tokens, no stop token
+            self.check({"max_tokens": 3}, hello[:3], "length", None, 3, "length", None, path)
+
+    def test_n_sums_choices(self):
+        r = self.serve({**CHAT, "enable_thinking": False, "n": 2}, [104, 105], "stop", 2)
+        self.assertEqual(r.json()["usage"]["completion_tokens"], 6)
+
+
 if __name__ == "__main__":
     unittest.main()

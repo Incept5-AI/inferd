@@ -165,6 +165,7 @@ const char* kCorpus[] = {
     R"({"id":30,"tokens":[1],"max_tokens":3,"logprobs":0})",
     R"({"id":31,"tokens":[1],"max_tokens":3,"top_k":2.5,"top_p":"q"})",
     R"({"id":32,"tokens":[1],"max_tokens":3,"seed":1.5})",
+    R"({"id":33,"tokens":[1,2],"max_tokens":8,"stop":[6]})",  // S9: a stop id ends it in every dialect ("c" counts it)
     R"({"tokens":[1],"max_tokens":2,"id":40.5})",
     R"({"id":100,"tokens":[1,2],"max_tokens":2})",
     R"({"id":101,"tokens":[1],"max_tokens":2})",
@@ -292,7 +293,8 @@ std::vector<std::string> bounds_run(const srv::Dialect& d, bool bounded) {
 }  // namespace
 
 // Invariants over every section's event lines (S3): each line a server writes is one JSON object, and a done line's
-// "c" is the number of token events its stream sent. Returns the number of violations (printed).
+// "c" is the number of token events its stream sent, plus one when a stop id ended it ("stop_tok": S9, vLLM's
+// completion_tokens counts the EOS / stop token). Returns the number of violations (printed).
 int invariants(const std::vector<std::string>& lines) {
   int bad = 0;
   std::map<std::string, std::map<long long, int>> toks;  // section -> id -> token events
@@ -315,9 +317,10 @@ int invariants(const std::vector<std::string>& lines) {
     if (l.rfind("EVENT ", 0) == 0 || l.rfind("OPDONE ", 0) == 0) continue;  // synthetic events: JSON only
     const long long id = (long long)v["id"].n;
     if (v.has("t")) toks[sec][id]++;
-    if (v.has("done") && v.has("c") && (long long)v["c"].n != toks[sec][id]) {
-      fprintf(stderr, "srvproto_test: [%s] id %lld: done says c=%lld after %d token events\n", sec.c_str(), id,
-              (long long)v["c"].n, toks[sec][id]);
+    const int stop = v.has("done") && v.has("stop_tok") && v["stop_tok"].n >= 0 ? 1 : 0;
+    if (v.has("done") && v.has("c") && (long long)v["c"].n != toks[sec][id] + stop) {
+      fprintf(stderr, "srvproto_test: [%s] id %lld: done says c=%lld after %d token events%s\n", sec.c_str(), id,
+              (long long)v["c"].n, toks[sec][id], stop ? " and a stop token" : "");
       bad++;
     }
   }

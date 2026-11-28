@@ -102,7 +102,9 @@ Inkling servers a `logprobs` request also takes the host path (no GPU picks, pip
 
 - `id`, `object` (`chat.completion` / `chat.completion.chunk` / `text_completion`), `created`, `model`,
   `system_fingerprint` (null), `choices`, `usage` (`prompt_tokens`, `completion_tokens`, `total_tokens`,
-  `prompt_tokens_details.cached_tokens`), plus inferd's `inferd.sampling` (the effective sampling settings; with logits
+  `prompt_tokens_details.cached_tokens`; `completion_tokens` follows vLLM's `len(output.token_ids)`: the EOS or
+  `stop_token_ids` token that ended a reply counts though its text is not shown, a stop string counts every token up to
+  the one that completed it, `length` is `max_tokens`; streamed `continuous_usage_stats` end on the same number), plus inferd's `inferd.sampling` (the effective sampling settings; with logits
   processing, `processing` names the fields applied, which also means the request decoded on the host sampler).
 - `choices[]`: `index`, `message` (`role`, `content`, `tool_calls`, `reasoning_content` and vLLM's newer `reasoning`
   alias when thinking is on), `logprobs` (null unless asked), `finish_reason` (`stop`, `length`, `tool_calls`),
