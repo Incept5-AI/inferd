@@ -1,6 +1,6 @@
 # inferd knobs
 
-Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 615 knobs: 67 same-bits, 109 bit-changing, 207 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 102 experimental, 130 tooling.
+Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 617 knobs: 67 same-bits, 109 bit-changing, 207 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 102 experimental, 132 tooling.
 
 Values are those after the preset layer and before any model rule; `*` = the default has a model / machine / launch rule (see the doc). `--knobs` (or `INFERD_KNOBS=1`) prints the same table from a binary; `--print-config` prints the values a loaded server resolved.
 
@@ -299,7 +299,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `MTP_MAX_DEC` | bit-changing? | flash-next, glm53 | -1* | -1* | -1* | -1* | MTP: above this many decoding sequences, decode without drafts (0 = no limit) [default: -1: the drafter's default (GLM-5.3 4, else 0)] |
 | `MTP_WIDE` | bit-changing? | flash-next, glm53 | 96 | 96 | 96 | 96 | above this many decoders Flash-Next verifies 3 rows |
 | `SPEC_AUTO` | bit-changing? | qwen dense (dflash2) | 1 | 1 | 1 | 1 | self-tuning draft block per load regime |
-| `SPEC_TUNE` | bit-changing? | qwen dense (dflash2) | 1 | 1 | 1 | 1 | SPEC_AUTO's block tuner: 0 = auto by machine (q27-gap3 26 Nov): 3 with SPEC_TUNE_WIDE and SPEC_TUNE_WIDE_Q 0.9 (unless set) for a dense DFlash2 target on a NAX GPU of at most 40 cores (M5 Pro 8 x 16k +5.0% over mode 2 + CAP 0.9, M6 4 x 16k +2.1% over mode 1), else 1 (Studio, MoE, MTP and no-NAX unme... |
+| `SPEC_TUNE` | bit-changing? | qwen dense (dflash2) | 0 | 0 | 0 | 0 | SPEC_AUTO's block tuner: 0 = auto by machine (the default since 28 Nov, user decision; the start-up line prints the resolved mode) (q27-gap3 26 Nov): 3 with SPEC_TUNE_WIDE and SPEC_TUNE_WIDE_Q 0.9 (unless set) for a dense DFlash2 target on a NAX GPU of at most 40 cores (M5 Pro 8 x 16k +5.0% over mod... |
 | `SPEC_TUNE_PROBE` | bit-changing? | qwen dense (dflash2) | 8 | 8 | 8 | 8 | SPEC_TUNE=2: probe a non-best block every this many steps of a regime (0 never); SPEC_TUNE=3: re-measure a close contender every 2x this many steps |
 | `SPEC_TUNE_ALPHA` | bit-changing? | qwen dense (dflash2) | 0.4 | 0.4 | 0.4 | 0.4 | SPEC_TUNE=2: EWMA weight of a new measurement (SPEC_TUNE=3: of a step cost) |
 | `SPEC_TUNE_CAP` | bit-changing? | qwen dense (dflash2) | 0 | 0 | 0 | 0 | SPEC_TUNE=2: when > 0, probe only wider blocks, and only while the best block's tokens per cycle are at least this fraction of its length (0.9 measured; 0 = probe the stalest block) |
@@ -334,10 +334,10 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `SNAP_BRANCH_MIN` | bit-changing? | all | 256 | 256 | 256 | 256 | snapshot where a prompt branches (0 off) |
 | `MID_SNAP` | bit-changing? | all | 1 | 1 | 1 | 1 | lone prompt's end snapshot inside its last chunk (0 off) |
 | `SNAP_GEN` | bit-changing? | all | 128 | 128 | 128 | 128 | decode snapshot interval (rounded down to KV blocks) |
-| `DSNAP_SPILL` | bit-changing? | all | 1 | 1 | 1 | 1 | 0: a decode snapshot dropped as redundant (a deeper snapshot on its unbranched chain) is not written to the SSD tier (q27-gap 25 Nov; host-only) |
-| `SPILL_ASYNC` | same-bits | all | 0 | 0 | 0 | 0 | SSD tier: file writes on a writer thread (the state slot copied to host memory, KV blocks pinned until written; restores and drops wait for the writer). Host-only, same bits (q27-gap 25 Nov; opt-in) |
+| `DSNAP_SPILL` | bit-changing? | all | 1* | 1* | 1* | 1* | 0: a decode snapshot dropped as redundant (a deeper snapshot on its unbranched chain) is not written to the SSD tier (q27-gap 25 Nov; host-only) [default: 0 under `exact` for a dense DFlash2 target (with SNAP_CAPTURE); 1 elsewhere] |
+| `SPILL_ASYNC` | same-bits | all | 1 | 1 | 1 | 1 | SSD tier: file writes on a writer thread (the state slot copied to host memory, KV blocks pinned until written; restores and drops wait for the writer). Host-only, same bits (q27-gap 25 Nov; default 1 since 28 Nov, user decision; 0 = synchronous writes) |
 | `SPILL_ASYNC_MAX` | bit-changing? | all | 16 | 16 | 16 | 16 | SPILL_ASYNC: queued writes before a spill waits for the writer (each holds the state slot's copy in host memory) |
-| `SNAP_CAPTURE` | bit-changing? | all | 0 | 0 | 0 | 0 | decode snapshots at the block boundary a verify block commits across: the GDN replay writes the state there into a reserved slot (q27-gap, 25 Nov; opt-in; the stored state is the replay's own, so outputs do not change; chains and token trees, Qwen3.5-class targets) |
+| `SNAP_CAPTURE` | bit-changing? | all | 0* | 0* | 0* | 0* | decode snapshots at the block boundary a verify block commits across: the GDN replay writes the state there into a reserved slot (q27-gap, 25 Nov; opt-in; the stored state is the replay's own, so outputs do not change; chains and token trees, Qwen3.5-class targets) [default: 1 under `exact` for a de... |
 | `SNAP_CAPTURE_GAP` | bit-changing? | all | 0* | 0* | 0* | 0* | SNAP_CAPTURE: least distance in tokens from a sequence's last snapshot to the boundary a capture is armed at (rounded up to whole KV blocks; 0 = SNAP_GEN / 2). 32 arms every block boundary, so a follow-up resumes at the last one its common prefix covers (q27-gap2 26 Nov; host-only: resume points mov... |
 | `PIN_MAX_SLOTS` | bit-changing? | all | 0* | 0* | 0* | 0* | pinned snapshot slots [default: max(1, (slots - max_running) / 2)] |
 | `PIN_MAX_FRAC` | bit-changing? | all | 0.5 | 0.5 | 0.5 | 0.5 | pinned fraction of the KV pool |
@@ -531,7 +531,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `HY4_PREFIX_FAST` | experimental | hy4 | 0 | 0 | 0 | 0 | hy4_server: reuse a slot's prefix by token match alone at HY4_PREFIX_ALIGN granularity (other chunk boundaries than a fresh prefill) |
 | `HY_NO_QMV` | experimental | hy4 | 0 | 0 | 0 | 0 | Hy4: no qmv (MLX's qmm at every row count) |
 
-## tool (90)
+## tool (92)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -611,6 +611,8 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `KO_STEPS` | tooling | deepseek | 64 | 64 | 64 | 64 | ds_gen: steps per knock-out |
 | `QD_RELM` | tooling | all | 0 | 0 | 0 | 0 | qdump: recompute the scored rows' lm_head at M <= 2 |
 | `QD_SEQS` | tooling | all | - | - | - | - | qdump: sequences |
+| `ASYNC_ONLY` | tooling | all | 0 | 0 | 0 | 0 | snapgap_test: run only the SPILL_ASYNC tight-pool cases (spillfix) |
+| `QD_MID` | tooling | all | - | - | - | - | qdump: M:RM splits the history at M ([M, P) in RM-row steps; capflip follow-up emulation) |
 | `QSA_IX_DUMP` | tooling | flash-next | - | - | - | - | qsa_ix_test: dump partials |
 | `QSA_IX_TIME` | tooling | flash-next | - | - | - | - | qsa_ix_test: timing |
 | `QSA_IX_TIME_FEW` | tooling | flash-next | 0 | 0 | 0 | 0 | qsa_ix_test: fewer timing arms |
