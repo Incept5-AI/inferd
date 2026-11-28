@@ -1,7 +1,7 @@
 #!/bin/zsh
 # Start, stop or inspect inferd + the OpenAI front end on one port.
 #   run.sh start --model 27b|27b-8bit|flash-next|<dir> [--draft <dir>|none] [--port 8300] [--agents N] [--context N]
-#                [--kv GiB] [--snapshots N] [--spill <dir>|off] [--exact] [--dry-run]
+#                [--agent-context N] [--kv GiB] [--snapshots N] [--spill <dir>|off] [--exact] [--dry-run]
 #                               named start: a model name resolves, with its drafter, to the first complete copy in
 #                               INFERD_MODELS (default ~/models, where install.sh downloads), the Hugging Face cache,
 #                               then LM Studio (tools/models.zsh: the search order and the same-weights rule; exact
@@ -12,7 +12,9 @@
 #                               venv (INFERD_VENV, default ~/.venvs/inferd) when it exists. Below 256 GB the SSD
 #                               tier is on, in ~/Library/Caches/inferd/spill-<port> (SPILL_DIR/--spill override).
 #                               Options override the sizing; --agents N also sets snapshots (N on a 32 GB Mac, 2N
-#                               above) unless --snapshots is given. DRAFT/SPILL_DIR/SPILL_GIB/MTP from the env are kept.
+#                               above) unless --snapshots is given. On a 32 GB Mac with the 27B and its drafter,
+#                               --agents N runs only as many as fit at --agent-context tokens each (default 16384;
+#                               exact 5, fast 8 at 16k) and queues the rest through the SSD tier (a note says so). DRAFT/SPILL_DIR/SPILL_GIB/MTP from the env are kept.
 #                               An Inkling 2 Mini checkpoint (config model_type inkling2_loop) starts build/ink_server
 #                               instead: --agents N x --context (tokens per slot, default 21504), and the largest prefill
 #                               rows (1024 / 512 / 256 / 128) whose estimated allocation fits Metal's budget (printed;
@@ -130,20 +132,20 @@ elif [[ ${1:-} == (-h|--help|help) ]]; then
 elif [[ ${1:-} == start ]]; then
   NAMED=1
   shift
-  o_model= o_draft= o_port= o_agents= o_ctx= o_kv= o_snaps= o_spill=
+  o_model= o_draft= o_port= o_agents= o_actx= o_ctx= o_kv= o_snaps= o_spill=
   while (( $# )); do
     [[ $1 == --*=* ]] && set -- "${1%%=*}" "${1#*=}" "${@:2}"
     case $1 in
       --dry-run) DRY=1; shift; continue ;;
       --equivalent) INFERD_EQUIVALENT=1; shift; continue ;;
       --exact) INFERD_EQUIVALENT=0; shift; continue ;;
-      --model|--draft|--port|--agents|--context|--kv|--snapshots|--spill) ;;
+      --model|--draft|--port|--agents|--agent-context|--context|--kv|--snapshots|--spill) ;;
       *) die "start: unknown option '$1' (run.sh --help)" ;;
     esac
     (( $# >= 2 )) && [[ -n $2 ]] || die "start: $1 needs a value"
     case $1 in
       --model) o_model=$2 ;; --draft) o_draft=$2 ;; --port) o_port=$2 ;; --agents) o_agents=$2 ;;
-      --context) o_ctx=$2 ;; --kv) o_kv=$2 ;; --snapshots) o_snaps=$2 ;; --spill) o_spill=$2 ;;
+      --context) o_ctx=$2 ;; --kv) o_kv=$2 ;; --snapshots) o_snaps=$2 ;; --spill) o_spill=$2 ;; --agent-context) o_actx=$2 ;;
     esac
     shift 2
   done
@@ -216,6 +218,27 @@ elif [[ ${1:-} == start ]]; then
     SIZING="$SIZING, Inkling on a $INK_BUDGET GiB Metal budget"
   fi
   if [[ -n $o_snaps ]]; then SNAPS=$o_snaps; elif [[ -n $o_agents && $o_agents == <-> ]]; then SNAPS=$(( o_agents * SNAP_PER )); fi
+  # 32 GB class, the 27B 4-bit with its DFlash2 drafter (m6 lane, results/m6-2026-11-28): KV is what the 25.0 GiB
+  # budget leaves after the weights and the state slots, ~7.3 - 0.17 x slots GiB (running + snapshots; GDN state + the
+  # drafter's ring), and an agent at C tokens holds ~C + 1k in KV: 64 KiB a token in bf16 (exact), 33 in 8-bit (fast).
+  # So --agents N past what fits only shrank KV: 16 x 16k at 16 + 16 left one context (1 decoding at once, 33.3 tok/s
+  # exact), while running what fits and queueing the rest through the SSD tier gave exact 5 + 5 73.4, fast 8 + 8 117.9.
+  # --agents N therefore runs min(N, fit) with that many snapshots (unless --snapshots / --kv are given), and says so.
+  # --agent-context C names the agents' context (default 16384; it is not --context, the per-request cap).
+  ACTX=${o_actx:-16384} AFIT=
+  [[ $ACTX == <-> ]] && (( ACTX >= 1024 && ACTX <= 1048576 )) || die "--agent-context must be an integer in 1024..1048576 (got '$ACTX')"
+  if (( SNAP_PER == 1 )) && [[ $MNAME == 27b && -n ${DRAFT:-} && $o_draft != none && -n $o_agents && $o_agents == <-> \
+        && -z $o_snaps && -z $o_kv ]]; then
+    typeset -F kib=64 per
+    typeset -i afit
+    [[ ${INFERD_PRESET:-exact} == fast || ${KV8:-} == 1 ]] && kib=33
+    per=$(( (ACTX + 1024) * kib / 1048576.0 + 2 * 0.17 ))  # GiB of KV plus two state slots per running agent
+    (( afit = 7.3 / per )); (( afit < 1 )) && afit=1; AFIT=$afit
+    if (( o_agents > AFIT )); then
+      print -u2 -r -- "run.sh: note: $o_agents agents x ${ACTX}-token contexts do not fit this Mac's KV under ${INFERD_PRESET:-exact}: $AFIT decode at once (agents $AFIT, snapshots $AFIT); the others wait their turn$( [[ $o_spill == off ]] && print -r -- ' and, with the SSD tier off, are re-prefilled each turn' || print -r -- ' and come back from the SSD tier')$( [[ ${INFERD_PRESET:-exact} != fast ]] && print -r -- '; INFERD_PRESET=fast (8-bit KV) holds about twice as many'). --snapshots N or --kv GiB keeps your own sizing."
+      RUNNING=$AFIT SNAPS=$AFIT
+    fi
+  fi
   if [[ $o_spill == off ]]; then
     SPILL_DIR=
   elif [[ -n $o_spill ]]; then

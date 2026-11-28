@@ -126,6 +126,23 @@ out=$(INFERD_RAM_GB=32 $R start --model 27b --port $P2 --agents 4 --snapshots 0 
 check "--snapshots wins over --agents (also 0)" eval '[[ $(line "engine    ") == *" $T/run/inferd-$P2.sock 4 512 0 0 32768" ]]'
 out=$(INFERD_RAM_GB=32 $R start --model 27b --port $P2 --snapshots 3 --dry-run 2>&1)
 check "--snapshots alone keeps the class's agents" eval '[[ $(line "engine    ") == *" $T/run/inferd-$P2.sock 16 512 0 3 32768" ]]'
+# 32 GB, 27B + drafter: --agents N runs what fits at --agent-context (m6 lane 28 Nov: exact 5, fast 8 at 16k)
+out=$(INFERD_RAM_GB=32 $R start --model 27b --port $P2 --agents 16 --dry-run 2>&1)
+check "32 GB --agents 16 (exact, 16k): 5 + 5, with a note" eval '[[ $(line "engine    ") == *" $T/run/inferd-$P2.sock 5 512 0 5 32768" ]] && has "16 agents x 16384-token contexts do not fit" && has "come back from the SSD tier"'
+out=$(INFERD_PRESET=fast INFERD_RAM_GB=32 $R start --model 27b --port $P2 --agents 16 --dry-run 2>&1)
+check "32 GB --agents 16 fast: 8 + 8" eval '[[ $(line "engine    ") == *" $T/run/inferd-$P2.sock 8 512 0 8 32768" ]] && [[ $out != *"INFERD_PRESET=fast (8-bit KV)"* ]]'
+out=$(INFERD_RAM_GB=32 $R start --model 27b --port $P2 --agents 8 --agent-context 8192 --dry-run 2>&1)
+check "32 GB --agents 8 --agent-context 8192 (exact): 8 + 8, no note" eval '[[ $(line "engine    ") == *" $T/run/inferd-$P2.sock 8 512 0 8 32768" ]] && [[ $out != *"do not fit"* ]]'
+out=$(INFERD_RAM_GB=32 $R start --model 27b --port $P2 --agents 8 --agent-context 32768 --spill off --dry-run 2>&1)
+check "32 GB 8 x 32k exact, SSD tier off: 3 + 3, re-prefill warned" eval '[[ $(line "engine    ") == *" $T/run/inferd-$P2.sock 3 512 0 3 32768" ]] && has "re-prefilled each turn"'
+out=$(INFERD_RAM_GB=32 $R start --model 27b --port $P2 --agents 16 --snapshots 16 --dry-run 2>&1)
+check "--snapshots keeps the caller's sizing (no cap)" eval '[[ $(line "engine    ") == *" $T/run/inferd-$P2.sock 16 512 0 16 32768" ]] && [[ $out != *"do not fit"* ]]'
+out=$(INFERD_RAM_GB=32 $R start --model 27b --port $P2 --agents 16 --draft none --dry-run 2>&1)
+check "no drafter: no cap (the model is for the 27B + DFlash2)" eval '[[ $(line "engine    ") == *" $T/run/inferd-$P2.sock 16 512 0 16 32768" ]]'
+out=$(INFERD_RAM_GB=64 $R start --model 27b --port $P2 --agents 16 --dry-run 2>&1)
+check "64 GB: no cap" eval '[[ $(line "engine    ") == *" $T/run/inferd-$P2.sock 16 1024 0 32 147456" ]]'
+out=$(INFERD_RAM_GB=32 $R start --model 27b --port $P2 --agents 4 --agent-context x 2>&1); rc=$?
+check "bad --agent-context" eval '(( rc != 0 )) && has "--agent-context must be an integer"'
 out=$(INFERD_RAM_GB=256 $R start --model=27b --port=$P2 --kv=7.5 --dry-run 2>&1)
 check "--opt=value forms" eval '[[ $(line "engine    ") == *" $T/run/inferd-$P2.sock 64 2048 7.5 192 262144" ]]'
 out=$(INFERD_RAM_GB=32 $R start --port $P1 --model 27b --draft none --dry-run 2>&1)
