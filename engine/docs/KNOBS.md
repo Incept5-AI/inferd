@@ -1,6 +1,6 @@
 # inferd knobs
 
-Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 627 knobs: 67 same-bits, 114 bit-changing, 211 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 102 experimental, 133 tooling.
+Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 634 knobs: 67 same-bits, 115 bit-changing, 217 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 102 experimental, 133 tooling.
 
 Values are those after the preset layer and before any model rule; `*` = the default has a model / machine / launch rule (see the doc). `--knobs` (or `INFERD_KNOBS=1`) prints the same table from a binary; `--print-config` prints the values a loaded server resolved.
 
@@ -22,7 +22,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `FN_ATTN_P16` | 0 | 0 | 1 | 0 | bit-changing | flash-next | Flash-Next attn_fn (decode / verify rows, QSA tiles): bf16 P instead of the hi/lo split (PPrec HiLo, the exact default since 22 Nov); on in `legacy` |
 | `FN_ROUTER_BF16` | 0 | 0 | 1 | 0 | bit-changing | flash-next | Flash-Next prefill (>= FN_ROUTER_GEMM rows): bf16 router logits (the bf16 GEMM) instead of fp32 (split-K GEMM, fp32 out, as decode); on in `legacy` |
 
-## correctness (114)
+## correctness (115)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -43,6 +43,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `ANE_A8D` | bit-changing | qwen dense | 0 | 0 | 0 | 0 | ANE split: int8 activations for down too (overflows on the laptop) |
 | `Q4_NATIVE56` | bit-changing | all | 0 | 0 | 0 | 0 | mixed-width linears: keep native 5/6 bits instead of widening to 8 (both exact) |
 | `QSA` | bit-changing | flash-next | 1 | 1 | 1 | 1 | Flash-Next QSA sparse-attention indexer (0: every attention layer dense) |
+| `LOAD_QUANT` | bit-changing | all | 0 | 0 | 0 | 0 | OPT-IN, LOSSY vs the checkpoint, in no preset (loaders lane 28 Nov): quantise every bf16 linear / embedding of the text model at load to MLX affine at this many bits, group 64 (4 or 8; 2, 3, 5, 6 load through the mixed-width path), with MLX's own rule (src/formats/affine.h: the bytes mlx_vlm's conve... |
 | `INK_W8` | bit-changing | inkling | 0* | 0 | 2 | 0* | Inkling 2 Mini: 8-bit copies (symmetric int8, half scale per 64) for decode / verify steps: 1 attention projections, 2 head, 3 both. M6 B=1 2k decode 23.4 -> 25.0 tok/s with 2 (`fast`), 30.9 with 3 (16k 21.4 -> 22.7 / 27.6). Cost on ink1400 (paired vs exact): head dKL +0.00003 [+0.00001, +0.00005] (... |
 | `INK_CLASS` | bit-changing | inkling | 1 | 1 | 1 | 1 | Inkling 2 Mini: route linears per row class (the leading decode / verify rows of a step on the row kernels, a prefill chunk on its GEMM), so a decode row beside another request's chunk computes what it computes alone; 0 = the old whole-step route by total rows (served replies then depend on arrival ... |
 | `INK_PF_PLAN` | bit-changing | inkling | 1 | 1 | 1 | 1 | ink_server: a request's prefill chunks are min(left, prefill_rows) rows whatever else shares the step; 0 = the old rule (a chunk shrinks to the step's leftover rows, so chunk boundaries depend on the other requests). Read in tools/ink_server.mm |
@@ -141,10 +142,12 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `X1_LOOK` | bit-changing | all | 0 | 0 | 0 | 0 | StepPipeline (refactor X1, stage 3; needs X1_PICK=1 and no drafter): while every running request decodes greedily with no grammar, logit processing or logprobs and nothing waits, step n+1 (tokens fed from step n's picks on the GPU) is recorded and submitted before step n's picks are read. Drains (wa... |
 | `HY4_CLASS` | bit-changing | hy4 | 1 | 1 | 1 | 1 | hy4_server: no mixed steps (a decode step never shares a step with a prefill chunk, IDEAS #76: batch-invariant replies); 0 = mixed steps. Read in tools/hy4_server.mm |
 
-## perf (248)
+## perf (250)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
+| `LOAD_PREFETCH` | bit-changing? | all | 3 | 3 | 3 | 3 | converted loads (LOAD_QUANT): worker threads converting linears ahead of the loader (read + dequantise + quantise overlap the GPU copies); 0 = convert on the loader's thread. Same bytes either way (weights_test --hash) |
+| `LOAD_PREFETCH_GIB` | bit-changing? | all | 4 | 4 | 4 | 4 | converted loads: most converted-but-unread output the prefetch workers may hold (GiB) |
 | `INK_ROWK` | bit-changing? | inkling | 8 | 8 | 8 | 8 | Inkling 2 Mini: the most row-class rows the row kernels take (above it the grouped expert GEMV / GEMM route); 0 = no limit. ink_test bench sweeps it. Read in models/inkling/model.h |
 | `INK_TU_BM` | bit-changing? | inkling | 64 | 64 | 64 | 64 | Inkling 2 Mini INK_TU: rows per expert tile (32, 64 or 128: one, two or four row simdgroups, which also share the weight-tile dequantization; the 16-row fragments without rows are skipped). Same bits at every value (a row's K order does not depend on the tile). Default 64: M5 Pro B=1 2k 32.3 ms a st... |
 | `INK_TU_PLAN` | bit-changing? | inkling | 1 | 1 | 1 | 1 | Inkling 2 Mini INK_TU: the pair sort and the tile list in one deterministic dispatch (ink_tu_plan); 0 = moe_sort + omg_tiles (two dispatches; row order inside an expert from atomics). Same bits either way (a row's output does not depend on its place in the tile). Read in models/inkling/model.h |
@@ -394,10 +397,14 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `HY4_PREFIX_MIN` | bit-changing? | hy4 | 256 | 256 | 256 | 256 | hy4_server: the shortest matched prefix a slot reuses |
 | `HY_MQ_MIN` | bit-changing? | hy4 | 1073741824 | 1073741824 | 1073741824 | 1073741824 | Hy4: rows from which prefill uses the prefill MQA kernels (hy_lmqa_mq*); default never, so a prefill row has the decode row's bits; 16 = the old split (other prefill bits) |
 
-## ops (30)
+## ops (34)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
+| `LOAD_CACHE` | bit-changing? | all | -1 | -1 | -1 | -1 | conversion cache for converted loads (LOAD_QUANT): -1 auto (write when the estimated start-up is over LOAD_BUDGET_S; always read a complete entry), 0 never read or write, 1 always write. Bytes from the cache equal a cold conversion (results/loaders-2026-11-28) |
+| `LOAD_CACHE_DIR` | bit-changing? | all | - | - | - | - | conversion cache root (default <model dir>/../.inferd-cache: the model's own volume) |
+| `LOAD_CACHE_GIB` | bit-changing? | all | 128 | 128 | 128 | 128 | conversion cache quota (GiB): least recently used entries of other checkpoints are removed to make room; a write that would not fit, or would leave under 8 GiB free on the volume, is skipped |
+| `LOAD_BUDGET_S` | bit-changing? | all | 30 | 30 | 30 | 30 | start-up budget (s, user 28 Nov): a converted load estimated above it writes the conversion cache (LOAD_CACHE=-1) |
 | `INK_RING_REPLY` | bit-changing? | inkling | 1024 | 1024 | 1024 | 1024 | ink_server: the longest reply after which a follow-up turn still resumes from the snapshot at its prompt's end (ring slack: 164 KB per row per slot, so 1024 costs ~168 MB a slot; lower it on tight boxes, at the price of a full re-prefill after longer replies). Read in tools/ink_server.mm |
 | `DS_DSPARK_DUMP` | bit-changing? | deepseek | - | - | - | - | DeepSeek V4.1 DSpark: write every ingest's taps and every draft's candidates, logits and head rows to this file (offline reference check, tools/ds_dspark_ref.py; no effect on output) |
 | `G5_PRESIZE` | bit-changing? | glm5f | 1 | 1 | 1 | 1 | glm5f_server: size the step scratch at load with warm-up steps of the largest shapes this configuration makes (a prefill chunk past position 2048 beside max_running decode rows; decode-only steps on both pools), so the footprint is final before the first request (IDEAS #96) |
