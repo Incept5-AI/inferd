@@ -19,44 +19,38 @@
 #include <random>
 #include "../src/dsv41_model.h"
 #include "../src/core/logits_proc.h"
+#include "../src/core/srv_proto.h"
 #include "../src/models/dsv41/dspark.h"
 
-struct Req {
-  uint64_t id = 0;
-  std::vector<int> prompt, out;
-  std::vector<int> stop;
+// The protocol fields (id, prompt, reply `gen`, sampling, stop ids in arrival order, stop_tok, cached) are
+// srv::Stream's (src/core/srv_proto.h, dialect srv::kDs: max_tokens 16 when the request has none).
+struct Req : srv::Stream {
   bool bad = false;  // ended by an invalid pick (non-finite logits): its state is not reused
-  int max_tokens = 16, done_pref = 0;
-  float temp = 0, top_p = 1;
-  int top_k = 0;
-  std::mt19937_64 rng;
+  int done_pref = 0;
   std::unique_ptr<DsSeq> seq;
-  bool cancelled = false, finished = false;
-  int stop_tok = -1, cached = 0;
+  bool finished = false;
   uint64_t adm = 0;  // admission order (DS_CLASS: prefilling requests take turns in it)
   uint64_t dround = 0;  // DS_CLASS: the decode round this request last took a step in
   std::unique_ptr<DsSnap> snap;  // the state at this prompt's end (kept with the sequence for the next turn)
-  // vLLM's logits processing and logprobs (src/core/logits_proc.h): such a request samples on the host from its logits
-  // row on every token (no GPU picks, no DSpark rounds).
-  lproc::Params proc;
-  lproc::State pst;
-  bool plain_greedy() const { return temp <= 0 && !proc.needs_row(); }
+  // vLLM's logits processing and logprobs (Stream::proc, src/core/logits_proc.h): such a request samples on the host
+  // from its logits row on every token (no GPU picks, no DSpark rounds).
+  bool plain_greedy() const { return temperature <= 0 && !proc.needs_row(); }
 };
 // Finished sequences kept for prefix reuse (an agent's next turn re-sends the whole conversation): LRU.
 struct Cached { std::unique_ptr<DsSeq> seq; std::unique_ptr<DsSnap> snap; uint64_t used = 0; };
 
 static int sample(const float* lg, int V, Req& r) {
   if (r.proc.active())
-    return lproc::sample_active(lg, V, r.proc, r.pst, (int)r.out.size(), r.stop.data(), (int)r.stop.size(), r.temp,
+    return lproc::sample_active(lg, V, r.proc, r.pst, (int)r.gen.size(), r.stop.data(), (int)r.stop.size(), r.temperature,
                                 r.top_p, r.top_k, r.rng);
-  if (r.temp <= 0) { int b = 0; for (int v = 1; v < V; v++) if (lg[v] > lg[b]) b = v; return b; }
+  if (r.temperature <= 0) { int b = 0; for (int v = 1; v < V; v++) if (lg[v] > lg[b]) b = v; return b; }
   std::vector<int> idx(V);
   for (int v = 0; v < V; v++) idx[v] = v;
   const int k = r.top_k > 0 ? std::min(r.top_k, V) : V;
   std::partial_sort(idx.begin(), idx.begin() + k, idx.end(), [&](int a, int b) { return lg[a] > lg[b]; });
   std::vector<double> p(k);
   double s = 0;
-  for (int i = 0; i < k; i++) { p[i] = std::exp((lg[idx[i]] - lg[idx[0]]) / r.temp); s += p[i]; }
+  for (int i = 0; i < k; i++) { p[i] = std::exp((lg[idx[i]] - lg[idx[0]]) / r.temperature); s += p[i]; }
   double cum = 0;
   int n = k;
   for (int i = 0; i < k; i++) { cum += p[i] / s; if (cum >= r.top_p) { n = i + 1; break; } }
@@ -127,13 +121,8 @@ int main(int argc, char** argv) {
            CFAbsoluteTimeGetCurrent() - t0, max_running, step_tokens, max_ctx);
     fflush(stdout);
     knob::print_if_requested();
-    unlink(argv[2]);
-    int ls = socket(AF_UNIX, SOCK_STREAM, 0);
-    sockaddr_un a{};
-    a.sun_family = AF_UNIX;
-    strncpy(a.sun_path, argv[2], sizeof a.sun_path - 1);
-    if (bind(ls, (sockaddr*)&a, sizeof a) || listen(ls, 1)) { perror("ds_server: socket"); return 1; }
-    chmod(argv[2], 0600);
+    const int ls = srv::listen_unix(argv[2], 1, true, "ds_server: socket");
+    if (ls < 0) return 1;
     printf("ds_server: listening on %s\n", argv[2]);
     fflush(stdout);
     std::vector<float> logits;
@@ -159,13 +148,7 @@ int main(int argc, char** argv) {
       };
       bool open = true;
       auto send = [&](const std::string& s) { outbuf += s; outbuf += "\n"; };
-      auto done = [&](Req& r, const std::string& why) {
-        char b[256];
-        snprintf(b, sizeof b, "{\"id\":%llu,\"done\":\"%s\",\"p\":%zu,\"c\":%zu,\"cached\":%d,\"spec\":0%s}", (unsigned long long)r.id,
-                 why.c_str(), r.prompt.size(), r.out.size() + (r.stop_tok >= 0 ? 1 : 0), r.cached,
-                 r.stop_tok >= 0 ? (",\"stop_tok\":" + std::to_string(r.stop_tok)).c_str() : "");
-        send(b);
-      };
+      auto done = [&](Req& r, const std::string& why) { send(srv::done_line(srv::kDs, r, why)); };  // src/core/srv_proto.h
       while (open) {
         // One pool an iteration (IDEAS #98): with only main()'s pool, every autoreleased GPU object of a step (command
         // buffers and what they retain, MTLBuffer.contents' owners) lived until exit, so a replaced or freed buffer
@@ -193,55 +176,18 @@ int main(int argc, char** argv) {
           if (idle && !partial) break;
         }
         if (!open) break;
-        size_t nl;
-        while ((nl = inbuf.find('\n')) != std::string::npos) {
-          std::string line = inbuf.substr(0, nl);
-          inbuf.erase(0, nl + 1);
-          if (line.empty()) continue;
-          json::Value v;
-          try { v = json::parse(line); } catch (...) { open = false; break; }
-          const std::string op = v.has("op") ? v["op"].s : "gen";
-          const uint64_t id = v.has("id") ? (uint64_t)v["id"].i64() : 0;
-          if (op == "vocab") continue;
-          if (op == "cancel") {
-            for (auto& r : running) if (r->id == id) r->cancelled = true;
-            for (auto& r : waiting) if (r->id == id) r->cancelled = true;
-            continue;
-          }
-          if (op != "gen") {
-            char b[160];
-            snprintf(b, sizeof b, "{\"id\":%llu,\"done\":\"%s\",\"p\":0,\"c\":0,\"cached\":0}", (unsigned long long)id,
-                     op == "stats" ? "ok" : "error: not supported by ds_server");
-            send(b);
-            continue;
-          }
+        // Request lines (src/core/srv_proto.h, dialect srv::kDs): control ops answered there; a "gen" is parsed, honoured
+        // or refused (everything the front end may forward: sampling lane, 25 Nov), never dropped. An unparseable line
+        // drops the client.
+        srv::for_lines(inbuf, [&](const std::string& line) {
+          srv::Line l;
+          if (!srv::parse_line(srv::kDs, line, l)) { open = false; return false; }
+          if (srv::control(srv::kDs, l, send, running, waiting) == srv::Op::done) return true;
           auto r = std::make_unique<Req>();
-          r->id = id;
-          for (auto& t : v["tokens"].a) r->prompt.push_back(t.i());
-          if (v.has("max_tokens")) r->max_tokens = v["max_tokens"].i();
-          if (v.has("temperature")) r->temp = (float)v["temperature"].n;
-          if (v.has("top_p")) r->top_p = (float)v["top_p"].n;
-          if (v.has("top_k")) r->top_k = v["top_k"].i();
-          r->rng.seed(v.has("seed") ? (uint64_t)v["seed"].i64() : std::random_device{}());
-          if (v.has("stop")) for (auto& t : v["stop"].a) if (t.type != json::Value::Arr) r->stop.push_back(t.i());
-          // Everything the front end may forward is honoured or refused, never dropped (sampling lane, 25 Nov: a
-          // json_schema used to be ignored here, so "strict" structured output came back unconstrained).
-          if (v.has("ctx") || v.has("json_schema") || v.has("embeds")) {
-            done(*r, "error: not supported by ds_server (contexts, structured output, images)");
-            continue;
-          }
-          if (const std::string bad = lproc::parse(v, r->proc, m.V); !bad.empty()) {
-            done(*r, "error: bad request: " + bad);
-            continue;
-          }
-          r->pst.init(r->proc, r->prompt, m.V);
-          if (r->prompt.empty() || (int)r->prompt.size() + r->max_tokens > max_ctx) {
-            Req& q = *r;
-            done(q, r->prompt.empty() ? "error: empty prompt" : "error: prompt plus max_tokens exceeds max_context");
-            continue;
-          }
+          if (!srv::parse_gen(srv::kDs, l, *r, m.V, max_ctx, send)) return true;
           waiting.push_back(std::move(r));
-        }
+          return true;
+        });
         // drop cancelled, admit
         for (auto it = running.begin(); it != running.end();) {
           if ((*it)->cancelled) { done(**it, "cancelled"); retire(**it); it = running.erase(it); } else ++it;
@@ -278,41 +224,31 @@ int main(int argc, char** argv) {
         // emit one generated token of r (stop ids and max_tokens end it)
         auto emit = [&](Req& r, int t, const float* row = nullptr) {  // row: t's logits row (logprobs)
           if (t < 0 || t >= m.V) {  // an all-NaN row argmaxes to -1: end this request, never feed the id back (Engram tmap[-1])
-            fprintf(stderr, "ds_server: request %llu: invalid token %d after %zu (non-finite logits); ended\n", (unsigned long long)r.id, t, r.out.size());
+            fprintf(stderr, "ds_server: request %llu: invalid token %d after %zu (non-finite logits); ended\n", (unsigned long long)r.id, t, r.gen.size());
             r.bad = true; r.finished = true;
             done(r, "error: invalid token (non-finite logits)");
             return;
           }
-          r.out.push_back(t);
-          const bool stop = std::find(r.stop.begin(), r.stop.end(), t) != r.stop.end();
-          if (!stop) {  // a stop id is not a token of the reply: it goes in the done event (as tools/server.mm)
-            r.pst.note(r.proc, t);
-            char b[96];
-            snprintf(b, sizeof b, "{\"id\":%llu,\"t\":[%d]", (unsigned long long)r.id, t);
-            std::string ln = b;
-            if (r.proc.logprobs >= 0 && row)
-              ln += lproc::logprob_json([row](int i) { return row[i]; }, m.V, t, r.proc.logprobs);
-            send(ln + "}");
-          }
-          if (stop || (int)r.out.size() >= r.max_tokens) {
-            if (stop) { r.out.pop_back(); r.stop_tok = t; }
-            done(r, stop ? "stop" : "length");
+          // a stop id is not a token of the reply: it goes in the done event (as tools/server.mm); src/core/srv_proto.h
+          const std::string why = srv::take_token(srv::kDs, r, t, row, m.V, false, send);
+          if (!why.empty()) {
+            done(r, why);
             r.finished = true;
           }
         };
         if (dr && running.size() == 1 && waiting.empty()) {  // DSpark round: one greedy request decoding alone
           Req& r = *running.front();
-          const int kmax = std::min({dspark_k, dr->W, r.max_tokens - (int)r.out.size() - 1});
-          if (r.id != sp_last) { sp_last = r.id; sp_depth.new_request(); }
+          const int kmax = std::min({dspark_k, dr->W, r.max_tokens - (int)r.gen.size() - 1});
+          if ((uint64_t)r.id != sp_last) { sp_last = r.id; sp_depth.new_request(); }
           const int k = sp_auto && kmax > 0 ? sp_depth.choose(kmax) : kmax;
           if (r.done_pref == (int)r.prompt.size() && r.plain_greedy() && kmax > 0) {
             const double ta = CFAbsoluteTimeGetCurrent();
             DsSeq& s = *r.seq;
-            const int anchor = r.out.back(), P = s.pos;
+            const int anchor = r.gen.back(), P = s.pos;
             int d[8], pk[8];
             if (k > 0) {
-              if (ch_id == r.id && ch_pos == P) { memcpy(d, ch_d, sizeof d); sp_chained++; } else dr->draft(s, anchor, P, d);
-              sp_depth.note(r.out.size(), d, dr->W);
+              if (ch_id == (uint64_t)r.id && ch_pos == P) { memcpy(d, ch_d, sizeof d); sp_chained++; } else dr->draft(s, anchor, P, d);
+              sp_depth.note(r.gen.size(), d, dr->W);
             }
             ch_pos = -1;
             std::vector<Dsv41::Item> vi{{&s, {anchor}, true}};
@@ -333,7 +269,7 @@ int main(int argc, char** argv) {
             sp_rounds++; sp_acc += a; sp_hk[k]++;
             sp_depth.update(k, a, CFAbsoluteTimeGetCurrent() - ta);
             for (int j = 0; j <= a && !r.finished; j++) emit(r, j < a ? d[j] : pk[a]);
-            if (!r.finished) sp_depth.resolve(r.out);
+            if (!r.finished) sp_depth.resolve(r.gen);
             if (r.finished) {
               printf("ds_server: dspark %zu rounds, %zu drafts accepted (%.2f tokens a round, all requests so far)\n", sp_rounds,
                      sp_acc, sp_rounds ? 1.0 + (double)sp_acc / sp_rounds : 0.0);
@@ -372,13 +308,13 @@ int main(int argc, char** argv) {
           if (left == 0) { dround++; left = n_dec; }
           for (auto& r : running)
             if (r->done_pref == (int)r->prompt.size() && r->dround < dround && (int)items.size() < dec_cap) {
-              items.push_back({r->seq.get(), {r->out.back()}}); who.push_back(r.get()); r->dround = dround;
+              items.push_back({r->seq.get(), {r->gen.back()}}); who.push_back(r.get()); r->dround = dround;
             }
           round_open = left > (int)items.size();
         } else if (pass != 1) {
           round_open = false;
           for (auto& r : running)
-            if (r->done_pref == (int)r->prompt.size()) { items.push_back({r->seq.get(), {r->out.back()}}); who.push_back(r.get()); budget--; }
+            if (r->done_pref == (int)r->prompt.size()) { items.push_back({r->seq.get(), {r->gen.back()}}); who.push_back(r.get()); budget--; }
         }
         if (pass == 1) budget = step_tokens;
         if (pass != 0)

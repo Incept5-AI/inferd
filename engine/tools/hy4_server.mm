@@ -21,31 +21,19 @@
 #include <sys/un.h>
 #include "../src/hy4.h"
 #include "../src/core/logits_proc.h"
+#include "../src/core/srv_proto.h"
 
 static double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
-struct Req {
-  long long id;
-  std::vector<int> prompt, gen, fed;  // fed: every token whose KV is in the slot (prompt, then generated)
-  int max_tokens = 256, top_k = 0, slot = -1;
-  float temperature = 0.f, top_p = 1.f;
-  std::set<int> stop;
-  std::mt19937_64 rng{0};
-  bool decoding = false, cancelled = false, finished = false;
-  int next = -1, cached = 0, xok = 0;  // cached: prompt tokens reused; xok: rows [0, xok) from full aligned prefill chunks
-  lproc::Params proc;  // vLLM's logits processing and logprobs (src/core/logits_proc.h; every row is host-sampled here)
-  lproc::State pst;
+// The protocol fields (id, prompt, reply, sampling, stop ids, logits processing and logprobs; every row is host-sampled
+// here) are srv::Stream's (src/core/srv_proto.h, dialect srv::kHy4); cached: prompt tokens reused.
+struct Req : srv::Stream {
+  std::vector<int> fed;  // fed: every token whose KV is in the slot (prompt, then generated)
+  int slot = -1;
+  bool decoding = false, finished = false;
+  int next = -1, xok = 0;  // xok: rows [0, xok) from full aligned prefill chunks
 };
-
-static void send_line(int fd, const std::string& s) {
-  std::string out = s + "\n";
-  size_t off = 0;
-  while (off < out.size()) {
-    ssize_t n = send(fd, out.data() + off, out.size() - off, 0);
-    if (n < 0) { if (errno == EINTR || errno == EAGAIN) { poll(nullptr, 0, 1); continue; } return; }
-    off += (size_t)n;
-  }
-}
+using srv::send_line;
 
 static int sample(const float* lg, int V, Req& r) {
   if (r.proc.active()) {
@@ -119,12 +107,8 @@ int main(int argc, char** argv) {
             now() - t0, max_running, cap, pf_rows, g.dev.currentAllocatedSize / 1073741824.0,
             g.dev.recommendedMaxWorkingSetSize / 1073741824.0);
     knob::print_if_requested();
-    int ls = socket(AF_UNIX, SOCK_STREAM, 0);
-    sockaddr_un addr{};
-    addr.sun_family = AF_UNIX;
-    strncpy(addr.sun_path, argv[2], sizeof addr.sun_path - 1);
-    unlink(argv[2]);
-    if (bind(ls, (sockaddr*)&addr, sizeof addr) || listen(ls, 4)) { perror("socket"); return 1; }
+    const int ls = srv::listen_unix(argv[2], 4, false);
+    if (ls < 0) return 1;
     fprintf(stderr, "hy4_server: listening on %s\n", argv[2]);
     for (;;) {
       int fd = accept(ls, nullptr, nullptr);
@@ -155,62 +139,18 @@ int main(int argc, char** argv) {
           inbuf.append(b, n);
         }
         if (!alive) break;
-        for (size_t nl; (nl = inbuf.find('\n')) != std::string::npos;) {
-          std::string line = inbuf.substr(0, nl);
-          inbuf.erase(0, nl + 1);
-          if (line.empty()) continue;
-          json::Value v;
-          try { v = json::parse(line); } catch (...) { alive = false; break; }
-          const long long id = v["id"].exact ? v["id"].ll : (long long)v["id"].n;
-          const std::string op = v.has("op") ? v["op"].s : "gen";
-          char head[64];
-          snprintf(head, sizeof head, "{\"id\":%lld,", id);
-          if (op == "cancel") {
-            for (auto* r : running) if (r->id == id) r->cancelled = true;
-            for (auto* r : waiting) if (r->id == id) r->cancelled = true;
-            continue;
-          }
-          if (op == "stats") { send_line(fd, std::string(head) + "\"done\":\"ok\",\"stats\":{}}"); continue; }
-          if (op == "vocab") continue;
-          if (op != "gen" || v.has("ctx") || v.has("json_schema") || v.has("embeds")) {
-            send_line(fd, std::string(head) + "\"done\":\"error: not supported by hy4_server\",\"p\":0,\"c\":0,\"cached\":0}");
-            continue;
-          }
+        // Request lines (src/core/srv_proto.h, dialect srv::kHy4): control ops answered there; a "gen" is parsed,
+        // honoured or refused (logits processing fields, context), never dropped. An unparseable line drops the client.
+        auto sink = [&](const std::string& s) { send_line(fd, s); };
+        srv::for_lines(inbuf, [&](const std::string& line) {
+          srv::Line l;
+          if (!srv::parse_line(srv::kHy4, line, l)) { alive = false; return false; }
+          if (srv::control(srv::kHy4, l, sink, running, waiting) == srv::Op::done) return true;
           Req* r = new Req;
-          r->id = id;
-          for (auto& t : v["tokens"].a) r->prompt.push_back((int)t.n);
-          if (v.has("max_tokens")) r->max_tokens = (int)v["max_tokens"].n;
-          if (v.has("temperature")) r->temperature = (float)v["temperature"].n;
-          if (v.has("top_p")) r->top_p = (float)v["top_p"].n;
-          if (v.has("top_k")) r->top_k = (int)v["top_k"].n;
-          // seed: exactly (i64: negative and > 2^53 seeds used to collapse through a double); unseeded requests get a
-          // per-id seed (lproc::default_seed, the core scheduler's rule) instead of 0, so n > 1 choices and repeated
-          // unseeded requests are distinct draws (sampling lane, 25 Nov).
-          // IDEAS #114: a seed outside int64 (serve.py's seed + k for n > 1) or a non-integral one used to throw out of the
-          // read loop and stop the server; lproc::seed_of reduces any integer modulo 2^64 and refuses the rest.
-          uint64_t seed = lproc::default_seed((uint64_t)id);
-          if (v.has("seed")) {
-            if (const std::string bad = lproc::seed_of(v["seed"], seed); !bad.empty()) {
-              send_line(fd, std::string(head) + "\"done\":\"error: bad request: " + bad + "\",\"p\":0,\"c\":0,\"cached\":0}");
-              delete r;
-              continue;
-            }
-          }
-          r->rng.seed(seed);
-          for (auto& t : v["stop"].a) r->stop.insert((int)t.n);
-          if (const std::string bad = lproc::parse(v, r->proc, m.V); !bad.empty()) {  // honoured or refused, never dropped
-            send_line(fd, std::string(head) + "\"done\":\"error: bad request: " + bad + "\",\"p\":0,\"c\":0,\"cached\":0}");
-            delete r;
-            continue;
-          }
-          r->pst.init(r->proc, r->prompt, m.V);
-          if (r->prompt.empty() || (int)r->prompt.size() + r->max_tokens + 1 > cap) {
-            send_line(fd, std::string(head) + "\"done\":\"error: prompt too long for max_context\",\"p\":0,\"c\":0,\"cached\":0}");
-            delete r;
-            continue;
-          }
+          if (!srv::parse_gen(srv::kHy4, l, *r, m.V, cap, sink)) { delete r; return true; }
           waiting.push_back(r);
-        }
+          return true;
+        });
         if (!alive) break;
         while (!waiting.empty() && (int)running.size() < max_running) {
           Req* r = waiting.front();
@@ -328,23 +268,11 @@ int main(int argc, char** argv) {
             if (nan) { nan_rows++; fprintf(stderr, "hy4_server: NaN logits (request %lld, position %zu, %lld so far)\n", r->id, r->fed.size() - 1, nan_rows); }
           }
           const int t = sample(lg, m.V, *r);
-          char head[64];
-          snprintf(head, sizeof head, "{\"id\":%lld,", r->id);
-          std::string why;
-          if (r->stop.count(t)) why = "stop";
-          else {
-            r->gen.push_back(t);
-            r->pst.note(r->proc, t);
-            const std::string lp = r->proc.logprobs < 0 ? std::string()
-                : lproc::logprob_json([lg](int x) { return lg[x]; }, m.V, t, r->proc.logprobs);
-            send_line(fd, std::string(head) + "\"t\":[" + std::to_string(t) + "]" + lp + "}");
-            if ((int)r->gen.size() >= r->max_tokens || (int)r->fed.size() + 2 >= cap) why = "length";
-          }
+          // stop id, token event (logprobs under lg), max_tokens or the context end (src/core/srv_proto.h)
+          const std::string why = srv::take_token(srv::kHy4, *r, t, lg, m.V, (int)r->fed.size() + 2 >= cap,
+                                                  [&](const std::string& s) { send_line(fd, s); });
           if (why.empty()) { r->next = t; continue; }
-          std::string done = std::string(head) + "\"done\":\"" + why + "\",\"p\":" + std::to_string(r->prompt.size()) +
-                             ",\"c\":" + std::to_string(r->gen.size()) + ",\"cached\":" + std::to_string(r->cached) + ",\"spec\":0";
-          if (why == "stop") done += ",\"stop_tok\":" + std::to_string(t);
-          send_line(fd, done + "}");
+          send_line(fd, srv::done_line(srv::kHy4, *r, why));
           r->finished = true;
           // HY4_SERVER_IDS=dir: the request's prompt ids and generated ids (served text == engine greedy checks)
           if (const char* dd = knob::raw(KN::HY4_SERVER_IDS)) {
@@ -363,12 +291,7 @@ int main(int argc, char** argv) {
         for (size_t i = 0; i < running.size();) {
           Req* r = running[i];
           if (!r->cancelled && !r->finished) { i++; continue; }
-          if (!r->finished) {
-            char head[64];
-            snprintf(head, sizeof head, "{\"id\":%lld,", r->id);
-            send_line(fd, std::string(head) + "\"done\":\"cancelled\",\"p\":" + std::to_string(r->prompt.size()) + ",\"c\":" +
-                              std::to_string(r->gen.size()) + ",\"cached\":0}");
-          }
+          if (!r->finished) send_line(fd, srv::cancel_line(srv::kHy4, *r));
           slot_kv[r->slot] = r->fed;  // every fed token's row was computed (fed only grows right before a step)
           slot_xok[r->slot] = r->xok;
           slot_busy[r->slot] = false;

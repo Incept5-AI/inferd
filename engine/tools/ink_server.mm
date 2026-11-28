@@ -26,29 +26,24 @@
 #include <sys/un.h>
 #include "../src/core/logits_proc.h"
 #include "../src/core/sampling.h"
+#include "../src/core/srv_proto.h"
 #include "../src/ops/linear.h"
 #include "../src/models/inkling/model.h"
 #include "../src/models/inkling/dspark.h"
 
 static double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
-struct Req {
-  long long id;
-  std::vector<int> prompt, gen, fed;  // fed: every token whose KV / state is in the slot
-  int max_tokens = 256, top_k = 0, slot = -1, cached = 0;
-  float temperature = 0.f, top_p = 1.f;
-  // vLLM's logits processing (IDEAS #97; src/core/logits_proc.h, the core scheduler's contract): allowed_token_ids,
-  // bad_words, logit_bias, min_tokens, repetition / frequency / presence penalties, then temperature, min_p, top_k,
-  // top_p. A processed request, or one asking for logprobs, takes the host sampler on every token (no GPU pick, no
-  // drafts), greedy included.
-  lproc::Params proc;
-  lproc::State pst;
+// The protocol fields (id, prompt, reply, sampling, stop ids, cached) are srv::Stream's (src/core/srv_proto.h, dialect
+// srv::kInk), and with them vLLM's logits processing (IDEAS #97; src/core/logits_proc.h, the core scheduler's
+// contract): allowed_token_ids, bad_words, logit_bias, min_tokens, repetition / frequency / presence penalties, then
+// temperature, min_p, top_k, top_p. A processed request, or one asking for logprobs, takes the host sampler on every
+// token (no GPU pick, no drafts), greedy included.
+struct Req : srv::Stream {
+  std::vector<int> fed;  // fed: every token whose KV / state is in the slot
+  int slot = -1;
   bool processed() const { return proc.active(); }
   bool plain_greedy() const { return temperature <= 0.f && !proc.needs_row(); }
-  void note_out(int t) { pst.note(proc, t); }
-  std::set<int> stop;
-  std::mt19937_64 rng{0};
-  bool decoding = false, cancelled = false;
+  bool decoding = false;
   int next = -1;  // the sampled token to feed next (decode)
   int spec = 0;   // drafts accepted
   int rounds = 0, drafted = 0;  // drafted rounds, drafts verified
@@ -71,15 +66,7 @@ static double footprint_gib() {  // the process's physical footprint (what the m
   return vm.phys_footprint / 1073741824.0;
 }
 
-static void send_line(int fd, const std::string& s) {
-  std::string out = s + "\n";
-  size_t off = 0;
-  while (off < out.size()) {
-    ssize_t n = send(fd, out.data() + off, out.size() - off, 0);
-    if (n < 0) { if (errno == EINTR || errno == EAGAIN) { poll(nullptr, 0, 1); continue; } return; }
-    off += (size_t)n;
-  }
-}
+using srv::send_line;
 
 // A processed request's token: lproc (scheduler.h sample_processed's contract) on this server's f32 logits rows.
 static int sample_processed(const std::vector<float>& lg, Req& r) {
@@ -172,12 +159,8 @@ int main(int argc, char** argv) {
             g.dev.recommendedMaxWorkingSetSize / 1073741824.0);
     std::vector<Slot> slots(nslot);
     knob::print_if_requested();
-    int ls = socket(AF_UNIX, SOCK_STREAM, 0);
-    sockaddr_un addr{};
-    addr.sun_family = AF_UNIX;
-    strncpy(addr.sun_path, argv[2], sizeof addr.sun_path - 1);
-    unlink(argv[2]);
-    if (bind(ls, (sockaddr*)&addr, sizeof addr) || listen(ls, 4)) { perror("socket"); return 1; }
+    const int ls = srv::listen_unix(argv[2], 4, false);
+    if (ls < 0) return 1;
     fprintf(stderr, "ink_server: listening on %s\n", argv[2]);
     for (;;) {
       int fd = accept(ls, nullptr, nullptr);
@@ -242,62 +225,18 @@ int main(int argc, char** argv) {
           lines.swap(in_lines);
           if (lines.empty() && in_eof) { alive = false; break; }
         }
+        // Request lines (src/core/srv_proto.h, dialect srv::kInk): control ops answered there; a "gen" is parsed,
+        // honoured or refused (IDEAS #97: every sampling field serve.py forwards; context), never dropped. An
+        // unparseable line drops the client.
+        auto sink = [&](const std::string& s) { send_line(fd, s); };
         for (auto& line : lines) {
           if (line.empty()) continue;
-          json::Value v;
-          try { v = json::parse(line); } catch (...) { alive = false; break; }
-          const long long id = v["id"].exact ? v["id"].ll : (long long)v["id"].n;
-          const std::string op = v.has("op") ? v["op"].s : "gen";
-          char head[64];
-          snprintf(head, sizeof head, "{\"id\":%lld,", id);
-          if (op == "cancel") {
-            for (auto* r : running) if (r->id == id) r->cancelled = true;
-            for (auto* r : waiting) if (r->id == id) r->cancelled = true;
-            continue;
-          }
-          if (op == "stats") { send_line(fd, std::string(head) + "\"done\":\"ok\",\"stats\":{}}"); continue; }
-          if (op == "vocab") continue;
-          if (op != "gen") { send_line(fd, std::string(head) + "\"done\":\"error: unknown op\",\"p\":0,\"c\":0,\"cached\":0}"); continue; }
-          if (v.has("ctx") || v.has("json_schema") || v.has("embeds")) {
-            send_line(fd, std::string(head) + "\"done\":\"error: not supported by ink_server yet\",\"p\":0,\"c\":0,\"cached\":0}");
-            continue;
-          }
+          srv::Line l;
+          if (!srv::parse_line(srv::kInk, line, l)) { alive = false; break; }
+          if (srv::control(srv::kInk, l, sink, running, waiting) == srv::Op::done) continue;
           Req* r = new Req;
-          r->id = id;
-          for (auto& t : v["tokens"].a) r->prompt.push_back((int)t.n);
-          if (v.has("max_tokens")) r->max_tokens = (int)v["max_tokens"].n;
-          if (v.has("temperature")) r->temperature = (float)v["temperature"].n;
-          if (v.has("top_p")) r->top_p = (float)v["top_p"].n;
-          if (v.has("top_k")) r->top_k = (int)v["top_k"].n;
-          // seed: exactly (i64: negative and > 2^53 seeds used to collapse through a double); unseeded requests get a
-          // per-id seed (lproc::default_seed, the core scheduler's rule) instead of 0, so n > 1 choices and repeated
-          // unseeded requests are distinct draws (sampling lane, 25 Nov).
-          // IDEAS #114: a seed outside int64 (serve.py's seed + k for n > 1) or a non-integral one used to throw out of the
-          // read loop and stop the server; lproc::seed_of reduces any integer modulo 2^64 and refuses the rest.
-          uint64_t seed = lproc::default_seed((uint64_t)id);
-          if (v.has("seed")) {
-            if (const std::string bad = lproc::seed_of(v["seed"], seed); !bad.empty()) {
-              send_line(fd, std::string(head) + "\"done\":\"error: bad request: " + bad + "\",\"p\":0,\"c\":0,\"cached\":0}");
-              delete r;
-              continue;
-            }
-          }
-          r->rng.seed(seed);
-          for (auto& t : v["stop"].a) r->stop.insert((int)t.n);
-          {  // IDEAS #97: every sampling field serve.py forwards is honoured or refused, never dropped
-            const std::string bad = lproc::parse(v, r->proc, m.cfg.Vu);
-            if (!bad.empty()) {
-              send_line(fd, std::string(head) + "\"done\":\"error: bad request: " + bad + "\",\"p\":0,\"c\":0,\"cached\":0}");
-              delete r;
-              continue;
-            }
-            r->pst.init(r->proc, r->prompt, m.cfg.Vu);
-          }
-          if (r->prompt.empty() || (int)r->prompt.size() + r->max_tokens > cap) {
-            send_line(fd, std::string(head) + "\"done\":\"error: prompt too long for max_context\",\"p\":0,\"c\":0,\"cached\":0}");
-            delete r;
-            continue;
-          }
+          if (!srv::parse_gen(srv::kInk, l, *r, m.cfg.Vu, cap, sink)) { delete r; continue; }
+          const long long id = r->id;
           r->t_arrive = now();
           if (trace) fprintf(stderr, "TR %.1f arrive %lld p=%zu\n", (r->t_arrive - tz) * 1e3, id, r->prompt.size());
           waiting.push_back(r);
@@ -526,8 +465,6 @@ int main(int argc, char** argv) {
             emit.push_back(!pk[i].empty() ? pk[i][0] : sample(lg[i], *r));
             if (dr && was_dec && r->plain_greedy()) { r->dep.update(0, 0, tstep); r->t_plain += tstep; r->n_plain++; }
           }
-          char head[64];
-          snprintf(head, sizeof head, "{\"id\":%lld,", r->id);
           std::string why;
           int t = -1;
           int jstop = -1;
@@ -537,17 +474,11 @@ int main(int argc, char** argv) {
           }
           for (int j = 0; j < (int)emit.size(); j++) {
             t = emit[j];
-            if (r->stop.count(t)) { why = "stop"; jstop = j; break; }
-            r->gen.push_back(t);
-            r->note_out(t);
-            std::string lp;  // logprobs: row j of this request's logits (a logprobs request is never drafted: k = 0)
-            if (r->proc.logprobs >= 0 && lg[i].size() >= (size_t)(j + 1) * Vu) {
-              const float* row = lg[i].data() + (size_t)j * Vu;
-              lp = lproc::logprob_json([row](int x) { return row[x]; }, Vu, t, r->proc.logprobs);
-            }
-            send_line(fd, std::string(head) + "\"t\":[" + std::to_string(t) + "]" + lp + "}");
-            if ((int)r->gen.size() >= r->max_tokens) { why = "length"; jstop = j; break; }
-            if ((int)r->fed.size() + 1 + KM >= cap) { why = "length"; jstop = j; break; }
+            // logprobs: row j of this request's logits (a logprobs request is never drafted: k = 0)
+            const float* row = lg[i].size() >= (size_t)(j + 1) * Vu ? lg[i].data() + (size_t)j * Vu : nullptr;
+            // stop id, token event, max_tokens or the context end (src/core/srv_proto.h)
+            why = srv::take_token(srv::kInk, *r, t, row, Vu, (int)r->fed.size() + 1 + KM >= cap, sink);
+            if (!why.empty()) { jstop = j; break; }
           }
           // A drafted round that ends the request keeps only the rows a plain decode would have fed: next and the
           // drafts before the stopping token (jstop + 1 of a + 1). The slot's tokens then end where the reply does, so
@@ -563,9 +494,7 @@ int main(int argc, char** argv) {
             if (dr && r->plain_greedy()) to_draft.push_back(r);
             continue;
           }
-          std::string done = std::string(head) + "\"done\":\"" + why + "\",\"p\":" + std::to_string(r->prompt.size()) +
-                             ",\"c\":" + std::to_string(r->gen.size()) + ",\"cached\":" + std::to_string(r->cached) + ",\"spec\":" + std::to_string(r->spec);
-          if (why == "stop") done += ",\"stop_tok\":" + std::to_string(t);
+          const std::string done = srv::done_line(srv::kInk, *r, why, r->spec);
           if (dr && (r->rounds || r->n_plain))
             fprintf(stderr, "ink_server: req %lld: %d drafted rounds, %.2f of %.2f drafts accepted (%.1f ms per round incl. draft %.1f), "
                     "%d plain steps (%.1f ms)\n", r->id, r->rounds, r->rounds ? (double)r->spec / r->rounds : 0.,
@@ -581,7 +510,7 @@ int main(int argc, char** argv) {
             pr_t = pr_t > 0 ? 0.5 * pr_t + 0.5 * r->dep.pt : r->dep.pt;
             pr_every = r->dep.probe_every;
           }
-          send_line(fd, done + "}");
+          send_line(fd, done);
           r->cancelled = true;  // finished: released below
           r->next = -2;
         }
@@ -640,12 +569,7 @@ int main(int argc, char** argv) {
         for (size_t i = 0; i < running.size();) {
           Req* r = running[i];
           if (!r->cancelled) { i++; continue; }
-          if (r->next != -2) {  // a real cancel: tell the client
-            char head[64];
-            snprintf(head, sizeof head, "{\"id\":%lld,", r->id);
-            send_line(fd, std::string(head) + "\"done\":\"cancelled\",\"p\":" + std::to_string(r->prompt.size()) + ",\"c\":" +
-                              std::to_string(r->gen.size()) + ",\"cached\":" + std::to_string(r->cached) + "}");
-          }
+          if (r->next != -2) send_line(fd, srv::cancel_line(srv::kInk, *r));  // a real cancel: tell the client
           slots[r->slot].owner = -1;
           slots[r->slot].toks = r->fed;
           slots[r->slot].used = now();

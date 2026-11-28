@@ -20,37 +20,26 @@
 #include <sys/un.h>
 #include "../src/glm5f_eng.h"
 #include "../src/core/logits_proc.h"
+#include "../src/core/srv_proto.h"
 
 static double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
-struct Req {
-  long long id;
-  std::vector<int> prompt, gen, fed;  // fed: every token whose KV / state is in the slot
-  int max_tokens = 256, top_k = 0, slot = -1, cached = 0;
-  float temperature = 0.f, top_p = 1.f;
-  std::set<int> stop;
-  std::mt19937_64 rng{0};
-  bool decoding = false, cancelled = false;
+// The protocol fields (id, prompt, reply, sampling, stop ids, cached) are srv::Stream's (src/core/srv_proto.h, dialect
+// srv::kGlm5f).
+struct Req : srv::Stream {
+  std::vector<int> fed;  // fed: every token whose KV / state is in the slot
+  int slot = -1;
+  bool decoding = false;
   int next = -1;  // the sampled token to feed next (decode)
   uint64_t lh = 1469598103934665603ull;  // INFERD_DEBUG: FNV-1a over every logits row this request sampled from
   int lhn = 0;
-  // vLLM's logits processing and logprobs (src/core/logits_proc.h). A request that sets any of them samples on the
-  // host from its logits row on every token: never pipelined (G5_PIPE picks are plain greedy only).
-  lproc::Params proc;
-  lproc::State pst;
+  // vLLM's logits processing and logprobs (Stream::proc, src/core/logits_proc.h). A request that sets any of them
+  // samples on the host from its logits row on every token: never pipelined (G5_PIPE picks are plain greedy only).
   bool plain_greedy() const { return temperature <= 0.f && !proc.needs_row(); }
 };
 struct Slot { long long owner = -1; std::vector<int> toks, snap; double used = 0; };  // snap: tokens at the state snapshot (a prompt's end)
 
-static void send_line(int fd, const std::string& s) {
-  std::string out = s + "\n";
-  size_t off = 0;
-  while (off < out.size()) {
-    ssize_t n = send(fd, out.data() + off, out.size() - off, 0);
-    if (n < 0) { if (errno == EINTR || errno == EAGAIN) { poll(nullptr, 0, 1); continue; } return; }
-    off += (size_t)n;
-  }
-}
+using srv::send_line;
 
 static int sample(const std::vector<float>& lg, Req& r) {
   if (r.proc.active()) {
@@ -203,12 +192,8 @@ int main(int argc, char** argv) {
     BufRef ring[2] = {BufRef(g.alloc((size_t)max_running * 4 + 16)), BufRef(g.alloc((size_t)max_running * 4 + 16))},
            first(g.alloc((size_t)max_running * 4 + 16));
     knob::print_if_requested();
-    int ls = socket(AF_UNIX, SOCK_STREAM, 0);
-    sockaddr_un addr{};
-    addr.sun_family = AF_UNIX;
-    strncpy(addr.sun_path, argv[2], sizeof addr.sun_path - 1);
-    unlink(argv[2]);
-    if (bind(ls, (sockaddr*)&addr, sizeof addr) || listen(ls, 4)) { perror("socket"); return 1; }
+    const int ls = srv::listen_unix(argv[2], 4, false);
+    if (ls < 0) return 1;
     fprintf(stderr, "glm5f_server: listening on %s\n", argv[2]);
     for (;;) {
       int fd = accept(ls, nullptr, nullptr);
@@ -240,31 +225,16 @@ int main(int argc, char** argv) {
       int pk = 0;
       // A sampled token for r: stream it, or finish r (stop / length). Returns true when r finished.
       // row: the logits row t was sampled from (logprobs; null on the pipelined path, which logprobs requests never take).
+      auto sink = [&](const std::string& s) { send_line(fd, s); };
       auto emit = [&](Req* r, int t, const std::vector<float>* row = nullptr) {
-        char head[64];
-        snprintf(head, sizeof head, "{\"id\":%lld,", r->id);
-        std::string why;
-        if (r->stop.count(t)) why = "stop";
-        else {
-          r->gen.push_back(t);
-          r->pst.note(r->proc, t);
-          std::string lp;
-          if (r->proc.logprobs >= 0 && row) {
-            const float* x = row->data();
-            lp = lproc::logprob_json([x](int i) { return x[i]; }, (int)row->size(), t, r->proc.logprobs);
-          }
-          send_line(fd, std::string(head) + "\"t\":[" + std::to_string(t) + "]" + lp + "}");
-          if ((int)r->gen.size() >= r->max_tokens) why = "length";
-          else if ((int)r->fed.size() + 1 >= cap) why = "length";
-        }
+        // stop id, token event, max_tokens or the context end (src/core/srv_proto.h)
+        const std::string why = srv::take_token(srv::kGlm5f, *r, t, row ? row->data() : nullptr, row ? (int)row->size() : 0,
+                                                (int)r->fed.size() + 1 >= cap, sink);
         if (why.empty()) { r->next = t; return false; }
         if (knob::present(KN::INFERD_DEBUG))  // alone-vs-together checks: equal hashes = equal logits bytes on the logits path
           fprintf(stderr, "g5srv req %lld: p %zu c %zu cached %d logits_hash %016llx over %d rows\n", r->id, r->prompt.size(),
                   r->gen.size(), r->cached, (unsigned long long)r->lh, r->lhn);
-        std::string done = std::string(head) + "\"done\":\"" + why + "\",\"p\":" + std::to_string(r->prompt.size()) +
-                           ",\"c\":" + std::to_string(r->gen.size()) + ",\"cached\":" + std::to_string(r->cached) + ",\"spec\":0";
-        if (why == "stop") done += ",\"stop_tok\":" + std::to_string(t);
-        send_line(fd, done + "}");
+        send_line(fd, srv::done_line(srv::kGlm5f, *r, why));
         r->cancelled = true;  // finished: released below
         r->next = -2;
         return true;
@@ -303,63 +273,17 @@ int main(int argc, char** argv) {
           eof = in_eof;
         }
         if (eof && inbuf.find('\n') == std::string::npos) { alive = false; break; }
-        for (size_t nl; (nl = inbuf.find('\n')) != std::string::npos;) {
-          std::string line = inbuf.substr(0, nl);
-          inbuf.erase(0, nl + 1);
-          if (line.empty()) continue;
-          json::Value v;
-          try { v = json::parse(line); } catch (...) { alive = false; break; }
-          const long long id = v["id"].exact ? v["id"].ll : (long long)v["id"].n;
-          const std::string op = v.has("op") ? v["op"].s : "gen";
-          char head[64];
-          snprintf(head, sizeof head, "{\"id\":%lld,", id);
-          if (op == "cancel") {
-            for (auto* r : running) if (r->id == id) r->cancelled = true;
-            for (auto* r : waiting) if (r->id == id) r->cancelled = true;
-            continue;
-          }
-          if (op == "stats") { send_line(fd, std::string(head) + "\"done\":\"ok\",\"stats\":{}}"); continue; }
-          if (op == "vocab") continue;
-          if (op != "gen") { send_line(fd, std::string(head) + "\"done\":\"error: unknown op\",\"p\":0,\"c\":0,\"cached\":0}"); continue; }
-          if (v.has("ctx") || v.has("json_schema") || v.has("embeds")) {
-            send_line(fd, std::string(head) + "\"done\":\"error: not supported by glm5f_server yet\",\"p\":0,\"c\":0,\"cached\":0}");
-            continue;
-          }
+        // Request lines (src/core/srv_proto.h, dialect srv::kGlm5f): control ops answered there; a "gen" is parsed,
+        // honoured or refused (logits processing fields, context), never dropped. An unparseable line drops the client.
+        srv::for_lines(inbuf, [&](const std::string& line) {
+          srv::Line l;
+          if (!srv::parse_line(srv::kGlm5f, line, l)) { alive = false; return false; }
+          if (srv::control(srv::kGlm5f, l, sink, running, waiting) == srv::Op::done) return true;
           Req* r = new Req;
-          r->id = id;
-          for (auto& t : v["tokens"].a) r->prompt.push_back((int)t.n);
-          if (v.has("max_tokens")) r->max_tokens = (int)v["max_tokens"].n;
-          if (v.has("temperature")) r->temperature = (float)v["temperature"].n;
-          if (v.has("top_p")) r->top_p = (float)v["top_p"].n;
-          if (v.has("top_k")) r->top_k = (int)v["top_k"].n;
-          // seed: exactly (i64: negative and > 2^53 seeds used to collapse through a double); unseeded requests get a
-          // per-id seed (lproc::default_seed, the core scheduler's rule) instead of 0, so n > 1 choices and repeated
-          // unseeded requests are distinct draws (sampling lane, 25 Nov).
-          // IDEAS #114: a seed outside int64 (serve.py's seed + k for n > 1) or a non-integral one used to throw out of the
-          // read loop and stop the server; lproc::seed_of reduces any integer modulo 2^64 and refuses the rest.
-          uint64_t seed = lproc::default_seed((uint64_t)id);
-          if (v.has("seed")) {
-            if (const std::string bad = lproc::seed_of(v["seed"], seed); !bad.empty()) {
-              send_line(fd, std::string(head) + "\"done\":\"error: bad request: " + bad + "\",\"p\":0,\"c\":0,\"cached\":0}");
-              delete r;
-              continue;
-            }
-          }
-          r->rng.seed(seed);
-          for (auto& t : v["stop"].a) r->stop.insert((int)t.n);
-          if (const std::string bad = lproc::parse(v, r->proc, m.V); !bad.empty()) {  // honoured or refused, never dropped
-            send_line(fd, std::string(head) + "\"done\":\"error: bad request: " + bad + "\",\"p\":0,\"c\":0,\"cached\":0}");
-            delete r;
-            continue;
-          }
-          r->pst.init(r->proc, r->prompt, m.V);
-          if (r->prompt.empty() || (int)r->prompt.size() + r->max_tokens > cap) {
-            send_line(fd, std::string(head) + "\"done\":\"error: prompt too long for max_context\",\"p\":0,\"c\":0,\"cached\":0}");
-            delete r;
-            continue;
-          }
+          if (!srv::parse_gen(srv::kGlm5f, l, *r, m.V, cap, sink)) { delete r; return true; }
           waiting.push_back(r);
-        }
+          return true;
+        });
         if (!alive) break;
         // Admission: the longest cached slot whose tokens the prompt extends; else a free slot (LRU).
         while (!waiting.empty() && (int)running.size() < max_running) {
@@ -519,12 +443,7 @@ int main(int argc, char** argv) {
         for (size_t i = 0; i < running.size();) {
           Req* r = running[i];
           if (!r->cancelled) { i++; continue; }
-          if (r->next != -2) {  // a real cancel: tell the client
-            char head[64];
-            snprintf(head, sizeof head, "{\"id\":%lld,", r->id);
-            send_line(fd, std::string(head) + "\"done\":\"cancelled\",\"p\":" + std::to_string(r->prompt.size()) + ",\"c\":" +
-                              std::to_string(r->gen.size()) + ",\"cached\":" + std::to_string(r->cached) + "}");
-          }
+          if (r->next != -2) send_line(fd, srv::cancel_line(srv::kGlm5f, *r));  // a real cancel: tell the client
           slots[r->slot].owner = -1;
           slots[r->slot].toks = r->fed;
           slots[r->slot].used = now();

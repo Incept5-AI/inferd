@@ -23,6 +23,7 @@
 #include "backend.h"  // ops::Backend / StepRecorder: the scheduler records steps through the backend seam (P15)
 #include "config.h"
 #include "copydraft.h"
+#include "srv_proto.h"  // srv::jstr (event text)
 #include "drafter.h"
 #include "grammar.h"
 #include "logits_proc.h"
@@ -1774,15 +1775,7 @@ struct Scheduler {
       x = p;
     }
   }
-  static std::string jstr(const std::string& v) {
-    std::string o = "\"";
-    for (char c : v) {
-      if (c == '"' || c == '\\') o += '\\';
-      if ((unsigned char)c < 0x20) { char b[8]; snprintf(b, sizeof b, "\\u%04x", c); o += b; continue; }
-      o += c;
-    }
-    return o + "\"";
-  }
+  static std::string jstr(const std::string& v) { return srv::jstr(v); }  // src/core/srv_proto.h
   std::string ctx_json(const std::string& name, const Context& c) const {
     const int depth = (int)c.tokens.size() / KV_BLOCK;
     const int id = find_chain(c.tokens, depth);

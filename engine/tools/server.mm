@@ -42,38 +42,10 @@
 #include "../src/registry.h"
 #include "../src/spec/make.h"
 #include "../src/core/protocol.h"
+#include "../src/core/srv_proto.h"
 #include "../src/backend/metal/backend.h"
 
-// Image features arrive as base64 little-endian bf16. Strict (Codex review 2026-11-03, R03): anything but the alphabet
-// and trailing '=' padding, or an odd byte count, is a bad request (stray bytes used to be skipped and a trailing odd
-// byte dropped, so a malformed payload still produced rows).
-static std::vector<uint16_t> base64_u16(const std::string& s) {
-  static int8_t lut[256];
-  static bool init = false;
-  if (!init) {
-    memset(lut, -1, sizeof lut);
-    const char* a = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    for (int i = 0; i < 64; i++) lut[(uint8_t)a[i]] = (int8_t)i;
-    init = true;
-  }
-  std::vector<uint8_t> out;
-  out.reserve(s.size() * 3 / 4);
-  uint32_t acc = 0;
-  int bits = 0;
-  size_t n = s.size();
-  while (n && s[n - 1] == '=' && s.size() - n < 2) n--;
-  for (size_t i = 0; i < n; i++) {
-    const unsigned char c = s[i];
-    if (lut[c] < 0) throw std::runtime_error("embeds: not base64");
-    acc = (acc << 6) | lut[c];
-    bits += 6;
-    if (bits >= 8) { bits -= 8; out.push_back((acc >> bits) & 0xff); }
-  }
-  if (out.size() % 2) throw std::runtime_error("embeds: odd byte count");
-  std::vector<uint16_t> r(out.size() / 2);
-  memcpy(r.data(), out.data(), r.size() * 2);
-  return r;
-}
+using srv::base64_u16;  // image features (src/core/srv_proto.h)
 
 static std::mutex mu;
 static std::mutex sch_mu;  // held by the main thread while it works on the scheduler (the shutdown flush takes it)
@@ -235,25 +207,10 @@ static bool flush_out(int fd, std::string& out, size_t& off) {
   return true;
 }
 
-// Typed request fields (R03): ".n" read a string or an object as 0 and ".s" a number as "".
-static double num_field(const json::Value& v, const char* k, double lo, double hi) {
-  const json::Value& x = v[k];
-  if (x.type != json::Value::Num || !std::isfinite(x.n) || x.n < lo || x.n > hi)
-    throw std::runtime_error(std::string(k) + " must be a number in [" + std::to_string(lo) + ", " + std::to_string(hi) + "]");
-  return x.n;
-}
-static const std::string& str_field(const json::Value& v, const char* k, size_t max = 256) {
-  const json::Value& x = v[k];
-  if (x.type != json::Value::Str || x.s.size() > max)
-    throw std::runtime_error(std::string(k) + " must be a string of at most " + std::to_string(max) + " bytes");
-  return x.s;
-}
-static const std::vector<json::Value>& arr_field(const json::Value& v, const char* k) {
-  static const std::vector<json::Value> none;
-  if (!v.has(k)) return none;
-  if (v[k].type != json::Value::Arr) throw std::runtime_error(std::string(k) + " must be an array");
-  return v[k].a;
-}
+// Typed request fields (R03; src/core/srv_proto.h): ".n" read a string or an object as 0 and ".s" a number as "".
+using srv::num_field;
+using srv::str_field;
+using srv::arr_field;
 
 int main(int argc, char** argv) {
   setvbuf(stdout, nullptr, _IONBF, 0);
@@ -540,13 +497,8 @@ int main(int argc, char** argv) {
       _exit(0);
     }).detach();
 
-    unlink(argv[2]);
-    int ls = socket(AF_UNIX, SOCK_STREAM, 0);
-    sockaddr_un addr{};
-    addr.sun_family = AF_UNIX;
-    strncpy(addr.sun_path, argv[2], sizeof addr.sun_path - 1);
-    if (bind(ls, (sockaddr*)&addr, sizeof addr) || listen(ls, 4)) { perror("socket"); return 1; }
-    chmod(argv[2], 0600);  // the engine socket is for this user only (Codex review F13)
+    const int ls = srv::listen_unix(argv[2], 4, true);  // 0600: the engine socket is for this user only (Codex review F13)
+    if (ls < 0) return 1;
     printf("inferd: listening on %s\n", argv[2]);
 
     for (;;) {
@@ -564,23 +516,9 @@ int main(int argc, char** argv) {
       size_t out_off = 0;
       uint64_t seen_sent = out_sent;
       auto out_progress = std::chrono::steady_clock::now();
-      sch.emit = [&](const Event& e) {
-        char b[384];
-        if (!e.done && e.extra.empty()) {
-          snprintf(b, sizeof b, "{\"id\":%llu,\"t\":[%d]}\n", (unsigned long long)e.id, e.tokens[0]);
-        } else if (!e.done) {  // a token with logprobs (",\"lp\":[...]")
-          snprintf(b, sizeof b, "{\"id\":%llu,\"t\":[%d]", (unsigned long long)e.id, e.tokens[0]);
-          out += b;
-          out += e.extra;
-          snprintf(b, sizeof b, "}\n");
-        } else {
-          snprintf(b, sizeof b, "{\"id\":%llu,\"done\":%s,\"p\":%d,\"c\":%d,\"cached\":%d",
-                   (unsigned long long)e.id, Scheduler::jstr(e.reason).c_str(), e.prompt_tokens, e.completion_tokens, e.cached_tokens);
-          out += b;
-          out += e.extra;
-          snprintf(b, sizeof b, "}\n");
-        }
-        out += b;
+      sch.emit = [&](const Event& e) {  // token (+ logprobs in extra) or done event lines (src/core/srv_proto.h)
+        srv::event_line(out, e.id, e.done, e.done ? 0 : e.tokens[0], e.reason, e.prompt_tokens, e.completion_tokens,
+                        e.cached_tokens, e.extra);
       };
       for (;;) {
         std::deque<Msg> msgs;
@@ -614,7 +552,7 @@ int main(int argc, char** argv) {
             else if (op == "stats") why = "ok";
             if (!why.empty()) {
               extra = ",\"stats\":" + sch.stats_json();
-              out += "{\"id\":" + std::to_string(id) + ",\"done\":" + Scheduler::jstr(why) + extra + "}\n";
+              out += srv::op_done(id, why, extra);
               continue;
             }
           }

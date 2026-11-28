@@ -1,0 +1,359 @@
+// The engine socket protocol shared by the five servers (tools/server.mm, ds_server, glm5f_server, hy4_server,
+// ink_server): listening, line splitting, request lines (id, op, control ops, the common "gen" fields), token / stop /
+// length decisions, and the token, done, cancelled and error event lines. Host-only (no Metal).
+//
+// Phase D slice 2, step S1 (results/server-loop-2026-11-28): one module, same bytes. Each per-model server reads its
+// requests through its own `Dialect`, which reproduces what that server wrote before, quirks included (the README's
+// section 1.3 lists them; each is fixed later as its own protocol change). tools/srvproto_test.cc checks every dialect
+// against tools/testdata/srvproto_golden.txt, recorded from verbatim copies of the old server code.
+// The target (core::ServerLoop over a narrow per-model interface) is described in the same README.
+#pragma once
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <poll.h>
+#include <unistd.h>
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <vector>
+#include "json.h"
+#include "logits_proc.h"
+#include "protocol.h"
+
+namespace srv {
+
+// ---- listening and lines ----------------------------------------------------------------------------------------
+
+// A Unix socket listening at `path` (an old socket file is removed first); chmod 0600 when `owner_only`. -1 on failure
+// (after perror(tag)).
+inline int listen_unix(const char* path, int backlog, bool owner_only, const char* tag = "socket") {
+  unlink(path);
+  int ls = socket(AF_UNIX, SOCK_STREAM, 0);
+  sockaddr_un addr{};
+  addr.sun_family = AF_UNIX;
+  strncpy(addr.sun_path, path, sizeof addr.sun_path - 1);
+  if (bind(ls, (sockaddr*)&addr, sizeof addr) || listen(ls, backlog)) { perror(tag); return -1; }
+  if (owner_only) chmod(path, 0600);
+  return ls;
+}
+
+// One event line on a blocking socket (the per-model servers' writer: retries EINTR / EAGAIN; a closed client ends it).
+inline void send_line(int fd, const std::string& s) {
+  std::string out = s + "\n";
+  size_t off = 0;
+  while (off < out.size()) {
+    ssize_t n = send(fd, out.data() + off, out.size() - off, 0);
+    if (n < 0) { if (errno == EINTR || errno == EAGAIN) { poll(nullptr, 0, 1); continue; } return; }
+    off += (size_t)n;
+  }
+}
+
+// Every complete line in buf, in order (taken out of buf; empty lines skipped). f(line) returns false to stop.
+template <class F>
+inline void for_lines(std::string& buf, F f) {
+  for (size_t nl; (nl = buf.find('\n')) != std::string::npos;) {
+    std::string line = buf.substr(0, nl);
+    buf.erase(0, nl + 1);
+    if (line.empty()) continue;
+    if (!f(line)) break;
+  }
+}
+
+// ---- JSON strings and server.mm's typed fields (Codex review R03) ------------------------------------------------
+
+inline std::string jstr(const std::string& v) {
+  std::string o = "\"";
+  for (char c : v) {
+    if (c == '"' || c == '\\') o += '\\';
+    if ((unsigned char)c < 0x20) { char b[8]; snprintf(b, sizeof b, "\\u%04x", c); o += b; continue; }
+    o += c;
+  }
+  return o + "\"";
+}
+
+// ".n" reads a string or an object as 0 and ".s" a number as "": typed accessors throw instead.
+inline double num_field(const json::Value& v, const char* k, double lo, double hi) {
+  const json::Value& x = v[k];
+  if (x.type != json::Value::Num || !std::isfinite(x.n) || x.n < lo || x.n > hi)
+    throw std::runtime_error(std::string(k) + " must be a number in [" + std::to_string(lo) + ", " + std::to_string(hi) + "]");
+  return x.n;
+}
+inline const std::string& str_field(const json::Value& v, const char* k, size_t max = 256) {
+  const json::Value& x = v[k];
+  if (x.type != json::Value::Str || x.s.size() > max)
+    throw std::runtime_error(std::string(k) + " must be a string of at most " + std::to_string(max) + " bytes");
+  return x.s;
+}
+inline const std::vector<json::Value>& arr_field(const json::Value& v, const char* k) {
+  static const std::vector<json::Value> none;
+  if (!v.has(k)) return none;
+  if (v[k].type != json::Value::Arr) throw std::runtime_error(std::string(k) + " must be an array");
+  return v[k].a;
+}
+
+// Image features arrive as base64 little-endian bf16. Strict (Codex review 2026-11-03, R03): anything but the alphabet
+// and trailing '=' padding, or an odd byte count, is a bad request (stray bytes used to be skipped and a trailing odd
+// byte dropped, so a malformed payload still produced rows).
+inline std::vector<uint16_t> base64_u16(const std::string& s) {
+  static int8_t lut[256];
+  static bool init = false;
+  if (!init) {
+    memset(lut, -1, sizeof lut);
+    const char* a = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    for (int i = 0; i < 64; i++) lut[(uint8_t)a[i]] = (int8_t)i;
+    init = true;
+  }
+  std::vector<uint8_t> out;
+  out.reserve(s.size() * 3 / 4);
+  uint32_t acc = 0;
+  int bits = 0;
+  size_t n = s.size();
+  while (n && s[n - 1] == '=' && s.size() - n < 2) n--;
+  for (size_t i = 0; i < n; i++) {
+    const unsigned char c = s[i];
+    if (lut[c] < 0) throw std::runtime_error("embeds: not base64");
+    acc = (acc << 6) | lut[c];
+    bits += 6;
+    if (bits >= 8) { bits -= 8; out.push_back((acc >> bits) & 0xff); }
+  }
+  if (out.size() % 2) throw std::runtime_error("embeds: odd byte count");
+  std::vector<uint16_t> r(out.size() / 2);
+  memcpy(r.data(), out.data(), r.size() * 2);
+  return r;
+}
+
+// ---- server.mm's event lines (Scheduler events) ------------------------------------------------------------------
+
+// A token event (tokens[0]; extra: ",\"lp\":[...]") or a done event (reason, counts, extra: ",\"spec\":..." ...), with
+// its newline, appended to out. The 384-byte head is server.mm's (a reason longer than ~300 bytes loses the counts:
+// README 1.3 #8).
+inline void event_line(std::string& out, uint64_t id, bool done, int token, const std::string& reason, int p, int c,
+                       int cached, const std::string& extra) {
+  char b[384];
+  if (!done && extra.empty()) {
+    snprintf(b, sizeof b, "{\"id\":%llu,\"t\":[%d]}\n", (unsigned long long)id, token);
+  } else if (!done) {
+    snprintf(b, sizeof b, "{\"id\":%llu,\"t\":[%d]", (unsigned long long)id, token);
+    out += b;
+    out += extra;
+    snprintf(b, sizeof b, "}\n");
+  } else {
+    snprintf(b, sizeof b, "{\"id\":%llu,\"done\":%s,\"p\":%d,\"c\":%d,\"cached\":%d", (unsigned long long)id,
+             jstr(reason).c_str(), p, c, cached);
+    out += b;
+    out += extra;
+    snprintf(b, sizeof b, "}\n");
+  }
+  out += b;
+}
+// The answer to a control op (ctx_* / session_* / stats): {"id":N,"done":"why"<extra>}
+inline std::string op_done(uint64_t id, const std::string& why, const std::string& extra) {
+  return "{\"id\":" + std::to_string(id) + ",\"done\":" + jstr(why) + extra + "}\n";
+}
+
+// ---- the per-model servers' request streams ----------------------------------------------------------------------
+
+// How one per-model server reads requests and writes events (S1: today's bytes; README 1.3 for the differences).
+struct Dialect {
+  const char* name;            // "hy4_server", ... (error texts)
+  bool ds = false;             // ds_server: strict integers (json i(), which throws), id 0 when absent, seed from
+                               // random_device when absent, nested stop arrays skipped, its own done line (256 bytes,
+                               // "spec":0 always, c counts a stop token) and its own error texts
+  bool one_unsupported = false;  // hy4: one "not supported" answer for an unknown op and for ctx / json_schema / embeds
+  bool unsupported_yet = false;  // ink / glm5f: "... not supported by <name> yet"
+  int cap_slack = 0;           // prompt + max_tokens + cap_slack > capacity is refused (hy4: 1)
+  bool cancel_cached = true;   // the cancelled line carries the stream's cached count (hy4: 0)
+  int max_tokens = 256;        // when the request has none (ds: 16)
+  bool seed_exact = false;     // sampling ea7e2be: the seed through lproc::seed_of (any integer modulo 2^64; refused when
+                               // not an integer), unseeded requests lproc::default_seed(id): hy4 / ink / glm5f
+};
+inline const Dialect kHy4{"hy4_server", false, true, false, 1, false, 256, true};
+inline const Dialect kInk{"ink_server", false, false, true, 0, true, 256, true};
+inline const Dialect kGlm5f{"glm5f_server", false, false, true, 0, true, 256, true};
+inline const Dialect kDs{"ds_server", true, false, false, 0, true, 16};
+
+// A request's protocol state: the per-model servers' Req structs derive from it.
+struct Stream {
+  long long id = 0;
+  std::vector<int> prompt, gen;  // gen: the reply's tokens (a stop id is not one)
+  int max_tokens = 256, top_k = 0, cached = 0;
+  float temperature = 0.f, top_p = 1.f;
+  std::vector<int> stop;         // stop ids (sorted and unique, except under ds: arrival order)
+  std::mt19937_64 rng{0};
+  bool cancelled = false;
+  int stop_tok = -1;             // the stop id that ended the stream
+  lproc::Params proc;            // vLLM's logits processing and logprobs (src/core/logits_proc.h)
+  lproc::State pst;
+  bool is_stop(int t) const { return std::find(stop.begin(), stop.end(), t) != stop.end(); }
+};
+
+// A request line: its id and op ("gen" when it has none).
+struct Line {
+  json::Value v;
+  long long id = 0;
+  std::string op;
+};
+// false: the line does not parse (every per-model server then drops the client). Under ds a non-integral id throws.
+inline bool parse_line(const Dialect& d, const std::string& text, Line& l) {
+  try { l.v = json::parse(text); } catch (...) { return false; }
+  if (d.ds) {
+    l.op = l.v.has("op") ? l.v["op"].s : "gen";
+    l.id = l.v.has("id") ? (long long)(uint64_t)l.v["id"].i64() : 0;
+  } else {
+    l.id = l.v["id"].exact ? l.v["id"].ll : (long long)l.v["id"].n;
+    l.op = l.v.has("op") ? l.v["op"].s : "gen";
+  }
+  return true;
+}
+
+inline std::string head(const Dialect& d, long long id) {
+  char b[64];
+  if (d.ds) snprintf(b, sizeof b, "{\"id\":%llu,", (unsigned long long)id);
+  else snprintf(b, sizeof b, "{\"id\":%lld,", id);
+  return b;
+}
+inline std::string tok_line(const Dialect& d, long long id, int t, const std::string& lp) {
+  return head(d, id) + "\"t\":[" + std::to_string(t) + "]" + lp + "}";
+}
+// A finished stream's done line (why: stop, length, error: ...). spec: drafts accepted (ink), else 0.
+inline std::string done_line(const Dialect& d, const Stream& r, const std::string& why, int spec = 0) {
+  if (d.ds) {  // ds_server's snprintf (README 1.3 #1, #2)
+    char b[256];
+    snprintf(b, sizeof b, "{\"id\":%llu,\"done\":\"%s\",\"p\":%zu,\"c\":%zu,\"cached\":%d,\"spec\":0%s}", (unsigned long long)r.id,
+             why.c_str(), r.prompt.size(), r.gen.size() + (r.stop_tok >= 0 ? 1 : 0), r.cached,
+             r.stop_tok >= 0 ? (",\"stop_tok\":" + std::to_string(r.stop_tok)).c_str() : "");
+    return b;
+  }
+  std::string done = head(d, r.id) + "\"done\":\"" + why + "\",\"p\":" + std::to_string(r.prompt.size()) +
+                     ",\"c\":" + std::to_string(r.gen.size()) + ",\"cached\":" + std::to_string(r.cached) + ",\"spec\":" +
+                     std::to_string(spec);
+  if (why == "stop") done += ",\"stop_tok\":" + std::to_string(r.stop_tok);
+  return done + "}";
+}
+inline std::string cancel_line(const Dialect& d, const Stream& r) {
+  if (d.ds) return done_line(d, r, "cancelled");
+  return head(d, r.id) + "\"done\":\"cancelled\",\"p\":" + std::to_string(r.prompt.size()) + ",\"c\":" +
+         std::to_string(r.gen.size()) + ",\"cached\":" + std::to_string(d.cancel_cached ? r.cached : 0) + "}";
+}
+// A request refused before it became a stream (r: its parsed part, for ds's line).
+inline std::string error_line(const Dialect& d, long long id, const std::string& why, const Stream* r = nullptr) {
+  if (d.ds && r) return done_line(d, *r, why);
+  if (d.ds) {
+    char b[160];
+    snprintf(b, sizeof b, "{\"id\":%llu,\"done\":\"%s\",\"p\":0,\"c\":0,\"cached\":0}", (unsigned long long)id, why.c_str());
+    return b;
+  }
+  return head(d, id) + "\"done\":\"" + why + "\",\"p\":0,\"c\":0,\"cached\":0}";
+}
+
+// Marks every stream with this id cancelled, in each container (of pointers or unique_ptrs).
+template <class... Cs>
+inline void mark_cancel(long long id, Cs&... cs) {
+  auto one = [id](auto& c) { for (auto& r : c) if ((long long)r->id == id) r->cancelled = true; };
+  (one(cs), ...);
+}
+
+enum class Op { gen, done };  // gen: parse the request (parse_gen); done: the line is answered (or needs no answer)
+
+// The control ops of a per-model server: cancel (marks the streams in cs), stats, vocab (ignored), unknown ops and,
+// except under ds, requests for what the per-model servers do not do (contexts, structured output, images).
+template <class Sink, class... Cs>
+inline Op control(const Dialect& d, const Line& l, Sink&& sink, Cs&... cs) {
+  if (l.op == "cancel") { mark_cancel(l.id, cs...); return Op::done; }
+  if (l.op == "vocab") return Op::done;
+  if (d.ds) {
+    if (l.op != "gen") { sink(error_line(d, l.id, l.op == "stats" ? "ok" : std::string("error: not supported by ") + d.name)); return Op::done; }
+    return Op::gen;
+  }
+  if (l.op == "stats") { sink(head(d, l.id) + "\"done\":\"ok\",\"stats\":{}}"); return Op::done; }
+  const bool unsupported = l.v.has("ctx") || l.v.has("json_schema") || l.v.has("embeds");
+  if (d.one_unsupported && (l.op != "gen" || unsupported)) {
+    sink(error_line(d, l.id, std::string("error: not supported by ") + d.name));
+    return Op::done;
+  }
+  if (l.op != "gen") { sink(error_line(d, l.id, "error: unknown op")); return Op::done; }
+  if (unsupported) {
+    sink(error_line(d, l.id, std::string("error: not supported by ") + d.name + (d.unsupported_yet ? " yet" : "")));
+    return Op::done;
+  }
+  return Op::gen;
+}
+
+// A "gen" line's fields into r: tokens, max_tokens, temperature, top_p, top_k, seed, stop, the logits processing
+// fields (V: the vocabulary) and its state; refused (an error line to sink, false) on bad processing fields, an empty
+// prompt or one that does not fit `cap` with its max_tokens. Under ds a non-integral number throws (README 1.3 #3).
+template <class Sink>
+inline bool parse_gen(const Dialect& d, const Line& l, Stream& r, int V, int cap, Sink&& sink) {
+  const json::Value& v = l.v;
+  r.id = l.id;
+  r.max_tokens = d.max_tokens;
+  if (d.ds) {
+    for (auto& t : v["tokens"].a) r.prompt.push_back(t.i());
+    if (v.has("max_tokens")) r.max_tokens = v["max_tokens"].i();
+    if (v.has("temperature")) r.temperature = (float)v["temperature"].n;
+    if (v.has("top_p")) r.top_p = (float)v["top_p"].n;
+    if (v.has("top_k")) r.top_k = v["top_k"].i();
+    r.rng.seed(v.has("seed") ? (uint64_t)v["seed"].i64() : std::random_device{}());
+    if (v.has("stop")) for (auto& t : v["stop"].a) if (t.type != json::Value::Arr) r.stop.push_back(t.i());
+    if (v.has("ctx") || v.has("json_schema") || v.has("embeds")) {
+      sink(error_line(d, r.id, std::string("error: not supported by ") + d.name + " (contexts, structured output, images)", &r));
+      return false;
+    }
+  } else {
+    for (auto& t : v["tokens"].a) r.prompt.push_back((int)t.n);
+    if (v.has("max_tokens")) r.max_tokens = (int)v["max_tokens"].n;
+    if (v.has("temperature")) r.temperature = (float)v["temperature"].n;
+    if (v.has("top_p")) r.top_p = (float)v["top_p"].n;
+    if (v.has("top_k")) r.top_k = (int)v["top_k"].n;
+    if (d.seed_exact) {  // IDEAS #114 (ea7e2be): a seed never stops a server
+      uint64_t seed = lproc::default_seed((uint64_t)r.id);
+      if (v.has("seed")) {
+        if (const std::string bad = lproc::seed_of(v["seed"], seed); !bad.empty()) {
+          sink(error_line(d, r.id, "error: bad request: " + bad));
+          return false;
+        }
+      }
+      r.rng.seed(seed);
+    } else if (v.has("seed")) {
+      r.rng.seed((uint64_t)v["seed"].n);
+    }
+    for (auto& t : v["stop"].a) r.stop.push_back((int)t.n);
+    std::sort(r.stop.begin(), r.stop.end());
+    r.stop.erase(std::unique(r.stop.begin(), r.stop.end()), r.stop.end());
+  }
+  // IDEAS #97: every sampling field serve.py forwards is honoured or refused, never dropped
+  if (const std::string bad = lproc::parse(v, r.proc, V); !bad.empty()) {
+    sink(error_line(d, r.id, "error: bad request: " + bad, &r));
+    return false;
+  }
+  r.pst.init(r.proc, r.prompt, V);
+  if (r.prompt.empty() || (int)r.prompt.size() + r.max_tokens + d.cap_slack > cap) {
+    sink(error_line(d, r.id, !d.ds ? "error: prompt too long for max_context"
+                             : r.prompt.empty() ? "error: empty prompt" : "error: prompt plus max_tokens exceeds max_context", &r));
+    return false;
+  }
+  return true;
+}
+
+// A sampled token t of r: a stop id ends the stream ("stop", r.stop_tok); otherwise t joins the reply and goes out as a
+// token event (with its logprobs under `row`, the logits row t came from, when the request asks and row is given), and
+// max_tokens or cap_hit (the model's context rule, decided by the caller) end it ("length"). Returns "" to go on.
+template <class Sink>
+inline std::string take_token(const Dialect& d, Stream& r, int t, const float* row, int V, bool cap_hit, Sink&& sink) {
+  if (r.is_stop(t)) { r.stop_tok = t; return "stop"; }
+  r.gen.push_back(t);
+  r.pst.note(r.proc, t);
+  const std::string lp = r.proc.logprobs >= 0 && row
+      ? lproc::logprob_json([row](int x) { return row[x]; }, V, t, r.proc.logprobs) : std::string();
+  sink(tok_line(d, r.id, t, lp));
+  if ((int)r.gen.size() >= r.max_tokens || cap_hit) return "length";
+  return "";
+}
+
+}  // namespace srv
