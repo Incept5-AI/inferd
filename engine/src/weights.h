@@ -19,6 +19,7 @@
 #include "formats/affine.h"
 #include "formats/source.h"
 #include "formats/convert.h"
+#include "formats/gguf_qwen35.h"
 
 // A checkpoint as the loaders see it (refactor P17: a thin wrapper over a formats::TensorSource; today always a
 // SafetensorsSource). The members the loaders and tools use (dir, nocache, t, config, the static helpers) are the
@@ -35,6 +36,13 @@ struct Checkpoint {
   // The source for a directory: the safetensors index as it is (today's path: an MLX checkpoint and no LOAD_QUANT),
   // or a ConvertedSource over it for an HF-named checkpoint (names + sanitize, exact) and / or LOAD_QUANT (lossy).
   static std::unique_ptr<formats::TensorSource> open(const std::string& d, const formats::NameMap& m) {
+    // A .gguf file (llama.cpp): the qwen35 architecture, every tensor dequantised to bf16 (GgufQwen35Source), then
+    // LOAD_QUANT's MLX re-quantisation on top when set (the default for machines where bf16 does not fit: load_plan).
+    if (d.size() > 5 && d.compare(d.size() - 5, 5, ".gguf") == 0) {
+      auto gq = std::make_unique<formats::GgufQwen35Source>(std::make_unique<formats::GgufSource>(d));
+      return finish_conv(std::make_unique<formats::ConvertedSource>(std::move(gq), formats::NameMap::mlx(), formats::Sanitize::none(),
+                                                                     knob::i(KN::LOAD_QUANT), 64), d, true);
+    }
     auto s = std::make_unique<formats::SafetensorsSource>(d, m);
     const int qb = knob::i(KN::LOAD_QUANT);
     const bool hf = m.identity() && s->t.count("model.language_model.embed_tokens.weight");
@@ -50,7 +58,10 @@ struct Checkpoint {
     formats::NameMap nm = hf ? formats::NameMap::hf_qwen35() : formats::NameMap::mlx();
     if (hf) nm.drop = {"model.visual."};
     const std::string dir = s->dir;
-    auto c = std::make_unique<formats::ConvertedSource>(std::move(s), nm, hf ? formats::Sanitize::hf_qwen35() : formats::Sanitize::none(), qb, 64);
+    return finish_conv(std::make_unique<formats::ConvertedSource>(std::move(s), nm, hf ? formats::Sanitize::hf_qwen35() : formats::Sanitize::none(), qb, 64), dir, false);
+  }
+  static std::unique_ptr<formats::TensorSource> finish_conv(std::unique_ptr<formats::ConvertedSource> c, const std::string& dir, bool gguf) {
+    const int qb = c->bits;
     // Conversion cache (LOAD_CACHE): a complete entry for this source + converter + target is read as a plain
     // checkpoint; otherwise write one when the estimated start-up is over the budget (only quantising loads: a rename
     // or norm + 1 costs nothing to redo).
@@ -72,6 +83,7 @@ struct Checkpoint {
     }
     size_t all = 0, conv = 0;
     for (auto& [k, ti] : c->inner->t) { all += ti.nbytes; if (ti.dtype == "BF16" && ti.shape.size() == 2) conv += ti.nbytes; }
+    if (gguf) all /= 3;  // a GGUF reads ~4-5 bits a value where the bf16 view counts 16
     // estimate: reads at 2.5 GB/s (the SanDisk studio volume) + quantising at ~1 GiB/s of bf16 (results/loaders-2026-11-28)
     const double est = all / 2.5e9 + conv / 1073741824.0;
     if (mode == 1 || est > knob::strictf(KN::LOAD_BUDGET_S)) {

@@ -134,6 +134,7 @@ struct ConvCache {
 };
 
 struct ConvertedSource : TensorSource {
+  static constexpr int kVirt0 = -(1 << 28);  // this source's synthesised tensors: fd <= kVirt0 (an inner source may use -1, -2, ...)
   struct Virt {
     enum Kind { Codes, Scales, Biases, PlusOne } kind;
     std::string prefix;  // canonical prefix (Codes/Scales/Biases) or canonical name (PlusOne)
@@ -141,7 +142,7 @@ struct ConvertedSource : TensorSource {
   };
   struct Quant { std::vector<uint8_t> q; std::vector<uint16_t> s, b; int parts_read = 0; };
 
-  std::unique_ptr<SafetensorsSource> inner;
+  std::unique_ptr<TensorSource> inner;
   NameMap names;
   Sanitize sz;
   int bits = 0, gs = 64;
@@ -169,7 +170,7 @@ struct ConvertedSource : TensorSource {
     return ti.shape[1] % gs == 0 && ti.shape[0] > 0;
   }
 
-  ConvertedSource(std::unique_ptr<SafetensorsSource> in, const NameMap& nm, const Sanitize& s, int quant_bits, int group)
+  ConvertedSource(std::unique_ptr<TensorSource> in, const NameMap& nm, const Sanitize& s, int quant_bits, int group)
       : inner(std::move(in)), names(nm), sz(s), bits(quant_bits), gs(group) {
     dir = inner->dir;
     nocache = inner->nocache;
@@ -181,7 +182,7 @@ struct ConvertedSource : TensorSource {
     };
     auto vt = [&](Virt v, std::string dtype, std::vector<int64_t> shape, size_t nbytes) {
       virt.push_back(v);
-      return TensorInfo{-1 - (int)(virt.size() - 1), dtype, shape, 0, nbytes};
+      return TensorInfo{kVirt0 - (int)(virt.size() - 1), dtype, shape, 0, nbytes};
     };
     for (auto& [k, ti] : inner->t) {
       if (names.dropped(k)) continue;
@@ -225,8 +226,8 @@ struct ConvertedSource : TensorSource {
     if (cache_fd >= 0) cache_put(ti, dst);
   }
   void read_conv(const TensorInfo& ti, void* dst) const {
-    if (ti.fd >= 0) { inner->read(ti, dst); return; }
-    const Virt& v = virt.at((size_t)(-1 - ti.fd));
+    if (ti.fd > kVirt0) { inner->read(ti, dst); return; }  // the inner source's own (a file, or its own synthesised fd < 0)
+    const Virt& v = virt.at((size_t)(kVirt0 - ti.fd));
     if (v.kind == Virt::PlusOne) {
       inner->read(v.src, dst);
       bf16_plus_one((uint16_t*)dst, ti.nbytes / 2);
@@ -379,15 +380,15 @@ struct ConvertedSource : TensorSource {
   }
   std::string id() const override { return inner->id(); }
   std::string kind() const override {
-    return std::string("safetensors") + (names.identity() ? "" : "+" + names.name) + (bits ? "+affine" + std::to_string(bits) + "g" + std::to_string(gs) : "");
+    return inner->kind() + (names.identity() ? "" : "+" + names.name) + (bits ? "+affine" + std::to_string(bits) + "g" + std::to_string(gs) : "");
   }
   // One line for the start-up table (what was converted, how long it took).
   std::string summary() const {
     char b[512];
     snprintf(b, sizeof b,
-             "load: %s: %zu tensors renamed (%s), %zu norms +1 (sanitize %s), %zu linears -> MLX affine %d-bit g%d (LOSSY: "
+             "load: %s (%s): %zu tensors renamed (%s), %zu norms +1 (sanitize %s), %zu linears -> MLX affine %d-bit g%d (LOSSY: "
              "LOAD_QUANT): %d converted, %.2f GiB bf16 -> %.2f GiB in %.1f s",
-             dir.c_str(), n_renamed, names.name.c_str(), n_plus1, sz.name.c_str(), n_quant, bits, gs, conv_n,
+             dir.c_str(), inner->kind().c_str(), n_renamed, names.name.c_str(), n_plus1, sz.name.c_str(), n_quant, bits, gs, conv_n,
              conv_in / 1073741824.0, conv_out / 1073741824.0, conv_s);
     return cache_note.empty() ? std::string(b) : std::string(b) + "; " + cache_note;
   }
