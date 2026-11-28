@@ -66,6 +66,7 @@ struct Checkpoint {
     // checkpoint; otherwise write one when the estimated start-up is over the budget (only quantising loads: a rename
     // or norm + 1 costs nothing to redo).
     const int mode = knob::i(KN::LOAD_CACHE);
+    struct Pf { formats::ConvertedSource* c; ~Pf() { if (c) c->start_prefetch(knob::i(KN::LOAD_PREFETCH), knob::strictf(KN::LOAD_PREFETCH_GIB)); } } pf{c.get()};
     if (!qb || mode == 0) return c;
     const std::string root = formats::ConvCache::root_for(dir), key = c->key(), cd = root + "/" + key;
     struct stat st;
@@ -73,6 +74,7 @@ struct Checkpoint {
       json::Value man;
       try { man = json::parse(slurp(cd + "/inferd.json")); } catch (...) {}
       if (man["key"].type == json::Value::Str && man["key"].s == key) {
+        pf.c = nullptr;  // a cache hit converts nothing
         auto h = std::make_unique<formats::SafetensorsSource>(cd);
         for (auto& u : man["unwritten"].a) h->t.erase(u.s);
         utimes((cd + "/inferd.json").c_str(), nullptr);  // most recently used
@@ -93,7 +95,7 @@ struct Checkpoint {
   }
   // After the model is built: completes a conversion-cache write (no-op otherwise).
   void finish_load() const {
-    if (auto* c = dynamic_cast<const formats::ConvertedSource*>(src.get())) c->cache_finish();
+    if (auto* c = dynamic_cast<const formats::ConvertedSource*>(src.get())) { c->stop_prefetch(); c->cache_finish(); }
   }
   // The start-up line of a converted load ("" for a plain one).
   std::string summary() const {

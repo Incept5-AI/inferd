@@ -15,6 +15,8 @@
 #include <sys/mount.h>
 #include <set>
 #include <chrono>
+#include <condition_variable>
+#include <thread>
 #include <memory>
 #include <mutex>
 #include "source.h"
@@ -140,7 +142,7 @@ struct ConvertedSource : TensorSource {
     std::string prefix;  // canonical prefix (Codes/Scales/Biases) or canonical name (PlusOne)
     TensorInfo src;      // the source tensor (bf16 weight or norm)
   };
-  struct Quant { std::vector<uint8_t> q; std::vector<uint16_t> s, b; int parts_read = 0; };
+  struct Quant { std::vector<uint8_t> q; std::vector<uint16_t> s, b; int parts_read = 0; size_t bytes() const { return q.size() + 4 * s.size(); } };
 
   std::unique_ptr<TensorSource> inner;
   NameMap names;
@@ -149,6 +151,22 @@ struct ConvertedSource : TensorSource {
   std::vector<Virt> virt;
   mutable std::mutex mu;
   mutable std::map<std::string, std::shared_ptr<Quant>> live;
+  // Pipelined conversion (LOAD_PREFETCH workers, loaders lane 28 Nov): workers convert linears ahead of the loader, in
+  // the order it reads them (embedding and head, then layer by layer), while it copies earlier ones into GPU buffers.
+  // At most LOAD_PREFETCH_GIB of finished-but-unread output is held; a linear the loader asks for before a worker
+  // reached it is converted on the loader's thread. Each linear is converted exactly once, by the same function, so
+  // the bytes do not depend on who converted it or when.
+  mutable std::condition_variable cv;
+  mutable std::set<std::string> busy, done_pf;  // being converted / consumed (never converted again)
+  mutable size_t ready_bytes = 0;
+  size_t pf_budget = 0;
+  std::vector<std::pair<std::string, TensorInfo>> pf_order;  // prefix, source weight
+  mutable size_t pf_next = 0;
+  mutable bool pf_stop = false;
+  mutable std::vector<std::thread> pf_threads;
+  mutable std::chrono::steady_clock::time_point pf_t0;
+  mutable double pf_wall = 0;
+  int pf_workers = 0;
   mutable double conv_s = 0;
   mutable size_t conv_in = 0, conv_out = 0;
   mutable int conv_n = 0;
@@ -234,22 +252,86 @@ struct ConvertedSource : TensorSource {
       return;
     }
     std::shared_ptr<Quant> qz;
+    bool mine = false;
     {
-      std::lock_guard<std::mutex> l(mu);
+      std::unique_lock<std::mutex> l(mu);
+      cv.wait(l, [&] { return live.count(v.prefix) || !busy.count(v.prefix); });  // a worker has it in hand: wait
       auto it = live.find(v.prefix);
       if (it != live.end()) qz = it->second;
+      else { busy.insert(v.prefix); mine = true; }
     }
-    if (!qz) {
+    if (mine) {
       qz = quantize(v.src);
       std::lock_guard<std::mutex> l(mu);
+      busy.erase(v.prefix);
       live[v.prefix] = qz;
+      ready_bytes += qz->bytes();
+      cv.notify_all();
     }
     const void* from = v.kind == Virt::Codes ? (const void*)qz->q.data() : v.kind == Virt::Scales ? (const void*)qz->s.data()
                                                                                                    : (const void*)qz->b.data();
     memcpy(dst, from, ti.nbytes);
     std::lock_guard<std::mutex> l(mu);
-    if (++qz->parts_read == 3) live.erase(v.prefix);
+    if (++qz->parts_read == 3) {
+      live.erase(v.prefix);
+      done_pf.insert(v.prefix);
+      ready_bytes -= qz->bytes();
+      cv.notify_all();
+    }
   }
+
+  // Start `workers` prefetch threads (0: none). Order: the loader's (Qwen35: embed, head, then layers in order; within
+  // a layer by name, which the window covers whatever the loader's own order is).
+  void start_prefetch(int workers, double budget_gib) {
+    pf_workers = workers;
+    if (!bits || workers <= 0) return;
+    pf_budget = (size_t)(budget_gib * 1073741824.0);
+    std::vector<std::pair<std::pair<long, std::string>, std::pair<std::string, TensorInfo>>> o;
+    for (auto& v : virt)
+      if (v.kind == Virt::Codes) {
+        long layer = -1;
+        const size_t at = v.prefix.find("layers.");
+        if (at != std::string::npos) layer = atol(v.prefix.c_str() + at + 7);
+        if (v.prefix.rfind("mtp.", 0) == 0) layer = 1L << 30;  // read last, if at all
+        o.push_back({{layer, v.prefix}, {v.prefix, v.src}});
+      }
+    std::sort(o.begin(), o.end(), [](auto& a, auto& b) { return a.first < b.first; });
+    for (auto& e : o) pf_order.push_back(e.second);
+    pf_t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < workers; i++) pf_threads.emplace_back([this] { prefetch_loop(); });
+  }
+  void prefetch_loop() const {
+    for (;;) {
+      std::pair<std::string, TensorInfo> job;
+      {
+        std::unique_lock<std::mutex> l(mu);
+        cv.wait(l, [&] { return pf_stop || pf_next >= pf_order.size() || ready_bytes < pf_budget; });
+        while (pf_next < pf_order.size() && (busy.count(pf_order[pf_next].first) || live.count(pf_order[pf_next].first) ||
+                                             done_pf.count(pf_order[pf_next].first)))
+          pf_next++;
+        if (pf_stop || pf_next >= pf_order.size()) return;
+        job = pf_order[pf_next++];
+        busy.insert(job.first);
+      }
+      auto qz = quantize(job.second);
+      std::lock_guard<std::mutex> l(mu);
+      busy.erase(job.first);
+      live[job.first] = qz;
+      ready_bytes += qz->bytes();
+      pf_wall = std::chrono::duration<double>(std::chrono::steady_clock::now() - pf_t0).count();
+      cv.notify_all();
+    }
+  }
+  void stop_prefetch() const {
+    {
+      std::lock_guard<std::mutex> l(mu);
+      pf_stop = true;
+    }
+    cv.notify_all();
+    for (auto& t : pf_threads) t.join();
+    pf_threads.clear();
+  }
+  ~ConvertedSource() override { stop_prefetch(); }
 
   std::shared_ptr<Quant> quantize(const TensorInfo& w) const {
     auto t0 = std::chrono::steady_clock::now();
@@ -390,7 +472,14 @@ struct ConvertedSource : TensorSource {
              "LOAD_QUANT): %d converted, %.2f GiB bf16 -> %.2f GiB in %.1f s",
              dir.c_str(), inner->kind().c_str(), n_renamed, names.name.c_str(), n_plus1, sz.name.c_str(), n_quant, bits, gs, conv_n,
              conv_in / 1073741824.0, conv_out / 1073741824.0, conv_s);
-    return cache_note.empty() ? std::string(b) : std::string(b) + "; " + cache_note;
+    std::string r = b;
+    if (pf_workers > 0 && bits) {
+      char p[160];
+      snprintf(p, sizeof p, " (%zu prefetch workers, conversions done %.1f s after the load began; busy time summed over workers)",
+               (size_t)pf_workers, pf_wall);
+      r += p;
+    }
+    return cache_note.empty() ? r : r + "; " + cache_note;
   }
 };
 
