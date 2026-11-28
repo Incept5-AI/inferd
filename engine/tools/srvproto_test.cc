@@ -5,7 +5,8 @@
 // tools/testdata/srvproto_golden.txt was recorded (srvloop 8c4b456, Phase D slice 2 S1 "before") from VERBATIM copies of
 // each server's request handling, token / stop / length, done and cancel code as of knobs 2ddc587. This test drives
 // src/core/srv_proto.h, which every server calls since S1, the way each server drives it, and must reproduce that file
-// byte for byte. An intended protocol change re-records it (--record) and says why in its commit.
+// byte for byte. An intended protocol change re-records it (--record) and says why in its commit. S8 (srvloop) appended
+// the "== bounds" sections: the per-model servers' input bounds end to end through srv::serve (lines 590-741).
 //   build/srvproto_test             # compare with tools/testdata/srvproto_golden.txt
 //   build/srvproto_test --record F  # write the output to F
 #include <algorithm>
@@ -27,6 +28,9 @@
 #include "core/json.h"
 #include "core/logits_proc.h"
 #include "core/srv_proto.h"
+#include "core/server_loop.h"  // S8: the per-model servers' input bounds, end to end through srv::serve
+#include <sys/socket.h>
+#include <unistd.h>
 
 namespace {
 
@@ -226,6 +230,65 @@ void inferd_dialect(Out& out) {
   }
 }
 
+// S8: the per-model servers' input bounds (srv::Bounds in srv::serve, text mode). A corpus is written into a socketpair
+// before the loop starts (the reader hands it over in one read, so the inbox rule sees every line together) and served
+// by srv::serve over an echo engine (every admitted stream gets tokens 3, 4, ... until max_tokens) in each per-model
+// dialect, bounded as the servers are since S8 (scaled down: 512-byte lines, a 250-byte inbox) and unbounded (their
+// reading before S8). The section lines are what the client receives.
+const std::vector<std::string>& bounds_corpus() {
+  static std::vector<std::string> c;
+  if (!c.empty()) return c;
+  std::string big = "[1";
+  while (big.size() < 600) big += ",1";
+  big += "]";
+  c = {R"({"op":"gen","id":1,"tokens":[1,2,3],"max_tokens":3})",
+       R"({"op":"gen","tokens":)" + big + R"(,"max_tokens":2,"id":2})",           // oversized, id at its tail
+       R"({"op":"gen","id":3,"tokens":)" + big + R"(,"max_tokens":2})",           // oversized, id at its head only
+       R"({"op":"stats","id":4})",
+       R"({"op":"gen","id":5,"tokens":[1,2,3,4,5,6,7,8],"max_tokens":2})",
+       R"({"op":"gen","id":6,"tokens":[1,2,3,4,5,6,7,8],"max_tokens":2})",
+       R"({"op":"gen","id":7,"tokens":[1,2,3,4,5,6,7,8],"max_tokens":2})",       // the inbox is full from here
+       R"({"op":"cancel","id":6})",                                               // control ops pass a full inbox
+       R"({"op":"stats","id":8})",
+       R"({"id":9,"tokens":[1,2],"max_tokens":1})",                               // a gen without "op": refused too
+       R"({"op":"frob","id":10})",
+       ""};
+  return c;
+}
+std::vector<std::string> bounds_run(const srv::Dialect& d, bool bounded) {
+  int sv[2];
+  socketpair(AF_UNIX, SOCK_STREAM, 0, sv);
+  std::string all;
+  for (auto& l : bounds_corpus()) all += l + "\n";
+  for (size_t o = 0; o < all.size();) {  // < 8 KiB: fits the socket buffer before anyone reads
+    const ssize_t n = write(sv[1], all.data() + o, all.size() - o);
+    if (n <= 0) break;
+    o += (size_t)n;
+  }
+  shutdown(sv[1], SHUT_WR);
+  srv::Engine e;
+  e.d = &d, e.name = d.name, e.V = kV, e.cap = 1024, e.max_running = 64;
+  if (bounded) e.bounds.max_line = 512, e.bounds.max_inbox = 250, e.bounds.name = d.name;
+  e.make = [] { return new srv::Stream; };
+  e.destroy = [](srv::Stream* s) { delete s; };
+  e.admit = [](srv::Stream&, const srv::Tok&) { return true; };
+  e.fed = [](const srv::Stream& s) { return (int)(s.prompt.size() + s.gen.size()); };
+  e.next = [](srv::Stream&, int) {};
+  e.release = [](srv::Stream&) {};
+  e.round = [](std::vector<srv::Stream*>& run, const srv::Tok& tok) {
+    for (srv::Stream* s : run)
+      for (int t = 3; !s->ended && !s->cancelled && tok.put(*s, t, nullptr, kV); t++) {}
+  };
+  srv::serve(e, sv[0], 1u << 20, 30.0);
+  std::string got;
+  char b[4096];
+  for (ssize_t n; (n = read(sv[1], b, sizeof b)) > 0;) got.append(b, (size_t)n);
+  close(sv[1]);
+  std::vector<std::string> lines;
+  for (size_t i = 0, j; (j = got.find('\n', i)) != std::string::npos; i = j + 1) lines.push_back(got.substr(i, j - i));
+  return lines;
+}
+
 }  // namespace
 
 // Invariants over every section's event lines (S3): each line a server writes is one JSON object, and a done line's
@@ -268,6 +331,38 @@ int main(int argc, char** argv) {
   { Impl i{srv::kInk}; drive("ink_server", i, out); }
   { Impl g{srv::kGlm5f}; drive("glm5f_server", g, out); }
   { Impl d{srv::kDs}; drive("ds_server", d, out); }
+  {  // S8: input bounds of the per-model servers. Golden: both runs per dialect. Checked here: the bounded run answers
+     // exactly the oversized line with a tail id (2; the one with its id at the head only, 3, goes unanswered) and the
+     // gens that overfill the inbox (7 and the op-less 9), and nothing else differs: every other line is the unbounded
+     // run's, in order.
+    for (const srv::Dialect* d : {&srv::kHy4, &srv::kInk, &srv::kGlm5f, &srv::kDs}) {
+      const auto un = bounds_run(*d, false), bo = bounds_run(*d, true);
+      out(std::string("== bounds ") + d->name + " unbounded (before S8)");
+      for (auto& l : un) out(l);
+      out(std::string("== bounds ") + d->name + " bounded (S8: 512-byte lines, 250-byte inbox)");
+      for (auto& l : bo) out(l);
+      std::set<long long> refused;
+      for (auto& l : bo)
+        if (l.find("exceeds INFERD_MAX_LINE_MIB") != std::string::npos || l.find("error: overloaded") != std::string::npos)
+          refused.insert((long long)json::parse(l)["id"].n);
+      const std::set<long long> want = {2, 7, 9};
+      // Lines of the requests the bounds touch: the refused ids and the oversized one with no tail id (3).
+      auto touched = [&](const std::string& l) {
+        const long long id = (long long)json::parse(l)["id"].n;
+        return refused.count(id) || id == 3;
+      };
+      std::vector<std::string> a, b;
+      for (auto& l : un) if (!touched(l)) a.push_back(l);
+      for (auto& l : bo) if (!touched(l)) b.push_back(l);
+      bool id3 = false;
+      for (auto& l : bo) id3 |= json::parse(l)["id"].n == 3;
+      if (refused != want || a != b || id3 || a.size() < 6) {
+        fprintf(stderr, "srvproto_test: FAIL: %s bounds: refused %zu ids (want 2, 7, 9), %zu / %zu untouched lines %s, id 3 %s\n",
+                d->name, refused.size(), a.size(), b.size(), a == b ? "equal" : "DIFFER", id3 ? "answered" : "unanswered");
+        return 1;
+      }
+    }
+  }
   {  // S3 fix 5: admission and the context rule agree. For every prompt / max_tokens / reserve / capacity, a request
      // parse_gen admits reaches max_tokens (at_context_end, checked after each token, never ends it earlier) with its rows
      // inside the cache (p + max - 1 + reserve <= cap), and with max_tokens >= 2 one it refuses would have been cut short.

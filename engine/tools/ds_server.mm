@@ -113,6 +113,16 @@ int main(int argc, char** argv) {
       if (fd < 0) continue;
       const size_t max_out = (size_t)knob::strict(KN::INFERD_OUT_MIB) << 20;
       const double out_stall = knob::strictf(KN::INFERD_OUT_STALL_S);
+      // Input bounds (R02; server.mm's since S7, this server's since srvloop S8): one request line (INFERD_MAX_LINE_MIB,
+      // default a max_ctx prompt, srv::default_line_mib) and the lines waiting for the loop (INFERD_INBOX_MIB). An oversized
+      // line is answered to the id at its tail, a "gen" that would overfill the inbox "error: overloaded" (srv::Conn).
+      srv::Bounds bounds;
+      bounds.name = "ds_server";
+      {
+        const long long mib = srv::default_line_mib(max_ctx);
+        bounds.max_line = (size_t)knob::strict(KN::INFERD_MAX_LINE_MIB, mib) << 20;
+        bounds.max_inbox = (size_t)knob::strict(KN::INFERD_INBOX_MIB, std::max<long long>(512, mib)) << 20;
+      }
       std::list<Cached> cache;
       uint64_t tick = 0, adm_seq = 0, last_adm = 0;  // last_adm: the request whose chunk ran last (DS_CLASS)
       int dec_run = 1 << 20;  // decode rounds since the last chunk step (a first chunk never waits)
@@ -133,6 +143,7 @@ int main(int argc, char** argv) {
       // DS_CLASS steps, packing, Engram prefetch, GPU picks or its own sampler), the token check before each token.
       srv::Engine e;
       e.d = &srv::kDs, e.name = "ds_server", e.V = m.V, e.cap = max_ctx, e.max_running = max_running;
+      e.bounds = bounds;
       e.cancel_first = true;  // a cancelled request leaves before admission (its place is free for a waiting one)
       e.make = [] { return new Req; };
       e.destroy = [](srv::Stream* s) { delete static_cast<Req*>(s); };

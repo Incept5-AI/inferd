@@ -182,16 +182,27 @@ struct In {
 // is not the only one) is answered "error: overloaded: ..." at once; cancels and control ops always pass. prep: runs
 // on the reader thread for every non-empty line (false: the line cannot be answered, stop reading: the client is then
 // dropped); lines are handed over one at a time. Without prep (the per-model servers) a read's lines are handed over
-// together as text, empty ones included. The defaults bound nothing (the per-model servers' reading, unchanged).
+// together as text, empty ones included, an oversized line's refusal in its place among them; a line costs its text
+// against the inbox, and only a line that would overfill it is classified (gen / id, by `classify`: srv::serve sets the
+// dialect's parse_line), so the bound costs nothing until it is reached. The defaults bound nothing. Since S8 every
+// server is bounded (the per-model servers by INFERD_MAX_LINE_MIB / INFERD_INBOX_MIB, srv::default_line_mib).
 struct Bounds {
   const char* name = "inferd";  // stderr lines
   size_t max_line = SIZE_MAX;
   size_t max_inbox = SIZE_MAX;
   std::function<bool(const std::string&, In&)> prep;
+  std::function<void(const std::string&, In&)> classify;  // text mode: set m.gen / m.id of a line that would overfill
   // tap(eof): an observer for host tests (tools/schedloop_test: lockstep with the reader). The reader calls it under the
   // inbox lock after it queued lines (false) and when the input ended (true). No server sets it.
   std::function<void(bool)> tap;
 };
+
+// INFERD_MAX_LINE_MIB's default for a server whose longest request is a max_ctx-token prompt (row_bytes per token:
+// 64 for token ids; server.mm adds image rows when there is a vision tower): 16 MiB more, 64 .. 4096 MiB.
+// INFERD_INBOX_MIB's default is max(512, this).
+inline long long default_line_mib(long long max_ctx, double row_bytes = 64) {
+  return (long long)std::clamp(max_ctx * row_bytes / (1 << 20) + 16, 64.0, 4096.0);
+}
 
 // One client (S2; S7: server.mm's input bounds): the socket made non-blocking, a reader thread (read_lines under
 // Bounds) and the event queue. The loop calls flush() before it waits or steps (false: drop the client, its requests
@@ -236,12 +247,13 @@ struct Conn {
                    r.reject = "error: bad request: request line exceeds INFERD_MAX_LINE_MIB (" + std::to_string(b.max_line >> 20) + " MiB)";
                    r.reject_id = proto::tail_id(tail);
                    fprintf(stderr, "%s: discarded an oversized request line (id%llu)\n", b.name, (unsigned long long)r.reject_id);
-                   push(std::move(r));
+                   if (b.prep) push(std::move(r));
+                   else got.push_back(std::move(r));  // text mode: in its place among the read's lines
                  },
                  [&] {
                    if (got.empty()) return;
                    std::lock_guard<std::mutex> lk(mu);
-                   for (auto& l : got) lines.push_back(std::move(l));
+                   for (auto& l : got) queue(std::move(l));
                    got.clear();
                    if (b.tap) b.tap(false);
                    cv.notify_one();
@@ -258,18 +270,26 @@ struct Conn {
     close(fd);
   }
   void hangup() { shutdown(fd, SHUT_RDWR); }
-  // One line into the inbox (server.mm's push_msg): a "gen" that would overfill it is replaced by its refusal.
+  // One line into the inbox (server.mm's push_msg), under mu: a "gen" that would overfill it is replaced by its
+  // refusal. Text mode: the line costs its text; it is classified only when it would overfill the inbox.
+  void queue(In m) {
+    if (!b.prep) {
+      m.bytes = m.text.size();
+      if (m.reject.empty() && !lines.empty() && inbox_bytes + m.bytes > b.max_inbox && b.classify) b.classify(m.text, m);
+    }
+    if (m.reject.empty() && m.gen && !lines.empty() && inbox_bytes + m.bytes > b.max_inbox) {
+      In r;
+      r.reject = "error: overloaded: the engine's request inbox is full (INFERD_INBOX_MIB)";
+      r.reject_id = m.id;
+      m = std::move(r);
+    }
+    inbox_bytes += m.bytes;
+    lines.push_back(std::move(m));
+  }
   void push(In m) {
     {
       std::lock_guard<std::mutex> lk(mu);
-      if (m.reject.empty() && m.gen && !lines.empty() && inbox_bytes + m.bytes > b.max_inbox) {
-        In r;
-        r.reject = "error: overloaded: the engine's request inbox is full (INFERD_INBOX_MIB)";
-        r.reject_id = m.id;
-        m = std::move(r);
-      }
-      inbox_bytes += m.bytes;
-      lines.push_back(std::move(m));
+      queue(std::move(m));
       if (b.tap) b.tap(false);
     }
     cv.notify_one();

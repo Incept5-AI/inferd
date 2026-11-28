@@ -145,6 +145,16 @@ int main(int argc, char** argv) {
       // reading is dropped: INFERD_OUT_MIB / INFERD_OUT_STALL_S.)
       const size_t max_out = (size_t)knob::strict(KN::INFERD_OUT_MIB) << 20;
       const double out_stall = knob::strictf(KN::INFERD_OUT_STALL_S);
+      // Input bounds (R02; server.mm's since S7, this server's since srvloop S8): one request line (INFERD_MAX_LINE_MIB,
+      // default a max_ctx prompt, srv::default_line_mib) and the lines waiting for the loop (INFERD_INBOX_MIB). An oversized
+      // line is answered to the id at its tail, a "gen" that would overfill the inbox "error: overloaded" (srv::Conn).
+      srv::Bounds bounds;
+      bounds.name = "ink_server";
+      {
+        const long long mib = srv::default_line_mib(cap);
+        bounds.max_line = (size_t)knob::strict(KN::INFERD_MAX_LINE_MIB, mib) << 20;
+        bounds.max_inbox = (size_t)knob::strict(KN::INFERD_INBOX_MIB, std::max<long long>(512, mib)) << 20;
+      }
       uint64_t steps = 0;
       double tdraft = 0;  // the last drafter pass (priced into the drafted rounds' time)
       // Server-wide acceptance prior (22 Nov): a new request starts from the pooled per-draft rate and re-probe interval
@@ -171,6 +181,7 @@ int main(int argc, char** argv) {
       // drafting, the jstop trim), the per-request statistics on finishing and the slot bookkeeping on release.
       srv::Engine e;
       e.d = &srv::kInk, e.name = "ink_server", e.V = m.cfg.Vu, e.cap = cap, e.reserve = ink_reserve, e.max_running = max_running;
+      e.bounds = bounds;
       e.make = [] { return new Req; };
       e.destroy = [](srv::Stream* s) { delete static_cast<Req*>(s); };
       e.fed = [](const srv::Stream& s) { return (int)static_cast<const Req&>(s).fed.size(); };

@@ -587,3 +587,155 @@ ACCEPT id=101 max=2 temp=0 top_p=1 top_k=0 rng0=random_device proc=0 lp=-1 pres=
 {"id":30,"done":"length","p":1,"c":3,"cached":3,"spec":0}
 {"id":77,"done":"error: bad request: qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq","p":2,"c":0,"cached":0,"spec":0}
 {"id":78,"done":"error: bad request: qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq","p":0,"c":0,"cached":0}
+== bounds hy4_server unbounded (before S8)
+{"id":4,"done":"ok","stats":{}}
+{"id":8,"done":"ok","stats":{}}
+{"id":10,"done":"error: bad request: unknown op","p":0,"c":0,"cached":0}
+{"id":6,"done":"cancelled","p":8,"c":0,"cached":0}
+{"id":1,"t":[3]}
+{"id":1,"t":[4]}
+{"id":1,"t":[5]}
+{"id":1,"done":"length","p":3,"c":3,"cached":0,"spec":0}
+{"id":2,"t":[3]}
+{"id":2,"t":[4]}
+{"id":2,"done":"length","p":300,"c":2,"cached":0,"spec":0}
+{"id":3,"t":[3]}
+{"id":3,"t":[4]}
+{"id":3,"done":"length","p":300,"c":2,"cached":0,"spec":0}
+{"id":5,"t":[3]}
+{"id":5,"t":[4]}
+{"id":5,"done":"length","p":8,"c":2,"cached":0,"spec":0}
+{"id":7,"t":[3]}
+{"id":7,"t":[4]}
+{"id":7,"done":"length","p":8,"c":2,"cached":0,"spec":0}
+{"id":9,"t":[3]}
+{"id":9,"done":"length","p":2,"c":1,"cached":0,"spec":0}
+== bounds hy4_server bounded (S8: 512-byte lines, 250-byte inbox)
+{"id":2,"done":"error: bad request: request line exceeds INFERD_MAX_LINE_MIB (0 MiB)","p":0,"c":0,"cached":0}
+{"id":4,"done":"ok","stats":{}}
+{"id":7,"done":"error: overloaded: the engine's request inbox is full (INFERD_INBOX_MIB)","p":0,"c":0,"cached":0}
+{"id":8,"done":"ok","stats":{}}
+{"id":9,"done":"error: overloaded: the engine's request inbox is full (INFERD_INBOX_MIB)","p":0,"c":0,"cached":0}
+{"id":10,"done":"error: bad request: unknown op","p":0,"c":0,"cached":0}
+{"id":6,"done":"cancelled","p":8,"c":0,"cached":0}
+{"id":1,"t":[3]}
+{"id":1,"t":[4]}
+{"id":1,"t":[5]}
+{"id":1,"done":"length","p":3,"c":3,"cached":0,"spec":0}
+{"id":5,"t":[3]}
+{"id":5,"t":[4]}
+{"id":5,"done":"length","p":8,"c":2,"cached":0,"spec":0}
+== bounds ink_server unbounded (before S8)
+{"id":4,"done":"ok","stats":{}}
+{"id":8,"done":"ok","stats":{}}
+{"id":10,"done":"error: bad request: unknown op","p":0,"c":0,"cached":0}
+{"id":6,"done":"cancelled","p":8,"c":0,"cached":0}
+{"id":1,"t":[3]}
+{"id":1,"t":[4]}
+{"id":1,"t":[5]}
+{"id":1,"done":"length","p":3,"c":3,"cached":0,"spec":0}
+{"id":2,"t":[3]}
+{"id":2,"t":[4]}
+{"id":2,"done":"length","p":300,"c":2,"cached":0,"spec":0}
+{"id":3,"t":[3]}
+{"id":3,"t":[4]}
+{"id":3,"done":"length","p":300,"c":2,"cached":0,"spec":0}
+{"id":5,"t":[3]}
+{"id":5,"t":[4]}
+{"id":5,"done":"length","p":8,"c":2,"cached":0,"spec":0}
+{"id":7,"t":[3]}
+{"id":7,"t":[4]}
+{"id":7,"done":"length","p":8,"c":2,"cached":0,"spec":0}
+{"id":9,"t":[3]}
+{"id":9,"done":"length","p":2,"c":1,"cached":0,"spec":0}
+== bounds ink_server bounded (S8: 512-byte lines, 250-byte inbox)
+{"id":2,"done":"error: bad request: request line exceeds INFERD_MAX_LINE_MIB (0 MiB)","p":0,"c":0,"cached":0}
+{"id":4,"done":"ok","stats":{}}
+{"id":7,"done":"error: overloaded: the engine's request inbox is full (INFERD_INBOX_MIB)","p":0,"c":0,"cached":0}
+{"id":8,"done":"ok","stats":{}}
+{"id":9,"done":"error: overloaded: the engine's request inbox is full (INFERD_INBOX_MIB)","p":0,"c":0,"cached":0}
+{"id":10,"done":"error: bad request: unknown op","p":0,"c":0,"cached":0}
+{"id":6,"done":"cancelled","p":8,"c":0,"cached":0}
+{"id":1,"t":[3]}
+{"id":1,"t":[4]}
+{"id":1,"t":[5]}
+{"id":1,"done":"length","p":3,"c":3,"cached":0,"spec":0}
+{"id":5,"t":[3]}
+{"id":5,"t":[4]}
+{"id":5,"done":"length","p":8,"c":2,"cached":0,"spec":0}
+== bounds glm5f_server unbounded (before S8)
+{"id":4,"done":"ok","stats":{}}
+{"id":8,"done":"ok","stats":{}}
+{"id":10,"done":"error: bad request: unknown op","p":0,"c":0,"cached":0}
+{"id":6,"done":"cancelled","p":8,"c":0,"cached":0}
+{"id":1,"t":[3]}
+{"id":1,"t":[4]}
+{"id":1,"t":[5]}
+{"id":1,"done":"length","p":3,"c":3,"cached":0,"spec":0}
+{"id":2,"t":[3]}
+{"id":2,"t":[4]}
+{"id":2,"done":"length","p":300,"c":2,"cached":0,"spec":0}
+{"id":3,"t":[3]}
+{"id":3,"t":[4]}
+{"id":3,"done":"length","p":300,"c":2,"cached":0,"spec":0}
+{"id":5,"t":[3]}
+{"id":5,"t":[4]}
+{"id":5,"done":"length","p":8,"c":2,"cached":0,"spec":0}
+{"id":7,"t":[3]}
+{"id":7,"t":[4]}
+{"id":7,"done":"length","p":8,"c":2,"cached":0,"spec":0}
+{"id":9,"t":[3]}
+{"id":9,"done":"length","p":2,"c":1,"cached":0,"spec":0}
+== bounds glm5f_server bounded (S8: 512-byte lines, 250-byte inbox)
+{"id":2,"done":"error: bad request: request line exceeds INFERD_MAX_LINE_MIB (0 MiB)","p":0,"c":0,"cached":0}
+{"id":4,"done":"ok","stats":{}}
+{"id":7,"done":"error: overloaded: the engine's request inbox is full (INFERD_INBOX_MIB)","p":0,"c":0,"cached":0}
+{"id":8,"done":"ok","stats":{}}
+{"id":9,"done":"error: overloaded: the engine's request inbox is full (INFERD_INBOX_MIB)","p":0,"c":0,"cached":0}
+{"id":10,"done":"error: bad request: unknown op","p":0,"c":0,"cached":0}
+{"id":6,"done":"cancelled","p":8,"c":0,"cached":0}
+{"id":1,"t":[3]}
+{"id":1,"t":[4]}
+{"id":1,"t":[5]}
+{"id":1,"done":"length","p":3,"c":3,"cached":0,"spec":0}
+{"id":5,"t":[3]}
+{"id":5,"t":[4]}
+{"id":5,"done":"length","p":8,"c":2,"cached":0,"spec":0}
+== bounds ds_server unbounded (before S8)
+{"id":4,"done":"ok","stats":{}}
+{"id":8,"done":"ok","stats":{}}
+{"id":10,"done":"error: bad request: unknown op","p":0,"c":0,"cached":0}
+{"id":6,"done":"cancelled","p":8,"c":0,"cached":0,"spec":0}
+{"id":1,"t":[3]}
+{"id":1,"t":[4]}
+{"id":1,"t":[5]}
+{"id":1,"done":"length","p":3,"c":3,"cached":0,"spec":0}
+{"id":2,"t":[3]}
+{"id":2,"t":[4]}
+{"id":2,"done":"length","p":300,"c":2,"cached":0,"spec":0}
+{"id":3,"t":[3]}
+{"id":3,"t":[4]}
+{"id":3,"done":"length","p":300,"c":2,"cached":0,"spec":0}
+{"id":5,"t":[3]}
+{"id":5,"t":[4]}
+{"id":5,"done":"length","p":8,"c":2,"cached":0,"spec":0}
+{"id":7,"t":[3]}
+{"id":7,"t":[4]}
+{"id":7,"done":"length","p":8,"c":2,"cached":0,"spec":0}
+{"id":9,"t":[3]}
+{"id":9,"done":"length","p":2,"c":1,"cached":0,"spec":0}
+== bounds ds_server bounded (S8: 512-byte lines, 250-byte inbox)
+{"id":2,"done":"error: bad request: request line exceeds INFERD_MAX_LINE_MIB (0 MiB)","p":0,"c":0,"cached":0}
+{"id":4,"done":"ok","stats":{}}
+{"id":7,"done":"error: overloaded: the engine's request inbox is full (INFERD_INBOX_MIB)","p":0,"c":0,"cached":0}
+{"id":8,"done":"ok","stats":{}}
+{"id":9,"done":"error: overloaded: the engine's request inbox is full (INFERD_INBOX_MIB)","p":0,"c":0,"cached":0}
+{"id":10,"done":"error: bad request: unknown op","p":0,"c":0,"cached":0}
+{"id":6,"done":"cancelled","p":8,"c":0,"cached":0,"spec":0}
+{"id":1,"t":[3]}
+{"id":1,"t":[4]}
+{"id":1,"t":[5]}
+{"id":1,"done":"length","p":3,"c":3,"cached":0,"spec":0}
+{"id":5,"t":[3]}
+{"id":5,"t":[4]}
+{"id":5,"done":"length","p":8,"c":2,"cached":0,"spec":0}

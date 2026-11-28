@@ -86,6 +86,16 @@ int main(int argc, char** argv) {
     // through srv::Engine: its slot choice (prefix reuse), the HY4_CLASS rounds and the slot bookkeeping on release.
     const size_t max_out = (size_t)knob::strict(KN::INFERD_OUT_MIB) << 20;
     const double out_stall = knob::strictf(KN::INFERD_OUT_STALL_S);
+    // Input bounds (R02; server.mm's since S7, this server's since srvloop S8): one request line (INFERD_MAX_LINE_MIB,
+    // default a max_ctx prompt, srv::default_line_mib) and the lines waiting for the loop (INFERD_INBOX_MIB). An oversized
+    // line is answered to the id at its tail, a "gen" that would overfill the inbox "error: overloaded" (srv::Conn).
+    srv::Bounds bounds;
+    bounds.name = "hy4_server";
+    {
+      const long long mib = srv::default_line_mib(cap);
+      bounds.max_line = (size_t)knob::strict(KN::INFERD_MAX_LINE_MIB, mib) << 20;
+      bounds.max_inbox = (size_t)knob::strict(KN::INFERD_INBOX_MIB, std::max<long long>(512, mib)) << 20;
+    }
     for (;;) {
       int fd = accept(ls, nullptr, nullptr);
       if (fd < 0) continue;
@@ -93,6 +103,7 @@ int main(int argc, char** argv) {
       long long last_pf = -1;
       srv::Engine e;
       e.d = &srv::kHy4, e.name = "hy4_server", e.V = m.V, e.cap = cap, e.max_running = max_running;
+      e.bounds = bounds;
       e.make = [] { return new Req; };
       e.destroy = [](srv::Stream* s) { delete static_cast<Req*>(s); };
       e.fed = [](const srv::Stream& s) { return (int)static_cast<const Req&>(s).fed.size(); };

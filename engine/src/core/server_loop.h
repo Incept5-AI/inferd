@@ -40,7 +40,7 @@ struct Engine {
   const Dialect* d = nullptr;
   const char* name = "";
   int V = 0, cap = 0, reserve = 0, max_running = 1;
-  Bounds bounds;  // the connection's input bounds (S7: server.mm's R02; the per-model servers bound nothing)
+  Bounds bounds;  // the connection's input bounds (R02: server.mm's since S7, the per-model servers' since S8)
   // op(line, tok): the engine answers a line itself (true): server.mm takes every line into its own request handling
   // (cancel, stats, vocab, ctx_* / session_*, gen into the Scheduler). false, or no hook: the loop parses it (parse_line,
   // control, parse_gen). A line the reader refused (In::reject) that the hook leaves is answered with error_line.
@@ -87,7 +87,15 @@ struct Engine {
 // One client: returns when it disconnects, stops reading its events, or sends a line that does not parse.
 inline void serve(Engine& e, int fd, size_t max_out, double stall_s) {
   const Dialect& d = *e.d;
-  Conn conn(fd, max_out, stall_s, e.bounds);
+  Bounds b = e.bounds;
+  if (!b.prep && !b.classify)  // text mode: a line that would overfill the inbox is a "gen" (refused) as parse_line says
+    b.classify = [dp = e.d](const std::string& text, In& m) {
+      Line l;
+      if (!parse_line(*dp, text, l)) return;  // does not parse: passes (the loop then drops the client, as before)
+      m.gen = l.op == "gen";
+      m.id = (uint64_t)l.id;
+    };
+  Conn conn(fd, max_out, stall_s, b);
   std::deque<Stream*> waiting;
   std::vector<Stream*> running;
   auto sink = [&](const std::string& s) { conn.push(s); };
