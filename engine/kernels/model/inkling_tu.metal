@@ -56,7 +56,7 @@ METAL_FUNC void tu_db(const device T* x, const device uint32_t* rmap, const devi
                       const uint4 desc, const int y_col, device T* y, const int N, const int K,
                       threadgroup typename Q::WT* Ws, const uint sgid, const uint lane, const float post, const bool scale) {
   using WT = typename Q::WT;
-  static_assert(G::kBK % kSK == 0, "whole 32-deep sub-steps");
+  static_assert(G::kBK == 64, "db runs 64-deep K steps");
   constexpr int BKP = G::kBK + 16 / sizeof(WT);
   constexpr int kTile = kBN * BKP;
   const int row_start = int(desc.x);
@@ -140,7 +140,7 @@ METAL_FUNC void tu_db(const device T* x, const device uint32_t* rmap, const devi
 // y[R, N] = x @ w[expert]^T over omg_tiles' list (x: the sorted rows [R, K], or with MAP the token rows through rmap).
 // BITS 4: NVFP4 (scales e4m3 per 16, gscale = the f32 per-expert amax [E]); 8: MXFP8 (scales e8m0 per 32; gscale unused).
 // Grid (N / 64, max tiles), threadgroup (32, 2, BM / 32). Requires N % 64 == 0, K % 64 == 0.
-template <int BM, int BITS, bool MAP, int BK = 64>
+template <int BM, int BITS, bool MAP>
 [[kernel]] void ink_tu_gqmm(const device bfloat16_t* x [[buffer(0)]], const device uint32_t* w [[buffer(1)]],
                             const device uint8_t* scales [[buffer(2)]], const device float* gscale [[buffer(3)]],
                             const device uint32_t* tiles [[buffer(4)]], const device uint32_t* tile_count [[buffer(5)]],
@@ -149,9 +149,9 @@ template <int BM, int BITS, bool MAP, int BK = 64>
                             uint sgid [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
   using T = bfloat16_t;
   using Q = metal::conditional_t<BITS == 4, ink_tu::Nv4X, ink_tu::Mx8X>;
-  using G = omlx_gqmm::Geo<BM, BK>;
+  using G = omlx_gqmm::Geo<BM, 64>;
   using WT = typename Q::WT;
-  constexpr int BKP = BK + 16 / sizeof(WT);
+  constexpr int BKP = 64 + 16 / sizeof(WT);
   threadgroup WT Ws[2 * omlx_gqmm::kBN * BKP];
   const int N = nk.x, K = nk.y;
   uint4 desc;
@@ -171,14 +171,6 @@ INK_TU_MM(32, 4, false, "") INK_TU_MM(32, 4, true, "_m") INK_TU_MM(32, 8, false,
 INK_TU_MM(64, 4, false, "") INK_TU_MM(64, 4, true, "_m") INK_TU_MM(64, 8, false, "") INK_TU_MM(64, 8, true, "_m")
 // 128: four row simdgroups; with few rows per expert the extra simdgroups only share the weight-tile dequantization
 INK_TU_MM(128, 4, false, "") INK_TU_MM(128, 4, true, "_m") INK_TU_MM(128, 8, false, "") INK_TU_MM(128, 8, true, "_m")
-// BK 96 (INK_TU_BK=96, NVFP4 only; K = 2304 and 1152 are multiples of 96): 24 / 12 K steps instead of 36 / 18. The
-// 16-deep fragments still accumulate in ascending K order, so the bits equal BK 64's.
-#define INK_TU_MK(bm, bits, map, mn, bk)                                                                            \
-  template [[host_name("ink_tu_gqmm_b" #bits "_bm" #bm "_k" #bk mn)]] [[kernel]] void ink_tu_gqmm<bm, bits, map, bk>( \
-      const device bfloat16_t*, const device uint32_t*, const device uint8_t*, const device float*,                    \
-      const device uint32_t*, const device uint32_t*, constant int2&, device bfloat16_t*, const device uint32_t*, uint3, \
-      uint, uint);
-INK_TU_MK(32, 4, false, "", 96) INK_TU_MK(32, 4, true, "_m", 96) INK_TU_MK(64, 4, false, "", 96) INK_TU_MK(64, 4, true, "_m", 96)
 // 32-row tile lists (omg_gather.metal instantiates 64 / 96 / 128)
 template [[host_name("ink_tu_tiles_32")]] [[kernel]] void omg_tiles<32>(const device int*, const device int*,
     device uint32_t*, device uint32_t*, device uint32_t*, constant int4&, uint, uint3, uint, uint);
