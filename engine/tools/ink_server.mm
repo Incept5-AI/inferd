@@ -27,6 +27,7 @@
 #include "../src/core/logits_proc.h"
 #include "../src/core/sampling.h"
 #include "../src/core/srv_proto.h"
+#include "../src/core/server_loop.h"
 #include "../src/ops/linear.h"
 #include "../src/models/inkling/model.h"
 #include "../src/models/inkling/dspark.h"
@@ -142,10 +143,8 @@ int main(int argc, char** argv) {
       // first-token time. The main server (tools/server.mm) already reads on its own thread.
       // (S2: the reader thread and the non-blocking event queue are srv::Conn, src/core/srv_proto.h; a client that stops
       // reading is dropped: INFERD_OUT_MIB / INFERD_OUT_STALL_S.)
-      srv::Conn conn(fd, (size_t)knob::strict(KN::INFERD_OUT_MIB) << 20, knob::strictf(KN::INFERD_OUT_STALL_S));
-      std::deque<Req*> waiting;
-      std::vector<Req*> running;
-      bool alive = true;
+      const size_t max_out = (size_t)knob::strict(KN::INFERD_OUT_MIB) << 20;
+      const double out_stall = knob::strictf(KN::INFERD_OUT_STALL_S);
       uint64_t steps = 0;
       double tdraft = 0;  // the last drafter pass (priced into the drafted rounds' time)
       // Server-wide acceptance prior (22 Nov): a new request starts from the pooled per-draft rate and re-probe interval
@@ -166,88 +165,85 @@ int main(int argc, char** argv) {
       // (IDEAS #98). MTLBuffer.contents is an inner-pointer method, so ARC retain-autoreleases the buffer on every
       // BufRef::ptr call the loop makes (set_step, picks, logits); in main's pool those entries were never drained.
       static const bool loop_pool = knob::on(KN::INK_LOOP_POOL, true);
-      while (alive) {
+      // The request loop is srv::serve (src/core/server_loop.h, S6): input / output, parsing, control ops, cancels,
+      // admission order, stop / length / context end, done and cancel lines. This server supplies the model side through
+      // srv::Engine: its slot choice (prefix / snapshot resume), the rounds (row classes, GPU picks, DSpark verify and
+      // drafting, the jstop trim), the per-request statistics on finishing and the slot bookkeeping on release.
+      srv::Engine e;
+      e.d = &srv::kInk, e.name = "ink_server", e.V = m.cfg.Vu, e.cap = cap, e.reserve = ink_reserve, e.max_running = max_running;
+      e.make = [] { return new Req; };
+      e.destroy = [](srv::Stream* s) { delete static_cast<Req*>(s); };
+      e.fed = [](const srv::Stream& s) { return (int)static_cast<const Req&>(s).fed.size(); };
+      e.next = [](srv::Stream& s, int t) { static_cast<Req&>(s).next = t; };
+      e.spec = [](const srv::Stream& s) { return static_cast<const Req&>(s).spec; };
+      e.iter = [&](const std::function<void()>& body) {
         void* loop_ctx = loop_pool ? objc_autoreleasePoolPush() : nullptr;
         struct PoolPop { void* c; ~PoolPop() { if (c) objc_autoreleasePoolPop(c); } } pool_pop{loop_ctx};
-        // Send the queued events, then take whatever lines arrived (block only when idle).
-        if (!conn.flush("ink_server")) { alive = false; break; }
-        std::deque<std::string> lines;
-        if (!conn.take(lines, waiting.empty() && running.empty())) { alive = false; break; }
-        // Request lines (src/core/srv_proto.h, dialect srv::kInk): control ops answered there; a "gen" is parsed,
-        // honoured or refused (IDEAS #97: every sampling field serve.py forwards; context), never dropped. An
-        // unparseable line drops the client.
-        auto sink = [&](const std::string& s) { conn.push(s); };
-        for (auto& line : lines) {
-          if (line.empty()) continue;
-          srv::Line l;
-          if (!srv::parse_line(srv::kInk, line, l)) { alive = false; break; }
-          if (srv::control(srv::kInk, l, sink, running, waiting) == srv::Op::done) continue;
-          Req* r = new Req;
-          if (!srv::parse_gen(srv::kInk, l, *r, m.cfg.Vu, cap, sink, ink_reserve)) { delete r; continue; }
-          const long long id = r->id;
-          r->t_arrive = now();
-          if (trace) fprintf(stderr, "TR %.1f arrive %lld p=%zu\n", (r->t_arrive - tz) * 1e3, id, r->prompt.size());
-          waiting.push_back(r);
+        body();
+      };
+      e.arrived = [&](srv::Stream& st) {
+        Req* r = &static_cast<Req&>(st);
+        const long long id = r->id;
+        r->t_arrive = now();
+        if (trace) fprintf(stderr, "TR %.1f arrive %lld p=%zu\n", (r->t_arrive - tz) * 1e3, id, r->prompt.size());
+      };
+      // Admission: the longest cached slot whose tokens the prompt extends; else a free slot (LRU).
+      e.admit = [&](srv::Stream& st, const srv::Tok&) {
+        Req* r = &static_cast<Req&>(st);
+        int best = -1, best_len = 0, lru = -1;
+        bool best_snap = false, exact = false;
+        for (int s = 0; s < nslot; s++) {
+          if (slots[s].owner != -1) continue;
+          // the same prompt again (ctxbench --prime, a retried request): the snapshot plus its last row's logits
+          const auto& sn0 = slots[s].snap;
+          if (!exact && sn0.size() == r->prompt.size() && !slots[s].snaplg.empty() && sn0 == r->prompt &&
+              (int)slots[s].toks.size() - (int)sn0.size() + 8 < m.ring_cap - m.cfg.window) {
+            best = s; best_len = (int)sn0.size(); best_snap = true; exact = true;
+          }
+          if (exact) continue;
+          const auto& t = slots[s].toks;
+          if (!t.empty() && t.size() < r->prompt.size() && (int)t.size() > best_len &&
+              std::equal(t.begin(), t.end(), r->prompt.begin())) { best = s; best_len = (int)t.size(); best_snap = false; }
+          // the snapshot: valid while the sliding rings still hold its last window (tokens fed after it, verify rows
+          // included, stay under ring_cap - window)
+          const auto& sn = slots[s].snap;
+          if (!sn.empty() && sn.size() < r->prompt.size() && (int)sn.size() > best_len &&
+              (int)t.size() - (int)sn.size() + 8 < m.ring_cap - m.cfg.window &&
+              std::equal(sn.begin(), sn.end(), r->prompt.begin())) { best = s; best_len = (int)sn.size(); best_snap = true; }
+          if (lru < 0 || slots[s].used < slots[lru].used) lru = s;
         }
-        if (!alive) break;
-        // Admission: the longest cached slot whose tokens the prompt extends; else a free slot (LRU).
-        srv::reap_waiting(srv::kInk, waiting, sink, [](Req* r) { delete r; });  // a cancel before admission is answered
-        while (!waiting.empty() && (int)running.size() < max_running) {
-          Req* r = waiting.front();
-          if (r->cancelled) { waiting.pop_front(); delete r; continue; }
-          int best = -1, best_len = 0, lru = -1;
-          bool best_snap = false, exact = false;
-          for (int s = 0; s < nslot; s++) {
-            if (slots[s].owner != -1) continue;
-            // the same prompt again (ctxbench --prime, a retried request): the snapshot plus its last row's logits
-            const auto& sn0 = slots[s].snap;
-            if (!exact && sn0.size() == r->prompt.size() && !slots[s].snaplg.empty() && sn0 == r->prompt &&
-                (int)slots[s].toks.size() - (int)sn0.size() + 8 < m.ring_cap - m.cfg.window) {
-              best = s; best_len = (int)sn0.size(); best_snap = true; exact = true;
+        if (best < 0 && lru < 0) return false;  // no free slot: it waits
+        if (best < 0)  // say when a usable prefix was lost to the ring (a reply longer than INK_RING_REPLY)
+          for (int s2 = 0; s2 < nslot; s2++) {
+            const auto& sn = slots[s2].snap;
+            if (slots[s2].owner == -1 && !sn.empty() && sn.size() < r->prompt.size() && std::equal(sn.begin(), sn.end(), r->prompt.begin())) {
+              fprintf(stderr, "ink_server: req %lld re-prefills %zu cached tokens: %zu tokens were written after the snapshot, the rings keep %d (INK_RING_REPLY)\n",
+                      r->id, sn.size(), slots[s2].toks.size() - sn.size(), m.ring_cap - m.cfg.window - 8);
+              break;
             }
-            if (exact) continue;
-            const auto& t = slots[s].toks;
-            if (!t.empty() && t.size() < r->prompt.size() && (int)t.size() > best_len &&
-                std::equal(t.begin(), t.end(), r->prompt.begin())) { best = s; best_len = (int)t.size(); best_snap = false; }
-            // the snapshot: valid while the sliding rings still hold its last window (tokens fed after it, verify rows
-            // included, stay under ring_cap - window)
-            const auto& sn = slots[s].snap;
-            if (!sn.empty() && sn.size() < r->prompt.size() && (int)sn.size() > best_len &&
-                (int)t.size() - (int)sn.size() + 8 < m.ring_cap - m.cfg.window &&
-                std::equal(sn.begin(), sn.end(), r->prompt.begin())) { best = s; best_len = (int)sn.size(); best_snap = true; }
-            if (lru < 0 || slots[s].used < slots[lru].used) lru = s;
           }
-          if (best < 0 && lru < 0) break;
-          if (best < 0)  // say when a usable prefix was lost to the ring (a reply longer than INK_RING_REPLY)
-            for (int s2 = 0; s2 < nslot; s2++) {
-              const auto& sn = slots[s2].snap;
-              if (slots[s2].owner == -1 && !sn.empty() && sn.size() < r->prompt.size() && std::equal(sn.begin(), sn.end(), r->prompt.begin())) {
-                fprintf(stderr, "ink_server: req %lld re-prefills %zu cached tokens: %zu tokens were written after the snapshot, the rings keep %d (INK_RING_REPLY)\n",
-                        r->id, sn.size(), slots[s2].toks.size() - sn.size(), m.ring_cap - m.cfg.window - 8);
-                break;
-              }
-            }
-          const int s = best >= 0 ? best : lru;
-          slots[s].owner = r->id;
-          r->slot = s;
-          if (best < 0) m.drop_commits(s);  // a finished request's last verify: its state is replaced
-          if (best >= 0 && best_snap) {
-            m.drop_commits(s);
-            m.load_slot_state(s, slots[s].snapst);
-            if (dr) dr->load_slot(s, slots[s].snapdr);
-            slots[s].toks = slots[s].snap;
-          }
-          if (exact) r->pre_logits = slots[s].snaplg;
-          if (best >= 0) { r->fed = slots[s].toks; r->cached = best_len; }
-          else {
-            r->fed.clear(); m.zero_slot(s); slots[s].toks.clear(); slots[s].snap.clear();
-            if (dr) dr->reset_slot(s);
-          }
-          if (trace) fprintf(stderr, "TR %.1f admit %lld slot=%d cached=%d%s\n", (now() - tz) * 1e3, r->id, s, r->cached, exact ? " exact" : "");
-          waiting.pop_front();
-          running.push_back(r);
+        const int s = best >= 0 ? best : lru;
+        slots[s].owner = r->id;
+        r->slot = s;
+        if (best < 0) m.drop_commits(s);  // a finished request's last verify: its state is replaced
+        if (best >= 0 && best_snap) {
+          m.drop_commits(s);
+          m.load_slot_state(s, slots[s].snapst);
+          if (dr) dr->load_slot(s, slots[s].snapdr);
+          slots[s].toks = slots[s].snap;
         }
-        if (running.empty()) continue;
+        if (exact) r->pre_logits = slots[s].snaplg;
+        if (best >= 0) { r->fed = slots[s].toks; r->cached = best_len; }
+        else {
+          r->fed.clear(); m.zero_slot(s); slots[s].toks.clear(); slots[s].snap.clear();
+          if (dr) dr->reset_slot(s);
+        }
+        if (trace) fprintf(stderr, "TR %.1f admit %lld slot=%d cached=%d%s\n", (now() - tz) * 1e3, r->id, s, r->cached, exact ? " exact" : "");
+        return true;
+      };
+      e.round = [&](std::vector<srv::Stream*>& streams, const srv::Tok& tok) {
+        std::vector<Req*> running;
+        for (srv::Stream* x : streams) running.push_back(static_cast<Req*>(x));
         // One step: every decoding request's token, then prefill chunks up to pf_rows.
         // Row-class sequences first (decode rows, verify blocks, prompt tails of <= 8 rows), then the prefill chunks:
         // the model routes each class as it would in a step of its own (model.h linc), so a decode row computes the same
@@ -414,20 +410,19 @@ int main(int argc, char** argv) {
             emit.push_back(!pk[i].empty() ? pk[i][0] : sample(lg[i], *r));
             if (dr && was_dec && r->plain_greedy()) { r->dep.update(0, 0, tstep); r->t_plain += tstep; r->n_plain++; }
           }
-          std::string why;
           int t = -1;
           int jstop = -1;
           if (bad_pick[i]) {  // IDEAS #89: a non-finite logits row ends its request; it never becomes a token
             fprintf(stderr, "ink_server: req %lld: non-finite logits, request ended\n", r->id);
-            why = "error: non-finite logits"; emit.clear();
+            emit.clear();
+            tok.end(*r, "error: non-finite logits");
           }
           for (int j = 0; j < (int)emit.size(); j++) {
             t = emit[j];
             // logprobs: row j of this request's logits (a logprobs request is never drafted: k = 0)
             const float* row = lg[i].size() >= (size_t)(j + 1) * Vu ? lg[i].data() + (size_t)j * Vu : nullptr;
-            // stop id, token event, max_tokens or the context end (src/core/srv_proto.h)
-            why = srv::take_token(srv::kInk, *r, t, row, Vu, srv::at_context_end(srv::kInk, (int)r->fed.size(), cap, ink_reserve), sink);
-            if (!why.empty()) { jstop = j; break; }
+            // stop id, token event, max_tokens or the context end, the done line (srv::serve's tok, src/core/server_loop.h)
+            if (!tok.put(*r, t, row, Vu)) { jstop = j; break; }
           }
           // A drafted round that ends the request keeps only the rows a plain decode would have fed: next and the
           // drafts before the stopping token (jstop + 1 of a + 1). The slot's tokens then end where the reply does, so
@@ -437,38 +432,17 @@ int main(int argc, char** argv) {
             r->fed.resize(r->fed.size() - (a - jstop));
             m.set_commit_keep(W[i].slot, jstop + 1);
           }
-          if (why.empty()) {
-            r->next = t;
-            r->drafts.clear();
-            if (dr && r->plain_greedy()) to_draft.push_back(r);
-            continue;
-          }
-          const std::string done = srv::done_line(srv::kInk, *r, why, r->spec);
-          if (dr && (r->rounds || r->n_plain))
-            fprintf(stderr, "ink_server: req %lld: %d drafted rounds, %.2f of %.2f drafts accepted (%.1f ms per round incl. draft %.1f), "
-                    "%d plain steps (%.1f ms)\n", r->id, r->rounds, r->rounds ? (double)r->spec / r->rounds : 0.,
-                    r->rounds ? (double)r->drafted / r->rounds : 0., r->rounds ? r->t_verify / r->rounds * 1e3 : 0., tdraft * 1e3,
-                    r->n_plain, r->n_plain ? r->t_plain / r->n_plain * 1e3 : 0.);
-          if (dr && r->rounds) {
-            std::string ds = "ink_server: req " + std::to_string(r->id) + " depth[";
-            for (int j = 1; j < 8 && r->dtot[j]; j++) ds += (j > 1 ? "," : "") + std::string("d") + std::to_string(j) + "=" + std::to_string(r->dh[j]) + "/" + std::to_string(r->dtot[j]);
-            fprintf(stderr, "%s]\n", ds.c_str());
-          }
-          if (dr && prior_on && r->dep.pt > 0) {  // fold this request's pooled acceptance into the server's prior
-            pr_h = pr_t > 0 ? 0.5 * pr_h + 0.5 * r->dep.ph : r->dep.ph;
-            pr_t = pr_t > 0 ? 0.5 * pr_t + 0.5 * r->dep.pt : r->dep.pt;
-            pr_every = r->dep.probe_every;
-          }
-          conn.push(done);
-          r->cancelled = true;  // finished: released below
-          r->next = -2;
+          if (r->ended) continue;  // its done line went out (the statistics: e.finished)
+          r->next = t;
+          r->drafts.clear();
+          if (dr && r->plain_greedy()) to_draft.push_back(r);
         }
         // drafts for the next step (one drafter pass for every greedy decoding request; depth chosen per request)
         if (!to_draft.empty()) {
           std::vector<int> an, ps, sl;
           int kmax = 0, ndec = 0;
           std::vector<int> kk;
-          bool pf_next = !waiting.empty() && (int)running.size() < max_running;
+          bool pf_next = tok.waiting > 0 && (int)running.size() < max_running;
           for (auto* r : running) {
             ndec += !r->cancelled && r->decoding;
             pf_next |= !r->cancelled && !r->decoding;
@@ -515,21 +489,41 @@ int main(int argc, char** argv) {
             for (size_t j = 0; j < who_d.size(); j++) to_draft[who_d[j]]->drafts.assign(out[j].begin(), out[j].begin() + kk[who_d[j]]);
           }
         }
-        for (size_t i = 0; i < running.size();) {
-          Req* r = running[i];
-          if (!r->cancelled) { i++; continue; }
-          if (r->next != -2) conn.push(srv::cancel_line(srv::kInk, *r));  // a real cancel: tell the client
-          slots[r->slot].owner = -1;
-          slots[r->slot].toks = r->fed;
-          slots[r->slot].used = now();
-          running.erase(running.begin() + i);
-          delete r;
+      };
+      e.finished = [&](srv::Stream& st) {
+        Req* r = &static_cast<Req&>(st);
+        if (dr && (r->rounds || r->n_plain))
+          fprintf(stderr, "ink_server: req %lld: %d drafted rounds, %.2f of %.2f drafts accepted (%.1f ms per round incl. draft %.1f), "
+                  "%d plain steps (%.1f ms)\n", r->id, r->rounds, r->rounds ? (double)r->spec / r->rounds : 0.,
+                  r->rounds ? (double)r->drafted / r->rounds : 0., r->rounds ? r->t_verify / r->rounds * 1e3 : 0., tdraft * 1e3,
+                  r->n_plain, r->n_plain ? r->t_plain / r->n_plain * 1e3 : 0.);
+        if (dr && r->rounds) {
+          std::string ds = "ink_server: req " + std::to_string(r->id) + " depth[";
+          for (int j = 1; j < 8 && r->dtot[j]; j++) ds += (j > 1 ? "," : "") + std::string("d") + std::to_string(j) + "=" + std::to_string(r->dh[j]) + "/" + std::to_string(r->dtot[j]);
+          fprintf(stderr, "%s]\n", ds.c_str());
         }
-      }
-      for (auto* r : running) { slots[r->slot].owner = -1; slots[r->slot].toks.clear(); delete r; }
-      for (auto* r : waiting) delete r;
-      fprintf(stderr, "ink_server: client gone after %llu steps; %.3f GiB allocated, footprint %.3f GiB\n", (unsigned long long)steps,
-              g.dev.currentAllocatedSize / 1073741824.0, footprint_gib());
+        if (dr && prior_on && r->dep.pt > 0) {  // fold this request's pooled acceptance into the server's prior
+          pr_h = pr_t > 0 ? 0.5 * pr_h + 0.5 * r->dep.ph : r->dep.ph;
+          pr_t = pr_t > 0 ? 0.5 * pr_t + 0.5 * r->dep.pt : r->dep.pt;
+          pr_every = r->dep.probe_every;
+        }
+        r->cancelled = true;  // finished (the old marker): the rest of this round skips it; released after the round
+      };
+      e.release = [&](srv::Stream& st) {
+        Req* r = &static_cast<Req&>(st);
+        slots[r->slot].owner = -1;
+        slots[r->slot].toks = r->fed;
+        slots[r->slot].used = now();
+      };
+      e.drop = [&](srv::Stream& st) {  // the client went away: the slot's tokens are not kept
+        Req* r = &static_cast<Req&>(st);
+        slots[r->slot].owner = -1; slots[r->slot].toks.clear();
+      };
+      e.gone = [&] {
+        fprintf(stderr, "ink_server: client gone after %llu steps; %.3f GiB allocated, footprint %.3f GiB\n", (unsigned long long)steps,
+                g.dev.currentAllocatedSize / 1073741824.0, footprint_gib());
+      };
+      srv::serve(e, fd, max_out, out_stall);
     }
   }
   return 0;
