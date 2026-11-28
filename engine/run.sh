@@ -31,6 +31,10 @@
 #                               by path gets the flash-next sizing (28 Nov: it got the 27B's 140 GiB / 192 snapshots,
 #                               273.6 GiB of 224.0 under exact, and every request failed).
 # A release tarball (tools/package.sh) carries build/BUILD-INFO: any start refuses a build for another macOS major.
+#                [--quant keep|a8|a4]  LOAD_QUANT for this start: a bf16 / HF / GGUF checkpoint quantised at load to MLX
+#                               affine 8 / 4-bit (LOSSY, named, in no preset; keep = the checkpoint's own format)
+#   run.sh plan <model dir|file.gguf> [--machine this|m6|m5pro|studio] [--agents N]   the dry-run start-up table:
+#                               build/load_plan (headers only: GiB, start-up cold / cached, fit, KV headroom per --quant)
 #   run.sh models [--exact]        where each model name resolves (as install.sh --list)
 #   run.sh [port=8300] [max_running=64] [step_tokens=2048] [kv_gib=96] [snapshots=96] [max_ctx=131072]   start
 #   run.sh stop [port=8300]     stop exactly what run.sh started on that port (pid files: SIGTERM, wait up to
@@ -273,6 +277,12 @@ if [[ ${1:-} == models ]]; then
   source tools/models.zsh || die "tools/models.zsh is missing"
   models_list
   exit 0
+elif [[ ${1:-} == plan ]]; then
+  (( $# >= 2 )) || die "usage: run.sh plan <model dir|file.gguf> [--machine this|m6|m5pro|studio] [--agents N]"
+  [[ -x build/load_plan ]] || die "build/load_plan is missing (./build.sh)"
+  shift
+  m=$1; shift; [[ $m == '~'/* ]] && m="$HOME/${m#'~'/}"; [[ $m == /* ]] || m=${${:-$ORIG_PWD/$m}:a}
+  exec build/load_plan "$m" "$@"
 elif [[ ${1:-} == (stop|status|clean) ]]; then
   CMD=$1
   (( $# <= 2 )) || die "usage: run.sh $CMD [port]"
@@ -291,13 +301,15 @@ elif [[ ${1:-} == start ]]; then
       --equivalent) INFERD_EQUIVALENT=1; shift; continue ;;
       --exact) INFERD_EQUIVALENT=0; shift; continue ;;
       --over-budget) INFERD_OVER_BUDGET=1; shift; continue ;;
-      --model|--draft|--port|--agents|--agent-context|--context|--kv|--snapshots|--spill) ;;
+      --model|--draft|--port|--agents|--agent-context|--context|--kv|--snapshots|--spill|--quant) ;;
       *) die "start: unknown option '$1' (run.sh --help)" ;;
     esac
     (( $# >= 2 )) && [[ -n $2 ]] || die "start: $1 needs a value"
     case $1 in
       --model) o_model=$2 ;; --draft) o_draft=$2 ;; --port) o_port=$2 ;; --agents) o_agents=$2 ;;
       --context) o_ctx=$2 ;; --kv) o_kv=$2 ;; --snapshots) o_snaps=$2 ;; --spill) o_spill=$2 ;; --agent-context) o_actx=$2 ;;
+      --quant) case $2 in keep) export LOAD_QUANT=0 ;; a8|8) export LOAD_QUANT=8 ;; a4|4) export LOAD_QUANT=4 ;;
+                 *) die "start: --quant keep|a8|a4 (got '$2')" ;; esac ;;
     esac
     shift 2
   done
