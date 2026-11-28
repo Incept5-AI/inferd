@@ -1,6 +1,6 @@
 # inferd knobs
 
-Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 623 knobs: 67 same-bits, 111 bit-changing, 211 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 102 experimental, 132 tooling.
+Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 637 knobs: 67 same-bits, 115 bit-changing, 219 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 102 experimental, 134 tooling.
 
 Values are those after the preset layer and before any model rule; `*` = the default has a model / machine / launch rule (see the doc). `--knobs` (or `INFERD_KNOBS=1`) prints the same table from a binary; `--print-config` prints the values a loaded server resolved.
 
@@ -18,10 +18,11 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `MOE_QA8` | 0 | 0 | 1 | 0 | bit-changing | qwen moe, flash-next | OPT-IN: int8 activations for routed experts (QA8G) from MOE_QA8_MIN rows (needs QA8 on). Cost: 35B dKL +0.0004 / +0.0019, not significant (Studio P0) |
 | `ANE_UNITS` | 0 | 0 | -1 | -2 | bit-changing | qwen dense | OPT-IN since 21 Nov: FFN units split onto the Neural Engine during prefill (fp16 there, rotated W8A8): N units, -2 = the `ane` preset's rule (27B: 32 on <= 12-core NAX GPUs, else 0), -1 = the old machine rule (26 on M4 /... |
 | `INK_W8` | 0 | 2 | 0* | 0 | bit-changing | inkling | Inkling 2 Mini: 8-bit copies (symmetric int8, half scale per 64) for decode / verify steps: 1 attention projections, 2 head, 3 both. M6 B=1 2k decode 23.4 -> 25.0 tok/s with 2 (`fast`), 30.9 with 3 (16k 21.4 -> 22.7 / 27... |
+| `DS_REPLAY` | 0 | 1 | 0* | 0 | bit-changing | deepseek | DeepSeek V4.1: decoder SWA bounded replay (arXiv 2609.19969 sec. 3.2.2; Pico CED), in `fast`: with DS_CONE, a prompt end that adds >= N rows (1 = the window, 128) runs the decoder half (layers 20..39) on its last N rows ... |
 | `FN_ATTN_P16` | 0 | 0 | 1 | 0 | bit-changing | flash-next | Flash-Next attn_fn (decode / verify rows, QSA tiles): bf16 P instead of the hi/lo split (PPrec HiLo, the exact default since 22 Nov); on in `legacy` |
 | `FN_ROUTER_BF16` | 0 | 0 | 1 | 0 | bit-changing | flash-next | Flash-Next prefill (>= FN_ROUTER_GEMM rows): bf16 router logits (the bf16 GEMM) instead of fp32 (split-K GEMM, fp32 out, as decode); on in `legacy` |
 
-## correctness (111)
+## correctness (115)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -42,6 +43,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `ANE_A8D` | bit-changing | qwen dense | 0 | 0 | 0 | 0 | ANE split: int8 activations for down too (overflows on the laptop) |
 | `Q4_NATIVE56` | bit-changing | all | 0 | 0 | 0 | 0 | mixed-width linears: keep native 5/6 bits instead of widening to 8 (both exact) |
 | `QSA` | bit-changing | flash-next | 1 | 1 | 1 | 1 | Flash-Next QSA sparse-attention indexer (0: every attention layer dense) |
+| `LOAD_QUANT` | bit-changing | all | 0 | 0 | 0 | 0 | OPT-IN, LOSSY vs the checkpoint, in no preset (loaders lane 28 Nov): quantise every bf16 linear / embedding of the text model at load to MLX affine at this many bits, group 64 (4 or 8; 2, 3, 5, 6 load through the mixed-width path), with MLX's own rule (src/formats/affine.h: the bytes mlx_vlm's conve... |
 | `INK_W8` | bit-changing | inkling | 0* | 0 | 2 | 0* | Inkling 2 Mini: 8-bit copies (symmetric int8, half scale per 64) for decode / verify steps: 1 attention projections, 2 head, 3 both. M6 B=1 2k decode 23.4 -> 25.0 tok/s with 2 (`fast`), 30.9 with 3 (16k 21.4 -> 22.7 / 27.6). Cost on ink1400 (paired vs exact): head dKL +0.00003 [+0.00001, +0.00005] (... |
 | `INK_CLASS` | bit-changing | inkling | 1 | 1 | 1 | 1 | Inkling 2 Mini: route linears per row class (the leading decode / verify rows of a step on the row kernels, a prefill chunk on its GEMM), so a decode row beside another request's chunk computes what it computes alone; 0 = the old whole-step route by total rows (served replies then depend on arrival ... |
 | `INK_PF_PLAN` | bit-changing | inkling | 1 | 1 | 1 | 1 | ink_server: a request's prefill chunks are min(left, prefill_rows) rows whatever else shares the step; 0 = the old rule (a chunk shrinks to the step's leftover rows, so chunk boundaries depend on the other requests). Read in tools/ink_server.mm |
@@ -49,6 +51,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `INK_ATTN` | bit-changing | inkling | - | - | - | - | Inkling 2 Mini prefill attention: unset = the NAX tiles on GPUs with neural accelerators; "tile" = the f32 simdgroup tiles (other bits). Read in models/inkling/model.h |
 | `INK_QHL` | bit-changing | inkling | 1 | 1 | 1 | 1 | Inkling 2 Mini NAX prefill attention: 1 = q split into high + low bf16 halves (the f32 q's bits); 0 = rounds q to bf16 (the approximation, +5% prefill; not in any preset; max logit error 0.54 on the 8k check). Read in models/inkling/model.h |
 | `INK_HEAD_NAX` | bit-changing | inkling | 1 | 1 | 1 | 1 | Inkling 2 Mini: the head of row-class rows past INK_ROWK on the NAX bf16 GEMM with an f32 destination (kernels/model/inkling_head.metal), as those rows' linears are; 0 = the fixed-order ink_mv16 head at every row count. Same operands, f32 sums in another order: ink_test headcmp on the real checkpoin... |
+| `INK_TU` | bit-changing | inkling | 0* | 0* | 0* | 0* | Inkling 2 Mini: the routed experts of every row-class step (decode rows, verify blocks, a prompt's last <= 8 rows) on the tensor units, sorted by expert (kernels/model/inkling_tu.metal: oMLX's gather_db tiles, plan pinned by INK_TU_BM), instead of the grouped GEMV ink_ggv. Exact weights (NVFP4 bf16(... |
 | `INK_GGV` | bit-changing | inkling | 42 | 42 | 42 | 42 | Inkling 2 Mini routed experts on row-class steps: NSG * 10 + IT of the grouped expert GEMV (ink_ggv); 0 = MLX's per-pair gathered qmv (other bits). Read in models/inkling/model.h |
 | `INK_GGV_CV` | bit-changing | inkling | 16 | 16 | 16 | 16 | Inkling 2 Mini grouped expert GEMV: values per lane chunk, 16 or 8 (8 = MLX's lane shape: other bits, no faster). Read in models/inkling/model.h |
 | `INK_DSPARK` | bit-changing | inkling | 0 | 0 | 0 | 0 | ink_server: draft with the checkpoint's DSpark head (mtp.safetensors) and verify on the target (drafted == plain). Read in tools/ink_server.mm |
@@ -73,6 +76,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `DS_A8` | bit-changing | deepseek | 0 | 0 | 0 | 0 | OPT-IN, DeepSeek V4.1: int8-activation expert GEMMs from this many rows (0 off; measured at 256). Cost: KL level with exact on the 7-position P0 set (9.3e-4 vs 9.9e-4 mean, one prompt); gain: served prefill +11-13% (with DS_A8D) |
 | `DS_A8D` | bit-changing | deepseek | 0 | 0 | 0 | 0 | OPT-IN, DeepSeek V4.1: int8 activations for the down projection too, from this many rows (measured at 256 with DS_A8) |
 | `DS_CED` | bit-changing | deepseek | 0 | 0 | 0 | 0 | DeepSeek V4.1: compressed-cache prefill (CED; never cacheable). A separate named option: not in `fast` |
+| `DS_REPLAY` | bit-changing | deepseek | 0* | 0 | 1 | 0* | DeepSeek V4.1: decoder SWA bounded replay (arXiv 2609.19969 sec. 3.2.2; Pico CED), in `fast`: with DS_CONE, a prompt end that adds >= N rows (1 = the window, 128) runs the decoder half (layers 20..39) on its last N rows only, each decoder layer's window cut at the replay start; shorter turns continu... |
 | `DS_ATTN_NAX` | bit-changing | deepseek | 0 | 0 | 0 | 0 | OPT-IN since 21 Nov (was 16): DeepSeek V4.1 NAX sparse attention (fp16 P) from this many rows (0 off). Cost not measured (PLAN §4 #15) |
 | `DS_ATTN_PLO` | bit-changing | deepseek | 0 | 0 | 0 | 0 | DeepSeek V4.1: hi/lo split of P in the NAX attention (closer to fp32) |
 | `DS_LMQA` | bit-changing | deepseek | 16 | 16 | 16 | 16 | DeepSeek V4.1: sequences with at most this many rows in a step attend through ops::LatentMqaDecode (split-K fp32, deterministic; window read in place); 0 = ds_attn3 |
@@ -114,6 +118,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `G5_TOPK_ML` | bit-changing | glm5f | 1 | 1 | 1 | 1 | GLM-5.3-Flash: top-512 select of steps < 64 rows on LatentMqaDecode in 3 multi-threadgroup launches (per-chunk radix histograms, then each chunk emits its windows of the ascending key list; no mask, no rescan; identical selection and list) (refactor P19i); 0 = g5s_idx_top2 + g5_lmqa_keys |
 | `DS_CLASS` | bit-changing | deepseek | 1 | 1 | 1 | 1 | DeepSeek server (IDEAS #76): no mixed steps. A step holds either every decode row or ONE request's prompt chunk (requests take turns), cut where it is cut when the request is alone, so a reply does not depend on who else is being served; 0 = decode rows and prompt chunks share a step (the old rule: ... |
 | `DS_CLASS_PACK` | bit-changing | deepseek | 1 | 1 | 1 | 1 | DeepSeek server with DS_CLASS: a prompt-chunk step also takes other prefilling requests' chunks, in turn order, each cut as when its request is alone, each > max(32, DS_GATHER_ROWS) = 64 rows (alone, a chunk of <= 64 rows runs the routed experts on the gather GEMVs; packed it would run the expert GE... |
+| `FN_GDN_PIPE` | bit-changing | flash-next | 0 | 0 | 0 | 0 | Flash-Next prefill (FN_GDN_PF steps): the Gated DeltaNet recurrence on oMLX 0.8.2's software-pipelined blocked-sequential kernel (kernels/model/gdn_pipe.metal: 8 lanes per value row, 12-token blocks). Same per-step fp32 math as gdn_step_r, another summation order of the two dots: output bits differ ... |
 | `GLM_LMQA` | bit-changing | glm53 | 64 | 64 | 64 | 64 | GLM-5.3: decode attention (steps < GLM_SMLA_ROWS rows) on LatentMqaDecode with chunks of this many keys (multiple of 16; 0 = glm_attn_mma split + combine). glm53-decode lane |
 | `GLM_ROUTE_FUSE` | bit-changing | glm53 | 2 | 2 | 2 | 2 | GLM-5.3 decode steps (<= 8 rows): 1 = router GEMV one row per threadgroup (moe_router16's arithmetic) + routing and plan in one launch; 2 = the same with the router split over K into 8 simdgroups (exact class, a different summation order). glm53-decode lane |
 | `GLM_DN_PAR` | bit-changing | glm53 | 2 | 2 | 2 | 2 | GLM-5.3 decode MoE down + combine: 1 = glm_dn_par (every slot in parallel, moe_dn2's expressions; NOT byte-identical: fast-math contraction differs, 1-5 outputs in 1e4); 2 = glm_dn_rows (each weight row read by a whole simdgroup in 32-byte lane loads; exact class, a different summation order). glm53... |
@@ -132,16 +137,20 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `LMQA_PF_MIN` | bit-changing | hy4 | 1073741824 | 1073741824 | 1073741824 | 1073741824 | LatentMqaDecode: rows from which LMQA_PF_C / LMQA_PF_NAX / LMQA_PF_HG apply (test arms; default off) |
 | `LMQA_PF_C` | bit-changing | hy4 | 0 | 0 | 0 | 0 | LatentMqaDecode: key chunk of prefill-sized steps (0 = the shape's chunk) |
 | `LMQA_PF_NAX` | bit-changing | hy4 | 0 | 0 | 0 | 0 | LatentMqaDecode: the NAX path on prefill-sized steps |
-| `FN_LOOKAHEAD` | bit-changing | flash-next | 0 | 0 | 0 | 0 | Flash-Next on Metal (fn-look): X1_PICK=1 + X1_LOOK=1, the GPU pick ring and lookahead for greedy no-grammar decode rows (no drafter); the same picks and bits; 0 = wait for every step |
+| `FN_LOOKAHEAD` | bit-changing | flash-next | 1* | 1* | 1* | 1* | Flash-Next on Metal (fn-look): X1_PICK=1 + X1_LOOK=1, the GPU pick ring and lookahead for greedy no-grammar decode rows (no drafter); the same picks and bits; 0 = opt out, wait for every step [default: default 1 since fn28 (28 Nov; same bits: served --ref MATCH, single-user exact decode +4.6% / +3.7... |
 | `X1_PICK` | bit-changing | all | 0 | 0 | 0 | 0 | StepPipeline (refactor X1, stage 2): a greedy row without a grammar or logit processing takes its token from the GPU's pick ring (row_pick: the host argmax's rule, lowest index on ties) instead of a host argmax over the logits, and a lone decode row's token is fed from the previous step's pick on th... |
 | `X1_LOOK` | bit-changing | all | 0 | 0 | 0 | 0 | StepPipeline (refactor X1, stage 3; needs X1_PICK=1 and no drafter): while every running request decodes greedily with no grammar, logit processing or logprobs and nothing waits, step n+1 (tokens fed from step n's picks on the GPU) is recorded and submitted before step n's picks are read. Drains (wa... |
 | `HY4_CLASS` | bit-changing | hy4 | 1 | 1 | 1 | 1 | hy4_server: no mixed steps (a decode step never shares a step with a prefill chunk, IDEAS #76: batch-invariant replies); 0 = mixed steps. Read in tools/hy4_server.mm |
 
-## perf (248)
+## perf (252)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
+| `LOAD_PREFETCH` | bit-changing? | all | 3 | 3 | 3 | 3 | converted loads (LOAD_QUANT): worker threads converting linears ahead of the loader (read + dequantise + quantise overlap the GPU copies); 0 = convert on the loader's thread. Same bytes either way (weights_test --hash) |
+| `LOAD_PREFETCH_GIB` | bit-changing? | all | 4 | 4 | 4 | 4 | converted loads: most converted-but-unread output the prefetch workers may hold (GiB) |
 | `INK_ROWK` | bit-changing? | inkling | 8 | 8 | 8 | 8 | Inkling 2 Mini: the most row-class rows the row kernels take (above it the grouped expert GEMV / GEMM route); 0 = no limit. ink_test bench sweeps it. Read in models/inkling/model.h |
+| `INK_TU_BM` | bit-changing? | inkling | 64 | 64 | 64 | 64 | Inkling 2 Mini INK_TU: rows per expert tile (32, 64 or 128: one, two or four row simdgroups, which also share the weight-tile dequantization; the 16-row fragments without rows are skipped). Same bits at every value (a row's K order does not depend on the tile). Default 64: M5 Pro B=1 2k 32.3 ms a st... |
+| `INK_TU_PLAN` | bit-changing? | inkling | 1 | 1 | 1 | 1 | Inkling 2 Mini INK_TU: the pair sort and the tile list in one deterministic dispatch (ink_tu_plan); 0 = moe_sort + omg_tiles (two dispatches; row order inside an expert from atomics). Same bits either way (a row's output does not depend on its place in the tile). Read in models/inkling/model.h |
 | `INK_GGV1` | same-bits | inkling | 41 | 41 | 41 | 41 | Inkling 2 Mini: the grouped expert GEMV's config for a one-row step (same bits as INK_GGV's). Read in models/inkling/model.h |
 | `INK_GGV_PM` | same-bits | inkling | 1 | 1 | 1 | 1 | Inkling 2 Mini grouped expert GEMV: instantiate for the step's most pairs per expert (1/2/4/8; same bits, fewer live registers); 0 forces 8. Read in models/inkling/model.h |
 | `INK_GQMV` | bit-changing? | inkling | 0 | 0 | 0 | 0 | Inkling 2 Mini: RPS * 10 + NSG of ink_gqmv (MLX's gathered qmv arithmetic with a compile-time K; bit-equal to it) where the MLX per-pair route runs; 0 = MLX's fp_gather_qmv. Read in models/inkling/model.h |
@@ -340,10 +349,10 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `SNAP_BRANCH_MIN` | bit-changing? | all | 256 | 256 | 256 | 256 | snapshot where a prompt branches (0 off) |
 | `MID_SNAP` | bit-changing? | all | 1 | 1 | 1 | 1 | prompt-end snapshot inside the chunk that runs past it: 1 a lone prompt, 2 any step (midsnap: mixed steps, MTP, bf16 state); 0 off |
 | `SNAP_GEN` | bit-changing? | all | 128 | 128 | 128 | 128 | decode snapshot interval (rounded down to KV blocks) |
-| `DSNAP_SPILL` | bit-changing? | all | 1* | 1* | 1* | 1* | 0: a decode snapshot dropped as redundant (a deeper snapshot on its unbranched chain) is not written to the SSD tier (q27-gap 25 Nov; host-only) [default: 0 under `exact` for a dense DFlash2 target (with SNAP_CAPTURE); 1 elsewhere] |
+| `DSNAP_SPILL` | bit-changing? | all | 1* | 1* | 1* | 1* | 0: a decode snapshot dropped as redundant (a deeper snapshot on its unbranched chain) is not written to the SSD tier (q27-gap 25 Nov; host-only) [default: 0 under `exact` / `fast` for a dense DFlash2 target (with SNAP_CAPTURE); 1 elsewhere] |
 | `SPILL_ASYNC` | same-bits | all | 1 | 1 | 1 | 1 | SSD tier: file writes on a writer thread (the state slot copied to host memory, KV blocks pinned until written; restores and drops wait for the writer). Host-only, same bits (q27-gap 25 Nov; default 1 since 28 Nov, user decision; 0 = synchronous writes) |
 | `SPILL_ASYNC_MAX` | bit-changing? | all | 16 | 16 | 16 | 16 | SPILL_ASYNC: queued writes before a spill waits for the writer (each holds the state slot's copy in host memory) |
-| `SNAP_CAPTURE` | bit-changing? | all | 0* | 0* | 0* | 0* | decode snapshots at the block boundary a verify block commits across: the GDN replay writes the state there into a reserved slot (q27-gap, 25 Nov; opt-in; the stored state is the replay's own, so outputs do not change; chains and token trees, Qwen3.5-class targets) [default: 1 under `exact` for a de... |
+| `SNAP_CAPTURE` | bit-changing? | all | 0* | 0* | 0* | 0* | decode snapshots at the block boundary a verify block commits across: the GDN replay writes the state there into a reserved slot (q27-gap, 25 Nov; opt-in; the stored state is the replay's own, so outputs do not change; chains and token trees, Qwen3.5-class targets) [default: 1 under `exact` / `fast`... |
 | `SNAP_CAPTURE_GAP` | bit-changing? | all | 0* | 0* | 0* | 0* | SNAP_CAPTURE: least distance in tokens from a sequence's last snapshot to the boundary a capture is armed at (rounded up to whole KV blocks; 0 = SNAP_GEN / 2). 32 arms every block boundary, so a follow-up resumes at the last one its common prefix covers (q27-gap2 26 Nov; host-only: resume points mov... |
 | `PIN_MAX_SLOTS` | bit-changing? | all | 0* | 0* | 0* | 0* | pinned snapshot slots [default: max(1, (slots - max_running) / 2)] |
 | `PIN_MAX_FRAC` | bit-changing? | all | 0.5 | 0.5 | 0.5 | 0.5 | pinned fraction of the KV pool |
@@ -390,10 +399,14 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `HY4_PREFIX_MIN` | bit-changing? | hy4 | 256 | 256 | 256 | 256 | hy4_server: the shortest matched prefix a slot reuses |
 | `HY_MQ_MIN` | bit-changing? | hy4 | 1073741824 | 1073741824 | 1073741824 | 1073741824 | Hy4: rows from which prefill uses the prefill MQA kernels (hy_lmqa_mq*); default never, so a prefill row has the decode row's bits; 16 = the old split (other prefill bits) |
 
-## ops (30)
+## ops (34)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
+| `LOAD_CACHE` | bit-changing? | all | -1 | -1 | -1 | -1 | conversion cache for converted loads (LOAD_QUANT): -1 auto (write when the estimated start-up is over LOAD_BUDGET_S; always read a complete entry), 0 never read or write, 1 always write. Bytes from the cache equal a cold conversion (results/loaders-2026-11-28) |
+| `LOAD_CACHE_DIR` | bit-changing? | all | - | - | - | - | conversion cache root (default <model dir>/../.inferd-cache: the model's own volume) |
+| `LOAD_CACHE_GIB` | bit-changing? | all | 128 | 128 | 128 | 128 | conversion cache quota (GiB): least recently used entries of other checkpoints are removed to make room; a write that would not fit, or would leave under 8 GiB free on the volume, is skipped |
+| `LOAD_BUDGET_S` | bit-changing? | all | 30 | 30 | 30 | 30 | start-up budget (s, user 28 Nov): a converted load estimated above it writes the conversion cache (LOAD_CACHE=-1) |
 | `INK_RING_REPLY` | bit-changing? | inkling | 1024 | 1024 | 1024 | 1024 | ink_server: the longest reply after which a follow-up turn still resumes from the snapshot at its prompt's end (ring slack: 164 KB per row per slot, so 1024 costs ~168 MB a slot; lower it on tight boxes, at the price of a full re-prefill after longer replies). Read in tools/ink_server.mm |
 | `DS_DSPARK_DUMP` | bit-changing? | deepseek | - | - | - | - | DeepSeek V4.1 DSpark: write every ingest's taps and every draft's candidates, logits and head rows to this file (offline reference check, tools/ds_dspark_ref.py; no effect on output) |
 | `G5_PRESIZE` | bit-changing? | glm5f | 1 | 1 | 1 | 1 | glm5f_server: size the step scratch at load with warm-up steps of the largest shapes this configuration makes (a prefill chunk past position 2048 beside max_running decode rows; decode-only steps on both pools), so the footprint is final before the first request (IDEAS #96) |
@@ -401,7 +414,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `G5_SNAP_CHUNK` | bit-changing? | glm5f | 1 | 1 | 1 | 1 | glm5f_server: take a prompt's state snapshot at the START of its last prefill chunk, not at its end (IDEAS #91): a reply containing </think> makes GLM's template re-render the previous generation prompt's final </think> as <think>reasoning</think>, so the next turn diverges at the snapshot's last to... |
 | `INFERD_HOME` | same-bits | all | - | - | - | - | install directory: build/core.metallib is read from here (default .) |
 | `INFERD_NOCACHE` | same-bits | all | 1 | 1 | 1 | 1 | read the checkpoint past the file cache (aligned reads); 0 caches (warns when > 25% of RAM or > 50% of free memory) |
-| `INFERD_PRESET` | same-bits | all | - | - | - | - | quality preset: exact (the default), fast (exact + KV8 + ATTN_IQ), ane (exact + the 32-unit Neural Engine FFN split in prefill, an approximation) or legacy (the pre-21-Nov defaults, comparisons only) |
+| `INFERD_PRESET` | same-bits | all | - | - | - | - | quality preset: exact (the default), fast (exact + KV8 + ATTN_IQ; Inkling INK_W8=2; DeepSeek DS_REPLAY=1), ane (exact + the 32-unit Neural Engine FFN split in prefill, an approximation) or legacy (the pre-21-Nov defaults, comparisons only) |
 | `INFERD_MAX_LINE_MIB` | same-bits | all | 0* | 0* | 0* | 0* | largest request line (MiB) [default: a max_ctx prompt as image rows when there is a tower, 64..4096] |
 | `INFERD_INBOX_MIB` | same-bits | all | 0* | 0* | 0* | 0* | bytes queued from one client (MiB) [default: max(512, INFERD_MAX_LINE_MIB's default)] |
 | `INFERD_OUT_MIB` | same-bits | all | 64 | 64 | 64 | 64 | bytes queued to one client before it is dropped (MiB) |
@@ -537,7 +550,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `HY4_PREFIX_FAST` | experimental | hy4 | 0 | 0 | 0 | 0 | hy4_server: reuse a slot's prefix by token match alone at HY4_PREFIX_ALIGN granularity (other chunk boundaries than a fresh prefill) |
 | `HY_NO_QMV` | experimental | hy4 | 0 | 0 | 0 | 0 | Hy4: no qmv (MLX's qmm at every row count) |
 
-## tool (92)
+## tool (94)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -545,6 +558,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `INK_MAX_TOKENS` | tooling | inkling | 1024 | 1024 | 1024 | 1024 | ink_test: rows per step the model is built for (the prefill chunk of bench). Read in tools/ink_test.mm |
 | `INK_MAX_CTX` | tooling | inkling | 8704 | 8704 | 8704 | 8704 | ink_test: tokens per slot (logits / gen / repeat / batch). Read in tools/ink_test.mm |
 | `INK_BENCH_PF` | tooling | inkling | 1 | 1 | 1 | 1 | ink_test bench: sequences prefilled together per step. Read in tools/ink_test.mm |
+| `MTP_TABLE_NEG` | tooling | flash-next, glm53 | 0 | 0 | 0 | 0 | mtp_table_test negative control: 1 judges draft coverage against the slot's previous table (the Spark ordering); the test must then fail. Read in tools/mtp_table_test.cc |
 | `INK_BENCH_REFILL` | tooling | inkling | 0 | 0 | 0 | 0 | ink_test bench: re-prefill every slot for each B (default: slots are kept across the B list). Read in tools/ink_test.mm |
 | `INK_BENCH_ROWKS` | tooling | inkling | - | - | - | - | ink_test bench: a comma list of INK_ROWK values, one decode loop each on the same slots. Read in tools/ink_test.mm |
 | `INK_BENCH_DSPARK` | tooling | inkling | 0 | 0 | 0 | 0 | ink_test bench: attach the DSpark drafter (the context update's prefill cost). Read in tools/ink_test.mm |
@@ -619,6 +633,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `QD_SEQS` | tooling | all | - | - | - | - | qdump: sequences |
 | `ASYNC_ONLY` | tooling | all | 0 | 0 | 0 | 0 | snapgap_test: run only the SPILL_ASYNC tight-pool cases (spillfix) |
 | `QD_MID` | tooling | all | - | - | - | - | qdump: M:RM splits the history at M ([M, P) in RM-row steps; capflip follow-up emulation) |
+| `QD_IQ_HIST` | tooling | all | - | - | - | - | qdump: 0\|1 sets ATTN_IQ for the history only (the scored tail keeps the preset's value; capfast) |
 | `QSA_IX_DUMP` | tooling | flash-next | - | - | - | - | qsa_ix_test: dump partials |
 | `QSA_IX_TIME` | tooling | flash-next | - | - | - | - | qsa_ix_test: timing |
 | `QSA_IX_TIME_FEW` | tooling | flash-next | 0 | 0 | 0 | 0 | qsa_ix_test: fewer timing arms |
