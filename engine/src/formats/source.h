@@ -32,20 +32,22 @@ struct TensorInfo {
 
 namespace formats {
 
+// The index a loader sees: canonical name -> TensorInfo, the model config, and a read. A source that synthesises
+// tensors (ConvertedSource, convert.h) gives them fd < 0 and fills them in read().
 struct TensorSource {
   std::string dir;
+  bool nocache = false;                 // read past the unified buffer cache (F_NOCACHE): see SafetensorsSource
+  std::map<std::string, TensorInfo> t;  // canonical name (after the NameMap) -> where its bytes are
+  json::Value cfg;
   virtual ~TensorSource() = default;
-  virtual const json::Value& config() const = 0;
-  virtual const std::map<std::string, TensorInfo>& tensors() const = 0;
-  virtual void read(const TensorInfo& ti, void* dst) const = 0;
+  const json::Value& config() const { return cfg; }
+  const std::map<std::string, TensorInfo>& tensors() const { return t; }
+  virtual void read(const TensorInfo& ti, void* dst) const = 0;  // exactly ti.nbytes into dst
   virtual std::string id() const = 0;
   virtual std::string kind() const = 0;
 };
 
 struct SafetensorsSource : TensorSource {
-  bool nocache = false;  // read past the unified buffer cache (F_NOCACHE): see index_file
-  std::map<std::string, TensorInfo> t;  // canonical name (after the NameMap) -> where its bytes are
-  json::Value cfg;
   NameMap names;
   std::vector<std::string> shard_ids;  // per shard: basename, size and header sha256 (id())
 
@@ -238,8 +240,6 @@ struct SafetensorsSource : TensorSource {
     if (nocache) { read_direct(ti.fd, (char*)dst, ti.nbytes, ti.off); return; }
     if (!pread_all(ti.fd, dst, ti.nbytes, ti.off)) { perror("pread (checkpoint truncated or unreadable?)"); exit(1); }
   }
-  const json::Value& config() const override { return cfg; }
-  const std::map<std::string, TensorInfo>& tensors() const override { return t; }
   std::string kind() const override { return "safetensors"; }
   // Content id (conversion-cache key): sha256 over every shard's name, size and header, in name order. Shard order
   // and the name map do not change bytes, so the id names the files, not how they are read.

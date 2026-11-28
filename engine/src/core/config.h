@@ -104,6 +104,7 @@ constexpr double kBig = 1e18;
   X(ANE_A8D, Correctness, Approx, Flag, 0, "", 0, 1, "ANE split: int8 activations for down too (overflows on the laptop)") \
   X(Q4_NATIVE56, Correctness, Exact, Flag, 0, "", 0, 1, "mixed-width linears: keep native 5/6 bits instead of widening to 8 (both exact)") \
   X(QSA, Correctness, ModelDefined, Flag, 1, "", 0, 1, "Flash-Next QSA sparse-attention indexer (0: every attention layer dense)") \
+  X(LOAD_QUANT, Correctness, Approx, Atoi, 0, "", 0, 8, "OPT-IN, LOSSY vs the checkpoint, in no preset (loaders lane 28 Nov): quantise every bf16 linear / embedding of the text model at load to MLX affine at this many bits, group 64 (4 or 8; 2, 3, 5, 6 load through the mixed-width path), with MLX's own rule (src/formats/affine.h: the bytes mlx_vlm's conversion of the same weights has; whole-checkpoint byte compare in results/loaders-2026-11-28). --quant a4 / a8 / keep sets it. 0 = keep the checkpoint's own format (bf16 stays bf16)") \
   X(INK_W8, Correctness, Approx, Atoi, 0, "2 in `fast`; 0 in `exact`; 3 a named opt-in", 0, 3, "Inkling 2 Mini: 8-bit copies (symmetric int8, half scale per 64) for decode / verify steps: 1 attention projections, 2 head, 3 both. M6 B=1 2k decode 23.4 -> 25.0 tok/s with 2 (`fast`), 30.9 with 3 (16k 21.4 -> 22.7 / 27.6). Cost on ink1400 (paired vs exact): head dKL +0.00003 [+0.00001, +0.00005] (D10 pass); attention (3, OPT-IN, in no preset) dKL +0.00146 [+0.00048, +0.00279] (D10 median fails, 1 material flip of 140)") \
   X(INK_CLASS, Correctness, Exact, Atoi, 1, "", 0, 1, "Inkling 2 Mini: route linears per row class (the leading decode / verify rows of a step on the row kernels, a prefill chunk on its GEMM), so a decode row beside another request's chunk computes what it computes alone; 0 = the old whole-step route by total rows (served replies then depend on arrival timing). Read in models/inkling/model.h") \
   X(INK_PF_PLAN, Correctness, Exact, Atoi, 1, "", 0, 1, "ink_server: a request's prefill chunks are min(left, prefill_rows) rows whatever else shares the step; 0 = the old rule (a chunk shrinks to the step's leftover rows, so chunk boundaries depend on the other requests). Read in tools/ink_server.mm") \
@@ -1191,6 +1192,15 @@ inline void init(int& argc, char** argv, const char* program) {
     if (a == "--knobs") { knobs = true; continue; }
     if (a == "--preset" && r + 1 < argc) { preset = argv[++r]; continue; }
     if (a.rfind("--preset=", 0) == 0) { preset = a.substr(9); continue; }
+    // --quant keep|a4|a8|<bits> (loaders lane): LOAD_QUANT for this run (the command line wins over the environment)
+    if ((a == "--quant" && r + 1 < argc) || a.rfind("--quant=", 0) == 0) {
+      std::string v = a == "--quant" ? argv[++r] : a.substr(8);
+      if (v == "keep") v = "0";
+      else if (v.size() > 1 && v[0] == 'a') v = v.substr(1);
+      knob_int("--quant", v.c_str(), 0, 8);
+      setenv("LOAD_QUANT", v.c_str(), 1);
+      continue;
+    }
     argv[w++] = argv[r];
   }
   argc = w;

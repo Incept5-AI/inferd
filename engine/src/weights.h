@@ -17,20 +17,36 @@
 #include "core/config.h"
 #include "formats/affine.h"
 #include "formats/source.h"
+#include "formats/convert.h"
 
 // A checkpoint as the loaders see it (refactor P17: a thin wrapper over a formats::TensorSource; today always a
 // SafetensorsSource). The members the loaders and tools use (dir, nocache, t, config, the static helpers) are the
 // source's own, by reference, so nothing above this changes.
 struct Checkpoint {
-  std::unique_ptr<formats::SafetensorsSource> src;
+  std::unique_ptr<formats::TensorSource> src;
   const std::string& dir;
   bool& nocache;
   std::map<std::string, TensorInfo>& t;
   json::Value& config;
 
   explicit Checkpoint(const std::string& d, const formats::NameMap& m = formats::NameMap::mlx())
-      : src(std::make_unique<formats::SafetensorsSource>(d, m)), dir(src->dir), nocache(src->nocache), t(src->t),
-        config(src->cfg) {}
+      : src(open(d, m)), dir(src->dir), nocache(src->nocache), t(src->t), config(src->cfg) {}
+  // The source for a directory: the safetensors index as it is (today's path: an MLX checkpoint and no LOAD_QUANT),
+  // or a ConvertedSource over it for an HF-named checkpoint (names + sanitize, exact) and / or LOAD_QUANT (lossy).
+  static std::unique_ptr<formats::TensorSource> open(const std::string& d, const formats::NameMap& m) {
+    auto s = std::make_unique<formats::SafetensorsSource>(d, m);
+    const int qb = knob::i(KN::LOAD_QUANT);
+    const bool hf = m.identity() && s->t.count("model.language_model.embed_tokens.weight");
+    if (!qb && !hf) return s;
+    formats::NameMap nm = hf ? formats::NameMap::hf_qwen35() : formats::NameMap::mlx();
+    if (hf) nm.drop = {"model.visual."};
+    return std::make_unique<formats::ConvertedSource>(std::move(s), nm, hf ? formats::Sanitize::hf_qwen35() : formats::Sanitize::none(), qb, 64);
+  }
+  // The start-up line of a converted load ("" for a plain one).
+  std::string summary() const {
+    auto* c = dynamic_cast<const formats::ConvertedSource*>(src.get());
+    return c ? c->summary() : std::string();
+  }
   Checkpoint(const Checkpoint&) = delete;
   Checkpoint& operator=(const Checkpoint&) = delete;
 
