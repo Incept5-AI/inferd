@@ -405,8 +405,9 @@ static int hash_model(const std::string& dir, const char* out_path, const char* 
   std::string family;
   double t0 = 0;
   @autoreleasepool {
-    const json::Value cfg = json::parse(Checkpoint::slurp(dir + "/config.json"));
-    const bool ink = cfg.has("model_type") && cfg["model_type"].type == json::Value::Str &&
+    const bool gguf = dir.size() > 5 && dir.compare(dir.size() - 5, 5, ".gguf") == 0;  // a GGUF file: the Qwen35 family
+    const json::Value cfg = gguf ? json::Value() : json::parse(Checkpoint::slurp(dir + "/config.json"));
+    const bool ink = !gguf && cfg.has("model_type") && cfg["model_type"].type == json::Value::Str &&
                      cfg["model_type"].s.find("inkling") != std::string::npos;
     Gpu g(root + (ink ? "/inkling.metallib" : "/core.metallib"));
     g.track = &bufs;
