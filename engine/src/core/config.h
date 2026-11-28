@@ -667,6 +667,7 @@ constexpr double kBig = 1e18;
   X(QD_SEQS, Tool, None, Str, 0, "", -kBig, kBig, "qdump: sequences") \
   X(ASYNC_ONLY, Tool, None, Present, 0, "", 0, 1, "snapgap_test: run only the SPILL_ASYNC tight-pool cases (spillfix)") \
   X(QD_MID, Tool, None, Str, 0, "", -kBig, kBig, "qdump: M:RM splits the history at M ([M, P) in RM-row steps; capflip follow-up emulation)") \
+  X(QD_IQ_HIST, Tool, None, Str, 0, "", -kBig, kBig, "qdump: 0|1 sets ATTN_IQ for the history only (the scored tail keeps the preset's value; capfast)") \
   X(QSA_IX_DUMP, Tool, None, Str, 0, "", -kBig, kBig, "qsa_ix_test: dump partials") \
   X(QSA_IX_TIME, Tool, None, Str, 0, "", -kBig, kBig, "qsa_ix_test: timing") \
   X(QSA_IX_TIME_FEW, Tool, None, Present, 0, "", 0, 1, "qsa_ix_test: fewer timing arms") \

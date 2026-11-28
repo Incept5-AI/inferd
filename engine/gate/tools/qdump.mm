@@ -107,7 +107,7 @@ int main(int argc, char** argv) {
            "ane %s  state_bf16 %d  qmv_max %d  flash_rows %d  chunk_tile_max %d\n",
            (int)g.nax, (int)m.kv8, (int)m.kv4, (int)m.attn_iq, (int)m.lin.use_w4a8, m.lin.w4a8_max, m.lin.qa8_on, m.lin.pf8_on,
            m.moe_qa8, m.ane ? "on" : "off", (int)m.state_bf16, m.lin.qmv_max, m.flash_rows, m.chunk_tile_max);
-    if (getenv("QD_IQ_HIST")) printf("QD_IQ_HIST: history attn_iq %d, tail attn_iq %d\n", atoi(getenv("QD_IQ_HIST")) != 0, (int)m.attn_iq);
+    if (knob::raw(KN::QD_IQ_HIST)) printf("QD_IQ_HIST: history attn_iq %d, tail attn_iq %d\n", atoi(knob::raw(KN::QD_IQ_HIST)) != 0, (int)m.attn_iq);
     std::vector<std::vector<int>> blocks(G);
     for (int b = 0; b < G; b++)
       for (int j = 0; j < maxb; j++) blocks[b].push_back(b * maxb + j);
@@ -121,7 +121,7 @@ int main(int argc, char** argv) {
       }
       double w0 = now();
       const bool iq_run = m.attn_iq;
-      if (const char* q = getenv("QD_IQ_HIST")) m.attn_iq = atoi(q) != 0;
+      if (const char* q = knob::raw(KN::QD_IQ_HIST)) m.attn_iq = atoi(q) != 0;
       for (int t = 0, k; t < P; t += k) {
         const bool in_mid = mid >= 0 && t >= mid;
         int sr = 0, send = P;
