@@ -20,6 +20,7 @@
 #include "../src/dsv41_model.h"
 #include "../src/core/logits_proc.h"
 #include "../src/core/srv_proto.h"
+#include "../src/core/server_loop.h"
 #include "../src/models/dsv41/dspark.h"
 
 // The protocol fields (id, prompt, reply `gen`, sampling, stop ids in arrival order, stop_tok, cached) are
@@ -110,9 +111,8 @@ int main(int argc, char** argv) {
     while (true) {
       int fd = accept(ls, nullptr, nullptr);
       if (fd < 0) continue;
-      srv::Conn conn(fd, (size_t)knob::strict(KN::INFERD_OUT_MIB) << 20, knob::strictf(KN::INFERD_OUT_STALL_S));
-      std::deque<std::unique_ptr<Req>> waiting;
-      std::list<std::unique_ptr<Req>> running;
+      const size_t max_out = (size_t)knob::strict(KN::INFERD_OUT_MIB) << 20;
+      const double out_stall = knob::strictf(KN::INFERD_OUT_STALL_S);
       std::list<Cached> cache;
       uint64_t tick = 0, adm_seq = 0, last_adm = 0;  // last_adm: the request whose chunk ran last (DS_CLASS)
       int dec_run = 1 << 20;  // decode rounds since the last chunk step (a first chunk never waits)
@@ -127,79 +127,64 @@ int main(int argc, char** argv) {
           }
         } else if (r.seq) { m.free_seq(*r.seq); if (r.snap) m.free_snap(*r.snap); }
       };
-      bool open = true;
-      auto send = [&](const std::string& s) { conn.push(s); };
-      auto done = [&](Req& r, const std::string& why) { send(srv::done_line(srv::kDs, r, why)); };  // src/core/srv_proto.h
-      while (open) {
+      // The request loop is srv::serve (src/core/server_loop.h, S6): input / output, parsing, control ops, cancels (before
+      // admission, as here: Engine::cancel_first), admission order, stop / length, done and cancel lines. This server
+      // supplies the model side through srv::Engine: the prefix-reuse cache (admit / retire), the rounds (DSpark alone,
+      // DS_CLASS steps, packing, Engram prefetch, GPU picks or its own sampler), the token check before each token.
+      srv::Engine e;
+      e.d = &srv::kDs, e.name = "ds_server", e.V = m.V, e.cap = max_ctx, e.max_running = max_running;
+      e.cancel_first = true;  // a cancelled request leaves before admission (its place is free for a waiting one)
+      e.make = [] { return new Req; };
+      e.destroy = [](srv::Stream* s) { delete static_cast<Req*>(s); };
+      e.fed = [](const srv::Stream&) { return 0; };  // no context rule while decoding (kDs: max_ctx checked at admission)
+      e.next = [](srv::Stream&, int) {};             // the next round feeds gen.back()
+      e.finished = [](srv::Stream& s) { static_cast<Req&>(s).finished = true; };
+      e.release = [&](srv::Stream& s) { retire(static_cast<Req&>(s)); };  // finished or cancelled
+      e.drop = [](srv::Stream&) {};  // the client went away: nothing kept (its sequence goes with the request)
         // One pool an iteration (IDEAS #98): with only main()'s pool, every autoreleased GPU object of a step (command
         // buffers and what they retain, MTLBuffer.contents' owners) lived until exit, so a replaced or freed buffer
         // (sequence caches, snapshots, regrown scratch) was never returned. Allocation lifetime only.
-        @autoreleasepool {
-        // Events out through the connection's non-blocking queue, input from its reader thread (S2, src/core/srv_proto.h
-        // srv::Conn: it reads while steps run, so the 5 ms mid-line polls are gone); block only when idle. A client that
-        // stops reading is dropped (INFERD_OUT_MIB / INFERD_OUT_STALL_S).
-        if (!conn.flush("ds_server")) break;
-        std::deque<std::string> lines;
-        if (!conn.take(lines, waiting.empty() && running.empty())) break;
-        // Request lines (src/core/srv_proto.h, dialect srv::kDs): control ops answered there; a "gen" is parsed, honoured
-        // or refused (everything the front end may forward: sampling lane, 25 Nov), never dropped. An unparseable line
-        // drops the client.
-        for (auto& line : lines) {
-          if (line.empty()) continue;
-          srv::Line l;
-          if (!srv::parse_line(srv::kDs, line, l)) { open = false; break; }
-          if (srv::control(srv::kDs, l, send, running, waiting) == srv::Op::done) continue;
-          auto r = std::make_unique<Req>();
-          if (!srv::parse_gen(srv::kDs, l, *r, m.V, max_ctx, send)) continue;
-          waiting.push_back(std::move(r));
+      e.iter = [](const std::function<void()>& body) { @autoreleasepool { body(); } };
+      e.admit = [&](srv::Stream& st, const srv::Tok&) {
+        Req* r = &static_cast<Req&>(st);
+        // prefix reuse: the cached sequence whose prompt-end snapshot is the longest prefix of this prompt
+        auto best = cache.end();
+        for (auto it = cache.begin(); it != cache.end(); ++it) {
+          const DsSnap& sn = *it->snap;
+          if (sn.pos <= 0 || sn.pos >= (int)r->prompt.size() || it->seq->cap < (int)r->prompt.size() + r->max_tokens + 8) continue;
+          if (!std::equal(sn.hist.begin(), sn.hist.begin() + sn.pos, r->prompt.begin())) continue;
+          if (best == cache.end() || sn.pos > best->snap->pos) best = it;
         }
-        // drop cancelled, admit
-        for (auto it = running.begin(); it != running.end();) {
-          if ((*it)->cancelled) { done(**it, "cancelled"); retire(**it); it = running.erase(it); } else ++it;
+        if (best != cache.end()) {
+          r->seq = std::move(best->seq);
+          m.restore(*r->seq, *best->snap);
+          r->done_pref = r->cached = best->snap->pos;
+          r->snap = std::move(best->snap);  // reused for this prompt's own end
+          cache.erase(best);
+        } else {
+          r->seq = std::make_unique<DsSeq>();
+          m.init_seq(*r->seq, std::max((int)r->prompt.size() + r->max_tokens + 8, std::min(max_ctx, seq_cap)));
+          if (dr) dr->init_seq(*r->seq);
         }
-        srv::reap_waiting(srv::kDs, waiting, send, [](std::unique_ptr<Req>&) {});
-        while (!waiting.empty() && (int)running.size() < max_running) {
-          auto r = std::move(waiting.front());
-          waiting.pop_front();
-          // prefix reuse: the cached sequence whose prompt-end snapshot is the longest prefix of this prompt
-          auto best = cache.end();
-          for (auto it = cache.begin(); it != cache.end(); ++it) {
-            const DsSnap& sn = *it->snap;
-            if (sn.pos <= 0 || sn.pos >= (int)r->prompt.size() || it->seq->cap < (int)r->prompt.size() + r->max_tokens + 8) continue;
-            if (!std::equal(sn.hist.begin(), sn.hist.begin() + sn.pos, r->prompt.begin())) continue;
-            if (best == cache.end() || sn.pos > best->snap->pos) best = it;
-          }
-          if (best != cache.end()) {
-            r->seq = std::move(best->seq);
-            m.restore(*r->seq, *best->snap);
-            r->done_pref = r->cached = best->snap->pos;
-            r->snap = std::move(best->snap);  // reused for this prompt's own end
-            cache.erase(best);
-          } else {
-            r->seq = std::make_unique<DsSeq>();
-            m.init_seq(*r->seq, std::max((int)r->prompt.size() + r->max_tokens + 8, std::min(max_ctx, seq_cap)));
-            if (dr) dr->init_seq(*r->seq);
-          }
-          r->adm = ++adm_seq;
-          running.push_back(std::move(r));
-        }
-        if (running.empty()) continue;
+        r->adm = ++adm_seq;
+        return true;
+      };
+      e.round = [&](std::vector<srv::Stream*>& streams, const srv::Tok& tok) {
+        std::vector<Req*> running;
+        for (srv::Stream* x : streams) running.push_back(static_cast<Req*>(x));
         // emit one generated token of r (stop ids and max_tokens end it)
         auto emit = [&](Req& r, int t, const float* row = nullptr) {  // row: t's logits row (logprobs)
           if (t < 0 || t >= m.V) {  // an all-NaN row argmaxes to -1: end this request, never feed the id back (Engram tmap[-1])
             fprintf(stderr, "ds_server: request %llu: invalid token %d after %zu (non-finite logits); ended\n", (unsigned long long)r.id, t, r.gen.size());
-            r.bad = true; r.finished = true;
-            done(r, "error: invalid token (non-finite logits)");
+            r.bad = true;
+            tok.end(r, "error: invalid token (non-finite logits)");  // its done line; finished (e.finished)
             return;
           }
-          // a stop id is not a token of the reply: it goes in the done event (as tools/server.mm); src/core/srv_proto.h
-          const std::string why = srv::take_token(srv::kDs, r, t, row, m.V, false, send);
-          if (!why.empty()) {
-            done(r, why);
-            r.finished = true;
-          }
+          // a stop id is not a token of the reply: it goes in the done event (as tools/server.mm); src/core/srv_proto.h.
+          // The done line (stop / length) is srv::serve's; finished (e.finished).
+          tok.put(r, t, row, m.V);
         };
-        if (dr && running.size() == 1 && waiting.empty()) {  // DSpark round: one greedy request decoding alone
+        if (dr && running.size() == 1 && tok.waiting == 0) {  // DSpark round: one greedy request decoding alone
           Req& r = *running.front();
           const int kmax = std::min({dspark_k, dr->W, r.max_tokens - (int)r.gen.size() - 1});
           if ((uint64_t)r.id != sp_last) { sp_last = r.id; sp_depth.new_request(); }
@@ -241,9 +226,8 @@ int main(int argc, char** argv) {
               if (sp_early) printf("; early: %zu rounds took chained drafts, %zu chains disagreed", sp_chained, sp_early_bad);
               printf("\n");
               fflush(stdout);
-              retire(r); running.clear();
             }
-            continue;
+            return;  // released by srv::serve after the round (retire)
           }
         }
         // one step: decode rows first, then prefill chunks up to the budget
@@ -258,9 +242,9 @@ int main(int argc, char** argv) {
         auto pf_turn = [&](uint64_t last, const Req* skip) {
           Req *first = nullptr, *next = nullptr;
           for (auto& r : running) {
-            if (r->done_pref == (int)r->prompt.size() || r.get() == skip) continue;
-            if (!first || r->adm < first->adm) first = r.get();
-            if (r->adm > last && (!next || r->adm < next->adm)) next = r.get();
+            if (r->done_pref == (int)r->prompt.size() || r == skip) continue;
+            if (!first || r->adm < first->adm) first = r;
+            if (r->adm > last && (!next || r->adm < next->adm)) next = r;
           }
           return next ? next : first;
         };
@@ -271,23 +255,23 @@ int main(int argc, char** argv) {
           if (left == 0) { dround++; left = n_dec; }
           for (auto& r : running)
             if (r->done_pref == (int)r->prompt.size() && r->dround < dround && (int)items.size() < dec_cap) {
-              items.push_back({r->seq.get(), {r->gen.back()}}); who.push_back(r.get()); r->dround = dround;
+              items.push_back({r->seq.get(), {r->gen.back()}}); who.push_back(r); r->dround = dround;
             }
           round_open = left > (int)items.size();
         } else if (pass != 1) {
           round_open = false;
           for (auto& r : running)
-            if (r->done_pref == (int)r->prompt.size()) { items.push_back({r->seq.get(), {r->gen.back()}}); who.push_back(r.get()); budget--; }
+            if (r->done_pref == (int)r->prompt.size()) { items.push_back({r->seq.get(), {r->gen.back()}}); who.push_back(r); budget--; }
         }
         if (pass == 1) budget = step_tokens;
         if (pass != 0)
         for (auto& r : running) {
           if (r->done_pref == (int)r->prompt.size() || budget <= 0) continue;
-          if (pass == 1 && r.get() != turn) continue;
+          if (pass == 1 && r != turn) continue;
           const int k = std::min(budget, (int)r->prompt.size() - r->done_pref);
           items.push_back({r->seq.get(), std::vector<int>(r->prompt.begin() + r->done_pref, r->prompt.begin() + r->done_pref + k), false,
                            r->done_pref + k == (int)r->prompt.size()});
-          who.push_back(r.get());
+          who.push_back(r);
           budget -= k;
         }
         // A step whose rows after the cone would pass the scratch (step rows + one cone) loses its last prompt chunks
@@ -307,7 +291,7 @@ int main(int argc, char** argv) {
         if (pass == 1 && pack && turn && items.size() == 1 && (int)items[0].toks.size() > pack_min) {
           int used = (int)items[0].toks.size();
           std::vector<Req*> pf;  // the other prefilling requests, in turn order after `turn`
-          for (auto& r : running) if (r->done_pref < (int)r->prompt.size() && r.get() != turn) pf.push_back(r.get());
+          for (auto& r : running) if (r->done_pref < (int)r->prompt.size() && r != turn) pf.push_back(r);
           std::sort(pf.begin(), pf.end(), [&](Req* a, Req* b) {
             const bool wa = a->adm < turn->adm, wb = b->adm < turn->adm;  // those before `turn` come after the wrap
             return wa != wb ? wb : a->adm < b->adm;
@@ -322,7 +306,7 @@ int main(int argc, char** argv) {
             used += k; turn_last = r->adm; packed_chunks++;
           }
         }
-        if (items.empty()) continue;
+        if (items.empty()) return;
         logits.resize(items.size() * (size_t)m.V);
         if (!no_prefetch && cls && pass == 1 && items.size() > 1) m.pf_next.clear();  // packed: no prediction
         else if (!no_prefetch && cls) {  // Engram rows of the next step's chunk, when the next step is a chunk step
@@ -388,14 +372,13 @@ int main(int argc, char** argv) {
           emit(r, greedy ? picks[i] : sample(logits.data() + i * (size_t)m.V, m.V, r),
                greedy ? nullptr : logits.data() + i * (size_t)m.V);
         }
-        for (auto it = running.begin(); it != running.end();) {
-          if ((*it)->finished) { retire(**it); it = running.erase(it); } else ++it;
-        }
-        }  // @autoreleasepool
-      }
-      printf("ds_server: client disconnected; steps so far: %llu decode, %llu prompt chunk, %llu mixed (DS_CLASS %d, DS_DEC_PER_PF %d; %llu chunks packed beside another)\n",
-             steps_dec, steps_pf, steps_mix, (int)cls, dec_per_pf, packed_chunks);
-      fflush(stdout);
+      };
+      e.gone = [&] {
+        printf("ds_server: client disconnected; steps so far: %llu decode, %llu prompt chunk, %llu mixed (DS_CLASS %d, DS_DEC_PER_PF %d; %llu chunks packed beside another)\n",
+               steps_dec, steps_pf, steps_mix, (int)cls, dec_per_pf, packed_chunks);
+        fflush(stdout);
+      };
+      srv::serve(e, fd, max_out, out_stall);
     }
   }
   return 0;
