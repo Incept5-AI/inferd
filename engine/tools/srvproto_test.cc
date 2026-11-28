@@ -155,6 +155,7 @@ const char* kCorpus[] = {
     R"({"id":30,"tokens":[1],"max_tokens":3,"logprobs":0})",
     R"({"id":31,"tokens":[1],"max_tokens":3,"top_k":2.5,"top_p":"q"})",
     R"({"id":32,"tokens":[1],"max_tokens":3,"seed":1.5})",
+    R"({"tokens":[1],"max_tokens":2,"id":40.5})",
 };
 
 template <class Impl>
@@ -226,6 +227,11 @@ int invariants(const std::vector<std::string>& lines) {
   for (const std::string& l : lines) {
     if (l.rfind("== ", 0) == 0) { sec = l.substr(3); continue; }
     std::string ev = l.rfind("EVENT ", 0) == 0 ? l.substr(6) : l.rfind("OPDONE ", 0) == 0 ? l.substr(7) : l;
+    if (l.rfind("THROW", 0) == 0) {  // an exception out of a server's request handling ends its process
+      fprintf(stderr, "srvproto_test: [%s] a request throws (the server would exit): %s\n", sec.c_str(), l.c_str());
+      bad++;
+      continue;
+    }
     if (ev.empty() || ev[0] != '{') continue;
     json::Value v;
     try { v = json::parse(ev); } catch (const std::exception& e) {

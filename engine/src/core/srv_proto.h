@@ -337,13 +337,22 @@ struct Line {
   json::Value v;
   long long id = 0;
   std::string op;
+  std::string bad;  // a request refused as a whole (control() answers it)
 };
-// false: the line does not parse (every per-model server then drops the client). Under ds a non-integral id throws.
+// false: the line does not parse (every per-model server then drops the client). Under ds an id that is not an integer
+// is answered from the id at the line's tail (proto::tail_id, as server.mm), else the client is dropped (S3: it threw
+// out of the loop and ended the process).
 inline bool parse_line(const Dialect& d, const std::string& text, Line& l) {
   try { l.v = json::parse(text); } catch (...) { return false; }
   if (d.ds) {
     l.op = l.v.has("op") ? l.v["op"].s : "gen";
-    l.id = l.v.has("id") ? (long long)(uint64_t)l.v["id"].i64() : 0;
+    try {
+      l.id = l.v.has("id") ? (long long)(uint64_t)l.v["id"].i64() : 0;
+    } catch (const std::exception& e) {
+      l.id = (long long)proto::tail_id(text);
+      if (!l.id) return false;
+      l.bad = "id: " + proto::plain(e.what());
+    }
   } else {
     l.id = l.v["id"].exact ? l.v["id"].ll : (long long)l.v["id"].n;
     l.op = l.v.has("op") ? l.v["op"].s : "gen";
@@ -395,6 +404,7 @@ enum class Op { gen, done };  // gen: parse the request (parse_gen); done: the l
 // except under ds, requests for what the per-model servers do not do (contexts, structured output, images).
 template <class Sink, class... Cs>
 inline Op control(const Dialect& d, const Line& l, Sink&& sink, Cs&... cs) {
+  if (!l.bad.empty()) { sink(error_line(d, l.id, "error: bad request: " + l.bad)); return Op::done; }
   if (l.op == "cancel") { mark_cancel(l.id, cs...); return Op::done; }
   if (l.op == "vocab") return Op::done;
   if (d.ds) {
@@ -415,14 +425,8 @@ inline Op control(const Dialect& d, const Line& l, Sink&& sink, Cs&... cs) {
   return Op::gen;
 }
 
-// A "gen" line's fields into r: tokens, max_tokens, temperature, top_p, top_k, seed, stop, the logits processing
-// fields (V: the vocabulary) and its state; refused (an error line to sink, false) on bad processing fields, an empty
-// prompt or one that does not fit `cap` with its max_tokens. Under ds a non-integral number throws (README 1.3 #3).
-template <class Sink>
-inline bool parse_gen(const Dialect& d, const Line& l, Stream& r, int V, int cap, Sink&& sink) {
-  const json::Value& v = l.v;
-  r.id = l.id;
-  r.max_tokens = d.max_tokens;
+// The common "gen" fields of a dialect into r (throws on a field it reads strictly and that does not hold its type).
+inline void parse_fields(const Dialect& d, const json::Value& v, Stream& r) {
   if (d.ds) {
     for (auto& t : v["tokens"].a) r.prompt.push_back(t.i());
     if (v.has("max_tokens")) r.max_tokens = v["max_tokens"].i();
@@ -431,10 +435,6 @@ inline bool parse_gen(const Dialect& d, const Line& l, Stream& r, int V, int cap
     if (v.has("top_k")) r.top_k = v["top_k"].i();
     r.rng.seed(v.has("seed") ? (uint64_t)v["seed"].i64() : std::random_device{}());
     if (v.has("stop")) for (auto& t : v["stop"].a) if (t.type != json::Value::Arr) r.stop.push_back(t.i());
-    if (v.has("ctx") || v.has("json_schema") || v.has("embeds")) {
-      sink(error_line(d, r.id, std::string("error: not supported by ") + d.name + " (contexts, structured output, images)", &r));
-      return false;
-    }
   } else {
     for (auto& t : v["tokens"].a) r.prompt.push_back((int)t.n);
     if (v.has("max_tokens")) r.max_tokens = (int)v["max_tokens"].n;
@@ -444,10 +444,8 @@ inline bool parse_gen(const Dialect& d, const Line& l, Stream& r, int V, int cap
     if (d.seed_exact) {  // IDEAS #114 (ea7e2be): a seed never stops a server
       uint64_t seed = lproc::default_seed((uint64_t)r.id);
       if (v.has("seed")) {
-        if (const std::string bad = lproc::seed_of(v["seed"], seed); !bad.empty()) {
-          sink(error_line(d, r.id, "error: bad request: " + bad));
-          return false;
-        }
+        if (const std::string bad = lproc::seed_of(v["seed"], seed); !bad.empty())
+          throw std::runtime_error(bad);  // parse_gen answers "error: bad request: <bad>"
       }
       r.rng.seed(seed);
     } else if (v.has("seed")) {
@@ -456,6 +454,28 @@ inline bool parse_gen(const Dialect& d, const Line& l, Stream& r, int V, int cap
     for (auto& t : v["stop"].a) r.stop.push_back((int)t.n);
     std::sort(r.stop.begin(), r.stop.end());
     r.stop.erase(std::unique(r.stop.begin(), r.stop.end()), r.stop.end());
+  }
+}
+
+// A "gen" line's fields into r: tokens, max_tokens, temperature, top_p, top_k, seed, stop, the logits processing
+// fields (V: the vocabulary) and its state; refused (an error line to sink, false) on bad processing fields, an empty
+// prompt or one that does not fit `cap` with its max_tokens. A field the dialect reads strictly (ds: integers through
+// json i(), which throws) that does not hold its type refuses the request (S3: the throw left the loop and ended the
+// process).
+template <class Sink>
+inline bool parse_gen(const Dialect& d, const Line& l, Stream& r, int V, int cap, Sink&& sink) {
+  const json::Value& v = l.v;
+  r.id = l.id;
+  r.max_tokens = d.max_tokens;
+  try {
+    parse_fields(d, v, r);
+  } catch (const std::exception& e) {
+    sink(error_line(d, r.id, "error: bad request: " + proto::plain(e.what())));
+    return false;
+  }
+  if (d.ds && (v.has("ctx") || v.has("json_schema") || v.has("embeds"))) {
+    sink(error_line(d, r.id, std::string("error: not supported by ") + d.name + " (contexts, structured output, images)", &r));
+    return false;
   }
   // IDEAS #97: every sampling field serve.py forwards is honoured or refused, never dropped
   if (const std::string bad = lproc::parse(v, r.proc, V); !bad.empty()) {
