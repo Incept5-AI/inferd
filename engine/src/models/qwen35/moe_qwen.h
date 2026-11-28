@@ -132,8 +132,9 @@ inline void Qwen35::encode_moe(Enc& e, const Layer& ly, int T) {
   const BufRef& dst = cfg.qwen4 ? blk_out : x;
   if (cfg.qwen4) hyper_pre(e, ly.mhc, T, true, xn);
   else rmsnorm_for(e, x, ly.post_norm, xn, T, H, ly.gate_up);
-  if (step_rinv && moe2(ly, 1)) { encode_moe_rinv(e, ly, T); return; }  // ROW_INV: strict row kernels, 8-row chunks
-  if (moe2(ly, T)) {  // four launches: router GEMV; routing plan; gate/up SwiGLU (routed and shared); down + combine
+  if (step_rinv && row_inv_moe == 1 && moe2(ly, 1)) { encode_moe_rinv(e, ly, T); return; }  // ROW_INV: strict row kernels
+  const bool rsort = step_rinv && row_inv_moe == 2;  // ROW_INV_MOE=2: the sorted path at every row count
+  if (!rsort && moe2(ly, T)) {  // four launches: router GEMV; routing plan; gate/up SwiGLU (routed and shared); down + combine
     struct { int N, K, T; } r1{ly.router.N, H, T};
     // GLM-5.3 decode steps (glm53-decode step 2, GLM_ROUTE_FUSE): the same bits in two launches instead of three: the
     // router GEMV with one row per threadgroup (glm_router16w), then routing + plan together (glm_route_plan).
@@ -284,7 +285,7 @@ inline void Qwen35::encode_moe(Enc& e, const Layer& ly, int T) {
     lin.flush_split(e);
     e.k("moe_route_bf").buf(0, rlog).buf(1, ridx).buf(2, rw).buf(3, rsg).args(4, ra);
     e.groups(S3(T), S3(32));
-  } else if (!cfg.qwen4 && g.nax && moe_router_gemm > 0 && T >= moe_router_gemm && ly.router.bits == 8 && ly.router.E == 1) {
+  } else if (!cfg.qwen4 && g.nax && !rsort && moe_router_gemm > 0 && T >= moe_router_gemm && ly.router.bits == 8 && ly.router.E == 1) {
     // The 35B-A3B's 8-bit router (+ shared gate) as MLX's quantized GEMM with bf16 logits, as the reference's
     // QuantizedLinear rounds them; a per-row GEMV (moe_qmv8f) cost 9% of a 1,024-row prefill step.
     QLinear rq;
@@ -314,7 +315,7 @@ inline void Qwen35::encode_moe(Enc& e, const Layer& ly, int T) {
   // routed experts
   struct { int I; } ma{cfg.moe_inter};
   struct { int H, k, assign; } ca{H, k, cfg.qwen4};
-  if (R < moe_sort_min) {  // a few rows: one GEMV per (token, expert) row
+  if (R < moe_sort_min && !rsort) {  // a few rows: one GEMV per (token, expert) row
     moe_mv(e, xn, ly.egu, egu_out, R, k, true, false);
     e.k("moe_silu_mul").buf(0, egu_out).buf(1, eact).args(2, ma);
     e.threads(S3(cfg.moe_inter, R), S3(256));

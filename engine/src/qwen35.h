@@ -117,6 +117,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
       const int ri = knob::i(KN::ROW_INV);
       row_inv = ri < 0 ? (knob::g_preset == "exact" && fit) : ri > 0 && fit;
       row_inv_rows = knob::i(KN::ROW_INV_ROWS);
+      row_inv_moe = knob::i(KN::ROW_INV_MOE);
       if (ri > 0 && !fit) { fprintf(stderr, "ROW_INV=1: not a Qwen MoE target on a NAX GPU with attn_gqa (nothing changed)\n"); }
       knob::note(KN::ROW_INV, row_inv, ri < 0);
     }
@@ -891,7 +892,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     if (lm_head.wq.buf != embed.wq.buf) ws.push_back(&lm_head);  // a tied lm_head shares the embedding table: keep it
     // MoE layers' gate_up / down are the shared expert, which the four-launch kernels (moe_gu2*, moe_dn2*) read row-major
     for (auto& l : L) for (QLinear* q : {&l.in_proj, &l.out_proj, &l.gate_up, &l.down})
-      if (!(cfg.experts > 0 && (q == &l.gate_up || q == &l.down))) ws.push_back(q);
+      if (!(cfg.experts > 0 && (q == &l.gate_up || q == &l.down)) || (row_inv && row_inv_moe == 2)) ws.push_back(q);  // ROW_INV_MOE=2: never on moe2
     lin.tile(ws);
   }
   void flip_weights() {
@@ -1011,7 +1012,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   // (routed + shared down and the weighted sum) in kernels/moe/moe.metal, instead of ~9 dispatches. Real text: a 4-row
   // verify block picks ~27 distinct experts of 40 (0.68), 8 rows 0.53 (mlx_vlm router, 700 tokens).
   int moe_v2 = 0;
-  int row_inv = 0, row_inv_rows = 64;  // ROW_INV / ROW_INV_ROWS (knobs())
+  int row_inv = 0, row_inv_rows = 64, row_inv_moe = 1;  // ROW_INV / ROW_INV_ROWS / ROW_INV_MOE (knobs())
   bool step_rinv = false;  // this step takes the ROW_INV routes (set_batch)
   BufRef moe_planu, moe_actu, moe_doutu;  // ROW_INV unique-expert MoE: plan (CSR), gate/up act, down partials
   BufRef moe_act2;  // [8, topk + 1, moe_inter]
