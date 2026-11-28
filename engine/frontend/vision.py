@@ -4,7 +4,7 @@
 #             can tell different images apart; inferd takes these rows' embeddings from `embeds`),
 #   embeds  - bf16 [n_image_tokens, hidden] image features in prompt order,
 #   mrope   - interleaved M-RoPE positions [L, 3] (t, h, w), and rope_delta for the generated tokens.
-import base64, glob, hashlib, io, json, types, urllib.request
+import base64, glob, hashlib, importlib, io, json, types, urllib.request
 
 import mlx.core as mx
 # Keep MLX's buffer cache small: the vision tower shares the GPU with inferd, whose KV pool is sized to the budget
@@ -155,6 +155,13 @@ class Vision:
             w = self.model.sanitize(w)
         self.model.load_weights(list(w.items()))
         mx.eval(self.model.parameters())
+        # mlx_vlm's package for this model type installs its torch-free Qwen3VLProcessor behind AutoProcessor (only
+        # qwen3_5 was imported above). Without it, transformers' own processor for checkpoints whose video config uses
+        # the newer `size` form (Qwen3.6-35B-A3B) builds a video processor that needs PyTorch: every image request 500.
+        try:
+            importlib.import_module(f"mlx_vlm.models.{raw.get('model_type', '')}")
+        except ImportError:
+            pass
         self.proc = AutoProcessor.from_pretrained(model_dir)
         self.image_token = raw["image_token_id"]
         self.rope = types.SimpleNamespace(config=self.cfg)
