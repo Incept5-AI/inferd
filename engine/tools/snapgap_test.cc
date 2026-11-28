@@ -548,7 +548,7 @@ int main() {
     CHECK(ok_sync == 4, "SPILL_ASYNC=0 tight pool: %d of 4 turns finished", ok_sync);
     CHECK(ok_async == 4, "SPILL_ASYNC=1 tight pool: %d of 4 turns finished (KV pool exhausted behind pinned blocks?)", ok_async);
     CHECK(w_sync == 0 && w_async > 0, "writer waits: sync %llu (want 0), async %llu (want > 0: the case was reached)", w_sync, w_async);
-    if (getenv("ASYNC_ONLY")) { printf("%s: %d/%d checks passed\n", fails ? "FAILED" : "ok", total - fails, total); return fails ? 1 : 0; }
+    if (knob::raw(KN::ASYNC_ONLY)) { printf("%s: %d/%d checks passed\n", fails ? "FAILED" : "ok", total - fails, total); return fails ? 1 : 0; }
   }
 
   // TAIL_ONLY=N[,SNAPS]: one SNAP_TAIL fleet (no asserts), for diagnosis (FLEET_VERBOSE=1 lists the misses).
