@@ -22,6 +22,10 @@
 // Emulates a follow-up turn's resume state: M = the previous prompt's end, [M, P) = the reply, decoded in verify blocks
 // (RM = 8: the state a SNAP_CAPTURE replay snapshot holds) or re-read as one prefill chunk on resume (RM = P - M: the
 // recompute a follow-up does without a snapshot there). Unset: exactly the old schedule.
+// Several segments (capfast 28 Nov): QD_MID="M1:R1,M2:R2,..." (M increasing): [Mi, Mi+1) in Ri-row steps, the last to P.
+// E.g. 1536:8,1984:64 = a reply decoded in 8-row blocks, then its last 64 rows re-read as one chunk: the resume a
+// follow-up does WITHOUT capture from a decode snapshot (SNAP_GEN) 64 rows short of the reply's end. One segment parses
+// and runs exactly as before.
 // QD_SEQS="0,3,5": only those sequences. DISPATCH_HIST=1 prints the kernel histogram at the end (route evidence).
 #include <chrono>
 #include <fstream>
@@ -58,9 +62,26 @@ int main(int argc, char** argv) {
     const int G = argc > 6 ? atoi(argv[6]) : 1, P = argc > 7 ? atoi(argv[7]) : 2048;
     const bool relm = knob::on(KN::QD_RELM, false);
     int mid = -1, mid_r = 0;
+    std::vector<std::pair<int, int>> segs;  // (start, rows per step), increasing starts
     if (const char* q = knob::raw(KN::QD_MID)) {
-      if (sscanf(q, "%d:%d", &mid, &mid_r) != 2 || mid < 1 || mid_r < 1) { fprintf(stderr, "bad QD_MID %s (M:RM)\n", q); return 1; }
+      std::stringstream ss(q);
+      for (std::string t; std::getline(ss, t, ',');) {
+        int a, r;
+        if (sscanf(t.c_str(), "%d:%d", &a, &r) != 2 || a < 1 || r < 1 || (!segs.empty() && a <= segs.back().first)) {
+          fprintf(stderr, "bad QD_MID %s (M:RM[,M2:RM2...], increasing M)\n", q);
+          return 1;
+        }
+        segs.push_back({a, r});
+      }
+      mid = segs[0].first;
+      for (auto& sg : segs) mid_r = std::max(mid_r, sg.second);
     }
+    // rows per step at history position t and the end of its segment
+    auto seg_at = [&](int t, int& r, int& end) {
+      r = 0, end = P;
+      for (size_t i = 0; i < segs.size(); i++)
+        if (t >= segs[i].first) { r = segs[i].second; end = i + 1 < segs.size() ? segs[i + 1].first : P; }
+    };
     std::vector<int> seqs;
     if (const char* s = knob::raw(KN::QD_SEQS)) {
       std::stringstream ss(s);
@@ -69,13 +90,17 @@ int main(int argc, char** argv) {
       for (int b = 0; b < B; b++) seqs.push_back(b);
     }
     if (P >= T || H < 1 || R < 1 || G < 1) { fprintf(stderr, "bad P/H/R/G\n"); return 1; }
-    if (mid >= 0 && mid >= P) { fprintf(stderr, "QD_MID: M %d must be < P %d\n", mid, P); return 1; }
+    if (!segs.empty() && segs.back().first >= P) { fprintf(stderr, "QD_MID: M %d must be < P %d\n", segs.back().first, P); return 1; }
+    int spec_r = 0;  // the widest verify-shaped (<= 16 rows) segment sizes max_seqs, as before
+    for (auto& sg : segs) if (sg.second <= 16) spec_r = std::max(spec_r, sg.second);
     const int maxb = (T + KV_BLOCK - 1) / KV_BLOCK;
-    const int max_tokens = G * std::max({H, R, mid_r}), max_seqs = std::max({G * R, G, mid >= 0 && mid_r <= 16 ? G * mid_r : 0});
+    const int max_tokens = G * std::max({H, R, mid_r}), max_seqs = std::max({G * R, G, G * spec_r});
     Qwen35 m(g, ck, max_tokens, max_seqs, G, G * maxb, maxb);
     const int V = m.cfg.vocab, Hd = m.cfg.hidden;
-    printf("loaded in %.1f s  vocab %d  H %d R %d G %d P %d T %d  relm %d  mid %d:%d\n", now() - t0, V, H, R, G, P, T, relm, mid,
-           mid_r);
+    printf("loaded in %.1f s  vocab %d  H %d R %d G %d P %d T %d  relm %d  mid %d:%d", now() - t0, V, H, R, G, P, T, relm, mid,
+           segs.empty() ? 0 : segs[0].second);
+    for (size_t i = 1; i < segs.size(); i++) printf(",%d:%d", segs[i].first, segs[i].second);
+    printf("\n");
     printf("knobs: nax %d  kv8 %d  kv4 %d  attn_iq %d  use_w4a8 %d  w4a8_max %d  qa8_on %d  pf8_on %d  moe_qa8 %d  "
            "ane %s  state_bf16 %d  qmv_max %d  flash_rows %d  chunk_tile_max %d\n",
            (int)g.nax, (int)m.kv8, (int)m.kv4, (int)m.attn_iq, (int)m.lin.use_w4a8, m.lin.w4a8_max, m.lin.qa8_on, m.lin.pf8_on,
@@ -94,11 +119,13 @@ int main(int argc, char** argv) {
       double w0 = now();
       for (int t = 0, k; t < P; t += k) {
         const bool in_mid = mid >= 0 && t >= mid;
-        k = in_mid ? std::min(mid_r, P - t) : std::min(H, (mid >= 0 ? mid : P) - t);
+        int sr = 0, send = P;
+        if (in_mid) seg_at(t, sr, send);
+        k = in_mid ? std::min(sr, send - t) : std::min(H, (mid >= 0 ? mid : P) - t);
         std::vector<core::SeqStep> w;
         for (int i = 0; i < n; i++) {
           core::SeqStep sw{i, &blocks[i], t, toks[seqs[s0 + i]].data() + t, k};
-          sw.spec = in_mid && mid_r <= 16;  // verify-shaped blocks (QD_MID), as the scored tail's
+          sw.spec = in_mid && sr <= 16;  // verify-shaped blocks (QD_MID), as the scored tail's
           w.push_back(sw);
         }
         run(g, m, m.set_batch(core::StepHost::of(w)), n);
