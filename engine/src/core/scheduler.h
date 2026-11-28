@@ -386,7 +386,7 @@ struct Scheduler {
   // 1,484.2 -> 1,518.0 tok/s, slowest round-3 first token 38 -> 16 s; results/s128-2026-11-07).
   int prefill_prio = knob::i(KN::PREFILL_PRIO, max_running);
   // ROW_CLASS (exactspec): decode-only and one-prompt steps in turn (see step()); cls_turn alternates them
-  bool row_class = knob::i(KN::ROW_CLASS) != 0;
+  bool row_class = false;  // resolved in the constructor (needs mi)
   bool cls_turn = false;
   // PREFILL_MIN: prompt rows every step keeps for prefill even when the decoders' rows use up step_tokens (a floor:
   // without it a step with many wide verify blocks can starve new prompts). 0: off.
@@ -874,6 +874,13 @@ struct Scheduler {
     // where it was measured) takes SNAP_CAPTURE=1 DSNAP_SPILL=0 unless set. D10 on follow-up turns (captured state vs
     // recompute, 27b-r0 6,144 positions): exact PASS on M5 Pro / M6 / M4 Pro, KV8 PASS; fast (KV8 + ATTN_IQ) FAILS the
     // median leg on all positions (M5 Pro, M6), so `fast` (and legacy / ane) keep 0 / 1 (results/capflip-2026-11-26).
+    {  // ROW_CLASS: auto on where the model runs ROW_INV (with or without a drafter: plain must match drafted)
+      const int rc = knob::i(KN::ROW_CLASS);
+      row_class = rc < 0 ? mi.row_inv : rc > 0;
+      knob::note(KN::ROW_CLASS, row_class, rc < 0);
+      fprintf(stderr, "inferd: ROW_CLASS=%d (%s)%s\n", (int)row_class, rc < 0 ? "auto" : "set explicitly",
+              mi.row_inv ? ": the model runs ROW_INV (decode-only and one-prompt steps in turn)" : "");
+    }
     // capfast (28 Nov): `fast` too. capflip's fast failure was the gate, not the capture: CHECK + SHIFT=-1 pass under
     // fast (KV8 + ATTN_IQ); the baseline re-read the whole reply, while fast without capture resumes from a decode
     // snapshot with the same decoded history; on matched schedules (capture vs no-capture, same decoded reply) the

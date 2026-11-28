@@ -27,6 +27,7 @@ struct ModelInfo {
   // Cache precision options: part of the SSD tier's manifest (the knobs that change what a cache byte means).
   bool kv8 = false, kv4 = false, state_bf16 = false;
   int kv4_rot = 0;
+  bool row_inv = false;  // ROW_INV: decode / verify rows of steps <= its row cap compute what they compute alone
 };
 
 // What the model can do for speculative verify, and how its verify scratch was sized (Model::enable_spec).

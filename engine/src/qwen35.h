@@ -121,6 +121,12 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
       row_inv_attn = knob::i(KN::ROW_INV_ATTN);
       if (ri > 0 && !fit) { fprintf(stderr, "ROW_INV=1: not a Qwen MoE target on a NAX GPU with attn_gqa (nothing changed)\n"); }
       knob::note(KN::ROW_INV, row_inv, ri < 0);
+      static int said = -1;  // knobs() runs twice; print the final value once it changes
+      if (knob::is_server() && cfg.experts > 0 && said != row_inv && use_gqa) {
+        said = row_inv;
+        fprintf(stderr, "inferd: ROW_INV=%d (%s)%s\n", row_inv, ri < 0 ? "auto" : "set explicitly",
+                row_inv ? ": decode / verify rows of steps <= ROW_INV_ROWS row-invariant (drafted == plain)" : "");
+      }
     }
     moe_dedup = knob::i(KN::MOE_DEDUP);
     moe_dn_hb = knob::i(KN::MOE_DN_HB);
@@ -1862,6 +1868,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     i.exact_ctx_limited = cfg.qwen4 && !qsa_on;
     i.spill = !(cfg.qwen4 || cfg.glm);  // see the server's SPILL_DIR check (Gemma enabled 21 Nov: restored turns proven identical)
     i.kv8 = kv8, i.kv4 = kv4, i.state_bf16 = state_bf16, i.kv4_rot = kv4_rot;
+    i.row_inv = row_inv;
     return i;
   }
   core::DeviceCaps caps() const override {
