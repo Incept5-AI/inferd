@@ -1,6 +1,6 @@
 # inferd knobs
 
-Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 617 knobs: 67 same-bits, 109 bit-changing, 207 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 102 experimental, 132 tooling.
+Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 621 knobs: 67 same-bits, 111 bit-changing, 209 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 102 experimental, 132 tooling.
 
 Values are those after the preset layer and before any model rule; `*` = the default has a model / machine / launch rule (see the doc). `--knobs` (or `INFERD_KNOBS=1`) prints the same table from a binary; `--print-config` prints the values a loaded server resolved.
 
@@ -21,7 +21,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `FN_ATTN_P16` | 0 | 0 | 1 | 0 | bit-changing | flash-next | Flash-Next attn_fn (decode / verify rows, QSA tiles): bf16 P instead of the hi/lo split (PPrec HiLo, the exact default since 22 Nov); on in `legacy` |
 | `FN_ROUTER_BF16` | 0 | 0 | 1 | 0 | bit-changing | flash-next | Flash-Next prefill (>= FN_ROUTER_GEMM rows): bf16 router logits (the bf16 GEMM) instead of fp32 (split-K GEMM, fp32 out, as decode); on in `legacy` |
 
-## correctness (109)
+## correctness (111)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -52,6 +52,8 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `INK_GGV` | bit-changing | inkling | 42 | 42 | 42 | 42 | Inkling 2 Mini routed experts on row-class steps: NSG * 10 + IT of the grouped expert GEMV (ink_ggv); 0 = MLX's per-pair gathered qmv (other bits). Read in models/inkling/model.h |
 | `INK_GGV_CV` | bit-changing | inkling | 16 | 16 | 16 | 16 | Inkling 2 Mini grouped expert GEMV: values per lane chunk, 16 or 8 (8 = MLX's lane shape: other bits, no faster). Read in models/inkling/model.h |
 | `INK_DSPARK` | bit-changing | inkling | 0 | 0 | 0 | 0 | ink_server: draft with the checkpoint's DSpark head (mtp.safetensors) and verify on the target (drafted == plain). Read in tools/ink_server.mm |
+| `INK_DVOCAB` | bit-changing | inkling | 16384* | 16384* | 16384* | 16384* | ink_server with INK_DSPARK: the DSpark drafter scores only the first N ids of models/inkling/dvocab.h's frequency ranking (+ the special tail), from compacted head / fold copies (Q4, IDEAS #9); 0 = the full 200,058-id vocabulary (16,450 ids at the default). Drafter-only: a target token outside the s... |
+| `INK_VERIFY_ROWK` | bit-changing | inkling | 1* | 1* | 1* | 1* | Inkling 2 Mini: a drafted step (verify rows present) of at most INK_ROWK row-class sequences runs on the fixed-order row kernels whatever its row count, as plain steps of that many decoders do (drafted == plain at any INK_SPEC_ROWS); 0 = route by rows (a verify step past INK_ROWK rows leaves the row... |
 | `QSA_DENSE` | bit-changing | flash-next | 0 | 0 | 0 | 0 | Flash-Next: every row attends densely (deviation from the model's rule; A/B and timing) |
 | `FN_ALLOW_LONG` | bit-changing | flash-next | 0 | 0 | 0 | 0 | Flash-Next: allow contexts past the trained length |
 | `NAX_GPU` | bit-changing | all | 1* | 1* | 1* | 1* | force the NAX (M5+) or no-NAX code paths [default: the GPU's Apple10 family (neural accelerators)] |
@@ -135,7 +137,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `X1_LOOK` | bit-changing | all | 0 | 0 | 0 | 0 | StepPipeline (refactor X1, stage 3; needs X1_PICK=1 and no drafter): while every running request decodes greedily with no grammar, logit processing or logprobs and nothing waits, step n+1 (tokens fed from step n's picks on the GPU) is recorded and submitted before step n's picks are read. Drains (wa... |
 | `HY4_CLASS` | bit-changing | hy4 | 1 | 1 | 1 | 1 | hy4_server: no mixed steps (a decode step never shares a step with a prefill chunk, IDEAS #76: batch-invariant replies); 0 = mixed steps. Read in tools/hy4_server.mm |
 
-## perf (244)
+## perf (246)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -143,12 +145,14 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `INK_GGV1` | same-bits | inkling | 41 | 41 | 41 | 41 | Inkling 2 Mini: the grouped expert GEMV's config for a one-row step (same bits as INK_GGV's). Read in models/inkling/model.h |
 | `INK_GGV_PM` | same-bits | inkling | 1 | 1 | 1 | 1 | Inkling 2 Mini grouped expert GEMV: instantiate for the step's most pairs per expert (1/2/4/8; same bits, fewer live registers); 0 forces 8. Read in models/inkling/model.h |
 | `INK_GQMV` | bit-changing? | inkling | 0 | 0 | 0 | 0 | Inkling 2 Mini: RPS * 10 + NSG of ink_gqmv (MLX's gathered qmv arithmetic with a compile-time K; bit-equal to it) where the MLX per-pair route runs; 0 = MLX's fp_gather_qmv. Read in models/inkling/model.h |
+| `INK_MV_R16` | bit-changing? | inkling | 1* | 1* | 1* | 1* | Inkling 2 Mini bf16 / 8-bit row GEMV: 16 rows per threadgroup above 8 rows (one weight read for a 9-16-row step; the per-row expression is unchanged, so the same bits); 0 = 8 rows per threadgroup. Only steps of more than 8 row-class rows reach it (drafted steps with INK_SPEC_ROWS > 8, INK_ROWK above... |
 | `INK_MVK` | bit-changing? | inkling | 0 | 0 | 0 | 0 | Inkling 2 Mini bf16 row GEMV: outputs per simdgroup of the compile-time-K variant (1, 2, 4); 0 = the runtime-K kernel (no gain measured on the M6). Read in models/inkling/model.h |
 | `INK_GMIX` | same-bits | inkling | 1 | 1 | 1 | 1 | Inkling 2 Mini loop-gate mix: rows per threadgroup by step size (same bits); 0 keeps the 16-row form. Read in models/inkling/model.h |
 | `INK_FUSE` | bit-changing? | inkling | 1 | 1 | 1 | 1 | Inkling 2 Mini: fold the previous layer's post-MLP conv into the next layer's first row kernel; 0 runs it alone. Read in models/inkling/model.h |
 | `INK_LEVELS` | same-bits | inkling | 1 | 1 | 1 | 1 | Inkling 2 Mini: one concurrent encoder per step with dependency levels; 0 = the serial encoder (same bits). Read in models/inkling/model.h |
 | `INK_DSPARK_K` | bit-changing? | inkling | 7 | 7 | 7 | 7 | ink_server: the most drafts per round with INK_DSPARK. Read in tools/ink_server.mm |
-| `INK_SPEC_ROWS` | bit-changing? | inkling | 8 | 8 | 8 | 8 | ink_server: verify rows per request the scratch is sized for with INK_DSPARK. Read in tools/ink_server.mm |
+| `INK_SPEC_SAMPLED` | bit-changing? | inkling | 0 | 0 | 0 | 0 | ink_server with INK_DSPARK: sampled requests (temperature > 0, no logits processing) draft too; verification samples each row with the request's RNG and accepts a draft while it equals the sampled token, so a reply is byte-identical to the plain sampled reply with the same seed (P2, 28 Nov). 0 = gre... |
+| `INK_SPEC_ROWS` | bit-changing? | inkling | 8* | 8* | 8* | 8* | ink_server: the step's verify-row budget (decoders + drafts) the scratch and tapes are sized for with INK_DSPARK. A drafted step of at most INK_ROWK sequences stays on the row kernels at any row count (INK_VERIFY_ROWK), so drafted == plain. M5 Pro quick64 8 x 4k drafted 92.7 -> 101.9 (exact) / 108.3... |
 | `INK_SPEC_JOINT` | bit-changing? | inkling | 1 | 1 | 1 | 1 | ink_server: one draft-depth decision per step for all decoding requests, priced by the measured step time (IDEAS #50); 0 = the per-request controller. Read in tools/ink_server.mm |
 | `INK_SPEC_MAXB` | bit-changing? | inkling | 8* | 8* | 8* | 8* | ink_server: no drafts while more than this many requests decode. Read in tools/ink_server.mm [default: 8 with INK_SPEC_JOINT, 2 without] |
 | `INK_SPEC_MIXED` | bit-changing? | inkling | 0 | 0 | 0 | 0 | ink_server: let drafts ride in steps that carry a prefill chunk. Read in tools/ink_server.mm |
