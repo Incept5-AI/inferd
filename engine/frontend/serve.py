@@ -264,15 +264,11 @@ import structured  # response_format: JSON extraction, schema validation, retrie
 def vision():
     global _vision
     if _vision is None:
-        has = any("vision_tower." in k for f in glob.glob(f"{args.model}/*.index.json")
-                  for k in json.load(open(f))["weight_map"])
-        if not has:
-            raise ValueError("this checkpoint has no vision tower; images are not supported")
         if os.environ.get("VISION") != "1":  # inferd sized its KV pool without room for the tower (see run.sh)
             print("serve: loading the vision tower without VISION=1: inferd left no GPU room for it; on machines with "
                   "64 GiB or less, restart with VISION=1 before image work", file=sys.stderr, flush=True)
-        from vision import Vision
-        _vision = Vision(args.model)
+        from vision import load_vision  # per model_type (vision.py): ValueError (400) when the family has no adapter
+        _vision = load_vision(args.model, encode=encode_cached)
     return _vision
 
 
@@ -785,9 +781,22 @@ def render(body):
             raise ValueError("continue_final_message, add_generation_prompt: false, documents, chat_template and a "
                              "forced tool_choice are not supported with images")
         with _vision_lock:
-            tokens, emb, mrope, delta = vision().prepare(body["messages"], tools=tools, **kw)
-        return {"tokens": tokens, "mrope": mrope, "rope_delta": delta,
-                "embeds": base64.b64encode(emb).decode()}, thinking
+            v = vision()
+            if getattr(v, "needs_render", False):  # the served template renders the prompt, images as image parts
+                def _render(msgs):
+                    t = tok.apply_chat_template(msgs, tools=tools, add_generation_prompt=True, tokenize=False,
+                                                **template_kw(kw))
+                    if not thinking and t.endswith(THINK_START) and \
+                            "enable_thinking" not in (getattr(tok, "chat_template", None) or ""):
+                        t += THINK_END
+                    return PROFILE.prompt(t, kw) if PROFILE else t
+                tokens, emb, mrope, delta = v.prepare(body["messages"], tools=tools, render=_render, **kw)
+            else:
+                tokens, emb, mrope, delta = v.prepare(body["messages"], tools=tools, **kw)
+        out = {"tokens": tokens, "embeds": base64.b64encode(emb).decode()}
+        if mrope is not None:
+            out.update(mrope=mrope, rope_delta=delta)
+        return out, thinking
     text = tok.apply_chat_template(body["messages"], tools=tools, add_generation_prompt=agp, tokenize=False,
                                    **extra, **template_kw(kw))
     # Templates without an enable_thinking switch that always open a think block (GLM-5.3: "<|assistant|><think>",

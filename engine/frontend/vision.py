@@ -218,3 +218,126 @@ class Vision:
         emb = np.array(feats.view(mx.uint16)).astype("<u2").tobytes()
         mrope = np.array(pos)[:, 0, :].T.reshape(-1).astype(int).tolist()  # [L, 3] flattened
         return tokens.tolist(), emb, mrope, int(np.array(delta).reshape(-1)[0])
+
+
+# ---- Per-model_type towers (lane mm, 28 Nov 2026) ----------------------------------------------------------------
+# Qwen3.5 / 3.6 / 3.8 and Flash-Next share the Qwen3-VL tower and M-RoPE (Vision above, unchanged). Other families get
+# an adapter that renders the prompt with the SERVED template (serve.py passes `render`: the same text a text-only
+# request would get, images left as image parts), expands each image placeholder into its span and returns the span
+# rows' embeddings. Engines take rows with ids >= vocab from `embeds`, in order; adapters without M-RoPE return
+# mrope None (1-D positions).
+QWEN_TYPES = ("qwen3_5", "qwen3_5_moe", "qwen4_exp")
+
+
+def _tower_keys(model_dir, prefixes):
+    """{shard path: [tensor names]} for the tensors under `prefixes` (one shard read per file that holds any)."""
+    idx = glob.glob(f"{model_dir}/*.index.json")
+    if idx:
+        wm = json.load(open(idx[0]))["weight_map"]
+        by = {}
+        for k, f in wm.items():
+            if k.startswith(prefixes):
+                by.setdefault(f"{model_dir}/{f}", []).append(k)
+        return by
+    by = {}
+    for f in glob.glob(f"{model_dir}/*.safetensors"):
+        ks = [k for k in mx.load(f) if k.startswith(prefixes)]
+        if ks:
+            by[f] = ks
+    return by
+
+
+def _load_prefixed(model_dir, prefixes):
+    w = {}
+    for f, ks in _tower_keys(model_dir, prefixes).items():
+        t = mx.load(f)
+        for k in ks:
+            w[k] = t[k]
+    return w
+
+
+def _collect_images(messages, budget):
+    """Decoded images in message / part order (the order templates emit their placeholders)."""
+    images = []
+    for m in messages:
+        c = m.get("content")
+        if isinstance(c, list):
+            for p in c:
+                if p.get("type") == "image_url":
+                    images.append(load_image(p["image_url"]["url"] if isinstance(p["image_url"], dict) else p["image_url"], budget))
+                elif p.get("type") == "image":
+                    images.append(load_image(p.get("image") or p.get("url"), budget))
+    return images
+
+
+class DeepseekVision:
+    """DeepSeek V4.1 Flash (mlx_vlm models/deepseek_v41): ViT (patch 14, 32 layers) + Aligner (3x3 downsample) per
+    image; each `<｜deepseek_image｜>` placeholder becomes [start, (IMAGE x w, NEWLINE) x h, end]. Every span row is
+    sent in `embeds` (IMAGE rows: aligner features; delimiter rows: the checkpoint's learned image_start / image_newline
+    / image_end vectors), so the engine treats every id >= vocab alike (router bias_vl, Engram off for those rows)."""
+    needs_render = True
+
+    def __init__(self, model_dir, encode):
+        from mlx_vlm.models.deepseek_v41 import processing_deepseek_v41 as dp
+        from mlx_vlm.models.deepseek_v41.config import ModelConfig
+        from mlx_vlm.models.deepseek_v41.vision import Aligner, ViT
+        raw = json.load(open(f"{model_dir}/config.json"))
+        self.dp, self.encode = dp, encode
+        self.cfg = ModelConfig.from_dict(raw)
+        self.vocab = raw["vocab_size"]
+        self.image_token = raw["image_token_id"]
+        self.vit, self.aligner = ViT(self.cfg), Aligner(self.cfg)
+        w = _load_prefixed(model_dir, ("vision.", "aligner.", "image_start", "image_end", "image_newline"))
+        if not any(k.startswith("vision.") for k in w):
+            raise ValueError("this checkpoint has no vision tower; images are not supported")
+        self.vit.load_weights([(k.removeprefix("vision."), v) for k, v in w.items() if k.startswith("vision.")])
+        self.aligner.load_weights([(k.removeprefix("aligner."), v) for k, v in w.items() if k.startswith("aligner.")])
+        self.marks = {dp.IMAGE_START: w["image_start"], dp.IMAGE_NEW_LINE: w["image_newline"], dp.IMAGE_END: w["image_end"]}
+        mx.eval(self.vit.parameters(), self.aligner.parameters(), list(self.marks.values()))
+        self.prep_digest = hashlib.sha256(json.dumps({"vision": raw.get("vision_config"), "vocab": self.vocab,
+                                                      "image_token": self.image_token, "type": "deepseek_v41"},
+                                                     sort_keys=True).encode()).digest()
+
+    def prepare(self, messages, tools=None, render=None, **template_kw):
+        budget = Budget()
+        images = _collect_images(messages, budget)
+        text = render(messages)
+        ids = self.encode(text)
+        n_ph = sum(t == self.image_token for t in ids)
+        if n_ph != len(images):
+            raise ValueError(f"the prompt has {n_ph} image placeholders for {len(images)} images")
+        toks, types, spans = self.dp.prepare_vl_inputs(ids, images, self.cfg)
+        tokens = np.array(toks, dtype=np.int64)
+        rows = []
+        for k, sp in enumerate(spans):
+            feats = self.aligner(self.vit(sp.patches, sp.n_vit_h, sp.n_vit_w), sp.n_vit_h, sp.n_vit_w)
+            ty = sp.types
+            order, out = 0, []
+            for c in ty:
+                if c == self.dp.IMAGE:
+                    out.append(feats[order]); order += 1
+                else:
+                    out.append(self.marks[c])
+            if order != feats.shape[0]:
+                raise ValueError(f"image {k}: {feats.shape[0]} aligner rows for {order} image slots")
+            rows.append(mx.stack(out).astype(mx.bfloat16))
+            ident = image_identity(images[k], [1, sp.n_vit_h, sp.n_vit_w], self.prep_digest)
+            tokens[sp.start:sp.start + len(ty)] = image_keys(ident, len(ty), self.vocab)
+        emb = mx.concatenate(rows) if rows else mx.zeros((0, self.cfg.hidden_size), mx.bfloat16)
+        mx.eval(emb)
+        return tokens.tolist(), np.array(emb.view(mx.uint16)).astype("<u2").tobytes(), None, 0
+
+
+def load_vision(model_dir, encode=None):
+    """The image adapter for this checkpoint, or ValueError naming why images are not supported."""
+    raw = json.load(open(f"{model_dir}/config.json"))
+    mt = raw.get("model_type", "")
+    if not raw.get("vision_config"):
+        raise ValueError("this checkpoint has no vision tower; images are not supported")
+    if mt in QWEN_TYPES:
+        if not _tower_keys(model_dir, ("vision_tower.",)):
+            raise ValueError("this checkpoint has no vision tower; images are not supported")
+        return Vision(model_dir)
+    if mt == "deepseek_v41":
+        return DeepseekVision(model_dir, encode)
+    raise ValueError(f"images are not supported for {mt} checkpoints yet")

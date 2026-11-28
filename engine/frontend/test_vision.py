@@ -130,5 +130,29 @@ class Limits(unittest.TestCase):
             vision.load_image("/etc/passwd")
 
 
+class Adapters(unittest.TestCase):
+    """load_vision refuses, with a reason, what it cannot serve (no weights are read for these)."""
+
+    def _dir(self, cfg):
+        import json, tempfile
+        d = tempfile.mkdtemp()
+        json.dump(cfg, open(os.path.join(d, "config.json"), "w"))
+        json.dump({"weight_map": {"model.embed_tokens.weight": "a.safetensors"}}, open(os.path.join(d, "model.safetensors.index.json"), "w"))
+        return d
+
+    def test_text_only(self):
+        with self.assertRaisesRegex(ValueError, "no vision tower"):
+            vision.load_vision(self._dir({"model_type": "glm_moe_dsa"}))
+
+    def test_qwen_without_tower(self):
+        with self.assertRaisesRegex(ValueError, "no vision tower"):
+            vision.load_vision(self._dir({"model_type": "qwen3_5", "vision_config": {"depth": 1}}))
+
+    def test_unsupported_family(self):
+        for mt in ("gemma4", "muse_glimmer", "inkling2_loop", "glm5_next", "hy_v4_flash"):
+            with self.assertRaisesRegex(ValueError, "not supported for " + mt):
+                vision.load_vision(self._dir({"model_type": mt, "vision_config": {"x": 1}}))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
