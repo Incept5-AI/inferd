@@ -304,7 +304,7 @@ struct Dialect {
   bool ds = false;             // ds_server: strict integers (json i(), which throws), id 0 when absent, seed from
                                // random_device when absent, nested stop arrays skipped, its done line ("spec":0 always,
                                // stop_tok whenever set) and its own error texts
-  bool one_unsupported = false;  // hy4: one "not supported" answer for an unknown op and for ctx / json_schema / embeds
+  bool one_unsupported = false;  // (unused since S3: one unknown-op text for every server)
   bool unsupported_yet = false;  // ink / glm5f: "... not supported by <name> yet"
   int end_rows = 0;            // the context rule: a stream ends ("length") once fed + end_rows + reserve >= capacity
                                // (fed: tokens in its cache before the newest; hy4 2, ink / glm5f 1, ds 0 = no rule)
@@ -340,23 +340,19 @@ struct Line {
   std::string op;
   std::string bad;  // a request refused as a whole (control() answers it)
 };
-// false: the line does not parse (every per-model server then drops the client). Under ds an id that is not an integer
-// is answered from the id at the line's tail (proto::tail_id, as server.mm), else the client is dropped (S3: it threw
-// out of the loop and ended the process).
+// false: the line does not parse (every per-model server then drops the client). An id that is not an integer is
+// answered from the id at the line's tail (proto::tail_id, as server.mm), else the client is dropped (S3: ds threw out
+// of the loop and ended the process; the other dialects truncated it through a double).
 inline bool parse_line(const Dialect& d, const std::string& text, Line& l) {
+  (void)d;
   try { l.v = json::parse(text); } catch (...) { return false; }
-  if (d.ds) {
-    l.op = l.v.has("op") ? l.v["op"].s : "gen";
-    try {
-      l.id = l.v.has("id") ? (long long)(uint64_t)l.v["id"].i64() : 0;
-    } catch (const std::exception& e) {
-      l.id = (long long)proto::tail_id(text);
-      if (!l.id) return false;
-      l.bad = "id: " + proto::plain(e.what());
-    }
-  } else {
-    l.id = l.v["id"].exact ? l.v["id"].ll : (long long)l.v["id"].n;
-    l.op = l.v.has("op") ? l.v["op"].s : "gen";
+  l.op = l.v.has("op") ? l.v["op"].s : "gen";
+  try {
+    l.id = l.v.has("id") ? (long long)(uint64_t)l.v["id"].i64() : 0;
+  } catch (const std::exception& e) {
+    l.id = (long long)proto::tail_id(text);
+    if (!l.id) return false;
+    l.bad = "id: " + proto::plain(e.what());
   }
   return true;
 }
@@ -428,18 +424,9 @@ inline Op control(const Dialect& d, const Line& l, Sink&& sink, Cs&... cs) {
   if (!l.bad.empty()) { sink(error_line(d, l.id, "error: bad request: " + l.bad)); return Op::done; }
   if (l.op == "cancel") { mark_cancel(l.id, cs...); return Op::done; }
   if (l.op == "vocab") return Op::done;
-  if (d.ds) {
-    if (l.op != "gen") { sink(error_line(d, l.id, l.op == "stats" ? "ok" : std::string("error: not supported by ") + d.name)); return Op::done; }
-    return Op::gen;
-  }
-  if (l.op == "stats") { sink(head(d, l.id) + "\"done\":\"ok\",\"stats\":{}}"); return Op::done; }
-  const bool unsupported = l.v.has("ctx") || l.v.has("json_schema") || l.v.has("embeds");
-  if (d.one_unsupported && (l.op != "gen" || unsupported)) {
-    sink(error_line(d, l.id, std::string("error: not supported by ") + d.name));
-    return Op::done;
-  }
-  if (l.op != "gen") { sink(error_line(d, l.id, "error: unknown op")); return Op::done; }
-  if (unsupported) {
+  if (l.op == "stats") { sink(head(d, l.id) + "\"done\":\"ok\",\"stats\":{}}"); return Op::done; }  // S3: ds had no key
+  if (l.op != "gen") { sink(error_line(d, l.id, "error: bad request: unknown op")); return Op::done; }  // server.mm's text
+  if (!d.ds && (l.v.has("ctx") || l.v.has("json_schema") || l.v.has("embeds"))) {
     sink(error_line(d, l.id, std::string("error: not supported by ") + d.name + (d.unsupported_yet ? " yet" : "")));
     return Op::done;
   }
@@ -448,31 +435,33 @@ inline Op control(const Dialect& d, const Line& l, Sink&& sink, Cs&... cs) {
 
 // The common "gen" fields of a dialect into r (throws on a field it reads strictly and that does not hold its type).
 inline void parse_fields(const Dialect& d, const json::Value& v, Stream& r) {
+  // S3: every dialect reads integers and numbers strictly (hy4 / ink / glm5f truncated 1.5 to 1 and read "x" as 0)
+  auto ival = [](const json::Value& x, const char* k) {
+    try { return x.i(); } catch (const std::exception& e) { throw std::runtime_error(std::string(k) + ": " + e.what()); }
+  };
+  auto num = [&](const char* k) {
+    if (v[k].type != json::Value::Num) throw std::runtime_error(std::string(k) + " must be a number");
+    return v[k].n;
+  };
+  for (auto& t : v["tokens"].a) r.prompt.push_back(ival(t, "tokens"));
+  if (v.has("max_tokens")) r.max_tokens = ival(v["max_tokens"], "max_tokens");
+  if (v.has("temperature")) r.temperature = (float)num("temperature");
+  if (v.has("top_p")) r.top_p = (float)num("top_p");
+  if (v.has("top_k")) r.top_k = ival(v["top_k"], "top_k");
   if (d.ds) {
-    for (auto& t : v["tokens"].a) r.prompt.push_back(t.i());
-    if (v.has("max_tokens")) r.max_tokens = v["max_tokens"].i();
-    if (v.has("temperature")) r.temperature = (float)v["temperature"].n;
-    if (v.has("top_p")) r.top_p = (float)v["top_p"].n;
-    if (v.has("top_k")) r.top_k = v["top_k"].i();
     r.rng.seed(v.has("seed") ? (uint64_t)v["seed"].i64() : std::random_device{}());
-    if (v.has("stop")) for (auto& t : v["stop"].a) if (t.type != json::Value::Arr) r.stop.push_back(t.i());
-  } else {
-    for (auto& t : v["tokens"].a) r.prompt.push_back((int)t.n);
-    if (v.has("max_tokens")) r.max_tokens = (int)v["max_tokens"].n;
-    if (v.has("temperature")) r.temperature = (float)v["temperature"].n;
-    if (v.has("top_p")) r.top_p = (float)v["top_p"].n;
-    if (v.has("top_k")) r.top_k = (int)v["top_k"].n;
-    if (d.seed_exact) {  // IDEAS #114 (ea7e2be): a seed never stops a server
-      uint64_t seed = lproc::default_seed((uint64_t)r.id);
-      if (v.has("seed")) {
-        if (const std::string bad = lproc::seed_of(v["seed"], seed); !bad.empty())
-          throw std::runtime_error(bad);  // parse_gen answers "error: bad request: <bad>"
-      }
-      r.rng.seed(seed);
-    } else if (v.has("seed")) {
-      r.rng.seed((uint64_t)v["seed"].n);
+  } else if (d.seed_exact) {  // IDEAS #114 (ea7e2be): a seed never stops a server
+    uint64_t seed = lproc::default_seed((uint64_t)r.id);
+    if (v.has("seed")) {
+      if (const std::string bad = lproc::seed_of(v["seed"], seed); !bad.empty())
+        throw std::runtime_error(bad);  // parse_gen answers "error: bad request: <bad>"
     }
-    for (auto& t : v["stop"].a) r.stop.push_back((int)t.n);
+    r.rng.seed(seed);
+  } else if (v.has("seed")) {
+    r.rng.seed((uint64_t)num("seed"));
+  }
+  for (auto& t : v["stop"].a) r.stop.push_back(ival(t, "stop"));
+  if (!d.ds) {
     std::sort(r.stop.begin(), r.stop.end());
     r.stop.erase(std::unique(r.stop.begin(), r.stop.end()), r.stop.end());
   }
