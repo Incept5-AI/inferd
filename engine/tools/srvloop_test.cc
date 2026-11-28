@@ -16,9 +16,13 @@
 #include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <atomic>
+#include <deque>
 #include <map>
+#include <mutex>
 #include <memory>
 #include <string>
 #include <thread>
@@ -69,6 +73,8 @@ struct Feat {
   bool ds = false;        // cancel_first
   bool drop = false;      // Engine::drop (ink / glm5f / ds: the disconnect has its own release)
   bool pool = false;      // Engine::iter
+  int budget = 0;         // S7: a KV budget in tokens (0: none): admit by it, preempt the newest (Tok::requeue), and a
+                          // prompt that can never fit ends in admit with the engine's own done line (Tok::done)
   const char* nan_why = "error: non-finite logits";
 };
 
@@ -76,6 +82,7 @@ struct Counts {
   int made = 0, arrived = 0, destroyed = 0, admitted = 0, released = 0, dropped = 0, rounds = 0, gone = 0;
   int fed_bad = 0, cap_bad = 0, cancel_seen = 0, waiting_bad = 0, wait_seen = 0, outside = 0, iters = 0;
   int multi_rows = 0, trims = 0, pipe_steps = 0, admit_drains = 0, round_drains = 0, refusals = 0;
+  int preempted = 0, readmitted = 0, engine_done = 0, budget_bad = 0;
 };
 
 struct State {  // the stub server's state across rounds (a real server's locals)
@@ -85,6 +92,13 @@ struct State {  // the stub server's state across rounds (a real server's locals
   int pk = 0;
   std::vector<int> ring[2];
   std::vector<Req*> pw;
+  std::vector<Req*> adm;        // budget: admitted streams (each holds prompt + reply + 1 tokens)
+  int used() const {
+    int u = 0;
+    for (Req* r : adm) u += (int)(r->prompt.size() + r->gen.size()) + 1;
+    return u;
+  }
+  void out(Req* r) { adm.erase(std::remove(adm.begin(), adm.end(), r), adm.end()); }
 };
 
 srv::Engine stub(const srv::Dialect& d, int cap, int max_running, const Feat& f, Counts& n) {
@@ -125,6 +139,19 @@ srv::Engine stub(const srv::Dialect& d, int cap, int max_running, const Feat& f,
     for (size_t i = 0; i < st->slot_busy.size() && slot < 0; i++) if (!st->slot_busy[i]) slot = (int)i;
     if (slot < 0) { n.refusals++; return false; }
     if (f.pipe && drain(tok)) n.admit_drains++;  // the in-flight step may still write slot state
+    if (f.budget) {
+      Req& q = static_cast<Req&>(s);
+      const int need = (int)(q.prompt.size() + q.gen.size()) + 1;
+      if ((int)q.prompt.size() + q.max_tokens > f.budget) {  // never fits: the engine's own done line
+        st->slot_busy[slot] = 1, q.slot = slot, q.fed.clear(), n.admitted++, n.engine_done++;
+        tok.done(q, "{\"id\":" + std::to_string(q.id) + ",\"done\":\"error: prompt exceeds the KV budget\",\"p\":" +
+                        std::to_string(q.prompt.size()) + ",\"c\":0,\"cached\":0,\"spec\":0}");
+        return true;
+      }
+      if (st->used() + need > f.budget) { n.refusals++; return false; }
+      st->adm.push_back(&q);
+      if (!q.gen.empty()) n.readmitted++;
+    }
     st->slot_busy[slot] = 1;
     Req& r = static_cast<Req&>(s);
     r.slot = slot;
@@ -163,10 +190,24 @@ srv::Engine stub(const srv::Dialect& d, int cap, int max_running, const Feat& f,
       }
       if (st->pin) return;
     }
+    if (f.budget) {  // each stream's next token must fit: preempt the newest until it does
+      while (st->used() > f.budget) {
+        Req* v = nullptr;
+        for (size_t i = R.size(); i-- > 0;) if (!R[i]->requeued && !R[i]->ended && !R[i]->cancelled) { v = R[i]; break; }
+        if (!v) break;
+        st->out(v);
+        st->slot_busy[v->slot] = 0;
+        v->decoding = false;
+        v->drafts.clear();
+        n.preempted++;
+        tok.requeue(*v);
+      }
+      if (st->used() > f.budget) n.budget_bad++;
+    }
     auto bad_row = [](Req& r) { return r.nan_row() && r.gen.size() == 2; };
     for (Req* rp : R) {  // decode rows (drafted: next + drafts, verified)
       Req& r = *rp;
-      if (r.cancelled || r.ended || !r.decoding) continue;  // ended: by a drain before this step
+      if (r.cancelled || r.ended || !r.decoding || r.requeued) continue;  // ended: by a drain before this step
       if (bad_row(r)) { r.fed.push_back(r.next); tok.end(r, f.nan_why); continue; }
       std::vector<int> o{r.next};
       o.insert(o.end(), r.drafts.begin(), r.drafts.end());
@@ -214,7 +255,14 @@ srv::Engine stub(const srv::Dialect& d, int cap, int max_running, const Feat& f,
     }
     for (Req* rp : R) {  // one whole prompt a round
       Req& r = *rp;
-      if (r.cancelled || r.ended || r.decoding) continue;
+      if (r.cancelled || r.ended || r.decoding || r.requeued) continue;
+      if (f.budget && !r.gen.empty()) {  // re-admitted after a preemption: recompute prompt + reply, no token
+        r.fed = r.prompt;
+        r.fed.insert(r.fed.end(), r.gen.begin(), r.gen.end() - 1);
+        r.next = r.gen.back();
+        r.decoding = true;
+        break;
+      }
       r.fed = r.prompt;
       r.decoding = true;
       const auto row = row_of((int)r.fed.size(), r.fed.back());
@@ -225,10 +273,11 @@ srv::Engine stub(const srv::Dialect& d, int cap, int max_running, const Feat& f,
     }
   };
   auto free_slot = [st](srv::Stream& s) { st->slot_busy[static_cast<Req&>(s).slot] = 0; };
-  e.release = [f, &n, inside, free_slot](srv::Stream& s) {
+  e.release = [st, f, &n, inside, free_slot](srv::Stream& s) {
     inside();
     n.released++;
     free_slot(s);
+    if (f.budget) st->out(&static_cast<Req&>(s));
     const Req& r = static_cast<const Req&>(s);
     // the state a drafted reply leaves: every emitted token but the last fed (a stop inside a row trimmed); after an
     // end() every emitted token fed
@@ -239,9 +288,163 @@ srv::Engine stub(const srv::Dialect& d, int cap, int max_running, const Feat& f,
       if (r.fed != want) n.fed_bad++;
     }
   };
-  if (f.drop) e.drop = [&n, free_slot](srv::Stream& s) { n.dropped++; free_slot(s); };
+  if (f.drop) e.drop = [st, &n, free_slot](srv::Stream& s) { n.dropped++; free_slot(s); st->out(&static_cast<Req&>(s)); };
   e.gone = [st, &n] { n.gone++; st->pin = false; st->pw.clear(); };
   e.busy = [st] { return st->pin; };
+  return e;
+}
+
+// S7: a SchedulerEngine-shaped stub (tools/server.mm's shape on srv::serve). It keeps its own queue, as the core
+// Scheduler does: every line comes in through Engine::op (gen -> submit, cancel, stats; a refused line answered with
+// server.mm's event line), admission is by a KV budget in blocks (prompt + reply + 1 tokens, 4-token blocks), a step
+// that cannot grow a sequence preempts the newest running one (back to the head of its waiting line, recomputed on
+// re-admission), and it writes its own token / done lines (srv::event_line with Scheduler-style extras) through the Tok
+// it was handed in Engine::connected. The loop's waiting / running stay empty; Engine::busy is "not idle", round is one
+// step (round_idle: after every wake-up, idle too), guard holds the stub's scheduler lock (a shutdown thread takes it),
+// gone drains (finish every running "cancelled", drop the waiting).
+struct SSeq {
+  uint64_t id = 0;
+  std::vector<int> prompt, gen;
+  int max_tokens = 256, blocks = 0, stop_tok = -1;
+  std::vector<int> stop;
+  bool slow = false;  // prompt starts with 99: its steps take 300 ms (flush_before_round test)
+};
+struct SchedStub {
+  static constexpr int kBlk = 4;
+  int pool = 0, free_blocks = 0;
+  std::deque<SSeq> waiting;
+  std::vector<SSeq> running;
+  std::function<void(const std::string&)> emit;
+  int steps = 0, idle_steps = 0, preempted = 0, resumed = 0, rounds_unlocked = 0, gone = 0;
+  std::mutex mu;            // the scheduler lock (server.mm's sch_mu)
+  std::atomic<bool> stopping{false}, locked{false};
+  static int blocks_for(int n) { return (n + kBlk - 1) / kBlk; }
+  bool idle() const { return waiting.empty() && running.empty(); }
+  void event(uint64_t id, bool done, int t, const std::string& why, int p, int c, const std::string& extra) {
+    std::string o;
+    srv::event_line(o, id, done, t, why, p, c, 0, extra);
+    emit(o);
+  }
+  void finish(size_t i, const std::string& why) {
+    SSeq& q = running[i];
+    event(q.id, true, 0, why, (int)q.prompt.size(), (int)q.gen.size(),
+          std::string(",\"spec\":0") + (why == "stop" ? ",\"stop_tok\":" + std::to_string(q.stop_tok) : ""));
+    free_blocks += q.blocks;
+    running.erase(running.begin() + i);
+  }
+  void submit(SSeq q) {
+    if (q.prompt.empty() || blocks_for((int)q.prompt.size() + q.max_tokens) > pool) {
+      event(q.id, true, 0, "error: prompt plus max_tokens exceeds the KV pool", (int)q.prompt.size(), 0, "");
+      return;
+    }
+    waiting.push_back(std::move(q));
+  }
+  void cancel(uint64_t id) {
+    for (auto it = waiting.begin(); it != waiting.end(); ++it)
+      if (it->id == id) { event(id, true, 0, "cancelled", (int)it->prompt.size(), 0, ""); waiting.erase(it); return; }
+    for (size_t i = 0; i < running.size(); i++) if (running[i].id == id) { finish(i, "cancelled"); return; }
+  }
+  void preempt(size_t i) {  // the newest first: back to the head of the waiting line, its blocks freed
+    SSeq q = std::move(running[i]);
+    running.erase(running.begin() + i);
+    free_blocks += q.blocks;
+    q.blocks = 0;
+    preempted++;
+    waiting.push_front(std::move(q));
+  }
+  void step() {
+    if (!locked) rounds_unlocked++;
+    steps++;
+    if (idle()) { idle_steps++; return; }
+    while (!waiting.empty()) {  // admission by the KV budget
+      SSeq& q = waiting.front();
+      const int need = blocks_for((int)(q.prompt.size() + q.gen.size()) + 1);
+      if (need > free_blocks) break;
+      q.blocks = need;
+      free_blocks -= need;
+      resumed += !q.gen.empty();
+      running.push_back(std::move(q));
+      waiting.pop_front();
+    }
+    bool slow = false;
+    for (size_t i = 0; i < running.size();) {
+      SSeq& q = running[i];
+      const int need = blocks_for((int)(q.prompt.size() + q.gen.size()) + 1);
+      while (need > q.blocks && free_blocks == 0 && running.size() > i + 1) preempt(running.size() - 1);
+      if (need > q.blocks && free_blocks == 0) { preempt(i); continue; }
+      if (need > q.blocks) { q.blocks++; free_blocks--; }
+      slow |= q.slow;
+      std::vector<int> seq = q.prompt;
+      seq.insert(seq.end(), q.gen.begin(), q.gen.end());
+      const int t = greedy_after(seq);
+      if (std::find(q.stop.begin(), q.stop.end(), t) != q.stop.end()) { q.stop_tok = t; finish(i, "stop"); continue; }
+      q.gen.push_back(t);
+      event(q.id, false, t, "", 0, 0, "");
+      if ((int)q.gen.size() >= q.max_tokens) { finish(i, "length"); continue; }
+      i++;
+    }
+    if (slow) std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  }
+};
+
+srv::Engine sched_engine(SchedStub& S, const srv::Tok*& client) {
+  srv::Engine e;
+  e.d = &srv::kInferd, e.name = "sched-stub", e.V = kV;
+  e.connected = [&S, &client](const srv::Tok& tok) {
+    client = &tok;
+    S.emit = [&tok](const std::string& l) { tok.write(l); };
+  };
+  e.op = [&S](srv::In& in, const srv::Tok& tok) {
+    try {
+      if (!in.reject.empty()) {  // as server.mm: its own event line
+        if (in.reject_id) { std::string o; srv::event_line(o, in.reject_id, true, 0, in.reject, 0, 0, 0, ""); tok.write(o); }
+        return true;
+      }
+      const json::Value v = json::parse(in.text);
+      const uint64_t id = (uint64_t)v["id"].i64();
+      const std::string op = v["op"].s;
+      if (op == "cancel") { S.cancel(id); return true; }
+      if (op == "stats") { tok.write(srv::op_done(id, "ok", ",\"stats\":{\"preempted\":" + std::to_string(S.preempted) + "}")); return true; }
+      SSeq q;
+      q.id = id;
+      for (auto& t : v["tokens"].a) q.prompt.push_back(t.i());
+      if (v.has("max_tokens")) q.max_tokens = v["max_tokens"].i();
+      for (auto& t : v["stop"].a) q.stop.push_back(t.i());
+      q.slow = !q.prompt.empty() && q.prompt[0] == 99;
+      S.submit(std::move(q));
+    } catch (const std::exception& ex) {
+      std::string o;
+      srv::event_line(o, proto::tail_id(in.text), true, 0, std::string("error: bad request: ") + ex.what(), 0, 0, 0, "");
+      tok.write(o);
+    }
+    return true;
+  };
+  e.busy = [&S] { return !S.idle(); };
+  e.round = [&S](std::vector<srv::Stream*>& running, const srv::Tok&) {
+    if (!running.empty()) S.rounds_unlocked += 1000;  // the loop never holds a stream of this engine's
+    S.step();
+  };
+  e.round_idle = true;
+  e.flush_before_round = true;
+  e.stop_at_eof = true;
+  e.guard = [&S](const std::function<void()>& body) {
+    while (S.stopping) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    std::lock_guard<std::mutex> l(S.mu);
+    S.locked = true;
+    body();
+    S.locked = false;
+  };
+  e.make = [] { return new srv::Stream; };
+  e.destroy = [](srv::Stream* s) { delete s; };
+  e.admit = [](srv::Stream&, const srv::Tok&) { return false; };
+  e.fed = [](const srv::Stream&) { return 0; };
+  e.next = [](srv::Stream&, int) {};
+  e.release = [](srv::Stream&) {};
+  e.gone = [&S] {
+    S.gone++;
+    while (!S.running.empty()) S.finish(S.running.size() - 1, "cancelled");
+    S.waiting.clear();
+  };
   return e;
 }
 
@@ -399,7 +602,132 @@ int main() {
     check(n.made == n.destroyed && n.gone == 1, "disconnect", w);
     printf("srvloop_test: %s: %d lines through the hook, 2 answered by it, an oversized line refused to its tail id\n", w, seen);
   }
+  {  // S7c: loop-tracked streams under a KV budget: admission by budget, preemption of the newest (Tok::requeue), re-admission
+     // with the reply kept, and an engine-written done line (Tok::done) for a prompt that can never fit
+    const char* w = "budget";
+    Counts n;
+    Feat f;
+    f.budget = 40;
+    srv::Engine e = stub(srv::kHy4, 256, 8, f, n);
+    int sv[2];
+    socketpair(AF_UNIX, SOCK_STREAM, 0, sv);
+    std::thread th([&] { srv::serve(e, sv[1], 64u << 20, 30); });
+    Client c{sv[0]};
+    for (int k = 0; k < 4; k++)
+      c.send(R"({"op":"gen","id":)" + std::to_string(60 + k) + R"(,"tokens":[)" + std::to_string(k + 1) + "," + std::to_string(k + 2) +
+             "," + std::to_string(k + 3) + R"(],"max_tokens":12})");
+    std::string big = R"({"op":"gen","id":64,"max_tokens":20,"tokens":[1)";
+    for (int i = 1; i < 30; i++) big += ",1";
+    c.send(big + "]}");
+    check(c.until([&] { for (int k = 60; k <= 64; k++) if (!c.done.count(k)) return false; return true; }), "all answered", w);
+    bool same = true;
+    for (int k = 0; k < 4; k++)
+      same = same && c.toks[60 + k] == replay({k + 1, k + 2, k + 3}, 12) && c.done[60 + k]["done"].s == "length" &&
+             c.done[60 + k]["c"].i() == 12;
+    check(same, "greedy tokens equal the replay through preemption and re-admission", w);
+    check(c.done[64]["done"].s == "error: prompt exceeds the KV budget" && c.toks[64].empty(), "the engine's own done line (Tok::done)", w);
+    check(n.preempted > 0 && n.readmitted > 0 && n.budget_bad == 0, "preempted, re-admitted, never over the budget", w);
+    close(sv[0]);
+    th.join();
+    check(n.made == n.destroyed && n.admitted == n.released + n.dropped + n.preempted, "every admission released or preempted", w);
+    printf("srvloop_test: %s: %d preemptions, %d re-admissions, %d refusals at a %d-token budget, 1 engine-written done line\n", w,
+           n.preempted, n.readmitted, n.refusals, f.budget);
+  }
+  {  // S7d shape: the SchedulerEngine stub (own queue, op hook, own event lines, guard, round_idle, flush_before_round)
+    const char* w = "sched";
+    SchedStub S;
+    S.pool = S.free_blocks = 12;  // 48 tokens: four 3-token prompts x 14 tokens do not fit together
+    const srv::Tok* client = nullptr;
+    srv::Engine e = sched_engine(S, client);
+    int sv[2];
+    socketpair(AF_UNIX, SOCK_STREAM, 0, sv);
+    std::thread th([&] { srv::serve(e, sv[1], 64u << 20, 30); });
+    Client c{sv[0]};
+    for (int k = 0; k < 4; k++)
+      c.send(R"({"op":"gen","id":)" + std::to_string(80 + k) + R"(,"tokens":[)" + std::to_string(k + 4) + "," + std::to_string(k + 5) +
+             "," + std::to_string(k + 6) + R"(],"max_tokens":14})");
+    const std::vector<int> g85 = replay({2, 3}, 10);
+    c.send(R"({"op":"gen","id":85,"tokens":[2,3],"max_tokens":10,"stop":[)" + std::to_string(g85[4]) + "]}");
+    c.send(R"({"op":"gen","id":86,"tokens":[1],"max_tokens":100})");  // never fits: refused by the engine
+    c.send(R"({"op":"gen","id":87,"tokens":[3],"max_tokens":30})");
+    c.send(R"({"op":"cancel","id":87})");
+    check(c.until([&] { for (int k : {80, 81, 82, 83, 85, 86, 87}) if (!c.done.count(k)) return false; return true; }), "all answered", w);
+    for (int k : {80, 81, 82, 83, 85, 86, 87}) if (!c.done.count(k)) fprintf(stderr, "srvloop_test: sched: id %d unanswered\n", k);
+    bool same = true;
+    for (int k = 0; k < 4; k++)
+      same = same && c.toks[80 + k] == replay({k + 4, k + 5, k + 6}, 14) && c.done[80 + k]["done"].s == "length";
+    check(same, "greedy tokens equal the replay (admission by budget, the newest preempted)", w);
+    check(c.toks[85] == std::vector<int>(g85.begin(), g85.begin() + 4) && c.done[85]["done"].s == "stop" &&
+              c.done[85]["stop_tok"].i() == g85[4] && c.done[85]["spec"].i() == 0, "stop with the engine's extras", w);
+    check(c.done[86]["done"].s == "error: prompt plus max_tokens exceeds the KV pool", "the engine's refusal", w);
+    check(c.done[87]["done"].s == "cancelled", "a cancel through the hook", w);
+    check(S.preempted > 0 && S.resumed > 0, "preemption and resumption inside the engine", w);
+    // stats through the hook, answered before a slow round (flush_before_round), and idle rounds (round_idle)
+    const int idle0 = S.idle_steps;
+    c.send(R"({"op":"gen","id":88,"tokens":[99,1],"max_tokens":3})");
+    const auto t0 = std::chrono::steady_clock::now();
+    c.send(R"({"op":"stats","id":89})");
+    check(c.until([&] { return !c.other.empty(); }), "stats answered", w);
+    const double ms = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() * 1e3;
+    check(c.other.back().find("\"preempted\":") != std::string::npos, "the engine's stats line", w);
+    check(c.until([&] { return c.done.count(88) > 0; }) && c.toks[88] == replay({99, 1}, 3), "slow request finishes", w);
+
+    // the shutdown lock: while the client is idle the loop waits outside guard, so a shutdown takes the lock at once
+    const auto t1 = std::chrono::steady_clock::now();
+    S.stopping = true;
+    double lock_ms;
+    {
+      std::lock_guard<std::mutex> l(S.mu);
+      lock_ms = std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count() * 1e3;
+      c.send(R"({"op":"gen","id":90,"tokens":[5],"max_tokens":2})");  // arrives while the shutdown holds the lock
+      const int st0 = S.steps;
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      check(S.steps == st0, "no round while the shutdown holds the lock", w);
+    }
+    S.stopping = false;
+    check(c.until([&] { return c.done.count(90) > 0; }), "served once the shutdown lock is released", w);
+    check(lock_ms < 50, "a shutdown takes the scheduler lock at once while the loop is idle", w);
+    check(S.rounds_unlocked == 0, "every round inside guard, none with a loop-held stream", w);
+    c.send(R"({"op":"stats","id":91})");  // a wake-up with nothing to do: the round still runs (round_idle)
+    check(c.until([&] { return c.other.size() >= 2; }), "second stats answered", w);
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    check(S.idle_steps > idle0, "round runs on an idle wake-up (round_idle)", w);
+    close(sv[0]);
+    th.join();
+    check(S.gone == 1 && S.idle(), "gone drains the engine's queue", w);
+    printf("srvloop_test: %s: %d steps (%d idle), %d preemptions, %d resumptions; stats answered in %.0f ms before a "
+           "300 ms round; shutdown lock taken in %.2f ms while idle\n", w, S.steps, S.idle_steps, S.preempted, S.resumed, ms, lock_ms);
+    check(ms < 200, "events written while lines are handled go out before the round (flush_before_round)", w);
+  }
+  {  // S7d shape: stop_at_eof. Lines that arrive with the end of input are handled, then no flush or round (server.mm); the
+     // control without it sends one more iteration's events. connected() waits 50 ms so the first take holds the line and
+     // the end of input together.
+    for (bool stop : {true, false}) {
+      const char* w = stop ? "stop_at_eof" : "stop_at_eof control";
+      SchedStub S;
+      S.pool = S.free_blocks = 12;
+      const srv::Tok* client = nullptr;
+      srv::Engine e = sched_engine(S, client);
+      e.stop_at_eof = stop;
+      auto conn0 = e.connected;
+      e.connected = [&, conn0](const srv::Tok& tok) { conn0(tok); std::this_thread::sleep_for(std::chrono::milliseconds(50)); };
+      int sv[2];
+      socketpair(AF_UNIX, SOCK_STREAM, 0, sv);
+      const std::string l = R"({"op":"gen","id":1,"tokens":[1,2],"max_tokens":3})" "\n";
+      (void)!write(sv[0], l.data(), l.size());
+      shutdown(sv[0], SHUT_WR);
+      std::thread th([&] { srv::serve(e, sv[1], 64u << 20, 30); });
+      th.join();
+      std::string got;
+      char b[4096];
+      for (ssize_t k; (k = read(sv[0], b, sizeof b)) > 0;) got.append(b, k);
+      close(sv[0]);
+      check(stop ? got.empty() && S.steps == 0 : !got.empty() && S.steps >= 1, stop ? "no events and no step after the end of input"
+                                                                                  : "one more iteration's events (control)", w);
+      check(S.gone == 1 && S.idle(), "gone drains", w);
+    }
+  }
   if (bad) { fprintf(stderr, "srvloop_test: FAIL %d of %d\n", bad, checks); return 1; }
-  printf("srvloop_test: ok (%d checks, four dialects + the op hook)\n", checks);
+  printf("srvloop_test: ok (%d checks, four dialects, the op hook, a KV budget, the SchedulerEngine shape)\n", checks);
   return 0;
 }

@@ -409,6 +409,7 @@ struct Stream {
   std::mt19937_64 rng{0};
   bool cancelled = false;
   bool ended = false;            // finished (its done line sent; srv::serve, S5)
+  bool requeued = false;         // handed back to the waiting line by its engine (preempted: srv::Tok::requeue, S7)
   int stop_tok = -1;             // the stop id that ended the stream
   lproc::Params proc;            // vLLM's logits processing and logprobs (src/core/logits_proc.h)
   lproc::State pst;

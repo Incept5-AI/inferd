@@ -26,6 +26,13 @@ struct Tok {
   // write(lines): event lines the engine built itself, complete with their newlines (S7: server.mm's op answers and its
   // Scheduler's token / done events), queued as they are.
   std::function<void(const std::string&)> write;
+  // done(stream, line): the engine ended the stream itself and built its done line (S7: a scheduler's own reasons and
+  // extras); the loop sends it, then finished / release as for any ended stream.
+  std::function<void(Stream&, const std::string&)> done;
+  // requeue(stream): the engine preempted a running stream (its cache state freed: admission by a KV budget, the newest
+  // first); after the round it goes back to the head of the waiting line, in running order, and admit sees it again
+  // (its reply so far kept in gen). Ignored for a stream that ended.
+  std::function<void(Stream&)> requeue;
   size_t waiting = 0;  // requests still waiting for admission when the round began (after this iteration's admissions)
 };
 
@@ -63,6 +70,18 @@ struct Engine {
   bool cancel_first = false;
   // iter(body): runs one loop iteration (the servers wrap it in an autorelease pool: IDEAS #98).
   std::function<void(const std::function<void()>&)> iter = [](const std::function<void()>& body) { body(); };
+  // S7, for an engine that keeps its own queue (server.mm: the core Scheduler admits by KV budget, preempts the newest,
+  // ends streams itself and writes their events; its requests come in through `op`, so the loop's waiting / running stay
+  // empty and `busy` says whether it has work):
+  // connected(tok): the client's Tok, once, before its first line (server.mm binds Scheduler::emit to tok.write).
+  std::function<void(const Tok&)> connected = [](const Tok&) {};
+  // guard(body): runs the part of an iteration after the lines are taken, and the disconnect's release / gone (server.mm:
+  // under the scheduler lock its shutdown thread takes to spill every context, once a shutdown in progress has passed).
+  std::function<void(const std::function<void()>&)> guard = [](const std::function<void()>& body) { body(); };
+  bool round_idle = false;          // round runs after every wake-up, with nothing running too (server.mm steps the scheduler)
+  bool flush_before_round = false;  // events written while lines were handled go out before the round (server.mm's order)
+  bool stop_at_eof = false;         // lines that arrive with the end of input are handled, then the client is dropped with
+                                    // no further flush or round (server.mm); otherwise one more iteration runs
 };
 
 // One client: returns when it disconnects, stops reading its events, or sends a line that does not parse.
@@ -86,6 +105,23 @@ inline void serve(Engine& e, int fd, size_t max_out, double stall_s) {
   };
   tok.draw = [&](Stream& s, const float* row, int V) { return sample(d, row, V, s); };
   tok.write = [&](const std::string& lines) { conn.out.write(lines); };
+  tok.done = [&](Stream& s, const std::string& line) {
+    sink(line);
+    s.ended = true;
+    e.finished(s);
+  };
+  tok.requeue = [](Stream& s) { if (!s.ended) s.requeued = true; };
+  // Preempted streams (Tok::requeue) go back to the head of the waiting line, in running order.
+  auto requeue = [&] {
+    for (size_t i = running.size(); i-- > 0;) {
+      Stream* s = running[i];
+      if (!s->requeued) continue;
+      s->requeued = false;
+      if (s->ended) continue;
+      running.erase(running.begin() + i);
+      waiting.push_front(s);
+    }
+  };
   // Releases the cancelled (and, after a round, the finished) running streams, in order; a cancelled one is answered.
   auto release_done = [&] {
     for (size_t i = 0; i < running.size();) {
@@ -98,44 +134,54 @@ inline void serve(Engine& e, int fd, size_t max_out, double stall_s) {
     }
   };
   bool alive = true;
+  e.connected(tok);
   const std::function<void()> body = [&] {
     if (!conn.flush(e.name)) { alive = false; return; }
     std::deque<In> lines;
-    if (!conn.take(lines, waiting.empty() && running.empty() && !e.busy())) { alive = false; return; }
-    for (auto& in : lines) {
-      if (e.op && e.op(in, tok)) continue;
-      if (!in.reject.empty()) {  // refused by the reader (Bounds): its error line, when it has an id
-        if (in.reject_id) sink(error_line(d, (long long)in.reject_id, in.reject));
-        continue;
+    bool eof = false;
+    if (!conn.take(lines, waiting.empty() && running.empty() && !e.busy(), &eof)) { alive = false; return; }
+    e.guard([&] {
+      for (auto& in : lines) {
+        if (e.op && e.op(in, tok)) continue;
+        if (!in.reject.empty()) {  // refused by the reader (Bounds): its error line, when it has an id
+          if (in.reject_id) sink(error_line(d, (long long)in.reject_id, in.reject));
+          continue;
+        }
+        const std::string& line = in.text;
+        if (line.empty()) continue;
+        Line l;
+        if (!parse_line(d, line, l)) { alive = false; return; }
+        if (control(d, l, sink, running, waiting) == Op::done) continue;
+        Stream* s = e.make();
+        if (!parse_gen(d, l, *s, e.V, e.cap, sink, e.reserve)) { e.destroy(s); continue; }
+        e.arrived(*s);
+        waiting.push_back(s);
       }
-      const std::string& line = in.text;
-      if (line.empty()) continue;
-      Line l;
-      if (!parse_line(d, line, l)) { alive = false; return; }
-      if (control(d, l, sink, running, waiting) == Op::done) continue;
-      Stream* s = e.make();
-      if (!parse_gen(d, l, *s, e.V, e.cap, sink, e.reserve)) { e.destroy(s); continue; }
-      e.arrived(*s);
-      waiting.push_back(s);
-    }
-    if (e.cancel_first) release_done();  // nothing has ended outside a round: only cancelled streams go here
-    reap_waiting(d, waiting, sink, [&](Stream* s) { e.destroy(s); });
-    while (!waiting.empty() && (int)running.size() < e.max_running) {
-      Stream* s = waiting.front();
-      if (s->cancelled) { waiting.pop_front(); e.destroy(s); continue; }
-      if (!e.admit(*s, tok)) break;
-      waiting.pop_front();
-      running.push_back(s);
-    }
-    if (running.empty() && !e.busy()) return;
-    tok.waiting = waiting.size();
-    e.round(running, tok);
-    release_done();
+      if (e.stop_at_eof && eof) { alive = false; return; }
+      if (e.cancel_first) release_done();  // nothing has ended outside a round: only cancelled streams go here
+      reap_waiting(d, waiting, sink, [&](Stream* s) { e.destroy(s); });
+      while (!waiting.empty() && (int)running.size() < e.max_running) {
+        Stream* s = waiting.front();
+        if (s->cancelled) { waiting.pop_front(); e.destroy(s); continue; }
+        if (!e.admit(*s, tok)) break;
+        waiting.pop_front();
+        running.push_back(s);
+      }
+      if (running.empty() && !e.busy() && !e.round_idle) return;
+      if (e.flush_before_round && !conn.out.flush(conn.fd)) { alive = false; return; }
+      tok.waiting = waiting.size();
+      e.round(running, tok);
+      requeue();
+      release_done();
+    });
   };
   while (alive) e.iter(body);
-  for (Stream* s : running) { (e.drop ? e.drop : e.release)(*s); e.destroy(s); }
-  for (Stream* s : waiting) e.destroy(s);
-  e.gone();
+  conn.hangup();  // the reader returns; nothing more is written to this client (S7: before the release, as server.mm)
+  e.guard([&] {
+    for (Stream* s : running) { (e.drop ? e.drop : e.release)(*s); e.destroy(s); }
+    for (Stream* s : waiting) e.destroy(s);
+    e.gone();
+  });
 }
 
 }  // namespace srv
