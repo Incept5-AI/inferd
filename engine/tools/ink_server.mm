@@ -92,7 +92,6 @@ int main(int argc, char** argv) {
     const bool dspark = knob::on(KN::INK_DSPARK, false);
     const bool spec_sampled = knob::on(KN::INK_SPEC_SAMPLED, false);
     const int KM = std::min(7, knob::i(KN::INK_DSPARK_K, 7));
-    const int spec_rows = knob::i(KN::INK_SPEC_ROWS, 8);
     // Rows kept free at the context end (srv::at_context_end): a drafted round writes up to KM rows past the next token;
     // without the drafter none (S3: KM was reserved either way, and admission reserved none).
     const int ink_reserve = dspark ? KM : 0;
@@ -106,6 +105,16 @@ int main(int argc, char** argv) {
     const bool joint_on = knob::on(KN::INK_SPEC_JOINT, true);
     const bool spec_mixed = knob::on(KN::INK_SPEC_MIXED, false);
     const int spec_maxb = knob::i(KN::INK_SPEC_MAXB, joint_on ? 8 : 2);
+    // INK_SPEC_ROWS: the step's verify-row budget (decoders + drafts). Default with DSpark (P2, 28 Nov): 64 when Metal's
+    // budget is >= 40 GiB (M5 Pro: quick64 8 x 4k 92.5 -> 105.0 tok/s; at 8 rows 8 decoders never draft), else 16 (the
+    // M6's 25 GiB budget has no room for 64 rows of scratch at 12 agents, and a verify row costs ~16 ms there); never more
+    // than 8 rows per request that may draft. A drafted step stays on the row kernels whatever its row count
+    // (model.h row_family: drafting runs at <= INK_SPEC_MAXB decoders, where plain steps are on them too), so
+    // drafted == plain; plain steps route as before (INK_ROWK).
+    const int spec_rows = knob::set(KN::INK_SPEC_ROWS) ? knob::i(KN::INK_SPEC_ROWS, 8)
+                        : !dspark ? 8
+                        : std::max(8, std::min(g.dev.recommendedMaxWorkingSetSize >= (40ull << 30) ? 64 : 16,
+                                               8 * std::min(max_running, std::max(1, spec_maxb))));
     InkJoint joint;
     // INK_TRACE=1: one stderr line per step (rows by kind, step and drafter ms) and per request event (arrive, admit,
     // first token), times in ms since the server started: the first-token analysis of drafted multi-agent runs

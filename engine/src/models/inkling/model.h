@@ -494,7 +494,14 @@ struct Inkling {
   // INK_MV_R16 (default 1): 16 rows per threadgroup in the bf16 / 8-bit row kernels above 8 rows (same bits; 0 = 8)
   const bool r16 = knob::on(KN::INK_MV_R16, true);
   bool dec_nax = knob::on(KN::INK_DEC_NAX, false);
-  bool row_family() const { return Td >= 0 ? (rowk == 0 || Td <= rowk) : T <= 8; }
+  // A drafted step (tape_on: verify rows present) of at most rowk row-class SEQUENCES stays on the row kernels whatever
+  // its row count (P2, 28 Nov): plain steps of that many decoders are on them, so a verify row computes what the
+  // one-row decode computes (drafted == plain) at any verify-row budget; plain steps route by rows as before.
+  bool row_family() const {
+    return Td >= 0 ? (rowk == 0 || Td <= rowk || (tape_on && Sd <= rowk && verify_rowk)) : T <= 8;
+  }
+  int Sd = 0;  // row-class sequences of the step (set_step)
+  const bool verify_rowk = knob::on(KN::INK_VERIFY_ROWK, true);
   void linc(Enc& e, const BufRef& A, const BufRef& W, const Layer::Q8& W8, const BufRef& C, int N, int K) {
     const bool q8 = (w8 & 1) != 0;
     if (Td < 0) {
@@ -1018,12 +1025,12 @@ struct Inkling {
     // row classes (linc): Td = the rows of the leading row-class sequences; -1 when one follows a chunk
     {
       static const bool cls = knob::on(KN::INK_CLASS, true);
-      Td = 0;
+      Td = 0; Sd = 0;
       bool chunk = false;
       for (int s = 0; s < S && Td >= 0; s++) {
         if (n[s] > 8) chunk = true;
         else if (chunk) Td = -1;
-        else Td += n[s];
+        else { Td += n[s]; Sd++; }
       }
       if (!cls) Td = -1;
     }
