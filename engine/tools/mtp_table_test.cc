@@ -112,7 +112,7 @@ struct StubMtp final : MtpDrafter {
       CHECK(m.h.seq_ctx0[j] == d.pos && m.h.seq_row0[j] == d.vrow, "slot %d: pos/vrow mismatch", d.slot);
       // Negative control (MTP_TABLE_NEG=1): judge coverage against the slot's table at its PREVIOUS drafted step, i.e.
       // what a drafter that ran before this step's upload would see (the Spark ordering). Must fail.
-      static const bool neg = getenv("MTP_TABLE_NEG") && atoi(getenv("MTP_TABLE_NEG"));
+      static const bool neg = knob::i(KN::MTP_TABLE_NEG) != 0;
       auto pv = last_tab.find(d.slot);
       if (neg && pv == last_tab.end()) { last_tab[d.slot] = m.up_blocks[j]; continue; }
       const int nb = neg ? (int)pv->second.size() : (int)m.up_blocks[j].size(), n = m.h.n(j);

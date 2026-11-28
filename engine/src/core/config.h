@@ -155,6 +155,7 @@ constexpr double kBig = 1e18;
   X(INK_MAX_TOKENS, Tool, None, Atoi, 1024, "", 16, 65536, "ink_test: rows per step the model is built for (the prefill chunk of bench). Read in tools/ink_test.mm") \
   X(INK_MAX_CTX, Tool, None, Atoi, 8704, "", 256, 1048576, "ink_test: tokens per slot (logits / gen / repeat / batch). Read in tools/ink_test.mm") \
   X(INK_BENCH_PF, Tool, None, Atoi, 1, "", 1, 64, "ink_test bench: sequences prefilled together per step. Read in tools/ink_test.mm") \
+  X(MTP_TABLE_NEG, Tool, None, Atoi, 0, "", 0, 1, "mtp_table_test negative control: 1 judges draft coverage against the slot's previous table (the Spark ordering); the test must then fail. Read in tools/mtp_table_test.cc") \
   X(INK_BENCH_REFILL, Tool, None, Flag, 0, "", 0, 1, "ink_test bench: re-prefill every slot for each B (default: slots are kept across the B list). Read in tools/ink_test.mm") \
   X(INK_BENCH_ROWKS, Tool, None, Str, 0, "", -kBig, kBig, "ink_test bench: a comma list of INK_ROWK values, one decode loop each on the same slots. Read in tools/ink_test.mm") \
   X(INK_BENCH_DSPARK, Tool, None, Present, 0, "", 0, 1, "ink_test bench: attach the DSpark drafter (the context update's prefill cost). Read in tools/ink_test.mm") \
