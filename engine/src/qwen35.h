@@ -108,6 +108,18 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     hc_v2 = knob::i(KN::HC_V2);
     // Qwen3.6-35B-A3B (2026-11-04): up to 8 rows (one DFlash2 verify block), 8-bit router through moe_router8
     moe_v2 = knob::i(KN::MOE_V2, cfg.qwen4 ? 4 : 8);
+    // ROW_INV (exactspec, 28 Nov): auto under `exact` on the Qwen MoE targets of this path (not Flash-Next, GLM, Gemma)
+    // with the kernels it needs (NAX GPU for wxa16t, attn_gqa_row, the four-launch MoE). Resolved again on the second
+    // knobs() call, once use_gqa is known.
+    {
+      const bool fit = g.nax && use_gqa && cfg.experts > 0 && cfg.experts <= 512 && cfg.topk <= 16 && !cfg.qwen4 && !cfg.glm &&
+                       !cfg.gemma && !cfg.glimmer;
+      const int ri = knob::i(KN::ROW_INV);
+      row_inv = ri < 0 ? (knob::g_preset == "exact" && fit) : ri > 0 && fit;
+      row_inv_rows = knob::i(KN::ROW_INV_ROWS);
+      if (ri > 0 && !fit) { fprintf(stderr, "ROW_INV=1: not a Qwen MoE target on a NAX GPU with attn_gqa (nothing changed)\n"); }
+      knob::note(KN::ROW_INV, row_inv, ri < 0);
+    }
     moe_dedup = knob::i(KN::MOE_DEDUP);
     moe_dn_hb = knob::i(KN::MOE_DN_HB);
     fn_split_row = knob::i(KN::FN_SPLIT_ROW);
@@ -365,7 +377,9 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
       lin.a8_kmax = kmax;
       flip_weights();
     } else if (lin.wx_tiled < 0) {  // auto: dense Qwen3.5/3.6/3.8 on NAX GPUs (27B D10 pass vs R0, results/q27-single-2026-11-21)
-      lin.wx_tiled = g.nax && cfg.experts == 0 && !cfg.qwen4 && !cfg.glm && !cfg.gemma && !cfg.glimmer ? 2 : 0;
+      // ROW_INV: the MoE target's dense linears too (tile_weights leaves the shared experts row-major for moe_gu2 / dn2b)
+      lin.wx_tiled = (g.nax && cfg.experts == 0 && !cfg.qwen4 && !cfg.glm && !cfg.gemma && !cfg.glimmer) || row_inv ? 2 : 0;
+      if (row_inv && !knob::set(KN::WXA16T_RMAX)) lin.wx_rmax = row_inv_rows;
       if (lin.wx_tiled) tile_weights();
     } else if (lin.wx_tiled) {
       tile_weights();  // WXA16_TILED (prototype): exact preset, unflipped weights
@@ -869,7 +883,9 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   void tile_weights() {
     std::vector<QLinear*> ws;
     if (lm_head.wq.buf != embed.wq.buf) ws.push_back(&lm_head);  // a tied lm_head shares the embedding table: keep it
-    for (auto& l : L) for (QLinear* q : {&l.in_proj, &l.out_proj, &l.gate_up, &l.down}) ws.push_back(q);
+    // MoE layers' gate_up / down are the shared expert, which the four-launch kernels (moe_gu2*, moe_dn2*) read row-major
+    for (auto& l : L) for (QLinear* q : {&l.in_proj, &l.out_proj, &l.gate_up, &l.down})
+      if (!(cfg.experts > 0 && (q == &l.gate_up || q == &l.down))) ws.push_back(q);
     lin.tile(ws);
   }
   void flip_weights() {
@@ -989,6 +1005,8 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   // (routed + shared down and the weighted sum) in kernels/moe/moe.metal, instead of ~9 dispatches. Real text: a 4-row
   // verify block picks ~27 distinct experts of 40 (0.68), 8 rows 0.53 (mlx_vlm router, 700 tokens).
   int moe_v2 = 0;
+  int row_inv = 0, row_inv_rows = 64;  // ROW_INV / ROW_INV_ROWS (knobs())
+  bool step_rinv = false;  // this step takes the ROW_INV routes (set_batch)
   BufRef moe_act2;  // [8, topk + 1, moe_inter]
   // Debug (gate/tools/glm_rowdiff): called at numbered points inside a GLM-5.3 layer's encode when set; null otherwise.
   void (*glm_dbg)(void* ctx, Enc& e, int li, int stage, int T) = nullptr;
@@ -1001,6 +1019,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   // The 35B-A3B (qwen3_5_moe) takes the same launches with its 8-bit router (moe_router8) and x += (2026-11-04): each
   // row's arithmetic is the same whatever T, so a verify block's rows compute what single-row decode computes.
   bool moe2(const Layer& ly, int T) const;
+  void encode_moe_rinv(Enc& e, const Layer& ly, int T);  // ROW_INV MoE (moe_qwen.h)
   int moe_sort_min = knob::i(KN::MOE_SORT_MIN);  // routed rows from which to sort (fewer: per-row GEMV, faster to ~8 tokens)
   void gqmm(Enc& e, const BufRef& A, const MoeW& W, const BufRef& C, int R);
   // QA8G (2026-11-05): the 35B-A3B's routed experts on int8 activations (one scale per row per 64-group, as QA8) x the
@@ -1113,6 +1132,9 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     step_blind = h.blind;
     if (h.blind && !look) { fprintf(stderr, "set_batch: a blind step without enable_lookahead\n"); abort(); }
     const int T = io.fill(h, cfg.hidden, max_blocks);  // StepDev (also resets any_ext, any_sample*, samp_wide, n_out): inputs, out rows, sampling, spec_end
+    // ROW_INV: a step of <= row_inv_rows rows (decode / verify blocks, short chunks) keeps every row on the one-row
+    // attention kernel with fixed key splits, so a row computes what it computes alone (attn_gqa.h)
+    step_rinv = row_inv && T <= row_inv_rows;
     step_pick = pick_ring[0].buf ? h.pick : -1;
     any_feed = false;
     if (h.pick >= 0 && !pick_ring[0].buf) { fprintf(stderr, "set_batch: picks without enable_picks\n"); abort(); }
@@ -1168,6 +1190,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
       // FN_ATTN_ROW1: a one-row sequence (dense or sparse) takes attn_row1 and no other attention kernel
       const bool r1 = fn_row1 && n == 1 && !h.seq_tree[b] && !fl;
       if (r1) mode = 1;  // rflag 1: output written directly (not in `flash`)
+      if (step_rinv && nd == n && !r1) { mode = 0; fl = false; }  // ROW_INV: attn_gqa_row for every row
       any_multi |= mode == 2;
       any_nax |= mode == 3;
       any_mpp |= mode == 4;
@@ -1257,6 +1280,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     std::vector<FlashSeq> flash;
     int step_pick = -1;     // the pick ring entry and the feed flags are step-wide too (X1): the drafter passes'
     bool any_feed = false, step_blind = false;  // set_batch must not clear the target step's
+    bool step_rinv = false;  // ROW_INV step
   };
   BatchState stage_bs[2];  // lookahead: the two staging sets (enable_lookahead)
   BatchState save_batch() const {
@@ -1270,7 +1294,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     b.any_multi = any_multi; b.any_nax = any_nax; b.any_mpp = any_mpp; b.any_mpp32 = any_mpp32;
     b.any_chunk = any_chunk; b.any_ext = io.any_ext; b.any_sample = io.any_sample; b.any_sample_full = io.any_sample_full; b.samp_wide = io.samp_wide; b.cascade = cascade;
     b.flash = flash;
-    b.step_pick = step_pick; b.any_feed = any_feed; b.step_blind = step_blind;
+    b.step_pick = step_pick; b.any_feed = any_feed; b.step_blind = step_blind; b.step_rinv = step_rinv;
     return b;
   }
   void load_batch(const BatchState& b) {
@@ -1285,7 +1309,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     any_multi = b.any_multi; any_nax = b.any_nax; any_mpp = b.any_mpp; any_mpp32 = b.any_mpp32;
     any_chunk = b.any_chunk; io.any_ext = b.any_ext; io.any_sample = b.any_sample; io.any_sample_full = b.any_sample_full; io.samp_wide = b.samp_wide; cascade = b.cascade;
     flash = b.flash;
-    step_pick = b.step_pick; any_feed = b.any_feed; step_blind = b.step_blind;
+    step_pick = b.step_pick; any_feed = b.any_feed; step_blind = b.step_blind; step_rinv = b.step_rinv;
   }
   // Buffers for a batch of up to `seqs` single-row sequences (no PLE ids, no cascade).
   BatchState alloc_batch(int seqs) {

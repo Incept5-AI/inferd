@@ -405,6 +405,7 @@ struct LinearOps : route::RoutePolicy {
     e.groups(S3((M + TM - 1) / TM, (W.N + 127) / 128, 1), S3(32 * NSG));
   }
   int wx_tiled = knob::i(KN::WXA16_TILED);  // -1: the model decides (Qwen35: dense Qwen on NAX, exact)
+  int wx_rmax = knob::i(KN::WXA16T_RMAX);  // wxa16t up to this many rows (ROW_INV raises it to ROW_INV_ROWS unless set)
   // Move 4-bit linears tile-major in place (through one scratch copy, released after): values unchanged, layout only.
   void tile(const std::vector<QLinear*>& ws) {
     if (wx_tiled <= 0 || !g.nax) return;
@@ -452,7 +453,8 @@ struct LinearOps : route::RoutePolicy {
   // silu_mul. Same bits as that pair.
   bool glu(Enc& e, const BufRef& A, const QLinear& W, const BufRef& C, int M) {
     static const int on = knob::i(KN::QMMT_GLU);
-    static const int ptm = knob::i(KN::WXA16T_PTM), rmax = knob::i(KN::WXA16T_RMAX);
+    static const int ptm = knob::i(KN::WXA16T_PTM);
+    const int rmax = wx_rmax;
     static const int qbm = knob::i(KN::QMMT_BM), qswz = knob::i(KN::QMMT_SWZ);
     if (!on || !W.tiled || W.t64 || W.ldk || W.bits != 4 || W.N % 64 || !(M > rmax && ptm == 0)) return false;
     flush_split(e);
@@ -470,7 +472,8 @@ struct LinearOps : route::RoutePolicy {
     if (!wxp_xs.buf) { wxp_cap = (size_t)max_tokens * 1024 * 4; wxp_xs = g.alloc(wxp_cap); }
     if (kg > 1024 || M > max_tokens) { fprintf(stderr, "wxa16t: M=%d K=%d over the group-sum scratch\n", M, W.K); exit(1); }
     struct { int M, K; } xa{M, W.K};
-    static const int ptm = knob::i(KN::WXA16T_PTM), pnsg = knob::i(KN::WXA16T_PNSG), rmax = knob::i(KN::WXA16T_RMAX);
+    static const int ptm = knob::i(KN::WXA16T_PTM), pnsg = knob::i(KN::WXA16T_PNSG);
+    const int rmax = wx_rmax;
     // qmmt reads no group sums: the xsum pass is skipped for it (session 5: 0.8% of an exact prefill step, M5 Pro)
     if (!(M > rmax && ptm == 0)) {
       e.k("wxa16_xsum").buf(0, A).buf(1, wxp_xs).args(2, xa);

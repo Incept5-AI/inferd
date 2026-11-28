@@ -152,6 +152,21 @@ inline void Qwen35::encode_attn(Enc& e, Layer& ly, int T, int S, AttnArgs& aa) {
       splits = std::max(splits, std::min(fn_qsa_splits, kAttnPartRows / T));
     const int align = any_mpp || any_mpp32 ? 128 : KV_BLOCK;  // attn_mpp works in 128-key groups
     int chunk = ((max_ctx + splits - 1) / splits + align - 1) / align * align;
+    // ROW_INV: splits of exactly split_len keys from position 0, whatever the step's rows and max_ctx, so a row's
+    // partials (and attn_combine's fixed-order merge, which skips the empty trailing splits) depend on its own position
+    // only. Past the partials scratch (splits x T > kAttnPartRows: e.g. > 32k context at 64 rows) the chunk grows in
+    // whole split_len multiples, and those steps are not row-invariant (warned once).
+    if (step_rinv) {
+      const int cap = std::max(1, kAttnPartRows / T);
+      chunk = split_len;
+      splits = (max_ctx + chunk - 1) / chunk;
+      if (splits > cap) {
+        static bool said = false;
+        if (!said) { said = true; fprintf(stderr, "inferd: ROW_INV: %d keys x %d rows exceed the attention partials; longer splits (not row-invariant)\n", max_ctx, T); }
+        chunk = ((max_ctx + cap - 1) / cap + split_len - 1) / split_len * split_len;
+        splits = (max_ctx + chunk - 1) / chunk;
+      }
+    }
     // Cascade: own splits as computed, plus sh_splits slots for the shared prefix (attn_shared).
     static int sh_tgs = knob::i(KN::CASCADE_TGS);
     int sh_splits = 0;

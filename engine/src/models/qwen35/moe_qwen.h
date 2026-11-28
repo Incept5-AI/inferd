@@ -132,6 +132,7 @@ inline void Qwen35::encode_moe(Enc& e, const Layer& ly, int T) {
   const BufRef& dst = cfg.qwen4 ? blk_out : x;
   if (cfg.qwen4) hyper_pre(e, ly.mhc, T, true, xn);
   else rmsnorm_for(e, x, ly.post_norm, xn, T, H, ly.gate_up);
+  if (step_rinv && moe2(ly, 1)) { encode_moe_rinv(e, ly, T); return; }  // ROW_INV: strict row kernels, 8-row chunks
   if (moe2(ly, T)) {  // four launches: router GEMV; routing plan; gate/up SwiGLU (routed and shared); down + combine
     struct { int N, K, T; } r1{ly.router.N, H, T};
     // GLM-5.3 decode steps (glm53-decode step 2, GLM_ROUTE_FUSE): the same bits in two launches instead of three: the
@@ -358,4 +359,62 @@ inline void Qwen35::encode_moe(Enc& e, const Layer& ly, int T) {
   e.k("moe_combine_sorted").buf(0, dst).buf(1, edown_out).buf(2, rw).buf(3, sh_out).buf(4, rsg).args(5, ca).buf(6, minv);
   e.threads(S3(H, T), S3(256));
   if (cfg.qwen4) hyper_inject(e, blk_out, T, moe_next);
+}
+
+// ROW_INV (exactspec, 28 Nov): the four-launch MoE on its strict-math copies (kernels/moe/moe_x.metal) for any step of
+// <= row_inv_rows rows, in chunks of <= 8 rows (moe_act2 and the plan are reused chunk after chunk; the encoder is
+// serial). Each row's router logits, picks, weights, gate/up and down are formed by the same source expressions in
+// every instantiation, evaluated in order (no fast math, no contraction), so a row's bits do not depend on the rows
+// beside it or on the chunk it lands in. One-row chunks keep the folded routing (moe_gu2f) as decode did.
+inline void Qwen35::encode_moe_rinv(Enc& e, const Layer& ly, int T) {
+  const int H = cfg.hidden, k = cfg.topk, I = cfg.moe_inter, N = ly.router.N;
+  const int xg = ly.gate_up.flipped ? (ly.gate_up.bits == 4 ? 8 : 0x80) : 0;
+  const int xd = ly.down.flipped ? (ly.down.bits == 4 ? 8 : 0x80) : 0;
+  static const int rps0 = knob::i(KN::MOE_RPS);
+  static const bool fold_on = knob::i(KN::MOE_FOLD) != 0;
+  const int dhb = moe_dn_hb;
+  const bool dnb = (dhb == 8 || dhb == 16 || dhb == 32) && H % dhb == 0 && k + 1 <= 16 && ly.edown.bits == 4 &&
+                   (ly.down.bits == 4 || ly.down.bits == 8);
+  char nm[40];
+  for (int r0 = 0; r0 < T; r0 += 8) {
+    const int n = std::min(8, T - r0);
+    const BufRef xr = xn.at((size_t)r0 * H * 2), dr = x.at((size_t)r0 * H * 2), rl = rlog.at((size_t)r0 * N * 4);
+    const BufRef ri = ridx.at((size_t)r0 * k * 4), rwv = rw.at((size_t)r0 * k * 4), rs = rsg.at((size_t)r0 * 4);
+    struct { int N, K, T; } r1{N, H, n};
+    if (ly.router.bits == 8) {
+      const int rt = n <= 1 ? 1 : n <= 2 ? 2 : n <= 4 ? 4 : 8;
+      snprintf(nm, sizeof nm, "xmoe_router8_t%d", rt);
+      e.k(nm).buf(0, xr).buf(1, ly.router.wq).buf(2, ly.router.s).buf(3, ly.router.b).buf(4, rl).args(5, r1);
+      e.groups(S3((N + 7) / 8), S3(256));
+    } else {
+      e.k("xmoe_router16").buf(0, xr).buf(1, ly.router.wq).buf(2, rl).args(3, r1);
+      e.groups(S3((N + 3) / 4), S3(256));
+    }
+    const bool fold = fold_on && n == 1 && (rps0 == 1 || rps0 == 2 || rps0 == 4) && ly.egu.bits == 4 && I % (8 * rps0) == 0;
+    if (fold) {
+      struct { int k, I, K, xr, T, E, stride; } fa{k, I, H, xg, 1, cfg.experts, N};
+      snprintf(nm, sizeof nm, "xmoe_gu2f_%d_%d_r%d", ly.egu.bits, ly.gate_up.bits, rps0);
+      e.k(nm).buf(0, xr).buf(1, rl).buf(2, ly.egu.wq).buf(3, ly.egu.s).buf(4, ly.egu.b).buf(5, ly.gate_up.wq)
+          .buf(6, ly.gate_up.s).buf(7, ly.gate_up.b).buf(8, moe_act2).args(9, fa).buf(10, ri).buf(11, rwv).buf(12, rs);
+      e.groups(S3(I / (8 * rps0), k + 1), S3(256));
+    } else {
+      struct { int E, k, stride, T, dedup; } pa{cfg.experts, k, N, n, moe_dedup};
+      e.k("xmoe_plan").buf(0, rl).buf(1, ri).buf(2, rwv).buf(3, rs).buf(4, moe_plan_buf).args(5, pa);
+      e.groups(S3(1), S3(256));
+      const int gt = n <= 1 ? 1 : n <= 2 ? 2 : n <= 4 ? 4 : 8;
+      struct { int k, I, K, xr, T; } ga{k, I, H, xg, n};
+      snprintf(nm, sizeof nm, "xmoe_gu2_%d_%d_t%d", ly.egu.bits, ly.gate_up.bits, gt);
+      e.k(nm).buf(0, xr).buf(1, moe_plan_buf).buf(2, ly.egu.wq).buf(3, ly.egu.s).buf(4, ly.egu.b).buf(5, ly.gate_up.wq)
+          .buf(6, ly.gate_up.s).buf(7, ly.gate_up.b).buf(8, moe_act2).args(9, ga);
+      e.groups(S3(I / 8, n * k + n), S3(256));
+    }
+    struct { int k, I, H, xr, assign; } da{k, I, H, xd, cfg.qwen4};
+    if (dnb) snprintf(nm, sizeof nm, "xmoe_dn2b_%d_%d_h%d", ly.edown.bits, ly.down.bits, dhb);
+    else snprintf(nm, sizeof nm, "xmoe_dn2_%d_%d", ly.edown.bits, ly.down.bits);
+    e.k(nm).buf(0, moe_act2).buf(1, ri).buf(2, rwv).buf(3, rs).buf(4, ly.edown.wq).buf(5, ly.edown.s).buf(6, ly.edown.b)
+        .buf(7, ly.down.wq).buf(8, ly.down.s).buf(9, ly.down.b).buf(10, dr).args(11, da);
+    if (dnb) e.groups(S3(H / dhb, n), S3(256));
+    else e.groups(S3((H + 7) / 8, n), S3(256));
+  }
+  lin.a8_ready = false;
 }
