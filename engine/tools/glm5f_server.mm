@@ -21,6 +21,7 @@
 #include "../src/glm5f_eng.h"
 #include "../src/core/logits_proc.h"
 #include "../src/core/srv_proto.h"
+#include "../src/core/server_loop.h"
 
 static double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
@@ -171,96 +172,79 @@ int main(int argc, char** argv) {
       // The reader thread and the non-blocking event queue (S2: srv::Conn, src/core/srv_proto.h; a reader thread since
       // 22 Nov: one recv per engine step through macOS's 8 KB AF_UNIX buffer spread a 60 KB request over ~8 steps and
       // delayed admissions). A client that stops reading is dropped: INFERD_OUT_MIB / INFERD_OUT_STALL_S.
-      srv::Conn conn(fd, (size_t)knob::strict(KN::INFERD_OUT_MIB) << 20, knob::strictf(KN::INFERD_OUT_STALL_S));
-      std::deque<Req*> waiting;
-      std::vector<Req*> running;
-      bool alive = true;
+      const size_t max_out = (size_t)knob::strict(KN::INFERD_OUT_MIB) << 20;
+      const double out_stall = knob::strictf(KN::INFERD_OUT_STALL_S);
       uint64_t steps = 0, psteps = 0, packed_steps = 0, packed_chunks = 0;
       std::vector<Req*> pw;  // the in-flight pipelined step's rows (nullptr: finished, its pick is ignored)
       bool pin = false;      // a pipelined step is in flight; its picks go to ring[pk]
       int pk = 0;
-      // A sampled token for r: stream it, or finish r (stop / length). Returns true when r finished.
-      // row: the logits row t was sampled from (logprobs; null on the pipelined path, which logprobs requests never take).
-      auto sink = [&](const std::string& s) { conn.push(s); };
-      auto emit = [&](Req* r, int t, const std::vector<float>* row = nullptr) {
-        // stop id, token event, max_tokens or the context end (src/core/srv_proto.h)
-        const std::string why = srv::take_token(srv::kGlm5f, *r, t, row ? row->data() : nullptr, row ? (int)row->size() : 0,
-                                                srv::at_context_end(srv::kGlm5f, (int)r->fed.size(), cap), sink);
-        if (why.empty()) { r->next = t; return false; }
-        if (knob::present(KN::INFERD_DEBUG))  // alone-vs-together checks: equal hashes = equal logits bytes on the logits path
-          fprintf(stderr, "g5srv req %lld: p %zu c %zu cached %d logits_hash %016llx over %d rows\n", r->id, r->prompt.size(),
-                  r->gen.size(), r->cached, (unsigned long long)r->lh, r->lhn);
-        conn.push(srv::done_line(srv::kGlm5f, *r, why));
-        r->cancelled = true;  // finished: released below
-        r->next = -2;
-        return true;
+      // A sampled token for r: stream it, or finish r (stop / length: srv::serve's tok sends the done line). Returns true
+      // when r finished. row: the logits row t was sampled from (logprobs; null on the pipelined path, which logprobs
+      // requests never take). tok: the round's (or the admission's) token sink.
+      auto emit = [&](const srv::Tok& tok, Req* r, int t, const std::vector<float>* row = nullptr) {
+        // stop id, token event, max_tokens or the context end, the done line (src/core/server_loop.h)
+        return !tok.put(*r, t, row ? row->data() : nullptr, row ? (int)row->size() : 0);
       };
       // Take the picks of the pipelined step whose rows are pw (in ring[k]). ahead: the next pipelined step (the same
       // rows) is already committed, so it feeds each pick: a request finishing here keeps that token in its slot.
-      auto take = [&](int k, bool ahead) {
+      auto take = [&](const srv::Tok& tok, int k, bool ahead) {
         for (size_t i = 0; i < pw.size(); i++) {
           Req* r = pw[i];
           if (!r) continue;
           r->fed.push_back(r->next);
           if (r->cancelled) { if (ahead) pw[i] = nullptr; continue; }
           const int t = ring[k].ptr<int>()[i];
-          if (emit(r, t) && ahead) { r->fed.push_back(t); pw[i] = nullptr; }
+          if (emit(tok, r, t) && ahead) { r->fed.push_back(t); pw[i] = nullptr; }
         }
       };
-      auto drain = [&]() {
+      auto drain = [&](const srv::Tok& tok) {
         if (!pin) return;
         eng.wait_last();
-        take(pk, false);
+        take(tok, pk, false);
         pw.clear();
         pin = false;
       };
+      // The request loop is srv::serve (src/core/server_loop.h, S6): input / output, parsing, control ops, cancels,
+      // admission order, stop / length / context end, done and cancel lines. This server supplies the model side through
+      // srv::Engine: its slot choice (prefix / snapshot resume, after draining a pipelined step), the rounds (G5_PIPE,
+      // row classes, packing, snapshots), the finished requests' debug line and the slot bookkeeping on release.
+      srv::Engine e;
+      e.d = &srv::kGlm5f, e.name = "glm5f_server", e.V = m.V, e.cap = cap, e.max_running = max_running;
+      e.make = [] { return new Req; };
+      e.destroy = [](srv::Stream* s) { delete static_cast<Req*>(s); };
+      e.fed = [](const srv::Stream& s) { return (int)static_cast<const Req&>(s).fed.size(); };
+      e.next = [](srv::Stream& s, int t) { static_cast<Req&>(s).next = t; };
+      e.busy = [&] { return pin; };  // a pipelined step in flight: the loop does not wait for input, and calls round
       // One autorelease pool per iteration (23 Nov): a step's command buffers are autoreleased and retain every buffer
       // bound to them, so under the one pool around main() a replaced scratch buffer was never freed: the 8-user server
       // on the 256 GB Studio grew by the sum of every scratch buffer ever made (253 allocations, 13.5 GiB).
-      while (alive) @autoreleasepool {
-        // Send the queued events, then take the lines the reader has (block only when idle, until a line or the end).
-        if (!conn.flush("glm5f_server")) { alive = false; break; }
-        std::deque<std::string> lines;
-        if (!conn.take(lines, waiting.empty() && running.empty() && !pin)) { alive = false; break; }
-        // Request lines (src/core/srv_proto.h, dialect srv::kGlm5f): control ops answered there; a "gen" is parsed,
-        // honoured or refused (logits processing fields, context), never dropped. An unparseable line drops the client.
-        for (auto& line : lines) {
-          if (line.empty()) continue;
-          srv::Line l;
-          if (!srv::parse_line(srv::kGlm5f, line, l)) { alive = false; break; }
-          if (srv::control(srv::kGlm5f, l, sink, running, waiting) == srv::Op::done) continue;
-          Req* r = new Req;
-          if (!srv::parse_gen(srv::kGlm5f, l, *r, m.V, cap, sink)) { delete r; continue; }
-          waiting.push_back(r);
-        }
-        if (!alive) break;
-        // Admission: the longest cached slot whose tokens the prompt extends; else a free slot (LRU).
-        srv::reap_waiting(srv::kGlm5f, waiting, sink, [](Req* r) { delete r; });  // a cancel before admission is answered
-        while (!waiting.empty() && (int)running.size() < max_running) {
-          Req* r = waiting.front();
-          if (r->cancelled) { waiting.pop_front(); delete r; continue; }
-          int best = -1, best_len = 0, lru = -1, from_snap = 0;
-          for (int s = 0; s < nslot; s++) {
-            if (slots[s].owner != -1) continue;
-            for (int k = 0; k < 2; k++) {  // the live tokens, or the prompt-end snapshot (the chat template re-renders
-              const auto& t = k ? slots[s].snap : slots[s].toks;  // the previous reply, so follow-ups diverge there)
-              if (!t.empty() && t.size() < r->prompt.size() && (int)t.size() > best_len &&
-                  std::equal(t.begin(), t.end(), r->prompt.begin())) { best = s; best_len = (int)t.size(); from_snap = k; }
-            }
-            if (lru < 0 || slots[s].used < slots[lru].used) lru = s;
+      e.iter = [](const std::function<void()>& body) { @autoreleasepool { body(); } };
+      // Admission: the longest cached slot whose tokens the prompt extends; else a free slot (LRU).
+      e.admit = [&](srv::Stream& st, const srv::Tok& tok) {
+        Req* r = &static_cast<Req&>(st);
+        int best = -1, best_len = 0, lru = -1, from_snap = 0;
+        for (int s = 0; s < nslot; s++) {
+          if (slots[s].owner != -1) continue;
+          for (int k = 0; k < 2; k++) {  // the live tokens, or the prompt-end snapshot (the chat template re-renders
+            const auto& t = k ? slots[s].snap : slots[s].toks;  // the previous reply, so follow-ups diverge there)
+            if (!t.empty() && t.size() < r->prompt.size() && (int)t.size() > best_len &&
+                std::equal(t.begin(), t.end(), r->prompt.begin())) { best = s; best_len = (int)t.size(); from_snap = k; }
           }
-          if (best < 0 && lru < 0) break;
-          drain();  // the in-flight step may still write slot state
-          const int s = best >= 0 ? best : lru;
-          slots[s].owner = r->id;
-          r->slot = s;
-          if (best >= 0 && from_snap) { eng.snap(s, false); r->fed = slots[s].snap; r->cached = best_len; }
-          else if (best >= 0) { r->fed = slots[s].toks; r->cached = best_len; }
-          else { r->fed.clear(); eng.reset_slot(s); slots[s].toks.clear(); slots[s].snap.clear(); }
-          waiting.pop_front();
-          running.push_back(r);
+          if (lru < 0 || slots[s].used < slots[lru].used) lru = s;
         }
-        if (running.empty() && !pin) continue;
+        if (best < 0 && lru < 0) return false;  // no free slot: it waits
+        drain(tok);  // the in-flight step may still write slot state
+        const int s = best >= 0 ? best : lru;
+        slots[s].owner = r->id;
+        r->slot = s;
+        if (best >= 0 && from_snap) { eng.snap(s, false); r->fed = slots[s].snap; r->cached = best_len; }
+        else if (best >= 0) { r->fed = slots[s].toks; r->cached = best_len; }
+        else { r->fed.clear(); eng.reset_slot(s); slots[s].toks.clear(); slots[s].snap.clear(); }
+        return true;
+      };
+      e.round = [&](std::vector<srv::Stream*>& streams, const srv::Tok& tok) {
+        std::vector<Req*> running;
+        for (srv::Stream* x : streams) running.push_back(static_cast<Req*>(x));
         if (pipe_on) {
           bool ok = !running.empty() && (int)running.size() <= dec_max;
           for (auto* r : running) ok = ok && r->decoding && !r->cancelled && r->plain_greedy() && (int)r->fed.size() + 3 < cap;
@@ -269,7 +253,7 @@ int main(int argc, char** argv) {
           // token cannot be known ahead: that row's slot keeps the fed-ahead stop token (state and tokens agree).
           bool last = false;
           if (pin) for (auto* r : running) last = last || (int)r->gen.size() + 1 >= r->max_tokens;
-          if (pin && !(ok && !last && pw == running)) drain();  // the batch changed (pw holds nullptr for a finished row)
+          if (pin && !(ok && !last && pw == running)) drain(tok);  // the batch changed (pw holds nullptr for a finished row)
           else if (ok) {
             std::vector<G5Engine::Work> W;
             for (auto* r : running) W.push_back({r->slot, (int)r->fed.size() + (pin ? 1 : 0), nullptr, 1});
@@ -280,14 +264,14 @@ int main(int argc, char** argv) {
             } else {
               eng.step(W, &ring[pk], &ring[pk ^ 1]);
               eng.wait_prev();  // the previous step is done: take its picks while this one runs
-              take(pk, true);
+              take(tok, pk, true);
               pk ^= 1;
             }
             steps++, psteps++;
           }
         }
-        if (pin) goto release;
-        if (running.empty()) continue;
+        if (pin) return;  // released by srv::serve after the round
+        if (running.empty()) return;
         {
         // One step: every decoding request's token, then prefill chunks up to pf_rows.
         // G5_ROWCLASS=1 (IDEAS #76; Inkling's and Hy4's fix): each ROW CLASS is a step of its own. The decode rows form one
@@ -327,7 +311,7 @@ int main(int argc, char** argv) {
               for (size_t q = 0; q < lg[i].size() * sizeof(float); q++) r->lh = (r->lh ^ b[q]) * 1099511628211ull;
               r->lhn++;
             }
-            emit(r, sample(lg[i], *r), &lg[i]);
+            emit(tok, r, sample(lg[i], *r), &lg[i]);
           }
         };
         std::vector<G5Engine::Work> W;
@@ -389,24 +373,31 @@ int main(int argc, char** argv) {
           run(W, who);
         }
         }
-      release:
-        for (size_t i = 0; i < running.size();) {
-          Req* r = running[i];
-          if (!r->cancelled) { i++; continue; }
-          if (r->next != -2) conn.push(srv::cancel_line(srv::kGlm5f, *r));  // a real cancel: tell the client
-          slots[r->slot].owner = -1;
-          slots[r->slot].toks = r->fed;
-          slots[r->slot].used = now();
-          running.erase(running.begin() + i);
-          delete r;
-        }
-      }
-      if (pin) { eng.wait_last(); pw.clear(); pin = false; }
-      for (auto* r : running) { slots[r->slot].owner = -1; slots[r->slot].toks.clear(); delete r; }
-      for (auto* r : waiting) delete r;
-      fprintf(stderr, "glm5f_server: client gone after %llu steps (%llu pipelined, %llu packed chunk steps of %llu chunks)\n",
-              (unsigned long long)steps, (unsigned long long)psteps, (unsigned long long)packed_steps,
-              (unsigned long long)packed_chunks);
+      };
+      e.finished = [&](srv::Stream& st) {
+        Req* r = &static_cast<Req&>(st);
+        if (knob::present(KN::INFERD_DEBUG))  // alone-vs-together checks: equal hashes = equal logits bytes on the logits path
+          fprintf(stderr, "g5srv req %lld: p %zu c %zu cached %d logits_hash %016llx over %d rows\n", r->id, r->prompt.size(),
+                  r->gen.size(), r->cached, (unsigned long long)r->lh, r->lhn);
+        r->cancelled = true;  // finished (the old marker): the rest of this round skips it; released after the round
+      };
+      e.release = [&](srv::Stream& st) {
+        Req* r = &static_cast<Req&>(st);
+        slots[r->slot].owner = -1;
+        slots[r->slot].toks = r->fed;
+        slots[r->slot].used = now();
+      };
+      e.drop = [&](srv::Stream& st) {  // the client went away: the slot's tokens are not kept
+        Req* r = &static_cast<Req&>(st);
+        slots[r->slot].owner = -1; slots[r->slot].toks.clear();
+      };
+      e.gone = [&] {
+        if (pin) { eng.wait_last(); pw.clear(); pin = false; }  // the last pipelined step (its rows' requests are gone)
+        fprintf(stderr, "glm5f_server: client gone after %llu steps (%llu pipelined, %llu packed chunk steps of %llu chunks)\n",
+                (unsigned long long)steps, (unsigned long long)psteps, (unsigned long long)packed_steps,
+                (unsigned long long)packed_chunks);
+      };
+      srv::serve(e, fd, max_out, out_stall);
     }
   }
   return 0;
