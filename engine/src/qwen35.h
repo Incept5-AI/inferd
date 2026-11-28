@@ -118,6 +118,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
       row_inv = ri < 0 ? (knob::g_preset == "exact" && fit) : ri > 0 && fit;
       row_inv_rows = knob::i(KN::ROW_INV_ROWS);
       row_inv_moe = knob::i(KN::ROW_INV_MOE);
+      row_inv_attn = knob::i(KN::ROW_INV_ATTN);
       if (ri > 0 && !fit) { fprintf(stderr, "ROW_INV=1: not a Qwen MoE target on a NAX GPU with attn_gqa (nothing changed)\n"); }
       knob::note(KN::ROW_INV, row_inv, ri < 0);
     }
@@ -1012,7 +1013,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   // (routed + shared down and the weighted sum) in kernels/moe/moe.metal, instead of ~9 dispatches. Real text: a 4-row
   // verify block picks ~27 distinct experts of 40 (0.68), 8 rows 0.53 (mlx_vlm router, 700 tokens).
   int moe_v2 = 0;
-  int row_inv = 0, row_inv_rows = 64, row_inv_moe = 1;  // ROW_INV / ROW_INV_ROWS / ROW_INV_MOE (knobs())
+  int row_inv = 0, row_inv_rows = 64, row_inv_moe = 1, row_inv_attn = 0;  // ROW_INV / ROW_INV_ROWS / ROW_INV_MOE (knobs())
   bool step_rinv = false;  // this step takes the ROW_INV routes (set_batch)
   BufRef moe_planu, moe_actu, moe_doutu;  // ROW_INV unique-expert MoE: plan (CSR), gate/up act, down partials
   BufRef moe_act2;  // [8, topk + 1, moe_inter]
@@ -1198,7 +1199,10 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
       // FN_ATTN_ROW1: a one-row sequence (dense or sparse) takes attn_row1 and no other attention kernel
       const bool r1 = fn_row1 && n == 1 && !h.seq_tree[b] && !fl;
       if (r1) mode = 1;  // rflag 1: output written directly (not in `flash`)
-      if (step_rinv && nd == n && !r1) { mode = 0; fl = false; }  // ROW_INV: attn_gqa_row for every row
+      if (step_rinv && nd == n && !r1) {  // ROW_INV: attn_gqa_row for every row, or (ROW_INV_ATTN=1) the NAX tiles
+        mode = row_inv_attn && use_nax && g.nax && n <= nax_rows ? 3 : 0;
+        fl = false;
+      }
       any_multi |= mode == 2;
       any_nax |= mode == 3;
       any_mpp |= mode == 4;
