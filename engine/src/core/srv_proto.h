@@ -174,6 +174,12 @@ struct Conn {
   std::thread reader;
   Conn(int fd_, size_t max_out_, double stall_s_) : fd(fd_), max_out(max_out_), stall_s(stall_s_) {
     fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);  // writes never block the GPU loop
+#ifdef SO_NOSIGPIPE
+    // A write after the client closed is an error here, never SIGPIPE (S5: hy4 / ink / glm5f never ignored the signal,
+    // so a front end that went away while events were being written took the engine process with it).
+    const int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+#endif
     reader = std::thread([this] {
       std::vector<std::string> got;
       read_lines(fd, SIZE_MAX, [&](const std::string& l) { got.push_back(l); return true; }, [](const std::string&) {},
@@ -327,6 +333,7 @@ struct Stream {
   std::vector<int> stop;         // stop ids (sorted and unique, except under ds: arrival order)
   std::mt19937_64 rng{0};
   bool cancelled = false;
+  bool ended = false;            // finished (its done line sent; srv::serve, S5)
   int stop_tok = -1;             // the stop id that ended the stream
   lproc::Params proc;            // vLLM's logits processing and logprobs (src/core/logits_proc.h)
   lproc::State pst;
