@@ -1039,7 +1039,7 @@ inline void print_knobs(FILE* o = stdout) {
 }
 
 // The start-up block (servers): one line naming what the preset changes against `exact` (or, under exact, what `fast`
-// would change), one line with every knob the environment sets. A log then says which numerics a run used.
+// would change), one line with every engine knob the environment sets (tool / front-end knobs left out). A log then says which numerics a run used.
 inline void print_startup(FILE* o, const char* who) {
   std::string diff;
   const std::string other = g_preset == "exact" ? "fast" : g_preset;
@@ -1058,7 +1058,7 @@ inline void print_startup(FILE* o, const char* who) {
   int ne = 0;
   for (size_t j = 0; j < kN; j++) {
     const char* e = getenv(kDefs[j].name);
-    if (!e || g_from_preset.count(kDefs[j].name)) continue;
+    if (!e || g_from_preset.count(kDefs[j].name) || bits_of(j) == Bits::Tooling) continue;  // tools / front end: not numerics
     ne++;
     envs += std::string(" ") + kDefs[j].name + "=" + e + " [" + bits_name(bits_of(j)) + "]";
   }
