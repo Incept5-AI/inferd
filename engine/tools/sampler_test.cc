@@ -1,10 +1,10 @@
 // sampler_test (host-only): the per-model servers' host sampler as seeded token streams, one section per server, over a
 // grid of temperature / top_p / top_k / seed / logits-processing settings and synthetic logits rows (ties included).
 //
-// RECORDING STAGE (Phase D slice 2, S4 "before"): this version drives VERBATIM copies of the four servers' sample()
-// functions (namespace legacy, from srvloop-rb = sampling ea7e2be + knobs + srvloop S1-S3) and writes the streams to
-// tools/testdata/sampler_golden.txt. The next commit replaces them with srv::sample (src/core/srv_proto.h), which every
-// per-model server then calls, and checks it against that file: same seeds, same tokens.
+// tools/testdata/sampler_golden.txt was recorded (S4 "before", srvloop-s4 9591c66) from VERBATIM copies of the four
+// servers' sample() functions (srvloop-rb = sampling ea7e2be + knobs + srvloop S1-S3). This test drives srv::sample
+// (src/core/srv_proto.h), which every per-model server calls since S4, and must reproduce every stream: same seeds,
+// same tokens. A deliberate sampler change re-records it (--record) and says why in its commit.
 //   build/sampler_test             # compare with tools/testdata/sampler_golden.txt
 //   build/sampler_test --record F  # write the output to F
 #include <algorithm>
@@ -21,132 +21,12 @@
 
 namespace {
 
-struct Req : srv::Stream {
-  bool processed() const { return proc.active(); }
-};
+struct Req : srv::Stream {};
 
-namespace legacy {
-// ---- hy4_server.mm ----
-int hy4_sample(const float* lg, int V, Req& r) {
-  if (r.proc.active()) {
-    const std::vector<int> stop(r.stop.begin(), r.stop.end());
-    return lproc::sample_active(lg, V, r.proc, r.pst, (int)r.gen.size(), stop.data(), (int)stop.size(), r.temperature,
-                                r.top_p, r.top_k, r.rng);
-  }
-  if (r.temperature > 0.f && (r.top_k <= 0 || r.top_k > 1024))
-    return lproc::pick(lg, V, r.temperature, r.top_p, r.top_k, 0, r.rng);
-  int best = 0;
-  for (int i = 1; i < V; i++) if (lg[i] > lg[best]) best = i;
-  if (r.temperature <= 0.f) return best;
-  std::vector<std::pair<float, int>> c(V);
-  for (int i = 0; i < V; i++) c[i] = {lg[i] / r.temperature, i};
-  int k = std::min(r.top_k > 0 ? r.top_k : V, 1024);
-  std::partial_sort(c.begin(), c.begin() + k, c.end(), [](auto& a, auto& b) { return a.first > b.first; });
-  double mx = c[0].first, sum = 0;
-  std::vector<double> p(k);
-  for (int i = 0; i < k; i++) sum += p[i] = std::exp(c[i].first - mx);
-  double cum = 0;
-  int kk = k;
-  for (int i = 0; i < k; i++) { cum += p[i] / sum; if (cum >= r.top_p) { kk = i + 1; break; } }
-  double tot = 0;
-  for (int i = 0; i < kk; i++) tot += p[i];
-  double u = std::uniform_real_distribution<double>(0, tot)(r.rng);
-  for (int i = 0; i < kk; i++) { u -= p[i]; if (u <= 0) return c[i].second; }
-  return c[kk - 1].second;
-}
-// ---- ink_server.mm ----
-int ink_sample_processed(const std::vector<float>& lg, Req& r) {
-  const std::vector<int> stop(r.stop.begin(), r.stop.end());
-  return lproc::sample_active(lg.data(), (int)lg.size(), r.proc, r.pst, (int)r.gen.size(), stop.data(), (int)stop.size(),
-                              r.temperature, r.top_p, r.top_k, r.rng);
-}
-int ink_sample(const std::vector<float>& lg, Req& r) {
-  if (r.processed()) return ink_sample_processed(lg, r);
-  if (r.temperature > 0.f && (r.top_k <= 0 || r.top_k > 1024))
-    return lproc::pick(lg.data(), (int)lg.size(), r.temperature, r.top_p, r.top_k, 0, r.rng);
-  int best = 0;
-  for (int i = 1; i < (int)lg.size(); i++) if (lg[i] > lg[best]) best = i;
-  if (r.temperature <= 0.f) return best;
-  std::vector<std::pair<float, int>> c;
-  c.reserve(lg.size());
-  for (int i = 0; i < (int)lg.size(); i++) c.push_back({lg[i] / r.temperature, i});
-  int k = r.top_k > 0 ? std::min(r.top_k, (int)c.size()) : (int)c.size();
-  std::partial_sort(c.begin(), c.begin() + std::min(k, 1024), c.end(), [](auto& a, auto& b) { return a.first > b.first; });
-  k = std::min(k, 1024);
-  double mx = c[0].first, sum = 0;
-  std::vector<double> p(k);
-  for (int i = 0; i < k; i++) sum += p[i] = std::exp(c[i].first - mx);
-  double cum = 0;
-  int kk = k;
-  for (int i = 0; i < k; i++) { cum += p[i] / sum; if (cum >= r.top_p) { kk = i + 1; break; } }
-  double tot = 0;
-  for (int i = 0; i < kk; i++) tot += p[i];
-  double u = std::uniform_real_distribution<double>(0, tot)(r.rng);
-  for (int i = 0; i < kk; i++) { u -= p[i]; if (u <= 0) return c[i].second; }
-  return c[kk - 1].second;
-}
-// ---- glm5f_server.mm ----
-int glm_sample(const std::vector<float>& lg, Req& r) {
-  if (r.proc.active()) {
-    const std::vector<int> stop(r.stop.begin(), r.stop.end());
-    return lproc::sample_active(lg.data(), (int)lg.size(), r.proc, r.pst, (int)r.gen.size(), stop.data(),
-                                (int)stop.size(), r.temperature, r.top_p, r.top_k, r.rng);
-  }
-  if (r.temperature > 0.f && (r.top_k <= 0 || r.top_k > 1024))
-    return lproc::pick(lg.data(), (int)lg.size(), r.temperature, r.top_p, r.top_k, 0, r.rng);
-  int best = 0;
-  for (int i = 1; i < (int)lg.size(); i++) if (lg[i] > lg[best]) best = i;
-  if (r.temperature <= 0.f) return best;
-  std::vector<std::pair<float, int>> c;
-  c.reserve(lg.size());
-  for (int i = 0; i < (int)lg.size(); i++) c.push_back({lg[i] / r.temperature, i});
-  int k = r.top_k > 0 ? std::min(r.top_k, (int)c.size()) : (int)c.size();
-  std::partial_sort(c.begin(), c.begin() + std::min(k, 1024), c.end(), [](auto& a, auto& b) { return a.first > b.first; });
-  k = std::min(k, 1024);
-  double mx = c[0].first, sum = 0;
-  std::vector<double> p(k);
-  for (int i = 0; i < k; i++) sum += p[i] = std::exp(c[i].first - mx);
-  double cum = 0;
-  int kk = k;
-  for (int i = 0; i < k; i++) { cum += p[i] / sum; if (cum >= r.top_p) { kk = i + 1; break; } }
-  double tot = 0;
-  for (int i = 0; i < kk; i++) tot += p[i];
-  double u = std::uniform_real_distribution<double>(0, tot)(r.rng);
-  for (int i = 0; i < kk; i++) { u -= p[i]; if (u <= 0) return c[i].second; }
-  return c[kk - 1].second;
-}
-// ---- ds_server.mm ----
-int ds_sample(const float* lg, int V, Req& r) {
-  if (r.proc.active())
-    return lproc::sample_active(lg, V, r.proc, r.pst, (int)r.gen.size(), r.stop.data(), (int)r.stop.size(), r.temperature,
-                                r.top_p, r.top_k, r.rng);
-  if (r.temperature <= 0) { int b = 0; for (int v = 1; v < V; v++) if (lg[v] > lg[b]) b = v; return b; }
-  std::vector<int> idx(V);
-  for (int v = 0; v < V; v++) idx[v] = v;
-  const int k = r.top_k > 0 ? std::min(r.top_k, V) : V;
-  std::partial_sort(idx.begin(), idx.begin() + k, idx.end(), [&](int a, int b) { return lg[a] > lg[b]; });
-  std::vector<double> p(k);
-  double s = 0;
-  for (int i = 0; i < k; i++) { p[i] = std::exp((lg[idx[i]] - lg[idx[0]]) / r.temperature); s += p[i]; }
-  double cum = 0;
-  int n = k;
-  for (int i = 0; i < k; i++) { cum += p[i] / s; if (cum >= r.top_p) { n = i + 1; break; } }
-  double tot = 0;
-  for (int i = 0; i < n; i++) tot += p[i];
-  double u = std::uniform_real_distribution<double>(0, tot)(r.rng);
-  for (int i = 0; i < n; i++) { u -= p[i]; if (u <= 0) return idx[i]; }
-  return idx[n - 1];
-}
-}  // namespace legacy
-
-// The server under test: one call, as each server makes it.
+// The server under test: srv::sample, as each server calls it (hy4 / ds: a row pointer and V; ink / glm5f: a vector).
 int draw(int server, const std::vector<float>& row, Req& r) {
-  switch (server) {
-    case 0: return legacy::hy4_sample(row.data(), (int)row.size(), r);
-    case 1: return legacy::ink_sample(row, r);
-    case 2: return legacy::glm_sample(row, r);
-    default: return legacy::ds_sample(row.data(), (int)row.size(), r);
-  }
+  static const srv::Dialect* d[] = {&srv::kHy4, &srv::kInk, &srv::kGlm5f, &srv::kDs};
+  return srv::sample(*d[server], row.data(), (int)row.size(), r);
 }
 
 // A logits row: coarse values (ties at many ranks), a few strong leaders, -inf for a handful of ids.

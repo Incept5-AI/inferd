@@ -67,40 +67,9 @@ static double footprint_gib() {  // the process's physical footprint (what the m
 }
 
 
-// A processed request's token: lproc (scheduler.h sample_processed's contract) on this server's f32 logits rows.
-static int sample_processed(const std::vector<float>& lg, Req& r) {
-  const std::vector<int> stop(r.stop.begin(), r.stop.end());
-  return lproc::sample_active(lg.data(), (int)lg.size(), r.proc, r.pst, (int)r.gen.size(), stop.data(), (int)stop.size(),
-                              r.temperature, r.top_p, r.top_k, r.rng);
-}
-
-static int sample(const std::vector<float>& lg, Req& r) {
-  if (r.processed()) return sample_processed(lg, r);
-  // top_k off (or above 1,024): the exact contract over the whole vocabulary (src/core/sampling.h); the code below
-  // keeps only the 1,024 best candidates (a silent truncation of "no limit" before 25 Nov, sampling lane).
-  if (r.temperature > 0.f && (r.top_k <= 0 || r.top_k > 1024))
-    return lproc::pick(lg.data(), (int)lg.size(), r.temperature, r.top_p, r.top_k, 0, r.rng);
-  int best = 0;
-  for (int i = 1; i < (int)lg.size(); i++) if (lg[i] > lg[best]) best = i;
-  if (r.temperature <= 0.f) return best;
-  std::vector<std::pair<float, int>> c;
-  c.reserve(lg.size());
-  for (int i = 0; i < (int)lg.size(); i++) c.push_back({lg[i] / r.temperature, i});
-  int k = r.top_k > 0 ? std::min(r.top_k, (int)c.size()) : (int)c.size();
-  std::partial_sort(c.begin(), c.begin() + std::min(k, 1024), c.end(), [](auto& a, auto& b) { return a.first > b.first; });
-  k = std::min(k, 1024);
-  double mx = c[0].first, sum = 0;
-  std::vector<double> p(k);
-  for (int i = 0; i < k; i++) sum += p[i] = std::exp(c[i].first - mx);
-  double cum = 0;
-  int kk = k;
-  for (int i = 0; i < k; i++) { cum += p[i] / sum; if (cum >= r.top_p) { kk = i + 1; break; } }
-  double tot = 0;
-  for (int i = 0; i < kk; i++) tot += p[i];
-  double u = std::uniform_real_distribution<double>(0, tot)(r.rng);
-  for (int i = 0; i < kk; i++) { u -= p[i]; if (u <= 0) return c[i].second; }
-  return c[kk - 1].second;
-}
+// The host sampler is srv::sample (src/core/srv_proto.h, S4): a processed request through lproc (scheduler.h
+// sample_processed's contract) on this server's f32 logits rows, top_k off -> lproc::pick.
+static int sample(const std::vector<float>& lg, Req& r) { return srv::sample(srv::kInk, lg.data(), (int)lg.size(), r); }
 
 int main(int argc, char** argv) {
   knob::init(argc, argv, "ink_server");  // --preset, --print-config (printed once loaded)

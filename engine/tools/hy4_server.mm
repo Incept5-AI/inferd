@@ -34,35 +34,8 @@ struct Req : srv::Stream {
   int next = -1, xok = 0;  // xok: rows [0, xok) from full aligned prefill chunks
 };
 
-static int sample(const float* lg, int V, Req& r) {
-  if (r.proc.active()) {
-    const std::vector<int> stop(r.stop.begin(), r.stop.end());
-    return lproc::sample_active(lg, V, r.proc, r.pst, (int)r.gen.size(), stop.data(), (int)stop.size(), r.temperature,
-                                r.top_p, r.top_k, r.rng);
-  }
-  // top_k off (or above 1,024): the exact contract over the whole vocabulary (src/core/sampling.h); the code below
-  // keeps only the 1,024 best candidates (a silent truncation of "no limit" before 25 Nov, sampling lane).
-  if (r.temperature > 0.f && (r.top_k <= 0 || r.top_k > 1024))
-    return lproc::pick(lg, V, r.temperature, r.top_p, r.top_k, 0, r.rng);
-  int best = 0;
-  for (int i = 1; i < V; i++) if (lg[i] > lg[best]) best = i;
-  if (r.temperature <= 0.f) return best;
-  std::vector<std::pair<float, int>> c(V);
-  for (int i = 0; i < V; i++) c[i] = {lg[i] / r.temperature, i};
-  int k = std::min(r.top_k > 0 ? r.top_k : V, 1024);
-  std::partial_sort(c.begin(), c.begin() + k, c.end(), [](auto& a, auto& b) { return a.first > b.first; });
-  double mx = c[0].first, sum = 0;
-  std::vector<double> p(k);
-  for (int i = 0; i < k; i++) sum += p[i] = std::exp(c[i].first - mx);
-  double cum = 0;
-  int kk = k;
-  for (int i = 0; i < k; i++) { cum += p[i] / sum; if (cum >= r.top_p) { kk = i + 1; break; } }
-  double tot = 0;
-  for (int i = 0; i < kk; i++) tot += p[i];
-  double u = std::uniform_real_distribution<double>(0, tot)(r.rng);
-  for (int i = 0; i < kk; i++) { u -= p[i]; if (u <= 0) return c[i].second; }
-  return c[kk - 1].second;
-}
+// The host sampler is srv::sample (src/core/srv_proto.h, S4): logits processing through lproc, top_k off -> lproc::pick.
+static int sample(const float* lg, int V, Req& r) { return srv::sample(srv::kHy4, lg, V, r); }
 
 int main(int argc, char** argv) {
   setenv("HY_ENGRAM_RESIDENT", knob::raw(KN::HY_ENGRAM_RESIDENT) ? knob::raw(KN::HY_ENGRAM_RESIDENT) : "1", 1);

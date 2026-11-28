@@ -502,6 +502,57 @@ inline bool parse_gen(const Dialect& d, const Line& l, Stream& r, int V, int cap
   return true;
 }
 
+// The per-model servers' host sampler (S4: one function; it was written four times). A request with logits processing
+// or logprobs: lproc::sample_active (the core scheduler's contract). Otherwise greedy is the first index of the maximum;
+// sampled requests keep each dialect's arithmetic, so the same seed draws the same tokens as before:
+//   hy4 / ink / glm5f: top_k off or > 1024 -> lproc::pick (exact over the vocabulary, c88f480); top_k 1..1024 -> the
+//     best min(top_k, 1024) of logits / T, softmax from their max, top_p, one uniform draw;
+//   ds: the best top_k (or every id) by logit, weights exp((x - max) / T), top_p, one uniform draw.
+// (Making ds take lproc::pick, and the capped path the exact one, changes sampled bits: a later, gated step.)
+inline int sample(const Dialect& d, const float* lg, int V, Stream& r) {
+  if (r.proc.active())
+    return lproc::sample_active(lg, V, r.proc, r.pst, (int)r.gen.size(), r.stop.data(), (int)r.stop.size(), r.temperature,
+                                r.top_p, r.top_k, r.rng);
+  if (d.ds) {
+    if (r.temperature <= 0) { int b = 0; for (int v = 1; v < V; v++) if (lg[v] > lg[b]) b = v; return b; }
+    std::vector<int> idx(V);
+    for (int v = 0; v < V; v++) idx[v] = v;
+    const int k = r.top_k > 0 ? std::min(r.top_k, V) : V;
+    std::partial_sort(idx.begin(), idx.begin() + k, idx.end(), [&](int a, int b) { return lg[a] > lg[b]; });
+    std::vector<double> p(k);
+    double s = 0;
+    for (int i = 0; i < k; i++) { p[i] = std::exp((lg[idx[i]] - lg[idx[0]]) / r.temperature); s += p[i]; }
+    double cum = 0;
+    int n = k;
+    for (int i = 0; i < k; i++) { cum += p[i] / s; if (cum >= r.top_p) { n = i + 1; break; } }
+    double tot = 0;
+    for (int i = 0; i < n; i++) tot += p[i];
+    double u = std::uniform_real_distribution<double>(0, tot)(r.rng);
+    for (int i = 0; i < n; i++) { u -= p[i]; if (u <= 0) return idx[i]; }
+    return idx[n - 1];
+  }
+  if (r.temperature > 0.f && (r.top_k <= 0 || r.top_k > 1024))
+    return lproc::pick(lg, V, r.temperature, r.top_p, r.top_k, 0, r.rng);
+  int best = 0;
+  for (int i = 1; i < V; i++) if (lg[i] > lg[best]) best = i;
+  if (r.temperature <= 0.f) return best;
+  std::vector<std::pair<float, int>> c(V);
+  for (int i = 0; i < V; i++) c[i] = {lg[i] / r.temperature, i};
+  const int k = std::min(std::min(r.top_k, V), 1024);  // top_k is 1..1024 here
+  std::partial_sort(c.begin(), c.begin() + k, c.end(), [](auto& a, auto& b) { return a.first > b.first; });
+  double mx = c[0].first, sum = 0;
+  std::vector<double> p(k);
+  for (int i = 0; i < k; i++) sum += p[i] = std::exp(c[i].first - mx);
+  double cum = 0;
+  int kk = k;
+  for (int i = 0; i < k; i++) { cum += p[i] / sum; if (cum >= r.top_p) { kk = i + 1; break; } }
+  double tot = 0;
+  for (int i = 0; i < kk; i++) tot += p[i];
+  double u = std::uniform_real_distribution<double>(0, tot)(r.rng);
+  for (int i = 0; i < kk; i++) { u -= p[i]; if (u <= 0) return c[i].second; }
+  return c[kk - 1].second;
+}
+
 // A sampled token t of r: a stop id ends the stream ("stop", r.stop_tok); otherwise t joins the reply and goes out as a
 // token event (with its logprobs under `row`, the logits row t came from, when the request asks and row is given), and
 // max_tokens or cap_hit (the model's context rule, decided by the caller) end it ("length"). Returns "" to go on.

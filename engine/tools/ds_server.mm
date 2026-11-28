@@ -39,27 +39,8 @@ struct Req : srv::Stream {
 // Finished sequences kept for prefix reuse (an agent's next turn re-sends the whole conversation): LRU.
 struct Cached { std::unique_ptr<DsSeq> seq; std::unique_ptr<DsSnap> snap; uint64_t used = 0; };
 
-static int sample(const float* lg, int V, Req& r) {
-  if (r.proc.active())
-    return lproc::sample_active(lg, V, r.proc, r.pst, (int)r.gen.size(), r.stop.data(), (int)r.stop.size(), r.temperature,
-                                r.top_p, r.top_k, r.rng);
-  if (r.temperature <= 0) { int b = 0; for (int v = 1; v < V; v++) if (lg[v] > lg[b]) b = v; return b; }
-  std::vector<int> idx(V);
-  for (int v = 0; v < V; v++) idx[v] = v;
-  const int k = r.top_k > 0 ? std::min(r.top_k, V) : V;
-  std::partial_sort(idx.begin(), idx.begin() + k, idx.end(), [&](int a, int b) { return lg[a] > lg[b]; });
-  std::vector<double> p(k);
-  double s = 0;
-  for (int i = 0; i < k; i++) { p[i] = std::exp((lg[idx[i]] - lg[idx[0]]) / r.temperature); s += p[i]; }
-  double cum = 0;
-  int n = k;
-  for (int i = 0; i < k; i++) { cum += p[i] / s; if (cum >= r.top_p) { n = i + 1; break; } }
-  double tot = 0;
-  for (int i = 0; i < n; i++) tot += p[i];
-  double u = std::uniform_real_distribution<double>(0, tot)(r.rng);
-  for (int i = 0; i < n; i++) { u -= p[i]; if (u <= 0) return idx[i]; }
-  return idx[n - 1];
-}
+// The host sampler is srv::sample (src/core/srv_proto.h, S4; ds keeps its own arithmetic: same seeds, same tokens).
+static int sample(const float* lg, int V, Req& r) { return srv::sample(srv::kDs, lg, V, r); }
 
 int main(int argc, char** argv) {
   knob::init(argc, argv, "ds_server");  // --preset, --print-config (printed once loaded)

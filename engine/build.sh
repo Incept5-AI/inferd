@@ -124,6 +124,8 @@ clang++ -std=c++20 -O2 -Isrc tools/registry_test.cc -o build/registry_test  # ho
 clang++ -std=c++20 -O2 -Isrc tools/route_test.cc -o build/route_test  # host-only: the GEMM route table vs the pre-P12 chain (P12)
 clang++ -std=c++20 -O2 -Isrc tools/srvproto_test.cc -o build/srvproto_test  # host-only: the five servers' socket protocol vs its golden lines (Phase D S1)
 clang++ -std=c++20 -O2 -Isrc tools/srvconn_test.cc -o build/srvconn_test  # host-only: srv::read_lines vs the readers it replaced, through a socketpair (Phase D S2)
+build/sampler_test  # host-only: srv::sample reproduces tools/testdata/sampler_golden.txt (65,280 seeded draws)
+clang++ -std=c++20 -O2 -Isrc tools/sampler_test.cc -o build/sampler_test  # host-only: srv::sample's seeded streams vs the four servers' samplers (Phase D S4)
 clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framework IOKit tools/pick_test.mm -o build/pick_test  # GPU, no model: row_pick == the host argmax (ties, zeros, NaN, inf), tok_feed (X1)
 clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation tools/stephost_test.mm -o build/stephost_test  # host-only: StepHost context before rows (Flash-Next PLE n-grams)
 zsh tools/core_check.sh  # host-only: src/core/*.h compile as plain C++ with no Metal include (P15)
