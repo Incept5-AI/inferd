@@ -33,5 +33,10 @@ the MIT License: the glm_smla kernel in engine/kernels/model/glm_smla.metal is a
 sparse-MLA kernel (mlx_lm/kernels/sparse_mla.py, git 56230fa02). Licence and the list of changes:
 engine/third_party/mlx-lm/.
 
+It includes data and layouts from ggml / llama.cpp (https://github.com/ggml-org/llama.cpp), Copyright (c) 2023-2026 The
+ggml authors, licensed under the MIT License: engine/src/formats/gguf.h carries ggml's IQ3_S grid table and IQ4_NL value
+table (as gguf-py ships them) and implements the ggml block layouts from gguf-py's reference dequantisers; no source file
+is copied. The MIT licence text is in llama.cpp's LICENSE.
+
 Benchmark results in docs/, results/ and reports/ include third-party measurements and published figures; each is
 attributed where it appears. Model weights are not distributed with this repository and carry their own licences.

@@ -122,6 +122,7 @@ clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framew
 clang++ -std=c++20 -O2 -Isrc tools/spill_test.cc -o build/spill_test
 clang++ -std=c++20 -O2 -Isrc tools/quant_test.cc -o build/quant_test  # host-only: src/formats/affine.h vs mx.quantize (tools/quant_test.py drives it)
 clang++ -std=c++20 -O2 -Isrc tools/convert_check.cc -o build/convert_check  # host-only: a bf16 checkpoint quantised here vs a published MLX conversion, byte for byte
+clang++ -std=c++20 -O2 -ffp-contract=off -Isrc tools/gguf_test.cc -o build/gguf_test  # host-only: src/formats/gguf.h (tools/gguf_test.py: dequantisation == gguf-py on a real file)
 clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framework IOKit -framework IOSurface tools/load_plan.mm -o build/load_plan  # dry-run start-up planner (headers only): run.sh plan
 clang++ -std=c++20 -O2 -Isrc tools/snapgap_test.cc -o build/snapgap_test  # host-only: the real Scheduler on a stub model: snapshot eviction, SNAP_KEEP_GAP (c39)
 clang++ -std=c++20 -O2 -Isrc tools/registry_test.cc -o build/registry_test  # host-only: option-kind rules (ActQAT, Approx off under exact) (C2)
