@@ -385,6 +385,9 @@ struct Scheduler {
   // step, and half the agents waited 13-42 s for a first token (Studio, Flash-Next, 128 x 16k quick64, 5 runs each:
   // 1,484.2 -> 1,518.0 tok/s, slowest round-3 first token 38 -> 16 s; results/s128-2026-11-07).
   int prefill_prio = knob::i(KN::PREFILL_PRIO, max_running);
+  // ROW_CLASS (exactspec): decode-only and one-prompt steps in turn (see step()); cls_turn alternates them
+  bool row_class = knob::i(KN::ROW_CLASS) != 0;
+  bool cls_turn = false;
   // PREFILL_MIN: prompt rows every step keeps for prefill even when the decoders' rows use up step_tokens (a floor:
   // without it a step with many wide verify blocks can starve new prompts). 0: off.
   int prefill_min = knob::i(KN::PREFILL_MIN);
@@ -2445,6 +2448,20 @@ struct Scheduler {
       for (size_t i = 0; i < running.size(); i++)
         if (running[i].decoding()) budget -= rows_for(running[i]);
     if (prefill_min > 0) budget = std::max(budget, prefill_min);
+    // ROW_CLASS: with decoders and prompts both present, alternate a decode-only step with a step of ONE prompt's chunk
+    // (the first prefilling sequence in running order), cut with the budget it has when nothing decodes (the alone cut)
+    bool cls_dec = false, cls_pf = false;
+    int cls_seq = -1;
+    if (row_class) {
+      bool any_dec = false;
+      for (size_t i = 0; i < running.size(); i++) {
+        any_dec |= running[i].decoding();
+        if (cls_seq < 0 && !running[i].decoding() && running[i].prefilling()) cls_seq = (int)i;
+      }
+      if (any_dec && cls_seq >= 0) { cls_turn = !cls_turn; cls_dec = cls_turn; cls_pf = !cls_turn; }
+      else if (cls_seq >= 0) cls_pf = true;
+      if (cls_pf) budget = prefill_step > step_tokens ? prefill_step : step_tokens;
+    }
     // Short prompts first (PREFILL_SHORT tokens, 0 off; agent-contexts prototype): in arrival order a few long prefills
     // took every step's budget and short agents admitted beside them waited for all of it (agent scenario e: helpers'
     // first token ~100 s behind three 16k researchers). Prefills with at most PREFILL_SHORT tokens left get first claim
@@ -2458,17 +2475,20 @@ struct Scheduler {
     if (prefill_short > 0)
       for (auto& r : running)
         if (!r.decoding() && r.prefilling() && (int)r.tokens.size() - r.computed <= prefill_short) short_left += chunk_want(r);
+    if (cls_pf) short_left = 0;  // ROW_CLASS: the lone prompt's cut
     for (size_t i = 0; i < running.size(); i++) {
       Seq& s = running[i];
       int n, ms_cand = 0;
       bool spec = false;
+      if (cls_dec && !s.decoding()) continue;  // ROW_CLASS
+      if (cls_pf && (s.decoding() || (int)i != cls_seq)) continue;
       if (!s.decoding()) {
         if (budget <= 0) continue;
-        const bool sh = prefill_short > 0 && (int)s.tokens.size() - s.computed <= prefill_short;
+        const bool sh = !cls_pf && prefill_short > 0 && (int)s.tokens.size() - s.computed <= prefill_short;
         const int avail = sh ? budget : budget - std::min(short_left, budget * 3 / 4);  // long ones keep >= 1/4
         if (avail <= 0) continue;
         n = std::min(avail, chunk_want(s));
-        if (mid_snap == 1 && running.size() == 1 && !mtp && (!drafter || d) && s.pend.empty() && s.snap_pts.size() == 1 &&
+        if (mid_snap == 1 && (running.size() == 1 || cls_pf) && !mtp && (!drafter || d) && s.pend.empty() && s.snap_pts.size() == 1 &&
             n == s.next_snap() - s.computed && n >= 3) {
           const int rest = (int)s.tokens.size() - s.computed;
           if (rest > n && rest <= avail && m.mid_snap_ok(rest)) ms_cand = n, n = rest;
