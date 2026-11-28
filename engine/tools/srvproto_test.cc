@@ -268,6 +268,36 @@ int main(int argc, char** argv) {
   { Impl i{srv::kInk}; drive("ink_server", i, out); }
   { Impl g{srv::kGlm5f}; drive("glm5f_server", g, out); }
   { Impl d{srv::kDs}; drive("ds_server", d, out); }
+  {  // S3 fix 5: admission and the context rule agree. For every prompt / max_tokens / reserve / capacity, a request
+     // parse_gen admits reaches max_tokens (at_context_end, checked after each token, never ends it earlier) with its rows
+     // inside the cache (p + max - 1 + reserve <= cap), and with max_tokens >= 2 one it refuses would have been cut short.
+    int bad = 0, n = 0;
+    for (const srv::Dialect* d : {&srv::kHy4, &srv::kInk, &srv::kGlm5f, &srv::kDs})
+      for (int reserve : {0, 3, 7})
+        for (int cap : {16, 64})
+          for (int p = 1; p <= cap; p++)
+            for (int mx = 1; mx <= cap; mx++) {
+              std::string line = "{\"id\":5,\"seed\":1,\"max_tokens\":" + std::to_string(mx) + ",\"tokens\":[";
+              for (int i = 0; i < p; i++) line += (i ? ",1" : "1");
+              line += "]}";
+              srv::Line l;
+              srv::parse_line(*d, line, l);
+              Req r;
+              Out sink;
+              const bool admitted = srv::parse_gen(*d, l, r, kV, cap, sink, reserve);
+              int reach = mx;  // tokens the context rule lets it sample: token k is sampled with p + k - 1 fed
+              for (int k = 1; k <= mx; k++)
+                if (srv::at_context_end(*d, p + k - 1, cap, reserve)) { reach = k; break; }
+              const bool cut = reach < mx;
+              n++;
+              const bool wrong = admitted ? cut || p + mx - 1 + reserve > cap : d->end_rows > 0 && mx >= 2 && !cut;
+              if (wrong) {
+                if (bad++ < 5) fprintf(stderr, "srvproto_test: %s reserve %d cap %d p %d max %d: admitted %d, reaches %d\n",
+                                       d->name, reserve, cap, p, mx, admitted, reach);
+              }
+            }
+    if (bad) { fprintf(stderr, "srvproto_test: FAIL: admission and the context rule disagree in %d of %d cases\n", bad, n); return 1; }
+  }
   {  // S3 fix 4: a request cancelled before admission is answered in every per-model dialect
     int answered = 0;
     for (auto& l : out.lines) answered += l.rfind("{\"id\":100,\"done\":\"cancelled\"", 0) == 0;

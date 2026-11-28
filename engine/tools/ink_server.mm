@@ -117,6 +117,9 @@ int main(int argc, char** argv) {
     const bool dspark = knob::on(KN::INK_DSPARK, false);
     const int KM = std::min(7, knob::i(KN::INK_DSPARK_K, 7));
     const int spec_rows = knob::i(KN::INK_SPEC_ROWS, 8);
+    // Rows kept free at the context end (srv::at_context_end): a drafted round writes up to KM rows past the next token;
+    // without the drafter none (S3: KM was reserved either way, and admission reserved none).
+    const int ink_reserve = dspark ? KM : 0;
     // INK_SPEC_MAXB: no drafts while more than this many requests decode (default 2). On the M6 a verify row costs
     // ~16 ms of expert reads: at 4 agents even one draft each lost (ctxbench N=4 prose 29-31 vs 46 tok/s plain), and the
     // per-request depth controller cannot see it because the step time is shared. A joint controller is the next step.
@@ -211,7 +214,7 @@ int main(int argc, char** argv) {
           if (!srv::parse_line(srv::kInk, line, l)) { alive = false; break; }
           if (srv::control(srv::kInk, l, sink, running, waiting) == srv::Op::done) continue;
           Req* r = new Req;
-          if (!srv::parse_gen(srv::kInk, l, *r, m.cfg.Vu, cap, sink)) { delete r; continue; }
+          if (!srv::parse_gen(srv::kInk, l, *r, m.cfg.Vu, cap, sink, ink_reserve)) { delete r; continue; }
           const long long id = r->id;
           r->t_arrive = now();
           if (trace) fprintf(stderr, "TR %.1f arrive %lld p=%zu\n", (r->t_arrive - tz) * 1e3, id, r->prompt.size());
@@ -454,7 +457,7 @@ int main(int argc, char** argv) {
             // logprobs: row j of this request's logits (a logprobs request is never drafted: k = 0)
             const float* row = lg[i].size() >= (size_t)(j + 1) * Vu ? lg[i].data() + (size_t)j * Vu : nullptr;
             // stop id, token event, max_tokens or the context end (src/core/srv_proto.h)
-            why = srv::take_token(srv::kInk, *r, t, row, Vu, (int)r->fed.size() + 1 + KM >= cap, sink);
+            why = srv::take_token(srv::kInk, *r, t, row, Vu, srv::at_context_end(srv::kInk, (int)r->fed.size(), cap, ink_reserve), sink);
             if (!why.empty()) { jstop = j; break; }
           }
           // A drafted round that ends the request keeps only the rows a plain decode would have fed: next and the

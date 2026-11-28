@@ -306,15 +306,16 @@ struct Dialect {
                                // stop_tok whenever set) and its own error texts
   bool one_unsupported = false;  // hy4: one "not supported" answer for an unknown op and for ctx / json_schema / embeds
   bool unsupported_yet = false;  // ink / glm5f: "... not supported by <name> yet"
-  int cap_slack = 0;           // prompt + max_tokens + cap_slack > capacity is refused (hy4: 1)
+  int end_rows = 0;            // the context rule: a stream ends ("length") once fed + end_rows + reserve >= capacity
+                               // (fed: tokens in its cache before the newest; hy4 2, ink / glm5f 1, ds 0 = no rule)
   bool cancel_cached = true;   // the cancelled line carries the stream's cached count (hy4: 0)
   int max_tokens = 256;        // when the request has none (ds: 16)
   bool seed_exact = false;     // sampling ea7e2be: the seed through lproc::seed_of (any integer modulo 2^64; refused when
                                // not an integer), unseeded requests lproc::default_seed(id): hy4 / ink / glm5f
 };
-inline const Dialect kHy4{"hy4_server", false, true, false, 1, false, 256, true};
-inline const Dialect kInk{"ink_server", false, false, true, 0, true, 256, true};
-inline const Dialect kGlm5f{"glm5f_server", false, false, true, 0, true, 256, true};
+inline const Dialect kHy4{"hy4_server", false, true, false, 2, false, 256, true};
+inline const Dialect kInk{"ink_server", false, false, true, 1, true, 256, true};
+inline const Dialect kGlm5f{"glm5f_server", false, false, true, 1, true, 256, true};
 inline const Dialect kDs{"ds_server", true, false, false, 0, true, 16};
 
 // A request's protocol state: the per-model servers' Req structs derive from it.
@@ -389,6 +390,14 @@ inline std::string cancel_line(const Dialect& d, const Stream& r) {
 inline std::string error_line(const Dialect& d, long long id, const std::string& why, const Stream* r = nullptr) {
   if (d.ds && r) return done_line(d, *r, why);
   return head(d, id) + "\"done\":" + jstr(why) + ",\"p\":0,\"c\":0,\"cached\":0}";
+}
+
+// The context rule (S3): true once a stream with `fed` tokens in its cache must end ("length"). reserve: rows the server
+// keeps free beyond the dialect's (ink_server with DSpark: its maximum drafts). parse_gen admits exactly the requests
+// this rule lets reach max_tokens (before S3 ink_server reserved 7 rows here, drafter or not, but admitted as if it
+// reserved none: replies within 7 tokens of the context end stopped early).
+inline bool at_context_end(const Dialect& d, int fed, int cap, int reserve = 0) {
+  return d.end_rows > 0 && fed + d.end_rows + reserve >= cap;
 }
 
 // Marks every stream with this id cancelled, in each container (of pointers or unique_ptrs).
@@ -475,7 +484,7 @@ inline void parse_fields(const Dialect& d, const json::Value& v, Stream& r) {
 // json i(), which throws) that does not hold its type refuses the request (S3: the throw left the loop and ended the
 // process).
 template <class Sink>
-inline bool parse_gen(const Dialect& d, const Line& l, Stream& r, int V, int cap, Sink&& sink) {
+inline bool parse_gen(const Dialect& d, const Line& l, Stream& r, int V, int cap, Sink&& sink, int reserve = 0) {
   const json::Value& v = l.v;
   r.id = l.id;
   r.max_tokens = d.max_tokens;
@@ -495,7 +504,8 @@ inline bool parse_gen(const Dialect& d, const Line& l, Stream& r, int V, int cap
     return false;
   }
   r.pst.init(r.proc, r.prompt, V);
-  if (r.prompt.empty() || (int)r.prompt.size() + r.max_tokens + d.cap_slack > cap) {
+  // the last token is sampled with prompt + max_tokens - 1 tokens fed: at_context_end must not hold before it
+  if (r.prompt.empty() || (int)r.prompt.size() + r.max_tokens + std::max(d.end_rows - 1, 0) + reserve > cap) {
     sink(error_line(d, r.id, !d.ds ? "error: prompt too long for max_context"
                              : r.prompt.empty() ? "error: empty prompt" : "error: prompt plus max_tokens exceeds max_context", &r));
     return false;

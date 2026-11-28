@@ -214,7 +214,7 @@ int main(int argc, char** argv) {
       auto emit = [&](Req* r, int t, const std::vector<float>* row = nullptr) {
         // stop id, token event, max_tokens or the context end (src/core/srv_proto.h)
         const std::string why = srv::take_token(srv::kGlm5f, *r, t, row ? row->data() : nullptr, row ? (int)row->size() : 0,
-                                                (int)r->fed.size() + 1 >= cap, sink);
+                                                srv::at_context_end(srv::kGlm5f, (int)r->fed.size(), cap), sink);
         if (why.empty()) { r->next = t; return false; }
         if (knob::present(KN::INFERD_DEBUG))  // alone-vs-together checks: equal hashes = equal logits bytes on the logits path
           fprintf(stderr, "g5srv req %lld: p %zu c %zu cached %d logits_hash %016llx over %d rows\n", r->id, r->prompt.size(),

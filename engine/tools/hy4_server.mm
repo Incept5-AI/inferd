@@ -259,7 +259,7 @@ int main(int argc, char** argv) {
           }
           const int t = sample(lg, m.V, *r);
           // stop id, token event (logprobs under lg), max_tokens or the context end (src/core/srv_proto.h)
-          const std::string why = srv::take_token(srv::kHy4, *r, t, lg, m.V, (int)r->fed.size() + 2 >= cap,
+          const std::string why = srv::take_token(srv::kHy4, *r, t, lg, m.V, srv::at_context_end(srv::kHy4, (int)r->fed.size(), cap),
                                                   sink);
           if (why.empty()) { r->next = t; continue; }
           conn.push(srv::done_line(srv::kHy4, *r, why));
