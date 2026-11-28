@@ -280,26 +280,16 @@ inline std::vector<uint16_t> base64_u16(const std::string& s) {
 // ---- server.mm's event lines (Scheduler events) ------------------------------------------------------------------
 
 // A token event (tokens[0]; extra: ",\"lp\":[...]") or a done event (reason, counts, extra: ",\"spec\":..." ...), with
-// its newline, appended to out. The 384-byte head is server.mm's (a reason longer than ~300 bytes loses the counts:
-// README 1.3 #8).
+// its newline, appended to out. Built as a string: whole JSON whatever the reason's length (S3: a 384-byte snprintf
+// cut reasons over ~300 bytes together with the counts).
 inline void event_line(std::string& out, uint64_t id, bool done, int token, const std::string& reason, int p, int c,
                        int cached, const std::string& extra) {
-  char b[384];
-  if (!done && extra.empty()) {
-    snprintf(b, sizeof b, "{\"id\":%llu,\"t\":[%d]}\n", (unsigned long long)id, token);
-  } else if (!done) {
-    snprintf(b, sizeof b, "{\"id\":%llu,\"t\":[%d]", (unsigned long long)id, token);
-    out += b;
-    out += extra;
-    snprintf(b, sizeof b, "}\n");
-  } else {
-    snprintf(b, sizeof b, "{\"id\":%llu,\"done\":%s,\"p\":%d,\"c\":%d,\"cached\":%d", (unsigned long long)id,
-             jstr(reason).c_str(), p, c, cached);
-    out += b;
-    out += extra;
-    snprintf(b, sizeof b, "}\n");
-  }
-  out += b;
+  out += "{\"id\":" + std::to_string(id);
+  if (!done) out += ",\"t\":[" + std::to_string(token) + "]";
+  else out += ",\"done\":" + jstr(reason) + ",\"p\":" + std::to_string(p) + ",\"c\":" + std::to_string(c) +
+              ",\"cached\":" + std::to_string(cached);
+  out += extra;
+  out += "}\n";
 }
 // The answer to a control op (ctx_* / session_* / stats): {"id":N,"done":"why"<extra>}
 inline std::string op_done(uint64_t id, const std::string& why, const std::string& extra) {
@@ -312,8 +302,8 @@ inline std::string op_done(uint64_t id, const std::string& why, const std::strin
 struct Dialect {
   const char* name;            // "hy4_server", ... (error texts)
   bool ds = false;             // ds_server: strict integers (json i(), which throws), id 0 when absent, seed from
-                               // random_device when absent, nested stop arrays skipped, its own done line (256 bytes,
-                               // "spec":0 always, c counts a stop token) and its own error texts
+                               // random_device when absent, nested stop arrays skipped, its done line ("spec":0 always,
+                               // stop_tok whenever set) and its own error texts
   bool one_unsupported = false;  // hy4: one "not supported" answer for an unknown op and for ctx / json_schema / embeds
   bool unsupported_yet = false;  // ink / glm5f: "... not supported by <name> yet"
   int cap_slack = 0;           // prompt + max_tokens + cap_slack > capacity is refused (hy4: 1)
@@ -371,18 +361,14 @@ inline std::string tok_line(const Dialect& d, long long id, int t, const std::st
   return head(d, id) + "\"t\":[" + std::to_string(t) + "]" + lp + "}";
 }
 // A finished stream's done line (why: stop, length, error: ...). spec: drafts accepted (ink), else 0.
+// c is the reply's tokens (a stop id is not one; S3: ds counted it), the reason a JSON string whatever its text or length
+// (S3: ds wrote a 256-byte snprintf, every server the reason unescaped). ds keeps its own shape otherwise: "spec":0 and
+// a stop_tok whenever one ended the stream.
 inline std::string done_line(const Dialect& d, const Stream& r, const std::string& why, int spec = 0) {
-  if (d.ds) {  // ds_server's snprintf (README 1.3 #1, #2)
-    char b[256];
-    snprintf(b, sizeof b, "{\"id\":%llu,\"done\":\"%s\",\"p\":%zu,\"c\":%zu,\"cached\":%d,\"spec\":0%s}", (unsigned long long)r.id,
-             why.c_str(), r.prompt.size(), r.gen.size() + (r.stop_tok >= 0 ? 1 : 0), r.cached,
-             r.stop_tok >= 0 ? (",\"stop_tok\":" + std::to_string(r.stop_tok)).c_str() : "");
-    return b;
-  }
-  std::string done = head(d, r.id) + "\"done\":\"" + why + "\",\"p\":" + std::to_string(r.prompt.size()) +
+  std::string done = head(d, r.id) + "\"done\":" + jstr(why) + ",\"p\":" + std::to_string(r.prompt.size()) +
                      ",\"c\":" + std::to_string(r.gen.size()) + ",\"cached\":" + std::to_string(r.cached) + ",\"spec\":" +
-                     std::to_string(spec);
-  if (why == "stop") done += ",\"stop_tok\":" + std::to_string(r.stop_tok);
+                     std::to_string(d.ds ? 0 : spec);
+  if (d.ds ? r.stop_tok >= 0 : why == "stop") done += ",\"stop_tok\":" + std::to_string(r.stop_tok);
   return done + "}";
 }
 inline std::string cancel_line(const Dialect& d, const Stream& r) {
@@ -393,12 +379,7 @@ inline std::string cancel_line(const Dialect& d, const Stream& r) {
 // A request refused before it became a stream (r: its parsed part, for ds's line).
 inline std::string error_line(const Dialect& d, long long id, const std::string& why, const Stream* r = nullptr) {
   if (d.ds && r) return done_line(d, *r, why);
-  if (d.ds) {
-    char b[160];
-    snprintf(b, sizeof b, "{\"id\":%llu,\"done\":\"%s\",\"p\":0,\"c\":0,\"cached\":0}", (unsigned long long)id, why.c_str());
-    return b;
-  }
-  return head(d, id) + "\"done\":\"" + why + "\",\"p\":0,\"c\":0,\"cached\":0}";
+  return head(d, id) + "\"done\":" + jstr(why) + ",\"p\":0,\"c\":0,\"cached\":0}";
 }
 
 // Marks every stream with this id cancelled, in each container (of pointers or unique_ptrs).

@@ -4,8 +4,8 @@ EVENT {"id":2,"t":[8],"lp":[-1.25,[8,-1.25,3,-2]]}
 EVENT {"id":3,"done":"stop","p":10,"c":4,"cached":2,"spec":1,"stop_tok":9}
 EVENT {"id":18446744073709551615,"done":"length","p":1,"c":1,"cached":0}
 EVENT {"id":5,"done":"error: bad request: say \"hi\"\\ now\u000a","p":0,"c":0,"cached":0}
-EVENT {"id":6,"done":"error: bad request: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx,"spec":0}
-EVENT {"id":7,"done":"cancelled","p":3,"c":0,"cached":0yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy}
+EVENT {"id":6,"done":"error: bad request: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx","p":0,"c":0,"cached":0,"spec":0}
+EVENT {"id":7,"done":"cancelled","p":3,"c":0,"cached":0,"pad":"yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy"}
 OPDONE {"id":42,"done":"ok","stats":{"n":1}}
 OPDONE {"id":42,"done":"error: no context \"a\""}
 FIELDS {"t":0.5,"s":"abc","a":[1,2]} -> num=0.5 str=abc arr=2
@@ -164,6 +164,8 @@ ACCEPT id=31 max=3 temp=0 top_p=0 top_k=2 rng0=12787418314777883035 proc=0 lp=-1
 {"id":31,"t":[5]}
 {"id":31,"t":[6]}
 {"id":31,"done":"length","p":1,"c":3,"cached":3,"spec":0}
+{"id":77,"done":"error: bad request: qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq","p":2,"c":0,"cached":0,"spec":0}
+{"id":78,"done":"error: bad request: qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq","p":0,"c":0,"cached":0}
 == ink_server
 > {"op":"gen","id":1,"tokens":[1,2,3],"max_tokens":3,"stop":[9]}
 > {"op":"gen","id":2,"tokens":[1,2],"max_tokens":8,"stop":[9]}
@@ -311,6 +313,8 @@ ACCEPT id=31 max=3 temp=0 top_p=0 top_k=2 rng0=12787418314777883035 proc=0 lp=-1
 {"id":31,"t":[5]}
 {"id":31,"t":[6]}
 {"id":31,"done":"length","p":1,"c":3,"cached":3,"spec":2}
+{"id":77,"done":"error: bad request: qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq","p":2,"c":0,"cached":0,"spec":0}
+{"id":78,"done":"error: bad request: qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq","p":0,"c":0,"cached":0}
 == glm5f_server
 > {"op":"gen","id":1,"tokens":[1,2,3],"max_tokens":3,"stop":[9]}
 > {"op":"gen","id":2,"tokens":[1,2],"max_tokens":8,"stop":[9]}
@@ -461,6 +465,8 @@ ACCEPT id=31 max=3 temp=0 top_p=0 top_k=2 rng0=12787418314777883035 proc=0 lp=-1
 {"id":31,"t":[5]}
 {"id":31,"t":[6]}
 {"id":31,"done":"length","p":1,"c":3,"cached":3,"spec":0}
+{"id":77,"done":"error: bad request: qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq","p":2,"c":0,"cached":0,"spec":0}
+{"id":78,"done":"error: bad request: qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq","p":0,"c":0,"cached":0}
 == ds_server
 > {"op":"gen","id":1,"tokens":[1,2,3],"max_tokens":3,"stop":[9]}
 > {"op":"gen","id":2,"tokens":[1,2],"max_tokens":8,"stop":[9]}
@@ -579,7 +585,7 @@ ACCEPT id=30 max=3 temp=0 top_p=1 top_k=0 rng0=random_device proc=0 lp=0 pres=0 
 {"id":21,"t":[4]}
 {"id":21,"t":[5]}
 {"id":21,"t":[6]}
-{"id":21,"done":"stop","p":1,"c":4,"cached":3,"spec":0,"stop_tok":9}
+{"id":21,"done":"stop","p":1,"c":3,"cached":3,"spec":0,"stop_tok":9}
 {"id":23,"t":[4]}
 {"id":23,"t":[5]}
 {"id":23,"done":"length","p":1,"c":2,"cached":3,"spec":0}
@@ -598,8 +604,10 @@ ACCEPT id=30 max=3 temp=0 top_p=1 top_k=0 rng0=random_device proc=0 lp=0 pres=0 
 {"id":29,"t":[11]}
 {"id":29,"t":[12]}
 {"id":29,"t":[13]}
-{"id":29,"done":"stop","p":3,"c":12,"cached":3,"spec":0,"stop_tok":14}
+{"id":29,"done":"stop","p":3,"c":11,"cached":3,"spec":0,"stop_tok":14}
 {"id":30,"t":[4],"lp":[-2.589767,[]]}
 {"id":30,"t":[5],"lp":[-2.884145,[]]}
 {"id":30,"t":[6],"lp":[-3.359492,[]]}
 {"id":30,"done":"length","p":1,"c":3,"cached":3,"spec":0}
+{"id":77,"done":"error: bad request: qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq","p":2,"c":0,"cached":0,"spec":0}
+{"id":78,"done":"error: bad request: qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq","p":0,"c":0,"cached":0}

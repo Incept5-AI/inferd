@@ -16,6 +16,7 @@
 #include <fstream>
 #include <functional>
 #include <list>
+#include <map>
 #include <memory>
 #include <random>
 #include <set>
@@ -104,6 +105,12 @@ struct Impl {
       }
       if (!r.finished) out("NOEND " + std::to_string(r.id));
     }
+    // long reasons (S3): done and error lines stay whole JSON whatever the reason's length
+    Req big;
+    big.id = 77;
+    big.prompt = {1, 2};
+    out(srv::done_line(d, big, "error: bad request: " + std::string(300, 'q')));
+    out(srv::error_line(d, 78, "error: bad request: " + std::string(300, 'q')));
   }
 };
 
@@ -182,7 +189,7 @@ void inferd_dialect(Out& out) {
   evs.push_back(Event{18446744073709551615ull, {}, true, "length", 1, 1, 0, ""});
   evs.push_back(Event{5, {}, true, "error: bad request: say \"hi\"\\ now\n", 0, 0, 0, ""});
   evs.push_back(Event{6, {}, true, "error: bad request: " + std::string(400, 'x'), 0, 0, 0, ",\"spec\":0"});
-  evs.push_back(Event{7, {}, true, "cancelled", 3, 0, 0, std::string(300, 'y')});
+  evs.push_back(Event{7, {}, true, "cancelled", 3, 0, 0, ",\"pad\":\"" + std::string(300, 'y') + "\""});
   for (auto& e : evs) {
     std::string o;
     srv::event_line(o, e.id, e.done, e.tokens.empty() ? 0 : e.tokens[0], e.reason, e.prompt_tokens, e.completion_tokens, e.cached_tokens, e.extra);
@@ -210,6 +217,34 @@ void inferd_dialect(Out& out) {
 
 }  // namespace
 
+// Invariants over every section's event lines (S3): each line a server writes is one JSON object, and a done line's
+// "c" is the number of token events its stream sent. Returns the number of violations (printed).
+int invariants(const std::vector<std::string>& lines) {
+  int bad = 0;
+  std::map<std::string, std::map<long long, int>> toks;  // section -> id -> token events
+  std::string sec;
+  for (const std::string& l : lines) {
+    if (l.rfind("== ", 0) == 0) { sec = l.substr(3); continue; }
+    std::string ev = l.rfind("EVENT ", 0) == 0 ? l.substr(6) : l.rfind("OPDONE ", 0) == 0 ? l.substr(7) : l;
+    if (ev.empty() || ev[0] != '{') continue;
+    json::Value v;
+    try { v = json::parse(ev); } catch (const std::exception& e) {
+      fprintf(stderr, "srvproto_test: [%s] not JSON (%s): %.120s\n", sec.c_str(), e.what(), ev.c_str());
+      bad++;
+      continue;
+    }
+    if (l.rfind("EVENT ", 0) == 0 || l.rfind("OPDONE ", 0) == 0) continue;  // synthetic events: JSON only
+    const long long id = (long long)v["id"].n;
+    if (v.has("t")) toks[sec][id]++;
+    if (v.has("done") && v.has("c") && (long long)v["c"].n != toks[sec][id]) {
+      fprintf(stderr, "srvproto_test: [%s] id %lld: done says c=%lld after %d token events\n", sec.c_str(), id,
+              (long long)v["c"].n, toks[sec][id]);
+      bad++;
+    }
+  }
+  return bad;
+}
+
 int main(int argc, char** argv) {
   Out out;
   inferd_dialect(out);
@@ -217,6 +252,10 @@ int main(int argc, char** argv) {
   { Impl i{srv::kInk}; drive("ink_server", i, out); }
   { Impl g{srv::kGlm5f}; drive("glm5f_server", g, out); }
   { Impl d{srv::kDs}; drive("ds_server", d, out); }
+  if (const int bad = invariants(out.lines)) {
+    fprintf(stderr, "srvproto_test: FAIL: %d invariant violation(s)\n", bad);
+    return 1;
+  }
   std::string text;
   for (auto& l : out.lines) text += l + "\n";
   if (argc > 2 && std::string(argv[1]) == "--record") {
