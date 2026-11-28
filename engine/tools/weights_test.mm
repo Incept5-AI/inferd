@@ -82,12 +82,12 @@ static int load_in_child(const std::string& dir, const std::string& what) {
   fflush(stdout);
   pid_t pid = fork();
   if (pid == 0) {
-    if (!getenv("WEIGHTS_TEST_VERBOSE")) freopen("/dev/null", "w", stderr);
+    if (!knob::raw(KN::WEIGHTS_TEST_VERBOSE)) freopen("/dev/null", "w", stderr);
     Checkpoint ck(dir);
     if (what == "config") { Qwen35Config c(ck.config); _exit(0); }
     if (what == "ngram") { auto* ng = new NGram; ng->init(ck.config, ck, "mult", 0); delete ng; _exit(0); }
     if (what == "bf16_rows") { std::vector<uint16_t> rows; append_bf16_rows(ck, "l", rows, 128); _exit(0); }
-    const char* lib = getenv("WEIGHTS_TEST_METALLIB");
+    const char* lib = knob::raw(KN::WEIGHTS_TEST_METALLIB);
     Gpu g(lib ? lib : "build/core.metallib");
     if (what == "qlinear") load_qlinear(g, ck, {"l"});
     else if (what == "qlinear_any") load_qlinear_any(g, ck, {"l"});

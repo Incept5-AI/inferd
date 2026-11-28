@@ -59,8 +59,8 @@ int main(int argc, char** argv) {
     const int H = 2048, maxb = (T + KV_BLOCK - 1) / KV_BLOCK;
     // RD_MAXSEQS=1: build as qdump does for R=1 (max_seqs 1) and run only the K=1 arms (construction check);
     // RD_OUT=dir: row 0's logits of every arm to dir/s<seq>.k<arm>.bf16 (compare with qdump's dumps)
-    const int ms = getenv("RD_MAXSEQS") ? atoi(getenv("RD_MAXSEQS")) : 2;
-    const char* rdout = getenv("RD_OUT");
+    const int ms = knob::i(KN::RD_MAXSEQS, 2);
+    const char* rdout = knob::raw(KN::RD_OUT);
     if (rdout) mkdir(rdout, 0755);
     Qwen35 m(g, ck, H, ms, 1, maxb, maxb);
     const int NL = m.cfg.layers, Hd = m.cfg.hidden, V = m.cfg.vocab;
@@ -93,7 +93,7 @@ int main(int argc, char** argv) {
       const int s = seqs[si];
       dbg.layer = si < dl.size() ? dl[si] : -1;
       std::vector<Arm> arms;
-      static const int RK = getenv("RD_K") ? atoi(getenv("RD_K")) : 2;  // RD_K: rows of the verify arm (3: depth 2)
+      static const int RK = knob::i(KN::RD_K, 2);  // RD_K: rows of the verify arm (3: depth 2)
       std::vector<int> ks = ms >= 2 ? std::vector<int>{1, RK, 1} : std::vector<int>{1, 1, 1};
       for (size_t ai = 0; ai < ks.size(); ai++) {
         const int K = ks[ai];

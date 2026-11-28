@@ -55,7 +55,7 @@ int main(int argc, char** argv) {
     if (dk >= 0) { dr = std::make_unique<DsDraft>(m); dr->load(); if (nseq != 1) { fprintf(stderr, "--draft: one sequence\n"); return 1; } }
     std::vector<DsSeq> seqs(nseq);
     int kocap = 0;  // --kos: room for every set's steps (KO_STEPS + 4 each)
-    if (!kos.empty()) kocap = (int)(std::count(kos.begin(), kos.end(), ';') + 1) * ((getenv("KO_STEPS") ? atoi(getenv("KO_STEPS")) : 64) + 4);
+    if (!kos.empty()) kocap = (int)(std::count(kos.begin(), kos.end(), ';') + 1) * ((knob::i(KN::KO_STEPS, 64)) + 4);
     for (auto& s : seqs) { m.init_seq(s, T + N + 16 + kocap); if (dr) dr->init_seq(s); }
     std::vector<float> logits((size_t)nseq * m.V);
     const double t1 = CFAbsoluteTimeGetCurrent();
@@ -225,7 +225,7 @@ int main(int argc, char** argv) {
     const double td = CFAbsoluteTimeGetCurrent() - t2;
     printf("decode %d steps x %d sequences: %.2f s (%.1f tok/s per sequence, %.1f tok/s total)\n", N, nseq, td, N / td, N * nseq / td);
     if (!kos.empty() && nseq == 1 && N > 0) {  // knock-outs: each set times KO_STEPS one-row steps fed the plain tokens
-      const int ks = getenv("KO_STEPS") ? atoi(getenv("KO_STEPS")) : 64;
+      const int ks = knob::i(KN::KO_STEPS, 64);
       std::vector<float> lg(m.V);
       size_t at = 0;
       for (size_t a = 0, b; a <= kos.size(); a = b + 1) {

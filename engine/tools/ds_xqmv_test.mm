@@ -13,12 +13,12 @@ int main(int argc, char** argv) {
     int fails = 0;
     struct Sh { int N, K, xdiv; };
     for (Sh sh : {Sh{2304, 5120, 6}, Sh{5120, 2304, 1}}) {
-      const int E = getenv("DS_XT_E") ? atoi(getenv("DS_XT_E")) : 16, N = sh.N, K = sh.K;
+      const int E = knob::i(KN::DS_XT_E, 16), N = sh.N, K = sh.K;
       MxExperts W; W.E = E; W.N = N; W.K = K; W.bits = 4;
       W.w = g.alloc((size_t)E * N * K / 2); W.s = g.alloc((size_t)E * N * K / 32);
       for (size_t i = 0; i < (size_t)E * N * K / 8; i++) W.w.ptr<uint32_t>()[i] = rng();
       for (size_t i = 0; i < (size_t)E * N * K / 32; i++) W.s.ptr<uint8_t>()[i] = 120 + rng() % 8;
-      const double share = getenv("DS_XT_SHARE") ? atof(getenv("DS_XT_SHARE")) : -1;
+      const double share = knob::f(KN::DS_XT_SHARE, -1);
       for (int R : {1, 2, 3, 4, 5, 6, 9}) {
         const int np = R * 6, xr = sh.xdiv == 1 ? np : R;
         BufRef x = g.alloc((size_t)xr * K * 2), ridx = g.alloc(np * 4), lhs = g.alloc(np * 4), y0 = g.alloc((size_t)np * N * 2),

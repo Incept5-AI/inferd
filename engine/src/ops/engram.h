@@ -162,7 +162,7 @@ class HashedEmbedding {
     if (wbytes * 2 != sp.head_dim || groups * 32 != sp.head_dim) ck.reject(e + ".weight", "expected 4-bit group 32 rows of " + std::to_string(sp.head_dim));
     // HY_ENGRAM_RESIDENT=1: read the table into anonymous memory once (the same bytes; ~9.9 GiB a layer at 4-bit g32),
     // so no lookup ever waits on the disk; default: a read-only mapping (pages come in on first touch).
-    static const bool resident = getenv("HY_ENGRAM_RESIDENT") && atoi(getenv("HY_ENGRAM_RESIDENT"));
+    static const bool resident = knob::on(KN::HY_ENGRAM_RESIDENT, false);
     auto get = [&](const std::string& n) -> const void* { return resident ? load(ck, ck.info(n)) : map(ck.info(n)); };
     wq = (const uint8_t*)get(e + ".weight");
     sc = (const uint16_t*)get(e + ".scales");

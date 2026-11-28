@@ -149,7 +149,7 @@ class LatentMqa {
   void reserve_decode(OpCtx& c, int Hs, int Hw, int window, int max_sparse_keys) {
     // Every row count on LatentMqaDecode by default (prefill too: 16k prefill 1,070 -> 1,197 tok/s, 21 Nov hold X), so a
     // prefill row has the same bits as the same row decoded; HY_MQ_MIN=16 restores the prefill MQA kernels (hy_lmqa_mq*).
-    mq_min = getenv("HY_MQ_MIN") ? atoi(getenv("HY_MQ_MIN")) : (1 << 30);
+    mq_min = knob::i(KN::HY_MQ_MIN, (1 << 30));
     if (!knob::on(KN::HY_LMQA)) return;
     dec_rows = std::min(maxR, mq_min - 1);  // scratch: rows x H x chunks x 2 KiB (~2.2 GB at 1,028 rows)
     dec_window = window;
@@ -318,7 +318,7 @@ class Indexer {
                 const StepDev& st, const BufRef& inv) {
     HyIdx a = args(st.R, st.S);
     HyStep sa = st.args();
-    static const bool force_dense = getenv("HY_FORCE_DENSE") && atoi(getenv("HY_FORCE_DENSE"));  // debug only
+    static const bool force_dense = knob::on(KN::HY_FORCE_DENSE, false);  // debug only
     if (force_dense) { KeySet d; d.mode = 0; return d; }
     if (st.max_pos >= sp.candidate_topk) {  // some row has more than group_topk - 1 closed groups
       if (f32) mm_f32(e, qr, w.q.q, iq, st.R), mm_f32(e, xn, w.w.q, iw, st.R);

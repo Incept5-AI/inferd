@@ -51,9 +51,9 @@ int main(int argc, char** argv) {
     mkdir(out.c_str(), 0755);
     const int H = atoi(argv[4]), R = atoi(argv[5]);
     const int G = argc > 6 ? atoi(argv[6]) : 1, P = argc > 7 ? atoi(argv[7]) : 2048;
-    const bool relm = getenv("QD_RELM") && atoi(getenv("QD_RELM"));
+    const bool relm = knob::on(KN::QD_RELM, false);
     std::vector<int> seqs;
-    if (const char* s = getenv("QD_SEQS")) {
+    if (const char* s = knob::raw(KN::QD_SEQS)) {
       std::stringstream ss(s);
       for (std::string t; std::getline(ss, t, ',');) seqs.push_back(std::stoi(t));
     } else {

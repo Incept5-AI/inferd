@@ -36,7 +36,7 @@ static std::vector<std::vector<int>> read_toks(const char* path) {
   fclose(f);
   return s;
 }
-static int envi(const char* k, int d) { const char* v = getenv(k); return v ? atoi(v) : d; }
+static int envi(KN k, int d) { return knob::i(k, d); }  // getenv ? atoi : d, through the knob registry
 
 // Prefill one sequence in chunks; out rows: the last row, plus every stride-th position when all != nullptr.
 static void run_seq(Inkling& m, const std::vector<int>& ids, int chunk, int slot, float* last, float* all, int stride) {
@@ -70,7 +70,7 @@ int main(int argc, char** argv) {
   NSString* exe = [[NSBundle mainBundle] executablePath];
   std::string dir = [[exe stringByDeletingLastPathComponent] UTF8String];
   Gpu g(dir + "/inkling.metallib");
-  const int max_tokens = envi("INK_MAX_TOKENS", 1024), max_ctx = envi("INK_MAX_CTX", 8192 + 512);
+  const int max_tokens = envi(KN::INK_MAX_TOKENS, 1024), max_ctx = envi(KN::INK_MAX_CTX, 8192 + 512);
   if (cmd == "logits" || cmd == "repeat") {
     auto seqs = read_toks(argv[3]);
     const int chunk = atoi(argv[cmd == "logits" ? 5 : 4]);
@@ -607,7 +607,7 @@ int main(int argc, char** argv) {
                d.hit[k], d.tot[k], e, d.tmodel(k) * 1e3, d.tn[k], e / d.tmodel(k) / 1e3);
       }
     }
-    if (getenv("INK_SPEC_PRINT")) { printf("  ids:"); for (int v : stok[0]) printf(" %d", v); printf("\n"); }
+    if (knob::raw(KN::INK_SPEC_PRINT)) { printf("  ids:"); for (int v : stok[0]) printf(" %d", v); printf("\n"); }
     return bad ? 1 : 0;
   }
   if (cmd == "gen") {
@@ -651,19 +651,19 @@ int main(int argc, char** argv) {
     for (int b : Bs) Bmax = std::max(Bmax, b);
     Inkling m(g, ck, std::max(max_tokens, Bmax), Bmax, Bmax, ctx + (N + 2) * (int)Bs.size() * 12 + max_tokens);
     std::unique_ptr<InkDraft> dr;
-    if (getenv("INK_BENCH_DSPARK")) { dr.reset(new InkDraft(m, Bmax)); dr->load(ck); dr->attach(); }  // the context update's prefill cost
+    if (knob::raw(KN::INK_BENCH_DSPARK)) { dr.reset(new InkDraft(m, Bmax)); dr->load(ck); dr->attach(); }  // the context update's prefill cost
     // Slots are prefilled once and kept across the B list (23 Nov: the scaling sweep 1..64 at 16k re-prefilled 127
     // sequences); INK_BENCH_REFILL=1 restores a fresh prefill of every sequence per B. Decode positions continue.
     // INK_BENCH_PF = sequences prefilled together per step (default 1; rows per sequence = max_tokens / that many).
-    const bool refill = envi("INK_BENCH_REFILL", 0);
-    const int pfb = std::max(1, envi("INK_BENCH_PF", 1));
+    const bool refill = envi(KN::INK_BENCH_REFILL, 0);
+    const int pfb = std::max(1, envi(KN::INK_BENCH_PF, 1));
     // INK_BENCH_ROWKS2: a second pass over the B list with these codes (the opt-in routes last: a failing kernel then
     // costs only its own arms)
     std::vector<int> gpos, rowks;
     std::vector<std::vector<int>> passes;
-    for (const char* key : {"INK_BENCH_ROWKS", "INK_BENCH_ROWKS2"}) {
+    for (KN key : {KN::INK_BENCH_ROWKS, KN::INK_BENCH_ROWKS2}) {
       std::vector<int> rk;
-      if (const char* v = getenv(key)) for (const char* q = v; *q;) { char* e2; rk.push_back((int)strtol(q, &e2, 10)); q = *e2 == ',' ? e2 + 1 : e2; }
+      if (const char* v = knob::raw(key)) for (const char* q = v; *q;) { char* e2; rk.push_back((int)strtol(q, &e2, 10)); q = *e2 == ',' ? e2 + 1 : e2; }
       else if (passes.empty()) rk.push_back(m.rowk);
       if (!rk.empty()) passes.push_back(rk);
     }
@@ -717,7 +717,7 @@ int main(int argc, char** argv) {
         m.dec_nax = (rk / 100) & 1;
         m.head_nax = (rk / 100) & 2;
         double td = 0;
-        if (Enc::prof && getenv("INK_PROF_DECODE")) Enc::prof->clear();  // profile the decode steps only
+        if (Enc::prof && knob::raw(KN::INK_PROF_DECODE)) Enc::prof->clear();  // profile the decode steps only
         double gpu0 = 0;
         uint64_t d0 = 0;
         for (int i = 0; i < N + 2; i++) {
@@ -734,13 +734,13 @@ int main(int argc, char** argv) {
                B, pos[0], rk, td / N * 1e3, N / td, (double)B * N / td);
         printf("  decode: %.0f dispatches/step, GPU busy %.2f ms/step (HY_GPU_TIME=1), wall %.2f\n",
                (double)(Enc::dispatches - d0) / N, (m.c.gpu_s - gpu0) / N * 1e3, td / N * 1e3);
-        if (Enc::prof && getenv("INK_PROF_DECODE")) { char w[64]; snprintf(w, sizeof w, "decode B=%d rowk=%d, %d steps", B, rk, N + 2); print_prof(w); }
+        if (Enc::prof && knob::raw(KN::INK_PROF_DECODE)) { char w[64]; snprintf(w, sizeof w, "decode B=%d rowk=%d, %d steps", B, rk, N + 2); print_prof(w); }
         fflush(stdout);
       }
       for (int s = 0; s < B; s++) gpos[s] = pos[s];
     }
     }
-    if (Enc::prof && !getenv("INK_PROF_DECODE")) print_prof("whole run");
+    if (Enc::prof && !knob::raw(KN::INK_PROF_DECODE)) print_prof("whole run");
     return 0;
   }
   fprintf(stderr, "unknown command %s\n", cmd.c_str());

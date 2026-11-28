@@ -98,7 +98,7 @@ struct Inkling {
   // 3 = both (a named opt-in: D10 fails on the median).
   // Symmetric int8, a half scale per 64 weights of a row, quantized at load (the bf16 tensors stay: prefill and the
   // drafter read them).
-  const int w8 = getenv("INK_W8") ? atoi(getenv("INK_W8")) : 0;
+  const int w8 = knob::i(KN::INK_W8, 0);
   Layer::Q8 unembed8;
 
   // caches
@@ -119,7 +119,7 @@ struct Inkling {
   int n_tblocks = 0, n_srows = 0;
   // split-K decode attention: keys per split (INK_SPLIT, a multiple of 32; default 64: M5 Pro 2k decode 31.4 -> 35.1 tok/s vs 256). A row's splits depend only on
   // its own position, so any fixed value is batch-invariant; changing it changes the combine order (re-gate).
-  const int kChunk = getenv("INK_SPLIT") ? atoi(getenv("INK_SPLIT")) : 64;
+  const int kChunk = knob::i(KN::INK_SPLIT, 64);
   int max_split = 1;
   int T = 0, S = 0;
   std::vector<int> h_rseq, h_rpos, h_rloc, h_srow0, h_sn, h_sslot;
@@ -447,7 +447,7 @@ struct Inkling {
     {
       InkMv p{M, N, K, K, N};
       // INK_MVK = outputs per simdgroup of the compile-time-K variant (1, 2, 4; default 0 = the runtime-K kernel: no gain on the M6)
-      static const int nps = getenv("INK_MVK") ? atoi(getenv("INK_MVK")) : 0;
+      static const int nps = knob::i(KN::INK_MVK, 0);
       if (nps && (K == 2304 || (K == 3072 && !f32out))) {
         char name[48];
         snprintf(name, sizeof name, "ink_mv16k_%d_m%d_n%d", K, f32out ? 2 : 0, nps);
@@ -487,8 +487,8 @@ struct Inkling {
   // 4 rows lose 57 / 66); on the M6 (12 cores) they lose at 5-6 rows (88 / 97, 98 / 104) and are level at 7-8.
   // The default stays 8 on every chip: a lower threshold makes a reply depend on the number of decoders from fewer
   // of them (replies equal their alone runs up to INK_ROWK decoders). INK_ROWK=5 is the faster setting on the M5 Pro.
-  int rowk = getenv("INK_ROWK") ? atoi(getenv("INK_ROWK")) : 8;  // not const: ink_test bench sweeps it
-  bool dec_nax = getenv("INK_DEC_NAX") && atoi(getenv("INK_DEC_NAX"));
+  int rowk = knob::i(KN::INK_ROWK, 8);  // not const: ink_test bench sweeps it
+  bool dec_nax = knob::on(KN::INK_DEC_NAX, false);
   bool row_family() const { return Td >= 0 ? (rowk == 0 || Td <= rowk) : T <= 8; }
   void linc(Enc& e, const BufRef& A, const BufRef& W, const Layer::Q8& W8, const BufRef& C, int N, int K) {
     const bool q8 = (w8 & 1) != 0;
@@ -509,7 +509,7 @@ struct Inkling {
   // GEMM with an f32 destination), as the NAX linears are for those rows. Same bf16 operands and f32 sums in another
   // order: ink_test headcmp on the real checkpoint (M5 Pro, 12 rows x 64 greedy steps) gives max |dlogit| 2.7e-5,
   // max KL 1.8e-11 nats, 0 pick flips of 768. M5 Pro 8k: 16 rows 118 -> 106 ms a step, 32 rows 170 -> 150.
-  bool head_nax = !getenv("INK_HEAD_NAX") || atoi(getenv("INK_HEAD_NAX"));
+  bool head_nax = knob::on(KN::INK_HEAD_NAX, true);
   void head_gemm(Enc& e, const BufRef& A, const BufRef& W, const BufRef& C, int M, int N, int K) {
     const int BM = 64, BN = 128, BK = 256;
     MlxGemmParams gp{M, N, K, K, K, N, (N + BN - 1) / BN, (M + BM - 1) / BM, 0, 0, 0, 0, K / BK, 0};
@@ -551,7 +551,7 @@ struct Inkling {
   void gate_mix3(Enc& e, const Gate& G, const BufRef& Hs, const BufRef& M, const BufRef& O, int k, int T) {
     InkGate a{T, cfg.D, cfg.rank, cfg.eps};
     // rows per threadgroup by step size (every form gives the same bits): INK_GMIX=0 keeps the 16-row form always
-    static const bool small = !getenv("INK_GMIX") || atoi(getenv("INK_GMIX")) != 0;
+    static const bool small = knob::on(KN::INK_GMIX, true);
     const int rt = !small || T > 8 ? 16 : T == 1 ? 1 : T <= 4 ? 4 : 8, tw = rt == 16 ? 256 : 64;
     e.k(rt == 16 ? "ink_gate_mix16" : rt == 1 ? "ink_gate_mix_r1" : rt == 4 ? "ink_gate_mix_r4" : "ink_gate_mix_r8")
         .buf(0, Hs).buf(1, M).buf(2, dd3[k]).buf(3, G.forget).buf(4, G.gain).buf(5, O).args(6, a);
@@ -580,7 +580,7 @@ struct Inkling {
   // (INK_FUSE=1, default) or run alone by settle().
   struct PostConv { bool on = false, f32 = false, add = false; BufRef X, ST, w, base, out; int app = 0; };
   PostConv pc_pend;
-  static bool fuse_on() { static const bool f = !getenv("INK_FUSE") || atoi(getenv("INK_FUSE")) != 0; return f; }
+  static bool fuse_on() { static const bool f = knob::on(KN::INK_FUSE, true); return f; }
   void settle(Enc& e) {
     if (pc_pend.on) {
       PostConv pc = pc_pend;
@@ -660,7 +660,7 @@ struct Inkling {
     char name[128];
     // INK_GQMV = RPS * 10 + NSG: ink_gqmv (kernels/model/inkling_gqmv.metal: MLX's arithmetic, compile-time K, loads
     // first; bit-equal to the MLX kernel below); 0 = MLX's fp_gather_qmv.
-    static const int gq_env = getenv("INK_GQMV") ? atoi(getenv("INK_GQMV")) : 0;
+    static const int gq_env = knob::i(KN::INK_GQMV, 0);
     const int gq = gq_force >= 0 ? gq_force : gq_env;
     if (gq && (W.K == 2304 || W.K == 1152)) {
       const int rps = gq / 10, nsg = gq % 10;
@@ -681,10 +681,10 @@ struct Inkling {
   }
   // grouped expert GEMV (kernels/model/inkling.metal ink_ggv): grp from ink_group; R pairs bound the distinct experts
   void ggv_mv(Enc& e, const BufRef& x, int ldx, int xdiv, const Experts& W, const BufRef& y, int R, int cfgv, const BufRef& idx) {
-    static const int cv = getenv("INK_GGV_CV") ? atoi(getenv("INK_GGV_CV")) : 16;  // values per lane chunk: 16 or 8
+    static const int cv = knob::i(KN::INK_GGV_CV, 16);  // values per lane chunk: 16 or 8
     const int direct = R == cfg.K, T = R / cfg.K;
     // INK_GGV1: the config of a one-row step (direct), default 41 (IT = 1: M6 B=1 nvfp4 -10% GPU time vs 42)
-    static const int cfg1 = getenv("INK_GGV1") ? atoi(getenv("INK_GGV1")) : 41;
+    static const int cfg1 = knob::i(KN::INK_GGV1, 41);
     if (direct) cfgv = cfg1;
     const int nsg = cfgv / 10, it = cfgv % 10, lpr = W.K / cv / 9;
     const int rtg = (32 / lpr) * nsg * it;
@@ -692,7 +692,7 @@ struct Inkling {
     // PM = the most pairs one expert can have = the step's rows (a row's experts are distinct), rounded up to 1/2/4/8:
     // the same expression, fewer live registers (acc[PM][IT], the pair pointers). M6 B=1: the register pressure of
     // PM = 8 was the whole gap to MLX's kernel. INK_GGV_PM=0 forces PM = 8.
-    static const bool pmon = !getenv("INK_GGV_PM") || atoi(getenv("INK_GGV_PM"));
+    static const bool pmon = knob::on(KN::INK_GGV_PM, true);
     const int pm = !pmon ? 8 : T <= 1 ? 1 : T <= 2 ? 2 : T <= 4 ? 4 : 8;
     char sfx[8] = "";
     if (pm < 8) snprintf(sfx, sizeof sfx, "_p%d", pm);
@@ -766,7 +766,7 @@ struct Inkling {
     // B=4 43.8 vs 49.0, B=8 71.1 vs 75.8 (before PM the Pro gained nothing: its system cache serves duplicate reads, and
     // the PM = 8 kernel was 2-5% slower at B=1). One expert path and one set of bits on every machine.
     static const int ggv = [&] {
-      const int v = getenv("INK_GGV") ? atoi(getenv("INK_GGV")) : 42;
+      const int v = knob::i(KN::INK_GGV, 42);
       fprintf(stderr, "inkling: expert GEMV %s (INK_GGV to override)\n", v ? "grouped (ink_ggv)" : "MLX per-pair");
       return v;
     }();
@@ -896,10 +896,10 @@ struct Inkling {
       ns = (maxkeys + kChunk - 1) / kChunk;
     }
     static const int nax_mode = [] {
-      const char* v = getenv("INK_ATTN");
+      const char* v = knob::raw(KN::INK_ATTN);
       return v && !strcmp(v, "tile") ? 0 : 1;
     }();
-    static const bool qhl = !getenv("INK_QHL") || atoi(getenv("INK_QHL")) != 0;
+    static const bool qhl = knob::on(KN::INK_QHL, true);
     const bool nax = n_tblocks && nax_mode && g.nax;
     const int qlo = qhl ? n_tblocks * cfg.Hkv * 48 * cfg.Dh : 0;
     InkNax na{cfg.H, cfg.Hkv, cfg.Dh, cfg.Dr, cfg.rel_extent, y.global ? 0 : cfg.window, cap_of(l), y.nq, qcols,
@@ -1011,7 +1011,7 @@ struct Inkling {
     }
     // row classes (linc): Td = the rows of the leading row-class sequences; -1 when one follows a chunk
     {
-      static const bool cls = !getenv("INK_CLASS") || atoi(getenv("INK_CLASS")) != 0;
+      static const bool cls = knob::on(KN::INK_CLASS, true);
       Td = 0;
       bool chunk = false;
       for (int s = 0; s < S && Td >= 0; s++) {
@@ -1028,7 +1028,7 @@ struct Inkling {
     const bool dnax = dec_nax && Td > 0 && !row_family() && g.nax;
     n_tblocks = n_srows = 0;
     for (int s = 0; s < S; s++) {
-      static const bool split_only = getenv("INK_SPLIT_ONLY") != nullptr;
+      static const bool split_only = knob::raw(KN::INK_SPLIT_ONLY) != nullptr;
       if ((n[s] >= 16 || (dnax && n[s] <= 8 && h_srow0[s] < Td)) && !split_only) {
         for (int i = 0; i < n[s]; i += 16) {
           tblocks.ptr<int>()[2 * n_tblocks] = h_srow0[s] + i;
@@ -1108,7 +1108,7 @@ struct Inkling {
   // One command buffer per step. INK_LEVELS=1 (default): a concurrent encoder with the dependency levels above;
   // 0: the serial encoder (every dispatch ordered after the previous one). Same bits either way.
   void run(const std::vector<int>& out_rows, BufRef out = BufRef()) {
-    static const bool levels = !getenv("INK_LEVELS") || atoi(getenv("INK_LEVELS")) != 0;
+    static const bool levels = knob::on(KN::INK_LEVELS, true);
     @autoreleasepool {
       id<MTLCommandBuffer> cb = [g.queue commandBuffer];
       Enc e(g, cb, levels);

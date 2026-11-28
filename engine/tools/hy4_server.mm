@@ -78,9 +78,10 @@ static int sample(const float* lg, int V, Req& r) {
 }
 
 int main(int argc, char** argv) {
-  setenv("HY_ENGRAM_RESIDENT", getenv("HY_ENGRAM_RESIDENT") ? getenv("HY_ENGRAM_RESIDENT") : "1", 1);
+  setenv("HY_ENGRAM_RESIDENT", knob::raw(KN::HY_ENGRAM_RESIDENT) ? knob::raw(KN::HY_ENGRAM_RESIDENT) : "1", 1);
   knob::init(argc, argv, "hy4_server");
   if (argc < 3) { fprintf(stderr, "usage: hy4_server <model_dir> <socket> [max_running] [max_ctx] [prefill_rows]\n"); return 1; }
+  knob::print_startup(stderr, "hy4_server");  // the preset's differences from exact and every knob the environment sets
   const int max_running = argc > 3 ? atoi(argv[3]) : 4, max_ctx = argc > 4 ? atoi(argv[4]) : 135168;
   const int pf_rows = argc > 5 ? atoi(argv[5]) : 2048;  // 2048: expert tiles fill (16k prefill +3% over 1024)
   @autoreleasepool {
@@ -100,20 +101,20 @@ int main(int argc, char** argv) {
     BufRef X = m.c.scratch((size_t)maxR * 4 * m.D * 4);
     std::vector<bool> slot_busy(max_running, false);
     std::vector<std::vector<int>> slot_kv(max_running);  // tokens whose KV the slot holds (positions 0 ..), for reuse
-    const int pfx_min = getenv("HY4_PREFIX_MIN") ? atoi(getenv("HY4_PREFIX_MIN")) : 256;
-    const bool pfx_fast = getenv("HY4_PREFIX_FAST") && atoi(getenv("HY4_PREFIX_FAST"));
-    const int pfx_align = pfx_fast ? std::max(1, getenv("HY4_PREFIX_ALIGN") ? atoi(getenv("HY4_PREFIX_ALIGN")) : 32) : pf_rows;
+    const int pfx_min = knob::i(KN::HY4_PREFIX_MIN, 256);
+    const bool pfx_fast = knob::on(KN::HY4_PREFIX_FAST, false);
+    const int pfx_align = pfx_fast ? std::max(1, knob::i(KN::HY4_PREFIX_ALIGN, 32)) : pf_rows;
     std::vector<int> slot_xok(max_running, 0);  // exact mode: rows [0, xok) were computed in full aligned prefill chunks
     long long pfx_reqs = 0, pfx_toks = 0, nan_rows = 0;
     std::vector<long long> slot_used(max_running, 0);  // release stamp (0: never used), for least-recently-released choice
     long long use_clock = 0, evicted = 0;              // evicted: requests with nothing to reuse that overwrote a held slot
-    const bool log_admit = getenv("HY4_LOG_ADMIT") && atoi(getenv("HY4_LOG_ADMIT"));
-    const bool cls = !getenv("HY4_CLASS") || atoi(getenv("HY4_CLASS")) != 0;  // no mixed steps (#76)
+    const bool log_admit = knob::on(KN::HY4_LOG_ADMIT, false);
+    const bool cls = knob::on(KN::HY4_CLASS, true);  // no mixed steps (#76)
     long long steps_dec = 0, steps_pf = 0, steps_mix = 0;
     // HY4_POISON_FREE=1 (debug gate): at admission, a slot's cache rows from the resume point on are filled with 0xff
     // (NaN), so any read of a row the request has not written yet (a stale row of an earlier occupant, or a row beyond a
     // position) makes its logits NaN; rows with NaN logits are counted and logged.
-    const bool poison_free = getenv("HY4_POISON_FREE") && atoi(getenv("HY4_POISON_FREE"));
+    const bool poison_free = knob::on(KN::HY4_POISON_FREE, false);
     fprintf(stderr, "hy4_server: loaded in %.0f s; %d slots x %d tokens, prefill chunks of %d rows; %.1f GiB allocated (budget %.1f)\n",
             now() - t0, max_running, cap, pf_rows, g.dev.currentAllocatedSize / 1073741824.0,
             g.dev.recommendedMaxWorkingSetSize / 1073741824.0);
@@ -346,7 +347,7 @@ int main(int argc, char** argv) {
           send_line(fd, done + "}");
           r->finished = true;
           // HY4_SERVER_IDS=dir: the request's prompt ids and generated ids (served text == engine greedy checks)
-          if (const char* dd = getenv("HY4_SERVER_IDS")) {
+          if (const char* dd = knob::raw(KN::HY4_SERVER_IDS)) {
             char fn[512];
             snprintf(fn, sizeof fn, "%s/req%lld.txt", dd, r->id);
             if (FILE* f = fopen(fn, "w")) {

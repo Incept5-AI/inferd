@@ -7,14 +7,15 @@
 #include <cstdio>
 #include <string>
 #include <vector>
+#include "../src/core/config.h"
 #include "../src/core/tree.h"
 
 struct Cyc { int b, pos0, staged, commit; std::vector<int> cand; std::vector<float> unary; std::vector<uint16_t> hp; };
 struct Run { std::string name; int block; std::vector<Cyc> cyc; std::vector<std::vector<int>> toks; };
 
-static std::vector<float> list(const char* env, const char* dflt) {
+static std::vector<float> list(KN env, const char* dflt) {
   std::vector<float> v;
-  for (const char* s = getenv(env) ? getenv(env) : dflt; *s;) {
+  for (const char* s = knob::raw(env) ? knob::raw(env) : dflt; *s;) {
     v.push_back(atof(s));
     while (*s && *s != ',') s++;
     if (*s) s++;
@@ -63,12 +64,12 @@ int main(int argc, char** argv) {
     printf("%s: %zu cycles, chain commit %.3f\n", argv[a], r.cyc.size(), ch / r.cyc.size());
     runs.push_back(std::move(r));
   }
-  for (float bud : list("SIM_BUDGETS", "12,16"))
-    for (float kk : list("SIM_KIDS", "4"))
-      for (float dep : list("SIM_DEPTHS", "15"))
-        for (float temp : list("SIM_TEMPS", "1,1.5,2"))
-        for (float dec : list("SIM_DECAYS", "0"))
-        for (float sl : list("SIM_SLOPES", "0")) {
+  for (float bud : list(KN::SIM_BUDGETS, "12,16"))
+    for (float kk : list(KN::SIM_KIDS, "4"))
+      for (float dep : list(KN::SIM_DEPTHS, "15"))
+        for (float temp : list(KN::SIM_TEMPS, "1,1.5,2"))
+        for (float dec : list(KN::SIM_DECAYS, "0"))
+        for (float sl : list(KN::SIM_SLOPES, "0")) {
           TreeParams tp;
           tp.decay = dec;
           tp.slope = sl;

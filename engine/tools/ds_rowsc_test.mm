@@ -91,8 +91,8 @@ int main(int argc, char** argv) {
     printf("sum over shapes (one layer's dense rows, head once): T1 %.0f us", tot1 * 1e6);
     for (int T : Ts) if (T > 1) printf("  T%d %.0f us (x%.2f)", T, totT[T] * 1e6, totT[T] / tot1);
     printf("\nds_rowsc_test: DS_ROWS_MC=%s DS_ROWS_NC=%s DS_ROWS_U=%s, %d shape/T cells with rows != one-row calls\n",
-           getenv("DS_ROWS_MC") ? getenv("DS_ROWS_MC") : "0", getenv("DS_ROWS_NC") ? getenv("DS_ROWS_NC") : "0",
-           getenv("DS_ROWS_U") ? getenv("DS_ROWS_U") : "0", bad);
+           knob::raw(KN::DS_ROWS_MC) ? knob::raw(KN::DS_ROWS_MC) : "0", knob::raw(KN::DS_ROWS_NC) ? knob::raw(KN::DS_ROWS_NC) : "0",
+           knob::raw(KN::DS_ROWS_U) ? knob::raw(KN::DS_ROWS_U) : "0", bad);
     return bad ? 1 : 0;
   }
 }

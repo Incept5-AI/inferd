@@ -61,7 +61,7 @@ int main(int argc, char** argv) {
     BufRef plan = A((size_t)(1 + 8 * 16 * 9) * 4);
     BufRef ridx = A(64 * 4), rw = A(64 * 4), rsg = A(64 * 4), hn = A((size_t)K4 * 2 * 8);
     fill_bf16(x, 0x3f80, 127); fill_bf16(hx, 0x3f80, 127);
-    if (getenv("KB_WIDE")) { fill_wide(x, 110, 16); fill_wide(hx); fill_wide(out); }
+    if (knob::raw(KN::KB_WIDE)) { fill_wide(x, 110, 16); fill_wide(hx); fill_wide(out); }
     for (int i = 0; i < 16; i++) injw.ptr<float>()[i] = injw2.ptr<float>()[i] = 1.f;
     for (int i = 0; i < k; i++) { ridx.ptr<int>()[i] = (int)(xs() % E); rw.ptr<float>()[i] = 0.1f; }
     rsg.ptr<float>()[0] = 0.5f;
@@ -70,7 +70,7 @@ int main(int argc, char** argv) {
     const double gu_b = (double)k * I * H * 1.125 + 2.0 * I * H * 1.0625, dn_b = (double)k * H * I / 2 * 1.125 + (double)H * I * 1.0625;
     const double hd_b = (double)NR * K4 * 1.0625, hu_b = (double)K4 * HL * 1.0625, rt_b = (double)(E + 1) * H * 2;
 
-    const char* rname = getenv("KB_ROUTER") ? getenv("KB_ROUTER") : "moe_router16";
+    const char* rname = knob::raw(KN::KB_ROUTER) ? knob::raw(KN::KB_ROUTER) : "moe_router16";
     auto router = [&](Enc& e, Lw& l) {
       struct { int N, K, T; } r1{E + 1, H, 1};
       e.k(rname).buf(0, x).buf(1, RT[rti++ % 64]).buf(2, l.rlog).args(3, r1);
@@ -103,7 +103,7 @@ int main(int argc, char** argv) {
     };
 
     // KB_LIB_A=<metallib>: cmp:A:B runs A from that library (e.g. a build of the previous commit), B from build/
-    Gpu* gb = getenv("KB_LIB_A") ? new Gpu(getenv("KB_LIB_A")) : nullptr;
+    Gpu* gb = knob::raw(KN::KB_LIB_A) ? new Gpu(knob::raw(KN::KB_LIB_A)) : nullptr;
     std::stringstream cs(argv[1]);
     for (std::string c; std::getline(cs, c, ',');) {
       double bytes = 0;
@@ -136,29 +136,29 @@ int main(int argc, char** argv) {
             QW.push_back(A((size_t)QN * QK * bits / 8)); fill_u32(QW.back());
             QS.push_back(A((size_t)QN * (QK / 64) * 2)); fill_bf16(QS.back(), 0x3c00, 255);
             QB.push_back(A((size_t)QN * (QK / 64) * 2)); fill_bf16(QB.back(), 0xbc00, 255);
-            if (getenv("KB_WIDE")) { fill_wide(QS.back(), 110, 16); fill_wide(QB.back(), 110, 16); }
+            if (knob::raw(KN::KB_WIDE)) { fill_wide(QS.back(), 110, 16); fill_wide(QB.back(), 110, 16); }
             QST.push_back(tm(QS.back())); QBT.push_back(tm(QB.back()));
           }
           seg = A(16); int* sp = seg.ptr<int>(); sp[0] = QN; sp[1] = bits; sp[2] = 0; sp[3] = 0;
           xq = A((size_t)QK * 2 * 8); yq = A((size_t)QN * 4 * 8); qb = bits;
-          if (getenv("KB_WIDE")) fill_wide(xq, 110, 16); else fill_bf16(xq, 0x3f80, 127);
+          if (knob::raw(KN::KB_WIDE)) fill_wide(xq, 110, 16); else fill_bf16(xq, 0x3f80, 127);
         }
         static int qi = 0;
         static const char* qname = nullptr;  // KB_QCMP: KB_QMVS_A for the first run (its grid from KB_RA)
-        static const int QM = getenv("KB_M") ? atoi(getenv("KB_M")) : 1;
+        static const int QM = knob::i(KN::KB_M, 1);
         f = [&](Enc& e, Lw& l) { struct { int M, N, K, xr; } an{QM, QN, QK, 0}; struct { int n; } sa{1};
-          const char* qn = qname ? qname : getenv("KB_QMVS") ? getenv("KB_QMVS") : "qmvs_r1_m0";
+          const char* qn = qname ? qname : knob::raw(KN::KB_QMVS) ? knob::raw(KN::KB_QMVS) : "qmvs_r1_m0";
           const int QR = atoi(strstr(qn, "_r") + 2);
           const bool st = strstr(qn, "qmvst") != nullptr;
           e.k(qn).buf(0, xq).buf(1, QW[qi % NQ]).buf(2, st ? QST[qi % NQ] : QS[qi % NQ]).buf(3, st ? QBT[qi % NQ] : QB[qi % NQ]).buf(4, yq).args(5, an)
               .buf(6, seg).args(7, sa); qi++;
           e.groups(S3((QM + QR - 1) / QR, QN / 8), S3(64)); };
         bytes = (double)QN * QK * bits / 8 + (double)QN * QK / 64 * 4;
-        if (getenv("KB_QCMP")) {  // run once on weight copy 0 with library A and with build/, compare y
+        if (knob::raw(KN::KB_QCMP)) {  // run once on weight copy 0 with library A and with build/, compare y
           auto run1 = [&](Gpu& gg) { memset(yq.buf.contents, 0, yq.buf.length); id<MTLCommandBuffer> cb = [gg.queue commandBuffer]; Enc e(gg, cb);
             qi = 0; f(e, L[0]); e.end(); [cb commit]; [cb waitUntilCompleted];
             return std::vector<uint8_t>((uint8_t*)yq.buf.contents, (uint8_t*)yq.buf.contents + yq.buf.length); };
-          qname = getenv("KB_QMVS_A"); auto ya = run1(gb ? *gb : g); qname = nullptr; auto yb = run1(g);
+          qname = knob::raw(KN::KB_QMVS_A); auto ya = run1(gb ? *gb : g); qname = nullptr; auto yb = run1(g);
           printf("%s: %s\n", c.c_str(), ya == yb ? "identical bytes" : "DIFFERS");
           continue;
         }
@@ -177,7 +177,7 @@ int main(int argc, char** argv) {
         auto one = [&](const std::string& kn, Lw& l, Gpu& gg) {
           id<MTLCommandBuffer> cb = [gg.queue commandBuffer];
           Enc e(gg, cb);
-          if (!getenv("KB_RLOG")) router(e, l);  // KB_RLOG=sigma: router logits ~N(0, sigma) filled on the host
+          if (!knob::raw(KN::KB_RLOG)) router(e, l);  // KB_RLOG=sigma: router logits ~N(0, sigma) filled on the host
           if (kn.find("gu2") != std::string::npos) gu2f(e, l, kn, kn.back() - '0');
           else if (kn.find("dn2") != std::string::npos) {  // real activations and picks first (the production gate/up)
             gu2f(e, l, "moe_gu2f_4_8_r2", 2);
@@ -192,8 +192,8 @@ int main(int argc, char** argv) {
         if (ka.find("dn2") != std::string::npos) outs = {out};  // act etc. are the shared gate/up's
         int bad = 0;
         for (int li = 0; li < NL; li++) {
-          if (getenv("KB_WIDE")) fill_wide(x, 110, 16); else fill_bf16(x, 0x3f80, 127);
-          if (const char* rs_ = getenv("KB_RLOG")) {
+          if (knob::raw(KN::KB_WIDE)) fill_wide(x, 110, 16); else fill_bf16(x, 0x3f80, 127);
+          if (const char* rs_ = knob::raw(KN::KB_RLOG)) {
             std::mt19937 gen(li * 7 + 1); std::normal_distribution<float> nd(0.f, atof(rs_));
             float* rl = L[li].rlog.ptr<float>(); for (int i = 0; i <= E; i++) rl[i] = nd(gen);
           }
@@ -221,7 +221,7 @@ int main(int argc, char** argv) {
       for (int it = 0; it < 9; it++) {
         id<MTLCommandBuffer> cb = [g.queue commandBuffer];
         // KB_CONC=1: concurrent encoder with a barrier after every dispatch (Enc's conc mode); 2: no barriers at all
-        static const int conc = getenv("KB_CONC") ? atoi(getenv("KB_CONC")) : 0;
+        static const int conc = knob::i(KN::KB_CONC, 0);
         Enc e(g, cb, conc > 0);
         if (conc == 2) e.autobar = false;
         for (int r = 0; r < reps; r++) {

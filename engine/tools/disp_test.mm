@@ -5,7 +5,7 @@
 #include <chrono>
 int main(int argc, char** argv) {
   int N = argc > 1 ? atoi(argv[1]) : 1000;
-  Gpu g(std::string(getenv("INFERD_HOME") ? getenv("INFERD_HOME") : ".") + "/build/core.metallib");
+  Gpu g(std::string(knob::raw(KN::INFERD_HOME) ? knob::raw(KN::INFERD_HOME) : ".") + "/build/core.metallib");
   BufRef b = g.alloc(1 << 20);
   struct { uint32_t n32, mask; } a{256, 1};
   id<MTLComputePipelineState> pso = g.pso("w_flip");

@@ -458,7 +458,7 @@ int main(int argc, char** argv) {
               t3 = time_cold([&](Enc& e) { enc_new(e, d, b2, S, shp, 4); });
             }
           }
-          if (timing && !isold && getenv("DK_PARTS"))  // launch pairs (diagnosing chain vs sum-of-parts)
+          if (timing && !isold && knob::raw(KN::DK_PARTS))  // launch pairs (diagnosing chain vs sum-of-parts)
             for (int pm : {3, 6, 5, 7})
               fprintf(stderr, "kda %d-bit B%d parts %d: %.1f us\n", bits, B, pm, time_cold([&](Enc& e) { enc_new(e, d, b2, S, shp, pm); }));
           auto f1 = [&](double v) { char s[32]; snprintf(s, sizeof s, "%.1f", v); return isold ? std::string("-") : std::string(s); };

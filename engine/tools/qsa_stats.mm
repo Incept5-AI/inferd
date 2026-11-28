@@ -43,7 +43,7 @@ int main(int argc, char** argv) {
         if (cb.error) { fprintf(stderr, "step: %s\n", cb.error.localizedDescription.UTF8String); return 1; }
         const double gt = cb.GPUEndTime - cb.GPUStartTime;
         gsum += gt;
-        if (rep == 1 && getenv("QSA_STATS_STEPS")) printf("chunk at %6d: %7.1f ms\n", t, gt * 1e3);
+        if (rep == 1 && knob::raw(KN::QSA_STATS_STEPS)) printf("chunk at %6d: %7.1f ms\n", t, gt * 1e3);
       }
       if (rep == 1) printf("prefill L=%d chunk %d: GPU %.3f s = %.0f tok/s (wall %.3f s)\n", L, chunk, gsum, L / gsum, now() - w0);
     }

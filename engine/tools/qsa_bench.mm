@@ -93,7 +93,7 @@ int main(int argc, char** argv) {
       [cb waitUntilCompleted];
     }
     std::vector<std::string> variants{""};
-    if (const char* bv = getenv("BENCH_VARIANTS")) {
+    if (const char* bv = knob::raw(KN::BENCH_VARIANTS)) {
       variants.clear();
       std::stringstream vs(bv);
       for (std::string v; std::getline(vs, v, ';');) variants.push_back(v);
@@ -103,7 +103,7 @@ int main(int argc, char** argv) {
         std::stringstream es(var);
         for (std::string kv; std::getline(es, kv, ',');)
           if (auto eq = kv.find('='); eq != std::string::npos) setenv(kv.substr(0, eq).c_str(), kv.substr(eq + 1).c_str(), 1);
-        m.skip = getenv("SKIP") ? getenv("SKIP") : "";
+        m.skip = knob::raw(KN::SKIP) ? knob::raw(KN::SKIP) : "";
         m.knobs();
         printf("variant [%s]\n", var.c_str());
       }

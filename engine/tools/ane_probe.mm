@@ -17,6 +17,7 @@
 #include <fstream>
 #include <random>
 #include <string>
+#include "../src/core/config.h"  // knobs (ANE_H, A8) through the registry
 #include <vector>
 
 @protocol PAneModel
@@ -75,8 +76,8 @@ int main(int argc, char** argv) {
   @autoreleasepool {
     if (argc < 3) { fprintf(stderr, "usage: ane_probe <R> <C> [reps]\n"); return 1; }
     const int R = atoi(argv[1]), C = atoi(argv[2]), reps = argc > 3 ? atoi(argv[3]) : 10;
-    if (getenv("ANE_H")) { H = atoi(getenv("ANE_H")); SEG = DSEG = H > 2560 ? H / 2 : H; }
-    const bool a8 = getenv("A8") && atoi(getenv("A8"));  // int8 activations (dequantized in the program)
+    if (knob::raw(KN::ANE_H)) { H = atoi(knob::raw(KN::ANE_H)); SEG = DSEG = H > 2560 ? H / 2 : H; }
+    const bool a8 = knob::on(KN::A8, false);  // int8 activations (dequantized in the program)
     if (!dlopen("/System/Library/PrivateFrameworks/AppleNeuralEngine.framework/AppleNeuralEngine", RTLD_NOW)) {
       fprintf(stderr, "AppleNeuralEngine: %s\n", dlerror()); return 1;
     }

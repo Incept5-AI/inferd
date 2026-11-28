@@ -158,7 +158,7 @@ int main(int argc, char** argv) {
     Snap ix1 = pass(1, 1);
     if (m.qsa_nix != nsp || !nsp) { fprintf(stderr, "the last chunk has %d sparse rows, %d on qsa_ix: use a chunk > 16 past the dense end\n", nsp, m.qsa_nix); return 1; }
     const Err ei = ref_err(ix1);
-    if (const char* df = getenv("QSA_IX_DUMP")) {  // the qsa_ix pass's partials, to compare two builds with cmp
+    if (const char* df = knob::raw(KN::QSA_IX_DUMP)) {  // the qsa_ix pass's partials, to compare two builds with cmp
       std::ofstream o(df, std::ios::binary);
       o.write((const char*)ix1.part.data(), ix1.part.size() * 4);
     }
@@ -388,11 +388,11 @@ int main(int argc, char** argv) {
         printf("5n. last-row logits, qsa_nx vs tiles: max abs %.4g, KL(tiles || nx) %.3g, argmax %zu / %zu (%s)\n", mn, kln, aa, an, aa == an ? "same" : "DIFFERENT");
       }
     }
-    if (const char* tv = getenv("QSA_IX_TIME")) {
+    if (const char* tv = knob::raw(KN::QSA_IX_TIME)) {
       lite = true;
       for (int r = 0; r < atoi(tv); r++) {
         printf("time round %d (L %d chunk %d, GPU s): tiles %.3f", r, L, chunk, pass(0, 1).gpu);
-        for (int hpt : {1, 2, 3, 4}) if (GQ % hpt == 0 && (hpt == 2 || !getenv("QSA_IX_TIME_FEW"))) printf("  ix_h%d %.3f", hpt, pass(1, hpt).gpu);
+        for (int hpt : {1, 2, 3, 4}) if (GQ % hpt == 0 && (hpt == 2 || !knob::raw(KN::QSA_IX_TIME_FEW))) printf("  ix_h%d %.3f", hpt, pass(1, hpt).gpu);
         if (has_nx) printf("  nx %.3f", pass(2, 1).gpu);
         printf("\n");
       }

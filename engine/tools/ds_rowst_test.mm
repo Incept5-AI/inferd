@@ -119,7 +119,7 @@ int main(int argc, char** argv) {
     for (int T : {2, 3, 4, 5, 6, 8})
       printf("  T%d: rowsc %.0f (+%.0f a row over T1)  tile %.0f (+%.0f a row)  tile/rowsc x%.3f\n", T, sum_c[T] * 1e6,
              (sum_c[T] - sum_1) / (T - 1) * 1e6, sum_t[T] * 1e6, (sum_t[T] - sum_1) / (T - 1) * 1e6, sum_t[T] / sum_c[T]);
-    printf("ds_rowst_test: %d rows differ from one-row calls (DS_ROWS_MC=%s)\n", bad, getenv("DS_ROWS_MC") ? getenv("DS_ROWS_MC") : "2");
+    printf("ds_rowst_test: %d rows differ from one-row calls (DS_ROWS_MC=%s)\n", bad, knob::raw(KN::DS_ROWS_MC) ? knob::raw(KN::DS_ROWS_MC) : "2");
     return bad ? 1 : 0;
   }
 }

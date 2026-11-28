@@ -184,7 +184,7 @@ inline void mm_f32(Enc& e, const BufRef& A, const QLinear& W, const BufRef& C, i
 inline void mm(Gpu& g, Enc& e, const BufRef& A, const QLinear& W, const BufRef& C, int M, int lda = 0) {
   char name[48];
   if (lda == 0 && qmvm_ok(W, M)) { mm_multi(e, A, {{&W, C}}, M); return; }
-  static const bool use_qmv = !getenv("HY_NO_QMV");
+  static const bool use_qmv = !knob::raw(KN::HY_NO_QMV);
   if (use_qmv && lda == 0 && M <= 8 && W.K % 512 == 0 && (W.bits == 4 || W.bits == 8)) {
     const int R = M <= 1 ? 1 : 2;
     snprintf(name, sizeof name, "qmv%d_r%d_m0", W.bits, R);

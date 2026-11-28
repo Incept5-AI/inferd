@@ -87,6 +87,7 @@ static int sample(const std::vector<float>& lg, Req& r) {
 int main(int argc, char** argv) {
   knob::init(argc, argv, "glm5f_server");  // --preset, --print-config (printed once loaded)
   if (argc < 3) { fprintf(stderr, "usage: glm5f_server <model_dir> <socket> [max_running] [max_ctx] [slots] [prefill_rows]\n"); return 1; }
+  knob::print_startup(stderr, "glm5f_server");  // the preset's differences from exact and every knob the environment sets
   const int max_running = argc > 3 ? atoi(argv[3]) : 16, max_ctx = argc > 4 ? atoi(argv[4]) : 20480;
   const int nslot = argc > 5 ? atoi(argv[5]) : max_running * 3 / 2, pf_rows = argc > 6 ? atoi(argv[6]) : 2048;
   @autoreleasepool {

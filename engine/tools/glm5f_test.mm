@@ -40,15 +40,15 @@ int main(int argc, char** argv) {
         // G5_SKIPS="-;bdpart;-;..." (timing only): repeat prefill + decode per skip set (G5Engine::on; "-" = nothing
         // skipped; the prefill always runs unskipped, so every set decodes from the same state). Unset: one run.
         std::vector<std::string> sets{""};
-        if (getenv("G5_SKIPS")) { sets.clear(); std::string a = getenv("G5_SKIPS");
+        if (knob::raw(KN::G5_SKIPS)) { sets.clear(); std::string a = knob::raw(KN::G5_SKIPS);
           for (size_t i = 0; i <= a.size();) { size_t j = a.find(';', i); if (j == std::string::npos) j = a.size(); sets.push_back(a.substr(i, j - i)); i = j + 1; } }
         // G5_SHAPES="-;gu=n4_r2;dn=n2_r2,dnp=1;...;best" (23 Nov, read shapes: same bits, so every set must print the same
         // picks): repeat prefill + decode per G5_SHAPE set. "-" = the defaults; "best" = for each family (the set's first
         // key: gu, dn, qf, ...) the fastest set seen so far, joined, when it beat the fastest "-" run.
-        const bool shapes = getenv("G5_SHAPES") && !getenv("G5_SKIPS");
+        const bool shapes = knob::raw(KN::G5_SHAPES) && !knob::raw(KN::G5_SKIPS);
         std::map<std::string, std::pair<double, std::string>> fam_best;
         double base_ms = 1e30;
-        if (shapes) { sets.clear(); std::string a = getenv("G5_SHAPES");
+        if (shapes) { sets.clear(); std::string a = knob::raw(KN::G5_SHAPES);
           for (size_t i = 0; i <= a.size();) { size_t j = a.find(';', i); if (j == std::string::npos) j = a.size(); sets.push_back(a.substr(i, j - i)); i = j + 1; } }
         for (std::string set : sets) {
         if (shapes) {
@@ -328,9 +328,9 @@ int main(int argc, char** argv) {
       // for every row b, offset by b * 997 so rows differ; the warm-up keeps random tokens. Random tokens spread the MoE
       // routing evenly over all experts, which real text does not (24 Nov: 654 random vs 1,446 served tok/s at 16k).
       std::vector<int> real;
-      if (const char* tf = getenv("G5_PF_TOKS")) {
+      if (const char* tf = knob::raw(KN::G5_PF_TOKS)) {
         std::ifstream f(tf); int nb, nt; f >> nb >> nt;
-        const int want = getenv("G5_PF_SEQ") ? atoi(getenv("G5_PF_SEQ")) : 0;
+        const int want = knob::i(KN::G5_PF_SEQ, 0);
         std::vector<int> row(nt);
         for (int b = 0; b < nb; b++) { for (auto& v : row) f >> v; if (b == want) real = row; }
         fprintf(stderr, "pfbench: real tokens from %s seq %d (%zu)\n", tf, want, real.size());
@@ -355,8 +355,8 @@ int main(int argc, char** argv) {
       one(1, 1024);
       use_real = true;
       // G5_SKIPS="-;kda;attn,idx;...": repeat every run per skip set (G5Engine::on; "-" = nothing skipped)
-      std::vector<std::string> sets{getenv("G5_SKIP") ? getenv("G5_SKIP") : "-"};
-      if (getenv("G5_SKIPS")) { sets.clear(); std::string a = getenv("G5_SKIPS");
+      std::vector<std::string> sets{knob::raw(KN::G5_SKIP) ? knob::raw(KN::G5_SKIP) : "-"};
+      if (knob::raw(KN::G5_SKIPS)) { sets.clear(); std::string a = knob::raw(KN::G5_SKIPS);
         for (size_t i = 0; i <= a.size();) { size_t j = a.find(';', i); if (j == std::string::npos) j = a.size(); sets.push_back(a.substr(i, j - i)); i = j + 1; } }
       for (auto& set : sets) {
         G5Engine::skip() = set == "-" ? "" : "," + set + ",";
@@ -441,20 +441,20 @@ int main(int argc, char** argv) {
     if (!stepping) lgs = m.forward_all(toks);  // layer-major: one layer resident at a time
     else {
       const int chunk = argc > 5 ? atoi(argv[5]) : 256;
-      G5Engine eng(m, B, (T + 255) / 256 * 256, B * std::max(chunk, getenv("G5_STEP_PF") ? 256 : 0));
+      G5Engine eng(m, B, (T + 255) / 256 * 256, B * std::max(chunk, knob::raw(KN::G5_STEP_PF) ? 256 : 0));
       printf("engine resident: %d layers, %.1f GiB allocated\n", eng.NL, g.dev.currentAllocatedSize / 1073741824.0);
       for (int b = 0; b < B; b++) eng.reset_slot(b);
       lgs.resize(B);
       // G5_LASTDEC=1: the last token alone in a decode-sized step (the GPU MoE path), the rest in prefill chunks.
-      const int TP = getenv("G5_LASTDEC") ? T - 1 : T;
+      const int TP = knob::raw(KN::G5_LASTDEC) ? T - 1 : T;
       // G5_DUMPX=file (G5_DUMPX_FROM=F, default 2048): the final streams of every row at positions F .. T-2 (row t
       // predicts token t + 1), f32 [B][T-1-F][4][D], for the per-position gate (tools/g5_gate_pos.py, refactor P19).
-      const char* dx = getenv("G5_DUMPX");
-      const int DF = getenv("G5_DUMPX_FROM") ? atoi(getenv("G5_DUMPX_FROM")) : 2048, DN = std::max(0, T - 1 - DF);
+      const char* dx = knob::raw(KN::G5_DUMPX);
+      const int DF = knob::i(KN::G5_DUMPX_FROM, 2048), DN = std::max(0, T - 1 - DF);
       std::vector<float> xd(dx ? (size_t)B * DN * 4 * m.D : 0);
       // G5_STEP_PF=N: positions < N in prefill chunks of 256 rows a sequence, then [chunk] (the gate: prefill, then
       // teacher-forced decode-shaped steps over the scored positions).
-      const int SPF = getenv("G5_STEP_PF") ? atoi(getenv("G5_STEP_PF")) : 0;
+      const int SPF = knob::i(KN::G5_STEP_PF, 0);
       for (int t = 0, n = 0; t < TP; t += n) {
         std::vector<G5Engine::Work> w;
         n = t < SPF ? std::min(256, SPF - t) : std::min(chunk, TP - t);

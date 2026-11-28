@@ -119,6 +119,7 @@ static int sample(const std::vector<float>& lg, Req& r) {
 int main(int argc, char** argv) {
   knob::init(argc, argv, "ink_server");  // --preset, --print-config (printed once loaded)
   if (argc < 3) { fprintf(stderr, "usage: ink_server <model_dir> <socket> [max_running] [max_ctx] [slots] [prefill_rows]\n"); return 1; }
+  knob::print_startup(stderr, "ink_server");  // the preset's differences from exact and every knob the environment sets
   const int max_running = argc > 3 ? atoi(argv[3]) : 8, max_ctx = argc > 4 ? atoi(argv[4]) : 16896;
   const int nslot = argc > 5 ? atoi(argv[5]) : max_running * 3 / 2, pf_rows = argc > 6 ? atoi(argv[6]) : 1024;  // IDEAS #17: 1024 > 512 on the M6 (each step re-reads the experts)
   @autoreleasepool {
@@ -127,9 +128,9 @@ int main(int argc, char** argv) {
     double t0 = now();
     Checkpoint ck(argv[1]);
     const int cap = (max_ctx + 255) / 256 * 256;
-    const bool dspark = getenv("INK_DSPARK") && atoi(getenv("INK_DSPARK"));
-    const int KM = std::min(7, getenv("INK_DSPARK_K") ? atoi(getenv("INK_DSPARK_K")) : 7);
-    const int spec_rows = getenv("INK_SPEC_ROWS") ? atoi(getenv("INK_SPEC_ROWS")) : 8;
+    const bool dspark = knob::on(KN::INK_DSPARK, false);
+    const int KM = std::min(7, knob::i(KN::INK_DSPARK_K, 7));
+    const int spec_rows = knob::i(KN::INK_SPEC_ROWS, 8);
     // INK_SPEC_MAXB: no drafts while more than this many requests decode (default 2). On the M6 a verify row costs
     // ~16 ms of expert reads: at 4 agents even one draft each lost (ctxbench N=4 prose 29-31 vs 46 tok/s plain), and the
     // per-request depth controller cannot see it because the step time is shared. A joint controller is the next step.
@@ -137,24 +138,24 @@ int main(int argc, char** argv) {
     // the measured step time at that many rows; INK_SPEC_MAXB then defaults to no cap. 0: the per-request controller.
     // INK_SPEC_MIXED=1 lets drafts ride in steps that carry a prefill chunk (default: no drafts while a prompt is
     // being prefilled or one waits for a slot; those rows take the GEMM / sorted-MoE paths).
-    const bool joint_on = !getenv("INK_SPEC_JOINT") || atoi(getenv("INK_SPEC_JOINT"));
-    const bool spec_mixed = getenv("INK_SPEC_MIXED") && atoi(getenv("INK_SPEC_MIXED"));
-    const int spec_maxb = getenv("INK_SPEC_MAXB") ? atoi(getenv("INK_SPEC_MAXB")) : joint_on ? 8 : 2;
+    const bool joint_on = knob::on(KN::INK_SPEC_JOINT, true);
+    const bool spec_mixed = knob::on(KN::INK_SPEC_MIXED, false);
+    const int spec_maxb = knob::i(KN::INK_SPEC_MAXB, joint_on ? 8 : 2);
     InkJoint joint;
     // INK_TRACE=1: one stderr line per step (rows by kind, step and drafter ms) and per request event (arrive, admit,
     // first token), times in ms since the server started: the first-token analysis of drafted multi-agent runs
-    static const bool trace = getenv("INK_TRACE") && atoi(getenv("INK_TRACE"));
+    static const bool trace = knob::on(KN::INK_TRACE, false);
     // INK_TRACE_EXP=1 (with INK_TRACE): each step line also carries ex=U/M: the distinct (layer application, expert)
     // pairs the step's rows selected, of the M = apps x min(rows x K, E) it could select. Every distinct pair is one
     // expert's weights read from memory, so U is the step's expert traffic (the hypothesis: replies that start alike
     // share experts, and a round's steps slow down as they diverge). Costs one small copy per application.
-    static const bool trace_exp = trace && getenv("INK_TRACE_EXP") && atoi(getenv("INK_TRACE_EXP"));
+    static const bool trace_exp = trace && knob::on(KN::INK_TRACE_EXP, false);
     const double tz = now();
     // INK_RING_REPLY (default 1024): the longest reply after which a follow-up turn still resumes from the snapshot at
     // its prompt's end (the sliding rings must still hold the window before it; 164 KB per row per slot). With a
     // 256-row step the rings held 288 rows, so every follow-up after a 512-token reply re-prefilled its whole context
     // (M6 quick64 8 x 8k: first token 17-35 s from round 2).
-    const int ring_reply = getenv("INK_RING_REPLY") ? atoi(getenv("INK_RING_REPLY")) : 1024;
+    const int ring_reply = knob::i(KN::INK_RING_REPLY, 1024);
     Inkling m(g, ck, pf_rows + max_running + spec_rows, max_running, nslot, cap, max_running + spec_rows, ring_reply + 16);
     if (trace_exp) m.idx_dump = m.c.scratch((size_t)m.cfg.napps() * (pf_rows + max_running + spec_rows) * m.cfg.K * 4);
     std::unique_ptr<InkDraft> dr;
@@ -215,20 +216,20 @@ int main(int argc, char** argv) {
       // of the requests that finished before it, not from 0.5 and 8. Fresh prose requests at N=4 spent their first
       // rounds learning that drafts do not pay (ctxbench 128-token replies: 26 of 117 steps carried verify rows).
       // INK_SPEC_PRIOR=0: off. Capped at the strength of 16 drafts, and the inherited interval at 32.
-      static const bool prior_on = !getenv("INK_SPEC_PRIOR") || atoi(getenv("INK_SPEC_PRIOR"));
+      static const bool prior_on = knob::on(KN::INK_SPEC_PRIOR, true);
       double pr_h = 0, pr_t = 0;
-      static const bool gprobe = !getenv("INK_SPEC_GPROBE") || atoi(getenv("INK_SPEC_GPROBE"));
+      static const bool gprobe = knob::on(KN::INK_SPEC_GPROBE, true);
       int g_zero = 0, g_every = 8;
       long long probe_id = -1;
       int pr_every = 8;
       std::map<int, InkCost> costs;  // round time per depth, shared by the requests, per number of decoding requests
                                      // (a B=1 round prices a B=4 round wrongly: ctxbench N=4 prose ran 25.6 vs 45.7 plain)
       // INK_MEMLOG=N: every N steps one stderr line with Metal's allocated size and the process footprint (IDEAS #98).
-      static const int memlog = getenv("INK_MEMLOG") ? atoi(getenv("INK_MEMLOG")) : 0;
+      static const int memlog = knob::i(KN::INK_MEMLOG, 0);
       // INK_LOOP_POOL (default 1; 0 = the single pool of main, as before 23 Nov): one autorelease pool per loop iteration
       // (IDEAS #98). MTLBuffer.contents is an inner-pointer method, so ARC retain-autoreleases the buffer on every
       // BufRef::ptr call the loop makes (set_step, picks, logits); in main's pool those entries were never drained.
-      static const bool loop_pool = !getenv("INK_LOOP_POOL") || atoi(getenv("INK_LOOP_POOL"));
+      static const bool loop_pool = knob::on(KN::INK_LOOP_POOL, true);
       while (alive) {
         void* loop_ctx = loop_pool ? objc_autoreleasePoolPush() : nullptr;
         struct PoolPop { void* c; ~PoolPop() { if (c) objc_autoreleasePoolPop(c); } } pool_pop{loop_ctx};
@@ -387,7 +388,7 @@ int main(int argc, char** argv) {
         }
         // Prefill: a request's chunks are min(left, pf_rows) rows whatever else is in the step (INK_PF_PLAN=0: the old
         // rule, a chunk shrinks to the step's leftover rows, so chunk boundaries depended on the other requests).
-        static const bool pf_plan = !getenv("INK_PF_PLAN") || atoi(getenv("INK_PF_PLAN")) != 0;
+        static const bool pf_plan = knob::on(KN::INK_PF_PLAN, true);
         std::vector<std::pair<Work, Req*>> pf;
         for (auto* r : running) {
           if (r->cancelled || r->decoding) continue;
@@ -407,7 +408,7 @@ int main(int argc, char** argv) {
         // Greedy rows take the GPU's pick (model.h ink_argmax: the first index of the maximum, as sample() scans); the
         // logits are copied to the host only for sampled requests and at a prompt's end (the snapshot keeps them).
         // INK_ARGMAX_CHECK=1 copies every row and aborts if a pick differs from the host scan.
-        static const bool pick_check = getenv("INK_ARGMAX_CHECK") && atoi(getenv("INK_ARGMAX_CHECK"));
+        static const bool pick_check = knob::on(KN::INK_ARGMAX_CHECK, false);
         std::vector<std::vector<float>> lg(W.size());
         std::vector<std::vector<int>> pk(W.size());
         std::vector<char> bad_pick(W.size(), 0);

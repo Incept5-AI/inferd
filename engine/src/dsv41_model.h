@@ -221,7 +221,7 @@ inline void ds_rows_run(Gpu& g, Enc& e, int wt, const BufRef& W, const BufRef& S
     auto& q = pm[wt][lim][mc == 4][rim][f32];
     if (!q) {
       char n[64];
-      static const bool rx = getenv("DS_ROWS_X") && atoi(getenv("DS_ROWS_X")) > 0;  // env while config.h is frozen
+      static const bool rx = knob::i(KN::DS_ROWS_X, 0) > 0;  // env while config.h is frozen
       if (rx && wt == 0) snprintf(n, sizeof n, "ds_rowsx_mx8_l%d_c%d_r%d_%s", lpcm, mc, RTm, f32 ? "f" : "b");
       else snprintf(n, sizeof n, "ds_rowsc_%s_l%d_c%d_r%d_%s", wtn[wt], lpcm, mc, RTm, f32 ? "f" : "b");
       q = g.pso_ptr(n);
@@ -426,7 +426,7 @@ inline void mx_gather_qmv(Gpu& g, Enc& e, const BufRef& x, int ldx, const MxExpe
   const bool fast = route::RoutePolicy::mx_qmv_fast(W.N, W.K, W.bits);
   static const int gq = knob::i(KN::DS_GQMV);  // ds_gqmv: MLX's arithmetic, loads first (RPS * 10 + NSG; 1 = 42)
   // DS_GQMV_K (env, timing while config.h is frozen): only the projection with this K (5120 gate/up, 2304 down)
-  static const int gqk = getenv("DS_GQMV_K") ? atoi(getenv("DS_GQMV_K")) : 0;
+  static const int gqk = knob::i(KN::DS_GQMV_K, 0);
   if (gq > 0 && (gqk == 0 || gqk == W.K) && W.bits == 4 && std::string(W.mode()) == "mxfp4" && ((W.K == 5120 && fast) || (W.K == 2304 && !fast))) {
     const int rps = gq == 1 ? 4 : gq / 10, nsg = gq == 1 ? 2 : gq % 10;
     if (rps > 0 && nsg > 0 && W.N % (rps * nsg) == 0) {
@@ -439,8 +439,8 @@ inline void mx_gather_qmv(Gpu& g, Enc& e, const BufRef& x, int ldx, const MxExpe
   }
   // DS_XL (env, timing while config.h is frozen): ds_xl, MLX's gather bodies with PF * 10 + NSG (e.g. 14: next block's
   // loads first, 4 simdgroups); DS_XL_K restricts it to one projection's K. Row-major weights and scales (no repack).
-  static const int xl = getenv("DS_XL") ? atoi(getenv("DS_XL")) : 0;
-  static const int xlk = getenv("DS_XL_K") ? atoi(getenv("DS_XL_K")) : 0;
+  static const int xl = knob::i(KN::DS_XL, 0);
+  static const int xlk = knob::i(KN::DS_XL_K, 0);
   if (xl > 0 && (xlk == 0 || xlk == W.K) && W.bits == 4 && std::string(W.mode()) == "mxfp4" && W.N % (4 * (xl % 10)) == 0 &&
       W.K % 32 == 0 && (!fast || W.K % 512 == 0)) {
     snprintf(name, sizeof name, "ds_xl_s%d_w0_s0_f%d_p%d", xl % 10, fast ? 1 : 0, xl / 10);
@@ -468,7 +468,7 @@ inline size_t ds_xplan_ints(int np) { return 1 + 2 * (size_t)np + (size_t)kXMR *
 // mr: the most pairs one expert can have (the rows of the call: a row picks an expert once), 2 / 4 / 8 (IDEAS #59: the
 // kernels' accumulators are sized for it; env DS_XQMV_MR=0 keeps 8). The plan, the per-pair arithmetic and bits are the same.
 inline int ds_xmr(int rows) {
-  static const bool off = getenv("DS_XQMV_MR") && atoi(getenv("DS_XQMV_MR")) == 0;
+  static const bool off = knob::i(KN::DS_XQMV_MR, 1) == 0;  // set to 0 (any value atoi reads as 0)
   return off || rows > 4 ? kXMR : rows > 2 ? 4 : 2;
 }
 inline void ds_xplan_run(Enc& e, const BufRef& ridx, const BufRef& plan, int np, int mr = kXMR) {
@@ -1616,7 +1616,7 @@ struct Dsv41 {
             e.threads(MTLSizeMake(I, R, 1), MTLSizeMake(256, 1, 1));
             e.bar();
             // DS_XSKIP (timing only, outputs wrong): 1 drops the routed gate/up and down GEMVs, 2 only down, 3 only gate/up
-            static const int xskip = getenv("DS_XSKIP") ? atoi(getenv("DS_XSKIP")) : 0;
+            static const int xskip = knob::i(KN::DS_XSKIP, 0);
             if (xskip != 1 && xskip != 3) {
               mx_gather_qmv(g, e, xn, H, y.w1, rowof, ridx, g1, RK, dummy);
               mx_gather_qmv(g, e, xn, H, y.w3, rowof, ridx, u3, RK, dummy);

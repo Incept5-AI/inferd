@@ -70,6 +70,7 @@ static int sample(const float* lg, int V, Req& r) {
 int main(int argc, char** argv) {
   knob::init(argc, argv, "ds_server");  // --preset, --print-config (printed once loaded)
   if (argc < 4) { fprintf(stderr, "usage: ds_server MODEL SOCKET TABLES [max_running=32] [step_tokens=2048] [max_ctx=131072]\n"); return 1; }
+  knob::print_startup(stderr, "ds_server");  // the preset's differences from exact and every knob the environment sets
   signal(SIGPIPE, SIG_IGN);
   const int max_running = argc > 4 ? atoi(argv[4]) : 32, step_tokens = argc > 5 ? atoi(argv[5]) : 2048;
   const int max_ctx = argc > 6 ? atoi(argv[6]) : 131072;
@@ -97,7 +98,7 @@ int main(int argc, char** argv) {
   // many short follow-up turns (quick64 16 agents 131.8 -> 139.2 tok/s). 0 = one request's chunk a step.
   const bool pack = cls && knob::i(KN::DS_CLASS_PACK) > 0;
   unsigned long long packed_chunks = 0;
-  const bool dec_split = getenv("DS_DEC_SPLIT") && atoi(getenv("DS_DEC_SPLIT")) > 0;
+  const bool dec_split = knob::i(KN::DS_DEC_SPLIT, 0) > 0;
   const int dec_cap = cls && dec_split && knob::i(KN::DS_ROWS) > 0 ? std::min(knob::i(KN::DS_ROWS), 32) : 1 << 30;
   setenv("RESIDENCY", "1", 0);  // 279 GiB of weights: without a residency set every command buffer re-wires its layer
   @autoreleasepool {

@@ -263,6 +263,7 @@ int main(int argc, char** argv) {
   if (argc < 3) { fprintf(stderr, "usage: inferd <model_dir> <socket> [max_running] [step_tokens] [kv_gib] [snapshots] [max_ctx]\n"); return 1; }
   // The quality preset (exact by default since 21 Nov; fast = exact + KV8 + ATTN_IQ): named first, so a log says it.
   printf("inferd: preset %s: %s\n", knob::g_preset.c_str(), knob::preset_summary(knob::g_preset));
+  knob::print_startup(stdout, "inferd");  // the preset's differences from exact and every knob the environment sets
   // Launch arguments are range-checked (Codex review 2026-11-03, R03: atoi/atof fed unchecked values into the
   // allocation sizes and int arithmetic below).
   int max_running = argc > 3 ? (int)knob_int("max_running", argv[3], 1, 4096) : 64;

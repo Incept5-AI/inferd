@@ -22,10 +22,10 @@ int main(int argc, char** argv) {
         {"wo_a", 1, 1024, 4096, 8, false},  {"gate", 1, 128, 5120, 1, true},    {"head8", 0, 98304, 5120, 1, true},
         {"head", 1, 129280, 5120, 1, true},  {"gate_t", 1, 384, 5120, 1, true},  {"iwq_b", 0, 4096, 1280, 1, false},
         {"cwkv", 1, 512, 5120, 1, false},   {"egwkv", 0, 25600, 6144, 1, false}};
-    const int T = getenv("DS_MM_T") ? atoi(getenv("DS_MM_T")) : 5;
-    const char* only = getenv("DS_MM_ONLY");
+    const int T = knob::i(KN::DS_MM_T, 5);
+    const char* only = knob::raw(KN::DS_MM_ONLY);
     std::vector<DsMmCfg> cfgs;
-    const bool all = getenv("DS_MM_ALL") != nullptr;
+    const bool all = knob::raw(KN::DS_MM_ALL) != nullptr;
     for (int tn : {0, 32, 64})
       for (int tm : {8, 16})
         for (int ksg : {1, 2, 4, 8})

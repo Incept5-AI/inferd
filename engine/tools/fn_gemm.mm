@@ -63,7 +63,7 @@ int main(int argc, char** argv) {
       return t[t.size() / 2];
     };
     std::vector<std::string> variants{""};
-    if (const char* bv = getenv("FN_GEMM_VARIANTS")) {
+    if (const char* bv = knob::raw(KN::FN_GEMM_VARIANTS)) {
       variants.clear();
       std::stringstream vs(bv);
       for (std::string v; std::getline(vs, v, ';');) variants.push_back(v);

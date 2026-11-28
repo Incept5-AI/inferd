@@ -39,7 +39,7 @@ int main(int argc, char** argv) {
     for (int b = 0; b < C / 512; b++) for (int o = 0; o < 512; o++) for (int i = 0; i < 512; i++)
       rw[((size_t)b * 512 + o) * 512 + i] = (_Float16)((__builtin_popcount(o & i) & 1 ? -1.f : 1.f) * 0.044194174f);
     char key[32]; snprintf(key, sizeof key, "rot%016zx", std::hash<std::string>{}(mil));
-    std::filesystem::path dir = std::filesystem::path(getenv("TMPDIR")) / key;
+    std::filesystem::path dir = std::filesystem::path(knob::raw(KN::TMPDIR)) / key;
     std::filesystem::create_directories(dir);
     std::ofstream(dir / "model.mil") << mil;
     std::ofstream(dir / "weights.bin", std::ios::binary).write(blob.data(), blob.size());

@@ -239,7 +239,7 @@ static int scenario(int keep_gap, bool exact, int slots, bool with_c, int tail =
          keep_gap, exact ? "extends the full reply exactly" : "drops the reply's last tokens (template |trim): ",
          exact ? "" : std::to_string(kTrimmedHere).c_str(), e_a);
   if (tail) printf("   tail_trim: the last %d tokens of A's reply are whitespace (SNAP_TAIL=%s)\n", tail,
-                   getenv("SNAP_TAIL") ? getenv("SNAP_TAIL") : "default");
+                   knob::raw(KN::SNAP_TAIL) ? knob::raw(KN::SNAP_TAIL) : "default");
   StubModel m(slots, 256);
   StubBackend be;
   Scheduler sc(m, be, /*max_running=*/4, /*step_tokens=*/512);
@@ -326,8 +326,8 @@ static FleetResult fleet(int n, int snaps, int rounds, int step_tokens, const ch
                          int late_steps = 1) {
   printf("\n== fleet %s: %d agents, %d running + %d snapshot slots, step %d tokens, %d follow-up rounds, %d late by %d steps ==\n",
          label, n, n, snaps, step_tokens, rounds, late, late_steps);
-  g_prime_mode = getenv("FLEET_PRIME") ? atoi(getenv("FLEET_PRIME")) : 0;
-  if (getenv("FLEET_SNAP_GEN")) setenv("SNAP_GEN", getenv("FLEET_SNAP_GEN"), 1);
+  g_prime_mode = knob::i(KN::FLEET_PRIME, 0);
+  if (knob::raw(KN::FLEET_SNAP_GEN)) setenv("SNAP_GEN", knob::raw(KN::FLEET_SNAP_GEN), 1);
   StubModel m(n + snaps, 16384, n);
   StubBackend be;
   Scheduler sc(m, be, /*max_running=*/n, step_tokens);
@@ -405,7 +405,7 @@ static FleetResult fleet(int n, int snaps, int rounds, int step_tokens, const ch
 // previous prompt end; reread = what it recomputes of the previous turn's kept reply (bounded by SNAP_GEN with the fix).
 static FleetResult fleet_tail(int n, int snaps, int rounds, int step_tokens, const char* label) {
   printf("\n== fleet_tail %s: %d agents, %d running + %d snapshot slots, step %d tokens, %d follow-up rounds, SNAP_TAIL=%s ==\n",
-         label, n, n, snaps, step_tokens, rounds, getenv("SNAP_TAIL") ? getenv("SNAP_TAIL") : "default");
+         label, n, n, snaps, step_tokens, rounds, knob::raw(KN::SNAP_TAIL) ? knob::raw(KN::SNAP_TAIL) : "default");
   StubModel m(n + snaps, 16384, n);
   StubBackend be;
   Scheduler sc(m, be, /*max_running=*/n, step_tokens);
@@ -435,7 +435,7 @@ static FleetResult fleet_tail(int n, int snaps, int rounds, int step_tokens, con
       std::vector<int> p = conv[i];
       extend(p, key, (int)p.size() + (k == 0 ? 520 + (i * 37) % 64 : 40 + (i * 13) % 24));
       int mt = k == 0 ? 64 : 48 + (i * 29) % 80;
-      const int cls = getenv("TAIL_NOWS") ? 3 : i % 4, ws = cls == 1 ? 3 : cls == 3 ? 0 : 2;  // TAIL_NOWS: control, no tails
+      const int cls = knob::raw(KN::TAIL_NOWS) ? 3 : i % 4, ws = cls == 1 ? 3 : cls == 3 ? 0 : 2;  // TAIL_NOWS: control, no tails
       // computed at the finish = end - 1: on a block boundary (cls 0), or the decode snapshot boundary at end - 2 (cls 1)
       if (cls == 0) mt += (KV_BLOCK - ((int)p.size() + mt - 1) % KV_BLOCK) % KV_BLOCK;
       if (cls == 1) mt += (KV_BLOCK - ((int)p.size() + mt - 2) % KV_BLOCK) % KV_BLOCK;
@@ -459,7 +459,7 @@ static FleetResult fleet_tail(int n, int snaps, int rounds, int step_tokens, con
         res.followups++;
         if (pe[i] - d.cached > 0) {
           rmiss++, rworst = std::max(rworst, (int)conv[i].size() - d.cached);
-          if (getenv("FLEET_VERBOSE")) printf("  round %d agent %d (class %d): resumed at %d, previous prompt end %d, kept reply end %d\n",
+          if (knob::raw(KN::FLEET_VERBOSE)) printf("  round %d agent %d (class %d): resumed at %d, previous prompt end %d, kept reply end %d\n",
                                              k, i, i % 4, d.cached, pe[i], kept_end[i]);
         }
         res.worst_reread = std::max(res.worst_reread, kept_end[i] - d.cached);
@@ -489,15 +489,15 @@ int main() {
     unsetenv(k);
 
   // TAIL_ONLY=N[,SNAPS]: one SNAP_TAIL fleet (no asserts), for diagnosis (FLEET_VERBOSE=1 lists the misses).
-  if (const char* t = getenv("TAIL_ONLY")) {
+  if (const char* t = knob::raw(KN::TAIL_ONLY)) {
     const int n = atoi(t), snaps = strchr(t, ',') ? atoi(strchr(t, ',') + 1) : n;
     FleetResult r = fleet_tail(n, snaps, 3, 1024, "TAIL_ONLY");
     printf("TAIL_ONLY %d x %d: misses %d of %d, worst reread %d\n", n, snaps, r.misses, r.followups, r.worst_reread);
     return 0;
   }
   // FLEET_SWEEP=1: the misses table only (no asserts): agents x snapshot slots x step x late arrivals, old rule vs c43.
-  if (getenv("FLEET_SWEEP")) {
-    const int n = getenv("FLEET_N") ? atoi(getenv("FLEET_N")) : 160;
+  if (knob::raw(KN::FLEET_SWEEP)) {
+    const int n = knob::i(KN::FLEET_N, 160);
     printf("SWEEP agents %d | snapshots | step | late | old misses (r1/r2/r3 total, leaf drops) | c43 misses\n", n);
     for (int snaps : {n / 2, (n * 3) / 4, n, (n * 5) / 4, (n * 3) / 2, (n * 9) / 5, 2 * n})
       for (int st : {256, 1024})
@@ -536,7 +536,7 @@ int main() {
   for (int late : {0, 6}) {
     char lab[64];
     snprintf(lab, sizeof lab, "64 agents, step %d, %d late", st, late);
-    FleetResult f = fleet(64, 128, 2, st, lab, getenv("FLEET_VERBOSE") != nullptr, late);
+    FleetResult f = fleet(64, 128, 2, st, lab, knob::raw(KN::FLEET_VERBOSE) != nullptr, late);
     CHECK(f.misses == 0, "%s: %d of %d follow-ups missed their cached context (largest re-prefill %d)", lab, f.misses, f.followups, f.worst_gap);
   }
   // The bug, reproduced: the old eviction rule (SNAP_KEEP_LIVE=0) loses late arrivals' chains.
@@ -571,7 +571,7 @@ int main() {
   for (int st : {256, 1024}) {
     char lab[64];
     snprintf(lab, sizeof lab, "80 agents, 64 snapshot slots, step %d", st);
-    FleetResult f = fleet(80, 64, 2, st, lab, getenv("FLEET_VERBOSE") != nullptr);
+    FleetResult f = fleet(80, 64, 2, st, lab, knob::raw(KN::FLEET_VERBOSE) != nullptr);
     printf("  recorded: %s: %d of %d follow-ups missed (largest re-prefill %d)\n", lab, f.misses, f.followups, f.worst_gap);
   }
 

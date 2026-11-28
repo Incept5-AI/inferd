@@ -105,39 +105,39 @@ constexpr double kBig = 1e18;
   X(Q4_NATIVE56, Correctness, Exact, Flag, 0, "", 0, 1, "mixed-width linears: keep native 5/6 bits instead of widening to 8 (both exact)") \
   X(QSA, Correctness, ModelDefined, Flag, 1, "", 0, 1, "Flash-Next QSA sparse-attention indexer (0: every attention layer dense)") \
   X(INK_W8, Correctness, Approx, Atoi, 0, "2 in `fast`; 0 in `exact`; 3 a named opt-in", 0, 3, "Inkling 2 Mini: 8-bit copies (symmetric int8, half scale per 64) for decode / verify steps: 1 attention projections, 2 head, 3 both. M6 B=1 2k decode 23.4 -> 25.0 tok/s with 2 (`fast`), 30.9 with 3 (16k 21.4 -> 22.7 / 27.6). Cost on ink1400 (paired vs exact): head dKL +0.00003 [+0.00001, +0.00005] (D10 pass); attention (3, OPT-IN, in no preset) dKL +0.00146 [+0.00048, +0.00279] (D10 median fails, 1 material flip of 140)") \
-  X(INK_CLASS, Correctness, Exact, Atoi, 1, "", 0, 1, "Inkling 2 Mini: route linears per row class (the leading decode / verify rows of a step on the row kernels, a prefill chunk on its GEMM), so a decode row beside another request's chunk computes what it computes alone; 0 = the old whole-step route by total rows (served replies then depend on arrival timing). Read with getenv in models/inkling/model.h") \
-  X(INK_PF_PLAN, Correctness, Exact, Atoi, 1, "", 0, 1, "ink_server: a request's prefill chunks are min(left, prefill_rows) rows whatever else shares the step; 0 = the old rule (a chunk shrinks to the step's leftover rows, so chunk boundaries depend on the other requests). Read with getenv in tools/ink_server.mm") \
-  X(INK_ROWK, Perf, None, Atoi, 8, "", 0, 64, "Inkling 2 Mini: the most row-class rows the row kernels take (above it the grouped expert GEMV / GEMM route); 0 = no limit. ink_test bench sweeps it. Read with getenv in models/inkling/model.h") \
-  X(INK_RING_REPLY, Ops, None, Atoi, 1024, "", 0, 65536, "ink_server: the longest reply after which a follow-up turn still resumes from the snapshot at its prompt's end (ring slack: 164 KB per row per slot, so 1024 costs ~168 MB a slot; lower it on tight boxes, at the price of a full re-prefill after longer replies). Read with getenv in tools/ink_server.mm") \
-  X(INK_ARGMAX_CHECK, Debug, None, Flag, 0, "", 0, 1, "ink_server: copy every row's logits to the host and abort if the GPU greedy pick (ink_argmax) differs from the host scan (testing). Read with getenv in tools/ink_server.mm") \
-  X(INK_SPLIT, Correctness, Exact, Atoi, 64, "", 32, 4096, "Inkling 2 Mini: keys per split of the split-K decode attention (a multiple of 32). A row's splits depend only on its own position, so any fixed value is batch-invariant, but another value changes the combine order: re-gate. Read with getenv in models/inkling/model.h") \
-  X(INK_ATTN, Correctness, Exact, Str, 0, "", -kBig, kBig, "Inkling 2 Mini prefill attention: unset = the NAX tiles on GPUs with neural accelerators; \"tile\" = the f32 simdgroup tiles (other bits). Read with getenv in models/inkling/model.h") \
-  X(INK_QHL, Correctness, Exact, Flag, 1, "", 0, 1, "Inkling 2 Mini NAX prefill attention: 1 = q split into high + low bf16 halves (the f32 q's bits); 0 = rounds q to bf16 (the approximation, +5% prefill; not in any preset; max logit error 0.54 on the 8k check). Read with getenv in models/inkling/model.h") \
-  X(INK_SPLIT_ONLY, Debug, None, Present, 0, "", 0, 1, "Inkling 2 Mini: every sequence on the split-K attention, also chunks of 16+ rows (testing; other bits than the tiled route). Read with getenv in models/inkling/model.h") \
-  X(INK_HEAD_NAX, Correctness, Exact, Flag, 1, "", 0, 1, "Inkling 2 Mini: the head of row-class rows past INK_ROWK on the NAX bf16 GEMM with an f32 destination (kernels/model/inkling_head.metal), as those rows' linears are; 0 = the fixed-order ink_mv16 head at every row count. Same operands, f32 sums in another order: ink_test headcmp on the real checkpoint gives max |dlogit| 2.7e-5, max KL 1.8e-11 nats, 0 pick flips of 1,536 (M5 Pro, 24 rows). M5 Pro quick64 64 x 4k: 226 -> 250 tok/s. Read with getenv in models/inkling/model.h") \
-  X(INK_DEC_NAX, Experiment, None, Flag, 0, "", 0, 1, "Inkling 2 Mini: row-class rows past INK_ROWK on the NAX tiled attention instead of split-K. Measured slower (M5 Pro 8k: +13-25% a step at 9-32 rows): kept for A/B only. Read with getenv in models/inkling/model.h") \
+  X(INK_CLASS, Correctness, Exact, Atoi, 1, "", 0, 1, "Inkling 2 Mini: route linears per row class (the leading decode / verify rows of a step on the row kernels, a prefill chunk on its GEMM), so a decode row beside another request's chunk computes what it computes alone; 0 = the old whole-step route by total rows (served replies then depend on arrival timing). Read in models/inkling/model.h") \
+  X(INK_PF_PLAN, Correctness, Exact, Atoi, 1, "", 0, 1, "ink_server: a request's prefill chunks are min(left, prefill_rows) rows whatever else shares the step; 0 = the old rule (a chunk shrinks to the step's leftover rows, so chunk boundaries depend on the other requests). Read in tools/ink_server.mm") \
+  X(INK_ROWK, Perf, None, Atoi, 8, "", 0, 64, "Inkling 2 Mini: the most row-class rows the row kernels take (above it the grouped expert GEMV / GEMM route); 0 = no limit. ink_test bench sweeps it. Read in models/inkling/model.h") \
+  X(INK_RING_REPLY, Ops, None, Atoi, 1024, "", 0, 65536, "ink_server: the longest reply after which a follow-up turn still resumes from the snapshot at its prompt's end (ring slack: 164 KB per row per slot, so 1024 costs ~168 MB a slot; lower it on tight boxes, at the price of a full re-prefill after longer replies). Read in tools/ink_server.mm") \
+  X(INK_ARGMAX_CHECK, Debug, None, Flag, 0, "", 0, 1, "ink_server: copy every row's logits to the host and abort if the GPU greedy pick (ink_argmax) differs from the host scan (testing). Read in tools/ink_server.mm") \
+  X(INK_SPLIT, Correctness, Exact, Atoi, 64, "", 32, 4096, "Inkling 2 Mini: keys per split of the split-K decode attention (a multiple of 32). A row's splits depend only on its own position, so any fixed value is batch-invariant, but another value changes the combine order: re-gate. Read in models/inkling/model.h") \
+  X(INK_ATTN, Correctness, Exact, Str, 0, "", -kBig, kBig, "Inkling 2 Mini prefill attention: unset = the NAX tiles on GPUs with neural accelerators; \"tile\" = the f32 simdgroup tiles (other bits). Read in models/inkling/model.h") \
+  X(INK_QHL, Correctness, Exact, Flag, 1, "", 0, 1, "Inkling 2 Mini NAX prefill attention: 1 = q split into high + low bf16 halves (the f32 q's bits); 0 = rounds q to bf16 (the approximation, +5% prefill; not in any preset; max logit error 0.54 on the 8k check). Read in models/inkling/model.h") \
+  X(INK_SPLIT_ONLY, Debug, None, Present, 0, "", 0, 1, "Inkling 2 Mini: every sequence on the split-K attention, also chunks of 16+ rows (testing; other bits than the tiled route). Read in models/inkling/model.h") \
+  X(INK_HEAD_NAX, Correctness, Exact, Flag, 1, "", 0, 1, "Inkling 2 Mini: the head of row-class rows past INK_ROWK on the NAX bf16 GEMM with an f32 destination (kernels/model/inkling_head.metal), as those rows' linears are; 0 = the fixed-order ink_mv16 head at every row count. Same operands, f32 sums in another order: ink_test headcmp on the real checkpoint gives max |dlogit| 2.7e-5, max KL 1.8e-11 nats, 0 pick flips of 1,536 (M5 Pro, 24 rows). M5 Pro quick64 64 x 4k: 226 -> 250 tok/s. Read in models/inkling/model.h") \
+  X(INK_DEC_NAX, Experiment, None, Flag, 0, "", 0, 1, "Inkling 2 Mini: row-class rows past INK_ROWK on the NAX tiled attention instead of split-K. Measured slower (M5 Pro 8k: +13-25% a step at 9-32 rows): kept for A/B only. Read in models/inkling/model.h") \
   X(INK_BENCH_ROWKS2, Tool, None, Str, 0, "", -kBig, kBig, "ink_test bench: a second pass over the B list with these route codes (INK_ROWK value + 100 for INK_DEC_NAX + 200 for INK_HEAD_NAX). Read in tools/ink_test.mm") \
-  X(INK_GGV, Correctness, Exact, Atoi, 42, "", 0, 88, "Inkling 2 Mini routed experts on row-class steps: NSG * 10 + IT of the grouped expert GEMV (ink_ggv); 0 = MLX's per-pair gathered qmv (other bits). Read with getenv in models/inkling/model.h") \
-  X(INK_GGV1, Perf, None, Atoi, 41, "", 11, 88, "Inkling 2 Mini: the grouped expert GEMV's config for a one-row step (same bits as INK_GGV's). Read with getenv in models/inkling/model.h") \
-  X(INK_GGV_CV, Correctness, Exact, Atoi, 16, "", 8, 16, "Inkling 2 Mini grouped expert GEMV: values per lane chunk, 16 or 8 (8 = MLX's lane shape: other bits, no faster). Read with getenv in models/inkling/model.h") \
-  X(INK_GGV_PM, Perf, None, Flag, 1, "", 0, 1, "Inkling 2 Mini grouped expert GEMV: instantiate for the step's most pairs per expert (1/2/4/8; same bits, fewer live registers); 0 forces 8. Read with getenv in models/inkling/model.h") \
-  X(INK_GQMV, Perf, None, Atoi, 0, "", 0, 88, "Inkling 2 Mini: RPS * 10 + NSG of ink_gqmv (MLX's gathered qmv arithmetic with a compile-time K; bit-equal to it) where the MLX per-pair route runs; 0 = MLX's fp_gather_qmv. Read with getenv in models/inkling/model.h") \
-  X(INK_MVK, Perf, None, Atoi, 0, "", 0, 4, "Inkling 2 Mini bf16 row GEMV: outputs per simdgroup of the compile-time-K variant (1, 2, 4); 0 = the runtime-K kernel (no gain measured on the M6). Read with getenv in models/inkling/model.h") \
-  X(INK_GMIX, Perf, None, Flag, 1, "", 0, 1, "Inkling 2 Mini loop-gate mix: rows per threadgroup by step size (same bits); 0 keeps the 16-row form. Read with getenv in models/inkling/model.h") \
-  X(INK_FUSE, Perf, None, Flag, 1, "", 0, 1, "Inkling 2 Mini: fold the previous layer's post-MLP conv into the next layer's first row kernel; 0 runs it alone. Read with getenv in models/inkling/model.h") \
-  X(INK_LEVELS, Perf, None, Flag, 1, "", 0, 1, "Inkling 2 Mini: one concurrent encoder per step with dependency levels; 0 = the serial encoder (same bits). Read with getenv in models/inkling/model.h") \
-  X(INK_DSPARK, Correctness, DrafterOnly, Flag, 0, "", 0, 1, "ink_server: draft with the checkpoint's DSpark head (mtp.safetensors) and verify on the target (drafted == plain). Read with getenv in tools/ink_server.mm") \
-  X(INK_DSPARK_K, Perf, None, Atoi, 7, "", 1, 7, "ink_server: the most drafts per round with INK_DSPARK. Read with getenv in tools/ink_server.mm") \
-  X(INK_SPEC_ROWS, Perf, None, Atoi, 8, "", 1, 8, "ink_server: verify rows per request the scratch is sized for with INK_DSPARK. Read with getenv in tools/ink_server.mm") \
-  X(INK_SPEC_JOINT, Perf, None, Flag, 1, "", 0, 1, "ink_server: one draft-depth decision per step for all decoding requests, priced by the measured step time (IDEAS #50); 0 = the per-request controller. Read with getenv in tools/ink_server.mm") \
-  X(INK_SPEC_MAXB, Perf, None, Atoi, 8, "8 with INK_SPEC_JOINT, 2 without", 0, 1024, "ink_server: no drafts while more than this many requests decode. Read with getenv in tools/ink_server.mm") \
-  X(INK_SPEC_MIXED, Perf, None, Flag, 0, "", 0, 1, "ink_server: let drafts ride in steps that carry a prefill chunk. Read with getenv in tools/ink_server.mm") \
-  X(INK_SPEC_PRIOR, Perf, None, Flag, 1, "", 0, 1, "ink_server: a new request starts from the server-wide acceptance rate and probe interval; 0 = from 0.5 and 8. Read with getenv in tools/ink_server.mm") \
-  X(INK_SPEC_GPROBE, Perf, None, Flag, 1, "", 0, 1, "ink_server: one draft-probe cadence per server; 0 = per request. Read with getenv in tools/ink_server.mm") \
-  X(INK_TRACE, Debug, None, Flag, 0, "", 0, 1, "ink_server: one stderr line per step (rows by kind, step and drafter ms) and per request event. Read with getenv in tools/ink_server.mm") \
-  X(INK_TRACE_EXP, Debug, None, Flag, 0, "", 0, 1, "ink_server, with INK_TRACE: each step line carries ex=U/M, the distinct (layer application, expert) pairs the step's rows selected of the M it could select (one small copy per application). M6 12 x 4k: step ms = 75.7 + 42.2 per 1,000 pairs, r = 0.93. Read with getenv in tools/ink_server.mm") \
-  X(INK_MEMLOG, Debug, None, Int, 0, "", 0, kBig, "ink_server: every N steps one stderr line with Metal's allocated size and the process footprint (IDEAS #98); 0 = off. Read with getenv in tools/ink_server.mm") \
-  X(INK_LOOP_POOL, Debug, None, Flag, 1, "", 0, 1, "ink_server: one autorelease pool per loop iteration (IDEAS #98); 0 = main's single pool, as before 23 Nov. Allocated size and footprint are flat either way on the M6 (12 x 4k, 1,536 steps). Read with getenv in tools/ink_server.mm") \
+  X(INK_GGV, Correctness, Exact, Atoi, 42, "", 0, 88, "Inkling 2 Mini routed experts on row-class steps: NSG * 10 + IT of the grouped expert GEMV (ink_ggv); 0 = MLX's per-pair gathered qmv (other bits). Read in models/inkling/model.h") \
+  X(INK_GGV1, Perf, None, Atoi, 41, "", 11, 88, "Inkling 2 Mini: the grouped expert GEMV's config for a one-row step (same bits as INK_GGV's). Read in models/inkling/model.h") \
+  X(INK_GGV_CV, Correctness, Exact, Atoi, 16, "", 8, 16, "Inkling 2 Mini grouped expert GEMV: values per lane chunk, 16 or 8 (8 = MLX's lane shape: other bits, no faster). Read in models/inkling/model.h") \
+  X(INK_GGV_PM, Perf, None, Flag, 1, "", 0, 1, "Inkling 2 Mini grouped expert GEMV: instantiate for the step's most pairs per expert (1/2/4/8; same bits, fewer live registers); 0 forces 8. Read in models/inkling/model.h") \
+  X(INK_GQMV, Perf, None, Atoi, 0, "", 0, 88, "Inkling 2 Mini: RPS * 10 + NSG of ink_gqmv (MLX's gathered qmv arithmetic with a compile-time K; bit-equal to it) where the MLX per-pair route runs; 0 = MLX's fp_gather_qmv. Read in models/inkling/model.h") \
+  X(INK_MVK, Perf, None, Atoi, 0, "", 0, 4, "Inkling 2 Mini bf16 row GEMV: outputs per simdgroup of the compile-time-K variant (1, 2, 4); 0 = the runtime-K kernel (no gain measured on the M6). Read in models/inkling/model.h") \
+  X(INK_GMIX, Perf, None, Flag, 1, "", 0, 1, "Inkling 2 Mini loop-gate mix: rows per threadgroup by step size (same bits); 0 keeps the 16-row form. Read in models/inkling/model.h") \
+  X(INK_FUSE, Perf, None, Flag, 1, "", 0, 1, "Inkling 2 Mini: fold the previous layer's post-MLP conv into the next layer's first row kernel; 0 runs it alone. Read in models/inkling/model.h") \
+  X(INK_LEVELS, Perf, None, Flag, 1, "", 0, 1, "Inkling 2 Mini: one concurrent encoder per step with dependency levels; 0 = the serial encoder (same bits). Read in models/inkling/model.h") \
+  X(INK_DSPARK, Correctness, DrafterOnly, Flag, 0, "", 0, 1, "ink_server: draft with the checkpoint's DSpark head (mtp.safetensors) and verify on the target (drafted == plain). Read in tools/ink_server.mm") \
+  X(INK_DSPARK_K, Perf, None, Atoi, 7, "", 1, 7, "ink_server: the most drafts per round with INK_DSPARK. Read in tools/ink_server.mm") \
+  X(INK_SPEC_ROWS, Perf, None, Atoi, 8, "", 1, 8, "ink_server: verify rows per request the scratch is sized for with INK_DSPARK. Read in tools/ink_server.mm") \
+  X(INK_SPEC_JOINT, Perf, None, Flag, 1, "", 0, 1, "ink_server: one draft-depth decision per step for all decoding requests, priced by the measured step time (IDEAS #50); 0 = the per-request controller. Read in tools/ink_server.mm") \
+  X(INK_SPEC_MAXB, Perf, None, Atoi, 8, "8 with INK_SPEC_JOINT, 2 without", 0, 1024, "ink_server: no drafts while more than this many requests decode. Read in tools/ink_server.mm") \
+  X(INK_SPEC_MIXED, Perf, None, Flag, 0, "", 0, 1, "ink_server: let drafts ride in steps that carry a prefill chunk. Read in tools/ink_server.mm") \
+  X(INK_SPEC_PRIOR, Perf, None, Flag, 1, "", 0, 1, "ink_server: a new request starts from the server-wide acceptance rate and probe interval; 0 = from 0.5 and 8. Read in tools/ink_server.mm") \
+  X(INK_SPEC_GPROBE, Perf, None, Flag, 1, "", 0, 1, "ink_server: one draft-probe cadence per server; 0 = per request. Read in tools/ink_server.mm") \
+  X(INK_TRACE, Debug, None, Flag, 0, "", 0, 1, "ink_server: one stderr line per step (rows by kind, step and drafter ms) and per request event. Read in tools/ink_server.mm") \
+  X(INK_TRACE_EXP, Debug, None, Flag, 0, "", 0, 1, "ink_server, with INK_TRACE: each step line carries ex=U/M, the distinct (layer application, expert) pairs the step's rows selected of the M it could select (one small copy per application). M6 12 x 4k: step ms = 75.7 + 42.2 per 1,000 pairs, r = 0.93. Read in tools/ink_server.mm") \
+  X(INK_MEMLOG, Debug, None, Int, 0, "", 0, kBig, "ink_server: every N steps one stderr line with Metal's allocated size and the process footprint (IDEAS #98); 0 = off. Read in tools/ink_server.mm") \
+  X(INK_LOOP_POOL, Debug, None, Flag, 1, "", 0, 1, "ink_server: one autorelease pool per loop iteration (IDEAS #98); 0 = main's single pool, as before 23 Nov. Allocated size and footprint are flat either way on the M6 (12 x 4k, 1,536 steps). Read in tools/ink_server.mm") \
   X(INK_MAX_TOKENS, Tool, None, Atoi, 1024, "", 16, 65536, "ink_test: rows per step the model is built for (the prefill chunk of bench). Read in tools/ink_test.mm") \
   X(INK_MAX_CTX, Tool, None, Atoi, 8704, "", 256, 1048576, "ink_test: tokens per slot (logits / gen / repeat / batch). Read in tools/ink_test.mm") \
   X(INK_BENCH_PF, Tool, None, Atoi, 1, "", 1, 64, "ink_test bench: sequences prefilled together per step. Read in tools/ink_test.mm") \
@@ -572,6 +572,29 @@ constexpr double kBig = 1e18;
   X(GLM_ATTN_MMA, Experiment, None, Atoi, 1, "", -kBig, kBig, "GLM-5.3 key-split decode attention") \
   X(HY_HOST_MOE, Experiment, None, Flag, 0, "", 0, 1, "Hy4: MoE on the host") \
   \
+  /* ---- registered 28 Nov (knob registry Q1): read with getenv until then ---- */ \
+  X(DS_DEC_SPLIT, Experiment, None, Atoi, 0, "", -kBig, kBig, "ds_server (with DS_CLASS): > 0 caps a decode step at min(DS_ROWS, 32) rows when DS_ROWS > 0. Read in tools/ds_server.mm") \
+  X(DS_GQMV_K, Experiment, None, Atoi, 0, "", -kBig, kBig, "DeepSeek ds_gqmv (DS_GQMV): only the projection with this K (5120 gate/up, 2304 down); 0 = every projection (timing)") \
+  X(DS_ROWS_X, Experiment, None, Atoi, 0, "", -kBig, kBig, "DeepSeek ds_rows: > 0 picks the ds_rowsx variant (timing)") \
+  X(DS_XL, Experiment, None, Atoi, 0, "", -kBig, kBig, "DeepSeek routed experts on ds_xl (MLX's gather bodies) with PF * 10 + NSG, e.g. 14; 0 off (timing)") \
+  X(DS_XL_K, Experiment, None, Atoi, 0, "", -kBig, kBig, "DS_XL: only the projection with this K; 0 = every projection") \
+  X(DS_XQMV_MR, Perf, None, Atoi, 1, "", -kBig, kBig, "DeepSeek ds_xqmv: 0 keeps 8 pairs an expert in the accumulators; any other value (or unset) sizes them for the call's rows (2 / 4 / 8; IDEAS #59, same bits)") \
+  X(DS_XSKIP, Debug, None, Atoi, 0, "", 0, 3, "DeepSeek (timing only, outputs wrong): 1 drops the routed gate/up and down GEMVs, 2 only down, 3 only gate/up") \
+  X(HY4_CLASS, Correctness, Exact, Flag, 1, "", 0, 1, "hy4_server: no mixed steps (a decode step never shares a step with a prefill chunk, IDEAS #76: batch-invariant replies); 0 = mixed steps. Read in tools/hy4_server.mm") \
+  X(HY4_LOG_ADMIT, Debug, None, Flag, 0, "", 0, 1, "hy4_server: log each admission (slot, reuse)") \
+  X(HY4_POISON_FREE, Debug, None, Flag, 0, "", 0, 1, "hy4_server: fill a freed slot's KV with NaN so a stale read shows as NaN logits (counted and logged)") \
+  X(HY4_PREFIX_ALIGN, Perf, None, Atoi, 32, "", 1, 65536, "hy4_server with HY4_PREFIX_FAST: reused prefix lengths are a multiple of this (else of the prefill rows)") \
+  X(HY4_PREFIX_FAST, Experiment, None, Flag, 0, "", 0, 1, "hy4_server: reuse a slot's prefix by token match alone at HY4_PREFIX_ALIGN granularity (other chunk boundaries than a fresh prefill)") \
+  X(HY4_PREFIX_MIN, Perf, None, Atoi, 256, "", 0, kBig, "hy4_server: the shortest matched prefix a slot reuses") \
+  X(HY4_SERVER_IDS, Debug, None, Str, 0, "", -kBig, kBig, "hy4_server: directory for each request's prompt and generated ids (served text == engine greedy checks)") \
+  X(HY_ENGRAM_RESIDENT, Ops, None, Flag, 0, "hy4_server: 1 (set at start unless given); tools: 0", 0, 1, "Hy4 Engram tables read into anonymous memory once (the same bytes; ~9.9 GiB a layer at 4-bit g32); 0 = a read-only mapping (pages on first touch)") \
+  X(HY_FORCE_DENSE, Debug, None, Flag, 0, "", 0, 1, "Hy4: sparse attention layers run dense (debug only)") \
+  X(HY_GPU_TIME, Debug, None, Flag, 0, "", 0, 1, "Hy4 ops context: record GPU time per command buffer") \
+  X(HY_MQ_MIN, Perf, None, Atoi, 1073741824, "", 0, kBig, "Hy4: rows from which prefill uses the prefill MQA kernels (hy_lmqa_mq*); default never, so a prefill row has the decode row's bits; 16 = the old split (other prefill bits)") \
+  X(HY_NO_QMV, Experiment, None, Present, 0, "", 0, 1, "Hy4: no qmv (MLX's qmm at every row count)") \
+  X(HY_PROF, Debug, None, Flag, 0, "", 0, 1, "Hy4 ops context: per-dispatch profile") \
+  X(INFERD_KNOBS, Ops, None, Flag, 0, "", 0, 1, "1 (or --knobs): print the knob table (class, landing class, models, default, exact / fast / legacy / ane values, resolved value) after the preset layer, then exit; no model is loaded") \
+  \
   /* ---- test tools only ---- */ \
   X(A8, Tool, None, Flag, 0, "", 0, 1, "ane_probe: int8 activations") \
   X(BENCH_SHARED, Tool, None, Atoi, 0, "", -kBig, kBig, "decode_test bench: shared prefix tokens") \
@@ -599,6 +622,60 @@ constexpr double kBig = 1e18;
   X(G5_SKIPS, Tool, None, Str, 0, "", -kBig, kBig, "glm5f_test SKIP sets") \
   X(G5_SHAPES, Tool, None, Str, 0, "", -kBig, kBig, "glm5f_test dcbench: G5_SHAPE sets separated by ; (- = the defaults, best = each family's fastest single-family set combined)") \
   X(G5_LASTDEC, Tool, None, Present, 0, "", 0, 1, "glm5f_test last decode") \
+  X(ANE_H, Tool, None, Atoi, 0, "", -kBig, kBig, "ane_probe: hidden size") \
+  X(DK_DUMP, Tool, None, Present, 0, "", 0, 1, "moe_m1_bench: dump the first run") \
+  X(DK_PARTS, Tool, None, Present, 0, "", 0, 1, "kda_bench: time launch pairs") \
+  X(DS_MM_ALL, Tool, None, Present, 0, "", 0, 1, "ds_mm_test: every shape") \
+  X(DS_MM_ONLY, Tool, None, Str, 0, "", -kBig, kBig, "ds_mm_test: one shape by name") \
+  X(DS_MM_T, Tool, None, Atoi, 5, "", -kBig, kBig, "ds_mm_test: rows") \
+  X(DS_XL_E, Tool, None, Atoi, 64, "", -kBig, kBig, "ds_xl_test: experts") \
+  X(DS_XL_NC, Tool, None, Atoi, 40, "", -kBig, kBig, "ds_xl_test: calls") \
+  X(DS_XT_E, Tool, None, Atoi, 16, "", -kBig, kBig, "ds_xqmv_test: experts") \
+  X(DS_XT_SHARE, Tool, None, Atof, -1, "", -kBig, kBig, "ds_xqmv_test: share of rows on one expert (-1 random)") \
+  X(FLEET_N, Tool, None, Atoi, 160, "", -kBig, kBig, "snapgap_test fleet sweep: agents") \
+  X(FLEET_PRIME, Tool, None, Atoi, 0, "", -kBig, kBig, "snapgap_test: prime mode") \
+  X(FLEET_SNAP_GEN, Tool, None, Str, 0, "", -kBig, kBig, "snapgap_test: SNAP_GEN for the fleet runs") \
+  X(FLEET_SWEEP, Tool, None, Present, 0, "", 0, 1, "snapgap_test: fleet sweep") \
+  X(FLEET_VERBOSE, Tool, None, Present, 0, "", 0, 1, "snapgap_test: per-turn lines") \
+  X(G5_DUMPX, Tool, None, Str, 0, "", -kBig, kBig, "glm5f_test: dump hidden states to this file") \
+  X(G5_DUMPX_FROM, Tool, None, Atoi, 2048, "", -kBig, kBig, "glm5f_test G5_DUMPX: first position") \
+  X(G5_PF_SEQ, Tool, None, Atoi, 0, "", -kBig, kBig, "glm5f_test: sequence of G5_PF_TOKS") \
+  X(G5_PF_TOKS, Tool, None, Str, 0, "", -kBig, kBig, "glm5f_test: prefill token file") \
+  X(G5_STEP_PF, Tool, None, Atoi, 0, "", -kBig, kBig, "glm5f_test: prefill in steps of this many rows") \
+  X(HY_BENCH_ARMS, Tool, None, Str, 0, "", -kBig, kBig, "hy4_test bench: arms") \
+  X(HY_BENCH_ARM_CLEAN, Tool, None, Atoi, 0, "", -kBig, kBig, "hy4_test bench: clean runs per arm") \
+  X(HY_BENCH_ARM_PROF, Tool, None, Atoi, 0, "", -kBig, kBig, "hy4_test bench: profiled steps per arm") \
+  X(HY_BENCH_PPROF, Tool, None, Atoi, 0, "", -kBig, kBig, "hy4_test bench: prefill profile") \
+  X(HY_BENCH_PROF, Tool, None, Atoi, 0, "", -kBig, kBig, "hy4_test bench: profiled steps") \
+  X(HY_BENCH_SHAPES, Tool, None, Str, 0, "", -kBig, kBig, "hy4_test bench: qmvm shapes") \
+  X(INV_SCEN, Tool, None, Str, 0, "", -kBig, kBig, "inv_dump: scenarios") \
+  X(INV_SPILL_DIR, Tool, None, Str, 0, "", -kBig, kBig, "inv_dump: SSD tier directory") \
+  X(KB_CONC, Tool, None, Atoi, 0, "", -kBig, kBig, "fn_kbench: concurrent encoder") \
+  X(KB_LIB_A, Tool, None, Str, 0, "", -kBig, kBig, "fn_kbench: second metallib") \
+  X(KB_M, Tool, None, Atoi, 1, "", -kBig, kBig, "fn_kbench: rows") \
+  X(KB_QCMP, Tool, None, Present, 0, "", 0, 1, "fn_kbench: compare two libraries") \
+  X(KB_QMVS, Tool, None, Str, 0, "", -kBig, kBig, "fn_kbench: qmvs kernel") \
+  X(KB_QMVS_A, Tool, None, Str, 0, "", -kBig, kBig, "fn_kbench: qmvs kernel in library A") \
+  X(KB_RLOG, Tool, None, Str, 0, "", -kBig, kBig, "fn_kbench: router logits sigma") \
+  X(KB_ROUTER, Tool, None, Str, 0, "", -kBig, kBig, "fn_kbench: router kernel") \
+  X(KB_WIDE, Tool, None, Present, 0, "", 0, 1, "fn_kbench: wide-range inputs") \
+  X(KO_STEPS, Tool, None, Atoi, 64, "", -kBig, kBig, "ds_gen: steps per knock-out") \
+  X(QD_RELM, Tool, None, Flag, 0, "", 0, 1, "qdump: recompute the scored rows' lm_head at M <= 2") \
+  X(QD_SEQS, Tool, None, Str, 0, "", -kBig, kBig, "qdump: sequences") \
+  X(QSA_IX_DUMP, Tool, None, Str, 0, "", -kBig, kBig, "qsa_ix_test: dump partials") \
+  X(QSA_IX_TIME, Tool, None, Str, 0, "", -kBig, kBig, "qsa_ix_test: timing") \
+  X(QSA_IX_TIME_FEW, Tool, None, Present, 0, "", 0, 1, "qsa_ix_test: fewer timing arms") \
+  X(RD_K, Tool, None, Atoi, 2, "", -kBig, kBig, "glm_rowdiff: verify rows") \
+  X(RD_MAXSEQS, Tool, None, Atoi, 2, "", -kBig, kBig, "glm_rowdiff: sequences") \
+  X(RD_OUT, Tool, None, Str, 0, "", -kBig, kBig, "glm_rowdiff: output") \
+  X(SIM_BUDGETS, Tool, None, Str, 0, "", -kBig, kBig, "tree_sim: budgets (12,16)") \
+  X(SIM_DECAYS, Tool, None, Str, 0, "", -kBig, kBig, "tree_sim: decays (0)") \
+  X(SIM_DEPTHS, Tool, None, Str, 0, "", -kBig, kBig, "tree_sim: depths (15)") \
+  X(SIM_KIDS, Tool, None, Str, 0, "", -kBig, kBig, "tree_sim: kids (4)") \
+  X(SIM_SLOPES, Tool, None, Str, 0, "", -kBig, kBig, "tree_sim: slopes (0)") \
+  X(SIM_TEMPS, Tool, None, Str, 0, "", -kBig, kBig, "tree_sim: temperatures (1,1.5,2)") \
+  X(TAIL_NOWS, Tool, None, Present, 0, "", 0, 1, "snapgap_test: control, no tails") \
+  X(TAIL_ONLY, Tool, None, Str, 0, "", -kBig, kBig, "snapgap_test: one tail scenario") \
   \
   /* ---- read by frontend/serve.py and run.sh (registered for the unknown-knob check) ---- */ \
   X(INFERD_API_KEY, Frontend, None, Str, 0, "", -kBig, kBig, "front end") X(INFERD_EQUIVALENT, Frontend, None, Str, 0, "", -kBig, kBig, "run.sh") \
@@ -874,6 +951,178 @@ inline void print_config(FILE* o = stdout) {
             *d.rule ? " [default: " : "", d.rule, *d.rule ? "]" : "");
   }
 }
+// ---- the landing class, owners and per-preset values (knob registry Q1, 28 Nov) ----
+// Landing class: what changing the knob's value (or its default) does to served bits, i.e. which gate a default change
+// takes (refactor/phaseb/land.sh): same-bits (host-only byte legs), bit-changing (many-position KL + re-taken
+// references), tooling (tools / front end only), experimental (Debug / Experiment: never a default). A Perf / Ops knob
+// is same-bits only when a byte comparison was recorded for it (kSameBits below, with its doc or LOG saying so); every
+// other Perf / Ops knob is "bit-changing?": not proven, so the gate treats it as bit-changing.
+enum class Bits : uint8_t { Same, Changing, Unproven, Tooling, Experimental };
+inline const char* bits_name(Bits b) {
+  static const char* n[] = {"same-bits", "bit-changing", "bit-changing?", "tooling", "experimental"};
+  return n[(int)b];
+}
+// Perf / Ops knobs with recorded identical bits (doc: "same bits", "byte-identical", "bytes identical", "no bits
+// change"; host knobs that touch no arithmetic). Add a knob here only with the evidence in its doc.
+inline const std::set<std::string>& same_bits_set() {
+  static const std::set<std::string> s = {
+      "INK_GGV1", "INK_GGV_PM", "INK_GMIX", "INK_LEVELS", "DS_ROWS_U", "DS_ROWS_R1", "DS_WOA8", "DS_ROWS_MC",
+      "DS_ROWS_NC", "DS_XQMV_MR", "DS_DEC_PHASES", "DS_DRAFT_PHASES", "DS_ENGRAM_ASYNC", "G5_PF_PHASES", "G5_M1_UNIQ",
+      "G5_SHAPE", "G5_MMA_PF", "G5_IDX_NPL", "G5_IGATE_FUSE", "G5_IGATE_LM", "G5_TOPK_ONE", "QMM_BM16", "WXA16T_V",
+      "WXA16T_64", "WXA16T_STILE", "QMMT_ADD", "QMMT_BM", "QMMT_SWZ", "QMMT_GLU", "QMMT_BN", "MOE_OGQ", "QSA_UG2",
+      "QSA_IX_HPT", "FN_STILE", "FN_NARROW_RW", "FN_NARROW_RW_N", "FN_NARROW_RW2", "FN_NARROW_RW2_N",
+      "FN_NATIVE_DEC", "GDN_TREE_NOPF", "HY_HC_FUSE", "HY_QMVM_YSPLIT", "HY_QMVM_YSHAPE", "HY_QMVM_MPS", "HY_M1_SH",
+      "SNAP_KEEP_GAP", "SNAP_KEEP_PE", "SPILL_ASYNC",
+      // host knobs that touch no arithmetic: install, wire limits, the preset / table switches, loader and residency
+      "INFERD_HOME", "INFERD_PRESET", "INFERD_KNOBS", "INFERD_MAX_LINE_MIB", "INFERD_INBOX_MIB", "INFERD_OUT_MIB",
+      "INFERD_OUT_STALL_S", "INFERD_NOCACHE", "RESIDENCY", "WARMUP", "PRETOUCH", "SPILL_DIR", "SPILL_GIB",
+      "SPILL_PERSIST", "DS_ENGRAM_MMAP", "DS_ENGRAM_RESIDENT", "DS_NO_PREFETCH", "HY_ENGRAM_RESIDENT",
+      "HY_ENGRAM_PREFETCH"};
+  return s;
+}
+inline Bits bits_of(size_t j) {
+  const Def& d = kDefs[j];
+  switch (d.cls) {
+    case Cls::Tool: case Cls::Frontend: return Bits::Tooling;
+    case Cls::Debug: case Cls::Experiment: return Bits::Experimental;
+    case Cls::Correctness: return Bits::Changing;
+    default: return same_bits_set().count(d.name) ? Bits::Same : Bits::Unproven;
+  }
+}
+// Owning model(s), by name prefix (the registry's naming rule); `all` = read on the shared paths (core scheduler,
+// linear routes, Qwen35 host) whatever the model.
+inline std::string models_of(size_t j) {
+  const std::string n = kDefs[j].name;
+  auto pre = [&](const char* p) { return n.rfind(p, 0) == 0; };
+  if (kDefs[j].cls == Cls::Frontend) return "front end";
+  if (pre("INK_")) return "inkling";
+  if (pre("DS_") || n == "KO_STEPS") return "deepseek";
+  if (pre("G5_")) return "glm5f";
+  if (pre("GLM_")) return "glm53";
+  if (pre("HY_") || pre("HY4_") || pre("LMQA_")) return "hy4";
+  if (pre("FN_") || pre("QSA") || pre("HC_") || pre("KB_")) return "flash-next";
+  if (pre("ANE_") || pre("WXA16") || pre("QMMT_") || n == "KV4" || n == "KV4_ROT") return "qwen dense";
+  if (pre("MOE_")) return "qwen moe, flash-next";
+  if (pre("MTP_")) return "flash-next, glm53";
+  if (pre("DRAFT") || pre("SPEC_") || pre("TREE") || pre("COPY_") || n == "RING8") return "qwen dense (dflash2)";
+  return "all";
+}
+// A knob's value under a preset before any model rule: the preset layer's value, else the registry default; a trailing
+// `*` marks a default with a model / machine / launch rule (the doc's [default: ...] says which).
+inline std::string preset_value(size_t j, const std::string& preset) {
+  const Def& d = kDefs[j];
+  if (const std::vector<PresetSet>* l = preset_layer(preset))
+    for (const PresetSet& s : *l)
+      if (d.name == std::string(s.knob)) return s.value;
+  if (d.parse == Parse::Str) return *d.rule ? "*" : "-";
+  return fmt_num(d.dflt) + (*d.rule ? "*" : "");
+}
+inline bool presets_differ(size_t j) {
+  const std::string e = preset_value(j, "exact");
+  return preset_value(j, "fast") != e || preset_value(j, "legacy") != e || preset_value(j, "ane") != e;
+}
+
+// --knobs / INFERD_KNOBS=1: the whole table, tab-separated (no model needed; values are those after the preset layer,
+// before any model rule; `value` / `source` as --print-config gives them at this point).
+inline void print_knobs(FILE* o = stdout) {
+  fprintf(o, "# inferd knobs: program %s, preset %s, %zu knobs (* = the default has a model / machine rule)\n",
+          g_program.c_str(), g_preset.c_str(), kN);
+  fprintf(o, "# name\tclass\tlanding\tmodels\tdefault\texact\tfast\tlegacy\tane\tvalue\tsource\tdoc\n");
+  for (size_t j = 0; j < kN; j++) {
+    const Def& d = kDefs[j];
+    std::string src;
+    const std::string v = value_text(j, &src);
+    const std::string df = d.parse == Parse::Str ? (*d.rule ? "*" : "-") : fmt_num(d.dflt) + (*d.rule ? "*" : "");
+    fprintf(o, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s%s%s%s\n", d.name, cls_name(d.cls),
+            bits_name(bits_of(j)), models_of(j).c_str(), df.c_str(), preset_value(j, "exact").c_str(),
+            preset_value(j, "fast").c_str(), preset_value(j, "legacy").c_str(), preset_value(j, "ane").c_str(),
+            v.c_str(), src.c_str(), d.help, *d.rule ? " [default: " : "", d.rule, *d.rule ? "]" : "");
+  }
+}
+
+// The start-up block (servers): one line naming what the preset changes against `exact` (or, under exact, what `fast`
+// would change), one line with every knob the environment sets. A log then says which numerics a run used.
+inline void print_startup(FILE* o, const char* who) {
+  std::string diff;
+  const std::string other = g_preset == "exact" ? "fast" : g_preset;
+  int nd = 0;
+  for (size_t j = 0; j < kN; j++) {
+    const std::string e = preset_value(j, "exact"), p = preset_value(j, other);
+    if (e == p) continue;
+    nd++;
+    diff += std::string(" ") + kDefs[j].name + "=" + p + " (exact " + e + ")";
+  }
+  if (g_preset == "exact")
+    fprintf(o, "%s: knobs: preset exact; `--preset fast` would set%s\n", who, nd ? diff.c_str() : " nothing");
+  else
+    fprintf(o, "%s: knobs: preset %s differs from exact in %d knob(s):%s\n", who, g_preset.c_str(), nd, diff.c_str());
+  std::string envs;
+  int ne = 0;
+  for (size_t j = 0; j < kN; j++) {
+    const char* e = getenv(kDefs[j].name);
+    if (!e || g_from_preset.count(kDefs[j].name)) continue;
+    ne++;
+    envs += std::string(" ") + kDefs[j].name + "=" + e + " [" + bits_name(bits_of(j)) + "]";
+  }
+  fprintf(o, "%s: knobs: %d set in the environment:%s (--knobs prints the table; docs/KNOBS.md)\n", who, ne,
+          ne ? envs.c_str() : " none");
+  fflush(o);
+}
+
+// docs/KNOBS.md (registry_test --markdown): where the presets differ, then every knob by class.
+inline std::string md_cell(std::string s, size_t cap = 0) {
+  if (cap && s.size() > cap) {
+    size_t c = cap;
+    while (c > 0 && (s[c] & 0xC0) == 0x80) c--;  // do not cut a UTF-8 sequence
+    s = s.substr(0, c) + "...";
+  }
+  std::string r;
+  for (char c : s) {
+    if (c == '|') r += "\\|";
+    else if (c == '\n') r += ' ';
+    else r += c;
+  }
+  return r;
+}
+inline void print_markdown(FILE* o) {
+  size_t nb[5] = {};
+  for (size_t j = 0; j < kN; j++) nb[(int)bits_of(j)]++;
+  fprintf(o, "# inferd knobs\n\nGenerated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; "
+             "do not edit by hand (`tools/knob_lint.py` fails when this file is stale). %zu knobs: %zu same-bits, %zu "
+             "bit-changing, %zu bit-changing? (not proven same-bits: the gate treats them as bit-changing), %zu "
+             "experimental, %zu tooling.\n\n",
+          kN, nb[0], nb[1], nb[2], nb[4], nb[3]);
+  fprintf(o, "Values are those after the preset layer and before any model rule; `*` = the default has a model / "
+             "machine / launch rule (see the doc). `--knobs` (or `INFERD_KNOBS=1`) prints the same table from a binary; "
+             "`--print-config` prints the values a loaded server resolved.\n\n");
+  fprintf(o, "## Where the presets differ\n\nEverything not listed here is the same under `exact`, `fast`, `legacy` and "
+             "`ane`. `registry_test` fails if `fast` differs from `exact` in a knob outside its reviewed list.\n\n");
+  fprintf(o, "| knob | exact | fast | legacy | ane | landing | models | doc |\n|---|---|---|---|---|---|---|---|\n");
+  for (size_t j = 0; j < kN; j++) {
+    if (!presets_differ(j)) continue;
+    fprintf(o, "| `%s` | %s | %s | %s | %s | %s | %s | %s |\n", kDefs[j].name, preset_value(j, "exact").c_str(),
+            preset_value(j, "fast").c_str(), preset_value(j, "legacy").c_str(), preset_value(j, "ane").c_str(),
+            bits_name(bits_of(j)), models_of(j).c_str(), md_cell(kDefs[j].help, 220).c_str());
+  }
+  static const Cls order[] = {Cls::Correctness, Cls::Perf, Cls::Ops, Cls::Debug, Cls::Experiment, Cls::Tool, Cls::Frontend};
+  for (Cls c : order) {
+    size_t n = 0;
+    for (size_t j = 0; j < kN; j++) n += kDefs[j].cls == c;
+    fprintf(o, "\n## %s (%zu)\n\n| knob | landing | models | default | exact | fast | legacy | doc |\n"
+               "|---|---|---|---|---|---|---|---|\n", cls_name(c), n);
+    for (size_t j = 0; j < kN; j++) {
+      const Def& d = kDefs[j];
+      if (d.cls != c) continue;
+      const std::string df = d.parse == Parse::Str ? (*d.rule ? "*" : "-") : fmt_num(d.dflt) + (*d.rule ? "*" : "");
+      std::string doc = d.help;
+      if (*d.rule) doc += std::string(" [default: ") + d.rule + "]";
+      fprintf(o, "| `%s` | %s | %s | %s | %s | %s | %s | %s |\n", d.name, bits_name(bits_of(j)), models_of(j).c_str(),
+              md_cell(df).c_str(), md_cell(preset_value(j, "exact")).c_str(), md_cell(preset_value(j, "fast")).c_str(),
+              md_cell(preset_value(j, "legacy")).c_str(), md_cell(doc, 300).c_str());
+    }
+  }
+}
+
 inline void print_if_requested() {
   if (!g_print) return;
   print_config(stdout);
@@ -917,16 +1166,18 @@ inline void warn_values() {
   }
 }
 
-// Called first in main(): takes --print-config and --preset NAME (or --preset=NAME) out of argv, applies the preset
+// Called first in main(): takes --print-config, --knobs and --preset NAME (or --preset=NAME) out of argv, applies the preset
 // layer, and warns about unknown knob names and malformed values. `program` is "inferd" for the server.
 inline void init(int& argc, char** argv, const char* program) {
   g_program = program;
   const char* pe = getenv("INFERD_PRESET");
   std::string preset = pe && *pe ? pe : "exact";
+  bool knobs = false;
   int w = 1;
   for (int r = 1; r < argc; r++) {
     const std::string a = argv[r];
     if (a == "--print-config") { g_print = true; continue; }
+    if (a == "--knobs") { knobs = true; continue; }
     if (a == "--preset" && r + 1 < argc) { preset = argv[++r]; continue; }
     if (a.rfind("--preset=", 0) == 0) { preset = a.substr(9); continue; }
     argv[w++] = argv[r];
@@ -940,6 +1191,12 @@ inline void init(int& argc, char** argv, const char* program) {
     if (!getenv(s.knob)) { setenv(s.knob, s.value, 0); g_from_preset.insert(s.knob); }
   warn_unknown();
   warn_values();
+  // --knobs / INFERD_KNOBS=1 (Q1, 28 Nov): the table after the preset layer, then exit (no model, no GPU)
+  if (knobs || on(K::INFERD_KNOBS, false)) {
+    print_knobs(stdout);
+    fflush(stdout);
+    exit(0);
+  }
 }
 
 }  // namespace knob

@@ -217,7 +217,7 @@ int main(int argc, char** argv) {
     auto seqs = read_toks(argv[3]);
     const int ntok = atoi(argv[4]), chunk = argc >= 7 ? atoi(argv[6]) : 1024, B = (int)seqs.size();
     Hy4 m(g, ck);
-    const int nl = getenv("HY4_LAYERS") ? atoi(getenv("HY4_LAYERS")) : m.L;
+    const int nl = knob::i(KN::HY4_LAYERS, m.L);
     m.load_all(nl);
     int maxlen = 0;
     for (auto& s : seqs) maxlen = std::max(maxlen, (int)s.size() + ntok);
@@ -317,8 +317,8 @@ int main(int argc, char** argv) {
     // room for the main run and, after it, the decode re-runs (HY_BENCH_ARMS / HY_BENCH_SHAPES restart from the main
     // run's end: 2 + ntok more positions; their profiled steps and HY_BENCH_PROF extend further). Before this fix, arms ran past
     // the reserved blocks and wrote other sequences' first blocks (hy4-scale 22 Nov, IDEAS #94).
-    const int extra = 2 + ntok + std::max(getenv("HY_BENCH_ARM_PROF") ? atoi(getenv("HY_BENCH_ARM_PROF")) : 0,
-                                          getenv("HY_BENCH_PROF") ? atoi(getenv("HY_BENCH_PROF")) : 0) + 8;
+    const int extra = 2 + ntok + std::max(knob::i(KN::HY_BENCH_ARM_PROF, 0),
+                                          knob::i(KN::HY_BENCH_PROF, 0)) + 8;
     for (int s = 0; s < maxB; s++) maxlen = std::max(maxlen, (int)seqs0[s].size() + ntok + warm + 1 + extra);
     const int nbs = (maxlen + 31) / 32;
     m.reserve(std::max(chunk, maxB), maxB, nbs * 32);
@@ -339,7 +339,7 @@ int main(int argc, char** argv) {
     }
     // HY_BENCH_PPROF=1: one prefill step (the first CHUNK rows of sequence 0 from position 0) with every dispatch timed
     // alone first; lines "pprof name ms calls" (isolated GPU ms for the step). The timed runs below start from scratch.
-    if (const char* pe = getenv("HY_BENCH_PPROF"); pe && atoi(pe) > 0) {
+    if (const char* pe = knob::raw(KN::HY_BENCH_PPROF); pe && atoi(pe) > 0) {
       auto* pm = new std::map<std::string, double>;
       auto* hm = new std::map<std::string, uint64_t>;
       const int n = std::min(chunk, (int)seqs0[0].size());
@@ -399,7 +399,7 @@ int main(int argc, char** argv) {
       fflush(stdout);
       // HY_BENCH_SHAPES="r,n;r,n;...": the decode timed again (ntok steps after 2 warm) per qmvm shape; the tokens must
       // equal across shapes (a row's bits do not depend on the shape). Lines "shape B=.. r,n .. ms/step same|DIFF".
-      if (const char* sh = getenv("HY_BENCH_SHAPES")) {
+      if (const char* sh = knob::raw(KN::HY_BENCH_SHAPES)) {
         const ops::QmvmCfg keep = ops::qmvm_cfg;
         for (const char* p = sh; *p;) {
           int r = 0, n = 0;
@@ -432,7 +432,7 @@ int main(int argc, char** argv) {
       // the same point, settings applied in process, defaults restored after each); tokens compared with the first arm's
       // ("same" = every row's tokens equal). Knobs: HY_M1_MAX, HY_M1_SH, HY_RLOG_MM, HY_QMVM_MAX, HY_QMVM_YSPLIT,
       // HY_QMVM_MPS, HY_ABS_MM, HY_PF_MIN. HY_BENCH_ARM_PROF=n: n profiled steps per arm ("aprof" lines).
-      if (const char* arms = getenv("HY_BENCH_ARMS")) {
+      if (const char* arms = knob::raw(KN::HY_BENCH_ARMS)) {
         struct Def { int m1_max, sh, rlog, qmax, qys, qmps, amm, pfmin, rps, nsg, yrps, ynsg; };
         auto* dsp = m.lmqa.dec_sp.get();
         auto* dsw = m.lmqa.dec_sw.get();
@@ -441,7 +441,7 @@ int main(int argc, char** argv) {
                      ops::qmvm_cfg.mps, m.lmqa.amm_min, dsp ? dsp->route.big_min : 0, ops::qmvm_cfg.rps, ops::qmvm_cfg.nsg, ops::qmvm_cfg.yrps, ops::qmvm_cfg.ynsg};
         int poisonc = 0, poisons = 0;
         const bool pf_seq0 = m.pf_seq;
-        int clean = 0, clean0 = getenv("HY_BENCH_ARM_CLEAN") ? atoi(getenv("HY_BENCH_ARM_CLEAN")) : 0;
+        int clean = 0, clean0 = knob::i(KN::HY_BENCH_ARM_CLEAN, 0);
         auto restore = [&] {
           m.moe_op.m1_max = d0.m1_max, m.moe_op.sh_rows = d0.sh, m.moe_op.rlog_mm = d0.rlog;
           ops::qmvm_cfg.max = d0.qmax, ops::qmvm_cfg.ysplit = d0.qys, ops::qmvm_cfg.mps = d0.qmps;
@@ -501,7 +501,7 @@ int main(int argc, char** argv) {
           }
         };
         std::vector<std::vector<int>> ref;
-        const int aprof = getenv("HY_BENCH_ARM_PROF") ? atoi(getenv("HY_BENCH_ARM_PROF")) : 0;
+        const int aprof = knob::i(KN::HY_BENCH_ARM_PROF, 0);
         std::string all = arms;
         size_t p = 0;
         while (p < all.size()) {
@@ -587,7 +587,7 @@ int main(int argc, char** argv) {
       }
       // HY_BENCH_PROF=n: n more decode steps with every dispatch timed alone (Enc::prof, isolated GPU ms; overstates
       // the real step), after the timed steps (their bits and times are untouched). Lines "kprof B=.. name ms/step calls/step".
-      if (const char* pe = getenv("HY_BENCH_PROF"); pe && atoi(pe) > 0) {
+      if (const char* pe = knob::raw(KN::HY_BENCH_PROF); pe && atoi(pe) > 0) {
         const int np = atoi(pe);
         auto* pm = new std::map<std::string, double>;
         auto* hm = new std::map<std::string, uint64_t>;

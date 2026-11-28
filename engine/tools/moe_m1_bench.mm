@@ -539,7 +539,7 @@ static Outcome compare(const MData& d, const Ref& R, const Bufs& b, int B, bool 
       const bf16* as = P<bf16>(old ? b.sact : b.acts);
       o.act.add_row(as + (size_t)r * c.SN, &R.acts_x[(size_t)r * c.SN], &R.acts_r[(size_t)r * c.SN], c.SN);
       const bf16* ys = P<bf16>(old ? b.sh : b.ysh);
-      if (getenv("DK_DUMP") && r == 0) {
+      if (knob::raw(KN::DK_DUMP) && r == 0) {
         const bf16* asp = P<bf16>(old ? b.sact : b.acts);
         std::vector<double> av(c.SN);
         for (int i = 0; i < c.SN; i++) av[i] = bf2f(asp[i]);

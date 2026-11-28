@@ -57,7 +57,7 @@ int main(int argc, char** argv) {
     const int N = argc > 8 ? atoi(argv[8]) : T - P;
     const int other = (seq + 1) % B;
     if (seq >= B || P < 1 || P + N > T || H < 1 || R < 1 || N < 1) { fprintf(stderr, "bad seq/P/H/R/N\n"); return 1; }
-    std::string scen = getenv("INV_SCEN") ? getenv("INV_SCEN") : "base,base2,requeue,layout,snapshot,spill";
+    std::string scen = knob::raw(KN::INV_SCEN) ? knob::raw(KN::INV_SCEN) : "base,base2,requeue,layout,snapshot,spill";
     const int maxb = (T + KV_BLOCK - 1) / KV_BLOCK, slots = 4, pool = 4 * maxb;
     Qwen35 m(g, ck, std::max(H, R), R, slots, pool, maxb);  // max_seqs = output rows (qdump: G * R)
     const int V = m.cfg.vocab;
@@ -135,7 +135,7 @@ int main(int argc, char** argv) {
     }
     if (want("spill")) {
       if (P % KV_BLOCK) { fprintf(stderr, "spill needs P %% %d == 0\n", KV_BLOCK); return 1; }
-      const std::string dir = getenv("INV_SPILL_DIR") ? getenv("INV_SPILL_DIR") : out + "/spill";
+      const std::string dir = knob::raw(KN::INV_SPILL_DIR) ? knob::raw(KN::INV_SPILL_DIR) : out + "/spill";
       SpillTier tier(m, nullptr, dir, 64.0, "inv_dump");
       m.reset_slot(0);
       prefill(0, A, toks[seq], 0, P);

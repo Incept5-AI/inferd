@@ -251,6 +251,26 @@ class C2(unittest.TestCase):
             self.assertEqual(len(bad), 3)
         self.assertEqual(exact_lint.lint(ENGINE)[2], [])  # this tree is clean
 
+    def test_knob_lint(self):
+        """knob registry Q1 (28 Nov): a getenv outside config.h, or an unregistered KN:: / setenv name, is a finding."""
+        sys.path.insert(0, os.path.join(ENGINE, "tools"))
+        import knob_lint
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, "src", "core"))
+            os.makedirs(os.path.join(d, "tools"))
+            open(os.path.join(d, "src", "core", "config.h"), "w").write(
+                '  X(KV8, Correctness, Approx, Flag, 1, "", 0, 1, "x") \\\n  const char* e = getenv(name);\n')
+            open(os.path.join(d, "tools", "a.mm"), "w").write(
+                'int a = knob::i(KN::KV8);\nconst char* b = getenv("KV8");\nint c = knob::i(KN::NOT_A_KNOB);\n'
+                'void f() { setenv("ALSO_NOT", "1", 1); }\n// getenv("in a comment") is fine\n')
+            text = "\n".join(knob_lint.lint(d))
+            self.assertIn("tools/a.mm:2: getenv outside the registry", text)
+            self.assertIn("tools/a.mm:3: NOT_A_KNOB is not a registered knob", text)
+            self.assertIn("tools/a.mm:4: ALSO_NOT is not a registered knob", text)
+            self.assertNotIn("src/core/config.h:", text)  # getenv inside the registry is allowed
+            self.assertNotIn(":5:", text)
+        self.assertEqual(knob_lint.lint(ENGINE), [])  # this tree is clean
+
 
 class C1(unittest.TestCase):
     """quality gate v2 (gate.py quality positions) on a synthetic f32rows set: pack, cache, D10, EOT, paired CI."""

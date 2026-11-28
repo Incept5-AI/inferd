@@ -280,7 +280,7 @@ struct Hy4 {
     ihc.reserve(c, std::min(rows, 64));
     ihc.fuse = knob::on(KN::HY_HC_FUSE);
     ops::qmvm_cfg.on = knob::on(KN::HY_QMVM);
-    if (const char* q = getenv("HY_QMVM_SHAPE")) sscanf(q, "%d,%d", &ops::qmvm_cfg.rps, &ops::qmvm_cfg.nsg);
+    if (const char* q = knob::raw(KN::HY_QMVM_SHAPE)) sscanf(q, "%d,%d", &ops::qmvm_cfg.rps, &ops::qmvm_cfg.nsg);
     ops::qmvm_cfg.max = knob::i(KN::HY_QMVM_MAX, 64);
     ops::qmvm_cfg.ysplit = knob::i(KN::HY_QMVM_YSPLIT, 3);
     ops::qmvm_cfg.mps = knob::i(KN::HY_QMVM_MPS, 2);

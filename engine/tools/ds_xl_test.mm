@@ -13,7 +13,7 @@ int main(int argc, char** argv) {
     Gpu g(argc > 1 ? argv[1] : "build/core.metallib");
     std::mt19937 rng(11);
     int fails = 0;
-    const int E = getenv("DS_XL_E") ? atoi(getenv("DS_XL_E")) : 64, NC = getenv("DS_XL_NC") ? atoi(getenv("DS_XL_NC")) : 40;
+    const int E = knob::i(KN::DS_XL_E, 64), NC = knob::i(KN::DS_XL_NC, 40);
     struct Sh { int N, K; bool fast; };
     for (Sh sh : {Sh{2304, 5120, true}, Sh{5120, 2304, false}}) {
       const int N = sh.N, K = sh.K, BS = sh.fast ? 512 : 256, Kw = K / 2, Kg = K / 32;
