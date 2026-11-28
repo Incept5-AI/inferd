@@ -149,7 +149,7 @@ class Adapters(unittest.TestCase):
             vision.load_vision(self._dir({"model_type": "qwen3_5", "vision_config": {"depth": 1}}))
 
     def test_unsupported_family(self):
-        for mt in ("gemma4", "muse_glimmer", "inkling2_loop", "glm5_next", "hy_v4_flash"):
+        for mt in ("gemma4", "inkling2_loop", "glm5_next", "hy_v4_flash"):
             with self.assertRaisesRegex(ValueError, "not supported for " + mt):
                 vision.load_vision(self._dir({"model_type": mt, "vision_config": {"x": 1}}))
 

@@ -1698,14 +1698,16 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     }
     e.k(embed.bits == 16 ? "embed16" : embed.bits == 8 ? "embed8" : "embed4").buf(0, io.tok).buf(1, embed.wq).buf(2, embed.s).buf(3, embed.b).buf(4, x).args(5, ea);
     e.threads(S3(H, T), S3(256));
-    if (io.any_ext) {
-      e.k("embed_ext").buf(0, io.ext).buf(1, io.xin).buf(4, x).args(5, ea);
-      e.threads(S3(H, T), S3(256));
-    }
     if (cfg.glimmer) rmsnorm(e, x, ones, x, T, H, H, H);  // scaleless norm on the embeddings
     if (cfg.gemma) {  // embeddings x sqrt(hidden), the scale rounded to bf16 as in MLX
       struct { int n; float s; } sa{H, bf16_to_f(f_to_bf16(sqrtf((float)H)))};
       e.k("scale_rows").buf(0, x).args(1, sa);
+      e.threads(S3(H, T), S3(256));
+    }
+    // Image rows (lane mm, 28 Nov): after the token embeddings' norm / scale, which image features bypass (mlx_vlm
+    // Muse Glimmer and Gemma-4 merge features into the normed / scaled embeddings). Qwen applies neither: same bits.
+    if (io.any_ext) {
+      e.k("embed_ext").buf(0, io.ext).buf(1, io.xin).buf(4, x).args(5, ea);
       e.threads(S3(H, T), S3(256));
     }
     GdnArgs ga{S, cfg.lhk, cfg.lhv, cfg.ldk, cfg.ldv, cfg.conv_dim(), cfg.gdn_proj(), cfg.eps, verify ? 1 : 0, cfg.qwen4};

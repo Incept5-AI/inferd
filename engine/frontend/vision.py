@@ -328,6 +328,76 @@ class DeepseekVision:
         return tokens.tolist(), np.array(emb.view(mx.uint16)).astype("<u2").tobytes(), None, 0
 
 
+def _as_image_parts(messages):
+    """Image parts as {"type": "image"} (templates such as Muse Glimmer's emit their placeholder only for that type)."""
+    out = []
+    for m in messages:
+        c = m.get("content")
+        if isinstance(c, list):
+            c = [{"type": "image"} if p.get("type") in ("image_url", "image") else p for p in c]
+            m = {**m, "content": c}
+        out.append(m)
+    return out
+
+
+class GlimmerVision:
+    """Muse Glimmer (mlx_vlm models/muse_glimmer): vision_tower -> vision_adapter -> vision_projection -> scaleless
+    RMS norm, run from mlx_vlm's own Model loaded lazily (only the vision weights are ever evaluated). The template's
+    single `<|patch|>` per image becomes <|image_start|> + n x <|patch|> + <|image_end|>; only the patch rows carry
+    features (ids >= vocab); start / end stay ordinary tokens. 1-D positions. The features bypass the embedding's
+    scaleless norm (the engine applies embed_ext after it)."""
+    needs_render = True
+
+    def __init__(self, model_dir, encode):
+        from pathlib import Path
+        from mlx_vlm.utils import load_model
+        importlib.import_module("mlx_vlm.models.muse_glimmer")  # installs its processor behind AutoProcessor
+        raw = json.load(open(f"{model_dir}/config.json"))
+        if not _tower_keys(model_dir, ("vision_tower.", "model.vision_tower.")):
+            raise ValueError("this checkpoint has no vision tower; images are not supported")
+        self.encode = encode
+        self.model = load_model(Path(model_dir), lazy=True)
+        self.proc = AutoProcessor.from_pretrained(model_dir)
+        tk = self.proc.tokenizer
+        self.patch = tk.convert_tokens_to_ids(self.proc.image_token)
+        self.start = tk.convert_tokens_to_ids(self.proc.image_start_token)
+        self.end = tk.convert_tokens_to_ids(self.proc.image_end_token)
+        self.merge = self.proc.image_processor.merge_size ** 2
+        self.vocab = raw.get("text_config", raw)["vocab_size"]
+        try:
+            ip = self.proc.image_processor.to_dict()
+        except Exception:
+            ip = {k: v for k, v in vars(self.proc.image_processor).items() if not k.startswith("_")}
+        self.prep_digest = hashlib.sha256(json.dumps({"processor": ip, "vision": raw.get("vision_config"),
+                                                      "vocab": self.vocab, "type": "muse_glimmer"},
+                                                     sort_keys=True, default=str).encode()).digest()
+
+    def prepare(self, messages, tools=None, render=None, **template_kw):
+        budget = Budget()
+        images = _collect_images(messages, budget)
+        ids = self.encode(render(_as_image_parts(messages)))
+        if sum(t == self.patch for t in ids) != len(images):
+            raise ValueError(f"the prompt has {sum(t == self.patch for t in ids)} image placeholders for {len(images)} images")
+        if not images:
+            return list(ids), b"", None, 0
+        enc = self.proc.image_processor(images=images)
+        grids = np.asarray(enc["image_grid_thw"])
+        feats = self.model._encode_image(mx.array(np.asarray(enc["pixel_values"])), image_grid_thw=mx.array(grids))
+        feats = feats.astype(mx.bfloat16)
+        mx.eval(feats)
+        tokens, k, row = [], 0, 0
+        for t in ids:
+            if t != self.patch:
+                tokens.append(t); continue
+            n = int(np.prod(grids[k])) // self.merge
+            keys = image_keys(image_identity(images[k], grids[k], self.prep_digest), n, self.vocab)
+            tokens += [self.start] + keys + [self.end]
+            k += 1; row += n
+        if row != feats.shape[0]:
+            raise ValueError(f"{feats.shape[0]} image features for {row} image tokens")
+        return tokens, np.array(feats.view(mx.uint16)).astype("<u2").tobytes(), None, 0
+
+
 def load_vision(model_dir, encode=None):
     """The image adapter for this checkpoint, or ValueError naming why images are not supported."""
     raw = json.load(open(f"{model_dir}/config.json"))
@@ -340,4 +410,6 @@ def load_vision(model_dir, encode=None):
         return Vision(model_dir)
     if mt == "deepseek_v41":
         return DeepseekVision(model_dir, encode)
+    if mt.startswith("muse_glimmer"):
+        return GlimmerVision(model_dir, encode)
     raise ValueError(f"images are not supported for {mt} checkpoints yet")
