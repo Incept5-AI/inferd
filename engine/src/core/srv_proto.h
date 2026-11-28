@@ -188,6 +188,9 @@ struct Bounds {
   size_t max_line = SIZE_MAX;
   size_t max_inbox = SIZE_MAX;
   std::function<bool(const std::string&, In&)> prep;
+  // tap(eof): an observer for host tests (tools/schedloop_test: lockstep with the reader). The reader calls it under the
+  // inbox lock after it queued lines (false) and when the input ended (true). No server sets it.
+  std::function<void(bool)> tap;
 };
 
 // One client (S2; S7: server.mm's input bounds): the socket made non-blocking, a reader thread (read_lines under
@@ -240,10 +243,12 @@ struct Conn {
                    std::lock_guard<std::mutex> lk(mu);
                    for (auto& l : got) lines.push_back(std::move(l));
                    got.clear();
+                   if (b.tap) b.tap(false);
                    cv.notify_one();
                  });
       std::lock_guard<std::mutex> lk(mu);
       eof = true;
+      if (b.tap) b.tap(true);
       cv.notify_one();
     });
   }
@@ -265,6 +270,7 @@ struct Conn {
       }
       inbox_bytes += m.bytes;
       lines.push_back(std::move(m));
+      if (b.tap) b.tap(false);
     }
     cv.notify_one();
   }

@@ -31,6 +31,7 @@
 #include <vector>
 
 #include "core/scheduler.h"
+#include "stub_model.h"  // the stub backend and model (shared with schedloop_test)
 
 static int fails = 0, total = 0;
 #define CHECK(c, ...) do { total++; if (!(c)) { fails++; printf("FAIL (line %d): ", __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
@@ -43,115 +44,16 @@ static std::map<int, std::vector<int>> g_scripts;                   // key -> to
 static int tok(int key, int p) { return key * kKeySpan + 1 + (p * 131 + key * 7919) % 250; }
 static void extend(std::vector<int>& v, int key, int upto) { for (int p = (int)v.size(); p < upto; p++) v.push_back(tok(key, p)); }
 
-// ---- stub backend ----
-struct StubRec final : ops::StepRecorder {
-  std::vector<std::function<void()>> ops;
-  void run() { for (auto& f : ops) f(); ops.clear(); }
-  void end_pass() override {}
-  void flush() override { run(); }
-  void wait_flushed() override {}
-  void submit() override { run(); }
-  void wait() override {}
-  std::string error() override { return ""; }
-  double gpu_ms() const override { return 0; }
-  void report_parts(FILE*) const override {}
-};
-struct StubBackend final : ops::Backend {
-  ops::Formats f;
-  const char* name() const override { return "stub"; }
-  ops::Buffer alloc(size_t, ops::Usage) override { return {}; }
-  void release(ops::Buffer&) override {}
-  void upload(const ops::Buffer&, size_t, const void*, size_t) override {}
-  ops::MemInfo mem() const override { return {}; }
-  const ops::Formats& formats() const override { return f; }
-  core::DeviceCaps caps() const override { return {}; }
-  std::unique_ptr<ops::StepRecorder> begin_step() override { return std::make_unique<StubRec>(); }
-};
-struct StubHooks final : StepHooks {
-  int split() const override { return 0; }
-  void set_split(int) override {}
-  void set_no_split(bool) override {}
-  int ane_rows(int) const override { return 0; }
-};
-
-// ---- stub model ----
-struct StubModel final : Model {
-  core::Capacity cap;
-  core::CacheLayout L;
-  StubHooks hk;
-  std::vector<std::vector<int>> state;  // per slot: the tokens folded into it
-  core::StepHost h;                     // the planned step (copied at set_batch)
-  std::vector<uint16_t> logits;
-  std::vector<size_t> hot;  // the logits set to 1.0 last step (cleared instead of zeroing rows x vocab every step)
-  std::vector<int> pred, out_base, commit, emit;
-  std::string err;
-  StubModel(int slots, int blocks, int max_seqs = 8) {
-    cap.max_tokens = 4096, cap.max_seqs = max_seqs, cap.n_slots = slots, cap.n_blocks = blocks, cap.max_blocks = 128;
-    state.resize(slots);
-    core::CacheSpec kv;
-    kv.name = "L0.k", kv.pool = 0, kv.row_elems = 8;
-    L.specs.push_back(kv);
-    core::CacheSpec st;  // recurrent state: the model is not stateless, so resumes need a snapshot slot
-    st.kind = core::CacheKind::SlotRecurrent, st.name = "gdn0.ssm", st.per_slot = 64;
-    L.specs.push_back(st);
-  }
-  core::ModelInfo info() const override { core::ModelInfo i; i.family = "qwen35"; i.vocab = kVocab; i.hidden = 16; return i; }
-  const core::CacheLayout& layout() const override { return L; }
-  void block_regions(int, const core::RegionFn&) override {}
-  void slot_regions(int, const core::RegionFn&) override {}
-  core::DeviceCaps caps() const override { return {}; }
-  core::Capacity capacity() const override { return cap; }
-  size_t slot_bytes() const override { return L.slot_bytes(); }
-  void alloc_kv(int) override {}
-  void copy_slot(ops::StepRecorder& r, int src, int dst) override {
-    static_cast<StubRec&>(r).ops.push_back([this, src, dst] { state[dst] = state[src]; });
-  }
-  void zero_slot(ops::StepRecorder& r, int s) override { static_cast<StubRec&>(r).ops.push_back([this, s] { state[s].clear(); }); }
-  void copy_page(ops::StepRecorder&, int, int) override {}
-  void enable_spec(const std::vector<int>&, int, int) override {}
-  void set_verify(bool) override {}
-  core::SpecCaps spec_caps() const override { core::SpecCaps c; c.max_out = 1024; return c; }
-  // Plan: one output row per sequence (no drafter), whose argmax is the script's next token.
-  int set_batch(const core::StepHost& sh) override {
-    h = sh;
-    const int S = h.S(), n_out = (int)h.logit_rows.size();
-    if (logits.size() < (size_t)n_out * kVocab) logits.resize((size_t)n_out * kVocab, 0);
-    for (size_t ix : hot) logits[ix] = 0;
-    hot.clear();
-    pred.assign(n_out, 0), out_base.assign(S, 0), commit.assign(S, 0), emit.assign((size_t)S * kMaxBlock, 0);
-    for (int o = 0; o < n_out; o++) {
-      const int r = h.logit_rows[o], t = h.tokens[r], p = h.row_pos[r];
-      out_base[h.row_seq[r]] = o;
-      auto it = g_scripts.find(t / kKeySpan);
-      int next = kStop;
-      if (it == g_scripts.end() || p >= (int)it->second.size() || it->second[p] != t) err = "row token not in its script";
-      else if (p + 1 < (int)it->second.size()) next = it->second[p + 1];
-      pred[o] = next;
-      logits[(size_t)o * kVocab + next] = 0x3F80;  // bf16 1.0; every other logit 0
-      hot.push_back((size_t)o * kVocab + next);
-    }
-    return h.T();
-  }
-  void set_tree(int, int, const Tree&) override {}
-  void encode_step(ops::StepRecorder& r, int, int) override {
-    static_cast<StubRec&>(r).ops.push_back([this, hh = h] {
-      for (int j = 0; j < hh.S(); j++) {
-        auto& st = state[hh.seq_slot[j]];
-        if ((int)st.size() != hh.seq_ctx0[j] && err.empty())
-          err = "slot " + std::to_string(hh.seq_slot[j]) + " holds " + std::to_string(st.size()) + " tokens, step starts at " +
-                std::to_string(hh.seq_ctx0[j]);
-        st.insert(st.end(), hh.toks(j), hh.toks(j) + hh.n(j));
-      }
-    });
-  }
-  core::StepResult result(int T, int S) const override {
-    core::StepResult r;
-    r.T = T, r.S = S, r.n_out = (int)pred.size(), r.vocab = kVocab;
-    r.pred = pred.data(), r.out_base = out_base.data(), r.commit = commit.data();
-    r.emit = const_cast<int*>(emit.data()), r.logits = logits.data();
-    return r;
-  }
-  StepHooks& hooks() override { return hk; }
+// ---- stub backend and model (tools/stub_model.h): the model's next token is the script's ----
+static int script_next(int t, int p, std::string& err) {
+  auto it = g_scripts.find(t / kKeySpan);
+  int next = kStop;
+  if (it == g_scripts.end() || p >= (int)it->second.size() || it->second[p] != t) err = "row token not in its script";
+  else if (p + 1 < (int)it->second.size()) next = it->second[p + 1];
+  return next;
+}
+struct ScriptModel final : StubModel {
+  ScriptModel(int slots, int blocks, int max_seqs = 8) : StubModel(slots, blocks, max_seqs, kVocab, script_next) {}
 };
 
 // ---- helpers over the real Scheduler ----
@@ -241,7 +143,7 @@ static int scenario(int keep_gap, bool exact, int slots, bool with_c, int tail =
          exact ? "" : std::to_string(kTrimmedHere).c_str(), e_a);
   if (tail) printf("   tail_trim: the last %d tokens of A's reply are whitespace (SNAP_TAIL=%s)\n", tail,
                    knob::raw(KN::SNAP_TAIL) ? knob::raw(KN::SNAP_TAIL) : "default");
-  StubModel m(slots, 256);
+  ScriptModel m(slots, 256);
   StubBackend be;
   Scheduler sc(m, be, /*max_running=*/4, /*step_tokens=*/512);
   if (tail) {
@@ -329,7 +231,7 @@ static FleetResult fleet(int n, int snaps, int rounds, int step_tokens, const ch
          label, n, n, snaps, step_tokens, rounds, late, late_steps);
   g_prime_mode = knob::i(KN::FLEET_PRIME, 0);
   if (knob::raw(KN::FLEET_SNAP_GEN)) setenv("SNAP_GEN", knob::raw(KN::FLEET_SNAP_GEN), 1);
-  StubModel m(n + snaps, 16384, n);
+  ScriptModel m(n + snaps, 16384, n);
   StubBackend be;
   Scheduler sc(m, be, /*max_running=*/n, step_tokens);
   if (g_tail_neutral) {
@@ -407,7 +309,7 @@ static FleetResult fleet(int n, int snaps, int rounds, int step_tokens, const ch
 static FleetResult fleet_tail(int n, int snaps, int rounds, int step_tokens, const char* label) {
   printf("\n== fleet_tail %s: %d agents, %d running + %d snapshot slots, step %d tokens, %d follow-up rounds, SNAP_TAIL=%s ==\n",
          label, n, n, snaps, step_tokens, rounds, knob::raw(KN::SNAP_TAIL) ? knob::raw(KN::SNAP_TAIL) : "default");
-  StubModel m(n + snaps, 16384, n);
+  ScriptModel m(n + snaps, 16384, n);
   StubBackend be;
   Scheduler sc(m, be, /*max_running=*/n, step_tokens);
   sc.tail_class.assign(kVocab, 0);
@@ -497,7 +399,7 @@ static int async_tight(bool async, unsigned long long& waits, unsigned long long
   printf("\n== SPILL_ASYNC=%d, %d KV blocks, max_running 1, 4 agents x (1,290 + 200) tokens, SSD tier in %s ==\n", (int)async, blocks, dir);
   int ok = 0;
   {
-    StubModel m(4, blocks);
+    ScriptModel m(4, blocks);
     StubBackend be;
     Scheduler sc(m, be, /*max_running=*/1, /*step_tokens=*/512);
     SpillTier tier(m, nullptr, dir, 1.0);
