@@ -143,7 +143,7 @@ int main(int argc, char** argv) {
     return 0;
   }
   if (cmd == "tucmp") {
-    // ink_test tucmp MODEL [T=8] (run with INK_TU=1: the route's scratch is allocated at construction): INK_TU's expert route vs ink_ggv on random bf16 inputs of T rows (random distinct
+    // ink_test tucmp MODEL [T=8]: INK_TU's expert route vs ink_ggv on random bf16 inputs of T rows (random distinct
     // experts per row), layers 0 (NVFP4) and 20 (MXFP8): the w13 outputs (bf16 ulps, matched through inv) and the
     // combined f32 outputs (max relative difference).
     const int T = argc > 3 ? atoi(argv[3]) : 8, K = 8;
