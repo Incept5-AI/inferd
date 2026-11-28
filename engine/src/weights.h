@@ -85,7 +85,7 @@ struct Checkpoint {
     for (auto& [k, ti] : c->inner->t) { all += ti.nbytes; if (ti.dtype == "BF16" && ti.shape.size() == 2) conv += ti.nbytes; }
     if (gguf) all /= 3;  // a GGUF reads ~4-5 bits a value where the bf16 view counts 16
     // estimate: reads at 2.5 GB/s (the SanDisk studio volume) + quantising at ~1 GiB/s of bf16 (results/loaders-2026-11-28)
-    const double est = all / 2.5e9 + conv / 1073741824.0;
+    const double est = all / 2.5e9 + conv / 1073741824.0 / (qb == 8 ? 0.83 : 1.1);  // measured rates (load_plan)
     if (mode == 1 || est > knob::strictf(KN::LOAD_BUDGET_S)) {
       if (!c->cache_begin(root)) fprintf(stderr, "load: %s\n", c->cache_note.c_str());
     }

@@ -9,6 +9,7 @@
 // Every dequantiser computes in fp32 in the reference's operation order (build with -ffp-contract=off semantics: the
 // code writes each product and difference as its own statement), so its floats equal gguf-py's.
 #pragma once
+#include <dispatch/dispatch.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/stat.h>
@@ -384,7 +385,15 @@ struct GgufSource : TensorSource {
     std::vector<uint8_t> raw((size_t)nr * rb);
     if (!SafetensorsSource::pread_all(fd, raw.data(), raw.size(), raw_off.at(name) + (size_t)r0 * rb)) { perror("pread"); exit(1); }
     std::vector<float> out((size_t)nr * K);
-    gguf::dequant(ty, raw.data(), out.size(), out.data());
+    // rows in parallel (each row is whole blocks): the dequantisers are per block, so the bytes do not depend on it
+    const int64_t per = std::max<int64_t>(1, (1 << 20) / std::max<int64_t>(K, 1)), nch = (nr + per - 1) / per;
+    const uint8_t* rp = raw.data();
+    float* op = out.data();
+    const int64_t KK = K;
+    dispatch_apply((size_t)nch, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t c) {
+      const int64_t r0 = (int64_t)c * per, n = std::min(per, nr - r0);
+      gguf::dequant(ty, rp + (size_t)r0 * rb, (size_t)n * KK, op + (size_t)r0 * KK);
+    });
     return out;
   }
   void read(const TensorInfo& ti, void* dst) const override {

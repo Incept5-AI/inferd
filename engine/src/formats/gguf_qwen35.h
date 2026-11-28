@@ -145,7 +145,7 @@ struct GgufQwen35Source : TensorSource {
       for (int64_t r0 = 0; r0 < rows; r0 += chunk) {
         const int64_t nr = std::min(chunk, rows - r0);
         auto f = g->dequant_rows(mp.src, r0, nr);
-        for (size_t i = 0; i < f.size(); i++) o[(size_t)r0 * K + i] = f_bf16(f[i]);
+        to_bf16(f.data(), o + (size_t)r0 * K, f.size());
       }
       return;
     }
@@ -176,7 +176,14 @@ struct GgufQwen35Source : TensorSource {
         break;
       default: break;
     }
-    for (size_t i = 0; i < y.size(); i++) o[i] = f_bf16(y[i]);
+    to_bf16(y.data(), o, y.size());
+  }
+  static void to_bf16(const float* f, uint16_t* o, size_t n) {  // parallel; one rounding a value either way
+    const size_t per = 1 << 20, nch = (n + per - 1) / per;
+    dispatch_apply(nch, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t c) {
+      const size_t a = c * per, b = std::min(n, a + per);
+      for (size_t i = a; i < b; i++) o[i] = f_bf16(f[i]);
+    });
   }
   std::string id() const override { return g->id(); }
   std::string kind() const override { return "gguf-qwen35"; }

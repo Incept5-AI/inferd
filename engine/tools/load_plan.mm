@@ -84,6 +84,7 @@ int main(int argc, char** argv) {
   std::vector<Row> rows = {{gg ? "bf16" : "keep", 0, gg ? "GGUF dequantised to bf16 (one rounding a value; llama.cpp computes in fp32)" : quantised ? "exact (the checkpoint's own format)" : "exact (bf16)"}};
   if (bf16_lin) { rows.push_back({"a8", 8, gg ? "LOSSY: GGUF -> bf16 -> MLX 8-bit" : "LOSSY vs bf16 (MLX 8-bit rule)"}); rows.push_back({"a4", 4, gg ? "LOSSY: GGUF -> bf16 -> MLX 4-bit" : "LOSSY vs bf16 (== mlx-community 4-bit bytes)"}); }
   printf("\n  %-6s %9s %9s %9s %9s %5s %14s %14s  %s\n", "--quant", "weights", "cold(s)", "convert", "cached(s)", "fits", "KV exact tok", "KV fast tok", "exactness");
+  std::vector<std::string> notes;
   for (auto& r : rows) {
     const double wb = r.bits ? (other + quantised + (double)lin_rows_k * r.bits / 8 + (double)lin_rows_k / 64 * 4) / G : file_bytes / G;
     // measured 28 Nov (mini-m5-pro, 27B GGUF -> MLX, results/loaders-2026-11-28 s4m): 50.1 GiB of bf16 converted in 45 s
@@ -100,7 +101,12 @@ int main(int argc, char** argv) {
     snprintf(ex, sizeof ex, "%.0fk (%.0fx16k)", tx / 1000, tx / 16384);
     snprintf(fa, sizeof fa, "%.0fk (%.0fx16k)", tf / 1000, tf / 16384);
     printf("  %-6s %7.1f G %9.0f %9.0f %9.0f %5s %14s %14s  %s\n", r.q, wb, start, conv, cached, kv > 0 ? "yes" : "NO", kv > 0 ? ex : "-", kv > 0 ? fa : "-", r.exact);
+    if (cached < start)
+      notes.push_back(std::string("--quant ") + r.q + ": the first start converts (~" + std::to_string((int)(start + 0.5)) +
+                      " s, over the " + std::to_string((int)budget_s) + " s budget) and writes the conversion cache; later starts ~" +
+                      std::to_string((int)(cached + 0.5)) + " s from it (LOAD_CACHE=auto)");
   }
+  for (auto& n : notes) printf("  %s\n", n.c_str());
   printf("\n  state per slot %.2f MiB (x %d agents + %d snapshots); KV per 32-token block %.2f MiB exact / %.2f MiB fast (KV8)\n",
          slot * 1024, run_n, run_s, lx.block_bytes() / 1048576.0, lf.block_bytes() / 1048576.0);
   printf("  start: run.sh start --model %s [--quant <row>] [--preset exact|fast]; a LOSSY row is never a preset default\n", dir.c_str());
