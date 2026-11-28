@@ -97,7 +97,7 @@ int main(int argc, char** argv) {
       e.destroy = [](srv::Stream* s) { delete static_cast<Req*>(s); };
       e.fed = [](const srv::Stream& s) { return (int)static_cast<const Req&>(s).fed.size(); };
       e.next = [](srv::Stream& s, int t) { static_cast<Req&>(s).next = t; };
-      e.admit = [&](srv::Stream& st) {
+      e.admit = [&](srv::Stream& st, const srv::Tok&) {  // a slot is always free (max_running slots)
         Req* r = &static_cast<Req&>(st);
         // The free slot that gives the most reusable rows; between equals (usually: none) the least recently
         // released one, never-used slots first, so a request with nothing to reuse does not evict the newest
@@ -136,6 +136,7 @@ int main(int argc, char** argv) {
           }
         }
         if (keep) pfx_reqs++, pfx_toks += keep;
+        return true;
       };
       e.round = [&](std::vector<srv::Stream*>& streams, const srv::Tok& tok) {
         // One pool per round (IDEAS #98): MTLBuffer.contents retain-autoreleases and a step's command buffers retain
