@@ -296,6 +296,54 @@ static int direct_read_cases() {
   return fails;
 }
 
+// Name maps and the content id (P17): an HF-named checkpoint indexes under the canonical (MLX) names; a dropped
+// prefix is left out; two source names that map to one canonical name are refused; the id is stable across opens and
+// changes with any header byte.
+static int name_map_cases() {
+  int fails = 0;
+  auto check = [&](bool ok, const char* what) { fails += !ok; printf("%s %s\n", ok ? "ok  " : "FAIL", what); };
+  formats::NameMap m = formats::NameMap::hf_qwen35();
+  check(m.canonical("model.language_model.layers.3.self_attn.q_proj.weight") == "language_model.model.layers.3.self_attn.q_proj.weight", "hf name: layer tensor");
+  check(m.canonical("lm_head.weight") == "language_model.lm_head.weight", "hf name: head");
+  check(m.canonical("mtp.fc.weight") == "mtp.fc.weight", "hf name: mtp unchanged");
+  check(formats::NameMap::mlx().canonical("model.language_model.x") == "model.language_model.x", "mlx map is the identity");
+  std::string d = tmp_dir();
+  write_ckpt(d, "{}", {{"model.language_model.norm.weight", "BF16", {8}}, {"lm_head.weight", "BF16", {4, 8}},
+                       {"model.visual.patch.weight", "BF16", {2}}});
+  std::string id1;
+  {
+    formats::NameMap md = m;
+    md.drop = {"model.visual."};
+    Checkpoint ck(d, md);
+    check(ck.has("language_model.model.norm.weight") && ck.has("language_model.lm_head.weight") && ck.t.size() == 2,
+          "hf checkpoint indexes under canonical names, vision dropped");
+    std::vector<uint16_t> v(8, 0);
+    ck.read_into(ck.info("language_model.model.norm.weight"), v.data(), 16);
+    check(v[0] == 0x1111 && v[7] == 0x1111, "renamed tensor reads its bytes");
+    id1 = ck.src->id();
+    Checkpoint ck2(d, md);
+    check(id1 == ck2.src->id() && id1.size() == 64, "content id stable");
+    Checkpoint ck3(d);
+    check(ck3.src->id() == id1, "content id independent of the name map");
+  }
+  write_ckpt(d, "{}", {{"model.language_model.norm.weight", "BF16", {8}}, {"lm_head.weight", "BF16", {4, 9}}});
+  {
+    Checkpoint ck(d, m);
+    check(ck.src->id() != id1, "content id changes with the header");
+  }
+  // collision: the canonical name exists in the source and a rule maps another tensor onto it
+  write_ckpt(d, "{}", {{"lm_head.weight", "BF16", {2}}, {"language_model.lm_head.weight", "BF16", {2}}});
+  fflush(stdout);
+  pid_t pid = fork();
+  if (pid == 0) { freopen("/dev/null", "w", stderr); Checkpoint ck(d, m); _exit(0); }
+  int st = 0;
+  waitpid(pid, &st, 0);
+  check(WIFEXITED(st) && WEXITSTATUS(st) == 1, "two source names on one canonical name refused");
+  system(("rm -rf " + d).c_str());
+  printf("weights_test names: %s\n", fails ? "FAIL" : "ok");
+  return fails;
+}
+
 // --hash: see the header. Weights are filled on the CPU or by command buffers the constructor waits for (the W4A8
 // flip, tile-major repacks), so the contents are final when it returns.
 static int hash_model(const std::string& dir, const char* out_path, const char* argv0) {
@@ -412,5 +460,6 @@ int main(int argc, char** argv) {
   printf("weights_test: %zu/%zu passed\n", cases.size() - fails, cases.size());
   fails += loader_cases();
   fails += direct_read_cases();
+  fails += name_map_cases();
   return fails != 0;
 }
