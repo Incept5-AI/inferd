@@ -173,19 +173,17 @@ int main(int argc, char** argv) {
       std::condition_variable in_cv;
       std::deque<std::string> in_lines;
       bool in_eof = false;
-      std::thread in_thr([&, fd] {
-        std::string buf;
-        char b[1 << 16];
-        for (;;) {
-          ssize_t n = recv(fd, b, sizeof b, 0);
-          if (n < 0 && errno == EINTR) continue;
-          if (n <= 0) break;
-          buf.append(b, n);
-          std::lock_guard<std::mutex> lk(in_mu);
-          bool any = false;
-          for (size_t nl; (nl = buf.find('\n')) != std::string::npos;) { in_lines.push_back(buf.substr(0, nl)); buf.erase(0, nl + 1); any = true; }
-          if (any) in_cv.notify_one();
-        }
+      std::thread in_thr([&, fd] {  // the shared reader (src/core/srv_proto.h): a read's lines are handed over together
+        std::vector<std::string> got;
+        srv::read_lines(fd, SIZE_MAX, [&](const std::string& l) { got.push_back(l); return true; },
+                        [](const std::string&) {},
+                        [&] {
+                          if (got.empty()) return;
+                          std::lock_guard<std::mutex> lk(in_mu);
+                          for (auto& l : got) in_lines.push_back(std::move(l));
+                          got.clear();
+                          in_cv.notify_one();
+                        });
         std::lock_guard<std::mutex> lk(in_mu);
         in_eof = true;
         in_cv.notify_one();

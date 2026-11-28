@@ -205,16 +205,20 @@ int main(int argc, char** argv) {
       std::condition_variable in_cv;
       std::string in_shared;
       bool in_eof = false;
-      std::thread reader([&] {
-        char b[1 << 16];
-        for (;;) {
-          const ssize_t n = recv(fd, b, sizeof b, 0);
-          if (n < 0 && errno == EINTR) continue;
-          std::lock_guard<std::mutex> lk(in_mu);
-          if (n <= 0) { in_eof = true; in_cv.notify_one(); return; }
-          in_shared.append(b, (size_t)n);
-          if (memchr(b, '\n', (size_t)n)) in_cv.notify_one();
-        }
+      std::thread reader([&] {  // the shared reader (src/core/srv_proto.h): a read's whole lines are handed over together
+        std::string got;
+        srv::read_lines(fd, SIZE_MAX, [&](const std::string& l) { got += l; got += '\n'; return true; },
+                        [](const std::string&) {},
+                        [&] {
+                          if (got.empty()) return;
+                          std::lock_guard<std::mutex> lk(in_mu);
+                          in_shared += got;
+                          got.clear();
+                          in_cv.notify_one();
+                        });
+        std::lock_guard<std::mutex> lk(in_mu);
+        in_eof = true;
+        in_cv.notify_one();
       });
       std::deque<Req*> waiting;
       std::vector<Req*> running;

@@ -139,51 +139,16 @@ static bool handle_line(const std::string& line) {
   return true;
 }
 
-static void reader(int fd) {
-  std::string buf, tail;
-  bool skipping = false;  // discarding an oversized line; tail keeps its last bytes (the id)
-  char tmp[65536];
-  for (;;) {
-    ssize_t n = read(fd, tmp, sizeof tmp);  // the socket is non-blocking (flush_out): wait for input with poll
-    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
-      pollfd p{fd, POLLIN, 0};
-      poll(&p, 1, -1);
-      continue;
-    }
-    if (n <= 0) break;
-    for (size_t i = 0; i < (size_t)n;) {
-      const char* nl = (const char*)memchr(tmp + i, '\n', n - i);
-      const size_t end = nl ? nl - tmp : (size_t)n;
-      if (!skipping && buf.size() + (end - i) > max_line) {
-        skipping = true;
-        tail = buf.substr(buf.size() > 64 ? buf.size() - 64 : 0);
-        std::string().swap(buf);
-      }
-      if (skipping) {
-        tail.append(tmp + i, end - i);
-        if (tail.size() > 64) tail.erase(0, tail.size() - 64);
-      } else {
-        buf.append(tmp + i, end - i);
-      }
-      i = end;
-      if (!nl) break;
-      i++;
-      if (skipping) {
-        Msg r;
-        r.reject = "error: bad request: request line exceeds INFERD_MAX_LINE_MIB (" + std::to_string(max_line >> 20) + " MiB)";
-        r.reject_id = tail_id(tail);
-        fprintf(stderr, "inferd: discarded an oversized request line (id%llu)\n", (unsigned long long)r.reject_id);
-        push_msg(std::move(r));
-        skipping = false;
-        tail.clear();
-      } else {
-        const bool ok = handle_line(buf);
-        buf.clear();
-        if (!ok) goto done;
-      }
-    }
-  }
-done:
+static void reader(int fd) {  // the shared reader (src/core/srv_proto.h read_lines): R02 bounds, one Msg per line
+  srv::read_lines(fd, max_line, handle_line,
+                  [](const std::string& tail) {  // an oversized line, discarded as it streamed in
+                    Msg r;
+                    r.reject = "error: bad request: request line exceeds INFERD_MAX_LINE_MIB (" + std::to_string(max_line >> 20) + " MiB)";
+                    r.reject_id = tail_id(tail);
+                    fprintf(stderr, "inferd: discarded an oversized request line (id%llu)\n", (unsigned long long)r.reject_id);
+                    push_msg(std::move(r));
+                  },
+                  [] {});
   std::lock_guard<std::mutex> l(mu);
   client_gone = true;
   cv.notify_one();

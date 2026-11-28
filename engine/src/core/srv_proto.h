@@ -65,6 +65,56 @@ inline void for_lines(std::string& buf, F f) {
   }
 }
 
+// The reader every server's input thread runs (S2; tools/server.mm's R02 reader, generalised): reads fd until EOF or
+// an error and splits it into lines. A line longer than max_line bytes is discarded as it streams in (its last 64
+// bytes kept: on_oversize(tail) answers it, from the id the front end writes last); every other line, empty ones
+// included, goes to on_line, which returns false to stop reading (the client is dropped). on_batch() runs after each
+// read's bytes are split (servers that hand lines over per read deliver them there). The socket may be non-blocking:
+// EAGAIN / EINTR wait in poll.
+template <class OnLine, class OnOversize, class OnBatch>
+inline void read_lines(int fd, size_t max_line, OnLine&& on_line, OnOversize&& on_oversize, OnBatch&& on_batch) {
+  std::string buf, tail;
+  bool skipping = false;  // discarding an oversized line; tail keeps its last bytes (the id)
+  char tmp[65536];
+  for (;;) {
+    ssize_t n = read(fd, tmp, sizeof tmp);
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+      pollfd p{fd, POLLIN, 0};
+      poll(&p, 1, -1);
+      continue;
+    }
+    if (n <= 0) return;
+    for (size_t i = 0; i < (size_t)n;) {
+      const char* nl = (const char*)memchr(tmp + i, '\n', n - i);
+      const size_t end = nl ? nl - tmp : (size_t)n;
+      if (!skipping && buf.size() + (end - i) > max_line) {
+        skipping = true;
+        tail = buf.substr(buf.size() > 64 ? buf.size() - 64 : 0);
+        std::string().swap(buf);
+      }
+      if (skipping) {
+        tail.append(tmp + i, end - i);
+        if (tail.size() > 64) tail.erase(0, tail.size() - 64);
+      } else {
+        buf.append(tmp + i, end - i);
+      }
+      i = end;
+      if (!nl) break;
+      i++;
+      if (skipping) {
+        on_oversize(tail);
+        skipping = false;
+        tail.clear();
+      } else {
+        const bool ok = on_line(buf);
+        buf.clear();
+        if (!ok) return;
+      }
+    }
+    on_batch();
+  }
+}
+
 // ---- JSON strings and server.mm's typed fields (Codex review R03) ------------------------------------------------
 
 inline std::string jstr(const std::string& v) {
