@@ -57,7 +57,7 @@ struct DFlash2 : spec::BlockDrafter {
   size_t slot_ring_bytes() const { return (size_t)ring * Hkv * (ring8 ? D + 4 : D * 2); }  // one slot of one layer's K (or V) ring
   id<MTLComputePipelineState> rk(const char* name) { return g.pso_fc(name, {{30, ring8}}); }  // bytes allocated by the drafter (weights, context rings, scratch) and its rings
   // Inputs for the two phases
-  BufRef c_rows[2], c_pos[2], c_tseq[2], c_slot[2], b_tok, b_pos, b_tseq, b_start, b_len, b_spec, b_slot, b_vstart;
+  BufRef c_rows[3], c_pos[3], c_tseq[3], c_slot[3], b_tok, b_pos, b_tseq, b_start, b_len, b_spec, b_slot, b_vstart;
 
   // dflt: the widest block without DRAFT_BLOCK (kMaxBlock; MoE targets 8, see the Scheduler constructor)
   static int env_block(int dflt = kMaxBlock) { return std::clamp(knob::i(KN::DRAFT_BLOCK, dflt), 2, kMaxBlock); }
@@ -169,7 +169,8 @@ struct DFlash2 : spec::BlockDrafter {
       const int max_splits = (window + kMaxBlock - 1 + dchunk - 1) / dchunk;
       part = g.alloc((size_t)BT * Hkv * max_splits * 4 * (D + 2) * 4);  // sequences x row instance x splits x GQ
     }
-    for (int k = 0; k < 2; k++) {
+    // set 2: MID_SNAP=2's rows before mid-step snapshot points (Scheduler::step), beside set 0's opening append
+    for (int k = 0; k < (knob::i(KN::MID_SNAP) >= 2 ? 3 : 2); k++) {
       c_rows[k] = g.alloc(CT * 4);
       c_pos[k] = g.alloc(CT * 4);
       c_tseq[k] = g.alloc(CT * 4);
@@ -194,6 +195,7 @@ struct DFlash2 : spec::BlockDrafter {
   void encode_context(Enc& e, const std::vector<CtxRow>& rows, int set = 0) {
     int n = (int)rows.size();
     if (!n) return;
+    if (!c_rows[set].buf) { fprintf(stderr, "DFlash2: context set %d not allocated\n", set); abort(); }
     BufRef &cr = c_rows[set], &cp = c_pos[set], &ct = c_tseq[set], &cs = c_slot[set];
     for (int i = 0; i < n; i++) {
       cr.ptr<int>()[i] = rows[i].hcap_row;

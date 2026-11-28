@@ -338,7 +338,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `EVICT_BATCH` | bit-changing? | all | 64 | 64 | 64 | 64 | snapshots evicted per batch |
 | `FANOUT_MIN` | bit-changing? | all | 1024 | 1024 | 1024 | 1024 | shared tokens worth waiting for |
 | `SNAP_BRANCH_MIN` | bit-changing? | all | 256 | 256 | 256 | 256 | snapshot where a prompt branches (0 off) |
-| `MID_SNAP` | bit-changing? | all | 1 | 1 | 1 | 1 | lone prompt's end snapshot inside its last chunk (0 off) |
+| `MID_SNAP` | bit-changing? | all | 1 | 1 | 1 | 1 | prompt-end snapshot inside the chunk that runs past it: 1 a lone prompt, 2 any step (midsnap: mixed steps, MTP, bf16 state); 0 off |
 | `SNAP_GEN` | bit-changing? | all | 128 | 128 | 128 | 128 | decode snapshot interval (rounded down to KV blocks) |
 | `DSNAP_SPILL` | bit-changing? | all | 1* | 1* | 1* | 1* | 0: a decode snapshot dropped as redundant (a deeper snapshot on its unbranched chain) is not written to the SSD tier (q27-gap 25 Nov; host-only) [default: 0 under `exact` for a dense DFlash2 target (with SNAP_CAPTURE); 1 elsewhere] |
 | `SPILL_ASYNC` | same-bits | all | 1 | 1 | 1 | 1 | SSD tier: file writes on a writer thread (the state slot copied to host memory, KV blocks pinned until written; restores and drops wait for the writer). Host-only, same bits (q27-gap 25 Nov; default 1 since 28 Nov, user decision; 0 = synchronous writes) |

@@ -117,10 +117,12 @@ static Request req(uint64_t id, const std::vector<int>& prompt) {
   r.id = id, r.prompt = prompt, r.max_tokens = 2000, r.stop_ids = {kStop}, r.gen_snap = true;
   return r;
 }
+static unsigned long long g_steps = 0;  // scheduler steps run through run_to_idle / fleet's late steps
 static void run_to_idle(Scheduler& sc, StubModel& m, const char* where) {
   for (int n = 0; !sc.idle(); n++) {
     if (n > 100000) { CHECK(false, "%s: did not finish", where); return; }
     sc.step();
+    g_steps++;
     invariants(sc, m, where);
   }
 }
@@ -221,6 +223,7 @@ static int scenario(int keep_gap, bool exact, int slots, bool with_c, int tail =
 struct FleetResult {
   int misses = 0, followups = 0, worst_gap = 0, worst_reread = 0;
   unsigned long long drop_inner = 0, drop_leaf = 0, refused = 0, sig = 0, tail_short = 0, tail_refused = 0, tail_dropped = 0;
+  unsigned long long n_mid = 0, steps = 0;  // MID_SNAP=2: mid-step snapshots written; scheduler steps run
 };
 static bool g_tail_neutral = false;  // fleet(): every request tail_trim with a class table that marks no token it uses
 static int g_prime_mode = 0;  // 0: every prime reply 64 tokens (quick64); 1: 8-64 tokens (early finishers)
@@ -249,6 +252,7 @@ static FleetResult fleet(int n, int snaps, int rounds, int step_tokens, const ch
   std::vector<std::vector<int>> conv(n);  // agent i's conversation so far (prompt + reply of its last turn)
   std::vector<int> pe(n, 0);              // its last turn's prompt-end snapshot point
   FleetResult res;
+  const unsigned long long steps0 = g_steps;
   for (int k = 0; k <= rounds; k++) {
     std::vector<uint64_t> ids(n);
     std::vector<Request> reqs(n);
@@ -270,7 +274,7 @@ static FleetResult fleet(int n, int snaps, int rounds, int step_tokens, const ch
     // Studio 58 of 64 were admitted in one step and 5 the step after, once the 58 had taken their prompt-end snapshots).
     const int n_late = k > 0 ? late : 0;
     for (int i = 0; i < n - n_late; i++) sc.submit(reqs[i]);
-    for (int s = 0; s < late_steps && n_late; s++) { sc.step(); invariants(sc, m, label); }
+    for (int s = 0; s < late_steps && n_late; s++) { sc.step(); g_steps++; invariants(sc, m, label); }
     for (int i = n - n_late; i < n; i++) sc.submit(reqs[i]);
     run_to_idle(sc, m, label);
     int rmiss = 0, rworst = 0;
@@ -295,6 +299,7 @@ static FleetResult fleet(int n, int snaps, int rounds, int step_tokens, const ch
     res.misses += rmiss, res.worst_gap = std::max(res.worst_gap, rworst);
   }
   res.drop_inner = sc.adm_drop_slot, res.drop_leaf = sc.adm_drop_leaf, res.refused = sc.stat_snap_refused;
+  res.n_mid = m.n_mid, res.steps = g_steps - steps0;
   return res;
 }
 
@@ -504,6 +509,23 @@ int main() {
     FleetResult f = fleet(64, 128, 2, st, lab, knob::raw(KN::FLEET_VERBOSE) != nullptr, late);
     CHECK(f.misses == 0, "%s: %d of %d follow-ups missed their cached context (largest re-prefill %d)", lab, f.misses, f.followups, f.worst_gap);
   }
+  // MID_SNAP=2 (midsnap lane): prompt-end snapshots written mid-step in mixed steps (the stub writes the slot after the
+  // point's rows, as Qwen35 does). Every snapshot must still hold exactly its chain's tokens (invariants() after every
+  // step), no follow-up may miss, and resume points / replies must equal MID_SNAP=1's (sig), in fewer steps.
+  for (int st : {256, 1024})
+    for (int late : {0, 6}) {
+      char lab[80];
+      snprintf(lab, sizeof lab, "MID_SNAP=2, 64 agents, step %d, %d late", st, late);
+      FleetResult a = fleet(64, 128, 2, st, "MID_SNAP=1 reference", false, late);
+      setenv("MID_SNAP", "2", 1);
+      FleetResult b = fleet(64, 128, 2, st, lab, false, late);
+      unsetenv("MID_SNAP");
+      CHECK(b.misses == 0, "%s: %d of %d follow-ups missed", lab, b.misses, b.followups);
+      CHECK(b.n_mid > 0, "%s: no mid-step snapshot was written", lab);
+      CHECK(a.sig == b.sig, "%s: resume points / replies differ from MID_SNAP=1 (sig %llx vs %llx)", lab, b.sig, a.sig);
+      CHECK(b.steps < a.steps, "%s: %llu steps, MID_SNAP=1 %llu (expected fewer)", lab, b.steps, a.steps);
+      printf("  %s: %llu mid-step snapshots, %llu steps (MID_SNAP=1: %llu)\n", lab, b.n_mid, b.steps, a.steps);
+    }
   // The bug, reproduced: the old eviction rule (SNAP_KEEP_LIVE=0) loses late arrivals' chains.
   {
     setenv("SNAP_KEEP_LIVE", "0", 1);

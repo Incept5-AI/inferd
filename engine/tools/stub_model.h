@@ -57,6 +57,12 @@ struct StubModel : Model {
   std::vector<size_t> hot;  // the logits set to 1.0 last step (cleared instead of zeroing rows x vocab every step)
   std::vector<int> pred, out_base, commit, emit;
   std::string err;
+  // MID_SNAP=2 (midsnap lane): the stub writes slot dst after `row` of a sequence's rows, mid-step, as Qwen35 does
+  bool mid2 = knob::i(KN::MID_SNAP) >= 2;
+  std::vector<MidSnap> ms;
+  uint64_t n_mid = 0;  // mid-step snapshots written
+  bool mid_snap_ok(int, int rows, int row) const override { return mid2 && row >= 3 && row < rows; }
+  void set_mid_snaps(const MidSnap* v, int n) override { ms.assign(v, v + n); }
   StubModel(int slots, int blocks, int max_seqs, int vocab_, Predict predict_) : vocab(vocab_), predict(std::move(predict_)) {
     cap.max_tokens = 4096, cap.max_seqs = max_seqs, cap.n_slots = slots, cap.n_blocks = blocks, cap.max_blocks = 128;
     state.resize(slots);
@@ -87,6 +93,7 @@ struct StubModel : Model {
   int set_batch(const core::StepHost& sh) override {
     if (on_batch) on_batch();
     h = sh;
+    ms.clear();
     const int S = h.S(), n_out = (int)h.logit_rows.size();
     if (logits.size() < (size_t)n_out * vocab) logits.resize((size_t)n_out * vocab, 0);
     for (size_t ix : hot) logits[ix] = 0;
@@ -104,13 +111,23 @@ struct StubModel : Model {
   }
   void set_tree(int, int, const Tree&) override {}
   void encode_step(ops::StepRecorder& r, int, int) override {
-    static_cast<StubRec&>(r).ops.push_back([this, hh = h] {
+    static_cast<StubRec&>(r).ops.push_back([this, hh = h, mss = ms] {
       for (int j = 0; j < hh.S(); j++) {
         auto& st = state[hh.seq_slot[j]];
         if ((int)st.size() != hh.seq_ctx0[j] && err.empty())
           err = "slot " + std::to_string(hh.seq_slot[j]) + " holds " + std::to_string(st.size()) + " tokens, step starts at " +
                 std::to_string(hh.seq_ctx0[j]);
-        st.insert(st.end(), hh.toks(j), hh.toks(j) + hh.n(j));
+        int cut = 0, dst = -1;
+        for (auto& x : mss) if (x.seq == j) cut = x.row, dst = x.dst;
+        if (dst >= 0) {
+          if ((cut < 3 || cut >= hh.n(j) || hh.seq_spec[j]) && err.empty()) err = "mid-step snapshot outside its prefill chunk";
+          st.insert(st.end(), hh.toks(j), hh.toks(j) + cut);
+          state[dst] = st;
+          n_mid++;
+          st.insert(st.end(), hh.toks(j) + cut, hh.toks(j) + hh.n(j));
+        } else {
+          st.insert(st.end(), hh.toks(j), hh.toks(j) + hh.n(j));
+        }
       }
     });
   }
