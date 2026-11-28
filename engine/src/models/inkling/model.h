@@ -124,6 +124,7 @@ struct Inkling {
     return v;
   }();
   const int tu_bm = knob::i(KN::INK_TU_BM, 32) >= 64 ? 64 : 32;
+  const bool tu_plan = knob::on(KN::INK_TU_PLAN, true);
   BufRef tu_t, tu_c, tu_r;
   BufRef fin_b, logits, picks, rlog, apart, tblocks, srows, qp;
   BufRef gcat[3], dd3[3];  // loop gates: one scratch per q / k / v chain (they run side by side)
@@ -779,13 +780,19 @@ struct Inkling {
   // w13 -> gu [gate; up] and w2 -> ye in sorted order; ink_combine reads them back through inv.
   void moe_tu(Enc& e, const Layer& y, const BufRef& xm, const BufRef& idx, const BufRef& offs, const BufRef& perm,
               const BufRef& inv, const BufRef& gu, const BufRef& hh, const BufRef& ye, int R) {
-    struct { int R, E; } sa{R, cfg.E};
-    e.k("moe_sort").buf(0, idx).buf(1, offs).buf(2, perm).buf(3, inv).args(4, sa);
-    e.groups(MTLSizeMake(1, 1, 1), MTLSizeMake(1024, 1, 1));
     const int bm = tu_bm, mt = (R + bm - 1) / bm + std::min(cfg.E, R);
-    struct { int R, E, mt, k; } tp{R, cfg.E, mt, cfg.K};
-    e.k(bm == 32 ? "ink_tu_tiles_32" : "omg_tiles_64").buf(0, offs).buf(1, perm).buf(2, tu_t).buf(3, tu_c).buf(4, tu_r).args(5, tp);
-    e.groups(MTLSizeMake(1, 1, 1), MTLSizeMake(1024, 1, 1));
+    if (tu_plan && R <= 1024) {  // INK_TU_PLAN (default 1): sort + tile list in one deterministic dispatch
+      const int pa[4] = {R, cfg.E, bm, cfg.K};
+      e.k("ink_tu_plan").buf(0, idx).buf(1, perm).buf(2, inv).buf(3, tu_t).buf(4, tu_c).buf(5, tu_r).args(6, pa);
+      e.groups(MTLSizeMake(1, 1, 1), MTLSizeMake(1024, 1, 1));
+    } else {
+      struct { int R, E; } sa{R, cfg.E};
+      e.k("moe_sort").buf(0, idx).buf(1, offs).buf(2, perm).buf(3, inv).args(4, sa);
+      e.groups(MTLSizeMake(1, 1, 1), MTLSizeMake(1024, 1, 1));
+      struct { int R, E, mt, k; } tp{R, cfg.E, mt, cfg.K};
+      e.k(bm == 32 ? "ink_tu_tiles_32" : "omg_tiles_64").buf(0, offs).buf(1, perm).buf(2, tu_t).buf(3, tu_c).buf(4, tu_r).args(5, tp);
+      e.groups(MTLSizeMake(1, 1, 1), MTLSizeMake(1024, 1, 1));
+    }
     auto mm = [&](const Experts& W, const BufRef& A, const BufRef& C, bool map) {
       char nm[48];
       snprintf(nm, sizeof nm, "ink_tu_gqmm_b%d_bm%d%s", W.fp4 ? 4 : 8, bm, map ? "_m" : "");

@@ -172,3 +172,48 @@ INK_TU_MM(64, 4, false, "") INK_TU_MM(64, 4, true, "_m") INK_TU_MM(64, 8, false,
 // 32-row tile lists (omg_gather.metal instantiates 64 / 96 / 128)
 template [[host_name("ink_tu_tiles_32")]] [[kernel]] void omg_tiles<32>(const device int*, const device int*,
     device uint32_t*, device uint32_t*, device uint32_t*, constant int4&, uint, uint3, uint, uint);
+
+// ink_tu_plan: moe_sort + omg_tiles in one dispatch for a row-class part (R <= 1024 pairs, E <= 1024), deterministic:
+// sorted position of pair r = offs[expert] + (pairs before r with the same expert), so equal steps give equal lists.
+// Writes perm [R] (sorted -> pair), inv [R] (pair -> sorted), tiles (row_start, expert, rows, 0) expert-major in BM-row
+// tiles, tile_count[0], rmap [R] (sorted -> token row = pair / K). p = (R, E, BM, K). One threadgroup of 1024 threads.
+[[kernel]] void ink_tu_plan(const device int* idx [[buffer(0)]], device int* perm [[buffer(1)]], device int* inv [[buffer(2)]],
+                            device uint32_t* tiles [[buffer(3)]], device uint32_t* tile_count [[buffer(4)]],
+                            device uint32_t* rmap [[buffer(5)]], constant int4& p [[buffer(6)]],
+                            uint lid [[thread_index_in_threadgroup]]) {
+  threadgroup int cnt[1024];
+  threadgroup int offs[1024];
+  threadgroup int toff[1024];
+  threadgroup int ids[1024];
+  const int R = p.x, E = p.y, BM = p.z, K = p.w;
+  for (int e = int(lid); e < E; e += 1024) cnt[e] = 0;
+  for (int r = int(lid); r < R; r += 1024) ids[r] = idx[r];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  // per-expert counts: thread e counts its own expert (no atomics)
+  for (int e = int(lid); e < E; e += 1024) {
+    int c = 0;
+    for (int r = 0; r < R; r++) c += ids[r] == e;
+    cnt[e] = c;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (lid == 0) {
+    int s = 0, t = 0;
+    for (int e = 0; e < E; e++) { offs[e] = s; toff[e] = t; s += cnt[e]; t += (cnt[e] + BM - 1) / BM; }
+    tile_count[0] = uint32_t(t);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (int r = int(lid); r < R; r += 1024) {
+    const int e = ids[r];
+    int before = 0;
+    for (int j = 0; j < r; j++) before += ids[j] == e;
+    const int q = offs[e] + before;
+    perm[q] = r;
+    inv[r] = q;
+    rmap[q] = uint32_t(r / K);
+  }
+  for (int e = int(lid); e < E; e += 1024) {
+    const int c = cnt[e];
+    for (int j = 0; j * BM < c; j++)
+      *((device uint4*)tiles + toff[e] + j) = uint4(uint32_t(offs[e] + j * BM), uint32_t(e), uint32_t(min(BM, c - j * BM)), 0u);
+  }
+}
