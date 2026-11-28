@@ -160,6 +160,8 @@ INK_MV16("ink_mv16_m0", 0, 4)
 INK_MV16("ink_mv16_m2", 2, 4)
 INK_MV16("ink_mv16_r8_m0", 0, 8)
 INK_MV16("ink_mv16_r8_m2", 2, 8)
+INK_MV16("ink_mv16_r16_m0", 0, 16)  // 9-16 rows in one weight read (P2, 28 Nov: the 16-row verify budget)
+INK_MV16("ink_mv16_r16_m2", 2, 16)
 
 // ---- `fast` preset (INK_W8, an approximation): 8-bit copies of the bf16 attention projections / the head, quantized
 // at load (symmetric int8, one half scale per 64 weights of a row: w ~ s q). Same shape and per-row expression as
@@ -201,6 +203,8 @@ INK_MV8("ink_mv8_m0", 0, 4)
 INK_MV8("ink_mv8_m2", 2, 4)
 INK_MV8("ink_mv8_r8_m0", 0, 8)
 INK_MV8("ink_mv8_r8_m2", 2, 8)
+INK_MV8("ink_mv8_r16_m0", 0, 16)
+INK_MV8("ink_mv8_r16_m2", 2, 16)
 
 // ---- loop message gate (Inkling2LoopMessageGate), part 1: d[r] = Wd . [rms(h), rms(m)] (rank R, f32).
 kernel void ink_gate_down(device const float* H [[buffer(0)]], device const float* M [[buffer(1)]],

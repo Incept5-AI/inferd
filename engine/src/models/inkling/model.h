@@ -456,8 +456,11 @@ struct Inkling {
         return;
       }
       // 4 rows per threadgroup up to M 4, else 8 (one weight read per 8 rows; the same bits per row)
-      const int R = M <= 4 ? 4 : 8;
-      e.k(R == 4 ? (f32out ? "ink_mv16_m2" : "ink_mv16_m0") : (f32out ? "ink_mv16_r8_m2" : "ink_mv16_r8_m0"))
+      // R = 16 above 8 rows (P2, 28 Nov): a 9-16-row verify step read the weights twice at R = 8 (M5 Pro 8 decoders:
+      // 86.8 ms at 8 rows, 105.7 at 10), which priced every draft past the 8th row out. Same per-row bits (see the kernel).
+      const int R = M <= 4 ? 4 : M <= 8 || !r16 ? 8 : 16;
+      e.k(R == 4 ? (f32out ? "ink_mv16_m2" : "ink_mv16_m0") : R == 8 ? (f32out ? "ink_mv16_r8_m2" : "ink_mv16_r8_m0")
+                 : (f32out ? "ink_mv16_r16_m2" : "ink_mv16_r16_m0"))
           .buf(0, A).buf(1, W).buf(2, C).args(3, p);
       e.groups(MTLSizeMake((M + R - 1) / R, (N + 7) / 8, 1), MTLSizeMake(256, 1, 1));
     }
@@ -488,6 +491,8 @@ struct Inkling {
   // The default stays 8 on every chip: a lower threshold makes a reply depend on the number of decoders from fewer
   // of them (replies equal their alone runs up to INK_ROWK decoders). INK_ROWK=5 is the faster setting on the M5 Pro.
   int rowk = knob::i(KN::INK_ROWK, 8);  // not const: ink_test bench sweeps it
+  // INK_MV_R16 (default 1): 16 rows per threadgroup in the bf16 / 8-bit row kernels above 8 rows (same bits; 0 = 8)
+  const bool r16 = knob::on(KN::INK_MV_R16, true);
   bool dec_nax = knob::on(KN::INK_DEC_NAX, false);
   bool row_family() const { return Td >= 0 ? (rowk == 0 || Td <= rowk) : T <= 8; }
   void linc(Enc& e, const BufRef& A, const BufRef& W, const Layer::Q8& W8, const BufRef& C, int N, int K) {
@@ -520,8 +525,9 @@ struct Inkling {
   // lin with an 8-bit copy (ink_mv8): M <= 8 rows (or the head), 4 or 8 rows per threadgroup, every row alike.
   void lin8(Enc& e, const BufRef& A, const Layer::Q8& W, const BufRef& C, int M, int N, int K, bool f32out = false) {
     InkMv p{M, N, K, K, N};
-    const int R = M <= 4 ? 4 : 8;
-    e.k(R == 4 ? (f32out ? "ink_mv8_m2" : "ink_mv8_m0") : (f32out ? "ink_mv8_r8_m2" : "ink_mv8_r8_m0"))
+    const int R = M <= 4 ? 4 : M <= 8 || !r16 ? 8 : 16;
+    e.k(R == 4 ? (f32out ? "ink_mv8_m2" : "ink_mv8_m0") : R == 8 ? (f32out ? "ink_mv8_r8_m2" : "ink_mv8_r8_m0")
+               : (f32out ? "ink_mv8_r16_m2" : "ink_mv8_r16_m0"))
         .buf(0, A).buf(1, W.q).buf(2, C).args(3, p).buf(4, W.s);
     e.groups(MTLSizeMake((M + R - 1) / R, (N + 7) / 8, 1), MTLSizeMake(256, 1, 1));
   }
