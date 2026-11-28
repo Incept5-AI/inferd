@@ -123,7 +123,7 @@ struct Inkling {
     if (v) fprintf(stderr, "inkling: INK_TU=1: routed experts of row-class steps on the tensor units (exact weights; other bits than ink_ggv)\n");
     return v;
   }();
-  const int tu_bm = [] { const int v = knob::i(KN::INK_TU_BM, 32); return v >= 128 ? 128 : v >= 64 ? 64 : 32; }();
+  const int tu_bm = [] { const int v = knob::i(KN::INK_TU_BM, 64); return v >= 128 ? 128 : v >= 64 ? 64 : 32; }();  // 64: M5 Pro B=1 32.3 ms vs 34.6 (32), 34.2 (128)
   const bool tu_plan = knob::on(KN::INK_TU_PLAN, true);
   BufRef tu_t, tu_c, tu_r;
   BufRef fin_b, logits, picks, rlog, apart, tblocks, srows, qp;
