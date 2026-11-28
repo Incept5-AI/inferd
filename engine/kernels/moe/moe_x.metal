@@ -548,3 +548,182 @@ kernel void xmoe_dn2b(device const bfloat* act [[buffer(0)]], device const int* 
     device const bfloat*, device const bfloat*, device const uchar*, device const bfloat*, device const bfloat*,     \
     device bfloat*, constant MoeDnArgs&, uint2, uint);
 MDNB(4, 8, 8) MDNB(4, 8, 16) MDNB(4, 8, 32) MDNB(4, 4, 8) MDNB(4, 4, 16) MDNB(4, 4, 32)
+
+// ---- ROW_INV unique-expert path for 2..64-row steps (exactspec, 28 Nov 2026) ----
+// The chunked four-launch path re-read every routed expert once per 8-row chunk (gate/up) and once per row (down:
+// moe_dn2b reads each row's picks alone), 2.4x a 64-row verify step. Here every unique routed expert of the step is read
+// once for all the rows that picked it, and each row's sums keep moe_gu2f / moe_dn2b's expressions and order (this file
+// is strict), so a row's bits equal its one-row decode (fold + xmoe_dn2b) whatever rows share the step.
+// Plan (xmoe_planu), NM = T * k: plan[0] = unique count nu; plan[1 + u] = expert of slot u (pick order);
+// plan[1 + NM + u] = start of slot u's entries, plan[1 + NM + nu] = T * k; entries at plan[2 + 2 NM + i] = row << 8 | pick,
+// rows ascending within a slot.
+struct MoePlanUArgs { int E, k, stride, T, NM; };
+kernel void xmoe_planu(device const float* rlog [[buffer(0)]], device int* ridx [[buffer(1)]],
+                       device float* rw [[buffer(2)]], device float* rsg [[buffer(3)]], device int* plan [[buffer(4)]],
+                       constant MoePlanUArgs& p [[buffer(5)]], uint tid [[thread_index_in_threadgroup]],
+                       uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup int tidx[64 * 16];
+  threadgroup short mark[512];
+  threadgroup int cnt[64 * 16];
+  const int T = p.T, kk = p.k, NQ = T * kk, NM = p.NM;
+  for (int i = tid; i < p.E; i += 1024) mark[i] = -1;
+  for (int t = sg; t < T; t += 32) {  // routing of row t: xmoe_topk exactly as xmoe_plan / xmoe_gu2f
+    int idx[16];
+    float wt[16];
+    device const float* l = rlog + (size_t)t * p.stride;
+    xmoe_topk(l, p.E, kk, lane, idx, wt);
+    if (lane == 0) {
+      for (int j = 0; j < kk; j++) {
+        tidx[t * kk + j] = idx[j];
+        ridx[t * kk + j] = idx[j];
+        rw[t * kk + j] = wt[j];
+      }
+      rsg[t] = 1.f / (1.f + exp(-l[p.E]));
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+  if (tid != 0) return;
+  int nu = 0;
+  for (int q = 0; q < NQ; q++) {
+    const int e = tidx[q];
+    if (mark[e] < 0) { mark[e] = short(nu); plan[1 + nu] = e; cnt[nu] = 0; nu++; }
+    cnt[mark[e]]++;
+  }
+  int s = 0;
+  for (int u = 0; u < nu; u++) { plan[1 + NM + u] = s; const int c = cnt[u]; cnt[u] = s; s += c; }
+  plan[1 + NM + nu] = s;
+  for (int q = 0; q < NQ; q++) plan[2 + 2 * NM + cnt[mark[tidx[q]]]++] = (q / kk) << 8 | (q % kk);
+  plan[0] = nu;
+}
+
+// Gate/up SwiGLU: slot u < nu = unique routed expert (its entries in batches of 8 rows; the weights stay in cache), slot
+// NM = the shared expert for every row. act[(t * (k + 1) + j) * I + n], each value xmoe_gu2f's expression.
+// grid: threadgroups (I / 8, NM + 1), 256 threads.
+struct MoeGuUArgs { int k, I, K, xr, T, NM; };
+template <int EB, int SB>
+kernel void xmoe_gu2u(device const bfloat* x [[buffer(0)]], device const int* plan [[buffer(1)]],
+                      device const uchar* EW [[buffer(2)]], device const bfloat* ES [[buffer(3)]],
+                      device const bfloat* EBi [[buffer(4)]], device const uchar* SW [[buffer(5)]],
+                      device const bfloat* SS [[buffer(6)]], device const bfloat* SBi [[buffer(7)]],
+                      device bfloat* act [[buffer(8)]], constant MoeGuUArgs& p [[buffer(9)]],
+                      uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                      uint lane [[thread_index_in_simdgroup]]) {
+  const int u = tg.y, kk = p.k, I = p.I, K = p.K, G = K / 64, NM = p.NM;
+  const int n = tg.x * 8 + sg;
+  if (n >= I) return;
+  const bool shared = u == NM;
+  if (!shared && u >= plan[0]) return;
+  const int s0 = shared ? 0 : plan[1 + NM + u], cnt = shared ? p.T : plan[1 + NM + u + 1] - s0;
+  device const uchar* W = shared ? SW : EW;
+  device const bfloat* Sc = shared ? SS : ES;
+  device const bfloat* Bi = shared ? SBi : EBi;
+  const size_t rg = (shared ? 0 : (size_t)plan[1 + u] * 2 * I) + n, ru = rg + I;
+  device const uchar* wg = W + rg * K * (shared ? SB : EB) / 8;
+  device const uchar* wu = W + ru * K * (shared ? SB : EB) / 8;
+  for (int b0 = 0; b0 < cnt; b0 += 8) {
+    const int nb = min(8, cnt - b0);
+    int row[8], pk[8];
+    for (int i = 0; i < 8; i++) {
+      const int v = i < nb ? (shared ? ((b0 + i) << 8 | kk) : plan[2 + 2 * NM + s0 + b0 + i]) : 0;
+      row[i] = v >> 8;
+      pk[i] = v & 255;
+    }
+    float ag[8], au[8];
+    for (int i = 0; i < 8; i++) ag[i] = au[i] = 0;
+    for (int k = lane * 16; k < K; k += 512) {
+      for (int i = 0; i < 8; i++) {
+        if (i >= nb) break;
+        float xv[16];
+        const float sx = xld16(x + (size_t)row[i] * K + k, xv);
+        if (shared) {
+          ag[i] += float(Sc[rg * G + k / 64]) * xmoe_dot16<SB>(wg, k, xv, p.xr) + float(Bi[rg * G + k / 64]) * sx;
+          au[i] += float(Sc[ru * G + k / 64]) * xmoe_dot16<SB>(wu, k, xv, p.xr) + float(Bi[ru * G + k / 64]) * sx;
+        } else {
+          ag[i] += float(Sc[rg * G + k / 64]) * xmoe_dot16<EB>(wg, k, xv, 0) + float(Bi[rg * G + k / 64]) * sx;
+          au[i] += float(Sc[ru * G + k / 64]) * xmoe_dot16<EB>(wu, k, xv, 0) + float(Bi[ru * G + k / 64]) * sx;
+        }
+      }
+    }
+    for (int i = 0; i < 8; i++) {
+      if (i >= nb) break;
+      const float sg2 = simd_sum(ag[i]), su2 = simd_sum(au[i]);
+      if (lane == 0) {
+        const float g = float(bfloat(sg2)), uu = float(bfloat(su2));
+        act[((size_t)row[i] * (kk + 1) + pk[i]) * I + n] = bfloat(float(bfloat(g / (1.f + exp(-g)))) * uu);
+      }
+    }
+  }
+}
+#define MGUU(EB, SB) template [[host_name("xmoe_gu2u_" #EB "_" #SB)]] kernel void xmoe_gu2u<EB, SB>(device const bfloat*, \
+    device const int*, device const uchar*, device const bfloat*, device const bfloat*, device const uchar*,                \
+    device const bfloat*, device const bfloat*, device bfloat*, constant MoeGuUArgs&, uint2, uint, uint);
+MGUU(4, 8) MGUU(4, 4)
+
+// Down: each (entry, output h) dot exactly as xmoe_dn2b forms it (8-lane groups, lanes sub * 16 + 128 i, xor 4 / 2 / 1),
+// stored as bf16 in dout[(t * (k + 1) + j) * H + h]; slot NM = the shared expert of every row. grid (H / HB, NM + 1), 256.
+struct MoeDnUArgs { int k, I, H, xr, T, NM; };
+template <int EB, int SB, int HB>
+kernel void xmoe_dn2u(device const bfloat* act [[buffer(0)]], device const int* plan [[buffer(1)]],
+                      device const uchar* EW [[buffer(2)]], device const bfloat* ES [[buffer(3)]],
+                      device const bfloat* EBi [[buffer(4)]], device const uchar* SW [[buffer(5)]],
+                      device const bfloat* SS [[buffer(6)]], device const bfloat* SBi [[buffer(7)]],
+                      device bfloat* dout [[buffer(8)]], constant MoeDnUArgs& p [[buffer(9)]],
+                      uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+  const int u = tg.y, I = p.I, H = p.H, kk = p.k, R = (kk + 1) * I, h0 = tg.x * HB, NM = p.NM;
+  const int G = I / 64, q0 = tid / 8, sub = tid % 8;
+  const bool shared = u == NM;
+  if (!shared && u >= plan[0]) return;
+  const int s0 = shared ? 0 : plan[1 + NM + u], cnt = shared ? p.T : plan[1 + NM + u + 1] - s0;
+  const int e = shared ? 0 : plan[1 + u], NP = cnt * HB;
+  for (int q = q0; q < NP; q += 32) {
+    const int i = q / HB, hh = q % HB, h = h0 + hh;
+    const int v = shared ? (i << 8 | kk) : plan[2 + 2 * NM + s0 + i];
+    const int t = v >> 8, j = v & 255;
+    device const bfloat* xj = act + (size_t)t * R + j * I;
+    float d = 0;
+    if (!shared) {
+      const size_t r = (size_t)e * H + h;
+      device const uchar* w = EW + r * I * EB / 8;
+      for (int k = sub * 16; k < I; k += 128) {
+        float xv[16];
+        const float sx = xld16(xj + k, xv);
+        d += float(ES[r * G + k / 64]) * xmoe_dot16<EB>(w, k, xv, 0) + float(EBi[r * G + k / 64]) * sx;
+      }
+    } else {
+      device const uchar* w = SW + (size_t)h * I * SB / 8;
+      for (int k = sub * 16; k < I; k += 128) {
+        float xv[16];
+        const float sx = xld16(xj + k, xv);
+        d += float(SS[(size_t)h * G + k / 64]) * xmoe_dot16<SB>(w, k, xv, p.xr) + float(SBi[(size_t)h * G + k / 64]) * sx;
+      }
+    }
+    d += simd_shuffle_xor(d, 4);
+    d += simd_shuffle_xor(d, 2);
+    d += simd_shuffle_xor(d, 1);
+    if (sub == 0) dout[((size_t)t * (kk + 1) + j) * H + h] = bfloat(d);
+  }
+}
+#define MDNU(EB, SB, HB) template [[host_name("xmoe_dn2u_" #EB "_" #SB "_h" #HB)]] kernel void xmoe_dn2u<EB, SB, HB>( \
+    device const bfloat*, device const int*, device const uchar*, device const bfloat*, device const bfloat*,          \
+    device const uchar*, device const bfloat*, device const bfloat*, device bfloat*, constant MoeDnUArgs&, uint2, uint);
+MDNU(4, 8, 8) MDNU(4, 4, 8)
+
+// Combine: xmoe_dn2b's order for one output: a_g = sum over j = g, g + 4, g + 8 (<= k) of w_j * d_j from 0, then
+// (a_0 + a_1) + (a_2 + a_3) (its two xor shuffles), then the residual add or assign. grid threads (H, T).
+struct MoeCombUArgs { int k, H, assign; };
+kernel void xmoe_combu(device const bfloat* dout [[buffer(0)]], device const float* rw [[buffer(1)]],
+                       device const float* rsg [[buffer(2)]], device bfloat* out [[buffer(3)]],
+                       constant MoeCombUArgs& p [[buffer(4)]], uint2 gid [[thread_position_in_grid]]) {
+  const int h = gid.x, t = gid.y, kk = p.k, H = p.H;
+  if (h >= H) return;
+  float a[4];
+  for (int g = 0; g < 4; g++) {
+    float acc = 0;
+    for (int j = g; j <= kk; j += 4)
+      acc += (j < kk ? rw[t * kk + j] : rsg[t]) * float(dout[((size_t)t * (kk + 1) + j) * H + h]);
+    a[g] = acc;
+  }
+  const float acc = (a[0] + a[1]) + (a[2] + a[3]);
+  device bfloat& o = out[(size_t)t * H + h];
+  o = p.assign ? bfloat(acc) : bfloat(float(o) + float(bfloat(acc)));
+}

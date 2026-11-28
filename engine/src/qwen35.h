@@ -449,6 +449,12 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
       // MOE_STATS=1: one plan per layer, so the unique-expert count of every layer's step can be read back (moe_uniq)
       moe_stats = knob::i(KN::MOE_STATS);
       if (cfg.topk <= 16) moe_plan_buf = g.alloc((size_t)(1 + 8 * cfg.topk * 9) * 4 * (moe_stats ? cfg.layers + 1 : 1));
+      if (row_inv && cfg.topk <= 16) {  // ROW_INV unique-expert path (moe_qwen.h encode_moe_rinv), steps of 2..row_inv_rows rows
+        const size_t R1 = (size_t)row_inv_rows, NM = R1 * cfg.topk;
+        moe_planu = g.alloc((2 + 3 * NM) * 4);
+        moe_actu = g.alloc(R1 * (cfg.topk + 1) * cfg.moe_inter * 2);
+        moe_doutu = g.alloc(R1 * (cfg.topk + 1) * H * 2);
+      }
     }
     if (const int units = ane_units_default(); !cfg.experts && units > 0 && B >= 512 &&
         L[0].gate_up.bits == 4 && cfg.hidden % AneFfn::SEG == 0)
@@ -1007,6 +1013,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   int moe_v2 = 0;
   int row_inv = 0, row_inv_rows = 64;  // ROW_INV / ROW_INV_ROWS (knobs())
   bool step_rinv = false;  // this step takes the ROW_INV routes (set_batch)
+  BufRef moe_planu, moe_actu, moe_doutu;  // ROW_INV unique-expert MoE: plan (CSR), gate/up act, down partials
   BufRef moe_act2;  // [8, topk + 1, moe_inter]
   // Debug (gate/tools/glm_rowdiff): called at numbered points inside a GLM-5.3 layer's encode when set; null otherwise.
   void (*glm_dbg)(void* ctx, Enc& e, int li, int stage, int T) = nullptr;

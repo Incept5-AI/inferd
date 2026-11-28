@@ -376,6 +376,44 @@ inline void Qwen35::encode_moe_rinv(Enc& e, const Layer& ly, int T) {
   const bool dnb = (dhb == 8 || dhb == 16 || dhb == 32) && H % dhb == 0 && k + 1 <= 16 && ly.edown.bits == 4 &&
                    (ly.down.bits == 4 || ly.down.bits == 8);
   char nm[40];
+  // 2..row_inv_rows rows: the unique-expert path (each routed expert read once for every row that picked it; every
+  // row's sums in xmoe_gu2f / xmoe_dn2b's order, so the bits of the one-row path below)
+  const bool uniq = T >= 2 && moe_planu.buf && T <= row_inv_rows && T * k <= 1024 && cfg.experts <= 512 && ly.egu.bits == 4 &&
+                    ly.edown.bits == 4 && (ly.gate_up.bits == 4 || ly.gate_up.bits == 8) && (ly.down.bits == 4 || ly.down.bits == 8) &&
+                    H % 8 == 0 && I % 8 == 0 && k + 1 <= 16;
+  if (uniq) {
+    for (int r0 = 0; r0 < T; r0 += 8) {  // router logits, 8 rows a launch (each row's sum is the same at any TM)
+      const int n = std::min(8, T - r0);
+      struct { int N, K, T; } r1{N, H, n};
+      const BufRef xr = xn.at((size_t)r0 * H * 2), rl = rlog.at((size_t)r0 * N * 4);
+      if (ly.router.bits == 8) {
+        e.k("xmoe_router8_t8").buf(0, xr).buf(1, ly.router.wq).buf(2, ly.router.s).buf(3, ly.router.b).buf(4, rl).args(5, r1);
+        e.groups(S3((N + 7) / 8), S3(256));
+      } else {
+        e.k("xmoe_router16").buf(0, xr).buf(1, ly.router.wq).buf(2, rl).args(3, r1);
+        e.groups(S3((N + 3) / 4), S3(256));
+      }
+    }
+    const int NM = T * k;
+    struct { int E, k, stride, T, NM; } pu{cfg.experts, k, N, T, NM};
+    e.k("xmoe_planu").buf(0, rlog).buf(1, ridx).buf(2, rw).buf(3, rsg).buf(4, moe_planu).args(5, pu);
+    e.groups(S3(1), S3(1024));
+    struct { int k, I, K, xr, T, NM; } gu{k, I, H, xg, T, NM};
+    snprintf(nm, sizeof nm, "xmoe_gu2u_%d_%d", ly.egu.bits, ly.gate_up.bits);
+    e.k(nm).buf(0, xn).buf(1, moe_planu).buf(2, ly.egu.wq).buf(3, ly.egu.s).buf(4, ly.egu.b).buf(5, ly.gate_up.wq)
+        .buf(6, ly.gate_up.s).buf(7, ly.gate_up.b).buf(8, moe_actu).args(9, gu);
+    e.groups(S3(I / 8, NM + 1), S3(256));
+    struct { int k, I, H, xr, T, NM; } du{k, I, H, xd, T, NM};
+    snprintf(nm, sizeof nm, "xmoe_dn2u_%d_%d_h8", ly.edown.bits, ly.down.bits);
+    e.k(nm).buf(0, moe_actu).buf(1, moe_planu).buf(2, ly.edown.wq).buf(3, ly.edown.s).buf(4, ly.edown.b).buf(5, ly.down.wq)
+        .buf(6, ly.down.s).buf(7, ly.down.b).buf(8, moe_doutu).args(9, du);
+    e.groups(S3(H / 8, NM + 1), S3(256));
+    struct { int k, H, assign; } cu{k, H, cfg.qwen4};
+    e.k("xmoe_combu").buf(0, moe_doutu).buf(1, rw).buf(2, rsg).buf(3, x).args(4, cu);
+    e.threads(S3(H, T), S3(256));
+    lin.a8_ready = false;
+    return;
+  }
   for (int r0 = 0; r0 < T; r0 += 8) {
     const int n = std::min(8, T - r0);
     const BufRef xr = xn.at((size_t)r0 * H * 2), dr = x.at((size_t)r0 * H * 2), rl = rlog.at((size_t)r0 * N * 4);
