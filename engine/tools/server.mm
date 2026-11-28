@@ -27,6 +27,7 @@
 // "stop_tok": the stop id that ended it). Every line that names an id ends in exactly one done event; a line that
 // does not parse and has no recoverable id drops the connection (all its requests end).
 // One client (the HTTP front end) at a time; it multiplexes requests by id.
+// The request loop is srv::serve (src/core/server_loop.h) with the core Scheduler as its srv::Engine (S7d; see main).
 // usage: inferd <model_dir> <socket> [max_running=64] [step_tokens=2048] [kv_gib=96] [snapshots=96] [max_ctx=131072]
 #include <poll.h>
 #include <sys/socket.h>
@@ -533,43 +534,63 @@ int main(int argc, char** argv) {
       }
       return true;
     };
-    srv::Bounds bounds;  // R02 (see max_line)
-    bounds.name = "inferd";
-    bounds.max_line = max_line;
-    bounds.max_inbox = max_inbox;
-    bounds.prep = prep_line;
+    // The request loop is srv::serve (src/core/server_loop.h, S7d) with the core Scheduler as its srv::Engine (the
+    // SchedulerEngine): server.mm's order of operations, unchanged, through the engine's S7 capabilities.
+    //   connection   srv::Conn under server.mm's R02 bounds (Bounds: line size, inbox size, prep_line on the reader thread)
+    //                and its event queue (flushed before each step, and after it with the stall / size check).
+    //   lines        every line goes to `handle` (op): cancel / stats / vocab / ctx_* / session_* / gen into the Scheduler.
+    //   streams      the Scheduler keeps its own queue: it admits by KV budget, preempts the newest, ends streams itself
+    //                and writes their token / done events (Scheduler::emit -> tok.write, bound in connected). The loop's
+    //                waiting / running stay empty; busy = the Scheduler is not idle.
+    //   round        one Scheduler step after every wake-up (round_idle), the events of the lines just handled sent first
+    //                (flush_before_round); lines that come with the end of input are handled, then no step (stop_at_eof).
+    //   lock         guard: everything after the lines are taken runs under sch_mu, once a shutdown in progress (stopping)
+    //                is over, as does the disconnect (gone: drain, every running sequence "cancelled", the waiting dropped).
+    srv::Engine eng;
+    eng.d = &srv::kInferd;
+    eng.name = "inferd";
+    eng.max_running = 0;  // the loop admits nothing: the Scheduler does
+    eng.bounds.name = "inferd";  // R02 (see max_line)
+    eng.bounds.max_line = max_line;
+    eng.bounds.max_inbox = max_inbox;
+    eng.bounds.prep = prep_line;
+    eng.op = handle;
+    eng.connected = [&sch](const srv::Tok& tok) {
+      sch.emit = [&tok](const Event& e) {  // token (+ logprobs in extra) or done event lines (src/core/srv_proto.h)
+        static std::string line;
+        line.clear();
+        srv::event_line(line, e.id, e.done, e.done ? 0 : e.tokens[0], e.reason, e.prompt_tokens, e.completion_tokens,
+                        e.cached_tokens, e.extra);
+        tok.write(line);
+      };
+    };
+    eng.busy = [&sch] { return !sch.idle(); };
+    eng.round = [&sch](std::vector<srv::Stream*>&, const srv::Tok&) { @autoreleasepool { sch.step(); } };
+    eng.round_idle = true;
+    eng.flush_before_round = true;
+    eng.stop_at_eof = true;
+    eng.guard = [](const std::function<void()>& body) {
+      while (stopping) std::this_thread::sleep_for(std::chrono::seconds(1));  // the shutdown thread owns it now
+      std::lock_guard<std::mutex> sl(sch_mu);
+      body();
+    };
+    eng.gone = [&sch] {  // the socket is already shut down: nothing more is written to this client
+      sch.drain();  // nothing in flight while slots and blocks are freed
+      while (!sch.running.empty()) sch.finish(sch.running.size() - 1, "cancelled");
+      sch.waiting.clear();
+    };
+    // Never called (every line is the op hook's; the loop holds no stream), but defined.
+    eng.make = [] { return new srv::Stream; };
+    eng.destroy = [](srv::Stream* s) { delete s; };
+    eng.admit = [](srv::Stream&, const srv::Tok&) { return false; };
+    eng.fed = [](const srv::Stream&) { return 0; };
+    eng.next = [](srv::Stream&, int) {};
+    eng.release = [](srv::Stream&) {};
     for (;;) {
       int fd = accept(ls, nullptr, nullptr);
       if (fd < 0) continue;
-      {
-      srv::Conn conn(fd, max_out, out_stall, bounds);  // non-blocking socket (writes never block the GPU loop), reader thread
-      sch.emit = [&](const Event& e) {  // token (+ logprobs in extra) or done event lines (src/core/srv_proto.h)
-        srv::event_line(conn.out.out, e.id, e.done, e.done ? 0 : e.tokens[0], e.reason, e.prompt_tokens, e.completion_tokens,
-                        e.cached_tokens, e.extra);
-      };
-      for (;;) {
-        std::deque<srv::In> msgs;
-        bool gone = false;
-        conn.take(msgs, sch.idle(), &gone);
-        while (stopping) std::this_thread::sleep_for(std::chrono::seconds(1));  // the shutdown thread owns it now
-        std::lock_guard<std::mutex> sl(sch_mu);
-        srv::Tok tok;  // where handle writes its own lines (op answers)
-        tok.write = [&](const std::string& lines) { conn.out.write(lines); };
-        for (auto& msg : msgs) handle(msg, tok);
-        if (!gone && !conn.out.flush(fd)) gone = true;  // events go out around each step, never blocking it (R02)
-        if (!gone) {
-          @autoreleasepool { sch.step(); }
-          if (!conn.flush("inferd")) gone = true;  // the client is gone, or not reading its events (stall / size limit)
-        }
-        if (gone) {
-          conn.hangup();  // the reader returns; nothing more is written to this client
-          sch.drain();  // nothing in flight while slots and blocks are freed
-          while (!sch.running.empty()) sch.finish(sch.running.size() - 1, "cancelled");
-          sch.waiting.clear();
-          break;
-        }
-      }
-      }  // ~Conn: the reader joined, the socket closed
+      srv::serve(eng, fd, max_out, out_stall);  // until the client disconnects or is dropped; the socket is closed
+      sch.emit = [](const Event&) {};  // the client's queue is gone with it
       if (sch.spill && sch.spill->async)
         printf("inferd: SPILL_ASYNC: %.2f s in spill() (index + state copies), %.2f s waiting for the writer (%llu block "
                "allocations waited for it)\n", sch.spill->spill_s, sch.spill->async_wait_s, (unsigned long long)sch.stat_async_waits);
