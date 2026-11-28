@@ -148,9 +148,13 @@ struct Gpu {
   }
 
   const bool pretouch = knob::on(KN::PRETOUCH);
+  // weights_test --hash (loaders lane, 28 Nov): when set, every buffer alloc() makes is appended here, in order, so a
+  // tool can hash what a model's constructor allocated and filled (host-only; nothing reads it on the served path).
+  std::vector<id<MTLBuffer>>* track = nullptr;
   id<MTLBuffer> alloc(size_t bytes) {
     id<MTLBuffer> b = [dev newBufferWithLength:std::max<size_t>(bytes, 16) options:MTLResourceStorageModeShared];
     if (!b) { fprintf(stderr, "alloc %zu bytes failed\n", bytes); exit(1); }
+    if (track) track->push_back(b);
     if (knob::raw(KN::ALLOC_LOG) && bytes >= (1ull << 30)) fprintf(stderr, "alloc %.2f GiB\n", bytes / 1073741824.0);
     if (knob::raw(KN::ALLOC_LOG_MIB) && bytes >= (size_t)atof(knob::raw(KN::ALLOC_LOG_MIB)) * (1 << 20))
       fprintf(stderr, "alloc %.1f MiB (total %.2f GiB)\n", bytes / 1048576.0, dev.currentAllocatedSize / 1073741824.0);

@@ -8,12 +8,20 @@
 //     -framework IOKit -framework IOSurface tools/weights_test.mm -o build/weights_test
 //   build/weights_test                 # synthetic cases
 //   build/weights_test <model dir>...  # index real checkpoints (each must load)
+//   build/weights_test --hash <model dir> [out.txt]   # build the model as the server does (small capacity) and write
+//       one sha256 per buffer its constructor allocated, in allocation order, then a total over all of them: the
+//       same-bits gate for loader refactors (P17). Qwen35 family with build/core.metallib; Inkling 2 Mini with
+//       build/inkling.metallib. Knobs and --preset as usual (INFERD_PRESET); compare files from the same knobs.
 #include <sys/wait.h>
 #include <atomic>
 #include <thread>
 #include <cstdlib>
 #include <string>
+#include <CommonCrypto/CommonDigest.h>
+#include <chrono>
 #include "../src/qwen35.h"
+#include "../src/registry.h"
+#include "../src/models/inkling/model.h"
 
 // A sanitizer finding must not look like a clean refusal (exit 1).
 extern "C" const char* __asan_default_options() { return "exitcode=99"; }
@@ -288,7 +296,73 @@ static int direct_read_cases() {
   return fails;
 }
 
+// --hash: see the header. Weights are filled on the CPU or by command buffers the constructor waits for (the W4A8
+// flip, tile-major repacks), so the contents are final when it returns.
+static int hash_model(const std::string& dir, const char* out_path, const char* argv0) {
+  std::string root = argv0;
+  root = root.find('/') == std::string::npos ? "." : root.substr(0, root.rfind('/'));
+  std::vector<id<MTLBuffer>> bufs;
+  std::string family;
+  double t0 = 0;
+  @autoreleasepool {
+    const json::Value cfg = json::parse(Checkpoint::slurp(dir + "/config.json"));
+    const bool ink = cfg.has("model_type") && cfg["model_type"].type == json::Value::Str &&
+                     cfg["model_type"].s.find("inkling") != std::string::npos;
+    Gpu g(root + (ink ? "/inkling.metallib" : "/core.metallib"));
+    g.track = &bufs;
+    auto t = std::chrono::steady_clock::now();
+    Checkpoint ck(dir);
+    std::unique_ptr<Model> qm;
+    std::unique_ptr<Inkling> im;
+    if (ink) {
+      family = "inkling";
+      im = std::make_unique<Inkling>(g, ck, 256, 1, 2, 2048, 1, 256);
+    } else {
+      family = family_for(ck.config);
+      qm = make_model(g, ck, {256, 1, 2, 4, 64});
+    }
+    t0 = std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count();
+    g.track = nullptr;
+    FILE* f = out_path ? fopen(out_path, "w") : stdout;
+    if (!f) { perror(out_path); return 2; }
+    CC_SHA256_CTX all;
+    CC_SHA256_Init(&all);
+    size_t total = 0;
+    for (size_t i = 0; i < bufs.size(); i++) {
+      unsigned char h[CC_SHA256_DIGEST_LENGTH];
+      const char* p = (const char*)bufs[i].contents;
+      const size_t n = bufs[i].length;
+      CC_SHA256_CTX c;
+      CC_SHA256_Init(&c);
+      for (size_t o = 0; o < n; o += (size_t)1 << 30) CC_SHA256_Update(&c, p + o, (CC_LONG)std::min(n - o, (size_t)1 << 30));
+      CC_SHA256_Final(h, &c);
+      CC_SHA256_Update(&all, h, sizeof h);
+      fprintf(f, "%zu %zu ", i, n);
+      for (unsigned char b : h) fprintf(f, "%02x", b);
+      fprintf(f, "\n");
+      total += n;
+    }
+    unsigned char h[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256_Final(h, &all);
+    fprintf(f, "total %zu buffers %.3f GiB ", bufs.size(), total / 1073741824.0);
+    for (unsigned char b : h) fprintf(f, "%02x", b);
+    fprintf(f, "\n");
+    if (f != stdout) fclose(f);
+    fprintf(stderr, "weights_test --hash %s (%s): %zu buffers, %.2f GiB, loaded in %.1f s; total ", dir.c_str(), family.c_str(),
+            bufs.size(), total / 1073741824.0, t0);
+    for (unsigned char b : h) fprintf(stderr, "%02x", b);
+    fprintf(stderr, "\n");
+    bufs.clear();
+  }
+  return 0;
+}
+
 int main(int argc, char** argv) {
+  if (argc > 2 && std::string(argv[1]) == "--hash") {
+    int one = 1;
+    knob::init(one, argv, "weights_test");
+    return hash_model(argv[2], argc > 3 ? argv[3] : nullptr, argv[0]);
+  }
   if (argc > 1) {
     int bad = 0;
     for (int i = 1; i < argc; i++) {
