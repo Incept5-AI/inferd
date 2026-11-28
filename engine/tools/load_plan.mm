@@ -4,9 +4,10 @@
 // (tokens and 16k agents) under `exact` (bf16 KV) and `fast` (KV8), with run.sh's sizing for the machine class.
 //   build/load_plan <model dir> [--machine this|m6|m5pro|studio] [--budget GiB] [--agents N] [--snapshots N]
 //                   [--disk GBps] [--quant-rate GiBps]
-// Estimates, not measurements: read time = bytes read / --disk (default 2.5 GB/s, the SanDisk studio volume measured
-// in results/loaders-2026-11-28), conversion = bf16 bytes quantised / --quant-rate (default from the same study),
-// scratch 2 GiB. The server's own `memory:` line is the truth; this is for choosing an option before starting.
+// Estimates from measured rates (results/loaders-2026-11-28, s4m on mini-m5-pro): reads at --disk (default 2.5 GB/s:
+// cache hits read 27.3 GB in 13.7 s and 14.4 GB in 8.1 s including set-up), conversion at --quant-rate (default 1.1
+// GiB/s of bf16 to 4-bit, 0.83 to 8-bit; GGUF dequantisation included), scratch 2 GiB. Measured start-ups for the
+// 27B UD-Q4_K_M GGUF: a4 cold 51.8 s / cached 8.1 s, a8 cold 71.4 s / cached 13.7 s. The server's own `memory:` line is the truth; this is for choosing an option before starting.
 #include <cstdio>
 #include <string>
 #include "../src/registry.h"
@@ -15,7 +16,7 @@ int main(int argc, char** argv) {
   knob::init(argc, argv, "load_plan");
   if (argc < 2) { fprintf(stderr, "usage: load_plan <model dir> [--machine this|m6|m5pro|studio] [--budget GiB] [--agents N] [--snapshots N] [--disk GBps] [--quant-rate GiBps]\n"); return 2; }
   std::string dir = argv[1], machine = "this";
-  double budget = 0, disk = 2.5, qrate = 0.9;
+  double budget = 0, disk = 2.5, qrate = 0;  // 0: measured per width (below)
   int agents = 0, snaps = -1;
   for (int i = 2; i + 1 < argc; i += 2) {
     std::string a = argv[i], v = argv[i + 1];
@@ -85,7 +86,10 @@ int main(int argc, char** argv) {
   printf("\n  %-6s %9s %9s %9s %9s %5s %14s %14s  %s\n", "--quant", "weights", "cold(s)", "convert", "cached(s)", "fits", "KV exact tok", "KV fast tok", "exactness");
   for (auto& r : rows) {
     const double wb = r.bits ? (other + quantised + (double)lin_rows_k * r.bits / 8 + (double)lin_rows_k / 64 * 4) / G : file_bytes / G;
-    const double conv = r.bits ? bf16_lin / G / qrate : 0;
+    // measured 28 Nov (mini-m5-pro, 27B GGUF -> MLX, results/loaders-2026-11-28 s4m): 50.1 GiB of bf16 converted in 45 s
+    // to 4-bit (1.1 GiB/s) and 60 s to 8-bit (0.83 GiB/s), dequantisation included
+    const double rate = qrate > 0 ? qrate : r.bits == 8 ? 0.83 : 1.1;
+    const double conv = r.bits ? bf16_lin / G / rate : 0;
     const double start = read_bytes / 1e9 / disk + conv + 3.0;  // + ~3 s of GPU passes and set-up
     // from the conversion cache (written when cold > LOAD_BUDGET_S): the converted bytes, no conversion
     const double budget_s = knob::strictf(KN::LOAD_BUDGET_S);
