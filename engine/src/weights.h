@@ -6,6 +6,7 @@
 #include <dirent.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
+#include <sys/time.h>
 #include <mach/mach.h>
 #include <cerrno>
 #include <cmath>
@@ -38,14 +39,54 @@ struct Checkpoint {
     const int qb = knob::i(KN::LOAD_QUANT);
     const bool hf = m.identity() && s->t.count("model.language_model.embed_tokens.weight");
     if (!qb && !hf) return s;
+    if (qb) {  // LOAD_QUANT feeds the Qwen3.5-family loaders (load_qlinear*); other families read native formats only
+      const json::Value& tc = s->cfg.has("text_config") ? s->cfg["text_config"] : s->cfg;
+      const std::string mt = s->cfg["model_type"].s + " " + tc["model_type"].s;
+      if (mt.find("qwen3") == std::string::npos) {
+        fprintf(stderr, "LOAD_QUANT / --quant: only Qwen3.5 / 3.6 / 3.8 checkpoints convert at load (model_type: %s)\n", mt.c_str());
+        exit(1);
+      }
+    }
     formats::NameMap nm = hf ? formats::NameMap::hf_qwen35() : formats::NameMap::mlx();
     if (hf) nm.drop = {"model.visual."};
-    return std::make_unique<formats::ConvertedSource>(std::move(s), nm, hf ? formats::Sanitize::hf_qwen35() : formats::Sanitize::none(), qb, 64);
+    const std::string dir = s->dir;
+    auto c = std::make_unique<formats::ConvertedSource>(std::move(s), nm, hf ? formats::Sanitize::hf_qwen35() : formats::Sanitize::none(), qb, 64);
+    // Conversion cache (LOAD_CACHE): a complete entry for this source + converter + target is read as a plain
+    // checkpoint; otherwise write one when the estimated start-up is over the budget (only quantising loads: a rename
+    // or norm + 1 costs nothing to redo).
+    const int mode = knob::i(KN::LOAD_CACHE);
+    if (!qb || mode == 0) return c;
+    const std::string root = formats::ConvCache::root_for(dir), key = c->key(), cd = root + "/" + key;
+    struct stat st;
+    if (stat((cd + "/inferd.json").c_str(), &st) == 0) {
+      json::Value man;
+      try { man = json::parse(slurp(cd + "/inferd.json")); } catch (...) {}
+      if (man["key"].type == json::Value::Str && man["key"].s == key) {
+        auto h = std::make_unique<formats::SafetensorsSource>(cd);
+        for (auto& u : man["unwritten"].a) h->t.erase(u.s);
+        utimes((cd + "/inferd.json").c_str(), nullptr);  // most recently used
+        h->note = "load: " + dir + " -> conversion cache hit " + cd + " (" + std::to_string(formats::ConvCache::dir_bytes(cd) >> 20) +
+                  " MiB, " + c->kind() + ")";
+        return h;
+      }
+    }
+    size_t all = 0, conv = 0;
+    for (auto& [k, ti] : c->inner->t) { all += ti.nbytes; if (ti.dtype == "BF16" && ti.shape.size() == 2) conv += ti.nbytes; }
+    // estimate: reads at 2.5 GB/s (the SanDisk studio volume) + quantising at ~1 GiB/s of bf16 (results/loaders-2026-11-28)
+    const double est = all / 2.5e9 + conv / 1073741824.0;
+    if (mode == 1 || est > knob::strictf(KN::LOAD_BUDGET_S)) {
+      if (!c->cache_begin(root)) fprintf(stderr, "load: %s\n", c->cache_note.c_str());
+    }
+    return c;
+  }
+  // After the model is built: completes a conversion-cache write (no-op otherwise).
+  void finish_load() const {
+    if (auto* c = dynamic_cast<const formats::ConvertedSource*>(src.get())) c->cache_finish();
   }
   // The start-up line of a converted load ("" for a plain one).
   std::string summary() const {
     auto* c = dynamic_cast<const formats::ConvertedSource*>(src.get());
-    return c ? c->summary() : std::string();
+    return c ? c->summary() : src->note;
   }
   Checkpoint(const Checkpoint&) = delete;
   Checkpoint& operator=(const Checkpoint&) = delete;

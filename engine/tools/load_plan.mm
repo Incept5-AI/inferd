@@ -1,0 +1,98 @@
+// load_plan: the dry-run start-up planner (loaders lane, 28 Nov; `run.sh plan` calls it). Reads checkpoint headers
+// only (no weight bytes, no model) and prints, for each --quant choice that applies to the checkpoint, the stored
+// weight size, the estimated start-up time, whether it fits the machine's Metal budget, and the KV headroom it leaves
+// (tokens and 16k agents) under `exact` (bf16 KV) and `fast` (KV8), with run.sh's sizing for the machine class.
+//   build/load_plan <model dir> [--machine this|m6|m5pro|studio] [--budget GiB] [--agents N] [--snapshots N]
+//                   [--disk GBps] [--quant-rate GiBps]
+// Estimates, not measurements: read time = bytes read / --disk (default 2.5 GB/s, the SanDisk studio volume measured
+// in results/loaders-2026-11-28), conversion = bf16 bytes quantised / --quant-rate (default from the same study),
+// scratch 2 GiB. The server's own `memory:` line is the truth; this is for choosing an option before starting.
+#include <cstdio>
+#include <string>
+#include "../src/registry.h"
+
+int main(int argc, char** argv) {
+  knob::init(argc, argv, "load_plan");
+  if (argc < 2) { fprintf(stderr, "usage: load_plan <model dir> [--machine this|m6|m5pro|studio] [--budget GiB] [--agents N] [--snapshots N] [--disk GBps] [--quant-rate GiBps]\n"); return 2; }
+  std::string dir = argv[1], machine = "this";
+  double budget = 0, disk = 2.5, qrate = 0.9;
+  int agents = 0, snaps = -1;
+  for (int i = 2; i + 1 < argc; i += 2) {
+    std::string a = argv[i], v = argv[i + 1];
+    if (a == "--machine") machine = v;
+    else if (a == "--budget") budget = knob_num("--budget", v.c_str(), 1, 1 << 20);
+    else if (a == "--agents") agents = (int)knob_int("--agents", v.c_str(), 1, 4096);
+    else if (a == "--snapshots") snaps = (int)knob_int("--snapshots", v.c_str(), 0, 1 << 16);
+    else if (a == "--disk") disk = knob_num("--disk", v.c_str(), 0.01, 1000);
+    else if (a == "--quant-rate") qrate = knob_num("--quant-rate", v.c_str(), 0.01, 1000);
+    else { fprintf(stderr, "load_plan: unknown option %s\n", a.c_str()); return 2; }
+  }
+  const double G = 1073741824.0;
+  double ram = 0;
+  if (!budget) {
+    if (machine == "m6") budget = 25.0, ram = 32;
+    else if (machine == "m5pro") budget = 51.8, ram = 64;
+    else if (machine == "studio") budget = 222.7, ram = 256;
+    else {
+      @autoreleasepool {
+        id<MTLDevice> d = MTLCreateSystemDefaultDevice();
+        budget = d.recommendedMaxWorkingSetSize / G;
+      }
+      uint64_t m = 0; size_t l = sizeof m; sysctlbyname("hw.memsize", &m, &l, nullptr, 0); ram = m / G;
+    }
+  }
+  if (!ram) ram = budget < 30 ? 32 : budget < 60 ? 64 : budget < 120 ? 128 : 256;
+  // run.sh sizing(): agents and snapshots per RAM class
+  int run_n = ram < 48 ? 16 : ram < 256 ? 16 : 64, run_s = ram < 48 ? 8 : ram < 128 ? 30 : ram < 256 ? 30 : 192;
+  if (agents) { run_n = agents; if (snaps < 0) run_s = ram < 48 ? agents : 2 * agents; }
+  if (snaps >= 0) run_s = snaps;
+  const double margin = budget > 64 ? 0.12 * budget : 1.5, scratch = 2.0;
+
+  setenv("LOAD_QUANT", "0", 1);
+  Checkpoint ck(dir);
+  const Qwen35Config cfg(ck.config);
+  const bool hf = ck.src->kind().find("hf-") != std::string::npos;  // Checkpoint::open renamed it already
+  // what the engine loads: everything but the vision tower (the front end's) and, outside Flash-Next, the MTP head
+  auto served = [&](const std::string& k) {
+    return k.find("vision_tower.") == std::string::npos && k.find("model.visual.") == std::string::npos &&
+           (cfg.qwen4 || k.rfind("mtp.", 0) != 0);
+  };
+  size_t file_bytes = 0, bf16_lin = 0, other = 0, quantised = 0;
+  int64_t lin_rows_k = 0;  // sum of N * K over bf16 linears (elements)
+  for (auto& [k, ti] : ck.t) {
+    if (!served(k)) continue;
+    file_bytes += ti.nbytes;
+    const bool lin = ti.dtype == "BF16" && ti.shape.size() == 2 && k.size() > 7 && k.compare(k.size() - 7, 7, ".weight") == 0 && ti.shape[1] % 64 == 0;
+    if (lin) { bf16_lin += ti.nbytes; lin_rows_k += ti.shape[0] * ti.shape[1]; }
+    else if (ti.dtype == "U32" || k.find(".scales") != std::string::npos || k.find(".biases") != std::string::npos) quantised += ti.nbytes;
+    else other += ti.nbytes;
+  }
+  const std::string fam = family_for(ck.config);
+  printf("load_plan: %s\n  %s checkpoint, family %s, %zu tensors, %.1f GiB served (%.1f GiB bf16 linears, %.1f GiB already quantised, %.1f GiB other)\n",
+         dir.c_str(), hf ? "HF-named" : "MLX-named", fam.c_str(), ck.t.size(), file_bytes / G, bf16_lin / G, quantised / G, other / G);
+  printf("  machine: %s, Metal budget %.1f GiB, margin %.1f, scratch ~%.1f; run.sh sizing: %d agents, %d snapshots\n",
+         machine.c_str(), budget, margin, scratch, run_n, run_s);
+  setenv("KV8", "0", 1);
+  const core::CacheLayout lx = cfg.cache_layout(false, false);
+  const core::CacheLayout lf = cfg.cache_layout(true, false);
+  const double slot = lx.slot_bytes() / G;
+  struct Row { const char* q; int bits; const char* exact; };
+  std::vector<Row> rows = {{"keep", 0, quantised ? "exact (the checkpoint's own format)" : "exact (bf16)"}};
+  if (bf16_lin) { rows.push_back({"a8", 8, "LOSSY vs bf16 (MLX 8-bit rule)"}); rows.push_back({"a4", 4, "LOSSY vs bf16 (== mlx-community 4-bit bytes)"}); }
+  printf("\n  %-6s %9s %10s %10s %5s %14s %14s  %s\n", "--quant", "weights", "start(s)", "convert(s)", "fits", "KV exact tok", "KV fast tok", "exactness");
+  for (auto& r : rows) {
+    const double wb = r.bits ? (other + quantised + (double)lin_rows_k * r.bits / 8 + (double)lin_rows_k / 64 * 4) / G : file_bytes / G;
+    const double conv = r.bits ? bf16_lin / G / qrate : 0;
+    const double start = file_bytes / 1e9 / disk + conv + 3.0;  // + ~3 s of GPU passes and set-up
+    const double kv = budget - margin - scratch - wb - (run_n + run_s) * slot;
+    const double tx = kv > 0 ? kv * G / lx.block_bytes() * lx.page_tokens : 0, tf = kv > 0 ? kv * G / lf.block_bytes() * lf.page_tokens : 0;
+    char ex[32], fa[32];
+    snprintf(ex, sizeof ex, "%.0fk (%.0fx16k)", tx / 1000, tx / 16384);
+    snprintf(fa, sizeof fa, "%.0fk (%.0fx16k)", tf / 1000, tf / 16384);
+    printf("  %-6s %7.1f G %10.0f %10.0f %5s %14s %14s  %s\n", r.q, wb, start, conv, kv > 0 ? "yes" : "NO", kv > 0 ? ex : "-", kv > 0 ? fa : "-", r.exact);
+  }
+  printf("\n  state per slot %.2f MiB (x %d agents + %d snapshots); KV per 32-token block %.2f MiB exact / %.2f MiB fast (KV8)\n",
+         slot * 1024, run_n, run_s, lx.block_bytes() / 1048576.0, lf.block_bytes() / 1048576.0);
+  printf("  start: run.sh start --model %s [--quant <row>] [--preset exact|fast]; a LOSSY row is never a preset default\n", dir.c_str());
+  return 0;
+}

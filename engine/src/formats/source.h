@@ -45,6 +45,7 @@ struct TensorSource {
   virtual void read(const TensorInfo& ti, void* dst) const = 0;  // exactly ti.nbytes into dst
   virtual std::string id() const = 0;
   virtual std::string kind() const = 0;
+  std::string note;  // a start-up line about how this source was opened (e.g. a conversion-cache hit), or empty
 };
 
 struct SafetensorsSource : TensorSource {

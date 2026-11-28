@@ -344,6 +344,58 @@ static int name_map_cases() {
   return fails;
 }
 
+// LOAD_QUANT + the conversion cache (loaders slice 3): a bf16 Qwen-family checkpoint opened with LOAD_QUANT=4 presents
+// U32 codes + bf16 scales / biases; with LOAD_CACHE=1 the first open writes an entry, the second reads it (a hit), and
+// both give identical bytes; a non-Qwen model_type is refused.
+static int quant_cache_cases() {
+  int fails = 0;
+  auto check = [&](bool ok, const char* what) { fails += !ok; printf("%s %s\n", ok ? "ok  " : "FAIL", what); };
+  std::string d = tmp_dir(), cdir = tmp_dir();
+  // bf16 data: write_ckpt fills 0x11 bytes; a constant matrix is a valid (degenerate) quantisation input
+  write_ckpt(d, R"({"model_type":"qwen3_5"})", {{"language_model.model.layers.0.mlp.down_proj.weight", "BF16", {8, 128}},
+                                              {"language_model.model.norm.weight", "BF16", {128}}});
+  setenv("LOAD_QUANT", "4", 1);
+  setenv("LOAD_CACHE", "1", 1);
+  setenv("LOAD_CACHE_DIR", cdir.c_str(), 1);
+  const std::string p = "language_model.model.layers.0.mlp.down_proj";
+  std::vector<uint8_t> a(8 * 64), b(8 * 64);
+  std::vector<uint16_t> as(16), bs(16);
+  {
+    Checkpoint ck(d);
+    check(ck.info(p + ".weight").dtype == "U32" && ck.info(p + ".weight").shape == std::vector<int64_t>({8, 16}) &&
+          ck.info(p + ".scales").shape == std::vector<int64_t>({8, 2}) && ck.config["quantization"]["bits"].i() == 4,
+          "LOAD_QUANT=4: U32 [8, 16] codes, [8, 2] scales, config quantization");
+    ck.read_into(ck.info(p + ".weight"), a.data(), a.size());
+    ck.read_into(ck.info(p + ".scales"), as.data(), as.size() * 2);
+    std::vector<uint16_t> tmp(16);
+    ck.read_into(ck.info(p + ".biases"), tmp.data(), tmp.size() * 2);
+    std::vector<uint16_t> nrm(128);
+    ck.read_into(ck.info("language_model.model.norm.weight"), nrm.data(), 256);
+    ck.finish_load();
+    check(ck.summary().find("cache written") != std::string::npos, "first open writes the cache");
+  }
+  {
+    Checkpoint ck(d);
+    check(ck.summary().find("cache hit") != std::string::npos, "second open is a cache hit");
+    ck.read_into(ck.info(p + ".weight"), b.data(), b.size());
+    ck.read_into(ck.info(p + ".scales"), bs.data(), bs.size() * 2);
+    check(a == b && as == bs, "cache hit bytes == converted bytes");
+  }
+  write_ckpt(d, R"({"model_type":"inkling2_loop"})", {{"w.weight", "BF16", {8, 128}}});
+  fflush(stdout);
+  pid_t pid = fork();
+  if (pid == 0) { freopen("/dev/null", "w", stderr); Checkpoint ck(d); _exit(0); }
+  int st = 0;
+  waitpid(pid, &st, 0);
+  check(WIFEXITED(st) && WEXITSTATUS(st) == 1, "LOAD_QUANT refused for a non-Qwen model_type");
+  unsetenv("LOAD_QUANT");
+  unsetenv("LOAD_CACHE");
+  unsetenv("LOAD_CACHE_DIR");
+  system(("rm -rf " + d + " " + cdir).c_str());
+  printf("weights_test quant/cache: %s\n", fails ? "FAIL" : "ok");
+  return fails;
+}
+
 // --hash: see the header. Weights are filled on the CPU or by command buffers the constructor waits for (the W4A8
 // flip, tile-major repacks), so the contents are final when it returns.
 static int hash_model(const std::string& dir, const char* out_path, const char* argv0) {
@@ -461,5 +513,6 @@ int main(int argc, char** argv) {
   fails += loader_cases();
   fails += direct_read_cases();
   fails += name_map_cases();
+  fails += quant_cache_cases();
   return fails != 0;
 }

@@ -612,7 +612,8 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
       ssm_state.push_back(cache.alloc_slot(g, cache.slot_spec(("gdn" + std::to_string(i) + ".ssm").c_str()), n_slots));
     }
     alloc_kv(n_blocks);
-      if (const std::string cs = ck.summary(); !cs.empty()) fprintf(stderr, "%s\n", cs.c_str());  // converted load (LOAD_QUANT / HF)
+      ck.finish_load();  // a conversion-cache write completes here (LOAD_CACHE)
+    if (const std::string cs = ck.summary(); !cs.empty()) fprintf(stderr, "%s\n", cs.c_str());  // converted load (LOAD_QUANT / HF)
   }
 
   // One decoder layer from tensors under prefix p. l: its index for per-layer config (window, rope, head shape);

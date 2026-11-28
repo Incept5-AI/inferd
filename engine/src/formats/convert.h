@@ -11,6 +11,9 @@
 // to the bf16 checkpoint and is only ever the named option LOAD_QUANT (in no preset).
 #pragma once
 #include <dispatch/dispatch.h>
+#include <sys/mman.h>
+#include <sys/mount.h>
+#include <set>
 #include <chrono>
 #include <memory>
 #include <mutex>
@@ -19,6 +22,116 @@
 #include "hf.h"
 
 namespace formats {
+
+// A JSON writer for the cache's config.json and manifest (core/json.h only parses).
+inline void json_dump(const json::Value& v, std::string& o) {
+  switch (v.type) {
+    case json::Value::Null: o += "null"; break;
+    case json::Value::Bool: o += v.b ? "true" : "false"; break;
+    case json::Value::Num: {
+      char b[40];
+      if (v.exact) snprintf(b, sizeof b, "%lld", (long long)v.ll);
+      else if (v.uexact) snprintf(b, sizeof b, "%llu", v.ull);
+      else snprintf(b, sizeof b, "%.17g", v.n);
+      o += b;
+      break;
+    }
+    case json::Value::Str:
+      o += '"';
+      for (unsigned char c : v.s) {
+        if (c == '"' || c == '\\') { o += '\\'; o += (char)c; }
+        else if (c < 0x20) { char b[8]; snprintf(b, sizeof b, "\\u%04x", c); o += b; }
+        else o += (char)c;
+      }
+      o += '"';
+      break;
+    case json::Value::Arr:
+      o += '[';
+      for (size_t i = 0; i < v.a.size(); i++) { if (i) o += ','; json_dump(v.a[i], o); }
+      o += ']';
+      break;
+    case json::Value::Obj: {
+      o += '{';
+      bool first = true;
+      for (auto& [k, x] : v.o) {
+        if (!first) o += ',';
+        first = false;
+        json::Value ks; ks.type = json::Value::Str; ks.s = k;
+        json_dump(ks, o);
+        o += ':';
+        json_dump(x, o);
+      }
+      o += '}';
+      break;
+    }
+  }
+}
+
+// The conversion cache (LOAD_CACHE): a converted load's tensors written once as an MLX-layout checkpoint
+// (<root>/<key>/model.safetensors + config.json, then inferd.json last), so the next start reads it through the plain
+// safetensors path. root = LOAD_CACHE_DIR or <model dir>/../.inferd-cache (the model's volume). A directory without
+// inferd.json is a partial write and is never used (it is removed on the next write).
+struct ConvCache {
+  static constexpr int kVersion = 1;  // bump when a converter's output bytes change
+  static std::string root_for(const std::string& model_dir) {
+    if (const char* d = knob::raw(KN::LOAD_CACHE_DIR); d && *d) return d;
+    std::string m = model_dir;
+    while (m.size() > 1 && m.back() == '/') m.pop_back();
+    return m.substr(0, m.rfind('/')) + "/.inferd-cache";
+  }
+  static uint64_t dir_bytes(const std::string& d) {
+    uint64_t n = 0;
+    if (DIR* dp = opendir(d.c_str())) {
+      while (dirent* de = readdir(dp)) {
+        struct stat st;
+        if (de->d_name[0] != '.' && stat((d + "/" + de->d_name).c_str(), &st) == 0) n += (uint64_t)st.st_blocks * 512;
+      }
+      closedir(dp);
+    }
+    return n;
+  }
+  static void rm_rf(const std::string& d) {
+    if (DIR* dp = opendir(d.c_str())) {
+      while (dirent* de = readdir(dp)) if (de->d_name[0] != '.') unlink((d + "/" + de->d_name).c_str());
+      closedir(dp);
+    }
+    rmdir(d.c_str());
+  }
+  // Make room for `need` bytes under the quota by removing the least recently used complete entries other than
+  // `keep`, and every partial one. Returns false (and says why in *why) when it cannot.
+  static bool make_room(const std::string& root, const std::string& keep, uint64_t need, std::string* why) {
+    const double quota = knob::strictf(KN::LOAD_CACHE_GIB) * 1073741824.0;
+    struct E { std::string d; double t; uint64_t n; };
+    std::vector<E> es;
+    uint64_t used = 0;
+    if (DIR* dp = opendir(root.c_str())) {
+      while (dirent* de = readdir(dp)) {
+        std::string n = de->d_name;
+        if (n[0] == '.' || n == keep) continue;
+        std::string d = root + "/" + n;
+        struct stat st;
+        if (stat((d + "/inferd.json").c_str(), &st) != 0) { rm_rf(d); continue; }  // partial
+        uint64_t b = dir_bytes(d);
+        used += b;
+        es.push_back({d, (double)st.st_atimespec.tv_sec, b});
+      }
+      closedir(dp);
+    }
+    std::sort(es.begin(), es.end(), [](const E& a, const E& b) { return a.t < b.t; });
+    for (size_t i = 0; used + need > quota && i < es.size(); i++) { rm_rf(es[i].d); used -= es[i].n; }
+    if (used + need > quota) { *why = "over the LOAD_CACHE_GIB quota"; return false; }
+    struct statfs fs;
+    if (statfs(root.c_str(), &fs) != 0) { *why = std::string("statfs: ") + strerror(errno); return false; }
+    const uint64_t avail = (uint64_t)fs.f_bavail * fs.f_bsize;
+    if (avail < need + (8ull << 30)) {
+      char b[128];
+      snprintf(b, sizeof b, "%.1f GiB free on the cache volume, %.1f needed + 8 spare", avail / 1073741824.0, need / 1073741824.0);
+      *why = b;
+      return false;
+    }
+    return true;
+  }
+};
 
 struct ConvertedSource : TensorSource {
   struct Virt {
@@ -39,6 +152,13 @@ struct ConvertedSource : TensorSource {
   mutable size_t conv_in = 0, conv_out = 0;
   mutable int conv_n = 0;
   size_t n_quant = 0, n_plus1 = 0, n_renamed = 0;
+  // conversion cache (write side; the read side is Checkpoint::open finding a complete entry)
+  std::string cache_key, cache_dir;
+  mutable std::string cache_note;
+  mutable int cache_fd = -1;
+  mutable std::map<std::string, size_t> cache_off;  // canonical name -> absolute offset in the cache file
+  mutable std::set<std::string> cache_written;
+  size_t cache_bytes = 0;
 
   // Which source tensors become affine linears: 2-D BF16 `.weight` of the text model whose rows are whole groups
   // (mlx_vlm's predicate: modules with to_quantized, weight.size % 64 == 0; the vision tower is not served here).
@@ -101,6 +221,10 @@ struct ConvertedSource : TensorSource {
   }
 
   void read(const TensorInfo& ti, void* dst) const override {
+    read_conv(ti, dst);
+    if (cache_fd >= 0) cache_put(ti, dst);
+  }
+  void read_conv(const TensorInfo& ti, void* dst) const {
     if (ti.fd >= 0) { inner->read(ti, dst); return; }
     const Virt& v = virt.at((size_t)(-1 - ti.fd));
     if (v.kind == Virt::PlusOne) {
@@ -153,6 +277,106 @@ struct ConvertedSource : TensorSource {
     return qz;
   }
 
+  // Cache key: the source's content id, the converter version and every choice that changes the stored bytes.
+  std::string key() const {
+    char b[96];
+    snprintf(b, sizeof b, "c%d-%s-%s-a%dg%d", ConvCache::kVersion, names.name.c_str(), sz.name.c_str(), bits, gs);
+    return inner->id().substr(0, 16) + "-" + b;
+  }
+  // Start writing the cache: one safetensors file laid out for every tensor of this index (vision tower excluded),
+  // filled as the loaders read. False (with cache_note saying why) when it cannot be written.
+  bool cache_begin(const std::string& root) {
+    cache_key = key();
+    std::string hdr = "{", why;
+    size_t off = 0;
+    std::vector<std::pair<std::string, const TensorInfo*>> plan;
+    for (auto& [k, ti] : t) {
+      if (k.find("vision_tower.") != std::string::npos) continue;
+      plan.push_back({k, &ti});
+    }
+    for (auto& [k, ti] : plan) {
+      std::string sh;
+      for (auto d : ti->shape) sh += (sh.empty() ? "" : ",") + std::to_string(d);
+      hdr += (hdr.size() > 1 ? "," : "") + std::string("\"") + k + "\":{\"dtype\":\"" + ti->dtype + "\",\"shape\":[" + sh +
+             "],\"data_offsets\":[" + std::to_string(off) + "," + std::to_string(off + ti->nbytes) + "]}";
+      off += ti->nbytes;
+    }
+    hdr += "}";
+    while ((8 + hdr.size()) % 16) hdr += ' ';  // data section 16-byte aligned
+    cache_bytes = 8 + hdr.size() + off;
+    mkdir(root.c_str(), 0755);
+    if (!ConvCache::make_room(root, cache_key, cache_bytes, &why)) { cache_note = "cache not written: " + why; return false; }
+    cache_dir = root + "/" + cache_key;
+    ConvCache::rm_rf(cache_dir);
+    if (mkdir(cache_dir.c_str(), 0755) != 0) { cache_note = "cache not written: mkdir " + cache_dir + ": " + strerror(errno); return false; }
+    const std::string f = cache_dir + "/model.safetensors";
+    cache_fd = open(f.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    const uint64_t hl = hdr.size();
+    if (cache_fd < 0 || pwrite(cache_fd, &hl, 8, 0) != 8 || pwrite(cache_fd, hdr.data(), hdr.size(), 8) != (ssize_t)hdr.size() ||
+        ftruncate(cache_fd, (off_t)cache_bytes) != 0) {
+      cache_note = "cache not written: " + f + ": " + strerror(errno);
+      if (cache_fd >= 0) close(cache_fd);
+      cache_fd = -1;
+      ConvCache::rm_rf(cache_dir);
+      return false;
+    }
+    size_t o = 8 + hdr.size();
+    for (auto& [k, ti] : plan) { cache_off[k] = o; o += ti->nbytes; }
+    return true;
+  }
+  void cache_put(const TensorInfo& ti, const void* dst) const {
+    std::string name;
+    for (auto& [k, v] : t)  // the index entry this TensorInfo is (by fd / offset / size)
+      if (v.fd == ti.fd && v.off == ti.off && v.nbytes == ti.nbytes && v.dtype == ti.dtype && v.shape == ti.shape) { name = k; break; }
+    auto it = cache_off.find(name);
+    if (name.empty() || it == cache_off.end()) return;
+    for (size_t done = 0; done < ti.nbytes;) {
+      ssize_t w = pwrite(cache_fd, (const char*)dst + done, std::min<size_t>(ti.nbytes - done, 1 << 28), (off_t)(it->second + done));
+      if (w < 0 && errno == EINTR) continue;
+      if (w <= 0) {
+        fprintf(stderr, "load cache: write failed (%s): cache abandoned\n", strerror(errno));
+        close(cache_fd);
+        cache_fd = -1;
+        ConvCache::rm_rf(cache_dir);
+        return;
+      }
+      done += (size_t)w;
+    }
+    std::lock_guard<std::mutex> l(mu);
+    cache_written.insert(name);
+  }
+  // After the model is loaded: flush, write config.json and the manifest (last), drop the file's cached pages.
+  void cache_finish() const {
+    if (cache_fd < 0) return;
+    int fd = cache_fd;
+    cache_fd = -1;
+    fcntl(fd, F_FULLFSYNC);
+    if (void* p = mmap(nullptr, cache_bytes, PROT_READ, MAP_SHARED, fd, 0); p != MAP_FAILED) {
+      msync(p, cache_bytes, MS_INVALIDATE);
+      munmap(p, cache_bytes);
+    }
+    close(fd);
+    std::string c;
+    json_dump(cfg, c);
+    std::string m = "{\"key\":\"" + cache_key + "\",\"source\":\"" + inner->dir + "\",\"source_id\":\"" + inner->id() +
+                    "\",\"converter\":" + std::to_string(ConvCache::kVersion) + ",\"kind\":\"" + kind() + "\",\"unwritten\":[";
+    bool first = true;
+    for (auto& [k, o] : cache_off)
+      if (!cache_written.count(k)) { m += (first ? "\"" : ",\"") + k + "\""; first = false; }
+    m += "]}";
+    auto put = [&](const std::string& f, const std::string& s2) {
+      FILE* fp = fopen((cache_dir + "/" + f).c_str(), "w");
+      if (!fp) return false;
+      const bool ok = fwrite(s2.data(), 1, s2.size(), fp) == s2.size();
+      return fclose(fp) == 0 && ok;
+    };
+    if (!put("config.json", c) || !put("inferd.json", m)) {
+      fprintf(stderr, "load cache: could not write %s: removed\n", cache_dir.c_str());
+      ConvCache::rm_rf(cache_dir);
+      return;
+    }
+    cache_note = "cache written: " + cache_dir + " (" + std::to_string(cache_bytes >> 20) + " MiB)";
+  }
   std::string id() const override { return inner->id(); }
   std::string kind() const override {
     return std::string("safetensors") + (names.identity() ? "" : "+" + names.name) + (bits ? "+affine" + std::to_string(bits) + "g" + std::to_string(gs) : "");
@@ -165,7 +389,7 @@ struct ConvertedSource : TensorSource {
              "LOAD_QUANT): %d converted, %.2f GiB bf16 -> %.2f GiB in %.1f s",
              dir.c_str(), n_renamed, names.name.c_str(), n_plus1, sz.name.c_str(), n_quant, bits, gs, conv_n,
              conv_in / 1073741824.0, conv_out / 1073741824.0, conv_s);
-    return b;
+    return cache_note.empty() ? std::string(b) : std::string(b) + "; " + cache_note;
   }
 };
 
