@@ -392,6 +392,13 @@ struct Scheduler {
   int admit_lookahead = knob::i(KN::ADMIT_LOOKAHEAD);
   int admit_age = knob::i(KN::ADMIT_AGE);
   SpillTier* spill = nullptr;  // SSD tier (SPILL_DIR), or none
+  uint64_t stat_async_waits = 0;  // SPILL_ASYNC: evictions / allocations that had to wait for the writer
+  size_t async_pinned = 0;        // SPILL_ASYNC: blocks pinned for the writer and not yet unpinned
+  // SPILL_ASYNC: unpin the blocks of finished writes (wait: first wait until every queued write is done).
+  void async_unpin(bool wait) {
+    if (wait) { spill->wait_all(); stat_async_waits++; }
+    for (int b : spill->poll()) { unref_block(b); async_pinned--; }
+  }
   // Most decoders that still get the full (8-token) block. 16k follow-ups, block 8 vs 5: N=4 339 vs 314 tok/s,
   // N=8 405 vs 445, N=16 450 vs 515 (real agent text accepts less than the spec_test prompts suggest).
   int spec_wide = knob::i(KN::SPEC_WIDE);
@@ -699,7 +706,7 @@ struct Scheduler {
     }
     size_t before = spill->n_spilled;
     const bool ok = spill->spill(h, tokens, blocks, std::max(-1, cache.nodes.at(id).snapshot), prio);
-    for (int b : spill->take_pins()) block_ref[b]++;  // SPILL_ASYNC: written in place by the writer; unpinned in step()
+    for (int b : spill->take_pins()) block_ref[b]++, async_pinned++;  // SPILL_ASYNC: written in place by the writer; unpinned by async_unpin
     if (!ok)
       fprintf(stderr, "spill: FAILED to write a %zu-block chain (%.1f GiB used of %.1f)\n", blocks.size(),
               spill->used / 1073741824.0, spill->quota / 1073741824.0);
@@ -1047,7 +1054,15 @@ struct Scheduler {
   // opportunistic: the slot is for a decode snapshot; with SNAP_KEEP_LIVE it never takes a chain's last snapshot.
   bool evict(size_t blocks, size_t slots, int keep = -1, bool opportunistic = false) {
     HostTimer ht(h_evict);
+    bool held = false;  // SPILL_ASYNC: this call released a block that stays allocated (pinned for the writer)
     while (n_free < blocks || free_slots.size() < slots) {
+      // SPILL_ASYNC: blocks this call released to the tier are only pinned, so n_free does not move and the loop went on
+      // to evict (and write out) every other chain in the cache (m6 lane 28 Nov). Wait for the writer once instead.
+      if (held && n_free < blocks && spill && spill->async && async_pinned) {
+        async_unpin(true);
+        held = false;
+        continue;
+      }
       int victim = -1;
       uint64_t best = UINT64_MAX;
       bool need_slot = free_slots.size() < slots;
@@ -1100,7 +1115,9 @@ struct Scheduler {
       PrefixCache::Node& n = cache.nodes[victim];
       if (n.snapshot != -1) spill_chain(victim);
       if (n.snapshot >= 0) { free_slots.push_back(n.snapshot); snapshot_count--; adm_drop_leaf++; }
-      unref_block(n.block);
+      const int vb = n.block;
+      unref_block(vb);
+      held |= block_ref[vb] > 0;
       cache.erase(victim);
     }
     return true;
@@ -1116,6 +1133,11 @@ struct Scheduler {
   int alloc_block(int prefer = -1) {
     if (n_free == 0) {
       evict(std::min<size_t>(evict_batch, mcap.n_blocks), 0);  // as many as it can
+      // SPILL_ASYNC: what evict() just sent to the SSD tier stays pinned (take_pins) until the writer is done with it, and
+      // step() unpins only at its start. On a pool that holds about one context (M6 27B, --agents 16: 890 blocks) the
+      // chain evicted for the next prompt was still pinned, nothing was free, and every other admission failed with
+      // "KV pool exhausted" (m6 lane 28 Nov, quick64 16 x 16k: 8 of 16 primes). Wait for the writer, unpin, then decide.
+      if (n_free == 0 && spill && spill->async && async_pinned) async_unpin(true);
       if (n_free == 0) return -1;
     }
     int b = prefer >= 0 && prefer < mcap.n_blocks && is_free[prefer] ? prefer : -1;
@@ -2173,7 +2195,7 @@ struct Scheduler {
   // One engine step. Returns false when there was nothing to do.
   bool step() {
     if (spill && spill->async)  // SPILL_ASYNC: blocks the writer has finished with (before a lookahead step too)
-      for (int b : spill->poll()) unref_block(b);
+      async_unpin(false);
     if (look) {
       if (look_ok()) return look_step();
       drain();

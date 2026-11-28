@@ -725,8 +725,8 @@ int main(int argc, char** argv) {
       rd.join();
       close(fd);
       if (sch.spill && sch.spill->async)
-        printf("inferd: SPILL_ASYNC: %.2f s in spill() (index + state copies), %.2f s waiting for the writer\n",
-               sch.spill->spill_s, sch.spill->async_wait_s);
+        printf("inferd: SPILL_ASYNC: %.2f s in spill() (index + state copies), %.2f s waiting for the writer (%llu block "
+               "allocations waited for it)\n", sch.spill->spill_s, sch.spill->async_wait_s, (unsigned long long)sch.stat_async_waits);
       printf("inferd: client disconnected (%d cached prefix blocks, %d snapshots; %.2f tokens per spec cycle; %llu preempted)\n",
              (int)sch.cache.nodes.size(), sch.snapshot_count,
              sch.stat_cycles ? (double)sch.stat_committed / sch.stat_cycles : 0.0, (unsigned long long)sch.stat_preempted);

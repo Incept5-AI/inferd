@@ -22,6 +22,7 @@
 // snapshot_count right) and slot contents. 4-slot runs (A and B only) are printed, not asserted: see main().
 //   clang++ -std=c++20 -g -O1 -fsanitize=address,undefined -Isrc tools/snapgap_test.cc -o build/snapgap_test && build/snapgap_test
 #include <algorithm>
+#include <filesystem>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -482,11 +483,73 @@ static FleetResult fleet_tail(int n, int snaps, int rounds, int step_tokens, con
   return res;
 }
 
+
+// ---- SPILL_ASYNC on a pool that holds about one context (m6 lane 28 Nov) ----
+// quick64 16 x 16k on the M6 with --agents 16 left 890 KV blocks: each prompt's admission evicted the previous agent's
+// chain to the SSD tier, SPILL_ASYNC kept those blocks pinned until the next step's poll(), alloc_block found nothing
+// free and the lone sequence failed with "KV pool exhausted" (every other prime). Here: 4 agents with 1,290-token prompts
+// and 200-token replies (47 blocks each) queue behind max_running 1 on a 64-block pool with the tier on. Every turn must
+// finish ("stop"), with SPILL_ASYNC=1 as with the synchronous tier.
+static int async_tight(bool async, unsigned long long& waits, unsigned long long& spilled, int blocks = 64) {
+  setenv("SPILL_ASYNC", async ? "1" : "0", 1);
+  char dir[] = "/tmp/snapgap-spill-XXXXXX";
+  if (!mkdtemp(dir)) { CHECK(false, "mkdtemp"); return 0; }
+  printf("\n== SPILL_ASYNC=%d, %d KV blocks, max_running 1, 4 agents x (1,290 + 200) tokens, SSD tier in %s ==\n", (int)async, blocks, dir);
+  int ok = 0;
+  {
+    StubModel m(4, blocks);
+    StubBackend be;
+    Scheduler sc(m, be, /*max_running=*/1, /*step_tokens=*/512);
+    SpillTier tier(m, nullptr, dir, 1.0);
+    sc.spill = &tier;
+    CHECK(tier.async == async, "SPILL_ASYNC=%d read by the tier", (int)async);
+    std::map<uint64_t, Done> done;
+    sc.emit = [&](const Event& e) { if (e.done) done[e.id] = {e.cached_tokens, e.completion_tokens, e.reason}; };
+    for (int k = 0; k < 4; k++) {
+      std::vector<int> v;
+      extend(v, 20 + k, 1490);
+      g_scripts[20 + k] = v;
+      sc.submit(req(100 + k, std::vector<int>(v.begin(), v.begin() + 1290)));
+    }
+    run_to_idle(sc, m, async ? "async tight" : "sync tight");
+    for (int k = 0; k < 4; k++) {
+      printf("  agent %d: %s, %d tokens\n", k, done[100 + k].reason.c_str(), done[100 + k].completion);
+      ok += done[100 + k].reason == "stop" && done[100 + k].completion == 201;
+    }
+    printf("  SSD tier: %llu spilled; %llu block allocations waited for the writer\n", (unsigned long long)tier.n_spilled,
+           (unsigned long long)sc.stat_async_waits);
+    waits = sc.stat_async_waits, spilled = sc.cache.nodes.size();  // blocks still cached in memory at the end
+    printf("  trie: %zu blocks cached in memory at the end\n", sc.cache.nodes.size());
+    CHECK(sc.async_pinned == 0 || async, "no pins without SPILL_ASYNC");
+    CHECK(tier.n_spilled > 0, "SPILL_ASYNC=%d tight pool: the tier took evicted chains (%llu)", (int)async, (unsigned long long)tier.n_spilled);
+    sc.spill = nullptr;
+  }
+  std::filesystem::remove_all(dir);
+  unsetenv("SPILL_ASYNC");
+  return ok;
+}
+
 int main() {
   // Only the knobs this test sets: the rest at their registry defaults.
   for (const char* k : {"SNAP_KEEP_GAP", "SNAP_KEEP_PE", "SNAP_KEEP_LIVE", "SNAP_TAIL", "SNAP_REDUNDANT", "SNAP_GEN", "SNAP_GEN_FORCE", "SNAP_BRANCH_MIN",
                         "MID_SNAP", "FANOUT_MIN", "PREFIX_ANY", "INFERD_DEBUG", "SPILL_DIR", "EVICT_BATCH", "ADMIT_RESERVE"})
     unsetenv(k);
+
+  // SPILL_ASYNC on a tight pool (m6 lane 28 Nov): every turn finishes, async as sync; the async run had to wait.
+  {
+    unsigned long long w_sync = 0, w_async = 0, s_sync = 0, s_async = 0;
+    const int ok_sync = async_tight(false, w_sync, s_sync), ok_async = async_tight(true, w_async, s_async);
+    // A pool that holds three chains: the fourth agent's admission must evict one chain, not every chain (blocks released
+    // to the writer stay allocated until it is done, so evict() used to go on to the next chain).
+    unsigned long long w3s = 0, w3a = 0, s3s = 0, s3a = 0;
+    const int ok3s = async_tight(false, w3s, s3s, 160), ok3a = async_tight(true, w3a, s3a, 160);
+    CHECK(ok3s == 4 && ok3a == 4, "160 blocks: %d / %d of 4 turns finished (sync / async)", ok3s, ok3a);
+    CHECK(s3a == s3s, "160 blocks: SPILL_ASYNC=1 keeps %llu trie blocks in memory, the synchronous tier %llu (over-eviction)", s3a, s3s);
+    CHECK(ok_sync == 4, "SPILL_ASYNC=0 tight pool: %d of 4 turns finished", ok_sync);
+    CHECK(ok_async == 4, "SPILL_ASYNC=1 tight pool: %d of 4 turns finished (KV pool exhausted behind pinned blocks?)", ok_async);
+    CHECK(w_sync == 0 && w_async > 0, "writer waits: sync %llu (want 0), async %llu (want > 0: the case was reached)", w_sync, w_async);
+    if (getenv("ASYNC_ONLY")) { printf("%s: %d/%d checks passed\n", fails ? "FAILED" : "ok", total - fails, total); return fails ? 1 : 0; }
+  }
 
   // TAIL_ONLY=N[,SNAPS]: one SNAP_TAIL fleet (no asserts), for diagnosis (FLEET_VERBOSE=1 lists the misses).
   if (const char* t = knob::raw(KN::TAIL_ONLY)) {
