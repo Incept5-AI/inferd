@@ -270,10 +270,13 @@ kernel void ink_ds_mk_gate(device const float* P [[buffer(0)]], device const bfl
 
 // ---- proposal: l = cap tanh((base[b][step] + markov[b] + fold_bias) / cap) over the unpadded vocabulary, argmax
 // (ties: the lower id). prev[b] = drafts[b][step] = the pick. grid (B), 1024 threads.
-template <typename TB>
+// MAP (INK_DVOCAB): base / mk / fbias hold a.Vu compacted ids in ascending id order, map[v] = the id (so the lowest
+// index is still the lowest id on ties); the pick is map[v].
+template <typename TB, bool MAP>
 kernel void ink_ds_pick(device const TB* base [[buffer(0)]], device const float* mk [[buffer(1)]],
                         device const float* fbias [[buffer(2)]], device int* prev [[buffer(3)]],
                         device int* drafts [[buffer(4)]], constant DsMk& a [[buffer(5)]],
+                        device const int* map [[buffer(6)]],
                         uint b [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
                         uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
   threadgroup float bv[32];
@@ -298,12 +301,15 @@ kernel void ink_ds_pick(device const TB* base [[buffer(0)]], device const float*
     int I = bi[0];
     for (int i = 1; i < 32; i++)
       if (bv[i] > B || (bv[i] == B && bi[i] < I)) { B = bv[i]; I = bi[i]; }
+    if (MAP) I = map[I];
     prev[b] = I;
     drafts[b * (a.W - 1) + a.step] = I;
   }
 }
-#define INK_DS_PICK(NAME, TB)                                                                                    \
-  template [[host_name(NAME)]] kernel void ink_ds_pick<TB>(device const TB*, device const float*, device const float*, \
-                                                           device int*, device int*, constant DsMk&, uint, uint, uint, uint);
-INK_DS_PICK("ink_ds_pick", float)
-INK_DS_PICK("ink_ds_pick_b16", bfloat)
+#define INK_DS_PICK(NAME, TB, MAP)                                                                                \
+  template [[host_name(NAME)]] kernel void ink_ds_pick<TB, MAP>(device const TB*, device const float*,             \
+      device const float*, device int*, device int*, constant DsMk&, device const int*, uint, uint, uint, uint);
+INK_DS_PICK("ink_ds_pick", float, false)
+INK_DS_PICK("ink_ds_pick_b16", bfloat, false)
+INK_DS_PICK("ink_ds_pick_map", float, true)
+INK_DS_PICK("ink_ds_pick_b16_map", bfloat, true)

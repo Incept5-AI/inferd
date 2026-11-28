@@ -21,9 +21,11 @@
 //            step has at most 8 rows, so greedy output is the same with drafts on or off. Inkling::commit applies the
 //            accepted rows' conv states.
 #pragma once
+#include <algorithm>
 #include <cmath>
 #include "model.h"
 #include "dspark_args.h"
+#include "dvocab.h"
 
 // Cost-priced depth (IDEAS #10, the DeepSeek lane's DsDepth): k in [0, K] maximising E(k) / T(k), E(k) = 1 +
 // sum_{j<=k} prod_{i<=j} a_i (a_i = acceptance of draft i given drafts 1..i-1 were; Beta(3,1) prior, forgetting),
@@ -175,6 +177,12 @@ struct InkDraft {
   struct Lyr { BufRef in_ln, post_ln, qn, kn, kn_ctx, mixw, Wqkv, Wkvc, Wo, Wgu, Wd; };
   Lyr Ls[NL];
   BufRef norm, mask, alpha, mk_norm, w1, rnn_w, rnn_b, fold, fbias;
+  // INK_DVOCAB=N (Q4, IDEAS #9; drafter-only): the drafter scores Vd ids (the first N of dvocab.h's ranking plus the
+  // special tail >= 199,990, ascending), from compacted copies of the head / fold / fold bias; dmap[i] = the i-th id.
+  // Each kept logit is computed as the full head computes it (same row kernel, same K order), so a pick inside the set
+  // is the full pick; a target token outside it is only a rejected draft. Verification is unchanged (drafted == plain).
+  int Vd = 0;
+  BufRef dhead, dmap;
   // state and scratch
   BufRef RK, RV, tag, mkr;                 // rings [slot][layer][Hkv][cap][Dh] bf16, tags [slot][cap], Markov [slot][cap][D]
   BufRef mix, kvc;                         // context: [3][rows][D] bf16, [layers][rows][2 Hkv Dh] bf16
@@ -264,6 +272,26 @@ struct InkDraft {
         m.lin(e, m.unembed, hoT, fold, Vu, rank, D);
         m.lin(e, hob, m.unembed, fbias, 1, Vu, D, true);
       });
+    }
+    if (const int n = knob::i(KN::INK_DVOCAB); n > 0) {
+      std::vector<int> ids(kInkDvocab, kInkDvocab + std::min(n, kInkDvocabN));
+      for (int t = 199990; t < Vu; t++) ids.push_back(t);
+      std::sort(ids.begin(), ids.end());
+      ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+      ids.erase(std::remove_if(ids.begin(), ids.end(), [&](int t) { return t < 0 || t >= Vu; }), ids.end());
+      Vd = (int)ids.size();
+      dhead = c.alloc((size_t)Vd * D * 2);
+      BufRef f2 = c.alloc((size_t)Vd * rank * 2), b2 = c.alloc((size_t)Vd * 4);
+      dmap = c.alloc((size_t)Vd * 4);
+      for (int i = 0; i < Vd; i++) {
+        memcpy(dhead.ptr<char>() + (size_t)i * D * 2, m.unembed.ptr<char>() + (size_t)ids[i] * D * 2, (size_t)D * 2);
+        memcpy(f2.ptr<char>() + (size_t)i * rank * 2, fold.ptr<char>() + (size_t)ids[i] * rank * 2, (size_t)rank * 2);
+        b2.ptr<float>()[i] = fbias.ptr<float>()[ids[i]];
+        dmap.ptr<int>()[i] = ids[i];
+      }
+      fold = f2; fbias = b2;
+      fprintf(stderr, "inkling dspark: INK_DVOCAB=%d: drafting from %d of %d ids (head %.0f MB)\n", n, Vd, Vu,
+              (double)Vd * D * 2 / 1e6);
     }
     alloc();
   }
@@ -370,17 +398,19 @@ struct InkDraft {
       // base logits [B][W-1][Vu]: f32 GEMV up to 8 rows (one head read), else the NAX GEMM in bf16 (the ink_mv16 f32
       // path re-reads the 0.92 GB head every 8 rows: at 4 sequences the drafter pass cost more than it saved)
       const bool wide = B * (W - 1) > 8;
-      m.lin(e, dh, m.unembed, base, B * (W - 1), Vu, D, !wide);
+      const int Vs = Vd ? Vd : Vu;
+      m.lin(e, dh, Vd ? dhead : m.unembed, base, B * (W - 1), Vs, D, !wide);
       for (int s = 0; s < k; s++) {
-        DsMk mk{D, W, rank, Vu, s, cap, m.cfg.final_cap};
+        DsMk mk{D, W, rank, Vs, s, cap, m.cfg.final_cap};
         e.k("ink_ds_mk_in").buf(0, state).buf(1, w1).buf(2, prev).buf(3, dh).buf(4, mkr).buf(5, pos).buf(6, mkin)
             .args(7, mk).buf(8, slots);
         e.groups(MTLSizeMake(B, 1, 1), MTLSizeMake(256, 1, 1));
         m.lin(e, mkin, rnn_w, mkp, B, 3 * rank, 2 * rank + 2 * D, true);
         e.k("ink_ds_mk_gate").buf(0, mkp).buf(1, rnn_b).buf(2, state).buf(3, latent).args(4, mk);
         e.groups(MTLSizeMake(B, 1, 1), MTLSizeMake(rank, 1, 1));
-        m.lin(e, latent, fold, mklog, B, Vu, rank, true);
-        e.k(wide ? "ink_ds_pick_b16" : "ink_ds_pick").buf(0, base).buf(1, mklog).buf(2, fbias).buf(3, prev).buf(4, drafts).args(5, mk);
+        m.lin(e, latent, fold, mklog, B, Vs, rank, true);
+        e.k(Vd ? (wide ? "ink_ds_pick_b16_map" : "ink_ds_pick_map") : (wide ? "ink_ds_pick_b16" : "ink_ds_pick"))
+            .buf(0, base).buf(1, mklog).buf(2, fbias).buf(3, prev).buf(4, drafts).args(5, mk).buf(6, Vd ? dmap : base);
         e.groups(MTLSizeMake(B, 1, 1), MTLSizeMake(1024, 1, 1));
       }
     });

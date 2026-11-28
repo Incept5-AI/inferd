@@ -128,6 +128,7 @@ constexpr double kBig = 1e18;
   X(INK_LEVELS, Perf, None, Flag, 1, "", 0, 1, "Inkling 2 Mini: one concurrent encoder per step with dependency levels; 0 = the serial encoder (same bits). Read in models/inkling/model.h") \
   X(INK_DSPARK, Correctness, DrafterOnly, Flag, 0, "", 0, 1, "ink_server: draft with the checkpoint's DSpark head (mtp.safetensors) and verify on the target (drafted == plain). Read in tools/ink_server.mm") \
   X(INK_DSPARK_K, Perf, None, Atoi, 7, "", 1, 7, "ink_server: the most drafts per round with INK_DSPARK. Read in tools/ink_server.mm") \
+  X(INK_DVOCAB, Correctness, DrafterOnly, Atoi, 0, "", 0, 1 << 20, "ink_server with INK_DSPARK: the DSpark drafter scores only the first N ids of models/inkling/dvocab.h's frequency ranking (+ the special tail), from compacted head / fold copies (Q4, IDEAS #9); 0 = the full 200,058-id vocabulary. Drafter-only: a target token outside the set is a rejected draft, outputs are unchanged. Read in models/inkling/dspark.h") \
   X(INK_SPEC_ROWS, Perf, None, Atoi, 8, "", 1, 8, "ink_server: verify rows per request the scratch is sized for with INK_DSPARK. Read in tools/ink_server.mm") \
   X(INK_SPEC_JOINT, Perf, None, Flag, 1, "", 0, 1, "ink_server: one draft-depth decision per step for all decoding requests, priced by the measured step time (IDEAS #50); 0 = the per-request controller. Read in tools/ink_server.mm") \
   X(INK_SPEC_MAXB, Perf, None, Atoi, 8, "8 with INK_SPEC_JOINT, 2 without", 0, 1024, "ink_server: no drafts while more than this many requests decode. Read in tools/ink_server.mm") \
