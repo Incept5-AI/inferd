@@ -303,6 +303,22 @@ int main(int argc, char** argv) {
     for (auto& l : out.lines) answered += l.rfind("{\"id\":100,\"done\":\"cancelled\"", 0) == 0;
     if (answered != 4) { fprintf(stderr, "srvproto_test: FAIL: a cancel before admission answered in %d of 4 dialects\n", answered); return 1; }
   }
+  {  // S7: server.mm's dialect (kInferd): a line its reader refused, answered by srv::serve with error_line, is the
+     // event_line server.mm wrote for it (Scheduler Event{reject_id, {}, true, reject, 0, 0, 0}), for any id and reason
+    int bad = 0, n = 0;
+    for (uint64_t id : {1ull, 42ull, 9007199254740993ull, 9223372036854775808ull, 18446744073709551615ull})
+      for (const std::string why : {std::string("error: overloaded: the engine's request inbox is full (INFERD_INBOX_MIB)"),
+                                    std::string("error: bad request: request line exceeds INFERD_MAX_LINE_MIB (64 MiB)"),
+                                    std::string("error: bad request: json: \"x\"\\ \n") + std::string(400, 'z')}) {
+        std::string ev;
+        srv::event_line(ev, id, true, 0, why, 0, 0, 0, "");
+        n++;
+        if (srv::error_line(srv::kInferd, (long long)id, why) + "\n" != ev) {
+          if (bad++ < 3) fprintf(stderr, "srvproto_test: kInferd error_line differs from event_line for id %llu\n", (unsigned long long)id);
+        }
+      }
+    if (bad) { fprintf(stderr, "srvproto_test: FAIL: %d of %d kInferd refusals differ from server.mm's event lines\n", bad, n); return 1; }
+  }
   if (const int bad = invariants(out.lines)) {
     fprintf(stderr, "srvproto_test: FAIL: %d invariant violation(s)\n", bad);
     return 1;

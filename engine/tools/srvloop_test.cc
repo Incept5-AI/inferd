@@ -367,7 +367,39 @@ int main() {
            w, n.made, n.admitted, n.rounds, n.iters, n.multi_rows, n.trims, n.pipe_steps, n.admit_drains, n.round_drains,
            n.refusals, n.dropped);
   }
+  {  // S7b: the op hook (an engine answers lines itself; the rest go to the loop) and input bounds on a serve() connection
+    const char* w = "op hook";
+    Counts n;
+    srv::Engine e = stub(srv::kHy4, 64, 2, Feat{}, n);
+    int seen = 0;
+    e.op = [&](srv::In& in, const srv::Tok& tok) {
+      seen++;
+      if (in.text.find("\"ping\"") == std::string::npos) return false;
+      const json::Value v = json::parse(in.text);
+      tok.write("{\"id\":" + std::to_string(v["id"].i64()) + ",\"done\":\"pong\",\"p\":0,\"c\":0,\"cached\":0}\n");
+      return true;
+    };
+    e.bounds.max_line = 200;
+    int sv[2];
+    socketpair(AF_UNIX, SOCK_STREAM, 0, sv);
+    std::thread th([&] { srv::serve(e, sv[1], 64u << 20, 30); });
+    Client c{sv[0]};
+    c.send(R"({"op":"ping","id":11})");
+    c.send(R"({"op":"gen","id":12,"tokens":[1,2,3],"max_tokens":4})");
+    c.send(R"({"op":"gen","pad":")" + std::string(300, 'x') + R"(","id":13})");  // over max_line: answered to its tail id
+    c.send(R"({"op":"ping","id":14})");
+    check(c.until([&] { return c.done.count(11) && c.done.count(12) && c.done.count(13) && c.done.count(14); }), "all answered", w);
+    check(c.done[11]["done"].s == "pong" && c.done[14]["done"].s == "pong", "the hook's own lines (Tok::write)", w);
+    check(c.toks[12] == replay({1, 2, 3}, 4) && c.done[12]["done"].s == "length", "a line the hook leaves goes to the loop", w);
+    check(c.done[13]["done"].s == "error: bad request: request line exceeds INFERD_MAX_LINE_MIB (0 MiB)" && c.toks[13].empty(),
+          "an oversized line is answered to its tail id (Bounds::max_line)", w);
+    check(seen == 4, "the hook sees every line, a refused one too (server.mm answers its own)", w);
+    close(sv[0]);
+    th.join();
+    check(n.made == n.destroyed && n.gone == 1, "disconnect", w);
+    printf("srvloop_test: %s: %d lines through the hook, 2 answered by it, an oversized line refused to its tail id\n", w, seen);
+  }
   if (bad) { fprintf(stderr, "srvloop_test: FAIL %d of %d\n", bad, checks); return 1; }
-  printf("srvloop_test: ok (%d checks, four dialects)\n", checks);
+  printf("srvloop_test: ok (%d checks, four dialects + the op hook)\n", checks);
   return 0;
 }

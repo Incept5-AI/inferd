@@ -42,7 +42,7 @@
 #include "../src/registry.h"
 #include "../src/spec/make.h"
 #include "../src/core/protocol.h"
-#include "../src/core/srv_proto.h"
+#include "../src/core/server_loop.h"  // srv::Conn, srv::Tok (src/core/srv_proto.h)
 #include "../src/backend/metal/backend.h"
 
 using srv::base64_u16;  // image features (src/core/srv_proto.h)
@@ -420,6 +420,119 @@ int main(int argc, char** argv) {
     if (ls < 0) return 1;
     printf("inferd: listening on %s\n", argv[2]);
 
+    // One request line: server.mm's own request handling (S7: the srv::Engine op hook, called for every line). Cancel,
+    // stats, vocab, ctx_* / session_* and gen into the Scheduler; answers and errors go out through tok.write and the
+    // Scheduler's emit. A malformed field fails its request, never the engine (strict json.h throws).
+    auto handle = [&](srv::In& msg, const srv::Tok& tok) -> bool {
+      try {
+        if (!msg.reject.empty()) {  // refused by the reader (R02)
+          if (msg.reject_id) sch.emit(Event{msg.reject_id, {}, true, msg.reject, 0, 0, 0});
+          return true;
+        }
+        const json::Value& v = msg.v;
+        uint64_t id = (uint64_t)v["id"].i64();
+        if (v["op"].s == "cancel") { sch.cancel(id); return true; }
+        {  // agent contexts and sessions (Scheduler: "Agent contexts and sessions")
+          const std::string& op = v["op"].s;
+          std::string why, extra;
+          if (!op.empty()) sch.drain();  // cache and session operations run with nothing in flight
+          if (op == "ctx_drop") why = sch.ctx_drop(str_field(v, "ctx"));
+          else if (op == "ctx_offload") why = sch.ctx_offload(str_field(v, "ctx"));
+          else if (op == "session_drop") why = sch.session_drop(str_field(v, "session"), false);
+          else if (op == "session_offload") why = sch.session_drop(str_field(v, "session"), true);
+          else if (op == "stats") why = "ok";
+          if (!why.empty()) {
+            extra = ",\"stats\":" + sch.stats_json();
+            tok.write(srv::op_done(id, why, extra));
+            return true;
+          }
+        }
+        if (v["op"].s == "vocab") {  // structured output: the vocabulary as bytes (src/core/grammar.h)
+          auto vb = std::make_shared<gram::Vocab>();
+          for (auto& h : v["hex"].a) {
+            std::string b;
+            for (size_t k = 0; k + 1 < h.s.size(); k += 2) b += (char)strtol(h.s.substr(k, 2).c_str(), nullptr, 16);
+            vb->bytes.push_back(std::move(b));
+          }
+          vb->text.assign(vb->bytes.size(), 1);
+          for (auto& t : v["special"].a) if (t.i() >= 0 && t.i() < (int)vb->text.size()) vb->text[t.i()] = 0;
+          gram::vocab() = vb;
+          printf("inferd: vocabulary for structured output: %zu tokens\n", vb->bytes.size());
+          if (v.has("tail_ws")) {  // SNAP_TAIL: [[id, class], ...] for whitespace tokens (Scheduler::tail_class)
+            sch.tail_class.assign(vb->bytes.size(), 0);
+            size_t n = 0;
+            for (auto& e : v["tail_ws"].a)
+              if (e.type == json::Value::Arr && e.a.size() == 2 && e.a[0].i() >= 0 && e.a[0].i() < (int)vb->bytes.size())
+                sch.tail_class[e.a[0].i()] = (uint8_t)(e.a[1].i() & 7), n++;
+            printf("inferd: whitespace classes for %zu tokens (SNAP_TAIL %s)\n", n, sch.snap_tail ? "on" : "off");
+          }
+          return true;
+        }
+        if (v.has("op") && v["op"].s != "gen") throw std::runtime_error("unknown op");
+        // Typed fields (R03); ranges and token ids are checked by Scheduler::submit (Scheduler::invalid).
+        Request r;
+        r.id = id;
+        if (!v.has("tokens")) throw std::runtime_error("tokens missing");
+        for (auto& t : arr_field(v, "tokens")) r.prompt.push_back(t.i());
+        if (v.has("max_tokens")) r.max_tokens = v["max_tokens"].i();
+        if (v.has("temperature")) r.temperature = (float)num_field(v, "temperature", 0, 1e4);
+        if (v.has("top_p")) r.top_p = (float)num_field(v, "top_p", 0, 1);
+        if (v.has("top_k")) r.top_k = v["top_k"].i();
+        if (v.has("spec_truncate")) r.spec_truncate = v["spec_truncate"].i() != 0;  // opt-in approximation (R03)
+        if (v.has("seed")) { r.seed = (uint64_t)v["seed"].i64(); r.has_seed = true; }
+        if (v.has("max_context")) r.max_context = v["max_context"].i();
+        if (v.has("priority")) r.priority = std::clamp(v["priority"].i(), -10, 10);  // a bounded scale (Codex R06)
+        for (auto& t : arr_field(v, "stop")) r.stop_ids.push_back(t.i());
+        for (auto& t : arr_field(v, "snap_at")) r.snap_hints.push_back(t.i());
+        if (v.has("gen_snap")) r.gen_snap = v["gen_snap"].i() != 0;  // decode snapshots (Scheduler::snap_gen)
+        if (v.has("tail_trim")) r.tail_trim = v["tail_trim"].i() != 0;  // the reply re-renders stripped (SNAP_TAIL)
+        // OpenAI / vLLM extras (src/core/logits_proc.h: processing on the host sampler, logprobs); shapes here, ranges
+        // in Scheduler::invalid (the same lproc::check).
+        if (std::string why = lproc::parse(v, r.proc, INT32_MAX); !why.empty()) {
+          sch.emit(Event{id, {}, true, "error: bad request: " + why, (int)r.prompt.size(), 0, 0});
+          return true;
+        }
+        if (v.has("ctx")) {  // save a context: compute, snapshot, register (no output)
+          r.prefill_only = true;
+          r.ctx_name = str_field(v, "ctx");
+          r.ctx_pin = v.has("pin") && v["pin"].i() != 0;
+          r.ctx_ssd = v.has("ssd") && v["ssd"].i() != 0;
+        }
+        if (v.has("session")) r.session = str_field(v, "session");
+        if (v.has("no_cache")) r.no_cache = v["no_cache"].i() != 0;
+        for (auto& t : arr_field(v, "mrope")) r.mrope.push_back(t.i());
+        if (v.has("rope_delta")) r.rope_delta = v["rope_delta"].i();
+        if (v.has("embeds")) r.embeds = base64_u16(str_field(v, "embeds", SIZE_MAX));
+        if (v.has("json_schema")) {  // structured output (src/core/grammar.h); a schema needs the "vocab" op first
+          if (!gram::vocab()) {
+            sch.emit(Event{id, {}, true, "error: json_schema needs the vocab op first", (int)r.prompt.size(), 0, 0});
+            return true;
+          }
+          const Schema* sc = static_cast<const Schema*>(msg.pre.get());  // compiled on the reader thread (prep_line)
+          if (!sc || !sc->grammar) {
+            sch.emit(Event{id, {}, true, "error: json_schema: " + (sc ? sc->grammar_err : std::string()), (int)r.prompt.size(), 0, 0});
+            return true;
+          }
+          const auto& g = sc->grammar;
+          const int think_end = v.has("think_end") ? v["think_end"].i() : -1;
+          if (think_end < -1 || think_end >= mi.vocab) throw std::runtime_error("think_end out of range");
+          r.grammar = std::make_shared<gram::Matcher>(g, think_end);
+          if (!g->loose.empty() && knob::raw(KN::INFERD_DEBUG)) {
+            fprintf(stderr, "id%llu json_schema: not enforced:", (unsigned long long)id);
+            for (auto& l : g->loose) fprintf(stderr, " [%s]", l.c_str());
+            fprintf(stderr, "\n");
+          }
+        }
+        sch.submit(std::move(r));
+      } catch (std::exception& ex) {
+        uint64_t eid = 0;
+        try { eid = (uint64_t)msg.v["id"].i64(); } catch (...) {}
+        fprintf(stderr, "bad request id%llu: %s\n", (unsigned long long)eid, ex.what());
+        std::string why = "error: bad request: " + plain(ex.what(), 140);  // plain text, as for json_schema errors
+        if (eid && msg.v["op"].s != "cancel" && msg.v["op"].s != "vocab") sch.emit(Event{eid, {}, true, why, 0, 0, 0});
+      }
+      return true;
+    };
     srv::Bounds bounds;  // R02 (see max_line)
     bounds.name = "inferd";
     bounds.max_line = max_line;
@@ -440,113 +553,9 @@ int main(int argc, char** argv) {
         conn.take(msgs, sch.idle(), &gone);
         while (stopping) std::this_thread::sleep_for(std::chrono::seconds(1));  // the shutdown thread owns it now
         std::lock_guard<std::mutex> sl(sch_mu);
-        for (auto& msg : msgs) try {  // a malformed field fails its request, never the engine (strict json.h throws)
-          if (!msg.reject.empty()) {  // refused by the reader (R02)
-            if (msg.reject_id) sch.emit(Event{msg.reject_id, {}, true, msg.reject, 0, 0, 0});
-            continue;
-          }
-          const json::Value& v = msg.v;
-          uint64_t id = (uint64_t)v["id"].i64();
-          if (v["op"].s == "cancel") { sch.cancel(id); continue; }
-          {  // agent contexts and sessions (Scheduler: "Agent contexts and sessions")
-            const std::string& op = v["op"].s;
-            std::string why, extra;
-            if (!op.empty()) sch.drain();  // cache and session operations run with nothing in flight
-            if (op == "ctx_drop") why = sch.ctx_drop(str_field(v, "ctx"));
-            else if (op == "ctx_offload") why = sch.ctx_offload(str_field(v, "ctx"));
-            else if (op == "session_drop") why = sch.session_drop(str_field(v, "session"), false);
-            else if (op == "session_offload") why = sch.session_drop(str_field(v, "session"), true);
-            else if (op == "stats") why = "ok";
-            if (!why.empty()) {
-              extra = ",\"stats\":" + sch.stats_json();
-              conn.out.out += srv::op_done(id, why, extra);
-              continue;
-            }
-          }
-          if (v["op"].s == "vocab") {  // structured output: the vocabulary as bytes (src/core/grammar.h)
-            auto vb = std::make_shared<gram::Vocab>();
-            for (auto& h : v["hex"].a) {
-              std::string b;
-              for (size_t k = 0; k + 1 < h.s.size(); k += 2) b += (char)strtol(h.s.substr(k, 2).c_str(), nullptr, 16);
-              vb->bytes.push_back(std::move(b));
-            }
-            vb->text.assign(vb->bytes.size(), 1);
-            for (auto& t : v["special"].a) if (t.i() >= 0 && t.i() < (int)vb->text.size()) vb->text[t.i()] = 0;
-            gram::vocab() = vb;
-            printf("inferd: vocabulary for structured output: %zu tokens\n", vb->bytes.size());
-            if (v.has("tail_ws")) {  // SNAP_TAIL: [[id, class], ...] for whitespace tokens (Scheduler::tail_class)
-              sch.tail_class.assign(vb->bytes.size(), 0);
-              size_t n = 0;
-              for (auto& e : v["tail_ws"].a)
-                if (e.type == json::Value::Arr && e.a.size() == 2 && e.a[0].i() >= 0 && e.a[0].i() < (int)vb->bytes.size())
-                  sch.tail_class[e.a[0].i()] = (uint8_t)(e.a[1].i() & 7), n++;
-              printf("inferd: whitespace classes for %zu tokens (SNAP_TAIL %s)\n", n, sch.snap_tail ? "on" : "off");
-            }
-            continue;
-          }
-          if (v.has("op") && v["op"].s != "gen") throw std::runtime_error("unknown op");
-          // Typed fields (R03); ranges and token ids are checked by Scheduler::submit (Scheduler::invalid).
-          Request r;
-          r.id = id;
-          if (!v.has("tokens")) throw std::runtime_error("tokens missing");
-          for (auto& t : arr_field(v, "tokens")) r.prompt.push_back(t.i());
-          if (v.has("max_tokens")) r.max_tokens = v["max_tokens"].i();
-          if (v.has("temperature")) r.temperature = (float)num_field(v, "temperature", 0, 1e4);
-          if (v.has("top_p")) r.top_p = (float)num_field(v, "top_p", 0, 1);
-          if (v.has("top_k")) r.top_k = v["top_k"].i();
-          if (v.has("spec_truncate")) r.spec_truncate = v["spec_truncate"].i() != 0;  // opt-in approximation (R03)
-          if (v.has("seed")) { r.seed = (uint64_t)v["seed"].i64(); r.has_seed = true; }
-          if (v.has("max_context")) r.max_context = v["max_context"].i();
-          if (v.has("priority")) r.priority = std::clamp(v["priority"].i(), -10, 10);  // a bounded scale (Codex R06)
-          for (auto& t : arr_field(v, "stop")) r.stop_ids.push_back(t.i());
-          for (auto& t : arr_field(v, "snap_at")) r.snap_hints.push_back(t.i());
-          if (v.has("gen_snap")) r.gen_snap = v["gen_snap"].i() != 0;  // decode snapshots (Scheduler::snap_gen)
-          if (v.has("tail_trim")) r.tail_trim = v["tail_trim"].i() != 0;  // the reply re-renders stripped (SNAP_TAIL)
-          // OpenAI / vLLM extras (src/core/logits_proc.h: processing on the host sampler, logprobs); shapes here, ranges
-          // in Scheduler::invalid (the same lproc::check).
-          if (std::string why = lproc::parse(v, r.proc, INT32_MAX); !why.empty()) {
-            sch.emit(Event{id, {}, true, "error: bad request: " + why, (int)r.prompt.size(), 0, 0});
-            continue;
-          }
-          if (v.has("ctx")) {  // save a context: compute, snapshot, register (no output)
-            r.prefill_only = true;
-            r.ctx_name = str_field(v, "ctx");
-            r.ctx_pin = v.has("pin") && v["pin"].i() != 0;
-            r.ctx_ssd = v.has("ssd") && v["ssd"].i() != 0;
-          }
-          if (v.has("session")) r.session = str_field(v, "session");
-          if (v.has("no_cache")) r.no_cache = v["no_cache"].i() != 0;
-          for (auto& t : arr_field(v, "mrope")) r.mrope.push_back(t.i());
-          if (v.has("rope_delta")) r.rope_delta = v["rope_delta"].i();
-          if (v.has("embeds")) r.embeds = base64_u16(str_field(v, "embeds", SIZE_MAX));
-          if (v.has("json_schema")) {  // structured output (src/core/grammar.h); a schema needs the "vocab" op first
-            if (!gram::vocab()) {
-              sch.emit(Event{id, {}, true, "error: json_schema needs the vocab op first", (int)r.prompt.size(), 0, 0});
-              continue;
-            }
-            const Schema* sc = static_cast<const Schema*>(msg.pre.get());  // compiled on the reader thread (prep_line)
-            if (!sc || !sc->grammar) {
-              sch.emit(Event{id, {}, true, "error: json_schema: " + (sc ? sc->grammar_err : std::string()), (int)r.prompt.size(), 0, 0});
-              continue;
-            }
-            const auto& g = sc->grammar;
-            const int think_end = v.has("think_end") ? v["think_end"].i() : -1;
-            if (think_end < -1 || think_end >= mi.vocab) throw std::runtime_error("think_end out of range");
-            r.grammar = std::make_shared<gram::Matcher>(g, think_end);
-            if (!g->loose.empty() && knob::raw(KN::INFERD_DEBUG)) {
-              fprintf(stderr, "id%llu json_schema: not enforced:", (unsigned long long)id);
-              for (auto& l : g->loose) fprintf(stderr, " [%s]", l.c_str());
-              fprintf(stderr, "\n");
-            }
-          }
-          sch.submit(std::move(r));
-        } catch (std::exception& ex) {
-          uint64_t eid = 0;
-          try { eid = (uint64_t)msg.v["id"].i64(); } catch (...) {}
-          fprintf(stderr, "bad request id%llu: %s\n", (unsigned long long)eid, ex.what());
-          std::string why = "error: bad request: " + plain(ex.what(), 140);  // plain text, as for json_schema errors
-          if (eid && msg.v["op"].s != "cancel" && msg.v["op"].s != "vocab") sch.emit(Event{eid, {}, true, why, 0, 0, 0});
-        }
+        srv::Tok tok;  // where handle writes its own lines (op answers)
+        tok.write = [&](const std::string& lines) { conn.out.write(lines); };
+        for (auto& msg : msgs) handle(msg, tok);
         if (!gone && !conn.out.flush(fd)) gone = true;  // events go out around each step, never blocking it (R02)
         if (!gone) {
           @autoreleasepool { sch.step(); }

@@ -1,4 +1,4 @@
-// One request loop for the per-model servers (Phase D slice 2, steps S5-S6; results/server-loop-2026-11-28 section 7).
+// One request loop for the per-model servers (Phase D slice 2, steps S5-S7; results/server-loop-2026-11-28 section 7).
 // srv::serve runs one client connection: it owns everything that is the same in every server (srv::Conn input and
 // output, line parsing, control ops, parse_gen, cancels before admission, FIFO admission, sampling, stop / length /
 // context end, done and cancel lines, release) and calls a narrow per-model srv::Engine for the rest: admission into
@@ -23,6 +23,9 @@ struct Tok {
   // end(stream, why): the stream ends without a token (why: "error: non-finite logits", ...): its done line is sent.
   std::function<void(Stream&, const std::string&)> end;
   std::function<int(Stream&, const float*, int)> draw;
+  // write(lines): event lines the engine built itself, complete with their newlines (S7: server.mm's op answers and its
+  // Scheduler's token / done events), queued as they are.
+  std::function<void(const std::string&)> write;
   size_t waiting = 0;  // requests still waiting for admission when the round began (after this iteration's admissions)
 };
 
@@ -30,6 +33,11 @@ struct Engine {
   const Dialect* d = nullptr;
   const char* name = "";
   int V = 0, cap = 0, reserve = 0, max_running = 1;
+  Bounds bounds;  // the connection's input bounds (S7: server.mm's R02; the per-model servers bound nothing)
+  // op(line, tok): the engine answers a line itself (true): server.mm takes every line into its own request handling
+  // (cancel, stats, vocab, ctx_* / session_*, gen into the Scheduler). false, or no hook: the loop parses it (parse_line,
+  // control, parse_gen). A line the reader refused (In::reject) that the hook leaves is answered with error_line.
+  std::function<bool(In&, const Tok&)> op;
   std::function<Stream*()> make;                                // a new per-model request (its Req derives from Stream)
   std::function<void(Stream*)> destroy;
   std::function<void(Stream&)> arrived = [](Stream&) {};        // a request parsed and queued (traces, arrival time)
@@ -60,7 +68,7 @@ struct Engine {
 // One client: returns when it disconnects, stops reading its events, or sends a line that does not parse.
 inline void serve(Engine& e, int fd, size_t max_out, double stall_s) {
   const Dialect& d = *e.d;
-  Conn conn(fd, max_out, stall_s);
+  Conn conn(fd, max_out, stall_s, e.bounds);
   std::deque<Stream*> waiting;
   std::vector<Stream*> running;
   auto sink = [&](const std::string& s) { conn.push(s); };
@@ -77,6 +85,7 @@ inline void serve(Engine& e, int fd, size_t max_out, double stall_s) {
     return false;
   };
   tok.draw = [&](Stream& s, const float* row, int V) { return sample(d, row, V, s); };
+  tok.write = [&](const std::string& lines) { conn.out.write(lines); };
   // Releases the cancelled (and, after a round, the finished) running streams, in order; a cancelled one is answered.
   auto release_done = [&] {
     for (size_t i = 0; i < running.size();) {
@@ -94,6 +103,11 @@ inline void serve(Engine& e, int fd, size_t max_out, double stall_s) {
     std::deque<In> lines;
     if (!conn.take(lines, waiting.empty() && running.empty() && !e.busy())) { alive = false; return; }
     for (auto& in : lines) {
+      if (e.op && e.op(in, tok)) continue;
+      if (!in.reject.empty()) {  // refused by the reader (Bounds): its error line, when it has an id
+        if (in.reject_id) sink(error_line(d, (long long)in.reject_id, in.reject));
+        continue;
+      }
       const std::string& line = in.text;
       if (line.empty()) continue;
       Line l;

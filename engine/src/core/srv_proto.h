@@ -148,6 +148,7 @@ struct OutQueue {
   uint64_t sent = 0, seen = 0;
   std::chrono::steady_clock::time_point progress = std::chrono::steady_clock::now();
   void push(const std::string& line) { out += line; out += '\n'; }
+  void write(const std::string& lines) { out += lines; }  // complete lines, newlines included
   bool pending() const { return !out.empty(); }
   size_t waiting() const { return out.size() - off; }
   bool flush(int fd) { return flush_out(fd, out, off, sent); }
@@ -387,11 +388,16 @@ struct Dialect {
   int max_tokens = 256;        // when the request has none (ds: 16)
   bool seed_exact = false;     // sampling ea7e2be: the seed through lproc::seed_of (any integer modulo 2^64; refused when
                                // not an integer), unseeded requests lproc::default_seed(id): hy4 / ink / glm5f
+  bool u64_id = false;         // ids printed unsigned (server.mm: an id is a uint64_t; ds prints them so too)
 };
 inline const Dialect kHy4{"hy4_server", false, true, false, 2, false, 256, true};
 inline const Dialect kInk{"ink_server", false, false, true, 1, true, 256, true};
 inline const Dialect kGlm5f{"glm5f_server", false, false, true, 1, true, 256, true};
 inline const Dialect kDs{"ds_server", true, false, false, 0, true, 16};
+// tools/server.mm (S7): its requests go to the core Scheduler through its srv::Engine op hook (every line), which
+// writes the Scheduler's own event lines; the loop uses the dialect only for lines nobody else answers (a line the
+// reader refused: error_line, byte-equal to server.mm's event_line; srvproto_test checks it).
+inline const Dialect kInferd{"inferd", false, false, false, 0, true, 256, false, true};
 
 // A request's protocol state: the per-model servers' Req structs derive from it.
 struct Stream {
@@ -435,7 +441,7 @@ inline bool parse_line(const Dialect& d, const std::string& text, Line& l) {
 
 inline std::string head(const Dialect& d, long long id) {
   char b[64];
-  if (d.ds) snprintf(b, sizeof b, "{\"id\":%llu,", (unsigned long long)id);
+  if (d.ds || d.u64_id) snprintf(b, sizeof b, "{\"id\":%llu,", (unsigned long long)id);
   else snprintf(b, sizeof b, "{\"id\":%lld,", id);
   return b;
 }
