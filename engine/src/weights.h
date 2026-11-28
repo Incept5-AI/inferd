@@ -15,6 +15,7 @@
 #include "backend/metal/gpu.h"
 #include "core/json.h"
 #include "core/config.h"
+#include "formats/affine.h"
 
 struct TensorInfo {
   int fd;
@@ -470,8 +471,9 @@ static inline uint16_t f_to_bf16(float f) {
   return (uint16_t)(u >> 16);
 }
 
-// Load bf16 linears [N_i, K] and quantize them (rows concatenated) to MLX affine 8-bit (or 4-bit), group 64:
-// w = s*q + b with q in [0,2^bits-1]; element j of each uint32 in bits (bits*j).
+// Load bf16 linears [N_i, K] and quantize them (rows concatenated) to MLX affine 8-bit (or 4-bit), group 64, with
+// MLX's own rule (src/formats/affine.h: the bytes mx.quantize / mlx_lm convert give; PLAN known issue #17, 28 Nov: the
+// earlier min/max rule here differed). Used by the DFlash2 drafter and the GLM-5.3 MTP head: drafts only.
 inline QLinear load_qlinear_bf16_q8(Gpu& g, const Checkpoint& ck, const std::vector<std::string>& names, int bits = 8) {
   QLinear q;
   q.bits = bits;
@@ -488,7 +490,6 @@ inline QLinear load_qlinear_bf16_q8(Gpu& g, const Checkpoint& ck, const std::vec
     q.K = k;
     q.N += rows;
   }
-  const float levels = (float)((1 << bits) - 1);
   size_t wq_bytes = (size_t)q.N * q.K * bits / 8, s_bytes = (size_t)q.N * (q.K / 64) * 2;
   id<MTLBuffer> buf = g.alloc(wq_bytes + 2 * s_bytes);
   q.wq = BufRef(buf, 0);
@@ -503,26 +504,10 @@ inline QLinear load_qlinear_bf16_q8(Gpu& g, const Checkpoint& ck, const std::vec
     ck.read_into(t, src.data(), src.size() * 2);
     int rows = (int)t.shape[0], K = q.K;
     const uint16_t* srcp = src.data();
+    const size_t R0 = row;
     dispatch_apply(rows, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t r) {
-      const uint16_t* w = srcp + r * K;
-      size_t R = row + r;
-      for (int g0 = 0; g0 < K; g0 += 64) {
-        float lo = INFINITY, hi = -INFINITY;
-        for (int i = 0; i < 64; i++) { float v = bf16_to_f(w[g0 + i]); lo = std::min(lo, v); hi = std::max(hi, v); }
-        float sc = (hi - lo) / levels;
-        if (sc == 0) sc = 1e-8f;
-        uint16_t sb = f_to_bf16(sc), bb = f_to_bf16(lo);
-        float scr = bf16_to_f(sb), lor = bf16_to_f(bb);
-        S[R * (K / 64) + g0 / 64] = sb;
-        Bz[R * (K / 64) + g0 / 64] = bb;
-        for (int i = 0; i < 64; i++) {
-          float v = (bf16_to_f(w[g0 + i]) - lor) / scr;
-          uint8_t u = (uint8_t)std::min(levels, std::max(0.f, std::round(v)));
-          if (bits == 8) W[R * K + g0 + i] = u;
-          else if (i % 2 == 0) W[(R * K + g0 + i) / 2] = u;  // low nibble first
-          else W[(R * K + g0 + i) / 2] |= u << 4;
-        }
-      }
+      const size_t R = R0 + r;
+      formats::affine_quantize_bf16(srcp + r * K, 1, K, bits, 64, W + R * K * bits / 8, S + R * (K / 64), Bz + R * (K / 64));
     });
     row += rows;
   }
