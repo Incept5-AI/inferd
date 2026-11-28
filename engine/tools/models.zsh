@@ -93,6 +93,123 @@ ckpt_check() {
   fi
   return 0
 }
+# ckpt_mem DIR MTP(0|1): what run.sh's memory plan needs from a checkpoint, read without loading it (JavaScript for
+# Automation, as ckpt_scan). Sets MEM_FAM (qwen35, qwen35moe, qwen4 = Flash-Next, gemma4, glimmer, glm), MEM_HIDDEN,
+# MEM_W (bytes of the weights the engine loads: every safetensors header's tensors, less the vision / audio towers,
+# which the front end runs, and the MTP head unless MTP is 1), MEM_B16 / MEM_B8 / MEM_B4 (KV bytes per token at bf16 /
+# KV8 / KV4, as Qwen35Config::cache_layout: the attention layers, the MTP layer's pool, Flash-Next's QSA index planes;
+# GLM-5.3 latents are always bf16) and MEM_SLOT (bytes per state slot: GDN conv tail + fp32 state, Flash-Next's PLE
+# history). Returns 1 when it cannot tell (no config, a missing dimension, a shard header it cannot read).
+# Checked against the engine's start-up lines (results/runsize-2026-11-28): Flash-Next bf16 28,672 B a token without
+# MTP and KV8 18,720 with it (917,504 / 599,040 B a block), 0.1078 GiB a slot; the 27B 65,536 / 33,280, 0.1434 GiB.
+ckpt_mem() {
+  local r
+  r=$(/usr/bin/osascript -l JavaScript -e 'function run(argv) {
+  ObjC.import("Foundation");
+  var dir = argv[0], mtpOn = argv[1] === "1";
+  function rd(p) {
+    var s = $.NSString.stringWithContentsOfFileEncodingError(p, 4, null);
+    if (s.isNil()) return undefined;
+    try { return JSON.parse(s.js); } catch (e) { return null; }
+  }
+  function num(v) { return typeof v === "number" && isFinite(v) && v >= 0; }
+  var root = rd(dir + "/config.json");
+  if (!root || typeof root !== "object") return "?";
+  var c = root.text_config || root, mt = String(c.model_type || root.model_type || "");
+  var files = [], x = rd(dir + "/model.safetensors.index.json"), k;
+  if (x && typeof x.weight_map === "object") { var s = {}; for (k in x.weight_map) s[x.weight_map[k]] = 1; files = Object.keys(s); }
+  else files = ["model.safetensors"];
+  var skip = /(^|\.)(vision_tower|visual|vision_model|vision|vit|multi_modal_projector|embed_vision|audio_tower|audio_model|embed_audio|aligner)\./;
+  var mtpRe = /(^|\.)mtp\./, wb = 0;
+  function bytes(b64) {
+    var t = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/", out = [], buf = 0, n = 0;
+    for (var i = 0; i < b64.length; i++) {
+      var v = t.indexOf(b64[i]); if (v < 0) continue;
+      buf = ((buf << 6) | v) & 0xffff; n += 6;
+      if (n >= 8) { n -= 8; out.push((buf >> n) & 255); }
+    }
+    return out;
+  }
+  for (var f = 0; f < files.length; f++) {  // safetensors: an 8-byte little-endian header length, then the JSON header
+    var h = $.NSFileHandle.fileHandleForReadingAtPath(dir + "/" + files[f]);
+    if (h.isNil()) return "?";
+    var b = bytes(h.readDataOfLength(8).base64EncodedStringWithOptions(0).js), len = 0;
+    for (var i = 7; i >= 0; i--) len = len * 256 + (b[i] || 0);
+    if (b.length < 8 || len <= 2 || len > (1 << 28)) { h.closeFile; return "?"; }
+    var js = $.NSString.alloc.initWithDataEncoding(h.readDataOfLength(len), 4);
+    h.closeFile;
+    var hd; try { hd = JSON.parse(js.js); } catch (e) { return "?"; }
+    for (k in hd) {
+      if (k === "__metadata__" || skip.test(k) || (!mtpOn && mtpRe.test(k))) continue;
+      var o = hd[k].data_offsets; if (Array.isArray(o) && num(o[0]) && num(o[1])) wb += o[1] - o[0];
+    }
+  }
+  var B = 32, lay = [], l, fam, slot = 0, n = c.num_hidden_layers, hid = c.hidden_size;
+  if (!num(n) || !num(hid) || n < 1) return "?";
+  function blk(prec) {  // bytes per 32-token block: planes x (rows + a float scale per row below 16 bits)
+    var tot = 0;
+    for (var j = 0; j < lay.length; j++) {
+      var p = lay[j], pb = p.bf16 ? 16 : p.qsa ? (prec === 16 ? 16 : 8) : prec;
+      tot += p.planes * (B * p.row * pb / 8 + (pb !== 16 ? B * 4 : 0));
+    }
+    return tot;
+  }
+  if (mt.indexOf("glm_moe_dsa") === 0) {  // per layer a 576-wide latent, plus 128-wide indexer keys on full layers
+    var it = c.indexer_types;
+    if (!Array.isArray(it) || it.length !== n) return "?";
+    for (l = 0; l < n; l++) { lay.push({planes: 1, row: 576, bf16: 1}); if (it[l] === "full") lay.push({planes: 1, row: 128, bf16: 1}); }
+    var g16 = blk(16) / B;
+    return ["glm", hid, wb, g16, g16, g16, 0].join(" ");
+  }
+  if (!/^(qwen3|qwen4_exp|gemma4|muse_glimmer)/.test(mt)) return "?";  // not a family build/inferd serves
+  var gemma = mt.indexOf("gemma4") === 0, glimmer = mt.indexOf("muse_glimmer") === 0, q4 = mt.indexOf("qwen4_exp") === 0;
+  fam = gemma ? "gemma4" : glimmer ? "glimmer" : q4 ? "qwen4" : c.num_experts > 0 ? "qwen35moe" : "qwen35";
+  var hkv = c.num_key_value_heads, dh = c.head_dim, lt = c.layer_types, iv = c.full_attention_interval || 0, attn = 0;
+  if (!num(hkv) || !num(dh) || hkv < 1 || dh < 1) return "?";
+  var lin = [];
+  for (l = 0; l < n; l++)
+    lin.push(gemma || glimmer ? false : Array.isArray(lt) && lt.length === n ? lt[l] === "linear_attention" : iv ? (l + 1) % iv !== 0 : false);
+  for (l = 0; l < n; l++) {
+    if (lin[l]) continue;
+    attn++;
+    var gl = gemma && Array.isArray(lt) && lt[l] === "full_attention";
+    var h2 = gl ? c.num_global_key_value_heads : hkv, d2 = gl ? c.global_head_dim : dh;
+    if (!num(h2) || !num(d2)) return "?";
+    lay.push({planes: 2 * h2, row: d2});
+  }
+  var mtp = q4 && mtpOn && c.mtp_num_hidden_layers > 0 ? 1 : 0;
+  if (mtp) lay.push({planes: 2 * hkv, row: dh});
+  var base = lay.slice();
+  function withQsa(kv8) {  // Flash-Next QSA index keys: raw + pooled bf16 chunks packed into extra KV pools
+    lay = base.slice();
+    if (!(q4 && c.indexer_head_dim > 0 && c.indexer_kv_heads === 1 && c.indexer_n_heads === 4 && dh === 256 &&
+          c.indexer_compress_ratio > 0 && c.num_attention_heads === 12 * hkv)) return;
+    var U = B * dh * (kv8 ? 1 : 2), raw = B * c.indexer_head_dim * 2, pool = B / c.indexer_compress_ratio * c.indexer_head_dim * 2;
+    var r = 0, off = 0, pass, q;
+    for (pass = 0; pass < 2; pass++)
+      for (q = 0; q < attn + mtp; q++) { var sz = pass ? pool : raw; if (off + sz > U) { r++; off = 0; } off += sz; }
+    var np = Math.floor((r + 2 * hkv) / (2 * hkv));
+    for (q = 0; q < np; q++) lay.push({planes: 2 * hkv, row: dh, qsa: 1});
+  }
+  withQsa(false); var b16 = blk(16);
+  withQsa(true); var b8 = blk(8);
+  var b4 = b8;
+  if (!q4 && !gemma && !glimmer && dh === 256) { lay = base.slice(); b4 = blk(4); }
+  if (gemma || glimmer) b4 = b8;  // no KV4 (run.sh: Gemma-4 keeps bf16 KV unless KV8=1 is set)
+  if (!gemma && !glimmer) {
+    var ng = 0; for (l = 0; l < n; l++) if (lin[l]) ng++;
+    var lhk = c.linear_num_key_heads || 0, lhv = c.linear_num_value_heads || 0, ldk = c.linear_key_head_dim || 0,
+        ldv = c.linear_value_head_dim || 0, ck = c.linear_conv_kernel_dim || 4;
+    slot = ng * ((ck - 1) * (2 * lhk * ldk + lhv * ldv) * 2 + lhv * ldv * ldk * 4);
+    if (q4) slot += 16 * (c.hc_count || 1) * hid * 2;  // the PLE history (its rows are decided at load; ~16 measured)
+  }
+  return [fam, hid, wb, b16 / B, b8 / B, b4 / B, slot].join(" ");
+}' "$1" "${2:-0}" 2>/dev/null) || return 1
+  local f=(${=r})
+  (( ${#f} == 7 )) || return 1
+  MEM_FAM=${f[1]} MEM_HIDDEN=${f[2]} MEM_W=${f[3]} MEM_B16=${f[4]} MEM_B8=${f[5]} MEM_B4=${f[6]} MEM_SLOT=${f[7]}
+  (( MEM_W > 0 && MEM_B16 > 0 ))
+}
 facts_text() {  # "arch layers hidden bits group" -> words
   local q="unquantized"; [[ $4 != - ]] && q="$4-bit, group size $5"
   print -r -- "$1, $2 layers x $3, $q"

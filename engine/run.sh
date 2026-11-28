@@ -1,7 +1,7 @@
 #!/bin/zsh
 # Start, stop or inspect inferd + the OpenAI front end on one port.
 #   run.sh start --model 27b|27b-8bit|flash-next|<dir> [--draft <dir>|none] [--port 8300] [--agents N] [--context N]
-#                [--agent-context N] [--kv GiB] [--snapshots N] [--spill <dir>|off] [--exact] [--dry-run]
+#                [--agent-context N] [--kv GiB] [--snapshots N] [--spill <dir>|off] [--exact] [--over-budget] [--dry-run]
 #                               named start: a model name resolves, with its drafter, to the first complete copy in
 #                               INFERD_MODELS (default ~/models, where install.sh downloads), the Hugging Face cache,
 #                               then LM Studio (tools/models.zsh: the search order and the same-weights rule; exact
@@ -19,6 +19,17 @@
 #                               instead: --agents N x --context (tokens per slot, default 21504), and the largest prefill
 #                               rows (1024 / 512 / 256 / 128) whose estimated allocation fits Metal's budget (printed;
 #                               a warning when nothing fits). INFERD_METAL_GIB / INK_PF_ROWS override (see ink_size).
+#                               With an explicit KV pool (the 128 GB and Studio classes, or --kv), the start is planned
+#                               against Metal's GPU budget first (mem_plan): weights, scratch, state slots, drafter and KV,
+#                               with the KV bytes a token of the preset (exact: bf16; fast / legacy: 8-bit) and the model
+#                               family read from the checkpoint. A plan over the budget is fitted: KV above the agents'
+#                               contexts first (--agents x (--agent-context + 2560) tokens; never below them), then
+#                               snapshot slots (down to one per agent), then agents; what changed and why is printed. What
+#                               you set (--agents / --snapshots / --kv) is never changed: if that does not fit, the start is
+#                               refused, and a start whose engine reports an allocation over the budget is stopped.
+#                               --over-budget (or INFERD_OVER_BUDGET=1) starts it anyway. A Flash-Next checkpoint given
+#                               by path gets the flash-next sizing (28 Nov: it got the 27B's 140 GiB / 192 snapshots,
+#                               273.6 GiB of 224.0 under exact, and every request failed).
 # A release tarball (tools/package.sh) carries build/BUILD-INFO: any start refuses a build for another macOS major.
 #   run.sh models [--exact]        where each model name resolves (as install.sh --list)
 #   run.sh [port=8300] [max_running=64] [step_tokens=2048] [kv_gib=96] [snapshots=96] [max_ctx=131072]   start
@@ -113,6 +124,146 @@ ink_size() {  # -> RUNNING MAXCTX PFROWS INK_EST INK_BUDGET INK_FIT (1 fits, 0 n
   done
   PFROWS=128 INK_EST=$REPLY  # nothing fits: the smallest rows, and a warning
 }
+# Metal's GPU budget (recommendedMaxWorkingSetSize) in GiB, in REPLY: INFERD_METAL_GIB, else iogpu.wired_limit_mb when
+# set (studio-256: 229376 -> 224.0) and the RAM is not overridden, else from the RAM: 0.78 x below 48 GB (M6 32 GB:
+# 25.0; M4 Max 36 GB: 28), 0.81 x below 128 GB (M5 Pro 64 GB: 51.8), RAM - 32 from 128 GB (Studio 256 / 512: 224.0 /
+# 480.0, both measured; the 128 GB laptop's 96 is an estimate).
+metal_budget() {
+  local wl
+  if [[ -n ${INFERD_METAL_GIB:-} ]]; then
+    [[ $INFERD_METAL_GIB == <->(|.<->) ]] || die "INFERD_METAL_GIB must be a number (got '$INFERD_METAL_GIB')"
+    REPLY=$INFERD_METAL_GIB
+  elif [[ -z ${INFERD_RAM_GB:-} ]] && wl=$(/usr/sbin/sysctl -n iogpu.wired_limit_mb 2>/dev/null) && [[ $wl == <-> ]] && (( wl > 0 )); then
+    REPLY=$(printf %.1f $(( wl / 1024.0 )))
+  else
+    REPLY=$(printf %.1f $(( RAM_GB < 48 ? 0.78 * RAM_GB : RAM_GB < 128 ? 0.81 * RAM_GB : RAM_GB - 32.0 )))
+  fi
+}
+# The allocation a start will make, in GiB (mem_est N S KV -> REPLY; mem_parts sets the pieces), from ckpt_mem's facts
+# and terms fitted to the engine's start-up "memory:" lines (results/runsize-2026-11-28; error <= ~1 GiB on the
+# Flash-Next, 27B, 35B-A3B and GLM-5.3 lines):
+#   weights (headers) + scratch + (N + S) slots + drafter + KV
+#   scratch: rows = max(step, Flash-Next's 8192-row prefill step) + 16 N; dense Qwen3.5 0.1 + rows x hidden x 130 B,
+#     MoE (35B-A3B) and Gemma / Glimmer (not fitted) 0.1 / 1.0 + rows x hidden x 300 B, Flash-Next 8.8 + 0.0065 N,
+#     GLM-5.3 6.0 + 0.02 N
+#   drafter: Flash-Next MTP 12.0 + 0.032 N; DFlash2 1.6 + 0.0204 (N + S) + 0.028 N (rings and verify tapes); GLM_MTP 0.5
+mem_parts() {  # N S -> MP_W MP_SCR MP_STATE MP_DRAFT (GiB)
+  local -i n=$1 s=$2 rows=$(( (STEP > MP_PF ? STEP : MP_PF) + 16 * $1 ))
+  typeset -gF MP_W MP_SCR MP_STATE MP_DRAFT
+  MP_W=$(( MEM_W / 1073741824.0 ))
+  case $MEM_FAM in
+    qwen4) MP_SCR=$(( 8.8 + 0.0065 * n )) ;;
+    glm) MP_SCR=$(( 6.0 + 0.02 * n )) ;;
+    qwen35) MP_SCR=$(( 0.1 + rows * MEM_HIDDEN * 130.0 / 1073741824 )) ;;
+    qwen35moe) MP_SCR=$(( 0.1 + rows * MEM_HIDDEN * 300.0 / 1073741824 )) ;;
+    *) MP_SCR=$(( 1.0 + rows * MEM_HIDDEN * 300.0 / 1073741824 )) ;;
+  esac
+  MP_STATE=$(( (n + s) * MEM_SLOT / 1073741824.0 ))
+  MP_DRAFT=0
+  if [[ $MEM_FAM == qwen4 ]] && (( MP_MTP )); then MP_DRAFT=$(( 12.0 + 0.032 * n ))
+  elif [[ -n ${DRAFT:-} ]]; then MP_DRAFT=$(( 1.6 + 0.0204 * (n + s) + 0.028 * n ))
+  elif [[ $MEM_FAM == glm && -n ${GLM_MTP:-} ]]; then MP_DRAFT=0.5
+  fi
+}
+mem_est() { mem_parts $1 $2; REPLY=$(( MP_W + MP_SCR + MP_STATE + MP_DRAFT + $3 )) }
+# N -> GiB of KV for N agents' contexts: --agent-context plus 2,560 tokens of turns each (the 160 / 256-agent Flash-Next
+# lines gave each agent 18.75k / 18.9k of KV for 16k contexts and 3 turns: results/fn256-2026-11-26)
+kv_ctx() { REPLY=$(( $1 * (ACTX + 2560.0) * MP_BPT / 1073741824 )) }
+gib1() { printf %.1f $1 }
+trunc1() { local -i t=$(( $1 * 10 )); REPLY=$(printf %.1f $(( t / 10.0 ))) }  # GiB, rounded down to 0.1
+ceil1() { local -i t=$(( $1 * 10 )); (( t < $1 * 10 )) && t+=1; REPLY=$(printf %.1f $(( t / 10.0 ))) }  # ... up
+# mem_plan: an explicit KV pool (KV > 0) against the budget. Sets MEM_LINE (what the plan allocates), MEM_NOTES
+# (what was changed and why, and whether KV holds the agents' contexts) and MEM_OVER (1: still over the budget).
+# Fitting: values the user set (--agents, --snapshots, --kv) stay; run.sh's own are cut in this order: KV above the
+# agents' contexts (never below: cutting KV below them cost 70% at 160 agents, results/s128-2026-11-07), then snapshot
+# slots down to one per agent (the 160-agent line was fitted this way: 352 -> 288 at no measurable cost; below 2 an
+# agent the M5 Pro lost 15%, results/q27-size-2026-11-25), then agents. Margin: 2% of budgets above 64 GiB, else 0.5.
+mem_plan() {
+  MEM_LINE= MEM_NOTES=() MEM_OVER=0
+  (( ${INK:-0} )) && return
+  [[ $KV != 0 && -n ${MODEL:-} && -f $MODEL/config.json ]] || return
+  local preset=${INFERD_PRESET:-exact} kvp
+  integer kv8=0
+  if [[ -n ${KV8:-} ]]; then [[ $KV8 == 1 ]] && kv8=1
+  elif [[ $preset == (fast|legacy) ]]; then kv8=1; fi
+  typeset -gi MP_MTP=0 MP_PF=0
+  [[ -n ${MTP:-} && ${MTP:-0} != 0 ]] && MP_MTP=1
+  if ! ckpt_mem $MODEL $MP_MTP; then
+    MEM_LINE="not estimated (no readable safetensors headers, or a family build/inferd does not serve)"
+    return
+  fi
+  [[ $MEM_FAM == qwen4 ]] && MP_PF=${PREFILL_STEP:-8192}
+  [[ $MP_PF == <-> ]] || MP_PF=8192
+  [[ $MEM_FAM == gemma4 && ${KV8:-} != 1 ]] && kv8=0  # Gemma-4's rule keeps bf16 KV unless KV8=1
+  typeset -gF MP_BPT
+  if [[ $MEM_FAM == glm ]]; then MP_BPT=$MEM_B16 kvp="bf16 latents"
+  elif (( kv8 )) && [[ ${KV4:-0} == 1 ]]; then MP_BPT=$MEM_B4 kvp="4-bit KV"
+  elif (( kv8 )); then MP_BPT=$MEM_B8 kvp="8-bit KV"
+  else MP_BPT=$MEM_B16 kvp="bf16 KV"; fi
+  metal_budget; local -F budget=$REPLY margin room floor need kv0=$KV est
+  local kvs0=$KV
+  margin=$(( budget > 64 ? 0.02 * budget : 0.5 ))
+  local -i n=$RUNNING s=$SNAPS n0=$RUNNING s0=$SNAPS
+  local dr=${DRAFT:-}
+  local -F per_slot=$(( MEM_SLOT / 1073741824.0 + (${#dr} ? 0.0204 : 0) ))
+  local why=()
+  mem_est $n $s $KV; est=$REPLY
+  if (( est > budget - margin )); then
+    why+=("the plan ($n agents, $s snapshots, KV $KV GiB) needs ~$(gib1 $est) GiB of the $(gib1 $budget) GiB GPU budget (margin $(gib1 $margin))")
+    if [[ -z $o_kv ]]; then  # 1. KV above the agents' contexts (never below them)
+      kv_ctx $n; floor=$(( REPLY < kv0 ? REPLY : kv0 ))
+      if (( floor < kv0 )); then
+        mem_est $n $s 0; trunc1 $(( budget - margin - REPLY ))
+        if (( REPLY < floor )); then ceil1 $floor; fi
+        KV=$REPLY; why+=("KV $kvs0 -> $KV GiB (the agents' contexts need $(gib1 $floor))")
+      fi
+    fi
+    mem_est $n $s $KV; est=$REPLY
+    if (( est > budget - margin )) && [[ -z $o_snaps ]] && (( per_slot > 0 && s > n )); then  # 2. snapshot slots, to 1 an agent
+      mem_est $n 0 $KV
+      local -i sf=$(( (budget - margin - REPLY) / per_slot ))
+      (( sf < n )) && sf=n
+      (( sf < s )) && { s=$sf; why+=("snapshots $s0 -> $s"); }
+    fi
+    mem_est $n $s $KV; est=$REPLY
+    if (( est > budget - margin )) && [[ -z $o_agents ]]; then  # 3. agents (one snapshot each unless --snapshots)
+      local -i m
+      for (( m = n - 1; m >= 1; m-- )); do
+        local -i sm=$s; [[ -z $o_snaps ]] && (( per_slot > 0 )) && (( sm = s < m ? s : m ))
+        mem_est $m $sm 0; trunc1 $(( budget - margin - REPLY )); room=$REPLY
+        if [[ -n $o_kv ]]; then (( room >= kv0 )) || continue
+        else kv_ctx $m; floor=$(( REPLY < kv0 ? REPLY : kv0 )); (( room >= floor && room > 0 )) || continue
+        fi
+        why=("${(@)why:#KV *}"); why+=("agents $n -> $m")
+        (( sm != s )) && why+=("snapshots -> $sm")
+        n=$m s=$sm
+        if [[ -n $o_kv ]]; then :
+        elif (( room < kv0 )); then KV=$(gib1 $room); why+=("KV $kvs0 -> $KV GiB (the agents' contexts need $(gib1 $floor))")
+        else KV=$kvs0; fi
+        break
+      done
+    fi
+    mem_est $n $s $KV; est=$REPLY
+    RUNNING=$n SNAPS=$s
+    if (( est > budget - margin )) && [[ -z $o_agents$o_snaps$o_kv ]]; then
+      MEM_OVER=1
+      mem_est 1 0 0
+      MEM_NOTES+=("${why[1]}; this model does not fit this Mac at all (weights $(gib1 $MP_W) GiB, one agent without KV ~$(gib1 $REPLY)): use a Mac with more memory, or pass --over-budget to start it anyway")
+    elif (( est > budget - margin )); then
+      MEM_OVER=1
+      MEM_NOTES+=("${why[1]}; what you set does not fit$( (( ${#why} > 1 )) && print -r -- " even after ${(j:, :)why[2,-1]}"): lower --agents, --snapshots or --kv$( (( kv8 )) || [[ $MEM_FAM == (glm|gemma4) ]] || print -r -- ', or INFERD_PRESET=fast (8-bit KV, ~2x the tokens a GiB)'), or pass --over-budget to start it anyway")
+    else
+      MEM_NOTES+=("${why[1]}: fitted, ${(j:, :)why[2,-1]}")
+    fi
+  fi
+  mem_parts $n $s
+  local -F tok=$(( KV * 1073741824 / MP_BPT ))
+  kv_ctx $n; need=$REPLY
+  MEM_LINE="estimated $(gib1 $est) of $(gib1 $budget) GiB ($MEM_FAM: weights $(gib1 $MP_W), scratch $(gib1 $MP_SCR), $(( n + s )) slots $(gib1 $MP_STATE), drafter $(gib1 $MP_DRAFT), KV $KV = $(printf %.2f $(( tok / 1e6 )))M tokens at $(printf %.0f $MP_BPT) B ($kvp, $preset))"
+  local -i fit_n=$(( tok / (ACTX + 2560) ))
+  (( KV + 0.05 < need )) && MEM_NOTES+=("KV $KV GiB holds $(printf %.2f $(( tok / 1e6 )))M tokens ($kvp, preset $preset): about $fit_n of the $n agents' contexts of ${ACTX} tokens; the rest wait or are re-prefilled$( (( kv8 )) || [[ $MEM_FAM == (glm|gemma4) ]] || print -r -- '; INFERD_PRESET=fast (8-bit KV) holds about twice as many')")
+  return 0
+}
 usage() { sed -n '2,/^emulate/p' "$SELF" | sed '$d' | sed 's/^# \{0,1\}//'; }
 CMD=start
 if [[ ${1:-} == models ]]; then
@@ -139,6 +290,7 @@ elif [[ ${1:-} == start ]]; then
       --dry-run) DRY=1; shift; continue ;;
       --equivalent) INFERD_EQUIVALENT=1; shift; continue ;;
       --exact) INFERD_EQUIVALENT=0; shift; continue ;;
+      --over-budget) INFERD_OVER_BUDGET=1; shift; continue ;;
       --model|--draft|--port|--agents|--agent-context|--context|--kv|--snapshots|--spill) ;;
       *) die "start: unknown option '$1' (run.sh --help)" ;;
     esac
@@ -182,6 +334,9 @@ elif [[ ${1:-} == start ]]; then
     if [[ $MNAME == flash-next ]]; then  # the Studio: MTP drafts, 64 GiB of KV; 128 snapshots (5 Nov: with 32, 48-64 agents collapsed to 209-287 tok/s at 16k; 1,289 with 128)
       RUNNING=64 STEP=2048 KV=64 SNAPS=128 MAXCTX=65536 SPILL_DEF=0 SIZING="$SIZING, Flash-Next"
     fi
+  elif (( RAM_GB >= 256 )) && [[ -n ${MODEL:-} && -f $MODEL/config.json ]] &&
+       grep -q -E '"model_type": *"qwen4_exp' $MODEL/config.json; then  # Flash-Next by path: the same Studio line
+    RUNNING=64 STEP=2048 KV=64 SNAPS=128 MAXCTX=65536 SPILL_DEF=0 SIZING="$SIZING, Flash-Next"
   fi
   # The 32 GB class's 512-token step is for dense models: a MoE step re-reads every routed expert, so bigger steps
   # win there (M6 exact prefill 8k, Qwen3.6-35B-A3B: 512 / 1024 / 2048 rows = 1,384 / 1,671 / 1,810 tok/s; the dense
@@ -240,6 +395,17 @@ elif [[ ${1:-} == start ]]; then
     fi
     RUNNING=$run SNAPS=$run
   fi
+  int_in max_running "$RUNNING" 1 4096
+  int_in snapshots "$SNAPS" 0 1048576
+  [[ $KV == <->(|.<->) ]] && (( KV <= 65536 )) || die "kv_gib must be a number in 0..65536 (got '$KV'; 0 = auto)"
+  mem_plan
+  if (( MEM_OVER )) && [[ ${INFERD_OVER_BUDGET:-0} != 1 ]]; then
+    need "${MEM_NOTES[1]}"
+    MEM_NOTES=("${(@)MEM_NOTES[2,-1]}")
+  elif (( MEM_OVER )); then
+    MEM_NOTES[1]="${MEM_NOTES[1]%%: lower --agents*} (--over-budget: starting it anyway)"
+  fi
+  for v in $MEM_NOTES; do print -u2 -r -- "run.sh: note: $v"; done
   if [[ $o_spill == off ]]; then
     SPILL_DIR=
   elif [[ -n $o_spill ]]; then
@@ -410,6 +576,7 @@ if (( DRY )); then  # print what a start would run, and start nothing
     print -r -- "engine    cd ${(q-)PWD} && INFERD_HOME=${(q-)PWD} ./build/ink_server ${(q-)MODEL} ${(q-)SOCK} $RUNNING $MAXCTX $RUNNING $PFROWS"
   else
   print -r -- "sizing    for a $SIZING (this Mac: $RAM_GB GB): agents $RUNNING, step tokens $STEP, KV $kvs, snapshots $SNAPS, max context $MAXCTX"
+  [[ -n ${MEM_LINE:-} ]] && print -r -- "memory    $MEM_LINE"
   print -r -- "SSD tier  $spill"
   print -r -- "engine    cd ${(q-)PWD} && $env_line ./build/inferd ${(q-)MODEL} ${(q-)SOCK} $RUNNING $STEP $KV $SNAPS $MAXCTX"
   fi
@@ -432,6 +599,7 @@ if (( ${INK:-0} )); then
   print -r -- "run.sh: $MODEL (Inkling, ink_server); sized for a $SIZING: agents $RUNNING, max context $MAXCTX, prefill rows $PFROWS (estimated $INK_EST GiB)"
 else
   (( NAMED )) && print -r -- "run.sh: $MODEL, drafter $drafter; sized for a $SIZING: agents $RUNNING, KV $kvs, snapshots $SNAPS, max context $MAXCTX, SSD tier $spill"
+  (( NAMED )) && [[ -n ${MEM_LINE:-} ]] && print -r -- "run.sh: memory $MEM_LINE"
 fi
 if [[ -e $SOCK || -L $SOCK ]]; then  # a stale socket would let the front end start before inferd listens
   [[ -S $SOCK && -O $SOCK && ! -L $SOCK ]] || die "$SOCK exists and is not a socket owned by $USER; refusing"
@@ -486,3 +654,9 @@ print "up on $HOST:$PORT (inferd pid $ipid, front end pid $spid, socket $SOCK)"
 cat -- "$LOGS/inferd-$PORT.log"
 # An explicit kv_gib over Metal's working-set budget: inferd lowers the pool to fit (or warns with KV_FIT=0); say so.
 grep -E "KV pool lowered|WARNING: the allocation" "$LOGS/inferd-$PORT.log" | sed 's/^inferd: /run.sh: note: /' >&2 || true
+# A named start never stays up over the budget (28 Nov: Flash-Next 273.6 of 224.0 GiB answered every request, text
+# included, with "step failed: Insufficient Memory"): the estimate above missed, so stop it, unless --over-budget.
+if (( NAMED )) && [[ ${INFERD_OVER_BUDGET:-0} != 1 ]] && grep -q "WARNING: the allocation is" "$LOGS/inferd-$PORT.log"; then
+  stop_pid $spid "front end"; stop_pid $ipid inferd; rm -f -- "$SPID" "$IPID"
+  die "stopped: inferd's allocation is over Metal's GPU budget (its memory line above): lower --snapshots, --agents or --kv, or pass --over-budget to keep such a start"
+fi

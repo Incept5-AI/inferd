@@ -70,6 +70,7 @@ for d in $E $O; do
 #!/bin/zsh
 print -r -- "argv $*" > $REC/inferd-${2:t}.txt
 print -r -- "env DRAFT=${DRAFT-unset} MTP=${MTP-unset} SPILL_DIR=${SPILL_DIR-unset} SPILL_GIB=${SPILL_GIB-unset}" >> $REC/inferd-${2:t}.txt
+[[ -n ${FAKE_OVER:-} ]] && print -r -- "inferd: WARNING: the allocation is 49.6 GiB over the GPU budget (224.0 GiB): expect stalls"
 exec python3 -c 'import socket, sys, time
 s = socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(1); print("listening on", sys.argv[1], flush=True)
 time.sleep(600)' "$2"
@@ -465,6 +466,85 @@ out=$(INFERD_RAM_GB=32 $R start --port $P1 --model $IK --agents 2 --context 2150
 check "Inkling real start (fake engine): up, ink_server gets its six arguments" eval '(( rc == 0 )) && has "up on 127.0.0.1:$P1" && [[ $(<$REC/ink_server-inferd-$P1.sock.txt) == "argv $IK $SOCK1 2 21504 2 1024"* ]]'
 out=$($R stop $P1 2>&1)
 check "Inkling stop stops both processes" eval 'has "stopped 2 process(es)"'
+
+# --- the memory plan (runsize, 28 Nov): checkpoints with real configs and safetensors headers (no tensor data; the
+# sizes are the real checkpoints'), the estimate, the fit and the refusal. The failing start: Flash-Next given by path
+# on a 256 GB Studio under exact got the 27B's 140 GiB / 192 snapshots, 273.6 GiB of 224.0, and every request failed.
+RL=$T/real
+mkreal() {  # dir arch "text_config json" quant-bits "name:bytes ..." (one header-only shard)
+  mkdir -p $1
+  local q=; [[ $4 != - ]] && q=', "quantization": {"group_size": 64, "bits": '$4', "mode": "affine"}'
+  print -r -- '{"architectures": ["'$2'"], "text_config": '$3$q'}' > $1/config.json
+  python3 -c 'import json, struct, sys
+off, h = 0, {}
+for t in sys.argv[2:]:
+    n, b = t.rsplit(":", 1); h[n] = {"dtype": "U8", "shape": [int(b)], "data_offsets": [off, off + int(b)]}; off += int(b)
+j = json.dumps(h).encode(); open(sys.argv[1], "wb").write(struct.pack("<Q", len(j)) + j)' $1/model.safetensors ${=5}
+}
+GDN='"full_attention_interval": 4, "num_attention_heads": 24, "head_dim": 256, "linear_num_key_heads": 16, "linear_num_value_heads": 48, "linear_key_head_dim": 128, "linear_value_head_dim": 128, "linear_conv_kernel_dim": 4'
+mkreal $RL/fn Qwen4ExpForConditionalGeneration '{"model_type": "qwen4_exp_text", "hidden_size": 2560, "num_hidden_layers": 48, "num_key_value_heads": 2, '$GDN', "num_experts": 512, "hc_count": 4, "indexer_head_dim": 128, "indexer_compress_ratio": 4, "indexer_kv_heads": 1, "indexer_n_heads": 4, "mtp_num_hidden_layers": 1}' 4 \
+  "model.layers.w:103912996122 mtp.layers.w:1483278496 vision_tower.w:900000000"
+mkreal $RL/q27 Qwen3_5ForConditionalGeneration '{"model_type": "qwen3_5_text", "hidden_size": 5120, "num_hidden_layers": 64, "num_key_value_heads": 4, '$GDN'}' 4 \
+  "model.layers.w:15132802048 model.visual.w:900000000"
+GI=$(python3 -c 'import json; print(json.dumps(["full"] * 21 + ["shared"] * 57))')  # 21 full indexer layers, as GLM-5.3
+mkreal $RL/glm GlmMoeDsaForCausalLM '{"model_type": "glm_moe_dsa", "hidden_size": 6144, "num_hidden_layers": 78, "indexer_types": '$GI'}' 4 \
+  "model.layers.w:418320895488"
+FNP="--model $RL/fn --port $P1 --dry-run"
+mem() { local m=${${(M)${(f)out}:#memory    *}#memory    }; [[ $m == *"$1"* ]] }
+out=$(INFERD_RAM_GB=256 $R start ${=FNP} --draft none 2>&1)
+check "FN by path (the failing start), exact: the Flash-Next Studio line, 190.7 of 224.0 GiB" eval '[[ $(line "engine    ") == *" $RL/fn $SOCK1 64 2048 64 128 65536" ]] && mem "estimated 190.7 of 224.0 GiB (qwen4: weights 96.8, scratch 9.2, 192 slots 20.7, drafter 0.0, KV 64 = 2.40M tokens at 28672 B (bf16 KV, exact))" && [[ $out != *warning* ]]'
+for p kv in fast "4.13M tokens at 16640 B (8-bit KV, fast)" legacy "4.13M tokens at 16640 B (8-bit KV, legacy)"; do
+  out=$(INFERD_PRESET=$p INFERD_RAM_GB=256 $R start ${=FNP} --draft none 2>&1)
+  check "FN by path, $p: the same line, KV8 tokens" eval '[[ $(line "engine    ") == *" 64 2048 64 128 65536" ]] && mem "estimated 190.7 of 224.0" && mem "$kv"'
+done
+out=$(INFERD_RAM_GB=256 MTP=1 $R start ${=FNP} 2>&1)
+check "FN exact with MTP: 206.1 estimated (engine: 205.9)" eval 'mem "estimated 206.1 of 224.0 GiB" && mem "drafter 14.0" && mem "32768 B (bf16 KV, exact)"'
+rm -f $REC/inferd-inferd-$P1.sock.txt
+out=$(INFERD_RAM_GB=256 $R start --model $RL/fn --port $P1 --draft none --agents 64 --snapshots 192 --kv 140 --spill off 2>&1); rc=$?
+check "FN with the old sizing given explicitly: refused before anything starts (273.6 GiB = the engine's line)" eval '(( rc != 0 )) && has "needs ~273.6 GiB of the 224.0 GiB GPU budget" && has "what you set does not fit" && has "INFERD_PRESET=fast" && [[ ! -e $REC/inferd-inferd-$P1.sock.txt && ! -e $T/run/inferd-$P1.pid ]]'
+out=$(INFERD_RAM_GB=256 $R start ${=FNP} --draft none --agents 64 --snapshots 192 --kv 140 --over-budget 2>&1); rc=$?
+check "... --over-budget starts it anyway (a note, no warning)" eval '(( rc == 0 )) && has "(--over-budget: starting it anyway)" && [[ $out != *"warning (dry run): the plan"* && $(line "engine    ") == *" 64 2048 140 192 65536" ]]'
+out=$(INFERD_RAM_GB=256 INFERD_OVER_BUDGET=1 $R start ${=FNP} --draft none --agents 64 --snapshots 192 --kv 140 2>&1)
+check "... and so does INFERD_OVER_BUDGET=1" eval 'has "(--over-budget: starting it anyway)"'
+out=$(INFERD_RAM_GB=256 MTP=1 $R start ${=FNP} --agents 160 2>&1)
+check "FN exact 160 agents on 256 GB: bf16 KV cannot hold them, refused (suggests fast)" eval 'has "warning (dry run): the plan (160 agents, 320 snapshots, KV 64 GiB) needs ~240.9 GiB" && has "even after snapshots 320 -> 160" && has "INFERD_PRESET=fast (8-bit KV"'
+for p in fast legacy; do
+  out=$(INFERD_PRESET=$p INFERD_RAM_GB=256 MTP=1 $R start ${=FNP} --agents 160 2>&1)
+  check "FN $p 160 agents: KV to the contexts (52.9 >= 52.8), then snapshots 320 -> 224" eval 'has "fitted, KV 64 -> 52.9 GiB (the agents'"'"' contexts need 52.8), snapshots 320 -> 224" && [[ $(line "engine    ") == *" 160 2048 52.9 224 65536" ]] && mem "estimated 219.4 of 224.0" && [[ $out != *warning* ]]'
+done
+out=$(INFERD_RAM_GB=512 MTP=1 $R start ${=FNP} --agents 256 2>&1)
+check "FN exact 256 agents on 512 GB fits (275.6 of 480.0) and says how many contexts KV holds" eval 'mem "estimated 275.6 of 480.0" && has "about 110 of the 256 agents'"'"' contexts" && [[ $(line "engine    ") == *" 256 2048 64 512 65536" ]]'
+out=$(INFERD_RAM_GB=256 INFERD_METAL_GIB=180 $R start ${=FNP} --draft none 2>&1)
+check "INFERD_METAL_GIB=180: KV trimmed to what fits, above the contexts (32.4)" eval 'has "fitted, KV 64 -> 49.7 GiB (the agents'"'"' contexts need 32.4)" && [[ $(line "engine    ") == *" 64 2048 49.7 128 65536" ]]'
+Q27="--model $RL/q27 --draft $M/Qwen3.8-27B-DFlash2 --port $P1 --dry-run"
+out=$(INFERD_RAM_GB=256 $R start ${=Q27} 2>&1)
+check "27B by path, 256 GB exact: unchanged line, 201.4 estimated (engine, legacy: 201.4)" eval '[[ $(line "engine    ") == *" $RL/q27 $SOCK1 64 2048 140 192 262144" ]] && mem "estimated 201.4 of 224.0" && mem "(bf16 KV, exact)" && [[ $out != *warning* && $out != *note* ]]'
+out=$(INFERD_PRESET=fast INFERD_RAM_GB=256 $R start ${=Q27} 2>&1)
+check "27B by path, fast: the same line, 8-bit KV" eval '[[ $(line "engine    ") == *" 64 2048 140 192 262144" ]] && mem "4.52M tokens at 33280 B (8-bit KV, fast)"'
+out=$(INFERD_RAM_GB=256 $R start ${=Q27} --agents 160 2>&1)
+check "27B exact 160 agents: KV is below the contexts, so snapshots 320 -> 184" eval 'has "fitted, snapshots 320 -> 184" && [[ $(line "engine    ") == *" 160 2048 140 184 262144" ]] && has "about 121 of the 160 agents'"'"' contexts"'
+out=$(INFERD_RAM_GB=128 $R start ${=Q27} 2>&1)
+check "27B 128 GB: its 24 GiB line fits (48.6 of 96.0)" eval '[[ $(line "engine    ") == *" 16 1024 24 30 147456" ]] && mem "estimated 48.6 of 96.0" && [[ $out != *warning* ]]'
+out=$(INFERD_RAM_GB=64 $R start ${=Q27} 2>&1)
+check "27B 64 GB: auto KV, no plan (the engine sizes the pool)" eval '[[ $(line "engine    ") == *" 16 1024 0 30 147456" && $out != *"memory    "* ]]'
+out=$(INFERD_RAM_GB=32 $R start ${=Q27} 2>&1)
+check "27B by path 32 GB: the 32 GB line, auto KV, no plan" eval '[[ $(line "engine    ") == *" 16 512 0 8 32768" && $out != *"memory    "* ]]'
+out=$(INFERD_RAM_GB=64 $R start --model $RL/q27 --draft $M/Qwen3.8-27B-DFlash2 --port $P1 --kv 40 --spill off 2>&1); rc=$?
+check "27B 64 GB --kv 40: refused (62.3 of 51.8 even at one snapshot an agent)" eval '(( rc != 0 )) && has "what you set does not fit even after snapshots 30 -> 16" && [[ ! -e $T/run/inferd-$P1.pid ]]'
+out=$(INFERD_RAM_GB=256 $R start --model $RL/glm --port $P1 --spill off 2>&1); rc=$?
+check "GLM-5.3 on 256 GB: refused, does not fit at all" eval '(( rc != 0 )) && has "this model does not fit this Mac at all (weights 389.6 GiB"'
+out=$(INFERD_RAM_GB=512 $R start --model $RL/glm --port $P1 --dry-run 2>&1)
+check "GLM-5.3 on 512 GB: agents cut to what holds their contexts (snapshots stay: no state)" eval 'has "fitted, agents 64 -> 43, KV 140 -> 73.9 GiB (the agents'"'"' contexts need 72.2)" && [[ $(line "engine    ") == *" 43 2048 73.9 192 262144" ]] && mem "(bf16 latents, exact)"'
+out=$(INFERD_RAM_GB=256 $R start --model $M/Qwen3.8-27B-4bit --port $P1 --dry-run 2>&1)
+check "a checkpoint without readable headers: not estimated, the line unchanged" eval 'mem "not estimated" && [[ $(line "engine    ") == *" 64 2048 140 192 262144" && $out != *warning* ]]'
+out=$(FAKE_OVER=1 INFERD_RAM_GB=256 $R start --model 27b --port $P1 --spill off 2>&1); rc=$?
+check "the engine reporting an allocation over the budget: a named start is stopped" eval '(( rc != 0 )) && has "stopped: inferd'"'"'s allocation is over Metal'"'"'s GPU budget" && [[ ! -e $T/run/inferd-$P1.pid && ! -e $T/run/serve-$P1.pid ]]'
+out=$(FAKE_OVER=1 INFERD_RAM_GB=256 $R start --model 27b --port $P1 --spill off --over-budget 2>&1); rc=$?
+check "... --over-budget keeps it (the engine's warning as a note)" eval '(( rc == 0 )) && has "up on 127.0.0.1:$P1" && has "run.sh: note: WARNING: the allocation is 49.6 GiB over"'
+out=$($R stop $P1 2>&1); check "... stopped" eval 'has "stopped 2 process(es)"'
+out=$(FAKE_OVER=1 MODEL=$RL/fn PY=$T/venv/bin/python $R $P1 64 2048 140 192 262144 2>&1); rc=$?
+check "the positional form is not planned or stopped (scripted lines keep their sizing)" eval '(( rc == 0 )) && has "up on 127.0.0.1:$P1" && [[ $out != *"stopped: "* ]]'
+out=$($R stop $P1 2>&1)
 
 print "\n$pass passed, $fail failed"
 (( fail == 0 ))
