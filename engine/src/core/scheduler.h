@@ -854,17 +854,26 @@ struct Scheduler {
     }
     // capflip (26 Nov): the resolved snapshot-capture setting at start-up. It moves multi-agent follow-up resume points
     // (their bits), so a log names what a run had: the knob, why it is or is not active, and DSNAP_SPILL beside it.
+    // capflip option (b), user decision 28 Nov 01:50: under the `exact` preset only, a dense DFlash2 target (the 27B class,
+    // where it was measured) takes SNAP_CAPTURE=1 DSNAP_SPILL=0 unless set. D10 on follow-up turns (captured state vs
+    // recompute, 27b-r0 6,144 positions): exact PASS on M5 Pro / M6 / M4 Pro, KV8 PASS; fast (KV8 + ATTN_IQ) FAILS the
+    // median leg on all positions (M5 Pro, M6), so `fast` (and legacy / ane) keep 0 / 1 (results/capflip-2026-11-26).
+    const bool cap_exact = knob::g_preset == "exact" && d && !mtp && !mi.moe;
+    if (cap_exact && !knob::set(KN::SNAP_CAPTURE)) snap_capture = true;
+    if (cap_exact && !knob::set(KN::DSNAP_SPILL)) dsnap_spill = false;
     {
       const bool cap_active = snap_capture && d && snap_gen > 0 && m.replay_snap_ok();
-      fprintf(stderr, "inferd: SNAP_CAPTURE=%d (%s; %s) DSNAP_SPILL=%d (%s)\n", (int)snap_capture,
-              knob::set(KN::SNAP_CAPTURE) ? "set" : "default",
+      fprintf(stderr, "inferd: SNAP_CAPTURE=%d (%s; %s) DSNAP_SPILL=%d (%s) SPILL_ASYNC=%d (%s)\n", (int)snap_capture,
+              knob::set(KN::SNAP_CAPTURE) ? "set" : cap_exact ? "default: exact preset, dense DFlash2 target" : "default",
               cap_active ? "active: replay snapshots at block boundaries"
               : !snap_capture ? "inactive"
               : !d ? "inactive: no block drafter"
               : snap_gen <= 0 ? "inactive: SNAP_GEN 0"
                               : "inactive: the model's replay has no snapshot variant",
-              (int)knob::i(KN::DSNAP_SPILL), knob::set(KN::DSNAP_SPILL) ? "set" : "default");
+              (int)dsnap_spill, knob::set(KN::DSNAP_SPILL) ? "set" : "default",
+              (int)knob::i(KN::SPILL_ASYNC), knob::set(KN::SPILL_ASYNC) ? "set" : "default");
       knob::note(KN::SNAP_CAPTURE, cap_active ? 1 : 0, true);
+      if (cap_exact && !knob::set(KN::DSNAP_SPILL)) knob::note(KN::DSNAP_SPILL, 0, true);
     }
     block_ref.assign(mcap.n_blocks, 0);
     is_free.assign(mcap.n_blocks, 0);
