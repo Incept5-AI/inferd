@@ -219,6 +219,7 @@ int main(int argc, char** argv) {
         }
         if (!alive) break;
         // Admission: the longest cached slot whose tokens the prompt extends; else a free slot (LRU).
+        srv::reap_waiting(srv::kInk, waiting, sink, [](Req* r) { delete r; });  // a cancel before admission is answered
         while (!waiting.empty() && (int)running.size() < max_running) {
           Req* r = waiting.front();
           if (r->cancelled) { waiting.pop_front(); delete r; continue; }

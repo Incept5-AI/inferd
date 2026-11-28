@@ -398,6 +398,18 @@ inline void mark_cancel(long long id, Cs&... cs) {
   (one(cs), ...);
 }
 
+// Answers ("cancelled") and removes every cancelled stream still waiting for admission; release(p) frees one (S3:
+// hy4 / ink / glm5f deleted them without a done line, so their clients waited for an answer that never came).
+template <class C, class Sink, class Release>
+inline void reap_waiting(const Dialect& d, C& waiting, Sink&& sink, Release&& release) {
+  for (auto it = waiting.begin(); it != waiting.end();) {
+    if (!(*it)->cancelled) { ++it; continue; }
+    sink(cancel_line(d, **it));
+    release(*it);
+    it = waiting.erase(it);
+  }
+}
+
 enum class Op { gen, done };  // gen: parse the request (parse_gen); done: the line is answered (or needs no answer)
 
 // The control ops of a per-model server: cancel (marks the streams in cs), stats, vocab (ignored), unknown ops and,

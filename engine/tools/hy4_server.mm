@@ -141,6 +141,7 @@ int main(int argc, char** argv) {
           waiting.push_back(r);
         }
         if (!alive) break;
+        srv::reap_waiting(srv::kHy4, waiting, sink, [](Req* r) { delete r; });  // a cancel before admission is answered
         while (!waiting.empty() && (int)running.size() < max_running) {
           Req* r = waiting.front();
           waiting.pop_front();

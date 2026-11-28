@@ -70,15 +70,20 @@ struct Impl {
   const srv::Dialect& d;
   std::vector<std::unique_ptr<Req>> all;
   std::vector<Req*> running;
+  std::deque<Req*> waiting;  // ids >= 100 wait for admission (no slot) for the whole run
   bool line(const std::string& text, Out& out) {
     srv::Line l;
     if (!srv::parse_line(d, text, l)) return false;
-    if (srv::control(d, l, out, running) == srv::Op::done) return true;
-    auto r = std::make_unique<Req>();
-    r->seeded = !d.ds || l.v.has("seed");
-    if (!srv::parse_gen(d, l, *r, kV, kCap, out)) return true;
-    running.push_back(r.get());
-    all.push_back(std::move(r));
+    if (srv::control(d, l, out, running, waiting) == srv::Op::gen) {
+      auto r = std::make_unique<Req>();
+      r->seeded = !d.ds || l.v.has("seed");
+      if (srv::parse_gen(d, l, *r, kV, kCap, out)) {
+        if (r->id >= 100) waiting.push_back(r.get());
+        else running.push_back(r.get());
+        all.push_back(std::move(r));
+      }
+    }
+    srv::reap_waiting(d, waiting, out, [](Req*) {});  // as each server does after a batch of lines
     return true;
   }
   void accepted(Out& out) {
@@ -90,6 +95,7 @@ struct Impl {
     const bool ink = &d == &srv::kInk, glm = &d == &srv::kGlm5f;
     for (auto& rp : all) {
       Req& r = *rp;
+      if (r.id >= 100) continue;  // never admitted
       if (r.cancelled) { out(srv::cancel_line(d, r)); continue; }
       r.cached = 3;
       for (int step = 0; step < (int)(sizeof kScript / sizeof *kScript) && !r.finished; step++) {
@@ -156,6 +162,10 @@ const char* kCorpus[] = {
     R"({"id":31,"tokens":[1],"max_tokens":3,"top_k":2.5,"top_p":"q"})",
     R"({"id":32,"tokens":[1],"max_tokens":3,"seed":1.5})",
     R"({"tokens":[1],"max_tokens":2,"id":40.5})",
+    R"({"id":100,"tokens":[1,2],"max_tokens":2})",
+    R"({"id":101,"tokens":[1],"max_tokens":2})",
+    R"({"op":"cancel","id":100})",
+    R"({"op":"stats","id":102})",
 };
 
 template <class Impl>
@@ -258,6 +268,11 @@ int main(int argc, char** argv) {
   { Impl i{srv::kInk}; drive("ink_server", i, out); }
   { Impl g{srv::kGlm5f}; drive("glm5f_server", g, out); }
   { Impl d{srv::kDs}; drive("ds_server", d, out); }
+  {  // S3 fix 4: a request cancelled before admission is answered in every per-model dialect
+    int answered = 0;
+    for (auto& l : out.lines) answered += l.rfind("{\"id\":100,\"done\":\"cancelled\"", 0) == 0;
+    if (answered != 4) { fprintf(stderr, "srvproto_test: FAIL: a cancel before admission answered in %d of 4 dialects\n", answered); return 1; }
+  }
   if (const int bad = invariants(out.lines)) {
     fprintf(stderr, "srvproto_test: FAIL: %d invariant violation(s)\n", bad);
     return 1;

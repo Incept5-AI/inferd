@@ -176,9 +176,7 @@ int main(int argc, char** argv) {
         for (auto it = running.begin(); it != running.end();) {
           if ((*it)->cancelled) { done(**it, "cancelled"); retire(**it); it = running.erase(it); } else ++it;
         }
-        for (auto it = waiting.begin(); it != waiting.end();) {
-          if ((*it)->cancelled) { done(**it, "cancelled"); it = waiting.erase(it); } else ++it;
-        }
+        srv::reap_waiting(srv::kDs, waiting, send, [](std::unique_ptr<Req>&) {});
         while (!waiting.empty() && (int)running.size() < max_running) {
           auto r = std::move(waiting.front());
           waiting.pop_front();
