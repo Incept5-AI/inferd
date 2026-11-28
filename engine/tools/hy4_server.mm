@@ -22,6 +22,7 @@
 #include "../src/hy4.h"
 #include "../src/core/logits_proc.h"
 #include "../src/core/srv_proto.h"
+#include "../src/core/server_loop.h"
 
 static double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
@@ -30,12 +31,10 @@ static double now() { return std::chrono::duration<double>(std::chrono::steady_c
 struct Req : srv::Stream {
   std::vector<int> fed;  // fed: every token whose KV is in the slot (prompt, then generated)
   int slot = -1;
-  bool decoding = false, finished = false;
+  bool decoding = false;
   int next = -1, xok = 0;  // xok: rows [0, xok) from full aligned prefill chunks
 };
 
-// The host sampler is srv::sample (src/core/srv_proto.h, S4): logits processing through lproc, top_k off -> lproc::pick.
-static int sample(const float* lg, int V, Req& r) { return srv::sample(srv::kHy4, lg, V, r); }
 
 int main(int argc, char** argv) {
   setenv("HY_ENGRAM_RESIDENT", knob::raw(KN::HY_ENGRAM_RESIDENT) ? knob::raw(KN::HY_ENGRAM_RESIDENT) : "1", 1);
@@ -82,83 +81,68 @@ int main(int argc, char** argv) {
     const int ls = srv::listen_unix(argv[2], 4, false);
     if (ls < 0) return 1;
     fprintf(stderr, "hy4_server: listening on %s\n", argv[2]);
+    // The request loop is srv::serve (src/core/server_loop.h, S5): input / output, parsing, control ops, cancels,
+    // admission order, sampling, stop / length / context end, done and cancel lines. This server supplies the model side
+    // through srv::Engine: its slot choice (prefix reuse), the HY4_CLASS rounds and the slot bookkeeping on release.
+    const size_t max_out = (size_t)knob::strict(KN::INFERD_OUT_MIB) << 20;
+    const double out_stall = knob::strictf(KN::INFERD_OUT_STALL_S);
     for (;;) {
       int fd = accept(ls, nullptr, nullptr);
       if (fd < 0) continue;
-      srv::Conn conn(fd, (size_t)knob::strict(KN::INFERD_OUT_MIB) << 20, knob::strictf(KN::INFERD_OUT_STALL_S));
-      std::deque<Req*> waiting;
-      std::vector<Req*> running;
-      bool alive = true;
       uint64_t steps = 0;
       long long last_pf = -1;
-      while (alive) {
-        // One pool per iteration (IDEAS #98): MTLBuffer.contents retain-autoreleases and a step's command buffers retain
-        // what they bind, so under main()'s single pool a replaced GPU buffer was never freed.
-        @autoreleasepool {
-        // Input from the connection's reader thread (S2, src/core/srv_proto.h srv::Conn; it reads while steps run, so a
-        // long prompt no longer trickles in ~8 KB a step: the 20 ms mid-line poll this loop needed is gone), events out
-        // through its non-blocking queue (a client that stops reading is dropped: INFERD_OUT_MIB / INFERD_OUT_STALL_S).
-        if (!conn.flush("hy4_server")) break;
-        std::deque<std::string> lines;
-        if (!conn.take(lines, waiting.empty() && running.empty())) break;
-        // Request lines (src/core/srv_proto.h, dialect srv::kHy4): control ops answered there; a "gen" is parsed,
-        // honoured or refused (logits processing fields, context), never dropped. An unparseable line drops the client.
-        auto sink = [&](const std::string& s) { conn.push(s); };
-        for (auto& line : lines) {
-          if (line.empty()) continue;
-          srv::Line l;
-          if (!srv::parse_line(srv::kHy4, line, l)) { alive = false; break; }
-          if (srv::control(srv::kHy4, l, sink, running, waiting) == srv::Op::done) continue;
-          Req* r = new Req;
-          if (!srv::parse_gen(srv::kHy4, l, *r, m.V, cap, sink)) { delete r; continue; }
-          waiting.push_back(r);
+      srv::Engine e;
+      e.d = &srv::kHy4, e.name = "hy4_server", e.V = m.V, e.cap = cap, e.max_running = max_running;
+      e.make = [] { return new Req; };
+      e.destroy = [](srv::Stream* s) { delete static_cast<Req*>(s); };
+      e.fed = [](const srv::Stream& s) { return (int)static_cast<const Req&>(s).fed.size(); };
+      e.next = [](srv::Stream& s, int t) { static_cast<Req&>(s).next = t; };
+      e.admit = [&](srv::Stream& st) {
+        Req* r = &static_cast<Req&>(st);
+        // The free slot that gives the most reusable rows; between equals (usually: none) the least recently
+        // released one, never-used slots first, so a request with nothing to reuse does not evict the newest
+        // conversation (the lowest free index used to win, on a few shared template tokens).
+        int best = -1, keep = -1;
+        for (int s = 0; s < max_running; s++) {
+          if (slot_busy[s]) continue;
+          const auto& kv = slot_kv[s];
+          const size_t n = std::min(kv.size(), r->prompt.size());
+          size_t l = 0;
+          while (l < n && kv[l] == r->prompt[l]) l++;
+          const int eff = pfx_fast ? (int)l : std::min((int)l, slot_xok[s]);  // what this slot can give
+          int k = std::min(eff, (int)r->prompt.size() - 1) / pfx_align * pfx_align;
+          if (pfx_min <= 0 || k < pfx_min) k = 0;
+          if (k > keep || (k == keep && slot_used[s] < slot_used[best])) best = s, keep = k;
         }
-        if (!alive) break;
-        srv::reap_waiting(srv::kHy4, waiting, sink, [](Req* r) { delete r; });  // a cancel before admission is answered
-        while (!waiting.empty() && (int)running.size() < max_running) {
-          Req* r = waiting.front();
-          waiting.pop_front();
-          if (r->cancelled) { delete r; continue; }
-          // The free slot that gives the most reusable rows; between equals (usually: none) the least recently
-          // released one, never-used slots first, so a request with nothing to reuse does not evict the newest
-          // conversation (the lowest free index used to win, on a few shared template tokens).
-          int best = -1, keep = -1;
-          for (int s = 0; s < max_running; s++) {
-            if (slot_busy[s]) continue;
-            const auto& kv = slot_kv[s];
-            const size_t n = std::min(kv.size(), r->prompt.size());
-            size_t l = 0;
-            while (l < n && kv[l] == r->prompt[l]) l++;
-            const int eff = pfx_fast ? (int)l : std::min((int)l, slot_xok[s]);  // what this slot can give
-            int k = std::min(eff, (int)r->prompt.size() - 1) / pfx_align * pfx_align;
-            if (pfx_min <= 0 || k < pfx_min) k = 0;
-            if (k > keep || (k == keep && slot_used[s] < slot_used[best])) best = s, keep = k;
-          }
-          slot_busy[best] = true, r->slot = best;
-          if (!keep && !slot_kv[best].empty()) evicted++;
-          if (log_admit)
-            fprintf(stderr, "hy4_server: admit request %lld (%zu tokens) at step %llu: slot %d (held %zu, exact %d, released %lld), cached %d; %.2f GiB allocated\n",
-                    r->id, r->prompt.size(), (unsigned long long)steps, best, slot_kv[best].size(), slot_xok[best], slot_used[best], keep,
-                    g.dev.currentAllocatedSize / 1073741824.0);
-          r->fed.assign(r->prompt.begin(), r->prompt.begin() + keep);
-          r->cached = keep, r->xok = keep;
-          slot_kv[best].resize(keep);  // rows from `keep` on are rewritten by this request
-          if (poison_free) {
-            m.c.sync();
-            for (int li = 0; li < m.nl_res; li++) {
-              auto& lc = m.caches[li];
-              for (int p = keep; p < cap; p++) {
-                const size_t row = (size_t)blocks[best][p / 32] * 32 + p % 32;
-                memset(lc.lat.ptr<char>() + row * 576 * 2, 0xff, 576 * 2);
-                if (lc.tk.buf) memset(lc.tk.ptr<char>() + row * 128 * 4, 0xff, 128 * 4);
-                if (lc.gk.buf && p % 4 == 0) memset(lc.gk.ptr<char>() + (row / 4) * 128 * 4, 0xff, 128 * 4);
-              }
+        slot_busy[best] = true, r->slot = best;
+        if (!keep && !slot_kv[best].empty()) evicted++;
+        if (log_admit)
+          fprintf(stderr, "hy4_server: admit request %lld (%zu tokens) at step %llu: slot %d (held %zu, exact %d, released %lld), cached %d; %.2f GiB allocated\n",
+                  r->id, r->prompt.size(), (unsigned long long)steps, best, slot_kv[best].size(), slot_xok[best], slot_used[best], keep,
+                  g.dev.currentAllocatedSize / 1073741824.0);
+        r->fed.assign(r->prompt.begin(), r->prompt.begin() + keep);
+        r->cached = keep, r->xok = keep;
+        slot_kv[best].resize(keep);  // rows from `keep` on are rewritten by this request
+        if (poison_free) {
+          m.c.sync();
+          for (int li = 0; li < m.nl_res; li++) {
+            auto& lc = m.caches[li];
+            for (int p = keep; p < cap; p++) {
+              const size_t row = (size_t)blocks[best][p / 32] * 32 + p % 32;
+              memset(lc.lat.ptr<char>() + row * 576 * 2, 0xff, 576 * 2);
+              if (lc.tk.buf) memset(lc.tk.ptr<char>() + row * 128 * 4, 0xff, 128 * 4);
+              if (lc.gk.buf && p % 4 == 0) memset(lc.gk.ptr<char>() + (row / 4) * 128 * 4, 0xff, 128 * 4);
             }
           }
-          if (keep) pfx_reqs++, pfx_toks += keep;
-          running.push_back(r);
         }
-        if (running.empty()) continue;
+        if (keep) pfx_reqs++, pfx_toks += keep;
+      };
+      e.round = [&](std::vector<srv::Stream*>& streams, const srv::Tok& tok) {
+        // One pool per round (IDEAS #98): MTLBuffer.contents retain-autoreleases and a step's command buffers retain
+        // what they bind, so under main()'s single pool a replaced GPU buffer was never freed.
+        @autoreleasepool {
+        std::vector<Req*> running;
+        for (srv::Stream* x : streams) running.push_back(static_cast<Req*>(x));
         // One ragged step: decode rows first (rows 0 .. nd-1, so their logits come from the batched heads), then
         // prefill chunks up to pf_rows.
         // HY4_CLASS (default 1; IDEAS #76): no mixed steps. A round is one step of every decode row (pass 0), then one
@@ -230,45 +214,40 @@ int main(int argc, char** argv) {
             for (int v = 0; v < m.V && !nan; v++) nan = lg[v] != lg[v];
             if (nan) { nan_rows++; fprintf(stderr, "hy4_server: NaN logits (request %lld, position %zu, %lld so far)\n", r->id, r->fed.size() - 1, nan_rows); }
           }
-          const int t = sample(lg, m.V, *r);
-          // stop id, token event (logprobs under lg), max_tokens or the context end (src/core/srv_proto.h)
-          const std::string why = srv::take_token(srv::kHy4, *r, t, lg, m.V, srv::at_context_end(srv::kHy4, (int)r->fed.size(), cap),
-                                                  sink);
-          if (why.empty()) { r->next = t; continue; }
-          conn.push(srv::done_line(srv::kHy4, *r, why));
-          r->finished = true;
-          // HY4_SERVER_IDS=dir: the request's prompt ids and generated ids (served text == engine greedy checks)
-          if (const char* dd = knob::raw(KN::HY4_SERVER_IDS)) {
-            char fn[512];
-            snprintf(fn, sizeof fn, "%s/req%lld.txt", dd, r->id);
-            if (FILE* f = fopen(fn, "w")) {
-              for (int t : r->prompt) fprintf(f, "%d ", t);
-              fprintf(f, "\n");
-              for (int t : r->gen) fprintf(f, "%d ", t);
-              fprintf(f, "\n");
-              fclose(f);
-            }
-          }
+          // sample (srv::sample), stop id, token event, max_tokens or the context end, done line: srv::serve's tok
+          tok(*r, -1, lg, m.V);
         }
         }  // pass
-        for (size_t i = 0; i < running.size();) {
-          Req* r = running[i];
-          if (!r->cancelled && !r->finished) { i++; continue; }
-          if (!r->finished) conn.push(srv::cancel_line(srv::kHy4, *r));
-          slot_kv[r->slot] = r->fed;  // every fed token's row was computed (fed only grows right before a step)
-          slot_xok[r->slot] = r->xok;
-          slot_busy[r->slot] = false;
-          slot_used[r->slot] = ++use_clock;
-          running.erase(running.begin() + i);
-          delete r;
-        }
         }  // @autoreleasepool
-      }
-      for (auto* r : running) { slot_kv[r->slot] = r->fed, slot_xok[r->slot] = r->xok; slot_busy[r->slot] = false; slot_used[r->slot] = ++use_clock; delete r; }
-      for (auto* r : waiting) delete r;
-      fprintf(stderr, "hy4_server: client gone after %llu steps (%lld decode, %lld prefill, %lld mixed so far); prefix reuse %lld requests, %lld tokens, %lld held slots overwritten; NaN logit rows %lld; %.2f GiB allocated\n",
-              (unsigned long long)steps, steps_dec, steps_pf, steps_mix, pfx_reqs, pfx_toks, evicted, nan_rows,
-              g.dev.currentAllocatedSize / 1073741824.0);
+      };
+      e.finished = [&](srv::Stream& st) {
+        Req* r = &static_cast<Req&>(st);
+        // HY4_SERVER_IDS=dir: the request's prompt ids and generated ids (served text == engine greedy checks)
+        if (const char* dd = knob::raw(KN::HY4_SERVER_IDS)) {
+          char fn[512];
+          snprintf(fn, sizeof fn, "%s/req%lld.txt", dd, r->id);
+          if (FILE* f = fopen(fn, "w")) {
+            for (int t : r->prompt) fprintf(f, "%d ", t);
+            fprintf(f, "\n");
+            for (int t : r->gen) fprintf(f, "%d ", t);
+            fprintf(f, "\n");
+            fclose(f);
+          }
+        }
+      };
+      e.release = [&](srv::Stream& st) {
+        Req* r = &static_cast<Req&>(st);
+        slot_kv[r->slot] = r->fed;  // every fed token's row was computed (fed only grows right before a step)
+        slot_xok[r->slot] = r->xok;
+        slot_busy[r->slot] = false;
+        slot_used[r->slot] = ++use_clock;
+      };
+      e.gone = [&] {
+        fprintf(stderr, "hy4_server: client gone after %llu steps (%lld decode, %lld prefill, %lld mixed so far); prefix reuse %lld requests, %lld tokens, %lld held slots overwritten; NaN logit rows %lld; %.2f GiB allocated\n",
+                (unsigned long long)steps, steps_dec, steps_pf, steps_mix, pfx_reqs, pfx_toks, evicted, nan_rows,
+                g.dev.currentAllocatedSize / 1073741824.0);
+      };
+      srv::serve(e, fd, max_out, out_stall);
     }
   }
   return 0;
