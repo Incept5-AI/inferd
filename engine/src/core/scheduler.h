@@ -815,6 +815,10 @@ struct Scheduler {
     const bool fl = knob::i(KN::FN_LOOKAHEAD) != 0;
     picks = (knob::i(KN::X1_PICK) || fl) && m.enable_picks();  // after enable_spec: the ring holds one pick per output row
     look = picks && !drafter && (knob::i(KN::X1_LOOK) || fl) && m.enable_lookahead();
+    if (picks && knob::is_server())  // Flash-Next only (Qwen35 enable_picks is false elsewhere)
+      fprintf(stderr, "inferd: FN_LOOKAHEAD=%d (%s): pick ring %s, lookahead %s\n", (int)fl,
+              knob::set(KN::FN_LOOKAHEAD) ? "set explicitly" : "default", picks ? "on" : "off",
+              look ? "on (no drafter)" : drafter ? "off (drafter attached)" : "off");
     // Resume at any trie node only without slot state: no slot caches in the layout (GDN, PLE) and no drafter rings.
     stateless = m.layout().stateless() && (!drafter || drafter->stateless_resume()) && (knob::on(KN::PREFIX_ANY));
     if (d && mi.moe) {
