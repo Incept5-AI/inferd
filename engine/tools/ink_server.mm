@@ -44,6 +44,11 @@ struct Req : srv::Stream {
   int slot = -1;
   bool processed() const { return proc.active(); }
   bool plain_greedy() const { return temperature <= 0.f && !proc.needs_row(); }
+  // INK_SPEC_SAMPLED (P2, 28 Nov): a sampled request without logits processing drafts too. Verification samples row j
+  // with the request's own RNG (srv::sample) and accepts the draft while it equals the sampled token, so a round of a + 1
+  // emitted tokens makes the same a + 1 sample calls, in the order and on the logits rows plain decoding uses: the reply
+  // is the plain sampled reply (same seed, same bytes). Processed requests (penalties, logprobs) stay plain.
+  bool draftable(bool sampled) const { return !proc.needs_row() && (temperature <= 0.f || sampled); }
   bool decoding = false;
   int next = -1;  // the sampled token to feed next (decode)
   int spec = 0;   // drafts accepted
@@ -85,6 +90,7 @@ int main(int argc, char** argv) {
     Checkpoint ck(argv[1]);
     const int cap = (max_ctx + 255) / 256 * 256;
     const bool dspark = knob::on(KN::INK_DSPARK, false);
+    const bool spec_sampled = knob::on(KN::INK_SPEC_SAMPLED, false);
     const int KM = std::min(7, knob::i(KN::INK_DSPARK_K, 7));
     const int spec_rows = knob::i(KN::INK_SPEC_ROWS, 8);
     // Rows kept free at the context end (srv::at_context_end): a drafted round writes up to KM rows past the next token;
@@ -419,7 +425,7 @@ int main(int argc, char** argv) {
           r->decoding = true;
           if (!k) {
             emit.push_back(!pk[i].empty() ? pk[i][0] : sample(lg[i], *r));
-            if (dr && was_dec && r->plain_greedy()) { r->dep.update(0, 0, tstep); r->t_plain += tstep; r->n_plain++; }
+            if (dr && was_dec && r->draftable(spec_sampled)) { r->dep.update(0, 0, tstep); r->t_plain += tstep; r->n_plain++; }
           }
           int t = -1;
           int jstop = -1;
@@ -446,7 +452,7 @@ int main(int argc, char** argv) {
           if (r->ended) continue;  // its done line went out (the statistics: e.finished)
           r->next = t;
           r->drafts.clear();
-          if (dr && r->plain_greedy()) to_draft.push_back(r);
+          if (dr && r->draftable(spec_sampled)) to_draft.push_back(r);
         }
         // drafts for the next step (one drafter pass for every greedy decoding request; depth chosen per request)
         if (!to_draft.empty()) {
