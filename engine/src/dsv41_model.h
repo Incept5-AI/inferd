@@ -533,6 +533,10 @@ struct DsSnap {
   std::map<int, BufRef> pend;
   std::map<int, int> G;
   bool dec_stale = false;  // taken after a chunk that skipped the decoder half (DS_CONE): not restorable
+  // DS_REPLAY: the cone's tail ring as of the snapshot (layer 20's input rows of the last replay_rows positions), so a
+  // resumed turn that adds fewer rows than the replay still replays the last replay_rows positions, as a cold run would
+  BufRef tail_st, tail_mix;
+  int tail_n = 0, tail_end = -1;
 };
 
 // Window rows live in a per-layer ring: position p at row p % kDsRing (p20-ds: the decode attention reads them in place
@@ -879,8 +883,12 @@ struct Dsv41 {
       for (size_t k = 0; k < s.dring.size(); k++) sn.dring.push_back(g.alloc((size_t)kDsRing * D * 2));
     }
     sn.pos = s.pos; sn.hist = s.hist; sn.G = s.G; sn.dec_stale = s.dec_stale;
+    const bool tail = replay_rows > 0 && s.tail_st.buf && s.tail_end == s.pos && s.tail_n > 0;
+    if (tail && !sn.tail_st.buf) { sn.tail_st = g.alloc((size_t)cone_ring * 4 * H * 2); sn.tail_mix = g.alloc((size_t)cone_ring * 24 * 4); }
+    sn.tail_n = tail ? s.tail_n : 0; sn.tail_end = tail ? s.tail_end : -1;
     id<MTLCommandBuffer> cb = [g.queue commandBuffer];
     Enc e(g, cb);
+    if (tail) { copy16(e, s.tail_st, sn.tail_st, (size_t)cone_ring * 4 * H); copy16(e, s.tail_mix, sn.tail_mix, (size_t)cone_ring * 48); }
     for (int l = 0; l < c.layers; l++) copy16(e, s.win[l], sn.win[l], (size_t)kDsRing * D);
     for (auto& [l, b] : s.pend) copy16(e, b, sn.pend[l], (size_t)2 * D);
     for (size_t k = 0; k < s.dring.size(); k++) copy16(e, s.dring[k], sn.dring[k], (size_t)kDsRing * D);
@@ -893,6 +901,12 @@ struct Dsv41 {
     s.tail_end = -1; s.tail_n = 0; s.dec_stale = false;  // the cone's tail ring is not part of a snapshot
     id<MTLCommandBuffer> cb = [g.queue commandBuffer];
     Enc e(g, cb);
+    // DS_REPLAY: bring the tail back and mark the decoder rings stale, so the next prompt end replays the last
+    // replay_rows positions (reaching back into the snapshot's tail) exactly as a cold run of the same text does
+    if (replay_rows > 0 && sn.tail_st.buf && sn.tail_end == sn.pos && s.tail_st.buf) {
+      copy16(e, sn.tail_st, s.tail_st, (size_t)cone_ring * 4 * H); copy16(e, sn.tail_mix, s.tail_mix, (size_t)cone_ring * 48);
+      s.tail_n = sn.tail_n; s.tail_end = sn.tail_end; s.dec_stale = true;
+    }
     for (int l = 0; l < c.layers; l++) copy16(e, sn.win[l], s.win[l], (size_t)kDsRing * D);
     for (auto& [l, b] : sn.pend) copy16(e, b, s.pend.at(l), (size_t)2 * D);
     // DSpark's context keys as of the snapshot: without them a resumed prompt shorter than the window would draft
@@ -905,6 +919,7 @@ struct Dsv41 {
     for (auto& b : sn.win) g.release(b.buf);
     for (auto& [l, b] : sn.pend) g.release(b.buf);
     for (auto& b : sn.dring) g.release(b.buf);
+    if (sn.tail_st.buf) { g.release(sn.tail_st.buf); g.release(sn.tail_mix.buf); sn.tail_st = {}; sn.tail_mix = {}; }
     sn.win.clear(); sn.pend.clear(); sn.dring.clear();
   }
 
