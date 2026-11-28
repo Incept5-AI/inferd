@@ -1,6 +1,6 @@
 # inferd knobs
 
-Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 625 knobs: 67 same-bits, 112 bit-changing, 212 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 102 experimental, 132 tooling.
+Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 626 knobs: 67 same-bits, 112 bit-changing, 213 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 102 experimental, 132 tooling.
 
 Values are those after the preset layer and before any model rule; `*` = the default has a model / machine / launch rule (see the doc). `--knobs` (or `INFERD_KNOBS=1`) prints the same table from a binary; `--print-config` prints the values a loaded server resolved.
 
@@ -138,13 +138,14 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `X1_LOOK` | bit-changing | all | 0 | 0 | 0 | 0 | StepPipeline (refactor X1, stage 3; needs X1_PICK=1 and no drafter): while every running request decodes greedily with no grammar, logit processing or logprobs and nothing waits, step n+1 (tokens fed from step n's picks on the GPU) is recorded and submitted before step n's picks are read. Drains (wa... |
 | `HY4_CLASS` | bit-changing | hy4 | 1 | 1 | 1 | 1 | hy4_server: no mixed steps (a decode step never shares a step with a prefill chunk, IDEAS #76: batch-invariant replies); 0 = mixed steps. Read in tools/hy4_server.mm |
 
-## perf (249)
+## perf (250)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
 | `INK_ROWK` | bit-changing? | inkling | 8 | 8 | 8 | 8 | Inkling 2 Mini: the most row-class rows the row kernels take (above it the grouped expert GEMV / GEMM route); 0 = no limit. ink_test bench sweeps it. Read in models/inkling/model.h |
 | `INK_TU_BM` | bit-changing? | inkling | 32 | 32 | 32 | 32 | Inkling 2 Mini INK_TU: rows per expert tile (32, 64 or 128: one, two or four row simdgroups, which also share the weight-tile dequantization; the 16-row fragments without rows are skipped). Same bits at every value (a row's K order does not depend on the tile). Read in models/inkling/model.h |
 | `INK_TU_BK` | bit-changing? | inkling | 64 | 64 | 64 | 64 | Inkling 2 Mini INK_TU: K depth of a weight-tile step for the NVFP4 experts (64 or 96; MXFP8 stays 64). Same bits (the 16-deep fragments accumulate in ascending K order either way); 96 takes 2/3 of the K steps (latency-bound few-row steps). Read in models/inkling/model.h |
+| `INK_TU_PF` | bit-changing? | inkling | 1 | 1 | 1 | 1 | Inkling 2 Mini INK_TU: K steps of packed expert weights each loader thread keeps in flight (1 = one step ahead, oMLX's gather_db; 4 = four, for latency-bound few-row steps; BM 32 / 64, BK 64). Same bits at any value. Read in models/inkling/model.h |
 | `INK_TU_PLAN` | bit-changing? | inkling | 1 | 1 | 1 | 1 | Inkling 2 Mini INK_TU: the pair sort and the tile list in one deterministic dispatch (ink_tu_plan); 0 = moe_sort + omg_tiles (two dispatches; row order inside an expert from atomics). Same bits either way (a row's output does not depend on its place in the tile). Read in models/inkling/model.h |
 | `INK_GGV1` | same-bits | inkling | 41 | 41 | 41 | 41 | Inkling 2 Mini: the grouped expert GEMV's config for a one-row step (same bits as INK_GGV's). Read in models/inkling/model.h |
 | `INK_GGV_PM` | same-bits | inkling | 1 | 1 | 1 | 1 | Inkling 2 Mini grouped expert GEMV: instantiate for the step's most pairs per expert (1/2/4/8; same bits, fewer live registers); 0 forces 8. Read in models/inkling/model.h |

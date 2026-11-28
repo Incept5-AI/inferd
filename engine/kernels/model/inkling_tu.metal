@@ -51,7 +51,7 @@ struct Mx8X {
 };
 
 // gather_db (omg_gather.metal) for plain outputs, with the f32 tile sum multiplied by `post` before the store.
-template <typename T, typename Q, typename G, bool MAP>
+template <typename T, typename Q, typename G, bool MAP, int PF = 1>
 METAL_FUNC void tu_db(const device T* x, const device uint32_t* rmap, const device uint8_t* w, thread Q& q,
                       const uint4 desc, const int y_col, device T* y, const int N, const int K,
                       threadgroup typename Q::WT* Ws, const uint sgid, const uint lane, const float post, const bool scale) {
@@ -67,7 +67,21 @@ METAL_FUNC void tu_db(const device T* x, const device uint32_t* rmap, const devi
   const int K_it = K / G::kBK;
   const size_t w_row = size_t(expert) * N + y_col;
   q.advance(w_row * K_g);
-  TileLoader<Q, G, false> loader(w + w_row * K_w, K, q, sgid * 32 + lane, 0);
+  // PF loaders in registers: the packed words of K steps kb + 1 .. kb + PF are in flight while step kb computes (PF 1 =
+  // gather_db's one-step prefetch). Same values stored in the same order: same bits at any PF.
+  using TL = TileLoader<Q, G, false>;
+  TL loader(w + w_row * K_w, K, q, sgid * 32 + lane, 0);
+  struct Stage { uint32_t raw[TL::kWords]; typename Q::P p[TL::kNG]; } st[PF];
+  auto fetch = [&](const short slot, const int kb) {
+    loader.fetch(kb);
+    for (short i = 0; i < TL::kWords; i++) st[slot].raw[i] = loader.raw[i];
+    for (short g = 0; g < TL::kNG; g++) st[slot].p[g] = loader.p[g];
+  };
+  auto store = [&](const short slot, threadgroup WT* dst) {
+    for (short i = 0; i < TL::kWords; i++) loader.raw[i] = st[slot].raw[i];
+    for (short g = 0; g < TL::kNG; g++) loader.p[g] = st[slot].p[g];
+    loader.store(dst);
+  };
   const bool loads = G::kLT == G::kThreads || sgid * 32 + lane < uint(G::kLT);
   const int m0 = kSM * int(sgid / kWN);
   const int rows = min(int(kSM), tile_rows - m0);
@@ -87,11 +101,14 @@ METAL_FUNC void tu_db(const device T* x, const device uint32_t* rmap, const devi
   const threadgroup WT* wsg = Ws + (sgid % kWN) * kSN * BKP;
   NAXTile<float, kTM, kTN> D;
   D.clear();
-  if (loads) { loader.fetch(0); loader.store(Ws); }
+  if (loads) {
+    fetch(0, 0);
+    store(0, Ws);
+    for (short i = 0; i < PF; i++) if (1 + i < K_it) fetch(i, 1 + i);  // st[i] = K step 1 + i
+  }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   for (int kb = 0; kb < K_it; kb++) {
     const bool more = kb + 1 < K_it;
-    if (more && loads) loader.fetch(kb + 1);
     const threadgroup WT* wb = wsg + (kb & 1) * kTile;
     STEEL_PRAGMA_UNROLL
     for (short kk1 = 0; kk1 < G::kBK; kk1 += kSK) {
@@ -124,7 +141,11 @@ METAL_FUNC void tu_db(const device T* x, const device uint32_t* rmap, const devi
         }
       }
     }
-    if (more && loads) loader.store(Ws + ((kb + 1) & 1) * kTile);
+    if (more && loads) {
+      store(0, Ws + ((kb + 1) & 1) * kTile);  // st[0] = K step kb + 1; shift the queue (compile-time indices only)
+      for (short i = 0; i + 1 < PF; i++) st[i] = st[i + 1];
+      if (kb + 1 + PF < K_it) fetch(PF - 1, kb + 1 + PF);
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
   if (scale) {
@@ -140,7 +161,7 @@ METAL_FUNC void tu_db(const device T* x, const device uint32_t* rmap, const devi
 // y[R, N] = x @ w[expert]^T over omg_tiles' list (x: the sorted rows [R, K], or with MAP the token rows through rmap).
 // BITS 4: NVFP4 (scales e4m3 per 16, gscale = the f32 per-expert amax [E]); 8: MXFP8 (scales e8m0 per 32; gscale unused).
 // Grid (N / 64, max tiles), threadgroup (32, 2, BM / 32). Requires N % 64 == 0, K % 64 == 0.
-template <int BM, int BITS, bool MAP, int BK = 64>
+template <int BM, int BITS, bool MAP, int BK = 64, int PF = 1>
 [[kernel]] void ink_tu_gqmm(const device bfloat16_t* x [[buffer(0)]], const device uint32_t* w [[buffer(1)]],
                             const device uint8_t* scales [[buffer(2)]], const device float* gscale [[buffer(3)]],
                             const device uint32_t* tiles [[buffer(4)]], const device uint32_t* tile_count [[buffer(5)]],
@@ -160,7 +181,7 @@ template <int BM, int BITS, bool MAP, int BK = 64>
   Q q{scales};
   // the f32 division ink_ggv uses (gscale[e] / (448 x 6)), kept exact under this file's fast-math flags
   const float post = BITS == 4 ? metal::precise::divide(gscale[desc.y], 448.f * 6.f) : 1.f;
-  ink_tu::tu_db<T, Q, G, MAP>(x, rmap, (const device uint8_t*)w, q, desc, y_col, y, N, K, Ws, sgid, lane, post, BITS == 4);
+  ink_tu::tu_db<T, Q, G, MAP, PF>(x, rmap, (const device uint8_t*)w, q, desc, y_col, y, N, K, Ws, sgid, lane, post, BITS == 4);
 }
 #define INK_TU_MM(bm, bits, map, mn)                                                                                \
   template [[host_name("ink_tu_gqmm_b" #bits "_bm" #bm mn)]] [[kernel]] void ink_tu_gqmm<bm, bits, map>(              \
@@ -179,6 +200,15 @@ INK_TU_MM(128, 4, false, "") INK_TU_MM(128, 4, true, "_m") INK_TU_MM(128, 8, fal
       const device uint32_t*, const device uint32_t*, constant int2&, device bfloat16_t*, const device uint32_t*, uint3, \
       uint, uint);
 INK_TU_MK(32, 4, false, "", 96) INK_TU_MK(32, 4, true, "_m", 96) INK_TU_MK(64, 4, false, "", 96) INK_TU_MK(64, 4, true, "_m", 96)
+// INK_TU_PF=4: four K steps of packed weights in flight per loader thread (latency-bound one-row steps)
+#define INK_TU_MP(bm, bits, map, mn, bk, pf)                                                                        \
+  template [[host_name("ink_tu_gqmm_b" #bits "_bm" #bm "_k" #bk "_p" #pf mn)]] [[kernel]] void                       \
+  ink_tu_gqmm<bm, bits, map, bk, pf>(const device bfloat16_t*, const device uint32_t*, const device uint8_t*,          \
+      const device float*, const device uint32_t*, const device uint32_t*, constant int2&, device bfloat16_t*,         \
+      const device uint32_t*, uint3, uint, uint);
+INK_TU_MP(64, 4, false, "", 64, 4) INK_TU_MP(64, 4, true, "_m", 64, 4) INK_TU_MP(64, 8, false, "", 64, 4)
+INK_TU_MP(64, 8, true, "_m", 64, 4) INK_TU_MP(32, 4, false, "", 64, 4) INK_TU_MP(32, 4, true, "_m", 64, 4)
+INK_TU_MP(32, 8, false, "", 64, 4) INK_TU_MP(32, 8, true, "_m", 64, 4)
 // 32-row tile lists (omg_gather.metal instantiates 64 / 96 / 128)
 template [[host_name("ink_tu_tiles_32")]] [[kernel]] void omg_tiles<32>(const device int*, const device int*,
     device uint32_t*, device uint32_t*, device uint32_t*, constant int4&, uint, uint3, uint, uint);

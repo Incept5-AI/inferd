@@ -126,6 +126,7 @@ struct Inkling {
   const int tu_bm = [] { const int v = knob::i(KN::INK_TU_BM, 32); return v >= 128 ? 128 : v >= 64 ? 64 : 32; }();
   const bool tu_plan = knob::on(KN::INK_TU_PLAN, true);
   const int tu_bk = knob::i(KN::INK_TU_BK, 64);
+  const int tu_pf = knob::i(KN::INK_TU_PF, 1);
   BufRef tu_t, tu_c, tu_r;
   BufRef fin_b, logits, picks, rlog, apart, tblocks, srows, qp;
   BufRef gcat[3], dd3[3];  // loop gates: one scratch per q / k / v chain (they run side by side)
@@ -797,7 +798,8 @@ struct Inkling {
     auto mm = [&](const Experts& W, const BufRef& A, const BufRef& C, bool map) {
       char nm[48];
       const bool k96 = tu_bk == 96 && W.fp4 && bm <= 64 && W.K % 96 == 0;
-      snprintf(nm, sizeof nm, "ink_tu_gqmm_b%d_bm%d%s%s", W.fp4 ? 4 : 8, bm, k96 ? "_k96" : "", map ? "_m" : "");
+      if (tu_pf == 4 && bm <= 64) snprintf(nm, sizeof nm, "ink_tu_gqmm_b%d_bm%d_k64_p4%s", W.fp4 ? 4 : 8, bm, map ? "_m" : "");
+      else snprintf(nm, sizeof nm, "ink_tu_gqmm_b%d_bm%d%s%s", W.fp4 ? 4 : 8, bm, k96 ? "_k96" : "", map ? "_m" : "");
       const int nk[2] = {W.N, W.K};
       e.k(nm).buf(0, A).buf(1, W.w).buf(2, W.s).buf(3, W.gs).buf(4, tu_t).buf(5, tu_c).args(6, nk).buf(7, C).buf(8, tu_r);
       e.groups(MTLSizeMake(W.N / 64, mt, 1), MTLSizeMake(32, 2, bm / 32));
