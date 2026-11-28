@@ -8,12 +8,17 @@
 // against tools/testdata/srvproto_golden.txt, recorded from verbatim copies of the old server code.
 // The target (core::ServerLoop over a narrow per-model interface) is described in the same README.
 #pragma once
+#include <fcntl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <poll.h>
 #include <unistd.h>
 #include <algorithm>
+#include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -21,6 +26,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 #include "json.h"
 #include "logits_proc.h"
@@ -114,6 +120,99 @@ inline void read_lines(int fd, size_t max_line, OnLine&& on_line, OnOversize&& o
     on_batch();
   }
 }
+
+// Event output (R02, tools/server.mm's): the GPU loop never blocks on the client. Events queue in `out` and go out on
+// the non-blocking socket (O_NONBLOCK: MSG_DONTWAIT alone still blocked in sendto on macOS AF_UNIX while the reader sat
+// in read) around every step. Returns false when the client is gone; `sent` counts the bytes the client has taken.
+inline bool flush_out(int fd, std::string& out, size_t& off, uint64_t& sent) {
+  while (off < out.size()) {
+    ssize_t n = send(fd, out.data() + off, out.size() - off, 0);
+    if (n > 0) { off += (size_t)n; sent += (uint64_t)n; continue; }
+    if (n < 0 && errno == EINTR) continue;
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+    return false;
+  }
+  if (off == out.size()) out.clear(), off = 0;
+  else if (off > (1u << 20)) out.erase(0, off), off = 0;
+  return true;
+}
+
+// One client's event queue (S2: the per-model servers take server.mm's output path). push() queues a line (its newline
+// added); flush() sends what the socket takes without blocking; stalled() says when to drop the client: more than
+// max_bytes (INFERD_OUT_MIB) waiting, or nothing taken for stall_s (INFERD_OUT_STALL_S) while events wait.
+struct OutQueue {
+  std::string out;
+  size_t off = 0;
+  uint64_t sent = 0, seen = 0;
+  std::chrono::steady_clock::time_point progress = std::chrono::steady_clock::now();
+  void push(const std::string& line) { out += line; out += '\n'; }
+  bool pending() const { return !out.empty(); }
+  size_t waiting() const { return out.size() - off; }
+  bool flush(int fd) { return flush_out(fd, out, off, sent); }
+  bool stalled(size_t max_bytes, double stall_s) {
+    const auto now = std::chrono::steady_clock::now();
+    if (out.empty() || sent != seen) progress = now, seen = sent;
+    return !out.empty() && (out.size() - off > max_bytes ||
+                            std::chrono::duration<double>(now - progress).count() > stall_s);
+  }
+};
+
+// One client of a per-model server (S2): the socket made non-blocking, a reader thread (read_lines, unbounded; a read's
+// lines handed over together) and the event queue. The loop calls flush() before it waits or steps (false: drop the
+// client, its requests cancelled) and take() for the lines that arrived: it blocks only while the loop is idle, until a
+// line or the end of input (with events still queued it wakes every 20 ms to flush them). take() returns false at the
+// end of input once every line is taken. The destructor ends the reader and closes the socket.
+struct Conn {
+  int fd;
+  size_t max_out;
+  double stall_s;
+  OutQueue out;
+  std::mutex mu;
+  std::condition_variable cv;
+  std::deque<std::string> lines;
+  bool eof = false;
+  std::thread reader;
+  Conn(int fd_, size_t max_out_, double stall_s_) : fd(fd_), max_out(max_out_), stall_s(stall_s_) {
+    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);  // writes never block the GPU loop
+    reader = std::thread([this] {
+      std::vector<std::string> got;
+      read_lines(fd, SIZE_MAX, [&](const std::string& l) { got.push_back(l); return true; }, [](const std::string&) {},
+                 [&] {
+                   if (got.empty()) return;
+                   std::lock_guard<std::mutex> lk(mu);
+                   for (auto& l : got) lines.push_back(std::move(l));
+                   got.clear();
+                   cv.notify_one();
+                 });
+      std::lock_guard<std::mutex> lk(mu);
+      eof = true;
+      cv.notify_one();
+    });
+  }
+  ~Conn() {
+    shutdown(fd, SHUT_RDWR);  // ends the reader's read
+    reader.join();
+    close(fd);
+  }
+  void push(const std::string& line) { out.push(line); }
+  bool flush(const char* name) {
+    if (!out.flush(fd)) return false;
+    if (out.stalled(max_out, stall_s)) {
+      fprintf(stderr, "%s: client is not reading its events (%.1f MiB queued): dropping it, its requests cancelled\n", name,
+              out.waiting() / 1048576.0);
+      return false;
+    }
+    return true;
+  }
+  bool take(std::deque<std::string>& got, bool idle) {
+    std::unique_lock<std::mutex> lk(mu);
+    if (idle && !out.pending()) cv.wait(lk, [&] { return !lines.empty() || eof; });
+    else if (idle) cv.wait_for(lk, std::chrono::milliseconds(20), [&] { return !lines.empty() || eof; });
+    got.clear();
+    got.swap(lines);
+    return !(got.empty() && eof);
+  }
+};
 
 // ---- JSON strings and server.mm's typed fields (Codex review R03) ------------------------------------------------
 

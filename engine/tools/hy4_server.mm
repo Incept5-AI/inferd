@@ -33,7 +33,6 @@ struct Req : srv::Stream {
   bool decoding = false, finished = false;
   int next = -1, xok = 0;  // xok: rows [0, xok) from full aligned prefill chunks
 };
-using srv::send_line;
 
 static int sample(const float* lg, int V, Req& r) {
   if (r.proc.active()) {
@@ -113,7 +112,7 @@ int main(int argc, char** argv) {
     for (;;) {
       int fd = accept(ls, nullptr, nullptr);
       if (fd < 0) continue;
-      std::string inbuf;
+      srv::Conn conn(fd, (size_t)knob::strict(KN::INFERD_OUT_MIB) << 20, knob::strictf(KN::INFERD_OUT_STALL_S));
       std::deque<Req*> waiting;
       std::vector<Req*> running;
       bool alive = true;
@@ -123,34 +122,24 @@ int main(int argc, char** argv) {
         // One pool per iteration (IDEAS #98): MTLBuffer.contents retain-autoreleases and a step's command buffers retain
         // what they bind, so under main()'s single pool a replaced GPU buffer was never freed.
         @autoreleasepool {
-        // Drain everything readable before the next step (macOS AF_UNIX hands over ~8 KB a recv: one recv per step let a
-        // long prompt trickle in over many steps while another request was decoding). Block only when idle.
-        // While a line is half received, wait up to 20 ms for the rest: the sender refills the 8 KB socket buffer only
-        // after it is scheduled again, so a poll of 0 ms right after a recv saw nothing and each ~1.3 s prefill step
-        // took in ~8 KB (16 x 16k-token prompts arrived over ~200 steps; late ones were admitted after early ones had
-        // finished and took their slots: quick64 16 agents, round 1 cached 0 for 14 of 16).
-        pollfd p{fd, POLLIN, 0};
-        const bool idle = waiting.empty() && running.empty();
-        auto mid = [&] { return !inbuf.empty() && inbuf.back() != '\n' ? 20 : 0; };
-        for (int wait = idle ? -1 : mid(); poll(&p, 1, wait) > 0; wait = mid()) {
-          char b[1 << 16];
-          ssize_t n = recv(fd, b, sizeof b, 0);
-          if (n <= 0) { alive = false; break; }
-          inbuf.append(b, n);
-        }
-        if (!alive) break;
+        // Input from the connection's reader thread (S2, src/core/srv_proto.h srv::Conn; it reads while steps run, so a
+        // long prompt no longer trickles in ~8 KB a step: the 20 ms mid-line poll this loop needed is gone), events out
+        // through its non-blocking queue (a client that stops reading is dropped: INFERD_OUT_MIB / INFERD_OUT_STALL_S).
+        if (!conn.flush("hy4_server")) break;
+        std::deque<std::string> lines;
+        if (!conn.take(lines, waiting.empty() && running.empty())) break;
         // Request lines (src/core/srv_proto.h, dialect srv::kHy4): control ops answered there; a "gen" is parsed,
         // honoured or refused (logits processing fields, context), never dropped. An unparseable line drops the client.
-        auto sink = [&](const std::string& s) { send_line(fd, s); };
-        srv::for_lines(inbuf, [&](const std::string& line) {
+        auto sink = [&](const std::string& s) { conn.push(s); };
+        for (auto& line : lines) {
+          if (line.empty()) continue;
           srv::Line l;
-          if (!srv::parse_line(srv::kHy4, line, l)) { alive = false; return false; }
-          if (srv::control(srv::kHy4, l, sink, running, waiting) == srv::Op::done) return true;
+          if (!srv::parse_line(srv::kHy4, line, l)) { alive = false; break; }
+          if (srv::control(srv::kHy4, l, sink, running, waiting) == srv::Op::done) continue;
           Req* r = new Req;
-          if (!srv::parse_gen(srv::kHy4, l, *r, m.V, cap, sink)) { delete r; return true; }
+          if (!srv::parse_gen(srv::kHy4, l, *r, m.V, cap, sink)) { delete r; continue; }
           waiting.push_back(r);
-          return true;
-        });
+        }
         if (!alive) break;
         while (!waiting.empty() && (int)running.size() < max_running) {
           Req* r = waiting.front();
@@ -270,9 +259,9 @@ int main(int argc, char** argv) {
           const int t = sample(lg, m.V, *r);
           // stop id, token event (logprobs under lg), max_tokens or the context end (src/core/srv_proto.h)
           const std::string why = srv::take_token(srv::kHy4, *r, t, lg, m.V, (int)r->fed.size() + 2 >= cap,
-                                                  [&](const std::string& s) { send_line(fd, s); });
+                                                  sink);
           if (why.empty()) { r->next = t; continue; }
-          send_line(fd, srv::done_line(srv::kHy4, *r, why));
+          conn.push(srv::done_line(srv::kHy4, *r, why));
           r->finished = true;
           // HY4_SERVER_IDS=dir: the request's prompt ids and generated ids (served text == engine greedy checks)
           if (const char* dd = knob::raw(KN::HY4_SERVER_IDS)) {
@@ -291,7 +280,7 @@ int main(int argc, char** argv) {
         for (size_t i = 0; i < running.size();) {
           Req* r = running[i];
           if (!r->cancelled && !r->finished) { i++; continue; }
-          if (!r->finished) send_line(fd, srv::cancel_line(srv::kHy4, *r));
+          if (!r->finished) conn.push(srv::cancel_line(srv::kHy4, *r));
           slot_kv[r->slot] = r->fed;  // every fed token's row was computed (fed only grows right before a step)
           slot_xok[r->slot] = r->xok;
           slot_busy[r->slot] = false;
@@ -303,7 +292,6 @@ int main(int argc, char** argv) {
       }
       for (auto* r : running) { slot_kv[r->slot] = r->fed, slot_xok[r->slot] = r->xok; slot_busy[r->slot] = false; slot_used[r->slot] = ++use_clock; delete r; }
       for (auto* r : waiting) delete r;
-      close(fd);
       fprintf(stderr, "hy4_server: client gone after %llu steps (%lld decode, %lld prefill, %lld mixed so far); prefix reuse %lld requests, %lld tokens, %lld held slots overwritten; NaN logit rows %lld; %.2f GiB allocated\n",
               (unsigned long long)steps, steps_dec, steps_pf, steps_mix, pfx_reqs, pfx_toks, evicted, nan_rows,
               g.dev.currentAllocatedSize / 1073741824.0);

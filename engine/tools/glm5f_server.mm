@@ -39,7 +39,6 @@ struct Req : srv::Stream {
 };
 struct Slot { long long owner = -1; std::vector<int> toks, snap; double used = 0; };  // snap: tokens at the state snapshot (a prompt's end)
 
-using srv::send_line;
 
 static int sample(const std::vector<float>& lg, Req& r) {
   if (r.proc.active()) {
@@ -198,28 +197,10 @@ int main(int argc, char** argv) {
     for (;;) {
       int fd = accept(ls, nullptr, nullptr);
       if (fd < 0) continue;
-      std::string inbuf;
-      // A reader thread takes everything the client sends as it arrives (22 Nov; tools/server.mm's shape): one recv per
-      // engine step through macOS's 8 KB AF_UNIX buffer spread a 60 KB request over ~8 steps and delayed admissions.
-      std::mutex in_mu;
-      std::condition_variable in_cv;
-      std::string in_shared;
-      bool in_eof = false;
-      std::thread reader([&] {  // the shared reader (src/core/srv_proto.h): a read's whole lines are handed over together
-        std::string got;
-        srv::read_lines(fd, SIZE_MAX, [&](const std::string& l) { got += l; got += '\n'; return true; },
-                        [](const std::string&) {},
-                        [&] {
-                          if (got.empty()) return;
-                          std::lock_guard<std::mutex> lk(in_mu);
-                          in_shared += got;
-                          got.clear();
-                          in_cv.notify_one();
-                        });
-        std::lock_guard<std::mutex> lk(in_mu);
-        in_eof = true;
-        in_cv.notify_one();
-      });
+      // The reader thread and the non-blocking event queue (S2: srv::Conn, src/core/srv_proto.h; a reader thread since
+      // 22 Nov: one recv per engine step through macOS's 8 KB AF_UNIX buffer spread a 60 KB request over ~8 steps and
+      // delayed admissions). A client that stops reading is dropped: INFERD_OUT_MIB / INFERD_OUT_STALL_S.
+      srv::Conn conn(fd, (size_t)knob::strict(KN::INFERD_OUT_MIB) << 20, knob::strictf(KN::INFERD_OUT_STALL_S));
       std::deque<Req*> waiting;
       std::vector<Req*> running;
       bool alive = true;
@@ -229,7 +210,7 @@ int main(int argc, char** argv) {
       int pk = 0;
       // A sampled token for r: stream it, or finish r (stop / length). Returns true when r finished.
       // row: the logits row t was sampled from (logprobs; null on the pipelined path, which logprobs requests never take).
-      auto sink = [&](const std::string& s) { send_line(fd, s); };
+      auto sink = [&](const std::string& s) { conn.push(s); };
       auto emit = [&](Req* r, int t, const std::vector<float>* row = nullptr) {
         // stop id, token event, max_tokens or the context end (src/core/srv_proto.h)
         const std::string why = srv::take_token(srv::kGlm5f, *r, t, row ? row->data() : nullptr, row ? (int)row->size() : 0,
@@ -238,7 +219,7 @@ int main(int argc, char** argv) {
         if (knob::present(KN::INFERD_DEBUG))  // alone-vs-together checks: equal hashes = equal logits bytes on the logits path
           fprintf(stderr, "g5srv req %lld: p %zu c %zu cached %d logits_hash %016llx over %d rows\n", r->id, r->prompt.size(),
                   r->gen.size(), r->cached, (unsigned long long)r->lh, r->lhn);
-        send_line(fd, srv::done_line(srv::kGlm5f, *r, why));
+        conn.push(srv::done_line(srv::kGlm5f, *r, why));
         r->cancelled = true;  // finished: released below
         r->next = -2;
         return true;
@@ -266,28 +247,21 @@ int main(int argc, char** argv) {
       // bound to them, so under the one pool around main() a replaced scratch buffer was never freed: the 8-user server
       // on the 256 GB Studio grew by the sum of every scratch buffer ever made (253 allocations, 13.5 GiB).
       while (alive) @autoreleasepool {
-        // Take whatever the reader has (block only when idle, until a whole line or the end arrives).
-        const bool idle = waiting.empty() && running.empty() && !pin;
-        bool eof = false;
-        {
-          std::unique_lock<std::mutex> lk(in_mu);
-          if (idle) in_cv.wait(lk, [&] { return in_eof || in_shared.find('\n') != std::string::npos; });
-          inbuf += in_shared;
-          in_shared.clear();
-          eof = in_eof;
-        }
-        if (eof && inbuf.find('\n') == std::string::npos) { alive = false; break; }
+        // Send the queued events, then take the lines the reader has (block only when idle, until a line or the end).
+        if (!conn.flush("glm5f_server")) { alive = false; break; }
+        std::deque<std::string> lines;
+        if (!conn.take(lines, waiting.empty() && running.empty() && !pin)) { alive = false; break; }
         // Request lines (src/core/srv_proto.h, dialect srv::kGlm5f): control ops answered there; a "gen" is parsed,
         // honoured or refused (logits processing fields, context), never dropped. An unparseable line drops the client.
-        srv::for_lines(inbuf, [&](const std::string& line) {
+        for (auto& line : lines) {
+          if (line.empty()) continue;
           srv::Line l;
-          if (!srv::parse_line(srv::kGlm5f, line, l)) { alive = false; return false; }
-          if (srv::control(srv::kGlm5f, l, sink, running, waiting) == srv::Op::done) return true;
+          if (!srv::parse_line(srv::kGlm5f, line, l)) { alive = false; break; }
+          if (srv::control(srv::kGlm5f, l, sink, running, waiting) == srv::Op::done) continue;
           Req* r = new Req;
-          if (!srv::parse_gen(srv::kGlm5f, l, *r, m.V, cap, sink)) { delete r; return true; }
+          if (!srv::parse_gen(srv::kGlm5f, l, *r, m.V, cap, sink)) { delete r; continue; }
           waiting.push_back(r);
-          return true;
-        });
+        }
         if (!alive) break;
         // Admission: the longest cached slot whose tokens the prompt extends; else a free slot (LRU).
         while (!waiting.empty() && (int)running.size() < max_running) {
@@ -447,7 +421,7 @@ int main(int argc, char** argv) {
         for (size_t i = 0; i < running.size();) {
           Req* r = running[i];
           if (!r->cancelled) { i++; continue; }
-          if (r->next != -2) send_line(fd, srv::cancel_line(srv::kGlm5f, *r));  // a real cancel: tell the client
+          if (r->next != -2) conn.push(srv::cancel_line(srv::kGlm5f, *r));  // a real cancel: tell the client
           slots[r->slot].owner = -1;
           slots[r->slot].toks = r->fed;
           slots[r->slot].used = now();
@@ -458,9 +432,6 @@ int main(int argc, char** argv) {
       if (pin) { eng.wait_last(); pw.clear(); pin = false; }
       for (auto* r : running) { slots[r->slot].owner = -1; slots[r->slot].toks.clear(); delete r; }
       for (auto* r : waiting) delete r;
-      shutdown(fd, SHUT_RDWR);  // ends the reader's recv if the client is still connected
-      reader.join();
-      close(fd);
       fprintf(stderr, "glm5f_server: client gone after %llu steps (%llu pipelined, %llu packed chunk steps of %llu chunks)\n",
               (unsigned long long)steps, (unsigned long long)psteps, (unsigned long long)packed_steps,
               (unsigned long long)packed_chunks);

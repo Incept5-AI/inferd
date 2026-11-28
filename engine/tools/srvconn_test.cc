@@ -1,13 +1,15 @@
-// srvconn_test (host-only): srv::read_lines (src/core/srv_proto.h, Phase D slice 2 step S2) against verbatim copies of
-// the readers it replaced (tools/server.mm's R02 reader, ink_server's and glm5f_server's reader threads, srvloop
-// 39e0baa), on the same byte streams through a socketpair: every line, oversized-line answer and the end of input must
-// come out the same. Streams: plain lines, empty lines, a line split over writes, oversized lines (with and without an
+// srvconn_test (host-only): srv::read_lines and srv::Conn (src/core/srv_proto.h, Phase D slice 2 step S2) against
+// verbatim copies of the readers they replaced (tools/server.mm's R02 reader, ink_server's and glm5f_server's reader
+// threads, hy4_server's and ds_server's inline poll readers, srvloop 39e0baa), on the same byte streams through a
+// socketpair: every line, oversized-line answer and the end of input must come out the same. Then the event queue
+// (srv::OutQueue) against a slow reader (every byte in order, no flush blocks), a stalled reader and a size limit. Streams: plain lines, empty lines, a line split over writes, oversized lines (with and without an
 // id at their tail) under a small INFERD_MAX_LINE_MIB, a line that does not parse and has no id (server.mm drops the
 // client there), a trailing partial line at EOF, 1-byte writes and one large write.
 //   build/srvconn_test
 #include <sys/socket.h>
 #include <poll.h>
 #include <unistd.h>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -107,7 +109,65 @@ Events legacy_glm(int fd) {
   return ev;
 }
 
+// hy4_server's inline reader (srvloop 39e0baa): drain everything readable, 20 ms waits mid-line, then the loop's split
+// (srv::for_lines: empty lines skipped). Run until the end of input, as an idle loop would.
+Events legacy_hy4(int fd) {
+  Events ev;
+  std::string inbuf;
+  bool alive = true;
+  while (alive) {
+    pollfd p{fd, POLLIN, 0};
+    const bool idle = true;
+    auto mid = [&] { return !inbuf.empty() && inbuf.back() != '\n' ? 20 : 0; };
+    for (int wait = idle ? -1 : mid(); poll(&p, 1, wait) > 0; wait = mid()) {
+      char b[1 << 16];
+      ssize_t n = recv(fd, b, sizeof b, 0);
+      if (n <= 0) { alive = false; break; }
+      inbuf.append(b, n);
+    }
+    if (!alive) break;
+    srv::for_lines(inbuf, [&](const std::string& l) { ev.push_back("line " + l); return true; });
+  }
+  ev.push_back("eof");
+  return ev;
+}
+// ds_server's inline reader (srvloop 39e0baa): 1 s idle polls, 5 ms waits mid-line, then the split.
+Events legacy_ds(int fd) {
+  Events ev;
+  std::string inbuf;
+  bool open = true;
+  while (open) {
+    pollfd p{fd, POLLIN, 0};
+    const bool idle = true;
+    for (int to = idle ? 1000 : 0; poll(&p, 1, to) > 0;) {
+      char b[1 << 16];
+      ssize_t k = read(fd, b, sizeof b);
+      if (k <= 0) { open = false; break; }
+      inbuf.append(b, k);
+      const bool partial = inbuf.back() != '\n';
+      to = partial ? 5 : 0;
+      if (idle && !partial) break;
+    }
+    if (!open) break;
+    srv::for_lines(inbuf, [&](const std::string& l) { ev.push_back("line " + l); return true; });
+  }
+  ev.push_back("eof");
+  return ev;
+}
+
 // ---- the shared reader, used as each server uses it ----
+// srv::Conn (S2b: hy4_server, ds_server, ink_server, glm5f_server): take() until the end, empty lines skipped by the loop.
+Events new_conn(int fd) {
+  Events ev;
+  {
+    srv::Conn c(dup(fd), 64u << 20, 30);
+    std::deque<std::string> lines;
+    while (c.take(lines, true))
+      for (auto& l : lines) if (!l.empty()) ev.push_back("line " + l);
+  }
+  ev.push_back("eof");
+  return ev;
+}
 Events new_server(int fd, size_t max_line) {
   Events ev;
   auto handle_line = [&](const std::string& line) {
@@ -141,8 +201,10 @@ Events new_glm(int fd) {
 }
 
 // One stream through a socketpair: the writer sends `chunks` in order (then closes), the reader runs f.
+// linger_ms: the writer stays connected that long after its last byte (a client waiting for answers), so every line is
+// read before the end of input.
 template <class F>
-Events through(const std::vector<std::string>& chunks, F f) {
+Events through(const std::vector<std::string>& chunks, F f, int linger_ms = 0) {
   int sv[2];
   if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv)) { perror("socketpair"); exit(2); }
   std::thread w([&] {
@@ -154,6 +216,7 @@ Events through(const std::vector<std::string>& chunks, F f) {
         off += (size_t)n;
       }
     }
+    if (linger_ms) std::this_thread::sleep_for(std::chrono::milliseconds(linger_ms));
     close(sv[1]);
   });
   Events ev = f(sv[0]);
@@ -193,11 +256,83 @@ int main() {
     }
     const Events ai = through(streams[k], legacy_ink), bi = through(streams[k], new_ink);
     const Events ag = through(streams[k], legacy_glm), bg = through(streams[k], new_glm);
+    // S2b: the four per-model servers read through srv::Conn; each old reader's lines (empty ones skipped by its loop),
+    // with the client still connected after its last byte. Known, intended difference at the end of input: hy4's and
+    // ds's inline readers dropped lines that came in the same read as the close (alive / open = false before the split);
+    // srv::Conn hands them over, then ends (the client has gone, so no answer reaches it either way).
+    const Events cn = through(streams[k], new_conn, 50);
+    Events ai2;
+    for (auto& e : ai) if (e != "line ") ai2.push_back(e);
+    for (auto& [name, old] : std::vector<std::pair<const char*, Events>>{
+             {"hy4_server", through(streams[k], legacy_hy4, 50)}, {"ds_server", through(streams[k], legacy_ds, 50)},
+             {"ink_server", ai2}, {"glm5f_server", ag}}) {
+      checks++;
+      if (old != cn) { bad++; fprintf(stderr, "srvconn_test: stream %zu %s vs srv::Conn differs\n", k, name); }
+    }
     checks += 2;
     if (ai != bi) { bad++; fprintf(stderr, "srvconn_test: stream %zu ink_server differs\n", k); }
     if (ag != bg) { bad++; fprintf(stderr, "srvconn_test: stream %zu glm5f_server differs\n", k); }
   }
+  // ---- the event queue (S2b): a slow reader, a stalled reader, a size limit ----
+  {  // slow reader: every byte arrives in order and no flush blocks
+    int sv[2];
+    socketpair(AF_UNIX, SOCK_STREAM, 0, sv);
+    fcntl(sv[0], F_SETFL, fcntl(sv[0], F_GETFL) | O_NONBLOCK);
+    std::string want, got;
+    std::thread rd([&] {
+      char b[4096];
+      for (;;) {
+        ssize_t n = read(sv[1], b, sizeof b);
+        if (n <= 0) break;
+        got.append(b, n);
+        std::this_thread::sleep_for(std::chrono::microseconds(200));  // ~20 MB/s
+      }
+    });
+    srv::OutQueue q;
+    double worst = 0;
+    for (int i = 0; i < 4000; i++) {
+      const std::string line = "{\"id\":" + std::to_string(i) + ",\"t\":[" + std::to_string(i * 7) + "]" + std::string(i % 97, 'p') + "}";
+      q.push(line);
+      want += line + "\n";
+      const auto t0 = std::chrono::steady_clock::now();
+      if (!q.flush(sv[0])) { bad++; fprintf(stderr, "srvconn_test: slow reader: flush failed\n"); break; }
+      worst = std::max(worst, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+      if (q.stalled(64u << 20, 30)) { bad++; fprintf(stderr, "srvconn_test: slow reader flagged as stalled\n"); break; }
+    }
+    while (q.pending()) { q.flush(sv[0]); std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
+    shutdown(sv[0], SHUT_WR);
+    rd.join();
+    close(sv[0]); close(sv[1]);
+    checks++;
+    if (got != want) { bad++; fprintf(stderr, "srvconn_test: slow reader received %zu of %zu bytes or out of order\n", got.size(), want.size()); }
+    checks++;
+    if (worst > 0.005) { bad++; fprintf(stderr, "srvconn_test: a flush took %.1f ms (must not block)\n", worst * 1e3); }
+    printf("srvconn_test: slow reader: %zu bytes in order, longest flush %.3f ms\n", got.size(), worst * 1e3);
+  }
+  {  // stalled reader: dropped after stall_s; a size limit: dropped once more than max_bytes wait
+    for (int mode = 0; mode < 2; mode++) {
+      int sv[2];
+      socketpair(AF_UNIX, SOCK_STREAM, 0, sv);
+      fcntl(sv[0], F_SETFL, fcntl(sv[0], F_GETFL) | O_NONBLOCK);
+      srv::OutQueue q;
+      const auto t0 = std::chrono::steady_clock::now();
+      bool dropped = false;
+      double at = 0;
+      for (int i = 0; i < 200000 && !dropped; i++) {
+        q.push(std::string(1000, 'z'));
+        q.flush(sv[0]);
+        dropped = mode == 0 ? q.stalled(1u << 30, 0.2) : q.stalled(1u << 20, 1e9);
+        at = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        if (mode == 0) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      }
+      checks++;
+      const bool ok = dropped && (mode == 0 ? at >= 0.2 && at < 1.0 : q.waiting() > (1u << 20));
+      if (!ok) { bad++; fprintf(stderr, "srvconn_test: %s: not dropped as it should be (%.2f s, %zu queued)\n", mode ? "size limit" : "stall", at, q.waiting()); }
+      else printf("srvconn_test: %s: dropped after %.2f s, %.1f MiB queued\n", mode ? "size limit" : "stalled reader", at, q.waiting() / 1048576.0);
+      close(sv[0]); close(sv[1]);
+    }
+  }
   if (bad) { fprintf(stderr, "srvconn_test: FAIL %d of %d\n", bad, checks); return 1; }
-  printf("srvconn_test: ok (%d stream x reader checks: server.mm, ink_server, glm5f_server)\n", checks);
+  printf("srvconn_test: ok (%d checks: readers of all five servers, srv::Conn, the event queue)\n", checks);
   return 0;
 }

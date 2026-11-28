@@ -129,7 +129,7 @@ int main(int argc, char** argv) {
     while (true) {
       int fd = accept(ls, nullptr, nullptr);
       if (fd < 0) continue;
-      std::string inbuf, outbuf;
+      srv::Conn conn(fd, (size_t)knob::strict(KN::INFERD_OUT_MIB) << 20, knob::strictf(KN::INFERD_OUT_STALL_S));
       std::deque<std::unique_ptr<Req>> waiting;
       std::list<std::unique_ptr<Req>> running;
       std::list<Cached> cache;
@@ -147,47 +147,31 @@ int main(int argc, char** argv) {
         } else if (r.seq) { m.free_seq(*r.seq); if (r.snap) m.free_snap(*r.snap); }
       };
       bool open = true;
-      auto send = [&](const std::string& s) { outbuf += s; outbuf += "\n"; };
+      auto send = [&](const std::string& s) { conn.push(s); };
       auto done = [&](Req& r, const std::string& why) { send(srv::done_line(srv::kDs, r, why)); };  // src/core/srv_proto.h
       while (open) {
         // One pool an iteration (IDEAS #98): with only main()'s pool, every autoreleased GPU object of a step (command
         // buffers and what they retain, MTLBuffer.contents' owners) lived until exit, so a replaced or freed buffer
         // (sequence caches, snapshots, regrown scratch) was never returned. Allocation lifetime only.
         @autoreleasepool {
-        // flush output, read input (block only when idle)
-        while (!outbuf.empty()) {
-          ssize_t k = write(fd, outbuf.data(), outbuf.size());
-          if (k <= 0) { open = false; break; }
-          outbuf.erase(0, k);
-        }
-        if (!open) break;
-        pollfd p{fd, POLLIN, 0};
-        const bool idle = waiting.empty() && running.empty();
-        // Drain everything readable, not one read a step: a large request comes through the 8 KB AF_UNIX buffer in
-        // pieces, and one read per engine step stretched it over many steps (first-token time; Inkling lane, 22 Nov).
-        // While a line is incomplete, wait up to 5 ms for each next piece (the writer refills as fast as we drain).
-        for (int to = idle ? 1000 : 0; poll(&p, 1, to) > 0;) {
-          char b[1 << 16];
-          ssize_t k = read(fd, b, sizeof b);
-          if (k <= 0) { open = false; break; }
-          inbuf.append(b, k);
-          const bool partial = inbuf.back() != '\n';
-          to = partial ? 5 : 0;
-          if (idle && !partial) break;
-        }
-        if (!open) break;
+        // Events out through the connection's non-blocking queue, input from its reader thread (S2, src/core/srv_proto.h
+        // srv::Conn: it reads while steps run, so the 5 ms mid-line polls are gone); block only when idle. A client that
+        // stops reading is dropped (INFERD_OUT_MIB / INFERD_OUT_STALL_S).
+        if (!conn.flush("ds_server")) break;
+        std::deque<std::string> lines;
+        if (!conn.take(lines, waiting.empty() && running.empty())) break;
         // Request lines (src/core/srv_proto.h, dialect srv::kDs): control ops answered there; a "gen" is parsed, honoured
         // or refused (everything the front end may forward: sampling lane, 25 Nov), never dropped. An unparseable line
         // drops the client.
-        srv::for_lines(inbuf, [&](const std::string& line) {
+        for (auto& line : lines) {
+          if (line.empty()) continue;
           srv::Line l;
-          if (!srv::parse_line(srv::kDs, line, l)) { open = false; return false; }
-          if (srv::control(srv::kDs, l, send, running, waiting) == srv::Op::done) return true;
+          if (!srv::parse_line(srv::kDs, line, l)) { open = false; break; }
+          if (srv::control(srv::kDs, l, send, running, waiting) == srv::Op::done) continue;
           auto r = std::make_unique<Req>();
-          if (!srv::parse_gen(srv::kDs, l, *r, m.V, max_ctx, send)) return true;
+          if (!srv::parse_gen(srv::kDs, l, *r, m.V, max_ctx, send)) continue;
           waiting.push_back(std::move(r));
-          return true;
-        });
+        }
         // drop cancelled, admit
         for (auto it = running.begin(); it != running.end();) {
           if ((*it)->cancelled) { done(**it, "cancelled"); retire(**it); it = running.erase(it); } else ++it;
@@ -430,7 +414,6 @@ int main(int argc, char** argv) {
         }
         }  // @autoreleasepool
       }
-      close(fd);
       printf("ds_server: client disconnected; steps so far: %llu decode, %llu prompt chunk, %llu mixed (DS_CLASS %d, DS_DEC_PER_PF %d; %llu chunks packed beside another)\n",
              steps_dec, steps_pf, steps_mix, (int)cls, dec_per_pf, packed_chunks);
       fflush(stdout);

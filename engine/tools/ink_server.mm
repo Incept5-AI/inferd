@@ -66,7 +66,6 @@ static double footprint_gib() {  // the process's physical footprint (what the m
   return vm.phys_footprint / 1073741824.0;
 }
 
-using srv::send_line;
 
 // A processed request's token: lproc (scheduler.h sample_processed's contract) on this server's f32 logits rows.
 static int sample_processed(const std::vector<float>& lg, Req& r) {
@@ -169,25 +168,9 @@ int main(int argc, char** argv) {
       // (~60 KB of JSON) through macOS's 8 KB AF_UNIX buffer over ~8 steps, so 4 agents' turns reached the engine
       // 0.6-1 s apart (decode steps) and quick64's priming prompts 9 s apart (prefill steps): most of the measured
       // first-token time. The main server (tools/server.mm) already reads on its own thread.
-      std::mutex in_mu;
-      std::condition_variable in_cv;
-      std::deque<std::string> in_lines;
-      bool in_eof = false;
-      std::thread in_thr([&, fd] {  // the shared reader (src/core/srv_proto.h): a read's lines are handed over together
-        std::vector<std::string> got;
-        srv::read_lines(fd, SIZE_MAX, [&](const std::string& l) { got.push_back(l); return true; },
-                        [](const std::string&) {},
-                        [&] {
-                          if (got.empty()) return;
-                          std::lock_guard<std::mutex> lk(in_mu);
-                          for (auto& l : got) in_lines.push_back(std::move(l));
-                          got.clear();
-                          in_cv.notify_one();
-                        });
-        std::lock_guard<std::mutex> lk(in_mu);
-        in_eof = true;
-        in_cv.notify_one();
-      });
+      // (S2: the reader thread and the non-blocking event queue are srv::Conn, src/core/srv_proto.h; a client that stops
+      // reading is dropped: INFERD_OUT_MIB / INFERD_OUT_STALL_S.)
+      srv::Conn conn(fd, (size_t)knob::strict(KN::INFERD_OUT_MIB) << 20, knob::strictf(KN::INFERD_OUT_STALL_S));
       std::deque<Req*> waiting;
       std::vector<Req*> running;
       bool alive = true;
@@ -214,19 +197,14 @@ int main(int argc, char** argv) {
       while (alive) {
         void* loop_ctx = loop_pool ? objc_autoreleasePoolPush() : nullptr;
         struct PoolPop { void* c; ~PoolPop() { if (c) objc_autoreleasePoolPop(c); } } pool_pop{loop_ctx};
-        // Take whatever lines arrived (block only when idle).
-        const bool idle = waiting.empty() && running.empty();
+        // Send the queued events, then take whatever lines arrived (block only when idle).
+        if (!conn.flush("ink_server")) { alive = false; break; }
         std::deque<std::string> lines;
-        {
-          std::unique_lock<std::mutex> lk(in_mu);
-          if (idle) in_cv.wait(lk, [&] { return !in_lines.empty() || in_eof; });
-          lines.swap(in_lines);
-          if (lines.empty() && in_eof) { alive = false; break; }
-        }
+        if (!conn.take(lines, waiting.empty() && running.empty())) { alive = false; break; }
         // Request lines (src/core/srv_proto.h, dialect srv::kInk): control ops answered there; a "gen" is parsed,
         // honoured or refused (IDEAS #97: every sampling field serve.py forwards; context), never dropped. An
         // unparseable line drops the client.
-        auto sink = [&](const std::string& s) { send_line(fd, s); };
+        auto sink = [&](const std::string& s) { conn.push(s); };
         for (auto& line : lines) {
           if (line.empty()) continue;
           srv::Line l;
@@ -508,7 +486,7 @@ int main(int argc, char** argv) {
             pr_t = pr_t > 0 ? 0.5 * pr_t + 0.5 * r->dep.pt : r->dep.pt;
             pr_every = r->dep.probe_every;
           }
-          send_line(fd, done);
+          conn.push(done);
           r->cancelled = true;  // finished: released below
           r->next = -2;
         }
@@ -567,7 +545,7 @@ int main(int argc, char** argv) {
         for (size_t i = 0; i < running.size();) {
           Req* r = running[i];
           if (!r->cancelled) { i++; continue; }
-          if (r->next != -2) send_line(fd, srv::cancel_line(srv::kInk, *r));  // a real cancel: tell the client
+          if (r->next != -2) conn.push(srv::cancel_line(srv::kInk, *r));  // a real cancel: tell the client
           slots[r->slot].owner = -1;
           slots[r->slot].toks = r->fed;
           slots[r->slot].used = now();
@@ -577,9 +555,6 @@ int main(int argc, char** argv) {
       }
       for (auto* r : running) { slots[r->slot].owner = -1; slots[r->slot].toks.clear(); delete r; }
       for (auto* r : waiting) delete r;
-      shutdown(fd, SHUT_RDWR);  // ends the reader's recv
-      in_thr.join();
-      close(fd);
       fprintf(stderr, "ink_server: client gone after %llu steps; %.3f GiB allocated, footprint %.3f GiB\n", (unsigned long long)steps,
               g.dev.currentAllocatedSize / 1073741824.0, footprint_gib());
     }

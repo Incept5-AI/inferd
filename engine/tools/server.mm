@@ -154,23 +154,11 @@ static void reader(int fd) {  // the shared reader (src/core/srv_proto.h read_li
   cv.notify_one();
 }
 
-// Event output (R02): the GPU loop never blocks on the client. Events queue in `out` and go out on the non-blocking
-// socket (O_NONBLOCK: MSG_DONTWAIT alone still blocked in sendto on macOS AF_UNIX while the reader sat in read) after
-// every step; a client that lets more than INFERD_OUT_MIB (64) queue up, or takes nothing for INFERD_OUT_STALL_S (30)
-// while events wait, is dropped: its requests are cancelled as on a disconnect. Returns false when the client is gone.
+// Event output (R02; src/core/srv_proto.h flush_out): events queue in `out` and go out on the non-blocking socket
+// after every step; a client that lets more than INFERD_OUT_MIB (64) queue up, or takes nothing for INFERD_OUT_STALL_S
+// (30) while events wait, is dropped: its requests are cancelled as on a disconnect.
 static uint64_t out_sent = 0;  // bytes the client has taken (progress for the stall deadline)
-static bool flush_out(int fd, std::string& out, size_t& off) {
-  while (off < out.size()) {
-    ssize_t n = send(fd, out.data() + off, out.size() - off, 0);
-    if (n > 0) { off += (size_t)n; out_sent += (uint64_t)n; continue; }
-    if (n < 0 && errno == EINTR) continue;
-    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
-    return false;
-  }
-  if (off == out.size()) out.clear(), off = 0;
-  else if (off > (1u << 20)) out.erase(0, off), off = 0;
-  return true;
-}
+static bool flush_out(int fd, std::string& out, size_t& off) { return srv::flush_out(fd, out, off, out_sent); }
 
 // Typed request fields (R03; src/core/srv_proto.h): ".n" read a string or an object as 0 and ".s" a number as "".
 using srv::num_field;
