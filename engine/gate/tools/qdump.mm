@@ -26,6 +26,8 @@
 // E.g. 1536:8,1984:64 = a reply decoded in 8-row blocks, then its last 64 rows re-read as one chunk: the resume a
 // follow-up does WITHOUT capture from a decode snapshot (SNAP_GEN) 64 rows short of the reply's end. One segment parses
 // and runs exactly as before.
+// QD_IQ_HIST=0|1 (capfast 28 Nov): ATTN_IQ (int8 queries in verify attention, with KV8) for the history [0, P) only; the
+// scored tail keeps the preset's / env's value. Unset: one value throughout, as before.
 // QD_SEQS="0,3,5": only those sequences. DISPATCH_HIST=1 prints the kernel histogram at the end (route evidence).
 #include <chrono>
 #include <fstream>
@@ -105,6 +107,7 @@ int main(int argc, char** argv) {
            "ane %s  state_bf16 %d  qmv_max %d  flash_rows %d  chunk_tile_max %d\n",
            (int)g.nax, (int)m.kv8, (int)m.kv4, (int)m.attn_iq, (int)m.lin.use_w4a8, m.lin.w4a8_max, m.lin.qa8_on, m.lin.pf8_on,
            m.moe_qa8, m.ane ? "on" : "off", (int)m.state_bf16, m.lin.qmv_max, m.flash_rows, m.chunk_tile_max);
+    if (getenv("QD_IQ_HIST")) printf("QD_IQ_HIST: history attn_iq %d, tail attn_iq %d\n", atoi(getenv("QD_IQ_HIST")) != 0, (int)m.attn_iq);
     std::vector<std::vector<int>> blocks(G);
     for (int b = 0; b < G; b++)
       for (int j = 0; j < maxb; j++) blocks[b].push_back(b * maxb + j);
@@ -117,6 +120,8 @@ int main(int argc, char** argv) {
         fo[i] = fopen((out + "/s" + std::to_string(seqs[s0 + i]) + ".bf16").c_str(), "wb");
       }
       double w0 = now();
+      const bool iq_run = m.attn_iq;
+      if (const char* q = getenv("QD_IQ_HIST")) m.attn_iq = atoi(q) != 0;
       for (int t = 0, k; t < P; t += k) {
         const bool in_mid = mid >= 0 && t >= mid;
         int sr = 0, send = P;
@@ -130,6 +135,7 @@ int main(int argc, char** argv) {
         }
         run(g, m, m.set_batch(core::StepHost::of(w)), n);
       }
+      m.attn_iq = iq_run;
       double w1 = now();
       t_hist += w1 - w0;
       for (int t = P; t < T; t += R) {
