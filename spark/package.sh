@@ -4,7 +4,7 @@
 #      same relative layout as this tree, so engine/run.sh runs unchanged from the unpacked directory:
 #        engine/build/{inferd,fn_inferd,ink_inferd,q36_inferd,ds_inferd,emb_inferd}   the servers
 #        engine/build/{check,fn_check,ink_check,q36_check,ds_check,emb_check,sampler_test}   the gate tools
-#        engine/{run.sh,stop.sh,run_ep1.sh,run_ds1.sh,run_emb.sh,stop_emb.sh}, engine/frontend/
+#        engine/{run.sh,stop.sh,run_ep1.sh,run_ds1.sh,run_emb.sh,stop_emb.sh,ds_meta_ensure.sh}, engine/frontend/
 #        data/fn_draft_vocab48k.txt, tools/{ds_meta.py,vision_test.py,conv_fp8pc.py}
 #        third_party/nccl/{lib/libnccl.so.2,LICENSE.txt}   (fn_inferd / ds_inferd / *_check link it)
 #        LICENSE, NOTICE, README.md, BUILD-INFO
@@ -42,7 +42,7 @@ for b in $SERVERS $TOOLS; do
     "$PATCHELF" --set-rpath '$ORIGIN/../../third_party/nccl/lib' $D/engine/build/$b
   fi
 done
-cp -p engine/run.sh engine/stop.sh engine/run_ep1.sh engine/run_ds1.sh engine/run_emb.sh engine/stop_emb.sh $D/engine/
+cp -p engine/run.sh engine/stop.sh engine/run_ep1.sh engine/run_ds1.sh engine/run_emb.sh engine/stop_emb.sh engine/ds_meta_ensure.sh $D/engine/
 (cd engine && find frontend -name '*.py' -not -path '*/__pycache__/*' | cpio -pdm --quiet $D/engine)
 cp -p data/fn_draft_vocab48k.txt $D/data/
 [ -f data/ds_meta.bin ] && cp -p data/ds_meta.bin $D/data/  # DeepSeek's Engram hashing tables (tools/ds_meta.py)
@@ -69,7 +69,8 @@ if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then dirty=$(git status 
 # generated at first start)
 for f in $(cat $D/engine/run.sh $D/engine/run_ds1.sh $D/engine/run_ep1.sh $D/engine/run_emb.sh | grep -o 'data/[A-Za-z0-9_.-]*' | sort -u); do
   [ -f "$D/$f" ] && continue
-  case " ${ALLOW_MISSING:-} " in *" $f "*) echo "package.sh: note: $f not in the tarball (ALLOW_MISSING)";; *)
+  # data/ds_meta.bin: generated at first start by ds_meta_ensure.sh (tools/ds_meta.py in the vLLM image)
+  case " data/ds_meta.bin ${ALLOW_MISSING:-} " in *" $f "*) echo "package.sh: note: $f not in the tarball (ALLOW_MISSING)";; *)
     die "$f is missing from the tarball: a run script needs it at start (build it, e.g. python3 tools/ds_meta.py <DS_RELEASE dir> data/ds_meta.bin, or ALLOW_MISSING=$f)";; esac
 done
 srcs=$(find $D -name '*.cu' -o -name '*.cuh' -o -name '*.h' -o -name '*.cpp' | head -1)
