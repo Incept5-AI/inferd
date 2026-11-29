@@ -81,6 +81,7 @@ done
 cat > $T/venv/bin/python <<'EOF'
 #!/bin/zsh
 [[ $1 == -c ]] && exit 0
+[[ ${2:-} == frontend/gguf_view.py ]] && exec python3 "$@"  # the GGUF view builder is stdlib only: run it for real
 print -r -- "$*" > $REC/serve-${@[-1]}.txt
 exec python3 -c 'import sys, http.server
 port = int(sys.argv[sys.argv.index("--port") + 1])
@@ -579,6 +580,60 @@ check "... --over-budget keeps it (the engine's warning as a note)" eval '(( rc 
 out=$($R stop $P1 2>&1); check "... stopped" eval 'has "stopped 2 process(es)"'
 out=$(FAKE_OVER=1 MODEL=$RL/fn PY=$T/venv/bin/python $R $P1 64 2048 140 192 262144 2>&1); rc=$?
 check "the positional form is not planned or stopped (scripted lines keep their sizing)" eval '(( rc == 0 )) && has "up on 127.0.0.1:$P1" && [[ $out != *"stopped: "* ]]'
+out=$($R stop $P1 2>&1)
+
+# --- a GGUF file (0.5.1): by magic, the front end's view (frontend/gguf_view.py, run for real), the bf16 fit check
+# (a fake build/load_plan: FAKE_FIT is its bf16 row, FAKE_A8 its a8 row), --tokenizer, refusals. Tiny GGUFs from
+# frontend/test_gguf_view.py's write_gguf.
+mkdir -p $E/frontend && cp frontend/gguf_view.py $E/frontend/ || exit 1
+mkgguf() { python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import test_gguf_view as t
+t.write_gguf(sys.argv[2], kv=dict(a.split("=", 1) for a in sys.argv[3:]))' $PWD/frontend "$@" }
+GG=$M/gguf/Tiny-Q4_K_M.gguf; mkdir -p $M/gguf $T/ollama
+mkgguf $GG; mkgguf $T/ollama/sha256-0a1b2c; mkgguf $M/gguf/Other.gguf general.architecture=llama
+print -rn -- 'PK not a gguf file' > $M/gguf/fake.gguf
+cat > $E/build/load_plan <<'LPEOF'
+#!/bin/zsh
+print -r -- "load_plan: $1"
+print -r -- "  --quant   weights   cold(s)   convert cached(s)  fits   KV exact tok    KV fast tok  exactness"
+print -r -- "  bf16      50.1 G        10         0        10   ${FAKE_FIT:-yes}              -              -  GGUF dequantised to bf16"
+print -r -- "  a8        26.6 G        22        13        22    ${FAKE_A8:-NO}              -              -  LOSSY"
+print -r -- "  a4        14.1 G        22        13        22   yes    46k (3x16k)    90k (5x16k)  LOSSY"
+LPEOF
+chmod +x $E/build/load_plan
+VR=$HOME/Library/Caches/inferd/gguf
+out=$(INFERD_RAM_GB=64 $R start --model $GG --port $P1 --draft none --dry-run 2>&1); rc=$?
+check "GGUF dry run: exits 0, the engine gets the file" eval '(( rc == 0 )) && [[ $(line "engine    ") == *" ./build/inferd $GG $SOCK1 16 1024 0 30 147456" ]]'
+check "GGUF dry run: the front end gets the view directory, which is not written" eval '[[ $(line "front end ") == "$T/venv/bin/python -I frontend/serve.py --model $VR/"*"/Tiny-Q4_K_M --socket $SOCK1"* ]] && has "GGUF view (dry run, not written)" && has "text only" && [[ ! -e $VR ]]'
+out=$(FAKE_FIT=NO INFERD_RAM_GB=64 $R start --model $GG --port $P1 --draft none --dry-run 2>&1); rc=$?
+check "GGUF whose bf16 does not fit, dry run: a warning naming the rows that fit" eval '(( rc == 0 )) && has "warning (dry run): the bf16 dequantisation of $GG (50.1 GiB) does not fit" && has "start with --quant a4 (LOSSY"'
+out=$(FAKE_FIT=NO FAKE_A8=yes INFERD_RAM_GB=64 $R start --model $GG --port $P1 --draft none --dry-run 2>&1)
+check "... both rows when both fit" eval 'has "start with --quant a8 or --quant a4 (LOSSY"'
+out=$(FAKE_FIT=NO INFERD_RAM_GB=64 $R start --model $GG --port $P1 --draft none 2>&1); rc=$?
+check "... a real start is refused before anything runs" eval '(( rc != 0 )) && has "does not fit this Mac" && [[ ! -e $T/run/inferd-$P1.pid ]]'
+out=$(FAKE_FIT=NO INFERD_RAM_GB=64 $R start --model $GG --port $P1 --draft none --quant a4 --dry-run 2>&1); rc=$?
+check "... --quant a4: no fit check (the choice is made)" eval '(( rc == 0 )) && [[ $out != *"does not fit"* ]]'
+out=$(INFERD_RAM_GB=64 $R start --model $GG --port $P1 --draft none --spill off 2>&1); rc=$?
+check "GGUF real start (fake engine): up, the engine gets the file, the front end the view" eval '(( rc == 0 )) && has "up on 127.0.0.1:$P1" && [[ $(<$REC/inferd-inferd-$P1.sock.txt) == "argv $GG $SOCK1 16 1024 0 30 147456"* ]] && [[ $(<$REC/serve-$P1.txt) == "-I frontend/serve.py --model $VR/"*"/Tiny-Q4_K_M --socket"* ]]'
+v=${${(z)$(<$REC/serve-$P1.txt)}[4]}
+check "... the view holds tokenizer, template, stop ids and a text-only config" eval '[[ -f $v/tokenizer.json && -f $v/chat_template.jinja && -f $v/generation_config.json ]] && grep -q inferd_gguf $v/config.json && ! grep -q vision_config $v/config.json'
+out=$($R stop $P1 2>&1); check "... stopped" eval 'has "stopped 2 process(es)"'
+out=$(INFERD_RAM_GB=64 $R start --model $T/ollama/sha256-0a1b2c --port $P1 --draft none --dry-run 2>&1); rc=$?
+check "an Ollama-style blob (GGUF magic, no .gguf name): served through a .gguf link (dry run: not made)" eval '(( rc == 0 )) && has "has no .gguf name: the engine opens it through $VR/links/" && [[ $(line "engine    ") == *"/sha256-0a1b2c.gguf $SOCK1 "* && ! -e $VR/links ]]'
+out=$(INFERD_RAM_GB=64 $R start --model $T/ollama/sha256-0a1b2c --port $P1 --draft none --spill off 2>&1); rc=$?
+check "... a real start makes the link to the blob" eval '(( rc == 0 )) && [[ $(print -r -- $VR/links/*/sha256-0a1b2c.gguf(N:A)) == $T/ollama/sha256-0a1b2c ]]'
+out=$($R stop $P1 2>&1)
+out=$(INFERD_RAM_GB=64 $R start --model $M/gguf/fake.gguf --port $P1 --dry-run 2>&1); rc=$?
+check "a .gguf name without the magic: refused" eval '(( rc != 0 )) && has "is a file but not a GGUF file (no GGUF magic)"'
+out=$(INFERD_RAM_GB=64 $R start --model $M/gguf/Other.gguf --port $P1 --dry-run 2>&1); rc=$?
+check "a GGUF of another architecture: refused with the reason" eval '(( rc != 0 )) && has "GGUF architecture '"'"'llama'"'"' is not served on the Mac" && has "cannot serve $M/gguf/Other.gguf"'
+out=$(INFERD_RAM_GB=64 $R start --model 27b --tokenizer $M/Qwen3.8-27B-4bit --port $P1 --dry-run 2>&1); rc=$?
+check "--tokenizer with a checkpoint directory: refused" eval '(( rc != 0 )) && has "--tokenizer is for a GGUF file"'
+out=$(INFERD_RAM_GB=64 $R start --model $GG --tokenizer $T/nowhere --port $P1 --dry-run 2>&1); rc=$?
+check "--tokenizer that is not a directory: refused" eval '(( rc != 0 )) && has "--tokenizer $T/nowhere is not a directory"'
+out=$(cd $M/gguf && INFERD_RAM_GB=64 $R start --model Tiny-Q4_K_M.gguf --port $P1 --draft none --dry-run 2>&1); rc=$?
+check "a relative .gguf path is the caller's" eval '(( rc == 0 )) && [[ $(line "engine    ") == *" ./build/inferd $GG $SOCK1 "* ]]'
+out=$(MODEL=$GG PY=$T/venv/bin/python $R $P1 4 512 0 4 8192 2>&1); rc=$?
+check "the positional form takes a GGUF too (MODEL=file.gguf)" eval '(( rc == 0 )) && has "up on 127.0.0.1:$P1" && [[ $(<$REC/serve-$P1.txt) == "-I frontend/serve.py --model $VR/"* ]]'
 out=$($R stop $P1 2>&1)
 
 print "\n$pass passed, $fail failed"
