@@ -10,9 +10,11 @@ release (0.x.y) fixes bugs and may add opt-in features, and changes a default on
 The HTTP API follows the same versioning. Its contract is [docs/openapi.yaml](docs/openapi.yaml), with the
 field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 
-## [Unreleased] (0.5.1)
+## [Unreleased]
 
-Serve GGUF files on the Mac. (Draft: this section is completed when 0.5.1 is tagged.)
+## [0.5.1] - 2026-11-29
+
+Serve GGUF files on the Mac; cached image embeddings; scheduler and loading fixes.
 
 ### Added
 - `run.sh start --model /path/model.gguf` serves a llama.cpp GGUF of Qwen3.5 / 3.6 / 3.8 (dense, the `qwen35`
@@ -20,6 +22,9 @@ Serve GGUF files on the Mac. (Draft: this section is completed when 0.5.1 is tag
 - The tokenizer and chat template come from the GGUF itself (`tokenizer.ggml.*`, `tokenizer.chat_template`);
   `--tokenizer <folder>` uses a Hugging Face folder's tokenizer, template and stop tokens instead.
 - Ollama blobs (`~/.ollama/models/blobs/sha256-...`) are recognised by their contents.
+- Vision: cached image embeddings across turns, by @Linwei-Chen (#8, closes #7). Agents that resend the same screenshots
+  skip decoding, resizing and the vision tower: on a Mac mini M6 with the Qwen3.8-27B tower, 19 warm screenshots
+  prepare in 0.04 s instead of 31.6 s. 256 MiB by default (`INFERD_VISION_FEATURE_CACHE_MIB`, 0 = off).
 - Documentation: an OpenAPI 3.1 contract ([docs/openapi.yaml](docs/openapi.yaml)), [SECURITY.md](SECURITY.md),
   [PRIVACY.md](PRIVACY.md), [SUPPORT.md](SUPPORT.md), this changelog, and the Hugging Face revision of every named
   model ([docs/MODEL-REVISIONS.md](docs/MODEL-REVISIONS.md)).
@@ -29,12 +34,21 @@ Serve GGUF files on the Mac. (Draft: this section is completed when 0.5.1 is tag
   no `--tokenizer`) is refused before anything starts, with the reason. Where its bf16 does not fit, `run.sh` names the
   `--quant a8` / `a4` choices that do; it never picks a lossy one for you.
 - An image request to a GGUF start gets HTTP 400 with the reason (an `mmproj` file is not read).
+- A GGUF start runs with `RESIDENCY=1` unless set: weights dequantised from a GGUF compress well, and on a nearly full
+  Mac macOS compressed and decompressed them every step (27B Q8_0 at bf16 on a 256 GB Mac Studio: warm-up 126 s ->
+  2.3 s, a 58-token reply 524 s -> 10 s). On Macs with an explicit KV pool a GGUF start is fitted to the GPU budget.
+- Scheduler: when state-snapshot slots run short, waiting agents' resume points are kept until nothing else is left
+  (`SNAP_HOLD_WAIT`), and redundant decode snapshots go before redundant turn boundaries (`SNAP_DSNAP_FIRST`). Same
+  output bytes. Mac mini M5 Pro, 27B (`fast`), turns a minute at 8 / 16 / 24 agents: 17.2 / 17.9 / 9.07 -> 17.1 / 18.0 /
+  17.53 (prefix-cache hit rate 0.748 -> 0.885).
+- int8 activations on the 27B are documented as a named opt-in, not a default (engine/docs/KNOBS.md).
 - `install.sh` downloads each named model at a pinned Hugging Face revision
   ([docs/MODEL-REVISIONS.md](docs/MODEL-REVISIONS.md)); `INFERD_UNPINNED=1` takes the repository's current `main`.
 
 ### Fixed
 - `--quant` with a DFlash2 drafter: the drafter's weights were converted too and its load failed (0.5.0 as well); the
   engine now opens the drafter without converting it.
+- `--quant` on an MLX checkpoint that is already quantised failed at load; it is now refused with what to do instead.
 
 ## [0.5.0] - 2026-11-29
 
@@ -156,7 +170,8 @@ First public release. Earlier versions were not published.
 - OpenAI-compatible chat completions with streaming, tools, stop strings, strict JSON Schema and images.
 - Loopback by default, an API key required off loopback, request / queue / body limits.
 
-[Unreleased]: https://github.com/Incept5-AI/inferd/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/Incept5-AI/inferd/compare/v0.5.1...HEAD
+[0.5.1]: https://github.com/Incept5-AI/inferd/releases/tag/v0.5.1
 [0.5.0]: https://github.com/Incept5-AI/inferd/releases/tag/v0.5.0
 [0.4.5]: https://github.com/Incept5-AI/inferd/releases/tag/v0.4.5
 [0.4.4]: https://github.com/Incept5-AI/inferd/releases/tag/v0.4.4

@@ -16,7 +16,7 @@ decoding for every agent, a paged KV cache, a prefix cache that hands one agent'
 contexts that do not fit in memory, and an API that lets the agent framework decide what the cache keeps. Apache 2.0.
 
 **Website: [inferd.incept5.ai](https://inferd.incept5.ai)** · [Get started](#getting-started) ·
-[Benchmarks](#benchmarks) · [Release 0.5.0](https://github.com/Incept5-AI/inferd/releases/tag/v0.5.0)
+[Benchmarks](#benchmarks) · [Release 0.5.1](https://github.com/Incept5-AI/inferd/releases/tag/v0.5.1)
 
 ## What each machine runs
 
@@ -87,6 +87,20 @@ What exact costs, and you choose per server: on a Mac Studio, 64 Flash-Next agen
 full-precision cache holds fewer agents. The quality data: [docs/BENCHMARKS.md §6](docs/BENCHMARKS.md#6-quality); what
 each preset promises: [docs/PRESETS.md](docs/PRESETS.md).
 
+## What's new in 0.5.1
+
+29 November 2026, changes from 0.5.0 ([release notes](https://github.com/Incept5-AI/inferd/releases/tag/v0.5.1),
+[CHANGELOG](CHANGELOG.md)):
+
+- **Serve a GGUF file on the Mac.** `./run.sh start --model /path/model.gguf` serves a llama.cpp GGUF of Qwen3.5, 3.6
+  or 3.8 (dense), text only, with the tokenizer and chat template taken from the file (or from a Hugging Face folder
+  with `--tokenizer`). Ollama blobs work too. [docs/LOADING.md](docs/LOADING.md#serving-a-gguf-file-on-a-mac)
+- **Cached image embeddings across turns** (by @Linwei-Chen, #8): agents that resend the same screenshots skip the
+  vision tower; on a Mac mini M6, 19 warm screenshots prepare in 0.04 s instead of 31.6 s.
+- **More agents per Mac on the 27B:** the scheduler keeps waiting agents' resume points when snapshot slots run short
+  (M5 Pro, 24 agents: 9.07 -> 17.53 turns a minute). Same output bytes.
+- `--quant` works with the DFlash2 drafter; pinned model downloads ([docs/MODEL-REVISIONS.md](docs/MODEL-REVISIONS.md)).
+
 ## What's new in 0.5.0
 
 29 November 2026, changes from 0.4.5 ([release notes](https://github.com/Incept5-AI/inferd/releases/tag/v0.5.0)):
@@ -111,23 +125,24 @@ each preset promises: [docs/PRESETS.md](docs/PRESETS.md).
 ## Getting started
 
 You need a Mac with Apple Silicon on macOS 27 or 26 and Python 3.12, or an NVIDIA DGX Spark. The steps are for release
-0.5.0. **On a DGX Spark:** see [docs/SPARK.md](docs/SPARK.md). **On a Mac**, four steps (click one to open it); the same
+0.5.1. **On a DGX Spark:** see [docs/SPARK.md](docs/SPARK.md). **On a Mac**, four steps (click one to open it); the same
 steps, with a client example in 14 languages, are on **[inferd.incept5.ai](https://inferd.incept5.ai/start.html)**.
 
-<details><summary><b>1. Download and check</b>: the macOS 27 file from the v0.5.0 release</summary>
+<details><summary><b>1. Download and check</b>: the macOS 27 file from the v0.5.1 release</summary>
 
-Download [inferd-0.5.0-macos27-arm64.tar.gz](https://github.com/Incept5-AI/inferd/releases/download/v0.5.0/inferd-0.5.0-macos27-arm64.tar.gz)
-and its [.sha256](https://github.com/Incept5-AI/inferd/releases/download/v0.5.0/inferd-0.5.0-macos27-arm64.tar.gz.sha256)
-from the [v0.5.0 release](https://github.com/Incept5-AI/inferd/releases/tag/v0.5.0). No Xcode needed. The release gate
+Download [inferd-0.5.1-macos27-arm64.tar.gz](https://github.com/Incept5-AI/inferd/releases/download/v0.5.1/inferd-0.5.1-macos27-arm64.tar.gz)
+and its [.sha256](https://github.com/Incept5-AI/inferd/releases/download/v0.5.1/inferd-0.5.1-macos27-arm64.tar.gz.sha256)
+from the [v0.5.1 release](https://github.com/Incept5-AI/inferd/releases/tag/v0.5.1). No Xcode needed. The release gate
 passed from this file on a Mac Studio M5 Ultra and Mac minis M5 Pro, M6 and M4 Pro. (DGX Spark: the
-`inferd-0.5.0-spark-cuda13-arm64.tar.gz` file from the same release, see [docs/SPARK.md](docs/SPARK.md).)
+`inferd-0.5.0-spark-cuda13-arm64.tar.gz` file from the [v0.5.0 release](https://github.com/Incept5-AI/inferd/releases/tag/v0.5.0),
+see [docs/SPARK.md](docs/SPARK.md); 0.5.1 changes only the Mac.)
 
 ```bash
-cd ~/Downloads && shasum -a 256 -c inferd-0.5.0-macos27-arm64.tar.gz.sha256   # prints OK
-tar xzf inferd-0.5.0-macos27-arm64.tar.gz && cd inferd-0.5.0
+cd ~/Downloads && shasum -a 256 -c inferd-0.5.1-macos27-arm64.tar.gz.sha256   # prints OK
+tar xzf inferd-0.5.1-macos27-arm64.tar.gz && cd inferd-0.5.1
 ```
 
-**macOS 26 (beta): build from source.** 0.5.0 has no macOS 26 download, and it is not tested on macOS 26. Why: our GPU
+**macOS 26 (beta): build from source.** 0.5.1 has no macOS 26 download, and it is not tested on macOS 26. Why: our GPU
 kernels are built and checked with macOS 27's Metal tools, and in our tests a build made for macOS 26 gave wrong answers
 when run on macOS 27 (MLX's neural-accelerator matrix kernels, on long prompts), so each build only runs on the macOS it
 was made for. Building on your macOS 26 Mac compiles it for that system, and it should work: release 0.4.0 passed the
@@ -137,7 +152,7 @@ It needs Xcode (not just the Command Line Tools) and its Metal compiler, once: `
 MetalToolchain` (see [Building from source](#building-from-source)). Then carry on from step 2 in `engine/`:
 
 ```bash
-git clone https://github.com/Incept5-AI/inferd && cd inferd && git checkout v0.5.0 && cd engine
+git clone https://github.com/Incept5-AI/inferd && cd inferd && git checkout v0.5.1 && cd engine
 ./build.sh                                   # under a minute
 ```
 
@@ -160,10 +175,12 @@ Most people already have models on disk. inferd looks for them first and loads t
 - **Hugging Face bf16 releases** of Qwen3.5, 3.6 and 3.8 load directly too; add `--quant a8` or `a4` to make them 8- or
   4-bit while loading (lossy, and your choice). A load that would take over about 30 s writes a conversion cache,
   `.inferd-cache`, beside the model folder, so the next start reads it directly.
-- **GGUF files:** on a Mac, 0.5.0 serves MLX folders only. `run.sh plan` reads a `.gguf`, but 0.5.0 cannot yet serve
-  one through `run.sh start` (the front end needs a folder with the tokenizer); serving a `.gguf` on the Mac comes in
-  0.5.1. On the DGX Spark a GGUF or a Hugging Face folder loads now through `WEIGHTS=`, as a preview
-  ([docs/SPARK.md](docs/SPARK.md)). Ollama keeps its GGUFs as unnamed blobs, which inferd does not pick up.
+- **GGUF files** (llama.cpp, Qwen3.5 / 3.6 / 3.8 dense) serve as they are, text only: `./run.sh start --model
+  ~/models/Qwen3.8-27B-Q4_K_M.gguf --quant a8`. The tokenizer and chat template come from the file; `--tokenizer
+  <folder>` uses a Hugging Face folder's instead. An Ollama blob (`~/.ollama/models/blobs/sha256-...`) works too:
+  inferd recognises a GGUF by its contents, not its name. Where the GGUF's bf16 does not fit, `run.sh` says so and names
+  the `--quant` choices that do ([docs/LOADING.md](docs/LOADING.md#serving-a-gguf-file-on-a-mac)). On the DGX Spark a
+  GGUF or a Hugging Face folder loads through `WEIGHTS=`, as a preview ([docs/SPARK.md](docs/SPARK.md)).
 
 **No model yet?** One command downloads Qwen3.8-27B 4-bit with its DFlash2 draft model into `~/models` (about 17 GB). A
 32 GB Mac mini runs the 27B. Other names: `27b-8bit` (64 GB Macs), `flash-next` (Mac Studio, 256 GB).

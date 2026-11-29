@@ -6,7 +6,7 @@ inferd is experimental, pre-1.0 software. Security fixes go to the **latest mino
 
 | Version | Security fixes |
 |---|---|
-| 0.5.x (latest: 0.5.0) | yes |
+| 0.5.x (latest: 0.5.1) | yes |
 | 0.4.x and older | no: upgrade to 0.5.x |
 
 A fix ships as a patch release (0.5.y) with a GitHub release note and a [CHANGELOG.md](CHANGELOG.md) entry under

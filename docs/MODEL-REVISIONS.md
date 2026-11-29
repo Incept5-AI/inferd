@@ -1,9 +1,10 @@
 # Model revisions
 
 `install.sh --model <name>` and `run.sh start --model <name>` know three named models (`engine/tools/models.zsh`).
-In 0.5.0 a download takes the Hugging Face repository's **current `main`**, so a later upload by the publisher changes
-what you get. This page records the revision each name resolved to on **29 November 2026**, so a download can be
-checked or reproduced. Release 0.5.1 is planned to pin these revisions in `install.sh` (see [CHANGELOG.md](../CHANGELOG.md)).
+Since 0.5.1, `install.sh` downloads each name at the revision below and a named start prefers that snapshot in the
+Hugging Face cache (`INFERD_UNPINNED=1` takes the repository's current `main`). In 0.5.0 a download took the current
+`main`, so a later upload by the publisher changed what you got. The revisions are what each name resolved to on
+**29 November 2026** ([CHANGELOG.md](../CHANGELOG.md)).
 
 | Name | Repository | Revision (`main` on 29 Nov 2026) | Last change |
 |---|---|---|---|
@@ -30,7 +31,7 @@ Notes:
 - Every candidate, downloaded or found, must also match the model's `config.json` facts (architecture, layers, hidden
   size, quantization bits and group size) before it is used, so a different quantization never stands in for a name.
 
-## Download a pinned revision today (0.5.0)
+## Download a pinned revision by hand (0.5.0)
 
 ```bash
 hf download mlx-community/Qwen3.8-27B-4bit --revision b935172e4bb5dcd0543774a34748fb92422e3027 \

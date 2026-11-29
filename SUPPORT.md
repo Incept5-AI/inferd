@@ -9,7 +9,7 @@ or service-level agreement. Questions and bug reports go to
 
 | Release line | Status |
 |---|---|
-| **0.5.x** (latest: 0.5.0, 29 Nov 2026) | Supported: bug and security fixes ship as 0.5.y patch releases |
+| **0.5.x** (latest: 0.5.1, 29 Nov 2026) | Supported: bug and security fixes ship as 0.5.y patch releases |
 | 0.4.x (last: 0.4.5, 21 Nov 2026) | No further fixes; upgrade to 0.5.x |
 | 0.3.x, 0.2.x | No further fixes |
 
@@ -23,7 +23,7 @@ Neural Engine split, and 0.4.5 on M1-M4 GPUs), and the changelog says so.
 | Platform | Status |
 |---|---|
 | Apple Silicon Mac on **macOS 27** | Supported. Prebuilt downloads are for macOS 27 only, and `run.sh` refuses a build made for another macOS major |
-| Apple Silicon Mac on **macOS 26** | **Beta, build from source.** The last prebuilt macOS 26 download was 0.4.1; 0.4.0's macOS 26 build passed the full release gate on two testers' Macs. Since 0.4.2 there is no macOS 26 download, and 0.5.0 is not tested on macOS 26 |
+| Apple Silicon Mac on **macOS 26** | **Beta, build from source.** The last prebuilt macOS 26 download was 0.4.1; 0.4.0's macOS 26 build passed the full release gate on two testers' Macs. Since 0.4.2 there is no macOS 26 download, and 0.5.0 and 0.5.1 are not tested on macOS 26 |
 | NVIDIA DGX Spark (GB10, CUDA 13) | Supported from 0.5.0 (docs/SPARK.md) |
 | GPUs: M5 / M6 (with neural accelerators) | Main target |
 | GPUs: M3 / M4 | Supported on their own kernel path, lightly tested |
