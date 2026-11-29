@@ -296,13 +296,14 @@ round 1, round 3 alone in brackets):
 
 inferd vs oMLX: 2.7x / 3.3x / 5.7x at 8 / 16 / 32; vs TensorFold: 2.5x / 4.3x at 8 / 16. Round-3 first token at 8
 agents: inferd 0.53 s, oMLX 2.17 s, TensorFold 6.75 s; at 32: inferd 1.87 s, oMLX 10.3 s. TensorFold 1.3.7 does not
-start 32 parallel 16k sessions on a 256 GB Studio (its sessions and prompt cache exceed its 70%-of-memory load limit).
+start 32 parallel 16k sessions on a 256 GB Studio.
 Settings: oMLX 0.8.4 (mlx 0.32.5) `--max-concurrent-requests N`; TensorFold 1.3.7 `--no-thinking`, temperature 0,
 default drafts, `--parallel N --context 73728`; inferd `INFERD_PRESET=fast`, MTP K2, `PREFILL_PRIO=N`.
 ᵐ TensorFold never had all 8 agents decoding at once (its peak was as low as 2).
 ᵒ 288/288 answers correct; at most 29 of 32 agents decoding at once.
-<!-- RELEASE: relbench's last TensorFold attempt at 32 (--context 18432 --prompt-cache-gib 4) may land; replace
-     "does not start" if it runs. -->
+TensorFold 1.3.7 was tried at 32 with `--context` 73,728, 20,480 and 18,432 (and a 4 GiB prompt cache): each time it
+reported that the sessions do not fit its 70%-of-memory load limit; raising that limit only produced its warning that
+macOS may stall.
 
 **Flash-Next, primed streams, aggregate decode** (Mac Studio M5 Ultra 256 GB, `ctxbench`, 28 Nov; inferd exact):
 
