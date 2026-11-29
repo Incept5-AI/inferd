@@ -1344,7 +1344,10 @@ struct Scheduler {
       for (int x = n.parent; x >= 0;) {
         auto& a = cache.nodes.at(x);
         if (a.children != 1) break;
-        if (a.snapshot >= 0 && !a.pin_snap && !a.sess && !(keep_pe && a.pe) && !kept.count(x) && x != keep && !pending_nodes.count(x) && !held_wait(x) && a.last_used < best) { best = a.last_used; victim = x; }
+        // SNAP_DSNAP_FIRST: redundant decode snapshots (mid-reply points, SNAP_GEN / SNAP_CAPTURE) go before redundant
+        // turn starts / ends, least recently used first within each class.
+        const uint64_t k = a.last_used + (dsnap_first && !a.dsnap ? 1ull << 62 : 0);
+        if (a.snapshot >= 0 && !a.pin_snap && !a.sess && !(keep_pe && a.pe) && !kept.count(x) && x != keep && !pending_nodes.count(x) && !held_wait(x) && k < best) { best = k; victim = x; }
         x = a.parent;
       }
     };
@@ -1355,6 +1358,13 @@ struct Scheduler {
     return victim;
   }
   int keep_gap = knob::i(KN::SNAP_KEEP_GAP);
+  // SNAP_DSNAP_FIRST (q27fleet 29 Nov, default on; host-only): with SNAP_CAPTURE a turn leaves a decode snapshot every
+  // SNAP_GEN / 2 tokens of its reply, so the slot pool fills with redundant mid-reply points, and LRU over the redundant
+  // set took the OLDEST ones first: an agent's primed context with one earlier turn below it (agents_m6's fleet restarts
+  // every cell from the primes, so 8 of 24 agents on the M5 Pro re-prefilled ~9.3k each at the 24-agent cell). A
+  // redundant mid-reply point is resumed only by a request that leaves the chain inside that reply, a turn boundary by
+  // any retry / fork / restart: the mid-reply ones go first.
+  bool dsnap_first = knob::i(KN::SNAP_DSNAP_FIRST) > 0;
   // ---- SNAP_TAIL (fn-decode c44, default on; host-only) ----
   // The end-of-turn miss (Mechanism A, fnL-d1 24 Nov): the Qwen3.8 template strips an earlier reply's trailing whitespace,
   // so when a reply ends in whitespace the next prompt leaves the cached chain a token or two before the reply's end. If
