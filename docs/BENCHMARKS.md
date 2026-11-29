@@ -124,6 +124,7 @@ preset). Dates are the competitor runs.
 | Inkling 2 Mini, plain | vLLM nightly (26 Nov) | 32.8 | 86.5 | 112.9 | 150.0 | 173.5 | 188.1 |
 | DeepSeek, 2 x Spark | inferd (release build, 29 Nov) | – | 85.0 | 132.3 | 188.8 | 192.4 | not run |
 | DeepSeek, 2 x Spark | TensorFold production image, 16 in parallel, same session (29 Nov) | – | **107.3** | 118.3 | 112.2 | 107.0 | not run |
+
 DeepSeek same-session rows: 3 runs per cell on each engine, same pair of Sparks, same checkpoint (the EXL3 pack both
 engines serve); TensorFold serves at most 16 requests at once and queues the rest.
 
@@ -219,17 +220,21 @@ agents; this release does it for the Qwen family (Qwen3.8-27B, Flash-Next, Qwen3
 | Mac mini M6 32 GB | Qwen3.8-27B (DFlash2) | 16 x 16k (`--agents 8`: 8 decoding, 8 held as snapshots) | 108.1 | 128.2 | build 914aed3, 2 runs, 29 Nov |
 | Mac mini M6 32 GB | Qwen3.8-27B (DFlash2) | 4 x 16k | 109.8 | 119.2 | build 914aed3, 2 runs, 29 Nov |
 | Mac mini M6 32 GB | Qwen3.8-27B (DFlash2) | 8 x 8k | 137.1 | 153.1 | build 914aed3, 2 runs, 29 Nov |
-| Mac mini M6 32 GB | Inkling 2 Mini | 8 x 4k | 59.4 (DSpark 68.5) | – | release build b58883f, 29 Nov |
+| Mac mini M6 32 GB | Inkling 2 Mini | 8 x 4k | 59.4 (DSpark 68.5)ʳ | – | release build b58883f, 29 Nov |
 | Mac mini M6 32 GB | Inkling 2 Mini | 12 x 4k | 68.4 | – | earlier build, 28 Nov |
 | Mac mini M5 Pro 64 GB | Qwen3.8-27B (DFlash2) | 8 x 16k / 16 x 16k | 201.3 / 226.1 | 208.8 / 236.6 | release build b58883f, 2 trials, same session as Splash, 29 Nov |
 | Mac mini M5 Pro 64 GB | Qwen3.6-35B-A3B | 8 / 16 x 16k | 308.4 / 386.7 | 327.4 / 399.5 | release build b58883f, 2 runs, same session as Splash, 29 Nov |
 | Mac mini M5 Pro 64 GB | Qwen3.6-35B-A3B | 32 x 16k | 432.0 | 437.4 | earlier build, 28 Nov |
 | Mac mini M5 Pro 64 GB | Qwen3.6-35B-A3B | 8 / 16 / 32 / 64 x 4k | 434.2 / 521.6 / 637.2 / 692.8 | 438.1 / 537.8 / 644.8 / 719.8 | earlier build, 28 Nov |
-| Mac mini M5 Pro 64 GB | Inkling 2 Mini | 2 / 8 / 12 x 4k | 51.7 / 93.8 / – (DSpark 87.9 / 108.5 / 117-120) | 8 x 4k 93.9 | release build b58883f, 29 Nov |
+| Mac mini M5 Pro 64 GB | Inkling 2 Mini | 2 / 8 / 12 x 4k | 51.7 / 93.8 / – (DSpark 87.9 / 108.5 / 117-120ʳ) | 8 x 4k 93.9 | release build b58883f, 29 Nov |
 | Mac mini M5 Pro 64 GB | Inkling 2 Mini | 8 / 16 x 16k, 64 x 4k | 78.8 (one run) / 106.3 / 249.4 | – | earlier build, 28 Nov |
 | Mac Studio M5 Ultra 512 GB | GLM-5.3-Flash | 8 / 16 x 16k | 131.9 / 152.7 | – | |
 | Mac Studio M5 Ultra 512 GB | Hy4-flash | 16 x 16k | 129.8 | – | |
 | Mac Studio M5 Ultra 512 GB | DeepSeek V4.1 Flash | 8 / 16 x 16k | 139.7 / 155.4 | – | |
+
+ʳ Inkling 2 Mini sometimes declines a required answer-line format it reads as a grading marker, and writes the task
+output without it. Our answer checks count these as failures, so Inkling's "answers correct" figures include this
+refusal floor (here 2-17% of replies, at random per agent and run, in both presets).
 
 **Qwen3.8-Flash-Next on one Mac Studio M5 Ultra 256 GB, 8 / 16 / 32 agents x 16k** (release build, `quick64.py`
 unmodified, 3 rounds x 512 tokens, mean ± sd of 3 fresh-server runs, every answer checked, 0 errors, 29 Nov; inferd fast,
@@ -343,7 +348,10 @@ fits one session fewer on the minis).
 | Machine | Model | Sessions decoding at once | Release run |
 |---|---|---|---|
 | Mac mini M6 32 GB | Inkling 2 Mini | 2 x 64k (20.4 tok/s) / 4 x 32k (34.0) / 6 x 16k (45.8), exact | release build, 29 Nov |
-| Mac mini M5 Pro 64 GB | Inkling 2 Mini | 10 x 64k (54.4 tok/s) / 19 x 32k (93.2) / 32 x 16k (146.6), exact | release build, 29 Nov |
+| Mac mini M5 Pro 64 GB | Inkling 2 Mini | 10 x 64k (54.4 tok/s) / 19 x 32k (93.2)ʳ / 32 x 16k (146.6)ʳ, exact | release build, 29 Nov |
+
+ʳ As in section 3: Inkling's occasional refusal of the answer-line format counts as a failed answer (188/192 at 32 x 16k,
+169/171 at 19 x 32k).
 
 **Qwen3.8-Flash-Next on one Mac Studio, `quick64.py`, aggregate tok/s:**
 
