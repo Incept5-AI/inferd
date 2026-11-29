@@ -54,8 +54,8 @@ stop rising or fall from 16-32 agents, and on Inkling vLLM stays within 12-21% o
 |---|---|---:|---:|---:|---:|---:|---:|---|
 | Qwen3.8-Flash-Next | fast | 65.5 | 224.8 | 310.6 | 477.8 | 524.9 | 638.0 | TBD <!-- RELEASE: r308 --> |
 | Qwen3.8-Flash-Next | exact | 58.6 | 201.5 | 281.1 | 398.1 | does not fit | does not fit | TBD <!-- RELEASE: r308 --> |
-| Qwen3.8-27B | fast | 45.0 | 204.7 | 318.5 | 448.2 | 543.9 | 546.5 | TBD <!-- RELEASE: r310 --> |
-| Qwen3.8-27B | exact | 33.0 | 141.0 | 213.2 | 256.7 | – | – | TBD <!-- RELEASE: r310 --> |
+| Qwen3.8-27B (DFlash2) | fast | 35.6 | 208 | 338 | 472 | – | 571 | release build, 3 runs, 29 Nov |
+| Qwen3.8-27B (DFlash2) | exact | 34.4 | 140 | 193 | 265 | – | does not fit | release build, 3 runs, 29 Nov |
 | Inkling 2 Mini (DSpark drafts) | fast | 44.9 | 146.0 | 210.6 | 274.2 | 335.0 | 363.6 | TBD <!-- RELEASE: r311 --> |
 | Inkling 2 Mini (DSpark drafts) | exact | 38.7 | 92.5 | 111.3 | 141.4 | 158.8 | 172.3 | TBD <!-- RELEASE: r311 --> |
 | DeepSeek V4.1 Flash, 2 x DGX Spark | one preset | – | 85.0 | 132.3 | 188.8 | 192.4 | not run | release build, 3 runs, 29 Nov |
@@ -73,7 +73,13 @@ from the prefix cache. 4k follow-ups, fast / exact: 418 / 363 at 8 agents, 937 /
 exact 83.2 GiB. An earlier build (28 Nov, fast) reached 1,121.5 tok/s at 128 x 16k, and at 4k 1,755.5 at 128, 1,965 at 192
 and 2,118 at 256 agents.
 
-First tokens: Flash-Next 1.6 s at 64 agents; 27B at most 6.0 s at 64; 35B 0.18-2.4 s; DeepSeek 0.63-1.49 s (release
+Qwen3.8-27B release build: medians of 3 runs, every reply checked, 0 errors (13 fast replies at 32-64 agents answered "agentically": one sentence plus `<tool_call>` blocks for
+file tools that were not offered; coherent and on task, counted as passes); ranges at 8 / 16 / 32 / 64 agents (fast)
+197-209 / 311-341 / 455-486 / 571-592. One agent is bimodal (35.4-48.7 fast) because DFlash2's acceptance depends on the
+reply text. Exact does not fit 64 x 16k (bf16 KV and an fp32 recurrent state). 4k follow-ups, fast / exact: 268 / 201 at
+8 agents, 569 / 387 at 32. Device memory: fast 83.6 GiB (64 sequences), exact 79.4 GiB (32).
+First tokens: Flash-Next 1.6 s at 64 agents; 27B 3.1 s median at 64 (release build), with about 16,364 tokens of each
+turn served from the cache; 35B 0.18-2.4 s; DeepSeek 0.63-1.49 s (release
 build). DeepSeek at 64k follow-ups (release build): 18.0 / 31.5 / 49.0 / 79.5 tok/s at 1 / 2 / 4 / 8 agents, first token
 0.26-0.81 s. DeepSeek on the Spark has no drafter yet; the release-build rows are the median of 3 runs, every reply
 checked, 0 errors (8 agents: 85.0 [77.9-86.9]; 48: 192.4 [191.2-201.2]).
@@ -90,8 +96,8 @@ preset). Dates are the competitor runs.
 | Flash-Next | **inferd** | 65.5 | **224.8** | **310.6** | **477.8** | **524.9** | **638.0** |
 | Flash-Next | TensorFold 1.3.5 (26 Nov) | **74.8** | 153.8 | 161.5 | 88.3 | 73.3 | 61.3 |
 | Flash-Next | vLLM, model-card Spark recipe, MTP 4 (24 Nov) (B)¹ | 52.4 | 185.1 | 39.4 | 63.1 | 61.5 | 58.1 |
-| 27B | **inferd** | **45.0** | **204.7** | **318.5** | **448.2** | **543.9** | **546.5** |
-| 27B | vLLM 0.34, NVFP4 + DFlash2 (24 Nov) | 43.1 | 132.0 | 166.0 | 182.4 | 69.2 | 56.8 |
+| 27B | **inferd** (release build, fast, 29 Nov) | 35.6 | **208** | **338** | **472** | – | **571** |
+| 27B | vLLM 0.34, NVFP4 + DFlash2 (25 Nov) (B)¹² | **43** | 132 | 166 | 182 | – | 57 |
 | 27B | TensorFold 1.3.4, MLX 4-bit + DFlash2 (23 Nov) (B)² | 43.1 | 81.4 | 79.8 | 80.0 | 58.5 | 47.1 |
 | Inkling 2 Mini, drafted | **inferd** | **44.9** | **146.0** | **210.6** | **274.2** | **335.0** | **363.6** |
 | Inkling 2 Mini, drafted | vLLM nightly + DSpark (27 Nov) | 37.3 | 123.3 | 173.9 | 245.6 | 293.6 | 305.3 |
@@ -123,6 +129,7 @@ at high agent counts (TensorFold 246 s on Flash-Next at 64, 121.8 s median on De
 cached tokens for the 35B and re-prefills each follow-up).
 
 ¹ vLLM run three days before the inferd run, using the model card's own Spark recipe (64 sequences, MTP 4).
+¹² Same harness and checkpoint, but vLLM ran on another DGX Spark in an earlier session (25 Nov).
 ⁸ Same harness and checkpoint, but vLLM was measured on another DGX Spark of the same model on 28 Nov, the day before the
 inferd release-build runs.
 ² TensorFold cannot load the NVFP4 checkpoint; it ran the MLX 4-bit weights, a different checkpoint.
@@ -245,7 +252,7 @@ Splash refused 32 of 64 priming requests on the 35B at 64 x 4k. On the Studio, n
 
 inferd leads on prefill and first token in most cells. Single-stream decode trails oMLX and TensorFold on Flash-Next
 (13-16%), oMLX on Inkling (9-12%), and TensorFold on DeepSeek (4-14% on a Mac; on two Sparks TensorFold's DSpark drafter decodes several times faster
-for one user and it prefills faster) and on the 27B on a Spark (41%, other weights).
+for one user and it prefills faster) and on the 27B on a Spark (39%, other weights).
 
 **inferd, one stream** (tok/s unless stated; exact unless stated; 20-28 Nov)
 
@@ -255,7 +262,7 @@ for one user and it prefills faster) and on the 27B on a Spark (41%, other weigh
 | Qwen3.8-Flash-Next | DGX Spark | 2,071 (2k) / 1,796 (16k) | | MTP 64.9 at 16k (fast 64.0) | TBD <!-- RELEASE: r308 --> |
 | Qwen3.8-27B | Mac mini M5 Pro 64 GB | 529 (2k) / 449 (16k) | 17.1 / 16.0 | DFlash2: prose 37.9 / 35.3, code 66.7 / 62.2 | |
 | Qwen3.8-27B | Mac mini M6 32 GB | TBD | TBD | TBD | <!-- RELEASE: r303 --> |
-| Qwen3.8-27B | DGX Spark | | | 47.9 at 2k (fast 45.1) | TBD <!-- RELEASE: r310 --> |
+| Qwen3.8-27B | DGX Spark (release build) | fast / exact: 2,294 / 1,161 (2k), 2,456 / 1,199 (16k), 1,873 / 1,010 (64k) | | DFlash2, fast / exact: 49.8 / 53.7 (2k), 53.3 / 50.5 (16k), 50.6 / 46.9 (64k) | 29 Nov, 3 runs |
 | Qwen3.6-35B-A3B | DGX Spark (release build) | fast / exact: 5,569 / 4,790 (2k), 5,982 / 5,022 (16k), 4,282 / 3,606 (64k) | | MTP, 2,048-token reply, fast / exact: 137.1 / 134.5 (2k), 129.3 / 123.6 (16k), 106.5 / 96.6 (64k) | 29 Nov, 3 runs |
 | Inkling 2 Mini | Mac mini M5 Pro 64 GB | 1,597 (2k) / 1,432 (16k) | prose 35.5 / 32.1, code 35.4 / 32.2 | DSpark: code 63.1 / 46.3, prose 16k 31.7 | TBD <!-- RELEASE: r302 --> |
 | Inkling 2 Mini | Mac mini M6 32 GB | 855 (16k) | 23.4 at 2k (fast 25.0) | | TBD <!-- RELEASE: r299 --> |
@@ -285,7 +292,7 @@ Same machine and harness unless marked; Δ is signed so that + means inferd is b
 | | plain decode 2k / 16k | 17.1 / 16.0 | TensorFold 1.3.5 17.2 / 15.8 | level |
 | | drafted, prose 2k / 16k | 37.9 / 35.3 | TensorFold 1.3.5 43.1 / 36.5 | -12% / -3% |
 | | drafted, code 2k / 16k | 66.7 / 62.2 | TensorFold 1.3.5 65.0 / 71.3 | +3% / -13% |
-| 27B, DGX Spark | decode 2k | 47.9 | TensorFold 1.3.5 81.1 (B)⁷; vLLM 0.34 43.1 | -41% |
+| 27B, DGX Spark | decode 2k | 49.8 (fast, release build) | TensorFold 1.3.5 81.1 (B)⁷; vLLM 0.34 43.1 (B)¹² | -39% / +16% |
 | 35B, DGX Spark (release build) | decode 2k / 16k / 64k (fast) | 137.1 / 129.3 / 106.5 | vLLM 0.32.0 MTP 114 (1k) / 107 (16k) / 100 (60k) (B)⁸ | +6% to +21% |
 | | cold prefill 16k / 64k (fast) | 5,982 / 4,282 | vLLM 0.32.0 6,937 (16k) / 4,530 (60k) (B)⁸ | -14% / -5% |
 | | cached 16k follow-up, first token | 0.11 s | vLLM 0.32.0 0.64 s | +83% |
@@ -337,7 +344,7 @@ panel: each panel has its own reference, token set and estimator.
 | Qwen3.8-27B 4-bit, served follow-up resume vs an fp32 oracle | M5 Pro 64 GB | exact 0.00525 (fast 0.0052-0.0086 over 5 schedules) | mlx_lm bf16 0.00531 |
 | Qwen3.8-27B UD-Q4_K_M GGUF: inferd logits vs llama.cpp's own (top-20 KL) | M5 Pro 64 GB | `--quant a8` 0.00066 (20/20 top-1 agree); `--quant a4` 0.039 | |
 | Inkling 2 Mini vs fp32 (1,400 decode sets) | DGX Spark | exact 0.0024, fast 0.0038-0.0046 | transformers bf16 0.0026 |
-| Qwen3.6-35B-A3B NLL on 2 x 3,000 tokens (prose / code) | DGX Spark | exact 2.599 / 1.123 | transformers bf16 2.603 / 1.128 |
+| Qwen3.6-35B-A3B NLL on 2 x 3,000 tokens (prose / code) | DGX Spark | exact 2.599 / 1.123 | transformers, a bf16 run of the same NVFP4 weights: 2.603 / 1.128 |
 | DeepSeek V4.1 Flash vs the exllamav3 reconstruction (256 tokens) | 2 x DGX Spark | 0.0049 (top-1 248/256) | |
 
 On the Mac, inferd sits on the floor set by the checkpoint in every panel; most of Flash-Next's KL is the 4-bit
