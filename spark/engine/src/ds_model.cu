@@ -289,7 +289,7 @@ void DsModel::load(const std::string& dir, const std::string& rel, const std::st
   if (world != 1 && world != 2) DIE("DS_WORLD must be 1 or 2");
   if (stream && world != 1) DIE("DS_STREAM needs DS_WORLD=1");
   rows_cap = max_rows;
-  if (env_int("DS_CONE", 0) && !stream) {
+  if (env_int("DS_CONE", 1) && !stream) {  // default on since 29 Nov (byte gates 4k-64k, ragged, served legs)
     cone_mid = 20;  // the ratio-1 midpoint: layers 20.. read layer 20's compressed rows and their own window
     cone_rows = WIN + (NL - 1 - cone_mid) * (WIN - 1);
     cone_ring = (cone_rows + 31) / 32 * 32;
