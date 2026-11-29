@@ -636,6 +636,12 @@ out=$(INFERD_RAM_GB=64 $R start --model 27b --tokenizer $M/Qwen3.8-27B-4bit --po
 check "--tokenizer with a checkpoint directory: refused" eval '(( rc != 0 )) && has "--tokenizer is for a GGUF file"'
 out=$(INFERD_RAM_GB=64 $R start --model $GG --tokenizer $T/nowhere --port $P1 --dry-run 2>&1); rc=$?
 check "--tokenizer that is not a directory: refused" eval '(( rc != 0 )) && has "--tokenizer $T/nowhere is not a directory"'
+out=$(INFERD_RAM_GB=64 $R start --model 27b --quant a8 --port $P1 --dry-run 2>&1); rc=$?
+check "--quant with the drafter a named start found: dropped, with a note" eval '(( rc == 0 )) && has "--quant a8 runs without the drafter" && [[ $(line "drafter   ") == none && $(line "engine    ") == *" DRAFT='"''"' "* ]]'
+out=$(INFERD_RAM_GB=64 $R start --model $GG --quant a4 --draft $M/Qwen3.8-27B-DFlash2 --port $P1 2>&1); rc=$?
+check "--quant with --draft: refused (the drafter's load would fail)" eval '(( rc != 0 )) && has "cannot be combined with the DFlash2 drafter" && has "start with --draft none" && [[ ! -e $T/run/inferd-$P1.pid ]]'
+out=$(INFERD_RAM_GB=64 $R start --model 27b --port $P1 --dry-run 2>&1)
+check "... without --quant the found drafter stays" eval '[[ $(line "drafter   ") == $M/Qwen3.8-27B-DFlash2 ]]'
 out=$(cd $M/gguf && INFERD_RAM_GB=64 $R start --model Tiny-Q4_K_M.gguf --port $P1 --draft none --dry-run 2>&1); rc=$?
 check "a relative .gguf path is the caller's" eval '(( rc == 0 )) && [[ $(line "engine    ") == *" ./build/inferd $GG $SOCK1 "* ]]'
 out=$(MODEL=$GG PY=$T/venv/bin/python $R $P1 4 512 0 4 8192 2>&1); rc=$?

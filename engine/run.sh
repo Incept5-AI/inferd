@@ -637,6 +637,17 @@ int_in max_ctx "$MAXCTX" 256 16777216
 (( GGUF_DONE )) || gguf_detect
 (( GGUF || ${mmiss:-0} )) || [[ -d $MODEL && -f $MODEL/config.json ]] || need "MODEL=$MODEL is not a checkpoint directory (no config.json)${mhint:-}"
 (( ${dmiss:-0} )) || [[ -z ${DRAFT:-} || -f $DRAFT/config.json ]] || need "DRAFT=$DRAFT is not a drafter directory (no config.json)${dhint:-}"
+# --quant (LOAD_QUANT) is applied to every checkpoint the engine opens, the DFlash2 drafter's too, whose load then fails
+# ("fc.weight: expected a 2-D BF16 tensor"; 0.5.0 and 0.5.1, lane gguf051 29 Nov). A drafter a named start found by
+# itself is dropped with a note; one given with --draft or DRAFT is refused.
+if [[ ${LOAD_QUANT:-0} != 0 && -n ${DRAFT:-} && $DRAFT != mtp ]]; then
+  if (( NAMED )) && [[ -z ${o_draft:-} ]]; then
+    print -u2 -r -- "run.sh: note: --quant a$LOAD_QUANT runs without the drafter ($DRAFT) in this release: --quant would convert the drafter's weights too, and its load fails"
+    DRAFT=
+  else
+    need "--quant a$LOAD_QUANT (LOAD_QUANT=$LOAD_QUANT) cannot be combined with the DFlash2 drafter $DRAFT in this release (--quant would convert the drafter's weights too, and its load fails): start with --draft none"
+  fi
+fi
 BRSRV= BRTAB= BRVIEW=
 case ${BR:-} in
   ds)    BRSRV=ds_server ;;

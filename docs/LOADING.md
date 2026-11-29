@@ -8,11 +8,42 @@
 | **Hugging Face bf16** (the upstream release, safetensors) | names and the small value transforms MLX's own conversion applies (norm offsets, conv shapes) are applied while loading; no conversion step on disk | yes: the same values an MLX bf16 conversion holds |
 | **GGUF** (llama.cpp, `qwen35` architecture: Qwen3.5 / 3.6 / 3.8 dense) | the llama.cpp conversion is undone tensor by tensor (names, head order, norms, conv shapes, config from the GGUF metadata); quantised blocks are dequantised (F32, F16, BF16, Q8_0, Q4_0, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS, IQ3_S) and served at bf16, or re-quantised with `--quant` | the model the GGUF holds, at bf16 |
 
-**Serving a GGUF on a Mac (0.5.0):** the engine and `run.sh plan` read a `.gguf` file, but `run.sh start --model
-file.gguf` does not work yet: the front end (`frontend/serve.py`) loads the tokenizer, chat template and generation
-config from the model path, which must be a directory. Use the MLX or Hugging Face folder of the same model, or the
-DGX Spark's `WEIGHTS=` preview. Ollama stores GGUFs as blobs without a `.gguf` name; inferd recognises a GGUF by that
-suffix, so a blob is not picked up as it is.
+## Serving a GGUF file on a Mac
+
+Since 0.5.1, `run.sh start` serves a llama.cpp GGUF file directly:
+
+```bash
+./run.sh plan  ~/models/gguf/Qwen3.8-27B-UD-Q4_K_M.gguf                 # what fits on this Mac, per --quant
+./run.sh start --model ~/models/gguf/Qwen3.8-27B-UD-Q4_K_M.gguf --quant a8
+./run.sh start --model ~/models/gguf/Qwen3.8-27B-Q8_0.gguf --tokenizer ~/models/Qwen3.8-27B-4bit   # HF tokenizer + template
+```
+
+- **Which files:** the `qwen35` architecture (Qwen3.5 / 3.6 / 3.8 dense) in the tensor types listed above, as one file.
+  Anything else is refused before the engine starts, with the reason: another architecture (including the Qwen3.6 MoE
+  `qwen35moe`), a tensor type the engine does not read, a split GGUF (merge it with llama.cpp's
+  `llama-gguf-split --merge`), a GGUF without a tokenizer or chat template and no `--tokenizer`.
+- **Memory:** the engine dequantises the GGUF at load. Without `--quant` it serves bf16 (a 27B needs about 50 GiB); when
+  that does not fit the Mac's GPU budget, `run.sh start` stops and names the `--quant` rows that do fit (`a8` is the
+  closer: on the 27B UD-Q4_K_M it matches llama.cpp's own logits to a KL of about 0.0007; `a4` adds a second 4-bit
+  rounding). `--quant` is never chosen for you.
+- **Tokenizer and chat template:** taken from the GGUF's own metadata (`tokenizer.ggml.*`, `tokenizer.chat_template`):
+  the front end builds a small folder from them in `~/Library/Caches/inferd/gguf` (`INFERD_CACHE`) on the first start
+  and reuses it while the file is unchanged. For Qwen3.8-27B, Qwen3.5-9B and Qwen3.5-4B GGUFs the token ids equal the
+  Hugging Face tokenizer's on every text checked. The chat template is the one the GGUF carries, which is what llama.cpp
+  and LM Studio render, and it can differ from the Hugging Face release's: Unsloth's Qwen3.5 small-model GGUFs default to
+  thinking off when a request does not say, and Unsloth's 27B GGUF also accepts several system messages, a `developer`
+  role and `reasoning_effort: high`. A GGUF made with llama.cpp's own converter carries the release's template unchanged.
+  `--tokenizer <folder>` uses a Hugging Face folder's tokenizer, chat template and stop tokens instead (any folder with
+  `tokenizer.json` and `tokenizer_config.json`, e.g. the MLX checkpoint's); its vocabulary must match the GGUF's.
+- **Text only:** an `mmproj` file is not read, so an image request gets HTTP 400; use the MLX or Hugging Face
+  checkpoint for images. The GGUF's MTP layer is not used.
+- **Drafter:** `--quant` cannot be combined with a DFlash2 drafter in 0.5.x (it would convert the drafter's own weights
+  too, and the drafter's load fails): a named start drops the drafter it found, with a note, and `--draft <dir>` with
+  `--quant` is refused. This holds for any checkpoint, not only GGUF. A GGUF served at bf16 (no `--quant`) takes
+  `--draft` like any 27B.
+- **Ollama:** Ollama keeps GGUFs as blobs without a `.gguf` name (`~/.ollama/models/blobs/sha256-...`). inferd
+  recognises a GGUF by the `GGUF` magic at the start of the file, not by its name, and serves a blob through a link
+  named `<blob>.gguf` in `~/Library/Caches/inferd/gguf/links`. A file named `.gguf` without the magic is refused.
 
 **Where existing models are found:** a named start (`27b`, `27b-8bit`, `flash-next`) looks in `INFERD_MODELS`
 (`~/models`), the Hugging Face cache and LM Studio (`~/.lmstudio/models`) and uses a complete, matching copy where it

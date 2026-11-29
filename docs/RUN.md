@@ -4,6 +4,7 @@
 ./install.sh --model 27b                   # venv in ~/.venvs/inferd + the model and its drafter into ~/models
 ./run.sh start --model 27b                 # sized from this Mac's memory
 ./run.sh start --model /path/to/checkpoint [--draft /path/to/drafter|none]
+./run.sh start --model /path/to/model.gguf [--quant a8|a4] [--tokenizer /path/to/hf-folder]
 ./run.sh status 8300 | ./run.sh stop 8300 | ./run.sh clean 8300
 ./run.sh plan <model dir|file.gguf> [--machine this|m6|m5pro|studio] [--agents N]
 ./run.sh models                            # where each model name resolves
@@ -11,14 +12,15 @@
 
 | Option | Meaning |
 |---|---|
-| `--model NAME\|DIR` | `27b`, `27b-8bit`, `flash-next`, or any checkpoint directory (the engine server is chosen from the checkpoint: Inkling, DeepSeek V4.1, GLM-5.3-Flash and Hy4-flash have their own). A `.gguf` file is read by `run.sh plan` and the engine tools, but in 0.5.0 `run.sh start` cannot serve one: the front end needs a directory with the tokenizer |
+| `--model NAME\|DIR` | `27b`, `27b-8bit`, `flash-next`, or any checkpoint directory (the engine server is chosen from the checkpoint: Inkling, DeepSeek V4.1, GLM-5.3-Flash and Hy4-flash have their own). Or a llama.cpp GGUF file (`qwen35` architecture, text only; recognised by its contents, so an Ollama blob works too; [LOADING.md](LOADING.md#serving-a-gguf-file-on-a-mac)) |
+| `--tokenizer DIR` | a GGUF start only: take the tokenizer, chat template and stop tokens from this Hugging Face folder instead of the GGUF |
 | `--draft DIR\|none` | drafter for the 27B (found with the named start) |
 | `--port N` | HTTP port (8300) |
 | `--agents N` | concurrent agents to size for; also sets snapshot slots unless `--snapshots` is given |
 | `--context N`, `--agent-context N` | longest context; the per-agent context used for sizing (16384) |
 | `--kv GiB`, `--snapshots N` | explicit KV pool and state-snapshot slots |
 | `--spill DIR\|off` | SSD tier (on by default below 256 GB) |
-| `--quant keep\|a8\|a4` | quantise a bf16 / HF / GGUF checkpoint at load (lossy; [LOADING.md](LOADING.md)) |
+| `--quant keep\|a8\|a4` | quantise a bf16 / HF / GGUF checkpoint at load (lossy; runs without a DFlash2 drafter in 0.5.x; [LOADING.md](LOADING.md)) |
 | `--exact` | accept only the exact repo id for a named model, not an equivalent build |
 | `--over-budget` | start even if the plan exceeds the GPU memory budget |
 | `--dry-run` | print the engine and front-end command lines; start nothing |
