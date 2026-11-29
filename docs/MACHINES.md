@@ -155,6 +155,13 @@ end-to-end numbers as indicative, and judge small optimisations on the Studio (t
 continued" and "Lessons from the mlx.fast competition"). Its measured ALU rates (`micro/fma_rate.mm`): f32 14.8, f16
 19.2, half2 26.1 TFLOPS.
 
+## 0.5.1 release gate (29 November 2026)
+
+0.5.1 changes the front end and `run.sh` only (GGUF files on the Mac); its `build/` binaries and Metal kernels are
+byte-identical to 0.5.0's. The 0.5.1 tarball passed `tools/release_gate.sh` from a fresh unpack on the same four Macs
+with the same results as 0.5.0 (including the new GGUF front-end test), and served a 27B UD-Q4_K_M GGUF with
+`--quant a8` from the tarball on the M5 Pro mini (every answer checked; images refused with HTTP 400).
+
 ## 0.5.0 release gate (29 November 2026)
 
 The 0.5.0 tarball passed `tools/release_gate.sh` from a fresh unpack on a Mac Studio M5 Ultra 256 GB, a Mac mini M5 Pro
