@@ -21,6 +21,10 @@ tar xzf inferd-<version>-spark-cuda13-arm64.tar.gz && cd inferd-<version>-spark
 cd spark && ./fetch_deps.sh && (cd engine && ./build.sh inferd fn_inferd ink_inferd q36_inferd ds_inferd emb_inferd)
 ```
 
+To build the binary tarball yourself: `./package.sh VERSION` from `spark/` after `fetch_deps.sh`. It needs `patchelf`
+(found on PATH, in `~/.local/bin` after `pip install --user patchelf`, or installed into a local venv automatically;
+no root needed) to point the two-box binaries at the bundled NCCL.
+
 `fetch_deps.sh` fetches CUTLASS (header-only, pinned commit) and NCCL 2.30.7 (from the vLLM image). Only the two-box
 binaries (`fn_inferd`, `ds_inferd`) link NCCL.
 
