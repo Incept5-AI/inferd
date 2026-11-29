@@ -35,8 +35,10 @@ between 30 Oct and 29 Nov 2026; earlier releases' measurements are in [RESULTS.m
 |---|---|---|
 | Qwen3.8-Flash-Next, 160 agents x 16k, one Mac Studio M5 Ultra 256 GB (mean of 3 runs, 480/480 answers correct in each, 26 Nov) | Qwen3.8-Flash-Next, 384 agents x 16k, one Mac Studio M5 Ultra 512 GB (27 Nov) | follow-up cache misses at 160 x 16k; every answer checked |
 
-Harness: `quick64.py`. These runs used the settings in force before the `exact` / `fast` presets existed; the release
-run re-measures 160 x 16k under both presets: exact TBD, fast TBD <!-- RELEASE: r306 -->. No competitor bar is shown
+Harness: `quick64.py`. These runs were measured with the `legacy` preset (the 0.4.x settings, selectable with
+`INFERD_PRESET=legacy`). The release run re-measures 160 x 16k with `fast` and 64 x 16k with `exact`, `fast` and
+`legacy`: fast TBD, legacy TBD <!-- RELEASE: r306; when it lands, the hero becomes fast (legacy beside it), exact's
+64 x 16k gets its own row, and these legacy rows move to History -->. No competitor bar is shown
 because no engine we tested completed a run at these sizes: on the 27B at 64 x 16k on the same Studio, TensorFold
 1.3.2, Splash 1.7.0 and oMLX 0.8.2 all failed to prime (one run, 21 Nov; [section 3](#3-agents-on-macs)).
 
@@ -219,7 +221,7 @@ No competitor capacity run completed: oMLX and mlx-lm failed to prime 16 x 16k o
 Splash refused 32 of 64 priming requests on the 35B at 64 x 4k. On the Studio, no competitor completed 64 x 16k on the
 27B (one run, 21 Nov, section 3).
 
-⁶ Settings in force before the presets existed.
+⁶ Measured with the `legacy` preset (the 0.4.x settings, selectable with `INFERD_PRESET=legacy`).
 
 ## 5. Single user
 
