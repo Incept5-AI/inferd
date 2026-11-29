@@ -174,6 +174,7 @@ struct In {
   uint64_t id = 0;
   std::string reject;
   uint64_t reject_id = 0;
+  double t_in = 0;  // steady_clock seconds when the reader queued it (ADMIT_GATHER_MS, INFERD_DEBUG=adm adm-arrive)
 };
 
 // Input bounds of a connection (Codex review 2026-11-03, R02; tools/server.mm's, moved here in S7). max_line: a longer
@@ -284,6 +285,7 @@ struct Conn {
       m = std::move(r);
     }
     inbox_bytes += m.bytes;
+    m.t_in = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
     lines.push_back(std::move(m));
   }
   void push(In m) {
@@ -313,6 +315,25 @@ struct Conn {
     inbox_bytes = 0;
     if (at_eof) *at_eof = eof;
     return !(got.empty() && eof);
+  }
+  // ADMIT_GATHER_MS: after a request woke an idle loop, keep taking the lines that follow while each arrives within
+  // gap_ms of the one before (at most max_ms after the first line was queued). Requests sent together reach the engine
+  // spread by the front end's per-request rendering; without this the first runs a lone step and the rest wait for it.
+  void gather(std::deque<In>& got, double gap_ms, double max_ms) {
+    if (got.empty()) return;
+    using clk = std::chrono::steady_clock;
+    const auto t0 = clk::time_point(std::chrono::duration_cast<clk::duration>(std::chrono::duration<double>(got.front().t_in)));
+    const auto end = t0 + std::chrono::duration_cast<clk::duration>(std::chrono::duration<double, std::milli>(max_ms));
+    std::unique_lock<std::mutex> lk(mu);
+    for (;;) {
+      auto until = std::min(end, clk::now() + std::chrono::duration_cast<clk::duration>(std::chrono::duration<double, std::milli>(gap_ms)));
+      if (!cv.wait_until(lk, until, [&] { return !lines.empty() || eof; })) break;  // quiet for gap_ms, or past max_ms
+      if (lines.empty()) break;  // end of input
+      for (auto& l : lines) got.push_back(std::move(l));
+      lines.clear();
+      inbox_bytes = 0;
+      if (clk::now() >= end) break;
+    }
   }
 };
 

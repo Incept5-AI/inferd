@@ -605,6 +605,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     io.out_row = g.alloc(std::max(max_seqs * kMaxBlock, 2 * kMaxTree) * 4);  // (token trees: up to kMaxTree rows)
     io.block_table = g.alloc((size_t)max_seqs * max_blocks * 4);
     ms_tab = g.alloc(16);
+    if (knob::i(KN::MID_SNAP) >= 2) ms_tab2 = g.alloc((size_t)kMs2Regions * max_seqs * 4);  // MID_SNAP=2 tables
     rs_tab = g.alloc((size_t)max_seqs * 2 * 4);  // SNAP_CAPTURE: per verify sequence (k, dst slot)
     for (int i = 0; i < 2 * max_seqs; i++) rs_tab.ptr<int>()[i] = -1;
     for (int i = 0; i < ng; i++) {
@@ -1079,6 +1080,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   // route (rflag), flash runs, QSA rows and PLE n-gram ids, and the step its cascade / chunk tiles and tree inputs.
   int set_batch(const core::StepHost& h) override {
     ms_dst = -1;  // a mid-step snapshot is armed per step (set_mid_snap after this)
+    ms_n = 0;     // MID_SNAP=2 likewise (set_mid_snaps)
     if (rs_any) {  // replay snapshots are armed per step too (set_replay_snap after this)
       int* t = rs_tab.ptr<int>();
       for (int i = 0; i < 2 * max_seqs; i++) t[i] = -1;
@@ -1685,6 +1687,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
       int* t = ms_tab.ptr<int>();
       t[0] = ms_dst, t[1] = ms_row, t[2] = ms_row, t[3] = T - ms_row;  // S == 1: the sequence's rows start at 0
     }
+    if (ms_n > 0) fill_mid_snaps(T, S);
     Enc e(g, cb);
     const int H = cfg.hidden;
     EmbedArgs ea{H};
@@ -1857,6 +1860,54 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
            cfg.conv_k == 4 && T <= max_tokens;
   }
   void set_mid_snap(int src, int row, int dst) override { ms_src = src, ms_row = row, ms_dst = dst; }
+  // MID_SNAP=2 (midsnap lane, Model::MidSnap): any step, any number of prefill sequences with a point. The GDN
+  // recurrence runs in two launches (every sequence up to its point or its end, copies of the armed sequences' state
+  // into their snapshot slots, then the armed sequences' rows after the point), so each sequence's outputs and final
+  // state are those of one run, and the snapshot is the state the old split step left at the point, in the state's own
+  // storage precision (fp32, or bf16 with STATE_BF16: a separate step stored the same rounded state). The conv tail at
+  // the point goes straight into the slot (gdn_conv_pf_state), Flash-Next's PLE history too (ple_conv, ms_tab2's per-b
+  // pairs). MTP KV is paged in the same blocks and the MTP head's per-slot rows are rewritten by the next step's rows
+  // (a resume always re-reads at least one), so MTP models need no copy.
+  // ms_tab2 regions (each max_seqs ints): 0-1 per step sequence b {dst or -1, row} (ple_conv); 2-5 per armed k: dst, start
+  // row, rows before the point, 0 (spec); 6 per b: part-1 rows (row if armed, else seq_len); 7-9 per armed k: source slot,
+  // part-2 start, part-2 rows.
+  static constexpr int kMs2Regions = 10;
+  BufRef ms_tab2;
+  std::vector<Model::MidSnap> ms2;
+  int ms_n = 0;
+  bool mid_snap_ok(int T, int rows, int row) const override {
+    return ms_tab2.buf && (cfg.qwen4 || !ple_state.buf) && !cfg.sandwich() && !conv_state.empty() && (gdn_pf_all || cfg.qwen4) &&
+           fn_gdn_pf > 0 && T >= fn_gdn_pf && cfg.ldk == 128 && fn_gdn_r > 1 && cfg.ldv % (4 * fn_gdn_r) == 0 && cfg.conv_k == 4 &&
+           T <= max_tokens && row >= 3 && row < rows;
+  }
+  void set_mid_snaps(const Model::MidSnap* v, int n) override {
+    ms2.assign(v, v + n);
+    ms_n = n;
+  }
+  BufRef ms2_at(int region) const { return ms_tab2.at((size_t)region * max_seqs * 4); }
+  void fill_mid_snaps(int T, int S) {
+    const int* st = io.seq_start.ptr<int>();
+    const int* ln = io.seq_len.ptr<int>();
+    const int* sl = io.slot.ptr<int>();
+    const int* sp = io.spec.ptr<int>();
+    int* t = ms_tab2.ptr<int>();
+    auto R = [&](int region) { return t + (size_t)region * max_seqs; };
+    for (int b = 0; b < S; b++) R(0)[2 * b] = -1, R(0)[2 * b + 1] = 0, R(6)[b] = ln[b];
+    for (int k = 0; k < ms_n; k++) {
+      const auto& x = ms2[k];
+      const int b = x.seq;
+      if (b < 0 || b >= S || sp[b] || x.row < 3 || x.row >= ln[b] || x.dst < 0 || !mid_snap_ok(T, ln[b], x.row)) {
+        fprintf(stderr, "mid-step snapshot: unsupported (seq %d of %d, row %d, rows %d, spec %d, T %d)\n", b, S, x.row,
+                b >= 0 && b < S ? ln[b] : -1, b >= 0 && b < S ? sp[b] : -1, T);
+        abort();
+      }
+      if (R(0)[2 * b] >= 0) { fprintf(stderr, "mid-step snapshot: two points for seq %d\n", b); abort(); }
+      R(0)[2 * b] = x.dst, R(0)[2 * b + 1] = x.row;
+      R(2)[k] = x.dst, R(3)[k] = st[b], R(4)[k] = x.row, R(5)[k] = 0;
+      R(6)[b] = x.row;
+      R(7)[k] = sl[b], R(8)[k] = st[b] + x.row, R(9)[k] = ln[b] - x.row;
+    }
+  }
   // SNAP_CAPTURE (q27-gap 25 Nov): the chain replay kernels' _snap variants (kernels/model/spec.metal). Plain Qwen3.5-class
   // GDN slots only (conv k 4 + ssm): no PLE history (Flash-Next / Glimmer), no MTP, no hyper-connections.
   BufRef rs_tab;

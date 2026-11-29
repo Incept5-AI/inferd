@@ -1,6 +1,6 @@
 # inferd knobs
 
-Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 635 knobs: 67 same-bits, 115 bit-changing, 217 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 102 experimental, 134 tooling.
+Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 637 knobs: 67 same-bits, 115 bit-changing, 219 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 102 experimental, 134 tooling.
 
 Values are those after the preset layer and before any model rule; `*` = the default has a model / machine / launch rule (see the doc). `--knobs` (or `INFERD_KNOBS=1`) prints the same table from a binary; `--print-config` prints the values a loaded server resolved.
 
@@ -142,7 +142,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `X1_LOOK` | bit-changing | all | 0 | 0 | 0 | 0 | StepPipeline (refactor X1, stage 3; needs X1_PICK=1 and no drafter): while every running request decodes greedily with no grammar, logit processing or logprobs and nothing waits, step n+1 (tokens fed from step n's picks on the GPU) is recorded and submitted before step n's picks are read. Drains (wa... |
 | `HY4_CLASS` | bit-changing | hy4 | 1 | 1 | 1 | 1 | hy4_server: no mixed steps (a decode step never shares a step with a prefill chunk, IDEAS #76: batch-invariant replies); 0 = mixed steps. Read in tools/hy4_server.mm |
 
-## perf (250)
+## perf (252)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -342,10 +342,12 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `ADMIT_LOOKAHEAD` | bit-changing? | all | 8 | 8 | 8 | 8 | admission look-ahead |
 | `ADMIT_AGE` | bit-changing? | all | 4 | 4 | 4 | 4 | admission age |
 | `ADMIT_RESERVE` | bit-changing? | all | 512 | 512 | 512 | 512 | generated tokens budgeted per admitted turn |
+| `ADMIT_GATHER_MS` | bit-changing? | all | 0 | 0 | 0 | 0 | an idle engine waits for requests right behind the first (gap ms; 0 off) |
+| `ADMIT_GATHER_MAX_MS` | bit-changing? | all | 100 | 100 | 100 | 100 | ADMIT_GATHER_MS: longest wait from the first request |
 | `EVICT_BATCH` | bit-changing? | all | 64 | 64 | 64 | 64 | snapshots evicted per batch |
 | `FANOUT_MIN` | bit-changing? | all | 1024 | 1024 | 1024 | 1024 | shared tokens worth waiting for |
 | `SNAP_BRANCH_MIN` | bit-changing? | all | 256 | 256 | 256 | 256 | snapshot where a prompt branches (0 off) |
-| `MID_SNAP` | bit-changing? | all | 1 | 1 | 1 | 1 | lone prompt's end snapshot inside its last chunk (0 off) |
+| `MID_SNAP` | bit-changing? | all | 1 | 1 | 1 | 1 | prompt-end snapshot inside the chunk that runs past it: 1 a lone prompt, 2 any step (midsnap: mixed steps, MTP, bf16 state); 0 off |
 | `SNAP_GEN` | bit-changing? | all | 128 | 128 | 128 | 128 | decode snapshot interval (rounded down to KV blocks) |
 | `DSNAP_SPILL` | bit-changing? | all | 1* | 1* | 1* | 1* | 0: a decode snapshot dropped as redundant (a deeper snapshot on its unbranched chain) is not written to the SSD tier (q27-gap 25 Nov; host-only) [default: 0 under `exact` / `fast` for a dense DFlash2 target (with SNAP_CAPTURE); 1 elsewhere] |
 | `SPILL_ASYNC` | same-bits | all | 1 | 1 | 1 | 1 | SSD tier: file writes on a writer thread (the state slot copied to host memory, KV blocks pinned until written; restores and drops wait for the writer). Host-only, same bits (q27-gap 25 Nov; default 1 since 28 Nov, user decision; 0 = synchronous writes) |

@@ -197,6 +197,10 @@ inline srv::Engine engine(Scheduler& sch, int vocab, std::mutex& sch_mu, const s
           fprintf(stderr, "\n");
         }
       }
+      if (sch.adm_log)  // arrival as the reader queued it (ADMIT_GATHER_MS: the spread of requests sent together)
+        fprintf(stderr, "[%.3f s] adm-arrive: id%llu P %zu (taken %.1f ms later)\n", msg.t_in, (unsigned long long)id,
+                r.prompt.size(),
+                1e3 * (std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count() - msg.t_in));
       sch.submit(std::move(r));
     } catch (std::exception& ex) {
       uint64_t eid = 0;
@@ -240,6 +244,8 @@ inline srv::Engine engine(Scheduler& sch, int vocab, std::mutex& sch_mu, const s
   eng.busy = [&sch] { return !sch.idle(); };
   eng.round = [&sch](std::vector<srv::Stream*>&, const srv::Tok&) { @autoreleasepool { sch.step(); } };
   eng.round_idle = true;
+  eng.gather_ms = (double)knob::strict(KN::ADMIT_GATHER_MS);  // 0: off (srv::Conn::gather)
+  eng.gather_max_ms = (double)knob::strict(KN::ADMIT_GATHER_MAX_MS);
   eng.flush_before_round = true;
   eng.stop_at_eof = true;
   eng.guard = [&sch_mu, &stopping](const std::function<void()>& body) {
