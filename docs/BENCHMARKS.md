@@ -40,15 +40,17 @@ of 3 runs (29 Nov):
 
 | Agents x 16k | exact | fast | legacy⁶ |
 |---|---:|---:|---:|
-| 64 | 1,507.9 ± 22.8 | 1,560.4 ± 29.6 | 1,564.3 ± 10.8 |
+| 64 | 1,507.9 ± 22.8 | 1,560.4 ± 29.6 (512 GB Studio: 1,632.2, mean of 2) | 1,564.3 ± 10.8 |
 | 160 | does not fit (bf16 KV) | 1,749.8 ± 70.6 | 1,824.9 ± 20.0 |
 
 At 160 agents the `legacy` preset (the 0.4.x settings, `INFERD_PRESET=legacy`) is ahead of `fast`; both are shown.
 Priming every agent's 16k context takes about 225 s at 64 agents and 620-640 s at 160. Earlier builds reached 1,898
 (160 agents, 26 Nov) and, on the 512 GB Studio, 1,948 at 384 agents (27 Nov), both under `legacy`
 ([History](#8-history)).
-<!-- RELEASE: the release build is 4-7% below those earlier figures; relbench's interleaved b58883f vs 553445d A/B
-     (studio-512) decides noise vs regression. If a regression: fix it or say so here. Never imply the release is faster. -->
+The earlier records were single runs or one evening's series. The release build is not slower than the build before
+it: on the 512 GB Studio, an interleaved A/B at 64 x 16k (fast, fresh server per run, 192/192 answers each) measured
+the release build at 1,628.5 / 1,635.8 (mean 1,632.2) against the previous build's 1,618.9 / 1,627.6 (mean 1,623.3).
+The 256 GB Studio's release means above were taken on that box tonight and run about 5% lower than the 512 GB box.
 No competitor bar is shown because no engine we tested completed a run at these sizes: on the
 27B at 64 x 16k on the same Studio, TensorFold 1.3.2, Splash 1.7.0 and oMLX 0.8.2 all failed to prime (one run, 21 Nov;
 [section 3](#3-agents-on-macs)).
