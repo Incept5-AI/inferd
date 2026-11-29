@@ -23,9 +23,9 @@ if [[ -z ${SKIP_BUILD:-} ]]; then
   print "package.sh: ./build.sh"
   ./build.sh || die "build.sh failed"
 fi
-bins=(inferd decode_test spec_test spec_sample_test grammar_test json_test spill_test weights_test stephost_test lproc_test snapgap_test route_test gqmm_test)  # inferd + what release_gate.sh runs
+bins=(inferd ink_server load_plan decode_test spec_test spec_sample_test grammar_test json_test spill_test weights_test stephost_test lproc_test snapgap_test route_test gqmm_test mtp_table_test)  # inferd, ink_server (run.sh: Inkling 2 Mini), load_plan (run.sh plan) + what release_gate.sh runs
 for b in $bins; do [[ -x build/$b ]] || die "build/$b is missing: run ./build.sh"; done
-[[ -f build/core.metallib ]] || die "build/core.metallib is missing: run ./build.sh"
+for l in core inkling; do [[ -f build/$l.metallib ]] || die "build/$l.metallib is missing: run ./build.sh"; done
 
 # The target, from the files themselves
 mtarget=$(xcrun metal-readobj --file-headers build/core.metallib 2>/dev/null | sed -n 's/^ *PlatformMajor: *//p' | head -1)
@@ -51,7 +51,7 @@ trap '[[ -d $STAGE && $STAGE == */inferd-package.* ]] && rm -rf -- "$STAGE"' EXI
 D=$STAGE/inferd-$VER
 mkdir -p $D/build $D/frontend $D/tools $D/third_party/mlx
 for b in $bins; do cp -p build/$b $D/build/; done
-cp -p build/core.metallib $D/build/
+cp -p build/core.metallib build/inkling.metallib $D/build/
 cp -p run.sh install.sh requirements.txt $D/
 cp -p tools/models.zsh tools/release_gate.sh tools/ref_logits.py tools/tie_check.py tools/test_ref_logits.py $D/tools/
 # The gate harness (P3): its Python (the reference adapters live in gate/refs/; tools/ref_logits.py and tie_check.py are
@@ -61,7 +61,7 @@ for b in qdump inv_dump spec_gtest; do [[ -x build/$b ]] && cp -p build/$b $D/bu
 mkdir -p $D/tools/corpus && cp -p ../docs/ARCHITECTURE.md ../docs/RESULTS.md ../docs/EXPERIMENTS.md $D/tools/corpus/  # ref_logits.py's long prompts
 cp -p frontend/serve.py frontend/structured.py frontend/vision.py frontend/image_decode.py $D/frontend/
 cp -p frontend/test_hardening.py frontend/test_structured.py frontend/test_tools.py frontend/test_stream.py \
-  frontend/test_image_decode.py frontend/test_vision.py frontend/test_served_name.py $D/frontend/  # run by release_gate.sh
+  frontend/test_image_decode.py frontend/test_vision.py frontend/test_served_name.py frontend/test_template.py $D/frontend/  # run by release_gate.sh
 mkdir -p $D/frontend/profiles && cp -p frontend/profiles/*.py $D/frontend/profiles/  # serve.py imports profiles (served_name, Inkling)
 cp -p ../LICENSE $D/LICENSE
 cp -p third_party/mlx/LICENSE third_party/mlx/README $D/third_party/mlx/
@@ -106,7 +106,7 @@ EOF
 chmod 755 $D/run.sh $D/install.sh $D/tools/release_gate.sh
 
 # Self-containment: every file run.sh, install.sh and the gate use is present; no sources slipped in
-for f in build/inferd build/core.metallib build/BUILD-INFO run.sh install.sh requirements.txt tools/models.zsh \
+for f in build/inferd build/ink_server build/load_plan build/core.metallib build/inkling.metallib build/BUILD-INFO run.sh install.sh requirements.txt tools/models.zsh \
          tools/release_gate.sh tools/ref_logits.py tools/tie_check.py gate/refs/ref_logits.py gate/refs/tie_check.py gate/refs/lastref.py gate/gate.py tools/corpus/ARCHITECTURE.md tools/corpus/RESULTS.md tools/corpus/EXPERIMENTS.md frontend/serve.py frontend/structured.py frontend/vision.py frontend/image_decode.py \
          LICENSE NOTICE README.md third_party/mlx/LICENSE; do
   [[ -f $D/$f ]] || die "staging is missing $f"
@@ -116,6 +116,9 @@ for f in ${(u)${(f)"$(grep -o -E 'build/[a-z_0-9]+|tools/[a-z_0-9]+\.py' tools/r
          ${(u)${(f)"$(sed -n 's/^for t in \(test_[a-z_ ]*\); do$/\1/p' tools/release_gate.sh | tr ' ' '\n' | sed 's|^|frontend/|; s|$|.py|')"}}; do
   [[ $f == build/core ]] && f=build/core.metallib
   [[ -f $D/$f ]] || die "staging is missing $f (used by release_gate.sh)"
+done
+for f in ${(u)${(f)"$(grep -o -E 'frontend && [^ ]+ [a-z_0-9]+\.py|frontend && [A-Z_]+=[^ ]+ [^ ]+ [a-z_0-9]+\.py' tools/release_gate.sh | grep -o -E '[a-z_0-9]+\.py$')"}}; do
+  [[ -f $D/frontend/$f ]] || die "staging is missing frontend/$f (used by release_gate.sh)"
 done
 srcs=($D/**/*.(metal|h|mm|cc|cpp|air)(N))
 (( $#srcs == 0 )) || die "sources in the staging directory: ${srcs#$STAGE/}"
