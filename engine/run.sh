@@ -110,7 +110,7 @@ sizing() {  # RAM GB -> RUNNING STEP KV SNAPS MAXCTX, SPILL_DEF (SSD tier GiB, 0
 # budget. The estimate (GiB) is a least-squares fit of 63 start-only probes (results/q27-inkling-64k-2026-11-28 Part B,
 # M6 and M5 Pro, 1-32 slots, 21,504-75,776 tokens, 128-1024 rows; max error 0.14 GiB):
 #   17.66 + 0.3206 N + 3.0766e-5 N ctx + 1.8196e-7 rows ctx + 4.32e-4 rows (+ 0.453 with INFERD_PRESET=fast, the 8-bit
-#   head copy; + 1.0 with INK_DSPARK=1, the drafter, not fitted; + 1.2 + 0.022 N with INK_DFLASH), plus a 0.15 GiB margin.
+#   head copy; + 1.0 with INK_DSPARK=1, the drafter, not fitted; + 1.6 + 0.022 N with INK_DFLASH), plus a 0.15 GiB margin.
 # The prefill scratch (rows x ctx) is what decides capacity on the 32 GB M6: 4 x 21,504 at 1024 rows needs 26.0 GiB of
 # its 25.0, at 512 rows 23.8. Budget: INFERD_METAL_GIB, else 25.0 below 48 GB, 51.8 below 128 GB (measured), else
 # 0.75 / 0.87 x RAM (estimates). INK_PF_ROWS sets the rows (no search). Defaults: 4 agents (32 GB), 16 (64 GB),
@@ -119,7 +119,7 @@ ink_est() {  # N ctx rows -> estimated GiB in REPLY
   local -F e=$(( 17.66 + 0.3206 * $1 + 3.0766e-5 * $1 * $2 + 1.8196e-7 * $3 * $2 + 4.32e-4 * $3 ))
   [[ ${INFERD_PRESET:-} == fast ]] && e=$(( e + 0.453 ))
   [[ ${INK_DSPARK:-0} == 1 && -z ${INK_DFLASH:-} ]] && e=$(( e + 1.0 ))
-  [[ -n ${INK_DFLASH:-} ]] && e=$(( e + 1.2 + 0.0218 * $1 ))  # the DFlash2 draft (0.99 GB) + its 8-bit rings, ~22 MB a slot (not fitted)
+  [[ -n ${INK_DFLASH:-} ]] && e=$(( e + 1.6 + 0.0218 * $1 ))  # the DFlash2 draft (0.99 GB bf16 + 0.4 GB 8-bit copies, INK_DFLASH_BITS=8) + its 8-bit rings, ~22 MB a slot (not fitted)
   REPLY=$(printf %.1f $e)
 }
 ink_size() {  # -> RUNNING MAXCTX PFROWS INK_EST INK_BUDGET INK_FIT (1 fits, 0 nothing fits)

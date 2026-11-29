@@ -37,7 +37,7 @@ struct InkDFlash : InkDrafter {
   int H = 0, I = 0, Hq = 0, Hkv = 0, D = 0, nl = 0, window = 0, ring = 0, mask_id = 0, max_b = 1, G = 0;
   float eps = 1e-6f, theta = 1e4f;
   bool ring8 = true;
-  // A drafter linear: bf16 weights [N][K], plus an 8-bit copy with INK_DFLASH_BITS=8 (Inkling::quant8: int8, one half
+  // A drafter linear: bf16 weights [N][K], plus an 8-bit copy with INK_DFLASH_BITS=8 (the default since the landing; Inkling::quant8: int8, one half
   // scale per 64 weights) that steps of <= 16 rows read through ink_mv8 (half the bytes); wider steps keep the bf16 GEMM.
   struct Lin { BufRef w; Inkling::Layer::Q8 q; int N = 0, K = 0; };
   struct Lyr { BufRef in_norm, post_norm, q_norm, k_norm, base_attn, base_mlp; Lin kp_attn, kp_mlp, qkv, o, gu, down, kv; };
