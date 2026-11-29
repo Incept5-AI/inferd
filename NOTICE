@@ -42,6 +42,8 @@ Benchmark results in docs/, results/ and reports/ include third-party measuremen
 attributed where it appears. Model weights are not distributed with this repository and carry their own licences.
 
 Spark (CUDA) engine, spark/:
+spark/engine/src/formats/gguf.h carries the same ggml tables and block layouts as engine/src/formats/gguf.h (copied
+from it; ggml / llama.cpp, MIT License, Copyright (c) the ggml authors, as above).
 The EXL3 format reader (spark/engine/src/ds_exl3.h, ds_exl3.cu) is an independent implementation of the EXL3
 quantization format, written using exllamav3 (https://github.com/turboderp-org/exllamav3, MIT License) and TensorFold's
 EXL3 format reader (Apache License 2.0) as references; no code is copied from either.

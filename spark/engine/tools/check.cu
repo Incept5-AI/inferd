@@ -484,6 +484,99 @@ static int cmd_spec(int argc, char** argv) {
   return 0;
 }
 
+
+#if !defined(FN) && !defined(INK) && !defined(DS)
+// calib <snap> <toks.txt> <out.safetensors>   (sparkload, 2026-11-29)
+// KV8 scales for a checkpoint that has none (HF block FP8 / bf16, GGUF): prefill each sequence with bf16 KV (KV8=0),
+// read the KV pages back and write k_scale / v_scale = bf16(amax / 448) per attention layer, the scale an fp8 e4m3 KV
+// entry is divided by. Then KV_SCALES=<out.safetensors> KV8=1 serves with them.
+static int cmd_calib(int argc, char** argv) {
+  if (argc < 5) DIE("usage: check calib <snap> <toks> <out.safetensors>");
+  setenv("KV8", "0", 1);
+  setenv("KV8_UNCALIBRATED", "1", 1);  // (the guard only applies with KV8=1)
+  auto seqs = read_toks(argv[3]);
+  int maxT = 0;
+  for (auto& q : seqs) maxT = std::max(maxT, (int)q.size());
+  Model m;
+  m.load(argv[2], std::min(maxT, 2048), 64, 4, (size_t)8 << 30);
+#ifdef Q36
+  const int natt = m.n_att;
+#else
+  const int natt = (int)m.kc.size();
+#endif
+  std::vector<float> ka(natt, 0.f), va(natt, 0.f);
+  const size_t pe = (size_t)ATT_KVH * PAGE * ATT_D;  // bf16 values per page
+  std::vector<uint16_t> h;
+  long tokens = 0;
+  for (auto& q : seqs) {
+    const int T = (int)q.size();
+    m.reset_slot(0);
+    assign_pages(m, 0, T);
+    StepHost hs;
+    for (int p = 0; p < T; p += 2048) {
+      const int n = std::min(2048, T - p);
+      hs.clear();
+      hs.add(0, p, q.data() + p, n, 0);
+      if (p + n == T) hs.logit_rows.push_back(n - 1);
+      m.forward(hs);
+    }
+    CK(cudaStreamSynchronize(m.st));
+    const int np = cdiv(T, PAGE), per = m.n_pages / m.max_slots;
+    (void)per;
+    for (int a = 0; a < natt; a++)
+      for (int kv = 0; kv < 2; kv++) {
+        const uint16_t* src = (const uint16_t*)(kv ? m.vc[a] : m.kc[a]);
+        float& mx = kv ? va[a] : ka[a];
+        for (int pg = 0; pg < np; pg++) {
+          const int page = m.h_block_table[pg];  // slot 0
+          h.resize(pe);
+          CK(cudaMemcpy(h.data(), src + (size_t)page * pe, pe * 2, cudaMemcpyDeviceToHost));
+          const int valid = std::min(PAGE, T - pg * PAGE);  // [KVH][PAGE][D]: tokens past T are stale
+          for (int kh = 0; kh < ATT_KVH; kh++)
+            for (int t = 0; t < valid; t++)
+              for (int d = 0; d < ATT_D; d++) {
+                uint32_t u = (uint32_t)h[((size_t)kh * PAGE + t) * ATT_D + d] << 16;
+                float f;
+                memcpy(&f, &u, 4);
+                mx = std::max(mx, std::fabs(f));
+              }
+        }
+      }
+    tokens += T;
+  }
+  // safetensors: model.language_model.layers.<4a+3>.self_attn.{k,v}_scale, BF16 [1]
+  std::string hdr = "{";
+  std::vector<uint16_t> vals;
+  for (int a = 0; a < natt; a++)
+    for (int kv = 0; kv < 2; kv++) {
+      const float sc = std::max((kv ? va[a] : ka[a]) / 448.f, 1e-8f);
+      uint32_t u;
+      memcpy(&u, &sc, 4);
+      u += 0x7fff + ((u >> 16) & 1);
+      const size_t off = vals.size() * 2;
+      vals.push_back((uint16_t)(u >> 16));
+      char b[256];
+      snprintf(b, sizeof b, "\"model.language_model.layers.%d.self_attn.%s_scale\":{\"dtype\":\"BF16\",\"shape\":[1],\"data_offsets\":[%zu,%zu]},",
+               4 * a + 3, kv ? "v" : "k", off, off + 2);
+      hdr += b;
+      if (kv)
+        fprintf(stderr, "layer %2d: k amax %8.3f scale %.5f   v amax %8.3f scale %.5f\n", 4 * a + 3, ka[a], ka[a] / 448.f,
+                va[a], va[a] / 448.f);
+    }
+  hdr += "\"__metadata__\":{\"calibrated_by\":\"inferd-spark check calib\",\"tokens\":\"" + std::to_string(tokens) + "\"}}";
+  while (hdr.size() % 8) hdr += ' ';
+  FILE* f = fopen(argv[4], "wb");
+  if (!f) DIE("open %s", argv[4]);
+  uint64_t hl = hdr.size();
+  fwrite(&hl, 8, 1, f);
+  fwrite(hdr.data(), 1, hdr.size(), f);
+  fwrite(vals.data(), 2, vals.size(), f);
+  fclose(f);
+  fprintf(stderr, "wrote %d k/v scale pairs over %ld tokens to %s\n", natt, tokens, argv[4]);
+  return 0;
+}
+#endif
+
 int main(int argc, char** argv) {
   if (argc < 3) {
     fprintf(stderr, "usage: check check <snap> <toks> <out> [prefill|decode|chunkN] | bench <snap> <B,..> <ctx> [steps]\n");
@@ -493,5 +586,8 @@ int main(int argc, char** argv) {
   if (c == "check") return cmd_check(argc, argv);
   if (c == "bench") return cmd_bench(argc, argv);
   if (c == "spec") return cmd_spec(argc, argv);
+#if !defined(FN) && !defined(INK) && !defined(DS)
+  if (c == "calib") return cmd_calib(argc, argv);
+#endif
   return 1;
 }

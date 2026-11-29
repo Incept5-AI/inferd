@@ -7,7 +7,7 @@
 #include <chrono>
 #include <cstring>
 
-#include "safetensors.h"
+#include "ckpt.h"
 #include "gemv.h"
 
 
@@ -22,7 +22,7 @@ static float bf2f(uint16_t b) {
 
 namespace {
 struct Loader {
-  SafeTensors& T;
+  Checkpoint& T;
   std::string pre;
   size_t bytes = 0;
 
@@ -102,8 +102,13 @@ void Model::load(const std::string& dir, int max_rows_, int max_logits_, int max
   max_logits = max_logits_;
   max_slots = max_slots_;
   st = 0;  // load on the legacy stream: ordered with the loader's cudaMemcpy/cudaMemset (see fn_model.cu)
-  SafeTensors T;
-  T.open(dir + "/model.safetensors");
+  Checkpoint T;
+  T.open(dir);
+  // a converted checkpoint without calibrated k_scale / v_scale (HF block FP8, bf16, GGUF) carries 1.0: fine for bf16
+  // KV, wrong for fp8 KV (the calibrated 27B scales are ~0.03). KV_SCALES=<checkpoint with them> supplies them.
+  if (env_int("KV8", 0) && T.kv_scales_default() && !env_int("KV8_UNCALIBRATED", 0))
+    DIE("KV8=1 needs calibrated k_scale / v_scale, which %s does not carry: set KV_SCALES=<a 27B checkpoint dir with "
+        "them, e.g. unsloth/Qwen3.8-27B-NVFP4>, or KV8=0 (KV8_UNCALIBRATED=1 runs with 1.0)", dir.c_str());
   Loader ld{T};
   const std::string P = "model.language_model.";
   embed = ld.bf(P + "embed_tokens.weight");
@@ -156,6 +161,7 @@ void Model::load(const std::string& dir, int max_rows_, int max_logits_, int max
     }
   }
   CK(cudaDeviceSynchronize());
+  T.done();
   CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
   // advise the kernel to drop the file's page cache (unified memory: don't hold the weights twice)
   {
@@ -166,8 +172,8 @@ void Model::load(const std::string& dir, int max_rows_, int max_logits_, int max
     }
   }
   double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-  fprintf(stderr, "loaded %.2f GB of weights in %.1f s (%d attention, %d GDN layers)\n", ld.bytes / 1e9, secs, n_att,
-          n_gdn);
+  fprintf(stderr, "loaded %.2f GB of weights in %.1f s (%d attention, %d GDN layers)%s\n", ld.bytes / 1e9, secs, n_att,
+          n_gdn, T.stats().c_str());
 
   // ---- caches
   kv8 = env_int("KV8", 0);

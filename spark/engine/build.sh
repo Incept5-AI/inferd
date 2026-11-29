@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build on the Spark: ./build.sh [target...]   (targets: sampler_test gemm_test check inferd fn_check fn_inferd fn_gemm_test ink_check ink_inferd ds_exl3_test ds_check ds_inferd q36_check q36_inferd; default: gemm_test check)
+# Build on the Spark: ./build.sh [target...]   (targets: fp8pc_check (host only) sampler_test gemm_test check inferd fn_check fn_inferd fn_gemm_test ink_check ink_inferd ds_exl3_test ds_check ds_inferd q36_check q36_inferd; default: gemm_test check)
 set -e
 cd "$(dirname "$0")"
 export PATH=/usr/local/cuda/bin:$PATH
@@ -27,6 +27,12 @@ NCCL=${NCCL:-$(cd .. && pwd)/third_party/nccl}
 FNLINK="-L$NCCL/lib -l:libnccl.so.2 -Xlinker -rpath=$NCCL/lib"
 FNSRC="src/skinny.cu src/kernels.cu src/attn.cu src/gdn_chunk.cu src/fn_kernels.cu src/fn_model.cu src/fn_drafter.cu"
 targets=${@:-gemm_test check}
+vck() {  # host-only load-time conversion (src/formats; plain C++, exact fp rounding: no contraction, no fast-math)
+  local o=build/obj/vckpt.o h=$(cat src/formats/* | md5sum | cut -c1-32)  # by content: rsync -a keeps old mtimes
+  if [ ! -f $o ] || [ "$(cat $o.md5 2>/dev/null)" != "$h" ]; then
+    echo "g++ src/formats/vckpt.cpp" >&2; g++ -O3 -std=c++17 -ffp-contract=off -fno-fast-math -c src/formats/vckpt.cpp -o $o && echo $h > $o.md5; fi
+  echo $o
+}
 GEMM="$(obj src/gemm.cu | tail -1) $(obj src/gemv.cu | tail -1)"
 for t in $targets; do
   case $t in
@@ -40,9 +46,10 @@ for t in $targets; do
            nvcc $NVFLAGS $A $K $T -o build/attn_test -lcuda ;;
     fn_gemm_test) T=$(obj tools/fn_gemm_test.cu | tail -1); SK=$(obj src/skinny.cu | tail -1); nvcc $NVFLAGS $GEMM $SK $T -o build/fn_gemm_test -lcuda ;;
     check) K=$(obj src/kernels.cu | tail -1); M=$(obj src/model.cu | tail -1); A=$(obj src/attn.cu | tail -1); GC=$(obj src/gdn_chunk.cu | tail -1); DR=$(obj src/drafter.cu | tail -1); T=$(obj tools/check.cu | tail -1)
-           nvcc $NVFLAGS $GEMM $K $M $A $GC $DR $T -o build/check -lcuda ;;
+           nvcc $NVFLAGS $GEMM $K $M $A $GC $DR $T $(vck) -o build/check -lcuda -lpthread ;;
+    fp8pc_check) g++ -O3 -std=c++17 -ffp-contract=off -fno-fast-math -pthread -Isrc tools/fp8pc_check.cpp $(vck) -o build/fp8pc_check ;;
     inferd) K=$(obj src/kernels.cu | tail -1); M=$(obj src/model.cu | tail -1); A=$(obj src/attn.cu | tail -1); GC=$(obj src/gdn_chunk.cu | tail -1); DR=$(obj src/drafter.cu | tail -1); SM=$(obj src/sampler.cu | tail -1); T=$(obj tools/server.cu | tail -1)
-           nvcc $NVFLAGS $GEMM $K $M $A $GC $DR $SM $T -o build/inferd -lcuda -lpthread ;;
+           nvcc $NVFLAGS $GEMM $K $M $A $GC $DR $SM $T $(vck) -o build/inferd -lcuda -lpthread ;;
     fn_check) OS=""; for f in $FNSRC src/sampler.cu tools/check.cu; do OS="$OS $(objf $f | tail -1)"; done
            nvcc $NVFLAGS $GEMM $OS -o build/fn_check -lcuda $FNLINK ;;
     fn_inferd) OS=""; for f in $FNSRC src/sampler.cu tools/server.cu; do OS="$OS $(objf $f | tail -1)"; done
@@ -51,9 +58,9 @@ for t in $targets; do
            for f in src/ink_kernels.cu src/ink_model.cu src/ink_drafter.cu src/sampler.cu tools/server.cu; do o=build/inkobj/$(basename ${f%.*}).o
              if [ ! -f $o ] || [ $f -nt $o ] || [ -n "$(find src -name '*.h' -newer $o | head -1)" ]; then echo "nvcc -DINK $f"; nvcc $NVFLAGS -DINK -c $f -o $o; fi
              OS="$OS $o"; done
-           nvcc $NVFLAGS $GEMM $OS -o build/ink_inferd -lcuda -lpthread ;;
+           nvcc $NVFLAGS $GEMM $OS $(vck) -o build/ink_inferd -lcuda -lpthread ;;
     ink_check) OS=""; for f in src/ink_kernels.cu src/ink_model.cu src/ink_drafter.cu tools/ink_check.cu; do OS="$OS $(obj $f | tail -1)"; done
-           nvcc $NVFLAGS $GEMM $OS -o build/ink_check -lcuda ;;  # Inkling 2 Mini
+           nvcc $NVFLAGS $GEMM $OS $(vck) -o build/ink_check -lcuda -lpthread ;;  # Inkling 2 Mini
     q36_*) mkdir -p build/q36obj  # Qwen3.6-35B-A3B (-DQ36; the development notes): q36_check q36_inferd
            # kernels.cu without FMA contraction: the GDN recurrence's fold of a verify's accepted rows then rounds exactly
            # like plain decode's row update (exact: drafted == plain bytes; the development notes)
@@ -63,9 +70,9 @@ for t in $targets; do
            Q36SRC="src/kernels.cu src/attn.cu src/gdn_chunk.cu src/q36_kernels.cu src/q36_model.cu src/q36_drafter.cu"
            case $t in
              q36_check) OS=""; for f in $Q36SRC tools/check.cu; do OS="$OS $(q3o $f)"; done
-                        nvcc $NVFLAGS $GEMM $OS -o build/q36_check -lcuda ;;
+                        nvcc $NVFLAGS $GEMM $OS $(vck) -o build/q36_check -lcuda -lpthread ;;
              q36_inferd) OS=""; for f in $Q36SRC src/sampler.cu tools/server.cu; do OS="$OS $(q3o $f)"; done
-                        nvcc $NVFLAGS $GEMM $OS -o build/q36_inferd -lcuda -lpthread ;;
+                        nvcc $NVFLAGS $GEMM $OS $(vck) -o build/q36_inferd -lcuda -lpthread ;;
            esac ;;
     ds_*) mkdir -p build/dsobj  # DeepSeek V4.1 Flash (-DDS; the development notes): ds_exl3_test ds_check ds_inferd
            dso() { local o=build/dsobj/$(basename ${1%.*}).o

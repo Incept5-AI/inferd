@@ -29,10 +29,16 @@ else
   SNAP=${SNAP:-$(ls -d ~/.cache/huggingface/hub/models--unsloth--Qwen3.8-27B-NVFP4/snapshots/16b6*)}
   DRAFT=${DRAFT:-$(ls -d ~/.cache/huggingface/hub/models--incoai--Qwen3.8-27B-DFlash2/snapshots/*)}
   BIN=./build/inferd; NAME=${NAME:-qwen3.8-27b}
+  # WEIGHTS (preview, sparkload 2026-11-29; any MODEL): where inferd reads the weights when not from SNAP: a .gguf or an
+  # HF directory (block FP8 / bf16), converted at load (sets CONVERT=1). SNAP stays the front end's tokenizer /
+  # processor / vision directory. KV_SCALES=<dir|file> supplies k/v scales for KV8=1; CONV_MLP=nvfp4 (27B).
 fi
 [ "$SPEC" = 1 ] || DRAFT=-
 ROOT=$(cd .. && pwd); RUN=$ROOT/run; LOGS=$ROOT/logs; mkdir -p $RUN $LOGS; chmod 700 $RUN
-nohup $BIN "$SNAP" $RUN/inferd.sock "$DRAFT" > $LOGS/inferd.log 2>&1 &
+[ "${MODEL:-27b}" = ds ] && . ./ds_meta_ensure.sh "$DS_RELEASE" "$DS_META" "$ROOT" "$SNAP"  # first start: build data/ds_meta.bin (not shipped)
+# WEIGHTS=<.gguf | HF dir> (preview): load-time conversion (CONVERT=1); config.json for an Inkling GGUF comes from SNAP
+[ -n "${WEIGHTS:-}" ] && [ "$WEIGHTS" != "$SNAP" ] && export CONVERT=1 CONFIG_DIR=${CONFIG_DIR:-$SNAP}
+nohup $BIN "${WEIGHTS:-$SNAP}" $RUN/inferd.sock "$DRAFT" > $LOGS/inferd.log 2>&1 &
 echo $! > $RUN/inferd.pid
 for i in $(seq 1 400); do grep -q "listening on" $LOGS/inferd.log && break; sleep 2; done
 grep "listening on" $LOGS/inferd.log || { echo "inferd failed"; tail $LOGS/inferd.log; exit 1; }
