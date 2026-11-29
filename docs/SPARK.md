@@ -131,8 +131,9 @@ NLL 1.944 / 0.848):
 
 For many concurrent Inkling agents on a Spark, use the fast preset (about 2.3x exact at 64 agents).
 
-Drafts are always verified by the target model, so drafting never changes which tokens are acceptable. In the exact
-preset Qwen3.8-27B, Qwen3.6-35B-A3B and Inkling 2 Mini produce byte-identical output with and without drafting.
+Drafts are always verified by the target model, so drafting never changes which tokens are acceptable. On the Spark engine, in
+the exact preset, Qwen3.8-27B, Qwen3.6-35B-A3B and Inkling 2 Mini produce byte-identical output with and without
+drafting (the Mac engine's guarantee differs: see PRESETS.md).
 Flash-Next with drafting, and any model in the fast preset, can differ from undrafted decoding at near-tie positions.
 
 ## Settings
