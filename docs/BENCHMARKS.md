@@ -54,8 +54,8 @@ stop rising or fall from 16-32 agents, and on Inkling vLLM stays within 12-21% o
 |---|---|---:|---:|---:|---:|---:|---:|---|
 | Qwen3.8-Flash-Next | fast | 65.5 | 224.8 | 310.6 | 477.8 | 524.9 | 638.0 | TBD <!-- RELEASE: r308 --> |
 | Qwen3.8-Flash-Next | exact | 58.6 | 201.5 | 281.1 | 398.1 | does not fit | does not fit | TBD <!-- RELEASE: r308 --> |
-| Qwen3.8-27B (DFlash2) | fast | 35.6 | 208 | 338 | 472 | – | 571 | release build, 3 runs, 29 Nov |
-| Qwen3.8-27B (DFlash2) | exact | 34.4 | 140 | 193 | 265 | – | does not fit | release build, 3 runs, 29 Nov |
+| Qwen3.8-27B (DFlash2) | fast | 35.6 (provisional)ᵖ | 208 | 338 | 472 | – | 571 | release build, 3 runs, 29 Nov |
+| Qwen3.8-27B (DFlash2) | exact | 34.4 (provisional)ᵖ | 140 | 193 | 265 | – | does not fit | release build, 3 runs, 29 Nov |
 | Inkling 2 Mini (DSpark drafts) | fast | 44.9 | 146.0 | 210.6 | 274.2 | 335.0 | 363.6 | TBD <!-- RELEASE: r311 --> |
 | Inkling 2 Mini (DSpark drafts) | exact | 38.7 | 92.5 | 111.3 | 141.4 | 158.8 | 172.3 | TBD <!-- RELEASE: r311 --> |
 | DeepSeek V4.1 Flash, 2 x DGX Spark | one preset | – | 85.0 | 132.3 | 188.8 | 192.4 | not run | release build, 3 runs, 29 Nov |
@@ -75,8 +75,8 @@ and 2,118 at 256 agents.
 
 Qwen3.8-27B release build: medians of 3 runs, every reply checked, 0 errors (13 fast replies at 32-64 agents answered "agentically": one sentence plus `<tool_call>` blocks for
 file tools that were not offered; coherent and on task, counted as passes); ranges at 8 / 16 / 32 / 64 agents (fast)
-197-209 / 311-341 / 455-486 / 571-592. One agent is bimodal (35.4-48.7 fast) because DFlash2's acceptance depends on the
-reply text. Exact does not fit 64 x 16k (bf16 KV and an fp32 recurrent state). 4k follow-ups, fast / exact: 268 / 201 at
+197-209 / 311-341 / 455-486 / 571-592. One agent ranges 35.4-48.7 (fast), provisional: a re-run with per-run draft
+acceptance will tell bimodal drafting from a regression. Exact does not fit 64 x 16k (bf16 KV and an fp32 recurrent state). 4k follow-ups, fast / exact: 268 / 201 at
 8 agents, 569 / 387 at 32. Device memory: fast 83.6 GiB (64 sequences), exact 79.4 GiB (32).
 First tokens: Flash-Next 1.6 s at 64 agents; 27B 3.1 s median at 64 (release build), with about 16,364 tokens of each
 turn served from the cache; 35B 0.18-2.4 s; DeepSeek 0.63-1.49 s (release
@@ -96,8 +96,8 @@ preset). Dates are the competitor runs.
 | Flash-Next | **inferd** | 65.5 | **224.8** | **310.6** | **477.8** | **524.9** | **638.0** |
 | Flash-Next | TensorFold 1.3.5 (26 Nov) | **74.8** | 153.8 | 161.5 | 88.3 | 73.3 | 61.3 |
 | Flash-Next | vLLM, model-card Spark recipe, MTP 4 (24 Nov) (B)¹ | 52.4 | 185.1 | 39.4 | 63.1 | 61.5 | 58.1 |
-| 27B | **inferd** (release build, fast, 29 Nov) | 35.6 | **208** | **338** | **472** | – | **571** |
-| 27B | vLLM 0.34, NVFP4 + DFlash2 (25 Nov) (B)¹⁴ | **43** | 132 | 166 | 182 | – | 57 |
+| 27B | **inferd** (release build, fast, 29 Nov) | 35.6 (provisional)ᵖ | **208** | **338** | **472** | – | **571** |
+| 27B | vLLM 0.34, NVFP4 + DFlash2 (25 Nov) (B)¹⁴ | 43 (provisional comparison)ᵖ | 132 | 166 | 182 | – | 57 |
 | 27B | TensorFold 1.3.4, MLX 4-bit + DFlash2 (23 Nov) (B)² | 43.1 | 81.4 | 79.8 | 80.0 | 58.5 | 47.1 |
 | Inkling 2 Mini, drafted | **inferd** | **44.9** | **146.0** | **210.6** | **274.2** | **335.0** | **363.6** |
 | Inkling 2 Mini, drafted | vLLM nightly + DSpark (27 Nov) | 37.3 | 123.3 | 173.9 | 245.6 | 293.6 | 305.3 |
@@ -132,6 +132,9 @@ cached tokens for the 35B and re-prefills each follow-up).
 ¹³ Same harness and checkpoint, but vLLM was measured on another DGX Spark of the same model on 28 Nov, the day before the
 inferd release-build runs.
 ¹⁴ Same harness and checkpoint, but vLLM ran on another DGX Spark in an earlier session (25 Nov).
+ᵖ Provisional: the 27B one-agent cells are being re-measured (5 more runs per preset, with per-run draft acceptance).
+<!-- RELEASE: replace the ᵖ cells with the N=1 re-run (inferd-spark, before 10:30); no "vLLM leads at 1 agent" wording
+     until then. -->
 ² TensorFold cannot load the NVFP4 checkpoint; it ran the MLX 4-bit weights, a different checkpoint.
 
 </details>
