@@ -162,7 +162,7 @@ print(reply.choices[0].message.content)
 |---|---|---|---:|---:|
 | Mac Studio M5 Ultra 256 GB | Qwen3.8-Flash-Next | 160 x 16k | does not fit (bf16 KV) | 1,750 (legacy preset 1,825) |
 | Mac Studio M5 Ultra 256 GB | Qwen3.8-Flash-Next | 64 x 16k | 1,508 | 1,560 |
-| Mac Studio M5 Ultra 256 GB | Qwen3.8-Flash-Next vs oMLX 0.8.4 / TensorFold 1.3.7 | 32 x 16k | – | 1,319 vs 233 / does not start |
+| Mac Studio M5 Ultra 256 GB | Qwen3.8-Flash-Next | 32 x 16k | – | 1,319 |
 | Mac mini M5 Pro 64 GB | Inkling 2 Mini | 32 x 16k | TBD | TBD |
 | Mac mini M6 32 GB | Qwen3.8-27B | 16 x 16k (8 decoding + 8 held) | 108.1 | 128.2 |
 | DGX Spark | Qwen3.8-Flash-Next | 64 x 16k | does not fit | 712 |
