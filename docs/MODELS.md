@@ -5,7 +5,7 @@ front end and the API: the **Mac engine** (Metal, Apple Silicon) in `engine/` an
 DGX Spark / GB10) in `spark/`.
 
 <!-- RELEASE: confirm against the frozen head: HF bf16 loading beyond the Qwen dense family, Gemma-4 31B images,
-     minimum memory per model; drop DeepSeek V4.1 / GLM-5.3-Flash / Hy4 rows if their Studio probes fail. -->
+     minimum memory per model. DeepSeek V4.1 / GLM-5.3-Flash / Hy4-flash passed their Studio probes (29 Nov). -->
 
 ## Mac (Apple Silicon)
 
@@ -33,7 +33,8 @@ picks from the checkpoint's `model_type`. They are Mac Studio-class (a start on 
 `--over-budget` overrides) and start with conservative defaults (DeepSeek 8 agents x 128k, GLM-5.3-Flash 4 x 20k,
 Hy4-flash 4 x 128k; `--agents` / `--context` change them). No SSD tier and no separate drafter for these three.
 DeepSeek's first start computes its Engram hashing tables from the tokenizer (cached in `~/Library/Caches/inferd`), and
-a checkpoint without a chat template is served with the DeepSeek V4.1 template shipped in `frontend/templates/`.
+a checkpoint without a chat template is served with the official DeepSeek-V4.1-Flash-1017 chat template (from the
+`deepseek-ai` release, MIT), shipped in `frontend/templates/`.
 
 ## DGX Spark (CUDA, GB10)
 
