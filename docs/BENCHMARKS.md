@@ -210,12 +210,18 @@ On the 64 GB M5 Pro, Splash 1.7.3 leads on the 35B at 8-32 x 16k and 8-16 x 4k a
 decodes four streams at a time and queues the rest), and oMLX 0.8.4's MTP leads on Inkling at 8-12 x 4k. inferd leads
 at 32-64 x 4k, on the 32 GB M6, and against llama.cpp and mlx-lm everywhere.
 
-**inferd, `quick64.py`, aggregate tok/s** (3 rounds, every answer checked; 24-28 Nov)
+**One main 64k thread plus 8 agents on a 32 GB Mac mini (M6, Qwen3.8-27B, fast):** the agents fork from the main
+thread's context and reuse about 63.4k cached tokens each: first token 8.1 s, 60.9 tok/s aggregate.
+<!-- RELEASE: m6fork-2026-11-29 README (main's showcase for the M6): confirm the figures and the method line when written. -->
+
+**inferd, `quick64.py`, aggregate tok/s** (3 rounds, every answer checked; 24-29 Nov; the M6 27B rows are the build
+914aed3, which differs from the release head only by loaders and drafter-guard changes gated byte-identical at defaults)
 
 | Machine | Model | Agents x context | exact | fast | Release run |
 |---|---|---|---:|---:|---|
-| Mac mini M6 32 GB | Qwen3.8-27B | 4 x 16k | 96.4 | 102.2 | TBD <!-- RELEASE: r303 --> |
-| Mac mini M6 32 GB | Qwen3.8-27B | 16 x 16k (8 decoding + 8 queued), 8 x 8k | – | – | TBD <!-- RELEASE: r303 --> |
+| Mac mini M6 32 GB | Qwen3.8-27B (DFlash2) | 16 x 16k (`--agents 8`: 8 decoding, 8 held as snapshots) | 108.1 | 128.2 | build 914aed3, 2 runs, 29 Nov |
+| Mac mini M6 32 GB | Qwen3.8-27B (DFlash2) | 4 x 16k | 109.8 | 119.2 | build 914aed3, 2 runs, 29 Nov |
+| Mac mini M6 32 GB | Qwen3.8-27B (DFlash2) | 8 x 8k | 137.1 | 153.1 | build 914aed3, 2 runs, 29 Nov |
 | Mac mini M6 32 GB | Inkling 2 Mini | 8 x 4k / 12 x 4k | 61.1 / 68.4 | – | TBD <!-- RELEASE: r298 --> |
 | Mac mini M5 Pro 64 GB | Qwen3.8-27B | 8 x 16k / 16 x 16k | 162.7 / 167.8 | 171.3 / 184.0 (one run) | TBD <!-- RELEASE: r304 --> |
 | Mac mini M5 Pro 64 GB | Qwen3.6-35B-A3B | 8 / 16 / 32 x 16k | 334.9 / 359.0 / 432.0 | 314.2 / 379.5 / 437.4 | TBD <!-- RELEASE: r305 --> |
@@ -329,7 +335,7 @@ for one user and it prefills faster) and on the 27B on a Spark (36%, other weigh
 | Qwen3.8-Flash-Next | Mac Studio M5 Ultra 256 GB (release build) | first token at 16k 2.95 s (exact) / 3.00 s (fast) | exact 105.6 / 103.2, fast 105.2 / 103.1 (2k / 16k) | MTP: exact 111.7 / 112.2, fast 110.0 / 112.2 | 29 Nov |
 | Qwen3.8-Flash-Next | DGX Spark (release build) | 2,026 / 2,298 / 1,954 (2k / 16k / 64k) | | MTP, fast / exact: 79.8 / 75.7 (2k), 76.5 / 72.8 (16k), 69.8 / 65.5 (64k) | 29 Nov |
 | Qwen3.8-27B | Mac mini M5 Pro 64 GB | 529 (2k) / 449 (16k) | 17.1 / 16.0 | DFlash2: prose 37.9 / 35.3, code 66.7 / 62.2 | |
-| Qwen3.8-27B | Mac mini M6 32 GB | TBD | TBD | TBD | <!-- RELEASE: r303 --> |
+| Qwen3.8-27B | Mac mini M6 32 GB (build 914aed3) | first token 2k cold ~6.0 s, 16k 51-55 s | | DFlash2: ~24-26 (2k), ~21-23 (16k); exact about equal to fast | 29 Nov |
 | Qwen3.8-27B | DGX Spark (release build) | fast / exact: 2,294 / 1,161 (2k), 2,456 / 1,199 (16k), 1,873 / 1,010 (64k) | | DFlash2, fast / exact: 52.3 / 53.7 (2k), 51.1 / 50.5 (16k), 49.8 / 46.9 (64k) | 29 Nov, 3 runs |
 | Qwen3.6-35B-A3B | DGX Spark (release build) | fast / exact: 5,569 / 4,790 (2k), 5,982 / 5,022 (16k), 4,282 / 3,606 (64k) | | MTP, 2,048-token reply, fast / exact: 137.1 / 134.5 (2k), 129.3 / 123.6 (16k), 106.5 / 96.6 (64k) | 29 Nov, 3 runs |
 | Inkling 2 Mini | Mac mini M5 Pro 64 GB | 1,597 (2k) / 1,432 (16k) | prose 35.5 / 32.1, code 35.4 / 32.2 | DSpark: code 63.1 / 46.3, prose 16k 31.7 | TBD <!-- RELEASE: r302 --> |
