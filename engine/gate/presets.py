@@ -32,6 +32,8 @@ CFG = {
     # q27-single (21 Nov): wxa16 on every 1..16-row linear (decode row included), and on verify rows only (3..16)
     "wxa16": EXACT + " WXA16_MIN=1 WXA16_STAGE=8 WXA16_TN=64",
     "wxa16v": EXACT + " WXA16_MIN=3 WXA16_STAGE=8 WXA16_TN=64",
+    "ri0": EXACT + " ROW_INV=0",  # exactspec: the pre-ROW_INV routes (the MoE class's exact default before 857caf4)
+    "kv8ri0": "KV8=1 ATTN_IQ=0 W4A8=0 QA8=0 PF8=0 MOE_QA8=0 ANE_UNITS=0 ROW_INV=0",
     "tiled": EXACT + " WXA16_TILED=2",  # tile-major repack: wxa16t for 1..16 rows (decode row included), qmmt above
     "hl1": EXACT + " ATTN_HILO=1",  # HiLo P in attn_mpp / attn_shared (bf16 KV)
     "hl3": EXACT + " ATTN_HILO=3",  # HiLo P and q
