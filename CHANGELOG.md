@@ -12,7 +12,7 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 
 ## [Unreleased] (0.5.1)
 
-Serve GGUF files on the Mac. The engine binaries and Metal kernels are the same as 0.5.0's.
+Serve GGUF files on the Mac. (Draft: this section is completed when 0.5.1 is tagged.)
 
 ### Added
 - `run.sh start --model /path/model.gguf` serves a llama.cpp GGUF of Qwen3.5 / 3.6 / 3.8 (dense, the `qwen35`
@@ -29,10 +29,12 @@ Serve GGUF files on the Mac. The engine binaries and Metal kernels are the same 
   no `--tokenizer`) is refused before anything starts, with the reason. Where its bf16 does not fit, `run.sh` names the
   `--quant a8` / `a4` choices that do; it never picks a lossy one for you.
 - An image request to a GGUF start gets HTTP 400 with the reason (an `mmproj` file is not read).
+- `install.sh` downloads each named model at a pinned Hugging Face revision
+  ([docs/MODEL-REVISIONS.md](docs/MODEL-REVISIONS.md)); `INFERD_UNPINNED=1` takes the repository's current `main`.
 
 ### Fixed
-- `--quant` with a DFlash2 drafter (whose load failed in 0.5.0): a drafter `run.sh` found is dropped with a note, and
-  `--draft` with `--quant` is refused.
+- `--quant` with a DFlash2 drafter: the drafter's weights were converted too and its load failed (0.5.0 as well); the
+  engine now opens the drafter without converting it.
 
 ## [0.5.0] - 2026-11-29
 
