@@ -367,6 +367,17 @@ struct GgufSource : TensorSource {
     CC_SHA256(buf.data(), (CC_LONG)std::min<uint64_t>(pos, buf.size()), hd);
     for (unsigned char c : hd) { char x[3]; snprintf(x, sizeof x, "%02x", c); sha += x; }
     sha += ":" + std::to_string(fsize);
+    // Uncached reads, as every safetensors load (SafetensorsSource, refactor D8; INFERD_NOCACHE=0 caches): without
+    // them the file's pages stayed in the unified buffer cache beside the dequantised Metal buffers, a second copy of
+    // the GGUF (lane gguf051, 29 Nov: the 27B Q8_0 at bf16 fitted to 219.4 of 224.0 GiB on a 256 GB Studio warmed up in
+    // 126 s and decoded 58 tokens in 524 s; the MLX bf16 folder at the same allocation 7 s and 8 s). Set after the
+    // header is read; every data read then goes through read_direct's page-aligned bounce buffer. Same bytes.
+    nocache = knob::on(KN::INFERD_NOCACHE);
+    if (nocache) { fcntl(fd, F_NOCACHE, 1); fcntl(fd, F_RDAHEAD, 0); }
+  }
+  void pread_data(void* dst, size_t n, size_t off) const {
+    if (nocache) { SafetensorsSource::read_direct(fd, (char*)dst, n, off); return; }
+    if (!SafetensorsSource::pread_all(fd, dst, n, off)) { perror("pread (GGUF truncated?)"); exit(1); }
   }
   ~GgufSource() override { if (fd >= 0) close(fd); }
   std::map<std::string, uint64_t> raw_off;
@@ -383,7 +394,7 @@ struct GgufSource : TensorSource {
     if (nr < 0) nr = rows - r0;
     const size_t rb = (size_t)K / inf.block * inf.bytes;
     std::vector<uint8_t> raw((size_t)nr * rb);
-    if (!SafetensorsSource::pread_all(fd, raw.data(), raw.size(), raw_off.at(name) + (size_t)r0 * rb)) { perror("pread"); exit(1); }
+    pread_data(raw.data(), raw.size(), raw_off.at(name) + (size_t)r0 * rb);
     std::vector<float> out((size_t)nr * K);
     // rows in parallel (each row is whole blocks): the dequantisers are per block, so the bytes do not depend on it
     const int64_t per = std::max<int64_t>(1, (1 << 20) / std::max<int64_t>(K, 1)), nch = (nr + per - 1) / per;
@@ -398,7 +409,7 @@ struct GgufSource : TensorSource {
   }
   void read(const TensorInfo& ti, void* dst) const override {
     if (ti.fd >= 0) {
-      if (!SafetensorsSource::pread_all(ti.fd, dst, ti.nbytes, ti.off)) { perror("pread (GGUF truncated?)"); exit(1); }
+      pread_data(dst, ti.nbytes, ti.off);
       return;
     }
     for (auto& [k, v] : t)
