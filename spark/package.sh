@@ -67,7 +67,7 @@ if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then dirty=$(git status 
 # Self-containment: no sources, NCCL resolves from the tarball, nothing points back at this checkout
 # Privacy: no builder paths or names inside any staged binary / library (__FILE__, assert strings)
 for b in $(find $D -type f \( -perm -u+x -o -name '*.so*' \) ! -name '*.sh' ! -name '*.py'); do
-  hit=$(strings -a "$b" | grep -E "/home/|/Users/|jdavies|\.ts\.net" | head -3)
+  hit=$(strings -a "$b" | grep -E "/home/|/Users/|jdavies|\.ts\.net" | head -3 || true)
   [ -z "$hit" ] || die "$b embeds a builder path or name: $hit (build from a neutral directory, e.g. /tmp/inferd-$VER)"
 done
 # Every data/<file> a run script reads at start is in the tarball (ALLOW_MISSING="data/x ..." for a file the docs say is

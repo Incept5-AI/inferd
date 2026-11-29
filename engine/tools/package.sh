@@ -129,7 +129,7 @@ done
 # Privacy: no builder paths or names inside any staged binary or metallib
 for b in $D/build/*(.N); do
   [[ ${b:t} == BUILD-INFO ]] && continue
-  hit=$(strings -a "$b" | grep -E "/home/|/Users/|jdavies|\.ts\.net" | head -3)
+  hit=$(strings -a "$b" | grep -E "/home/|/Users/|jdavies|\.ts\.net" | head -3 || true)
   [[ -z $hit ]] || die "${b#$STAGE/} embeds a builder path or name: $hit"
 done
 srcs=($D/**/*.(metal|h|mm|cc|cpp|air)(N))
