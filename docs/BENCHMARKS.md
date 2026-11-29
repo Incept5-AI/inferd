@@ -171,7 +171,16 @@ exact: 259 / 245 at 8 agents, 548 / 479 at 32 (TensorFold 1.1.7: 162 / 130).
      If 1.3.5 cannot serve Flash-Next on one Spark, say so here.
      Interim 1.3.5 (29 Nov, not for publication yet): refused 16 in parallel at a 69,632 window, runs at its suggested
      12; 0.6 GiB prompt cache, re-prefills: 16k 1 / 8 / 16 agents 36.6 / 48 / 49; single-stream decode 77.2 / 77.2 / 73.4
-     (2k / 16k / 64k). Its cached 5-in-parallel config runs next on the full curve. 1.1.7 detail kept for reference: one agent first token
+     (2k / 16k / 64k). Its cached 5-in-parallel config runs next on the full curve.
+     PREPARED for the final rows (~10:15; swap in final medians, then publish):
+     - headline sentence (section 2 intro + trail list): "Flash-Next on one Spark against TensorFold 1.3.5: single user on
+       par (within 5%; TensorFold is level to 5% ahead). Many agents: 1.5x at 8, 2x at 16, about 4x at 32, more than 10x at
+       64." No single-user win claim.
+     - table column "TensorFold 1.3.5, best config" (interim, run 1 of its cached 5-in-parallel config): 1 agent 80.6;
+       8: 154; 16: 160; 32: ~4x below inferd; 64: >10x below (its 12-in-parallel config re-prefills, ~37-49).
+     - single-user row: TensorFold 1.3.5 decode 80.4 / 79.5 / 71.6 (2k / 16k / 64k) vs inferd 79.8 / 76.5 / 69.8 (-1% /
+       -4% / -3%); prefill level at ~2.0k.
+     - 1.1.7 (cluster production pin) stays as the secondary column. 1.1.7 detail kept for reference: one agent first token
      0.16 s vs 0.31 s; at 64 agents TensorFold 1.1.7's slowest first token 583 s; it plateaus near 55 tok/s from 16
      agents (at 16 in parallel its 0.4 GiB prompt cache cannot hold follow-up states, so it re-prefills; at 5 it queues). -->
 ᶠ Runs 694 / 712 / 715. inferd fast at 64 agents uses a 20 GiB KV pool (64 sequences, 68 snapshots, 104.7 GiB in
