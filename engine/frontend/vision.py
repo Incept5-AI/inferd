@@ -516,6 +516,9 @@ def load_vision(model_dir, encode=None):
     """The image adapter for this checkpoint, or ValueError naming why images are not supported."""
     raw = json.load(open(f"{model_dir}/config.json"))
     mt = raw.get("model_type", "")
+    if raw.get("inferd_gguf"):  # run.sh's view of a GGUF file (gguf_view.py): text only in 0.5.1
+        raise ValueError("this server was started from a GGUF file, which is served text only; images need the "
+                         "model's MLX or Hugging Face checkpoint")
     if not raw.get("vision_config") and not raw.get("audio_config"):
         raise ValueError("this checkpoint has no vision tower; images are not supported")
     if mt in QWEN_TYPES:

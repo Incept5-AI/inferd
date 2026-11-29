@@ -40,6 +40,16 @@
 # A release tarball (tools/package.sh) carries build/BUILD-INFO: any start refuses a build for another macOS major.
 #                [--quant keep|a8|a4]  LOAD_QUANT for this start: a bf16 / HF / GGUF checkpoint quantised at load to MLX
 #                               affine 8 / 4-bit (LOSSY, named, in no preset; keep = the checkpoint's own format)
+#   run.sh start --model <file.gguf> [--tokenizer <folder>] [--quant a8|a4|keep] [options above]
+#                               a llama.cpp GGUF file (0.5.1; architecture qwen35: Qwen3.5 / 3.6 / 3.8 dense), served text
+#                               only. The engine dequantises it at load (--quant: keep = bf16, a8 / a4 = MLX 8 / 4-bit on
+#                               top, LOSSY); without --quant a start whose bf16 does not fit this Mac's GPU budget is
+#                               refused with the rows that do (run.sh plan prints the table). The front end's tokenizer,
+#                               chat template and stop ids come from the GGUF's own metadata (frontend/gguf_view.py builds
+#                               a view in INFERD_CACHE/gguf), or from --tokenizer <folder> (a Hugging Face folder with
+#                               tokenizer.json / tokenizer_config.json, e.g. the MLX checkpoint's, checked against the
+#                               GGUF's vocabulary). A file is taken as GGUF by its magic, not its name: an Ollama blob
+#                               (sha256-...) is served through a <name>.gguf link in INFERD_CACHE/gguf/links.
 #   run.sh plan <model dir|file.gguf> [--machine this|m6|m5pro|studio] [--agents N]   the dry-run start-up table:
 #                               build/load_plan (headers only: GiB, start-up cold / cached, fit, KV headroom per --quant)
 #   run.sh models [--exact]        where each model name resolves (as install.sh --list)
@@ -300,7 +310,7 @@ elif [[ ${1:-} == (-h|--help|help) ]]; then
 elif [[ ${1:-} == start ]]; then
   NAMED=1
   shift
-  o_model= o_draft= o_port= o_agents= o_actx= o_ctx= o_kv= o_snaps= o_spill=
+  o_model= o_draft= o_port= o_agents= o_actx= o_ctx= o_kv= o_snaps= o_spill= o_tok=
   while (( $# )); do
     [[ $1 == --*=* ]] && set -- "${1%%=*}" "${1#*=}" "${@:2}"
     case $1 in
@@ -308,19 +318,19 @@ elif [[ ${1:-} == start ]]; then
       --equivalent) INFERD_EQUIVALENT=1; shift; continue ;;
       --exact) INFERD_EQUIVALENT=0; shift; continue ;;
       --over-budget) INFERD_OVER_BUDGET=1; shift; continue ;;
-      --model|--draft|--port|--agents|--agent-context|--context|--kv|--snapshots|--spill|--quant) ;;
+      --model|--draft|--port|--agents|--agent-context|--context|--kv|--snapshots|--spill|--quant|--tokenizer) ;;
       *) die "start: unknown option '$1' (run.sh --help)" ;;
     esac
     (( $# >= 2 )) && [[ -n $2 ]] || die "start: $1 needs a value"
     case $1 in
       --model) o_model=$2 ;; --draft) o_draft=$2 ;; --port) o_port=$2 ;; --agents) o_agents=$2 ;;
-      --context) o_ctx=$2 ;; --kv) o_kv=$2 ;; --snapshots) o_snaps=$2 ;; --spill) o_spill=$2 ;; --agent-context) o_actx=$2 ;;
+      --tokenizer) o_tok=$2 ;; --context) o_ctx=$2 ;; --kv) o_kv=$2 ;; --snapshots) o_snaps=$2 ;; --spill) o_spill=$2 ;; --agent-context) o_actx=$2 ;;
       --quant) case $2 in keep) export LOAD_QUANT=0 ;; a8|8) export LOAD_QUANT=8 ;; a4|4) export LOAD_QUANT=4 ;;
                  *) die "start: --quant keep|a8|a4 (got '$2')" ;; esac ;;
     esac
     shift 2
   done
-  for v in o_model o_draft o_spill; do  # ~ (unexpanded after --opt=) and relative paths are the caller's
+  for v in o_model o_draft o_spill o_tok; do  # ~ (unexpanded after --opt=) and relative paths are the caller's
     [[ ${(P)v} == '~'/* ]] && typeset $v="$HOME/${${(P)v}#'~'/}"
     [[ $v != o_model && ${(P)v} != (|none|off|/*) ]] && typeset $v="${${:-$ORIG_PWD/${(P)v}}:a}"
   done
@@ -336,7 +346,7 @@ elif [[ ${1:-} == start ]]; then
     if model_find model; then MODEL=$FOUND mwhy=$FOUND_WHY; else MODEL=$MROOT/$MI_DIR mmiss=1; fi
     notes
   elif [[ -n $o_model ]]; then
-    [[ $o_model == /* || ! -d $ORIG_PWD/$o_model ]] || o_model=${${:-$ORIG_PWD/$o_model}:a}
+    [[ $o_model == /* || ! -e $ORIG_PWD/$o_model ]] || o_model=${${:-$ORIG_PWD/$o_model}:a}
     [[ $o_model == /* ]] ||
       die "start: unknown model '$o_model': use ${(j:, :)INFERD_MODEL_NAMES} or a checkpoint directory"
     MODEL=$o_model
@@ -582,7 +592,24 @@ int_in snapshots "$SNAPS" 0 1048576
 int_in max_ctx "$MAXCTX" 256 16777216
 
 [[ -n ${MODEL:-} ]] || die "set MODEL to the checkpoint directory (e.g. MODEL=~/models/Qwen3.8-27B-4bit)"
-(( ${mmiss:-0} )) || [[ -d $MODEL && -f $MODEL/config.json ]] || need "MODEL=$MODEL is not a checkpoint directory (no config.json)${mhint:-}"
+# A GGUF file (0.5.1): recognised by its magic, whatever its name. The engine opens a GGUF by its .gguf name, so a file
+# without one (an Ollama blob) is served through a link named <file>.gguf in INFERD_CACHE/gguf/links/<hash of its path>.
+GGUF=0 GGUF_SRC=
+CACHE=${INFERD_CACHE:-$HOME/Library/Caches/inferd}
+if [[ -f $MODEL ]]; then
+  [[ $(head -c 4 -- "$MODEL" 2>/dev/null) == GGUF ]] ||
+    die "MODEL=$MODEL is a file but not a GGUF file (no GGUF magic): a checkpoint is a directory or a llama.cpp .gguf file"
+  GGUF=1 GGUF_SRC=${MODEL:A}
+  if [[ $MODEL != *.gguf ]]; then
+    glink=$CACHE/gguf/links/$(print -rn -- $GGUF_SRC | shasum -a 256 | cut -c1-16)/${MODEL:t}.gguf
+    (( DRY )) || { mkdir -p -m 700 -- ${glink:h} && ln -sfn -- $GGUF_SRC $glink; } || die "cannot create the link $glink"
+    print -u2 -r -- "run.sh: note: $MODEL has no .gguf name: the engine opens it through $glink"
+    MODEL=$glink
+  fi
+elif [[ -n ${o_tok:-} ]]; then
+  die "--tokenizer is for a GGUF file (--model <file.gguf>); a checkpoint directory has its own tokenizer"
+fi
+(( GGUF || ${mmiss:-0} )) || [[ -d $MODEL && -f $MODEL/config.json ]] || need "MODEL=$MODEL is not a checkpoint directory (no config.json)${mhint:-}"
 (( ${dmiss:-0} )) || [[ -z ${DRAFT:-} || -f $DRAFT/config.json ]] || need "DRAFT=$DRAFT is not a drafter directory (no config.json)${dhint:-}"
 BRSRV= BRTAB= BRVIEW=
 case ${BR:-} in
@@ -608,7 +635,27 @@ PY=${PY:-python3}
 "$PY" -c 'import fastapi, uvicorn, transformers, jinja2' 2>/dev/null ||
   need "PY=$PY lacks the front end's packages (pip install -r requirements.txt)"
 HOST=${INFERD_HOST:-127.0.0.1}
-FEMODEL=$MODEL  # what the front end loads (tokenizer, template): the checkpoint, or DeepSeek's view below
+FEMODEL=$MODEL  # what the front end loads (tokenizer, template): the checkpoint, or DeepSeek's / a GGUF's view below
+if (( GGUF )); then
+  # The front end's view of the GGUF (frontend/gguf_view.py): tokenizer, chat template, stop ids and config from the
+  # GGUF's metadata, or the --tokenizer folder's. It also refuses what the engine cannot load (architecture, tensor
+  # types, split files) before anything starts. A dry run checks and writes nothing.
+  [[ -z ${o_tok:-} || -d $o_tok ]] || die "--tokenizer $o_tok is not a directory"
+  gv=("$PY" -I frontend/gguf_view.py "$GGUF_SRC" "$CACHE/gguf")
+  [[ -n ${o_tok:-} ]] && gv+=(--tokenizer "$o_tok")
+  (( DRY )) && gv+=(--dry-run)
+  FEMODEL=$("${gv[@]}") || die "cannot serve $GGUF_SRC (frontend/gguf_view.py, above)"
+  # Without --quant (LOAD_QUANT), the engine dequantises every tensor to bf16; refuse a start that cannot fit and
+  # name the rows that do (build/load_plan, the run.sh plan table). A LOSSY row is never chosen for you.
+  if [[ -z ${LOAD_QUANT:-} ]] && (( NAMED )) && [[ -x build/load_plan && -e $MODEL ]]; then
+    lp=$(build/load_plan "$MODEL" --machine this --agents $RUNNING 2>&1)
+    fit=$(print -r -- "$lp" | awk '$1 == "bf16" { print $2 " " $7 }')  # weights GiB, fits (yes / NO)
+    if [[ ${fit#* } == NO ]]; then
+      ok=(${(f)"$(print -r -- "$lp" | awk '$1 ~ /^a[48]$/ && $7 == "yes" { print $1 }')"})
+      need "the bf16 dequantisation of $GGUF_SRC (${fit%% *} GiB) does not fit this Mac's GPU budget: start with --quant ${(j: or --quant :)ok:-a4} (LOSSY: GGUF -> bf16 -> MLX affine; a8 is the closer, KL ~0.0007 vs llama.cpp on the 27B); the table: run.sh plan $GGUF_SRC"
+    fi
+  fi
+fi
 if [[ ${BR:-} == ds ]]; then
   # DeepSeek V4.1: the Engram hashing tables (computed once from the tokenizer and config, tools/ds_engram_tables.py)
   # and, when the checkpoint has no chat template, a view of it with the template we serve
