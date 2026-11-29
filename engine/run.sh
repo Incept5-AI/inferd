@@ -30,6 +30,13 @@
 #                               --over-budget (or INFERD_OVER_BUDGET=1) starts it anyway. A Flash-Next checkpoint given
 #                               by path gets the flash-next sizing (28 Nov: it got the 27B's 140 GiB / 192 snapshots,
 #                               273.6 GiB of 224.0 under exact, and every request failed).
+#                               DeepSeek V4.1 Flash, GLM-5.3-Flash and Hy4-flash checkpoints (config model_type
+#                               deepseek_v41 / glm5_next / hy_v4_flash) start build/ds_server / glm5f_server / hy4_server
+#                               (Mac Studio class: refused when the weights exceed ~3/4 of memory, --over-budget
+#                               overrides); defaults 8 x 135168 / 4 x 20480 / 4 x 135168, --agents / --context override.
+#                               DeepSeek: Engram tables (tools/ds_engram_tables.py) and, for a checkpoint without a chat
+#                               template, a view with frontend/templates/deepseek-v4.1-flash.jinja, cached in
+#                               INFERD_CACHE (~/Library/Caches/inferd); DS_TABLES overrides the tables file.
 # A release tarball (tools/package.sh) carries build/BUILD-INFO: any start refuses a build for another macOS major.
 #                [--quant keep|a8|a4]  LOAD_QUANT for this start: a bf16 / HF / GGUF checkpoint quantised at load to MLX
 #                               affine 8 / 4-bit (LOSSY, named, in no preset; keep = the checkpoint's own format)
