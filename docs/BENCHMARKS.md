@@ -58,8 +58,8 @@ No competitor bar is shown because no engine we tested completed a run at these 
 ## 2. Agents on a DGX Spark
 
 On one DGX Spark, inferd's aggregate keeps rising to 64-128 agents because follow-up turns are served from its prefix
-cache. vLLM and TensorFold re-prefill or queue follow-ups; on Flash-Next, the 27B, the 35B and DeepSeek their totals
-stop rising or fall from 16-32 agents, and on Inkling vLLM stays within 12-21% of inferd.
+cache. vLLM re-prefills or queues follow-ups; on the 27B and the 35B its totals stop rising or fall from 16-32 agents,
+and on Inkling vLLM stays within 12-21% of inferd. TensorFold comparisons on the Spark are in the fold-out.
 
 **inferd, 16k follow-up turns, aggregate tok/s by number of agents** (DGX Spark, `conc.py`, 25-28 Nov)
 
@@ -130,37 +130,42 @@ preset). Dates are the competitor runs.
 
 First token at 64 agents x 16k: inferd 1.16 s (fast) / 1.48 s (exact), vLLM 21 s.
 
-64k follow-ups, 1 / 8 / 16 agents (earlier builds, 26-27 Nov): Flash-Next inferd 62.2 / 232.2 / 285.3 vs TensorFold 1.3.5 77.3 / 42.5 / 19.6;
-27B 42.8 / 124.6 / 192.4 vs vLLM 0.34 32.2 / 105.6 / 128.5; Inkling 36.8 / 115.3 / 148.4 vs vLLM nightly 39.9 / 93.7 /
+64k follow-ups, 1 / 8 / 16 agents (earlier builds, 26-27 Nov): 27B 42.8 / 124.6 / 192.4 vs vLLM 0.34 32.2 / 105.6 / 128.5; Inkling 36.8 / 115.3 / 148.4 vs vLLM nightly 39.9 / 93.7 /
 115.6.
 
-Where inferd trails: one Flash-Next agent is level with TensorFold (74.1 vs 76.1 at 16k), one Inkling agent at 64k (vLLM -8%),
+Where inferd trails: one Inkling agent at 64k (vLLM -8%),
+<!-- RELEASE: Flash-Next vs TensorFold on the Spark held until TensorFold 1.3.5's same-session rows land. -->
 and DeepSeek at 8 agents and below, where TensorFold's DSpark drafter pays and inferd has no DeepSeek drafter on the
 Spark yet (inferd leads from 16 agents). The competitors' first tokens reach 11-246 s
-at high agent counts (TensorFold 246 s on Flash-Next at 64, 121.8 s median on DeepSeek at 64; vLLM 0.32 reports no
+at high agent counts (121.8 s median for TensorFold on DeepSeek at 64; vLLM 0.32 reports no
 cached tokens for the 35B and re-prefills each follow-up).
 
 **Flash-Next vs TensorFold, same DGX Spark, same harness, same session (29 Nov).** inferd release build, median of 3 runs
 [min-max], 0 errors (one exact run at 32 agents stopped early at an end-of-turn near-tie and is reported as such).
-TensorFold 1.1.7 in two configurations: 5 in parallel (its production setting: queues above 5) and 16 in parallel
-(its maximum; it refuses 16 streams at its 262k default context, so 81,920). 16k follow-ups, aggregate tok/s:
+TensorFold 1.3.5 (best configuration per cell) is being measured on the same cells; the secondary column is the
+cluster's production pin, TensorFold 1.1.7, at its best of 5 in parallel (its production setting: queues above 5) and
+16 in parallel (its maximum; it refuses 16 streams at its 262k default context, so 81,920). 16k follow-ups, aggregate
+tok/s:
 
-| Agents | inferd fast | inferd exact | TensorFold, 5 in parallel | TensorFold, 16 in parallel | TensorFold, best config |
-|---:|---:|---:|---:|---:|---:|
-| 1 | 74.1 [70-76] | 73.9 [68-76] | **76.1**ᵗ | | 76.1 |
-| 8 | **223** [214-247] | **234** [224-235] | 123ᵗ | | 123 |
-| 16 | **344** [316-350] | **307** [304-310] | 56ᵗ | 54 | 56 |
-| 32 | **507** [492-514] | **442** [436-443] | | 54 | 54 |
-| 64 | **703**ᶠ | does not fit | | 54.6 | 54.6 |
+| Agents | inferd fast | inferd exact | TensorFold 1.3.5, best config | TensorFold 1.1.7 (cluster production pin), best config |
+|---:|---:|---:|---:|---:|
+| 1 | 74.1 [70-76] | 73.9 [68-76] | TBD | 76.1 (5 in parallel)ᵗ |
+| 8 | 223 [214-247] | 234 [224-235] | TBD | 123 (5)ᵗ |
+| 16 | 344 [316-350] | 307 [304-310] | TBD | 56 (5)ᵗ; 54 at 16 |
+| 32 | 507 [492-514] | 442 [436-443] | TBD | 54 (16) |
+| 64 | 703ᶠ | does not fit | TBD | 54.6 (16) |
 
-First token: one agent 0.16 s (inferd) vs 0.31 s; at 64 agents inferd's slowest is 2.0 s with every agent served from
-its prefix cache, TensorFold's 583 s. TensorFold plateaus near 55 tok/s from 16 agents: at 16 in parallel its 0.4 GiB
-prompt cache cannot hold the follow-up states, so it re-prefills; at 5 in parallel it queues. 4k follow-ups, inferd fast
-/ exact / TensorFold: 259 / 245 / 162 at 8 agents, 548 / 479 / 130 at 32.
+First token at 64 agents: inferd's slowest 2.0 s, every agent served from its prefix cache. 4k follow-ups, inferd fast /
+exact: 259 / 245 at 8 agents, 548 / 479 at 32 (TensorFold 1.1.7: 162 / 130).
+<!-- RELEASE: TensorFold 1.3.5 same-session rows (inferd-spark, ~09:30-10:15, 3 runs, best config per cell, exact
+     version) become the headline column; until then no public Flash-Next-vs-TensorFold Spark claim in any sentence.
+     If 1.3.5 cannot serve Flash-Next on one Spark, say so here. 1.1.7 detail kept for reference: one agent first token
+     0.16 s vs 0.31 s; at 64 agents TensorFold 1.1.7's slowest first token 583 s; it plateaus near 55 tok/s from 16
+     agents (at 16 in parallel its 0.4 GiB prompt cache cannot hold follow-up states, so it re-prefills; at 5 it queues). -->
 ᶠ Two runs so far (694, 712); the third is running. inferd fast at 64 agents uses a 20 GiB KV pool (64 sequences, 68
 snapshots, 104.7 GiB in all); a first run at an 18 GiB pool was KV-limited (265 tok/s) and is not in the median.
 ᵗ One run so far at 5 in parallel; two more are queued.
-<!-- RELEASE: complete the 64-agent fast median and the TensorFold p5 runs; confirm the TensorFold version string (1.1.7). -->
+<!-- RELEASE: complete the 64-agent fast median and the TensorFold 1.1.7 p5 runs. -->
 
 ¹ vLLM run three days before the inferd run, using the model card's own Spark recipe (64 sequences, MTP 4).
 ¹³ Same harness and checkpoint, but vLLM was measured on another DGX Spark of the same model on 28 Nov, the day before the
@@ -288,8 +293,7 @@ Splash refused 32 of 64 priming requests on the 35B at 64 x 4k. On the Studio, n
 ## 5. Single user
 
 inferd leads on prefill and first token in most cells. Single-stream decode trails oMLX and TensorFold on Flash-Next on
-the Mac Studio (7-15%; first token is 12-20% faster); on a DGX Spark it is level with TensorFold or ahead except
-decode and prefill at 64k, oMLX on Inkling (9-12%), and TensorFold on DeepSeek (4-14% on a Mac; on two Sparks TensorFold's DSpark drafter decodes several times faster
+the Mac Studio (7-15%; first token is 12-20% faster), oMLX on Inkling (9-12%), and TensorFold on DeepSeek (4-14% on a Mac; on two Sparks TensorFold's DSpark drafter decodes several times faster
 for one user and it prefills faster) and on the 27B on a Spark (39%, other weights).
 
 **inferd, one stream** (tok/s unless stated; exact unless stated; 20-28 Nov)
@@ -324,8 +328,8 @@ Same machine and harness unless marked; Δ is signed so that + means inferd is b
 | Flash-Next, Studio 256 GB (release build, same session, 29 Nov) | plain decode 2k / 16k (exact) | 105.6 / 103.2 | oMLX 0.8.4 124.0 / 120.3; TensorFold 1.3.7 without drafts 101.4 / 99.8 | -15% / -14% vs oMLX; +4% / +3% vs TensorFold |
 | | drafted decode 2k / 16k (exact, MTP) | 111.7 / 112.2 | TensorFold 1.3.7 with drafts 128.2 / 130.9; oMLX 0.8.4 (plain) 124.0 / 120.3 | -13% / -14% vs TensorFold; -10% / -7% vs oMLX |
 | | first token, 16k cold | 2.95 s (exact) / 3.00 s (fast) | oMLX 0.8.4 3.67 s; TensorFold 1.3.7 3.35 s | 20% faster than oMLX, 12% faster than TensorFold |
-| Flash-Next, DGX Spark (release build, same session, 29 Nov) | decode 2k / 16k / 64k (fast) | 79.8 / 76.5 / 69.8 | TensorFold 1.1.7 75.2 / 74.7 / 70.6 | +6% / +2% / -1% |
-| | cold prefill 2k / 16k / 64k | 2,026 / 2,298 / 1,954 | TensorFold 1.1.7 1,966 / 2,254 / 2,209 | +3% / +2% / -12% |
+| Flash-Next, DGX Spark (release build, 29 Nov) | decode 2k / 16k / 64k (fast) | 79.8 / 76.5 / 69.8 | TensorFold 1.3.5: TBD; TensorFold 1.1.7 (cluster production pin) 75.2 / 74.7 / 70.6 | TBD |
+| | cold prefill 2k / 16k / 64k | 2,026 / 2,298 / 1,954 | TensorFold 1.3.5: TBD; TensorFold 1.1.7 (cluster production pin) 1,966 / 2,254 / 2,209 | TBD |
 | 27B, M5 Pro 64 GB | prefill 2k / 16k | 529 / 449 | TensorFold 1.3.5 460 / 413 (26 Nov) | +15% / +9% |
 | | plain decode 2k / 16k | 17.1 / 16.0 | TensorFold 1.3.5 17.2 / 15.8 | level |
 | | drafted, prose 2k / 16k | 37.9 / 35.3 | TensorFold 1.3.5 43.1 / 36.5 | -12% / -3% |
@@ -424,8 +428,10 @@ Qwen3.8-27B score 42.0 and 42.0 on the 48-test and 40.5 and 40.5 on the 120-test
 
 <details><summary>Task scores against other engines</summary>
 
-Flash-Next on a DGX Spark, HLE-lite, thinking low: inferd exact 70, TensorFold 65 (B: a different session; within the
-noise above). TensorFold's 48-test equals inferd's at 46.5. No other current-release competitor quality run exists;
+<!-- RELEASE: held with the other Flash-Next-vs-TensorFold Spark claims until TensorFold 1.3.5 lands: HLE-lite thinking low,
+     inferd exact 70 vs TensorFold 65 (B, a different session, within noise); 48-test level at 46.5. Earlier 64k
+     follow-ups (26-27 Nov): Flash-Next inferd 62.2 / 232.2 / 285.3 vs TensorFold 1.3.5 77.3 / 42.5 / 19.6. -->
+No other current-release competitor quality run exists;
 older ones (all level) are in [History](#8-history).
 
 </details>
