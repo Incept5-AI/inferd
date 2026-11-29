@@ -311,14 +311,19 @@ out=$(inst $X $I --model 27b 2>&1); rc=$?
 check "install.sh: both found, no download" eval '(( rc == 0 )) && [[ ! -e $REC/hf-calls.txt ]] && has "mlx-community/Qwen3.8-27B-4bit is already on this Mac: $HM/snapshots/aaa" && has "incoai/Qwen3.8-27B-DFlash2 is already on this Mac: $Z/snapshots/z1"'
 check "... and its start line needs no flag" eval 'has "./run.sh start --model 27b" && ! has "./run.sh start --model 27b --exact"'
 out=$(inst $T/dl $I --model 27b --exact 2>&1); rc=$?
-check "install.sh --exact: only the missing drafter is downloaded, into the models directory" eval '(( rc == 0 )) && [[ $(<$REC/hf-calls.txt) == "download incoai/Qwen3.8-27B-DFlash2 --local-dir $T/dl/Qwen3.8-27B-DFlash2" ]] && has "found z-lab/Qwen3.8-27B-DFlash2"'
+check "install.sh --exact: only the missing drafter is downloaded, into the models directory" eval '(( rc == 0 )) && [[ $(<$REC/hf-calls.txt) == "download incoai/Qwen3.8-27B-DFlash2 --revision 015e795645c74b1a0eeef3b570031fb62e769bc5 --local-dir $T/dl/Qwen3.8-27B-DFlash2" ]] && has "found z-lab/Qwen3.8-27B-DFlash2"'
 rm -f $REC/hf-calls.txt
 out=$(inst $T/dl $I --model 27b --exact 2>&1); rc=$?
 check "install.sh again: nothing to download" eval '(( rc == 0 )) && [[ ! -e $REC/hf-calls.txt ]] && has "is already on this Mac: $T/dl/Qwen3.8-27B-DFlash2 (incoai/Qwen3.8-27B-DFlash2, in INFERD_MODELS)"'
 out=$(inst $T/dl $I --model 27b --download 2>&1); rc=$?
+want="download mlx-community/Qwen3.8-27B-4bit --revision b935172e4bb5dcd0543774a34748fb92422e3027 --local-dir $T/dl/Qwen3.8-27B-4bit
+download incoai/Qwen3.8-27B-DFlash2 --revision 015e795645c74b1a0eeef3b570031fb62e769bc5 --local-dir $T/dl/Qwen3.8-27B-DFlash2"
+check "install.sh --download: fetches both into the models directory" eval '(( rc == 0 )) && [[ $(<$REC/hf-calls.txt) == $want ]]'
+rm -f $REC/hf-calls.txt
+out=$(inst $T/dl INFERD_UNPINNED=1 $I --model 27b --download 2>&1); rc=$?
 want="download mlx-community/Qwen3.8-27B-4bit --local-dir $T/dl/Qwen3.8-27B-4bit
 download incoai/Qwen3.8-27B-DFlash2 --local-dir $T/dl/Qwen3.8-27B-DFlash2"
-check "install.sh --download: fetches both into the models directory" eval '(( rc == 0 )) && [[ $(<$REC/hf-calls.txt) == $want ]]'
+check "install.sh INFERD_UNPINNED=1: downloads the current main (no --revision)" eval '(( rc == 0 )) && [[ $(<$REC/hf-calls.txt) == $want ]] && has "at its current main (unpinned)"'
 out=$(inst $T/dl $I --list 2>&1); rc=$?
 check "install.sh --list" eval '(( rc == 0 )) && has "27b: $T/dl/Qwen3.8-27B-4bit" && has "27b drafter: $T/dl/Qwen3.8-27B-DFlash2" && has "27b-8bit: $L/mlx-community/Qwen3.8-27B-8bit"'
 out=$(inst $T/dl $I --list --model 27b 2>&1); rc=$?

@@ -11,6 +11,8 @@
 #                 places; tools/models.zsh). Otherwise `hf download` puts it in the models directory.
 #   --download    download into the models directory even when a copy exists elsewhere (hf download resumes or
 #                 checks what is already there)
+#                 Downloads take the pinned Hugging Face revision of each name (tools/models.zsh, docs/MODEL-REVISIONS.md);
+#                 INFERD_UNPINNED=1 takes the repository's current main instead.
 #   --exact       use only the exact repo ids (as the benchmarks do). By default an equivalent build of the same weights
 #                 already on the Mac (e.g. 27b: Qwen/ or lmstudio-community/Qwen3.8-27B-MLX-4bit; the z-lab drafter) is used,
 #                 with a note, when its config.json matches. Start with `run.sh start --exact` too.
@@ -126,7 +128,7 @@ fi
 
 # Models: a complete copy anywhere model_find looks is used where it is; otherwise hf download into MROOT
 notes() { local n; for n in $FOUND_NOTES; do say "note: $n"; done; [[ -z $FOUND_HINT ]] || say "note: found $FOUND_HINT" }
-fetch() {  # model|draft repo dir facts
+fetch() {  # model|draft repo dir facts [revision]
   if (( ! DOWNLOAD )); then
     if model_find $1; then
       notes; say "$2 is already on this Mac: $FOUND ($FOUND_WHY); no download"; return 0
@@ -136,16 +138,21 @@ fetch() {  # model|draft repo dir facts
   local hf=$VENV/bin/hf
   [[ -x $hf ]] || hf=${commands[hf]:-}
   [[ -n $hf ]] || die "$VENV/bin/hf is missing (it comes with huggingface_hub): pip install huggingface_hub"
-  say "downloading $2 into $3 (resumes if interrupted; run ./install.sh again)"
+  local rev=${5:-} revarg=()
+  [[ ${INFERD_UNPINNED:-0} == 1 ]] && rev=
+  [[ -n $rev ]] && revarg=(--revision $rev)
+  local what="at revision ${rev[1,8]}"
+  [[ -n $rev ]] || what="at its current main (unpinned)"
+  say "downloading $2 $what into $3 (resumes if interrupted; run ./install.sh again)"
   mkdir -p -- "$3" || die "cannot create $3"
-  "$hf" download "$2" --local-dir "$3" || die "hf download $2 failed"
+  "$hf" download "$2" $revarg --local-dir "$3" || die "hf download $2${rev:+ --revision $rev} failed"
   ckpt_check $3 $4 || die "$3 is not a complete $2 after the download: $REPLY"
 }
 for m in $models; do
   model_info $m
   (( ram >= MI_MIN_GB )) || say "warning: $m needs a Mac with at least $MI_MIN_GB GB of memory; this one has $ram GB"
-  fetch model $MI_REPO $MROOT/$MI_DIR "$MI_FACTS"
-  [[ -n $MI_DRAFT_REPO ]] && fetch draft $MI_DRAFT_REPO $MROOT/$MI_DRAFT_DIR "$MI_DRAFT_FACTS"
+  fetch model $MI_REPO $MROOT/$MI_DIR "$MI_FACTS" "$MI_REV"
+  [[ -n $MI_DRAFT_REPO ]] && fetch draft $MI_DRAFT_REPO $MROOT/$MI_DRAFT_DIR "$MI_DRAFT_FACTS" "$MI_DRAFT_REV"
 done
 
 # What next

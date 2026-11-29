@@ -1,12 +1,14 @@
 # The named models of `install.sh --model` and `run.sh start --model`, and where to find them (sourced by both; zsh).
-#   model_info NAME   sets MI_REPO, MI_DIR (under INFERD_MODELS, default ~/models), MI_DRAFT_REPO / MI_DRAFT_DIR (empty:
-#                     no separate drafter), MI_MTP (1: the checkpoint's own MTP head drafts) and MI_MIN_GB (the smallest
+#   model_info NAME   sets MI_REPO, MI_DIR (under INFERD_MODELS, default ~/models), MI_REV (the pinned Hugging Face
+#                     revision install.sh downloads; docs/MODEL-REVISIONS.md), MI_DRAFT_REPO / MI_DRAFT_DIR / MI_DRAFT_REV
+#                     (empty: no separate drafter), MI_MTP (1: the checkpoint's own MTP head drafts) and MI_MIN_GB (the smallest
 #                     Mac it runs on); MI_FACTS / MI_DRAFT_FACTS (what config.json must say, below) and MI_EQUIV /
 #                     MI_DRAFT_EQUIV (known equivalent builds). Returns 1 for a name it does not know.
 #   model_find model|draft   after model_info: the first complete, matching copy, in this order:
 #                     1. $INFERD_MODELS/<dir> (where install.sh downloads; default ~/models)
 #                     2. the Hugging Face cache ($HF_HUB_CACHE, else $HF_HOME/hub, else ~/.cache/huggingface/hub):
-#                        models--<org>--<name>/snapshots/<rev>, the snapshot refs/main points to, else the newest complete
+#                        models--<org>--<name>/snapshots/<rev>: the pinned revision (MI_REV) when it is there, then the
+#                        snapshot refs/main points to, else the newest complete
 #                     3. LM Studio: $LMSTUDIO_MODELS/<org>/<name> (default ~/.lmstudio/models), then the older
 #                        ~/.cache/lm-studio/models/<org>/<name>
 #                     It sets FOUND (the directory, empty if none), FOUND_WHY (which copy and why), FOUND_NOTES (the
@@ -22,18 +24,24 @@
 # sha256 for model.safetensors and the same config.json).
 INFERD_MODEL_NAMES=(27b 27b-8bit flash-next)
 model_info() {
+  # Revisions: Hugging Face `main` on 29 Nov 2026 (docs/MODEL-REVISIONS.md). install.sh downloads exactly these;
+  # INFERD_UNPINNED=1 takes the repo's current main instead.
   MI_DRAFT_REPO=incoai/Qwen3.8-27B-DFlash2 MI_DRAFT_DIR=Qwen3.8-27B-DFlash2 MI_MTP=0
+  MI_DRAFT_REV=015e795645c74b1a0eeef3b570031fb62e769bc5
   MI_DRAFT_FACTS="DFlash2DraftModel 5 5120 - -" MI_DRAFT_EQUIV=(z-lab/Qwen3.8-27B-DFlash2)
   case $1 in
     27b)        MI_REPO=mlx-community/Qwen3.8-27B-4bit MI_DIR=Qwen3.8-27B-4bit MI_MIN_GB=32
+                MI_REV=b935172e4bb5dcd0543774a34748fb92422e3027
                 MI_FACTS="Qwen3_5ForConditionalGeneration 64 5120 4 64"
                 MI_EQUIV=(lmstudio-community/Qwen3.8-27B-MLX-4bit Qwen/Qwen3.8-27B-MLX-4bit) ;;
     27b-8bit)   MI_REPO=mlx-community/Qwen3.8-27B-8bit MI_DIR=Qwen3.8-27B-8bit MI_MIN_GB=64
+                MI_REV=1159008f24a3f97d7afd366fcfee9a79f3bd2b94
                 MI_FACTS="Qwen3_5ForConditionalGeneration 64 5120 8 64"
                 MI_EQUIV=(lmstudio-community/Qwen3.8-27B-MLX-8bit Qwen/Qwen3.8-27B-MLX-8bit) ;;
     flash-next) MI_REPO=Jundot/Qwen3.8-Flash-Next-oQ4e-mtp MI_DIR=Qwen3.8-Flash-Next-oQ4e-mtp MI_MIN_GB=256
+                MI_REV=b1fed839da5132038abb0e09ebf626064b7f8e21
                 MI_FACTS="Qwen4ExpForConditionalGeneration 48 2560 4 64" MI_EQUIV=()
-                MI_DRAFT_REPO= MI_DRAFT_DIR= MI_DRAFT_FACTS= MI_DRAFT_EQUIV=() MI_MTP=1 ;;
+                MI_DRAFT_REPO= MI_DRAFT_DIR= MI_DRAFT_REV= MI_DRAFT_FACTS= MI_DRAFT_EQUIV=() MI_MTP=1 ;;
     *) return 1 ;;
   esac
 }
@@ -220,17 +228,19 @@ lmstudio_dirs() {
   local a=${LMSTUDIO_MODELS:-$HOME/.lmstudio/models} b=$HOME/.cache/lm-studio/models
   print -r -- $a; [[ ${b:A} == ${a:A} ]] || print -r -- $b
 }
-# model_candidates REPO DIRNAME: "dir<TAB>where" lines, in search order (directories that exist)
+# model_candidates REPO DIRNAME [REV]: "dir<TAB>where" lines, in search order (directories that exist)
 model_candidates() {
-  local repo=$1 dn=$2 hub=$(hf_hub_dir) h s ref l
+  local repo=$1 dn=$2 rev=${3:-} hub=$(hf_hub_dir) h s ref l
   [[ -d ${INFERD_MODELS:-$HOME/models}/$dn ]] && print -r -- "${INFERD_MODELS:-$HOME/models}/$dn	in INFERD_MODELS"
   h=$hub/models--${repo//\//--}
   if [[ -d $h/snapshots ]]; then
     ref=
-    [[ -f $h/refs/main ]] && ref=$(<$h/refs/main) && [[ -d $h/snapshots/$ref ]] &&
+    [[ -n $rev && -d $h/snapshots/$rev ]] &&
+      print -r -- "$h/snapshots/$rev	in the Hugging Face cache (the pinned revision ${rev[1,8]})"
+    [[ -f $h/refs/main ]] && ref=$(<$h/refs/main) && [[ -d $h/snapshots/$ref && $ref != $rev ]] &&
       print -r -- "$h/snapshots/$ref	in the Hugging Face cache (the snapshot refs/main points to)"
     for s in $h/snapshots/*(N/om); do  # newest first
-      [[ ${s:t} == $ref ]] || print -r -- "$s	in the Hugging Face cache (snapshot ${s:t})"
+      [[ ${s:t} == $ref || ${s:t} == $rev ]] || print -r -- "$s	in the Hugging Face cache (snapshot ${s:t})"
     done
   fi
   for l in ${(f)"$(lmstudio_dirs)"}; do
@@ -238,9 +248,9 @@ model_candidates() {
   done
 }
 model_find() {  # model|draft
-  local repo dn facts equiv=() r d why c seen=()
-  if [[ $1 == draft ]]; then repo=$MI_DRAFT_REPO dn=$MI_DRAFT_DIR facts=$MI_DRAFT_FACTS equiv=($MI_DRAFT_EQUIV)
-  else repo=$MI_REPO dn=$MI_DIR facts=$MI_FACTS equiv=($MI_EQUIV)
+  local repo dn rev facts equiv=() r d why c seen=()
+  if [[ $1 == draft ]]; then repo=$MI_DRAFT_REPO dn=$MI_DRAFT_DIR rev=$MI_DRAFT_REV facts=$MI_DRAFT_FACTS equiv=($MI_DRAFT_EQUIV)
+  else repo=$MI_REPO dn=$MI_DIR rev=$MI_REV facts=$MI_FACTS equiv=($MI_EQUIV)
   fi
   FOUND= FOUND_WHY= FOUND_NOTES=() FOUND_HINT=
   for r in $repo $equiv; do
@@ -252,7 +262,7 @@ model_find() {  # model|draft
       done
       continue
     fi
-    for c in ${(f)"$(model_candidates $r $([[ $r == $repo ]] && print -r -- $dn || print -r -- ${r:t}))"}; do
+    for c in ${(f)"$(if [[ $r == $repo ]]; then model_candidates $r $dn $rev; else model_candidates $r ${r:t}; fi)"}; do
       d=${c%%	*} why=${c#*	}
       (( ${seen[(Ie)${d:A}]} )) && continue
       seen+=(${d:A})
