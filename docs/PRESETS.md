@@ -41,7 +41,8 @@ which tokens are acceptable. Under `exact`:
   token for token except at near-tie positions (logit gaps under 0.5), which the release gate checks on every machine;
   byte-exact row invariance for the dense 27B is opt-in, not the default. Flash-Next (MTP) and Qwen3.6-35B-A3B can also
   differ at near-tie positions.
-- Spark: Qwen3.8-27B, Qwen3.6-35B-A3B and Inkling 2 Mini. Flash-Next with drafting can differ at near-ties.
+- Spark engine: Qwen3.8-27B, Qwen3.6-35B-A3B and Inkling 2 Mini are byte-identical with and without drafting (the
+  Spark engine's own measured guarantee). Flash-Next with drafting can differ at near-ties.
 - Any model under `fast` can differ from undrafted decoding at near-tie positions.
 
 **What "exact" does not promise:** bit-identical text across different batch sizes for every model. Inkling 2 Mini,
