@@ -97,7 +97,7 @@ preset). Dates are the competitor runs.
 | Flash-Next | TensorFold 1.3.5 (26 Nov) | **74.8** | 153.8 | 161.5 | 88.3 | 73.3 | 61.3 |
 | Flash-Next | vLLM, model-card Spark recipe, MTP 4 (24 Nov) (B)¹ | 52.4 | 185.1 | 39.4 | 63.1 | 61.5 | 58.1 |
 | 27B | **inferd** (release build, fast, 29 Nov) | 35.6 | **208** | **338** | **472** | – | **571** |
-| 27B | vLLM 0.34, NVFP4 + DFlash2 (25 Nov) (B)¹² | **43** | 132 | 166 | 182 | – | 57 |
+| 27B | vLLM 0.34, NVFP4 + DFlash2 (25 Nov) (B)¹⁴ | **43** | 132 | 166 | 182 | – | 57 |
 | 27B | TensorFold 1.3.4, MLX 4-bit + DFlash2 (23 Nov) (B)² | 43.1 | 81.4 | 79.8 | 80.0 | 58.5 | 47.1 |
 | Inkling 2 Mini, drafted | **inferd** | **44.9** | **146.0** | **210.6** | **274.2** | **335.0** | **363.6** |
 | Inkling 2 Mini, drafted | vLLM nightly + DSpark (27 Nov) | 37.3 | 123.3 | 173.9 | 245.6 | 293.6 | 305.3 |
@@ -108,7 +108,7 @@ preset). Dates are the competitor runs.
 <!-- RELEASE: TensorFold same-session rows (3 runs per cell) from inferd-spark ~06:00 replace TBD. Earlier TensorFold
      (28 Nov, 16 in parallel): 110.9 / 109.9 / 102.7 at 8 / 16 / 32, 108.9 at 64; not to be quoted as class A. -->
 
-| Qwen3.6-35B-A3B vs vLLM 0.32.0 (B)⁸ | 8 | 16 | 32 | 64 |
+| Qwen3.6-35B-A3B vs vLLM 0.32.0 (B)¹³ | 8 | 16 | 32 | 64 |
 |---|---:|---:|---:|---:|
 | inferd fast, 16k (release build, 29 Nov) | **360.9** | **508** | **696** | **905** |
 | inferd exact, 16k (release build, 29 Nov) | **296.5** | **415** | **525** | **646** |
@@ -129,9 +129,9 @@ at high agent counts (TensorFold 246 s on Flash-Next at 64, 121.8 s median on De
 cached tokens for the 35B and re-prefills each follow-up).
 
 ¹ vLLM run three days before the inferd run, using the model card's own Spark recipe (64 sequences, MTP 4).
-¹² Same harness and checkpoint, but vLLM ran on another DGX Spark in an earlier session (25 Nov).
-⁸ Same harness and checkpoint, but vLLM was measured on another DGX Spark of the same model on 28 Nov, the day before the
+¹³ Same harness and checkpoint, but vLLM was measured on another DGX Spark of the same model on 28 Nov, the day before the
 inferd release-build runs.
+¹⁴ Same harness and checkpoint, but vLLM ran on another DGX Spark in an earlier session (25 Nov).
 ² TensorFold cannot load the NVFP4 checkpoint; it ran the MLX 4-bit weights, a different checkpoint.
 
 </details>
@@ -292,9 +292,9 @@ Same machine and harness unless marked; Δ is signed so that + means inferd is b
 | | plain decode 2k / 16k | 17.1 / 16.0 | TensorFold 1.3.5 17.2 / 15.8 | level |
 | | drafted, prose 2k / 16k | 37.9 / 35.3 | TensorFold 1.3.5 43.1 / 36.5 | -12% / -3% |
 | | drafted, code 2k / 16k | 66.7 / 62.2 | TensorFold 1.3.5 65.0 / 71.3 | +3% / -13% |
-| 27B, DGX Spark | decode 2k | 49.8 (fast, release build) | TensorFold 1.3.5 81.1 (B)⁷; vLLM 0.34 43.1 (B)¹² | -39% / +16% |
-| 35B, DGX Spark (release build) | decode 2k / 16k / 64k (fast) | 137.1 / 129.3 / 106.5 | vLLM 0.32.0 MTP 114 (1k) / 107 (16k) / 100 (60k) (B)⁸ | +6% to +21% |
-| | cold prefill 16k / 64k (fast) | 5,982 / 4,282 | vLLM 0.32.0 6,937 (16k) / 4,530 (60k) (B)⁸ | -14% / -5% |
+| 27B, DGX Spark | decode 2k | 49.8 (fast, release build) | TensorFold 1.3.5 81.1 (B)⁷; vLLM 0.34 43.1 (B)¹⁴ | -39% / +16% |
+| 35B, DGX Spark (release build) | decode 2k / 16k / 64k (fast) | 137.1 / 129.3 / 106.5 | vLLM 0.32.0 MTP 114 (1k) / 107 (16k) / 100 (60k) (B)¹³ | +6% to +21% |
+| | cold prefill 16k / 64k (fast) | 5,982 / 4,282 | vLLM 0.32.0 6,937 (16k) / 4,530 (60k) (B)¹³ | -14% / -5% |
 | | cached 16k follow-up, first token | 0.11 s | vLLM 0.32.0 0.64 s | +83% |
 | Inkling, M5 Pro 64 GB | plain decode prose 2k / 16k | 35.5 / 32.1 | oMLX 0.8.4 38.8 / 36.5; TensorFold 1.3.7 22.4 / 11.6; mlx-vlm 0.8.1 27.2 / 25.5 (28 Nov) | -9% / -12% vs oMLX |
 | | plain decode code 2k / 16k | 35.4 / 32.2 | oMLX 0.8.4 39.2 / 36.0; TensorFold 1.3.7 22.3 / 11.6; mlx-vlm 27.2 / 25.2 | -10% / -11% vs oMLX |
@@ -330,22 +330,22 @@ Same machine and harness unless marked; Δ is signed so that + means inferd is b
 
 ## 6. Quality
 
-**Fidelity.** KL divergence (lower is better) against a full-precision reference. KL values compare only within one
-panel: each panel has its own reference, token set and estimator.
+**Fidelity.** KL divergence (lower is better) against a reference run named in each panel. KL values compare only
+within one panel: each panel has its own reference, token set and estimator.
 
 | Panel (reference, positions) | Machine | inferd | Reference floor |
 |---|---|---|---|
 | Qwen3.8-27B, MLX 4-bit, vs the bf16 release (12,282 positions, full KL) | M5 Pro 64 GB | exact 0.0475, fast 0.0477 | mlx-lm 0.32.0 on the same weights 0.0476 |
 | Qwen3.8-27B, MLX 8-bit, same panel | M5 Pro 64 GB | exact 0.00147, fast 0.00146 | mlx-lm 0.00135 (Metal vs CUDA bf16 noise: 0.00104) |
-| Qwen3.8-27B, NVFP4, same positions, top-100 estimator | DGX Spark | exact 0.0147, fast 0.0279 | |
+| Qwen3.8-27B, NVFP4, vs the bf16 release, same positions, top-100 estimator | DGX Spark | exact 0.0147, fast 0.0279 | |
 | Flash-Next, oQ4e, vs the bf16 release (12,282 positions) | Studio 256 GB | exact 0.1193, fast 0.1189 | mlx-vlm 0.7.8 on the same weights 0.1181 |
 | Flash-Next, FP4-Local, top-100 estimator | DGX Spark | exact 0.1030, fast 0.1061 | |
 | Qwen3.6-35B-A3B 4-bit vs an fp32 oracle (12 x 2,560 tokens) | Studio 256 GB | decode 0.0066, 8-row verify 0.0069, 8-bit KV 0.0078, prefill chunks 0.0092 | mlx_lm bf16 0.0098 |
 | Qwen3.8-27B 4-bit, served follow-up resume vs an fp32 oracle | M5 Pro 64 GB | exact 0.00525 (fast 0.0052-0.0086 over 5 schedules) | mlx_lm bf16 0.00531 |
 | Qwen3.8-27B UD-Q4_K_M GGUF: inferd logits vs llama.cpp's own (top-20 KL) | M5 Pro 64 GB | `--quant a8` 0.00066 (20/20 top-1 agree); `--quant a4` 0.039 | |
-| Inkling 2 Mini vs fp32 (1,400 decode sets) | DGX Spark | exact 0.0024, fast 0.0038-0.0046 | transformers bf16 0.0026 |
-| Qwen3.6-35B-A3B NLL on 2 x 3,000 tokens (prose / code) | DGX Spark | exact 2.599 / 1.123 | transformers, a bf16 run of the same NVFP4 weights: 2.603 / 1.128 |
-| DeepSeek V4.1 Flash vs the exllamav3 reconstruction (256 tokens) | 2 x DGX Spark | 0.0049 (top-1 248/256) | |
+| Inkling 2 Mini vs an fp32 reference on the same weights (native checkpoint, 1,400 decode sets) | DGX Spark | exact 0.0024, fast 0.0038-0.0046 | transformers bf16 on the same weights 0.0026 |
+| Qwen3.6-35B-A3B NLL on 2 x 3,000 tokens (prose / code): matches a transformers reference on the same NVFP4 weights | DGX Spark | exact 2.599 / 1.123 | transformers reference on the same NVFP4 weights 2.603 / 1.128 |
+| DeepSeek V4.1 Flash vs a reference on the same EXL3 weights (exllamav3 reconstruction, 256 tokens) | 2 x DGX Spark | 0.0049 (top-1 248/256) | |
 
 On the Mac, inferd sits on the floor set by the checkpoint in every panel; most of Flash-Next's KL is the 4-bit
 checkpoint itself, whatever the engine. On the 35B every inferd path is closer to the fp32 oracle than mlx_lm in bf16.
