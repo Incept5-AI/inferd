@@ -50,12 +50,14 @@ Priming every agent's 16k context takes about 225 s at 64 agents and 620-640 s a
 The earlier records were single runs or one evening's series. The release build is not slower than the build before
 it: on the 512 GB Studio, an interleaved A/B at 64 x 16k (fast, fresh server per run, 192/192 answers each) measured
 the release build at 1,628.5 / 1,635.8 (mean 1,632.2) against the previous build's 1,618.9 / 1,627.6 (mean 1,623.3).
-The 256 GB Studio's release means above were taken on that box tonight and run about 5% lower than the 512 GB box.
+The 256 GB Studio's release means above were taken on that box tonight and run about 5% lower than the 512 GB box; the
+same interleaved A/B on the 256 GB Studio itself gave 1,546.1 ± 3.3 (release) vs 1,557.1 ± 21.7 (previous build), within
+noise. The difference from the 28 Nov figures is that box running lower tonight, not the code.
 No competitor bar is shown because no engine we tested completed a run at these sizes: on the
 27B at 64 x 16k on the same Studio, TensorFold 1.3.2, Splash 1.7.0 and oMLX 0.8.2 all failed to prime (one run, 21 Nov;
 [section 3](#3-agents-on-macs)).
-<!-- RELEASE: Flash-Next 8 / 16 / 32 x 16k vs oMLX 0.8.4 and TensorFold 1.3.7 (relbench, same box, 3 reps, ~10:30)
-     fill the Studio competitor concurrency rows in section 3. -->
+Against other engines on the same Studio at 8-32 agents, see [section 3](#3-agents-on-macs): 2.7-5.7x oMLX 0.8.4,
+2.5-4.3x TensorFold 1.3.7.
 
 ## 2. Agents on a DGX Spark
 
@@ -235,8 +237,11 @@ agents; this release does it for the Qwen family (Qwen3.8-27B, Flash-Next, Qwen3
 | Mac Studio M5 Ultra 512 GB | Hy4-flash | 16 x 16k | 129.8 | – | |
 | Mac Studio M5 Ultra 512 GB | DeepSeek V4.1 Flash | 8 / 16 x 16k | 139.7 / 155.4 | – | |
 
-Flash-Next on the Mac Studio is in [section 4](#4-capacity). 8 primed streams at once on the Mac Studio M5 Ultra 256 GB
-(`ctxbench`, aggregate decode, exact with MTP drafts, 28 Nov): 372.6 tok/s at 2k and 371.1 at 16k.
+**Qwen3.8-Flash-Next on one Mac Studio M5 Ultra 256 GB, 8 / 16 / 32 agents x 16k** (release build, `quick64.py`
+unmodified, 3 rounds x 512 tokens, mean ± sd of 3 fresh-server runs, every answer checked, 0 errors, 29 Nov; inferd fast,
+MTP K2): **694.4 ± 5.8 / 987.3 ± 12.9 / 1,318.9 ± 11.7** tok/s, with all 32 agents decoding at once at 32. Round 3 alone:
+888 / 1,232 / 1,547. Competitors in the same session: below. Larger sizes are in [section 1](#1-many-agents-on-one-mac-studio)
+and [section 4](#4-capacity).
 
 <details><summary>Other engines on the same Mac minis (Splash, oMLX, llama.cpp, mlx-lm)</summary>
 
@@ -273,6 +278,26 @@ Inkling against llama.cpp b12632 (B: llama.cpp ran a requantized IQ4_NL GGUF, ot
 </details>
 
 <details><summary>Other engines on the same Mac Studio (TensorFold, oMLX, Splash, mlx-lm)</summary>
+
+**Flash-Next, agents at once** (Mac Studio M5 Ultra 256 GB, same box and session, `quick64.py` unmodified, N x 16k,
+3 rounds x 512 tokens, mean ± sd of 3 fresh-server runs each, every answer checked, 0 errors, 29 Nov; aggregate including
+round 1, round 3 alone in brackets):
+
+| Agents x 16k | inferd 0.5 release, fast | oMLX 0.8.4 | TensorFold 1.3.7 (default drafts) |
+|---|---:|---:|---:|
+| 8 | **694.4** ± 5.8 [888] | 257.5 ± 0.8 [251] | 274.4 ± 3.9 [266]ᵐ |
+| 16 | **987.3** ± 12.9 [1,232] | 301.1 ± 3.3 [285] | 228.4 ± 5.8 [214] |
+| 32 | **1,318.9** ± 11.7 [1,547] | 232.9 ± 0.9 [277]ᵒ | does not start |
+
+inferd vs oMLX: 2.7x / 3.3x / 5.7x at 8 / 16 / 32; vs TensorFold: 2.5x / 4.3x at 8 / 16. Round-3 first token at 8
+agents: inferd 0.53 s, oMLX 2.17 s, TensorFold 6.75 s; at 32: inferd 1.87 s, oMLX 10.3 s. TensorFold 1.3.7 does not
+start 32 parallel 16k sessions on a 256 GB Studio (its sessions and prompt cache exceed its 70%-of-memory load limit).
+Settings: oMLX 0.8.4 (mlx 0.32.5) `--max-concurrent-requests N`; TensorFold 1.3.7 `--no-thinking`, temperature 0,
+default drafts, `--parallel N --context 73728`; inferd `INFERD_PRESET=fast`, MTP K2, `PREFILL_PRIO=N`.
+ᵐ TensorFold never had all 8 agents decoding at once (its peak was as low as 2).
+ᵒ 288/288 answers correct; at most 29 of 32 agents decoding at once.
+<!-- RELEASE: relbench's last TensorFold attempt at 32 (--context 18432 --prompt-cache-gib 4) may land; replace
+     "does not start" if it runs. inferd's column header says "0.5 release": set the real version. -->
 
 **Flash-Next, primed streams, aggregate decode** (Mac Studio M5 Ultra 256 GB, `ctxbench`, 28 Nov; inferd exact):
 
