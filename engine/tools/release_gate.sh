@@ -62,9 +62,13 @@ step "host: weights" ./build/weights_test
 step "host: GEMM route table = the pre-P12 routing" ./build/route_test
 step "gpu: speculative sampler = the sampling contract" ./build/spec_sample_test
 step "gpu: sorted-MoE chain (moe_sort, moe_gather, gathered qmm routed on this GPU) = fp64" ./build/gqmm_test
-for t in test_hardening test_structured test_tools test_stream test_image_decode test_vision_feature_cache test_vision test_vision_source_cache test_served_name test_gguf_view; do
+for t in test_hardening test_structured test_tools test_stream test_image_decode test_vision_feature_cache test_vision test_served_name test_gguf_view; do
   step "front end: $t" zsh -c "cd frontend && $PY $t.py"
 done
+# The vision feature cache's pre-decode reuse against this checkpoint's own processor (Qwen3-VL-tower checkpoints;
+# others skip; weights are not loaded).
+step "front end: test_vision_source_cache (warm image hits = cold, with the real processor)" \
+  zsh -c "cd frontend && TOKENIZERS=${(q)M} $PY test_vision_source_cache.py"
 # The thinking switch against this checkpoint's own chat template (IDEAS #95; the miniature families run in every case).
 step "front end: test_template (thinking off / on / history / efforts = the template's render)" \
   zsh -c "cd frontend && TOKENIZERS=${(q)M} $PY test_template.py"

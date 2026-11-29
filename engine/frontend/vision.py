@@ -146,6 +146,28 @@ def has_images(messages):
                for m in messages)
 
 
+class _GridReuse:
+    """Stands in for a processor's image_processor during one prepare(): runs the real one on the decoded images only
+    and returns, in prompt order, their grids with the cached grids of the reused images."""
+
+    def __init__(self, real, images, records, prepared):
+        self._real, self._images, self._records, self._prepared, self.calls = real, images, records, prepared, 0
+
+    def __getattr__(self, name):  # merge_size, patch_size, ... from the real processor
+        return getattr(self._real, name)
+
+    def __call__(self, *args, images=None, **kwargs):
+        self.calls += 1
+        grids = [r.grid if r is not None else None for r in self._records]
+        result = {}
+        if self._prepared:
+            result = dict(self._real(images=[self._images[i] for i in self._prepared], **kwargs))
+            for i, g in zip(self._prepared, result["image_grid_thw"], strict=True):
+                grids[i] = g
+        result["image_grid_thw"] = np.asarray(grids, dtype=np.int64)
+        return result
+
+
 class Vision:
     def __init__(self, model_dir):
         raw = json.load(open(f"{model_dir}/config.json"))
@@ -192,36 +214,25 @@ class Vision:
         return np.array(feats.view(mx.uint16)).astype("<u2", copy=False)
 
     def _tokenize_with_cached_grids(self, text, images, records, prepared):
-        """Use Qwen's normal text tokenization with the original image grids."""
+        """The processor's own text expansion with cached grids for reused images. Both processors this runs with
+        (mlx_vlm's Qwen3VLProcessor, which AutoProcessor resolves to under the pinned mlx-vlm, and transformers' own)
+        get the grids from `self.image_processor(...)`, so that call is the hook: the real image processor runs on the
+        images that need it, and a reused image's 1x1 placeholder never reaches it."""
         proc = copy(self.proc)
-        # The layout step expects an image at each position. A reused image's
-        # placeholder never reaches the image processor.
         placeholder = Image.new("RGB", (1, 1))
         inputs = [img if img is not None else placeholder for img in images]
-
-        def process_missing(_images, **kwargs):
-            grids = [record.grid if record is not None else None for record in records]
-            result = {}
-            if prepared:
-                result = dict(self.proc.image_processor([images[i] for i in prepared], **kwargs))
-                for i, grid in zip(prepared, result["image_grid_thw"], strict=True):
-                    grids[i] = grid
-            result["image_grid_thw"] = np.asarray(grids, dtype=np.int64)
-            replacements = [proc.replace_image_token(result, i, **kwargs) for i in range(len(grids))]
-            return result, replacements
-
-        proc._process_images = process_missing
-        return proc(text=[text], images=inputs, return_tensors="np")
+        proc.image_processor = _GridReuse(self.proc.image_processor, images, records, prepared)
+        enc = proc(text=[text], images=inputs, return_tensors="np")
+        if proc.image_processor.calls != 1:  # a processor that bypasses image_processor: never trust its grids
+            raise RuntimeError(f"image processor hook ran {proc.image_processor.calls} times, expected 1")
+        return enc
 
     def prepare(self, messages, tools=None, **template_kw):
         """OpenAI chat messages with image parts -> (tokens, embeds bytes, mrope flat list, rope_delta)."""
         images, sources, records, msgs, budget = [], [], [], [], Budget()
-        # Use the Qwen3VL image hook only. Other processors keep their original preprocessing.
-        cls = type(self.proc)
-        reuse = (self.feature_cache.max_bytes > 0
-                 and cls.__module__ == "transformers.models.qwen3_vl.processing_qwen3_vl"
-                 and cls.__name__ == "Qwen3VLProcessor"
-                 and callable(getattr(self.proc, "_process_images", None)))
+        # Byte-identical images skip decode and resize through the processor's image_processor call
+        # (_tokenize_with_cached_grids), which mlx_vlm's and transformers' Qwen3-VL processors both make.
+        reuse = self.feature_cache.max_bytes > 0 and callable(getattr(self.proc, "image_processor", None))
         for m in messages:
             c = m.get("content")
             if isinstance(c, list):

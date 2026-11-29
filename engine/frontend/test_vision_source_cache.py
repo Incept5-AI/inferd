@@ -126,6 +126,55 @@ class SourceCacheTest(unittest.TestCase):
         self.assertEqual(again, previous)
 
 
+class _StubTower:
+    def __init__(self, *_):
+        pass
+
+    def load_weights(self, _):
+        pass
+
+    def parameters(self):
+        return []
+
+
+@unittest.skipUnless(os.environ.get("TOKENIZERS"), "TOKENIZERS=<Qwen3.5/3.8 checkpoint dir> runs the real processor")
+class RealProcessorTest(unittest.TestCase):
+    """The checkpoint's own processor (AutoProcessor: mlx_vlm's Qwen3VLProcessor under the pinned versions), weights
+    not loaded: a warm byte-identical hit must skip decoding and give the same tokens, grids and positions."""
+
+    def setUp(self):
+        import json
+        raw = json.load(open(os.path.join(os.environ["TOKENIZERS"], "config.json")))
+        if raw.get("model_type") not in vision.QWEN_TYPES or not raw.get("vision_config"):
+            self.skipTest(f"{raw.get('model_type')}: not a Qwen3-VL-tower checkpoint")
+        with patch.object(vision.qvis, "VisionModel", _StubTower), patch.object(vision.glob, "glob", return_value=[]):
+            self.v = vision.Vision(os.environ["TOKENIZERS"])
+        self.v.feature_cache = vision.VisionFeatureCache(1 << 30)
+        self.v._encode_images = lambda pixels, grid: np.asarray(pixels)[:, :2].astype("<u2")[::4]
+        env = patch.dict(os.environ, {"INFERD_IMAGE_DECODE": "inline"})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def test_warm_hits_match_cold_with_the_real_processor(self):
+        def shot(value, size):
+            buffer = io.BytesIO()
+            Image.new("RGB", size, (value, 40, 90)).save(buffer, "PNG")
+            return {"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode()}}
+        a, b, c = shot(1, (640, 480)), shot(2, (320, 200)), shot(3, (500, 900))
+        cold = self.v.prepare(prompt([a, b]))
+        self.assertEqual(self.v.prepare(prompt([a, b])), cold)
+        with patch.object(vision.image_decode, "decode", wraps=vision.image_decode.decode) as decode:
+            warm = self.v.prepare(prompt([a, b]))
+            self.assertEqual(decode.call_count, 0)
+            mixed = self.v.prepare(prompt([a, c, b]))
+            self.assertEqual(decode.call_count, 1)
+        self.assertEqual(warm, cold)
+        fresh = vision.Vision.prepare.__get__(self.v)
+        self.v.feature_cache = vision.VisionFeatureCache(0)
+        self.assertEqual(fresh(prompt([a, c, b]))[0], mixed[0])  # tokens (grids, content keys)
+        self.assertEqual(fresh(prompt([a, c, b]))[2:], mixed[2:])  # M-RoPE positions
+
+
 if __name__ == "__main__":
     mx.set_default_device(mx.cpu)
     unittest.main()

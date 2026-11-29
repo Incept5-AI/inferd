@@ -69,16 +69,13 @@ class VisionFeatureCache:
                 missing[key] = index
 
         if missing:
+            # One tower call per image: an image's rows then depend on that image alone, so a cached image and a
+            # fresh one are the same bytes whatever else the request carries (a joint call's GEMM shapes, and with
+            # them the low bits, depend on the other images' patch counts).
             indices = list(missing.values())
-            if indices == prepared:
-                encoded = run_tower(pixels, grid[indices])
-            else:
-                # Pixels are packed in contiguous per-image rows. The tower
-                # attends within each image, with independent positions.
-                offsets = list(accumulate(map(int, available), initial=0))
-                chunks = {i: pixels[offsets[j]:offsets[j + 1]] for j, i in enumerate(prepared)}
-                selected = np.concatenate([chunks[i] for i in indices])
-                encoded = run_tower(selected, grid[indices])
+            offsets = list(accumulate(map(int, available), initial=0))
+            chunks = {i: pixels[offsets[j]:offsets[j + 1]] for j, i in enumerate(prepared)}
+            encoded = np.concatenate([run_tower(chunks[i], grid[[i]]) for i in indices])
             feature_counts = [int(patch_counts[i]) // merge for i in indices]
             if encoded.ndim != 2 or encoded.shape[1] == 0 or len(encoded) != sum(feature_counts):
                 raise ValueError("vision feature rows do not match the image grids")
