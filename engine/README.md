@@ -96,7 +96,8 @@ it) and reports `finish_reason: "stop"`, streaming or not.
 The front end keeps up to 256 MiB of recent vision embeddings in RAM per loaded vision tower. A repeat of the
 same decoded pixels reuses these embeddings. For the Qwen3VL processor, repeated image bytes also reuse their
 verified image grid before image decode or resize. Raw bytes and decoded pixels use the same request budgets.
-Set `INFERD_VISION_FEATURE_CACHE_MIB=0` to disable, or set a different size in MiB.
+Set `INFERD_VISION_FEATURE_CACHE_MIB=0` to disable, or set a different size in MiB (256 MiB is about 25k image tokens
+on the 27B, 51k on Flash-Next).
 Logs go to `~/inference/logs/` (`INFERD_LOGS`). `run.sh` requires `MODEL`, checks its arguments and the build, uses
 `PY` (default `python3`), and on a restart stops only the processes it started on that port (pid files; SIGTERM, up
 to `STOP_WAIT`=60 s, then SIGKILL; `run.sh stop PORT` does that alone).
@@ -106,7 +107,9 @@ to `STOP_WAIT`=60 s, then SIGKILL; `run.sh stop PORT` does that alone).
 **Trust model: one trusted local user.** Anyone who can reach the HTTP port, or the engine's Unix socket, can run
 generations and create, offload or delete *any* context or session: context and session names are not ownership,
 and there are no per-user namespaces, quotas or authorization. The front end binds `127.0.0.1` by default, which
-still admits every local process. Do not present inferd as a multi-tenant service.
+still admits every local process. Do not present inferd as a multi-tenant service. Caches are shared too: a prefix-cache
+or vision-cache hit is visible in response timing, so any client can tell whether an image or a prompt prefix was sent
+recently by someone else.
 
 - `INFERD_API_KEY=<secret>`: every endpoint (`/health` included) requires `Authorization: Bearer <secret>`. It is
   **required** (the front end refuses to start without one of 16+ characters) when `--host` (`INFERD_HOST=` for `run.sh`)

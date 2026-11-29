@@ -469,27 +469,28 @@ output. Not re-run on the M4 Pro or the M6.
 ### Reuse vision embeddings across chat turns (2026-11-26, updated 2026-11-27)
 
 Agent clients can resend the same screenshots with every turn. A per-tower LRU stores BF16 image embeddings
-under the existing pixel and preprocessing identity. For the Qwen3VL processor, the cache also indexes verified
-image file bytes and retains each image grid. A byte-identical hit skips decoding, resizing and the tower.
-Repacked images follow the regular path and can still hit by decoded pixels. Image count, byte and pixel
-limits apply to hits. The source index follows feature eviction and the cache is in RAM.
+under the existing pixel and preprocessing identity, and indexes verified image file bytes with each image's grid, so
+a byte-identical hit skips decoding, resizing and the tower (contributed in PR #8; the reuse hook sits on the
+processor's `image_processor` call, which both mlx_vlm's and transformers' Qwen3-VL processors make). Repacked images
+follow the regular path and can still hit by decoded pixels. Image count, byte and pixel limits apply to hits. With
+the cache on, every missing image is encoded in its own tower call, so a cached image's embedding equals a fresh one
+whatever request first encoded it; `INFERD_VISION_FEATURE_CACHE_MIB=0` keeps the earlier joint call exactly.
 
-A side-by-side HTTP test used the Inferd Control patches for inferd v0.4.5 and the same native engine on a
-Mac Studio M5 Ultra (30 CPU cores, 64 GPU cores, 256 GB unified memory). Qwen3.8-Flash-Next-oQ4e-mtp, 1 GiB
-vision LRU, single request, generated PNG screenshots at 640×480 to 1920×1080, at most eight generated tokens.
-The baseline already cached vision features. Both sides ran the tower zero times on all of the measured warm
-requests. Table values are median frontend image preparation over three repeats on each side.
+Front-end image preparation (`Vision.prepare`, tower on the GPU, no engine), Mac mini-class M6, Qwen3.8-27B 4-bit
+tower, synthetic PNG screenshots 640x480 to 1920x1080, warm = median of 3 identical repeats:
 
-| Warm images | Input tokens | Feature cache (s) | With lookup before decode (s) | Reduction |
-| ---: | ---: | ---: | ---: | ---: |
-| 19 | 17,938 | 1.5002 | 0.0619 | 95.9% |
-| 47 | 41,474 | 3.7495 | 0.1093 | 97.1% |
+| Warm images (tokens) | 0.5.0 (no cache) | cache, 256 MiB (default) | cache, 1 GiB |
+| ---: | ---: | ---: | ---: |
+| 1 (361) | 0.290 s | 0.002 s | 0.005 s |
+| 19 (17,566) | 31.6 s | 0.039 s | 0.038 s |
+| 47 (45,462) | 70.9 s | 28.6 s (cache too small) | 0.118 s |
+| 19 + 1 new | 25.2 s | 0.86 s | 0.87 s |
 
-In the mixed case, 19 cached images were reused and one new image was encoded. A repacked PNG reused the
-same pixels' features via the fallback. A malformed file returned HTTP 400 and the following request recovered.
-The first cold seed after restart finished image preparation and hit the HTTP client deadline waiting for a
-reply. The warm measurements resumed against the populated image cache and exclude that cold request.
-
-Run `test_vision_source_cache.py` from `engine/frontend` to reproduce the deterministic 19/47-image regressions
-without weights. The tests verify identical tokens, embeddings and positions, no decoder/resize/tower calls
-on warm hits, ordered mixed batches and resource limits. See [issue #7](https://github.com/Incept5-AI/inferd/issues/7).
+Capacity: 256 MiB holds about 25k image tokens on the 27B (10 KiB a token) and about 51k on Flash-Next; raise
+`INFERD_VISION_FEATURE_CACHE_MIB` for larger image sets (it is host RAM, which on a Mac is the same memory as the GPU's).
+Served, 27B on a 32 GB M6 (temperature 0, 7 single- and multi-image requests): the generated text equals 0.5.0's on
+every request; single-image requests are bit-identical in their logprobs, and multi-image requests differ from 0.5.0's
+joint tower call in the low bits (both full precision; the same class as batch shape in `exact`, PRESETS.md).
+`test_vision_source_cache.py` (in `engine/frontend`) reproduces the 19 / 47-image cases without weights; with
+`TOKENIZERS=<checkpoint>` it also runs against the checkpoint's real processor. See
+[issue #7](https://github.com/Incept5-AI/inferd/issues/7).
