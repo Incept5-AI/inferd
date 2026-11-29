@@ -159,7 +159,8 @@ print(reply.choices[0].message.content)
 
 | Machine | Model | Agents x context | exact tok/s | fast tok/s |
 |---|---|---|---:|---:|
-| Mac Studio M5 Ultra | Qwen3.8-Flash-Next | 160 x 16k | TBD | TBD |
+| Mac Studio M5 Ultra 256 GB | Qwen3.8-Flash-Next | 160 x 16k | does not fit (bf16 KV) | 1,750 (legacy preset 1,825) |
+| Mac Studio M5 Ultra 256 GB | Qwen3.8-Flash-Next | 64 x 16k | 1,508 | 1,560 |
 | Mac mini M5 Pro 64 GB | Inkling 2 Mini | 32 x 16k | TBD | TBD |
 | Mac mini M6 32 GB | Qwen3.8-27B | 16 x 16k | TBD | TBD |
 | DGX Spark x 2 | DeepSeek V4.1 Flash | TBD | TBD | n/a |

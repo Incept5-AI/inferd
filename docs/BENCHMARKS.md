@@ -264,7 +264,7 @@ Splash refused 32 of 64 priming requests on the 35B at 64 x 4k. On the Studio, n
 ## 5. Single user
 
 inferd leads on prefill and first token in most cells. Single-stream decode trails oMLX and TensorFold on Flash-Next
-(13-16%), oMLX on Inkling (9-12%), and TensorFold on DeepSeek (4-14% on a Mac; on two Sparks TensorFold's DSpark drafter decodes several times faster
+(7-15%; first token is 12-20% faster), oMLX on Inkling (9-12%), and TensorFold on DeepSeek (4-14% on a Mac; on two Sparks TensorFold's DSpark drafter decodes several times faster
 for one user and it prefills faster) and on the 27B on a Spark (39%, other weights).
 
 **inferd, one stream** (tok/s unless stated; exact unless stated; 20-28 Nov)
