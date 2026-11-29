@@ -59,18 +59,18 @@ No competitor bar is shown because no engine we tested completed a run at these 
 
 On one DGX Spark, inferd's aggregate keeps rising to 64-128 agents because follow-up turns are served from its prefix
 cache. vLLM re-prefills or queues follow-ups; on the 27B and the 35B its totals stop rising or fall from 16-32 agents,
-and on Inkling vLLM stays within 12-21% of inferd. TensorFold comparisons on the Spark are in the fold-out.
+and on Inkling inferd's release build is 38-61% ahead of vLLM nightly from 8 agents (vLLM measured 27 Nov, B). TensorFold comparisons on the Spark are in the fold-out.
 
 **inferd, 16k follow-up turns, aggregate tok/s by number of agents** (DGX Spark, `conc.py`, 25-28 Nov)
 
 | Model | Preset | 1 | 8 | 16 | 32 | 48 | 64 | Release run |
 |---|---|---:|---:|---:|---:|---:|---:|---|
-| Qwen3.8-Flash-Next (MTP) | fast | 74.1 | 223 | 344 | 507 | – | 703ᶠ | release build, 3 runs, 29 Nov |
+| Qwen3.8-Flash-Next (MTP) | fast | 74.1 | 223 | 344 | 507 | – | 712ᶠ | release build, 3 runs, 29 Nov |
 | Qwen3.8-Flash-Next (MTP) | exact | 73.9 | 234 | 307 | 442 | – | does not fit | release build, 3 runs, 29 Nov |
 | Qwen3.8-27B (DFlash2) | fast | 35-49ᵖ | 208 | 338 | 472 | – | 571 | release build, 3 runs, 29 Nov |
 | Qwen3.8-27B (DFlash2) | exact | 34-48ᵖ | 140 | 193 | 265 | – | does not fit | release build, 3 runs, 29 Nov |
-| Inkling 2 Mini (DSpark drafts) | fast | 44.9 | 146.0 | 210.6 | 274.2 | 335.0 | 363.6 | TBD <!-- RELEASE: r311 --> |
-| Inkling 2 Mini (DSpark drafts) | exact | 38.7 | 92.5 | 111.3 | 141.4 | 158.8 | 172.3 | TBD <!-- RELEASE: r311 --> |
+| Inkling 2 Mini (DSpark drafts) | fast | 53.0 | 185 | 258 | 340 | – | 492 | release build, 3 runs, 29 Nov |
+| Inkling 2 Mini (DSpark drafts) | exact | 51.1 | 106 | 137 | 164 | – | 212 | release build, 3 runs, 29 Nov |
 | DeepSeek V4.1 Flash, 2 x DGX Spark | one preset | – | 85.0 | 132.3 | 188.8 | 192.4 | not run | release build, 3 runs, 29 Nov |
 
 **Qwen3.6-35B-A3B (MTP), release build**, one DGX Spark, 16k follow-up turns, aggregate tok/s, median of 3 runs
@@ -91,6 +91,11 @@ file tools that were not offered; coherent and on task, counted as passes); rang
 197-209 / 311-341 / 455-486 / 571-592. A single agent runs at 35-49 tok/s depending on how draftable the reply is
 (DFlash2; not a regression: per-run draft acceptance 4.5 vs 6.0 tokens a cycle). Exact does not fit 64 x 16k (bf16 KV and an fp32 recurrent state). 4k follow-ups, fast / exact: 268 / 201 at
 8 agents, 569 / 387 at 32. Device memory: fast 83.6 GiB (64 sequences), exact 79.4 GiB (32).
+Inkling 2 Mini release build (16k follow-ups are 17,474 Inkling tokens): ranges at 1 / 8 / 16 / 32 / 64 agents, fast
+41-58 / 169-190 / 250-277 / 323-361 / 478-518, exact 51-55 / 101-114 / 136-144 / 160-167 / 209-219; median first token
+at 64 agents 2.0 s (fast) / 2.8 s (exact), with about 17,474 tokens per turn from the cache. 4k, fast / exact: 190 / 132
+at 8 agents, 443 / 236 at 32. Device memory: fast 61.4 GiB (24 GiB KV, 64 sequences), exact 88.7 GiB (42 GiB KV).
+Inkling often answers follow-ups in on-topic prose without code; those replies are counted as passes.
 First tokens: Flash-Next 1.6 s at 64 agents; 27B 3.1 s median at 64 (release build), with about 16,364 tokens of each
 turn served from the cache; 35B 0.18-2.4 s; DeepSeek 0.63-1.49 s (release
 build). DeepSeek at 64k follow-ups (release build): 18.0 / 31.5 / 49.0 / 79.5 tok/s at 1 / 2 / 4 / 8 agents, first token
@@ -111,9 +116,9 @@ preset). Dates are the competitor runs.
 | 27B | **inferd** (release build, fast, 29 Nov) | 35-49ᵖ | **208** | **338** | **472** | – | **571** |
 | 27B | vLLM 0.34, NVFP4 + DFlash2 (25 Nov) (B)¹⁴ | 43 (one run, within inferd's range)ᵖ | 132 | 166 | 182 | – | 57 |
 | 27B | TensorFold 1.3.4, MLX 4-bit + DFlash2 (23 Nov) (B)² | 43.1 | 81.4 | 79.8 | 80.0 | 58.5 | 47.1 |
-| Inkling 2 Mini, drafted | **inferd** | **44.9** | **146.0** | **210.6** | **274.2** | **335.0** | **363.6** |
-| Inkling 2 Mini, drafted | vLLM nightly + DSpark (27 Nov) | 37.3 | 123.3 | 173.9 | 245.6 | 293.6 | 305.3 |
-| Inkling 2 Mini, plain | inferd | 38.2 | 102.5 | 127.4 | 153.3 | 181.5 | 199.2 |
+| Inkling 2 Mini, drafted | **inferd** (release build, fast, 29 Nov) | **53.0** | **185** | **258** | **340** | – | **492** |
+| Inkling 2 Mini, drafted | vLLM nightly + DSpark (27 Nov) (B)¹⁵ | 37.3 | 123.3 | 173.9 | 245.6 | 293.6 | 305.3 |
+| Inkling 2 Mini, plain | inferd (earlier build, 26 Nov) | 38.2 | 102.5 | 127.4 | 153.3 | 181.5 | 199.2 |
 | Inkling 2 Mini, plain | vLLM nightly (26 Nov) | 32.8 | 86.5 | 112.9 | 150.0 | 173.5 | 188.1 |
 | DeepSeek, 2 x Spark | inferd (release build, 29 Nov) | – | 85.0 | 132.3 | 188.8 | 192.4 | not run |
 | DeepSeek, 2 x Spark | TensorFold production image, same session (29 Nov) | – | TBD | TBD | TBD | TBD | TBD |
@@ -133,7 +138,7 @@ First token at 64 agents x 16k: inferd 1.16 s (fast) / 1.48 s (exact), vLLM 21 s
 64k follow-ups, 1 / 8 / 16 agents (earlier builds, 26-27 Nov): 27B 42.8 / 124.6 / 192.4 vs vLLM 0.34 32.2 / 105.6 / 128.5; Inkling 36.8 / 115.3 / 148.4 vs vLLM nightly 39.9 / 93.7 /
 115.6.
 
-Where inferd trails: one Inkling agent at 64k (vLLM -8%),
+Where inferd trails: one Inkling agent at 64k (vLLM -8%; earlier build, 27 Nov),
 <!-- RELEASE: Flash-Next vs TensorFold on the Spark held until TensorFold 1.3.5's same-session rows land. -->
 and DeepSeek at 8 agents and below, where TensorFold's DSpark drafter pays and inferd has no DeepSeek drafter on the
 Spark yet (inferd leads from 16 agents). The competitors' first tokens reach 11-246 s
@@ -153,7 +158,7 @@ tok/s:
 | 8 | 223 [214-247] | 234 [224-235] | TBD | 123 (5)ᵗ |
 | 16 | 344 [316-350] | 307 [304-310] | TBD | 56 (5)ᵗ; 54 at 16 |
 | 32 | 507 [492-514] | 442 [436-443] | TBD | 54 (16) |
-| 64 | 703ᶠ | does not fit | TBD | 54.6 (16) |
+| 64 | 712ᶠ | does not fit | TBD | 54.6 (16) |
 
 First token at 64 agents: inferd's slowest 2.0 s, every agent served from its prefix cache. 4k follow-ups, inferd fast /
 exact: 259 / 245 at 8 agents, 548 / 479 at 32 (TensorFold 1.1.7: 162 / 130).
@@ -162,15 +167,16 @@ exact: 259 / 245 at 8 agents, 548 / 479 at 32 (TensorFold 1.1.7: 162 / 130).
      If 1.3.5 cannot serve Flash-Next on one Spark, say so here. 1.1.7 detail kept for reference: one agent first token
      0.16 s vs 0.31 s; at 64 agents TensorFold 1.1.7's slowest first token 583 s; it plateaus near 55 tok/s from 16
      agents (at 16 in parallel its 0.4 GiB prompt cache cannot hold follow-up states, so it re-prefills; at 5 it queues). -->
-ᶠ Two runs so far (694, 712); the third is running. inferd fast at 64 agents uses a 20 GiB KV pool (64 sequences, 68
-snapshots, 104.7 GiB in all); a first run at an 18 GiB pool was KV-limited (265 tok/s) and is not in the median.
+ᶠ Runs 694 / 712 / 715. inferd fast at 64 agents uses a 20 GiB KV pool (64 sequences, 68 snapshots, 104.7 GiB in
+all); an earlier run at an 18 GiB pool was KV-limited (265 tok/s) and is not in the median.
 ᵗ One run so far at 5 in parallel; two more are queued.
-<!-- RELEASE: complete the 64-agent fast median and the TensorFold 1.1.7 p5 runs. -->
+<!-- RELEASE: complete the TensorFold 1.1.7 p5 runs. -->
 
 ¹ vLLM run three days before the inferd run, using the model card's own Spark recipe (64 sequences, MTP 4).
 ¹³ Same harness and checkpoint, but vLLM was measured on another DGX Spark of the same model on 28 Nov, the day before the
 inferd release-build runs.
 ¹⁴ Same harness and checkpoint, but vLLM ran on another DGX Spark in an earlier session (25 Nov).
+¹⁵ Same harness and checkpoint, vLLM measured two days before the inferd release-build runs (27 Nov).
 ᵖ A single 27B agent runs at 35-49 tok/s depending on how draftable the reply is (DFlash2): replies that list dense
 code strings accept ~4.5 drafted tokens a cycle, structured code ~6.0. vLLM's 43 is a single run inside that range.
 <!-- RELEASE: replace the ᵖ cells with the 8-run medians (inferd-spark); keep no "vLLM leads at 1 agent" wording. -->
@@ -308,7 +314,7 @@ for one user and it prefills faster) and on the 27B on a Spark (39%, other weigh
 | Qwen3.6-35B-A3B | DGX Spark (release build) | fast / exact: 5,569 / 4,790 (2k), 5,982 / 5,022 (16k), 4,282 / 3,606 (64k) | | MTP, 2,048-token reply, fast / exact: 137.1 / 134.5 (2k), 129.3 / 123.6 (16k), 106.5 / 96.6 (64k) | 29 Nov, 3 runs |
 | Inkling 2 Mini | Mac mini M5 Pro 64 GB | 1,597 (2k) / 1,432 (16k) | prose 35.5 / 32.1, code 35.4 / 32.2 | DSpark: code 63.1 / 46.3, prose 16k 31.7 | TBD <!-- RELEASE: r302 --> |
 | Inkling 2 Mini | Mac mini M6 32 GB | 855 (16k) | 23.4 at 2k (fast 25.0) | | TBD <!-- RELEASE: r299 --> |
-| Inkling 2 Mini (fast) | DGX Spark | 2,477 (2k) / 2,643 (16k) | | DSpark 55.7 / 51.6 | TBD <!-- RELEASE: r311 --> |
+| Inkling 2 Mini | DGX Spark (release build) | fast / exact: 2,513 / 2,060 (2k), 2,658 / 2,422 (16k), 1,909 / 1,780 (64k) | | DSpark, fast / exact: 74.3 / 65.8 (2k), 59.7 / 53.6 (16k), 48.0 / 40.8 (64k) | 29 Nov, 3 runs |
 | GLM-5.3-Flash | Mac Studio M5 Ultra 512 GB | 1,561 / 1,640 / 1,514 (4k / 16k / 64k) | 69.4 / 68.9 | no drafter | |
 | GLM-5.3 | Mac Studio M5 Ultra 512 GB | 800 / 766 / 698 (4k / 16k / 64k) | 27.0 (16k) | MTP 35.7 | |
 | Hy4-flash | Mac Studio M5 Ultra 512 GB | 1,915 (2k) / 1,705 (16k) | 53.4 (16k) / 51.9 (64k) | | |
@@ -343,7 +349,7 @@ Same machine and harness unless marked; Δ is signed so that + means inferd is b
 | | prefill 2k / 16k | 1,597 / 1,432 | oMLX 0.8.4 1,746 / 1,550; TensorFold 1.3.7 363 / 324; mlx-vlm 894 / 840 | -9% / -8% vs oMLX |
 | | drafted code 2k / code 16k / prose 16k | 63.1 / 46.3 / 31.7 | oMLX 0.8.4 MTP 58.6 / 44.9 / 33.3 | +8% / +3% / -5% |
 | Inkling, M6 32 GB | decode 2k / prefill 16k | 23.4 / 855 | mlx-lm with Inkling support 22.5 / 602 (B)⁸ | +4% / +42% |
-| Inkling, DGX Spark | drafted decode 2k / 16k | 55.7 / 51.6 | vLLM nightly + DSpark 56.9 / 48.9 (27 Nov) | -2% / +6% |
+| Inkling, DGX Spark | drafted decode 2k / 16k (fast, release build) | 74.3 / 59.7 | vLLM nightly + DSpark 56.9 / 48.9 (27 Nov) (B)¹⁵ | +31% / +22% |
 | | cold prefill 2k / 16k | 2,477 / 2,643 | vLLM nightly 2,105 / 1,819 | +18% / +45% |
 | GLM-5.3-Flash, Studio 512 GB | prefill 4k / 16k / 64k | 1,561 / 1,527 / 1,514 | TensorFold 1.3.5 922 / 917 / 908 (26 Nov); 1.3.3 1,395 / 1,365 / 1,350 | +69% / +67% / +67% |
 | | prefill 16k, oQ4e-mtp weights | 1,503 | TensorFold 1.3.5 1,456 (1.3.3: 2,105 on 22 Nov) | +3% |
