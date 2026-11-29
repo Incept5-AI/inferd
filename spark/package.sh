@@ -45,6 +45,7 @@ done
 cp -p engine/run.sh engine/stop.sh engine/run_ep1.sh engine/run_ds1.sh engine/run_emb.sh engine/stop_emb.sh $D/engine/
 (cd engine && find frontend -name '*.py' -not -path '*/__pycache__/*' | cpio -pdm --quiet $D/engine)
 cp -p data/fn_draft_vocab48k.txt $D/data/
+[ -f data/ds_meta.bin ] && cp -p data/ds_meta.bin $D/data/  # DeepSeek's Engram hashing tables (tools/ds_meta.py)
 cp -p tools/ds_meta.py tools/vision_test.py tools/conv_fp8pc.py $D/tools/
 cp -p third_party/nccl/lib/libnccl.so.2 $D/third_party/nccl/lib/
 cp -p third_party/nccl/LICENSE.txt $D/third_party/nccl/ 2>/dev/null || die "third_party/nccl/LICENSE.txt missing (fetch_deps.sh)"
@@ -64,6 +65,13 @@ if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then dirty=$(git status 
 } > $D/BUILD-INFO
 
 # Self-containment: no sources, NCCL resolves from the tarball, nothing points back at this checkout
+# Every data/<file> a run script reads at start is in the tarball (ALLOW_MISSING="data/x ..." for a file the docs say is
+# generated at first start)
+for f in $(cat $D/engine/run.sh $D/engine/run_ds1.sh $D/engine/run_ep1.sh $D/engine/run_emb.sh | grep -o 'data/[A-Za-z0-9_.-]*' | sort -u); do
+  [ -f "$D/$f" ] && continue
+  case " ${ALLOW_MISSING:-} " in *" $f "*) echo "package.sh: note: $f not in the tarball (ALLOW_MISSING)";; *)
+    die "$f is missing from the tarball: a run script needs it at start (build it, e.g. python3 tools/ds_meta.py <DS_RELEASE dir> data/ds_meta.bin, or ALLOW_MISSING=$f)";; esac
+done
 srcs=$(find $D -name '*.cu' -o -name '*.cuh' -o -name '*.h' -o -name '*.cpp' | head -1)
 [ -z "$srcs" ] || die "sources in the staging directory: $srcs"
 for b in fn_inferd ds_inferd; do
