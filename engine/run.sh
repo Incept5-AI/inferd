@@ -638,7 +638,7 @@ int_in max_ctx "$MAXCTX" 256 16777216
 (( GGUF || ${mmiss:-0} )) || [[ -d $MODEL && -f $MODEL/config.json ]] || need "MODEL=$MODEL is not a checkpoint directory (no config.json)${mhint:-}"
 # --quant converts bf16 weights (a bf16 / Hugging Face / GGUF source). An MLX checkpoint that is already quantised
 # (config.json "quantization": {...}, as mlx_lm / mlx_vlm write it) failed at load ("scales/biases are not [N, K/g]",
-# lane gguf051 29 Nov): refuse it before anything starts.
+# 29 Nov 2026): refuse it before anything starts.
 if [[ ${LOAD_QUANT:-0} != 0 ]] && (( ! GGUF )) && [[ -f $MODEL/config.json ]] &&
    grep -q -E '"quantization": *\{' $MODEL/config.json; then
   qb=$(grep -o -E '"bits": *[0-9]+' $MODEL/config.json | head -1 | grep -o -E '[0-9]+$')
@@ -681,7 +681,7 @@ if (( GGUF )); then
   FEMODEL=$("${gv[@]}") || die "cannot serve $GGUF_SRC (frontend/gguf_view.py, above)"
   # RESIDENCY=1 (an MTLResidencySet over every buffer) for every GGUF start unless set: weights dequantised from a GGUF
   # compress well, and near a full machine macOS compressed them whenever Metal unwired a buffer and decompressed them
-  # on every step (lane gguf051, studio-256, 27B Q8_0 at bf16, 219.4 of 224.0 GiB: ~3.5M compressions / 5 s, warm-up
+  # on every step (29 Nov 2026, 256 GB Mac Studio, 27B Q8_0 at bf16, 219.4 of 224.0 GiB: ~3.5M compressions / 5 s, warm-up
   # 126 s, 58 tokens in 524 s; with RESIDENCY=1 2.3 s and 10 s). Same bits; real bf16 weights do not compress.
   [[ -n ${RESIDENCY:-} ]] || export RESIDENCY=1
   # Without --quant (LOAD_QUANT), the engine dequantises every tensor to bf16; where the KV pool is sized automatically

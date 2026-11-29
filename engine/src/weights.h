@@ -32,7 +32,7 @@ struct Checkpoint {
   json::Value& config;
 
   // quant: the LOAD_QUANT bits for this checkpoint; -1 (default) = the knob. The DFlash2 drafter passes 0: it
-  // quantises its own bf16 linears (load_qlinear_bf16_q8), so LOAD_QUANT on it failed the load (lane gguf051).
+  // quantises its own bf16 linears (load_qlinear_bf16_q8), so LOAD_QUANT on it failed the load (0.5.0).
   explicit Checkpoint(const std::string& d, const formats::NameMap& m = formats::NameMap::mlx(), int quant = -1)
       : src(open(d, m, quant)), dir(src->dir), nocache(src->nocache), t(src->t), config(src->cfg) {}
   // The source for a directory: the safetensors index as it is (today's path: an MLX checkpoint and no LOAD_QUANT),
