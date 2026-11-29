@@ -1,21 +1,41 @@
 # inferd
 
-**A native inference engine for Apple Silicon, built for many AI agents at once.** C++, Objective-C++ and Metal,
-written from scratch in October–November 2026, with no MLX runtime in the token path. One model, many concurrent
+**A native inference engine for Apple Silicon and NVIDIA DGX Spark, built for many AI agents at once.** C++,
+Objective-C++ and Metal on the Mac, C++ and CUDA on the Spark, written from scratch in October–November 2026, with no
+MLX or PyTorch runtime in the token path. One model, many concurrent
 agents with long contexts: continuous batching, speculative decoding for every agent, an 8-bit paged KV cache, a
 prefix cache that hands one agent's context to the next, an SSD tier for contexts that do not fit in memory, and an
 API that lets the agent framework decide what the cache keeps.
 
 inferd is young, experimental software. It leads where agents pile up on one Mac; other engines are still faster for a
 single stream, and it was built on the shoulders of the projects listed under [Acknowledgements](#acknowledgements).
-Primary model: **Qwen3.8-27B** (4-bit) with the **incoai Qwen3.8-27B-DFlash2** drafter.
+Models: **Qwen3.8-27B**, **Qwen3.8-Flash-Next**, **Inkling 2 Mini**, **Qwen3.6-35B-A3B**, and on two Sparks
+**DeepSeek V4.1 Flash**; the full list per platform is in [docs/MODELS.md](docs/MODELS.md).
 
 **Website: [inferd.incept5.ai](https://inferd.incept5.ai)**: what it is in plain language, the measurements as charts,
 and getting started.
 
 <p align="center"><img src="docs/img/overview-fleet.svg" alt="Total tok/s with 1-128 agents on 16k contexts on one Mac Studio: Qwen3.8-Flash-Next and Qwen3.8-27B" width="720"></p>
 
+## What's new in <!-- RELEASE: version -->
+
+- **NVIDIA DGX Spark support**: a CUDA engine for the GB10 with the same OpenAI API, prebuilt downloads, Qwen3.8-27B,
+  Flash-Next (one or two Sparks), Inkling 2 Mini, Qwen3.6-35B-A3B, DeepSeek V4.1 Flash on two Sparks, and Qwen3
+  embeddings. [docs/SPARK.md](docs/SPARK.md)
+- **New models on the Mac**: Inkling 2 Mini (with its DSpark drafter, from a 32 GB Mac mini), Qwen3.6-35B-A3B, GLM-5.3,
+  Gemma-4, Muse Glimmer. [docs/MODELS.md](docs/MODELS.md)
+- **Two presets**: `exact` (the default: the checkpoint's own numerics; drafting never changes the output) and `fast`
+  (8-bit KV and other measured approximations for more agents per GB). [docs/PRESETS.md](docs/PRESETS.md)
+- **Load what you have**: Hugging Face bf16 and llama.cpp GGUF checkpoints load natively, `--quant a8|a4` quantises at
+  load with MLX's exact rule, and `run.sh plan` tells you before you start what fits and how long it takes.
+  [docs/LOADING.md](docs/LOADING.md)
+- **Audio input** (Gemma-4 12B unified) beside images. [docs/MEDIA.md](docs/MEDIA.md)
+- One engine for every Mac model under a common scheduler, with the multi-agent features of 0.4 (continuous batching,
+  prefix cache with state snapshots, SSD tier, saved contexts) for all of them. [docs/SERVING.md](docs/SERVING.md)
+
 ## Getting started
+
+**On a DGX Spark:** see [docs/SPARK.md](docs/SPARK.md). **On a Mac:**
 
 Up and running in four steps (click a step to open it). You need a Mac with Apple Silicon on macOS 27 or 26, and Python 3.12; Qwen3.8-27B with
 its drafter runs from 32 GB. The same steps, with a client example in 14 languages, are on
@@ -130,86 +150,23 @@ print(reply.choices[0].message.content)
 
 </details>
 
-## Where it stands (5 November 2026, release 0.4.1; the engine is 0.4.0's)
+## Benchmarks
 
-**64 agents at once on one Mac Studio: 849 tok/s on Qwen3.8-27B, 1,331–1,346 tok/s on Qwen3.8-Flash-Next**, every agent
-on its own 16k context; the slowest agent's first token comes within 2 s on Flash-Next and 3.7 s on the 27B. And on a Mac mini, a fleet of agents doing real
-work keeps going at 13–19 completed turns a minute on a 27-billion-parameter model.
+<!-- RELEASE: headline numbers from tonight's release bench (same box, same harness, every answer checked, >= 3 runs),
+     one table per platform: Mac mini M6 / M5 Pro (Qwen3.8-27B, Inkling 2 Mini), Mac Studio (Flash-Next 64 / 160 agents),
+     DGX Spark (Flash-Next, DeepSeek V4.1 on two Sparks, 27B, Inkling, 35B). Both presets. Competitor rows only inside
+     <details> fold-outs, labelled by source class (same box & harness / competitor-published). -->
 
-Every number below is measured: same weights and drafter for every engine, same machine, same harness. Methodology,
-every table and the raw file behind each number: [docs/RESULTS.md](docs/RESULTS.md).
+| Machine | Model | Agents x context | exact tok/s | fast tok/s |
+|---|---|---|---:|---:|
+| Mac Studio M5 Ultra | Qwen3.8-Flash-Next | 160 x 16k | TBD | TBD |
+| Mac mini M5 Pro 64 GB | Inkling 2 Mini | 32 x 16k | TBD | TBD |
+| Mac mini M6 32 GB | Qwen3.8-27B | 16 x 16k | TBD | TBD |
+| DGX Spark x 2 | DeepSeek V4.1 Flash | TBD | TBD | n/a |
+| DGX Spark | Qwen3.8-Flash-Next | TBD | TBD | TBD |
 
-### On a Mac mini
-
-| Mac mini | What it does | inferd |
-|---|---|---:|
-| M6, 32 GB | Qwen3.8-27B + drafter, an agent fleet on 8k contexts (64-agent pool), completed turns per minute | **13.3–14.0** |
-| M6, 32 GB | Qwen3.5-9B, 16 agents taking turns on 16k contexts, total tok/s | **164** (8-bit: 117) |
-| M6, 32 GB | 27B agents launched from a saved context / resumed after other work: first token | **2.3 s / 0.4 s** |
-| M5 Pro, 64 GB | Qwen3.8-27B agent fleet, turns per minute, on 16k / 32k contexts | **18.2–19.0 / 14.4–15.7** |
-| M5 Pro, 64 GB | Qwen3.6-35B-A3B (MoE) agent fleet, turns per minute | **81–93** |
-| M5 Pro, 64 GB | 35B, 32 agents taking turns on 4k / 16k contexts, total tok/s | **610 / 467** |
-| M5 Pro, 64 GB | 27B on 32k contexts, 16 agents: the slowest agent's first token | **5.8–7.5 s** |
-| M5 Pro, 64 GB | agents resumed after unrelated load (35B / 27B): first token | **0.14 s / 0.25 s** |
-| M4 Pro, 64 GB | 27B, one agent, 8k prompt: first token (with the opt-in Neural Engine split, `ANE_UNITS=26`) | **42.8 s** (0.3.0: 64.2 s) |
-
-<details><summary><b>How the minis compare with other engines</b> (Splash 1.5, TensorFold 1.2.2, mlx_lm)</summary>
-
-| Mac mini | Workload | inferd | Other engine |
-|---|---|---:|---:|
-| M6, 32 GB | 27B agent fleet on 8k, turns per minute (back to back) | **13.3–13.5** | Splash 1.5: 8.8–8.9; TensorFold 1.2.2 cannot load the 27B on 32 GB |
-| M6, 32 GB | 9B, 16 agents on 16k, total tok/s | **164** (8-bit 117) | TensorFold 1.2.2: 23 (8-bit 8.7) |
-| M6, 32 GB | 27B, 8 / 16 agents on 16k, total tok/s (4-bit KV, `KV4=1`; main, 5 Nov) | **95** / 85 | Splash 1.5: 86 / 89 |
-| M5 Pro, 64 GB | 27B agent fleet, 16k / 32k, turns per minute (back to back) | **18.2–19.0 / 14.4–15.7** | Splash 1.5: 11.4–12.0 / 10.2–10.4 |
-| M5 Pro, 64 GB | 35B agent fleet, turns per minute (back to back) | **81–93** | Splash 1.5: 78–79 |
-| M5 Pro, 64 GB | 9B agent fleet, 32 agents, turns per minute (4-bit / 8-bit) | **57.4 / 46.9** | TensorFold 1.2.2: 7.7 / 3.0 |
-| M5 Pro, 64 GB | 16 forked agents relaunched / 8 resumed after unrelated load: first token | **2.1 s / 0.25 s** | TensorFold 1.2.2 (disk cache): 195 s / 15.4 s |
-| M4 Pro, 64 GB | 27B, one agent, 8k prompt: first token | **42.8 s** | mlx_lm: ~63 s |
-
-Where others lead on the minis: Splash is faster for one agent and for 4–8 agents taking turns on the M5 Pro and M6
-(e.g. the 35B at 16k with 4 agents, 315 vs 237 tok/s on the M5 Pro), and for the 35B on the 32 GB M6 at 16k. Splash reads
-one cold prompt sooner on the M5 Pro and M6. On M1–M4 GPUs leave the drafter off for the 35B from 4 agents
-(`--draft none`).
-
-</details>
-
-### On a Mac Studio (M5 Ultra, 256 GB)
-
-| What it does | inferd |
-|---|---:|
-| Qwen3.8-27B, 64 agents taking turns on 16k contexts, total tok/s, slowest first token (32 agents: 722 tok/s) | **849**, 3.4–3.7 s |
-| Qwen3.8-Flash-Next, 64 agents on 16k contexts, total tok/s, slowest first token (v0.4.0, 3 trials) | **1,331–1,346**, 1.8–1.9 s |
-| Qwen3.6-35B-A3B (MoE), 32 agents on 16k contexts, total tok/s, slowest first token | **1,079**, 1.7 s |
-| Qwen3.8-27B agent fleet, 64 in flight, completed turns per minute | **95.3** |
-| 32 agents on 64k contexts: the last agent's first token | **3.3–3.4 s** |
-| One agent saves a 33.5k-token context, 31 more start from it: median first token / all 31 done | **0.72 s / 15.3 s** |
-| 32 agents forked from a 25k context, relaunched after 1.4M tokens of unrelated work: first token | **1.03 s** |
-
-Check it on your own Mac: [examples/agents-at-once](examples/agents-at-once/) runs 64 (or 100, or 128) agents at once in
-about 5 minutes, checks every agent's answer, and with any watt meter reports tokens per joule. On our Studio: 64 / 100 / 128
-agents, every answer right, 1,326 / 1,457 / 1,487 tok/s at about 300 W at the wall, 4.4–5.1 tokens per joule.
-
-<details><summary><b>How the Studio compares with other engines</b> (Splash 1.5, TensorFold 1.2.2)</summary>
-
-| Workload | inferd | Other engine |
-|---|---:|---:|
-| 27B, 32 agents on 16k contexts, total tok/s | **722** | Splash 1.5: levels off at ~369 |
-| 27B agent fleet on 8k, 8 / 32 / 64 in flight, turns per minute | **80 / 89 / 95** | Splash 1.5: 49 / 50 / 50 (32 of 128 turns refused at 64) |
-| 35B, 32 agents on 16k, total tok/s | **1,079** | Splash 1.5: 598 |
-| 32 agents on 64k: the last agent's first token | **3.3–3.4 s** | Splash 1.5: 48.9 s |
-| 8 Qwen3.8-27B agents start at once (14k prompts, 6,400 tokens out): all done | **125.6 s** | TensorFold 1.2.2: 177.6 s |
-| 16 agents arriving at random, 2k–16k prompts: all done | **78.7 s** | TensorFold 1.2.2: 116.8 s |
-
-Where others lead on the Studio: one agent on its own (Splash, TensorFold and mlx-serve decode a single stream faster),
-and Flash-Next with 1–4 agents starting together (TensorFold 1.2.2 finishes sooner; level at 5, 105.9 vs 104.6 s; with 16 arriving at random the two are
-level on total time and TensorFold's p95 first token is lower, 9.2 vs 13.7 s). The MacBook Pro M3 Max (external tester):
-16 agents at 32k, the last agent's first token 28.4 s vs Splash 1.5's 113–115 s.
-
-</details>
-
-Quality: logits match the mlx_lm reference (top-1, cosine ≥ 0.9997); [HLE Lite](https://github.com/Incept5-AI/hle-lite) (173 items, effort medium) 32.4% for the
-27B 4-bit, 34.1% for 8-bit and 41.6% for Flash-Next, inside the range of published runs on other engines; 100/100
-strict-JSON replies valid on the first attempt. Overview with charts: [OVERVIEW.md](OVERVIEW.md).
+Every table, the methodology and the competitive landscape: [docs/BENCHMARKS.md](docs/BENCHMARKS.md). Earlier releases'
+measurements: [docs/RESULTS.md](docs/RESULTS.md).
 
 ## Building from source
 
@@ -259,7 +216,16 @@ Details: [docs/CONTEXTS.md](docs/CONTEXTS.md). Shipped vs experimental: [docs/FE
 | Document | What is in it |
 |---|---|
 | [OVERVIEW.md](OVERVIEW.md) | The short story with charts: why agents need a different engine, what is new, where others are better |
-| [docs/RESULTS.md](docs/RESULTS.md) | Every benchmark and comparison, methodology, charts, caveats, raw-data links |
+| [docs/MODELS.md](docs/MODELS.md) | Supported models and checkpoints, Mac and DGX Spark |
+| [docs/PRESETS.md](docs/PRESETS.md) | `exact` and `fast`: what each one promises |
+| [docs/SERVING.md](docs/SERVING.md) | The multi-agent features: batching, admission, prefix cache, SSD tier, drafting |
+| [docs/LOADING.md](docs/LOADING.md) | MLX, Hugging Face and GGUF checkpoints, `--quant`, `run.sh plan` |
+| [docs/MEDIA.md](docs/MEDIA.md) | Images and audio |
+| [docs/RUN.md](docs/RUN.md) | `run.sh` on the Mac |
+| [docs/SPARK.md](docs/SPARK.md) | The DGX Spark engine: install, run, two-box setups, presets |
+| [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | This release's measurements and the competitive landscape |
+| [docs/LIMITS.md](docs/LIMITS.md) | Known limits |
+| [docs/RESULTS.md](docs/RESULTS.md) | Earlier releases' benchmarks, methodology, charts, caveats, raw-data links |
 | [docs/MACHINES.md](docs/MACHINES.md) | Mac Studio, Mac minis and MacBook Pro: what differs, what pays where, recommended settings |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | How the engine works: kernels, attention, KV, scheduler, prefix cache, SSD tier, speculative decoding, every env knob |
 | [docs/CONTEXTS.md](docs/CONTEXTS.md) | The agent-contexts API |
@@ -276,8 +242,9 @@ Details: [docs/CONTEXTS.md](docs/CONTEXTS.md). Shipped vs experimental: [docs/FE
 ## Repository layout
 
 ```
-engine/      the engine: src/ (C++ headers), kernels/ (Metal), tools/ (server, tests), frontend/ (OpenAI API, vision),
-             third_party/mlx (vendored MLX kernels, MIT, patched: see its README)
+engine/      the Mac engine: src/ (C++ headers), kernels/ (Metal), tools/ (server, tests), frontend/ (OpenAI API,
+             vision, audio), gate/ (correctness gates), third_party/ (vendored MLX kernels, MIT; oMLX, Apache-2.0)
+spark/       the DGX Spark engine: engine/src (CUDA), engine/frontend, run scripts, fetch_deps.sh, package.sh
 bench/       client harnesses (studio/conc.py, studio/speed.py, wall.py, agents.py, agents_scenarios.py)
 results/     raw results (JSON lines, logs) behind every number in docs/RESULTS.md
 examples/    small demos and self-tests, one folder each (see examples/README.md)
@@ -309,6 +276,13 @@ better than inferd at important things.
 - **MiaAI-Lab**: their public benchmark recipes shaped our "N agents start at once" test.
 - **[vLLM](https://github.com/vllm-project/vllm)**: paged KV, continuous batching and prefix caching, the serving design
   inferd reimplements for hybrid models.
+- **[NVIDIA CUTLASS](https://github.com/NVIDIA/cutlass)** and **[NCCL](https://github.com/NVIDIA/nccl)** (BSD-3): the
+  Spark engine's tensor-core templates and its two-box communication.
+- **[llama.cpp / ggml](https://github.com/ggml-org/llama.cpp)**: the GGUF format and block layouts inferd reads.
+- **[exllamav3](https://github.com/turboderp-org/exllamav3)**: the EXL3 format the Spark DeepSeek path reads (an
+  independent implementation, see NOTICE).
+- **Thinking Machines** (Inkling 2), **DeepSeek**, **Google** (Gemma), **Zhipu** (GLM), **NVIDIA** and **unsloth**
+  (the NVFP4 checkpoints): the open weights this release serves.
 - **[Hugging Face](https://huggingface.co)**: the hub every model and drafter here is downloaded from, and the tokenizers.
 
 ## Licence

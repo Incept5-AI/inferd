@@ -1,0 +1,27 @@
+# Known limits
+
+**Everywhere**
+- One model per server process. Run one server per model (different ports).
+- Trust model: a single trusted local user. The front end binds to loopback by default; anything else requires
+  `INFERD_API_KEY`. See [SECURITY.md](../SECURITY.md).
+- Not served (a clean 501): the Responses API, LoRA adapters, audio transcription / speech, reranking and scoring.
+  Embeddings are served on the Spark (`run_emb.sh`), not on the Mac.
+- For a single user on short contexts, some engines are faster; inferd's lead is where many agents share a machine.
+- `exact` guarantees the checkpoint's numerics and lossless drafting, not bit-identical text between a request run alone
+  and the same request beside others for every model ([PRESETS.md](PRESETS.md)).
+
+**Mac**
+- M5 / M6 GPUs are the primary target. M1 to M4 GPUs (no GPU neural accelerators) use a separate, lightly tested path.
+- A prebuilt binary runs only on the macOS major it was built for (it refuses otherwise); build from source on others.
+- Flash-Next needs a 256 GB Mac Studio; GLM-5.3 a 512 GB one.
+- Images on Macs up to 64 GB: start with `VISION=1` so memory is reserved for the encoder.
+- GGUF: the llama.cpp `qwen35` architecture (Qwen3.5 / 3.6 / 3.8 dense) only; served at bf16 or re-quantised with
+  `--quant`. A GGUF's MTP layer is not used.
+- Gemma-4 12B unified: audio input only (images are refused).
+- The Neural Engine prefill split is experimental and an approximation (`INFERD_PRESET=ane`).
+
+**DGX Spark**
+- GB10 (sm_121a) only; CUDA 13; the front end needs Docker and the `vllm/vllm-openai:v0.32.0` image.
+- DeepSeek V4.1 Flash needs two Sparks, and is exact-only in this release.
+- No GGUF; checkpoints are HF NVFP4 / FP8 / MXFP8 (EXL3 for DeepSeek).
+<!-- RELEASE: add anything the frozen head's gates leave open (inferd-spark, main). -->

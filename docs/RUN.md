@@ -1,0 +1,31 @@
+# run.sh (Mac)
+
+```bash
+./install.sh --model 27b                   # venv in ~/.venvs/inferd + the model and its drafter into ~/models
+./run.sh start --model 27b                 # sized from this Mac's memory
+./run.sh start --model /path/to/checkpoint [--draft /path/to/drafter|none]
+./run.sh status 8300 | ./run.sh stop 8300 | ./run.sh clean 8300
+./run.sh plan <model dir|file.gguf> [--machine this|m6|m5pro|studio] [--agents N]
+./run.sh models                            # where each model name resolves
+```
+
+| Option | Meaning |
+|---|---|
+| `--model NAME\|DIR` | `27b`, `27b-8bit`, `flash-next`, or any checkpoint directory / `.gguf` file |
+| `--draft DIR\|none` | drafter for the 27B (found with the named start) |
+| `--port N` | HTTP port (8300) |
+| `--agents N` | concurrent agents to size for; also sets snapshot slots unless `--snapshots` is given |
+| `--context N`, `--agent-context N` | longest context; the per-agent context used for sizing (16384) |
+| `--kv GiB`, `--snapshots N` | explicit KV pool and state-snapshot slots |
+| `--spill DIR\|off` | SSD tier (on by default below 256 GB) |
+| `--quant keep\|a8\|a4` | quantise a bf16 / HF / GGUF checkpoint at load (lossy; [LOADING.md](LOADING.md)) |
+| `--exact` | accept only the exact repo id for a named model, not an equivalent build |
+| `--over-budget` | start even if the plan exceeds the GPU memory budget |
+| `--dry-run` | print the engine and front-end command lines; start nothing |
+
+Environment: `INFERD_PRESET=exact|fast` ([PRESETS.md](PRESETS.md)), `VISION=1`, `INFERD_API_KEY` (bearer token;
+required when `INFERD_HOST` is not loopback), `INFERD_MODELS` (default `~/models`), `INFERD_LOGS`. `./run.sh --help`
+has the complete list; `engine/docs/KNOBS.md` lists every engine setting.
+
+**Stop with `./run.sh stop PORT`**: it signals exactly the processes it started (graceful, then forced after
+`STOP_WAIT` seconds) and leaves anything else on the port alone.

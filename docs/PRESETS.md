@@ -1,0 +1,32 @@
+# Presets: exact and fast
+
+A preset is a named set of numerical choices. Pick one per server; everything else (scheduling, caching, the API) is
+the same under both.
+
+| | **exact** (default) | **fast** |
+|---|---|---|
+| What it promises | The checkpoint's own numerics: bf16 activations, bf16 KV cache, full-precision recurrent state. Speculative decoding never changes the output: a drafted reply is the reply plain decoding gives. | Measured-cost approximations that buy capacity or speed, each one checked against `exact` on many positions before it joined the preset. |
+| KV cache | bf16 | 8-bit (values + a scale per slot and head): about twice the tokens in the same memory |
+| Typical use | quality-sensitive work, evaluations, reproducibility | many agents on a memory-bound machine |
+
+**What `fast` adds, per model (Mac):** 8-bit KV and int8 queries in verify attention (all models; Gemma-4 keeps bf16
+KV because its measured cost was higher); Inkling 2 Mini also uses 8-bit copies of its output head for decode.
+<!-- RELEASE: list DeepSeek's fast item only if DeepSeek ships on the Mac (DS_REPLAY). -->
+
+**What `fast` means on a Spark:** 8-bit KV and a bf16 recurrent state (27B and 35B, plus fp8 attention on the 27B);
+Flash-Next also an 8-bit output head; Inkling 8-bit attention and head copies. **DeepSeek V4.1 on Spark is exact-only
+in this release.**
+
+**Select it:** Mac `INFERD_PRESET=fast ./run.sh start ...` (`exact` is the default; `run.sh start --dry-run` prints
+what was resolved). Spark: see [SPARK.md](SPARK.md#presets).
+
+**Not in any preset** (opt-in by name, with a stated cost): load-time quantisation (`--quant a8|a4`, see
+[LOADING.md](LOADING.md)), 4-bit KV (`KV4=1`), int8 activations (`W4A8=1`), the Neural Engine prefill split
+(`INFERD_PRESET=ane`, experimental). `engine/docs/KNOBS.md` lists every setting, its default under each preset and
+whether it can change output bits.
+
+**What "exact" does not promise:** bit-identical text across different batch sizes for every model. Inkling 2 Mini,
+GLM-5.3 and DeepSeek V4.1 schedule steps so a reply is the same whether it runs alone or beside others; for the
+Qwen3.8 models a reply under heavy concurrency can differ from the same request alone in the last bits (both are the
+model's output at full precision, not an approximation).
+<!-- RELEASE: re-check this paragraph against the frozen head (row-invariance work landed late; ROW_INV). -->
