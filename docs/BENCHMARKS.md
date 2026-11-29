@@ -127,6 +127,7 @@ preset). Dates are the competitor runs.
 | Inkling 2 Mini, plain | vLLM nightly (26 Nov) | 32.8 | 86.5 | 112.9 | 150.0 | 173.5 | 188.1 |
 | DeepSeek, 2 x Spark | inferd (release build, 29 Nov) | – | 85.0 | 132.3 | 188.8 | 192.4 | not run |
 | DeepSeek, 2 x Spark | TensorFold production image, same session (29 Nov) | – | TBD | TBD | TBD | TBD | TBD |
+| DeepSeek, 2 x Spark | TensorFold production image, 16 in parallel (28 Nov, against the earlier inferd build's 69.8 / 117.0 / 163.1 / 156.3) | – | **110.9** | 109.9 | 102.7 | not run | 108.9 |
 <!-- RELEASE: TensorFold same-session rows (3 runs per cell) from inferd-spark ~06:00 replace TBD. Earlier TensorFold
      (28 Nov, 16 in parallel): 110.9 / 109.9 / 102.7 at 8 / 16 / 32, 108.9 at 64; not to be quoted as class A. -->
 
