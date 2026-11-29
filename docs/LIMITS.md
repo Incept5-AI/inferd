@@ -7,11 +7,13 @@
 - Not served (a clean 501): the Responses API, LoRA adapters, audio transcription / speech, reranking and scoring.
   Embeddings are served on the Spark (`run_emb.sh`), not on the Mac.
 - For a single user on short contexts, some engines are faster; inferd's lead is where many agents share a machine.
-- `exact` guarantees the checkpoint's numerics and verified drafting (byte-identical to plain decoding for the models
-  listed in PRESETS.md), not bit-identical text between a request run alone
+- `exact` guarantees the checkpoint's numerics and verified drafting (equal to plain decoding except at near-tie
+  positions; byte-identical only for the models listed in PRESETS.md), not bit-identical text between a request run alone
   and the same request beside others for every model ([PRESETS.md](PRESETS.md)).
 
 **Mac**
+- On the M6, one release-gate sequence diverges between drafted and plain decoding at a near-tie (logit gap under 0.5),
+  which the gate's tie check passes; the repetitive gate sequence 0 diverges on every machine.
 - M5 / M6 GPUs are the primary target. M1 to M4 GPUs (no GPU neural accelerators) use a separate, lightly tested path.
 - Prebuilt Mac downloads are for macOS 27 only (a binary refuses another macOS major). On macOS 26, build from source on
   that Mac: a macOS 26 Metal target computes wrong logits on macOS 27, so one build cannot serve both.

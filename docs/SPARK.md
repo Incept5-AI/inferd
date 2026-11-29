@@ -2,7 +2,7 @@
 
 The Spark engine (`spark/`) is a CUDA engine for the GB10 (sm_121a) with the same goals and the same OpenAI front end
 as the Mac engine: many concurrent agents on one model, continuous batching, prefix cache with recurrent-state
-snapshots, lossless drafting.
+snapshots, drafting verified by the model.
 
 ## Requirements
 

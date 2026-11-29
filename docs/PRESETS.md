@@ -5,7 +5,7 @@ the same under both.
 
 | | **exact** (default) | **fast** |
 |---|---|---|
-| What it promises | The checkpoint's own numerics: bf16 activations, bf16 KV cache, full-precision recurrent state. Drafts are always verified by the model; for the models listed below, a drafted reply is byte-identical to plain decoding. | Measured-cost approximations that buy capacity or speed, each one checked against `exact` on many positions before it joined the preset. |
+| What it promises | The checkpoint's own numerics: bf16 activations, bf16 KV cache, full-precision recurrent state. Drafts are always verified by the model: a drafted reply equals plain decoding token for token except at near-tie positions (byte-identical for the models listed below). | Measured-cost approximations that buy capacity or speed, each one checked against `exact` on many positions before it joined the preset. |
 | KV cache | bf16 | 8-bit (values + a scale per slot and head): about twice the tokens in the same memory |
 | Typical use | quality-sensitive work, evaluations, reproducibility | many agents on a memory-bound machine |
 
@@ -36,9 +36,11 @@ say so.
 whether it can change output bits.
 
 **Drafting and exactness, per model.** Drafts are always verified by the target model, so drafting never changes
-which tokens are acceptable. Byte-identical output with and without drafting under `exact`:
-- Mac: Qwen3.8-27B (DFlash2) and Inkling 2 Mini (DSpark). Flash-Next (MTP) and Qwen3.6-35B-A3B can differ from plain
-  decoding at near-tie positions. <!-- RELEASE: update if ROW_INV lands before the freeze. -->
+which tokens are acceptable. Under `exact`:
+- Mac: Inkling 2 Mini (DSpark) is byte-identical with and without drafting. Qwen3.8-27B (DFlash2) matches plain decoding
+  token for token except at near-tie positions (logit gaps under 0.5), which the release gate checks on every machine;
+  byte-exact row invariance for the dense 27B is opt-in, not the default. Flash-Next (MTP) and Qwen3.6-35B-A3B can also
+  differ at near-tie positions.
 - Spark: Qwen3.8-27B, Qwen3.6-35B-A3B and Inkling 2 Mini. Flash-Next with drafting can differ at near-ties.
 - Any model under `fast` can differ from undrafted decoding at near-tie positions.
 

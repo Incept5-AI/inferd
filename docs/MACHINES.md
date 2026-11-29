@@ -155,6 +155,15 @@ end-to-end numbers as indicative, and judge small optimisations on the Studio (t
 continued" and "Lessons from the mlx.fast competition"). Its measured ALU rates (`micro/fma_rate.mm`): f32 14.8, f16
 19.2, half2 26.1 TFLOPS.
 
+## 0.5.0 release gate (29 November 2026)
+
+The 0.5.0 tarball passed `tools/release_gate.sh` from a fresh unpack on a Mac Studio M5 Ultra 256 GB, a Mac mini M5 Pro
+64 GB, a Mac mini M6 32 GB and a Mac mini M4 Pro 64 GB (Qwen3.8-27B 4-bit with DFlash2; logits against mlx-lm pass at
+chunks of 1 / 24 / 256 / 1,536 rows on all four). The drafted-vs-plain check: the repetitive gate sequence 0 diverges on
+every machine (reported, not judged); on the M6 one further sequence diverges at a near-tie (logit gap under 0.5),
+which the gate's tie check passes. The 27B's drafted output matches plain decoding token for token except at such
+near-ties; byte-exact row invariance for the dense 27B is opt-in.
+
 ## Recommended settings
 
 `run.sh` arguments are: port, max running sequences, step tokens, KV GiB (0 = auto from the GPU budget), snapshots,
