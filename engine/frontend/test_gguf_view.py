@@ -335,7 +335,17 @@ class RealPairs(unittest.TestCase):
                 self.assertEqual(type(A).__name__, type(B).__name__)
                 self.assertEqual(len(A), len(B))
                 self.assertEqual(A.get_vocab(), B.get_vocab())
-                self.assertEqual(A.all_special_ids, B.all_special_ids)
+                # special ids (they decide only what skip_special_tokens: true drops): the view follows the tokenizer_config
+                # transformers 5 writes (mlx-community's: eos, pad and the named media tokens). Qwen's own release also
+                # lists additional_special_tokens (im_start, object_ref, box, quad, vision_pad, ...), which the GGUF does
+                # not record: there the view's ids are a subset, and --tokenizer gives Qwen's exactly (checked below).
+                hf_cfg = _load(os.path.join(h, "tokenizer_config.json"))
+                if hf_cfg.get("additional_special_tokens"):
+                    self.assertLessEqual(set(B.all_special_ids), set(A.all_special_ids))
+                    print(f"\n  {os.path.basename(g)}: {h} lists additional_special_tokens; the view's special ids are a "
+                          f"subset ({len(B.all_special_ids)} of {len(A.all_special_ids)})", file=sys.stderr)
+                else:
+                    self.assertEqual(A.all_special_ids, B.all_special_ids)
                 self.assertEqual((A.eos_token, A.pad_token, A.bos_token), (B.eos_token, B.pad_token, B.bos_token))
                 self.assertEqual(_stops(A, h), _stops(B, v))
                 n = 0
@@ -353,7 +363,7 @@ class RealPairs(unittest.TestCase):
                     a, b = _render(A, m, tools, kw), _render(B, m, tools, kw)
                     same += a == b
                     differ += a != b
-                print(f"\n  {os.path.basename(g)} vs {os.path.basename(h)}: {len(corpus)} texts, {n} tokens identical; "
+                print(f"\n  {os.path.basename(g)} vs {os.path.basename(os.path.normpath(h))}: {len(corpus)} texts, {n} tokens identical; "
                       f"{len(A)} ids decode identically; GGUF template renders = HF on {same} of {same + differ} probes",
                       file=sys.stderr)
                 # --tokenizer <hf folder>: the HF template and tokenizer exactly
@@ -362,6 +372,7 @@ class RealPairs(unittest.TestCase):
                 for name, m, tools, kw in _probes():
                     self.assertEqual(_render(A, m, tools, kw), _render(C, m, tools, kw), (name, kw))
                 self.assertEqual(_stops(A, h), _stops(C, v2))
+                self.assertEqual(A.all_special_ids, C.all_special_ids)
 
 
 if __name__ == "__main__":
