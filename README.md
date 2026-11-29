@@ -17,7 +17,7 @@ and getting started.
 
 <p align="center"><img src="docs/img/overview-fleet.svg" alt="Total tok/s with 1-128 agents on 16k contexts on one Mac Studio: Qwen3.8-Flash-Next and Qwen3.8-27B" width="720"></p>
 
-## What's new in <!-- RELEASE: version -->
+## What's new in 0.5.0
 
 - **NVIDIA DGX Spark support**: a CUDA engine for the GB10 with the same OpenAI API, prebuilt downloads, Qwen3.8-27B,
   Flash-Next (one or two Sparks), Inkling 2 Mini, Qwen3.6-35B-A3B, DeepSeek V4.1 Flash on two Sparks, and Qwen3
@@ -43,29 +43,28 @@ Up and running in four steps (click a step to open it). You need a Mac with Appl
 its drafter runs from 32 GB. The same steps, with a client example in 14 languages, are on
 **[inferd.incept5.ai](https://inferd.incept5.ai/#start)**.
 
-<details><summary><b>1. Download and check</b>: the file for your macOS (27 or 26) from the v0.4.5 release</summary>
+<details><summary><b>1. Download and check</b>: the macOS 27 file from the v0.5.0 release</summary>
 
-Download [inferd-0.4.5-macos27-arm64.tar.gz](https://github.com/Incept5-AI/inferd/releases/download/v0.4.5/inferd-0.4.5-macos27-arm64.tar.gz)
-and its [.sha256](https://github.com/Incept5-AI/inferd/releases/download/v0.4.5/inferd-0.4.5-macos27-arm64.tar.gz.sha256)
-from the [v0.4.5 release](https://github.com/Incept5-AI/inferd/releases/tag/v0.4.5). No Xcode needed.
+Download [inferd-0.5.0-macos27-arm64.tar.gz](https://github.com/Incept5-AI/inferd/releases/download/v0.5.0/inferd-0.5.0-macos27-arm64.tar.gz)
+and its [.sha256](https://github.com/Incept5-AI/inferd/releases/download/v0.5.0/inferd-0.5.0-macos27-arm64.tar.gz.sha256)
+from the [v0.5.0 release](https://github.com/Incept5-AI/inferd/releases/tag/v0.5.0). No Xcode needed. (DGX Spark: the
+`inferd-0.5.0-spark-cuda13-arm64.tar.gz` file from the same release, see [docs/SPARK.md](docs/SPARK.md).)
 
 ```bash
-cd ~/Downloads && shasum -a 256 -c inferd-0.4.5-macos27-arm64.tar.gz.sha256   # prints OK
-tar xzf inferd-0.4.5-macos27-arm64.tar.gz && cd inferd-0.4.5
+cd ~/Downloads && shasum -a 256 -c inferd-0.5.0-macos27-arm64.tar.gz.sha256   # prints OK
+tar xzf inferd-0.5.0-macos27-arm64.tar.gz && cd inferd-0.5.0
 ```
 
-On **macOS 26** there is no 0.4.5 prebuilt yet: build it yourself (below), or use
-[inferd-0.4.1-macos26-arm64.tar.gz](https://github.com/Incept5-AI/inferd/releases/download/v0.4.1/inferd-0.4.1-macos26-arm64.tar.gz)
-(its [.sha256](https://github.com/Incept5-AI/inferd/releases/download/v0.4.1/inferd-0.4.1-macos26-arm64.tar.gz.sha256)), and on
-an **M4 or M4 Pro** start it with `ANE_UNITS=0` (see the v0.4.2 release notes); on **M1–M4** that build also gives
-wrong output for Qwen3.6-35B-A3B prompts longer than one chunk (fixed in 0.4.5). During the gate
-macOS may show a Python crash report: `test_image_decode` aborts a helper process on purpose, and it is not a failure. To build it yourself, then carry on from step 2
-in `engine/`. That needs Xcode, not just the Command Line Tools, with its Metal toolchain (once:
-`xcodebuild -downloadComponent MetalToolchain`); `./build.sh` uses `/Applications/Xcode.app` by itself when the
-Command Line Tools are the active developer directory (see [Building from source](#building-from-source)):
+0.5.0 ships a prebuilt for **macOS 27 only**. On **macOS 26**, build it yourself on that Mac (below): a build made for
+one macOS major refuses to start on the other, and a macOS 26 Metal target computes wrong logits on macOS 27. During the
+gate macOS may show a Python crash report: `test_image_decode` aborts a helper process on purpose, and it is not a
+failure. To build it yourself, then carry on from step 2 in `engine/`. That needs Xcode, not just the Command Line
+Tools, with its Metal toolchain (once: `xcodebuild -downloadComponent MetalToolchain`); `./build.sh` uses
+`/Applications/Xcode.app` by itself when the Command Line Tools are the active developer directory (see
+[Building from source](#building-from-source)):
 
 ```bash
-git clone https://github.com/Incept5-AI/inferd && cd inferd && git checkout v0.4.5 && cd engine
+git clone https://github.com/Incept5-AI/inferd && cd inferd && git checkout v0.5.0 && cd engine
 ./build.sh                                   # under a minute
 ```
 
