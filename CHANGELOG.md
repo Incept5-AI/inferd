@@ -1,0 +1,166 @@
+# Changelog
+
+All notable changes to inferd are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and releases use [semantic versioning](https://semver.org/spec/v2.0.0.html). inferd is pre-1.0: a **minor** release
+(0.x.0) may change defaults or behaviour, and every such change is listed under **Breaking** below; a **patch**
+release (0.x.y) fixes bugs and may add opt-in features, and changes a default only to stop wrong or broken output
+(listed as well). Measured figures and the full notes are in each
+[GitHub release](https://github.com/Incept5-AI/inferd/releases); the support policy is in [SUPPORT.md](SUPPORT.md).
+
+The HTTP API follows the same versioning. Its contract is [docs/openapi.yaml](docs/openapi.yaml), with the
+field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
+
+## [Unreleased] (0.5.1)
+
+Serve GGUF files on the Mac. The engine binaries and Metal kernels are the same as 0.5.0's.
+
+### Added
+- `run.sh start --model /path/model.gguf` serves a llama.cpp GGUF of Qwen3.5 / 3.6 / 3.8 (dense, the `qwen35`
+  architecture), text only. In 0.5.0 `run.sh plan` could read a GGUF but `run.sh start` could not serve one.
+- The tokenizer and chat template come from the GGUF itself (`tokenizer.ggml.*`, `tokenizer.chat_template`);
+  `--tokenizer <folder>` uses a Hugging Face folder's tokenizer, template and stop tokens instead.
+- Ollama blobs (`~/.ollama/models/blobs/sha256-...`) are recognised by their contents.
+- Documentation: an OpenAPI 3.1 contract ([docs/openapi.yaml](docs/openapi.yaml)), [SECURITY.md](SECURITY.md),
+  [PRIVACY.md](PRIVACY.md), [SUPPORT.md](SUPPORT.md), this changelog, and the Hugging Face revision of every named
+  model ([docs/MODEL-REVISIONS.md](docs/MODEL-REVISIONS.md)).
+
+### Changed
+- A GGUF that is another architecture, has an unsupported tensor type, is split, or has no tokenizer or template (and
+  no `--tokenizer`) is refused before anything starts, with the reason. Where its bf16 does not fit, `run.sh` names the
+  `--quant a8` / `a4` choices that do; it never picks a lossy one for you.
+- An image request to a GGUF start gets HTTP 400 with the reason (an `mmproj` file is not read).
+
+### Fixed
+- `--quant` with a DFlash2 drafter (whose load failed in 0.5.0): a drafter `run.sh` found is dropped with a note, and
+  `--draft` with `--quant` is refused.
+
+## [0.5.0] - 2026-11-29
+
+### Breaking
+- **The default preset is `exact`** (the checkpoint's own numerics, bf16 KV). It holds about half the KV tokens of
+  0.4.x's 8-bit KV in the same memory. `INFERD_PRESET=fast` gives 0.4.x capacity; `INFERD_PRESET=legacy` gives 0.4.x
+  behaviour exactly.
+- The Neural Engine prefill split is off by default on every Mac, M4 / M4 Pro included (`ANE_UNITS=<n>` turns it on;
+  the `legacy` preset keeps 0.4.4's per-machine default).
+- Release tarballs carry `build/BUILD-INFO`, and `run.sh` refuses to start a build made for another macOS major.
+- No macOS 26 download: on macOS 26, build from source (see [SUPPORT.md](SUPPORT.md)).
+
+### Added
+- NVIDIA DGX Spark engine (`spark/`): Qwen3.8-27B, Qwen3.8-Flash-Next (one or two Sparks), Inkling 2 Mini,
+  Qwen3.6-35B-A3B, DeepSeek V4.1 Flash on two Sparks, Qwen3 embeddings.
+- New Mac models: Inkling 2 Mini, Qwen3.6-35B-A3B, and on a Mac Studio DeepSeek V4.1 Flash, GLM-5.3, GLM-5.3-Flash and
+  Hy4-flash; Gemma-4 and Muse Glimmer.
+- Presets `exact`, `fast` and `legacy`.
+- Hugging Face bf16 checkpoints of the Qwen3.5 / 3.6 / 3.8 family load directly; `--quant a8|a4` quantises at load
+  (with a conversion cache); `run.sh plan` shows what fits before anything loads; GGUF files are read by `run.sh plan`
+  (Mac) and served as a preview on the Spark.
+- Forked agents share one copy of a context's cache on the Qwen-family models.
+
+## [0.4.5] - 2026-11-21
+
+### Fixed
+- Wrong output from Qwen3.6-35B-A3B on GPUs without neural accelerators (M1-M4): the sorted-MoE prefill and 2-8-row
+  attention ran MLX neural-accelerator kernels there. Every release from 0.3.0 to 0.4.4 has the bug.
+
+### Breaking
+- On a GPU without neural accelerators the engine refuses to load any MLX neural-accelerator kernel and stops with an
+  error naming it (`NAX_ON_NONAX=1` overrides, for experiments). A few routes 0.4.4 sent there on M1-M4 now stop
+  instead of returning wrong output: linears with unquantized (bf16) weights. The 4- and 8-bit Qwen3.8-27B, Qwen3.5-9B
+  and Qwen3.6-35B-A3B checkpoints are not affected.
+
+### Added
+- `build/gqmm_test`, a regression test against fp64, in the release gate.
+
+## [0.4.4] - 2026-11-16
+
+### Changed
+- The Neural Engine prompt split is on by default again on M4 and M4 Pro (26 units), as in 0.4.0-0.4.1; 0.4.3 fixed
+  the cause of the cut-short replies. `ANE_UNITS=0` turns it off. Nothing else changes.
+
+## [0.4.3] - 2026-11-15
+
+### Fixed
+- The Neural Engine split's cut-short replies: a lone decoder's token tree was written after a split step had run.
+
+### Added
+- Faster decode on GPUs without neural accelerators: 8-row GEMM tiles (`SG_TILES`; `SG_TILES=0` restores 0.4.2's
+  routing), a block policy for them (`SG_POLICY`) and spare tile rows as extra verify rows (`SPEC_FILL`). Contributed in
+  PR #5.
+
+### Changed
+- The split is on by default on the 96 GB 30-core M3 Max (20 units); off by default elsewhere.
+
+## [0.4.2] - 2026-11-14
+
+### Fixed
+- Replies cut short to 2-3 tokens with several agents and the drafter on M4 / M4 Pro.
+
+### Changed
+- The Neural Engine prefill split is **off by default on every Mac** (`ANE_UNITS=<n>` turns it on).
+
+### Added
+- `STATE_BF16=1` (opt-in): the Gated DeltaNet recurrent state stored in bf16.
+
+## [0.4.1] - 2026-11-05
+
+The engine is unchanged from 0.4.0. Last release with a prebuilt macOS 26 download.
+
+### Added
+- `./run.sh clean [port]` removes a port's SSD tier.
+
+### Fixed
+- `build.sh` finds Xcode when only the Command Line Tools are selected.
+- `install.sh` on a venv made by uv (no pip).
+- `GET /version` reports the release (it said `0.3.0-dev`).
+- `examples/run_all.sh` and `examples/agents-at-once` defaults; documentation corrections.
+
+## [0.4.0] - 2026-11-05
+
+### Added
+- vLLM-compatible API: `/v1/completions`, `/tokenize`, `/detokenize`, `/version`, `/ping`, Prometheus `/metrics`;
+  logprobs, penalties, `min_p`, `logit_bias`, `min_tokens`, `n`, guided JSON / choice / regex, `structured_outputs`,
+  every `tool_choice` mode. Unsupported endpoints answer 501.
+- `install.sh` and `run.sh start --model` use a model already in `~/models`, the Hugging Face cache or LM Studio, and
+  accept known equivalent builds (`--exact` takes only the exact repo ids).
+- A native macOS 26 build.
+
+### Changed
+- Neural Engine FFN split on by default on M4 / M4 Pro.
+- Sizing for many agents on the Mac Studio (snapshots, running sequences).
+
+## [0.3.0] - 2026-11-05
+
+### Breaking
+- Requests that omit `top_k` / `top_p` take the model's `generation_config.json` defaults (Qwen3.8: 20 / 0.95), as
+  vLLM does.
+- 0.2.0's Qwen3.6-35B-A3B figures are withdrawn: 0.2.0 misloaded Qwen's group-128 build.
+
+### Added
+- `install.sh`, self-contained release tarballs, `run.sh start --model <name|dir>`.
+- QA8 int8 prefill (default on GPUs with neural accelerators), 8-bit drafter context rings, opt-in 4-bit KV (`KV4=1`).
+- Exact speculative sampling up to top_k 64; the release gate (`tools/release_gate.sh`).
+
+### Security
+- Fixes for findings R01-R08 of the 4 November code and security review (`docs/CHANGES-review-2026-11-04.md`).
+
+## [0.2.0] - 2026-11-03
+
+First public release. Earlier versions were not published.
+
+### Added
+- Continuous batching, chunked prefill, admission by KV budget with preemption.
+- W4A8, DFlash2 speculative decoding, 8-bit paged KV, prefix trie with recurrent-state snapshots, SSD tier.
+- Agent API: `/v1/contexts`, sessions, `cache: drop`, per-agent `effort`, `max_context`, `priority`, `/v1/cache`.
+- OpenAI-compatible chat completions with streaming, tools, stop strings, strict JSON Schema and images.
+- Loopback by default, an API key required off loopback, request / queue / body limits.
+
+[Unreleased]: https://github.com/Incept5-AI/inferd/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/Incept5-AI/inferd/releases/tag/v0.5.0
+[0.4.5]: https://github.com/Incept5-AI/inferd/releases/tag/v0.4.5
+[0.4.4]: https://github.com/Incept5-AI/inferd/releases/tag/v0.4.4
+[0.4.3]: https://github.com/Incept5-AI/inferd/releases/tag/v0.4.3
+[0.4.2]: https://github.com/Incept5-AI/inferd/releases/tag/v0.4.2
+[0.4.1]: https://github.com/Incept5-AI/inferd/releases/tag/v0.4.1
+[0.4.0]: https://github.com/Incept5-AI/inferd/releases/tag/v0.4.0
+[0.3.0]: https://github.com/Incept5-AI/inferd/releases/tag/v0.3.0
+[0.2.0]: https://github.com/Incept5-AI/inferd/releases/tag/v0.2.0

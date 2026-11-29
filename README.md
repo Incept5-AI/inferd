@@ -411,6 +411,15 @@ inferd works on your machine and are not benchmarks. Per-machine settings: [docs
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Setup, build, workflow, conventions, gotchas, where you can help |
 | [SECURITY.md](SECURITY.md) | The trust model (local, trusted use) and how to report a vulnerability |
 
+## Project policies
+
+- [CHANGELOG.md](CHANGELOG.md): every release, with breaking changes called out (semantic versioning)
+- [SECURITY.md](SECURITY.md): supported versions, how to report a vulnerability, the trust model
+- [PRIVACY.md](PRIVACY.md): no telemetry; what is stored where, and how to delete it
+- [SUPPORT.md](SUPPORT.md): which versions get fixes, macOS 26 status, deprecations, overload and retries
+- [docs/openapi.yaml](docs/openapi.yaml): the HTTP API as OpenAPI 3.1
+- [docs/MODEL-REVISIONS.md](docs/MODEL-REVISIONS.md): the Hugging Face revision behind each named model
+
 ## Repository layout
 
 ```

@@ -1,0 +1,1102 @@
+openapi: 3.1.0
+info:
+  title: inferd HTTP API
+  version: 0.5.0
+  summary: OpenAI- and vLLM-compatible API of the inferd front end, plus inferd's agent-context extensions.
+  description: |
+    The HTTP API served by `engine/frontend/serve.py` (started by `run.sh start`), release 0.5.0.
+
+    - OpenAI-compatible: `/v1/chat/completions`, `/v1/completions`, `/v1/models`.
+    - vLLM-compatible extras: `/tokenize`, `/detokenize`, `/health`, `/ping`, `/version`, `/metrics`, and vLLM's
+      extra request fields. Field-by-field status: [docs/API-COMPAT.md](https://github.com/Incept5-AI/inferd/blob/main/docs/API-COMPAT.md).
+    - inferd extensions: saved agent contexts (`/v1/contexts`), sessions (`/v1/sessions`), cache statistics
+      (`/v1/cache`) and the per-request `inferd` block. Guide: [docs/CONTEXTS.md](https://github.com/Incept5-AI/inferd/blob/main/docs/CONTEXTS.md).
+
+    **Authentication.** The server listens on 127.0.0.1 by default and then needs no key. With `INFERD_API_KEY` set,
+    every endpoint (including `/health`) requires `Authorization: Bearer <key>`. A key of 16+ characters is required
+    whenever the server binds to a non-loopback address. One key is one tenant: it authenticates, it does not isolate
+    agents from each other.
+
+    **Errors.** Every error is a JSON object `{"error": {"message", "type", "code", "param"}}` (`code` and `param`
+    when known). Overload and a disconnected engine answer 503 with a `Retry-After` header (seconds,
+    `INFERD_RETRY_AFTER`, default 2). See the `Error` schema for the codes.
+
+    **Versioning.** The API follows the release's semantic version (`GET /version`); breaking changes are called out
+    in [CHANGELOG.md](https://github.com/Incept5-AI/inferd/blob/main/CHANGELOG.md).
+
+    Unknown request fields are ignored (as vLLM). Fields vLLM documents but inferd cannot honour are rejected with 400,
+    never silently ignored. Endpoints vLLM serves that inferd does not answer 501.
+  license:
+    name: Apache-2.0
+    identifier: Apache-2.0
+  contact:
+    name: inferd on GitHub
+    url: https://github.com/Incept5-AI/inferd
+externalDocs:
+  description: API compatibility table (vLLM / OpenAI)
+  url: https://github.com/Incept5-AI/inferd/blob/main/docs/API-COMPAT.md
+servers:
+  - url: http://127.0.0.1:8300
+    description: Default local server (`run.sh start`, port 8300)
+security:
+  - {}
+  - bearerAuth: []
+tags:
+  - name: Generation
+  - name: Models
+  - name: Agent contexts
+    description: inferd extension (docs/CONTEXTS.md)
+  - name: Tokenizer
+  - name: Operations
+  - name: Unsupported
+    description: vLLM endpoints inferd does not serve; they answer 501.
+
+paths:
+  /v1/chat/completions:
+    post:
+      tags: [Generation]
+      operationId: createChatCompletion
+      summary: Chat completion (streaming or not), tools, structured output, images
+      parameters:
+        - $ref: '#/components/parameters/XRequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ChatCompletionRequest'}
+            examples:
+              simple:
+                summary: One turn
+                value:
+                  model: Qwen3.8-27B
+                  messages: [{role: user, content: "Name three prime numbers."}]
+                  max_tokens: 256
+              agent:
+                summary: An agent forked from a saved context, with inferd's per-agent policy
+                value:
+                  messages: [{role: user, content: "Review PR #4411 for locking bugs."}]
+                  max_tokens: 512
+                  inferd: {context: repo-docs, session: reviewer-7, effort: none, max_context: 32768, priority: 2}
+              json:
+                summary: Strict JSON Schema output
+                value:
+                  messages: [{role: user, content: "Give a city and its country."}]
+                  response_format:
+                    type: json_schema
+                    json_schema:
+                      name: place
+                      strict: true
+                      schema:
+                        type: object
+                        properties: {city: {type: string}, country: {type: string}}
+                        required: [city, country]
+                        additionalProperties: false
+              tools:
+                summary: Tool calling
+                value:
+                  messages: [{role: user, content: "What is the weather in Paris?"}]
+                  tools:
+                    - type: function
+                      function:
+                        name: get_weather
+                        parameters: {type: object, properties: {city: {type: string}}, required: [city]}
+                  tool_choice: auto
+      responses:
+        '200':
+          description: |
+            A completion. With `"stream": true`, a `text/event-stream` of `data: <ChatCompletionChunk>` lines: a first
+            chunk with `{"role": "assistant", "content": ""}`, content / reasoning / tool-call deltas, a chunk with
+            `finish_reason`, the usage chunk when `stream_options.include_usage` is set, then `data: [DONE]`. An engine
+            failure after the stream started is a `data: {"error": ...}` event followed by `[DONE]`.
+          headers:
+            X-Request-Id: {$ref: '#/components/headers/XRequestId'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ChatCompletion'}
+              example:
+                id: chatcmpl-5f0c0d2e
+                object: chat.completion
+                created: 1764417600
+                model: Qwen3.8-27B
+                system_fingerprint: null
+                choices:
+                  - index: 0
+                    message: {role: assistant, content: "2, 3 and 5.", tool_calls: null}
+                    logprobs: null
+                    finish_reason: stop
+                    stop_reason: null
+                usage:
+                  prompt_tokens: 18
+                  completion_tokens: 8
+                  total_tokens: 26
+                  prompt_tokens_details: {cached_tokens: 0}
+            text/event-stream:
+              schema:
+                type: string
+                description: Server-sent events; each `data:` line holds a ChatCompletionChunk, the last is `[DONE]`.
+              example: |
+                data: {"id":"chatcmpl-5f0c0d2e","object":"chat.completion.chunk","created":1764417600,"model":"Qwen3.8-27B","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}
+
+                data: {"id":"chatcmpl-5f0c0d2e","object":"chat.completion.chunk","created":1764417600,"model":"Qwen3.8-27B","choices":[{"index":0,"delta":{"content":"2, 3 and 5."},"finish_reason":null}]}
+
+                data: {"id":"chatcmpl-5f0c0d2e","object":"chat.completion.chunk","created":1764417600,"model":"Qwen3.8-27B","choices":[{"index":0,"delta":{},"finish_reason":"stop","stop_reason":null}]}
+
+                data: [DONE]
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        '422': {$ref: '#/components/responses/JsonValidationFailed'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Overloaded'}
+        '504': {$ref: '#/components/responses/EngineTimeout'}
+
+  /v1/completions:
+    post:
+      tags: [Generation]
+      operationId: createCompletion
+      summary: Text completion (prompt as text or token ids)
+      parameters:
+        - $ref: '#/components/parameters/XRequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CompletionRequest'}
+            example: {prompt: "The capital of France is", max_tokens: 8, temperature: 0}
+      responses:
+        '200':
+          description: "A completion, or with `\"stream\": true` a `text/event-stream` ending in `data: [DONE]`."
+          headers:
+            X-Request-Id: {$ref: '#/components/headers/XRequestId'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Completion'}
+              example:
+                id: cmpl-1a2b3c
+                object: text_completion
+                created: 1764417600
+                model: Qwen3.8-27B
+                choices: [{index: 0, text: " Paris.", logprobs: null, finish_reason: stop, stop_reason: null}]
+                usage: {prompt_tokens: 5, completion_tokens: 3, total_tokens: 8, prompt_tokens_details: {cached_tokens: 0}}
+            text/event-stream:
+              schema: {type: string}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Overloaded'}
+        '504': {$ref: '#/components/responses/EngineTimeout'}
+
+  /v1/models:
+    get:
+      tags: [Models]
+      operationId: listModels
+      summary: The served model name(s)
+      responses:
+        '200':
+          description: One card per served name (`--name a,b` serves several).
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [object, data]
+                properties:
+                  object: {const: list}
+                  data:
+                    type: array
+                    items: {$ref: '#/components/schemas/Model'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+  /v1/models/{model}:
+    get:
+      tags: [Models]
+      operationId: getModel
+      parameters:
+        - name: model
+          in: path
+          required: true
+          schema: {type: string}
+      responses:
+        '200':
+          description: The model card.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Model'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+
+  /v1/contexts:
+    post:
+      tags: [Agent contexts]
+      operationId: createContext
+      summary: Compute a context once and pin it in the prefix cache
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ContextCreate'}
+            example:
+              name: repo-docs
+              system: You review pull requests for this repository.
+              documents: ["<file 1>", "<file 2>"]
+              effort: none
+              persist: ssd
+              ttl: 3600
+      responses:
+        '200':
+          description: The saved context, with its token count and residency.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Context'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        '503': {$ref: '#/components/responses/Overloaded'}
+    get:
+      tags: [Agent contexts]
+      operationId: listContexts
+      summary: Every saved context, with the engine's cache occupancy
+      responses:
+        '200':
+          description: The list, plus `cache` (the fields of `GET /v1/cache` without `contexts`).
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [object, data]
+                properties:
+                  object: {const: list}
+                  data:
+                    type: array
+                    items: {$ref: '#/components/schemas/Context'}
+                  cache: {$ref: '#/components/schemas/CacheStats'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+  /v1/contexts/{id}:
+    parameters:
+      - $ref: '#/components/parameters/ContextId'
+    get:
+      tags: [Agent contexts]
+      operationId: getContext
+      responses:
+        '200':
+          description: The context.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Context'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+    delete:
+      tags: [Agent contexts]
+      operationId: deleteContext
+      summary: Unpin and free a context (memory and SSD tier)
+      responses:
+        '200':
+          description: Deleted.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Deleted'}
+              example: {id: repo-docs, object: context, deleted: true}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /v1/contexts/{id}/offload:
+    parameters:
+      - $ref: '#/components/parameters/ContextId'
+    post:
+      tags: [Agent contexts]
+      operationId: offloadContext
+      summary: Write a context to the SSD tier and free its GPU memory
+      description: Needs an SSD tier (`SPILL_DIR`); without one the answer is 400 `offload_failed`.
+      responses:
+        '200':
+          description: The context, now with `resident.gpu` false.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Context'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /v1/sessions/{id}:
+    parameters:
+      - $ref: '#/components/parameters/SessionId'
+    delete:
+      tags: [Agent contexts]
+      operationId: deleteSession
+      summary: Forget an agent session (its cached turns leave memory and the SSD tier)
+      responses:
+        '200':
+          description: Done; `deleted` is false when the engine had no such session.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Deleted'}
+              example: {id: reviewer-7, object: session, deleted: true}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+  /v1/sessions/{id}/offload:
+    parameters:
+      - $ref: '#/components/parameters/SessionId'
+    post:
+      tags: [Agent contexts]
+      operationId: offloadSession
+      summary: Park an idle agent on the SSD tier
+      responses:
+        '200':
+          description: Offloaded.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, object, offloaded]
+                properties:
+                  id: {type: string}
+                  object: {const: session}
+                  offloaded: {const: true}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+  /v1/cache:
+    get:
+      tags: [Agent contexts]
+      operationId: getCacheStats
+      summary: KV pool, snapshots, pinned contexts, sessions and the SSD tier
+      responses:
+        '200':
+          description: Engine statistics in KV blocks of 32 tokens.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CacheStats'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+
+  /tokenize:
+    post:
+      tags: [Tokenizer]
+      operationId: tokenize
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              description: Give `prompt` (a string) or `messages` (rendered with the chat template).
+              properties:
+                model: {type: string}
+                prompt: {type: string}
+                add_special_tokens: {type: boolean, default: true}
+                messages:
+                  type: array
+                  items: {$ref: '#/components/schemas/ChatMessage'}
+                tools:
+                  type: array
+                  items: {$ref: '#/components/schemas/Tool'}
+                add_generation_prompt: {type: boolean}
+                continue_final_message: {type: boolean}
+                chat_template_kwargs: {type: object}
+                return_token_strs: {type: boolean}
+            example: {prompt: "Hello"}
+      responses:
+        '200':
+          description: Token ids.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [count, tokens]
+                properties:
+                  count: {type: integer}
+                  max_model_len: {type: [integer, 'null']}
+                  tokens: {type: array, items: {type: integer}}
+                  token_strs: {type: [array, 'null'], items: {type: string}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        '503': {$ref: '#/components/responses/Overloaded'}
+  /detokenize:
+    post:
+      tags: [Tokenizer]
+      operationId: detokenize
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [tokens]
+              properties:
+                model: {type: string}
+                tokens: {type: array, items: {type: integer, minimum: 0}}
+      responses:
+        '200':
+          description: The text.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [prompt]
+                properties:
+                  prompt: {type: string}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+
+  /health:
+    get:
+      tags: [Operations]
+      operationId: health
+      summary: 200 while the engine process is connected
+      description: Not counted against `INFERD_MAX_INFLIGHT`, so it answers under load. Requires the key when one is set.
+      responses:
+        '200':
+          description: Healthy.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Health'}
+              example: {ok: true}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '503':
+          description: The engine process is gone.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Health'}
+              example: {ok: false, error: engine disconnected}
+  /ping:
+    get:
+      tags: [Operations]
+      operationId: ping
+      summary: Liveness (vLLM / SageMaker); same answer as /health
+      responses:
+        '200':
+          description: Alive.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Health'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '503':
+          description: The engine process is gone.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Health'}
+    post:
+      tags: [Operations]
+      operationId: pingPost
+      responses:
+        '200':
+          description: Alive.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Health'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '503':
+          description: The engine process is gone.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Health'}
+  /version:
+    get:
+      tags: [Operations]
+      operationId: version
+      responses:
+        '200':
+          description: The release (a release tarball's build/BUILD-INFO, else the checkout's release).
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [version, engine]
+                properties:
+                  version: {type: string, examples: ['0.5.0']}
+                  engine: {const: inferd}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+  /metrics:
+    get:
+      tags: [Operations]
+      operationId: metrics
+      summary: Prometheus metrics (vLLM's names under an `inferd:` prefix)
+      responses:
+        '200':
+          description: Prometheus text exposition format 0.0.4. Metric list in docs/API-COMPAT.md.
+          content:
+            text/plain:
+              schema: {type: string}
+              example: |
+                # HELP inferd:num_requests_running Sequences the engine is running (prefill or decode).
+                # TYPE inferd:num_requests_running gauge
+                inferd:num_requests_running{model_name="Qwen3.8-27B"} 3
+        '401': {$ref: '#/components/responses/Unauthorized'}
+
+  /v1/embeddings:
+    $ref: '#/components/pathItems/Unsupported'
+  /v1/rerank:
+    $ref: '#/components/pathItems/Unsupported'
+  /v1/score:
+    $ref: '#/components/pathItems/Unsupported'
+  /v1/responses:
+    $ref: '#/components/pathItems/Unsupported'
+  /v1/audio/transcriptions:
+    $ref: '#/components/pathItems/Unsupported'
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: The value of `INFERD_API_KEY`. Required on every endpoint when set; required to be set off loopback.
+
+  parameters:
+    XRequestId:
+      name: X-Request-Id
+      in: header
+      required: false
+      description: The response id is built from it (a body `request_id` wins), and it is echoed back.
+      schema: {type: string, maxLength: 128}
+    ContextId:
+      name: id
+      in: path
+      required: true
+      schema: {$ref: '#/components/schemas/ContextName'}
+    SessionId:
+      name: id
+      in: path
+      required: true
+      schema: {$ref: '#/components/schemas/SessionName'}
+
+  headers:
+    XRequestId:
+      description: Echo of the request's `X-Request-Id` header, when given.
+      schema: {type: string}
+    RetryAfter:
+      description: Seconds to wait before retrying (`INFERD_RETRY_AFTER`, default 2).
+      schema: {type: integer, minimum: 1, maximum: 3600, default: 2}
+
+  pathItems:
+    Unsupported:
+      post:
+        tags: [Unsupported]
+        summary: Not served by inferd (501)
+        description: |
+          vLLM endpoints inferd does not serve answer 501 with code `unsupported_endpoint` (GET or POST):
+          `/v1/embeddings`, `/pooling`, `/classify`, `/v1/classify`, `/score`, `/v1/score`, `/rerank`, `/v1/rerank`,
+          `/v2/rerank`, `/v1/audio/transcriptions`, `/v1/audio/translations`, `/v1/audio/speech`, `/v1/responses`,
+          `/v1/images/generations`, `/v1/load_lora_adapter`, `/v1/unload_lora_adapter`.
+        responses:
+          '501': {$ref: '#/components/responses/Unsupported'}
+
+  responses:
+    BadRequest:
+      description: |
+        Malformed or unsupported input. Codes include `invalid_json`, `invalid_body`, `invalid_value`,
+        `unsupported` (a vLLM field inferd does not implement), `invalid_name`, `invalid_session_id`, `invalid_effort`,
+        `context_length_exceeded`, `context_prefix_mismatch`, `context_render`, `context_limit`, `offload_failed`,
+        `engine_error` (the engine refused the request).
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+          example:
+            error: {message: "max_tokens: must be between 1 and 262144", type: invalid_request_error, code: invalid_value, param: max_tokens}
+    Unauthorized:
+      description: Missing or wrong bearer key (only when `INFERD_API_KEY` is set).
+      headers:
+        WWW-Authenticate:
+          schema: {const: Bearer}
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+          example:
+            error: {message: "missing or invalid API key (Authorization: Bearer ...)", type: invalid_request_error, code: invalid_api_key}
+    NotFound:
+      description: |
+        Unknown path (`not_found`), unknown model with `INFERD_STRICT_MODEL=1` (`model_not_found`), or unknown context
+        (`context_not_found`). A wrong method on a known path is 405 `method_not_allowed`.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+          example:
+            error: {message: "no context 'repo-docs'", type: invalid_request_error, code: context_not_found}
+    TooLarge:
+      description: |
+        Over a size limit (`request_too_large`, `context_memory_limit`): body over `INFERD_MAX_BODY_MB` (100), more
+        than `INFERD_MAX_MESSAGES` (10,000) messages, over `INFERD_MAX_PROMPT_CHARS` (8,000,000) characters or
+        `INFERD_MAX_PROMPT_TOKENS` (1,048,576) tokens, or saved contexts over `INFERD_MAX_CONTEXT_MB` (1,024).
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+          example:
+            error: {message: "request body is 209715200 bytes; the limit is 104857600 (INFERD_MAX_BODY_MB)", type: invalid_request_error, code: request_too_large}
+    JsonValidationFailed:
+      description: |
+        Structured output (`response_format` json_schema, not constrained) that did not validate after the retries.
+        The error carries `attempts`, `validation_error` and `last_output`.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    InternalError:
+      description: A bug or an engine failure; the body never carries a traceback (`internal_error`, `engine_error`).
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+          example:
+            error: {message: internal error, type: server_error, code: internal_error}
+    Overloaded:
+      description: |
+        Retryable. `server_overloaded`: more than `INFERD_MAX_INFLIGHT` (256) requests in progress (streams included),
+        more than `INFERD_MAX_INFLIGHT_MB` (1,024) of request bodies in progress, or a tokenize / render / vision job
+        that waited over `INFERD_PREPROCESS_WAIT` (60 s) for one of `INFERD_MAX_PREPROCESS` (16) workers. Also 503
+        when the engine process is gone. Wait `Retry-After` seconds and retry. Requests inside these budgets are never
+        refused for lack of GPU memory: the engine queues them (admission by KV budget; see docs/SERVING.md).
+      headers:
+        Retry-After: {$ref: '#/components/headers/RetryAfter'}
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+          example:
+            error: {message: "server busy: 256 requests in progress (INFERD_MAX_INFLIGHT); retry later", type: server_error, code: server_overloaded}
+    EngineTimeout:
+      description: No engine event for `INFERD_EVENT_TIMEOUT` seconds (1,800); the request was cancelled (`engine_error`).
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    Unsupported:
+      description: An endpoint inferd does not serve.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+          example:
+            error: {message: "/v1/embeddings: embeddings is not supported by inferd (a generative chat model server); see docs/API-COMPAT.md", type: invalid_request_error, code: unsupported_endpoint}
+
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [message, type]
+          properties:
+            message: {type: string}
+            type:
+              type: string
+              enum: [invalid_request_error, server_error, invalid_response_error]
+            code:
+              type: string
+              examples: [invalid_value, server_overloaded, request_too_large, context_not_found, unsupported_endpoint]
+            param: {type: string}
+            attempts: {type: integer, description: '422 only'}
+            validation_error: {type: string, description: '422 only'}
+            last_output: {type: string, description: '422 only'}
+
+    Health:
+      type: object
+      required: [ok]
+      properties:
+        ok: {type: boolean}
+        error: {type: string}
+
+    Model:
+      type: object
+      required: [id, object]
+      properties:
+        id: {type: string}
+        object: {const: model}
+        created: {type: integer}
+        owned_by: {const: inferd}
+        root: {type: string, description: The checkpoint directory's name.}
+        parent: {type: 'null'}
+        max_model_len: {type: [integer, 'null']}
+        permission: {type: array, items: {}}
+
+    ContextName:
+      type: string
+      pattern: '^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$'
+    SessionName:
+      type: string
+      minLength: 1
+      maxLength: 128
+      description: Any string without control characters.
+    Effort:
+      type: string
+      enum: [none, low, medium, xhigh]
+      description: Reasoning effort, mapped to the chat template's enable_thinking / reasoning_effort.
+
+    InferdPolicy:
+      type: object
+      description: |
+        inferd's per-request block. The same fields are also accepted at the top level of the body; the `inferd` block
+        wins.
+      properties:
+        context: {$ref: '#/components/schemas/ContextName'}
+        session: {$ref: '#/components/schemas/SessionName'}
+        effort: {$ref: '#/components/schemas/Effort'}
+        cache:
+          type: string
+          enum: [keep, drop]
+          default: keep
+          description: '`drop`: a one-off request; it reads the cache but leaves nothing in it.'
+        max_context:
+          type: integer
+          minimum: 1
+          description: Caps this agent's prompt + output tokens (over-cap prompt is 400 `context_length_exceeded`).
+        priority:
+          type: integer
+          minimum: -10
+          maximum: 10
+          description: Higher is kept longer when the KV pool runs dry (values outside -10..10 are clamped).
+        json_retries:
+          type: integer
+          description: Attempts for unconstrained structured output before a 422.
+        constrained: {type: boolean, description: Constrained decoding for `response_format` json_schema.}
+        spec_sampling:
+          type: string
+          enum: [exact, truncate]
+          default: exact
+
+    ContentPart:
+      type: object
+      required: [type]
+      properties:
+        type:
+          type: string
+          enum: [text, input_text, output_text, refusal, image_url, input_image, image]
+        text: {type: string}
+        image_url:
+          oneOf:
+            - type: string
+            - type: object
+              properties:
+                url: {type: string, description: 'A data: URL. http(s) URLs only with INFERD_IMAGE_URLS=1, file paths only with INFERD_IMAGE_FILES=1.'}
+    ChatMessage:
+      type: object
+      required: [role]
+      properties:
+        role:
+          type: string
+          enum: [system, developer, user, assistant, tool]
+        content:
+          oneOf:
+            - type: string
+            - type: 'null'
+            - type: array
+              items: {$ref: '#/components/schemas/ContentPart'}
+        name: {type: string}
+        tool_calls:
+          type: array
+          items: {$ref: '#/components/schemas/ToolCall'}
+        tool_call_id: {type: string}
+        reasoning_content: {type: string}
+    Tool:
+      type: object
+      required: [type, function]
+      properties:
+        type: {const: function}
+        function:
+          type: object
+          required: [name]
+          properties:
+            name: {type: string}
+            description: {type: string}
+            parameters: {type: object}
+    ToolCall:
+      type: object
+      properties:
+        id: {type: string}
+        type: {const: function}
+        function:
+          type: object
+          properties:
+            name: {type: string}
+            arguments: {type: string, description: JSON text (an object is accepted in requests).}
+    ResponseFormat:
+      type: object
+      required: [type]
+      properties:
+        type:
+          type: string
+          enum: [text, json_object, json_schema]
+        json_schema:
+          type: object
+          properties:
+            name: {type: string}
+            strict: {type: boolean, description: 'true: constrained decoding (a supported JSON Schema subset).'}
+            schema: {type: object}
+
+    SamplingFields:
+      type: object
+      description: Sampling and vLLM fields shared by chat and completions (docs/API-COMPAT.md).
+      properties:
+        model: {type: string, description: Accepted with any value and echoed (404 for an unknown name with INFERD_STRICT_MODEL=1).}
+        max_tokens: {type: integer, minimum: 1, maximum: 262144}
+        max_completion_tokens: {type: integer, minimum: 1, maximum: 262144}
+        temperature: {type: number, minimum: 0, maximum: 2}
+        top_p: {type: number, exclusiveMinimum: 0, maximum: 1}
+        top_k: {type: integer, minimum: -1, description: '-1 or 0: off. Omitted: generation_config.json.'}
+        min_p: {type: number, minimum: 0, maximum: 1}
+        seed: {type: integer}
+        n: {type: integer, minimum: 1, maximum: 16, description: Up to INFERD_MAX_N (16).}
+        best_of: {type: integer, description: Must equal n.}
+        stop:
+          oneOf:
+            - type: string
+            - type: array
+              maxItems: 64
+              items: {type: string, maxLength: 4096}
+        stop_token_ids: {type: array, maxItems: 64, items: {type: integer, minimum: 0}}
+        include_stop_str_in_output: {type: boolean}
+        ignore_eos: {type: boolean}
+        min_tokens: {type: integer, minimum: 0}
+        presence_penalty: {type: number, minimum: -2, maximum: 2}
+        frequency_penalty: {type: number, minimum: -2, maximum: 2}
+        repetition_penalty: {type: number, exclusiveMinimum: 0, maximum: 100}
+        logit_bias:
+          type: object
+          maxProperties: 1024
+          additionalProperties: {type: number, minimum: -100, maximum: 100}
+        allowed_token_ids: {type: array, minItems: 1, items: {type: integer, minimum: 0}}
+        bad_words: {type: array, maxItems: 128, items: {type: string, maxLength: 1000}}
+        skip_special_tokens: {type: boolean}
+        return_tokens_as_token_ids: {type: boolean}
+        return_token_ids: {type: boolean}
+        truncate_prompt_tokens: {type: integer, minimum: -1, description: 'Keep the last k prompt tokens (-1: the model limit; 0 is invalid).'}
+        request_id: {type: string, maxLength: 128}
+        user: {type: string}
+        metadata: {type: object}
+        stream: {type: boolean, default: false}
+        stream_options:
+          type: object
+          properties:
+            include_usage: {type: boolean}
+            continuous_usage_stats: {type: boolean}
+        response_format: {$ref: '#/components/schemas/ResponseFormat'}
+        guided_json: {type: object, description: As response_format json_schema with strict true.}
+        structured_outputs:
+          type: object
+          description: 'vLLM >= 0.10: one of json, json_object, choice, regex (grammar and structural_tag: 400).'
+        effort: {$ref: '#/components/schemas/Effort'}
+        max_context: {type: integer, minimum: 1}
+        priority: {type: integer}
+        session: {$ref: '#/components/schemas/SessionName'}
+        cache: {type: string, enum: [keep, drop]}
+        inferd: {$ref: '#/components/schemas/InferdPolicy'}
+
+    ChatCompletionRequest:
+      allOf:
+        - $ref: '#/components/schemas/SamplingFields'
+        - type: object
+          required: [messages]
+          properties:
+            messages:
+              type: array
+              minItems: 1
+              maxItems: 10000
+              items: {$ref: '#/components/schemas/ChatMessage'}
+            max_tokens: {type: integer, default: 4096}
+            tools:
+              type: array
+              items: {$ref: '#/components/schemas/Tool'}
+            tool_choice:
+              oneOf:
+                - type: string
+                  enum: [none, auto, required]
+                - type: object
+                  required: [type, function]
+                  properties:
+                    type: {const: function}
+                    function:
+                      type: object
+                      required: [name]
+                      properties:
+                        name: {type: string}
+            parallel_tool_calls: {type: boolean}
+            logprobs: {type: boolean}
+            top_logprobs: {type: integer, minimum: 0, maximum: 20}
+            guided_choice: {type: array, items: {type: string}}
+            guided_regex: {type: string}
+            enable_thinking: {type: boolean}
+            reasoning_effort: {type: string}
+            chat_template_kwargs:
+              type: object
+              properties:
+                enable_thinking: {type: boolean}
+                reasoning_effort: {type: string}
+            add_generation_prompt: {type: boolean}
+            continue_final_message: {type: boolean}
+            echo: {type: boolean}
+            documents: {type: array, items: {}}
+            chat_template:
+              type: string
+              description: Refused (400) unless the server runs with INFERD_TRUST_REQUEST_CHAT_TEMPLATE=1.
+
+    CompletionRequest:
+      allOf:
+        - $ref: '#/components/schemas/SamplingFields'
+        - type: object
+          required: [prompt]
+          properties:
+            prompt:
+              description: A string, a list of strings, a list of token ids, or a list of such lists (at most 16 prompts).
+              oneOf:
+                - type: string
+                - type: array
+                  items:
+                    oneOf:
+                      - type: string
+                      - type: integer
+                      - type: array
+                        items: {type: integer}
+            max_tokens: {type: integer, default: 16}
+            logprobs: {type: integer, minimum: 0, maximum: 20}
+            echo: {type: boolean}
+            suffix: {type: string, description: Rejected (400) when non-empty, as in vLLM.}
+
+    Usage:
+      type: object
+      required: [prompt_tokens, completion_tokens, total_tokens]
+      properties:
+        prompt_tokens: {type: integer}
+        completion_tokens: {type: integer}
+        total_tokens: {type: integer}
+        prompt_tokens_details:
+          type: object
+          properties:
+            cached_tokens: {type: integer, description: Prompt tokens served from the prefix cache.}
+
+    ChatCompletion:
+      type: object
+      required: [id, object, created, model, choices]
+      properties:
+        id: {type: string}
+        object: {const: chat.completion}
+        created: {type: integer}
+        model: {type: string}
+        system_fingerprint: {type: 'null'}
+        choices:
+          type: array
+          items:
+            type: object
+            required: [index, message, finish_reason]
+            properties:
+              index: {type: integer}
+              message:
+                type: object
+                properties:
+                  role: {const: assistant}
+                  content: {type: [string, 'null']}
+                  tool_calls:
+                    type: [array, 'null']
+                    items: {$ref: '#/components/schemas/ToolCall'}
+                  reasoning_content: {type: [string, 'null']}
+                  reasoning: {type: [string, 'null']}
+              logprobs: {type: [object, 'null']}
+              finish_reason:
+                type: string
+                enum: [stop, length, tool_calls]
+              stop_reason:
+                type: [string, integer, 'null']
+              token_ids: {type: array, items: {type: integer}}
+        usage: {$ref: '#/components/schemas/Usage'}
+        prompt_token_ids: {type: array, items: {type: integer}}
+        inferd:
+          type: object
+          description: 'inferd extras: sampling (the effective settings), and for structured output json_attempts, json_seconds, json_constrained.'
+
+    Completion:
+      type: object
+      required: [id, object, created, model, choices]
+      properties:
+        id: {type: string}
+        object: {const: text_completion}
+        created: {type: integer}
+        model: {type: string}
+        choices:
+          type: array
+          items:
+            type: object
+            required: [index, text, finish_reason]
+            properties:
+              index: {type: integer}
+              text: {type: string}
+              logprobs: {type: [object, 'null']}
+              finish_reason: {type: string, enum: [stop, length]}
+              stop_reason: {type: [string, integer, 'null']}
+              prompt_token_ids: {type: array, items: {type: integer}}
+              token_ids: {type: array, items: {type: integer}}
+        usage: {$ref: '#/components/schemas/Usage'}
+
+    ContextCreate:
+      type: object
+      description: Give `messages`, or a `system` prompt and/or `documents`.
+      properties:
+        name: {$ref: '#/components/schemas/ContextName'}
+        system: {type: string}
+        documents:
+          oneOf:
+            - type: string
+            - type: array
+              items: {type: string}
+        messages:
+          type: array
+          items: {$ref: '#/components/schemas/ChatMessage'}
+        tools:
+          type: array
+          items: {$ref: '#/components/schemas/Tool'}
+        effort: {$ref: '#/components/schemas/Effort'}
+        persist:
+          type: string
+          enum: [memory, ssd]
+          default: memory
+          description: '`ssd` also writes it to the SSD tier (needs SPILL_DIR).'
+        ttl: {type: number, minimum: 0, description: Seconds without a launch before it is dropped (0 or null never).}
+    Context:
+      type: object
+      required: [id, object]
+      properties:
+        id: {type: string}
+        object: {const: context}
+        created: {type: integer}
+        effort: {$ref: '#/components/schemas/Effort'}
+        persist: {type: string, enum: [memory, ssd]}
+        tools: {type: integer, description: Number of tools.}
+        messages: {type: integer, description: Number of messages.}
+        tokens: {type: [integer, 'null']}
+        ttl: {type: number}
+        expires_at: {type: [number, 'null']}
+        launches: {type: integer}
+        variants:
+          type: array
+          items:
+            type: object
+            properties:
+              effort: {$ref: '#/components/schemas/Effort'}
+              tokens: {type: integer}
+              kv_tokens: {type: [integer, 'null']}
+              prefill_s: {type: [number, 'null']}
+              cached_at_save: {type: [integer, 'null']}
+              pinned: {type: [boolean, 'null']}
+              resident:
+                type: object
+                properties:
+                  gpu: {type: [boolean, 'null']}
+                  ssd: {type: [boolean, 'null']}
+              kv_mib: {type: [number, 'null']}
+    Deleted:
+      type: object
+      required: [id, object, deleted]
+      properties:
+        id: {type: string}
+        object: {type: string, enum: [context, session]}
+        deleted: {type: boolean}
+    CacheStats:
+      type: object
+      description: Engine occupancy in KV blocks of 32 tokens, plus the SSD tier. Fields may grow between releases.
+      additionalProperties: true
+      properties:
+        kv_blocks: {type: integer}
+        kv_free: {type: integer}
+        kv_running: {type: integer}
+        kv_cached: {type: integer}
+        kv_cached_only: {type: integer}
+        kv_pinned: {type: integer}
+        snapshots: {type: integer}
+        session_snapshots: {type: integer}
+        sessions: {type: integer}
+        running: {type: integer}
+        waiting: {type: integer}
+        preempted: {type: integer}
