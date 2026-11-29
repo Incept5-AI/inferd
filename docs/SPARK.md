@@ -33,7 +33,7 @@ binaries (`fn_inferd`, `ds_inferd`) link NCCL.
 ```bash
 cd engine
 ./run.sh 8300 1                      # Qwen3.8-27B + DFlash2; port 8300; arg 2: 1 = drafting on, 0 = off
-MODEL=fn  MAX_CTX=131072 ./run.sh    # Qwen3.8-Flash-Next (always set MAX_CTX)
+MODEL=fn  MAX_CTX=131072 ./run.sh    # Qwen3.8-Flash-Next (always set MAX_CTX; ~94 GiB of device memory)
 MODEL=ink ./run.sh                   # Inkling 2 Mini
 MODEL=q36 ./run.sh                   # Qwen3.6-35B-A3B
 VISION=1 MODEL=fn MAX_CTX=65536 ./run.sh   # with image input
@@ -132,7 +132,7 @@ Flash-Next with drafting, and any model in the fast preset, can differ from undr
 | `MODEL` | `27b` | `27b`, `fn`, `ink`, `q36`, `ds` |
 | `SNAP`, `DRAFT` | HF cache | checkpoint / drafter directory |
 | `MAX_SEQS` | 32 | concurrent sequences |
-| `KV_GB` | 52 (size per model) | KV pool (Flash-Next 16-20, 27B 36-48, DeepSeek per box) |
+| `KV_GB` | 52 (size per model) | KV pool (Flash-Next 16-20, 27B 36-48, DeepSeek per box). Flash-Next allocates about 94 GiB of device memory in all even at `KV_GB=16`: it needs a whole Spark |
 | `SNAPSHOTS` | 48 | prefix-cache state snapshots |
 | `MAX_CTX` | per model | longest context (set it for Flash-Next) |
 | `PREFILL_CHUNK`, `PREFILL_BUSY` | 2048, 1024 | prompt chunk; prefill rows per step while others decode |

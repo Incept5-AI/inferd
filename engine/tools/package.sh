@@ -126,6 +126,12 @@ done
 for f in ${(u)${(f)"$(grep -o -E 'frontend && [^ ]+ [a-z_0-9]+\.py|frontend && [A-Z_]+=[^ ]+ [^ ]+ [a-z_0-9]+\.py' tools/release_gate.sh | grep -o -E '[a-z_0-9]+\.py$')"}}; do
   [[ -f $D/frontend/$f ]] || die "staging is missing frontend/$f (used by release_gate.sh)"
 done
+# Privacy: no builder paths or names inside any staged binary or metallib
+for b in $D/build/*(.N); do
+  [[ ${b:t} == BUILD-INFO ]] && continue
+  hit=$(strings -a "$b" | grep -E "/home/|/Users/|jdavies|\.ts\.net" | head -3)
+  [[ -z $hit ]] || die "${b#$STAGE/} embeds a builder path or name: $hit"
+done
 srcs=($D/**/*.(metal|h|mm|cc|cpp|air)(N))
 (( $#srcs == 0 )) || die "sources in the staging directory: ${srcs#$STAGE/}"
 

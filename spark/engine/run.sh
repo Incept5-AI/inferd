@@ -40,7 +40,11 @@ ROOT=$(cd .. && pwd); RUN=$ROOT/run; LOGS=$ROOT/logs; mkdir -p $RUN $LOGS; chmod
 [ -n "${WEIGHTS:-}" ] && [ "$WEIGHTS" != "$SNAP" ] && export CONVERT=1 CONFIG_DIR=${CONFIG_DIR:-$SNAP}
 nohup $BIN "${WEIGHTS:-$SNAP}" $RUN/inferd.sock "$DRAFT" > $LOGS/inferd.log 2>&1 &
 echo $! > $RUN/inferd.pid
-for i in $(seq 1 400); do grep -q "listening on" $LOGS/inferd.log && break; sleep 2; done
+for i in $(seq 1 400); do
+  grep -q "listening on" $LOGS/inferd.log && break
+  kill -0 "$(cat $RUN/inferd.pid)" 2>/dev/null || { echo "inferd exited before listening (log: $LOGS/inferd.log)"; tail $LOGS/inferd.log; exit 1; }
+  sleep 2
+done
 grep "listening on" $LOGS/inferd.log || { echo "inferd failed"; tail $LOGS/inferd.log; exit 1; }
 CSNAP=/hf/${SNAP#$HOME/.cache/huggingface/}
 SNAPMNT=""  # a checkpoint outside the HF cache (e.g. ~/models/<name>): mounted read-only at /snap
