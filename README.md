@@ -69,11 +69,26 @@ git clone https://github.com/Incept5-AI/inferd && cd inferd && git checkout v0.5
 
 </details>
 
-<details><summary><b>2. Install</b>: <code>./install.sh --model 27b</code></summary>
+<details><summary><b>2. Use a model you already have</b> (or download one)</summary>
 
-One command sets up the small Python front end and downloads Qwen3.8-27B with its draft model into
-`~/models` (about 17 GB). Safe to run again. Already have the model in LM Studio or the Hugging Face cache?
-`install.sh` finds it and skips the download.
+Most people already have models on disk. inferd looks for them first and loads them where they are, with no copy:
+
+```bash
+./install.sh              # sets up the small Python front end; downloads nothing
+./install.sh --list       # models it found in ~/models, the Hugging Face cache and LM Studio
+./run.sh plan ~/.lmstudio/models/mlx-community/Qwen3.6-35B-A3B-4bit   # fit, memory, start-up time; loads nothing
+```
+
+- **Loads as it is:** any MLX folder of a supported model (4- to 8-bit or bf16), e.g. LM Studio's
+  `~/.lmstudio/models/<org>/<name>` or a Hugging Face cache snapshot
+  `~/.cache/huggingface/hub/models--<org>--<name>/snapshots/<rev>`. The engine is picked from the checkpoint.
+- **Hugging Face bf16 releases** of Qwen3.5 / 3.6 / 3.8 load directly; `--quant a8|a4` makes them 8- or 4-bit while
+  loading (lossy). A load over about 30 s writes a conversion cache (`.inferd-cache`, beside the model folder).
+- **GGUF on a Mac:** `run.sh plan` reads a `.gguf`, but 0.5.0 cannot serve one through `run.sh start` yet: the front end
+  needs a folder with the tokenizer. On the DGX Spark a GGUF loads through `WEIGHTS=` (preview, [docs/SPARK.md](docs/SPARK.md)).
+  Ollama keeps its GGUFs as unnamed blobs, which inferd does not pick up.
+
+**No model yet?** One command downloads Qwen3.8-27B with its draft model into `~/models` (about 17 GB):
 
 ```bash
 ./install.sh --model 27b
@@ -81,12 +96,15 @@ One command sets up the small Python front end and downloads Qwen3.8-27B with it
 
 </details>
 
-<details><summary><b>3. Start it</b>: <code>./run.sh start --model 27b</code></summary>
+<details><summary><b>3. Start it</b>: <code>./run.sh start --model &lt;folder or name&gt;</code></summary>
 
-The engine and its OpenAI-compatible server start on port 8300, sized for your Mac's memory.
+The engine and its OpenAI-compatible server start on port 8300, sized for your Mac's memory. A model given by folder
+runs without a draft model unless you add `--draft <folder>`; the names `27b`, `27b-8bit` and `flash-next` bring theirs.
 
 ```bash
-./run.sh start --model 27b
+./run.sh start --model ~/.lmstudio/models/mlx-community/Qwen3.6-35B-A3B-4bit
+./run.sh start --model ~/.cache/huggingface/hub/models--Qwen--Qwen3.8-27B/snapshots/<rev> --quant a4
+./run.sh start --model 27b              # by name: the 27B 4-bit + its drafter
 ```
 
 </details>

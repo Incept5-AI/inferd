@@ -71,6 +71,11 @@ wrong port and time out. Use the same values on both boxes.
 
 ## Loading HF and GGUF checkpoints (preview)
 
+**Already have a model?** Each model's own checkpoint (table in [MODELS.md](MODELS.md)) is found in the Hugging Face
+cache by default. A GGUF file or a Hugging Face folder you already have loads through `WEIGHTS=` as below; `SNAP` must
+still name a folder with that model's tokenizer and chat template (by default the native checkpoint in the cache). A
+GGUF is recognised by its `.gguf` name, so Ollama's unnamed blobs are not picked up.
+
 By default every Spark engine reads its own native checkpoint (above). As a **preview** in 0.5.0, the 27B, the 35B and
 Inkling can also load other sources, converted at load tensor by tensor (no conversion step beforehand, no copy on disk).
 It is opt-in: point `WEIGHTS` at the source (run.sh then sets `CONVERT=1`); without it every loader behaves exactly as

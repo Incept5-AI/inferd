@@ -17,6 +17,10 @@
 - M5 / M6 GPUs are the primary target. M1 to M4 GPUs (no GPU neural accelerators) use a separate, lightly tested path.
 - Prebuilt Mac downloads are for macOS 27 only (a binary refuses another macOS major). On macOS 26, build from source on
   that Mac: a macOS 26 Metal target computes wrong logits on macOS 27, so one build cannot serve both.
+  **macOS 26 is beta and untested for 0.5.0.** No 0.5.0 test Mac runs macOS 26; release 0.4.0 passed the full release
+  gate on two external testers' macOS 26 Macs (docs/MACHINES.md). The GPU kernels are built and verified with macOS 27's
+  Metal toolchain, and the M5 / M6 neural-accelerator paths have never been checked on macOS 26: a source build there
+  should run, but treat its speed and results as unverified and report problems.
 - Flash-Next, GLM-5.3-Flash and Hy4-flash need a 256 GB Mac Studio; GLM-5.3 and DeepSeek V4.1 Flash a 512 GB one.
   DeepSeek V4.1, GLM-5.3-Flash and Hy4-flash have no SSD tier and no drafter on the Mac in this release.
 - Images on Macs up to 64 GB: start with `VISION=1` so memory is reserved for the encoder.
