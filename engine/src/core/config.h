@@ -446,10 +446,12 @@ constexpr double kBig = 1e18;
   X(ADMIT_LOOKAHEAD, Perf, None, Atoi, 8, "", -kBig, kBig, "admission look-ahead") \
   X(ADMIT_AGE, Perf, None, Atoi, 4, "", -kBig, kBig, "admission age") \
   X(ADMIT_RESERVE, Perf, None, Int, 512, "", 0, 1 << 24, "generated tokens budgeted per admitted turn") \
+  X(ADMIT_GATHER_MS, Perf, None, Int, 0, "", 0, 10000, "an idle engine waits for requests right behind the first (gap ms; 0 off)") \
+  X(ADMIT_GATHER_MAX_MS, Perf, None, Int, 100, "", 0, 60000, "ADMIT_GATHER_MS: longest wait from the first request") \
   X(EVICT_BATCH, Perf, None, Int, 64, "", 1, 1 << 24, "snapshots evicted per batch") \
   X(FANOUT_MIN, Perf, None, Atoi, 1024, "", -kBig, kBig, "shared tokens worth waiting for") \
   X(SNAP_BRANCH_MIN, Perf, None, Int, 256, "", 0, 1 << 30, "snapshot where a prompt branches (0 off)") \
-  X(MID_SNAP, Perf, None, Atoi, 1, "", -kBig, kBig, "lone prompt's end snapshot inside its last chunk (0 off)") \
+  X(MID_SNAP, Perf, None, Atoi, 1, "", -kBig, kBig, "prompt-end snapshot inside the chunk that runs past it: 1 a lone prompt, 2 any step (midsnap: mixed steps, MTP, bf16 state); 0 off") \
   X(SNAP_GEN, Perf, None, Int, 128, "", 0, 1 << 24, "decode snapshot interval (rounded down to KV blocks)") \
   X(DSNAP_SPILL, Perf, None, Atoi, 1, "0 under `exact` / `fast` for a dense DFlash2 target (with SNAP_CAPTURE); 1 elsewhere", 0, 1, "0: a decode snapshot dropped as redundant (a deeper snapshot on its unbranched chain) is not written to the SSD tier (q27-gap 25 Nov; host-only)") \
   X(SPILL_ASYNC, Perf, None, Atoi, 1, "", 0, 1, "SSD tier: file writes on a writer thread (the state slot copied to host memory, KV blocks pinned until written; restores and drops wait for the writer). Host-only, same bits (q27-gap 25 Nov; default 1 since 28 Nov, user decision; 0 = synchronous writes)") \

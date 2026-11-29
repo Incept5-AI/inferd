@@ -36,6 +36,8 @@ inline void Qwen35::encode_gdn(Enc& e, Layer& ly, int T, int S, const GdnArgs& g
     return;
   }
   const bool ms = ms_dst >= 0;  // mid-step snapshot armed (encode_step checked it: S == 1, this path, fp32 state)
+  const int ms_k = fpf ? ms_n : 0;  // MID_SNAP=2: armed sequences (fill_mid_snaps checked them; mid_snap_ok: this path)
+  if (ms_n > 0 && !fpf) { fprintf(stderr, "mid-step snapshot: step of %d rows is off the GDN prefill path\n", T); abort(); }
   if (fpf) {
     e.k("gdn_conv_pf").buf(0, proj).buf(1, conv_state[ly.idx]).buf(2, ly.conv_w).buf(3, co).buf(4, io.slot)
         .args(5, ga).buf(6, io.seq_start).buf(7, io.tseq).buf(8, tx);
@@ -44,6 +46,11 @@ inline void Qwen35::encode_gdn(Enc& e, Layer& ly, int T, int S, const GdnArgs& g
       e.k("gdn_conv_pf_state").buf(0, proj).buf(1, conv_state[ly.idx]).buf(4, ms_tab).args(5, ga).buf(6, io.seq_start)
           .buf(7, ms_tab.at(4)).buf(9, io.spec);
       e.threads(S3(cfg.conv_dim(), 1), S3(256));
+    }
+    if (ms_k) {  // MID_SNAP=2: each armed sequence's conv state at its point, into its snapshot slot (rows >= 3)
+      e.k("gdn_conv_pf_state").buf(0, proj).buf(1, conv_state[ly.idx]).buf(4, ms2_at(2)).args(5, ga).buf(6, ms2_at(3))
+          .buf(7, ms2_at(4)).buf(9, ms2_at(5));
+      e.threads(S3(cfg.conv_dim(), ms_k), S3(256));
     }
     e.k("gdn_conv_pf_state").buf(0, proj).buf(1, conv_state[ly.idx]).buf(4, io.slot).args(5, ga).buf(6, io.seq_start)
         .buf(7, io.seq_len).buf(9, io.spec);
@@ -74,7 +81,19 @@ inline void Qwen35::encode_gdn(Enc& e, Layer& ly, int T, int S, const GdnArgs& g
           .args(6, ga).buf(7, start).buf(8, len).buf(9, io.spec);
       e.threads(S3(32, cfg.ldv / fn_gdn_r, S * cfg.lhv), S3(32, 4, 1));
     };
-    if (ms) {  // mid-step snapshot: the rows before the point, a copy of the fp32 state, then the rest from it
+    if (ms_k) {  // MID_SNAP=2: every sequence up to its point (or end), the armed states copied, the armed rest from them
+      run(io.seq_start, ms2_at(6));
+      const size_t ps = (size_t)cfg.lhv * cfg.ldv * cfg.ldk * state_elem();
+      const uint nv = (uint)(ps / 16);
+      for (int k = 0; k < ms_k; k++) {
+        const int src = io.slot.ptr<int>()[ms2[k].seq];
+        e.k("copy_u4").buf(0, ssm_state[ly.idx].at((size_t)src * ps)).buf(1, ssm_state[ly.idx].at((size_t)ms2[k].dst * ps)).args(2, nv);
+        e.threads(S3(nv), S3(256));
+      }
+      e.k(sn).buf(0, co).buf(1, gb).buf(2, bb).buf(3, ssm_state[ly.idx]).buf(4, ybuf).buf(5, ms2_at(7))
+          .args(6, ga).buf(7, ms2_at(8)).buf(8, ms2_at(9)).buf(9, ms2_at(5));
+      e.threads(S3(32, cfg.ldv / fn_gdn_r, ms_k * cfg.lhv), S3(32, 4, 1));
+    } else if (ms) {  // mid-step snapshot: the rows before the point, a copy of the fp32 state, then the rest from it
       run(io.seq_start, ms_tab.at(4));
       const size_t ps = (size_t)cfg.lhv * cfg.ldv * cfg.ldk * state_elem();
       const uint nv = (uint)(ps / 16);

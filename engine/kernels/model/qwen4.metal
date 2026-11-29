@@ -172,8 +172,10 @@ kernel void ple_conv(device const bfloat* normed [[buffer(0)]], device const bfl
     hx[i] = bfloat(float(hx[i]) + out);
     for (int j = 0; j < L - 1; j++) hist[j] = hist[j + 1];
     hist[L - 1] = x;
-    if (p.ms && b == 0 && r + 1 == ms[1]) {  // MID_SNAP (S == 1): the history after the rows before the point
-      device bfloat* sd = state + (size_t)ms[0] * L * p.C;
+    // MID_SNAP: the history after the rows before the point. ms holds {dst slot or -1, row} per sequence (the lone
+    // path's {dst, row, ...} is sequence 0's pair; MID_SNAP=2 fills one pair per sequence of the step).
+    if (p.ms && ms[2 * b] >= 0 && r + 1 == ms[2 * b + 1]) {
+      device bfloat* sd = state + (size_t)ms[2 * b] * L * p.C;
       for (int i = 0; i < L; i++) sd[(size_t)i * p.C + c] = bfloat(hist[i]);
     }
   }

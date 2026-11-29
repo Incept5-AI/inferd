@@ -134,6 +134,20 @@ struct Model : core::CacheView {
   // snapshot ends a step and the last 16-47 prompt rows pay a step of their own (M5 Pro 27B: ~195 ms per request).
   virtual bool mid_snap_ok(int /*T*/) const { return false; }
   virtual void set_mid_snap(int /*src*/, int /*row*/, int /*dst*/) {}
+  // MID_SNAP=2 (midsnap lane, 28 Nov; contract agreed with the CUDA side): any step, lone or mixed (beside decoders and
+  // other prefills). Per sequence at most one point: seq = the sequence's index in the step's StepHost order (backends
+  // may reorder internally), row = rows of that sequence's chunk before the point, counted from its first row (its
+  // ctx0), the chunk a prefill (spec 0), dst = the state slot to write. The backend writes every per-slot recurrent
+  // state at the point into dst (GDN ssm state in its storage precision, conv tail, model extras such as Flash-Next's
+  // PLE history); KV needs nothing (the point is block-aligned and the blocks before it are entered into the trie). A
+  // backend whose MTP or other KV is NOT addressed through the sequence's block table must copy it too. Ordering: every
+  // mid-step write happens inside the step's encode, after its block table is in place (set_batch / StepDev::fill).
+  // mid_snap_ok(T, rows, row): may the next step hold such a point (T = the step's rows so far, a lower bound: the
+  // backend must also accept any larger T up to the step cap; rows = the sequence's chunk; row = the point). Called at
+  // planning; set_mid_snaps after set_batch arms the next encode_step (n == 0 disarms).
+  struct MidSnap { int seq, row, dst; };
+  virtual bool mid_snap_ok(int /*T*/, int /*rows*/, int /*row*/) const { return false; }
+  virtual void set_mid_snaps(const MidSnap* /*v*/, int /*n*/) {}
   // Replay snapshot (SNAP_CAPTURE, q27-gap 25 Nov): after set_batch, arm the next encode_step's GDN replay to also write
   // verify sequence b's recurrent state after its first k committed rows into slot dst (written only when the GPU
   // commits at least k rows; the caller checks the commit). Chains, and token trees along the accepted path.
