@@ -23,6 +23,9 @@ vLLM from 8 agents.
 **Select it:** Mac `INFERD_PRESET=fast ./run.sh start ...` (`exact` is the default; `run.sh start --dry-run` prints
 what was resolved). Spark: see [SPARK.md](SPARK.md#presets).
 
+**Upgrading from 0.4.x:** the default is now `exact` (bf16 KV), which holds about half the KV tokens of 0.4.x's
+8-bit KV in the same memory. Use `fast` for 0.4.x-like capacity, or `legacy` for 0.4.x behaviour exactly.
+
 **`legacy`** (Mac): the 0.4.x settings (8-bit KV, int8 activations and the other pre-preset defaults), kept selectable
 with `INFERD_PRESET=legacy` so earlier measurements can be reproduced; some benchmark rows were measured with it and
 say so.
