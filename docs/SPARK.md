@@ -58,10 +58,10 @@ SNAP=~/.cache/huggingface/converted/qwen3.8-27b-fp8-pc ./run.sh
   `EP=2 EP_RANK=0 EP_ADDR=<first box's fabric IP> MODEL=fn ./run.sh`. Use the same `MAX_SEQS`, `PREFILL_CHUNK`,
   `KV_GB`, `SNAPSHOTS`, `STATE`, `MAX_CTX` on both.
 - **DeepSeek V4.1 Flash, tensor parallel (2 boxes required):** weights: an EXL3 pack (tested:
-  `Mia-AiLab/DeepSeek-V4.1-Flash-1017-EXL3-EAQ-v1-2.9-bpw`, set `SNAP=`), plus the official release directory
-  `deepseek-ai/DeepSeek-V4.1-Flash-1017` for its config and the two Engram table shards (`DS_RELEASE=`; only shards
-  47-48 and config/index are read). Once, build the Engram hashing tables:
-  `python3 tools/ds_meta.py <DeepSeek-V4.1-Flash-1017 dir> data/ds_meta.bin` (in the vLLM image). Then on the second
+  `Mia-AiLab/DeepSeek-V4.1-Flash-1017-EXL3-EAQ-v1-2.9-bpw`, set `SNAP=`; its `tokenizer.json` is the one used), plus,
+  from the official release `deepseek-ai/DeepSeek-V4.1-Flash-1017` (`DS_RELEASE=`), only `config.json`,
+  `model.safetensors.index.json` and shards 47-48 (the Engram tables). The Engram hashing tables (`data/ds_meta.bin`)
+  are built automatically on first start (a few seconds, logged). Then on the second
   box `DS_ADDR=<first box's fabric IP> ./run_ds1.sh`, on the first `DS_WORLD=2 DS_RANK=0 DS_ADDR=<same IP> MODEL=ds ./run.sh`.
 
 Both two-box modes use NCCL over the QSFP link. Set `NCCL_SOCKET_IFNAME` to the QSFP interface (e.g. `enp1s0f1np1`;
