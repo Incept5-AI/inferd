@@ -35,4 +35,3 @@
 - Native checkpoints are HF NVFP4 / per-channel FP8 / MXFP8 (EXL3 for DeepSeek). Loading HF block-FP8 and GGUF is a
   preview for the 27B and experimental for the 35B and Inkling (SPARK.md); Flash-Next and DeepSeek GGUFs are not yet
   supported.
-<!-- RELEASE: add anything the frozen head's gates leave open (inferd-spark, main). -->
