@@ -140,13 +140,16 @@ preset). Dates are the competitor runs.
 
 First token at 64 agents x 16k: inferd 1.16 s (fast) / 1.48 s (exact), vLLM 21 s.
 
-64k follow-ups, 1 / 8 / 16 agents (earlier builds, 26-27 Nov): 27B 42.8 / 124.6 / 192.4 vs vLLM 0.34 32.2 / 105.6 / 128.5; Inkling 36.8 / 115.3 / 148.4 vs vLLM nightly 39.9 / 93.7 /
+64k follow-ups, 1 / 8 / 16 agents (earlier builds, 26-27 Nov): Flash-Next inferd 62.2 / 232.2 / 285.3 vs TensorFold
+1.3.5 77.3 / 42.5 / 19.6; 27B 42.8 / 124.6 / 192.4 vs vLLM 0.34 32.2 / 105.6 / 128.5; Inkling 36.8 / 115.3 / 148.4 vs vLLM nightly 39.9 / 93.7 /
 115.6.
 
 Where inferd trails: one 27B agent (median 36 vs vLLM 0.34's 43, one run, B, 25 Nov; reply-dependent, 34-48), Inkling
 under the exact preset (the default) from 8 agents (vLLM nightly 14-33% ahead: 123 vs 106
 at 8, 174 vs 137 at 16, 246 vs 164 at 32, 305 vs 212 at 64; B, 27 Nov; the fast preset leads at every count), one
-Inkling agent at 64k (vLLM -8%; earlier build, 27 Nov),
+Inkling agent at 64k (vLLM -8%; earlier build, 27 Nov), one Flash-Next agent (TensorFold 1.3.5 ahead by 12% on 16k
+decode and 20% on 64k follow-ups; earlier inferd build, 26-27 Nov; the release build's same-session comparison is
+pending),
 <!-- RELEASE: Flash-Next vs TensorFold on the Spark held until TensorFold 1.3.5's same-session rows land. -->
 and DeepSeek at 8 agents and below, where TensorFold's DSpark drafter pays and inferd has no DeepSeek drafter on the
 Spark yet (inferd leads from 16 agents). The competitors' first tokens reach 11-246 s
@@ -208,7 +211,8 @@ B). Fast runs: 25.2 (a 53-token reply that ended after a tool call), 35.4, 35.4,
 
 ## 3. Agents on Macs
 
-On the 64 GB M5 Pro, Splash 1.7.3 leads on the 35B at 8-32 x 16k and 8-16 x 4k and on the 27B at 8-16 x 16k (it
+On the Mac Studio, TensorFold 1.3.7 leads Flash-Next at 2 streams by 15-19% (`ctxbench`, 28 Nov, earlier build; not
+re-measured on the release build). On the 64 GB M5 Pro, Splash 1.7.3 leads on the 35B at 8-32 x 16k and 8-16 x 4k and on the 27B at 8-16 x 16k (it
 decodes four streams at a time and queues the rest), and oMLX 0.8.4's MTP leads on Inkling at 8-12 x 4k. inferd leads
 at 32-64 x 4k, on the 32 GB M6, and against llama.cpp and mlx-lm everywhere.
 
@@ -390,6 +394,7 @@ Same machine and harness unless marked; Δ is signed so that + means inferd is b
 | | first token, 16k cold | 2.95 s (exact) / 3.00 s (fast) | oMLX 0.8.4 3.67 s; TensorFold 1.3.7 3.35 s | 20% faster than oMLX, 12% faster than TensorFold |
 | Flash-Next, DGX Spark (release build, 29 Nov) | decode 2k / 16k / 64k (fast) | 79.8 / 76.5 / 69.8 | TensorFold 1.3.5: TBD; TensorFold 1.1.7 (cluster production pin) 75.2 / 74.7 / 70.6 | TBD |
 | | cold prefill 2k / 16k / 64k | 2,026 / 2,298 / 1,954 | TensorFold 1.3.5: TBD; TensorFold 1.1.7 (cluster production pin) 1,966 / 2,254 / 2,209 | TBD |
+| Flash-Next, DGX Spark (earlier build, 26-27 Nov) | decode 16k / cold prefill 16k | 64.0 / 1,796 | TensorFold 1.3.5 72.8 / 2,060 (26 Nov) | -12% / -13% |
 | 27B, M5 Pro 64 GB | prefill 2k / 16k | 529 / 449 | TensorFold 1.3.5 460 / 413 (26 Nov) | +15% / +9% |
 | | plain decode 2k / 16k | 17.1 / 16.0 | TensorFold 1.3.5 17.2 / 15.8 | level |
 | | drafted, prose 2k / 16k | 37.9 / 35.3 | TensorFold 1.3.5 43.1 / 36.5 | -12% / -3% |
