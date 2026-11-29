@@ -250,6 +250,7 @@ struct Scheduler {
     bool snap_due = false;     // SNAP_GEN: the last step ended exactly on a decode snapshot boundary
     int last_snap = 0;         // SNAP_GEN: position of this sequence's last decode snapshot
     int cap_at = -1, cap_slot = -1;  // SNAP_CAPTURE: this step's replay snapshot (block boundary, reserved slot)
+    int hold_node = -1;               // SNAP_HOLD_WAIT: the snapshot this waiting request resumes from (held for it)
     int stable_end = 0;        // SNAP_TAIL: a snapshot at or below this position is reproduced by the next turn's prompt
     bool tail_lead = false;    // SNAP_TAIL: the reply starts with whitespace (the front end then re-tokenises it all)
     bool prefilling() const { return computed < (int)tokens.size(); }
@@ -1045,6 +1046,38 @@ struct Scheduler {
         if (se.node == r) se.node = -1;
     }
   }
+  // SNAP_HOLD_WAIT (q27fleet 29 Nov, default on; host-only): the resume points of waiting requests (each one's deepest
+  // snapshot on the trie, computed at the start of admit()) are spared by every rule in evict() until nothing else is
+  // left. Before, admitting a fleet that restarts from its primed contexts (agents_m6: 64 at once, max_running 64) took
+  // slots by dropping the primes of the agents admitted later in the same call: a prime with one earlier turn below it is
+  // "redundant" (rule 1), so 16-32 of the 64 agents re-prefilled their whole 8k context (Studio 27B fleet, 64 in flight:
+  // cache hit 0.88 -> 0.84, 57 vs 97 turns/min; M5 Pro 24 in flight 0.89 -> 0.75). Which state a restore reads never changes.
+  int hold_wait = knob::i(KN::SNAP_HOLD_WAIT);
+  std::unordered_map<int, int> wait_hold;  // node id -> waiting requests resuming there
+  bool hold_open = false;             // evict()'s last resort: the hold no longer applies
+  bool held_wait(int id) const { return !hold_open && wait_hold.count(id); }
+  uint64_t stat_hold_broken = 0;  // evict() calls that had to take a held snapshot (or its blocks)
+  void compute_wait_hold() {
+    wait_hold.clear();
+    if (hold_wait <= 0 || stateless) return;
+    for (auto& w : waiting) {
+      const int P = (int)w.tokens.size();
+      int parent = -1, best = -1;
+      for (int depth = 0; (depth + 1) * KV_BLOCK < P + (int)w.req.prefill_only; depth++) {
+        int id = cache.find(parent, w.tokens.data() + depth * KV_BLOCK);
+        if (id < 0) break;
+        if (cache.nodes[id].snapshot >= 0) best = id;
+        parent = id;
+      }
+      w.hold_node = best;
+      if (best >= 0) wait_hold[best]++;
+    }
+  }
+  void release_wait_hold(Seq& w) {  // w leaves the queue (admitted or dropped): its resume point is no longer held for it
+    auto it = w.hold_node >= 0 ? wait_hold.find(w.hold_node) : wait_hold.end();
+    if (it != wait_hold.end() && --it->second <= 0) wait_hold.erase(it);
+    w.hold_node = -1;
+  }
   // (2) above: a snapshot on a running sequence's path (its block is held by a sequence besides the trie), not a branch
   // point (other chains may resume there), least recently used first.
   int consumed_victim(int keep) {
@@ -1054,7 +1087,7 @@ struct Scheduler {
     tail_held(held);
     for (auto& [id, n] : cache.nodes)
       if (n.snapshot >= 0 && !n.pin_snap && n.children <= 1 && block_ref[n.block] > 1 && id != keep &&
-          !pending_nodes.count(id) && !held.count(id) && evict_key(n) < best)
+          !pending_nodes.count(id) && !held.count(id) && !held_wait(id) && evict_key(n) < best)
         best = evict_key(n), victim = id;
     return victim;
   }
@@ -1064,6 +1097,7 @@ struct Scheduler {
   // opportunistic: the slot is for a decode snapshot; with SNAP_KEEP_LIVE it never takes a chain's last snapshot.
   bool evict(size_t blocks, size_t slots, int keep = -1, bool opportunistic = false) {
     HostTimer ht(h_evict);
+    hold_open = false;
     bool held = false;  // SPILL_ASYNC: this call released a block that stays allocated (pinned for the writer)
     while (n_free < blocks || free_slots.size() < slots) {
       // SPILL_ASYNC: blocks this call released to the tier are only pinned, so n_free does not move and the loop went on
@@ -1092,16 +1126,26 @@ struct Scheduler {
         if (opportunistic) { stat_snap_refused++; return false; }
       }
       for (auto& [id, n] : cache.nodes) {
-        if (n.children || n.pin || id == keep || pending_nodes.count(id)) continue;
+        if (n.children || n.pin || id == keep || pending_nodes.count(id) || held_wait(id)) continue;
         if (need_slot && n.snapshot < 0 && n_free >= blocks) continue;
         if (evict_key(n) < best) { best = evict_key(n); victim = id; }
       }
       if (victim < 0) {
         // No leaf to free; drop the oldest snapshot anywhere when a slot is what's missing.
+        if (!need_slot && !hold_open && !wait_hold.empty()) {  // SNAP_HOLD_WAIT: blocks wanted; the held leaves go last
+          hold_open = true;
+          stat_hold_broken++;
+          continue;
+        }
         if (!need_slot) return false;
         for (int pass = keep_pe ? 0 : 1; pass < 2 && victim < 0; pass++)  // SNAP_KEEP_PE: prompt-end snapshots last
           for (auto& [id, n] : cache.nodes)
-            if (n.snapshot >= 0 && !n.pin_snap && (pass || !n.pe) && id != keep && !pending_nodes.count(id) && evict_key(n) < best) { best = evict_key(n); victim = id; }
+            if (n.snapshot >= 0 && !n.pin_snap && (pass || !n.pe) && id != keep && !pending_nodes.count(id) && !held_wait(id) && evict_key(n) < best) { best = evict_key(n); victim = id; }
+        if (victim < 0 && !hold_open && !wait_hold.empty() && !opportunistic) {  // SNAP_HOLD_WAIT: last resort, as before
+          hold_open = true;
+          stat_hold_broken++;
+          continue;
+        }
         if (victim < 0) return false;
         // Inner nodes too: an agent's turn start becomes one as soon as its next turn extends it, and a later prompt
         // that resumes there (a retry, a fork, a fleet restarting from its primed contexts) would re-prefill it all.
@@ -1300,7 +1344,7 @@ struct Scheduler {
       for (int x = n.parent; x >= 0;) {
         auto& a = cache.nodes.at(x);
         if (a.children != 1) break;
-        if (a.snapshot >= 0 && !a.pin_snap && !a.sess && !(keep_pe && a.pe) && !kept.count(x) && x != keep && !pending_nodes.count(x) && a.last_used < best) { best = a.last_used; victim = x; }
+        if (a.snapshot >= 0 && !a.pin_snap && !a.sess && !(keep_pe && a.pe) && !kept.count(x) && x != keep && !pending_nodes.count(x) && !held_wait(x) && a.last_used < best) { best = a.last_used; victim = x; }
         x = a.parent;
       }
     };
@@ -1484,6 +1528,7 @@ struct Scheduler {
     // budget, a slot, or it waits for a fan-out leader), up to this many requests behind it may be admitted if they
     // fit; a waiting request bypassed ADMIT_AGE times blocks further bypassing (aging), so a large head is not starved.
     size_t qi = 0;
+    compute_wait_hold();
     auto blocked = [&]() {  // the candidate at qi cannot be admitted now: try the next one, or stop
       if (qi + 1 < waiting.size() && (int)qi < admit_lookahead) {
         for (size_t j = 0; j <= qi; j++) if (waiting[j].bypassed >= admit_age) return false;
@@ -1510,6 +1555,7 @@ struct Scheduler {
                         : nullptr;
       if (why) {
         emit(Event{s.req.id, {}, true, why, P, 0, 0});
+        release_wait_hold(waiting[qi]);
         waiting.erase(waiting.begin() + qi);
         continue;
       }
@@ -1537,6 +1583,7 @@ struct Scheduler {
       if (ctx_hit()) {
         s.cached = P;
         ctx_finish(s, best_node);
+        release_wait_hold(waiting[qi]);
         waiting.erase(waiting.begin() + qi);
         continue;
       }
@@ -1568,6 +1615,7 @@ struct Scheduler {
       if (ctx_hit()) {
         s.cached = P;
         ctx_finish(s, best_node);
+        release_wait_hold(waiting[qi]);
         waiting.erase(waiting.begin() + qi);
         continue;
       }
@@ -1610,6 +1658,7 @@ struct Scheduler {
         }
       }
       for (size_t j = 0; j < qi; j++) waiting[j].bypassed++;
+      release_wait_hold(s);
       running.push_back(std::move(s));
       waiting.erase(waiting.begin() + qi);
       qi = 0;  // the head again: what blocked it may have changed

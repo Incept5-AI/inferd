@@ -377,6 +377,9 @@ int main(int argc, char** argv) {
         printf("inferd: SNAP_CAPTURE: %llu replay snapshots armed, %llu taken, %llu missed (commit short of the boundary), "
                "%llu without a slot\n", (unsigned long long)sch.stat_cap_armed, (unsigned long long)sch.stat_cap_taken,
                (unsigned long long)sch.stat_cap_missed, (unsigned long long)sch.stat_cap_noslot);
+      if (sch.hold_wait > 0)
+        printf("inferd: SNAP_HOLD_WAIT: %llu evictions had to take a waiting request's resume point\n",
+               (unsigned long long)sch.stat_hold_broken);
       if (sch.stat_cap_check_same || sch.stat_cap_check_diff)
         printf("inferd: SNAP_CAPTURE_CHECK: %llu landed captures byte-identical to the sequence's state, %llu different\n",
                (unsigned long long)sch.stat_cap_check_same, (unsigned long long)sch.stat_cap_check_diff);
