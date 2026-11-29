@@ -25,8 +25,8 @@ gate/
 
 Machines:
 - **Laptop:** builds and correctness only.
-- **Minis:** run gate jobs through `~/inference/queue` (see `tools/fleet/`).
-- **Studios:** one model at a time, under `studio_lock.sh`.
+- **Test Macs:** one model-loading process at a time (two large models at once can exhaust unified memory); wrap it
+  in `tools/guard.sh`.
 
 ## The byte gate: `freeze` and `check --bytes`
 

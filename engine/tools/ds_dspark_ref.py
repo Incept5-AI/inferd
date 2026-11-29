@@ -10,7 +10,7 @@ appends the same target taps to oMLX's DSpark context, and for every draft recor
 the same anchor and position. The true continuation is rebuilt from the dump (the anchor of every round is the
 target's own token at that position), so both drafters' block acceptance can be scored against it.
 
-Run (studio, through studio_lock.sh: it loads weights):
+Run (it loads weights: one model-loading process per machine):
   ~/.venvs/omlx082/bin/python -I ds_dspark_ref.py MODEL_DIR DUMP [--rows N] [--out OUT.json]
 """
 import argparse

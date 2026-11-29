@@ -21,8 +21,7 @@
   gate.py overhead   --engine-ms X (--served-ms Y | --url U)   served ms/token <= 1.05 x engine ms/step (C2)
 
 Engine binaries come from --engine (default: this tree's engine/, after ./build.sh and gate/tools/build.sh). Every
-model-loading process can be wrapped in tools/guard.sh (--guard LOG). One model at a time: on a mini, run under the
-queue runner (tools/fleet/); on a Studio, under studio_lock.sh.
+model-loading process can be wrapped in tools/guard.sh (--guard LOG). One model-loading process at a time per machine.
 """
 import argparse
 import datetime

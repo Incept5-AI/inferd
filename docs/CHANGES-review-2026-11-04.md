@@ -3,8 +3,8 @@
 These fixes answer the review of commit 2d2a108. The patch (`engine-review.patch`, a git diff) is against
 **Incept5-AI/inferd cc133d1** and applies cleanly to `git archive cc133d1`. The work was rebased from 2d2a108 to
 1138540 and then to cc133d1 without conflicts. My hunks in the files that upstream also changed (qwen35.h, server.mm,
-decode_test.mm, build.sh, README, RESULTS) are identical across the rebases. The working tree with its history is in
-`~/dev/inference/engine-review` (local git: branch `review2` on `upcc133d1`). Nothing has been pushed.
+decode_test.mm, build.sh, README, RESULTS) are identical across the rebases. The working tree with its history was kept
+locally (branch `review2` on `upcc133d1`). Nothing has been pushed.
 
 ## Per finding
 

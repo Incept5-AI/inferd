@@ -198,7 +198,7 @@ class Head:
         elif kind == "streams_hy4":  # gate_pos.py: hc_head mix, final norm, lm_head (torch fp32)
             import torch
             self.torch = torch
-            sys.path.insert(0, H(os.environ.get("HY4_REF_SRC", "~/dev/inference/flash-hy4/scripts")))
+            sys.path.insert(0, H(os.environ.get("HY4_REF_SRC", os.path.join(os.path.dirname(os.path.abspath(__file__)), "refs"))))
             import ref_hy4 as R
             ck = R.Ckpt(model)
             f = lambda n: ck.tensor(n, torch.float32)

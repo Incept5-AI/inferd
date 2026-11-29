@@ -12,7 +12,7 @@ import pyarrow.ipc as ipc
 import pyarrow.parquet as pq
 from transformers import AutoTokenizer
 
-D = os.environ.get("QB_TEXTS", "/Volumes/SanDisk/qbase/data")
+D = os.environ.get("QB_TEXTS", "qbase-data")  # the DEST of fetch_texts.sh
 model, out = sys.argv[1], sys.argv[2]
 T = int(sys.argv[3]) if len(sys.argv) > 3 else 2560
 tok = AutoTokenizer.from_pretrained(model)

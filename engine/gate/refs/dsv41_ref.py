@@ -2,7 +2,7 @@
 """dsv41_ref.py: layer-streaming reference for DeepSeek-V4.1-Flash (oQ4e MLX checkpoints, all 384 experts).
 
 20 Nov 2026: REAP (expert-pruned) checkpoints are refused (user rule); Engram rows can be read straight from the
-checkpoint's own tables (--engram local, the default when the tables are in the shards: the 512 GB Studio).
+checkpoint's own tables (--engram local, the default when the tables are in the shards, e.g. on a 512 GB Mac).
 
 Produces, for a short token batch, the logits and the hyper-connection streams after every layer, from the same
 safetensors the engine loads, holding one layer's weights at a time (the whole model plus Engram is ~325 GiB).
@@ -13,10 +13,10 @@ The layer math is NOT reimplemented here: it is imported from one of two indepen
   omlx  omlx.patches.deepseek_v41 (oMLX 0.7.4, the tool that wrote the oQ checkpoints). Always fake-quantizes (FP8
         activations into every MXFP linear, FP8 window KV, FP4 compressed KV / indexer q,k): compare it with
         `--impl vlm --fakequant on`.
-Both import cleanly in studio:~/.venvs/omlx074. This file only does weight streaming, the cross-layer handoff,
+Both import cleanly in one venv with mlx-vlm and oMLX 0.7.4. This file only does weight streaming, the cross-layer handoff,
 Engram table access, and the dumps.
 
-Usage (on the Studio, through studio_lock.sh; see dsv41_ref_README.md):
+Usage (one model-loading process per machine; see dsv41_ref_README.md):
   dsv41_ref.py --model DIR --tokens FILE --out OUT.npz [--layers N] [--start-layer S --input IN.npz]
                [--engram HOST:PORT,HOST:PORT | --engram-off] [--engram-small FILE] [--meta DIR]
                [--impl vlm|omlx] [--fakequant on|off] [--chunk N] [--dump-layers] [--dump-topk] [--all-logits]

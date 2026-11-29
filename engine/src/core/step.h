@@ -1,7 +1,7 @@
 // The ragged step, backend-neutral (refactor P9; PLAN.md §2 "Ragged step"): what the runtime asks a model to compute
 // (StepHost) and what it reads back (StepResult). Plain C++: no Metal or backend headers.
 //
-// StepHost keeps the Spark engine's field names (~/dev/inference-spark/engine/src/step.h) and adds what the Metal
+// StepHost keeps the Spark engine's field names (spark/engine/src/step.h in this repository) and adds what the Metal
 // engine needs: a block table per sequence, token trees, speculative sampling parameters, multimodal inputs (M-RoPE
 // positions and embedding rows) and a per-row `cacheable` flag. A backend uploads it into its device tables (Metal:
 // StepDev, src/step_dev.h).
