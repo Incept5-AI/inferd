@@ -7,14 +7,14 @@ DGX Spark / GB10) in `spark/`.
 
 ## Mac (Apple Silicon)
 
-| Model | Checkpoints | Drafting | Images / audio | Smallest Mac |
+| Model | Checkpoints | Drafting | Images | Smallest Mac |
 |---|---|---|---|---|
 | **Qwen3.8-27B** | MLX 4-bit / 8-bit / bf16 (`mlx-community`, `lmstudio-community`), HF bf16, GGUF (llama.cpp `qwen35`) | DFlash2 drafter (`incoai/Qwen3.8-27B-DFlash2`), context-copy drafts, 16-node token trees for one stream | images | 32 GB (4-bit + drafter) |
 | **Qwen3.8-Flash-Next** | MLX oQ4e (`Jundot/Qwen3.8-Flash-Next-oQ4e-mtp`) | built-in MTP head + context-copy drafts | images | Mac Studio, 256 GB |
 | **Qwen3.6-35B-A3B** (MoE) | MLX 4-bit / 8-bit | none | images | 32 GB (4-bit) |
 | **Qwen3.5 / 3.6 / 3.8 dense** (e.g. 9B) | MLX, HF bf16, GGUF | none | images | by size |
 | **Inkling 2 Mini** | `thinkingmachines/Inkling-2-Mini` | DSpark (the checkpoint's `mtp.safetensors`) | none on the Mac (images on the Spark) | 32 GB |
-| **Gemma-4** (31B; 12B unified) | MLX | none | audio input on the 12B unified model | by size |
+| **Gemma-4** (31B) | MLX | none | none in 0.5.0 (text only) | by size |
 | **Muse Glimmer 30B** | MLX | none | images | by size |
 | **GLM-5.3** | MLX | built-in MTP head | none | Mac Studio, 512 GB |
 | **DeepSeek V4.1 Flash** | MLX oQ4e (`DeepSeek-V4.1-Flash-1017-oQ4e-mtp`) | none | none | Mac Studio, 512 GB |

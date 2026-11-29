@@ -29,7 +29,6 @@ and getting started.
 - **Load what you have**: Hugging Face bf16 and llama.cpp GGUF checkpoints load natively, `--quant a8|a4` quantises at
   load with MLX's exact rule, and `run.sh plan` tells you before you start what fits and how long it takes.
   [docs/LOADING.md](docs/LOADING.md)
-- **Audio input** (Gemma-4 12B unified) beside images. [docs/MEDIA.md](docs/MEDIA.md)
 - The Qwen-family models share one scheduler with the multi-agent features (continuous batching, prefix cache with
   state snapshots, forked agents sharing one context's cache, SSD tier, saved contexts); Inkling 2 Mini, DeepSeek V4.1,
   GLM-5.3-Flash and Hy4-flash run on their own servers with a subset (see [docs/LIMITS.md](docs/LIMITS.md)).
@@ -224,7 +223,7 @@ Details: [docs/CONTEXTS.md](docs/CONTEXTS.md). Shipped vs experimental: [docs/FE
 | [docs/PRESETS.md](docs/PRESETS.md) | `exact` and `fast`: what each one promises |
 | [docs/SERVING.md](docs/SERVING.md) | The multi-agent features: batching, admission, prefix cache, SSD tier, drafting |
 | [docs/LOADING.md](docs/LOADING.md) | MLX, Hugging Face and GGUF checkpoints, `--quant`, `run.sh plan` |
-| [docs/MEDIA.md](docs/MEDIA.md) | Images and audio |
+| [docs/MEDIA.md](docs/MEDIA.md) | Image input |
 | [docs/RUN.md](docs/RUN.md) | `run.sh` on the Mac |
 | [docs/SPARK.md](docs/SPARK.md) | The DGX Spark engine: install, run, two-box setups, presets |
 | [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | This release's measurements and the competitive landscape |
