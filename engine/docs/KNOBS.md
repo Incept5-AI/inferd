@@ -1,6 +1,6 @@
 # inferd knobs
 
-Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 637 knobs: 67 same-bits, 115 bit-changing, 219 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 102 experimental, 134 tooling.
+Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 639 knobs: 67 same-bits, 115 bit-changing, 221 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 102 experimental, 134 tooling.
 
 Values are those after the preset layer and before any model rule; `*` = the default has a model / machine / launch rule (see the doc). `--knobs` (or `INFERD_KNOBS=1`) prints the same table from a binary; `--print-config` prints the values a loaded server resolved.
 
@@ -12,8 +12,8 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 |---|---|---|---|---|---|---|---|
 | `KV8` | 0 | 1* | 1* | 0 | bit-changing | all | 8-bit KV values + a float scale per (slot, kv head); 0 = bf16 KV. In `fast`: no detectable cost on the 27B / 4B / 9B (P0 20-21 Nov); Gemma-4 31B median KL x1.8-2.0, so its rule keeps it off. Halves KV bytes (~2x the agen... |
 | `ATTN_IQ` | 0 | 1* | 1* | 0 | bit-changing | all | int8 queries in verify attention with KV8. In `fast`: no measurable cost (27B; a no-op on the 35B / 4B / 9B shapes) |
-| `W4A8` | 0 | 0 | 1 | 0 | bit-changing | all | OPT-IN, not in any preset (21 Nov): int8 activations x 4/8-bit weights for 3..W4A8_MAX rows (weights flipped at load; QA8 / MOE_QA8 / PF8 need it). Cost: 27B dKL +0.011 [+0.002, +0.025]; 4B / 9B 4-bit fail D10 (median x2... |
-| `QA8` | 0 | 0 | -1 | 0 | bit-changing | all | OPT-IN: int8-activation prefill GEMM on packed 4-bit weights (>= QA8_MIN rows; needs W4A8=1): 1 force, -1 where it applies (NAX, not Flash-Next, not with PF8=1), 0 off. Cost: 27B dKL +0.013-0.016; 4B / 9B 4-bit fail D10 ... |
+| `W4A8` | 0 | 0 | 1 | 0 | bit-changing | all | OPT-IN, not in any preset (21 Nov; user, 29 Nov: fast stays clean): int8 activations x 4/8-bit weights for 3..W4A8_MAX rows (weights flipped at load; QA8 / MOE_QA8 / PF8 need it). FAILS our D10 gate on every dense Qwen m... |
+| `QA8` | 0 | 0 | -1 | 0 | bit-changing | all | OPT-IN, not in any preset: int8-activation prefill GEMM on packed 4-bit weights (>= QA8_MIN rows; needs W4A8=1): 1 force, -1 where it applies (NAX, not Flash-Next, not with PF8=1), 0 off. FAILS D10 on the 27B (with W4A8,... |
 | `PF8` | 0 | 0 | -1 | 0 | bit-changing | all | OPT-IN, never automatic since 21 Nov: rotated int8 prefill GEMM with int8 weight copies (needs W4A8=1): 1 force, -1 the old room rule (server: by KV room, off where QA8 is on, off for Flash-Next; tools: NAX and a >= 40 G... |
 | `MOE_QA8` | 0 | 0 | 1 | 0 | bit-changing | qwen moe, flash-next | OPT-IN: int8 activations for routed experts (QA8G) from MOE_QA8_MIN rows (needs QA8 on). Cost: 35B dKL +0.0004 / +0.0019, not significant (Studio P0) |
 | `ANE_UNITS` | 0 | 0 | -1 | -2 | bit-changing | qwen dense | OPT-IN since 21 Nov: FFN units split onto the Neural Engine during prefill (fp16 there, rotated W8A8): N units, -2 = the `ane` preset's rule (27B: 32 on <= 12-core NAX GPUs, else 0), -1 = the old machine rule (26 on M4 /... |
@@ -30,9 +30,9 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `KV4` | bit-changing | qwen dense | 0 | 0 | 0 | 0 | 4-bit KV (needs KV8; Qwen3.5 family with 256-dim heads), Hadamard-rotated |
 | `KV4_ROT` | bit-changing | qwen dense | 3 | 3 | 3 | 3 | KV4 rotations: 1 K+q, 2 V, 3 both |
 | `ATTN_IQ` | bit-changing | all | 1* | 0 | 1* | 1* | int8 queries in verify attention with KV8. In `fast`: no measurable cost (27B; a no-op on the 35B / 4B / 9B shapes) [default: on with KV8 (`fast`) unless KV4; off in `exact`] |
-| `W4A8` | bit-changing | all | 0 | 0 | 0 | 1 | OPT-IN, not in any preset (21 Nov): int8 activations x 4/8-bit weights for 3..W4A8_MAX rows (weights flipped at load; QA8 / MOE_QA8 / PF8 need it). Cost: 27B dKL +0.011 [+0.002, +0.025]; 4B / 9B 4-bit fail D10 (median x2.1-2.7); 35B x1.25. Gain: 8-stream decode / verify -21 to -28% step time (27B, S... |
+| `W4A8` | bit-changing | all | 0 | 0 | 0 | 1 | OPT-IN, not in any preset (21 Nov; user, 29 Nov: fast stays clean): int8 activations x 4/8-bit weights for 3..W4A8_MAX rows (weights flipped at load; QA8 / MOE_QA8 / PF8 need it). FAILS our D10 gate on every dense Qwen measured, the 27B included: 27B with fast + QA8=-1 (q27fleet 29 Nov, KV8, vs R0) ... |
 | `FUSE_A8` | bit-changing | all | 3 | 3 | 3 | 3 | fuse the W4A8 activation quantisation: 0 off, 1 silu_mul_a8, 3 also rmsnorm_a8 |
-| `QA8` | bit-changing | all | 0 | 0 | 0 | -1 | OPT-IN: int8-activation prefill GEMM on packed 4-bit weights (>= QA8_MIN rows; needs W4A8=1): 1 force, -1 where it applies (NAX, not Flash-Next, not with PF8=1), 0 off. Cost: 27B dKL +0.013-0.016; 4B / 9B 4-bit fail D10 (x2.5-3.0); Gemma-4 x1.73, 35B x1.34. Gain: prefill +34-53% (27B, Studio), +41-6... |
+| `QA8` | bit-changing | all | 0 | 0 | 0 | -1 | OPT-IN, not in any preset: int8-activation prefill GEMM on packed 4-bit weights (>= QA8_MIN rows; needs W4A8=1): 1 force, -1 where it applies (NAX, not Flash-Next, not with PF8=1), 0 off. FAILS D10 on the 27B (with W4A8, see W4A8). Cost: 27B dKL +0.013-0.016; 4B / 9B 4-bit fail D10 (x2.5-3.0); Gemma... |
 | `PF8` | bit-changing | all | 0 | 0 | 0 | -1 | OPT-IN, never automatic since 21 Nov: rotated int8 prefill GEMM with int8 weight copies (needs W4A8=1): 1 force, -1 the old room rule (server: by KV room, off where QA8 is on, off for Flash-Next; tools: NAX and a >= 40 GiB budget), 0 off. Cost: 9B 8-bit fails D10 (median x3.3, M5 Pro). Gain: prefill... |
 | `MOE_QA8` | bit-changing | qwen moe, flash-next | 0 | 0 | 0 | 1 | OPT-IN: int8 activations for routed experts (QA8G) from MOE_QA8_MIN rows (needs QA8 on). Cost: 35B dKL +0.0004 / +0.0019, not significant (Studio P0) |
 | `GLM_A8` | bit-changing | glm53 | 0 | 0 | 0 | 0 | OPT-IN, GLM-5.3: turn on the int8-activation paths (W4A8, QA8 where it applies, QA8G) unless set explicitly. Cost: significant at v8 / c256 (P0 20 Nov, inside the band); gain: B=16 decode +15% |
@@ -142,7 +142,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `X1_LOOK` | bit-changing | all | 0 | 0 | 0 | 0 | StepPipeline (refactor X1, stage 3; needs X1_PICK=1 and no drafter): while every running request decodes greedily with no grammar, logit processing or logprobs and nothing waits, step n+1 (tokens fed from step n's picks on the GPU) is recorded and submitted before step n's picks are read. Drains (wa... |
 | `HY4_CLASS` | bit-changing | hy4 | 1 | 1 | 1 | 1 | hy4_server: no mixed steps (a decode step never shares a step with a prefill chunk, IDEAS #76: batch-invariant replies); 0 = mixed steps. Read in tools/hy4_server.mm |
 
-## perf (252)
+## perf (254)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -391,6 +391,8 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `LMQA_PF_HG` | bit-changing? | hy4 | 0 | 0 | 0 | 0 | LatentMqaDecode: head group of prefill-sized steps (0 = the route's) |
 | `HY_LMQA` | bit-changing? | hy4 | 1 | 1 | 1 | 1 | Hy4: decode attention (< HY_MQ_MIN rows) on ops::LatentMqaDecode (split-K, fp32, fixed order); 0 = the old hy_lmqa |
 | `SNAP_KEEP_GAP` | same-bits | all | 0 | 0 | 0 | 0 | (opt-in: 64 cost follow-up rows on the 27B, fn-decode §32) when a turn ends within this many tokens after its chain's deepest snapshot, keep the newest shallower snapshot at least this far before the end out of redundant eviction: a follow-up whose re-rendered reply leaves the chain near its end (Q... |
+| `SNAP_HOLD_WAIT` | bit-changing? | all | 1 | 1 | 1 | 1 | slot eviction spares the snapshot each waiting request will resume from (its deepest snapshot on the trie), taking it only when nothing else is left (q27fleet 29 Nov: admitting 64 agents at once dropped the primed snapshots of agents admitted later in the same call as 'redundant' (their earlier turn... |
+| `SNAP_DSNAP_FIRST` | bit-changing? | all | 1 | 1 | 1 | 1 | slot eviction's redundant rule takes redundant decode snapshots (mid-reply points from SNAP_GEN / SNAP_CAPTURE) before redundant turn starts and ends (q27fleet 29 Nov: the 27B agent fleet's primed contexts went first as the oldest redundant snapshots, and agents re-prefilled 8-9k each; host-only; 0 ... |
 | `SNAP_KEEP_LIVE` | bit-changing? | all | 1 | 1 | 1 | 1 | slot eviction keeps every chain's last snapshot while redundant or consumed ones exist (a snapshot swaps out its own chain's shallower one; decode snapshots never take a chain's last) (fn-decode c43; host-only; 0 = the old rule) |
 | `SNAP_TAIL` | bit-changing? | all | 1 | 1 | 1 | 1 | requests flagged tail_trim (the front end strips earlier replies' whitespace) keep no snapshot past the last position the next prompt reproduces, and hold the one below it while unconfirmed (fn-decode c44; host-only; 0 = off) |
 | `SNAP_KEEP_PE` | same-bits | all | 0 | 0 | 0 | 0 | keep the newest prompt-end snapshot of each cached chain out of redundant eviction (and last in the any-snapshot fallback): a follow-up whose re-rendered history diverges inside the previous reply then resumes at the previous prompt's end instead of re-prefilling the whole context (fn-decode c38; ho... |

@@ -233,8 +233,12 @@ results/p0-2026-11-20 and results/p0-minis-2026-11-21, "D10" = the exact-pass ru
 
 | knob | what | cost | gain |
 |---|---|---|---|
-| `W4A8=1` | int8 activations for 3..`W4A8_MAX` rows (QA8, MOE_QA8, PF8 need it) | 27B dKL +0.011; 4B/9B 4-bit fail D10 (median ×2.1–2.7) | 8-stream decode / verify −21 to −28% step time (27B) |
+| `W4A8=1` | int8 activations for 3..`W4A8_MAX` rows (QA8, MOE_QA8, PF8 need it) | **fails our D10 gate** on the 27B (with `QA8=-1`, KV8: median KL ×2.0–2.5, dKL +0.009 to +0.014, CIs in results/q27fleet-2026-11-29) as on the 4B/9B 4-bit (×2.1–2.7); in no preset | 8-stream decode / verify −21 to −28% step time (27B) |
 | `QA8=1` (`-1`: where it applies) | int8-activation prefill GEMM, ≥ `QA8_MIN` rows | 27B dKL +0.013–0.016; 4B/9B 4-bit fail D10; Gemma ×1.73 | prefill +34–53% (27B Studio), +41–63% (minis) |
+
+**The 27B's int8 line (named opt-in, not a preset):** `--preset fast W4A8=1 QA8=-1` (fast + int8 activations, the
+0.4.2 defaults' numerics). It fails D10 (above), so neither `exact` nor `fast` turns it on; use it only where that cost is
+acceptable for the throughput (Studio 8k agent fleet: see results/q27fleet-2026-11-29).
 | `MOE_QA8=1` | int8 activations for routed experts (needs QA8 on) | 35B dKL +0.0004–0.0019, not significant | part of the 35B's +28–37% prefill |
 | `PF8=1` (`-1`: the old room rule) | rotated int8 prefill GEMM with int8 weight copies | 9B 8-bit fails D10 (×3.3) | 9B 8-bit prefill +53–65% (M5 Pro) |
 | `ANE_UNITS=N` (`-1`: the old machine rule) | FFN units on the Neural Engine during prefill (fp16, rotated W8A8) | 27B on M4 Pro: none detectable vs mlx_lm | 27B prefill +65–71% (M4 Pro) |
