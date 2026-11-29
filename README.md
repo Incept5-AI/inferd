@@ -30,8 +30,10 @@ and getting started.
   load with MLX's exact rule, and `run.sh plan` tells you before you start what fits and how long it takes.
   [docs/LOADING.md](docs/LOADING.md)
 - **Audio input** (Gemma-4 12B unified) beside images. [docs/MEDIA.md](docs/MEDIA.md)
-- One engine for every Mac model under a common scheduler, with the multi-agent features of 0.4 (continuous batching,
-  prefix cache with state snapshots, SSD tier, saved contexts) for all of them. [docs/SERVING.md](docs/SERVING.md)
+- The Qwen-family models share one scheduler with the multi-agent features (continuous batching, prefix cache with
+  state snapshots, forked agents sharing one context's cache, SSD tier, saved contexts); Inkling 2 Mini, DeepSeek V4.1,
+  GLM-5.3-Flash and Hy4-flash run on their own servers with a subset (see [docs/LIMITS.md](docs/LIMITS.md)).
+  [docs/SERVING.md](docs/SERVING.md)
 
 ## Getting started
 
