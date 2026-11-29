@@ -12,7 +12,8 @@ Start-up for a converted load is pipelined: the 27B UD-Q4_K_M GGUF reaches a loa
 Mac mini with `--quant a4` or `a8`. On the DGX Spark, Qwen3.8-27B also loads Qwen's block-FP8 release and GGUF Q8_0 / UD-Q4_K_M at start as a
 preview (converted to the engine's FP8 layout), with the 35B and Inkling GGUFs experimental; see
 [SPARK.md](SPARK.md#loading-hf-and-gguf-checkpoints-preview).
-<!-- RELEASE: confirm which families the HF-bf16 loader covers beyond Qwen dense. -->
+The Hugging Face bf16 loader and `--quant` cover the Qwen3.5 / 3.6 / 3.8 family (recognised by Qwen's HF tensor names;
+other families load their MLX checkpoints only).
 
 ## --quant: quantise at load
 

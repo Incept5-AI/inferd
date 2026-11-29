@@ -4,8 +4,6 @@ inferd serves one model per server process, with an OpenAI-compatible API in fro
 front end and the API: the **Mac engine** (Metal, Apple Silicon) in `engine/` and the **Spark engine** (CUDA, NVIDIA
 DGX Spark / GB10) in `spark/`.
 
-<!-- RELEASE: confirm against the frozen head: HF bf16 loading beyond the Qwen dense family, Gemma-4 31B images,
-     minimum memory per model. DeepSeek V4.1 / GLM-5.3-Flash / Hy4-flash passed their Studio probes (29 Nov). -->
 
 ## Mac (Apple Silicon)
 
@@ -15,7 +13,7 @@ DGX Spark / GB10) in `spark/`.
 | **Qwen3.8-Flash-Next** | MLX oQ4e (`Jundot/Qwen3.8-Flash-Next-oQ4e-mtp`) | built-in MTP head + context-copy drafts | images | Mac Studio, 256 GB |
 | **Qwen3.6-35B-A3B** (MoE) | MLX 4-bit / 8-bit | none | images | 32 GB (4-bit) |
 | **Qwen3.5 / 3.6 / 3.8 dense** (e.g. 9B) | MLX, HF bf16, GGUF | none | images | by size |
-| **Inkling 2 Mini** | `thinkingmachines/Inkling-2-Mini` | DSpark (the checkpoint's `mtp.safetensors`) | images | 32 GB |
+| **Inkling 2 Mini** | `thinkingmachines/Inkling-2-Mini` | DSpark (the checkpoint's `mtp.safetensors`) | none on the Mac (images on the Spark) | 32 GB |
 | **Gemma-4** (31B; 12B unified) | MLX | none | audio input on the 12B unified model | by size |
 | **Muse Glimmer 30B** | MLX | none | images | by size |
 | **GLM-5.3** | MLX | built-in MTP head | none | Mac Studio, 512 GB |

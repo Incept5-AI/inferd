@@ -46,7 +46,7 @@ which tokens are acceptable. Under `exact`:
 - Any model under `fast` can differ from undrafted decoding at near-tie positions.
 
 **What "exact" does not promise:** bit-identical text across different batch sizes for every model. Inkling 2 Mini,
-GLM-5.3 and DeepSeek V4.1 schedule steps so a reply is the same whether it runs alone or beside others; for the
-Qwen3.8 models a reply under heavy concurrency can differ from the same request alone in the last bits (both are the
-model's output at full precision, not an approximation).
-<!-- RELEASE: re-check this paragraph against the frozen head (row-invariance work landed late; ROW_INV). -->
+GLM-5.3-Flash, DeepSeek V4.1 Flash and Hy4-flash route steps by row class by default, so a reply is the same whether it
+runs alone or beside others. For Qwen3.8-27B and Flash-Next that routing is opt-in (it costs 17-25% throughput); by
+default a reply under heavy concurrency can differ from the same request alone in the last bits (both are the model's
+output at full precision, not an approximation).
