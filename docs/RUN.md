@@ -20,7 +20,7 @@
 | `--context N`, `--agent-context N` | longest context; the per-agent context used for sizing (16384) |
 | `--kv GiB`, `--snapshots N` | explicit KV pool and state-snapshot slots |
 | `--spill DIR\|off` | SSD tier (on by default below 256 GB) |
-| `--quant keep\|a8\|a4` | quantise a bf16 / HF / GGUF checkpoint at load (lossy; runs without a DFlash2 drafter in 0.5.x; [LOADING.md](LOADING.md)) |
+| `--quant keep\|a8\|a4` | quantise a bf16 / HF / GGUF checkpoint at load (lossy; [LOADING.md](LOADING.md)) |
 | `--exact` | accept only the exact repo id for a named model, not an equivalent build |
 | `--over-budget` | start even if the plan exceeds the GPU memory budget |
 | `--dry-run` | print the engine and front-end command lines; start nothing |

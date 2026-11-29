@@ -32,8 +32,6 @@
   in 0.5.1: the 27B Q8_0 took about 2 minutes to warm up and 9 minutes for 58 tokens, where the MLX bf16 folder at the
   same allocation takes seconds (cause under investigation). Start it with `--quant a8`, or with a smaller pool
   (`--kv 40`: 8 s for the same request).
-- `--quant a8|a4` runs without a DFlash2 drafter (run.sh drops a drafter it found and refuses `--draft` with `--quant`):
-  `--quant` would convert the drafter's weights too, and its load fails.
 - No audio-capable model is servable in 0.5.0 (the `input_audio` format is parsed and refused cleanly); Gemma-4 images are
   not in 0.5.0 (text only).
 - Inkling 2 Mini does not share or fork KV between conversations yet: each agent prefills its own context (on a 32 GB

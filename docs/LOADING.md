@@ -38,10 +38,8 @@ Since 0.5.1, `run.sh start` serves a llama.cpp GGUF file directly:
   `tokenizer.json` and `tokenizer_config.json`, e.g. the MLX checkpoint's); its vocabulary must match the GGUF's.
 - **Text only:** an `mmproj` file is not read, so an image request gets HTTP 400; use the MLX or Hugging Face
   checkpoint for images. The GGUF's MTP layer is not used.
-- **Drafter:** `--quant` cannot be combined with a DFlash2 drafter in 0.5.x (it would convert the drafter's own weights
-  too, and the drafter's load fails): a named start drops the drafter it found, with a note, and `--draft <dir>` with
-  `--quant` is refused. This holds for any checkpoint, not only GGUF. A GGUF served at bf16 (no `--quant`) takes
-  `--draft` like any 27B.
+- **Drafter:** a DFlash2 drafter (`--draft`) works with a GGUF start, with or without `--quant` (the drafter is
+  never re-quantised; 0.5.0 failed to load it under `--quant`).
 - **Ollama:** Ollama keeps GGUFs as blobs without a `.gguf` name (`~/.ollama/models/blobs/sha256-...`). inferd
   recognises a GGUF by the `GGUF` magic at the start of the file, not by its name, and serves a blob through a link
   named `<blob>.gguf` in `~/Library/Caches/inferd/gguf/links`. A file named `.gguf` without the magic is refused.
