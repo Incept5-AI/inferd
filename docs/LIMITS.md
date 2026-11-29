@@ -21,6 +21,9 @@
 - GGUF: the llama.cpp `qwen35` architecture (Qwen3.5 / 3.6 / 3.8 dense) only; served at bf16 or re-quantised with
   `--quant`. A GGUF's MTP layer is not used.
 - Gemma-4 12B unified: audio input only (images are refused).
+- Inkling 2 Mini does not share or fork KV between conversations yet: each agent prefills its own context (on a 32 GB
+  M6, agents forked from a 64k thread re-prefill it, about 200 s each, one after another, and an idle main thread is
+  evicted). Shared-prefix forking is a Qwen-family feature in this release (27B, Flash-Next, 35B-A3B).
 - The Neural Engine prefill split is experimental and an approximation (`INFERD_PRESET=ane`).
 
 **DGX Spark**

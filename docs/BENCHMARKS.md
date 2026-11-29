@@ -210,9 +210,12 @@ On the 64 GB M5 Pro, Splash 1.7.3 leads on the 35B at 8-32 x 16k and 8-16 x 4k a
 decodes four streams at a time and queues the rest), and oMLX 0.8.4's MTP leads on Inkling at 8-12 x 4k. inferd leads
 at 32-64 x 4k, on the 32 GB M6, and against llama.cpp and mlx-lm everywhere.
 
-**One main 64k thread plus 8 agents on a 32 GB Mac mini (M6, Qwen3.8-27B, fast):** the agents fork from the main
-thread's context and reuse about 63.4k cached tokens each: first token 8.1 s, 60.9 tok/s aggregate.
-<!-- RELEASE: m6fork-2026-11-29 README (main's showcase for the M6): confirm the figures and the method line when written. -->
+**One main 64k thread plus 8 agents on a 32 GB Mac mini (M6, Qwen3.8-27B, fast, 29 Nov):** 8 agents fork the main
+thread's 63.9k-token conversation; 7 reuse 63,840 cached tokens and the 8th 63,488. First token median 8.1 s (max 8.8 s),
+60.9 tok/s aggregate. While the 8 forks run, the unique KV is 66.6k tokens, against 508k for 8 separate copies; the idle
+main thread stays resident (its own follow-ups answer in 0.3-2.5 s). Forking shares one copy of a context's cache across
+agents; this release does it for the Qwen family (Qwen3.8-27B, Flash-Next, Qwen3.6-35B-A3B), not yet for Inkling 2 Mini
+([LIMITS.md](LIMITS.md)).
 
 **inferd, `quick64.py`, aggregate tok/s** (3 rounds, every answer checked; 24-29 Nov; the M6 27B rows are the build
 914aed3, which differs from the release head only by loaders and drafter-guard changes gated byte-identical at defaults)

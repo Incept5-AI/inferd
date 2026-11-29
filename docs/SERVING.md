@@ -21,7 +21,9 @@ Agents share most of their context: the system prompt, tool definitions, the con
 prefix trie over the KV cache in 32-token blocks, so a follow-up turn only prefills what is new. The hybrid models
 (Gated DeltaNet + attention, e.g. Qwen3.8) also carry a recurrent state per sequence; inferd snapshots it at the end of
 the system prompt, where a prompt branches off a cached one, and at the end of each turn, so a cache hit resumes the
-recurrent layers too. The `usage.prompt_tokens_details.cached_tokens` field of every response says how much was reused.
+recurrent layers too. The `usage.prompt_tokens_details.cached_tokens` field of every response says how much was reused. Agents forked from
+one conversation share a single copy of its cache (Qwen-family models: the 27B, Flash-Next, the 35B-A3B; not Inkling 2
+Mini in this release, see [LIMITS.md](LIMITS.md)).
 
 ### Opt-in: faster follow-up turns (two settings, off by default)
 
