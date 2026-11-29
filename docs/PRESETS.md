@@ -5,7 +5,7 @@ the same under both.
 
 | | **exact** (default) | **fast** |
 |---|---|---|
-| What it promises | The checkpoint's own numerics: bf16 activations, bf16 KV cache, full-precision recurrent state. Speculative decoding never changes the output: a drafted reply is the reply plain decoding gives. | Measured-cost approximations that buy capacity or speed, each one checked against `exact` on many positions before it joined the preset. |
+| What it promises | The checkpoint's own numerics: bf16 activations, bf16 KV cache, full-precision recurrent state. Drafts are always verified by the model; for the models listed below, a drafted reply is byte-identical to plain decoding. | Measured-cost approximations that buy capacity or speed, each one checked against `exact` on many positions before it joined the preset. |
 | KV cache | bf16 | 8-bit (values + a scale per slot and head): about twice the tokens in the same memory |
 | Typical use | quality-sensitive work, evaluations, reproducibility | many agents on a memory-bound machine |
 
@@ -14,8 +14,8 @@ KV because its measured cost was higher); Inkling 2 Mini also uses 8-bit copies 
 <!-- RELEASE: list DeepSeek's fast item only if DeepSeek ships on the Mac (DS_REPLAY). -->
 
 **What `fast` means on a Spark:** 8-bit KV and a bf16 recurrent state (27B and 35B, plus fp8 attention on the 27B);
-Flash-Next also an 8-bit output head; Inkling 8-bit attention and head copies. **DeepSeek V4.1 on Spark is exact-only
-in this release.**
+Flash-Next also an 8-bit output head; Inkling 8-bit attention and head copies. **DeepSeek V4.1 on Spark has one
+preset** with exact-class kernels (bf16 activations, fp32 accumulation, no extra quantization).
 
 **Select it:** Mac `INFERD_PRESET=fast ./run.sh start ...` (`exact` is the default; `run.sh start --dry-run` prints
 what was resolved). Spark: see [SPARK.md](SPARK.md#presets).
@@ -24,6 +24,13 @@ what was resolved). Spark: see [SPARK.md](SPARK.md#presets).
 [LOADING.md](LOADING.md)), 4-bit KV (`KV4=1`), int8 activations (`W4A8=1`), the Neural Engine prefill split
 (`INFERD_PRESET=ane`, experimental). `engine/docs/KNOBS.md` lists every setting, its default under each preset and
 whether it can change output bits.
+
+**Drafting and exactness, per model.** Drafts are always verified by the target model, so drafting never changes
+which tokens are acceptable. Byte-identical output with and without drafting under `exact`:
+- Mac: Qwen3.8-27B (DFlash2) and Inkling 2 Mini (DSpark). Flash-Next (MTP) and Qwen3.6-35B-A3B can differ from plain
+  decoding at near-tie positions. <!-- RELEASE: update if ROW_INV lands before the freeze. -->
+- Spark: Qwen3.8-27B, Qwen3.6-35B-A3B and Inkling 2 Mini. Flash-Next with drafting can differ at near-ties.
+- Any model under `fast` can differ from undrafted decoding at near-tie positions.
 
 **What "exact" does not promise:** bit-identical text across different batch sizes for every model. Inkling 2 Mini,
 GLM-5.3 and DeepSeek V4.1 schedule steps so a reply is the same whether it runs alone or beside others; for the

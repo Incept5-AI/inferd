@@ -34,7 +34,7 @@ MODEL=ink ./run.sh                   # Inkling 2 Mini
 MODEL=q36 ./run.sh                   # Qwen3.6-35B-A3B
 VISION=1 MODEL=fn MAX_CTX=65536 ./run.sh   # with image input
 ./stop.sh
-./run_emb.sh Qwen/Qwen3-Embedding-4B 8302 && ./stop_emb.sh   # embeddings (/v1/embeddings)
+QUANT=q8 ./run_emb.sh Qwen/Qwen3-Embedding-4B 8302 && ./stop_emb.sh   # embeddings (/v1/embeddings); q8 is the tested setting
 ```
 
 Logs go to `logs/inferd.log` and `logs/serve.log`.
@@ -44,12 +44,17 @@ Logs go to `logs/inferd.log` and `logs/serve.log`.
 - **Flash-Next, expert parallel:** on the second box `EP_ADDR=<first box's fabric IP> ./run_ep1.sh`, then on the first
   `EP=2 EP_RANK=0 EP_ADDR=<first box's fabric IP> MODEL=fn ./run.sh`. Use the same `MAX_SEQS`, `PREFILL_CHUNK`,
   `KV_GB`, `SNAPSHOTS`, `STATE`, `MAX_CTX` on both.
-- **DeepSeek V4.1 Flash, tensor parallel (2 boxes required):** once, build the Engram hashing tables:
+- **DeepSeek V4.1 Flash, tensor parallel (2 boxes required):** weights: an EXL3 pack (tested:
+  `Mia-AiLab/DeepSeek-V4.1-Flash-1017-EXL3-EAQ-v1-2.9-bpw`, set `SNAP=`), plus the official release directory
+  `deepseek-ai/DeepSeek-V4.1-Flash-1017` for its config and the two Engram table shards (`DS_RELEASE=`; only shards
+  47-48 and config/index are read). Once, build the Engram hashing tables:
   `python3 tools/ds_meta.py <DeepSeek-V4.1-Flash-1017 dir> data/ds_meta.bin` (in the vLLM image). Then on the second
   box `DS_ADDR=<first box's fabric IP> ./run_ds1.sh`, on the first `DS_WORLD=2 DS_RANK=0 DS_ADDR=<same IP> MODEL=ds ./run.sh`.
 
-<!-- RELEASE (inferd-spark): the NCCL interface variables to document for the QSFP fabric (NCCL_SOCKET_IFNAME,
-     NCCL_IB_HCA), and whether run.sh gets a PRESET= switch. -->
+Both two-box modes use NCCL over the QSFP link. Set `NCCL_SOCKET_IFNAME` to the QSFP interface (e.g. `enp1s0f1np1`;
+`ip -br link` lists the interfaces, `ibdev2netdev` maps RoCE devices to them). If the box has two fabric ports, also pin
+`NCCL_IB_HCA==<RoCE device of the port facing the other box>` (e.g. `==rocep1s0f0`); without it NCCL may pick the
+wrong port and time out. Use the same values on both boxes.
 
 ## Presets
 
@@ -60,9 +65,11 @@ Logs go to `logs/inferd.log` and `logs/serve.log`.
 | Flash-Next | | `KV8=1 LM8=1 STATE=bf16` |
 | Inkling 2 Mini | | `KV8=1 INK_W8=1 INK_HEAD8=1 INK_FAST=1` |
 | Qwen3.6-35B-A3B | | `KV8=1 STATE=bf16` |
-| DeepSeek V4.1 Flash | exact only in this release | n/a |
+| DeepSeek V4.1 Flash | one preset, with exact-class kernels (bf16 activations, fp32 accumulation, no extra quantization) | n/a |
 
-Drafting is lossless under both presets.
+Drafts are always verified by the target model, so drafting never changes which tokens are acceptable. In the exact
+preset Qwen3.8-27B, Qwen3.6-35B-A3B and Inkling 2 Mini produce byte-identical output with and without drafting.
+Flash-Next with drafting, and any model in the fast preset, can differ from undrafted decoding at near-tie positions.
 
 ## Settings
 
@@ -71,7 +78,7 @@ Drafting is lossless under both presets.
 | `MODEL` | `27b` | `27b`, `fn`, `ink`, `q36`, `ds` |
 | `SNAP`, `DRAFT` | HF cache | checkpoint / drafter directory |
 | `MAX_SEQS` | 32 | concurrent sequences |
-| `KV_GB` | 52 | KV pool |
+| `KV_GB` | 52 (size per model) | KV pool (Flash-Next 16-20, 27B 36-48, DeepSeek per box) |
 | `SNAPSHOTS` | 48 | prefix-cache state snapshots |
 | `MAX_CTX` | per model | longest context (set it for Flash-Next) |
 | `PREFILL_CHUNK`, `PREFILL_BUSY` | 2048, 1024 | prompt chunk; prefill rows per step while others decode |

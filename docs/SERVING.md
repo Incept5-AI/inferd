@@ -37,8 +37,9 @@ number of agents from it, each with its own `max_context`, `effort` and `priorit
 
 ## Speculative decoding (drafting)
 
-Every supported drafter is lossless: a drafted reply equals the reply plain decoding gives (greedy), and sampled
-requests use speculative sampling, which keeps the model's distribution.
+Drafts are always verified by the model, and sampled requests use speculative sampling, which keeps the model's
+distribution. Under `exact`, the 27B and Inkling 2 Mini give byte-identical replies with and without drafting; other
+models can differ at near-tie positions ([PRESETS.md](PRESETS.md)).
 
 - **DFlash2** (Qwen3.8-27B): a separate small drafter that attends to the target's hidden states and proposes a
   block of tokens per cycle; the block size adapts to the load.

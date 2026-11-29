@@ -7,7 +7,8 @@
 - Not served (a clean 501): the Responses API, LoRA adapters, audio transcription / speech, reranking and scoring.
   Embeddings are served on the Spark (`run_emb.sh`), not on the Mac.
 - For a single user on short contexts, some engines are faster; inferd's lead is where many agents share a machine.
-- `exact` guarantees the checkpoint's numerics and lossless drafting, not bit-identical text between a request run alone
+- `exact` guarantees the checkpoint's numerics and verified drafting (byte-identical to plain decoding for the models
+  listed in PRESETS.md), not bit-identical text between a request run alone
   and the same request beside others for every model ([PRESETS.md](PRESETS.md)).
 
 **Mac**
@@ -22,6 +23,6 @@
 
 **DGX Spark**
 - GB10 (sm_121a) only; CUDA 13; the front end needs Docker and the `vllm/vllm-openai:v0.32.0` image.
-- DeepSeek V4.1 Flash needs two Sparks, and is exact-only in this release.
+- DeepSeek V4.1 Flash needs two Sparks and has one preset (exact-class kernels).
 - No GGUF; checkpoints are HF NVFP4 / FP8 / MXFP8 (EXL3 for DeepSeek).
 <!-- RELEASE: add anything the frozen head's gates leave open (inferd-spark, main). -->
