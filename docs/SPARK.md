@@ -9,7 +9,7 @@ snapshots, drafting verified by the model.
 - DGX Spark (GB10), DGX OS, NVIDIA driver 580 or newer, Docker with the NVIDIA container toolkit.
 - `docker pull vllm/vllm-openai:v0.32.0`: the front end runs in this image (tokenizer, chat templates, vision encoder).
 - Checkpoints in the Hugging Face cache (`~/.cache/huggingface`) or anywhere with `SNAP=/path`.
-- To build: CUDA 13.0. Prebuilt binaries: the `inferd-0.5.0-spark-cuda13-arm64.tar.gz` release download.
+- To build: CUDA 13.0 and g++ (the host conversion code in `engine/src/formats`). Prebuilt binaries: the `inferd-0.5.0-spark-cuda13-arm64.tar.gz` release download.
 
 ## Install
 
@@ -69,54 +69,43 @@ Both two-box modes use NCCL over the QSFP link. Set `NCCL_SOCKET_IFNAME` to the 
 `NCCL_IB_HCA==<RoCE device of the port facing the other box>` (e.g. `==rocep1s0f0`); without it NCCL may pick the
 wrong port and time out. Use the same values on both boxes.
 
-<!-- RELEASE (prepared, NOT published until main confirms the sparkload merge: default-path byte gate + tarball smoke).
-     When confirmed, remove this comment wrapper and the "GGUF planned" lines in MODELS.md / LIMITS.md / LOADING.md.
+## Loading HF and GGUF checkpoints (preview)
 
-## Loading HF and GGUF checkpoints (Qwen3.8-27B; Qwen3.6-35B-A3B experimental)
-
-The 27B engine (`inferd`) reads its own layout natively: one `model.safetensors` with per-channel FP8 linears,
-optionally NVFP4 MLPs (`unsloth/Qwen3.8-27B-NVFP4`). Other sources are converted at load, tensor by tensor, with no
-conversion step beforehand and no copy on disk. Point `WEIGHTS` at the source; `SNAP` stays the directory the front end
-reads the tokenizer, chat template and vision tower from (for an HF source, the same directory):
+By default every Spark engine reads its own native checkpoint (above). As a **preview** in 0.5.0, the 27B, the 35B and
+Inkling can also load other sources, converted at load tensor by tensor (no conversion step beforehand, no copy on disk).
+It is opt-in: point `WEIGHTS` at the source (run.sh then sets `CONVERT=1`); without it every loader behaves exactly as
+before. `SNAP` stays the directory the front end reads the tokenizer, chat template and vision tower from.
 
 ```bash
 WEIGHTS=~/models/gguf/Qwen3.8-27B-Q8_0.gguf ./run.sh 8300 0
-SNAP=~/.cache/huggingface/hub/models--Qwen--Qwen3.8-27B-FP8/snapshots/<rev> ./run.sh 8300 1
+WEIGHTS=~/.cache/huggingface/hub/models--Qwen--Qwen3.8-27B-FP8/snapshots/<rev> ./run.sh 8300 1
+MODEL=q36 WEIGHTS=~/models/gguf/Qwen3.6-35B-A3B-Q8_0.gguf ./run.sh 8300 0
+MODEL=ink WEIGHTS=~/models/gguf/Inkling-2-Mini-IQ4_NL.gguf ./run.sh 8300 0      # experts served as MXFP8; drafting off
 ```
 
-| Source | Example | Served as | Status |
+| Model and source | Served as | Tier | Quality |
 |---|---|---|---|
-| HF block FP8 (e4m3 + 128x128 scales, sharded) | `Qwen/Qwen3.8-27B-FP8` | per-channel FP8 linears, byte-identical to `tools/conv_fp8pc.py`'s output | supported (27B) |
-| GGUF, llama.cpp `qwen35`: Q8_0, Q4_K (incl. UD-Q4_K_M) | `unsloth/Qwen3.8-27B-GGUF` | per-channel FP8 linears (or NVFP4 MLPs with `CONV_MLP=nvfp4`) | supported (27B) |
-| HF bf16 / f16 / f32 | `Qwen/Qwen3.8-27B` | per-channel FP8 linears (one FP8 rounding) | (status to confirm) |
-| GGUF `qwen35moe` (Q8_0) or Qwen's block-FP8 directory | Qwen3.6-35B-A3B, `MODEL=q36` | FP8 expert path | experimental |
+| Qwen3.8-27B, Qwen's block-FP8 release (`Qwen/Qwen3.8-27B-FP8`) | per-channel FP8 linears, byte-identical to `tools/conv_fp8pc.py`'s output | preview (gated) | KL vs Qwen's bf16 release 0.014 / 0.009 (prose / code) |
+| Qwen3.8-27B, GGUF Q8_0 / UD-Q4_K_M (`qwen35`) | per-channel FP8 linears (or NVFP4 MLPs with `CONV_MLP=nvfp4`) | preview (gated) | KL vs Qwen's bf16 release: Q8_0 0.011 / 0.007, UD-Q4_K_M 0.022 / 0.012 |
+| Qwen3.6-35B-A3B, GGUF (`qwen35moe`, Q8_0) or Qwen's block-FP8 directory | FP8 experts | experimental | measured only against a reference built from the NVFP4 weights |
+| Inkling 2 Mini, GGUF (`inkling2_loop`, IQ4_NL) | MXFP8 experts, bf16 dense; DSpark drafter not loaded | experimental | KL vs a reference on the native weights about 2x the native checkpoint's (5.5e-3 / 7.0e-3), NLL within ~0.03 |
 
-GGUF types read: F32, F16, BF16, Q8_0, Q4_0, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS, IQ3_S (each bit-identical to
-gguf-py's dequantiser); others are refused by name. A GGUF's MTP block is not served. GGUF weights are
-double-quantised (the GGUF's own quantisation, then the engine's FP8 rounding).
+For comparison, the native NVFP4 27B scores KL 0.043 / 0.023 on the same panel (2 x 3,000 tokens, an MLX bf16 reference
+of Qwen's release; bf16 NLL 1.944 / 0.848). GGUF weights are double-quantised: the GGUF's own quantisation, then the
+engine's FP8 rounding. GGUF types read: F32, F16, BF16, Q8_0, Q4_0, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS, IQ3_S; others
+are refused by name. A GGUF's MTP block is not served. Not covered yet: Flash-Next and DeepSeek GGUFs.
 
-Quality, Qwen3.8-27B, 2 x 3,000 tokens (prose / code), KL vs Qwen's bf16 release (an MLX bf16 reference on a Mac; bf16
-NLL 1.944 / 0.848):
-
-| Weights | KL | NLL |
-|---|---|---|
-| GGUF Q8_0, converted at load | 0.011 / 0.007 | 1.946 / 0.851 |
-| Production 8-bit, or Qwen3.8-27B-FP8 converted at load (identical logits) | 0.014 / 0.009 | 1.952 / 0.853 |
-| GGUF UD-Q4_K_M, converted at load | 0.022 / 0.012 | 1.953 / 0.853 |
-| NVFP4 (unsloth) | 0.043 / 0.023 | 1.960 / 0.864 |
-
-- Start-up: the conversion runs on the CPU while loading (`CONV_THREADS`, default min(16, cores)) and adds about
-  25-30 s for the 27B; converted buffers are bounded (`CONV_CACHE_MB`, 4096) so the host never holds the model twice.
-- 8-bit KV (`KV8=1`, the fast preset) needs calibrated `k_scale` / `v_scale`, which HF and GGUF releases do not carry:
+- **Start-up:** the conversion runs on the CPU (`CONV_THREADS`, default min(16, cores)) as each tensor is loaded and adds
+  about 25-30 s for the 27B (35B Q8_0 ~34 s, its FP8 directory ~70 s); buffers are bounded (`CONV_CACHE_MB`, 4096).
+- **8-bit KV (`KV8=1`, the fast preset)** needs calibrated `k_scale` / `v_scale`, which HF and GGUF releases do not carry:
   point `KV_SCALES` at a checkpoint that has them (e.g. the NVFP4 snapshot), or calibrate once with
-  `./build/check calib <weights> <tokens.txt> kv.safetensors` and pass `KV_SCALES=kv.safetensors`. Without either,
-  `KV8=1` is refused. bf16 KV (`KV8=0`, exact) needs nothing.
-- `CONV_MLP=nvfp4` (smaller, faster NVFP4 MLPs, a second 4-bit rounding) needs the activation scales from an NVFP4
+  `./build/check calib <weights> <tokens.txt> kv.safetensors` (35B: `./build/q36_check calib`) and pass
+  `KV_SCALES=kv.safetensors`. Without either, `KV8=1` is refused. bf16 KV (`KV8=0`, exact) needs nothing.
+- **`CONV_MLP=nvfp4`** (smaller, faster NVFP4 MLPs; a second 4-bit rounding) needs the activation scales from an NVFP4
   checkpoint of the same model through `KV_SCALES`.
-- Qwen3.6-35B-A3B (experimental): a Q8_0 GGUF loads in ~34 s, Qwen's block-FP8 directory in ~70 s; a Q8_0 server
-  handled 8 concurrent agents at ~196 tok/s aggregate (4k follow-ups, drafter off).
-(RELEASE: Inkling 2 Mini row only if its loader lands.)
--->
+- Host-only check tool: `./build.sh fp8pc_check`, then `build/fp8pc_check compare <src> <ref>` (bytes) or `close`
+  (per-tensor relative error).
+
 
 ## Presets
 

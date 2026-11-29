@@ -31,6 +31,7 @@
 **DGX Spark**
 - GB10 (sm_121a) only; CUDA 13; the front end needs Docker and the `vllm/vllm-openai:v0.32.0` image.
 - DeepSeek V4.1 Flash needs two Sparks and has one preset (exact-class kernels).
-- No GGUF yet (planned); checkpoints are HF NVFP4 / per-channel FP8 / MXFP8 (EXL3 for DeepSeek); Qwen's block-FP8 27B
-  needs the one-time conversion.
+- Native checkpoints are HF NVFP4 / per-channel FP8 / MXFP8 (EXL3 for DeepSeek). Loading HF block-FP8 and GGUF is a
+  preview for the 27B and experimental for the 35B and Inkling (SPARK.md); Flash-Next and DeepSeek GGUFs are not yet
+  supported.
 <!-- RELEASE: add anything the frozen head's gates leave open (inferd-spark, main). -->

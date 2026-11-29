@@ -50,6 +50,7 @@ a checkpoint without a chat template is served with the official DeepSeek-V4.1-F
 Spark checkpoints load natively as HF safetensors in their quantized formats (NVFP4, per-channel FP8, MXFP8: the
 27B, Flash-Next, Inkling, the 35B), plus EXL3 for DeepSeek. Qwen3.8-27B from Qwen's block-FP8 release: convert once
 with `tools/conv_fp8pc.py` (needs both `Qwen/Qwen3.8-27B-FP8` and `unsloth/Qwen3.8-27B-NVFP4` at revision 16b6615 in
-the HF cache; ~6 min; 27.1 GiB output; NLL prose 1.9528 vs NVFP4 1.9599, code 0.8561 vs 0.8555). GGUF on the Spark is
-planned, not in this release. Images on the
+the HF cache; ~6 min; 27.1 GiB output; NLL prose 1.9528 vs NVFP4 1.9599, code 0.8561 vs 0.8555). As a preview, the 27B also loads
+Qwen's block-FP8 release and GGUF Q8_0 / UD-Q4_K_M at start, and the 35B (GGUF, FP8) and Inkling (GGUF) experimentally
+([SPARK.md](SPARK.md#loading-hf-and-gguf-checkpoints-preview)). Images on the
 Spark: the 27B, Flash-Next and Inkling with `VISION=1`. Details: [SPARK.md](SPARK.md).
