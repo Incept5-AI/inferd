@@ -24,7 +24,7 @@ and getting started.
   embeddings. [docs/SPARK.md](docs/SPARK.md)
 - **New models on the Mac**: Inkling 2 Mini (with its DSpark drafter, from a 32 GB Mac mini), Qwen3.6-35B-A3B, GLM-5.3,
   Gemma-4, Muse Glimmer. [docs/MODELS.md](docs/MODELS.md)
-- **Two presets**: `exact` (the default: the checkpoint's own numerics; drafting never changes the output) and `fast`
+- **Two presets**: `exact` (the default: the checkpoint's own numerics) and `fast`
   (8-bit KV and other measured approximations for more agents per GB). [docs/PRESETS.md](docs/PRESETS.md)
 - **Load what you have**: Hugging Face bf16 and llama.cpp GGUF checkpoints load natively, `--quant a8|a4` quantises at
   load with MLX's exact rule, and `run.sh plan` tells you before you start what fits and how long it takes.
