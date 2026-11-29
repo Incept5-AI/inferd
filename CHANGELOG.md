@@ -40,7 +40,8 @@ Serve GGUF files on the Mac; cached image embeddings; scheduler and loading fixe
 - Scheduler: when state-snapshot slots run short, waiting agents' resume points are kept until nothing else is left
   (`SNAP_HOLD_WAIT`), and redundant decode snapshots go before redundant turn boundaries (`SNAP_DSNAP_FIRST`). Same
   output bytes. Mac mini M5 Pro, 27B (`fast`), turns a minute at 8 / 16 / 24 agents: 17.2 / 17.9 / 9.07 -> 17.1 / 18.0 /
-  17.53 (prefix-cache hit rate 0.748 -> 0.885).
+  17.53 (prefix-cache hit rate 0.748 -> 0.885). Mac Studio M5 Ultra, 27B, 64 agents, mean of 2 runs per arm: exact 52.8 ->
+  69.9 turns a minute (+32%), fast 53.8 -> 72.0 (+34%); 8 to 32 agents unchanged within run noise.
 - int8 activations on the 27B are documented as a named opt-in, not a default (engine/docs/KNOBS.md).
 - `install.sh` downloads each named model at a pinned Hugging Face revision
   ([docs/MODEL-REVISIONS.md](docs/MODEL-REVISIONS.md)); `INFERD_UNPINNED=1` takes the repository's current `main`.
