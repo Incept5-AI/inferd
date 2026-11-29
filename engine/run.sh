@@ -384,6 +384,31 @@ elif [[ ${1:-} == start ]]; then
     INK=1; ink_size; o_spill=off DRAFT=
     SIZING="$SIZING, Inkling on a $INK_BUDGET GiB Metal budget"
   fi
+  # The Mac Studio-class models with their own engine server (29 Nov, release): DeepSeek V4.1 Flash (ds_server),
+  # GLM-5.3-Flash (glm5f_server), Hy4-flash (hy4_server). Whole model resident: the weights must fit in about 3/4 of
+  # memory (--over-budget overrides). Defaults are the settings their gates and served references ran with; --agents
+  # and --context override. No SSD tier, no separate drafter.
+  BR=
+  if (( ! INK )) && [[ -n ${MODEL:-} && -f $MODEL/config.json ]]; then
+    if grep -q -E '"model_type": *"deepseek_v41' $MODEL/config.json; then BR=ds
+    elif grep -q -E '"model_type": *"glm5_next' $MODEL/config.json; then BR=glm5f
+    elif grep -q -E '"model_type": *"hy_v4_flash' $MODEL/config.json; then BR=hy4; fi
+  fi
+  if [[ -n $BR ]]; then
+    o_spill=off DRAFT=
+    case $BR in
+      ds)    RUNNING=${o_agents:-8} MAXCTX=${o_ctx:-135168} STEP=2048 BRNAME="DeepSeek V4.1 Flash" ;;
+      glm5f) RUNNING=${o_agents:-4} MAXCTX=${o_ctx:-20480} STEP=2048 BRNAME="GLM-5.3-Flash" ;;
+      hy4)   RUNNING=${o_agents:-4} MAXCTX=${o_ctx:-135168} STEP=2048 BRNAME="Hy4-flash" ;;
+    esac
+    int_in agents "$RUNNING" 1 4096
+    int_in max_ctx "$MAXCTX" 256 16777216
+    BRW=$(( $(du -skL -- $MODEL 2>/dev/null | cut -f1) / 1048576 ))  # GiB of weights (links followed)
+    if (( BRW * 4 > RAM_GB * 3 )) && [[ ${INFERD_OVER_BUDGET:-0} != 1 ]]; then
+      need "$BRNAME: $BRW GiB of weights does not fit this $RAM_GB GB Mac (it needs about $(( BRW * 4 / 3 + 1 )) GB; --over-budget starts it anyway)"
+    fi
+    SIZING="$SIZING, $BRNAME ($BRW GiB of weights)"
+  fi
   if [[ -n $o_snaps ]]; then SNAPS=$o_snaps; elif [[ -n $o_agents && $o_agents == <-> ]]; then SNAPS=$(( o_agents * SNAP_PER )); fi
   # 32 GB class, the 27B 4-bit with its DFlash2 drafter (m6 lane, results/m6-2026-11-28): KV is what the 25.0 GiB
   # budget leaves after the weights and the state slots, ~7.3 - 0.17 x slots GiB (running + snapshots: GDN state plus
@@ -552,7 +577,16 @@ int_in max_ctx "$MAXCTX" 256 16777216
 [[ -n ${MODEL:-} ]] || die "set MODEL to the checkpoint directory (e.g. MODEL=~/models/Qwen3.8-27B-4bit)"
 (( ${mmiss:-0} )) || [[ -d $MODEL && -f $MODEL/config.json ]] || need "MODEL=$MODEL is not a checkpoint directory (no config.json)${mhint:-}"
 (( ${dmiss:-0} )) || [[ -z ${DRAFT:-} || -f $DRAFT/config.json ]] || need "DRAFT=$DRAFT is not a drafter directory (no config.json)${dhint:-}"
-if (( ${INK:-0} )); then
+BRSRV= BRTAB= BRVIEW=
+case ${BR:-} in
+  ds)    BRSRV=ds_server ;;
+  glm5f) BRSRV=glm5f_server ;;
+  hy4)   BRSRV=hy4_server ;;
+esac
+if [[ -n $BRSRV ]]; then
+  [[ -x build/$BRSRV && -f build/core.metallib ]] || need "build/$BRSRV or build/core.metallib is missing: run ./build.sh"
+  [[ $BR != hy4 || -f build/hy4.metallib ]] || need "build/hy4.metallib is missing: run ./build.sh"
+elif (( ${INK:-0} )); then
   [[ -x build/ink_server && -f build/inkling.metallib ]] || need "build/ink_server or build/inkling.metallib is missing: run ./build.sh"
   (( INK_FIT )) || print -u2 -r -- "run.sh: warning: Inkling $RUNNING x $MAXCTX does not fit the $INK_BUDGET GiB Metal budget even at 128 prefill rows (estimated $INK_EST GiB): lower --agents or --context"
 else
@@ -567,6 +601,38 @@ PY=${PY:-python3}
 "$PY" -c 'import fastapi, uvicorn, transformers, jinja2' 2>/dev/null ||
   need "PY=$PY lacks the front end's packages (pip install -r requirements.txt)"
 HOST=${INFERD_HOST:-127.0.0.1}
+FEMODEL=$MODEL  # what the front end loads (tokenizer, template): the checkpoint, or DeepSeek's view below
+if [[ ${BR:-} == ds ]]; then
+  # DeepSeek V4.1: the Engram hashing tables (computed once from the tokenizer and config, tools/ds_engram_tables.py)
+  # and, when the checkpoint has no chat template, a view of it with the template we serve
+  # (frontend/templates/deepseek-v4.1-flash.jinja) and generation_config (eos 1). Both live in INFERD_CACHE.
+  CACHE=${INFERD_CACHE:-$HOME/Library/Caches/inferd}
+  key=${${MODEL:A}//\//_}
+  BRTAB=${DS_TABLES:-$CACHE/ds/$key.tables.json}
+  if [[ ! -s $BRTAB ]]; then
+    (( DRY )) || {
+      "$PY" -c 'import numpy, tokenizers' 2>/dev/null || need "PY=$PY lacks numpy / tokenizers (pip install -r requirements.txt)"
+      mkdir -p -- ${BRTAB:h} && "$PY" -I tools/ds_engram_tables.py "$MODEL" "$BRTAB.tmp" >/dev/null && mv -- "$BRTAB.tmp" "$BRTAB" ||
+        die "could not compute DeepSeek's Engram tables (tools/ds_engram_tables.py) into $BRTAB"
+    }
+  fi
+  if [[ ! -f $MODEL/chat_template.jinja ]] && ! grep -q '"chat_template"' $MODEL/tokenizer_config.json 2>/dev/null; then
+    BRVIEW=$CACHE/ds/$key.view FEMODEL=$BRVIEW
+    (( DRY )) || {
+      mkdir -p -- $BRVIEW || die "cannot create $BRVIEW"
+      for f in $MODEL/*(N); do [[ ${f:t} == (chat_template.jinja|generation_config.json) ]] || ln -sfn -- ${f:A} $BRVIEW/${f:t}; done
+      cp -f -- frontend/templates/deepseek-v4.1-flash.jinja $BRVIEW/chat_template.jinja || die "frontend/templates/deepseek-v4.1-flash.jinja is missing"
+      [[ -f $MODEL/generation_config.json ]] && cp -f -- $MODEL/generation_config.json $BRVIEW/ ||
+        print -r -- '{"bos_token_id": 0, "eos_token_id": [1]}' > $BRVIEW/generation_config.json
+    }
+  fi
+fi
+BRARGS=()
+case ${BR:-} in
+  ds)    BRARGS=("$MODEL" "$SOCK" "$BRTAB" $RUNNING $STEP $MAXCTX) ;;
+  glm5f) BRARGS=("$MODEL" "$SOCK" $RUNNING $MAXCTX $(( RUNNING * 3 / 2 )) $STEP) ;;
+  hy4)   BRARGS=("$MODEL" "$SOCK" $RUNNING $MAXCTX $STEP) ;;
+esac
 if (( NAMED )); then  # what a named start resolved to, for the dry run and the start message
   mtp=${MTP:-0} spill=off
   [[ -n ${SPILL_DIR:-} ]] && spill="$SPILL_DIR (${SPILL_GIB:-64} GiB)"
@@ -582,7 +648,11 @@ if (( DRY )); then  # print what a start would run, and start nothing
   [[ -n $mwhy ]] && print -r -- "          ($mwhy)"
   print -r -- "drafter   $drafter"
   [[ -n $dwhy && $drafter == $DRAFT ]] && print -r -- "          ($dwhy)"
-  if (( ${INK:-0} )); then
+  if [[ -n $BRSRV ]]; then
+    print -r -- "sizing    for a $SIZING (this Mac: $RAM_GB GB): agents $RUNNING, max context $MAXCTX, prefill rows $STEP"
+    print -r -- "SSD tier  off"
+    print -r -- "engine    cd ${(q-)PWD} && INFERD_HOME=${(q-)PWD} ./build/$BRSRV ${(j: :)${(@q-)BRARGS}}"
+  elif (( ${INK:-0} )); then
     print -r -- "sizing    for a $SIZING (this Mac: $RAM_GB GB): agents $RUNNING, max context $MAXCTX, prefill rows $PFROWS (estimated $INK_EST GiB)"
     print -r -- "SSD tier  off"
     print -r -- "engine    cd ${(q-)PWD} && INFERD_HOME=${(q-)PWD} ./build/ink_server ${(q-)MODEL} ${(q-)SOCK} $RUNNING $MAXCTX $RUNNING $PFROWS"
@@ -592,7 +662,7 @@ if (( DRY )); then  # print what a start would run, and start nothing
   print -r -- "SSD tier  $spill"
   print -r -- "engine    cd ${(q-)PWD} && $env_line ./build/inferd ${(q-)MODEL} ${(q-)SOCK} $RUNNING $STEP $KV $SNAPS $MAXCTX"
   fi
-  print -r -- "front end ${(q-)PY} -I frontend/serve.py --model ${(q-)MODEL} --socket ${(q-)SOCK} --host ${(q-)HOST} --port $PORT"
+  print -r -- "front end ${(q-)PY} -I frontend/serve.py --model ${(q-)FEMODEL} --socket ${(q-)SOCK} --host ${(q-)HOST} --port $PORT"
   print -r -- "logs      $LOGS/inferd-$PORT.log $LOGS/serve-$PORT.log"
   exit 0
 fi
@@ -607,7 +677,9 @@ chmod 700 "$RUN" || die "cannot set $RUN to mode 700"
 stop_all
 (( NAMED )) && [[ -n $mwhy ]] && print -r -- "run.sh: model $MODEL ($mwhy)"
 (( NAMED )) && [[ -n $dwhy && $drafter == $DRAFT ]] && print -r -- "run.sh: drafter $DRAFT ($dwhy)"
-if (( ${INK:-0} )); then
+if [[ -n $BRSRV ]]; then
+  print -r -- "run.sh: $MODEL ($BRNAME, $BRSRV); sized for a $SIZING: agents $RUNNING, max context $MAXCTX"
+elif (( ${INK:-0} )); then
   print -r -- "run.sh: $MODEL (Inkling, ink_server); sized for a $SIZING: agents $RUNNING, max context $MAXCTX, prefill rows $PFROWS (estimated $INK_EST GiB)"
 else
   (( NAMED )) && print -r -- "run.sh: $MODEL, drafter $drafter; sized for a $SIZING: agents $RUNNING, KV $kvs, snapshots $SNAPS, max context $MAXCTX, SSD tier $spill"
@@ -626,7 +698,9 @@ rm -f -- "$SPILLF"; print -r -- "${SPILL_DIR:-}" > "$SPILLF"
 # a second after the start, with an empty engine log (mini-m6-2 25 Nov 08:23; the same construct alone loses the race
 # in 22 of 400 starts under CPU load). Ready also needs the engine's socket, which cannot predate this start.
 : > "$LOGS/inferd-$PORT.log" && : > "$LOGS/serve-$PORT.log" || die "cannot write the logs in $LOGS"
-if (( ${INK:-0} )); then
+if [[ -n $BRSRV ]]; then
+  INFERD_HOME=$PWD nohup ./build/$BRSRV "${BRARGS[@]}" >> "$LOGS/inferd-$PORT.log" 2>&1 < /dev/null &
+elif (( ${INK:-0} )); then
   INFERD_HOME=$PWD nohup ./build/ink_server "$MODEL" "$SOCK" "$RUNNING" "$MAXCTX" "$RUNNING" "$PFROWS" \
     >> "$LOGS/inferd-$PORT.log" 2>&1 < /dev/null &
 else
@@ -646,7 +720,8 @@ ready || { stop_pid $ipid inferd; die "inferd did not start in $(( SECONDS - t0 
 [[ -S $SOCK && -O $SOCK ]] || { stop_pid $ipid inferd; die "inferd's socket $SOCK is missing or not ours"; }
 [[ $(stat -f %Lp "$SOCK") == 600 ]] || print -u2 "run.sh: warning: $SOCK is not mode 600 (its directory is 700)"
 
-INFERD_MAX_MODEL_LEN=$MAXCTX nohup "$PY" -I frontend/serve.py --model "$MODEL" --socket "$SOCK" --host "$HOST" \
+[[ -n $BRSRV ]] && export INFERD_EVENT_TIMEOUT=${INFERD_EVENT_TIMEOUT:-7200}  # long prefills on the Studio-class models
+INFERD_MAX_MODEL_LEN=$MAXCTX nohup "$PY" -I frontend/serve.py --model "$FEMODEL" --socket "$SOCK" --host "$HOST" \
   --port "$PORT" >> "$LOGS/serve-$PORT.log" 2>&1 < /dev/null &  # the cap: /v1/models max_model_len (env: argv unchanged)
 print -r -- $! > "$SPID"
 spid=$!
