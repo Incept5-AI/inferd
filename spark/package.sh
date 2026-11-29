@@ -30,7 +30,7 @@ D=$STAGE/inferd-$VER-spark
 mkdir -p $D/engine/build $D/engine/frontend $D/data $D/tools $D/third_party/nccl/lib
 for b in $SERVERS $TOOLS; do
   cp -p engine/build/$b $D/engine/build/
-  if readelf -d $D/engine/build/$b | grep -q libnccl; then
+  if readelf -d $D/engine/build/$b | grep libnccl >/dev/null; then  # not grep -q: under pipefail an early grep exit SIGPIPEs readelf
     patchelf --set-rpath '$ORIGIN/../../third_party/nccl/lib' $D/engine/build/$b
   fi
 done
@@ -43,7 +43,7 @@ cp -p third_party/nccl/LICENSE.txt $D/third_party/nccl/ 2>/dev/null || die "thir
 cp -p ../LICENSE ../NOTICE $D/
 cp -p ../docs/SPARK.md $D/README.md 2>/dev/null || die "docs/SPARK.md missing"
 commit=$(git rev-parse HEAD 2>/dev/null || echo unknown)
-dirty=$(git status --porcelain --untracked-files=no 2>/dev/null | wc -l | tr -d ' ')
+if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then dirty=$(git status --porcelain --untracked-files=no | wc -l | tr -d ' '); else dirty=n/a; fi  # a source tarball is not a git checkout (pipefail-safe)
 {
   echo "version $VER"; echo "commit $commit"; echo "modified_files $dirty"
   echo "cuda $(nvcc --version | sed -n 's/.*release \([0-9.]*\).*/\1/p')"; echo "arch sm_121a"
