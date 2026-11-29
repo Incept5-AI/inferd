@@ -487,7 +487,11 @@ int main() {
   }
   // Main case: 14 slots. A's turn fills 7 (6 snapshots + its donated slot), C's the other 7, so B's 7 slot needs
   // (admission, prompt end, 5 decode snapshots) all go through redundant_victim.
+  // The negative controls reproduce the old rule: SNAP_DSNAP_FIRST (q27fleet) also moves these resume points (the trimmed
+  // follow-up's mid-reply decode snapshot now goes before the prompt end), so it is off where a control expects the miss.
+  setenv("SNAP_DSNAP_FIRST", "0", 1);
   const int off_trim = scenario(0, false, 14, true);
+  unsetenv("SNAP_DSNAP_FIRST");
   const int on_trim = scenario(64, false, 14, true);
   const int off_exact = scenario(0, true, 14, true);
   const int on_exact = scenario(64, true, 14, true);
@@ -566,13 +570,17 @@ int main() {
   // (a) A's reply ends in 2 whitespace tokens with its slot donated at 1,600 (past the divergence at 1,598): the follow-up
   //     resumes at the deepest snapshot at or below 1,598, not at the prompt's start; SNAP_TAIL=0 reproduces the miss.
   setenv("SNAP_TAIL", "0", 1);
+  setenv("SNAP_DSNAP_FIRST", "0", 1);  // the old rule (see off_trim)
   const int ta_off = scenario(0, false, 14, true, 2);
+  unsetenv("SNAP_DSNAP_FIRST");
   unsetenv("SNAP_TAIL");
   const int ta_on = scenario(0, false, 14, true, 2);
   const int ta_exact = scenario(0, true, 14, true, 2);  // a client that sends the reply back untrimmed
   // (b) the held case: 3 whitespace tokens with a decode snapshot due inside them (1,536), reply end 1,538.
   setenv("SNAP_TAIL", "0", 1);
+  setenv("SNAP_DSNAP_FIRST", "0", 1);
   const int tb_off = scenario(0, false, 14, true, 3, 1538);
+  unsetenv("SNAP_DSNAP_FIRST");
   unsetenv("SNAP_TAIL");
   const int tb_on = scenario(0, false, 14, true, 3, 1538);
   printf("\nSNAP_TAIL scenario: (a) 2-token tail, end 1600: off %d, on %d (untrimmed follow-up %d) | (b) 3-token tail, end 1538: off %d, on %d\n",
