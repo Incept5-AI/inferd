@@ -147,7 +147,7 @@ Where inferd trails: one 27B agent (median 36 vs vLLM 0.34's 43, one run, B, 25 
 under the exact preset (the default) from 8 agents (vLLM nightly 14-33% ahead: 123 vs 106
 at 8, 174 vs 137 at 16, 246 vs 164 at 32, 305 vs 212 at 64; B, 27 Nov; the fast preset leads at every count), one
 Inkling agent at 64k (vLLM -8%; earlier build, 27 Nov), one Flash-Next agent (TensorFold 1.3.5 79.4 vs 74.1, about
-7% ahead; same session, 29 Nov), and DeepSeek at 8 agents and below (TensorFold 107.3 vs 85.0 at 8 x 16k; at 64k,
+7% ahead; single-user decode 79.0 vs 74.1 at 16k and 73.2 vs 67.3 at 64k, 6-8% ahead; same session, 29 Nov), and DeepSeek at 8 agents and below (TensorFold 107.3 vs 85.0 at 8 x 16k; at 64k,
 TensorFold 74.8 / 82.2 / 91.7 / 100.4 vs 18.0 / 31.5 / 49.0 / 79.5 at 1 / 2 / 4 / 8 agents), where TensorFold's DSpark
 drafter pays and inferd has no DeepSeek drafter on the Spark yet (inferd leads from 16 agents: 1.12x / 1.68x / 1.80x at
 16 / 32 / 48). The competitors' first tokens reach 11-246 s
@@ -195,7 +195,8 @@ B). Fast runs: 25.2 (a 53-token reply that ended after a tool call), 35.4, 35.4,
 ## 3. Agents on Macs
 
 On the Mac Studio, TensorFold 1.3.7 leads Flash-Next at 2 streams by 15-19% (`ctxbench`, 28 Nov, earlier build; not
-re-measured on the release build). On the 64 GB M5 Pro, Splash 1.7.3 leads on the 35B at 8-32 x 16k and 8-16 x 4k and on the 27B at 8-16 x 16k (it
+re-measured on the release build). On the 64 GB M5 Pro, Splash 1.7.3 leads on the 35B at 8-32 x 16k and 8-16 x 4k, and on the 27B at 8 x 16k by about 19% and
+16 x 16k by 7% (release build, same session, 29 Nov) (it
 decodes four streams at a time and queues the rest), and oMLX 0.8.4's MTP leads on Inkling at 8-12 x 4k. inferd leads
 at 32-64 x 4k, on the 32 GB M6, and against llama.cpp and mlx-lm everywhere.
 
@@ -215,7 +216,7 @@ agents; this release does it for the Qwen family (Qwen3.8-27B, Flash-Next, Qwen3
 | Mac mini M6 32 GB | Qwen3.8-27B (DFlash2) | 4 x 16k | 109.8 | 119.2 | build 914aed3, 2 runs, 29 Nov |
 | Mac mini M6 32 GB | Qwen3.8-27B (DFlash2) | 8 x 8k | 137.1 | 153.1 | build 914aed3, 2 runs, 29 Nov |
 | Mac mini M6 32 GB | Inkling 2 Mini | 8 x 4k / 12 x 4k | 61.1 / 68.4 | – | TBD <!-- RELEASE: r298 --> |
-| Mac mini M5 Pro 64 GB | Qwen3.8-27B | 8 x 16k / 16 x 16k | 162.7 / 167.8 | 171.3 / 184.0 (one run) | TBD <!-- RELEASE: r304 --> |
+| Mac mini M5 Pro 64 GB | Qwen3.8-27B (DFlash2) | 8 x 16k / 16 x 16k | 201.3 / 226.8 | 208.4-209.2 / 237.6 | release build, same session as Splash, 29 Nov <!-- RELEASE: 16 x 16k trial 2 ~10:40 --> |
 | Mac mini M5 Pro 64 GB | Qwen3.6-35B-A3B | 8 / 16 / 32 x 16k | 334.9 / 359.0 / 432.0 | 314.2 / 379.5 / 437.4 | TBD <!-- RELEASE: r305 --> |
 | Mac mini M5 Pro 64 GB | Qwen3.6-35B-A3B | 8 / 16 / 32 / 64 x 4k | 434.2 / 521.6 / 637.2 / 692.8 | 438.1 / 537.8 / 644.8 / 719.8 | TBD <!-- RELEASE: r305 --> |
 | Mac mini M5 Pro 64 GB | Inkling 2 Mini (DSpark) | 2 / 8 / 12 x 4k | 89.8 (one run) / 108.9 / 119.3 | – | TBD <!-- RELEASE: r301 --> |
@@ -238,8 +239,10 @@ Same machine, same `quick64.py`, aggregate tok/s, inferd exact. Splash decodes 4
 | Machine, model | Agents x ctx | inferd | Splash 1.7.3 | oMLX | Others |
 |---|---|---:|---:|---:|---|
 | M6 32 GB, 27B (26 Nov) | 4 x 16k | **96.4**³ | 89.3 | – | mlx-lm main: out of memory, 1 of 4 agents failed to prime |
-| M5 Pro 64 GB, 27B (26 Nov) | 8 x 16k | 162.7 | **209.2** | 90.5, 0.8.3 + DFlash (B)⁴ | llama.cpp b12751 46.6 (UD-Q4_K_M weights); mlx-lm main 20.9 |
-| M5 Pro 64 GB, 27B (26 Nov) | 16 x 16k | 167.8 | **208.4** | 0.8.3 failed to prime | |
+| M5 Pro 64 GB, 27B (release build, same session, 29 Nov) | 8 x 16k | 201.3 exact / 208.4-209.2 fast | **248.4-251.2** | | |
+| M5 Pro 64 GB, 27B (release build, same session, 29 Nov) | 16 x 16k | 226.8 exact / 237.6 fast | **254.3** | | |
+| M5 Pro 64 GB, 27B (earlier build, 26 Nov) | 8 x 16k | 162.7 | | 90.5, 0.8.3 + DFlash (B)⁴ | llama.cpp b12751 46.6 (UD-Q4_K_M weights); mlx-lm main 20.9 |
+| M5 Pro 64 GB, 27B (earlier build, 26 Nov) | 16 x 16k | 167.8 | | 0.8.3 failed to prime | |
 | M5 Pro 64 GB, 35B (28 Nov) | 8 x 16k | 334.9 | **497.3** | 174.1 (0.8.4) | |
 | | 16 x 16k | 359.0 | **490.8** | 180.1 | |
 | | 32 x 16k | 432.0 | **488.2** | 171.4 | |
@@ -251,8 +254,8 @@ Same machine, same `quick64.py`, aggregate tok/s, inferd exact. Splash decodes 4
 | | 8 x 4k | 108.9 | | **133.7** MTP (one run); plain 96.0 | TensorFold 1.3.7 16.7 |
 | | 12 x 4k | 119.3 | | **148.4** MTP (one run); plain 104.0 | |
 
-With opt-in cache settings (not the default), the 27B on the M5 Pro scores 204.6 against Splash 1.7.3's 207.4 at
-8 x 16k in the same session (25 Nov), and 232.1 against 208.4 at 16 x 16k (B: Splash from the 26 Nov session).
+On the release build, Splash 1.7.3 leads the 27B on the M5 Pro by about 19% at 8 x 16k (248.4-251.2 vs inferd fast
+208.4-209.2, exact 201.3) and 7% at 16 x 16k (254.3 vs fast 237.6, exact 226.8), same session, 29 Nov.
 
 Inkling against llama.cpp b12632 (B: llama.cpp ran a requantized IQ4_NL GGUF, other weights; 24 Nov): M5 Pro 64 x 4k
 249.4 vs 78.2, 16 x 16k 106.3 vs 68.6, 8 x 16k 78.8 vs 67.0 (oMLX 0.8.3 47.3, mlx-lm 41.6; one run each); M6
