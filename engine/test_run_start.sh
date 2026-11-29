@@ -489,12 +489,12 @@ br $R start --port $P1 --model $M/G5F --dry-run
 check "GLM-5.3-Flash: glm5f_server 4 x 20480, 6 slots, 2048 rows" eval '[[ $(line "engine    ") == *" ./build/glm5f_server $M/G5F $SOCK1 4 20480 6 2048" && $(line "front end ") == *"--model $M/G5F "* ]]'
 br $R start --port $P1 --model $M/HY4 --agents 2 --dry-run
 check "Hy4-flash: hy4_server 2 x 135168, 2048 rows" eval '[[ $(line "engine    ") == *" ./build/hy4_server $M/HY4 $SOCK1 2 135168 2048" ]]'
-mkfile 1g $M/G5F/model.safetensors
-BRRAM=1 br $R start --port $P1 --model $M/G5F --dry-run; rc=$?
-check "GLM-5.3-Flash: weights over 3/4 of memory are refused" eval 'has "does not fit this 1 GB Mac"'
-BRRAM=1 br $R start --port $P1 --model $M/G5F --dry-run --over-budget
+BRRAM=128 br $R start --port $P1 --model $M/G5F --dry-run; rc=$?
+check "GLM-5.3-Flash on 128 GB: refused (needs 256 GB)" eval 'has "GLM-5.3-Flash needs a Mac with at least 256 GB"'
+BRRAM=256 br $R start --port $P1 --model $M/DSV41 --dry-run
+check "DeepSeek V4.1 on 256 GB: refused (needs 512 GB)" eval 'has "DeepSeek V4.1 Flash needs a Mac with at least 512 GB"'
+BRRAM=128 br $R start --port $P1 --model $M/G5F --dry-run --over-budget
 check "--over-budget starts it anyway" eval '[[ $(line "engine    ") == *glm5f_server* ]]'
-rm -f $M/G5F/model.safetensors
 print -r -- '{"token_map": []}' > $T/dstab.json
 br env DS_TABLES=$T/dstab.json $R start --port $P1 --model $M/DSV41 --spill off; rc=$?
 check "DeepSeek V4.1 real start (fake engine): up, ds_server gets its six arguments" eval '(( rc == 0 )) && has "up on 127.0.0.1:$P1" && [[ $(<$REC/ds_server-inferd-$P1.sock.txt) == "argv $M/DSV41 $SOCK1 $T/dstab.json 8 2048 135168"* ]]'

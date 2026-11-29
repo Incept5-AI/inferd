@@ -32,7 +32,7 @@
 #                               273.6 GiB of 224.0 under exact, and every request failed).
 #                               DeepSeek V4.1 Flash, GLM-5.3-Flash and Hy4-flash checkpoints (config model_type
 #                               deepseek_v41 / glm5_next / hy_v4_flash) start build/ds_server / glm5f_server / hy4_server
-#                               (Mac Studio class: refused when the weights exceed ~3/4 of memory, --over-budget
+#                               (Mac Studio class: DeepSeek 512 GB, the others 256 GB; --over-budget
 #                               overrides); defaults 8 x 135168 / 4 x 20480 / 4 x 135168, --agents / --context override.
 #                               DeepSeek: Engram tables (tools/ds_engram_tables.py) and, for a checkpoint without a chat
 #                               template, a view with frontend/templates/deepseek-v4.1-flash.jinja, cached in
@@ -392,8 +392,9 @@ elif [[ ${1:-} == start ]]; then
     SIZING="$SIZING, Inkling on a $INK_BUDGET GiB Metal budget"
   fi
   # The Mac Studio-class models with their own engine server (29 Nov, release): DeepSeek V4.1 Flash (ds_server),
-  # GLM-5.3-Flash (glm5f_server), Hy4-flash (hy4_server). Whole model resident: the weights must fit in about 3/4 of
-  # memory (--over-budget overrides). Defaults are the settings their gates and served references ran with; --agents
+  # GLM-5.3-Flash (glm5f_server), Hy4-flash (hy4_server). Minimum memory: the Mac Studio classes they were gated on
+  # (DeepSeek 512 GB: its Engram tables stay on disk, the rest is resident; GLM-5.3-Flash and Hy4-flash 256 GB);
+  # --over-budget overrides. Defaults are the settings their gates and served references ran with; --agents
   # and --context override. No SSD tier, no separate drafter.
   BR=
   if (( ! INK )) && [[ -n ${MODEL:-} && -f $MODEL/config.json ]]; then
@@ -404,17 +405,16 @@ elif [[ ${1:-} == start ]]; then
   if [[ -n $BR ]]; then
     o_spill=off DRAFT=
     case $BR in
-      ds)    RUNNING=${o_agents:-8} MAXCTX=${o_ctx:-135168} STEP=2048 BRNAME="DeepSeek V4.1 Flash" ;;
-      glm5f) RUNNING=${o_agents:-4} MAXCTX=${o_ctx:-20480} STEP=2048 BRNAME="GLM-5.3-Flash" ;;
-      hy4)   RUNNING=${o_agents:-4} MAXCTX=${o_ctx:-135168} STEP=2048 BRNAME="Hy4-flash" ;;
+      ds)    RUNNING=${o_agents:-8} MAXCTX=${o_ctx:-135168} STEP=2048 BRNAME="DeepSeek V4.1 Flash" BRMIN=512 ;;
+      glm5f) RUNNING=${o_agents:-4} MAXCTX=${o_ctx:-20480} STEP=2048 BRNAME="GLM-5.3-Flash" BRMIN=256 ;;
+      hy4)   RUNNING=${o_agents:-4} MAXCTX=${o_ctx:-135168} STEP=2048 BRNAME="Hy4-flash" BRMIN=256 ;;
     esac
     int_in agents "$RUNNING" 1 4096
     int_in max_ctx "$MAXCTX" 256 16777216
-    BRW=$(( $(du -skL -- $MODEL 2>/dev/null | cut -f1) / 1048576 ))  # GiB of weights (links followed)
-    if (( BRW * 4 > RAM_GB * 3 )) && [[ ${INFERD_OVER_BUDGET:-0} != 1 ]]; then
-      need "$BRNAME: $BRW GiB of weights does not fit this $RAM_GB GB Mac (it needs about $(( BRW * 4 / 3 + 1 )) GB; --over-budget starts it anyway)"
+    if (( RAM_GB < BRMIN )) && [[ ${INFERD_OVER_BUDGET:-0} != 1 ]]; then
+      need "$BRNAME needs a Mac with at least $BRMIN GB of memory (this one: $RAM_GB GB; --over-budget starts it anyway)"
     fi
-    SIZING="$SIZING, $BRNAME ($BRW GiB of weights)"
+    SIZING="$SIZING, $BRNAME"
   fi
   if [[ -n $o_snaps ]]; then SNAPS=$o_snaps; elif [[ -n $o_agents && $o_agents == <-> ]]; then SNAPS=$(( o_agents * SNAP_PER )); fi
   # 32 GB class, the 27B 4-bit with its DFlash2 drafter (m6 lane, results/m6-2026-11-28): KV is what the 25.0 GiB
