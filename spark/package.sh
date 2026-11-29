@@ -22,7 +22,7 @@ TOOLS="check fn_check ink_check q36_check ds_check emb_check sampler_test"
 # patchelf: PATCHELF, else on PATH, else ~/.local/bin (pip install --user patchelf: no sudo needed; the PyPI wheel
 # carries the binary), else the venv in spark/.venv-pkg (created here with pip install patchelf)
 PATCHELF=${PATCHELF:-$(command -v patchelf || true)}
-[ -n "$PATCHELF" ] || { [ -x ~/.local/bin/patchelf ] && PATCHELF=~/.local/bin/patchelf; }
+if [ -z "$PATCHELF" ] && [ -x ~/.local/bin/patchelf ]; then PATCHELF=~/.local/bin/patchelf; fi
 if [ -z "$PATCHELF" ]; then
   python3 -m venv .venv-pkg && .venv-pkg/bin/pip install -q patchelf && PATCHELF=$PWD/.venv-pkg/bin/patchelf ||
     die "patchelf is missing: pip install --user patchelf (or set PATCHELF=/path/to/patchelf)"
