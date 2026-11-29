@@ -46,7 +46,10 @@ of 3 runs (29 Nov):
 At 160 agents the `legacy` preset (the 0.4.x settings, `INFERD_PRESET=legacy`) is ahead of `fast`; both are shown.
 Priming every agent's 16k context takes about 225 s at 64 agents and 620-640 s at 160. Earlier builds reached 1,898
 (160 agents, 26 Nov) and, on the 512 GB Studio, 1,948 at 384 agents (27 Nov), both under `legacy`
-([History](#8-history)). No competitor bar is shown because no engine we tested completed a run at these sizes: on the
+([History](#8-history)).
+<!-- RELEASE: the release build is 4-7% below those earlier figures; relbench's interleaved b58883f vs 553445d A/B
+     (studio-512) decides noise vs regression. If a regression: fix it or say so here. Never imply the release is faster. -->
+No competitor bar is shown because no engine we tested completed a run at these sizes: on the
 27B at 64 x 16k on the same Studio, TensorFold 1.3.2, Splash 1.7.0 and oMLX 0.8.2 all failed to prime (one run, 21 Nov;
 [section 3](#3-agents-on-macs)).
 <!-- RELEASE: Flash-Next 8 / 16 / 32 x 16k vs oMLX 0.8.4 and TensorFold 1.3.7 (relbench, same box, 3 reps, ~10:30)
