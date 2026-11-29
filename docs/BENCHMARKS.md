@@ -196,7 +196,8 @@ B). Fast runs: 25.2 (a 53-token reply that ended after a tool call), 35.4, 35.4,
 
 On the Mac Studio, TensorFold 1.3.7 leads Flash-Next at 2 streams by 15-19% (`ctxbench`, 28 Nov, earlier build; not
 re-measured on the release build). On the 64 GB M5 Pro, Splash 1.7.3 leads on the 35B at 8-32 x 16k and 8-16 x 4k, and on the 27B at 8 x 16k (inferd 16-19% behind) and
-16 x 16k (7-11% behind) (release build, same session, 29 Nov) (it
+16 x 16k (7-11% behind); on the release build the 35B is 34-38% behind at 8 x 16k and 19-22% behind at 16 x 16k
+(same session, 29 Nov) (it
 decodes four streams at a time and queues the rest), and oMLX 0.8.4's MTP leads on Inkling at 8-12 x 4k. inferd leads
 at 32-64 x 4k, on the 32 GB M6, and against llama.cpp and mlx-lm everywhere.
 
@@ -217,8 +218,9 @@ agents; this release does it for the Qwen family (Qwen3.8-27B, Flash-Next, Qwen3
 | Mac mini M6 32 GB | Qwen3.8-27B (DFlash2) | 8 x 8k | 137.1 | 153.1 | build 914aed3, 2 runs, 29 Nov |
 | Mac mini M6 32 GB | Inkling 2 Mini | 8 x 4k / 12 x 4k | 61.1 / 68.4 | – | TBD <!-- RELEASE: r298 --> |
 | Mac mini M5 Pro 64 GB | Qwen3.8-27B (DFlash2) | 8 x 16k / 16 x 16k | 201.3 / 226.1 | 208.8 / 236.6 | release build b58883f, 2 trials, same session as Splash, 29 Nov |
-| Mac mini M5 Pro 64 GB | Qwen3.6-35B-A3B | 8 / 16 / 32 x 16k | 334.9 / 359.0 / 432.0 | 314.2 / 379.5 / 437.4 | TBD <!-- RELEASE: r305 --> |
-| Mac mini M5 Pro 64 GB | Qwen3.6-35B-A3B | 8 / 16 / 32 / 64 x 4k | 434.2 / 521.6 / 637.2 / 692.8 | 438.1 / 537.8 / 644.8 / 719.8 | TBD <!-- RELEASE: r305 --> |
+| Mac mini M5 Pro 64 GB | Qwen3.6-35B-A3B | 8 / 16 x 16k | 308.4 / 386.7 | 327.4 / 399.5 | release build b58883f, 2 runs, same session as Splash, 29 Nov |
+| Mac mini M5 Pro 64 GB | Qwen3.6-35B-A3B | 32 x 16k | 432.0 | 437.4 | earlier build, 28 Nov |
+| Mac mini M5 Pro 64 GB | Qwen3.6-35B-A3B | 8 / 16 / 32 / 64 x 4k | 434.2 / 521.6 / 637.2 / 692.8 | 438.1 / 537.8 / 644.8 / 719.8 | earlier build, 28 Nov |
 | Mac mini M5 Pro 64 GB | Inkling 2 Mini (DSpark) | 2 / 8 / 12 x 4k | 89.8 (one run) / 108.9 / 119.3 | – | TBD <!-- RELEASE: r301 --> |
 | Mac mini M5 Pro 64 GB | Inkling 2 Mini | 8 / 16 x 16k, 64 x 4k | 78.8 (one run) / 106.3 / 249.4 | – | |
 | Mac Studio M5 Ultra 512 GB | GLM-5.3-Flash | 8 / 16 x 16k | 131.9 / 152.7 | – | |
@@ -243,7 +245,9 @@ Same machine, same `quick64.py`, aggregate tok/s, inferd exact. Splash decodes 4
 | M5 Pro 64 GB, 27B (release build, same session, 29 Nov) | 16 x 16k | 226.1 exact / 236.6 fast | **253.3**ˢ | | |
 | M5 Pro 64 GB, 27B (earlier build, 26 Nov) | 8 x 16k | 162.7 | | 90.5, 0.8.3 + DFlash (B)⁴ | llama.cpp b12751 46.6 (UD-Q4_K_M weights); mlx-lm main 20.9 |
 | M5 Pro 64 GB, 27B (earlier build, 26 Nov) | 16 x 16k | 167.8 | | 0.8.3 failed to prime | |
-| M5 Pro 64 GB, 35B (28 Nov) | 8 x 16k | 334.9 | **497.3** | 174.1 (0.8.4) | |
+| M5 Pro 64 GB, 35B (release build, same session, 29 Nov) | 8 x 16k | 308.4 exact / 327.4 fast | **495.1**ˢ | | |
+| | 16 x 16k | 386.7 exact / 399.5 fast | **495.9**ˢ | | |
+| M5 Pro 64 GB, 35B (earlier build, 28 Nov) | 8 x 16k | 334.9 | **497.3** | 174.1 (0.8.4) | |
 | | 16 x 16k | 359.0 | **490.8** | 180.1 | |
 | | 32 x 16k | 432.0 | **488.2** | 171.4 | |
 | | 8 x 4k | 434.2 | **588.5** | 243.8 | |
@@ -259,6 +263,10 @@ on the 27B on the M5 Pro by 16.4% (fast, 208.8) / 19.4% (exact, 201.3) at 8 x 16
 236.6) / 10.7% (exact, 226.1) at 16 x 16k against 253.3.
 ˢ Splash decodes 4 streams at a time and queues the rest; `quick64.py` flags that as not "all at once", but every
 Splash answer was correct and its tok/s are shown as measured.
+The 35B on the release build (2 runs each, interleaved, every inferd answer correct; Splash 1 run, every answer
+correct): at 8 x 16k inferd exact 308.4 / fast 327.4 against Splash 495.1 (37.7% / 33.9% behind; a wide spread, ±15
+tok/s, from drafting acceptance of 3.7-4.7 tokens a cycle), at 16 x 16k 386.7 / 399.5 against 495.9 (22.0% / 19.4%
+behind). In development (not in 0.5.0): context-copy drafting for MoE targets measured +10-20% on these cells.
 
 Inkling against llama.cpp b12632 (B: llama.cpp ran a requantized IQ4_NL GGUF, other weights; 24 Nov): M5 Pro 64 x 4k
 249.4 vs 78.2, 16 x 16k 106.3 vs 68.6, 8 x 16k 78.8 vs 67.0 (oMLX 0.8.3 47.3, mlx-lm 41.6; one run each); M6
