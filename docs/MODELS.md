@@ -4,9 +4,8 @@ inferd serves one model per server process, with an OpenAI-compatible API in fro
 front end and the API: the **Mac engine** (Metal, Apple Silicon) in `engine/` and the **Spark engine** (CUDA, NVIDIA
 DGX Spark / GB10) in `spark/`.
 
-<!-- RELEASE: main to confirm this list against the frozen head (RELEASE-PLAN.md section 5, item 1): HF bf16 loading
-     beyond the Qwen dense family, Gemma-4 31B images, minimum memory per model, and whether DeepSeek V4.1 /
-     GLM-5.3-Flash / Hy4 ship on the Mac (they have engine servers that run.sh does not start yet). -->
+<!-- RELEASE: confirm against the frozen head: HF bf16 loading beyond the Qwen dense family, Gemma-4 31B images,
+     minimum memory per model; drop DeepSeek V4.1 / GLM-5.3-Flash / Hy4 rows if their Studio probes fail. -->
 
 ## Mac (Apple Silicon)
 
@@ -20,11 +19,21 @@ DGX Spark / GB10) in `spark/`.
 | **Gemma-4** (31B; 12B unified) | MLX | none | audio input on the 12B unified model | by size |
 | **Muse Glimmer 30B** | MLX | none | images | by size |
 | **GLM-5.3** | MLX | built-in MTP head | none | Mac Studio, 512 GB |
+| **DeepSeek V4.1 Flash** | MLX oQ4e (`DeepSeek-V4.1-Flash-1017-oQ4e-mtp`) | none | none | Mac Studio, 512 GB |
+| **GLM-5.3-Flash** | MLX oQ4e / 4-bit | none | none | Mac Studio, 256 GB |
+| **Hy4-flash** | MLX 4-bit | none | none | Mac Studio, 256 GB |
 
 Any checkpoint of a supported family starts by path (`run.sh start --model /path/to/checkpoint`); the named starts
 (`27b`, `27b-8bit`, `flash-next`, ...) also find the weights for you in `~/models`, the Hugging Face cache or LM Studio
 (see [RUN.md](RUN.md)). GPUs: M5 / M6 class (with GPU neural accelerators) are the primary target; M1 to M4 GPUs run a
 separate, lighter-tested path (see [MACHINES.md](MACHINES.md)).
+
+DeepSeek V4.1 Flash, GLM-5.3-Flash and Hy4-flash run on their own engine servers, which `run.sh start --model <dir>`
+picks from the checkpoint's `model_type`. They are Mac Studio-class (a start on a smaller Mac is refused;
+`--over-budget` overrides) and start with conservative defaults (DeepSeek 8 agents x 128k, GLM-5.3-Flash 4 x 20k,
+Hy4-flash 4 x 128k; `--agents` / `--context` change them). No SSD tier and no separate drafter for these three.
+DeepSeek's first start computes its Engram hashing tables from the tokenizer (cached in `~/Library/Caches/inferd`), and
+a checkpoint without a chat template is served with the DeepSeek V4.1 template shipped in `frontend/templates/`.
 
 ## DGX Spark (CUDA, GB10)
 

@@ -15,7 +15,8 @@
 - M5 / M6 GPUs are the primary target. M1 to M4 GPUs (no GPU neural accelerators) use a separate, lightly tested path.
 - Prebuilt Mac downloads are for macOS 27 only (a binary refuses another macOS major). On macOS 26, build from source on
   that Mac: a macOS 26 Metal target computes wrong logits on macOS 27, so one build cannot serve both.
-- Flash-Next needs a 256 GB Mac Studio; GLM-5.3 a 512 GB one.
+- Flash-Next, GLM-5.3-Flash and Hy4-flash need a 256 GB Mac Studio; GLM-5.3 and DeepSeek V4.1 Flash a 512 GB one.
+  DeepSeek V4.1, GLM-5.3-Flash and Hy4-flash have no SSD tier and no drafter on the Mac in this release.
 - Images on Macs up to 64 GB: start with `VISION=1` so memory is reserved for the encoder.
 - GGUF: the llama.cpp `qwen35` architecture (Qwen3.5 / 3.6 / 3.8 dense) only; served at bf16 or re-quantised with
   `--quant`. A GGUF's MTP layer is not used.

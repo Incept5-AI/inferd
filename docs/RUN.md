@@ -11,7 +11,7 @@
 
 | Option | Meaning |
 |---|---|
-| `--model NAME\|DIR` | `27b`, `27b-8bit`, `flash-next`, or any checkpoint directory / `.gguf` file |
+| `--model NAME\|DIR` | `27b`, `27b-8bit`, `flash-next`, or any checkpoint directory / `.gguf` file (the engine server is chosen from the checkpoint: Inkling, DeepSeek V4.1, GLM-5.3-Flash and Hy4-flash have their own) |
 | `--draft DIR\|none` | drafter for the 27B (found with the named start) |
 | `--port N` | HTTP port (8300) |
 | `--agents N` | concurrent agents to size for; also sets snapshot slots unless `--snapshots` is given |
