@@ -283,7 +283,7 @@ Inkling against llama.cpp b12632 (B: llama.cpp ran a requantized IQ4_NL GGUF, ot
 3 rounds x 512 tokens, mean ± sd of 3 fresh-server runs each, every answer checked, 0 errors, 29 Nov; aggregate including
 round 1, round 3 alone in brackets):
 
-| Agents x 16k | inferd 0.5 release, fast | oMLX 0.8.4 | TensorFold 1.3.7 (default drafts) |
+| Agents x 16k | inferd release build, fast | oMLX 0.8.4 | TensorFold 1.3.7 (default drafts) |
 |---|---:|---:|---:|
 | 8 | **694.4** ± 5.8 [888] | 257.5 ± 0.8 [251] | 274.4 ± 3.9 [266]ᵐ |
 | 16 | **987.3** ± 12.9 [1,232] | 301.1 ± 3.3 [285] | 228.4 ± 5.8 [214] |
@@ -297,7 +297,7 @@ default drafts, `--parallel N --context 73728`; inferd `INFERD_PRESET=fast`, MTP
 ᵐ TensorFold never had all 8 agents decoding at once (its peak was as low as 2).
 ᵒ 288/288 answers correct; at most 29 of 32 agents decoding at once.
 <!-- RELEASE: relbench's last TensorFold attempt at 32 (--context 18432 --prompt-cache-gib 4) may land; replace
-     "does not start" if it runs. inferd's column header says "0.5 release": set the real version. -->
+     "does not start" if it runs. -->
 
 **Flash-Next, primed streams, aggregate decode** (Mac Studio M5 Ultra 256 GB, `ctxbench`, 28 Nov; inferd exact):
 
