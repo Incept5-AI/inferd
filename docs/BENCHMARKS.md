@@ -28,28 +28,23 @@ between 30 Oct and 29 Nov 2026; earlier releases' measurements are in [RESULTS.m
 
 ## 1. Many agents on one Mac Studio
 
-| **1,750 tok/s** (fast) / **1,825 tok/s** (legacy) | **1,560 tok/s** (fast) / **1,508 tok/s** (exact) | **0 errors** |
+| **1,750 tok/s** (fast) | **1,560 tok/s** (fast) / **1,508 tok/s** (exact) | **0 errors** |
 |---|---|---|
 | Qwen3.8-Flash-Next, 160 agents x 16k, one Mac Studio M5 Ultra 256 GB | the same, 64 agents x 16k | every answer correct in every round of every run |
 
-Release build, `quick64.py` unmodified, MTP drafting (K2), 3 rounds, a fresh server per run, mean ± standard deviation
-of 3 runs (29 Nov):
+Qwen3.8-Flash-Next, MLX oQ4e 4-bit (Jundot) with MTP drafting (K2), release 0.5.0 build, `quick64.py` unmodified,
+16k context per agent, 3 rounds of 512 tokens, a fresh server per run, mean ± standard deviation of 3 runs (29 Nov):
 
-| Agents x 16k | exact | fast | legacy⁶ |
-|---|---:|---:|---:|
-| 64 | 1,507.9 ± 22.8 | 1,560.4 ± 29.6 (512 GB Studio: 1,632.2, mean of 2) | 1,564.3 ± 10.8 |
-| 160 | does not fit (bf16 KV) | 1,749.8 ± 70.6 | 1,824.9 ± 20.0 |
+| Agents x 16k | exact | fast |
+|---|---:|---:|
+| 8 / 16 / 32 | – | 694.4 ± 5.8 / 987.3 ± 12.9 / 1,318.9 ± 11.7 |
+| 64 | 1,507.9 ± 22.8 | 1,560.4 ± 29.6 |
+| 160 | does not fit (bf16 KV) | 1,749.8 ± 70.6 |
 
-At 160 agents the `legacy` preset (the 0.4.x settings, `INFERD_PRESET=legacy`) is ahead of `fast`; both are shown.
-Priming every agent's 16k context takes about 225 s at 64 agents and 620-640 s at 160. Earlier builds reached 1,898
-(160 agents, 26 Nov) and, on the 512 GB Studio, 1,948 at 384 agents (27 Nov), both under `legacy`
-([History](#8-history)).
-The earlier records were single runs or one evening's series. The release build is not slower than the build before
-it: on the 512 GB Studio, an interleaved A/B at 64 x 16k (fast, fresh server per run, 192/192 answers each) measured
-the release build at 1,628.5 / 1,635.8 (mean 1,632.2) against the previous build's 1,618.9 / 1,627.6 (mean 1,623.3).
-The 256 GB Studio's release means above were taken on that box tonight and run about 5% lower than the 512 GB box; the
-same interleaved A/B on the 256 GB Studio itself gave 1,546.1 ± 3.3 (release) vs 1,557.1 ± 21.7 (previous build), within
-noise. The difference from the 28 Nov figures is that box running lower tonight, not the code.
+Under `exact` the KV cache is bf16 and holds half the tokens, so 160 agents x 16k do not fit 256 GB. Priming every
+agent's 16k context takes about 225 s at 64 agents and 620-640 s at 160. The release build is not slower than the build
+before it: an interleaved A/B on this Studio at 64 x 16k (fast, fresh server per run) gave 1,546.1 ± 3.3 (release) vs
+1,557.1 ± 21.7 (previous build), within noise.
 No competitor bar is shown because no engine we tested completed a run at these sizes: on the
 27B at 64 x 16k on the same Studio, TensorFold 1.3.2, Splash 1.7.0 and oMLX 0.8.2 all failed to prime (one run, 21 Nov;
 [section 3](#3-agents-on-macs)).
@@ -357,15 +352,14 @@ fits one session fewer on the minis).
 
 | Machine | Agents x 16k | tok/s | Notes | Release run |
 |---|---|---:|---|---|
-| M5 Ultra 256 GB | 64 | exact 1,507.9 / fast 1,560.4 / legacy⁶ 1,564.3 | release build, mean of 3, 29 Nov | |
-| M5 Ultra 256 GB | 160 | fast 1,749.8 / legacy⁶ 1,824.9 (exact does not fit) | release build, mean of 3, 29 Nov | |
-| M5 Ultra 512 GB | 256 / 320 / 384 | 1,921.6 / 1,957.5 / 1,948.3 | earlier build, 27 Nov⁶; exact at 320: 1,793.6 | |
+| M5 Ultra 256 GB | 64 | exact 1,507.9 / fast 1,560.4 | release build, mean of 3, 29 Nov | |
+| M5 Ultra 256 GB | 160 | fast 1,749.8 (exact does not fit) | release build, mean of 3, 29 Nov | |
 
 No competitor capacity run completed: oMLX and mlx-lm failed to prime 16 x 16k on the M5 Pro (22-24 Nov), and
 Splash refused 32 of 64 priming requests on the 35B at 64 x 4k. On the Studio, no competitor completed 64 x 16k on the
 27B (one run, 21 Nov, section 3).
 
-⁶ Measured with the `legacy` preset (the 0.4.x settings, selectable with `INFERD_PRESET=legacy`).
+The 512 GB Studio's curve beyond 160 agents is being re-measured on the release build.
 
 ## 5. Single user
 

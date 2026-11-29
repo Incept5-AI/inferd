@@ -83,7 +83,7 @@ panel. Some of what we found:
   Gaps under about 4 points on HLE Lite are noise.
 
 What exact costs, and you choose per server: on a Mac Studio, 64 Flash-Next agents wrote 1,508 tok/s under exact and
-1,560 under fast (3% less). On a DGX Spark, the 35B with 64 agents wrote 613 against 849 (28% less), and exact's
+1,560 under fast (3% less). On a DGX Spark, the 35B with 64 agents wrote 613 against 849 (28% less, `quick64.py`), and exact's
 full-precision cache holds fewer agents. The quality data: [docs/BENCHMARKS.md §6](docs/BENCHMARKS.md#6-quality); what
 each preset promises: [docs/PRESETS.md](docs/PRESETS.md).
 
@@ -243,8 +243,8 @@ print(reply.choices[0].message.content)
 
 ## Benchmarks
 
-What one machine sustains: every agent holds its own 16k-token conversation and they all send their next turn at
-once, 512-token replies, every answer checked (`bench/quick64.py`). Release 0.5.0, 29 November 2026, unless a row says
+What one machine sustains: every agent holds its own conversation and they all send their next turn at once,
+512-token replies, every answer checked (`bench/quick64.py` on the Macs, `conc.py` follow-ups on the Spark). Release 0.5.0, 29 November 2026, unless a row says
 otherwise.
 
 **Mac Studio M5 Ultra** (256 GB, from $9,499, unless a row says 512 GB):
@@ -276,7 +276,8 @@ Models: Qwen3.8-27B, MLX 4-bit (mlx-community) + DFlash2 drafter; Qwen3.6-35B-A3
 drafter; Inkling 2 Mini, its own NVFP4 / MXFP8 weights. On the M6 with 16 agents, 8 are served at a time (the others
 wait their turn).
 
-**NVIDIA DGX Spark** (GB10, 128 GB):
+**NVIDIA DGX Spark** (GB10, 128 GB; `conc.py` follow-ups: every agent holds its 16k conversation and sends its next turn
+at once, so these differ from the Spark's `quick64.py` pair under Fast, or exact):
 
 | Model and setting | inferd |
 |---|---:|
