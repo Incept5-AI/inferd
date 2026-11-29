@@ -183,7 +183,8 @@ Most people already have models on disk. inferd looks for them first and loads t
   GGUF or a Hugging Face folder loads through `WEIGHTS=`, as a preview ([docs/SPARK.md](docs/SPARK.md)).
 
 **No model yet?** One command downloads Qwen3.8-27B 4-bit with its DFlash2 draft model into `~/models` (about 17 GB). A
-32 GB Mac mini runs the 27B. Other names: `27b-8bit` (64 GB Macs), `flash-next` (Mac Studio, 256 GB).
+32 GB Mac mini runs the 27B. Other names: `27b-8bit` (64 GB Macs), `flash-next` (Mac Studio, 256 GB), `inkling` (Inkling 2
+Mini with Inco AI's DFlash2 draft model, about 20 GB; 32 GB Macs).
 
 ```bash
 ./install.sh --model 27b
@@ -194,7 +195,10 @@ Most people already have models on disk. inferd looks for them first and loads t
 <details><summary><b>3. Start it</b>: <code>./run.sh start --model &lt;folder or name&gt;</code></summary>
 
 The engine and its OpenAI-compatible server start on port 8300, sized for your Mac's memory. A model given by folder
-runs without a draft model unless you add `--draft <folder>`; the names `27b`, `27b-8bit` and `flash-next` bring theirs.
+runs without a draft model unless you add `--draft <folder>`; the names `27b`, `27b-8bit`, `flash-next` and `inkling` bring
+theirs. Inkling, by name or by folder, drafts with `incoai/Inkling-2-Mini-DFlash2` when it is on the Mac and otherwise with
+its checkpoint's own DSpark head; the start-up line says which (`--draft none` turns drafting off). Drafts never change a
+reply: every drafted token is verified by the model.
 Presets: `INFERD_PRESET=exact` (the default) or `fast` (8-bit KV: about twice the agents in the same memory).
 
 ```bash
@@ -247,7 +251,8 @@ print(reply.choices[0].message.content)
   benchmarks do. Every candidate's `config.json` must match the architecture, size, bits and group size, so an 8-bit
   build never stands in for `27b`. Both scripts say which copy they chose and why; `./install.sh --list` (or
   `./run.sh models`) shows what each name finds, and `./install.sh --download` downloads into `~/models` anyway.
-  `install.sh --model 27b` downloads `mlx-community/Qwen3.8-27B-4bit` and `incoai/Qwen3.8-27B-DFlash2`.
+  `install.sh --model 27b` downloads `mlx-community/Qwen3.8-27B-4bit` and `incoai/Qwen3.8-27B-DFlash2`;
+  `install.sh --model inkling` downloads `thinkingmachines/Inkling-2-Mini` and `incoai/Inkling-2-Mini-DFlash2`.
 - The vLLM-style API (completions, logprobs, guided output, `/metrics`, …): [docs/API-COMPAT.md](docs/API-COMPAT.md).
 - Optional check of the build on your Mac, a few minutes with no other model running:
   `PY=~/.venvs/inferd/bin/python tools/release_gate.sh ~/models/Qwen3.8-27B-4bit ~/models/Qwen3.8-27B-DFlash2`.

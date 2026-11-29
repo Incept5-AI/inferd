@@ -1,6 +1,6 @@
 #!/bin/zsh
 # Start, stop or inspect inferd + the OpenAI front end on one port.
-#   run.sh start --model 27b|27b-8bit|flash-next|<dir> [--draft <dir>|none] [--port 8300] [--agents N] [--context N]
+#   run.sh start --model 27b|27b-8bit|flash-next|inkling|<dir> [--draft <dir>|none] [--port 8300] [--agents N] [--context N]
 #                [--agent-context N] [--kv GiB] [--snapshots N] [--spill <dir>|off] [--exact] [--over-budget] [--dry-run]
 #                               named start: a model name resolves, with its drafter, to the first complete copy in
 #                               INFERD_MODELS (default ~/models, where install.sh downloads), the Hugging Face cache,
@@ -121,6 +121,36 @@ ink_est() {  # N ctx rows -> estimated GiB in REPLY
   [[ ${INK_DSPARK:-0} == 1 && -z ${INK_DFLASH:-} ]] && e=$(( e + 1.0 ))
   [[ -n ${INK_DFLASH:-} ]] && e=$(( e + 1.6 + 0.0218 * $1 ))  # the DFlash2 draft (0.99 GB bf16 + 0.4 GB 8-bit copies, INK_DFLASH_BITS=8) + its 8-bit rings, ~22 MB a slot (not fitted)
   REPLY=$(printf %.1f $e)
+}
+# Inkling's drafter (0.5.2: Inco AI's DFlash2 draft by default, results/inkdf2-2026-11-29). In order: --draft none (no
+# drafts), --draft <dir> (that DFlash2 draft), INK_DFLASH=<dir> or INK_DSPARK=1 from the environment (kept), else the
+# incoai/Inkling-2-Mini-DFlash2 copy a named start resolved (or, for a checkpoint path, the one model_find finds for
+# `inkling`), else the checkpoint's own DSpark head (mtp.safetensors), else none. Every choice keeps the reply: drafts
+# are verified on the target (drafted == plain). -> INK_DFLASH, INK_DSPARK (exported), INK_DRAFTER (what, for the
+# start-up line).
+ink_drafter() {
+  local d= why=
+  if [[ ${o_draft:-} == none ]]; then INK_DFLASH= INK_DSPARK=0 INK_DRAFTER="none (--draft none)"
+  elif [[ -n ${o_draft:-} ]]; then d=$o_draft why="--draft"
+  elif [[ -n ${INK_DFLASH:-} ]]; then d=$INK_DFLASH why="INK_DFLASH"
+  elif [[ ${INK_DSPARK:-} == 1 ]]; then INK_DFLASH= INK_DRAFTER="DSpark, the checkpoint's own head (INK_DSPARK=1)"
+  else
+    if [[ ${MNAME:-} == inkling ]]; then (( ${dmiss:-0} )) || { d=${DRAFT:-} why=${dwhy:-found}; }
+    elif model_info inkling && model_find draft; then d=$FOUND why=$FOUND_WHY
+    fi
+    if [[ -z $d ]]; then
+      INK_DFLASH=
+      if [[ -f ${MODEL:-}/mtp.safetensors ]]; then
+        INK_DSPARK=1 INK_DRAFTER="DSpark, the checkpoint's own head (incoai/Inkling-2-Mini-DFlash2 not found: ./install.sh --model inkling fetches it)"
+      else INK_DSPARK=0 INK_DRAFTER="none (no DFlash2 draft found, and the checkpoint has no mtp.safetensors)"; fi
+    fi
+  fi
+  if [[ -n $d ]]; then
+    [[ -f $d/config.json ]] && grep -q '"DFlash2DraftModel"' $d/config.json ||
+      need "the Inkling drafter $d (${why}) is not a DFlash2 draft directory (no config.json naming DFlash2DraftModel)"
+    INK_DFLASH=$d INK_DSPARK=0 INK_DRAFTER="DFlash2 $d (${why}; ${INK_DFLASH_BITS:-8}-bit linears)"
+  fi
+  export INK_DFLASH INK_DSPARK
 }
 ink_size() {  # -> RUNNING MAXCTX PFROWS INK_EST INK_BUDGET INK_FIT (1 fits, 0 nothing fits)
   [[ -n $o_agents ]] || RUNNING=$(( RAM_GB < 48 ? 4 : RAM_GB < 128 ? 16 : RAM_GB < 256 ? 32 : 64 ))
@@ -429,7 +459,7 @@ elif [[ ${1:-} == start ]]; then
     if model_find draft; then DRAFT=$FOUND dwhy=$FOUND_WHY; else DRAFT=$MROOT/$MI_DRAFT_DIR dmiss=1; fi
     notes
     dhint=": run ./install.sh --model $MNAME, or start with --draft none (no speculation)"
-    (( dmiss )) && need "no complete copy of the drafter $MI_DRAFT_REPO in INFERD_MODELS ($MROOT), the Hugging Face cache or LM Studio${dhint}"
+    [[ $MNAME == inkling ]] || (( ! dmiss )) || need "no complete copy of the drafter $MI_DRAFT_REPO in INFERD_MODELS ($MROOT), the Hugging Face cache or LM Studio${dhint}"
   fi
   [[ -n $MNAME && $o_draft != none ]] && (( ${MI_MTP:-0} )) && MTP=${MTP:-1}
   PORT=${o_port:-8300}
@@ -441,7 +471,7 @@ elif [[ ${1:-} == start ]]; then
   RUNNING=${o_agents:-$RUNNING} MAXCTX=${o_ctx:-$MAXCTX} KV=${o_kv:-$KV}
   INK=0
   if [[ -n ${MODEL:-} && -f $MODEL/config.json ]] && grep -q -E '"model_type": *"inkling2_loop"' $MODEL/config.json; then
-    INK=1; ink_size; o_spill=off DRAFT=
+    INK=1; ink_drafter; ink_size; o_spill=off DRAFT=
     SIZING="$SIZING, Inkling on a $INK_BUDGET GiB Metal budget"
   fi
   # The Mac Studio-class models with their own engine server (29 Nov, release): DeepSeek V4.1 Flash (ds_server),
@@ -736,6 +766,7 @@ if (( NAMED )); then  # what a named start resolved to, for the dry run and the 
   kvs="$KV GiB"; [[ $KV == 0 ]] && kvs="auto"
   [[ -n $DRAFT ]] && drafter=$DRAFT || drafter=none
   [[ $mtp != 0 ]] && drafter="the checkpoint's MTP head (MTP=$mtp)"
+  (( ${INK:-0} )) && drafter=$INK_DRAFTER
   env_line="INFERD_HOME=${(q-)PWD} DRAFT=${(q-)DRAFT}"
   [[ -n ${MTP:-} ]] && env_line+=" MTP=$MTP"
   (( GGUF )) && env_line+=" RESIDENCY=$RESIDENCY"
@@ -753,7 +784,8 @@ if (( DRY )); then  # print what a start would run, and start nothing
   elif (( ${INK:-0} )); then
     print -r -- "sizing    for a $SIZING (this Mac: $RAM_GB GB): agents $RUNNING, max context $MAXCTX, prefill rows $PFROWS (estimated $INK_EST GiB)"
     print -r -- "SSD tier  off"
-    print -r -- "engine    cd ${(q-)PWD} && INFERD_HOME=${(q-)PWD} ./build/ink_server ${(q-)MODEL} ${(q-)SOCK} $RUNNING $MAXCTX $RUNNING $PFROWS"
+    (( NAMED )) || print -r -- "drafter   $INK_DRAFTER"
+    print -r -- "engine    cd ${(q-)PWD} && INFERD_HOME=${(q-)PWD} INK_DFLASH=${(q-)INK_DFLASH} INK_DSPARK=$INK_DSPARK ./build/ink_server ${(q-)MODEL} ${(q-)SOCK} $RUNNING $MAXCTX $RUNNING $PFROWS"
   else
   print -r -- "sizing    for a $SIZING (this Mac: $RAM_GB GB): agents $RUNNING, step tokens $STEP, KV $kvs, snapshots $SNAPS, max context $MAXCTX"
   [[ -n ${MEM_LINE:-} ]] && print -r -- "memory    $MEM_LINE"
@@ -779,6 +811,7 @@ if [[ -n $BRSRV ]]; then
   print -r -- "run.sh: $MODEL ($BRNAME, $BRSRV); sized for a $SIZING: agents $RUNNING, max context $MAXCTX"
 elif (( ${INK:-0} )); then
   print -r -- "run.sh: $MODEL (Inkling, ink_server); sized for a $SIZING: agents $RUNNING, max context $MAXCTX, prefill rows $PFROWS (estimated $INK_EST GiB)"
+  print -r -- "run.sh: Inkling drafter: $INK_DRAFTER"
 else
   (( NAMED )) && print -r -- "run.sh: $MODEL, drafter $drafter; sized for a $SIZING: agents $RUNNING, KV $kvs, snapshots $SNAPS, max context $MAXCTX, SSD tier $spill"
   (( NAMED )) && [[ -n ${MEM_LINE:-} ]] && print -r -- "run.sh: memory $MEM_LINE"
@@ -799,7 +832,7 @@ rm -f -- "$SPILLF"; print -r -- "${SPILL_DIR:-}" > "$SPILLF"
 if [[ -n $BRSRV ]]; then
   INFERD_HOME=$PWD nohup ./build/$BRSRV "${BRARGS[@]}" >> "$LOGS/inferd-$PORT.log" 2>&1 < /dev/null &
 elif (( ${INK:-0} )); then
-  INFERD_HOME=$PWD nohup ./build/ink_server "$MODEL" "$SOCK" "$RUNNING" "$MAXCTX" "$RUNNING" "$PFROWS" \
+  INFERD_HOME=$PWD INK_DFLASH=$INK_DFLASH INK_DSPARK=$INK_DSPARK nohup ./build/ink_server "$MODEL" "$SOCK" "$RUNNING" "$MAXCTX" "$RUNNING" "$PFROWS" \
     >> "$LOGS/inferd-$PORT.log" 2>&1 < /dev/null &
 else
   INFERD_HOME=$PWD DRAFT=${DRAFT:-} nohup ./build/inferd "$MODEL" "$SOCK" "$RUNNING" "$STEP" "$KV" "$SNAPS" "$MAXCTX" \

@@ -1,6 +1,6 @@
 # Model revisions
 
-`install.sh --model <name>` and `run.sh start --model <name>` know three named models (`engine/tools/models.zsh`).
+`install.sh --model <name>` and `run.sh start --model <name>` know four named models (`engine/tools/models.zsh`).
 Since 0.5.1, `install.sh` downloads each name at the revision below and a named start prefers that snapshot in the
 Hugging Face cache (`INFERD_UNPINNED=1` takes the repository's current `main`). In 0.5.0 a download took the current
 `main`, so a later upload by the publisher changed what you got. The revisions are what each name resolved to on
@@ -12,6 +12,8 @@ Hugging Face cache (`INFERD_UNPINNED=1` takes the repository's current `main`). 
 | `27b-8bit` | [mlx-community/Qwen3.8-27B-8bit](https://huggingface.co/mlx-community/Qwen3.8-27B-8bit) | `1159008f24a3f97d7afd366fcfee9a79f3bd2b94` | 15 Nov 2026: image processor class |
 | `flash-next` | [Jundot/Qwen3.8-Flash-Next-oQ4e-mtp](https://huggingface.co/Jundot/Qwen3.8-Flash-Next-oQ4e-mtp) | `b1fed839da5132038abb0e09ebf626064b7f8e21` | 19 Nov 2026: re-quantized with oMLX 0.8.0's refined oQe rounding |
 | drafter for `27b`, `27b-8bit` | [incoai/Qwen3.8-27B-DFlash2](https://huggingface.co/incoai/Qwen3.8-27B-DFlash2) | `015e795645c74b1a0eeef3b570031fb62e769bc5` | 17 Sep 2026: model card only |
+| `inkling` (0.5.2) | [thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) | `c9d028302cd0f035fdf8e7e91f089a4ce94d2195` | `main` on 29 Nov 2026 (every Inkling result since 22 Nov used this revision) |
+| drafter for `inkling` (0.5.2) | [incoai/Inkling-2-Mini-DFlash2](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2) | `4f9088ea66c21f2b99ed657d1941c306b03e84d2` | `main` on 29 Nov 2026 (Apache-2.0) |
 
 Equivalent builds that a named start accepts when it finds them on disk (it never downloads them; `--exact` refuses
 them):

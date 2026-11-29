@@ -45,9 +45,11 @@ Since 0.5.1, `run.sh start` serves a llama.cpp GGUF file directly:
   recognises a GGUF by the `GGUF` magic at the start of the file, not by its name, and serves a blob through a link
   named `<blob>.gguf` in `~/Library/Caches/inferd/gguf/links`. A file named `.gguf` without the magic is refused.
 
-**Where existing models are found:** a named start (`27b`, `27b-8bit`, `flash-next`) looks in `INFERD_MODELS`
+**Where existing models are found:** a named start (`27b`, `27b-8bit`, `flash-next`, `inkling`) looks in `INFERD_MODELS`
 (`~/models`), the Hugging Face cache and LM Studio (`~/.lmstudio/models`) and uses a complete, matching copy where it
-is (`./install.sh --list` shows what it found). Any other MLX or Hugging Face folder is given by path.
+is (`./install.sh --list` shows what it found). Any other MLX or Hugging Face folder is given by path. An Inkling 2 Mini
+folder given by path still looks for its DFlash2 draft model (`incoai/Inkling-2-Mini-DFlash2`) in the same places, and
+drafts with the checkpoint's DSpark head when it is not there.
 
 Start-up for a converted load is pipelined: the 27B UD-Q4_K_M GGUF reaches a loaded model in about 6 s on an M5 Pro
 Mac mini with `--quant a4` or `a8`. On the DGX Spark, Qwen3.8-27B also loads Qwen's block-FP8 release and GGUF Q8_0 / UD-Q4_K_M at start as a

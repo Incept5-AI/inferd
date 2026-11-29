@@ -12,6 +12,23 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 
 ## [Unreleased]
 
+### Added
+
+- Named model `inkling`: `./install.sh --model inkling` downloads Inkling 2 Mini (`thinkingmachines/Inkling-2-Mini`) and
+  Inco AI's DFlash2 draft model for it (`incoai/Inkling-2-Mini-DFlash2`), each at a pinned revision
+  ([docs/MODEL-REVISIONS.md](docs/MODEL-REVISIONS.md)); `./run.sh start --model inkling` finds and starts them.
+- Inkling 2 Mini can draft with the DFlash2 draft model (`INK_DFLASH=<folder>`; its linears in 8-bit by default,
+  `INK_DFLASH_BITS=16` for bf16). Replies are unchanged: every draft is verified by the model.
+
+### Changed
+
+- Inkling 2 Mini on the Mac now drafts by default: with the DFlash2 draft model when it is on the Mac (by name or for a
+  folder given by path), otherwise with the checkpoint's own DSpark head; `run.sh` prints which at start-up, and
+  `--draft none` turns drafting off. Replies are byte-identical to undrafted ones; it changes speed and memory only
+  (about 1.6 GiB more with the DFlash2 draft model). Measured against DSpark (exact preset): Mac mini M5 Pro, one user,
+  2k context, prose 35.2 -> 40.2 tok/s and code 53.8 -> 57.4 (no drafter: 35.4); 8 agents on 4k contexts 104.6 -> 111.0
+  tok/s total (bf16 draft linears); Mac mini M6, one user, prose 23.0 -> 26.6 and code 36.4 -> 37.5 (bf16 draft linears).
+
 ## [0.5.1] - 2026-11-29
 
 Serve GGUF files on the Mac; cached image embeddings; scheduler and loading fixes.

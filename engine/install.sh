@@ -1,11 +1,12 @@
 #!/bin/zsh
 # Set up inferd's front end, and optionally download a model. Safe to run again: it reuses what is already there.
-#   ./install.sh [--model 27b|27b-8bit|flash-next]... [--download] [--exact] [--venv DIR] [--python PATH]
+#   ./install.sh [--model 27b|27b-8bit|flash-next|inkling]... [--download] [--exact] [--venv DIR] [--python PATH]
 #                [--models-dir DIR]
 #   ./install.sh --list [--exact] [--models-dir DIR]
 #   --model       the checkpoint and its drafter (27b: mlx-community/Qwen3.8-27B-4bit + incoai/Qwen3.8-27B-DFlash2;
 #                 27b-8bit: mlx-community/Qwen3.8-27B-8bit + the same drafter; flash-next:
-#                 Jundot/Qwen3.8-Flash-Next-oQ4e-mtp, which drafts with its own MTP head). Repeat for more than one.
+#                 Jundot/Qwen3.8-Flash-Next-oQ4e-mtp, which drafts with its own MTP head; inkling:
+#                 thinkingmachines/Inkling-2-Mini + incoai/Inkling-2-Mini-DFlash2). Repeat for more than one.
 #                 A complete copy already on this Mac is used where it is, with no download and no copy: the models
 #                 directory first, then the Hugging Face cache, then LM Studio (`run.sh start --model` looks in the same
 #                 places; tools/models.zsh). Otherwise `hf download` puts it in the models directory.

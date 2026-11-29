@@ -1,6 +1,6 @@
 # inferd knobs
 
-Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 639 knobs: 67 same-bits, 115 bit-changing, 221 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 102 experimental, 134 tooling.
+Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 641 knobs: 67 same-bits, 117 bit-changing, 221 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 102 experimental, 134 tooling.
 
 Values are those after the preset layer and before any model rule; `*` = the default has a model / machine / launch rule (see the doc). `--knobs` (or `INFERD_KNOBS=1`) prints the same table from a binary; `--print-config` prints the values a loaded server resolved.
 
@@ -22,7 +22,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `FN_ATTN_P16` | 0 | 0 | 1 | 0 | bit-changing | flash-next | Flash-Next attn_fn (decode / verify rows, QSA tiles): bf16 P instead of the hi/lo split (PPrec HiLo, the exact default since 22 Nov); on in `legacy` |
 | `FN_ROUTER_BF16` | 0 | 0 | 1 | 0 | bit-changing | flash-next | Flash-Next prefill (>= FN_ROUTER_GEMM rows): bf16 router logits (the bf16 GEMM) instead of fp32 (split-K GEMM, fp32 out, as decode); on in `legacy` |
 
-## correctness (115)
+## correctness (117)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -55,7 +55,9 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `INK_GGV` | bit-changing | inkling | 42 | 42 | 42 | 42 | Inkling 2 Mini routed experts on row-class steps: NSG * 10 + IT of the grouped expert GEMV (ink_ggv); 0 = MLX's per-pair gathered qmv (other bits). Read in models/inkling/model.h |
 | `INK_GGV_CV` | bit-changing | inkling | 16 | 16 | 16 | 16 | Inkling 2 Mini grouped expert GEMV: values per lane chunk, 16 or 8 (8 = MLX's lane shape: other bits, no faster). Read in models/inkling/model.h |
 | `INK_DSPARK` | bit-changing | inkling | 0 | 0 | 0 | 0 | ink_server: draft with the checkpoint's DSpark head (mtp.safetensors) and verify on the target (drafted == plain). Read in tools/ink_server.mm |
-| `INK_DVOCAB` | bit-changing | inkling | 16384* | 16384* | 16384* | 16384* | ink_server with INK_DSPARK: the DSpark drafter scores only the first N ids of models/inkling/dvocab.h's frequency ranking (+ the special tail), from compacted head / fold copies (Q4, IDEAS #9); 0 = the full 200,058-id vocabulary (16,450 ids at the default). Drafter-only: a target token outside the s... |
+| `INK_DFLASH` | bit-changing | inkling | - | - | - | - | ink_server: draft with Inco AI's DFlash2 draft for Inkling (incoai/Inkling-2-Mini-DFlash2) from this directory instead of DSpark, in the same drafted rounds (depth controller, INK_SPEC_ROWS, INK_DSPARK_K), verified on the target (drafted == plain); implies drafting (lane inkdf2, IDEAS #119). Read in... |
+| `INK_DFLASH_BITS` | bit-changing | inkling | 8* | 8* | 8* | 8* | ink_server with INK_DFLASH: 8 (default) = 8-bit copies of the DFlash2 draft's linears (int8, a half scale per 64), read by steps of <= 16 rows (the drafter's blocks of 1-2 sequences and decode-step context updates); wider steps keep bf16. Drafts only; 16 = bf16 only. Read in models/inkling/dflash.h ... |
+| `INK_DVOCAB` | bit-changing | inkling | 16384* | 16384* | 16384* | 16384* | ink_server with INK_DSPARK or INK_DFLASH: the drafter scores only the first N ids of models/inkling/dvocab.h's frequency ranking (+ the special tail), from compacted head / fold copies (Q4, IDEAS #9); 0 = the full 200,058-id vocabulary (16,450 ids at the default). Drafter-only: a target token outsid... |
 | `INK_VERIFY_ROWK` | bit-changing | inkling | 1* | 1* | 1* | 1* | Inkling 2 Mini: a drafted step (verify rows present) of at most INK_ROWK row-class sequences runs on the fixed-order row kernels whatever its row count, as plain steps of that many decoders do (drafted == plain at any INK_SPEC_ROWS); 0 = route by rows (a verify step past INK_ROWK rows leaves the row... |
 | `QSA_DENSE` | bit-changing | flash-next | 0 | 0 | 0 | 0 | Flash-Next: every row attends densely (deviation from the model's rule; A/B and timing) |
 | `FN_ALLOW_LONG` | bit-changing | flash-next | 0 | 0 | 0 | 0 | Flash-Next: allow contexts past the trained length |

@@ -22,7 +22,7 @@
 # docs/RESULTS.md used. Memory: the 27B 4-bit runs on the 32 GB M6, the 8-bit on the 64 GB M5 Pro, Flash-Next needs
 # ~170 GiB (docs/FEATURES.md: Mac Studio only). z-lab/Qwen3.8-27B-DFlash2 is byte-identical to the incoai drafter (same
 # sha256 for model.safetensors and the same config.json).
-INFERD_MODEL_NAMES=(27b 27b-8bit flash-next)
+INFERD_MODEL_NAMES=(27b 27b-8bit flash-next inkling)
 model_info() {
   # Revisions: Hugging Face `main` on 29 Nov 2026 (docs/MODEL-REVISIONS.md). install.sh downloads exactly these;
   # INFERD_UNPINNED=1 takes the repo's current main instead.
@@ -42,6 +42,15 @@ model_info() {
                 MI_REV=b1fed839da5132038abb0e09ebf626064b7f8e21
                 MI_FACTS="Qwen4ExpForConditionalGeneration 48 2560 4 64" MI_EQUIV=()
                 MI_DRAFT_REPO= MI_DRAFT_DIR= MI_DRAFT_REV= MI_DRAFT_FACTS= MI_DRAFT_EQUIV=() MI_MTP=1 ;;
+    # Inkling 2 Mini (served by build/ink_server) with Inco AI's DFlash2 draft for it (0.5.2: the default drafter;
+    # without it run.sh drafts with the checkpoint's own DSpark head, mtp.safetensors). The checkpoint carries its
+    # quantization as modelopt NVFP4 / MXFP8 (quantization_config names no bits or group size: "? ?").
+    inkling)    MI_REPO=thinkingmachines/Inkling-2-Mini MI_DIR=Inkling-2-Mini MI_MIN_GB=32
+                MI_REV=c9d028302cd0f035fdf8e7e91f089a4ce94d2195
+                MI_FACTS="Inkling2LoopForConditionalGeneration 24 2304 ? ?" MI_EQUIV=()
+                MI_DRAFT_REPO=incoai/Inkling-2-Mini-DFlash2 MI_DRAFT_DIR=Inkling-2-Mini-DFlash2
+                MI_DRAFT_REV=4f9088ea66c21f2b99ed657d1941c306b03e84d2
+                MI_DRAFT_FACTS="DFlash2DraftModel 5 2304 - -" MI_DRAFT_EQUIV=() MI_MTP=0 ;;
     *) return 1 ;;
   esac
 }

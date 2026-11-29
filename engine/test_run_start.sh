@@ -48,10 +48,12 @@ export HOME=$T/home  # after git show: no real HF cache or LM Studio is ever see
 mkdir -p $HOME
 F4="Qwen3_5ForConditionalGeneration 64 5120 4 64" F8="Qwen3_5ForConditionalGeneration 64 5120 8 64"
 FD="DFlash2DraftModel 5 5120 - -" FN="Qwen4ExpForConditionalGeneration 48 2560 4 64"
+FI="Inkling2LoopForConditionalGeneration 24 2304 ? ?" FID="DFlash2DraftModel 5 2304 - -"  # Inkling: quantization_config without bits / group
 mkckpt() {  # dir "arch layers hidden bits group" [blobs dir: files become symlinks into it, as in the HF cache]
   local d=$1 f=(${=2}) b=${3:-} q= n
   mkdir -p $d
   [[ ${f[4]} != - ]] && q=', "quantization": {"group_size": '${f[5]}', "bits": '${f[4]}', "mode": "affine"}'
+  [[ ${f[4]} == "?" ]] && q=', "quantization_config": {"quant_method": "modelopt"}'
   print -r -- '{"architectures": ["'${f[1]}'"], "text_config": {"num_hidden_layers": '${f[2]}', "hidden_size": '${f[3]}', "rope_scaling": null}'$q'}' > $d/config.json
   print -r -- '{"metadata": {}, "weight_map": {"a.weight": "model-00001-of-00002.safetensors", "b.weight": "model-00002-of-00002.safetensors", "c.weight": "model-00001-of-00002.safetensors"}}' > $d/model.safetensors.index.json
   print w > $d/model-00001-of-00002.safetensors; print w > $d/model-00002-of-00002.safetensors
@@ -301,7 +303,7 @@ typeset -f mkckpt > $T/mkckpt.zsh
 print -r -- '#!/bin/zsh
 print -r -- "$*" >> '$REC'/hf-calls.txt
 source '$T'/mkckpt.zsh
-case $2 in *DFlash2) f="'$FD'" ;; *8bit) f="'$F8'" ;; *) f="'$F4'" ;; esac
+case $2 in *Inkling-2-Mini-DFlash2) f="'$FID'" ;; *Inkling-2-Mini) f="'$FI'" ;; *DFlash2) f="'$FD'" ;; *8bit) f="'$F8'" ;; *) f="'$F4'" ;; esac
 mkckpt ${@[-1]} "$f"' > $T/bin/hf
 chmod +x $T/ivenv/bin/python $T/bin/hf
 I=$E/install.sh
@@ -324,6 +326,12 @@ out=$(inst $T/dl INFERD_UNPINNED=1 $I --model 27b --download 2>&1); rc=$?
 want="download mlx-community/Qwen3.8-27B-4bit --local-dir $T/dl/Qwen3.8-27B-4bit
 download incoai/Qwen3.8-27B-DFlash2 --local-dir $T/dl/Qwen3.8-27B-DFlash2"
 check "install.sh INFERD_UNPINNED=1: downloads the current main (no --revision)" eval '(( rc == 0 )) && [[ $(<$REC/hf-calls.txt) == $want ]] && has "at its current main (unpinned)"'
+rm -f $REC/hf-calls.txt
+out=$(inst $T/dl $I --model inkling 2>&1); rc=$?
+want="download thinkingmachines/Inkling-2-Mini --revision c9d028302cd0f035fdf8e7e91f089a4ce94d2195 --local-dir $T/dl/Inkling-2-Mini
+download incoai/Inkling-2-Mini-DFlash2 --revision 4f9088ea66c21f2b99ed657d1941c306b03e84d2 --local-dir $T/dl/Inkling-2-Mini-DFlash2"
+check "install.sh --model inkling: the checkpoint and its DFlash2 draft, each at its pinned revision" eval '(( rc == 0 )) && [[ $(<$REC/hf-calls.txt) == $want ]] && has "./run.sh start --model inkling"'
+rm -rf $T/dl/Inkling-2-Mini $T/dl/Inkling-2-Mini-DFlash2
 out=$(inst $T/dl $I --list 2>&1); rc=$?
 check "install.sh --list" eval '(( rc == 0 )) && has "27b: $T/dl/Qwen3.8-27B-4bit" && has "27b drafter: $T/dl/Qwen3.8-27B-DFlash2" && has "27b-8bit: $L/mlx-community/Qwen3.8-27B-8bit"'
 out=$(inst $T/dl $I --list --model 27b 2>&1); rc=$?
@@ -483,6 +491,45 @@ out=$(INFERD_RAM_GB=32 $R start --port $P1 --model $IK --agents 2 --context 2150
 check "Inkling real start (fake engine): up, ink_server gets its six arguments" eval '(( rc == 0 )) && has "up on 127.0.0.1:$P1" && [[ $(<$REC/ink_server-inferd-$P1.sock.txt) == "argv $IK $SOCK1 2 21504 2 1024"* ]]'
 out=$($R stop $P1 2>&1)
 check "Inkling stop stops both processes" eval 'has "stopped 2 process(es)"'
+
+# --- Inkling's drafter (0.5.2): Inco AI's DFlash2 draft when found, else the checkpoint's DSpark head, else none
+IDF=$M/Inkling-2-Mini-DFlash2 IDS=$M/Inkling-ds
+mkdir -p $IDS && cp $IK/config.json $IDS/ && print mtp > $IDS/mtp.safetensors
+inkd() { out=$(env INFERD_RAM_GB=32 "$@" 2>&1) }
+inkd $R start --port $P1 --model $IK --dry-run
+check "Inkling, no DFlash2 draft and no mtp.safetensors: no drafter" eval '[[ $(line "drafter   ") == "none ("* && $(line "engine    ") == *"INK_DFLASH='"''"' INK_DSPARK=0 ./build/ink_server $IK "* ]]'
+inkd $R start --port $P1 --model $IDS --dry-run
+check "Inkling, no DFlash2 draft: falls back to DSpark and says how to get the draft" eval '[[ $(line "drafter   ") == "DSpark, the checkpoint'"'"'s own head (incoai/Inkling-2-Mini-DFlash2 not found: ./install.sh --model inkling"* && $(line "engine    ") == *"INK_DSPARK=1 ./build/ink_server $IDS "* ]]'
+mkdir -p $IDF && print -r -- '{"architectures": ["DFlash2DraftModel"], "num_hidden_layers": 5, "hidden_size": 2304}' > $IDF/config.json && print weights > $IDF/model.safetensors
+inkd $R start --port $P1 --model $IDS --dry-run
+check "Inkling, the DFlash2 draft in INFERD_MODELS: used by default (8-bit linears), DSpark off" eval '[[ $(line "drafter   ") == "DFlash2 $IDF ("*"8-bit linears)" && $(line "engine    ") == *"INK_DFLASH=$IDF INK_DSPARK=0 ./build/ink_server $IDS "* ]]'
+inkest() { local l; l=$(line "sizing    "); l=${l##*\(estimated }; print -r -- ${l%% *} }
+est_df=$(inkest)
+inkd $R start --port $P1 --model $IDS --draft none --dry-run
+est_none=$(inkest)
+check "Inkling with the DFlash2 draft: its memory is in the estimate ($est_df vs $est_none without a drafter)" eval '(( est_df > est_none ))'
+inkd $R start --port $P1 --model $IDS --draft none --dry-run
+check "Inkling --draft none: no drafter" eval '[[ $(line "drafter   ") == "none (--draft none)" && $(line "engine    ") == *"INK_DFLASH='"''"' INK_DSPARK=0 "* ]]'
+inkd INK_DSPARK=1 $R start --port $P1 --model $IDS --dry-run
+check "Inkling INK_DSPARK=1 from the environment: DSpark even with the draft present" eval '[[ $(line "drafter   ") == "DSpark, the checkpoint'"'"'s own head (INK_DSPARK=1)" && $(line "engine    ") == *"INK_DSPARK=1 "* ]]'
+inkd $R start --port $P1 --model $IDS --draft $T --dry-run
+check "Inkling --draft at a directory that is not a DFlash2 draft: refused" eval 'has "is not a DFlash2 draft directory"'
+inkd $R start --port $P1 --model $IDS --agents 2 --context 21504 --spill off; rc=$?
+check "Inkling real start with the draft (fake engine): up, the start-up line names the drafter" eval '(( rc == 0 )) && has "up on 127.0.0.1:$P1" && has "run.sh: Inkling drafter: DFlash2 $IDF"'
+out=$($R stop $P1 2>&1)
+# the named model: `--model inkling` finds the checkpoint and its drafter (complete copies matching config.json facts)
+MN=$T/models-ink; mkdir -p $MN/Inkling-2-Mini $MN/Inkling-2-Mini-DFlash2
+print -r -- '{"architectures": ["Inkling2LoopForConditionalGeneration"], "model_type": "inkling2_loop", "text_config": {"model_type": "inkling2_loop_text", "num_hidden_layers": 24, "hidden_size": 2304}, "quantization_config": {"quant_method": "modelopt"}}' > $MN/Inkling-2-Mini/config.json
+print weights > $MN/Inkling-2-Mini/model.safetensors; print mtp > $MN/Inkling-2-Mini/mtp.safetensors
+cp $IDF/config.json $IDF/model.safetensors $MN/Inkling-2-Mini-DFlash2/
+inkd INFERD_MODELS=$MN $R start --port $P1 --model inkling --dry-run
+check "named inkling: the checkpoint and the DFlash2 draft from INFERD_MODELS" eval '[[ $(line "model     ") == $MN/Inkling-2-Mini && $(line "drafter   ") == "DFlash2 $MN/Inkling-2-Mini-DFlash2 ("* && $(line "engine    ") == *"INK_DFLASH=$MN/Inkling-2-Mini-DFlash2 INK_DSPARK=0 ./build/ink_server $MN/Inkling-2-Mini "* ]]'
+rm -rf $MN/Inkling-2-Mini-DFlash2
+inkd INFERD_MODELS=$MN $R start --port $P1 --model inkling --dry-run; rc=$?
+check "named inkling without its draft: starts with DSpark (no refusal), says how to get the draft" eval '(( rc == 0 )) && [[ $(line "drafter   ") == "DSpark"*"./install.sh --model inkling"* && $(line "engine    ") == *"INK_DSPARK=1 "* ]] && ! has "no complete copy of the drafter"'
+inkd INFERD_RAM_GB=16 INFERD_MODELS=$MN $R start --port $P1 --model inkling --dry-run
+check "named inkling on 16 GB: needs 32 GB" eval 'has "inkling needs a Mac with at least 32 GB"'
+rm -rf $IDF $IDS $MN
 
 # --- the Studio-class models with their own engine servers (29 Nov): dispatch by model_type, defaults, the DeepSeek view
 br() { out=$(env INFERD_RAM_GB=${BRRAM:-512} INFERD_CACHE=$T/cache "$@" 2>&1) }
