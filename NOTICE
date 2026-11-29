@@ -49,5 +49,5 @@ spark/fetch_deps.sh downloads, and the Spark binary release bundles, NVIDIA CUTL
 used at build time) and NCCL 2.30.7 (BSD 3-Clause License; libnccl.so.2 and its LICENSE.txt in third_party/nccl).
 
 engine/frontend/templates/deepseek-v4.1-flash.jinja (the chat template run.sh serves for DeepSeek V4.1 Flash checkpoints
-that ship none) is a port of the DeepSeek-V4.1-Flash-1017 chat template and encoding/encoding.py (DeepSeek, MIT
-License) as adapted for llama.cpp (MIT License), unmodified.
+that ship none) is the official chat_template.jinja of deepseek-ai/DeepSeek-V4.1-Flash-1017 (Copyright (c) 2023
+DeepSeek, MIT License), unmodified (sha256 95b7033a693b321ceaefb6f89ad07d1e0cf2b095305711f934a4ac649456739d).
