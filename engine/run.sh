@@ -612,7 +612,8 @@ FEMODEL=$MODEL  # what the front end loads (tokenizer, template): the checkpoint
 if [[ ${BR:-} == ds ]]; then
   # DeepSeek V4.1: the Engram hashing tables (computed once from the tokenizer and config, tools/ds_engram_tables.py)
   # and, when the checkpoint has no chat template, a view of it with the template we serve
-  # (frontend/templates/deepseek-v4.1-flash.jinja) and generation_config (eos 1). Both live in INFERD_CACHE.
+  # (frontend/templates/deepseek-v4.1-flash.jinja: the official deepseek-ai release's template) and
+  # generation_config (eos 1). Both live in INFERD_CACHE.
   CACHE=${INFERD_CACHE:-$HOME/Library/Caches/inferd}
   key=${${MODEL:A}//\//_}
   BRTAB=${DS_TABLES:-$CACHE/ds/$key.tables.json}
