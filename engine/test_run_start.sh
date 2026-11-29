@@ -95,6 +95,17 @@ R=$E/run.sh SOCK1=$T/run/inferd-$P1.sock
 mkdir -p $M/Inkling-2-Mini
 print -r -- '{"architectures": ["Inkling2LoopForConditionalGeneration"], "model_type": "inkling2_loop", "text_config": {"model_type": "inkling2_loop_text"}}' > $M/Inkling-2-Mini/config.json
 for d in $E $O; do sed 's/inferd-\${2:t}/ink_server-${2:t}/' $d/build/inferd > $d/build/ink_server; chmod +x $d/build/ink_server; print metallib > $d/build/inkling.metallib; done
+# the Studio-class models with their own servers (29 Nov): fake ds_server / glm5f_server / hy4_server, three checkpoints
+for sv in ds_server glm5f_server hy4_server; do
+  sed "s/inferd-\${2:t}/$sv-\${2:t}/" $E/build/inferd > $E/build/$sv; chmod +x $E/build/$sv
+done
+print metallib > $E/build/hy4.metallib
+mkdir -p $E/frontend/templates && print '{{ messages }}' > $E/frontend/templates/deepseek-v4.1-flash.jinja
+for mt in deepseek_v41:DSV41 glm5_next:G5F hy_v4_flash:HY4; do
+  mkdir -p $M/${mt#*:}
+  print -r -- '{"model_type": "'${mt%%:*}'", "text_config": {"model_type": "'${mt%%:*}'_text"}}' > $M/${mt#*:}/config.json
+  print '{}' > $M/${mt#*:}/tokenizer_config.json
+done
 
 # --- the sizing from memory (docs/MACHINES.md), each tier and its edges
 for ram want spill in 32 "16 512 0 8 32768" 64 47 "16 512 0 8 32768" 64 48 "16 1024 0 30 147456" 96 \
@@ -466,6 +477,30 @@ out=$(INFERD_RAM_GB=32 $R start --port $P1 --model $IK --agents 2 --context 2150
 check "Inkling real start (fake engine): up, ink_server gets its six arguments" eval '(( rc == 0 )) && has "up on 127.0.0.1:$P1" && [[ $(<$REC/ink_server-inferd-$P1.sock.txt) == "argv $IK $SOCK1 2 21504 2 1024"* ]]'
 out=$($R stop $P1 2>&1)
 check "Inkling stop stops both processes" eval 'has "stopped 2 process(es)"'
+
+# --- the Studio-class models with their own engine servers (29 Nov): dispatch by model_type, defaults, the DeepSeek view
+br() { out=$(env INFERD_RAM_GB=${BRRAM:-512} INFERD_CACHE=$T/cache "$@" 2>&1) }
+br $R start --port $P1 --model $M/DSV41 --dry-run
+check "DeepSeek V4.1: ds_server with tables, 8 x 135168, 2048 rows" eval '[[ $(line "engine    ") == *" ./build/ds_server $M/DSV41 $SOCK1 $T/cache/ds/"*".tables.json 8 2048 135168" ]]'
+check "DeepSeek V4.1: no chat template -> the front end loads the view" eval '[[ $(line "front end ") == *"--model $T/cache/ds/"*".view "* && $(line "SSD tier  ") == off ]]'
+br $R start --port $P1 --model $M/DSV41 --agents 16 --context 32768 --dry-run
+check "DeepSeek V4.1: --agents / --context override" eval '[[ $(line "engine    ") == *".tables.json 16 2048 32768" ]]'
+br $R start --port $P1 --model $M/G5F --dry-run
+check "GLM-5.3-Flash: glm5f_server 4 x 20480, 6 slots, 2048 rows" eval '[[ $(line "engine    ") == *" ./build/glm5f_server $M/G5F $SOCK1 4 20480 6 2048" && $(line "front end ") == *"--model $M/G5F "* ]]'
+br $R start --port $P1 --model $M/HY4 --agents 2 --dry-run
+check "Hy4-flash: hy4_server 2 x 135168, 2048 rows" eval '[[ $(line "engine    ") == *" ./build/hy4_server $M/HY4 $SOCK1 2 135168 2048" ]]'
+BRRAM=128 br $R start --port $P1 --model $M/G5F --dry-run; rc=$?
+check "GLM-5.3-Flash on 128 GB: refused (needs 256 GB)" eval 'has "GLM-5.3-Flash needs a Mac with at least 256 GB"'
+BRRAM=256 br $R start --port $P1 --model $M/DSV41 --dry-run
+check "DeepSeek V4.1 on 256 GB: refused (needs 512 GB)" eval 'has "DeepSeek V4.1 Flash needs a Mac with at least 512 GB"'
+BRRAM=128 br $R start --port $P1 --model $M/G5F --dry-run --over-budget
+check "--over-budget starts it anyway" eval '[[ $(line "engine    ") == *glm5f_server* ]]'
+print -r -- '{"token_map": []}' > $T/dstab.json
+br env DS_TABLES=$T/dstab.json $R start --port $P1 --model $M/DSV41 --spill off; rc=$?
+check "DeepSeek V4.1 real start (fake engine): up, ds_server gets its six arguments" eval '(( rc == 0 )) && has "up on 127.0.0.1:$P1" && [[ $(<$REC/ds_server-inferd-$P1.sock.txt) == "argv $M/DSV41 $SOCK1 $T/dstab.json 8 2048 135168"* ]]'
+check "DeepSeek V4.1 view: the template and eos 1, the checkpoint's files linked" eval 'v=($T/cache/ds/*.view(N)); [[ -f $v[1]/chat_template.jinja && -L $v[1]/config.json && $(<$v[1]/generation_config.json) == *"[1]"* ]]'
+out=$($R stop $P1 2>&1)
+check "DeepSeek V4.1 stop stops both processes" eval 'has "stopped 2 process(es)"'
 
 # --- the memory plan (runsize, 28 Nov): checkpoints with real configs and safetensors headers (no tensor data; the
 # sizes are the real checkpoints'), the estimate, the fit and the refusal. The failing start: Flash-Next given by path

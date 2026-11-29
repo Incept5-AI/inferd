@@ -47,3 +47,7 @@ quantization format, written using exllamav3 (https://github.com/turboderp-org/e
 EXL3 format reader (Apache License 2.0) as references; no code is copied from either.
 spark/fetch_deps.sh downloads, and the Spark binary release bundles, NVIDIA CUTLASS (BSD 3-Clause License, header-only,
 used at build time) and NCCL 2.30.7 (BSD 3-Clause License; libnccl.so.2 and its LICENSE.txt in third_party/nccl).
+
+engine/frontend/templates/deepseek-v4.1-flash.jinja (the chat template run.sh serves for DeepSeek V4.1 Flash checkpoints
+that ship none) is a port of the DeepSeek-V4.1-Flash-1017 chat template and encoding/encoding.py (DeepSeek, MIT
+License) as adapted for llama.cpp (MIT License), unmodified.
