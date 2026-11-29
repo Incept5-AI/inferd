@@ -878,8 +878,9 @@ struct Scheduler {
       const int rc = knob::i(KN::ROW_CLASS);
       row_class = rc < 0 ? mi.row_inv : rc > 0;
       knob::note(KN::ROW_CLASS, row_class, rc < 0);
-      fprintf(stderr, "inferd: ROW_CLASS=%d (%s)%s\n", (int)row_class, rc < 0 ? "auto" : "set explicitly",
-              mi.row_inv ? ": the model runs ROW_INV (decode-only and one-prompt steps in turn)" : "");
+      fprintf(stderr, "inferd: ROW_CLASS=%d (%s)%s\n", (int)row_class,
+              rc < 0 ? "auto" : knob::set(KN::ROW_CLASS) ? "set explicitly" : "default",
+              row_class ? ": decode-only and one-prompt steps in turn" : "");
     }
     // capfast (28 Nov): `fast` too. capflip's fast failure was the gate, not the capture: CHECK + SHIFT=-1 pass under
     // fast (KV8 + ATTN_IQ); the baseline re-read the whole reply, while fast without capture resumes from a decode
