@@ -31,16 +31,26 @@ between 30 Oct and 29 Nov 2026; earlier releases' measurements are in [RESULTS.m
 
 ## 1. Many agents on one Mac Studio
 
-| **1,898 tok/s** | **1,948 tok/s** | **0 misses** |
+| **1,750 tok/s** (fast) / **1,825 tok/s** (legacy) | **1,560 tok/s** (fast) / **1,508 tok/s** (exact) | **0 errors** |
 |---|---|---|
-| Qwen3.8-Flash-Next, 160 agents x 16k, one Mac Studio M5 Ultra 256 GB (mean of 3 runs, 480/480 answers correct in each, 26 Nov) | Qwen3.8-Flash-Next, 384 agents x 16k, one Mac Studio M5 Ultra 512 GB (27 Nov) | follow-up cache misses at 160 x 16k; every answer checked |
+| Qwen3.8-Flash-Next, 160 agents x 16k, one Mac Studio M5 Ultra 256 GB | the same, 64 agents x 16k | every answer correct in every round of every run |
 
-Harness: `quick64.py`. These runs were measured with the `legacy` preset (the 0.4.x settings, selectable with
-`INFERD_PRESET=legacy`). The release run re-measures 160 x 16k with `fast` and 64 x 16k with `exact`, `fast` and
-`legacy`: fast TBD, legacy TBD <!-- RELEASE: r306; when it lands, the hero becomes fast (legacy beside it), exact's
-64 x 16k gets its own row, and these legacy rows move to History -->. No competitor bar is shown
-because no engine we tested completed a run at these sizes: on the 27B at 64 x 16k on the same Studio, TensorFold
-1.3.2, Splash 1.7.0 and oMLX 0.8.2 all failed to prime (one run, 21 Nov; [section 3](#3-agents-on-macs)).
+Release build, `quick64.py` unmodified, MTP drafting (K2), 3 rounds, a fresh server per run, mean ± standard deviation
+of 3 runs (29 Nov):
+
+| Agents x 16k | exact | fast | legacy⁶ |
+|---|---:|---:|---:|
+| 64 | 1,507.9 ± 22.8 | 1,560.4 ± 29.6 | 1,564.3 ± 10.8 |
+| 160 | does not fit (bf16 KV) | 1,749.8 ± 70.6 | 1,824.9 ± 20.0 |
+
+At 160 agents the `legacy` preset (the 0.4.x settings, `INFERD_PRESET=legacy`) is ahead of `fast`; both are shown.
+Priming every agent's 16k context takes about 225 s at 64 agents and 620-640 s at 160. Earlier builds reached 1,898
+(160 agents, 26 Nov) and, on the 512 GB Studio, 1,948 at 384 agents (27 Nov), both under `legacy`
+([History](#8-history)). No competitor bar is shown because no engine we tested completed a run at these sizes: on the
+27B at 64 x 16k on the same Studio, TensorFold 1.3.2, Splash 1.7.0 and oMLX 0.8.2 all failed to prime (one run, 21 Nov;
+[section 3](#3-agents-on-macs)).
+<!-- RELEASE: Flash-Next 8 / 16 / 32 x 16k vs oMLX 0.8.4 and TensorFold 1.3.7 (relbench, same box, 3 reps, ~10:30)
+     fill the Studio competitor concurrency rows in section 3. -->
 
 ## 2. Agents on a DGX Spark
 
@@ -241,9 +251,9 @@ fits one session fewer on the minis).
 
 | Machine | Agents x 16k | tok/s | Notes | Release run |
 |---|---|---:|---|---|
-| M5 Ultra 256 GB | 64 | 1,642.0 exact / 1,670.2 fast | one run per preset, 192/192 answers, 28 Nov | TBD <!-- RELEASE: r306 --> |
-| M5 Ultra 256 GB | 160 | 1,898.3 | mean of 3, 480/480 answers each, 11.5 tok/s per agent, 26 Nov⁶ | TBD <!-- RELEASE: r306 --> |
-| M5 Ultra 512 GB | 256 / 320 / 384 | 1,921.6 / 1,957.5 / 1,948.3 | 27 Nov⁶; exact at 320: 1,793.6 | |
+| M5 Ultra 256 GB | 64 | exact 1,507.9 / fast 1,560.4 / legacy⁶ 1,564.3 | release build, mean of 3, 29 Nov | |
+| M5 Ultra 256 GB | 160 | fast 1,749.8 / legacy⁶ 1,824.9 (exact does not fit) | release build, mean of 3, 29 Nov | |
+| M5 Ultra 512 GB | 256 / 320 / 384 | 1,921.6 / 1,957.5 / 1,948.3 | earlier build, 27 Nov⁶; exact at 320: 1,793.6 | |
 
 No competitor capacity run completed: oMLX and mlx-lm failed to prime 16 x 16k on the M5 Pro (22-24 Nov), and
 Splash refused 32 of 64 priming requests on the 35B at 64 x 4k. On the Studio, no competitor completed 64 x 16k on the
@@ -261,7 +271,7 @@ for one user and it prefills faster) and on the 27B on a Spark (39%, other weigh
 
 | Model | Machine | Prefill | Decode, plain | Decode, drafted | Release run |
 |---|---|---|---|---|---|
-| Qwen3.8-Flash-Next | Mac Studio M5 Ultra 256 GB | first token 2.94 s at 16k (fast 2.83 s) | 105.6 (2k) / 103.8 (16k) | MTP 110.3 / 111.3 | TBD <!-- RELEASE: r307 --> |
+| Qwen3.8-Flash-Next | Mac Studio M5 Ultra 256 GB (release build) | first token at 16k 2.95 s (exact) / 3.00 s (fast) | exact 105.6 / 103.2, fast 105.2 / 103.1 (2k / 16k) | MTP: exact 111.7 / 112.2, fast 110.0 / 112.2 | 29 Nov |
 | Qwen3.8-Flash-Next | DGX Spark | 2,071 (2k) / 1,796 (16k) | | MTP 64.9 at 16k (fast 64.0) | TBD <!-- RELEASE: r308 --> |
 | Qwen3.8-27B | Mac mini M5 Pro 64 GB | 529 (2k) / 449 (16k) | 17.1 / 16.0 | DFlash2: prose 37.9 / 35.3, code 66.7 / 62.2 | |
 | Qwen3.8-27B | Mac mini M6 32 GB | TBD | TBD | TBD | <!-- RELEASE: r303 --> |
@@ -286,9 +296,9 @@ Same machine and harness unless marked; Δ is signed so that + means inferd is b
 
 | Model, machine | Metric | inferd | Competitor (version, date) | Δ |
 |---|---|---:|---|---:|
-| Flash-Next, Studio 256 GB | plain decode 2k / 16k | 105.6 / 103.8 | oMLX 0.8.4 123.4 / 119.7 (28 Nov) | -14% / -13% |
-| | drafted decode 2k / 16k | 110.3 / 111.3 | TensorFold 1.3.7 MTP 127.9 / 132.3 (28 Nov) | -14% / -16% |
-| | first token, 16k cold | 2.94 s | oMLX 0.8.4 3.71 s; TensorFold 1.3.7 3.56-3.76 s | +21% |
+| Flash-Next, Studio 256 GB (release build, same session, 29 Nov) | plain decode 2k / 16k (exact) | 105.6 / 103.2 | oMLX 0.8.4 124.0 / 120.3; TensorFold 1.3.7 without drafts 101.4 / 99.8 | -15% / -14% vs oMLX; +4% / +3% vs TensorFold |
+| | drafted decode 2k / 16k (exact, MTP) | 111.7 / 112.2 | TensorFold 1.3.7 with drafts 128.2 / 130.9; oMLX 0.8.4 (plain) 124.0 / 120.3 | -13% / -14% vs TensorFold; -10% / -7% vs oMLX |
+| | first token, 16k cold | 2.95 s (exact) / 3.00 s (fast) | oMLX 0.8.4 3.67 s; TensorFold 1.3.7 3.35 s | 20% faster than oMLX, 12% faster than TensorFold |
 | Flash-Next, DGX Spark | decode 16k | 64.0 (fast) | TensorFold 1.3.5 72.8 (26 Nov) | -12% |
 | | cold prefill 2k / 16k | 2,071 / 1,796 | TensorFold 1.3.5 1,993 / 2,060 | +4% / -13% |
 | 27B, M5 Pro 64 GB | prefill 2k / 16k | 529 / 449 | TensorFold 1.3.5 460 / 413 (26 Nov) | +15% / +9% |
@@ -485,6 +495,11 @@ bpw (the pack TensorFold and inferd serve on the Sparks) 0.0137; sudoingx EXL3 2
 <details><summary>Superseded measurements (older inferd builds or older competitor releases)</summary>
 
 Kept to show how the numbers moved, not as current claims. Class B rows are marked.
+
+**Earlier Flash-Next builds on the Mac Studio, `quick64.py` x 16k, `legacy` preset (26-28 Nov):** 160 agents 1,898.3
+(mean of 3, 480/480 answers each, 26 Nov, 256 GB); 256 / 320 / 384 agents 1,921.6 / 1,957.5 / 1,948.3 (27 Nov, 512 GB;
+exact at 320: 1,793.6); 64 agents 1,642.0 exact / 1,670.2 fast (one run each, 28 Nov). Single user on 28 Nov: plain
+decode 105.6 / 103.8 (2k / 16k), MTP 110.3 / 111.3, first token 2.94 s at 16k.
 
 **30 Oct, Qwen3.8-27B, Mac Studio M5 Ultra 256 GB (vLLM on DGX Spark), `conc.py`, inferd pre-0.1:**
 
