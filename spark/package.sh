@@ -5,7 +5,7 @@
 #        engine/build/{inferd,fn_inferd,ink_inferd,q36_inferd,ds_inferd,emb_inferd}   the servers
 #        engine/build/{check,fn_check,ink_check,q36_check,ds_check,emb_check,sampler_test}   the gate tools
 #        engine/{run.sh,stop.sh,run_ep1.sh,run_ds1.sh,run_emb.sh,stop_emb.sh}, engine/frontend/
-#        data/fn_draft_vocab48k.txt, tools/{ds_meta.py,vision_test.py}
+#        data/fn_draft_vocab48k.txt, tools/{ds_meta.py,vision_test.py,conv_fp8pc.py}
 #        third_party/nccl/{lib/libnccl.so.2,LICENSE.txt}   (fn_inferd / ds_inferd / *_check link it)
 #        LICENSE, NOTICE, README.md, BUILD-INFO
 #      No sources (.cu/.cuh/.h), no CUTLASS (header-only, compiled in).
@@ -37,7 +37,7 @@ done
 cp -p engine/run.sh engine/stop.sh engine/run_ep1.sh engine/run_ds1.sh engine/run_emb.sh engine/stop_emb.sh $D/engine/
 (cd engine && find frontend -name '*.py' -not -path '*/__pycache__/*' | cpio -pdm --quiet $D/engine)
 cp -p data/fn_draft_vocab48k.txt $D/data/
-cp -p tools/ds_meta.py tools/vision_test.py $D/tools/
+cp -p tools/ds_meta.py tools/vision_test.py tools/conv_fp8pc.py $D/tools/
 cp -p third_party/nccl/lib/libnccl.so.2 $D/third_party/nccl/lib/
 cp -p third_party/nccl/LICENSE.txt $D/third_party/nccl/ 2>/dev/null || die "third_party/nccl/LICENSE.txt missing (fetch_deps.sh)"
 cp -p ../LICENSE ../NOTICE $D/
