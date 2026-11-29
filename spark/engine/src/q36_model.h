@@ -17,7 +17,7 @@
 #include "gemm.h"
 #include "kernels.h"
 #include "q36_kernels.h"
-#include "safetensors.h"
+#include "ckpt.h"
 #include "step.h"
 
 struct Q36Lin {  // dense linear: fp8 per channel or nvfp4
@@ -108,7 +108,7 @@ class Model {
   void graph_run(const GraphKey& k, const std::function<void()>& issue);
 
  private:
-  SafeTensors T;
+  Checkpoint T;  // native shards, or HF block FP8 / bf16 / GGUF converted at load (ckpt.h)
   std::vector<std::string> shards;
   // step staging
   int *d_tok = nullptr, *d_rowseq = nullptr, *d_rowpos = nullptr, *d_rope3 = nullptr, *d_seqslot = nullptr,

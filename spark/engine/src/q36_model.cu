@@ -25,7 +25,7 @@ static float bf2f(uint16_t b) {
 
 namespace {
 struct Loader {
-  SafeTensors& T;
+  Checkpoint& T;
   size_t bytes = 0;
   const STensor& get(const std::string& k, const char* dt = nullptr) {
     auto& s = T.get(k);
@@ -262,8 +262,15 @@ void Model::load(const std::string& dir, int max_rows_, int max_logits_, int max
   max_logits = max_logits_;
   max_slots = max_slots_;
   st = 0;  // load on the legacy stream (ordered with the loader's cudaMemcpy / cudaMemset)
-  shards = list_shards(dir);
-  for (auto& f : shards) T.open(f);
+  if (Checkpoint::convert_on() && fmt::VCkpt::wants(dir)) {  // CONVERT=1 (preview): GGUF (qwen35moe), HF block FP8 / bf16
+    T.open_virtual(dir);
+    if (env_int("KV8", 0) && T.kv_scales_default() && !env_int("KV8_UNCALIBRATED", 0))
+      DIE("KV8=1 needs calibrated k_scale / v_scale, which %s does not carry: set KV_SCALES=<a checkpoint dir with them, "
+          "e.g. unsloth/Qwen3.6-35B-A3B-NVFP4>, or KV8=0 (KV8_UNCALIBRATED=1 runs with 1.0)", dir.c_str());
+  } else {
+    shards = list_shards(dir);
+    for (auto& f : shards) T.open_file(f);
+  }
   Loader ld{T};
   q36k::init();
   const bool fast = !g_exact;
@@ -325,6 +332,7 @@ void Model::load(const std::string& dir, int max_rows_, int max_logits_, int max
     g_ld = nullptr;
   }
   CK(cudaDeviceSynchronize());
+  T.done();
   CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
   for (auto& f : shards) {  // unified memory: don't hold the weights twice
     int fd = ::open(f.c_str(), O_RDONLY);

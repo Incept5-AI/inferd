@@ -9,7 +9,7 @@
 #include "gemm.h"
 #include "ink_kernels.h"
 #include "json.h"
-#include "safetensors.h"
+#include "ckpt.h"
 
 using namespace ink;
 
@@ -66,7 +66,11 @@ void InkModel::init(const std::string& dir_) {
   inkk::init();
   gemm_init(64 << 20);
   {  // config sanity
-    std::ifstream f(dir + "/config.json");
+    // a GGUF (sparkload, preview): converted at load (ckpt.h); config.json comes from CONFIG_DIR (run.sh: SNAP)
+    const bool gguf = dir.size() > 5 && dir.compare(dir.size() - 5, 5, ".gguf") == 0;
+    const char* cdir = getenv("CONFIG_DIR");
+    if (gguf && !(cdir && *cdir)) DIE("inkling: a .gguf needs CONFIG_DIR=<an Inkling-2-Mini directory> for config.json");
+    std::ifstream f((gguf ? std::string(cdir) : dir) + "/config.json");
     std::stringstream ss;
     ss << f.rdbuf();
     JVal root = JParse(ss.str()).parse();
@@ -77,8 +81,12 @@ void InkModel::init(const std::string& dir_) {
         c["loop_config"]["core_end"].i() != LOOP1 || c["loop_config"]["num_passes"].i() != PASSES)
       DIE("inkling: unexpected config in %s", dir.c_str());
   }
-  SafeTensors sf;
-  sf.open(dir + "/model-00001-of-00001.safetensors");
+  Checkpoint sf;
+  if (dir.size() > 5 && dir.compare(dir.size() - 5, 5, ".gguf") == 0) {
+    if (!Checkpoint::convert_on()) DIE("%s: a GGUF loads only with CONVERT=1 (load-time conversion, preview)", dir.c_str());
+    sf.open_virtual(dir);
+  }
+  else sf.open_file(dir + "/model-00001-of-00001.safetensors");
   auto get = [&](const std::string& n) -> const STensor& { return sf.get(n); };
   auto up_raw = [&](const std::string& n, const char* dtype) -> uint8_t* {
     const STensor& t = get(n);
