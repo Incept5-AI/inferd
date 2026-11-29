@@ -9,7 +9,8 @@
 #        third_party/nccl/{lib/libnccl.so.2,LICENSE.txt}   (fn_inferd / ds_inferd / *_check link it)
 #        LICENSE, NOTICE, README.md, BUILD-INFO
 #      No sources (.cu/.cuh/.h), no CUTLASS (header-only, compiled in).
-# Needs: ./fetch_deps.sh and ./engine/build.sh <all targets> first (SKIP_BUILD=1 packages the existing build), patchelf
+# Needs: ./fetch_deps.sh and ./engine/build.sh <all targets> first (SKIP_BUILD=1 packages the existing build), patchelf (found or installed
+# into spark/.venv-pkg below)
 # (the build's RUNPATH to NCCL is absolute; it is rewritten to $ORIGIN-relative here).
 set -euo pipefail
 cd "$(dirname "$0")"   # spark/
@@ -18,7 +19,14 @@ VER=${1:-}; [[ $VER =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$ ]] || die "usag
 [ "$(uname -m)" = aarch64 ] || die "run on a DGX Spark (aarch64)"
 SERVERS="inferd fn_inferd ink_inferd q36_inferd ds_inferd emb_inferd"
 TOOLS="check fn_check ink_check q36_check ds_check emb_check sampler_test"
-command -v patchelf >/dev/null || die "patchelf is missing (sudo apt install patchelf)"
+# patchelf: PATCHELF, else on PATH, else ~/.local/bin (pip install --user patchelf: no sudo needed; the PyPI wheel
+# carries the binary), else the venv in spark/.venv-pkg (created here with pip install patchelf)
+PATCHELF=${PATCHELF:-$(command -v patchelf || true)}
+if [ -z "$PATCHELF" ] && [ -x ~/.local/bin/patchelf ]; then PATCHELF=~/.local/bin/patchelf; fi
+if [ -z "$PATCHELF" ]; then
+  python3 -m venv .venv-pkg && .venv-pkg/bin/pip install -q patchelf && PATCHELF=$PWD/.venv-pkg/bin/patchelf ||
+    die "patchelf is missing: pip install --user patchelf (or set PATCHELF=/path/to/patchelf)"
+fi
 [ -f third_party/nccl/lib/libnccl.so.2 ] || die "third_party/nccl missing: ./fetch_deps.sh"
 if [ -z "${SKIP_BUILD:-}" ]; then (cd engine && ./build.sh $SERVERS $TOOLS) || die "build failed"; fi
 for b in $SERVERS $TOOLS; do [ -x engine/build/$b ] || die "engine/build/$b missing"; done
@@ -30,8 +38,8 @@ D=$STAGE/inferd-$VER-spark
 mkdir -p $D/engine/build $D/engine/frontend $D/data $D/tools $D/third_party/nccl/lib
 for b in $SERVERS $TOOLS; do
   cp -p engine/build/$b $D/engine/build/
-  if readelf -d $D/engine/build/$b | grep -q libnccl; then
-    patchelf --set-rpath '$ORIGIN/../../third_party/nccl/lib' $D/engine/build/$b
+  if readelf -d $D/engine/build/$b | grep libnccl >/dev/null; then  # not grep -q: under pipefail an early grep exit SIGPIPEs readelf
+    "$PATCHELF" --set-rpath '$ORIGIN/../../third_party/nccl/lib' $D/engine/build/$b
   fi
 done
 cp -p engine/run.sh engine/stop.sh engine/run_ep1.sh engine/run_ds1.sh engine/run_emb.sh engine/stop_emb.sh $D/engine/
@@ -43,7 +51,7 @@ cp -p third_party/nccl/LICENSE.txt $D/third_party/nccl/ 2>/dev/null || die "thir
 cp -p ../LICENSE ../NOTICE $D/
 cp -p ../docs/SPARK.md $D/README.md 2>/dev/null || die "docs/SPARK.md missing"
 commit=$(git rev-parse HEAD 2>/dev/null || echo unknown)
-dirty=$(git status --porcelain --untracked-files=no 2>/dev/null | wc -l | tr -d ' ')
+if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then dirty=$(git status --porcelain --untracked-files=no | wc -l | tr -d ' '); else dirty=n/a; fi  # a source tarball is not a git checkout (pipefail-safe)
 {
   echo "version $VER"; echo "commit $commit"; echo "modified_files $dirty"
   echo "cuda $(nvcc --version | sed -n 's/.*release \([0-9.]*\).*/\1/p')"; echo "arch sm_121a"
