@@ -4,9 +4,6 @@ inferd is built for many agents with long contexts on one machine. This page lea
 numbers (including the cells where other engines are faster), then output quality. Every number below was measured
 between 30 Oct and 29 Nov 2026; earlier releases' measurements are in [RESULTS.md](RESULTS.md).
 
-<!-- RELEASE: cells marked TBD are filled from the release benchmarks on the frozen head; each carries the id of the
-     row it comes from. Where a current value is shown beside a TBD, the release value replaces it. -->
-
 ## How we measure
 
 - **Agents at once on a Mac (`quick64.py`):** N agents each prime their own context (16k tokens unless stated), then
@@ -198,7 +195,10 @@ On the Mac Studio, TensorFold 1.3.7 leads Flash-Next at 2 streams by 15-19% (`ct
 re-measured on the release build). On the 64 GB M5 Pro, Splash 1.7.3 leads on the 35B at 8-32 x 16k and 8-16 x 4k, and on the 27B at 8 x 16k (inferd 16-19% behind) and
 16 x 16k (7-11% behind); on the release build the 35B is 34-38% behind at 8 x 16k and 19-22% behind at 16 x 16k
 (same session, 29 Nov) (it
-decodes four streams at a time and queues the rest), and oMLX 0.8.4's MTP leads on Inkling at 8-12 x 4k. inferd leads
+decodes four streams at a time and queues the rest), and oMLX 0.8.4's MTP led on Inkling at 12 x 4k (148.4 vs 119.3, one run, earlier build, 28 Nov; not re-measured).
+On the release build inferd's DSpark leads Inkling at 2 and 8 x 4k on the M5 Pro (87.9 vs 85.1, 108.5 vs 90.8), and
+oMLX 0.8.4 does not complete 8 x 4k on the 32 GB M6. For one user, oMLX 0.8.4 leads Inkling's plain prose decode on
+the M5 Pro by about 8% (38.8 / 36.1 vs exact 35.4 / 32.1 at 2k / 16k). inferd leads
 at 32-64 x 4k, on the 32 GB M6, and against llama.cpp and mlx-lm everywhere.
 
 **One main 64k thread plus 8 agents on a 32 GB Mac mini (M6, Qwen3.8-27B, fast, 29 Nov):** 8 agents fork the main
@@ -208,6 +208,9 @@ main thread stays resident (its own follow-ups answer in 0.3-2.5 s). Forking sha
 agents; this release does it for the Qwen family (Qwen3.8-27B, Flash-Next, Qwen3.6-35B-A3B), not yet for Inkling 2 Mini
 ([LIMITS.md](LIMITS.md)).
 
+**Inkling 2 Mini on a 64 GB Mac mini:** 32 agents x 16k (146.6 tok/s) or 10 x 64k; **on a 32 GB M6:** 6 x 16k, 4 x 32k or
+2 x 64k (release build, exact, every answer checked; [section 4](#4-capacity)).
+
 **inferd, `quick64.py`, aggregate tok/s** (3 rounds, every answer checked; 24-29 Nov; the M6 27B rows are the build
 914aed3, which differs from the release head only by loaders and drafter-guard changes gated byte-identical at defaults)
 
@@ -216,13 +219,14 @@ agents; this release does it for the Qwen family (Qwen3.8-27B, Flash-Next, Qwen3
 | Mac mini M6 32 GB | Qwen3.8-27B (DFlash2) | 16 x 16k (`--agents 8`: 8 decoding, 8 held as snapshots) | 108.1 | 128.2 | build 914aed3, 2 runs, 29 Nov |
 | Mac mini M6 32 GB | Qwen3.8-27B (DFlash2) | 4 x 16k | 109.8 | 119.2 | build 914aed3, 2 runs, 29 Nov |
 | Mac mini M6 32 GB | Qwen3.8-27B (DFlash2) | 8 x 8k | 137.1 | 153.1 | build 914aed3, 2 runs, 29 Nov |
-| Mac mini M6 32 GB | Inkling 2 Mini | 8 x 4k / 12 x 4k | 61.1 / 68.4 | – | TBD <!-- RELEASE: r298 --> |
+| Mac mini M6 32 GB | Inkling 2 Mini | 8 x 4k | 59.4 (DSpark 68.5) | – | release build b58883f, 29 Nov |
+| Mac mini M6 32 GB | Inkling 2 Mini | 12 x 4k | 68.4 | – | earlier build, 28 Nov |
 | Mac mini M5 Pro 64 GB | Qwen3.8-27B (DFlash2) | 8 x 16k / 16 x 16k | 201.3 / 226.1 | 208.8 / 236.6 | release build b58883f, 2 trials, same session as Splash, 29 Nov |
 | Mac mini M5 Pro 64 GB | Qwen3.6-35B-A3B | 8 / 16 x 16k | 308.4 / 386.7 | 327.4 / 399.5 | release build b58883f, 2 runs, same session as Splash, 29 Nov |
 | Mac mini M5 Pro 64 GB | Qwen3.6-35B-A3B | 32 x 16k | 432.0 | 437.4 | earlier build, 28 Nov |
 | Mac mini M5 Pro 64 GB | Qwen3.6-35B-A3B | 8 / 16 / 32 / 64 x 4k | 434.2 / 521.6 / 637.2 / 692.8 | 438.1 / 537.8 / 644.8 / 719.8 | earlier build, 28 Nov |
-| Mac mini M5 Pro 64 GB | Inkling 2 Mini (DSpark) | 2 / 8 / 12 x 4k | 89.8 (one run) / 108.9 / 119.3 | – | TBD <!-- RELEASE: r301 --> |
-| Mac mini M5 Pro 64 GB | Inkling 2 Mini | 8 / 16 x 16k, 64 x 4k | 78.8 (one run) / 106.3 / 249.4 | – | |
+| Mac mini M5 Pro 64 GB | Inkling 2 Mini | 2 / 8 / 12 x 4k | 51.7 / 93.8 / – (DSpark 87.9 / 108.5 / 117-120) | 8 x 4k 93.9 | release build b58883f, 29 Nov |
+| Mac mini M5 Pro 64 GB | Inkling 2 Mini | 8 / 16 x 16k, 64 x 4k | 78.8 (one run) / 106.3 / 249.4 | – | earlier build, 28 Nov |
 | Mac Studio M5 Ultra 512 GB | GLM-5.3-Flash | 8 / 16 x 16k | 131.9 / 152.7 | – | |
 | Mac Studio M5 Ultra 512 GB | Hy4-flash | 16 x 16k | 129.8 | – | |
 | Mac Studio M5 Ultra 512 GB | DeepSeek V4.1 Flash | 8 / 16 x 16k | 139.7 / 155.4 | – | |
@@ -254,7 +258,10 @@ Same machine, same `quick64.py`, aggregate tok/s, inferd exact. Splash decodes 4
 | | 16 x 4k | 521.6 | **572.1** | 274.9 | |
 | | 32 x 4k | **637.2** | 581.5 | 279.1 | |
 | | 64 x 4k | **692.8** | refused 32 of 64 | 268.7 | |
-| M5 Pro 64 GB, Inkling (28 Nov) | 2 x 4k | **89.8** (one run) | cannot serve the checkpoint | 81.9 MTP (one run); plain 51.9 | TensorFold 1.3.7 13.2 |
+| M5 Pro 64 GB, Inkling (release build, 29 Nov) | 2 x 4k | **87.9** DSpark (exact plain 51.7) | | 85.1 MTP; plain 47.5 | |
+| | 8 x 4k | **108.5** DSpark (exact plain 93.8, fast 93.9) | | 90.8 ± 39.4 MTP; plain 76.4 ± 18.4 (its 3 runs range 62-136) | |
+| M6 32 GB, Inkling (release build, 29 Nov) | 8 x 4k | **68.5** DSpark (exact plain 59.4) | | does not complete: 3/24 and 26/48 answers, 20-21 errors, 9-15 tok/s | |
+| M5 Pro 64 GB, Inkling (earlier build, 28 Nov) | 2 x 4k | **89.8** (one run) | cannot serve the checkpoint | 81.9 MTP (one run); plain 51.9 | TensorFold 1.3.7 13.2 |
 | | 8 x 4k | 108.9 | | **133.7** MTP (one run); plain 96.0 | TensorFold 1.3.7 16.7 |
 | | 12 x 4k | 119.3 | | **148.4** MTP (one run); plain 104.0 | |
 
@@ -335,8 +342,8 @@ fits one session fewer on the minis).
 
 | Machine | Model | Sessions decoding at once | Release run |
 |---|---|---|---|
-| Mac mini M6 32 GB | Inkling 2 Mini | 2 x 64k / 4 x 32k / 6 x 16k | TBD <!-- RELEASE: r297 --> |
-| Mac mini M5 Pro 64 GB | Inkling 2 Mini | 10 x 64k (54.9 tok/s) / 19 x 32k (92.3 tok/s) / 32 x 16k | TBD <!-- RELEASE: r300 --> |
+| Mac mini M6 32 GB | Inkling 2 Mini | 2 x 64k (20.4 tok/s) / 4 x 32k (34.0) / 6 x 16k (45.8), exact | release build, 29 Nov |
+| Mac mini M5 Pro 64 GB | Inkling 2 Mini | 10 x 64k (54.4 tok/s) / 19 x 32k (93.2) / 32 x 16k (146.6), exact | release build, 29 Nov |
 
 **Qwen3.8-Flash-Next on one Mac Studio, `quick64.py`, aggregate tok/s:**
 
@@ -356,7 +363,7 @@ Splash refused 32 of 64 priming requests on the 35B at 64 x 4k. On the Studio, n
 
 inferd leads on prefill and first token in most cells. Single-stream decode trails oMLX and TensorFold on Flash-Next on
 the Mac Studio (7-15%; first token is 12-20% faster) and TensorFold 1.3.5 on Flash-Next on a DGX Spark (level at 2k, 6-8%
-at 16k-64k), oMLX on Inkling (9-12%), and TensorFold on DeepSeek (4-14% on a Mac; on two Sparks TensorFold's DSpark drafter decodes about 5x faster for one
+at 16k-64k), oMLX on Inkling single-user prose decode on the M5 Pro (exact 9-11%, fast 4-7%), and TensorFold on DeepSeek (4-14% on a Mac; on two Sparks TensorFold's DSpark drafter decodes about 5x faster for one
 user, 91-96 vs 17-18 tok/s, and it prefills 1.5-2.6x faster) and on the 27B on a Spark (36%, other weights).
 
 **inferd, one stream** (tok/s unless stated; exact unless stated; 20-28 Nov)
@@ -369,8 +376,8 @@ user, 91-96 vs 17-18 tok/s, and it prefills 1.5-2.6x faster) and on the 27B on a
 | Qwen3.8-27B | Mac mini M6 32 GB (build 914aed3) | first token 2k cold ~6.0 s, 16k 51-55 s | | DFlash2: ~24-26 (2k), ~21-23 (16k); exact about equal to fast | 29 Nov |
 | Qwen3.8-27B | DGX Spark (release build) | fast / exact: 2,294 / 1,161 (2k), 2,456 / 1,199 (16k), 1,873 / 1,010 (64k) | | DFlash2, fast / exact: 52.3 / 53.7 (2k), 51.1 / 50.5 (16k), 49.8 / 46.9 (64k) | 29 Nov, 3 runs |
 | Qwen3.6-35B-A3B | DGX Spark (release build) | fast / exact: 5,569 / 4,790 (2k), 5,982 / 5,022 (16k), 4,282 / 3,606 (64k) | | MTP, 2,048-token reply, fast / exact: 137.1 / 134.5 (2k), 129.3 / 123.6 (16k), 106.5 / 96.6 (64k) | 29 Nov, 3 runs |
-| Inkling 2 Mini | Mac mini M5 Pro 64 GB | 1,597 (2k) / 1,432 (16k) | prose 35.5 / 32.1, code 35.4 / 32.2 | DSpark: code 63.1 / 46.3, prose 16k 31.7 | TBD <!-- RELEASE: r302 --> |
-| Inkling 2 Mini | Mac mini M6 32 GB | 855 (16k) | 23.4 at 2k (fast 25.0) | | TBD <!-- RELEASE: r299 --> |
+| Inkling 2 Mini | Mac mini M5 Pro 64 GB (release build) | 1,597 (2k) / 1,432 (16k) (earlier build) | exact 35.4 / 32.1, fast 37.4 / 33.7 (2k / 16k) | DSpark, code: up to 53.9 / 48.3 | 29 Nov |
+| Inkling 2 Mini | Mac mini M6 32 GB (release build) | 855 (16k) (earlier build) | exact 23.4 / 21.0, fast 24.9 / 22.3 (2k / 16k) | DSpark, code: 36-37.5 / 33-34 | 29 Nov |
 | Inkling 2 Mini | DGX Spark (release build) | fast / exact: 2,513 / 2,060 (2k), 2,658 / 2,422 (16k), 1,909 / 1,780 (64k) | | DSpark, fast / exact: 74.3 / 65.8 (2k), 59.7 / 53.6 (16k), 48.0 / 40.8 (64k) | 29 Nov, 3 runs |
 | GLM-5.3-Flash | Mac Studio M5 Ultra 512 GB | 1,561 / 1,640 / 1,514 (4k / 16k / 64k) | 69.4 / 68.9 | no drafter | |
 | GLM-5.3 | Mac Studio M5 Ultra 512 GB | 800 / 766 / 698 (4k / 16k / 64k) | 27.0 (16k) | MTP 35.7 | |
@@ -401,7 +408,10 @@ Same machine and harness unless marked; Δ is signed so that + means inferd is b
 | 35B, DGX Spark (release build) | decode 2k / 16k / 64k (fast) | 137.1 / 129.3 / 106.5 | vLLM 0.32.0 MTP 114 (1k) / 107 (16k) / 100 (60k) (B)¹³ | +6% to +21% |
 | | cold prefill 16k / 64k (fast) | 5,982 / 4,282 | vLLM 0.32.0 6,937 (16k) / 4,530 (60k) (B)¹³ | -14% / -5% |
 | | cached 16k follow-up, first token | 0.11 s | vLLM 0.32.0 0.64 s | +83% |
-| Inkling, M5 Pro 64 GB | plain decode prose 2k / 16k | 35.5 / 32.1 | oMLX 0.8.4 38.8 / 36.5; TensorFold 1.3.7 22.4 / 11.6; mlx-vlm 0.8.1 27.2 / 25.5 (28 Nov) | -9% / -12% vs oMLX |
+| Inkling, M5 Pro 64 GB (release build, 29 Nov) | plain decode prose 2k / 16k | exact 35.4 / 32.1, fast 37.4 / 33.7 | oMLX 0.8.4 38.8 / 36.1 | exact -9% / -11%, fast -4% / -7% vs oMLX |
+| | drafted decode, code 2k / 16k | DSpark up to 53.9 / 48.3 | oMLX 0.8.4 MTP 52.9 / 49.4 | +2% / -2% |
+| Inkling, M5 Pro 64 GB (earlier, 28 Nov) | plain decode prose 2k / 16k | 35.5 / 32.1 | TensorFold 1.3.7 22.4 / 11.6; mlx-vlm 0.8.1 27.2 / 25.5 | +58% / +177% vs TensorFold |
+| Inkling, M6 32 GB (release build, 29 Nov) | plain decode 2k / 16k | exact 23.4 / 21.0, fast 24.9 / 22.3 | oMLX 0.8.4 23.9 / 22.7 | exact -2% / -7%, fast +4% / -2% |
 | | plain decode code 2k / 16k | 35.4 / 32.2 | oMLX 0.8.4 39.2 / 36.0; TensorFold 1.3.7 22.3 / 11.6; mlx-vlm 27.2 / 25.2 | -10% / -11% vs oMLX |
 | | prefill 2k / 16k | 1,597 / 1,432 | oMLX 0.8.4 1,746 / 1,550; TensorFold 1.3.7 363 / 324; mlx-vlm 894 / 840 | -9% / -8% vs oMLX |
 | | drafted code 2k / code 16k / prose 16k | 63.1 / 46.3 / 31.7 | oMLX 0.8.4 MTP 58.6 / 44.9 / 33.3 | +8% / +3% / -5% |

@@ -152,17 +152,16 @@ print(reply.choices[0].message.content)
 
 ## Benchmarks
 
-<!-- RELEASE: headline numbers from tonight's release bench (same box, same harness, every answer checked, >= 3 runs),
-     one table per platform: Mac mini M6 / M5 Pro (Qwen3.8-27B, Inkling 2 Mini), Mac Studio (Flash-Next 64 / 160 agents),
-     DGX Spark (Flash-Next, DeepSeek V4.1 on two Sparks, 27B, Inkling, 35B). Both presets. Competitor rows only inside
-     <details> fold-outs, labelled by source class (same box & harness / competitor-published). -->
+Release build, same harness, every answer checked, 29 Nov (several rows are means of 2-3 runs; see the page for each).
+Competitor comparisons, both where inferd leads and where it trails, are on the benchmarks page.
 
 | Machine | Model | Agents x context | exact tok/s | fast tok/s |
 |---|---|---|---:|---:|
 | Mac Studio M5 Ultra 256 GB | Qwen3.8-Flash-Next | 160 x 16k | does not fit (bf16 KV) | 1,750 (legacy preset 1,825) |
 | Mac Studio M5 Ultra 256 GB | Qwen3.8-Flash-Next | 64 x 16k | 1,508 | 1,560 |
 | Mac Studio M5 Ultra 256 GB | Qwen3.8-Flash-Next | 32 x 16k | – | 1,319 |
-| Mac mini M5 Pro 64 GB | Inkling 2 Mini | 32 x 16k | TBD | TBD |
+| Mac mini M5 Pro 64 GB | Inkling 2 Mini | 32 x 16k | 146.6 | – |
+| Mac mini M6 32 GB | Inkling 2 Mini | 6 x 16k (or 2 x 64k) | 45.8 (20.4) | – |
 | Mac mini M6 32 GB | Qwen3.8-27B | 16 x 16k (8 decoding + 8 held) | 108.1 | 128.2 |
 | DGX Spark | Qwen3.8-Flash-Next | 64 x 16k | does not fit | 712 |
 | DGX Spark | Qwen3.6-35B-A3B | 64 x 16k | 646 | 905 |
