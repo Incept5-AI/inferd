@@ -598,6 +598,8 @@ print -r -- "  --quant   weights   cold(s)   convert cached(s)  fits   KV exact 
 print -r -- "  bf16      50.1 G        10         0        10   ${FAKE_FIT:-yes}              -              -  GGUF dequantised to bf16"
 print -r -- "  a8        26.6 G        22        13        22    ${FAKE_A8:-NO}              -              -  LOSSY"
 print -r -- "  a4        14.1 G        22        13        22   yes    46k (3x16k)    90k (5x16k)  LOSSY"
+print -r -- ""
+print -r -- "  state per slot 146.81 MiB (x 16 agents + 30 snapshots); KV per 32-token block 2.00 MiB exact / 1.02 MiB fast (KV8)"
 LPEOF
 chmod +x $E/build/load_plan
 VR=$HOME/Library/Caches/inferd/gguf
@@ -617,6 +619,10 @@ check "GGUF real start (fake engine): up, the engine gets the file, the front en
 v=${${(z)$(<$REC/serve-$P1.txt)}[4]}
 check "... the view holds tokenizer, template, stop ids and a text-only config" eval '[[ -f $v/tokenizer.json && -f $v/chat_template.jinja && -f $v/generation_config.json ]] && grep -q inferd_gguf $v/config.json && ! grep -q vision_config $v/config.json'
 out=$($R stop $P1 2>&1); check "... stopped" eval 'has "stopped 2 process(es)"'
+out=$(INFERD_RAM_GB=256 $R start --model $GG --port $P1 --draft none --dry-run 2>&1); rc=$?
+check "GGUF on 256 GB: planned from load_plan's rows (bf16 weights), KV fitted, no bf16 refusal" eval '(( rc == 0 )) && [[ $(line "memory    ") == "estimated "*"(qwen35: weights 50.1, "*"256 slots 36.7"*"at 65536 B (bf16 KV, exact))" ]] && has "fitted, KV 140 -> " && [[ $out != *"does not fit this Mac"* ]]'
+out=$(INFERD_RAM_GB=256 $R start --model $GG --port $P1 --draft none --quant a8 --dry-run 2>&1); rc=$?
+check "... --quant a8: the a8 row's weights, fits without fitting" eval '(( rc == 0 )) && [[ $(line "memory    ") == *"(qwen35: weights 26.6, "* ]] && [[ $(line "engine    ") == *" 64 2048 140 192 262144" ]]'
 out=$(INFERD_RAM_GB=64 $R start --model $T/ollama/sha256-0a1b2c --port $P1 --draft none --dry-run 2>&1); rc=$?
 check "an Ollama-style blob (GGUF magic, no .gguf name): served through a .gguf link (dry run: not made)" eval '(( rc == 0 )) && has "has no .gguf name: the engine opens it through $VR/links/" && [[ $(line "engine    ") == *"/sha256-0a1b2c.gguf $SOCK1 "* && ! -e $VR/links ]]'
 out=$(INFERD_RAM_GB=64 $R start --model $T/ollama/sha256-0a1b2c --port $P1 --draft none --spill off 2>&1); rc=$?

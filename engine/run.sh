@@ -193,6 +193,44 @@ kv_ctx() { REPLY=$(( $1 * (ACTX + 2560.0) * MP_BPT / 1073741824 )) }
 gib1() { printf %.1f $1 }
 trunc1() { local -i t=$(( $1 * 10 )); REPLY=$(printf %.1f $(( t / 10.0 ))) }  # GiB, rounded down to 0.1
 ceil1() { local -i t=$(( $1 * 10 )); (( t < $1 * 10 )) && t+=1; REPLY=$(printf %.1f $(( t / 10.0 ))) }  # ... up
+# A GGUF file (0.5.1): recognised by its magic, whatever its name. The engine opens a GGUF by its .gguf name, so a file
+# without one (an Ollama blob) is served through a link named <file>.gguf in INFERD_CACHE/gguf/links/<hash of its path>.
+# Run once, before the memory plan (named start) or before the checks (positional form).
+GGUF=0 GGUF_SRC= GGUF_DONE=0
+CACHE=${INFERD_CACHE:-$HOME/Library/Caches/inferd}
+gguf_detect() {
+  GGUF_DONE=1
+  if [[ -n ${MODEL:-} && -f $MODEL ]]; then
+    [[ $(head -c 4 -- "$MODEL" 2>/dev/null) == GGUF ]] ||
+      die "MODEL=$MODEL is a file but not a GGUF file (no GGUF magic): a checkpoint is a directory or a llama.cpp .gguf file"
+    GGUF=1 GGUF_SRC=${MODEL:A}
+    if [[ $MODEL != *.gguf ]]; then
+      local glink=$CACHE/gguf/links/$(print -rn -- $GGUF_SRC | shasum -a 256 | cut -c1-16)/${MODEL:t}.gguf
+      (( DRY )) || { mkdir -p -m 700 -- ${glink:h} && ln -sfn -- $GGUF_SRC $glink; } || die "cannot create the link $glink"
+      print -u2 -r -- "run.sh: note: $MODEL has no .gguf name: the engine opens it through $glink"
+      MODEL=$glink
+    fi
+  elif [[ -n ${o_tok:-} ]]; then
+    die "--tokenizer is for a GGUF file (--model <file.gguf>); a checkpoint directory has its own tokenizer"
+  fi
+}
+# gguf_mem: mem_plan's checkpoint facts (ckpt_mem's MEM_*) for a GGUF: the served weights for this LOAD_QUANT (bf16 /
+# a8 / a4), the KV bytes a token and the state a slot from build/load_plan (the run.sh plan table), the hidden size
+# from the GGUF's metadata (frontend/gguf_view.py --facts). Returns 1 when anything is missing.
+gguf_mem() {
+  [[ -x build/load_plan ]] || return 1
+  local lp row py=${PY:-} h kv sl w
+  [[ -z $py && -x ${INFERD_VENV:-$HOME/.venvs/inferd}/bin/python ]] && py=${INFERD_VENV:-$HOME/.venvs/inferd}/bin/python
+  [[ -e $MODEL ]] && lp=$(build/load_plan "$MODEL" --machine this 2>/dev/null) || return 1
+  case ${LOAD_QUANT:-0} in 8) row=a8 ;; 4) row=a4 ;; *) row=bf16 ;; esac
+  w=$(print -r -- "$lp" | awk -v r=$row '$1 == r && $3 == "G" { print $2 }')
+  kv=(${=$(print -r -- "$lp" | sed -n 's|.*KV per 32-token block \([0-9.]*\) MiB exact / \([0-9.]*\) MiB fast.*|\1 \2|p')})
+  sl=$(print -r -- "$lp" | sed -n 's|.*state per slot \([0-9.]*\) MiB.*|\1|p')
+  h=$("${py:-python3}" -I frontend/gguf_view.py --facts "$GGUF_SRC" 2>/dev/null) || return 1
+  [[ $w == <->.<-> && ${#kv} == 2 && $sl == <->.<-> && $h == qwen35\ <->* ]] || return 1
+  MEM_FAM=qwen35 MEM_HIDDEN=${${=h}[2]} MEM_W=$(( w * 1073741824.0 )) MEM_B16=$(( kv[1] * 1048576.0 / 32 ))
+  MEM_B8=$(( kv[2] * 1048576.0 / 32 )) MEM_B4=$(( kv[2] * 1048576.0 / 32 )) MEM_SLOT=$(( sl * 1048576.0 ))
+}
 # mem_plan: an explicit KV pool (KV > 0) against the budget. Sets MEM_LINE (what the plan allocates), MEM_NOTES
 # (what was changed and why, and whether KV holds the agents' contexts) and MEM_OVER (1: still over the budget).
 # Fitting: values the user set (--agents, --snapshots, --kv) stay; run.sh's own are cut in this order: KV above the
@@ -202,14 +240,17 @@ ceil1() { local -i t=$(( $1 * 10 )); (( t < $1 * 10 )) && t+=1; REPLY=$(printf %
 mem_plan() {
   MEM_LINE= MEM_NOTES=() MEM_OVER=0
   (( ${INK:-0} )) && return
-  [[ $KV != 0 && -n ${MODEL:-} && -f $MODEL/config.json ]] || return
+  [[ $KV != 0 && -n ${MODEL:-} ]] && (( GGUF )) || [[ $KV != 0 && -n ${MODEL:-} && -f $MODEL/config.json ]] || return
   local preset=${INFERD_PRESET:-exact} kvp
   integer kv8=0
   if [[ -n ${KV8:-} ]]; then [[ $KV8 == 1 ]] && kv8=1
   elif [[ $preset == (fast|legacy) ]]; then kv8=1; fi
   typeset -gi MP_MTP=0 MP_PF=0
   [[ -n ${MTP:-} && ${MTP:-0} != 0 ]] && MP_MTP=1
-  if ! ckpt_mem $MODEL $MP_MTP; then
+  if (( GGUF )) && ! gguf_mem; then
+    MEM_LINE="not estimated (build/load_plan could not read the GGUF)"
+    return
+  elif (( ! GGUF )) && ! ckpt_mem $MODEL $MP_MTP; then
     MEM_LINE="not estimated (no readable safetensors headers, or a family build/inferd does not serve)"
     return
   fi
@@ -353,6 +394,7 @@ elif [[ ${1:-} == start ]]; then
   elif [[ -z ${MODEL:-} ]]; then
     die "start needs --model (${(j:, :)INFERD_MODEL_NAMES} or a checkpoint directory)"
   fi
+  gguf_detect
   RAM_GB=${INFERD_RAM_GB:-$(( $(/usr/sbin/sysctl -n hw.memsize) / 1073741824 ))}
   int_in INFERD_RAM_GB "$RAM_GB" 1 1048576
   sizing $RAM_GB
@@ -592,23 +634,7 @@ int_in snapshots "$SNAPS" 0 1048576
 int_in max_ctx "$MAXCTX" 256 16777216
 
 [[ -n ${MODEL:-} ]] || die "set MODEL to the checkpoint directory (e.g. MODEL=~/models/Qwen3.8-27B-4bit)"
-# A GGUF file (0.5.1): recognised by its magic, whatever its name. The engine opens a GGUF by its .gguf name, so a file
-# without one (an Ollama blob) is served through a link named <file>.gguf in INFERD_CACHE/gguf/links/<hash of its path>.
-GGUF=0 GGUF_SRC=
-CACHE=${INFERD_CACHE:-$HOME/Library/Caches/inferd}
-if [[ -f $MODEL ]]; then
-  [[ $(head -c 4 -- "$MODEL" 2>/dev/null) == GGUF ]] ||
-    die "MODEL=$MODEL is a file but not a GGUF file (no GGUF magic): a checkpoint is a directory or a llama.cpp .gguf file"
-  GGUF=1 GGUF_SRC=${MODEL:A}
-  if [[ $MODEL != *.gguf ]]; then
-    glink=$CACHE/gguf/links/$(print -rn -- $GGUF_SRC | shasum -a 256 | cut -c1-16)/${MODEL:t}.gguf
-    (( DRY )) || { mkdir -p -m 700 -- ${glink:h} && ln -sfn -- $GGUF_SRC $glink; } || die "cannot create the link $glink"
-    print -u2 -r -- "run.sh: note: $MODEL has no .gguf name: the engine opens it through $glink"
-    MODEL=$glink
-  fi
-elif [[ -n ${o_tok:-} ]]; then
-  die "--tokenizer is for a GGUF file (--model <file.gguf>); a checkpoint directory has its own tokenizer"
-fi
+(( GGUF_DONE )) || gguf_detect
 (( GGUF || ${mmiss:-0} )) || [[ -d $MODEL && -f $MODEL/config.json ]] || need "MODEL=$MODEL is not a checkpoint directory (no config.json)${mhint:-}"
 (( ${dmiss:-0} )) || [[ -z ${DRAFT:-} || -f $DRAFT/config.json ]] || need "DRAFT=$DRAFT is not a drafter directory (no config.json)${dhint:-}"
 BRSRV= BRTAB= BRVIEW=
@@ -645,9 +671,11 @@ if (( GGUF )); then
   [[ -n ${o_tok:-} ]] && gv+=(--tokenizer "$o_tok")
   (( DRY )) && gv+=(--dry-run)
   FEMODEL=$("${gv[@]}") || die "cannot serve $GGUF_SRC (frontend/gguf_view.py, above)"
-  # Without --quant (LOAD_QUANT), the engine dequantises every tensor to bf16; refuse a start that cannot fit and
-  # name the rows that do (build/load_plan, the run.sh plan table). A LOSSY row is never chosen for you.
-  if [[ -z ${LOAD_QUANT:-} ]] && (( NAMED )) && [[ -x build/load_plan && -e $MODEL ]]; then
+  # Without --quant (LOAD_QUANT), the engine dequantises every tensor to bf16; where the KV pool is sized automatically
+  # (KV 0: the 32 and 64 GB classes), refuse a start that cannot fit and name the rows that do (build/load_plan, the
+  # run.sh plan table). With an explicit pool, mem_plan above fitted the start to the budget. A LOSSY row is never
+  # chosen for you.
+  if [[ -z ${LOAD_QUANT:-} && $KV == 0 ]] && (( NAMED )) && [[ -x build/load_plan && -e $MODEL ]]; then
     lp=$(build/load_plan "$MODEL" --machine this --agents $RUNNING 2>&1)
     fit=$(print -r -- "$lp" | awk '$1 == "bf16" { print $2 " " $7 }')  # weights GiB, fits (yes / NO)
     if [[ ${fit#* } == NO ]]; then

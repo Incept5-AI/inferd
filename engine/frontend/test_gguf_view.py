@@ -248,6 +248,10 @@ class Synthetic(unittest.TestCase):
         r = subprocess.run([sys.executable, "-I", gguf_view.__file__, bad, self.root], capture_output=True, text=True)
         self.assertEqual((r.returncode, r.stdout), (2, ""))
         self.assertIn("gguf_view: GGUF architecture 'llama'", r.stderr)
+        r = subprocess.run([sys.executable, "-I", gguf_view.__file__, "--facts", p], capture_output=True, text=True)
+        self.assertEqual((r.returncode, r.stdout), (0, "qwen35 64 4\n"))  # hidden, layers without the MTP block
+        r = subprocess.run([sys.executable, "-I", gguf_view.__file__, "--facts", bad], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 2)
 
 
 def _pairs():

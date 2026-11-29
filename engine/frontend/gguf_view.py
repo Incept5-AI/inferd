@@ -21,6 +21,7 @@ GGUF without a tokenizer or chat template and no --tokenizer, a tokenizer model 
 
 Standard library only (run.sh runs it with python -I). The file is untrusted: every length is checked against its size.
   python3 -I gguf_view.py FILE.gguf VIEW_ROOT [--tokenizer DIR] [--dry-run] [--quiet]   -> prints the view directory
+  python3 -I gguf_view.py --facts FILE.gguf   -> "qwen35 HIDDEN LAYERS" (run.sh's memory plan)
 """
 import hashlib
 import json
@@ -408,8 +409,23 @@ def build(path, root, tokenizer=None, log=None, dry=False):
     return view
 
 
+def facts(path):
+    """'qwen35 HIDDEN LAYERS' for run.sh's memory plan, after the same checks a start makes. Raises Refused."""
+    kv, ts = read_gguf(os.path.realpath(path))
+    arch = check(kv, ts, path)
+    a = arch + "."
+    return f"{arch} {kv[a + 'embedding_length']} {kv[a + 'block_count'] - kv.get(a + 'nextn_predict_layers', 0)}"
+
+
 def main(argv):
     import argparse
+    if argv[:1] == ["--facts"] and len(argv) == 2:
+        try:
+            print(facts(argv[1]))
+        except (Refused, KeyError) as e:
+            print(f"gguf_view: {e}", file=sys.stderr)
+            return 2
+        return 0
     p = argparse.ArgumentParser(description="Build the front end's view of a GGUF file (prints its directory).")
     p.add_argument("gguf")
     p.add_argument("root", help="where views are kept (run.sh: INFERD_CACHE/gguf)")
