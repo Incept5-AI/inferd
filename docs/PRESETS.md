@@ -10,8 +10,8 @@ the same under both.
 | Typical use | quality-sensitive work, evaluations, reproducibility | many agents on a memory-bound machine |
 
 **What `fast` adds, per model (Mac):** 8-bit KV and int8 queries in verify attention (all models; Gemma-4 keeps bf16
-KV because its measured cost was higher); Inkling 2 Mini also uses 8-bit copies of its output head for decode.
-<!-- RELEASE: list DeepSeek's fast item only if DeepSeek ships on the Mac (DS_REPLAY). -->
+KV because its measured cost was higher); Inkling 2 Mini also uses 8-bit copies of its output head for decode; DeepSeek V4.1 Flash on a Mac Studio uses
+bounded replay of its decoder window on long prompt ends.
 
 **What `fast` means on a Spark:** 8-bit KV and a bf16 recurrent state (27B and 35B, plus fp8 attention on the 27B);
 Flash-Next also an 8-bit output head; Inkling 8-bit attention and head copies. **DeepSeek V4.1 on Spark has one
