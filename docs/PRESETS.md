@@ -17,6 +17,9 @@ KV because its measured cost was higher); Inkling 2 Mini also uses 8-bit copies 
 Flash-Next also an 8-bit output head; Inkling 8-bit attention and head copies. **DeepSeek V4.1 on Spark has one
 preset** with exact-class kernels (bf16 activations, fp32 accumulation, no extra quantization).
 
+**On a Spark, for many concurrent Inkling agents, use `fast`** (about 2.3x exact at 64 agents); `exact` there trails
+vLLM from 8 agents.
+
 **Select it:** Mac `INFERD_PRESET=fast ./run.sh start ...` (`exact` is the default; `run.sh start --dry-run` prints
 what was resolved). Spark: see [SPARK.md](SPARK.md#presets).
 

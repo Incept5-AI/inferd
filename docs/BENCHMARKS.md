@@ -59,7 +59,8 @@ No competitor bar is shown because no engine we tested completed a run at these 
 
 On one DGX Spark, inferd's aggregate keeps rising to 64-128 agents because follow-up turns are served from its prefix
 cache. vLLM re-prefills or queues follow-ups; on the 27B and the 35B its totals stop rising or fall from 16-32 agents,
-and on Inkling inferd's release build is 38-61% ahead of vLLM nightly from 8 agents (vLLM measured 27 Nov, B). TensorFold comparisons on the Spark are in the fold-out.
+On Inkling (vLLM nightly measured 27 Nov, B), inferd's fast preset leads vLLM by 38-61% at every agent count;
+exact (the default) leads only at one agent (51 vs 37) and trails vLLM by 14-33% from 8 agents. TensorFold comparisons on the Spark are in the fold-out.
 
 **inferd, 16k follow-up turns, aggregate tok/s by number of agents** (DGX Spark, `conc.py`, 25-28 Nov)
 
@@ -138,7 +139,9 @@ First token at 64 agents x 16k: inferd 1.16 s (fast) / 1.48 s (exact), vLLM 21 s
 64k follow-ups, 1 / 8 / 16 agents (earlier builds, 26-27 Nov): 27B 42.8 / 124.6 / 192.4 vs vLLM 0.34 32.2 / 105.6 / 128.5; Inkling 36.8 / 115.3 / 148.4 vs vLLM nightly 39.9 / 93.7 /
 115.6.
 
-Where inferd trails: one Inkling agent at 64k (vLLM -8%; earlier build, 27 Nov),
+Where inferd trails: Inkling under the exact preset (the default) from 8 agents (vLLM nightly 14-33% ahead: 123 vs 106
+at 8, 174 vs 137 at 16, 246 vs 164 at 32, 305 vs 212 at 64; B, 27 Nov; the fast preset leads at every count), one
+Inkling agent at 64k (vLLM -8%; earlier build, 27 Nov),
 <!-- RELEASE: Flash-Next vs TensorFold on the Spark held until TensorFold 1.3.5's same-session rows land. -->
 and DeepSeek at 8 agents and below, where TensorFold's DSpark drafter pays and inferd has no DeepSeek drafter on the
 Spark yet (inferd leads from 16 agents). The competitors' first tokens reach 11-246 s
