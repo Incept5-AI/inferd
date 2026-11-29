@@ -1,0 +1,69 @@
+#!/bin/bash
+# package.sh VERSION: the DGX Spark binary release, run on a Spark (GB10, aarch64) from spark/.
+#   -> release/inferd-VERSION-spark-cuda13-arm64.tar.gz and its .sha256, unpacking to inferd-VERSION-spark/ with the
+#      same relative layout as this tree, so engine/run.sh runs unchanged from the unpacked directory:
+#        engine/build/{inferd,fn_inferd,ink_inferd,q36_inferd,ds_inferd,emb_inferd}   the servers
+#        engine/build/{check,fn_check,ink_check,q36_check,ds_check,emb_check,sampler_test}   the gate tools
+#        engine/{run.sh,stop.sh,run_ep1.sh,run_ds1.sh,run_emb.sh,stop_emb.sh}, engine/frontend/
+#        data/fn_draft_vocab48k.txt, tools/{ds_meta.py,vision_test.py}
+#        third_party/nccl/{lib/libnccl.so.2,LICENSE.txt}   (fn_inferd / ds_inferd / *_check link it)
+#        LICENSE, NOTICE, README.md, BUILD-INFO
+#      No sources (.cu/.cuh/.h), no CUTLASS (header-only, compiled in).
+# Needs: ./fetch_deps.sh and ./engine/build.sh <all targets> first (SKIP_BUILD=1 packages the existing build), patchelf
+# (the build's RUNPATH to NCCL is absolute; it is rewritten to $ORIGIN-relative here).
+set -euo pipefail
+cd "$(dirname "$0")"   # spark/
+die() { echo "package.sh: $*" >&2; exit 1; }
+VER=${1:-}; [[ $VER =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$ ]] || die "usage: ./package.sh VERSION"
+[ "$(uname -m)" = aarch64 ] || die "run on a DGX Spark (aarch64)"
+SERVERS="inferd fn_inferd ink_inferd q36_inferd ds_inferd emb_inferd"
+TOOLS="check fn_check ink_check q36_check ds_check emb_check sampler_test"
+command -v patchelf >/dev/null || die "patchelf is missing (sudo apt install patchelf)"
+[ -f third_party/nccl/lib/libnccl.so.2 ] || die "third_party/nccl missing: ./fetch_deps.sh"
+if [ -z "${SKIP_BUILD:-}" ]; then (cd engine && ./build.sh $SERVERS $TOOLS) || die "build failed"; fi
+for b in $SERVERS $TOOLS; do [ -x engine/build/$b ] || die "engine/build/$b missing"; done
+
+NAME=inferd-$VER-spark-cuda13-arm64
+OUT=${OUT:-$PWD/release}; mkdir -p "$OUT"; [ ! -e "$OUT/$NAME.tar.gz" ] || die "$OUT/$NAME.tar.gz exists"
+STAGE=$(mktemp -d); trap 'rm -rf "$STAGE"' EXIT
+D=$STAGE/inferd-$VER-spark
+mkdir -p $D/engine/build $D/engine/frontend $D/data $D/tools $D/third_party/nccl/lib
+for b in $SERVERS $TOOLS; do
+  cp -p engine/build/$b $D/engine/build/
+  if readelf -d $D/engine/build/$b | grep -q libnccl; then
+    patchelf --set-rpath '$ORIGIN/../../third_party/nccl/lib' $D/engine/build/$b
+  fi
+done
+cp -p engine/run.sh engine/stop.sh engine/run_ep1.sh engine/run_ds1.sh engine/run_emb.sh engine/stop_emb.sh $D/engine/
+(cd engine && find frontend -name '*.py' -not -path '*/__pycache__/*' | cpio -pdm --quiet $D/engine)
+cp -p data/fn_draft_vocab48k.txt $D/data/
+cp -p tools/ds_meta.py tools/vision_test.py $D/tools/
+cp -p third_party/nccl/lib/libnccl.so.2 $D/third_party/nccl/lib/
+cp -p third_party/nccl/LICENSE.txt $D/third_party/nccl/ 2>/dev/null || die "third_party/nccl/LICENSE.txt missing (fetch_deps.sh)"
+cp -p ../LICENSE ../NOTICE $D/
+cp -p ../docs/SPARK.md $D/README.md 2>/dev/null || die "docs/SPARK.md missing"
+commit=$(git rev-parse HEAD 2>/dev/null || echo unknown)
+dirty=$(git status --porcelain --untracked-files=no 2>/dev/null | wc -l | tr -d ' ')
+{
+  echo "version $VER"; echo "commit $commit"; echo "modified_files $dirty"
+  echo "cuda $(nvcc --version | sed -n 's/.*release \([0-9.]*\).*/\1/p')"; echo "arch sm_121a"
+  echo "driver $(nvidia-smi --query-gpu=driver_version --format=csv,noheader | head -1)"
+  echo "cutlass $(git -C third_party/cutlass rev-parse --short HEAD 2>/dev/null || echo unknown)"
+  echo "nccl $(grep -E '^#define NCCL_(MAJOR|MINOR|PATCH) ' third_party/nccl/include/nccl.h | awk '{print $3}' | paste -sd. -)"
+  echo "frontend_image vllm/vllm-openai:v0.32.0"
+  echo "built_at $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  for b in $SERVERS; do echo "sha256 $b $(sha256sum < engine/build/$b | cut -d' ' -f1)"; done
+} > $D/BUILD-INFO
+
+# Self-containment: no sources, NCCL resolves from the tarball, nothing points back at this checkout
+srcs=$(find $D -name '*.cu' -o -name '*.cuh' -o -name '*.h' -o -name '*.cpp' | head -1)
+[ -z "$srcs" ] || die "sources in the staging directory: $srcs"
+for b in fn_inferd ds_inferd; do
+  r=$(env -i PATH=/usr/bin:/bin ldd $D/engine/build/$b | awk '/libnccl/ {print $3}')
+  [[ $r == $D/* ]] || die "$b resolves libnccl to '$r', not the tarball's copy"
+done
+! grep -rIl "$PWD" $D >/dev/null || die "a staged file names this checkout's path"
+
+(cd $STAGE && tar --owner=0 --group=0 -czf "$OUT/$NAME.tar.gz" inferd-$VER-spark) || die "tar failed"
+(cd "$OUT" && sha256sum $NAME.tar.gz > $NAME.tar.gz.sha256)
+echo "package.sh: $OUT/$NAME.tar.gz ($(du -h "$OUT/$NAME.tar.gz" | cut -f1))"

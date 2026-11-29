@@ -14,3 +14,4 @@ spark/third_party/
 spark/run/
 spark/logs/
 spark/data/ds_meta.bin
+spark/release/
