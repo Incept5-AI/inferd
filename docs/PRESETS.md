@@ -20,6 +20,10 @@ preset** with exact-class kernels (bf16 activations, fp32 accumulation, no extra
 **Select it:** Mac `INFERD_PRESET=fast ./run.sh start ...` (`exact` is the default; `run.sh start --dry-run` prints
 what was resolved). Spark: see [SPARK.md](SPARK.md#presets).
 
+**`legacy`** (Mac): the 0.4.x settings (8-bit KV, int8 activations and the other pre-preset defaults), kept selectable
+with `INFERD_PRESET=legacy` so earlier measurements can be reproduced; some benchmark rows were measured with it and
+say so.
+
 **Not in any preset** (opt-in by name, with a stated cost): load-time quantisation (`--quant a8|a4`, see
 [LOADING.md](LOADING.md)), 4-bit KV (`KV4=1`), int8 activations (`W4A8=1`), the Neural Engine prefill split
 (`INFERD_PRESET=ane`, experimental). `engine/docs/KNOBS.md` lists every setting, its default under each preset and
