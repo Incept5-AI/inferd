@@ -28,6 +28,10 @@
   `--quant`. A GGUF's MTP layer is not used. A GGUF start is text only (an `mmproj` file is not read; images need the MLX
   or Hugging Face checkpoint) and renders the GGUF's own chat template, which can differ from the Hugging Face release's
   (LOADING.md). Split GGUFs (`-00001-of-0000N`) must be merged into one file first.
+- A GGUF served at bf16 (no `--quant`) on a Mac Studio with run.sh's default sizing (about 130 GiB of KV) is very slow
+  in 0.5.1: the 27B Q8_0 took about 2 minutes to warm up and 9 minutes for 58 tokens, where the MLX bf16 folder at the
+  same allocation takes seconds (cause under investigation). Start it with `--quant a8`, or with a smaller pool
+  (`--kv 40`: 8 s for the same request).
 - `--quant a8|a4` runs without a DFlash2 drafter (run.sh drops a drafter it found and refuses `--draft` with `--quant`):
   `--quant` would convert the drafter's weights too, and its load fails.
 - No audio-capable model is servable in 0.5.0 (the `input_audio` format is parsed and refused cleanly); Gemma-4 images are
