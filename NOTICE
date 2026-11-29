@@ -40,3 +40,10 @@ is copied. The MIT licence text is in llama.cpp's LICENSE.
 
 Benchmark results in docs/, results/ and reports/ include third-party measurements and published figures; each is
 attributed where it appears. Model weights are not distributed with this repository and carry their own licences.
+
+Spark (CUDA) engine, spark/:
+The EXL3 format reader (spark/engine/src/ds_exl3.h, ds_exl3.cu) is an independent implementation of the EXL3
+quantization format, written using exllamav3 (https://github.com/turboderp-org/exllamav3, MIT License) and TensorFold's
+EXL3 format reader (Apache License 2.0) as references; no code is copied from either.
+spark/fetch_deps.sh downloads, and the Spark binary release bundles, NVIDIA CUTLASS (BSD 3-Clause License, header-only,
+used at build time) and NCCL 2.30.7 (BSD 3-Clause License; libnccl.so.2 and its LICENSE.txt in third_party/nccl).

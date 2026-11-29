@@ -7,3 +7,10 @@ publish/
 engine/gate-*.log
 
 CLAUDE.md
+
+# Spark (CUDA) engine
+spark/engine/build/
+spark/third_party/
+spark/run/
+spark/logs/
+spark/data/ds_meta.bin
