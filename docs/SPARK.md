@@ -39,6 +39,15 @@ QUANT=q8 ./run_emb.sh Qwen/Qwen3-Embedding-4B 8302 && ./stop_emb.sh   # embeddin
 
 Logs go to `logs/inferd.log` and `logs/serve.log`.
 
+**Qwen3.8-27B from Qwen's block-FP8 release** (instead of the NVFP4 checkpoint): convert once (~6 min, 27.1 GiB),
+which needs both `Qwen/Qwen3.8-27B-FP8` and `unsloth/Qwen3.8-27B-NVFP4` at revision 16b6615 in the HF cache:
+
+```bash
+docker run --rm --gpus all --ipc=host -v ~/.cache/huggingface:/hf -v $PWD/..:/w --entrypoint python3 \
+  vllm/vllm-openai:v0.32.0 /w/tools/conv_fp8pc.py /hf/converted/qwen3.8-27b-fp8-pc
+SNAP=~/.cache/huggingface/converted/qwen3.8-27b-fp8-pc ./run.sh
+```
+
 ### Two Sparks
 
 - **Flash-Next, expert parallel:** on the second box `EP_ADDR=<first box's fabric IP> ./run_ep1.sh`, then on the first

@@ -37,5 +37,9 @@ separate, lighter-tested path (see [MACHINES.md](MACHINES.md)).
 | **DeepSeek V4.1 Flash** | `ds` | `Mia-AiLab/DeepSeek-V4.1-Flash-1017-EXL3-EAQ-v1-2.9-bpw` (+ the release checkpoint for its config and Engram tables) | none | 2 (tensor parallel) |
 | **Qwen3 Embedding** 0.6B / 4B / 8B | `run_emb.sh` | the HF repos, served bf16 / 8-bit / 4-bit | n/a | 1 |
 
-Spark checkpoints are HF safetensors in NVFP4 / FP8 / MXFP8 (EXL3 for DeepSeek). GGUF is Mac-only. Images on the
+Spark checkpoints load natively as HF safetensors in their quantized formats (NVFP4, per-channel FP8, MXFP8: the
+27B, Flash-Next, Inkling, the 35B), plus EXL3 for DeepSeek. Qwen3.8-27B from Qwen's block-FP8 release: convert once
+with `tools/conv_fp8pc.py` (needs both `Qwen/Qwen3.8-27B-FP8` and `unsloth/Qwen3.8-27B-NVFP4` at revision 16b6615 in
+the HF cache; ~6 min; 27.1 GiB output; NLL prose 1.9528 vs NVFP4 1.9599, code 0.8561 vs 0.8555). GGUF on the Spark is
+planned, not in this release. Images on the
 Spark: the 27B, Flash-Next and Inkling with `VISION=1`. Details: [SPARK.md](SPARK.md).

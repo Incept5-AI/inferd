@@ -8,8 +8,10 @@
 | **Hugging Face bf16** (the upstream release, safetensors) | names and the small value transforms MLX's own conversion applies (norm offsets, conv shapes) are applied while loading; no conversion step on disk | yes: the same values an MLX bf16 conversion holds |
 | **GGUF** (llama.cpp, `qwen35` architecture: Qwen3.5 / 3.6 / 3.8 dense) | the llama.cpp conversion is undone tensor by tensor (names, head order, norms, conv shapes, config from the GGUF metadata); quantised blocks are dequantised (F32, F16, BF16, Q8_0, Q4_0, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS, IQ3_S) and served at bf16, or re-quantised with `--quant` | the model the GGUF holds, at bf16 |
 
-<!-- RELEASE: confirm which families the HF-bf16 loader covers beyond Qwen dense, and whether the GGUF MTP layer is
-     ever served (today: not served). -->
+Start-up for a converted load is pipelined: the 27B UD-Q4_K_M GGUF reaches a loaded model in about 6 s on an M5 Pro
+Mac mini with `--quant a4` or `a8`. On the DGX Spark, see [SPARK.md](SPARK.md) (quantized HF formats natively; GGUF
+planned).
+<!-- RELEASE: confirm which families the HF-bf16 loader covers beyond Qwen dense. -->
 
 ## --quant: quantise at load
 
