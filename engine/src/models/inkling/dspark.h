@@ -26,6 +26,7 @@
 #include "model.h"
 #include "dspark_args.h"
 #include "dvocab.h"
+#include "drafter.h"
 
 // Cost-priced depth (IDEAS #10, the DeepSeek lane's DsDepth): k in [0, K] maximising E(k) / T(k), E(k) = 1 +
 // sum_{j<=k} prod_{i<=j} a_i (a_i = acceptance of draft i given drafts 1..i-1 were; Beta(3,1) prior, forgetting),
@@ -168,7 +169,7 @@ struct InkJoint {
   }
 };
 
-struct InkDraft {
+struct InkDraft : InkDrafter {
   Inkling& m;
   Gpu& g;
   static constexpr int NL = 3;
@@ -319,7 +320,8 @@ struct InkDraft {
   }
   // Prefix-cache snapshots carry the drafter's context: the slot's K / V rings, tags and Markov ring (a resumed
   // follow-up turn then drafts from the same context rows a cold prefill would have written).
-  void save_slot(int s, std::vector<char>& out) const {
+  const char* name() const override { return "DSpark"; }
+  void save_slot(int s, std::vector<char>& out) const override {
     const size_t kv = (size_t)NL * Hkv * cap * Dh * 2, tg = (size_t)cap * 4, mk = (size_t)cap * m.cfg.D * 2;
     out.resize(2 * kv + tg + mk);
     memcpy(out.data(), RK.ptr<char>() + s * kv, kv);
@@ -327,7 +329,7 @@ struct InkDraft {
     memcpy(out.data() + 2 * kv, tag.ptr<char>() + s * tg, tg);
     memcpy(out.data() + 2 * kv + tg, mkr.ptr<char>() + s * mk, mk);
   }
-  void load_slot(int s, const std::vector<char>& in) {
+  void load_slot(int s, const std::vector<char>& in) override {
     const size_t kv = (size_t)NL * Hkv * cap * Dh * 2, tg = (size_t)cap * 4, mk = (size_t)cap * m.cfg.D * 2;
     if (in.size() != 2 * kv + tg + mk) { reset_slot(s); return; }
     memcpy(RK.ptr<char>() + s * kv, in.data(), kv);
@@ -335,7 +337,7 @@ struct InkDraft {
     memcpy(tag.ptr<char>() + s * tg, in.data() + 2 * kv, tg);
     memcpy(mkr.ptr<char>() + s * mk, in.data() + 2 * kv + tg, mk);
   }
-  void reset_slot(int s) {
+  void reset_slot(int s) override {
     int* t = tag.ptr<int>() + (size_t)s * cap;
     for (int i = 0; i < cap; i++) t[i] = -1;
   }
@@ -363,7 +365,7 @@ struct InkDraft {
   // One draft block per sequence b: anchor token a[b] at position p[b] (= the number of committed context rows; the
   // target steps so far wrote their context), cache slot sl[b]. k proposal steps (<= W - 1); out[b] gets k tokens.
   void draft(const std::vector<int>& a, const std::vector<int>& p, const std::vector<int>& sl, int k,
-             std::vector<std::vector<int>>& out) {
+             std::vector<std::vector<int>>& out) override {
     const int B = (int)a.size(), R = B * W, D = m.cfg.D, Vu = m.cfg.Vu, qkvw = (H + 2 * Hkv) * Dh;
     if (B > max_b) { fprintf(stderr, "inkling dspark: %d sequences > max %d\n", B, max_b); exit(1); }
     k = std::min(k, W - 1);

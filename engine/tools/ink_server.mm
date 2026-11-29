@@ -10,6 +10,8 @@
 // INK_DSPARK=1: drafted decoding with the checkpoint's DSpark drafter (src/models/inkling/dspark.h) for greedy
 // requests; cost-priced depth per request (INK_DSPARK_K = max drafts, default 7); a step verifies at most 8 rows
 // (INK_SPEC_ROWS), where every verify row is computed as a one-row decode is: drafted output == plain output.
+// INK_DFLASH=<dir> (lane inkdf2, 29 Nov, opt-in): the same drafted rounds with Inco AI's DFlash2 draft for Inkling
+// (incoai/Inkling-2-Mini-DFlash2; src/models/inkling/dflash.h) in place of DSpark; verification is unchanged.
 #include <chrono>
 #include <condition_variable>
 #include <deque>
@@ -31,6 +33,7 @@
 #include "../src/ops/linear.h"
 #include "../src/models/inkling/model.h"
 #include "../src/models/inkling/dspark.h"
+#include "../src/models/inkling/dflash.h"
 
 static double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
@@ -89,7 +92,9 @@ int main(int argc, char** argv) {
     double t0 = now();
     Checkpoint ck(argv[1]);
     const int cap = (max_ctx + 255) / 256 * 256;
-    const bool dspark = knob::on(KN::INK_DSPARK, false);
+    const char* dflash_dir = knob::raw(KN::INK_DFLASH);
+    const bool dflash = dflash_dir && *dflash_dir;
+    const bool dspark = dflash || knob::on(KN::INK_DSPARK, false);  // dspark: drafted rounds on (either drafter)
     const bool spec_sampled = knob::on(KN::INK_SPEC_SAMPLED, false);
     const int KM = std::min(7, knob::i(KN::INK_DSPARK_K, 7));
     // Rows kept free at the context end (srv::at_context_end): a drafted round writes up to KM rows past the next token;
@@ -132,14 +137,23 @@ int main(int argc, char** argv) {
     const int ring_reply = knob::i(KN::INK_RING_REPLY, 1024);
     Inkling m(g, ck, pf_rows + max_running + spec_rows, max_running, nslot, cap, max_running + spec_rows, ring_reply + 16);
     if (trace_exp) m.idx_dump = m.c.scratch((size_t)m.cfg.napps() * (pf_rows + max_running + spec_rows) * m.cfg.K * 4);
-    std::unique_ptr<InkDraft> dr;
-    if (dspark) {
-      dr.reset(new InkDraft(m, max_running));
-      dr->load(ck);
-      dr->attach();
+    std::unique_ptr<InkDrafter> dr;
+    if (dflash) {
+      static Checkpoint dck{std::string(dflash_dir)};
+      auto* d = new InkDFlash(m, max_running);
+      d->load(dck);
+      d->attach();
+      dr.reset(d);
+    } else if (dspark) {
+      auto* d = new InkDraft(m, max_running);
+      d->load(ck);
+      d->attach();
+      dr.reset(d);
+    }
+    if (dr) {
       m.enable_tape(spec_rows);
-      fprintf(stderr, "ink_server: DSpark drafter on (max %d drafts, %d verify rows per step, %s depth, max %d decoding)\n",
-              KM, spec_rows, joint_on ? "joint" : "per-request", spec_maxb);
+      fprintf(stderr, "ink_server: %s drafter on (max %d drafts, %d verify rows per step, %s depth, max %d decoding)\n",
+              dr->name(), KM, spec_rows, joint_on ? "joint" : "per-request", spec_maxb);
     }
     fprintf(stderr, "ink_server: loaded in %.0f s; %d slots x %d tokens, max_running %d, %d prefill rows a step, rings %d rows; %.1f GiB allocated (budget %.1f)\n",
             now() - t0, nslot, cap, max_running, pf_rows, m.ring_cap, g.dev.currentAllocatedSize / 1073741824.0,

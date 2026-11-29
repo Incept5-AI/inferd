@@ -15,12 +15,14 @@
 //                                                 decoded greedily together, plain and with the DSpark drafter (K
 //                                                 drafts per round, 0 = cost-priced depth); every emitted token and the
 //                                                 logits row behind it must be byte-identical. B (K + 1) <= 8.
+//                                                 INK_DFLASH=<dir>: the DFlash2 draft instead of DSpark (lane inkdf2).
 // Env: INK_MAX_TOKENS (step rows, default 1024), INK_MAX_CTX (default 8192 + 512).
 #include <chrono>
 #include <cstdio>
 #include "../src/ops/linear.h"
 #include "../src/models/inkling/model.h"
 #include "../src/models/inkling/dspark.h"
+#include "../src/models/inkling/dflash.h"
 
 static double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
@@ -535,8 +537,23 @@ int main(int argc, char** argv) {
     const int KM = Kfix > 0 ? Kfix : 7;
     if (B > (int)seqs.size() || B * (KM + 1) > 8) { fprintf(stderr, "spec: need B <= sequences and B (K + 1) <= 8\n"); return 1; }
     Inkling m(g, ck, max_tokens, B, B, P + NG + 64, B * 8);
-    InkDraft dr(m, B);
-    dr.load(ck);
+    const char* dfdir = knob::raw(KN::INK_DFLASH);
+    std::unique_ptr<Checkpoint> dck;
+    std::unique_ptr<InkDrafter> drp;
+    std::function<void()> attach;
+    if (dfdir && *dfdir) {
+      dck.reset(new Checkpoint(std::string(dfdir)));
+      auto* d = new InkDFlash(m, B);
+      d->load(*dck);
+      attach = [d] { d->attach(); };
+      drp.reset(d);
+    } else {
+      auto* d = new InkDraft(m, B);
+      d->load(ck);
+      attach = [d] { d->attach(); };
+      drp.reset(d);
+    }
+    InkDrafter& dr = *drp;
     m.enable_tape(B * 8);
     const int Vu = m.cfg.Vu;
     auto hash = [&](const float* l) { uint64_t h = 1469598103934665603ull; const uint8_t* p = (const uint8_t*)l;
@@ -572,7 +589,7 @@ int main(int argc, char** argv) {
       }
     }
     const double tplain = now() - t0;
-    dr.attach();
+    attach();
     for (int b = 0; b < B; b++) { nxt[b] = prefill(b); pos[b] = P; }
     std::vector<InkDepth> dep(B);
     std::vector<std::vector<int>> drafts;

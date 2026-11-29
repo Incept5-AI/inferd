@@ -161,7 +161,9 @@ xcrun metal -std=metal4.0 -O3 -I third_party/mlx -c kernels/model/inkling_head.m
 # INK_TU (opt-in): the routed experts of row-class steps on the tensor units with exact weights. inkling_tu.metal includes
 # omg_gather.metal and replaces omg_gather.air in this metallib only (same source and flags for the omg_* kernels).
 xcrun metal -std=metal4.0 -O3 -I third_party/mlx -c kernels/model/inkling_tu.metal -o build/inkling_tu.air
-xcrun metallib build/inkling.air build/inkling_head.air build/inkling_gqmv.air build/inkling_dspark.air build/mlx_gemm.air build/mlx_fpq.air build/mlx_fpq_nax.air build/moe.air build/inkling_tu.air -o build/inkling.metallib
+# INK_DFLASH (opt-in, lane inkdf2): the DFlash2 draft's few bf16 helpers, and spec.metal (built above, unchanged) for its layers
+xcrun metal -std=metal4.0 -O3 "${EXACT[@]}" -c kernels/model/inkling_dflash.metal -o build/inkling_dflash.air
+xcrun metallib build/inkling.air build/inkling_head.air build/inkling_gqmv.air build/inkling_dspark.air build/mlx_gemm.air build/mlx_fpq.air build/mlx_fpq_nax.air build/moe.air build/inkling_tu.air build/inkling_dflash.air build/spec.air -o build/inkling.metallib
 clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framework IOKit -framework IOSurface tools/ink_test.mm -o build/ink_test
 clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framework IOKit -framework IOSurface tools/ink_server.mm -o build/ink_server
 gate/tools/build.sh  # the gate harness tools: qdump, inv_dump, spec_gtest (refactor P3/P4)
