@@ -88,7 +88,7 @@ SNAP=~/.cache/huggingface/hub/models--Qwen--Qwen3.8-27B-FP8/snapshots/<rev> ./ru
 |---|---|---|---|
 | HF block FP8 (e4m3 + 128x128 scales, sharded) | `Qwen/Qwen3.8-27B-FP8` | per-channel FP8 linears, byte-identical to `tools/conv_fp8pc.py`'s output | supported (27B) |
 | GGUF, llama.cpp `qwen35`: Q8_0, Q4_K (incl. UD-Q4_K_M) | `unsloth/Qwen3.8-27B-GGUF` | per-channel FP8 linears (or NVFP4 MLPs with `CONV_MLP=nvfp4`) | supported (27B) |
-| HF bf16 / f16 / f32 | `Qwen/Qwen3.8-27B` | per-channel FP8 linears (one FP8 rounding) | <!-- RELEASE: status? --> |
+| HF bf16 / f16 / f32 | `Qwen/Qwen3.8-27B` | per-channel FP8 linears (one FP8 rounding) | (status to confirm) |
 | GGUF `qwen35moe` (Q8_0) or Qwen's block-FP8 directory | Qwen3.6-35B-A3B, `MODEL=q36` | FP8 expert path | experimental |
 
 GGUF types read: F32, F16, BF16, Q8_0, Q4_0, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS, IQ3_S (each bit-identical to
@@ -115,7 +115,7 @@ NLL 1.944 / 0.848):
   checkpoint of the same model through `KV_SCALES`.
 - Qwen3.6-35B-A3B (experimental): a Q8_0 GGUF loads in ~34 s, Qwen's block-FP8 directory in ~70 s; a Q8_0 server
   handled 8 concurrent agents at ~196 tok/s aggregate (4k follow-ups, drafter off).
-<!-- RELEASE: Inkling 2 Mini row only if its loader lands. -->
+(RELEASE: Inkling 2 Mini row only if its loader lands.)
 -->
 
 ## Presets
