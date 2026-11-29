@@ -610,6 +610,12 @@ chmod +x $E/build/load_plan
 VR=$HOME/Library/Caches/inferd/gguf
 out=$(INFERD_RAM_GB=64 $R start --model $GG --port $P1 --draft none --dry-run 2>&1); rc=$?
 check "GGUF dry run: exits 0, the engine gets the file" eval '(( rc == 0 )) && [[ $(line "engine    ") == *" ./build/inferd $GG $SOCK1 16 1024 0 30 147456" ]]'
+check "GGUF dry run: RESIDENCY=1 for the engine (compressible dequantised weights)" eval '[[ $(line "engine    ") == *" RESIDENCY=1 "* ]]'
+out=$(RESIDENCY=0 INFERD_RAM_GB=64 $R start --model $GG --port $P1 --draft none --dry-run 2>&1)
+check "... RESIDENCY from the environment wins" eval '[[ $(line "engine    ") == *" RESIDENCY=0 "* ]]'
+out=$(INFERD_RAM_GB=64 $R start --model 27b --port $P1 --dry-run 2>&1)
+check "... and a checkpoint directory's line is unchanged (no RESIDENCY)" eval '[[ $(line "engine    ") != *RESIDENCY* ]]'
+out=$(INFERD_RAM_GB=64 $R start --model $GG --port $P1 --draft none --dry-run 2>&1); rc=$?
 check "GGUF dry run: the front end gets the view directory, which is not written" eval '[[ $(line "front end ") == "$T/venv/bin/python -I frontend/serve.py --model $VR/"*"/Tiny-Q4_K_M --socket $SOCK1"* ]] && has "GGUF view (dry run, not written)" && has "text only" && [[ ! -e $VR ]]'
 out=$(FAKE_FIT=NO INFERD_RAM_GB=64 $R start --model $GG --port $P1 --draft none --dry-run 2>&1); rc=$?
 check "GGUF whose bf16 does not fit, dry run: a warning naming the rows that fit" eval '(( rc == 0 )) && has "warning (dry run): the bf16 dequantisation of $GG (50.1 GiB) does not fit" && has "start with --quant a4 (LOSSY"'

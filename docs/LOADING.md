@@ -25,8 +25,9 @@ Since 0.5.1, `run.sh start` serves a llama.cpp GGUF file directly:
 - **Memory:** the engine dequantises the GGUF at load. Without `--quant` it serves bf16 (a 27B needs about 50 GiB); when
   that does not fit the Mac's GPU budget, `run.sh start` stops and names the `--quant` rows that do fit (`a8` is the
   closer: on the 27B UD-Q4_K_M it matches llama.cpp's own logits to a KL of about 0.0007; `a4` adds a second 4-bit
-  rounding). `--quant` is never chosen for you. On a Mac Studio, use `--quant a8` (or a smaller `--kv`) for a GGUF too:
-  at bf16 under the default sizing a GGUF start is very slow in 0.5.1 ([LIMITS.md](LIMITS.md)).
+  rounding). `--quant` is never chosen for you.
+  A GGUF start runs with `RESIDENCY=1` (every buffer in a Metal residency set) unless you set it: weights dequantised
+  from a GGUF compress well, and on a nearly full Mac macOS otherwise compressed and decompressed them on every step.
 - **Tokenizer and chat template:** taken from the GGUF's own metadata (`tokenizer.ggml.*`, `tokenizer.chat_template`):
   the front end builds a small folder from them in `~/Library/Caches/inferd/gguf` (`INFERD_CACHE`) on the first start
   and reuses it while the file is unchanged. For Qwen3.8-27B, Qwen3.5-9B and Qwen3.5-4B GGUFs the token ids equal the

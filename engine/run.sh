@@ -671,6 +671,11 @@ if (( GGUF )); then
   [[ -n ${o_tok:-} ]] && gv+=(--tokenizer "$o_tok")
   (( DRY )) && gv+=(--dry-run)
   FEMODEL=$("${gv[@]}") || die "cannot serve $GGUF_SRC (frontend/gguf_view.py, above)"
+  # RESIDENCY=1 (an MTLResidencySet over every buffer) for every GGUF start unless set: weights dequantised from a GGUF
+  # compress well, and near a full machine macOS compressed them whenever Metal unwired a buffer and decompressed them
+  # on every step (lane gguf051, studio-256, 27B Q8_0 at bf16, 219.4 of 224.0 GiB: ~3.5M compressions / 5 s, warm-up
+  # 126 s, 58 tokens in 524 s; with RESIDENCY=1 2.3 s and 10 s). Same bits; real bf16 weights do not compress.
+  [[ -n ${RESIDENCY:-} ]] || export RESIDENCY=1
   # Without --quant (LOAD_QUANT), the engine dequantises every tensor to bf16; where the KV pool is sized automatically
   # (KV 0: the 32 and 64 GB classes), refuse a start that cannot fit and name the rows that do (build/load_plan, the
   # run.sh plan table). With an explicit pool, mem_plan above fitted the start to the budget. A LOSSY row is never
@@ -724,6 +729,7 @@ if (( NAMED )); then  # what a named start resolved to, for the dry run and the 
   [[ $mtp != 0 ]] && drafter="the checkpoint's MTP head (MTP=$mtp)"
   env_line="INFERD_HOME=${(q-)PWD} DRAFT=${(q-)DRAFT}"
   [[ -n ${MTP:-} ]] && env_line+=" MTP=$MTP"
+  (( GGUF )) && env_line+=" RESIDENCY=$RESIDENCY"
   [[ -n ${SPILL_DIR:-} ]] && env_line+=" SPILL_DIR=${(q-)SPILL_DIR} SPILL_GIB=${SPILL_GIB:-64}"
 fi
 if (( DRY )); then  # print what a start would run, and start nothing
