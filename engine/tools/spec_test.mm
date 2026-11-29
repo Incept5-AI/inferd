@@ -106,7 +106,7 @@ int main(int argc, char** argv) {
   if (argc < 5) { fprintf(stderr, "usage: spec_test <target> <draft> <tokens.txt> <n_gen> [B]\n"); return 1; }
   @autoreleasepool {
     Gpu g("build/core.metallib");
-    Checkpoint tck(argv[1]), dck(argv[2]);
+    Checkpoint tck(argv[1]), dck(argv[2], formats::NameMap::mlx(), 0);  // drafter: never LOAD_QUANT
     std::ifstream f(argv[3]);
     int B0, T;
     if (!tok_header(f, argv[3], B0, T)) return 1;

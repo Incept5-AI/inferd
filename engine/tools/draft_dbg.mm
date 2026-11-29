@@ -12,7 +12,7 @@ int main(int argc, char** argv) {
   knob::init(argc, argv, "draft_dbg");  // the preset layer (exact by default; --preset fast | legacy), like decode_test
   @autoreleasepool {
     Gpu g("build/core.metallib");
-    Checkpoint tck(argv[1]), dck(argv[2]);
+    Checkpoint tck(argv[1]), dck(argv[2], formats::NameMap::mlx(), 0);  // drafter: never LOAD_QUANT
     std::ifstream f(argv[3]); int B0, T;
     if (!tok_header(f, argv[3], B0, T)) return 1;
     std::vector<int> pr(T); if (!tok_ids(f, argv[3], pr)) return 1;

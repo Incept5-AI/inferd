@@ -33,7 +33,7 @@ inline std::unique_ptr<Drafter> make_drafter(Gpu& g, Model& m, int max_running) 
     return nullptr;
   }
   if (!(knob::raw(KN::DRAFT) && *knob::raw(KN::DRAFT))) return nullptr;
-  static Checkpoint dck(knob::raw(KN::DRAFT));
+  static Checkpoint dck(knob::raw(KN::DRAFT), formats::NameMap::mlx(), 0);  // never LOAD_QUANT: see Checkpoint
   // Verify rows the block policy can plan in a step: sizes the drafter's block scratch, the logits and the GDN
   // tapes (SPEC_ROWS overrides; 0 = the old sizing, every sequence at block 16 and tapes for every step row).
   const core::SpecSizing sz = core::SpecSizing::for_server(max_running, DFlash2::env_block(m.info().moe ? 8 : kMaxBlock));

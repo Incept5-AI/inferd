@@ -31,20 +31,22 @@ struct Checkpoint {
   std::map<std::string, TensorInfo>& t;
   json::Value& config;
 
-  explicit Checkpoint(const std::string& d, const formats::NameMap& m = formats::NameMap::mlx())
-      : src(open(d, m)), dir(src->dir), nocache(src->nocache), t(src->t), config(src->cfg) {}
+  // quant: the LOAD_QUANT bits for this checkpoint; -1 (default) = the knob. The DFlash2 drafter passes 0: it
+  // quantises its own bf16 linears (load_qlinear_bf16_q8), so LOAD_QUANT on it failed the load (lane gguf051).
+  explicit Checkpoint(const std::string& d, const formats::NameMap& m = formats::NameMap::mlx(), int quant = -1)
+      : src(open(d, m, quant)), dir(src->dir), nocache(src->nocache), t(src->t), config(src->cfg) {}
   // The source for a directory: the safetensors index as it is (today's path: an MLX checkpoint and no LOAD_QUANT),
   // or a ConvertedSource over it for an HF-named checkpoint (names + sanitize, exact) and / or LOAD_QUANT (lossy).
-  static std::unique_ptr<formats::TensorSource> open(const std::string& d, const formats::NameMap& m) {
+  static std::unique_ptr<formats::TensorSource> open(const std::string& d, const formats::NameMap& m, int quant = -1) {
+    const int qb = quant >= 0 ? quant : knob::i(KN::LOAD_QUANT);
     // A .gguf file (llama.cpp): the qwen35 architecture, every tensor dequantised to bf16 (GgufQwen35Source), then
     // LOAD_QUANT's MLX re-quantisation on top when set (the default for machines where bf16 does not fit: load_plan).
     if (d.size() > 5 && d.compare(d.size() - 5, 5, ".gguf") == 0) {
       auto gq = std::make_unique<formats::GgufQwen35Source>(std::make_unique<formats::GgufSource>(d));
       return finish_conv(std::make_unique<formats::ConvertedSource>(std::move(gq), formats::NameMap::mlx(), formats::Sanitize::none(),
-                                                                     knob::i(KN::LOAD_QUANT), 64), d, true);
+                                                                     qb, 64), d, true);
     }
     auto s = std::make_unique<formats::SafetensorsSource>(d, m);
-    const int qb = knob::i(KN::LOAD_QUANT);
     const bool hf = m.identity() && s->t.count("model.language_model.embed_tokens.weight");
     if (!qb && !hf) return s;
     if (qb) {  // LOAD_QUANT feeds the Qwen3.5-family loaders (load_qlinear*); other families read native formats only
