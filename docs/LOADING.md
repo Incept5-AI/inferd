@@ -61,7 +61,9 @@ other families load their MLX checkpoints only).
 `run.sh start --model <dir> --quant a8` (or `a4`) quantises every bf16 linear and embedding of the text model to MLX's
 affine 8- or 4-bit format (group 64) while loading. The bytes equal what `mlx_lm` / `mlx_vlm convert` would write for
 the same weights, so a bf16 or GGUF checkpoint serves like the matching MLX download without a conversion step.
-`--quant keep` (the default) serves the checkpoint's own format.
+`--quant keep` (the default) serves the checkpoint's own format. `--quant a8|a4` on an MLX checkpoint that is already
+quantised is refused before anything starts: use it as it is, or point `--model` at a bf16, Hugging Face or GGUF
+source of the model.
 
 `--quant` is **lossy relative to the checkpoint** and is a named option in no preset. A load that would take longer
 than about 30 s writes a conversion cache next to the model (`.inferd-cache`, 128 GiB quota, least recently used

@@ -647,8 +647,14 @@ out=$(INFERD_RAM_GB=64 $R start --model 27b --tokenizer $M/Qwen3.8-27B-4bit --po
 check "--tokenizer with a checkpoint directory: refused" eval '(( rc != 0 )) && has "--tokenizer is for a GGUF file"'
 out=$(INFERD_RAM_GB=64 $R start --model $GG --tokenizer $T/nowhere --port $P1 --dry-run 2>&1); rc=$?
 check "--tokenizer that is not a directory: refused" eval '(( rc != 0 )) && has "--tokenizer $T/nowhere is not a directory"'
-out=$(INFERD_RAM_GB=64 $R start --model 27b --quant a8 --port $P1 --dry-run 2>&1); rc=$?
-check "--quant keeps the drafter a named start found (the engine opens it without LOAD_QUANT)" eval '(( rc == 0 )) && [[ $(line "drafter   ") == $M/Qwen3.8-27B-DFlash2 ]]'
+out=$(INFERD_RAM_GB=64 $R start --model "$T/my ckpt" --quant a8 --draft $M/Qwen3.8-27B-DFlash2 --port $P1 --dry-run 2>&1); rc=$?
+check "--quant keeps the drafter (the engine opens it without LOAD_QUANT)" eval '(( rc == 0 )) && [[ $(line "drafter   ") == $M/Qwen3.8-27B-DFlash2 ]]'
+out=$(INFERD_RAM_GB=64 $R start --model 27b --quant a8 --port $P1 2>&1); rc=$?
+check "--quant on an MLX checkpoint already quantised: refused, with what to do" eval '(( rc != 0 )) && has "is an MLX checkpoint that is already quantised (4-bit)" && has "--quant converts bf16 weights (a bf16, Hugging Face or GGUF source)" && has "Use the checkpoint as it is" && [[ ! -e $T/run/inferd-$P1.pid ]]'
+out=$(INFERD_RAM_GB=64 $R start --model 27b --quant keep --port $P1 --dry-run 2>&1); rc=$?
+check "... --quant keep on it: fine" eval '(( rc == 0 )) && [[ $out != *"already quantised"* ]]'
+out=$(INFERD_RAM_GB=64 $R start --model $GG --quant a8 --port $P1 --draft none --dry-run 2>&1); rc=$?
+check "... a GGUF with --quant a8 is not refused" eval '(( rc == 0 )) && [[ $out != *"already quantised"* ]]'
 out=$(cd $M/gguf && INFERD_RAM_GB=64 $R start --model Tiny-Q4_K_M.gguf --port $P1 --draft none --dry-run 2>&1); rc=$?
 check "a relative .gguf path is the caller's" eval '(( rc == 0 )) && [[ $(line "engine    ") == *" ./build/inferd $GG $SOCK1 "* ]]'
 out=$(MODEL=$GG PY=$T/venv/bin/python $R $P1 4 512 0 4 8192 2>&1); rc=$?

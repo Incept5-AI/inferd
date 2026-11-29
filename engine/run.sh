@@ -636,6 +636,14 @@ int_in max_ctx "$MAXCTX" 256 16777216
 [[ -n ${MODEL:-} ]] || die "set MODEL to the checkpoint directory (e.g. MODEL=~/models/Qwen3.8-27B-4bit)"
 (( GGUF_DONE )) || gguf_detect
 (( GGUF || ${mmiss:-0} )) || [[ -d $MODEL && -f $MODEL/config.json ]] || need "MODEL=$MODEL is not a checkpoint directory (no config.json)${mhint:-}"
+# --quant converts bf16 weights (a bf16 / Hugging Face / GGUF source). An MLX checkpoint that is already quantised
+# (config.json "quantization": {...}, as mlx_lm / mlx_vlm write it) failed at load ("scales/biases are not [N, K/g]",
+# lane gguf051 29 Nov): refuse it before anything starts.
+if [[ ${LOAD_QUANT:-0} != 0 ]] && (( ! GGUF )) && [[ -f $MODEL/config.json ]] &&
+   grep -q -E '"quantization": *\{' $MODEL/config.json; then
+  qb=$(grep -o -E '"bits": *[0-9]+' $MODEL/config.json | head -1 | grep -o -E '[0-9]+$')
+  need "--quant a$LOAD_QUANT: $MODEL is an MLX checkpoint that is already quantised${qb:+ ($qb-bit)}; --quant converts bf16 weights (a bf16, Hugging Face or GGUF source). Use the checkpoint as it is (no --quant, or --quant keep), or point --model at a bf16 / Hugging Face / GGUF source of the model"
+fi
 (( ${dmiss:-0} )) || [[ -z ${DRAFT:-} || -f $DRAFT/config.json ]] || need "DRAFT=$DRAFT is not a drafter directory (no config.json)${dhint:-}"
 BRSRV= BRTAB= BRVIEW=
 case ${BR:-} in
