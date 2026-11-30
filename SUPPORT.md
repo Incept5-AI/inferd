@@ -64,6 +64,7 @@ lists them all):
 | `max_tokens` (`INFERD_MAX_OUTPUT_TOKENS`) | 262,144 | 400 |
 | Choices per request (`INFERD_MAX_N`) | 16 | 400 |
 | No engine event for (`INFERD_EVENT_TIMEOUT`) | 1,800 s | 504, request cancelled |
+| Requests queued in the engine, in bytes (`INFERD_INBOX_MIB`, read by the engine) | 512 MiB | 503 + `Retry-After` (0.5.3; was 500); streamed: an error event with code `server_overloaded` |
 | Engine process gone | | 503 + `Retry-After` (`/health` answers 503 too) |
 
 `/health` is not counted against the in-flight budget, so it answers under load.

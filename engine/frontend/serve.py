@@ -3208,7 +3208,8 @@ async def complete(body, prompts=None):
                         yield line([it[1]], **it[2])
                     elif it[0] == "error":
                         yield "data: " + json.dumps({"error": {"message": it[1], "type": "server_error",
-                                                               "code": "engine_error"}}) + "\n\n"
+                                                               "code": "server_overloaded" if "overloaded" in it[1]
+                                                               else "engine_error"}}) + "\n\n"
                         yield "data: [DONE]\n\n"
                         return
                     else:
@@ -3268,6 +3269,8 @@ async def complete(body, prompts=None):
         if n_used is not None:  # ended by a stop string (the engine's own end, if it raced the cancel, is moot)
             out, ev = out[:n_used], dict(ev, done="stop", c=n_used)
         if str(ev["done"]).startswith("error"):
+            if "overloaded" in ev["done"]:  # the engine's inbox is full (INFERD_INBOX_MIB): retryable, as the front end's own
+                return ApiError(503, ev["done"], "server_overloaded", retry_after=LIM.retry_after).response()
             code = 504 if ev.get("_timeout") else 503 if ("disconnected" in ev["done"] or "too slow" in ev["done"]) \
                 else 400 if ("too long" in ev["done"] or "max_context" in ev["done"] or "json_schema" in ev["done"]
                              or "bad request" in ev["done"] or "not supported" in ev["done"]) else 500

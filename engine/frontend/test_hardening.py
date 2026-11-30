@@ -1336,5 +1336,27 @@ class RequestStages(unittest.TestCase):  # issue #13: GET /v1/requests shows whe
         run(main())
 
 
+class InboxOverload(unittest.TestCase):  # the engine's full inbox: 503 + Retry-After (was 500), streamed: error code
+    def test_overloaded(self):
+        msg = "error: overloaded: the engine's request inbox is full (INFERD_INBOX_MIB)"
+
+        async def main(stream):
+            eng, fake = fresh()
+
+            async def handle(m):
+                if m["op"] == "gen":
+                    fake.send({"id": m["id"], "done": msg, "p": 0, "c": 0, "cached": 0})
+            fake.handle = handle
+            async with client() as c:
+                return await c.post("/v1/chat/completions", json={**CHAT, "enable_thinking": False, "stream": stream})
+        r = run(main(False))
+        self.assertEqual(r.status_code, 503, r.text)
+        self.assertEqual(r.json()["error"]["code"], "server_overloaded")
+        self.assertIn("Retry-After", r.headers)
+        r = run(main(True))
+        ev = [json.loads(l[6:]) for l in r.text.splitlines() if l.startswith("data: {")]
+        self.assertEqual(ev[-1]["error"]["code"], "server_overloaded")
+
+
 if __name__ == "__main__":
     unittest.main()
