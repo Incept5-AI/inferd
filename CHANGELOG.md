@@ -15,6 +15,11 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 
 ### Fixed
 
+- An engine abort (`mid-step snapshot: unsupported`, then every open request 503 "engine disconnected") on a busy
+  small KV pool: with the default `MID_SNAP=2`, a short prompt run on to its end inside a step could leave the next
+  long prompt more than the step's budget, so the step exceeded the model's capacity (seen as 2,138 rows on a
+  2,112-row 27B + DFlash2 with `--agents 4`) and the snapshot check aborted. In 0.5.3 and 0.5.4. Steps now stay within
+  the budget, and a planned mid-step snapshot the model refuses is dropped with a log line instead of aborting.
 - Large requests no longer stall the front end (#13). A request carrying image rows (base64 `embeds`, hundreds of
   MB for a long screenshot history) was copied over and over while it was written to the engine socket, when the
   socket still held an earlier write: the cost grew with the square of the size (18 s at 128 MiB, minutes at a few
