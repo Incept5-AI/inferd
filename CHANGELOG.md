@@ -13,6 +13,20 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 
 ## [Unreleased]
 
+### Fixed
+
+- Large requests no longer stall the front end (#13). A request carrying image rows (base64 `embeds`, hundreds of
+  MB for a long screenshot history) was copied over and over while it was written to the engine socket, when the
+  socket still held an earlier write: the cost grew with the square of the size (18 s at 128 MiB, minutes at a few
+  hundred MB) on the event loop, under the lock every other request and `/v1/cache` needs, with the engine idle.
+  Frames are now handed to the transport as memoryviews (linear), and large ones are serialised in a worker thread.
+
+### Added
+
+- `INFERD_CLIENT_STALL` (default 300 s; 0 off): a request whose client has read none of its waiting events for that
+  long is cancelled and frees its engine seat, instead of generating until `max_tokens` or `INFERD_EVENT_QUEUE`
+  unread events. A slow client that keeps reading is not affected.
+
 ## [0.5.4] - 2026-11-30
 
 Front end and docs only: every engine binary and metallib is byte-identical to 0.5.3, and served replies are

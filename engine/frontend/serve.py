@@ -34,6 +34,7 @@ Limits (environment; overload answers HTTP 503 with Retry-After, oversized input
   jobs, waiting at most INFERD_PREPROCESS_WAIT s (60); INFERD_MAX_MESSAGES (10000); INFERD_MAX_PROMPT_CHARS
   (8000000) message text; INFERD_MAX_PROMPT_TOKENS (1048576); INFERD_MAX_OUTPUT_TOKENS (262144) max_tokens;
   INFERD_EVENT_QUEUE (8192) unread engine events per request before a non-reading client's request is cancelled;
+  INFERD_CLIENT_STALL (300 s; 0 = never) with engine events waiting and none read before it is cancelled too;
   INFERD_RETRY_AFTER (2) s; INFERD_TOKCACHE_MB (256) tokenizer cache; INFERD_MAX_CONTEXTS (256) and
   INFERD_MAX_CONTEXT_MB (1024) retained context records (messages, tools, token ids) together;
   INFERD_EVENT_TIMEOUT (1800 s; 0 = never) without any engine event before a request is abandoned and cancelled;
@@ -253,6 +254,7 @@ class LIM:  # service-wide budgets (Codex review R02, R12), all checked before t
     prompt_tokens = _env_num("INFERD_MAX_PROMPT_TOKENS", 1 << 20, 1, 1 << 30)
     output_tokens = _env_num("INFERD_MAX_OUTPUT_TOKENS", 262144, 1, (1 << 31) - 1)
     event_queue = _env_num("INFERD_EVENT_QUEUE", 8192, 16, 1 << 24)
+    client_stall = _env_num("INFERD_CLIENT_STALL", 300.0, 0.0, 1e9, float)  # s with events unread and none taken
     retry_after = _env_num("INFERD_RETRY_AFTER", 2, 1, 3600)
     tokcache = _env_num("INFERD_TOKCACHE_MB", 256, 0, 1 << 20) << 20
     contexts = _env_num("INFERD_MAX_CONTEXTS", 256, 1, 1 << 20)
@@ -472,6 +474,19 @@ def vision():
     return _vision
 
 
+# Frames to the engine go to the transport as memoryviews (issue #13). macOS Unix sockets take ~8 KiB per send
+# (net.local.stream.sendspace), and asyncio keeps a frame that could not be sent at once (the transport still held an
+# earlier write) as the caller's object: with bytes, every partial send then copied the remainder (bytes[n:]), so a
+# frame of S bytes cost S^2 / 16 KiB of memmove on the event loop while holding Engine.lock. A request carrying image
+# rows (base64 `embeds`, hundreds of MB for a long screenshot history) measured 18 s at 128 MiB and grows with the
+# square; every other request and control op waited on the lock with the engine idle. A memoryview slices in O(1).
+_FRAME_OFFLOOP = 4 << 20  # bodies above this (embeds characters + 8 per token) are serialised in a worker thread
+
+
+def _frame(obj):
+    return memoryview((json.dumps(obj) + "\n").encode())
+
+
 class Engine:
     """One socket to inferd, multiplexed by request id."""
 
@@ -481,6 +496,7 @@ class Engine:
         self.writer = None
         self.lock = asyncio.Lock()
         self.tasks = set()  # fire-and-forget cleanup (cancels, drops): referenced until done
+        self.fed = {}  # rid -> [events queued, events taken at the last change, when that changed] (INFERD_CLIENT_STALL)
 
     @staticmethod
     def check_socket(path):
@@ -498,7 +514,8 @@ class Engine:
         reader, self.writer = await asyncio.open_unix_connection(args.socket, limit=1 << 24)
         asyncio.create_task(self.pump(reader))
         # for constrained JSON (src/core/grammar.h); with TAIL_TRIM also the whitespace classes (SNAP_TAIL)
-        self.writer.write(await asyncio.to_thread(structured.vocab_op, tok, {"tail_ws": tail_ws_classes()} if TAIL_TRIM else None))
+        self.writer.write(memoryview(await asyncio.to_thread(structured.vocab_op, tok,
+                                                             {"tail_ws": tail_ws_classes()} if TAIL_TRIM else None)))
         await self.writer.drain()
 
     alive = False
@@ -527,16 +544,33 @@ class Engine:
                 q = self.queues.get(rid)
                 if q is None:
                     continue
+                why = None
                 if "done" not in ev and q.qsize() >= LIM.event_queue:
                     # The consumer (a client that stopped reading its stream) is that far behind: the request ends
                     # here, with one error event, instead of buffering without bound (Codex review R02).
+                    why = f"{LIM.event_queue} events unread, INFERD_EVENT_QUEUE"
+                elif "done" not in ev and LIM.client_stall:
+                    # A stream whose client stopped reading (a proxy holding the connection open without reading it)
+                    # holds its engine seat until max_tokens or INFERD_EVENT_QUEUE: end it once events have waited
+                    # unread, with none taken, for INFERD_CLIENT_STALL s. A slow reader keeps taking and is not cut.
+                    now, st = time.monotonic(), self.fed.setdefault(rid, [0, 0, time.monotonic()])
+                    taken = st[0] - q.qsize()
+                    if taken != st[1] or not q.qsize():
+                        st[1], st[2] = taken, now
+                    elif now - st[2] > LIM.client_stall:
+                        why = f"no event read for {now - st[2]:.0f} s, INFERD_CLIENT_STALL"
+                    st[0] += 1
+                if why:
                     self.queues.pop(rid, None)
+                    self.fed.pop(rid, None)
                     while not q.empty():
                         q.get_nowait()
-                    q.put_nowait({"id": rid, "done": f"error: client too slow ({LIM.event_queue} events unread, "
-                                  "INFERD_EVENT_QUEUE); request cancelled", "p": 0, "c": 0, "cached": 0})
+                    q.put_nowait({"id": rid, "done": f"error: client too slow ({why}); request cancelled",
+                                  "p": 0, "c": 0, "cached": 0})
                     self.background(self.cancel_quiet(rid))
                     continue
+                if "done" in ev:
+                    self.fed.pop(rid, None)
                 q.put_nowait(ev)
         finally:  # inferd closed the socket or died: end every open request instead of leaving it waiting forever
             self.alive = False
@@ -544,6 +578,10 @@ class Engine:
                 q.put_nowait({"id": rid, "done": "error: engine disconnected", "p": 0, "c": 0, "cached": 0})
 
     async def submit(self, rid, body, op="gen"):
+        # serialised before anything is registered (a cancellation here leaves nothing behind) and outside the lock
+        msg = dict(body, op=op, id=rid)
+        big = len(body.get("embeds") or "") + 8 * len(body.get("tokens") or ()) > _FRAME_OFFLOOP
+        frame = await asyncio.to_thread(_frame, msg) if big else _frame(msg)
         q = asyncio.Queue()
         self.queues[rid] = q
         if _REPLY_END and op == "gen" and "tokens" in body and not body.get("prefill_only") and not body.get("ctx"):
@@ -560,7 +598,7 @@ class Engine:
             async with self.lock:
                 if tr is not None:
                     tr.mark("locked")
-                self.writer.write((json.dumps(dict(body, op=op, id=rid)) + "\n").encode())
+                self.writer.write(frame)
                 written = True  # in the transport's buffer: the engine may act on it from here on
                 if tr is not None:
                     tr.mark("written")
@@ -579,7 +617,7 @@ class Engine:
 
     async def cancel(self, rid):
         async with self.lock:
-            self.writer.write((json.dumps({"op": "cancel", "id": rid}) + "\n").encode())
+            self.writer.write(_frame({"op": "cancel", "id": rid}))
             await self.writer.drain()
 
     async def cancel_quiet(self, rid):
@@ -592,6 +630,7 @@ class Engine:
 
     def release(self, rid):
         self.queues.pop(rid, None)
+        self.fed.pop(rid, None)
         tr = _rid_trace.pop(rid, None)
         for t in ([tr] if tr is not None else [t for t in _traces.values() if rid in t.rids]):
             t.released(rid)

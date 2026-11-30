@@ -4,7 +4,7 @@
 # temporary model directory stand in for the checkpoint) and drives it through its ASGI stack (Guard + FastAPI) with
 # httpx, against a fake inferd that speaks the JSON-lines protocol into the real Engine.pump. No engine, no model.
 #   python3 frontend/test_hardening.py      (needs fastapi, httpx, jinja2: the front end's environment)
-import asyncio, json, os, random, socket, subprocess, sys, tempfile, types, unittest
+import asyncio, json, os, random, socket, subprocess, sys, tempfile, time, types, unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -65,10 +65,12 @@ class FakeInferd:
         self.drain_gate = None  # asyncio.Event: Writer.drain blocks on it
         self.tokens = [ord(c) for c in "hello"]
         self.closing = False
+        self.written_types = []
 
     # StreamWriter surface
     def write(self, data):
-        for line in data.decode().splitlines():
+        self.written_types.append(type(data))
+        for line in bytes(data).decode().splitlines():
             m = json.loads(line)
             self.ops.append(m)
             asyncio.get_running_loop().create_task(self.handle(m))
@@ -1334,6 +1336,79 @@ class RequestStages(unittest.TestCase):  # issue #13: GET /v1/requests shows whe
                 await c.post("/v1/chat/completions", json={**CHAT, "max_tokens": -5})
                 self.assertEqual((await c.get("/v1/requests")).json()["requests"], [])
         run(main())
+
+
+class EngineFrames(unittest.TestCase):  # issue #13: a large frame (image embeds) must not cost S^2 on the event loop
+    def test_frames_are_memoryviews(self):
+        async def main():
+            eng, fake = fresh()
+            q = await eng.submit(1, {"tokens": [1, 2], "embeds": "QUJD"})
+            await eng.cancel(1)
+            await settle()
+            return fake.written_types
+        types_ = run(main())
+        self.assertTrue(types_ and all(t is memoryview for t in types_), types_)
+
+    def test_large_frame_behind_a_pending_write(self):
+        # Real Unix socket (macOS: ~8 KiB per send). The earlier write still in the transport makes asyncio queue the
+        # frame as the caller's object; as bytes, 96 MiB took 10.5 s of memmove (quadratic; M6), as a memoryview ~0.1 s.
+        mib = 96
+        a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        got = []
+
+        def drain():
+            n = 0
+            while chunk := b.recv(1 << 20):
+                n += chunk.count(b"\n")
+                if n == 2:
+                    break
+            got.append(n)
+        import threading
+        th = threading.Thread(target=drain)
+        th.start()
+
+        async def main():
+            eng = S.Engine()
+            _, eng.writer = await asyncio.open_unix_connection(sock=a)
+            eng.writer.write(b"x" * (64 << 10) + b"\n")  # an earlier frame, not yet sent
+            t = time.perf_counter()
+            q = await eng.submit(2, {"tokens": [1], "embeds": "A" * (mib << 20)})
+            while eng.writer.transport.get_write_buffer_size():
+                await asyncio.sleep(0.001)
+            dt = time.perf_counter() - t
+            eng.writer.close()
+            return dt
+        dt = run(main())
+        th.join(10)
+        b.close()
+        self.assertEqual(got, [2])
+        self.assertLess(dt, 5.0, f"{mib} MiB frame took {dt:.1f} s")
+
+    def test_stalled_reader_cancelled_slow_reader_kept(self):
+        S.LIM.client_stall = 0.3
+
+        async def main():
+            eng, fake = fresh()
+            stalled = await eng.submit(3, {"tokens": [1]})
+            slow = await eng.submit(4, {"tokens": [1]})
+            for i in range(12):  # 0.6 s of events; the slow reader takes one every 0.05 s, the stalled one none
+                fake.send({"id": 3, "t": [i]})
+                fake.send({"id": 4, "t": [i]})
+                await asyncio.sleep(0.05)
+                if not slow.empty():
+                    slow.get_nowait()
+            await settle()
+            return eng, fake, stalled, slow
+        try:
+            eng, fake, stalled, slow = run(main())
+        finally:
+            S.LIM.client_stall = 300.0
+        ev = stalled.get_nowait()
+        self.assertTrue(ev["done"].startswith("error: client too slow (no event read"), ev)
+        self.assertIn(3, fake.cancelled)
+        self.assertNotIn(4, fake.cancelled)
+        self.assertNotIn(3, eng.fed)
+        self.assertIn(4, eng.queues)
 
 
 class InboxOverload(unittest.TestCase):  # the engine's full inbox: 503 + Retry-After (was 500), streamed: error code
