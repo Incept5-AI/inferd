@@ -696,9 +696,20 @@ if [[ -f build/BUILD-INFO ]]; then  # a release tarball (tools/package.sh): its 
   [[ -z $built || $built == $host ]] ||
     need "this build is for macOS $built and this Mac runs macOS $host: download the macos$host file or build from source"
 fi
+# The front end's Python: PY, else the install.sh venv (INFERD_VENV, default ~/.venvs/inferd; set above), else python3.
+# When it lacks the packages, say which interpreter was tried, why that one, and the two ways out (0.5.2: the old line
+# named only "PY=python3", which read as a PY problem when the venv was simply missing).
+# The positional form keeps its 0.5.0 message (test_run_start's "unchanged" checks).
+pywhy="PY"
+[[ -z ${PY:-} ]] && pywhy="no front-end venv at ${INFERD_VENV:-$HOME/.venvs/inferd} (INFERD_VENV), so python3 from PATH"
 PY=${PY:-python3}
-"$PY" -c 'import fastapi, uvicorn, transformers, jinja2' 2>/dev/null ||
-  need "PY=$PY lacks the front end's packages (pip install -r requirements.txt)"
+if ! "$PY" -c 'import fastapi, uvicorn, transformers, jinja2' 2>/dev/null; then
+  if (( ${NAMED:-0} )); then
+    need "the front end's Python ($PY: $pywhy) lacks its packages (fastapi, uvicorn, transformers, jinja2). Run ./install.sh to create the venv at ${INFERD_VENV:-$HOME/.venvs/inferd}, or point PY (or INFERD_VENV) at a Python that has requirements.txt installed"
+  else
+    need "PY=$PY lacks the front end's packages (pip install -r requirements.txt)"
+  fi
+fi
 HOST=${INFERD_HOST:-127.0.0.1}
 FEMODEL=$MODEL  # what the front end loads (tokenizer, template): the checkpoint, or DeepSeek's / a GGUF's view below
 if (( GGUF )); then

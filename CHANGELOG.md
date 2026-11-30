@@ -13,6 +13,8 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-11-30
+
 ### Added
 
 - Named model `inkling`: `./install.sh --model inkling` downloads Inkling 2 Mini (`thinkingmachines/Inkling-2-Mini`) and
@@ -28,8 +30,12 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
   `--draft none` turns drafting off. Replies are byte-identical to undrafted ones; it changes speed and memory only:
   about **+1.6 GiB** with the DFlash2 draft model (+1.0 GiB with DSpark). To opt out, start with `--draft none` (no
   drafting, as in 0.5.1) or set `INK_DSPARK=1` (the checkpoint's DSpark head instead of the DFlash2 draft model).
-  Measured against DSpark (exact preset): Mac mini M5 Pro, one user, 2k context, prose 35.2 -> 40.2 tok/s and code 53.8 -> 57.4 (no drafter: 35.4); 8 agents on 4k contexts 104.6 -> 111.0
-  tok/s total (bf16 draft linears); Mac mini M6, one user, prose 23.0 -> 26.6 and code 36.4 -> 37.5 (bf16 draft linears).
+  Measured against DSpark (exact preset): Mac mini M5 Pro, one user, 2k context, prose 35.2 -> 40.2 tok/s and code
+  53.8 -> 57.4 (no drafter: 35.4); 8 agents on 4k contexts 104.6 -> 111.0 tok/s total (bf16 draft linears); Mac mini
+  M6, one user, prose 23.0 -> 26.6 and code 36.4 -> 37.5 (bf16 draft linears).
+- `run.sh start`: when the front end's Python lacks its packages, the error names the venv it looked for
+  (`INFERD_VENV`, default `~/.venvs/inferd`) and the two ways out (`./install.sh`, or `PY` / `INFERD_VENV`). The
+  positional form's message is unchanged.
 
 ## [0.5.1] - 2026-11-29
 
@@ -190,7 +196,8 @@ First public release. Earlier versions were not published.
 - OpenAI-compatible chat completions with streaming, tools, stop strings, strict JSON Schema and images.
 - Loopback by default, an API key required off loopback, request / queue / body limits.
 
-[Unreleased]: https://github.com/Incept5-AI/inferd/compare/v0.5.1...HEAD
+[Unreleased]: https://github.com/Incept5-AI/inferd/compare/v0.5.2...HEAD
+[0.5.2]: https://github.com/Incept5-AI/inferd/releases/tag/v0.5.2
 [0.5.1]: https://github.com/Incept5-AI/inferd/releases/tag/v0.5.1
 [0.5.0]: https://github.com/Incept5-AI/inferd/releases/tag/v0.5.0
 [0.4.5]: https://github.com/Incept5-AI/inferd/releases/tag/v0.4.5

@@ -492,6 +492,10 @@ check "Inkling real start (fake engine): up, ink_server gets its six arguments" 
 out=$($R stop $P1 2>&1)
 check "Inkling stop stops both processes" eval 'has "stopped 2 process(es)"'
 
+# --- the front end's Python (0.5.2): a missing venv is named, with the two ways out
+out=$(env -u PY INFERD_VENV=$T/no-venv PATH=/usr/bin:/bin INFERD_RAM_GB=32 $R start --port $P1 --model $IK --dry-run 2>&1)
+check "no front-end venv: the message names the venv path, install.sh and PY / INFERD_VENV" eval 'has "no front-end venv at $T/no-venv (INFERD_VENV)" && has "Run ./install.sh to create the venv at $T/no-venv" && has "point PY (or INFERD_VENV)"'
+
 # --- Inkling's drafter (0.5.2): Inco AI's DFlash2 draft when found, else the checkpoint's DSpark head, else none
 IDF=$M/Inkling-2-Mini-DFlash2 IDS=$M/Inkling-ds
 mkdir -p $IDS && cp $IK/config.json $IDS/ && print mtp > $IDS/mtp.safetensors
