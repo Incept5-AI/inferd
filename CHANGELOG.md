@@ -13,6 +13,40 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 
 ## [Unreleased]
 
+### Fixed
+
+- Reasoning that quotes `</think>` in inline code no longer ends early (#15). The marker is one token, and literal text
+  encodes to the same token, so the front end now reads Markdown context: a `</think>` inside an inline code span
+  (backtick runs paired by length, as CommonMark; a span may cross single line ends, never a blank line) that closes
+  within 400 characters stays in `reasoning_content`. A span still open at a blank line, after 400 characters or at
+  the end of the reply does not hide the marker, so a stray backtick cannot turn the answer into reasoning. Streaming
+  and non-streaming replies split the same way. With `response_format` json_schema and thinking on, the grammar starts
+  only at a `</think>` outside a code span. Newlines after `</think>` that arrived as their own token are no longer sent
+  as `content`.
+- A reply cut off by `max_tokens` inside a tool call no longer returns the partial markup as `content` (#12):
+  `finish_reason` is `"length"`, the call is never returned as an executable `tool_calls` entry, and the choice carries
+  `inferd.incomplete_tool_call` (`index`, `id`, `name`, `finish_reason`; non-streamed also the partial `arguments`).
+- GLM-5.3 / GLM-5.3-Flash and DeepSeek V4.1 tool calls are returned as `tool_calls`. Their own formats (GLM's
+  `<arg_key>` / `<arg_value>`, DeepSeek's DSML blocks) came back as text before. `tool_choice` `required` or a named
+  function forces each model's own opening.
+
+### Changed
+
+- Tool calls stream as OpenAI deltas while they are generated (#12): the call's `id` and `function.name` first, then
+  `function.arguments` pieces. String parameters stream as written; other parameters arrive whole when complete. The
+  arguments concatenate to the same JSON as the non-streamed reply. Before, a call went out as one final delta, so a
+  long call sent nothing for minutes (Qwen3.8-27B on a Mac mini M5 Pro, a 12,518-character `Write`: one delta after
+  194.7 s, now 3,080 deltas, at most 1.1 s apart).
+- Streams send an SSE comment, `: keep-alive`, after `INFERD_SSE_KEEPALIVE` seconds without an event (default 15;
+  0 turns it off), so client body or idle timeouts do not fire while a request queues or prefills. SSE clients ignore
+  comment lines; a hand-written parser must skip lines that start with `:`.
+
+### Added
+
+- `GET /v1/requests`: the completions in flight and the stage each has reached (prepared, writing to the engine,
+  submitted, first event), answered by the front end alone, plus the front end's worst event-loop lag over the last
+  minute (#13). `INFERD_STALL_LOG` (default 10 s) logs a request whose first event came that late, with its stages.
+
 ## [0.5.2] - 2026-11-30
 
 ### Added
