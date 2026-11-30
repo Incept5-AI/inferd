@@ -705,10 +705,54 @@ struct Matcher {
     std::vector<std::string> extra;  // OBJ: additional keys so far (no duplicates)
   };
 
+  // Markdown code state of the reasoning (issue #15; the front end's ThinkScan in frontend/serve.py, kept in step): a
+  // think_end token inside an inline code span (backtick runs matched by length, never across a line end) or a fenced
+  // block (``` or ~~~ at a line start) is the model quoting its template, not the end of the reasoning. Literal
+  // "</think>" text encodes to the same token, so the id alone cannot tell them apart.
+  struct CodeScan {
+    uint8_t fence_ch = 0, run_ch = 0;
+    int fence_n = 0, inl = 0, run_n = 0, sp = 0;
+    bool run_head = false, head = true, info = false;
+    void end_run() {
+      const int n = run_n;
+      const uint8_t c = run_ch;
+      run_n = 0; run_ch = 0;
+      if (!n) return;
+      const bool at_head = run_head;
+      head = false;
+      if (at_head && n >= 3 && (!fence_n || (fence_ch == c && n >= fence_n))) {
+        if (!fence_n) { fence_ch = c; fence_n = n; } else { fence_ch = 0; fence_n = 0; }
+        info = true;
+      } else if (!fence_n && c == '`') {
+        inl = !inl ? n : (n == inl ? 0 : inl);
+      }
+    }
+    void feed(uint8_t ch) {
+      if (ch == '\n') { end_run(); head = true; sp = 0; info = false; inl = 0; return; }
+      if (info) return;
+      if (ch == '`' || ch == '~') {
+        if (run_n && ch != run_ch) end_run();
+        if (!run_n) { run_ch = ch; run_head = head; }
+        run_n++;
+        return;
+      }
+      end_run();
+      if (ch == ' ' && head && sp < 3) sp++; else head = false;
+    }
+    // At a think_end token: true when it is quoted (and it is then taken as reasoning text).
+    bool quoted_marker() {
+      end_run();
+      const bool q = fence_n || inl;
+      if (q && !info) head = false;
+      return q;
+    }
+  };
+
   std::shared_ptr<const Grammar> g;
   std::vector<Frame> st;
   bool active = true;  // false until think_end (reasoning is unconstrained)
   int think_end = -1;
+  CodeScan code;       // while !active
   int ws = 0;
 
   Matcher(std::shared_ptr<const Grammar> gr, int think_end_id) : g(std::move(gr)), think_end(think_end_id) {
@@ -947,7 +991,14 @@ struct Matcher {
   // Would token t be allowed here? With `out`, the matcher after it.
   bool allows(int t, const std::vector<int>& stops, Matcher* out) const {
     if (!active) {
-      if (out) { *out = *this; if (t == think_end) out->active = true; }
+      if (out) {
+        *out = *this;
+        if (t == think_end) {
+          if (!out->code.quoted_marker()) out->active = true;
+        } else if (const Vocab* vb = vocab().get(); vb && t >= 0 && t < (int)vb->bytes.size()) {
+          for (unsigned char c : vb->bytes[t]) out->code.feed(c);
+        }
+      }
       return true;
     }
     if (std::find(stops.begin(), stops.end(), t) != stops.end()) {

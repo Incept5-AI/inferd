@@ -182,6 +182,42 @@ int main() {
     if (gram::Matcher(m).advance(bad, 3, {}, false) != 2) { fails++; printf("FAIL advance rejection\n"); }
   }
 
+  // ---- issue #15: a </think> quoted as code in the reasoning does not arm the grammar; the real one does
+  {
+    auto v = std::make_shared<gram::Vocab>();
+    v->bytes = {"x", "", "{", "}", "`", "\n", "```", "~~~", "``", " "};  // 1: </think> (special)
+    v->text = {1, 0, 1, 1, 1, 1, 1, 1, 1, 1};
+    gram::vocab() = v;
+    auto g = std::make_shared<const gram::Grammar>(json::parse(R"({"type":"object"})"));
+    auto arm = [&](std::vector<int> toks) {  // -> index of the token that activated the grammar, -1 none
+      gram::Matcher m(g, 1);
+      for (int k = 0; k < (int)toks.size(); k++) {
+        gram::Matcher next = m;
+        if (!m.allows(toks[k], {}, &next)) return -2;
+        const bool act = !m.active && next.active;
+        m = std::move(next);
+        if (act) return k;
+      }
+      return -1;
+    };
+    struct Case { const char* name; std::vector<int> toks; int want; };
+    const Case cases[] = {
+      {"plain close", {0, 5, 1, 2, 3}, 2},
+      {"inline quoted, then real close", {0, 4, 1, 4, 0, 5, 1, 2}, 6},       // x`</think>`x\n</think>{
+      {"issue #15 shape (same line)", {0, 4, 1, 0, 4, 0, 1, 2}, 6},          // x`</think>x`x</think>{
+      {"double-backtick span", {8, 9, 4, 1, 4, 9, 8, 5, 1}, 8},              // `` `</think>` ``\n</think>
+      {"backtick fence", {6, 5, 1, 5, 6, 5, 1}, 6},                          // ```\n</think>\n```\n</think>
+      {"tilde fence", {7, 0, 5, 1, 5, 7, 5, 1}, 7},                          // ~~~x\n</think>\n~~~\n</think>
+      {"stray backtick: line-bounded", {0, 4, 0, 1, 0, 5, 1, 2}, 6},         // x`x</think>x\n</think>{
+      {"unclosed fence swallows", {6, 5, 1, 5, 1}, -1},                      // documented limit
+    };
+    for (const auto& c : cases) {
+      runs++;
+      const int got = arm(c.toks);
+      if (got != c.want) { fails++; printf("FAIL think arm %s: %d want %d\n", c.name, got, c.want); }
+    }
+  }
+
   // ---- sampling frequencies (S03): Matcher::sample must draw from the masked distribution, per its contract
   auto bf = [](float f) { uint32_t u; memcpy(&u, &f, 4); return (uint16_t)(u >> 16); };
   auto ff = [](uint16_t h) { uint32_t u = (uint32_t)h << 16; float x; memcpy(&x, &u, 4); return x; };

@@ -114,6 +114,17 @@ class QuotedThinkEnd(unittest.TestCase):
         r = "Press the ` key, then think.\n"
         self.check(r + "</think>\n\nOK", r, "OK")
 
+    def test_unclosed_backtick_window_is_one_line(self):  # a stray ` can hide a </think> only on its own line
+        r = "Try a ` here and </think> on the same line\n"
+        self.check(r + "</think>\n\nAnswer", r, "Answer")
+        for pad in (0, 1, 50, 5000):  # however long the reasoning after it, the next line's real close still ends it
+            r = "Odd ` tick\n" + "more reasoning\n" * pad
+            self.check(r + "</think>\n\nAnswer", r, "Answer")
+
+    def test_unclosed_fence_known_limit(self):  # documented: an unclosed fence keeps every later </think> as reasoning
+        t = "Look:\n```\n</think>\n\nAnswer"
+        self.check(t, t, "")
+
     def test_no_close_all_reasoning(self):
         t = "Quoted `</think>` only, cut off"
         self.check(t, t, "")
