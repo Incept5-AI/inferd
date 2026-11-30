@@ -2,7 +2,7 @@
 # Handles chat templating and tokenization, streams tokens back as SSE; inferd does all model work.
 #   python serve.py --model <dir> --socket <run dir>/inferd.sock --port 8300 [--name <id>; default from config.json] (run.sh starts both)
 import argparse, array, asyncio, base64, collections, contextlib, glob, hmac, ipaddress, itertools, json, math, os, re
-import contextvars, stat, sys, threading, time, uuid
+import contextvars, signal, stat, sys, threading, time, uuid
 
 from jinja2 import TemplateError
 
@@ -19,6 +19,10 @@ per-user namespaces or quotas. By default the front end listens on 127.0.0.1 onl
 process. INFERD_API_KEY=<secret> makes every endpoint (including /health) require "Authorization: Bearer <secret>";
 it is required (the server refuses to start without one, 16+ characters) when --host is not a loopback address.
 One key is one tenant: it authenticates, it does not isolate agents from each other.
+Scoped keys: INFERD_API_KEYS_FILE=<file> (mode 600), one key per line "<id> <scopes> <secret>", scopes read
+(completions, models, tokenize), metrics and admin (contexts, sessions, cache, requests: everything). Edits take
+effect within a second or on SIGHUP (delete a line to revoke a key); INFERD_API_KEY stays a full-access key.
+INFERD_AUDIT_LOG (on with a keys file: the serve log; 0 off; or a file) logs each request's key id, path and status.
 Images: inline data: URLs only, PNG, JPEG, WebP or GIF (first frame); any other format is refused unread. Images
 are decoded in a child process killed after INFERD_IMAGE_DECODE_TIMEOUT s (10; INFERD_IMAGE_DECODE=inline: in this
 process). INFERD_IMAGE_URLS=1 lets callers make the server fetch any http(s) URL (internal
@@ -78,9 +82,151 @@ def _loopback(host):
         return False
 
 
-API_KEY = os.environ.get("INFERD_API_KEY") or None
-if not _loopback(args.host) and (API_KEY is None or len(API_KEY) < 16):
-    sys.exit(f"serve: --host {args.host} is not loopback: set INFERD_API_KEY (16+ characters) first. " + TRUST)
+API_KEY = os.environ.get("INFERD_API_KEY") or None  # one full-access key (id "default"), as before 0.5.4
+
+# ---- Scoped API keys (0.5.4). INFERD_API_KEYS_FILE names a file of keys, one per line: "<id> <scopes> <secret>",
+# scopes a comma list of read (completions, models, tokenize), metrics (/metrics) and admin (everything: contexts,
+# sessions, cache, requests, metrics); a line starting with '#' is a comment. The file must be the server user's own and not readable by
+# group or others; each secret has 16+ printable characters. Edits take effect within a second (the file's stat is
+# checked at most once a second, on requests) or at once on SIGHUP, so a key is revoked by deleting its line. A file
+# that stops parsing revokes every key in it (fail closed) until it parses again; INFERD_API_KEY is never affected.
+# /health, /ping and /version need a key of any scope. Logs carry the key id, never the secret.
+SCOPES = ("read", "metrics", "admin")
+_KEY_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63}\Z")
+
+
+class Keys:
+    def __init__(self, path):
+        self.path, self.entries, self.sig, self.checked, self.error = path, [], None, 0.0, None
+
+    def parse(self):
+        """-> [(b"Bearer <secret>", id, frozenset(scopes))]; raises ValueError naming the line."""
+        st = os.stat(self.path)
+        if st.st_uid != os.getuid() or st.st_mode & 0o077:
+            raise ValueError(f"{self.path} must be owned by this user and not readable by group or others (chmod 600)")
+        out, ids, secrets = [], set(), set()
+        with open(self.path, encoding="utf-8") as f:
+            for n, line in enumerate(f, 1):
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                parts = line.split()
+                if len(parts) != 3:
+                    raise ValueError(f"{self.path}:{n}: expected \"<id> <scopes> <secret>\"")
+                kid, scopes, secret = parts
+                if not _KEY_ID_RE.match(kid) or kid == "default":
+                    raise ValueError(f"{self.path}:{n}: key id must be 1-64 characters of [A-Za-z0-9._:-], not 'default'")
+                sc = frozenset(scopes.split(","))
+                if not sc or not sc <= set(SCOPES):
+                    raise ValueError(f"{self.path}:{n}: scopes must be a comma list of {', '.join(SCOPES)}")
+                if len(secret) < 16 or not all(33 <= ord(ch) < 127 for ch in secret):
+                    raise ValueError(f"{self.path}:{n}: the secret must be 16+ printable ASCII characters")
+                if kid in ids or secret in secrets or secret == API_KEY:
+                    raise ValueError(f"{self.path}:{n}: duplicate key id or secret")
+                ids.add(kid)
+                secrets.add(secret)
+                out.append((b"Bearer " + secret.encode(), kid, frozenset(SCOPES) if "admin" in sc else sc))
+        return out
+
+    def _sig(self):
+        try:
+            st = os.stat(self.path)
+            return (st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_mode, st.st_uid)
+        except OSError as e:
+            return ("missing", e.errno)
+
+    def reload(self, why="changed"):
+        self.sig = self._sig()
+        try:
+            self.entries, self.error = self.parse(), None
+            print(f"serve: API keys {why}: {len(self.entries)} key(s) from {self.path} "
+                  f"({', '.join(k for _, k, _ in self.entries) or 'none'})", file=sys.stderr, flush=True)
+        except (OSError, ValueError, UnicodeDecodeError) as e:
+            self.entries, self.error = [], str(e)
+            print(f"serve: API keys {why}: {e}; every key in the file is refused until it is fixed",
+                  file=sys.stderr, flush=True)
+
+    def maybe_reload(self):
+        now = time.monotonic()
+        if now - self.checked >= 1.0:
+            self.checked = now
+            if self._sig() != self.sig:
+                self.reload()
+
+
+KEYS = Keys(os.environ["INFERD_API_KEYS_FILE"]) if os.environ.get("INFERD_API_KEYS_FILE") else None
+if KEYS is not None:
+    KEYS.sig = KEYS._sig()
+    try:
+        KEYS.entries = KEYS.parse()
+    except (OSError, ValueError, UnicodeDecodeError) as e:
+        sys.exit(f"serve: INFERD_API_KEYS_FILE: {e}")
+if not _loopback(args.host) and (API_KEY is not None and len(API_KEY) < 16 or
+                                 API_KEY is None and not (KEYS and KEYS.entries)):
+    sys.exit(f"serve: --host {args.host} is not loopback: set INFERD_API_KEY (16+ characters) or INFERD_API_KEYS_FILE "
+             "first. " + TRUST)
+
+
+def _auth_required():
+    return API_KEY is not None or KEYS is not None
+
+
+def _key_lookup(got):
+    """The Authorization header -> (key id, scopes) or None. Every key is compared (constant time each)."""
+    hit = None
+    if API_KEY is not None and hmac.compare_digest(got, b"Bearer " + API_KEY.encode()):
+        hit = ("default", frozenset(SCOPES))
+    for want, kid, scopes in (KEYS.entries if KEYS is not None else ()):
+        if hmac.compare_digest(got, want) and hit is None:
+            hit = (kid, scopes)
+    return hit
+
+
+_OPEN_PATHS = ("/health", "/ping", "/version")
+_READ_POST = ("/v1/chat/completions", "/v1/completions", "/tokenize", "/detokenize")
+
+
+def scope_needed(method, path):
+    """None (any valid key), "read", "metrics" or "admin" for a request. Anything not listed (contexts, sessions,
+    cache, requests, unknown paths) needs admin."""
+    if path in _OPEN_PATHS:
+        return None
+    get = method in ("GET", "HEAD")
+    if method == "POST" and path in _READ_POST or get and (path == "/v1/models" or path.startswith("/v1/models/")):
+        return "read"
+    if get and path == "/metrics":
+        return "metrics"
+    return "admin"
+
+
+# Audit log (0.5.4): one JSON line per HTTP request with the key id (never the secret), method, path, status and
+# duration. INFERD_AUDIT_LOG: unset = on (stderr, i.e. the serve log) when INFERD_API_KEYS_FILE is set, else off;
+# 0 = off; 1 or - = stderr; anything else = a file path (appended, created mode 600).
+def _audit_sink():
+    v = os.environ.get("INFERD_AUDIT_LOG")
+    if v is None:
+        v = "1" if KEYS is not None else "0"
+    if v in ("", "0"):
+        return None
+    if v in ("1", "-"):
+        return sys.stderr
+    try:
+        return os.fdopen(os.open(v, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600), "a", buffering=1)
+    except OSError as e:
+        sys.exit(f"serve: INFERD_AUDIT_LOG={v}: {e}")
+
+
+AUDIT = _audit_sink()
+
+
+def audit(rec):
+    if AUDIT is not None:
+        try:
+            line = json.dumps(rec, separators=(",", ":"))
+            AUDIT.write(("serve: audit " + line if AUDIT is sys.stderr else line) + "\n")
+            AUDIT.flush()
+        except (OSError, ValueError):
+            pass
 
 
 def _env_num(name, default, lo, hi, cast=int):
@@ -295,6 +441,9 @@ async def _lag_loop():
 @contextlib.asynccontextmanager
 async def _lifespan(_app):  # FastAPI's lifespan (on_event("startup") is deprecated); engine and _expire_loop are below
     await engine.connect()
+    if KEYS is not None:  # SIGHUP: reload the keys file now (edits are also picked up within a second on requests)
+        with contextlib.suppress(NotImplementedError, RuntimeError, ValueError):
+            asyncio.get_running_loop().add_signal_handler(signal.SIGHUP, KEYS.reload, "reloaded (SIGHUP)")
     asyncio.create_task(_expire_loop())
     asyncio.create_task(_lag_loop())
     yield
@@ -492,14 +641,39 @@ class Guard:
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
             return await self.app(scope, receive, send)
+        if AUDIT is None:
+            return await self._call(scope, receive, send, [None])
+        t0, status, kid = time.time(), [0], [None]
+
+        async def send_(m):
+            if m["type"] == "http.response.start":
+                status[0] = m["status"]
+            await send(m)
+        try:
+            await self._call(scope, receive, send_, kid)
+        finally:
+            xr = dict(scope["headers"]).get(b"x-request-id")
+            audit({"t": round(t0, 3), "key": kid[0], "method": scope["method"], "path": scope["path"],
+                   "status": status[0] or None, "ms": round((time.time() - t0) * 1000, 1),
+                   "client": (scope.get("client") or [None])[0],
+                   **({"request_id": xr.decode("latin-1")[:128]} if xr else {})})
+
+    async def _call(self, scope, receive, send, kid):
         headers = dict(scope["headers"])
-        if API_KEY is not None:
-            got = headers.get(b"authorization", b"")
-            want = b"Bearer " + API_KEY.encode()
-            if not hmac.compare_digest(got, want):
+        if _auth_required():
+            if KEYS is not None:
+                KEYS.maybe_reload()
+            hit = _key_lookup(headers.get(b"authorization", b""))
+            if hit is None:
                 return await _send_json(send, 401, _err("missing or invalid API key (Authorization: Bearer ...)",
                                                         "invalid_request_error", "invalid_api_key"),
                                         [(b"www-authenticate", b"Bearer")])
+            kid[0] = hit[0]
+            need = scope_needed(scope["method"], scope["path"])
+            if need is not None and need not in hit[1]:
+                return await _send_json(send, 403, _err(f"API key {hit[0]!r} lacks the {need!r} scope for "
+                                                        f"{scope['method']} {scope['path']}", "permission_error",
+                                                        "insufficient_scope"))
         retry = [(b"retry-after", str(LIM.retry_after).encode())]
         if scope["path"] != "/health" and self.n >= LIM.inflight:
             return await _send_json(send, 503, _err(f"server busy: {self.n} requests in progress "
@@ -2241,10 +2415,39 @@ async def create_context(req: Request):
         return e.response()
 
 
+PAGE_MAX = 10000
+
+
+def _page(req, items, check_id):
+    """Cursor paging for the context and session lists (0.5.4): `limit` (1..10000; default: every item) and `after`
+    (an id: the items after it, in id order; the id need not exist any more). items: [(id, value)].
+    -> (page values, the list's paging fields)."""
+    q = req.query_params
+    limit, after = q.get("limit"), q.get("after")
+    if limit is not None:
+        if not re.fullmatch(r"[0-9]{1,6}", limit) or not 1 <= int(limit) <= PAGE_MAX:
+            raise _bad("limit", f"must be an integer between 1 and {PAGE_MAX}")
+        limit = int(limit)
+    if after is not None:
+        check_id(after, "after")
+    items = sorted(items, key=lambda kv: kv[0])
+    if after is not None:
+        items = [kv for kv in items if kv[0] > after]
+    more = limit is not None and len(items) > limit
+    if limit is not None:
+        items = items[:limit]
+    return [v for _, v in items], {"has_more": more, "first_id": items[0][0] if items else None,
+                                   "last_id": items[-1][0] if items else None}
+
+
 @app.get("/v1/contexts")
-async def list_contexts():
+async def list_contexts(req: Request):
+    try:
+        recs, paging = _page(req, list(contexts.items()), v_name)
+    except ApiError as e:
+        return e.response()
     stats = await _stats()
-    return {"object": "list", "data": [_context_view(r, stats) for r in list(contexts.values())],
+    return {"object": "list", "data": [_context_view(r, stats) for r in recs], **paging,
             "cache": {k: v for k, v in stats.items() if k != "contexts"}}
 
 
@@ -2323,6 +2526,17 @@ async def _session_drop_quiet(sid):
         await engine.call("session_drop", session=sid)
     except Exception:
         pass
+
+
+@app.get("/v1/sessions")
+async def list_sessions(req: Request):
+    """The session ids this front end has forwarded and still tracks (at most INFERD_MAX_SESSIONS), in id order."""
+    try:
+        ents, paging = _page(req, [(sid, (sid, e)) for sid, e in list(_sessions.items())], v_session)
+    except ApiError as e:
+        return e.response()
+    return {"object": "list", "data": [{"id": sid, "object": "session", "last_used": round(e[0], 3),
+                                        "in_flight": e[1]} for sid, e in ents], **paging}
 
 
 @app.delete("/v1/sessions/{sid}")

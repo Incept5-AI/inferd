@@ -13,6 +13,24 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 
 ## [Unreleased]
 
+### Added
+
+- Scoped API keys: `INFERD_API_KEYS_FILE` names a file of keys (`<id> <scopes> <secret>`, mode 600) with scopes
+  `read` (completions, tokenize, models), `metrics` and `admin` (contexts, sessions, cache, requests: everything).
+  A missing scope answers 403 `insufficient_scope`. The file is reloaded when it changes (checked at most once a
+  second) and on SIGHUP, so keys are added, rotated and revoked without a restart; a file that stops parsing revokes
+  its keys until fixed. `INFERD_API_KEY` keeps working unchanged as a full-access key. `run.sh` health-checks with
+  the first key in the file when `INFERD_API_KEY` is unset.
+- Audit log: one JSON line per request with the key id (never the secret), method, path, status, duration, client
+  and `X-Request-Id`. On by default with a keys file (the serve log); `INFERD_AUDIT_LOG=<file>|1|0`.
+- Cursor paging for `GET /v1/contexts` and the new `GET /v1/sessions`: `limit` (1 to 10,000) and `after` (the
+  previous page's `last_id`); replies carry `has_more`, `first_id` and `last_id`. Without `limit` a list is returned
+  whole, as before.
+
+### Changed
+
+- `GET /v1/contexts` lists contexts in id order (was creation order).
+
 ### Docs
 
 - `SECURITY.md`: prompt injection in agent and tool use (where untrusted content enters, what inferd enforces and

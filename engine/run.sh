@@ -67,8 +67,9 @@
 # with the front end's packages, default python3), SPILL_DIR/SPILL_GIB (SSD tier), VISION, INFERD_PRESET (exact, the
 # default; fast = 8-bit KV, ~2x the KV tokens; ane = experimental: exact + the Neural Engine FFN split in prefill (M6), an approximation, 1024-row steps; legacy), plus the engine knobs in README.md. INFERD_LOGS (default ~/inference/logs), INFERD_RUN_DIR (owner-only directory for the engine socket and pid
 # files, default $TMPDIR/inferd-<uid>), INFERD_HOST (front end bind address, default 127.0.0.1; anything else needs
-# INFERD_API_KEY; not HOST, which zsh sets to the machine name),
-# INFERD_API_KEY (bearer token for every HTTP endpoint), STOP_WAIT (seconds to wait for a graceful stop, 60).
+# INFERD_API_KEY or INFERD_API_KEYS_FILE; not HOST, which zsh sets to the machine name),
+# INFERD_API_KEY (bearer token for every HTTP endpoint, full access), INFERD_API_KEYS_FILE (scoped keys, mode 600:
+# `python3 frontend/serve.py --help`), INFERD_AUDIT_LOG, STOP_WAIT (seconds to wait for a graceful stop, 60).
 # Trust model: one trusted local user (README "Security and limits"); `python3 frontend/serve.py --help` lists the
 # front end's limits.
 # VISION=1 when the server will take images: auto KV sizing then leaves ~1 GiB (budgets <= 64 GiB) for the front end's
@@ -869,9 +870,13 @@ print -r -- $! > "$SPID"
 spid=$!
 [[ $HOST == (0.0.0.0|::|\[::\]) ]] && CHECK=127.0.0.1 || CHECK=$HOST
 [[ $CHECK == *:* ]] && CHECK="[$CHECK]"
+# /health takes a key of any scope: INFERD_API_KEY, else the first key in INFERD_API_KEYS_FILE (0.5.4)
+HKEY=${INFERD_API_KEY:-}
+[[ -z $HKEY && -n ${INFERD_API_KEYS_FILE:-} && -r $INFERD_API_KEYS_FILE ]] &&
+  HKEY=$(awk '$1 !~ /^#/ && NF == 3 { print $3; exit }' "$INFERD_API_KEYS_FILE")
 health() {  # the key goes to curl on stdin, not on its command line
-  if [[ -n ${INFERD_API_KEY:-} ]]; then
-    print -r -- "header = \"Authorization: Bearer $INFERD_API_KEY\"" | curl -sf -K - "http://$CHECK:$PORT/health" >/dev/null
+  if [[ -n $HKEY ]]; then
+    print -r -- "header = \"Authorization: Bearer $HKEY\"" | curl -sf -K - "http://$CHECK:$PORT/health" >/dev/null
   else
     curl -sf "http://$CHECK:$PORT/health" >/dev/null
   fi

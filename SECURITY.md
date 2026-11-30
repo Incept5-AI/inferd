@@ -49,9 +49,10 @@ inferd is built for a **trusted local user** on a single machine:
 
 - The HTTP front end binds to loopback (127.0.0.1) by default. It has no multi-tenant isolation: any local process that
   can reach the port, or the engine's Unix socket, can create, read and delete contexts and sessions.
-- One API key (`INFERD_API_KEY`, sent as `Authorization: Bearer <key>`) protects every endpoint, `/health` included,
-  when it is set. Binding to another interface (`--host`) requires a key of 16+ characters. One key is one tenant: it
-  authenticates, it does not isolate agents from each other, and there are no scoped or read-only keys. Do not expose
+- API keys are sent as `Authorization: Bearer <key>`; with any key configured, every endpoint, `/health` included,
+  needs one. Binding to another interface (`--host`) requires at least one key of 16+ characters. See
+  [Credentials](#credentials) for scoped keys, revocation and the audit log. Keys authenticate and limit what a
+  caller may do; they do not isolate agents from each other (one server is one tenant). Do not expose
   the server to untrusted networks; put it behind your own authenticating proxy if others must reach it.
 - The engine's Unix socket and pid files live in an owner-only directory (mode 700, `INFERD_RUN_DIR`).
 - The prefix cache is shared by every request (one trusted user), so `cache_salt` is refused; a request with
@@ -72,6 +73,40 @@ inferd is built for a **trusted local user** on a single machine:
   a function the server exits with a message that names `ANE_UNITS=0`.
 
 What inferd stores on disk, and how to delete it, is in [PRIVACY.md](PRIVACY.md).
+
+## Credentials
+
+- **`INFERD_API_KEY`**: one full-access key (key id `default`). Changing it needs a restart.
+- **`INFERD_API_KEYS_FILE`** (0.5.4): scoped keys, one per line, `<id> <scopes> <secret>`; lines starting with `#`
+  are comments. The file must belong to the server's user and not be readable by group or others (`chmod 600`), each
+  secret has 16+ printable characters, and ids and secrets are unique. Both settings can be used together.
+
+  ```
+  # id        scopes         secret
+  agent-1     read           3b1f...e9 (16+ characters)
+  prometheus  metrics        9c4a...07
+  ops         admin          d2e8...51
+  ```
+
+| Scope | Allows |
+|---|---|
+| any valid key | `/health`, `/ping`, `/version` |
+| `read` | `POST /v1/chat/completions`, `/v1/completions`, `/tokenize`, `/detokenize`; `GET /v1/models` |
+| `metrics` | `GET /metrics` |
+| `admin` | everything: also `/v1/contexts` (create, list, read, offload, delete), `/v1/sessions` (list, offload, delete), `/v1/cache`, `/v1/requests`, and any other path |
+
+  A `read` key can still launch agents from a saved context and name a `session` in its requests (that is how agents
+  run), but it cannot create, list, offload or delete contexts or sessions, or read the cache statistics. A missing
+  scope answers **403** `insufficient_scope`; a missing or unknown key **401** `invalid_api_key`.
+- **Rotation and revocation without a restart.** The server checks the keys file at most once a second (on requests)
+  and reloads it when it changes; `kill -HUP <front-end pid>` reloads it at once. To revoke a key, delete its line;
+  to rotate, add the new key, move clients to it, then delete the old line. A file that stops parsing (or loses its
+  permissions) revokes every key in it until it is fixed, and the server log says why; `INFERD_API_KEY` is never
+  affected. At start, a keys file that does not parse stops the server.
+- **Audit log.** With a keys file the front end logs one JSON line per request to its log (`serve-<port>.log`): time,
+  key id (`null` when no valid key was given), method, path, status, duration, client address and `X-Request-Id`.
+  It never logs a secret or a request body. `INFERD_AUDIT_LOG=<file>` writes the lines to a file of their own (mode
+  600), `INFERD_AUDIT_LOG=1` turns them on with only `INFERD_API_KEY`, and `INFERD_AUDIT_LOG=0` turns them off.
 
 ## Prompt injection in agent and tool use
 
@@ -102,8 +137,8 @@ it can steer what it proposes next. inferd has no filter for this, and no model-
   its content: a valid JSON object can still carry an injected instruction or a harmful value.
 - Tool-call arguments are parsed, but they are **not** validated against the tool's declared JSON schema. A call
   cut off by `max_tokens` is never returned as an executable call (it carries `inferd.incomplete_tool_call` instead).
-- One API key is one tenant. Contexts and sessions are visible to every key holder, so agents of different trust
-  levels sharing one server can read, replace or delete each other's saved contexts.
+- One server is one tenant. Names are not ownership: every `admin` key can list, replace or delete any saved context
+  or session, and a `read` key can launch from any context and name any session ([Credentials](#credentials)).
 
 **Recommendations:**
 
@@ -118,5 +153,6 @@ it can steer what it proposes next. inferd has no filter for this, and no model-
    you need images from the web, fetch them in your client, check them, and send them inline.
 6. Build saved contexts only from documents you trust, and drop an agent's `session` once it has read something you
    no longer want in its history. Use `"inferd": {"cache": "drop"}` for one-off agents that handle untrusted input.
-7. Run one server (port and key) per trust level when agents of different trust levels share a Mac: one key cannot
-   keep them apart.
+7. Give agents `read` keys and keep `admin` for the code that manages contexts and sessions, so an agent led astray
+   cannot delete or replace them. Run one server per trust level when agents of different trust levels share a Mac:
+   keys cannot keep their sessions and contexts apart.

@@ -115,6 +115,8 @@ recently by someone else.
 - `INFERD_API_KEY=<secret>`: every endpoint (`/health` included) requires `Authorization: Bearer <secret>`. It is
   **required** (the front end refuses to start without one of 16+ characters) when `--host` (`INFERD_HOST=` for `run.sh`)
   is not a loopback address. One key is one tenant: it keeps other hosts out, it does not isolate agents.
+- `INFERD_API_KEYS_FILE=<file>` (0.5.4): scoped keys (`read`, `metrics`, `admin`), revocable without a restart, with a
+  per-key audit log ([SECURITY.md](../SECURITY.md#credentials)).
 - The engine socket lives in an owner-only directory (`$TMPDIR/inferd-<uid>`, mode 700; `INFERD_RUN_DIR`), the
   socket itself is mode 600, and `run.sh` refuses a stale path that is not a socket owned by you. The front end
   refuses to connect to a socket that is not yours.
