@@ -1112,6 +1112,7 @@ struct Scheduler {
     return victim;
   }
   uint64_t stat_snap_refused = 0;  // opportunistic snapshots not taken (SNAP_KEEP_LIVE: only chains' last snapshots left)
+  uint64_t stat_ms_dropped = 0;  // planned mid-step snapshots the model refused at the final step size (never expected)
   // Evict least-recently-used trie leaves until `blocks` blocks and `slots` slots are free.
   // `keep`: a node whose snapshot the caller is about to use (never the victim, nor its snapshot dropped).
   // opportunistic: the slot is for a decode snapshot; with SNAP_KEEP_LIVE it never takes a chain's last snapshot.
@@ -2502,7 +2503,10 @@ struct Scheduler {
       if (!s.decoding()) {
         if (budget <= 0) continue;
         const bool sh = !cls_pf && prefill_short > 0 && (int)s.tokens.size() - s.computed <= prefill_short;
-        const int avail = sh ? budget : budget - std::min(short_left, budget * 3 / 4);  // long ones keep >= 1/4
+        // long ones keep >= 1/4. short_left never goes below 0 (below): a MID_SNAP run-on takes a short prompt past the
+        // chunk it was counted for, and a negative short_left once gave the next long prompt MORE than the budget
+        // (avail > budget: a 2,138-row step on a 2,112-row model, then the mid-step snapshot's abort; gh054, 30 Nov).
+        const int avail = std::min(budget, sh ? budget : budget - std::min(short_left, budget * 3 / 4));
         if (avail <= 0) continue;
         n = std::min(avail, chunk_want(s));
         if (mid_snap == 1 && (running.size() == 1 || cls_pf) && !mtp && (!drafter || d) && s.pend.empty() && s.snap_pts.size() == 1 &&
@@ -2521,7 +2525,7 @@ struct Scheduler {
           if (rest > n && rest <= avail && m.mid_snap_ok(planned, rest, n)) ms_cand = n, n = rest;
         }
         budget -= n;
-        if (sh) short_left -= n;
+        if (sh) short_left = std::max(0, short_left - n);
       } else {
         spec = s.spec_ok && !(mtp && mtp->max_dec > 0 && n_dec > mtp->max_dec);  // MtpDrafter::max_dec
         n = spec ? rows_for(s) : 1;
@@ -2605,6 +2609,22 @@ struct Scheduler {
     }
     int T = m.set_batch(step_host);
     int ms_dst = -1;  // MID_SNAP: the snapshot slot written mid-step, rows before the point ms_row
+    // A planned mid-step point is re-checked against the step's final rows T (planning saw a lower bound): the backend
+    // may refuse a T it cannot hold (Qwen35: T <= max_tokens). Refused, the point is dropped with a log line (the prefix
+    // cache just lacks that snapshot; the step's outputs are unchanged) instead of the backend aborting the engine.
+    auto ms_refused = [&](const Seq& s, int row, int rows) {
+      static int logged = 0;
+      if (logged++ < 8)
+        fprintf(stderr, "step: mid-step snapshot dropped (request %llu, row %d of %d, step rows %d): the model refused the point\n",
+                (unsigned long long)s.req.id, row, rows, T);
+      stat_ms_dropped++;
+    };
+    if (ms_row > 0 && !m.mid_snap_ok(T)) {
+      Seq& s = running[who[0]];
+      s.snap_pts.erase(s.snap_pts.begin());
+      ms_refused(s, ms_row, counts[0]);
+      ms_row = 0;
+    }
     if (ms_row > 0) {
       if (work.size() != 1) { fprintf(stderr, "step: mid-step snapshot beside other sequences\n"); abort(); }
       Seq& s = running[who[0]];
@@ -2625,6 +2645,7 @@ struct Scheduler {
       if (j == who.size() || work[j].spec || counts[j] <= row) { fprintf(stderr, "step: mid-step snapshot lost its sequence\n"); abort(); }
       Seq& s = running[who[j]];
       s.snap_pts.erase(s.snap_pts.begin());
+      if (!m.mid_snap_ok(T, counts[j], row)) { ms_refused(s, row, counts[j]); continue; }
       const int sa = s.computed + row;
       std::vector<std::pair<int, int>> ms;
       snapshot_at(s, sa, ms);
