@@ -1392,9 +1392,11 @@ class ThinkScan:
     span may cross a single line end, as CommonMark's do, never a blank line) is quoted only if that span closes before
     the paragraph ends. Qwen-family models quote the marker as "`\n</think>`" (the template always puts a newline
     before it), so the line-bounded first version of this rule took that for the end (served check, 30 Nov). A marker
-    whose span is still open at a blank line or at the end of the reply was the real one: the real boundary is
-    followed by the template's blank line ("</think>\n\n"), so a stray backtick costs a few characters of streaming
-    delay, never the answer. Fenced blocks are not tracked: an unclosed ``` in the reasoning could otherwise hide the
+    whose span is still open at a blank line, 400 characters after it (LOOK) or at the end of the reply was the real
+    one. Qwen templates follow the real boundary with a blank line ("</think>\n\n"), which resolves it at once; GLM and
+    DeepSeek go straight on with the answer, and the LOOK cap bounds the wait (and the risk that an answer's own code
+    span closes a stray backtick from the reasoning). So a stray backtick costs at most a few hundred characters of
+    streaming delay. Fenced blocks are not tracked: an unclosed ``` in the reasoning could otherwise hide the
     real marker and turn the whole answer into reasoning; a marker inside a fenced block ends the reasoning as before.
 
     The engine's structured-output grammar (src/core/grammar.h, CodeScan) arms at a marker only with no inline span
@@ -1402,6 +1404,8 @@ class ThinkScan:
     JSON). It never arms where this scanner says quoted.
 
     find(text, final) keeps its state between pieces, so streamed and whole text split alike."""
+
+    LOOK = 400  # characters after a marker in an open span within which the span must close for it to be a quote
 
     def __init__(self, marker):
         self.m = marker
@@ -1432,7 +1436,9 @@ class ThinkScan:
         """With a span open, just after a marker: does it close before the paragraph ends? -> True, False (a blank
         line or the reply's end came first), None (undecided: s ran out first)."""
         inline, run, blank = self.inline, 0, False
-        for ch in s:
+        for n, ch in enumerate(s):
+            if n >= self.LOOK:  # a quote closes within a few characters; an answer must not wait on a stray backtick
+                return False
             if ch == "`":
                 run += 1
                 blank = False

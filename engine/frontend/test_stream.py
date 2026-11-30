@@ -140,6 +140,13 @@ class QuotedThinkEnd(unittest.TestCase):
              "separates the reasoning.\n")
         self.check(r + "</think>\n\nIt marks the end of the reasoning.", r, "It marks the end of the reasoning.")
 
+    def test_lookahead_is_bounded(self):  # GLM / DeepSeek: no blank line after the real marker; 400 characters decide
+        r = "A stray ` here.\n"
+        ans = "The answer runs on " + "and on " * 80 + "with `code` later."
+        self.check(r + "</think>" + ans, r, ans)
+        quoted = "Quote `\n</think>" + "x" * 300 + "` ok.\n"  # a span closing within the window is still a quote
+        self.check(quoted + "</think>\n\nA", quoted, "A")
+
     def test_blank_line_ends_a_span(self):  # never across a paragraph break
         r = "Odd ` tick\n\nmore\n"
         self.check(r + "</think>\n\nAnswer", r, "Answer")

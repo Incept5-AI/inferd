@@ -114,8 +114,9 @@ Inkling servers a `logprobs` request also takes the host path (no GPU picks, pip
   the stream has started is a `data: {"error": ...}` event followed by `[DONE]`. After `INFERD_SSE_KEEPALIVE` seconds
   (default 15, 0 off) without an event (queueing, a long prefill), the stream sends an SSE comment `: keep-alive`.
 - Reasoning: `reasoning_content` ends at the model's `</think>`; one quoted inside inline code (`` `</think>` ``, the
-  span closed before the paragraph ends) stays reasoning. A span left open at a blank line or at the end of the reply
-  does not hide the marker, so a stray backtick cannot turn the answer into reasoning.
+  span closed before the paragraph ends and within 400 characters) stays reasoning. A span left open at a blank line,
+  past those 400 characters or at the end of the reply does not hide the marker, so a stray backtick cannot turn the
+  answer into reasoning (it delays the stream by at most that much).
 - Tool calls stream as OpenAI deltas while they are generated: the first delta for a call carries `index`, `id`,
   `type` and `function.name` (arguments `""`), later ones `function.arguments` pieces; string parameters stream as
   they are written, other parameters arrive whole when complete. The arguments concatenate to the same JSON string as
