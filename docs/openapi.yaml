@@ -368,6 +368,20 @@ paths:
               schema: {$ref: '#/components/schemas/CacheStats'}
         '401': {$ref: '#/components/responses/Unauthorized'}
 
+  /v1/requests:
+    get:
+      tags: [Agent contexts]
+      operationId: getRequestsInFlight
+      summary: Completions in flight and the stage each has reached (front end only; 0.5.3)
+      responses:
+        '200':
+          description: "`requests` (oldest first: `path`, `stage`, `age_s`, `stages` {stage: seconds since acceptance},
+            `engine_requests`), `event_loop_lag_max_s`, `engine_alive`."
+          content:
+            application/json:
+              schema: {type: object}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+
   /tokenize:
     post:
       tags: [Tokenizer]

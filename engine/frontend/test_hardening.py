@@ -1307,5 +1307,34 @@ class Served053(unittest.TestCase):
         self.assertEqual("".join(d.get("content") or "" for d in ds), "hello")
 
 
+class RequestStages(unittest.TestCase):  # issue #13: GET /v1/requests shows where a request is, without the engine
+    def test_stage_while_engine_holds_it_and_cleanup(self):
+        async def main():
+            eng, fake = fresh()
+            fake.gen_gate = asyncio.Event()
+            async with client() as c:
+                t = asyncio.create_task(c.post("/v1/chat/completions", json={**CHAT, "enable_thinking": False}))
+                await settle()
+                r = (await c.get("/v1/requests")).json()
+                self.assertEqual(len(r["requests"]), 1, r)
+                q = r["requests"][0]
+                self.assertEqual(q["stage"], "submitted")
+                self.assertTrue({"prepared", "lock_wait", "locked", "written", "submitted"} <= set(q["stages"]), q)
+                self.assertIn("event_loop_lag_max_s", r)
+                fake.gen_gate.set()
+                self.assertEqual((await t).status_code, 200)
+                await settle()
+                self.assertEqual((await c.get("/v1/requests")).json()["requests"], [])
+                # streamed: in flight until the stream ends
+                r = await c.post("/v1/chat/completions", json={**CHAT, "enable_thinking": False, "stream": True})
+                self.assertEqual(r.status_code, 200)
+                await settle()
+                self.assertEqual((await c.get("/v1/requests")).json()["requests"], [])
+                # refused before the engine: no leftover trace
+                await c.post("/v1/chat/completions", json={**CHAT, "max_tokens": -5})
+                self.assertEqual((await c.get("/v1/requests")).json()["requests"], [])
+        run(main())
+
+
 if __name__ == "__main__":
     unittest.main()

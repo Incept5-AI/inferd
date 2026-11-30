@@ -108,6 +108,13 @@ who is preempted first when the KV pool runs dry (lowest first).
 `kv_pinned`, `snapshots`, `session_snapshots`, `sessions`, `running`, `waiting`, `preempted`, and the SSD tier
 (`entries`, `gib`, `spilled`, `restored`, seconds spent).
 
+`GET /v1/requests` (0.5.3) lists the chat and text completions in flight, oldest first, answered by the front end alone
+(no engine round trip, so it still answers when the engine socket is stuck): each request's `path`, `age_s`, current
+`stage` and the seconds since acceptance at which it reached each stage: `prepared` (rendered and tokenized),
+`lock_wait` / `locked` / `written` / `submitted` (writing it to the engine socket), `first_event` (the engine's first
+event for it). `event_loop_lag_max_s` is the front end's worst event-loop delay over the last minute. A request whose
+first event came `INFERD_STALL_LOG` seconds (default 10, 0 off) or more after acceptance is logged with its stages.
+
 ## Where it pays
 
 Measured with [bench/agents_scenarios.py](../bench/agents_scenarios.py) (raw results and build states:

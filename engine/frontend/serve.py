@@ -245,10 +245,58 @@ def tail_ws_classes():
 if not GEN_SNAP:
     print("serve: decode snapshots off (the chat template re-renders earlier answers differently; INFERD_GEN_SNAP=1 "
           "forces them)", file=sys.stderr, flush=True)
+# ---- Request stages (issue #13): where a request is between the HTTP front end and the engine. Every chat / text
+# completion carries a Trace from acceptance; its stages are stamped in seconds since then: prepared (rendered and
+# tokenized), lock_wait / locked / written / submitted (the engine socket: Engine.submit's lock, write and drain, per
+# engine request), first_event (the engine's first event for it). GET /v1/requests lists the requests in flight with
+# their current stage, and the event loop's worst lag over the last minute (a blocked loop stalls every request).
+# A request whose first event came INFERD_STALL_LOG seconds (default 10; 0 off) or more after acceptance is logged
+# with its stages.
+STALL_LOG = _env_num("INFERD_STALL_LOG", 10.0, 0, 1e9, float)
+_trace = contextvars.ContextVar("inferd_trace", default=None)
+_traces = {}      # id -> Trace, in flight
+_rid_trace = {}   # engine request id -> Trace, until its first event
+_loop_lag = collections.deque()  # (monotonic time, lag s) of the last minute's samples
+
+
+class Trace:
+    def __init__(self, path):
+        self.t0, self.path, self.stage, self.marks, self.rids, self.open = time.monotonic(), path, "accepted", {}, set(), 0
+        _traces[id(self)] = self
+
+    def mark(self, stage):
+        self.stage = stage
+        self.marks.setdefault(stage, round(time.monotonic() - self.t0, 4))
+
+    def released(self, rid):
+        self.rids.discard(rid)
+        if not self.rids:
+            self.done()
+
+    def done(self):
+        if _traces.pop(id(self), None) is not None and STALL_LOG and self.marks.get("first_event", 0) >= STALL_LOG:
+            print(f"serve: slow start {self.path}: {json.dumps(self.marks)}", file=sys.stderr, flush=True)
+
+    def view(self):
+        return {"path": self.path, "stage": self.stage, "age_s": round(time.monotonic() - self.t0, 3),
+                "stages": self.marks, "engine_requests": len(self.rids)}
+
+
+async def _lag_loop():
+    while True:
+        t = time.monotonic()
+        await asyncio.sleep(0.25)
+        now = time.monotonic()
+        _loop_lag.append((now, now - t - 0.25))
+        while _loop_lag and _loop_lag[0][0] < now - 60:
+            _loop_lag.popleft()
+
+
 @contextlib.asynccontextmanager
 async def _lifespan(_app):  # FastAPI's lifespan (on_event("startup") is deprecated); engine and _expire_loop are below
     await engine.connect()
     asyncio.create_task(_expire_loop())
+    asyncio.create_task(_lag_loop())
     yield
 
 
@@ -318,6 +366,8 @@ class Engine:
             while line := await reader.readline():
                 ev = json.loads(line)
                 rid = ev["id"]
+                if _rid_trace and (tr := _rid_trace.pop(rid, None)) is not None:
+                    tr.mark("first_event")
                 g = self.gen.get(rid)
                 if g is not None:
                     if "t" in ev:
@@ -352,13 +402,27 @@ class Engine:
             if hdr is not None:
                 self.gen[rid] = (hdr, [])
         written = False
+        tr = _trace.get() if op == "gen" and not body.get("ctx") else None
+        if tr is not None:
+            tr.mark("lock_wait")
+            tr.rids.add(rid)
+            _rid_trace[rid] = tr
         try:
             async with self.lock:
+                if tr is not None:
+                    tr.mark("locked")
                 self.writer.write((json.dumps(dict(body, op=op, id=rid)) + "\n").encode())
                 written = True  # in the transport's buffer: the engine may act on it from here on
+                if tr is not None:
+                    tr.mark("written")
                 await self.writer.drain()
+            if tr is not None:
+                tr.mark("submitted")
         except BaseException:  # failure or cancellation (CancelledError too, Codex review R07): no queue may outlive
             self.queues.pop(rid, None)  # the request, and a request the engine may have seen is cancelled there
+            if tr is not None:
+                _rid_trace.pop(rid, None)
+                tr.released(rid)
             if written:
                 self.background(self.cancel_quiet(rid))
             raise
@@ -379,6 +443,9 @@ class Engine:
 
     def release(self, rid):
         self.queues.pop(rid, None)
+        tr = _rid_trace.pop(rid, None)
+        for t in ([tr] if tr is not None else [t for t in _traces.values() if rid in t.rids]):
+            t.released(rid)
 
     async def call(self, op, **fields):
         """One control op (or a context save, op "gen" with "ctx") -> its done event."""
@@ -2264,6 +2331,15 @@ async def offload_session(sid: str):
     return {"id": sid, "object": "session", "offloaded": True}
 
 
+@app.get("/v1/requests")
+async def requests_in_flight():
+    """Chat / text completions in flight and the stage each has reached (issue #13), oldest first; the event loop's
+    worst lag over the last minute. Answered by the front end alone (no engine round trip)."""
+    rs = sorted((t.view() for t in list(_traces.values())), key=lambda r: -r["age_s"])
+    return {"requests": rs, "event_loop_lag_max_s": round(max((l for _, l in _loop_lag), default=0.0), 4),
+            "engine_alive": engine.alive}
+
+
 @app.get("/v1/cache")
 async def cache_stats():
     """KV pool, snapshot slots, pinned contexts, sessions and the SSD tier, in engine units (blocks of 32 tokens)."""
@@ -2363,9 +2439,15 @@ async def chat(req: Request):
         body["_force"] = TOOL_DIALECT.force()
     elif tc not in (None, "none"):
         body["_force"] = TOOL_DIALECT.force(tc)
-    if body.get("response_format") is not None:
-        return _echo_id(await structured_chat(body), xr)
-    return _echo_id(await complete(body), xr)
+    tr = Trace("/v1/chat/completions")
+    _trace.set(tr)
+    try:
+        if body.get("response_format") is not None:
+            return _echo_id(await structured_chat(body), xr)
+        return _echo_id(await complete(body), xr)
+    finally:
+        if not tr.rids:  # never reached the engine, or already ended (a non-streamed reply)
+            tr.done()
 
 
 # ---- /v1/completions (legacy text completions): the prompt is tokenized as given (no chat template), then the same
@@ -2456,7 +2538,14 @@ async def completions(req: Request):
             return _bad("prompt", "a prompt is empty").response()
         if any(t < 0 or t >= vocab for t in p["tokens"]):
             return _bad("prompt", f"token ids must be in [0, {vocab})").response()
-    return _echo_id(await complete(body, prompts), xr)
+    tr = Trace("/v1/completions")
+    tr.mark("prepared")
+    _trace.set(tr)
+    try:
+        return _echo_id(await complete(body, prompts), xr)
+    finally:
+        if not tr.rids:
+            tr.done()
 
 
 # ---- vLLM's tokenizer endpoints
@@ -2699,6 +2788,8 @@ async def complete(body, prompts=None):
             body, ctx_tokens = await apply_context(body)  # "inferd": {"context", "effort"} (agent contexts)
             prompt, thinking = await preprocess(render, body)  # bounded: INFERD_MAX_PREPROCESS
             prompts = [prompt]
+            if (tr := _trace.get()) is not None:
+                tr.mark("prepared")
         else:
             ctx_tokens, thinking = None, False
     except ApiError as e:
