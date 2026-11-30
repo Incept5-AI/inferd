@@ -54,6 +54,12 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
   0 turns it off), so client body or idle timeouts do not fire while a request queues or prefills. SSE clients ignore
   comment lines; a hand-written parser must skip lines that start with `:`.
 
+### Docs
+
+- Running hundreds of agents (256+): the five limits our 256- to 512-agent runs on the 512 GB Mac Studio had to raise
+  (open files, front-end in-flight and context caps, the engine's inbox, macOS `kern.ipc.somaxconn`, the event timeout),
+  how to keep the macOS setting across reboots, and the server line used ([docs/MACHINES.md](docs/MACHINES.md#running-hundreds-of-agents-256)).
+
 ### Added
 
 - `GET /v1/requests`: the completions in flight and the stage each has reached (prepared, writing to the engine,

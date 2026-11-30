@@ -303,6 +303,9 @@ print(reply.choices[0].message.content)
 It can start and stop local inferd instances, adjust per-instance settings, and display live Prefill and Decode rates.
 Install it separately using the [app's installation guide](https://github.com/Linwei-Chen/inferd-control#install), which lists the supported inferd versions. The app interface is in Simplified Chinese.
 
+Serving 256 or more agents needs a few raised limits (open files, the front end's in-flight cap, the engine's inbox, macOS's
+listen queue, a longer event timeout): [docs/MACHINES.md](docs/MACHINES.md#running-hundreds-of-agents-256).
+
 ## Benchmarks
 
 What one machine sustains: every agent holds its own conversation and they all send their next turn at once,

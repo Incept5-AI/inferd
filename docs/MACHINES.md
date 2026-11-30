@@ -202,6 +202,65 @@ Pro row", `16 1024 24 30 147456`); 256 GB and up the Studio row below. `--dry-ru
 The README's mini rows were written for 0.1.0 before the auto-sized pool; the overnight values are what produced the
 fleet results in RESULTS.md (a). When the two disagree, the overnight values are the measured ones.
 
+## Running hundreds of agents (256+)
+
+The defaults are sized for up to ~200 agents. Our 256-, 320-, 384- and 512-agent runs on the 512 GB Mac Studio (20 and
+26 November, Flash-Next, 16k contexts per agent) each needed the settings below. Each one failed a run until it was raised.
+None of them changes compute or output: they are limits on files, connections, queues and timeouts. Names and defaults
+are as in 0.5.3's code.
+
+| # | limit (default) | what happens at the default | set to | where |
+|---|---|---|---|---|
+| 1 | open files per process, `ulimit -n` (256 in a macOS shell) | `Errno 24 Too many open files` in the front end and in the client: every agent holds a socket | `ulimit -n 16384` | the shell that runs `run.sh`, and the shell that runs the client |
+| 2 | front end `INFERD_MAX_INFLIGHT` (256), `INFERD_MAX_CONTEXTS` (256), `INFERD_MAX_CONTEXT_MB` (1024) | HTTP 503 at exactly 256 agents | `INFERD_MAX_INFLIGHT=1024 INFERD_MAX_CONTEXTS=1024 INFERD_MAX_CONTEXT_MB=4096` | environment of `run.sh` |
+| 3 | engine `INFERD_INBOX_MIB` (512 MiB, about 228 prompts of 16k tokens) | `error: overloaded: the engine's request inbox is full (INFERD_INBOX_MIB)`; the front end returns it as HTTP 500 (0.5.3 still does) | `INFERD_INBOX_MIB=4096` | environment of `run.sh` |
+| 4 | macOS `kern.ipc.somaxconn` (128) | `Connection reset by peer` within 1 ms of a burst of new connections (the listen queue overflows; 160 agents never hit it) | `sudo sysctl kern.ipc.somaxconn=1024` | the Mac; lost on reboot (see below) |
+| 5 | front end `INFERD_EVENT_TIMEOUT` (1800 s without an engine event) | HTTP 504 for the last prompts of the first round: priming 256-512 agents of 16k takes 17-38 minutes | `INFERD_EVENT_TIMEOUT=7200` | environment of `run.sh` |
+
+Also on the client side: give it a long request timeout (our client, `bench/quick64.py`, ran with `--timeout 3600` at 256
+agents and `--timeout 7200` at 512), and raise its `ulimit -n` too. If you drive the server through `ssh -L`, one tunnel
+carries about 245 connections, because sshd's own 256-file limit applies: use two tunnels behind a TCP relay, or run the
+client on the Studio.
+
+The memory side: at 256 agents the default GPU budget (480 GiB on the 512 GB Studio, `iogpu.wired_limit_mb` 0) was
+enough. The 512-agent run raised it to 504 GiB with `sudo sysctl iogpu.wired_limit_mb=516096`, also lost on reboot.
+We found no thread or process-count limit to raise; the five above are the full list.
+
+The server line used at 256 agents (Flash-Next, 26 Nov; that run also set its own preset and MTP options), the 160-agent
+line scaled by 1.6:
+
+```bash
+ulimit -n 16384
+export INFERD_MAX_INFLIGHT=1024 INFERD_MAX_CONTEXTS=1024 INFERD_MAX_CONTEXT_MB=4096 \
+       INFERD_INBOX_MIB=4096 INFERD_EVENT_TIMEOUT=7200 PREFILL_PRIO=256
+sudo sysctl kern.ipc.somaxconn=1024
+MODEL=... ./run.sh 8300 256 2048 84 464 65536     # port, agents, step tokens, KV GiB, snapshots, max context
+```
+
+KV 84 GiB holds 4.8M tokens, about 18.9k per agent: never size KV below the agents' contexts. Snapshot slots are 1.8
+per agent, and `PREFILL_PRIO` equals the agent count. At 512 agents: `run.sh 8440 512 2048 168 928 65536` with
+`PREFILL_PRIO=512`. That run allocated 459.2 GiB, so check the `memory: ... -> X allocated` start-up line against the
+budget.
+
+To keep `kern.ipc.somaxconn` (and, if you set it, `iogpu.wired_limit_mb`) across reboots, install a LaunchDaemon that
+sets it at boot. Or re-run the `sysctl` after every restart.
+
+```bash
+sudo tee /Library/LaunchDaemons/local.inferd.sysctl.plist > /dev/null <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>local.inferd.sysctl</string>
+  <key>ProgramArguments</key><array>
+    <string>/usr/sbin/sysctl</string><string>kern.ipc.somaxconn=1024</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+</dict></plist>
+PLIST
+sudo launchctl bootstrap system /Library/LaunchDaemons/local.inferd.sysctl.plist
+sysctl kern.ipc.somaxconn     # 1024
+```
+
 ## Mac mini M4 Pro: works, lightly tested (1 November 2026)
 
 **Status: not fully tested.** One afternoon of checks on one machine (64 GB, 20-core GPU, macOS 27.0.1). Use it to
