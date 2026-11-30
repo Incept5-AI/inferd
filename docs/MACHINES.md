@@ -155,6 +155,18 @@ end-to-end numbers as indicative, and judge small optimisations on the Studio (t
 continued" and "Lessons from the mlx.fast competition"). Its measured ALU rates (`micro/fma_rate.mm`): f32 14.8, f16
 19.2, half2 26.1 TFLOPS.
 
+## 0.5.2 release gate (30 November 2026)
+
+0.5.2 adds Inco AI's DFlash2 draft model for Inkling 2 Mini (a new drafter in `ink_server`, the named model `inkling`
+and `run.sh`'s default drafter choice); every other model's `build/` path is unchanged (byte checks against 0.5.1 on a
+Mac Studio M5 Ultra 256 GB, a Mac Studio M5 Ultra 512 GB and a Mac mini M5 Pro: the 27B, 9B, 4B, Flash-Next, GLM-5.3-Flash,
+DeepSeek V4.1 Flash, Hy4-flash, GLM-5.3 and Inkling legs all identical). The 0.5.2 tarball passed
+`tools/release_gate.sh` from a fresh unpack on the same four Macs as 0.5.1, with the same results there (drafted vs
+plain: 3/4 sequences identical on the M5 Ultra, M5 Pro and M4 Pro, 2/4 on the M6, every divergence a near-tie). Served
+text through `run.sh`: the 27B with its drafter and Inkling are byte-identical to 0.5.1 (9/9 each, Mac mini M6), and
+Inkling's three drafter settings (DFlash2, DSpark, none) give byte-identical replies (9/9, Mac mini M5 Pro, after a
+clean `./install.sh --model inkling`, which fetched both repositories at their pinned revisions).
+
 ## 0.5.1 release gate (29 November 2026)
 
 0.5.1 changes the front end and `run.sh` only (GGUF files on the Mac); its `build/` binaries and Metal kernels are
