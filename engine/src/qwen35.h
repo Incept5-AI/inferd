@@ -635,7 +635,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     io.out_row = g.alloc(std::max(max_seqs * kMaxBlock, 2 * kMaxTree) * 4);  // (token trees: up to kMaxTree rows)
     io.block_table = g.alloc((size_t)max_seqs * max_blocks * 4);
     ms_tab = g.alloc(16);
-    if (knob::i(KN::MID_SNAP) >= 2) ms_tab2 = g.alloc((size_t)kMs2Regions * max_seqs * 4);  // MID_SNAP=2 tables
+    if (knob::i(KN::MID_SNAP) < 0 || knob::i(KN::MID_SNAP) >= 2) ms_tab2 = g.alloc((size_t)kMs2Regions * max_seqs * 4);  // MID_SNAP=2 tables
     rs_tab = g.alloc((size_t)max_seqs * 2 * 4);  // SNAP_CAPTURE: per verify sequence (k, dst slot)
     for (int i = 0; i < 2 * max_seqs; i++) rs_tab.ptr<int>()[i] = -1;
     for (int i = 0; i < ng; i++) {
@@ -1899,7 +1899,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     // Flash-Next (fn-decode 22 Nov): + the PLE conv history at the point (ple_conv writes it into the slot); QSA keys
     // and pools live in the KV blocks (the point is block-aligned), MTP stays off. Default on since fn-decode c21
     // (22 Nov): snapshot bytes identical; served text = an uncached prompt's (one step, no tail); 2k TTFT -8%.
-    static const bool fn_ms = knob::i(KN::MID_SNAP) >= 1;
+    static const bool fn_ms = knob::i(KN::MID_SNAP) != 0;  // -1 auto resolves to 1 or 2
     return (cfg.qwen4 ? fn_ms : !ple_state.buf) && !cfg.sandwich() && !cfg.mtp && !state_bf16 && !conv_state.empty() &&
            (gdn_pf_all || cfg.qwen4) && fn_gdn_pf > 0 && T >= fn_gdn_pf && cfg.ldk == 128 && fn_gdn_r > 1 && cfg.ldv % (4 * fn_gdn_r) == 0 &&
            cfg.conv_k == 4 && T <= max_tokens;

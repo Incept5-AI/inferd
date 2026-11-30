@@ -349,12 +349,12 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `ADMIT_LOOKAHEAD` | bit-changing? | all | 8 | 8 | 8 | 8 | admission look-ahead |
 | `ADMIT_AGE` | bit-changing? | all | 4 | 4 | 4 | 4 | admission age |
 | `ADMIT_RESERVE` | bit-changing? | all | 512 | 512 | 512 | 512 | generated tokens budgeted per admitted turn |
-| `ADMIT_GATHER_MS` | bit-changing? | all | 0 | 0 | 0 | 0 | an idle engine waits for requests right behind the first (gap ms; 0 off) |
+| `ADMIT_GATHER_MS` | bit-changing? | all | 5 | 5 | 5 | 5 | an idle engine waits for requests right behind the first (gap ms; 0 off; default 5 since land2, 30 Nov: midsnap B, follow-up bursts start in one step) |
 | `ADMIT_GATHER_MAX_MS` | bit-changing? | all | 100 | 100 | 100 | 100 | ADMIT_GATHER_MS: longest wait from the first request |
 | `EVICT_BATCH` | bit-changing? | all | 64 | 64 | 64 | 64 | snapshots evicted per batch |
 | `FANOUT_MIN` | bit-changing? | all | 1024 | 1024 | 1024 | 1024 | shared tokens worth waiting for |
 | `SNAP_BRANCH_MIN` | bit-changing? | all | 256 | 256 | 256 | 256 | snapshot where a prompt branches (0 off) |
-| `MID_SNAP` | bit-changing? | all | 1 | 1 | 1 | 1 | prompt-end snapshot inside the chunk that runs past it: 1 a lone prompt, 2 any step (midsnap: mixed steps, MTP, bf16 state); 0 off |
+| `MID_SNAP` | bit-changing? | all | -1* | -1* | -1* | -1* | prompt-end snapshot inside the chunk that runs past it: 1 a lone prompt, 2 any step (midsnap: mixed steps, MTP, bf16 state); 0 off; -1 auto (land2, 30 Nov: 2 except MTP targets, whose drafted text moves with it: set 2 explicitly there) [default: -1 = auto: 2, or 1 where an MTP drafter is attached] |
 | `SNAP_GEN` | bit-changing? | all | 128 | 128 | 128 | 128 | decode snapshot interval (rounded down to KV blocks) |
 | `DSNAP_SPILL` | bit-changing? | all | 1* | 1* | 1* | 1* | 0: a decode snapshot dropped as redundant (a deeper snapshot on its unbranched chain) is not written to the SSD tier (q27-gap 25 Nov; host-only) [default: 0 under `exact` / `fast` for a dense DFlash2 target (with SNAP_CAPTURE); 1 elsewhere] |
 | `SPILL_ASYNC` | same-bits | all | 1 | 1 | 1 | 1 | SSD tier: file writes on a writer thread (the state slot copied to host memory, KV blocks pinned until written; restores and drops wait for the writer). Host-only, same bits (q27-gap 25 Nov; default 1 since 28 Nov, user decision; 0 = synchronous writes) |

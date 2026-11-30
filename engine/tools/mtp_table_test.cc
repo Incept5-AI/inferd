@@ -189,10 +189,15 @@ static void run(int K, int blocks, int max_running, int nreq, uint32_t seed) {
 
 int main() {
   setenv("COPY_DRAFT", "0", 1);  // copy chains skip the MTP draft; test the MTP path itself
-  for (int K = 1; K <= 7; K++) {
-    run(K, /*blocks=*/4096, /*max_running=*/8, 300, 100 + K);
-    run(K, /*blocks=*/96, /*max_running=*/8, 200, 200 + K);  // tight pool: preemption, eviction
+  // MID_SNAP: the default (auto) resolves to 1 with an MTP drafter; MID_SNAP=2 set explicitly is the opt-in, covered too
+  for (const char* ms : {"-1", "2"}) {
+    setenv("MID_SNAP", ms, 1);
+    for (int K = 1; K <= 7; K++) {
+      run(K, /*blocks=*/4096, /*max_running=*/8, 300, 100 + K);
+      run(K, /*blocks=*/96, /*max_running=*/8, 200, 200 + K);  // tight pool: preemption, eviction
+    }
   }
+  unsetenv("MID_SNAP");
   printf("%d checks, %d failed\n", total, fails);
   return fails ? 1 : 0;
 }

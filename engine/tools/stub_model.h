@@ -58,7 +58,7 @@ struct StubModel : Model {
   std::vector<int> pred, out_base, commit, emit;
   std::string err;
   // MID_SNAP=2 (midsnap lane): the stub writes slot dst after `row` of a sequence's rows, mid-step, as Qwen35 does
-  bool mid2 = knob::i(KN::MID_SNAP) >= 2;
+  bool mid2 = knob::i(KN::MID_SNAP) < 0 || knob::i(KN::MID_SNAP) >= 2;  // -1 auto may resolve to 2
   std::vector<MidSnap> ms;
   uint64_t n_mid = 0;  // mid-step snapshots written
   bool mid_snap_ok(int, int rows, int row) const override { return mid2 && row >= 3 && row < rows; }

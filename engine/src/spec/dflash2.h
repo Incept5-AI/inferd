@@ -170,7 +170,7 @@ struct DFlash2 : spec::BlockDrafter {
       part = g.alloc((size_t)BT * Hkv * max_splits * 4 * (D + 2) * 4);  // sequences x row instance x splits x GQ
     }
     // set 2: MID_SNAP=2's rows before mid-step snapshot points (Scheduler::step), beside set 0's opening append
-    for (int k = 0; k < (knob::i(KN::MID_SNAP) >= 2 ? 3 : 2); k++) {
+    for (int k = 0; k < (knob::i(KN::MID_SNAP) < 0 || knob::i(KN::MID_SNAP) >= 2 ? 3 : 2); k++) {
       c_rows[k] = g.alloc(CT * 4);
       c_pos[k] = g.alloc(CT * 4);
       c_tseq[k] = g.alloc(CT * 4);

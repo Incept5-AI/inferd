@@ -874,6 +874,15 @@ struct Scheduler {
     // where it was measured) takes SNAP_CAPTURE=1 DSNAP_SPILL=0 unless set. D10 on follow-up turns (captured state vs
     // recompute, 27b-r0 6,144 positions): exact PASS on M5 Pro / M6 / M4 Pro, KV8 PASS; fast (KV8 + ATTN_IQ) FAILS the
     // median leg on all positions (M5 Pro, M6), so `fast` (and legacy / ane) keep 0 / 1 (results/capflip-2026-11-26).
+    {  // MID_SNAP auto (land2, 30 Nov, main option (b)): 2 everywhere except with an MTP drafter, where the mid-step
+      // prompt-end point changes the first drafted blocks and so (Flash-Next verify rows are not row-invariant) the
+      // drafted text: MTP keeps MID_SNAP=1 behaviour until it is gated under the bit-changing class (IDEAS).
+      const int ms = knob::i(KN::MID_SNAP);
+      if (ms < 0) mid_snap = mtp ? 1 : 2;
+      knob::note(KN::MID_SNAP, mid_snap, ms < 0);
+      fprintf(stderr, "inferd: MID_SNAP=%d (%s)\n", mid_snap,
+              ms < 0 ? (mtp ? "auto: 1 with an MTP drafter" : "auto") : knob::set(KN::MID_SNAP) ? "set explicitly" : "default");
+    }
     {  // ROW_CLASS: auto on where the model runs ROW_INV (with or without a drafter: plain must match drafted)
       const int rc = knob::i(KN::ROW_CLASS);
       row_class = rc < 0 ? mi.row_inv : rc > 0;
