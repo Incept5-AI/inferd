@@ -1,6 +1,6 @@
 # inferd knobs
 
-Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 647 knobs: 67 same-bits, 122 bit-changing, 221 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 102 experimental, 135 tooling.
+Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 659 knobs: 67 same-bits, 122 bit-changing, 233 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 102 experimental, 135 tooling.
 
 Values are those after the preset layer and before any model rule; `*` = the default has a model / machine / launch rule (see the doc). `--knobs` (or `INFERD_KNOBS=1`) prints the same table from a binary; `--print-config` prints the values a loaded server resolved.
 
@@ -149,7 +149,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `X1_LOOK` | bit-changing | all | 0 | 0 | 0 | 0 | StepPipeline (refactor X1, stage 3; needs X1_PICK=1 and no drafter): while every running request decodes greedily with no grammar, logit processing or logprobs and nothing waits, step n+1 (tokens fed from step n's picks on the GPU) is recorded and submitted before step n's picks are read. Drains (wa... |
 | `HY4_CLASS` | bit-changing | hy4 | 1 | 1 | 1 | 1 | hy4_server: no mixed steps (a decode step never shares a step with a prefill chunk, IDEAS #76: batch-invariant replies); 0 = mixed steps. Read in tools/hy4_server.mm |
 
-## perf (254)
+## perf (259)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -200,6 +200,11 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `G5_IGATE_FUSE` | same-bits | glm5f | 1 | 1 | 1 | 1 | GLM-5.3-Flash decode-sized MLA layers (G5_MLA_NORMS): the index gate computed inside g5_mla_norms (g5_mla_norms_g, 16 more threadgroups a row) instead of its own g5_mm_raw_lm launch; needs G5_IGATE_LM=1; same products in the same order: identical bits expected; opt-in |
 | `G5_IGATE_LM` | same-bits | glm5f | 1 | 1 | 1 | 1 | GLM-5.3-Flash: the indexer pool gate stored lane-major at load for g5_mm_raw_lm (512 contiguous bytes a simdgroup read; each lane sums the same products in the same order); 2 / 4: that many gate rows a simdgroup (g5_mm_raw_lm2 / 4: x read once for them); identical bits expected; opt-in (the studio-5... |
 | `G5_TOPK_ONE` | same-bits | glm5f | 1 | 1 | 1 | 1 | GLM-5.3-Flash: G5_TOPK_ML's top-512 select and key list in ONE launch (g5_tk_one: a 1,024-thread threadgroup per row, both radix passes in threadgroup memory); identical selection and list; opt-in (the studio-512 single-user gap) |
+| `ELASTIC_EXTENT` | bit-changing? | all | 512 | 512 | 512 | 512 | elastic KV: blocks per extent, the unit of commit (512 = 16,384 tokens) |
+| `ELASTIC_PAGE_KB` | bit-changing? | all | 64 | 64 | 64 | 64 | elastic KV: sparse page size of the KV data buffers (16, 64 or 256 KiB; scales use min(this, 64)) |
+| `ELASTIC_TICK_MS` | bit-changing? | all | 100 | 100 | 100 | 100 | elastic KV: how often an engine publishes its holdings and answers others' wants |
+| `ELASTIC_GROW_MS` | bit-changing? | all | 100 | 100 | 100 | 100 | elastic KV: after a refused grow, the ledger is not asked again for this long |
+| `ELASTIC_SHRINK_PER_STEP` | bit-changing? | all | 4 | 4 | 4 | 4 | elastic KV: extents given back per tick (bounds the pause) |
 | `CB_SPLIT` | bit-changing? | all | 0* | 0* | 0* | 0* | layers per command buffer (0 = one buffer per step) [default: 16 in inferd, 0 in the test tools] |
 | `W4A8_MAX` | bit-changing? | all | 256* | 256* | 256* | 256* | rows from which multi-row GEMMs leave W4A8 for MLX qmm / QA8 [default: 256; no-NAX: SG_MIN (or unlimited)] |
 | `W4A8_TM` | bit-changing? | all | 0 | 0 | 0 | 0 | W4A8 row tile (0: auto, 16 rows at M <= 16) |
@@ -408,7 +413,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `HY4_PREFIX_MIN` | bit-changing? | hy4 | 256 | 256 | 256 | 256 | hy4_server: the shortest matched prefix a slot reuses |
 | `HY_MQ_MIN` | bit-changing? | hy4 | 1073741824 | 1073741824 | 1073741824 | 1073741824 | Hy4: rows from which prefill uses the prefill MQA kernels (hy_lmqa_mq*); default never, so a prefill row has the decode row's bits; 16 = the old split (other prefill bits) |
 
-## ops (34)
+## ops (41)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -429,6 +434,13 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `INFERD_OUT_MIB` | same-bits | all | 64 | 64 | 64 | 64 | bytes queued to one client before it is dropped (MiB) |
 | `INFERD_OUT_STALL_S` | same-bits | all | 30 | 30 | 30 | 30 | seconds a client may stall reading before it is dropped |
 | `KV_FIT` | bit-changing? | all | 0 | 0 | 0 | 0 | an explicit kv_gib over the GPU budget is lowered to fit (default: warn) |
+| `ELASTIC_KV` | bit-changing? | all | 0 | 0 | 0 | 0 | elastic KV pool (issue #24): a fixed virtual block space with physical extents mapped as the pool grows and shrinks inside a KV budget shared with other engines on this Mac (KV_LEDGER); kv_gib becomes the minimum. Needs Metal placement sparse buffers (macOS 26.4+) |
+| `KV_MIN_GIB` | bit-changing? | all | 0* | 0* | 0* | 0* | elastic KV: GiB this engine always keeps [default: the kv_gib argument] |
+| `KV_MAX_GIB` | bit-changing? | all | 0* | 0* | 0* | 0* | elastic KV: the virtual block space and the largest lease (GiB) [default: the shared budget, else the GPU budget less this engine's fixed memory and the headroom] |
+| `KV_SHARED_GIB` | bit-changing? | all | 0* | 0* | 0* | 0* | elastic KV: the KV budget the engines on this Mac share (GiB; the last engine started with it sets it) [default: the GPU budget less the headroom and every engine's fixed memory] |
+| `KV_LEDGER` | bit-changing? | all | * | * | * | * | elastic KV: the shared ledger file (flock on <file>.lock) [default: ~/.inferd/kv-budget.json] |
+| `ELASTIC_COLD_S` | bit-changing? | all | 30 | 30 | 30 | 30 | elastic KV: an extent untouched this long may be reclaimed for another engine (its cache-only chains evicted, to the SSD tier when on) |
+| `ELASTIC_START_WAIT_S` | bit-changing? | all | 60 | 60 | 60 | 60 | elastic KV: how long a start waits for other engines to give back its minimum |
 | `KV_MARGIN_GIB` | bit-changing? | all | 0* | 0* | 0* | 0* | GPU budget headroom left by auto KV sizing [default: 1.5 GiB, or 12% of budgets above 64 GiB] |
 | `ANE_MARGIN_GIB` | bit-changing? | qwen dense | 0.5 | 0.5 | 0.5 | 0.5 | GPU budget headroom for the ANE split's surfaces |
 | `VISION_MARGIN_GIB` | bit-changing? | all | 0* | 0* | 0* | 0* | GPU budget headroom for the front end's vision tower [default: 1 GiB with VISION=1 on budgets up to 64 GiB, else 0] |

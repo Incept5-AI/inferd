@@ -126,6 +126,7 @@ clang++ -std=c++20 -O2 -Isrc tools/convert_check.cc -o build/convert_check  # ho
 clang++ -std=c++20 -O2 -ffp-contract=off -Isrc tools/gguf_test.cc -o build/gguf_test  # host-only: src/formats/gguf.h (tools/gguf_test.py: dequantisation == gguf-py on a real file)
 clang++ -std=c++20 -O2 -ffp-contract=off -Isrc tools/gguf_map_check.cc -o build/gguf_map_check  # host-only: the qwen35 GGUF map vs an MLX bf16 checkpoint
 clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framework IOKit -framework IOSurface tools/load_plan.mm -o build/load_plan  # dry-run start-up planner (headers only): run.sh plan
+clang++ -std=c++20 -O2 -Isrc tools/kvelastic_test.cc -o build/kvelastic_test  # host-only: elastic KV (issue #24): the real Scheduler + ElasticKV + ledger, two engines on one budget
 clang++ -std=c++20 -O2 -Isrc tools/snapgap_test.cc -o build/snapgap_test  # host-only: the real Scheduler on a stub model: snapshot eviction, SNAP_KEEP_GAP (c39)
 clang++ -std=c++20 -O2 -Isrc tools/mtp_table_test.cc -o build/mtp_table_test  # host-only: the real Scheduler + a stub MtpDrafter: draft chains stay inside the uploaded block table (mtpguard)
 clang++ -std=c++20 -O2 -Isrc tools/registry_test.cc -o build/registry_test  # host-only: option-kind rules (ActQAT, Approx off under exact) (C2)
@@ -144,6 +145,7 @@ build/srvproto_test  # host-only: src/core/srv_proto.h reproduces tools/testdata
 build/srvconn_test  # host-only: the shared reader delivers what server.mm's / ink_server's / glm5f_server's readers did
 build/sampler_test  # host-only: srv::sample reproduces tools/testdata/sampler_golden.txt (65,280 seeded draws)
 build/srvloop_test  # host-only: the shared request loop as a client sees it (stub model: tokens, stops, cancels, admission, disconnect)
+build/kvelastic_test > /dev/null  # host-only: elastic KV grows, gives back, never maps out a live block, same tokens as a fixed pool
 build/schedloop_test  # host-only: the real Scheduler under srv::serve gives 249ba8e's bytes, step for step (lockstep stub model)
 python3 tools/knob_lint.py  # host-only: every knob read through the registry; gate EXACT and docs/KNOBS.md current (Q1)
 # Hy4-flash (branch hy4flash): its own metallib (hy4 kernels + core's qmv4/8 + MLX's NAX qmm) and the test tool.

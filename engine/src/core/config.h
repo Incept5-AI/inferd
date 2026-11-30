@@ -264,6 +264,18 @@ constexpr double kBig = 1e18;
   X(INFERD_OUT_MIB, Ops, None, Int, 64, "", 1, 1 << 16, "bytes queued to one client before it is dropped (MiB)") \
   X(INFERD_OUT_STALL_S, Ops, None, Num, 30, "", 0.1, 86400, "seconds a client may stall reading before it is dropped") \
   X(KV_FIT, Ops, None, Flag, 0, "", 0, 1, "an explicit kv_gib over the GPU budget is lowered to fit (default: warn)") \
+  X(ELASTIC_KV, Ops, None, Flag, 0, "", 0, 1, "elastic KV pool (issue #24): a fixed virtual block space with physical extents mapped as the pool grows and shrinks inside a KV budget shared with other engines on this Mac (KV_LEDGER); kv_gib becomes the minimum. Needs Metal placement sparse buffers (macOS 26.4+)") \
+  X(KV_MIN_GIB, Ops, None, Num, 0, "the kv_gib argument", 0, 1 << 20, "elastic KV: GiB this engine always keeps") \
+  X(KV_MAX_GIB, Ops, None, Num, 0, "the shared budget, else the GPU budget less this engine's fixed memory and the headroom", 0, 1 << 20, "elastic KV: the virtual block space and the largest lease (GiB)") \
+  X(KV_SHARED_GIB, Ops, None, Num, 0, "the GPU budget less the headroom and every engine's fixed memory", 0, 1 << 20, "elastic KV: the KV budget the engines on this Mac share (GiB; the last engine started with it sets it)") \
+  X(KV_LEDGER, Ops, None, Str, 0, "~/.inferd/kv-budget.json", -kBig, kBig, "elastic KV: the shared ledger file (flock on <file>.lock)") \
+  X(ELASTIC_EXTENT, Perf, None, Int, 512, "", 4, 1 << 20, "elastic KV: blocks per extent, the unit of commit (512 = 16,384 tokens)") \
+  X(ELASTIC_PAGE_KB, Perf, None, Int, 64, "", 16, 256, "elastic KV: sparse page size of the KV data buffers (16, 64 or 256 KiB; scales use min(this, 64))") \
+  X(ELASTIC_TICK_MS, Perf, None, Num, 100, "", 1, 1e6, "elastic KV: how often an engine publishes its holdings and answers others' wants") \
+  X(ELASTIC_GROW_MS, Perf, None, Num, 100, "", 0, 1e6, "elastic KV: after a refused grow, the ledger is not asked again for this long") \
+  X(ELASTIC_SHRINK_PER_STEP, Perf, None, Int, 4, "", 1, 1 << 20, "elastic KV: extents given back per tick (bounds the pause)") \
+  X(ELASTIC_COLD_S, Ops, None, Num, 30, "", 0, 1e9, "elastic KV: an extent untouched this long may be reclaimed for another engine (its cache-only chains evicted, to the SSD tier when on)") \
+  X(ELASTIC_START_WAIT_S, Ops, None, Num, 60, "", 0, 1e6, "elastic KV: how long a start waits for other engines to give back its minimum") \
   X(KV_MARGIN_GIB, Ops, None, Num, 0, "1.5 GiB, or 12% of budgets above 64 GiB", 0, 1 << 20, "GPU budget headroom left by auto KV sizing") \
   X(ANE_MARGIN_GIB, Ops, None, Num, 0.5, "", 0, 1 << 20, "GPU budget headroom for the ANE split's surfaces") \
   X(VISION_MARGIN_GIB, Ops, None, Num, 0, "1 GiB with VISION=1 on budgets up to 64 GiB, else 0", 0, 1 << 20, "GPU budget headroom for the front end's vision tower") \

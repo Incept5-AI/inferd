@@ -100,6 +100,12 @@ struct Model : core::CacheView {
   virtual size_t slot_bytes() const = 0;  // state bytes of one slot (layout().slot_bytes())
   // (Re)allocate the paged KV pool for n blocks (the server sizes it from what the rest leaves of the GPU budget).
   virtual void alloc_kv(int n_blocks) = 0;
+  // Elastic KV (ELASTIC_KV, issue #24): the paged pool as a fixed virtual space of n_blocks blocks with no physical pages;
+  // kv_extent(e, on) maps / unmaps the pages of blocks [e * extent_blocks, (e + 1) * extent_blocks) in every paged cache.
+  // Indexing (kv_ns) is that of an n_blocks pool, so kernels and outputs are unchanged. Returns "" or why it cannot.
+  virtual std::string alloc_kv_elastic(int /*n_blocks*/, int /*extent_blocks*/, int /*page_kb*/) { return "not supported by this model"; }
+  virtual bool kv_extent(int /*e*/, bool /*on*/) { return false; }
+  virtual size_t kv_extent_bytes() const { return 0; }  // physical bytes of one extent
   // Slot state (prefix snapshots, restores, resets) and paged blocks (snapshots that do not end on a block: a private
   // copy of the partial block), recorded into the step.
   virtual void copy_slot(ops::StepRecorder& r, int src, int dst) = 0;

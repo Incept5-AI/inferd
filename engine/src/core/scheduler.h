@@ -13,6 +13,7 @@
 // Plain C++ (refactor P15, src/core/): the model, the drafter and slot copies record into the step's
 // ops::StepRecorder from the backend; no Metal type appears here (tools/core_check.sh).
 #pragma once
+#include <set>
 #include <unordered_set>
 #include <chrono>
 #include <cmath>
@@ -27,6 +28,7 @@
 #include "drafter.h"
 #include "grammar.h"
 #include "logits_proc.h"
+#include "kv_ledger.h"
 #include "model.h"
 #include "mtp.h"
 #include "sampling.h"
@@ -180,7 +182,17 @@ struct Scheduler {
   // cells the milestone run lost to Splash after hours of earlier runs on the same server.
   std::vector<uint8_t> grp_free;
   std::vector<int> free_groups;
+  // Elastic KV (ELASTIC_KV, issue #24; src/core/kv_ledger.h): only blocks of committed extents are ever free, and the
+  // free blocks / groups are ordered sets so allocation takes the LOWEST free group or block (the top extents drain and
+  // can be given back). nullptr (the default): the stacks above, unchanged.
+  kvl::ElasticKV* ek = nullptr;
+  std::set<int> ek_blocks, ek_groups;
   void push_free(int b) {
+    if (ek) {
+      is_free[b] = 1; n_free++; ek_blocks.insert(b);
+      if (++grp_free[b / 4] == 4) ek_groups.insert(b / 4);
+      return;
+    }
     is_free[b] = 1; n_free++; free_blocks.push_back(b);
     if (++grp_free[b / 4] == 4) free_groups.push_back(b / 4);
     // The lazy stacks keep stale entries for blocks taken by group or by hint; rebuild them from the flags before
@@ -1206,6 +1218,7 @@ struct Scheduler {
   // A batch frees a run whose lowest block is popped first, so the hints walk it upwards.
   int evict_batch = (int)knob::strict(KN::EVICT_BATCH);
   int alloc_block(int prefer = -1) {
+    if (n_free == 0 && ek) ek_grow(1, "alloc");  // elastic: an extent from the shared budget before evicting our own
     if (n_free == 0) {
       evict(std::min<size_t>(evict_batch, mcap.n_blocks), 0);  // as many as it can
       // SPILL_ASYNC: what evict() just sent to the SSD tier stays pinned (take_pins) until the writer is done with it, and
@@ -1216,6 +1229,18 @@ struct Scheduler {
       if (n_free == 0) return -1;
     }
     int b = prefer >= 0 && prefer < mcap.n_blocks && is_free[prefer] ? prefer : -1;
+    if (ek) {  // elastic: the lowest free group, else the lowest free block (the sets hold no stale entries)
+      if (b < 0 && prefer < 0 && !ek_groups.empty()) b = *ek_groups.begin() * 4;
+      if (b < 0) b = *ek_blocks.begin();
+      if (grp_free[b / 4] == 4) ek_groups.erase(b / 4);
+      ek_blocks.erase(b);
+      is_free[b] = 0;
+      n_free--;
+      grp_free[b / 4]--;
+      block_ref[b] = 1;
+      ek->touch[b / ek->E] = ek_now;
+      return b;
+    }
     while (b < 0 && prefer < 0 && !free_groups.empty()) {  // a group start: take a whole free group
       int gi = free_groups.back();
       free_groups.pop_back();
@@ -1232,6 +1257,207 @@ struct Scheduler {
     block_ref[b] = 1;
     return b;
   }
+  // ---- Elastic KV (ELASTIC_KV; issue #24, src/core/kv_ledger.h) ----
+  // The pool's block space is fixed (Capacity::n_blocks, the virtual maximum); the backend maps physical pages behind it
+  // one extent (ek->E blocks) at a time. Only committed extents' blocks are ever free. Everything below runs only when
+  // the server attached an ElasticKV (ek != nullptr): with the knob off none of it is reached.
+  double ek_now = 0;            // wall time at the current step's start (touch stamps without a syscall per block)
+  double ek_last_tick = 0;
+  double ek_tick_s = knob::strictf(KN::ELASTIC_TICK_MS) / 1e3;
+  double ek_grow_backoff = knob::strictf(KN::ELASTIC_GROW_MS) / 1e3;
+  int ek_shrink_max = (int)knob::strict(KN::ELASTIC_SHRINK_PER_STEP);
+  double ek_want_t = 0;         // when the current want was posted (wait accounting)
+  // Attach before any block is used: rebuild the free sets from the committed extents.
+  void ek_attach(kvl::ElasticKV* e) {
+    if (mcap.n_blocks % e->E) { fprintf(stderr, "elastic KV: %d blocks is not a multiple of the extent (%d)\n", mcap.n_blocks, e->E); abort(); }
+    ek = e;
+    ek_now = kvl::now_s();
+    free_blocks.clear(); free_groups.clear(); ek_blocks.clear(); ek_groups.clear();
+    n_free = 0;
+    std::fill(is_free.begin(), is_free.end(), 0);
+    std::fill(grp_free.begin(), grp_free.end(), 0);
+    for (int b = mcap.n_blocks - 1; b >= 0; b--)
+      if (ek->on[b / ek->E] && block_ref[b] == 0) push_free(b);
+  }
+  // Up to k more extents from the shared budget (no reclaim: what nobody holds). Returns the extents added.
+  int ek_grow(int k, const char* why) {
+    if (!ek || k <= 0) return 0;
+    const double t = kvl::now_s();
+    if (t - ek->grant_cache_t < ek_grow_backoff) return 0;  // the ledger said no a moment ago
+    const auto t0 = std::chrono::steady_clock::now();
+    const int g = ek->grantable(k);
+    if (g < k) { ek->grant_cache_t = t; ek->denied++; }
+    if (g <= 0) return 0;
+    std::vector<int> got;
+    const int n = ek->commit_lowest(g, &got);
+    for (int e : got)
+      for (int b = (e + 1) * ek->E - 1; b >= e * ek->E; b--) push_free(b);
+    ek->grows++;
+    ek->ext_grown += n;
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    ek->grow_ms += ms;
+    char b[160];
+    snprintf(b, sizeof b, "grow %d ext (%s; asked %d, granted %d), %.1f ms, now %.2f GiB", n, why, k, g, ms, ek->committed_gib());
+    ek->event(b);
+    if (n < g) ek->sync();  // a failed map: the ledger recorded g
+    return n;
+  }
+  bool ek_empty(int e) const {
+    for (int b = e * ek->E; b < (e + 1) * ek->E; b++) if (!is_free[b]) return false;
+    return true;
+  }
+  // Take an entirely free extent out of the free sets and unmap it.
+  bool ek_release(int e) {
+    const int E = ek->E;
+    for (int b = e * E; b < (e + 1) * E; b++) { is_free[b] = 0; ek_blocks.erase(b); }
+    for (int gi = e * E / 4; gi < (e + 1) * E / 4; gi++) { ek_groups.erase(gi); grp_free[gi] = 0; }
+    n_free -= E;
+    if (!ek->release(e)) {
+      for (int b = (e + 1) * E - 1; b >= e * E; b--) push_free(b);
+      return false;
+    }
+    return true;
+  }
+  // Remove trie node `id` (a leaf by now), as evict() removes a leaf: its chain to the SSD tier first when it carries
+  // state, its snapshot slot and its block back.
+  void ek_evict_node(int id) {
+    PrefixCache::Node& n = cache.nodes[id];
+    if (n.snapshot != -1 && spill_chain(id)) ek->chains_spilled++;
+    if (n.snapshot >= 0) { free_slots.push_back(n.snapshot); snapshot_count--; adm_drop_leaf++; }
+    if (n.sess)
+      for (auto& [name, se] : sessions)
+        if (se.node == id) se.node = -1;
+    unref_block(n.block);
+    cache.erase(id);
+    ek->blocks_evicted++;
+  }
+  // Give back up to k extents, never below the minimum nor extent 0: entirely free ones first (highest first), then,
+  // with `cold`, extents untouched for cold_s whose every used block is a cache-only, unpinned trie block (the nodes
+  // there and everything below them are evicted, to the SSD tier when it is on). Blocks of running sequences, pinned
+  // contexts and waiting requests' resume points are never taken. Runs with nothing in flight.
+  int ek_shrink(int k, bool cold, const char* why) {
+    if (!ek || k <= 0 || ek->n_on <= ek->min_ext) return 0;
+    const auto t0 = std::chrono::steady_clock::now();
+    drain();
+    if (spill && spill->async && async_pinned) async_unpin(true);
+    const int E = ek->E;
+    int released = 0, released_cold = 0;
+    const uint64_t ev0 = ek->blocks_evicted;
+    for (int e = ek->n_ext - 1; e >= 1 && released < k && ek->n_on > ek->min_ext; e--)
+      if (ek->on[e] && ek_empty(e) && ek_release(e)) released++;
+    if (released < k && cold) {
+      for (int e = ek->n_ext - 1; e >= 1 && released < k && ek->n_on > ek->min_ext; e--) {
+        if (!ek->on[e] || ek_now - ek->touch[e] < ek->cold_s) continue;
+        std::unordered_map<int, int> owner;
+        std::unordered_map<int, std::vector<int>> kids;
+        for (auto& [id, n] : cache.nodes) {
+          if (n.block / E == e) owner[n.block] = id;
+          kids[n.parent].push_back(id);
+        }
+        auto eligible = [&](int id) {
+          const auto& n = cache.nodes.at(id);
+          return block_ref[n.block] == 1 && !n.pin && !n.pin_snap && !pending_nodes.count(id) && !held_wait(id);
+        };
+        std::vector<int> C;
+        std::unordered_set<int> inC;
+        bool ok = true;
+        for (int b = e * E; b < (e + 1) * E && ok; b++) {
+          if (is_free[b]) continue;
+          auto it = owner.find(b);
+          if (it == owner.end()) { ok = false; break; }  // a running sequence's own block, or pinned for the SSD writer
+          std::vector<int> st{it->second};
+          while (!st.empty() && ok) {
+            const int x = st.back();
+            st.pop_back();
+            if (inC.count(x)) continue;
+            if (!eligible(x)) { ok = false; break; }
+            inC.insert(x);
+            C.push_back(x);
+            auto kt = kids.find(x);
+            if (kt != kids.end()) st.insert(st.end(), kt->second.begin(), kt->second.end());
+          }
+        }
+        if (!ok) continue;
+        std::sort(C.begin(), C.end(), [&](int a, int b) { return cache.nodes.at(a).depth > cache.nodes.at(b).depth; });
+        for (int id : C) ek_evict_node(id);
+        if (spill && spill->async && async_pinned) async_unpin(true);
+        if (ek_empty(e) && ek_release(e)) released++, released_cold++;
+      }
+    }
+    if (released) {
+      ek->shrinks++;
+      ek->ext_released += released;
+      ek->ext_released_cold += released_cold;
+      const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+      ek->shrink_ms += ms;
+      char b[200];
+      snprintf(b, sizeof b, "reclaim %d ext for %s: %d empty, %d cold (%llu blocks evicted), %.1f ms, now %.2f GiB", released,
+               why, released - released_cold, released_cold, (unsigned long long)(ek->blocks_evicted - ev0), ms, ek->committed_gib());
+      ek->event(b);
+    }
+    return released;
+  }
+  // Admission: grow ahead of a turn whose blocks (beside what the running sequences will still take) exceed the free
+  // blocks, before any of our own cache is evicted; what the budget cannot give is posted as a want.
+  void ek_admit(const Seq& s, int depth) {
+    long need = std::max(0, s.target_blocks(admit_reserve) - depth);
+    for (auto& r : running) need += r.target_blocks(admit_reserve) - (long)r.blocks.size();
+    if (need <= (long)n_free) return;
+    const int k = (int)((need - (long)n_free + ek->E - 1) / ek->E);
+    const int got = ek_grow(k, "admit");
+    const int short_ext = std::min(k - got, ek->max_ext - ek->n_on);
+    if (short_ext > 0) {
+      const double w = short_ext * kvl::ElasticKV::gib(ek->ext_bytes);
+      const bool news = w > ek->me.want + 1e-9;
+      if (ek->me.want <= 0) ek_want_t = kvl::now_s();
+      char b[120];
+      snprintf(b, sizeof b, "admit: %ld blocks needed, %zu free, %d ext short", need, n_free, short_ext);
+      ek->post_want(w, b);
+      if (news) ek->sync();  // the other engines see it at their next tick, not ours
+    }
+  }
+  // Every ELASTIC_TICK_MS (from step(), or from the server's broker thread while the engine is idle): publish what we
+  // hold, retry a posted want, and give back what others want when we are above our minimum.
+  void ek_tick(bool force = false) {
+    if (!ek) return;
+    const double t = kvl::now_s();
+    if (!force && t - ek_last_tick < ek_tick_s) return;
+    ek_last_tick = t;
+    ek_now = t;
+    const double eg = kvl::ElasticKV::gib(ek->ext_bytes) / ek->E;  // GiB a block
+    std::unordered_set<int> act;
+    for (auto& r : running) act.insert(r.blocks.begin(), r.blocks.end());
+    long cached = 0;
+    for (auto& [id, n] : cache.nodes) cached += block_ref[n.block] == 1;
+    int cold_ext = 0;
+    for (int e = 1; e < ek->n_ext; e++) cold_ext += ek->on[e] && t - ek->touch[e] >= ek->cold_s;
+    ek->me.active = act.size() * eg;
+    ek->me.cached = cached * eg;
+    ek->me.free = n_free * eg;
+    ek->me.cold = std::min(cold_ext, std::max(0, ek->n_on - ek->min_ext)) * ek->E * eg;
+    if (ek->me.want > 0 && waiting.empty()) {  // nothing waits any more
+      ek->wait_s += t - ek_want_t;
+      ek->post_want(0, "");
+    }
+    if (ek->me.want > 0) {  // others may have given back since
+      const int k = (int)std::ceil(ek->me.want / kvl::ElasticKV::gib(ek->ext_bytes) - 1e-9);
+      const int got = ek_grow(k, "want");
+      if (got > 0) {
+        const double left = (k - got) * kvl::ElasticKV::gib(ek->ext_bytes);
+        if (left <= 0) ek->wait_s += t - ek_want_t;
+        ek->post_want(left, left > 0 ? ek->me.reason : "");
+      }
+    }
+    const double want_others = ek->sync();
+    if (want_others > 0 && ek->n_on > ek->min_ext) {
+      const int k = std::min(ek_shrink_max, (int)std::ceil(want_others / kvl::ElasticKV::gib(ek->ext_bytes) - 1e-9));
+      if (ek_shrink(k, true, "others' want") > 0) {
+        ek->me.free = n_free * eg;
+        ek->sync();
+      }
+    }
+  }
+
   // The block to prefer for logical page i of a sequence: right after page i - 1, within groups of 4.
   static int next_block_hint(const std::vector<int>& blocks) {
     return !blocks.empty() && blocks.size() % 4 ? blocks.back() + 1 : -1;
@@ -1623,6 +1849,7 @@ struct Scheduler {
       // Without it, admission was by count alone: on the 32 GB M6 (3 GiB pool, ~96k tokens) four 33k agents were
       // all admitted, each grew until the pool was empty, and no running sequence could free a block for another:
       // 0.02 tok/s and two-hour timeouts (2026-10-31). The rest wait, their contexts parked in the trie or on SSD.
+      if (ek) ek_admit(s, best_depth);  // elastic: grow from the shared budget before our own cache is evicted
       if (!running.empty() && !fits(s, path, best_depth)) { adm_why = "fit"; if (blocked()) continue; break; }
       // A slot for the sequence, sparing the snapshot it will start from. (Until 2026-10-30 these evictions could take
       // the matched or just-restored snapshot itself, often the only leaf with one: on the M5 Pro 16:16 fleet, agents
@@ -1658,6 +1885,7 @@ struct Scheduler {
         for (int i = 0; i < best_depth; i++) {
           auto& n = cache.nodes[path[i]];
           n.last_used = ++clock;
+          if (ek) ek->touch[n.block / ek->E] = ek_now;
           block_ref[n.block]++;
           s.blocks.push_back(n.block);
         }
@@ -1902,7 +2130,7 @@ struct Scheduler {
         for (int x = id; x >= 0; x = cache.nodes.at(x).parent) add += cache.nodes.at(x).pin == 0;
         if (slots >= pin_max_slots())
           why = "error: pinned context limit reached (" + std::to_string(slots) + " snapshot slots; PIN_MAX_SLOTS)";
-        else if (blocks + add > (long)(pin_max_frac * mcap.n_blocks))
+        else if (blocks + add > (long)(pin_max_frac * (ek ? ek->max_ext * ek->E : mcap.n_blocks)))
           why = "error: pinned contexts would hold more than PIN_MAX_FRAC of the KV pool";
         else {
           pin_chain(id, 1);
@@ -2024,6 +2252,7 @@ struct Scheduler {
                spill->spill_s, spill->restore_s);
       o += b;
     }
+    if (ek) o += ",\"elastic\":" + ek->stats_json();
     o += ",\"contexts\":[";
     bool first = true;
     for (auto& [k, c] : contexts) { o += (first ? "" : ",") + ctx_json(k, c); first = false; }
@@ -2278,6 +2507,7 @@ struct Scheduler {
   bool step() {
     if (spill && spill->async)  // SPILL_ASYNC: blocks the writer has finished with (before a lookahead step too)
       async_unpin(false);
+    if (ek) { ek_now = kvl::now_s(); ek_tick(); }  // elastic KV: publish, retry a want, give back what others want
     if (look) {
       if (look_ok()) return look_step();
       drain();
