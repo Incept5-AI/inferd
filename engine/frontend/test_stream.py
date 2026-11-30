@@ -134,6 +134,12 @@ class QuotedThinkEnd(unittest.TestCase):
         r = "Need understand Qwen chat template literal string `\n</think>` mark in a template.\n"
         self.check(r + "</think>\n\nIt ends the reasoning.", r, "It ends the reasoning.")
 
+    def test_served_glm_fenced_template(self):  # GLM-5.3-Flash on 30 Nov quoted a template in a fence (no blank line)
+        r = ("In the chat template, the thinking block is wrapped like:\n\n```\n<|im_start|>assistant\n"
+             "...thinking content...</think>\n...final answer...<|im_end|>\n```\n\nSo `</think>` is a special token that "
+             "separates the reasoning.\n")
+        self.check(r + "</think>\n\nIt marks the end of the reasoning.", r, "It marks the end of the reasoning.")
+
     def test_blank_line_ends_a_span(self):  # never across a paragraph break
         r = "Odd ` tick\n\nmore\n"
         self.check(r + "</think>\n\nAnswer", r, "Answer")

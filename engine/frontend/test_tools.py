@@ -303,6 +303,22 @@ class Dialects(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         json.loads(c[1])
 
+    def test_recorded_glm_output(self):  # GLM-5.3-Flash-oQ4e-mtp on a 256 GB Studio, 30 Nov (tool_choice none: raw text)
+        raw = ("<tool_call>get_weather<arg_key>city</arg_key><arg_value>Paris</arg_value><arg_key>days</arg_key><arg_value>2"
+               "</arg_value></tool_call><tool_call>get_weather<arg_key>city</arg_key><arg_value>Tokyo</arg_value><arg_key>days"
+               "</arg_key><arg_value>2</arg_value></tool_call><tool_call>get_time<arg_key>city</arg_key><arg_value>Tokyo"
+               "</arg_value></tool_call>")
+        tools = [{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {
+            "city": {"type": "string"}, "days": {"type": "integer"}}}}},
+                 {"type": "function", "function": {"name": "get_time", "parameters": {"type": "object", "properties": {
+                     "city": {"type": "string"}}}}}]
+        for w in ((1,), (3,), (len(raw),)):
+            content, calls, ts = self.run_d(raw, "glm", w, tools=tools)
+            self.assertEqual(content, "")
+            self.assertEqual([(c[0], c[1]) for _, c in sorted(calls.items())],  # as served (streamed and not)
+                             [("get_weather", '{"city": "Paris", "days": 2}'), ("get_weather", '{"city": "Tokyo", "days": 2}'),
+                              ("get_time", '{"city": "Tokyo"}')])
+
     def test_glm_no_args_and_newlines(self):
         _, calls, ts = self.run_d("<tool_call>list_files</tool_call>", "glm", (2,))
         self.assertEqual(calls, {0: ["list_files", "{}"]})
