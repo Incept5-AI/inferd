@@ -155,6 +155,29 @@ end-to-end numbers as indicative, and judge small optimisations on the Studio (t
 continued" and "Lessons from the mlx.fast competition"). Its measured ALU rates (`micro/fma_rate.mm`): f32 14.8, f16
 19.2, half2 26.1 TFLOPS.
 
+## 0.5.3 release gate (30 November 2026)
+
+0.5.3 changes two engine defaults: row-invariant steps for Qwen3.6-35B-A3B under `exact`, a declared change to that
+model's replies, so its served reference was re-taken; and gathered follow-up bursts with mid-step snapshots, with the
+same bytes. It also changes the front end: tool-call streaming, the `</think>` rule, the GLM, DeepSeek and Inkling
+tool-call formats, `/v1/requests`, and 503 for a full engine inbox. Every other model's engine bytes are unchanged:
+the landing byte checks for both engine changes, on a Mac Studio M5 Ultra 256 GB, a Mac Studio M5 Ultra 512 GB and a Mac mini M5 Pro, for the 27B, 9B, 4B,
+Flash-Next, GLM-5.3-Flash, DeepSeek V4.1 Flash, Hy4-flash, GLM-5.3 and Inkling, were all identical.
+
+The 0.5.3 tarball passed `tools/release_gate.sh` from a fresh unpack on the same four Macs as 0.5.2, with the same
+drafted-vs-plain results: 3/4 sequences identical on the M5 Ultra, M5 Pro and M4 Pro, 2/4 on the M6, every divergence a
+near-tie. Served text through `run.sh` is byte-identical to 0.5.2 for the 27B with its drafter and for Inkling (9/9 each,
+Mac mini M6). The tool-call and reasoning changes were checked served, from the tarball or its release candidates:
+
+| check | Qwen3.8-27B (Mac mini M5 Pro) | Inkling 2 Mini (Mac mini M5 Pro) | GLM-5.3-Flash (Mac Studio 256 GB) | DeepSeek V4.1 Flash (Mac Studio 512 GB) |
+|---|---|---|---|---|
+| a long `Write` call, streamed | 2,976 argument deltas, at most 0.9 s apart | 6,672 deltas, at most 0.2 s apart | 1,583 deltas | 2,023 deltas, at most 0.25 s apart |
+| the same call cut off by `max_tokens` | `length` + `incomplete_tool_call`, no markup in `content`, the arguments don't parse | same | same | same |
+| three parallel calls, streamed and not | ok | ok | ok | ok |
+
+The engine's full inbox now gives HTTP 503 with `Retry-After`: 24 concurrent 12k-token prompts with `INFERD_INBOX_MIB=1`
+returned 21 x 503 and 3 x 200.
+
 ## 0.5.2 release gate (30 November 2026)
 
 0.5.2 adds Inco AI's DFlash2 draft model for Inkling 2 Mini (a new drafter in `ink_server`, the named model `inkling`
