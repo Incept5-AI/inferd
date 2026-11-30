@@ -29,6 +29,8 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 - GLM-5.3 / GLM-5.3-Flash and DeepSeek V4.1 tool calls are returned as `tool_calls`. Their own formats (GLM's
   `<arg_key>` / `<arg_value>`, DeepSeek's DSML blocks) came back as text before. `tool_choice` `required` or a named
   function forces each model's own opening.
+- Inkling 2 Mini's tool calls stream the same way, and one cut off by `max_tokens` is reported as incomplete instead of
+  being returned as its raw JSON in `content` (a reply cut inside a segment header no longer shows the header either).
 
 ### Changed
 

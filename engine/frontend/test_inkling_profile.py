@@ -68,5 +68,66 @@ class T(unittest.TestCase):
         self.assertEqual(P.final("Hello there.<|end_message|><|content_model_end_sampling|>"), (None, "Hello there."))
 
 
+import ast, json, re, uuid  # noqa: E402
+from profiles.inkling import _tool_markup  # noqa: E402
+_SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "serve.py")
+_WANT = {"TOOL_OPEN", "_param_types", "_held", "ToolDialect", "_DSML", "TOOL_DIALECTS", "ToolStream"}
+_nodes = [n for n in ast.parse(open(_SRC).read()).body if (isinstance(n, (ast.FunctionDef, ast.ClassDef)) and n.name in _WANT)
+          or (isinstance(n, ast.Assign) and any(getattr(t, "id", None) in _WANT for t in n.targets))]
+_ns = {"re": re, "json": json, "uuid": uuid}
+exec(compile(ast.Module(body=_nodes, type_ignores=[]), _SRC, "exec"), _ns)
+ToolStream = _ns["ToolStream"]
+CALLS = [{"name": "Write", "args": {"file_path": "/a.py", "content": 'def f():\n    return "q\\\\" # é \U0001F600 </x>\n'}},
+         {"name": "edit", "args": {"n": 3, "x": -1.5e3, "ok": True, "none": None, "edits": [{"old": "a"}], "s": "42"}},
+         {"name": "noargs", "args": {}}]
+
+
+def tool_reply(call, raw=None):
+    return ('<|message_model|><|content_thinking|>Plan.<|end_message|><|message_model|>' + call["name"] +
+            '<|content_invoke_tool_json|>' + (raw or json.dumps(call)) + '<|end_message|><|content_model_end_sampling|>')
+
+
+class ToolCalls053(unittest.TestCase):
+    """Issue #12 for Inkling: its JSON tool calls become serve.py's markup as they arrive (arguments stream) and a call
+    cut off by max_tokens is an open call (serve.py reports it incomplete), never its JSON as content."""
+
+    def test_complete_calls_equal_tool_markup(self):
+        for call in CALLS:
+            for raw in (json.dumps(call), json.dumps(call, ensure_ascii=False), json.dumps(call, indent=1)):
+                text = tool_reply(call, raw)
+                _, c = P.final(text)
+                self.assertEqual(c, _tool_markup(raw), raw)
+                self.assertEqual(stream(text), ("Plan.", c), raw)  # every piece boundary (1-3 characters)
+
+    def test_arguments_stream(self):
+        call = {"name": "Write", "args": {"file_path": "/a", "content": "x" * 3000}}
+        st, sizes = {}, []
+        for p in pieces(tool_reply(call)):
+            _, c = P.split(st, p)
+            if c:
+                sizes.append(len(c))
+        self.assertGreater(len(sizes), 100)  # not one piece at the end
+
+    def test_cut_off_everywhere(self):
+        for call in CALLS[:2]:
+            text = tool_reply(call)
+            start = text.index("<|content_invoke_tool_json|>") + len("<|content_invoke_tool_json|>")
+            end = text.index("<|end_message|>", start)
+            for cut in range(start - 5, end):
+                _, c = P.final(text[:cut])
+                self.assertNotIn('{"name"', c or "", cut)
+                ts = ToolStream([], dialect=_ns["TOOL_DIALECTS"]["qwen"])
+                evs = ts.feed(c or "") + ts.finish()
+                self.assertEqual(ts.calls, [], cut)  # never an executable call
+                if cut >= start:
+                    self.assertIsNotNone(ts.incomplete, cut)
+                self.assertEqual("".join(e[1] for e in evs if e[0] == "content"), "", cut)
+
+    def test_malformed_json_stays_text(self):
+        bad = '{"oops": 1'
+        text = ('<|message_model|><|content_invoke_tool_json|>' + bad + '<|end_message|>')
+        self.assertEqual(P.final(text), (None, bad))
+
+
 if __name__ == "__main__":
     unittest.main()
