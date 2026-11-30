@@ -14,6 +14,22 @@ updates:
     open-pull-requests-limit: 5
     commit-message:
       prefix: deps
+    groups:
+      # The model stack moves together: mlx-vlm releases require a newer mlx (mlx-vlm 0.8.1 needs mlx >= 0.32.4, so
+      # its PR could never pass alone), and all four feed the vision path and the logits references. One PR, one gate run.
+      model-stack:
+        patterns: ["mlx", "mlx-lm", "mlx-vlm", "transformers"]
+      # Everything else (fastapi, uvicorn, httpx, jinja2, pillow, numpy): minor and patch updates in one PR.
+      serving:
+        patterns: ["*"]
+        exclude-patterns: ["mlx", "mlx-lm", "mlx-vlm", "transformers"]
+        update-types: ["minor", "patch"]
+    ignore:
+      # Major versions of the model stack are planned by hand (template and processor changes), never by a bot PR.
+      - dependency-name: "mlx*"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "transformers"
+        update-types: ["version-update:semver-major"]
   # Actions used by .github/workflows/.
   - package-ecosystem: github-actions
     directory: /
@@ -23,3 +39,6 @@ updates:
     open-pull-requests-limit: 5
     commit-message:
       prefix: ci
+    groups:
+      actions:
+        patterns: ["*"]
