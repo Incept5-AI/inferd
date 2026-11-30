@@ -28,7 +28,7 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 
 ### Changed
 
-- Front-end dependencies: mlx 0.32.5 (was 0.32.3), mlx-vlm 0.8.1 (0.7.8; it requires mlx >= 0.32.4), transformers
+- Front-end dependencies: fastapi 0.165.0 (was 0.143.0; Starlette stays 1.10.0, and the new request-body limit is off by default, so `INFERD_MAX_BODY_MB` still decides), mlx 0.32.5 (was 0.32.3), mlx-vlm 0.8.1 (0.7.8; it requires mlx >= 0.32.4), transformers
   5.24.1 (5.19.0), numpy 2.5.5, httpx 0.29.0 (tests only). The engine uses none of them for text, so served text is
   unchanged. Image embeddings from the vision tower change in about 0.04% of values by one bf16 step (mlx); tokens and
   M-RoPE positions are identical. The logits gate's mlx_lm references move within its tolerance (27B: cos >= 0.997,
