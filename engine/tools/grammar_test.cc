@@ -210,6 +210,7 @@ int main() {
       {"unclosed fence cannot hide the close", {7, 0, 5, 0, 5, 1}, 5},       // ~~~x\nx\n</think>
       {"quoted after a newline in the span", {0, 4, 5, 1, 4, 0, 5, 5, 1, 2}, 8},  // x`\n</think>`x\n\n</think>{
       {"stray backtick: after a blank line arms", {0, 4, 0, 5, 5, 1, 2}, 5},  // x`x\n\n</think>{
+      {"runs pair by length", {8, 0, 8, 0, 4, 1, 4, 5, 5, 1}, 9},             // ``x``x`</think>`\n\n</think>
       {"stray backtick, next line: stays off", {0, 4, 0, 5, 1, 2}, -1},       // x`x\n</think>{: unconstrained, safe
       {"stray backtick, same line: stays off", {0, 4, 0, 1, 2, 3}, -1},      // x`x</think>{}: unconstrained, safe
     };

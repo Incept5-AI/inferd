@@ -147,6 +147,11 @@ class QuotedThinkEnd(unittest.TestCase):
         quoted = "Quote `\n</think>" + "x" * 300 + "` ok.\n"  # a span closing within the window is still a quote
         self.check(quoted + "</think>\n\nA", quoted, "A")
 
+    def test_served_glm_unmatched_double_backtick(self):  # GLM-5.3-Flash, 30 Nov: "``" never closes, "`</think>`" does
+        r = ("the template ends the prompt with `` to open the thinking block, and the model generates `</think>` when "
+             "done thinking.\n")
+        self.check(r + "</think>\n\nAnswer", r, "Answer")
+
     def test_blank_line_ends_a_span(self):  # never across a paragraph break
         r = "Odd ` tick\n\nmore\n"
         self.check(r + "</think>\n\nAnswer", r, "Answer")

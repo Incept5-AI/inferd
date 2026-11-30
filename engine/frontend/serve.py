@@ -1390,7 +1390,8 @@ class ThinkScan:
     model that quotes its own template ("`<think>\\n\\n</think>`") from the real boundary. The rule, bounded to one
     paragraph: a marker inside an inline code span (a backtick run, CommonMark, closed by a run of the same length; a
     span may cross a single line end, as CommonMark's do, never a blank line) is quoted only if that span closes before
-    the paragraph ends. Qwen-family models quote the marker as "`\n</think>`" (the template always puts a newline
+    the paragraph ends. Runs pair by length, so an unmatched "``" (GLM writing "`<think>`" with the token left out of
+    the text, served 30 Nov) does not hide a later "`</think>`". Qwen-family models quote the marker as "`\n</think>`" (the template always puts a newline
     before it), so the line-bounded first version of this rule took that for the end (served check, 30 Nov). A marker
     whose span is still open at a blank line, 400 characters after it (LOOK) or at the end of the reply was the real
     one. Qwen templates follow the real boundary with a blank line ("</think>\n\n"), which resolves it at once; GLM and
@@ -1409,14 +1410,14 @@ class ThinkScan:
 
     def __init__(self, marker):
         self.m = marker
-        self.inline = 0               # length of the open inline code span's backtick run, 0: none
+        self.inline = 0               # bit n: an odd number of n-backtick runs so far in this paragraph (an opener)
         self.run = 0                  # backticks in the current, unfinished run
         self.blank = True             # the current line holds only whitespace so far
 
     def _end_run(self):
         n, self.run = self.run, 0
-        if n:
-            self.inline = n if not self.inline else (0 if n == self.inline else self.inline)
+        if n:  # runs pair by length (CommonMark: an opener closes at the next run of its length; others are text)
+            self.inline ^= 1 << min(n, 31)
 
     def _text(self, s):
         for ch in s:
@@ -1443,7 +1444,7 @@ class ThinkScan:
                 run += 1
                 blank = False
                 continue
-            if run == inline:
+            if run and inline >> min(run, 31) & 1:  # a run that closes one of the open spans
                 return True
             run = 0
             if ch == "\n":
@@ -1453,7 +1454,7 @@ class ThinkScan:
             elif ch not in " \t\r":
                 blank = False
         if run:
-            return True if final and run == inline else (None if not final else False)
+            return bool(inline >> min(run, 31) & 1) if final else None
         return False if final else None
 
     def find(self, text, final=False):
