@@ -1,5 +1,5 @@
-// Inkling 2 Mini with Inco AI's DFlash2 draft (incoai/Inkling-2-Mini-DFlash2 @4f9088ea, Apache-2.0; lane inkdf2,
-// 29 Nov 2026; IDEAS #119). INK_DFLASH=<draft dir> in ink_server, opt-in, beside the checkpoint's DSpark head.
+// Inkling 2 Mini with Inco AI's DFlash2 draft (incoai/Inkling-2-Mini-DFlash2 @4f9088ea, Apache-2.0;
+// 29 Nov 2026). INK_DFLASH=<draft dir> in ink_server, opt-in, beside the checkpoint's DSpark head.
 //
 // The draft is the 27B's DFlash2 architecture (spec/dflash2.h: 5 Qwen3-style sliding-window layers with dynamic
 // convolutions, block 8, a rank-256 top-16 candidate selector) at hidden 2304, and this file runs it as spec/dflash2.h

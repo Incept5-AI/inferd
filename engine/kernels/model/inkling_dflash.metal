@@ -1,4 +1,4 @@
-// Inkling 2 Mini's DFlash2 drafter (incoai/Inkling-2-Mini-DFlash2, lane inkdf2, 29 Nov 2026): the few kernels the
+// Inkling 2 Mini's DFlash2 drafter (incoai/Inkling-2-Mini-DFlash2, 29 Nov 2026): the few kernels the
 // 27B DFlash2 path takes from core.metal, in bf16 for Inkling's metallib (src/models/inkling/dflash.h). The drafter's
 // layers themselves run on spec.metal's kernels (dyn_conv, draft_qk, draft_attn*, row_top16*, draft_select), linked
 // into inkling.metallib unchanged. Drafts only: the target's bits are unaffected.

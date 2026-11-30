@@ -10,7 +10,7 @@
 // INK_DSPARK=1: drafted decoding with the checkpoint's DSpark drafter (src/models/inkling/dspark.h) for greedy
 // requests; cost-priced depth per request (INK_DSPARK_K = max drafts, default 7); a step verifies at most 8 rows
 // (INK_SPEC_ROWS), where every verify row is computed as a one-row decode is: drafted output == plain output.
-// INK_DFLASH=<dir> (lane inkdf2, 29 Nov, opt-in): the same drafted rounds with Inco AI's DFlash2 draft for Inkling
+// INK_DFLASH=<dir> (29 Nov; the default drafter when run.sh finds it): the same drafted rounds with Inco AI's DFlash2 draft for Inkling
 // (incoai/Inkling-2-Mini-DFlash2; src/models/inkling/dflash.h) in place of DSpark; verification is unchanged.
 #include <chrono>
 #include <condition_variable>

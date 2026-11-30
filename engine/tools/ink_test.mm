@@ -15,7 +15,7 @@
 //                                                 decoded greedily together, plain and with the DSpark drafter (K
 //                                                 drafts per round, 0 = cost-priced depth); every emitted token and the
 //                                                 logits row behind it must be byte-identical. B (K + 1) <= 8.
-//                                                 INK_DFLASH=<dir>: the DFlash2 draft instead of DSpark (lane inkdf2).
+//                                                 INK_DFLASH=<dir>: the DFlash2 draft instead of DSpark.
 // Env: INK_MAX_TOKENS (step rows, default 1024), INK_MAX_CTX (default 8192 + 512).
 #include <chrono>
 #include <cstdio>

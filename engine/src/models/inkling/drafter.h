@@ -1,4 +1,4 @@
-// What ink_server needs of an Inkling drafter (lane inkdf2, 29 Nov 2026): the checkpoint's DSpark head (dspark.h,
+// What ink_server needs of an Inkling drafter (29 Nov 2026): the checkpoint's DSpark head (dspark.h,
 // INK_DSPARK=1) or Inco AI's DFlash2 draft (dflash.h, INK_DFLASH=<dir>). Both hook the target's step (taps + a context
 // update after each step's encode) and keep per-slot context that prefix-cache snapshots carry.
 #pragma once
