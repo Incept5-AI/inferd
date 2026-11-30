@@ -245,8 +245,7 @@ print(reply.choices[0].message.content)
 
 [Inferd Control](https://github.com/Linwei-Chen/inferd-control) is an independent community app for Apple Silicon Macs.
 It can start and stop local inferd instances, adjust per-instance settings, and display live Prefill and Decode rates.
-Install it separately using the [app's installation guide](https://github.com/Linwei-Chen/inferd-control#install).
-Inferd Control v1.1.5 documents setup with inferd v0.4.5. The app interface is in Simplified Chinese.
+Install it separately using the [app's installation guide](https://github.com/Linwei-Chen/inferd-control#install), which lists the supported inferd versions. The app interface is in Simplified Chinese.
 
 ## Benchmarks
 
