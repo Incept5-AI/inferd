@@ -53,7 +53,8 @@ struct CacheStore {
   // of each extent (E blocks, every paged spec and its scales) in one placement heap of their own, mapped in and out
   // by extent(). The heaps are shared-storage, and a shared placement buffer over each heap ("view") gives the host the
   // block regions the SSD tier reads and writes (the sparse buffers themselves must be private: no contents pointer).
-  // Fresh heaps read zero (a fresh shared allocation). Probes: results/elastickv-2026-11-30 (sparse_probe, alias_probe).
+  // Fresh heaps read zero (a fresh shared allocation). Probed on M6 and M5 Ultra (macOS 27.2): unbacked reads return 0,
+  // and mapped pages read back exactly through both the sparse buffer and the view.
   bool sparse = false;
   int ext_blocks = 0;
   size_t page = 0, page_sc = 0, heap_bytes = 0;
