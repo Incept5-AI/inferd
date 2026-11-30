@@ -16,7 +16,8 @@ or service-level agreement. Questions and bug reports go to
 Only the latest minor release line is supported. When a new minor release ships, the previous line stops receiving
 fixes, and the upgrade notes for it are in [CHANGELOG.md](CHANGELOG.md) under **Breaking**. Patch releases fix bugs
 and may add opt-in features. They change a default only to stop wrong or broken output (as 0.4.2 and 0.4.4 did for the
-Neural Engine split, and 0.4.5 on M1-M4 GPUs), and the changelog says so.
+Neural Engine split, and 0.4.5 on M1-M4 GPUs), or where every reply stays byte-identical and only speed or memory change
+(as 0.5.2 did for Inkling's drafter), and the changelog says so, with how to opt out.
 
 ## Platforms
 

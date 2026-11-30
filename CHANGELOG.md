@@ -3,8 +3,9 @@
 All notable changes to inferd are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and releases use [semantic versioning](https://semver.org/spec/v2.0.0.html). inferd is pre-1.0: a **minor** release
 (0.x.0) may change defaults or behaviour, and every such change is listed under **Breaking** below; a **patch**
-release (0.x.y) fixes bugs and may add opt-in features, and changes a default only to stop wrong or broken output
-(listed as well). Measured figures and the full notes are in each
+release (0.x.y) fixes bugs and may add opt-in features, and changes a default only to stop wrong or broken output, or
+where every reply stays byte-identical and only speed or memory change (listed under **Changed**, with how to opt
+out). Measured figures and the full notes are in each
 [GitHub release](https://github.com/Incept5-AI/inferd/releases); the support policy is in [SUPPORT.md](SUPPORT.md).
 
 The HTTP API follows the same versioning. Its contract is [docs/openapi.yaml](docs/openapi.yaml), with the
@@ -24,9 +25,10 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 
 - Inkling 2 Mini on the Mac now drafts by default: with the DFlash2 draft model when it is on the Mac (by name or for a
   folder given by path), otherwise with the checkpoint's own DSpark head; `run.sh` prints which at start-up, and
-  `--draft none` turns drafting off. Replies are byte-identical to undrafted ones; it changes speed and memory only
-  (about 1.6 GiB more with the DFlash2 draft model). Measured against DSpark (exact preset): Mac mini M5 Pro, one user,
-  2k context, prose 35.2 -> 40.2 tok/s and code 53.8 -> 57.4 (no drafter: 35.4); 8 agents on 4k contexts 104.6 -> 111.0
+  `--draft none` turns drafting off. Replies are byte-identical to undrafted ones; it changes speed and memory only:
+  about **+1.6 GiB** with the DFlash2 draft model (+1.0 GiB with DSpark). To opt out, start with `--draft none` (no
+  drafting, as in 0.5.1) or set `INK_DSPARK=1` (the checkpoint's DSpark head instead of the DFlash2 draft model).
+  Measured against DSpark (exact preset): Mac mini M5 Pro, one user, 2k context, prose 35.2 -> 40.2 tok/s and code 53.8 -> 57.4 (no drafter: 35.4); 8 agents on 4k contexts 104.6 -> 111.0
   tok/s total (bf16 draft linears); Mac mini M6, one user, prose 23.0 -> 26.6 and code 36.4 -> 37.5 (bf16 draft linears).
 
 ## [0.5.1] - 2026-11-29
