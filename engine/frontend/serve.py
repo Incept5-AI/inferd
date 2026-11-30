@@ -1388,15 +1388,18 @@ class ThinkScan:
     The marker is one token in every tokenizer we serve (Qwen3.5 / 3.6 / 3.8, Flash-Next, GLM, DeepSeek: `</think>`;
     Hy4: `</think:...>`), and a literal "</think>" in text encodes to that same token, so the token id cannot tell a
     model that quotes its own template ("`<think>\\n\\n</think>`") from the real boundary. The rule, bounded to one
-    line: a marker inside an inline code span (a backtick run, CommonMark, closed by a run of the same length) is
-    quoted only if that span closes on the same line. A marker after a backtick that is still unmatched when the line
-    (or the reply) ends was the real one. Fenced blocks are not tracked: an unclosed ``` in the reasoning could
-    otherwise hide the real marker and turn the whole answer into reasoning; a marker inside a fenced block ends the
-    reasoning as before. So a stray backtick costs at most one line of streaming delay, never the answer.
+    paragraph: a marker inside an inline code span (a backtick run, CommonMark, closed by a run of the same length; a
+    span may cross a single line end, as CommonMark's do, never a blank line) is quoted only if that span closes before
+    the paragraph ends. Qwen-family models quote the marker as "`\n</think>`" (the template always puts a newline
+    before it), so the line-bounded first version of this rule took that for the end (served check, 30 Nov). A marker
+    whose span is still open at a blank line or at the end of the reply was the real one: the real boundary is
+    followed by the template's blank line ("</think>\n\n"), so a stray backtick costs a few characters of streaming
+    delay, never the answer. Fenced blocks are not tracked: an unclosed ``` in the reasoning could otherwise hide the
+    real marker and turn the whole answer into reasoning; a marker inside a fenced block ends the reasoning as before.
 
     The engine's structured-output grammar (src/core/grammar.h, CodeScan) arms at a marker only with no inline span
-    open: it cannot wait for the line's end, so it stays unconstrained in the rare stray-backtick case (the front end
-    still validates the JSON). It never arms where this scanner says quoted.
+    open: it cannot look ahead, so it stays unconstrained in the stray-backtick case (the front end still validates the
+    JSON). It never arms where this scanner says quoted.
 
     find(text, final) keeps its state between pieces, so streamed and whole text split alike."""
 
@@ -1404,6 +1407,7 @@ class ThinkScan:
         self.m = marker
         self.inline = 0               # length of the open inline code span's backtick run, 0: none
         self.run = 0                  # backticks in the current, unfinished run
+        self.blank = True             # the current line holds only whitespace so far
 
     def _end_run(self):
         n, self.run = self.run, 0
@@ -1414,31 +1418,41 @@ class ThinkScan:
         for ch in s:
             if ch == "`":
                 self.run += 1
+                self.blank = False
             else:
                 self._end_run()
                 if ch == "\n":
-                    self.inline = 0
+                    if self.blank:    # a blank line ends the paragraph, and any span in it
+                        self.inline = 0
+                    self.blank = True
+                elif ch not in " \t\r":
+                    self.blank = False
 
     def _closes(self, s, final):
-        """With a span open: does it close in s before the line ends? -> True, False (the line or reply ended), None
-        (undecided: s ran out first)."""
-        inline, run = self.inline, 0
+        """With a span open, just after a marker: does it close before the paragraph ends? -> True, False (a blank
+        line or the reply's end came first), None (undecided: s ran out first)."""
+        inline, run, blank = self.inline, 0, False
         for ch in s:
             if ch == "`":
                 run += 1
+                blank = False
                 continue
             if run == inline:
                 return True
             run = 0
             if ch == "\n":
-                return False
+                if blank:
+                    return False
+                blank = True
+            elif ch not in " \t\r":
+                blank = False
         if run:
             return True if final and run == inline else (None if not final else False)
         return False if final else None
 
     def find(self, text, final=False):
         """-> (index of the real marker in text or -1, number of leading chars consumed). Unconsumed: a suffix that
-        could begin a marker, or a marker whose span is still open with the line unfinished; the caller keeps it."""
+        could begin a marker, or a marker whose span is still open with its paragraph unfinished; the caller keeps it."""
         pos = 0
         while True:
             j = text.find(self.m, pos)
@@ -1450,7 +1464,7 @@ class ThinkScan:
                 return j, j
             closes = self._closes(text[j + len(self.m):], final)
             if closes is None:
-                return -1, j          # wait for the rest of the line
+                return -1, j          # wait for the span to close or the paragraph to end
             if not closes:
                 return j, j           # the span never closed: a stray backtick, this marker is the real one
             self._text(self.m)        # quoted: part of the reasoning

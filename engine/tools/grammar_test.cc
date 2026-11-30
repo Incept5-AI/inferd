@@ -206,9 +206,11 @@ int main() {
       {"inline quoted, then real close", {0, 4, 1, 4, 0, 5, 1, 2}, 6},       // x`</think>`x\n</think>{
       {"issue #15 shape (same line)", {0, 4, 1, 0, 4, 0, 1, 2}, 6},          // x`</think>x`x</think>{
       {"double-backtick span", {8, 9, 4, 1, 4, 9, 8, 5, 1}, 8},              // `` `</think>` ``\n</think>
-      {"fences are not tracked", {6, 5, 1, 5, 6, 5, 1}, 2},                  // ```\n</think>: arms (line-bounded rule)
+      {"fence closed in the paragraph: quoted", {6, 5, 1, 5, 6, 5, 1}, 6},  // ```\n</think>\n```\n</think>
       {"unclosed fence cannot hide the close", {7, 0, 5, 0, 5, 1}, 5},       // ~~~x\nx\n</think>
-      {"stray backtick: next line arms", {0, 4, 0, 5, 1, 2}, 4},             // x`x\n</think>{
+      {"quoted after a newline in the span", {0, 4, 5, 1, 4, 0, 5, 5, 1, 2}, 8},  // x`\n</think>`x\n\n</think>{
+      {"stray backtick: after a blank line arms", {0, 4, 0, 5, 5, 1, 2}, 5},  // x`x\n\n</think>{
+      {"stray backtick, next line: stays off", {0, 4, 0, 5, 1, 2}, -1},       // x`x\n</think>{: unconstrained, safe
       {"stray backtick, same line: stays off", {0, 4, 0, 1, 2, 3}, -1},      // x`x</think>{}: unconstrained, safe
     };
     for (const auto& c : cases) {

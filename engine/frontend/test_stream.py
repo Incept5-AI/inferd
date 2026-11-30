@@ -109,6 +109,10 @@ class QuotedThinkEnd(unittest.TestCase):
         r = "Template:\n```\n<think>\n\n"
         self.check(r + "</think>\n\n```\nDone.", r, "```\nDone.")
 
+    def test_fence_closed_in_paragraph_is_quoted(self):  # ``` ... ``` with no blank line between: a span like any other
+        r = "Template:\n```\n</think>\n```\ndone\n"
+        self.check(r + "</think>\n\nOK", r, "OK")
+
     def test_unclosed_fence_never_swallows(self):  # main's concern: a stray ``` must not hide the real marker
         r = "Look:\n```\nsome code\n"
         self.check(r + "</think>\n\nAnswer", r, "Answer")
@@ -126,7 +130,15 @@ class QuotedThinkEnd(unittest.TestCase):
         r = "A `` x</think>y ` z `` b.\n"
         self.check(r + "</think>\n\nOK", r, "OK")
 
-    def test_unclosed_backtick_window_is_one_line(self):  # a stray ` delays at most one line, never swallows
+    def test_served_quote_after_newline(self):  # Qwen3.8-27B on 30 Nov wrote "`\n</think>`": a span may cross one line end
+        r = "Need understand Qwen chat template literal string `\n</think>` mark in a template.\n"
+        self.check(r + "</think>\n\nIt ends the reasoning.", r, "It ends the reasoning.")
+
+    def test_blank_line_ends_a_span(self):  # never across a paragraph break
+        r = "Odd ` tick\n\nmore\n"
+        self.check(r + "</think>\n\nAnswer", r, "Answer")
+
+    def test_unclosed_backtick_window_is_one_line(self):  # a stray ` delays until the blank line after it, never swallows
         for pad in (0, 1, 50, 5000):
             r = "Odd ` tick\n" + "more reasoning\n" * pad
             self.check(r + "</think>\n\nAnswer", r, "Answer")

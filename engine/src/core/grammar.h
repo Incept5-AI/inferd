@@ -706,25 +706,28 @@ struct Matcher {
   };
 
   // Inline-code state of the reasoning (issue #15; frontend/serve.py's ThinkScan): a think_end token inside an inline
-  // code span (a backtick run, closed by a run of the same length, never across a line end) is the model quoting its
-  // template, so the grammar stays off. Literal "</think>" text encodes to the same token, so the id alone cannot tell.
-  // The front end also waits for the line's end and takes a marker whose span never closed as the real one; the
-  // engine cannot wait, so in that rare case it stays unconstrained (the front end validates the JSON all the same).
-  // It never arms where the front end sees a quoted marker. Fenced blocks are not tracked (same rule as the front end).
+  // code span (a backtick run, closed by a run of the same length; it may cross a single line end, never a blank line)
+  // is the model quoting its template, so the grammar stays off. Literal "</think>" text encodes to the same token, so
+  // the id alone cannot tell. The front end also looks ahead and takes a marker whose span is still open at a blank line
+  // (or the reply's end) as the real one; the engine cannot look ahead, so in that case it stays unconstrained (the
+  // front end validates the JSON all the same). It never arms where the front end sees a quoted marker. Fenced blocks
+  // are not tracked (the front end's rule).
   struct CodeScan {
     int inl = 0, run = 0;
+    bool blank = true;  // the current line holds only whitespace so far
     void end_run() {
       const int n = run;
       run = 0;
       if (n) inl = !inl ? n : (n == inl ? 0 : inl);
     }
     void feed(uint8_t ch) {
-      if (ch == '`') { run++; return; }
+      if (ch == '`') { run++; blank = false; return; }
       end_run();
-      if (ch == '\n') inl = 0;
+      if (ch == '\n') { if (blank) inl = 0; blank = true; }
+      else if (ch != ' ' && ch != '\t' && ch != '\r') blank = false;
     }
     // At a think_end token: true when it sits in an open inline span (it is then reasoning text).
-    bool quoted_marker() { end_run(); return inl != 0; }
+    bool quoted_marker() { end_run(); const bool q = inl != 0; blank = false; return q; }
   };
 
   std::shared_ptr<const Grammar> g;
