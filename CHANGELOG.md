@@ -13,6 +13,11 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 
 ## [Unreleased]
 
+## [0.5.4] - 2026-11-30
+
+Front end and docs only: every engine binary and metallib is byte-identical to 0.5.3, and served replies are
+unchanged. The DGX Spark front end is unchanged (one key) and stays at 0.5.0.
+
 ### Added
 
 - Scoped API keys: `INFERD_API_KEYS_FILE` names a file of keys (`<id> <scopes> <secret>`, mode 600) with scopes
@@ -287,7 +292,8 @@ First public release. Earlier versions were not published.
   agents' contexts exceed the KV pool), 8-bit KV by default, reworked verify attention, a self-tuning draft block, KV
   blocks allocated in aligned groups of 4, two attention threadgroups per GPU core for one long sequence.
 
-[Unreleased]: https://github.com/Incept5-AI/inferd/compare/v0.5.3...HEAD
+[Unreleased]: https://github.com/Incept5-AI/inferd/compare/v0.5.4...HEAD
+[0.5.4]: https://github.com/Incept5-AI/inferd/releases/tag/v0.5.4
 [0.5.3]: https://github.com/Incept5-AI/inferd/releases/tag/v0.5.3
 [0.5.2]: https://github.com/Incept5-AI/inferd/releases/tag/v0.5.2
 [0.5.1]: https://github.com/Incept5-AI/inferd/releases/tag/v0.5.1

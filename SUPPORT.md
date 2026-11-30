@@ -9,7 +9,7 @@ or service-level agreement. Questions and bug reports go to
 
 | Release line | Status |
 |---|---|
-| **0.5.x** (latest: 0.5.3, 30 Nov 2026) | Supported: bug and security fixes ship as 0.5.y patch releases |
+| **0.5.x** (latest: 0.5.4, 30 Nov 2026) | Supported: bug and security fixes ship as 0.5.y patch releases |
 | 0.4.x (last: 0.4.5, 21 Nov 2026) | No further fixes; upgrade to 0.5.x |
 | 0.3.x, 0.2.x | No further fixes |
 
