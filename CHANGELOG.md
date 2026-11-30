@@ -13,6 +13,12 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 
 ## [Unreleased]
 
+## [0.5.5] - 2026-11-30
+
+Engine: one scheduler fix (the `MID_SNAP` abort below); every kernel and the metallib are byte-identical to 0.5.4, and
+served text is identical to 0.5.4's (27B + DFlash2 and Inkling, greedy). Front end: the #13 stall fix,
+`INFERD_CLIENT_STALL`, and the dependency updates. The DGX Spark front end is unchanged and stays at 0.5.0.
+
 ### Fixed
 
 - An engine abort (`mid-step snapshot: unsupported`, then every open request 503 "engine disconnected") on a busy
@@ -319,7 +325,8 @@ First public release. Earlier versions were not published.
   agents' contexts exceed the KV pool), 8-bit KV by default, reworked verify attention, a self-tuning draft block, KV
   blocks allocated in aligned groups of 4, two attention threadgroups per GPU core for one long sequence.
 
-[Unreleased]: https://github.com/Incept5-AI/inferd/compare/v0.5.4...HEAD
+[Unreleased]: https://github.com/Incept5-AI/inferd/compare/v0.5.5...HEAD
+[0.5.5]: https://github.com/Incept5-AI/inferd/releases/tag/v0.5.5
 [0.5.4]: https://github.com/Incept5-AI/inferd/releases/tag/v0.5.4
 [0.5.3]: https://github.com/Incept5-AI/inferd/releases/tag/v0.5.3
 [0.5.2]: https://github.com/Incept5-AI/inferd/releases/tag/v0.5.2
