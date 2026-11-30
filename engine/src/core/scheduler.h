@@ -385,7 +385,7 @@ struct Scheduler {
   // step, and half the agents waited 13-42 s for a first token (Studio, Flash-Next, 128 x 16k quick64, 5 runs each:
   // 1,484.2 -> 1,518.0 tok/s, slowest round-3 first token 38 -> 16 s; results/s128-2026-11-07).
   int prefill_prio = knob::i(KN::PREFILL_PRIO, max_running);
-  // ROW_CLASS (exactspec): decode-only and one-prompt steps in turn (see step()); cls_turn alternates them
+  // ROW_CLASS: decode-only and one-prompt steps in turn (see step()); cls_turn alternates them
   bool row_class = false;  // resolved in the constructor (needs mi)
   bool cls_turn = false;
   // PREFILL_MIN: prompt rows every step keeps for prefill even when the decoders' rows use up step_tokens (a floor:
@@ -874,7 +874,7 @@ struct Scheduler {
     // where it was measured) takes SNAP_CAPTURE=1 DSNAP_SPILL=0 unless set. D10 on follow-up turns (captured state vs
     // recompute, 27b-r0 6,144 positions): exact PASS on M5 Pro / M6 / M4 Pro, KV8 PASS; fast (KV8 + ATTN_IQ) FAILS the
     // median leg on all positions (M5 Pro, M6), so `fast` (and legacy / ane) keep 0 / 1 (results/capflip-2026-11-26).
-    {  // MID_SNAP auto (land2, 30 Nov, main option (b)): 2 everywhere except with an MTP drafter, where the mid-step
+    {  // MID_SNAP auto (30 Nov): 2 everywhere except with an MTP drafter, where the mid-step
       // prompt-end point changes the first drafted blocks and so (Flash-Next verify rows are not row-invariant) the
       // drafted text: MTP keeps MID_SNAP=1 behaviour until it is gated under the bit-changing class (IDEAS).
       const int ms = knob::i(KN::MID_SNAP);

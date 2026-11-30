@@ -45,7 +45,7 @@ struct MtpModel final : StubModel {
   int set_batch(const core::StepHost& sh) override {
     batches++;
     h = sh;
-    ms.clear();  // MID_SNAP=2 (default since land2): the step's mid-step points arrive after set_batch (set_mid_snaps)
+    ms.clear();  // MID_SNAP=2 (the default since 0.5.3): the step's mid-step points arrive after set_batch (set_mid_snaps)
     const int S = h.S(), n_out = (int)h.logit_rows.size();
     up_blocks.assign(S, {});
     for (int j = 0; j < S; j++) if (h.seq_blocks[j]) up_blocks[j] = *h.seq_blocks[j];

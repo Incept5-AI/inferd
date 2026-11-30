@@ -1,4 +1,4 @@
-// Strict-math copies of the Qwen MoE four-launch row kernels (lane exactspec, 28 Nov 2026), for ROW_INV (exact
+// Strict-math copies of the Qwen MoE four-launch row kernels (28 Nov 2026), for ROW_INV (exact
 // preset, MoE targets): the source text of kernels/moe/moe.metal's router16 / router8 / moe_topk / moe_plan / moe_gu2 /
 // moe_gu2f / moe_dn2 / moe_dn2b, unchanged except for the x prefix, built with "${EXACT[@]}" (no fast math, no FP
 // contraction). Under fast math the one-row (moe_gu2f, router8 t1) and multi-row (moe_gu2 t2..t8, router8 t2..t8)
@@ -549,7 +549,7 @@ kernel void xmoe_dn2b(device const bfloat* act [[buffer(0)]], device const int* 
     device bfloat*, constant MoeDnArgs&, uint2, uint);
 MDNB(4, 8, 8) MDNB(4, 8, 16) MDNB(4, 8, 32) MDNB(4, 4, 8) MDNB(4, 4, 16) MDNB(4, 4, 32)
 
-// ---- ROW_INV unique-expert path for 2..64-row steps (exactspec, 28 Nov 2026) ----
+// ---- ROW_INV unique-expert path for 2..64-row steps (28 Nov 2026) ----
 // The chunked four-launch path re-read every routed expert once per 8-row chunk (gate/up) and once per row (down:
 // moe_dn2b reads each row's picks alone), 2.4x a 64-row verify step. Here every unique routed expert of the step is read
 // once for all the rows that picked it, and each row's sums keep moe_gu2f / moe_dn2b's expressions and order (this file

@@ -362,7 +362,7 @@ inline void Qwen35::encode_moe(Enc& e, const Layer& ly, int T) {
   if (cfg.qwen4) hyper_inject(e, blk_out, T, moe_next);
 }
 
-// ROW_INV (exactspec, 28 Nov): the four-launch MoE on its strict-math copies (kernels/moe/moe_x.metal) for any step of
+// ROW_INV (28 Nov): the four-launch MoE on its strict-math copies (kernels/moe/moe_x.metal) for any step of
 // <= row_inv_rows rows, in chunks of <= 8 rows (moe_act2 and the plan are reused chunk after chunk; the encoder is
 // serial). Each row's router logits, picks, weights, gate/up and down are formed by the same source expressions in
 // every instantiation, evaluated in order (no fast math, no contraction), so a row's bits do not depend on the rows

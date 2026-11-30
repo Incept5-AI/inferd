@@ -248,7 +248,7 @@ GLM_TPL = "...<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value
 
 
 class Dialects(unittest.TestCase):
-    """GLM-5.3(-Flash) and DeepSeek V4.1 tool calls: the same guarantees as Qwen's (issue #12, lane issues053)."""
+    """GLM-5.3(-Flash) and DeepSeek V4.1 tool calls: the same guarantees as Qwen's (issue #12)."""
     D = ns["TOOL_DIALECTS"]
     TOOLS2 = WRITE + [{"type": "function", "function": {"name": "edit", "parameters": {"type": "object", "properties": {
         "n": {"type": "integer"}, "edits": {"type": "array"}, "path": {"type": "string"}, "ok": {"type": "boolean"}}}}}]

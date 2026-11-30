@@ -108,7 +108,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     hc_v2 = knob::i(KN::HC_V2);
     // Qwen3.6-35B-A3B (2026-11-04): up to 8 rows (one DFlash2 verify block), 8-bit router through moe_router8
     moe_v2 = knob::i(KN::MOE_V2, cfg.qwen4 ? 4 : 8);
-    // ROW_INV (exactspec, 28 Nov): auto under `exact` on the Qwen MoE targets of this path (not Flash-Next, GLM, Gemma)
+    // ROW_INV (28 Nov): auto under `exact` on the Qwen MoE targets of this path (not Flash-Next, GLM, Gemma)
     // with the kernels it needs (NAX GPU for wxa16t, attn_gqa_row, the four-launch MoE). Resolved again on the second
     // knobs() call, once use_gqa is known.
     {
