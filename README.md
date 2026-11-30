@@ -16,7 +16,7 @@ decoding for every agent, a paged KV cache, a prefix cache that hands one agent'
 contexts that do not fit in memory, and an API that lets the agent framework decide what the cache keeps. Apache 2.0.
 
 **Website: [inferd.incept5.ai](https://inferd.incept5.ai)** · [Get started](#getting-started) ·
-[Benchmarks](#benchmarks) · [Release 0.5.2](https://github.com/Incept5-AI/inferd/releases/tag/v0.5.2)
+[Benchmarks](#benchmarks) · [Release 0.5.3](https://github.com/Incept5-AI/inferd/releases/tag/v0.5.3)
 
 ## What each machine runs
 
@@ -87,6 +87,27 @@ What exact costs, and you choose per server: on a Mac Studio, 64 Flash-Next agen
 full-precision cache holds fewer agents. The quality data: [docs/BENCHMARKS.md §6](docs/BENCHMARKS.md#6-quality); what
 each preset promises: [docs/PRESETS.md](docs/PRESETS.md).
 
+## What's new in 0.5.3
+
+30 November 2026, changes from 0.5.2 ([release notes](https://github.com/Incept5-AI/inferd/releases/tag/v0.5.3),
+[CHANGELOG](CHANGELOG.md)). Mostly fixes for the open GitHub issues:
+
+- **Tool calls stream as they are written** (#12): the call's name first, then its arguments in pieces, as OpenAI's API
+  does, instead of one delta at the end (a 12,518-character `Write` on a Mac mini M5 Pro: one delta after 194.7 s
+  before, now 3,080 deltas at most 1.1 s apart). A call cut off by `max_tokens` ends with `finish_reason: "length"`
+  and `inferd.incomplete_tool_call`, never as text or as an executable call. Streams send `: keep-alive` comments when
+  silent for 15 s.
+- **GLM-5.3, GLM-5.3-Flash and DeepSeek V4.1 tool calls come back as `tool_calls`**; before, their own formats came
+  back as text. Inkling 2 Mini's calls stream the same way.
+- **A `</think>` quoted in inline code no longer ends the reasoning early** (#15), streamed or not, and structured
+  output with thinking on starts its JSON only at the real end of the reasoning.
+- **Qwen3.6-35B-A3B in `exact`: drafted replies are byte-identical to plain ones** (row-invariant decode and verify
+  steps). Replies differ from 0.5.2's (a bit-changing default); `ROW_INV=0` restores the old steps.
+- **Faster follow-up turns:** an idle engine gathers a burst of agent turns into one step, and prompt-end snapshots are
+  written mid-step. Same replies. Mac Studio M5 Ultra, 35B, 64 agents on 16k: +19.6% total tok/s, median follow-up
+  first token about 7.5 s -> 3.4 s. Opt out: `ADMIT_GATHER_MS=0 MID_SNAP=1`.
+- `GET /v1/requests` shows where each request in flight is (front end or engine), for diagnosing stalls (#13).
+
 ## What's new in 0.5.2
 
 30 November 2026, changes from 0.5.1 ([release notes](https://github.com/Incept5-AI/inferd/releases/tag/v0.5.2),
@@ -138,24 +159,24 @@ each preset promises: [docs/PRESETS.md](docs/PRESETS.md).
 ## Getting started
 
 You need a Mac with Apple Silicon on macOS 27 or 26 and Python 3.12, or an NVIDIA DGX Spark. The steps are for release
-0.5.2. **On a DGX Spark:** see [docs/SPARK.md](docs/SPARK.md). **On a Mac**, four steps (click one to open it); the same
+0.5.3. **On a DGX Spark:** see [docs/SPARK.md](docs/SPARK.md). **On a Mac**, four steps (click one to open it); the same
 steps, with a client example in 14 languages, are on **[inferd.incept5.ai](https://inferd.incept5.ai/start.html)**.
 
-<details><summary><b>1. Download and check</b>: the macOS 27 file from the v0.5.2 release</summary>
+<details><summary><b>1. Download and check</b>: the macOS 27 file from the v0.5.3 release</summary>
 
-Download [inferd-0.5.2-macos27-arm64.tar.gz](https://github.com/Incept5-AI/inferd/releases/download/v0.5.2/inferd-0.5.2-macos27-arm64.tar.gz)
-and its [.sha256](https://github.com/Incept5-AI/inferd/releases/download/v0.5.2/inferd-0.5.2-macos27-arm64.tar.gz.sha256)
-from the [v0.5.2 release](https://github.com/Incept5-AI/inferd/releases/tag/v0.5.2). No Xcode needed. The release gate
+Download [inferd-0.5.3-macos27-arm64.tar.gz](https://github.com/Incept5-AI/inferd/releases/download/v0.5.3/inferd-0.5.3-macos27-arm64.tar.gz)
+and its [.sha256](https://github.com/Incept5-AI/inferd/releases/download/v0.5.3/inferd-0.5.3-macos27-arm64.tar.gz.sha256)
+from the [v0.5.3 release](https://github.com/Incept5-AI/inferd/releases/tag/v0.5.3). No Xcode needed. The release gate
 passed from this file on a Mac Studio M5 Ultra and Mac minis M5 Pro, M6 and M4 Pro. (DGX Spark: the
 `inferd-0.5.0-spark-cuda13-arm64.tar.gz` file from the [v0.5.0 release](https://github.com/Incept5-AI/inferd/releases/tag/v0.5.0),
-see [docs/SPARK.md](docs/SPARK.md); 0.5.1 and 0.5.2 change only the Mac.)
+see [docs/SPARK.md](docs/SPARK.md); 0.5.1 to 0.5.3 change only the Mac.)
 
 ```bash
-cd ~/Downloads && shasum -a 256 -c inferd-0.5.2-macos27-arm64.tar.gz.sha256   # prints OK
-tar xzf inferd-0.5.2-macos27-arm64.tar.gz && cd inferd-0.5.2
+cd ~/Downloads && shasum -a 256 -c inferd-0.5.3-macos27-arm64.tar.gz.sha256   # prints OK
+tar xzf inferd-0.5.3-macos27-arm64.tar.gz && cd inferd-0.5.3
 ```
 
-**macOS 26 (beta): build from source.** 0.5.2 has no macOS 26 download, and it is not tested on macOS 26. Why: our GPU
+**macOS 26 (beta): build from source.** 0.5.3 has no macOS 26 download, and it is not tested on macOS 26. Why: our GPU
 kernels are built and checked with macOS 27's Metal tools, and in our tests a build made for macOS 26 gave wrong answers
 when run on macOS 27 (MLX's neural-accelerator matrix kernels, on long prompts), so each build only runs on the macOS it
 was made for. Building on your macOS 26 Mac compiles it for that system, and it should work: release 0.4.0 passed the
@@ -165,7 +186,7 @@ It needs Xcode (not just the Command Line Tools) and its Metal compiler, once: `
 MetalToolchain` (see [Building from source](#building-from-source)). Then carry on from step 2 in `engine/`:
 
 ```bash
-git clone https://github.com/Incept5-AI/inferd && cd inferd && git checkout v0.5.2 && cd engine
+git clone https://github.com/Incept5-AI/inferd && cd inferd && git checkout v0.5.3 && cd engine
 ./build.sh                                   # under a minute
 ```
 

@@ -13,6 +13,8 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 
 ## [Unreleased]
 
+## [0.5.3] - 2026-11-30
+
 ### Fixed
 
 - Reasoning that quotes `</think>` in inline code no longer ends early (#15). The marker is one token, and literal text
@@ -34,6 +36,15 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 
 ### Changed
 
+- Qwen3.6-35B-A3B under `exact` (the default preset) runs row-invariant decode and verify steps (`ROW_INV`, auto on Qwen
+  MoE targets with GPU neural accelerators): a drafted reply is byte-identical to the plain one, at any batch. This
+  changes the 35B's `exact` replies from 0.5.2's (a default that changes output: it stops drafted and plain replies from
+  differing). Opt out: `ROW_INV=0`. Other models and presets are unchanged (byte checks on both Mac Studios and a mini).
+- An idle engine gathers the turns of an agent burst that arrive within 5 ms into one step (`ADMIT_GATHER_MS=5`), and
+  prompt-end snapshots are written mid-step in any step (`MID_SNAP` auto: 2, or 1 where a Flash-Next MTP drafter is
+  attached). Same output bytes. Mac Studio M5 Ultra, Qwen3.6-35B-A3B, 64 agents on 16k contexts, mean of 2 runs per
+  arm: 1,282 -> 1,527 tok/s (+19.6%), median follow-up first token 7.2-7.9 s -> 3.1-3.8 s. Opt out:
+  `ADMIT_GATHER_MS=0 MID_SNAP=1`.
 - Tool calls stream as OpenAI deltas while they are generated (#12): the call's `id` and `function.name` first, then
   `function.arguments` pieces. String parameters stream as written; other parameters arrive whole when complete. The
   arguments concatenate to the same JSON as the non-streamed reply. Before, a call went out as one final delta, so a
