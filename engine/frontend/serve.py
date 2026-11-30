@@ -567,7 +567,8 @@ TOOL_OPEN = "<tool_call>"
 try:
     SKIP_IDS = frozenset(i for i in getattr(tok, "all_special_ids", None) or []
                          if tok.decode([i], skip_special_tokens=False) not in
-                         (THINK_START, THINK_END, TOOL_OPEN, "</tool_call>"))
+                         (THINK_START, THINK_END, TOOL_OPEN, "</tool_call>", "<arg_key>", "</arg_key>", "<arg_value>",
+                          "</arg_value>"))  # GLM's tool-call markers are special tokens too
 except Exception:  # a tokenizer without the HF surface (tests): nothing to skip
     SKIP_IDS = frozenset()
 _TOOL_RE = re.compile(r"<tool_call>\s*<function=([^>\s]+)>(.*?)</function>\s*(?:</tool_call>|$)", re.S)
@@ -606,107 +607,229 @@ def parse_tool_calls(text, tools=None):
     return (text[:i].strip() or None), calls
 
 
-_FN_HEAD = re.compile(r"\s*<function=([^>\s]+)>")
-_P_CLOSE = "</parameter>"
-
-
 def _held(s, *tags):
     """Length of the longest suffix of s that could begin one of tags (to be decided by the next piece)."""
     return next((n for n in range(min(max(map(len, tags)) - 1, len(s)), 0, -1)
                  if any(t.startswith(s[-n:]) for t in tags)), 0)
 
 
+class ToolDialect:
+    """A model family's tool-call markup, as its chat template renders it (and the model writes it):
+      qwen  <tool_call>\\n<function=NAME>\\n<parameter=K>\\nV\\n</parameter>\\n</function>\\n</tool_call>   (Qwen3.x, Flash-Next,
+            Inkling via its profile; one leading and one trailing newline of a value are not part of it)
+      glm   <tool_call>NAME<arg_key>K</arg_key><arg_value>V</arg_value>...</tool_call>                 (GLM-5.3 / -Flash)
+      dsml  <｜DSML｜ calls>\\n<｜DSML｜ invoke name="NAME">\\n<｜DSML｜ parameter name="K" string="true">V</｜DSML｜ parameter>
+            \\n</｜DSML｜ invoke>\\n</｜DSML｜ calls>                                                        (DeepSeek V4.1)
+    Values: strings raw; anything else JSON (the request's schema says which; DSML says it per parameter)."""
+
+    def __init__(self, name, open_, head_lit, head_end, p_open, p_key_end, p_close, f_close, block_close=None,
+                 trim_nl=False):
+        self.name, self.open, self.head_lit, self.head_end = name, open_, head_lit, head_end
+        self.p_open, self.p_key_end, self.p_close, self.f_close = p_open, p_key_end, p_close, f_close
+        self.block_close, self.trim_nl = block_close, trim_nl
+
+    def force(self, fn=None):
+        """The reply's forced opening for tool_choice required (fn None) or a named function."""
+        if self.name == "qwen":  # not "<function=" alone: a prefix that ends inside a token invents names
+            return f"{self.open}\n" + (f"<function={fn}>\n" if fn else "")
+        if self.name == "glm":
+            return self.open + (fn or "")
+        return f"{self.open}\n" + (f'{self.head_lit}{fn}">\n' if fn else "")
+
+    def tags(self):
+        return [t for t in (self.open, self.p_open, self.p_key_end, self.p_close, self.f_close, self.block_close,
+                            "<arg_value>" if self.name == "glm" else None) if t]
+
+
+_DSML = "｜DSML｜"
+TOOL_DIALECTS = {
+    "qwen": ToolDialect("qwen", "<tool_call>", "<function=", ">", "<parameter=", ">", "</parameter>", "</function>",
+                        trim_nl=True),
+    "glm": ToolDialect("glm", "<tool_call>", "", "<arg_key>", "<arg_key>", "</arg_key>", "</arg_value>", "</tool_call>"),
+    "dsml": ToolDialect("dsml", f"<{_DSML} calls>", f'<{_DSML} invoke name="', '">', f'<{_DSML} parameter name="', '"',
+                        f"</{_DSML} parameter>", f"</{_DSML} invoke>", block_close=f"</{_DSML} calls>"),
+}
+
+
+def tool_dialect(template):
+    """The dialect a chat template renders tool calls in (GLM's <arg_key>, DeepSeek's DSML, else Qwen's)."""
+    t = template or ""
+    return TOOL_DIALECTS["glm"] if "<arg_key>" in t else TOOL_DIALECTS["dsml"] if _DSML in t else TOOL_DIALECTS["qwen"]
+
+
+TOOL_DIALECT = tool_dialect(_tpl)  # the served model's (Inkling's profile converts its calls to Qwen's markup)
+
+
 class ToolStream:
-    """Incremental tool-call parser (issue #12): the same markup and results as parse_tool_calls, as OpenAI streaming
-    deltas while the call is generated. feed(text) / finish() -> events:
+    """Incremental tool-call parser (issue #12) for one ToolDialect. feed(text) / finish() -> events:
       ("content", text)               answer text before the first call (text between or after calls is dropped)
       ("call", index, id, name)       a call's head: the first tool_calls delta, arguments ""
       ("args", index, text)           the next piece of that call's arguments (a JSON object, streamed)
-    A call's arguments concatenate to json.dumps(arguments) of parse_tool_calls. String parameters (per the request's
-    schema) stream as they are generated; other parameters are sent whole at </parameter> (they are JSON-parsed then).
-    The closing brace goes out at </function>, so the arguments of a call cut off by max_tokens never parse as JSON:
-    finish() reports it in self.incomplete ({"index", "id", "name"} or {"index": None, "name": None} before the name)
-    and self.partial holds its arguments so far. tool_choice naming a function and parallel_tool_calls false filter
-    calls (vLLM's behaviour): a dropped call is parsed and sends nothing."""
+    For Qwen's markup a call's arguments concatenate to json.dumps(arguments) of parse_tool_calls. String parameters
+    stream as they are generated; other parameters are sent whole at their closing tag (JSON-parsed then). The closing
+    brace goes out at the end of the call, so the arguments of a call cut off by max_tokens never parse as JSON:
+    finish() reports it in self.incomplete ({"index", "id", "name"}; index / id / name None when it was cut off before
+    its name) and self.partial holds its arguments so far. tool_choice naming a function and parallel_tool_calls false
+    filter calls as vLLM does: a dropped call is parsed and sends nothing. Non-streamed replies run the same parser."""
 
-    def __init__(self, tools=None, only=None, one=False):
+    def __init__(self, tools=None, only=None, one=False, dialect=None):
+        self.d = dialect or TOOL_DIALECTS["qwen"]
         self.types, self.only, self.one = _param_types(tools), only, one
-        self.phase, self.buf = "text", ""      # text | head | func | val
+        self.phase, self.buf = "text", ""      # text | head | between | func | key | vopen | val
         self.calls = []                        # complete calls sent: OpenAI tool_calls entries
-        self.cur = None                        # the call being parsed: {id, name, args: str, send, n}
+        self.cur = None                        # the call being parsed: {id, name, args, send, index, n, ...}
         self.incomplete, self.partial = None, None
         self.sent = 0                          # calls whose head went out (the OpenAI index of the next one)
 
-    def _ev(self, out, kind, *a):
-        if self.cur is None or self.cur["send"]:
-            out.append((kind, *a))
-
     def _args(self, out, s):
         self.cur["args"] += s
-        self._ev(out, "args", self.cur["index"], s)
+        if self.cur["send"]:
+            out.append(("args", self.cur["index"], s))
+
+    def _start(self, out, name):
+        send = not ((self.only and name != self.only) or ((self.one or self.only) and self.sent))
+        self.cur = {"id": f"call_{uuid.uuid4().hex[:24]}", "name": name, "args": "", "send": send,
+                    "index": self.sent, "n": 0}
+        if send:
+            self.sent += 1
+            out.append(("call", self.cur["index"], self.cur["id"], name))
+        self._args(out, "{")
+
+    def _head(self, out, b):
+        """b: text after the call's opening (or, in a DSML block, between invokes). -> True to continue, False to wait."""
+        d, s = self.d, b.lstrip()
+        ws = len(b) - len(s)
+        if d.block_close and self.phase == "between":
+            if s.startswith(d.block_close):
+                self.phase, self.buf = "text", s[len(d.block_close):]
+                return True
+            if not s.startswith(d.head_lit):
+                if d.head_lit.startswith(s) or d.block_close.startswith(s):
+                    return False
+                j = min([k for k in (s.find(d.head_lit), s.find(d.block_close)) if k >= 0] or [-1])
+                if j < 0:  # junk inside the block: skip it, keep a possible tag start
+                    self.buf = s[len(s) - _held(s, d.head_lit, d.block_close):]
+                    return False
+                self.buf = s[j:]
+                return True
+        if not s.startswith(d.head_lit):
+            if len(s) < len(d.head_lit) and d.head_lit.startswith(s):
+                return False
+            return self._not_a_call(out, b)
+        rest = s[len(d.head_lit):]
+        if d.name == "glm":  # NAME up to the first tag: <arg_key>, or </tool_call> for a call without arguments
+            if b[:1] == " ":  # "<tool_call> " in prose, never a call (the template writes the name right after)
+                return self._not_a_call(out, b)
+            k = rest.find("<")
+            tail = rest[k:] if k >= 0 else ""
+            if k < 0 or not tail.startswith((d.head_end, d.f_close)):
+                if re.search(r"\S\s+\S", rest[:k] if k >= 0 else rest) or len(rest) > 256 or \
+                        (k >= 0 and not (d.head_end.startswith(tail) or d.f_close.startswith(tail))):
+                    return self._not_a_call(out, b)
+                return False
+            j = k
+        else:
+            j = rest.find(d.head_end)
+        if j < 0:
+            if (d.name == "qwen" and re.search(r"[>\s]", rest)) or (d.name == "dsml" and re.search(r'"[^>]|\n', rest)):
+                return self._not_a_call(out, b)
+            return False
+        name = rest[:j].strip() if d.name == "glm" else rest[:j]
+        if not name or re.search(r"[\s<>]", name):
+            return self._not_a_call(out, b)
+        self._start(out, name)
+        cut = ws + len(d.head_lit) + j + (0 if d.name == "glm" else len(d.head_end))
+        self.phase, self.buf = "func", b[cut:]
+        return True
+
+    def _not_a_call(self, out, b):
+        if not self.sent and not self.calls:  # not a call after all: the markup is text
+            out.append(("content", self.d.open))
+        self.phase, self.buf = "text", b
+        return True
+
+    def _value_done(self, out, v):
+        c = self.cur
+        if c["string"]:
+            if v:
+                self._args(out, json.dumps(v, ensure_ascii=False)[1:-1])
+            self._args(out, '"')
+        else:
+            try:
+                pv = json.loads(c["v"] + v)
+            except ValueError:
+                pv = c["v"] + v
+            self._args(out, json.dumps(pv, ensure_ascii=False))
 
     def feed(self, text):
         out, self.buf = [], self.buf + text
+        d = self.d
         while True:
             b = self.buf
             if self.phase == "text":
-                i = b.find(TOOL_OPEN)
+                i = b.find(d.open)
                 if i < 0:
-                    k = _held(b, TOOL_OPEN)
+                    k = _held(b, d.open)
                     if not self.sent and not self.calls and b[:len(b) - k]:
                         out.append(("content", b[:len(b) - k]))
                     self.buf = b[len(b) - k:]
                     return out
                 if not self.calls and not self.sent and b[:i]:
                     out.append(("content", b[:i]))
-                self.phase, self.buf = "head", b[i + len(TOOL_OPEN):]
-            elif self.phase == "head":
-                m = _FN_HEAD.match(b)
-                if m is None:
-                    s = b.lstrip()
-                    if (len(s) < 10 and "<function=".startswith(s)) or \
-                            (s.startswith("<function=") and not re.search(r"[>\s]", s[10:])):
-                        return out  # still a possible head
-                    if not self.sent and not self.calls:  # not a call after all: the markup is text
-                        out.append(("content", TOOL_OPEN))
-                    self.phase = "text"
-                    continue
-                name = m.group(1)
-                send = not ((self.only and name != self.only) or ((self.one or self.only) and self.sent))
-                self.cur = {"id": f"call_{uuid.uuid4().hex[:24]}", "name": name, "args": "", "send": send,
-                            "index": self.sent, "n": 0}
-                if send:
-                    self.sent += 1
-                    out.append(("call", self.cur["index"], self.cur["id"], name))
-                self._args(out, "{")
-                self.phase, self.buf = "func", b[m.end():]
+                self.phase, self.buf = ("between" if d.block_close else "head"), b[i + len(d.open):]
+            elif self.phase in ("head", "between"):
+                if not self._head(out, b):
+                    return out
             elif self.phase == "func":
-                i, j = b.find("<parameter="), b.find("</function>")
+                i, j = b.find(d.p_open), b.find(d.f_close)
                 if j >= 0 and (i < 0 or j < i):
                     self._args(out, "}")
                     if self.cur["send"]:
                         self.calls.append({"id": self.cur["id"], "type": "function",
                                            "function": {"name": self.cur["name"], "arguments": self.cur["args"]}})
-                    self.cur, self.phase, self.buf = None, "text", b[j + len("</function>"):]
+                    self.cur, self.buf = None, b[j + len(d.f_close):]
+                    self.phase = "between" if d.block_close else "text"
                     continue
                 if i < 0:
-                    self.buf = b[len(b) - _held(b, "<parameter=", "</function>"):]
+                    self.buf = b[len(b) - _held(b, d.p_open, d.f_close):]
                     return out
-                e = b.find(">", i)
+                self.phase, self.buf = "key", b[i + len(d.p_open):]
+            elif self.phase == "key":
+                e = b.find(d.p_key_end)
                 if e < 0:
-                    self.buf = b[i:]
+                    if len(b) > 1024:  # not a parameter tag after all: skip it
+                        self.phase = "func"
+                        continue
                     return out
-                key = b[i + len("<parameter="):e]
-                if not key or re.search(r"\s", key):  # not a parameter tag: skip it
-                    self.buf = b[e + 1:]
+                key, rest = b[:e], b[e + len(d.p_key_end):]
+                attr = None
+                if d.name == "dsml":  # the rest of the tag: string="true|false"
+                    g = rest.find(">")
+                    if g < 0:
+                        return out
+                    m = re.search(r'string="(true|false)"', rest[:g])
+                    attr, rest = (m.group(1) == "true") if m else None, rest[g + 1:]
+                if d.name == "glm":
+                    key = key.strip()
+                if not key or re.search(r"\s" if d.name != "glm" else r"[<>]", key):
+                    self.phase, self.buf = "func", rest
                     continue
-                self.cur.update(key=key, string=self.types.get(self.cur["name"], {}).get(key) == "string",
-                                v="", lead=True)
+                schema = self.types.get(self.cur["name"], {}).get(key)
+                self.cur.update(key=key, string=attr if attr is not None else schema == "string", v="", lead=d.trim_nl)
                 self._args(out, (", " if self.cur["n"] else "") + json.dumps(key, ensure_ascii=False) + ": " +
                            ('"' if self.cur["string"] else ""))
                 self.cur["n"] += 1
-                self.phase, self.buf = "val", b[e + 1:]
-            else:  # val: the parameter's value up to </parameter>, one leading and one trailing newline dropped
+                self.phase, self.buf = ("vopen" if d.name == "glm" else "val"), rest
+            elif self.phase == "vopen":  # GLM: <arg_value> after </arg_key>
+                s = b.lstrip()
+                if s.startswith("<arg_value>"):
+                    self.phase, self.buf = "val", s[len("<arg_value>"):]
+                    continue
+                if "<arg_value>".startswith(s):
+                    return out
+                self._value_done(out, "")  # a key without a value: an empty one
+                self.phase = "func"
+            else:  # val: the parameter's value up to its closing tag (Qwen: one leading / trailing newline dropped)
                 c = self.cur
                 if c["lead"]:
                     if not b:
@@ -714,22 +837,15 @@ class ToolStream:
                     c["lead"] = False
                     if b[0] == "\n":
                         b = self.buf = b[1:]
-                j = b.find(_P_CLOSE)
+                j = b.find(d.p_close)
                 if j >= 0:
-                    v = b[:j][:-1] if b[:j].endswith("\n") else b[:j]
-                    if c["string"]:
-                        if v:
-                            self._args(out, json.dumps(v, ensure_ascii=False)[1:-1])
-                        self._args(out, '"')
-                    else:
-                        try:
-                            pv = json.loads(c["v"] + v)
-                        except ValueError:
-                            pv = c["v"] + v
-                        self._args(out, json.dumps(pv, ensure_ascii=False))
-                    self.phase, self.buf = "func", b[j + len(_P_CLOSE):]
+                    v = b[:j]
+                    if d.trim_nl and v.endswith("\n"):
+                        v = v[:-1]
+                    self._value_done(out, v)
+                    self.phase, self.buf = "func", b[j + len(d.p_close):]
                     continue
-                k = _held(b, "\n" + _P_CLOSE, _P_CLOSE)
+                k = _held(b, "\n" + d.p_close, d.p_close) if d.trim_nl else _held(b, d.p_close)
                 if c["string"] and b[:len(b) - k]:
                     self._args(out, json.dumps(b[:len(b) - k], ensure_ascii=False)[1:-1])
                 elif not c["string"]:
@@ -743,6 +859,9 @@ class ToolStream:
         if self.phase == "text":
             if self.buf and not self.sent and not self.calls:
                 out.append(("content", self.buf))
+        elif self.phase == "between":  # a DSML block cut off between invokes: its finished calls stand
+            if self.buf.strip() or not (self.calls or self.sent):
+                self.incomplete = {"index": None, "id": None, "name": None}
         elif self.phase == "head":  # cut off before the function name was complete
             self.incomplete = {"index": None, "id": None, "name": None}
         elif self.cur is not None and self.cur["send"]:
@@ -2241,9 +2360,9 @@ async def chat(req: Request):
     xr = _request_id(req, body)
     tc = v_tool_choice(body)  # required / a named function: the reply opens with the call's markup (thinking off)
     if tc == "required":
-        body["_force"] = TOOL_OPEN + "\n"  # not "<function=": a prefix that ends inside a token invents names
+        body["_force"] = TOOL_DIALECT.force()
     elif tc not in (None, "none"):
-        body["_force"] = f"{TOOL_OPEN}\n<function={tc}>\n"
+        body["_force"] = TOOL_DIALECT.force(tc)
     if body.get("response_format") is not None:
         return _echo_id(await structured_chat(body), xr)
     return _echo_id(await complete(body), xr)
@@ -2825,7 +2944,7 @@ async def complete(body, prompts=None):
             q, rid, prompt = qs[i], rids[i], prompts[i // n]
             n_p = len(prompt.get("tokens", []))
             dt, state = Detok(skip), {"reasoning": thinking, "buf": ""}
-            ts = ToolStream(tools, tool_only, one_call) if tools else None
+            ts = ToolStream(tools, tool_only, one_call, TOOL_DIALECT) if tools else None
             sm, used, lps, off, first = (StopMatcher(stops, keep_stop) if stops else None), 0, [], 0, None
             tids = []  # return_token_ids: generated ids not yet attached to a chunk
 
@@ -3082,7 +3201,7 @@ async def complete(body, prompts=None):
         if force:
             text = force + text
         if tools:  # the stream's parser (ToolStream), so both paths return the same calls
-            ts = ToolStream(tools, tool_only, one_call)
+            ts = ToolStream(tools, tool_only, one_call, TOOL_DIALECT)
             tevs = ts.feed(text) + ts.finish()  # (not `evs`: the engine's end events of every choice)
             content, calls = "".join(e[1] for e in tevs if e[0] == "content"), ts.calls
             text = (content.strip() or None) if (calls or ts.incomplete) else content

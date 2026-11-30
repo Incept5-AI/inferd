@@ -5,7 +5,7 @@ import ast, json, os, re, unittest, uuid
 
 _SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "serve.py")
 _WANT = {"TOOL_OPEN", "_TOOL_RE", "_PARAM_RE", "_param_types", "parse_tool_calls", "_template_messages",
-         "parse_stop", "_first_stop", "cut_at_stop", "StopMatcher", "_FN_HEAD", "_P_CLOSE", "_held", "ToolStream"}
+         "parse_stop", "_first_stop", "cut_at_stop", "StopMatcher", "_held", "ToolDialect", "_DSML", "TOOL_DIALECTS", "tool_dialect", "ToolStream"}
 _tree = ast.parse(open(_SRC).read())
 _nodes = [n for n in _tree.body if (isinstance(n, (ast.FunctionDef, ast.ClassDef)) and n.name in _WANT)
           or (isinstance(n, ast.Assign) and any(getattr(t, "id", None) in _WANT for t in n.targets))]
@@ -236,6 +236,99 @@ class StreamedToolCalls(unittest.TestCase):
         for text in ("Use <tool_call> tags like this.", "a <tool_call>{\"name\": 1}</tool_call> b"):
             content, calls, _, ts = run_stream(text, TOOLS, (2,))
             self.assertEqual((content, calls, ts.incomplete), (text, {}, None))
+
+
+# Rendered by the real chat templates (30 Nov 2026, transformers apply_chat_template) from an assistant turn with two
+# tool_calls: GLM-5.3-Flash-oQ4e-mtp's chat_template.jinja, and frontend/templates/deepseek-v4.1-flash.jinja.
+GLM_RENDER = "Doing it.<tool_call>Write<arg_key>file_path</arg_key><arg_value>/a.py</arg_value><arg_key>content</arg_key><arg_value>def f():\n    return \"q\" # </x> é\n</arg_value></tool_call><tool_call>edit<arg_key>n</arg_key><arg_value>3</arg_value><arg_key>edits</arg_key><arg_value>[{\"old\": \"a\", \"new\": \"b\"}]</arg_value><arg_key>path</arg_key><arg_value>42</arg_value><arg_key>ok</arg_key><arg_value>true</arg_value></tool_call>"
+DS_RENDER = "Doing it.\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"Write\">\n<｜DSML｜ parameter name=\"file_path\" string=\"true\">/a.py</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"content\" string=\"true\">def f():\n    return \"q\" # </x> é\n</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"edit\">\n<｜DSML｜ parameter name=\"n\" string=\"false\">3</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"edits\" string=\"false\">[{\"old\": \"a\", \"new\": \"b\"}]</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"path\" string=\"true\">42</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"ok\" string=\"false\">true</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>"
+RENDER_CALLS = [("Write", {"file_path": "/a.py", "content": "def f():\n    return \"q\" # </x> é\n"}),
+                ("edit", {"n": 3, "edits": [{"old": "a", "new": "b"}], "path": "42", "ok": True})]
+GLM_TPL = "...<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>..."
+
+
+class Dialects(unittest.TestCase):
+    """GLM-5.3(-Flash) and DeepSeek V4.1 tool calls: the same guarantees as Qwen's (issue #12, lane issues053)."""
+    D = ns["TOOL_DIALECTS"]
+    TOOLS2 = WRITE + [{"type": "function", "function": {"name": "edit", "parameters": {"type": "object", "properties": {
+        "n": {"type": "integer"}, "edits": {"type": "array"}, "path": {"type": "string"}, "ok": {"type": "boolean"}}}}}]
+
+    def run_d(self, text, d, widths, tools=None, **kw):
+        ts, evs, i, k = ToolStream(tools if tools is not None else self.TOOLS2, dialect=self.D[d], **kw), [], 0, 0
+        while i < len(text):
+            j = i + widths[k % len(widths)]
+            evs += ts.feed(text[i:j])
+            i, k = j, k + 1
+        evs += ts.finish()
+        calls = {}
+        for e in evs:
+            if e[0] == "call":
+                calls[e[1]] = [e[3], ""]
+            elif e[0] == "args":
+                calls[e[1]][1] += e[2]
+        return "".join(e[1] for e in evs if e[0] == "content"), calls, ts
+
+    def test_detect(self):
+        self.assertEqual(ns["tool_dialect"](GLM_TPL).name, "glm")
+        self.assertEqual(ns["tool_dialect"]("x <｜DSML｜ calls> y").name, "dsml")
+        self.assertEqual(ns["tool_dialect"]("<tool_call>\n<function=").name, "qwen")
+        self.assertEqual(ns["tool_dialect"](None).name, "qwen")
+
+    def test_template_renderings_round_trip(self):  # what the template renders parses back to the same calls
+        for d, text in (("glm", GLM_RENDER), ("dsml", DS_RENDER)):
+            want = None
+            for w in ((1,), (2,), (7,), (3, 1, 11), (len(text),)):
+                content, calls, ts = self.run_d(text, d, w)
+                got = [(c[0], json.loads(c[1])) for _, c in sorted(calls.items())]
+                self.assertEqual(got, RENDER_CALLS, (d, w))
+                self.assertEqual(content.strip(), "Doing it.", (d, w))
+                self.assertIsNone(ts.incomplete)
+                self.assertEqual([c["function"]["arguments"] for c in ts.calls], [c[1] for _, c in sorted(calls.items())])
+                args = [c[1] for _, c in sorted(calls.items())]
+                want = want or args
+                self.assertEqual(args, want, (d, w))  # byte-identical at every width
+
+    def test_cut_off_points(self):  # wherever max_tokens cuts, no markup reaches content and nothing parses
+        for d, text in (("glm", GLM_RENDER), ("dsml", DS_RENDER)):
+            first_end = text.index("</tool_call>" if d == "glm" else "</｜DSML｜ invoke>")
+            for cut in range(len("Doing it."), first_end):
+                content, calls, ts = self.run_d(text[:cut], d, (3,))
+                self.assertNotIn("<tool_call>", content, (d, cut))
+                self.assertNotIn("calls>", content, (d, cut))  # (a reply cut inside the opening tag keeps that text)
+                self.assertEqual(ts.calls, [], (d, cut))
+                op = "<tool_call>" if d == "glm" else "<｜DSML｜ calls>"
+                if cut >= text.index(op) + len(op):
+                    self.assertIsNotNone(ts.incomplete, (d, cut))
+                for c in calls.values():
+                    with self.assertRaises(ValueError):
+                        json.loads(c[1])
+
+    def test_glm_no_args_and_newlines(self):
+        _, calls, ts = self.run_d("<tool_call>list_files</tool_call>", "glm", (2,))
+        self.assertEqual(calls, {0: ["list_files", "{}"]})
+        _, calls, _ = self.run_d("<tool_call>Write\n<arg_key>file_path</arg_key>\n<arg_value>/b</arg_value>\n</tool_call>",
+                                 "glm", (1,))
+        self.assertEqual(json.loads(calls[0][1]), {"file_path": "/b"})
+
+    def test_filters_and_force(self):
+        _, calls, _ = self.run_d(GLM_RENDER, "glm", (4,), only="edit")
+        self.assertEqual([c[0] for c in calls.values()], ["edit"])
+        _, calls, _ = self.run_d(DS_RENDER, "dsml", (4,), one=True)
+        self.assertEqual([c[0] for c in calls.values()], ["Write"])
+        for d in ("qwen", "glm", "dsml"):  # a forced opening + the model's continuation parses as one call
+            f = self.D[d].force("Write")
+            rest = {"qwen": "<parameter=file_path>\n/x\n</parameter>\n</function>\n</tool_call>",
+                    "glm": "<arg_key>file_path</arg_key><arg_value>/x</arg_value></tool_call>",
+                    "dsml": "<｜DSML｜ parameter name=\"file_path\" string=\"true\">/x</｜DSML｜ parameter>\n"
+                            "</｜DSML｜ invoke>\n</｜DSML｜ calls>"}[d]
+            _, calls, ts = self.run_d(f + rest, d, (5,))
+            self.assertEqual((calls[0][0], json.loads(calls[0][1])), ("Write", {"file_path": "/x"}), d)
+
+    def test_text_mentioning_markup(self):
+        for d, t in (("glm", "Use <tool_call> tags."), ("dsml", "See <｜DSML｜ calls> docs.")):
+            content, calls, ts = self.run_d(t, d, (2,))
+            if d == "glm":
+                self.assertEqual((content, calls), (t, {}))
 
 
 if __name__ == "__main__":

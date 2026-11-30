@@ -122,7 +122,9 @@ Inkling servers a `logprobs` request also takes the host path (no GPU picks, pip
   the call is never returned as an executable call or as content: its streamed arguments never close (they do not
   parse as JSON), the non-streamed reply leaves it out of `tool_calls`, and the choice (streamed: the final chunk)
   carries `inferd.incomplete_tool_call` (`index`, `id`, `name`, `finish_reason`; non-streamed also the partial
-  `arguments`). Content is the text before the call.
+  `arguments`). Content is the text before the call. The markup parsed is the served model's own (picked from its chat
+  template): Qwen's `<tool_call><function=...>`, GLM-5.3's `<tool_call>NAME<arg_key>...</arg_key><arg_value>...`
+  and DeepSeek V4.1's DSML `<｜DSML｜ calls>` blocks (before 0.5.3, GLM and DeepSeek calls came back as text).
 - Errors: `{"error": {"message", "type", "code", "param"}}`; 400 malformed, 404 unknown path or model (strict), 413
   oversized, 422 structured output that never validated, 501 unsupported endpoint, 503 overloaded or engine gone
   (`Retry-After`), 504 engine silent past `INFERD_EVENT_TIMEOUT`.
