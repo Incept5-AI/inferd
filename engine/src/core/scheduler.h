@@ -2505,7 +2505,7 @@ struct Scheduler {
         const bool sh = !cls_pf && prefill_short > 0 && (int)s.tokens.size() - s.computed <= prefill_short;
         // long ones keep >= 1/4. short_left never goes below 0 (below): a MID_SNAP run-on takes a short prompt past the
         // chunk it was counted for, and a negative short_left once gave the next long prompt MORE than the budget
-        // (avail > budget: a 2,138-row step on a 2,112-row model, then the mid-step snapshot's abort; gh054, 30 Nov).
+        // (avail > budget: a 2,138-row step on a 2,112-row model, then the mid-step snapshot's abort; 30 Nov 2026).
         const int avail = std::min(budget, sh ? budget : budget - std::min(short_left, budget * 3 / 4));
         if (avail <= 0) continue;
         n = std::min(avail, chunk_want(s));

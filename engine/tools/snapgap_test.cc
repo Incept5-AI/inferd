@@ -437,7 +437,7 @@ static int async_tight(bool async, unsigned long long& waits, unsigned long long
 }
 
 
-// ---- MID_SNAP=2 step cap (gh054, 30 Nov: studio-256 27B + DFlash2, --agents 4, abort in Qwen35::fill_mid_snaps) ----
+// ---- MID_SNAP=2 step cap (30 Nov 2026: Mac Studio, 27B + DFlash2, --agents 4, abort in Qwen35::fill_mid_snaps) ----
 // A short prompt (77 tokens, prompt-end point at 32) planned before a long one: MID_SNAP=2 ran the short prompt on to its
 // end (77 rows) but short_left had counted only its 32-row chunk, went negative, and the long prompt was then given MORE
 // than the remaining budget. The step exceeded the model's capacity (2,138 rows on a 2,112-row 27B) and the armed point
@@ -480,7 +480,7 @@ int main() {
                         "MID_SNAP", "FANOUT_MIN", "PREFIX_ANY", "INFERD_DEBUG", "SPILL_DIR", "EVICT_BATCH", "ADMIT_RESERVE"})
     unsetenv(k);
 
-  midsnap_step_cap();  // gh054: the MID_SNAP=2 run-on must not push a step past the model's capacity
+  midsnap_step_cap();  // the MID_SNAP=2 run-on must not push a step past the model's capacity
 
   // SPILL_ASYNC on a tight pool (m6 lane 28 Nov): every turn finishes, async as sync; the async run had to wait.
   {
