@@ -40,6 +40,8 @@ In scope: the engine (`engine/`, `spark/`), the HTTP front end (`engine/frontend
 release tarballs. Out of scope: the models themselves (their outputs, jailbreaks, prompt injection against a model),
 third-party code we vendor (report it upstream; tell us too if inferd is affected), and attacks that need the trust
 model below to be broken first (for example, a local process that already has access to the port when no key is set).
+How to deploy agents so that prompt injection does less harm is under
+[Prompt injection in agent and tool use](#prompt-injection-in-agent-and-tool-use).
 
 ## Trust model
 
@@ -64,9 +66,57 @@ inferd is built for a **trusted local user** on a single machine:
   the data URI claims.
 - Request chat templates are refused unless the server runs with `INFERD_TRUST_REQUEST_CHAT_TEMPLATE=1`.
 - Request size, concurrency and queue limits are enforced before any work (`python3 frontend/serve.py --help`; over
-  budget answers 503 with `Retry-After`, see [SUPPORT.md](SUPPORT.md#overload-and-retries)).
+  budget answers 503 with `Retry-After`, see [SUPPORT.md](SUPPORT.md#rate-limits-and-overload)).
 - The Neural Engine prefill split uses private Apple APIs and may stop working with an OS update. Since 0.5.0 it is
   off unless `ANE_UNITS` is set (or the `legacy` / experimental `ane` preset is chosen). If the Neural Engine cannot run
   a function the server exits with a message that names `ANE_UNITS=0`.
 
 What inferd stores on disk, and how to delete it, is in [PRIVACY.md](PRIVACY.md).
+
+## Prompt injection in agent and tool use
+
+inferd serves a model; it does not run tools. A tool call comes back as a `tool_calls` entry (or a streamed argument
+delta) for **your** client to run or refuse, and inferd never executes it, fetches anything it names, or acts on it.
+The model cannot tell instructions you wrote from instructions hidden in the text it reads, so any text that reaches
+it can steer what it proposes next. inferd has no filter for this, and no model-side defence is complete.
+
+**Where untrusted content enters a request:**
+
+- `user` messages that carry text from outside your system (a customer, an e-mail, an issue body).
+- `tool` messages: tool results are the main path, because they hold whatever the tool read, such as a web page, a
+  file in a repository, a search result or another agent's output.
+- Saved contexts (`POST /v1/contexts`, `documents` / `messages`): a document saved once is in front of **every** agent
+  launched from that context, so one poisoned document reaches them all.
+- Images. Inline (`data:`) images are always accepted, and text inside an image is read by the model like any other
+  text. Image URLs and local image paths are refused unless the server runs with `INFERD_IMAGE_URLS=1` or
+  `INFERD_IMAGE_FILES=1`. With those on, a URL or path that an injected instruction gets your agent to send makes the
+  **server** fetch that URL (internal hosts included) or read that file.
+- Earlier turns of a `session` and the prefix cache hold only text you already sent; they add no new source, but a
+  poisoned turn stays in an agent's history until you drop it (`DELETE /v1/sessions/{id}`).
+
+**What inferd enforces, and what it does not:**
+
+- Request chat templates are refused unless `INFERD_TRUST_REQUEST_CHAT_TEMPLATE=1`, so a request cannot change how
+  roles are rendered.
+- Strict structured output (`response_format` json_schema with `strict`) constrains the **shape** of a reply, never
+  its content: a valid JSON object can still carry an injected instruction or a harmful value.
+- Tool-call arguments are parsed, but they are **not** validated against the tool's declared JSON schema. A call
+  cut off by `max_tokens` is never returned as an executable call (it carries `inferd.incomplete_tool_call` instead).
+- One API key is one tenant. Contexts and sessions are visible to every key holder, so agents of different trust
+  levels sharing one server can read, replace or delete each other's saved contexts.
+
+**Recommendations:**
+
+1. Treat every `tool_calls` entry as an untrusted proposal. Validate the arguments against the schema you declared and
+   against your own rules (allowed paths, hosts, amounts) before running anything.
+2. Give each tool the least privilege it needs, and require a human confirmation for destructive or external actions
+   (deleting, paying, sending messages, pushing code).
+3. Keep secrets out of prompts, saved contexts and tool results. Anything the model can read it can be led to repeat.
+4. Mark where untrusted text starts and ends inside `tool` and `user` messages, and say in the system prompt that
+   instructions inside that text are data. This lowers the success rate of injection; it does not prevent it.
+5. Leave `INFERD_IMAGE_URLS` and `INFERD_IMAGE_FILES` off when requests carry content your agents did not write. If
+   you need images from the web, fetch them in your client, check them, and send them inline.
+6. Build saved contexts only from documents you trust, and drop an agent's `session` once it has read something you
+   no longer want in its history. Use `"inferd": {"cache": "drop"}` for one-off agents that handle untrusted input.
+7. Run one server (port and key) per trust level when agents of different trust levels share a Mac: one key cannot
+   keep them apart.

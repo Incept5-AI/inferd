@@ -1,10 +1,10 @@
 openapi: 3.1.0
 info:
   title: inferd HTTP API
-  version: 0.5.0
+  version: 0.5.3
   summary: OpenAI- and vLLM-compatible API of the inferd front end, plus inferd's agent-context extensions.
   description: |
-    The HTTP API served by `engine/frontend/serve.py` (started by `run.sh start`), release 0.5.0.
+    The HTTP API served by `engine/frontend/serve.py` (started by `run.sh start`), release 0.5.3.
 
     - OpenAI-compatible: `/v1/chat/completions`, `/v1/completions`, `/v1/models`.
     - vLLM-compatible extras: `/tokenize`, `/detokenize`, `/health`, `/ping`, `/version`, `/metrics`, and vLLM's
@@ -20,6 +20,21 @@ info:
     **Errors.** Every error is a JSON object `{"error": {"message", "type", "code", "param"}}` (`code` and `param`
     when known). Overload and a disconnected engine answer 503 with a `Retry-After` header (seconds,
     `INFERD_RETRY_AFTER`, default 2). See the `Error` schema for the codes.
+
+    **Rate limits and overload.** There is no per-client request-rate limit; the server bounds work in progress and
+    checks every budget before doing any work: 256 requests in progress (`INFERD_MAX_INFLIGHT`), 1,024 MB of request
+    bodies in progress, 16 preprocessing jobs with a 60 s wait, and 512 MiB of requests queued in the engine
+    (`INFERD_INBOX_MIB`). Over any of them: 503 `server_overloaded` with `Retry-After` (2 s by default). Saved
+    contexts are capped at 256 (`INFERD_MAX_CONTEXTS`, 400 `context_limit`) and 1,024 MB together (413), session ids
+    at 4,096 (least recently used idle ones dropped, never refused). The full table is in
+    [SUPPORT.md](https://github.com/Incept5-AI/inferd/blob/main/SUPPORT.md#rate-limits-and-overload).
+
+    **Retries and idempotency.** There are no idempotency keys. Completions have no side effect besides warming the
+    prefix cache, so 503 (after `Retry-After`) and 504 are safe to retry; a client that disconnects cancels its
+    request in the engine. Creating a context **with a `name`** is create-or-replace and safe to repeat; without a name
+    every call creates a new context. Deletes and offloads are safe to repeat. Each operation's description says what a
+    repeat does; the table is in
+    [SUPPORT.md](https://github.com/Incept5-AI/inferd/blob/main/SUPPORT.md#safe-retries-and-idempotency).
 
     **Versioning.** The API follows the release's semantic version (`GET /version`); breaking changes are called out
     in [CHANGELOG.md](https://github.com/Incept5-AI/inferd/blob/main/CHANGELOG.md).
@@ -57,6 +72,11 @@ paths:
       tags: [Generation]
       operationId: createChatCompletion
       summary: Chat completion (streaming or not), tools, structured output, images
+      description: |
+        Safe to retry: a completion changes nothing on the server except the prefix cache (a retry usually reuses the
+        cached prompt). At temperature > 0 a retry gives different text unless `seed` is set. Tool calls in the reply
+        are proposals for the client; the server never executes them. A stream that ended with an error event has
+        delivered part of a reply: discard it and retry the whole request.
       parameters:
         - $ref: '#/components/parameters/XRequestId'
       requestBody:
@@ -156,6 +176,7 @@ paths:
       tags: [Generation]
       operationId: createCompletion
       summary: Text completion (prompt as text or token ids)
+      description: Safe to retry, as chat completions.
       parameters:
         - $ref: '#/components/parameters/XRequestId'
       requestBody:
@@ -231,6 +252,11 @@ paths:
       tags: [Agent contexts]
       operationId: createContext
       summary: Compute a context once and pin it in the prefix cache
+      description: |
+        Create-or-replace by `name`: repeating a request with the same `name` replaces that context, and saving content
+        that is already cached computes nothing, so it is safe to retry. Without a `name` each call creates a new
+        `ctx-<hex>` context, so a retried call can leave a duplicate. At most `INFERD_MAX_CONTEXTS` (256) contexts
+        (400 `context_limit`) holding `INFERD_MAX_CONTEXT_MB` (1,024) together (413 `context_memory_limit`).
       requestBody:
         required: true
         content:
@@ -291,6 +317,7 @@ paths:
       tags: [Agent contexts]
       operationId: deleteContext
       summary: Unpin and free a context (memory and SSD tier)
+      description: Safe to retry. A repeat answers 404 `context_not_found`, which a retrying client can treat as done.
       responses:
         '200':
           description: Deleted.
@@ -308,7 +335,7 @@ paths:
       tags: [Agent contexts]
       operationId: offloadContext
       summary: Write a context to the SSD tier and free its GPU memory
-      description: Needs an SSD tier (`SPILL_DIR`); without one the answer is 400 `offload_failed`.
+      description: Needs an SSD tier (`SPILL_DIR`); without one the answer is 400 `offload_failed`. Safe to retry.
       responses:
         '200':
           description: The context, now with `resident.gpu` false.
@@ -325,9 +352,10 @@ paths:
       tags: [Agent contexts]
       operationId: deleteSession
       summary: Forget an agent session (its cached turns leave memory and the SSD tier)
+      description: Safe to retry; a repeat answers 200 with `deleted` true (an unknown session counts as dropped).
       responses:
         '200':
-          description: Done; `deleted` is false when the engine had no such session.
+          description: Done (also when the engine had no such session); `deleted` is false only if the engine reported an error.
           content:
             application/json:
               schema: {$ref: '#/components/schemas/Deleted'}
@@ -341,6 +369,7 @@ paths:
       tags: [Agent contexts]
       operationId: offloadSession
       summary: Park an idle agent on the SSD tier
+      description: Safe to retry.
       responses:
         '200':
           description: Offloaded.
@@ -518,7 +547,7 @@ paths:
                 type: object
                 required: [version, engine]
                 properties:
-                  version: {type: string, examples: ['0.5.0']}
+                  version: {type: string, examples: ['0.5.3']}
                   engine: {const: inferd}
         '401': {$ref: '#/components/responses/Unauthorized'}
   /metrics:
@@ -654,8 +683,9 @@ components:
       description: |
         Retryable. `server_overloaded`: more than `INFERD_MAX_INFLIGHT` (256) requests in progress (streams included),
         more than `INFERD_MAX_INFLIGHT_MB` (1,024) of request bodies in progress, or a tokenize / render / vision job
-        that waited over `INFERD_PREPROCESS_WAIT` (60 s) for one of `INFERD_MAX_PREPROCESS` (16) workers. Also 503
-        when the engine process is gone. Wait `Retry-After` seconds and retry. Requests inside these budgets are never
+        that waited over `INFERD_PREPROCESS_WAIT` (60 s) for one of `INFERD_MAX_PREPROCESS` (16) workers, or the
+        engine's inbox over `INFERD_INBOX_MIB` (512 MiB) of queued requests. Nothing ran. Also 503 when the engine
+        process is gone. Wait `Retry-After` seconds and retry. Requests inside these budgets are never
         refused for lack of GPU memory: the engine queues them (admission by KV budget; see docs/SERVING.md).
       headers:
         Retry-After: {$ref: '#/components/headers/RetryAfter'}

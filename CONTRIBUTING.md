@@ -47,9 +47,10 @@ Start with these:
   a GPU without neural accelerators and routes around the MLX kernels that are wrong there (see docs/MACHINES.md).
   Tested on Mac Studio M5 Ultra, MacBook Pro M5 Max, Mac mini M5 Pro (64 GB) and Mac
   mini M6 (32 GB). The 27B at 4-bit needs about 15 GB of weights plus KV, so 32 GB is the practical minimum.
-- **macOS 27 or 26.** Each prebuilt file is for one macOS major. macOS 26 is checked on one Mac so far (an external
-  tester's 128 GB Mac on macOS 26.6: the source build and the macOS 26 prebuilt both passed the full release gate;
-  docs/MACHINES.md).
+- **macOS 27.** Prebuilt files are for macOS 27 only, and each build runs only on the macOS major it was made for.
+  macOS 26 is a beta, source build only: the last macOS 26 prebuilt was 0.4.1, and no 0.5.x release is tested there
+  (0.4.0 passed the full release gate on two external testers' macOS 26 Macs; docs/MACHINES.md). Why one build cannot
+  serve both is in SUPPORT.md, "Platforms".
 - **Xcode with the Metal toolchain**, to build: the Command Line Tools alone have no Metal compiler. Check with
   `xcrun metal --version`. If that says `unable to find utility "metal"`, the Command Line Tools are probably the
   active developer directory (`xcode-select -p`); `./build.sh` then uses `/Applications/Xcode.app` by itself, and

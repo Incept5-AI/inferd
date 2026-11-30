@@ -12,8 +12,9 @@ Model: **Qwen3.8-27B** (mlx-community 4-bit, 8-bit or bf16) with the **incoai Qw
 - An M5-class or newer GPU (the kernels use the Metal 4 tensor units). M4-family GPUs work but are only lightly
   tested (Mac mini M4 Pro, 2026-11-01). Tested on M5 Ultra (Mac Studio), M5 Max
   (MacBook Pro), M5 Pro (Mac mini, 64 GB) and M6 (Mac mini, 32 GB).
-- The macOS the prebuilt `build/` was made for (`build/BUILD-INFO`; a macOS 27 build refuses to start on macOS 26 and
-  the other way round). On macOS 26 or 27 you can build from source with Xcode (not just the Command Line Tools) and
+- macOS 27 for the prebuilt `build/` (`build/BUILD-INFO`; a build refuses to start on another macOS major). macOS 26
+  is a beta, source build only, and no 0.5.x release is tested on it: a macOS 26 Metal target computes wrong logits
+  on macOS 27, so one build cannot serve both ([SUPPORT.md](../SUPPORT.md#platforms)). To build from source, use Xcode (not just the Command Line Tools) and
   its Metal toolchain (`./build.sh`; if it reports "missing Metal Toolchain", run
   `xcodebuild -downloadComponent MetalToolchain` once, about 690 MB). With the Command Line Tools selected
   (`xcode-select -p`), `./build.sh` uses `/Applications/Xcode.app` by itself; `sudo xcode-select -s
@@ -282,50 +283,5 @@ See `CLAUDE.md` in the project root for the rest.
 
 ## Changes
 
-- **0.4.1 (2026-11-05)** — engine unchanged from 0.4.0 (same kernels and binaries' code). First-run fixes from an external tester's report: `build.sh` uses `/Applications/Xcode.app`
-  by itself when the Command Line Tools are the active developer directory (they have no Metal compiler) and otherwise
-  says exactly what to install; `install.sh` works on a venv made by uv (no pip: `uv pip`, else `ensurepip`);
-  `run.sh clean [port]` deletes a port's SSD tier, which persists across restarts by design; `examples/run_all.sh`
-  defaults its machine name to the host name; `agents-at-once` writes its results under `$TMPDIR`, not the checkout. `GET /version` reports
-  the release (it said 0.3.0-dev).
-  macOS 26: the 0.4.0 macOS 26 prebuilt passed the full release gate on two testers' Macs on macOS 26.6 (a 128 GB Mac, also
-  with a source build, and a MacBook Pro M4 Max, 36 GB).
-
-- **0.4.0 (2026-11-05)** — vLLM-compatible API: `/v1/completions`, logprobs (from the verify rows, speculation kept),
-  presence/frequency/repetition penalties, `min_p`, `logit_bias`, `min_tokens`, `n`, guided JSON/choice/regex and
-  `structured_outputs`, every `tool_choice`, `/tokenize`, `/detokenize`, `/version`, Prometheus `/metrics`; unsupported
-  endpoints answer a clean 501 ([docs/API-COMPAT.md](../docs/API-COMPAT.md)). Qwen3.6-35B-A3B fleets: int8 experts on the
-  QA8 path, the router as a matmul from 64 rows, drafter attention on simdgroup matrices (M5 Pro fleet 60–71 → 81–93
-  turns/min), and decode snapshots off when a chat template drops earlier reasoning (Studio 16k x 32: 269 → 1,079 tok/s).
-  M4 / M4 Pro: the Neural Engine FFN split (8k prompt 64.2 → 42.8 s; on by default in 0.4.0-0.4.1 and since 0.4.4; off in 0.4.2-0.4.3). `install.sh` / `run.sh start` find
-  models in `~/models`, the Hugging Face cache and LM Studio, and accept known equivalent builds (with a note; `--exact`
-  for exact repo ids). `run.sh start` sizing: the Mac Studio gets 192 snapshots (27B fleet at 64 in flight 59.6 → 95.3
-  turns/min), Flash-Next 64 running / 128 snapshots (64 agents at 16k: 209–287 → 1,289–1,323 tok/s). A macOS 26 build
-  made on macOS 26 itself. See [docs/RESULTS.md](../docs/RESULTS.md) (t)–(y).
-
-- **0.3.0 (2026-11-05)** — getting started in four steps: a self-contained release tarball, `install.sh` (venv,
-  requirements, `--model` downloads) and `run.sh start --model 27b|27b-8bit|flash-next|<dir>` sized from the Mac's
-  memory. **QA8**: int8 prefill read straight from the packed 4-bit weights on GPUs with neural accelerators (no weight
-  copy; replaces PF8 there), which frees memory for KV: 32 agents x 16k on the Mac Studio 711–727 tok/s (0.2.0:
-  613–621). 8-bit drafter context rings (RING8, default) and opt-in 4-bit KV (`KV4=1`). One sampling contract on every
-  path: exact speculative sampling up to top_k 64, defaults from the model's generation_config (Qwen3.8: top_k 20,
-  top_p 0.95), `"spec_sampling": "truncate"` opt-in. Qwen3.6-35B-A3B: group size read per checkpoint (0.2.0 misloaded
-  Qwen's official group-128 build), the DFlash2 drafter on MoE targets and an 8-row MoE verify path. Release gate:
-  chunks 1/24/256/1536 on 4 x 2,048 tokens with cos/KL enforced, and speculative divergences judged by their
-  reference logit gap. Fixes from the 4 November code and security review (R01–R08) and two external test reports.
-  See [docs/RESULTS.md](../docs/RESULTS.md) (r)–(t) and the `docs/CHANGES-*` files.
-
-- **0.2.0 (2026-11-03)** — first public-ready release: the agent-contexts API (`/v1/contexts`, sessions, `cache: drop`,
-  per-agent `effort` / `max_context` / `priority`, `GET /v1/cache`), int8 prefill (PF8, automatic), tree verification
-  for one agent, Flash-Next with QSA sparse attention, MTP and copy drafts, prefill budget beside decoders, admission
-  lookahead, startup warm-up, strict JSON (constrained decoding), hardened front end and loader, SSD tier with
-  checksums. See [docs/FEATURES.md](../docs/FEATURES.md).
-
-- **0.1.1 (2026-10-31)** — speculative sampling for temperature > 0 (2.5–3.9× faster sampled decode; the 48-test coding
-  benchmark at 32 in flight runs in 4–5 min against 9–14).
-
-- **0.1.0 (2026-10-31)** — first test release. KV-budget admission and SSD-backed preemption (fixes a deadlock
-  when agents' contexts exceed the KV pool, found on the 32 GB M6), 8-bit KV by default, reworked verify attention
-  (4-lane softmax, int8 queries, head-plane KV), self-tuning draft block, KV blocks allocated in aligned groups of 4
-  (a long-running server no longer fragments: 128k × 4 241 → 270 tok/s), two attention threadgroups per GPU core for
-  one long sequence (256k × 1 95 → 111).
+Every release, with breaking changes called out, is in [CHANGELOG.md](../CHANGELOG.md); measured figures and the
+full notes are in each [GitHub release](https://github.com/Incept5-AI/inferd/releases).

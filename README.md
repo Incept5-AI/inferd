@@ -426,8 +426,9 @@ TensorFold and mlx-serve decode a single stream faster; we publish where others 
 
 ## Building from source
 
-Works on macOS 26 and 27, and needs **Xcode** (not just the Command Line Tools) with its Metal toolchain: the kernels
-are Metal 4 and must be built on the machine's own macOS. Recent Xcode releases (e.g. 26.6) ship **without the Metal
+Supported on macOS 27; on macOS 26 a source build is the only way to run inferd, and it is a beta that no 0.5.x
+release is tested on ([why](SUPPORT.md#platforms)). It needs **Xcode** (not just the Command Line Tools) with its Metal
+toolchain: the kernels are Metal 4 and must be built on the machine's own macOS. Recent Xcode releases (e.g. 26.6) ship **without the Metal
 compiler**: install it once with `xcodebuild -downloadComponent MetalToolchain` (about 690 MB). If the Command Line
 Tools are the active developer directory (`xcode-select -p` prints `/Library/Developer/CommandLineTools`), `xcrun`
 finds no `metal` and `xcodebuild` refuses to run; `./build.sh` then uses `/Applications/Xcode.app` for the build by
@@ -474,14 +475,14 @@ inferd works on your machine and are not benchmarks. Per-machine settings: [docs
 | [examples/](examples/) | Thirteen small demos and self-tests: quickstart, per-agent budgets, tools, strict JSON, OCR agents, agent contexts, agent hand-off, an agent team under memory pressure, fleets |
 | [bench/](bench/) | The measurement harnesses (`quick64.py` and the rest) |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Setup, build, workflow, conventions, gotchas, where you can help |
-| [SECURITY.md](SECURITY.md) | The trust model (local, trusted use) and how to report a vulnerability |
+| [SECURITY.md](SECURITY.md) | The trust model (local, trusted use), prompt injection in agent and tool use, and how to report a vulnerability |
 
 ## Project policies
 
 - [CHANGELOG.md](CHANGELOG.md): every release, with breaking changes called out (semantic versioning)
-- [SECURITY.md](SECURITY.md): supported versions, how to report a vulnerability, the trust model
+- [SECURITY.md](SECURITY.md): supported versions, how to report a vulnerability, the trust model, prompt injection
 - [PRIVACY.md](PRIVACY.md): no telemetry; what is stored where, and how to delete it
-- [SUPPORT.md](SUPPORT.md): which versions get fixes, macOS 26 status, deprecations, overload and retries
+- [SUPPORT.md](SUPPORT.md): which versions get fixes, macOS 26 status, deprecations, rate limits and overload, safe retries
 - [docs/openapi.yaml](docs/openapi.yaml): the HTTP API as OpenAPI 3.1
 - [docs/MODEL-REVISIONS.md](docs/MODEL-REVISIONS.md): the Hugging Face revision behind each named model
 

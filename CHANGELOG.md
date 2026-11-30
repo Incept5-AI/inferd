@@ -13,6 +13,17 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 
 ## [Unreleased]
 
+### Docs
+
+- `SECURITY.md`: prompt injection in agent and tool use (where untrusted content enters, what inferd enforces and
+  what it does not, recommendations).
+- `SUPPORT.md`: "Rate limits and overload" (every limit with its default) and "Safe retries and idempotency" (which
+  endpoints are safe to repeat and what a repeat does). `docs/openapi.yaml` describes the same per endpoint.
+- `.github/dependabot.yml`: weekly update pull requests for the Python requirements and GitHub Actions (never merged
+  automatically).
+- The engine README's change list, which stopped at 0.4.1, now points here; macOS 26 wording brought in line with
+  SUPPORT.md (beta, source build only, no 0.5.x release tested).
+
 ## [0.5.3] - 2026-11-30
 
 ### Fixed
@@ -251,7 +262,15 @@ First public release. Earlier versions were not published.
 - OpenAI-compatible chat completions with streaming, tools, stop strings, strict JSON Schema and images.
 - Loopback by default, an API key required off loopback, request / queue / body limits.
 
-[Unreleased]: https://github.com/Incept5-AI/inferd/compare/v0.5.2...HEAD
+## Unpublished test releases
+
+- **0.1.1 (2026-10-31)**: speculative sampling for temperature > 0 (2.5-3.9x faster sampled decode).
+- **0.1.0 (2026-10-31)**: first test release. KV-budget admission and SSD-backed preemption (fixes a deadlock when
+  agents' contexts exceed the KV pool), 8-bit KV by default, reworked verify attention, a self-tuning draft block, KV
+  blocks allocated in aligned groups of 4, two attention threadgroups per GPU core for one long sequence.
+
+[Unreleased]: https://github.com/Incept5-AI/inferd/compare/v0.5.3...HEAD
+[0.5.3]: https://github.com/Incept5-AI/inferd/releases/tag/v0.5.3
 [0.5.2]: https://github.com/Incept5-AI/inferd/releases/tag/v0.5.2
 [0.5.1]: https://github.com/Incept5-AI/inferd/releases/tag/v0.5.1
 [0.5.0]: https://github.com/Incept5-AI/inferd/releases/tag/v0.5.0
