@@ -45,6 +45,7 @@ struct MtpModel final : StubModel {
   int set_batch(const core::StepHost& sh) override {
     batches++;
     h = sh;
+    ms.clear();  // MID_SNAP=2 (default since land2): the step's mid-step points arrive after set_batch (set_mid_snaps)
     const int S = h.S(), n_out = (int)h.logit_rows.size();
     up_blocks.assign(S, {});
     for (int j = 0; j < S; j++) if (h.seq_blocks[j]) up_blocks[j] = *h.seq_blocks[j];
@@ -74,7 +75,7 @@ struct MtpModel final : StubModel {
   }
   void encode_step(ops::StepRecorder& r, int, int) override {
     steps++;
-    static_cast<StubRec&>(r).ops.push_back([this, hh = h, cm = commit, em = emit] {
+    static_cast<StubRec&>(r).ops.push_back([this, hh = h, cm = commit, em = emit, mss = ms] {
       for (int j = 0; j < hh.S(); j++) {
         auto& st = state[hh.seq_slot[j]];
         if ((int)st.size() != hh.seq_ctx0[j] && err.empty())
@@ -83,8 +84,18 @@ struct MtpModel final : StubModel {
         if (hh.seq_spec[j]) {  // staged token + accepted drafts
           st.push_back(hh.toks(j)[0]);
           for (int k = 0; k + 1 < cm[j]; k++) st.push_back(em[(size_t)j * kMaxBlock + k]);
-        } else {
-          st.insert(st.end(), hh.toks(j), hh.toks(j) + hh.n(j));
+        } else {  // prefill: a mid-step point (MID_SNAP=2) writes slot dst after `cut` rows, as StubModel / Qwen35 do
+          int cut = 0, dst = -1;
+          for (auto& x : mss) if (x.seq == j) cut = x.row, dst = x.dst;
+          if (dst >= 0) {
+            if ((cut < 3 || cut >= hh.n(j)) && err.empty()) err = "mid-step snapshot outside its prefill chunk";
+            st.insert(st.end(), hh.toks(j), hh.toks(j) + cut);
+            state[dst] = st;
+            n_mid++;
+            st.insert(st.end(), hh.toks(j) + cut, hh.toks(j) + hh.n(j));
+          } else {
+            st.insert(st.end(), hh.toks(j), hh.toks(j) + hh.n(j));
+          }
         }
       }
     });
@@ -170,8 +181,8 @@ static void run(int K, int blocks, int max_running, int nreq, uint32_t seed) {
             "running sequence's slot does not hold its computed tokens");
   }
   printf("MTP_K=%d blocks=%d running=%d: %ld requests done, %ld drafted sequence-steps, %ld chains cross a block "
-         "boundary, %ld reach a block not in the previous step's table\n", K, blocks, max_running, done, dr.drafted,
-         dr.boundary_cross, dr.fresh_cross);
+         "boundary, %ld reach a block not in the previous step's table, %llu mid-step snapshots\n", K, blocks, max_running,
+         done, dr.drafted, dr.boundary_cross, dr.fresh_cross, (unsigned long long)m.n_mid);
   CHECK(done == nreq, "%ld of %d requests finished", done, nreq);
   CHECK(dr.fresh_cross > 0, "the stale case (a chain into a block allocated this step) was never exercised");
 }

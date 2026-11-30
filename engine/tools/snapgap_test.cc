@@ -520,6 +520,7 @@ int main() {
     for (int late : {0, 6}) {
       char lab[80];
       snprintf(lab, sizeof lab, "MID_SNAP=2, 64 agents, step %d, %d late", st, late);
+      setenv("MID_SNAP", "1", 1);  // the reference pins 1 (MID_SNAP=2 is the default since land2)
       FleetResult a = fleet(64, 128, 2, st, "MID_SNAP=1 reference", false, late);
       setenv("MID_SNAP", "2", 1);
       FleetResult b = fleet(64, 128, 2, st, lab, false, late);
