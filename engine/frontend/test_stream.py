@@ -9,8 +9,22 @@ _tree = ast.parse(open(_SRC).read())
 _top = {n.name: n for n in _tree.body if isinstance(n, (ast.FunctionDef, ast.ClassDef, ast.AsyncFunctionDef))}
 _split = next(n for n in _top["complete"].body if isinstance(n, ast.FunctionDef) and n.name == "split")
 ns = {"THINK_END": "</think>"}
-exec(compile(ast.Module(body=[_split, _top["drain_split"], _top["Detok"]], type_ignores=[]), _SRC, "exec"), ns)
-split, drain_split, Detok = ns["split"], ns["drain_split"], ns["Detok"]
+exec(compile(ast.Module(body=[_top["ThinkScan"], _top["split_think"], _split, _top["drain_split"], _top["Detok"]],
+                        type_ignores=[]), _SRC, "exec"), ns)
+split, drain_split, Detok, split_think = ns["split"], ns["drain_split"], ns["Detok"], ns["split_think"]
+
+
+def stream_split(text, widths):
+    """Feed text in slices of the given widths (cycled), flush; -> (reasoning, content)."""
+    st, rs, cs, i, k = {"reasoning": True, "buf": ""}, [], [], 0, 0
+    while i < len(text):
+        j = i + widths[k % len(widths)]
+        r, c = split(st, text[i:j])
+        rs.append(r or ""), cs.append(c or "")
+        i, k = j, k + 1
+    r, c = drain_split(split, st, "")
+    rs.append(r or ""), cs.append(c or "")
+    return "".join(rs), "".join(cs)
 
 
 def _tokenizer():
@@ -68,6 +82,60 @@ class Split(unittest.TestCase):
             self.assertEqual("".join(rs), want_r, text)
             # content after </think>: the stream strips leading newlines of the first content piece only
             self.assertEqual("".join(cs).lstrip("\n"), want_c, text)
+
+
+class QuotedThinkEnd(unittest.TestCase):
+    """Issue #15: a </think> quoted as code inside the reasoning is reasoning text; only the real one switches."""
+    ISSUE = "Consider the example `<think>\\n\\n</think>\\n\\n`. Still preparing.</think>\n\nFinal answer."
+
+    def check(self, text, want_r, want_c):
+        for w in ([1], [2], [5], [11], [128], [3, 1, 7], [len(text) or 1]):
+            self.assertEqual(stream_split(text, w), (want_r, want_c), (text, w))
+        whole = split_think(text, "</think>")  # the non-streaming path
+        got = (text, "") if whole is None else (whole[0], whole[1].lstrip("\n"))
+        self.assertEqual(got, (want_r, want_c), text)
+
+    def test_issue_example(self):
+        self.check(self.ISSUE, self.ISSUE.split(". Still")[0] + ". Still preparing.", "Final answer.")
+
+    def test_control_single_close(self):
+        self.check("Plain reasoning.\n</think>\n\nFinal answer.", "Plain reasoning.\n", "Final answer.")
+
+    def test_double_backtick_span(self):
+        r = "A span `` `</think>` `` here.\n"
+        self.check(r + "</think>\n\nOK", r, "OK")
+
+    def test_fenced_block(self):
+        for f in ("```", "~~~~", "  ```text"):
+            r = f"Template:\n{f}\n<think>\n\n</think>\n\n{f.strip()[:3] if f[0] != '~' else f}\nDone.\n"
+            self.check(r + "</think>\n\nOK", r, "OK")
+
+    def test_stray_backtick_on_earlier_line(self):  # an unmatched ` never spans lines, so the real close still counts
+        r = "Press the ` key, then think.\n"
+        self.check(r + "</think>\n\nOK", r, "OK")
+
+    def test_no_close_all_reasoning(self):
+        t = "Quoted `</think>` only, cut off"
+        self.check(t, t, "")
+
+    def test_content_newlines_as_own_token(self):  # "</think>" then "\n\n" as separate pieces: none of it is content
+        st = {"reasoning": True, "buf": ""}
+        out = [split(st, p) for p in ("why", "\n", "</think>", "\n\n", "Answer")]
+        self.assertEqual("".join(c or "" for _, c in out), "Answer")
+
+    def test_streamed_equals_whole_with_code(self):
+        rnd = random.Random(15)
+        for _ in range(500):
+            text = "".join(rnd.choice(["a", "`", "``", "```", "~~~", "\n", " ", "</think>", "</th", "ink>"])
+                           for _ in range(rnd.randint(0, 30)))
+            whole = split_think(text, "</think>")
+            want = (text, "") if whole is None else (whole[0], whole[1].lstrip("\n"))
+            widths = [rnd.randint(1, 6) for _ in range(5)]
+            self.assertEqual(stream_split(text, widths), want, (text, widths))
+
+    def test_nonstream_path_uses_scanner(self):  # complete() must not split on the first substring any more
+        src = ast.unparse(_top["complete"])
+        self.assertNotIn(".split(THINK_END", src)
 
 
 @unittest.skipIf(TOK is None, "no Qwen tokenizer found (set TOKENIZER=<dir>)")

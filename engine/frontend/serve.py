@@ -1050,6 +1050,81 @@ class Detok:
         return text[len(before):]
 
 
+class ThinkScan:
+    """Finds the end of the reasoning: the first end-of-thinking marker that is not quoted as code (issue #15).
+
+    The marker is one token in every tokenizer we serve (Qwen3.5 / 3.6 / 3.8, Flash-Next, GLM, DeepSeek: `</think>`;
+    Hy4: `</think:...>`), and a literal "</think>" in text encodes to that same token, so the token id cannot tell a
+    model that quotes its own template ("`<think>\\n\\n</think>`") from the real boundary. Markdown can: a marker inside
+    an inline code span (backtick runs matched by length, CommonMark, but never across a line end) or inside a fenced
+    block (``` or ~~~ at a line start) is reasoning text. The real boundary is emitted at a line start after the
+    reasoning ("...\\n</think>\\n\\n"), where no span is open; a stray unmatched backtick on an earlier line therefore
+    cannot swallow it. Incremental: find() keeps its state between pieces, so streamed and whole text split alike."""
+
+    def __init__(self, marker):
+        self.m = marker
+        self.fence = None             # (char, run length) of the open fenced block
+        self.inline = 0               # length of the open inline code span's backtick run, 0: none
+        self.run_ch, self.run_n, self.run_head = None, 0, False
+        self.head, self.sp, self.info = True, 0, False  # at a line's start (<= 3 spaces), rest of a fence line ignored
+
+    def _end_run(self):
+        n, c, at_head = self.run_n, self.run_ch, self.run_head
+        self.run_ch, self.run_n = None, 0
+        if not n:
+            return
+        self.head = False
+        if at_head and n >= 3 and (self.fence is None or (self.fence[0] == c and n >= self.fence[1])):
+            self.fence = (c, n) if self.fence is None else None
+            self.info = True          # an info string or trailing text: not inline code
+        elif self.fence is None and c == "`":
+            self.inline = n if not self.inline else (0 if n == self.inline else self.inline)
+
+    def _text(self, s):
+        for ch in s:
+            if ch == "\n":
+                self._end_run()
+                self.head, self.sp, self.info, self.inline = True, 0, False, 0
+            elif self.info:
+                continue
+            elif ch in "`~":
+                if self.run_n and ch != self.run_ch:
+                    self._end_run()
+                if not self.run_n:
+                    self.run_ch, self.run_head = ch, self.head
+                self.run_n += 1
+            else:
+                self._end_run()
+                if ch == " " and self.head and self.sp < 3:
+                    self.sp += 1
+                else:
+                    self.head = False
+
+    def find(self, text):
+        """-> (index of the real marker in text or -1, number of leading chars consumed). Without a marker, a suffix
+        that could begin one is left unconsumed: the caller keeps it for the next piece."""
+        pos = 0
+        while True:
+            j = text.find(self.m, pos)
+            if j < 0:
+                break
+            self._text(text[pos:j])
+            self._end_run()           # the marker's "<" ends any backtick run before it
+            if self.fence is None and not self.inline:
+                return j, j
+            self._text(self.m)        # quoted: part of the reasoning
+            pos = j + len(self.m)
+        k = next((n for n in range(min(len(self.m) - 1, len(text) - pos), 0, -1) if self.m.startswith(text[-n:])), 0)
+        self._text(text[pos:len(text) - k])
+        return -1, len(text) - k
+
+
+def split_think(text, marker):
+    """Whole text -> (reasoning, content) at the real end of thinking (ThinkScan), or None without one."""
+    j, _ = ThinkScan(marker).find(text)
+    return None if j < 0 else (text[:j], text[j + len(marker):])
+
+
 def drain_split(split, state, tail):
     """At the terminal event: route the detokenizer's held tail, then release the reasoning text split() held back
     as a possible partial </think> (it ended inside the reasoning). Streamed and non-streamed text then agree."""
@@ -2487,19 +2562,24 @@ async def complete(body, prompts=None):
     obj = "chat.completion" if chat else "text_completion"
 
     def split(state, piece):
-        """Route text to reasoning_content until </think>, then to content."""
+        """Route text to reasoning_content until the real </think> (ThinkScan: not one quoted as code), then to
+        content."""
         if globals().get("PROFILE"):
             return PROFILE.split(state, piece)
         if not state["reasoning"]:
-            return None, piece
-        state["buf"] += piece
-        if THINK_END in state["buf"]:
-            r, c = state["buf"].split(THINK_END, 1)
-            state["reasoning"], state["buf"] = False, ""
-            return r, c.lstrip("\n")
-        keep = len(THINK_END) - 1  # a partial </think> may be straddling pieces
-        r, state["buf"] = state["buf"][:-keep] if len(state["buf"]) > keep else "", state["buf"][-keep:]
-        return r, None
+            if state.get("lstrip"):  # the newlines after </think> may arrive as their own token: strip them too
+                piece = piece.lstrip("\n")
+                state["lstrip"] = not piece
+            return None, piece or None
+        sc = state.get("scan") or state.setdefault("scan", ThinkScan(THINK_END))
+        buf = state["buf"] + piece
+        j, used = sc.find(buf)
+        if j >= 0:
+            c = buf[j + len(THINK_END):].lstrip("\n")
+            state["reasoning"], state["buf"], state["lstrip"] = False, "", not c
+            return buf[:j], c
+        state["buf"] = buf[used:]  # a partial </think> may be straddling pieces
+        return buf[:used], None
 
     def usage(evs):
         """Usage over choices: each prompt counted once (its first choice), completions summed."""
@@ -2759,8 +2839,8 @@ async def complete(body, prompts=None):
         reasoning = None
         if PROFILE:
             reasoning, text = PROFILE.final(text)
-        elif thinking and THINK_END in text:
-            reasoning, text = text.split(THINK_END, 1)
+        elif thinking and (sp := split_think(text, THINK_END)) is not None:
+            reasoning, text = sp
             text = text.lstrip("\n")
         elif thinking:  # cut off inside the reasoning (max_tokens): it is all reasoning, as the stream reports it
             reasoning, text = text, ""
@@ -2770,7 +2850,7 @@ async def complete(body, prompts=None):
             if min_tokens:  # stop strings count only after min_tokens tokens: search past the text they make
                 pre = tok.decode([t for t in out[:min_tokens] if t not in skip], skip_special_tokens=False)
                 if thinking:
-                    pre = pre.split(THINK_END, 1)[1].lstrip("\n") if THINK_END in pre else ""
+                    pre = sp[1].lstrip("\n") if (sp := split_think(pre, THINK_END)) is not None else ""
                 start = min(len(pre), len(text))
             h = _first_stop(text[start:], stops)
             if h is not None:
