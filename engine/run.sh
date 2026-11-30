@@ -122,7 +122,7 @@ ink_est() {  # N ctx rows -> estimated GiB in REPLY
   [[ -n ${INK_DFLASH:-} ]] && e=$(( e + 1.6 + 0.0218 * $1 ))  # the DFlash2 draft (0.99 GB bf16 + 0.4 GB 8-bit copies, INK_DFLASH_BITS=8) + its 8-bit rings, ~22 MB a slot (not fitted)
   REPLY=$(printf %.1f $e)
 }
-# Inkling's drafter (0.5.2: Inco AI's DFlash2 draft by default, results/inkdf2-2026-11-29). In order: --draft none (no
+# Inkling's drafter (0.5.2: Inco AI's DFlash2 draft by default). In order: --draft none (no
 # drafts), --draft <dir> (that DFlash2 draft), INK_DFLASH=<dir> or INK_DSPARK=1 from the environment (kept), else the
 # incoai/Inkling-2-Mini-DFlash2 copy a named start resolved (or, for a checkpoint path, the one model_find finds for
 # `inkling`), else the checkpoint's own DSpark head (mtp.safetensors), else none. Every choice keeps the reply: drafts
