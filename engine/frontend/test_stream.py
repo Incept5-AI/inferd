@@ -9,7 +9,7 @@ _tree = ast.parse(open(_SRC).read())
 _top = {n.name: n for n in _tree.body if isinstance(n, (ast.FunctionDef, ast.ClassDef, ast.AsyncFunctionDef))}
 _split = next(n for n in _top["complete"].body if isinstance(n, ast.FunctionDef) and n.name == "split")
 ns = {"THINK_END": "</think>"}
-exec(compile(ast.Module(body=[_top["ThinkScan"], _top["split_think"], _split, _top["drain_split"], _top["Detok"]],
+exec(compile(ast.Module(body=[_top["_held"], _top["ThinkScan"], _top["split_think"], _split, _top["drain_split"], _top["Detok"]],
                         type_ignores=[]), _SRC, "exec"), ns)
 split, drain_split, Detok, split_think = ns["split"], ns["drain_split"], ns["Detok"], ns["split_think"]
 
@@ -105,25 +105,37 @@ class QuotedThinkEnd(unittest.TestCase):
         r = "A span `` `</think>` `` here.\n"
         self.check(r + "</think>\n\nOK", r, "OK")
 
-    def test_fenced_block(self):
-        for f in ("```", "~~~~", "  ```text"):
-            r = f"Template:\n{f}\n<think>\n\n</think>\n\n{f.strip()[:3] if f[0] != '~' else f}\nDone.\n"
-            self.check(r + "</think>\n\nOK", r, "OK")
+    def test_fenced_block_not_tracked(self):  # the rule is line-bounded: a marker in a fenced block ends reasoning
+        r = "Template:\n```\n<think>\n\n"
+        self.check(r + "</think>\n\n```\nDone.", r, "```\nDone.")
+
+    def test_unclosed_fence_never_swallows(self):  # main's concern: a stray ``` must not hide the real marker
+        r = "Look:\n```\nsome code\n"
+        self.check(r + "</think>\n\nAnswer", r, "Answer")
 
     def test_stray_backtick_on_earlier_line(self):  # an unmatched ` never spans lines, so the real close still counts
         r = "Press the ` key, then think.\n"
         self.check(r + "</think>\n\nOK", r, "OK")
 
-    def test_unclosed_backtick_window_is_one_line(self):  # a stray ` can hide a </think> only on its own line
-        r = "Try a ` here and </think> on the same line\n"
-        self.check(r + "</think>\n\nAnswer", r, "Answer")
-        for pad in (0, 1, 50, 5000):  # however long the reasoning after it, the next line's real close still ends it
+    def test_stray_backtick_same_line_is_real(self):  # the span never closes on its line: the marker was the real one
+        self.check("Press ` then</think>\n\nAnswer", "Press ` then", "Answer")
+        self.check("Press ` then</think>Answer, no newline", "Press ` then", "Answer, no newline")
+        self.check("Press ` then</think>", "Press ` then", "")
+
+    def test_span_closing_later_on_the_line_is_quoted(self):
+        r = "A `` x</think>y ` z `` b.\n"
+        self.check(r + "</think>\n\nOK", r, "OK")
+
+    def test_unclosed_backtick_window_is_one_line(self):  # a stray ` delays at most one line, never swallows
+        for pad in (0, 1, 50, 5000):
             r = "Odd ` tick\n" + "more reasoning\n" * pad
             self.check(r + "</think>\n\nAnswer", r, "Answer")
 
-    def test_unclosed_fence_known_limit(self):  # documented: an unclosed fence keeps every later </think> as reasoning
-        t = "Look:\n```\n</think>\n\nAnswer"
-        self.check(t, t, "")
+    def test_pending_marker_streams_after_line(self):  # held only until its line decides it
+        st = {"reasoning": True, "buf": ""}
+        r1, _ = split(st, "see `</think>")
+        r2, _ = split(st, "` ok\nmore")
+        self.assertEqual((r1, (r2 or "")), ("see `", "</think>` ok\nmore"))
 
     def test_no_close_all_reasoning(self):
         t = "Quoted `</think>` only, cut off"
@@ -189,6 +201,53 @@ class Detokenizer(unittest.TestCase):
 
         small, big = cost(len(ids) // 4), cost(len(ids))
         self.assertLess(big / small, 8, f"{small:.3f}s for n/4, {big:.3f}s for n: not linear")  # quadratic: ~16
+
+
+_ka = {"asyncio": __import__("asyncio")}
+exec(compile(ast.Module(body=[_top["with_keepalive"]], type_ignores=[]), _SRC, "exec"), _ka)
+
+
+class KeepAlive(unittest.TestCase):  # issue #12: silence between events becomes SSE comment lines, events unchanged
+    def run_gen(self, delays, every):
+        asyncio = _ka["asyncio"]
+
+        async def slow():
+            for k, d in enumerate(delays):
+                await asyncio.sleep(d)
+                yield k
+
+        async def main():
+            return [x async for x in _ka["with_keepalive"](slow(), every)]
+        return asyncio.run(main())
+
+    def test_items_and_pings(self):
+        out = self.run_gen([0, 0.35, 0], 0.1)
+        self.assertEqual([x for x in out if x is not None], [0, 1, 2])
+        self.assertGreaterEqual(out.count(None), 2)
+        self.assertEqual(out.index(1) > out.index(0) + 1, True)
+
+    def test_off(self):
+        self.assertEqual(self.run_gen([0, 0.05], 0), [0, 1])
+
+    def test_close_cancels_producer(self):
+        asyncio, state = _ka["asyncio"], {}
+
+        async def forever():
+            try:
+                yield 1
+                await asyncio.sleep(3600)
+                yield 2
+            finally:
+                state["closed"] = True
+
+        async def main():
+            g = _ka["with_keepalive"](forever(), 0.05)
+            self.assertEqual(await g.__anext__(), 1)
+            self.assertIsNone(await g.__anext__())
+            await g.aclose()
+            await asyncio.sleep(0.01)
+        asyncio.run(main())
+        self.assertTrue(state.get("closed"))
 
 
 if __name__ == "__main__":

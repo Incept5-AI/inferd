@@ -77,7 +77,7 @@ concurrency (E02), `ref_logits.py` and `persist_test.sh` should fail on mismatch
 
 ### P0-3. Tool calls and structured output in the OpenAI API
 - **Status (1 Nov 2026): tool calls done.** `serve.py` parses the Qwen `<tool_call>` markup into
-  `message.tool_calls` and streaming `delta.tool_calls` (one final delta, `finish_reason: "tool_calls"`), converts
+  `message.tool_calls` and streaming `delta.tool_calls` (incremental argument deltas since 0.5.3, issue #12; `finish_reason: "tool_calls"`), converts
   earlier calls' JSON-string arguments back for the template, and has a unit test (`engine/frontend/test_tools.py`).
   Used by [examples/tools-web-search](../examples/tools-web-search/) and [examples/tools-shell](../examples/tools-shell/).
 - **Structured output, phase 1 (2 Nov 2026):** `response_format` `json_object` / `json_schema` with schema validation and up to 2 retries (`frontend/structured.py`, HTTP 422 `json_validation_failed` when every attempt fails); 20/20 valid on the first attempt in the live set. Phase 2 (2 Nov 2026): `strict: true` is constrained decoding for a documented subset of JSON Schema (`src/grammar.h`), followed by the same schema validation; unsupported or over-budget schemas get HTTP 400. Greedy stays speculative (block tokens checked on the host, a rejected one replaced by its row's masked argmax); sampled strict requests are not speculated once the grammar is active (host sampler, frequency-tested). Strict live set: 20/20 first attempt, n = 20 schemas x 2 modes. Keyword table: [examples/structured-output](../examples/structured-output/#the-supported-subset).

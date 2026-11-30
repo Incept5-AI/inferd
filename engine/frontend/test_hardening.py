@@ -1210,5 +1210,102 @@ class Usage(unittest.TestCase):
         self.assertEqual(r.json()["usage"]["completion_tokens"], 6)
 
 
+class Served053(unittest.TestCase):
+    """Issues #15 and #12 through the real request path (stream and non-stream) over a scripted engine."""
+    WRITE = [{"type": "function", "function": {"name": "Write", "parameters": {"type": "object", "properties": {
+        "file_path": {"type": "string"}, "content": {"type": "string"}}, "required": ["file_path", "content"]}}}]
+
+    def setUp(self):
+        S.tok.__class__.__len__ = lambda self: 1 << 16
+
+    def serve(self, body, text, why="stop", per=1, delay=0.0):
+        async def main():
+            eng, fake = fresh()
+
+            async def handle(m):
+                if m["op"] != "gen":
+                    return
+                if delay:
+                    await asyncio.sleep(delay)
+                toks = [ord(x) for x in text]
+                for i in range(0, len(toks), per):
+                    fake.send({"id": m["id"], "t": toks[i:i + per]})
+                fake.send({"id": m["id"], "done": why, "p": len(m.get("tokens", [])), "c": len(toks), "cached": 0})
+            fake.handle = handle
+            async with client() as c:
+                return await c.post("/v1/chat/completions", json=body)
+        return run(main())
+
+    def stream(self, body, text, **kw):
+        r = self.serve({**body, "stream": True}, text, **kw)
+        self.assertEqual(r.status_code, 200, r.text)
+        chunks = [json.loads(ln[6:]) for ln in r.text.splitlines() if ln.startswith("data: {")]
+        deltas = [c["choices"][0]["delta"] for c in chunks if c["choices"]]
+        return r.text, chunks, deltas
+
+    def test_issue15_quoted_think_end(self):
+        text = "Consider the example `<think>\\n\\n</think>\\n\\n`. Still preparing.</think>\n\nFinal answer."
+        want_r = text.split(".</think>")[0] + "."
+        for per in (1, 2, 5, 11, 128):
+            _, _, ds = self.stream(CHAT, text, per=per)
+            self.assertEqual("".join(d.get("reasoning_content", "") for d in ds), want_r, per)
+            self.assertEqual("".join(d.get("content") or "" for d in ds), "Final answer.", per)
+        msg = self.serve(CHAT, text).json()["choices"][0]["message"]
+        self.assertEqual((msg["reasoning_content"], msg["content"]), (want_r, "Final answer."))
+
+    def call_text(self, body):
+        return f"<tool_call>\n<function=Write>\n<parameter=file_path>\n/a.py\n</parameter>\n" \
+               f"<parameter=content>\n{body}\n</parameter>\n</function>\n</tool_call>"
+
+    def test_issue12_tool_call_streams_incrementally(self):
+        body = "".join(f"line {k}\n" for k in range(2000))
+        req = {**CHAT, "enable_thinking": False, "tools": self.WRITE}
+        _, chunks, ds = self.stream(req, self.call_text(body), per=3)
+        tcs = [d["tool_calls"] for d in ds if "tool_calls" in d]
+        self.assertGreater(len(tcs), 100)  # argument pieces as they are generated, not one final delta
+        self.assertEqual(tcs[0][0]["function"]["name"], "Write")
+        self.assertTrue(tcs[0][0]["id"].startswith("call_"))
+        args = "".join(e["function"]["arguments"] for t in tcs for e in t)
+        self.assertEqual(json.loads(args), {"file_path": "/a.py", "content": body})
+        self.assertFalse(any(d.get("content") for d in ds))
+        self.assertEqual(chunks[-1]["choices"][0]["finish_reason"], "tool_calls")
+        r = self.serve(req, self.call_text(body), per=8)  # (the fake sends in a burst: under the event-queue cap)
+        self.assertEqual(r.status_code, 200, r.text[:300])
+        j = r.json()["choices"][0]
+        self.assertEqual(j["finish_reason"], "tool_calls")
+        self.assertEqual(json.loads(j["message"]["tool_calls"][0]["function"]["arguments"]), json.loads(args))
+
+    def test_issue12_cut_off_inside_call(self):
+        text = "I will write it.\n" + self.call_text("x = 1\n" * 500)[:1500]
+        req = {**CHAT, "enable_thinking": False, "tools": self.WRITE}
+        _, chunks, ds = self.stream(req, text, why="length", per=4)
+        fin = chunks[-1]
+        self.assertEqual(fin["choices"][0]["finish_reason"], "length")
+        diag = fin["inferd"]["incomplete_tool_call"]
+        self.assertEqual((diag["name"], diag["index"], diag["finish_reason"]), ("Write", 0, "length"))
+        content = "".join(d.get("content") or "" for d in ds)
+        self.assertNotIn("<tool_call>", content)
+        self.assertNotIn("<parameter", content)
+        args = "".join(e["function"]["arguments"] for d in ds for e in d.get("tool_calls", []))
+        with self.assertRaises(ValueError):
+            json.loads(args)
+        ch = self.serve(req, text, why="length").json()["choices"][0]
+        self.assertEqual(ch["finish_reason"], "length")
+        self.assertNotIn("tool_calls", ch["message"])
+        self.assertEqual(ch["message"]["content"], "I will write it.")
+        d = ch["inferd"]["incomplete_tool_call"]
+        self.assertEqual((d["name"], d["finish_reason"]), ("Write", "length"))
+        self.assertTrue(d["arguments"].startswith('{"file_path": "/a.py", "content": "x = 1'))
+
+    def test_issue12_keepalive_while_silent(self):
+        old, S.SSE_KEEPALIVE = S.SSE_KEEPALIVE, 0.05
+        try:
+            raw, _, ds = self.stream({**CHAT, "enable_thinking": False}, "hello", delay=0.3)
+        finally:
+            S.SSE_KEEPALIVE = old
+        self.assertIn(": keep-alive\n\n", raw)
+        self.assertEqual("".join(d.get("content") or "" for d in ds), "hello")
+
+
 if __name__ == "__main__":
     unittest.main()

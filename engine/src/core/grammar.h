@@ -705,47 +705,26 @@ struct Matcher {
     std::vector<std::string> extra;  // OBJ: additional keys so far (no duplicates)
   };
 
-  // Markdown code state of the reasoning (issue #15; the front end's ThinkScan in frontend/serve.py, kept in step): a
-  // think_end token inside an inline code span (backtick runs matched by length, never across a line end) or a fenced
-  // block (``` or ~~~ at a line start) is the model quoting its template, not the end of the reasoning. Literal
-  // "</think>" text encodes to the same token, so the id alone cannot tell them apart.
+  // Inline-code state of the reasoning (issue #15; frontend/serve.py's ThinkScan): a think_end token inside an inline
+  // code span (a backtick run, closed by a run of the same length, never across a line end) is the model quoting its
+  // template, so the grammar stays off. Literal "</think>" text encodes to the same token, so the id alone cannot tell.
+  // The front end also waits for the line's end and takes a marker whose span never closed as the real one; the
+  // engine cannot wait, so in that rare case it stays unconstrained (the front end validates the JSON all the same).
+  // It never arms where the front end sees a quoted marker. Fenced blocks are not tracked (same rule as the front end).
   struct CodeScan {
-    uint8_t fence_ch = 0, run_ch = 0;
-    int fence_n = 0, inl = 0, run_n = 0, sp = 0;
-    bool run_head = false, head = true, info = false;
+    int inl = 0, run = 0;
     void end_run() {
-      const int n = run_n;
-      const uint8_t c = run_ch;
-      run_n = 0; run_ch = 0;
-      if (!n) return;
-      const bool at_head = run_head;
-      head = false;
-      if (at_head && n >= 3 && (!fence_n || (fence_ch == c && n >= fence_n))) {
-        if (!fence_n) { fence_ch = c; fence_n = n; } else { fence_ch = 0; fence_n = 0; }
-        info = true;
-      } else if (!fence_n && c == '`') {
-        inl = !inl ? n : (n == inl ? 0 : inl);
-      }
+      const int n = run;
+      run = 0;
+      if (n) inl = !inl ? n : (n == inl ? 0 : inl);
     }
     void feed(uint8_t ch) {
-      if (ch == '\n') { end_run(); head = true; sp = 0; info = false; inl = 0; return; }
-      if (info) return;
-      if (ch == '`' || ch == '~') {
-        if (run_n && ch != run_ch) end_run();
-        if (!run_n) { run_ch = ch; run_head = head; }
-        run_n++;
-        return;
-      }
+      if (ch == '`') { run++; return; }
       end_run();
-      if (ch == ' ' && head && sp < 3) sp++; else head = false;
+      if (ch == '\n') inl = 0;
     }
-    // At a think_end token: true when it is quoted (and it is then taken as reasoning text).
-    bool quoted_marker() {
-      end_run();
-      const bool q = fence_n || inl;
-      if (q && !info) head = false;
-      return q;
-    }
+    // At a think_end token: true when it sits in an open inline span (it is then reasoning text).
+    bool quoted_marker() { end_run(); return inl != 0; }
   };
 
   std::shared_ptr<const Grammar> g;

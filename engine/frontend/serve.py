@@ -606,6 +606,152 @@ def parse_tool_calls(text, tools=None):
     return (text[:i].strip() or None), calls
 
 
+_FN_HEAD = re.compile(r"\s*<function=([^>\s]+)>")
+_P_CLOSE = "</parameter>"
+
+
+def _held(s, *tags):
+    """Length of the longest suffix of s that could begin one of tags (to be decided by the next piece)."""
+    return next((n for n in range(min(max(map(len, tags)) - 1, len(s)), 0, -1)
+                 if any(t.startswith(s[-n:]) for t in tags)), 0)
+
+
+class ToolStream:
+    """Incremental tool-call parser (issue #12): the same markup and results as parse_tool_calls, as OpenAI streaming
+    deltas while the call is generated. feed(text) / finish() -> events:
+      ("content", text)               answer text before the first call (text between or after calls is dropped)
+      ("call", index, id, name)       a call's head: the first tool_calls delta, arguments ""
+      ("args", index, text)           the next piece of that call's arguments (a JSON object, streamed)
+    A call's arguments concatenate to json.dumps(arguments) of parse_tool_calls. String parameters (per the request's
+    schema) stream as they are generated; other parameters are sent whole at </parameter> (they are JSON-parsed then).
+    The closing brace goes out at </function>, so the arguments of a call cut off by max_tokens never parse as JSON:
+    finish() reports it in self.incomplete ({"index", "id", "name"} or {"index": None, "name": None} before the name)
+    and self.partial holds its arguments so far. tool_choice naming a function and parallel_tool_calls false filter
+    calls (vLLM's behaviour): a dropped call is parsed and sends nothing."""
+
+    def __init__(self, tools=None, only=None, one=False):
+        self.types, self.only, self.one = _param_types(tools), only, one
+        self.phase, self.buf = "text", ""      # text | head | func | val
+        self.calls = []                        # complete calls sent: OpenAI tool_calls entries
+        self.cur = None                        # the call being parsed: {id, name, args: str, send, n}
+        self.incomplete, self.partial = None, None
+        self.sent = 0                          # calls whose head went out (the OpenAI index of the next one)
+
+    def _ev(self, out, kind, *a):
+        if self.cur is None or self.cur["send"]:
+            out.append((kind, *a))
+
+    def _args(self, out, s):
+        self.cur["args"] += s
+        self._ev(out, "args", self.cur["index"], s)
+
+    def feed(self, text):
+        out, self.buf = [], self.buf + text
+        while True:
+            b = self.buf
+            if self.phase == "text":
+                i = b.find(TOOL_OPEN)
+                if i < 0:
+                    k = _held(b, TOOL_OPEN)
+                    if not self.sent and not self.calls and b[:len(b) - k]:
+                        out.append(("content", b[:len(b) - k]))
+                    self.buf = b[len(b) - k:]
+                    return out
+                if not self.calls and not self.sent and b[:i]:
+                    out.append(("content", b[:i]))
+                self.phase, self.buf = "head", b[i + len(TOOL_OPEN):]
+            elif self.phase == "head":
+                m = _FN_HEAD.match(b)
+                if m is None:
+                    s = b.lstrip()
+                    if (len(s) < 10 and "<function=".startswith(s)) or \
+                            (s.startswith("<function=") and not re.search(r"[>\s]", s[10:])):
+                        return out  # still a possible head
+                    if not self.sent and not self.calls:  # not a call after all: the markup is text
+                        out.append(("content", TOOL_OPEN))
+                    self.phase = "text"
+                    continue
+                name = m.group(1)
+                send = not ((self.only and name != self.only) or ((self.one or self.only) and self.sent))
+                self.cur = {"id": f"call_{uuid.uuid4().hex[:24]}", "name": name, "args": "", "send": send,
+                            "index": self.sent, "n": 0}
+                if send:
+                    self.sent += 1
+                    out.append(("call", self.cur["index"], self.cur["id"], name))
+                self._args(out, "{")
+                self.phase, self.buf = "func", b[m.end():]
+            elif self.phase == "func":
+                i, j = b.find("<parameter="), b.find("</function>")
+                if j >= 0 and (i < 0 or j < i):
+                    self._args(out, "}")
+                    if self.cur["send"]:
+                        self.calls.append({"id": self.cur["id"], "type": "function",
+                                           "function": {"name": self.cur["name"], "arguments": self.cur["args"]}})
+                    self.cur, self.phase, self.buf = None, "text", b[j + len("</function>"):]
+                    continue
+                if i < 0:
+                    self.buf = b[len(b) - _held(b, "<parameter=", "</function>"):]
+                    return out
+                e = b.find(">", i)
+                if e < 0:
+                    self.buf = b[i:]
+                    return out
+                key = b[i + len("<parameter="):e]
+                if not key or re.search(r"\s", key):  # not a parameter tag: skip it
+                    self.buf = b[e + 1:]
+                    continue
+                self.cur.update(key=key, string=self.types.get(self.cur["name"], {}).get(key) == "string",
+                                v="", lead=True)
+                self._args(out, (", " if self.cur["n"] else "") + json.dumps(key, ensure_ascii=False) + ": " +
+                           ('"' if self.cur["string"] else ""))
+                self.cur["n"] += 1
+                self.phase, self.buf = "val", b[e + 1:]
+            else:  # val: the parameter's value up to </parameter>, one leading and one trailing newline dropped
+                c = self.cur
+                if c["lead"]:
+                    if not b:
+                        return out
+                    c["lead"] = False
+                    if b[0] == "\n":
+                        b = self.buf = b[1:]
+                j = b.find(_P_CLOSE)
+                if j >= 0:
+                    v = b[:j][:-1] if b[:j].endswith("\n") else b[:j]
+                    if c["string"]:
+                        if v:
+                            self._args(out, json.dumps(v, ensure_ascii=False)[1:-1])
+                        self._args(out, '"')
+                    else:
+                        try:
+                            pv = json.loads(c["v"] + v)
+                        except ValueError:
+                            pv = c["v"] + v
+                        self._args(out, json.dumps(pv, ensure_ascii=False))
+                    self.phase, self.buf = "func", b[j + len(_P_CLOSE):]
+                    continue
+                k = _held(b, "\n" + _P_CLOSE, _P_CLOSE)
+                if c["string"] and b[:len(b) - k]:
+                    self._args(out, json.dumps(b[:len(b) - k], ensure_ascii=False)[1:-1])
+                elif not c["string"]:
+                    c["v"] += b[:len(b) - k]
+                self.buf = b[len(b) - k:]
+                return out
+
+    def finish(self):
+        """At the end of generation: release held text, report a call left open (the reply was cut off)."""
+        out = []
+        if self.phase == "text":
+            if self.buf and not self.sent and not self.calls:
+                out.append(("content", self.buf))
+        elif self.phase == "head":  # cut off before the function name was complete
+            self.incomplete = {"index": None, "id": None, "name": None}
+        elif self.cur is not None and self.cur["send"]:
+            self.incomplete = {"index": self.cur["index"], "id": self.cur["id"], "name": self.cur["name"]}
+            self.partial = self.cur["args"]
+        self.buf = ""
+        return out
+
+
 # User stop strings (OpenAI `stop`: a string or a list of strings). They apply to the answer text (content, tool-call
 # markup included; with thinking on, not to the reasoning): generation ends at the first occurrence, the stop string
 # is trimmed (vLLM's include_stop_str_in_output keeps it), finish_reason is "stop".
@@ -1051,58 +1197,62 @@ class Detok:
 
 
 class ThinkScan:
-    """Finds the end of the reasoning: the first end-of-thinking marker that is not quoted as code (issue #15).
+    """Finds the end of the reasoning: the first end-of-thinking marker that is not quoted in inline code (issue #15).
 
     The marker is one token in every tokenizer we serve (Qwen3.5 / 3.6 / 3.8, Flash-Next, GLM, DeepSeek: `</think>`;
     Hy4: `</think:...>`), and a literal "</think>" in text encodes to that same token, so the token id cannot tell a
-    model that quotes its own template ("`<think>\\n\\n</think>`") from the real boundary. Markdown can: a marker inside
-    an inline code span (backtick runs matched by length, CommonMark, but never across a line end) or inside a fenced
-    block (``` or ~~~ at a line start) is reasoning text. The real boundary is emitted at a line start after the
-    reasoning ("...\\n</think>\\n\\n"), where no span is open; a stray unmatched backtick on an earlier line therefore
-    cannot swallow it. Incremental: find() keeps its state between pieces, so streamed and whole text split alike."""
+    model that quotes its own template ("`<think>\\n\\n</think>`") from the real boundary. The rule, bounded to one
+    line: a marker inside an inline code span (a backtick run, CommonMark, closed by a run of the same length) is
+    quoted only if that span closes on the same line. A marker after a backtick that is still unmatched when the line
+    (or the reply) ends was the real one. Fenced blocks are not tracked: an unclosed ``` in the reasoning could
+    otherwise hide the real marker and turn the whole answer into reasoning; a marker inside a fenced block ends the
+    reasoning as before. So a stray backtick costs at most one line of streaming delay, never the answer.
+
+    The engine's structured-output grammar (src/core/grammar.h, CodeScan) arms at a marker only with no inline span
+    open: it cannot wait for the line's end, so it stays unconstrained in the rare stray-backtick case (the front end
+    still validates the JSON). It never arms where this scanner says quoted.
+
+    find(text, final) keeps its state between pieces, so streamed and whole text split alike."""
 
     def __init__(self, marker):
         self.m = marker
-        self.fence = None             # (char, run length) of the open fenced block
         self.inline = 0               # length of the open inline code span's backtick run, 0: none
-        self.run_ch, self.run_n, self.run_head = None, 0, False
-        self.head, self.sp, self.info = True, 0, False  # at a line's start (<= 3 spaces), rest of a fence line ignored
+        self.run = 0                  # backticks in the current, unfinished run
 
     def _end_run(self):
-        n, c, at_head = self.run_n, self.run_ch, self.run_head
-        self.run_ch, self.run_n = None, 0
-        if not n:
-            return
-        self.head = False
-        if at_head and n >= 3 and (self.fence is None or (self.fence[0] == c and n >= self.fence[1])):
-            self.fence = (c, n) if self.fence is None else None
-            self.info = True          # an info string or trailing text: not inline code
-        elif self.fence is None and c == "`":
+        n, self.run = self.run, 0
+        if n:
             self.inline = n if not self.inline else (0 if n == self.inline else self.inline)
 
     def _text(self, s):
         for ch in s:
-            if ch == "\n":
-                self._end_run()
-                self.head, self.sp, self.info, self.inline = True, 0, False, 0
-            elif self.info:
-                continue
-            elif ch in "`~":
-                if self.run_n and ch != self.run_ch:
-                    self._end_run()
-                if not self.run_n:
-                    self.run_ch, self.run_head = ch, self.head
-                self.run_n += 1
+            if ch == "`":
+                self.run += 1
             else:
                 self._end_run()
-                if ch == " " and self.head and self.sp < 3:
-                    self.sp += 1
-                else:
-                    self.head = False
+                if ch == "\n":
+                    self.inline = 0
 
-    def find(self, text):
-        """-> (index of the real marker in text or -1, number of leading chars consumed). Without a marker, a suffix
-        that could begin one is left unconsumed: the caller keeps it for the next piece."""
+    def _closes(self, s, final):
+        """With a span open: does it close in s before the line ends? -> True, False (the line or reply ended), None
+        (undecided: s ran out first)."""
+        inline, run = self.inline, 0
+        for ch in s:
+            if ch == "`":
+                run += 1
+                continue
+            if run == inline:
+                return True
+            run = 0
+            if ch == "\n":
+                return False
+        if run:
+            return True if final and run == inline else (None if not final else False)
+        return False if final else None
+
+    def find(self, text, final=False):
+        """-> (index of the real marker in text or -1, number of leading chars consumed). Unconsumed: a suffix that
+        could begin a marker, or a marker whose span is still open with the line unfinished; the caller keeps it."""
         pos = 0
         while True:
             j = text.find(self.m, pos)
@@ -1110,18 +1260,23 @@ class ThinkScan:
                 break
             self._text(text[pos:j])
             self._end_run()           # the marker's "<" ends any backtick run before it
-            if self.fence is None and not self.inline:
+            if not self.inline:
                 return j, j
+            closes = self._closes(text[j + len(self.m):], final)
+            if closes is None:
+                return -1, j          # wait for the rest of the line
+            if not closes:
+                return j, j           # the span never closed: a stray backtick, this marker is the real one
             self._text(self.m)        # quoted: part of the reasoning
             pos = j + len(self.m)
-        k = next((n for n in range(min(len(self.m) - 1, len(text) - pos), 0, -1) if self.m.startswith(text[-n:])), 0)
+        k = 0 if final else _held(text[pos:], self.m)
         self._text(text[pos:len(text) - k])
         return -1, len(text) - k
 
 
 def split_think(text, marker):
     """Whole text -> (reasoning, content) at the real end of thinking (ThinkScan), or None without one."""
-    j, _ = ThinkScan(marker).find(text)
+    j, _ = ThinkScan(marker).find(text, final=True)
     return None if j < 0 else (text[:j], text[j + len(marker):])
 
 
@@ -1132,7 +1287,14 @@ def drain_split(split, state, tail):
         return PROFILE.drain(state, tail)
     r, c = split(state, tail)
     if state["reasoning"] and state["buf"]:
-        r, state["buf"] = (r or "") + state["buf"], ""
+        sc, buf = state.get("scan"), state["buf"]
+        j = sc.find(buf, final=True)[0] if sc else -1  # a marker held until its line ended: the reply ended first
+        if j >= 0:
+            state["reasoning"] = False
+            r, c = (r or "") + buf[:j], (c or "") + buf[j + len(THINK_END):].lstrip("\n") or None
+        else:
+            r = (r or "") + buf
+        state["buf"] = ""
     return r, c
 
 
@@ -2318,6 +2480,38 @@ async def metrics():
     return PlainTextResponse(METRICS.text(st), media_type="text/plain; version=0.0.4")
 
 
+# SSE keep-alive (issue #12): a comment line (": keep-alive", ignored by SSE clients) after this many seconds without an
+# event, so a client's body/idle timeout does not fire while the engine queues, prefills or buffers a non-string tool
+# argument. 0 turns it off.
+SSE_KEEPALIVE = _env_num("INFERD_SSE_KEEPALIVE", 15.0, 0, 3600, float)
+
+
+async def with_keepalive(agen, every):
+    """Items of agen, with None yielded after every `every` seconds of silence."""
+    if not every:
+        async for x in agen:
+            yield x
+        return
+    nxt = None
+    try:
+        while True:
+            if nxt is None:
+                nxt = asyncio.ensure_future(agen.__anext__())
+            done, _ = await asyncio.wait({nxt}, timeout=every)
+            if not done:
+                yield None
+                continue
+            t, nxt = nxt, None
+            try:
+                v = t.result()
+            except StopAsyncIteration:
+                return
+            yield v
+    finally:
+        if nxt is not None:  # the client went away while waiting: stop the producer (its finally ends the request)
+            nxt.cancel()
+
+
 class _Stream(StreamingResponse):
     """An SSE response whose cleanup also runs when the stream never started or was cut off (the client went away
     before or during it): the request's queue, session and engine work never outlive the response."""
@@ -2594,10 +2788,7 @@ async def complete(body, prompts=None):
     force = body.get("_force") if chat else None
     one_call = body.get("parallel_tool_calls") is False
 
-    def keep_calls(calls):  # tool_choice naming a function: that call, once (vLLM); parallel_tool_calls false: one
-        if tc not in (None, "none", "required"):
-            calls = [c for c in calls if c["function"]["name"] == tc][:1]
-        return calls[:1] if one_call else calls
+    # tool_choice naming a function: that call, once (vLLM); parallel_tool_calls false: one (ToolStream filters)
     echo = (_last_content(body["messages"]) if chat and body["messages"][-1].get("role") == "assistant" else "") \
         if body.get("echo") else ""
 
@@ -2607,19 +2798,24 @@ async def complete(body, prompts=None):
         t = ev.get("stop_tok")
         return t if t is not None and t in user_stop_ids else None
 
-    def tool_hold(state, c):
-        """With tools: stream content up to a <tool_call>, hold everything from there for the final delta."""
-        if state["tool"] is not None:
-            state["tool"] += c
-            return ""
-        s = state["pend"] + c
-        i = s.find(TOOL_OPEN)
-        if i >= 0:
-            state["tool"], state["pend"] = s[i:], ""
-            return s[:i]
-        k = next((n for n in range(min(len(TOOL_OPEN) - 1, len(s)), 0, -1) if TOOL_OPEN.startswith(s[-n:])), 0)
-        state["pend"] = s[len(s) - k:] if k else ""  # a partial <tool_call> may be straddling pieces
-        return s[:len(s) - k]
+    tool_only = tc if tc not in (None, "none", "required") else None
+
+    def tool_deltas(evs):
+        """ToolStream events -> stream deltas: content first, then one tool_calls delta (a call's head and its
+        argument pieces coalesced per index)."""
+        out, content, entries = [], "".join(e[1] for e in evs if e[0] == "content"), {}
+        if content:
+            out.append({"content": content})
+        for e in evs:
+            if e[0] == "call":
+                entries[e[1]] = {"index": e[1], "id": e[2], "type": "function",
+                                 "function": {"name": e[3], "arguments": ""}}
+            elif e[0] == "args":
+                ent = entries.setdefault(e[1], {"index": e[1], "function": {"arguments": ""}})
+                ent["function"]["arguments"] += e[2]
+        if entries:
+            out.append({"tool_calls": [entries[k] for k in sorted(entries)]})
+        return out
 
     if body.get("stream"):
         so = body.get("stream_options") or {}
@@ -2628,7 +2824,8 @@ async def complete(body, prompts=None):
             """One choice's stream items: ("chunk", choice object, extra members), then ("end", ev) or ("error", msg)."""
             q, rid, prompt = qs[i], rids[i], prompts[i // n]
             n_p = len(prompt.get("tokens", []))
-            dt, state = Detok(skip), {"reasoning": thinking, "buf": "", "tool": force, "pend": ""}
+            dt, state = Detok(skip), {"reasoning": thinking, "buf": ""}
+            ts = ToolStream(tools, tool_only, one_call) if tools else None
             sm, used, lps, off, first = (StopMatcher(stops, keep_stop) if stops else None), 0, [], 0, None
             tids = []  # return_token_ids: generated ids not yet attached to a chunk
 
@@ -2661,6 +2858,9 @@ async def complete(body, prompts=None):
                 if chat:
                     yield piece({"role": "assistant", "content": ""},
                                 **({"prompt_token_ids": prompt.get("tokens", [])} if want_ids else {}))
+                if ts is not None and force:  # tool_choice required / named: the reply opens inside the call
+                    for d in tool_deltas(ts.feed(force)):
+                        yield piece(d)
                 if echo or (not chat and body.get("echo")):
                     text0 = echo if chat else prompt.get("text") or ""
                     off = len(text0)
@@ -2679,15 +2879,19 @@ async def complete(body, prompts=None):
                         hit = False
                         if c and sm and used >= min_tokens:
                             c, hit = sm.feed(c)
-                        delta = {}
+                        delta, more = {}, []
                         if r:
                             delta["reasoning_content"] = r
-                        if c and tools:
-                            c = tool_hold(state, c)
+                        if c and ts is not None:
+                            more, c = tool_deltas(ts.feed(c)), None
+                            if more and "content" in more[0]:
+                                delta["content"] = more.pop(0)["content"]
                         if c:
                             delta["content"] = c
                         if delta:
                             yield piece(delta)
+                        for d in more:  # tool-call heads and argument pieces, as they are generated (issue #12)
+                            yield piece(d)
                         if not hit:
                             continue
                         await engine.cancel_quiet(rid)  # a stop string: end the engine's work, finish as "stop"
@@ -2705,25 +2909,27 @@ async def complete(body, prompts=None):
                         if c and sm and used >= min_tokens:
                             c, hit = sm.feed(c)
                             finish = "stop" if hit else finish
-                        if c and tools:
-                            c = tool_hold(state, c)
-                        if r or c:
-                            yield piece(dict(({"reasoning_content": r} if r else {}), **({"content": c} if c else {})))
+                        more = []
+                        if c and ts is not None:
+                            more, c = tool_deltas(ts.feed(c)), None
+                        if r:
+                            yield piece({"reasoning_content": r})
+                        if c:
+                            yield piece({"content": c})
+                        for d in more:
+                            yield piece(d)
                     if sm and not sm.done and (tail := sm.flush()):  # text held back as a possible stop prefix
-                        tail = tool_hold(state, tail) if tools else tail
-                        if tail:
-                            yield piece({"content": tail})
-                    if state["pend"]:
-                        yield piece({"content": state["pend"]})
-                    if state["tool"] is not None:  # tool calls go out whole, as one final delta
-                        _, calls = parse_tool_calls(state["tool"], tools)
-                        if calls:
-                            calls = keep_calls(calls)
-                            yield piece({"tool_calls": [dict(c, index=k) for k, c in enumerate(calls)]})
+                        for d in (tool_deltas(ts.feed(tail)) if ts is not None else [{"content": tail}]):
+                            yield piece(d)
+                    diag = {}
+                    if ts is not None:
+                        for d in tool_deltas(ts.finish()):
+                            yield piece(d)
+                        if ts.calls:
                             finish = "tool_calls" if finish == "stop" else finish
-                        else:
-                            yield piece({"content": state["tool"]})
-                    yield piece({}, finish, inferd={"sampling": sampling_info(ev)},
+                        if ts.incomplete:  # cut off inside a call: its arguments never close (issue #12)
+                            diag["incomplete_tool_call"] = dict(ts.incomplete, finish_reason=finish)
+                    yield piece({}, finish, inferd={"sampling": sampling_info(ev), **diag},
                                 stop_reason=stop_reason(ev, sm.hit if sm and sm.done else None))
                     METRICS.done(ev, t_sub, first)
                     yield ("end", ev)
@@ -2764,8 +2970,10 @@ async def complete(body, prompts=None):
                         yield it if it[0] != "end" else ("end", it[1], i)
                 items = merged()
             try:
-                async for it in items:
-                    if it[0] == "chunk":
+                async for it in with_keepalive(items, SSE_KEEPALIVE):
+                    if it is None:
+                        yield ": keep-alive\n\n"
+                    elif it[0] == "chunk":
                         yield line([it[1]], **it[2])
                     elif it[0] == "error":
                         yield "data: " + json.dumps({"error": {"message": it[1], "type": "server_error",
@@ -2870,12 +3078,17 @@ async def complete(body, prompts=None):
             if want_ids:
                 choices[-1].update(prompt_token_ids=prompts[i // n].get("tokens", []), token_ids=list(out))
             continue
-        calls = []
+        calls, diag = [], None
         if force:
             text = force + text
-        if tools:
-            text, calls = parse_tool_calls(text, tools)
-            calls = keep_calls(calls)
+        if tools:  # the stream's parser (ToolStream), so both paths return the same calls
+            ts = ToolStream(tools, tool_only, one_call)
+            tevs = ts.feed(text) + ts.finish()  # (not `evs`: the engine's end events of every choice)
+            content, calls = "".join(e[1] for e in tevs if e[0] == "content"), ts.calls
+            text = (content.strip() or None) if (calls or ts.incomplete) else content
+            if ts.incomplete:  # cut off inside a call: no tool_calls entry, never the markup as content (issue #12)
+                diag = {"incomplete_tool_call": dict(ts.incomplete, finish_reason=finish_map.get(ev["done"], ev["done"]),
+                                                     arguments=ts.partial)}
         if echo:
             text = echo + (text or "")
         msg = {"role": "assistant", "content": text}
@@ -2885,7 +3098,7 @@ async def complete(body, prompts=None):
         if reasoning is not None:
             msg["reasoning_content"] = msg["reasoning"] = reasoning
         choices.append({"index": i, "message": msg, "logprobs": lp_obj, "finish_reason": finish,
-                        "stop_reason": stop_reason(ev, matched)})
+                        "stop_reason": stop_reason(ev, matched), **({"inferd": diag} if diag else {})})
         if want_ids:
             choices[-1]["token_ids"] = list(out)
     return JSONResponse({"id": cid, "object": obj, "created": created, "model": model, "system_fingerprint": None,

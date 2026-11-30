@@ -206,10 +206,10 @@ int main() {
       {"inline quoted, then real close", {0, 4, 1, 4, 0, 5, 1, 2}, 6},       // x`</think>`x\n</think>{
       {"issue #15 shape (same line)", {0, 4, 1, 0, 4, 0, 1, 2}, 6},          // x`</think>x`x</think>{
       {"double-backtick span", {8, 9, 4, 1, 4, 9, 8, 5, 1}, 8},              // `` `</think>` ``\n</think>
-      {"backtick fence", {6, 5, 1, 5, 6, 5, 1}, 6},                          // ```\n</think>\n```\n</think>
-      {"tilde fence", {7, 0, 5, 1, 5, 7, 5, 1}, 7},                          // ~~~x\n</think>\n~~~\n</think>
-      {"stray backtick: line-bounded", {0, 4, 0, 1, 0, 5, 1, 2}, 6},         // x`x</think>x\n</think>{
-      {"unclosed fence swallows", {6, 5, 1, 5, 1}, -1},                      // documented limit
+      {"fences are not tracked", {6, 5, 1, 5, 6, 5, 1}, 2},                  // ```\n</think>: arms (line-bounded rule)
+      {"unclosed fence cannot hide the close", {7, 0, 5, 0, 5, 1}, 5},       // ~~~x\nx\n</think>
+      {"stray backtick: next line arms", {0, 4, 0, 5, 1, 2}, 4},             // x`x\n</think>{
+      {"stray backtick, same line: stays off", {0, 4, 0, 1, 2, 3}, -1},      // x`x</think>{}: unconstrained, safe
     };
     for (const auto& c : cases) {
       runs++;

@@ -111,7 +111,18 @@ Inkling servers a `logprobs` request also takes the host path (no GPU picks, pip
   `stop_reason` (null, the stop string or the stop token id).
 - Streams: a first chunk with `{"role": "assistant", "content": ""}`, content / reasoning / tool-call deltas, a
   chunk with `finish_reason` and `stop_reason`, the usage chunk when asked, then `data: [DONE]`. An engine failure after
-  the stream has started is a `data: {"error": ...}` event followed by `[DONE]`.
+  the stream has started is a `data: {"error": ...}` event followed by `[DONE]`. After `INFERD_SSE_KEEPALIVE` seconds
+  (default 15, 0 off) without an event (queueing, a long prefill), the stream sends an SSE comment `: keep-alive`.
+- Reasoning: `reasoning_content` ends at the model's `</think>`; one quoted inside inline code (`` `</think>` ``,
+  closed on the same line) stays reasoning. A marker inside a fenced code block is not treated as quoted.
+- Tool calls stream as OpenAI deltas while they are generated: the first delta for a call carries `index`, `id`,
+  `type` and `function.name` (arguments `""`), later ones `function.arguments` pieces; string parameters stream as
+  they are written, other parameters arrive whole when complete. The arguments concatenate to the same JSON string as
+  the non-streamed `tool_calls`. A reply cut off by `max_tokens` inside a call ends with `finish_reason: "length"`, and
+  the call is never returned as an executable call or as content: its streamed arguments never close (they do not
+  parse as JSON), the non-streamed reply leaves it out of `tool_calls`, and the choice (streamed: the final chunk)
+  carries `inferd.incomplete_tool_call` (`index`, `id`, `name`, `finish_reason`; non-streamed also the partial
+  `arguments`). Content is the text before the call.
 - Errors: `{"error": {"message", "type", "code", "param"}}`; 400 malformed, 404 unknown path or model (strict), 413
   oversized, 422 structured output that never validated, 501 unsupported endpoint, 503 overloaded or engine gone
   (`Retry-After`), 504 engine silent past `INFERD_EVENT_TIMEOUT`.
