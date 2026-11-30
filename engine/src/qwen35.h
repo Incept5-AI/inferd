@@ -742,6 +742,20 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   void alloc_kv(int nb) override {
     n_blocks = nb;
     cache.alloc_blocks(g, nb);  // pool by pool: K, V, K scales, V scales (placeholders where absent)
+    bind_kv();
+  }
+  // Elastic KV (ELASTIC_KV): the same pool as a virtual nb-block space whose extents are mapped by kv_extent.
+  std::string alloc_kv_elastic(int nb, int extent_blocks, int page_kb) override {
+    n_blocks = nb;
+    const std::string why = cache.alloc_blocks_sparse(g, nb, extent_blocks, page_kb);
+    if (!why.empty()) return why;
+    bind_kv();
+    return "";
+  }
+  bool kv_extent(int e, bool on) override { return cache.extent(g, e, on); }
+  size_t kv_extent_bytes() const override { return cache.heap_bytes; }
+  // Resolve the kernels' kc / vc / ks / vs (and the QSA index-key regions) from the cache store.
+  void bind_kv() {
     kc = cache.kc, vc = cache.vc, ks = cache.ks, vs = cache.vs;
     for (const Layer* ly : kv_layers())  // the layout must be what the kernels index (Layer::idx, hkv x dh)
       if (const int si = cache.L.find(ly->idx, 0); si < 0 || (!cfg.glm && (cache.L.specs[si].planes != ly->hkv ||

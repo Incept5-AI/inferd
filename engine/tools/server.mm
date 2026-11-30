@@ -90,6 +90,56 @@ int main(int argc, char** argv) {
     // scale; KV4: signed nibbles + KV8's scales), so the pool is sized from what one block costs in every paged cache.
     const std::string family = family_for(ck.config);
     size_t block_bytes = layout_for(ck.config).block_bytes();
+    // Elastic KV (ELASTIC_KV, issue #24; src/core/kv_ledger.h): the KV pool is a fixed virtual block space whose extents
+    // are mapped as it grows and given back as it shrinks, inside a budget shared with the other engines on this Mac
+    // through a ledger file. kv_gib (or KV_MIN_GIB) is the minimum. Off by default: nothing below runs without it.
+    const bool elastic = knob::on(KN::ELASTIC_KV);
+    kvl::ElasticKV ek;
+    std::unique_ptr<kvl::Ledger> ledger;
+    if (elastic) {
+      std::string lp = knob::text(KN::KV_LEDGER, "");
+      if (lp.empty()) lp = std::string(NSHomeDirectory().UTF8String) + "/.inferd/kv-budget.json";
+      ledger = std::make_unique<kvl::Ledger>(lp);
+      ek.ledger = ledger.get();
+      ek.key = argv[2];
+      ek.me.pid = (long)getpid();
+      ek.me.model = argv[1];
+      ek.me.state = "starting";
+      ek.cold_s = knob::strictf(KN::ELASTIC_COLD_S);
+      ek.budget = knob::strictf(KN::KV_SHARED_GIB);
+      ek.device = g.dev.recommendedMaxWorkingSetSize / (double)(1ull << 30);
+      // Until the model is loaded, its fixed memory is an estimate (the weights + 15% + 2 GiB): the other engines stop
+      // growing into it, and give back what they hold above their minimum if the machine has no room for it.
+      double wbytes = 0;
+      for (auto& [name, ti] : ck.t) wbytes += ti.nbytes;
+      ek.me.fixed = wbytes * 1.15 / (1ull << 30) + 2;
+      ek.headroom = ek.device > 64 ? 0.12 * ek.device : 1.5;
+      double short_gib = 0;
+      ledger->with(ek.key, [&](kvl::View& v) {
+        ek.fill_machine(v);
+        v.inst[ek.key] = ek.me;
+        ek.me.hb = kvl::now_s();
+        v.inst[ek.key].hb = ek.me.hb;
+        short_gib = std::max(0.0, -v.unheld());
+        return true;
+      });
+      printf("inferd: elastic KV: ledger %s, registered (estimated fixed %.1f GiB)%s\n", lp.c_str(), ek.me.fixed,
+             short_gib > 0 ? "; asking the other engines for room" : "");
+      const double wait_s = knob::strictf(KN::ELASTIC_START_WAIT_S), t0 = kvl::now_s();
+      while (short_gib > 0 && kvl::now_s() - t0 < wait_s) {
+        ek.post_want(short_gib, "start-up: weights");
+        ledger->with(ek.key, [&](kvl::View& v) {
+          ek.me.hb = kvl::now_s();
+          v.inst[ek.key] = ek.me;
+          short_gib = std::max(0.0, -v.unheld());
+          return true;
+        });
+        if (short_gib > 0) usleep(200000);
+      }
+      ek.post_want(0, "");
+      if (short_gib > 0)
+        printf("inferd: elastic KV: WARNING: the machine is still %.1f GiB short for this model after %.0f s\n", short_gib, wait_s);
+    }
     // kv_gib <= 0: size the pool from what the model, drafter, state slots and scratch leave of Metal's working-set
     // budget (recommendedMaxWorkingSetSize, the stock GPU limit), less a margin (KV_MARGIN_GIB, 1.5), as Splash does.
     const bool auto_kv = kv_gib <= 0;
@@ -192,6 +242,58 @@ int main(int argc, char** argv) {
     // The hint goes on every message about KV room while the preset (not the user or a model rule) chose bf16.
     const std::string kv8_hint = !mi.kv8 && !mi.kv4 && knob::g_from_preset.count("KV8")
         ? std::string(" (bf16 KV from --preset ") + knob::g_preset + ": --preset fast or KV8=1 holds ~2x the tokens)" : "";
+    std::string kv_fit;  // an explicit pool over Metal's working-set budget: a warning, or (KV_FIT=1) lowered to fit
+    if (elastic) {
+      // The minimum, the virtual space (KV_MAX_GIB: the shared budget, else what the GPU budget leaves this engine), and
+      // the start: the minimum is committed through the ledger, waiting for other engines to give back if they must.
+      const double min_gib = knob::set(KN::KV_MIN_GIB) ? knob::strictf(KN::KV_MIN_GIB) : std::max(0.0, kv_gib);
+      const double shared = knob::strictf(KN::KV_SHARED_GIB);
+      const double dflt_max = shared > 0 ? shared : budget - used - margin;
+      const double max_gib = knob::set(KN::KV_MAX_GIB) ? knob::strictf(KN::KV_MAX_GIB) : dflt_max;
+      const int E = (int)knob::strict(KN::ELASTIC_EXTENT);
+      const int page_kb = (int)knob::strict(KN::ELASTIC_PAGE_KB);
+      const int nb = (int)std::min<double>(std::floor(max_gib * gib / block_bytes / E) * E, (double)(1 << 28) / E * E);
+      if (nb < E || max_gib < min_gib) {
+        fprintf(stderr, "inferd: elastic KV: no room: max %.1f GiB (one extent is %d blocks, %.2f GiB), min %.1f GiB\n", max_gib,
+                E, E * (double)block_bytes / gib, min_gib);
+        ek.leave();
+        return 1;
+      }
+      if (const std::string why = m.alloc_kv_elastic(nb, E, page_kb); !why.empty()) {
+        fprintf(stderr, "inferd: elastic KV: %s\n", why.c_str());
+        ek.leave();
+        return 1;
+      }
+      n_blocks = nb;
+      ek.setup(nb, E, m.kv_extent_bytes(), min_gib, max_gib);
+      ek.commit = [&m](int e, bool on) { return m.kv_extent(e, on); };
+      ek.me.fixed = used;
+      ek.me.state = "serving";
+      ek.headroom = margin;
+      const double wait_s = knob::strictf(KN::ELASTIC_START_WAIT_S), t0 = kvl::now_s();
+      int need = ek.min_ext;
+      while (need > 0) {
+        const int g1 = ek.grantable(need);
+        need -= ek.commit_lowest(g1);
+        if (need <= 0) break;
+        if (kvl::now_s() - t0 > wait_s) {
+          fprintf(stderr, "inferd: elastic KV: the minimum (%.1f GiB) is not available after %.0f s: %d extents short (other "
+                  "engines hold the budget; see %s)\n", ek.me.min, wait_s, need, ledger->path.c_str());
+          ek.leave();
+          return 1;
+        }
+        ek.post_want(need * kvl::ElasticKV::gib(ek.ext_bytes), "start-up: minimum");
+        ek.sync();
+        usleep(200000);
+      }
+      ek.post_want(0, "");
+      ek.sync();
+      printf("inferd: elastic KV: %d blocks virtual (%.1f GiB, %d extents of %d blocks = %.3f GiB physical, %d KiB pages), "
+             "min %.1f GiB, max %.1f GiB, committed %.1f GiB; shared KV budget %.1f GiB (%s), headroom %.1f GiB\n", nb,
+             nb * (double)block_bytes / gib, ek.n_ext, E, kvl::ElasticKV::gib(ek.ext_bytes), page_kb, ek.me.min, ek.me.max,
+             ek.committed_gib(), ek.last.kv_budget(), shared > 0 ? "KV_SHARED_GIB" : "GPU budget less every engine's fixed memory",
+             ek.headroom);
+    } else {
     if (auto_kv) {
       n_blocks = (int)std::min<double>((budget - used - margin) * gib / block_bytes, 1 << 28);
       if (n_blocks < 64) {  // Codex review F03: never force a pool the budget does not hold
@@ -202,7 +304,6 @@ int main(int argc, char** argv) {
       m.alloc_kv(n_blocks);
       if (vision_margin > 0) printf("inferd: KV sizing leaves %.1f GiB for the front end's vision tower (VISION=1 / VISION_MARGIN_GIB)\n", vision_margin);
     }
-    std::string kv_fit;  // an explicit pool over Metal's working-set budget: a warning, or (KV_FIT=1) lowered to fit
     if (!auto_kv) {
       // 8 Nov, Studio, Flash-Next 160 x 16k (results/s128-2026-11-07): 229.6 GiB allocated on a 222.7 GiB budget ran 1,420
       // tok/s with the GPU ~80% busy and inferd at 33-61% CPU; with RESIDENCY=1 it ran out of GPU memory. Fitted by
@@ -233,12 +334,14 @@ int main(int argc, char** argv) {
       }
       m.alloc_kv(n_blocks);
     }
+    }  // !elastic
     if (!kv_fit.empty()) fputs(kv_fit.c_str(), stdout);
     if (!kv8_hint.empty() && (double)n_blocks * KV_BLOCK < (double)max_running * max_ctx)
       printf("inferd: note: the KV pool holds %.1fM tokens, less than max_running x max_ctx = %.1fM%s\n",
              n_blocks * (double)KV_BLOCK / 1e6, (double)max_running * max_ctx / 1e6, kv8_hint.c_str());
     printf("inferd: memory: GPU budget %.1f GiB; model + state + scratch %.1f, drafter %.1f, PF8 %.1f, KV %.1f%s -> %.1f allocated\n",
-           budget, after_model - pf8_in_model, used - after_model - (q.lin.pf8_bytes / gib - pf8_in_model), q.lin.pf8_bytes / gib, n_blocks * (double)block_bytes / gib, auto_kv ? " (auto)" : "",
+           budget, after_model - pf8_in_model, used - after_model - (q.lin.pf8_bytes / gib - pf8_in_model), q.lin.pf8_bytes / gib,
+           elastic ? ek.committed_gib() : n_blocks * (double)block_bytes / gib, elastic ? " (elastic: committed)" : auto_kv ? " (auto)" : "",
            g.dev.currentAllocatedSize / gib);
     printf("inferd: %s KV, %d KV blocks (%.0f GiB, %.1fM tokens), %d slots (%.1f GiB state), max ctx %d\n", mi.kv4 ? "4-bit" : mi.kv8 ? "8-bit" : "bf16", n_blocks,
            n_blocks * (double)block_bytes / (1ull << 30), n_blocks * (double)KV_BLOCK / 1e6, m.capacity().n_slots,
@@ -249,6 +352,7 @@ int main(int argc, char** argv) {
            qa8_why.c_str(), q.lin.qa8_on > 0 ? q.lin.qa8_bytes() / gib : 0.0, q.lin.qa8_min);
     metal::Backend backend(g);  // the device facet the scheduler records steps through (refactor P15)
     Scheduler sch(m, backend, max_running, step_tokens, 16, draft.get());
+    if (elastic) sch.ek_attach(&ek);
     sch.ctx_limit = max_ctx;
     {  // request line and inbox bounds (R02, see Msg): a max_ctx prompt of tokens, as image rows when there is a tower
       const double row = 64 + (ck.config.has("vision_config") ? mi.hidden * 2 * 4.0 / 3 : 0);
@@ -297,6 +401,7 @@ int main(int argc, char** argv) {
       const int p0 = g.pso_created;
       const double pms0 = g.pso_ms;
       Scheduler w(m, backend, max_running, step_tokens, 16, draft.get());
+      if (elastic) w.ek_attach(&ek);
       w.ctx_limit = max_ctx;
       w.prefill_step = prefill_step;
       w.emit = [](const Event&) {};
@@ -340,10 +445,25 @@ int main(int argc, char** argv) {
                std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), sch.spill->entries.size(),
                sch.spill->used / 1073741824.0);
       }
+      if (sch.ek) sch.ek->leave();  // elastic KV: our lease goes back to the shared budget
       fflush(stdout);
       fflush(stderr);
       _exit(0);
     }).detach();
+    // Elastic KV: while the engine is idle (blocked waiting for input, so step() does not run), this thread publishes its
+    // holdings and gives back what other engines want, under the scheduler lock. A busy engine does it in step().
+    if (elastic)
+      std::thread([&sch] {
+        const auto tick = std::chrono::microseconds((long long)(knob::strictf(KN::ELASTIC_TICK_MS) * 1000));
+        for (;;) {
+          std::this_thread::sleep_for(tick);
+          if (stopping) return;
+          if (sch_mu.try_lock()) {
+            if (sch.idle()) sch.ek_tick(true);
+            sch_mu.unlock();
+          }
+        }
+      }).detach();
 
     const int ls = srv::listen_unix(argv[2], 4, true);  // 0600: the engine socket is for this user only (Codex review F13)
     if (ls < 0) return 1;
