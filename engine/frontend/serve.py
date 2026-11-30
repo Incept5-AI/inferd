@@ -195,7 +195,7 @@ def scope_needed(method, path):
     get = method in ("GET", "HEAD")
     if method == "POST" and path in _READ_POST or get and (path == "/v1/models" or path.startswith("/v1/models/")):
         return "read"
-    if get and path == "/metrics":
+    if get and path in ("/metrics", "/v1/memory"):
         return "metrics"
     return "admin"
 
@@ -2945,6 +2945,29 @@ class _Metrics:
         metric("request_success", "counter", "Finished requests by finish reason (engine terms).",
                [f'inferd:request_success_total{{{lab},finished_reason="{k}"}} {v}'
                 for k, v in sorted(self.finished.items())] or [f'inferd:request_success_total{{{lab},finished_reason="stop"}} 0'])
+        ek = st.get("elastic")
+        if ek:  # elastic KV (ELASTIC_KV, issue #24): this engine's lease and the shared budget
+            gib = 1 << 30
+            sh = ek.get("shared") or {}
+            for name, help_, v in (
+                    ("kv_budget_bytes", "The KV budget the engines on this Mac share.", sh.get("kv_budget_gib", ek.get("max_gib", 0))),
+                    ("kv_min_bytes", "KV memory this engine always keeps.", ek.get("min_gib", 0)),
+                    ("kv_committed_bytes", "KV memory this engine holds (mapped extents).", ek.get("committed_gib", 0)),
+                    ("kv_active_bytes", "KV memory of running sequences.", ek.get("active_gib", 0)),
+                    ("kv_cached_bytes", "KV memory of cached prefixes only (evictable).", ek.get("cached_gib", 0)),
+                    ("kv_reclaimable_bytes", "Committed KV memory that is free or cold (could be given back).",
+                     ek.get("free_gib", 0) + ek.get("cold_gib", 0)),
+                    ("kv_wanted_bytes", "KV memory this engine asked the other engines for and has not got.", ek.get("want_gib", 0))):
+                metric(name, "gauge", help_, [f"inferd:{name}{{{lab}}} {int(v * gib)}"])
+            metric("kv_grow", "counter", "Extents this engine added from the shared budget.",
+                   [f"inferd:kv_grow_total{{{lab}}} {ek.get('extents_grown', 0)}"])
+            metric("kv_reclaim", "counter", "Extents this engine gave back, by reason.",
+                   [f'inferd:kv_reclaim_total{{{lab},reason="empty"}} {ek.get("extents_released", 0) - ek.get("extents_released_cold", 0)}',
+                    f'inferd:kv_reclaim_total{{{lab},reason="cold"}} {ek.get("extents_released_cold", 0)}'])
+            metric("kv_grow_denied", "counter", "Grows the shared budget refused.",
+                   [f"inferd:kv_grow_denied_total{{{lab}}} {ek.get('grows_denied', 0)}"])
+            metric("prefix_recomputed_tokens", "counter", "Prompt tokens of finished requests not served from the prefix cache.",
+                   [f"inferd:prefix_recomputed_tokens_total{{{lab}}} {self.prompt - self.cached}"])
         hist("time_to_first_token_seconds", "Time from submit to the first generated token.", self.ttft, self.TTFT)
         hist("e2e_request_latency_seconds", "Time from submit to the last event.", self.e2e, self.E2E)
         return "\n".join(o) + "\n"
@@ -2960,6 +2983,24 @@ async def metrics():
     except Exception:
         st = {}
     return PlainTextResponse(METRICS.text(st), media_type="text/plain; version=0.0.4")
+
+
+# ---- GET /v1/memory (elastic KV, issue #24): this engine's KV memory (limits, holdings, the reasons for its last waits
+# and reclaims) and the shared ledger as it last read it (every engine's min / max / committed / active / cached GiB).
+@app.get("/v1/memory")
+async def memory():
+    try:
+        st = await asyncio.wait_for(_stats(), 5) if engine.alive else {}
+    except Exception:
+        st = {}
+    blocks, mib = st.get("kv_blocks", 0), st.get("block_mib", 0)
+    out = {"object": "memory", "model": args.name, "elastic": st.get("elastic") is not None,
+           "kv": {"blocks": blocks, "free_blocks": st.get("kv_free"), "running_blocks": st.get("kv_running"),
+                  "cached_only_blocks": st.get("kv_cached_only"), "pinned_blocks": st.get("kv_pinned"), "block_mib": mib,
+                  "waiting": st.get("waiting"), "running": st.get("running"), "preempted": st.get("preempted")}}
+    if st.get("elastic") is not None:
+        out["lease"] = st["elastic"]
+    return out
 
 
 # SSE keep-alive (issue #12): a comment line (": keep-alive", ignored by SSE clients) after this many seconds without an

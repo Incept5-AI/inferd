@@ -2,6 +2,7 @@
 # Start, stop or inspect inferd + the OpenAI front end on one port.
 #   run.sh start --model 27b|27b-8bit|flash-next|inkling|<dir> [--draft <dir>|none] [--port 8300] [--agents N] [--context N]
 #                [--agent-context N] [--kv GiB] [--snapshots N] [--spill <dir>|off] [--exact] [--over-budget] [--dry-run]
+#                [--kv-min GiB] [--kv-max GiB] [--kv-shared GiB]   elastic KV (issue #24; ELASTIC_KV): see the --kv-min case
 #                               named start: a model name resolves, with its drafter, to the first complete copy in
 #                               INFERD_MODELS (default ~/models, where install.sh downloads), the Hugging Face cache,
 #                               then LM Studio (tools/models.zsh: the search order and the same-weights rule; exact
@@ -391,12 +392,18 @@ elif [[ ${1:-} == start ]]; then
       --equivalent) INFERD_EQUIVALENT=1; shift; continue ;;
       --exact) INFERD_EQUIVALENT=0; shift; continue ;;
       --over-budget) INFERD_OVER_BUDGET=1; shift; continue ;;
-      --model|--draft|--port|--agents|--agent-context|--context|--kv|--snapshots|--spill|--quant|--tokenizer) ;;
+      --model|--draft|--port|--agents|--agent-context|--context|--kv|--snapshots|--spill|--quant|--tokenizer|--kv-min|--kv-max|--kv-shared) ;;
       *) die "start: unknown option '$1' (run.sh --help)" ;;
     esac
     (( $# >= 2 )) && [[ -n $2 ]] || die "start: $1 needs a value"
     case $1 in
       --model) o_model=$2 ;; --draft) o_draft=$2 ;; --port) o_port=$2 ;; --agents) o_agents=$2 ;;
+      # elastic KV (issue #24): a KV pool that grows and gives back inside a budget shared with the other engines on this
+      # Mac (ledger ~/.inferd/kv-budget.json): --kv-min GiB always kept (the planner checks it as --kv), --kv-max GiB
+      # the largest lease, --kv-shared GiB the machine's shared KV budget (default: the GPU budget less every engine's
+      # weights, state and scratch, less the headroom). Any of them turns ELASTIC_KV on.
+      --kv-min) o_kv=$2; export ELASTIC_KV=1 KV_MIN_GIB=$2 ;; --kv-max) export ELASTIC_KV=1 KV_MAX_GIB=$2 ;;
+      --kv-shared) export ELASTIC_KV=1 KV_SHARED_GIB=$2 ;;
       --tokenizer) o_tok=$2 ;; --context) o_ctx=$2 ;; --kv) o_kv=$2 ;; --snapshots) o_snaps=$2 ;; --spill) o_spill=$2 ;; --agent-context) o_actx=$2 ;;
       --quant) case $2 in keep) export LOAD_QUANT=0 ;; a8|8) export LOAD_QUANT=8 ;; a4|4) export LOAD_QUANT=4 ;;
                  *) die "start: --quant keep|a8|a4 (got '$2')" ;; esac ;;
