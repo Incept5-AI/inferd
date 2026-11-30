@@ -137,6 +137,7 @@ an OpenAI-style error (`max_tokens: 0`, non-finite numbers, wrong types, a sessi
 | `INFERD_MAX_MESSAGES` / `INFERD_MAX_PROMPT_CHARS` | 10000 / 8000000 | messages and text characters per request |
 | `INFERD_MAX_PROMPT_TOKENS` / `INFERD_MAX_OUTPUT_TOKENS` | 1048576 / 262144 | rendered prompt; `max_tokens` |
 | `INFERD_EVENT_QUEUE` | 8192 | engine events buffered for a client that stops reading its stream; beyond it the request is cancelled with an SSE error |
+| `INFERD_CLIENT_STALL` | 300 s (0: off) | a stream whose client has read none of its waiting events for this long is cancelled with an SSE error, freeing its engine seat; a slow client that keeps reading is not affected |
 | `INFERD_TOKCACHE_MB` | 256 | tokenizer cache, measured in retained bytes (strings, 4-byte token arrays, entries) |
 | `INFERD_MAX_CONTEXTS` | 256 | saved contexts (a create reserves its slot before it computes: concurrent creates cannot overshoot) |
 | `INFERD_MAX_CONTEXT_MB` | 1024 | estimated bytes all saved contexts retain in the front end (messages, tools, token ids) |

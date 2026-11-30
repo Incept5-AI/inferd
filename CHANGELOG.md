@@ -21,6 +21,14 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
   hundred MB) on the event loop, under the lock every other request and `/v1/cache` needs, with the engine idle.
   Frames are now handed to the transport as memoryviews (linear), and large ones are serialised in a worker thread.
 
+### Changed
+
+- Front-end dependencies: mlx 0.32.5 (was 0.32.3), mlx-vlm 0.8.1 (0.7.8; it requires mlx >= 0.32.4), transformers
+  5.24.1 (5.19.0), numpy 2.5.5, httpx 0.29.0 (tests only). The engine uses none of them for text, so served text is
+  unchanged. Image embeddings from the vision tower change in about 0.04% of values by one bf16 step (mlx); tokens and
+  M-RoPE positions are identical. The logits gate's mlx_lm references move within its tolerance (27B: cos >= 0.997,
+  same top-1) and were re-taken for this release.
+
 ### Added
 
 - `INFERD_CLIENT_STALL` (default 300 s; 0 off): a request whose client has read none of its waiting events for that
