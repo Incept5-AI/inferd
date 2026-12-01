@@ -1,4 +1,4 @@
-// 用发行版 Metal 内核验证三档选择和 8-bit KV 注意力。
+// Check selection and 8-bit KV attention at each budget against CPU references.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <algorithm>
@@ -59,7 +59,8 @@ static bool check_attention(id<MTLDevice> device, id<MTLLibrary> library, id<MTL
   [cb commit];
   [cb waitUntilCompleted];
   if (cb.status != MTLCommandBufferStatusCompleted) { NSLog(@"%@", cb.error); return false; }
-  // Q 和 K 都为零。分母是完整入选块与尾块的 token 数，V 按页表读取后的加权和可直接复算。
+  // Zero Q and K give uniform weights across the selected full blocks and the partial tail.
+  // Check the partial weighted sum and its token count separately.
   const int tail = (pos + 1) % 4;
   const int expected_count = 4 * int(groups.size()) + tail;
   int expected_sum = 0;
@@ -84,11 +85,11 @@ int main(int argc, char** argv) {
     NSURL* libraryPath = [NSURL fileURLWithPath:[NSString stringWithUTF8String:argv[1]]];
     id<MTLLibrary> library = [device newLibraryWithURL:libraryPath error:&error];
     id<MTLFunction> kernel = [library newFunctionWithName:@"qsa_select_v8"];
-    if (!kernel) { NSLog(@"QSA 内核不可用 %@", error); return 3; }
+    if (!kernel) { NSLog(@"QSA kernel unavailable: %@", error); return 3; }
     id<MTLComputePipelineState> pipe = [device newComputePipelineStateWithFunction:kernel error:&error];
     id<MTLCommandQueue> queue = [device newCommandQueue];
     if (!pipe || !queue || pipe.maxTotalThreadsPerThreadgroup < 1024) {
-      NSLog(@"不能运行 QSA 内核 %@", error);
+      NSLog(@"Could not run QSA kernel: %@", error);
       return 4;
     }
     constexpr int groups = 4096, pos = groups * 4 + 2, row = 0;
@@ -124,10 +125,10 @@ int main(int argc, char** argv) {
       if (!std::equal(expected.begin(), expected.end(), selected) ||
           !std::all_of(selected + k, selected + initial.size(), [](int v) { return v == sentinel; })) return 6;
       if (!check_attention(device, library, queue, result, expected, pos)) {
-        std::fprintf(stderr, "QSA 预算 %d 的注意力输出与 CPU 不符\n", k * 4);
+        std::fprintf(stderr, "Attention output differs from the CPU reference at QSA budget %d\n", k * 4);
         return 7;
       }
-      std::printf("QSA 预算 %d，已核对 %d 个 Metal 入选块及 8-bit KV 注意力\n", k * 4, k);
+      std::printf("QSA budget %d: checked %d selected blocks and 8-bit KV attention\n", k * 4, k);
     }
   }
 }

@@ -1,4 +1,4 @@
-// 测试 QSA 配置解析和缓存布局，无需模型权重或 GPU。
+// Test QSA configuration parsing and KV layout without model weights or a GPU.
 #include <cstdlib>
 #include <string>
 #include <sys/wait.h>

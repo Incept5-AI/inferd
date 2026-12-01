@@ -104,7 +104,7 @@ constexpr double kBig = 1e18;
   X(ANE_A8D, Correctness, Approx, Flag, 0, "", 0, 1, "ANE split: int8 activations for down too (overflows on the laptop)") \
   X(Q4_NATIVE56, Correctness, Exact, Flag, 0, "", 0, 1, "mixed-width linears: keep native 5/6 bits instead of widening to 8 (both exact)") \
   X(QSA, Correctness, ModelDefined, Flag, 1, "", 0, 1, "Flash-Next QSA sparse-attention indexer (0: every attention layer dense)") \
-  X(QSA_INDEXER_BUDGET, Correctness, Approx, Int, 0, "", 0, 8192, "Flash-Next QSA token budget (0: checkpoint; 2048/4096/8192: override)") \
+  X(QSA_INDEXER_BUDGET, Correctness, Approx, Int, 0, "", 0, 8192, "Flash-Next QSA token budget (0: checkpoint, 2048/4096/8192: override). Larger budgets allocate extra GPU scratch beyond the memory plan") \
   X(LOAD_CACHE, Ops, None, Atoi, -1, "", -1, 1, "conversion cache for converted loads (LOAD_QUANT): -1 auto (write when the estimated start-up is over LOAD_BUDGET_S; always read a complete entry), 0 never read or write, 1 always write. Bytes from the cache equal a cold conversion (results/loaders-2026-11-28)") \
   X(LOAD_CACHE_DIR, Ops, None, Str, 0, "", -kBig, kBig, "conversion cache root (default <model dir>/../.inferd-cache: the model's own volume)") \
   X(LOAD_CACHE_GIB, Ops, None, Num, 128, "", 1, 1 << 20, "conversion cache quota (GiB): least recently used entries of other checkpoints are removed to make room; a write that would not fit, or would leave under 8 GiB free on the volume, is skipped") \
