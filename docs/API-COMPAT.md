@@ -31,7 +31,8 @@ python3 engine/frontend/test_vllm_compat.py --url http://127.0.0.1:8300 [--key $
 | `/v1/embeddings`, `/pooling`, `/classify`, `/score`, `/v1/score`, `/rerank`, `/v1/rerank`, `/v2/rerank`, `/v1/audio/*`, `/v1/responses`, `/v1/images/generations`, `/v1/load_lora_adapter`, `/v1/unload_lora_adapter` | rejected: 501, code `unsupported_endpoint` |
 | any other path or method | rejected: 404 / 405 with an OpenAI-style error body (not FastAPI's `{"detail"}`) |
 
-inferd's own endpoints (`/v1/contexts`, `/v1/sessions`, `/v1/cache`) are in [CONTEXTS.md](CONTEXTS.md).
+inferd's own endpoints (`/v1/contexts`, `/v1/sessions`, `/v1/cache`) are in [CONTEXTS.md](CONTEXTS.md); `GET /v1/memory`
+(KV memory and the elastic KV lease, `metrics` scope) is in [SERVING.md](SERVING.md#elastic-kv-several-models-on-one-mac).
 
 ## Request fields (chat and completions)
 
@@ -143,6 +144,12 @@ the front end (per finished engine request, so n choices count n times): `inferd
 `inferd:generation_tokens_total`, `inferd:prefix_cache_queries_total`, `inferd:prefix_cache_hits_total`,
 `inferd:request_success_total{finished_reason}`, and the histograms `inferd:time_to_first_token_seconds` and
 `inferd:e2e_request_latency_seconds` (vLLM's buckets). Counters reset when the front end restarts.
+
+Under elastic KV only (`ELASTIC_KV`, 0.5.6; inferd's own, not vLLM's): the gauges `inferd:kv_budget_bytes` (the shared
+budget), `inferd:kv_min_bytes`, `inferd:kv_committed_bytes`, `inferd:kv_active_bytes`, `inferd:kv_cached_bytes`,
+`inferd:kv_reclaimable_bytes` (free or cold) and `inferd:kv_wanted_bytes`, and the counters `inferd:kv_grow_total`,
+`inferd:kv_reclaim_total{reason="empty"|"cold"}`, `inferd:kv_grow_denied_total` and
+`inferd:prefix_recomputed_tokens_total`.
 
 ## Probe results
 

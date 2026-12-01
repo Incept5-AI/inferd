@@ -92,7 +92,7 @@ What inferd stores on disk, and how to delete it, is in [PRIVACY.md](PRIVACY.md)
 |---|---|
 | any valid key | `/health`, `/ping`, `/version` |
 | `read` | `POST /v1/chat/completions`, `/v1/completions`, `/tokenize`, `/detokenize`; `GET /v1/models` |
-| `metrics` | `GET /metrics` |
+| `metrics` | `GET /metrics`, `GET /v1/memory` (0.5.6) |
 | `admin` | everything: also `/v1/contexts` (create, list, read, offload, delete), `/v1/sessions` (list, offload, delete), `/v1/cache`, `/v1/requests`, and any other path |
 
   A `read` key can still launch agents from a saved context and name a `session` in its requests (that is how agents

@@ -183,6 +183,13 @@ on the 27B at 8k-32k it adds ~0.006 nats of KL against mlx_lm (8-bit KV: ~0.0014
 first token from 35 s to 4 s, all resident; 4 November 2026). A request whose context does not fit waits; when
 the pool runs dry mid-turn the newest sequence is preempted and resumes from its cached prefix (RAM or SSD).
 
+**Elastic KV** (opt-in since 0.5.6, `ELASTIC_KV=1` or `run.sh start --kv-min / --kv-max / --kv-shared`): for several
+models on one Mac. The pool grows and gives back extents of 16,384 tokens inside one KV budget the engines share
+(`KV_SHARED_GIB`; default the GPU budget less every engine's fixed memory and the headroom), from `KV_MIN_GIB` up to
+`KV_MAX_GIB`. Another engine's want is met from free extents first, then from extents of cached prefixes untouched
+for `ELASTIC_COLD_S` (30 s), evicted to the SSD tier when it is on. `GET /v1/memory` shows the lease and the reasons
+for each grow and reclaim. See [docs/SERVING.md](../docs/SERVING.md#elastic-kv-several-models-on-one-mac).
+
 ## What is different here
 
 - **Agent-first scheduling.** Every admitted agent decodes in the same step (no lane cap), so time to first token
@@ -220,6 +227,8 @@ The full comparison is in [docs/RESULTS.md](../docs/RESULTS.md).
   (up to `SPILL_GIB`, 64–96 GiB under `run.sh start`) in `~/Library/Caches/inferd/spill-<port>` or `SPILL_DIR`.
   `./run.sh clean [port]` deletes that port's tier (`<dir>/inferd-spill` and its lock, in the directory the last start
   used) and refuses while a server runs on the port.
+- Elastic KV (`ELASTIC_KV`) is for the Qwen3.8 / 3.5 / 3.6 server (`inferd`) only; the GLM, DeepSeek, Hy4 and
+  Inkling servers keep fixed pools. A model without an SSD tier (Flash-Next) recomputes the prefixes it gave back.
 
 ## Tuning knobs (environment)
 

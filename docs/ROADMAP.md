@@ -225,6 +225,8 @@ measured faster single-stream), fewer dispatches (a decode step is ~1,250 dispat
 - **Evidence:** the 2026-11-01 correction in "0.1.1: speculative sampling". Splash averages 25.0 GiB wired on the M6
   against our 22.0. Its elastic KV takes the whole budget, while ours is a hand-sized 3 GiB beside worst-case scratch.
 - **Payoff:** about 10–30% more resident context on the M6 (an estimate), so fewer SSD swaps. **Difficulty:** M.
+- **Status:** opt-in in 0.5.6 (`ELASTIC_KV`, issue #24), built first for several models sharing one Mac. Open: an SSD
+  tier for Flash-Next, a cost-aware choice of which engine gives back, and a sooner first reclaim.
 
 ## P1: features
 

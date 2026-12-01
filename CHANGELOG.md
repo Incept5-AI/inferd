@@ -13,6 +13,31 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 
 ## [Unreleased]
 
+Engine: elastic KV (#24), opt-in. With it off (the default) the engine plans and serves exactly as 0.5.5: every kernel
+and the metallib are unchanged, and served text is identical to 0.5.5's.
+
+### Added
+
+- **Elastic KV (opt-in, #24): several models on one Mac share one KV budget.** With `ELASTIC_KV=1` (or any of
+  `run.sh start --kv-min / --kv-max / --kv-shared`), the KV pool is a fixed virtual block space whose memory is mapped
+  in extents of 512 blocks (16,384 tokens) as it grows and unmapped as it shrinks, inside a budget the engines on the
+  Mac share through a ledger file (`~/.inferd/kv-budget.json`, `KV_LEDGER`). An engine grows before it evicts its own
+  cache, and gives back what another engine asks for: entirely free extents first, then cold ones (untouched for
+  `ELASTIC_COLD_S`, 30 s) that hold only cached prefixes, which are evicted (to the SSD tier when it is on). Blocks of
+  running sequences, pinned contexts and waiting requests' resume points are never taken, and no engine goes below
+  its minimum. An idle engine still answers through a broker thread. Kernels and indexing are unchanged; on the
+  issue's own test (Flash-Next and the 27B + DFlash2 on one M5 Ultra, 8 GiB shared against 4 + 4 GiB fixed), the
+  27B's follow-ups went from 4.7 s to 0.3 s median time to first token, with the same answers. The Qwen3.8 / 3.5 /
+  3.6 engine (`inferd`) only; the GLM, DeepSeek, Hy4 and Inkling servers keep fixed pools. Needs macOS 26.4+.
+- `GET /v1/memory` (`metrics` scope): this engine's KV blocks and, under elastic KV, its lease (minimum, maximum,
+  committed, active, cached, free, cold, wanted), counters, the last 32 grow / reclaim events with reasons, and the
+  shared ledger as last read. Under elastic KV `/metrics` adds `inferd:kv_budget_bytes`, `kv_min_bytes`,
+  `kv_committed_bytes`, `kv_active_bytes`, `kv_cached_bytes`, `kv_reclaimable_bytes`, `kv_wanted_bytes`,
+  `kv_grow_total`, `kv_reclaim_total{reason}`, `kv_grow_denied_total` and `prefix_recomputed_tokens_total`.
+- Knobs: `ELASTIC_KV`, `KV_MIN_GIB`, `KV_MAX_GIB`, `KV_SHARED_GIB`, `KV_LEDGER`, `ELASTIC_EXTENT`, `ELASTIC_PAGE_KB`,
+  `ELASTIC_TICK_MS`, `ELASTIC_GROW_MS`, `ELASTIC_SHRINK_PER_STEP`, `ELASTIC_COLD_S`, `ELASTIC_START_WAIT_S`
+  ([KNOBS.md](engine/docs/KNOBS.md)).
+
 ## [0.5.5] - 2026-11-30
 
 Engine: one scheduler fix (the `MID_SNAP` abort below); every kernel and the metallib are byte-identical to 0.5.4, and

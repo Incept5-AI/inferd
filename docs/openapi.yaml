@@ -10,13 +10,13 @@ info:
     - vLLM-compatible extras: `/tokenize`, `/detokenize`, `/health`, `/ping`, `/version`, `/metrics`, and vLLM's
       extra request fields. Field-by-field status: [docs/API-COMPAT.md](https://github.com/Incept5-AI/inferd/blob/main/docs/API-COMPAT.md).
     - inferd extensions: saved agent contexts (`/v1/contexts`), sessions (`/v1/sessions`), cache statistics
-      (`/v1/cache`) and the per-request `inferd` block. Guide: [docs/CONTEXTS.md](https://github.com/Incept5-AI/inferd/blob/main/docs/CONTEXTS.md).
+      (`/v1/cache`), KV memory (`/v1/memory`) and the per-request `inferd` block. Guide: [docs/CONTEXTS.md](https://github.com/Incept5-AI/inferd/blob/main/docs/CONTEXTS.md).
 
     **Authentication.** The server listens on 127.0.0.1 by default and then needs no key. With `INFERD_API_KEY` or
     `INFERD_API_KEYS_FILE` set, every endpoint (including `/health`) requires `Authorization: Bearer <key>`. A key of
     16+ characters is required whenever the server binds to a non-loopback address. `INFERD_API_KEY` has full access.
     Keys from `INFERD_API_KEYS_FILE` (0.5.4) carry scopes: any key reaches `/health`, `/ping` and `/version`; `read`
-    reaches completions, `/tokenize`, `/detokenize` and `/v1/models`; `metrics` reaches `/metrics`; `admin` reaches
+    reaches completions, `/tokenize`, `/detokenize` and `/v1/models`; `metrics` reaches `/metrics` and `/v1/memory`; `admin` reaches
     everything, including contexts, sessions, `/v1/cache` and `/v1/requests`. A missing scope answers 403
     `insufficient_scope`. Keys authenticate and limit; they do
     not isolate agents from each other ([SECURITY.md](https://github.com/Incept5-AI/inferd/blob/main/SECURITY.md#credentials)).
@@ -453,6 +453,32 @@ paths:
               schema: {$ref: '#/components/schemas/CacheStats'}
         '401': {$ref: '#/components/responses/Unauthorized'}
 
+  /v1/memory:
+    get:
+      tags: [Operations]
+      operationId: getMemory
+      summary: KV memory of this engine and, under elastic KV, its lease and the shared budget (0.5.6)
+      description: "`metrics` scope. `kv`: `blocks`, `free_blocks`, `running_blocks`, `cached_only_blocks`,
+        `pinned_blocks`, `block_mib`, `waiting`, `running`, `preempted`. With `ELASTIC_KV` (`elastic: true`), `lease`:
+        `min_gib`, `max_gib`, `committed_gib`, `active_gib`, `cached_gib`, `free_gib`, `cold_gib`, `want_gib`,
+        `reason`, the grow / reclaim counters, `events` (the last 32, with reasons) and `shared` (the ledger as last
+        read: the budget and every engine's holdings)."
+      responses:
+        '200':
+          description: KV memory.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [object, model, elastic, kv]
+                properties:
+                  object: {const: memory}
+                  model: {type: string}
+                  elastic: {type: boolean}
+                  kv: {type: object}
+                  lease: {type: object}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+
   /v1/requests:
     get:
       tags: [Agent contexts]
@@ -643,7 +669,7 @@ components:
         `INFERD_API_KEY` (full access) or a key from `INFERD_API_KEYS_FILE` with scopes `read`, `metrics` or `admin`
         (0.5.4). Required on every endpoint when any key is configured; required off loopback. Any key reaches
         `/health`, `/ping` and `/version`; `read` reaches `/v1/chat/completions`, `/v1/completions`, `/tokenize`,
-        `/detokenize` and `/v1/models`; `metrics` reaches `/metrics`; everything else needs `admin`.
+        `/detokenize` and `/v1/models`; `metrics` reaches `/metrics` and `/v1/memory`; everything else needs `admin`.
 
   parameters:
     XRequestId:

@@ -45,6 +45,34 @@ the next prefix match, checksummed. On a Mac with less than 256 GB, `run.sh star
 (`~/Library/Caches/inferd/spill-<port>`; `--spill <dir>|off`); the tier survives restarts on purpose, so agents come
 back to warm contexts. `run.sh clean PORT` deletes it.
 
+## Elastic KV: several models on one Mac
+
+Opt-in since 0.5.6 (`ELASTIC_KV=1`; issue #24). Without it, each engine's KV pool is fixed at start and planned
+against the whole GPU budget, so two resident models need an explicit `--kv` on both, and memory one model leaves
+unused cannot help the other. With it, the pool is a fixed virtual block space whose memory is mapped in extents of
+512 blocks (16,384 tokens) as the engine needs it, inside one KV budget that every elastic engine on the Mac shares
+through a ledger file (`~/.inferd/kv-budget.json`, or `KV_LEDGER`):
+
+- An engine grows from the shared budget before it evicts its own cache (about 1 ms a GiB), and asks the others when
+  the budget is spent.
+- An engine asked for room gives back entirely free extents first, then cold ones: extents untouched for
+  `ELASTIC_COLD_S` (30 s) whose blocks are all cached prefixes. Those prefixes are evicted, to the SSD tier when it is
+  on, so a later turn restores them from disk instead of recomputing. Blocks of running sequences, pinned contexts and
+  waiting requests' resume points are never taken, and no engine goes below its minimum.
+- An idle engine still gives back: a broker thread answers for it.
+
+```bash
+./run.sh start --model flash-next --port 8300 --kv-min 2 --kv-shared 8
+./run.sh start --model 27b        --port 8301 --kv-min 2 --kv-shared 8
+curl -s localhost:8301/v1/memory      # this engine's lease, its last grow / reclaim events, every engine's holdings
+```
+
+A starting engine registers the memory its weights will take before it loads them, so the others stop growing into
+that room, and it waits up to `ELASTIC_START_WAIT_S` (60 s) for them to give back its minimum. A lower
+`ELASTIC_COLD_S` makes the first reclaim sooner, at the cost of the donor's cached prefixes. Elastic KV covers the
+Qwen3.8 / 3.5 / 3.6 engine; the GLM, DeepSeek, Hy4 and Inkling servers keep fixed pools beside it. Gauges and counters
+are on `/metrics` ([API-COMPAT.md](API-COMPAT.md#metrics-get-metrics)).
+
 ## Saved contexts
 
 `/v1/contexts` saves and pins a context (a long document, a code base, an agent's instructions) once, then launches any
