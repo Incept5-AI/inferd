@@ -13,6 +13,8 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 
 ## [Unreleased]
 
+## [0.5.6] - 2026-12-01
+
 Engine: elastic KV (#24), opt-in. With it off (the default) the engine plans and serves exactly as 0.5.5: every kernel
 and the metallib are unchanged, and served text is identical to 0.5.5's.
 
@@ -350,7 +352,8 @@ First public release. Earlier versions were not published.
   agents' contexts exceed the KV pool), 8-bit KV by default, reworked verify attention, a self-tuning draft block, KV
   blocks allocated in aligned groups of 4, two attention threadgroups per GPU core for one long sequence.
 
-[Unreleased]: https://github.com/Incept5-AI/inferd/compare/v0.5.5...HEAD
+[Unreleased]: https://github.com/Incept5-AI/inferd/compare/v0.5.6...HEAD
+[0.5.6]: https://github.com/Incept5-AI/inferd/releases/tag/v0.5.6
 [0.5.5]: https://github.com/Incept5-AI/inferd/releases/tag/v0.5.5
 [0.5.4]: https://github.com/Incept5-AI/inferd/releases/tag/v0.5.4
 [0.5.3]: https://github.com/Incept5-AI/inferd/releases/tag/v0.5.3
