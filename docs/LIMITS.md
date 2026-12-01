@@ -3,7 +3,7 @@
 **Everywhere**
 - One model per server process. Run one server per model (different ports).
 - Trust model: a single trusted local user. The front end binds to loopback by default; anything else requires
-  `INFERD_API_KEY`. See [SECURITY.md](../SECURITY.md).
+  `INFERD_API_KEY` or `INFERD_API_KEYS_FILE`. See [SECURITY.md](../SECURITY.md).
 - Not served (a clean 501): the Responses API, LoRA adapters, audio transcription / speech, reranking and scoring.
   Embeddings are served on the Spark (`run_emb.sh`), not on the Mac.
 - For a single user on short contexts, some engines are faster; inferd's lead is where many agents share a machine.

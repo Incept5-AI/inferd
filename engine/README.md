@@ -115,6 +115,8 @@ recently by someone else.
 - `INFERD_API_KEY=<secret>`: every endpoint (`/health` included) requires `Authorization: Bearer <secret>`. It is
   **required** (the front end refuses to start without one of 16+ characters) when `--host` (`INFERD_HOST=` for `run.sh`)
   is not a loopback address. One key is one tenant: it keeps other hosts out, it does not isolate agents.
+- `INFERD_API_KEYS_FILE=<file>` (0.5.4): scoped keys (`read`, `metrics`, `admin`), revocable without a restart, with a
+  per-key audit log ([SECURITY.md](../SECURITY.md#credentials)).
 - The engine socket lives in an owner-only directory (`$TMPDIR/inferd-<uid>`, mode 700; `INFERD_RUN_DIR`), the
   socket itself is mode 600, and `run.sh` refuses a stale path that is not a socket owned by you. The front end
   refuses to connect to a socket that is not yours.
@@ -135,6 +137,7 @@ an OpenAI-style error (`max_tokens: 0`, non-finite numbers, wrong types, a sessi
 | `INFERD_MAX_MESSAGES` / `INFERD_MAX_PROMPT_CHARS` | 10000 / 8000000 | messages and text characters per request |
 | `INFERD_MAX_PROMPT_TOKENS` / `INFERD_MAX_OUTPUT_TOKENS` | 1048576 / 262144 | rendered prompt; `max_tokens` |
 | `INFERD_EVENT_QUEUE` | 8192 | engine events buffered for a client that stops reading its stream; beyond it the request is cancelled with an SSE error |
+| `INFERD_CLIENT_STALL` | 300 s (0: off) | a stream whose client has read none of its waiting events for this long is cancelled with an SSE error, freeing its engine seat; a slow client that keeps reading is not affected |
 | `INFERD_TOKCACHE_MB` | 256 | tokenizer cache, measured in retained bytes (strings, 4-byte token arrays, entries) |
 | `INFERD_MAX_CONTEXTS` | 256 | saved contexts (a create reserves its slot before it computes: concurrent creates cannot overshoot) |
 | `INFERD_MAX_CONTEXT_MB` | 1024 | estimated bytes all saved contexts retain in the front end (messages, tools, token ids) |

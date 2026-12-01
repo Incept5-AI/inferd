@@ -436,11 +436,51 @@ static int async_tight(bool async, unsigned long long& waits, unsigned long long
   return ok;
 }
 
+
+// ---- MID_SNAP=2 step cap (30 Nov 2026: Mac Studio, 27B + DFlash2, --agents 4, abort in Qwen35::fill_mid_snaps) ----
+// A short prompt (77 tokens, prompt-end point at 32) planned before a long one: MID_SNAP=2 ran the short prompt on to its
+// end (77 rows) but short_left had counted only its 32-row chunk, went negative, and the long prompt was then given MORE
+// than the remaining budget. The step exceeded the model's capacity (2,138 rows on a 2,112-row 27B) and the armed point
+// failed the backend's re-check (T <= max_tokens): abort(). Here: no step may exceed step_tokens + decoders' rows, and no
+// point may be armed in a step over the capacity (the stub checks both, as Qwen35 does).
+static void midsnap_step_cap() {
+  setenv("MID_SNAP", "2", 1);
+  const int step = 2048, n = 4;
+  ScriptModel m(n + 8, 4096, n);
+  m.t_cap = step + n * kMaxBlock;  // as tools/server.mm sizes Qwen35 (PREFILL_STEP 0)
+  StubBackend be;
+  Scheduler sc(m, be, n, step);
+  g_scripts.clear();
+  std::vector<int> s1, s2, s3;
+  extend(s1, 1, 4000), extend(s2, 2, 8000), extend(s3, 3, 4000);
+  g_scripts[1] = s1, g_scripts[2] = s2, g_scripts[3] = s3;
+  // A long prompt (3,000 tokens) and two short ones (77 tokens: prompt-end point 32). The short ones plan first (in the
+  // crash, a re-queued long prompt sat behind them; here priority). Before the fix: one step of 77 + 77 + 1,984 = 2,138.
+  std::vector<int> p1(s1.begin(), s1.begin() + 77), p2(s2.begin(), s2.begin() + 3000), p3(s3.begin(), s3.begin() + 77);
+  Request a = req(1, p1), b = req(2, p2), c = req(3, p3);
+  a.max_tokens = b.max_tokens = c.max_tokens = 8;
+  a.priority = c.priority = 1;
+  int done = 0;
+  sc.emit = [&](const Event& e) { if (e.done) done++; };
+  sc.submit(b);
+  sc.submit(a), sc.submit(c);
+  run_to_idle(sc, m, "midsnap step cap");
+  CHECK(m.err.empty(), "MID_SNAP=2 step cap: %s", m.err.c_str());
+  CHECK(m.t_max <= step + n, "MID_SNAP=2 step cap: a step of %d rows (prefill budget %d + %d decoders at most)", m.t_max, step, n);
+  CHECK(done == 3, "MID_SNAP=2 step cap: %d of 3 requests finished", done);
+  CHECK(m.n_mid > 0, "MID_SNAP=2 step cap: no mid-step snapshot written (the scenario no longer reaches the run-on)");
+  printf("  MID_SNAP=2 step cap: largest step %d rows (capacity %d), %llu mid-step snapshots, %llu dropped\n", m.t_max, m.t_cap,
+         (unsigned long long)m.n_mid, (unsigned long long)sc.stat_ms_dropped);
+  unsetenv("MID_SNAP");
+}
+
 int main() {
   // Only the knobs this test sets: the rest at their registry defaults.
   for (const char* k : {"SNAP_KEEP_GAP", "SNAP_KEEP_PE", "SNAP_KEEP_LIVE", "SNAP_TAIL", "SNAP_REDUNDANT", "SNAP_GEN", "SNAP_GEN_FORCE", "SNAP_BRANCH_MIN",
                         "MID_SNAP", "FANOUT_MIN", "PREFIX_ANY", "INFERD_DEBUG", "SPILL_DIR", "EVICT_BATCH", "ADMIT_RESERVE"})
     unsetenv(k);
+
+  midsnap_step_cap();  // the MID_SNAP=2 run-on must not push a step past the model's capacity
 
   // SPILL_ASYNC on a tight pool (m6 lane 28 Nov): every turn finishes, async as sync; the async run had to wait.
   {

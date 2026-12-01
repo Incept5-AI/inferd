@@ -13,6 +13,62 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 
 ## [Unreleased]
 
+## [0.5.5] - 2026-11-30
+
+Engine: one scheduler fix (the `MID_SNAP` abort below); every kernel and the metallib are byte-identical to 0.5.4, and
+served text is identical to 0.5.4's (27B + DFlash2 and Inkling, greedy). Front end: the #13 stall fix,
+`INFERD_CLIENT_STALL`, and the dependency updates. The DGX Spark front end is unchanged and stays at 0.5.0.
+
+### Fixed
+
+- An engine abort (`mid-step snapshot: unsupported`, then every open request 503 "engine disconnected") on a busy
+  small KV pool: with the default `MID_SNAP=2`, a short prompt run on to its end inside a step could leave the next
+  long prompt more than the step's budget, so the step exceeded the model's capacity (seen as 2,138 rows on a
+  2,112-row 27B + DFlash2 with `--agents 4`) and the snapshot check aborted. In 0.5.3 and 0.5.4. Steps now stay within
+  the budget, and a planned mid-step snapshot the model refuses is dropped with a log line instead of aborting.
+- Large requests no longer stall the front end (#13). A request carrying image rows (base64 `embeds`, hundreds of
+  MB for a long screenshot history) was copied over and over while it was written to the engine socket, when the
+  socket still held an earlier write: the cost grew with the square of the size (18 s at 128 MiB, minutes at a few
+  hundred MB) on the event loop, under the lock every other request and `/v1/cache` needs, with the engine idle.
+  Frames are now handed to the transport as memoryviews (linear), and large ones are serialised in a worker thread.
+
+### Changed
+
+- Front-end dependencies: fastapi 0.165.0 (was 0.143.0; Starlette stays 1.10.0, and the new request-body limit is off by default, so `INFERD_MAX_BODY_MB` still decides), mlx 0.32.5 (was 0.32.3), mlx-vlm 0.8.1 (0.7.8; it requires mlx >= 0.32.4), transformers
+  5.24.1 (5.19.0), numpy 2.5.5, httpx 0.29.0 (tests only). The engine uses none of them for text, so served text is
+  unchanged. Image embeddings from the vision tower change in about 0.04% of values by one bf16 step (mlx); tokens and
+  M-RoPE positions are identical. The logits gate's mlx_lm references move within its tolerance (27B: cos >= 0.997,
+  same top-1) and were re-taken for this release.
+
+### Added
+
+- `INFERD_CLIENT_STALL` (default 300 s; 0 off): a request whose client has read none of its waiting events for that
+  long is cancelled and frees its engine seat, instead of generating until `max_tokens` or `INFERD_EVENT_QUEUE`
+  unread events. A slow client that keeps reading is not affected.
+
+## [0.5.4] - 2026-11-30
+
+Front end and docs only: every engine binary and metallib is byte-identical to 0.5.3, and served replies are
+unchanged. The DGX Spark front end is unchanged (one key) and stays at 0.5.0.
+
+### Added
+
+- Scoped API keys: `INFERD_API_KEYS_FILE` names a file of keys (`<id> <scopes> <secret>`, mode 600) with scopes
+  `read` (completions, tokenize, models), `metrics` and `admin` (contexts, sessions, cache, requests: everything).
+  A missing scope answers 403 `insufficient_scope`. The file is reloaded when it changes (checked at most once a
+  second) and on SIGHUP, so keys are added, rotated and revoked without a restart; a file that stops parsing revokes
+  its keys until fixed. `INFERD_API_KEY` keeps working unchanged as a full-access key. `run.sh` health-checks with
+  the first key in the file when `INFERD_API_KEY` is unset.
+- Audit log: one JSON line per request with the key id (never the secret), method, path, status, duration, client
+  and `X-Request-Id`. On by default with a keys file (the serve log); `INFERD_AUDIT_LOG=<file>|1|0`.
+- Cursor paging for `GET /v1/contexts` and the new `GET /v1/sessions`: `limit` (1 to 10,000) and `after` (the
+  previous page's `last_id`); replies carry `has_more`, `first_id` and `last_id`. Without `limit` a list is returned
+  whole, as before.
+
+### Changed
+
+- `GET /v1/contexts` lists contexts in id order (was creation order).
+
 ### Docs
 
 - `SECURITY.md`: prompt injection in agent and tool use (where untrusted content enters, what inferd enforces and
@@ -269,7 +325,9 @@ First public release. Earlier versions were not published.
   agents' contexts exceed the KV pool), 8-bit KV by default, reworked verify attention, a self-tuning draft block, KV
   blocks allocated in aligned groups of 4, two attention threadgroups per GPU core for one long sequence.
 
-[Unreleased]: https://github.com/Incept5-AI/inferd/compare/v0.5.3...HEAD
+[Unreleased]: https://github.com/Incept5-AI/inferd/compare/v0.5.5...HEAD
+[0.5.5]: https://github.com/Incept5-AI/inferd/releases/tag/v0.5.5
+[0.5.4]: https://github.com/Incept5-AI/inferd/releases/tag/v0.5.4
 [0.5.3]: https://github.com/Incept5-AI/inferd/releases/tag/v0.5.3
 [0.5.2]: https://github.com/Incept5-AI/inferd/releases/tag/v0.5.2
 [0.5.1]: https://github.com/Incept5-AI/inferd/releases/tag/v0.5.1

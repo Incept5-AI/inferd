@@ -4,7 +4,7 @@
 # temporary model directory stand in for the checkpoint) and drives it through its ASGI stack (Guard + FastAPI) with
 # httpx, against a fake inferd that speaks the JSON-lines protocol into the real Engine.pump. No engine, no model.
 #   python3 frontend/test_hardening.py      (needs fastapi, httpx, jinja2: the front end's environment)
-import asyncio, json, os, random, socket, subprocess, sys, tempfile, types, unittest
+import asyncio, json, os, random, socket, subprocess, sys, tempfile, time, types, unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -65,10 +65,12 @@ class FakeInferd:
         self.drain_gate = None  # asyncio.Event: Writer.drain blocks on it
         self.tokens = [ord(c) for c in "hello"]
         self.closing = False
+        self.written_types = []
 
     # StreamWriter surface
     def write(self, data):
-        for line in data.decode().splitlines():
+        self.written_types.append(type(data))
+        for line in bytes(data).decode().splitlines():
             m = json.loads(line)
             self.ops.append(m)
             asyncio.get_running_loop().create_task(self.handle(m))
@@ -1336,6 +1338,79 @@ class RequestStages(unittest.TestCase):  # issue #13: GET /v1/requests shows whe
         run(main())
 
 
+class EngineFrames(unittest.TestCase):  # issue #13: a large frame (image embeds) must not cost S^2 on the event loop
+    def test_frames_are_memoryviews(self):
+        async def main():
+            eng, fake = fresh()
+            q = await eng.submit(1, {"tokens": [1, 2], "embeds": "QUJD"})
+            await eng.cancel(1)
+            await settle()
+            return fake.written_types
+        types_ = run(main())
+        self.assertTrue(types_ and all(t is memoryview for t in types_), types_)
+
+    def test_large_frame_behind_a_pending_write(self):
+        # Real Unix socket (macOS: ~8 KiB per send). The earlier write still in the transport makes asyncio queue the
+        # frame as the caller's object; as bytes, 96 MiB took 10.5 s of memmove (quadratic; M6), as a memoryview ~0.1 s.
+        mib = 96
+        a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        got = []
+
+        def drain():
+            n = 0
+            while chunk := b.recv(1 << 20):
+                n += chunk.count(b"\n")
+                if n == 2:
+                    break
+            got.append(n)
+        import threading
+        th = threading.Thread(target=drain)
+        th.start()
+
+        async def main():
+            eng = S.Engine()
+            _, eng.writer = await asyncio.open_unix_connection(sock=a)
+            eng.writer.write(b"x" * (64 << 10) + b"\n")  # an earlier frame, not yet sent
+            t = time.perf_counter()
+            q = await eng.submit(2, {"tokens": [1], "embeds": "A" * (mib << 20)})
+            while eng.writer.transport.get_write_buffer_size():
+                await asyncio.sleep(0.001)
+            dt = time.perf_counter() - t
+            eng.writer.close()
+            return dt
+        dt = run(main())
+        th.join(10)
+        b.close()
+        self.assertEqual(got, [2])
+        self.assertLess(dt, 5.0, f"{mib} MiB frame took {dt:.1f} s")
+
+    def test_stalled_reader_cancelled_slow_reader_kept(self):
+        S.LIM.client_stall = 0.3
+
+        async def main():
+            eng, fake = fresh()
+            stalled = await eng.submit(3, {"tokens": [1]})
+            slow = await eng.submit(4, {"tokens": [1]})
+            for i in range(12):  # 0.6 s of events; the slow reader takes one every 0.05 s, the stalled one none
+                fake.send({"id": 3, "t": [i]})
+                fake.send({"id": 4, "t": [i]})
+                await asyncio.sleep(0.05)
+                if not slow.empty():
+                    slow.get_nowait()
+            await settle()
+            return eng, fake, stalled, slow
+        try:
+            eng, fake, stalled, slow = run(main())
+        finally:
+            S.LIM.client_stall = 300.0
+        ev = stalled.get_nowait()
+        self.assertTrue(ev["done"].startswith("error: client too slow (no event read"), ev)
+        self.assertIn(3, fake.cancelled)
+        self.assertNotIn(4, fake.cancelled)
+        self.assertNotIn(3, eng.fed)
+        self.assertIn(4, eng.queues)
+
+
 class InboxOverload(unittest.TestCase):  # the engine's full inbox: 503 + Retry-After (was 500), streamed: error code
     def test_overloaded(self):
         msg = "error: overloaded: the engine's request inbox is full (INFERD_INBOX_MIB)"
@@ -1356,6 +1431,197 @@ class InboxOverload(unittest.TestCase):  # the engine's full inbox: 503 + Retry-
         r = run(main(True))
         ev = [json.loads(l[6:]) for l in r.text.splitlines() if l.startswith("data: {")]
         self.assertEqual(ev[-1]["error"]["code"], "server_overloaded")
+
+
+
+# ------------------------------------------------------------------------------------------------ 0.5.4 scoped keys
+READ_K, MET_K, ADM_K, DEF_K = "r" * 20 + "1", "m" * 20 + "2", "a" * 20 + "3", "d" * 32
+
+
+def keys_file(text, mode=0o600):
+    d = tempfile.mkdtemp()
+    path = os.path.join(d, "keys")
+    with open(path, "w") as f:
+        f.write(text)
+    os.chmod(path, mode)
+    return path
+
+
+KEYS_TEXT = f"""# id scopes secret
+agent-1 read {READ_K}
+prom metrics {MET_K}
+ops admin {ADM_K}
+"""
+
+
+class ScopedKeys(unittest.TestCase):
+    def setUp(self):
+        self.keys = S.Keys(keys_file(KEYS_TEXT))
+        self.keys.reload("loaded")
+        S.KEYS, S.API_KEY = self.keys, DEF_K
+
+    def tearDown(self):
+        S.KEYS, S.API_KEY, S.AUDIT = None, None, None
+
+    async def matrix(self, c):
+        calls = [("GET", "/health"), ("GET", "/v1/models"), ("POST", "/v1/chat/completions"), ("POST", "/tokenize"),
+                 ("GET", "/metrics"), ("GET", "/v1/contexts"), ("GET", "/v1/sessions"), ("GET", "/v1/cache"),
+                 ("GET", "/v1/requests"), ("DELETE", "/v1/sessions/x"), ("POST", "/v1/contexts")]
+        out = {}
+        for name, k in (("none", None), ("read", READ_K), ("metrics", MET_K), ("admin", ADM_K), ("default", DEF_K)):
+            h = {"authorization": "Bearer " + k} if k else {}
+            row = []
+            for m, p in calls:
+                body = {"/v1/chat/completions": CHAT, "/tokenize": {"prompt": "hi"},
+                        "/v1/contexts": {"name": "c1", "system": "s"}}.get(p)
+                r = await c.request(m, p, headers=h, json=body)
+                row.append(r.status_code)
+                if r.status_code == 403:
+                    self.assertEqual(r.json()["error"]["code"], "insufficient_scope")
+            out[name] = row
+        return out
+
+    def test_scope_matrix(self):
+        async def main():
+            fresh()
+            async with client() as c:
+                return await self.matrix(c)
+        m = run(main())
+        self.assertEqual(m["none"], [401] * 11)
+        self.assertEqual(m["read"], [200, 200, 200, 200] + [403] * 7)
+        self.assertEqual(m["metrics"], [200, 403, 403, 403, 200] + [403] * 6)
+        self.assertEqual(m["admin"], [200] * 11)
+        self.assertEqual(m["default"], [200] * 11)  # INFERD_API_KEY: full access, as before 0.5.4
+
+    def test_read_key_launches_from_context_and_names_sessions(self):
+        async def main():
+            fresh()
+            async with client() as c:
+                a = {"authorization": "Bearer " + ADM_K}
+                self.assertEqual((await c.post("/v1/contexts", headers=a, json={"name": "kb", "system": "s"})).status_code, 200)
+                r = await c.post("/v1/chat/completions", headers={"authorization": "Bearer " + READ_K},
+                                 json={**CHAT, "inferd": {"context": "kb", "session": "agent-1"}})
+                return r.status_code
+        self.assertEqual(run(main()), 200)
+
+    def test_revoke_without_restart(self):
+        async def main(k):
+            fresh()
+            async with client() as c:
+                return (await c.get("/v1/models", headers={"authorization": "Bearer " + k})).status_code
+        self.assertEqual(run(main(READ_K)), 200)
+        with open(self.keys.path, "w") as f:  # the read key's line deleted
+            f.write(KEYS_TEXT.replace(f"agent-1 read {READ_K}\n", ""))
+        self.keys.checked = 0.0  # the once-a-second stat check is due
+        self.assertEqual(run(main(READ_K)), 401)
+        self.assertEqual(run(main(ADM_K)), 200)
+
+    def test_sighup_reload_and_fail_closed(self):
+        with open(self.keys.path, "w") as f:
+            f.write("ops admin short\n")  # invalid: every key in the file is refused
+        self.keys.reload("reloaded (SIGHUP)")
+        self.assertIn("16+", self.keys.error)
+
+        async def main(k):
+            fresh()
+            async with client() as c:
+                return (await c.get("/v1/contexts", headers={"authorization": "Bearer " + k})).status_code
+        self.assertEqual(run(main(ADM_K)), 401)
+        self.assertEqual(run(main(DEF_K)), 200)  # INFERD_API_KEY is unaffected
+        with open(self.keys.path, "w") as f:
+            f.write(KEYS_TEXT)
+        self.keys.reload("reloaded (SIGHUP)")
+        self.assertIsNone(self.keys.error)
+        self.assertEqual(run(main(ADM_K)), 200)
+
+    def test_file_checks(self):
+        for text, mode, want in ((KEYS_TEXT, 0o644, "chmod 600"), ("a read\n", 0o600, "expected"),
+                                 (f"a write {READ_K}\n", 0o600, "scopes"), (f"default read {READ_K}\n", 0o600, "key id"),
+                                 (f"a read {READ_K}\nb admin {READ_K}\n", 0o600, "duplicate"),
+                                 (f"a read {DEF_K}\n", 0o600, "duplicate")):
+            with self.assertRaises(ValueError) as cm:
+                S.Keys(keys_file(text, mode)).parse()
+            self.assertIn(want, str(cm.exception))
+        k = S.Keys(keys_file(f"# c\n\n  x.y:z read,metrics {READ_K}  \n"))
+        self.assertEqual([(i, sorted(sc)) for _, i, sc in k.parse()], [("x.y:z", ["metrics", "read"])])
+
+    def test_audit_log_has_key_id_never_secret(self):
+        import io
+        S.AUDIT = io.StringIO()
+
+        async def main():
+            fresh()
+            async with client() as c:
+                await c.get("/v1/models", headers={"authorization": "Bearer " + READ_K, "x-request-id": "req-9"})
+                await c.get("/v1/cache", headers={"authorization": "Bearer " + READ_K})
+                await c.get("/v1/models", headers={"authorization": "Bearer wrong-wrong-wrong-wrong"})
+        run(main())
+        lines = [json.loads(l) for l in S.AUDIT.getvalue().splitlines()]
+        self.assertEqual([(l["key"], l["path"], l["status"]) for l in lines],
+                         [("agent-1", "/v1/models", 200), ("agent-1", "/v1/cache", 403), (None, "/v1/models", 401)])
+        self.assertEqual(lines[0]["request_id"], "req-9")
+        self.assertNotIn(READ_K, S.AUDIT.getvalue())
+        self.assertNotIn("wrong-wrong", S.AUDIT.getvalue())
+
+    def test_startup(self):
+        env = {k: v for k, v in os.environ.items() if k not in ("INFERD_API_KEY", "INFERD_API_KEYS_FILE")}
+        cmd = [sys.executable, os.path.join(HERE, "serve.py"), "--model", "/nonexistent", "--host", "0.0.0.0"]
+        p = subprocess.run(cmd, capture_output=True, text=True, env={**env, "INFERD_API_KEYS_FILE": self.keys.path},
+                           timeout=120)
+        self.assertNotIn("is not loopback", p.stderr)  # a keys file with keys is enough off loopback
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=120,
+                           env={**env, "INFERD_API_KEYS_FILE": keys_file(KEYS_TEXT, 0o640)})
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("INFERD_API_KEYS_FILE", p.stderr)
+
+
+# ------------------------------------------------------------------------------------------------ 0.5.4 list paging
+class ListPaging(unittest.TestCase):
+    def test_contexts(self):
+        async def main():
+            fresh()
+            async with client() as c:
+                for n in ("e", "a", "d", "b", "c"):
+                    self.assertEqual((await c.post("/v1/contexts", json={"name": n, "system": "s"})).status_code, 200)
+                full = (await c.get("/v1/contexts")).json()
+                pages, after = [], None
+                while True:
+                    r = (await c.get("/v1/contexts", params={"limit": 2, **({"after": after} if after else {})})).json()
+                    pages.append(([d["id"] for d in r["data"]], r["has_more"]))
+                    if not r["has_more"]:
+                        break
+                    after = r["last_id"]
+                gone = (await c.get("/v1/contexts", params={"after": "bb"})).json()  # a cursor that never existed
+                bad = [(await c.get("/v1/contexts", params=p)).status_code
+                       for p in ({"limit": 0}, {"limit": "x"}, {"limit": 10001}, {"after": "a b"})]
+                return full, pages, gone, bad
+        full, pages, gone, bad = run(main())
+        self.assertEqual([d["id"] for d in full["data"]], ["a", "b", "c", "d", "e"])  # no parameters: everything
+        self.assertEqual((full["has_more"], full["first_id"], full["last_id"]), (False, "a", "e"))
+        self.assertIn("cache", full)
+        self.assertEqual(pages, [(["a", "b"], True), (["c", "d"], True), (["e"], False)])
+        self.assertEqual([d["id"] for d in gone["data"]], ["c", "d", "e"])
+        self.assertEqual(bad, [400] * 4)
+
+    def test_sessions(self):
+        async def main():
+            fresh()
+            async with client() as c:
+                for i in range(7):
+                    r = await c.post("/v1/chat/completions", json={**CHAT, "inferd": {"session": f"agent-{i}"}})
+                    self.assertEqual(r.status_code, 200)
+                full = (await c.get("/v1/sessions")).json()
+                p1 = (await c.get("/v1/sessions", params={"limit": 4})).json()
+                p2 = (await c.get("/v1/sessions", params={"limit": 4, "after": p1["last_id"]})).json()
+                empty = (await c.get("/v1/sessions", params={"after": "zzz"})).json()
+                return full, p1, p2, empty
+        full, p1, p2, empty = run(main())
+        ids = [f"agent-{i}" for i in range(7)]
+        self.assertEqual([d["id"] for d in full["data"]], ids)
+        self.assertEqual(full["data"][0]["in_flight"], 0)
+        self.assertEqual(([d["id"] for d in p1["data"]], p1["has_more"]), (ids[:4], True))
+        self.assertEqual(([d["id"] for d in p2["data"]], p2["has_more"]), (ids[4:], False))
+        self.assertEqual((empty["data"], empty["has_more"], empty["first_id"]), ([], False, None))
 
 
 if __name__ == "__main__":

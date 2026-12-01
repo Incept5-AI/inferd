@@ -1,6 +1,6 @@
 # inferd knobs
 
-Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 646 knobs: 67 same-bits, 122 bit-changing, 221 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 102 experimental, 134 tooling.
+Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 647 knobs: 67 same-bits, 122 bit-changing, 221 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 102 experimental, 135 tooling.
 
 Values are those after the preset layer and before any model rule; `*` = the default has a model / machine / launch rule (see the doc). `--knobs` (or `INFERD_KNOBS=1`) prints the same table from a binary; `--print-config` prints the values a loaded server resolved.
 
@@ -658,13 +658,14 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `TAIL_NOWS` | tooling | all | 0 | 0 | 0 | 0 | snapgap_test: control, no tails |
 | `TAIL_ONLY` | tooling | all | - | - | - | - | snapgap_test: one tail scenario |
 
-## frontend (40)
+## frontend (41)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
 | `INFERD_API_KEY` | tooling | front end | - | - | - | - | front end |
 | `INFERD_EQUIVALENT` | tooling | front end | - | - | - | - | run.sh |
 | `INFERD_EVENT_QUEUE` | tooling | front end | - | - | - | - | front end |
+| `INFERD_CLIENT_STALL` | tooling | front end | - | - | - | - | front end |
 | `INFERD_EVENT_TIMEOUT` | tooling | front end | - | - | - | - | front end |
 | `INFERD_GEN_SNAP` | tooling | front end | - | - | - | - | front end |
 | `INFERD_HOST` | tooling | front end | - | - | - | - | front end |

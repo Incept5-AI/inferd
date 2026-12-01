@@ -709,7 +709,7 @@ constexpr double kBig = 1e18;
   \
   /* ---- read by frontend/serve.py and run.sh (registered for the unknown-knob check) ---- */ \
   X(INFERD_API_KEY, Frontend, None, Str, 0, "", -kBig, kBig, "front end") X(INFERD_EQUIVALENT, Frontend, None, Str, 0, "", -kBig, kBig, "run.sh") \
-  X(INFERD_EVENT_QUEUE, Frontend, None, Str, 0, "", -kBig, kBig, "front end") X(INFERD_EVENT_TIMEOUT, Frontend, None, Str, 0, "", -kBig, kBig, "front end") \
+  X(INFERD_EVENT_QUEUE, Frontend, None, Str, 0, "", -kBig, kBig, "front end") X(INFERD_CLIENT_STALL, Frontend, None, Str, 0, "", -kBig, kBig, "front end") X(INFERD_EVENT_TIMEOUT, Frontend, None, Str, 0, "", -kBig, kBig, "front end") \
   X(INFERD_GEN_SNAP, Frontend, None, Str, 0, "", -kBig, kBig, "front end") X(INFERD_HOST, Frontend, None, Str, 0, "", -kBig, kBig, "front end") \
   X(INFERD_IMAGE_DECODE, Frontend, None, Str, 0, "", -kBig, kBig, "front end") X(INFERD_IMAGE_DECODE_TIMEOUT, Frontend, None, Str, 0, "", -kBig, kBig, "front end") \
   X(INFERD_IMAGE_FILES, Frontend, None, Str, 0, "", -kBig, kBig, "front end") X(INFERD_IMAGE_MAX_COUNT, Frontend, None, Str, 0, "", -kBig, kBig, "front end") \

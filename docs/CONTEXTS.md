@@ -16,7 +16,7 @@ extension; everything else stays OpenAI-compatible.
 | an agent at a given effort, context cap and priority | `"inferd": {"effort": "none|low|medium|xhigh", "max_context": N, "priority": -10..10}` |
 | an agent whose turns survive other traffic | `"inferd": {"session": "<agent id>"}` |
 | a one-off agent that leaves nothing behind | `"inferd": {"cache": "drop"}` |
-| to see what is cached where | `GET /v1/contexts`, `GET /v1/cache` |
+| to see what is cached where | `GET /v1/contexts`, `GET /v1/sessions`, `GET /v1/cache` |
 | to park / forget | `POST /v1/contexts/{id}/offload`, `POST /v1/sessions/{id}/offload`, `DELETE /v1/contexts/{id}`, `DELETE /v1/sessions/{id}` |
 
 The example [examples/agent-contexts](../examples/agent-contexts/) runs all of it against a live server.
@@ -62,8 +62,11 @@ context is rendered at one effort. Launching from it at another effort computes 
 launches wait for one computation) and pins it beside the first; variants that render identically share one copy
 (on Qwen3.8 `none` and `medium` add no instructions, so they share). Save the context at the effort its agents use.
 
-`GET /v1/contexts` lists every context with its variants and residency plus the engine's cache occupancy;
-`GET /v1/contexts/{id}` shows one. `DELETE /v1/contexts/{id}` unpins it and frees its blocks and snapshot (only
+`GET /v1/contexts` lists every context with its variants and residency plus the engine's cache occupancy, in id
+order; `GET /v1/contexts/{id}` shows one. Lists page with a cursor (0.5.4): `?limit=N` (1 to 10,000) returns the
+first N, and `?limit=N&after=<last_id>` the next N. Every list reply carries `has_more`, `first_id` and `last_id`;
+without `limit` it returns everything (as before). The `after` id need not exist any more, so deletes between pages
+skip nothing. `DELETE /v1/contexts/{id}` unpins it and frees its blocks and snapshot (only
 the part no running agent or other context shares) and removes it from the SSD tier.
 `POST /v1/contexts/{id}/offload` writes it to the SSD tier and frees its GPU memory: it stays listed with
 `resident.gpu: false`, and the next launch (or save) restores it from SSD instead of recomputing it.
@@ -95,6 +98,8 @@ who is preempted first when the KV pool runs dry (lowest first).
   unmarked cached prefix before a marked one. With an SSD tier, a marked snapshot that must leave memory goes to SSD
   first and is dropped from SSD only after unmarked entries; the next turn restores it. An agent's older turns are
   redundant once a newer one is cached and go first.
+- **`GET /v1/sessions`** lists the session ids the front end tracks (`id`, `last_used`, `in_flight`), in id order,
+  with the same `limit` / `after` paging as contexts (0.5.4).
 - **`POST /v1/sessions/{id}/offload`** parks an idle agent now: its latest turn is written to SSD and its GPU memory
   freed (the blocks it shares with others stay). Its next turn restores it.
 - **`DELETE /v1/sessions/{id}`** forgets an agent: its cached turns leave memory and the SSD tier (shared prefixes

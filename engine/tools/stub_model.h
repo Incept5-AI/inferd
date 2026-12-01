@@ -61,8 +61,15 @@ struct StubModel : Model {
   bool mid2 = knob::i(KN::MID_SNAP) < 0 || knob::i(KN::MID_SNAP) >= 2;  // -1 auto may resolve to 2
   std::vector<MidSnap> ms;
   uint64_t n_mid = 0;  // mid-step snapshots written
-  bool mid_snap_ok(int, int rows, int row) const override { return mid2 && row >= 3 && row < rows; }
-  void set_mid_snaps(const MidSnap* v, int n) override { ms.assign(v, v + n); }
+  // t_cap > 0: the model's step capacity (Qwen35::max_tokens). Like Qwen35, mid_snap_ok refuses a larger T, and a step
+  // over the capacity, or a point armed in one (Qwen35::fill_mid_snaps aborts there), is recorded in err.
+  int t_cap = 0, t_max = 0;
+  bool mid_snap_ok(int T, int rows, int row) const override { return mid2 && row >= 3 && row < rows && (!t_cap || T <= t_cap); }
+  void set_mid_snaps(const MidSnap* v, int n) override {
+    ms.assign(v, v + n);
+    if (t_cap && n > 0 && h.T() > t_cap && err.empty())
+      err = "mid-step snapshot armed in a step of " + std::to_string(h.T()) + " rows (capacity " + std::to_string(t_cap) + ")";
+  }
   StubModel(int slots, int blocks, int max_seqs, int vocab_, Predict predict_) : vocab(vocab_), predict(std::move(predict_)) {
     cap.max_tokens = 4096, cap.max_seqs = max_seqs, cap.n_slots = slots, cap.n_blocks = blocks, cap.max_blocks = 128;
     state.resize(slots);
@@ -93,6 +100,8 @@ struct StubModel : Model {
   int set_batch(const core::StepHost& sh) override {
     if (on_batch) on_batch();
     h = sh;
+    t_max = std::max(t_max, h.T());
+    if (t_cap && h.T() > t_cap && err.empty()) err = "step of " + std::to_string(h.T()) + " rows > capacity " + std::to_string(t_cap);
     ms.clear();
     const int S = h.S(), n_out = (int)h.logit_rows.size();
     if (logits.size() < (size_t)n_out * vocab) logits.resize((size_t)n_out * vocab, 0);

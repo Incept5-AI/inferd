@@ -1,10 +1,10 @@
 openapi: 3.1.0
 info:
   title: inferd HTTP API
-  version: 0.5.3
+  version: 0.5.5
   summary: OpenAI- and vLLM-compatible API of the inferd front end, plus inferd's agent-context extensions.
   description: |
-    The HTTP API served by `engine/frontend/serve.py` (started by `run.sh start`), release 0.5.3.
+    The HTTP API served by `engine/frontend/serve.py` (started by `run.sh start`), release 0.5.5.
 
     - OpenAI-compatible: `/v1/chat/completions`, `/v1/completions`, `/v1/models`.
     - vLLM-compatible extras: `/tokenize`, `/detokenize`, `/health`, `/ping`, `/version`, `/metrics`, and vLLM's
@@ -12,10 +12,14 @@ info:
     - inferd extensions: saved agent contexts (`/v1/contexts`), sessions (`/v1/sessions`), cache statistics
       (`/v1/cache`) and the per-request `inferd` block. Guide: [docs/CONTEXTS.md](https://github.com/Incept5-AI/inferd/blob/main/docs/CONTEXTS.md).
 
-    **Authentication.** The server listens on 127.0.0.1 by default and then needs no key. With `INFERD_API_KEY` set,
-    every endpoint (including `/health`) requires `Authorization: Bearer <key>`. A key of 16+ characters is required
-    whenever the server binds to a non-loopback address. One key is one tenant: it authenticates, it does not isolate
-    agents from each other.
+    **Authentication.** The server listens on 127.0.0.1 by default and then needs no key. With `INFERD_API_KEY` or
+    `INFERD_API_KEYS_FILE` set, every endpoint (including `/health`) requires `Authorization: Bearer <key>`. A key of
+    16+ characters is required whenever the server binds to a non-loopback address. `INFERD_API_KEY` has full access.
+    Keys from `INFERD_API_KEYS_FILE` (0.5.4) carry scopes: any key reaches `/health`, `/ping` and `/version`; `read`
+    reaches completions, `/tokenize`, `/detokenize` and `/v1/models`; `metrics` reaches `/metrics`; `admin` reaches
+    everything, including contexts, sessions, `/v1/cache` and `/v1/requests`. A missing scope answers 403
+    `insufficient_scope`. Keys authenticate and limit; they do
+    not isolate agents from each other ([SECURITY.md](https://github.com/Incept5-AI/inferd/blob/main/SECURITY.md#credentials)).
 
     **Errors.** Every error is a JSON object `{"error": {"message", "type", "code", "param"}}` (`code` and `param`
     when known). Overload and a disconnected engine answer 503 with a `Retry-After` header (seconds,
@@ -282,7 +286,11 @@ paths:
     get:
       tags: [Agent contexts]
       operationId: listContexts
-      summary: Every saved context, with the engine's cache occupancy
+      summary: Saved contexts in id order (cursor paging), with the engine's cache occupancy
+      description: "Scope: admin. Page with `limit` and `after` (0.5.4); without `limit` every context is returned."
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/AfterContext'
       responses:
         '200':
           description: The list, plus `cache` (the fields of `GET /v1/cache` without `contexts`).
@@ -290,14 +298,19 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [object, data]
+                required: [object, data, has_more]
                 properties:
                   object: {const: list}
                   data:
                     type: array
                     items: {$ref: '#/components/schemas/Context'}
+                  has_more: {type: boolean, description: More items follow this page (0.5.4).}
+                  first_id: {type: [string, 'null']}
+                  last_id: {type: [string, 'null'], description: Pass as `after` for the next page.}
                   cache: {$ref: '#/components/schemas/CacheStats'}
+        '400': {$ref: '#/components/responses/BadRequest'}
         '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
   /v1/contexts/{id}:
     parameters:
       - $ref: '#/components/parameters/ContextId'
@@ -345,6 +358,49 @@ paths:
         '400': {$ref: '#/components/responses/BadRequest'}
         '401': {$ref: '#/components/responses/Unauthorized'}
         '404': {$ref: '#/components/responses/NotFound'}
+  /v1/sessions:
+    get:
+      tags: [Agent contexts]
+      operationId: listSessions
+      summary: Session ids the front end tracks, in id order (cursor paging; 0.5.4)
+      description: |
+        Scope: admin. At most `INFERD_MAX_SESSIONS` (4,096) ids, the least recently used idle ones dropped first. Page
+        with `limit` and `after`; without `limit` every session is returned.
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/AfterSession'
+      responses:
+        '200':
+          description: The list.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [object, data, has_more]
+                properties:
+                  object: {const: list}
+                  data:
+                    type: array
+                    items:
+                      type: object
+                      required: [id, object, last_used, in_flight]
+                      properties:
+                        id: {type: string}
+                        object: {const: session}
+                        last_used: {type: number, description: Unix time of its last request.}
+                        in_flight: {type: integer, description: Requests of this session in progress.}
+                  has_more: {type: boolean}
+                  first_id: {type: [string, 'null']}
+                  last_id: {type: [string, 'null'], description: Pass as `after` for the next page.}
+              example:
+                object: list
+                data: [{id: reviewer-7, object: session, last_used: 1796050000.5, in_flight: 0}]
+                has_more: false
+                first_id: reviewer-7
+                last_id: reviewer-7
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
   /v1/sessions/{id}:
     parameters:
       - $ref: '#/components/parameters/SessionId'
@@ -547,7 +603,7 @@ paths:
                 type: object
                 required: [version, engine]
                 properties:
-                  version: {type: string, examples: ['0.5.3']}
+                  version: {type: string, examples: ['0.5.5']}
                   engine: {const: inferd}
         '401': {$ref: '#/components/responses/Unauthorized'}
   /metrics:
@@ -583,7 +639,11 @@ components:
     bearerAuth:
       type: http
       scheme: bearer
-      description: The value of `INFERD_API_KEY`. Required on every endpoint when set; required to be set off loopback.
+      description: |
+        `INFERD_API_KEY` (full access) or a key from `INFERD_API_KEYS_FILE` with scopes `read`, `metrics` or `admin`
+        (0.5.4). Required on every endpoint when any key is configured; required off loopback. Any key reaches
+        `/health`, `/ping` and `/version`; `read` reaches `/v1/chat/completions`, `/v1/completions`, `/tokenize`,
+        `/detokenize` and `/v1/models`; `metrics` reaches `/metrics`; everything else needs `admin`.
 
   parameters:
     XRequestId:
@@ -592,6 +652,24 @@ components:
       required: false
       description: The response id is built from it (a body `request_id` wins), and it is echoed back.
       schema: {type: string, maxLength: 128}
+    Limit:
+      name: limit
+      in: query
+      required: false
+      description: Page size (0.5.4). Without it the list is returned whole.
+      schema: {type: integer, minimum: 1, maximum: 10000}
+    AfterContext:
+      name: after
+      in: query
+      required: false
+      description: Cursor (0.5.4) - the `last_id` of the previous page; the items after it in id order. It need not exist any more.
+      schema: {$ref: '#/components/schemas/ContextName'}
+    AfterSession:
+      name: after
+      in: query
+      required: false
+      description: Cursor (0.5.4) - the `last_id` of the previous page; the items after it in id order.
+      schema: {$ref: '#/components/schemas/SessionName'}
     ContextId:
       name: id
       in: path
@@ -636,8 +714,15 @@ components:
           schema: {$ref: '#/components/schemas/Error'}
           example:
             error: {message: "max_tokens: must be between 1 and 262144", type: invalid_request_error, code: invalid_value, param: max_tokens}
+    Forbidden:
+      description: The key is valid but lacks the scope this operation needs (`insufficient_scope`, 0.5.4).
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+          example:
+            error: {message: "API key 'agent-1' lacks the 'admin' scope for POST /v1/contexts", type: permission_error, code: insufficient_scope}
     Unauthorized:
-      description: Missing or wrong bearer key (only when `INFERD_API_KEY` is set).
+      description: Missing or wrong bearer key (only when `INFERD_API_KEY` or `INFERD_API_KEYS_FILE` is set).
       headers:
         WWW-Authenticate:
           schema: {const: Bearer}

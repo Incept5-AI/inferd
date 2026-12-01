@@ -113,6 +113,9 @@ Inkling servers a `logprobs` request also takes the host path (no GPU picks, pip
   chunk with `finish_reason` and `stop_reason`, the usage chunk when asked, then `data: [DONE]`. An engine failure after
   the stream has started is a `data: {"error": ...}` event followed by `[DONE]`. After `INFERD_SSE_KEEPALIVE` seconds
   (default 15, 0 off) without an event (queueing, a long prefill), the stream sends an SSE comment `: keep-alive`.
+  A client that stops reading (the connection open, nothing read) is cut off: after `INFERD_CLIENT_STALL` seconds
+  (default 300, 0 off) with its events unread, or `INFERD_EVENT_QUEUE` unread events, the request is cancelled and
+  its stream ends with an error event.
 - Reasoning: `reasoning_content` ends at the model's `</think>`; one quoted inside inline code (`` `</think>` ``, the
   span closed before the paragraph ends and within 400 characters) stays reasoning. A span left open at a blank line,
   past those 400 characters or at the end of the reply does not hide the marker, so a stray backtick cannot turn the

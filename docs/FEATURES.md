@@ -29,5 +29,6 @@ table before reusing them.
 | Hardware | M3/M4 paths (no neural accelerators) | Shipped, lightly tested | M4 Pro measured; M3 Ultra by a contributor |
 | Hardware | Neural Engine prefill split (`ANE_UNITS`) | Opt-in, experimental; on by default on the 96 GB 30-core M3 Max | private Apple API; RESULTS.md (ag) |
 | Deployment | Loopback HTTP; engine socket in an owner-only directory; `run.sh start/stop/status` | Shipped | trusted local user only: SECURITY.md |
-| Deployment | Bearer API key (`INFERD_API_KEY`; required off loopback), request/queue/body limits with 429/503/413 | Shipped | engine/README.md, "Security and limits" |
+| Deployment | Bearer API key (`INFERD_API_KEY`; required off loopback), request/queue/body limits with 503/413 | Shipped | engine/README.md, "Security and limits" |
+| Deployment | Scoped API keys (`INFERD_API_KEYS_FILE`: `read` / `metrics` / `admin`), revocation without a restart, per-key audit log | Shipped (0.5.4) | SECURITY.md, "Credentials" |
 | Deployment | Checkpoint validation (shapes, dtypes, capacities) and per-request native validation | Shipped | malformed checkpoints fail before any copy |
