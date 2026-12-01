@@ -12,7 +12,7 @@ jobs:
   host:
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0  # test_run_start.sh compares run.sh with its pre-named-start version (git show)
       - uses: actions/setup-python@v7
