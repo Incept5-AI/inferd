@@ -13,6 +13,16 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-04
+
+Licence notice only: every binary and kernel is byte-identical to 0.6.0 (`frontend/serve.py` differs only in its version string).
+
+### Fixed
+
+- `NOTICE` now credits `engine/kernels/model/qsa_nx8.metal` (the 8-bit-KV form of Flash-Next's tensor-unit QSA prefill
+  attention), a modified adaptation of oMLX 0.8.2's `omlx_qwen4_qsa_nax_query_attention` (Apache License 2.0). 0.6.0
+  shipped this kernel without the attribution.
+
 ## [0.6.0] - 2026-12-04
 
 Engine: Qwen4-35B-A3B (new model family); a fix for wrong output on the Mac mini M6. Every other model on every other
