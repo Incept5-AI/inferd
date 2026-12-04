@@ -119,7 +119,7 @@ inline void Qwen35::encode_ple(Enc& e, const Layer& ly, int T, int S) {
   flush_inject(e);
   if (!on("ple")) return;
   const int H = cfg.hidden, HH = cfg.hc * H;
-  struct { int heads, W, rows_per_part; } ga{ngram.heads, ple_table.W, ple_table.rows_per_part};
+  struct { int heads, W, rows_per_part, bits; } ga{ngram.heads, ple_table.W, ple_table.rows_per_part, ple_table.bits};
   auto& t = ple_table;
   const bool host_ple = !t.mapped.empty();
   const BufRef emb = host_ple ? ple_host_emb() : ple_emb;

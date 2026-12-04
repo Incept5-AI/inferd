@@ -90,7 +90,7 @@ kernel void hc_gather_rows(device const bfloat* in [[buffer(0)]], device const i
 
 // N-gram embedding rows (4-bit, group 32, MLX layout) from a table split into 4 row ranges (one buffer each):
 // emb[t, head * W + d] = dequant(row ids[t * heads + head])[d]. grid (W, heads, T).
-struct PleGatherArgs { int heads, W, rows_per_part; };
+struct PleGatherArgs { int heads, W, rows_per_part, bits; };  // bits 4 (FN shards, Qwen4 4-bit) or 8 (Qwen4 8-bit)
 kernel void ple_gather(device const uint* w0 [[buffer(0)]], device const uint* w1 [[buffer(1)]],
                        device const uint* w2 [[buffer(2)]], device const uint* w3 [[buffer(3)]],
                        device const bfloat* s0 [[buffer(4)]], device const bfloat* s1 [[buffer(5)]],
@@ -106,8 +106,13 @@ kernel void ple_gather(device const uint* w0 [[buffer(0)]], device const uint* w
   device const uint* W = part == 0 ? w0 : part == 1 ? w1 : part == 2 ? w2 : w3;
   device const bfloat* S = part == 0 ? s0 : part == 1 ? s1 : part == 2 ? s2 : s3;
   device const bfloat* B = part == 0 ? b0 : part == 1 ? b1 : part == 2 ? b2 : b3;
-  const uint u = W[r * (p.W / 8) + d / 8];
-  const float q = float((u >> (4 * (d % 8))) & 15u);
+  float q;
+  if (p.bits == 8) {
+    q = float(((device const uchar*)W)[r * p.W + d]);
+  } else {
+    const uint u = W[r * (p.W / 8) + d / 8];
+    q = float((u >> (4 * (d % 8))) & 15u);
+  }
   const int gi = d / 32, groups = p.W / 32;
   emb[(size_t)t * p.heads * p.W + head * p.W + d] = bfloat(q * float(S[r * groups + gi]) + float(B[r * groups + gi]));
 }

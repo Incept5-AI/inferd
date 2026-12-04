@@ -312,7 +312,7 @@ struct NGram {
 // The PLE n-gram table: shards (MLX 4-bit, group 32, row width W) concatenated into 4 row ranges.
 struct PleTable {
   BufRef w[4], s[4], b[4];
-  int rows_per_part = 0, W = 0;
+  int rows_per_part = 0, W = 0, bits = 4;  // bits: 4, or 8 for the Qwen4 per-head tables (load_heads)
   void load(Gpu& g, const Checkpoint& ck, const std::string& prefix) {  // prefix ...ngram_embedding.shards.
     const std::string head = prefix.substr(0, prefix.size() - std::string("shards.").size());
     if (!ck.has(prefix + "0.weight") && ck.has(head + "0.weight")) return load_heads(g, ck, head);
@@ -366,15 +366,15 @@ struct PleTable {
   // out[i * heads * W + h * W + d] for ids[i * heads + h], i < n.
   void host_rows(const int* ids, int n, int heads, uint16_t* out) const {
     const MHead* hd = mapped.data();
-    const int width = W;
+    const int width = W, bitw = bits;
     dispatch_apply((size_t)n * heads, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t k) {
       const MHead& m = hd[k % heads];
       const size_t r = (size_t)(ids[k] - m.first);
-      const uint8_t* w = m.w + r * (width / 2);
+      const uint8_t* w = m.w + r * (width * bitw / 8);
       const int G = width / m.gs;
       uint16_t* o = out + k * width;
       for (int d = 0; d < width; d++) {
-        const int q = (w[d / 2] >> (4 * (d & 1))) & 15;
+        const int q = bitw == 8 ? w[d] : (w[d / 2] >> (4 * (d & 1))) & 15;
         o[d] = to_bf((float)q * bf(m.s[r * G + d / m.gs]) + bf(m.b[r * G + d / m.gs]));
       }
     });
@@ -386,7 +386,11 @@ struct PleTable {
     int64_t total = 0;
     for (size_t i = 0; i < names.size(); i++) {
       const QSpec sp = qspec(ck, names[i]);
-      if (sp.bits != 4 || (sp.gs != 32 && sp.gs != 64)) { fprintf(stderr, "PLE: expected 4-bit g32 / g64\n"); exit(1); }
+      if ((sp.bits != 4 && sp.bits != 8) || (sp.gs != 32 && sp.gs != 64) || (i > 0 && sp.bits != bits)) {
+        fprintf(stderr, "PLE: expected 4- or 8-bit g32 / g64, one width for every head\n");
+        exit(1);
+      }
+      bits = sp.bits;
       int k = 0;
       rows[i] = check_qpart(ck, names[i], sp, &k, sp.gs);
       gs[i] = sp.gs;
@@ -399,7 +403,7 @@ struct PleTable {
     size_t rl = sizeof ram;
     sysctlbyname("hw.memsize", &ram, &rl, nullptr, 0);
     const int force = knob::i(KN::PLE_SSD);  // 1 = table on SSD whatever the RAM, 0 = in GPU memory, -1 auto
-    if (force >= 0 ? force != 0 : (uint64_t)total * (W / 2 + W / 8) > ram / 4) {
+    if (force >= 0 ? force != 0 : (uint64_t)total * (W * bits / 8 + W / 8) > ram / 4) {
       int64_t first = 0;
       for (size_t i = 0; i < names.size(); i++) {
         mapped.push_back({map_tensor(ck.info(names[i] + ".weight")), (const uint16_t*)map_tensor(ck.info(names[i] + ".scales")),
@@ -407,11 +411,11 @@ struct PleTable {
         first += rows[i];
       }
       rows_per_part = 1;
-      fprintf(stderr, "PLE: n-gram table left on SSD (%.1f GiB), rows read per step\n", total * (double)(W / 2 + W / 8) / (1 << 30));
+      fprintf(stderr, "PLE: n-gram table left on SSD (%.1f GiB, %d-bit), rows read per step\n", total * (double)(W * bits / 8 + W / 8) / (1 << 30), bits);
       return;
     }
     rows_per_part = (int)((total + 3) / 4);
-    const size_t wrow = (size_t)W / 2, srow = (size_t)W / 32 * 2;
+    const size_t wrow = (size_t)W * bits / 8, srow = (size_t)W / 32 * 2;
     for (int part = 0; part < 4; part++) {
       w[part] = g.alloc((size_t)rows_per_part * wrow);
       s[part] = g.alloc((size_t)rows_per_part * srow);
