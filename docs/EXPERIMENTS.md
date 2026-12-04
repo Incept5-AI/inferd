@@ -466,6 +466,28 @@ split step, logits checks have no trees, and a comparison of two servers' token 
 The check that found it scores every generated token against the reference model, teacher-forced on the stream's own
 output. Not re-run on the M4 Pro or the M6.
 
+**MTP draft passes read before their token array (found 2026-12-04)** *(found while measuring `COPY_SAMPLED`)*.
+Symptom: a server with an MTP head (`MTP=1`) dies with a bus error (`EXC_BAD_ACCESS (SIGBUS)`,
+`KERN_PROTECTION_FAILURE`) in `core::StepHost::add` under `MtpHeadDrafter::encode_draft`: five times in one afternoon
+on a Mac Studio M5 Ultra (512 GB, macOS 27.2), four serving Qwen4-35B-A3B and one serving Flash-Next, 7 to 64 s after
+launch (in the warm-up, or within the first five requests), with and without `INFERD_DEBUG=adm`. The builds were of a
+branch off `main` a9f991f whose change is unrelated (`COPY_SAMPLED`, off in two of the five). Evidence: in all five
+crash reports the token pointer is the first address of a memory region and the faulting address is 8 bytes below it,
+in unmapped space; a server built from `main` with `-fsanitize=address` stops in the warm-up on a 4-byte read at
+`step.h:122`, "8 bytes before" a 4-byte block allocated in `encode_draft`. Cause: `StepHost::add` reads the
+`kCtxBefore` (2) tokens before every sequence's token pointer, the n-gram context before its first row, and the two
+MTP drafters (`models/qwen4/mtp.h`, `models/qwen35/glm_mtp.h`) passed `&toks[b]` of a `vector<int>(S)`: for the first
+sequence the read left the allocation, for the others it took their neighbours' staged tokens. No draft pass uses
+those values (`set_batch` hashes them into the pass's n-gram ids, which the head's layer does not read; the verify
+rows' ids come from `ids_fix`), so output was never wrong; the read is fatal only when that block is the first of a
+region with nothing mapped below it. The same code is in 0.5.6. Fix: each staged token sits after `kCtxBefore` zeroed
+ints. After it the sanitizer build starts and serves greedy and sampled requests with no report, and against `main` on
+Qwen4-35B-A3B nothing moves: text and top-5 log-probs at temperature 0 are identical (3.5k- and 48k-token prompts),
+and a replay of 47 sampled agent turns with fixed seeds writes the same 38,697 tokens turn for turn (184.0 tok/s on
+`main`, 184.8 with the fix). What hid it: the read almost always lands in mapped heap, and no sanitizer job covers the
+host side of a step (CI's ASan and UBSan builds cover the grammar, JSON and spill tests). Not reproduced with
+GLM-5.3's drafter (same pattern, fixed the same way, not run).
+
 ### Reuse vision embeddings across chat turns (2026-11-26, updated 2026-11-27)
 
 Agent clients can resend the same screenshots with every turn. A per-tower LRU stores BF16 image embeddings
