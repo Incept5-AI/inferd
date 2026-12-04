@@ -13,6 +13,76 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 
 ## [Unreleased]
 
+## [0.6.3] - 2026-12-04
+
+Images and a faster `fast` for Qwen4-35B-A3B on the Mac and the DGX Spark, GGUF on the Spark, and three Qwen4 bug
+fixes. Every other model replies byte-identically to 0.6.2 (release gate on M5 Ultra, M5 Pro and M6). Qwen4 in
+`exact` is byte-identical below 262,144 tokens (the 8-bit expert kernel change gives the same bits).
+
+### Added
+
+- **Images for Qwen4-35B-A3B on the Mac, from every source:**
+  - Qwen's own folders (`model.visual.*`)
+  - MLX conversions (both tensor layouts)
+  - **GGUF files:** these read Unsloth's `mmproj-*.gguf`, placed beside the model or one folder up (BF16 preferred).
+    Unsloth's `mmproj-BF16.gguf`, mapped back, is byte-identical to Qwen's vision tower (333/333 tensors).
+- **Image checks:**
+  - Smoke test (OCR, shapes, JPEG, two images, follow-up, 4000x3000, 200x1600, text): 8/8 on every source.
+  - Against Transformers bf16 (Qwen's code) on forced positions: median KL 0.0020 (bf16 folder) and 0.0053
+    (UD-IQ4_XS + mmproj). Image token counts identical.
+  - 32 agents each describing their own image (UD-IQ4_XS, M5 Ultra): 32/32 correct, 1,320 tok/s decoding together.
+- `continue_final_message` / `add_generation_prompt: false` with images (Qwen family), as in vLLM.
+- GGUF types Q4_1, Q5_0 and Q5_1, bit-identical to gguf-py. Unsloth's UD-Q5_K_M stores the Qwen4 n-gram table as Q5_1.
+- **DGX Spark** (`inferd-0.6.3-spark-cuda13-arm64.tar.gz`; see the Spark notes in the release):
+  - Qwen4 from Unsloth GGUFs: `MODEL=q4 WEIGHTS=<first shard>`, converted once to Qwen's FP8 layout. UD-IQ4_XS KL
+    0.026 (llama.cpp on the same file: 0.025).
+  - Qwen4 from Qwen's bf16 folder: KL 0.016, MTP drafting kept.
+  - Images (`VISION=1`) from Qwen's folders and from GGUF + mmproj.
+  - The `/tokenize` fix for `messages`.
+
+### Changed
+
+- **Qwen4 `fast` keeps the GDN recurrent state in bf16** (`STATE_BF16`; the arithmetic stays fp32), unless the user
+  sets it.
+  - KL vs bf16 over 8,188 positions is unchanged: UD-IQ4_XS 0.0398 -> 0.0389, 8-bit 0.0153 -> 0.0159 (noise
+    floor 0.016).
+  - 64 agents x 16k on M5 Ultra: UD-IQ4_XS 1,553 -> 1,698 tok/s, 8-bit 1,250 -> 1,326.
+  - `exact` keeps fp32 state. Other models are unchanged.
+- **Qwen4 8-bit routed experts run on the sorted gathered matmul** (`MOE_OGQ8`, default on for Qwen4). The bits are
+  the same as before (logits md5 identical); 64 x 16k is 5.7% faster. Other 8-bit MoE models opt in with
+  `MOE_OGQ8=1`.
+
+### Fixed
+
+- **Qwen4 past 262,144 tokens:** the sparse-attention top-k selection looked only at the first 65,536 key groups of
+  longer rows. Needles past that point were missed (at 471K tokens) and output broke ("!!!!" at 843K). Rows that
+  wide now use a selection that reads every score, and needles pass at 215K, 277K, 471K and 843K tokens. Prefill past
+  262K is 3-12% slower; nothing below it changes.
+- **512 agents and more:** the engine's request inbox (512 MiB) filled at about 460 requests of 9.5k tokens (each parsed
+  token costs 120 bytes), and further requests were refused "inbox full". The default now scales with the running
+  sequences; 512 agents x 8k pass all rounds (2,387 tok/s on M5 Ultra).
+- **Qwen4 GGUF on 32 GB Macs:** a cold start died "PLE: cannot map the n-gram table". Such a start now converts the
+  whole checkpoint into the conversion cache first, once (about 30 GiB on the model's volume, about a minute).
+
+### 32 GB Mac mini M6: Qwen4 with 2 x 64k
+
+`GGUF_MID_BITS=4 INFERD_PRESET=fast ./run.sh start --model <UD-IQ4_XS first shard> --draft none --agents 2
+--snapshots 2 --context 68096`
+
+- KV: 187k tokens (2 x 64k plus ~52k), using 23.5 of 25.0 GiB
+- KL vs bf16: 0.045
+- Decode: 44.9 tok/s for one agent; 68 tok/s for two agents at 64k
+- Images: 8/8
+
+### Known limits
+
+- Qwen4 has no speculative decoding on the Mac yet: the checkpoint's MTP head is not loaded.
+- GGUF experts are re-quantised to MLX 4-bit on the Mac (UD-IQ4_XS KL 0.040, against llama.cpp's 0.024) and served as
+  FP8 on the Spark. Native GGUF kernels are planned.
+- On the Spark, `logprobs` return null, and vision can fail to allocate when the page cache is large (see the Spark
+  notes).
+
+
 ## [0.6.2] - 2026-12-04
 
 Qwen4-35B-A3B from Qwen's own checkpoints and from Unsloth's GGUF files, on the Mac. Every model that loaded in 0.6.1

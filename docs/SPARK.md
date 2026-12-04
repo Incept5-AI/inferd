@@ -9,14 +9,14 @@ snapshots, drafting verified by the model.
 - DGX Spark (GB10), DGX OS, NVIDIA driver 580 or newer, Docker with the NVIDIA container toolkit.
 - `docker pull vllm/vllm-openai:v0.32.0`: the front end runs in this image (tokenizer, chat templates, vision encoder).
 - Checkpoints in the Hugging Face cache (`~/.cache/huggingface`) or anywhere with `SNAP=/path`.
-- To build: CUDA 13.0 and g++ (the host conversion code in `engine/src/formats`). Prebuilt binaries: the `inferd-0.6.0-spark-cuda13-arm64.tar.gz` release download.
+- To build: CUDA 13.0 and g++ (the host conversion code in `engine/src/formats`). Prebuilt binaries: the `inferd-0.6.3-spark-cuda13-arm64.tar.gz` release download.
 
 ## Install
 
 ```bash
 # prebuilt
-sha256sum -c inferd-0.6.0-spark-cuda13-arm64.tar.gz.sha256
-tar xzf inferd-0.6.0-spark-cuda13-arm64.tar.gz && cd inferd-0.6.0-spark
+sha256sum -c inferd-0.6.3-spark-cuda13-arm64.tar.gz.sha256
+tar xzf inferd-0.6.3-spark-cuda13-arm64.tar.gz && cd inferd-0.6.3-spark
 # or from source
 cd spark && ./fetch_deps.sh && (cd engine && ./build.sh inferd fn_inferd ink_inferd q36_inferd ds_inferd emb_inferd)
 ```
