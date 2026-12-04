@@ -1,10 +1,10 @@
 openapi: 3.1.0
 info:
   title: inferd HTTP API
-  version: 0.7.0
+  version: 0.6.2
   summary: OpenAI- and vLLM-compatible API of the inferd front end, plus inferd's agent-context extensions.
   description: |
-    The HTTP API served by `engine/frontend/serve.py` (started by `run.sh start`), release 0.7.0.
+    The HTTP API served by `engine/frontend/serve.py` (started by `run.sh start`), release 0.6.2.
 
     - OpenAI-compatible: `/v1/chat/completions`, `/v1/completions`, `/v1/models`.
     - vLLM-compatible extras: `/tokenize`, `/detokenize`, `/health`, `/ping`, `/version`, `/metrics`, and vLLM's

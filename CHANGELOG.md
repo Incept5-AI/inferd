@@ -13,6 +13,64 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 
 ## [Unreleased]
 
+## [0.6.2] - 2026-12-04
+
+Qwen4-35B-A3B from Qwen's own checkpoints and from Unsloth's GGUF files, on the Mac. Every model that loaded in 0.6.1
+loads and replies byte-identically (same logits for Qwen3.8-27B and the MLX Qwen4 4-bit; release gate on M5 Ultra,
+M5 Pro and M6).
+
+### Added
+
+- **Qwen's original Qwen4-35B-A3B checkpoints load directly**: `run.sh start --model <folder>` on `Qwen/Qwen4-35B-A3B`
+  (bf16) or `Qwen/Qwen4-35B-A3B-FP8`, no offline conversion. Weights become 8-bit (MLX affine, group 64; the MoE router
+  stays bf16) at load and the result is cached: the first start takes about 100 s (bf16) or 30 s (FP8), later starts
+  about 15 s. The converted weights are byte-identical to `mlx_lm.convert` at 8 bits. Fidelity against the bf16 original
+  over 4 x 2,048 positions: mean KL 0.0135, top-1 agreement 95.5%, inside the noise between two correct bf16
+  implementations (KL 0.016, top-1 96.3%).
+- **`--quant a4` on those folders is a mixed 4/8-bit recipe**, not uniform 4-bit: the hyper-connections, attention, GDN,
+  shared-expert and n-gram key/value projections, embedding and output head stay 8-bit; the routed experts, the n-gram
+  table and the sparse-attention indexer go to 4-bit. Uniform 4-bit is not offered for Qwen4: it is far from the original
+  (KL 0.26; the hyper-connections alone at 4 bits: 0.32). From the bf16 folder: 30.4 GiB of weights (8-bit: 54.9), KL 0.031, top-1
+  agreement 93.5% against the original (4 x 2,048 positions; from the FP8 folder 0.032 / 93.3%), level with
+  UD-Q4_K_S below.
+- **GGUF files of Qwen4-35B-A3B** (llama.cpp's `qwen4exp`, e.g. `unsloth/Qwen4-35B-A3B-GGUF`): pass the first file of a
+  split set (`--model .../Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf`). The tokenizer and chat template come from the
+  GGUF (`--tokenizer` is no longer needed; checked equal to Qwen's tokenizer and template). Each tensor keeps its GGUF
+  precision class: 8-bit for Q5_K and wider, 4-bit for the 4-bit types. `GGUF_MID_BITS=4` takes the 5-bit types to 4 for
+  32 GB Macs. Text only. Fidelity against the bf16 original (4 x 2,048 positions; llama.cpp on the same file in brackets):
+
+  | file | inferd default | `GGUF_MID_BITS=4` |
+  |---|---|---|
+  | UD-Q4_K_S | KL 0.033, top-1 93.1% (llama.cpp 0.020) | KL 0.038, top-1 93.0% |
+  | UD-IQ4_XS | KL 0.040, top-1 92.2% (llama.cpp 0.024) | KL 0.045 |
+
+  The gap to llama.cpp is inferd re-quantising the GGUF codes into its own 4-bit format; native GGUF kernels are planned.
+- Throughput on a Mac Studio M5 Ultra (`quick64.py`, 32k context per agent, every answer checked, exact preset, one run
+  each):
+
+  | | 32 agents | 64 agents | memory (weights, state, scratch) |
+  |---|---|---|---|
+  | Qwen bf16 / FP8 folders (8-bit) | 841 / 832 tok/s | 1,180 / 1,149 tok/s | 64.9 GiB |
+  | UD-Q4_K_S | 960 tok/s | 1,304 tok/s | 45.2 GiB |
+  | UD-IQ4_XS | 1,047 tok/s | 1,417 tok/s | 40.4 GiB |
+
+  Prefill runs at about 6,800-7,100 tok/s for all four.
+
+### Changed
+
+- **The recommended Qwen4 checkpoints are Qwen's own or Unsloth's GGUFs, not `mlx-community/Qwen4-35B-A3B-4bit`.**
+  That file still loads, but it is far from the original model: KL 0.36-0.39 against bf16, top-1 agreement about 79%
+  (every tensor at 4 bits, the hyper-connections included). 0.6.0's "KL <= 0.014" compared inferd with mlx-lm running
+  the same 4-bit file: it showed inferd runs the file faithfully, not that the file is faithful to Qwen's model.
+- `GGUF_MID_BITS` (new knob): 0 (default, = 8) or 4.
+
+### Known limits
+
+- Images: GGUF files are text only (an image request gets HTTP 400 naming the rule); images from Qwen's folders are untested.
+- The checkpoints' multi-token-prediction head is not loaded on the Mac, so there is no speculative decoding for Qwen4.
+- Not tested on M1-M4 Macs (the release gate ran on M5 Ultra, M5 Pro and M6).
+
+
 ## [0.6.1] - 2026-12-04
 
 Licence notice only: every binary and kernel is byte-identical to 0.6.0 (`frontend/serve.py` differs only in its version string).
