@@ -225,6 +225,15 @@ the host; `grammar_test` checks the host sampler. Run 400+ samples of a short op
 `SPEC_SAMPLE=0` and once with the default. Compare the frequency tables, which should match within noise. **Light**: it
 has been done once.
 
+`spec_sample_test` also runs a 16-row chain (15 drafts, the longest context-copy chain): at every depth, the sequences
+that accepted every earlier draft must emit a token from that row's contract distribution, and the share that reaches
+each depth must be the product of the drafts' probabilities. For `COPY_SAMPLED` the open prompt is no check: its
+reply quotes nothing, so no copy chain is proposed and the replies are the same seed for seed. Use a prompt whose
+reply continues or repeats its context, with `COPY_SAMPLED=0` and `1`, add `COPY_DRAFT=2` so that every chain is taken
+(a fresh server's chain policy takes few), and sample two knob-off settings as well (`MTP=0`, another `MTP_K`): a
+row's probabilities differ a little between verify paths, so the knob is judged against that distance
+([EXPERIMENTS](EXPERIMENTS.md), "Context-copy chains for sampled requests"). **Light**: one model on one machine.
+
 ### 2.4 Vision
 
 There's no script. To repeat the original check:

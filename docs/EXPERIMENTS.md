@@ -184,6 +184,7 @@ Measured ceilings and a profile of where a step goes:
 | P22 | Trees for two decoders (`TREE_SEQS=2`) without neural accelerators | two 8- or 16-node trees in place of two chains | M3 Max, two streams: 8-node trees 61.9 tok/s, block-8 chains 61.9, 16-node trees 43.6 | no gain there; not measured with neural accelerators | RESULTS (af) |
 | P23 | Copy drafts on the DFlash2 path | offline, on recorded traces: a 3-gram copy proposal (chain 15) beside the drafter's block | a proposal exists in 14–20% of cycles; an oracle taking the better of the two gains 0.6–5.9% tokens per cycle; a usable rule (match ≥ 8, chain ≥ L−1) −3.3 to +0.2% tokens per cycle and 4–11% fewer tokens per verify row | not built (generic 2k prompts; edit-heavy agent turns are not in the set) | RESULTS (af) |
 | P24 | GDN replay folded into the next step | the replay's pass over the GDN state merged into the next cycle's `gdn_step` (one of three passes a cycle); measured first with `PROF_KERNELS=1` and `SKIP=replay` (timing only) | M3 Max, 1 / 8 / 16 streams: the replay is 1.8 / 3.5 / 3.7% of the kernel time and 1.6 / 3.7 / 3.9% of a whole cycle (104 / 276 / 511 ms); the fold would recover about half. `STATE_BF16=1` (not lossless): −0.6 / −2.2 / −2.2% | not built here (1–2%); read `SKIP=replay` on the Studio, where the GEMMs are a smaller share | RESULTS (af) |
+| P25 | **Context-copy chains for sampled requests** (`COPY_SAMPLED`) | the chains of `src/core/copydraft.h`, proposed for greedy sequences only, also for sequences with temperature > 0; the sampled verify already accepts any point-mass draft with p(d), so only the proposal changes; sampled sequences keep their own chain-length table | Mac Studio M5 Ultra (512 GB), Qwen4-35B-A3B oQ4e, `MTP=1`, one stream replaying 47 coding-agent turns: 185 → 205 tok/s while writing, 146 → 157 over the whole request; tokens per cycle 2.48 → 2.79 (17% of cycles carry a chain and commit 4.8); `conc.py --mode followup` at temperature 0.7, 16k: N = 1 194 → 214, N = 4 433 → 471, N = 8 665 → 707 (two runs a side that differ by up to 7%); the accept rule passes `spec_sample_test` with a 16-row chain; served, taking every chain moves two of six sampled fields by 3 points (p 0.001), the distance between `MTP=0` and `MTP_K=2`, and chains of 8 rows or fewer move none; Flash-Next not measured | opt-in (one machine, one model) | "Context-copy chains for sampled requests" (§12) |
 
 ## 7. Neural Engine
 
@@ -494,3 +495,115 @@ joint tower call in the low bits (both full precision; the same class as batch s
 `test_vision_source_cache.py` (in `engine/frontend`) reproduces the 19 / 47-image cases without weights; with
 `TOKENIZERS=<checkpoint>` it also runs against the checkpoint's real processor. See
 [issue #7](https://github.com/Incept5-AI/inferd/issues/7).
+
+### Context-copy chains for sampled requests (2026-12-04)
+
+Context-copy chains (`COPY_DRAFT`, `src/core/copydraft.h`) were proposed for greedy sequences only. A request with
+temperature > 0, which is what agent clients send unless told otherwise, kept the MTP head's drafts even while its
+reply was quoting its context. `COPY_SAMPLED=1` (opt-in) proposes the chains for sampled
+sequences too. The verify is unchanged: `spec_accept_s` treats a draft as a point mass whoever proposed it, accepts
+d with the target's p(d) (after temperature, top-k and top-p) and otherwise samples p without d. That rule draws
+from p for any draft chosen before the row's random numbers are drawn, and a copy chain is a function of the
+committed tokens only. So every row is still drawn from the p its verify row computed; the tokens a given seed draws
+change, as they do between `SPEC_SAMPLE=0` and `1`. What the knob changes is the block that computes p: a chain is
+verified as one block of up to 16 rows, the MTP head's drafts as one of `MTP_K` + 1 rows, and a row's probabilities
+depend a little on its block (Distribution, below). Sampled sequences choose their chain length from their own
+acceptance table (`Scheduler::copy_pol_s`): a sampled verify accepts a draft with probability p(d), where a greedy
+one accepts every draft that is the argmax, so sampled chains commit fewer tokens a row, and in one table those
+outcomes would shorten the greedy sequences' chains. With the knob off every path is as before.
+
+Mac Studio M5 Ultra (80 GPU cores, 512 GB), macOS 27.2 (26B118), Xcode 27.2; build: `main` a9f991f (0.6.1) plus this change, clean
+tree, `preset exact`; `pmset -g therm` with no warning recorded and thermal pressure nominal at the
+start and end of every run. Qwen4-35B-A3B, `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` @ 1818a053 (4-bit, with its MTP
+head), served as `MTP=1 ./run.sh start --model <dir> --port 8310 --context 262144 --kv 32`, every other knob at its
+default; a fresh server for each side. A second server of the same model stayed loaded and idle throughout (its
+token counter did not move during the timed runs).
+
+**One stream, replayed agent turns.** 47 assistant turns from 8 recorded coding-agent sessions (an agent with file
+and shell tools fixing bugs in open-source Python libraries), each sent with its session's history up to that turn,
+in order, so the prefix cache works as in a live session: prompts of 1.3k to 87k tokens (median 25k), thinking on
+(`reasoning_effort: high`), the server's default sampling (temperature 0.7), a fixed seed per turn, at most 4,000
+new tokens. The transcripts are not in the repository; the per-turn rows are
+(`results/studio/copy-sampled/replay-q4-35b.jsonl`).
+
+| | `COPY_SAMPLED=0` | `COPY_SAMPLED=1` |
+| --- | ---: | ---: |
+| tokens written | 38,697 | 36,769 |
+| tok/s while writing (after the first token) | 185.3 | 205.4 |
+| tok/s over the whole request | 146.2 | 156.7 |
+| the 10 turns that were file edits in the recording: writing / whole request | 186.1 / 164.7 | 198.1 / 177.9 |
+| the other 37 turns: writing / whole request | 185.0 / 139.5 | 210.1 / 146.0 |
+
+The replies differ between the two sides (they are sampled), so compare the rates. Turn by
+turn, over the 31 turns with more than 0.5 s of writing on both sides, the writing rate with the knob on is 1.11
+times the rate with it off at the median (quartiles 1.07 and 1.19) and higher on 29. The wait for the first token
+(56 s of each run) does not change. Draft statistics (`INFERD_DEBUG=adm`, the same replay): 2.48 tokens per cycle
+with the knob off (15,000 cycles, none with a chain); 2.79 with it on (10,000 cycles), where the 16.8% of cycles that
+carry a copy chain commit 4.83 tokens and the others 2.37. These two runs are from this build with the fix for the
+MTP draft passes' out-of-bounds read on top (a separate PR): without it both attempts died on that bug within 45 s of
+launch. The fix does not change what is written (the same 38,697 and 36,769 tokens).
+
+**Fleets.** `bench/studio/conc.py --mode followup --temperature 0.7 --ctx 16k --n 1,4,8 --max-tokens 512` (thinking
+off), aggregate tok/s, two runs a side (`results/studio/copy-sampled/conc-q4-35b-16k.jsonl`):
+
+| N | `COPY_SAMPLED=0` | `COPY_SAMPLED=1` |
+| ---: | ---: | ---: |
+| 1 | 193.7, 194.5 | 220.9, 206.9 |
+| 4 | 421.4, 445.3 | 469.3, 473.6 |
+| 8 | 679.9, 649.2 | 694.6, 718.8 |
+
+**Distribution.** `spec_sample_test` (GPU, no model) gained a chain case: 16 rows (15 drafts, the longest chain),
+160,000 sequences, three settings (every draft the row's top token; one draft of rank 1 and one of rank 6, counting
+from 0; temperature 0.7 with top-k off, top-p 0.99 and one draft of rank 2). At every depth the sequences that accepted every earlier draft emit a token whose
+chi-square against the contract distribution is within its bound (worst case 0.51 of the bound), a rejection never
+emits the draft, and the share reaching each depth is the product of the drafts' probabilities. Three deliberately
+wrong variants of the reference (wrong temperature, wrong row, wrong draft) all fail it.
+
+That covers the rule. The probabilities the rule is handed depend on the path that computed them, with or without
+this knob: logits are bf16 (a step of 1/8 for a logit between 16 and 32), so a rounding difference between two paths
+moves a candidate's odds by a whole step. At temperature 0 a 29-token reply (the prompt below, fresh servers, the same
+tokens on every path) gets other top-5 probabilities at 5 of its positions between `MTP=0` and `MTP=1` (by up to 5.3
+points), and at 5 between `MTP=1` with `COPY_DRAFT=0` and with every greedy copy chain taken (`COPY_DRAFT=2`, by up to
+3.2 points). A served sample therefore compares paths, and needs two knob-off settings beside it as a yardstick.
+
+Served: a prompt that asks for two records, each a line copied from the prompt except for three fields the prompt
+leaves open (status, priority, owner); temperature 1, top-k 16, thinking off, 4,000 seeds a run, four requests in
+flight, a fresh server per run, on this build with the draft-pass fix on top. Share of each status value, in %:
+
+| run | record 13: open / blocked / closed | record 14: blocked / open / closed |
+| --- | ---: | ---: |
+| `MTP=1`, knob off | 67.8 / 31.1 / 1.2 | 51.1 / 31.7 / 17.2 |
+| the same again | 67.6 / 31.2 / 1.2 | 51.0 / 31.9 / 17.1 |
+| `MTP=0` | 65.9 / 33.3 / 0.8 | 49.9 / 33.4 / 16.8 |
+| `MTP=1 MTP_K=2` | 69.2 / 29.4 / 1.4 | 52.5 / 30.0 / 17.4 |
+| knob on | 67.5 / 31.2 / 1.2 | 51.1 / 31.9 / 17.0 |
+| knob on, every chain taken, 8 rows at most (`COPY_DRAFT=2 COPY_K=7`) | 68.7 / 30.4 / 1.0 | 52.0 / 30.6 / 17.4 |
+| knob on, every chain taken (`COPY_DRAFT=2`) | 71.0 / 28.4 / 0.7 | 51.8 / 28.5 / 19.7 |
+
+Two-sample chi-square on each of the six fields, against the first row unless said. The repeat: p 0.97 to 1.00 (1.4%
+of the seeds draw another reply). `MTP=0`: p 0.015 to 0.99. `MTP_K=2`: p 0.022 to 0.28. `MTP=0` against `MTP_K=2`, two
+runs with no chain anywhere: p below 0.02 on all six fields and below 0.001 on two. Knob on: p 0.94 to 1.00, but a
+fresh server's chain policy takes few chains on this prompt (3.5% of the seeds draw another reply), so that row says
+little. Every chain taken, 8 rows at most: p 0.20 to 0.92 (72% of the seeds draw another reply). Every chain taken:
+p 0.001 on both status fields, 0.11 to 0.54 on the other four. So chains of 9 to 16 rows move two of the six fields by
+3 points, the distance between `MTP=0` and `MTP_K=2`, and chains of 8 rows or fewer move nothing that 4,000 samples
+show. Read here as the rounding of the longer verify block, which greedy copy chains have too (the log-probs above);
+`COPY_K=7` keeps sampled chains off it. On a server whose chain policy had first seen the replay above, knob off
+against knob on with the default policy: 400 seeds of this prompt, p 0.35 to 0.96 on the six fields (25% of the seeds
+draw another reply); 4,000 seeds of a prompt that continues a four-word pattern, 239 against 272 replies ending in the
+minority word (p 0.13; the whole reply as a category p 0.049; 12% of the seeds draw another reply), after 32 against
+20 in an earlier 400 (p 0.085).
+
+The open prompt of TESTING §2.3 is no check of this knob: nothing in its reply is a copy, no chain is proposed, and
+the replies are the same seed for seed. Requests at temperature 0 are untouched: on fresh servers, text and top-5
+log-probs of a 3.5k- and a 48k-token prompt are identical with the knob off and on.
+
+**What this does not show.** One machine and one model. Flash-Next was not measured: of two attempts, one ran while
+another server was busy on the same GPU and one died on the draft-pass bug above. Fleets that mix greedy and sampled
+requests were not measured: the separate table keeps a greedy sequence's chain policy fed by the same outcomes as
+before, by construction, but the steps they share were not timed. At 4 and 8 streams the two runs a side are too few
+to call: the knob-on runs are 6 to 9% higher with a spread of up to 7% between runs, and an earlier pair of runs on
+the first version of this change had them level.
+No task-level quality suite was run on either side, and no KL run against reference logits: which verify block
+length sits closest to an fp32 forward was not measured. `spec_test` was not run: it covers the greedy DFlash2 path, which this change does not touch. The chain-cost
+table (`COPY_COST`) is the default one, not re-measured for this model.
