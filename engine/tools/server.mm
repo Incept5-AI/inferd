@@ -359,7 +359,7 @@ int main(int argc, char** argv) {
       const long long dflt = (long long)std::clamp(max_ctx * row / (1 << 20) + 16, 64.0, 4096.0);
       max_line = (size_t)knob::strict(KN::INFERD_MAX_LINE_MIB, dflt) << 20;
       // the inbox holds parsed requests: each token costs a json::Value (120 B) on top of its text, so 512 MiB held only
-      // ~460 requests of 9.5k tokens and 512 agents at 8k were refused "inbox full" on their second turn (studio-512,
+      // ~460 requests of 9.5k tokens and 512 agents at 8k were refused "inbox full" on their second turn (Mac Studio M5 Ultra,
       // 4 Dec 2026): the default also covers every running sequence sending a max_ctx prompt at once
       const long long per_req = (long long)((max_ctx * (sizeof(json::Value) + 8.0)) / (1 << 20)) + 1;
       max_inbox = (size_t)knob::strict(KN::INFERD_INBOX_MIB, std::max<long long>({512, dflt, (long long)max_running * per_req})) << 20;
