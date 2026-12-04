@@ -1246,6 +1246,60 @@ kernel void qsa_select(device const float* scf [[buffer(0)]], device const int* 
       device const int*, device int*, constant QsaSelArgs&, uint, uint, uint, uint);
 QSA_SEL(2) QSA_SEL(8) QSA_SEL(32) QSA_SEL(64)
 
+// qsa_select_mem: the same selection for rows with more than 1024 * 64 = 65,536 groups (contexts past 262,144 tokens
+// at ratio 4), where the register cache above cannot hold every coarse key: phases 1 and 2 read the scores from memory
+// on each pass instead of from registers. The counts are the same numbers, so the selection is identical to
+// qsa_select<V> for any row both can hold (checked at 64k and 256k groups, results/q4-tune-2026-12-04); only slower
+// (31 passes over the row's scores). Before this kernel the host picked qsa_select_v64 for any width, which considered
+// only the first 65,536 groups of longer rows: wrong selections and broken output past 262k tokens (4 Dec 2026).
+kernel void qsa_select_mem(device const float* scf [[buffer(0)]], device const int* rows [[buffer(1)]],
+                           device const int* pos [[buffer(2)]], device int* sel [[buffer(3)]],
+                           constant QsaSelArgs& p [[buffer(4)]], uint tg [[threadgroup_position_in_grid]],
+                           uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+                           uint lane [[thread_index_in_simdgroup]]) {
+  constexpr int NT = 1024;
+  threadgroup uint red[2][32], wg[32], we[32];
+  uint par = 0;
+  const int y = tg, t = rows[p.row0 + y];
+  const int nb = (pos[t] + 1) / p.ratio;
+  device const uint* u = (device const uint*)(scf + (size_t)y * p.nsc);
+  uint c = 0;
+  for (int bit = 15; bit >= 0; bit--) {
+    const uint cand = c | (1u << bit);
+    uint n = 0;
+    for (int j = (int)tid; j < nb; j += NT) n += (u[j] >> 15) >= cand;
+    if (qsa_block_sum(n, red, par, sg, lane) >= (uint)p.K) c = cand;
+  }
+  uint above = 0;
+  for (int j = (int)tid; j < nb; j += NT) above += (u[j] >> 15) > c;
+  const uint need = p.K - qsa_block_sum(above, red, par, sg, lane);
+  uint thr = c << 15;
+  for (int bit = 14; bit >= 0; bit--) {
+    const uint cand = thr | (1u << bit);
+    uint n = 0;
+    for (int j = (int)tid; j < nb; j += NT) { const uint x = u[j]; n += (x >> 15) == c && x >= cand; }
+    if (qsa_block_sum(n, red, par, sg, lane) >= need) thr = cand;
+  }
+  uint gt = 0;
+  for (int j = (int)tid; j < nb; j += NT) { const uint x = u[j]; gt += (x >> 15) > c || ((x >> 15) == c && x > thr); }
+  const uint keq = p.K - qsa_block_sum(gt, red, par, sg, lane);
+  const int C = (nb + NT - 1) / NT, j0 = min(nb, (int)tid * C), j1 = min(nb, j0 + C);
+  uint ng = 0, ne = 0;
+  for (int j = j0; j < j1; j++) { const uint x = u[j]; ng += x > thr; ne += x == thr; }
+  const uint gb = simd_prefix_exclusive_sum(ng), eb = simd_prefix_exclusive_sum(ne);
+  if (lane == 31) { wg[sg] = gb + ng; we[sg] = eb + ne; }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  uint gbefore = gb, ebefore = eb;
+  for (uint k = 0; k < sg; k++) { gbefore += wg[k]; ebefore += we[k]; }
+  uint o = gbefore + min(ebefore, keq), etake = ebefore >= keq ? 0 : min(ne, keq - ebefore);
+  device int* out = sel + (size_t)t * p.K;
+  for (int j = j0; j < j1; j++) {
+    const uint x = u[j];
+    if (x > thr) out[o++] = j;
+    else if (x == thr && etake) { out[o++] = j; etake--; }
+  }
+}
+
 // Sparse attention of rows[y] over its selected groups (sel[t]) plus its incomplete tail: attn_gqa_row with the
 // positions taken from the selection list (ascending: K groups of `ratio` consecutive tokens, then the tail), split
 // p.splits ways over that list. Writes the same partials as attn_gqa_row (attn_combine merges them).

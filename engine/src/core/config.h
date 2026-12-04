@@ -282,6 +282,7 @@ constexpr double kBig = 1e18;
   X(VISION_MARGIN_GIB, Ops, None, Num, 0, "1 GiB with VISION=1 on budgets up to 64 GiB, else 0", 0, 1 << 20, "GPU budget headroom for the front end's vision tower") \
   X(PF8_KV_FRAC, Ops, None, Num, 1, "", 0, 64, "PF8 auto: KV room (x max_running x max_ctx) the copies must leave") \
   X(PREFILL_STEP, Ops, None, Int, 0, "8192 for Flash-Next, else 0", 0, 1 << 20, "rows a step may hold while nothing decodes") \
+  X(QSA_SEL_MEM, Debug, None, Int, 0, "", 0, 1, "Qwen4 sparse attention: 1 = always use the memory-reading top-k selection (qsa_select_mem; the default uses it only past 65,536 groups). Same selections, slower: for checking that both paths agree") \
   X(PLE_SSD, Ops, None, Int, -1, "-1 (auto: table > RAM / 4)", -1, 1, "Qwen4 PLE n-gram table: 1 = left on SSD (rows gathered on the host), 0 = in GPU memory, -1 = auto") \
   X(RESIDENCY, Ops, None, Atoi, 0, "on with ANE_UNITS > 0 or without neural accelerators, else off", -kBig, kBig, "MTLResidencySet over every buffer") \
   X(SPILL_DIR, Ops, None, Str, 0, "", -kBig, kBig, "SSD tier directory (off unless set)") \

@@ -24,7 +24,10 @@ inline void Qwen35::encode_qsa(Enc& e, const Layer& ly, int T) {
     e.groups(S3((nsc + 255) / 256, n), S3(256));
     struct { int K, ratio, row0, nsc; } sl{cfg.qsa_topk, cfg.qsa_ratio, r0, nsc};
     const int vpt = (nsc + 1023) / 1024;
-    e.k(vpt <= 2 ? "qsa_select_v2" : vpt <= 8 ? "qsa_select_v8" : vpt <= 32 ? "qsa_select_v32" : "qsa_select_v64").buf(0, qsa_sc).buf(1, qsa_rows).buf(2, io.pos).buf(3, qsa_sel).args(4, sl);
+    // past 64 register slots a thread (> 65,536 groups, > 262,144 tokens) the scores are re-read from memory
+    // (qsa_select_mem): qsa_select_v64 alone considered only the first 65,536 groups (wrong output past 262k tokens)
+    const bool force_mem = knob::i(KN::QSA_SEL_MEM) != 0;
+    e.k(force_mem || vpt > 64 ? "qsa_select_mem" : vpt <= 2 ? "qsa_select_v2" : vpt <= 8 ? "qsa_select_v8" : vpt <= 32 ? "qsa_select_v32" : "qsa_select_v64").buf(0, qsa_sc).buf(1, qsa_rows).buf(2, io.pos).buf(3, qsa_sel).args(4, sl);
     e.groups(S3(n), S3(1024));
   }
 }

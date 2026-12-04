@@ -1,6 +1,6 @@
 # inferd knobs
 
-Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 664 knobs: 67 same-bits, 123 bit-changing, 235 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 104 experimental, 135 tooling.
+Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 665 knobs: 67 same-bits, 123 bit-changing, 235 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 105 experimental, 135 tooling.
 
 Values are those after the preset layer and before any model rule; `*` = the default has a model / machine / launch rule (see the doc). `--knobs` (or `INFERD_KNOBS=1`) prints the same table from a binary; `--print-config` prints the values a loaded server resolved.
 
@@ -462,7 +462,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `HY_ENGRAM_RESIDENT` | same-bits | hy4 | 0* | 0* | 0* | 0* | Hy4 Engram tables read into anonymous memory once (the same bytes; ~9.9 GiB a layer at 4-bit g32); 0 = a read-only mapping (pages on first touch) [default: hy4_server: 1 (set at start unless given); tools: 0] |
 | `INFERD_KNOBS` | same-bits | all | 0 | 0 | 0 | 0 | 1 (or --knobs): print the knob table (class, landing class, models, default, exact / fast / legacy / ane values, resolved value) after the preset layer, then exit; no model is loaded |
 
-## debug (55)
+## debug (56)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -474,6 +474,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `INK_LOOP_POOL` | experimental | inkling | 1 | 1 | 1 | 1 | ink_server: one autorelease pool per loop iteration (IDEAS #98); 0 = main's single pool, as before 23 Nov. Allocated size and footprint are flat either way on the M6 (12 x 4k, 1,536 steps). Read in tools/ink_server.mm |
 | `NAX_ON_NONAX` | experimental | all | 0 | 0 | 0 | 0 | allow MLX-NAX kernels on a GPU without neural accelerators (wrong results; experiments only) |
 | `DS_ROWS_TCHK` | experimental | deepseek | 0 | 0 | 0 | 0 | DeepSeek V4.1 DS_ROWS_T diagnostic: every tile call also runs the reference row kernel into a scratch and counts differing bytes on the GPU (ds_gen prints the table per shape); slow |
+| `QSA_SEL_MEM` | experimental | flash-next | 0 | 0 | 0 | 0 | Qwen4 sparse attention: 1 = always use the memory-reading top-k selection (qsa_select_mem; the default uses it only past 65,536 groups). Same selections, slower: for checking that both paths agree |
 | `INFERD_DEBUG` | experimental | all | 0 | 0 | 0 | 0 | scheduler and server debug log |
 | `X1_CHECK` | experimental | all | 0 | 0 | 0 | 0 | StepPipeline test: every GPU pick against the host argmax of the same logits, and every GPU-fed token against the host's; abort on a difference |
 | `X1_PROF` | experimental | all | 0 | 0 | 0 | 0 | scheduler: where a lone decoder's step time goes (timing only): a summary line to stderr every N such steps (wall vs GPU, submissions, host waits; refactor X1) |
