@@ -311,7 +311,7 @@ class Vision:
 # request would get, images left as image parts), expands each image placeholder into its span and returns the span
 # rows' embeddings. Engines take rows with ids >= vocab from `embeds`, in order; adapters without M-RoPE return
 # mrope None (1-D positions).
-QWEN_TYPES = ("qwen3_5", "qwen3_5_moe", "qwen4_exp")
+QWEN_TYPES = ("qwen3_5", "qwen3_5_moe", "qwen4_exp", "qwen4_moe")
 
 
 def _tower_keys(model_dir, prefixes):

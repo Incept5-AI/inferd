@@ -13,6 +13,42 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-04
+
+Engine: Qwen4-35B-A3B (new model family); a fix for wrong output on the Mac mini M6. Every other model on every other
+Mac is byte-identical to 0.5.6 (metallib changes are confined to the Qwen4 and Hy4 kernels and are value-preserving
+where Metal's `sign()` works).
+
+### Added
+
+- **Qwen4-35B-A3B** (`model_type qwen4_moe`: 8 query heads per KV head, hyper-connections, QSA sparse attention, a
+  per-layer n-gram embedding) from `mlx-community/Qwen4-35B-A3B-4bit`, exact preset. The n-gram table (11 GB) is read
+  from the SSD per step when it is larger than a quarter of memory (32 GB Macs; `PLE_SSD=0/1` forces either way).
+  Correctness: top-1 agreement with mlx-lm and KL <= 0.014 over 4 x 2,048 tokens on M5 Ultra, M5 Pro, M6 and M4 Pro.
+- `tools/qwen4_ple_multipliers.py MODEL_DIR`: adds the three n-gram multipliers that mlx-lm conversions drop;
+  `run.sh` stops with this hint when they are missing.
+- Knobs: `PLE_SSD`, `HC_NAT` (hyper-connection kernels on native-width weights: byte-identical, opt-in, no measured
+  gain), `PLE_DUMP` (decode_test debugging) ([KNOBS.md](engine/docs/KNOBS.md)).
+
+### Changed
+
+- `run.sh`: above 200 agents, the front end's `INFERD_MAX_INFLIGHT` and `INFERD_MAX_CONTEXTS` default to 2 x agents +
+  64 (they were 256, so a 257th agent got HTTP 503). For Qwen4-35B-A3B below 128 GB: `PREFILL_STEP` 1,024 (32 GB) /
+  2,048 (64 GB) and one snapshot slot per agent, for a larger KV pool (prefill chunking is bit-identical). Explicit
+  settings still win.
+
+### Fixed
+
+- Wrong output on the Mac mini M6 from Qwen4-35B-A3B (the n-gram gate) and Hy4-flash (its gate): Metal's `sign()`
+  returns wrong values on the M6 GPU. Both kernels now use an explicit select, identical wherever `sign()` works.
+- Qwen4-35B-A3B on M1-M4 Macs (no neural accelerators): the prefill router used an MLX NAX kernel, which the engine
+  refused to start with; it now takes the per-row fp32 router there (the decode path's numerics).
+
+### Notes
+
+- macOS caps a listening socket's queue at `kern.ipc.somaxconn` (128): bursts of hundreds of new connections while the
+  front end is busy can be reset. Serving more than 256 agents: `sudo sysctl -w kern.ipc.somaxconn=4096`.
+
 ## [0.5.6] - 2026-12-01
 
 Engine: elastic KV (#24), opt-in. With it off (the default) the engine plans and serves exactly as 0.5.5: every kernel

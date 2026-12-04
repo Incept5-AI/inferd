@@ -16,16 +16,16 @@ decoding for every agent, a paged KV cache, a prefix cache that hands one agent'
 contexts that do not fit in memory, and an API that lets the agent framework decide what the cache keeps. Apache 2.0.
 
 **Website: [inferd.incept5.ai](https://inferd.incept5.ai)** · [Get started](#getting-started) ·
-[Benchmarks](#benchmarks) · [Release 0.5.6](https://github.com/Incept5-AI/inferd/releases/tag/v0.5.6)
+[Benchmarks](#benchmarks) · [Release 0.6.0](https://github.com/Incept5-AI/inferd/releases/tag/v0.6.0)
 
 ## What each machine runs
 
 | Machine | Price | Models |
 |---|---|---|
 | Mac Studio M5 Ultra, 512 GB | from $22,299 | Runs every model here, including DeepSeek V4.1 Flash and GLM-5.3, which need 512 GB. |
-| Mac Studio M5 Ultra, 256 GB | from $9,499 | Runs Qwen3.8-Flash-Next, Qwen3.8-27B and Qwen3.6-35B-A3B; GLM-5.3-Flash and Hy4-flash fit too. |
-| Mac mini M5 Pro, 64 GB | from $2,899 | Runs Qwen3.8-27B, the Qwen3.6-35B-A3B mixture-of-experts model and Inkling 2 Mini. |
-| Mac mini M6, 32 GB | from $1,299 | Runs Qwen3.8-27B with its drafter and Inkling 2 Mini. Flash-Next does not fit on a mini. |
+| Mac Studio M5 Ultra, 256 GB | from $9,499 | Runs Qwen3.8-Flash-Next, Qwen4-35B-A3B, Qwen3.8-27B and Qwen3.6-35B-A3B; GLM-5.3-Flash and Hy4-flash fit too. |
+| Mac mini M5 Pro, 64 GB | from $2,899 | Runs Qwen3.8-27B, the Qwen4-35B-A3B and Qwen3.6-35B-A3B mixture-of-experts models and Inkling 2 Mini. |
+| Mac mini M6, 32 GB | from $1,299 | Runs Qwen3.8-27B with its drafter, Qwen4-35B-A3B (16 agents at once) and Inkling 2 Mini. Flash-Next does not fit on a mini. |
 | NVIDIA DGX Spark, 128 GB | | Runs Qwen3.8-Flash-Next, Qwen3.6-35B-A3B, Qwen3.8-27B and Inkling 2 Mini. |
 | 2 x DGX Spark, 2 x 128 GB | | Two Sparks linked by QSFP run DeepSeek V4.1 Flash, too large for one. |
 
@@ -86,6 +86,34 @@ What exact costs, and you choose per server: on a Mac Studio, 64 Flash-Next agen
 1,560 under fast (3% less). On a DGX Spark, the 35B with 64 agents wrote 613 against 849 (28% less, `quick64.py`), and exact's
 full-precision cache holds fewer agents. The quality data: [docs/BENCHMARKS.md §6](docs/BENCHMARKS.md#6-quality); what
 each preset promises: [docs/PRESETS.md](docs/PRESETS.md).
+
+## What's new in 0.6.0
+
+4 December 2026, changes from 0.5.6 ([release notes](https://github.com/Incept5-AI/inferd/releases/tag/v0.6.0),
+[CHANGELOG](CHANGELOG.md)).
+
+- **Qwen4-35B-A3B on every Mac, from the 32 GB Mac mini up** (`mlx-community/Qwen4-35B-A3B-4bit`, exact preset). Its
+  11 GB n-gram table stays on the SSD on Macs with less than four times its size in memory, so the 32 GB M6 runs it.
+  Measured with `bench/quick64.py` (each agent primes a 4k-token context, then every agent takes a turn at once, three
+  rounds, every answer checked; whole machine at the wall):
+
+  | Mac | Agents at once | Tokens / s | Tokens per joule |
+  |---|---|---|---|
+  | Mac mini M6, 32 GB | 16 | 184 (3 runs) | 5.4 |
+  | Mac mini M5 Pro, 64 GB | 64 | 503 (3 runs) | |
+  | Mac Studio M5 Ultra, 512 GB | 256 | 2,369 (3 runs) | 9.1 |
+  | Mac Studio M5 Ultra, 512 GB | 384 | 2,563 (1 run) | 10.2 |
+
+  One agent decodes at 55 (M6), 85 (M5 Pro) and 175 (M5 Ultra) tokens a second. The logits match mlx-lm on every Mac
+  tested (top-1 agreement, KL under 0.02 over 4 x 2,048 tokens). mlx-lm's conversion leaves out three numbers the
+  n-gram layer needs: `python3 tools/qwen4_ple_multipliers.py <model dir>` adds them, and `run.sh` says so if they are
+  missing. Start it with `run.sh start --model <model dir>`.
+- **More than 256 agents per server.** The front end refused request 257 onward (HTTP 503: its in-flight and context
+  caps were 256); `run.sh` now raises both with `--agents`. macOS also caps a server's queue of waiting connections at
+  128, so a burst of hundreds of new connections can be reset: on a Mac serving more than 256 agents, raise it with
+  `sudo sysctl -w kern.ipc.somaxconn=4096`.
+- **Fixed: wrong output on the Mac mini M6 from Qwen4-35B-A3B and Hy4-flash.** Metal's `sign()` returns wrong values on
+  the M6 GPU; the two kernels that used it no longer do. Other Macs are byte-identical to 0.5.6.
 
 ## What's new in 0.5.6
 
@@ -202,24 +230,24 @@ each preset promises: [docs/PRESETS.md](docs/PRESETS.md).
 ## Getting started
 
 You need a Mac with Apple Silicon on macOS 27 or 26 and Python 3.12, or an NVIDIA DGX Spark. The steps are for release
-0.5.6. **On a DGX Spark:** see [docs/SPARK.md](docs/SPARK.md). **On a Mac**, four steps (click one to open it); the same
+0.6.0. **On a DGX Spark:** see [docs/SPARK.md](docs/SPARK.md). **On a Mac**, four steps (click one to open it); the same
 steps, with a client example in 14 languages, are on **[inferd.incept5.ai](https://inferd.incept5.ai/start.html)**.
 
-<details><summary><b>1. Download and check</b>: the macOS 27 file from the v0.5.6 release</summary>
+<details><summary><b>1. Download and check</b>: the macOS 27 file from the v0.6.0 release</summary>
 
-Download [inferd-0.5.6-macos27-arm64.tar.gz](https://github.com/Incept5-AI/inferd/releases/download/v0.5.6/inferd-0.5.6-macos27-arm64.tar.gz)
-and its [.sha256](https://github.com/Incept5-AI/inferd/releases/download/v0.5.6/inferd-0.5.6-macos27-arm64.tar.gz.sha256)
-from the [v0.5.6 release](https://github.com/Incept5-AI/inferd/releases/tag/v0.5.6). No Xcode needed. The release gate
+Download [inferd-0.6.0-macos27-arm64.tar.gz](https://github.com/Incept5-AI/inferd/releases/download/v0.6.0/inferd-0.6.0-macos27-arm64.tar.gz)
+and its [.sha256](https://github.com/Incept5-AI/inferd/releases/download/v0.6.0/inferd-0.6.0-macos27-arm64.tar.gz.sha256)
+from the [v0.6.0 release](https://github.com/Incept5-AI/inferd/releases/tag/v0.6.0). No Xcode needed. The release gate
 passed from this file on a Mac Studio M5 Ultra and Mac minis M5 Pro, M6 and M4 Pro. (DGX Spark: the
 `inferd-0.5.0-spark-cuda13-arm64.tar.gz` file from the [v0.5.0 release](https://github.com/Incept5-AI/inferd/releases/tag/v0.5.0),
-see [docs/SPARK.md](docs/SPARK.md); 0.5.1 to 0.5.6 change only the Mac.)
+see [docs/SPARK.md](docs/SPARK.md); 0.5.1 to 0.6.0 change only the Mac.)
 
 ```bash
-cd ~/Downloads && shasum -a 256 -c inferd-0.5.6-macos27-arm64.tar.gz.sha256   # prints OK
-tar xzf inferd-0.5.6-macos27-arm64.tar.gz && cd inferd-0.5.6
+cd ~/Downloads && shasum -a 256 -c inferd-0.6.0-macos27-arm64.tar.gz.sha256   # prints OK
+tar xzf inferd-0.6.0-macos27-arm64.tar.gz && cd inferd-0.6.0
 ```
 
-**macOS 26 (beta): build from source.** 0.5.6 has no macOS 26 download, and it is not tested on macOS 26. Why: our GPU
+**macOS 26 (beta): build from source.** 0.6.0 has no macOS 26 download, and it is not tested on macOS 26. Why: our GPU
 kernels are built and checked with macOS 27's Metal tools, and in our tests a build made for macOS 26 gave wrong answers
 when run on macOS 27 (MLX's neural-accelerator matrix kernels, on long prompts), so each build only runs on the macOS it
 was made for. Building on your macOS 26 Mac compiles it for that system, and it should work: release 0.4.0 passed the
@@ -229,7 +257,7 @@ It needs Xcode (not just the Command Line Tools) and its Metal compiler, once: `
 MetalToolchain` (see [Building from source](#building-from-source)). Then carry on from step 2 in `engine/`:
 
 ```bash
-git clone https://github.com/Incept5-AI/inferd && cd inferd && git checkout v0.5.6 && cd engine
+git clone https://github.com/Incept5-AI/inferd && cd inferd && git checkout v0.6.0 && cd engine
 ./build.sh                                   # under a minute
 ```
 

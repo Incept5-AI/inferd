@@ -106,6 +106,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   void knobs() {
     knobs_ix();
     hc_v2 = knob::i(KN::HC_V2);
+    hc_nat = knob::i(KN::HC_NAT) != 0;
     // Qwen3.6-35B-A3B (2026-11-04): up to 8 rows (one DFlash2 verify block), 8-bit router through moe_router8
     moe_v2 = knob::i(KN::MOE_V2, cfg.qwen4 ? 4 : 8);
     // ROW_INV (28 Nov): auto under `exact` on the Qwen MoE targets of this path (not Flash-Next, GLM, Gemma)
@@ -250,10 +251,11 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   bool enable_lookahead() override {
     if (!cfg.qwen4) return false;  // fn-look: Flash-Next only
     if (look) return true;
+    if (!ple_table.mapped.empty()) return false;  // PLE on SSD hashes and reads on the host: no GPU-fed steps
     if (!pick_ring[0].buf || Enc::prof || ane_rows(1) > 0) return false;
     stage_bs[1] = alloc_batch(max_seqs);
     if (ple_ids_buf.buf) {
-      stage_bs[1].ple_ids = g.alloc((size_t)max_seqs * ngram.heads * 4);
+      stage_bs[1].ple_ids = g.alloc(ple_ids_bytes(max_seqs));
       const std::vector<int64_t> t = ngram.table();
       la_ngtab = g.alloc(t.size() * 8);
       memcpy(la_ngtab.ptr<char>(), t.data(), t.size() * 8);
@@ -423,7 +425,8 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
       hparts = g.alloc((size_t)B * cfg.hc * 384 * 4);
       blk_out = g.alloc((size_t)B * H * 2);
       if (ple_table.W) {
-        ple_ids_buf = g.alloc((size_t)B * ngram.heads * 4);
+        ple_ids_buf = g.alloc(ple_ids_bytes(B));
+        ple_ids_rows = B;
         ple_emb = g.alloc((size_t)B * ngram.heads * ple_table.W * 2);
         ple_kvout = g.alloc((size_t)B * (HH + H) * 2);
         ple_k = g.alloc((size_t)B * HH * 2);
@@ -963,7 +966,12 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   std::vector<int> ple_ctx;  // set_batch: a sequence's context before its rows + its rows (ngram.ids input)
   PleTable ple_table;
   static constexpr int kPleHist = 9;  // (conv kernel 4 - 1) * dilation 3
+  int ple_ids_rows = 0;  // rows ple_ids_buf holds: the mapped table's host rows follow the ids
+  size_t ple_ids_bytes(int rows) const { return (size_t)rows * ngram.heads * (4 + (ple_table.mapped.empty() ? 0 : ple_table.W * 2)); }
+  BufRef ple_host_emb() const { return ple_ids_buf.at((size_t)ple_ids_rows * ngram.heads * 4); }
   BufRef ple_ids_buf, ple_emb, ple_kvout, ple_k, ple_gv, ple_state;
+  bool dbg_ple = false;  // PLE_DUMP (decode_test): copy hx and the queries at the PLE layer
+  BufRef dbg_hx, dbg_q;
   BufRef ple_tape;  // verify steps: the PLE conv inputs [max_tokens, hc * H] (enable_spec)
   Layer::Hyper load_hyper(const Checkpoint& ck, const std::string& p, bool inject);
   // bf16 router [E, H] plus the shared expert's gate as row E (dequantized to bf16)
@@ -976,6 +984,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   // pend_branch: the block output) instead of hc_inject. Studio, Flash-Next 2k, B=1 decode step 16.8 -> 14.4 ms
   // (1300 -> 914 dispatches); default up to 4 rows (from 6 rows the per-row threadgroups lose to the old path).
   int hc_v2 = 0;
+  bool hc_nat = false;  // HC_NAT: hc_ndn / hc_umn on native-width copies
   int fn_split_row = 128, fn_split_multi = 32;  // Flash-Next attention split lengths (encode_layer)
   // Flash-Next verify blocks of fn_mpp_min..4 rows on the tensor units (attn_fn; FN_MPP=0 off). Needs use_gqa (set
   // after the layers load: knobs() runs again there) and the GPU's neural accelerators.
@@ -1001,6 +1010,10 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     uint16_t* w = b.ptr<uint16_t>();
     for (size_t i = 0; i < ti.nbytes / 2; i++) w[i] = f_to_bf16(bf16_to_f(w[i]) + add);
     return b;
+  }
+  // A norm the Qwen4 kernels apply as (1 + w): taken back from a folded checkpoint (1 + w stored).
+  BufRef load_zc(const Checkpoint& ck, const std::string& name) {
+    return cfg.norm_folded ? load_norm(ck, name, -1.f) : ck.load(g, name);
   }
   // Rows [A (H*D) | B (H*D) | rest] -> [A_0 B_0 A_1 B_1 ... | rest], in place.
   void interleave_heads(QLinear& q, int H, int D) {
@@ -1238,6 +1251,9 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
       if (ple_ids_buf.buf) {  // the n-grams read the tokens before the first row: the sequence's context, not h.toks(b)
         h.context(b, ple_ctx);
         ngram.ids(ple_ctx.data() + core::StepHost::kCtxBefore, pos0, n, ple_ids_buf.ptr<int>() + (size_t)r0 * ngram.heads);
+        if (!ple_table.mapped.empty())  // PLE on SSD: this step's rows, beside its ids (so lookahead staging covers them)
+          ple_table.host_rows(ple_ids_buf.ptr<int>() + (size_t)r0 * ngram.heads, n, ngram.heads,
+                              ple_host_emb().ptr<uint16_t>() + (size_t)r0 * ngram.heads * ple_table.W);
       }
       for (int j = 0; j < n; j++) {
         const int t = r0 + j, p = pos0 + j;
@@ -1752,6 +1768,10 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     if (any_feed) {  // fed sequences' first tokens: the previous step's picks, before anything reads io.tok
       e.k("tok_feed").buf(0, io.tok).buf(1, io.seq_start).buf(2, feed_bufs[cur_stage]).buf(3, pick_ring[step_pick ^ 1]).args(4, S);
       e.threads(S3(S), S3(std::min(S, 64)));
+    }
+    if (step_blind && ple_ids_buf.buf && !ple_table.mapped.empty()) {
+      fprintf(stderr, "PLE on SSD: a step fed on the GPU has no host token ids (run without lookahead)\n");
+      exit(1);
     }
     if (step_blind && ple_ids_buf.buf) {  // the host hashed placeholders: every row's n-gram ids from the fed tokens
       struct { int heads_per, ngram, heads, eos, all; } na{ngram.heads_per, ngram.ngram, ngram.heads, ngram.eos, 1};

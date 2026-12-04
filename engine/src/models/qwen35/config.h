@@ -105,8 +105,9 @@ struct Qwen35Config {
     std::string mt = c.has("model_type") ? c["model_type"].s : "";
     glimmer = mt.rfind("muse_glimmer", 0) == 0;
     gemma = mt.rfind("gemma4", 0) == 0;
-    qwen4 = mt.rfind("qwen4_exp", 0) == 0;
+    qwen4 = mt.rfind("qwen4_exp", 0) == 0 || mt.rfind("qwen4_moe", 0) == 0;  // Flash-Next, Qwen4-35B-A3B
     if (qwen4) {
+      norm_folded = mt.rfind("qwen4_moe", 0) == 0 && !root.has("norms_unfolded");
       // MTP=1 (or DRAFT=mtp): load the checkpoint's own MTP head (mtp.*) as a drafter; its KV is one more attention
       // layer's pool in every KV block, so the server's pool sizing (kv_block_bytes) must know before loading.
       const char* dr = knob::raw(KN::DRAFT);
@@ -123,7 +124,7 @@ struct Qwen35Config {
         if (qsa_ratio <= 0) bad_config("indexer_compress_ratio");  // a divisor
         qsa_topk = c["indexer_budget"].i() / qsa_ratio;
         qsa = c["indexer_kv_heads"].i() == 1 && qsa_heads == 4 && qsa_dim <= 256 && qsa_dim % 32 == 0 &&
-              KV_BLOCK % qsa_ratio == 0 && hq == 12 * hkv && dh == 256;
+              KV_BLOCK % qsa_ratio == 0 && (hq == 12 * hkv || hq == 8 * hkv) && dh == 256;
         if (!qsa) fprintf(stderr, "QSA: unsupported indexer shape, attention stays dense\n");
       }
     }
@@ -206,6 +207,7 @@ struct Qwen35Config {
   // Qwen3.8-Flash-Next (qwen4_exp): hc residual streams mixed by a rank-hc_low gate around every block (no input
   // norms), n-gram per-layer embeddings on ple_ids, sigmoid-gated GDN output, 512-expert MoE with a bf16 router.
   bool qwen4 = false;
+  bool norm_folded = false;  // zero-centred norms already stored as 1 + w (mlx-lm's qwen4_moe conversion)
   int hc = 1, hc_low = 0;
   int mtp = 0;  // Flash-Next MTP head loaded (one extra attention layer with its own KV pool)
   std::vector<int> ple_ids;

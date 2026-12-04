@@ -11,6 +11,7 @@ DGX Spark / GB10) in `spark/`.
 |---|---|---|---|---|
 | **Qwen3.8-27B** | MLX 4-bit / 8-bit / bf16 (`mlx-community`, `lmstudio-community`), HF bf16, GGUF (llama.cpp `qwen35`) | DFlash2 drafter (`incoai/Qwen3.8-27B-DFlash2`), context-copy drafts, 16-node token trees for one stream | images | 32 GB (4-bit + drafter) |
 | **Qwen3.8-Flash-Next** | MLX oQ4e (`Jundot/Qwen3.8-Flash-Next-oQ4e-mtp`) | built-in MTP head + context-copy drafts | images | Mac Studio, 256 GB |
+| **Qwen4-35B-A3B** (MoE, 0.6.0) | MLX 4-bit (`mlx-community/Qwen4-35B-A3B-4bit`; add the n-gram multipliers with `tools/qwen4_ple_multipliers.py`) | none yet (the checkpoint's MTP head is not in the 4-bit conversion) | not tested | 32 GB (n-gram table on the SSD below 48 GB) |
 | **Qwen3.6-35B-A3B** (MoE) | MLX 4-bit / 8-bit | none | images | 32 GB (4-bit) |
 | **Qwen3.5 / 3.6 / 3.8 dense** (e.g. 9B) | MLX, HF bf16, GGUF | none | images | by size |
 | **Inkling 2 Mini** | `thinkingmachines/Inkling-2-Mini` (named model `inkling`) | DFlash2 draft model (`incoai/Inkling-2-Mini-DFlash2`, the default when present; 8-bit linears), else DSpark (the checkpoint's `mtp.safetensors`) | none on the Mac (images on the Spark) | 32 GB |

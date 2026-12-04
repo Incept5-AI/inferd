@@ -88,6 +88,7 @@ int main(int argc, char** argv) {
       Qwen35 m(g, ck, B * std::max(first, chunk), B, B, B * maxb, maxb);
       printf("loaded in %.1f s\n", now() - t0);
       std::vector<int> dump_layers;  // DUMP_LAYERS=0,1,2 DUMP_FILE=x.bin: residuals after those layers, last step's rows
+      if (knob::raw(KN::PLE_DUMP)) { m.dbg_ple = true; m.dbg_hx = m.g.alloc((size_t)m.max_tokens * m.cfg.hc * m.cfg.hidden * 2); m.dbg_q = m.g.alloc((size_t)m.max_tokens * m.cfg.hc * m.cfg.hidden * 2); }
       if (knob::raw(KN::DUMP_LAYERS)) { dump_layers = int_list(knob::raw(KN::DUMP_LAYERS)); m.debug_capture(dump_layers); }
       std::vector<std::vector<int>> blocks(B);
       for (int b = 0; b < B; b++) {
@@ -116,6 +117,17 @@ int main(int argc, char** argv) {
         std::ofstream d(knob::raw(KN::DUMP_FILE), std::ios::binary);
         d.write(m.hcap.ptr<char>(), (size_t)rows * dump_layers.size() * m.cfg.hidden * 2);
         printf("dumped %d rows x %zu layers\n", rows, dump_layers.size());
+      }
+      if (const char* pd = knob::raw(KN::PLE_DUMP)) {  // debug: the last step's PLE buffers (bf16), rows = B * last_n
+        const int rows = B * last_n, H = m.cfg.hidden, HH = m.cfg.hc * H, E = m.ngram.heads * m.ple_table.W;
+        auto put = [&](const char* sfx, const BufRef& b, size_t bytes) { std::ofstream d(std::string(pd) + sfx, std::ios::binary); d.write(b.ptr<char>(), bytes); };
+        if (!m.ple_table.mapped.empty()) put(".emb", m.ple_host_emb(), (size_t)rows * E * 2);
+        else put(".emb", m.ple_emb, (size_t)rows * E * 2);
+        put(".kv", m.ple_kvout, (size_t)rows * (HH + H) * 2);
+        put(".k", m.ple_k, (size_t)rows * HH * 2);
+        put(".gv", m.ple_gv, (size_t)rows * HH * 2);
+        if (m.dbg_ple) { put(".hx", m.dbg_hx, (size_t)rows * HH * 2); put(".q", m.dbg_q, (size_t)rows * HH * 2); }
+        printf("PLE dump: %d rows, emb %d, kv %d\n", rows, E, HH + H);
       }
       printf("wrote %d x %d logits (chunk %d)\n", B, m.cfg.vocab, chunk);
     } else if (mode == "midsnap") {

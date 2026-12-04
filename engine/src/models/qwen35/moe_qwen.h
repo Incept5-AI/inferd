@@ -263,7 +263,9 @@ inline void Qwen35::encode_moe(Enc& e, const Layer& ly, int T) {
   // router
   struct { int E, k, stride, norm; } ra{cfg.experts, k, ly.router.N, 1};
   static const bool fn_rbf = knob::i(KN::FN_ROUTER_BF16) != 0;
-  if (cfg.qwen4 && fn_router_gemm > 0 && T >= fn_router_gemm && ly.router.bits == 16 && !fn_rbf &&
+  // g.nax: both GEMM routes below run MLX NAX kernels (wrong results without neural accelerators); M1-M4 fall through
+  // to the per-row fp32 router (moe_router16 / moe_qmv16f, the decode path: same logits as the reference)
+  if (cfg.qwen4 && g.nax && fn_router_gemm > 0 && T >= fn_router_gemm && ly.router.bits == 16 && !fn_rbf &&
       ly.router.K % 256 == 0) {
     // Flash-Next prefill, exact (fn-decode 22 Nov): fp32 router logits as decode has them (moe_router16 / moe_qmv16f),
     // from MLX's NAX split-K bf16 GEMM with one partition writing its fp32 tile straight into rlog ([T][N], ldc N)
@@ -274,7 +276,7 @@ inline void Qwen35::encode_moe(Enc& e, const Layer& ly, int T) {
     e.groups(S3(tn * tm, 1, 1), S3(128));
     e.k("moe_route").buf(0, rlog).buf(1, ridx).buf(2, rw).buf(3, rsg).args(4, ra);
     e.groups(S3(T), S3(32));
-  } else if (cfg.qwen4 && fn_router_gemm > 0 && T >= fn_router_gemm && ly.router.bits == 16) {
+  } else if (cfg.qwen4 && g.nax && fn_router_gemm > 0 && T >= fn_router_gemm && ly.router.bits == 16) {
     // Flash-Next prefill, FN_ROUTER_BF16 (`legacy`): the bf16 router as a GEMM with bf16 logits (as the reference's
     // nn.Linear), 83 -> 3 ms per 2,048-row chunk (moe_qmv16f is a per-row GEMV)
     QLinear rq;

@@ -445,8 +445,21 @@ elif [[ ${1:-} == start ]]; then
       RUNNING=64 STEP=2048 KV=64 SNAPS=128 MAXCTX=65536 SPILL_DEF=0 SIZING="$SIZING, Flash-Next"
     fi
   elif (( RAM_GB >= 256 )) && [[ -n ${MODEL:-} && -f $MODEL/config.json ]] &&
-       grep -q -E '"model_type": *"qwen4_exp' $MODEL/config.json; then  # Flash-Next by path: the same Studio line
+       grep -q -E '"model_type": *"qwen4_(exp|moe)' $MODEL/config.json; then  # Flash-Next by path: the same Studio line
     RUNNING=64 STEP=2048 KV=64 SNAPS=128 MAXCTX=65536 SPILL_DEF=0 SIZING="$SIZING, Flash-Next"
+  fi
+  # Qwen4-35B-A3B (model_type qwen4_moe). mlx-lm conversions drop the n-gram layer's three multipliers: point at the
+  # tool that adds them. On the minis (2026-12-04, quick64 4k, exact): Qwen4's PREFILL_STEP default (8,192 rows a step
+  # while nothing decodes) sizes ~2 GiB of activations, which on a 32 GB Mac left a 22k-token KV pool and agents queued;
+  # 1,024 there (2,048 at 64 GB) gives 97k tokens and 16 agents at once (prefill chunk size does not change any bits:
+  # byte-identical logits at 256 / 1,024 / 2,048). One snapshot slot per agent (two cost 64 agents their KV on 64 GB).
+  if [[ -n ${MODEL:-} && -f $MODEL/config.json ]] && grep -q -E '"model_type": *"qwen4_moe' $MODEL/config.json; then
+    [[ -f $MODEL/inferd-ple-multipliers.safetensors ]] || grep -q layer_multipliers $MODEL/model.safetensors.index.json 2>/dev/null ||
+      need "$MODEL lacks the n-gram layer multipliers (mlx-lm conversions drop them): run python3 tools/qwen4_ple_multipliers.py $MODEL"
+    if (( RAM_GB < 128 )); then
+      export PREFILL_STEP=${PREFILL_STEP:-$(( RAM_GB < 48 ? 1024 : 2048 ))}
+      SNAP_PER=1
+    fi
   fi
   # The 32 GB class's 512-token step is for dense models: a MoE step re-reads every routed expert, so bigger steps
   # win there (M6 exact prefill 8k, Qwen3.6-35B-A3B: 512 / 1024 / 2048 rows = 1,384 / 1,671 / 1,810 tok/s; the dense
@@ -871,6 +884,11 @@ ready || { stop_pid $ipid inferd; die "inferd did not start in $(( SECONDS - t0 
 [[ $(stat -f %Lp "$SOCK") == 600 ]] || print -u2 "run.sh: warning: $SOCK is not mode 600 (its directory is 700)"
 
 [[ -n $BRSRV ]] && export INFERD_EVENT_TIMEOUT=${INFERD_EVENT_TIMEOUT:-7200}  # long prefills on the Studio-class models
+# The front end's admission caps default to 256 requests in flight and 256 retained contexts: past 256 agents the
+# 257th request got HTTP 503 (Qwen4-35B, 320 agents on the 512 GB Studio, 2026-12-04). Size both from the agents
+# served, with headroom for /v1/models and health checks; an explicit value in the environment still wins.
+(( RUNNING > 200 )) && export INFERD_MAX_INFLIGHT=${INFERD_MAX_INFLIGHT:-$(( 2 * RUNNING + 64 ))} \
+  INFERD_MAX_CONTEXTS=${INFERD_MAX_CONTEXTS:-$(( 2 * RUNNING + 64 ))}
 INFERD_MAX_MODEL_LEN=$MAXCTX nohup "$PY" -I frontend/serve.py --model "$FEMODEL" --socket "$SOCK" --host "$HOST" \
   --port "$PORT" >> "$LOGS/serve-$PORT.log" 2>&1 < /dev/null &  # the cap: /v1/models max_model_len (env: argv unchanged)
 print -r -- $! > "$SPID"

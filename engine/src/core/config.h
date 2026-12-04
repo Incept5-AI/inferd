@@ -281,6 +281,7 @@ constexpr double kBig = 1e18;
   X(VISION_MARGIN_GIB, Ops, None, Num, 0, "1 GiB with VISION=1 on budgets up to 64 GiB, else 0", 0, 1 << 20, "GPU budget headroom for the front end's vision tower") \
   X(PF8_KV_FRAC, Ops, None, Num, 1, "", 0, 64, "PF8 auto: KV room (x max_running x max_ctx) the copies must leave") \
   X(PREFILL_STEP, Ops, None, Int, 0, "8192 for Flash-Next, else 0", 0, 1 << 20, "rows a step may hold while nothing decodes") \
+  X(PLE_SSD, Ops, None, Int, -1, "-1 (auto: table > RAM / 4)", -1, 1, "Qwen4 PLE n-gram table: 1 = left on SSD (rows gathered on the host), 0 = in GPU memory, -1 = auto") \
   X(RESIDENCY, Ops, None, Atoi, 0, "on with ANE_UNITS > 0 or without neural accelerators, else off", -kBig, kBig, "MTLResidencySet over every buffer") \
   X(SPILL_DIR, Ops, None, Str, 0, "", -kBig, kBig, "SSD tier directory (off unless set)") \
   X(SPILL_GIB, Ops, None, Num, 64, "", 0, 1 << 20, "SSD tier quota (GiB)") \
@@ -368,6 +369,7 @@ constexpr double kBig = 1e18;
   X(MOE_QA8_WN, Perf, None, Atoi, 2, "", -kBig, kBig, "QA8G tile WN") \
   X(MOE_SORT_MIN, Perf, None, Atoi, 128, "", -kBig, kBig, "routed rows from which experts are sorted") \
   X(HC_V2, Perf, None, Atoi, 4, "", -kBig, kBig, "hyper-connection v2 kernels up to this many rows") \
+  X(HC_NAT, Perf, Exact, Atoi, 0, "", 0, 1, "hyper-connection v2 kernels read native-width (4-bit) copies of their weights (hc_ndn / hc_umn: byte-identical to the widened 8-bit copy, half the bytes; ~170 MB more memory on Qwen4-35B)") \
   X(HC_FUSE_UP, Perf, None, Atoi, 1, "", -kBig, kBig, "rows up to which the HC up-projection is fused") \
   X(GDN_PF_ALL, Perf, None, Atoi, 1, "", -kBig, kBig, "GDN prefill kernel for every chunk") \
   X(FN_SPLIT_ROW, Perf, None, Atoi, 128, "", -kBig, kBig, "Flash-Next split rows") \
@@ -554,6 +556,7 @@ constexpr double kBig = 1e18;
   X(NAX_VPRE, Debug, None, Present, 0, "", 0, 1, "attention timing experiment") \
   X(DUMP_LAYERS, Debug, None, Str, 0, "", -kBig, kBig, "decode_test: residuals after these layers") \
   X(DUMP_FILE, Debug, None, Str, 0, "", -kBig, kBig, "decode_test: DUMP_LAYERS output file") \
+  X(PLE_DUMP, Debug, None, Str, 0, "", -kBig, kBig, "decode_test check: write the last step's PLE buffers (host rows, kv out, k, gv) to this file prefix") \
   X(G5_PROF, Debug, None, Flag, 0, "", 0, 1, "GLM-5.3-Flash per-section timing") \
   X(G5_LAYERS, Debug, None, Atoi, 0, "all layers", -kBig, kBig, "GLM-5.3-Flash: run only the first N layers") \
   X(G5_DUMP, Debug, None, Str, 0, "", -kBig, kBig, "GLM-5.3-Flash dump file") \

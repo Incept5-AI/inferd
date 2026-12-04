@@ -592,7 +592,10 @@ kernel void hy_engram_mix(device const bfloat* vp [[buffer(0)]], device const bf
     kq = tg_sum256(kq, red, tid, lane, sg);
     if (tid == 0) {
       const float g = kq * precise::rsqrt(kk / D + a.eps) * precise::rsqrt(qq / D + a.eps) * precise::rsqrt(float(D));
-      gate[s] = sigm(sign(g) * precise::sqrt(max(fabs(g), 1e-6f)));
+      {  // not sign(g) * r: Metal's sign() is wrong on the M6 GPU (qwen4.metal ple_gate, 2026-12-04); same value elsewhere
+        const float r = precise::sqrt(max(fabs(g), 1e-6f));
+        gate[s] = sigm(g < 0.f ? -r : g > 0.f ? r : 0.f);
+      }
     }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);

@@ -80,9 +80,9 @@ inline Layer Qwen35::load_layer(const Checkpoint& ck, const std::string& p, int 
       const std::string q = p + "ple.";
       ly.ple = true;
       ly.ple_kv = load_qlinear_any(g, ck, {q + "key_proj", q + "value_proj"});
-      ly.ple_nk = ck.load(g, q + "norm_key.weight");
-      ly.ple_nq = ck.load(g, q + "norm_query.weight");
-      ly.ple_nc = ck.load(g, q + "norm_conv.weight");
+      ly.ple_nk = load_zc(ck, q + "norm_key.weight");
+      ly.ple_nq = load_zc(ck, q + "norm_query.weight");
+      ly.ple_nc = load_zc(ck, q + "norm_conv.weight");
       ly.ple_conv = ck.load(g, q + "conv1d.weight");
       ngram.init(ck.config.has("text_config") ? ck.config["text_config"] : ck.config, ck,
                  q + "ple_embedding.layer_multipliers", (int)(std::find(cfg.ple_ids.begin(), cfg.ple_ids.end(), l) - cfg.ple_ids.begin()));
@@ -155,8 +155,8 @@ inline Layer Qwen35::load_layer(const Checkpoint& ck, const std::string& p, int 
       }
       if (fuse) ly.in_proj = load_qlinear_any(g, ck, {a + "q_proj", a + "k_proj", a + "v_proj", ix + "index_qk_proj"}, 0, false, false, true);
       else ly.in_proj = load_qlinear_any(g, ck, {a + "q_proj", a + "k_proj", a + "v_proj"}, 0, false, false, true);
-      ly.q_norm = load_norm(ck, a + "q_norm.weight", 1.f);
-      ly.k_norm = load_norm(ck, a + "k_norm.weight", 1.f);
+      ly.q_norm = load_norm(ck, a + "q_norm.weight", cfg.norm_folded ? 0.f : 1.f);
+      ly.k_norm = load_norm(ck, a + "k_norm.weight", cfg.norm_folded ? 0.f : 1.f);
       if (cfg.qsa) {
         if (!ck.has(ix + "index_qk_proj.weight")) { fprintf(stderr, "QSA: %sindex_qk_proj missing\n", ix.c_str()); exit(1); }
         if (fuse) {  // a row view of in_proj (only its shape is used: the GEMM is in_proj's)
@@ -165,8 +165,8 @@ inline Layer Qwen35::load_layer(const Checkpoint& ck, const std::string& p, int 
         } else {
           ly.iproj = load_qlinear_any(g, ck, {ix + "index_qk_proj"}, 0, false, false, true);
         }
-        ly.iqn = ck.load(g, ix + "q_layernorm.weight");
-        ly.ikn = ck.load(g, ix + "k_layernorm.weight");
+        ly.iqn = load_zc(ck, ix + "q_layernorm.weight");
+        ly.ikn = load_zc(ck, ix + "k_layernorm.weight");
         ly.has_qsa = true;
       }
     } else {

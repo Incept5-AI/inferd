@@ -9,6 +9,13 @@ inline std::string fn_attn_name(const char* base) {
   return p16 ? std::string(base) : std::string(base) + "_hl";
 }
 
+// The attn_fn family is instantiated for 12 q heads per kv head (Flash-Next) and 8 (Qwen4-35B-A3B).
+inline std::string fn_gq_name(const char* base, int gq) {
+  std::string s(base);
+  if (gq != 12) s.replace(s.find("g12"), 3, "g" + std::to_string(gq));
+  return s;
+}
+
 inline void Qwen35::plan_cascade(const core::StepHost& h, int T) {
   if (cascade) memset(shrow.ptr<int>(), 0, (size_t)max_tokens * 4);
   cascade = false;
@@ -193,10 +200,10 @@ inline void Qwen35::encode_attn(Enc& e, Layer& ly, int T, int S, AttnArgs& aa) {
     }
     if (cfg.qwen4 && any_mpp) {  // Flash-Next: attn_fn (12 heads per kv head x <= 4 rows = 48 packed rows)
       const bool iq = kv8 && attn_iq;
-      e.k(iq ? "fn_q_pack_i8_g12" : "fn_q_pack_g12").buf(0, qbuf).buf(1, qpack).buf(2, io.seq_start).buf(3, io.seq_len)
+      e.k(fn_gq_name(iq ? "fn_q_pack_i8_g12" : "fn_q_pack_g12", cfg.hq / ly.hkv).c_str()).buf(0, qbuf).buf(1, qpack).buf(2, io.seq_start).buf(3, io.seq_len)
           .args(4, qa).buf(5, qscale);
       e.groups(S3(ly.hkv * 48, S), S3(256));
-      e.k(fn_attn_name(iq ? "attn_fn_g12_kv8_iq" : kv8 ? "attn_fn_g12_kv8" : "attn_fn_g12").c_str()).buf(0, qpack).buf(1, kc[ly.idx])
+      e.k(fn_attn_name(fn_gq_name(iq ? "attn_fn_g12_kv8_iq" : kv8 ? "attn_fn_g12_kv8" : "attn_fn_g12", cfg.hq / ly.hkv).c_str()).c_str()).buf(0, qpack).buf(1, kc[ly.idx])
           .buf(2, vc[ly.idx]).buf(3, io.block_table).buf(4, pos).buf(5, io.seq_start).buf(6, attn_part).args(7, qa)
           .buf(8, rflag).buf(9, io.seq_len).buf(10, ks[ly.idx]).buf(11, vs[ly.idx]).buf(12, kbeg).buf(13, qscale);
       e.groups(S3(ly.hkv, S, splits), S3(256));
@@ -331,10 +338,10 @@ inline void Qwen35::encode_attn(Enc& e, Layer& ly, int T, int S, AttnArgs& aa) {
         } else {
           e.threads(S3(ly.dh / 4, tk, ly.hkv * n), S3(64, 4, 1));
         }
-        e.k(iq ? "fn_q_pack_i8_g12" : "fn_q_pack_g12").buf(0, qbuf).buf(1, qsa_gq).buf(2, us).buf(3, ul).args(4, q2)
+        e.k(fn_gq_name(iq ? "fn_q_pack_i8_g12" : "fn_q_pack_g12", cfg.hq / ly.hkv).c_str()).buf(0, qbuf).buf(1, qsa_gq).buf(2, us).buf(3, ul).args(4, q2)
             .buf(5, qsa_gqs);
         e.groups(S3(ly.hkv * 48, n), S3(256));
-        e.k(fn_attn_name(iq ? "attn_fn_g12_kv8_iq_m" : kv8 ? "attn_fn_g12_kv8_m" : "attn_fn_g12_m").c_str()).buf(0, qsa_gq).buf(1, qsa_gk)
+        e.k(fn_attn_name(fn_gq_name(iq ? "attn_fn_g12_kv8_iq_m" : kv8 ? "attn_fn_g12_kv8_m" : "attn_fn_g12_m", cfg.hq / ly.hkv).c_str()).c_str()).buf(0, qsa_gq).buf(1, qsa_gk)
             .buf(2, qsa_gv).buf(3, qsa_gbt).buf(4, qsa_gpos).buf(5, us).buf(6, attn_part).args(7, q2)
             .buf(8, qsa_gflag).buf(9, ul).buf(10, qsa_gks).buf(11, qsa_gvs).buf(12, qsa_gmask).buf(13, qsa_gqs);
         e.groups(S3(ly.hkv, n, splits), S3(256));
@@ -358,17 +365,17 @@ inline void Qwen35::encode_attn(Enc& e, Layer& ly, int T, int S, AttnArgs& aa) {
             .buf(9, qsa_sel).buf(10, io.block_table).buf(11, pos).buf(12, io.tseq).buf(13, qsa_gpos).buf(14, qsa_gflag)
             .buf(15, qsa_gstart).buf(16, qsa_glen).args(17, ga2);
         e.threads(S3(ly.dh / 4, qsa_P * KV_BLOCK, ly.hkv * n), S3(64, 4, 1));
-        e.k(iq ? "fn_q_pack_i8_g12" : "fn_q_pack_g12").buf(0, qbuf).buf(1, qsa_gq).buf(2, qsa_gstart)
+        e.k(fn_gq_name(iq ? "fn_q_pack_i8_g12" : "fn_q_pack_g12", cfg.hq / ly.hkv).c_str()).buf(0, qbuf).buf(1, qsa_gq).buf(2, qsa_gstart)
             .buf(3, qsa_glen).args(4, q2).buf(5, qsa_gqs);
         e.groups(S3(ly.hkv * 48, n), S3(256));
-        e.k(fn_attn_name(iq ? "attn_fn_g12_kv8_iq" : kv8 ? "attn_fn_g12_kv8" : "attn_fn_g12").c_str()).buf(0, qsa_gq).buf(1, qsa_gk)
+        e.k(fn_attn_name(fn_gq_name(iq ? "attn_fn_g12_kv8_iq" : kv8 ? "attn_fn_g12_kv8" : "attn_fn_g12", cfg.hq / ly.hkv).c_str()).c_str()).buf(0, qsa_gq).buf(1, qsa_gk)
             .buf(2, qsa_gv).buf(3, qsa_gbt).buf(4, qsa_gpos).buf(5, qsa_gstart).buf(6, attn_part).args(7, q2)
             .buf(8, qsa_gflag).buf(9, qsa_glen).buf(10, qsa_gks).buf(11, qsa_gvs).buf(12, qsa_gkb).buf(13, qsa_gqs);
         e.groups(S3(ly.hkv, n, splits), S3(256));
       }
     } else if (qsa_ntile && !qsa_noff && ly.has_qsa && qsa_on) {  // QSA rows (mode 7): their selected groups and tail
       struct { int K, ratio; } aq{cfg.qsa_topk, cfg.qsa_ratio};
-      e.k(kv8 ? "attn_qsa_g12_d256_kv8" : "attn_qsa_g12_d256").buf(0, qbuf).buf(1, kc[ly.idx]).buf(2, vc[ly.idx])
+      e.k(fn_gq_name(kv8 ? "attn_qsa_g12_d256_kv8" : "attn_qsa_g12_d256", cfg.hq / ly.hkv).c_str()).buf(0, qbuf).buf(1, kc[ly.idx]).buf(2, vc[ly.idx])
           .buf(3, io.block_table).buf(4, pos).buf(5, io.tseq).buf(6, attn_part).args(7, qa).buf(8, qsa_rows)
           .buf(9, ks[ly.idx]).buf(10, vs[ly.idx]).buf(11, qsa_sel).args(12, aq);
       e.groups(S3(ly.hkv, qsa_nsp, splits), S3(128));

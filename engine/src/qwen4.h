@@ -1,6 +1,8 @@
 // Qwen3.8-Flash-Next (qwen4_exp) host pieces: mixed-precision linear loading, the n-gram ids of the per-layer
 // embedding (PLE), and its table. Kernels: kernels/model/qwen4.metal.
 #pragma once
+#include <sys/mman.h>
+#include <dispatch/dispatch.h>
 #include <cmath>
 #include "weights.h"
 #include "core/config.h"
@@ -312,6 +314,8 @@ struct PleTable {
   BufRef w[4], s[4], b[4];
   int rows_per_part = 0, W = 0;
   void load(Gpu& g, const Checkpoint& ck, const std::string& prefix) {  // prefix ...ngram_embedding.shards.
+    const std::string head = prefix.substr(0, prefix.size() - std::string("shards.").size());
+    if (!ck.has(prefix + "0.weight") && ck.has(head + "0.weight")) return load_heads(g, ck, head);
     std::vector<std::string> names;
     for (int i = 0; ck.has(prefix + std::to_string(i) + ".weight"); i++) names.push_back(prefix + std::to_string(i));
     const int nsh = (int)names.size();
@@ -337,6 +341,103 @@ struct PleTable {
         ck.read_into(ck.info(n + ".weight"), w[part].ptr<char>() + (size_t)j * rows * wrow, (size_t)rows * wrow);
         ck.read_into(ck.info(n + ".scales"), s[part].ptr<char>() + (size_t)j * rows * srow, (size_t)rows * srow);
         ck.read_into(ck.info(n + ".biases"), b[part].ptr<char>() + (size_t)j * rows * srow, (size_t)rows * srow);
+      }
+    }
+  }
+  // Qwen4-35B-A3B (mlx-lm layout): one table per n-gram head, ngram_embedding.N, each with its own (prime) row count,
+  // 4-bit at group 32 or 64. Concatenated in head order (the ids already carry the head offsets) into the same 4 row
+  // ranges; a group-64 scale / bias is repeated for its two 32-groups (exact; the gather kernel reads group 32).
+  // On a Mac where the table would take more than a quarter of RAM it is not loaded: each head's tensors stay mapped
+  // from the checkpoint (page cache) and host_rows dequantizes the rows a step needs (same q * scale + bias, bf16).
+  struct MHead { const uint8_t* w; const uint16_t* s; const uint16_t* b; int64_t first; int rows, gs; };
+  std::vector<MHead> mapped;
+  static const uint8_t* map_tensor(const TensorInfo& ti) {
+    const size_t pg = (size_t)getpagesize(), lead = ti.off % pg;
+    void* m = ti.fd < 0 ? MAP_FAILED : mmap(nullptr, ti.nbytes + lead, PROT_READ, MAP_SHARED, ti.fd, (off_t)(ti.off - lead));
+    if (m == MAP_FAILED) { fprintf(stderr, "PLE: cannot map the n-gram table\n"); exit(1); }
+    madvise(m, ti.nbytes + lead, MADV_RANDOM);
+    return (const uint8_t*)m + lead;
+  }
+  static float bf(uint16_t x) { uint32_t u = (uint32_t)x << 16; float f; memcpy(&f, &u, 4); return f; }
+  static uint16_t to_bf(float f) {  // round to nearest even, as Metal's bfloat conversion
+    uint32_t u; memcpy(&u, &f, 4);
+    return (uint16_t)((u + 0x7fff + ((u >> 16) & 1)) >> 16);
+  }
+  // out[i * heads * W + h * W + d] for ids[i * heads + h], i < n.
+  void host_rows(const int* ids, int n, int heads, uint16_t* out) const {
+    const MHead* hd = mapped.data();
+    const int width = W;
+    dispatch_apply((size_t)n * heads, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t k) {
+      const MHead& m = hd[k % heads];
+      const size_t r = (size_t)(ids[k] - m.first);
+      const uint8_t* w = m.w + r * (width / 2);
+      const int G = width / m.gs;
+      uint16_t* o = out + k * width;
+      for (int d = 0; d < width; d++) {
+        const int q = (w[d / 2] >> (4 * (d & 1))) & 15;
+        o[d] = to_bf((float)q * bf(m.s[r * G + d / m.gs]) + bf(m.b[r * G + d / m.gs]));
+      }
+    });
+  }
+  void load_heads(Gpu& g, const Checkpoint& ck, const std::string& prefix) {
+    std::vector<std::string> names;
+    for (int i = 0; ck.has(prefix + std::to_string(i) + ".weight"); i++) names.push_back(prefix + std::to_string(i));
+    std::vector<int> rows(names.size()), gs(names.size());
+    int64_t total = 0;
+    for (size_t i = 0; i < names.size(); i++) {
+      const QSpec sp = qspec(ck, names[i]);
+      if (sp.bits != 4 || (sp.gs != 32 && sp.gs != 64)) { fprintf(stderr, "PLE: expected 4-bit g32 / g64\n"); exit(1); }
+      int k = 0;
+      rows[i] = check_qpart(ck, names[i], sp, &k, sp.gs);
+      gs[i] = sp.gs;
+      if (i == 0) W = k;
+      if (k != W || W % 64) { fprintf(stderr, "PLE: uneven row width\n"); exit(1); }
+      total += rows[i];
+    }
+    if (total > (1 << 30)) { fprintf(stderr, "PLE: table too large\n"); exit(1); }
+    uint64_t ram = 0;
+    size_t rl = sizeof ram;
+    sysctlbyname("hw.memsize", &ram, &rl, nullptr, 0);
+    const int force = knob::i(KN::PLE_SSD);  // 1 = table on SSD whatever the RAM, 0 = in GPU memory, -1 auto
+    if (force >= 0 ? force != 0 : (uint64_t)total * (W / 2 + W / 8) > ram / 4) {
+      int64_t first = 0;
+      for (size_t i = 0; i < names.size(); i++) {
+        mapped.push_back({map_tensor(ck.info(names[i] + ".weight")), (const uint16_t*)map_tensor(ck.info(names[i] + ".scales")),
+                          (const uint16_t*)map_tensor(ck.info(names[i] + ".biases")), first, rows[i], gs[i]});
+        first += rows[i];
+      }
+      rows_per_part = 1;
+      fprintf(stderr, "PLE: n-gram table left on SSD (%.1f GiB), rows read per step\n", total * (double)(W / 2 + W / 8) / (1 << 30));
+      return;
+    }
+    rows_per_part = (int)((total + 3) / 4);
+    const size_t wrow = (size_t)W / 2, srow = (size_t)W / 32 * 2;
+    for (int part = 0; part < 4; part++) {
+      w[part] = g.alloc((size_t)rows_per_part * wrow);
+      s[part] = g.alloc((size_t)rows_per_part * srow);
+      b[part] = g.alloc((size_t)rows_per_part * srow);
+    }
+    int64_t at = 0;  // global row
+    std::vector<uint8_t> wr;
+    std::vector<uint16_t> sr, br;
+    for (size_t i = 0; i < names.size(); i++) {
+      const int G = W / gs[i];
+      wr.resize((size_t)rows[i] * wrow);
+      sr.resize((size_t)rows[i] * G);
+      br.resize((size_t)rows[i] * G);
+      ck.read_into(ck.info(names[i] + ".weight"), wr.data(), wr.size());
+      ck.read_into(ck.info(names[i] + ".scales"), sr.data(), sr.size() * 2);
+      ck.read_into(ck.info(names[i] + ".biases"), br.data(), br.size() * 2);
+      for (int r = 0; r < rows[i]; r++, at++) {
+        const int part = (int)(at / rows_per_part);
+        const size_t local = (size_t)(at % rows_per_part);
+        memcpy(w[part].ptr<uint8_t>() + local * wrow, wr.data() + (size_t)r * wrow, wrow);
+        uint16_t* so = s[part].ptr<uint16_t>() + local * (W / 32);
+        uint16_t* bo = b[part].ptr<uint16_t>() + local * (W / 32);
+        for (int j = 0; j < W / 32; j++) {
+          so[j] = sr[(size_t)r * G + j * 32 / gs[i]];
+          bo[j] = br[(size_t)r * G + j * 32 / gs[i]];
+        }
       }
     }
   }

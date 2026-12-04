@@ -1,6 +1,6 @@
 # inferd knobs
 
-Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 659 knobs: 67 same-bits, 122 bit-changing, 233 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 102 experimental, 135 tooling.
+Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 662 knobs: 67 same-bits, 122 bit-changing, 235 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 103 experimental, 135 tooling.
 
 Values are those after the preset layer and before any model rule; `*` = the default has a model / machine / launch rule (see the doc). `--knobs` (or `INFERD_KNOBS=1`) prints the same table from a binary; `--print-config` prints the values a loaded server resolved.
 
@@ -149,7 +149,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `X1_LOOK` | bit-changing | all | 0 | 0 | 0 | 0 | StepPipeline (refactor X1, stage 3; needs X1_PICK=1 and no drafter): while every running request decodes greedily with no grammar, logit processing or logprobs and nothing waits, step n+1 (tokens fed from step n's picks on the GPU) is recorded and submitted before step n's picks are read. Drains (wa... |
 | `HY4_CLASS` | bit-changing | hy4 | 1 | 1 | 1 | 1 | hy4_server: no mixed steps (a decode step never shares a step with a prefill chunk, IDEAS #76: batch-invariant replies); 0 = mixed steps. Read in tools/hy4_server.mm |
 
-## perf (259)
+## perf (260)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -272,6 +272,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `MOE_QA8_WN` | bit-changing? | qwen moe, flash-next | 2 | 2 | 2 | 2 | QA8G tile WN |
 | `MOE_SORT_MIN` | bit-changing? | qwen moe, flash-next | 128 | 128 | 128 | 128 | routed rows from which experts are sorted |
 | `HC_V2` | bit-changing? | flash-next | 4 | 4 | 4 | 4 | hyper-connection v2 kernels up to this many rows |
+| `HC_NAT` | bit-changing? | flash-next | 0 | 0 | 0 | 0 | hyper-connection v2 kernels read native-width (4-bit) copies of their weights (hc_ndn / hc_umn: byte-identical to the widened 8-bit copy, half the bytes; ~170 MB more memory on Qwen4-35B) |
 | `HC_FUSE_UP` | bit-changing? | flash-next | 1 | 1 | 1 | 1 | rows up to which the HC up-projection is fused |
 | `GDN_PF_ALL` | bit-changing? | all | 1 | 1 | 1 | 1 | GDN prefill kernel for every chunk |
 | `FN_SPLIT_ROW` | bit-changing? | flash-next | 128 | 128 | 128 | 128 | Flash-Next split rows |
@@ -413,7 +414,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `HY4_PREFIX_MIN` | bit-changing? | hy4 | 256 | 256 | 256 | 256 | hy4_server: the shortest matched prefix a slot reuses |
 | `HY_MQ_MIN` | bit-changing? | hy4 | 1073741824 | 1073741824 | 1073741824 | 1073741824 | Hy4: rows from which prefill uses the prefill MQA kernels (hy_lmqa_mq*); default never, so a prefill row has the decode row's bits; 16 = the old split (other prefill bits) |
 
-## ops (41)
+## ops (42)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -446,6 +447,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `VISION_MARGIN_GIB` | bit-changing? | all | 0* | 0* | 0* | 0* | GPU budget headroom for the front end's vision tower [default: 1 GiB with VISION=1 on budgets up to 64 GiB, else 0] |
 | `PF8_KV_FRAC` | bit-changing? | all | 1 | 1 | 1 | 1 | PF8 auto: KV room (x max_running x max_ctx) the copies must leave |
 | `PREFILL_STEP` | bit-changing? | all | 0* | 0* | 0* | 0* | rows a step may hold while nothing decodes [default: 8192 for Flash-Next, else 0] |
+| `PLE_SSD` | bit-changing? | all | -1* | -1* | -1* | -1* | Qwen4 PLE n-gram table: 1 = left on SSD (rows gathered on the host), 0 = in GPU memory, -1 = auto [default: -1 (auto: table > RAM / 4)] |
 | `RESIDENCY` | same-bits | all | 0* | 0* | 0* | 0* | MTLResidencySet over every buffer [default: on with ANE_UNITS > 0 or without neural accelerators, else off] |
 | `SPILL_DIR` | same-bits | all | - | - | - | - | SSD tier directory (off unless set) |
 | `SPILL_GIB` | same-bits | all | 64 | 64 | 64 | 64 | SSD tier quota (GiB) |
@@ -459,7 +461,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `HY_ENGRAM_RESIDENT` | same-bits | hy4 | 0* | 0* | 0* | 0* | Hy4 Engram tables read into anonymous memory once (the same bytes; ~9.9 GiB a layer at 4-bit g32); 0 = a read-only mapping (pages on first touch) [default: hy4_server: 1 (set at start unless given); tools: 0] |
 | `INFERD_KNOBS` | same-bits | all | 0 | 0 | 0 | 0 | 1 (or --knobs): print the knob table (class, landing class, models, default, exact / fast / legacy / ane values, resolved value) after the preset layer, then exit; no model is loaded |
 
-## debug (53)
+## debug (54)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -497,6 +499,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `NAX_VPRE` | experimental | all | 0 | 0 | 0 | 0 | attention timing experiment |
 | `DUMP_LAYERS` | experimental | all | - | - | - | - | decode_test: residuals after these layers |
 | `DUMP_FILE` | experimental | all | - | - | - | - | decode_test: DUMP_LAYERS output file |
+| `PLE_DUMP` | experimental | all | - | - | - | - | decode_test check: write the last step's PLE buffers (host rows, kv out, k, gv) to this file prefix |
 | `G5_PROF` | experimental | glm5f | 0 | 0 | 0 | 0 | GLM-5.3-Flash per-section timing |
 | `G5_LAYERS` | experimental | glm5f | 0* | 0* | 0* | 0* | GLM-5.3-Flash: run only the first N layers [default: all layers] |
 | `G5_DUMP` | experimental | glm5f | - | - | - | - | GLM-5.3-Flash dump file |

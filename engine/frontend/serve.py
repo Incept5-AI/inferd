@@ -67,7 +67,7 @@ def _version():
                 return ln.split(None, 1)[1].strip()
     except OSError:
         pass
-    return "0.5.6"
+    return "0.6.0"
 
 
 VERSION = _version()  # inferd; GET /version
@@ -283,6 +283,26 @@ def _gen_default(key, ok):
 DEFAULT_TOP_K = int(_gen_default("top_k", lambda v: v == int(v) and 0 <= v <= 1 << 20) or 0)
 SPEC_CANDIDATES = 64  # the engine's speculative candidates per row (SPEC_TOPK; src/core/sampling.h kSpecTopK)
 DEFAULT_TOP_P = float(_gen_default("top_p", lambda v: 0 < v <= 1) or 1.0)
+# Qwen4-35B-A3B: the model card's sampling presets, thinking / non-thinking (used for the fields a request omits).
+try:
+    QWEN4_SAMPLING = json.load(open(os.path.join(args.model, "config.json"))).get("model_type") == "qwen4_moe"
+except (OSError, ValueError):
+    QWEN4_SAMPLING = False
+QWEN4_PRESET = {True: {"temperature": 1.0, "top_p": 0.95, "top_k": 20},
+                False: {"temperature": 0.7, "top_p": 0.80, "top_k": 20, "presence_penalty": 1.5}}
+
+
+def qwen4_preset(body):
+    if not QWEN4_SAMPLING:
+        return {}
+    kw = {**body, **(body.get("chat_template_kwargs") or {})}
+    on = kw.get("enable_thinking") is not False and kw.get("reasoning_effort") not in ("off", "none")
+    p = dict(QWEN4_PRESET[on])
+    if body.get("temperature") == 0:  # a greedy request stays greedy: no penalty added
+        p.pop("presence_penalty", None)
+    return p
+
+
 eos = gen_cfg.get("eos_token_id", gen_cfg.get("text_config", {}).get("eos_token_id", []))
 _end = [tok.convert_tokens_to_ids(t) for t in ("<|im_end|>", "<|eot|>", "<end_of_turn>", "<turn|>") if t in tok.get_vocab()]
 STOP = sorted(set(i for i in (eos if isinstance(eos, list) else [eos]) + _end if i is not None))
@@ -311,6 +331,9 @@ XHIGH_IS_MAX = not EFFORT_TEMPLATE and bool(re.search(r"""["']max["']""", _tpl))
 def template_kw(kw):
     """Map the API's switches (enable_thinking, reasoning_effort none..xhigh) onto the template's own: a no_think / high /
     max template (Hy4), or xhigh -> max where the template stops at max."""
+    if QWEN4_SAMPLING and kw.get("reasoning_effort") in ("none", "medium", "max"):
+        eff = {"none": "off", "medium": "high", "max": "xhigh"}[kw["reasoning_effort"]]
+        kw = {**kw, "reasoning_effort": eff, **({"enable_thinking": False} if eff == "off" else {})}
     if XHIGH_IS_MAX and kw.get("reasoning_effort") == "xhigh":
         return {**kw, "reasoning_effort": "max"}
     if not EFFORT_TEMPLATE:
@@ -3145,10 +3168,13 @@ async def complete(body, prompts=None):
 
     def given(*keys, default):  # the first field present and not null; 0 is a value, never "absent"
         return next((body[k] for k in keys if body.get(k) is not None), default)
-    top_k = int(given("top_k", default=DEFAULT_TOP_K))
+    preset = qwen4_preset(body)
+    if "presence_penalty" in preset and body.get("presence_penalty") is None:
+        body = {**body, "presence_penalty": preset["presence_penalty"]}
+    top_k = int(given("top_k", default=preset.get("top_k", DEFAULT_TOP_K)))
     stop_ids = sorted(set(([] if body.get("ignore_eos") else STOP) + user_stop_ids))  # ignore_eos: vLLM's field
     gen = {"max_tokens": int(given("max_tokens", "max_completion_tokens", default=4096 if chat else 16)),
-           "temperature": float(given("temperature", default=0.7)), "top_p": float(given("top_p", default=DEFAULT_TOP_P)),
+           "temperature": float(given("temperature", default=preset.get("temperature", 0.7))), "top_p": float(given("top_p", default=preset.get("top_p", DEFAULT_TOP_P))),
            "top_k": max(0, top_k), "stop": stop_ids}
     if body.get("seed") is not None:
         gen["seed"] = int(body["seed"])

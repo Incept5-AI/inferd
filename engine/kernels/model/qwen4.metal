@@ -132,7 +132,10 @@ kernel void ple_gate(device const bfloat* keys [[buffer(0)]], device const bfloa
   if (sg == 0) part[0] = simd_sum(lane < 32 ? part[lane] : 0.f);
   threadgroup_barrier(mem_flags::mem_threadgroup);
   float g = float(bfloat(part[0] / sqrt(float(p.H))));
-  g = float(bfloat(sign(g) * sqrt(max(fabs(g), 1e-6f))));
+  // Not sign(g) * r: Metal's sign() returns wrong values on the M6 GPU (2026-12-04: the PLE gate in isolation, max
+  // error 0.24 on M6, 0.004 on M5 Ultra; this select form is exact on both). Same value wherever sign() works.
+  const float r = sqrt(max(fabs(g), 1e-6f));
+  g = float(bfloat(g < 0.f ? -r : g > 0.f ? r : 0.f));
   const float sgm = float(bfloat(1.f / (1.f + exp(-g))));
   for (int i = tid; i < p.H; i += 1024)
     gv[base + i] = bfloat(sgm * float(kv[(size_t)t * p.kv_stride + p.val_off + i]));
@@ -743,6 +746,10 @@ template [[host_name("fn_q_pack_g12")]] kernel void fn_q_pack<12>(device const b
     device const int*, constant GqaArgs&, uint2, uint);
 template [[host_name("fn_q_pack_i8_g12")]] kernel void fn_q_pack_i8<12>(device const bfloat*, device int8_t*,
     device const int*, device const int*, constant GqaArgs&, device float*, uint2, uint, uint, uint);
+template [[host_name("fn_q_pack_g8")]] kernel void fn_q_pack<8>(device const bfloat*, device bfloat*, device const int*,
+    device const int*, constant GqaArgs&, uint2, uint);
+template [[host_name("fn_q_pack_i8_g8")]] kernel void fn_q_pack_i8<8>(device const bfloat*, device int8_t*,
+    device const int*, device const int*, constant GqaArgs&, device float*, uint2, uint, uint, uint);
 
 // MASK (QSA union tiles): kbeg holds one byte per gathered key and sequence b (stride p.qtiles), bit r set when row
 // r of the tile attends to that key; otherwise as below.
@@ -999,6 +1006,26 @@ ATTN_FN_H(true, false, true, "attn_fn_g12_kv8_m_hl") ATTN_FN_H(true, true, true,
       constant GqaArgs&, device const int*, device const int*, device const float*, device const float*,          \
       device const int*, device const float*, uint3, uint, uint);
 ATTN_FN_M(false, false, "attn_fn_g12_m") ATTN_FN_M(true, false, "attn_fn_g12_kv8_m") ATTN_FN_M(true, true, "attn_fn_g12_kv8_iq_m")
+#define ATTN_FN8(KV8, IQ, NAME)                                                                                  \
+  template [[host_name(NAME)]] kernel void attn_fn<8, KV8, 8, IQ>(device const void*, device const void*,         \
+      device const void*, device const int*, device const int*, device const int*, device float*, constant GqaArgs&, \
+      device const int*, device const int*, device const float*, device const float*, device const int*,          \
+      device const float*, uint3, uint, uint);
+ATTN_FN8(false, false, "attn_fn_g8") ATTN_FN8(true, false, "attn_fn_g8_kv8") ATTN_FN8(true, true, "attn_fn_g8_kv8_iq")
+#define ATTN_FN_H8(KV8, IQ, MASK, NAME)                                                                          \
+  template [[host_name(NAME)]] kernel void attn_fn<8, KV8, 8, IQ, 48, false, MASK, true>(device const void*,     \
+      device const void*, device const void*, device const int*, device const int*, device const int*, device float*, \
+      constant GqaArgs&, device const int*, device const int*, device const float*, device const float*,          \
+      device const int*, device const float*, uint3, uint, uint);
+ATTN_FN_H8(false, false, false, "attn_fn_g8_hl") ATTN_FN_H8(true, false, false, "attn_fn_g8_kv8_hl")
+ATTN_FN_H8(true, true, false, "attn_fn_g8_kv8_iq_hl") ATTN_FN_H8(false, false, true, "attn_fn_g8_m_hl")
+ATTN_FN_H8(true, false, true, "attn_fn_g8_kv8_m_hl") ATTN_FN_H8(true, true, true, "attn_fn_g8_kv8_iq_m_hl")
+#define ATTN_FN_M8(KV8, IQ, NAME)                                                                                \
+  template [[host_name(NAME)]] kernel void attn_fn<8, KV8, 8, IQ, 48, false, true>(device const void*,          \
+      device const void*, device const void*, device const int*, device const int*, device const int*, device float*, \
+      constant GqaArgs&, device const int*, device const int*, device const float*, device const float*,          \
+      device const int*, device const float*, uint3, uint, uint);
+ATTN_FN_M8(false, false, "attn_fn_g8_m") ATTN_FN_M8(true, false, "attn_fn_g8_kv8_m") ATTN_FN_M8(true, true, "attn_fn_g8_kv8_iq_m")
 
 // ---------------------------------------------------------------------------------------------------------------------
 // QSA: Qwen Sparse Attention (Flash-Next's attention layers; semantics from mlx_vlm 0.7.8 qwen4_exp and oMLX's vendored
@@ -1343,6 +1370,12 @@ kernel void attn_qsa(device const bfloat* q [[buffer(0)]], device const void* Kc
       device const int*, device const float*, device const float*, device const int*, constant QsaAttnArgs&, uint3, \
       uint, uint, uint);
 ATTN_QSA(false, "attn_qsa_g12_d256") ATTN_QSA(true, "attn_qsa_g12_d256_kv8")
+#define ATTN_QSA8(KV8, NAME)                                                                                       \
+  template [[host_name(NAME)]] kernel void attn_qsa<8, 256, KV8>(device const bfloat*, device const void*,       \
+      device const void*, device const int*, device const int*, device const int*, device float*, constant GqaArgs&, \
+      device const int*, device const float*, device const float*, device const int*, constant QsaAttnArgs&, uint3, \
+      uint, uint, uint);
+ATTN_QSA8(false, "attn_qsa_g8_d256") ATTN_QSA8(true, "attn_qsa_g8_d256_kv8")
 
 // QSA decode / verify rows on the tensor units: copy each sparse row's selected K/V (and KV8 scales) into a contiguous
 // scratch pool (row i owns pages [i P, (i + 1) P)), so attn_fn runs on it unchanged as one 1-row "sequence" per sparse

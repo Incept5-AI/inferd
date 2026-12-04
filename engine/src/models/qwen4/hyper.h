@@ -5,13 +5,16 @@
 
 inline Layer::Hyper Qwen35::load_hyper(const Checkpoint& ck, const std::string& p, bool inject) {
   Layer::Hyper h;
-  h.norm = ck.load(g, p + "hc_norm.weight");
+  h.norm = load_zc(ck, p + "hc_norm.weight");
   // 8-bit even with Q4_NATIVE56 (the two-launch kernels read the widened 8-bit copy). FN_HC4 (4-bit weights kept
   // 4-bit) was withdrawn on 23 Nov: it moved chunk-1 bits on the real checkpoint for under 1% of a decode step.
   // No native-width copies (FN_NATIVE_HC, removed 28 Nov: slower, +0.6 ms at Studio FN 2k B=1): the widened 8-bit copy.
-  if (inject) h.dn = load_qlinear_any(g, ck, {p + "input_mix_weight_down", p + "block_inject_weight"}, 384, true, false);
-  else h.dn = load_qlinear_any(g, ck, {p + "input_mix_weight_down"}, 384, true, false);
-  h.up = load_qlinear_any(g, ck, {p + "input_mix_weight_up"}, 0, true, false);
+  // mlx-lm's Qwen4 conversion appends block_inject_weight's rows to input_mix_weight_down.
+  const bool merged = inject && !ck.has(p + "block_inject_weight.weight");
+  if (merged && ck.dim(p + "input_mix_weight_down.weight", 2, 0) != cfg.hc_low + cfg.hc) ck.reject(p + "input_mix_weight_down.weight", "no block_inject_weight and no merged inject rows");
+  if (inject && !merged) h.dn = load_qlinear_any(g, ck, {p + "input_mix_weight_down", p + "block_inject_weight"}, 384, true, false, hc_nat);
+  else h.dn = load_qlinear_any(g, ck, {p + "input_mix_weight_down"}, 384, true, false, hc_nat);
+  h.up = load_qlinear_any(g, ck, {p + "input_mix_weight_up"}, 0, true, false, hc_nat);
   return h;
 }
 
@@ -28,13 +31,21 @@ inline void Qwen35::hyper_pre(Enc& e, const Layer::Hyper& h, int T, bool inject,
     // One output row a simdgroup (HC_RPS, removed 28 Nov: 2 / 4 rows ran the same bits +0.51 ms slower, fn-decode 25 Nov)
     char hn[16];
     snprintf(hn, sizeof hn, "hc_nd%d", h.dn.bits);
-    if (on("hcnd"))  // SKIP=hcnd / hcum / mrouter / mgu / mdn: timing only
+    // HC_NAT: the native-width copies (hc_ndn / hc_umn, byte-identical, half the weight bytes; unflipped only)
+    const bool nat = hc_nat && h.dn.nat.buf && h.up.nat.buf && !xd && !xu;
+    if (on("hcnd") && nat)
+      e.k("hc_ndn").buf(0, hx).buf(1, pend ? pend_branch : hx).buf(2, injw).buf(3, h.norm)
+          .buf(4, h.dn.nat).buf(5, h.dn.s).buf(6, h.dn.b).buf(7, hnorm).buf(8, hparts).args(9, na).buf(10, h.dn.segs).args(11, h.dn.nsegs);
+    else if (on("hcnd"))  // SKIP=hcnd / hcum / mrouter / mgu / mdn: timing only
       e.k(hn).buf(0, hx).buf(1, pend ? pend_branch : hx).buf(2, injw).buf(3, h.norm)
           .buf(4, h.dn.wq).buf(5, h.dn.s).buf(6, h.dn.b).buf(7, hnorm).buf(8, hparts).args(9, na);
     if (on("hcnd")) e.groups(S3((NR + 7) / 8, cfg.hc, T), S3(256));
     struct { int H, hc, R, NR, pend, inject, xr; } ua{H, cfg.hc, cfg.hc_low, NR, pend, inject, xu};
     snprintf(hn, sizeof hn, "hc_um%d", h.up.bits);
-    if (on("hcum")) e.k(hn).buf(0, hparts).buf(1, h.up.wq).buf(2, h.up.s).buf(3, h.up.b)
+    if (on("hcum") && nat) e.k("hc_umn").buf(0, hparts).buf(1, h.up.nat).buf(2, h.up.s).buf(3, h.up.b)
+        .buf(4, hnorm).buf(5, out).buf(6, injw_alt).buf(7, hx).buf(8, pend ? pend_branch : hx).buf(9, injw).args(10, ua)
+        .buf(11, h.up.segs).args(12, h.up.nsegs);
+    else if (on("hcum")) e.k(hn).buf(0, hparts).buf(1, h.up.wq).buf(2, h.up.s).buf(3, h.up.b)
         .buf(4, hnorm).buf(5, out).buf(6, injw_alt).buf(7, hx).buf(8, pend ? pend_branch : hx).buf(9, injw).args(10, ua);
     if (on("hcum")) e.groups(S3((H + 7) / 8, T), S3(256));
     pend_for = nullptr;
@@ -110,18 +121,32 @@ inline void Qwen35::encode_ple(Enc& e, const Layer& ly, int T, int S) {
   const int H = cfg.hidden, HH = cfg.hc * H;
   struct { int heads, W, rows_per_part; } ga{ngram.heads, ple_table.W, ple_table.rows_per_part};
   auto& t = ple_table;
-  e.k("ple_gather").buf(0, t.w[0]).buf(1, t.w[1]).buf(2, t.w[2]).buf(3, t.w[3]).buf(4, t.s[0]).buf(5, t.s[1])
-      .buf(6, t.s[2]).buf(7, t.s[3]).buf(8, t.b[0]).buf(9, t.b[1]).buf(10, t.b[2]).buf(11, t.b[3])
-      .buf(12, ple_ids_buf).buf(13, ple_emb).args(14, ga);
-  e.threads(S3(t.W, ngram.heads, T), S3(32, 8, 1));
+  const bool host_ple = !t.mapped.empty();
+  const BufRef emb = host_ple ? ple_host_emb() : ple_emb;
+  if (!host_ple) {
+    e.k("ple_gather").buf(0, t.w[0]).buf(1, t.w[1]).buf(2, t.w[2]).buf(3, t.w[3]).buf(4, t.s[0]).buf(5, t.s[1])
+        .buf(6, t.s[2]).buf(7, t.s[3]).buf(8, t.b[0]).buf(9, t.b[1]).buf(10, t.b[2]).buf(11, t.b[3])
+        .buf(12, ple_ids_buf).buf(13, ple_emb).args(14, ga);
+    e.threads(S3(t.W, ngram.heads, T), S3(32, 8, 1));
+  }
   lin.a8_ready = false;
-  gemm(e, ple_emb, ly.ple_kv, ple_kvout, T, 0);
+  gemm(e, emb, ly.ple_kv, ple_kvout, T, 0);
   lin.flush_split(e);
   struct { int H, hc, in_stride; float eps; } nk{H, cfg.hc, HH + H, cfg.eps}, nq{H, cfg.hc, HH, cfg.eps};
   e.k("hc_norm").buf(0, ple_kvout).buf(1, ly.ple_nk).buf(2, ple_k).args(3, nk);
   e.groups(S3(cfg.hc, T), S3(1024));
+  if (dbg_ple) {  // PLE_DUMP (decode_test): hx as the PLE layer reads it
+    const uint32_t nv = (uint32_t)((size_t)T * HH * 2 / 16);
+    e.k("copy_u4").buf(0, hx).buf(1, dbg_hx).args(2, nv);
+    e.threads(S3(nv), S3(256));
+  }
   e.k("hc_norm").buf(0, hx).buf(1, ly.ple_nq).buf(2, hnorm).args(3, nq);
   e.groups(S3(cfg.hc, T), S3(1024));
+  if (dbg_ple) {  // ... and the normed queries
+    const uint32_t nv = (uint32_t)((size_t)T * HH * 2 / 16);
+    e.k("copy_u4").buf(0, hnorm).buf(1, dbg_q).args(2, nv);
+    e.threads(S3(nv), S3(256));
+  }
   struct { int H, hc, kv_stride, val_off; } pg{H, cfg.hc, HH + H, HH};
   e.k("ple_gate").buf(0, ple_k).buf(1, hnorm).buf(2, ple_kvout).buf(3, ple_gv).args(4, pg);
   e.groups(S3(cfg.hc, T), S3(1024));
