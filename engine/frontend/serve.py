@@ -263,7 +263,17 @@ class LIM:  # service-wide budgets (Codex review R02, R12), all checked before t
     sessions = _env_num("INFERD_MAX_SESSIONS", 4096, 1, 1 << 24)
     session_ttl = _env_num("INFERD_SESSION_TTL", 0.0, 0.0, 1e9, float)
 
-tok = AutoTokenizer.from_pretrained(args.model)
+def _tokenizer_dir(model):
+    """Qwen's own Qwen4 releases (Qwen/Qwen4-35B-A3B, -FP8) keep a tiktoken tokenizer at the root with no chat template;
+    the Hugging Face tokenizer and chat_template.jinja are in tokenizer-compat/ (an mlx conversion copies those to the
+    root). A directory with its own tokenizer.json is used as it is."""
+    compat = os.path.join(model, "tokenizer-compat")
+    if not os.path.isfile(os.path.join(model, "tokenizer.json")) and os.path.isfile(os.path.join(compat, "tokenizer.json")):
+        return compat
+    return model
+
+
+tok = AutoTokenizer.from_pretrained(_tokenizer_dir(args.model))
 # Stop ids: generation_config.json when the checkpoint has one, else config.json (e.g. mlx-community Qwen3.5-9B).
 _cfg_path = next(p for p in (f"{args.model}/generation_config.json", f"{args.model}/config.json") if os.path.exists(p))
 gen_cfg = json.load(open(_cfg_path))

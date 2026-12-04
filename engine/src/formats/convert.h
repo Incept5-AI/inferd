@@ -181,11 +181,15 @@ struct ConvertedSource : TensorSource {
 
   // Which source tensors become affine linears: 2-D BF16 `.weight` of the text model whose rows are whole groups
   // (mlx_vlm's predicate: modules with to_quantized, weight.size % 64 == 0; the vision tower is not served here).
+  // Also 3-D bf16 expert stacks [E, N, K] under `.switch_mlp.` (Qwen4 HF loads, qwen4_hf.h), quantised row by row as
+  // [E * N, K] (mlx's rule is per row of K), and never a name the sanitize keeps in bf16 (Qwen4: the MoE router).
   bool quant_target(const std::string& c, const TensorInfo& ti) const {
-    if (!bits || ti.dtype != "BF16" || ti.shape.size() != 2) return false;
+    const bool stack = ti.shape.size() == 3 && c.find(".switch_mlp.") != std::string::npos;
+    if (!bits || ti.dtype != "BF16" || (ti.shape.size() != 2 && !stack)) return false;
     if (c.size() < 7 || c.compare(c.size() - 7, 7, ".weight") != 0) return false;
     if (c.rfind("vision_tower.", 0) == 0 || c.find(".vision_tower.") != std::string::npos) return false;
-    return ti.shape[1] % gs == 0 && ti.shape[0] > 0;
+    if (sz.keeps_bf16(c)) return false;
+    return ti.shape.back() % gs == 0 && ti.shape[0] > 0;
   }
 
   ConvertedSource(std::unique_ptr<TensorSource> in, const NameMap& nm, const Sanitize& s, int quant_bits, int group)
@@ -208,10 +212,15 @@ struct ConvertedSource : TensorSource {
       n_renamed += c != k;
       if (quant_target(c, ti)) {
         const std::string p = c.substr(0, c.size() - 7);
-        const int64_t N = ti.shape[0], K = ti.shape[1];
-        add(c, vt({Virt::Codes, p, ti}, "U32", {N, K * bits / 32}, (size_t)N * K * bits / 8));
-        add(p + ".scales", vt({Virt::Scales, p, ti}, "BF16", {N, K / gs}, (size_t)N * (K / gs) * 2));
-        add(p + ".biases", vt({Virt::Biases, p, ti}, "BF16", {N, K / gs}, (size_t)N * (K / gs) * 2));
+        const int64_t K = ti.shape.back();
+        int64_t N = 1;  // rows: every leading dimension
+        for (size_t i = 0; i + 1 < ti.shape.size(); i++) N *= ti.shape[i];
+        std::vector<int64_t> lead(ti.shape.begin(), ti.shape.end() - 1), sq = lead, ss = lead;
+        sq.push_back(K * bits / 32);
+        ss.push_back(K / gs);
+        add(c, vt({Virt::Codes, p, ti}, "U32", sq, (size_t)N * K * bits / 8));
+        add(p + ".scales", vt({Virt::Scales, p, ti}, "BF16", ss, (size_t)N * (K / gs) * 2));
+        add(p + ".biases", vt({Virt::Biases, p, ti}, "BF16", ss, (size_t)N * (K / gs) * 2));
         n_quant++;
       } else if (sz.adds_one(c) && ti.dtype == "BF16") {
         add(c, vt({Virt::PlusOne, c, ti}, ti.dtype, ti.shape, ti.nbytes));
@@ -335,7 +344,9 @@ struct ConvertedSource : TensorSource {
 
   std::shared_ptr<Quant> quantize(const TensorInfo& w) const {
     auto t0 = std::chrono::steady_clock::now();
-    const int64_t N = w.shape[0], K = w.shape[1];
+    const int64_t K = w.shape.back();
+    int64_t N = 1;
+    for (size_t i = 0; i + 1 < w.shape.size(); i++) N *= w.shape[i];
     std::vector<uint16_t> src((size_t)N * K);
     inner->read(w, src.data());
     auto qz = std::make_shared<Quant>();

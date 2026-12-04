@@ -20,6 +20,7 @@
 #include "formats/source.h"
 #include "formats/convert.h"
 #include "formats/gguf_qwen35.h"
+#include "formats/qwen4_hf.h"
 
 // A checkpoint as the loaders see it (refactor P17: a thin wrapper over a formats::TensorSource; today always a
 // SafetensorsSource). The members the loaders and tools use (dir, nocache, t, config, the static helpers) are the
@@ -46,6 +47,14 @@ struct Checkpoint {
       return finish_conv(std::make_unique<formats::ConvertedSource>(std::move(gq), formats::NameMap::mlx(), formats::Sanitize::none(),
                                                                      qb, 64), d, true);
     }
+    // Qwen4-35B-A3B in Qwen's own Hugging Face layout (Qwen/Qwen4-35B-A3B bf16, Qwen/Qwen4-35B-A3B-FP8): mlx_lm's
+    // sanitize (qwen4_hf.h), then quantised at load to MLX affine at LOAD_QUANT bits, 8 when unset (the Qwen4 loaders
+    // hold experts, the n-gram table and the hyper-connections only quantised). Conversion cache as for LOAD_QUANT.
+    if (m.identity() && qwen4_hf(d)) {
+      const int b = qb ? qb : 8;
+      return finish_conv(std::make_unique<formats::ConvertedSource>(std::make_unique<formats::Qwen4HfSource>(d), formats::NameMap::mlx(),
+                                                                     formats::Sanitize::hf_qwen4(), b, 64), d, false);
+    }
     auto s = std::make_unique<formats::SafetensorsSource>(d, m);
     const bool hf = m.identity() && s->t.count("model.language_model.embed_tokens.weight");
     if (!qb && !hf) return s;
@@ -61,6 +70,20 @@ struct Checkpoint {
     if (hf) nm.drop = {"model.visual."};
     const std::string dir = s->dir;
     return finish_conv(std::make_unique<formats::ConvertedSource>(std::move(s), nm, hf ? formats::Sanitize::hf_qwen35() : formats::Sanitize::none(), qb, 64), dir, false);
+  }
+  // A Qwen4 (model_type qwen4_moe) checkpoint in Hugging Face layout: its index names model.language_model.* tensors.
+  static bool qwen4_hf(const std::string& d) {
+    struct stat st;
+    if (stat((d + "/config.json").c_str(), &st) != 0 || stat((d + "/model.safetensors.index.json").c_str(), &st) != 0) return false;
+    try {
+      json::Value c = json::parse(slurp(d + "/config.json"));
+      const json::Value& tc = c.has("text_config") ? c["text_config"] : c;
+      if (c["model_type"].s != "qwen4_moe" && tc["model_type"].s != "qwen4_moe") return false;
+      json::Value ix = json::parse(slurp(d + "/model.safetensors.index.json"));
+      return ix["weight_map"].has("model.language_model.embed_tokens.weight");
+    } catch (...) {
+      return false;
+    }
   }
   static std::unique_ptr<formats::TensorSource> finish_conv(std::unique_ptr<formats::ConvertedSource> c, const std::string& dir, bool gguf) {
     const int qb = c->bits;
@@ -86,7 +109,7 @@ struct Checkpoint {
       }
     }
     size_t all = 0, conv = 0;
-    for (auto& [k, ti] : c->inner->t) { all += ti.nbytes; if (ti.dtype == "BF16" && ti.shape.size() == 2) conv += ti.nbytes; }
+    for (auto& [k, ti] : c->inner->t) { all += ti.nbytes; if (ti.dtype == "BF16" && ti.shape.size() >= 2) conv += ti.nbytes; }
     if (gguf) all /= 3;  // a GGUF reads ~4-5 bits a value where the bf16 view counts 16
     // estimate: reads at 2.5 GB/s (the SanDisk studio volume) + quantising at ~4 GiB/s of bf16, pipelined (results/loaders-2026-11-28 s5c)
     const double est = all / 2.5e9 + conv / 1073741824.0 / 4.0;  // measured rates (load_plan: pipelined conversion)

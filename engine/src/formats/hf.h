@@ -19,6 +19,12 @@ struct Sanitize {
   std::string name = "none";
   std::vector<std::string> plus_one;  // canonical-name suffixes whose bf16 values get + 1
   bool conv_moveaxis = false;
+  std::vector<std::string> keep_bf16;  // canonical-name suffixes never quantised at load (mlx_lm's predicate)
+  bool keeps_bf16(const std::string& canonical) const {
+    for (auto& s : keep_bf16)
+      if (canonical.size() >= s.size() && canonical.compare(canonical.size() - s.size(), s.size(), s) == 0) return true;
+    return false;
+  }
   bool adds_one(const std::string& canonical) const {
     for (auto& s : plus_one)
       if (canonical.size() >= s.size() && canonical.compare(canonical.size() - s.size(), s.size(), s) == 0) return true;
@@ -31,6 +37,18 @@ struct Sanitize {
     z.plus_one = {".input_layernorm.weight", ".post_attention_layernorm.weight", "model.norm.weight", ".q_norm.weight",
                   ".k_norm.weight"};
     z.conv_moveaxis = true;
+    return z;
+  }
+  // Qwen4-35B-A3B (mlx_lm models/qwen4_exp checkpoint.py `_FOLD_ONE`, model.py `quant_predicate`): the norms stored as
+  // w for a 1 + w scale (NOT linear_attn.norm), conv1d [C, 1, k] -> [C, k, 1], and the MoE router (mlp.gate) never
+  // quantised. The rest of sanitize (renames, experts, inject, n-gram re-split, FP8 decode) is Qwen4HfSource's.
+  static Sanitize hf_qwen4() {
+    Sanitize z;
+    z.name = "hf-qwen4";
+    z.plus_one = {"q_layernorm.weight", "k_layernorm.weight", "q_norm.weight", "k_norm.weight",
+                  "hc_norm.weight", "norm_key.weight", "norm_query.weight", "norm_conv.weight"};
+    z.conv_moveaxis = true;
+    z.keep_bf16 = {".mlp.gate.weight"};
     return z;
   }
 };
