@@ -97,12 +97,26 @@ int main(int argc, char** argv) {
       }
       int last_n = 0;
       double gsum = 0;  // GPU seconds over every step (ogq-all: speed from the same real-text runs as the bytes)
+      // LOGITS_ALL=<prefix> (chunk 1 only): every step's logits appended to <prefix>_<b+1>.f32, one file per sequence
+      std::vector<std::unique_ptr<std::ofstream>> allf;
+      if (const char* la = knob::raw(KN::LOGITS_ALL)) {
+        if (first != 1 || chunk != 1) { fprintf(stderr, "check: LOGITS_ALL needs chunk 1\n"); return 1; }
+        for (int b = 0; b < B; b++) allf.push_back(std::make_unique<std::ofstream>(std::string(la) + "_" + std::to_string(b + 1) + ".f32", std::ios::binary));
+      }
       for (int t = 0; t < T; t += (t == 0 ? first : chunk)) {
         int n = std::min(t == 0 ? first : chunk, T - t);
         last_n = n;
         std::vector<core::SeqStep> w;
         for (int b = 0; b < B; b++) w.push_back({b, &blocks[b], t, toks[b].data() + t, n});
         gsum += run(g, m, m.set_batch(core::StepHost::of(w)), B);
+        if (!allf.empty()) {
+          std::vector<float> row(m.cfg.vocab);
+          for (int b = 0; b < B; b++) {
+            const uint16_t* lp = m.io.logits.ptr<uint16_t>() + (size_t)b * m.cfg.vocab;
+            for (int v = 0; v < m.cfg.vocab; v++) { uint32_t u = (uint32_t)lp[v] << 16; memcpy(&row[v], &u, 4); }
+            allf[b]->write((const char*)row.data(), row.size() * 4);
+          }
+        }
       }
       printf("check steps: GPU %.3f s (%d x %d tokens)\n", gsum, B, T);
       std::vector<float> lf((size_t)B * m.cfg.vocab);

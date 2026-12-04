@@ -20,6 +20,8 @@
 #include "formats/source.h"
 #include "formats/convert.h"
 #include "formats/gguf_qwen35.h"
+#include "formats/gguf_qwen4.h"
+#include <dirent.h>
 
 // A checkpoint as the loaders see it (refactor P17: a thin wrapper over a formats::TensorSource; today always a
 // SafetensorsSource). The members the loaders and tools use (dir, nocache, t, config, the static helpers) are the
@@ -41,6 +43,17 @@ struct Checkpoint {
     const int qb = quant >= 0 ? quant : knob::i(KN::LOAD_QUANT);
     // A .gguf file (llama.cpp): the qwen35 architecture, every tensor dequantised to bf16 (GgufQwen35Source), then
     // LOAD_QUANT's MLX re-quantisation on top when set (the default for machines where bf16 does not fit: load_plan).
+    const std::string gg = gguf_entry(d);
+    if (!gg.empty() && gguf_arch(gg) == "qwen4exp") {
+      // A Qwen4 GGUF (llama.cpp qwen4exp; split files included): every tensor dequantised to bf16 by the Qwen4 map,
+      // then each linear re-quantised to MLX affine at its GGUF type's precision class (8: Q5_K and wider, F16/BF16;
+      // 4: 4-bit types and below), group 64; LOAD_QUANT=8 instead takes every linear to 8 bits.
+      auto gq = std::make_unique<formats::GgufQwen4Source>(gg);
+      formats::GgufQwen4Source* raw = gq.get();
+      std::function<int(const std::string&)> bf = [raw, qb](const std::string& c) { const int b = raw->bits_for(c); return b && qb == 8 ? 8 : b; };
+      return finish_conv(std::make_unique<formats::ConvertedSource>(std::move(gq), formats::NameMap::mlx(), formats::Sanitize::none(),
+                                                                     4, 64, bf), gg, true);
+    }
     if (d.size() > 5 && d.compare(d.size() - 5, 5, ".gguf") == 0) {
       auto gq = std::make_unique<formats::GgufQwen35Source>(std::make_unique<formats::GgufSource>(d));
       return finish_conv(std::make_unique<formats::ConvertedSource>(std::move(gq), formats::NameMap::mlx(), formats::Sanitize::none(),
@@ -61,6 +74,28 @@ struct Checkpoint {
     if (hf) nm.drop = {"model.visual."};
     const std::string dir = s->dir;
     return finish_conv(std::make_unique<formats::ConvertedSource>(std::move(s), nm, hf ? formats::Sanitize::hf_qwen35() : formats::Sanitize::none(), qb, 64), dir, false);
+  }
+  // A GGUF entry point: the file itself, or in a directory holding .gguf files and no safetensors, the first shard
+  // (sorted: <stem>-00001-of-0000n.gguf comes first). "" when d is neither.
+  static std::string gguf_entry(const std::string& d) {
+    if (d.size() > 5 && d.compare(d.size() - 5, 5, ".gguf") == 0) return d;
+    DIR* dp = opendir(d.c_str());
+    if (!dp) return "";
+    std::vector<std::string> g;
+    bool st = false;
+    while (struct dirent* e = readdir(dp)) {
+      const std::string n = e->d_name;
+      if (n.size() > 12 && n.compare(n.size() - 12, 12, ".safetensors") == 0) st = true;
+      if (n.size() > 5 && n.compare(n.size() - 5, 5, ".gguf") == 0 && n.rfind("mtp-", 0) != 0) g.push_back(n);
+    }
+    closedir(dp);
+    if (st || g.empty()) return "";
+    std::sort(g.begin(), g.end());
+    return d + "/" + g[0];
+  }
+  static std::string gguf_arch(const std::string& f) {
+    formats::GgufSource g(f);
+    return g.cfg.has("general.architecture") ? g.cfg["general.architecture"].s : "";
   }
   static std::unique_ptr<formats::TensorSource> finish_conv(std::unique_ptr<formats::ConvertedSource> c, const std::string& dir, bool gguf) {
     const int qb = c->bits;

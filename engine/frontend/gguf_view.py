@@ -26,6 +26,7 @@ Standard library only (run.sh runs it with python -I). The file is untrusted: ev
 import hashlib
 import json
 import os
+import re
 import shutil
 import struct
 import sys
@@ -39,7 +40,7 @@ SUPPORTED = {0: "F32", 1: "F16", 30: "BF16", 8: "Q8_0", 2: "Q4_0", 12: "Q4_K", 1
 TYPE_NAMES = {3: "Q4_1", 6: "Q5_0", 7: "Q5_1", 9: "Q8_1", 10: "Q2_K", 15: "Q8_K", 16: "IQ2_XXS", 17: "IQ2_XS",
               18: "IQ3_XXS", 19: "IQ1_S", 22: "IQ2_S", 24: "I8", 25: "I16", 26: "I32", 27: "I64", 28: "F64",
               29: "IQ1_M", 39: "MXFP4", 40: "NVFP4", **SUPPORTED}
-ARCHS = ("qwen35",)  # GgufQwen35Source
+ARCHS = ("qwen35", "qwen4exp")  # GgufQwen35Source; GgufQwen4Source (Qwen4-35B-A3B, split files read as one)
 # llama.cpp's qwen35 pre-tokenizer is the Qwen3.5 tokenizer.json regex (with \p{M}); transformers' Qwen3_5Tokenizer
 # applies the same one whatever tokenizer.json says
 QWEN35_REGEX = (r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*"
@@ -169,15 +170,33 @@ def _f32(x):
     return x
 
 
+def split_paths(path):
+    """The shards of a split GGUF (<stem>-0000k-of-0000n.gguf), in order; [path] for one file."""
+    m = re.match(r"^(.*)-([0-9]{5})-of-([0-9]{5})\.gguf$", path)
+    if not m:
+        return [path]
+    n = int(m.group(3))
+    return [f"{m.group(1)}-{i:05d}-of-{n:05d}.gguf" for i in range(1, n + 1)]
+
+
 def check(kv, ts, path):
     """Refuse what the engine cannot load, with the reason."""
-    if int(kv.get("split.count", kv.get("general.split.count", 1)) or 1) > 1:
+    if kv.get("general.architecture") == "qwen4exp" and int(kv.get("split.count", 1) or 1) > 1:
+        # the engine reads Qwen4's split files as one (src/formats/gguf_qwen4.h): from the first shard, all present
+        parts = split_paths(path)
+        if len(parts) != int(kv["split.count"]) or parts[0] != path:
+            raise Refused(f"{os.path.basename(path)}: start from the first part of the split GGUF (-00001-of-...)")
+        for q in parts[1:]:
+            if not os.path.isfile(q):
+                raise Refused(f"{os.path.basename(q)} (part of the split GGUF) is missing")
+            ts = ts + read_gguf(q)[1]
+    elif int(kv.get("split.count", kv.get("general.split.count", 1)) or 1) > 1:
         raise Refused(f"{os.path.basename(path)} is one part of a split GGUF; merge the parts into one file first "
                       "(llama.cpp: llama-gguf-split --merge FIRST-PART OUT.gguf)")
     arch = kv.get("general.architecture", "?")
     if arch not in ARCHS:
-        raise Refused(f"GGUF architecture '{arch}' is not served on the Mac (0.5.1 reads qwen35: Qwen3.5 / 3.6 / 3.8 "
-                      "dense); use the model's MLX or Hugging Face checkpoint")
+        raise Refused(f"GGUF architecture '{arch}' is not served on the Mac (qwen35: Qwen3.5 / 3.6 / 3.8 dense; "
+                      "qwen4exp: Qwen4-35B-A3B); use the model's MLX or Hugging Face checkpoint")
     bad = {}
     for name, ty, _ in ts:
         if ty not in SUPPORTED:
@@ -203,6 +222,14 @@ def _config(kv, ts, path, tok_src, tpl_src):
     if emb:
         tc["vocab_size"] = emb[1]  # ggml dims are fastest first: [hidden, vocab]
     st = os.stat(path)
+    if kv["general.architecture"] == "qwen4exp":  # serve.py keys Qwen4's sampling defaults on model_type qwen4_moe
+        tc["model_type"] = "qwen4_moe_text"
+        return {"model_type": "qwen4_moe", "transformers_version": "5.0.0", "architectures": ["Qwen4MoeForConditionalGeneration"],
+                "text_config": tc,
+                "inferd_gguf": {"file": os.path.abspath(path), "size": st.st_size, "architecture": "qwen4exp",
+                                "name": kv.get("general.name", ""), "file_type": kv.get("general.file_type"),
+                                "tokenizer": tok_src, "chat_template": tpl_src, "vision": False,
+                                "note": "built by frontend/gguf_view.py: a GGUF start is text only"}}
     # transformers_version: a config written for transformers 5 (without it, transformers 5 warns that a local tokenizer
     # may carry Mistral's old regex)
     return {"model_type": "qwen3_5", "transformers_version": "5.0.0", "architectures": ["Qwen3_5ForConditionalGeneration"], "text_config": tc,
