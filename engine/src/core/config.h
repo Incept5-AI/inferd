@@ -261,7 +261,7 @@ constexpr double kBig = 1e18;
   X(INFERD_NOCACHE, Ops, None, Flag, 1, "", 0, 1, "read the checkpoint past the file cache (aligned reads); 0 caches (warns when > 25% of RAM or > 50% of free memory)") \
   X(INFERD_PRESET, Ops, None, Str, 0, "", -kBig, kBig, "quality preset: exact (the default), fast (exact + KV8 + ATTN_IQ; Inkling INK_W8=2; DeepSeek DS_REPLAY=1), ane (exact + the 32-unit Neural Engine FFN split in prefill, an approximation) or legacy (the pre-21-Nov defaults, comparisons only)") \
   X(INFERD_MAX_LINE_MIB, Ops, None, Int, 0, "a max_ctx prompt as image rows when there is a tower, 64..4096", 1, 1 << 16, "largest request line (MiB)") \
-  X(INFERD_INBOX_MIB, Ops, None, Int, 0, "max(512, INFERD_MAX_LINE_MIB's default)", 1, 1 << 16, "bytes queued from one client (MiB)") \
+  X(INFERD_INBOX_MIB, Ops, None, Int, 0, "max(512, INFERD_MAX_LINE_MIB's default, running sequences x max_ctx x 128 B)", 1, 1 << 16, "bytes queued from one client (MiB): parsed requests, 128 B a token") \
   X(INFERD_OUT_MIB, Ops, None, Int, 64, "", 1, 1 << 16, "bytes queued to one client before it is dropped (MiB)") \
   X(INFERD_OUT_STALL_S, Ops, None, Num, 30, "", 0.1, 86400, "seconds a client may stall reading before it is dropped") \
   X(KV_FIT, Ops, None, Flag, 0, "", 0, 1, "an explicit kv_gib over the GPU budget is lowered to fit (default: warn)") \

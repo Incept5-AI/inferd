@@ -432,7 +432,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `INFERD_NOCACHE` | same-bits | all | 1 | 1 | 1 | 1 | read the checkpoint past the file cache (aligned reads); 0 caches (warns when > 25% of RAM or > 50% of free memory) |
 | `INFERD_PRESET` | same-bits | all | - | - | - | - | quality preset: exact (the default), fast (exact + KV8 + ATTN_IQ; Inkling INK_W8=2; DeepSeek DS_REPLAY=1), ane (exact + the 32-unit Neural Engine FFN split in prefill, an approximation) or legacy (the pre-21-Nov defaults, comparisons only) |
 | `INFERD_MAX_LINE_MIB` | same-bits | all | 0* | 0* | 0* | 0* | largest request line (MiB) [default: a max_ctx prompt as image rows when there is a tower, 64..4096] |
-| `INFERD_INBOX_MIB` | same-bits | all | 0* | 0* | 0* | 0* | bytes queued from one client (MiB) [default: max(512, INFERD_MAX_LINE_MIB's default)] |
+| `INFERD_INBOX_MIB` | same-bits | all | 0* | 0* | 0* | 0* | bytes queued from one client (MiB): parsed requests, 128 B a token [default: max(512, INFERD_MAX_LINE_MIB's default, running sequences x max_ctx x 128 B)] |
 | `INFERD_OUT_MIB` | same-bits | all | 64 | 64 | 64 | 64 | bytes queued to one client before it is dropped (MiB) |
 | `INFERD_OUT_STALL_S` | same-bits | all | 30 | 30 | 30 | 30 | seconds a client may stall reading before it is dropped |
 | `KV_FIT` | bit-changing? | all | 0 | 0 | 0 | 0 | an explicit kv_gib over the GPU budget is lowered to fit (default: warn) |
