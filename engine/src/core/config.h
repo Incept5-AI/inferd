@@ -282,7 +282,7 @@ constexpr double kBig = 1e18;
   X(VISION_MARGIN_GIB, Ops, None, Num, 0, "1 GiB with VISION=1 on budgets up to 64 GiB, else 0", 0, 1 << 20, "GPU budget headroom for the front end's vision tower") \
   X(PF8_KV_FRAC, Ops, None, Num, 1, "", 0, 64, "PF8 auto: KV room (x max_running x max_ctx) the copies must leave") \
   X(PREFILL_STEP, Ops, None, Int, 0, "8192 for Flash-Next, else 0", 0, 1 << 20, "rows a step may hold while nothing decodes") \
-  X(MOE_OGQ8, Perf, None, Int, 1, "", 0, 1, "Qwen MoE: 8-bit routed experts on the sorted gathered qmm (omg_gqmm _b8; MOE_OGQ) instead of the MLX gathered qmm. Same bits (Qwen4 8-bit logits md5 identical); 64 x 16k +5.7%. 0 = the MLX kernel") \
+  X(MOE_OGQ8, Perf, None, Int, 1, "", 0, 1, "Qwen MoE: 8-bit routed experts on the sorted gathered qmm (omg_gqmm _b8; MOE_OGQ) instead of the MLX gathered qmm. Default: on for Qwen4 (logits md5 identical; 64 x 16k +5.7%), off for other MoE models unless set to 1. 0 = the MLX kernel") \
   X(QMM_SPLITK_MAX, Perf, None, Int, 16, "", 1, 16, "qmm split-K: at most this many K splits (16 = the default rule; 1 = no split-K: the plain qmm). Bit-changing: the sum order differs") \
   X(QSA_SEL_MEM, Debug, None, Int, 0, "", 0, 1, "Qwen4 sparse attention: 1 = always use the memory-reading top-k selection (qsa_select_mem; the default uses it only past 65,536 groups). Same selections, slower: for checking that both paths agree") \
   X(PLE_SSD, Ops, None, Int, -1, "-1 (auto: table > RAM / 4)", -1, 1, "Qwen4 PLE n-gram table: 1 = left on SSD (rows gathered on the host), 0 = in GPU memory, -1 = auto") \

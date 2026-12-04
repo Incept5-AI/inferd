@@ -62,7 +62,9 @@ inline void Qwen35::gqmm(Enc& e, const BufRef& A, const MoeW& W, const BufRef& C
 // a sorted step. Affine 4-bit group-64 experts with K and N multiples of 64 on a NAX GPU, E <= 1024 (moe_sort's limit).
 inline bool Qwen35::ogq_ok(const Layer& ly) const {
   const bool b4 = ly.egu.bits == 4 && ly.edown.bits == 4;
-  const bool b8 = ly.egu.bits == 8 && ly.edown.bits == 8 && knob::i(KN::MOE_OGQ8) != 0;  // 8-bit experts (default on: same bits)
+  // 8-bit experts: on by default for Qwen4 (logits md5 checked identical), opt-in (MOE_OGQ8=1) for other MoE models
+  const bool og8 = knob::user_set(KN::MOE_OGQ8) ? knob::i(KN::MOE_OGQ8) != 0 : cfg.qwen4;
+  const bool b8 = ly.egu.bits == 8 && ly.edown.bits == 8 && og8;
   return moe_ogq > 0 && g.nax && ogq_rmap.buf && cfg.experts <= 1024 && (b4 || b8) &&
          ly.egu.K % 64 == 0 && ly.egu.N % 64 == 0 && ly.edown.K % 64 == 0 && ly.edown.N % 64 == 0 &&
          ly.egu.N == 2 * ly.edown.K;
