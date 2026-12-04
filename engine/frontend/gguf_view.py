@@ -247,9 +247,14 @@ def _from_gguf(kv, out):
     if kv.get("tokenizer.ggml.model") != "gpt2":
         raise Refused(f"tokenizer model '{kv.get('tokenizer.ggml.model')}' is not built from a GGUF here (gpt2 byte-level "
                       "BPE is); pass --tokenizer <folder>")
-    if kv.get("tokenizer.ggml.pre") != "qwen35":
-        raise Refused(f"pre-tokenizer '{kv.get('tokenizer.ggml.pre')}' is not built from a GGUF here (qwen35 is); pass "
+    pre = kv.get("tokenizer.ggml.pre")
+    if pre not in ("qwen35", "qwen4"):
+        raise Refused(f"pre-tokenizer '{pre}' is not built from a GGUF here (qwen35 and qwen4 are); pass "
                       "--tokenizer <folder>")
+    # qwen4 (Qwen4-35B-A3B): llama.cpp maps it to the qwen35 regex with ignore_merges; Qwen's own tokenizer.json has the
+    # same regex, no normalizer (no NFC), ignore_merges true and ByteLevel trim_offsets false (checked against
+    # Qwen/Qwen4-35B-A3B tokenizer-compat/tokenizer.json: ids equal on the test corpus, frontend/test_gguf_tok.py)
+    q4 = pre == "qwen4"
     if not kv.get("tokenizer.chat_template"):
         raise Refused("this GGUF carries no chat template (tokenizer.chat_template); pass --tokenizer <folder> with the "
                       "model's chat_template.jinja / tokenizer_config.json")
@@ -277,14 +282,14 @@ def _from_gguf(kv, out):
             raise Refused(f"merge {m!r} is not two tokens")
         mlist.append(p)
     tj = {"version": "1.0", "truncation": None, "padding": None, "added_tokens": added,
-          "normalizer": {"type": "NFC"},
+          "normalizer": None if q4 else {"type": "NFC"},
           "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
               {"type": "Split", "pattern": {"Regex": QWEN35_REGEX}, "behavior": "Isolated", "invert": False},
-              {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": True, "use_regex": False}]},
+              {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": not q4, "use_regex": False}]},
           "post_processor": {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": False, "use_regex": False},
           "decoder": {"type": "ByteLevel", "add_prefix_space": True, "trim_offsets": True, "use_regex": True},
           "model": {"type": "BPE", "dropout": None, "unk_token": None, "continuing_subword_prefix": "",
-                    "end_of_word_suffix": "", "fuse_unk": False, "byte_fallback": False, "ignore_merges": False,
+                    "end_of_word_suffix": "", "fuse_unk": False, "byte_fallback": False, "ignore_merges": q4,
                     "vocab": vocab, "merges": mlist}}
     names = {a["content"]: a["id"] for a in added}
 
@@ -305,7 +310,7 @@ def _from_gguf(kv, out):
           "bos_token": toks[bos] if bos is not None and kv.get("tokenizer.ggml.add_bos_token") is True else None,
           "clean_up_tokenization_spaces": False, "eos_token": toks[eos], "errors": "replace",
           "model_max_length": kv.get(kv["general.architecture"] + ".context_length", 262144), "pad_token": pad,
-          "split_special_tokens": False, "tokenizer_class": "Qwen2Tokenizer", "unk_token": None,
+          "split_special_tokens": False, "tokenizer_class": "TokenizersBackend" if q4 else "Qwen2Tokenizer", "unk_token": None,
           **named, "model_specific_special_tokens": named}
     stops = [eos] + [i for i in (tid("tokenizer.ggml.eot_token_id"), tid("tokenizer.ggml.eom_token_id"),
                                  names.get("<|endoftext|>")) if i is not None and i != eos]
