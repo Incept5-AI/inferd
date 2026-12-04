@@ -22,6 +22,7 @@ FOLLOWUP = "Thanks. Now add type-checked validation for the currency field and e
 
 
 THINKING = {"on": False}
+SAMPLING = {"temperature": 0}  # --temperature: 0 is greedy (the default); above 0 the server samples (its top_k / top_p)
 
 
 def body(model, messages, max_tokens):
@@ -29,7 +30,7 @@ def body(model, messages, max_tokens):
     if THINKING["on"]:
         kw["reasoning_effort"] = THINKING.get("effort") or "low"
     return {"model": model, "stream": True, "stream_options": {"include_usage": True},
-            "temperature": 0, "max_tokens": max_tokens, "messages": messages,
+            "temperature": SAMPLING["temperature"], "max_tokens": max_tokens, "messages": messages,
             "chat_template_kwargs": kw}
 
 
@@ -76,6 +77,8 @@ def cell(a, ctx, n):
     ok = [r for r in out if "error" not in r]
     res = dict(label=a.label, mode=a.mode, thinking=a.thinking or None, max_tokens=a.max_tokens, prime_s=prime_s, ctx=ctx, n=n, ts=time.strftime("%Y-%m-%dT%H:%M:%S"), ok=len(ok), err=n - len(ok),
                errors=[r["error"] for r in out if "error" in r][:3])
+    if a.temperature:  # greedy rows keep their shape
+        res["temperature"] = a.temperature
     if ok:
         t0 = min(r["t_start"] for r in out); t_end = max(r["t_last"] for r in ok)
         last_first = max(r["t_first"] for r in ok); first_last = min(r["t_last"] for r in ok)
@@ -108,10 +111,13 @@ def main():
     ap.add_argument("--thinking", default="", help="reasoning effort to enable thinking with (e.g. low); off when empty")
     ap.add_argument("--mode", choices=["cold", "followup"], default="cold",
                     help="cold: every stream brings a brand-new context; followup: each agent's context is cached first")
+    ap.add_argument("--temperature", type=float, default=0,
+                    help="sampling temperature of every request (0: greedy, the default); sampled runs are not repeatable")
     ap.add_argument("--timeout", type=float, default=3600)
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     THINKING["on"] = bool(a.thinking); THINKING["effort"] = a.thinking or None
+    SAMPLING["temperature"] = a.temperature
     print(f"{'ctx':>4} {'N':>3} {'ok':>3} {'err':>3} {'wall s':>7} {'agg tok/s':>9} {'agg dec':>8} {'ovl':>4} "
           f"{'TTFT med':>8} {'TTFT max':>8} {'stream med':>10} {'min':>6} {'cached':>7}", flush=True)
     with open(a.out, "a") as f:
