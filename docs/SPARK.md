@@ -36,8 +36,9 @@ cd engine
 MODEL=fn  MAX_CTX=131072 ./run.sh    # Qwen3.8-Flash-Next (always set MAX_CTX; ~94 GiB of device memory)
 MODEL=ink ./run.sh                   # Inkling 2 Mini
 MODEL=q36 ./run.sh                   # Qwen3.6-35B-A3B
-MODEL=q4n ./run.sh 8300 1            # Qwen4-35B-A3B, RadixArk NVFP4 checkpoint + its MTP head (see below)
-MODEL=q4  ./run.sh 8300 0            # Qwen4-35B-A3B, Qwen's FP8 release (no drafter)
+MODEL=q4  ./run.sh 8300 1            # Qwen4-35B-A3B, Qwen's FP8 release + its MTP head (see below)
+MODEL=q4  WEIGHTS=~/models/gguf/Qwen4-35B-A3B-UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf ./run.sh 8300 0   # an Unsloth GGUF
+MODEL=q4n ./run.sh 8300 1            # Qwen4-35B-A3B, RadixArk NVFP4 checkpoint + its MTP head (faster, less exact)
 VISION=1 MODEL=fn MAX_CTX=65536 ./run.sh   # with image input
 ./stop.sh
 QUANT=q8 ./run_emb.sh Qwen/Qwen3-Embedding-4B 8302 && ./stop_emb.sh   # embeddings (/v1/embeddings); q8 is the tested setting
@@ -54,16 +55,33 @@ docker run --rm --gpus all --ipc=host -v ~/.cache/huggingface:/hf -v $PWD/..:/w 
 SNAP=~/.cache/huggingface/converted/qwen3.8-27b-fp8-pc ./run.sh
 ```
 
-**Qwen4-35B-A3B** (new in 0.6.0). Two checkpoints, each in the HF cache (or `SNAP=<dir>`):
-- `MODEL=q4n`: `RadixArk/Qwen4-35B-A3B-NVFP4` (ModelOpt NVFP4 W4A4 routed experts, everything else as Qwen ships it).
-  The recommended build: ~24 GB of weights, 64 agents fit beside another model on one Spark. Drafting uses the
-  checkpoint's MTP head (3 drafts per cycle; its bf16 experts are quantized to FP8 at load, which only affects acceptance).
-- `MODEL=q4`: `Qwen/Qwen4-35B-A3B-FP8` (128x128 block FP8 experts). ~39 GB of weights; no drafter in this build.
+**Qwen4-35B-A3B** (0.6.0; GGUF, bf16 and images in 0.6.3). Every source is checked against Qwen's bf16 original by
+next-token KL over 8,188 positions (exact preset; two bf16 implementations differ by about 0.016 / 96.3% top-1):
 
-Both read the tokenizer and chat template from the checkpoint's `tokenizer-compat/` (copied to `data/q4fe` at start).
-Reasoning efforts follow the model's template (`xhigh`, `high`, `low`, `off`); the API's `none` / `medium` / `max` map to
-`off` / `high` / `xhigh`. Default sampling follows the model card (thinking: T 1.0, top_p 0.95, top_k 20; non-thinking:
-T 0.7, top_p 0.8, top_k 20, presence 1.5). Text only: image input is not wired for Qwen4 on the Spark yet.
+| `MODEL` | weights | KL vs bf16 | top-1 | notes |
+|---|---|--:|--:|---|
+| `q4` | `Qwen/Qwen4-35B-A3B-FP8` (HF cache or `SNAP=<dir>`) | 0.016 | 95.4% | Qwen's own 8-bit release; MTP drafter |
+| `q4` | `WEIGHTS=<Unsloth GGUF, first shard>` (e.g. UD-IQ4_XS) | 0.026 | 93.6% | converted once (below); text + images, no drafter |
+| `q4` | `WEIGHTS=<Qwen/Qwen4-35B-A3B folder>` (bf16) | | | converted once (below); MTP drafter |
+| `q4n` | `RadixArk/Qwen4-35B-A3B-NVFP4` | 0.041 | 92.7% | NVFP4 W4A4 experts: ~24 GB, the fastest under load |
+
+`MODEL=q4` serves Qwen's FP8 layout (128x128 block FP8 experts, bf16 elsewhere, ~39 GB). `WEIGHTS=` converts another
+source into that layout once, into `INFERD_CACHE` (default `~/.cache/inferd`), in a few minutes, and later starts reuse it:
+- a llama.cpp `qwen4exp` GGUF (Unsloth's split files: name the first): every tensor dequantised exactly (gguf-py 0.19.0,
+  installed into the cache on first use), routed experts re-stored as FP8. Its tokenizer and chat template are the GGUF's
+  own. Images need Unsloth's `mmproj-*.gguf` beside the quant folder or one level up (their repo layout), BF16 preferred.
+  UD-IQ4_XS measures KL 0.026 here; llama.cpp on the same file 0.025.
+- Qwen's bf16 original: experts (and the MTP layer's) to FP8 blocks, n-gram table to FP8, everything else unchanged.
+
+Images (`VISION=1`) work with Qwen's folders and with a GGUF + mmproj; the vision tower runs in the front end. All read the
+tokenizer and chat template from `tokenizer-compat/` (or the GGUF), copied to `data/q4fe` at start. Reasoning efforts follow
+the model's template (`xhigh`, `high`, `low`, `off`); the API's `none` / `medium` / `max` map to `off` / `high` / `xhigh`.
+Default sampling follows the model card (thinking: T 1.0, top_p 0.95, top_k 20; non-thinking: T 0.7, top_p 0.8, top_k 20,
+presence 1.5).
+
+**GB10 unified memory:** CUDA counts the page cache as used memory. After copying or converting large files, the vision tower
+(or a model) can fail to allocate with tens of GB "free"; the converters drop their own cache, and
+`python3 -c "import os; fd=os.open(PATH, os.O_RDONLY); os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)"` drops a file's.
 
 Fast preset for 64 agents on one Spark (the tested serving line):
 

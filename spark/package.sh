@@ -46,7 +46,8 @@ cp -p engine/run.sh engine/stop.sh engine/run_ep1.sh engine/run_ds1.sh engine/ru
 (cd engine && find frontend -name '*.py' -not -path '*/__pycache__/*' | cpio -pdm --quiet $D/engine)
 cp -p data/fn_draft_vocab48k.txt $D/data/
 [ -f data/ds_meta.bin ] && cp -p data/ds_meta.bin $D/data/  # DeepSeek's Engram hashing tables (tools/ds_meta.py)
-cp -p tools/ds_meta.py tools/vision_test.py tools/conv_fp8pc.py $D/tools/
+cp -p tools/ds_meta.py tools/vision_test.py tools/conv_fp8pc.py tools/conv_gguf_q4.py tools/conv_hf_bf16_q4.py $D/tools/
+cp -p ../engine/frontend/gguf_view.py $D/tools/ || die "../engine/frontend/gguf_view.py missing (Qwen4 GGUF view)"  # shared with the Mac front end
 cp -p third_party/nccl/lib/libnccl.so.2 $D/third_party/nccl/lib/
 cp -p third_party/nccl/LICENSE.txt $D/third_party/nccl/ 2>/dev/null || die "third_party/nccl/LICENSE.txt missing (fetch_deps.sh)"
 cp -p ../LICENSE ../NOTICE $D/

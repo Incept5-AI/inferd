@@ -69,7 +69,27 @@ class Vision:
         sd = dequant(sd)
         model.load_state_dict(sd, strict=True)
         self.model = model.to(self.dev, torch.bfloat16).eval()
-        self.proc = AutoProcessor.from_pretrained(model_dir)
+        try:
+            self.proc = AutoProcessor.from_pretrained(model_dir)
+        except ValueError as e:  # a processor that is remote code: never run from a checkpoint
+            if "custom code" not in str(e):
+                raise
+            self.proc = None
+        if self.proc is None or not hasattr(self.proc, "image_processor"):
+            # Qwen4-35B-A3B (2026-12-04): its processor is remote code (processing_qwen4.Qwen4VLProcessor); its image side is
+            # the stock Qwen2VLImageProcessorFast that preprocessor_config.json names, and its image placeholder is the
+            # Qwen VL one (<|image_pad|>, expanded to grid / merge^2 tokens), so a stock Qwen2VLProcessor over this
+            # folder's tokenizer and chat template does the same work
+            from transformers import AutoTokenizer, Qwen2VLImageProcessorFast, Qwen2VLProcessor, Qwen2VLVideoProcessor
+            pc = json.load(open(f"{model_dir}/preprocessor_config.json"))
+            if pc.get("image_processor_type") not in ("Qwen2VLImageProcessorFast", "Qwen2VLImageProcessor"):
+                raise ValueError(f"unsupported image processor {pc.get('image_processor_type')!r}")
+            keep = ("size", "patch_size", "temporal_patch_size", "merge_size", "image_mean", "image_std")
+            ipr = Qwen2VLImageProcessorFast(**{k: pc[k] for k in keep if k in pc})
+            tk = AutoTokenizer.from_pretrained(model_dir)
+            tpl = open(f"{model_dir}/chat_template.jinja").read() if os.path.exists(f"{model_dir}/chat_template.jinja") else tk.chat_template
+            vpr = Qwen2VLVideoProcessor(**{k: pc[k] for k in keep if k in pc and k != "size"})  # required by the class; images only here
+            self.proc = Qwen2VLProcessor(image_processor=ipr, tokenizer=tk, video_processor=vpr, chat_template=tpl)
         try:
             ip = self.proc.image_processor.to_dict()
         except Exception:
