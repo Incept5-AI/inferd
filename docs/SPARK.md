@@ -62,7 +62,7 @@ next-token KL over 8,188 positions (exact preset; two bf16 implementations diffe
 |---|---|--:|--:|---|
 | `q4` | `Qwen/Qwen4-35B-A3B-FP8` (HF cache or `SNAP=<dir>`) | 0.016 | 95.4% | Qwen's own 8-bit release; MTP drafter |
 | `q4` | `WEIGHTS=<Unsloth GGUF, first shard>` (e.g. UD-IQ4_XS) | 0.026 | 93.6% | converted once (below); text + images, no drafter |
-| `q4` | `WEIGHTS=<Qwen/Qwen4-35B-A3B folder>` (bf16) | | | converted once (below); MTP drafter |
+| `q4` | `WEIGHTS=<Qwen/Qwen4-35B-A3B folder>` (bf16) | 0.016 | 95.1% | converted once (below); MTP drafter |
 | `q4n` | `RadixArk/Qwen4-35B-A3B-NVFP4` | 0.041 | 92.7% | NVFP4 W4A4 experts: ~24 GB, the fastest under load |
 
 `MODEL=q4` serves Qwen's FP8 layout (128x128 block FP8 experts, bf16 elsewhere, ~39 GB). `WEIGHTS=` converts another
