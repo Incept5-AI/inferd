@@ -1363,11 +1363,14 @@ def render(body):
     if cont or not agp:
         thinking = False  # the output continues a message as written: no reasoning split
     if _has_images(body["messages"]):
-        if extra or not agp or force:
-            raise ValueError("continue_final_message, add_generation_prompt: false, documents, chat_template and a "
-                             "forced tool_choice are not supported with images")
+        img_extra = {k: v for k, v in extra.items() if k != "continue_final_message"}
+        if img_extra or force:
+            raise ValueError("documents, chat_template and a forced tool_choice are not supported with images")
         with _vision_lock:
             v = vision()
+            if (cont or not agp) and getattr(v, "needs_render", False):
+                raise ValueError("continue_final_message and add_generation_prompt: false are supported with images "
+                                 "only for the Qwen family")
             if _has_audio(body["messages"]) and not getattr(v, "audio", False):
                 raise ValueError("audio input (input_audio) is not supported for this model")
             if getattr(v, "needs_render", False):  # the served template renders the prompt, images as image parts
@@ -1379,6 +1382,9 @@ def render(body):
                         t += THINK_END
                     return PROFILE.prompt(t, kw) if PROFILE else t
                 tokens, emb, mrope, delta = v.prepare(body["messages"], tools=tools, render=_render, **kw)
+            elif cont or not agp:
+                tokens, emb, mrope, delta = v.prepare(body["messages"], tools=tools, add_generation_prompt=agp,
+                                                      continue_final_message=cont, **kw)
             else:
                 tokens, emb, mrope, delta = v.prepare(body["messages"], tools=tools, **kw)
         out = {"tokens": tokens, "embeds": base64.b64encode(emb).decode()}

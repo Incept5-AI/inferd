@@ -327,7 +327,7 @@ class Vision:
             raise RuntimeError(f"image processor hook ran {proc.image_processor.calls} times, expected 1")
         return enc
 
-    def prepare(self, messages, tools=None, **template_kw):
+    def prepare(self, messages, tools=None, add_generation_prompt=True, continue_final_message=False, **template_kw):
         """OpenAI chat messages with image parts -> (tokens, embeds bytes, mrope flat list, rope_delta)."""
         images, sources, records, msgs, budget = [], [], [], [], Budget()
         # Byte-identical images skip decode and resize through the processor's image_processor call
@@ -358,7 +358,10 @@ class Vision:
                     parts.append({"type": "image"})
                 m = dict(m, content=parts)
             msgs.append(m)
-        text = self.proc.apply_chat_template(msgs, tools=tools, add_generation_prompt=True, tokenize=False, **template_kw)
+        # vLLM's continue_final_message / add_generation_prompt: false work with images too (the template renders the
+        # last assistant message open, so the reply continues it)
+        text = self.proc.apply_chat_template(msgs, tools=tools, add_generation_prompt=add_generation_prompt and not continue_final_message,
+                                             continue_final_message=continue_final_message, tokenize=False, **template_kw)
         prepared = [i for i, img in enumerate(images) if img is not None]
         early_hits = len(images) - len(prepared)
         if early_hits:
