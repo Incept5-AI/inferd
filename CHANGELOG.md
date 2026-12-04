@@ -25,6 +25,11 @@ where Metal's `sign()` works).
   per-layer n-gram embedding) from `mlx-community/Qwen4-35B-A3B-4bit`, exact preset. The n-gram table (11 GB) is read
   from the SSD per step when it is larger than a quarter of memory (32 GB Macs; `PLE_SSD=0/1` forces either way).
   Correctness: top-1 agreement with mlx-lm and KL <= 0.014 over 4 x 2,048 tokens on M5 Ultra, M5 Pro, M6 and M4 Pro.
+- **DGX Spark: Qwen4-35B-A3B** (`MODEL=q4n`: `RadixArk/Qwen4-35B-A3B-NVFP4`, NVFP4 routed experts, MTP drafting;
+  `MODEL=q4`: `Qwen/Qwen4-35B-A3B-FP8`), text only, in a new Spark tarball (`inferd-0.6.0-spark-cuda13-arm64`, the first
+  since 0.5.0; everything 0.5.0's Spark tarball served, rebuilt). Exact preset: last-position top-1 4/4 vs a BF16
+  reference at 48 tokens, drafted output equals plain greedy. The fast line's many-position KL gate (D10) has not been
+  run (proxy: 16k NLL 0.505 vs exact 0.507).
 - `tools/qwen4_ple_multipliers.py MODEL_DIR`: adds the three n-gram multipliers that mlx-lm conversions drop;
   `run.sh` stops with this hint when they are missing.
 - Knobs: `PLE_SSD`, `HC_NAT` (hyper-connection kernels on native-width weights: byte-identical, opt-in, no measured

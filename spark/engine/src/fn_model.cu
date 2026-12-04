@@ -13,6 +13,7 @@
 
 #include <sys/mman.h>
 #include <atomic>
+#include <thread>
 #include <chrono>
 #include <cstring>
 #include <thread>
@@ -23,6 +24,9 @@
 
 #include "nccl.h"
 #include "skinny.h"
+#ifdef Q4
+#include "gemv.h"
+#endif
 
 enum { CTL_STEP = 1, CTL_RESET, CTL_COPY_SLOT, CTL_COPY_PAGE, CTL_QUIT };
 
@@ -209,6 +213,33 @@ Mx8W mx8_from_bf16(Loader& ld, const std::vector<std::string>& names, cudaStream
   CK(cudaFree(tmp));
   return w;
 }
+#ifdef Q4
+// Q4_DENSE8=1 (fast preset only; not exact): the checkpoint's bf16 dense linears quantized to MXFP8 at load, run as W8A8
+// through the Flash-Next MXFP8 path (attention / GDN projections, shared expert). The bf16 copies are freed.
+static const int g_q4_d8 = env_int("Q4_DENSE8", 0);
+static const int g_q4_gv = env_int("Q4_GEMV", 1);  // Q4_DENSE8: steps of <= GEMV_MAX rows on gemv_fp8_x (bf16 x, per-row FP8 W)
+static Mx8W mx8_dev(bf16*& d, int N, int K, Fp8W* f = nullptr) {
+  if (f && g_q4_gv) {
+    f->N = N, f->K = K;
+    f->q = dalloc<fp8>((size_t)N * K);
+    f->scale = dalloc<float>(N);
+    k_quant_fp8(d, N, K, f->q, f->scale, 0);
+  }
+  Mx8W w;
+  w.N = N, w.K = K;
+  w.q = dalloc<fp8>((size_t)N * K);
+  w.sf = dalloc<uint8_t>(sf32_bytes(N, K));
+  CK(cudaMemset(w.sf, 127, sf32_bytes(N, K)));
+  k_quant_mx8(d, K, N, K, w.q, w.sf, 0);  // loads run on stream 0
+  CK(cudaStreamSynchronize(0));
+  CK(cudaFree(d));
+  d = nullptr;
+  return w;
+}
+constexpr int MTP_LM8_DEF = 0;  // exact: drafts through the bf16 lm_head
+#else
+constexpr int MTP_LM8_DEF = 1;
+#endif
 static float g_gin13_med = 1.f, g_gin2_med = 1.f;  // medians of the last loaded layer's expert input scales
 
 // MTP experts: NVFP4 weights with plain e4m3 block scales and no calibrated input scale (borrowed from the last layer)
@@ -390,6 +421,57 @@ void load_experts(Loader& ld, const std::string& p, FnLayer& l, ExpertStage& stg
   g_gin2_med = b[b.size() / 2];
 }
 
+#ifdef Q4NV
+// Routed experts of a ModelOpt NVFP4 W4A4 checkpoint (RadixArk/Qwen4-35B-A3B-NVFP4, 2026-12-04): fp4 weights, plain e4m3
+// block scales (reordered into the atom layout), weight_scale_2 and static input_scale per linear, as load_experts uses them.
+void load_experts_mo(Loader& ld, const std::string& p, FnLayer& l, cudaStream_t st) {
+  const int E = NEXP, I = MOE_I, H = HID;
+  const size_t w13s = (size_t)2 * I * H / 2, w2s = (size_t)H * I / 2;
+  const size_t sf13s = sf_bytes(2 * I, H), sf2s = sf_bytes(H, I);
+  l.w13 = dalloc<uint8_t>(w13s * E);
+  l.w2 = dalloc<uint8_t>(w2s * E);
+  l.sf13 = dalloc<uint8_t>(sf13s * E);
+  l.sf2 = dalloc<uint8_t>(sf2s * E);
+  uint8_t* tmp = dalloc<uint8_t>((size_t)2 * I * (H / 16));
+  std::vector<float> gi13(E), gi2(E), al13(E), al2(E);
+  for (int e = 0; e < E; e++) {
+    const std::string b = p + "mlp.experts." + std::to_string(e) + ".";
+    const char* nm[3] = {"gate_proj", "up_proj", "down_proj"};
+    float ws[3], is[3];
+    for (int j = 0; j < 3; j++) {
+      auto& w = ld.get(b + nm[j] + ".weight", "U8");
+      auto& s = ld.get(b + nm[j] + ".weight_scale");
+      if (w.bytes != (j < 2 ? w13s / 2 : w2s)) DIE("%s%s: weight size %zu", b.c_str(), nm[j], w.bytes);
+      if (s.dtype != "F8_E4M3") DIE("%s%s: weight_scale dtype %s", b.c_str(), nm[j], s.dtype.c_str());
+      uint8_t* wd = j < 2 ? l.w13 + e * w13s + j * (w13s / 2) : l.w2 + e * w2s;
+      CK(cudaMemcpy(wd, w.data, w.bytes, cudaMemcpyHostToDevice));
+      CK(cudaMemcpy(tmp, s.data, s.bytes, cudaMemcpyHostToDevice));
+      k_sf_reorder(tmp, (int)s.shape[0], (int)s.shape[1], j == 1 ? I : 0, j < 2 ? l.sf13 + e * sf13s : l.sf2 + e * sf2s, st);
+      CK(cudaStreamSynchronize(st));
+      ws[j] = ld.scalar(b + nm[j] + ".weight_scale_2");
+      is[j] = ld.scalar(b + nm[j] + ".input_scale");
+      ld.bytes += w.bytes + s.bytes;
+      ld.T.release(w);
+      ld.T.release(s);
+    }
+    if (ws[0] != ws[1]) DIE("expert %d: gate/up weight_scale_2 differ", e);
+    const float a13 = std::max(is[0], is[1]);  // gate and up share one activation quantization
+    gi13[e] = 1.f / a13, gi2[e] = 1.f / is[2];
+    al13[e] = ws[0] * a13, al2[e] = ws[2] * is[2];
+  }
+  CK(cudaFree(tmp));
+  auto upf = [](const std::vector<float>& v) {
+    float* d = dalloc<float>(v.size());
+    CK(cudaMemcpy(d, v.data(), v.size() * 4, cudaMemcpyHostToDevice));
+    return d;
+  };
+  l.gin13 = upf(gi13);
+  l.gin2 = upf(gi2);
+  l.alpha13 = upf(al13);
+  l.alpha2 = upf(al2);
+}
+#endif
+
 std::vector<std::string> list_shards(const std::string& dir) {
   std::vector<std::string> out;
   for (std::string d : {dir, dir + "/tensors"}) {
@@ -539,6 +621,123 @@ void drop_cache(const std::vector<std::string>& files) {
 }
 }  // namespace
 
+#ifdef Q4
+namespace {
+// One layer's MoE of Qwen4-35B-A3B-FP8 (target layers and the MTP layer): e4m3 experts as stored, fp32 block scales.
+void load_experts_fp8(Loader& ld, const std::string& p, FnLayer& l) {
+  const size_t w13s = (size_t)2 * MOE_I * HID, w2s = (size_t)HID * MOE_I;
+  const int s13n = (2 * MOE_I / 128) * (HID / 128), s2n = (HID / 128) * (MOE_I / 128);
+  l.w13 = dalloc<uint8_t>(w13s * NEXP);
+  l.w2 = dalloc<uint8_t>(w2s * NEXP);
+  l.s13 = dalloc<float>((size_t)s13n * NEXP);
+  l.s2 = dalloc<float>((size_t)s2n * NEXP);
+  std::vector<float> h13((size_t)s13n * NEXP), h2((size_t)s2n * NEXP);
+  for (int e = 0; e < NEXP; e++) {
+    const std::string b = p + "mlp.experts." + std::to_string(e) + ".";
+    const char* nm[3] = {"gate_proj", "up_proj", "down_proj"};
+    for (int j = 0; j < 3; j++) {
+      auto& w = ld.get(b + nm[j] + ".weight", "F8_E4M3");
+      auto& s = ld.get(b + nm[j] + ".weight_scale_inv", "F32");
+      const size_t want = j < 2 ? w13s / 2 : w2s;
+      const int ns = j < 2 ? s13n / 2 : s2n;
+      if (w.bytes != want || s.numel() != ns || s.shape[0] != (j < 2 ? MOE_I / 128 : HID / 128))
+        DIE("%s%s: shape (want 128x128 block FP8)", b.c_str(), nm[j]);
+      uint8_t* dst = j < 2 ? l.w13 + w13s * e + w13s / 2 * j : l.w2 + w2s * e;
+      CK(cudaMemcpy(dst, w.data, w.bytes, cudaMemcpyHostToDevice));
+      memcpy(j < 2 ? h13.data() + (size_t)s13n * e + ns * j : h2.data() + (size_t)s2n * e, s.data, s.bytes);
+      ld.bytes += w.bytes + s.bytes;
+      ld.T.release(w);
+      ld.T.release(s);
+    }
+  }
+  CK(cudaMemcpy(l.s13, h13.data(), h13.size() * 4, cudaMemcpyHostToDevice));
+  CK(cudaMemcpy(l.s2, h2.data(), h2.size() * 4, cudaMemcpyHostToDevice));
+}
+#ifdef Q4NV
+// MTP experts of RadixArk/Qwen4-35B-A3B-NVFP4: bf16, stacked (experts.gate_up_proj [E][2I][H], experts.down_proj [E][H][I]).
+// Quantized here to e4m3 with fp32 128x128 block scales (weight = q * scale), the layout load_experts_fp8 produces, so the
+// MTP layer runs on the FP8 expert path. Drafts only: their precision changes acceptance, never the verified output.
+void load_experts_bf16_fp8(Loader& ld, const std::string& p, FnLayer& l) {
+  const size_t w13s = (size_t)2 * MOE_I * HID, w2s = (size_t)HID * MOE_I;
+  const int s13n = (2 * MOE_I / 128) * (HID / 128), s2n = (HID / 128) * (MOE_I / 128);
+  auto& gu = ld.get(p + "mlp.experts.gate_up_proj", "BF16");
+  auto& dn = ld.get(p + "mlp.experts.down_proj", "BF16");
+  if (gu.numel() != w13s * NEXP || dn.numel() != w2s * NEXP) DIE("%s: stacked MTP expert shapes", p.c_str());
+  std::vector<uint8_t> q13(w13s * NEXP), q2(w2s * NEXP);
+  std::vector<float> h13((size_t)s13n * NEXP), h2((size_t)s2n * NEXP);
+  auto quant = [](const uint16_t* src, int R, int C, uint8_t* dst, float* sc) {  // one [R][C] matrix, 128x128 blocks
+    for (int br = 0; br < R / 128; br++)
+      for (int bc = 0; bc < C / 128; bc++) {
+        float amax = 0.f;
+        for (int r = br * 128; r < br * 128 + 128; r++)
+          for (int c = bc * 128; c < bc * 128 + 128; c++) amax = std::max(amax, fabsf(bf2f(src[(size_t)r * C + c])));
+        const float scale = amax > 0.f ? amax / 448.f : 1.f;
+        sc[br * (C / 128) + bc] = scale;
+        for (int r = br * 128; r < br * 128 + 128; r++)
+          for (int c = bc * 128; c < bc * 128 + 128; c++) {
+            __nv_fp8_e4m3 v(bf2f(src[(size_t)r * C + c]) / scale);
+            dst[(size_t)r * C + c] = *(uint8_t*)&v;
+          }
+      }
+  };
+  const uint16_t* g = (const uint16_t*)gu.data;
+  const uint16_t* d = (const uint16_t*)dn.data;
+  std::vector<std::thread> th;
+  for (int t = 0; t < 16; t++)
+    th.emplace_back([&, t] {
+      for (int e = t; e < NEXP; e += 16) {
+        quant(g + w13s * e, 2 * MOE_I, HID, q13.data() + w13s * e, h13.data() + (size_t)s13n * e);
+        quant(d + w2s * e, HID, MOE_I, q2.data() + w2s * e, h2.data() + (size_t)s2n * e);
+      }
+    });
+  for (auto& x : th) x.join();
+  l.w13 = dalloc<uint8_t>(w13s * NEXP);
+  l.w2 = dalloc<uint8_t>(w2s * NEXP);
+  l.s13 = dalloc<float>((size_t)s13n * NEXP);
+  l.s2 = dalloc<float>((size_t)s2n * NEXP);
+  CK(cudaMemcpy(l.w13, q13.data(), q13.size(), cudaMemcpyHostToDevice));
+  CK(cudaMemcpy(l.w2, q2.data(), q2.size(), cudaMemcpyHostToDevice));
+  CK(cudaMemcpy(l.s13, h13.data(), h13.size() * 4, cudaMemcpyHostToDevice));
+  CK(cudaMemcpy(l.s2, h2.data(), h2.size() * 4, cudaMemcpyHostToDevice));
+  ld.bytes += gu.bytes + dn.bytes;
+  ld.T.release(gu);
+  ld.T.release(dn);
+}
+#endif
+// the layer's bf16 linears (target layers and the MTP layer)
+void load_dense_q4(Loader& ld, const std::string& p, FnLayer& l) {
+  if (l.gdn) {
+    const std::string a = p + "linear_attn.";
+    l.b_qkvz = ld.bfcat({a + "in_proj_qkv.weight", a + "in_proj_z.weight", a + "in_proj_b.weight", a + "in_proj_a.weight"}, GDN_N);
+    l.b_out = ld.bfcat({a + "out_proj.weight"}, HID);
+  } else {
+    const std::string a = p + "self_attn.";
+    l.b_qkv = ld.bfcat({a + "q_proj.weight", a + "k_proj.weight", a + "v_proj.weight", a + "indexer.index_qk_proj.weight"}, ATT_RW);
+    l.b_o = ld.bfcat({a + "o_proj.weight"}, HID);
+    l.qn = ld.bf(a + "q_norm.weight");
+    l.kn = ld.bf(a + "k_norm.weight");
+    l.iqn = ld.bf(a + "indexer.q_layernorm.weight");
+    l.ikn = ld.bf(a + "indexer.k_layernorm.weight");
+  }
+  const std::string m = p + "mlp.";
+  l.router = ld.bfcat({m + "gate.weight", m + "shared_expert_gate.weight"}, ROUTER_N);
+  l.b_shg = ld.bfcat({m + "shared_expert.gate_proj.weight", m + "shared_expert.up_proj.weight"}, 2 * MOE_I);
+  l.b_shd = ld.bfcat({m + "shared_expert.down_proj.weight"}, HID);
+  if (g_q4_d8) {
+    if (l.gdn) {
+      l.qkvz = mx8_dev(l.b_qkvz, GDN_N, HID, &l.f_qkvz);
+      l.out = mx8_dev(l.b_out, HID, GDN_Z, &l.f_out);
+    } else {
+      l.qkv = mx8_dev(l.b_qkv, ATT_RW, HID, &l.f_qkv);
+      l.o = mx8_dev(l.b_o, HID, ATT_QH * ATT_D, &l.f_o);
+    }
+    l.sh_gu = mx8_dev(l.b_shg, 2 * MOE_I, HID, &l.f_shg);
+    l.sh_dn = mx8_dev(l.b_shd, HID, MOE_I, &l.f_shd);
+  }
+}
+}  // namespace
+#endif
+
 void Model::load(const std::string& dir, int max_rows_, int max_logits_, int max_slots_, size_t kv_bytes, int n_snap_) {
   auto t0 = std::chrono::steady_clock::now();
   n_snap = n_snap_;
@@ -575,6 +774,28 @@ void Model::load(const std::string& dir, int max_rows_, int max_logits_, int max
     l.gdn = (i % 4) != 3;
     l.ahc = load_hc(p + "attn_hyper_connection.", true);
     l.mhc = load_hc(p + "mlp_hyper_connection.", true);
+#ifdef Q4
+    load_dense_q4(ld, p, l);
+#ifdef Q4NV
+    load_experts_mo(ld, p, l, st);
+#else
+    load_experts_fp8(ld, p, l);
+#endif
+    if (l.gdn) {
+      std::string a = p + "linear_attn.";
+      l.convw = ld.bf(a + "conv1d.weight");
+      auto& as = T.get(a + "A_log");
+      std::vector<float> v(as.numel());
+      for (size_t j = 0; j < v.size(); j++) v[j] = -expf(bf2f(((const uint16_t*)as.data)[j]));
+      l.negA = dalloc<float>(v.size());
+      CK(cudaMemcpy(l.negA, v.data(), v.size() * 4, cudaMemcpyHostToDevice));
+      l.dtb = ld.f32(a + "dt_bias");
+      l.gnorm = ld.bf(a + "norm.weight");
+      n_gdn++;
+    } else {
+      n_att++;
+    }
+#else
     if (l.gdn) {
       std::string a = p + "linear_attn.";
       l.qkvz = ld.mx8({a + "in_proj_qkv", a + "in_proj_z", a + "in_proj_b", a + "in_proj_a"});
@@ -607,6 +828,7 @@ void Model::load(const std::string& dir, int max_rows_, int max_logits_, int max
     l.sh_gu = ld.mx8({m + "shared_expert.gate_proj", m + "shared_expert.up_proj"});
     l.sh_dn = ld.mx8({m + "shared_expert.down_proj"});
     load_experts(ld, p, l, stg, st, e0, e1);
+#endif
     std::string pl = p + "ple.";
     if (T.has(pl + "key_proj.weight")) {
       l.ple = true;
@@ -624,6 +846,15 @@ void Model::load(const std::string& dir, int max_rows_, int max_logits_, int max
       i64(e + "layer_multipliers", ple_mult, 3);
       i64(e + "ngram_heads_vocab_sizes", ple_vs, PLE_H);
       i64(e + "ngram_heads_offsets", ple_off, PLE_H);
+#ifdef Q4
+      ple_g = ld.scalar(e + "ngram_embedding.weight_scale");
+      for (int s = 0; s < PLE_NSHARD; s++) {
+        auto& w = T.get(e + "ngram_embedding.shard_" + std::to_string(s) + ".weight");
+        if (w.dtype != "F8_E4M3" || w.shape[0] != PLE_SHARD || w.shape[1] != PLE_ROWB) DIE("ple shard %d shape", s);
+        ple_w[s] = w.data;
+        ple_s[s] = w.data;  // (no per-row scales)
+      }
+#else
       ple_g = ld.scalar(e + "ngram_embedding.weight_scale_2");
       for (int s = 0; s < PLE_NSHARD; s++) {
         auto& w = T.get(e + "ngram_embedding.shard_" + std::to_string(s) + ".weight");
@@ -632,6 +863,7 @@ void Model::load(const std::string& dir, int max_rows_, int max_logits_, int max
         ple_w[s] = w.data;
         ple_s[s] = sc.data;
       }
+#endif
     }
     if (i % 4 == 3) {
       drop_cache(files);
@@ -650,6 +882,15 @@ void Model::load(const std::string& dir, int max_rows_, int max_logits_, int max
     FnLayer& l = mtp.l;
     l.ahc = load_hc(p + "attn_hyper_connection.", true);
     l.mhc = load_hc(p + "mlp_hyper_connection.", true);
+#ifdef Q4
+    l.gdn = false;
+    load_dense_q4(ld, p, l);
+#ifdef Q4NV
+    load_experts_bf16_fp8(ld, p, l);
+#else
+    load_experts_fp8(ld, p, l);
+#endif
+#else
     mtp.bf = env_int("MTP_BF16", 0);
     if (mtp.bf) {
       mtp.qkv = ld.bfcat({a + "q_proj.weight", a + "k_proj.weight", a + "v_proj.weight", a + "indexer.index_qk_proj.weight"}, ATT_RW);
@@ -674,11 +915,12 @@ void Model::load(const std::string& dir, int max_rows_, int max_logits_, int max
     load_experts_plain(ld, p, l, st, mtp.bf ? &mtp.sf13 : nullptr, &mtp.sf2, &mtp.ws13, &mtp.ws2);
     if (mtp.bf)
       fprintf(stderr, "  MTP head: checkpoint precision (MTP_BF16=1: bf16 attention + shared expert, W4A16 experts)\n");
+#endif
     fprintf(stderr, "  MTP head loaded (expert input global scales %.1f / %.1f)\n", g_gin13_med, g_gin2_med);
   }
   mtp_fold = env_int("MTP_FOLD", 1);
   lm8_all = env_int("LM8", 0) && ep_rank == 0;  // MXFP8 lm_head for the target too (as vLLM's VLLM_MXFP8_LM_HEAD)
-  if ((has_mtp && env_int("MTP_LM8", 1)) || lm8_all) {
+  if ((has_mtp && env_int("MTP_LM8", MTP_LM8_DEF)) || lm8_all) {
     lm8.N = VOCAB;
     lm8.K = HID;
     lm8.q = dalloc<fp8>((size_t)VOCAB * HID);
@@ -817,10 +1059,10 @@ void Model::load(const std::string& dir, int max_rows_, int max_logits_, int max
   for (int i = 0; i < NSTAGE; i++) {
     CK(cudaMallocHost(&h_pinned[i], sizeof(int) * (17 * R + 1 + max_logits)));
     CK(cudaMallocHost(&h_bt_pinned[i], sizeof(int) * (size_t)max_slots * max_pages));
-    CK(cudaMallocHost(&h_ple_raw[i], (size_t)R * PLE_H * 96));
+    CK(cudaMallocHost(&h_ple_raw[i], (size_t)R * PLE_H * PLE_RAW));
     CK(cudaEventCreateWithFlags(&stage_ev[i], cudaEventDisableTiming));
   }
-  d_ple_raw = dalloc<uint8_t>((size_t)R * PLE_H * 96);
+  d_ple_raw = dalloc<uint8_t>((size_t)R * PLE_H * PLE_RAW);
   hs = dalloc<bf16>((size_t)R * HCW);
   nrm = dalloc<bf16>((size_t)R * HCW);
   upb = dalloc<bf16>((size_t)R * HCW);
@@ -872,6 +1114,14 @@ void Model::load(const std::string& dir, int max_rows_, int max_logits_, int max
   m_g1 = dalloc<bf16>((size_t)RK * 2 * MOE_I);
   m_y = dalloc<bf16>((size_t)RK * HID);
   m_s = dalloc<bf16>((size_t)R * HID);
+#ifdef Q4
+  q_offs = dalloc<int>(NEXP + 1);
+  q_perm = dalloc<int>(RK);
+  q_inv = dalloc<int>(RK);
+  q_tiles = dalloc<int>(3 * (size_t)(RK + NEXP));
+  q_ntiles = dalloc<int>(1);
+  q_h = dalloc<bf16>((size_t)RK * MOE_I);
+#endif
   iqb = dalloc<bf16>((size_t)R * IDX_H * IDX_D);
   qsa_scores = dalloc<float>((size_t)R * maxb);
   qsa_sel = dalloc<uint32_t>((size_t)R * selw);
@@ -902,6 +1152,9 @@ void Model::load(const std::string& dir, int max_rows_, int max_logits_, int max
   logits = dalloc<bf16>((size_t)max_logits * VOCAB);
   d_argmax = dalloc<int>(max_logits);
   gemm_init(256 << 20);
+#ifdef Q4
+  if (g_q4_d8 && g_q4_gv) gemv_init(64 << 20);
+#endif
   attn.init(1 << 16, 1 << 13);
   attn.sparse_from = QSA_TOPB * QSA_RATIO + QSA_RATIO - 1;  // 2051
   if (env_int("FN_GRAPH", 0)) attn.pad_to = mattn.pad_to = env_int("FN_GRAPH_PAD", 32);  // stable launch shapes
@@ -910,7 +1163,11 @@ void Model::load(const std::string& dir, int max_rows_, int max_logits_, int max
   fprintf(stderr, "device memory allocated: %.1f GiB\n", DevMem::total() / double(1 << 30));
   if (ple_w[0] && env_int("PLE_WARM", 1)) {
     auto w0 = std::chrono::steady_clock::now();
+    #ifdef Q4
+    double r = ple_warm(ple_w, ple_s, (size_t)PLE_SHARD * PLE_ROWB, 0, PLE_NSHARD);
+#else
     double r = ple_warm(ple_w, ple_s, (size_t)PLE_SHARD * 80, (size_t)PLE_SHARD * 10, PLE_NSHARD);
+#endif
     fprintf(stderr, "PLE table warmed into the page cache in %.1f s (%.1f%% resident)\n",
             std::chrono::duration<double>(std::chrono::steady_clock::now() - w0).count(), 100 * r);
   }
@@ -988,9 +1245,14 @@ void Model::ple_ahead(const std::vector<long long>& ids) {
       uint8_t acc = 0;
       for (size_t j = j0; j < j1; j++) {
         int shard = (int)(ids[j] / PLE_SHARD), row = (int)(ids[j] % PLE_SHARD);
+#ifdef Q4
+        const volatile uint8_t* w = ple_w[shard] + (size_t)row * PLE_ROWB;
+        acc += w[0] + w[PLE_ROWB - 1];
+#else
         const volatile uint8_t* w = ple_w[shard] + (size_t)row * 80;
         const volatile uint8_t* s = ple_s[shard] + (size_t)row * 10;
         acc += w[0] + w[79] + s[0] + s[9];
+#endif
       }
       (void)acc;
     }, serial);
@@ -1028,9 +1290,13 @@ void Model::ple_ids(const StepHost& h, uint8_t* raw) {
     pool_for(ple_jobs.size(), [&](size_t j0, size_t j1) {
       for (size_t j = j0; j < j1; j++) {
         int shard = (int)(ids[j] / PLE_SHARD), row = (int)(ids[j] % PLE_SHARD);
+#ifdef Q4
+        memcpy(raw + j * PLE_RAW, ple_w[shard] + (size_t)row * PLE_ROWB, PLE_ROWB);
+#else
         uint8_t* o = raw + j * 96;
         memcpy(o, ple_w[shard] + (size_t)row * 80, 80);
         memcpy(o + 80, ple_s[shard] + (size_t)row * 10, 10);
+#endif
       }
     });
   });
@@ -1042,7 +1308,11 @@ void Model::hc_pre(const HcW& w, int M, bool inject, bf16* hsb) {
   hc_gemm(nrm, w, true, dn, M);
   k_hc_mid(dn, M, u, st);
   hc_gemm(u, w, false, upb, M);
+#ifdef Q4
+  k_hc_mix(nrm, upb, dn, M, mixed, g_q4_d8 ? a8.q : nullptr, g_q4_d8 ? a8.sf : nullptr, inject ? inj : nullptr, st);
+#else
   k_hc_mix(nrm, upb, dn, M, mixed, a8.q, a8.sf, inject ? inj : nullptr, st);
+#endif
 }
 
 void Model::hc_gemm(const bf16* x, const HcW& w, bool down, bf16* y, int M) {
@@ -1056,7 +1326,13 @@ void Model::hc_gemm(const bf16* x, const HcW& w, bool down, bf16* y, int M) {
 }
 
 void Model::attn_block(FnLayer& l, int M, const StepDev& s, Attention& at, int kvi, bool sparse) {
+#ifdef Q4
+  if (g_q4_d8 && l.f_qkv.q && M <= GEMV_MAX) gemv_fp8_x(mixed, l.f_qkv, big, nullptr, M, st);
+  else if (g_q4_d8) gemm_mx8(a8, l.qkv, big, M, st);
+  else gemm_bf(mixed, l.b_qkv, big, M, ATT_RW, HID, st);
+#else
   gemm_mx8(a8, l.qkv, big, M, st);
+#endif
   const bool f8 = kv8_at(kvi);
   k_attn_prep(s, big, l.qn, l.kn, qbuf, kc[kvi], vc[kvi], f8, 1.f, 1.f, st);
   k_idx_prep(s, big, l.iqn, iqb, idxk[kvi], st);
@@ -1067,8 +1343,16 @@ void Model::attn_block(FnLayer& l, int M, const StepDev& s, Attention& at, int k
   } else {
     at.run(s, qbuf, big, kc[kvi], vc[kvi], mix, f8, 1.f, 1.f, st);
   }
+#ifdef Q4
+  if (g_q4_d8 && l.f_o.q && M <= GEMV_MAX) gemv_fp8_x(mix, l.f_o, bo, nullptr, M, st);
+  else if (g_q4_d8) {
+    k_quant_mx8(mix, ATT_QH * ATT_D, M, ATT_QH * ATT_D, a8b.q, a8b.sf, st);
+    gemm_mx8(a8b, l.o, bo, M, st);
+  } else gemm_bf(mix, l.b_o, bo, M, HID, ATT_QH * ATT_D, st);
+#else
   k_quant_mx8(mix, ATT_QH * ATT_D, M, ATT_QH * ATT_D, a8b.q, a8b.sf, st);
   gemm_mx8(a8b, l.o, bo, M, st);
+#endif
 }
 
 // MTP layer at the checkpoint's precision (MTP_BF16=1): same ops as attn_block / moe with bf16 activations throughout.
@@ -1115,6 +1399,74 @@ void Model::moe(FnLayer& l, int M, int ex0, int ex1, bool reduce) {
     fn_dump("ids", m_ids, (size_t)M * TOPK * 4, st);
     fn_dump("rl", big, (size_t)M * ROUTER_N * 2, st);
   }
+#if defined(Q4)
+#ifdef Q4NV
+  const bool nv = l.sf13 != nullptr;  // NVFP4 target layer (else the FP8-quantized MTP layer)
+  if (nv) {
+  if (ex0 != 0 || ex1 != NEXP) DIE("Q4NV: expert parallel not supported");
+  k_moe_offsets(m_cnt, m_offs, m_sfo13, m_sfo2, m_cur, st);
+  k_moe_gather(mixed, m_ids, m_offs, m_cur, l.gin13, M, m_aq13, m_sfa13, m_sfo13, m_perm, m_rowexp, ex0, ex1, st);
+  {
+    MoeGemmArgs g;
+    g.E = NEXP, g.N = 2 * MOE_I, g.K = HID, g.cnt = m_cnt, g.offs = m_offs, g.sfoff = m_sfo13, g.A = m_aq13, g.SFA = m_sfa13;
+    g.W = l.w13, g.SFW = l.sf13, g.w_stride = (size_t)2 * MOE_I * HID / 2, g.sfw_stride = sf_bytes(2 * MOE_I, HID);
+    g.alpha = l.alpha13, g.D = m_g1;
+    gemm_fp4_grouped(g, st);
+    k_moe_act(m_g1, m_rowexp, m_offs, l.gin2, M * TOPK, m_aq2, m_sfa2, m_sfo2, ex0, ex1, st);
+    g.N = HID, g.K = MOE_I, g.sfoff = m_sfo2, g.A = m_aq2, g.SFA = m_sfa2, g.W = l.w2, g.SFW = l.sf2;
+    g.w_stride = (size_t)HID * MOE_I / 2, g.sfw_stride = sf_bytes(HID, MOE_I), g.alpha = l.alpha2, g.D = m_y;
+    gemm_fp4_grouped(g, st);
+  }
+  } else
+#endif
+  {
+    // routed experts (all 256 here: ex0 = 0, ex1 = NEXP): pairs sorted by expert, one grouped GEMM per linear. Tile shape
+    // by the step's size: GEMVs for decode-sized steps, 64 x 8NB tiles, 128 x 128 tiles when experts get many rows.
+    if (ex0 != 0 || ex1 != NEXP) DIE("Q4: expert parallel not supported");
+    const int R = M * TOPK, avg = R / NEXP;
+    static const int gv_max = env_int("Q4_GEMV_MAX", 24), big_min = env_int("Q4_MOE_BIG", 32);
+    const bool gv = M <= gv_max;
+    const int PM = M <= 1 ? 1 : M <= 4 ? 2 : M <= 16 ? 4 : 8;
+    const bool bigt = !gv && avg >= big_min;
+    const int NB = avg <= 8 ? 1 : avg <= 16 ? 2 : avg <= 32 ? 4 : 8, TM = gv ? PM : bigt ? 128 : 8 * NB;
+    const int maxtiles = R / TM + std::min(R, NEXP);
+    q4k::moe_sort(m_ids, R, TM, q_offs, q_perm, q_inv, q_tiles, q_ntiles, st);
+    auto run = [&](q4k::MoeGemm& a) {
+      a.tiles = q_tiles;
+      a.ntiles = q_ntiles;
+      if (bigt) q4k::moe_gemm2(a, false, maxtiles, st);
+      else if (gv) q4k::moe_gemv(a, PM, maxtiles, st);
+      else q4k::moe_gemm(a, NB, maxtiles, st);
+    };
+    q4k::MoeGemm a;
+    a.W = l.w13, a.S = l.s13, a.w_stride = (size_t)2 * MOE_I * HID, a.s_stride = (2 * MOE_I / 128) * (HID / 128);
+    a.N = 2 * MOE_I, a.K = HID, a.X = mixed, a.ldx = HID, a.rowmap = q_perm, a.rowdiv = TOPK, a.Y = m_g1;
+    run(a);
+    k_silu_mul_bf16(m_g1, m_g1 + MOE_I, 2 * MOE_I, R, MOE_I, q_h, st);
+    q4k::MoeGemm b;
+    b.W = l.w2, b.S = l.s2, b.w_stride = (size_t)HID * MOE_I, b.s_stride = (HID / 128) * (MOE_I / 128);
+    b.N = HID, b.K = MOE_I, b.X = q_h, b.ldx = MOE_I, b.rowmap = nullptr, b.rowdiv = 1, b.Y = m_y;
+    run(b);
+  }
+  if (g_q4_d8 && l.f_shg.q && M <= GEMV_MAX) {
+    gemv_fp8_x(mixed, l.f_shg, big, nullptr, M, st);
+    k_silu_mul_bf16(big, big + MOE_I, 2 * MOE_I, M, MOE_I, shs, st);
+    gemv_fp8_x(shs, l.f_shd, m_s, nullptr, M, st);
+  } else if (g_q4_d8) {
+    gemm_mx8(a8, l.sh_gu, big, M, st);
+    k_silu_mul_mx8(big, M, MOE_I, a8b.q, a8b.sf, st);
+    gemm_mx8(a8b, l.sh_dn, m_s, M, st);
+  } else {
+    gemm_bf(mixed, l.b_shg, big, M, 2 * MOE_I, HID, st);
+    k_silu_mul_bf16(big, big + MOE_I, 2 * MOE_I, M, MOE_I, shs, st);
+    gemm_bf(shs, l.b_shd, m_s, M, HID, MOE_I, st);
+  }
+#ifdef Q4NV
+  k_moe_combine(m_y, nv ? m_perm : q_inv, m_w, m_s, m_sg, m_ids, 0, NEXP, M, bo, st);
+#else
+  k_moe_combine(m_y, q_inv, m_w, m_s, m_sg, m_ids, 0, NEXP, M, bo, st);
+#endif
+#else
   k_moe_offsets(m_cnt, m_offs, m_sfo13, m_sfo2, m_cur, st);
   k_moe_gather(mixed, m_ids, m_offs, m_cur, l.gin13, M, m_aq13, m_sfa13, m_sfo13, m_perm, m_rowexp, ex0, ex1, st);
   MoeGemmArgs g;
@@ -1153,6 +1505,7 @@ void Model::moe(FnLayer& l, int M, int ex0, int ex1, bool reduce) {
     gemm_mx8(a8b, l.sh_dn, m_s, M, st);
   }
   k_moe_combine(m_y, m_perm, m_w, ex0 == 0 ? m_s : nullptr, m_sg, m_ids, ex0, ex1, M, bo, st);
+#endif
   if (reduce && ep > 1) {
     if (ncclAllReduce(bo, bo, (size_t)M * HID, ncclBfloat16, ncclSum, (ncclComm_t)nccl, st) != ncclSuccess)
       DIE("ncclAllReduce");
@@ -1383,7 +1736,7 @@ int Model::forward_local(const StepHost& h) {
         NvRange nv("ple_wait");
         ple_helper().wait();
       }
-      CK(cudaMemcpyAsync(d_ple_raw, h_ple_raw[si], (size_t)M * PLE_H * 96, cudaMemcpyHostToDevice, st));
+      CK(cudaMemcpyAsync(d_ple_raw, h_ple_raw[si], (size_t)M * PLE_H * PLE_RAW, cudaMemcpyHostToDevice, st));
       CK(cudaEventRecord(stage_ev[si], st));  // this stage's pinned buffers are in use until here
     }
   }
@@ -1416,14 +1769,28 @@ void Model::fwd_layers(int a, int b, bool head, int M, int nl, bool sparse) {
     }
     hc_pre(l.ahc, M, true, hs);
     if (l.gdn) {
+#ifdef Q4
+      if (g_q4_d8 && l.f_qkvz.q && M <= GEMV_MAX) gemv_fp8_x(mixed, l.f_qkvz, big, nullptr, M, st);
+      else if (g_q4_d8) gemm_mx8(a8, l.qkvz, big, M, st);
+      else gemm_bf(mixed, l.b_qkvz, big, M, GDN_N, HID, st);
+#else
       gemm_mx8(a8, l.qkvz, big, M, st);  // [M, 16480] = qkv | z | b | a
+#endif
       const bf16* abp = big + GDN_CONV + GDN_Z;
       k_gdn_conv(sd, big, GDN_N, l.convw, cstate[ig], pconv[ig], chist, conv_out, st);
       k_gdn_recur(sd, conv_out, abp, big + GDN_CONV, GDN_N, l.negA, l.dtb, l.gnorm, gstate[ig], state_dtype, pend[ig],
                   mix, st);
       gchunk.run(sd, conv_out, abp, big + GDN_CONV, GDN_N, l.negA, l.dtb, l.gnorm, gstate[ig], state_dtype, mix, st);
+#ifdef Q4
+      if (g_q4_d8 && l.f_out.q && M <= GEMV_MAX) gemv_fp8_x(mix, l.f_out, bo, nullptr, M, st);
+      else if (g_q4_d8) {
+        k_quant_mx8(mix, GDN_Z, M, GDN_Z, a8b.q, a8b.sf, st);
+        gemm_mx8(a8b, l.out, bo, M, st);
+      } else gemm_bf(mix, l.b_out, bo, M, HID, GDN_Z, st);
+#else
       k_quant_mx8(mix, GDN_Z, M, GDN_Z, a8b.q, a8b.sf, st);
       gemm_mx8(a8b, l.out, bo, M, st);
+#endif
       ig++;
     } else {
       attn_block(l, M, sd, attn, ia, sparse);

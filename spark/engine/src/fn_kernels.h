@@ -4,10 +4,16 @@
 #include "kernels.h"
 
 constexpr int FN_IMAGE_TOKEN = 248056;  // config image_token_id (PLE input for image rows)
-constexpr int HC = 4, HCW = HC * HID;  // 4 residual streams of 2560
+constexpr int HC = 4, HCW = HC * HID;  // 4 residual streams of HID
+#ifdef Q4
+constexpr int HC_LR = 256, HC_DN = 264;
+constexpr int NEXP = 256, TOPK = 8, MOE_I = 512, ROUTER_N = 264;
+constexpr int PLE_H = 16, PLE_DH = 128, PLE_SHARD = 1250028, PLE_NSHARD = 128, PLE_HIST = 9, PLE_RAW = 128, PLE_ROWB = 128;
+#else
 constexpr int HC_LR = 320, HC_DN = 328;  // low-rank mix width; down GEMM N = 320 (mix) + 4 (inject) + 4 pad
 constexpr int NEXP = 512, TOPK = 10, MOE_I = 640, ROUTER_N = 520;  // router GEMM N = 512 experts + shared gate + pad
-constexpr int PLE_H = 16, PLE_DH = 160, PLE_SHARD = 2500012, PLE_NSHARD = 128, PLE_HIST = 9;
+constexpr int PLE_H = 16, PLE_DH = 160, PLE_SHARD = 2500012, PLE_NSHARD = 128, PLE_HIST = 9, PLE_RAW = 96, PLE_ROWB = 80;
+#endif
 constexpr int GDN_N = AB_LD;  // fused in_proj_qkv | in_proj_z | in_proj_b | in_proj_a output width (16480)
 
 // hs [M][HCW] bf16 = embedding repeated over the 4 streams

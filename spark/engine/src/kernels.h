@@ -24,7 +24,15 @@ struct StepDev {
 constexpr int MAXP = 16;     // max verify rows per sequence (pending capacity)
 constexpr int PEND_W = 2 * 128 + 2;  // pending row per v-head: k(128, normalised), v(128), decay, beta
 
-#ifdef FN  // Qwen3.8-Flash-Next (qwen4_exp)
+#if defined(Q4)  // Qwen4-35B-A3B (qwen4_moe: the qwen4_exp architecture at 2048; built with -DFN -DQ4)
+constexpr int HID = 2048, VOCAB = 248320, INTER = 512;
+constexpr int GDN_KH = 16, GDN_VH = 32, GDN_DK = 128, GDN_DV = 128, GDN_CONV = 8192, GDN_Z = 4096;
+constexpr int ATT_QH = 16, ATT_KVH = 2, ATT_D = 256, ATT_ROT = 64;
+constexpr int IDX_H = 4, IDX_D = 128;
+constexpr int ATT_RW = ATT_QH * 2 * ATT_D + 2 * ATT_KVH * ATT_D + (IDX_H + 1) * IDX_D;
+__device__ __forceinline__ float gdn_gate(float z) { return 1.f / (1.f + __expf(-z)); }  // output_gate_type sigmoid
+constexpr int AB_LD = GDN_CONV + GDN_Z + 2 * GDN_VH;
+#elif defined(FN)  // Qwen3.8-Flash-Next (qwen4_exp)
 constexpr int HID = 2560, VOCAB = 248320, INTER = 640;
 constexpr int GDN_KH = 16, GDN_VH = 48, GDN_DK = 128, GDN_DV = 128, GDN_CONV = 10240, GDN_Z = 6144;
 constexpr int ATT_QH = 24, ATT_KVH = 2, ATT_D = 256, ATT_ROT = 64;

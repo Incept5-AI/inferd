@@ -118,10 +118,11 @@ __global__ void __launch_bounds__(128) moe_route_kernel(const bf16* logits, int*
   __shared__ float red[4];
   int r = blockIdx.x, t = threadIdx.x;
   const bf16* lg = logits + (size_t)r * ROUTER_N;
-  float v[4];
+  constexpr int NV = NEXP / 128;
+  float v[NV];
   float mx = -INFINITY;
 #pragma unroll
-  for (int i = 0; i < 4; i++) v[i] = bf(lg[t + i * 128]), mx = fmaxf(mx, v[i]);
+  for (int i = 0; i < NV; i++) v[i] = bf(lg[t + i * 128]), mx = fmaxf(mx, v[i]);
   for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(~0u, mx, o));
   if ((t & 31) == 0) red[t >> 5] = mx;
   __syncthreads();
@@ -129,10 +130,10 @@ __global__ void __launch_bounds__(128) moe_route_kernel(const bf16* logits, int*
   __syncthreads();
   float se = 0.f;
 #pragma unroll
-  for (int i = 0; i < 4; i++) v[i] = __expf(v[i] - mx), se += v[i];
+  for (int i = 0; i < NV; i++) v[i] = __expf(v[i] - mx), se += v[i];
   se = bsum<128>(se, red);
 #pragma unroll
-  for (int i = 0; i < 4; i++) v[i] /= se;
+  for (int i = 0; i < NV; i++) v[i] /= se;
   float tv[TOPK];
   int ti[TOPK];
   float tsum = 0.f;
@@ -140,7 +141,7 @@ __global__ void __launch_bounds__(128) moe_route_kernel(const bf16* logits, int*
     float bv = -1.f;
     int bi = 1 << 30;
 #pragma unroll
-    for (int i = 0; i < 4; i++)
+    for (int i = 0; i < NV; i++)
       if (v[i] > bv) bv = v[i], bi = t + i * 128;
     for (int o = 16; o; o >>= 1) {
       float ov = __shfl_xor_sync(~0u, bv, o);
@@ -366,6 +367,14 @@ __global__ void __launch_bounds__(256) w4a16_group_kernel(const bf16* x, int ldx
 }
 
 // ------------------------------------------------------------------------------------------------ PLE
+#ifdef Q4
+// FP8 PLE rows: 128 e4m3 values per head x the table's one global scale
+__global__ void ple_dequant_kernel(const uint8_t* raw, float g, bf16* emb) {
+  const int r = blockIdx.x;
+  for (int i = threadIdx.x; i < PLE_H * PLE_DH; i += blockDim.x)
+    emb[(size_t)r * HID + i] = __float2bfloat16(float(*(const __nv_fp8_e4m3*)(raw + (size_t)r * PLE_H * PLE_RAW + i)) * g);
+}
+#else
 __global__ void ple_dequant_kernel(const uint8_t* raw, float g, bf16* emb) {
   int r = blockIdx.x, i = threadIdx.x;  // 160 threads: (head, 16-block)
   int head = i / 10, blk = i % 10;
@@ -380,6 +389,7 @@ __global__ void ple_dequant_kernel(const uint8_t* raw, float g, bf16* emb) {
     o[2 * j + 1] = __float2bfloat16(L[b >> 4] * sc);
   }
 }
+#endif
 
 __global__ void __launch_bounds__(NT) ple_gate_kernel(const bf16* kv, const bf16* hs, const float* wk, const float* wq,
                                                      const float* wc, bf16* gv, bf16* gvn) {

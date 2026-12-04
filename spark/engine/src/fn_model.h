@@ -13,6 +13,9 @@
 #include "fn_kernels.h"
 #include "gdn_chunk.h"
 #include "gemm.h"
+#ifdef Q4
+#include "q4_moe.h"
+#endif
 #include "kernels.h"
 #include "sampler.h"
 #include "safetensors.h"
@@ -50,6 +53,12 @@ struct FnLayer {
   Mx8W sh_gu, sh_dn;
   uint8_t *w13 = nullptr, *sf13 = nullptr, *w2 = nullptr, *sf2 = nullptr;
   float *gin13 = nullptr, *gin2 = nullptr, *alpha13 = nullptr, *alpha2 = nullptr;  // [NEXP]
+#ifdef Q4
+  // Qwen4-35B-A3B-FP8: dense linears are bf16 in the checkpoint; routed experts FP8 with 128x128 block scales
+  bf16 *b_qkvz = nullptr, *b_out = nullptr, *b_qkv = nullptr, *b_o = nullptr, *b_shg = nullptr, *b_shd = nullptr;
+  float *s13 = nullptr, *s2 = nullptr;  // [E][8][16] gate|up, [E][16][4] down
+  Fp8W f_qkvz, f_out, f_qkv, f_o, f_shg, f_shd;  // Q4_DENSE8: per-row FP8 copies for the <= GEMV_MAX-row GEMV (W8A16)
+#endif
   // PLE
   bf16* ple_kv = nullptr;  // [HCW + HID][HID]: key_proj | value_proj
   float *ple_nk = nullptr, *ple_nq = nullptr, *ple_nc = nullptr;
@@ -58,7 +67,11 @@ struct FnLayer {
 
 class Model {
  public:
+#ifdef Q4
+  int n_layers = 40, max_rows = 0, max_logits = 0, max_slots = 0, n_pages = 0, max_pages = 0;
+#else
   int n_layers = 48, max_rows = 0, max_logits = 0, max_slots = 0, n_pages = 0, max_pages = 0;
+#endif
   std::vector<FnLayer> L;
   bf16* embed = nullptr;
   bf16* lm_head = nullptr;
@@ -167,6 +180,10 @@ class Model {
   GdnChunk gchunk;
   int n_sm = 48;
   void moe(FnLayer& l, int M, int ex0, int ex1, bool reduce);
+#ifdef Q4
+  int *q_offs = nullptr, *q_perm = nullptr, *q_inv = nullptr, *q_tiles = nullptr, *q_ntiles = nullptr;
+  bf16* q_h = nullptr;
+#endif
   void attn_block(FnLayer& l, int M, const StepDev& s, Attention& at, int kvi, bool sparse);
   void hc_pre(const HcW& w, int M, bool inject, bf16* hsb);
   void hc_gemm(const bf16* x, const HcW& w, bool dn, bf16* y, int M);  // dn: x[M][HCW] -> [M][HC_DN]; else [M][HC_LR] -> [M][HCW]

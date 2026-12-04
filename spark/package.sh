@@ -17,8 +17,8 @@ cd "$(dirname "$0")"   # spark/
 die() { echo "package.sh: $*" >&2; exit 1; }
 VER=${1:-}; [[ $VER =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$ ]] || die "usage: ./package.sh VERSION"
 [ "$(uname -m)" = aarch64 ] || die "run on a DGX Spark (aarch64)"
-SERVERS="inferd fn_inferd ink_inferd q36_inferd ds_inferd emb_inferd"
-TOOLS="check fn_check ink_check q36_check ds_check emb_check sampler_test"
+SERVERS="inferd fn_inferd ink_inferd q36_inferd ds_inferd emb_inferd q4n_inferd q4_inferd"
+TOOLS="check fn_check ink_check q36_check ds_check emb_check sampler_test q4n_check q4_check"
 # patchelf: PATCHELF, else on PATH, else ~/.local/bin (pip install --user patchelf: no sudo needed; the PyPI wheel
 # carries the binary), else the venv in spark/.venv-pkg (created here with pip install patchelf)
 PATCHELF=${PATCHELF:-$(command -v patchelf || true)}

@@ -26,7 +26,7 @@ contexts that do not fit in memory, and an API that lets the agent framework dec
 | Mac Studio M5 Ultra, 256 GB | from $9,499 | Runs Qwen3.8-Flash-Next, Qwen4-35B-A3B, Qwen3.8-27B and Qwen3.6-35B-A3B; GLM-5.3-Flash and Hy4-flash fit too. |
 | Mac mini M5 Pro, 64 GB | from $2,899 | Runs Qwen3.8-27B, the Qwen4-35B-A3B and Qwen3.6-35B-A3B mixture-of-experts models and Inkling 2 Mini. |
 | Mac mini M6, 32 GB | from $1,299 | Runs Qwen3.8-27B with its drafter, Qwen4-35B-A3B (16 agents at once) and Inkling 2 Mini. Flash-Next does not fit on a mini. |
-| NVIDIA DGX Spark, 128 GB | | Runs Qwen3.8-Flash-Next, Qwen3.6-35B-A3B, Qwen3.8-27B and Inkling 2 Mini. |
+| NVIDIA DGX Spark, 128 GB | | Runs Qwen3.8-Flash-Next, Qwen4-35B-A3B, Qwen3.6-35B-A3B, Qwen3.8-27B and Inkling 2 Mini. |
 | 2 x DGX Spark, 2 x 128 GB | | Two Sparks linked by QSFP run DeepSeek V4.1 Flash, too large for one. |
 
 Mac prices are Apple US list prices (November 2026) of the cheapest configuration with that chip and memory, other
@@ -108,6 +108,11 @@ each preset promises: [docs/PRESETS.md](docs/PRESETS.md).
   tested (top-1 agreement, KL under 0.02 over 4 x 2,048 tokens). mlx-lm's conversion leaves out three numbers the
   n-gram layer needs: `python3 tools/qwen4_ple_multipliers.py <model dir>` adds them, and `run.sh` says so if they are
   missing. Start it with `run.sh start --model <model dir>`.
+- **Qwen4-35B-A3B on the DGX Spark** (`inferd-0.6.0-spark-cuda13-arm64.tar.gz`, the first Spark build since 0.5.0):
+  `MODEL=q4n` (`RadixArk/Qwen4-35B-A3B-NVFP4`, with the checkpoint's MTP head drafting) or `MODEL=q4` (Qwen's FP8
+  release). One Spark, fast preset with MTP, `conc.py --mode followup` at 16k (a different harness from the Mac table
+  above, one run per cell): 85 / 303 / 468 / 680 / 932 tokens a second for 1 / 8 / 16 / 32 / 64 agents. Text only on the
+  Spark for now. Run lines and limits: [docs/SPARK.md](docs/SPARK.md).
 - **More than 256 agents per server.** The front end refused request 257 onward (HTTP 503: its in-flight and context
   caps were 256); `run.sh` now raises both with `--agents`. macOS also caps a server's queue of waiting connections at
   128, so a burst of hundreds of new connections can be reset: on a Mac serving more than 256 agents, raise it with
@@ -239,8 +244,7 @@ Download [inferd-0.6.0-macos27-arm64.tar.gz](https://github.com/Incept5-AI/infer
 and its [.sha256](https://github.com/Incept5-AI/inferd/releases/download/v0.6.0/inferd-0.6.0-macos27-arm64.tar.gz.sha256)
 from the [v0.6.0 release](https://github.com/Incept5-AI/inferd/releases/tag/v0.6.0). No Xcode needed. The release gate
 passed from this file on a Mac Studio M5 Ultra and Mac minis M5 Pro, M6 and M4 Pro. (DGX Spark: the
-`inferd-0.5.0-spark-cuda13-arm64.tar.gz` file from the [v0.5.0 release](https://github.com/Incept5-AI/inferd/releases/tag/v0.5.0),
-see [docs/SPARK.md](docs/SPARK.md); 0.5.1 to 0.6.0 change only the Mac.)
+`inferd-0.6.0-spark-cuda13-arm64.tar.gz` file from the same release, see [docs/SPARK.md](docs/SPARK.md).)
 
 ```bash
 cd ~/Downloads && shasum -a 256 -c inferd-0.6.0-macos27-arm64.tar.gz.sha256   # prints OK

@@ -39,6 +39,8 @@ ap.add_argument("--socket", default="/tmp/inferd.sock", help="inferd's Unix sock
 ap.add_argument("--host", default="127.0.0.1", help="anything but loopback requires INFERD_API_KEY")
 ap.add_argument("--port", type=int, default=8300)
 ap.add_argument("--name", default="qwen3.8-27b")
+ap.add_argument("--max-model-len", type=int, default=0,
+                help="context window reported by /v1/models and /tokenize (run.sh passes MAX_CTX); 0 = not reported")
 args = ap.parse_args()
 
 
@@ -117,6 +119,24 @@ DEFAULTS = {
     "min_p": float(_gen_default("min_p", lambda v: 0 <= v <= 1) or 0.0),
     "repetition_penalty": float(_gen_default("repetition_penalty", lambda v: 0 < v <= 100) or 1.0),
 }
+# Qwen4-35B-A3B (2026-12-04): its template takes efforts xhigh / high / low / off; the API's none / medium / max map onto
+# them. Sampling defaults follow the model card, by thinking mode, for the fields a request omits.
+try:
+    QWEN4 = json.load(open(os.path.join(args.model, "config.json"))).get("model_type") == "qwen4_moe"
+except (OSError, ValueError):
+    QWEN4 = False
+QWEN4_PRESET = {True: {"temperature": 1.0, "top_p": 0.95, "top_k": 20},
+                False: {"temperature": 0.7, "top_p": 0.80, "top_k": 20, "presence_penalty": 1.5}}
+
+
+def q4_kw(kw):
+    """chat_template_kwargs -> the Qwen4 template's efforts (no-op for other models)."""
+    if not QWEN4 or kw.get("reasoning_effort") not in ("none", "medium", "max"):
+        return kw
+    eff = {"none": "off", "medium": "high", "max": "xhigh"}[kw["reasoning_effort"]]
+    return {**kw, "reasoning_effort": eff, **({"enable_thinking": False} if eff == "off" else {})}
+
+
 VOCAB_N = len(tok)  # ids at or above it (lm_head padding) are never sampled
 app = FastAPI()
 ids = itertools.count(1)
@@ -397,7 +417,24 @@ async def _unexpected(req, e):  # a bug, not the client's fault: still an OpenAI
 
 @app.get("/v1/models")
 async def models():
-    return {"object": "list", "data": [{"id": args.name, "object": "model", "owned_by": "inferd"}]}
+    m = {"id": args.name, "object": "model", "owned_by": "inferd"}
+    if args.max_model_len > 0:
+        m["max_model_len"] = args.max_model_len  # vLLM's field: the cluster gateway sizes routing and packs from it
+    return {"object": "list", "data": [m]}
+
+
+@app.post("/tokenize")
+async def tokenize(request: Request):
+    """vLLM-compatible token count ({prompt} or {messages}): the cluster gateway's packs API measures with it."""
+    body = await request.json()
+    if "messages" in body:
+        ids = tok.apply_chat_template(body["messages"], tokenize=True, add_generation_prompt=bool(body.get("add_generation_prompt", True)))
+    else:
+        ids = tok(str(body.get("prompt", "")), add_special_tokens=bool(body.get("add_special_tokens", True)))["input_ids"]
+    out = {"count": len(ids), "max_model_len": args.max_model_len or None}
+    if body.get("return_tokens"):
+        out["tokens"] = list(ids)
+    return out
 
 
 @app.get("/health")
@@ -537,7 +574,8 @@ def render(body):
             kw[k] = body[k]
     tools = body.get("tools")
     body = {**body, "messages": _template_messages(body["messages"])}
-    thinking = kw.get("enable_thinking", True)
+    kw = q4_kw(kw)
+    thinking = kw.get("enable_thinking", True) and kw.get("reasoning_effort") != "off"
     if PROFILE:  # the profile maps the switches onto its template and splits the reply itself
         kw, thinking = PROFILE.template_kwargs(kw), False
     from vision import has_images
@@ -971,7 +1009,7 @@ def render_context(messages, tools, effort):
     """-> token ids of the context alone: the messages rendered as they will appear before any later turn."""
     msgs = _template_messages(messages) + [{"role": "user", "content": _SENT}]
     text = tok.apply_chat_template(msgs, tools=tools, add_generation_prompt=False, tokenize=False,
-                                   **effort_kwargs(effort))
+                                   **q4_kw(effort_kwargs(effort)))
     i = text.find(_SENT)
     cut = max(text.rfind(m, 0, i) for m in _TURN_MARKERS) if i >= 0 else -1
     if cut <= 0:
@@ -1368,18 +1406,23 @@ async def complete(body):
 
     def given(*keys, default):  # the first field present and not null; 0 is a value, never "absent"
         return next((body[k] for k in keys if body.get(k) is not None), default)
-    top_k = int(given("top_k", default=DEFAULTS["top_k"]))
+    D = DEFAULTS
+    if QWEN4 and not _GREEDY_DEFAULT:
+        D = {**DEFAULTS, **QWEN4_PRESET[bool(thinking)]}
+        if body.get("temperature") == 0:  # a greedy request stays greedy: no penalty added
+            D.pop("presence_penalty", None)
+    top_k = int(given("top_k", default=D["top_k"]))
     user_stop_ids = [int(t) for t in body.get("stop_token_ids") or []]
     stop_ids = sorted(set(([] if body.get("ignore_eos") else STOP) + user_stop_ids))  # ignore_eos: vLLM's field
     gen = {**prompt, "max_tokens": int(given("max_tokens", "max_completion_tokens", default=4096)),
-           "temperature": float(given("temperature", default=DEFAULTS["temperature"])),
-           "top_p": float(given("top_p", default=DEFAULTS["top_p"])), "top_k": max(0, top_k), "stop": stop_ids,
+           "temperature": float(given("temperature", default=D["temperature"])),
+           "top_p": float(given("top_p", default=D["top_p"])), "top_k": max(0, top_k), "stop": stop_ids,
            "vocab": VOCAB_N}
     if body.get("seed") is not None:
         gen["seed"] = int(body["seed"]) % (1 << 53)  # JSON doubles carry 53 bits
     # vLLM's logits processing (src/sampler.h); only values that change anything are sent
     for k, neutral in (("presence_penalty", 0.0), ("frequency_penalty", 0.0), ("repetition_penalty", 1.0), ("min_p", 0.0)):
-        v = float(given(k, default=DEFAULTS.get(k, neutral)))
+        v = float(given(k, default=D.get(k, neutral)))
         if v != neutral:
             gen[k] = v
     if body.get("min_tokens") and stop_ids:

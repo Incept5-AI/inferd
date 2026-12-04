@@ -9,14 +9,14 @@ snapshots, drafting verified by the model.
 - DGX Spark (GB10), DGX OS, NVIDIA driver 580 or newer, Docker with the NVIDIA container toolkit.
 - `docker pull vllm/vllm-openai:v0.32.0`: the front end runs in this image (tokenizer, chat templates, vision encoder).
 - Checkpoints in the Hugging Face cache (`~/.cache/huggingface`) or anywhere with `SNAP=/path`.
-- To build: CUDA 13.0 and g++ (the host conversion code in `engine/src/formats`). Prebuilt binaries: the `inferd-0.5.0-spark-cuda13-arm64.tar.gz` release download.
+- To build: CUDA 13.0 and g++ (the host conversion code in `engine/src/formats`). Prebuilt binaries: the `inferd-0.6.0-spark-cuda13-arm64.tar.gz` release download.
 
 ## Install
 
 ```bash
 # prebuilt
-sha256sum -c inferd-0.5.0-spark-cuda13-arm64.tar.gz.sha256
-tar xzf inferd-0.5.0-spark-cuda13-arm64.tar.gz && cd inferd-0.5.0-spark
+sha256sum -c inferd-0.6.0-spark-cuda13-arm64.tar.gz.sha256
+tar xzf inferd-0.6.0-spark-cuda13-arm64.tar.gz && cd inferd-0.6.0-spark
 # or from source
 cd spark && ./fetch_deps.sh && (cd engine && ./build.sh inferd fn_inferd ink_inferd q36_inferd ds_inferd emb_inferd)
 ```
@@ -36,6 +36,8 @@ cd engine
 MODEL=fn  MAX_CTX=131072 ./run.sh    # Qwen3.8-Flash-Next (always set MAX_CTX; ~94 GiB of device memory)
 MODEL=ink ./run.sh                   # Inkling 2 Mini
 MODEL=q36 ./run.sh                   # Qwen3.6-35B-A3B
+MODEL=q4n ./run.sh 8300 1            # Qwen4-35B-A3B, RadixArk NVFP4 checkpoint + its MTP head (see below)
+MODEL=q4  ./run.sh 8300 0            # Qwen4-35B-A3B, Qwen's FP8 release (no drafter)
 VISION=1 MODEL=fn MAX_CTX=65536 ./run.sh   # with image input
 ./stop.sh
 QUANT=q8 ./run_emb.sh Qwen/Qwen3-Embedding-4B 8302 && ./stop_emb.sh   # embeddings (/v1/embeddings); q8 is the tested setting
@@ -50,6 +52,23 @@ which needs both `Qwen/Qwen3.8-27B-FP8` and `unsloth/Qwen3.8-27B-NVFP4` at revis
 docker run --rm --gpus all --ipc=host -v ~/.cache/huggingface:/hf -v $PWD/..:/w --entrypoint python3 \
   vllm/vllm-openai:v0.32.0 /w/tools/conv_fp8pc.py /hf/converted/qwen3.8-27b-fp8-pc
 SNAP=~/.cache/huggingface/converted/qwen3.8-27b-fp8-pc ./run.sh
+```
+
+**Qwen4-35B-A3B** (new in 0.6.0). Two checkpoints, each in the HF cache (or `SNAP=<dir>`):
+- `MODEL=q4n`: `RadixArk/Qwen4-35B-A3B-NVFP4` (ModelOpt NVFP4 W4A4 routed experts, everything else as Qwen ships it).
+  The recommended build: ~24 GB of weights, 64 agents fit beside another model on one Spark. Drafting uses the
+  checkpoint's MTP head (3 drafts per cycle; its bf16 experts are quantized to FP8 at load, which only affects acceptance).
+- `MODEL=q4`: `Qwen/Qwen4-35B-A3B-FP8` (128x128 block FP8 experts). ~39 GB of weights; no drafter in this build.
+
+Both read the tokenizer and chat template from the checkpoint's `tokenizer-compat/` (copied to `data/q4fe` at start).
+Reasoning efforts follow the model's template (`xhigh`, `high`, `low`, `off`); the API's `none` / `medium` / `max` map to
+`off` / `high` / `xhigh`. Default sampling follows the model card (thinking: T 1.0, top_p 0.95, top_k 20; non-thinking:
+T 0.7, top_p 0.8, top_k 20, presence 1.5). Text only: image input is not wired for Qwen4 on the Spark yet.
+
+Fast preset for 64 agents on one Spark (the tested serving line):
+
+```bash
+MODEL=q4n Q4_DENSE8=1 LM8=1 HC8=1 STATE=bf16 KV8=1 KV_GB=22 MAX_SEQS=64 SNAPSHOTS=72 MAX_CTX=65536 ./run.sh 8300 1
 ```
 
 ### Two Sparks
@@ -121,6 +140,7 @@ are refused by name. A GGUF's MTP block is not served. Not covered yet: Flash-Ne
 | Flash-Next | | `KV8=1 LM8=1 STATE=bf16` |
 | Inkling 2 Mini | | `KV8=1 INK_W8=1 INK_HEAD8=1 INK_FAST=1` |
 | Qwen3.6-35B-A3B | | `KV8=1 STATE=bf16` |
+| Qwen4-35B-A3B | | `Q4_DENSE8=1 LM8=1 HC8=1 STATE=bf16 KV8=1` (dense layers W8A8 MXFP8, FP8 lm_head and hyper-connections) |
 | DeepSeek V4.1 Flash | one preset, with exact-class kernels (bf16 activations, fp32 accumulation, no extra quantization) | n/a |
 
 For many concurrent Inkling agents on a Spark, use the fast preset (about 2.3x exact at 64 agents).
@@ -134,7 +154,7 @@ Flash-Next with drafting, and any model in the fast preset, can differ from undr
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `MODEL` | `27b` | `27b`, `fn`, `ink`, `q36`, `ds` |
+| `MODEL` | `27b` | `27b`, `fn`, `ink`, `q36`, `ds`, `q4n`, `q4` |
 | `SNAP`, `DRAFT` | HF cache | checkpoint / drafter directory |
 | `MAX_SEQS` | 32 | concurrent sequences |
 | `KV_GB` | 52 (size per model) | KV pool (Flash-Next 16-20, 27B 36-48, DeepSeek per box). Flash-Next allocates about 94 GiB of device memory in all even at `KV_GB=16`: it needs a whole Spark |

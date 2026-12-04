@@ -50,6 +50,20 @@ for t in $targets; do
     fp8pc_check) g++ -O3 -std=c++17 -ffp-contract=off -fno-fast-math -pthread -Isrc tools/fp8pc_check.cpp $(vck) -o build/fp8pc_check ;;
     inferd) K=$(obj src/kernels.cu | tail -1); M=$(obj src/model.cu | tail -1); A=$(obj src/attn.cu | tail -1); GC=$(obj src/gdn_chunk.cu | tail -1); DR=$(obj src/drafter.cu | tail -1); SM=$(obj src/sampler.cu | tail -1); T=$(obj tools/server.cu | tail -1)
            nvcc $NVFLAGS $GEMM $K $M $A $GC $DR $SM $T $(vck) -o build/inferd -lcuda -lpthread ;;
+    q4_*) mkdir -p build/q4obj  # Qwen4-35B-A3B-FP8 (-DFN -DQ4): q4_check q4_inferd
+          q4o() { local o=build/q4obj/$(basename ${1%.*}).o
+            if [ ! -f $o ] || [ $1 -nt $o ] || [ -n "$(find src -name '*.h' -newer $o -o -name '*.cuh' -newer $o | head -1)" ]; then echo "nvcc -DFN -DQ4 $1" >&2; nvcc $NVFLAGS -DFN -DQ4 -I$NCCL/include -c $1 -o $o; fi
+            echo $o; }
+          case $t in q4_check) T=tools/check.cu ;; *) T=tools/server.cu ;; esac
+          OS=""; for f in $FNSRC src/q4_moe.cu src/sampler.cu $T; do OS="$OS $(q4o $f)"; done
+          nvcc $NVFLAGS $GEMM $OS $(vck) -o build/$t -lcuda -lpthread $FNLINK ;;
+    q4n_*) mkdir -p build/q4nobj  # Qwen4-35B-A3B NVFP4 W4A4 experts (RadixArk ModelOpt; -DFN -DQ4 -DQ4NV): q4n_check q4n_inferd
+          q4no() { local o=build/q4nobj/$(basename ${1%.*}).o
+            if [ ! -f $o ] || [ $1 -nt $o ] || [ -n "$(find src -name '*.h' -newer $o -o -name '*.cuh' -newer $o | head -1)" ]; then echo "nvcc -DFN -DQ4 -DQ4NV $1" >&2; nvcc $NVFLAGS -DFN -DQ4 -DQ4NV -I$NCCL/include -c $1 -o $o || exit 1; fi
+            echo $o; }
+          case $t in q4n_check) T=tools/check.cu ;; *) T=tools/server.cu ;; esac
+          OS=""; for f in $FNSRC src/q4_moe.cu src/sampler.cu $T; do OS="$OS $(q4no $f)" || exit 1; done
+          nvcc $NVFLAGS $GEMM $OS $(vck) -o build/$t -lcuda -lpthread $FNLINK ;;
     fn_check) OS=""; for f in $FNSRC src/sampler.cu tools/check.cu; do OS="$OS $(objf $f | tail -1)"; done
            nvcc $NVFLAGS $GEMM $OS -o build/fn_check -lcuda $FNLINK ;;
     fn_inferd) OS=""; for f in $FNSRC src/sampler.cu tools/server.cu; do OS="$OS $(objf $f | tail -1)"; done
