@@ -4,6 +4,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <dirent.h>
+#include <regex>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <sys/time.h>
@@ -21,6 +22,8 @@
 #include "formats/convert.h"
 #include "formats/gguf_qwen35.h"
 #include "formats/qwen4_hf.h"
+#include "formats/gguf_qwen4.h"
+#include <dirent.h>
 
 // A checkpoint as the loaders see it (refactor P17: a thin wrapper over a formats::TensorSource; today always a
 // SafetensorsSource). The members the loaders and tools use (dir, nocache, t, config, the static helpers) are the
@@ -42,6 +45,17 @@ struct Checkpoint {
     const int qb = quant >= 0 ? quant : knob::i(KN::LOAD_QUANT);
     // A .gguf file (llama.cpp): the qwen35 architecture, every tensor dequantised to bf16 (GgufQwen35Source), then
     // LOAD_QUANT's MLX re-quantisation on top when set (the default for machines where bf16 does not fit: load_plan).
+    const std::string gg = gguf_entry(d);
+    if (!gg.empty() && gguf_arch(gg) == "qwen4exp") {
+      // A Qwen4 GGUF (llama.cpp qwen4exp; split files included): every tensor dequantised to bf16 by the Qwen4 map,
+      // then each linear re-quantised to MLX affine at its GGUF type's precision class (8: Q5_K and wider, F16/BF16;
+      // 4: 4-bit types and below), group 64; LOAD_QUANT=8 instead takes every linear to 8 bits.
+      auto gq = std::make_unique<formats::GgufQwen4Source>(gg);
+      formats::GgufQwen4Source* raw = gq.get();
+      std::function<int(const std::string&)> bf = [raw, qb](const std::string& c) { const int b = raw->bits_for(c); return b && qb == 8 ? 8 : b; };
+      return finish_conv(std::make_unique<formats::ConvertedSource>(std::move(gq), formats::NameMap::mlx(), formats::Sanitize::none(),
+                                                                     4, 64, bf), gg, true);
+    }
     if (d.size() > 5 && d.compare(d.size() - 5, 5, ".gguf") == 0) {
       auto gq = std::make_unique<formats::GgufQwen35Source>(std::make_unique<formats::GgufSource>(d));
       return finish_conv(std::make_unique<formats::ConvertedSource>(std::move(gq), formats::NameMap::mlx(), formats::Sanitize::none(),
@@ -50,10 +64,16 @@ struct Checkpoint {
     // Qwen4-35B-A3B in Qwen's own Hugging Face layout (Qwen/Qwen4-35B-A3B bf16, Qwen/Qwen4-35B-A3B-FP8): mlx_lm's
     // sanitize (qwen4_hf.h), then quantised at load to MLX affine at LOAD_QUANT bits, 8 when unset (the Qwen4 loaders
     // hold experts, the n-gram table and the hyper-connections only quantised). Conversion cache as for LOAD_QUANT.
+    // LOAD_QUANT=4 is recipe B, never every linear at 4: Qwen4 at uniform 4-bit is far from the original (many-position
+    // KL 0.26 vs bf16; the hyper-connections alone at 4 bits: 0.32). Recipe B keeps the hyper-connections, attention /
+    // GDN / shared-expert / PLE key-value projections, embedding and head at 8 and takes the routed experts, the n-gram
+    // table and the indexer to 4: KL 0.026, top-1 95.2% at 6,144 tokens (results/q4-kl-2026-12-04, recipes.py; floor 0.016).
     if (m.identity() && qwen4_hf(d)) {
       const int b = qb ? qb : 8;
+      std::function<int(const std::string&)> bf;
+      if (b == 4) bf = [](const std::string& c) { return qwen4_recipe_b(c); };
       return finish_conv(std::make_unique<formats::ConvertedSource>(std::make_unique<formats::Qwen4HfSource>(d), formats::NameMap::mlx(),
-                                                                     formats::Sanitize::hf_qwen4(), b, 64), d, false);
+                                                                     formats::Sanitize::hf_qwen4(), b, 64, bf), d, false);
     }
     auto s = std::make_unique<formats::SafetensorsSource>(d, m);
     const bool hf = m.identity() && s->t.count("model.language_model.embed_tokens.weight");
@@ -84,6 +104,33 @@ struct Checkpoint {
     } catch (...) {
       return false;
     }
+  }
+  // A GGUF entry point: the file itself, or in a directory holding .gguf files and no safetensors, the first shard
+  // (sorted: <stem>-00001-of-0000n.gguf comes first). "" when d is neither.
+  static std::string gguf_entry(const std::string& d) {
+    if (d.size() > 5 && d.compare(d.size() - 5, 5, ".gguf") == 0) return d;
+    DIR* dp = opendir(d.c_str());
+    if (!dp) return "";
+    std::vector<std::string> g;
+    bool st = false;
+    while (struct dirent* e = readdir(dp)) {
+      const std::string n = e->d_name;
+      if (n.size() > 12 && n.compare(n.size() - 12, 12, ".safetensors") == 0) st = true;
+      if (n.size() > 5 && n.compare(n.size() - 5, 5, ".gguf") == 0 && n.rfind("mtp-", 0) != 0) g.push_back(n);
+    }
+    closedir(dp);
+    if (st || g.empty()) return "";
+    std::sort(g.begin(), g.end());
+    return d + "/" + g[0];
+  }
+  // Qwen4 recipe B (see open()): the 8-bit groups of results/q4-kl-2026-12-04/scripts/recipes.py, by canonical name.
+  static int qwen4_recipe_b(const std::string& c) {
+    static const std::regex e8(R"(hyper_connection|self_attn\.(q_proj|k_proj|v_proj|o_proj)|linear_attn\.|shared_expert|\.ple\.(key_proj|value_proj)|embed_tokens|lm_head)");
+    return std::regex_search(c, e8) ? 8 : 4;
+  }
+  static std::string gguf_arch(const std::string& f) {
+    formats::GgufSource g(f);
+    return g.cfg.has("general.architecture") ? g.cfg["general.architecture"].s : "";
   }
   static std::unique_ptr<formats::TensorSource> finish_conv(std::unique_ptr<formats::ConvertedSource> c, const std::string& dir, bool gguf) {
     const int qb = c->bits;

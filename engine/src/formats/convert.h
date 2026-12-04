@@ -16,6 +16,7 @@
 #include <set>
 #include <chrono>
 #include <condition_variable>
+#include <functional>
 #include <thread>
 #include <memory>
 #include <mutex>
@@ -141,6 +142,7 @@ struct ConvertedSource : TensorSource {
     enum Kind { Codes, Scales, Biases, PlusOne } kind;
     std::string prefix;  // canonical prefix (Codes/Scales/Biases) or canonical name (PlusOne)
     TensorInfo src;      // the source tensor (bf16 weight or norm)
+    int bits = 0;        // Codes/Scales/Biases: this linear's affine width (the source's precision class under bits_fn)
   };
   struct Quant { std::vector<uint8_t> q; std::vector<uint16_t> s, b; int parts_read = 0; size_t bytes() const { return q.size() + 4 * s.size(); } };
 
@@ -148,6 +150,12 @@ struct ConvertedSource : TensorSource {
   NameMap names;
   Sanitize sz;
   int bits = 0, gs = 64;
+  // Per-tensor widths (GGUF Qwen4, 4 Dec): canonical name -> affine bits (0: not quantised). When set, it decides
+  // which tensors are linears (2-D, or 3-D expert stacks [E, N, K]) and at what width; `bits` is then the default
+  // width written to config.json, every other width as a per-prefix entry (MLX's mixed-precision format).
+  std::function<int(const std::string&)> bits_fn;
+  std::map<std::string, int> pbits;  // prefix -> width (bits_fn loads)
+  std::string mix_sig;               // the width mix, for the cache key
   std::vector<Virt> virt;
   mutable std::mutex mu;
   mutable std::map<std::string, std::shared_ptr<Quant>> live;
@@ -181,6 +189,15 @@ struct ConvertedSource : TensorSource {
 
   // Which source tensors become affine linears: 2-D BF16 `.weight` of the text model whose rows are whole groups
   // (mlx_vlm's predicate: modules with to_quantized, weight.size % 64 == 0; the vision tower is not served here).
+  int target_bits(const std::string& c, const TensorInfo& ti) const {
+    if (!bits_fn) return quant_target(c, ti) ? bits : 0;
+    if (ti.dtype != "BF16" || (ti.shape.size() != 2 && ti.shape.size() != 3)) return 0;
+    if (c.size() < 7 || c.compare(c.size() - 7, 7, ".weight") != 0) return 0;
+    if (c.find("vision_tower.") != std::string::npos || ti.shape.back() % gs) return 0;
+    if (sz.keeps_bf16(c)) return 0;  // the Qwen4 MoE router stays bf16 at any width
+    if (ti.shape.size() == 3 && c.find(".switch_mlp.") == std::string::npos) return 0;  // 3-D: expert stacks only
+    return bits_fn(c);
+  }
   // Also 3-D bf16 expert stacks [E, N, K] under `.switch_mlp.` (Qwen4 HF loads, qwen4_hf.h), quantised row by row as
   // [E * N, K] (mlx's rule is per row of K), and never a name the sanitize keeps in bf16 (Qwen4: the MoE router).
   bool quant_target(const std::string& c, const TensorInfo& ti) const {
@@ -192,8 +209,9 @@ struct ConvertedSource : TensorSource {
     return ti.shape.back() % gs == 0 && ti.shape[0] > 0;
   }
 
-  ConvertedSource(std::unique_ptr<TensorSource> in, const NameMap& nm, const Sanitize& s, int quant_bits, int group)
-      : inner(std::move(in)), names(nm), sz(s), bits(quant_bits), gs(group) {
+  ConvertedSource(std::unique_ptr<TensorSource> in, const NameMap& nm, const Sanitize& s, int quant_bits, int group,
+                  std::function<int(const std::string&)> per_tensor = nullptr)
+      : inner(std::move(in)), names(nm), sz(s), bits(quant_bits), gs(group), bits_fn(std::move(per_tensor)) {
     dir = inner->dir;
     nocache = inner->nocache;
     cfg = inner->cfg;
@@ -210,17 +228,18 @@ struct ConvertedSource : TensorSource {
       if (names.dropped(k)) continue;
       const std::string c = names.canonical(k);
       n_renamed += c != k;
-      if (quant_target(c, ti)) {
+      if (const int tb = target_bits(c, ti)) {
+        if (!affine_supported(tb, gs)) { fprintf(stderr, "convert: %d-bit group %d is not an MLX affine format (%s)\n", tb, gs, c.c_str()); exit(1); }
         const std::string p = c.substr(0, c.size() - 7);
         const int64_t K = ti.shape.back();
-        int64_t N = 1;  // rows: every leading dimension
-        for (size_t i = 0; i + 1 < ti.shape.size(); i++) N *= ti.shape[i];
-        std::vector<int64_t> lead(ti.shape.begin(), ti.shape.end() - 1), sq = lead, ss = lead;
-        sq.push_back(K * bits / 32);
-        ss.push_back(K / gs);
-        add(c, vt({Virt::Codes, p, ti}, "U32", sq, (size_t)N * K * bits / 8));
-        add(p + ".scales", vt({Virt::Scales, p, ti}, "BF16", ss, (size_t)N * (K / gs) * 2));
-        add(p + ".biases", vt({Virt::Biases, p, ti}, "BF16", ss, (size_t)N * (K / gs) * 2));
+        std::vector<int64_t> lead(ti.shape.begin(), ti.shape.end() - 1);
+        int64_t N = 1;
+        for (auto d : lead) N *= d;
+        auto shp = [&](int64_t last) { auto v = lead; v.push_back(last); return v; };
+        add(c, vt({Virt::Codes, p, ti, tb}, "U32", shp(K * tb / 32), (size_t)N * K * tb / 8));
+        add(p + ".scales", vt({Virt::Scales, p, ti, tb}, "BF16", shp(K / gs), (size_t)N * (K / gs) * 2));
+        add(p + ".biases", vt({Virt::Biases, p, ti, tb}, "BF16", shp(K / gs), (size_t)N * (K / gs) * 2));
+        pbits[p] = tb;
         n_quant++;
       } else if (sz.adds_one(c) && ti.dtype == "BF16") {
         add(c, vt({Virt::PlusOne, c, ti}, ti.dtype, ti.shape, ti.nbytes));
@@ -233,6 +252,15 @@ struct ConvertedSource : TensorSource {
         add(c, o);
       }
     }
+    if (bits_fn) {  // the default width is the most common one by bytes; the rest per prefix, as MLX writes a mix
+      std::map<int, size_t> by;
+      for (auto& v : virt) if (v.kind == Virt::Codes) by[v.bits] += v.src.nbytes;
+      int best = bits;
+      size_t mx = 0;
+      for (auto& [b, n] : by) if (n > mx) { mx = n; best = b; }
+      bits = best > 0 ? best : 4;
+      for (auto& [p, b] : pbits) mix_sig += p + ":" + std::to_string(b) + ";";
+    }
     if (bits) {
       json::Value q;
       q.type = json::Value::Obj;
@@ -243,6 +271,14 @@ struct ConvertedSource : TensorSource {
       q.o["group_size"] = num(gs);
       q.o["bits"] = num(bits);
       q.o["mode"] = mode;
+      for (auto& [p, b] : pbits) {
+        if (b == bits) continue;
+        json::Value e;
+        e.type = json::Value::Obj;
+        e.o["group_size"] = num(gs);
+        e.o["bits"] = num(b);
+        q.o[p] = e;
+      }
       cfg.o["quantization"] = q;
       cfg.o["quantization_config"] = q;
     }
@@ -270,7 +306,7 @@ struct ConvertedSource : TensorSource {
       else { busy.insert(v.prefix); mine = true; }
     }
     if (mine) {
-      qz = quantize(v.src);
+      qz = quantize(v.src, v.bits ? v.bits : bits);
       std::lock_guard<std::mutex> l(mu);
       busy.erase(v.prefix);
       live[v.prefix] = qz;
@@ -322,7 +358,7 @@ struct ConvertedSource : TensorSource {
         job = pf_order[pf_next++];
         busy.insert(job.first);
       }
-      auto qz = quantize(job.second);
+      auto qz = quantize(job.second, pbits.count(job.first) ? pbits.at(job.first) : bits);
       std::lock_guard<std::mutex> l(mu);
       busy.erase(job.first);
       live[job.first] = qz;
@@ -342,7 +378,7 @@ struct ConvertedSource : TensorSource {
   }
   ~ConvertedSource() override { stop_prefetch(); }
 
-  std::shared_ptr<Quant> quantize(const TensorInfo& w) const {
+  std::shared_ptr<Quant> quantize(const TensorInfo& w, int bits) const {
     auto t0 = std::chrono::steady_clock::now();
     const int64_t K = w.shape.back();
     int64_t N = 1;
@@ -375,7 +411,15 @@ struct ConvertedSource : TensorSource {
   std::string key() const {
     char b[96];
     snprintf(b, sizeof b, "c%d-%s-%s-a%dg%d", ConvCache::kVersion, names.name.c_str(), sz.name.c_str(), bits, gs);
-    return inner->id().substr(0, 16) + "-" + b;
+    std::string k = inner->id().substr(0, 16) + "-" + b;
+    if (!mix_sig.empty()) {  // a per-tensor width mix: its digest, so another mix never reads this entry
+      unsigned char h[CC_SHA256_DIGEST_LENGTH];
+      CC_SHA256(mix_sig.data(), (CC_LONG)mix_sig.size(), h);
+      char x[17];
+      for (int i = 0; i < 8; i++) snprintf(x + 2 * i, 3, "%02x", h[i]);
+      k += "-mix" + std::string(x);
+    }
+    return k;
   }
   // Start writing the cache: one safetensors file laid out for every tensor of this index (vision tower excluded),
   // filled as the loaders read. False (with cache_note saying why) when it cannot be written.

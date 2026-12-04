@@ -229,14 +229,23 @@ ceil1() { local -i t=$(( $1 * 10 )); (( t < $1 * 10 )) && t+=1; REPLY=$(printf %
 # A GGUF file (0.5.1): recognised by its magic, whatever its name. The engine opens a GGUF by its .gguf name, so a file
 # without one (an Ollama blob) is served through a link named <file>.gguf in INFERD_CACHE/gguf/links/<hash of its path>.
 # Run once, before the memory plan (named start) or before the checks (positional form).
-GGUF=0 GGUF_SRC= GGUF_DONE=0
+GGUF=0 GGUF_SRC= GGUF_DONE=0 GGUF_ARCH=
 CACHE=${INFERD_CACHE:-$HOME/Library/Caches/inferd}
 gguf_detect() {
   GGUF_DONE=1
+  # A directory of GGUF files (no config.json, no safetensors; e.g. a split Qwen4 download): its first part (sorted,
+  # MTP-only files skipped). The engine reads the other parts of a split file itself.
+  if [[ -n ${MODEL:-} && -d $MODEL && ! -f $MODEL/config.json ]]; then
+    local gg=($MODEL/*.gguf(N:t))
+    gg=(${(o)gg:#mtp-*})
+    (( ${#gg} )) && [[ -z $(print -l $MODEL/*.safetensors(N)) ]] && MODEL=$MODEL/${gg[1]}
+  fi
   if [[ -n ${MODEL:-} && -f $MODEL ]]; then
     [[ $(head -c 4 -- "$MODEL" 2>/dev/null) == GGUF ]] ||
       die "MODEL=$MODEL is a file but not a GGUF file (no GGUF magic): a checkpoint is a directory or a llama.cpp .gguf file"
     GGUF=1 GGUF_SRC=${MODEL:A}
+    # (grep -c reads to the end: grep -q would close the pipe early, and pipefail then fails the test)
+    [[ $(head -c 65536 -- "$MODEL" | LC_ALL=C grep -a -c qwen4exp) != 0 ]] && GGUF_ARCH=qwen4exp
     if [[ $MODEL != *.gguf ]]; then
       local glink=$CACHE/gguf/links/$(print -rn -- $GGUF_SRC | shasum -a 256 | cut -c1-16)/${MODEL:t}.gguf
       (( DRY )) || { mkdir -p -m 700 -- ${glink:h} && ln -sfn -- $GGUF_SRC $glink; } || die "cannot create the link $glink"
@@ -453,8 +462,9 @@ elif [[ ${1:-} == start ]]; then
   # while nothing decodes) sizes ~2 GiB of activations, which on a 32 GB Mac left a 22k-token KV pool and agents queued;
   # 1,024 there (2,048 at 64 GB) gives 97k tokens and 16 agents at once (prefill chunk size does not change any bits:
   # byte-identical logits at 256 / 1,024 / 2,048). One snapshot slot per agent (two cost 64 agents their KV on 64 GB).
-  if [[ -n ${MODEL:-} && -f $MODEL/config.json ]] && grep -q -E '"model_type": *"qwen4_moe' $MODEL/config.json; then
-    [[ -f $MODEL/inferd-ple-multipliers.safetensors ]] || grep -q layer_multipliers $MODEL/model.safetensors.index.json 2>/dev/null ||
+  # A Qwen4 GGUF (qwen4exp) gets the same defaults; the engine reads its multipliers from the GGUF's metadata.
+  if [[ $GGUF_ARCH == qwen4exp ]] || { [[ -n ${MODEL:-} && -f $MODEL/config.json ]] && grep -q -E '"model_type": *"qwen4_moe' $MODEL/config.json; }; then
+    [[ $GGUF_ARCH == qwen4exp || -f $MODEL/inferd-ple-multipliers.safetensors ]] || grep -q layer_multipliers $MODEL/model.safetensors.index.json 2>/dev/null ||
       need "$MODEL lacks the n-gram layer multipliers (mlx-lm conversions drop them): run python3 tools/qwen4_ple_multipliers.py $MODEL"
     if (( RAM_GB < 128 )); then
       export PREFILL_STEP=${PREFILL_STEP:-$(( RAM_GB < 48 ? 1024 : 2048 ))}
@@ -464,8 +474,8 @@ elif [[ ${1:-} == start ]]; then
   # The 32 GB class's 512-token step is for dense models: a MoE step re-reads every routed expert, so bigger steps
   # win there (M6 exact prefill 8k, Qwen3.6-35B-A3B: 512 / 1024 / 2048 rows = 1,384 / 1,671 / 1,810 tok/s; the dense
   # 27B: 282 / 269 / 220). MoE checkpoints keep 1024 (results/q27-single-2026-11-21).
-  if (( STEP == 512 )) && [[ -n ${MODEL:-} && -f $MODEL/config.json ]] &&
-     grep -q -E '"(num_experts|n_routed_experts|num_local_experts)": *[1-9]' $MODEL/config.json; then
+  if (( STEP == 512 )) && { [[ $GGUF_ARCH == qwen4exp ]] || { [[ -n ${MODEL:-} && -f $MODEL/config.json ]] &&
+     grep -q -E '"(num_experts|n_routed_experts|num_local_experts)": *[1-9]' $MODEL/config.json; }; }; then
     STEP=1024
   fi
   # The ane preset's Neural Engine split needs prefill steps of >= 1024 rows to pay (M6 8k: 294 tok/s at 512 rows,
@@ -751,7 +761,8 @@ if (( GGUF )); then
   # (KV 0: the 32 and 64 GB classes), refuse a start that cannot fit and name the rows that do (build/load_plan, the
   # run.sh plan table). With an explicit pool, mem_plan above fitted the start to the budget. A LOSSY row is never
   # chosen for you.
-  if [[ -z ${LOAD_QUANT:-} && $KV == 0 ]] && (( NAMED )) && [[ -x build/load_plan && -e $MODEL ]]; then
+  # (Qwen4: every linear is re-quantised at its GGUF precision class, never dequantised to bf16: no bf16 row to refuse)
+  if [[ -z ${LOAD_QUANT:-} && $KV == 0 && $GGUF_ARCH != qwen4exp ]] && (( NAMED )) && [[ -x build/load_plan && -e $MODEL ]]; then
     lp=$(build/load_plan "$MODEL" --machine this --agents $RUNNING 2>&1)
     fit=$(print -r -- "$lp" | awk '$1 == "bf16" { print $2 " " $7 }')  # weights GiB, fits (yes / NO)
     if [[ ${fit#* } == NO ]]; then

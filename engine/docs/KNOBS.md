@@ -1,6 +1,6 @@
 # inferd knobs
 
-Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 662 knobs: 67 same-bits, 122 bit-changing, 235 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 103 experimental, 135 tooling.
+Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 664 knobs: 67 same-bits, 123 bit-changing, 235 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 104 experimental, 135 tooling.
 
 Values are those after the preset layer and before any model rule; `*` = the default has a model / machine / launch rule (see the doc). `--knobs` (or `INFERD_KNOBS=1`) prints the same table from a binary; `--print-config` prints the values a loaded server resolved.
 
@@ -22,7 +22,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `FN_ATTN_P16` | 0 | 0 | 1 | 0 | bit-changing | flash-next | Flash-Next attn_fn (decode / verify rows, QSA tiles): bf16 P instead of the hi/lo split (PPrec HiLo, the exact default since 22 Nov); on in `legacy` |
 | `FN_ROUTER_BF16` | 0 | 0 | 1 | 0 | bit-changing | flash-next | Flash-Next prefill (>= FN_ROUTER_GEMM rows): bf16 router logits (the bf16 GEMM) instead of fp32 (split-K GEMM, fp32 out, as decode); on in `legacy` |
 
-## correctness (122)
+## correctness (123)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -44,6 +44,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `Q4_NATIVE56` | bit-changing | all | 0 | 0 | 0 | 0 | mixed-width linears: keep native 5/6 bits instead of widening to 8 (both exact) |
 | `QSA` | bit-changing | flash-next | 1 | 1 | 1 | 1 | Flash-Next QSA sparse-attention indexer (0: every attention layer dense) |
 | `LOAD_QUANT` | bit-changing | all | 0 | 0 | 0 | 0 | OPT-IN, LOSSY vs the checkpoint, in no preset (loaders lane 28 Nov): quantise every bf16 linear / embedding of the text model at load to MLX affine at this many bits, group 64 (4 or 8; 2, 3, 5, 6 load through the mixed-width path), with MLX's own rule (src/formats/affine.h: the bytes mlx_vlm's conve... |
+| `GGUF_MID_BITS` | bit-changing | all | 0 | 0 | 0 | 0 | Qwen4 GGUF (qwen4exp) loads: the MLX affine width for 5-bit GGUF types (Q5_K, Q5_0, Q5_1). 0 (default) or 8: never below the source's precision (Unsloth UD-Q4_K_S stores every routed expert down_proj as Q5_K on purpose). 4: opt-in for tight memory (the 32 GB Macs), ~5 GiB less on the 35B-A3B at a fi... |
 | `INK_W8` | bit-changing | inkling | 0* | 0 | 2 | 0* | Inkling 2 Mini: 8-bit copies (symmetric int8, half scale per 64) for decode / verify steps: 1 attention projections, 2 head, 3 both. M6 B=1 2k decode 23.4 -> 25.0 tok/s with 2 (`fast`), 30.9 with 3 (16k 21.4 -> 22.7 / 27.6). Cost on ink1400 (paired vs exact): head dKL +0.00003 [+0.00001, +0.00005] (... |
 | `INK_CLASS` | bit-changing | inkling | 1 | 1 | 1 | 1 | Inkling 2 Mini: route linears per row class (the leading decode / verify rows of a step on the row kernels, a prefill chunk on its GEMM), so a decode row beside another request's chunk computes what it computes alone; 0 = the old whole-step route by total rows (served replies then depend on arrival ... |
 | `INK_PF_PLAN` | bit-changing | inkling | 1 | 1 | 1 | 1 | ink_server: a request's prefill chunks are min(left, prefill_rows) rows whatever else shares the step; 0 = the old rule (a chunk shrinks to the step's leftover rows, so chunk boundaries depend on the other requests). Read in tools/ink_server.mm |
@@ -461,7 +462,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `HY_ENGRAM_RESIDENT` | same-bits | hy4 | 0* | 0* | 0* | 0* | Hy4 Engram tables read into anonymous memory once (the same bytes; ~9.9 GiB a layer at 4-bit g32); 0 = a read-only mapping (pages on first touch) [default: hy4_server: 1 (set at start unless given); tools: 0] |
 | `INFERD_KNOBS` | same-bits | all | 0 | 0 | 0 | 0 | 1 (or --knobs): print the knob table (class, landing class, models, default, exact / fast / legacy / ane values, resolved value) after the preset layer, then exit; no model is loaded |
 
-## debug (54)
+## debug (55)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -500,6 +501,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `DUMP_LAYERS` | experimental | all | - | - | - | - | decode_test: residuals after these layers |
 | `DUMP_FILE` | experimental | all | - | - | - | - | decode_test: DUMP_LAYERS output file |
 | `PLE_DUMP` | experimental | all | - | - | - | - | decode_test check: write the last step's PLE buffers (host rows, kv out, k, gv) to this file prefix |
+| `LOGITS_ALL` | experimental | all | - | - | - | - | decode_test check with chunk 1: every position's logits, float32 [T][vocab], to <prefix>_<b+1>.f32 per sequence (fidcmp.py's input) |
 | `G5_PROF` | experimental | glm5f | 0 | 0 | 0 | 0 | GLM-5.3-Flash per-section timing |
 | `G5_LAYERS` | experimental | glm5f | 0* | 0* | 0* | 0* | GLM-5.3-Flash: run only the first N layers [default: all layers] |
 | `G5_DUMP` | experimental | glm5f | - | - | - | - | GLM-5.3-Flash dump file |
