@@ -160,8 +160,39 @@ struct Checkpoint {
     if (gguf) all /= 3;  // a GGUF reads ~4-5 bits a value where the bf16 view counts 16
     // estimate: reads at 2.5 GB/s (the SanDisk studio volume) + quantising at ~4 GiB/s of bf16, pipelined (results/loaders-2026-11-28 s5c)
     const double est = all / 2.5e9 + conv / 1073741824.0 / 4.0;  // measured rates (load_plan: pipelined conversion)
-    if (mode == 1 || est > knob::strictf(KN::LOAD_BUDGET_S)) {
-      if (!c->cache_begin(root)) fprintf(stderr, "load: %s\n", c->cache_note.c_str());
+    // Qwen4's n-gram (PLE) table is mapped from a file when it stays on the SSD (PLE_SSD=1, or auto: the table over a
+    // quarter of RAM, e.g. every 32 GB Mac): a converted load has no file for it unless the cache is written, and the
+    // start died "PLE: cannot map the n-gram table" on a cold 32 GB M6 (4 Dec 2026). Such a load always writes the cache.
+    size_t ngram = 0;
+    for (auto& [k, ti] : c->inner->t)
+      if (k.find("ngram_embedding") != std::string::npos || k.find("per_layer_token_embd") != std::string::npos) ngram += ti.nbytes;
+    uint64_t ram = 0; size_t rl = sizeof ram; sysctlbyname("hw.memsize", &ram, &rl, nullptr, 0);
+    const int ple = knob::i(KN::PLE_SSD);
+    const bool ple_file = ngram && (ple == 1 || (ple < 0 && ngram * (qb + 0.5) / 16.0 > ram / 4.0));
+    if (mode == 1 || ple_file || est > knob::strictf(KN::LOAD_BUDGET_S)) {
+      const bool writing = c->cache_begin(root);
+      if (!writing) fprintf(stderr, "load: %s\n", c->cache_note.c_str());
+      if (ple_file) {
+        // the table is mapped from the cache file while the model loads, so the whole cache is written first (what
+        // tools/ckpt_convert does), then the load reopens it as a cache hit
+        if (!writing) {
+          fprintf(stderr, "load: the Qwen4 n-gram table stays on the SSD (PLE_SSD) and is mapped from the conversion cache, "
+                          "which could not be written (%s). Free the space (about %.0f GiB plus 8 GiB spare on the model's "
+                          "volume, or LOAD_CACHE_DIR elsewhere) and start again\n",
+                  c->cache_note.c_str(), conv / 1073741824.0 * (qb + 0.5) / 16.0);
+          exit(1);
+        }
+        fprintf(stderr, "load: the n-gram table stays on the SSD: converting the whole checkpoint into the cache first\n");
+        pf.c = nullptr;
+        std::vector<uint8_t> buf;
+        for (auto& [name, ti] : c->t) { buf.resize(ti.nbytes); c->read(ti, buf.data()); }
+        c->cache_finish();
+        static int depth = 0;  // the reopen must be a cache hit; never convert twice
+        if (depth++) { fprintf(stderr, "load: the conversion cache written for the n-gram table did not reopen\n"); exit(1); }
+        auto r = open(dir, formats::NameMap::mlx(), -1);
+        depth--;
+        return r;
+      }
     }
     return c;
   }
