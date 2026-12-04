@@ -205,8 +205,9 @@ struct RoutePolicy {
   static int qmm_split(const Shape& W, int M) {
     const int bm = M <= 32 ? 32 : 64, tiles = (W.N + 63) / 64 * ((M + bm - 1) / bm);
     if (tiles >= 640) return 1;
+    const int cap = knob::i(KN::QMM_SPLITK_MAX);  // tuning (4 Dec 2026): fewer splits = less partial traffic + reduce
     for (int c : {16, 8, 4, 2})
-      if ((W.K / 64) % c == 0 && tiles * c <= 2560 && c * M <= kSplitRows) return c;
+      if (c <= cap && (W.K / 64) % c == 0 && tiles * c <= 2560 && c * M <= kSplitRows) return c;
     return 1;
   }
   bool wide_ok(const Shape& W, int M) const {  // pre-P12 wide_route (without a8_ready)

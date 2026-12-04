@@ -61,7 +61,9 @@ inline void Qwen35::gqmm(Enc& e, const BufRef& A, const MoeW& W, const BufRef& C
 // MOE_OGQ (fn-decode §42): oMLX 0.8.2's sorted gathered qmm (kernels/moe/omg_gather.metal) for the routed experts of
 // a sorted step. Affine 4-bit group-64 experts with K and N multiples of 64 on a NAX GPU, E <= 1024 (moe_sort's limit).
 inline bool Qwen35::ogq_ok(const Layer& ly) const {
-  return moe_ogq > 0 && g.nax && ogq_rmap.buf && cfg.experts <= 1024 && ly.egu.bits == 4 && ly.edown.bits == 4 &&
+  const bool b4 = ly.egu.bits == 4 && ly.edown.bits == 4;
+  const bool b8 = ly.egu.bits == 8 && ly.edown.bits == 8 && knob::i(KN::MOE_OGQ8) != 0;  // 8-bit experts (opt-in)
+  return moe_ogq > 0 && g.nax && ogq_rmap.buf && cfg.experts <= 1024 && (b4 || b8) &&
          ly.egu.K % 64 == 0 && ly.egu.N % 64 == 0 && ly.edown.K % 64 == 0 && ly.edown.N % 64 == 0 &&
          ly.egu.N == 2 * ly.edown.K;
 }
@@ -92,10 +94,10 @@ inline void Qwen35::ogq(Enc& e, const BufRef& A, const MoeW& W, const BufRef& C,
       .buf(0, moffs).buf(1, mperm).buf(2, ogq_tiles[which]).buf(3, cnt).buf(4, ogq_rmap).args(5, tp);
   e.groups(S3(1), S3(1024));
   struct { int N, K; } nk{N, K};
-  e.k(lin.pso(28, {sched, bm, bk, gx, pad / 1024, ak, epi}, [&] {
+  e.k(lin.pso(28, {sched, bm, bk, gx, pad / 1024, ak, epi, W.bits}, [&] {
         char nm[64];
-        snprintf(nm, sizeof nm, "omg_gqmm_%c%d_k%d_x%d_p%d_a%d_e%d%s", sched ? 'd' : 's', bm, bk, gx, pad, ak, epi ? 1 : 0,
-                 epi == 2 ? "m" : "");
+        snprintf(nm, sizeof nm, "omg_gqmm_%c%d_k%d_x%d_p%d_a%d_e%d%s%s", sched ? 'd' : 's', bm, bk, gx, pad, ak, epi ? 1 : 0,
+                 epi == 2 ? "m" : "", W.bits == 8 ? "_b8" : "");
         return lin.named(nm);
       }))
       .buf(0, A).buf(1, W.wq).buf(2, W.s).buf(3, W.b).buf(4, ogq_tiles[which]).buf(5, cnt).args(6, nk).buf(7, C)

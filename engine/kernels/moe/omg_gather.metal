@@ -868,7 +868,7 @@ OMG_TILES(64) OMG_TILES(96) OMG_TILES(128)
 // ---- the matmul: y[R, N] (EPI 1: [R, N / 2] = silu(gate) * up of the [gate; up] rows) = x @ w[expert]^T ----
 // x: the sorted rows [R, K] (MAP: the token rows [T, K], read through rmap). nk = (N, K). Grid: GX == 0 (columns,
 // tiles), else (GX, ceil(max_tiles / GX) * columns); threadgroup (32, 2, BM / 32).
-template <int BM, int BK, int SCHED, int GX, int PAD, bool ALIGN_K, int EPI, bool MAP>
+template <int BM, int BK, int SCHED, int GX, int PAD, bool ALIGN_K, int EPI, bool MAP, int BITS>
 [[kernel]] void omg_gqmm(
     const device bfloat16_t* x [[buffer(0)]],
     const device uint32_t* w [[buffer(1)]],
@@ -883,7 +883,7 @@ template <int BM, int BK, int SCHED, int GX, int PAD, bool ALIGN_K, int EPI, boo
     uint sgid [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
   using T = bfloat16_t;
-  using Q = omlx_gqmm::AffineQ<T, 64, 4>;
+  using Q = omlx_gqmm::AffineQ<T, 64, BITS>;  // 4 (oMLX's) or 8 (MOE_OGQ8: the loader is generic in kBits)
   using G = omlx_gqmm::Geo<BM, BK>;
   using WT = typename Q::WT;
   constexpr int BKP = BK + 16 / sizeof(WT);
@@ -901,11 +901,13 @@ template <int BM, int BK, int SCHED, int GX, int PAD, bool ALIGN_K, int EPI, boo
   }
 }
 // name: omg_gqmm_<s|d><BM>_k<BK>_x<GX>_p<PAD>_a<ALIGN_K>_e<EPI><m: MAP>
-#define OMG_MM(sc, s, bm, bk, gx, pad, ak, epi, map, mn) \
-  template [[host_name("omg_gqmm_" #sc #bm "_k" #bk "_x" #gx "_p" #pad "_a" #ak "_e" #epi mn)]] [[kernel]] void \
-  omg_gqmm<bm, bk, s, gx, pad, ak, epi, map>(const device bfloat16_t*, const device uint32_t*, const device bfloat16_t*, \
+#define OMG_MMB(sc, s, bm, bk, gx, pad, ak, epi, map, mn, bits, bn) \
+  template [[host_name("omg_gqmm_" #sc #bm "_k" #bk "_x" #gx "_p" #pad "_a" #ak "_e" #epi mn bn)]] [[kernel]] void \
+  omg_gqmm<bm, bk, s, gx, pad, ak, epi, map, bits>(const device bfloat16_t*, const device uint32_t*, const device bfloat16_t*, \
       const device bfloat16_t*, const device uint32_t*, const device uint32_t*, constant int2&, device bfloat16_t*, \
       const device uint32_t*, uint3, uint, uint);
+#define OMG_MM(sc, s, bm, bk, gx, pad, ak, epi, map, mn) OMG_MMB(sc, s, bm, bk, gx, pad, ak, epi, map, mn, 4, "") \
+  OMG_MMB(sc, s, bm, bk, gx, pad, ak, epi, map, mn, 8, "_b8")
 #define OMG_MM3(sc, s, bm, bk, gx, pad, ak) OMG_MM(sc, s, bm, bk, gx, pad, ak, 0, false, "") \
   OMG_MM(sc, s, bm, bk, gx, pad, ak, 1, false, "") OMG_MM(sc, s, bm, bk, gx, pad, ak, 1, true, "m")
 // oMLX's _plan configurations (affine, K % 64 == 0, N % 64 == 0): db 64 (plain / tile-on-x), db 96 (x), seg 96 bk128
