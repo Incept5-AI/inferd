@@ -35,9 +35,9 @@ import tempfile
 MAGIC = b"GGUF"
 VIEW_VERSION = 2  # 2: Qwen4 images from an mmproj beside the GGUF (0.6.3)
 # ggml types the engine's GGUF reader dequantises (src/formats/gguf.h type_info: supported = true)
-SUPPORTED = {0: "F32", 1: "F16", 30: "BF16", 8: "Q8_0", 2: "Q4_0", 12: "Q4_K", 13: "Q5_K", 14: "Q6_K", 11: "Q3_K",
+SUPPORTED = {0: "F32", 1: "F16", 30: "BF16", 8: "Q8_0", 2: "Q4_0", 3: "Q4_1", 6: "Q5_0", 7: "Q5_1", 12: "Q4_K", 13: "Q5_K", 14: "Q6_K", 11: "Q3_K",
              20: "IQ4_NL", 23: "IQ4_XS", 21: "IQ3_S"}
-TYPE_NAMES = {3: "Q4_1", 6: "Q5_0", 7: "Q5_1", 9: "Q8_1", 10: "Q2_K", 15: "Q8_K", 16: "IQ2_XXS", 17: "IQ2_XS",
+TYPE_NAMES = {9: "Q8_1", 10: "Q2_K", 15: "Q8_K", 16: "IQ2_XXS", 17: "IQ2_XS",
               18: "IQ3_XXS", 19: "IQ1_S", 22: "IQ2_S", 24: "I8", 25: "I16", 26: "I32", 27: "I64", 28: "F64",
               29: "IQ1_M", 39: "MXFP4", 40: "NVFP4", **SUPPORTED}
 ARCHS = ("qwen35", "qwen4exp")  # GgufQwen35Source; GgufQwen4Source (Qwen4-35B-A3B, split files read as one)

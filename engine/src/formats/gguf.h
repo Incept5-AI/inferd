@@ -5,7 +5,7 @@
 // float. Host-only.
 //   container: magic "GGUF", version 3 (2 accepted), tensor count, metadata kv count, metadata (typed values, arrays),
 //   tensor infos (name, dims ne[0] fastest, ggml type, offset), data at general.alignment (default 32).
-//   formats: F32, F16, BF16, Q8_0, Q4_0, Q4_K, Q5_K, Q6_K, Q3_K, IQ4_NL, IQ4_XS, IQ3_S (others are refused by name).
+//   formats: F32, F16, BF16, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q4_K, Q5_K, Q6_K, Q3_K, IQ4_NL, IQ4_XS, IQ3_S (others are refused by name).
 // Every dequantiser computes in fp32 in the reference's operation order (build with -ffp-contract=off semantics: the
 // code writes each product and difference as its own statement), so its floats equal gguf-py's.
 #pragma once
@@ -46,9 +46,9 @@ inline TypeInfo type_info(uint32_t t) {
     case IQ4_NL: return {"IQ4_NL", 32, 18, true};
     case IQ4_XS: return {"IQ4_XS", 256, 136, true};
     case IQ3_S: return {"IQ3_S", 256, 110, true};
-    case Q4_1: return {"Q4_1", 32, 20, false};
-    case Q5_0: return {"Q5_0", 32, 22, false};
-    case Q5_1: return {"Q5_1", 32, 24, false};
+    case Q4_1: return {"Q4_1", 32, 20, true};
+    case Q5_0: return {"Q5_0", 32, 22, true};
+    case Q5_1: return {"Q5_1", 32, 24, true};
     case Q2_K: return {"Q2_K", 256, 84, false};
     case MXFP4: return {"MXFP4", 32, 17, false};
     default: return {"unsupported", 0, 0, false};
@@ -134,6 +134,28 @@ inline void dequant(uint32_t t, const uint8_t* src, size_t n, float* out) {
         for (int i = 0; i < 16; i++) {
           y[i] = d * (float)((int)(b[2 + i] & 0xF) - 8);
           y[i + 16] = d * (float)((int)(b[2 + i] >> 4) - 8);
+        }
+        break;
+      }
+      // ggml's legacy 32-element blocks with a minimum (Q4_1, Q5_1) or a fifth bit (Q5_0, Q5_1); dequantize_row_* in
+      // ggml-quants.c: elements j and j + 16 share byte qs[j]; Q5's fifth bits come from the 32-bit qh word
+      case Q4_1: {
+        uint16_t h, hm; memcpy(&h, b, 2); memcpy(&hm, b + 2, 2);
+        const float d = f16_f(h), m = f16_f(hm);
+        for (int i = 0; i < 16; i++) { y[i] = d * (float)(b[4 + i] & 0xF) + m; y[i + 16] = d * (float)(b[4 + i] >> 4) + m; }
+        break;
+      }
+      case Q5_0: case Q5_1: {
+        const bool one = t == Q5_1;
+        uint16_t h, hm = 0; memcpy(&h, b, 2); if (one) memcpy(&hm, b + 2, 2);
+        const float d = f16_f(h), m = one ? f16_f(hm) : 0.f;
+        uint32_t qh; memcpy(&qh, b + (one ? 4 : 2), 4);
+        const uint8_t* qs = b + (one ? 8 : 6);
+        for (int j = 0; j < 16; j++) {
+          const int x0 = (qs[j] & 0xF) | (int)(((qh >> j) << 4) & 0x10);
+          const int x1 = (qs[j] >> 4) | (int)((qh >> (j + 12)) & 0x10);
+          y[j] = one ? d * (float)x0 + m : d * (float)(x0 - 16);
+          y[j + 16] = one ? d * (float)x1 + m : d * (float)(x1 - 16);
         }
         break;
       }
