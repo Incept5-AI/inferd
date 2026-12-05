@@ -196,8 +196,8 @@ class Synthetic(unittest.TestCase):
         self.refused(self.gguf("t2.gguf", kv={"split.count": 3}), "split GGUF")
         self.refused(self.gguf("t3.gguf", kv={"general.architecture": "qwen35moe"}), "architecture 'qwen35moe'")
         self.refused(self.gguf("t4.gguf", kv={"general.architecture": "inkling2_loop"}), "is not served on the Mac")
-        self.refused(self.gguf("t5.gguf", tensors=[("blk.0.ffn_up.weight", 3, [64, 64]), ("blk.1.ffn_up.weight", 39, [64, 64])]),
-                     "MXFP4 (1 tensors, e.g. blk.1.ffn_up.weight), Q4_1 (1 tensors")
+        self.refused(self.gguf("t5.gguf", tensors=[("blk.0.ffn_up.weight", 10, [64, 64]), ("blk.1.ffn_up.weight", 39, [64, 64])]),
+                     "MXFP4 (1 tensors, e.g. blk.1.ffn_up.weight), Q2_K (1 tensors")
         self.refused(self.gguf("t6.gguf", kv={"tokenizer.ggml.model": "llama"}), "tokenizer model 'llama'")
         self.refused(self.gguf("t7.gguf", kv={"tokenizer.ggml.pre": "qwen2"}), "pre-tokenizer 'qwen2'")
         self.refused(self.gguf("t8.gguf", drop=["tokenizer.ggml.tokens"]), "carries no tokenizer")

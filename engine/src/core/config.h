@@ -261,7 +261,7 @@ constexpr double kBig = 1e18;
   X(INFERD_NOCACHE, Ops, None, Flag, 1, "", 0, 1, "read the checkpoint past the file cache (aligned reads); 0 caches (warns when > 25% of RAM or > 50% of free memory)") \
   X(INFERD_PRESET, Ops, None, Str, 0, "", -kBig, kBig, "quality preset: exact (the default), fast (exact + KV8 + ATTN_IQ; Inkling INK_W8=2; DeepSeek DS_REPLAY=1), ane (exact + the 32-unit Neural Engine FFN split in prefill, an approximation) or legacy (the pre-21-Nov defaults, comparisons only)") \
   X(INFERD_MAX_LINE_MIB, Ops, None, Int, 0, "a max_ctx prompt as image rows when there is a tower, 64..4096", 1, 1 << 16, "largest request line (MiB)") \
-  X(INFERD_INBOX_MIB, Ops, None, Int, 0, "max(512, INFERD_MAX_LINE_MIB's default)", 1, 1 << 16, "bytes queued from one client (MiB)") \
+  X(INFERD_INBOX_MIB, Ops, None, Int, 0, "max(512, INFERD_MAX_LINE_MIB's default, running sequences x max_ctx x 128 B)", 1, 1 << 16, "bytes queued from one client (MiB): parsed requests, 128 B a token") \
   X(INFERD_OUT_MIB, Ops, None, Int, 64, "", 1, 1 << 16, "bytes queued to one client before it is dropped (MiB)") \
   X(INFERD_OUT_STALL_S, Ops, None, Num, 30, "", 0.1, 86400, "seconds a client may stall reading before it is dropped") \
   X(KV_FIT, Ops, None, Flag, 0, "", 0, 1, "an explicit kv_gib over the GPU budget is lowered to fit (default: warn)") \
@@ -282,6 +282,9 @@ constexpr double kBig = 1e18;
   X(VISION_MARGIN_GIB, Ops, None, Num, 0, "1 GiB with VISION=1 on budgets up to 64 GiB, else 0", 0, 1 << 20, "GPU budget headroom for the front end's vision tower") \
   X(PF8_KV_FRAC, Ops, None, Num, 1, "", 0, 64, "PF8 auto: KV room (x max_running x max_ctx) the copies must leave") \
   X(PREFILL_STEP, Ops, None, Int, 0, "8192 for Flash-Next, else 0", 0, 1 << 20, "rows a step may hold while nothing decodes") \
+  X(MOE_OGQ8, Perf, None, Int, 1, "", 0, 1, "Qwen MoE: 8-bit routed experts on the sorted gathered qmm (omg_gqmm _b8; MOE_OGQ) instead of the MLX gathered qmm. Default: on for Qwen4 (logits md5 identical; 64 x 16k +5.7%), off for other MoE models unless set to 1. 0 = the MLX kernel") \
+  X(QMM_SPLITK_MAX, Perf, None, Int, 16, "", 1, 16, "qmm split-K: at most this many K splits (16 = the default rule; 1 = no split-K: the plain qmm). Bit-changing: the sum order differs") \
+  X(QSA_SEL_MEM, Debug, None, Int, 0, "", 0, 1, "Qwen4 sparse attention: 1 = always use the memory-reading top-k selection (qsa_select_mem; the default uses it only past 65,536 groups). Same selections, slower: for checking that both paths agree") \
   X(PLE_SSD, Ops, None, Int, -1, "-1 (auto: table > RAM / 4)", -1, 1, "Qwen4 PLE n-gram table: 1 = left on SSD (rows gathered on the host), 0 = in GPU memory, -1 = auto") \
   X(RESIDENCY, Ops, None, Atoi, 0, "on with ANE_UNITS > 0 or without neural accelerators, else off", -kBig, kBig, "MTLResidencySet over every buffer") \
   X(SPILL_DIR, Ops, None, Str, 0, "", -kBig, kBig, "SSD tier directory (off unless set)") \

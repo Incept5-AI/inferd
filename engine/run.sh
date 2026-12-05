@@ -454,7 +454,9 @@ elif [[ ${1:-} == start ]]; then
       RUNNING=64 STEP=2048 KV=64 SNAPS=128 MAXCTX=65536 SPILL_DEF=0 SIZING="$SIZING, Flash-Next"
     fi
   elif (( RAM_GB >= 256 )) && [[ -n ${MODEL:-} && -f $MODEL/config.json ]] &&
-       grep -q -E '"model_type": *"qwen4_(exp|moe)' $MODEL/config.json; then  # Flash-Next by path: the same Studio line
+       grep -q -E '"model_type": *"qwen4_exp' $MODEL/config.json; then  # Flash-Next by path: the same Studio line
+    # (qwen4_exp only: Qwen4-35B-A3B, qwen4_moe, matched here until 0.6.3 and got Flash-Next's 64 GiB of KV and a
+    # 65,536-token default context on 256 GB Macs; 256 agents x 16k evicted their contexts and ran at 260 tok/s)
     RUNNING=64 STEP=2048 KV=64 SNAPS=128 MAXCTX=65536 SPILL_DEF=0 SIZING="$SIZING, Flash-Next"
   fi
   # Qwen4-35B-A3B (model_type qwen4_moe). mlx-lm conversions drop the n-gram layer's three multipliers: point at the

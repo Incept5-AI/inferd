@@ -951,6 +951,9 @@ void Model::load(const std::string& dir, int max_rows_, int max_logits_, int max
   // and run the bf16 GEMM, so a prefill chunk rounds the weights a little differently from a decode step.
   if (const int hc8 = env_int("HC8", 0)) {
     std::vector<HcW*> ws;
+    // HC8_KEEP=1 (default, 2026-12-05): keep a bf16 copy of the fp8-rounded weights for > 128-row steps instead of
+    // dequantising per call (deq_fp8rows was ~4.6 ms per 64-sequence verify cycle); identical bits, +0.7 GB
+    const bool hc8_keep = env_int("HC8_KEEP", 1);
     if (hc8 == 1) {
       ws.push_back(&mixer);
       for (auto& l : L) ws.push_back(&l.ahc), ws.push_back(&l.mhc);
@@ -964,6 +967,13 @@ void Model::load(const std::string& dir, int max_rows_, int max_logits_, int max
       k_quant_fp8(w->dn, HC_DN, HCW, (fp8*)w->dn8, w->dn8s, st);
       k_quant_fp8(w->up, HCW, HC_LR, (fp8*)w->up8, w->up8s, st);
       CK(cudaDeviceSynchronize());
+      if (hc8_keep) {  // the fp8 values dequantised once into the bf16 buffers: > 128-row steps read them (same bits)
+        deq_fp8rows_kernel<<<HC_DN, 256, 0, st>>>(w->dn8, w->dn8s, HCW, w->dn);
+        deq_fp8rows_kernel<<<HCW, 256, 0, st>>>(w->up8, w->up8s, HC_LR, w->up);
+        CK(cudaDeviceSynchronize());
+        w->deq = true;
+        continue;
+      }
       CK(cudaFree(w->dn));
       CK(cudaFree(w->up));
       w->dn = w->up = nullptr;
@@ -1327,7 +1337,7 @@ void Model::hc_gemm(const bf16* x, const HcW& w, bool down, bf16* y, int M) {
   // Up to HC8_ROWS rows (default 256, as gemm_bf's own two-launch limit) the fp8 weights go straight to the skinny kernel in
   // pieces of at most 128 rows: its split-K count depends on N and K only, so a row gives the same result at any M, and the
   // weights are not dequantized into hc_deq first (that cost 5 ms of a 113 ms step at 64 agents with 192-row steps).
-  // HC8_ROWS=128 gives the earlier behaviour.
+  // HC8_ROWS=128 sends every step over 128 rows to HC8_KEEP's kept bf16 copy (below), as 0.6.4 does.
   static const int fp8_rows = std::min(env_int("HC8_ROWS", 256), 1024);
   if (M <= 128) return gemm_fp8w_skinny(x, q, sc, y, M, N, K, st);
   if (M <= fp8_rows) {
@@ -1339,6 +1349,7 @@ void Model::hc_gemm(const bf16* x, const HcW& w, bool down, bf16* y, int M) {
     }
     return;
   }
+  if (w.deq) return gemm_bf(x, down ? w.dn : w.up, y, M, N, K, st);  // HC8_KEEP: the same rounded weights, kept
   deq_fp8rows_kernel<<<N, 256, 0, st>>>(q, sc, K, hc_deq);
   gemm_bf(x, hc_deq, y, M, N, K, st);
 }

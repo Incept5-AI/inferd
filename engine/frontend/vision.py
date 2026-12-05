@@ -4,7 +4,7 @@
 #             can tell different images apart; inferd takes these rows' embeddings from `embeds`),
 #   embeds  - bf16 [n_image_tokens, hidden] image features in prompt order,
 #   mrope   - interleaved M-RoPE positions [L, 3] (t, h, w), and rope_delta for the generated tokens.
-import base64, glob, hashlib, importlib, io, json, math, types, urllib.request
+import base64, glob, hashlib, importlib, io, json, math, os, re, shutil, tempfile, types, urllib.request
 from copy import copy
 
 import mlx.core as mx
@@ -168,6 +168,91 @@ class _GridReuse:
         return result
 
 
+# ---- Qwen tower weights: an MLX checkpoint (vision_tower.*), Qwen's own folder (model.visual.*), or llama.cpp's mmproj
+_MMPROJ_BLK = {"attn_qkv": "attn.qkv", "attn_out": "attn.proj", "ffn_up": "mlp.linear_fc1", "ffn_down": "mlp.linear_fc2",
+               "ln1": "norm1", "ln2": "norm2"}
+_MMPROJ_TOP = {"mm.0": "merger.linear_fc1", "mm.2": "merger.linear_fc2", "v.post_ln": "merger.norm",
+               "v.position_embd": "pos_embed", "v.patch_embd": "patch_embed.proj"}
+
+
+def mmproj_weights(path):
+    """{Qwen3-VL tower name (no prefix): bf16 mx.array in PyTorch layout} from a llama.cpp mmproj GGUF (projector
+    qwen3vl_merger). Undoes llama.cpp's conversion/qwen3vl.py: renames, and re-stacks the patch embedding that it split
+    into two Conv2D frames (.weight / .weight.1) back into the Conv3D [out, in, 2, p, p]. Unknown tensors refuse."""
+    import gguf_view
+    kv, ts = gguf_view.read_gguf(path, offsets=True)
+    np_t = {0: np.float32, 1: np.float16, 30: np.uint16}
+    raw = {}
+    for name, ty, dims, off in ts:
+        if ty not in np_t:
+            raise ValueError(f"{path}: {name} has GGUF type {ty} (F32 / F16 / BF16 are read)")
+        shape = tuple(reversed(dims))  # ggml dims are fastest first
+        a = np.memmap(path, dtype=np_t[ty], mode="r", offset=off, shape=shape)
+        x = mx.array(np.array(a))
+        raw[name] = x.view(mx.bfloat16) if ty == 30 else x.astype(mx.bfloat16)
+    w = {}
+    for name, x in raw.items():
+        if name == "v.patch_embd.weight.1":
+            continue
+        if name == "v.patch_embd.weight":
+            w["patch_embed.proj.weight"] = mx.stack([x, raw["v.patch_embd.weight.1"]], axis=2)
+            continue
+        m = re.match(r"^v\.blk\.(\d+)\.(\w+)\.(weight|bias)$", name)
+        if m and m.group(2) in _MMPROJ_BLK:
+            w[f"blocks.{m.group(1)}.{_MMPROJ_BLK[m.group(2)]}.{m.group(3)}"] = x
+            continue
+        base, _, wb = name.rpartition(".")
+        if base in _MMPROJ_TOP:
+            w[f"{_MMPROJ_TOP[base]}.{wb}"] = x
+            continue
+        raise ValueError(f"{path}: tensor {name} is not part of a Qwen3-VL tower")
+    return w
+
+
+# MLX conversions name the tower vision_tower.* (older) or model.vision_tower.* (mlx-vlm 0.8); Qwen's folders model.visual.*
+QWEN_TOWER_PREFIXES = ("vision_tower.", "model.vision_tower.", "model.visual.")
+
+
+def _qwen_tower(model_dir, raw):
+    """(weights without prefix, source tag) for the Qwen tower of an MLX checkpoint, Qwen's folder or a GGUF view."""
+    mm = (raw.get("inferd_gguf") or {}).get("mmproj")
+    if mm:
+        return mmproj_weights(mm), "mmproj " + os.path.basename(mm)
+    w = {}
+    for k, v in _load_prefixed(model_dir, QWEN_TOWER_PREFIXES).items():
+        w[next(k[len(p):] for p in QWEN_TOWER_PREFIXES if k.startswith(p))] = v
+    return w, "checkpoint"
+
+
+def _processor_dir(model_dir):
+    """A folder AutoProcessor can load without remote code. Qwen's own Qwen4 folders point their preprocessor configs at
+    processing_qwen4.Qwen4VLProcessor (auto_map, tiktoken tokenizer) and keep the Hugging Face tokenizer in
+    tokenizer-compat/; an mlx-lm conversion of the same folder drops processor_class / auto_map and copies those
+    tokenizer files, and so does this view (in a temporary folder, removed at exit)."""
+    pc = os.path.join(model_dir, "preprocessor_config.json")
+    try:
+        if "auto_map" not in json.load(open(pc)):
+            return model_dir
+    except (OSError, ValueError):
+        return model_dir
+    view = tempfile.mkdtemp(prefix="inferd-proc-")
+    import atexit
+    atexit.register(shutil.rmtree, view, True)
+    for f in ("preprocessor_config.json", "video_preprocessor_config.json"):
+        if os.path.isfile(os.path.join(model_dir, f)):
+            d = json.load(open(os.path.join(model_dir, f)))
+            d.pop("auto_map", None)
+            d.pop("processor_class", None)
+            json.dump(d, open(os.path.join(view, f), "w"), indent=2)
+    tok = os.path.join(model_dir, "tokenizer-compat")
+    tok = tok if os.path.isdir(tok) else model_dir
+    for f in ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja", "vocab.json", "merges.txt"):
+        if os.path.isfile(os.path.join(tok, f)):
+            shutil.copy(os.path.join(tok, f), view)
+    shutil.copy(os.path.join(model_dir, "config.json"), view)
+    return view
+
+
 class Vision:
     def __init__(self, model_dir):
         raw = json.load(open(f"{model_dir}/config.json"))
@@ -177,12 +262,19 @@ class Vision:
             vc = qcfg.VisionConfig.from_dict(vc)
             self.cfg.vision_config = vc
         self.vocab = raw.get("text_config", raw)["vocab_size"]
+        if vc.model_type == "qwen4_moe_vision":
+            # Qwen4-35B-A3B's tower is Flash-Next's, an unmodified Qwen3-VL ViT (llama.cpp conversion/qwen4exp.py); mlx_vlm
+            # accepts it under qwen4_exp_vision and reads model_type for nothing but that check
+            vc.model_type = "qwen4_exp_vision"
         self.model = qvis.VisionModel(vc)
-        w = {}
-        for f in glob.glob(f"{model_dir}/*.safetensors"):
-            for k, v in mx.load(f).items():
-                if k.startswith("vision_tower."):
-                    w[k.removeprefix("vision_tower.")] = v
+        w, self.weights_source = _qwen_tower(model_dir, raw)
+        pw = w.get("patch_embed.proj.weight")
+        if pw is not None and pw.ndim == 2:
+            # some MLX conversions of Qwen4 store the Conv3D patch embedding flattened, [out, in * t * p * p] in
+            # PyTorch order (checked equal to Qwen's model.visual.patch_embed.proj.weight reshaped): restore the 5-D
+            # PyTorch layout, which sanitize then transposes for MLX like every other checkpoint
+            w["patch_embed.proj.weight"] = pw.reshape(pw.shape[0], vc.in_channels, vc.temporal_patch_size,
+                                                      vc.patch_size, vc.patch_size)
         if hasattr(self.model, "sanitize"):
             w = self.model.sanitize(w)
         self.model.load_weights(list(w.items()))
@@ -194,7 +286,14 @@ class Vision:
             importlib.import_module(f"mlx_vlm.models.{raw.get('model_type', '')}")
         except ImportError:
             pass
-        self.proc = AutoProcessor.from_pretrained(model_dir)
+        pdir = _processor_dir(model_dir)
+        self.proc = AutoProcessor.from_pretrained(pdir)
+        if not hasattr(self.proc, "image_processor"):
+            # mlx_vlm registers no processor for qwen4_moe (Qwen4-35B-A3B), so AutoProcessor returns the bare
+            # tokenizer: load mlx_vlm's torch-free Qwen3-VL processor (the one AutoProcessor resolves to for the
+            # Qwen3.5 family) directly; the preprocessor config is Qwen's own (Qwen2VLImageProcessorFast settings)
+            from mlx_vlm.models.qwen3_vl.processing_qwen3_vl import Qwen3VLProcessor
+            self.proc = Qwen3VLProcessor.from_pretrained(pdir)
         self.image_token = raw["image_token_id"]
         self.rope = types.SimpleNamespace(config=self.cfg)
         try:
@@ -202,7 +301,8 @@ class Vision:
         except Exception:
             ip = {k: v for k, v in vars(self.proc.image_processor).items() if not k.startswith("_")}
         self.prep_digest = hashlib.sha256(json.dumps({"processor": ip, "vision": raw.get("vision_config"),
-                                                      "vocab": self.vocab, "image_token": self.image_token},
+                                                      "vocab": self.vocab, "image_token": self.image_token,
+                                                      "weights": self.weights_source},
                                                      sort_keys=True, default=str).encode()).digest()
 
         self.feature_cache = VisionFeatureCache(_env_int("INFERD_VISION_FEATURE_CACHE_MIB", 256) << 20)
@@ -227,7 +327,7 @@ class Vision:
             raise RuntimeError(f"image processor hook ran {proc.image_processor.calls} times, expected 1")
         return enc
 
-    def prepare(self, messages, tools=None, **template_kw):
+    def prepare(self, messages, tools=None, add_generation_prompt=True, continue_final_message=False, **template_kw):
         """OpenAI chat messages with image parts -> (tokens, embeds bytes, mrope flat list, rope_delta)."""
         images, sources, records, msgs, budget = [], [], [], [], Budget()
         # Byte-identical images skip decode and resize through the processor's image_processor call
@@ -258,7 +358,10 @@ class Vision:
                     parts.append({"type": "image"})
                 m = dict(m, content=parts)
             msgs.append(m)
-        text = self.proc.apply_chat_template(msgs, tools=tools, add_generation_prompt=True, tokenize=False, **template_kw)
+        # vLLM's continue_final_message / add_generation_prompt: false work with images too (the template renders the
+        # last assistant message open, so the reply continues it)
+        text = self.proc.apply_chat_template(msgs, tools=tools, add_generation_prompt=add_generation_prompt and not continue_final_message,
+                                             continue_final_message=continue_final_message, tokenize=False, **template_kw)
         prepared = [i for i, img in enumerate(images) if img is not None]
         early_hits = len(images) - len(prepared)
         if early_hits:
@@ -601,13 +704,14 @@ def load_vision(model_dir, encode=None):
     """The image adapter for this checkpoint, or ValueError naming why images are not supported."""
     raw = json.load(open(f"{model_dir}/config.json"))
     mt = raw.get("model_type", "")
-    if raw.get("inferd_gguf"):  # run.sh's view of a GGUF file (gguf_view.py): text only in 0.5.1
-        raise ValueError("this server was started from a GGUF file, which is served text only; images need the "
-                         "model's MLX or Hugging Face checkpoint")
+    if raw.get("inferd_gguf") and not raw["inferd_gguf"].get("mmproj"):  # run.sh's view of a GGUF file (gguf_view.py)
+        raise ValueError("this server was started from a GGUF file without a vision projector, so it serves text only; "
+                         "put the model's mmproj*.gguf beside the GGUF (Unsloth publishes mmproj-BF16.gguf) or use "
+                         "its MLX or Hugging Face checkpoint")
     if not raw.get("vision_config") and not raw.get("audio_config"):
         raise ValueError("this checkpoint has no vision tower; images are not supported")
     if mt in QWEN_TYPES:
-        if not _tower_keys(model_dir, ("vision_tower.",)):
+        if not raw.get("inferd_gguf") and not _tower_keys(model_dir, QWEN_TOWER_PREFIXES):
             raise ValueError("this checkpoint has no vision tower; images are not supported")
         return Vision(model_dir)
     if mt == "deepseek_v41":

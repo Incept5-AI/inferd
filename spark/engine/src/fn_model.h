@@ -35,6 +35,7 @@ struct HcW {
   // HC8 (2026-11-28): fp8 e4m3 copies with one fp32 scale per row; the bf16 dn / up are freed when set
   uint8_t *dn8 = nullptr, *up8 = nullptr;
   float *dn8s = nullptr, *up8s = nullptr;
+  bool deq = false;  // HC8_KEEP: dn / up hold the fp8 values dequantised (> 128-row steps read them)
 };
 
 struct FnLayer {

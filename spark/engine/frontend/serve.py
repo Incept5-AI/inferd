@@ -429,6 +429,8 @@ async def tokenize(request: Request):
     body = await request.json()
     if "messages" in body:
         ids = tok.apply_chat_template(body["messages"], tokenize=True, add_generation_prompt=bool(body.get("add_generation_prompt", True)))
+        if hasattr(ids, "keys"):  # newer transformers return a BatchEncoding here: counting it gave 2 (its keys), 2026-12-04
+            ids = ids["input_ids"]
     else:
         ids = tok(str(body.get("prompt", "")), add_special_tokens=bool(body.get("add_special_tokens", True)))["input_ids"]
     out = {"count": len(ids), "max_model_len": args.max_model_len or None}

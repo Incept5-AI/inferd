@@ -33,11 +33,11 @@ import sys
 import tempfile
 
 MAGIC = b"GGUF"
-VIEW_VERSION = 1
+VIEW_VERSION = 2  # 2: Qwen4 images from an mmproj beside the GGUF (0.6.3)
 # ggml types the engine's GGUF reader dequantises (src/formats/gguf.h type_info: supported = true)
-SUPPORTED = {0: "F32", 1: "F16", 30: "BF16", 8: "Q8_0", 2: "Q4_0", 12: "Q4_K", 13: "Q5_K", 14: "Q6_K", 11: "Q3_K",
+SUPPORTED = {0: "F32", 1: "F16", 30: "BF16", 8: "Q8_0", 2: "Q4_0", 3: "Q4_1", 6: "Q5_0", 7: "Q5_1", 12: "Q4_K", 13: "Q5_K", 14: "Q6_K", 11: "Q3_K",
              20: "IQ4_NL", 23: "IQ4_XS", 21: "IQ3_S"}
-TYPE_NAMES = {3: "Q4_1", 6: "Q5_0", 7: "Q5_1", 9: "Q8_1", 10: "Q2_K", 15: "Q8_K", 16: "IQ2_XXS", 17: "IQ2_XS",
+TYPE_NAMES = {9: "Q8_1", 10: "Q2_K", 15: "Q8_K", 16: "IQ2_XXS", 17: "IQ2_XS",
               18: "IQ3_XXS", 19: "IQ1_S", 22: "IQ2_S", 24: "I8", 25: "I16", 26: "I32", 27: "I64", 28: "F64",
               29: "IQ1_M", 39: "MXFP4", 40: "NVFP4", **SUPPORTED}
 ARCHS = ("qwen35", "qwen4exp")  # GgufQwen35Source; GgufQwen4Source (Qwen4-35B-A3B, split files read as one)
@@ -109,8 +109,9 @@ class _Reader:
 _SCALAR = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "?", 10: "Q", 11: "q", 12: "d"}
 
 
-def read_gguf(path, tensors=True):
-    """(metadata dict, [(tensor name, ggml type, dims)]) from the header; float32 values come back as floats."""
+def read_gguf(path, tensors=True, offsets=False):
+    """(metadata dict, [(tensor name, ggml type, dims)]) from the header; float32 values come back as floats.
+    offsets=True: each entry also carries the tensor data's absolute byte offset in the file (4-tuples)."""
     size = os.path.getsize(path)
     with open(path, "rb") as f:
         r = _Reader(f, size)
@@ -153,8 +154,12 @@ def read_gguf(path, tensors=True):
                     raise Refused(f"invalid GGUF: tensor {name} has {nd} dimensions")
                 dims = [r.u("Q") for _ in range(nd)]
                 ty = r.u("I")
-                r.u("Q")  # offset
-                ts.append((name, ty, dims))
+                off = r.u("Q")
+                ts.append((name, ty, dims, off) if offsets else (name, ty, dims))
+        if offsets:  # tensor data starts at the header's end, aligned to general.alignment (32 by default)
+            al = int(kv.get("general.alignment", 32) or 32)
+            base = (r.pos + al - 1) // al * al
+            ts = [(n, t, d, base + o) for n, t, d, o in ts]
     return kv, ts
 
 
@@ -375,6 +380,58 @@ def _write(d, name, text):
         f.write(text)
 
 
+# ---- Qwen4 images from a GGUF: llama.cpp's mmproj (clip, projector qwen3vl_merger) next to the model ----------------
+# Unsloth ships mmproj-{BF16,F16,F32}.gguf beside the quantised shards. Its tower is "an unmodified Qwen3-VL ViT"
+# (llama.cpp conversion/qwen4exp.py), the one frontend/vision.py already runs; vision.py maps the tensors back to Qwen's
+# names (byte-identical to Qwen/Qwen4-35B-A3B's model.visual.* for the BF16 file).
+MMPROJ_PREF = ("BF16", "F16", "F32")
+MMPROJ_TYPES = {0: "F32", 1: "F16", 30: "BF16"}
+QWEN4_PREPROC = {"size": {"longest_edge": 16777216, "shortest_edge": 65536}, "patch_size": 16, "temporal_patch_size": 2,
+                 "merge_size": 2, "image_mean": [0.5, 0.5, 0.5], "image_std": [0.5, 0.5, 0.5],
+                 "image_processor_type": "Qwen2VLImageProcessorFast"}
+QWEN4_VIDEO_PREPROC = {"size": {"longest_edge": 25165824, "shortest_edge": 4096}, "patch_size": 16, "temporal_patch_size": 2,
+                       "merge_size": 2, "image_mean": [0.5, 0.5, 0.5], "image_std": [0.5, 0.5, 0.5],
+                       "video_processor_type": "Qwen3VLVideoProcessor"}
+
+
+def find_mmproj(path):
+    """The vision projector for a GGUF model: mmproj*.gguf in the model file's folder or its parent (Unsloth's layout:
+    <repo>/<quant>/<shards> with <repo>/mmproj-BF16.gguf), BF16 preferred, then F16, then F32. None when there is none."""
+    for d in (os.path.dirname(os.path.abspath(path)), os.path.dirname(os.path.dirname(os.path.abspath(path)))):
+        try:
+            c = sorted(f for f in os.listdir(d) if f.lower().startswith("mmproj") and f.endswith(".gguf"))
+        except OSError:
+            continue
+        if c:
+            rank = lambda f: next((i for i, t in enumerate(MMPROJ_PREF) if t in f.upper()), len(MMPROJ_PREF))
+            return os.path.realpath(os.path.join(d, min(c, key=rank)))
+    return None
+
+
+def _vision(mm, names):
+    """(vision_config, top-level token ids) for a Qwen4 mmproj; Refused when it is not a Qwen3-VL projector."""
+    kv, ts = read_gguf(mm)
+    if kv.get("general.architecture") != "clip" or not kv.get("clip.has_vision_encoder"):
+        raise Refused(f"{mm} is not a vision projector (general.architecture {kv.get('general.architecture')!r})")
+    if kv.get("clip.projector_type") != "qwen3vl_merger":
+        raise Refused(f"{mm}: projector type {kv.get('clip.projector_type')!r} is not Qwen3-VL's (qwen3vl_merger)")
+    bad = sorted({MMPROJ_TYPES.get(t, TYPE_NAMES.get(t, str(t))) for _, t, _ in ts if t not in MMPROJ_TYPES})
+    if bad:
+        raise Refused(f"{mm}: tensor types {bad} (vision projectors are read in F32 / F16 / BF16)")
+    dims = {n: d for n, _, d in ts}
+    if "v.patch_embd.weight.1" not in dims or "v.position_embd.weight" not in dims:
+        raise Refused(f"{mm}: no two-frame patch embedding / position table (not a Qwen3-VL tower)")
+    v = "clip.vision."
+    vc = {"model_type": "qwen4_moe_vision", "deepstack_visual_indexes": [], "depth": kv[v + "block_count"],
+          "hidden_act": "gelu_pytorch_tanh", "hidden_size": kv[v + "embedding_length"], "in_channels": 3,
+          "initializer_range": 0.02, "intermediate_size": kv[v + "feed_forward_length"], "num_heads": kv[v + "attention.head_count"],
+          "num_position_embeddings": dims["v.position_embd.weight"][1], "out_hidden_size": kv[v + "projection_dim"],
+          "patch_size": kv[v + "patch_size"], "spatial_merge_size": kv.get(v + "spatial_merge_size", 2), "temporal_patch_size": 2}
+    ids = {k: names[t] for k, t in (("image_token_id", "<|image_pad|>"), ("video_token_id", "<|video_pad|>"),
+                                    ("vision_start_token_id", "<|vision_start|>"), ("vision_end_token_id", "<|vision_end|>"))}
+    return vc, ids
+
+
 def _stamp(path, tdir):
     st = os.stat(path)
     s = {"view": VIEW_VERSION, "file": os.path.abspath(path), "size": st.st_size, "mtime_ns": st.st_mtime_ns}
@@ -383,6 +440,10 @@ def _stamp(path, tdir):
         s["tokenizer"] = {f: os.stat(os.path.join(tdir, f)).st_mtime_ns for f in TOKENIZER_FILES
                           if os.path.isfile(os.path.join(tdir, f))}
         s["tokenizer_dir"] = tdir
+    mm = find_mmproj(path)
+    if mm:
+        st = os.stat(mm)
+        s["mmproj"] = {"file": mm, "size": st.st_size, "mtime_ns": st.st_mtime_ns}
     return s
 
 
@@ -404,7 +465,7 @@ def build(path, root, tokenizer=None, log=None, dry=False):
         if _load(os.path.join(view, "inferd_view.json")) == stamp:
             info = _load(os.path.join(view, "config.json"))["inferd_gguf"]
             log(f"GGUF view (cached): {view}: tokenizer from the {info['tokenizer']}, chat template from the "
-                f"{info['chat_template']}; text only")
+                f"{info['chat_template']}; " + (f"images from {os.path.basename(info['mmproj'])}" if info.get("mmproj") else "text only"))
             return view
     except (OSError, ValueError, KeyError, TypeError):
         pass
@@ -423,7 +484,18 @@ def build(path, root, tokenizer=None, log=None, dry=False):
         else:
             n = _from_gguf(kv, tmp)
             tok_src = tpl_src = "GGUF"
-        _write(tmp, "config.json", json.dumps(_config(kv, ts, path, tok_src, tpl_src), indent=2))
+        cfg = _config(kv, ts, path, tok_src, tpl_src)
+        mm = stamp.get("mmproj", {}).get("file") if kv["general.architecture"] == "qwen4exp" else None
+        if mm:
+            names = {t: i for i, t in enumerate(kv["tokenizer.ggml.tokens"])}
+            vc, ids = _vision(mm, names)
+            if vc["out_hidden_size"] != cfg["text_config"].get("hidden_size"):
+                raise Refused(f"{mm}: projects to {vc['out_hidden_size']}, the model's hidden size is {cfg['text_config'].get('hidden_size')}")
+            cfg.update(ids, vision_config=vc)
+            cfg["inferd_gguf"].update(vision=True, mmproj=mm, note="built by frontend/gguf_view.py: images from the mmproj file")
+            _write(tmp, "preprocessor_config.json", json.dumps(QWEN4_PREPROC, indent=2))
+            _write(tmp, "video_preprocessor_config.json", json.dumps(QWEN4_VIDEO_PREPROC, indent=2))
+        _write(tmp, "config.json", json.dumps(cfg, indent=2))
         _write(tmp, "inferd_view.json", json.dumps(stamp, indent=2))
         if dry:
             shutil.rmtree(tmp)
@@ -436,8 +508,10 @@ def build(path, root, tokenizer=None, log=None, dry=False):
     except BaseException:
         shutil.rmtree(tmp, ignore_errors=True)
         raise
+    vis = (f"images from {os.path.basename(mm)}" if mm else
+           "text only (images: put the model's mmproj*.gguf beside it, or use the MLX / Hugging Face checkpoint)")
     log(f"GGUF view: {view}: {kv.get('general.name', stem)} ({kv['general.architecture']}), {n} tokens, tokenizer from "
-        f"the {tok_src}, chat template from the {tpl_src}; text only (images need the MLX / Hugging Face checkpoint)")
+        f"the {tok_src}, chat template from the {tpl_src}; {vis}")
     return view
 
 

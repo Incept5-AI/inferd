@@ -21,11 +21,43 @@ elif [ "${MODEL:-27b}" = q36 ]; then  # Qwen3.6-35B-A3B NVFP4; spec=1: its MTP h
   SNAP=${SNAP:-$HOME/.cache/huggingface/hub/models--unsloth--Qwen3.6-35B-A3B-NVFP4/snapshots/739af1e7aac320af1682ed1e0cce369af4c5265d}
   BIN=./build/q36_inferd; DRAFT=mtp; NAME=${NAME:-qwen3.6-35b}
   export DRAFT_BLOCK=${DRAFT_BLOCK:-4} MAX_CTX=${MAX_CTX:-262144}
-elif [ "${MODEL:-27b}" = q4 ]; then  # Qwen4-35B-A3B-FP8 (-DFN -DQ4, 2026-12-04); exact, no drafter yet (spec 0)
+elif [ "${MODEL:-27b}" = q4 ]; then  # Qwen4-35B-A3B in Qwen's FP8 layout (-DFN -DQ4): the official FP8, or converted once from
+  # WEIGHTS=<Unsloth GGUF, first shard> or WEIGHTS=<Qwen's bf16 folder> (0.6.3): 8-bit experts, exact dequantisation elsewhere
+  if [ -n "${WEIGHTS:-}" ]; then
+    CACHE=${INFERD_CACHE:-$HOME/.cache/inferd}; mkdir -p $CACHE
+    W=$(readlink -f "$WEIGHTS"); WD=$(dirname "$W")
+    case "$W" in
+      *.gguf) KIND=gguf; OUTD=$CACHE/q4-$(basename "${W%.gguf}" | sed 's/-0000[0-9]-of-0000[0-9]$//');;
+      *) [ -f "$W/model.safetensors.index.json" ] || { echo "q4: WEIGHTS=$WEIGHTS is neither a .gguf nor a checkpoint folder"; exit 1; }
+         KIND=bf16; OUTD=$CACHE/q4-$(basename "$W");;
+    esac
+    if [ ! -f $OUTD/.converted ]; then  # once; the converters run in the front end's image (torch, safetensors)
+      echo "q4: converting $W ($KIND) into $OUTD (once; a few minutes)"
+      rm -rf $OUTD; mkdir -p $OUTD
+      TOOLS=$(cd ../tools && pwd); PYL=$CACHE/pylib
+      VIEW=$TOOLS/gguf_view.py; [ -f $VIEW ] || VIEW=$(cd ../.. && pwd)/engine/frontend/gguf_view.py  # tarball / repo checkout
+      if [ $KIND = gguf ] && [ ! -d $PYL/gguf ]; then  # gguf-py (MIT) for the dequantisers, pinned, installed once
+        docker run --rm --user $(id -u):$(id -g) -e HOME=/tmp -v $CACHE:/c --entrypoint pip vllm/vllm-openai:v0.32.0 \
+          install -q --no-deps --target /c/pylib gguf==0.19.0 || { echo "q4: could not install gguf-py"; exit 1; }
+      fi
+      # GGUF: mount the quant folder's parent so the view also finds mmproj*.gguf one level up (Unsloth's layout)
+      if [ $KIND = gguf ]; then MNT=$(dirname "$WD"); SRC=/src/$(basename "$WD")/$(basename "$W"); else MNT=$WD; SRC=/src; fi
+      docker run --rm --user $(id -u):$(id -g) -e HOME=/tmp -e PYTHONPATH=/c/pylib -v $CACHE:/c -v "$MNT":/src:ro \
+        -v $TOOLS:/t:ro -v $VIEW:/view/gguf_view.py:ro --entrypoint python3 vllm/vllm-openai:v0.32.0 \
+        $( [ $KIND = gguf ] && echo "/t/conv_gguf_q4.py $SRC /c/$(basename $OUTD) --view /view/gguf_view.py" \
+                             || echo "/t/conv_hf_bf16_q4.py $SRC /c/$(basename $OUTD)") || { echo "q4: conversion failed"; exit 1; }
+      touch $OUTD/.converted
+    fi
+    SNAP=$OUTD; unset WEIGHTS
+  fi
   SNAP=${SNAP:-$(ls -d ~/.cache/huggingface/hub/models--Qwen--Qwen4-35B-A3B-FP8/snapshots/7e689cc8aa1658cac9c3186dacd502852f312385)}
-  BIN=./build/q4_inferd; DRAFT=-; NAME=${NAME:-qwen4-35b-a3b}; SPEC=0
-  export MAX_CTX=${MAX_CTX:-65536}
-  # the FP8 repo keeps its tokenizer and chat template in tokenizer-compat/: the front end gets them plus the configs
+  BIN=./build/q4_inferd; DRAFT=mtp; NAME=${NAME:-qwen4-35b-a3b}
+  # MTP drafter (the checkpoint's FP8 MTP layer; lossless in exact: drafted == plain greedy, 2026-12-04), tuned as q4n:
+  # 3 drafts, FP8 draft head over the first 98,304 vocabulary rows, CUDA graphs. Arg 2 = 0 turns drafting off; a converted
+  # GGUF has no MTP layer, so drafting is off there.
+  grep -q '"mtp\.' $SNAP/model.safetensors.index.json || { SPEC=0; echo "q4: no MTP layer in $SNAP: drafting off"; }
+  export MAX_CTX=${MAX_CTX:-65536} DRAFT_BLOCK=${DRAFT_BLOCK:-4} MTP_LM8=${MTP_LM8:-1} MTP_VOCAB=${MTP_VOCAB:-98304} FN_GRAPH=${FN_GRAPH:-1}
+  # the checkpoint keeps its tokenizer and chat template in tokenizer-compat/: the front end gets them plus the configs
   FE=$(cd .. && pwd)/data/q4fe; mkdir -p $FE
   cp -L $SNAP/tokenizer-compat/* $SNAP/config.json $SNAP/generation_config.json $FE/ || { echo "q4: no tokenizer-compat in $SNAP"; exit 1; }
 elif [ "${MODEL:-27b}" = q4n ]; then  # Qwen4-35B-A3B NVFP4 (RadixArk ModelOpt, W4A4 experts; -DQ4NV, 2026-12-04); no drafter yet
@@ -33,7 +65,9 @@ elif [ "${MODEL:-27b}" = q4n ]; then  # Qwen4-35B-A3B NVFP4 (RadixArk ModelOpt, 
   BIN=./build/q4n_inferd; DRAFT=mtp; NAME=${NAME:-qwen4-35b-a3b}
   # MTP drafter (its bf16 experts are FP8-quantized at load; drafts only, lossless) tuned as Qwen3.6-35B: 3 drafts, FP8 draft
   # head over the first 98,304 vocabulary rows. CUDA graphs on. Fast pieces come from the caller (Q4_DENSE8 LM8 HC8 STATE KV8).
-  export MAX_CTX=${MAX_CTX:-65536} DRAFT_BLOCK=${DRAFT_BLOCK:-4} MTP_LM8=${MTP_LM8:-1} MTP_VOCAB=${MTP_VOCAB:-98304} FN_GRAPH=${FN_GRAPH:-1}
+  # GDN_RECUR2=1 (opt-in, 0.6.4): two threads per GDN state column; +3.6% step at 64 sequences, KL vs bf16 unchanged
+  # (0.0445 vs 0.0446, fast preset, decode). Not byte-identical, so not a default in a patch release.
+  export MAX_CTX=${MAX_CTX:-65536} DRAFT_BLOCK=${DRAFT_BLOCK:-4} MTP_LM8=${MTP_LM8:-1} MTP_VOCAB=${MTP_VOCAB:-98304} FN_GRAPH=${FN_GRAPH:-1} GDN_RECUR2=${GDN_RECUR2:-0}
   FE=$(cd .. && pwd)/data/q4fe; mkdir -p $FE
   cp -L $SNAP/tokenizer-compat/* $SNAP/config.json $SNAP/generation_config.json $FE/ || { echo "q4n: no tokenizer-compat in $SNAP"; exit 1; }
 elif [ "${MODEL:-27b}" = ink ]; then  # Inkling 2 Mini; spec=1: DSpark (mtp.safetensors in the checkpoint)
@@ -64,7 +98,19 @@ grep "listening on" $LOGS/inferd.log || { echo "inferd failed"; tail $LOGS/infer
 CSNAP=/hf/${SNAP#$HOME/.cache/huggingface/}
 SNAPMNT=""  # a checkpoint outside the HF cache (e.g. ~/models/<name>): mounted read-only at /snap
 case "$SNAP" in $HOME/.cache/huggingface/*) ;; *) SNAPMNT="-v $(dirname "$SNAP"):/snap:ro"; CSNAP=/snap/$(basename "$SNAP");; esac
-[ -n "${FE:-}" ] && CSNAP=/w/data/q4fe  # MODEL=q4: tokenizer + template + configs, under the mounted checkout
+if [ -n "${FE:-}" ]; then  # MODEL=q4 / q4n: tokenizer + template + configs, under the mounted checkout
+  # VISION=1: the front end loads the tower from the checkpoint itself, so link its index and the shards holding
+  # model.visual.* into the folder (link targets are the checkpoint's paths inside the front-end container)
+  if [ "${VISION:-0}" = 1 ]; then
+    rm -f $FE/*.safetensors $FE/model.safetensors.index.json
+    cp -L "$SNAP/preprocessor_config.json" $FE/ 2>/dev/null || true  # the image processor (vision_qwen.py builds it)
+    ln -s "$CSNAP/model.safetensors.index.json" $FE/model.safetensors.index.json
+    for f in $(python3 -c "import json,sys; print(' '.join(sorted({f for k, f in json.load(open(sys.argv[1]))['weight_map'].items() if k.startswith('model.visual.')})))" "$SNAP/model.safetensors.index.json"); do
+      ln -s "$CSNAP/$f" "$FE/$f"
+    done
+  fi
+  CSNAP=/w/data/q4fe
+fi
 docker rm -f ${FE_NAME:-isfe} >/dev/null 2>&1
 # VISION=1 (2026-11-26): image input; the front end runs the vision tower on the GPU (frontend/vision_*.py)
 docker run -d --name ${FE_NAME:-isfe} --network host --user $(id -u):$(id -g) -e HOME=/tmp -e HF_HUB_OFFLINE=1 ${INK_THINK_OFF:+-e INK_THINK_OFF=$INK_THINK_OFF} \

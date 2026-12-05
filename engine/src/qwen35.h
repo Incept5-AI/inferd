@@ -298,6 +298,13 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   Qwen35(Gpu& g, const Checkpoint& ck, int max_tokens, int max_seqs, int n_slots, int n_blocks, int max_blocks)
       : g(g), cfg(ck.config), max_tokens(max_tokens), max_seqs(max_seqs), n_slots(n_slots), n_blocks(n_blocks),
         max_blocks(max_blocks) {
+    // Qwen4-35B-A3B under `fast`: GDN state in bf16 (STATE_BF16) unless the user set it. Measured 4 Dec 2026
+    // (results/q4-tune-2026-12-04): KL vs bf16 unchanged (UD-IQ4_XS 0.0398 -> 0.0393, 8-bit 0.0153 -> 0.0159; 8,188
+    // positions), 64 agents x 16k +9-11% decode. `exact` keeps the model's fp32 state; other GDN models are unchanged.
+    if (cfg.qwen4 && !knob::user_set(KN::STATE_BF16)) {
+      const char* pr = knob::raw(KN::INFERD_PRESET);
+      if (pr && std::string(pr) == "fast") state_bf16 = true;
+    }
     // GLM-5.3: exact by default (2026-11-20, the quality rule: every approximation is a named opt-in). The int8-activation
     // GEMM paths (W4A8 3..255 rows, QA8 dense >= 256 rows, QA8G routed experts, PF8) are off unless asked for, by
     // GLM_A8=1 (all of them, the earlier default) or each knob explicitly. Measured cost on 4k/16k prefill: none on the
