@@ -22,6 +22,8 @@ struct MtpDrafter : spec::Drafter {
   int max_dec = 0;
   // Above wide_n decoders a cycle verifies at most wide_L rows (wide_n < 0: the scheduler's MTP_WIDE rule, 3 rows).
   int wide_n = -1, wide_L = 3;
+  // MTP_CTX_SKIP's auto value: skip the head's context pass in pure decode steps above max_dec (no drafts there).
+  bool ctx_skip = false;
   // Host views: [max_tokens] context rows' next tokens (host-filled before the step), and per slot the folded row's
   // argmax (the next cycle's first draft; read after the step).
   virtual int* next_rows() = 0;

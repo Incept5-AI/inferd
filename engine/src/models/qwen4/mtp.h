@@ -67,6 +67,9 @@ struct MtpHeadDrafter final : MtpDrafter {
   MtpHeadDrafter(Gpu& g, Qwen35& m) : g(g), m(m), run(m), head(head_of(m)) {
     max_dec = knob::i(KN::MTP_MAX_DEC) >= 0 ? knob::i(KN::MTP_MAX_DEC) : m.cfg.qwen4_moe ? kQ4MaxDec : 0;
     if (m.cfg.qwen4_moe && !knob::present(KN::MTP_WIDE)) { wide_n = kQ4WideN; wide_L = 2; }
+    // Above max_dec nothing drafts, yet the head's context pass (fuse + its MoE layer over every row) cost 7% at 8
+    // agents (M5 Pro 8k: 190.0 vs 207.6 plain; skipping it 201.8; 16 agents 285.3 / 300.6): skipped there for Qwen4.
+    ctx_skip = m.cfg.qwen4_moe;
     const int K = knob::i(KN::MTP_K);
     block = std::max(2, std::min(kMaxBlock, K + 1));
     H = m.cfg.hidden;

@@ -50,17 +50,21 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 ### Changed
 
 - **Mac, Qwen4-35B-A3B: MTP drafting is on by default** whenever the checkpoint holds the head (Qwen's folders and
-  Unsloth's GGUFs do; `mlx-community/Qwen4-35B-A3B-4bit` does not, whatever its config says), in both presets. `MTP=0`
-  or `--draft none` turns it off. Each MoE verify row routes to its own experts and a Mac decode step is bound by the
-  weights it reads, so what pays is about 8 verify rows a step: 3 drafts a cycle up to 2 decoding sequences, 1 for 3 or
-  4, and none above 4 (`MTP_MAX_DEC`, `MTP_WIDE` override), where replies are byte-identical to `MTP=0`. A bit-changing default: with drafts, replies can
-  differ from 0.6.4's at near-ties, as with any batch-shape change (Qwen4's Mac decode is not row-invariant: the 0.6.4
-  release itself replies differently to the same prompt alone and batched). At each first divergence between drafted
-  and plain greedy replies the competing tokens were within the same logprob gaps (0 to 1 nat, the top token at 40-60%)
-  as the alone-vs-batched control with drafting off. Mac mini M5 Pro, UD-IQ4_XS, exact, quick64 8k, every answer
-  correct, 2 runs each, tok/s drafted against plain: 1 agent 165.0 / 162.6 against 67.1 / 66.9, 2 agents 174.7 / 180.9
-  against 105.1 / 105.6, 4 agents (1 draft) 253.2 / 263.7 against 149.5 / 145.8; at 8 agents 3 drafts made 111.1, 1
-  draft 164.1 / 162.3 and none 212.6, hence the cut-off.
+  Unsloth's GGUFs do; `mlx-community/Qwen4-35B-A3B-4bit` does not, whatever its config says), in both presets; on
+  32 GB Macs only for starts of up to 2 agents (`--agents`), where the drafter's ~1.1 GiB does not come out of a KV pool
+  the agents need. `MTP=0` or `--draft none` turns it off, `MTP=1` forces it on. Each MoE verify row routes to its own
+  experts and a Mac decode step is bound by the weights it reads, so what pays is about 8 verify rows a step: 3 drafts
+  a cycle up to 2 decoding sequences, 1 for 3 or 4, none above 4, where the head's context pass is skipped too and
+  replies are byte-identical to `MTP=0` (`MTP_MAX_DEC`, `MTP_WIDE`, `MTP_CTX_SKIP` override). A bit-changing default:
+  with drafts, replies can differ from 0.6.4's at near-ties, as with any batch-shape change (Qwen4's Mac decode is not
+  row-invariant: the 0.6.4 release itself replies differently to the same prompt alone and batched). At each first
+  divergence between drafted and plain greedy replies the competing tokens were within the logprob gaps of the
+  alone-vs-batched control with drafting off (drafted 0 to 1.75 nat; control up to 3.25), on the M5 Pro, the M6 and a
+  Mac Studio with Qwen's FP8 folder. quick64 at 8k, UD-IQ4_XS, every answer correct, 2 runs each, tok/s drafted
+  against plain: Mac mini M5 Pro (exact) 1 agent 165.0 / 148.1 against 67.5 / 67.5, 2 agents 169.8 / 186.3 against
+  105.7 / 105.7, 3 agents 220.4 / 234.2 against 127.3 / 126.4, 4 agents 238.3 / 255.3 against 147.7 / 145.0, 8 agents
+  (no drafts) 201.8 / 201.4 against 207.6 / 207.3, 16 agents 300.6 against 299.0; Mac mini M6 (fast,
+  `GGUF_MID_BITS=4`) 1 agent 96.7 / 104.2 against 45.8 / 46.0, 2 agents 136.9 against 73.5 / 73.0.
 
 - **Spark, Qwen4 (`q4n` / `q4`): three decode changes at 8 or more agents.** On the DGX Spark,
   `conc.py --mode followup` at 16k context (`fast` preset with MTP drafting, a fresh server per run, 3 runs per cell,

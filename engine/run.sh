@@ -476,7 +476,10 @@ elif [[ ${1:-} == start ]]; then
     # Drafting with it is the default (user, 5 Dec 2026), in every preset; MTP=0 or --draft none turns it off. The engine
     # stops drafting above MTP_MAX_DEC decoders (Qwen4 default in models/qwen4/mtp.h), where MoE verify rows cost more
     # than they save: there replies are byte-identical to MTP=0.
-    (( Q4HEAD )) && [[ ${o_draft:-} != none ]] && MTP=${MTP:-1}
+    # The 32 GB class: the drafter's ~1.1 GiB comes out of a KV pool that already binds there (M6, MID=4, fast, 8k:
+    # 1 agent 96.7 / 104.2 tok/s drafted vs 45.8 / 46.0; 2 agents 136.9 vs 73.5; 8 agents 71.5, not all decoding at once,
+    # vs 132.0 / 134.4), so it is the default only for starts of up to 2 agents (--agents); MTP=1 forces it.
+    if (( Q4HEAD )) && [[ ${o_draft:-} != none ]] && { (( RAM_GB >= 48 )) || { [[ ${o_agents:-} == <-> ]] && (( o_agents <= 2 )); }; }; then MTP=${MTP:-1}; fi
     [[ $GGUF_ARCH == qwen4exp || -f $MODEL/inferd-ple-multipliers.safetensors ]] || grep -q layer_multipliers $MODEL/model.safetensors.index.json 2>/dev/null ||
       need "$MODEL lacks the n-gram layer multipliers (mlx-lm conversions drop them): run python3 tools/qwen4_ple_multipliers.py $MODEL"
     if (( RAM_GB < 128 )); then

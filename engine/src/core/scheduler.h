@@ -3050,7 +3050,10 @@ struct Scheduler {
     const bool trees_first = host_trees && hk.ane_rows(T);
     if (trees_first) install_trees();
     m.encode_step(rec, T, (int)work.size());
-    if (mtp) {
+    static const int ctx_skip_k = knob::i(KN::MTP_CTX_SKIP);
+    const bool ctx_skip = mtp && (ctx_skip_k >= 0 ? ctx_skip_k == 1 : mtp->ctx_skip);
+    const bool skip_ctx = ctx_skip && mtp && !any_spec && mtp->max_dec > 0 && cur_ndec > mtp->max_dec && T == (int)work.size();
+    if (mtp && !skip_ctx) {
       mtp->encode_context(rec, T, (int)work.size(), any_spec, last_prompt);
       rec.end_pass();
     }
