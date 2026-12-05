@@ -13,6 +13,31 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 
 ## [Unreleased]
 
+## [0.6.4] - 2026-12-05
+
+A patch release: one Mac sizing fix and two Qwen4 decode changes on the DGX Spark. The Mac engine binaries are built
+from the same sources as 0.6.3, and every reply is byte-identical to 0.6.3 on both platforms unless you opt in to
+`GDN_RECUR2`.
+
+### Changed
+
+- **Spark: `HC8_KEEP=1` (default).** Keeps the fp8-rounded hyper-connection weights for steps of more than 128 rows,
+  instead of dequantising them on every call. The output bytes are the same, decode is about 3% faster at 64 agents,
+  and it uses 0.7 GB more memory. `HC8_KEEP=0` restores the old path.
+
+### Added
+
+- **Spark: `GDN_RECUR2=1` (opt-in).** The Qwen4 GDN recurrence runs with two threads per state column, making a
+  decode step about 4% faster at 64 agents. It is not byte-identical, so a patch release cannot make it the default.
+  KL against bf16 is unchanged on q4n `fast`: 0.0445 against 0.0446.
+
+### Fixed
+
+- **Mac: `run.sh` sized Qwen's Qwen4-35B-A3B folders (`qwen4_moe`) as Flash-Next on 256 GB Macs.** They got a
+  64 GiB KV pool and a 64k default context, which capped the number of agents: 256 agents x 16k ran at 260 tok/s
+  instead of 2,362 on a Mac Studio M5 Ultra. Only Flash-Next's own model type (`qwen4_exp`) now gets that sizing. GGUF
+  starts were not affected. The 0.6.3 workaround, `--kv 140 --context 262144`, is no longer needed.
+
 ## [0.6.3] - 2026-12-04
 
 Images and a faster `fast` for Qwen4-35B-A3B on the Mac and the DGX Spark, GGUF on the Spark, and three Qwen4 bug

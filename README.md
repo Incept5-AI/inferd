@@ -16,7 +16,7 @@ decoding for every agent, a paged KV cache, a prefix cache that hands one agent'
 contexts that do not fit in memory, and an API that lets the agent framework decide what the cache keeps. Apache 2.0.
 
 **Website: [inferd.incept5.ai](https://inferd.incept5.ai)** · [Get started](#getting-started) ·
-[Benchmarks](#benchmarks) · [Release 0.6.3](https://github.com/Incept5-AI/inferd/releases/tag/v0.6.3)
+[Benchmarks](#benchmarks) · [Release 0.6.4](https://github.com/Incept5-AI/inferd/releases/tag/v0.6.4)
 
 ## What each machine runs
 
@@ -86,6 +86,21 @@ What exact costs, and you choose per server: on a Mac Studio, 64 Flash-Next agen
 1,560 under fast (3% less). On a DGX Spark, the 35B with 64 agents wrote 613 against 849 (28% less, `quick64.py`), and exact's
 full-precision cache holds fewer agents. The quality data: [docs/BENCHMARKS.md §6](docs/BENCHMARKS.md#6-quality); what
 each preset promises: [docs/PRESETS.md](docs/PRESETS.md).
+
+## What's new in 0.6.4
+
+5 December 2026 ([CHANGELOG](CHANGELOG.md)). A patch release.
+
+- **Mac:** `run.sh` now sizes Qwen's own Qwen4-35B-A3B folders correctly on 256 GB Macs. 0.6.3 took them for
+  Flash-Next: a 64 GiB KV pool and a 64k default context, which capped how many agents fit (256 agents x 16k ran at 260
+  tok/s instead of 2,362). GGUF starts were not affected. The Mac engine is otherwise unchanged from 0.6.3.
+- **DGX Spark, Qwen4:**
+  - Hyper-connection weights are dequantised once instead of on every call: the same output bytes, about 3% faster
+    decode at 64 agents.
+  - A faster GDN recurrence is available as an opt-in (`GDN_RECUR2=1`). See [docs/SPARK.md](docs/SPARK.md).
+- **Measured on 0.6.3's Mac engine** (unchanged here), Qwen4 UD-IQ4_XS `fast`, `quick64.py`, wall power:
+  - 384 agents x 4k on one Mac Studio M5 Ultra: 3,288 tok/s at 287 W, every answer correct.
+  - 64 agents x 8k on a 64 GB Mac mini M5 Pro: 579 tok/s at 77 W.
 
 ## What's new in 0.6.3
 
@@ -271,17 +286,17 @@ You need a Mac with Apple Silicon on macOS 27 or 26 and Python 3.12, or an NVIDI
 0.6.0. **On a DGX Spark:** see [docs/SPARK.md](docs/SPARK.md). **On a Mac**, four steps (click one to open it); the same
 steps, with a client example in 14 languages, are on **[inferd.incept5.ai](https://inferd.incept5.ai/start.html)**.
 
-<details><summary><b>1. Download and check</b>: the macOS 27 file from the v0.6.3 release</summary>
+<details><summary><b>1. Download and check</b>: the macOS 27 file from the v0.6.4 release</summary>
 
-Download [inferd-0.6.3-macos27-arm64.tar.gz](https://github.com/Incept5-AI/inferd/releases/download/v0.6.3/inferd-0.6.3-macos27-arm64.tar.gz)
-and its [.sha256](https://github.com/Incept5-AI/inferd/releases/download/v0.6.3/inferd-0.6.3-macos27-arm64.tar.gz.sha256)
-from the [v0.6.3 release](https://github.com/Incept5-AI/inferd/releases/tag/v0.6.3). No Xcode needed. The release gate
+Download [inferd-0.6.4-macos27-arm64.tar.gz](https://github.com/Incept5-AI/inferd/releases/download/v0.6.4/inferd-0.6.4-macos27-arm64.tar.gz)
+and its [.sha256](https://github.com/Incept5-AI/inferd/releases/download/v0.6.4/inferd-0.6.4-macos27-arm64.tar.gz.sha256)
+from the [v0.6.4 release](https://github.com/Incept5-AI/inferd/releases/tag/v0.6.4). No Xcode needed. The release gate
 passed from this file on a Mac Studio M5 Ultra and Mac minis M5 Pro, M6 and M4 Pro. (DGX Spark: the
-`inferd-0.6.3-spark-cuda13-arm64.tar.gz` file from the same release, see [docs/SPARK.md](docs/SPARK.md).)
+`inferd-0.6.4-spark-cuda13-arm64.tar.gz` file from the same release, see [docs/SPARK.md](docs/SPARK.md).)
 
 ```bash
-cd ~/Downloads && shasum -a 256 -c inferd-0.6.3-macos27-arm64.tar.gz.sha256   # prints OK
-tar xzf inferd-0.6.3-macos27-arm64.tar.gz && cd inferd-0.6.3
+cd ~/Downloads && shasum -a 256 -c inferd-0.6.4-macos27-arm64.tar.gz.sha256   # prints OK
+tar xzf inferd-0.6.4-macos27-arm64.tar.gz && cd inferd-0.6.4
 ```
 
 **macOS 26 (beta): build from source.** 0.6.0 has no macOS 26 download, and it is not tested on macOS 26. Why: our GPU
@@ -294,7 +309,7 @@ It needs Xcode (not just the Command Line Tools) and its Metal compiler, once: `
 MetalToolchain` (see [Building from source](#building-from-source)). Then carry on from step 2 in `engine/`:
 
 ```bash
-git clone https://github.com/Incept5-AI/inferd && cd inferd && git checkout v0.6.3 && cd engine
+git clone https://github.com/Incept5-AI/inferd && cd inferd && git checkout v0.6.4 && cd engine
 ./build.sh                                   # under a minute
 ```
 
