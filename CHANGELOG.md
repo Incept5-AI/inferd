@@ -13,6 +13,16 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 
 ## [Unreleased]
 
+### Fixed
+
+- **A server with an MTP head (`MTP=1`: Flash-Next, Qwen4-35B-A3B) could die with a bus error in
+  `core::StepHost::add`.** The draft passes handed it a token pointer with nothing readable before it, and it reads
+  the two tokens before every sequence's first row. Fatal only when that 4-byte block opened a memory region (five
+  crashes in one afternoon on a Mac Studio M5 Ultra, 7 to 64 s after launch); a build with `-fsanitize=address`
+  reports it at the first draft step. No output changes: the draft passes never used those values. GLM-5.3's drafter
+  had the same pattern and gets the same change. `docs/EXPERIMENTS.md` §12, "MTP draft passes read before their token
+  array".
+
 ## [0.6.4] - 2026-12-05
 
 A patch release: one Mac sizing fix and two Qwen4 decode changes on the DGX Spark. The Mac engine binaries are built
