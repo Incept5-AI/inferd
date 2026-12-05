@@ -13,6 +13,14 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-05
+
+Qwen4-35B-A3B drafts with its own MTP head on the Mac and from Unsloth's GGUFs on both platforms, faster Qwen4 decode
+on the DGX Spark at 16 agents and more, and fixes for Qwen4 checkpoints that store their norms unfolded and for a bus
+error in MTP draft passes. A minor release: two defaults change replies at near-ties (Mac Qwen4 drafting; the Spark's
+draft depth and 129-256-row hyper-connection path in `fast`); `MTP=0`, `DRAFT_WIDE_DEPTH=4` and `HC8_ROWS=128` restore
+0.6.4's behaviour.
+
 ### Added
 
 - **Mac, Qwen4-35B-A3B: drafting with the checkpoint's own MTP head, from Qwen's folders and from Unsloth's GGUFs.**
