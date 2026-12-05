@@ -13,6 +13,34 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 
 ## [Unreleased]
 
+### Changed
+
+- **Spark, Qwen4 (`q4n` / `q4`): three decode changes at 8 or more agents.** On the DGX Spark, 16k-context agent-test
+  (3 rounds, `fast` preset, one run per cell, every answer correct) against 0.6.4: 318 / 487 / 744 / 950 tok/s at
+  8 / 16 / 32 / 64 agents, against 310 / 472 / 692 / 914.
+  - **`HC8_ROWS=256` (default).** Steps of 129 to 256 rows (about 43 to 85 agents with three verify rows each, or any
+    prefill chunk in that range) run the fp8 hyper-connection kernel in pieces of at most 128 rows instead of using
+    `HC8_KEEP`'s bf16 copy. A row's result does not depend on the step's row count here. Not byte-identical to the
+    dequantised path for those steps: KL against the exact preset over 12 sequences x 2,048 positions at chunk 192 is
+    0.0776, against 0.0788 for 0.6.4 (top-1 92.66% against 92.61%), inside the noise any change of GEMM shape makes
+    (exact at chunk 192 against exact prefill: 0.083). `HC8_ROWS=128` restores 0.6.4's path exactly.
+  - **`SKINNY_SUB=1` (default).** The hyper-connection up projection (N = 8192, K = 256) no longer writes fp32 split-K
+    partials for a second kernel to add: one block walks its two K ranges and adds the scaled partials in the same
+    order, with explicit multiply and add. Byte-identical (logit dumps at chunk 8 and 192 and prefill, and drafted
+    tokens at 8 and 12 agents all compare equal); 128 rows 55.6 -> 21.3 us, about 5 ms off a 64-agent verify step.
+    `SKINNY_SUB=0` restores the two-kernel path.
+  - **Two drafts above 8 decoders (`DRAFT_WIDE_DEPTH=2`, was 4).** Fewer verify rows per sequence once the weights
+    are shared by many agents: 16k fleets at 32 and 64 agents +5% and +8% together with the first change. Replies can
+    differ from 0.6.4's at near-tie positions in `fast`, as for any change of verify shape. `DRAFT_WIDE_DEPTH=4`
+    restores 0.6.4.
+
+### Added
+
+- NVTX ranges `ple_ahead_job`, `ple_gather_job` and `ple_ids_host` around the n-gram helper thread's work, to see
+  where `ple_wait` goes in an Nsight Systems trace. No cost without a profiler. At 64 agents the wait is about 1.4 ms
+  of a 114 ms step.
+
+
 ## [0.6.4] - 2026-12-05
 
 A patch release: one Mac sizing fix and two Qwen4 decode changes on the DGX Spark. The Mac engine binaries are built

@@ -184,3 +184,6 @@ Flash-Next with drafting, and any model in the fast preset, can differ from undr
 | `EXACT_GEMM2`, `ATTN16F` | 0 | opt-in exact kernels for specific shapes |
 | `GDN_RECUR2` | 0 | Qwen4 (`q4n` / `q4`): GDN recurrence with two threads per state column, about +4% decode step at 64 agents; not byte-identical (KL vs bf16 unchanged on `q4n` fast: 0.0445 vs 0.0446) |
 | `HC8_KEEP` | 1 | with `HC8=1`: keep the fp8-rounded hyper-connection weights for large steps instead of dequantising per call (same bits, +0.7 GB) |
+| `HC8_ROWS` | 256 | with `HC8=1`: steps of up to this many rows run the fp8 hyper-connection kernel in pieces of at most 128 rows, with no dequantising; not byte-identical above 128 rows (KL at the noise floor). `128` sends every step over 128 rows to `HC8_KEEP`'s copy, as 0.6.4 does |
+| `SKINNY_SUB` | 1 | the hyper-connection up projection adds its two K splits inside the block instead of through an fp32 partial buffer and a reduce kernel (byte-identical, about 5 ms off a 64-agent step); `0` = the two-kernel path |
+| `DRAFT_DEEP_N`, `DRAFT_WIDE_DEPTH` | 8, 2 (Qwen4; 4 for the other MTP models) | above `DRAFT_DEEP_N` decoders each sequence drafts at most `DRAFT_WIDE_DEPTH` tokens; up to it the draft chain adapts to its acceptance |
