@@ -144,16 +144,22 @@ struct MtpHeadDrafter final : MtpDrafter {
         abort();
       }
     Qwen35::BatchState main = m.save_batch();
-    std::vector<int> toks(S);
+    // StepHost::add reads tok[-1] and tok[-2] of every sequence's token pointer (the n-gram context before its first
+    // row), so each staged token sits after kCtxBefore readable ints, 0 here (the MTP passes take no context from the
+    // host). With a bare vector<int>(S) that read went before the allocation for sequence 0: a bus error whenever the
+    // block opened a heap region (Mac Studio M5 Ultra, 4 Dec 2026: two crashes in StepHost::add, the token pointer at
+    // the first address of a region below 12 GiB of reserved space), and otherwise whatever the heap held there.
+    constexpr int CB = core::StepHost::kCtxBefore, W1 = CB + 1;
+    std::vector<int> toks((size_t)S * W1, 0);
     for (int b = 0; b < S; b++) {
-      toks[b] = ds[b].staged;
+      toks[(size_t)b * W1 + CB] = ds[b].staged;
       vrow.ptr<int>()[b] = ds[b].vrow;
     }
     for (int j = 0; j < npass; j++) {  // plan every pass into its own buffers before encoding any
       passes[j].cascade = false;
       m.load_batch(passes[j]);
       std::vector<core::SeqStep> w;
-      for (int b = 0; b < S; b++) w.push_back({ds[b].slot, ds[b].blocks, ds[b].pos - 1 + j, &toks[b], 1, false});
+      for (int b = 0; b < S; b++) w.push_back({ds[b].slot, ds[b].blocks, ds[b].pos - 1 + j, &toks[(size_t)b * W1 + CB], 1, false});
       pass_host.assign(w);
       m.set_batch(pass_host);
       passes[j] = m.save_batch();
