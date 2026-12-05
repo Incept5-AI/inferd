@@ -182,3 +182,5 @@ Flash-Next with drafting, and any model in the fast preset, can differ from undr
 | `VISION` | 0 | 1 = image input |
 | `INFERD_SAMPLING_DEFAULTS` | the model's generation_config | `greedy` for greedy by default |
 | `EXACT_GEMM2`, `ATTN16F` | 0 | opt-in exact kernels for specific shapes |
+| `GDN_RECUR2` | 0 | Qwen4 (`q4n` / `q4`): GDN recurrence with two threads per state column, about +4% decode step at 64 agents; not byte-identical (KL vs bf16 unchanged on `q4n` fast: 0.0445 vs 0.0446) |
+| `HC8_KEEP` | 1 | with `HC8=1`: keep the fp8-rounded hyper-connection weights for large steps instead of dequantising per call (same bits, +0.7 GB) |
