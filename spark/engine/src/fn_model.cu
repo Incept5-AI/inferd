@@ -946,8 +946,9 @@ void Model::load(const std::string& dir, int max_rows_, int max_logits_, int max
     }
   }
   // HC8=1: hyper-connection dn / up weights of every layer, the final mixer and the MTP layer in fp8 (per-row scale);
-  // HC8=2: the MTP layer's only (drafts only, so the committed tokens do not change). Steps of > 128 rows dequantize
-  // into hc_deq and run the bf16 GEMM, so prefill and decode use the same rounded weights.
+  // HC8=2: the MTP layer's only (drafts only, so the committed tokens do not change). Steps of up to HC8_ROWS (256) rows run
+  // the fp8 skinny kernel in 128-row pieces; larger steps (prefill chunks) dequantize into hc_deq (q * scale rounded to bf16)
+  // and run the bf16 GEMM, so a prefill chunk rounds the weights a little differently from a decode step.
   if (const int hc8 = env_int("HC8", 0)) {
     std::vector<HcW*> ws;
     if (hc8 == 1) {
@@ -1241,6 +1242,7 @@ void Model::ple_ahead(const std::vector<long long>& ids) {
   static const size_t serial = env_int("PLE_AHEAD_SERIAL", 0);
   if (!on || ids.empty()) return;
   ple_helper().push([this, ids] {
+    NvRange nv("ple_ahead_job");
     pool_for(ids.size(), [&](size_t j0, size_t j1) {
       uint8_t acc = 0;
       for (size_t j = j0; j < j1; j++) {
@@ -1262,6 +1264,7 @@ void Model::ple_ahead(const std::vector<long long>& ids) {
 // Host: n-gram ids of every row; the raw (fp4 + block scale) table rows they select are gathered on the helper thread
 // (forward_local waits for it at the PLE layer, so layer 0 is already running).
 void Model::ple_ids(const StepHost& h, uint8_t* raw) {
+  NvRange nv_ids("ple_ids_host");
   int ns = (int)h.seq_slot.size();
   ple_jobs.clear();
   for (int s = 0; s < ns; s++) {
@@ -1286,6 +1289,7 @@ void Model::ple_ids(const StepHost& h, uint8_t* raw) {
   // gather the rows (jobs are in row-major (row, head) order) on a thread pool: rows that are not in the page cache
   // fault to NVMe, and parallel faults overlap
   ple_helper().push([this, raw] {
+    NvRange nv("ple_gather_job");
     const long long* ids = ple_jobs.data();
     pool_for(ple_jobs.size(), [&](size_t j0, size_t j1) {
       for (size_t j = j0; j < j1; j++) {
@@ -1320,7 +1324,21 @@ void Model::hc_gemm(const bf16* x, const HcW& w, bool down, bf16* y, int M) {
   const uint8_t* q = down ? w.dn8 : w.up8;
   if (!q) return gemm_bf(x, down ? w.dn : w.up, y, M, N, K, st);
   const float* sc = down ? w.dn8s : w.up8s;
+  // Up to HC8_ROWS rows (default 256, as gemm_bf's own two-launch limit) the fp8 weights go straight to the skinny kernel in
+  // pieces of at most 128 rows: its split-K count depends on N and K only, so a row gives the same result at any M, and the
+  // weights are not dequantized into hc_deq first (that cost 5 ms of a 113 ms step at 64 agents with 192-row steps).
+  // HC8_ROWS=128 gives the earlier behaviour.
+  static const int fp8_rows = std::min(env_int("HC8_ROWS", 256), 1024);
   if (M <= 128) return gemm_fp8w_skinny(x, q, sc, y, M, N, K, st);
+  if (M <= fp8_rows) {
+    const int nch = cdiv(M, 128);
+    for (int c = 0, r0 = 0; c < nch; c++) {
+      const int n = cdiv(M - r0, nch - c);
+      gemm_fp8w_skinny(x + (size_t)r0 * K, q, sc, y + (size_t)r0 * N, n, N, K, st);
+      r0 += n;
+    }
+    return;
+  }
   deq_fp8rows_kernel<<<N, 256, 0, st>>>(q, sc, K, hc_deq);
   gemm_bf(x, hc_deq, y, M, N, K, st);
 }
@@ -2061,7 +2079,12 @@ void Model::mtp_draft(const int* slot, const int* pos, const int* bonus, int S, 
   // B=8 228-241 vs 219-229); above that each verify row costs more than it brings, fixed 4 drafts wins (B=16 371 vs 339,
   // B=32 553 vs 522; fixed 3 is 360 / 553, fixed 2 is 524 at B=32).
   static const bool adapt_on = env_int("DRAFT_ADAPT", 1);
-  static const int deep_n = env_int("DRAFT_DEEP_N", 8), wide_depth = env_int("DRAFT_WIDE_DEPTH", 4);
+#ifdef Q4  // Qwen4-35B-A3B (8 of 256 experts per token): 2 drafts above deep_n decoders. DGX Spark, NVFP4 + MTP, fast preset, 3 drafts
+  constexpr int kWideDepth = 2;  // by default: 16k follow-up fleets at 16 / 32 / 64 agents +10 / +9 / +7% tok/s and tok/J, 1-8 agents unchanged
+#else
+  constexpr int kWideDepth = 4;
+#endif
+  static const int deep_n = env_int("DRAFT_DEEP_N", 8), wide_depth = env_int("DRAFT_WIDE_DEPTH", kWideDepth);
   static const int wide_n = env_int("DRAFT_WIDE_N", 5);
   const bool adapt = adapt_on && S <= deep_n;
   const int kstride = k;
