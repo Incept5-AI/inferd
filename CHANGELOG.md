@@ -22,6 +22,10 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
   acceptance table. With the knob off (the default) every path is as before. `conc.py` gains `--temperature`, and
   `spec_sample_test` a 16-row chain case. Numbers and limits: `docs/EXPERIMENTS.md`, "Context-copy chains for sampled
   requests".
+- **`QSA_INDEXER_BUDGET` (opt-in, Flash-Next): the QSA sparse-attention indexer's token budget** (0 = the
+  checkpoint's; 2048, 4096 or 8192 override it). Refused on any other model or with QSA off. Larger budgets allocate GPU
+  scratch beyond the memory plan. `qsa_budget_config_test` and `qsa_budget_metal_test` check the validation and the
+  selection and 8-bit KV attention against CPU references. (PR #23, @Linwei-Chen)
 
 ### Fixed
 

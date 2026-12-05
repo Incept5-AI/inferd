@@ -30,6 +30,14 @@ struct Qwen35Config {
       exit(1);
     }
     validate();
+    const int budget = (int)knob::strict(KN::QSA_INDEXER_BUDGET);
+    if (budget != 0) {
+      if (budget != 2048 && budget != 4096 && budget != 8192)
+        bad_config("QSA_INDEXER_BUDGET must be 0, 2048, 4096 or 8192");
+      if (!qwen4 || !qsa || qsa_ratio != 4 || knob::on(KN::QSA_DENSE))
+        bad_config("QSA_INDEXER_BUDGET requires Flash-Next with active QSA and 4-token blocks");
+      qsa_topk = budget / qsa_ratio;
+    }
   }
   [[noreturn]] static void bad_config(const std::string& what) {
     fprintf(stderr, "invalid or unsupported config.json: %s\n", what.c_str());
