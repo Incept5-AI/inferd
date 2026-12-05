@@ -1,6 +1,7 @@
 // Safetensors loader. Indexes every tensor across a checkpoint's shards and reads tensors
 // (or row-concatenations of several) straight into Metal buffers with pread.
 #pragma once
+#include <set>
 #include <fcntl.h>
 #include <unistd.h>
 #include <dirent.h>
@@ -159,6 +160,11 @@ struct Checkpoint {
         };
         if (want_mtp && has_mtp(c->t) && !has_mtp(h->t)) {
           fprintf(stderr, "load: conversion cache %s has no MTP head: converting again to add it\n", cd.c_str());
+          // Close the entry's file before it is rewritten: SafetensorsSource never closes its descriptors, and an open
+          // descriptor keeps the deleted file's blocks (a 32 GB M6, 9.5 GiB free: the rewrite ran out of space).
+          std::set<int> fds;
+          for (auto& [k, ti] : h->t) if (ti.fd >= 0) fds.insert(ti.fd);
+          for (int fd : fds) close(fd);
         } else {
           pf.c = nullptr;
           utimes((cd + "/inferd.json").c_str(), nullptr);  // most recently used
