@@ -88,14 +88,31 @@ def init(first):
     G["rd"], G["t"] = open_gguf(first)
 
 
+def norm_shift():
+    """1.0 when the GGUF stores the zero-centred norms folded (1 + w, llama.cpp's qwen4exp conversion), 0.0 when it keeps w.
+    Decided from the layers' hc norms (median of their medians: ~0.94 folded, ~-0.06 unfolded), as the Mac loader does
+    (Qwen35::detect_norm_fold, 5 Dec 2026); an unclear reading keeps llama.cpp's convention with a warning."""
+    meds = [float(np.median(deq(k))) for k in G["t"] if re.match(r"^blk\.\d+\.hc_(attn|ffn)_norm\.weight$", k)]
+    if not meds:
+        return 1.0
+    m = float(np.median(meds))
+    if 0.3 <= m <= 0.7:
+        print(f"warning: hc norm weights (median {m:.3f} over {len(meds)}) do not say whether the norms are stored 1 + w; "
+              "assuming llama.cpp's folded convention", flush=True)
+        return 1.0
+    print(f"zero-centred norms stored {'folded (1 + w)' if m > 0.5 else 'unfolded (w): not shifted'} "
+          f"(hc norm median {m:.3f} over {len(meds)})", flush=True)
+    return 1.0 if m > 0.5 else 0.0
+
+
 def conv_layer(args):
     l, out, geo = args
     from safetensors.torch import save_file
-    nk, nv, dk, dv, interval, ple_layers = geo
+    nk, nv, dk, dv, interval, ple_layers, sh = geo
     b, c = f"blk.{l}.", f"{P}layers.{l}."
     T = {}
     for hcn, side in (("attn_hyper_connection.", "attn"), ("mlp_hyper_connection.", "ffn")):
-        T[c + hcn + "hc_norm.weight"] = bf16(deq(b + f"hc_{side}_norm.weight") - 1.0)
+        T[c + hcn + "hc_norm.weight"] = bf16(deq(b + f"hc_{side}_norm.weight") - sh)
         di = deq(b + f"hc_{side}_down_inject.weight")  # [down 256 ; inject 4] x 8192
         T[c + hcn + "input_mix_weight_down.weight"] = bf16(di[:-4])
         T[c + hcn + "block_inject_weight.weight"] = bf16(di[-4:])
@@ -123,11 +140,11 @@ def conv_layer(args):
         sa = c + "self_attn."
         for hf, gg in (("q_proj", "attn_q"), ("k_proj", "attn_k"), ("v_proj", "attn_v"), ("o_proj", "attn_output")):
             T[sa + hf + ".weight"] = bf16(deq(b + gg + ".weight"))
-        T[sa + "q_norm.weight"] = bf16(deq(b + "attn_q_norm.weight") - 1.0)
-        T[sa + "k_norm.weight"] = bf16(deq(b + "attn_k_norm.weight") - 1.0)
+        T[sa + "q_norm.weight"] = bf16(deq(b + "attn_q_norm.weight") - sh)
+        T[sa + "k_norm.weight"] = bf16(deq(b + "attn_k_norm.weight") - sh)
         T[sa + "indexer.index_qk_proj.weight"] = bf16(np.concatenate([deq(b + "indexer.q_proj.weight"), deq(b + "indexer.k_proj.weight")]))
-        T[sa + "indexer.q_layernorm.weight"] = bf16(deq(b + "indexer.q_norm.weight") - 1.0)
-        T[sa + "indexer.k_layernorm.weight"] = bf16(deq(b + "indexer.k_norm.weight") - 1.0)
+        T[sa + "indexer.q_layernorm.weight"] = bf16(deq(b + "indexer.q_norm.weight") - sh)
+        T[sa + "indexer.k_layernorm.weight"] = bf16(deq(b + "indexer.k_norm.weight") - sh)
     m = c + "mlp."
     T[m + "gate.weight"] = bf16(deq(b + "ffn_gate_inp.weight"))
     T[m + "shared_expert_gate.weight"] = bf16(deq(b + "ffn_gate_inp_shexp.weight").reshape(1, -1))
@@ -143,7 +160,7 @@ def conv_layer(args):
         T[pp + "key_proj.weight"] = bf16(deq(b + "ple_key.weight"))
         T[pp + "value_proj.weight"] = bf16(deq(b + "ple_value.weight"))
         for n in ("norm_conv", "norm_key", "norm_query"):
-            T[pp + n + ".weight"] = bf16(deq(b + f"ple_{n}.weight") - 1.0)
+            T[pp + n + ".weight"] = bf16(deq(b + f"ple_{n}.weight") - sh)
     f = f"model-layer{l:02d}.safetensors"
     save_file(T, os.path.join(out, f))
     return {k: f for k in T}
@@ -195,7 +212,8 @@ def main():
     assert (layers, nk, nv, dk, dv) == (40, 16, 32, 128, 128), (layers, nk, nv, dk, dv)
     os.makedirs(a.out, exist_ok=True)
     wm = {}
-    geo = (nk, nv, dk, dv, interval, ple_layers)
+    sh = norm_shift()
+    geo = (nk, nv, dk, dv, interval, ple_layers, sh)
     with ProcessPoolExecutor(a.procs, mp_context=mp.get_context("spawn"), initializer=init, initargs=(a.gguf,)) as ex:
         for i, d in enumerate(ex.map(conv_layer, [(l, a.out, geo) for l in range(layers)])):
             wm.update(d)
@@ -205,7 +223,7 @@ def main():
     from safetensors.torch import save_file
     T = {P + "embed_tokens.weight": bf16(deq("token_embd.weight")),
          "lm_head.weight": bf16(deq("output.weight" if "output.weight" in G["t"] else "token_embd.weight")),
-         P + "hyper_connection_mixer.hc_norm.weight": bf16(deq("output_hc_norm.weight") - 1.0),
+         P + "hyper_connection_mixer.hc_norm.weight": bf16(deq("output_hc_norm.weight") - sh),
          P + "hyper_connection_mixer.input_mix_weight_down.weight": bf16(deq("output_hc_down.weight")),
          P + "hyper_connection_mixer.input_mix_weight_up.weight": bf16(deq("output_hc_up.weight"))}
     pl = min(ple_layers)

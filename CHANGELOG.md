@@ -60,6 +60,12 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
   `hc_norm` weights (median of their medians: ~0.94 folded, ~-0.06 unfolded) and loads the norms as stored, with a
   note when that disagrees with config.json; an unclear reading keeps config.json's choice and warns. Folded
   checkpoints load exactly as before (served replies byte-identical to 0.6.4).
+- **Spark, Qwen4-35B-A3B: the same norm question on the DGX Spark.** The GGUF converter (`MODEL=q4 WEIGHTS=*.gguf`)
+  always took 1 off the zero-centred norms, as llama.cpp stores them; a GGUF that keeps w would have converted to
+  noise. It now reads the layers' hc norms with the same thresholds and shifts only a folded file (an unclear reading
+  keeps llama.cpp's convention and warns); Unsloth's GGUFs convert byte-identically to before. The Spark loader
+  (`q4`, `q4n`) reads Qwen's layout (w) and now refuses a checkpoint whose hc_norm weights say folded (1 + w), with a
+  message, instead of serving noise.
 - **A server with an MTP head (`MTP=1`: Flash-Next, Qwen4-35B-A3B) could die with a bus error in
   `core::StepHost::add`.** The draft passes handed it a token pointer with nothing readable before it, and it reads
   the two tokens before every sequence's first row. Fatal only when that 4-byte block opened a memory region (five

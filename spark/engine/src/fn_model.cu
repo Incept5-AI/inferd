@@ -753,6 +753,36 @@ void Model::load(const std::string& dir, int max_rows_, int max_logits_, int max
   for (auto& f : files) T.open(f);
   Loader ld{T, st};
   const std::string P = "model.language_model.";
+#ifdef Q4
+  // The kernels apply Qwen's zero-centred norms as (1 + w), so the checkpoint must store w, as Qwen's releases do. Some
+  // conversions store them folded (1 + w: mlx-lm's qwen4_moe; the Mac loader detects both, cf8dd72, 5 Dec 2026), and read
+  // as w every reply is noise. The median of the layers' hc_norm medians decides: ~-0.06 for w, ~0.94 folded.
+  {
+    std::vector<float> meds;
+    for (auto& [k, s] : T.t) {
+      if (k.size() < 15 || k.compare(k.size() - 15, 15, ".hc_norm.weight") || k.find(".layers.") == std::string::npos) continue;
+      std::vector<float> v(s.numel());
+      if (s.dtype == "BF16") for (size_t i = 0; i < v.size(); i++) v[i] = bf2f(((const uint16_t*)s.data)[i]);
+      else if (s.dtype == "F32") memcpy(v.data(), s.data, v.size() * 4);
+      else continue;
+      if (v.empty()) continue;
+      std::nth_element(v.begin(), v.begin() + v.size() / 2, v.end());
+      meds.push_back(v[v.size() / 2]);
+    }
+    if (!meds.empty()) {
+      std::nth_element(meds.begin(), meds.begin() + meds.size() / 2, meds.end());
+      const float m = meds[meds.size() / 2];
+      if (m > 0.7f)
+        DIE("%s stores the zero-centred norms folded (1 + w; hc_norm median %.3f over %zu layers), e.g. a conversion made "
+            "with mlx-lm: inferd on the Spark reads Qwen's layout (w). Use Qwen's checkpoint or a GGUF.", dir.c_str(), m, meds.size());
+      if (m >= 0.3f)
+        fprintf(stderr, "inferd: warning: hc_norm weights (median %.3f over %zu layers) do not say whether the zero-centred "
+                "norms are stored as w (assumed) or 1 + w\n", m, meds.size());
+      else
+        fprintf(stderr, "inferd: zero-centred norms stored as w (hc_norm median %.3f over %zu layers)\n", m, meds.size());
+    }
+  }
+#endif
   embed = ld.bf(P + "embed_tokens.weight");
   lm_head = ld.bf("lm_head.weight");
   auto load_hc = [&](const std::string& p, bool inject) {
