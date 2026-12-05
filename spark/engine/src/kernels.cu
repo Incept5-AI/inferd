@@ -312,10 +312,110 @@ __global__ void __launch_bounds__(128) gdn_recur_kernel(StepDev sd, const bf16* 
     for (int k = 0; k < GDN_DK; k++) S[k * GDN_DV + v] = st_cv<ST>(st[k]);
   }
 }
+// GDN_RECUR2=1 (opt-in, 2026-12-05): two threads per state column (each holds 64 of the 128 k values) so twice as many
+// blocks fit per SM to hide the state's memory latency. Same math; the k sums are two 64-term halves added (fp32
+// order differs from the 128-term chain: not bit-identical, KL-gated per model).
+template <typename ST>
+__global__ void __launch_bounds__(256) gdn_recur2_kernel(StepDev sd, const bf16* conv, const bf16* ab, const bf16* z,
+                                                         int ldz, const float* negA, const float* dtb, const bf16* nw,
+                                                         ST* state, float* pend, bf16* out) {
+  constexpr int HK = GDN_DK / 2;
+  const int s = blockIdx.x, h = blockIdx.y, t = threadIdx.x, v = t >> 1, hf = t & 1, k0 = hf * HK;
+  const int kh = h / (GDN_VH / GDN_KH);
+  int slot = sd.seq_slot[s], r0 = sd.seq_row0[s], r1 = sd.seq_row0[s + 1];
+  int spec = sd.seq_spec[s], npend = sd.seq_npend[s];
+  if (sd.seq_chunked[s]) return;
+  ST* S = state + ((size_t)slot * GDN_VH + h) * GDN_DK * GDN_DV;
+  float* P = pend + (size_t)slot * MAXP * GDN_VH * PEND_W + (size_t)h * PEND_W;
+  __shared__ float qs[GDN_DK], ks[GDN_DK], red[32], sc[2];
+  float st[HK];
+#pragma unroll
+  for (int j = 0; j < HK; j++) st[j] = st_ld(S + (k0 + j) * GDN_DV + v);
+  for (int i = 0; i < npend; i++) {
+    const float* pr = P + (size_t)i * GDN_VH * PEND_W;
+    if (t < GDN_DK) ks[t] = pr[t];
+    if (t < 2) sc[t] = pr[2 * 128 + t];
+    float vv = pr[128 + v];
+    __syncthreads();
+    float decay = sc[0], beta = sc[1], mem = 0;
+#pragma unroll
+    for (int j = 0; j < HK; j++) {
+      st[j] *= decay;
+      mem += st[j] * ks[k0 + j];
+    }
+    mem += __shfl_xor_sync(~0u, mem, 1);
+    float delta = (vv - mem) * beta;
+#pragma unroll
+    for (int j = 0; j < HK; j++) st[j] += ks[k0 + j] * delta;
+    __syncthreads();
+  }
+  if (spec && npend) {
+#pragma unroll
+    for (int j = 0; j < HK; j++) S[(k0 + j) * GDN_DV + v] = st_cv<ST>(st[j]);
+  }
+  float nA = negA[h], db = dtb[h], wv = bf(nw[v]);
+  for (int r = r0; r < r1; r++) {
+    const bf16* row = conv + (size_t)r * GDN_CONV;
+    float qv = t < GDN_DK ? bf(row[kh * GDN_DK + t]) : 0.f;
+    float kv = t < GDN_DK ? bf(row[GDN_KH * GDN_DK + kh * GDN_DK + t]) : 0.f;
+    float vv = bf(row[2 * GDN_KH * GDN_DK + h * GDN_DV + v]);
+    float qn = block_sum<256>(qv * qv, red), kn = block_sum<256>(kv * kv, red);
+    if (t < GDN_DK) {
+      qs[t] = qv * rsqrtf(qn + 1e-6f) * rsqrtf((float)GDN_DK);
+      ks[t] = kv * rsqrtf(kn + 1e-6f);
+    }
+    float a = bf(ab[(size_t)r * AB_LD + GDN_VH + h]);
+    float b = bf(ab[(size_t)r * AB_LD + h]);
+    float x = a + db;
+    float sp = x > 20.f ? x : log1pf(__expf(x));
+    float decay = __expf(nA * sp);
+    float beta = 1.f / (1.f + __expf(-b));
+    __syncthreads();
+    if (spec) {
+      float* pr = P + (size_t)(r - r0) * GDN_VH * PEND_W;
+      if (t < GDN_DK) pr[t] = ks[t];
+      if (!hf) pr[128 + v] = vv;
+      if (t == 0) pr[256] = decay, pr[257] = beta;
+    }
+    float mem = 0;
+#pragma unroll
+    for (int j = 0; j < HK; j++) {
+      st[j] *= decay;
+      mem += st[j] * ks[k0 + j];
+    }
+    mem += __shfl_xor_sync(~0u, mem, 1);
+    float delta = (vv - mem) * beta;
+    float o = 0;
+#pragma unroll
+    for (int j = 0; j < HK; j++) {
+      st[j] += ks[k0 + j] * delta;
+      o += st[j] * qs[k0 + j];
+    }
+    o += __shfl_xor_sync(~0u, o, 1);
+    o = rbf(o);
+    float ss = block_sum<256>(hf ? 0.f : o * o, red);
+    float y = rbf(o * rsqrtf(ss / GDN_DV + 1e-6f));
+    y = rbf(wv * y);
+    if (!hf) {
+      float zz = bf(z[(size_t)r * ldz + h * GDN_DV + v]);
+      out[(size_t)r * GDN_Z + h * GDN_DV + v] = __float2bfloat16(y * gdn_gate(zz));
+    }
+    __syncthreads();
+  }
+  if (!spec) {
+#pragma unroll
+    for (int j = 0; j < HK; j++) S[(k0 + j) * GDN_DV + v] = st_cv<ST>(st[j]);
+  }
+}
 void k_gdn_recur(const StepDev& sd, const bf16* conv_out, const bf16* ab, const bf16* z, int ldz, const float* negA,
                  const float* dt_bias, const bf16* normw, void* state, int state_dtype, float* pend, bf16* out,
                  cudaStream_t st) {
   dim3 g(sd.nseq, GDN_VH);
+  static const int r2 = [] { const char* e = getenv("GDN_RECUR2"); return e ? atoi(e) : 0; }();
+  if (r2 && state_dtype == 1)
+    return gdn_recur2_kernel<bf16><<<g, 256, 0, st>>>(sd, conv_out, ab, z, ldz, negA, dt_bias, normw, (bf16*)state, pend, out);
+  if (r2 && state_dtype == 0)
+    return gdn_recur2_kernel<float><<<g, 256, 0, st>>>(sd, conv_out, ab, z, ldz, negA, dt_bias, normw, (float*)state, pend, out);
   if (state_dtype == 0)
     gdn_recur_kernel<float><<<g, 128, 0, st>>>(sd, conv_out, ab, z, ldz, negA, dt_bias, normw, (float*)state, pend, out);
   else if (state_dtype == 1)

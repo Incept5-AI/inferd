@@ -65,7 +65,9 @@ elif [ "${MODEL:-27b}" = q4n ]; then  # Qwen4-35B-A3B NVFP4 (RadixArk ModelOpt, 
   BIN=./build/q4n_inferd; DRAFT=mtp; NAME=${NAME:-qwen4-35b-a3b}
   # MTP drafter (its bf16 experts are FP8-quantized at load; drafts only, lossless) tuned as Qwen3.6-35B: 3 drafts, FP8 draft
   # head over the first 98,304 vocabulary rows. CUDA graphs on. Fast pieces come from the caller (Q4_DENSE8 LM8 HC8 STATE KV8).
-  export MAX_CTX=${MAX_CTX:-65536} DRAFT_BLOCK=${DRAFT_BLOCK:-4} MTP_LM8=${MTP_LM8:-1} MTP_VOCAB=${MTP_VOCAB:-98304} FN_GRAPH=${FN_GRAPH:-1}
+  # GDN_RECUR2=1 (2026-12-05): two threads per GDN state column; +3.6% step at 64 sequences, KL vs bf16 unchanged
+  # (0.0445 vs 0.0446, fast preset, decode). Measured on this build only, so on by default here alone.
+  export MAX_CTX=${MAX_CTX:-65536} DRAFT_BLOCK=${DRAFT_BLOCK:-4} MTP_LM8=${MTP_LM8:-1} MTP_VOCAB=${MTP_VOCAB:-98304} FN_GRAPH=${FN_GRAPH:-1} GDN_RECUR2=${GDN_RECUR2:-1}
   FE=$(cd .. && pwd)/data/q4fe; mkdir -p $FE
   cp -L $SNAP/tokenizer-compat/* $SNAP/config.json $SNAP/generation_config.json $FE/ || { echo "q4n: no tokenizer-compat in $SNAP"; exit 1; }
 elif [ "${MODEL:-27b}" = ink ]; then  # Inkling 2 Mini; spec=1: DSpark (mtp.safetensors in the checkpoint)
