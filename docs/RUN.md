@@ -26,7 +26,7 @@
 | `--over-budget` | start even if the plan exceeds the GPU memory budget |
 | `--dry-run` | print the engine and front-end command lines; start nothing |
 
-Environment: `INFERD_PRESET=exact|fast` ([PRESETS.md](PRESETS.md)), `VISION=1`, `INFERD_API_KEY` (bearer token) or
+Environment: `INFERD_PRESET=exact|fast` ([PRESETS.md](PRESETS.md)), `VISION` (default 1; `VISION=0` for text only), `INFERD_API_KEY` (bearer token) or
 `INFERD_API_KEYS_FILE` (scoped keys; one of them required when `INFERD_HOST` is not loopback; SECURITY.md), `INFERD_MODELS` (default `~/models`), `INFERD_LOGS`. `./run.sh --help`
 has the complete list; `engine/docs/KNOBS.md` lists every engine setting.
 

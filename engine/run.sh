@@ -73,8 +73,10 @@
 # `python3 frontend/serve.py --help`), INFERD_AUDIT_LOG, STOP_WAIT (seconds to wait for a graceful stop, 60).
 # Trust model: one trusted local user (README "Security and limits"); `python3 frontend/serve.py --help` lists the
 # front end's limits.
-# VISION=1 when the server will take images: auto KV sizing then leaves ~1 GiB (budgets <= 64 GiB) for the front end's
-# MLX vision tower; without it, image work on a full 32-64 GB machine can hit a GPU out-of-memory step failure.
+# VISION (default 1 since 0.7.1, user rule: vision on by default): the server takes images, and auto KV sizing leaves ~1 GiB
+# (budgets <= 64 GiB) for the front end's MLX vision tower, so image work on a full 32-64 GB machine does not hit a GPU
+# out-of-memory step failure. Only checkpoints with a vision_config reserve it. VISION=0 opts out (text-only fleets on a
+# 32 GB Mac get that 1 GiB back as KV).
 # Small machines: kv_gib 0 sizes the pool from what is left. 32 GB (M6): `run.sh 8300 16 512 0 8 32768` with DRAFT
 # set and SPILL_DIR on (the drafter wins there: 1 stream 39 vs 9.5 tok/s, 16 agents x 8k 89 vs 64; README "Sizing").
 # M3/M4 (no neural accelerators): keep the drafter on for 1-8 agents (1.3-1.7x); at 16 agents on and off are level in
@@ -83,6 +85,7 @@
 # pattern, and refuses if a process it does not recognise holds the port.
 emulate -L zsh
 setopt no_unset pipe_fail
+export VISION=${VISION:-1}  # vision on by default (see the VISION note above); VISION=0 opts out
 SELF=${0:A} ORIG_PWD=$PWD  # named start: relative --model / --draft / --spill paths are the caller's
 cd "${0:A:h}" || exit 1
 

@@ -18,6 +18,11 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
   Flash-Next, Inkling 2 Mini, Qwen4-35B-A3B; a GGUF with its mmproj). Before, a server started without `VISION=1` answered
   every image with "this checkpoint has no vision tower". The tower takes about 3 GB of device memory beside inferd, so a
   configuration sized to the last gigabyte needs `VISION=0` (the old behaviour) or a smaller `KV_GB`.
+- Mac: `VISION=1` is the default in `run.sh` (`VISION=0` opts out). Images already worked without it, since the front end
+  loads the tower on the first image request, but the KV pool was sized without room for it, so image work on a full
+  32-64 GB Mac could hit a GPU out-of-memory step failure. On budgets up to 64 GiB, checkpoints with a vision tower now
+  start with about 1 GiB less KV; larger Macs and text-only checkpoints are unchanged. A text-only fleet on a 32 GB Mac
+  can start with `VISION=0` to keep that memory as KV.
 
 ## [0.7.0] - 2026-12-05
 

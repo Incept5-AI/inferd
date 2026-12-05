@@ -10,7 +10,7 @@ table before reusing them.
 | Models | Qwen3.8-27B (4/8-bit, bf16), DFlash2 drafter, tree verification for one stream | Shipped | primary target |
 | Models | Qwen3.8-Flash-Next (oQ4e), MTP + copy drafts, QSA sparse attention | Shipped | needs the Mac Studio (~170 GiB) |
 | Models | Qwen3.6-35B-A3B (MoE), Qwen3.5-9B, Muse Glimmer 30B, Gemma-4-31B | Shipped | no drafter for these |
-| Models | Vision (images through the checkpoint's own tower, in the front end) | Shipped | start with `VISION=1` for image work on ≤ 64 GB Macs |
+| Models | Vision (images through the checkpoint's own tower, in the front end) | Shipped | on by default since 0.7.1 (`VISION=0` opts out); on ≤ 64 GB Macs it reserves ~1 GiB for the tower |
 | Numerics | 8-bit KV (`KV8`), W4A8/W8A8 int8 activations | Shipped (default on) | `KV8=0`, `W4A8=0` restore bf16 |
 | Numerics | int8 prefill GEMM (PF8) | Shipped (auto) | on for 27B-class models where the KV pool still fits after the int8 copies (Studio; 128 GB laptops); off on 32–64 GB minis; Flash-Next opt-in (`PF8=1`) |
 | Scheduling | Continuous batching, chunked prefill, KV-budget admission, preemption | Shipped | |

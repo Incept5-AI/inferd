@@ -497,8 +497,8 @@ def vision():
     global _vision
     if _vision is None:
         if os.environ.get("VISION") != "1":  # inferd sized its KV pool without room for the tower (see run.sh)
-            print("serve: loading the vision tower without VISION=1: inferd left no GPU room for it; on machines with "
-                  "64 GiB or less, restart with VISION=1 before image work", file=sys.stderr, flush=True)
+            print("serve: loading the vision tower with VISION=0: inferd left no GPU room for it; on machines with "
+                  "64 GiB or less, restart without VISION=0 (vision is on by default) before image work", file=sys.stderr, flush=True)
         try:  # per model_type (vision.py): ValueError (400) when the family has no adapter
             from vision import load_vision
         except ImportError as e:  # MLX / mlx_vlm missing from this environment

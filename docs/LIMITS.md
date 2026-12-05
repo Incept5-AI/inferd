@@ -23,7 +23,8 @@
   should run, but treat its speed and results as unverified and report problems.
 - Flash-Next, GLM-5.3-Flash and Hy4-flash need a 256 GB Mac Studio; GLM-5.3 and DeepSeek V4.1 Flash a 512 GB one.
   DeepSeek V4.1, GLM-5.3-Flash and Hy4-flash have no SSD tier and no drafter on the Mac in this release.
-- Images on Macs up to 64 GB: start with `VISION=1` so memory is reserved for the encoder.
+- Images on Macs up to 64 GB: vision is on by default and reserves ~1 GiB for the encoder; a text-only fleet on a 32 GB Mac
+  can start with `VISION=0` to get that memory back as KV.
 - GGUF: the llama.cpp `qwen35` architecture (Qwen3.5 / 3.6 / 3.8 dense) only; served at bf16 or re-quantised with
   `--quant`. A GGUF's MTP layer is not used. A GGUF start is text only (an `mmproj` file is not read; images need the MLX
   or Hugging Face checkpoint) and renders the GGUF's own chat template, which can differ from the Hugging Face release's
