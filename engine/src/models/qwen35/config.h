@@ -116,6 +116,7 @@ struct Qwen35Config {
     qwen4 = mt.rfind("qwen4_exp", 0) == 0 || mt.rfind("qwen4_moe", 0) == 0;  // Flash-Next, Qwen4-35B-A3B
     if (qwen4) {
       norm_folded = mt.rfind("qwen4_moe", 0) == 0 && !root.has("norms_unfolded");
+      norm_detect = mt.rfind("qwen4_moe", 0) == 0;  // the loader checks norm_folded against the weights (Qwen35 ctor)
       // MTP=1 (or DRAFT=mtp): load the checkpoint's own MTP head (mtp.*) as a drafter; its KV is one more attention
       // layer's pool in every KV block, so the server's pool sizing (kv_block_bytes) must know before loading.
       const char* dr = knob::raw(KN::DRAFT);
@@ -215,6 +216,7 @@ struct Qwen35Config {
   // Qwen3.8-Flash-Next (qwen4_exp): hc residual streams mixed by a rank-hc_low gate around every block (no input
   // norms), n-gram per-layer embeddings on ple_ids, sigmoid-gated GDN output, 512-expert MoE with a bf16 router.
   bool qwen4 = false;
+  bool norm_detect = false;  // qwen4_moe: Qwen35::detect_norm_fold sets norm_folded from the hc_norm weights
   bool norm_folded = false;  // zero-centred norms already stored as 1 + w (mlx-lm's qwen4_moe conversion)
   int hc = 1, hc_low = 0;
   int mtp = 0;  // Flash-Next MTP head loaded (one extra attention layer with its own KV pool)

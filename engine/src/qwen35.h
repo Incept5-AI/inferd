@@ -323,6 +323,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     }
     knobs();
     std::string P = ck.has("language_model.model.embed_tokens.weight") ? "language_model." : "";
+    if (cfg.norm_detect) detect_norm_fold(ck);
     embed = load_qlinear_w(g, ck, {P + "model.embed_tokens"}, !cfg.qwen4);
     if (cfg.qwen4) mixer = load_hyper(ck, P + "model.hyper_connection_mixer.", false);
     lm_head = load_qlinear_w(g, ck, {ck.has(P + "lm_head.weight") ? P + "lm_head" : P + "model.embed_tokens"}, !cfg.qwen4);  // tied: Gemma
@@ -1017,6 +1018,40 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     uint16_t* w = b.ptr<uint16_t>();
     for (size_t i = 0; i < ti.nbytes / 2; i++) w[i] = f_to_bf16(bf16_to_f(w[i]) + add);
     return b;
+  }
+  // Qwen4-35B-A3B checkpoints come both ways: mlx-lm's qwen4_moe conversion stores the zero-centred norms folded (1 + w),
+  // other conversions (e.g. a 4-bit abliterated build, 5 Dec 2026) keep w, and config.json does not say which. Reading one
+  // the wrong way round gives garbage at every position. The median over the layers of each hc_norm's median is ~0.94
+  // folded (mlx-community 4-bit) and ~-0.06 unfolded: the weights decide when the evidence is clear (< 0.3 or > 0.7);
+  // otherwise config.json's choice ("norms_unfolded") stands, with a warning.
+  void detect_norm_fold(const Checkpoint& ck) {
+    std::vector<float> meds;
+    std::vector<uint16_t> buf;
+    for (auto& [name, ti] : ck.t) {
+      const size_t n = ti.nbytes / 2;
+      if (name.size() < 15 || name.compare(name.size() - 15, 15, ".hc_norm.weight") != 0 || name.find("layers.") == std::string::npos ||
+          ti.dtype != "BF16" || n == 0 || n > (1u << 20))
+        continue;
+      buf.resize(n);
+      ck.read_into(ti, buf.data(), n * 2);
+      std::vector<float> v(n);
+      for (size_t i = 0; i < n; i++) v[i] = bf16_to_f(buf[i]);
+      std::nth_element(v.begin(), v.begin() + n / 2, v.end());
+      meds.push_back(v[n / 2]);
+    }
+    if (meds.empty()) return;
+    std::nth_element(meds.begin(), meds.begin() + meds.size() / 2, meds.end());
+    const float m = meds[meds.size() / 2];
+    const bool clear = m < 0.3f || m > 0.7f, folded = m > 0.5f;
+    if (!clear) {
+      fprintf(stderr, "inferd: warning: hc_norm weights (median %.3f over %zu layers) do not say whether the zero-centred norms are "
+              "folded; using config.json's choice (%s)\n", m, meds.size(), cfg.norm_folded ? "folded" : "norms_unfolded");
+      return;
+    }
+    if (folded != cfg.norm_folded)
+      fprintf(stderr, "inferd: the zero-centred norms are stored %s (hc_norm median %.3f over %zu layers), not as config.json says: "
+              "loading them as stored\n", folded ? "folded (1 + w)" : "unfolded (w)", m, meds.size());
+    cfg.norm_folded = folded;
   }
   // A norm the Qwen4 kernels apply as (1 + w): taken back from a folded checkpoint (1 + w stored).
   BufRef load_zc(const Checkpoint& ck, const std::string& name) {

@@ -29,6 +29,12 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 
 ### Fixed
 
+- **Qwen4-35B-A3B checkpoints whose zero-centred norms are stored unfolded loaded as garbage.** mlx-lm's `qwen4_moe`
+  conversion stores them as 1 + w and the loader assumed that unless config.json carried `"norms_unfolded"`; other
+  conversions (a 4-bit abliterated build) store w, and every reply was noise. The loader now reads the layers'
+  `hc_norm` weights (median of their medians: ~0.94 folded, ~-0.06 unfolded) and loads the norms as stored, with a
+  note when that disagrees with config.json; an unclear reading keeps config.json's choice and warns. Folded
+  checkpoints load exactly as before (served replies byte-identical to 0.6.4).
 - **A server with an MTP head (`MTP=1`: Flash-Next, Qwen4-35B-A3B) could die with a bus error in
   `core::StepHost::add`.** The draft passes handed it a token pointer with nothing readable before it, and it reads
   the two tokens before every sequence's first row. Fatal only when that 4-byte block opened a memory region (five
