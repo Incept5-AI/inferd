@@ -13,6 +13,12 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 
 ## [Unreleased]
 
+### Breaking
+- DGX Spark: image input is on by default when the checkpoint has a vision tower the front end runs (Qwen3.8-27B,
+  Flash-Next, Inkling 2 Mini, Qwen4-35B-A3B; a GGUF with its mmproj). Before, a server started without `VISION=1` answered
+  every image with "this checkpoint has no vision tower". The tower takes about 3 GB of device memory beside inferd, so a
+  configuration sized to the last gigabyte needs `VISION=0` (the old behaviour) or a smaller `KV_GB`.
+
 ## [0.7.0] - 2026-12-05
 
 Qwen4-35B-A3B drafts with its own MTP head on the Mac and from Unsloth's GGUFs on both platforms, faster Qwen4 decode

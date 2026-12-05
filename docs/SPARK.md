@@ -39,7 +39,7 @@ MODEL=q36 ./run.sh                   # Qwen3.6-35B-A3B
 MODEL=q4  ./run.sh 8300 1            # Qwen4-35B-A3B, Qwen's FP8 release + its MTP head (see below)
 MODEL=q4  WEIGHTS=~/models/gguf/Qwen4-35B-A3B-UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf ./run.sh 8300 0   # an Unsloth GGUF
 MODEL=q4n ./run.sh 8300 1            # Qwen4-35B-A3B, RadixArk NVFP4 checkpoint + its MTP head (faster, less exact)
-VISION=1 MODEL=fn MAX_CTX=65536 ./run.sh   # with image input
+VISION=0 MODEL=fn MAX_CTX=131072 ./run.sh  # images off (on by default when the checkpoint has a vision tower)
 ./stop.sh
 QUANT=q8 ./run_emb.sh Qwen/Qwen3-Embedding-4B 8302 && ./stop_emb.sh   # embeddings (/v1/embeddings); q8 is the tested setting
 ```
@@ -73,7 +73,7 @@ source into that layout once, into `INFERD_CACHE` (default `~/.cache/inferd`), i
   UD-IQ4_XS measures KL 0.026 here; llama.cpp on the same file 0.025.
 - Qwen's bf16 original: experts (and the MTP layer's) to FP8 blocks, n-gram table to FP8, everything else unchanged.
 
-Images (`VISION=1`) work with Qwen's folders and with a GGUF + mmproj; the vision tower runs in the front end. All read the
+Images are on by default (`VISION=0` turns them off) with Qwen's folders and with a GGUF + mmproj; the vision tower runs in the front end. All read the
 tokenizer and chat template from `tokenizer-compat/` (or the GGUF), copied to `data/q4fe` at start. Reasoning efforts follow
 the model's template (`xhigh`, `high`, `low`, `off`); the API's `none` / `medium` / `max` map to `off` / `high` / `xhigh`.
 Default sampling follows the model card (thinking: T 1.0, top_p 0.95, top_k 20; non-thinking: T 0.7, top_p 0.8, top_k 20,

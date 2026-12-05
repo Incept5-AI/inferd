@@ -82,6 +82,16 @@ else
   # HF directory (block FP8 / bf16), converted at load (sets CONVERT=1). SNAP stays the front end's tokenizer /
   # processor / vision directory. KV_SCALES=<dir|file> supplies k/v scales for KV8=1; CONV_MLP=nvfp4 (27B).
 fi
+# Images are on by default (0.7.1) when the checkpoint carries a vision tower the front end runs (Qwen3.8-27B, Flash-Next,
+# Inkling, Qwen4-35B-A3B; a GGUF only with its mmproj); VISION=0 turns them off. The tower takes ~3 GB of device memory
+# beside inferd: a configuration sized to the last GB (e.g. Flash-Next at KV_GB=20) needs VISION=0 or a smaller KV_GB.
+if [ -z "${VISION:-}" ]; then
+  VISION=0
+  case "${MODEL:-27b}" in
+    27b|fn|ink|q36|q4|q4n) cat "$SNAP"/*.index.json 2>/dev/null | grep -q -E '"(model\.visual|vision_tower)\.' && VISION=1;;
+  esac
+  [ $VISION = 1 ] && echo "run.sh: vision tower found: image input on (VISION=0 turns it off)"
+fi
 [ "$SPEC" = 1 ] || DRAFT=-
 ROOT=$(cd .. && pwd); RUN=$ROOT/run; LOGS=$ROOT/logs; mkdir -p $RUN $LOGS; chmod 700 $RUN
 [ "${MODEL:-27b}" = ds ] && . ./ds_meta_ensure.sh "$DS_RELEASE" "$DS_META" "$ROOT" "$SNAP"  # first start: build data/ds_meta.bin (not shipped)
