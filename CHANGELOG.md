@@ -26,6 +26,31 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
   checkpoint's; 2048, 4096 or 8192 override it). Refused on any other model or with QSA off. Larger budgets allocate GPU
   scratch beyond the memory plan. `qsa_budget_config_test` and `qsa_budget_metal_test` check the validation and the
   selection and 8-bit KV attention against CPU references. (PR #23, @Linwei-Chen)
+- NVTX ranges `ple_ahead_job`, `ple_gather_job` and `ple_ids_host` around the n-gram helper thread's work, to see
+  where `ple_wait` goes in an Nsight Systems trace. No cost without a profiler. At 64 agents the wait is about 1.4 ms
+  of a 114 ms step.
+
+### Changed
+
+- **Spark, Qwen4 (`q4n` / `q4`): three decode changes at 8 or more agents.** On the DGX Spark,
+  `conc.py --mode followup` at 16k context (`fast` preset with MTP drafting, a fresh server per run, 3 runs per cell,
+  no errors): 513 / 759 / 1,051 tok/s at 16 / 32 / 64 agents, against 472 / 715 / 955 for 0.6.4 (measured the day
+  before on another Spark).
+  - **`HC8_ROWS=256` (default).** Steps of 129 to 256 rows (about 43 to 85 agents with three verify rows each, or any
+    prefill chunk in that range) run the fp8 hyper-connection kernel in pieces of at most 128 rows instead of using
+    `HC8_KEEP`'s bf16 copy. A row's result does not depend on the step's row count here. Not byte-identical to the
+    dequantised path for those steps: KL against bf16 (`fast`, 8,188 positions) is 0.0483 at chunk 192 and 0.0472
+    at chunk 256, against 0.0494 and 0.0501 for 0.6.4 (top-1 92.13% and 91.99% against 91.94% and 91.72%); the worst
+    ratio to 0.6.4 is p99 at chunk 192, 1.04x. `HC8_ROWS=128` restores 0.6.4's path exactly.
+  - **`SKINNY_SUB=1` (default).** The hyper-connection up projection (N = 8192, K = 256) no longer writes fp32 split-K
+    partials for a second kernel to add: one block walks its two K ranges and adds the scaled partials in the same
+    order, with explicit multiply and add. Byte-identical (logit dumps at chunk 8 and 192 and prefill, and drafted
+    tokens at 8 and 12 agents all compare equal); 128 rows 55.6 -> 21.3 us, about 5 ms off a 64-agent verify step.
+    `SKINNY_SUB=0` restores the two-kernel path.
+  - **Two drafts above 8 decoders (`DRAFT_WIDE_DEPTH=2`, was 4).** Fewer verify rows per sequence once the weights
+    are shared by many agents: against depth 4 on the same build, +7.2% / +1.6% / +4.0% at 16 / 32 / 64 agents
+    (513 / 759 / 1,051 against 479 / 747 / 1,011 tok/s; at 32 the runs overlap). Replies can differ from 0.6.4's at
+    near-tie positions in `fast`, as for any change of verify shape. `DRAFT_WIDE_DEPTH=4` restores 0.6.4.
 
 ### Fixed
 
