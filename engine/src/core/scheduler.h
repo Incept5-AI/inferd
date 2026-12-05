@@ -381,6 +381,10 @@ struct Scheduler {
   int copy_trust = knob::i(KN::COPY_TRUST);  // match length to use without d1
   uint64_t stat_copy_cycles = 0, stat_copy_committed = 0;
   CopyPolicy copy_pol;  // COPY_DRAFT=1: adaptive chain length (tokens per ms); COPY_DRAFT=2: always the longest chain
+  // COPY_SAMPLED: sampled sequences choose their chains from their own table. A sampled verify accepts a draft with
+  // probability p(d) of the target, so their chains commit less per row than greedy ones (Qwen4-35B agent turns, 4 Dec
+  // 2026: 4.8 tokens per copy cycle); in one table those outcomes would shorten the greedy sequences' chains.
+  CopyPolicy copy_pol_s;
   int prefill_step = 0;  // see step(); set by the server (PREFILL_STEP)
   // From the agent-contexts prototype (engine-ctx-prefill-policy.patch, 2 Nov): PREFILL_SHORT orders the prefill
   // budget (prompts with at most this many tokens left first), PREFILL_PRIORITY orders running work by priority.
@@ -2629,8 +2633,14 @@ struct Scheduler {
     for (auto& r : running) r.cdraft.clear(), r.fill = 0;
     if (mtp && copy_on && (!copy_solo || n_dec == 1)) {  // context-copy chains (src/core/copydraft.h)
       static const int ng = knob::i(KN::COPY_NG);
+      // COPY_SAMPLED: copy chains for sampled sequences too. spec_accept_s treats every draft as a point mass (accept d
+      // with the target's p(d), else sample p without d), whoever proposed it, and the chain is a function of the
+      // committed tokens only, so each row is still drawn from its own p. That p comes from a longer verify block and
+      // moves by rounding, as between other block lengths (docs/EXPERIMENTS.md, "Context-copy chains for sampled
+      // requests", 4 Dec 2026). Off by default: measured on one machine.
+      static const bool copy_sampled = knob::on(KN::COPY_SAMPLED);
       for (auto& r : running) {
-        if (!r.decoding() || !r.spec_ok || r.req.temperature > 0) continue;
+        if (!r.decoding() || !r.spec_ok || (r.req.temperature > 0 && !copy_sampled)) continue;
         r.copy.ng = ng;
         int match = 0;
         const int n = r.copy.propose(r.tokens, r.computed, std::min(copy_k, kMaxBlock - 1), r.cdraft, match);
@@ -2638,7 +2648,7 @@ struct Scheduler {
         if (use && copy_check)
           use = r.mtp_fold ? r.cdraft[0] == mtp->d1()[r.slot] : match >= copy_trust;
         if (use && copy_on == 1) {  // adaptive: the length with the best expected tokens per ms, or MTP
-          const int k = copy_pol.choose(match, n, L);
+          const int k = (r.req.temperature > 0 ? copy_pol_s : copy_pol).choose(match, n, L);
           use = k > 0;
           if (use) r.cdraft.resize(k);
         }
@@ -3218,10 +3228,11 @@ struct Scheduler {
         if (!s.cdraft.empty()) {
           stat_copy_cycles++;
           stat_copy_committed += c;
-          copy_pol.copy_done(s.cmatch, (int)s.cdraft.size(), c);
+          (s.req.temperature > 0 ? copy_pol_s : copy_pol).copy_done(s.cmatch, (int)s.cdraft.size(), c);
           s.cdraft.clear();
         } else if (mtp && counts[j] == L) {
-          copy_pol.mtp_done(c);
+          copy_pol.mtp_done(c);  // every sequence, as before COPY_SAMPLED: the greedy table's MTP baseline is unchanged
+          if (s.req.temperature > 0) copy_pol_s.mtp_done(c);
         }
         if (counts[j] > 1 && !work[j].tree) tuner.accepted(counts[j], c);
         if (counts[j] > 1 && !work[j].tree) s.acc += ((float)c / counts[j] - s.acc) / 16;

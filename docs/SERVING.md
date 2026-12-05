@@ -89,7 +89,10 @@ decoding except at near-tie positions ([PRESETS.md](PRESETS.md)).
 - **MTP heads** (Flash-Next, GLM-5.3, Qwen3.6-35B on Spark): the checkpoint's own multi-token-prediction layer.
 - **DSpark** (Inkling 2 Mini): the checkpoint's own drafter weights.
 - **Context-copy drafts**: when the reply is quoting its context (code edits, tool output, documents), drafts are
-  copied from the context, which is where agent turns gain the most.
+  copied from the context, which is where agent turns gain the most. Requests at temperature 0 get them by default;
+  `COPY_SAMPLED=1` (opt-in) proposes them for sampled requests too. The sampling rule is the same; probabilities
+  move by rounding, as between other verify block lengths ([EXPERIMENTS](EXPERIMENTS.md), "Context-copy chains for
+  sampled requests").
 - **Token trees** (27B, one stream): 16 candidates verified at once for single-user latency.
 
 Drafting pays most at low concurrency; at high concurrency the engine narrows or drops drafts automatically when the

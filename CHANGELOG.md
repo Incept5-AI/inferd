@@ -13,6 +13,16 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 
 ## [Unreleased]
 
+### Added
+
+- **`COPY_SAMPLED=1` (opt-in): context-copy chains for sampled requests.** Copy chains were proposed for greedy
+  sequences only; with the knob they are proposed for sequences with temperature > 0 as well, each verified by the
+  existing sampled accept/resample rule. Probabilities move by rounding, as they do between other verify block
+  lengths, and the tokens a given seed draws change. Sampled sequences choose their chain length from their own
+  acceptance table. With the knob off (the default) every path is as before. `conc.py` gains `--temperature`, and
+  `spec_sample_test` a 16-row chain case. Numbers and limits: `docs/EXPERIMENTS.md`, "Context-copy chains for sampled
+  requests".
+
 ### Fixed
 
 - **A server with an MTP head (`MTP=1`: Flash-Next, Qwen4-35B-A3B) could die with a bus error in

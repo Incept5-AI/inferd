@@ -6,6 +6,10 @@
 //   2. spec_accept_s's first emitted token, over many seeds with one draft, follows the contract's distribution p for
 //      temperature / top_k / top_p settings (top_k 16, 20, 64; top_k off with top_p cuts), whether the draft is a
 //      likely token or not (chi-square); a row whose nucleus does not fit in K is handed to the host (host[b] = 0).
+//   3. Chains: a 16-row block (15 drafts, the longest chain: what COPY_K=15 context-copy drafts verify, for sampled
+//      sequences with COPY_SAMPLED=1). At every depth, the sequences that accepted every earlier draft emit a token
+//      from that row's contract distribution, whether the draft there is the likely token or not; a rejection never
+//      emits the draft; and the share that reaches each depth is the product of the drafts' probabilities.
 //   build/spec_sample_test        (from engine/, after ./build.sh)
 #include <random>
 #include "../src/backend/metal/gpu.h"
@@ -186,6 +190,124 @@ int main() {
       snprintf(what, sizeof what, "%s: chi2 %.1f df %d%s", c.name, chi, df, leak ? ", mass outside the support" : "");
       check(ok, what);
       printf("%-52s chi2 %7.1f df %3d %s\n", c.name, chi, df, ok ? "ok" : "FAIL");
+    }
+    // 3. chains: NC sequences share one verify block of L rows; drafts d[0..L-2], the last row gives the bonus token.
+    {
+      const int L = 16, NC = 160000, HEAD = 24;
+      // Row i: a head of HEAD tokens (ids its own, so a row read at the wrong depth shows as mass outside the support):
+      // the top token ~2.5 logits above a 0.35-per-rank ladder (p(top) ~0.84 at t 1, top_k 20), over a low background.
+      std::vector<std::vector<float>> crow(L, std::vector<float>(V));
+      std::vector<std::vector<int>> rank(L, std::vector<int>(HEAD));
+      for (int i = 0; i < L; i++) {
+        for (int t = 0; t < V; t++) crow[i][t] = sampling::bf16(tobf(nd(rng)));
+        for (int j = 0; j < HEAD; j++) {
+          rank[i][j] = j * 1009 + i * 37;
+          crow[i][rank[i][j]] = sampling::bf16(tobf(j == 0 ? 16.0f : 16.0f - (2.5f + 0.1f * (i % 4)) - 0.35f * j));
+        }
+      }
+      BufRef lg = g.alloc((size_t)L * V * 2);
+      for (int i = 0; i < L; i++)
+        for (int t = 0; t < V; t++) lg.ptr<uint16_t>()[(size_t)i * V + t] = tobf(crow[i][t]);
+      struct Chain { const char* name; float t, top_p; int top_k; int odd_a, rank_a, odd_b, rank_b; };
+      const Chain chains[] = {{"chain 16, t1 top_k 20, every draft the top token", 1.0f, 1.0f, 20, -1, 0, -1, 0},
+                              {"chain 16, t1 top_k 20, draft 2 rank 1, draft 8 rank 6", 1.0f, 1.0f, 20, 2, 1, 8, 6},
+                              {"chain 16, t0.7 top_k off top_p 0.99, draft 5 rank 2", 0.7f, 0.99f, 0, 5, 2, -1, 0}};
+      for (const Chain& c : chains) {
+        BufRef cp = g.alloc((size_t)L * SH * K * 4), vp = g.alloc((size_t)L * SH * K * 4), cand = g.alloc(L * K * 4),
+               un = g.alloc(L * K * 4), zp = g.alloc((size_t)L * SH * 8), samp = g.alloc((size_t)NC * 16),
+               ob = g.alloc(NC * 4), spec = g.alloc(NC * 4), tok = g.alloc(L * 4), pred = g.alloc(L * 4),
+               sst = g.alloc(NC * 4), sl = g.alloc(NC * 4), commit = g.alloc(NC * 4),
+               emit = g.alloc((size_t)NC * MAXB * 4), host = g.alloc(NC * 4);
+        std::vector<int> d(L - 1);
+        for (int i = 0; i < L - 1; i++) d[i] = rank[i][i == c.odd_a ? c.rank_a : i == c.odd_b ? c.rank_b : 0];
+        tok.ptr<int>()[0] = 1;
+        for (int i = 0; i < L - 1; i++) tok.ptr<int>()[1 + i] = d[i];
+        for (int b = 0; b < NC; b++) {
+          SampParams sp{c.t, c.top_p, c.top_k, (uint32_t)(b * 2654435761u + 29)};
+          memcpy(samp.ptr<char>() + (size_t)b * 16, &sp, 16);
+          ob.ptr<int>()[b] = 0, spec.ptr<int>()[b] = 1, sst.ptr<int>()[b] = 0, sl.ptr<int>()[b] = L;
+        }
+        Top16Args ta{V, SH, SH, 0, 0};
+        int S = NC, S1 = 1;
+        struct { int K, SH; } kz{K, SH};
+        id<MTLCommandBuffer> cb = [g.queue commandBuffer];
+        Enc e(g, cb);
+        e.k("row_top64_shard_v").buf(0, lg).buf(1, cp).buf(2, vp).args(3, ta);
+        e.groups(S3(SH, L), S3(256));
+        e.k("top64_merge_v").buf(0, cp).buf(1, vp).buf(2, cand).buf(3, un).args(4, ta);
+        e.groups(S3(L), S3(256));
+        e.k("verify_zpart").buf(0, lg).buf(1, zp).args(2, ta).buf(3, samp).buf(4, ob).args(5, S1).buf(6, spec);
+        e.groups(S3(SH, L), S3(256));
+        e.k("spec_accept_s").buf(0, tok).buf(1, pred).buf(2, sst).buf(3, sl).buf(4, ob).buf(5, spec).buf(6, commit)
+            .buf(7, emit).args(8, S).buf(9, samp).buf(10, cand).buf(11, un).args(12, kz).buf(13, zp).buf(14, host);
+        e.threads(S3(NC), S3(64));
+        e.end();
+        [cb commit];
+        [cb waitUntilCompleted];
+        char what[200];
+        // bad: a commit count outside 1..L, a continued chain without its draft, a rejection that emitted the draft
+        int nhost = 0, bad = 0;
+        for (int b = 0; b < NC; b++) {
+          nhost += host.ptr<int>()[b] >= 0;
+          const int n = commit.ptr<int>()[b];
+          const int* em = emit.ptr<int>() + (size_t)b * MAXB;
+          if (n < 1 || n > L) { bad++; continue; }
+          for (int i = 0; i < n - 1; i++) bad += em[i] != d[i];
+          if (n < L) bad += em[n - 1] == d[n - 1];
+        }
+        snprintf(what, sizeof what, "%s: %d rows handed to the host", c.name, nhost);
+        check(nhost == 0, what);
+        snprintf(what, sizeof what, "%s: %d sequences with an inconsistent commit", c.name, bad);
+        check(bad == 0, what);
+        double worst = 0;  // the largest chi2 excess over its bound, in bound units (<= 1 passes)
+        int tested = 0, last_n = 0;
+        bool ok = true, reach_ok = true;
+        for (int i = 0; i < L; i++) {
+          auto p = contract(crow[i], c.t, c.top_p, c.top_k);
+          std::vector<int> cnt(V, 0);
+          int n = 0, out = 0, acc = 0;
+          for (int b = 0; b < NC; b++) {
+            if (commit.ptr<int>()[b] < i + 1) continue;
+            const int t = emit.ptr<int>()[(size_t)b * MAXB + i];
+            n++;
+            if (t >= 0 && t < V) cnt[t]++; else out++;
+            acc += commit.ptr<int>()[b] > i + 1;
+          }
+          if (i < L - 1) {  // the share that goes on is the draft's probability (6 sigma)
+            const double q = p[d[i]], sd = std::sqrt(n * q * (1 - q));
+            if (std::fabs(acc - n * q) > 6 * sd + 3) {
+              reach_ok = false;
+              printf("  depth %d: %d of %d accepted, expected %.1f\n", i, acc, n, n * q);
+            }
+          }
+          last_n = n;
+          if (n < 400) continue;  // too few sequences got here for a chi-square (after an unlikely draft)
+          double chi = 0, pool_e = 0, pool_o = 0;
+          int df = -1;
+          bool leak = out > 0;
+          for (int t = 0; t < V; t++) {
+            if (p[t] == 0) { leak |= cnt[t] > 0; continue; }
+            if (n * p[t] < 5) { pool_e += n * p[t]; pool_o += cnt[t]; continue; }
+            chi += (cnt[t] - n * p[t]) * (cnt[t] - n * p[t]) / (n * p[t]);
+            df++;
+          }
+          if (pool_e >= 5) { chi += (pool_o - pool_e) * (pool_o - pool_e) / pool_e; df++; }
+          const double bound = df + 6 * std::sqrt(2.0 * std::max(df, 1)) + 10;
+          worst = std::max(worst, chi / bound);
+          tested++;
+          if (leak || chi > bound) {
+            ok = false;
+            printf("  depth %d: chi2 %.1f df %d over %d sequences%s\n", i, chi, df, n,
+                   leak ? ", mass outside the support" : "");
+          }
+        }
+        snprintf(what, sizeof what, "%s: per-depth distribution (%d depths with 400+ sequences)", c.name, tested);
+        check(ok && tested > 0, what);
+        snprintf(what, sizeof what, "%s: acceptance share per depth", c.name);
+        check(reach_ok, what);
+        printf("%-52s %2d depths, %d at the last row, worst chi2 %.2f of its bound %s\n", c.name, tested, last_n, worst,
+               ok && reach_ok && bad == 0 ? "ok" : "FAIL");
+      }
     }
     printf("spec_sample_test: %d/%d passed\n", runs - fails, runs);
     return fails != 0;
