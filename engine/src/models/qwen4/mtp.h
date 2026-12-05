@@ -58,13 +58,15 @@ struct MtpHeadDrafter final : MtpDrafter {
     if (!m.mtp_head) { fprintf(stderr, "MTP: the model has no MTP head loaded\n"); exit(1); }
     return *m.mtp_head;
   }
-  // Qwen4-35B-A3B on the Mac: no drafts above this many decoders (MTP_MAX_DEC overrides). Every verify row routes to its
-  // own 8 of 256 experts and a Mac decode step is bound by the weights it reads, so 4 rows per sequence cost about the
-  // expert reads of 4 sequences: M5 Pro, UD-IQ4_XS, exact, quick64 8k: 1 agent 159.4 tok/s drafted vs ~68 plain, 8 agents
-  // 108.6 vs ~211 (results/mac-q4-mtp-2026-12-05).
-  static constexpr int kQ4MaxDec = 4;
+  // Qwen4-35B-A3B on the Mac: every verify row routes to its own 8 of 256 experts and a decode step is bound by the
+  // weights it reads, so what pays is at most ~8 verify rows a step: 3 drafts (4 rows) up to 2 decoders, 1 draft (2 rows)
+  // for 3-4, none above 4 (MTP_MAX_DEC and MTP_WIDE override). M5 Pro, UD-IQ4_XS, exact, quick64 8k, tok/s drafted vs
+  // plain: 1 agent 4 rows 165 vs 67; 2 agents 4 rows 178 vs 105; 4 agents 4 rows 82, 2 rows 258, plain 148; 8 agents
+  // 4 rows 111, 2 rows 163, plain 213 (results/mac-q4-mtp-2026-12-05).
+  static constexpr int kQ4MaxDec = 4, kQ4WideN = 2;
   MtpHeadDrafter(Gpu& g, Qwen35& m) : g(g), m(m), run(m), head(head_of(m)) {
     max_dec = knob::i(KN::MTP_MAX_DEC) >= 0 ? knob::i(KN::MTP_MAX_DEC) : m.cfg.qwen4_moe ? kQ4MaxDec : 0;
+    if (m.cfg.qwen4_moe && !knob::present(KN::MTP_WIDE)) { wide_n = kQ4WideN; wide_L = 2; }
     const int K = knob::i(KN::MTP_K);
     block = std::max(2, std::min(kMaxBlock, K + 1));
     H = m.cfg.hidden;

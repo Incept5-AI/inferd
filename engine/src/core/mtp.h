@@ -20,6 +20,8 @@ struct MtpDrafter : spec::Drafter {
   // Above this many decoders a step decodes MTP sequences without drafts (0: no limit). MTP_MAX_DEC, else the drafter's
   // default (GLM-5.3: a 2-row verify costs 1.58x a decode row at 8 sequences, 1.27x at one).
   int max_dec = 0;
+  // Above wide_n decoders a cycle verifies at most wide_L rows (wide_n < 0: the scheduler's MTP_WIDE rule, 3 rows).
+  int wide_n = -1, wide_L = 3;
   // Host views: [max_tokens] context rows' next tokens (host-filled before the step), and per slot the folded row's
   // argmax (the next cycle's first draft; read after the step).
   virtual int* next_rows() = 0;

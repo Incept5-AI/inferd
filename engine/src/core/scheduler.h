@@ -2586,7 +2586,10 @@ struct Scheduler {
     else if (d && L > 5 && !dc.tensor_units) L = 5;
     if (!dc.tensor_units) tuner.far_every = 4;
     for (auto [n, l] : spec_blocks) if (n_dec > n) L = l;
-    if (mtp && spec_blocks.empty() && mtp_wide > 0 && n_dec > mtp_wide) L = std::min(L, 3);
+    if (mtp && spec_blocks.empty()) {  // the drafter's own wide rule (Qwen4-35B-A3B: 2 rows above 2 decoders), else MTP_WIDE
+      const int wn = mtp->wide_n >= 0 ? mtp->wide_n : mtp_wide;
+      if (wn > 0 && n_dec > wn) L = std::min(L, mtp->wide_n >= 0 ? mtp->wide_L : 3);
+    }
     if (mtp) L = std::max(2, std::min(L, mtp->block));
     // Without SPEC_BLOCKS: drop to L-1 when that saves a 32-row W4A8 tile in every linear layer (a tile pass costs
     // ~13-17 ms; the last draft position ~13% of the accepted tokens). 8 agents: 40 -> 32 rows, 16: 80 -> 64.
