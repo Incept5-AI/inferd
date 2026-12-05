@@ -11,7 +11,12 @@
 //             bf16); ffn_gate_inp_shexp [H] -> mlp.shared_expert_gate [1, H]; ffn_{gate,up,down}_shexp ->
 //             mlp.shared_expert.*; ffn_{gate,up,down}_exps [E, N, K] -> mlp.switch_mlp.*; ple_{conv1d,key,value,
 //             norm_conv,norm_key,norm_query} -> ple.*; per_layer_token_embd [sum(rows_h), d] -> ple.ple_embedding.
-//             ngram_embedding.h [rows_h, d] split at ple.head_offsets; the MTP block (blk.<num_hidden_layers>) is not served
+//             ngram_embedding.h [rows_h, d] split at ple.head_offsets; the MTP block (blk.<num_hidden_layers>, the
+//             nextn_predict_layers block: a full-attention QSA layer whatever its index) -> mtp.layers.0.* with the trunk's
+//             names, nextn.eh_proj [H, 2H] -> mtp.fc_embedding (columns [0, H)) | mtp.fc_hidden (columns [H, 2H)),
+//             nextn.enorm / hnorm -> mtp.pre_fc_norm_embedding / hidden (stored + 1 like every norm: - 1 here, as Qwen's
+//             folders hold them and the MTP drafter applies 1 + w), nextn.hc_head_{norm,down,up} -> mtp.hyper_connection_
+//             mixer.* (mapping as spark-a7's Spark converter, conv_gguf_q4.py, 5 Dec 2026)
 //   V heads   the linear-attention V heads reordered grouped [k][r][d] -> tiled [r][k][d] by llama.cpp: inverted (as qwen35)
 //   A_log     stored as ssm_a = -exp(A_log): A_log = log(-a)
 //   norms     every *norm.weight but linear_attn.norm is stored + 1 (from HF's zero-centred gammas), which is exactly what
@@ -32,9 +37,10 @@
 namespace formats {
 
 struct GgufQwen4Source : TensorSource {
-  enum class Perm : uint8_t { None, VRowsQkv, VRows, VRows1, VCols, VConv, Conv, ALog, VVec, Row1 };
+  enum class Perm : uint8_t { None, VRowsQkv, VRows, VRows1, VCols, VConv, Conv, ALog, VVec, Row1, Cols, Minus1 };
   struct Part { int shard; std::string src; int64_t r0, nr; };  // rows [r0, r0 + nr) of a source tensor (nr < 0: all)
-  struct Map { std::vector<Part> parts; Perm perm; int bits; };  // parts concatenated along rows, then perm
+  struct Map { std::vector<Part> parts; Perm perm; int bits; int64_t c0 = 0; };  // parts concatenated along rows, then perm
+  // (Cols: columns [c0, c0 + the shape's K) of the one part; Minus1: every value - 1)
   std::vector<std::unique_ptr<GgufSource>> shards;
   std::map<std::string, Map> m;  // canonical name -> parts + transform + precision class (0: stays bf16)
   std::map<int, std::string> by_fd;
@@ -206,7 +212,7 @@ struct GgufQwen4Source : TensorSource {
     cfg.o["eos_token_id"] = tc.o["eos_token_id"];
 
     // ---- the tensor map
-    auto put = [&](const std::string& c, std::vector<Part> parts, Perm p, bool linear, std::vector<int64_t> shape = {}) {
+    auto put = [&](const std::string& c, std::vector<Part> parts, Perm p, bool linear, std::vector<int64_t> shape = {}, int64_t col0 = 0) {
       int64_t rows = 0, K = -1;
       uint32_t ty = gguf::F32;
       int cls = 0;
@@ -244,7 +250,7 @@ struct GgufQwen4Source : TensorSource {
       if (t.count(c)) bad(c + " mapped twice");
       t[c] = ti;
       by_fd[ti.fd] = c;
-      m[c] = {parts, p, linear ? cls : 0};
+      m[c] = {parts, p, linear ? cls : 0, col0};
       if (linear) census[std::string(gguf::type_info(ty).name) + " -> " + std::to_string(cls) + "-bit"].first++;
     };
     auto one = [](const std::string& s) { return std::vector<Part>{{-1, s, 0, -1}}; };
@@ -264,8 +270,9 @@ struct GgufQwen4Source : TensorSource {
     const int hl = (int)meta(a + "hyper_connection.low_rank"), hc = (int)meta(a + "hyper_connection.count");
     std::set<int> ple_layers;
     for (double l : meta_arr(a + "ple.layers")) ple_layers.insert((int)l);
-    for (int l = 0; l < layers; l++) {
-      const std::string b = "blk." + std::to_string(l) + ".", c = P + "layers." + std::to_string(l) + ".";
+    // one decoder block: the trunk's blk.l -> model.layers.l.*, or the MTP block blk.<layers> -> mtp.layers.0.* (attention:
+    // the MTP layer is a full-attention QSA layer, never Gated DeltaNet; no PLE)
+    auto block = [&](int l, const std::string& b, const std::string& c, bool attention) {
       for (auto [hcn, side] : {std::pair<std::string, std::string>{"attn_hyper_connection.", "attn"}, {"mlp_hyper_connection.", "ffn"}}) {
         put(c + hcn + "hc_norm.weight", one(b + "hc_" + side + "_norm.weight"), Perm::None, false);
         if (has(b + "hc_" + side + "_down_inject.weight")) put(c + hcn + "input_mix_weight_down.weight", one(b + "hc_" + side + "_down_inject.weight"), Perm::None, true);
@@ -273,7 +280,7 @@ struct GgufQwen4Source : TensorSource {
         put(c + hcn + "input_mix_weight_up.weight", one(b + "hc_" + side + "_up.weight"), Perm::None, true);
       }
       (void)hl; (void)hc;
-      if ((l + 1) % interval) {  // linear attention (Gated DeltaNet)
+      if (!attention) {  // linear attention (Gated DeltaNet)
         const std::string la = c + "linear_attn.";
         std::vector<Part> qkv, z, beta, alpha;
         merged(b + "attn_qkv_gate.weight", b + "attn_qkv.weight", b + "attn_gate.weight", (int64_t)2 * nk * dk + (int64_t)nv * dv,
@@ -326,6 +333,23 @@ struct GgufQwen4Source : TensorSource {
           put(pp + "ple_embedding.ngram_embedding." + std::to_string(h) + ".weight",
               rows_of("per_layer_token_embd.weight", (int64_t)ple_offs[h], (int64_t)ple_sizes[h]), Perm::None, true);
       }
+    };
+    for (int l = 0; l < layers; l++)
+      block(l, "blk." + std::to_string(l) + ".", P + "layers." + std::to_string(l) + ".", (l + 1) % interval == 0);
+    if (nextn == 1 && has("blk." + std::to_string(layers) + ".nextn.eh_proj.weight")) {  // the MTP head (MTP=1 drafts with it)
+      const std::string b = "blk." + std::to_string(layers) + ".", n = b + "nextn.";
+      block(-1, b, "mtp.layers.0.", true);
+      const TensorInfo& eh = src_info(n + "eh_proj.weight");
+      if (eh.shape.size() != 2 || eh.shape[1] != 2 * H) bad(n + "eh_proj.weight: expected [H, 2H]");
+      put("mtp.fc_embedding.weight", one(n + "eh_proj.weight"), Perm::Cols, true, {eh.shape[0], (int64_t)H}, 0);
+      put("mtp.fc_hidden.weight", one(n + "eh_proj.weight"), Perm::Cols, true, {eh.shape[0], (int64_t)H}, H);
+      put("mtp.pre_fc_norm_embedding.weight", one(n + "enorm.weight"), Perm::Minus1, false);
+      put("mtp.pre_fc_norm_hidden.weight", one(n + "hnorm.weight"), Perm::Minus1, false);
+      put("mtp.hyper_connection_mixer.hc_norm.weight", one(n + "hc_head_norm.weight"), Perm::None, false);
+      put("mtp.hyper_connection_mixer.input_mix_weight_down.weight", one(n + "hc_head_down.weight"), Perm::None, true);
+      put("mtp.hyper_connection_mixer.input_mix_weight_up.weight", one(n + "hc_head_up.weight"), Perm::None, true);
+      tc.o["mtp_num_hidden_layers"] = num(1);
+      cfg.o["text_config"] = tc;
     }
     {  // the precision classes taken (a GGUF's linears re-quantised to MLX affine group 64 at these widths)
       std::string line;
@@ -371,6 +395,23 @@ struct GgufQwen4Source : TensorSource {
     const auto& mp = m.at(by_fd.at(ti.fd));
     uint16_t* o = (uint16_t*)dst;
     const int64_t K = ti.shape.size() == 3 && mp.perm != Perm::VConv && mp.perm != Perm::Conv ? ti.shape[2] : ti.shape.size() >= 2 ? ti.shape[1] : ti.shape[0];
+    if (mp.perm == Perm::Cols || mp.perm == Perm::Minus1) {  // small tensors (the MTP head's eh_proj halves, its pre-fc norms)
+      const Part& pt = mp.parts.at(0);
+      const GgufSource& g = *shards[pt.shard];
+      const int64_t SK = g.t.at(pt.src).shape.back();
+      auto f = g.dequant_rows(pt.src, pt.r0, pt.nr);
+      if (mp.perm == Perm::Minus1) {
+        for (auto& x : f) x -= 1.0f;
+        to_bf16(f.data(), o, f.size());
+        return;
+      }
+      const int64_t rows = pt.nr, nc = ti.shape.back();
+      if (mp.c0 < 0 || mp.c0 + nc > SK) bad(pt.src + ": column range");
+      std::vector<float> y((size_t)rows * nc);
+      for (int64_t r = 0; r < rows; r++) memcpy(&y[(size_t)r * nc], &f[(size_t)r * SK + mp.c0], (size_t)nc * 4);
+      to_bf16(y.data(), o, y.size());
+      return;
+    }
     if (mp.perm == Perm::None || mp.perm == Perm::Row1 || mp.perm == Perm::Conv) {  // in row chunks: no whole-tensor fp32 copy
       size_t at = 0;
       for (auto& pt : mp.parts) {

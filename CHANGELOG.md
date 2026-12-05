@@ -15,6 +15,15 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 
 ### Added
 
+- **Mac, Qwen4-35B-A3B: drafting with the checkpoint's own MTP head, from Qwen's folders and from Unsloth's GGUFs.**
+  Qwen's `Qwen/Qwen4-35B-A3B` (bf16) and `-FP8` folders now keep their `mtp.*` head through the load-time conversion
+  (the same expert, block-inject and norm handling as the trunk), and a `qwen4exp` GGUF's MTP block (llama.cpp's
+  nextn layer, `blk.<num_hidden_layers>`) maps to the same names: `eh_proj` split back into `fc_embedding` |
+  `fc_hidden`, `enorm` / `hnorm` back to Qwen's zero-centred values, the `hc_head` mixer, and the block's attention,
+  indexer, shared expert and routed experts (mapping as the Spark converter's). The head drafts 3 tokens a cycle and
+  the target verifies every one. A conversion cache written without the head (a start with `MTP=0`, or 0.6.4) is
+  converted again once when a start drafts, in place, so a nearly full disk is not a problem; a start without
+  drafting reads the old entry as before. Recipe B (`--quant a4`) keeps `fc_embedding` / `fc_hidden` at 8 bits.
 - **Spark, Qwen4-35B-A3B: the MTP drafter from an Unsloth GGUF.** The GGUF converter now maps the file's MTP block
   (llama.cpp's nextn layer: `eh_proj` split back into `fc_embedding` | `fc_hidden`, `enorm` / `hnorm`, the `hc_head`
   mixer, and the block's attention, shared expert and routed experts) to Qwen's `mtp.*`, so `MODEL=q4 WEIGHTS=*.gguf`
@@ -39,6 +48,17 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
   of a 114 ms step.
 
 ### Changed
+
+- **Mac, Qwen4-35B-A3B: MTP drafting is on by default** whenever the checkpoint holds the head (Qwen's folders and
+  Unsloth's GGUFs do; `mlx-community/Qwen4-35B-A3B-4bit` does not, whatever its config says), in both presets. `MTP=0`
+  or `--draft none` turns it off. Above 4 decoding sequences (`MTP_MAX_DEC`) a step decodes without drafts: each MoE
+  verify row routes to its own experts and a Mac decode step is bound by the weights it reads, so drafting there costs
+  more than it saves, and those replies are byte-identical to `MTP=0`. A bit-changing default: with drafts, replies can
+  differ from 0.6.4's at near-ties, as with any batch-shape change (Qwen4's Mac decode is not row-invariant: the 0.6.4
+  release itself replies differently to the same prompt alone and batched). At each first divergence between drafted
+  and plain greedy replies the competing tokens were within the same logprob gaps (0 to 1 nat, the top token at 40-60%)
+  as the alone-vs-batched control with drafting off. Mac mini M5 Pro, UD-IQ4_XS, exact, quick64 8k, every answer
+  correct: 1 agent 165.0 / 162.6 tok/s drafted against 67.1 / 66.9 plain, 2 agents 174.7 against 105.1 / 105.6.
 
 - **Spark, Qwen4 (`q4n` / `q4`): three decode changes at 8 or more agents.** On the DGX Spark,
   `conc.py --mode followup` at 16k context (`fast` preset with MTP drafting, a fresh server per run, 3 runs per cell,

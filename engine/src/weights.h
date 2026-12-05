@@ -125,7 +125,8 @@ struct Checkpoint {
   }
   // Qwen4 recipe B (see open()): the 8-bit groups of results/q4-kl-2026-12-04/scripts/recipes.py, by canonical name.
   static int qwen4_recipe_b(const std::string& c) {
-    static const std::regex e8(R"(hyper_connection|self_attn\.(q_proj|k_proj|v_proj|o_proj)|linear_attn\.|shared_expert|\.ple\.(key_proj|value_proj)|embed_tokens|lm_head)");
+    // (+ the MTP head's fc_embedding / fc_hidden, 2 x 8 MiB at 8 bits: its draft quality, no change to the target's bytes)
+    static const std::regex e8(R"(hyper_connection|self_attn\.(q_proj|k_proj|v_proj|o_proj)|linear_attn\.|shared_expert|\.ple\.(key_proj|value_proj)|embed_tokens|lm_head|^mtp\.fc_)");
     return std::regex_search(c, e8) ? 8 : 4;
   }
   static std::string gguf_arch(const std::string& f) {
@@ -146,13 +147,25 @@ struct Checkpoint {
       json::Value man;
       try { man = json::parse(slurp(cd + "/inferd.json")); } catch (...) {}
       if (man["key"].type == json::Value::Str && man["key"].s == key) {
-        pf.c = nullptr;  // a cache hit converts nothing
-        auto h = std::make_unique<formats::SafetensorsSource>(cd);
+        auto h = std::make_unique<formats::SafetensorsSource>(cd);  // a cache hit converts nothing (pf.c cleared below)
         for (auto& u : man["unwritten"].a) h->t.erase(u.s);
-        utimes((cd + "/inferd.json").c_str(), nullptr);  // most recently used
-        h->note = "load: " + dir + " -> conversion cache hit " + cd + " (" + std::to_string(formats::ConvCache::dir_bytes(cd) >> 20) +
-                  " MiB, " + c->kind() + ")";
-        return h;
+        // A start with the MTP head (MTP=1 / DRAFT=mtp) needs mtp.*, which an entry written by a start without it lists
+        // unwritten (or, before 0.6.5, never held): convert again, and the entry is rewritten with them.
+        const char* dr = knob::raw(KN::DRAFT);
+        const bool want_mtp = knob::on(KN::MTP) || (dr && std::string(dr) == "mtp");
+        auto has_mtp = [](const auto& tm) {
+          auto it = tm.lower_bound("mtp.");
+          return it != tm.end() && it->first.rfind("mtp.", 0) == 0;
+        };
+        if (want_mtp && has_mtp(c->t) && !has_mtp(h->t)) {
+          fprintf(stderr, "load: conversion cache %s has no MTP head: converting again to add it\n", cd.c_str());
+        } else {
+          pf.c = nullptr;
+          utimes((cd + "/inferd.json").c_str(), nullptr);  // most recently used
+          h->note = "load: " + dir + " -> conversion cache hit " + cd + " (" + std::to_string(formats::ConvCache::dir_bytes(cd) >> 20) +
+                    " MiB, " + c->kind() + ")";
+          return h;
+        }
       }
     }
     size_t all = 0, conv = 0;

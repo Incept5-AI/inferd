@@ -200,7 +200,7 @@ metal_budget() {
 #   scratch: rows = max(step, Flash-Next's 8192-row prefill step) + 16 N; dense Qwen3.5 0.1 + rows x hidden x 130 B,
 #     MoE (35B-A3B) and Gemma / Glimmer (not fitted) 0.1 / 1.0 + rows x hidden x 300 B, Flash-Next 8.8 + 0.0065 N,
 #     GLM-5.3 6.0 + 0.02 N
-#   drafter: Flash-Next MTP 12.0 + 0.032 N; DFlash2 1.6 + 0.0204 (N + S) + 0.028 N (rings and verify tapes); GLM_MTP 0.5
+#   drafter: Flash-Next MTP 12.0 + 0.032 N; Qwen4-35B-A3B MTP 2.2 + 0.01 N (M5 Pro, 9 agents: 2.3); DFlash2 1.6 + 0.0204 (N + S) + 0.028 N (rings and verify tapes); GLM_MTP 0.5
 mem_parts() {  # N S -> MP_W MP_SCR MP_STATE MP_DRAFT (GiB)
   local -i n=$1 s=$2 rows=$(( (STEP > MP_PF ? STEP : MP_PF) + 16 * $1 ))
   typeset -gF MP_W MP_SCR MP_STATE MP_DRAFT
@@ -214,7 +214,8 @@ mem_parts() {  # N S -> MP_W MP_SCR MP_STATE MP_DRAFT (GiB)
   esac
   MP_STATE=$(( (n + s) * MEM_SLOT / 1073741824.0 ))
   MP_DRAFT=0
-  if [[ $MEM_FAM == qwen4 ]] && (( MP_MTP )); then MP_DRAFT=$(( 12.0 + 0.032 * n ))
+  if [[ $MEM_FAM == qwen4 ]] && (( MP_MTP )) && (( ${Q4MOE:-0} )); then MP_DRAFT=$(( 2.2 + 0.01 * n ))  # Qwen4-35B-A3B's head
+  elif [[ $MEM_FAM == qwen4 ]] && (( MP_MTP )); then MP_DRAFT=$(( 12.0 + 0.032 * n ))
   elif [[ -n ${DRAFT:-} ]]; then MP_DRAFT=$(( 1.6 + 0.0204 * (n + s) + 0.028 * n ))
   elif [[ $MEM_FAM == glm && -n ${GLM_MTP:-} ]]; then MP_DRAFT=0.5
   fi
@@ -466,6 +467,16 @@ elif [[ ${1:-} == start ]]; then
   # byte-identical logits at 256 / 1,024 / 2,048). One snapshot slot per agent (two cost 64 agents their KV on 64 GB).
   # A Qwen4 GGUF (qwen4exp) gets the same defaults; the engine reads its multipliers from the GGUF's metadata.
   if [[ $GGUF_ARCH == qwen4exp ]] || { [[ -n ${MODEL:-} && -f $MODEL/config.json ]] && grep -q -E '"model_type": *"qwen4_moe' $MODEL/config.json; }; then
+    Q4MOE=1
+    # Its MTP head, when the checkpoint holds one (config.json alone does not say: mlx-community's 4-bit keeps
+    # mtp_num_hidden_layers 1 and drops the tensors): Qwen's folders (mtp.* in the index), a GGUF with the nextn block.
+    Q4HEAD=0
+    if (( GGUF )); then [[ $(head -c 16777216 -- "$MODEL" | LC_ALL=C grep -a -c 'nextn\.eh_proj') != 0 ]] && Q4HEAD=1
+    else grep -q '"mtp\.fc_embedding' $MODEL/model.safetensors.index.json 2>/dev/null && Q4HEAD=1; fi
+    # Drafting with it is the default (user, 5 Dec 2026), in every preset; MTP=0 or --draft none turns it off. The engine
+    # stops drafting above MTP_MAX_DEC decoders (Qwen4 default in models/qwen4/mtp.h), where MoE verify rows cost more
+    # than they save: there replies are byte-identical to MTP=0.
+    (( Q4HEAD )) && [[ ${o_draft:-} != none ]] && MTP=${MTP:-1}
     [[ $GGUF_ARCH == qwen4exp || -f $MODEL/inferd-ple-multipliers.safetensors ]] || grep -q layer_multipliers $MODEL/model.safetensors.index.json 2>/dev/null ||
       need "$MODEL lacks the n-gram layer multipliers (mlx-lm conversions drop them): run python3 tools/qwen4_ple_multipliers.py $MODEL"
     if (( RAM_GB < 128 )); then
@@ -485,7 +496,7 @@ elif [[ ${1:-} == start ]]; then
   (( STEP == 512 )) && [[ ${INFERD_PRESET:-} == ane ]] && STEP=1024
   if [[ $o_draft == none ]]; then
     DRAFT=
-    (( ${MI_MTP:-0} )) && MTP=0
+    (( ${MI_MTP:-0} || ${Q4MOE:-0} )) && MTP=0
   elif [[ -n $o_draft ]]; then
     DRAFT=$o_draft
   elif [[ -z ${DRAFT:-} && -n $MNAME && -n ${MI_DRAFT_DIR:-} ]]; then

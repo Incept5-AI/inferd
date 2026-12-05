@@ -326,7 +326,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `DRAFT_ATTN_MMA` | bit-changing? | qwen dense (dflash2) | 1 | 1 | 1 | 1 | drafter attention on simdgroup matrices |
 | `DRAFT_ATTN_MMA16` | bit-changing? | qwen dense (dflash2) | 1* | 1* | 1* | 1* | drafter attention for 16-row blocks on simdgroup matrices (8 simdgroups; drafts only) [default: on (22 Nov: drafter block M5 Pro 13.1 -> 11.0 ms, M6 18.7 -> 15.0; tokens per cycle unchanged)] |
 | `MTP_K` | bit-changing? | flash-next, glm53 | 3 | 3 | 3 | 3 | MTP drafts per cycle |
-| `MTP_MAX_DEC` | bit-changing? | flash-next, glm53 | -1* | -1* | -1* | -1* | MTP: above this many decoding sequences, decode without drafts (0 = no limit) [default: -1: the drafter's default (GLM-5.3 4, else 0)] |
+| `MTP_MAX_DEC` | bit-changing? | flash-next, glm53 | -1* | -1* | -1* | -1* | MTP: above this many decoding sequences, decode without drafts (0 = no limit) [default: -1: the drafter's default (GLM-5.3 4, Qwen4-35B-A3B 4, else 0)] |
 | `MTP_WIDE` | bit-changing? | flash-next, glm53 | 96 | 96 | 96 | 96 | above this many decoders Flash-Next verifies 3 rows |
 | `SPEC_AUTO` | bit-changing? | qwen dense (dflash2) | 1 | 1 | 1 | 1 | self-tuning draft block per load regime |
 | `SPEC_TUNE` | bit-changing? | qwen dense (dflash2) | 0 | 0 | 0 | 0 | SPEC_AUTO's block tuner: 0 = auto by machine (the default since 28 Nov, user decision; the start-up line prints the resolved mode) (q27-gap3 26 Nov): 3 with SPEC_TUNE_WIDE and SPEC_TUNE_WIDE_Q 0.9 (unless set) for a dense DFlash2 target on a NAX GPU of at most 40 cores (M5 Pro 8 x 16k +5.0% over mod... |

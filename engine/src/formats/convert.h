@@ -125,7 +125,11 @@ struct ConvCache {
     if (used + need > quota) { *why = "over the LOAD_CACHE_GIB quota"; return false; }
     struct statfs fs;
     if (statfs(root.c_str(), &fs) != 0) { *why = std::string("statfs: ") + strerror(errno); return false; }
-    const uint64_t avail = (uint64_t)fs.f_bavail * fs.f_bsize;
+    // The entry being rewritten (`keep`: same key; cache_begin removes it next) frees its own space: an MTP start that
+    // adds the head to a full-size entry on a nearly full disk (a 32 GB Mac maps its n-gram table from this cache).
+    struct stat kst;
+    const std::string kd = root + "/" + keep;
+    const uint64_t avail = (uint64_t)fs.f_bavail * fs.f_bsize + (stat(kd.c_str(), &kst) == 0 ? dir_bytes(kd) : 0);
     if (avail < need + (8ull << 30)) {
       char b[128];
       snprintf(b, sizeof b, "%.1f GiB free on the cache volume, %.1f needed + 8 spare", avail / 1073741824.0, need / 1073741824.0);
@@ -259,7 +263,10 @@ struct ConvertedSource : TensorSource {
       size_t mx = 0;
       for (auto& [b, n] : by) if (n > mx) { mx = n; best = b; }
       bits = best > 0 ? best : 4;
-      for (auto& [p, b] : pbits) mix_sig += p + ":" + std::to_string(b) + ";";
+      // (the MTP head's prefixes left out: a start without MTP reads the same entry as before 0.6.5, and a start with
+      // MTP converts again when the entry lacks them; weights.h finish_conv)
+      for (auto& [p, b] : pbits)
+        if (p.rfind("mtp.", 0) != 0) mix_sig += p + ":" + std::to_string(b) + ";";
     }
     if (bits) {
       json::Value q;

@@ -58,7 +58,13 @@ struct MtpHeadDrafter final : MtpDrafter {
     if (!m.mtp_head) { fprintf(stderr, "MTP: the model has no MTP head loaded\n"); exit(1); }
     return *m.mtp_head;
   }
+  // Qwen4-35B-A3B on the Mac: no drafts above this many decoders (MTP_MAX_DEC overrides). Every verify row routes to its
+  // own 8 of 256 experts and a Mac decode step is bound by the weights it reads, so 4 rows per sequence cost about the
+  // expert reads of 4 sequences: M5 Pro, UD-IQ4_XS, exact, quick64 8k: 1 agent 159.4 tok/s drafted vs ~68 plain, 8 agents
+  // 108.6 vs ~211 (results/mac-q4-mtp-2026-12-05).
+  static constexpr int kQ4MaxDec = 4;
   MtpHeadDrafter(Gpu& g, Qwen35& m) : g(g), m(m), run(m), head(head_of(m)) {
+    max_dec = knob::i(KN::MTP_MAX_DEC) >= 0 ? knob::i(KN::MTP_MAX_DEC) : m.cfg.qwen4_moe ? kQ4MaxDec : 0;
     const int K = knob::i(KN::MTP_K);
     block = std::max(2, std::min(kMaxBlock, K + 1));
     H = m.cfg.hidden;

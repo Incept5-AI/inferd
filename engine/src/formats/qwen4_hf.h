@@ -5,7 +5,10 @@
 // ConvertedSource on top (Sanitize::hf_qwen4: the 1 + w norm folds, conv1d shape, affine quantisation at load, router
 // kept bf16) then gives the bytes `mlx_lm.convert(q_bits, q_group_size=64)` of the same checkpoint writes.
 // What sanitize does, and where it is done here:
-//   - prefixes model.language_model. -> model.; lm_head. kept; mtp.*, model.visual.* not served (dropped)
+//   - prefixes model.language_model. -> model.; lm_head. kept; model.visual.* not served (dropped); mtp.* (the MTP head:
+//     fc_embedding / fc_hidden, pre_fc norms, one MoE + QSA attention layer, its own mixer) kept under mtp.*, through
+//     the same expert / inject / norm handling as the trunk (pre_fc_norm_* are not in the fold list: stored w, as the
+//     MTP drafter reads them). A start without MTP never reads them (the conversion cache lists them unwritten: weights.h)
 //   - n-gram constants: layer_multipliers kept (the engine reads it); ngram_heads_offsets / vocab_sizes read to split
 //     the table, then dropped (the engine rebuilds them from the config)
 //   - FP8 experts: from_fp8 (e4m3fn) -> bf16, x weight_scale_inv per 128 x 128 block in fp32, -> bf16 (RNE)
@@ -90,7 +93,7 @@ struct Qwen4HfSource : TensorSource {
     std::map<std::string, std::map<int, std::string>> shards;                            // table prefix -> i -> key
     std::map<std::string, std::pair<std::string, std::string>> inject;                   // down canonical -> (down key, inject key)
     for (auto& [k, ti] : T) {
-      if (k.rfind("mtp.", 0) == 0 || k.rfind("model.mtp.", 0) == 0 || k.rfind("model.visual.", 0) == 0) continue;
+      if (k.rfind("model.visual.", 0) == 0) continue;
       if (ends(k, ".weight_scale_inv") || ends(k, "ngram_embedding.weight_scale")) continue;  // read with their weights
       if (ends(k, "ple_embedding.ngram_heads_offsets") || ends(k, "ple_embedding.ngram_heads_vocab_sizes")) continue;
       std::smatch m;
