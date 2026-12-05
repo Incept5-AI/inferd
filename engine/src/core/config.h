@@ -464,6 +464,7 @@ constexpr double kBig = 1e18;
   X(COPY_CHECK, Perf, None, Atoi, 1, "", -kBig, kBig, "context-copy: check drafts against d1") \
   X(COPY_TRUST, Perf, None, Atoi, 1 << 30, "", -kBig, kBig, "context-copy: match length to use without d1") \
   X(COPY_NG, Perf, None, Atoi, 3, "", -kBig, kBig, "context-copy n-gram") \
+  X(COPY_SAMPLED, Perf, None, Flag, 0, "", 0, 1, "context-copy chains for sampled sequences too (temperature > 0; docs/EXPERIMENTS.md, Context-copy chains for sampled requests, 4 Dec 2026). The sampled verify (spec_accept_s) is unchanged: it accepts any draft with the target's p(d), else samples p without d, which draws from the row's p. That p now comes from a longer verify block, so it moves by rounding as it does between other block lengths (MTP_K, greedy copy chains), and the tokens a given seed draws change. 0 = copy chains for greedy sequences only") \
   X(COPY_COST, Perf, None, Str, 0, "", -kBig, kBig, "context-copy cost table rows:ms,..") \
   X(PREFILL_SHORT, Perf, None, Atoi, 2048, "", -kBig, kBig, "prompts up to this many tokens prefill first") \
   X(PREFILL_PRIO, Perf, None, Atoi, 0, "max_running", -kBig, kBig, "decoders below which prefill takes priority") \

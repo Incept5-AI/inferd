@@ -1,6 +1,6 @@
 # inferd knobs
 
-Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 667 knobs: 67 same-bits, 123 bit-changing, 237 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 105 experimental, 135 tooling.
+Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 668 knobs: 67 same-bits, 123 bit-changing, 238 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 105 experimental, 135 tooling.
 
 Values are those after the preset layer and before any model rule; `*` = the default has a model / machine / launch rule (see the doc). `--knobs` (or `INFERD_KNOBS=1`) prints the same table from a binary; `--print-config` prints the values a loaded server resolved.
 
@@ -150,7 +150,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `X1_LOOK` | bit-changing | all | 0 | 0 | 0 | 0 | StepPipeline (refactor X1, stage 3; needs X1_PICK=1 and no drafter): while every running request decodes greedily with no grammar, logit processing or logprobs and nothing waits, step n+1 (tokens fed from step n's picks on the GPU) is recorded and submitted before step n's picks are read. Drains (wa... |
 | `HY4_CLASS` | bit-changing | hy4 | 1 | 1 | 1 | 1 | hy4_server: no mixed steps (a decode step never shares a step with a prefill chunk, IDEAS #76: batch-invariant replies); 0 = mixed steps. Read in tools/hy4_server.mm |
 
-## perf (262)
+## perf (263)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -351,6 +351,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `COPY_CHECK` | bit-changing? | qwen dense (dflash2) | 1 | 1 | 1 | 1 | context-copy: check drafts against d1 |
 | `COPY_TRUST` | bit-changing? | qwen dense (dflash2) | 1073741824 | 1073741824 | 1073741824 | 1073741824 | context-copy: match length to use without d1 |
 | `COPY_NG` | bit-changing? | qwen dense (dflash2) | 3 | 3 | 3 | 3 | context-copy n-gram |
+| `COPY_SAMPLED` | bit-changing? | qwen dense (dflash2) | 0 | 0 | 0 | 0 | context-copy chains for sampled sequences too (temperature > 0; docs/EXPERIMENTS.md, Context-copy chains for sampled requests, 4 Dec 2026). The sampled verify (spec_accept_s) is unchanged: it accepts any draft with the target's p(d), else samples p without d, which draws from the row's p. That p now... |
 | `COPY_COST` | bit-changing? | qwen dense (dflash2) | - | - | - | - | context-copy cost table rows:ms,.. |
 | `PREFILL_SHORT` | bit-changing? | all | 2048 | 2048 | 2048 | 2048 | prompts up to this many tokens prefill first |
 | `PREFILL_PRIO` | bit-changing? | all | 0* | 0* | 0* | 0* | decoders below which prefill takes priority [default: max_running] |
