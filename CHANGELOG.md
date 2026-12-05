@@ -15,6 +15,14 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 
 ### Added
 
+- **Spark, Qwen4-35B-A3B: the MTP drafter from an Unsloth GGUF.** The GGUF converter now maps the file's MTP block
+  (llama.cpp's nextn layer: `eh_proj` split back into `fc_embedding` | `fc_hidden`, `enorm` / `hnorm`, the `hc_head`
+  mixer, and the block's attention, shared expert and routed experts) to Qwen's `mtp.*`, so `MODEL=q4 WEIGHTS=*.gguf`
+  drafts as the official FP8 does. UD-Q4_K_M: every MTP tensor within its GGUF type's rounding of Qwen's FP8 release
+  (norms, router and indexer exact), the rest of the conversion byte-identical to before, drafting lossless against plain
+  greedy with 3.35 tokens per cycle (the official FP8: 3.35). DGX Spark, fast preset, 16k agent follow-ups at 1 / 16 /
+  32 / 64 agents: 79 / 435 / 643 / 872 tok/s, against 46 / 274 / 374 / 538 without the drafter. Converted folders made
+  before this have no MTP block: delete the folder in `~/.cache/inferd` to convert again.
 - **`COPY_SAMPLED=1` (opt-in): context-copy chains for sampled requests.** Copy chains were proposed for greedy
   sequences only; with the knob they are proposed for sequences with temperature > 0 as well, each verified by the
   existing sampled accept/resample rule. Probabilities move by rounding, as they do between other verify block

@@ -5,7 +5,8 @@ one) converted once into the layout of Qwen's official FP8 release (Qwen/Qwen4-3
   dense linears, norms, routers, hyper-connections, GDN / attention / PLE parameters: dequantised exactly (gguf-py) to BF16
   routed experts: dequantised, then e4m3 with fp32 128x128 block scales (weight = q * weight_scale_inv), per expert
   n-gram table (per_layer_token_embd, 16 heads at ple.head_offsets): e4m3 with one global bf16 scale, 128 shards
-  MTP block: not converted (no drafter for a GGUF start); vision: none (a GGUF is text only)
+  MTP block (blk.<layers>, nextn): to Qwen's mtp.* (eh_proj split back into fc_embedding | fc_hidden), so MODEL=q4 drafts
+  with it as with the official FP8 (5 Dec 2026); vision: Unsloth's mmproj when it sits beside the model
   front end: config.json, generation_config.json and tokenizer-compat/ from the GGUF itself (tools/gguf_view.py)
 
 Undoes llama.cpp's conversion (conversion/qwen4exp.py at upstream 7a7142b20, as the Mac loader's formats/gguf_qwen4.h does):
@@ -106,18 +107,28 @@ def norm_shift():
 
 
 def conv_layer(args):
-    l, out, geo = args
+    l, out, geo = args[:3]
+    mtp = len(args) > 3 and args[3]  # the MTP block: a full-attention layer written as mtp.layers.0 plus the nextn head
     from safetensors.torch import save_file
     nk, nv, dk, dv, interval, ple_layers, sh = geo
-    b, c = f"blk.{l}.", f"{P}layers.{l}."
+    b, c = f"blk.{l}.", ("mtp.layers.0." if mtp else f"{P}layers.{l}.")
     T = {}
+    if mtp:  # llama.cpp: eh_proj = [fc_embedding | fc_hidden] along the input dim; enorm / hnorm = pre_fc_norm_* (+1)
+        eh = deq(b + "nextn.eh_proj.weight"); H = eh.shape[1] // 2
+        T["mtp.fc_embedding.weight"] = bf16(eh[:, :H])
+        T["mtp.fc_hidden.weight"] = bf16(eh[:, H:])
+        T["mtp.pre_fc_norm_embedding.weight"] = bf16(deq(b + "nextn.enorm.weight") - sh)
+        T["mtp.pre_fc_norm_hidden.weight"] = bf16(deq(b + "nextn.hnorm.weight") - sh)
+        T["mtp.hyper_connection_mixer.hc_norm.weight"] = bf16(deq(b + "nextn.hc_head_norm.weight") - sh)
+        T["mtp.hyper_connection_mixer.input_mix_weight_down.weight"] = bf16(deq(b + "nextn.hc_head_down.weight"))
+        T["mtp.hyper_connection_mixer.input_mix_weight_up.weight"] = bf16(deq(b + "nextn.hc_head_up.weight"))
     for hcn, side in (("attn_hyper_connection.", "attn"), ("mlp_hyper_connection.", "ffn")):
         T[c + hcn + "hc_norm.weight"] = bf16(deq(b + f"hc_{side}_norm.weight") - sh)
         di = deq(b + f"hc_{side}_down_inject.weight")  # [down 256 ; inject 4] x 8192
         T[c + hcn + "input_mix_weight_down.weight"] = bf16(di[:-4])
         T[c + hcn + "block_inject_weight.weight"] = bf16(di[-4:])
         T[c + hcn + "input_mix_weight_up.weight"] = bf16(deq(b + f"hc_{side}_up.weight"))
-    if (l + 1) % interval:  # Gated DeltaNet
+    if not mtp and (l + 1) % interval:  # Gated DeltaNet
         la = c + "linear_attn."
         qg = deq(b + "attn_qkv_gate.weight")
         nqkv = 2 * nk * dk + nv * dv
@@ -154,14 +165,14 @@ def conv_layer(args):
         for e in range(q.shape[0]):
             T[m + f"experts.{e}.{pj}_proj.weight"] = q[e].clone()
             T[m + f"experts.{e}.{pj}_proj.weight_scale_inv"] = s[e].clone()
-    if l in ple_layers:
+    if not mtp and l in ple_layers:
         pp = c + "ple."
         T[pp + "conv1d.weight"] = bf16(deq(b + "ple_conv1d.weight")[:, None, :])
         T[pp + "key_proj.weight"] = bf16(deq(b + "ple_key.weight"))
         T[pp + "value_proj.weight"] = bf16(deq(b + "ple_value.weight"))
         for n in ("norm_conv", "norm_key", "norm_query"):
             T[pp + n + ".weight"] = bf16(deq(b + f"ple_{n}.weight") - sh)
-    f = f"model-layer{l:02d}.safetensors"
+    f = "model-mtp.safetensors" if mtp else f"model-layer{l:02d}.safetensors"
     save_file(T, os.path.join(out, f))
     return {k: f for k in T}
 
@@ -218,6 +229,11 @@ def main():
         for i, d in enumerate(ex.map(conv_layer, [(l, a.out, geo) for l in range(layers)])):
             wm.update(d)
             print(f"  layer {i} done ({time.time() - t0:.0f} s)", flush=True)
+        if nextn >= 1 and f"blk.{layers}.nextn.eh_proj.weight" in G["t"]:
+            wm.update(ex.submit(conv_layer, (layers, a.out, geo, True)).result())
+            print(f"  MTP block done ({time.time() - t0:.0f} s)", flush=True)
+        else:
+            print("  no MTP block in this GGUF: no drafter", flush=True)
     # embeddings, lm_head, final hyper-connection mixer, PLE metadata tensors
     import torch
     from safetensors.torch import save_file
