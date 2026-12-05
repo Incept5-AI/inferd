@@ -1,6 +1,6 @@
 # Model revisions
 
-`install.sh --model <name>` and `run.sh start --model <name>` know four named models (`engine/tools/models.zsh`).
+`install.sh --model <name>` and `run.sh start --model <name>` know four named models and, since 0.7.1, one drafter-only name (`engine/tools/models.zsh`).
 Since 0.5.1, `install.sh` downloads each name at the revision below and a named start prefers that snapshot in the
 Hugging Face cache (`INFERD_UNPINNED=1` takes the repository's current `main`). In 0.5.0 a download took the current
 `main`, so a later upload by the publisher changed what you got. The revisions are what each name resolved to on
@@ -14,6 +14,7 @@ Hugging Face cache (`INFERD_UNPINNED=1` takes the repository's current `main`). 
 | drafter for `27b`, `27b-8bit` | [incoai/Qwen3.8-27B-DFlash2](https://huggingface.co/incoai/Qwen3.8-27B-DFlash2) | `015e795645c74b1a0eeef3b570031fb62e769bc5` | 17 Sep 2026: model card only |
 | `inkling` (0.5.2) | [thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) | `c9d028302cd0f035fdf8e7e91f089a4ce94d2195` | `main` on 29 Nov 2026 (every Inkling result since 22 Nov used this revision) |
 | drafter for `inkling` (0.5.2) | [incoai/Inkling-2-Mini-DFlash2](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2) | `4f9088ea66c21f2b99ed657d1941c306b03e84d2` | `main` on 29 Nov 2026 (Apache-2.0) |
+| `q4-dflash` (0.7.1), a drafter only: `--draft q4-dflash` beside a Qwen4-35B-A3B folder or GGUF | [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) | `cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7` | `main` on 5 Dec 2026 (Apache-2.0; one BF16 `model.safetensors`, 790 MB, sha256 `50dd263e…`) |
 
 Equivalent builds that a named start accepts when it finds them on disk (it never downloads them; `--exact` refuses
 them):

@@ -23,6 +23,18 @@
 # ~170 GiB (docs/FEATURES.md: Mac Studio only). z-lab/Qwen3.8-27B-DFlash2 is byte-identical to the incoai drafter (same
 # sha256 for model.safetensors and the same config.json).
 INFERD_MODEL_NAMES=(27b 27b-8bit flash-next inkling)
+# Drafter-only names (0.7.1): `run.sh start --draft <name>` and `install.sh --model <name>` find or download just the
+# drafter, for a target given by folder or GGUF. q4-dflash: RadixArk's DFlash2 drafter for Qwen4-35B-A3B (the source of
+# the FITQ / TensorFold build; one BF16 model.safetensors, 790 MB).
+INFERD_DRAFT_NAMES=(q4-dflash)
+draft_info() {  # NAME: sets MI_DRAFT_* (not MI_*), returns 1 for a name it does not know
+  case $1 in
+    q4-dflash) MI_DRAFT_REPO=RadixArk/Qwen4-35B-A3B-Dflash2 MI_DRAFT_DIR=RadixArk-Qwen4-35B-A3B-Dflash2
+               MI_DRAFT_REV=cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7
+               MI_DRAFT_FACTS="DFlash2DraftModel 5 2048 - -" MI_DRAFT_EQUIV=() ;;
+    *) return 1 ;;
+  esac
+}
 model_info() {
   # Revisions: Hugging Face `main` on 29 Nov 2026 (docs/MODEL-REVISIONS.md). install.sh downloads exactly these;
   # INFERD_UNPINNED=1 takes the repo's current main instead.
@@ -288,6 +300,12 @@ model_find() {  # model|draft
 # models_list: what model_find finds for every name (install.sh --list, run.sh models)
 models_list() {
   local n role n_ok=0 note
+  for n in $INFERD_DRAFT_NAMES; do  # drafter-only names
+    draft_info $n
+    if model_find draft; then print -r -- "$n (drafter): $FOUND"; print -r -- "    ($FOUND_WHY)"
+    else print -r -- "$n (drafter): not found ($MI_DRAFT_REPO)"
+    fi
+  done
   for n in $INFERD_MODEL_NAMES; do
     model_info $n
     for role in model draft; do

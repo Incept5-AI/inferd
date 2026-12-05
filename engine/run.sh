@@ -203,7 +203,8 @@ metal_budget() {
 #   scratch: rows = max(step, Flash-Next's 8192-row prefill step) + 16 N; dense Qwen3.5 0.1 + rows x hidden x 130 B,
 #     MoE (35B-A3B) and Gemma / Glimmer (not fitted) 0.1 / 1.0 + rows x hidden x 300 B, Flash-Next 8.8 + 0.0065 N,
 #     GLM-5.3 6.0 + 0.02 N
-#   drafter: Flash-Next MTP 12.0 + 0.032 N; Qwen4-35B-A3B MTP 2.2 + 0.01 N (M5 Pro, 9 agents: 2.3); DFlash2 1.6 + 0.0204 (N + S) + 0.028 N (rings and verify tapes); GLM_MTP 0.5
+#   drafter: Flash-Next MTP 12.0 + 0.032 N; Qwen4-35B-A3B MTP 2.2 + 0.01 N (M5 Pro, 9 agents: 2.3); Qwen4-35B-A3B + DFlash2
+#     0.55 + 0.0064 (N + S) + 0.0014 x verify rows; DFlash2 (dense targets) 1.6 + 0.0204 (N + S) + 0.028 N (rings and verify tapes); GLM_MTP 0.5
 mem_parts() {  # N S -> MP_W MP_SCR MP_STATE MP_DRAFT (GiB)
   local -i n=$1 s=$2 rows=$(( (STEP > MP_PF ? STEP : MP_PF) + 16 * $1 ))
   typeset -gF MP_W MP_SCR MP_STATE MP_DRAFT
@@ -219,6 +220,11 @@ mem_parts() {  # N S -> MP_W MP_SCR MP_STATE MP_DRAFT (GiB)
   MP_DRAFT=0
   if [[ $MEM_FAM == qwen4 ]] && (( MP_MTP )) && (( ${Q4MOE:-0} )); then MP_DRAFT=$(( 2.2 + 0.01 * n ))  # Qwen4-35B-A3B's head
   elif [[ $MEM_FAM == qwen4 ]] && (( MP_MTP )); then MP_DRAFT=$(( 12.0 + 0.032 * n ))
+  elif [[ $MEM_FAM == qwen4 && -n ${DRAFT:-} ]] && (( ${Q4MOE:-0} )); then  # Qwen4-35B-A3B + a DFlash2 drafter (RadixArk's):
+    # its rings 0.44 + 0.0064 GiB a slot (0.47 at 4 slots, 0.56 at 18) and verify scratch 0.107 + 0.0014 GiB a row
+    # (0.13 at 16 rows, 0.21 at 72), up to 8 rows a decoder (the M6's start lines: 0.5 GiB at 2 agents, 0.7 at 8)
+    local -i vr=$(( 8 * n > 128 ? 128 : 8 * n ))
+    MP_DRAFT=$(( 0.44 + 0.0064 * (n + s) + 0.107 + 0.0014 * vr ))
   elif [[ -n ${DRAFT:-} ]]; then MP_DRAFT=$(( 1.6 + 0.0204 * (n + s) + 0.028 * n ))
   elif [[ $MEM_FAM == glm && -n ${GLM_MTP:-} ]]; then MP_DRAFT=0.5
   fi
@@ -423,6 +429,7 @@ elif [[ ${1:-} == start ]]; then
     esac
     shift 2
   done
+  o_draft_name=; [[ -n $o_draft && $o_draft != */* && $o_draft != none ]] && o_draft_name=$o_draft  # maybe a drafter name
   for v in o_model o_draft o_spill o_tok; do  # ~ (unexpanded after --opt=) and relative paths are the caller's
     [[ ${(P)v} == '~'/* ]] && typeset $v="$HOME/${${(P)v}#'~'/}"
     [[ $v != o_model && ${(P)v} != (|none|off|/*) ]] && typeset $v="${${:-$ORIG_PWD/${(P)v}}:a}"
@@ -441,7 +448,7 @@ elif [[ ${1:-} == start ]]; then
   elif [[ -n $o_model ]]; then
     [[ $o_model == /* || ! -e $ORIG_PWD/$o_model ]] || o_model=${${:-$ORIG_PWD/$o_model}:a}
     [[ $o_model == /* ]] ||
-      die "start: unknown model '$o_model': use ${(j:, :)INFERD_MODEL_NAMES} or a checkpoint directory"
+      die "start: unknown model '$o_model': use ${(j:, :)INFERD_MODEL_NAMES} or a checkpoint directory$( (( ${INFERD_DRAFT_NAMES[(Ie)$o_model]} )) && print -r -- " ($o_model is a drafter: --draft $o_model)")"
     MODEL=$o_model
   elif [[ -z ${MODEL:-} ]]; then
     die "start needs --model (${(j:, :)INFERD_MODEL_NAMES} or a checkpoint directory)"
@@ -504,6 +511,10 @@ elif [[ ${1:-} == start ]]; then
   if [[ $o_draft == none ]]; then
     DRAFT=
     (( ${MI_MTP:-0} || ${Q4MOE:-0} )) && MTP=0
+  elif [[ -n $o_draft_name && ! -e $o_draft ]] && draft_info $o_draft_name; then  # --draft q4-dflash: a drafter name
+    if model_find draft; then DRAFT=$FOUND dwhy=$FOUND_WHY; else DRAFT=$MROOT/$MI_DRAFT_DIR; fi
+    notes
+    [[ -d $DRAFT ]] || need "no complete copy of the drafter $MI_DRAFT_REPO in INFERD_MODELS ($MROOT), the Hugging Face cache or LM Studio: run ./install.sh --model $o_draft_name"
   elif [[ -n $o_draft ]]; then
     DRAFT=$o_draft
   elif [[ -z ${DRAFT:-} && -n $MNAME && -n ${MI_DRAFT_DIR:-} ]]; then

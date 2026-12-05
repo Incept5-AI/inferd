@@ -55,7 +55,7 @@ if (( LIST )); then
   exit 0
 fi
 for m in $models; do
-  model_info $m || die "unknown model '$m': use ${(j:, :)INFERD_MODEL_NAMES}"
+  model_info $m || draft_info $m || die "unknown model '$m': use ${(j:, :)INFERD_MODEL_NAMES} ${(j:, :)INFERD_DRAFT_NAMES}"
 done
 [[ -f requirements.txt ]] || die "requirements.txt is missing next to install.sh"
 
@@ -150,6 +150,7 @@ fetch() {  # model|draft repo dir facts [revision]
   ckpt_check $3 $4 || die "$3 is not a complete $2 after the download: $REPLY"
 }
 for m in $models; do
+  if draft_info $m; then fetch draft $MI_DRAFT_REPO $MROOT/$MI_DRAFT_DIR "$MI_DRAFT_FACTS" "$MI_DRAFT_REV"; continue; fi  # a drafter name
   model_info $m
   (( ram >= MI_MIN_GB )) || say "warning: $m needs a Mac with at least $MI_MIN_GB GB of memory; this one has $ram GB"
   fetch model $MI_REPO $MROOT/$MI_DIR "$MI_FACTS" "$MI_REV"
@@ -163,7 +164,11 @@ done
 print
 if (( $#models )); then
   say "done. Start the server with:"
-  print -r -- "  cd ${(q-)PWD} && ${pyenv:-}${menv:-}./run.sh start --model ${models[1]}${eqv:-}"
+  if (( ${INFERD_DRAFT_NAMES[(Ie)${models[1]}]} )); then  # a drafter name: it drafts for a target given by folder or GGUF
+    print -r -- "  cd ${(q-)PWD} && ${pyenv:-}${menv:-}./run.sh start --model /path/to/Qwen4-35B-A3B (folder or GGUF) --draft ${models[1]}"
+  else
+    print -r -- "  cd ${(q-)PWD} && ${pyenv:-}${menv:-}./run.sh start --model ${models[1]}${eqv:-}"
+  fi
 else
   say "done. Download a model with ./install.sh --model 27b, or start one you have with:"
   print -r -- "  cd ${(q-)PWD} && ${pyenv:-}./run.sh start --model /path/to/checkpoint [--draft /path/to/drafter]"
