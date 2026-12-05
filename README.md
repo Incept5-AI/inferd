@@ -2,10 +2,13 @@
 
 **Private AI for teams of agents.**
 
-## 160 agents. One Mac. 1,750 tok/s.
+## 512 agents. One Mac. 2,392 tok/s.
 
-That is 1,750 tokens a second written by 160 agents at once, each on its own 16k-token conversation, on one 256 GB Mac
-Studio (Qwen3.8-Flash-Next, inferd release 0.5.0, fast preset, every answer checked). From a $1,299 Mac mini (M6,
+That is 2,392 tokens a second written by 512 agents at once, each on its own 8k-token conversation, on one 512 GB Mac
+Studio M5 Ultra: Qwen4-35B-A3B from Unsloth's UD-IQ4_XS GGUF, the exact preset (the model's own numerics), 3,070 of
+3,072 answers right (`bench/quick64.py`, mean of 2 runs; measured on release 0.6.3, whose Mac engine 0.6.4 ships
+unchanged). The fast preset takes the same Mac to 2,888 tok/s at 253 W at the wall, 11.4 tokens per joule, and fits
+1,024 agents. From a $1,299 Mac mini (M6,
 32 GB, 256 GB SSD) to a $22,299 Mac Studio (M5 Ultra, 512 GB, 1 TB SSD), Apple US list prices of the configurations we
 measured, or an NVIDIA DGX Spark, inferd runs all your agents at once, on your own machine. Your data stays put, and
 there is no bill per word.
@@ -25,7 +28,7 @@ contexts that do not fit in memory, and an API that lets the agent framework dec
 | Mac Studio M5 Ultra, 512 GB | from $22,299 | Runs every model here, including DeepSeek V4.1 Flash and GLM-5.3, which need 512 GB. |
 | Mac Studio M5 Ultra, 256 GB | from $9,499 | Runs Qwen3.8-Flash-Next, Qwen4-35B-A3B, Qwen3.8-27B and Qwen3.6-35B-A3B; GLM-5.3-Flash and Hy4-flash fit too. |
 | Mac mini M5 Pro, 64 GB | from $2,899 | Runs Qwen3.8-27B, the Qwen4-35B-A3B and Qwen3.6-35B-A3B mixture-of-experts models and Inkling 2 Mini. |
-| Mac mini M6, 32 GB | from $1,299 | Runs Qwen3.8-27B with its drafter, Qwen4-35B-A3B (16 agents at once) and Inkling 2 Mini. Flash-Next does not fit on a mini. |
+| Mac mini M6, 32 GB | from $1,299 | Runs Qwen4-35B-A3B (Unsloth's UD-IQ4_XS at 4 bits: 8 agents on 8k, or 2 on 64k, text and images), Qwen3.8-27B with its drafter and Inkling 2 Mini. Flash-Next does not fit on a mini. |
 | NVIDIA DGX Spark, 128 GB | | Runs Qwen3.8-Flash-Next, Qwen4-35B-A3B, Qwen3.6-35B-A3B, Qwen3.8-27B and Inkling 2 Mini. |
 | 2 x DGX Spark, 2 x 128 GB | | Two Sparks linked by QSFP run DeepSeek V4.1 Flash, too large for one. |
 
@@ -65,6 +68,12 @@ How we check: **KL divergence** measures how far a model's next-word probabiliti
 the original weights; 0 means identical, lower is better. We measure it on thousands of positions and publish every
 panel. Some of what we found:
 
+- **KL 0.040 vs 0.016.** Qwen4-35B-A3B from Unsloth's UD-IQ4_XS GGUF against Qwen's bf16 release, 4 x 2,048 positions:
+  inferd exact 0.040 (top-1 93.3%), fast 0.039. Two bf16 implementations of the model (Qwen's Transformers code and
+  mlx-lm) differ by 0.016 (top-1 96.3%), so that is the floor. The common `mlx-community/Qwen4-35B-A3B-4bit` sits at
+  0.36 whichever engine runs it, and we no longer recommend it.
+- **KL 0.021 on the DGX Spark.** Qwen4-35B-A3B from Unsloth's UD-Q4_K_M GGUF, converted once with the experts in
+  FP8, exact preset: 0.021 against Qwen's bf16 release (top-1 94.5%).
 - **KL 0.0147 vs 0.0279.** Qwen3.8-27B on a DGX Spark, the same NVFP4 weights, against Qwen's bf16 release on 12,282
   positions of prose and code (top-100 KL estimator): inferd exact 0.0147, vLLM 0.34 0.0279. inferd's fast preset
   (8-bit KV, fp8 attention) scores the same as vLLM, 0.0279.
@@ -82,9 +91,10 @@ panel. Some of what we found:
   Lite 70 against 69 of 173 (paired McNemar p = 1.0); Qwen3.8-27B on the Mac Studio: 42.0 against 41.5 on the 48-test.
   Gaps under about 4 points on HLE Lite are noise.
 
-What exact costs, and you choose per server: on a Mac Studio, 64 Flash-Next agents wrote 1,508 tok/s under exact and
-1,560 under fast (3% less). On a DGX Spark, the 35B with 64 agents wrote 613 against 849 (28% less, `quick64.py`), and exact's
-full-precision cache holds fewer agents. The quality data: [docs/BENCHMARKS.md §6](docs/BENCHMARKS.md#6-quality); what
+What exact costs, and you choose per server: on a 512 GB Mac Studio, 256 Qwen4-35B-A3B agents on 8k wrote 2,318 tok/s
+under exact and 2,813 under fast (18% less; `quick64.py`). On a DGX Spark, 64 agents on 16k wrote 640 against 711 (10%
+less; agent-test sweep), and exact's full-precision cache holds fewer agents: the Spark was sized for 128 under exact
+against 256 under fast. The quality data: [docs/BENCHMARKS.md §6](docs/BENCHMARKS.md#6-quality); what
 each preset promises: [docs/PRESETS.md](docs/PRESETS.md).
 
 ## What's new in 0.6.4
@@ -283,7 +293,7 @@ download stays `inferd-0.6.0-spark-cuda13-arm64.tar.gz` from the v0.6.0 release.
 ## Getting started
 
 You need a Mac with Apple Silicon on macOS 27 or 26 and Python 3.12, or an NVIDIA DGX Spark. The steps are for release
-0.6.0. **On a DGX Spark:** see [docs/SPARK.md](docs/SPARK.md). **On a Mac**, four steps (click one to open it); the same
+0.6.4. **On a DGX Spark:** see [docs/SPARK.md](docs/SPARK.md). **On a Mac**, four steps (click one to open it); the same
 steps, with a client example in 14 languages, are on **[inferd.incept5.ai](https://inferd.incept5.ai/start.html)**.
 
 <details><summary><b>1. Download and check</b>: the macOS 27 file from the v0.6.4 release</summary>
@@ -299,7 +309,7 @@ cd ~/Downloads && shasum -a 256 -c inferd-0.6.4-macos27-arm64.tar.gz.sha256   # 
 tar xzf inferd-0.6.4-macos27-arm64.tar.gz && cd inferd-0.6.4
 ```
 
-**macOS 26 (beta): build from source.** 0.6.0 has no macOS 26 download, and it is not tested on macOS 26. Why: our GPU
+**macOS 26 (beta): build from source.** 0.6.4 has no macOS 26 download, and it is not tested on macOS 26. Why: our GPU
 kernels are built and checked with macOS 27's Metal tools, and in our tests a build made for macOS 26 gave wrong answers
 when run on macOS 27 (MLX's neural-accelerator matrix kernels, on long prompts), so each build only runs on the macOS it
 was made for. Building on your macOS 26 Mac compiles it for that system, and it should work: release 0.4.0 passed the
@@ -339,13 +349,16 @@ Most people already have models on disk. inferd looks for them first and loads t
   the `--quant` choices that do ([docs/LOADING.md](docs/LOADING.md#serving-a-gguf-file-on-a-mac)). On the DGX Spark a
   GGUF or a Hugging Face folder loads through `WEIGHTS=`, as a preview ([docs/SPARK.md](docs/SPARK.md)).
 
-**No model yet?** One command downloads Qwen3.8-27B 4-bit with its DFlash2 draft model into `~/models` (about 17 GB). A
-32 GB Mac mini runs the 27B. Other names: `27b-8bit` (64 GB Macs), `flash-next` (Mac Studio, 256 GB), `inkling` (Inkling 2
-Mini with Inco AI's DFlash2 draft model, about 20 GB; 32 GB Macs).
+**No model yet?** The model our numbers use is Qwen4-35B-A3B from Unsloth's GGUF (UD-IQ4_XS, about 32 GB, two split
+files), which runs on every Mac from the 32 GB Mac mini up:
 
 ```bash
-./install.sh --model 27b
+hf download unsloth/Qwen4-35B-A3B-GGUF --include 'UD-IQ4_XS/*' --local-dir ~/models/Qwen4-35B-A3B-GGUF
 ```
+
+Or one command downloads Qwen3.8-27B 4-bit with its DFlash2 draft model into `~/models` (about 17 GB): `./install.sh
+--model 27b`. Other names: `27b-8bit` (64 GB Macs), `flash-next` (Mac Studio, 256 GB), `inkling` (Inkling 2 Mini with
+Inco AI's DFlash2 draft model, about 20 GB; 32 GB Macs).
 
 </details>
 
@@ -359,6 +372,8 @@ reply: every drafted token is verified by the model.
 Presets: `INFERD_PRESET=exact` (the default) or `fast` (8-bit KV: about twice the agents in the same memory).
 
 ```bash
+./run.sh start --model ~/models/Qwen4-35B-A3B-GGUF/UD-IQ4_XS          # Qwen4-35B-A3B: the folder of split GGUF files
+GGUF_MID_BITS=4 INFERD_PRESET=fast ./run.sh start --model ~/models/Qwen4-35B-A3B-GGUF/UD-IQ4_XS   # the same on a 32 GB Mac
 ./run.sh start --model ~/.lmstudio/models/mlx-community/Qwen3.6-35B-A3B-4bit
 ./run.sh start --model ~/.cache/huggingface/hub/models--Qwen--Qwen3.8-27B/snapshots/<rev> --quant a4
 ./run.sh start --model 27b              # by name: the 27B 4-bit + its drafter
@@ -373,14 +388,14 @@ Talk to it from anything that speaks the OpenAI API (agent frameworks connect by
 
 ```bash
 curl localhost:8300/v1/chat/completions -H 'Content-Type: application/json' \
-  -d '{"model":"qwen3.8-27b","messages":[{"role":"user","content":"Hello"}]}'
+  -d '{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"Hello"}]}'
 ```
 
 ```python
 from openai import OpenAI                        # pip install openai
 client = OpenAI(base_url="http://localhost:8300/v1", api_key="not-needed")
 reply = client.chat.completions.create(
-    model="qwen3.8-27b",
+    model="qwen4-35b-a3b",
     messages=[{"role": "user", "content": "Hello"}])
 print(reply.choices[0].message.content)
 ```
@@ -431,9 +446,53 @@ listen queue, a longer event timeout): [docs/MACHINES.md](docs/MACHINES.md#runni
 
 ## Benchmarks
 
-What one machine sustains: every agent holds its own conversation and they all send their next turn at once,
-512-token replies, every answer checked (`bench/quick64.py` on the Macs, `conc.py` follow-ups on the Spark). Release 0.5.0, 29 November 2026, unless a row says
-otherwise.
+What one machine sustains with Qwen4-35B-A3B: every agent holds its own conversation and they all send their next turn
+at once, 512-token replies, every answer checked. Macs: Unsloth's UD-IQ4_XS GGUF, no drafter, `bench/quick64.py`, a
+fresh server per run, mean of 2 runs unless a row says otherwise, on release 0.6.3 (0.6.4's Mac engine is built from
+the same sources). DGX Spark: RadixArk's NVFP4 checkpoint with MTP drafts, release 0.6.4, the
+[agent-test](https://github.com/Incept5-AI/agent-test) sweep (each agent is brought to its context, then 3 rounds),
+mean of two Sparks. Total tokens a second; wall power where a plug was logging.
+
+**Mac Studio M5 Ultra** (512 GB from $22,299; 256 GB from $9,499):
+
+| Mac Studio | Setting | Agents | Total tok/s |
+|---|---|---|---:|
+| 512 GB | 8k contexts, exact | 1 / 64 / 256 / 512 | 138 / 1,498 / 2,318 / 2,392 |
+| 512 GB | 8k contexts, fast | 256 / 512 / 1,024 | 2,813 / 2,888 / 2,582 |
+| 512 GB | 16k contexts, exact / fast | 256 | 2,173 / 2,612 |
+| 256 GB | 8k contexts, exact | 1 / 64 / 128 | 147 / 1,544 / 2,030 |
+| 256 GB | 16k contexts, fast | 64 / 128 | 1,710 / 2,294 |
+| 256 GB | 32k contexts, exact / fast | 64 | 1,411 / 1,569 |
+
+512 agents on 8k under fast drew 253 W at the wall (11.4 tokens per joule); 128 on 16k on the 256 GB Studio, 269 W
+(8.5). One run at 1,024 agents (fast, 8k) and at 256 on 16k (exact). Answers: 3,070 of 3,072 right at 512 agents
+(exact), every one at 1,024 (fast); the misses are the model's wrong answers, never errors.
+
+**Mac mini** (M6 32 GB from $1,299; M5 Pro 64 GB from $2,899):
+
+| Mac mini | Setting | Agents | Total tok/s |
+|---|---|---|---:|
+| M5 Pro, 64 GB | 8k contexts, exact | 1 / 8 / 32 | 68 / 211 / 384 |
+| M5 Pro, 64 GB | 8k / 16k contexts, fast | 32 | 442 / 448 |
+| M6, 32 GB | 8k contexts, fast, the GGUF served at 4 bits (`GGUF_MID_BITS=4`) | 1 / 8 | 46 / 131 |
+| M6, 32 GB | 64k contexts, the same (`--agents 2 --snapshots 2 --context 68096`, mean of 3 runs) | 1 / 2 | 44 / 70 |
+
+**NVIDIA DGX Spark** (GB10, 128 GB):
+
+| Setting | Agents | Total tok/s | Wall power |
+|---|---|---:|---:|
+| 4k contexts, exact | 1 / 32 / 128 | 65 / 604 / 1,102 | 129 W at 128 |
+| 4k contexts, fast | 1 / 64 / 256 | 88 / 966 / 1,571 | 135 W at 256 |
+| 16k contexts, exact / fast | 64 | 640 / 711 | 128 W |
+| 64k contexts, exact / fast | 16 | 283 / 299 | 124–125 W |
+
+0.6.4's Spark engine serves contexts up to 262,144 tokens. `conc.py` follow-ups on the Spark (fast, MTP, 16k)
+measure differently: 472 / 715 / 955 tok/s at 16 / 32 / 64 agents on 0.6.4.
+
+<details><summary><b>Other models</b>: Qwen3.8-Flash-Next, Qwen3.8-27B, Qwen3.6-35B-A3B, Inkling 2 Mini, DeepSeek, GLM and Hy4 (release 0.5.0)</summary>
+
+Release 0.5.0, 29 November 2026, unless a row says otherwise: `bench/quick64.py` on the Macs, `conc.py` follow-ups on
+the Spark.
 
 **Mac Studio M5 Ultra** (256 GB, from $9,499, unless a row says 512 GB):
 
@@ -480,6 +539,8 @@ Models: Qwen3.8-Flash-Next, NVIDIA FP4-Local + MTP; Qwen3.6-35B-A3B, NVFP4 (unsl
 (unsloth) + DFlash2; Inkling 2 Mini, its own NVFP4 / MXFP8 weights + DSpark; DeepSeek V4.1 Flash, EXL3 2.9-bit
 (Mia-AiLab), two Sparks. Median of 3 runs, 0 errors.
 
+</details>
+
 <details><summary><b>Next to other engines, and where they lead</b></summary>
 
 Same machine, weights and harness; each engine's version and date as given.
@@ -523,7 +584,7 @@ charts: [inferd.incept5.ai/benchmarks.html](https://inferd.incept5.ai/benchmarks
 An ordinary OpenAI chat request plus one optional field:
 
 ```json
-{"model": "qwen3.8-27b", "messages": [...],
+{"model": "qwen4-35b-a3b", "messages": [...],
  "inferd": {"context": "brief-42", "session": "agent-7", "effort": "low", "max_context": 32768, "priority": 1}}
 ```
 
