@@ -43,6 +43,21 @@ kernel void capture_cols(device const bfloat* x [[buffer(0)]],
   hcap[(size_t)gid.y * p.stride + p.col0 + gid.x] = x[(size_t)gid.y * p.H + gid.x];
 }
 
+// Qwen4 (hyper-connection streams [T, hc * H]): a DFlash2 tap from the hc streams of one row (DF_TAP 0 mean, 1 sum,
+// 2 stream 0) into its column block of hcap.
+struct CapHcArgs { int H, hc, stride, col0, mode; };
+kernel void capture_hc(device const bfloat* hx [[buffer(0)]],
+                       device bfloat* hcap [[buffer(1)]],
+                       constant CapHcArgs& p [[buffer(2)]],
+                       uint2 gid [[thread_position_in_grid]]) {
+  if ((int)gid.x >= p.H) return;
+  device const bfloat* r = hx + (size_t)gid.y * p.hc * p.H + gid.x;
+  float v = 0;
+  if (p.mode == 2) v = float(r[0]);
+  else { for (int s = 0; s < p.hc; s++) v += float(r[(size_t)s * p.H]); if (p.mode == 0) v /= p.hc; }
+  hcap[(size_t)gid.y * p.stride + p.col0 + gid.x] = bfloat(v);
+}
+
 // pred[r] = argmax of logits row r (bfloat [R, V]). One threadgroup of 1024 per row.
 kernel void row_argmax(device const bfloat* logits [[buffer(0)]],
                        device int* pred [[buffer(1)]],
@@ -376,7 +391,7 @@ kernel void draft_qk(device const bfloat* in [[buffer(0)]],
 // Writes partials [S, Hkv, splits, R*GQ] x {acc[D], m, l}; draft_attn_combine merges them.
 // seg: rows j < seg attend only to the block's first seg keys, so a block wider than the drafter's trained size (8)
 // leaves the first seg drafts exactly as at block seg; rows >= seg see the whole block (seg >= block: plain DFlash2).
-struct DattnArgs { int Hq, Hkv, D, ring, window, splits, chunk; float scale; int seg; };
+struct DattnArgs { int Hq, Hkv, D, ring, window, splits, chunk; float scale; int seg, kvdiv, causal; };
 // DMAXR rows per block: 5, 8 (DFlash2's trained block size), 12 or 16 (wide blocks for one or a few streams). The
 // per-thread accumulators scale with RG, so each size gets its own instance; 12 and 16 only as groups of 4 rows.
 constant constexpr int DGQ = 4, DD = 128;
@@ -411,15 +426,17 @@ kernel void draft_attn(device const bfloat* q [[buffer(0)]],
     l[v] = 0;
     for (int i = 0; i < DPL; i++) acc[v][i] = 0;
   }
-  const size_t rs = (size_t)p.Hkv * DD;
-  device const bfloat* kbase = Kr + ((size_t)slot[b] * p.ring * p.Hkv + kh) * DD;
-  device const bfloat* vbase = Vr + ((size_t)slot[b] * p.ring * p.Hkv + kh) * DD;
+  // the rings hold the real kv heads: p.Hkv / kvdiv of them, kv head kh reads real head kh / kvdiv (see DattnArgs)
+  const int kvd = max(p.kvdiv, 1), RH = p.Hkv / kvd, rkh = kh / kvd;
+  const size_t rs = (size_t)RH * DD;
+  device const bfloat* kbase = Kr + ((size_t)slot[b] * p.ring * RH + rkh) * DD;
+  device const bfloat* vbase = Vr + ((size_t)slot[b] * p.ring * RH + rkh) * DD;
   // RING8: int8 values and the per-(position, kv head) scales of this slot's region (see draft_qk)
-  const size_t sb8 = (size_t)p.ring * p.Hkv * (DD + 4);
-  device const char* k8 = (device const char*)Kr + (size_t)slot[b] * sb8 + kh * DD;
-  device const char* v8 = (device const char*)Vr + (size_t)slot[b] * sb8 + kh * DD;
-  device const float* ks8 = (device const float*)((device const char*)Kr + (size_t)slot[b] * sb8 + (size_t)p.ring * p.Hkv * DD) + kh;
-  device const float* vs8 = (device const float*)((device const char*)Vr + (size_t)slot[b] * sb8 + (size_t)p.ring * p.Hkv * DD) + kh;
+  const size_t sb8 = (size_t)p.ring * RH * (DD + 4);
+  device const char* k8 = (device const char*)Kr + (size_t)slot[b] * sb8 + rkh * DD;
+  device const char* v8 = (device const char*)Vr + (size_t)slot[b] * sb8 + rkh * DD;
+  device const float* ks8 = (device const float*)((device const char*)Kr + (size_t)slot[b] * sb8 + (size_t)p.ring * RH * DD) + rkh;
+  device const float* vs8 = (device const float*)((device const char*)Vr + (size_t)slot[b] * sb8 + (size_t)p.ring * RH * DD) + rkh;
   for (int base = p0; base < p1; base += 32) {
     int key = base + lane;
     bool inr = key < p1;
@@ -432,7 +449,7 @@ kernel void draft_attn(device const bfloat* q [[buffer(0)]],
         for (int v = 0; v < NQ; v++)
           sc[v] += k4.x * qs[v][4 * d4] + k4.y * qs[v][4 * d4 + 1] + k4.z * qs[v][4 * d4 + 2] + k4.w * qs[v][4 * d4 + 3];
       }
-      const float ksc = ks8[(size_t)(key % p.ring) * p.Hkv];
+      const float ksc = ks8[(size_t)(key % p.ring) * RH];
       for (int v = 0; v < NQ; v++) sc[v] *= ksc;
     } else if (inr) {
       device const bfloat4* kr = (device const bfloat4*)(kbase + (size_t)(key % p.ring) * rs);
@@ -445,7 +462,7 @@ kernel void draft_attn(device const bfloat* q [[buffer(0)]],
     float e[NQ];
     for (int v = 0; v < NQ; v++) {
       int qp = q0 + rg * RG + v / DGQ;
-      bool ok = inr && v / DGQ < R && (key >= q0 ? (qp - q0 >= p.seg || key < q0 + p.seg) : qp - key < p.window);
+      bool ok = inr && v / DGQ < R && (key >= q0 ? (p.causal ? key <= qp : (qp - q0 >= p.seg || key < q0 + p.seg)) : qp - key < p.window);
       float s = ok ? sc[v] : -INFINITY;
       float mx = simd_max(s);
       float mn = max(m[v], mx);
@@ -462,7 +479,7 @@ kernel void draft_attn(device const bfloat* q [[buffer(0)]],
       float vsc = 1.f;
       if (ring8) {
         v4 = float4(*(device const char4*)(v8 + rp * rs + lane * DPL));
-        vsc = vs8[rp * p.Hkv];
+        vsc = vs8[rp * RH];
       } else {
         v4 = float4(*(device const bfloat4*)(vbase + rp * rs + lane * DPL));
       }
@@ -509,19 +526,21 @@ kernel void draft_attn_mma(device const bfloat* q [[buffer(0)]],
   const int hi = q0 + R, lo = max(0, q0 - p.window + 1);
   const int p0 = lo + z * p.chunk, p1 = min(hi, p0 + min(p.chunk, CH));
   const short qid = short(lane / 4), fm = (qid & 4) + short((lane / 2) % 4), fn = (qid & 2) * 2 + short(lane % 2) * 2;
-  const size_t rs = (size_t)p.Hkv * DD;
-  device const bfloat* kbase = Kr + ((size_t)slot[b] * p.ring * p.Hkv + kh) * DD;
-  device const bfloat* vbase = Vr + ((size_t)slot[b] * p.ring * p.Hkv + kh) * DD;
-  const size_t sb8 = (size_t)p.ring * p.Hkv * (DD + 4);
-  device const char* k8 = (device const char*)Kr + (size_t)slot[b] * sb8 + kh * DD;
-  device const char* v8 = (device const char*)Vr + (size_t)slot[b] * sb8 + kh * DD;
-  device const float* ks8 = (device const float*)((device const char*)Kr + (size_t)slot[b] * sb8 + (size_t)p.ring * p.Hkv * DD) + kh;
-  device const float* vs8 = (device const float*)((device const char*)Vr + (size_t)slot[b] * sb8 + (size_t)p.ring * p.Hkv * DD) + kh;
+  // the rings hold the real kv heads: p.Hkv / kvdiv of them, kv head kh reads real head kh / kvdiv (see DattnArgs)
+  const int kvd = max(p.kvdiv, 1), RH = p.Hkv / kvd, rkh = kh / kvd;
+  const size_t rs = (size_t)RH * DD;
+  device const bfloat* kbase = Kr + ((size_t)slot[b] * p.ring * RH + rkh) * DD;
+  device const bfloat* vbase = Vr + ((size_t)slot[b] * p.ring * RH + rkh) * DD;
+  const size_t sb8 = (size_t)p.ring * RH * (DD + 4);
+  device const char* k8 = (device const char*)Kr + (size_t)slot[b] * sb8 + rkh * DD;
+  device const char* v8 = (device const char*)Vr + (size_t)slot[b] * sb8 + rkh * DD;
+  device const float* ks8 = (device const float*)((device const char*)Kr + (size_t)slot[b] * sb8 + (size_t)p.ring * RH * DD) + rkh;
+  device const float* vs8 = (device const float*)((device const char*)Vr + (size_t)slot[b] * sb8 + (size_t)p.ring * RH * DD) + rkh;
   auto ld = [&](bool isv, int key, int d) -> float2 {  // two consecutive values of one key's row
     const size_t rp = (size_t)(key % p.ring);
     if (ring8) {
       const float2 c = float2(*(device const char2*)((isv ? v8 : k8) + rp * rs + d));
-      return c * (isv ? vs8 : ks8)[rp * p.Hkv];
+      return c * (isv ? vs8 : ks8)[rp * RH];
     }
     return float2(*(device const bfloat2*)((isv ? vbase : kbase) + rp * rs + d));
   };
@@ -554,7 +573,7 @@ kernel void draft_attn_mma(device const bfloat* q [[buffer(0)]],
       float s[16], mx = -INFINITY;
       for (int j = 0; j < 16; j++) {
         const int key = p0 + part0 + j;
-        const bool ok = key < p1 && v < NQT && r < R && (key >= q0 ? (r >= p.seg || key < q0 + p.seg) : qp - key < p.window);
+        const bool ok = key < p1 && v < NQT && r < R && (key >= q0 ? (p.causal ? key <= qp : (r >= p.seg || key < q0 + p.seg)) : qp - key < p.window);
         s[j] = ok ? sS[sg][part0 + j][qv] : -INFINITY;
         mx = max(mx, s[j]);
       }

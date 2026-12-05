@@ -1779,6 +1779,27 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   // The drafter's hidden capture: layer li's output rows into their column block of hcap.
   void capture(Enc& e, int li, int T) {
     const int H = cfg.hidden;
+    if (cfg.qwen4 && li >= 0) {  // hyper-connection streams in hx: reduce them to one H-wide tap (DF_TAP)
+      if (std::find(cap_layers.begin(), cap_layers.end(), li) == cap_layers.end()) return;
+      lin.flush_split(e);
+      flush_inject(e);  // the layer's MoE injection may be deferred into the next hyper_pre: complete the streams
+      static const int mode = knob::i(KN::DF_TAP);
+      for (size_t c = 0; c < cap_layers.size(); c++)
+        if (cap_layers[c] == li) {
+          if (mode <= 2) {
+            struct { int H, hc, stride, col0, mode; } ca{H, cfg.hc, (int)cap_layers.size() * H, (int)c * H, mode};
+            e.k("capture_hc").buf(0, hx).buf(1, hcap).args(2, ca);
+          } else {  // 3: the next layer's attention read, 4: the final mixer's read (into xn, free until the next layer's read)
+            const Layer::Hyper& hh = mode == 3 && li + 1 < (int)L.size() ? L[li + 1].ahc : mixer;
+            hyper_pre(e, hh, T, false, xn);
+            lin.flush_split(e);
+            CapArgs ca{H, (int)cap_layers.size() * H, (int)c * H};
+            e.k("capture_cols").buf(0, xn).buf(1, hcap).args(2, ca);
+          }
+          e.threads(S3(H, T), S3(256));
+        }
+      return;
+    }
     for (size_t c = 0; c < cap_layers.size(); c++)
       if (cap_layers[c] == li) {
         CapArgs ca{H, (int)cap_layers.size() * H, (int)c * H};

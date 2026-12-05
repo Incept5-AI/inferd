@@ -434,6 +434,7 @@ constexpr double kBig = 1e18;
   X(DRAFT_BLOCK, Perf, None, Atoi, 16, "16 (8 for MoE targets); clamped to 2..16", -kBig, kBig, "drafter block size") \
   X(DRAFT_CHUNK, Perf, None, Atoi, 64, "", -kBig, kBig, "drafter context chunk") \
   X(DRAFT_SEG, Perf, None, Atoi, -1, "", -kBig, kBig, "drafter segment (-1 auto)") \
+  X(DF_TAP, Correctness, DrafterOnly, Atoi, 3, "", 0, 4, "Qwen4 target (hyper-connection streams) feeding a DFlash2 drafter: the 2,048-wide tap after target layer i. 3 (default) the next layer's attention read (RadixArk's Qwen4 DFlash2: 5.18 tokens per cycle on the M5 Pro, where 0 the mean of the streams gave 2.69, 1 their sum, 2 stream 0 2.19, 4 the final mixer's read 3.84)") \
   X(DRAFT_TAIL, Perf, None, Atoi, 0, "248032 for the 248320 vocabulary, else the vocabulary", -kBig, kBig, "drafter head rows from which specials start") \
   X(DRAFT_ATTN_MMA, Perf, None, Flag, 1, "", 0, 1, "drafter attention on simdgroup matrices") \
   X(ATTN_HILO, Correctness, Exact, Atoi, 0, "", 0, 3, "bf16-KV verify / chunk attention (attn_mpp, attn_shared): 1 = P as bf16 hi + lo (two P V matmuls), 3 = also q as hi + lo (two S matmuls); IDEAS #13/#35, opt-in until measured") \

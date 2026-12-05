@@ -24,6 +24,22 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
   start with about 1 GiB less KV; larger Macs and text-only checkpoints are unchanged. A text-only fleet on a 32 GB Mac
   can start with `VISION=0` to keep that memory as KV.
 
+### Added
+
+- **Mac, Qwen4-35B-A3B: RadixArk's DFlash2 drafter** (`RadixArk/Qwen4-35B-A3B-Dflash2`, the source of the FITQ builds
+  for TensorFold): `./run.sh start --model <Qwen4> --draft <its folder>` drafts with it instead of the checkpoint's MTP
+  head. Three engine changes make it run:
+  - The drafter attention takes 8 query heads per kv head (this drafter's 16 / 2) as twice the kv heads of 4.
+  - Causal blocks (the config's `is_causal`).
+  - A tap from Qwen4's hyper-connection streams. The drafter reads one 2,048-wide row after each of its target layers;
+    RadixArk's serving code that defines it is not public, so the candidates were measured: the next layer's attention
+    read (`DF_TAP=3`, the default) gives 5.18 tokens per cycle on two greedy prompts, inside RadixArk's published
+    greedy acceptance (4.3-5.8). The mean of the streams gave 2.69, stream 0 2.19, the final mixer's read 3.84.
+
+  Without `--draft` every reply is byte-identical to this release without the drafter. With it, replies can differ from plain greedy at near-ties,
+  as for the MTP head (first-divergence logprob gaps 0.1-2.9 nat on a Mac mini M5 Pro, within the alone-vs-batched
+  control).
+
 ## [0.7.0] - 2026-12-05
 
 Qwen4-35B-A3B drafts with its own MTP head on the Mac and from Unsloth's GGUFs on both platforms, faster Qwen4 decode

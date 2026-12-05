@@ -1,6 +1,6 @@
 # inferd knobs
 
-Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 670 knobs: 67 same-bits, 124 bit-changing, 239 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 105 experimental, 135 tooling.
+Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 671 knobs: 67 same-bits, 125 bit-changing, 239 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 105 experimental, 135 tooling.
 
 Values are those after the preset layer and before any model rule; `*` = the default has a model / machine / launch rule (see the doc). `--knobs` (or `INFERD_KNOBS=1`) prints the same table from a binary; `--print-config` prints the values a loaded server resolved.
 
@@ -22,7 +22,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `FN_ATTN_P16` | 0 | 0 | 1 | 0 | bit-changing | flash-next | Flash-Next attn_fn (decode / verify rows, QSA tiles): bf16 P instead of the hi/lo split (PPrec HiLo, the exact default since 22 Nov); on in `legacy` |
 | `FN_ROUTER_BF16` | 0 | 0 | 1 | 0 | bit-changing | flash-next | Flash-Next prefill (>= FN_ROUTER_GEMM rows): bf16 router logits (the bf16 GEMM) instead of fp32 (split-K GEMM, fp32 out, as decode); on in `legacy` |
 
-## correctness (124)
+## correctness (125)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -137,6 +137,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `GLM_ROWS2` | bit-changing | glm53 | 48 | 48 | 48 | 48 | GLM-5.3 verify == plain: one-row steps run the two-row kernel instantiations, so a verify row (T = 2) gets the decode row's bits (fast math compiles the R = 1 / 2 templates differently; glm_rowdiff, 22 Nov). Bits: 1 glm_qmv4_sk_r2, 2 qmv r2 (the shared GEMV at M = 1), 4 glm_gu_rows_t2 (with GLM_GU_R... |
 | `GLM_MTP` | bit-changing | glm53 | - | - | - | - | GLM-5.3: directory holding the MTP layer's BF16 tensors (zai-org GLM-5.3-BF16 layer 78, shards 270-274); quantized to MLX affine 4-bit g64 at load and run as the MTP drafter (MTP_K drafts per cycle, default 1 for GLM). glm53-decode lane |
 | `GLM_INPROJ_SK` | bit-changing | glm53 | 3 | 3 | 3 | 3 | GLM-5.3: the fused input projection (q_a \| kv_a \| indexer k \| head weights; K 6,144) at steps of <= 2 rows as a split-K matvec over this many K slices (0/1 = qmv4). glm53-decode lane |
+| `DF_TAP` | bit-changing | all | 3 | 3 | 3 | 3 | Qwen4 target (hyper-connection streams) feeding a DFlash2 drafter: the 2,048-wide tap after target layer i. 3 (default) the next layer's attention read (RadixArk's Qwen4 DFlash2: 5.18 tokens per cycle on the M5 Pro, where 0 the mean of the streams gave 2.69, 1 their sum, 2 stream 0 2.19, 4 the final... |
 | `ATTN_HILO` | bit-changing | all | 0 | 0 | 0 | 0 | bf16-KV verify / chunk attention (attn_mpp, attn_shared): 1 = P as bf16 hi + lo (two P V matmuls), 3 = also q as hi + lo (two S matmuls); IDEAS #13/#35, opt-in until measured |
 | `HY_MID_DEC` | bit-changing | hy4 | 1 | 1 | 1 | 1 | Hy4: the 9 .. HY_QMVM_MAX / HY_M1_MAX row routes only for decode-shaped steps (every sequence <= 8 rows); a step with a longer piece of one sequence keeps the 8-row limit (0: by the step's rows alone) |
 | `HY_PF_SEQ` | bit-changing | hy4 | 1 | 1 | 1 | 1 | Hy4: prefill-sized attention (HY_PF_C chunks, absorb GEMMs) by the step's largest rows of ONE sequence, so decode steps of any B keep the decode kernels and a row's bits as at B = 1 (0: by the step's total rows) |

@@ -23,7 +23,11 @@
 struct DynConvArgs { int H, G, group, half_, kp_stride, has_res; };
 struct Top16Args { int V, SH, PS, P0, LO; };
 struct DqkArgs { int Hq, Hkv, D, ring, in_stride, with_q; float eps, theta; };
-struct DattnArgs { int Hq, Hkv, D, ring, window, splits, chunk; float scale; int seg; };
+// Hkv here is the attention kernels' kv-head count: Hq / 4 (their fixed 4 query heads per kv head). A drafter with
+// 8 query heads per kv head (RadixArk's Qwen4 DFlash2: 16 / 2) runs as twice the kv heads, each real one read by
+// kvdiv = 2 of them; the rings keep the real heads. causal: block rows see the block's keys up to their own (the
+// config's is_causal; z-lab / incoai blocks are non-causal).
+struct DattnArgs { int Hq, Hkv, D, ring, window, splits, chunk; float scale; int seg, kvdiv, causal; };
 struct GatherArgs { int cols; };
 
 struct DFlash2 : spec::BlockDrafter {
@@ -32,6 +36,7 @@ struct DFlash2 : spec::BlockDrafter {
   const core::Capacity cap;  // the target's (max_tokens, max_seqs, n_slots)
   const core::ModelInfo mi;  // the target's (vocab, moe)
   int H, I, Hq, Hkv, D, nl, trained_block, window, ring, mask_id;  // block, max_rows: spec::BlockDrafter
+  bool causal = false;  // the config's is_causal (RadixArk's Qwen4 DFlash2); z-lab / incoai blocks are non-causal
   float eps, theta;
   std::vector<int> target_layers;
   QLinear fc, hproj;
@@ -78,6 +83,7 @@ struct DFlash2 : spec::BlockDrafter {
     eps = c["rms_norm_eps"].n;
     theta = c["rope_parameters"]["rope_theta"].n;
     window = c["sliding_window"].i();
+    causal = c.has("is_causal") && c["is_causal"].type == json::Value::Bool && c["is_causal"].b;
     const json::Value& dc = c["dflash_config"];
     mask_id = dc["mask_token_id"].i();
     // The trained block size (DFlash2: 8). Block 8 was useless until 2026-10-30 because draft_attn only computed 5
@@ -90,7 +96,7 @@ struct DFlash2 : spec::BlockDrafter {
     block = env_block(mi.moe ? std::min(trained_block, kMaxBlock) : kMaxBlock);
     for (auto& v : dc["target_layer_ids"].a) target_layers.push_back(v.i());
     ring = window + kMaxBlock;
-    if (Hq / Hkv != 4 || D != 128 || dc["selector_rank"].i() != 256 || dc["selector_top_k"].i() != 16 ||
+    if ((Hq != 4 * Hkv && Hq != 8 * Hkv) || D != 128 || dc["selector_rank"].i() != 256 || dc["selector_top_k"].i() != 16 ||
         dc["conv_kernel_size"].i() != 2) {
       fprintf(stderr, "drafter: unsupported shape\n");
       exit(1);
@@ -167,7 +173,7 @@ struct DFlash2 : spec::BlockDrafter {
     {
       const int dchunk = knob::i(KN::DRAFT_CHUNK);
       const int max_splits = (window + kMaxBlock - 1 + dchunk - 1) / dchunk;
-      part = g.alloc((size_t)BT * Hkv * max_splits * 4 * (D + 2) * 4);  // sequences x row instance x splits x GQ
+      part = g.alloc((size_t)BT * Hq * max_splits * (D + 2) * 4);  // sequences x row instance x splits x query heads
     }
     // set 2: MID_SNAP=2's rows before mid-step snapshot points (Scheduler::step), beside set 0's opening append
     for (int k = 0; k < (knob::i(KN::MID_SNAP) < 0 || knob::i(KN::MID_SNAP) >= 2 ? 3 : 2); k++) {
@@ -269,7 +275,8 @@ struct DFlash2 : spec::BlockDrafter {
     // so the first 8 drafts of a 16-block equal block 8's; 0 = no segment, all rows see the whole block).
     static const int seg_env = knob::i(KN::DRAFT_SEG);
     const int seg = seg_env < 0 ? trained_block : seg_env > 0 ? seg_env : block;
-    DattnArgs aa{Hq, Hkv, D, ring, window, splits, chunk, 1.f / sqrtf((float)D), seg >= block ? 1 << 20 : seg};
+    DattnArgs aa{Hq, Hq / 4, D, ring, window, splits, chunk, 1.f / sqrtf((float)D), seg >= block ? 1 << 20 : seg,
+                 Hq / 4 / Hkv, causal ? 1 : 0};
     static const int skip = knob::i(KN::DRAFT_SKIP);  // timing only: 1 attn, 2 MLP, 4 head
     for (int l = 0; l < nl; l++) {
       auto& ly = layers[l];
@@ -293,14 +300,14 @@ struct DFlash2 : spec::BlockDrafter {
       static const bool mma = knob::on(KN::DRAFT_ATTN_MMA);
       // 16 rows (DRAFT_ATTN_MMA16, lever 3): the same kernel with 8 simdgroups; drafts only (verification unchanged)
       static const bool mma16 = knob::on(KN::DRAFT_ATTN_MMA16);
-      if (mma && (dr <= 8 || (dr == 16 && mma16)) && D == 128 && chunk <= 64 && Hq == 4 * Hkv) {
+      if (mma && (dr <= 8 || (dr == 16 && mma16)) && D == 128 && chunk <= 64) {
         e.k(rk(dr == 5 ? "draft_attn_mma5" : dr == 8 ? "draft_attn_mma8" : "draft_attn_mma16")).buf(0, q).buf(1, kr[l]).buf(2, vr[l])
             .buf(3, b_pos).buf(4, b_start).buf(5, b_len).buf(6, b_slot).buf(7, part).args(8, aa);
-        e.groups(S3(Hkv, S, splits), S3(32 * ((4 * dr + 7) / 8)));
+        e.groups(S3(aa.Hkv, S, splits), S3(32 * ((4 * dr + 7) / 8)));
       } else {
       e.k(rk(ak)).buf(0, q).buf(1, kr[l]).buf(2, vr[l])
           .buf(3, b_pos).buf(4, b_start).buf(5, b_len).buf(6, b_slot).buf(7, part).args(8, aa);
-      e.groups(S3(Hkv, S, splits * ng), S3(32));
+      e.groups(S3(aa.Hkv, S, splits * ng), S3(32));
       }
       const char* ck = dr == 5 ? "draft_attn_combine5" : dr == 8 ? "draft_attn_combine8" :
                        dr == 12 ? "draft_attn_combine12" : "draft_attn_combine16";
