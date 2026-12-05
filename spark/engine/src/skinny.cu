@@ -97,10 +97,13 @@ __global__ void __launch_bounds__(NWS * 32) skinny_kernel(const bf16* __restrict
 
 // HC8 (2026-11-28): the same GEMM with fp8 e4m3 weights and one fp32 scale per weight row (y = x (W8 * ws)^T). The fp8
 // tile is staged with cp.async and widened to bf16 (exact) into the MMA layout; the row scale is applied to the fp32 sum.
-template <int NB>
+// SUB: the CTA walks nsub consecutive K sub-ranges (gridDim.y == 1), scales and adds their partial sums in registers in order,
+// which is exactly what the fp32 partial buffer plus skinny_reduce computes (s = 0; s += part[k]), without the buffer, the reduce launch
+// and their traffic (the up projection's 2 splits moved 8 MB of partials for a 2 MB weight matrix).
+template <int NB, bool SUB>
 __global__ void __launch_bounds__(NWS * 32) skinny8_kernel(const bf16* __restrict__ x, const uint8_t* __restrict__ W,
                                                           const float* __restrict__ ws, bf16* __restrict__ y,
-                                                          float* __restrict__ part, int M, int N, int K, int kper) {
+                                                          float* __restrict__ part, int M, int N, int K, int kper, int nsub) {
   constexpr int MR = 8 * NB;
   extern __shared__ __align__(128) uint8_t smem[];  // [2][(TN + MR) * ROWB] bf16 tiles, then [2][TN][TK] fp8
   const uint32_t s0 = (uint32_t)__cvta_generic_to_shared(smem);
@@ -122,7 +125,15 @@ __global__ void __launch_bounds__(NWS * 32) skinny8_kernel(const bf16* __restric
   float acc[NB][4];
 #pragma unroll
   for (int b = 0; b < NB; b++) acc[b][0] = acc[b][1] = acc[b][2] = acc[b][3] = 0.f;
-  int nst = (ke - kb) / TK;
+  const int fa = n0 + warp * 16 + g, fb = fa + 8;
+  const float sa = fa < N ? ws[fa] : 0.f, sb = fb < N ? ws[fb] : 0.f;
+  float run[SUB ? NB : 1][4];
+  if constexpr (SUB) {
+#pragma unroll
+    for (int b = 0; b < NB; b++) run[b][0] = run[b][1] = run[b][2] = run[b][3] = 0.f;
+  }
+  const int nst = (ke - kb) / TK;
+  const int per = SUB ? nst / nsub : nst;  // stages per sub-range
   stage(0, kb);
   cp_commit();
   for (int it = 0; it < nst; it++) {
@@ -162,9 +173,18 @@ __global__ void __launch_bounds__(NWS * 32) skinny8_kernel(const bf16* __restric
       }
     }
     __syncthreads();
+    if constexpr (SUB) {
+      if ((it + 1) % per == 0) {  // this sub-range's scaled partial joins the running sum, in split order
+#pragma unroll
+        for (int b = 0; b < NB; b++)
+#pragma unroll
+          for (int j = 0; j < 4; j++) {
+            run[b][j] = __fadd_rn(run[b][j], __fmul_rn(acc[b][j], j < 2 ? sa : sb));  // two roundings, as partial buffer + reduce
+            acc[b][j] = 0.f;
+          }
+      }
+    }
   }
-  const int fa = n0 + warp * 16 + g, fb = fa + 8;
-  const float sa = fa < N ? ws[fa] : 0.f, sb = fb < N ? ws[fb] : 0.f;
 #pragma unroll
   for (int b = 0; b < NB; b++) {
     int m0 = b * 8 + 2 * t4;
@@ -172,7 +192,9 @@ __global__ void __launch_bounds__(NWS * 32) skinny8_kernel(const bf16* __restric
     for (int j = 0; j < 4; j++) {
       int f = j < 2 ? fa : fb, m = m0 + (j & 1);
       if (f >= N || m >= M) continue;
-      const float v = acc[b][j] * (j < 2 ? sa : sb);
+      float v;
+      if constexpr (SUB) v = run[b][j];
+      else v = acc[b][j] * (j < 2 ? sa : sb);
       if (part) part[((size_t)blockIdx.y * M + m) * N + f] = v;
       else y[(size_t)m * N + f] = __float2bfloat16(v);
     }
@@ -230,8 +252,13 @@ void gemm_fp8w_skinny(const bf16* x, const uint8_t* W, const float* ws, bf16* y,
   int ks = std::max(1, std::min(kt, cdiv(3 * g_nsm, nt)));
   int kper = cdiv(kt, ks) * TK;
   ks = cdiv(K, kper);
+  // Few splits and plenty of N tiles (the up projection: 128 tiles, 2 splits): one CTA walks the splits and adds the scaled partials
+  // in order in registers (bit-identical to the partial buffer + skinny_reduce, minus the buffer, the reduce launch and their traffic).
+  // SKINNY_SUB=0 turns it off.
+  static const bool sub_on = !getenv("SKINNY_SUB") || atoi(getenv("SKINNY_SUB")) != 0;
+  const bool sub = sub_on && ks > 1 && ks <= 4 && nt >= g_nsm && kt % ks == 0 && kper == K / ks;
   float* part = nullptr;
-  if (ks > 1) {
+  if (ks > 1 && !sub) {
     size_t need = (size_t)ks * M * N;
     if (need > g_part_n) {
       if (g_part) CK(cudaFree(g_part));
@@ -241,23 +268,26 @@ void gemm_fp8w_skinny(const bf16* x, const uint8_t* W, const float* ws, bf16* y,
     }
     part = g_part;
   }
-  dim3 grid(nt, ks);
-  auto launch = [&](auto kern, int nb) {
+  dim3 grid(nt, sub ? 1 : ks);
+  const int nsub = sub ? ks : 1, kpl = sub ? K : kper;
+  auto launch = [&](auto kern, int nb, bool is_sub) {
     const int smem = 2 * (TN + 8 * nb) * ROWB + 2 * TN * TK;
-    static bool attr[17] = {};
-    if (!attr[nb]) {
+    static bool attr[2][17] = {};
+    if (!attr[is_sub][nb]) {
       CK(cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
-      attr[nb] = true;
+      attr[is_sub][nb] = true;
     }
-    kern<<<grid, NWS * 32, smem, st>>>(x, W, ws, y, part, M, N, K, kper);
+    kern<<<grid, NWS * 32, smem, st>>>(x, W, ws, y, part, M, N, K, kpl, nsub);
   };
   int nb = cdiv(M, 8);
-  if (nb == 1) launch(skinny8_kernel<1>, 1);
-  else if (nb == 2) launch(skinny8_kernel<2>, 2);
-  else if (nb <= 4) launch(skinny8_kernel<4>, 4);
-  else if (nb <= 8) launch(skinny8_kernel<8>, 8);
-  else launch(skinny8_kernel<16>, 16);
-  if (ks > 1) skinny_reduce<<<cdiv(M * N, 256), 256, 0, st>>>(part, ks, M * N, y);
+#define SK8(NBV) (sub ? launch(skinny8_kernel<NBV, true>, NBV, true) : launch(skinny8_kernel<NBV, false>, NBV, false))
+  if (nb == 1) SK8(1);
+  else if (nb == 2) SK8(2);
+  else if (nb <= 4) SK8(4);
+  else if (nb <= 8) SK8(8);
+  else SK8(16);
+#undef SK8
+  if (ks > 1 && !sub) skinny_reduce<<<cdiv(M * N, 256), 256, 0, st>>>(part, ks, M * N, y);
 }
 
 int skinny_scratch_gen() { return g_part_gen; }
