@@ -226,12 +226,16 @@ struct FleetResult {
   unsigned long long n_mid = 0, steps = 0;  // MID_SNAP=2: mid-step snapshots written; scheduler steps run
 };
 static bool g_tail_neutral = false;  // fleet(): every request tail_trim with a class table that marks no token it uses
+static const char* g_fleet_keep_gap = nullptr;  // fleet() / fleet_tail(): SNAP_KEEP_GAP for the run (nullptr: the default)
 static int g_prime_mode = 0;  // 0: every prime reply 64 tokens (quick64); 1: 8-64 tokens (early finishers)
 static int prime_len(int i) { return g_prime_mode ? 8 + (i * 23) % 57 : 64; }
 static FleetResult fleet(int n, int snaps, int rounds, int step_tokens, const char* label, bool verbose = false, int late = 0,
                          int late_steps = 1) {
   printf("\n== fleet %s: %d agents, %d running + %d snapshot slots, step %d tokens, %d follow-up rounds, %d late by %d steps ==\n",
          label, n, n, snaps, step_tokens, rounds, late, late_steps);
+  // scenario() leaves its last SNAP_KEEP_GAP (64) set: fleets run at the default (0) unless a case pins it
+  if (g_fleet_keep_gap) setenv("SNAP_KEEP_GAP", g_fleet_keep_gap, 1);
+  else unsetenv("SNAP_KEEP_GAP");
   g_prime_mode = knob::i(KN::FLEET_PRIME, 0);
   if (knob::raw(KN::FLEET_SNAP_GEN)) setenv("SNAP_GEN", knob::raw(KN::FLEET_SNAP_GEN), 1);
   ScriptModel m(n + snaps, 16384, n);
@@ -314,6 +318,8 @@ static FleetResult fleet(int n, int snaps, int rounds, int step_tokens, const ch
 static FleetResult fleet_tail(int n, int snaps, int rounds, int step_tokens, const char* label) {
   printf("\n== fleet_tail %s: %d agents, %d running + %d snapshot slots, step %d tokens, %d follow-up rounds, SNAP_TAIL=%s ==\n",
          label, n, n, snaps, step_tokens, rounds, knob::raw(KN::SNAP_TAIL) ? knob::raw(KN::SNAP_TAIL) : "default");
+  if (g_fleet_keep_gap) setenv("SNAP_KEEP_GAP", g_fleet_keep_gap, 1);  // as fleet()
+  else unsetenv("SNAP_KEEP_GAP");
   ScriptModel m(n + snaps, 16384, n);
   StubBackend be;
   Scheduler sc(m, be, /*max_running=*/n, step_tokens);
@@ -572,9 +578,14 @@ int main() {
       printf("  %s: %llu mid-step snapshots, %llu steps (MID_SNAP=1: %llu)\n", lab, b.n_mid, b.steps, a.steps);
     }
   // The bug, reproduced: the old eviction rule (SNAP_KEEP_LIVE=0) loses late arrivals' chains.
+  // SNAP_KEEP_GAP=64 pinned: this control was written (c43) when every fleet ran at 64 (scenario() left it set; fixed
+  // 6 Dec). At the real default (0) the old rule loses no chain at 64 x 128 (0 misses in every SNAP_OWN_CONSUMED mode), so
+  // the control reproduces the bug in the shape where it was found; the 160 x 160 control below runs at the default.
   {
     setenv("SNAP_KEEP_LIVE", "0", 1);
-    FleetResult f = fleet(64, 128, 2, 1024, "64 agents, step 1024, 6 late, SNAP_KEEP_LIVE=0", false, 6);
+    g_fleet_keep_gap = "64";
+    FleetResult f = fleet(64, 128, 2, 1024, "64 agents, step 1024, 6 late, SNAP_KEEP_LIVE=0, SNAP_KEEP_GAP=64", false, 6);
+    g_fleet_keep_gap = nullptr;
     unsetenv("SNAP_KEEP_LIVE");
     CHECK(f.misses > 0, "SNAP_KEEP_LIVE=0: expected the old rule to miss (got %d of %d)", f.misses, f.followups);
   }
