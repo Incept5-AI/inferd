@@ -925,6 +925,7 @@ Defaults are taken from the code. "Timing only" knobs produce wrong output and e
 | `decode_test followup <M> <L> <B list> <chunk list>` | agent turns on a long context |
 | `spec_test <target> <draft> <toks> <n_gen> [B]` | greedy speculative vs plain output must match; tokens/cycle; prefills one prompt per step |
 | `tie_check.py` | explains spec/plain divergences as near-ties |
+| `commit_check.py` | scores every committed token of a speculative run against single-row plain decoding |
 | `a8_quality.py` | quality of int8 activation quantization by group size |
 | `ane_probe`, `ane_rot_test`, `disp_test` | ANE timing, ANE rotation check, per-dispatch cost |
 
