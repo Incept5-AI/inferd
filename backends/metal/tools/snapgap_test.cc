@@ -223,6 +223,7 @@ static int scenario(int keep_gap, bool exact, int slots, bool with_c, int tail =
 struct FleetResult {
   int misses = 0, followups = 0, worst_gap = 0, worst_reread = 0;
   unsigned long long drop_inner = 0, drop_leaf = 0, refused = 0, sig = 0, tail_short = 0, tail_refused = 0, tail_dropped = 0;
+  unsigned long long ev_red = 0, ev_cons = 0, ev_fb = 0;  // evict() drops by rule (redundant, consumed, fallback)
   unsigned long long n_mid = 0, steps = 0;  // MID_SNAP=2: mid-step snapshots written; scheduler steps run
 };
 static bool g_tail_neutral = false;  // fleet(): every request tail_trim with a class table that marks no token it uses
@@ -303,7 +304,70 @@ static FleetResult fleet(int n, int snaps, int rounds, int step_tokens, const ch
     res.misses += rmiss, res.worst_gap = std::max(res.worst_gap, rworst);
   }
   res.drop_inner = sc.adm_drop_slot, res.drop_leaf = sc.adm_drop_leaf, res.refused = sc.stat_snap_refused;
+  res.ev_red = sc.stat_ev_red, res.ev_cons = sc.stat_ev_cons, res.ev_fb = sc.stat_ev_fb;
   res.n_mid = m.n_mid, res.steps = g_steps - steps0;
+  return res;
+}
+
+// ---- One server, fleets in turn (splash-q4 rp16, 6 Dec) ----
+// quick64 on one inferd ran 1, 2, 4, 8, then 16 agents (16 running + 16 snapshot slots); each fleet's chains stay cached
+// (stale) after it. The 16-agent rounds then re-prefilled 2-8 contexts a round when the consumed rule took other running
+// agents' only resume points. Agents of each fleet use their own scripts (keys never reused), so earlier fleets' chains
+// are never matched again. Misses are counted in the last fleet only.
+static FleetResult fleet_seq(const std::vector<int>& sizes, int run, int snaps, int rounds, int step_tokens, const char* label) {
+  printf("\n== fleet_seq %s: fleets", label);
+  for (int z : sizes) printf(" %d", z);
+  printf(" on one scheduler, %d running + %d snapshot slots, step %d, %d follow-up rounds ==\n", run, snaps, step_tokens, rounds);
+  if (g_fleet_keep_gap) setenv("SNAP_KEEP_GAP", g_fleet_keep_gap, 1);  // as fleet()
+  else unsetenv("SNAP_KEEP_GAP");
+  ScriptModel m(run + snaps, 16384, run);
+  StubBackend be;
+  Scheduler sc(m, be, /*max_running=*/run, step_tokens);
+  g_scripts.clear();
+  std::map<uint64_t, Done> done;
+  std::map<uint64_t, std::vector<int>> gen;
+  sc.emit = [&](const Event& e) {
+    auto& g = gen[e.id];
+    g.insert(g.end(), e.tokens.begin(), e.tokens.end());
+    if (e.done) done[e.id] = {e.cached_tokens, e.completion_tokens, e.reason};
+  };
+  FleetResult res;
+  int key0 = 1;
+  uint64_t idn = 0;
+  for (size_t f = 0; f < sizes.size(); f++) {
+    const int n = sizes[f];
+    const bool last = f + 1 == sizes.size();
+    std::vector<std::vector<int>> conv(n);
+    std::vector<int> pe(n, 0);
+    for (int i = 0; i < n; i++) { std::vector<int> script; extend(script, key0 + i, 4000); g_scripts[key0 + i] = script; }
+    for (int k = 0; k <= rounds; k++) {
+      std::vector<uint64_t> ids(n);
+      for (int i = 0; i < n; i++) {
+        std::vector<int> p = conv[i];
+        const int add = k == 0 ? 520 + (i * 37) % 64 : 40 + (i * 13) % 24;
+        extend(p, key0 + i, (int)p.size() + add);
+        Request r = req(ids[i] = 100000 + ++idn, p);
+        r.max_tokens = k == 0 ? 64 : 48 + (i * 29) % 80;
+        conv[i] = p;
+        sc.submit(r);
+      }
+      run_to_idle(sc, m, label);
+      int rmiss = 0;
+      for (int i = 0; i < n; i++) {
+        const Done& d = done[ids[i]];
+        CHECK(d.reason == "length", "%s: fleet %d round %d agent %d finished with %s", label, n, k, i, d.reason.c_str());
+        res.sig = res.sig * 1000003ull + (unsigned long long)d.cached * 31 + gen[ids[i]].size();
+        if (k > 0 && pe[i] - d.cached > 0) rmiss++;
+        pe[i] = ((int)conv[i].size() - 16) / KV_BLOCK * KV_BLOCK;
+        conv[i].insert(conv[i].end(), gen[ids[i]].begin(), gen[ids[i]].end());
+      }
+      if (k > 0) printf("  fleet %d round %d: %d of %d agents missed their cached context\n", n, k, rmiss, n);
+      if (last && k > 0) res.misses += rmiss, res.followups += n;
+    }
+    key0 += n;
+  }
+  res.drop_inner = sc.adm_drop_slot, res.drop_leaf = sc.adm_drop_leaf, res.refused = sc.stat_snap_refused;
+  res.ev_red = sc.stat_ev_red, res.ev_cons = sc.stat_ev_cons, res.ev_fb = sc.stat_ev_fb;
   return res;
 }
 
@@ -392,6 +456,7 @@ static FleetResult fleet_tail(int n, int snaps, int rounds, int step_tokens, con
     res.misses += rmiss, res.worst_gap = std::max(res.worst_gap, rworst);
   }
   res.drop_inner = sc.adm_drop_slot, res.drop_leaf = sc.adm_drop_leaf, res.refused = sc.stat_snap_refused;
+  res.ev_red = sc.stat_ev_red, res.ev_cons = sc.stat_ev_cons, res.ev_fb = sc.stat_ev_fb;
   res.tail_short = sc.stat_tail_short, res.tail_refused = sc.stat_tail_refused, res.tail_dropped = sc.stat_tail_dropped;
   return res;
 }
@@ -610,6 +675,17 @@ int main() {
       FleetResult f = fleet(160, snaps, 3, 1024, lab, false, late);
       CHECK(f.misses == 0, "%s: %d of %d follow-ups missed", lab, f.misses, f.followups);
     }
+  // splash-q4 rp16 (6 Dec): stale chains from earlier fleets on one server; SNAP_OWN_CONSUMED must not lose the 16 agents'
+  // resume points (the old rule, SNAP_OWN_CONSUMED=0, did on the M5 Pro). Recorded while the rule is decided.
+  for (const std::vector<int>& sz : std::vector<std::vector<int>>{{16}, {8, 16}, {1, 2, 4, 8, 16}})
+  for (int st : {256, 1024}) {
+    char lab[96];
+    std::string zs;
+    for (int z : sz) zs += (zs.empty() ? "" : "/") + std::to_string(z);
+    snprintf(lab, sizeof lab, "%s agents, 16 + 16 slots, step %d", zs.c_str(), st);
+    FleetResult f = fleet_seq(sz, 16, 16, 3, st, lab);
+    printf("  FLEET_SEQ %s: %d of %d follow-ups of the 16-agent fleet missed (refused %llu)\n", lab, f.misses, f.followups, f.refused);
+  }
   // Recorded, not asserted: fewer snapshot slots than agents (the Studio's 160 agents have 128 + 160 slots).
   for (int st : {256, 1024}) {
     char lab[64];
@@ -656,6 +732,8 @@ int main() {
     printf("  SNAP_TAIL fleet %s: misses on %d / off %d of %d; largest reread of the kept reply on %d (off %d); on: %llu short tails, "
            "%llu donations refused, %llu dropped\n", lab, on.misses, off.misses, on.followups, on.worst_reread, off.worst_reread,
            on.tail_short, on.tail_refused, on.tail_dropped);
+    printf("    by rule (on): redundant %llu, consumed %llu, fallback %llu, decode snapshots refused %llu, admission drops %llu inner / %llu leaf\n",
+           on.ev_red, on.ev_cons, on.ev_fb, on.refused, on.drop_inner, on.drop_leaf);
     if (snaps == n) {
       CHECK(off.misses > 0 && on.misses * 20 <= off.misses, "SNAP_TAIL fleet %s (edge): on %d vs off %d misses", lab, on.misses, off.misses);
       continue;
