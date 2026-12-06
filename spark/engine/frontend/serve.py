@@ -152,6 +152,7 @@ import structured  # response_format: JSON extraction, schema validation, retrie
 # split. With None (Qwen, Gemma) nothing below changes.
 import profiles  # noqa: E402
 PROFILE = profiles.select(args.model)
+_OWN_SPLIT = bool(PROFILE) and getattr(PROFILE, "own_split", True)  # GLM's profile renders only (profiles/glm.py)
 
 
 _vision_init = threading.Lock()
@@ -463,11 +464,51 @@ def _param_types(tools):
     return out
 
 
+# DeepSeek V4.1 (2026-12-01, go-live): tool calls in DSML, as the pack's chat_template.jinja and encoding.py write them:
+#   \n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name="NAME">\n<｜DSML｜ parameter name="K" string="true|false">V</｜DSML｜ parameter>\n
+#   ...</｜DSML｜ invoke>\n</｜DSML｜ calls>      string="true": V is the raw string; "false": V is JSON (numbers, arrays, ...)
+# ｜DSML｜ is an ordinary added token (decoded with the text). Only for deepseek* checkpoints; every other model keeps the
+# Qwen markup above.
+def _model_type(d):
+    try:
+        c = json.load(open(os.path.join(d, "config.json")))
+    except (OSError, ValueError):
+        return ""
+    return c.get("model_type") or (c.get("text_config") or {}).get("model_type") or ""
+
+
+_DSML = _model_type(args.model).startswith("deepseek")
+if _DSML:
+    TOOL_OPEN = "<｜DSML｜ calls>"
+_DS_INVOKE_RE = re.compile(r'<｜DSML｜ invoke name="([^"]*)">\n?(.*?)</｜DSML｜ invoke>', re.S)
+_DS_PARAM_RE = re.compile(r'<｜DSML｜ parameter name="([^"]*)" string="(true|false)">(.*?)</｜DSML｜ parameter>', re.S)
+
+
+def _parse_dsml(text, i):
+    calls = []
+    for m in _DS_INVOKE_RE.finditer(text, i):
+        arguments = {}
+        for k, is_str, v in _DS_PARAM_RE.findall(m.group(2)):
+            if is_str == "true":
+                arguments[k] = v
+            else:
+                try:
+                    arguments[k] = json.loads(v)
+                except ValueError:
+                    arguments[k] = v
+        calls.append({"id": f"call_{uuid.uuid4().hex[:24]}", "type": "function",
+                      "function": {"name": m.group(1), "arguments": json.dumps(arguments, ensure_ascii=False)}})
+    return calls
+
+
 def parse_tool_calls(text, tools=None):
     """-> (content before the first call or None, [OpenAI tool_calls]). No markup: (text, [])."""
     i = text.find(TOOL_OPEN)
     if i < 0:
         return text, []
+    if _DSML:
+        calls = _parse_dsml(text, i)
+        return ((text[:i].strip() or None), calls) if calls else (text, [])
     types, calls = _param_types(tools), []
     for m in _TOOL_RE.finditer(text, i):
         name, schema, arguments = m.group(1), types.get(m.group(1), {}), {}
@@ -693,7 +734,7 @@ class Detok:
 def drain_split(split, state, tail):
     """At the terminal event: route the detokenizer's held tail, then release the reasoning text split() held back
     as a possible partial </think> (it ended inside the reasoning). Streamed and non-streamed text then agree."""
-    if PROFILE:
+    if _OWN_SPLIT:
         return PROFILE.drain(state, tail)
     r, c = split(state, tail)
     if state["reasoning"] and state["buf"]:
@@ -1484,7 +1525,7 @@ async def complete(body):
 
     def split(state, piece):
         """Route text to reasoning_content until </think>, then to content."""
-        if PROFILE:
+        if _OWN_SPLIT:
             return PROFILE.split(state, piece)
         if not state["reasoning"]:
             return None, piece
@@ -1621,7 +1662,7 @@ async def complete(body):
                                        "code": "engine_error"}}, status_code=code)
     text = tok.decode(out, skip_special_tokens=False)
     reasoning = None
-    if PROFILE:
+    if _OWN_SPLIT:
         reasoning, text = PROFILE.final(text)
     elif thinking and THINK_END in text:
         reasoning, text = text.split(THINK_END, 1)

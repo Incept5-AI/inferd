@@ -34,8 +34,24 @@ __device__ __forceinline__ uint32_t cb_mul1(uint32_t s0, uint32_t s1) {
   return *reinterpret_cast<const uint32_t*>(&r);
 }
 
+// Two mcg codebook values (exllamav3 codebook.cuh cb 1, decode_mcg_product_2): x = (s * 0xCBAC1FED & 0x8fff8fff) ^
+// 0x3b603b60 read as two fp16, summed (one fp16 add).
+__device__ __forceinline__ uint32_t cb_mcg(uint32_t s0, uint32_t s1) {
+  uint32_t x0 = s0 * 0xCBAC1FEDu, x1 = s1 * 0xCBAC1FEDu;
+  asm("lop3.b32 %0, %0, 0x8fff8fff, 0x3b603b60, 0x6a;" : "+r"(x0));
+  asm("lop3.b32 %0, %0, 0x8fff8fff, 0x3b603b60, 0x6a;" : "+r"(x1));
+  const uint32_t lo = __byte_perm(x0, x1, 0x5410), hi = __byte_perm(x0, x1, 0x7632);
+  const half2 r = __hadd2(*reinterpret_cast<const half2*>(&lo), *reinterpret_cast<const half2*>(&hi));
+  return *reinterpret_cast<const uint32_t*>(&r);
+}
+template <int CB>
+__device__ __forceinline__ uint32_t cb_pair(uint32_t s0, uint32_t s1) {
+  if constexpr (CB == 1) return cb_mcg(s0, s1);
+  else return cb_mul1(s0, s1);
+}
+
 // This lane's 8 values of a tile: b0 = B fragment of columns 0-7, b1 = columns 8-15 (k rows 2t,2t+1 | 2t+8,2t+9).
-template <int BITS>
+template <int BITS, int CB = 2>
 __device__ __forceinline__ void decode_lane(const uint32_t* __restrict__ tile, int lane, uint32_t (&b0)[2],
                                             uint32_t (&b1)[2]) {
   constexpr int W32 = 8 * BITS, RING = 256 * BITS;
@@ -49,10 +65,10 @@ __device__ __forceinline__ void decode_lane(const uint32_t* __restrict__ tile, i
   uint32_t s[8];
 #pragma unroll
   for (int j = 0; j < 8; j++) s[j] = win16(hi, lo, off + j * BITS);
-  b0[0] = cb_mul1(s[0], s[1]);
-  b0[1] = cb_mul1(s[2], s[3]);
-  b1[0] = cb_mul1(s[4], s[5]);
-  b1[1] = cb_mul1(s[6], s[7]);
+  b0[0] = cb_pair<CB>(s[0], s[1]);
+  b0[1] = cb_pair<CB>(s[2], s[3]);
+  b1[0] = cb_pair<CB>(s[4], s[5]);
+  b1[1] = cb_pair<CB>(s[6], s[7]);
 }
 
 __device__ __forceinline__ void mma16816(float (&d)[4], const uint32_t (&a)[4], const uint32_t (&b)[2]) {
@@ -175,7 +191,7 @@ struct TileRegs {
     return v;
   }
 };
-template <int BITS>
+template <int BITS, int CB = 2>
 __device__ __forceinline__ void decode_regs(const TileRegs<BITS>& t, int lane, uint32_t (&b0)[2], uint32_t (&b1)[2]) {
   constexpr int W32 = 8 * BITS, RING = 256 * BITS;
   const int first = (8 * lane * BITS + BITS - 16 + RING) % RING;
@@ -187,21 +203,22 @@ __device__ __forceinline__ void decode_regs(const TileRegs<BITS>& t, int lane, u
   uint32_t s[8];
 #pragma unroll
   for (int j = 0; j < 8; j++) s[j] = win16(hi, lo, off + j * BITS);
-  b0[0] = cb_mul1(s[0], s[1]);
-  b0[1] = cb_mul1(s[2], s[3]);
-  b1[0] = cb_mul1(s[4], s[5]);
-  b1[1] = cb_mul1(s[6], s[7]);
+  b0[0] = cb_pair<CB>(s[0], s[1]);
+  b0[1] = cb_pair<CB>(s[2], s[3]);
+  b1[0] = cb_pair<CB>(s[4], s[5]);
+  b1[1] = cb_pair<CB>(s[6], s[7]);
 }
 
 constexpr int MM_WARPS = 8;   // n-tiles (16 columns each) per CTA: one 128-column Hadamard block
 constexpr int MM_KCH = 4;     // k-tiles staged per smem round
 constexpr int MM_LDA = 72;    // smem row stride (halves): 64 + 8 pad (conflict-free fragment loads)
 
-template <int BITS, int MT, bool V2>
+template <int BITS, int MT, bool V2, int CB>
 __global__ void __launch_bounds__(MM_WARPS * 32) x3_mm_k(const half* __restrict__ xh, int K, int N,
                                                          const uint32_t* __restrict__ tr, size_t tr_stride,
                                                          const X3Job* __restrict__ jobs, const int* __restrict__ njobs,
-                                                         float* __restrict__ part, size_t pss, int kps) {
+                                                         float* __restrict__ part, size_t pss, int kps,
+                                                         const uint32_t* __restrict__ tr_hi, int e_hi) {
   __shared__ __align__(16) half As[MT * 16 * MM_LDA];
   if (njobs && (int)blockIdx.z >= *njobs) return;
   const X3Job job = jobs[blockIdx.z];
@@ -211,7 +228,7 @@ __global__ void __launch_bounds__(MM_WARPS * 32) x3_mm_k(const half* __restrict_
   const int k_lo = blockIdx.y * kps, k_hi = min(KT, k_lo + kps);
   if (k_lo >= k_hi) return;
   constexpr int W32 = 8 * BITS;
-  const uint32_t* base = tr + (size_t)job.e * tr_stride;
+  const uint32_t* base = job.e >= e_hi ? tr_hi + (size_t)(job.e - e_hi) * tr_stride : tr + (size_t)job.e * tr_stride;
   float* pout = part + (size_t)blockIdx.y * pss;
   const int g = lane >> 2, t = lane & 3;
   for (int r0 = 0; r0 < job.rows; r0 += 16 * MT) {
@@ -253,8 +270,8 @@ __global__ void __launch_bounds__(MM_WARPS * 32) x3_mm_k(const half* __restrict_
         for (int kk = 0; kk < MM_KCH; kk++) {
           if (kk < nk) {
             uint32_t b0[2], b1[2];
-            if (V2) decode_regs<BITS>(cur[kk], lane, b0, b1);
-            else decode_lane<BITS>(base + ((size_t)(kc + kk) * NT + tn) * W32, lane, b0, b1);
+            if (V2) decode_regs<BITS, CB>(cur[kk], lane, b0, b1);
+            else decode_lane<BITS, CB>(base + ((size_t)(kc + kk) * NT + tn) * W32, lane, b0, b1);
 #pragma unroll
             for (int m = 0; m < MT; m++) {
               if (m * 16 < nr) {
@@ -291,7 +308,180 @@ __global__ void __launch_bounds__(MM_WARPS * 32) x3_mm_k(const half* __restrict_
   }
 }
 
-template <int BITS>
+// DS_X3_STG (30 Nov / 1 Dec): the trellis of the CTA's 8 adjacent tiles per k-tile (8 x 32 BITS bytes, contiguous) is
+// staged into shared memory with cp.async 16-byte copies, STG_N stages deep (STG_N - 1 chunks of MM_KCH k-tiles in
+// flight); each warp then fills the same TileRegs from shared memory and decodes as x3_mm_k v2. Same values and mma
+// order: bit-identical to x3_mm_k. (The v2 kernel issues one 64-96-byte load per warp and tile.)
+constexpr int STG_N = 4;
+__device__ __forceinline__ void cp_async16(void* smem, const void* g) {
+  const unsigned sa = (unsigned)__cvta_generic_to_shared(smem);
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(sa), "l"(g));
+}
+__device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;\n" ::); }
+template <int N>
+__device__ __forceinline__ void cp_async_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N)); }
+
+// decode_lane's arithmetic on a tile in shared memory (plain loads instead of __ldg): the same 8 values
+template <int BITS, int CB>
+__device__ __forceinline__ void decode_smem(const uint32_t* tile, int lane, uint32_t (&b0)[2], uint32_t (&b1)[2]) {
+  constexpr int W32 = 8 * BITS, RING = 256 * BITS;
+  const int first = (8 * lane * BITS + BITS - 16 + RING) % RING;
+  const int w0 = first >> 5, off = first & 31;
+  const uint32_t a = tile[w0], b = tile[(w0 + 1) % W32];
+  uint32_t c = 0, d = 0;
+  if (BITS >= 3) c = tile[(w0 + 2) % W32];
+  if (BITS >= 6) d = tile[(w0 + 3) % W32];
+  const uint64_t hi = ((uint64_t)a << 32) | b, lo = ((uint64_t)c << 32) | d;
+  uint32_t s[8];
+#pragma unroll
+  for (int j = 0; j < 8; j++) s[j] = win16(hi, lo, off + j * BITS);
+  b0[0] = cb_pair<CB>(s[0], s[1]);
+  b0[1] = cb_pair<CB>(s[2], s[3]);
+  b1[0] = cb_pair<CB>(s[4], s[5]);
+  b1[1] = cb_pair<CB>(s[6], s[7]);
+}
+
+template <int BITS, int MT, int CB, bool DIRECT = false>
+__global__ void __launch_bounds__(MM_WARPS * 32) x3_mm_stg_k(const half* __restrict__ xh, int K, int N,
+                                                             const uint32_t* __restrict__ tr, size_t tr_stride,
+                                                             const X3Job* __restrict__ jobs, const int* __restrict__ njobs,
+                                                             float* __restrict__ part, size_t pss, int kps,
+                                                             const uint32_t* __restrict__ tr_hi, int e_hi) {
+  constexpr int W32 = 8 * BITS, ROW = MM_WARPS * W32;  // u32 words of one k-tile row of the CTA's 8 tiles
+  __shared__ __align__(16) half As[MT * 16 * MM_LDA];
+  __shared__ __align__(16) uint32_t Ts[STG_N][MM_KCH][ROW];
+  if (njobs && (int)blockIdx.z >= *njobs) return;
+  const X3Job job = jobs[blockIdx.z];
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const int KT = K / 16, NT = N / 16;
+  const int tn0 = blockIdx.x * MM_WARPS, tn = tn0 + warp;
+  const int ntile = min(MM_WARPS, NT - tn0);  // tiles of this CTA (the last CTA may have fewer)
+  const int k_lo = blockIdx.y * kps, k_hi = min(KT, k_lo + kps);
+  if (k_lo >= k_hi) return;
+  const uint32_t* base = job.e >= e_hi ? tr_hi + (size_t)(job.e - e_hi) * tr_stride : tr + (size_t)job.e * tr_stride;
+  float* pout = part + (size_t)blockIdx.y * pss;
+  const int g = lane >> 2, t = lane & 3;
+  const int vec_row = ntile * W32 / 4;  // 16-byte vectors in one k-tile row
+  auto issue = [&](int kc, int stage) {  // chunk starting at k-tile kc -> Ts[stage]
+    for (int i = threadIdx.x; i < MM_KCH * vec_row; i += MM_WARPS * 32) {
+      const int kk = i / vec_row, v = i % vec_row;
+      if (kc + kk < k_hi)
+        cp_async16(&Ts[stage][kk][v * 4], base + ((size_t)(kc + kk) * NT + tn0) * W32 + v * 4);
+    }
+  };
+  for (int r0 = 0; r0 < job.rows; r0 += 16 * MT) {
+    const int nr = min(16 * MT, job.rows - r0);
+    float acc[MT][2][4];
+#pragma unroll
+    for (int m = 0; m < MT; m++)
+#pragma unroll
+      for (int h = 0; h < 2; h++)
+#pragma unroll
+        for (int i = 0; i < 4; i++) acc[m][h][i] = 0.f;
+    __syncthreads();  // a previous row pass may still read Ts
+#pragma unroll
+    for (int p = 0; p < STG_N - 1; p++) {
+      issue(k_lo + p * MM_KCH, p);
+      cp_async_commit();
+    }
+    int stage = 0;
+    for (int kc = k_lo; kc < k_hi; kc += MM_KCH) {
+      const int nk = min(MM_KCH, k_hi - kc);
+      for (int i = threadIdx.x; i < MT * 16 * 8; i += MM_WARPS * 32) {
+        const int r = i >> 3, c8 = i & 7;
+        uint4 v = make_uint4(0, 0, 0, 0);
+        if (r < nr && c8 < nk * 2)
+          v = *reinterpret_cast<const uint4*>(xh + (size_t)(job.row0 + r0 + r) * K + kc * 16 + c8 * 8);
+        *reinterpret_cast<uint4*>(As + r * MM_LDA + c8 * 8) = v;
+      }
+      cp_async_wait<STG_N - 2>();  // this chunk's group has landed (the later STG_N - 2 may be in flight)
+      __syncthreads();
+      if (DIRECT) {  // decode straight from shared memory; the stage is refilled after this chunk's math
+        if (tn < NT) {
+#pragma unroll
+          for (int kk = 0; kk < MM_KCH; kk++) {
+            if (kk < nk) {
+              uint32_t b0[2], b1[2];
+              decode_smem<BITS, CB>(&Ts[stage][kk][warp * W32], lane, b0, b1);
+#pragma unroll
+              for (int m = 0; m < MT; m++) {
+                if (m * 16 < nr) {
+                  const half* ap = As + (m * 16 + g) * MM_LDA + kk * 16 + 2 * t;
+                  uint32_t a[4];
+                  a[0] = *reinterpret_cast<const uint32_t*>(ap);
+                  a[1] = *reinterpret_cast<const uint32_t*>(ap + 8 * MM_LDA);
+                  a[2] = *reinterpret_cast<const uint32_t*>(ap + 8);
+                  a[3] = *reinterpret_cast<const uint32_t*>(ap + 8 * MM_LDA + 8);
+                  mma16816(acc[m][0], a, b0);
+                  mma16816(acc[m][1], a, b1);
+                }
+              }
+            }
+          }
+        }
+        __syncthreads();  // the stage and As are free
+        issue(kc + (STG_N - 1) * MM_KCH, (stage + STG_N - 1) % STG_N);  // the stage read last iteration
+        cp_async_commit();
+        stage = (stage + 1) % STG_N;
+        continue;
+      }
+      TileRegs<BITS> cur[MM_KCH];
+      if (tn < NT)
+#pragma unroll
+        for (int kk = 0; kk < MM_KCH; kk++)
+#pragma unroll
+          for (int r = 0; r < TileRegs<BITS>::WPL; r++) {
+            const int i = r * 32 + lane;
+            cur[kk].w[r] = i < W32 ? Ts[stage][kk][warp * W32 + i] : 0u;
+          }
+      __syncthreads();  // every warp has its words: the stage can be refilled
+      issue(kc + (STG_N - 1) * MM_KCH, (stage + STG_N - 1) % STG_N);  // the stage read last iteration
+      cp_async_commit();
+      stage = (stage + 1) % STG_N;
+      if (tn < NT) {
+#pragma unroll
+        for (int kk = 0; kk < MM_KCH; kk++) {
+          if (kk < nk) {
+            uint32_t b0[2], b1[2];
+            decode_regs<BITS, CB>(cur[kk], lane, b0, b1);
+#pragma unroll
+            for (int m = 0; m < MT; m++) {
+              if (m * 16 < nr) {
+                const half* ap = As + (m * 16 + g) * MM_LDA + kk * 16 + 2 * t;
+                uint32_t a[4];
+                a[0] = *reinterpret_cast<const uint32_t*>(ap);
+                a[1] = *reinterpret_cast<const uint32_t*>(ap + 8 * MM_LDA);
+                a[2] = *reinterpret_cast<const uint32_t*>(ap + 8);
+                a[3] = *reinterpret_cast<const uint32_t*>(ap + 8 * MM_LDA + 8);
+                mma16816(acc[m][0], a, b0);
+                mma16816(acc[m][1], a, b1);
+              }
+            }
+          }
+        }
+      }
+      __syncthreads();  // As is rewritten by the next chunk
+    }
+    cp_async_wait<0>();
+    if (tn < NT) {
+#pragma unroll
+      for (int m = 0; m < MT; m++)
+#pragma unroll
+        for (int h = 0; h < 2; h++) {
+          const int col = tn * 16 + h * 8 + 2 * t;
+          const int ra = m * 16 + g, rb = ra + 8;
+          if (ra < nr)
+            *reinterpret_cast<float2*>(pout + (size_t)(job.row0 + r0 + ra) * N + col) =
+                make_float2(acc[m][h][0], acc[m][h][1]);
+          if (rb < nr)
+            *reinterpret_cast<float2*>(pout + (size_t)(job.row0 + r0 + rb) * N + col) =
+                make_float2(acc[m][h][2], acc[m][h][3]);
+        }
+    }
+  }
+}
+
+template <int BITS, int CB>
 __global__ void x3_recon_k(const uint32_t* __restrict__ tr, int K, int N, half* __restrict__ out) {
   const int lane = threadIdx.x & 31;
   const long tile = ((long)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
@@ -299,7 +489,7 @@ __global__ void x3_recon_k(const uint32_t* __restrict__ tr, int K, int N, half* 
   if (tile >= (long)(K / 16) * NT) return;
   const int tk = (int)(tile / NT), tn = (int)(tile % NT);
   uint32_t b0[2], b1[2];
-  decode_lane<BITS>(tr + (size_t)tile * 8 * BITS, lane, b0, b1);
+  decode_lane<BITS, CB>(tr + (size_t)tile * 8 * BITS, lane, b0, b1);
   const int g = lane >> 2, t = lane & 3;
   const half* h0 = reinterpret_cast<const half*>(b0);
   const half* h1 = reinterpret_cast<const half*>(b1);
@@ -315,15 +505,44 @@ __global__ void x3_recon_k(const uint32_t* __restrict__ tr, int K, int N, half* 
   o[(2 * t + 9) * N + g + 8] = h1[3];
 }
 
+}  // namespace
+int ds_knob_epoch = 0;
+namespace {
+template <int BITS, bool V2, int CB>
+void launch_mm3(int MT, dim3 grid, const half* xh, const X3W& w, const X3Job* jobs, const int* nj, float* part,
+                size_t pss, int kps, cudaStream_t st) {
+  // DS_X3_STG (bit-identical): 1 | 2 = grouped (expert) one-row launches through x3_mm_stg_k (2: decode from shared
+  // memory); 11 | 12 = every one-row launch. Dense GEMVs with large K splits got slower staged (short K ranges).
+  static int stg_env, stg_dense, seen = -1;  // DS_X3_STG default 2 (1 Dec: B=1 47.24 -> 46.55, B=8 54.02 -> 52.77 ms)
+  // DS_X3_STG_DENSE (bit-identical: mode 2 is v2's arithmetic; default 1 since 6 Dec): dense one-row launches whose K
+  // range per split is at least this many 16-row k-tiles go staged too (1 = 64): wq_b (80), wo_b (128), head (320),
+  // Engram wkv (384). The short ranges of the large-split dense launches stay unstaged (they got slower staged).
+  // 6 Dec, TP=2 at 16k, alternating order, 4 runs each: B=1 38.65 -> 38.26 ms, B=8 50.27 -> 49.72 ms. 0 = off.
+  if (seen != ds_knob_epoch) {
+    const int v = env_int("DS_X3_STG_DENSE", 1);
+    stg_env = env_int("DS_X3_STG", 2), stg_dense = v == 1 ? 64 : v, seen = ds_knob_epoch;
+  }
+  const int stg = stg_env > 10 ? stg_env - 10 : nj ? stg_env : (stg_dense > 0 && kps >= stg_dense ? 2 : 0);
+  if (MT == 1 && V2 && stg == 2)
+    x3_mm_stg_k<BITS, 1, CB, true><<<grid, MM_WARPS * 32, 0, st>>>(xh, w.K, w.N, w.tr, w.tr_stride(), jobs, nj, part, pss, kps, w.tr_hi, w.e_hi);
+  else if (MT == 1 && V2 && stg)
+    x3_mm_stg_k<BITS, 1, CB><<<grid, MM_WARPS * 32, 0, st>>>(xh, w.K, w.N, w.tr, w.tr_stride(), jobs, nj, part, pss, kps, w.tr_hi, w.e_hi);
+  else if (MT == 1)
+    x3_mm_k<BITS, 1, V2, CB><<<grid, MM_WARPS * 32, 0, st>>>(xh, w.K, w.N, w.tr, w.tr_stride(), jobs, nj, part, pss, kps, w.tr_hi, w.e_hi);
+  else if (MT == 2)
+    x3_mm_k<BITS, 2, V2, CB><<<grid, MM_WARPS * 32, 0, st>>>(xh, w.K, w.N, w.tr, w.tr_stride(), jobs, nj, part, pss, kps, w.tr_hi, w.e_hi);
+  else
+    x3_mm_k<BITS, 4, V2, CB><<<grid, MM_WARPS * 32, 0, st>>>(xh, w.K, w.N, w.tr, w.tr_stride(), jobs, nj, part, pss, kps, w.tr_hi, w.e_hi);
+}
+// mul1 (cb 2) keeps v1 and v2; mcg (cb 1, GLM) only v2, and only 4 bits (the GLM pack): fewer instantiations
 template <int BITS, bool V2>
 void launch_mm2(int MT, dim3 grid, const half* xh, const X3W& w, const X3Job* jobs, const int* nj, float* part,
                 size_t pss, int kps, cudaStream_t st) {
-  if (MT == 1)
-    x3_mm_k<BITS, 1, V2><<<grid, MM_WARPS * 32, 0, st>>>(xh, w.K, w.N, w.tr, w.tr_stride(), jobs, nj, part, pss, kps);
-  else if (MT == 2)
-    x3_mm_k<BITS, 2, V2><<<grid, MM_WARPS * 32, 0, st>>>(xh, w.K, w.N, w.tr, w.tr_stride(), jobs, nj, part, pss, kps);
-  else
-    x3_mm_k<BITS, 4, V2><<<grid, MM_WARPS * 32, 0, st>>>(xh, w.K, w.N, w.tr, w.tr_stride(), jobs, nj, part, pss, kps);
+  if (w.cb == 2) launch_mm3<BITS, V2, 2>(MT, grid, xh, w, jobs, nj, part, pss, kps, st);
+  else if constexpr (V2 && BITS == 4) {
+    if (w.cb == 1) launch_mm3<BITS, V2, 1>(MT, grid, xh, w, jobs, nj, part, pss, kps, st);
+    else DIE("EXL3: codebook %d not supported", w.cb);
+  } else DIE("EXL3: codebook %d with %d bits%s not built", w.cb, BITS, V2 ? "" : " (v1)");
 }
 template <int BITS>
 void launch_mm(int MT, dim3 grid, const half* xh, const X3W& w, const X3Job* jobs, const int* nj, float* part,
@@ -383,9 +602,14 @@ int x3_pick_ksplit(int M, const X3W& w) {
   return cdiv(KT, kps);
 }
 
-int x3_mm_dense(const half* xh, const X3W& w, int M, float* part, int ksplit, X3Job* job, cudaStream_t st) {
-  X3Job j{0, 0, M};
-  CK(cudaMemcpyAsync(job, &j, sizeof j, cudaMemcpyHostToDevice, st));
+int x3_mm_dense(const half* xh, const X3W& w, int M, float* part, int ksplit, X3Job* job, cudaStream_t st,
+                const X3Job* dense_jobs) {
+  if (dense_jobs && M <= 64) {
+    job = const_cast<X3Job*>(dense_jobs + M);
+  } else {
+    X3Job j{0, 0, M};
+    CK(cudaMemcpyAsync(job, &j, sizeof j, cudaMemcpyHostToDevice, st));
+  }
   return x3_mm(xh, w, job, nullptr, 1, M, part, (size_t)M * w.N, ksplit, st);
 }
 
@@ -393,13 +617,18 @@ void x3_reconstruct(const X3W& w, int e, half* out, cudaStream_t st) {
   const long tiles = (long)(w.K / 16) * (w.N / 16);
   const uint32_t* tr = w.tr + (size_t)e * w.tr_stride();
   const unsigned grid = (unsigned)cdiv((int)tiles, 8);
-  switch (w.bits) {
-    case 2: x3_recon_k<2><<<grid, 256, 0, st>>>(tr, w.K, w.N, out); break;
-    case 3: x3_recon_k<3><<<grid, 256, 0, st>>>(tr, w.K, w.N, out); break;
-    case 4: x3_recon_k<4><<<grid, 256, 0, st>>>(tr, w.K, w.N, out); break;
-    case 5: x3_recon_k<5><<<grid, 256, 0, st>>>(tr, w.K, w.N, out); break;
-    case 6: x3_recon_k<6><<<grid, 256, 0, st>>>(tr, w.K, w.N, out); break;
-    case 8: x3_recon_k<8><<<grid, 256, 0, st>>>(tr, w.K, w.N, out); break;
+  if (w.cb == 1) {
+    if (w.bits != 4) DIE("EXL3: mcg with %d bits not built", w.bits);
+    x3_recon_k<4, 1><<<grid, 256, 0, st>>>(tr, w.K, w.N, out);
+  } else if (w.cb != 2) {
+    DIE("EXL3: codebook %d not supported", w.cb);
+  } else switch (w.bits) {
+    case 2: x3_recon_k<2, 2><<<grid, 256, 0, st>>>(tr, w.K, w.N, out); break;
+    case 3: x3_recon_k<3, 2><<<grid, 256, 0, st>>>(tr, w.K, w.N, out); break;
+    case 4: x3_recon_k<4, 2><<<grid, 256, 0, st>>>(tr, w.K, w.N, out); break;
+    case 5: x3_recon_k<5, 2><<<grid, 256, 0, st>>>(tr, w.K, w.N, out); break;
+    case 6: x3_recon_k<6, 2><<<grid, 256, 0, st>>>(tr, w.K, w.N, out); break;
+    case 8: x3_recon_k<8, 2><<<grid, 256, 0, st>>>(tr, w.K, w.N, out); break;
     default: DIE("EXL3: %d bits not supported", w.bits);
   }
   CK(cudaGetLastError());
@@ -430,7 +659,7 @@ void x3_linear(const void* x, bool xf32, int ldx, int M, const X3W& w, void* out
       if (ks < 1) DIE("x3_linear: part scratch too small (%d x %d)", M, w.N);
     }
     if (M <= 64) {
-      ks = x3_mm_dense(s.xh, w, M, s.part, ks, s.job, st);
+      ks = x3_mm_dense(s.xh, w, M, s.part, ks, s.job, st, s.dense_jobs);
     } else {  // no wq scratch: the skinny kernel loops over 64-row passes
       X3Job j{0, 0, M};
       CK(cudaMemcpyAsync(s.job, &j, sizeof j, cudaMemcpyHostToDevice, st));
@@ -456,7 +685,7 @@ static uint16_t f2h_bits(double v) {
   return __half_raw(h).x;
 }
 
-void x3_host_decode_tile(const uint32_t* tile, int bits, uint16_t out[256]) {
+void x3_host_decode_tile(const uint32_t* tile, int bits, uint16_t out[256], int cb) {
   const int ring = 256 * bits;
   auto bit = [&](int i) -> uint32_t { return (tile[i / 32] >> (31 - (i % 32))) & 1u; };
   const double scale = h2f(0x1eee), bias = h2f(0xc931);
@@ -465,23 +694,29 @@ void x3_host_decode_tile(const uint32_t* tile, int bits, uint16_t out[256]) {
     const int start = (end - 16 + ring) % ring;
     uint32_t s = 0;
     for (int b = 0; b < 16; b++) s = (s << 1) | bit((start + b) % ring);
-    const uint32_t x = s * 0x83DCD12Du;
-    const double h = 1024 + (x & 255) + ((x >> 8) & 255) + ((x >> 16) & 255) + ((x >> 24) & 255);
-    // fp64 multiply-add then one rounding to fp16 (the format's definition). h*scale+bias is exact in fp64 and,
-    // with h <= 2044 and an 11-bit scale, exact in fp32 too, so rounding through float is the same single rounding.
-    const double v = h * scale + bias;
+    double v;
+    if (cb == 1) {  // mcg: two fp16 halves summed, one rounding (the sum of two fp16 is exact in fp64)
+      const uint32_t x = ((s * 0xCBAC1FEDu) & 0x8fff8fffu) ^ 0x3b603b60u;
+      v = (double)h2f((uint16_t)(x & 0xffff)) + (double)h2f((uint16_t)(x >> 16));
+    } else {
+      const uint32_t x = s * 0x83DCD12Du;
+      const double h = 1024 + (x & 255) + ((x >> 8) & 255) + ((x >> 16) & 255) + ((x >> 24) & 255);
+      // fp64 multiply-add then one rounding to fp16 (the format's definition). h*scale+bias is exact in fp64 and,
+      // with h <= 2044 and an 11-bit scale, exact in fp32 too, so rounding through float is the same single rounding.
+      v = h * scale + bias;
+    }
     const int lane = p / 8, j = p % 8;
     const int row = 2 * (lane % 4) + (j & 1) + 8 * ((j >> 1) & 1), col = lane / 4 + 8 * (j >> 2);
     out[row * 16 + col] = f2h_bits(v);
   }
 }
 
-void x3_host_dequant(const uint32_t* tr, const half* suh, const half* svh, int K, int N, int bits, double* W) {
+void x3_host_dequant(const uint32_t* tr, const half* suh, const half* svh, int K, int N, int bits, double* W, int cb) {
   const int KT = K / 16, NT = N / 16;
   uint16_t t[256];
   for (int tk = 0; tk < KT; tk++)
     for (int tn = 0; tn < NT; tn++) {
-      x3_host_decode_tile(tr + ((size_t)tk * NT + tn) * 8 * bits, bits, t);
+      x3_host_decode_tile(tr + ((size_t)tk * NT + tn) * 8 * bits, bits, t, cb);
       for (int r = 0; r < 16; r++)
         for (int c = 0; c < 16; c++) W[(size_t)(tk * 16 + r) * N + tn * 16 + c] = h2f(t[r * 16 + c]);
     }

@@ -10,12 +10,21 @@
 #include <cuda_fp16.h>
 #include "common.h"
 
+// bench knob epoch (DsModel::set_knobs; 1 Dec): per-call knobs (DS_X3_STG*, DS_ATTN_X*, DS_ATTN_INV / DS_FAST) are
+// re-read from the environment when it changes, so ds_check can time several variants in one process
+extern int ds_knob_epoch;
+
 // One EXL3 linear (or E of them with fixed strides: a layer's routed experts), possibly a tensor-parallel slice.
 struct X3W {
   const uint32_t* tr = nullptr;  // tiles [E][K/16][N/16][8*bits] u32
   const half* suh = nullptr;     // [E][K]
   const half* svh = nullptr;     // [E][N]
   int K = 0, N = 0, bits = 0, E = 1;
+  int cb = 2;  // codebook (exllamav3 numbering): 2 = mul1 (DeepSeek packs), 1 = mcg (GLM-5.3-Flash pack; the development notes)
+  // optional second expert set (grouped launches; DS_MOE_FUSE13): job experts e >= e_hi read tr_hi + (e - e_hi) x the
+  // same stride (two same-shaped matrices, e.g. w1 and w3, in one launch)
+  const uint32_t* tr_hi = nullptr;
+  int e_hi = 1 << 30;
   size_t tr_stride() const { return (size_t)(K / 16) * (N / 16) * 8 * bits; }  // u32 words per expert
 };
 
@@ -36,7 +45,8 @@ void x3_had_in(const void* x, bool xf32, int ldx, int M, const X3W& w, half* xh,
 int x3_mm(const half* xh, const X3W& w, const X3Job* jobs, const int* njobs_dev, int njobs_max, int max_rows,
            float* part, size_t part_split_stride, int ksplit, cudaStream_t st);
 // Convenience: one dense linear over M rows (job {0, 0, M}); jobs scratch = a device X3Job slot.
-int x3_mm_dense(const half* xh, const X3W& w, int M, float* part, int ksplit, X3Job* job_scratch, cudaStream_t st);
+int x3_mm_dense(const half* xh, const X3W& w, int M, float* part, int ksplit, X3Job* job_scratch, cudaStream_t st,
+                const X3Job* dense_jobs = nullptr);
 
 // out[row][col] (op)= alpha[row] * svh_e[col] * H128(sum_ks part[ks][row])[col]. out bf16 or fp32 (ldo), accumulate:
 // add to out instead of overwriting. alpha / row_e / nrows_dev optional (1, expert 0, M).
@@ -55,12 +65,16 @@ struct X3Scratch {
   float* part = nullptr;
   half* wq = nullptr;
   X3Job* job = nullptr;
+  // optional [65]: {0, 0, M} for M = 0..64, filled once; x3_linear then launches dense passes without a host upload
+  // (a capture-safe launch: a pageable host-to-device copy in a CUDA graph would replay from a dead stack address)
+  const X3Job* dense_jobs = nullptr;
   size_t xh_elems = 0, part_elems = 0, wq_elems = 0;
 };
 void x3_linear(const void* x, bool xf32, int ldx, int M, const X3W& w, void* out, bool of32, int ldo, bool accumulate,
                const X3Scratch& s, cudaStream_t st, const float* alpha = nullptr);
 int x3_pick_ksplit(int M, const X3W& w);
 
-// Host reference (tests): Wq tile decode to fp16 bits, and the full fp64 dequantization W [K][N].
-void x3_host_decode_tile(const uint32_t* tile, int bits, uint16_t out[256]);  // out[row*16+col] fp16 bits
-void x3_host_dequant(const uint32_t* tr, const half* suh, const half* svh, int K, int N, int bits, double* W);
+// Host reference (tests): Wq tile decode to fp16 bits, and the full fp64 dequantization W [K][N]. cb: 2 mul1, 1 mcg.
+void x3_host_decode_tile(const uint32_t* tile, int bits, uint16_t out[256], int cb = 2);  // out[row*16+col] fp16 bits
+void x3_host_dequant(const uint32_t* tr, const half* suh, const half* svh, int K, int N, int bits, double* W,
+                     int cb = 2);

@@ -100,6 +100,12 @@ MODEL=q4n Q4_DENSE8=1 LM8=1 HC8=1 STATE=bf16 KV8=1 KV_GB=22 MAX_SEQS=64 SNAPSHOT
   `model.safetensors.index.json` and shards 47-48 (the Engram tables). The Engram hashing tables (`data/ds_meta.bin`)
   are built automatically on first start (a few seconds, logged). Then on the second
   box `DS_ADDR=<first box's fabric IP> ./run_ds1.sh`, on the first `DS_WORLD=2 DS_RANK=0 DS_ADDR=<same IP> MODEL=ds ./run.sh`.
+  Drafting (0.7.2): `run.sh <port> 1` drafts with the checkpoint's own DSpark head (its `mtp.*` blocks, 3.4 GiB on the
+  first box); the second box needs `DS_MTP=1` in its environment too. The depth is chosen per request from measured
+  acceptance and step time (`DS_MTP_AUTO`, default on; `DS_MTP_AUTO=0 DS_MTP_K=<1-5>` fixes it). Greedy output is the
+  same with or without drafts. `DS_SNAP_DIR=<dir>` keeps prompt snapshots (packs, long system prompts) on disk, so they
+  survive a restart (`DISK_SNAP_GB` caps it); `engine/tools/ds_memguard.sh` stops the servers on a box whose free
+  memory falls below `FLOOR_GIB` (8) instead of letting it hang.
 
 Both two-box modes use NCCL over the QSFP link. Set `NCCL_SOCKET_IFNAME` to the QSFP interface (e.g. `enp1s0f1np1`;
 `ip -br link` lists the interfaces, `ibdev2netdev` maps RoCE devices to them). If the box has two fabric ports, also pin

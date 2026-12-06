@@ -5,6 +5,13 @@
 //   decode <n>         the first T-n tokens as a prefill in CHUNK-row steps (env, default 512), then n one-row steps
 //                      fed the file's next tokens (teacher forcing); logits of those n rows -> <prefix>_logits.f32
 //   bench <B> <ctx> <steps>   B sequences (the file's tokens, repeated) prefilled to ctx, then timed greedy decode steps
+//   snap <n>           paged-state snapshot / restore byte check (needs MAX_SLOTS=2): slot 0 prefills [0, L) (L = SNAP_AT,
+//                      default T/2 rounded to odd: mid-page, mid-pair), a snapshot is taken as the scheduler takes one
+//                      (full pages shared, the partial page copy_page()d, copy_slot to the snapshot slot), slot 0 runs
+//                      [L, T-n) + n decode steps, then slot 1 restores from the snapshot and runs the same; their logits
+//                      (prompt end + decode) must be byte-identical. SNAP_TIER=1: slot 1 restores through the
+//                      snapshot tier instead (tier_put of the snapshot, tier_get into slot 1's own pages: host memory
+//                      with HOST_SNAP_GB, the disk with DS_SNAP_DIR and HOST_SNAP_GB=0)
 // env: DS_DUMP=all|l,l,..  stream dumps <prefix>_h<l>.f32 ([rows][4][5120] f32, rows in step order)
 //      DS_STREAM=1 (layer streaming, world 1), DS_LAYERS=n, DS_WORLD / DS_RANK / DS_ADDR (rank 1 runs follow())
 //      MAX_CTX (default: T + 64), MAX_SLOTS (default B)
@@ -41,11 +48,14 @@ int main(int argc, char** argv) {
   const int T = (int)toks.size();
   const std::string out = argv[5], mode = argv[6];
   int B = 1, ctx = T, steps = 0, ndec = 0;
-  if (mode == "decode" || mode == "ragged") ndec = atoi(argv[7]);
+  if (mode == "decode" || mode == "ragged" || mode == "snap") ndec = atoi(argv[7]);
   if (mode == "bench") B = atoi(argv[7]), ctx = atoi(argv[8]), steps = atoi(argv[9]);
   const int chunk = env_int("CHUNK", 512);
-  const int max_ctx = env_int("MAX_CTX", std::max(T, ctx + steps) + 64);
-  const int keep = mode == "prefill" ? env_int("KEEP", T) : ndec;
+  int bench_extra = 0;  // DS_BENCH_VARIANTS: the variant loop's positions after the timed decode
+  if (const char* vs = getenv("DS_BENCH_VARIANTS"); vs && mode == "bench")
+    bench_extra = (1 + (int)std::count(vs, vs + strlen(vs), ';')) * env_int("DS_BENCH_REPS", 2) * (steps + 3) + 3;
+  const int max_ctx = env_int("MAX_CTX", std::max(T, ctx + steps + bench_extra) + 64);
+  const int keep = mode == "prefill" ? env_int("KEEP", T) : mode == "snap" ? ndec + 1 : ndec;
   int max_rows = mode == "prefill" ? T : std::max(chunk, B);
   max_rows = env_int("MAX_ROWS", max_rows);
   DsModel m;
@@ -61,7 +71,11 @@ int main(int argc, char** argv) {
       }
     }
   }
-  m.load(argv[1], argv[2], argv[3], max_rows, std::max(keep, B), env_int("MAX_SLOTS", B), max_ctx);
+  const int nslots = env_int("MAX_SLOTS", B);
+  if (mode == "snap" && nslots < 2) DIE("snap needs MAX_SLOTS=2");
+  // snap: one snapshot slot and a spare run of pages past the live slots' identity runs (for the partial-page copy)
+  m.load(argv[1], argv[2], argv[3], max_rows, std::max(keep, B), nslots, max_ctx, mode == "snap" ? 1 : 0,
+         mode == "snap" ? (nslots + 1) * cdiv(max_ctx + 1, ds::PG) : 0);
   if (m.rank > 0) {
     m.follow();
     return 0;
@@ -107,6 +121,69 @@ int main(int argc, char** argv) {
       if (m.run_layers == ds::NL) take_logits(1);
     }
     printf("decode %d steps: %.1f ms/step\n", ndec, 1000 * (now_s() - t0) / std::max(1, ndec));
+  } else if (mode == "snap") {
+    const int T0 = T - ndec, L = env_int("SNAP_AT", (T0 / 2) | 1), pg = ds::PG, mp = m.max_pages;
+    if (L <= 0 || L >= T0) DIE("SNAP_AT %d outside (0, %d)", L, T0);
+    auto prefill = [&](int slot, int a, int b, bool want) {  // chunks of [a, b), DS_CONE policy towards b
+      for (int c0 = a; c0 < b; c0 += chunk) {
+        const int n = std::min(chunk, b - c0), last = c0 + n == b;
+        h.clear();
+        h.add(slot, c0, toks.data() + c0, n, want && last ? 1 : 0, 0, 0, m.cone_mid < 0 || b - (c0 + n) < m.cone_rows);
+        m.forward(h);
+      }
+    };
+    auto cont = [&](int slot) {  // [L, T0) then ndec decode steps: logits of the prompt end + every decode row
+      std::vector<float> v;
+      auto grab = [&] {
+        const size_t o = v.size();
+        v.resize(o + ds::VOC);
+        CK(cudaMemcpy(v.data() + o, m.logits, (size_t)ds::VOC * 4, cudaMemcpyDeviceToHost));
+      };
+      prefill(slot, L, T0, true);
+      grab();
+      for (int i = 0; i < ndec; i++) {
+        h.clear();
+        h.add(slot, T0 + i, toks.data() + T0 + i, 1, 1);
+        m.forward(h);
+        grab();
+      }
+      return v;
+    };
+    m.reset_slot(0), m.reset_slot(1);
+    prefill(0, 0, L, false);
+    const int full = L / pg, spare = m.max_slots * mp;  // the first page past the live slots' identity runs
+    std::vector<int> sp(m.h_block_table.begin(), m.h_block_table.begin() + full);  // the snapshot's pages
+    if (L % pg) m.copy_page(m.h_block_table[full], spare), sp.push_back(spare);
+    m.copy_slot(0, m.max_slots);
+    const double t0 = now_s();
+    auto x = cont(0);  // slot 0 keeps writing its own pages from position L on (its partial page included)
+    printf("snap: slot 0 prefill %d + continuation %d + %d decode: %.2f s\n", L, T0 - L, ndec, now_s() - t0);
+    int* bt1 = &m.h_block_table[(size_t)mp];
+    if (env_int("SNAP_TIER", 0)) {  // through the tier: slot 1 keeps its own (identity) pages
+      if (!m.tier_on()) DIE("SNAP_TIER needs HOST_SNAP_GB or DS_SNAP_DIR");
+      const std::vector<int> pre(toks.begin(), toks.begin() + L);
+      const uint64_t id = 0x5eed000000000000ull + (uint64_t)L;
+      m.tier_put(id, m.max_slots, sp, pre);
+      m.reset_slot(1);
+      if (!m.tier_get(id, 1, std::vector<int>(bt1, bt1 + sp.size()))) DIE("tier_get failed");
+      printf("snap: restored through the tier (%s)\n", m.tier_host_cap ? "host" : "disk");
+    } else {
+      for (int i = 0; i < full; i++) bt1[i] = sp[i];  // restore: the snapshot's full pages shared
+      if (L % pg) m.copy_page(sp[full], bt1[full]);   // its partial page copied into slot 1's own
+      m.copy_slot(m.max_slots, 1);
+    }
+    auto y = cont(1);
+    int same = 0;
+    std::string per;
+    for (int r = 0; r <= ndec; r++) {
+      const bool eq = !memcmp(x.data() + (size_t)r * ds::VOC, y.data() + (size_t)r * ds::VOC, (size_t)ds::VOC * 4);
+      same += eq;
+      per += eq ? " =" : " X";
+    }
+    printf("snap at %d (page %d, offset %d): restored vs original %s (%d/%d rows:%s)\n", L, full, L % pg,
+           same == ndec + 1 ? "BYTE-IDENTICAL" : "DIFFERS", same, ndec + 1, per.c_str());
+    write_f32(out + "_restored_logits.f32", y.data(), y.size());
+    lg = x;
   } else if (mode == "ragged") {
     // ragged (the Mac engine's --ragged-big): sequence A (slot 0) = the file's tokens in CHUNK-row chunks with the
     // DS_CONE policy, sequence B (slot 1) = 600 tokens from the file's middle in one chunk. Run each alone, then
@@ -191,7 +268,38 @@ int main(int argc, char** argv) {
       for (int b = 0; b < B; b++) last[b] = m.h_argmax[b];
     }
     const double dt = (now_s() - t0) / steps;
-    printf("decode B=%d at %d: %.2f ms/step, %.1f tok/s aggregate\n", B, ctx, 1000 * dt, B / dt);
+    printf("decode B=%d at %d: %.2f ms/step, %.1f tok/s aggregate (graphs: %ld captured, %ld replays)\n", B, ctx,
+           1000 * dt, B / dt, m.graph_captures, m.graph_replays);
+    // DS_BENCH_VARIANTS="name|K=V K=V;name|..." (1 Dec): then time each variant in this process (per-call knobs only,
+    // via set_knobs on both ranks), DS_BENCH_REPS rounds (2) in order, 3 warm steps each. Name every varied knob in
+    // every variant. Attention keys are capped (window + top-k), so the growing position does not change the work.
+    if (const char* vs = getenv("DS_BENCH_VARIANTS")) {
+      std::vector<std::pair<std::string, std::string>> var;
+      for (std::string all = vs; !all.empty();) {
+        const size_t sc = all.find(';');
+        const std::string v = all.substr(0, sc);
+        const size_t bar = v.find('|');
+        if (!v.empty()) var.push_back({v.substr(0, bar), bar == std::string::npos ? "" : v.substr(bar + 1)});
+        all = sc == std::string::npos ? "" : all.substr(sc + 1);
+      }
+      int pos = ctx + steps + 3;
+      const int reps = env_int("DS_BENCH_REPS", 2);
+      for (int rep = 0; rep < reps; rep++)
+        for (auto& [name, kv] : var) {
+          m.set_knobs(kv);
+          double tv = 0;
+          for (int i = 0; i < steps + 3; i++, pos++) {
+            if (i == 3) tv = now_s();
+            h.clear();
+            for (int b = 0; b < B; b++) h.add(b, pos, &last[b], 1, 1);
+            m.forward(h);
+            for (int b = 0; b < B; b++) last[b] = m.h_argmax[b];
+          }
+          const double d = (now_s() - tv) / steps;
+          printf("variant %s (rep %d): decode B=%d at %d: %.2f ms/step, %.1f tok/s aggregate\n", name.c_str(), rep, B,
+                 ctx, 1000 * d, B / d);
+        }
+    }
   } else {
     DIE("unknown mode %s", mode.c_str());
   }

@@ -1,6 +1,7 @@
 #!/bin/bash
 # DeepSeek V4.1 tensor-parallel rank 1 on the peer box; start before/with rank 0's MODEL=ds run.sh.
 # usage: DS_ADDR=<rank0 fabric ip> [same MAX_SEQS/PREFILL_CHUNK/MAX_CTX/SNAPSHOTS as rank 0] ./run_ds1.sh
+# [MTP] with rank 0 at spec=1 (DSpark drafts): DS_MTP=1 here too (rank 1 runs every draft pass)
 cd "$(dirname "$0")"
 SNAP=${SNAP:-$(ls -d ~/.cache/huggingface/hub/models--Mia-AiLab--DeepSeek-V4.1-Flash-1017-EXL3-EAQ-v1-2.9-bpw/snapshots/*)}
 export DS_RELEASE=${DS_RELEASE:-$(ls -d ~/.cache/huggingface/hub/models--deepseek-ai--DeepSeek-V4.1-Flash-1017/snapshots/*)}

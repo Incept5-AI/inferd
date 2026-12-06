@@ -43,7 +43,7 @@ a checkpoint without a chat template is served with the official DeepSeek-V4.1-F
 | **Qwen3.8-Flash-Next** | `fn` | `nvidia/Qwen3.8-Flash-Next-FP4-Local` | built-in MTP | 1, or 2 (expert parallel) |
 | **Inkling 2 Mini** | `ink` | `thinkingmachines/Inkling-2-Mini` | DSpark | 1 |
 | **Qwen3.6-35B-A3B** | `q36` | `unsloth/Qwen3.6-35B-A3B-NVFP4` | built-in MTP | 1 |
-| **DeepSeek V4.1 Flash** | `ds` | `Mia-AiLab/DeepSeek-V4.1-Flash-1017-EXL3-EAQ-v1-2.9-bpw` (+ from the official release only its config, index and the two Engram-table shards) | none | 2 (tensor parallel) |
+| **DeepSeek V4.1 Flash** | `ds` | `Mia-AiLab/DeepSeek-V4.1-Flash-1017-EXL3-EAQ-v1-2.9-bpw` (+ from the official release only its config, index and the two Engram-table shards) | its own DSpark head (0.7.2) | 2 (tensor parallel) |
 | **Qwen3 Embedding** 0.6B / 4B / 8B | `run_emb.sh` | the HF repos, served bf16 / 8-bit / 4-bit | n/a | 1 |
 
 Spark checkpoints load natively as HF safetensors in their quantized formats (NVFP4, per-channel FP8, MXFP8: the

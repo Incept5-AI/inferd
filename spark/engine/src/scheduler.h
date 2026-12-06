@@ -14,6 +14,8 @@
 #include "ink_drafter.h"  // Inkling 2 Mini (ink_inferd): its own Drafter (DSpark), same interface
 #elif defined(DS)
 #include "ds_drafter.h"  // DeepSeek V4.1 (ds_inferd): no drafter yet
+#elif defined(GLM)
+#include "glm_drafter.h"  // GLM-5.3-Flash (glm_inferd): no drafter yet
 #else
 #include "drafter.h"
 #endif
@@ -48,6 +50,7 @@ struct Req {
   int turn_snap = -1;        // the final turn header's position (a conversation's own snapshot, not a shared hint)
   int src_len = 0;           // the snapshot this request restored from (length, hash), 0: none
   uint64_t src_hash = 0;
+  std::vector<uint64_t> phash;  // SNAP_HOLD_WAIT: prefix hashes of the prompt while waiting ([L] = hash of [0, L))
   int cached = 0;            // prompt tokens restored from a snapshot
   bool gen_snap = false;     // the front end expects the next turn to re-render this reply token for token
   // runtime
@@ -92,13 +95,17 @@ class Scheduler {
   Model& m;
   Drafter* dr;  // null: no speculation
   SchedSink sink;
-  int max_slots, block, prefill_chunk, prefill_busy, max_ctx;
+  int max_slots, block, prefill_chunk, prefill_busy, max_ctx, prefill_solo = 0;
   std::list<std::shared_ptr<Req>> waiting, running;
   std::vector<int> free_slots, free_pages, page_ref, free_sslots;
   std::list<Snapshot> snaps;
   int min_snap = 256;
   int end_snap = 1;
   int snap_log = env_int("SNAP_LOG", 0);
+  // SNAP_HOLD_WAIT (opt-in, host-only; inferd f18d131): eviction spares the snapshot each waiting request would resume
+  // from (its deepest prefix snapshot) until nothing else is left. 0 = the old rule.
+  int hold_wait = env_int("SNAP_HOLD_WAIT", 0);
+  long stat_hold_spared = 0, stat_hold_broken = 0;  // evictions the hold redirected / that had to take a held snapshot
   long steps = 0, emitted = 0, seq_cycles = 0, cache_hits = 0, cached_tokens = 0;
   // step-time breakdown since the last log line: drafts, host part of forward, wait for the GPU, the rest of the step
   double p_draft = 0, p_host = 0, p_wait = 0, p_all = 0;
@@ -126,6 +133,9 @@ class Scheduler {
 #elif defined(DS)
   static constexpr bool kLogitsF32 = true;
   static constexpr int kLogitsLd = ds::VOC, kVocab = ds::VOC, kHid = 0;  // no image input
+#elif defined(GLM)
+  static constexpr bool kLogitsF32 = true;
+  static constexpr int kLogitsLd = glm::VOC, kVocab = glm::VOC, kHid = 0;  // no image input yet
 #else
   static constexpr bool kLogitsF32 = false;
   static constexpr int kLogitsLd = VOCAB, kVocab = VOCAB, kHid = HID;
@@ -137,6 +147,9 @@ class Scheduler {
     block = d ? d->block : 1;
     prefill_chunk = env_int("PREFILL_CHUNK", 2048);
     prefill_busy = env_int("PREFILL_BUSY", 1024);  // prefill rows per step while sequences are decoding
+    // PREFILL_SOLO (0 = off): rows per step when one request is prefilling and nothing else runs (wider chunks amortize
+    // weight streaming; any concurrency keeps PREFILL_CHUNK / PREFILL_BUSY). Needs inferd's max_rows >= it (server.cu).
+    prefill_solo = env_int("PREFILL_SOLO", 0);
     max_ctx = env_int("MAX_CTX", 262144);
     for (int i = max_slots - 1; i >= 0; i--) free_slots.push_back(i);
     for (int p = m.n_pages - 1; p >= 0; p--) free_pages.push_back(p);
@@ -148,7 +161,7 @@ class Scheduler {
 #else
     end_snap = env_int("END_SNAP", 0);  // the DFlash2 ring is not position-addressed like the MTP state
 #endif
-#if defined(INK) || defined(DS)
+#if defined(INK) || defined(DS) || defined(GLM)
     max_ctx = std::min(max_ctx, m.max_ctx);  // the block table's row length (DS: the state's capacity)
     end_snap = env_int("END_SNAP", 1);       // all state is position-addressed
 #endif
@@ -175,8 +188,15 @@ class Scheduler {
     // snapshot positions: the front end's hints plus the start of the final turn header (the next turn of a chat
     // agent re-renders everything before it identically)
     int P = (int)r->prompt.size();
+#ifdef DS
+    constexpr int kTurnTok = 128803;  // <｜User｜>: before it the prefix is shared (a pack's system prompt, earlier turns)
+#elif defined(GLM)
+    constexpr int kTurnTok = 154827;  // <|user|> (GLM-5.3-Flash; the development notes): without it GLM never got a turn snapshot
+#else
+    constexpr int kTurnTok = 248045;  // <|im_start|>
+#endif
     for (int i = P - 1; i >= 0; i--)
-      if (r->prompt[i] == 248045) {  // <|im_start|>
+      if (r->prompt[i] == kTurnTok) {
         if (std::find(r->snap_at.begin(), r->snap_at.end(), i) == r->snap_at.end()) r->turn_snap = i;
         r->snap_at.push_back(i);
         break;
@@ -259,7 +279,7 @@ class Scheduler {
       }
     }
 #endif
-#if !defined(DS)
+#if !defined(DS) && !defined(GLM)
     // SPEC_Q (2026-11-26; Inkling's DSpark too since 2026-11-26 night, the development notes): sampled requests get drafts sampled
     // from the drafter's own processed distribution (verified with min(1, p/q) in the sampler); greedy requests and
     // SPEC_Q=0 keep deterministic drafts.
@@ -320,7 +340,7 @@ class Scheduler {
       }
     }
     int budget = m.max_rows - (int)hs.tokens.size();
-    budget = std::min(budget, S ? prefill_busy : prefill_chunk);
+    budget = std::min(budget, S ? prefill_busy : !S && pre.size() == 1 && prefill_solo > prefill_chunk ? prefill_solo : prefill_chunk);
     int vrows = (int)hs.tokens.size();
     struct Pf { Req* r; int row0, n; };
     std::vector<Pf> pfs;
@@ -515,7 +535,7 @@ class Scheduler {
       if (dr) {
         const int nd = ndr(i);
         const int* dp = dptr(i);
-#if !defined(DS)
+#if !defined(DS) && !defined(GLM)
         bool q = dr->q_on && r->temperature >= 1e-5f;
 #ifdef FN
         q = q && r->cdraft.empty();  // a copy chain's drafts are deterministic
@@ -547,7 +567,7 @@ class Scheduler {
       }
       CK(cudaEventRecord(s_ev0, m.st));
     }
-#if !defined(DS)
+#if !defined(DS) && !defined(GLM)
     const int* qid = dr && dr->q_on ? dr->d_qid : nullptr;
     const float* qp = dr && dr->q_on ? dr->d_qp : nullptr;
 #else
@@ -574,16 +594,53 @@ class Scheduler {
   void unref_page(int p) {
     if (--page_ref[p] == 0) free_pages.push_back(p);
   }
+  // SNAP_HOLD_WAIT: the snapshots waiting requests would resume from (the longest snapshot shorter than the prompt whose
+  // hash matches the prompt's prefix hash; admit() also compares tokens, a hash match is enough to decide what to spare)
+  void wait_holds(std::unordered_set<const Snapshot*>& held) {
+    for (auto& r : waiting) {
+      const int P = (int)r->prompt.size();
+      if ((int)r->phash.size() != P + 1) {
+        r->phash.resize(P + 1);
+        r->phash[0] = 1469598103934665603ULL;
+        for (int i = 0; i < P; i++) r->phash[i + 1] = fnv_step(r->phash[i], r->prompt[i]);
+      }
+      const Snapshot* b = nullptr;
+      for (auto& sn : snaps) {
+        const int L = (int)sn.toks.size();
+        if (L < P && r->phash[L] == sn.hash && (!b || L > (int)b->toks.size())) b = &sn;
+      }
+      if (b) held.insert(b);
+    }
+  }
   bool evict_one(const Snapshot* keep) {
-    auto victim = snaps.end();
-    for (auto it = snaps.begin(); it != snaps.end(); ++it)
-      if (&*it != keep && (victim == snaps.end() || (it->superseded && !victim->superseded) ||
-                           (it->superseded == victim->superseded && it->used < victim->used)))
-        victim = it;
+    std::unordered_set<const Snapshot*> held;
+    if (hold_wait && !waiting.empty()) wait_holds(held);
+    auto pick = [&](bool spare) {
+      auto victim = snaps.end();
+      for (auto it = snaps.begin(); it != snaps.end(); ++it)
+        if (&*it != keep && !(spare && held.count(&*it)) &&
+            (victim == snaps.end() || (it->superseded && !victim->superseded) ||
+             (it->superseded == victim->superseded && it->used < victim->used)))
+          victim = it;
+      return victim;
+    };
+    auto victim = pick(!held.empty());
+    if (!held.empty()) {
+      if (victim == snaps.end()) {  // only held snapshots left: take one as before
+        victim = pick(false);
+        if (victim != snaps.end()) stat_hold_broken++;
+      } else if (pick(false) != victim) {
+        stat_hold_spared++;
+      }
+    }
     if (victim == snaps.end()) return false;
     if (snap_log)
-      fprintf(stderr, "evict: len %zu end %d superseded %d age %.0f s, hits %ld; free pages %zu, sslots %zu, %zu snaps\n", victim->toks.size(),
-              victim->is_end, victim->superseded, now() - victim->used, victim->hits, free_pages.size(), free_sslots.size(), snaps.size());
+      fprintf(stderr, "evict: len %zu end %d superseded %d age %.0f s, hits %ld; free pages %zu, sslots %zu, %zu snaps%s\n", victim->toks.size(),
+              victim->is_end, victim->superseded, now() - victim->used, victim->hits, free_pages.size(), free_sslots.size(), snaps.size(),
+              held.empty() ? "" : held.count(&*victim) ? " [held]" : " [hold]");
+#ifdef DS
+    tier_spill(*victim);
+#endif
     for (int p : victim->pages) unref_page(p);
     free_sslots.push_back(victim->sslot);
     snaps.erase(victim);
@@ -613,6 +670,15 @@ class Scheduler {
     }
   }
 
+#ifdef DS
+  // DS snapshot tier (DsModel::tier_put; the development notes, 30 Nov): an evicted snapshot of at least TIER_MIN tokens is saved
+  // to host memory / disk before its pages go; with a disk tier, long snapshots are also written through when taken,
+  // so a pack survives a restart. Superseded turn snapshots are not kept (their conversation moved on).
+  void tier_spill(const Snapshot& sn) {
+    if (m.tier_on() && !sn.superseded && (int)sn.toks.size() >= m.tier_min)
+      m.tier_put(sn.hash, sn.sslot, sn.pages, sn.toks);
+  }
+#endif
   // true if a new snapshot was added (it is then snaps.back())
   bool take_snapshot(Req* r, int L) {
     uint64_t h = 1469598103934665603ULL;
@@ -645,6 +711,9 @@ class Scheduler {
     }
     m.copy_slot(r->slot, sn.sslot);
     if (dr) dr->copy_slot(r->slot, sn.sslot);
+#ifdef DS
+    if (!m.tier_dir.empty() && L >= m.tier_min) m.tier_put(sn.hash, sn.sslot, sn.pages, sn.toks);  // write-through
+#endif
     sn.used = now();
     sn.turn = L == r->turn_snap;
     // The turn snapshot this request resumed from is now extended by this one: the conversation's next turn will hit
@@ -731,7 +800,13 @@ class Scheduler {
       int need = cdiv(P + r->max_tokens + block + 1, PAGE);
       // longest snapshot that is a prefix of the prompt (leaving at least one token to compute)
       Snapshot* best = nullptr;
-      if (!snaps.empty()) {
+      uint64_t tier_id = 0;  // DS: a longer prefix found in the snapshot tier (host / disk) than on the GPU
+      int tier_L = 0;
+      bool any_tier = false;
+#ifdef DS
+      any_tier = !m.tier.empty();
+#endif
+      if (!snaps.empty() || any_tier) {
         std::vector<uint64_t> H(P + 1);
         H[0] = 1469598103934665603ULL;
         for (int i = 0; i < P; i++) H[i + 1] = fnv_step(H[i], r->prompt[i]);
@@ -741,8 +816,16 @@ class Scheduler {
               std::equal(sn.toks.begin(), sn.toks.end(), r->prompt.begin()))
             best = &sn;
         }
+#ifdef DS
+        const int gL = best ? (int)best->toks.size() : 0;
+        for (auto& [id, e] : m.tier)
+          if (e.L > std::max(gL, tier_L) && e.L < P && H[e.L] == id && (int)e.toks.size() == e.L &&
+              std::equal(e.toks.begin(), e.toks.end(), r->prompt.begin()))
+            tier_id = id, tier_L = e.L;
+        if (tier_L) best = nullptr;  // restore from the tier into fresh pages
+#endif
       }
-      int L = best ? (int)best->toks.size() : 0, shared = L / PAGE;
+      int L = best ? (int)best->toks.size() : tier_L, shared = best ? L / PAGE : 0;
       if (snap_log) fprintf(stderr, "admit: P %d restored %d, free pages %zu, %zu snaps\n", P, L, free_pages.size(), snaps.size());
       int fresh = need - shared;
       while ((int)free_pages.size() < fresh && evict_one(best)) {
@@ -769,6 +852,14 @@ class Scheduler {
         if (best->is_end) r->snap_at.clear();  // only a short tail to compute: a header snapshot would cost another agent's slot
         cache_hits++;
         cached_tokens += L;
+#ifdef DS
+      } else if (tier_L) {
+        m.tier_get(tier_id, r->slot, std::vector<int>(r->pages.begin(), r->pages.begin() + cdiv(tier_L, PAGE)));
+        r->src_len = tier_L, r->src_hash = tier_id;
+        r->prefilled = r->cached = tier_L;
+        cache_hits++;
+        cached_tokens += tier_L;
+#endif
       } else {
         m.reset_slot(r->slot);
       }

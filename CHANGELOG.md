@@ -13,6 +13,18 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 
 ## [Unreleased]
 
+### Added
+- DGX Spark, DeepSeek V4.1 Flash (two Sparks): drafting with the checkpoint's own DSpark head (`run.sh <port> 1`; the
+  second box needs `DS_MTP=1`), depth chosen per request; a disk tier for prompt snapshots (`DS_SNAP_DIR`,
+  `DISK_SNAP_GB`) so packs survive a restart; and a memory guard (`engine/tools/ds_memguard.sh`). Greedy replies are
+  byte-identical to plain decoding. Measured at TP=2 against the previous DeepSeek build on the same pair, served with
+  16 live slots: one stream at 4k decodes 50 -> 61 tok/s.
+
+### Changed
+- DGX Spark, DeepSeek V4.1 Flash, bit-identical speedups (replies unchanged): split-key exact attention (`DS_ATTN_X`),
+  CUDA graphs for plain decode steps (`DS_GRAPH`), staged loads for long dense GEMVs (`DS_X3_STG_DENSE`) and a tiled
+  router / indexer GEMV for prompt chunks (`DS_GEMV_TILE`). Each can be turned off with `=0`.
+
 ## [0.7.1] - 2026-12-06
 
 RadixArk's DFlash2 drafter for Qwen4-35B-A3B on the Mac (opt-in: `--draft q4-dflash`, or `run.sh` choosing it by

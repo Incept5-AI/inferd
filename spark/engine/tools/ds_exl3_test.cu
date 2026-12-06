@@ -18,7 +18,7 @@ static SafeTensors ST;
 struct HostLin {
   std::vector<uint32_t> tr;
   std::vector<half> suh, svh;
-  int K = 0, N = 0, bits = 0;
+  int K = 0, N = 0, bits = 0, cb = 2;  // cb: 2 mul1 (DeepSeek), 1 mcg (GLM-5.3-Flash)
 };
 static HostLin host_lin(const std::string& p) {
   HostLin h;
@@ -36,7 +36,8 @@ static HostLin host_lin(const std::string& p) {
   h.svh.resize(h.N);
   memcpy(h.suh.data(), su.data, su.bytes);
   memcpy(h.svh.data(), sv.data, sv.bytes);
-  if (!ST.has(p + ".mul1")) DIE("%s: not the mul1 codebook", p.c_str());
+  if (ST.has(p + ".mcg")) h.cb = 1;
+  else if (!ST.has(p + ".mul1")) DIE("%s: neither the mul1 nor the mcg codebook", p.c_str());
   return h;
 }
 template <typename T>
@@ -52,15 +53,16 @@ static std::vector<double> host_cols(const HostLin& h, int ncols) {
   for (int tk = 0; tk < h.K / 16; tk++)
     memcpy(&sub[(size_t)tk * nt * w32], &h.tr[(size_t)tk * NT * w32], (size_t)nt * w32 * 4);
   std::vector<double> W((size_t)h.K * ncols);
-  x3_host_dequant(sub.data(), h.suh.data(), h.svh.data(), h.K, ncols, h.bits, W.data());
+  x3_host_dequant(sub.data(), h.suh.data(), h.svh.data(), h.K, ncols, h.bits, W.data(), h.cb);
   return W;
 }
 
 static void test_one(const std::string& p, cudaStream_t st) {
   HostLin h = host_lin(p);
   const int ncols = std::min(h.N, env_int("NCOLS", 256));
-  printf("== %s  K %d N %d bits %d\n", p.c_str(), h.K, h.N, h.bits);
+  printf("== %s  K %d N %d bits %d codebook %s\n", p.c_str(), h.K, h.N, h.bits, h.cb == 1 ? "mcg" : "mul1");
   X3W w;
+  w.cb = h.cb;
   w.tr = up(h.tr);
   w.suh = up(h.suh);
   w.svh = up(h.svh);
@@ -76,7 +78,7 @@ static void test_one(const std::string& p, cudaStream_t st) {
     uint16_t t[256];
     const int NT = h.N / 16, KT = h.K / 16;
     auto check_tile = [&](int tk, int tn) {
-      x3_host_decode_tile(&h.tr[((size_t)tk * NT + tn) * 8 * h.bits], h.bits, t);
+      x3_host_decode_tile(&h.tr[((size_t)tk * NT + tn) * 8 * h.bits], h.bits, t, h.cb);
       for (int r = 0; r < 16; r++)
         for (int c = 0; c < 16; c++) {
           uint16_t gb;
@@ -162,12 +164,18 @@ static void test_one(const std::string& p, cudaStream_t st) {
 }
 
 // Grouped path: n experts of one layer's w1 in one buffer, rows spread over them, vs dense per-expert results.
-static void test_grouped(int layer, int n, cudaStream_t st) {
+// fmt: the expert tensor prefix with %d for the layer and %d for the expert (DeepSeek's w1 by default)
+static void test_grouped(int layer, int n, cudaStream_t st, const char* fmt = "layers.%d.ffn.experts.%d.w1") {
   std::vector<HostLin> hs;
-  for (int e = 0; e < n; e++) hs.push_back(host_lin("layers." + std::to_string(layer) + ".ffn.experts." + std::to_string(e) + ".w1"));
+  char nm[256];
+  for (int e = 0; e < n; e++) {
+    snprintf(nm, sizeof nm, fmt, layer, e);
+    hs.push_back(host_lin(nm));
+  }
   const int K = hs[0].K, N = hs[0].N, bits = hs[0].bits;
   X3W w;
   w.K = K, w.N = N, w.bits = bits, w.E = n;
+  w.cb = hs[0].cb;
   std::vector<uint32_t> tr;
   std::vector<half> su, sv;
   for (auto& h : hs) {
@@ -222,6 +230,99 @@ static void test_grouped(int layer, int n, cudaStream_t st) {
          std::sqrt(num / den));
 }
 
+// Decode-shaped grouped timing (30 Nov, DS B=1 work): TOPK experts of one layer with one row each, the model's
+// batch-invariant K split (DsModel::moe: TOPK * cdiv(N/16, 8) CTAs), full-width experts (TP=2 ranks hold half the
+// columns of w1 / w3 and half the rows of w2). GB/s of trellis read.
+// ROT_LAYERS=n (default 8): rotate over n layers' experts (layer, layer + 1, ...; the 2-bit block 18-22 wraps) so the
+// trellis does not stay in L2 (a single set of 6 experts is L2-resident: 274 GB/s, above DRAM)
+static void time_grouped(int layer, const char* fmt, cudaStream_t st) {
+  const int n = 6, nrot = env_int("ROT_LAYERS", 8);
+  std::vector<HostLin> hs;
+  char nm[256];
+  for (int r = 0; r < nrot; r++)
+    for (int e = 0; e < n; e++) {
+      const int l = layer >= 18 && layer <= 22 ? 18 + (layer - 18 + r) % 5 : layer + r;
+      snprintf(nm, sizeof nm, fmt, l, 10 * e + 3);
+      hs.push_back(host_lin(nm));
+    }
+  // TP_HALF=1: rank 0's TP=2 slice (w1 / w3: the first half of the columns; w2: the first half of the K rows)
+  const bool half_tp = env_int("TP_HALF", 0) != 0, krow = strstr(fmt, "w2") != nullptr;
+  const int K0 = hs[0].K, N0 = hs[0].N, bits = hs[0].bits;
+  const int K = half_tp && krow ? K0 / 2 : K0, N = half_tp && !krow ? N0 / 2 : N0;
+  X3W w;
+  w.K = K, w.N = N, w.bits = bits, w.E = n * nrot;
+  w.cb = hs[0].cb;
+  std::vector<uint32_t> tr;
+  std::vector<half> su, sv;
+  const size_t tw = (size_t)8 * bits;  // u32 words per 16x16 tile
+  for (auto& h : hs) {
+    for (int kt = 0; kt < K / 16; kt++)  // trellis [K/16][N/16][tile]: keep tiles of the slice
+      tr.insert(tr.end(), h.tr.begin() + ((size_t)kt * (N0 / 16)) * tw, h.tr.begin() + ((size_t)kt * (N0 / 16) + N / 16) * tw);
+    su.insert(su.end(), h.suh.begin(), h.suh.begin() + K);
+    sv.insert(sv.end(), h.svh.begin(), h.svh.begin() + N);
+  }
+  w.tr = up(tr), w.suh = up(su), w.svh = up(sv);
+  std::vector<X3Job> jobs;
+  std::vector<int> row_e;
+  for (int r = 0; r < nrot; r++)  // set r: experts r n .. r n + n - 1, rows 0 .. n - 1
+    for (int e = 0; e < n; e++) jobs.push_back({r * n + e, e, 1});
+  for (int e = 0; e < n; e++) row_e.push_back(e);
+  const int M = n;
+  std::vector<bf16> x((size_t)M * K, __float2bfloat16(0.1f));
+  bf16* dx = up(x);
+  int* de = up(row_e);
+  X3Job* dj = up(jobs);
+  int* dnj = up(std::vector<int>{n});
+  half* xh = dalloc<half>((size_t)M * K);
+  const int ctas = n * cdiv(N / 16, 8), ks = std::max(1, std::min(96 / std::max(1, ctas) + 1, std::max(1, K / 16 / 8)));
+  float* part = dalloc<float>((size_t)ks * M * N);
+  x3_had_in(dx, false, K, M, w, xh, st, nullptr, de);
+  const int reps = env_int("REPS", 200);
+  cudaEvent_t a, b;
+  CK(cudaEventCreate(&a));
+  CK(cudaEventCreate(&b));
+  x3_mm(xh, w, dj, dnj, n, 1, part, (size_t)M * N, ks, st);
+  CK(cudaEventRecord(a, st));
+  for (int i = 0; i < reps; i++) x3_mm(xh, w, dj + (i % nrot) * n, dnj, n, 1, part, (size_t)M * N, ks, st);
+  CK(cudaEventRecord(b, st));
+  CK(cudaEventSynchronize(b));
+  float ms;
+  CK(cudaEventElapsedTime(&ms, a, b));
+  const double us = 1000.0 * ms / reps, gb = tr.size() * 4.0 / 1e9 / nrot;
+  printf("== grouped decode timing: layer %d %s, %d experts x 1 row, K %d N %d, %d bits, ksplit %d: %.1f us, %.1f GB/s\n",
+         layer, fmt, n, K, N, bits, ks, us, gb / (us * 1e-6));
+}
+
+// BW=1: the GPU's plain read bandwidth (uint4 loads, grid-stride, summed so nothing is optimized away) over BW_MB
+// (default 512), the reference for the trellis GB/s above
+__global__ void bw_read_k(const uint4* __restrict__ p, size_t n, unsigned* out) {
+  unsigned acc = 0;
+  for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) {
+    const uint4 v = __ldg(p + i);
+    acc ^= v.x ^ v.y ^ v.z ^ v.w;
+  }
+  if (acc == 0x12345678u) *out = acc;
+}
+static void bw_probe(cudaStream_t st) {
+  const size_t bytes = (size_t)env_int("BW_MB", 512) << 20, n = bytes / 16;
+  uint4* p = dalloc<uint4>(n);
+  unsigned* o = dalloc<unsigned>(1);
+  CK(cudaMemsetAsync(p, 1, bytes, st));
+  cudaEvent_t a, b;
+  CK(cudaEventCreate(&a));
+  CK(cudaEventCreate(&b));
+  for (int blocks : {48, 96, 192, 384, 768, 1536}) {
+    bw_read_k<<<blocks, 256, 0, st>>>(p, n, o);
+    CK(cudaEventRecord(a, st));
+    for (int i = 0; i < 10; i++) bw_read_k<<<blocks, 256, 0, st>>>(p, n, o);
+    CK(cudaEventRecord(b, st));
+    CK(cudaEventSynchronize(b));
+    float ms;
+    CK(cudaEventElapsedTime(&ms, a, b));
+    printf("== read bandwidth: %4d CTAs x 256: %.1f GB/s\n", blocks, 10.0 * bytes / (ms * 1e-3) / 1e9);
+  }
+}
+
 int main(int argc, char** argv) {
   setvbuf(stdout, nullptr, _IOLBF, 0);  // DIE aborts: keep what was printed when piped through tee
   if (argc < 2) DIE("usage: ds_exl3_test <exl3 model dir> [prefix ...]");
@@ -239,7 +340,20 @@ int main(int argc, char** argv) {
   for (int i = 2; i < argc; i++) ps.push_back(argv[i]);
   if (ps.empty()) ps = {"layers.0.attn.wq_a", "layers.3.attn.wq_b", "layers.3.attn.wo_b", "layers.20.ffn.experts.5.w2",
                         "layers.3.ffn.experts.7.w1", "layers.2.attn.indexer.wk", "layers.0.attn.wkv", "head"};
+  if (env_int("BW", 0)) {
+    bw_probe(st);
+    return 0;
+  }
+  if (env_int("TIME_ONLY", 0)) {  // decode-shaped grouped expert timings only
+    for (const char* f : {"layers.%d.ffn.experts.%d.w1", "layers.%d.ffn.experts.%d.w2"}) time_grouped(3, f, st);
+    time_grouped(20, "layers.%d.ffn.experts.%d.w2", st);  // 2-bit layer
+    return 0;
+  }
   for (auto& p : ps) test_one(p, st);
+  if (const char* g = getenv("GROUPED_FMT")) {  // e.g. GLM: model.language_model.layers.%d.mlp.experts.%d.gate_proj
+    test_grouped(env_int("GROUPED_LAYER", 3), env_int("GROUPED_N", 6), st, g);
+    return 0;
+  }
   test_grouped(3, 6, st);
   test_grouped(19, 4, st);
   return 0;

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build on the Spark: ./build.sh [target...]   (targets: fp8pc_check (host only) sampler_test gemm_test check inferd fn_check fn_inferd fn_gemm_test ink_check ink_inferd ds_exl3_test ds_check ds_inferd q36_check q36_inferd; default: gemm_test check)
+# Build on the Spark: ./build.sh [target...]   (targets: fp8pc_check (host only) sampler_test gemm_test check inferd fn_check fn_inferd fn_gemm_test ink_check ink_inferd ds_exl3_test ds_check ds_inferd ds_mtp_check q36_check q36_inferd; default: gemm_test check)
 set -e
 cd "$(dirname "$0")"
 export PATH=/usr/local/cuda/bin:$PATH
@@ -94,10 +94,12 @@ for t in $targets; do
              echo $o; }
            case $t in
              ds_exl3_test) nvcc $NVFLAGS $(dso src/ds_exl3.cu) $(dso tools/ds_exl3_test.cu) -o build/ds_exl3_test -lcuda ;;
-             ds_check) OS=""; for f in src/ds_exl3.cu src/ds_kernels.cu src/ds_model.cu tools/ds_check.cu; do OS="$OS $(dso $f)"; done
+             ds_check) OS=""; for f in src/ds_exl3.cu src/ds_kernels.cu src/ds_model.cu src/ds_mtp.cu tools/ds_check.cu; do OS="$OS $(dso $f)"; done
                        nvcc $NVFLAGS $OS -o build/ds_check -lcuda -lpthread $FNLINK ;;
-             ds_inferd) OS=""; for f in src/ds_exl3.cu src/ds_kernels.cu src/ds_model.cu src/sampler.cu tools/server.cu; do OS="$OS $(dso $f)"; done
+             ds_inferd) OS=""; for f in src/ds_exl3.cu src/ds_kernels.cu src/ds_model.cu src/ds_mtp.cu src/sampler.cu tools/server.cu; do OS="$OS $(dso $f)"; done
                        nvcc $NVFLAGS $OS -o build/ds_inferd -lcuda -lpthread $FNLINK ;;
+             ds_mtp_check) OS=""; for f in src/ds_exl3.cu src/ds_kernels.cu src/ds_model.cu src/ds_mtp.cu tools/ds_mtp_check.cu; do OS="$OS $(dso $f)"; done
+                       nvcc $NVFLAGS $OS -o build/ds_mtp_check -lcuda -lpthread $FNLINK ;;  # [MTP] DSpark checks
            esac ;;
   esac
 done

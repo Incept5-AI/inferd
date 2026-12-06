@@ -1,5 +1,5 @@
 #!/bin/bash
-# Start inferd + the OpenAI front end.  [MODEL=fn|ink|q36|q4] ./run.sh [port=8300] [spec=1]
+# Start inferd + the OpenAI front end.  [MODEL=fn|ink|q36|q4|q4n|ds] ./run.sh [port=8300] [spec=1]
 # MODEL=27b (default): Qwen3.8-27B NVFP4 + DFlash2.  MODEL=fn: Qwen3.8-Flash-Next FP4-Local + its MTP head
 # (EP=2 EP_RANK=0 EP_ADDR=<rank0-ip>: rank 1 must be started on the peer with engine/run_ep1.sh).
 # Logs: logs/{inferd,serve}.log in this checkout. Stop: ./stop.sh
@@ -16,7 +16,7 @@ elif [ "${MODEL:-27b}" = ds ]; then  # DeepSeek V4.1 Flash, EXL3 pack; DS_WORLD=
   SNAP=${SNAP:-$(ls -d ~/.cache/huggingface/hub/models--Mia-AiLab--DeepSeek-V4.1-Flash-1017-EXL3-EAQ-v1-2.9-bpw/snapshots/*)}
   export DS_RELEASE=${DS_RELEASE:-$(ls -d ~/.cache/huggingface/hub/models--deepseek-ai--DeepSeek-V4.1-Flash-1017/snapshots/*)}
   export DS_META=${DS_META:-$(cd .. && pwd)/data/ds_meta.bin} MAX_CTX=${MAX_CTX:-32768}
-  BIN=./build/ds_inferd; DRAFT=-; NAME=${NAME:-deepseek-v4.1-flash}
+  BIN=./build/ds_inferd; DRAFT=mtp; NAME=${NAME:-deepseek-v4.1-flash}  # spec=1: DSpark (mtp.*); rank 1 needs DS_MTP=1
 elif [ "${MODEL:-27b}" = q36 ]; then  # Qwen3.6-35B-A3B NVFP4; spec=1: its MTP head (DRAFT_BLOCK 4 = 3 drafts)
   SNAP=${SNAP:-$HOME/.cache/huggingface/hub/models--unsloth--Qwen3.6-35B-A3B-NVFP4/snapshots/739af1e7aac320af1682ed1e0cce369af4c5265d}
   BIN=./build/q36_inferd; DRAFT=mtp; NAME=${NAME:-qwen3.6-35b}
@@ -74,6 +74,24 @@ elif [ "${MODEL:-27b}" = ink ]; then  # Inkling 2 Mini; spec=1: DSpark (mtp.safe
   SNAP=${SNAP:-$(ls -d ~/.cache/huggingface/hub/models--thinkingmachines--Inkling-2-Mini/snapshots/*)}
   BIN=./build/ink_inferd; DRAFT=mtp; NAME=${NAME:-inkling-2-mini}
   export INK_GRAPH=${INK_GRAPH:-1} MAX_CTX=${MAX_CTX:-131072}
+  # Drafter (2026-11-30): incoai/Inkling-2-Mini-DFlash2 at the pinned revision below when present (the HF cache
+  # snapshot of that revision, or ~/models/hf/Inkling-2-Mini-DFlash2), its model.safetensors checked against the pinned
+  # sha256; otherwise the checkpoint's DSpark head. DRAFT_DF2=<dir> uses that directory as is (unpinned);
+  # DRAFT_DF2= (set, empty) forces DSpark. inferd prints the drafter in use at start-up ("drafter: ...").
+  DF2_REV=4f9088ea66c21f2b99ed657d1941c306b03e84d2
+  DF2_SHA=217980ab00d116693fa5946df7bbfd967caf5fac1f529afd541fbd470ddb54ee
+  if [ "$SPEC" = 1 ] && [ -z "${DRAFT_DF2+x}" ]; then
+    DF2_CAND="$HOME/.cache/huggingface/hub/models--incoai--Inkling-2-Mini-DFlash2/snapshots/$DF2_REV $HOME/models/hf/Inkling-2-Mini-DFlash2"
+    for d in $DF2_CAND; do
+      if [ -f "$d/model.safetensors" ] && [ "$(sha256sum < "$d/model.safetensors" | cut -c1-64)" = "$DF2_SHA" ]; then
+        export DRAFT_DF2=$d DRAFT_DF2_REV=$DF2_REV; break
+      fi
+    done
+    [ -n "${DRAFT_DF2:-}" ] || export DRAFT_DF2= DRAFT_NOTE="DFlash2 ${DF2_REV:0:12} not found (or sha256 mismatch) at ${DF2_CAND// / or }"
+  elif [ -n "${DRAFT_DF2:-}" ]; then export DRAFT_DF2_REV=${DRAFT_DF2_REV:-unpinned}
+  else export DRAFT_NOTE="DRAFT_DF2 set empty: DSpark forced"
+  fi
+  export DF2_VMAP=${DF2_VMAP-$(cd .. && pwd)/data/ink_dvocab.txt}
 else
   SNAP=${SNAP:-$(ls -d ~/.cache/huggingface/hub/models--unsloth--Qwen3.8-27B-NVFP4/snapshots/16b6*)}
   DRAFT=${DRAFT:-$(ls -d ~/.cache/huggingface/hub/models--incoai--Qwen3.8-27B-DFlash2/snapshots/*)}

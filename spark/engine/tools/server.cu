@@ -55,12 +55,25 @@ int main(int argc, char** argv) {
 #else
   int blk = ddir != "-" ? env_int("DRAFT_BLOCK", 8) : 1;
 #endif
-  int max_rows = std::max(env_int("PREFILL_CHUNK", 2048), max_seqs * blk) + max_seqs * blk;
+#ifdef DS  // [MTP] rank 1 runs with '-' but takes rank 0's verify blocks: size rows / logits as rank 0 does (DS_MTP=1)
+  if (ddir == "-" && env_int("DS_MTP", 0)) blk = env_int("DRAFT_BLOCK", 8);
+#endif
+  int max_rows = std::max({env_int("PREFILL_CHUNK", 2048), env_int("PREFILL_SOLO", 0), max_seqs * blk}) + max_seqs * blk;
   Model m;
-#ifdef DS  // DeepSeek V4.1: <model_dir> is the EXL3 pack; Engram tables and hash tables from the env
-  if (ddir != "-") DIE("DeepSeek: speculative decoding is not implemented (pass '-')");
+#ifdef DS  // DeepSeek V4.1 (the development notes): <model_dir> is the EXL3 pack; Engram tables and hash tables from the env
+  // [MTP] 'mtp': the checkpoint's DSpark drafter (ds_mtp.h); rank 1 needs DS_MTP=1 in its own environment
+  if (ddir != "-" && ddir != "mtp") DIE("DeepSeek speculation: pass 'mtp' (DSpark, the pack's mtp.* blocks) or '-'");
+  if (ddir == "mtp") setenv("DS_MTP", "1", 1);
   m.load(argv[1], getenv("DS_RELEASE") ? getenv("DS_RELEASE") : "", getenv("DS_META") ? getenv("DS_META") : "",
-         max_rows, std::max(max_seqs * blk + max_seqs, 64), max_seqs, env_int("MAX_CTX", 32768), env_int("SNAPSHOTS", 40));
+         max_rows, std::max(max_seqs * blk + max_seqs, 64), max_seqs, env_int("MAX_CTX", 32768), env_int("SNAPSHOTS", 40),
+         -1);  // paged compressed rows: KV_GB GiB of pages (unset: every slot at MAX_CTX)
+  if (m.rank > 0) {
+    m.follow();
+    return 0;
+  }
+#elif defined(GLM)  // GLM-5.3-Flash (the development notes): <model_dir> is Mia's EXL3 pack; KV_GB sizes the MLA page pool
+  m.load(argv[1], max_rows, std::max(max_seqs * blk + max_seqs, 64), max_seqs, env_int("MAX_CTX", 32768),
+         env_int("SNAPSHOTS", 40), -1);
   if (m.rank > 0) {
     m.follow();
     return 0;
@@ -82,7 +95,9 @@ int main(int argc, char** argv) {
 #elif defined(INK)
     if (ddir != "mtp") DIE("Inkling speculation: pass 'mtp' as the draft argument (DSpark, mtp.safetensors)");
 #elif defined(DS)
-    DIE("DeepSeek: speculative decoding is not implemented");
+    // [MTP] the drafter was loaded with the model (DsModel::mtp); Drafter is its scheduler shim (ds_drafter.h)
+#elif defined(GLM)
+    // DFlash2 (the development notes): Drafter::load turns on the target's taps; the KDA state stays pending across verify blocks
 #else
     m.enable_capture({5, 19, 33, 47, 61});
 #endif
@@ -279,7 +294,7 @@ int main(int argc, char** argv) {
               "sampled rows %ld, sampler %.3f ms/step\n", de, t - si_t, dc, dc ? (double)de / dc : 0.0, ds,
               ds ? 1000.0 * (t - si_t) / ds : 0.0, sch.s_rows, ds ? sch.s_ms / ds : 0.0);
       si_emit = sch.emitted, si_cyc = sch.seq_cycles, si_steps = sch.steps, sch.s_rows = 0, sch.s_ms = 0;
-#ifdef INK
+#if defined(INK) || defined(DS)
       if (sch.dr) {  // DSpark's verdicts (counted one step late, so a burst's last round lands in the next line)
         static long r0 = 0, d0 = 0, a0 = 0;
         const long r = sch.dr->n_rounds - r0, d = sch.dr->n_drafted - d0, a = sch.dr->n_accepted - a0;
@@ -295,6 +310,9 @@ int main(int argc, char** argv) {
               sch.running.size(), sch.waiting.size(), sch.steps, (sch.emitted - last_emitted) / (t - t_log), t - t_log,
               sch.seq_cycles ? (double)sch.emitted / sch.seq_cycles : 0.0, sch.snaps.size(), sch.cache_hits,
               sch.cached_tokens, sch.free_pages.size());
+      if (sch.hold_wait)
+        fprintf(stderr, "inferd: SNAP_HOLD_WAIT: %ld evictions spared a waiting request's resume point, %ld had to take one\n",
+                sch.stat_hold_spared, sch.stat_hold_broken);
       if (sch.p_steps) {
         double k = 1000.0 / sch.p_steps;
         fprintf(stderr, "inferd: per step: %.1f ms = draft %.1f + host %.1f + gpu wait %.1f + other %.1f; %.1f rows (%.1f verify), %.2f verify rows/seq\n",
