@@ -17,6 +17,7 @@ table before reusing them.
 | Scheduling | Prefill ordering (`PREFILL_SHORT`, `PREFILL_PRIORITY`) | Shipped | |
 | Scheduling | Prefill budget beside decoders (`PREFILL_PRIO`, default `max_running` since 8 Nov), MTP verify rows by load (`MTP_WIDE`), a start-up warning when an explicit KV pool exceeds the GPU budget (`KV_FIT=1` fits it), admission lookahead with aging (`ADMIT_LOOKAHEAD=8`) | Shipped | docs/RESULTS.md (k), (ae) |
 | Speculation | Flash-Next copy drafts at any load (`COPY_SOLO=1` for the old rule) | Shipped | |
+| Speculation | Qwen4-35B-A3B on the Mac: RadixArk's DFlash2 drafter (`--draft q4-dflash`, blocks of 8), and run.sh choosing it over the MTP head above `DRAFT_AUTO_AGENTS` agents (default 4) when it is on disk at its pinned revision and KV holds the agents' contexts | Shipped (0.7.1) | `DRAFT_AUTO_AGENTS=0` off; docs/RUN.md; Qwen4 verify blocks are capped at 8 rows (CHANGELOG known issues) |
 | Cache | Prefix trie + recurrent-state snapshots, branch-point and decode snapshots | Shipped | `SNAP_GEN_FORCE` opt-in |
 | Cache | SSD tier (`SPILL_DIR`), checksummed entries | Opt-in | off unless `SPILL_DIR` is set |
 | Agents | `/v1/contexts`: saved/pinned contexts, launching agents from them, sessions, `cache: drop` | Shipped | docs/CONTEXTS.md |

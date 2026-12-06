@@ -1,6 +1,6 @@
 # inferd knobs
 
-Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 671 knobs: 67 same-bits, 125 bit-changing, 239 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 105 experimental, 135 tooling.
+Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 672 knobs: 67 same-bits, 125 bit-changing, 240 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 105 experimental, 135 tooling.
 
 Values are those after the preset layer and before any model rule; `*` = the default has a model / machine / launch rule (see the doc). `--knobs` (or `INFERD_KNOBS=1`) prints the same table from a binary; `--print-config` prints the values a loaded server resolved.
 
@@ -421,7 +421,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `HY4_PREFIX_MIN` | bit-changing? | hy4 | 256 | 256 | 256 | 256 | hy4_server: the shortest matched prefix a slot reuses |
 | `HY_MQ_MIN` | bit-changing? | hy4 | 1073741824 | 1073741824 | 1073741824 | 1073741824 | Hy4: rows from which prefill uses the prefill MQA kernels (hy_lmqa_mq*); default never, so a prefill row has the decode row's bits; 16 = the old split (other prefill bits) |
 
-## ops (42)
+## ops (43)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -451,6 +451,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `ELASTIC_START_WAIT_S` | bit-changing? | all | 60 | 60 | 60 | 60 | elastic KV: how long a start waits for other engines to give back its minimum |
 | `KV_MARGIN_GIB` | bit-changing? | all | 0* | 0* | 0* | 0* | GPU budget headroom left by auto KV sizing [default: 1.5 GiB, or 12% of budgets above 64 GiB] |
 | `ANE_MARGIN_GIB` | bit-changing? | qwen dense | 0.5 | 0.5 | 0.5 | 0.5 | GPU budget headroom for the ANE split's surfaces |
+| `DRAFT_AUTO_AGENTS` | bit-changing? | qwen4-35b (run.sh) | 4 | 4 | 4 | 4 | run.sh, Qwen4-35B-A3B on the Mac: with no --draft / DRAFT / MTP set and --agents above this, start with RadixArk's DFlash2 drafter (q4-dflash, blocks of 8) instead of the MTP head when it is on disk at its pinned revision and KV still holds the agents' contexts (0 = off: 0.7.0's drafter choice) |
 | `VISION_MARGIN_GIB` | bit-changing? | all | 0* | 0* | 0* | 0* | GPU budget headroom for the front end's vision tower [default: 1 GiB with VISION=1 on budgets up to 64 GiB, else 0] |
 | `PF8_KV_FRAC` | bit-changing? | all | 1 | 1 | 1 | 1 | PF8 auto: KV room (x max_running x max_ctx) the copies must leave |
 | `PREFILL_STEP` | bit-changing? | all | 0* | 0* | 0* | 0* | rows a step may hold while nothing decodes [default: 8192 for Flash-Next, else 0] |

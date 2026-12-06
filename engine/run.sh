@@ -77,6 +77,9 @@
 # (budgets <= 64 GiB) for the front end's MLX vision tower, so image work on a full 32-64 GB machine does not hit a GPU
 # out-of-memory step failure. Only checkpoints with a vision_config reserve it. VISION=0 opts out (text-only fleets on a
 # 32 GB Mac get that 1 GiB back as KV).
+# DRAFT_AUTO_AGENTS (default 4; 0 off; 0.7.1): Qwen4-35B-A3B starts with --agents above it draft with RadixArk's DFlash2
+# (q4-dflash) instead of the MTP head when it is on disk at its pinned revision and KV holds the agents' contexts
+# (q4_draft_auto below; docs/RUN.md). --draft, --draft none, MTP=0 and MTP=1 win.
 # Small machines: kv_gib 0 sizes the pool from what is left. 32 GB (M6): `run.sh 8300 16 512 0 8 32768` with DRAFT
 # set and SPILL_DIR on (the drafter wins there: 1 stream 39 vs 9.5 tok/s, 16 agents x 8k 89 vs 64; README "Sizing").
 # M3/M4 (no neural accelerators): keep the drafter on for 1-8 agents (1.3-1.7x); at 16 agents on and off are level in
@@ -378,6 +381,74 @@ mem_plan() {
   (( KV + 0.05 < need )) && MEM_NOTES+=("KV $KV GiB holds $(printf %.2f $(( tok / 1e6 )))M tokens ($kvp, preset $preset): about $fit_n of the $n agents' contexts of ${ACTX} tokens; the rest wait or are re-prefilled$( (( kv8 )) || [[ $MEM_FAM == (glm|gemma4) ]] || print -r -- '; INFERD_PRESET=fast (8-bit KV) holds about twice as many')")
   return 0
 }
+# Qwen4-35B-A3B: the drafter by agent count (0.7.1, user). With no --draft / DRAFT and MTP not set, a start with
+# --agents above DRAFT_AUTO_AGENTS (default 4; 0 turns this off) drafts with RadixArk's DFlash2 (q4-dflash, blocks of
+# 8) instead of the MTP head, when that drafter is already on this Mac at its pinned revision (it is never downloaded
+# here) and the memory estimate leaves KV for the agents' contexts. Why: the MTP head drafts only while at most 4
+# sequences decode (MTP_MAX_DEC), while DFlash2 keeps drafting (quick64 8k, UD-IQ4_XS exact, Mac Studio M5 Ultra:
+# 16 / 64 / 128 agents 1,497 / 2,360 / 2,675 tok/s against 718 / 1,558 / 2,041; Mac mini M5 Pro 8 / 32 agents 354 / 579
+# against 206 / 386), and the head is ahead for one agent (Mac Studio 333-364 against 273). Memory guard: the M5 Pro at
+# 64 agents x 16k, KV-bound, lost 13% with DFlash2 (138 / 131 against 160 / 155 tok/s), so a start whose KV with the
+# drafter would fall below --agents x (--agent-context + 2,560) tokens, and below what it would be without the drafter,
+# keeps the MTP default. Sets DRAFT (and drops run.sh's MTP=1) when it chooses DFlash2; DA_LINE says what and why.
+q4_draft_auto() {
+  local th=${DRAFT_AUTO_AGENTS:-4} cur
+  [[ $th == <-> ]] || die "DRAFT_AUTO_AGENTS must be a non-negative integer (got '$th'; 0 turns the auto-selection off)"
+  export DRAFT_AUTO_AGENTS=$th  # so --print-config shows the value this start used
+  if [[ -n ${MTP:-} && $MTP != 0 ]]; then cur="the checkpoint's MTP head"; else cur="none"; fi
+  if (( DA_MTP_SET )); then DA_LINE="$cur (MTP=$DA_MTP_ENV set: no auto-selection)"; return; fi
+  if (( th == 0 )); then DA_LINE="$cur (DRAFT_AUTO_AGENTS=0: auto-selection off)"; return; fi
+  if [[ ${o_agents:-} != <-> ]]; then
+    DA_LINE="$cur (auto: no --agents; q4-dflash is chosen only for --agents above DRAFT_AUTO_AGENTS=$th)"; return
+  fi
+  if (( o_agents <= th )); then DA_LINE="$cur (auto: --agents $o_agents <= DRAFT_AUTO_AGENTS=$th)"; return; fi
+  draft_info q4-dflash
+  if ! model_find draft || ! draft_pinned $FOUND; then
+    DA_LINE="$cur (auto: q4-dflash, $MI_DRAFT_REPO at revision ${MI_DRAFT_REV[1,7]}, is not on this Mac; ./install.sh --model q4-dflash fetches it, 790 MB)"
+    return
+  fi
+  local dd=$FOUND dwhy2=$REPLY
+  if ! q4_auto_mem $RUNNING $SNAPS; then
+    DA_LINE="$cur (auto: no memory estimate for this checkpoint (build/load_plan), so DFlash2 is not chosen; --draft q4-dflash forces it)"
+    return
+  fi
+  if (( AK_WITH < AK_NEED && AK_WITH < AK_WITHOUT )); then
+    DA_LINE="$cur (auto: memory guard: with q4-dflash KV would be ~$(gib1 $AK_WITH) GiB, below the $RUNNING agents' contexts (~$(gib1 $AK_NEED) GiB at --agent-context $ACTX); --draft q4-dflash forces it)"
+    return
+  fi
+  DRAFT=$dd dwhy="$dwhy2; chosen automatically"
+  [[ -z $DA_MTP_ENV ]] && unset MTP
+  DA_LINE="q4-dflash (auto: --agents $o_agents > DRAFT_AUTO_AGENTS=$th; MTP drafts only at <=4 decoders) $dd"
+}
+# q4_auto_mem N S -> AK_WITH, AK_WITHOUT (GiB of KV with / without the DFlash2 drafter) and AK_NEED (GiB for N agents'
+# contexts), from build/load_plan's facts for this checkpoint (weights for the LOAD_QUANT row, scratch, state a slot,
+# KV bytes a token), run.sh's GPU budget and margin, the vision tower's 1 GiB (VISION=1, budgets up to 64 GiB) and the
+# DFlash2 term of mem_parts. Auto KV (0): what the budget leaves; an explicit pool: at most that. 1 = no estimate.
+q4_auto_mem() {
+  [[ -x build/load_plan && -e $MODEL ]] || return 1
+  local lp row w sl sc kvb; local -i n=$1 s=$2 vr
+  local -F budget margin room dfl bpt vis=0
+  lp=$(build/load_plan "$MODEL" --machine this 2>/dev/null) || return 1
+  case ${LOAD_QUANT:-} in 8) row=a8 ;; 4) row=a4 ;; 0) row=bf16 ;; *) (( GGUF )) && row=bf16 || row=a8 ;; esac
+  w=$(print -r -- "$lp" | awk -v r=$row '$1 == r && $3 == "G" { print $2 }')
+  sl=$(print -r -- "$lp" | sed -n 's|.*state per slot \([0-9.]*\) MiB.*|\1|p')
+  sc=$(print -r -- "$lp" | sed -n 's|.*scratch ~\([0-9.]*\).*|\1|p')
+  kvb=(${=$(print -r -- "$lp" | sed -n 's|.*KV per 32-token block \([0-9.]*\) MiB exact / \([0-9.]*\) MiB fast.*|\1 \2|p')})
+  [[ $w == <->(|.<->) && $sl == <->(|.<->) && $sc == <->(|.<->) && ${#kvb} == 2 ]] || return 1
+  if [[ ${KV8:-} == 1 ]] || [[ -z ${KV8:-} && ${INFERD_PRESET:-exact} == (fast|legacy) ]]; then bpt=$(( kvb[2] * 1048576.0 / 32 ))
+  else bpt=$(( kvb[1] * 1048576.0 / 32 )); fi
+  metal_budget; budget=$REPLY
+  margin=$(( budget > 64 ? 0.02 * budget : 0.5 ))
+  [[ ${VISION:-1} == 1 ]] && (( budget <= 64 )) && vis=1
+  vr=$(( 8 * n > 128 ? 128 : 8 * n ))
+  dfl=$(( 0.44 + 0.0064 * (n + s) + 0.107 + 0.0014 * vr ))
+  room=$(( budget - margin - w - sc - (n + s) * sl / 1024.0 - vis ))
+  typeset -gF AK_WITH AK_WITHOUT AK_NEED
+  AK_WITHOUT=$room AK_WITH=$(( room - dfl ))
+  if [[ $KV != 0 ]]; then (( AK_WITHOUT > KV )) && AK_WITHOUT=$KV; (( AK_WITH > KV )) && AK_WITH=$KV; fi
+  AK_NEED=$(( n * (ACTX + 2560.0) * bpt / 1073741824 ))
+  return 0
+}
 usage() { sed -n '2,/^emulate/p' "$SELF" | sed '$d' | sed 's/^# \{0,1\}//'; }
 CMD=start
 if [[ ${1:-} == models ]]; then
@@ -430,6 +501,7 @@ elif [[ ${1:-} == start ]]; then
     shift 2
   done
   o_draft_name=; [[ -n $o_draft && $o_draft != */* && $o_draft != none ]] && o_draft_name=$o_draft  # maybe a drafter name
+  DA_DRAFT_ENV=${DRAFT:-} DA_MTP_SET=${+MTP} DA_MTP_ENV=${MTP-}  # what the caller set, for the drafter auto-selection
   for v in o_model o_draft o_spill o_tok; do  # ~ (unexpanded after --opt=) and relative paths are the caller's
     [[ ${(P)v} == '~'/* ]] && typeset $v="$HOME/${${(P)v}#'~'/}"
     [[ $v != o_model && ${(P)v} != (|none|off|/*) ]] && typeset $v="${${:-$ORIG_PWD/${(P)v}}:a}"
@@ -587,6 +659,9 @@ elif [[ ${1:-} == start ]]; then
   int_in max_running "$RUNNING" 1 4096
   int_in snapshots "$SNAPS" 0 1048576
   [[ $KV == <->(|.<->) ]] && (( KV <= 65536 )) || die "kv_gib must be a number in 0..65536 (got '$KV'; 0 = auto)"
+  DA_LINE=
+  (( ${Q4MOE:-0} )) && [[ -z $o_draft && -z $DA_DRAFT_ENV ]] && q4_draft_auto
+  [[ -n $DA_LINE ]] && print -u2 -r -- "run.sh: drafter: $DA_LINE"
   mem_plan
   if (( MEM_OVER )) && [[ ${INFERD_OVER_BUDGET:-0} != 1 ]]; then
     need "${MEM_NOTES[1]}"

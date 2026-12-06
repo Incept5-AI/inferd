@@ -31,9 +31,29 @@ draft_info() {  # NAME: sets MI_DRAFT_* (not MI_*), returns 1 for a name it does
   case $1 in
     q4-dflash) MI_DRAFT_REPO=RadixArk/Qwen4-35B-A3B-Dflash2 MI_DRAFT_DIR=RadixArk-Qwen4-35B-A3B-Dflash2
                MI_DRAFT_REV=cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7
-               MI_DRAFT_FACTS="DFlash2DraftModel 5 2048 - -" MI_DRAFT_EQUIV=() ;;
+               MI_DRAFT_FACTS="DFlash2DraftModel 5 2048 - -" MI_DRAFT_EQUIV=()
+               MI_DRAFT_SHA=50dd263ecee4e8e8ec26c1a7c3d3b9630450305483c35cad2f4b60cb7ad3dc9d ;;  # model.safetensors at that revision
     *) return 1 ;;
   esac
+}
+# draft_pinned DIR: 0 when DIR (a complete copy found by model_find) is the drafter at its pinned revision (draft_info's
+# MI_DRAFT_REV / MI_DRAFT_SHA): a Hugging Face cache snapshot of that revision, an `hf download --local-dir` copy whose
+# download metadata names it, or else a model.safetensors with the pinned sha256 (hashed once, ~1.5 s for 790 MB, and
+# remembered by path, size and mtime under INFERD_CACHE). Never downloads anything. REPLY: how it was recognised.
+draft_pinned() {
+  local d=${1:A} m f=$1/model.safetensors key st c=${INFERD_CACHE:-$HOME/Library/Caches/inferd}/drafter-sha h
+  [[ -n ${MI_DRAFT_REV:-} ]] || return 1
+  [[ ${d:t} == $MI_DRAFT_REV && ${d:h:t} == snapshots ]] && { REPLY="Hugging Face cache, revision ${MI_DRAFT_REV[1,7]}"; return 0 }
+  m=$1/.cache/huggingface/download/model.safetensors.metadata
+  [[ -f $m && $(head -1 -- $m 2>/dev/null) == $MI_DRAFT_REV ]] && { REPLY="downloaded at revision ${MI_DRAFT_REV[1,7]}"; return 0 }
+  [[ -n ${MI_DRAFT_SHA:-} && -f $f ]] || return 1
+  st=$(stat -L -f '%z %m' -- $f 2>/dev/null) || return 1
+  key=$c/$(print -rn -- "$d $st" | shasum -a 256 | cut -c1-16)
+  if [[ -f $key ]]; then h=$(<$key)
+  else h=$(shasum -a 256 -- $f 2>/dev/null | cut -d' ' -f1) && [[ -n $h ]] && { mkdir -p -- $c 2>/dev/null && print -r -- $h > $key 2>/dev/null || true; }
+  fi
+  [[ $h == $MI_DRAFT_SHA ]] && { REPLY="model.safetensors sha256 ${MI_DRAFT_SHA[1,8]} (revision ${MI_DRAFT_REV[1,7]})"; return 0 }
+  return 1
 }
 model_info() {
   # Revisions: Hugging Face `main` on 29 Nov 2026 (docs/MODEL-REVISIONS.md). install.sh downloads exactly these;
