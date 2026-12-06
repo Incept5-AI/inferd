@@ -3044,6 +3044,7 @@ struct Scheduler {
       mtp->ids_fix(rec, h2, maxn, any_spec);
       if (mtp->ids_check) mtp->ids_all(rec, (int)who.size(), maxn);
       rec.end_pass();
+      if (any_spec) m.mtp_drafts_written(rec);
       if (hk.split() && any_spec) rec.flush();
     }
     {

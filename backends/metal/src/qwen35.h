@@ -807,6 +807,23 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   Layer::Hyper mixer;
   NGram ngram;
   std::vector<int> ple_ctx;  // set_batch: a sequence's context before its rows + its rows (ngram.ids input)
+  // PLE on SSD (mapped table): this step's verify sequences, for the host re-gather once the drafts are known
+  struct SsdRows { int r0, pos0, n; std::vector<int> ctx; };
+  std::vector<SsdRows> ssd_rows;
+  // After the drafter (DFlash2 or MTP) wrote its drafts into the verify rows: submit, wait, then recompute those rows'
+  // n-gram ids from the drafts and gather their table rows on the host, before the target step is committed.
+  void ple_ssd_regather(ops::StepRecorder& r) {
+    if (ssd_rows.empty()) return;
+    r.flush();
+    r.wait_flushed();
+    const int* tok = io.tok.ptr<int>();
+    for (auto& s : ssd_rows) {
+      for (int j = 0; j < s.n; j++) s.ctx[core::StepHost::kCtxBefore + j] = tok[s.r0 + j];
+      int* ids = ple_ids_buf.ptr<int>() + (size_t)s.r0 * ngram.heads;
+      ngram.ids(s.ctx.data() + core::StepHost::kCtxBefore, s.pos0, s.n, ids);
+      ple_table.host_rows(ids, s.n, ngram.heads, ple_host_emb().ptr<uint16_t>() + (size_t)s.r0 * ngram.heads * ple_table.W);
+    }
+  }
   PleTable ple_table;
   static constexpr int kPleHist = 9;  // (conv kernel 4 - 1) * dilation 3
   int ple_ids_rows = 0;  // rows ple_ids_buf holds: the mapped table's host rows follow the ids
@@ -822,10 +839,11 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   // sequence b (anything below position 0). Without it (0.7.0 / 0.7.1) DFlash2 verify rows past the first saw the PLE
   // embeddings of placeholder n-grams: replies differed from plain decoding (sp2: '\begin{2,3,5' vs '\begin{array}'),
   // and good drafts were rejected (q4-single, 6 Dec 2026). The mapped table (PLE_SSD) gathers rows on the host from the
-  // host's ids, which this cannot fix: ple_ids_fix_ok() is false there and the server keeps drafting off.
+  // host's ids, which this kernel cannot fix: 0.7.2 kept drafting off there; ple_ssd_regather now re-gathers those
+  // rows on the host after the drafts (q4-single, 6 Dec).
   BufRef bd_hist[2], bd_ngtab;
   int bd_cur = 0;
-  bool ple_ids_fix_ok() const { return !ple_ids_buf.buf || ple_table.mapped.empty(); }
+  bool ple_ids_fix_ok() const { return true; }  // mapped tables: ple_ssd_regather (host, after the drafts)
   void ple_ids_fix(Enc& e, const std::vector<std::array<int, 2>>& h2, int maxn) {
     if (!ple_ids_buf.buf || h2.empty() || !ple_table.mapped.empty()) return;
     if (!bd_ngtab.buf) {
@@ -1076,7 +1094,8 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     }
     step_blind = h.blind;
     if (h.blind && !look) { fprintf(stderr, "set_batch: a blind step without enable_lookahead\n"); abort(); }
-    const int T = io.fill(h, cfg.hidden, max_blocks);  // StepDev (also resets any_ext, any_sample*, samp_wide, n_out): inputs, out rows, sampling, spec_end
+    const int T = io.fill(h, cfg.hidden, max_blocks);
+    ssd_rows.clear();  // StepDev (also resets any_ext, any_sample*, samp_wide, n_out): inputs, out rows, sampling, spec_end
     // ROW_INV: a step of <= row_inv_rows rows (decode / verify blocks, short chunks) keeps every row on the one-row
     // attention kernel with fixed key splits, so a row computes what it computes alone (attn_gqa.h)
     step_rinv = row_inv && T <= row_inv_rows;
@@ -1152,6 +1171,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
       if (ple_ids_buf.buf) {  // the n-grams read the tokens before the first row: the sequence's context, not h.toks(b)
         h.context(b, ple_ctx);
         ngram.ids(ple_ctx.data() + core::StepHost::kCtxBefore, pos0, n, ple_ids_buf.ptr<int>() + (size_t)r0 * ngram.heads);
+        if (!ple_table.mapped.empty() && h.seq_spec[b] && !h.seq_tree[b]) ssd_rows.push_back({r0, pos0, n, ple_ctx});
         if (!ple_table.mapped.empty())  // PLE on SSD: this step's rows, beside its ids (so lookahead staging covers them)
           ple_table.host_rows(ple_ids_buf.ptr<int>() + (size_t)r0 * ngram.heads, n, ngram.heads,
                               ple_host_emb().ptr<uint16_t>() + (size_t)r0 * ngram.heads * ple_table.W);
@@ -1232,6 +1252,8 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     int step_pick = -1;     // the pick ring entry and the feed flags are step-wide too (X1): the drafter passes'
     bool any_feed = false, step_blind = false;  // set_batch must not clear the target step's
     bool step_rinv = false;  // ROW_INV step
+    std::vector<SsdRows> ssd_rows;  // PLE on SSD: the step's verify sequences (MTP's draft passes plan their own batch
+                                    // between the target's set_batch and the re-gather)
   };
   BatchState stage_bs[2];  // lookahead: the two staging sets (enable_lookahead)
   BatchState save_batch() const {
@@ -1246,6 +1268,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     b.any_chunk = any_chunk; b.any_ext = io.any_ext; b.any_sample = io.any_sample; b.any_sample_full = io.any_sample_full; b.samp_wide = io.samp_wide; b.cascade = cascade;
     b.flash = flash;
     b.step_pick = step_pick; b.any_feed = any_feed; b.step_blind = step_blind; b.step_rinv = step_rinv;
+    b.ssd_rows = ssd_rows;
     return b;
   }
   void load_batch(const BatchState& b) {
@@ -1261,6 +1284,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     any_chunk = b.any_chunk; io.any_ext = b.any_ext; io.any_sample = b.any_sample; io.any_sample_full = b.any_sample_full; io.samp_wide = b.samp_wide; cascade = b.cascade;
     flash = b.flash;
     step_pick = b.step_pick; any_feed = b.any_feed; step_blind = b.step_blind; step_rinv = b.step_rinv;
+    ssd_rows = b.ssd_rows;
   }
   // Buffers for a batch of up to `seqs` single-row sequences (no PLE ids, no cascade).
   BatchState alloc_batch(int seqs) {
@@ -1667,6 +1691,11 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   void drafts_written(ops::StepRecorder& r, const std::vector<std::array<int, 2>>& h2, int maxn) override {
     static const bool stale = knob::present(KN::PLE_IDS_STALE);  // A/B only: the 0.7.1 behaviour
     if (!stale && ple_ids_buf.buf && ple_table.mapped.empty() && !h2.empty()) ple_ids_fix(metal::rec(r).enc(), h2, maxn);
+    if (!stale && !ple_table.mapped.empty()) ple_ssd_regather(r);
+  }
+  void mtp_drafts_written(ops::StepRecorder& r) override {
+    static const bool stale = knob::present(KN::PLE_IDS_STALE);
+    if (!stale && !ple_table.mapped.empty()) ple_ssd_regather(r);
   }
   bool block_drafts_ok() const override { return ple_ids_fix_ok(); }
   void copy_page(ops::StepRecorder& r, int src_block, int dst_block) override {

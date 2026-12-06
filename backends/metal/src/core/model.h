@@ -141,6 +141,8 @@ struct Model : core::CacheView {
   }
   // false: a block drafter's verify rows cannot be computed from GPU-written drafts here (Qwen4 with PLE_SSD)
   virtual bool block_drafts_ok() const { return true; }
+  // After the MTP head wrote its drafts into the verify rows (host-side inputs that only the drafts determine).
+  virtual void mtp_drafts_written(ops::StepRecorder& r) { (void)r; }
   virtual void encode_step(ops::StepRecorder& r, int T, int S) = 0;
   virtual core::StepResult result(int T, int S) const = 0;
   virtual StepHooks& hooks() = 0;
