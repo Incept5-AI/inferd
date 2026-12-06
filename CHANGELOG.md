@@ -105,7 +105,8 @@ the MTP head stays the default drafter.
   one request at a time, the MTP head on and off) are byte-identical to 0.7.0 on a Mac Studio M5 Ultra, a Mac mini M5
   Pro and a Mac mini M6.
 - `run.sh`'s drafter selection: `tools/draft_auto_test.zsh` (dry runs: on disk with 64 agents, on disk with 2, not on
-  disk, a copy at another revision, the memory guard, and each override).
+  disk, a copy at another revision, the memory guard, each override, and a GGUF started by its folder or by its
+  `.gguf` file, before and after its first conversion), on a Mac Studio M5 Ultra and a Mac mini M5 Pro.
 - `--draft` with Qwen's FP8 and bf16 folders loads and drafts (Mac Studio, exact); `./install.sh --model q4-dflash`
   downloads the pinned revision and `--draft q4-dflash` finds it.
 - 0.7.0's 64- and 128-agent Mac Studio checks first ran on a pre-release build, and were re-run on the 0.7.0 release

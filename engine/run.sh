@@ -429,8 +429,13 @@ q4_auto_mem() {
   local lp row w sl sc kvb; local -i n=$1 s=$2 vr
   local -F budget margin room dfl bpt vis=0
   lp=$(build/load_plan "$MODEL" --machine this 2>/dev/null) || return 1
-  case ${LOAD_QUANT:-} in 8) row=a8 ;; 4) row=a4 ;; 0) row=bf16 ;; *) (( GGUF )) && row=bf16 || row=a8 ;; esac
+  # load_plan's first row is the served weights without --quant: `bf16` for a GGUF it has not converted yet, `keep` once
+  # the GGUF's MLX-named cache exists (a Mac that started it before) or for an MLX checkpoint
+  case ${LOAD_QUANT:-} in 8) row=a8 ;; 4) row=a4 ;; *) row=keep ;; esac
+  # Qwen's bf16 / FP8 folders load at 8 bits by default (0.6.2); an MLX-quantised folder keeps its own bits
+  [[ -z ${LOAD_QUANT:-} ]] && (( ! GGUF )) && ! grep -q '"quantization"' $MODEL/config.json 2>/dev/null && row=a8
   w=$(print -r -- "$lp" | awk -v r=$row '$1 == r && $3 == "G" { print $2 }')
+  [[ -n $w || $row != keep ]] || w=$(print -r -- "$lp" | awk '$1 == "bf16" && $3 == "G" { print $2 }')
   sl=$(print -r -- "$lp" | sed -n 's|.*state per slot \([0-9.]*\) MiB.*|\1|p')
   sc=$(print -r -- "$lp" | sed -n 's|.*scratch ~\([0-9.]*\).*|\1|p')
   kvb=(${=$(print -r -- "$lp" | sed -n 's|.*KV per 32-token block \([0-9.]*\) MiB exact / \([0-9.]*\) MiB fast.*|\1 \2|p')})

@@ -45,5 +45,18 @@ run "DRAFT_AUTO_AGENTS=64: 64 agents stay on the head" "drafter: the checkpoint'
 run "MTP=0 wins: no drafter" '^drafter   none' $BIG MTP=0 -- --agents 64 --context 16384
 run "--draft none wins: no drafter" '^drafter   none' $BIG -- --agents 64 --context 16384 --draft none
 run "explicit --draft wins (no auto line)" "^drafter   $D" $BIG -- --agents 2 --context 16384 --draft $D
+# The same start named by its .gguf file (first part) rather than the folder, as most users start a GGUF: load_plan names
+# the served row `keep` once the GGUF's MLX cache exists and `bf16` before (both must give an estimate)
+GF=(); [[ -d $M ]] && GF=($M/*.gguf(N)) && GF=(${(o)GF:#*/mtp-*}) && GF=(${GF:#*/mmproj*})
+[[ -f $M && $M == *.gguf ]] && GF=($M)
+if (( ${#GF} )); then
+  M0=$M M=${GF[1]}
+  run "GGUF file, 64 agents: q4-dflash" 'drafter: q4-dflash \(auto: --agents 64 > DRAFT_AUTO_AGENTS=4' $BIG -- --agents 64 --context 16384
+  run "GGUF file, fast, 384 agents x 8k, --kv 140: q4-dflash" 'drafter: q4-dflash \(auto: --agents 384 > DRAFT_AUTO_AGENTS=4' $BIG INFERD_PRESET=fast -- --agents 384 --context 8192 --agent-context 8192 --kv 140
+  run "GGUF file, memory guard, 64 GB, 64 agents x 16k: MTP head" "drafter: the checkpoint's MTP head \(auto: memory guard" $SMALL -- --agents 64 --context 16384
+  M=$M0
+else
+  print -r -- "skip GGUF-file cases: $M is not a GGUF folder or file"
+fi
 print -r -- "draft_auto_test: $(( fails ? fails : 0 )) failed"
 (( fails == 0 ))
