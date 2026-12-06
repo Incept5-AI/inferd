@@ -1265,5 +1265,13 @@ inline void init(int& argc, char** argv, const char* program) {
   }
 }
 
+// MTP=1 or DRAFT=mtp: the start loads the checkpoint's MTP head (mtp.*) as its drafter when the checkpoint has one.
+// The one decision for both the model config (models/qwen35/config.h) and the conversion cache (weights.h finish_conv),
+// so a cache entry is judged by the same rule that decides what the loader reads.
+inline bool mtp_head_wanted() {
+  const char* dr = raw(K::DRAFT);
+  return on(K::MTP) || (dr && std::string(dr) == "mtp");
+}
+
 }  // namespace knob
 using KN = knob::K;  // in code: knob::i(KN::KV8). (A global K clashes with Foundation's generics.)

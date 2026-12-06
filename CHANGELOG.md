@@ -25,6 +25,12 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
   CUDA graphs for plain decode steps (`DS_GRAPH`), staged loads for long dense GEMVs (`DS_X3_STG_DENSE`) and a tiled
   router / indexer GEMV for prompt chunks (`DS_GEMV_TILE`). Each can be turned off with `=0`.
 
+### Fixed
+- Mac, Qwen4-35B-A3B from Qwen's folders or GGUFs: a start that drafts with the MTP head (the default) died with
+  "MTP: no mtp.* tensors in the checkpoint" when the conversion cache entry it found had been written by a start or
+  tool without the head (e.g. `qdump`). Such an entry is now converted again with the head; starts with `MTP=0` read
+  it as before.
+
 ## [0.7.1] - 2026-12-06
 
 RadixArk's DFlash2 drafter for Qwen4-35B-A3B on the Mac (opt-in: `--draft q4-dflash`, or `run.sh` choosing it by
