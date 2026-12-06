@@ -13,6 +13,17 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 
 ## [Unreleased]
 
+### Breaking
+- Mac, Flash-Next and Qwen4-35B-A3B: a step of 2 or more rows on the four-launch MoE path (up to `MOE_V2` rows) folds
+  the routing into the gate/up launch, as one-row steps already did. `MOE_FOLD` is now a row count: 8 on these targets,
+  1 on the other Qwen MoE targets. Such a step no longer launches `moe_plan`, so a layer's MoE is three launches at any
+  row count. Qwen4-35B-A3B (90k context): 2 rows 9.38 -> 9.02 ms, 3 rows 10.52 -> 10.19, 4 rows 11.29 -> 10.98.
+  Flash-Next: 2 rows 15.38 -> 14.99, 3 rows 17.85 -> 17.50, 4 rows unchanged. Served with the default knobs,
+  Qwen4-35B-A3B, one session: fresh code 235 -> 243 tok/s greedy and 225 -> 228 sampled. One-row steps are
+  byte-identical. Replies are not byte-identical where a step has 2 or more rows (every row now runs the one-row
+  expressions; bf16 rounding); `ref_logits.py compare` passes before and after (docs/EXPERIMENTS.md §6, P27).
+  `MOE_FOLD=1` restores the old path.
+
 ### Added
 - DGX Spark, DeepSeek V4.1 Flash (two Sparks): drafting with the checkpoint's own DSpark head (`run.sh <port> 1`; the
   second box needs `DS_MTP=1`), depth chosen per request; a disk tier for prompt snapshots (`DS_SNAP_DIR`,
