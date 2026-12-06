@@ -11,6 +11,7 @@
 // Drafter over Qwen35&.)
 #pragma once
 #include <array>
+#include <map>
 #include <cmath>
 #include "../core/config.h"
 #include "../backend/metal/gpu.h"
@@ -210,7 +211,24 @@ struct DFlash2 : spec::BlockDrafter {
   // their positions and slots (up to max_tokens rows). `set` picks one of two input-buffer sets so two appends
   // can share a command buffer.
   using CtxRow = spec::CtxRow;
-  void encode_context(Enc& e, const std::vector<CtxRow>& rows, int set = 0) {
+  void encode_context(Enc& e, const std::vector<CtxRow>& all, int set = 0) {
+    // One call can carry more rows of a slot than its ring holds: a prefill step is up to PREFILL_STEP rows (8,192 on
+    // Flash-Next / Qwen4 targets) and the ring is window + kMaxBlock entries. draft_qk writes position p at ring entry
+    // p % ring, one thread group per row and kv head, so two rows of a slot a multiple of the ring apart write the
+    // same entry in the same dispatch and the entry keeps whichever landed last, K and V independently. Only the
+    // newest `ring` positions of a slot can stay in its ring anyway: the older rows of the call are dropped here.
+    std::vector<CtxRow> kept;
+    if ((int)all.size() > ring) {
+      std::map<int, int> last;  // slot -> its highest position in this call
+      for (auto& r : all) {
+        auto it = last.find(r.slot);
+        if (it == last.end()) last[r.slot] = r.pos;
+        else it->second = std::max(it->second, r.pos);
+      }
+      for (auto& r : all)
+        if (r.pos > last[r.slot] - ring) kept.push_back(r);
+    }
+    const std::vector<CtxRow>& rows = (int)all.size() > ring ? kept : all;
     int n = (int)rows.size();
     if (!n) return;
     if (!c_rows[set].buf) { fprintf(stderr, "DFlash2: context set %d not allocated\n", set); abort(); }
