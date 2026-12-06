@@ -104,7 +104,7 @@ on by default.**
 
 - **Mac: RadixArk's DFlash2 drafter for Qwen4-35B-A3B.** `./install.sh --model q4-dflash` downloads it (790 MB).
   `--draft q4-dflash` drafts with it instead of the checkpoint's MTP head, at any agent count, or `DRAFT_AUTO_AGENTS=4`
-  lets `run.sh` choose it for starts of 5 to `DRAFT_AUTO_MAX_AGENTS` (192) agents ([docs/RUN.md](docs/RUN.md#choosing-a-drafter-for-qwen4)). UD-IQ4_XS exact, `quick64.py` 8k, tok/s against the default (the MTP head, which stops
+  lets `run.sh` choose it for starts of 5 to `DRAFT_AUTO_MAX_AGENTS` (128) agents ([docs/RUN.md](docs/RUN.md#choosing-a-drafter-for-qwen4)). UD-IQ4_XS exact, `quick64.py` 8k, tok/s against the default (the MTP head, which stops
   drafting above 4 agents): Mac Studio M5 Ultra 16 / 64 / 128 agents 1,497 / 2,360 / 2,675 against 718 / 1,558 /
   2,041; Mac mini M5 Pro 8 / 32 agents 354 / 579 against 206 / 386. One agent is better served by the MTP head (Mac
   Studio 273 against 333-364 tok/s), so the head stays the default. Drafted replies can differ from

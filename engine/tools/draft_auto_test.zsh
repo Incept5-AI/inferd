@@ -47,6 +47,8 @@ run "on disk but not the pinned revision: MTP head" "drafter: the checkpoint's M
 run "memory guard, 64 GB, 64 agents x 16k: MTP head" "drafter: the checkpoint's MTP head \(auto: memory guard: with q4-dflash KV would be" $SMALL -- --agents 64 --context 16384 --agent-context 16384
 run "64 GB, 8 agents x 16k: q4-dflash" 'drafter: q4-dflash \(auto: --agents 8 > DRAFT_AUTO_AGENTS=4' $SMALL -- --agents 8 --context 16384 --agent-context 16384
 run "384 agents, above DRAFT_AUTO_MAX_AGENTS=192: MTP head" "drafter: the checkpoint's MTP head \(auto: --agents 384 > DRAFT_AUTO_MAX_AGENTS=192; DFlash2 costs more than it saves" $BIG -- --agents 384 --context 8192 --agent-context 8192
+run "shipped bound (DRAFT_AUTO_MAX_AGENTS unset = 128): 128 agents q4-dflash" 'drafter: q4-dflash \(auto: --agents 128 > DRAFT_AUTO_AGENTS=4' $OFF DRAFT_AUTO_AGENTS=4 -- --agents 128 --context 8192 --agent-context 8192
+run "shipped bound (DRAFT_AUTO_MAX_AGENTS unset = 128): 129 agents MTP head" "drafter: the checkpoint's MTP head \(auto: --agents 129 > DRAFT_AUTO_MAX_AGENTS=128;" $OFF DRAFT_AUTO_AGENTS=4 -- --agents 129 --context 8192 --agent-context 8192
 run "DRAFT_AUTO_MAX_AGENTS=0: no bound, 384 agents: q4-dflash" 'drafter: q4-dflash \(auto: --agents 384 > DRAFT_AUTO_AGENTS=4' $BIG DRAFT_AUTO_MAX_AGENTS=0 -- --agents 384 --context 8192 --agent-context 8192
 run "DRAFT_AUTO_MAX_AGENTS=64: 64 agents is inside the band" 'drafter: q4-dflash \(auto: --agents 64 > DRAFT_AUTO_AGENTS=4' $BIG DRAFT_AUTO_MAX_AGENTS=64 -- --agents 64 --context 16384
 run "DRAFT_AUTO_AGENTS=0: off" "^drafter   the checkpoint's MTP head \(MTP=1\)" $BIG DRAFT_AUTO_AGENTS=0 -- --agents 64 --context 16384

@@ -70,7 +70,7 @@ the default drafter.
     4.9-9.1 s against 3.3-3.7 s).
   - **`run.sh` can choose it by agent count (opt-in).** `DRAFT_AUTO_AGENTS=N` (new, default 0 = off; 4 follows the
     measurements) makes a start with no `--draft`, `DRAFT` or `MTP` set use DFlash2 when
-    `N < --agents <= DRAFT_AUTO_MAX_AGENTS` (new, default 192; 0 = no upper bound): the MTP head below the band, no
+    `N < --agents <= DRAFT_AUTO_MAX_AGENTS` (new, default 128, the largest count measured to gain; 0 = no upper bound): the MTP head below the band, no
     drafter above it. Only when the drafter is already on the Mac at its pinned revision (never downloaded at start)
     and when `run.sh`'s memory estimate leaves KV for `--agents` x (`--agent-context` + 2,560) tokens with it loaded.
     One line at start names the drafter and why (`run.sh: drafter: q4-dflash (auto: --agents 64 > DRAFT_AUTO_AGENTS=4;

@@ -77,7 +77,7 @@
 # (budgets <= 64 GiB) for the front end's MLX vision tower, so image work on a full 32-64 GB machine does not hit a GPU
 # out-of-memory step failure. Only checkpoints with a vision_config reserve it. VISION=0 opts out (text-only fleets on a
 # 32 GB Mac get that 1 GiB back as KV).
-# DRAFT_AUTO_AGENTS (default 0 = off; e.g. 4) and DRAFT_AUTO_MAX_AGENTS (default 192; 0 no bound), 0.7.1, opt-in:
+# DRAFT_AUTO_AGENTS (default 0 = off; e.g. 4) and DRAFT_AUTO_MAX_AGENTS (default 128; 0 no bound), 0.7.1, opt-in:
 # Qwen4-35B-A3B starts with --agents in that band draft with RadixArk's DFlash2 (q4-dflash) instead of the MTP head when it is on disk at its pinned revision and KV holds the agents' contexts
 # (q4_draft_auto below; docs/RUN.md). --draft, --draft none, MTP=0 and MTP=1 win.
 # Small machines: kv_gib 0 sizes the pool from what is left. 32 GB (M6): `run.sh 8300 16 512 0 8 32768` with DRAFT
@@ -382,7 +382,7 @@ mem_plan() {
   return 0
 }
 # Qwen4-35B-A3B: the drafter by agent count (0.7.1, opt-in; off by default, user). With DRAFT_AUTO_AGENTS set (e.g. 4),
-# no --draft / DRAFT and MTP not set, a start with DRAFT_AUTO_AGENTS < --agents <= DRAFT_AUTO_MAX_AGENTS (default 192;
+# no --draft / DRAFT and MTP not set, a start with DRAFT_AUTO_AGENTS < --agents <= DRAFT_AUTO_MAX_AGENTS (default 128;
 # 0 = no bound) drafts with RadixArk's DFlash2 (q4-dflash, blocks of 8) instead of the MTP head, when that drafter is already on this Mac at its pinned revision (it is never downloaded
 # here) and the memory estimate leaves KV for the agents' contexts. Why: the MTP head drafts only while at most 4
 # sequences decode (MTP_MAX_DEC), while DFlash2 keeps drafting (quick64 8k, UD-IQ4_XS exact, Mac Studio M5 Ultra:
@@ -390,11 +390,11 @@ mem_plan() {
 # against 206 / 386), and the head is ahead for one agent (Mac Studio 333-364 against 273). Memory guard: the M5 Pro at
 # 64 agents x 16k, KV-bound, lost 13% with DFlash2 (138 / 131 against 160 / 155 tok/s), so a start whose KV with the
 # drafter would fall below --agents x (--agent-context + 2,560) tokens, and below what it would be without the drafter,
-# keeps the MTP default. The upper bound: Mac Studio, 384 agents x 4k, fast, DFlash2 2,902 tok/s against 3,288 with no
+# keeps the MTP default. The upper bound (128, the largest count measured to gain: Mac Studio +29%): Mac Studio, 384 agents x 4k, fast, DFlash2 2,902 tok/s against 3,288 with no
 # drafter (-12%), first-token medians 4.9-9.1 s against 3.3-3.7 s. The choice is made once at start from --agents (the
 # slots), not from the live load. Sets DRAFT (and drops run.sh's MTP=1) when it chooses DFlash2; DA_LINE says what and why.
 q4_draft_auto() {
-  local th=${DRAFT_AUTO_AGENTS:-0} mx=${DRAFT_AUTO_MAX_AGENTS:-192} cur
+  local th=${DRAFT_AUTO_AGENTS:-0} mx=${DRAFT_AUTO_MAX_AGENTS:-128} cur
   [[ $th == <-> ]] || die "DRAFT_AUTO_AGENTS must be a non-negative integer (got '$th'; 0 turns the auto-selection off)"
   [[ $mx == <-> ]] || die "DRAFT_AUTO_MAX_AGENTS must be a non-negative integer (got '$mx'; 0 = no upper bound)"
   (( th == 0 )) && return  # off (the default): 0.7.0's drafter choice, and no line
