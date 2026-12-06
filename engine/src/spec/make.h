@@ -33,6 +33,10 @@ inline std::unique_ptr<Drafter> make_drafter(Gpu& g, Model& m, int max_running) 
     return nullptr;
   }
   if (!(knob::raw(KN::DRAFT) && *knob::raw(KN::DRAFT))) return nullptr;
+  if (!m.block_drafts_ok()) {  // Qwen4 with the PLE table on SSD: drafted rows' embeddings come from the host's ids
+    fprintf(stderr, "inferd: DFlash2 drafts cannot be verified losslessly with the PLE table on SSD (PLE_SSD); speculation off\n");
+    return nullptr;
+  }
   static Checkpoint dck(knob::raw(KN::DRAFT), formats::NameMap::mlx(), 0);  // never LOAD_QUANT: see Checkpoint
   // Verify rows the block policy can plan in a step: sizes the drafter's block scratch, the logits and the GDN
   // tapes (SPEC_ROWS overrides; 0 = the old sizing, every sequence at block 16 and tapes for every step row).

@@ -102,9 +102,12 @@ struct DFlash2 : spec::BlockDrafter {
     // ranks below its top 20 (spec_test, UD-IQ4_XS exact, Studio M5 Ultra, 5 Dec 2026: plain 'array' at -0.35, drafted
     // '2' < -12.7), while blocks 8 and 12 diverged only at near-ties: a verify path for wider Qwen4 blocks is wrong
     // (not yet found). Until it is, wider blocks are refused here, whatever DRAFT_BLOCK says.
-    if (mi.family == "qwen4" && block > 8) {
-      fprintf(stderr, "inferd: DRAFT_BLOCK=%d clamped to 8 for this Qwen4 target: wider verify blocks are not lossless yet\n", block);
-      block = 8;
+    // 6 Dec (q4-single): the cause was the verify rows' PLE n-gram ids (Qwen35::ple_ids_fix); Q4_BLOCK_CAP lifts the cap
+    // for the gate runs until wider blocks are shown lossless (to near-ties) and worth their cost.
+    static const int q4cap = knob::i(KN::Q4_BLOCK_CAP);
+    if (mi.family == "qwen4" && block > q4cap) {
+      fprintf(stderr, "inferd: DRAFT_BLOCK=%d clamped to %d for this Qwen4 target (Q4_BLOCK_CAP)\n", block, q4cap);
+      block = q4cap;
     }
     for (auto& v : dc["target_layer_ids"].a) target_layers.push_back(v.i());
     ring = window + kMaxBlock;
