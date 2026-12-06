@@ -21,6 +21,12 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
   16 live slots: one stream at 4k decodes 50 -> 61 tok/s.
 
 ### Changed
+- Mac, Flash-Next and Qwen4-35B-A3B, bit-identical speedup (replies unchanged): the MoE router of a step of 2 or more
+  rows on the four-launch path (up to `MOE_V2` rows) gives every row its own threadgroups (`moe_router16r`) instead of
+  looping the rows inside a thread. `MOE_ROUTER_ROWS` is 8 on these targets and 0 elsewhere. Qwen4-35B-A3B (90k
+  context): 2 rows 9.52 -> 9.25 ms, 3 rows 10.55 -> 10.31, 4 rows 11.33 -> 10.99. Flash-Next: 2 rows 15.29 -> 15.11, 3
+  rows 17.68 -> 17.36, 4 rows 19.76 -> 19.38. Served with the default knobs, Qwen4-35B-A3B, one session: fresh code 241
+  -> 248 tok/s greedy and 226 -> 232 sampled. `MOE_ROUTER_ROWS=0` restores the old kernel (docs/EXPERIMENTS.md §6, P28).
 - DGX Spark, DeepSeek V4.1 Flash, bit-identical speedups (replies unchanged): split-key exact attention (`DS_ATTN_X`),
   CUDA graphs for plain decode steps (`DS_GRAPH`), staged loads for long dense GEMVs (`DS_X3_STG_DENSE`) and a tiled
   router / indexer GEMV for prompt chunks (`DS_GEMV_TILE`). Each can be turned off with `=0`.
