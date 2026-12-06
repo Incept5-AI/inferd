@@ -296,6 +296,10 @@ struct Scheduler {
   uint64_t adm_cyc = 0, adm_tok = 0, adm_ccyc = 0, adm_ctok = 0;  // window: all cycles / copy cycles
   uint64_t adm_drop_slot = 0, adm_drop_leaf = 0;  // evict(): snapshots dropped from an inner node / with their leaf (cumulative)
   std::vector<std::pair<int, int>> spec_blocks = parse_blocks(knob::raw(KN::SPEC_BLOCKS) ? knob::raw(KN::SPEC_BLOCKS) : "");
+  // Qwen4 targets: the most rows a drafted chain block may verify (0 = no cap). Qwen4-35B-A3B's verify of 16-row blocks
+  // committed a token the target ranks below its top 20 (RadixArk's DFlash2, 5 Dec 2026; 8 and 12 rows: near-ties only), so
+  // every drafter's chain (DFlash2, the MTP head, SPEC_BLOCKS) stops at 8. Context-copy chains keep 0.7.0's 12 (COPY_K 11).
+  int q4_rows = 0;
   static std::vector<std::pair<int, int>> parse_blocks(const std::string& v) {
     // "8:4,16:3,32:2": more than 8 decoding -> block 4, more than 16 -> 3, ...
     std::vector<std::pair<int, int>> r;
@@ -847,9 +851,19 @@ struct Scheduler {
       // is shorter (laptop, one stream at 4k: block 4 230-250 tok/s, 8 240-276, 16 well below; 16 agents: block 4 only
       // matches plain). Token trees (16 rows) lost to chains (120 vs 145 tok/s): off unless TREE is set. The tuner
       // chooses among 2, 3, 4, 5 and 8.
+      // (Qwen4 targets have no token-tree verify at all: Qwen35 allocates no tree inputs when cfg.qwen4, so
+      // spec_caps().trees is false and TREE does nothing there; with a wide DRAFT_BLOCK it only runs longer chains.)
       if (!knob::set(KN::TREE)) tree_n = 0;
       const int mc[BlockTuner::kC] = {2, 3, 4, 5, 8};
       std::copy(mc, mc + BlockTuner::kC, tuner.cand);
+    }
+    if (mi.family == "qwen4" && mi.moe) {
+      q4_rows = 8;
+      for (auto& p : spec_blocks)
+        if (p.second > q4_rows) {
+          fprintf(stderr, "inferd: SPEC_BLOCKS block %d clamped to %d for this Qwen4 target: wider verify blocks are not lossless yet\n", p.second, q4_rows);
+          p.second = q4_rows;
+        }
     }
     if (d && sg_policy()) {
       // No neural accelerators, SG_TILES (27B + DFlash2, M3 Max, 2026-11-15): the linears run 8-row tiles and a step of
@@ -2591,6 +2605,7 @@ struct Scheduler {
       if (wn > 0 && n_dec > wn) L = std::min(L, mtp->wide_n >= 0 ? mtp->wide_L : 3);
     }
     if (mtp) L = std::max(2, std::min(L, mtp->block));
+    if (q4_rows) L = std::min(L, q4_rows);
     // Without SPEC_BLOCKS: drop to L-1 when that saves a 32-row W4A8 tile in every linear layer (a tile pass costs
     // ~13-17 ms; the last draft position ~13% of the accepted tokens). 8 agents: 40 -> 32 rows, 16: 80 -> 64.
     // At 16k this took 8 agents 375 -> 406 tok/s total and 16 agents 464 -> 488.
@@ -2623,6 +2638,7 @@ struct Scheduler {
       tune_i = tuner.choose(tune_key, n_dec, maxL, L);
       L = std::min(d->block, tuner.cand[tune_i]);
     }
+    if (q4_rows) L = std::min(L, q4_rows);
     // Guard: chain blocks within the verify scratch (core::SpecSizing::cap already covers the policy; SPEC_BLOCKS may not)
     if (d && !tree_nodes && n_dec > 0)
       while (L > 2 && n_dec * (L <= 5 ? 5 : L <= 8 ? 8 : L <= 12 ? 12 : 16) > d->max_rows) L--;

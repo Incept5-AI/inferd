@@ -66,6 +66,10 @@ struct DFlash2 : spec::BlockDrafter {
 
   // dflt: the widest block without DRAFT_BLOCK (kMaxBlock; MoE targets 8, see the Scheduler constructor)
   static int env_block(int dflt = kMaxBlock) { return std::clamp(knob::i(KN::DRAFT_BLOCK, dflt), 2, kMaxBlock); }
+  // The widest block without DRAFT_BLOCK for a target: dense kMaxBlock; MoE (Qwen3.6-35B-A3B, Qwen4-35B-A3B) the trained block (8)
+  static int block_default(const core::ModelInfo& t, int trained = 8) {
+    return !t.moe ? kMaxBlock : std::min(trained, kMaxBlock);
+  }
   static spec::TargetTaps& taps_of(Model& m) {
     if (!m.taps()) { fprintf(stderr, "DFlash2: the target model exposes no drafter taps\n"); exit(1); }
     return *m.taps();
@@ -92,8 +96,16 @@ struct DFlash2 : spec::BlockDrafter {
     // mask tokens at the next positions (as TensorFold's 16-wide lanes do); `block` is the widest block the scheduler
     // may pick (DRAFT_BLOCK overrides; trained_block keeps the config's value).
     trained_block = (int)dc["block_size"].i();
-    // MoE targets (35B-A3B): no blocks past the trained 8 unless DRAFT_BLOCK asks (rows cost experts' weights)
-    block = env_block(mi.moe ? std::min(trained_block, kMaxBlock) : kMaxBlock);
+    // MoE targets (35B-A3B): no blocks past the trained 8 unless DRAFT_BLOCK asks (rows cost experts' weights).
+    block = env_block(block_default(mi, trained_block));
+    // Qwen4-35B-A3B (family qwen4): never past 8. At DRAFT_BLOCK 16 a single greedy stream committed a token the target
+    // ranks below its top 20 (spec_test, UD-IQ4_XS exact, Studio M5 Ultra, 5 Dec 2026: plain 'array' at -0.35, drafted
+    // '2' < -12.7), while blocks 8 and 12 diverged only at near-ties: a verify path for wider Qwen4 blocks is wrong
+    // (not yet found). Until it is, wider blocks are refused here, whatever DRAFT_BLOCK says.
+    if (mi.family == "qwen4" && block > 8) {
+      fprintf(stderr, "inferd: DRAFT_BLOCK=%d clamped to 8 for this Qwen4 target: wider verify blocks are not lossless yet\n", block);
+      block = 8;
+    }
     for (auto& v : dc["target_layer_ids"].a) target_layers.push_back(v.i());
     ring = window + kMaxBlock;
     if ((Hq != 4 * Hkv && Hq != 8 * Hkv) || D != 128 || dc["selector_rank"].i() != 256 || dc["selector_top_k"].i() != 16 ||

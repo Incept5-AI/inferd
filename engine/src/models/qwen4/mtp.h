@@ -72,6 +72,10 @@ struct MtpHeadDrafter final : MtpDrafter {
     ctx_skip = m.cfg.qwen4_moe;
     const int K = knob::i(KN::MTP_K);
     block = std::max(2, std::min(kMaxBlock, K + 1));
+    if (m.cfg.qwen4_moe && block > 8) {  // the Scheduler's q4_rows: Qwen4-35B-A3B verify blocks past 8 rows are not lossless
+      fprintf(stderr, "inferd: MTP_K=%d clamped to 7 for this Qwen4 target: wider verify blocks are not lossless yet\n", K);
+      block = 8;
+    }
     H = m.cfg.hidden;
     HH = m.cfg.hc * H;
     const size_t R = m.max_tokens;

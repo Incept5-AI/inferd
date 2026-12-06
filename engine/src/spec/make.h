@@ -36,7 +36,7 @@ inline std::unique_ptr<Drafter> make_drafter(Gpu& g, Model& m, int max_running) 
   static Checkpoint dck(knob::raw(KN::DRAFT), formats::NameMap::mlx(), 0);  // never LOAD_QUANT: see Checkpoint
   // Verify rows the block policy can plan in a step: sizes the drafter's block scratch, the logits and the GDN
   // tapes (SPEC_ROWS overrides; 0 = the old sizing, every sequence at block 16 and tapes for every step row).
-  const core::SpecSizing sz = core::SpecSizing::for_server(max_running, DFlash2::env_block(m.info().moe ? 8 : kMaxBlock));
+  const core::SpecSizing sz = core::SpecSizing::for_server(max_running, DFlash2::env_block(DFlash2::block_default(m.info())));
   auto d = std::make_unique<DFlash2>(g, m, dck, sz);
   printf("inferd: DFlash2 drafter loaded (block %d)\n", d->block);
   // The verify scratch (logits for every block row, hidden captures, GDN tapes) before the KV pool is sized, so
