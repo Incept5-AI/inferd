@@ -13,6 +13,13 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-06
+
+An opt-in DFlash2 drafter for Qwen4-35B-A3B on the Mac (RadixArk's, `--draft q4-dflash`), image input on by default on
+both platforms, and an 8-row cap on drafted Qwen4 verify blocks while a bug in wider blocks is open. The one default
+that changes is image input (under Breaking: it moves memory from the KV cache to the vision tower); `VISION=0`
+restores 0.7.0's behaviour. The Qwen4 MTP head stays the default drafter.
+
 ### Breaking
 - DGX Spark: image input is on by default when the checkpoint has a vision tower the front end runs (Qwen3.8-27B,
   Flash-Next, Inkling 2 Mini, Qwen4-35B-A3B; a GGUF with its mmproj). Before, a server started without `VISION=1` answered
@@ -78,6 +85,17 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
   token-tree verify, so `TREE` does nothing for it.
 - **Qwen4-35B-A3B: context-copy chains still verify up to 12 rows**, as in 0.7.0 (`COPY_K` 11). At 12 rows only
   near-tie divergences were seen, on two prompts; whether 12-row blocks are fully lossless is still open.
+
+### Checks
+
+- Without `--draft`, served Qwen4-35B-A3B replies (UD-IQ4_XS, one request at a time, the MTP head on and off) are
+  byte-identical to 0.7.0 on a Mac Studio M5 Ultra, a Mac mini M5 Pro and a Mac mini M6.
+- `--draft` with Qwen's FP8 and bf16 folders loads and drafts (Mac Studio, exact); `./install.sh --model q4-dflash`
+  downloads the pinned revision and `--draft q4-dflash` finds it.
+- 0.7.0's 64- and 128-agent Mac Studio checks first ran on a pre-release build, and were re-run on the 0.7.0 release
+  build (quick64 8k, UD-IQ4_XS exact): 64 agents 1,559 tok/s with the default drafting settings against 1,550 with
+  `MTP=0`, 128 agents 2,032 against 2,038 (above 4 decoding agents nothing drafts, so the two match within run-to-run
+  spread), and Qwen3.8-27B's served replies byte-identical to 0.6.4.
 
 ## [0.7.0] - 2026-12-05
 
