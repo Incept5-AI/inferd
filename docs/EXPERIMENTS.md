@@ -489,6 +489,57 @@ and a replay of 47 sampled agent turns with fixed seeds writes the same 38,697 t
 host side of a step (CI's ASan and UBSan builds cover the grammar, JSON and spill tests). Not reproduced with
 GLM-5.3's drafter (same pattern, fixed the same way, not run).
 
+**DFlash2 context ring: a step with more rows than the ring (found 2026-12-05, measured on `main` 2026-12-06)**
+*(found while porting the Qwen4 drafter; 0.7.1's own port has it too)*.
+Symptom: with a DFlash2 drafter, acceptance drops after a long prompt, more the longer the first prefill step is. On
+Qwen4-35B-A3B with `--draft q4-dflash` a 6,000-token prompt drafts worse than no drafter at all. Cause:
+`DFlash2::encode_context` enters every committed row of a step into the slot's ring in one dispatch (`draft_qk`, one
+thread group per row and kv head), at entry `pos % ring`. The ring holds window + `kMaxBlock` positions (2,064 for the
+Qwen4 drafter). A prefill step carries up to `PREFILL_STEP` rows (8,192 on Flash-Next / Qwen4 targets), and `spec_test`
+prefills a whole prompt in one step, so rows of a slot a multiple of the ring apart write the same entry in the same
+dispatch. The entry keeps whichever write landed last, K and V independently, and the drafter then attends to keys of
+the wrong positions until generation has replaced them (2,048 tokens later). Fix: `encode_context` drops the rows of a
+call that the same call would overwrite, per slot (only the newest `ring` positions can stay in a ring anyway). Calls
+with no more rows than the ring are untouched.
+
+Evidence: Mac Studio M5 Ultra (512 GB, macOS 27.2), `main` fda673b with the n-gram ids fix (#31) on both sides,
+`mlx-community/Qwen4-35B-A3B-oQ4e-mtp`, drafter `RadixArk/Qwen4-35B-A3B-Dflash2`. `spec_test`, `DRAFT_BLOCK=8`, 800
+generated tokens, one greedy stream, the prompt is the first N tokens of Python's `argparse.py` (plain decoding: 124
+tok/s):
+
+| prompt tokens | before: tokens per cycle (tok/s) | after |
+|---|---|---|
+| 2,000 | 3.65 (200) | 3.65 (199), the same tokens |
+| 6,000 | 2.19 (121) | 3.87 (211), the same tokens |
+| 20,000 | 2.89 (157) | 3.70 (200) |
+
+Served (`MTP=0 DRAFT=<drafter>`, 262k context, greedy, thinking off, one stream, writing tok/s with the prompt cold /
+cached, the prompts in this order in one server):
+
+| prompt | before | after |
+|---|---|---|
+| 30 tokens, fresh code | 312 / 328 | 312 / 328 |
+| 4.7k tokens, rewrite a file | 132 / 151 | 233 / 234 |
+| 24.5k tokens, question about a long file | 206 / 213 | 230 / 219 |
+| 24.5k tokens, fresh code after a long file | 253 / 249 | 255 / 249 |
+| 1.1k tokens, short copy task | 318 / 318 | 427 / 435 |
+
+The last prompt fits the ring, and alone in a fresh server it writes 417 / 436 tok/s before the fix too: served after
+the long prompts it ran on the short blocks `SPEC_AUTO` had settled on while their drafts were being rejected. The
+24.5k prompts move little here although the 20,000-token `spec_test` prompt moves a lot: it is a race, and what is
+left in an entry depends on the shape of the step. `conc.py --mode followup --ctx 16k` (greedy) shows no change that
+can be called: N=1 238 -> 218 tok/s and N=8 842 -> 798, where the same "before" build gave 199 and 829 an hour
+earlier. Output is unchanged: the 2,000- and 6,000-token `spec_test` runs commit the same tokens before and after, and
+`commit_check.py` scores the 6,000-token run like its plain row (3 and 5 of 801 tokens more than 0.75 below the top,
+worst 1.50 and 1.12: the one-step prefill against the single-row reference). On `main` alone (without #31) the same
+`spec_test` runs give 3.92 -> 3.92 tokens per cycle at 2,000 tokens (the same tokens), 1.96 -> 3.15 at 6,000 and 3.07
+-> 2.93 at 20,000. The last two do not commit the same tokens before and after: on `main` the verify of drafted rows
+is itself off (#31), what is committed depends on which drafts were offered, and the count includes the wrong tokens,
+so those figures do not measure the drafter. What hid it: the ring was sized for targets whose prefill step fits it,
+and acceptance after a long prompt was not compared with acceptance after a short one. Not done: no other target or
+drafter was run (by the code any target whose step can exceed the ring has it, and `spec_test` on any model once the
+prompt is longer than the ring); no many-agent benchmark.
+
 ### Reuse vision embeddings across chat turns (2026-11-26, updated 2026-11-27)
 
 Agent clients can resend the same screenshots with every turn. A per-tower LRU stores BF16 image embeddings
