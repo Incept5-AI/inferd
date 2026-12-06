@@ -657,6 +657,8 @@ constexpr double kBig = 1e18;
   X(FN_GEMM_VARIANTS, Tool, None, Str, 0, "", -kBig, kBig, "fn_gemm variants") \
   X(QSA_STATS_STEPS, Tool, None, Present, 0, "", 0, 1, "qsa_stats per-step times") \
   X(SKIP_DRAFT, Tool, None, Present, 0, "", 0, 1, "spec_test: no drafter") \
+  X(Q4_WIDE, Tool, None, Present, 0, "", 0, 1, "test: no 8-row clamp on a Qwen4 target's DRAFT_BLOCK (to check wider verify blocks)") \
+  X(SKIP_FIX_IDS, Tool, None, Present, 0, "", 0, 1, "spec_test: leave the drafted rows' n-gram ids as the host hashed them (Qwen4: the fault before the fix)") \
   X(SPEC_LENS, Tool, None, Str, 0, "", -kBig, kBig, "spec_test prompt lengths") \
   X(SPEC_OUT, Tool, None, Str, 0, "", -kBig, kBig, "spec_test output file") \
   X(SPEC_PROF, Tool, None, Present, 0, "", 0, 1, "spec_test cycle profile") \

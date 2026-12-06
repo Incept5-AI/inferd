@@ -2980,8 +2980,13 @@ struct Scheduler {
       // Drafter: enter last step's committed rows into its context, then draft every greedy decoding sequence.
       std::vector<spec::CtxRow> ctx;
       std::vector<spec::BlockSeq> blocks;
+      std::vector<std::array<int, 2>> h2;  // per step sequence: the two tokens before its first row (fix_ids)
+      int maxn = 1;
       for (size_t j = 0; j < who.size(); j++) {
         Seq& s = running[who[j]];
+        const int p0 = work[j].pos0;
+        h2.push_back({p0 >= 1 ? s.tokens[p0 - 1] : 0, p0 >= 2 ? s.tokens[p0 - 2] : 0});
+        maxn = std::max(maxn, work[j].n);
         ctx.insert(ctx.end(), s.pend.begin(), s.pend.end());
         s.pend.clear();
         if (work[j].spec) dblk[j] = (int)blocks.size();
@@ -2991,6 +2996,7 @@ struct Scheduler {
       }
       d->encode_context(rec, ctx, 0);  // one compute pass: context, blocks, GPU trees
       d->encode_block(rec, blocks, L);
+      if (!blocks.empty() && !n_tree) d->fix_ids(rec, h2, maxn);  // Qwen4: the drafted rows' n-gram ids, from the drafts
       if (n_tree && tree_gpu) {
         std::vector<std::array<int, 4>> ts;
         for (size_t j = 0; j < who.size(); j++)

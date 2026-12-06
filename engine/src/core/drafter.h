@@ -66,6 +66,9 @@ struct BlockDrafter : Drafter {
   // `set` picks one of two input-buffer sets so two appends can share a step.
   virtual void encode_context(ops::StepRecorder& r, const std::vector<CtxRow>& rows, int set = 0) = 0;
   virtual void encode_block(ops::StepRecorder& r, const std::vector<BlockSeq>& seqs, int L = 0) = 0;
+  // After encode_block, in the same pass: ids the target derives from row tokens (Qwen4's n-gram ids) for the rows
+  // just drafted. h2[b] = the two tokens before step sequence b's first row; maxn = the step's longest sequence.
+  virtual void fix_ids(ops::StepRecorder& r, const std::vector<std::array<int, 2>>& h2, int maxn) { (void)r, (void)h2, (void)maxn; }
   // Token trees built on the GPU (TREE_GPU=1) from this cycle's block, straight into the target's verify rows:
   // seqs[i] = {drafter row of its block, target row of its root, pos0, rows}.
   virtual void encode_tree(ops::StepRecorder& r, const std::vector<std::array<int, 4>>& seqs, const TreeParams& tp,

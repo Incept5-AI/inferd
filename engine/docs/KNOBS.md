@@ -1,6 +1,6 @@
 # inferd knobs
 
-Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 673 knobs: 67 same-bits, 125 bit-changing, 241 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 105 experimental, 135 tooling.
+Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 675 knobs: 67 same-bits, 125 bit-changing, 241 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 105 experimental, 137 tooling.
 
 Values are those after the preset layer and before any model rule; `*` = the default has a model / machine / launch rule (see the doc). `--knobs` (or `INFERD_KNOBS=1`) prints the same table from a binary; `--print-config` prints the values a loaded server resolved.
 
@@ -585,7 +585,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `HY4_PREFIX_FAST` | experimental | hy4 | 0 | 0 | 0 | 0 | hy4_server: reuse a slot's prefix by token match alone at HY4_PREFIX_ALIGN granularity (other chunk boundaries than a fresh prefill) |
 | `HY_NO_QMV` | experimental | hy4 | 0 | 0 | 0 | 0 | Hy4: no qmv (MLX's qmm at every row count) |
 
-## tool (94)
+## tool (96)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -609,6 +609,8 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `FN_GEMM_VARIANTS` | tooling | flash-next | - | - | - | - | fn_gemm variants |
 | `QSA_STATS_STEPS` | tooling | flash-next | 0 | 0 | 0 | 0 | qsa_stats per-step times |
 | `SKIP_DRAFT` | tooling | all | 0 | 0 | 0 | 0 | spec_test: no drafter |
+| `Q4_WIDE` | tooling | all | 0 | 0 | 0 | 0 | test: no 8-row clamp on a Qwen4 target's DRAFT_BLOCK (to check wider verify blocks) |
+| `SKIP_FIX_IDS` | tooling | all | 0 | 0 | 0 | 0 | spec_test: leave the drafted rows' n-gram ids as the host hashed them (Qwen4: the fault before the fix) |
 | `SPEC_LENS` | tooling | qwen dense (dflash2) | - | - | - | - | spec_test prompt lengths |
 | `SPEC_OUT` | tooling | qwen dense (dflash2) | - | - | - | - | spec_test output file |
 | `SPEC_PROF` | tooling | qwen dense (dflash2) | 0 | 0 | 0 | 0 | spec_test cycle profile |
