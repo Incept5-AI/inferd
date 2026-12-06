@@ -26,9 +26,9 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 
 ### Added
 
-- **Mac, Qwen4-35B-A3B: RadixArk's DFlash2 drafter** (`RadixArk/Qwen4-35B-A3B-Dflash2`, the source of the FITQ builds
-  for TensorFold): `./run.sh start --model <Qwen4> --draft <its folder>` drafts with it instead of the checkpoint's MTP
-  head. Three engine changes make it run:
+- **Mac, Qwen4-35B-A3B: RadixArk's DFlash2 drafter, opt-in** (`RadixArk/Qwen4-35B-A3B-Dflash2`, the source of the FITQ
+  builds for TensorFold): `./run.sh start --model <Qwen4> --draft q4-dflash` (or `--draft <its folder>`, or `DRAFT=`)
+  drafts with it instead of the checkpoint's MTP head. The MTP head stays the default. Three engine changes make it run:
   - The drafter attention takes 8 query heads per kv head (this drafter's 16 / 2) as twice the kv heads of 4.
   - Causal blocks (the config's `is_causal`).
   - A tap from Qwen4's hyper-connection streams. The drafter reads one 2,048-wide row after each of its target layers;
@@ -36,9 +36,48 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
     read (`DF_TAP=3`, the default) gives 5.18 tokens per cycle on two greedy prompts, inside RadixArk's published
     greedy acceptance (4.3-5.8). The mean of the streams gave 2.69, stream 0 2.19, the final mixer's read 3.84.
 
-  Without `--draft` every reply is byte-identical to this release without the drafter. With it, replies can differ from plain greedy at near-ties,
-  as for the MTP head (first-divergence logprob gaps 0.1-2.9 nat on a Mac mini M5 Pro, within the alone-vs-batched
-  control).
+  - `--draft q4-dflash` finds RadixArk's drafter where named models are found, and `./install.sh --model q4-dflash`
+    downloads it (revision `cb9d9b2`, 790 MB). `run.sh` budgets about 0.55 GiB plus 0.0064 GiB a slot for it, half the
+    MTP head's memory, so 32 GB Macs can keep drafting at 8 agents.
+  - Blocks of 8, as the drafter was trained (5 above 4 decoding agents). It drafts at every agent count. quick64 8k,
+    UD-IQ4_XS exact, tok/s with DFlash2 against the MTP head (0.7.0's default) and no drafter:
+
+    | Mac | Agents | DFlash2 | MTP head | no drafter |
+    |---|---|---|---|---|
+    | Mac Studio M5 Ultra | 1 | 273 / 273 | 364 / 333 | 148 / 148 |
+    | | 4 | 719 / 743 | 655 / 630 | 369 / 369 |
+    | | 16 | 1,497 / 1,493 | 718 / 706 | 736 / 751 |
+    | | 64 | 2,360 / 2,273 | - | 1,558 / 1,550 |
+    | | 128 | 2,675 / 2,591 | - | 2,041 / 2,032 |
+    | Mac mini M5 Pro | 1 | 137 / 131 | 151 / 158 | 68 / 68 |
+    | | 8 | 354 | 206 / 207 | 212 |
+    | | 32 | 579 | 386 | 392 |
+    | Mac mini M6 (fast, 4-bit) | 1 | 85 / 94 | 85 / 96 | 45 / 46 |
+    | | 2 | 114 / 123 | 123 / 133 | 73 / 74 |
+
+    One agent is better served by the MTP head; from four agents up DFlash2 leads. Over-subscribed 64 GB starts lose
+    (M5 Pro, 64 agents at 16k, KV-bound: 138 / 131 against 160 / 155 without a drafter).
+
+  Without `--draft` every reply is byte-identical to 0.7.0. With it, replies can differ from plain greedy at near-ties,
+  as for the MTP head: first-divergence logprob gaps 0-2.9 nat on a Mac Studio, a Mac mini M5 Pro and an M6. One
+  divergence on the Mac Studio was outside plain greedy's top 5 (` collides` where plain decoding chose ` is`) but in
+  its top 20, 2.6 nat below the top token; plain decoding of the same prompt alone and in a batch differs by up to
+  3.25 nat across these machines, so it is accepted as a near-tie.
+
+### Changed
+
+- **Qwen4-35B-A3B: drafted verify blocks are capped at 8 rows.** `DRAFT_BLOCK`, the MTP head's `MTP_K` and
+  `SPEC_BLOCKS` are clamped to 8 rows for Qwen4 targets, with a log line saying so (see Known issues). 0.7.0's defaults
+  never planned more than 4 MTP rows, so their replies are unchanged.
+
+### Known issues
+
+- **Qwen4-35B-A3B: verify blocks of 13-16 rows are not lossless.** With `DRAFT_BLOCK=16` a single greedy stream (DFlash2,
+  UD-IQ4_XS, exact) committed a token the model ranks below its top 20; blocks of 8 and 12 rows diverged only at
+  near-ties. The wrong verify path is not found yet, which is why the drafted blocks above are capped at 8. Qwen4 has no
+  token-tree verify, so `TREE` does nothing for it.
+- **Qwen4-35B-A3B: context-copy chains still verify up to 12 rows**, as in 0.7.0 (`COPY_K` 11). At 12 rows only
+  near-tie divergences were seen, on two prompts; whether 12-row blocks are fully lossless is still open.
 
 ## [0.7.0] - 2026-12-05
 
