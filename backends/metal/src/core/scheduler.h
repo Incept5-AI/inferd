@@ -1130,32 +1130,66 @@ struct Scheduler {
   }
   // (2) above: a snapshot on a running sequence's path (its block is held by a sequence besides the trie), not a branch
   // point (other chains may resume there), least recently used first.
-  // SNAP_OWN_CONSUMED (q4-single 6 Dec, default on): only the requesting chain's own consumed snapshot (an ancestor of
+  // SNAP_OWN_CONSUMED (q4-single 6 Dec, default 3): first the requesting chain's own consumed snapshot (an ancestor of
   // `keep`, the node about to be snapshotted), the swap the rule is for. Taken from any running chain, a decode snapshot
   // for agent B dropped agent A's only resume point, and A re-prefilled its whole context next turn whenever the pool
   // was tight (16 x 4k quick64 after 1/2/4/8-agent runs on the same server, M5 Pro: 2-8 of 16 contexts a round, 225-256
   // tok/s against 439 fresh).
+  // Modes: 0 the old rule (any running chain's); 1 own-only (the first fix); 2 own-only for optional decode snapshots, any running chain's
+  // for required ones (tried, worse: 16-24 of 48 fleet_seq follow-ups missed); 3 as 2, but another chain's snapshot only
+  // while that chain keeps another snapshot on its path, so no running agent loses its sole resume point. Mode 1 sent the
+  // required snapshots that the old rule fed from other chains to the LRU leaf loop instead (SNAP_TAIL fleet 160 x 160,
+  // 1 slot an agent: 397 leaf drops at admission against 0, misses 10 against 5); mode 3 there: 163 leaf drops, 6 misses,
+  // and 0 of 48 fleet_seq follow-ups missed, as mode 1.
   int own_consumed = knob::i(KN::SNAP_OWN_CONSUMED);
-  int consumed_victim(int keep) {
+  uint64_t stat_ev_cons_other = 0;  // consumed-rule drops of another running chain's snapshot (modes 0, 2, 3)
+  // Another snapshot besides x's on the path of a running sequence whose path runs through x: above x while no other
+  // running sequence shares the block (same reference count as x's block; a shared prefix's snapshot, a system prompt's
+  // end, is no resume point for a long context), or below x on that sequence's tokens.
+  bool chain_keeps_other(int x) {
+    const auto& nx = cache.nodes.at(x);
+    for (int a = nx.parent; a >= 0;) {
+      const auto& n = cache.nodes.at(a);
+      if (block_ref[n.block] != block_ref[nx.block]) break;
+      if (n.snapshot >= 0) return true;
+      a = n.parent;
+    }
+    const int d0 = nx.depth;  // blocks from the root, x included: x holds tokens [(d0 - 1) * KV_BLOCK, d0 * KV_BLOCK)
+    for (const Seq& s : running) {
+      if ((int)s.blocks.size() < d0 || s.blocks[d0 - 1] != nx.block) continue;
+      for (int id = x, d = d0; (d + 1) * KV_BLOCK <= (int)s.tokens.size(); d++) {
+        id = cache.find(id, s.tokens.data() + d * KV_BLOCK);
+        if (id < 0) break;
+        if (cache.nodes.at(id).snapshot >= 0) return true;
+      }
+    }
+    return false;
+  }
+  int consumed_victim(int keep, bool opportunistic = false) {
     int victim = -1;
     uint64_t best = UINT64_MAX;
     std::unordered_set<int> held;
     tail_held(held);
-    if (own_consumed) {
-      if (keep < 0 || !cache.nodes.count(keep)) return -1;
-      for (int x = cache.nodes.at(keep).parent; x >= 0;) {
-        auto& n = cache.nodes.at(x);
-        if (n.snapshot >= 0 && !n.pin_snap && n.children <= 1 && block_ref[n.block] > 1 && !pending_nodes.count(x) &&
-            !held.count(x) && !held_wait(x) && evict_key(n) < best)
-          best = evict_key(n), victim = x;
-        x = n.parent;
-      }
-      return victim;
+    auto ok = [&](int id, const PrefixCache::Node& n) {
+      return n.snapshot >= 0 && !n.pin_snap && n.children <= 1 && block_ref[n.block] > 1 && id != keep &&
+             !pending_nodes.count(id) && !held.count(id) && !held_wait(id);
+    };
+    if (own_consumed >= 1) {  // the requesting chain's own shallower snapshot first (ancestors of `keep`)
+      if (keep >= 0 && cache.nodes.count(keep))
+        for (int x = cache.nodes.at(keep).parent; x >= 0;) {
+          auto& n = cache.nodes.at(x);
+          if (ok(x, n) && evict_key(n) < best) best = evict_key(n), victim = x;
+          x = n.parent;
+        }
+      if (victim >= 0 || own_consumed == 1 || opportunistic) return victim;
     }
+    std::unordered_set<int> own;
+    if (own_consumed >= 2 && keep >= 0 && cache.nodes.count(keep))
+      for (int x = cache.nodes.at(keep).parent; x >= 0; x = cache.nodes.at(x).parent) own.insert(x);
     for (auto& [id, n] : cache.nodes)
-      if (n.snapshot >= 0 && !n.pin_snap && n.children <= 1 && block_ref[n.block] > 1 && id != keep &&
-          !pending_nodes.count(id) && !held.count(id) && !held_wait(id) && evict_key(n) < best)
+      if (ok(id, n) && evict_key(n) < best && !own.count(id) && (own_consumed != 3 || chain_keeps_other(id)))
         best = evict_key(n), victim = id;
+    if (victim >= 0) stat_ev_cons_other++;
     return victim;
   }
   uint64_t stat_snap_refused = 0;  // opportunistic snapshots not taken (SNAP_KEEP_LIVE: only chains' last snapshots left)
@@ -1188,7 +1222,7 @@ struct Scheduler {
         }
       }
       if (need_slot && keep_live) {
-        if (int r = consumed_victim(keep); r >= 0) {
+        if (int r = consumed_victim(keep, opportunistic); r >= 0) {
           drop_snapshot(r);
           stat_ev_cons++;
           continue;
