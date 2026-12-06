@@ -13,6 +13,13 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 
 ## [Unreleased]
 
+## [0.7.2] - 2026-12-07
+
+DeepSeek V4.1 Flash on two DGX Sparks drafts with its own DSpark head and keeps prompt snapshots on disk, with
+bit-identical speedups. On the Mac, correctness fixes for Qwen4-35B-A3B drafting: DFlash2's verify rows, the MTP head
+with the n-gram table on the SSD (drafting is now off there), and a conversion cache written without the MTP head.
+Default replies on Macs that keep the n-gram table in memory are byte-identical to 0.7.1.
+
 ### Added
 - DGX Spark, DeepSeek V4.1 Flash (two Sparks): drafting with the checkpoint's own DSpark head (`run.sh <port> 1`; the
   second box needs `DS_MTP=1`), depth chosen per request; a disk tier for prompt snapshots (`DS_SNAP_DIR`,
