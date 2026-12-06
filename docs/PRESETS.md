@@ -44,6 +44,11 @@ which tokens are acceptable. Under `exact`:
 - Spark engine: Qwen3.8-27B, Qwen3.6-35B-A3B and Inkling 2 Mini are byte-identical with and without drafting (the
   Spark engine's own measured guarantee). Flash-Next with drafting can differ at near-ties.
 - Any model under `fast` can differ from undrafted decoding at near-tie positions.
+- Qwen4-35B-A3B (DFlash2, or MTP on 32 GB Macs where the PLE table stays on SSD) matches plain decoding except at
+  near-tie positions.
+- Drafted replies are not reproducible run to run while `SPEC_AUTO` is on (the default): it picks the draft block from
+  measured timings, and a different block gives near-tie positions a different outcome. `SPEC_AUTO=0` makes drafted
+  replies repeat exactly across restarts; undrafted replies always do.
 
 **What "exact" does not promise:** bit-identical text across different batch sizes for every model. Inkling 2 Mini,
 DeepSeek V4.1 Flash routes steps by row class by default, so a reply is the same whether it
