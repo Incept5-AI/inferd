@@ -178,10 +178,9 @@ inline void Qwen35::encode_moe(Enc& e, const Layer& ly, int T) {
       e.groups(S3(T), S3(32));
       e.k("moe_plan_given").buf(0, ridx).buf(1, plan).args(2, pa);
     }
-    // MOE_FOLD (fn-decode): one row, the routing folded into gate/up (moe_gu2f): no plan launch
+    // MOE_FOLD (fn-decode): steps of up to MOE_FOLD rows, the routing folded into gate/up (moe_gu2f): no plan launch
     static const int rps0 = knob::i(KN::MOE_RPS);
-    static const bool fold_on = knob::i(KN::MOE_FOLD) != 0;
-    const bool fold = fold_on && !cfg.glm && !moe_stats && T == 1 && (rps0 == 1 || rps0 == 2 || rps0 == 4) && ly.egu.bits == 4 &&
+    const bool fold = T <= moe_fold && !cfg.glm && !moe_stats && (rps0 == 1 || rps0 == 2 || rps0 == 4) && ly.egu.bits == 4 &&
                       cfg.moe_inter % (8 * rps0) == 0 && cfg.experts <= 512 && k <= 16;
     if (cfg.glm) {
     } else if (!fold) {
@@ -203,7 +202,7 @@ inline void Qwen35::encode_moe(Enc& e, const Layer& ly, int T) {
         return lin.named(nm);
       })).buf(0, xn).buf(1, rlog).buf(2, ly.egu.wq).buf(3, ly.egu.s).buf(4, ly.egu.b).buf(5, ly.gate_up.wq)
           .buf(6, ly.gate_up.s).buf(7, ly.gate_up.b).buf(8, moe_act2).args(9, fa).buf(10, ridx).buf(11, rw).buf(12, rsg);
-      if (on("mgu")) e.groups(S3(cfg.moe_inter / (8 * rps), k + 1), S3(256));
+      if (on("mgu")) e.groups(S3(cfg.moe_inter / (8 * rps), k + 1, T), S3(256));
     } else {
     const int gt = T <= 1 ? 1 : T <= 2 ? 2 : T <= 4 ? 4 : 8;
     static const int glm_gur = knob::i(KN::GLM_GU_ROWS);  // glm53-decode step 3c: 32-byte lane loads (glm_gu_rows); N >= 2: steps of <= N rows only
