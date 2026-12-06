@@ -292,6 +292,31 @@ kernel void moe_router16(device const bfloat* x [[buffer(0)]], device const bflo
   if (hk == 0 && lane < (uint)p.T && n < p.N) y[(size_t)lane * p.N + n] = part[sg][lane] + part[sg + 1][lane];
 }
 
+// moe_router16r (MOE_ROUTER_ROWS): moe_router16 with one threadgroup column per row (row t = tg.y) instead of the rows
+// looped inside a thread: the same per-row expressions and summation order, so the same bits; a thread's work no
+// longer grows with the step's rows. grid: threadgroups (ceil(N / 4), T).
+kernel void moe_router16r(device const bfloat* x [[buffer(0)]], device const bfloat* W [[buffer(1)]],
+                          device float* y [[buffer(2)]], constant RouterArgs& p [[buffer(3)]],
+                          uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                          uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup float part[8];
+  const int n = tg.x * 4 + sg / 2, hk = sg & 1, K2 = p.K / 2, t = tg.y;
+  float acc = 0;
+  if (n < p.N) {
+    device const bfloat* w = W + (size_t)n * p.K + hk * K2;
+    device const bfloat* xt = x + (size_t)t * p.K + hk * K2;
+    for (int k = lane * 4; k < K2; k += 128) {
+      const float w0 = w[k], w1 = w[k + 1], w2 = w[k + 2], w3 = w[k + 3];
+      device const bfloat* xr = xt + k;
+      acc += w0 * float(xr[0]) + w1 * float(xr[1]) + w2 * float(xr[2]) + w3 * float(xr[3]);
+    }
+  }
+  const float v = simd_sum(acc);
+  if (lane == 0) part[sg] = v;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (hk == 0 && lane == 0 && n < p.N) y[(size_t)t * p.N + n] = part[sg] + part[sg + 1];
+}
+
 // Softmax over E logits (fp32) and the top-k in descending order, renormalised: one simdgroup (as moe_route).
 // E <= 512. Register form (fn-decode 22 Nov): every loop over the lane's 16 slots is unrolled with the runtime bound
 // (per) as a predicate and the cleared slot chosen by predicate, so v[] stays in registers (the old runtime trip count
