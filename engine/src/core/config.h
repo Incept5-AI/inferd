@@ -399,6 +399,7 @@ constexpr double kBig = 1e18;
   X(MOE_RPS_DN, Perf, None, Atoi, 1, "", 1, 4, "Qwen MoE down: outputs per simdgroup (moe_dn2r; 1 = moe_dn2). 2 was slower on the Studio (21 Nov)") \
   X(QSA_UNION_BOUND, Perf, None, Atoi, 1, "", 0, 1, "Flash-Next QSA union tiles: split the keys rows x qsa_dense_end can hold, not the pool capacity (0: the old capacity split)") \
   X(MOE_FOLD, Perf, None, Atoi, 1, "8 for Flash-Next / Qwen4, else 1", 0, 8, "Qwen MoE decode steps of up to this many rows: routing (moe_topk, fp32) folded into the gate/up launch (moe_gu2f), no moe_plan launch; every row on its own threadgroups with the one-row expressions (0: off; 1: one-row steps only, the behaviour before 2026-12-06)") \
+  X(MOE_ROUTER_ROWS, Perf, None, Atoi, 0, "8 for Flash-Next / Qwen4, else 0", 0, 8, "Qwen MoE bf16 router (four-launch path) on steps of 2 to this many rows: one threadgroup column per row (moe_router16r) instead of the rows looped inside a thread (moe_router16); the same per-row expressions and summation order, byte-identical on Flash-Next and Qwen4-35B-A3B at 1-8 rows (0: off)") \
   X(ROW_INV, Correctness, Exact, Atoi, -1, "-1 auto: 1 under the `exact` preset on Qwen MoE targets (Qwen3.6-35B-A3B class) on NAX GPUs, else 0", -1, 1, "exact drafted == plain on MoE + drafter targets: every decode / verify row of a step of <= ROW_INV_ROWS rows computes what it computes alone. Attention rows on the one-row kernel (attn_gqa_row) with fixed ATTN_SPLIT_LEN-key splits from position 0 (a row's splits depend on its own position only); dense linears tile-major on wxa16t (WXA16_TILED=2, shared experts excluded; WXA16T_RMAX raised to ROW_INV_ROWS); the MoE four-launch kernels in strict math (kernels/moe/moe_x.metal) in chunks of <= 8 rows. Changes the target's bits (plain too): exact class (fp32 sums, no approximation). 0 = the row-count routes (verify rows differ from plain)") \
   X(ROW_INV_ROWS, Correctness, Exact, Atoi, 64, "", 8, 64, "ROW_INV: the most rows a step may have to keep the row-invariant routes (larger steps, i.e. prefill chunks, take the prefill kernels)") \
   X(ROW_INV_MOE, Correctness, Exact, Atoi, 2, "", 1, 2, "ROW_INV MoE route: 1 = the strict four-launch kernels (kernels/moe/moe_x.metal: one row on the fold, 2..64 rows on the unique-expert path); 2 = the sorted tensor-unit path (moe_sort + omg_gqmm, router per-row GEMV, shared experts tile-major on wxa16t) for every ROW_INV step, one row included") \
@@ -1026,8 +1027,8 @@ inline const std::set<std::string>& same_bits_set() {
       "DS_ROWS_NC", "DS_XQMV_MR", "DS_DEC_PHASES", "DS_DRAFT_PHASES", "DS_ENGRAM_ASYNC", "G5_PF_PHASES", "G5_M1_UNIQ",
       "G5_SHAPE", "G5_MMA_PF", "G5_IDX_NPL", "G5_IGATE_FUSE", "G5_IGATE_LM", "G5_TOPK_ONE", "QMM_BM16", "WXA16T_V",
       "WXA16T_64", "WXA16T_STILE", "QMMT_ADD", "QMMT_BM", "QMMT_SWZ", "QMMT_GLU", "QMMT_BN", "MOE_OGQ", "QSA_UG2",
-      "QSA_IX_HPT", "FN_STILE", "FN_NARROW_RW", "FN_NARROW_RW_N", "FN_NARROW_RW2", "FN_NARROW_RW2_N",
-      "FN_NATIVE_DEC", "GDN_TREE_NOPF", "HY_HC_FUSE", "HY_QMVM_YSPLIT", "HY_QMVM_YSHAPE", "HY_QMVM_MPS", "HY_M1_SH",
+      "QSA_IX_HPT", "FN_STILE", "FN_NARROW_RW", "FN_NARROW_RW_N", "FN_NARROW_RW2", "FN_NARROW_RW2_N", "FN_NATIVE_DEC",
+      "GDN_TREE_NOPF", "MOE_ROUTER_ROWS", "HY_HC_FUSE", "HY_QMVM_YSPLIT", "HY_QMVM_YSHAPE", "HY_QMVM_MPS", "HY_M1_SH",
       "SNAP_KEEP_GAP", "SNAP_KEEP_PE", "SPILL_ASYNC",
       // host knobs that touch no arithmetic: install, wire limits, the preset / table switches, loader and residency
       "INFERD_HOME", "INFERD_PRESET", "INFERD_KNOBS", "INFERD_MAX_LINE_MIB", "INFERD_INBOX_MIB", "INFERD_OUT_MIB",

@@ -159,8 +159,10 @@ inline void Qwen35::encode_moe(Enc& e, const Layer& ly, int T) {
       })).buf(0, xn).buf(1, ly.router.wq).buf(2, ly.router.s).buf(3, ly.router.b).buf(4, rlog).args(5, r1);
       e.groups(S3((ly.router.N + 7) / 8), S3(256));
     } else if (on("mrouter")) {
-      e.k("moe_router16").buf(0, xn).buf(1, ly.router.wq).buf(2, rlog).args(3, r1);
-      e.groups(S3((ly.router.N + 3) / 4), S3(256));
+      // MOE_ROUTER_ROWS: steps of 2 .. that many rows give every row its own threadgroups (moe_router16r, same bits)
+      const bool rr = T >= 2 && T <= moe_router_rows;
+      e.k(rr ? "moe_router16r" : "moe_router16").buf(0, xn).buf(1, ly.router.wq).buf(2, rlog).args(3, r1);
+      e.groups(S3((ly.router.N + 3) / 4, rr ? T : 1), S3(256));
     }
     if (glm_dbg && cfg.glm) glm_dbg(glm_dbg_ctx, e, (int)(&ly - L.data()), 6, T);  // glm_rowdiff
     const int xg = ly.gate_up.flipped ? (ly.gate_up.bits == 4 ? 8 : 0x80) : 0;
