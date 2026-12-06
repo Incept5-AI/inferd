@@ -489,6 +489,58 @@ and a replay of 47 sampled agent turns with fixed seeds writes the same 38,697 t
 host side of a step (CI's ASan and UBSan builds cover the grammar, JSON and spill tests). Not reproduced with
 GLM-5.3's drafter (same pattern, fixed the same way, not run).
 
+**DFlash2 on a Qwen4 target: drafted verify rows kept the host's n-gram ids (found 2026-12-06)** *(found while
+comparing 0.7.1's Qwen4 drafter with the MTP head)*.
+Symptom: with a DFlash2 drafter on Qwen4-35B-A3B (`--draft q4-dflash`, `DRAFT=`), greedy output leaves plain decoding
+early and keeps committing tokens plain decoding would not pick. 0.7.1 recorded near-tie divergences at blocks of 8 and
+12 rows and a token below the model's top 20 at 16 rows, and capped drafted Qwen4 blocks at 8 rows. On a long code
+prompt, where most cycles accept drafts, it shows at every width. Evidence: Mac Studio M5 Ultra (512 GB, macOS 27.2),
+`main` fda673b with this change, `mlx-community/Qwen4-35B-A3B-oQ4e-mtp`, drafter `RadixArk/Qwen4-35B-A3B-Dflash2`,
+`spec_test` on a 2,000-token prompt (the start of Python's `argparse.py`), 800 generated tokens, one greedy stream,
+every committed token scored against single-row decoding of the same text (`gate/refs/commit_check.py`, TESTING §2.2):
+
+| run | generated | top token | more than 0.75 below the top | worst |
+|---|---|---|---|---|
+| plain row (control) | 801 | 799 | 0 | 0.12 |
+| `DRAFT_BLOCK=8`, `SKIP_FIX_IDS=1` (before) | 808 | 727 | 59 | 10.5 (rank 31) |
+| `DRAFT_BLOCK=8` | 803 | 801 | 0 | 0.12 |
+| `DRAFT_BLOCK=12`, `Q4_WIDE=1` | 801 | 799 | 0 | 0.25 |
+| `DRAFT_BLOCK=16`, `Q4_WIDE=1` | 801 | 798 | 0 | 0.50 |
+| `DRAFT_BLOCK=16`, `Q4_WIDE=1`, `SKIP_FIX_IDS=1` (before) | 802 | 698 | 71 | 13.6 |
+
+`SKIP_FIX_IDS=1` on this build writes the same 808 tokens as a build of 0.7.1 (`main` 2444c27). Cause: Qwen4's n-gram
+(PLE) embedding takes, per row, ids hashed from the row's token and the two before it. `set_batch` hashes them on the
+host for every row of the step, before any drafter runs. A block drafter writes its drafts into the verify rows on the
+GPU afterwards (their host tokens are placeholders), so the ids have to be hashed again from the drafts. The MTP head
+does that (`MtpHeadDrafter::ids_fix`, kernel `ple_ids_gpu`); the DFlash2 path did not, in the scheduler or in
+`spec_test`. Every drafted row was scored with the n-gram embedding of a placeholder context, and an accepted row left
+KV and GDN state computed from it. Context-copy chains are host tokens and the MTP head recomputes the ids, so neither
+was affected. Fix: `Qwen35::fix_draft_ids` (the same kernel, behind `spec::TargetTaps`), called through
+`BlockDrafter::fix_ids` after `encode_block` in the same pass, by the scheduler and by `spec_test`; nothing happens for
+targets without the embedding or on tree steps (Qwen4 has no token-tree verify). Acceptance on the prompt above is 3.65
+tokens per cycle with the fix (3.92 before, with the wrong tokens counted), and 3.99 / 4.03 at 12 / 16 rows.
+
+Served (`MTP=0 DRAFT=<drafter>`, 262k context, greedy, thinking off, 1,500 tokens on a short code prompt and a short
+prose prompt, scored the same way). The server's plain path and `decode_test`'s single-row path do not round alike
+over a long reply, so a few tokens sit 1 to 3 logits down with no drafter at all, and the no-draft row is the
+yardstick:
+
+| served with | code prompt: tokens above 0.75 / worst | prose prompt: tokens above 0.75 / worst |
+|---|---|---|
+| no drafts (`MTP=0`) | 2 / 1.75 | 6 / 3.12 |
+| MTP head (default) | 0 / 0.50 | 6 / 1.50 |
+| DFlash2, 0.7.1 | 62 / 16.25 | 21 / 2.25 |
+| DFlash2, this change | 1 / 3.12 | 3 / 2.38 |
+
+Speed is level within what different replies allow (the texts part at the first wrong token): one stream writes
+267-278 -> 312-328 tok/s on the code prompt and 230-246 -> 191-232 on the prose prompt, and `conc.py --mode followup
+--ctx 16k` (greedy) gives 214 -> 199 tok/s at N=1 and 810 -> 829 at N=8. What hid it: `spec_test`'s verdict compares
+the two texts and `tie_check.py` judges the first divergence only, the gate prompts are short (few drafts accepted),
+and the MTP path, which had the recompute, was the one checked on Qwen4. Not done: the 8-row clamps are left as they
+are (the 12- and 16-row rows above are one prompt on one pack); no GGUF pack was run (0.7.1's finding was on
+UD-IQ4_XS), nor an M5 Pro or M6; and the many-agent benchmark was not repeated, so 0.7.1's `--draft q4-dflash` agent
+figures were measured on the old path.
+
 ### Reuse vision embeddings across chat turns (2026-11-26, updated 2026-11-27)
 
 Agent clients can resend the same screenshots with every turn. A per-tower LRU stores BF16 image embeddings

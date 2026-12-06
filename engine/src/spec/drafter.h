@@ -32,6 +32,9 @@ struct TargetTaps {
   virtual BufRef captured() const = 0;
   virtual BufRef logits() const = 0;         // the step's logits (a drafter may score drafts there before verify)
   virtual BufRef verify_tokens() const = 0;  // the step's token rows: drafts go into a sequence's verify rows
+  // Targets whose rows carry ids hashed from their tokens (Qwen4's n-gram embedding): recompute them for the verify rows
+  // a drafter filled on the GPU. h2[b] = the two tokens before step sequence b's first row; maxn = the longest sequence.
+  virtual void fix_draft_ids(Enc& e, const std::vector<std::array<int, 2>>& h2, int maxn) { (void)e, (void)h2, (void)maxn; }
   virtual TreeRows tree_rows() const = 0;
   // The target's ops: its linear route table (W4A8 / QA8 / qmv / MLX qmm ...), its RMS norm, its weight layout for
   // linears it will run (flipped for W4A8: a drafter's linears must be prepared like the target's), and scratch for

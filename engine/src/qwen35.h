@@ -879,6 +879,26 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   BufRef captured() const override { return hcap; }
   BufRef logits() const override { return io.logits; }
   BufRef verify_tokens() const override { return io.tok; }
+  // The n-gram (PLE) ids of speculative sequences' rows, recomputed on the GPU from the tokens now in io.tok. set_batch
+  // hashed those rows on the host from the placeholders a block drafter's verify rows hold; DFlash2 writes its drafts
+  // there afterwards, so without this every drafted row read the embedding of a placeholder n-gram and the verify
+  // committed tokens plain decoding ranks far below its top one. Same kernel as the MTP head's ids_fix.
+  BufRef fix_hist, fix_tab;
+  void fix_draft_ids(Enc& e, const std::vector<std::array<int, 2>>& h2, int maxn) override {
+    if (!ple_ids_buf.buf || h2.empty()) return;
+    if (!fix_tab.buf) {
+      auto t = ngram.table();
+      fix_tab = g.alloc(t.size() * 8);
+      memcpy(fix_tab.ptr<char>(), t.data(), t.size() * 8);
+      fix_hist = g.alloc((size_t)max_seqs * 2 * 4);
+    }
+    const int S = (int)h2.size();
+    for (int b = 0; b < S; b++) { fix_hist.ptr<int>()[2 * b] = h2[b][0]; fix_hist.ptr<int>()[2 * b + 1] = h2[b][1]; }
+    struct { int heads_per, ngram, heads, eos, all; } na{ngram.heads_per, ngram.ngram, ngram.heads, ngram.eos, 0};
+    e.k("ple_ids_gpu").buf(0, io.tok).buf(1, io.seq_start).buf(2, io.seq_len).buf(3, io.spec).buf(4, io.pos).buf(5, fix_hist)
+        .buf(6, fix_tab).buf(7, ple_ids_buf).args(8, na);
+    e.threads(S3(ngram.heads, maxn, S), S3(ngram.heads, 1, 1));
+  }
   spec::TreeRows tree_rows() const override { return {io.rpos, io.tpar, io.tdep, io.tanc}; }
   void linear(Enc& e, const BufRef& A, const QLinear& W, const BufRef& C, int M, int mode) override { gemm(e, A, W, C, M, mode); }
   void norm(Enc& e, const BufRef& in, const BufRef& w, const BufRef& out, int rows, int D) override { rmsnorm(e, in, w, out, rows, D, D, D); }

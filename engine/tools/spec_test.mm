@@ -235,6 +235,15 @@ int main(int argc, char** argv) {
             e.e = [cb computeCommandEncoder];
           }
           d.encode_block(e, bs);
+          if (!tree_on && !knob::present(KN::SKIP_FIX_IDS)) {  // Qwen4: the drafted rows' n-gram ids from the drafts, as the scheduler does
+            std::vector<std::array<int, 2>> h2;
+            int maxn = 1;
+            for (int b = 0; b < B; b++) {
+              h2.push_back({computed[b] >= 1 ? toks[b][computed[b] - 1] : 0, computed[b] >= 2 ? toks[b][computed[b] - 2] : 0});
+              maxn = std::max(maxn, len_of(b));
+            }
+            d.fix_ids(e, h2, maxn);
+          }
           if (tree_on && tree_gpu) {
             std::vector<std::array<int, 4>> ts;
             for (int b = 0; b < B; b++) ts.push_back({b * d.block, vrow[b], computed[b], tree_n});

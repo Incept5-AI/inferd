@@ -25,6 +25,20 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
   CUDA graphs for plain decode steps (`DS_GRAPH`), staged loads for long dense GEMVs (`DS_X3_STG_DENSE`) and a tiled
   router / indexer GEMV for prompt chunks (`DS_GEMV_TILE`). Each can be turned off with `=0`.
 
+### Fixed
+- **Qwen4 with a DFlash2 drafter (`--draft q4-dflash`, `DRAFT=`): drafted verify rows read the wrong n-gram
+  embedding.** A row's n-gram ids hash its own token and the two before it. `set_batch` hashes them on the host before
+  the drafter has written its drafts into the verify rows, and only the MTP head recomputed them on the GPU
+  (`ids_fix`). With DFlash2 every drafted row was scored on ids hashed from placeholder tokens, at any block width:
+  with `DRAFT_BLOCK=8` one greedy stream committed 59 of 808 tokens that plain decoding ranks more than 0.75 logits
+  below its top token (worst 10.5, rank 31). The ids are now recomputed after the drafter's block
+  (`Qwen35::fix_draft_ids`, the MTP path's `ple_ids_gpu` kernel): 0 of 803 such tokens at block 8, and 0 of 801 at 12
+  and at 16 rows with the clamp lifted (`Q4_WIDE=1`, test only). This looks like the cause of 0.7.1's known issue on
+  13-16 row blocks; the 8-row clamps are unchanged here. The MTP head and context-copy chains were not affected.
+  Acceptance on that prompt is 3.65 tokens per cycle (3.92 before, with the wrong tokens counted).
+  `SKIP_FIX_IDS=1` (`spec_test`) brings the fault back for comparison, and `engine/gate/refs/commit_check.py` is the
+  per-token check that shows it (docs/TESTING.md §2.2, docs/EXPERIMENTS.md §12).
+
 ## [0.7.1] - 2026-12-06
 
 RadixArk's DFlash2 drafter for Qwen4-35B-A3B on the Mac (opt-in: `--draft q4-dflash`, or `run.sh` choosing it by

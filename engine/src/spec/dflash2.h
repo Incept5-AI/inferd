@@ -102,7 +102,7 @@ struct DFlash2 : spec::BlockDrafter {
     // ranks below its top 20 (spec_test, UD-IQ4_XS exact, Studio M5 Ultra, 5 Dec 2026: plain 'array' at -0.35, drafted
     // '2' < -12.7), while blocks 8 and 12 diverged only at near-ties: a verify path for wider Qwen4 blocks is wrong
     // (not yet found). Until it is, wider blocks are refused here, whatever DRAFT_BLOCK says.
-    if (mi.family == "qwen4" && block > 8) {
+    if (mi.family == "qwen4" && block > 8 && !knob::present(KN::Q4_WIDE)) {
       fprintf(stderr, "inferd: DRAFT_BLOCK=%d clamped to 8 for this Qwen4 target: wider verify blocks are not lossless yet\n", block);
       block = 8;
     }
@@ -417,6 +417,10 @@ struct DFlash2 : spec::BlockDrafter {
   }
   void encode_block(ops::StepRecorder& r, const std::vector<BlockSeq>& seqs, int L = 0) override {
     encode_block(metal::rec(r).enc(), seqs, L);
+  }
+  void fix_ids(Enc& e, const std::vector<std::array<int, 2>>& h2, int maxn) { tgt.fix_draft_ids(e, h2, maxn); }
+  void fix_ids(ops::StepRecorder& r, const std::vector<std::array<int, 2>>& h2, int maxn) override {
+    fix_ids(metal::rec(r).enc(), h2, maxn);
   }
   void encode_tree(ops::StepRecorder& r, const std::vector<std::array<int, 4>>& seqs, const TreeParams& tp, int L) override {
     encode_tree(metal::rec(r).enc(), seqs, tp, L);
