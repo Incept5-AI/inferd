@@ -14,7 +14,7 @@
 |---|---|
 | `--model NAME\|DIR` | `27b`, `27b-8bit`, `flash-next`, or any checkpoint directory (the engine server is chosen from the checkpoint: Inkling, DeepSeek V4.1, GLM-5.3-Flash and Hy4-flash have their own). Or a llama.cpp GGUF file (`qwen35` architecture, text only; recognised by its contents, so an Ollama blob works too; [LOADING.md](LOADING.md#serving-a-gguf-file-on-a-mac)) |
 | `--tokenizer DIR` | a GGUF start only: take the tokenizer, chat template and stop tokens from this Hugging Face folder instead of the GGUF |
-| `--draft DIR\|NAME\|none` | drafter: for the 27B found with the named start; `q4-dflash` is RadixArk's DFlash2 drafter for Qwen4-35B-A3B (0.7.1). Without `--draft`, a Qwen4-35B-A3B start picks its drafter by agent count (below) |
+| `--draft DIR\|NAME\|none` | drafter: for the 27B found with the named start; `q4-dflash` is RadixArk's DFlash2 drafter for Qwen4-35B-A3B (0.7.1). See [Choosing a drafter for Qwen4](#choosing-a-drafter-for-qwen4) |
 | `--port N` | HTTP port (8300) |
 | `--agents N` | concurrent agents to size for; also sets snapshot slots unless `--snapshots` is given |
 | `--context N`, `--agent-context N` | longest context; the per-agent context used for sizing (16384) |
@@ -30,16 +30,34 @@ Environment: `INFERD_PRESET=exact|fast` ([PRESETS.md](PRESETS.md)), `VISION` (de
 `INFERD_API_KEYS_FILE` (scoped keys; one of them required when `INFERD_HOST` is not loopback; SECURITY.md), `INFERD_MODELS` (default `~/models`), `INFERD_LOGS`. `./run.sh --help`
 has the complete list; `engine/docs/KNOBS.md` lists every engine setting.
 
-**Qwen4-35B-A3B: the drafter by agent count (0.7.1).** With no `--draft`, no `DRAFT` and no `MTP` set, a start with
-`--agents` above `DRAFT_AUTO_AGENTS` (default 4) drafts with RadixArk's DFlash2 drafter (`q4-dflash`, blocks of 8)
-instead of the checkpoint's MTP head, which drafts only while at most 4 sequences decode. It applies only when the
-drafter is already on the Mac at its pinned revision (`./install.sh --model q4-dflash`; `run.sh` never downloads it)
-and when run.sh's memory estimate leaves KV for every agent's context with the drafter loaded (`--agents` x
-(`--agent-context` + 2,560) tokens); otherwise the start keeps the MTP default and says why. One line at start names
-the drafter and the reason, for example `run.sh: drafter: q4-dflash (auto: --agents 64 > DRAFT_AUTO_AGENTS=4; MTP
-drafts only at <=4 decoders)`. `DRAFT_AUTO_AGENTS=0` turns the selection off (0.7.0's behaviour); `--draft q4-dflash`,
-`--draft none`, `MTP=0` and `MTP=1` always win. On a 64 GB Mac with 16k agent contexts the memory guard keeps the head
-from about 32 agents up; `--agent-context 8192` (the agents' real size) lets DFlash2 run there.
+## Choosing a drafter for Qwen4
+
+Qwen4-35B-A3B on the Mac has two drafters, and which one pays depends on how many agents decode at once:
+
+| Agents decoding at once | Best choice | Measured (quick64 8k, UD-IQ4_XS exact unless noted) |
+|---|---|---|
+| 1-4 | the checkpoint's MTP head (the default) | one agent: Mac Studio M5 Ultra 333-364 tok/s with the head against 273 with DFlash2 |
+| about 5-128 | RadixArk's DFlash2 (`--draft q4-dflash`) | Mac Studio: +49% at 64 agents (2,360 / 2,273 against 1,558 / 1,550 tok/s), +29% at 128 (2,675 / 2,591 against 2,041 / 2,032); Mac mini M5 Pro 8 / 32 agents 354 / 579 against 206 / 386 |
+| 384 | no drafter | Mac Studio, 384 agents x 4k, fast: DFlash2 2,902 tok/s against 3,288 without (-12%), first-token medians 4.9-9.1 s against 3.3-3.7 s |
+
+The MTP head stops drafting by itself above 4 decoding agents (`MTP_MAX_DEC`), so the default is the first row and,
+above 4, plain decoding as in 0.7.0. DFlash2 is an opt-in: `./install.sh --model q4-dflash` downloads it (790 MB) and
+`--draft q4-dflash` uses it at any agent count. Memory matters too: on a 64 GB Mac with 64 agents of 16k, where KV
+binds, DFlash2 lost 13%.
+
+**Letting run.sh choose (opt-in, 0.7.1).** `DRAFT_AUTO_AGENTS=N` (default 0 = off) makes a Qwen4-35B-A3B start with
+no `--draft`, no `DRAFT` and no `MTP` set use DFlash2 when `N < --agents <= DRAFT_AUTO_MAX_AGENTS` (default 192; 0 = no
+upper bound), and the MTP default otherwise; `DRAFT_AUTO_AGENTS=4` follows the table. It applies only when the drafter
+is already on the Mac at its pinned revision (`run.sh` never downloads it) and when run.sh's memory estimate leaves KV
+for every agent's context with the drafter loaded (`--agents` x (`--agent-context` + 2,560) tokens). One line at start
+names the drafter and the reason, for example `run.sh: drafter: q4-dflash (auto: --agents 64 > DRAFT_AUTO_AGENTS=4;
+MTP drafts only at <=4 decoders)` or `run.sh: drafter: the checkpoint's MTP head (auto: --agents 384 >
+DRAFT_AUTO_MAX_AGENTS=192; DFlash2 costs more than it saves when this many decode at once)`. `--draft q4-dflash`,
+`--draft none`, `MTP=0` and `MTP=1` always win.
+
+The choice is made once per server, at start, from `--agents` (the slots it is sized for), not from how many agents are
+decoding at the moment: a server sized for 64 agents that is serving 2 still drafts with DFlash2. A rule that picks the
+drafter per step from the live load is planned.
 
 **Stop with `./run.sh stop PORT`**: it signals exactly the processes it started (graceful, then forced after
 `STOP_WAIT` seconds) and leaves anything else on the port alone.

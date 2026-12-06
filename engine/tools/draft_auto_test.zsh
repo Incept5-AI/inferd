@@ -4,7 +4,7 @@
 #   QWEN4_MODEL  a Qwen4-35B-A3B checkpoint with its MTP head (Unsloth GGUF file or folder, or Qwen's folder)
 #   DRAFTER_DIR  RadixArk/Qwen4-35B-A3B-Dflash2 at the pinned revision (default: $INFERD_MODELS or ~/models /
 #                RadixArk-Qwen4-35B-A3B-Dflash2); its parent directory is used as INFERD_MODELS
-# Cases: (1) on disk + 64 agents on a large budget -> q4-dflash; (2) on disk + 2 agents -> MTP head; (3) not on disk ->
+# Cases: (0) the default (off): the MTP head, as 0.7.0; with DRAFT_AUTO_AGENTS=4: (1) on disk + 64 agents on a large budget -> q4-dflash; (1b) above DRAFT_AUTO_MAX_AGENTS -> MTP head; (2) on disk + 2 agents -> MTP head; (3) not on disk ->
 # MTP head; (3b) a copy that is not the pinned revision -> MTP head; (4) memory guard: 64 agents x 16k on a 64 GB
 # budget -> MTP head; (5) DRAFT_AUTO_AGENTS=0, MTP=0, --draft none and an explicit --draft each win.
 # A pattern starting with ! must NOT match. Machine overrides (INFERD_RAM_GB / INFERD_METAL_GIB) make the result independent of the Mac it runs on.
@@ -21,7 +21,7 @@ fails=0
 run() {  # label expect-regex [env ...] -- [run.sh start args ...]
   local label=$1 want=$2; shift 2; local ev=(); while [[ $1 != -- ]]; do ev+=$1; shift; done; shift
   local out
-  out=$(env -u DRAFT -u MTP -u DRAFT_AUTO_AGENTS HF_HUB_CACHE=$T/empty/hub LMSTUDIO_MODELS=$T/lms INFERD_CACHE=$T/cache \
+  out=$(env -u DRAFT -u MTP -u DRAFT_AUTO_AGENTS -u DRAFT_AUTO_MAX_AGENTS HF_HUB_CACHE=$T/empty/hub LMSTUDIO_MODELS=$T/lms INFERD_CACHE=$T/cache \
         INFERD_MODELS=${D:h} $ev ./run.sh start --dry-run --model $M "$@" 2>&1)
   local got=$(print -r -- "$out" | grep -E '^run\.sh: drafter: |^drafter   |^engine ' | sed 's/ \.\/build\/inferd .*//')
   local hit=0; print -r -- "$got" | grep -qE -- "${want#!}" && hit=1
@@ -29,8 +29,14 @@ run() {  # label expect-regex [env ...] -- [run.sh start args ...]
   if (( hit )); then print -r -- "ok   $label"
   else print -r -- "FAIL $label: expected /$want/"; print -r -- "$got" | sed 's/^/       /'; fails=$(( fails + 1 )); fi
 }
-BIG=(INFERD_RAM_GB=512 INFERD_METAL_GIB=480)
-SMALL=(INFERD_RAM_GB=64 INFERD_METAL_GIB=51.8)
+# Auto-selection is off by default (0.7.1): the cases turn it on as DRAFT_AUTO_AGENTS=4 with the band's upper end fixed
+# at 192 here, so they do not depend on the shipped DRAFT_AUTO_MAX_AGENTS default
+OFF=(INFERD_RAM_GB=512 INFERD_METAL_GIB=480)
+BIG=($OFF DRAFT_AUTO_AGENTS=4 DRAFT_AUTO_MAX_AGENTS=192)
+SMALL=(INFERD_RAM_GB=64 INFERD_METAL_GIB=51.8 DRAFT_AUTO_AGENTS=4 DRAFT_AUTO_MAX_AGENTS=192)
+run "default (off), 64 agents, drafter on disk: no auto line" '!^run\.sh: drafter: ' $OFF -- --agents 64 --context 16384
+run "default (off), 64 agents, drafter on disk: the MTP head, as 0.7.0" "^drafter   the checkpoint's MTP head \(MTP=1\)" $OFF -- --agents 64 --context 16384
+run "default (off), 64 agents: no DRAFT on the engine line" "!DRAFT=[^ ]*RadixArk" $OFF -- --agents 64 --context 16384
 run "on disk, 64 agents: q4-dflash" 'drafter: q4-dflash \(auto: --agents 64 > DRAFT_AUTO_AGENTS=4; MTP drafts only at <=4 decoders\)' $BIG -- --agents 64 --context 16384
 run "on disk, 64 agents: DRAFT set, no MTP=1" "DRAFT=[^ ]*RadixArk-Qwen4-35B-A3B-Dflash2" $BIG -- --agents 64 --context 16384
 run "on disk, 64 agents: no MTP=1 on the engine line" '!^engine .* MTP=1' $BIG -- --agents 64 --context 16384
@@ -40,7 +46,10 @@ run "not on disk: MTP head" "drafter: the checkpoint's MTP head \(auto: q4-dflas
 run "on disk but not the pinned revision: MTP head" "drafter: the checkpoint's MTP head \(auto: q4-dflash, .* is not on this Mac" $BIG INFERD_MODELS=$T/fake -- --agents 64 --context 16384
 run "memory guard, 64 GB, 64 agents x 16k: MTP head" "drafter: the checkpoint's MTP head \(auto: memory guard: with q4-dflash KV would be" $SMALL -- --agents 64 --context 16384 --agent-context 16384
 run "64 GB, 8 agents x 16k: q4-dflash" 'drafter: q4-dflash \(auto: --agents 8 > DRAFT_AUTO_AGENTS=4' $SMALL -- --agents 8 --context 16384 --agent-context 16384
-run "DRAFT_AUTO_AGENTS=0: off" "drafter: the checkpoint's MTP head \(DRAFT_AUTO_AGENTS=0: auto-selection off\)" $BIG DRAFT_AUTO_AGENTS=0 -- --agents 64 --context 16384
+run "384 agents, above DRAFT_AUTO_MAX_AGENTS=192: MTP head" "drafter: the checkpoint's MTP head \(auto: --agents 384 > DRAFT_AUTO_MAX_AGENTS=192; DFlash2 costs more than it saves" $BIG -- --agents 384 --context 8192 --agent-context 8192
+run "DRAFT_AUTO_MAX_AGENTS=0: no bound, 384 agents: q4-dflash" 'drafter: q4-dflash \(auto: --agents 384 > DRAFT_AUTO_AGENTS=4' $BIG DRAFT_AUTO_MAX_AGENTS=0 -- --agents 384 --context 8192 --agent-context 8192
+run "DRAFT_AUTO_MAX_AGENTS=64: 64 agents is inside the band" 'drafter: q4-dflash \(auto: --agents 64 > DRAFT_AUTO_AGENTS=4' $BIG DRAFT_AUTO_MAX_AGENTS=64 -- --agents 64 --context 16384
+run "DRAFT_AUTO_AGENTS=0: off" "^drafter   the checkpoint's MTP head \(MTP=1\)" $BIG DRAFT_AUTO_AGENTS=0 -- --agents 64 --context 16384
 run "DRAFT_AUTO_AGENTS=64: 64 agents stay on the head" "drafter: the checkpoint's MTP head \(auto: --agents 64 <= DRAFT_AUTO_AGENTS=64\)" $BIG DRAFT_AUTO_AGENTS=64 -- --agents 64 --context 16384
 run "MTP=0 wins: no drafter" '^drafter   none' $BIG MTP=0 -- --agents 64 --context 16384
 run "--draft none wins: no drafter" '^drafter   none' $BIG -- --agents 64 --context 16384 --draft none
@@ -52,7 +61,7 @@ GF=(); [[ -d $M ]] && GF=($M/*.gguf(N)) && GF=(${(o)GF:#*/mtp-*}) && GF=(${GF:#*
 if (( ${#GF} )); then
   M0=$M M=${GF[1]}
   run "GGUF file, 64 agents: q4-dflash" 'drafter: q4-dflash \(auto: --agents 64 > DRAFT_AUTO_AGENTS=4' $BIG -- --agents 64 --context 16384
-  run "GGUF file, fast, 384 agents x 8k, --kv 140: q4-dflash" 'drafter: q4-dflash \(auto: --agents 384 > DRAFT_AUTO_AGENTS=4' $BIG INFERD_PRESET=fast -- --agents 384 --context 8192 --agent-context 8192 --kv 140
+  run "GGUF file, fast, 384 agents x 8k, --kv 140, no bound: q4-dflash" 'drafter: q4-dflash \(auto: --agents 384 > DRAFT_AUTO_AGENTS=4' $BIG INFERD_PRESET=fast DRAFT_AUTO_MAX_AGENTS=0 -- --agents 384 --context 8192 --agent-context 8192 --kv 140
   run "GGUF file, memory guard, 64 GB, 64 agents x 16k: MTP head" "drafter: the checkpoint's MTP head \(auto: memory guard" $SMALL -- --agents 64 --context 16384
   M=$M0
 else

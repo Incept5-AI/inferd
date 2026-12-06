@@ -280,7 +280,8 @@ constexpr double kBig = 1e18;
   X(ELASTIC_START_WAIT_S, Ops, None, Num, 60, "", 0, 1e6, "elastic KV: how long a start waits for other engines to give back its minimum") \
   X(KV_MARGIN_GIB, Ops, None, Num, 0, "1.5 GiB, or 12% of budgets above 64 GiB", 0, 1 << 20, "GPU budget headroom left by auto KV sizing") \
   X(ANE_MARGIN_GIB, Ops, None, Num, 0.5, "", 0, 1 << 20, "GPU budget headroom for the ANE split's surfaces") \
-  X(DRAFT_AUTO_AGENTS, Ops, None, Atoi, 4, "", 0, 1 << 16, "run.sh, Qwen4-35B-A3B on the Mac: with no --draft / DRAFT / MTP set and --agents above this, start with RadixArk's DFlash2 drafter (q4-dflash, blocks of 8) instead of the MTP head when it is on disk at its pinned revision and KV still holds the agents' contexts (0 = off: 0.7.0's drafter choice)") \
+  X(DRAFT_AUTO_AGENTS, Ops, None, Atoi, 0, "", 0, 1 << 16, "run.sh, Qwen4-35B-A3B on the Mac, opt-in: with no --draft / DRAFT / MTP set and DRAFT_AUTO_AGENTS < --agents <= DRAFT_AUTO_MAX_AGENTS, start with RadixArk's DFlash2 drafter (q4-dflash, blocks of 8) instead of the MTP head when it is on disk at its pinned revision and KV still holds the agents' contexts (0, the default = off: the MTP head as in 0.7.0; e.g. 4)") \
+  X(DRAFT_AUTO_MAX_AGENTS, Ops, None, Atoi, 192, "", 0, 1 << 16, "run.sh, Qwen4-35B-A3B on the Mac: the upper end of DRAFT_AUTO_AGENTS' band; above this many --agents the start keeps the MTP head (which does not draft above 4 decoders), since DFlash2 costs more than it saves there (0 = no bound)") \
   X(VISION_MARGIN_GIB, Ops, None, Num, 0, "1 GiB with VISION=1 on budgets up to 64 GiB, else 0", 0, 1 << 20, "GPU budget headroom for the front end's vision tower") \
   X(PF8_KV_FRAC, Ops, None, Num, 1, "", 0, 64, "PF8 auto: KV room (x max_running x max_ctx) the copies must leave") \
   X(PREFILL_STEP, Ops, None, Int, 0, "8192 for Flash-Next, else 0", 0, 1 << 20, "rows a step may hold while nothing decodes") \
@@ -1059,7 +1060,7 @@ inline std::string models_of(size_t j) {
   if (pre("ANE_") || pre("WXA16") || pre("QMMT_") || n == "KV4" || n == "KV4_ROT") return "qwen dense";
   if (pre("MOE_")) return "qwen moe, flash-next";
   if (pre("MTP_")) return "flash-next, glm53";
-  if (n == "DRAFT_AUTO_AGENTS") return "qwen4-35b (run.sh)";
+  if (n == "DRAFT_AUTO_AGENTS" || n == "DRAFT_AUTO_MAX_AGENTS") return "qwen4-35b (run.sh)";
   if (pre("DRAFT") || pre("SPEC_") || pre("TREE") || pre("COPY_") || n == "RING8") return "qwen dense (dflash2)";
   return "all";
 }
