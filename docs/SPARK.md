@@ -179,7 +179,7 @@ Flash-Next with drafting, and any model in the fast preset, can differ from undr
 | `SNAPSHOTS` | 48 | prefix-cache state snapshots |
 | `MAX_CTX` | per model | longest context (set it for Flash-Next) |
 | `PREFILL_CHUNK`, `PREFILL_BUSY` | 2048, 1024 | prompt chunk; prefill rows per step while others decode |
-| `VISION` | 0 | 1 = image input |
+| `VISION` | 1 when the checkpoint has a vision tower the front end runs, else 0 | image input (0.7.1: on by default; `VISION=0` off) |
 | `INFERD_SAMPLING_DEFAULTS` | the model's generation_config | `greedy` for greedy by default |
 | `EXACT_GEMM2`, `ATTN16F` | 0 | opt-in exact kernels for specific shapes |
 | `GDN_RECUR2` | 0 | Qwen4 (`q4n` / `q4`): GDN recurrence with two threads per state column, about +4% decode step at 64 agents; not byte-identical (KL vs bf16 unchanged on `q4n` fast: 0.0445 vs 0.0446) |

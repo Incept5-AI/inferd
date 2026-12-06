@@ -15,10 +15,12 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 
 ## [0.7.1] - 2026-12-06
 
-An opt-in DFlash2 drafter for Qwen4-35B-A3B on the Mac (RadixArk's, `--draft q4-dflash`), image input on by default on
-both platforms, and an 8-row cap on drafted Qwen4 verify blocks while a bug in wider blocks is open. The one default
-that changes is image input (under Breaking: it moves memory from the KV cache to the vision tower); `VISION=0`
-restores 0.7.0's behaviour. The Qwen4 MTP head stays the default drafter.
+RadixArk's DFlash2 drafter for Qwen4-35B-A3B on the Mac (`--draft q4-dflash`), chosen by `run.sh` over the MTP head
+for starts of more than 4 agents when it is already on disk, image input on by default on both platforms, and an
+8-row cap on drafted Qwen4 verify blocks while a bug in wider blocks is open. Two defaults change: image input (under
+Breaking: it moves memory from the KV cache to the vision tower; `VISION=0` restores 0.7.0) and the Qwen4 drafter
+above 4 agents (under Changed: replies can differ at near-ties; `DRAFT_AUTO_AGENTS=0` restores 0.7.0). Up to 4 agents
+the MTP head stays the default drafter.
 
 ### Breaking
 - DGX Spark: image input is on by default when the checkpoint has a vision tower the front end runs (Qwen3.8-27B,
@@ -33,9 +35,10 @@ restores 0.7.0's behaviour. The Qwen4 MTP head stays the default drafter.
 
 ### Added
 
-- **Mac, Qwen4-35B-A3B: RadixArk's DFlash2 drafter, opt-in** (`RadixArk/Qwen4-35B-A3B-Dflash2`, the source of the FITQ
+- **Mac, Qwen4-35B-A3B: RadixArk's DFlash2 drafter** (`RadixArk/Qwen4-35B-A3B-Dflash2`, the source of the FITQ
   builds for TensorFold): `./run.sh start --model <Qwen4> --draft q4-dflash` (or `--draft <its folder>`, or `DRAFT=`)
-  drafts with it instead of the checkpoint's MTP head. The MTP head stays the default. Three engine changes make it run:
+  drafts with it instead of the checkpoint's MTP head; without `--draft`, `run.sh` chooses it above 4 agents when it is
+  on disk (see Changed). Three engine changes make it run:
   - The drafter attention takes 8 query heads per kv head (this drafter's 16 / 2) as twice the kv heads of 4.
   - Causal blocks (the config's `is_causal`).
   - A tap from Qwen4's hyper-connection streams. The drafter reads one 2,048-wide row after each of its target layers;
@@ -73,6 +76,16 @@ restores 0.7.0's behaviour. The Qwen4 MTP head stays the default drafter.
 
 ### Changed
 
+- **Mac, Qwen4-35B-A3B: `run.sh` chooses the drafter by agent count.** With no `--draft`, no `DRAFT` and no `MTP` set,
+  a start with `--agents` above `DRAFT_AUTO_AGENTS` (new, default 4) drafts with RadixArk's DFlash2 drafter (`q4-dflash`,
+  blocks of 8) instead of the MTP head, which drafts only while at most 4 sequences decode. Only when the drafter is
+  already on the Mac at its pinned revision (it is never downloaded at start), and only when `run.sh`'s memory estimate
+  leaves KV for `--agents` x (`--agent-context` + 2,560) tokens with the drafter loaded: otherwise the start keeps the
+  MTP default (on a 64 GB Mac with 64 agents of 16k, KV-bound, DFlash2 lost 13%). One line at start names the drafter
+  and why (`run.sh: drafter: q4-dflash (auto: --agents 64 > DRAFT_AUTO_AGENTS=4; MTP drafts only at <=4 decoders)`).
+  **Replies can change at near-ties** for anyone with the drafter on disk who starts Qwen4-35B-A3B with more than 4
+  agents (above 4 decoding agents 0.7.0 decoded without drafts). `DRAFT_AUTO_AGENTS=0` restores 0.7.0's behaviour;
+  `--draft q4-dflash`, `--draft none`, `MTP=0` or `MTP=1` always win. docs/RUN.md.
 - **Qwen4-35B-A3B: drafted verify blocks are capped at 8 rows.** `DRAFT_BLOCK`, the MTP head's `MTP_K` and
   `SPEC_BLOCKS` are clamped to 8 rows for Qwen4 targets, with a log line saying so (see Known issues). 0.7.0's defaults
   never planned more than 4 MTP rows, so their replies are unchanged.
@@ -88,8 +101,11 @@ restores 0.7.0's behaviour. The Qwen4 MTP head stays the default drafter.
 
 ### Checks
 
-- Without `--draft`, served Qwen4-35B-A3B replies (UD-IQ4_XS, one request at a time, the MTP head on and off) are
-  byte-identical to 0.7.0 on a Mac Studio M5 Ultra, a Mac mini M5 Pro and a Mac mini M6.
+- Without a drafter chosen (`--agents` 4 or fewer, or `DRAFT_AUTO_AGENTS=0`), served Qwen4-35B-A3B replies (UD-IQ4_XS,
+  one request at a time, the MTP head on and off) are byte-identical to 0.7.0 on a Mac Studio M5 Ultra, a Mac mini M5
+  Pro and a Mac mini M6.
+- `run.sh`'s drafter selection: `tools/draft_auto_test.zsh` (dry runs: on disk with 64 agents, on disk with 2, not on
+  disk, a copy at another revision, the memory guard, and each override).
 - `--draft` with Qwen's FP8 and bf16 folders loads and drafts (Mac Studio, exact); `./install.sh --model q4-dflash`
   downloads the pinned revision and `--draft q4-dflash` finds it.
 - 0.7.0's 64- and 128-agent Mac Studio checks first ran on a pre-release build, and were re-run on the 0.7.0 release
