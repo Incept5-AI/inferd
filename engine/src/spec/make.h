@@ -15,6 +15,15 @@ namespace spec {
 inline std::unique_ptr<Drafter> make_drafter(Gpu& g, Model& m, int max_running) {
   const double gib = 1ull << 30;
   // The MTP head (spec::MtpHead) is loaded by the target and runs through its spec::LayerRunner (P13b).
+  if (Qwen35* q = m.as<Qwen35>(); q && q->mtp_head && !m.block_drafts_ok()) {
+    // Qwen4 with the PLE table on SSD (PLE_SSD, the default where the table is over a quarter of RAM, e.g. 32 GB M6s): the
+    // host gathers each step's PLE rows from the ids it hashed, and the drafts reach the verify rows on the GPU, so those
+    // rows saw the embeddings of placeholder n-grams. ids_fix corrects the ids but not the host-gathered rows: served
+    // replies took tokens up to 5.5 logits below plain decoding's (q4-single mtpssd / mtpctl, 6 Dec 2026, M6 and M5 Pro;
+    // the same Mac with the table in memory: near-ties only). Until the rows are gathered from corrected ids, no drafter.
+    fprintf(stderr, "inferd: MTP drafts cannot be verified losslessly with the PLE table on SSD (PLE_SSD); speculation off\n");
+    return nullptr;
+  }
   if (Qwen35* q = m.as<Qwen35>(); q && q->mtp_head) {
     auto mtp = std::make_unique<MtpHeadDrafter>(g, *q);
     printf("inferd: MTP head drafter (block %d: %d drafts per cycle)\n", mtp->block, mtp->block - 1);
