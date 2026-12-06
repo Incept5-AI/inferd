@@ -128,9 +128,11 @@ SNAPMNT=""  # a checkpoint outside the HF cache (e.g. ~/models/<name>): mounted 
 case "$SNAP" in $HOME/.cache/huggingface/*) ;; *) SNAPMNT="-v $(dirname "$SNAP"):/snap:ro"; CSNAP=/snap/$(basename "$SNAP");; esac
 if [ -n "${FE:-}" ]; then  # MODEL=q4 / q4n: tokenizer + template + configs, under the mounted checkout
   # VISION=1: the front end loads the tower from the checkpoint itself, so link its index and the shards holding
-  # model.visual.* into the folder (link targets are the checkpoint's paths inside the front-end container)
+  # model.visual.* into the folder (link targets are the checkpoint's paths inside the front-end container). The links
+  # from an earlier VISION=1 start go first in every start: left behind, a VISION=0 server answered an image with 503
+  # "vision tower could not be loaded" (no GPU in its container) instead of 400 "no vision tower".
+  rm -f $FE/*.safetensors $FE/model.safetensors.index.json $FE/preprocessor_config.json
   if [ "${VISION:-0}" = 1 ]; then
-    rm -f $FE/*.safetensors $FE/model.safetensors.index.json
     cp -L "$SNAP/preprocessor_config.json" $FE/ 2>/dev/null || true  # the image processor (vision_qwen.py builds it)
     ln -s "$CSNAP/model.safetensors.index.json" $FE/model.safetensors.index.json
     for f in $(python3 -c "import json,sys; print(' '.join(sorted({f for k, f in json.load(open(sys.argv[1]))['weight_map'].items() if k.startswith('model.visual.')})))" "$SNAP/model.safetensors.index.json"); do
