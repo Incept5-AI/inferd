@@ -28,6 +28,13 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
   context): 2 rows 9.52 -> 9.25 ms, 3 rows 10.55 -> 10.31, 4 rows 11.33 -> 10.99. Flash-Next: 2 rows 15.29 -> 15.11, 3
   rows 17.68 -> 17.36, 4 rows 19.76 -> 19.38. Served with the default knobs, Qwen4-35B-A3B, one session: fresh code 241
   -> 248 tok/s greedy and 226 -> 232 sampled. `MOE_ROUTER_ROWS=0` restores the old kernel (docs/EXPERIMENTS.md §6, P28).
+- Mac, Flash-Next and Qwen4-35B-A3B, bit-identical speedup (replies unchanged): past 131,072 tokens of context (more
+  than 32,768 groups a row at ratio 4) the sparse attention's top-k selection runs `qsa_select_mem` instead of
+  `qsa_select_v64`. Both pick the same groups, and `qsa_select_v64` was the slower of the two. Qwen4-35B-A3B, one
+  stream, 3-row step: 135k 12.55 -> 11.05 ms, 200k 13.05 -> 11.47, 250k 13.31 -> 12.13; eight streams at 200k 26.49
+  -> 23.78. Flash-Next, one stream, 3 rows at 200k: 20.30 -> 18.46. Shorter contexts are unchanged. Served
+  (Qwen4-35B-A3B, `MTP_K=2 COPY_SAMPLED=1 COPY_K=15`, `conc.py --mode followup`, temperature 0.7): one agent at 150k
+  170 -> 195 tok/s, two agents 254 -> 282. `QSA_SEL_VMAX=64` restores the old rule (docs/EXPERIMENTS.md §3, A18).
 
 ### Fixed
 - DGX Spark, Inkling 2 Mini: a kernel launch whose row count exceeded the grid limit (65,535; reached with `PREFILL_CHUNK=8192`
