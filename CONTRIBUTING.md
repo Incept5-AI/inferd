@@ -323,6 +323,12 @@ drafter revisions and the machine with every result, and compare like with like.
   welcome when the PR quotes them.
 - Don't put usernames, home paths, hostnames or IP addresses in code, scripts or results. Refer to machines by
   hardware name (Mac Studio M5 Ultra, Mac mini M6, …).
+- **Privacy and identity scan.** CI runs `tools/privacy_scan.py` on every push and pull request: no host names, home
+  paths, private addresses or key shapes in the tree or in what your commits add (messages included), and author and
+  committer emails must be GitHub noreply addresses (`git config user.email <id>+<login>@users.noreply.github.com`).
+  Run the same check before every push with the hook: `git config core.hooksPath tools/hooks`. A public string the scan
+  flags by mistake goes in `tools/privacy_allow.txt`, with the reason. What CI covers, and what needs real hardware:
+  [docs/CI.md](docs/CI.md).
 
 ## Where you can help
 

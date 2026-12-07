@@ -1,0 +1,56 @@
+# Tier T0 / S0 checks that need neither a Mac GPU nor a CUDA GPU (docs/CI.md has what runs where and why).
+#   privacy:     tools/privacy_scan.py over the tree and over the commits this push or pull request adds (added lines,
+#                paths, messages, author and committer emails must be GitHub noreply addresses)
+#   spark-host:  the Spark engine's host-only code (src/formats, tools/fp8pc_check.cpp) builds with g++ on arm64 Linux,
+#                and its Python byte-compiles. The CUDA build needs CUDA 13 for sm_121a and runs on a self-hosted
+#                DGX Spark runner (docs/CI.md).
+# The Mac host tests, knob lint and exact_lint run in host-tests.yml.
+name: checks
+on:
+  push:
+  pull_request:
+concurrency:
+  group: checks-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+permissions:
+  contents: read
+jobs:
+  privacy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0  # the range scan reads every commit the push or pull request adds
+      - name: Privacy and identity scan
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          BEFORE: ${{ github.event.before }}
+          SHA: ${{ github.sha }}
+        run: |
+          if [ "$EVENT" = pull_request ]; then
+            range="$PR_BASE..$PR_HEAD"
+          elif [ -n "$BEFORE" ] && [ "$BEFORE" != 0000000000000000000000000000000000000000 ] && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            range="$BEFORE..$SHA"
+          else
+            # a new branch or a forced push: everything not on main yet (main itself: the tip commit)
+            base=$(git merge-base origin/main "$SHA" 2>/dev/null || true)
+            if [ -n "$base" ] && [ "$base" != "$SHA" ]; then range="$base..$SHA"; else range="$SHA~1..$SHA"; fi
+          fi
+          echo "range: $range"
+          python3 tools/privacy_scan.py --range "$range"
+
+  spark-host:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+      - name: Host-only conversion code (no CUDA)
+        working-directory: spark/engine
+        run: |
+          mkdir -p build
+          g++ --version | head -1
+          g++ -O3 -std=c++17 -ffp-contract=off -fno-fast-math -pthread -Wall -Isrc tools/fp8pc_check.cpp src/formats/vckpt.cpp -o build/fp8pc_check
+          ./build/fp8pc_check 2>&1 | head -3 || true  # usage line: the binary links and starts
+      - name: Python byte-compiles
+        run: python3 -m compileall -q spark/engine/frontend spark/tools

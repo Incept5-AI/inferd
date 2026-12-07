@@ -2,12 +2,17 @@
 # the front end's hardening suite (auth, budgets, validation, Unicode, cancellation, disconnects over a real socket,
 # context admission), structured output, tool calls, stop strings, streaming, the vLLM compatibility probe (fixture mode), the image decoder, the logits-gate
 # fixtures and the benchmark SSE client. GPU and model gates are run on real Macs with engine/tools/release_gate.sh
-# (CONTRIBUTING.md, "Release gate").
+# (CONTRIBUTING.md, "Release gate"). The `lint` job adds the build's host-only checks (core_check, exact_lint, knob_lint)
+# and host tests on macOS 27; `metal-build` is a trial of the full build on a hosted runner. docs/CI.md has the map.
 name: host-tests
 on:
   push:
-    branches: [main]
   pull_request:
+concurrency:
+  group: host-tests-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+permissions:
+  contents: read
 jobs:
   host:
     runs-on: macos-15
@@ -37,6 +42,14 @@ jobs:
           python test_stream.py
           python test_image_decode.py
           python test_vllm_compat.py
+          # no model needed (test_gen_ids / test_gen_snap skip their tokenizer cases without one)
+          python test_served_name.py
+          python test_template.py
+          python test_gguf_view.py
+          python test_vision_feature_cache.py
+          python test_gen_ids.py
+          python test_gen_snap.py
+          python test_inkling_profile.py
       - name: Logits gate fixtures
         working-directory: engine
         run: python tools/test_ref_logits.py
@@ -46,3 +59,49 @@ jobs:
       - name: Benchmark client tests
         working-directory: bench
         run: python test_sse_client.py
+
+  lint:
+    runs-on: xcode-27
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer  # the build host's Xcode
+    steps:
+      - uses: actions/checkout@v7
+      - name: Core headers compile as plain C++ (core_check)
+        working-directory: engine
+        run: zsh tools/core_check.sh
+      - name: Exact-kernel flags and no cross-threadgroup handoff (exact_lint)
+        working-directory: engine
+        run: python3 tools/exact_lint.py
+      - name: Host-only tests (as build.sh builds them; no GPU, no model)
+        working-directory: engine
+        run: |
+          mkdir -p build
+          for t in registry_test snapgap_test kvelastic_test mtp_table_test route_test lproc_test srvproto_test srvconn_test sampler_test srvloop_test; do
+            clang++ -std=c++20 -O2 -Isrc tools/$t.cc -o build/$t
+          done
+          clang++ -std=c++20 -O2 -fobjc-arc -framework Foundation -Isrc tools/schedloop_test.mm -o build/schedloop_test
+          clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation tools/stephost_test.mm -o build/stephost_test
+          for t in registry_test snapgap_test mtp_table_test route_test lproc_test srvproto_test srvconn_test sampler_test srvloop_test schedloop_test stephost_test; do
+            echo "== $t"; ./build/$t
+          done
+          echo "== kvelastic_test"; ./build/kvelastic_test > /dev/null
+      - name: Knob registry, gate presets and docs/KNOBS.md (knob_lint)
+        working-directory: engine
+        run: python3 tools/knob_lint.py
+
+  metal-build:
+    # Trial: hosted macOS 27 images ship Xcode 27 without its Metal toolchain component, so this downloads it (about
+    # 690 MB) and runs the full build. Not required until it has passed; hosted Macs have no M5 neural accelerators,
+    # so no GPU test runs here either way (docs/CI.md).
+    runs-on: xcode-27
+    continue-on-error: true
+    timeout-minutes: 60
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@v7
+      - name: Metal toolchain
+        run: xcrun metal --version 2>/dev/null || xcodebuild -downloadComponent MetalToolchain
+      - name: Build (kernels, engine, tools; build.sh runs its host-only checks)
+        working-directory: engine
+        run: ./build.sh
