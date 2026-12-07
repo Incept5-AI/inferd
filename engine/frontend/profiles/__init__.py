@@ -27,8 +27,7 @@ _SERVED_BY_TYPE = {
     "inkling2": "inkling-2-mini",
     "qwen3_5_moe": "qwen3.6-35b-a3b",
 }
-_QWEN35_DENSE_BY_HIDDEN = {5120: "qwen3.8-27b", 4096: "qwen3.5-9b", 2560: "qwen3.5-4b", 2048: "qwen3.5-2b",
-                           1024: "qwen3.5-0.8b"}
+_QWEN35_DENSE_BY_HIDDEN = {5120: "qwen3.8-27b"}  # the small Qwen3.5 builds' names went with them after v0.7.2
 
 
 def _dir_name(model_dir):

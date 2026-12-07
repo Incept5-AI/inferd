@@ -34,7 +34,8 @@
 #                               DeepSeek V4.1 Flash checkpoints (config model_type deepseek_v41) start
 #                               build/ds_server (Mac Studio class, 512 GB; --over-budget overrides); default
 #                               8 x 135168, --agents / --context override.
-#                               Removed after v0.7.2 (refused with a pointer to that release): Hy4-flash, GLM-5.3-Flash, GLM-5.3.
+#                               Removed after v0.7.2 (refused with a pointer to that release): Hy4-flash, GLM-5.3-Flash, GLM-5.3
+#                               and the small Qwen3.5 dense builds (0.8B / 2B / 4B / 9B).
 #                               DeepSeek: Engram tables (tools/ds_engram_tables.py) and, for a checkpoint without a chat
 #                               template, a view with frontend/templates/deepseek-v4.1-flash.jinja, cached in
 #                               INFERD_CACHE (~/Library/Caches/inferd); DS_TABLES overrides the tables file.
@@ -109,11 +110,20 @@ REMOVED_TYPES=(
 )
 removed_check() {
   [[ -n ${MODEL:-} && -f $MODEL/config.json ]] || return 0
-  local i mt=$(grep -o -E '"model_type": *"[^"]+"' $MODEL/config.json | head -1 | sed -E 's/.*"([^"]+)"$/\1/')
+  local i mt=$(plutil -extract model_type raw -o - $MODEL/config.json 2>/dev/null ||
+               plutil -extract text_config.model_type raw -o - $MODEL/config.json 2>/dev/null)
   for (( i = 1; i < ${#REMOVED_TYPES}; i += 3 )); do
     [[ $mt == ${REMOVED_TYPES[i]}* ]] &&
       die "${REMOVED_TYPES[i+1]} ($MODEL, model_type $mt) is no longer supported: v0.7.2 is the last release that serves it (git tag ${REMOVED_TYPES[i+2]}; https://github.com/Incept5-AI/inferd/releases/tag/v0.7.2)"
   done
+  # The small Qwen3.5 dense builds (0.8B / 2B / 4B / 9B: hidden size 1024 / 2048 / 2560 / 4096). They run on the 27B's own
+  # model class, which stays, so only this start refuses them.
+  if [[ $mt == (qwen3_5|qwen3_5_text) ]]; then
+    local h=$(plutil -extract text_config.hidden_size raw -o - $MODEL/config.json 2>/dev/null ||
+              plutil -extract hidden_size raw -o - $MODEL/config.json 2>/dev/null)
+    [[ $h == (1024|2048|2560|4096) ]] &&
+      die "the small Qwen3.5 dense models ($MODEL, hidden size $h: the 0.8B / 2B / 4B / 9B builds) are no longer supported: v0.7.2 is the last release that serves them (git tag last-with-qwen35-small; https://github.com/Incept5-AI/inferd/releases/tag/v0.7.2)"
+  fi
   return 0
 }
 sizing() {  # RAM GB -> RUNNING STEP KV SNAPS MAXCTX, SPILL_DEF (SSD tier GiB, 0 none), SIZING (docs/MACHINES.md), SNAP_PER

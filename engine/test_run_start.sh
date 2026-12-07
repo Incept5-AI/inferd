@@ -623,6 +623,9 @@ out=$(INFERD_RAM_GB=64 $R start --model $RL/q27 --draft $M/Qwen3.8-27B-DFlash2 -
 check "27B 64 GB --kv 40: refused (62.3 of 51.8 even at one snapshot an agent)" eval '(( rc != 0 )) && has "what you set does not fit even after snapshots 30 -> 16" && [[ ! -e $T/run/inferd-$P1.pid ]]'
 out=$(INFERD_RAM_GB=512 $R start --model $RL/glm --port $P1 --dry-run 2>&1); rc=$?
 check "GLM-5.3 (removed after v0.7.2): refused, even in a dry run, pointing at v0.7.2" eval '(( rc != 0 )) && has "GLM-5.3 (" && has "last-with-glm53" && [[ $out != *"engine    "* ]]'
+mkdir -p $RL/q9 && print -r -- '{"model_type": "qwen3_5", "text_config": {"model_type": "qwen3_5_text", "hidden_size": 4096}}' > $RL/q9/config.json
+out=$(INFERD_RAM_GB=64 $R start --model $RL/q9 --port $P1 --dry-run 2>&1); rc=$?
+check "Qwen3.5-9B (small Qwen3.5, removed after v0.7.2): refused, pointing at v0.7.2" eval '(( rc != 0 )) && has "hidden size 4096" && has "last-with-qwen35-small" && [[ $out != *"engine    "* ]]'
 out=$(INFERD_RAM_GB=256 $R start --model $M/Qwen3.8-27B-4bit --port $P1 --dry-run 2>&1)
 check "a checkpoint without readable headers: not estimated, the line unchanged" eval 'mem "not estimated" && [[ $(line "engine    ") == *" 64 2048 140 192 262144" && $out != *warning* ]]'
 out=$(FAKE_OVER=1 INFERD_RAM_GB=256 $R start --model 27b --port $P1 --spill off 2>&1); rc=$?

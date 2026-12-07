@@ -32,8 +32,7 @@ class ServedName(unittest.TestCase):
         self.assertEqual(self.name("y", {"text_config": {"model_type": "deepseek_v41"}}), "deepseek-v4.1-flash")
 
     def test_qwen35_dense_by_hidden_size(self):
-        for hs, want in [(5120, "qwen3.8-27b"), (4096, "qwen3.5-9b"), (2560, "qwen3.5-4b"), (2048, "qwen3.5-2b"),
-                         (1024, "qwen3.5-0.8b")]:
+        for hs, want in [(5120, "qwen3.8-27b"), (4096, "m4096")]:  # small Qwen3.5 (removed after v0.7.2): the directory
             with self.subTest(hs):
                 cfg = {"model_type": "qwen3_5", "text_config": {"model_type": "qwen3_5_text", "hidden_size": hs}}
                 self.assertEqual(self.name(f"m{hs}", cfg), want)

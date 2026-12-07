@@ -3,7 +3,7 @@
 #     -> the view's files, the tokenizer transformers builds from it, stop ids, sampling defaults, the template verbatim,
 #     --tokenizer folders, the dry run, the cache stamp, and every refusal (no magic, truncated, split, architecture,
 #     tensor type, tokenizer model / pre-tokenizer, no tokenizer, no template, no eos, a mismatched tokenizer folder).
-#   Real pairs (when present): GGUF_PAIRS="file.gguf=hf_dir[,...]" (default: the 27B / 9B / 4B GGUFs in ~/models/gguf
+#   Real pairs (when present): GGUF_PAIRS="file.gguf=hf_dir[,...]" (default: the 27B GGUF in ~/models/gguf
 #     beside their MLX folders). The tokenizer built from the GGUF against the Hugging Face tokenizer of the same model:
 #     same vocabulary, special ids, eos / pad, token ids and decodes over a corpus (the repo's docs and front-end sources
 #     plus multilingual / special-token / whitespace strings), every id decoded alone, and the stop ids serve.py derives.
@@ -259,8 +259,7 @@ def _pairs():
     if env is not None:
         return [tuple(os.path.expanduser(x) for x in p.split("=", 1)) for p in env.split(",") if "=" in p]
     m, out = os.path.expanduser("~/models"), []
-    for g, hs in (("Qwen3.8-27B-UD-Q4_K_M", ("Qwen3.8-27B-MLX-4bit", "q27-4bit", "Qwen3.8-27B-4bit")),
-                  ("Qwen3.5-9B-Q4_K_M", ("Qwen3.5-9B-MLX-4bit",)), ("Qwen3.5-4B-Q4_K_M", ("Qwen3.5-4B-MLX-4bit",))):
+    for g, hs in (("Qwen3.8-27B-UD-Q4_K_M", ("Qwen3.8-27B-MLX-4bit", "q27-4bit", "Qwen3.8-27B-4bit")),):
         h = next((os.path.join(m, x) for x in hs if os.path.isfile(os.path.join(m, x, "tokenizer.json"))), None)
         if os.path.isfile(os.path.join(m, "gguf", g + ".gguf")) and h:
             out.append((os.path.join(m, "gguf", g + ".gguf"), h))
