@@ -109,7 +109,7 @@ All front-end tests also pass in a clean venv built from `requirements-test.txt`
 | top_k off, top_p 0.8, 16k × 8 | not exact | 481-482 (2 of 32,800 rows host-sampled) |
 | greedy 16k × 1/8/32 | baseline 1138540: 160/413/614 | 145/491/624 (noise) |
 
-**Final gate on the cc133d1 rebase** (QA8 auto-on; `studio:~/inference/engine-review-cc`, 21:39–21:48):
+**Final gate on the cc133d1 rebase** (QA8 auto-on; a Mac Studio M5 Ultra 256 GB, `~/inference/engine-review-cc`, 21:39–21:48):
 
 - `release_gate.sh` **passed**: host tests, `spec_sample_test` 41/41, front end, fixtures, and logits at 1/24/256/1536.
   - Real-text cos: 0.9982-0.9997. KL ≤ 0.0162.
@@ -119,7 +119,7 @@ All front-end tests also pass in a clean venv built from `requirements-test.txt`
 - conc greedy 16k × 1/8/32: 145.7 / 507.5 / 715.9.
 - conc sampled (0.7 / 0.95 / top_k 20) 16k × 1/8: 158.2 / 514.0. Two rows were host-sampled.
 
-Results: `studio:~/inference/results/engine-review/` (`ktopk/`, `kadapt/`, `cc133d1/`, `calib/`); copy in
+Results (on that Mac Studio): `~/inference/results/engine-review/` (`ktopk/`, `kadapt/`, `cc133d1/`, `calib/`); copy in
 `results/engine-review-2026-11-04/`.
 
 ## Caveats

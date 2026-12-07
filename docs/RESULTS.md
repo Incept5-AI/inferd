@@ -1097,7 +1097,7 @@ TensorFold leads at 4–8 agents on the M5 Pro's 4k cells (8 × 4k 269–273 vs 
 ## (o) 32 GB Mac mini M6: 4-bit KV (opt-in) and 8-bit drafter rings, 4 November
 
 Qwen3.8-27B 4-bit + DFlash2, `conc.py --mode followup` (512-token replies), server `16 1024 0 8 32768` with the SSD tier,
-same box (mini-m6-2) for every arm. Total tok/s (worst first token, s):
+same box (a Mac mini M6 32 GB) for every arm. Total tok/s (worst first token, s):
 
 | arm (KV pool) | 4k x1 | x4 | x8 | x16 | 16k x1 | x4 | x8 | x16 |
 |---|---|---|---|---|---|---|---|---|
