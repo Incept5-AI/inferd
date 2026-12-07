@@ -530,7 +530,7 @@ the long prompts it ran on the short blocks `SPEC_AUTO` had settled on while the
 left in an entry depends on the shape of the step. `conc.py --mode followup --ctx 16k` (greedy) shows no change that
 can be called: N=1 238 -> 218 tok/s and N=8 842 -> 798, where the same "before" build gave 199 and 829 an hour
 earlier. Output is unchanged: the 2,000- and 6,000-token `spec_test` runs commit the same tokens before and after, and
-`commit_check.py` scores the 6,000-token run like its plain row (3 and 5 of 801 tokens more than 0.75 below the top,
+`commit_check.py` (the tool proposed in pull request #31; not in this tree) scores the 6,000-token run like its plain row (3 and 5 of 801 tokens more than 0.75 below the top,
 worst 1.50 and 1.12: the one-step prefill against the single-row reference). On `main` alone (without #31) the same
 `spec_test` runs give 3.92 -> 3.92 tokens per cycle at 2,000 tokens (the same tokens), 1.96 -> 3.15 at 6,000 and 3.07
 -> 2.93 at 20,000. The last two do not commit the same tokens before and after: on `main` the verify of drafted rows

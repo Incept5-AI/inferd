@@ -79,7 +79,11 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
   rows of a slot are entered now: 3.87 tokens per cycle (211 tok/s) after 6,000 tokens and 2.89 -> 3.70 after 20,000;
   a served 4.7k-token rewrite writes 151 -> 234 tok/s. Drafter only: the replies are the same token for token (every
   draft is verified). Measured with the n-gram ids fix (#31) applied on both sides; on `main` alone the 6,000-token
-  prompt goes 1.96 -> 3.15 tokens per cycle (docs/EXPERIMENTS.md §12).
+  prompt goes 1.96 -> 3.15 tokens per cycle (docs/EXPERIMENTS.md §12). Checked again on this release's line (0.7.2's
+  n-gram ids fix in; UD-Q4_K_M GGUF, Mac Studio M5 Ultra 512 GB, the same `spec_test` shape): 1.89 -> 3.90 tokens per
+  cycle after 6,000 tokens (100 -> 207 tok/s), 3.13 -> 4.00 after 20,000, unchanged at 2,000 (3.85); the committed
+  tokens are the same at all three lengths, and served single-stream replies are byte-identical with and without the
+  fix. Thanks to @hfeixas (#32).
 
 ## [0.7.2] - 2026-12-07
 
