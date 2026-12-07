@@ -28,13 +28,10 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
   or `cd backends/cuda && ./fetch_deps.sh` (Spark). Entries below this one name files by their path at the time.
 - The raw results archive (`results/`, October and November 2026) is no longer in the tree; it is in the history up to
   v0.7.2 (`git archive v0.7.2 results | tar x`; docs/RESULTS.md).
-
-### Fixed
-- DGX Spark, Inkling 2 Mini: a kernel launch whose row count exceeded the grid limit (65,535; reached with `PREFILL_CHUNK=8192`
-  in the fast preset) failed silently. Such launches now either fit or stop with a message.
-- DGX Spark tarball: `BUILD-INFO` listed the checksums of four servers (`fn_inferd`, `ds_inferd`, `q4_inferd`,
-  `q4n_inferd`) as they were before packaging rewrote their library path, so they did not match the shipped files
-  (0.7.2 and earlier). It now lists the shipped files' checksums. The tarball's own `.sha256` was always right.
+- docs/PRESETS.md: drafted replies are not reproducible run to run while `SPEC_AUTO` is on (`SPEC_AUTO=0` makes them
+  repeat exactly), and Qwen4-35B-A3B's drafting exactness is stated.
+- Tests: `snapgap_test` runs its fleet cases at the default `SNAP_KEEP_GAP` (a leaked setting had every case at 64),
+  and gains fleets in turn on one scheduler and per-rule eviction counters.
 
 ### Removed
 - **GLM-5.3, GLM-5.3-Flash, Hy4-flash and the small Qwen3.5 dense builds (0.8B, 2B, 4B, 9B).** v0.7.2 is the last
@@ -43,6 +40,35 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
   a start of one of their checkpoints is refused with a message naming v0.7.2. The Qwen3.5 model class stays (it is
   Qwen3.8-27B's engine), and every kept model's replies are byte-identical to 0.7.2 (docs/MODELS.md, "Removed after
   0.7.2"). The served names `qwen3.5-9b` / `-4b` / `-2b` / `-0.8b` are gone too.
+
+### Fixed
+- DGX Spark, Inkling 2 Mini: a kernel launch whose row count exceeded the grid limit (65,535; reached with `PREFILL_CHUNK=8192`
+  in the fast preset) failed silently. Such launches now either fit or stop with a message.
+- DGX Spark tarball: `BUILD-INFO` listed the checksums of four servers (`fn_inferd`, `ds_inferd`, `q4_inferd`,
+  `q4n_inferd`) as they were before packaging rewrote their library path, so they did not match the shipped files
+  (0.7.2 and earlier). It now lists the shipped files' checksums. The tarball's own `.sha256` was always right.
+- DGX Spark, Inkling 2 Mini: a kernel launch whose row count exceeded the grid limit (65,535; reached with `PREFILL_CHUNK=8192`
+  in the fast preset) failed silently. Such launches now either fit or stop with a message.
+- DGX Spark tarball: `BUILD-INFO` listed the checksums of four servers (`fn_inferd`, `ds_inferd`, `q4_inferd`,
+  `q4n_inferd`) as they were before packaging rewrote their library path, so they did not match the shipped files
+  (0.7.2 and earlier). It now lists the shipped files' checksums. The tarball's own `.sha256` was always right.
+- **Mac, many agents on a server that has already served other runs: agents re-prefilled their whole context.** When
+  the snapshot pool was tight (chains left by earlier, smaller runs), the rule that frees a slot by dropping an already
+  consumed snapshot could take another running agent's only resume point, so that agent's next turn started from
+  nothing: 16 agents at 4k after 1 / 2 / 4 / 8-agent runs on one server restored 7-9 of 16 contexts a round, at
+  239 tok/s and a 6-8 s median time to first token (Qwen4-35B-A3B, UD-Q4_K_M, `exact`, DFlash2, Mac mini M5 Pro). The
+  rule now takes the requesting chain's own shallower snapshot first, and another running chain's only while that chain
+  keeps another resume point (`SNAP_OWN_CONSUMED=3`, the default): 16 of 16 restores, 425-435 tok/s, 1.1 s. A fresh
+  server was not affected and is unchanged. Host-only: which snapshots stay cached, never a step's bits, so replies are
+  byte-identical; `SNAP_OWN_CONSUMED=0` restores the old rule (1 = own snapshots only).
+- **Mac, Qwen4-35B-A3B with the n-gram table on the SSD (`PLE_SSD`, the default on 32 GB Macs): drafting is back.**
+  0.7.2 turned the MTP head and DFlash2 off there because drafted verify rows read the embeddings of placeholder
+  n-grams. The verify rows' table rows are now gathered again on the host once the drafts are written, before the
+  step is committed, so drafted replies match plain decoding except at near-tie positions (logit gaps up to 0.5 on
+  8 test prompts), as on Macs that keep the table in memory. Mac mini M6 32 GB, UD-IQ4_XS with `GGUF_MID_BITS=4`, one
+  stream: 60-62 tok/s against 45-46 with `MTP=0` (what 0.7.2 served); the re-gather costs about 0.5 ms of a 43 ms
+  cycle. Replies there can differ from 0.7.2's at near-ties; `MTP=0` or `--draft none` keeps 0.7.2's undrafted
+  replies. Macs with the table in memory are unaffected.
 
 ## [0.7.2] - 2026-12-07
 
