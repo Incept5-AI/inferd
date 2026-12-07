@@ -115,7 +115,7 @@ Measured ceilings and a profile of where a step goes:
 | A12 | Cascade attention | attend once to a physically shared prefix (48-row tiles from several sequences), suffix per sequence | correct (replies identical character for character), engaged in 163 of 200 fleet steps, but 5-row verify at 64k × 16: private prefixes 147 ms → shared blocks without cascade 110 ms → with cascade 124 ms (attention compute-bound at ~47 TFLOPS) | off (`CASCADE=1`) | same |
 | A13 | Chunk tiles (mode 6) | a turn's 9–256 new rows as 8-row × 6-head tiles split over keys, instead of gathering the whole KV for flash | ms per step: 128k B = 1 × 32 177 → 79; 128k B = 16 × 32 2,866 → 844; 32k B = 16 × 32 888 → 440; 16k B = 16 × 16 300 → 198; ties at 2k, 1–2% slower at 512 rows (hence the 256 cap). Logits cos 0.9980/0.9994 vs flash 0.9978/0.9993 | default | "Chunk tiles (mode 6)" |
 | A14 | **Verify-attention rework** (2026-10-31) | diagnosis by ablation (§12), then: head-plane KV layout; softmax lanes (4 lanes per row, xor shuffles, m/l in registers); scores `store()`d by the matmul (key-major); group scales in threadgroup memory; int8 queries (`ATTN_IQ`) | 8-bit KV step ms, old → new: 1 × 8k R8 24.2 → 23.5; 1 × 32k R8 26.8 → 25.0; 1 × 128k R8 37.6 → 30.7; 4 × 64k R8 59.3 → 45.7; 4 × 128k R8 88.6 → 61.2; 8 × 16k R4 38.1 → 37.1; 8 × 64k R4 58.6 → 55.1; 8 × 128k R4 85.9 → 79.0; **8 × 128k R8 153 → 109**; 16 × 64k R4 103.4 → 97.1. Layout alone 164 → 153; int8 queries ~3–5% alone; group scales no measurable gain alone; bf16 KV got slightly slower (121 → 125 at 8 × 128k R8) | default | "2026-10-31: long-context verify attention reworked", "Changes…" |
-| A15 | Two threadgroups per core for one sequence | `ATTN_SPLIT_TGS_ONE` = max(128, 2 × cores) | 256k × 1 R8 38.5 → 36.4 ms, 128k 30.8 → 29.9, 32k unchanged; with 2–4 sequences 160 was 20–25% slower than 128 at 128k, so single-sequence only. Release note: 256k × 1 95 → 111 tok/s | default | `qwen35.h`, `engine/README.md` |
+| A15 | Two threadgroups per core for one sequence | `ATTN_SPLIT_TGS_ONE` = max(128, 2 × cores) | 256k × 1 R8 38.5 → 36.4 ms, 128k 30.8 → 29.9, 32k unchanged; with 2–4 sequences 160 was 20–25% slower than 128 at 128k, so single-sequence only. Release note: 256k × 1 95 → 111 tok/s | default | `qwen35.h`, `backends/metal/README.md` |
 | A16 | Multi-agent attention with KV8 (old kernel) | 8-bit KV at 4–16 agents | no help: the old kernel was compute-bound at ~25 TFLOPS | superseded by A14 | "Agent fleets (2026-10-30 evening)" |
 | A17 | Templated `attn_gqa_row` | template over (GQ, Dh) for other models | regression on the 27B (§12); fixed with named registers for Dh 256 | kept | "Diagnosed 2026-11-01: templating attn_gqa_row…" |
 
@@ -262,7 +262,7 @@ with DFlash2")*:
 | 256k | 95.3 (132.1) | 189.5 (187.2) | 187.0 | — | — |
 
 Splash serves ~4 agents at a time and queues the rest (at 128k it holds ~266 tok/s from N = 4 up with 70–84 tok/s per
-stream) *(Source: "Splash at 128k runs ~4 lanes…")*. The release table in `engine/README.md` (0.1.0, after grouped
+stream) *(Source: "Splash at 128k runs ~4 lanes…")*. The release table in `backends/metal/README.md` (0.1.0, after grouped
 allocation) differs in some cells: 16k × 1 142, 16k × 32 606, 32k × 16 518, 64k × 1 146, 128k × 4 270, 128k × 8 291,
 256k × 1 111.
 
@@ -514,7 +514,7 @@ Capacity: 256 MiB holds about 25k image tokens on the 27B (10 KiB a token) and a
 Served, 27B on a 32 GB M6 (temperature 0, 7 single- and multi-image requests): the generated text equals 0.5.0's on
 every request; single-image requests are bit-identical in their logprobs, and multi-image requests differ from 0.5.0's
 joint tower call in the low bits (both full precision; the same class as batch shape in `exact`, PRESETS.md).
-`test_vision_source_cache.py` (in `engine/frontend`) reproduces the 19 / 47-image cases without weights; with
+`test_vision_source_cache.py` (in `backends/metal/frontend`) reproduces the 19 / 47-image cases without weights; with
 `TOKENIZERS=<checkpoint>` it also runs against the checkpoint's real processor. See
 [issue #7](https://github.com/Incept5-AI/inferd/issues/7).
 

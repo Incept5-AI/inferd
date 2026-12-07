@@ -1,6 +1,6 @@
 # inferd on NVIDIA DGX Spark
 
-The Spark engine (`spark/`) is a CUDA engine for the GB10 (sm_121a) with the same goals and the same OpenAI front end
+The Spark engine (`backends/cuda/`) is a CUDA engine for the GB10 (sm_121a) with the same goals and the same OpenAI front end
 as the Mac engine: many concurrent agents on one model, continuous batching, prefix cache with recurrent-state
 snapshots, drafting verified by the model.
 
@@ -18,10 +18,10 @@ snapshots, drafting verified by the model.
 sha256sum -c inferd-0.7.2-spark-cuda13-arm64.tar.gz.sha256
 tar xzf inferd-0.7.2-spark-cuda13-arm64.tar.gz && cd inferd-0.7.2-spark
 # or from source
-cd spark && ./fetch_deps.sh && (cd engine && ./build.sh inferd fn_inferd ink_inferd q36_inferd ds_inferd emb_inferd)
+cd backends/cuda && ./fetch_deps.sh && (cd engine && ./build.sh inferd fn_inferd ink_inferd q36_inferd ds_inferd emb_inferd)
 ```
 
-To build the binary tarball yourself: `./package.sh VERSION` from `spark/` after `fetch_deps.sh`. It needs `patchelf`
+To build the binary tarball yourself: `./package.sh VERSION` from `backends/cuda/` after `fetch_deps.sh`. It needs `patchelf`
 (found on PATH, in `~/.local/bin` after `pip install --user patchelf`, or installed into a local venv automatically;
 no root needed) to point the two-box binaries at the bundled NCCL.
 
@@ -200,8 +200,8 @@ Flash-Next with drafting, and any model in the fast preset, can differ from undr
 
 ## Developing the Spark engine
 
-The sources are `spark/engine/src` (kernels and models), `spark/engine/tools` (servers, check tools, gate scripts) and
-`spark/tools` (Python: references, comparisons, served checks). There is no unit-test suite for the kernels:
+The sources are `backends/cuda/engine/src` (kernels and models), `backends/cuda/engine/tools` (servers, check tools, gate scripts) and
+`backends/cuda/tools` (Python: references, comparisons, served checks). There is no unit-test suite for the kernels:
 correctness is judged against a reference on the same weights, and a change that should not alter output is judged by
 bytes against the previous build.
 

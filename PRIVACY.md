@@ -14,7 +14,7 @@ runs the server.
 
 | When | What connects where | How to avoid it |
 |---|---|---|
-| `install.sh` | `pip` (or `uv pip`) installs the front end's Python packages from PyPI (`engine/requirements.txt`, pinned versions) | Install them yourself into the venv first; `install.sh` skips a venv whose packages already match |
+| `install.sh` | `pip` (or `uv pip`) installs the front end's Python packages from PyPI (`backends/metal/requirements.txt`, pinned versions) | Install them yourself into the venv first; `install.sh` skips a venv whose packages already match |
 | `install.sh --model <name>` | `hf download` fetches the model from Hugging Face, **only** when no complete copy is found in `~/models`, the Hugging Face cache or LM Studio | Put the model there first, or start with `run.sh start --model <dir>` |
 | DGX Spark | `docker pull` of the front end's image (`vllm/vllm-openai`), which you run yourself (docs/SPARK.md); the front end then runs with `HF_HUB_OFFLINE=1` | Pull the image once; nothing else is fetched |
 | A request with an `http(s)` image URL | the server fetches that URL, **only** with `INFERD_IMAGE_URLS=1` (off by default) | Leave it off and send images inline as `data:` URLs |

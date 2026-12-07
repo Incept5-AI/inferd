@@ -21,6 +21,14 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 - DGX Spark: the engine's gate, reference and comparison tools are in the repository (`spark/engine/tools/*.sh`,
   `spark/tools/`; docs/SPARK.md, "Developing the Spark engine").
 
+### Changed
+- **Repository layout** (sources only; both release tarballs unpack exactly as before): the Mac engine moved from
+  `engine/` to `backends/metal/` (with `micro/` inside it) and the DGX Spark engine from `spark/` to `backends/cuda/`.
+  No file's content changed in the move; a build from source now starts with `cd backends/metal && ./build.sh` (Mac)
+  or `cd backends/cuda && ./fetch_deps.sh` (Spark). Entries below this one name files by their path at the time.
+- The raw results archive (`results/`, October and November 2026) is no longer in the tree; it is in the history up to
+  v0.7.2 (`git archive v0.7.2 results | tar x`; docs/RESULTS.md).
+
 ### Fixed
 - DGX Spark, Inkling 2 Mini: a kernel launch whose row count exceeded the grid limit (65,535; reached with `PREFILL_CHUNK=8192`
   in the fast preset) failed silently. Such launches now either fit or stop with a message.
@@ -464,7 +472,7 @@ where Metal's `sign()` works).
 - `tools/qwen4_ple_multipliers.py MODEL_DIR`: adds the three n-gram multipliers that mlx-lm conversions drop;
   `run.sh` stops with this hint when they are missing.
 - Knobs: `PLE_SSD`, `HC_NAT` (hyper-connection kernels on native-width weights: byte-identical, opt-in, no measured
-  gain), `PLE_DUMP` (decode_test debugging) ([KNOBS.md](engine/docs/KNOBS.md)).
+  gain), `PLE_DUMP` (decode_test debugging) ([KNOBS.md](backends/metal/docs/KNOBS.md)).
 
 ### Changed
 
@@ -510,7 +518,7 @@ and the metallib are unchanged, and served text is identical to 0.5.5's.
   `kv_grow_total`, `kv_reclaim_total{reason}`, `kv_grow_denied_total` and `prefix_recomputed_tokens_total`.
 - Knobs: `ELASTIC_KV`, `KV_MIN_GIB`, `KV_MAX_GIB`, `KV_SHARED_GIB`, `KV_LEDGER`, `ELASTIC_EXTENT`, `ELASTIC_PAGE_KB`,
   `ELASTIC_TICK_MS`, `ELASTIC_GROW_MS`, `ELASTIC_SHRINK_PER_STEP`, `ELASTIC_COLD_S`, `ELASTIC_START_WAIT_S`
-  ([KNOBS.md](engine/docs/KNOBS.md)).
+  ([KNOBS.md](backends/metal/docs/KNOBS.md)).
 
 ## [0.5.5] - 2026-11-30
 

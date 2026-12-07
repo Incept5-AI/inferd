@@ -12,7 +12,7 @@ between 30 Oct and 29 Nov 2026; earlier releases' measurements are in [RESULTS.m
 - **Agent follow-ups on a DGX Spark (`conc.py --mode followup`):** N agents each hold a conversation at 4k, 16k or 64k
   tokens and send their next turn at once; aggregate end-to-end tok/s with 512 tokens out. First-token times are
   recorded beside each point.
-- **Single user (`speed.py`, `engine/gate/ctxbench.py`):** one stream, cold prefill and decode, with a nonce in every
+- **Single user (`speed.py`, `backends/metal/gate/ctxbench.py`):** one stream, cold prefill and decode, with a nonce in every
   prompt so no run is served from a prefix cache.
 - **Run discipline:** one fresh server per run, variants interleaved, 3-5 runs per setting unless a cell says "one run".
   Competitors run on the same machine, through the same harness, on the same checkpoint where they can load it; where

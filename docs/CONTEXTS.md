@@ -1,6 +1,6 @@
 # Agent contexts and sessions
 
-> **Status: implemented** (merged 2 Nov 2026, `engine/src/core/scheduler.h`, `tools/server.mm`, `frontend/serve.py`).
+> **Status: implemented** (merged 2 Nov 2026, `backends/metal/src/core/scheduler.h`, `tools/server.mm`, `frontend/serve.py`).
 
 inferd's prefix cache works implicitly: any prompt that shares a prefix with an earlier one resumes from the deepest
 cached snapshot (docs/ARCHITECTURE.md, section 11). That is enough for an agent's own follow-up turns, but it does
@@ -163,7 +163,7 @@ wrong record.
 
 ## Engine protocol (for other front ends)
 
-On inferd's Unix socket (JSON lines, `engine/tools/server.mm`):
+On inferd's Unix socket (JSON lines, `backends/metal/tools/server.mm`):
 
 - `{"op":"gen", ..., "ctx":"<name>", "pin":1, "ssd":1}`: compute the tokens as a context (whole blocks), register it
   under the name, pin it, write it to SSD. Done event: `{"id":N,"done":"stop","p":P,"c":0,"cached":K,"ctx":{"name",

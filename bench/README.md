@@ -6,7 +6,7 @@ check that inferd works on *your* Mac and to see what it does under the load you
 prints is what that machine measured on that day with that build; it is not a ranking, and Apple Silicon run-to-run
 noise is several percent (more on a warm or busy machine). Comparisons against other engines, with their methodology
 and run discipline, are in [docs/RESULTS.md](../docs/RESULTS.md). For a first check of a new machine, use
-[examples/run_all.sh](../examples/) (pass/fail self-tests and demos) and `engine/tools/release_gate.sh` instead.
+[examples/run_all.sh](../examples/) (pass/fail self-tests and demos) and `backends/metal/tools/release_gate.sh` instead.
 
 **Harnesses** (safe to run against any OpenAI-compatible server; they only send requests):
 

@@ -107,7 +107,7 @@ follow-up turn resume from the cached prefix.
 | Mac mini M5 Pro | 24 GiB (README) or auto from the budget (overnight fleets) | ~770k | 16 (README), 32 (overnight fleets) | 30 (README), 16 (overnight) | 96 GiB |
 | Mac mini M6 | 3 GiB (README) or auto, 3.1–4 GiB (overnight) | ~96k–130k | 4 (README), 8 (overnight fleets) | 8 (README), 16 (overnight) | 64 GiB (README), 96 GiB (overnight) |
 
-Sources: [engine/README.md](../engine/README.md) "Sizing by machine"; overnight settings from
+Sources: [backends/metal/README.md](../backends/metal/README.md) "Sizing by machine"; overnight settings from
 `agents64g.sh` (lab script, not published) and the study log "Overnight agent-fleet results". The README and
 overnight values differ because the overnight fleets used the newer auto-sized pool (`kv_gib` 0); both are listed.
 
@@ -152,7 +152,7 @@ The laptop was used for builds, kernel experiments, the SSD-tier tests and the c
 battery and it throttled during longer A/Bs: plain decode drifted from 32 to 45 ms per step during one end-to-end
 comparison, and run-to-run noise was about ±7 ms per cycle while in use, which hides 1–2% effects. Treat its
 end-to-end numbers as indicative, and judge small optimisations on the Studio (the study log, "Single-stream gap,
-continued" and "Lessons from the mlx.fast competition"). Its measured ALU rates (`micro/fma_rate.mm`): f32 14.8, f16
+continued" and "Lessons from the mlx.fast competition"). Its measured ALU rates (`backends/metal/micro/fma_rate.mm`): f32 14.8, f16
 19.2, half2 26.1 TFLOPS.
 
 ## 0.5.3 release gate (30 November 2026)
@@ -209,7 +209,7 @@ near-ties; byte-exact row invariance for the dense 27B is opt-in.
 ## Recommended settings
 
 `run.sh` arguments are: port, max running sequences, step tokens, KV GiB (0 = auto from the GPU budget), snapshots,
-max context. `run.sh start --model 27b` picks its sizing from the Mac's memory, using engine/README.md's "Sizing by
+max context. `run.sh start --model 27b` picks its sizing from the Mac's memory, using backends/metal/README.md's "Sizing by
 machine": under 48 GB the M6 line (`16 1024 0 8 32768`, SSD tier 64 GiB); under 128 GB the M5 Pro line with the pool
 auto-sized, as its measured fleets ran (`16 1024 0 30 147456`, SSD tier 96 GiB); under 256 GB the laptop ("as the M5
 Pro row", `16 1024 24 30 147456`); 256 GB and up the Studio row below. `--dry-run` shows the choice.
@@ -330,7 +330,7 @@ The M4 has Metal 4 but no GPU neural accelerators (`supportsFamily(MTLGPUFamilyA
   concurrency). At 16 agents the drafter stops paying: an 8-row verify step costs ~3.2x a decode step on the M4
   (1.4x on an M5). mlx_lm on the same machine: prefill 123-127 tok/s, decode 15.2-15.4. Correct prefill is ~110
   tok/s; the faster 139-143 measured earlier came from the wrong kernels.
-- **Debug tools used to find these** (`engine/tools/`, build like the other tools: `clang++ -std=c++20 -O2 -fobjc-arc
+- **Debug tools used to find these** (`backends/metal/tools/`, build like the other tools: `clang++ -std=c++20 -O2 -fobjc-arc
   -framework Metal -framework Foundation -framework IOKit -framework IOSurface tools/<name>.mm -o build/<name>`):
   `gemm_dbg <bits> <M> <N> <K> <TM> [S] [NSG]` checks the W4A8/W8A8 kernel against a CPU reference on random weights;
   `draft_dbg <target> <draft> <tokens.txt> <reps>` runs the drafter repeatedly on identical inputs and prints draft
@@ -430,7 +430,7 @@ Setup as a new user would do it: `./build.sh` took 43 s (after selecting Xcode: 
 developer directory it stopped at the first `xcrun metal`, which `build.sh` now handles itself); `install.sh` into a
 fresh venv took 28 s and found both models in `~/models`; `run.sh start --model 27b` sized itself for 128 GB (16 agents,
 24 GiB KV, 147k max context, 96 GiB SSD tier) and answered a `curl` request. The setup problems this run found, and their
-fixes, are in engine/README.md "Changes" (Unreleased).
+fixes, are in backends/metal/README.md "Changes" (Unreleased).
 
 (An earlier note in these docs said an M4 Max had run a source build on macOS 26. That M4 Max ran macOS 27.0, build
 26A428, as its report and the section above say; this 128 GB Mac is the first macOS 26 machine.)

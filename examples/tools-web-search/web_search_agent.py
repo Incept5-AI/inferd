@@ -3,7 +3,7 @@
 Tight budget: max_context 8192, reasoning effort low.
 
     python3 web_search_agent.py ["your question"]     # server on http://127.0.0.1:8300 (INFERD_URL to change)
-Python standard library only. Needs inferd's front end with tool-call parsing (engine/frontend/serve.py, Nov 2026).
+Python standard library only. Needs inferd's front end with tool-call parsing (backends/metal/frontend/serve.py, Nov 2026).
 """
 import json, os, sys, time, urllib.error, urllib.parse, urllib.request
 

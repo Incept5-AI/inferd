@@ -84,7 +84,7 @@ flowchart LR
   M --> A
 ```
 
-- **`build/inferd`** (`engine/tools/server.mm`) loads the checkpoint (and the drafter if `DRAFT` is set), sizes the KV
+- **`build/inferd`** (`backends/metal/tools/server.mm`) loads the checkpoint (and the drafter if `DRAFT` is set), sizes the KV
   pool, listens on the socket and runs the scheduler loop. One client (the front end) is served at a time; it
   multiplexes requests by id. A reader thread queues incoming JSON; the main thread submits requests, runs
   `Scheduler::step()` and writes token events back after each step. A `sigwait` thread handles SIGTERM/SIGINT: with a
@@ -101,7 +101,7 @@ flowchart LR
   A client disconnecting from a stream sends `cancel` to the engine.
   - Note: when a request omits `temperature`, the front end sends 0.7 (`body.get("temperature", 0.7)`), so such
     requests take the speculative-sampling path, not the greedy one.
-- **`engine/run.sh [port] [max_running] [step_tokens] [kv_gib] [snapshots] [max_ctx]`** starts both, waits for
+- **`backends/metal/run.sh [port] [max_running] [step_tokens] [kv_gib] [snapshots] [max_ctx]`** starts both, waits for
   inferd's "listening on" line and the front end's `/health`, and writes logs to an `inference/logs` directory in the
   home directory.
 
@@ -109,22 +109,22 @@ flowchart LR
 
 | path | role |
 |---|---|
-| `engine/src/backend/metal/gpu.h` | Metal wrapper: device, queue, pipeline cache (`pso`, `pso_fc` with boolean function constants), `alloc` (shared storage), the encoder helper `Enc`, optional `MTLResidencySet`, GPU core count from the IORegistry |
-| `engine/src/weights.h` | safetensors loader (`Checkpoint`), `QLinear` (fused affine 4/8-bit or bf16 linear), views `rows_of` / `kslice_of`, load-time bf16→8/4-bit quantizer for the drafter |
-| `engine/src/qwen35.h` | the model (`Qwen35Config`, `Layer`, `Qwen35`): buffers, KV pool, state slots, GEMM routing, `set_batch`, `encode_step`, attention planning, MoE FFN, ANE split |
-| `engine/src/moe.h` | MoE weight stacks (`MoeW`, `load_moe`) |
-| `engine/src/dflash.h` | the DFlash2 drafter (`Drafter`): context append and draft block |
-| `engine/src/core/scheduler.h` | `Scheduler`: admission, step planning, prefix trie (`PrefixCache`), snapshots, eviction, preemption, `BlockTuner`, sampling, commit |
-| `engine/src/core/spill.h` | `SpillTier`: content-addressed SSD tier, persistence |
-| `engine/src/ane.h` | `AneFfn`: private AppleNeuralEngine client, MIL program generation, IOSurface buffers |
-| `engine/src/core/json.h` | minimal JSON parser |
-| `engine/kernels/{common,linear,moe,attn,model}/*.metal` | kernels by family (section 17) |
-| `engine/third_party/mlx` | vendored MLX v0.32.3 Metal kernel headers, MIT, with our patches (section 18) |
-| `engine/tools/server.mm` | `inferd` |
-| `engine/tools/decode_test.mm`, `spec_test.mm` | correctness and timing tools (section 20) |
-| `engine/tools/ane_probe.mm`, `ane_rot_test.mm`, `disp_test.mm` | probes |
-| `engine/tools/ref_logits.py`, `tie_check.py`, `a8_quality.py` | references against `mlx_lm` |
-| `engine/frontend/serve.py`, `vision.py` | the OpenAI front end and the vision path |
+| `backends/metal/src/backend/metal/gpu.h` | Metal wrapper: device, queue, pipeline cache (`pso`, `pso_fc` with boolean function constants), `alloc` (shared storage), the encoder helper `Enc`, optional `MTLResidencySet`, GPU core count from the IORegistry |
+| `backends/metal/src/weights.h` | safetensors loader (`Checkpoint`), `QLinear` (fused affine 4/8-bit or bf16 linear), views `rows_of` / `kslice_of`, load-time bf16→8/4-bit quantizer for the drafter |
+| `backends/metal/src/qwen35.h` | the model (`Qwen35Config`, `Layer`, `Qwen35`): buffers, KV pool, state slots, GEMM routing, `set_batch`, `encode_step`, attention planning, MoE FFN, ANE split |
+| `backends/metal/src/moe.h` | MoE weight stacks (`MoeW`, `load_moe`) |
+| `backends/metal/src/dflash.h` | the DFlash2 drafter (`Drafter`): context append and draft block |
+| `backends/metal/src/core/scheduler.h` | `Scheduler`: admission, step planning, prefix trie (`PrefixCache`), snapshots, eviction, preemption, `BlockTuner`, sampling, commit |
+| `backends/metal/src/core/spill.h` | `SpillTier`: content-addressed SSD tier, persistence |
+| `backends/metal/src/ane.h` | `AneFfn`: private AppleNeuralEngine client, MIL program generation, IOSurface buffers |
+| `backends/metal/src/core/json.h` | minimal JSON parser |
+| `backends/metal/kernels/{common,linear,moe,attn,model}/*.metal` | kernels by family (section 17) |
+| `backends/metal/third_party/mlx` | vendored MLX v0.32.3 Metal kernel headers, MIT, with our patches (section 18) |
+| `backends/metal/tools/server.mm` | `inferd` |
+| `backends/metal/tools/decode_test.mm`, `spec_test.mm` | correctness and timing tools (section 20) |
+| `backends/metal/tools/ane_probe.mm`, `ane_rot_test.mm`, `disp_test.mm` | probes |
+| `backends/metal/tools/ref_logits.py`, `tie_check.py`, `a8_quality.py` | references against `mlx_lm` |
+| `backends/metal/frontend/serve.py`, `vision.py` | the OpenAI front end and the vision path |
 
 ## 4. Weights: formats, fusion and flipping
 
@@ -222,7 +222,7 @@ Details that matter:
 ## 6. GEMM routing
 
 `Qwen35::gemm` picks a kernel by weight precision and row count M. Since refactor P12 the routing is a table
-(`engine/src/ops/route.h`: kernel, row range, needs; first match wins); `INFERD_DEBUG=1` prints it, and the kernel per
+(`backends/metal/src/ops/route.h`: kernel, row range, needs; first match wins); `INFERD_DEBUG=1` prints it, and the kernel per
 row range for every weight shape a run used, at exit. `build/route_test` checks it against the earlier code path.
 
 ```mermaid
@@ -738,7 +738,7 @@ Step by step:
 
 ## 17. Kernel inventory
 
-All `.metal` files are compiled into one `build/core.metallib` by `engine/build.sh`.
+All `.metal` files are compiled into one `build/core.metallib` by `backends/metal/build.sh`.
 Since refactor P14 they sit in one directory per op family: `common/` (core.metal: matvecs, norms, GDN, attention,
 activations, until it is split), `linear/` (GEMMs), `moe/`, `attn/`, `model/` (per-model and speculative kernels).
 Each file is still its own `.air`, linked in the same order, and kernel names are unchanged.
@@ -760,7 +760,7 @@ Each file is still its own `.air`, linked in the same order, and kernel names ar
 
 ## 18. Vendored MLX code and our patches
 
-`engine/third_party/mlx` holds Metal kernel headers from **ml-explore/mlx v0.32.3** (MIT, `LICENSE` included):
+`backends/metal/third_party/mlx` holds Metal kernel headers from **ml-explore/mlx v0.32.3** (MIT, `LICENSE` included):
 `quantized_nax.h`, `steel/attn/kernels/steel_attention_nax.h`, `steel/gemm/kernels/steel_gemm_fused_nax.h`,
 `steel_gemm_splitk_nax.h`, `gemm_nax.h` and their include closures. MLX's NAX kernels were already near the roofline
 for large M, so we vendored them as the baseline library and spent our own effort where no kernel existed *(study log:
@@ -791,7 +791,7 @@ Our own kernels also include MLX's `nax.h` MMA fragments (`attn_paged.metal`) an
 | `snapshots` | extra state slots for prefix-cache snapshots (slots = `max_running + snapshots`) |
 | `max_ctx` | longest context (block-table width) |
 
-Sizing used per machine (from `engine/README.md`): Mac Studio M5 Ultra `64 2048 140 96 262144`; 64 GB Macs
+Sizing used per machine (from `backends/metal/README.md`): Mac Studio M5 Ultra `64 2048 140 96 262144`; 64 GB Macs
 `16 1024 24 30 147456` with an SSD tier; Mac mini M6 `4 1024 3 8 40960` with an SSD tier.
 
 ### Environment

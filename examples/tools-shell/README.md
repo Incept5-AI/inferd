@@ -9,7 +9,7 @@ python3 shell_agent.py "Which file in the sandbox is largest?"
 ```
 
 Start the server first (see [../README.md](../README.md#start-the-server)). Python standard library only.
-It needs the front end with **tool-call parsing** (`engine/frontend/serve.py`, November 2026).
+It needs the front end with **tool-call parsing** (`backends/metal/frontend/serve.py`, November 2026).
 
 ## The guard is the security boundary, not the model
 

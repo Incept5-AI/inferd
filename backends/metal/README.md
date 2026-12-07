@@ -14,7 +14,7 @@ Model: **Qwen3.8-27B** (mlx-community 4-bit, 8-bit or bf16) with the **incoai Qw
   (MacBook Pro), M5 Pro (Mac mini, 64 GB) and M6 (Mac mini, 32 GB).
 - macOS 27 for the prebuilt `build/` (`build/BUILD-INFO`; a build refuses to start on another macOS major). macOS 26
   is a beta, source build only, and no 0.5.x release is tested on it: a macOS 26 Metal target computes wrong logits
-  on macOS 27, so one build cannot serve both ([SUPPORT.md](../SUPPORT.md#platforms)). To build from source, use Xcode (not just the Command Line Tools) and
+  on macOS 27, so one build cannot serve both ([SUPPORT.md](../../SUPPORT.md#platforms)). To build from source, use Xcode (not just the Command Line Tools) and
   its Metal toolchain (`./build.sh`; if it reports "missing Metal Toolchain", run
   `xcodebuild -downloadComponent MetalToolchain` once, about 690 MB). With the Command Line Tools selected
   (`xcode-select -p`), `./build.sh` uses `/Applications/Xcode.app` by itself; `sudo xcode-select -s
@@ -65,7 +65,7 @@ so an 8-bit checkpoint is refused for `27b`. The dry run and the start print the
 are reported as notes. `install.sh --download` forces `hf download` into the models directory. JSON is read with
 JavaScript for Automation (`osascript`), so the search needs no Python.
 
-**API:** a drop-in for vLLM's OpenAI-compatible server ([docs/API-COMPAT.md](../docs/API-COMPAT.md): every vLLM endpoint
+**API:** a drop-in for vLLM's OpenAI-compatible server ([docs/API-COMPAT.md](../../docs/API-COMPAT.md): every vLLM endpoint
 and request field, and what inferd does with each). `/v1/chat/completions` and `/v1/completions` (streaming and not,
 `n` choices, `logprobs` / `top_logprobs`, penalties, `min_p`, `logit_bias`, `min_tokens`, `stop_token_ids`, tools with
 every `tool_choice`, `response_format` and vLLM's `guided_json` / `guided_choice` / `guided_regex` /
@@ -74,7 +74,7 @@ every `tool_choice`, `response_format` and vLLM's `guided_json` / `guided_choice
 errors come back as HTTP errors, or as an SSE `error` event once a stream has started). Embeddings, scoring, audio and
 LoRA endpoints answer 501. Penalties, `min_p`, `logit_bias` and `min_tokens` decode one token per step on the host
 sampler (no speculation) for the requests that use them; `logprobs` stays speculative.
-`engine/frontend/test_vllm_compat.py --url http://127.0.0.1:8300` checks a running server against the whole list.
+`backends/metal/frontend/test_vllm_compat.py --url http://127.0.0.1:8300` checks a running server against the whole list.
 
 **Per-agent policy** (optional request fields, top level or under `"inferd": {...}`):
 
@@ -116,7 +116,7 @@ recently by someone else.
   **required** (the front end refuses to start without one of 16+ characters) when `--host` (`INFERD_HOST=` for `run.sh`)
   is not a loopback address. One key is one tenant: it keeps other hosts out, it does not isolate agents.
 - `INFERD_API_KEYS_FILE=<file>` (0.5.4): scoped keys (`read`, `metrics`, `admin`), revocable without a restart, with a
-  per-key audit log ([SECURITY.md](../SECURITY.md#credentials)).
+  per-key audit log ([SECURITY.md](../../SECURITY.md#credentials)).
 - The engine socket lives in an owner-only directory (`$TMPDIR/inferd-<uid>`, mode 700; `INFERD_RUN_DIR`), the
   socket itself is mode 600, and `run.sh` refuses a stale path that is not a socket owned by you. The front end
   refuses to connect to a socket that is not yours.
@@ -188,7 +188,7 @@ models on one Mac. The pool grows and gives back extents of 16,384 tokens inside
 (`KV_SHARED_GIB`; default the GPU budget less every engine's fixed memory and the headroom), from `KV_MIN_GIB` up to
 `KV_MAX_GIB`. Another engine's want is met from free extents first, then from extents of cached prefixes untouched
 for `ELASTIC_COLD_S` (30 s), evicted to the SSD tier when it is on. `GET /v1/memory` shows the lease and the reasons
-for each grow and reclaim. See [docs/SERVING.md](../docs/SERVING.md#elastic-kv-several-models-on-one-mac).
+for each grow and reclaim. See [docs/SERVING.md](../../docs/SERVING.md#elastic-kv-several-models-on-one-mac).
 
 ## What is different here
 
@@ -215,7 +215,7 @@ Total tok/s (Splash 1.5.0 on the same Mac in brackets):
 | 128k | 146 (149) | 270 (265) | 291 (268) | 292 (266) | |
 | 256k | 111 (132) | 190 (187) | 187 | | |
 
-The full comparison is in [docs/RESULTS.md](../docs/RESULTS.md).
+The full comparison is in [docs/RESULTS.md](../../docs/RESULTS.md).
 
 ## Known limits
 
@@ -293,5 +293,5 @@ See `CLAUDE.md` in the project root for the rest.
 
 ## Changes
 
-Every release, with breaking changes called out, is in [CHANGELOG.md](../CHANGELOG.md); measured figures and the
+Every release, with breaking changes called out, is in [CHANGELOG.md](../../CHANGELOG.md); measured figures and the
 full notes are in each [GitHub release](https://github.com/Incept5-AI/inferd/releases).

@@ -11,9 +11,9 @@ python3 structured_output.py --strict     # strict: true: constrained decoding, 
 ```
 
 Start the server first (see [../README.md](../README.md#start-the-server)). Python standard library only.
-It needs the front end with **`response_format`** (`engine/frontend/serve.py` + `structured.py`, November 2026).
+It needs the front end with **`response_format`** (`backends/metal/frontend/serve.py` + `structured.py`, November 2026).
 
-## How it works (front end, `engine/frontend/structured.py`)
+## How it works (front end, `backends/metal/frontend/structured.py`)
 
 1. **Tell the model.** An instruction with the schema is appended to the **last user turn** (not the system prompt,
    so the system prompt and the conversation so far stay a cached prefix). Thinking may stay on: the reasoning goes
@@ -107,7 +107,7 @@ prompt cannot. It is also why a hard length limit is a blunt tool: the model did
 
 ## How often does the model get it right? (live test, same machine)
 
-[`engine/frontend/live_structured.py`](../../engine/frontend/live_structured.py): 20 varied schemas (enums, patterns,
+[`backends/metal/frontend/live_structured.py`](../../backends/metal/frontend/live_structured.py): 20 varied schemas (enums, patterns,
 `$defs` recursion, `oneOf`, tuples of fixed length, nullable fields, `json_object`), greedy, thinking off and effort
 low, each case checked again by the client.
 
@@ -205,7 +205,7 @@ logits byte-identical at chunks 1 and 24, single stream and `conc` 16k × 8 with
   the host sampler. Its contract: keep only the tokens the grammar allows, take the `top_k` of them by logit (1,024
   when `top_k` is 0, as the unconstrained host sampler does), apply the temperature, then the `top_p` nucleus, then
   draw.
-- **Evidence for the sampled path** (`engine/tools/grammar_test.cc`, run by `build.sh`): 200,000 draws per case from
+- **Evidence for the sampled path** (`backends/metal/tools/grammar_test.cc`, run by `build.sh`): 200,000 draws per case from
   `Matcher::sample`, compared with the exact masked distribution computed independently, Pearson chi-square, pass when
   chi2 < df + 6 sqrt(2 df) + 10:
 

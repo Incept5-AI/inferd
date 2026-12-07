@@ -4,52 +4,52 @@ Copyright 2026 Incept5
 This product is licensed under the Apache License, Version 2.0 (see LICENSE).
 
 It includes software from MLX (https://github.com/ml-explore/mlx), Copyright © 2023 Apple Inc., licensed under the
-MIT License. The vendored sources are in engine/third_party/mlx (licence: engine/third_party/mlx/LICENSE; version,
-file list and the local patches: engine/third_party/mlx/README). Kernels instantiating them are
-engine/kernels/*/mlx_*.metal and engine/kernels/linear/qmm_splitk.metal.
+MIT License. The vendored sources are in backends/metal/third_party/mlx (licence: backends/metal/third_party/mlx/LICENSE; version,
+file list and the local patches: backends/metal/third_party/mlx/README). Kernels instantiating them are
+backends/metal/kernels/*/mlx_*.metal and backends/metal/kernels/linear/qmm_splitk.metal.
 
 It includes code adapted from oMLX (https://github.com/jundot/omlx), Copyright 2025 oMLX contributors, licensed under
-the Apache License, Version 2.0: engine/kernels/linear/qa8.metal (the QA8 int8-activation prefill GEMM) is a modified
+the Apache License, Version 2.0: backends/metal/kernels/linear/qa8.metal (the QA8 int8-activation prefill GEMM) is a modified
 adaptation of oMLX's oq_a8_qmm_t_nax_v8 kernel and its Stage-A activation quantizer (oq_a8_nax.metal, oq_a8.metal,
-fast.py at v0.7.4.dev1, commit 4213c32). Licence, source files and the list of changes: engine/third_party/omlx/.
+fast.py at v0.7.4.dev1, commit 4213c32). Licence, source files and the list of changes: backends/metal/third_party/omlx/.
 The DeepSeek V4.1 branch (dsv41) also includes code copied from oMLX 0.8.0 under the same licence:
-engine/kernels/moe/a8mx.metal (the INT8-activation sorted gather GEMM omlx_a8_gather_nax and the MXFP8-to-INT8 code
-conversion, from omlx/patches/m5_gather_qmm_a8.py) and engine/kernels/attn/dsattn_nax.metal (the DeepSeek V4 tensor-unit
+backends/metal/kernels/moe/a8mx.metal (the INT8-activation sorted gather GEMM omlx_a8_gather_nax and the MXFP8-to-INT8 code
+conversion, from omlx/patches/m5_gather_qmm_a8.py) and backends/metal/kernels/attn/dsattn_nax.metal (the DeepSeek V4 tensor-unit
 sparse attention, from omlx/patches/deepseek_v4/sparse_attention_nax.py, and the tensor-unit indexer scorer
 ds_index_nax, from omlx/patches/glm_moe_dsa/indexer_nax.py). Copyright 2025 oMLX contributors, Apache License 2.0
 (oMLX's own licence; DeepSeek's MIT licence covers only the model code oMLX vendors, none of which is copied here).
-engine/kernels/model/qsa_nx.metal (Flash-Next's tensor-unit QSA prefill attention) and its 8-bit-KV form
-engine/kernels/model/qsa_nx8.metal are modified adaptations of oMLX 0.8.2's omlx_qwen4_qsa_nax_query_attention
+backends/metal/kernels/model/qsa_nx.metal (Flash-Next's tensor-unit QSA prefill attention) and its 8-bit-KV form
+backends/metal/kernels/model/qsa_nx8.metal are modified adaptations of oMLX 0.8.2's omlx_qwen4_qsa_nax_query_attention
 (omlx/patches/mlx_vlm_qwen4_exp_compat/vendor/mlx_vlm/models/qwen4_exp/qsa_nax.py), under the same licence.
-engine/kernels/moe/omg_gather.metal (MOE_OGQ: the sorted gathered qmm for MoE prefill) is a modified adaptation of oMLX
+backends/metal/kernels/moe/omg_gather.metal (MOE_OGQ: the sorted gathered qmm for MoE prefill) is a modified adaptation of oMLX
 0.8.2's m5_gather_qmm_nax (omlx/patches/m5_gather_qmm_nax.py: the tile geometry, loader, seg / db schedules, row-mapped
 loads, gate/up pairing, grid layouts and the tile scan), under the same licence.
-engine/kernels/model/gdn_pipe.metal (FN_GDN_PIPE: the Flash-Next prefill Gated DeltaNet recurrence) is a modified adaptation
+backends/metal/kernels/model/gdn_pipe.metal (FN_GDN_PIPE: the Flash-Next prefill Gated DeltaNet recurrence) is a modified adaptation
 of oMLX 0.8.2's omlx_gdn_pipelined_tb12 (omlx/custom_kernels/attention/gated_delta.py), under the same licence.
 Each file states its source and changes.
 
 It includes code adapted from mlx-lm (https://github.com/ml-explore/mlx-lm), Copyright © 2023 Apple Inc., licensed under
-the MIT License: the glm_smla kernel in engine/kernels/model/glm_smla.metal is a modified adaptation of mlx-lm's fused
+the MIT License: the glm_smla kernel in backends/metal/kernels/model/glm_smla.metal is a modified adaptation of mlx-lm's fused
 sparse-MLA kernel (mlx_lm/kernels/sparse_mla.py, git 56230fa02). Licence and the list of changes:
-engine/third_party/mlx-lm/.
+backends/metal/third_party/mlx-lm/.
 
 It includes data and layouts from ggml / llama.cpp (https://github.com/ggml-org/llama.cpp), Copyright (c) 2023-2026 The
-ggml authors, licensed under the MIT License: engine/src/formats/gguf.h carries ggml's IQ3_S grid table and IQ4_NL value
+ggml authors, licensed under the MIT License: backends/metal/src/formats/gguf.h carries ggml's IQ3_S grid table and IQ4_NL value
 table (as gguf-py ships them) and implements the ggml block layouts from gguf-py's reference dequantisers; no source file
 is copied. The MIT licence text is in llama.cpp's LICENSE.
 
 Benchmark results in docs/, results/ and reports/ include third-party measurements and published figures; each is
 attributed where it appears. Model weights are not distributed with this repository and carry their own licences.
 
-Spark (CUDA) engine, spark/:
-spark/engine/src/formats/gguf.h carries the same ggml tables and block layouts as engine/src/formats/gguf.h (copied
+Spark (CUDA) engine, backends/cuda/:
+backends/cuda/engine/src/formats/gguf.h carries the same ggml tables and block layouts as backends/metal/src/formats/gguf.h (copied
 from it; ggml / llama.cpp, MIT License, Copyright (c) the ggml authors, as above).
-The EXL3 format reader (spark/engine/src/ds_exl3.h, ds_exl3.cu) is an independent implementation of the EXL3
+The EXL3 format reader (backends/cuda/engine/src/ds_exl3.h, ds_exl3.cu) is an independent implementation of the EXL3
 quantization format, written using exllamav3 (https://github.com/turboderp-org/exllamav3, MIT License) and TensorFold's
 EXL3 format reader (Apache License 2.0) as references; no code is copied from either.
-spark/fetch_deps.sh downloads, and the Spark binary release bundles, NVIDIA CUTLASS (BSD 3-Clause License, header-only,
+backends/cuda/fetch_deps.sh downloads, and the Spark binary release bundles, NVIDIA CUTLASS (BSD 3-Clause License, header-only,
 used at build time) and NCCL 2.30.7 (BSD 3-Clause License; libnccl.so.2 and its LICENSE.txt in third_party/nccl).
 
-engine/frontend/templates/deepseek-v4.1-flash.jinja (the chat template run.sh serves for DeepSeek V4.1 Flash checkpoints
+backends/metal/frontend/templates/deepseek-v4.1-flash.jinja (the chat template run.sh serves for DeepSeek V4.1 Flash checkpoints
 that ship none) is the official chat_template.jinja of deepseek-ai/DeepSeek-V4.1-Flash-1017 (Copyright (c) 2023
 DeepSeek, MIT License), unmodified (sha256 95b7033a693b321ceaefb6f89ad07d1e0cf2b095305711f934a4ac649456739d).

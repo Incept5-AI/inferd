@@ -93,7 +93,7 @@ Definitions:
 
 Other tools: [`bench/studio/shared_prefix.py`](../bench/studio/shared_prefix.py) (N agents on one shared document:
 fan-out then turns), [`bench/tfprompt.py`](../bench/tfprompt.py) (the competition prompt straight to the engine
-socket), `engine/tools/decode_test.mm` (kernel and step timings without a server: `bench`, `prefill`, `gemm`,
+socket), `backends/metal/tools/decode_test.mm` (kernel and step timings without a server: `bench`, `prefill`, `gemm`,
 `followup`) and `spec_test` (speculative cycle timings). The drivers that start each server and run the harnesses are
 `compare.sh` (lab script, not published) (Studio head-to-head),
 `agents64g.sh` (lab script, not published) (the overnight fleets),
@@ -679,7 +679,7 @@ overnight 4-bit figure) and are not quoted.
 
 ### (e6) 8-bit vs bf16 KV accuracy at long context (1 Nov 2026)
 
-`engine/tools/kv_check` prefills a long real text and feeds its last 256 tokens teacher-forced (R=1: decode path;
+`backends/metal/tools/kv_check` prefills a long real text and feeds its last 256 tokens teacher-forced (R=1: decode path;
 R=5: verify-attention path), and `kv_ref.py` compares every kept row with mlx_lm (bf16 KV). Qwen3.8-27B 4-bit, two
 texts (engine source, docs), mean KL in nats (top-1 agreement 96–100% in every arm):
 
@@ -1931,7 +1931,7 @@ Not product comparisons, but the measurements the design decisions rest on (Mac 
 | Splash 1.5.0 peak wired memory on the Studio | the study log and the 30 Oct report: 224 GiB; [splash-mem.tsv](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/cmp/splash-mem.tsv) maximum: 211.4 GiB | The raw 211.4, with the discrepancy noted. The 224 may come from a sample not in this file |
 | Splash at 64 agents on the M5 Pro, 16k | the study log lists it as "–"; the raw file has a 64-agent cell (11.96 turns/min, 32 refused) | The raw cell, with the refusal caveat |
 | Qwen3.6-35B-A3B prefill on the Studio | The raw file holds two sessions (~1,960 and ~7,163 tok/s at 4k) | The second session, as the study log does; both are listed |
-| One agent at 16k on the Studio | 147 (milestone), 142 (0.1.0, quoted in `engine/README.md`), 136 (inferd14), 147 / 157 (inferd14r) | All listed; treat as 136–157 |
+| One agent at 16k on the Studio | 147 (milestone), 142 (0.1.0, quoted in `backends/metal/README.md`), 136 (inferd14), 147 / 157 (inferd14r) | All listed; treat as 136–157 |
 | 256k × 1 on the 0.1.0 build | 102 ([inferd11](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/cmp/inferd11-agents.jsonl)) and 111 ([inferd12](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/cmp/inferd12-agents.jsonl)); README quotes 111 | Both listed |
 | Engine versions in the 30 Oct report | The 30 Oct internal report compared against Splash 1.3.2 and Kapitsa 0.1.37 (19–22 Oct, raw not in repo); the head-to-head used Splash 1.5.0 and Kapitsa 0.2.24 | The head-to-head only |
 
