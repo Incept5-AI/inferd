@@ -276,7 +276,7 @@ inline void Qwen35::encode_attn(Enc& e, Layer& ly, int T, int S, AttnArgs& aa) {
       static const char* const kIx[2][4] = {{"qsa_ix_h1", "qsa_ix_h2", "qsa_ix_h3", "qsa_ix_h4"},
                                             {"qsa_ix_h1_kv8", "qsa_ix_h2_kv8", "qsa_ix_h3_kv8", "qsa_ix_h4_kv8"}};
       struct { int K, ratio, dense_end; } aq{cfg.qsa_topk, cfg.qsa_ratio, 0};
-      e.k(qsa_ix == 2 ? (kv8 ? "qsa_nx_kv8" : "qsa_nx") : kIx[kv8][qsa_ix_hpt - 1]).buf(0, qbuf).buf(1, kc[ly.idx]).buf(2, vc[ly.idx]).buf(3, io.block_table).buf(4, pos)
+      e.k(qsa_ix == 2 ? (kv8 ? (ix_tail ? "qsa_nx_kv8_g8" : "qsa_nx_kv8") : (ix_tail ? "qsa_nx_g8" : "qsa_nx")) : kIx[kv8][qsa_ix_hpt - 1]).buf(0, qbuf).buf(1, kc[ly.idx]).buf(2, vc[ly.idx]).buf(3, io.block_table).buf(4, pos)
           .buf(5, io.tseq).buf(6, attn_part).args(7, qa).buf(8, qsa_ixrows).buf(9, ks[ly.idx]).buf(10, vs[ly.idx])
           .buf(11, qsa_sel).args(12, aq);
       if (qsa_ix == 2) {  // qsa_nx(_kv8): the same bindings (only the kv8 form reads the scales), one threadgroup per (row, kv head)
@@ -373,12 +373,13 @@ inline void Qwen35::encode_attn(Enc& e, Layer& ly, int T, int S, AttnArgs& aa) {
             .buf(8, qsa_gflag).buf(9, qsa_glen).buf(10, qsa_gks).buf(11, qsa_gvs).buf(12, qsa_gkb).buf(13, qsa_gqs);
         e.groups(S3(ly.hkv, n, splits), S3(256));
       }
-    } else if (qsa_ntile && !qsa_noff && ly.has_qsa && qsa_on) {  // QSA rows (mode 7): their selected groups and tail
+    } else if (qsa_ntile && (!qsa_noff || ix_tail) && ly.has_qsa && qsa_on) {  // QSA rows (mode 7): their selected groups and tail
+      // (ix_tail: the first qsa_ntile entries of qsa_rows; the indexed rows after them took QSA_IX above)
       struct { int K, ratio; } aq{cfg.qsa_topk, cfg.qsa_ratio};
       e.k(fn_gq_name(kv8 ? "attn_qsa_g12_d256_kv8" : "attn_qsa_g12_d256", cfg.hq / ly.hkv).c_str()).buf(0, qbuf).buf(1, kc[ly.idx]).buf(2, vc[ly.idx])
           .buf(3, io.block_table).buf(4, pos).buf(5, io.tseq).buf(6, attn_part).args(7, qa).buf(8, qsa_rows)
           .buf(9, ks[ly.idx]).buf(10, vs[ly.idx]).buf(11, qsa_sel).args(12, aq);
-      e.groups(S3(ly.hkv, qsa_nsp, splits), S3(128));
+      e.groups(S3(ly.hkv, qsa_ntile, splits), S3(128));
     }
     if (n_tree && !(tree_skip & 1)) {
       e.k(kv4 ? "attn_tree_kv4" : kv8 ? "attn_tree_kv8" : "attn_tree").buf(0, qbuf).buf(1, kc[ly.idx]).buf(2, vc[ly.idx]).buf(3, io.block_table)
