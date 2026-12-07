@@ -163,7 +163,7 @@ inline BufRef load_f32_as_b16(Gpu& g, const Checkpoint& ck, const std::string& n
   return b;
 }
 // A float tensor as bf16 (norm weights, conv weights).
-// G5_IGATE_LM=1 (the studio-512 single-user gap, item 5): the indexer pool gate [H][D] bf16 is stored lane-major,
+// G5_IGATE_LM=1 (the single-user gap on a Mac Studio M5 Ultra 512 GB, item 5): the indexer pool gate [H][D] bf16 is stored lane-major,
 // Wl[j][b][lane][8] = W[j][lane + 32 * (8 * b + i)], for g5_mm_raw_lm (each lane sums the same products in the same
 // order as g5_mm_raw; a simdgroup reads 512 contiguous bytes a block instead of 64). Needs D % 256 == 0.
 inline bool g5_igate_lm(int D) { static const bool on = knob::i(KN::G5_IGATE_LM); return on && D % 256 == 0; }

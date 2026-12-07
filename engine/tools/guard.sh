@@ -1,5 +1,5 @@
 #!/bin/zsh
-# guard.sh LOG CMD...: run a model-loading command under a memory watchdog (2026-11-20, after studio-m5u-512 wedged
+# guard.sh LOG CMD...: run a model-loading command under a memory watchdog (2026-11-20, after a Mac Studio M5 Ultra 512 GB wedged
 # twice loading GLM-5.3 4-bit, 390 GiB: the loader's reads were cached, so memory went at ~14 GiB/s and the VM froze).
 #   before: drop the file cache (sudo purge; GUARD_SUDO_PW from the environment, else skipped with a warning)
 #   during: every 0.5 s log free / speculative / inactive / file-backed / compressor pages and the command's RSS to LOG;

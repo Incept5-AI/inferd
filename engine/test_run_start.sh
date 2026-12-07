@@ -441,12 +441,12 @@ check "unchanged: stop while running" cmp -s $REC/pos-old-stop.txt $REC/pos-new-
 out=$(<$REC/pos-new-inferd.txt)
 check "positional start passes the six numbers through" eval 'has "argv $M/Qwen3.8-27B-4bit $SOCK1 16 1024 0 8 32768"'
 
-# --- the start wait never accepts the previous start's log (mini-m6-2, 25 Nov 08:23: "inferd did not start in 360 s"
+# --- the start wait never accepts the previous start's log (a Mac mini M6 32 GB, 25 Nov 08:23: "inferd did not start in 360 s"
 # ~1 s after the start, empty engine log). Before the fix the engine log was truncated by the forked child, so the wait
 # could read the previous start's "listening on", stop waiting, and fail on the truncated log. The race needs the child
 # to be scheduled late, so it cannot be forced from here: the construct alone (fork + `> log &`, then grep) lost it in 22
 # of 400 tries under CPU load and 0 of 400 idle, and the whole old run.sh passed 180 stressed starts of this case on
-# mini-m6 (its window is narrower). So this case exercises the condition (a stale log before every start, the CPU busy,
+# another Mac mini M6 (its window is narrower). So this case exercises the condition (a stale log before every start, the CPU busy,
 # RACE_N starts, default 30, 0 skips) and guards the contract; it is not a deterministic reproduction.
 # RACE_SH=<run.sh> runs it against another copy.
 RACE_N=${RACE_N:-30} RS=${RACE_SH:-$R}

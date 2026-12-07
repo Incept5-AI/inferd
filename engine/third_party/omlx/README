@@ -14,7 +14,7 @@ the activation permutation is written by the quantizer itself; inferd's epilogue
 partial column tiles (N % 32); host-chosen grid order. The modified file carries a notice saying so (Apache-2.0 4(b)).
 
 Copied from oMLX 0.8.0 (Apache License 2.0, the same licence text as LICENSE here; installed from its release
-tarball, studio:~/.venvs/omlx080) on 2026-11-20, branch dsv41:
+tarball, ~/.venvs/omlx080 on a Mac Studio) on 2026-11-20, branch dsv41:
   kernels/a8mx.metal  <- omlx/patches/m5_gather_qmm_a8.py: _A8_HEADER_TEMPLATE (omlx_a8_gather_nax, the E2M1 pair table
                          generated as _e2m1_pair_lut does) and _MXFP8_TO_INT8_SOURCE (ds_mxfp8_to_int8), verbatim.
                          Changed: the EPI 1 epilogue uses plain float math instead of MLX's Multiply / Sigmoid functors
@@ -29,7 +29,7 @@ tarball, studio:~/.venvs/omlx080) on 2026-11-20, branch dsv41:
 Both files carry a notice saying so (Apache-2.0 4(b)).
 
 Adapted from oMLX 0.8.2 (Apache License 2.0, the same licence text as LICENSE here; installed from its release
-wheel, studio:~/.venvs/omlx082) on 2026-11-23, branch fn-decode2:
+wheel, ~/.venvs/omlx082 on a Mac Studio) on 2026-11-23, branch fn-decode2:
   kernels/model/qsa_nx.metal <- omlx/patches/mlx_vlm_qwen4_exp_compat/vendor/mlx_vlm/models/qwen4_exp/qsa_nax.py:
                          _ATTN_SOURCE (the body of omlx_qwen4_qsa_nax_query_attention). Taken: the kernel's whole
                          organisation (one 64-thread threadgroup per (query, kv head), 12 heads in one 16-row
@@ -40,7 +40,7 @@ wheel, studio:~/.venvs/omlx082) on 2026-11-23, branch fn-decode2:
                          (attn_combine's partial format in split 0, the other splits marked empty) instead of the
                          normalised bf16 store. The file carries a notice saying so (Apache-2.0 4(b)).
 
-Adapted from oMLX 0.8.2 (Apache License 2.0, as above; installed from its release wheel, studio:~/.venvs/omlx082) on
+Adapted from oMLX 0.8.2 (Apache License 2.0, as above; installed from its release wheel, ~/.venvs/omlx082 on a Mac Studio) on
 2026-11-26, branch fn17:
   kernels/moe/omg_gather.metal <- omlx/patches/m5_gather_qmm_nax.py: _MM_HEADER (namespace omlx_gqmm: Geo, AffineQ /
                          Fp4Q, pair_row / loads_up, ActArgs, TileLoader, sub_step / sub_step_map, load_a_map, map_rows,

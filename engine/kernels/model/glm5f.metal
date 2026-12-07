@@ -320,7 +320,7 @@ kernel void g5_mm_raw_lm(device const bfloat* x [[buffer(0)]], device const bflo
   v = simd_sum(v);
   if (lane == 0) out[(size_t)t * a.H + j] = bfloat(v);
 }
-// g5_mm_raw_lm with NJ outputs a simdgroup (G5_IGATE_LM = 2 / 4; the rest of the studio-512 gap): each x value is read
+// g5_mm_raw_lm with NJ outputs a simdgroup (G5_IGATE_LM = 2 / 4; the rest of the single-user gap on a Mac Studio M5 Ultra 512 GB): each x value is read
 // once for NJ gate rows; every output's lane sum keeps g5_mm_raw_lm's products in the same order, then the same simd_sum.
 template <int NJ>
 kernel void g5_mm_raw_lmj(device const bfloat* x [[buffer(0)]], device const bfloat* Wl [[buffer(1)]],
@@ -619,7 +619,7 @@ kernel void g5_mla_norms(device const bfloat* qa [[buffer(0)]], device const bfl
   }
 }
 // g5_mla_norms with the index gate folded in (G5_IGATE_FUSE=1, needs G5_IGATE_LM's lane-major gate; the rest of the
-// studio-512 gap: one launch fewer a MLA layer): grid (R, 19); parts 0..2 as g5_mla_norms, parts 3..18 compute the 128
+// single-user gap on a Mac Studio M5 Ultra 512 GB: one launch fewer a MLA layer): grid (R, 19); parts 0..2 as g5_mla_norms, parts 3..18 compute the 128
 // gate outputs of the row (8 a threadgroup, one a simdgroup) exactly as g5_mm_raw_lm and write them to the gate cache.
 kernel void g5_mla_norms_g(device const bfloat* qa [[buffer(0)]], device const bfloat* wqa [[buffer(1)]],
                          device bfloat* qan [[buffer(2)]], device const bfloat* kva [[buffer(3)]],
@@ -1380,7 +1380,7 @@ kernel void g5_tk_emit(device const float* sc [[buffer(0)]], device const uint* 
   }
 }
 
-// One-launch top-512 select (G5_TOPK_ONE, opt-in; the studio-512 single-user gap, 23 Nov): the same threshold T, the
+// One-launch top-512 select (G5_TOPK_ONE, opt-in; the single-user gap on a Mac Studio M5 Ultra 512 GB, 23 Nov): the same threshold T, the
 // same windows and the same LatentMqaDecode key list as g5_tk_hi / g5_tk_lo / g5_tk_emit, in ONE threadgroup per row
 // (1,024 threads): both radix passes histogram in threadgroup memory, then each thread emits a contiguous run of windows
 // at its exclusive prefix of (keys > T) + min(ties == T before it, need). Every count is an integer: identical list.

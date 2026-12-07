@@ -4,7 +4,7 @@
 // (tokens and 16k agents) under `exact` (bf16 KV) and `fast` (KV8), with run.sh's sizing for the machine class.
 //   build/load_plan <model dir> [--machine this|m6|m5pro|studio] [--budget GiB] [--agents N] [--snapshots N]
 //                   [--disk GBps] [--quant-rate GiBps]
-// Estimates from measured rates (results/loaders-2026-11-28, s4m on mini-m5-pro): reads at --disk (default 2.5 GB/s:
+// Estimates from measured rates (results/loaders-2026-11-28, s4m on a Mac mini M5 Pro): reads at --disk (default 2.5 GB/s:
 // cache hits read 27.3 GB in 13.7 s and 14.4 GB in 8.1 s including set-up), conversion at --quant-rate (default 4
 // GiB/s of bf16, pipelined; GGUF dequantisation included), scratch 2 GiB. Measured start-ups for the 27B UD-Q4_K_M
 // GGUF on the M5 Pro (s5c): a4 6.7 s, a8 6.2 s to a loaded model (was 51.8 / 71.4 s before the pipeline and packing). The server's own `memory:` line is the truth; this is for choosing an option before starting.
@@ -87,7 +87,7 @@ int main(int argc, char** argv) {
   std::vector<std::string> notes;
   for (auto& r : rows) {
     const double wb = r.bits ? (other + quantised + (double)lin_rows_k * r.bits / 8 + (double)lin_rows_k / 64 * 4) / G : file_bytes / G;
-    // measured 28 Nov (mini-m5-pro, 27B GGUF -> MLX, results/loaders-2026-11-28 s5c): with the pipelined converter
+    // measured 28 Nov (a Mac mini M5 Pro, 27B GGUF -> MLX, results/loaders-2026-11-28 s5c): with the pipelined converter
     // (3 workers) 50.1 GiB of bf16 converted alongside the read in ~6 s of wall; 4 GiB/s keeps a margin for slower Macs
     const double rate = qrate > 0 ? qrate : 4.0;
     const double conv = r.bits ? bf16_lin / G / rate : 0;

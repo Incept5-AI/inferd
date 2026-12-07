@@ -36,7 +36,7 @@
 //          16th, alternating below/above, so the adjacent times stay current. new_request() clears the acceptance
 //          (code and prose differ) and keeps the times (a property of the machine and the context length).
 //   mode 3 (dm1, 24 Nov): mode 2's acceptance (full depth, per request) and measured medians, but a depth without 3
-//          measured rounds is priced from a prior shape of the round time (kShape: studio-512 rm1, DS_ROWS_T tiles from 4
+//          measured rounds is priced from a prior shape of the round time (kShape: Mac Studio M5 Ultra 512 GB rm1, DS_ROWS_T tiles from 4
 //          rows), scaled to the best-measured depth, so no round is spent measuring depths the prior already rules out.
 //          Start at min(kStart, K); a neighbour is run every 16th round (alternating sides) only while its price is
 //          within kProbe (2%) of the pick's. Meant with DS_DSPARK_AUTO_KMAX=4 (dm1: KMAX 5 code 84.8 / 83.2 vs
@@ -123,7 +123,7 @@ struct DsDepth {
     return e;
   }
   int kcap = 3;  // mode 2: deepest depth tried (DS_DSPARK_AUTO_KMAX; dp3: code's best is 3, prose's 2, 4-5 never win)
-  // mode 3: round time at k relative to k = 0 (studio-512 2k, rm1 medians: 20.8 / 29.8 / 34.5 / 36.8 / 40.2 / 43.4 ms;
+  // mode 3: round time at k relative to k = 0 (Mac Studio M5 Ultra 512 GB, 2k, rm1 medians: 20.8 / 29.8 / 34.5 / 36.8 / 40.2 / 43.4 ms;
   // past 5, +3.3 ms a row). Only a prior: measured medians replace it once a depth has 3 rounds.
   static constexpr double kShape[KM + 1] = {1.000, 1.433, 1.659, 1.769, 1.933, 2.087, 2.246, 2.405, 2.564};
   static constexpr double kProbe = 0.02;  // mode 3: probe a neighbour priced within 2% (= kHyst) of the pick (dm1: 3% spent code rounds on k3, 3.0% below k4)

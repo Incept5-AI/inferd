@@ -99,7 +99,7 @@ inline float sigmoid_f(float x) { return 1.f / (1.f + exp(-x)); }  // precise ex
 
 // Weight-row dot products for RPS rows of one matrix pair (gate/up) or one matrix (down), MAXB input rows.
 // rows[m]: the input row index of member m (its row in x), or -1.
-// PF > 0 (read-ahead, 23 Nov; studio-512's cold weight reads): the weight words of block b + PF are loaded before
+// PF > 0 (read-ahead, 23 Nov; cold weight reads on a Mac Studio M5 Ultra 512 GB): the weight words of block b + PF are loaded before
 // block b is computed (blocks 0..PF before the first), so up to PF + 1 blocks of every row are in flight at once. The
 // same operands in the same order: the same bits. PF = 0 is the original loop, unchanged.
 template <int BITS, bool FLIP, int K, int RPS, int MAXB, int PF = 0>

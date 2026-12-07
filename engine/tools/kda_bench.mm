@@ -195,7 +195,7 @@ static void kreset(const KData& d, KBufs& b, const Seqs& S) {
 }
 
 struct KShape { int in_r = 2, in_n = 2, out_r = 2, out_n = 2, nsg = 16, rg = 0; };  // rg 0: auto (rows per simdgroup <= 2)
-// row groups (studio-512 sweep, 21 Nov): in_proj 1 up to 2 rows then rows / 2; o_proj one row per simdgroup
+// row groups (Mac Studio M5 Ultra 512 GB sweep, 21 Nov): in_proj 1 up to 2 rows then rows / 2; o_proj one row per simdgroup
 static int rgroups(const KShape& s, int mb, bool out = false) { const int g = s.rg ? s.rg : out ? mb : (mb <= 2 ? 1 : mb / 2); return std::min(g, mb); }
 static std::string qname(int bits, int K, int r, int n, int mb, int g) {
   char nm[64]; snprintf(nm, sizeof nm, "qmvf%d_k%d_r%d_n%d_b%d%s", bits, K, r, n, mb / g, g > 1 ? ("_g" + std::to_string(g)).c_str() : "");

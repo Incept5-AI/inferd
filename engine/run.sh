@@ -185,7 +185,7 @@ ink_size() {  # -> RUNNING MAXCTX PFROWS INK_EST INK_BUDGET INK_FIT (1 fits, 0 n
   PFROWS=128 INK_EST=$REPLY  # nothing fits: the smallest rows, and a warning
 }
 # Metal's GPU budget (recommendedMaxWorkingSetSize) in GiB, in REPLY: INFERD_METAL_GIB, else iogpu.wired_limit_mb when
-# set (studio-256: 229376 -> 224.0) and the RAM is not overridden, else from the RAM: 0.78 x below 48 GB (M6 32 GB:
+# set (a Mac Studio M5 Ultra 256 GB: 229376 -> 224.0) and the RAM is not overridden, else from the RAM: 0.78 x below 48 GB (M6 32 GB:
 # 25.0; M4 Max 36 GB: 28), 0.81 x below 128 GB (M5 Pro 64 GB: 51.8), RAM - 32 from 128 GB (Studio 256 / 512: 224.0 /
 # 480.0, both measured; the 128 GB laptop's 96 is an estimate).
 metal_budget() {
@@ -987,7 +987,7 @@ rm -f -- "$SPILLF"; print -r -- "${SPILL_DIR:-}" > "$SPILLF"
 # The logs are emptied here, before anything is launched, and the processes append to them. A `> log` on the
 # background command truncates in the forked child, so the wait below could read the previous start's "listening on"
 # before the child got to it, end at once, and then fail on the truncated log: "inferd did not start in 360 s" about
-# a second after the start, with an empty engine log (mini-m6-2 25 Nov 08:23; the same construct alone loses the race
+# a second after the start, with an empty engine log (a Mac mini M6 32 GB, 25 Nov 08:23; the same construct alone loses the race
 # in 22 of 400 starts under CPU load). Ready also needs the engine's socket, which cannot predate this start.
 : > "$LOGS/inferd-$PORT.log" && : > "$LOGS/serve-$PORT.log" || die "cannot write the logs in $LOGS"
 if [[ -n $BRSRV ]]; then

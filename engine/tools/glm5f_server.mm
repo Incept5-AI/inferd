@@ -348,7 +348,7 @@ int main(int argc, char** argv) {
             // within prefill_rows. Alone, a chunk of <= 64 rows takes the decode-sized routes (LatentMqaDecode, GPU MoE,
             // the "small" mHC / router, qmm bm32 / qmvf); packed it would take the prefill routes: other bits. Above 64
             // rows a lone chunk already takes the prefill routes, so packing keeps its kernels (glm5f_test packstep).
-            // packstep (studio-256, 23 Nov): 35 / 35 chunks of 65..600 rows byte-identical packed vs alone at any
+            // packstep (a Mac Studio M5 Ultra 256 GB, 23 Nov): 35 / 35 chunks of 65..600 rows byte-identical packed vs alone at any
             // step offset, short and long positions mixed; 5 / 5 chunks of 16..64 rows differ.
             static const bool pack = knob::i(KN::G5_CLASS_PACK);
             if (pack && n > 64) {

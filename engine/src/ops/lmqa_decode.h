@@ -58,7 +58,7 @@ enum class LmqaPolicy : uint8_t {
   Fastest,    // the faster path per B (the NAX path from nax_min_b rows)
 };
 
-// Which path, head group and staging per B. Defaults (21 Nov, studio-512, results/lmqa-proto-2026-11-21 README "NAX
+// Which path, head group and staging per B. Defaults (21 Nov, a Mac Studio M5 Ultra 512 GB, results/lmqa-proto-2026-11-21 README "NAX
 // variant"): the fp32 path everywhere, HG 16, QREG + register prefetch at B = 1. The NAX path was within -10% .. +25%
 // of the fp32 path at B >= 8 (faster only on GLM-5.3-Flash, by 2-10%) and slower at B = 1, so it is an opt-in entry:
 // set nax_min_b (Fastest) or invariant_nax (Invariant).
