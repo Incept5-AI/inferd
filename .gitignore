@@ -16,3 +16,7 @@ spark/logs/
 spark/data/ds_meta.bin
 spark/release/
 spark/.venv-pkg/
+spark/tmp/
+spark/results/
+spark/prof/
+spark/data/q4fe/
