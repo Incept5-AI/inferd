@@ -43,7 +43,6 @@ Coverage legend used throughout:
 | Qwen3.8-27B, `mlx-community` bf16 | bf16 | DFlash2 | **Light** | Logits check and `decode_test`/`spec_test` only. |
 | Qwen3.8-27B, `lmstudio-community` 4-bit | 4-bit | DFlash2 | **Light** | Logits check only. This is the 4-bit build that has a vision tower. |
 | Qwen3.8-27B, official Qwen MLX 4-bit | 4-bit | z-lab DFlash2 | **Light** | Laptop runs only (SSD tier, the block-8 fix, the Splash A/B). |
-| Qwen3.5-9B | 4-bit | none | **Light** (smoke port) | Logits cos ≥ 0.9997. One speed sweep and one 32k agent run per machine (`results/models/`). |
 | Qwen3.6-35B-A3B (MoE) | 4-bit | none | **Light** (smoke port) | Logits top-1 ok. Smoke runs only (`results/models/`). |
 | Muse Glimmer 30B | 4-bit | none | **Light** (smoke port) | Logits cos ≥ 0.9997, including decode past the 2,048-token sliding window. ⚠ The replies in `results/models/studio/speed-glimmer.jsonl` begin with `to=self<|message|>…`, which suggests a chat-template or stop-token problem. **Not investigated.** |
 | Gemma-4-31B | 4-bit weights, **bf16 KV only** | none | **Light** (smoke port) | 8-bit KV breaks it (KL 1.96, top-1 flips), so it defaults to bf16 KV. 32k is capped at about 5 agents ("Other models on inferd"). |
@@ -169,7 +168,6 @@ token ids.
 | 27B 4-bit, chunks 1/5/8/24, 8-bit or bf16 KV | top-1 ok on every sequence; cos ≥ 0.999 on sequences 1–3 (typically 0.9995+) |
 | 27B 8-bit / bf16 checkpoints | cos ≥ 0.999 on `toks.txt` (chunks 1/5; typically 0.9999) |
 | 27B at ~3k tokens, 8-bit KV (chunks of 100 after 1,000) | cos ~0.998 / 0.9994 on two sequences (bf16 KV is about the same), top-5 5/5 |
-| Qwen3.5-9B | cos ≥ 0.9997, decode and chunked |
 | Muse Glimmer 30B | cos ≥ 0.9997 at 3,000 tokens in 1,024 and 160 chunks, and decode past the 2,048 window |
 | Qwen3.6-35B-A3B | top-1 ok (no cos figure recorded) |
 | Gemma-4-31B | top-1 ok with **bf16 KV**. With `KV8=1`, expect failure (KL 1.96) |

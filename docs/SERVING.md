@@ -70,7 +70,7 @@ curl -s localhost:8301/v1/memory      # this engine's lease, its last grow / rec
 A starting engine registers the memory its weights will take before it loads them, so the others stop growing into
 that room, and it waits up to `ELASTIC_START_WAIT_S` (60 s) for them to give back its minimum. A lower
 `ELASTIC_COLD_S` makes the first reclaim sooner, at the cost of the donor's cached prefixes. Elastic KV covers the
-Qwen3.8 / 3.5 / 3.6 engine; the GLM, DeepSeek, Hy4 and Inkling servers keep fixed pools beside it. Gauges and counters
+Qwen3.8 / 3.5 / 3.6 engine; the DeepSeek and Inkling servers keep fixed pools beside it. Gauges and counters
 are on `/metrics` ([API-COMPAT.md](API-COMPAT.md#metrics-get-metrics)).
 
 ## Saved contexts
@@ -86,7 +86,7 @@ decoding except at near-tie positions ([PRESETS.md](PRESETS.md)).
 
 - **DFlash2** (Qwen3.8-27B): a separate small drafter that attends to the target's hidden states and proposes a
   block of tokens per cycle; the block size adapts to the load.
-- **MTP heads** (Flash-Next, GLM-5.3, Qwen3.6-35B on Spark): the checkpoint's own multi-token-prediction layer.
+- **MTP heads** (Flash-Next, Qwen4-35B-A3B, Qwen3.6-35B on Spark): the checkpoint's own multi-token-prediction layer.
 - **DSpark** (Inkling 2 Mini): the checkpoint's own drafter weights.
 - **Context-copy drafts**: when the reply is quoting its context (code edits, tool output, documents), drafts are
   copied from the context, which is where agent turns gain the most. Requests at temperature 0 get them by default;

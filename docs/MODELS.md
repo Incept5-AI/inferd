@@ -13,27 +13,38 @@ DGX Spark / GB10) in `spark/`.
 | **Qwen3.8-Flash-Next** | MLX oQ4e (`Jundot/Qwen3.8-Flash-Next-oQ4e-mtp`) | built-in MTP head + context-copy drafts | images | Mac Studio, 256 GB |
 | **Qwen4-35B-A3B** (MoE, 0.6.0) | Qwen's own `Qwen/Qwen4-35B-A3B` (bf16) and `-FP8` folders, 8-bit at load (0.6.2; `--quant a4`: mixed 4/8-bit recipe); GGUF `qwen4exp` (`unsloth/Qwen4-35B-A3B-GGUF`, 0.6.2). Not recommended: `mlx-community/Qwen4-35B-A3B-4bit` (KL 0.36 vs bf16; add the n-gram multipliers with `tools/qwen4_ple_multipliers.py`) | the checkpoint's MTP head, on by default when the file holds it (Qwen's folders, Unsloth's GGUFs; not mlx-community's 4-bit; on 32 GB Macs for starts of up to 2 agents; off since 0.7.2 when the n-gram table stays on the SSD, `PLE_SSD`, as on 32 GB Macs by default): 3 drafts a cycle up to 2 decoding sequences, 1 for 3-4, none above 4 (`MTP_MAX_DEC`, `MTP_WIDE`, `MTP_CTX_SKIP`); `MTP=0` or `--draft none` off. Or RadixArk's DFlash2 drafter (0.7.1): `--draft q4-dflash` (`./install.sh --model q4-dflash`, 790 MB) replaces the head and drafts at every agent count (blocks of 8; ahead of the head from 4 agents, behind it for one); `DRAFT_AUTO_AGENTS=4` lets run.sh choose it by `--agents` (docs/RUN.md, "Choosing a drafter for Qwen4") | GGUF: none; folders: not tested | 32 GB (UD-Q4_K_S with `GGUF_MID_BITS=4`, n-gram table on the SSD); the 8-bit folders tested on Mac Studio M5 Ultra (65 GiB before KV) |
 | **Qwen3.6-35B-A3B** (MoE) | MLX 4-bit / 8-bit | none | images | 32 GB (4-bit) |
-| **Qwen3.5 / 3.6 / 3.8 dense** (e.g. 9B) | MLX, HF bf16, GGUF | none | images | by size |
+| **Qwen3.6 / 3.8 dense** (27B class) | MLX, HF bf16, GGUF | none | images | by size |
 | **Inkling 2 Mini** | `thinkingmachines/Inkling-2-Mini` (named model `inkling`) | DFlash2 draft model (`incoai/Inkling-2-Mini-DFlash2`, the default when present; 8-bit linears), else DSpark (the checkpoint's `mtp.safetensors`) | none on the Mac (images on the Spark) | 32 GB |
 | **Gemma-4** (31B) | MLX | none | none in 0.5.0 (text only) | by size |
 | **Muse Glimmer 30B** | MLX | none | images | by size |
-| **GLM-5.3** | MLX | built-in MTP head | none | Mac Studio, 512 GB |
 | **DeepSeek V4.1 Flash** | MLX oQ4e (`DeepSeek-V4.1-Flash-1017-oQ4e-mtp`) | none | none | Mac Studio, 512 GB |
-| **GLM-5.3-Flash** | MLX oQ4e / 4-bit | none | none | Mac Studio, 256 GB |
-| **Hy4-flash** | MLX 4-bit | none | none | Mac Studio, 256 GB |
 
 Any checkpoint of a supported family starts by path (`run.sh start --model /path/to/checkpoint`); the named starts
 (`27b`, `27b-8bit`, `flash-next`, ...) also find the weights for you in `~/models`, the Hugging Face cache or LM Studio
 (see [RUN.md](RUN.md)). GPUs: M5 / M6 class (with GPU neural accelerators) are the primary target; M1 to M4 GPUs run a
 separate, lighter-tested path (see [MACHINES.md](MACHINES.md)).
 
-DeepSeek V4.1 Flash, GLM-5.3-Flash and Hy4-flash run on their own engine servers, which `run.sh start --model <dir>`
-picks from the checkpoint's `model_type`. They are Mac Studio-class (a start on a smaller Mac is refused;
-`--over-budget` overrides) and start with conservative defaults (DeepSeek 8 agents x 128k, GLM-5.3-Flash 4 x 20k,
-Hy4-flash 4 x 128k; `--agents` / `--context` change them). No SSD tier and no separate drafter for these three.
+DeepSeek V4.1 Flash runs on its own engine server, which `run.sh start --model <dir>` picks from the checkpoint's
+`model_type`. It is Mac Studio-class (a start on a smaller Mac is refused; `--over-budget` overrides) and starts with
+conservative defaults (8 agents x 128k; `--agents` / `--context` change them). No SSD tier and no separate drafter.
 DeepSeek's first start computes its Engram hashing tables from the tokenizer (cached in `~/Library/Caches/inferd`), and
 a checkpoint without a chat template is served with the official DeepSeek-V4.1-Flash-1017 chat template (from the
 `deepseek-ai` release, MIT), shipped in `frontend/templates/`.
+
+### Removed after 0.7.2
+
+These models were served up to [v0.7.2](https://github.com/Incept5-AI/inferd/releases/tag/v0.7.2) and are no longer
+supported on `main`. A start of one of their checkpoints is refused with a pointer to that release; use it (or the git
+tag named in the message) if you need them.
+
+| Model | Last release | Git tag |
+|---|---|---|
+| **GLM-5.3** (`glm_moe_dsa`) | 0.7.2 | `last-with-glm53` |
+| **GLM-5.3-Flash** (`glm5_next`) | 0.7.2 | `last-with-glm53` |
+| **Hy4-flash** (`hy_v4_flash`) | 0.7.2 | `last-with-hy4` |
+| **Qwen3.5 small dense builds** (0.8B, 2B, 4B, 9B) | 0.7.2 | `last-with-qwen35-small` |
+
+The Qwen3.5 model class itself stays: it is Qwen3.8-27B's engine. Only the small sizes are refused.
 
 ## DGX Spark (CUDA, GB10)
 

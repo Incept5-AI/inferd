@@ -13,6 +13,14 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 
 ## [Unreleased]
 
+### Removed
+- **GLM-5.3, GLM-5.3-Flash, Hy4-flash and the small Qwen3.5 dense builds (0.8B, 2B, 4B, 9B).** v0.7.2 is the last
+  release that serves them (git tags `last-with-glm53`, `last-with-hy4`, `last-with-qwen35-small`). Their engine
+  servers (`glm5f_server`, `hy4_server`), test tools, kernels, gate references and 121 settings are gone from `main`;
+  a start of one of their checkpoints is refused with a message naming v0.7.2. The Qwen3.5 model class stays (it is
+  Qwen3.8-27B's engine), and every kept model's replies are byte-identical to 0.7.2 (docs/MODELS.md, "Removed after
+  0.7.2"). The served names `qwen3.5-9b` / `-4b` / `-2b` / `-0.8b` are gone too.
+
 ## [0.7.2] - 2026-12-07
 
 DeepSeek V4.1 Flash on two DGX Sparks drafts with its own DSpark head and keeps prompt snapshots on disk, with

@@ -85,8 +85,8 @@ inferd's own endpoints (`/v1/contexts`, `/v1/sessions`, `/v1/cache`) are in [CON
 | unknown fields | ignored, as vLLM |
 
 **Every engine honours the same set.** The logits processing above and `logprobs` are one implementation
-(`src/core/logits_proc.h`) shared by the core engine (Qwen3.x incl. Flash-Next, GLM-5.3) and the model servers of
-GLM-5.3-Flash, DeepSeek V4.1, Hy4 and Inkling; an engine that cannot honour a field answers 400, never ignores it.
+(`src/core/logits_proc.h`) shared by the core engine (Qwen3.x incl. Flash-Next, Qwen4-35B-A3B) and the model servers of
+DeepSeek V4.1 and Inkling; an engine that cannot honour a field answers 400, never ignores it.
 Before 25 Nov the GLM-5.3-Flash, DeepSeek and Hy4 servers silently ignored all of them, and the DeepSeek server
 ignored `json_schema` (structured output came back unconstrained).
 
@@ -96,7 +96,7 @@ distribution with state the GPU's speculative sampler cannot see inside a block,
 (with a value that changes something) decodes one token per step on the engine's host sampler, never speculated: for
 one stream that is roughly the plain-decode speed (no drafter gain). Other requests are unaffected (`src/core/scheduler.h`,
 `Request::processed`). `logprobs` keeps speculation on the core engine; it switches off token-tree verification for
-that request (chains only) and costs a host pass over the vocabulary per token. On the GLM-5.3-Flash, DeepSeek and
+that request (chains only) and costs a host pass over the vocabulary per token. On the DeepSeek and
 Inkling servers a `logprobs` request also takes the host path (no GPU picks, pipelining or drafts for it).
 
 ## Response shape

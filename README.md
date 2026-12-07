@@ -25,8 +25,8 @@ contexts that do not fit in memory, and an API that lets the agent framework dec
 
 | Machine | Price | Models |
 |---|---|---|
-| Mac Studio M5 Ultra, 512 GB | from $22,299 | Runs every model here, including DeepSeek V4.1 Flash and GLM-5.3, which need 512 GB. |
-| Mac Studio M5 Ultra, 256 GB | from $9,499 | Runs Qwen3.8-Flash-Next, Qwen4-35B-A3B, Qwen3.8-27B and Qwen3.6-35B-A3B; GLM-5.3-Flash and Hy4-flash fit too. |
+| Mac Studio M5 Ultra, 512 GB | from $22,299 | Runs every model here, including DeepSeek V4.1 Flash, which needs 512 GB. |
+| Mac Studio M5 Ultra, 256 GB | from $9,499 | Runs Qwen3.8-Flash-Next, Qwen4-35B-A3B, Qwen3.8-27B and Qwen3.6-35B-A3B. |
 | Mac mini M5 Pro, 64 GB | from $2,899 | Runs Qwen3.8-27B, the Qwen4-35B-A3B and Qwen3.6-35B-A3B mixture-of-experts models and Inkling 2 Mini. |
 | Mac mini M6, 32 GB | from $1,299 | Runs Qwen4-35B-A3B (Unsloth's UD-IQ4_XS at 4 bits: 8 agents on 8k, or 2 on 64k, text and images), Qwen3.8-27B with its drafter and Inkling 2 Mini. Flash-Next does not fit on a mini. |
 | NVIDIA DGX Spark, 128 GB | | Runs Qwen3.8-Flash-Next, Qwen4-35B-A3B, Qwen3.6-35B-A3B, Qwen3.8-27B and Inkling 2 Mini. |
@@ -395,8 +395,9 @@ Most people already have models on disk. inferd looks for them first and loads t
 
 - **What loads as it is:** any MLX folder of a supported model (4- to 8-bit or bf16), such as LM Studio's
   `~/.lmstudio/models/<org>/<name>` or a Hugging Face cache snapshot,
-  `~/.cache/huggingface/hub/models--<org>--<name>/snapshots/<rev>`. The engine is picked from the checkpoint (Inkling,
-  DeepSeek, GLM-5.3-Flash and Hy4-flash have their own).
+  `~/.cache/huggingface/hub/models--<org>--<name>/snapshots/<rev>`. The engine is picked from the checkpoint (Inkling
+  and DeepSeek have their own). GLM-5.3, GLM-5.3-Flash, Hy4-flash and the small Qwen3.5 builds were removed after
+  0.7.2, the last release that serves them ([docs/MODELS.md](docs/MODELS.md)).
 - **Hugging Face bf16 releases** of Qwen3.5, 3.6 and 3.8 load directly too; add `--quant a8` or `a4` to make them 8- or
   4-bit while loading (lossy, and your choice). A load that would take over about 30 s writes a conversion cache,
   `.inferd-cache`, beside the model folder, so the next start reads it directly.
@@ -560,7 +561,7 @@ the Spark.
 | Qwen3.8-Flash-Next, 64 / 160 agents on 16k contexts, total tok/s (fast; exact at 64: 1,508) | 1,560 / 1,750 |
 | Qwen3.6-35B-A3B (mixture of experts), 64 agents on 16k contexts, total tok/s (exact, 26 November build) | 1,320 |
 | 512 GB Studio: DeepSeek V4.1 Flash, 8 / 16 agents on 16k (exact, 24 November build) | 140 / 155 |
-| 512 GB Studio: GLM-5.3-Flash / Hy4-flash, 16 agents on 16k (exact, 22–25 November builds) | 154 / 130 |
+| 512 GB Studio: GLM-5.3-Flash / Hy4-flash, 16 agents on 16k (exact, 22–25 November builds; both removed after 0.7.2) | 154 / 130 |
 
 Models: Qwen3.8-Flash-Next, MLX oQ4e 4-bit (Jundot) + MTP drafts; Qwen3.6-35B-A3B, MLX 4-bit (mlx-community) + DFlash2
 drafter. Flash-Next: mean of 3 runs per point; under exact (bf16 KV cache, half the tokens) 160 agents x 16k do not fit

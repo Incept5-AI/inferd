@@ -12,7 +12,7 @@
 
 | Option | Meaning |
 |---|---|
-| `--model NAME\|DIR` | `27b`, `27b-8bit`, `flash-next`, or any checkpoint directory (the engine server is chosen from the checkpoint: Inkling, DeepSeek V4.1, GLM-5.3-Flash and Hy4-flash have their own). Or a llama.cpp GGUF file (`qwen35` architecture, text only; recognised by its contents, so an Ollama blob works too; [LOADING.md](LOADING.md#serving-a-gguf-file-on-a-mac)) |
+| `--model NAME\|DIR` | `27b`, `27b-8bit`, `flash-next`, or any checkpoint directory (the engine server is chosen from the checkpoint: Inkling and DeepSeek V4.1 have their own; GLM-5.3, GLM-5.3-Flash, Hy4-flash and the small Qwen3.5 builds are refused since their removal after 0.7.2). Or a llama.cpp GGUF file (`qwen35` architecture, text only; recognised by its contents, so an Ollama blob works too; [LOADING.md](LOADING.md#serving-a-gguf-file-on-a-mac)) |
 | `--tokenizer DIR` | a GGUF start only: take the tokenizer, chat template and stop tokens from this Hugging Face folder instead of the GGUF |
 | `--draft DIR\|NAME\|none` | drafter: for the 27B found with the named start; `q4-dflash` is RadixArk's DFlash2 drafter for Qwen4-35B-A3B (0.7.1). See [Choosing a drafter for Qwen4](#choosing-a-drafter-for-qwen4) |
 | `--port N` | HTTP port (8300) |

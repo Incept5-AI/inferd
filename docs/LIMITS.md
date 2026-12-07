@@ -21,8 +21,9 @@
   gate on two external testers' macOS 26 Macs (docs/MACHINES.md). The GPU kernels are built and verified with macOS 27's
   Metal toolchain, and the M5 / M6 neural-accelerator paths have never been checked on macOS 26: a source build there
   should run, but treat its speed and results as unverified and report problems.
-- Flash-Next, GLM-5.3-Flash and Hy4-flash need a 256 GB Mac Studio; GLM-5.3 and DeepSeek V4.1 Flash a 512 GB one.
-  DeepSeek V4.1, GLM-5.3-Flash and Hy4-flash have no SSD tier and no drafter on the Mac in this release.
+- Flash-Next needs a 256 GB Mac Studio; DeepSeek V4.1 Flash a 512 GB one. DeepSeek V4.1 has no SSD tier and no
+  drafter on the Mac in this release. GLM-5.3, GLM-5.3-Flash, Hy4-flash and the small Qwen3.5 builds were removed
+  after 0.7.2 ([MODELS.md](MODELS.md)).
 - Images on Macs up to 64 GB: vision is on by default and reserves ~1 GiB for the encoder; a text-only fleet on a 32 GB Mac
   can start with `VISION=0` to get that memory back as KV.
 - GGUF: the llama.cpp `qwen35` architecture (Qwen3.5 / 3.6 / 3.8 dense) only; served at bf16 or re-quantised with

@@ -227,14 +227,14 @@ The full comparison is in [docs/RESULTS.md](../docs/RESULTS.md).
   (up to `SPILL_GIB`, 64–96 GiB under `run.sh start`) in `~/Library/Caches/inferd/spill-<port>` or `SPILL_DIR`.
   `./run.sh clean [port]` deletes that port's tier (`<dir>/inferd-spill` and its lock, in the directory the last start
   used) and refuses while a server runs on the port.
-- Elastic KV (`ELASTIC_KV`) is for the Qwen3.8 / 3.5 / 3.6 server (`inferd`) only; the GLM, DeepSeek, Hy4 and
+- Elastic KV (`ELASTIC_KV`) is for the Qwen3.8 / 3.5 / 3.6 server (`inferd`) only; the DeepSeek and
   Inkling servers keep fixed pools. A model without an SSD tier (Flash-Next) recomputes the prefixes it gave back.
 
 ## Tuning knobs (environment)
 
 Every knob is registered in `src/core/config.h` with its class (correctness, ops, perf, debug, experiment, tool), its
 kind when it changes outputs (exact, approx, drafter-only, model-defined), its default or default rule, its range and a
-one-line doc. `inferd ... --print-config` (also `decode_test`, `spec_test`, `ds_server`, `glm5f_server`) prints every
+one-line doc. `inferd ... --print-config` (also `decode_test`, `spec_test`, `ds_server`) prints every
 knob as that run resolved it, with a correctness hash, then exits; inferd prints after its warm-up, the test tools after
 their run. An unknown knob-like name in the environment (`DRAFT_BLOK=8`) and a value that does not parse cleanly
 (`W4A8_MAX=64k`, read as 64 as before) get a start-up warning.
@@ -262,8 +262,6 @@ acceptable for the throughput (Studio 8k agent fleet: see results/q27fleet-2026-
 | `MOE_QA8=1` | int8 activations for routed experts (needs QA8 on) | 35B dKL +0.0004–0.0019, not significant | part of the 35B's +28–37% prefill |
 | `PF8=1` (`-1`: the old room rule) | rotated int8 prefill GEMM with int8 weight copies | 9B 8-bit fails D10 (×3.3) | 9B 8-bit prefill +53–65% (M5 Pro) |
 | `ANE_UNITS=N` (`-1`: the old machine rule) | FFN units on the Neural Engine during prefill (fp16, rotated W8A8) | 27B on M4 Pro: none detectable vs mlx_lm | 27B prefill +65–71% (M4 Pro) |
-| `GLM_A8=1` | GLM-5.3: W4A8, QA8, QA8G | significant at v8 / c256 (inside the band) | B=16 decode +15% |
-| `G5_QA8=1` | GLM-5.3-Flash int8-activation GEMMs | not separable from run-to-run noise before 21 Nov | prefill +19–25% (with its default attention) |
 | `DS_A8=256 DS_A8D=256` | DeepSeek V4.1 int8 experts / down projections | level with exact on 7 positions (one prompt) | served prefill +11–13% |
 
 `KV8` (1 in `fast`, 0 in `exact`), `KV4` (4-bit KV, opt-in, 0: twice the tokens of 8-bit KV at a measured accuracy cost, see above),
