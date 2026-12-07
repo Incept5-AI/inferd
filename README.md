@@ -127,8 +127,11 @@ model families removed; the source tree reorganised.**
   notes said they were; the docs are corrected, the engine is unchanged). The vision tower occasionally fails to load
   at start; image requests then return 503 until the load is retried (`VISION_RETRY_S`, 300 s), so send one image
   request after a restart ([CHANGELOG](CHANGELOG.md)).
-- **Qwen's updated MTP head for Qwen4-35B-A3B (7 December):** the engine reads the head from the checkpoint, so the
-  three changed shards are the whole update ([docs/SPARK.md](docs/SPARK.md#qwens-updated-mtp-head-for-qwen4-35b-a3b)).
+- **Qwen's updated MTP head for Qwen4-35B-A3B (7 December):** on a DGX Spark the engine reads the head from Qwen's
+  FP8 checkpoint as it is, so the three changed shards are the whole update: one stream 56.1 -> 62.9 tok/s, agent
+  turns on 4k contexts 61.0 -> 75.8 at 1 agent and 334.5 -> 360.7 at 16 (`exact`, measured on 0.7.2, 3 runs each).
+  On a Mac also remove the model's conversion cache entry
+  ([docs/SPARK.md](docs/SPARK.md#qwens-updated-mtp-head-for-qwen4-35b-a3b)).
 
 ## What's new in 0.7.2
 

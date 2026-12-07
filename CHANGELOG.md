@@ -106,6 +106,11 @@ except Qwen4-35B-A3B with the n-gram table on the SSD (32 GB Macs by default), w
   front end then answers image requests with 503 and does not retry the load for `VISION_RETRY_S` (300 s by default);
   text requests are unaffected. Workaround: after a restart send one image request; if it fails, wait for the retry
   window and send it again, or start with a smaller `VISION_RETRY_S` (e.g. 30).
+- Mac, conversion cache: a model file replaced or patched in place (for example the first part of a Qwen4-35B-A3B
+  GGUF with Qwen's updated MTP head of 7 December) is still served from the existing cache entry, because the cache
+  does not look at the weights' contents. Remove that model's entry under `.inferd-cache` beside the model folder
+  after changing a file (docs/SPARK.md, "Qwen's updated MTP head for Qwen4-35B-A3B"). To be fixed: the cache key
+  should include the source file's identity.
 
 ## [0.7.2] - 2026-12-07
 

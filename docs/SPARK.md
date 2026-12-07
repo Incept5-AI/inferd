@@ -87,9 +87,22 @@ On 7 December 2026 Qwen replaced the MTP (draft) head in `Qwen/Qwen4-35B-A3B-FP8
   `INFERD_CACHE` to convert again from the new files. `MODEL=q4n` reads RadixArk's NVFP4 checkpoint, which carries the
   older head as of this release.
 - **Mac:** the head is read from the checkpoint too (Qwen's folders and Unsloth's GGUFs, whose first part was updated
-  the same day). The conversion cache is keyed by file names, sizes and headers, which the update leaves unchanged, so
-  remove the checkpoint's `.inferd-cache` entry once (or keep the new files under another folder) to have the new
-  head converted.
+  the same day), but through the conversion cache, which does not look at the weights' contents: a file replaced or
+  patched in place is served from the existing cache entry, with the head that entry was converted with (the log says
+  "conversion cache hit"; measured with a GGUF). After replacing or patching the GGUF's first part, remove that
+  model's entry under `.inferd-cache` beside the model folder, so the next start converts again.
+
+Measured on release 0.7.2, old head against new, 3 runs per figure on a fresh server each:
+
+| Qwen's FP8 on one DGX Spark, `exact`, MTP drafting | old head | new head |
+|---|--:|--:|
+| one stream, 13 prompts, greedy, tok/s | 56.1 | 62.9 |
+| tokens per drafting cycle, same runs | 2.36 | 2.79 |
+| agent turns on 4k contexts, 1 / 4 / 16 agents, tok/s | 61.0 / 152.5 / 334.5 | 75.8 / 176.1 / 360.7 |
+
+Plain (undrafted) replies are unchanged. On a Mac mini M5 Pro one stream goes from 90.3 to 106.4 tok/s; on the Mac's
+`bench/quick64.py` runs the head makes no measurable difference (their later rounds are carried by context-copy
+drafts).
 
 Images are on by default (`VISION=0` turns them off) with Qwen's folders and with a GGUF + mmproj; the vision tower runs in the front end. All read the
 tokenizer and chat template from `tokenizer-compat/` (or the GGUF), copied to `data/q4fe` at start. Reasoning efforts follow
