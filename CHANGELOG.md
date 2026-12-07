@@ -19,6 +19,16 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
   the first divergence (docs/TESTING.md §2.2). It ships in the release tarball with the other gate tools.
 
 ### Fixed
+- Mac, Qwen4-35B-A3B folders that keep Qwen's Python tokenizer and nothing else (`tokenization_qwen4.py` and
+  `tiktoken.model` at the root, `auto_map` in `tokenizer_config.json`, no `tokenizer.json`, no `tokenizer-compat/`, no
+  chat template; e.g. `mlx-community/Qwen4-35B-A3B-oQ4e-mtp`): the front end could not load a tokenizer without
+  `trust_remote_code`, which inferd never sets, so the server did not start, and a front end patched to trust the
+  folder's code for text still answered image requests with HTTP 400 (#30). The front end now builds the tokenizer
+  from the folder's data files (`frontend/tokview.py`: `tiktoken.model` and the added tokens of
+  `tokenizer_config.json`), for text and for images, and serves Qwen's own chat template, pinned in the repository
+  (`frontend/templates/qwen4-35b-a3b.jinja`), when the folder has none. No Python file of a model folder is imported
+  or run. The built vocabulary and settings equal Qwen's `tokenizer-compat/tokenizer.json`. Folders with a
+  `tokenizer.json` or a `tokenizer-compat/` load exactly as before.
 - Mac front end: requests with images made the front end's memory grow and not come back (#24). A request's image
   rows were held as the joined bytes, their base64 text, the JSON line and its encoded copy, and the base64 text
   stayed for as long as the request ran: 17 KB per image token and in-flight request at hidden size 2,560 (2.7 GiB for

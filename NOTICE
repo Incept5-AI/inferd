@@ -53,3 +53,6 @@ used at build time) and NCCL 2.30.7 (BSD 3-Clause License; libnccl.so.2 and its 
 backends/metal/frontend/templates/deepseek-v4.1-flash.jinja (the chat template run.sh serves for DeepSeek V4.1 Flash checkpoints
 that ship none) is the official chat_template.jinja of deepseek-ai/DeepSeek-V4.1-Flash-1017 (Copyright (c) 2023
 DeepSeek, MIT License), unmodified (sha256 95b7033a693b321ceaefb6f89ad07d1e0cf2b095305711f934a4ac649456739d).
+backends/metal/frontend/templates/qwen4-35b-a3b.jinja (the chat template the front end serves for Qwen4-35B-A3B folders that
+ship none as data) is tokenizer-compat/chat_template.jinja of Qwen/Qwen4-35B-A3B (Copyright 2026 Alibaba Cloud, Apache
+License 2.0), unmodified (sha256 33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0).

@@ -18,6 +18,7 @@ from transformers import AutoProcessor
 from mlx_vlm.models.qwen3_5 import config as qcfg, language as qlang, vision as qvis
 
 import image_decode  # this directory (serve.py puts it on sys.path)
+import tokview
 from vision_feature_cache import CachedImage, VisionFeatureCache
 
 
@@ -225,32 +226,9 @@ def _qwen_tower(model_dir, raw):
 
 
 def _processor_dir(model_dir):
-    """A folder AutoProcessor can load without remote code. Qwen's own Qwen4 folders point their preprocessor configs at
-    processing_qwen4.Qwen4VLProcessor (auto_map, tiktoken tokenizer) and keep the Hugging Face tokenizer in
-    tokenizer-compat/; an mlx-lm conversion of the same folder drops processor_class / auto_map and copies those
-    tokenizer files, and so does this view (in a temporary folder, removed at exit)."""
-    pc = os.path.join(model_dir, "preprocessor_config.json")
-    try:
-        if "auto_map" not in json.load(open(pc)):
-            return model_dir
-    except (OSError, ValueError):
-        return model_dir
-    view = tempfile.mkdtemp(prefix="inferd-proc-")
-    import atexit
-    atexit.register(shutil.rmtree, view, True)
-    for f in ("preprocessor_config.json", "video_preprocessor_config.json"):
-        if os.path.isfile(os.path.join(model_dir, f)):
-            d = json.load(open(os.path.join(model_dir, f)))
-            d.pop("auto_map", None)
-            d.pop("processor_class", None)
-            json.dump(d, open(os.path.join(view, f), "w"), indent=2)
-    tok = os.path.join(model_dir, "tokenizer-compat")
-    tok = tok if os.path.isdir(tok) else model_dir
-    for f in ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja", "vocab.json", "merges.txt"):
-        if os.path.isfile(os.path.join(tok, f)):
-            shutil.copy(os.path.join(tok, f), view)
-    shutil.copy(os.path.join(model_dir, "config.json"), view)
-    return view
+    """A folder AutoProcessor can load without remote code (tokview.processor_dir: the preprocessor configs without
+    auto_map / processor_class, plus a tokenizer that loads from data files)."""
+    return tokview.processor_dir(model_dir)
 
 
 def _load_processor(pdir):

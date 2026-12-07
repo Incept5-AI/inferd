@@ -42,6 +42,7 @@ jobs:
           python test_stream.py
           python test_image_decode.py
           python test_vllm_compat.py
+          python test_tokview.py
           # no model needed (test_gen_ids / test_gen_snap skip their tokenizer cases without one)
           python test_served_name.py
           python test_template.py

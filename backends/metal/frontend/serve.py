@@ -263,14 +263,20 @@ class LIM:  # service-wide budgets (Codex review R02, R12), all checked before t
     sessions = _env_num("INFERD_MAX_SESSIONS", 4096, 1, 1 << 24)
     session_ttl = _env_num("INFERD_SESSION_TTL", 0.0, 0.0, 1e9, float)
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # run with -I (run.sh): our own tokview.py
+import tokview  # noqa: E402
+
+
 def _tokenizer_dir(model):
     """Qwen's own Qwen4 releases (Qwen/Qwen4-35B-A3B, -FP8) keep a tiktoken tokenizer at the root with no chat template;
     the Hugging Face tokenizer and chat_template.jinja are in tokenizer-compat/ (an mlx conversion copies those to the
-    root). A directory with its own tokenizer.json is used as it is."""
-    compat = os.path.join(model, "tokenizer-compat")
-    if not os.path.isfile(os.path.join(model, "tokenizer.json")) and os.path.isfile(os.path.join(compat, "tokenizer.json")):
-        return compat
-    return model
+    root). A directory with its own tokenizer.json is used as it is. A conversion that kept only the root files (the
+    Python tokenizer and tiktoken.model) gets a tokenizer built from those data files (tokview.py): the folder's code is
+    never run."""
+    try:
+        return tokview.tokenizer_dir(model)
+    except tokview.Refused as e:
+        sys.exit(f"serve: {e}")
 
 
 tok = AutoTokenizer.from_pretrained(_tokenizer_dir(args.model))

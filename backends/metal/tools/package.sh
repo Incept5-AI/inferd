@@ -59,7 +59,7 @@ cp -p tools/models.zsh tools/release_gate.sh tools/ref_logits.py tools/tie_check
 mkdir -p $D/gate/refs && cp -p gate/*.py gate/README.md $D/gate/ && cp -p gate/refs/*.py gate/refs/*.md $D/gate/refs/
 for b in qdump inv_dump spec_gtest; do [[ -x build/$b ]] && cp -p build/$b $D/build/; done
 mkdir -p $D/tools/corpus && cp -p ../../docs/ARCHITECTURE.md ../../docs/RESULTS.md ../../docs/EXPERIMENTS.md $D/tools/corpus/  # ref_logits.py's long prompts
-cp -p frontend/serve.py frontend/structured.py frontend/vision.py frontend/vision_feature_cache.py frontend/image_decode.py frontend/gguf_view.py $D/frontend/  # gguf_view: run.sh, a GGUF start (0.5.1)
+cp -p frontend/serve.py frontend/structured.py frontend/vision.py frontend/vision_feature_cache.py frontend/image_decode.py frontend/gguf_view.py frontend/tokview.py $D/frontend/  # gguf_view: run.sh, a GGUF start (0.5.1)
 cp -p frontend/test_hardening.py frontend/test_structured.py frontend/test_tools.py frontend/test_stream.py \
   frontend/test_image_decode.py frontend/test_vision.py frontend/test_served_name.py frontend/test_template.py \
   frontend/test_gguf_view.py frontend/test_vision_feature_cache.py frontend/test_vision_source_cache.py $D/frontend/  # run by release_gate.sh
@@ -113,7 +113,7 @@ EOF
 chmod 755 $D/run.sh $D/install.sh $D/tools/release_gate.sh
 
 # Self-containment: every file run.sh, install.sh and the gate use is present; no sources slipped in
-for f in build/inferd build/ink_server build/ds_server build/load_plan build/core.metallib build/inkling.metallib tools/ds_engram_tables.py tools/qwen4_ple_multipliers.py frontend/templates/deepseek-v4.1-flash.jinja build/BUILD-INFO run.sh install.sh requirements.txt tools/models.zsh \
+for f in build/inferd build/ink_server build/ds_server build/load_plan build/core.metallib build/inkling.metallib tools/ds_engram_tables.py tools/qwen4_ple_multipliers.py frontend/templates/deepseek-v4.1-flash.jinja frontend/templates/qwen4-35b-a3b.jinja frontend/tokview.py build/BUILD-INFO run.sh install.sh requirements.txt tools/models.zsh \
          tools/release_gate.sh tools/ref_logits.py tools/tie_check.py gate/refs/ref_logits.py gate/refs/tie_check.py gate/refs/lastref.py gate/gate.py tools/corpus/ARCHITECTURE.md tools/corpus/RESULTS.md tools/corpus/EXPERIMENTS.md frontend/serve.py frontend/structured.py frontend/vision.py frontend/vision_feature_cache.py frontend/image_decode.py frontend/gguf_view.py \
          LICENSE NOTICE README.md third_party/mlx/LICENSE; do
   [[ -f $D/$f ]] || die "staging is missing $f"
