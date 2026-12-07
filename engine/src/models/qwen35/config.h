@@ -120,8 +120,7 @@ struct Qwen35Config {
       qwen4_moe = mt.rfind("qwen4_moe", 0) == 0;    // Qwen4-35B-A3B (not Flash-Next): its MTP drafter's defaults
       // MTP=1 (or DRAFT=mtp): load the checkpoint's own MTP head (mtp.*) as a drafter; its KV is one more attention
       // layer's pool in every KV block, so the server's pool sizing (kv_block_bytes) must know before loading.
-      const char* dr = knob::raw(KN::DRAFT);
-      const bool want = (knob::on(KN::MTP)) || (dr && std::string(dr) == "mtp");
+      const bool want = knob::mtp_head_wanted();  // the conversion cache checks an entry against it (weights.h)
       if (want && c.has("mtp_num_hidden_layers") && c["mtp_num_hidden_layers"].i() > 0) mtp = 1;
       hc = c["hc_count"].i();
       hc_low = c["hc_lowrank"].i();
