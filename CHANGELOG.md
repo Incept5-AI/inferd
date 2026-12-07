@@ -13,6 +13,14 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 
 ## [Unreleased]
 
+### Breaking
+- Mac, Qwen4-35B-A3B: `QSA_IX` now applies to it (it was Flash-Next only), so on GPUs with neural accelerators the
+  server reads prompt chunks' sparse rows on the tensor units (`qsa_nx_g8`, the GQ 8 build of `qsa_nx`). Prefill output
+  bits change, as they did for Flash-Next; `QSA_IX=0` keeps the previous path (`attn_qsa`), and the test tools keep 0.
+  Decode and verify rows keep `attn_qsa`. Served, fresh prompts: 34k tokens 4.48 -> 3.91 s, 87k 12.3 -> 10.8 s,
+  188k 31.0 -> 27.8 s. Teacher-forced next tokens after a 90k-199k prefill agree with `QSA_IX=0` at 94-97%, mean NLL
+  -0.006 to -0.001 (docs/EXPERIMENTS.md §3, A21). Flash-Next is byte-identical.
+
 ## [0.7.2] - 2026-12-07
 
 DeepSeek V4.1 Flash on two DGX Sparks drafts with its own DSpark head and keeps prompt snapshots on disk, with
