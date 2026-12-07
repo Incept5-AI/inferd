@@ -1,0 +1,11 @@
+# Allow-list for tools/privacy_scan.py. One entry a line: `allow <regex>`, `skip <glob>` or `identity <email>`.
+# Keep it short and say why for each entry. Never allow a host name: describe the machine class instead
+# ("a Mac Studio M5 Ultra 256 GB", "a Mac mini M5 Pro", "a Mac mini M6 32 GB", "a DGX Spark").
+
+# The project's public contact address (SECURITY.md).
+allow \binfo@incept5\.com\b
+
+# Legacy raw benchmark archive (Nov 2026): directory names and driver scripts there name the test machines. The tree
+# scan skips it until the archive leaves this repository (plan: results move to the private results database). Lines a
+# commit adds under results/ are still scanned.
+skip results/*
