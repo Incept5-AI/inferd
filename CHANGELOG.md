@@ -31,6 +31,20 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
   byte-identical. Replies are not byte-identical where a step has 2 or more rows (every row now runs the one-row
   expressions; bf16 rounding); `ref_logits.py compare` passes before and after (docs/EXPERIMENTS.md §6, P27).
   `MOE_FOLD=1` restores the old path.
+- Mac, Flash-Next and Qwen4-35B-A3B: a step of 9-15 rows stays on the four-launch MoE (`MOE_V2` 15 on these targets,
+  was 8; `MOE_FOLD` 16, was 8), where every launch takes each row on its own threadgroups: the fold (`moe_gu2f`), the
+  per-row router (`moe_router16r`, which such a step always uses) and the down kernels. Such a step is three to five
+  streams of an MTP verify block or a longer context-copy chain. It went to the general path, which below
+  `MOE_SORT_MIN` routed rows runs one GEMV per (token, expert) row. Qwen4-35B-A3B (90k context): 9 rows 16.55 -> 14.97
+  ms, 12 rows 18.34 -> 16.63, 15 rows 20.18 -> 18.35. Flash-Next: 9 rows 29.04 -> 26.48, 12 rows 32.48 -> 29.46, 15
+  rows 33.25 -> 32.89. Steps of 8 rows or fewer and of 16 or more are unchanged (16 rows is the sorted route on both
+  sides; the per-row launches tie it on Qwen4-35B-A3B and lose 1% on Flash-Next, so `MOE_V2=16` is opt-in). Served with
+  the default knobs, three sessions at once, total tok/s: Qwen4-35B-A3B fresh code 436 -> 457 greedy and 424 -> 456
+  sampled, Flash-Next 282 -> 292 and 278 -> 306; one and two sessions are unchanged. With `MTP_K=2`, Qwen4-35B-A3B 3 /
+  4 / 5 sessions: 450 / 538 / 610 -> 480 / 568 / 651 greedy and 434 / 521 / 598 -> 469 / 557 / 628 sampled. Replies are
+  not byte-identical where a step has 9-15 rows (other kernels, bf16 rounding); against the mlx reference at every
+  position of 15 prompts the two paths are equally close (docs/EXPERIMENTS.md §6, P29). `MOE_V2=8` restores the old
+  path.
 
 ### Added
 - DGX Spark, DeepSeek V4.1 Flash (two Sparks): drafting with the checkpoint's own DSpark head (`run.sh <port> 1`; the
