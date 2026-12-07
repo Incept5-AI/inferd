@@ -660,6 +660,8 @@ constexpr double kBig = 1e18;
   X(SPEC_LENS, Tool, None, Str, 0, "", -kBig, kBig, "spec_test prompt lengths") \
   X(SPEC_OUT, Tool, None, Str, 0, "", -kBig, kBig, "spec_test output file") \
   X(SPEC_PROF, Tool, None, Present, 0, "", 0, 1, "spec_test cycle profile") \
+  X(Q4_BLOCK_CAP, Perf, DrafterOnly, Atoi, 8, "", 1, 16, "DFlash2 on Qwen4-35B-A3B: the most rows of a draft block (0.7.1 capped it at 8 for a verify bug found to be the PLE n-gram ids, q4-single 6 Dec)") \
+  X(PLE_IDS_STALE, Debug, None, Present, 0, "", 0, 1, "A/B only (wrong outputs): DFlash2 verify rows on Qwen4 keep the host's placeholder PLE n-gram ids, as 0.7.0 / 0.7.1 did") \
   X(SPEC_REF, Tool, None, Str, 0, "", -kBig, kBig, "spec_test reference outputs") \
   X(SPEC_STRICT, Tool, None, Flag, 0, "", 0, 1, "spec_test: fail on divergence") \
   X(SPEC_TRACE, Tool, None, Str, 0, "", -kBig, kBig, "spec_test trace file") \
@@ -1263,6 +1265,14 @@ inline void init(int& argc, char** argv, const char* program) {
     fflush(stdout);
     exit(0);
   }
+}
+
+// MTP=1 or DRAFT=mtp: the start loads the checkpoint's MTP head (mtp.*) as its drafter when the checkpoint has one.
+// The one decision for both the model config (models/qwen35/config.h) and the conversion cache (weights.h finish_conv),
+// so a cache entry is judged by the same rule that decides what the loader reads.
+inline bool mtp_head_wanted() {
+  const char* dr = raw(K::DRAFT);
+  return on(K::MTP) || (dr && std::string(dr) == "mtp");
 }
 
 }  // namespace knob

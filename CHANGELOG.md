@@ -22,6 +22,12 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
   other session counts are unchanged. Replies are not byte-identical where a step has 5-8 rows (other kernels, bf16
   rounding); `ref_logits.py compare` passes before and after (docs/EXPERIMENTS.md §6, P26). `MOE_V2=4 HC_V2=4` restores
   the old path.
+## [0.7.2] - 2026-12-07
+
+DeepSeek V4.1 Flash on two DGX Sparks drafts with its own DSpark head and keeps prompt snapshots on disk, with
+bit-identical speedups. On the Mac, correctness fixes for Qwen4-35B-A3B drafting: DFlash2's verify rows, the MTP head
+with the n-gram table on the SSD (drafting is now off there), and a conversion cache written without the MTP head.
+Default replies on Macs that keep the n-gram table in memory are byte-identical to 0.7.1.
 
 ### Added
 - DGX Spark, DeepSeek V4.1 Flash (two Sparks): drafting with the checkpoint's own DSpark head (`run.sh <port> 1`; the
@@ -34,6 +40,27 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 - DGX Spark, DeepSeek V4.1 Flash, bit-identical speedups (replies unchanged): split-key exact attention (`DS_ATTN_X`),
   CUDA graphs for plain decode steps (`DS_GRAPH`), staged loads for long dense GEMVs (`DS_X3_STG_DENSE`) and a tiled
   router / indexer GEMV for prompt chunks (`DS_GEMV_TILE`). Each can be turned off with `=0`.
+
+### Fixed
+- Mac, Qwen4-35B-A3B from Qwen's folders or GGUFs: a start that drafts with the MTP head (the default) died with
+  "MTP: no mtp.* tensors in the checkpoint" when the conversion cache entry it found had been written by a start or
+  tool without the head (e.g. `qdump`). Such an entry is now converted again with the head; starts with `MTP=0` read
+  it as before.
+- Mac, Qwen4-35B-A3B with RadixArk's DFlash2 drafter (`--draft q4-dflash`, opt-in since 0.7.1): verify rows 2-8 used
+  n-gram (PLE) ids hashed from placeholder tokens, because the drafts are written on the GPU after the ids are taken.
+  That could commit a token well below the target's choice (one test prompt: 20 logits below). The ids are now
+  recomputed once the drafts are in place, as the MTP head already did; every remaining drafted divergence is a
+  near-tie, also at blocks of 12-16 rows, which the new `Q4_BLOCK_CAP` (default 8) allows. `PLE_IDS_STALE=1`
+  restores the old behaviour for comparisons. Speed is unchanged.
+- Mac, Qwen4-35B-A3B with the n-gram table on the SSD (`PLE_SSD`, on by default when the table exceeds a quarter of
+  RAM, e.g. 32 GB Macs): the MTP head's verify rows read placeholder n-gram embeddings, so drafted replies could differ
+  from plain ones by more than a near-tie. Drafting (MTP head and DFlash2) is now off when the table is on the SSD, and
+  replies equal `MTP=0`; drafting returns there once the rows are gathered from the corrected ids. Macs that keep the
+  table in memory are unaffected: their default replies are byte-identical to 0.7.1.
+- Mac: the release tarball now includes `tools/qwen4_ple_multipliers.py`, which `run.sh` asks for when an
+  mlx-community Qwen4 folder lacks the n-gram multipliers.
+- DGX Spark, Qwen4: `VISION=0` after a start with vision left the image links in place, so the server accepted images
+  it could not read. Every q4/q4n start now clears them; an image to a text-only start gets HTTP 400.
 
 ## [0.7.1] - 2026-12-06
 

@@ -2,6 +2,7 @@
 // 01-model-runtime.md §2.3 and §7.2, PLAN.md §2), and the model interface itself (Model; P15: a step records into an
 // ops::StepRecorder, src/core/backend.h). Plain C++: no Metal or backend headers.
 #pragma once
+#include <array>
 #include <cstddef>
 #include <functional>
 #include <string>
@@ -132,6 +133,14 @@ struct Model : core::CacheView {
   // record the forward pass (and the verify head), then read the outputs once the step has completed.
   virtual int set_batch(const core::StepHost& h) = 0;
   virtual void set_tree(int b, int pos0, const Tree& t) = 0;
+  // Block drafters (DFlash2) write their drafts into the verify rows on the GPU, after set_batch: the model redoes here,
+  // in the same recorder, whatever its host side derived from the placeholder tokens (Qwen4: the PLE n-gram ids).
+  // h2[b] = {token at pos0 - 1, token at pos0 - 2} of step sequence b; maxn = the most rows of a sequence in the step.
+  virtual void drafts_written(ops::StepRecorder& r, const std::vector<std::array<int, 2>>& h2, int maxn) {
+    (void)r, (void)h2, (void)maxn;
+  }
+  // false: a block drafter's verify rows cannot be computed from GPU-written drafts here (Qwen4 with PLE_SSD)
+  virtual bool block_drafts_ok() const { return true; }
   virtual void encode_step(ops::StepRecorder& r, int T, int S) = 0;
   virtual core::StepResult result(int T, int S) const = 0;
   virtual StepHooks& hooks() = 0;
