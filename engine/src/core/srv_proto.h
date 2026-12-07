@@ -1,5 +1,5 @@
-// The engine socket protocol shared by the five servers (tools/server.mm, ds_server, glm5f_server, hy4_server,
-// ink_server): listening, line splitting, request lines (id, op, control ops, the common "gen" fields), token / stop /
+// The engine socket protocol shared by the servers (tools/server.mm, ds_server, glm5f_server, ink_server; hy4_server
+// until v0.7.2): listening, line splitting, request lines (id, op, control ops, the common "gen" fields), token / stop /
 // length decisions, and the token, done, cancelled and error event lines. Host-only (no Metal).
 //
 // Phase D slice 2, step S1 (results/server-loop-2026-11-28): one module, same bytes. Each per-model server reads its
@@ -437,7 +437,6 @@ struct Dialect {
                                // not an integer), unseeded requests lproc::default_seed(id): hy4 / ink / glm5f
   bool u64_id = false;         // ids printed unsigned (server.mm: an id is a uint64_t; ds prints them so too)
 };
-inline const Dialect kHy4{"hy4_server", false, true, false, 2, false, 256, true};
 inline const Dialect kInk{"ink_server", false, false, true, 1, true, 256, true};
 inline const Dialect kGlm5f{"glm5f_server", false, false, true, 1, true, 256, true};
 inline const Dialect kDs{"ds_server", true, false, false, 0, true, 16};

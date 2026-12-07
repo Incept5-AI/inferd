@@ -152,13 +152,6 @@ build/srvloop_test  # host-only: the shared request loop as a client sees it (st
 build/kvelastic_test > /dev/null  # host-only: elastic KV grows, gives back, never maps out a live block, same tokens as a fixed pool
 build/schedloop_test  # host-only: the real Scheduler under srv::serve gives 249ba8e's bytes, step for step (lockstep stub model)
 python3 tools/knob_lint.py  # host-only: every knob read through the registry; gate EXACT and docs/KNOBS.md current (Q1)
-# Hy4-flash (branch hy4flash): its own metallib (hy4 kernels + core's qmv4/8 + MLX's NAX qmm) and the test tool.
-# kernels/model/hy4.metal is built without fast math (exact by default: precise exp/rsqrt/sin/cos, no reassociation).
-xcrun metal -std=metal4.0 -O3 -fno-fast-math -I src -c kernels/model/hy4.metal -o build/hy4.air
-xcrun metal -std=metal4.0 -O3 "${EXACT[@]}" -c kernels/linear/qmv_multi.metal -o build/qmv_multi.air  # Hy4 decode qmv (exact build)
-xcrun metallib build/hy4.air build/qmv_multi.air build/moe_m1.air build/lmqa.air build/lmqa_nax.air build/core.air build/mlx_qmm.air build/mlx_qmm_sg.air build/moe.air build/mlx_gather.air build/omg_gather.air -o build/hy4.metallib
-clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framework IOKit -framework IOSurface tools/hy4_test.mm -o build/hy4_test
-clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framework IOKit -framework IOSurface tools/hy4_server.mm -o build/hy4_server  # Hy4 engine server (serve.py front end)
 # Inkling 2 Mini (branch inkling): its own metallib (inkling kernels, built without fast math, + MLX's NAX bf16 GEMM,
 # MLX's FP-quantized gathered kernels for the NVFP4 / MXFP8 experts and moe_sort / moe_gather) and the test tool.
 xcrun metal -std=metal4.0 -O3 -fno-fast-math -I src -c kernels/model/inkling.metal -o build/inkling.air

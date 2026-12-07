@@ -1,6 +1,6 @@
-// srvproto_test (host-only): the engine socket protocol of the five servers, as JSON lines, for a fixed corpus of
-// request lines and scripted tokens, one dialect each (inferd = tools/server.mm, hy4_server, ink_server, glm5f_server,
-// ds_server). No model, no GPU.
+// srvproto_test (host-only): the engine socket protocol of the servers, as JSON lines, for a fixed corpus of
+// request lines and scripted tokens, one dialect each (inferd = tools/server.mm, ink_server, glm5f_server, ds_server; the
+// hy4_server sections were removed with Hy4-flash after v0.7.2). No model, no GPU.
 //
 // tools/testdata/srvproto_golden.txt was recorded (srvloop 8c4b456, Phase D slice 2 S1 "before") from VERBATIM copies of
 // each server's request handling, token / stop / length, done and cancel code as of knobs 2ddc587. This test drives
@@ -330,7 +330,6 @@ int invariants(const std::vector<std::string>& lines) {
 int main(int argc, char** argv) {
   Out out;
   inferd_dialect(out);
-  { Impl h{srv::kHy4}; drive("hy4_server", h, out); }
   { Impl i{srv::kInk}; drive("ink_server", i, out); }
   { Impl g{srv::kGlm5f}; drive("glm5f_server", g, out); }
   { Impl d{srv::kDs}; drive("ds_server", d, out); }
@@ -338,7 +337,7 @@ int main(int argc, char** argv) {
      // exactly the oversized line with a tail id (2; the one with its id at the head only, 3, goes unanswered) and the
      // gens that overfill the inbox (7 and the op-less 9), and nothing else differs: every other line is the unbounded
      // run's, in order.
-    for (const srv::Dialect* d : {&srv::kHy4, &srv::kInk, &srv::kGlm5f, &srv::kDs}) {
+    for (const srv::Dialect* d : {&srv::kInk, &srv::kGlm5f, &srv::kDs}) {
       const auto un = bounds_run(*d, false), bo = bounds_run(*d, true);
       out(std::string("== bounds ") + d->name + " unbounded (before S8)");
       for (auto& l : un) out(l);
@@ -370,7 +369,7 @@ int main(int argc, char** argv) {
      // parse_gen admits reaches max_tokens (at_context_end, checked after each token, never ends it earlier) with its rows
      // inside the cache (p + max - 1 + reserve <= cap), and with max_tokens >= 2 one it refuses would have been cut short.
     int bad = 0, n = 0;
-    for (const srv::Dialect* d : {&srv::kHy4, &srv::kInk, &srv::kGlm5f, &srv::kDs})
+    for (const srv::Dialect* d : {&srv::kInk, &srv::kGlm5f, &srv::kDs})
       for (int reserve : {0, 3, 7})
         for (int cap : {16, 64})
           for (int p = 1; p <= cap; p++)
@@ -399,7 +398,7 @@ int main(int argc, char** argv) {
   {  // S3 fix 4: a request cancelled before admission is answered in every per-model dialect
     int answered = 0;
     for (auto& l : out.lines) answered += l.rfind("{\"id\":100,\"done\":\"cancelled\"", 0) == 0;
-    if (answered != 4) { fprintf(stderr, "srvproto_test: FAIL: a cancel before admission answered in %d of 4 dialects\n", answered); return 1; }
+    if (answered != 3) { fprintf(stderr, "srvproto_test: FAIL: a cancel before admission answered in %d of 3 dialects\n", answered); return 1; }
   }
   {  // S7: server.mm's dialect (kInferd): a line its reader refused, answered by srv::serve with error_line, is the
      // event_line server.mm wrote for it (Scheduler Event{reject_id, {}, true, reject, 0, 0, 0}), for any id and reason
@@ -436,6 +435,6 @@ int main(int argc, char** argv) {
     fprintf(stderr, "srvproto_test: FAIL: output differs from tools/testdata/srvproto_golden.txt (written to /tmp/srvproto_out.txt)\n");
     return 1;
   }
-  printf("srvproto_test: ok (%zu lines, five dialects)\n", out.lines.size());
+  printf("srvproto_test: ok (%zu lines, four dialects)\n", out.lines.size());
   return 0;
 }

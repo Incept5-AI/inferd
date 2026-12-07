@@ -510,30 +510,10 @@ constexpr double kBig = 1e18;
   X(DS_NO_PREFETCH, Perf, None, Present, 0, "", 0, 1, "DeepSeek server: no Engram prefetch of the next chunk") \
   X(G5_QA8_MIN, Perf, None, Atoi, 256, "", -kBig, kBig, "GLM-5.3-Flash QA8 from this many rows") \
   X(G5_KDA_DV, Perf, None, Atoi, 1, "", -kBig, kBig, "GLM-5.3-Flash KDA value split") \
-  X(HY_ENGRAM_PREFETCH, Perf, None, Flag, 1, "", 0, 1, "Hy4: Engram prefetch") \
-  X(HY_M1, Perf, None, Flag, 1, "", 0, 1, "Hy4: MoE of decode steps (<= 8 rows) on the decodek kernels (m1_logits / m1_route2 / m1_gu / m1_dn / m1_comb_hy4); 0 = the hy_xm chain") \
-  X(HY_HC_FUSE, Perf, None, Flag, 1, "", 0, 1, "Hy4: decode steps fuse hc_post into the next hc_pre's partials and the RMSNorm into its finish (bit-identical); 0 = separate launches") \
-  X(HY_QMVM, Perf, None, Flag, 1, "", 0, 1, "Hy4: decode linears (<= 8 rows) on qmvm (qdot.h rows; q_a / kv_a / gate in one launch); 0 = qmv4/8") \
-  X(HY_QMVM_SHAPE, Tool, None, Str, 0, "", -kBig, kBig, "Hy4: qmvm rows per simdgroup, simdgroups (\"2,4\")") \
-  X(HY_QMVM_MAX, Perf, None, Atoi, 64, "", 1, kBig, "Hy4: the largest step (rows) whose linears run on qmvm (a row's bits as at B = 1; 64 since hy4-scale L3d, was 8); larger steps: MLX's NAX qmm") \
-  X(HY_QMVM_YSPLIT, Perf, None, Atoi, 3, "", 1, kBig, "Hy4: from this many rows qmvm gives each group of HY_QMVM_MPS rows its own threadgroup row (same bits)") \
-  X(HY_QMVM_YSHAPE, Perf, None, Str, 0, "", -kBig, kBig, "Hy4: qmvm shape \"rps,nsg\" for split steps (>= HY_QMVM_YSPLIT rows; same bits); default 4,4; 0,0 = HY_QMVM_SHAPE") \
-  X(HY_QMVM_MPS, Perf, None, Atoi, 2, "", 1, 16, "Hy4: qmvm rows per pass over the weights (2, 4, 8 or 16; same bits)") \
-  X(HY_M1_MAX, Perf, None, Atoi, 64, "", 0, kBig, "Hy4: the largest step (rows) whose MoE runs on the m1 kernels (a row's bits as at B = 1); larger: router + GPU-sorted gathered qmm") \
-  X(HY_M1_SH, Perf, None, Atoi, 1, "", 1, 16, "Hy4: m1 shared expert, one slot per this many rows (1, 2, 4, 8, 16; same bits)") \
-  X(HY_MID_DEC, Correctness, Exact, Flag, 1, "", 0, 1, "Hy4: the 9 .. HY_QMVM_MAX / HY_M1_MAX row routes only for decode-shaped steps (every sequence <= 8 rows); a step with a longer piece of one sequence keeps the 8-row limit (0: by the step's rows alone)") \
-  X(HY_PF_SEQ, Correctness, Exact, Flag, 1, "", 0, 1, "Hy4: prefill-sized attention (HY_PF_C chunks, absorb GEMMs) by the step's largest rows of ONE sequence, so decode steps of any B keep the decode kernels and a row's bits as at B = 1 (0: by the step's total rows)") \
-  X(HY_PF_MIN, Correctness, Exact, Atoi, 16, "", 1, kBig, "Hy4: steps of at least this many rows attend in HY_PF_C chunks (prefill rows get other bits than decode rows)") \
-  X(HY_QABS4, Perf, None, Flag, 1, "", 0, 1, "Hy4: decode q absorb with the nope reduction split over 4 thread groups (hy_q_absorb4); 0 = hy_q_absorb2") \
-  X(HY_ABS_MM, Perf, None, Atoi, 16, "", 0, kBig, "Hy4: q absorb / v un-absorb + gate as tiled fp32 GEMMs per head from this many rows (0 = the per-row kernels)") \
-  X(HY_IDX_F32, Correctness, None, Flag, 0, "", 0, 1, "Hy4: indexer q projection / head weights / token keys kept in fp32 (the reference's precision; test arm)") \
-  X(HY_RLOG_MM, Perf, None, Atoi, 16, "", 0, kBig, "Hy4: router logits as a tiled fp32 GEMM from this many rows (0 = hy_rlog per-row dots)") \
-  X(HY_PF_C, Correctness, Exact, Atoi, 256, "", 0, 256, "Hy4: prefill-sized steps (>= 16 rows) attend in chunks of this many keys (multiple of 16; 0 = the decode chunk 32 / 64). Prefill rows get other bits than decode rows; fp32 class unchanged") \
   X(LMQA_PF_MIN, Correctness, Exact, Atoi, 1 << 30, "", 1, 1 << 30, "LatentMqaDecode: rows from which LMQA_PF_C / LMQA_PF_NAX / LMQA_PF_HG apply (test arms; default off)") \
   X(LMQA_PF_C, Correctness, Exact, Atoi, 0, "", 0, 256, "LatentMqaDecode: key chunk of prefill-sized steps (0 = the shape's chunk)") \
   X(LMQA_PF_NAX, Correctness, Exact, Flag, 0, "", 0, 1, "LatentMqaDecode: the NAX path on prefill-sized steps") \
   X(LMQA_PF_HG, Perf, None, Atoi, 0, "", 0, 64, "LatentMqaDecode: head group of prefill-sized steps (0 = the route's)") \
-  X(HY_LMQA, Perf, None, Flag, 1, "", 0, 1, "Hy4: decode attention (< HY_MQ_MIN rows) on ops::LatentMqaDecode (split-K, fp32, fixed order); 0 = the old hy_lmqa") \
   \
   /* ---- debug / profiling ---- */ \
   X(INFERD_DEBUG, Debug, None, Present, 0, "", 0, 1, "scheduler and server debug log") \
@@ -574,12 +554,6 @@ constexpr double kBig = 1e18;
   X(G5_SKIP, Debug, None, Str, 0, "", -kBig, kBig, "GLM-5.3-Flash: skip named parts") \
   X(DS_PROF, Debug, None, Present, 0, "", 0, 1, "DeepSeek per-section timing") \
   X(DS_TOPK_CHECK, Debug, None, Flag, 0, "", 0, 1, "DeepSeek: run the host top-k beside the GPU's and compare every row (flushes; testing)") \
-  X(HY4_LAYERS, Debug, None, Atoi, 0, "all layers", -kBig, kBig, "Hy4: run only the first N layers") \
-  X(HY4_DUMP, Debug, None, Str, 0, "", -kBig, kBig, "Hy4 dump file") \
-  X(HY4_DUMP_LAYER, Debug, None, Str, 0, "every layer", -kBig, kBig, "Hy4: HY4_DUMP writes only these 0-based layers' streams (comma list)") \
-  X(HY4_RLOG_POS, Debug, None, Atoi, -1, "", -kBig, kBig, "Hy4 layer-streaming forward: dump router logits / picks of this position per MoE layer (HY4_DUMP dir)") \
-  X(HY4_DUMP_LAST, Debug, None, Flag, 0, "", 0, 1, "Hy4: dump the last row only") \
-  X(HY4_TEACH, Debug, None, Str, 0, "", -kBig, kBig, "Hy4: teacher-forced residual file") \
   \
   /* ---- experiments and kill switches (03 C2: delete after a release) ---- */ \
   X(ATTN_V1, Experiment, None, Present, 0, "", 0, 1, "the old attention kernels") \
@@ -622,7 +596,6 @@ constexpr double kBig = 1e18;
   X(G5_ROUTER_OLD, Experiment, None, Present, 0, "", 0, 1, "GLM-5.3-Flash: old router") \
   X(G5_NO_SNAP, Experiment, None, Present, 0, "", 0, 1, "GLM-5.3-Flash server: no snapshots") \
   X(GLM_ATTN_MMA, Experiment, None, Atoi, 1, "", -kBig, kBig, "GLM-5.3 key-split decode attention") \
-  X(HY_HOST_MOE, Experiment, None, Flag, 0, "", 0, 1, "Hy4: MoE on the host") \
   \
   /* ---- registered 28 Nov (knob registry Q1): read with getenv until then ---- */ \
   X(DS_DEC_SPLIT, Experiment, None, Atoi, 0, "", -kBig, kBig, "ds_server (with DS_CLASS): > 0 caps a decode step at min(DS_ROWS, 32) rows when DS_ROWS > 0. Read in tools/ds_server.mm") \
@@ -632,17 +605,7 @@ constexpr double kBig = 1e18;
   X(DS_XL_K, Experiment, None, Atoi, 0, "", -kBig, kBig, "DS_XL: only the projection with this K; 0 = every projection") \
   X(DS_XQMV_MR, Perf, None, Atoi, 1, "", -kBig, kBig, "DeepSeek ds_xqmv: 0 keeps 8 pairs an expert in the accumulators; any other value (or unset) sizes them for the call's rows (2 / 4 / 8; IDEAS #59, same bits)") \
   X(DS_XSKIP, Debug, None, Atoi, 0, "", 0, 3, "DeepSeek (timing only, outputs wrong): 1 drops the routed gate/up and down GEMVs, 2 only down, 3 only gate/up") \
-  X(HY4_CLASS, Correctness, Exact, Flag, 1, "", 0, 1, "hy4_server: no mixed steps (a decode step never shares a step with a prefill chunk, IDEAS #76: batch-invariant replies); 0 = mixed steps. Read in tools/hy4_server.mm") \
-  X(HY4_LOG_ADMIT, Debug, None, Flag, 0, "", 0, 1, "hy4_server: log each admission (slot, reuse)") \
-  X(HY4_POISON_FREE, Debug, None, Flag, 0, "", 0, 1, "hy4_server: fill a freed slot's KV with NaN so a stale read shows as NaN logits (counted and logged)") \
-  X(HY4_PREFIX_ALIGN, Perf, None, Atoi, 32, "", 1, 65536, "hy4_server with HY4_PREFIX_FAST: reused prefix lengths are a multiple of this (else of the prefill rows)") \
-  X(HY4_PREFIX_FAST, Experiment, None, Flag, 0, "", 0, 1, "hy4_server: reuse a slot's prefix by token match alone at HY4_PREFIX_ALIGN granularity (other chunk boundaries than a fresh prefill)") \
-  X(HY4_PREFIX_MIN, Perf, None, Atoi, 256, "", 0, kBig, "hy4_server: the shortest matched prefix a slot reuses") \
-  X(HY4_SERVER_IDS, Debug, None, Str, 0, "", -kBig, kBig, "hy4_server: directory for each request's prompt and generated ids (served text == engine greedy checks)") \
-  X(HY_ENGRAM_RESIDENT, Ops, None, Flag, 0, "hy4_server: 1 (set at start unless given); tools: 0", 0, 1, "Hy4 Engram tables read into anonymous memory once (the same bytes; ~9.9 GiB a layer at 4-bit g32); 0 = a read-only mapping (pages on first touch)") \
-  X(HY_FORCE_DENSE, Debug, None, Flag, 0, "", 0, 1, "Hy4: sparse attention layers run dense (debug only)") \
   X(HY_GPU_TIME, Debug, None, Flag, 0, "", 0, 1, "Hy4 ops context: record GPU time per command buffer") \
-  X(HY_MQ_MIN, Perf, None, Atoi, 1073741824, "", 0, kBig, "Hy4: rows from which prefill uses the prefill MQA kernels (hy_lmqa_mq*); default never, so a prefill row has the decode row's bits; 16 = the old split (other prefill bits)") \
   X(HY_NO_QMV, Experiment, None, Present, 0, "", 0, 1, "Hy4: no qmv (MLX's qmm at every row count)") \
   X(HY_PROF, Debug, None, Flag, 0, "", 0, 1, "Hy4 ops context: per-dispatch profile") \
   X(INFERD_KNOBS, Ops, None, Flag, 0, "", 0, 1, "1 (or --knobs): print the knob table (class, landing class, models, default, exact / fast / legacy / ane values, resolved value) after the preset layer, then exit; no model is loaded") \
@@ -677,8 +640,6 @@ constexpr double kBig = 1e18;
   X(G5_SHAPES, Tool, None, Str, 0, "", -kBig, kBig, "glm5f_test dcbench: G5_SHAPE sets separated by ; (- = the defaults, best = each family's fastest single-family set combined)") \
   X(G5_LASTDEC, Tool, None, Present, 0, "", 0, 1, "glm5f_test last decode") \
   X(ANE_H, Tool, None, Atoi, 0, "", -kBig, kBig, "ane_probe: hidden size") \
-  X(DK_DUMP, Tool, None, Present, 0, "", 0, 1, "moe_m1_bench: dump the first run") \
-  X(DK_PARTS, Tool, None, Present, 0, "", 0, 1, "kda_bench: time launch pairs") \
   X(DS_MM_ALL, Tool, None, Present, 0, "", 0, 1, "ds_mm_test: every shape") \
   X(DS_MM_ONLY, Tool, None, Str, 0, "", -kBig, kBig, "ds_mm_test: one shape by name") \
   X(DS_MM_T, Tool, None, Atoi, 5, "", -kBig, kBig, "ds_mm_test: rows") \
@@ -696,12 +657,6 @@ constexpr double kBig = 1e18;
   X(G5_PF_SEQ, Tool, None, Atoi, 0, "", -kBig, kBig, "glm5f_test: sequence of G5_PF_TOKS") \
   X(G5_PF_TOKS, Tool, None, Str, 0, "", -kBig, kBig, "glm5f_test: prefill token file") \
   X(G5_STEP_PF, Tool, None, Atoi, 0, "", -kBig, kBig, "glm5f_test: prefill in steps of this many rows") \
-  X(HY_BENCH_ARMS, Tool, None, Str, 0, "", -kBig, kBig, "hy4_test bench: arms") \
-  X(HY_BENCH_ARM_CLEAN, Tool, None, Atoi, 0, "", -kBig, kBig, "hy4_test bench: clean runs per arm") \
-  X(HY_BENCH_ARM_PROF, Tool, None, Atoi, 0, "", -kBig, kBig, "hy4_test bench: profiled steps per arm") \
-  X(HY_BENCH_PPROF, Tool, None, Atoi, 0, "", -kBig, kBig, "hy4_test bench: prefill profile") \
-  X(HY_BENCH_PROF, Tool, None, Atoi, 0, "", -kBig, kBig, "hy4_test bench: profiled steps") \
-  X(HY_BENCH_SHAPES, Tool, None, Str, 0, "", -kBig, kBig, "hy4_test bench: qmvm shapes") \
   X(INV_SCEN, Tool, None, Str, 0, "", -kBig, kBig, "inv_dump: scenarios") \
   X(INV_SPILL_DIR, Tool, None, Str, 0, "", -kBig, kBig, "inv_dump: SSD tier directory") \
   X(KB_CONC, Tool, None, Atoi, 0, "", -kBig, kBig, "fn_kbench: concurrent encoder") \
@@ -1029,13 +984,12 @@ inline const std::set<std::string>& same_bits_set() {
       "G5_SHAPE", "G5_MMA_PF", "G5_IDX_NPL", "G5_IGATE_FUSE", "G5_IGATE_LM", "G5_TOPK_ONE", "QMM_BM16", "WXA16T_V",
       "WXA16T_64", "WXA16T_STILE", "QMMT_ADD", "QMMT_BM", "QMMT_SWZ", "QMMT_GLU", "QMMT_BN", "MOE_OGQ", "QSA_UG2",
       "QSA_IX_HPT", "FN_STILE", "FN_NARROW_RW", "FN_NARROW_RW_N", "FN_NARROW_RW2", "FN_NARROW_RW2_N",
-      "FN_NATIVE_DEC", "GDN_TREE_NOPF", "HY_HC_FUSE", "HY_QMVM_YSPLIT", "HY_QMVM_YSHAPE", "HY_QMVM_MPS", "HY_M1_SH",
+      "FN_NATIVE_DEC", "GDN_TREE_NOPF",
       "SNAP_KEEP_GAP", "SNAP_KEEP_PE", "SPILL_ASYNC",
       // host knobs that touch no arithmetic: install, wire limits, the preset / table switches, loader and residency
       "INFERD_HOME", "INFERD_PRESET", "INFERD_KNOBS", "INFERD_MAX_LINE_MIB", "INFERD_INBOX_MIB", "INFERD_OUT_MIB",
       "INFERD_OUT_STALL_S", "INFERD_NOCACHE", "RESIDENCY", "WARMUP", "PRETOUCH", "SPILL_DIR", "SPILL_GIB",
-      "SPILL_PERSIST", "DS_ENGRAM_MMAP", "DS_ENGRAM_RESIDENT", "DS_NO_PREFETCH", "HY_ENGRAM_RESIDENT",
-      "HY_ENGRAM_PREFETCH"};
+      "SPILL_PERSIST", "DS_ENGRAM_MMAP", "DS_ENGRAM_RESIDENT", "DS_NO_PREFETCH"};
   return s;
 }
 inline Bits bits_of(size_t j) {
@@ -1057,7 +1011,7 @@ inline std::string models_of(size_t j) {
   if (pre("DS_") || n == "KO_STEPS") return "deepseek";
   if (pre("G5_")) return "glm5f";
   if (pre("GLM_")) return "glm53";
-  if (pre("HY_") || pre("HY4_") || pre("LMQA_")) return "hy4";
+  if (pre("LMQA_")) return "deepseek";
   if (pre("FN_") || pre("QSA") || pre("HC_") || pre("KB_")) return "flash-next";
   if (pre("ANE_") || pre("WXA16") || pre("QMMT_") || n == "KV4" || n == "KV4_ROT") return "qwen dense";
   if (pre("MOE_")) return "qwen moe, flash-next";

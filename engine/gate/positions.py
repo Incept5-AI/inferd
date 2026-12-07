@@ -6,7 +6,6 @@ way, against references the lanes already made (it points at them and does not r
 
   set       model         positions                                   R0 / R1                          dump form
   ds2047    DeepSeek V4.1 1 x 2,047 (tok2048, rows 1..2047)           dsv41_ref t2048 (ref.npz) / -     f32 rows
-  hy4-8k    Hy4-flash     1 x 576 (seq8k rows 7167..7742)             ref_blk.py fp32 l41 .npy / -      streams (hy4 head)
   glm5f     GLM-5.3-Flash 8 x 1,023 = 8,184 (wide-j3k rows 2048..3070) ref_glm5f_pos.py TF32 off / on   streams (glm5f head)
   ink300    Inkling 2     4 x 30 (every 10th of 300)                  ref_inkling.py f32 / bf16         f32 rows
   ink1400   Inkling 2     2 x 70 (every 20th of 1,400)                ref_inkling.py f32 / bf16         f32 rows
@@ -61,18 +60,13 @@ import refcache  # noqa: E402
 
 H = os.path.expanduser
 # Set registry. form: f32rows (raw float32 rows of V logits), npz (key, slice), tail (qdump/ref_dump s<b>.f32/.bf16 dir
-# or a refcache tail kind), streams_glm5f / streams_hy4 (final-layer streams through the model's fp32 head).
+# or a refcache tail kind), streams_glm5f (final-layer streams through the model's fp32 head).
 SETS = {
     "ds2047": dict(ref_class="bf16-io", model=H("~/models/DeepSeek-V4.1-Flash-1017-oQ4e-mtp"), toks=H("~/inference/results/dsv41/tok2048.txt"),
                    host="Mac Studio M5 Ultra 512 GB", r0=H("~/inference/results/dsv41/t2048/ref.npz"), r0_form="npz",
                    r0_key="logits", r0_rows=(1, 2048), form="f32rows", positions=(1, 2048),
                    note="DS 2,047 (results/ds-decode-2026-11-21 qat.sh/qat.py): ds_gen --tail 2047 q<QAT>.tail.bin; "
                         "R0 = dsv41_ref t2048 (fakequant off). No R1: A/B against a base arm only"),
-    "hy4-8k": dict(ref_class="fp32-act", model=H("~/models/Hy4-flash-MLX-4bit-MTP"), toks=H("~/inference/ref/hy4/seq8k.txt"),
-                   host="Mac Studio M5 Ultra 512 GB (R0 made on a Mac mini M4 Pro: ~/inference/ref/hy4, copy the .npy + seq beside the dumps)",
-                   r0=H("~/inference/ref/hy4/8k/l41_s0.npy"), form="streams_hy4", first_row=7167,
-                   note="Hy4 576 (results/hy4-decode-2026-11-21 gate_pos.py, m4chain.sh): hy4_test logits HY4_DUMP "
-                        "HY4_DUMP_LAYER=41 [T][4][3072]; rows 7167..T-2. No R1"),
     "glm5f": dict(ref_class="bf16-io", model=H("~/models/GLM-5.3-Flash-oQ4e-mtp"), toks=H("~/inference/results/glm5f/wide-j3k/toks.txt"),
                   host="Mac Studio M5 Ultra 256 GB", r0=H("~/inference/results/glm5f-gate/r0.bin"),
                   r1=H("~/inference/results/glm5f-gate/r1.bin"), form="streams_glm5f", first_row=2048,
@@ -195,16 +189,6 @@ class Head:
             self.lm = mx.dequantize(w, s.astype(mx.float32), z.astype(mx.float32), group_size=D // s.shape[1],
                                     bits=w.shape[1] * 32 // D).astype(mx.float32)
             mx.eval(self.lm, self.nw)
-        elif kind == "streams_hy4":  # gate_pos.py: hc_head mix, final norm, lm_head (torch fp32)
-            import torch
-            self.torch = torch
-            sys.path.insert(0, H(os.environ.get("HY4_REF_SRC", os.path.join(os.path.dirname(os.path.abspath(__file__)), "refs"))))
-            import ref_hy4 as R
-            ck = R.Ckpt(model)
-            f = lambda n: ck.tensor(n, torch.float32)
-            self.fn, self.base = f("model.hc_head.hc_head_fn"), f("model.hc_head.hc_head_base")
-            self.sc, self.nw, self.lmw = f("model.hc_head.hc_head_scale"), f("model.norm.weight"), f("lm_head.weight")
-            self.D = 3072
         else:
             raise SystemExit(f"positions: unknown head {kind}")
 
@@ -214,13 +198,7 @@ class Head:
             h = mx.array(x).mean(axis=1)
             h = h * mx.rsqrt((h * h).mean(axis=-1, keepdims=True) + self.eps) * self.nw
             return np.array(h @ self.lm.T)
-        t = self.torch
-        x = t.from_numpy(np.ascontiguousarray(x))
-        flat = x.reshape(x.shape[0], -1)
-        mix = (flat @ self.fn.T) * t.rsqrt(flat.square().mean(-1, keepdim=True) + 1e-5)
-        pre = t.sigmoid(mix * self.sc + self.base) + 1e-6
-        h = (pre.unsqueeze(-1) * x).sum(1)
-        return ((h * t.rsqrt(h.square().mean(-1, keepdim=True) + 1e-5) * self.nw) @ self.lmw.T).numpy()
+        raise SystemExit(f"positions: unknown head {self.kind}")
 
 
 def blocks(S, path, form, rows, head=None, block=256, key=None, sl=None):

@@ -1,5 +1,5 @@
 // vLLM's per-request logits processing, one implementation for every server that samples on the host (the core
-// scheduler, ink_server, glm5f_server, ds_server, hy4_server). Sampling lane, 2026-11-25.
+// scheduler, ink_server, glm5f_server, ds_server). Sampling lane, 2026-11-25.
 //
 // Order (vLLM V1 Sampler.forward, raw logits in float):
 //   allowed_token_ids (every other token -inf), bad_words (the last token of a word whose earlier tokens the OUTPUT

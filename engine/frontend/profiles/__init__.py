@@ -25,7 +25,6 @@ _SERVED_BY_TYPE = {
     "glm5_next": "glm-5.3-flash",
     "glm_moe_dsa": "glm-5.3",
     "deepseek_v41": "deepseek-v4.1-flash",
-    "hy_v4_flash": "hy4-flash",
     "inkling2_loop": "inkling-2-mini",
     "inkling2": "inkling-2-mini",
     "qwen3_5_moe": "qwen3.6-35b-a3b",

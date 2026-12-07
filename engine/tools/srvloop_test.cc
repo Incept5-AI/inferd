@@ -487,13 +487,17 @@ void check(bool ok, const char* what, const char* who) {
 
 }  // namespace
 
+// The plain dialect the generic cases below use (hy4_server's until v0.7.2, when Hy4-flash was removed): no draft,
+// no pool, the one-unsupported text, end_rows 2, no cached count on a cancel.
+const srv::Dialect kPlain{"plain_server", false, true, false, 2, false, 256, true};
+
 int main() {
   // no signal(SIGPIPE, SIG_IGN): srv::Conn sets SO_NOSIGPIPE, so the disconnect cases below must not kill the process
   struct Case { const srv::Dialect* d; Feat f; };
   Feat ink; ink.draft = 3; ink.slots = 1; ink.pool = true; ink.drop = true;
   Feat glm; glm.pipe = true; glm.pool = true; glm.drop = true;
   Feat ds; ds.ds = true; ds.pool = true; ds.drop = true; ds.nan_why = "error: invalid token (non-finite logits)";
-  for (const Case& cs : {Case{&srv::kHy4, Feat{}}, Case{&srv::kInk, ink}, Case{&srv::kGlm5f, glm}, Case{&srv::kDs, ds}}) {
+  for (const Case& cs : {Case{&srv::kInk, ink}, Case{&srv::kGlm5f, glm}, Case{&srv::kDs, ds}}) {
     const srv::Dialect* d = cs.d;
     const Feat& f = cs.f;
     const char* w = d->name;
@@ -574,7 +578,7 @@ int main() {
   {  // S7b: the op hook (an engine answers lines itself; the rest go to the loop) and input bounds on a serve() connection
     const char* w = "op hook";
     Counts n;
-    srv::Engine e = stub(srv::kHy4, 64, 2, Feat{}, n);
+    srv::Engine e = stub(kPlain, 64, 2, Feat{}, n);
     int seen = 0;
     e.op = [&](srv::In& in, const srv::Tok& tok) {
       seen++;
@@ -609,7 +613,7 @@ int main() {
     Counts n;
     Feat f;
     f.budget = 40;
-    srv::Engine e = stub(srv::kHy4, 256, 8, f, n);
+    srv::Engine e = stub(kPlain, 256, 8, f, n);
     int sv[2];
     socketpair(AF_UNIX, SOCK_STREAM, 0, sv);
     std::thread th([&] { srv::serve(e, sv[1], 64u << 20, 30); });
@@ -730,6 +734,6 @@ int main() {
     }
   }
   if (bad) { fprintf(stderr, "srvloop_test: FAIL %d of %d\n", bad, checks); return 1; }
-  printf("srvloop_test: ok (%d checks, four dialects, the op hook, a KV budget, the SchedulerEngine shape)\n", checks);
+  printf("srvloop_test: ok (%d checks, three dialects, the op hook, a KV budget, the SchedulerEngine shape)\n", checks);
   return 0;
 }

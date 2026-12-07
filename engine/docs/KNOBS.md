@@ -1,6 +1,6 @@
 # inferd knobs
 
-Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 675 knobs: 67 same-bits, 125 bit-changing, 242 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 106 experimental, 135 tooling.
+Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 630 knobs: 60 same-bits, 119 bit-changing, 231 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 94 experimental, 126 tooling.
 
 Values are those after the preset layer and before any model rule; `*` = the default has a model / machine / launch rule (see the doc). `--knobs` (or `INFERD_KNOBS=1`) prints the same table from a binary; `--print-config` prints the values a loaded server resolved.
 
@@ -22,7 +22,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `FN_ATTN_P16` | 0 | 0 | 1 | 0 | bit-changing | flash-next | Flash-Next attn_fn (decode / verify rows, QSA tiles): bf16 P instead of the hi/lo split (PPrec HiLo, the exact default since 22 Nov); on in `legacy` |
 | `FN_ROUTER_BF16` | 0 | 0 | 1 | 0 | bit-changing | flash-next | Flash-Next prefill (>= FN_ROUTER_GEMM rows): bf16 router logits (the bf16 GEMM) instead of fp32 (split-K GEMM, fp32 out, as decode); on in `legacy` |
 
-## correctness (125)
+## correctness (119)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -139,20 +139,14 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `GLM_INPROJ_SK` | bit-changing | glm53 | 3 | 3 | 3 | 3 | GLM-5.3: the fused input projection (q_a \| kv_a \| indexer k \| head weights; K 6,144) at steps of <= 2 rows as a split-K matvec over this many K slices (0/1 = qmv4). glm53-decode lane |
 | `DF_TAP` | bit-changing | all | 3 | 3 | 3 | 3 | Qwen4 target (hyper-connection streams) feeding a DFlash2 drafter: the 2,048-wide tap after target layer i. 3 (default) the next layer's attention read (RadixArk's Qwen4 DFlash2: 5.18 tokens per cycle on the M5 Pro, where 0 the mean of the streams gave 2.69, 1 their sum, 2 stream 0 2.19, 4 the final... |
 | `ATTN_HILO` | bit-changing | all | 0 | 0 | 0 | 0 | bf16-KV verify / chunk attention (attn_mpp, attn_shared): 1 = P as bf16 hi + lo (two P V matmuls), 3 = also q as hi + lo (two S matmuls); IDEAS #13/#35, opt-in until measured |
-| `HY_MID_DEC` | bit-changing | hy4 | 1 | 1 | 1 | 1 | Hy4: the 9 .. HY_QMVM_MAX / HY_M1_MAX row routes only for decode-shaped steps (every sequence <= 8 rows); a step with a longer piece of one sequence keeps the 8-row limit (0: by the step's rows alone) |
-| `HY_PF_SEQ` | bit-changing | hy4 | 1 | 1 | 1 | 1 | Hy4: prefill-sized attention (HY_PF_C chunks, absorb GEMMs) by the step's largest rows of ONE sequence, so decode steps of any B keep the decode kernels and a row's bits as at B = 1 (0: by the step's total rows) |
-| `HY_PF_MIN` | bit-changing | hy4 | 16 | 16 | 16 | 16 | Hy4: steps of at least this many rows attend in HY_PF_C chunks (prefill rows get other bits than decode rows) |
-| `HY_IDX_F32` | bit-changing | hy4 | 0 | 0 | 0 | 0 | Hy4: indexer q projection / head weights / token keys kept in fp32 (the reference's precision; test arm) |
-| `HY_PF_C` | bit-changing | hy4 | 256 | 256 | 256 | 256 | Hy4: prefill-sized steps (>= 16 rows) attend in chunks of this many keys (multiple of 16; 0 = the decode chunk 32 / 64). Prefill rows get other bits than decode rows; fp32 class unchanged |
-| `LMQA_PF_MIN` | bit-changing | hy4 | 1073741824 | 1073741824 | 1073741824 | 1073741824 | LatentMqaDecode: rows from which LMQA_PF_C / LMQA_PF_NAX / LMQA_PF_HG apply (test arms; default off) |
-| `LMQA_PF_C` | bit-changing | hy4 | 0 | 0 | 0 | 0 | LatentMqaDecode: key chunk of prefill-sized steps (0 = the shape's chunk) |
-| `LMQA_PF_NAX` | bit-changing | hy4 | 0 | 0 | 0 | 0 | LatentMqaDecode: the NAX path on prefill-sized steps |
+| `LMQA_PF_MIN` | bit-changing | deepseek | 1073741824 | 1073741824 | 1073741824 | 1073741824 | LatentMqaDecode: rows from which LMQA_PF_C / LMQA_PF_NAX / LMQA_PF_HG apply (test arms; default off) |
+| `LMQA_PF_C` | bit-changing | deepseek | 0 | 0 | 0 | 0 | LatentMqaDecode: key chunk of prefill-sized steps (0 = the shape's chunk) |
+| `LMQA_PF_NAX` | bit-changing | deepseek | 0 | 0 | 0 | 0 | LatentMqaDecode: the NAX path on prefill-sized steps |
 | `FN_LOOKAHEAD` | bit-changing | flash-next | 1* | 1* | 1* | 1* | Flash-Next on Metal (fn-look): X1_PICK=1 + X1_LOOK=1, the GPU pick ring and lookahead for greedy no-grammar decode rows (no drafter); the same picks and bits; 0 = opt out, wait for every step [default: default 1 since fn28 (28 Nov; same bits: served --ref MATCH, single-user exact decode +4.6% / +3.7... |
 | `X1_PICK` | bit-changing | all | 0 | 0 | 0 | 0 | StepPipeline (refactor X1, stage 2): a greedy row without a grammar or logit processing takes its token from the GPU's pick ring (row_pick: the host argmax's rule, lowest index on ties) instead of a host argmax over the logits, and a lone decode row's token is fed from the previous step's pick on th... |
 | `X1_LOOK` | bit-changing | all | 0 | 0 | 0 | 0 | StepPipeline (refactor X1, stage 3; needs X1_PICK=1 and no drafter): while every running request decodes greedily with no grammar, logit processing or logprobs and nothing waits, step n+1 (tokens fed from step n's picks on the GPU) is recorded and submitted before step n's picks are read. Drains (wa... |
-| `HY4_CLASS` | bit-changing | hy4 | 1 | 1 | 1 | 1 | hy4_server: no mixed steps (a decode step never shares a step with a prefill chunk, IDEAS #76: batch-invariant replies); 0 = mixed steps. Read in tools/hy4_server.mm |
 
-## perf (265)
+## perf (248)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -395,21 +389,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `DS_NO_PREFETCH` | same-bits | deepseek | 0 | 0 | 0 | 0 | DeepSeek server: no Engram prefetch of the next chunk |
 | `G5_QA8_MIN` | bit-changing? | glm5f | 256 | 256 | 256 | 256 | GLM-5.3-Flash QA8 from this many rows |
 | `G5_KDA_DV` | bit-changing? | glm5f | 1 | 1 | 1 | 1 | GLM-5.3-Flash KDA value split |
-| `HY_ENGRAM_PREFETCH` | same-bits | hy4 | 1 | 1 | 1 | 1 | Hy4: Engram prefetch |
-| `HY_M1` | bit-changing? | hy4 | 1 | 1 | 1 | 1 | Hy4: MoE of decode steps (<= 8 rows) on the decodek kernels (m1_logits / m1_route2 / m1_gu / m1_dn / m1_comb_hy4); 0 = the hy_xm chain |
-| `HY_HC_FUSE` | same-bits | hy4 | 1 | 1 | 1 | 1 | Hy4: decode steps fuse hc_post into the next hc_pre's partials and the RMSNorm into its finish (bit-identical); 0 = separate launches |
-| `HY_QMVM` | bit-changing? | hy4 | 1 | 1 | 1 | 1 | Hy4: decode linears (<= 8 rows) on qmvm (qdot.h rows; q_a / kv_a / gate in one launch); 0 = qmv4/8 |
-| `HY_QMVM_MAX` | bit-changing? | hy4 | 64 | 64 | 64 | 64 | Hy4: the largest step (rows) whose linears run on qmvm (a row's bits as at B = 1; 64 since hy4-scale L3d, was 8); larger steps: MLX's NAX qmm |
-| `HY_QMVM_YSPLIT` | same-bits | hy4 | 3 | 3 | 3 | 3 | Hy4: from this many rows qmvm gives each group of HY_QMVM_MPS rows its own threadgroup row (same bits) |
-| `HY_QMVM_YSHAPE` | same-bits | hy4 | - | - | - | - | Hy4: qmvm shape "rps,nsg" for split steps (>= HY_QMVM_YSPLIT rows; same bits); default 4,4; 0,0 = HY_QMVM_SHAPE |
-| `HY_QMVM_MPS` | same-bits | hy4 | 2 | 2 | 2 | 2 | Hy4: qmvm rows per pass over the weights (2, 4, 8 or 16; same bits) |
-| `HY_M1_MAX` | bit-changing? | hy4 | 64 | 64 | 64 | 64 | Hy4: the largest step (rows) whose MoE runs on the m1 kernels (a row's bits as at B = 1); larger: router + GPU-sorted gathered qmm |
-| `HY_M1_SH` | same-bits | hy4 | 1 | 1 | 1 | 1 | Hy4: m1 shared expert, one slot per this many rows (1, 2, 4, 8, 16; same bits) |
-| `HY_QABS4` | bit-changing? | hy4 | 1 | 1 | 1 | 1 | Hy4: decode q absorb with the nope reduction split over 4 thread groups (hy_q_absorb4); 0 = hy_q_absorb2 |
-| `HY_ABS_MM` | bit-changing? | hy4 | 16 | 16 | 16 | 16 | Hy4: q absorb / v un-absorb + gate as tiled fp32 GEMMs per head from this many rows (0 = the per-row kernels) |
-| `HY_RLOG_MM` | bit-changing? | hy4 | 16 | 16 | 16 | 16 | Hy4: router logits as a tiled fp32 GEMM from this many rows (0 = hy_rlog per-row dots) |
-| `LMQA_PF_HG` | bit-changing? | hy4 | 0 | 0 | 0 | 0 | LatentMqaDecode: head group of prefill-sized steps (0 = the route's) |
-| `HY_LMQA` | bit-changing? | hy4 | 1 | 1 | 1 | 1 | Hy4: decode attention (< HY_MQ_MIN rows) on ops::LatentMqaDecode (split-K, fp32, fixed order); 0 = the old hy_lmqa |
+| `LMQA_PF_HG` | bit-changing? | deepseek | 0 | 0 | 0 | 0 | LatentMqaDecode: head group of prefill-sized steps (0 = the route's) |
 | `SNAP_KEEP_GAP` | same-bits | all | 0 | 0 | 0 | 0 | (opt-in: 64 cost follow-up rows on the 27B, fn-decode §32) when a turn ends within this many tokens after its chain's deepest snapshot, keep the newest shallower snapshot at least this far before the end out of redundant eviction: a follow-up whose re-rendered reply leaves the chain near its end (Q... |
 | `SNAP_HOLD_WAIT` | bit-changing? | all | 1 | 1 | 1 | 1 | slot eviction spares the snapshot each waiting request will resume from (its deepest snapshot on the trie), taking it only when nothing else is left (q27fleet 29 Nov: admitting 64 agents at once dropped the primed snapshots of agents admitted later in the same call as 'redundant' (their earlier turn... |
 | `SNAP_DSNAP_FIRST` | bit-changing? | all | 1 | 1 | 1 | 1 | slot eviction's redundant rule takes redundant decode snapshots (mid-reply points from SNAP_GEN / SNAP_CAPTURE) before redundant turn starts and ends (q27fleet 29 Nov: the 27B agent fleet's primed contexts went first as the oldest redundant snapshots, and agents re-prefilled 8-9k each; host-only; 0 ... |
@@ -417,12 +397,9 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `SNAP_TAIL` | bit-changing? | all | 1 | 1 | 1 | 1 | requests flagged tail_trim (the front end strips earlier replies' whitespace) keep no snapshot past the last position the next prompt reproduces, and hold the one below it while unconfirmed (fn-decode c44; host-only; 0 = off) |
 | `SNAP_KEEP_PE` | same-bits | all | 0 | 0 | 0 | 0 | keep the newest prompt-end snapshot of each cached chain out of redundant eviction (and last in the any-snapshot fallback): a follow-up whose re-rendered history diverges inside the previous reply then resumes at the previous prompt's end instead of re-prefilling the whole context (fn-decode c38; ho... |
 | `DS_XQMV_MR` | same-bits | deepseek | 1 | 1 | 1 | 1 | DeepSeek ds_xqmv: 0 keeps 8 pairs an expert in the accumulators; any other value (or unset) sizes them for the call's rows (2 / 4 / 8; IDEAS #59, same bits) |
-| `HY4_PREFIX_ALIGN` | bit-changing? | hy4 | 32 | 32 | 32 | 32 | hy4_server with HY4_PREFIX_FAST: reused prefix lengths are a multiple of this (else of the prefill rows) |
-| `HY4_PREFIX_MIN` | bit-changing? | hy4 | 256 | 256 | 256 | 256 | hy4_server: the shortest matched prefix a slot reuses |
-| `HY_MQ_MIN` | bit-changing? | hy4 | 1073741824 | 1073741824 | 1073741824 | 1073741824 | Hy4: rows from which prefill uses the prefill MQA kernels (hy_lmqa_mq*); default never, so a prefill row has the decode row's bits; 16 = the old split (other prefill bits) |
 | `Q4_BLOCK_CAP` | bit-changing? | all | 8 | 8 | 8 | 8 | DFlash2 on Qwen4-35B-A3B: the most rows of a draft block (0.7.1 capped it at 8 for a verify bug found to be the PLE n-gram ids, q4-single 6 Dec) |
 
-## ops (44)
+## ops (43)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -468,10 +445,9 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `DS_SEQ_CAP` | bit-changing? | deepseek | 0* | 0* | 0* | 0* | DeepSeek server: tokens per sequence slot [default: max_ctx] |
 | `DS_CACHE_SEQS` | bit-changing? | deepseek | 0* | 0* | 0* | 0* | DeepSeek server: finished sequences kept for reuse [default: 2 x max_running] |
 | `PRETOUCH` | same-bits | all | 0 | 0 | 0 | 0 | touch every page of each GPU buffer when it is allocated (it is zero then): the whole footprint is physical at load, so a server that does not fit fails at load rather than at its first step, when the untouched KV pool and scratch are first backed (GLM-5.3-Flash, 256 GB Studio, 23 Nov: free fell 30 ... |
-| `HY_ENGRAM_RESIDENT` | same-bits | hy4 | 0* | 0* | 0* | 0* | Hy4 Engram tables read into anonymous memory once (the same bytes; ~9.9 GiB a layer at 4-bit g32); 0 = a read-only mapping (pages on first touch) [default: hy4_server: 1 (set at start unless given); tools: 0] |
 | `INFERD_KNOBS` | same-bits | all | 0 | 0 | 0 | 0 | 1 (or --knobs): print the knob table (class, landing class, models, default, exact / fast / legacy / ane values, resolved value) after the preset layer, then exit; no model is loaded |
 
-## debug (57)
+## debug (47)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -518,22 +494,12 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `G5_SKIP` | experimental | glm5f | - | - | - | - | GLM-5.3-Flash: skip named parts |
 | `DS_PROF` | experimental | deepseek | 0 | 0 | 0 | 0 | DeepSeek per-section timing |
 | `DS_TOPK_CHECK` | experimental | deepseek | 0 | 0 | 0 | 0 | DeepSeek: run the host top-k beside the GPU's and compare every row (flushes; testing) |
-| `HY4_LAYERS` | experimental | hy4 | 0* | 0* | 0* | 0* | Hy4: run only the first N layers [default: all layers] |
-| `HY4_DUMP` | experimental | hy4 | - | - | - | - | Hy4 dump file |
-| `HY4_DUMP_LAYER` | experimental | hy4 | * | * | * | * | Hy4: HY4_DUMP writes only these 0-based layers' streams (comma list) [default: every layer] |
-| `HY4_RLOG_POS` | experimental | hy4 | -1 | -1 | -1 | -1 | Hy4 layer-streaming forward: dump router logits / picks of this position per MoE layer (HY4_DUMP dir) |
-| `HY4_DUMP_LAST` | experimental | hy4 | 0 | 0 | 0 | 0 | Hy4: dump the last row only |
-| `HY4_TEACH` | experimental | hy4 | - | - | - | - | Hy4: teacher-forced residual file |
 | `DS_XSKIP` | experimental | deepseek | 0 | 0 | 0 | 0 | DeepSeek (timing only, outputs wrong): 1 drops the routed gate/up and down GEMVs, 2 only down, 3 only gate/up |
-| `HY4_LOG_ADMIT` | experimental | hy4 | 0 | 0 | 0 | 0 | hy4_server: log each admission (slot, reuse) |
-| `HY4_POISON_FREE` | experimental | hy4 | 0 | 0 | 0 | 0 | hy4_server: fill a freed slot's KV with NaN so a stale read shows as NaN logits (counted and logged) |
-| `HY4_SERVER_IDS` | experimental | hy4 | - | - | - | - | hy4_server: directory for each request's prompt and generated ids (served text == engine greedy checks) |
-| `HY_FORCE_DENSE` | experimental | hy4 | 0 | 0 | 0 | 0 | Hy4: sparse attention layers run dense (debug only) |
-| `HY_GPU_TIME` | experimental | hy4 | 0 | 0 | 0 | 0 | Hy4 ops context: record GPU time per command buffer |
-| `HY_PROF` | experimental | hy4 | 0 | 0 | 0 | 0 | Hy4 ops context: per-dispatch profile |
+| `HY_GPU_TIME` | experimental | all | 0 | 0 | 0 | 0 | Hy4 ops context: record GPU time per command buffer |
+| `HY_PROF` | experimental | all | 0 | 0 | 0 | 0 | Hy4 ops context: per-dispatch profile |
 | `PLE_IDS_STALE` | experimental | all | 0 | 0 | 0 | 0 | A/B only (wrong outputs): DFlash2 verify rows on Qwen4 keep the host's placeholder PLE n-gram ids, as 0.7.0 / 0.7.1 did |
 
-## experiment (49)
+## experiment (47)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -578,16 +544,14 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `G5_ROUTER_OLD` | experimental | glm5f | 0 | 0 | 0 | 0 | GLM-5.3-Flash: old router |
 | `G5_NO_SNAP` | experimental | glm5f | 0 | 0 | 0 | 0 | GLM-5.3-Flash server: no snapshots |
 | `GLM_ATTN_MMA` | experimental | glm53 | 1 | 1 | 1 | 1 | GLM-5.3 key-split decode attention |
-| `HY_HOST_MOE` | experimental | hy4 | 0 | 0 | 0 | 0 | Hy4: MoE on the host |
 | `DS_DEC_SPLIT` | experimental | deepseek | 0 | 0 | 0 | 0 | ds_server (with DS_CLASS): > 0 caps a decode step at min(DS_ROWS, 32) rows when DS_ROWS > 0. Read in tools/ds_server.mm |
 | `DS_GQMV_K` | experimental | deepseek | 0 | 0 | 0 | 0 | DeepSeek ds_gqmv (DS_GQMV): only the projection with this K (5120 gate/up, 2304 down); 0 = every projection (timing) |
 | `DS_ROWS_X` | experimental | deepseek | 0 | 0 | 0 | 0 | DeepSeek ds_rows: > 0 picks the ds_rowsx variant (timing) |
 | `DS_XL` | experimental | deepseek | 0 | 0 | 0 | 0 | DeepSeek routed experts on ds_xl (MLX's gather bodies) with PF * 10 + NSG, e.g. 14; 0 off (timing) |
 | `DS_XL_K` | experimental | deepseek | 0 | 0 | 0 | 0 | DS_XL: only the projection with this K; 0 = every projection |
-| `HY4_PREFIX_FAST` | experimental | hy4 | 0 | 0 | 0 | 0 | hy4_server: reuse a slot's prefix by token match alone at HY4_PREFIX_ALIGN granularity (other chunk boundaries than a fresh prefill) |
-| `HY_NO_QMV` | experimental | hy4 | 0 | 0 | 0 | 0 | Hy4: no qmv (MLX's qmm at every row count) |
+| `HY_NO_QMV` | experimental | all | 0 | 0 | 0 | 0 | Hy4: no qmv (MLX's qmm at every row count) |
 
-## tool (94)
+## tool (85)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -601,7 +565,6 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `INK_BENCH_DSPARK` | tooling | inkling | 0 | 0 | 0 | 0 | ink_test bench: attach the DSpark drafter (the context update's prefill cost). Read in tools/ink_test.mm |
 | `INK_PROF_DECODE` | tooling | inkling | 0 | 0 | 0 | 0 | ink_test bench with PROF_KERNELS=1: profile the decode steps only, one table per B. Read in tools/ink_test.mm |
 | `INK_SPEC_PRINT` | tooling | inkling | 0 | 0 | 0 | 0 | ink_test spec: print the generated ids. Read in tools/ink_test.mm |
-| `HY_QMVM_SHAPE` | tooling | hy4 | - | - | - | - | Hy4: qmvm rows per simdgroup, simdgroups ("2,4") |
 | `A8` | tooling | all | 0 | 0 | 0 | 0 | ane_probe: int8 activations |
 | `BENCH_SHARED` | tooling | all | 0 | 0 | 0 | 0 | decode_test bench: shared prefix tokens |
 | `BENCH_SHUFFLE` | tooling | all | 0 | 0 | 0 | 0 | decode_test bench: scattered KV blocks |
@@ -629,8 +592,6 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `G5_SHAPES` | tooling | glm5f | - | - | - | - | glm5f_test dcbench: G5_SHAPE sets separated by ; (- = the defaults, best = each family's fastest single-family set combined) |
 | `G5_LASTDEC` | tooling | glm5f | 0 | 0 | 0 | 0 | glm5f_test last decode |
 | `ANE_H` | tooling | qwen dense | 0 | 0 | 0 | 0 | ane_probe: hidden size |
-| `DK_DUMP` | tooling | all | 0 | 0 | 0 | 0 | moe_m1_bench: dump the first run |
-| `DK_PARTS` | tooling | all | 0 | 0 | 0 | 0 | kda_bench: time launch pairs |
 | `DS_MM_ALL` | tooling | deepseek | 0 | 0 | 0 | 0 | ds_mm_test: every shape |
 | `DS_MM_ONLY` | tooling | deepseek | - | - | - | - | ds_mm_test: one shape by name |
 | `DS_MM_T` | tooling | deepseek | 5 | 5 | 5 | 5 | ds_mm_test: rows |
@@ -648,12 +609,6 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `G5_PF_SEQ` | tooling | glm5f | 0 | 0 | 0 | 0 | glm5f_test: sequence of G5_PF_TOKS |
 | `G5_PF_TOKS` | tooling | glm5f | - | - | - | - | glm5f_test: prefill token file |
 | `G5_STEP_PF` | tooling | glm5f | 0 | 0 | 0 | 0 | glm5f_test: prefill in steps of this many rows |
-| `HY_BENCH_ARMS` | tooling | hy4 | - | - | - | - | hy4_test bench: arms |
-| `HY_BENCH_ARM_CLEAN` | tooling | hy4 | 0 | 0 | 0 | 0 | hy4_test bench: clean runs per arm |
-| `HY_BENCH_ARM_PROF` | tooling | hy4 | 0 | 0 | 0 | 0 | hy4_test bench: profiled steps per arm |
-| `HY_BENCH_PPROF` | tooling | hy4 | 0 | 0 | 0 | 0 | hy4_test bench: prefill profile |
-| `HY_BENCH_PROF` | tooling | hy4 | 0 | 0 | 0 | 0 | hy4_test bench: profiled steps |
-| `HY_BENCH_SHAPES` | tooling | hy4 | - | - | - | - | hy4_test bench: qmvm shapes |
 | `INV_SCEN` | tooling | all | - | - | - | - | inv_dump: scenarios |
 | `INV_SPILL_DIR` | tooling | all | - | - | - | - | inv_dump: SSD tier directory |
 | `KB_CONC` | tooling | flash-next | 0 | 0 | 0 | 0 | fn_kbench: concurrent encoder |

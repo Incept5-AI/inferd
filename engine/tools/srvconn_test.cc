@@ -114,28 +114,6 @@ Events legacy_glm(int fd) {
   return ev;
 }
 
-// hy4_server's inline reader (srvloop 39e0baa): drain everything readable, 20 ms waits mid-line, then the loop's split
-// (srv::for_lines: empty lines skipped). Run until the end of input, as an idle loop would.
-Events legacy_hy4(int fd) {
-  Events ev;
-  std::string inbuf;
-  bool alive = true;
-  while (alive) {
-    pollfd p{fd, POLLIN, 0};
-    const bool idle = true;
-    auto mid = [&] { return !inbuf.empty() && inbuf.back() != '\n' ? 20 : 0; };
-    for (int wait = idle ? -1 : mid(); poll(&p, 1, wait) > 0; wait = mid()) {
-      char b[1 << 16];
-      ssize_t n = recv(fd, b, sizeof b, 0);
-      if (n <= 0) { alive = false; break; }
-      inbuf.append(b, n);
-    }
-    if (!alive) break;
-    srv::for_lines(inbuf, [&](const std::string& l) { ev.push_back("line " + l); return true; });
-  }
-  ev.push_back("eof");
-  return ev;
-}
 // ds_server's inline reader (srvloop 39e0baa): 1 s idle polls, 5 ms waits mid-line, then the split.
 Events legacy_ds(int fd) {
   Events ev;
@@ -379,7 +357,7 @@ int main() {
     }
     const Events ai = through(streams[k], legacy_ink), bi = through(streams[k], new_ink);
     const Events ag = through(streams[k], legacy_glm), bg = through(streams[k], new_glm);
-    // S2b: the four per-model servers read through srv::Conn; each old reader's lines (empty ones skipped by its loop),
+    // S2b: the per-model servers read through srv::Conn; each old reader's lines (empty ones skipped by its loop),
     // with the client still connected after its last byte. Known, intended difference at the end of input: hy4's and
     // ds's inline readers dropped lines that came in the same read as the close (alive / open = false before the split);
     // srv::Conn hands them over, then ends (the client has gone, so no answer reaches it either way).
@@ -387,7 +365,7 @@ int main() {
     Events ai2;
     for (auto& e : ai) if (e != "line ") ai2.push_back(e);
     for (auto& [name, old] : std::vector<std::pair<const char*, Events>>{
-             {"hy4_server", through(streams[k], legacy_hy4, 50)}, {"ds_server", through(streams[k], legacy_ds, 50)},
+             {"ds_server", through(streams[k], legacy_ds, 50)},
              {"ink_server", ai2}, {"glm5f_server", ag}}) {
       checks++;
       if (old != cn) { bad++; fprintf(stderr, "srvconn_test: stream %zu %s vs srv::Conn differs\n", k, name); }

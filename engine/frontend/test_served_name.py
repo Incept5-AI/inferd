@@ -22,7 +22,7 @@ class ServedName(unittest.TestCase):
 
     def test_families_by_model_type(self):
         for mt, want in [("qwen4_exp", "qwen3.8-flash-next"), ("glm5_next", "glm-5.3-flash"), ("glm_moe_dsa", "glm-5.3"),
-                         ("deepseek_v41", "deepseek-v4.1-flash"), ("hy_v4_flash", "hy4-flash"),
+                         ("deepseek_v41", "deepseek-v4.1-flash"),
                          ("inkling2_loop", "inkling-2-mini"), ("qwen3_5_moe", "qwen3.6-35b-a3b")]:
             with self.subTest(mt):
                 self.assertEqual(self.name("any-" + mt, {"model_type": mt}), want)

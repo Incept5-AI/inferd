@@ -23,9 +23,9 @@ namespace {
 
 struct Req : srv::Stream {};
 
-// The server under test: srv::sample, as each server calls it (hy4 / ds: a row pointer and V; ink / glm5f: a vector).
+// The server under test: srv::sample, as each server calls it (ds: a row pointer and V; ink / glm5f: a vector).
 int draw(int server, const std::vector<float>& row, Req& r) {
-  static const srv::Dialect* d[] = {&srv::kHy4, &srv::kInk, &srv::kGlm5f, &srv::kDs};
+  static const srv::Dialect* d[] = {&srv::kInk, &srv::kGlm5f, &srv::kDs};
   return srv::sample(*d[server], row.data(), (int)row.size(), r);
 }
 
@@ -42,12 +42,12 @@ std::vector<float> make_row(int V, uint64_t key) {
 }  // namespace
 
 int main(int argc, char** argv) {
-  const char* names[] = {"hy4_server", "ink_server", "glm5f_server", "ds_server"};
+  const char* names[] = {"ink_server", "glm5f_server", "ds_server"};
   const char* procs[] = {"", R"({"presence_penalty":1.5})", R"({"min_p":0.05,"logit_bias":[[7,3.5]]})",
                          R"({"frequency_penalty":0.7,"repetition_penalty":1.2,"min_tokens":3})"};
   std::string text;
   long draws = 0;
-  for (int s = 0; s < 4; s++) {
+  for (int s = 0; s < 3; s++) {
     text += std::string("== ") + names[s] + "\n";
     for (int V : {1100, 5000})
       for (float temp : {0.f, 0.3f, 0.7f, 1.0f, 1.6f})
@@ -91,6 +91,6 @@ int main(int argc, char** argv) {
     fprintf(stderr, "sampler_test: FAIL: streams differ from tools/testdata/sampler_golden.txt (written to /tmp/sampler_out.txt)\n");
     return 1;
   }
-  printf("sampler_test: ok (%ld seeded draws, four servers)\n", draws);
+  printf("sampler_test: ok (%ld seeded draws, three servers)\n", draws);
   return 0;
 }

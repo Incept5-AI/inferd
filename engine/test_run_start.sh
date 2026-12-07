@@ -98,11 +98,11 @@ R=$E/run.sh SOCK1=$T/run/inferd-$P1.sock
 mkdir -p $M/Inkling-2-Mini
 print -r -- '{"architectures": ["Inkling2LoopForConditionalGeneration"], "model_type": "inkling2_loop", "text_config": {"model_type": "inkling2_loop_text"}}' > $M/Inkling-2-Mini/config.json
 for d in $E $O; do sed 's/inferd-\${2:t}/ink_server-${2:t}/' $d/build/inferd > $d/build/ink_server; chmod +x $d/build/ink_server; print metallib > $d/build/inkling.metallib; done
-# the Studio-class models with their own servers (29 Nov): fake ds_server / glm5f_server / hy4_server, three checkpoints
-for sv in ds_server glm5f_server hy4_server; do
+# the Studio-class models with their own servers (29 Nov): fake ds_server / glm5f_server, their checkpoints, and a
+# Hy4-flash checkpoint (removed after v0.7.2: refused)
+for sv in ds_server glm5f_server; do
   sed "s/inferd-\${2:t}/$sv-\${2:t}/" $E/build/inferd > $E/build/$sv; chmod +x $E/build/$sv
 done
-print metallib > $E/build/hy4.metallib
 mkdir -p $E/frontend/templates && print '{{ messages }}' > $E/frontend/templates/deepseek-v4.1-flash.jinja
 for mt in deepseek_v41:DSV41 glm5_next:G5F hy_v4_flash:HY4; do
   mkdir -p $M/${mt#*:}
@@ -544,8 +544,8 @@ br $R start --port $P1 --model $M/DSV41 --agents 16 --context 32768 --dry-run
 check "DeepSeek V4.1: --agents / --context override" eval '[[ $(line "engine    ") == *".tables.json 16 2048 32768" ]]'
 br $R start --port $P1 --model $M/G5F --dry-run
 check "GLM-5.3-Flash: glm5f_server 4 x 20480, 6 slots, 2048 rows" eval '[[ $(line "engine    ") == *" ./build/glm5f_server $M/G5F $SOCK1 4 20480 6 2048" && $(line "front end ") == *"--model $M/G5F "* ]]'
-br $R start --port $P1 --model $M/HY4 --agents 2 --dry-run
-check "Hy4-flash: hy4_server 2 x 135168, 2048 rows" eval '[[ $(line "engine    ") == *" ./build/hy4_server $M/HY4 $SOCK1 2 135168 2048" ]]'
+br $R start --port $P1 --model $M/HY4 --agents 2 --dry-run; rc=$?
+check "Hy4-flash (removed after v0.7.2): refused, even in a dry run, pointing at v0.7.2" eval '(( rc != 0 )) && has "Hy4-flash" && has "v0.7.2 is the last release" && has "last-with-hy4" && [[ $out != *"engine    "* ]]'
 BRRAM=128 br $R start --port $P1 --model $M/G5F --dry-run; rc=$?
 check "GLM-5.3-Flash on 128 GB: refused (needs 256 GB)" eval 'has "GLM-5.3-Flash needs a Mac with at least 256 GB"'
 BRRAM=256 br $R start --port $P1 --model $M/DSV41 --dry-run

@@ -31,10 +31,11 @@
 #                               --over-budget (or INFERD_OVER_BUDGET=1) starts it anyway. A Flash-Next checkpoint given
 #                               by path gets the flash-next sizing (28 Nov: it got the 27B's 140 GiB / 192 snapshots,
 #                               273.6 GiB of 224.0 under exact, and every request failed).
-#                               DeepSeek V4.1 Flash, GLM-5.3-Flash and Hy4-flash checkpoints (config model_type
-#                               deepseek_v41 / glm5_next / hy_v4_flash) start build/ds_server / glm5f_server / hy4_server
-#                               (Mac Studio class: DeepSeek 512 GB, the others 256 GB; --over-budget
-#                               overrides); defaults 8 x 135168 / 4 x 20480 / 4 x 135168, --agents / --context override.
+#                               DeepSeek V4.1 Flash and GLM-5.3-Flash checkpoints (config model_type
+#                               deepseek_v41 / glm5_next) start build/ds_server / glm5f_server
+#                               (Mac Studio class: DeepSeek 512 GB, GLM-5.3-Flash 256 GB; --over-budget
+#                               overrides); defaults 8 x 135168 / 4 x 20480, --agents / --context override.
+#                               Removed after v0.7.2 (refused with a pointer to that release): Hy4-flash.
 #                               DeepSeek: Engram tables (tools/ds_engram_tables.py) and, for a checkpoint without a chat
 #                               template, a view with frontend/templates/deepseek-v4.1-flash.jinja, cached in
 #                               INFERD_CACHE (~/Library/Caches/inferd); DS_TABLES overrides the tables file.
@@ -99,6 +100,20 @@ int_in() {  # name value lo hi
 DRY=0 NAMED=0
 need() {  # a check that stops a start; a dry run reports it and goes on
   if (( DRY )); then print -u2 -r -- "run.sh: warning (dry run): $*"; else die "$*"; fi
+}
+# Models removed from main after v0.7.2 (tier 3; config.json model_type -> name and the tag of the last commit that
+# serves them). A checkpoint of one of them is refused at once, even in a dry run, with one message.
+REMOVED_TYPES=(
+  hy_v4_flash  "Hy4-flash"     last-with-hy4
+)
+removed_check() {
+  [[ -n ${MODEL:-} && -f $MODEL/config.json ]] || return 0
+  local i mt=$(grep -o -E '"model_type": *"[^"]+"' $MODEL/config.json | head -1 | sed -E 's/.*"([^"]+)"$/\1/')
+  for (( i = 1; i < ${#REMOVED_TYPES}; i += 3 )); do
+    [[ $mt == ${REMOVED_TYPES[i]}* ]] &&
+      die "${REMOVED_TYPES[i+1]} ($MODEL, model_type $mt) is no longer supported: v0.7.2 is the last release that serves it (git tag ${REMOVED_TYPES[i+2]}; https://github.com/Incept5-AI/inferd/releases/tag/v0.7.2)"
+  done
+  return 0
 }
 sizing() {  # RAM GB -> RUNNING STEP KV SNAPS MAXCTX, SPILL_DEF (SSD tier GiB, 0 none), SIZING (docs/MACHINES.md), SNAP_PER
   if (( $1 < 48 )); then  # Mac mini M6, 32 GB: run.sh's own 32 GB line, auto KV beside the drafter, the SSD tier on
@@ -538,6 +553,7 @@ elif [[ ${1:-} == start ]]; then
     die "start needs --model (${(j:, :)INFERD_MODEL_NAMES} or a checkpoint directory)"
   fi
   gguf_detect
+  removed_check
   RAM_GB=${INFERD_RAM_GB:-$(( $(/usr/sbin/sysctl -n hw.memsize) / 1073741824 ))}
   int_in INFERD_RAM_GB "$RAM_GB" 1 1048576
   sizing $RAM_GB
@@ -621,22 +637,20 @@ elif [[ ${1:-} == start ]]; then
     SIZING="$SIZING, Inkling on a $INK_BUDGET GiB Metal budget"
   fi
   # The Mac Studio-class models with their own engine server (29 Nov, release): DeepSeek V4.1 Flash (ds_server),
-  # GLM-5.3-Flash (glm5f_server), Hy4-flash (hy4_server). Minimum memory: the Mac Studio classes they were gated on
-  # (DeepSeek 512 GB: its Engram tables stay on disk, the rest is resident; GLM-5.3-Flash and Hy4-flash 256 GB);
+  # GLM-5.3-Flash (glm5f_server). Minimum memory: the Mac Studio classes they were gated on
+  # (DeepSeek 512 GB: its Engram tables stay on disk, the rest is resident; GLM-5.3-Flash 256 GB);
   # --over-budget overrides. Defaults are the settings their gates and served references ran with; --agents
   # and --context override. No SSD tier, no separate drafter.
   BR=
   if (( ! INK )) && [[ -n ${MODEL:-} && -f $MODEL/config.json ]]; then
     if grep -q -E '"model_type": *"deepseek_v41' $MODEL/config.json; then BR=ds
-    elif grep -q -E '"model_type": *"glm5_next' $MODEL/config.json; then BR=glm5f
-    elif grep -q -E '"model_type": *"hy_v4_flash' $MODEL/config.json; then BR=hy4; fi
+    elif grep -q -E '"model_type": *"glm5_next' $MODEL/config.json; then BR=glm5f; fi
   fi
   if [[ -n $BR ]]; then
     o_spill=off DRAFT=
     case $BR in
       ds)    RUNNING=${o_agents:-8} MAXCTX=${o_ctx:-135168} STEP=2048 BRNAME="DeepSeek V4.1 Flash" BRMIN=512 ;;
       glm5f) RUNNING=${o_agents:-4} MAXCTX=${o_ctx:-20480} STEP=2048 BRNAME="GLM-5.3-Flash" BRMIN=256 ;;
-      hy4)   RUNNING=${o_agents:-4} MAXCTX=${o_ctx:-135168} STEP=2048 BRNAME="Hy4-flash" BRMIN=256 ;;
     esac
     int_in agents "$RUNNING" 1 4096
     int_in max_ctx "$MAXCTX" 256 16777216
@@ -815,6 +829,7 @@ int_in max_ctx "$MAXCTX" 256 16777216
 
 [[ -n ${MODEL:-} ]] || die "set MODEL to the checkpoint directory (e.g. MODEL=~/models/Qwen3.8-27B-4bit)"
 (( GGUF_DONE )) || gguf_detect
+removed_check
 (( GGUF || ${mmiss:-0} )) || [[ -d $MODEL && -f $MODEL/config.json ]] || need "MODEL=$MODEL is not a checkpoint directory (no config.json)${mhint:-}"
 # --quant converts bf16 weights (a bf16 / Hugging Face / GGUF source). An MLX checkpoint that is already quantised
 # (config.json "quantization": {...}, as mlx_lm / mlx_vlm write it) failed at load ("scales/biases are not [N, K/g]",
@@ -829,11 +844,9 @@ BRSRV= BRTAB= BRVIEW=
 case ${BR:-} in
   ds)    BRSRV=ds_server ;;
   glm5f) BRSRV=glm5f_server ;;
-  hy4)   BRSRV=hy4_server ;;
 esac
 if [[ -n $BRSRV ]]; then
   [[ -x build/$BRSRV && -f build/core.metallib ]] || need "build/$BRSRV or build/core.metallib is missing: run ./build.sh"
-  [[ $BR != hy4 || -f build/hy4.metallib ]] || need "build/hy4.metallib is missing: run ./build.sh"
 elif (( ${INK:-0} )); then
   [[ -x build/ink_server && -f build/inkling.metallib ]] || need "build/ink_server or build/inkling.metallib is missing: run ./build.sh"
   (( INK_FIT )) || print -u2 -r -- "run.sh: warning: Inkling $RUNNING x $MAXCTX does not fit the $INK_BUDGET GiB Metal budget even at 128 prefill rows (estimated $INK_EST GiB): lower --agents or --context"
@@ -919,7 +932,6 @@ BRARGS=()
 case ${BR:-} in
   ds)    BRARGS=("$MODEL" "$SOCK" "$BRTAB" $RUNNING $STEP $MAXCTX) ;;
   glm5f) BRARGS=("$MODEL" "$SOCK" $RUNNING $MAXCTX $(( RUNNING * 3 / 2 )) $STEP) ;;
-  hy4)   BRARGS=("$MODEL" "$SOCK" $RUNNING $MAXCTX $STEP) ;;
 esac
 if (( NAMED )); then  # what a named start resolved to, for the dry run and the start message
   mtp=${MTP:-0} spill=off
