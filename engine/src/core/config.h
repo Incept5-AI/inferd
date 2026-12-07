@@ -221,41 +221,8 @@ constexpr double kBig = 1e18;
   X(DS_ROWS_MCB, Perf, Exact, Atoi, 0, "", 0, 4, "DeepSeek V4.1 multi-row row kernels: columns a lane group for bf16 weights (2 or 4; 0 = DS_ROWS_MC). ds_rowsc_test (a Mac mini M5 Pro, 22 Nov): bf16 at 4 columns, head 129,280 x 5120 at 5 rows 6.7 -> 4.6 ms (x1.49 -> x1.04 of one row), mx8 at 4 is slower than at 2; every variant equals one-row calls bit for bit. Opt-in until timed") \
   X(DS_ROWS_NC, Perf, None, Atoi, 0, "", 0, 4, "DeepSeek V4.1: one-row row-kernel calls compute this many columns a lane group (2 or 4; other values: ds_rows); same bits") \
   X(DS_GPU_TOPK, Correctness, Exact, Flag, 1, "", 0, 1, "DeepSeek V4.1: indexer top-k and candidate blocks on the GPU (the host's sets bit for bit, no mid-step flush); 0 = host partial_sort") \
-  X(G5_QA8, Correctness, Approx, Flag, 0, "", 0, 1, "OPT-IN, GLM-5.3-Flash: int8-activation GEMMs (>= 256 rows). Cost not separable before the 21 Nov determinism fix (inside the run-to-run spread); gain with g5s_mla_mma: prefill +19-25% (P0 20 Nov)") \
-  X(G5_MMA, Correctness, Exact, Atoi, 16, "", 0, 1 << 20, "GLM-5.3-Flash: g5s_mla_mma prefill attention (hi/lo P) at steps of >= 64 rows, this many simdgroups (16 or 8; 0 = g5s_mla_mq). Default 16 since 21 Nov (user): quality indistinguishable from mq across 11 wide-set runs") \
-  X(G5_MMA_P16, Correctness, Approx, Flag, 0, "", 0, 1, "GLM-5.3-Flash g5s_mla_mma: bf16 P instead of the hi/lo split") \
-  X(G5_LMQA, Correctness, Exact, Atoi, 1, "", 0, 1, "GLM-5.3-Flash: attention of steps < 64 rows (decode) on LatentMqaDecode (split-K over keys, fp32 S/P/PV, fixed-order combine: byte-deterministic and batch invariant; refactor P19a) instead of g5s_mla_mq (0)") \
   X(FN_ATTN_P16, Correctness, Approx, Flag, 0, "", 0, 1, "Flash-Next attn_fn (decode / verify rows, QSA tiles): bf16 P instead of the hi/lo split (PPrec HiLo, the exact default since 22 Nov); on in `legacy`") \
   X(FN_ROUTER_BF16, Correctness, Approx, Flag, 0, "", 0, 1, "Flash-Next prefill (>= FN_ROUTER_GEMM rows): bf16 router logits (the bf16 GEMM) instead of fp32 (split-K GEMM, fp32 out, as decode); on in `legacy`") \
-  X(G5_M1, Correctness, Exact, Atoi, 1, "", 0, 1, "GLM-5.3-Flash: MoE layers of steps <= 8 rows (decode) on the m1 kernels (router logits, gate/up + shared expert with the top-k replayed in rank form, down; the combine folded into the mHC expand: 3 launches + the expand, fp32 fixed-order sums, built exact; refactor P19b) instead of the g5_rlog / g5_rsel / shared MLP / g5m_* chain (0)") \
-  X(G5_FASTR, Correctness, Exact, Atoi, 16, "", 8, 32, "GLM-5.3-Flash: the largest step (rows) that runs the decode fast paths (qmvf / qmvf_seg linears, fused KDA, m1 MoE, fused mHC boundaries, MLA norms; refactor P20): 8, 16 or 32. Every kernel is batch invariant, so a row's bits do not depend on it; 8 = the P19 gates") \
-  X(G5_KDA_FUSE, Correctness, Exact, Atoi, 1, "", 0, 1, "GLM-5.3-Flash: KDA layers of steps <= 8 rows (decode) as 3 launches: qmvf on the q|k|v|f_a|g_a|b in_proj stacked at load, the fused kda_step (f_b/g_b, conv, L2 norms, gates, delta rule, output norm; state in registers), qmvf o_proj; built exact (refactor P19c) instead of the 15-launch chain (0)") \
-  X(G5_PIPE, Correctness, Exact, Atoi, 1, "", 0, 1, "GLM-5.3-Flash greedy decode (glm5f_test dcbench; glm5f_server while every running request decodes greedily and the batch is unchanged, refactor P19j): one command buffer a step, GPU argmax into a pick ring feeding the next step, step n+1 committed before step n's pick is read (refactor P19d); 0 = host logits and host argmax") \
-  X(G5_HC_FUSE, Correctness, Exact, Atoi, 1, "", 0, 1, "GLM-5.3-Flash: mHC boundaries of steps <= 8 rows in 2 launches (g5b_part: the pending expand / MoE combine in place + mix partials; g5b_fin: mixes, collapse and the next RMSNorm), built exact (refactor P19e); 0 = expand, hcp_part, hcp_fin, rmsnorm") \
-  X(G5_BD2, Correctness, Exact, Atoi, 1, "", 0, 1, "GLM-5.3-Flash mHC boundary at D = 4096 (with G5_HC_FUSE): g5b_part2 on 128 threadgroups (one simdgroup of d each, the 25 sums split over 4 simdgroups) + g5b_fin1k2 adding its partials in g5b_part's order: same bytes as g5b_part + g5b_fin1k (refactor P19t); 0 = g5b_part on 16 threadgroups") \
-  X(G5_BDSK, Correctness, Exact, Atoi, 1, "", 0, 2, "GLM-5.3-Flash mHC boundary (with G5_BD2): the Sinkhorn off the collapse's critical path, same bytes as g5b_fin1k2 (refactor P19u). 1 = g5b_fin1k4 (one launch, a second threadgroup a row runs the Sinkhorn); 2 = g5b_fin1k3 + g5b_sk2 dispatched without a barrier before the next kernel (implies G5_CONC)") \
-  X(G5_PF_PHASES, Perf, Exact, Atoi, 3, "", 0, 3, "GLM-5.3-Flash prefill-sized steps (>= 64 rows) on the concurrent encoder (decode steps keep theirs; G5_CONC=1 not needed): independent GEMMs that share an input (KDA fa / ga / b / q / k / v, then fb / gb; the 64 per-head MLA GEMMs; dense / shared gate + up) run in one phase of the concurrent encoder, so the narrow ones overlap the wide ones; 2 = also KDA {conv, fb, gb} and {conv_tail, qk_l2, kda_gates} as phases; 3 = 2 + the shared expert inside the routed experts' command buffer, its gate / up, SwiGLU and down each in a phase with the experts'; scheduling only, same bits; default 3 since 25 Nov (main: the highest value that passes its gate), 0 = opt out; off under G5_QA8") \
-  X(G5_CONC, Perf, Exact, Atoi, 0, "", 0, 1, "GLM-5.3-Flash steps on a concurrent-dispatch encoder with a buffer barrier after every dispatch (the serial order; refactor P19u prices it alone)") \
-  X(G5_QMVF, Correctness, Exact, Atoi, 1, "", 0, 1, "GLM-5.3-Flash: linears of <= 8 rows with K in {1536, 4096, 8192, 12288, 16384} on qmvf (compile-time K, one weight read for every row, row groups; refactor P19g) instead of qmv4 / qmv8 (0)") \
-  X(G5_MLA_STACK, Correctness, Exact, Atoi, 1, "", 0, 1, "GLM-5.3-Flash: MLA sibling projections stacked at load (q_a | kv_a | indexer wk | weights_proj in runs of equal bits; q_b | indexer wq_b) and run as one qmvf_seg each at steps <= 8 rows (refactor P19h); 0 = separate linears") \
-  X(G5_M1_ROUTE, Correctness, Exact, Atoi, 1, "", 0, 1, "GLM-5.3-Flash m1 MoE at 2..8 rows: route each row once (m1_route2, rank form, the same picks and weights) instead of replaying the top-k in every gate/up threadgroup (refactor P19l); 0 = replay") \
-  X(G5_M1_SHR, Correctness, Exact, Atoi, 0, "", 0, 1, "GLM-5.3-Flash m1 MoE at 2..8 rows: one shared-expert slot computes every row in one pass over the shared weights (gate/up and down) instead of one slot per row reading them R times; per-row sums unchanged, identical bits (refactor P19l); 0 = a slot per row") \
-  X(G5_MLA_NORMS, Correctness, Exact, Atoi, 1, "", 0, 1, "GLM-5.3-Flash: MLA layers of steps <= 8 rows: q_a / kv_a RMSNorms, the indexer-key LayerNorm and the three cache writes in one launch (g5_mla_norms), the per-head o-projection writing token rows directly (no g5_heads_to_rows); same expressions, identical bits (refactor P19k); 0 = the separate kernels") \
-  X(G5_IDX_DEC, Correctness, Exact, Atoi, 1, "", 0, 1, "GLM-5.3-Flash: indexer scores of steps < 64 rows: the tiles g5s_idx_mma left to its scalar fallback (every decode row) on g5s_idx_dec (one row x 32 pools a 1,024-thread threadgroup, the same arithmetic: identical bits), grids sized by the live pool count (refactor P19i); 0 = g5s_idx_mma alone") \
-  X(G5_PRESIZE, Ops, None, Atoi, 1, "", 0, 1, "glm5f_server: size the step scratch at load with warm-up steps of the largest shapes this configuration makes (a prefill chunk past position 2048 beside max_running decode rows; decode-only steps on both pools), so the footprint is final before the first request (IDEAS #96)") \
-  X(G5_M1_UNIQ, Perf, Exact, Atoi, 2, "", 0, 4, "GLM-5.3-Flash m1 MoE: members a unique-expert slot (2 or 4): steps of >= G5_M1_UNIQ_MINR rows read each routed expert once for the rows that picked it (m1_plan4 slots) instead of once per pick; a row's sums are its own, identical bits (refactor P21); 0 = the pick form") \
-  X(G5_M1_UNIQ_MINR, Perf, Exact, Atoi, 4, "", 2, 64, "GLM-5.3-Flash m1 MoE: the smallest step (rows) that uses G5_M1_UNIQ's unique-expert slots") \
-  X(G5_FIT_FREE_GIB, Ops, None, Atoi, 0, "", 0, 4096, "glm5f_server: refuse to serve (exit 3) when the host has fewer free GiB than this after load and warm-up; use with PRETOUCH=1 and G5_PRESIZE=1 so that free is the real margin; 0 = no check") \
-  X(G5_SNAP_CHUNK, Ops, None, Atoi, 1, "", 0, 1, "glm5f_server: take a prompt's state snapshot at the START of its last prefill chunk, not at its end (IDEAS #91): a reply containing </think> makes GLM's template re-render the previous generation prompt's final </think> as <think>reasoning</think>, so the next turn diverges at the snapshot's last token and re-prefilled the whole context; the earlier point stays a prefix (cost of a resume from it: that chunk again). Bits unchanged (a host copy between steps); 0 = the prompt-end snapshot") \
-  X(G5_ROWCLASS, Correctness, Exact, Atoi, 1, "", 0, 1, "glm5f_server: each row class is a step of its own (decode rows; then one prefilling request's chunk of min(left, prefill_rows) rows, alone), so a request's chunk boundaries and kernels do not depend on the other requests and staggered replies equal alone replies (IDEAS #76); 0 = one ragged step with a shared prefill budget") \
-  X(G5_CLASS_PACK, Correctness, Exact, Atoi, 1, "", 0, 1, "glm5f_server with G5_ROWCLASS: a prompt-chunk step also takes other prefilling requests' chunks, in turn order, each cut as when its request is alone (min(left, prefill_rows)) and each > 64 rows, within prefill_rows. Above 64 rows a lone chunk already takes the prefill routes, so packed it keeps its kernels and bits (glm5f_test packstep: 35 / 35 chunks of 65..600 rows byte-identical); a chunk of <= 64 rows alone takes the decode-sized routes (LatentMqaDecode, GPU MoE, small mHC / router, qmm bm32 / qmvf) and stays a step of its own. Wins back the follow-up first-token cost of row classes (quick64 16 x 16k median 3.1-3.5 s -> 1.1-1.8 s); 0 = one request's chunk a step") \
-  X(G5_SHAPE, Perf, Exact, Str, 0, "", -kBig, kBig, "GLM-5.3-Flash decode read shapes, identical bits: gu=n<N>_r<R>,dn=n<N>_r<R> (m1 gate-up / down: simdgroups a threadgroup, weight rows a simdgroup), qf=r<R>_n<N> (qmvf at one row, K 4096 / 8192), gup / dnp / qfp = weight read-ahead in blocks (1, 3, 7), rr=1 (route once at one row); unset = gu n8_r2 (one-row steps n4_r1 since 23 Nov), dn n1_r2, qf r2_n2, no read-ahead, rr=1 (was 0)") \
-  X(G5_MMA_PF, Perf, Exact, Atoi, 1, "", 0, 1, "GLM-5.3-Flash prefill MLA attention (g5s_mla_mma, hi/lo P, running max): 1 (default since 25 Nov, identical bits) = the next key block loaded into registers while the current one computes (kernels/model/glm5f_mmapf.metal; 0 = opt out); same values, same ops, same order: identical bits (probe 24 Nov; default 25 Nov, LOG 04:20)") \
-  X(G5_IDX_NPL, Perf, Exact, Atoi, 0, "", 0, 4, "GLM-5.3-Flash g5s_idx_dec: pools a lane (1, 2, 4; identical bits); 0 = 4 at <= 8k live pool-rows, else 2") \
-  X(G5_IGATE_FUSE, Perf, Exact, Atoi, 1, "", 0, 1, "GLM-5.3-Flash decode-sized MLA layers (G5_MLA_NORMS): the index gate computed inside g5_mla_norms (g5_mla_norms_g, 16 more threadgroups a row) instead of its own g5_mm_raw_lm launch; needs G5_IGATE_LM=1; same products in the same order: identical bits expected; opt-in") \
-  X(G5_IGATE_LM, Perf, Exact, Atoi, 1, "", 0, 4, "GLM-5.3-Flash: the indexer pool gate stored lane-major at load for g5_mm_raw_lm (512 contiguous bytes a simdgroup read; each lane sums the same products in the same order); 2 / 4: that many gate rows a simdgroup (g5_mm_raw_lm2 / 4: x read once for them); identical bits expected; opt-in (the single-user gap on a Mac Studio M5 Ultra 512 GB)") \
-  X(G5_TOPK_ONE, Perf, Exact, Atoi, 1, "", 0, 1, "GLM-5.3-Flash: G5_TOPK_ML's top-512 select and key list in ONE launch (g5_tk_one: a 1,024-thread threadgroup per row, both radix passes in threadgroup memory); identical selection and list; opt-in (the single-user gap on a Mac Studio M5 Ultra 512 GB)") \
-  X(G5_TOPK_ML, Correctness, Exact, Atoi, 1, "", 0, 1, "GLM-5.3-Flash: top-512 select of steps < 64 rows on LatentMqaDecode in 3 multi-threadgroup launches (per-chunk radix histograms, then each chunk emits its windows of the ascending key list; no mask, no rescan; identical selection and list) (refactor P19i); 0 = g5s_idx_top2 + g5_lmqa_keys") \
   \
   /* ---- ops / deployment ---- */ \
   X(INFERD_HOME, Ops, None, Str, 0, "", -kBig, kBig, "install directory: build/core.metallib is read from here (default .)") \
@@ -508,8 +475,6 @@ constexpr double kBig = 1e18;
   X(DS_ENGRAM_MMAP, Perf, None, Flag, 0, "", 0, 1, "DeepSeek Engram rows by memcpy from a mapping instead of pread") \
   X(DS_ENGRAM_RESIDENT, Perf, None, Flag, 0, "", 0, 1, "DeepSeek Engram tables held in host memory") \
   X(DS_NO_PREFETCH, Perf, None, Present, 0, "", 0, 1, "DeepSeek server: no Engram prefetch of the next chunk") \
-  X(G5_QA8_MIN, Perf, None, Atoi, 256, "", -kBig, kBig, "GLM-5.3-Flash QA8 from this many rows") \
-  X(G5_KDA_DV, Perf, None, Atoi, 1, "", -kBig, kBig, "GLM-5.3-Flash KDA value split") \
   X(LMQA_PF_MIN, Correctness, Exact, Atoi, 1 << 30, "", 1, 1 << 30, "LatentMqaDecode: rows from which LMQA_PF_C / LMQA_PF_NAX / LMQA_PF_HG apply (test arms; default off)") \
   X(LMQA_PF_C, Correctness, Exact, Atoi, 0, "", 0, 256, "LatentMqaDecode: key chunk of prefill-sized steps (0 = the shape's chunk)") \
   X(LMQA_PF_NAX, Correctness, Exact, Flag, 0, "", 0, 1, "LatentMqaDecode: the NAX path on prefill-sized steps") \
@@ -548,10 +513,6 @@ constexpr double kBig = 1e18;
   X(DUMP_FILE, Debug, None, Str, 0, "", -kBig, kBig, "decode_test: DUMP_LAYERS output file") \
   X(PLE_DUMP, Debug, None, Str, 0, "", -kBig, kBig, "decode_test check: write the last step's PLE buffers (host rows, kv out, k, gv) to this file prefix") \
   X(LOGITS_ALL, Debug, None, Str, 0, "", -kBig, kBig, "decode_test check with chunk 1: every position's logits, float32 [T][vocab], to <prefix>_<b+1>.f32 per sequence (fidcmp.py's input)") \
-  X(G5_PROF, Debug, None, Flag, 0, "", 0, 1, "GLM-5.3-Flash per-section timing") \
-  X(G5_LAYERS, Debug, None, Atoi, 0, "all layers", -kBig, kBig, "GLM-5.3-Flash: run only the first N layers") \
-  X(G5_DUMP, Debug, None, Str, 0, "", -kBig, kBig, "GLM-5.3-Flash dump file") \
-  X(G5_SKIP, Debug, None, Str, 0, "", -kBig, kBig, "GLM-5.3-Flash: skip named parts") \
   X(DS_PROF, Debug, None, Present, 0, "", 0, 1, "DeepSeek per-section timing") \
   X(DS_TOPK_CHECK, Debug, None, Flag, 0, "", 0, 1, "DeepSeek: run the host top-k beside the GPU's and compare every row (flushes; testing)") \
   \
@@ -586,15 +547,6 @@ constexpr double kBig = 1e18;
   X(DS_ATTN_MMA_ROWS, Experiment, None, Atoi, 0, "", -kBig, kBig, "DeepSeek simdgroup-matrix attention from this many rows (3.5x slower)") \
   X(DS_NAIVE_INDEX, Experiment, None, Present, 0, "", 0, 1, "DeepSeek: naive indexer") \
   X(DS_NO_BF16_GEMM, Experiment, None, Present, 0, "", 0, 1, "DeepSeek: no bf16 GEMMs") \
-  X(G5_NO_QMV, Experiment, None, Present, 0, "", 0, 1, "GLM-5.3-Flash: no qmv") \
-  X(G5_HOST_MOE, Experiment, None, Present, 0, "", 0, 1, "GLM-5.3-Flash: MoE on the host") \
-  X(G5_HC_OLD, Experiment, None, Present, 0, "", 0, 1, "GLM-5.3-Flash: old HC kernels") \
-  X(G5_IDX_SCALAR, Experiment, None, Present, 0, "", 0, 1, "GLM-5.3-Flash: scalar indexer") \
-  X(G5_TOP_BISECT, Experiment, None, Present, 0, "", 0, 1, "GLM-5.3-Flash: bisection top-k instead of radix") \
-  X(G5_OLD_ATTN, Experiment, None, Present, 0, "", 0, 1, "GLM-5.3-Flash: old attention kernel") \
-  X(G5_MMA_LAZY, Experiment, None, Flag, 0, "", 0, 1, "GLM-5.3-Flash g5s_mla_mma lazy rescale") \
-  X(G5_ROUTER_OLD, Experiment, None, Present, 0, "", 0, 1, "GLM-5.3-Flash: old router") \
-  X(G5_NO_SNAP, Experiment, None, Present, 0, "", 0, 1, "GLM-5.3-Flash server: no snapshots") \
   X(GLM_ATTN_MMA, Experiment, None, Atoi, 1, "", -kBig, kBig, "GLM-5.3 key-split decode attention") \
   \
   /* ---- registered 28 Nov (knob registry Q1): read with getenv until then ---- */ \
@@ -636,9 +588,6 @@ constexpr double kBig = 1e18;
   X(TREE_SIM_TEMPS, Tool, None, Str, 0, "", -kBig, kBig, "spec_test tree simulation temperatures") \
   X(WEIGHTS_TEST_METALLIB, Tool, None, Str, 0, "", -kBig, kBig, "weights_test metallib") \
   X(WEIGHTS_TEST_VERBOSE, Tool, None, Present, 0, "", 0, 1, "weights_test: keep the children's stderr") \
-  X(G5_SKIPS, Tool, None, Str, 0, "", -kBig, kBig, "glm5f_test SKIP sets") \
-  X(G5_SHAPES, Tool, None, Str, 0, "", -kBig, kBig, "glm5f_test dcbench: G5_SHAPE sets separated by ; (- = the defaults, best = each family's fastest single-family set combined)") \
-  X(G5_LASTDEC, Tool, None, Present, 0, "", 0, 1, "glm5f_test last decode") \
   X(ANE_H, Tool, None, Atoi, 0, "", -kBig, kBig, "ane_probe: hidden size") \
   X(DS_MM_ALL, Tool, None, Present, 0, "", 0, 1, "ds_mm_test: every shape") \
   X(DS_MM_ONLY, Tool, None, Str, 0, "", -kBig, kBig, "ds_mm_test: one shape by name") \
@@ -652,11 +601,6 @@ constexpr double kBig = 1e18;
   X(FLEET_SNAP_GEN, Tool, None, Str, 0, "", -kBig, kBig, "snapgap_test: SNAP_GEN for the fleet runs") \
   X(FLEET_SWEEP, Tool, None, Present, 0, "", 0, 1, "snapgap_test: fleet sweep") \
   X(FLEET_VERBOSE, Tool, None, Present, 0, "", 0, 1, "snapgap_test: per-turn lines") \
-  X(G5_DUMPX, Tool, None, Str, 0, "", -kBig, kBig, "glm5f_test: dump hidden states to this file") \
-  X(G5_DUMPX_FROM, Tool, None, Atoi, 2048, "", -kBig, kBig, "glm5f_test G5_DUMPX: first position") \
-  X(G5_PF_SEQ, Tool, None, Atoi, 0, "", -kBig, kBig, "glm5f_test: sequence of G5_PF_TOKS") \
-  X(G5_PF_TOKS, Tool, None, Str, 0, "", -kBig, kBig, "glm5f_test: prefill token file") \
-  X(G5_STEP_PF, Tool, None, Atoi, 0, "", -kBig, kBig, "glm5f_test: prefill in steps of this many rows") \
   X(INV_SCEN, Tool, None, Str, 0, "", -kBig, kBig, "inv_dump: scenarios") \
   X(INV_SPILL_DIR, Tool, None, Str, 0, "", -kBig, kBig, "inv_dump: SSD tier directory") \
   X(KB_CONC, Tool, None, Atoi, 0, "", -kBig, kBig, "fn_kbench: concurrent encoder") \
@@ -825,21 +769,21 @@ inline const std::vector<PresetSet>& preset_exact() {
   static const std::vector<PresetSet> p = {
       {"KV8", "0"}, {"KV4", "0"}, {"ATTN_IQ", "0"}, {"W4A8", "0"}, {"QA8", "0"}, {"PF8", "0"}, {"MOE_QA8", "0"},
       {"GLM_A8", "0"}, {"GLM_ROUTER_BF16", "0"}, {"STATE_BF16", "0"}, {"ANE_UNITS", "0"}, {"QSA_DENSE", "0"},
-      {"FN_ALLOW_LONG", "0"}, {"DS_A8", "0"}, {"DS_A8D", "0"}, {"DS_CED", "0"}, {"DS_REPLAY", "0"}, {"DS_ATTN_NAX", "0"}, {"G5_QA8", "0"},
-      {"G5_MMA_P16", "0"}, {"FN_ATTN_P16", "0"}, {"FN_ROUTER_BF16", "0"}, {"INK_W8", "0"}};
+      {"FN_ALLOW_LONG", "0"}, {"DS_A8", "0"}, {"DS_A8D", "0"}, {"DS_CED", "0"}, {"DS_REPLAY", "0"}, {"DS_ATTN_NAX", "0"},
+      {"FN_ATTN_P16", "0"}, {"FN_ROUTER_BF16", "0"}, {"INK_W8", "0"}};
   return p;
 }
 // fast (user decision 21 Nov): exact plus only the options with no measurable cost on the machine class, which are
 // KV8 and ATTN_IQ, the same on every class. KV8 and ATTN_IQ are left to their registry defaults (on) and model rules
 // (KV8 stays off for Gemma-4, where it has a cost; ATTN_IQ off under KV4). Every int8-activation path (W4A8, QA8,
-// MOE_QA8, PF8, ANE_UNITS, GLM_A8, G5_QA8, DS_A8 / DS_A8D) is a separately named opt-in with its cost in the registry
+// MOE_QA8, PF8, ANE_UNITS, GLM_A8, DS_A8 / DS_A8D) is a separately named opt-in with its cost in the registry
 // row, in no preset. DeepSeek V4.1: DS_REPLAY=1 (decoder SWA bounded replay; KL below the exact-class attention
 // envelope, results/ds-replay-2026-11-28).
 inline const std::vector<PresetSet>& preset_fast() {
   static const std::vector<PresetSet> p = {
       {"KV4", "0"}, {"W4A8", "0"}, {"QA8", "0"}, {"PF8", "0"}, {"MOE_QA8", "0"}, {"GLM_A8", "0"},
       {"GLM_ROUTER_BF16", "0"}, {"STATE_BF16", "0"}, {"ANE_UNITS", "0"}, {"QSA_DENSE", "0"}, {"FN_ALLOW_LONG", "0"},
-      {"DS_A8", "0"}, {"DS_A8D", "0"}, {"DS_CED", "0"}, {"DS_REPLAY", "1"}, {"DS_ATTN_NAX", "0"}, {"G5_QA8", "0"}, {"G5_MMA_P16", "0"},
+      {"DS_A8", "0"}, {"DS_A8D", "0"}, {"DS_CED", "0"}, {"DS_REPLAY", "1"}, {"DS_ATTN_NAX", "0"},
       {"FN_ATTN_P16", "0"}, {"FN_ROUTER_BF16", "0"},
       {"INK_W8", "2"}};  // Inkling: the 8-bit head only (D10 passes at ~0 cost); INK_W8=3 (+ attention projections) is a named opt-in
   return p;
@@ -980,8 +924,7 @@ inline const char* bits_name(Bits b) {
 inline const std::set<std::string>& same_bits_set() {
   static const std::set<std::string> s = {
       "INK_GGV1", "INK_GGV_PM", "INK_GMIX", "INK_LEVELS", "DS_ROWS_U", "DS_ROWS_R1", "DS_WOA8", "DS_ROWS_MC",
-      "DS_ROWS_NC", "DS_XQMV_MR", "DS_DEC_PHASES", "DS_DRAFT_PHASES", "DS_ENGRAM_ASYNC", "G5_PF_PHASES", "G5_M1_UNIQ",
-      "G5_SHAPE", "G5_MMA_PF", "G5_IDX_NPL", "G5_IGATE_FUSE", "G5_IGATE_LM", "G5_TOPK_ONE", "QMM_BM16", "WXA16T_V",
+      "DS_ROWS_NC", "DS_XQMV_MR", "DS_DEC_PHASES", "DS_DRAFT_PHASES", "DS_ENGRAM_ASYNC", "QMM_BM16", "WXA16T_V",
       "WXA16T_64", "WXA16T_STILE", "QMMT_ADD", "QMMT_BM", "QMMT_SWZ", "QMMT_GLU", "QMMT_BN", "MOE_OGQ", "QSA_UG2",
       "QSA_IX_HPT", "FN_STILE", "FN_NARROW_RW", "FN_NARROW_RW_N", "FN_NARROW_RW2", "FN_NARROW_RW2_N",
       "FN_NATIVE_DEC", "GDN_TREE_NOPF",
@@ -1009,7 +952,6 @@ inline std::string models_of(size_t j) {
   if (kDefs[j].cls == Cls::Frontend) return "front end";
   if (pre("INK_")) return "inkling";
   if (pre("DS_") || n == "KO_STEPS") return "deepseek";
-  if (pre("G5_")) return "glm5f";
   if (pre("GLM_")) return "glm53";
   if (pre("LMQA_")) return "deepseek";
   if (pre("FN_") || pre("QSA") || pre("HC_") || pre("KB_")) return "flash-next";

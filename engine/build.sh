@@ -61,9 +61,6 @@ xcrun metal -std=metal4.0 -O3 -I third_party/mlx -c kernels/linear/qa8.metal -o 
 xcrun metal -std=metal4.0 -O3 -c kernels/model/glm.metal -o build/glm.air
 xcrun metal -std=metal4.0 -O3 -fno-fast-math -ffp-contract=off -c kernels/model/glm_qx.metal -o build/glm_qx.air  # strict math (R-invariant rows)
 xcrun metal -std=metal4.0 -O3 -c kernels/model/glm_smla.metal -o build/glm_smla.air
-xcrun metal -std=metal4.0 -O3 -c kernels/model/glm5f.metal -o build/glm5f.air
-xcrun metal -std=metal4.0 -O3 -c kernels/model/glm5f_mma.metal -o build/glm5f_mma.air
-xcrun metal -std=metal4.0 -O3 -c kernels/model/glm5f_mmapf.metal -o build/glm5f_mmapf.air  # G5_MMA_PF probe (same flags as glm5f_mma)
 xcrun metal -std=metal4.0 -O3 -I third_party/mlx -c kernels/moe/a8mx.metal -o build/a8mx.air
 xcrun metal -std=metal4.0 -O3 -c kernels/attn/dsattn_nax.metal -o build/dsattn_nax.air
 xcrun metal -std=metal4.0 -O3 -I third_party/mlx -c kernels/linear/mlx_fpq.metal -o build/mlx_fpq.air
@@ -77,13 +74,6 @@ EXACT=(-fno-fast-math -ffp-contract=off)
 # LatentMqa decode (src/ops/lmqa_decode.h): bit-exact by construction (PLAN §8)
 xcrun metal -std=metal4.0 -O3 "${EXACT[@]}" -c kernels/attn/latent_mqa_decode.metal -o build/lmqa.air
 xcrun metal -std=metal4.0 -O3 "${EXACT[@]}" -c kernels/attn/latent_mqa_nax.metal -o build/lmqa_nax.air
-# MoE decode m1 kernels (GLM-5.3-Flash steps <= 8 rows; refactor P19b): exact build, as lmqa
-xcrun metal -std=metal4.0 -O3 "${EXACT[@]}" -Wno-sometimes-uninitialized -c kernels/moe/moe_m1.metal -o build/moe_m1.air
-# GLM-5.3-Flash fused KDA decode (refactor P19c): qmvf + kda_step, exact build
-xcrun metal -std=metal4.0 -O3 "${EXACT[@]}" -c kernels/linear/qmv_fast.metal -o build/qmv_fast.air
-xcrun metal -std=metal4.0 -O3 "${EXACT[@]}" -c kernels/recur/kda_decode.metal -o build/kda_decode.air
-# GLM-5.3-Flash mHC boundary in 2 launches (refactor P19e), exact build
-xcrun metal -std=metal4.0 -O3 "${EXACT[@]}" -c kernels/model/g5_mhc.metal -o build/g5_mhc.air
 # StepPipeline (refactor X1): GPU greedy picks and the token feed (integer code), exact build
 xcrun metal -std=metal4.0 -O3 "${EXACT[@]}" -c kernels/model/pipeline.metal -o build/pipeline.air
 # DeepSeek V4.1 decode kernels (p20-ds; refactor L4), exact build
@@ -92,7 +82,7 @@ xcrun metal -std=metal4.0 -O3 "${EXACT[@]}" -c kernels/model/dsv41_rowst.metal -
 xcrun metal -std=metal4.1 -O3 -fno-fast-math -c kernels/model/dsv41_mma.metal -o build/dsv41_mma.air  # p20-ds matmul2d row tiles (metal4.1: fp8 tensors); drafts only
 xcrun metal -std=metal4.0 -O3 "${EXACT[@]}" -c kernels/model/qsa_ix.metal -o build/qsa_ix.air  # QSA_IX: indexed in-place QSA prefill attention (own file)
 xcrun metal -std=metal4.0 -O3 "${EXACT[@]}" -c kernels/moe/moe_x.metal -o build/moe_x.air  # ROW_INV: strict copies of the Qwen MoE row kernels
-xcrun metallib build/tree.air build/qmvb.air build/wxa16.air build/qmm_tiled.air build/qwen4.air build/mlx_gather.air build/moe.air build/w4a8.air build/ane.air build/attn_mpp.air build/core.air build/mlx_qmm.air build/mlx_qmm_sg.air build/qmm_splitk.air build/spec.air build/mlx_attn.air build/attn_paged.air build/mlx_gemm.air build/mlx_gemm_splitk.air build/fnp_gather.air build/pf8.air build/qa8.air build/glm.air build/glm_qx.air build/glm_smla.air build/glm5f.air build/glm5f_mma.air build/glm5f_mmapf.air build/mlx_fpq.air build/mlx_fpq_nax.air build/dsv41.air build/a8mx.air build/dsattn_nax.air build/lmqa.air build/lmqa_nax.air build/dsv41_dec.air build/dsv41_mma.air build/dsv41_gqmv.air build/moe_m1.air build/qmv_fast.air build/kda_decode.air build/g5_mhc.air build/pipeline.air build/dsv41_rowst.air build/qsa_ug.air build/qsa_ix.air build/qsa_nx.air build/qsa_nx8.air build/omg_gather.air build/gdn_pipe.air build/moe_x.air -o build/core.metallib
+xcrun metallib build/tree.air build/qmvb.air build/wxa16.air build/qmm_tiled.air build/qwen4.air build/mlx_gather.air build/moe.air build/w4a8.air build/ane.air build/attn_mpp.air build/core.air build/mlx_qmm.air build/mlx_qmm_sg.air build/qmm_splitk.air build/spec.air build/mlx_attn.air build/attn_paged.air build/mlx_gemm.air build/mlx_gemm_splitk.air build/fnp_gather.air build/pf8.air build/qa8.air build/glm.air build/glm_qx.air build/glm_smla.air build/mlx_fpq.air build/mlx_fpq_nax.air build/dsv41.air build/a8mx.air build/dsattn_nax.air build/lmqa.air build/lmqa_nax.air build/dsv41_dec.air build/dsv41_mma.air build/dsv41_gqmv.air build/pipeline.air build/dsv41_rowst.air build/qsa_ug.air build/qsa_ix.air build/qsa_nx.air build/qsa_nx8.air build/omg_gather.air build/gdn_pipe.air build/moe_x.air -o build/core.metallib
 clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framework IOKit -framework IOSurface tools/decode_test.mm -o build/decode_test
 clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framework IOKit -framework IOSurface tools/server.mm -o build/inferd
 clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framework IOKit -framework IOSurface tools/spec_test.mm -o build/spec_test
@@ -102,11 +92,6 @@ clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framew
 clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framework IOKit -framework IOSurface tools/kv_check.mm -o build/kv_check
 clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framework IOKit -framework IOSurface tools/ckpt_convert.mm -o build/ckpt_convert  # conversion cache without the model (Qwen4 GGUF on 32 GB Macs)
 clang++ -std=c++20 -O2 -ffp-contract=off -Isrc tools/gguf_q4_map_check.cc -o build/gguf_q4_map_check  # Qwen4 GGUF map vs an MLX checkpoint (host-only)
-clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framework IOKit -framework IOSurface tools/glm5f_test.mm -o build/glm5f_test  # GLM-5.3-Flash first light
-clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framework IOKit -framework IOSurface tools/glm5f_server.mm -o build/glm5f_server  # GLM-5.3-Flash engine server
-clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framework IOKit -framework IOSurface tools/g5b_check.mm -o build/g5b_check  # P19e mHC boundary kernels vs the old chain (synthetic)
-clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framework IOKit -framework IOSurface tools/g5i_check.mm -o build/g5i_check  # P19i decode indexer kernels vs the old chain (synthetic)
-clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framework IOKit -framework IOSurface tools/g5m_check.mm -o build/g5m_check  # the index-gate GEMV forms vs g5_mm_raw (synthetic)
 clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framework IOKit -framework IOSurface tools/qsa_bench.mm -o build/qsa_bench
 clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framework IOKit -framework IOSurface tools/fn_gemm.mm -o build/decode_test_fngemm
 clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framework IOKit -framework IOSurface tools/qsa_stats.mm -o build/decode_test_qsastats

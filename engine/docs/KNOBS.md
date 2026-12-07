@@ -1,6 +1,6 @@
 # inferd knobs
 
-Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 630 knobs: 60 same-bits, 119 bit-changing, 231 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 94 experimental, 126 tooling.
+Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 574 knobs: 52 same-bits, 99 bit-changing, 224 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 81 experimental, 118 tooling.
 
 Values are those after the preset layer and before any model rule; `*` = the default has a model / machine / launch rule (see the doc). `--knobs` (or `INFERD_KNOBS=1`) prints the same table from a binary; `--print-config` prints the values a loaded server resolved.
 
@@ -22,7 +22,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `FN_ATTN_P16` | 0 | 0 | 1 | 0 | bit-changing | flash-next | Flash-Next attn_fn (decode / verify rows, QSA tiles): bf16 P instead of the hi/lo split (PPrec HiLo, the exact default since 22 Nov); on in `legacy` |
 | `FN_ROUTER_BF16` | 0 | 0 | 1 | 0 | bit-changing | flash-next | Flash-Next prefill (>= FN_ROUTER_GEMM rows): bf16 router logits (the bf16 GEMM) instead of fp32 (split-K GEMM, fp32 out, as decode); on in `legacy` |
 
-## correctness (119)
+## correctness (99)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -98,28 +98,8 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `DS_ATTN_HL` | bit-changing | deepseek | 16 | 16 | 16 | 16 | DeepSeek V4.1: tensor-unit prefill attention with P as bf16 hi + lo (P25 HiLo, fp32-class: tools/ds_attn_test) from this many rows (0 = ds_attn3) |
 | `DS_ROUTER_RANK` | bit-changing | deepseek | 0 | 0 | 0 | 0 | DeepSeek V4.1: expert routing in rank form (ds_router_rank: the same picks, ranks counted in parallel). Off since 22 Nov: 58.8 us a call vs ds_router_topk 23.5 (s8 / s3b PROF_KERNELS, B=1 16k) |
 | `DS_GPU_TOPK` | bit-changing | deepseek | 1 | 1 | 1 | 1 | DeepSeek V4.1: indexer top-k and candidate blocks on the GPU (the host's sets bit for bit, no mid-step flush); 0 = host partial_sort |
-| `G5_QA8` | bit-changing | glm5f | 0 | 0 | 0 | 0 | OPT-IN, GLM-5.3-Flash: int8-activation GEMMs (>= 256 rows). Cost not separable before the 21 Nov determinism fix (inside the run-to-run spread); gain with g5s_mla_mma: prefill +19-25% (P0 20 Nov) |
-| `G5_MMA` | bit-changing | glm5f | 16 | 16 | 16 | 16 | GLM-5.3-Flash: g5s_mla_mma prefill attention (hi/lo P) at steps of >= 64 rows, this many simdgroups (16 or 8; 0 = g5s_mla_mq). Default 16 since 21 Nov (user): quality indistinguishable from mq across 11 wide-set runs |
-| `G5_MMA_P16` | bit-changing | glm5f | 0 | 0 | 0 | 0 | GLM-5.3-Flash g5s_mla_mma: bf16 P instead of the hi/lo split |
-| `G5_LMQA` | bit-changing | glm5f | 1 | 1 | 1 | 1 | GLM-5.3-Flash: attention of steps < 64 rows (decode) on LatentMqaDecode (split-K over keys, fp32 S/P/PV, fixed-order combine: byte-deterministic and batch invariant; refactor P19a) instead of g5s_mla_mq (0) |
 | `FN_ATTN_P16` | bit-changing | flash-next | 0 | 0 | 0 | 1 | Flash-Next attn_fn (decode / verify rows, QSA tiles): bf16 P instead of the hi/lo split (PPrec HiLo, the exact default since 22 Nov); on in `legacy` |
 | `FN_ROUTER_BF16` | bit-changing | flash-next | 0 | 0 | 0 | 1 | Flash-Next prefill (>= FN_ROUTER_GEMM rows): bf16 router logits (the bf16 GEMM) instead of fp32 (split-K GEMM, fp32 out, as decode); on in `legacy` |
-| `G5_M1` | bit-changing | glm5f | 1 | 1 | 1 | 1 | GLM-5.3-Flash: MoE layers of steps <= 8 rows (decode) on the m1 kernels (router logits, gate/up + shared expert with the top-k replayed in rank form, down; the combine folded into the mHC expand: 3 launches + the expand, fp32 fixed-order sums, built exact; refactor P19b) instead of the g5_rlog / g5_... |
-| `G5_FASTR` | bit-changing | glm5f | 16 | 16 | 16 | 16 | GLM-5.3-Flash: the largest step (rows) that runs the decode fast paths (qmvf / qmvf_seg linears, fused KDA, m1 MoE, fused mHC boundaries, MLA norms; refactor P20): 8, 16 or 32. Every kernel is batch invariant, so a row's bits do not depend on it; 8 = the P19 gates |
-| `G5_KDA_FUSE` | bit-changing | glm5f | 1 | 1 | 1 | 1 | GLM-5.3-Flash: KDA layers of steps <= 8 rows (decode) as 3 launches: qmvf on the q\|k\|v\|f_a\|g_a\|b in_proj stacked at load, the fused kda_step (f_b/g_b, conv, L2 norms, gates, delta rule, output norm; state in registers), qmvf o_proj; built exact (refactor P19c) instead of the 15-launch chain (0) |
-| `G5_PIPE` | bit-changing | glm5f | 1 | 1 | 1 | 1 | GLM-5.3-Flash greedy decode (glm5f_test dcbench; glm5f_server while every running request decodes greedily and the batch is unchanged, refactor P19j): one command buffer a step, GPU argmax into a pick ring feeding the next step, step n+1 committed before step n's pick is read (refactor P19d); 0 = ho... |
-| `G5_HC_FUSE` | bit-changing | glm5f | 1 | 1 | 1 | 1 | GLM-5.3-Flash: mHC boundaries of steps <= 8 rows in 2 launches (g5b_part: the pending expand / MoE combine in place + mix partials; g5b_fin: mixes, collapse and the next RMSNorm), built exact (refactor P19e); 0 = expand, hcp_part, hcp_fin, rmsnorm |
-| `G5_BD2` | bit-changing | glm5f | 1 | 1 | 1 | 1 | GLM-5.3-Flash mHC boundary at D = 4096 (with G5_HC_FUSE): g5b_part2 on 128 threadgroups (one simdgroup of d each, the 25 sums split over 4 simdgroups) + g5b_fin1k2 adding its partials in g5b_part's order: same bytes as g5b_part + g5b_fin1k (refactor P19t); 0 = g5b_part on 16 threadgroups |
-| `G5_BDSK` | bit-changing | glm5f | 1 | 1 | 1 | 1 | GLM-5.3-Flash mHC boundary (with G5_BD2): the Sinkhorn off the collapse's critical path, same bytes as g5b_fin1k2 (refactor P19u). 1 = g5b_fin1k4 (one launch, a second threadgroup a row runs the Sinkhorn); 2 = g5b_fin1k3 + g5b_sk2 dispatched without a barrier before the next kernel (implies G5_CONC) |
-| `G5_QMVF` | bit-changing | glm5f | 1 | 1 | 1 | 1 | GLM-5.3-Flash: linears of <= 8 rows with K in {1536, 4096, 8192, 12288, 16384} on qmvf (compile-time K, one weight read for every row, row groups; refactor P19g) instead of qmv4 / qmv8 (0) |
-| `G5_MLA_STACK` | bit-changing | glm5f | 1 | 1 | 1 | 1 | GLM-5.3-Flash: MLA sibling projections stacked at load (q_a \| kv_a \| indexer wk \| weights_proj in runs of equal bits; q_b \| indexer wq_b) and run as one qmvf_seg each at steps <= 8 rows (refactor P19h); 0 = separate linears |
-| `G5_M1_ROUTE` | bit-changing | glm5f | 1 | 1 | 1 | 1 | GLM-5.3-Flash m1 MoE at 2..8 rows: route each row once (m1_route2, rank form, the same picks and weights) instead of replaying the top-k in every gate/up threadgroup (refactor P19l); 0 = replay |
-| `G5_M1_SHR` | bit-changing | glm5f | 0 | 0 | 0 | 0 | GLM-5.3-Flash m1 MoE at 2..8 rows: one shared-expert slot computes every row in one pass over the shared weights (gate/up and down) instead of one slot per row reading them R times; per-row sums unchanged, identical bits (refactor P19l); 0 = a slot per row |
-| `G5_MLA_NORMS` | bit-changing | glm5f | 1 | 1 | 1 | 1 | GLM-5.3-Flash: MLA layers of steps <= 8 rows: q_a / kv_a RMSNorms, the indexer-key LayerNorm and the three cache writes in one launch (g5_mla_norms), the per-head o-projection writing token rows directly (no g5_heads_to_rows); same expressions, identical bits (refactor P19k); 0 = the separate kernel... |
-| `G5_IDX_DEC` | bit-changing | glm5f | 1 | 1 | 1 | 1 | GLM-5.3-Flash: indexer scores of steps < 64 rows: the tiles g5s_idx_mma left to its scalar fallback (every decode row) on g5s_idx_dec (one row x 32 pools a 1,024-thread threadgroup, the same arithmetic: identical bits), grids sized by the live pool count (refactor P19i); 0 = g5s_idx_mma alone |
-| `G5_ROWCLASS` | bit-changing | glm5f | 1 | 1 | 1 | 1 | glm5f_server: each row class is a step of its own (decode rows; then one prefilling request's chunk of min(left, prefill_rows) rows, alone), so a request's chunk boundaries and kernels do not depend on the other requests and staggered replies equal alone replies (IDEAS #76); 0 = one ragged step with... |
-| `G5_CLASS_PACK` | bit-changing | glm5f | 1 | 1 | 1 | 1 | glm5f_server with G5_ROWCLASS: a prompt-chunk step also takes other prefilling requests' chunks, in turn order, each cut as when its request is alone (min(left, prefill_rows)) and each > 64 rows, within prefill_rows. Above 64 rows a lone chunk already takes the prefill routes, so packed it keeps its... |
-| `G5_TOPK_ML` | bit-changing | glm5f | 1 | 1 | 1 | 1 | GLM-5.3-Flash: top-512 select of steps < 64 rows on LatentMqaDecode in 3 multi-threadgroup launches (per-chunk radix histograms, then each chunk emits its windows of the ascending key list; no mask, no rescan; identical selection and list) (refactor P19i); 0 = g5s_idx_top2 + g5_lmqa_keys |
 | `DS_CLASS` | bit-changing | deepseek | 1 | 1 | 1 | 1 | DeepSeek server (IDEAS #76): no mixed steps. A step holds either every decode row or ONE request's prompt chunk (requests take turns), cut where it is cut when the request is alone, so a reply does not depend on who else is being served; 0 = decode rows and prompt chunks share a step (the old rule: ... |
 | `DS_CLASS_PACK` | bit-changing | deepseek | 1 | 1 | 1 | 1 | DeepSeek server with DS_CLASS: a prompt-chunk step also takes other prefilling requests' chunks, in turn order, each cut as when its request is alone, each > max(32, DS_GATHER_ROWS) = 64 rows (alone, a chunk of <= 64 rows runs the routed experts on the gather GEMVs; packed it would run the expert GE... |
 | `FN_GDN_PIPE` | bit-changing | flash-next | 0 | 0 | 0 | 0 | Flash-Next prefill (FN_GDN_PF steps): the Gated DeltaNet recurrence on oMLX 0.8.2's software-pipelined blocked-sequential kernel (kernels/model/gdn_pipe.metal: 8 lanes per value row, 12-token blocks). Same per-step fp32 math as gdn_step_r, another summation order of the two dots: output bits differ ... |
@@ -146,7 +126,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `X1_PICK` | bit-changing | all | 0 | 0 | 0 | 0 | StepPipeline (refactor X1, stage 2): a greedy row without a grammar or logit processing takes its token from the GPU's pick ring (row_pick: the host argmax's rule, lowest index on ties) instead of a host argmax over the logits, and a lone decode row's token is fed from the previous step's pick on th... |
 | `X1_LOOK` | bit-changing | all | 0 | 0 | 0 | 0 | StepPipeline (refactor X1, stage 3; needs X1_PICK=1 and no drafter): while every running request decodes greedily with no grammar, logit processing or logprobs and nothing waits, step n+1 (tokens fed from step n's picks on the GPU) is recorded and submitted before step n's picks are read. Drains (wa... |
 
-## perf (248)
+## perf (236)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -187,16 +167,6 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `DS_ROWS_T_MIN` | bit-changing? | deepseek | 4 | 4 | 4 | 4 | DeepSeek V4.1 DS_ROWS_T: the fewest rows a call takes the tiles (default 4: the Ultra unit test has them behind ds_rowsc at 2-3 rows, ahead from 4; rt1 K3 = 4 rows +5.8% in situ) |
 | `DS_ROWS_MCB` | bit-changing? | deepseek | 0 | 0 | 0 | 0 | DeepSeek V4.1 multi-row row kernels: columns a lane group for bf16 weights (2 or 4; 0 = DS_ROWS_MC). ds_rowsc_test (a Mac mini M5 Pro, 22 Nov): bf16 at 4 columns, head 129,280 x 5120 at 5 rows 6.7 -> 4.6 ms (x1.49 -> x1.04 of one row), mx8 at 4 is slower than at 2; every variant equals one-row calls... |
 | `DS_ROWS_NC` | same-bits | deepseek | 0 | 0 | 0 | 0 | DeepSeek V4.1: one-row row-kernel calls compute this many columns a lane group (2 or 4; other values: ds_rows); same bits |
-| `G5_PF_PHASES` | same-bits | glm5f | 3 | 3 | 3 | 3 | GLM-5.3-Flash prefill-sized steps (>= 64 rows) on the concurrent encoder (decode steps keep theirs; G5_CONC=1 not needed): independent GEMMs that share an input (KDA fa / ga / b / q / k / v, then fb / gb; the 64 per-head MLA GEMMs; dense / shared gate + up) run in one phase of the concurrent encoder... |
-| `G5_CONC` | bit-changing? | glm5f | 0 | 0 | 0 | 0 | GLM-5.3-Flash steps on a concurrent-dispatch encoder with a buffer barrier after every dispatch (the serial order; refactor P19u prices it alone) |
-| `G5_M1_UNIQ` | same-bits | glm5f | 2 | 2 | 2 | 2 | GLM-5.3-Flash m1 MoE: members a unique-expert slot (2 or 4): steps of >= G5_M1_UNIQ_MINR rows read each routed expert once for the rows that picked it (m1_plan4 slots) instead of once per pick; a row's sums are its own, identical bits (refactor P21); 0 = the pick form |
-| `G5_M1_UNIQ_MINR` | bit-changing? | glm5f | 4 | 4 | 4 | 4 | GLM-5.3-Flash m1 MoE: the smallest step (rows) that uses G5_M1_UNIQ's unique-expert slots |
-| `G5_SHAPE` | same-bits | glm5f | - | - | - | - | GLM-5.3-Flash decode read shapes, identical bits: gu=n<N>_r<R>,dn=n<N>_r<R> (m1 gate-up / down: simdgroups a threadgroup, weight rows a simdgroup), qf=r<R>_n<N> (qmvf at one row, K 4096 / 8192), gup / dnp / qfp = weight read-ahead in blocks (1, 3, 7), rr=1 (route once at one row); unset = gu n8_r2 (... |
-| `G5_MMA_PF` | same-bits | glm5f | 1 | 1 | 1 | 1 | GLM-5.3-Flash prefill MLA attention (g5s_mla_mma, hi/lo P, running max): 1 (default since 25 Nov, identical bits) = the next key block loaded into registers while the current one computes (kernels/model/glm5f_mmapf.metal; 0 = opt out); same values, same ops, same order: identical bits (probe 24 Nov;... |
-| `G5_IDX_NPL` | same-bits | glm5f | 0 | 0 | 0 | 0 | GLM-5.3-Flash g5s_idx_dec: pools a lane (1, 2, 4; identical bits); 0 = 4 at <= 8k live pool-rows, else 2 |
-| `G5_IGATE_FUSE` | same-bits | glm5f | 1 | 1 | 1 | 1 | GLM-5.3-Flash decode-sized MLA layers (G5_MLA_NORMS): the index gate computed inside g5_mla_norms (g5_mla_norms_g, 16 more threadgroups a row) instead of its own g5_mm_raw_lm launch; needs G5_IGATE_LM=1; same products in the same order: identical bits expected; opt-in |
-| `G5_IGATE_LM` | same-bits | glm5f | 1 | 1 | 1 | 1 | GLM-5.3-Flash: the indexer pool gate stored lane-major at load for g5_mm_raw_lm (512 contiguous bytes a simdgroup read; each lane sums the same products in the same order); 2 / 4: that many gate rows a simdgroup (g5_mm_raw_lm2 / 4: x read once for them); identical bits expected; opt-in (the single-u... |
-| `G5_TOPK_ONE` | same-bits | glm5f | 1 | 1 | 1 | 1 | GLM-5.3-Flash: G5_TOPK_ML's top-512 select and key list in ONE launch (g5_tk_one: a 1,024-thread threadgroup per row, both radix passes in threadgroup memory); identical selection and list; opt-in (the single-user gap on a Mac Studio M5 Ultra 512 GB) |
 | `ELASTIC_EXTENT` | bit-changing? | all | 512 | 512 | 512 | 512 | elastic KV: blocks per extent, the unit of commit (512 = 16,384 tokens) |
 | `ELASTIC_PAGE_KB` | bit-changing? | all | 64 | 64 | 64 | 64 | elastic KV: sparse page size of the KV data buffers (16, 64 or 256 KiB; scales use min(this, 64)) |
 | `ELASTIC_TICK_MS` | bit-changing? | all | 100 | 100 | 100 | 100 | elastic KV: how often an engine publishes its holdings and answers others' wants |
@@ -387,8 +357,6 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `DS_ENGRAM_MMAP` | same-bits | deepseek | 0 | 0 | 0 | 0 | DeepSeek Engram rows by memcpy from a mapping instead of pread |
 | `DS_ENGRAM_RESIDENT` | same-bits | deepseek | 0 | 0 | 0 | 0 | DeepSeek Engram tables held in host memory |
 | `DS_NO_PREFETCH` | same-bits | deepseek | 0 | 0 | 0 | 0 | DeepSeek server: no Engram prefetch of the next chunk |
-| `G5_QA8_MIN` | bit-changing? | glm5f | 256 | 256 | 256 | 256 | GLM-5.3-Flash QA8 from this many rows |
-| `G5_KDA_DV` | bit-changing? | glm5f | 1 | 1 | 1 | 1 | GLM-5.3-Flash KDA value split |
 | `LMQA_PF_HG` | bit-changing? | deepseek | 0 | 0 | 0 | 0 | LatentMqaDecode: head group of prefill-sized steps (0 = the route's) |
 | `SNAP_KEEP_GAP` | same-bits | all | 0 | 0 | 0 | 0 | (opt-in: 64 cost follow-up rows on the 27B, fn-decode §32) when a turn ends within this many tokens after its chain's deepest snapshot, keep the newest shallower snapshot at least this far before the end out of redundant eviction: a follow-up whose re-rendered reply leaves the chain near its end (Q... |
 | `SNAP_HOLD_WAIT` | bit-changing? | all | 1 | 1 | 1 | 1 | slot eviction spares the snapshot each waiting request will resume from (its deepest snapshot on the trie), taking it only when nothing else is left (q27fleet 29 Nov: admitting 64 agents at once dropped the primed snapshots of agents admitted later in the same call as 'redundant' (their earlier turn... |
@@ -399,7 +367,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `DS_XQMV_MR` | same-bits | deepseek | 1 | 1 | 1 | 1 | DeepSeek ds_xqmv: 0 keeps 8 pairs an expert in the accumulators; any other value (or unset) sizes them for the call's rows (2 / 4 / 8; IDEAS #59, same bits) |
 | `Q4_BLOCK_CAP` | bit-changing? | all | 8 | 8 | 8 | 8 | DFlash2 on Qwen4-35B-A3B: the most rows of a draft block (0.7.1 capped it at 8 for a verify bug found to be the PLE n-gram ids, q4-single 6 Dec) |
 
-## ops (43)
+## ops (40)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -409,9 +377,6 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `LOAD_BUDGET_S` | bit-changing? | all | 30 | 30 | 30 | 30 | start-up budget (s, user 28 Nov): a converted load estimated above it writes the conversion cache (LOAD_CACHE=-1) |
 | `INK_RING_REPLY` | bit-changing? | inkling | 1024 | 1024 | 1024 | 1024 | ink_server: the longest reply after which a follow-up turn still resumes from the snapshot at its prompt's end (ring slack: 164 KB per row per slot, so 1024 costs ~168 MB a slot; lower it on tight boxes, at the price of a full re-prefill after longer replies). Read in tools/ink_server.mm |
 | `DS_DSPARK_DUMP` | bit-changing? | deepseek | - | - | - | - | DeepSeek V4.1 DSpark: write every ingest's taps and every draft's candidates, logits and head rows to this file (offline reference check, tools/ds_dspark_ref.py; no effect on output) |
-| `G5_PRESIZE` | bit-changing? | glm5f | 1 | 1 | 1 | 1 | glm5f_server: size the step scratch at load with warm-up steps of the largest shapes this configuration makes (a prefill chunk past position 2048 beside max_running decode rows; decode-only steps on both pools), so the footprint is final before the first request (IDEAS #96) |
-| `G5_FIT_FREE_GIB` | bit-changing? | glm5f | 0 | 0 | 0 | 0 | glm5f_server: refuse to serve (exit 3) when the host has fewer free GiB than this after load and warm-up; use with PRETOUCH=1 and G5_PRESIZE=1 so that free is the real margin; 0 = no check |
-| `G5_SNAP_CHUNK` | bit-changing? | glm5f | 1 | 1 | 1 | 1 | glm5f_server: take a prompt's state snapshot at the START of its last prefill chunk, not at its end (IDEAS #91): a reply containing </think> makes GLM's template re-render the previous generation prompt's final </think> as <think>reasoning</think>, so the next turn diverges at the snapshot's last to... |
 | `INFERD_HOME` | same-bits | all | - | - | - | - | install directory: build/core.metallib is read from here (default .) |
 | `INFERD_NOCACHE` | same-bits | all | 1 | 1 | 1 | 1 | read the checkpoint past the file cache (aligned reads); 0 caches (warns when > 25% of RAM or > 50% of free memory) |
 | `INFERD_PRESET` | same-bits | all | - | - | - | - | quality preset: exact (the default), fast (exact + KV8 + ATTN_IQ; Inkling INK_W8=2; DeepSeek DS_REPLAY=1), ane (exact + the 32-unit Neural Engine FFN split in prefill, an approximation) or legacy (the pre-21-Nov defaults, comparisons only) |
@@ -447,7 +412,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `PRETOUCH` | same-bits | all | 0 | 0 | 0 | 0 | touch every page of each GPU buffer when it is allocated (it is zero then): the whole footprint is physical at load, so a server that does not fit fails at load rather than at its first step, when the untouched KV pool and scratch are first backed (GLM-5.3-Flash, 256 GB Studio, 23 Nov: free fell 30 ... |
 | `INFERD_KNOBS` | same-bits | all | 0 | 0 | 0 | 0 | 1 (or --knobs): print the knob table (class, landing class, models, default, exact / fast / legacy / ane values, resolved value) after the preset layer, then exit; no model is loaded |
 
-## debug (47)
+## debug (43)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -488,10 +453,6 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `DUMP_FILE` | experimental | all | - | - | - | - | decode_test: DUMP_LAYERS output file |
 | `PLE_DUMP` | experimental | all | - | - | - | - | decode_test check: write the last step's PLE buffers (host rows, kv out, k, gv) to this file prefix |
 | `LOGITS_ALL` | experimental | all | - | - | - | - | decode_test check with chunk 1: every position's logits, float32 [T][vocab], to <prefix>_<b+1>.f32 per sequence (fidcmp.py's input) |
-| `G5_PROF` | experimental | glm5f | 0 | 0 | 0 | 0 | GLM-5.3-Flash per-section timing |
-| `G5_LAYERS` | experimental | glm5f | 0* | 0* | 0* | 0* | GLM-5.3-Flash: run only the first N layers [default: all layers] |
-| `G5_DUMP` | experimental | glm5f | - | - | - | - | GLM-5.3-Flash dump file |
-| `G5_SKIP` | experimental | glm5f | - | - | - | - | GLM-5.3-Flash: skip named parts |
 | `DS_PROF` | experimental | deepseek | 0 | 0 | 0 | 0 | DeepSeek per-section timing |
 | `DS_TOPK_CHECK` | experimental | deepseek | 0 | 0 | 0 | 0 | DeepSeek: run the host top-k beside the GPU's and compare every row (flushes; testing) |
 | `DS_XSKIP` | experimental | deepseek | 0 | 0 | 0 | 0 | DeepSeek (timing only, outputs wrong): 1 drops the routed gate/up and down GEMVs, 2 only down, 3 only gate/up |
@@ -499,7 +460,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `HY_PROF` | experimental | all | 0 | 0 | 0 | 0 | Hy4 ops context: per-dispatch profile |
 | `PLE_IDS_STALE` | experimental | all | 0 | 0 | 0 | 0 | A/B only (wrong outputs): DFlash2 verify rows on Qwen4 keep the host's placeholder PLE n-gram ids, as 0.7.0 / 0.7.1 did |
 
-## experiment (47)
+## experiment (38)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -534,15 +495,6 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `DS_ATTN_MMA_ROWS` | experimental | deepseek | 0 | 0 | 0 | 0 | DeepSeek simdgroup-matrix attention from this many rows (3.5x slower) |
 | `DS_NAIVE_INDEX` | experimental | deepseek | 0 | 0 | 0 | 0 | DeepSeek: naive indexer |
 | `DS_NO_BF16_GEMM` | experimental | deepseek | 0 | 0 | 0 | 0 | DeepSeek: no bf16 GEMMs |
-| `G5_NO_QMV` | experimental | glm5f | 0 | 0 | 0 | 0 | GLM-5.3-Flash: no qmv |
-| `G5_HOST_MOE` | experimental | glm5f | 0 | 0 | 0 | 0 | GLM-5.3-Flash: MoE on the host |
-| `G5_HC_OLD` | experimental | glm5f | 0 | 0 | 0 | 0 | GLM-5.3-Flash: old HC kernels |
-| `G5_IDX_SCALAR` | experimental | glm5f | 0 | 0 | 0 | 0 | GLM-5.3-Flash: scalar indexer |
-| `G5_TOP_BISECT` | experimental | glm5f | 0 | 0 | 0 | 0 | GLM-5.3-Flash: bisection top-k instead of radix |
-| `G5_OLD_ATTN` | experimental | glm5f | 0 | 0 | 0 | 0 | GLM-5.3-Flash: old attention kernel |
-| `G5_MMA_LAZY` | experimental | glm5f | 0 | 0 | 0 | 0 | GLM-5.3-Flash g5s_mla_mma lazy rescale |
-| `G5_ROUTER_OLD` | experimental | glm5f | 0 | 0 | 0 | 0 | GLM-5.3-Flash: old router |
-| `G5_NO_SNAP` | experimental | glm5f | 0 | 0 | 0 | 0 | GLM-5.3-Flash server: no snapshots |
 | `GLM_ATTN_MMA` | experimental | glm53 | 1 | 1 | 1 | 1 | GLM-5.3 key-split decode attention |
 | `DS_DEC_SPLIT` | experimental | deepseek | 0 | 0 | 0 | 0 | ds_server (with DS_CLASS): > 0 caps a decode step at min(DS_ROWS, 32) rows when DS_ROWS > 0. Read in tools/ds_server.mm |
 | `DS_GQMV_K` | experimental | deepseek | 0 | 0 | 0 | 0 | DeepSeek ds_gqmv (DS_GQMV): only the projection with this K (5120 gate/up, 2304 down); 0 = every projection (timing) |
@@ -551,7 +503,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `DS_XL_K` | experimental | deepseek | 0 | 0 | 0 | 0 | DS_XL: only the projection with this K; 0 = every projection |
 | `HY_NO_QMV` | experimental | all | 0 | 0 | 0 | 0 | Hy4: no qmv (MLX's qmm at every row count) |
 
-## tool (85)
+## tool (77)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -588,9 +540,6 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `TREE_SIM_TEMPS` | tooling | qwen dense (dflash2) | - | - | - | - | spec_test tree simulation temperatures |
 | `WEIGHTS_TEST_METALLIB` | tooling | all | - | - | - | - | weights_test metallib |
 | `WEIGHTS_TEST_VERBOSE` | tooling | all | 0 | 0 | 0 | 0 | weights_test: keep the children's stderr |
-| `G5_SKIPS` | tooling | glm5f | - | - | - | - | glm5f_test SKIP sets |
-| `G5_SHAPES` | tooling | glm5f | - | - | - | - | glm5f_test dcbench: G5_SHAPE sets separated by ; (- = the defaults, best = each family's fastest single-family set combined) |
-| `G5_LASTDEC` | tooling | glm5f | 0 | 0 | 0 | 0 | glm5f_test last decode |
 | `ANE_H` | tooling | qwen dense | 0 | 0 | 0 | 0 | ane_probe: hidden size |
 | `DS_MM_ALL` | tooling | deepseek | 0 | 0 | 0 | 0 | ds_mm_test: every shape |
 | `DS_MM_ONLY` | tooling | deepseek | - | - | - | - | ds_mm_test: one shape by name |
@@ -604,11 +553,6 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `FLEET_SNAP_GEN` | tooling | all | - | - | - | - | snapgap_test: SNAP_GEN for the fleet runs |
 | `FLEET_SWEEP` | tooling | all | 0 | 0 | 0 | 0 | snapgap_test: fleet sweep |
 | `FLEET_VERBOSE` | tooling | all | 0 | 0 | 0 | 0 | snapgap_test: per-turn lines |
-| `G5_DUMPX` | tooling | glm5f | - | - | - | - | glm5f_test: dump hidden states to this file |
-| `G5_DUMPX_FROM` | tooling | glm5f | 2048 | 2048 | 2048 | 2048 | glm5f_test G5_DUMPX: first position |
-| `G5_PF_SEQ` | tooling | glm5f | 0 | 0 | 0 | 0 | glm5f_test: sequence of G5_PF_TOKS |
-| `G5_PF_TOKS` | tooling | glm5f | - | - | - | - | glm5f_test: prefill token file |
-| `G5_STEP_PF` | tooling | glm5f | 0 | 0 | 0 | 0 | glm5f_test: prefill in steps of this many rows |
 | `INV_SCEN` | tooling | all | - | - | - | - | inv_dump: scenarios |
 | `INV_SPILL_DIR` | tooling | all | - | - | - | - | inv_dump: SSD tier directory |
 | `KB_CONC` | tooling | flash-next | 0 | 0 | 0 | 0 | fn_kbench: concurrent encoder |

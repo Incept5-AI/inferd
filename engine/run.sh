@@ -31,11 +31,10 @@
 #                               --over-budget (or INFERD_OVER_BUDGET=1) starts it anyway. A Flash-Next checkpoint given
 #                               by path gets the flash-next sizing (28 Nov: it got the 27B's 140 GiB / 192 snapshots,
 #                               273.6 GiB of 224.0 under exact, and every request failed).
-#                               DeepSeek V4.1 Flash and GLM-5.3-Flash checkpoints (config model_type
-#                               deepseek_v41 / glm5_next) start build/ds_server / glm5f_server
-#                               (Mac Studio class: DeepSeek 512 GB, GLM-5.3-Flash 256 GB; --over-budget
-#                               overrides); defaults 8 x 135168 / 4 x 20480, --agents / --context override.
-#                               Removed after v0.7.2 (refused with a pointer to that release): Hy4-flash.
+#                               DeepSeek V4.1 Flash checkpoints (config model_type deepseek_v41) start
+#                               build/ds_server (Mac Studio class, 512 GB; --over-budget overrides); default
+#                               8 x 135168, --agents / --context override.
+#                               Removed after v0.7.2 (refused with a pointer to that release): Hy4-flash, GLM-5.3-Flash.
 #                               DeepSeek: Engram tables (tools/ds_engram_tables.py) and, for a checkpoint without a chat
 #                               template, a view with frontend/templates/deepseek-v4.1-flash.jinja, cached in
 #                               INFERD_CACHE (~/Library/Caches/inferd); DS_TABLES overrides the tables file.
@@ -105,6 +104,7 @@ need() {  # a check that stops a start; a dry run reports it and goes on
 # serves them). A checkpoint of one of them is refused at once, even in a dry run, with one message.
 REMOVED_TYPES=(
   hy_v4_flash  "Hy4-flash"     last-with-hy4
+  glm5_next    "GLM-5.3-Flash" last-with-glm53
 )
 removed_check() {
   [[ -n ${MODEL:-} && -f $MODEL/config.json ]] || return 0
@@ -636,21 +636,19 @@ elif [[ ${1:-} == start ]]; then
     INK=1; ink_drafter; ink_size; o_spill=off DRAFT=
     SIZING="$SIZING, Inkling on a $INK_BUDGET GiB Metal budget"
   fi
-  # The Mac Studio-class models with their own engine server (29 Nov, release): DeepSeek V4.1 Flash (ds_server),
-  # GLM-5.3-Flash (glm5f_server). Minimum memory: the Mac Studio classes they were gated on
-  # (DeepSeek 512 GB: its Engram tables stay on disk, the rest is resident; GLM-5.3-Flash 256 GB);
+  # The Mac Studio-class model with its own engine server (29 Nov, release): DeepSeek V4.1 Flash (ds_server).
+  # Minimum memory: the Mac Studio class it was gated on (512 GB: its Engram tables stay on disk, the rest is resident);
   # --over-budget overrides. Defaults are the settings their gates and served references ran with; --agents
   # and --context override. No SSD tier, no separate drafter.
   BR=
   if (( ! INK )) && [[ -n ${MODEL:-} && -f $MODEL/config.json ]]; then
-    if grep -q -E '"model_type": *"deepseek_v41' $MODEL/config.json; then BR=ds
-    elif grep -q -E '"model_type": *"glm5_next' $MODEL/config.json; then BR=glm5f; fi
+    if grep -q -E '"model_type": *"deepseek_v41' $MODEL/config.json; then BR=ds; fi
+
   fi
   if [[ -n $BR ]]; then
     o_spill=off DRAFT=
     case $BR in
       ds)    RUNNING=${o_agents:-8} MAXCTX=${o_ctx:-135168} STEP=2048 BRNAME="DeepSeek V4.1 Flash" BRMIN=512 ;;
-      glm5f) RUNNING=${o_agents:-4} MAXCTX=${o_ctx:-20480} STEP=2048 BRNAME="GLM-5.3-Flash" BRMIN=256 ;;
     esac
     int_in agents "$RUNNING" 1 4096
     int_in max_ctx "$MAXCTX" 256 16777216
@@ -843,7 +841,6 @@ fi
 BRSRV= BRTAB= BRVIEW=
 case ${BR:-} in
   ds)    BRSRV=ds_server ;;
-  glm5f) BRSRV=glm5f_server ;;
 esac
 if [[ -n $BRSRV ]]; then
   [[ -x build/$BRSRV && -f build/core.metallib ]] || need "build/$BRSRV or build/core.metallib is missing: run ./build.sh"
@@ -931,7 +928,6 @@ fi
 BRARGS=()
 case ${BR:-} in
   ds)    BRARGS=("$MODEL" "$SOCK" "$BRTAB" $RUNNING $STEP $MAXCTX) ;;
-  glm5f) BRARGS=("$MODEL" "$SOCK" $RUNNING $MAXCTX $(( RUNNING * 3 / 2 )) $STEP) ;;
 esac
 if (( NAMED )); then  # what a named start resolved to, for the dry run and the start message
   mtp=${MTP:-0} spill=off

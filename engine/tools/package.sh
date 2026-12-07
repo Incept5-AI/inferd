@@ -23,7 +23,7 @@ if [[ -z ${SKIP_BUILD:-} ]]; then
   print "package.sh: ./build.sh"
   ./build.sh || die "build.sh failed"
 fi
-bins=(inferd ink_server ds_server glm5f_server load_plan decode_test spec_test spec_sample_test grammar_test json_test spill_test weights_test stephost_test lproc_test snapgap_test route_test gqmm_test mtp_table_test)  # inferd, ink_server (run.sh: Inkling 2 Mini), load_plan (run.sh plan) + what release_gate.sh runs
+bins=(inferd ink_server ds_server load_plan decode_test spec_test spec_sample_test grammar_test json_test spill_test weights_test stephost_test lproc_test snapgap_test route_test gqmm_test mtp_table_test)  # inferd, ink_server (run.sh: Inkling 2 Mini), load_plan (run.sh plan) + what release_gate.sh runs
 for b in $bins; do [[ -x build/$b ]] || die "build/$b is missing: run ./build.sh"; done
 for l in core inkling; do [[ -f build/$l.metallib ]] || die "build/$l.metallib is missing: run ./build.sh"; done
 
@@ -100,8 +100,7 @@ curl localhost:8300/v1/chat/completions -H 'Content-Type: application/json' \\
 
 Other models: \`--model 27b-8bit\` (64 GB+), \`--model flash-next\` (Mac Studio, 256 GB), or \`--model /path/to/checkpoint\`
 with \`--draft /path/to/drafter\`: Inkling 2 Mini (32 GB+), Qwen3.6-35B-A3B, Qwen3.5 / 3.6 / 3.8 dense, Gemma-4, Muse Glimmer,
-and on a Mac Studio GLM-5.3, DeepSeek V4.1 Flash and GLM-5.3-Flash (the engine server is chosen from the
-checkpoint). Hugging Face bf16 and GGUF checkpoints load too (\`--quant a8|a4\`; \`./run.sh plan <dir|file.gguf>\` first).
+and on a Mac Studio GLM-5.3 and DeepSeek V4.1 Flash (the engine server is chosen from the checkpoint). Hugging Face bf16 and GGUF checkpoints load too (\`--quant a8|a4\`; \`./run.sh plan <dir|file.gguf>\` first).
 Presets: \`INFERD_PRESET=exact\` (default) or \`fast\` (8-bit KV, about twice the agents per GB); \`legacy\` = 0.4.x.
 
 Optional check of this build on your Mac (a few minutes, no other model running):
@@ -114,7 +113,7 @@ EOF
 chmod 755 $D/run.sh $D/install.sh $D/tools/release_gate.sh
 
 # Self-containment: every file run.sh, install.sh and the gate use is present; no sources slipped in
-for f in build/inferd build/ink_server build/ds_server build/glm5f_server build/load_plan build/core.metallib build/inkling.metallib tools/ds_engram_tables.py tools/qwen4_ple_multipliers.py frontend/templates/deepseek-v4.1-flash.jinja build/BUILD-INFO run.sh install.sh requirements.txt tools/models.zsh \
+for f in build/inferd build/ink_server build/ds_server build/load_plan build/core.metallib build/inkling.metallib tools/ds_engram_tables.py tools/qwen4_ple_multipliers.py frontend/templates/deepseek-v4.1-flash.jinja build/BUILD-INFO run.sh install.sh requirements.txt tools/models.zsh \
          tools/release_gate.sh tools/ref_logits.py tools/tie_check.py gate/refs/ref_logits.py gate/refs/tie_check.py gate/refs/lastref.py gate/gate.py tools/corpus/ARCHITECTURE.md tools/corpus/RESULTS.md tools/corpus/EXPERIMENTS.md frontend/serve.py frontend/structured.py frontend/vision.py frontend/vision_feature_cache.py frontend/image_decode.py frontend/gguf_view.py \
          LICENSE NOTICE README.md third_party/mlx/LICENSE; do
   [[ -f $D/$f ]] || die "staging is missing $f"

@@ -17,7 +17,7 @@ gate/
                    pre-21-Nov baselines' preset-less `fast` runs are checked under INFERD_PRESET=legacy
   refs/            reference adapters, moved in unchanged (shims stay at tools/):
                    ref_logits.py, tie_check.py, glm_ref.py, glm_ref_stream.py, dsv41_ref.py (+README),
-                   ref_glm5f.py, ref_dump.py (per-position R0/R1), make_tokens.py, fetch_texts.sh,
+                   ref_dump.py (per-position R0/R1), make_tokens.py, fetch_texts.sh,
                    lastref.py (new: ref_logits' inline reference as a file)
   tools/           qdump.mm, inv_dump.mm, spec_gtest.mm, build.sh (./build.sh calls it) -> build/
   tests/test_gate.py   host tests (no GPU); GATE_QB=<quality-baseline dir> adds the table reproduction
@@ -82,7 +82,6 @@ gate.py refs import --model M --tokens T --kind last:glm --file ref.bin --note "
 | `last:mlx_lm` | last-position logits, ref_logits' own computation |
 | `last:glm`, `last:glm+dense` | GLM references |
 | `last:glm_stream[+dense\|+router_f32]` | layer-streamed GLM references |
-| `last:glm5f` | GLM-5.3-Flash reference |
 | `tail:r0` | fp32 oracle at every tail position, with `MLX_ENABLE_TF32=0` |
 | `tail:r1`, `tail:r1c<N>`, `tail:r1tf0` | mlx_lm, the band members |
 

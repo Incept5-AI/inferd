@@ -490,6 +490,8 @@ void check(bool ok, const char* what, const char* who) {
 // The plain dialect the generic cases below use (hy4_server's until v0.7.2, when Hy4-flash was removed): no draft,
 // no pool, the one-unsupported text, end_rows 2, no cached count on a cancel.
 const srv::Dialect kPlain{"plain_server", false, true, false, 2, false, 256, true};
+// The pipelined-step shape (glm5f_server's dialect until v0.7.2): srv::serve's Engine::busy path stays covered.
+const srv::Dialect kPipe{"pipe_server", false, false, true, 1, true, 256, true};
 
 int main() {
   // no signal(SIGPIPE, SIG_IGN): srv::Conn sets SO_NOSIGPIPE, so the disconnect cases below must not kill the process
@@ -497,7 +499,7 @@ int main() {
   Feat ink; ink.draft = 3; ink.slots = 1; ink.pool = true; ink.drop = true;
   Feat glm; glm.pipe = true; glm.pool = true; glm.drop = true;
   Feat ds; ds.ds = true; ds.pool = true; ds.drop = true; ds.nan_why = "error: invalid token (non-finite logits)";
-  for (const Case& cs : {Case{&srv::kInk, ink}, Case{&srv::kGlm5f, glm}, Case{&srv::kDs, ds}}) {
+  for (const Case& cs : {Case{&kPlain, Feat{}}, Case{&srv::kInk, ink}, Case{&kPipe, glm}, Case{&srv::kDs, ds}}) {
     const srv::Dialect* d = cs.d;
     const Feat& f = cs.f;
     const char* w = d->name;
@@ -734,6 +736,6 @@ int main() {
     }
   }
   if (bad) { fprintf(stderr, "srvloop_test: FAIL %d of %d\n", bad, checks); return 1; }
-  printf("srvloop_test: ok (%d checks, three dialects, the op hook, a KV budget, the SchedulerEngine shape)\n", checks);
+  printf("srvloop_test: ok (%d checks, four dialect shapes, the op hook, a KV budget, the SchedulerEngine shape)\n", checks);
   return 0;
 }

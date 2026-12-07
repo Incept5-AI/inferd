@@ -21,7 +21,7 @@ class ServedName(unittest.TestCase):
         return profiles.served_name(d)
 
     def test_families_by_model_type(self):
-        for mt, want in [("qwen4_exp", "qwen3.8-flash-next"), ("glm5_next", "glm-5.3-flash"), ("glm_moe_dsa", "glm-5.3"),
+        for mt, want in [("qwen4_exp", "qwen3.8-flash-next"), ("glm_moe_dsa", "glm-5.3"),
                          ("deepseek_v41", "deepseek-v4.1-flash"),
                          ("inkling2_loop", "inkling-2-mini"), ("qwen3_5_moe", "qwen3.6-35b-a3b")]:
             with self.subTest(mt):
@@ -29,7 +29,7 @@ class ServedName(unittest.TestCase):
 
     def test_model_type_only_in_text_config(self):
         self.assertEqual(self.name("x", {"text_config": {"model_type": "qwen4_exp_text"}}), "qwen3.8-flash-next")
-        self.assertEqual(self.name("y", {"text_config": {"model_type": "glm5_next"}}), "glm-5.3-flash")
+        self.assertEqual(self.name("y", {"text_config": {"model_type": "deepseek_v41"}}), "deepseek-v4.1-flash")
 
     def test_qwen35_dense_by_hidden_size(self):
         for hs, want in [(5120, "qwen3.8-27b"), (4096, "qwen3.5-9b"), (2560, "qwen3.5-4b"), (2048, "qwen3.5-2b"),

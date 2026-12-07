@@ -6,7 +6,6 @@ way, against references the lanes already made (it points at them and does not r
 
   set       model         positions                                   R0 / R1                          dump form
   ds2047    DeepSeek V4.1 1 x 2,047 (tok2048, rows 1..2047)           dsv41_ref t2048 (ref.npz) / -     f32 rows
-  glm5f     GLM-5.3-Flash 8 x 1,023 = 8,184 (wide-j3k rows 2048..3070) ref_glm5f_pos.py TF32 off / on   streams (glm5f head)
   ink300    Inkling 2     4 x 30 (every 10th of 300)                  ref_inkling.py f32 / bf16         f32 rows
   ink1400   Inkling 2     2 x 70 (every 20th of 1,400)                ref_inkling.py f32 / bf16         f32 rows
   ink8k     Inkling 2     2 x 512 (every 16th of 8,192)               ref_inkling.py f32 / bf16         f32 rows
@@ -60,18 +59,13 @@ import refcache  # noqa: E402
 
 H = os.path.expanduser
 # Set registry. form: f32rows (raw float32 rows of V logits), npz (key, slice), tail (qdump/ref_dump s<b>.f32/.bf16 dir
-# or a refcache tail kind), streams_glm5f (final-layer streams through the model's fp32 head).
+# or a refcache tail kind), streams_* (final-layer streams; no set uses them since v0.7.2).
 SETS = {
     "ds2047": dict(ref_class="bf16-io", model=H("~/models/DeepSeek-V4.1-Flash-1017-oQ4e-mtp"), toks=H("~/inference/results/dsv41/tok2048.txt"),
                    host="Mac Studio M5 Ultra 512 GB", r0=H("~/inference/results/dsv41/t2048/ref.npz"), r0_form="npz",
                    r0_key="logits", r0_rows=(1, 2048), form="f32rows", positions=(1, 2048),
                    note="DS 2,047 (results/ds-decode-2026-11-21 qat.sh/qat.py): ds_gen --tail 2047 q<QAT>.tail.bin; "
                         "R0 = dsv41_ref t2048 (fakequant off). No R1: A/B against a base arm only"),
-    "glm5f": dict(ref_class="bf16-io", model=H("~/models/GLM-5.3-Flash-oQ4e-mtp"), toks=H("~/inference/results/glm5f/wide-j3k/toks.txt"),
-                  host="Mac Studio M5 Ultra 256 GB", r0=H("~/inference/results/glm5f-gate/r0.bin"),
-                  r1=H("~/inference/results/glm5f-gate/r1.bin"), form="streams_glm5f", first_row=2048,
-                  note="GLM-F 8,184 (results/glm5f-gate-2026-11-22): ref_glm5f_pos.py streams (TF32 off = R0, on = R1); "
-                       "glm5f_test step G5_DUMPX G5_STEP_PF=2048 [B][T-1-F][4][D]"),
     "ink300": dict(ref_class="fp32-act", model=H("~/models/Inkling-2-Mini"), toks=H("~/inference/inkling/toks300.txt"), host="Mac mini M5 Pro",
                    r0=H("~/inference/inkling/ref300_all.bin"), r1=H("~/inference/inkling/r1bf16_300_all.bin"),
                    form="f32rows", stride=10,
@@ -171,34 +165,10 @@ def eot_ids(model):
 # adapters: a dump -> float32 logits in row blocks
 
 class Head:
-    """Final-layer streams -> logits through the model's fp32 head (the lanes' gate scripts' arithmetic)."""
+    """Final-layer streams -> logits through the model's fp32 head. The two streams forms (streams_hy4,
+    streams_glm5f) went with Hy4-flash and GLM-5.3-Flash after v0.7.2; no set uses this form now."""
     def __init__(self, kind, model):
-        self.kind, self.model = kind, model
-        if kind == "streams_glm5f":  # g5_gate_pos.py: mean of 4 streams, RMSNorm(model.norm), dequantized lm_head
-            os.environ["MLX_ENABLE_TF32"] = "0"
-            import mlx.core as mx
-            self.mx = mx
-            idx = json.load(open(os.path.join(model, "model.safetensors.index.json")))["weight_map"]
-            cfg = json.load(open(os.path.join(model, "config.json")))
-            self.eps = cfg.get("text_config", cfg).get("rms_norm_eps", 1e-5)
-            t = lambda n: mx.load(os.path.join(model, idx[n]))[n]
-            self.nw = t("language_model.model.norm.weight").astype(mx.float32)
-            w, s, z = (t("language_model.lm_head." + k) for k in ("weight", "scales", "biases"))
-            D = self.nw.shape[0]
-            self.D = D
-            self.lm = mx.dequantize(w, s.astype(mx.float32), z.astype(mx.float32), group_size=D // s.shape[1],
-                                    bits=w.shape[1] * 32 // D).astype(mx.float32)
-            mx.eval(self.lm, self.nw)
-        else:
-            raise SystemExit(f"positions: unknown head {kind}")
-
-    def __call__(self, x):  # x: float32 [n][4][D]
-        if self.kind == "streams_glm5f":
-            mx = self.mx
-            h = mx.array(x).mean(axis=1)
-            h = h * mx.rsqrt((h * h).mean(axis=-1, keepdims=True) + self.eps) * self.nw
-            return np.array(h @ self.lm.T)
-        raise SystemExit(f"positions: unknown head {self.kind}")
+        raise SystemExit(f"positions: unknown head {kind} (the streams_* heads were removed after v0.7.2)")
 
 
 def blocks(S, path, form, rows, head=None, block=256, key=None, sl=None):
