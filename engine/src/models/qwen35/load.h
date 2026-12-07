@@ -65,7 +65,6 @@ inline void Qwen35::check_layer(const Checkpoint& ck, const std::string& p, cons
 }
 
 inline Layer Qwen35::load_layer(const Checkpoint& ck, const std::string& p, int l, bool ple_ok) {
-  if (cfg.glm) return load_layer_glm(ck, p, l);
   Layer ly;
   ly.linear = cfg.is_linear(l);
   ly.window = cfg.layer_window(l);

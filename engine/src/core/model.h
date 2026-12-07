@@ -18,7 +18,7 @@ namespace core {
 
 // The model, as the runtime sees it. Filled once the weights are loaded.
 struct ModelInfo {
-  std::string family;  // "qwen35" (Qwen3.5/3.6/3.8 and Qwen3), "qwen4" (Flash-Next), "gemma4", "glimmer", "glm_moe_dsa"
+  std::string family;  // "qwen35" (Qwen3.5/3.6/3.8 and Qwen3), "qwen4" (Flash-Next), "gemma4", "glimmer"
   int vocab = 0, hidden = 0;
   bool moe = false;      // routed experts (the spec block policy: shorter blocks, no trees by default)
   // Contexts past `exact_ctx` tokens are not exact (Flash-Next with QSA=0: dense attention only to 2,048 tokens without

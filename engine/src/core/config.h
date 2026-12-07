@@ -87,7 +87,7 @@ constexpr double kBig = 1e18;
 // clang-format off
 #define INFERD_KNOBS(X) \
   /* ---- correctness: options that change outputs or numerics ---- */ \
-  X(KV8, Correctness, Approx, Flag, 1, "on in `fast`; off in `exact` (the default preset); off for Gemma-4; GLM-5.3 always bf16 latents", 0, 1, "8-bit KV values + a float scale per (slot, kv head); 0 = bf16 KV. In `fast`: no detectable cost on the 27B / 4B / 9B (P0 20-21 Nov); Gemma-4 31B median KL x1.8-2.0, so its rule keeps it off. Halves KV bytes (~2x the agent capacity); 8-stream decode -5 to -26% step time") \
+  X(KV8, Correctness, Approx, Flag, 1, "on in `fast`; off in `exact` (the default preset); off for Gemma-4", 0, 1, "8-bit KV values + a float scale per (slot, kv head); 0 = bf16 KV. In `fast`: no detectable cost on the 27B / 4B / 9B (P0 20-21 Nov); Gemma-4 31B median KL x1.8-2.0, so its rule keeps it off. Halves KV bytes (~2x the agent capacity); 8-stream decode -5 to -26% step time") \
   X(KV4, Correctness, Approx, Flag, 0, "", 0, 1, "4-bit KV (needs KV8; Qwen3.5 family with 256-dim heads), Hadamard-rotated") \
   X(KV4_ROT, Correctness, Approx, Atoi, 3, "", 0, 3, "KV4 rotations: 1 K+q, 2 V, 3 both") \
   X(ATTN_IQ, Correctness, Approx, Flag, 1, "on with KV8 (`fast`) unless KV4; off in `exact`", 0, 1, "int8 queries in verify attention with KV8. In `fast`: no measurable cost (27B; a no-op on the 35B / 4B / 9B shapes)") \
@@ -96,8 +96,6 @@ constexpr double kBig = 1e18;
   X(QA8, Correctness, Approx, Atoi, 0, "", -1, 1, "OPT-IN, not in any preset: int8-activation prefill GEMM on packed 4-bit weights (>= QA8_MIN rows; needs W4A8=1): 1 force, -1 where it applies (NAX, not Flash-Next, not with PF8=1), 0 off. FAILS D10 on the 27B (with W4A8, see W4A8). Cost: 27B dKL +0.013-0.016; 4B / 9B 4-bit fail D10 (x2.5-3.0); Gemma-4 x1.73, 35B x1.34. Gain: prefill +34-53% (27B, Studio), +41-63% (9B / 4B, minis)") \
   X(PF8, Correctness, Approx, Atoi, 0, "", -1, 1, "OPT-IN, never automatic since 21 Nov: rotated int8 prefill GEMM with int8 weight copies (needs W4A8=1): 1 force, -1 the old room rule (server: by KV room, off where QA8 is on, off for Flash-Next; tools: NAX and a >= 40 GiB budget), 0 off. Cost: 9B 8-bit fails D10 (median x3.3, M5 Pro). Gain: prefill +53-65% (9B 8-bit, M5 Pro)") \
   X(MOE_QA8, Correctness, Approx, Atoi, 0, "", 0, 1, "OPT-IN: int8 activations for routed experts (QA8G) from MOE_QA8_MIN rows (needs QA8 on). Cost: 35B dKL +0.0004 / +0.0019, not significant (Studio P0)") \
-  X(GLM_A8, Correctness, Approx, Flag, 0, "", 0, 1, "OPT-IN, GLM-5.3: turn on the int8-activation paths (W4A8, QA8 where it applies, QA8G) unless set explicitly. Cost: significant at v8 / c256 (P0 20 Nov, inside the band); gain: B=16 decode +15%") \
-  X(GLM_ROUTER_BF16, Correctness, Approx, Atoi, 0, "", 0, 1, "GLM-5.3: bf16 router logits instead of fp32") \
   X(STATE_BF16, Correctness, Approx, Flag, 0, "", 0, 1, "GDN recurrent state in bf16 instead of fp32 (not lossless)") \
   X(ANE_UNITS, Correctness, Approx, Atoi, 0, "", -2, 1024, "OPT-IN since 21 Nov: FFN units split onto the Neural Engine during prefill (fp16 there, rotated W8A8): N units, -2 = the `ane` preset's rule (27B: 32 on <= 12-core NAX GPUs, else 0), -1 = the old machine rule (26 on M4 / M4 Pro <= 20 cores without NAX, 20 on the 96 GB 30-core M3 Max 27B, 0 elsewhere), 0 off. Cost: 27B on M4 Pro no detectable cost vs mlx_lm; a no-op on the 9B / 4B (hidden % 2560). Gain: 27B prefill +65-71% on M4 Pro") \
   X(ANE_A8, Correctness, Approx, Flag, 1, "", 0, 1, "ANE split: int8 rotated activations for gate/up") \
@@ -338,7 +336,7 @@ constexpr double kBig = 1e18;
   X(MOE_ROUTER_GEMM, Perf, None, Atoi, 64, "", -kBig, kBig, "35B-A3B router as a GEMM from this many rows (0 off)") \
   X(MOE_QA8_MIN, Perf, None, Atoi, 9, "", -kBig, kBig, "QA8G from this many rows") \
   X(FN_GDN_PIPE, Correctness, Exact, Atoi, 0, "", 0, 1, "Flash-Next prefill (FN_GDN_PF steps): the Gated DeltaNet recurrence on oMLX 0.8.2's software-pipelined blocked-sequential kernel (kernels/model/gdn_pipe.metal: 8 lanes per value row, 12-token blocks). Same per-step fp32 math as gdn_step_r, another summation order of the two dots: output bits differ (fn-decode §42). 0 = gdn_step_r") \
-  X(MOE_OGQ, Perf, None, Atoi, 0, "", 0, 2, "default 2 on Flash-Next (26 Nov, identical bits) and, from ogq-all (26 Nov, identical bits in every byte leg), on Qwen3.6-35B-A3B, GLM-5.3, GLM-5.3-Flash, Hy4-flash and Inkling 2 Mini (NVFP4 layers); 0 on DeepSeek V4.1 Flash (MXFP4, opt-in). MoE prefill (sorted rows, NAX GPUs, affine 4-bit g64 experts): oMLX 0.8.2's sorted gathered qmm (kernels/moe/omg_gather.metal: segmented single-expert tiles, tile-on-x grid, its _plan per call). 1 = both projections on it (gather + silu_mul unchanged); 2 = also silu(gate) * up in the gate/up epilogue and the token rows read in place (no gather copy). Same bits as MLX's gqmm (fn-decode §42). 0 = off") \
+  X(MOE_OGQ, Perf, None, Atoi, 0, "", 0, 2, "default 2 on Flash-Next (26 Nov, identical bits) and, from ogq-all (26 Nov, identical bits in every byte leg), on Qwen3.6-35B-A3B and Inkling 2 Mini (NVFP4 layers); 0 on DeepSeek V4.1 Flash (MXFP4, opt-in). MoE prefill (sorted rows, NAX GPUs, affine 4-bit g64 experts): oMLX 0.8.2's sorted gathered qmm (kernels/moe/omg_gather.metal: segmented single-expert tiles, tile-on-x grid, its _plan per call). 1 = both projections on it (gather + silu_mul unchanged); 2 = also silu(gate) * up in the gate/up epilogue and the token rows read in place (no gather copy). Same bits as MLX's gqmm (fn-decode §42). 0 = off") \
   X(MOE_QA8_WM, Perf, None, Atoi, 1, "", -kBig, kBig, "QA8G tile WM") \
   X(MOE_QA8_WN, Perf, None, Atoi, 2, "", -kBig, kBig, "QA8G tile WN") \
   X(MOE_SORT_MIN, Perf, None, Atoi, 128, "", -kBig, kBig, "routed rows from which experts are sorted") \
@@ -385,20 +383,6 @@ constexpr double kBig = 1e18;
   X(QSA_GATHER_MAX, Perf, None, Atoi, 128, "", -kBig, kBig, "QSA gathered attention: max sequences") \
   X(QSA_UNION, Perf, None, Atoi, 1, "", -kBig, kBig, "QSA block union") \
   X(QSA_UNION_MAX, Perf, None, Atoi, 128, "", -kBig, kBig, "QSA block union: max sequences") \
-  X(GLM_SC_MB, Perf, None, Int, 1024, "", 16, 1 << 16, "GLM-5.3 attention score scratch (MiB)") \
-  X(GLM_TC_ROWS, Perf, None, Atoi, 64, "", -kBig, kBig, "GLM-5.3 tensor-core GEMMs (embed_q / unembed_out bf16 copies) from this many rows") \
-  X(GLM_ATTN_TGS, Perf, None, Atoi, 256, "", -kBig, kBig, "GLM-5.3 attention threadgroups to aim for") \
-  X(GLM_IDX_TC, Perf, None, Atoi, 1, "", -kBig, kBig, "GLM-5.3 tensor-op indexer scores") \
-  X(GLM_LMQA, Correctness, Exact, Atoi, 64, "", 0, 256, "GLM-5.3: decode attention (steps < GLM_SMLA_ROWS rows) on LatentMqaDecode with chunks of this many keys (multiple of 16; 0 = glm_attn_mma split + combine). glm53-decode lane") \
-  X(GLM_ROUTE_FUSE, Correctness, Exact, Atoi, 2, "", 0, 2, "GLM-5.3 decode steps (<= 8 rows): 1 = router GEMV one row per threadgroup (moe_router16's arithmetic) + routing and plan in one launch; 2 = the same with the router split over K into 8 simdgroups (exact class, a different summation order). glm53-decode lane") \
-  X(GLM_DN_PAR, Correctness, Exact, Atoi, 2, "", 0, 2, "GLM-5.3 decode MoE down + combine: 1 = glm_dn_par (every slot in parallel, moe_dn2's expressions; NOT byte-identical: fast-math contraction differs, 1-5 outputs in 1e4); 2 = glm_dn_rows (each weight row read by a whole simdgroup in 32-byte lane loads; exact class, a different summation order). glm53-decode lane") \
-  X(GLM_OPROJ_SK, Correctness, Exact, Atoi, 4, "", 0, 16, "GLM-5.3: attention output projection at steps of <= 2 rows as a split-K matvec over this many K slices (qmv4's arithmetic per slice, fp32 partials summed in slice order; 0/1 = qmv4). glm53-decode lane") \
-  X(GLM_AU_SG, Correctness, Exact, Atoi, 0, "", 0, 1, "GLM-5.3: absorb / unembed at steps of <= 8 rows with one simdgroup per weight row, weights read once for every row (fp32, a different summation order than glm_absorb / glm_unembed). glm53-decode lane") \
-  X(GLM_GU_ROWS, Correctness, Exact, Atoi, 2, "", 0, 8, "GLM-5.3 decode MoE gate/up with 32-byte lane loads (glm_gu_rows; exact class, a different summation order than moe_gu2; row invariant at T 1 / 2). N >= 2: only at steps of <= N rows (2: the B = 1 depth-1 verify == plain set, 4: depth 2 / B = 2; wider steps keep moe_gu2). glm53-decode lane") \
-  X(GLM_ROWS2, Correctness, Exact, Atoi, 48, "", 0, 127, "GLM-5.3 verify == plain: one-row steps run the two-row kernel instantiations, so a verify row (T = 2) gets the decode row's bits (fast math compiles the R = 1 / 2 templates differently; glm_rowdiff, 22 Nov). Bits: 1 glm_qmv4_sk_r2, 2 qmv r2 (the shared GEMV at M = 1), 4 glm_gu_rows_t2 (with GLM_GU_ROWS), 8 LatentMqaDecode without its B = 1 QREG / prefetch; 16 / 32: in/o_proj split-K (16) and the 4-bit GEMV at M <= 2 (32) on glm_qx.metal's strict-math kernels, 64 with them: also at 3 / 4 rows (R = rows, instead of W4A8) (no fast math, explicit fma: R-invariant by construction, R = 1 cost; replaces 1 / 2). Default 48 with GLM_GU_ROWS 2 since 23 Nov (C1 D10 PASS on glm53-l8 / glm53-wide): plain and MTP share one stream, drafted == plain at B = 1. glm53-decode lane") \
-  X(GLM_MTP, Correctness, DrafterOnly, Str, 0, "", -kBig, kBig, "GLM-5.3: directory holding the MTP layer's BF16 tensors (zai-org GLM-5.3-BF16 layer 78, shards 270-274); quantized to MLX affine 4-bit g64 at load and run as the MTP drafter (MTP_K drafts per cycle, default 1 for GLM). glm53-decode lane") \
-  X(GLM_INPROJ_SK, Correctness, Exact, Atoi, 3, "", 0, 16, "GLM-5.3: the fused input projection (q_a | kv_a | indexer k | head weights; K 6,144) at steps of <= 2 rows as a split-K matvec over this many K slices (0/1 = qmv4). glm53-decode lane") \
-  X(GLM_SMLA_ROWS, Perf, None, Atoi, 64, "", -kBig, kBig, "GLM-5.3 sparse MLA prefill kernel from this many rows") \
   X(TOP16_SHARDS, Perf, None, Atoi, 64, "", -kBig, kBig, "drafter top-16: shards per row (0: one threadgroup)") \
   X(DRAFT_BLOCK, Perf, None, Atoi, 16, "16 (8 for MoE targets); clamped to 2..16", -kBig, kBig, "drafter block size") \
   X(DRAFT_CHUNK, Perf, None, Atoi, 64, "", -kBig, kBig, "drafter context chunk") \
@@ -409,7 +393,7 @@ constexpr double kBig = 1e18;
   X(ATTN_HILO, Correctness, Exact, Atoi, 0, "", 0, 3, "bf16-KV verify / chunk attention (attn_mpp, attn_shared): 1 = P as bf16 hi + lo (two P V matmuls), 3 = also q as hi + lo (two S matmuls); IDEAS #13/#35, opt-in until measured") \
   X(DRAFT_ATTN_MMA16, Perf, DrafterOnly, Flag, 1, "on (22 Nov: drafter block M5 Pro 13.1 -> 11.0 ms, M6 18.7 -> 15.0; tokens per cycle unchanged)", 0, 1, "drafter attention for 16-row blocks on simdgroup matrices (8 simdgroups; drafts only)") \
   X(MTP_K, Perf, None, Atoi, 3, "", -kBig, kBig, "MTP drafts per cycle") \
-  X(MTP_MAX_DEC, Perf, None, Atoi, -1, "-1: the drafter's default (GLM-5.3 4, Qwen4-35B-A3B 4, else 0)", -1, 1 << 16, "MTP: above this many decoding sequences, decode without drafts (0 = no limit)") \
+  X(MTP_MAX_DEC, Perf, None, Atoi, -1, "-1: the drafter's default (Qwen4-35B-A3B 4, else 0)", -1, 1 << 16, "MTP: above this many decoding sequences, decode without drafts (0 = no limit)") \
   X(MTP_WIDE, Perf, None, Int, 96, "", 0, 1 << 16, "above this many decoders Flash-Next verifies 3 rows") \
   X(MTP_CTX_SKIP, Perf, DrafterOnly, Atoi, -1, "-1 auto: 1 for Qwen4-35B-A3B, else 0", -1, 1, "MTP: skip the head's context pass in pure decode steps above MTP_MAX_DEC decoders (no drafts there); the head's KV and saved hidden go stale for those positions, so later drafts accept less (outputs unchanged: every draft is verified)") \
   X(SPEC_AUTO, Perf, None, Flag, 1, "", 0, 1, "self-tuning draft block per load regime") \
@@ -547,7 +531,6 @@ constexpr double kBig = 1e18;
   X(DS_ATTN_MMA_ROWS, Experiment, None, Atoi, 0, "", -kBig, kBig, "DeepSeek simdgroup-matrix attention from this many rows (3.5x slower)") \
   X(DS_NAIVE_INDEX, Experiment, None, Present, 0, "", 0, 1, "DeepSeek: naive indexer") \
   X(DS_NO_BF16_GEMM, Experiment, None, Present, 0, "", 0, 1, "DeepSeek: no bf16 GEMMs") \
-  X(GLM_ATTN_MMA, Experiment, None, Atoi, 1, "", -kBig, kBig, "GLM-5.3 key-split decode attention") \
   \
   /* ---- registered 28 Nov (knob registry Q1): read with getenv until then ---- */ \
   X(DS_DEC_SPLIT, Experiment, None, Atoi, 0, "", -kBig, kBig, "ds_server (with DS_CLASS): > 0 caps a decode step at min(DS_ROWS, 32) rows when DS_ROWS > 0. Read in tools/ds_server.mm") \
@@ -621,9 +604,6 @@ constexpr double kBig = 1e18;
   X(QSA_IX_DUMP, Tool, None, Str, 0, "", -kBig, kBig, "qsa_ix_test: dump partials") \
   X(QSA_IX_TIME, Tool, None, Str, 0, "", -kBig, kBig, "qsa_ix_test: timing") \
   X(QSA_IX_TIME_FEW, Tool, None, Present, 0, "", 0, 1, "qsa_ix_test: fewer timing arms") \
-  X(RD_K, Tool, None, Atoi, 2, "", -kBig, kBig, "glm_rowdiff: verify rows") \
-  X(RD_MAXSEQS, Tool, None, Atoi, 2, "", -kBig, kBig, "glm_rowdiff: sequences") \
-  X(RD_OUT, Tool, None, Str, 0, "", -kBig, kBig, "glm_rowdiff: output") \
   X(SIM_BUDGETS, Tool, None, Str, 0, "", -kBig, kBig, "tree_sim: budgets (12,16)") \
   X(SIM_DECAYS, Tool, None, Str, 0, "", -kBig, kBig, "tree_sim: decays (0)") \
   X(SIM_DEPTHS, Tool, None, Str, 0, "", -kBig, kBig, "tree_sim: depths (15)") \
@@ -704,7 +684,7 @@ inline const char* raw(K k) {
   return env(k);
 }
 inline bool set(K k) { return raw(k) != nullptr; }
-// Set by the user (environment), not by the preset layer: for meta-options such as GLM_A8 that turn on knobs a preset
+// Set by the user (environment), not by the preset layer: for meta-options that turn on knobs a preset
 // set to 0.
 inline bool user_set(K k) { return set(k) && !g_from_preset.count(def(k).name); }
 // i(): getenv ? atoi : default.
@@ -768,7 +748,7 @@ struct PresetSet { const char* knob; const char* value; };
 inline const std::vector<PresetSet>& preset_exact() {
   static const std::vector<PresetSet> p = {
       {"KV8", "0"}, {"KV4", "0"}, {"ATTN_IQ", "0"}, {"W4A8", "0"}, {"QA8", "0"}, {"PF8", "0"}, {"MOE_QA8", "0"},
-      {"GLM_A8", "0"}, {"GLM_ROUTER_BF16", "0"}, {"STATE_BF16", "0"}, {"ANE_UNITS", "0"}, {"QSA_DENSE", "0"},
+      {"STATE_BF16", "0"}, {"ANE_UNITS", "0"}, {"QSA_DENSE", "0"},
       {"FN_ALLOW_LONG", "0"}, {"DS_A8", "0"}, {"DS_A8D", "0"}, {"DS_CED", "0"}, {"DS_REPLAY", "0"}, {"DS_ATTN_NAX", "0"},
       {"FN_ATTN_P16", "0"}, {"FN_ROUTER_BF16", "0"}, {"INK_W8", "0"}};
   return p;
@@ -776,13 +756,13 @@ inline const std::vector<PresetSet>& preset_exact() {
 // fast (user decision 21 Nov): exact plus only the options with no measurable cost on the machine class, which are
 // KV8 and ATTN_IQ, the same on every class. KV8 and ATTN_IQ are left to their registry defaults (on) and model rules
 // (KV8 stays off for Gemma-4, where it has a cost; ATTN_IQ off under KV4). Every int8-activation path (W4A8, QA8,
-// MOE_QA8, PF8, ANE_UNITS, GLM_A8, DS_A8 / DS_A8D) is a separately named opt-in with its cost in the registry
+// MOE_QA8, PF8, ANE_UNITS, DS_A8 / DS_A8D) is a separately named opt-in with its cost in the registry
 // row, in no preset. DeepSeek V4.1: DS_REPLAY=1 (decoder SWA bounded replay; KL below the exact-class attention
 // envelope, results/ds-replay-2026-11-28).
 inline const std::vector<PresetSet>& preset_fast() {
   static const std::vector<PresetSet> p = {
-      {"KV4", "0"}, {"W4A8", "0"}, {"QA8", "0"}, {"PF8", "0"}, {"MOE_QA8", "0"}, {"GLM_A8", "0"},
-      {"GLM_ROUTER_BF16", "0"}, {"STATE_BF16", "0"}, {"ANE_UNITS", "0"}, {"QSA_DENSE", "0"}, {"FN_ALLOW_LONG", "0"},
+      {"KV4", "0"}, {"W4A8", "0"}, {"QA8", "0"}, {"PF8", "0"}, {"MOE_QA8", "0"},
+      {"STATE_BF16", "0"}, {"ANE_UNITS", "0"}, {"QSA_DENSE", "0"}, {"FN_ALLOW_LONG", "0"},
       {"DS_A8", "0"}, {"DS_A8D", "0"}, {"DS_CED", "0"}, {"DS_REPLAY", "1"}, {"DS_ATTN_NAX", "0"},
       {"FN_ATTN_P16", "0"}, {"FN_ROUTER_BF16", "0"},
       {"INK_W8", "2"}};  // Inkling: the 8-bit head only (D10 passes at ~0 cost); INK_W8=3 (+ attention projections) is a named opt-in
@@ -790,7 +770,7 @@ inline const std::vector<PresetSet>& preset_fast() {
 }
 // legacy: the defaults before 21 Nov (0.4.4's set: KV8, ATTN_IQ, W4A8, QA8 and PF8 by their old auto rules, MOE_QA8,
 // the ANE split by its machine rule). For comparing with older numbers and byte baselines only (the gate maps a
-// baseline's preset-less `fast` runs to it). GLM-5.3 keeps its old (exact) default under it.
+// baseline's preset-less `fast` runs to it).
 inline const std::vector<PresetSet>& preset_legacy() {
   static const std::vector<PresetSet> p = {
       {"W4A8", "1"}, {"QA8", "-1"}, {"PF8", "-1"}, {"MOE_QA8", "1"}, {"ANE_UNITS", "-1"}, {"FN_ATTN_P16", "1"},
@@ -952,12 +932,11 @@ inline std::string models_of(size_t j) {
   if (kDefs[j].cls == Cls::Frontend) return "front end";
   if (pre("INK_")) return "inkling";
   if (pre("DS_") || n == "KO_STEPS") return "deepseek";
-  if (pre("GLM_")) return "glm53";
   if (pre("LMQA_")) return "deepseek";
   if (pre("FN_") || pre("QSA") || pre("HC_") || pre("KB_")) return "flash-next";
   if (pre("ANE_") || pre("WXA16") || pre("QMMT_") || n == "KV4" || n == "KV4_ROT") return "qwen dense";
   if (pre("MOE_")) return "qwen moe, flash-next";
-  if (pre("MTP_")) return "flash-next, glm53";
+  if (pre("MTP_")) return "flash-next, qwen4-35b";
   if (n == "DRAFT_AUTO_AGENTS" || n == "DRAFT_AUTO_MAX_AGENTS") return "qwen4-35b (run.sh)";
   if (pre("DRAFT") || pre("SPEC_") || pre("TREE") || pre("COPY_") || n == "RING8") return "qwen dense (dflash2)";
   return "all";

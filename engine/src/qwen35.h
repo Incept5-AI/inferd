@@ -1,6 +1,6 @@
 // Qwen3.5 / Qwen3.8 hybrid text model (dense MLP variant), batched decode.
 // Layers: Gated DeltaNet (3 of 4) and gated full attention (1 of 4), each followed by a SwiGLU MLP.
-// Files (refactor P11): this struct (data, construction, set_batch, encode_layer / encode_step, the GLM-5.3 path);
+// Files (refactor P11): this struct (data, construction, set_batch, encode_layer / encode_step);
 // types in models/qwen35/{args,config,layer}.h; the GEMM routing in ops/linear.h (LinearOps, member `lin`); member
 // definitions by area in models/qwen35/{load,moe_qwen,attn_gqa,gdn,ane_split,tree_gpu}.h and models/qwen4/{hyper,qsa}.h.
 #pragma once
@@ -40,14 +40,12 @@ static int gpu_cores() {
 #include "core/config.h"
 #include "ops/linear.h"
 #include "ops/gather.h"
-#include "ops/lmqa_decode.h"  // GLM-5.3 decode attention (glm53-decode, GLM_LMQA)
 #include "spec/drafter.h"
 #include "spec/mtp_head.h"
 
 #include "models/qwen35/args.h"
 #include "models/qwen35/config.h"
 #include "models/qwen35/layer.h"
-#include "models/qwen35/glm_mtp_head.h"
 
 // Qwen35 implements the runtime's Model interface (src/core/model.h), its command-buffer hooks and the GEMM row tiling the
 // spec policy reads through DeviceCaps.
@@ -109,14 +107,14 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     hc_nat = knob::i(KN::HC_NAT) != 0;
     // Qwen3.6-35B-A3B (2026-11-04): up to 8 rows (one DFlash2 verify block), 8-bit router through moe_router8
     moe_v2 = knob::i(KN::MOE_V2, cfg.qwen4 ? 4 : 8);
-    // ROW_INV (28 Nov): auto under `exact` on the Qwen MoE targets of this path (not Flash-Next, GLM, Gemma)
+    // ROW_INV (28 Nov): auto under `exact` on the Qwen MoE targets of this path (not Flash-Next, Gemma)
     // with the kernels it needs (NAX GPU for wxa16t, attn_gqa_row, the four-launch MoE). Resolved again on the second
     // knobs() call, once use_gqa is known.
     {
       // dense Qwen (the 27B class) qualifies for an explicit ROW_INV=1 (its linears are already on wxa16t; attention is
       // the part that routes by rows there); auto turns it on for the MoE targets only
       const bool fit = g.nax && use_gqa && (cfg.experts == 0 || (cfg.experts <= 512 && cfg.topk <= 16)) && !cfg.qwen4 &&
-                       !cfg.glm && !cfg.gemma && !cfg.glimmer;
+                       !cfg.gemma && !cfg.glimmer;
       const int ri = knob::i(KN::ROW_INV);
       row_inv = ri < 0 ? (knob::g_preset == "exact" && fit && cfg.experts > 0) : ri > 0 && fit;
       row_inv_rows = knob::i(KN::ROW_INV_ROWS);
@@ -146,9 +144,8 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     fn_qsa_splits = knob::i(KN::FN_QSA_SPLITS);
     fn_inj_norm = knob::i(KN::FN_INJ_NORM);  // 4 measured no faster (16k prefill) once batches hold 128 tiles
     moe_router_gemm = knob::i(KN::MOE_ROUTER_GEMM);  // the 35B's router as a GEMM from this many rows (0 off)
-    // MOE_QA8: an opt-in (21 Nov). GLM-5.3 takes it from GLM_A8 unless the user sets it (a preset's 0 does not count).
-    if (cfg.glm && !knob::user_set(KN::MOE_QA8)) { moe_qa8 = glm_a8; knob::note(KN::MOE_QA8, moe_qa8, !knob::set(KN::MOE_QA8)); }
-    else moe_qa8 = knob::i(KN::MOE_QA8);
+    // MOE_QA8: an opt-in (21 Nov).
+    moe_qa8 = knob::i(KN::MOE_QA8);
     moe_ogq = knob::i(KN::MOE_OGQ, ogq_default());  // 2 by default on MoE targets (same bits); see ogq_default
     if (!cfg.qwen4 && cfg.experts > 0)  // (Flash-Next prints its line with its other start-up knobs)
       fprintf(stderr, "inferd: MOE_OGQ=%d (%s): MoE prefill %s\n", moe_ogq, knob::set(KN::MOE_OGQ) ? "set explicitly" : "default",
@@ -165,7 +162,6 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     moe_qa8_wm = knob::i(KN::MOE_QA8_WM), moe_qa8_wn = knob::i(KN::MOE_QA8_WN);
   }
   int moe_router_gemm = 64;
-  bool glm_a8 = false;  // GLM_A8=1: GLM-5.3's int8-activation paths (off by default: exact)
   int fn_gqmm_bm = 0, fn_qsa_splits = 0, fn_inj_norm = 1;
   const char* fn_gqmm_sfx = knob::raw(KN::FN_GQMM_SFX);  // experiments: "_w2" / "_n4" tiles (kernels/moe/fnp_gather.metal)
   // Flash-Next prefill (2026-11-02 night): GDN conv / recurrence kernels for steps of >= fn_gdn_pf rows (fn_gdn_r
@@ -271,7 +267,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   // 8-bit KV (KV8=1): int8 K/V in kc/vc plus float scales per (position, kv head) in ks/vs.
   // default since 2026-10-31 (KV8=0: bf16). Gemma-4 defaults to bf16: its attention scale of 1 on normed q/k makes
   // int8 key error flip predictions (KL 1.96 vs 0.06 on a repetition prompt, 2026-11-01).
-  bool kv8 = cfg.kv8_wanted();  // GLM: bf16 latent KV
+  bool kv8 = cfg.kv8_wanted();
   // 4-bit KV (KV4=1, opt-in; kernels/common/core.metal): signed nibbles with KV8's per-(position, kv head) scales, after a
   // 256-point Hadamard rotation of K (with the queries) and V (the output is rotated back): KV4_ROT bit 1 K, bit 2 V
   // (default 3). Twice the tokens per GiB of KV8. Every attention path reads it (attn_mpp / attn_shared through
@@ -305,22 +301,6 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
       const char* pr = knob::raw(KN::INFERD_PRESET);
       if (pr && std::string(pr) == "fast") state_bf16 = true;
     }
-    // GLM-5.3: exact by default (2026-11-20, the quality rule: every approximation is a named opt-in). The int8-activation
-    // GEMM paths (W4A8 3..255 rows, QA8 dense >= 256 rows, QA8G routed experts, PF8) are off unless asked for, by
-    // GLM_A8=1 (all of them, the earlier default) or each knob explicitly. Measured cost on 4k/16k prefill: none on the
-    // logit gates; speed: 16k prefill 1,039 tok/s with int8 vs 727 without (results/glm53-prefill-2026-11-20).
-    // Since 21 Nov every preset sets these knobs (to 0, or legacy's old values), so only a user's own setting
-    // overrides GLM_A8 (knob::user_set); QA8 under GLM_A8 is "where it applies" (-1).
-    if (cfg.glm) {
-      const bool a8 = knob::i(KN::GLM_A8) != 0;
-      if (!knob::user_set(KN::W4A8)) lin.use_w4a8 = a8;
-      if (!knob::user_set(KN::QA8)) lin.qa8_on = a8 ? -1 : 0;
-      if (!knob::user_set(KN::PF8)) lin.pf8_on = 0;
-      knob::note(KN::W4A8, lin.use_w4a8, !knob::set(KN::W4A8));
-      if (lin.qa8_on >= 0) knob::note(KN::QA8, lin.qa8_on, !knob::set(KN::QA8));
-      knob::note(KN::PF8, lin.pf8_on, !knob::set(KN::PF8));
-      glm_a8 = a8;
-    }
     knobs();
     std::string P = ck.has("language_model.model.embed_tokens.weight") ? "language_model." : "";
     if (cfg.norm_detect) detect_norm_fold(ck);
@@ -339,14 +319,13 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
       L.push_back(ly);
     }
     if (cfg.mtp) load_mtp(ck, P, na);
-    if (cfg.glm_mtp) load_glm_mtp(knob::raw(KN::GLM_MTP), na);  // GLM-5.3 MTP layer (glm53-decode): pool na
     if (cfg.qwen4 && knob::i(KN::FN_STILE)) {  // IDEAS #65: tile-major scale copies for the decode GEMVs
       size_t bytes = 0;
       static const bool ng = knob::i(KN::FN_STILE) >= 2;  // native group-128 scales for the native-width parts
       int nstn = 0;
       auto st = [&](QLinear& q) { add_stile(g, q, ng); if (q.st.buf != nil) bytes += q.st.buf.length; nstn += q.stn; };
       st(lm_head);
-      for (auto& ly : L) { st(ly.in_proj); st(ly.out_proj); st(ly.gate_up); st(ly.down); st(ly.ple_kv); st(ly.iproj); st(ly.qb); }
+      for (auto& ly : L) { st(ly.in_proj); st(ly.out_proj); st(ly.gate_up); st(ly.down); st(ly.ple_kv); st(ly.iproj); }
       if (spec::MtpHead* h = mtp_head.get())
         for (QLinear* q : {&h->ly.in_proj, &h->ly.out_proj, &h->ly.gate_up, &h->ly.down, &h->ly.iproj, &h->fc_e, &h->fc_h}) st(*q);
       if (knob::present(KN::INFERD_DEBUG)) fprintf(stderr, "FN_STILE: %.1f MiB of tile-major scales (%d linears with native group-128 parts)\n", bytes / 1048576.0, nstn);
@@ -398,7 +377,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
       flip_weights();
     } else if (lin.wx_tiled < 0) {  // auto: dense Qwen3.5/3.6/3.8 on NAX GPUs (27B D10 pass vs R0, results/q27-single-2026-11-21)
       // ROW_INV: the MoE target's dense linears too (tile_weights leaves the shared experts row-major for moe_gu2 / dn2b)
-      lin.wx_tiled = (g.nax && cfg.experts == 0 && !cfg.qwen4 && !cfg.glm && !cfg.gemma && !cfg.glimmer) || row_inv ? 2 : 0;
+      lin.wx_tiled = (g.nax && cfg.experts == 0 && !cfg.qwen4 && !cfg.gemma && !cfg.glimmer) || row_inv ? 2 : 0;
       if (row_inv && !knob::set(KN::WXA16T_RMAX)) lin.wx_rmax = row_inv_rows;
       if (lin.wx_tiled) tile_weights();
     } else if (lin.wx_tiled) {
@@ -559,68 +538,6 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
       qpack_lo = g.alloc(qpack.buf.length);
       qpack_sh_lo = g.alloc(qpack_sh.buf.length);
     }
-    if (cfg.glm) {
-      int qbn = 0;
-      for (auto& ly : L) qbn = std::max(qbn, ly.qb.N);
-      glm_qr = g.alloc((size_t)B * cfg.glm_qlora * 2);
-      glm_qb = g.alloc((size_t)B * qbn * 2);
-      glm_qa = g.alloc((size_t)B * cfg.hq * 576 * 2);
-      glm_ol = g.alloc((size_t)B * cfg.hq * 512 * 2);
-      glm_part_rows = std::max(B, 256);  // row x split partials of glm_attn: [rows][64][512 + 2] f32
-      glm_part = g.alloc((size_t)glm_part_rows * cfg.hq * 514 * 4);
-      glm_slots = g.alloc((size_t)B * 2048 * 4);  // glm_smla: selected cache slots per row (-1 past the row's count)
-      glm_nk = g.alloc((size_t)B * 4);
-      glm_rb = g.alloc((size_t)B * 8);  // glm_idx_score_tc: (first row, rows) per 16-row block of one sequence
-      glm_iw = g.alloc((size_t)B * 32 * 4);
-      glm_sel = g.alloc((size_t)B * 2048 * 4);
-      glm_cnt = g.alloc((size_t)B * 4);
-      // indexer score scratch: rows x context (float), processed in row groups that fit (GLM_SC_MB, default 1024)
-      glm_sc_bytes = (size_t)knob::strict(KN::GLM_SC_MB) << 20;
-      glm_sc_bytes = std::max(glm_sc_bytes, (size_t)max_blocks * KV_BLOCK * 4);
-      glm_sc = g.alloc(glm_sc_bytes);
-      for (int i = 0; i < B; i++) glm_cnt.ptr<int>()[i] = -1;
-      // Decode attention (steps < GLM_SMLA_ROWS rows) on LatentMqaDecode: fp32 S / P / PV split over chunks of
-      // GLM_LMQA keys, fixed-order combine (run-to-run deterministic and batch invariant). Key set = glm_attn's: every
-      // visible key (glm_cnt < 0) or the indexer's ascending top-2048 (glm_sel). Planned for 2,048 keys at every step:
-      // the most any row attends to, and chunks past a row's keys add exactly 0, so the bits do not depend on the step.
-      if (glm_rows2 & 2) lin.qmv_min_rows = 2;  // GLM_ROWS2 bit 2: the shared GEMV at M = 1 on qmv4_r2
-      if (glm_rows2 & 32) lin.qmv_strict = true;  // bit 32: the 4-bit GEMV at M <= 2 on glm_qmv4x (strict math)
-      if ((glm_rows2 & 96) == 96) lin.qmv_max = 4;  // bit 64: ... and at M 3 / 4 (instead of W4A8)
-      if (glm_oproj_sk > 1 || glm_inproj_sk > 1) {
-        int n = 0;
-        for (auto& ly : L) n = std::max(n, ly.in_proj.N);
-        glm_skp_bytes = (size_t)std::max(glm_oproj_sk, glm_inproj_sk) * glm_sk_rows() * std::max(cfg.hidden, n) * 4;
-        glm_skp = g.alloc(glm_skp_bytes);
-      }
-      if (const int C = knob::i(KN::GLM_LMQA); C > 0) {
-        ops::LmqaShape ls;
-        ls.H = cfg.hq, ls.DK = 576, ls.DV = 512, ls.C = C, ls.scale = 1.f / 16.f;
-        glm_lmqa = std::make_unique<ops::LatentMqaDecode>(g, ls);  // LmqaPolicy::Invariant: the fp32 path at every B
-        glm_lm_rows = std::min(B, std::max(1, knob::i(KN::GLM_SMLA_ROWS) - 1));
-        glm_lm_scr = g.alloc(glm_lmqa->plan(glm_lm_rows, 2048).scratch_bytes);
-      }
-      if (g.nax && knob::i(KN::GLM_TC_ROWS) > 0) {  // bf16 copies of embed_q / unembed_out for the prefill GEMMs
-        id<MTLCommandBuffer> cb = [g.queue commandBuffer];
-        Enc e(g, cb);
-        std::vector<Layer*> tl;
-        for (auto& ly : L) tl.push_back(&ly);
-        if (glm_mtp_head) tl.push_back(&glm_mtp_head->ly);
-        for (Layer* lp : tl) {
-          Layer& ly = *lp;
-          for (int w = 0; w < 2; w++) {
-            const MoeW& m = w ? ly.unembed_out : ly.embed_q;
-            BufRef out = g.alloc((size_t)m.E * m.N * m.K * 2);
-            int nk[2] = {m.N, m.K};
-            e.k("glm_dequant_mq").buf(0, m.wq).buf(1, m.s).buf(2, m.b).buf(3, out).args(4, nk);
-            e.threads(S3(m.K, m.N, m.E), S3(64, 4, 1));
-            (w ? ly.unembed_d : ly.embed_qd) = out;
-          }
-        }
-        e.end();
-        [cb commit];
-        [cb waitUntilCompleted];
-      }
-    }
     io.max_out = max_seqs;
     io.logits = g.alloc((size_t)io.max_out * cfg.vocab * 2);
     io.spec = g.alloc(max_seqs * 4);
@@ -660,58 +577,6 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
 
   // One decoder layer from tensors under prefix p. l: its index for per-layer config (window, rope, head shape);
   // ple_ok: load the per-layer n-gram embedding if l is a PLE layer. The caller sets idx.
-  // GLM-5.3 layer (MLX 4-bit g64 checkpoint). Fusions made at load (the engine's format, nothing stored): one GEMM
-  // [q_a | kv_a | idx.wk | idx.weights_proj] and one [q_b | idx.wq_b]; experts' gate|up stacked per expert.
-  Layer load_layer_glm(const Checkpoint& ck, const std::string& p, int l) {
-    Layer ly;
-    ly.linear = false;
-    ly.hkv = 1, ly.dh = 256, ly.rot = cfg.rot, ly.theta = cfg.theta;
-    ly.glm_full = cfg.glm_full[l];
-    ly.glm_dense = l < cfg.glm_dense;
-    const std::string a = p + "self_attn.", ix = a + "indexer.";
-    ly.in_norm = ck.load(g, p + "input_layernorm.weight", cfg.hidden);
-    ly.post_norm = ck.load(g, p + "post_attention_layernorm.weight", cfg.hidden);
-    if (ly.glm_full) {
-      ly.in_proj = load_qlinear_any(g, ck, {a + "q_a_proj", a + "kv_a_proj_with_mqa", ix + "wk", ix + "weights_proj"}, 0, false, true);
-      ly.qb = load_qlinear_any(g, ck, {a + "q_b_proj", ix + "wq_b"}, 0, false, true);
-      ly.ikn_w = ck.load(g, ix + "k_norm.weight", 128);
-      ly.ikn_b = ck.load(g, ix + "k_norm.bias", 128);
-    } else {
-      ly.in_proj = load_qlinear_any(g, ck, {a + "q_a_proj", a + "kv_a_proj_with_mqa"}, 0, false, true);
-      ly.qb = load_qlinear_any(g, ck, {a + "q_b_proj"}, 0, false, true);
-    }
-    ly.q_norm = ck.load(g, a + "q_a_layernorm.weight", cfg.glm_qlora);
-    ly.k_norm = ck.load(g, a + "kv_a_layernorm.weight", 512);
-    ly.embed_q = load_moe(g, ck, {a + "embed_q"});
-    ly.unembed_out = load_moe(g, ck, {a + "unembed_out"});
-    if (ly.embed_q.E != cfg.hq || ly.embed_q.N != 512 || ly.embed_q.K != 192 || ly.embed_q.bits != 4 ||
-        ly.unembed_out.E != cfg.hq || ly.unembed_out.N != 256 || ly.unembed_out.K != 512 || ly.unembed_out.bits != 4)
-      ck.reject(a + "embed_q/unembed_out", "unexpected shape (GLM-5.3 4-bit g64 expected)");
-    ly.out_proj = load_qlinear_any(g, ck, {a + "o_proj"}, 0, false, true);
-    ly.proj = ly.in_proj.N;
-    if (ly.glm_dense) {
-      ly.gate_up = load_qlinear_any(g, ck, {p + "mlp.gate_proj", p + "mlp.up_proj"}, 0, false, true);
-      ly.down = load_qlinear_any(g, ck, {p + "mlp.down_proj"}, 0, false, true);
-    } else {
-      ly.gate_up = load_qlinear_any(g, ck, {p + "mlp.shared_experts.gate_proj", p + "mlp.shared_experts.up_proj"}, 0, false, true);
-      ly.down = load_qlinear_any(g, ck, {p + "mlp.shared_experts.down_proj"}, 0, false, true);
-      std::vector<uint16_t> rows;
-      append_bf16_rows(ck, p + "mlp.gate", rows, cfg.hidden);
-      if ((int)rows.size() != cfg.experts * cfg.hidden) ck.reject(p + "mlp.gate.weight", "router rows != n_routed_experts");
-      ly.router.E = 1, ly.router.K = cfg.hidden, ly.router.bits = 16, ly.router.N = cfg.experts;
-      ly.router.wq = g.alloc(rows.size() * 2);
-      memcpy(ly.router.wq.ptr<char>(), rows.data(), rows.size() * 2);
-      ly.router.s = ly.router.b = ly.router.wq;
-      ck.need_dtype(p + "mlp.gate.e_score_correction_bias", "F32");
-      ly.ebias = ck.load(g, p + "mlp.gate.e_score_correction_bias");
-      ly.egu = load_moe(g, ck, {p + "mlp.switch_mlp.gate_proj", p + "mlp.switch_mlp.up_proj"});
-      ly.edown = load_moe(g, ck, {p + "mlp.switch_mlp.down_proj"});
-      if (ly.egu.E != cfg.experts || ly.egu.N != 2 * cfg.moe_inter || ly.egu.K != cfg.hidden || ly.edown.N != cfg.hidden ||
-          ly.edown.K != cfg.moe_inter)
-        ck.reject(p + "mlp.switch_mlp", "expert stack shape");
-    }
-    return ly;
-  }
   Layer load_layer(const Checkpoint& ck, const std::string& p, int l, bool ple_ok);
   // A linear's [N, K] against the model's geometry (n < 0: at least -n rows, the embedding / lm_head may be padded;
   // 0: not checked). The kernels index by the config's dimensions, so a mismatch is a GPU out-of-bounds read.
@@ -723,19 +588,8 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   // CacheLayout pool one past the target's attention layers. Driven by models/qwen4/mtp.h through spec::LayerRunner.
   std::unique_ptr<spec::MtpHead> mtp_head;
   void load_mtp(const Checkpoint& ck, const std::string& P, int na);
-  // GLM-5.3 MTP layer (GLM_MTP=<dir>, models/qwen35/glm_mtp_head.h): loaded and quantized here, KV pool `pool`; driven by
-  // models/qwen35/glm_mtp.h (GlmMtpDrafter) through run_layer.
-  std::unique_ptr<GlmMtpHead> glm_mtp_head;
-  void load_glm_mtp(const std::string& dir, int pool);
   // spec::LayerRunner: the head's layer / mixer on the drafter's hidden buffer in place of hx (as MtpDrafter did).
   void run_layer(Enc& e, id<MTLCommandBuffer> __strong& cb, Layer& ly, BufRef& hidden, int T, int S) override {
-    if (cfg.glm) {  // GLM-5.3's MTP layer: on the drafter's hidden rows in place of the residual x
-      std::swap(x, hidden);
-      encode_layer_glm(e, ly, -1, T);
-      lin.flush_split(e);
-      std::swap(x, hidden);
-      return;
-    }
     std::swap(hx, hidden);
     AttnArgs aa = attn_args(T);
     GdnArgs ga{S, cfg.lhk, cfg.lhv, cfg.ldk, cfg.ldv, cfg.conv_dim(), cfg.gdn_proj(), cfg.eps, 0, 1};
@@ -769,12 +623,11 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   void bind_kv() {
     kc = cache.kc, vc = cache.vc, ks = cache.ks, vs = cache.vs;
     for (const Layer* ly : kv_layers())  // the layout must be what the kernels index (Layer::idx, hkv x dh)
-      if (const int si = cache.L.find(ly->idx, 0); si < 0 || (!cfg.glm && (cache.L.specs[si].planes != ly->hkv ||
-                                                                       cache.L.specs[si].row_elems != ly->dh))) {
+      if (const int si = cache.L.find(ly->idx, 0); si < 0 || cache.L.specs[si].planes != ly->hkv ||
+                                                    cache.L.specs[si].row_elems != ly->dh) {
         fprintf(stderr, "cache layout: pool %d does not match its layer (%d x %d)\n", ly->idx, ly->hkv, ly->dh);
         abort();
       }
-    if (cfg.glm) return;
     // QSA index keys: extra KV planes of the target's geometry (cfg.qsa_chunks), after every real layer's pool
     qsa_loc.clear();
     if (qsa_on) {
@@ -792,20 +645,6 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   }
   // QSA: per attention layer (index Layer::idx; the MTP layer's is the last) its raw and pooled index-key regions,
   // bound at block 0; consecutive KV blocks are qsa_blk bf16 elements apart in both.
-  // GLM-5.3 scratch: q_a normed [B, 2048]; [q_b | indexer q] [B, 20480]; absorbed queries [B, 64, 576]; latent outputs
-  // [B, 64, 512]; indexer head weights [B, 32] f32; selections [B, 2048] / counts [B] (-1: all visible keys);
-  // indexer scores (row groups x context, f32).
-  BufRef glm_qr, glm_qb, glm_qa, glm_ol, glm_iw, glm_sel, glm_cnt, glm_sc, glm_part, glm_slots, glm_nk, glm_rb;
-  std::unique_ptr<ops::LatentMqaDecode> glm_lmqa;  // GLM_LMQA > 0: decode attention (glm53-decode)
-  BufRef glm_lm_scr;
-  int glm_lm_rows = 0;  // most rows a LatentMqaDecode step takes (its scratch is sized for them)
-  BufRef glm_skp;  // split-K partials of the attention output projection (GLM_OPROJ_SK)
-  size_t glm_skp_bytes = 0;
-  int glm_oproj_sk = knob::i(KN::GLM_OPROJ_SK), glm_inproj_sk = knob::i(KN::GLM_INPROJ_SK);
-  int glm_rows2 = knob::i(KN::GLM_ROWS2);
-  int glm_sk_rows() const { return (glm_rows2 & 80) == 80 ? 4 : 2; }  // split-K matvec rows (bit 64 with 16: up to 4)  // verify == plain: one-row steps on the two-row instantiations (bits in config.h)
-  int glm_part_rows = 0, glm_attn_tgs = knob::i(KN::GLM_ATTN_TGS);  // threadgroups to aim for in a step's attention
-  size_t glm_sc_bytes = 0;
   bool qsa_on = cfg.qsa;
   struct QsaLoc { BufRef raw, pool; };
   std::vector<QsaLoc> qsa_loc;
@@ -851,7 +690,6 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     std::vector<const Layer*> r;
     for (auto& ly : L) if (!ly.linear) r.push_back(&ly);
     if (mtp_head) r.push_back(&mtp_head->ly);
-    if (glm_mtp_head) r.push_back(&glm_mtp_head->ly);
     return r;
   }
 
@@ -932,11 +770,8 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   void flip_weights() {
     std::vector<QLinear*> ws = {&lm_head};
     for (auto& l : L) for (QLinear* q : {&l.in_proj, &l.out_proj, &l.gate_up, &l.down}) ws.push_back(q);
-    if (cfg.glm) for (auto& l : L) ws.push_back(&l.qb);
     if (spec::MtpHead* h = mtp_head.get())
       for (QLinear* q : {&h->ly.in_proj, &h->ly.out_proj, &h->ly.gate_up, &h->ly.down, &h->fc_e, &h->fc_h}) ws.push_back(q);
-    if (GlmMtpHead* h = glm_mtp_head.get())
-      for (QLinear* q : {&h->ly.in_proj, &h->ly.out_proj, &h->ly.gate_up, &h->ly.down, &h->ly.qb, &h->eh}) ws.push_back(q);
     for (auto& l : L) if (l.has_qsa && !l.iproj_fused) ws.push_back(&l.iproj);  // fused: flipped with in_proj
     if (mtp_head && mtp_head->ly.has_qsa && !mtp_head->ly.iproj_fused) ws.push_back(&mtp_head->ly.iproj);
     lin.flip(ws);
@@ -1121,9 +956,6 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   bool step_rinv = false;  // this step takes the ROW_INV routes (set_batch)
   BufRef moe_planu, moe_actu, moe_doutu;  // ROW_INV unique-expert MoE: plan (CSR), gate/up act, down partials
   BufRef moe_act2;  // [8, topk + 1, moe_inter]
-  // Debug (gate/tools/glm_rowdiff): called at numbered points inside a GLM-5.3 layer's encode when set; null otherwise.
-  void (*glm_dbg)(void* ctx, Enc& e, int li, int stage, int T) = nullptr;
-  void* glm_dbg_ctx = nullptr;
   int moe_dedup = 1, moe_stats = 0;
   size_t moe_plan_bytes() const { return (size_t)(1 + 8 * cfg.topk * 9) * 4; }
   // MOE_STATS: unique routed experts of layer li in the last step that took the four-launch path
@@ -1141,7 +973,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   // verify rows 67 -> 58 ms (M5 Pro). The four-launch path (<= 8 rows) is unchanged. MOE_QA8=0 off.
   int moe_qa8 = 1, moe_qa8_min = 9, moe_qa8_wm = 1, moe_qa8_wn = 2;  // knobs()
   int moe_ogq = 0;  // MOE_OGQ (knobs())
-  // MOE_OGQ default: 2 on every MoE target of this path (Flash-Next: main's approval 26 Nov; Qwen3.6-35B-A3B and GLM-5.3:
+  // MOE_OGQ default: 2 on every MoE target of this path (Flash-Next: main's approval 26 Nov; Qwen3.6-35B-A3B:
   // ogq-all 26 Nov, identical bits in every byte leg); dense models never reach the routed experts.
   int ogq_default() const { return cfg.experts > 0 ? 2 : 0; }
   BufRef ogq_tiles[2], ogq_cnt, ogq_rmap;  // MOE_OGQ: tile lists (gate/up, down), their counts, sorted row -> token row
@@ -1534,183 +1366,6 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   }
   // One decoder layer over the step's T rows from S sequences (batch inputs from set_batch). li: the layer's index
   // in L, or -1 for a layer outside it (the MTP head's), which has no ANE split, capture or PLE.
-  // GLM-5.3 layer (kernels/model/glm.metal): MLA attention, absorbed for every row, over each row's visible keys or, above
-  // 2048 visible keys, the indexer's top 2048 (full layers select, shared layers reuse the last selection of this step).
-  // A 4-bit linear at <= 2 rows as a split-K matvec over SK slices (glm53-decode steps 4 / 4b: GLM_OPROJ_SK, GLM_INPROJ_SK):
-  // glm_qmv4_sk (qmv4's per-lane arithmetic per K slice, fp32 partials), then glm_sk_comb in slice order: mode 0 writes
-  // C = bf16(sum), mode 1 adds into C. false: not taken (the caller runs gemm()).
-  bool glm_gemv_sk(Enc& e, const BufRef& A, const QLinear& W, const BufRef& C, int T, int mode, int SK) {
-    if (SK <= 1 || T > glm_sk_rows() || lin.a8_ready || W.bits != 4 || W.K % (512 * SK) != 0 || (size_t)SK * T * W.N * 4 > glm_skp_bytes) return false;
-    lin.flush_split(e);
-    struct { int M, N, K, xr, SK; } ka{T, W.N, W.K, (!W.flipped ? 0 : 0x8888) | (mode == 0 ? 0x10000 : 0), SK};
-    static const char* xsk[] = {"", "glm_qmv4x_sk_r1", "glm_qmv4x_sk_r2", "glm_qmv4x_sk_r3", "glm_qmv4x_sk_r4"};
-    e.k((glm_rows2 & 16) ? xsk[T]  // bit 16: strict math (glm_qx.metal), R = T
-                         : T == 1 && !(glm_rows2 & 1) ? "glm_qmv4_sk_r1" : "glm_qmv4_sk_r2").buf(0, A).buf(1, W.wq).buf(2, W.s).buf(3, W.b).buf(4, glm_skp).args(5, ka);
-    e.groups(S3(1, (W.N + 7) / 8, SK), S3(64));
-    e.k("glm_sk_comb").buf(0, glm_skp).buf(1, C).args(2, ka);
-    e.threads(S3(W.N, T), S3(256));
-    return true;
-  }
-  struct GlmArgs {
-    int T, max_blocks, proj_stride, qb_stride, lat_off, kpe_off, ik_off, iw_off, iq_off;
-    float theta, scale, eps_lat, eps_ik, iw_scale;
-    int full;
-  };
-  void encode_layer_glm(Enc& e, Layer& ly, int li, int T) {
-    const int H = cfg.hidden, NH = cfg.hq, QL = cfg.glm_qlora;
-    rmsnorm_for(e, x, ly.in_norm, xn, T, H, ly.in_proj);
-    if (!glm_gemv_sk(e, xn, ly.in_proj, proj, T, 0, glm_inproj_sk)) gemm(e, xn, ly.in_proj, proj, T, 0);
-    lin.flush_split(e);
-    lin.a8_ready = false;
-    if (glm_dbg) glm_dbg(glm_dbg_ctx, e, li, 0, T);
-    {  // q_a RMSNorm (eps 1e-6, as the reference's q_a_layernorm)
-      NormArgs na{QL, ly.proj, QL, 1e-6f};
-      e.k("rmsnorm").buf(0, proj).buf(1, ly.q_norm).buf(2, glm_qr).args(3, na);
-      e.groups(S3(T), S3(1024));
-    }
-    gemm(e, glm_qr, ly.qb, glm_qb, T, 0);
-    lin.flush_split(e);
-    lin.a8_ready = false;
-    if (glm_dbg) glm_dbg(glm_dbg_ctx, e, li, 1, T);
-    GlmArgs ga{T, max_blocks, ly.proj, ly.qb.N, QL, QL + 512, QL + 576, QL + 576 + 128, NH * 256, cfg.theta,
-               1.f / 16.f, 1e-6f, 1e-6f, 1.f / sqrtf(32.f) / sqrtf(128.f), ly.glm_full ? 1 : 0};  // indexer LayerNorm eps 1e-6 (HF; mlx-lm 1e-5)
-    const BufRef ic = vc[ly.idx];
-    e.k("glm_kv_write").buf(0, proj).buf(1, ly.k_norm).buf(2, ly.glm_full ? ly.ikn_w : ly.k_norm)
-        .buf(3, ly.glm_full ? ly.ikn_b : ly.k_norm).buf(4, kc[ly.idx]).buf(5, ic).buf(6, glm_iw).buf(7, io.block_table)
-        .buf(8, io.pos).buf(9, io.tseq).args(10, ga);
-    e.groups(S3(T), S3(256));
-    e.k("glm_q_rope").buf(0, glm_qb).buf(1, io.pos).args(2, ga);
-    e.threads(S3(32, NH + 32, T), S3(32, 4, 1));
-    static const int tc_rows = knob::i(KN::GLM_TC_ROWS);
-    const bool tc = tc_rows > 0 && T >= tc_rows && ly.embed_qd.buf;
-    struct { int T, qb_stride; } rg{T, ly.qb.N};
-    if (tc) {  // prefill: tensor-op GEMMs on the bf16 copies (kernels/model/glm_smla.metal)
-      e.k("glm_qpe_copy").buf(0, glm_qb).buf(1, glm_qa).args(2, rg);
-      e.threads(S3(64, NH, T), S3(64, 1, 1));
-      e.k("glm_absorb_tc").buf(0, glm_qb).buf(1, ly.embed_qd).buf(2, glm_qa).args(3, rg);
-      e.groups(S3((T + 15) / 16, NH), S3(256));
-    } else if (static const bool au = knob::i(KN::GLM_AU_SG) != 0; au && T <= 8) {  // glm53-decode step 5
-      const int tm = T <= 1 ? 1 : T <= 2 ? 2 : T <= 4 ? 4 : 8;
-      char nm[32];
-      snprintf(nm, sizeof nm, "glm_absorb_sg_t%d", tm);
-      e.k(nm).buf(0, glm_qb).buf(1, ly.embed_q.wq).buf(2, ly.embed_q.s).buf(3, ly.embed_q.b).buf(4, glm_qa).args(5, ga);
-      e.groups(S3(512 / 8 + 1, NH), S3(256));
-    } else {
-    e.k("glm_absorb").buf(0, glm_qb).buf(1, ly.embed_q.wq).buf(2, ly.embed_q.s).buf(3, ly.embed_q.b).buf(4, glm_qa).args(5, ga);
-    e.threads(S3(576, NH, T), S3(64, 1, 1));
-    }
-    if (glm_dbg) glm_dbg(glm_dbg_ctx, e, li, 2, T);
-    if (ly.glm_full) {  // selections for this step's rows (rows with <= 2048 visible keys get cnt -1: all of them)
-      if (max_ctx > 2048 && on("dsa")) {
-        const int stride = (max_ctx + 255) / 256 * 256;
-        const int G = std::max(1, std::min(T, (int)(glm_sc_bytes / ((size_t)stride * 4))));
-        for (int r0 = 0; r0 < T; r0 += G) {
-          const int R = std::min(G, T - r0);
-          int rr[2] = {r0, stride};
-          static const int itc = knob::i(KN::GLM_IDX_TC);
-          if (g.nax && itc) {  // tensor-op scores over 16-row blocks of one sequence (kernels/model/glm_smla.metal)
-            int* rb = glm_rb.ptr<int>() + 2 * r0;
-            const int* ts = io.tseq.ptr<int>();
-            const int* ps = io.pos.ptr<int>();
-            int nb = 0;
-            for (int r = r0; r < r0 + R;) {
-              int q = r;
-              while (q < r0 + R && ts[q] == ts[r] && q - r < 16) q++;
-              if (ps[q - 1] + 1 > 2048) { rb[2 * nb] = r; rb[2 * nb + 1] = q - r; nb++; }
-              r = q;
-            }
-            if (nb) {
-              struct { int r0g, stride, qb_stride, iq_off, max_blocks; } ia{r0, stride, ly.qb.N, NH * 256, max_blocks};
-              e.k("glm_idx_score_tc").buf(0, glm_qb).buf(1, ic).buf(2, glm_iw).buf(3, glm_sc).buf(4, io.block_table)
-                  .buf(5, io.pos).buf(6, io.tseq).buf(7, glm_rb.at((size_t)r0 * 8)).args(8, ia);
-              e.groups(S3(stride / 256, nb), S3(256));
-            }
-          } else {
-            e.k("glm_idx_score").buf(0, glm_qb).buf(1, ic).buf(2, glm_iw).buf(3, glm_sc).buf(4, io.block_table).buf(5, io.pos)
-                .buf(6, io.tseq).args(7, ga).args(8, rr);
-            e.groups(S3(stride / 256, R), S3(256));
-          }
-          e.k("glm_topk").buf(0, glm_sc).buf(1, glm_sel).buf(2, glm_cnt).buf(3, io.pos).args(4, rr);
-          e.groups(S3(R), S3(1024));
-        }
-      } else {
-        int rr[2] = {0, 0};
-        e.k("glm_topk").buf(0, glm_sc).buf(1, glm_sel).buf(2, glm_cnt).buf(3, io.pos).args(4, rr);
-        e.groups(S3(T), S3(1024));
-      }
-    }
-    {  // split over the keys so a decode step fills the GPU (one threadgroup per row made it 372 ms, 2026-11-20)
-      const int S = std::max(1, std::min({64, (glm_attn_tgs + T - 1) / T, (max_ctx + 15) / 16, glm_part_rows / T}));
-      // Prefill steps (>= GLM_SMLA_ROWS rows, default 64) on GPUs with neural accelerators: mlx-lm's fused sparse MLA kernel
-      // (kernels/model/glm_smla.metal, tensor ops; one threadgroup per row and 16 heads, no key split); decode and small steps
-      // keep the split kernel below, which fills the GPU at small T.
-      static const int smla_rows = knob::i(KN::GLM_SMLA_ROWS);
-      if (g.nax && smla_rows > 0 && T >= smla_rows) {
-        const int mb = max_blocks;
-        e.k("glm_idx_slots").buf(0, glm_sel).buf(1, glm_cnt).buf(2, io.pos).buf(3, io.tseq).buf(4, io.block_table).buf(5, glm_slots)
-            .buf(6, glm_nk).args(7, mb);
-        e.threads(S3(2048, T), S3(256, 1, 1));
-        const float sc = 1.f / 16.f;
-        e.k("glm_smla").buf(0, glm_qa).buf(1, kc[ly.idx]).buf(2, glm_slots).buf(3, glm_nk).buf(4, glm_ol).args(5, sc);
-        e.groups(S3(1, T * (NH / 16)), S3(256));
-        goto glm_attn_done;
-      }
-      if (glm_lmqa && T <= glm_lm_rows) {
-        const ops::LmqaPlan lp = (glm_rows2 & 8) ? glm_lmqa->plan(T, 2048, -1, 0, 0, 0) : glm_lmqa->plan(T, 2048);
-        ops::LmqaIO lio;
-        lio.q = glm_qa, lio.q_rs = NH * 576, lio.q_hs = 576;
-        lio.cache_a = kc[ly.idx], lio.bt_a = io.block_table, lio.bs_a = max_blocks;
-        lio.cache_b = kc[ly.idx], lio.bt_b = io.block_table, lio.bs_b = max_blocks;
-        lio.list = glm_sel, lio.count = glm_cnt, lio.list_stride = 2048;
-        lio.row_seq = io.tseq, lio.row_pos = io.pos;
-        lio.out = glm_ol, lio.o_rs = NH * 512, lio.o_hs = 512;
-        lio.scratch = glm_lm_scr;
-        glm_lmqa->encode(e, lp, lio);
-        goto glm_attn_done;
-      }
-      static const bool mma = knob::i(KN::GLM_ATTN_MMA) != 0;
-      e.k(mma ? "glm_attn_mma" : "glm_attn").buf(0, glm_qa).buf(1, kc[ly.idx]).buf(2, glm_sel).buf(3, glm_cnt).buf(4, glm_part)
-          .buf(5, io.block_table).buf(6, io.pos).buf(7, io.tseq).args(8, ga).args(9, S);
-      e.groups(S3(T, S), S3(1024));
-      e.k("glm_attn_comb").buf(0, glm_part).buf(1, glm_ol).args(2, S);
-      e.threads(S3(512, NH, T), S3(256, 1, 1));
-    }
-  glm_attn_done:
-    if (glm_dbg) glm_dbg(glm_dbg_ctx, e, li, 3, T);
-    if (tc) {
-      e.k("glm_unembed_tc").buf(0, glm_ol).buf(1, ly.unembed_d).buf(2, act).args(3, rg);
-      e.groups(S3((T + 15) / 16, NH), S3(256));
-    } else if (static const bool au = knob::i(KN::GLM_AU_SG) != 0; au && T <= 8) {  // glm53-decode step 5
-      const int tm = T <= 1 ? 1 : T <= 2 ? 2 : T <= 4 ? 4 : 8;
-      char nm[32];
-      snprintf(nm, sizeof nm, "glm_unembed_sg_t%d", tm);
-      e.k(nm).buf(0, glm_ol).buf(1, ly.unembed_out.wq).buf(2, ly.unembed_out.s).buf(3, ly.unembed_out.b).buf(4, act).args(5, ga);
-      e.groups(S3(256 / 8, NH), S3(256));
-    } else {
-    e.k("glm_unembed").buf(0, glm_ol).buf(1, ly.unembed_out.wq).buf(2, ly.unembed_out.s).buf(3, ly.unembed_out.b)
-        .buf(4, act);
-    e.threads(S3(256, NH, T), S3(64, 1, 1));
-    }
-    if (glm_dbg) glm_dbg(glm_dbg_ctx, e, li, 4, T);
-    // Attention output projection (K 16,384) at decode-sized steps: split-K (glm53-decode step 4, GLM_OPROJ_SK slices)
-    if (!glm_gemv_sk(e, act, ly.out_proj, x, T, 1, glm_oproj_sk)) gemm(e, act, ly.out_proj, x, T, 1, true);
-    if (glm_dbg) { lin.flush_split(e); glm_dbg(glm_dbg_ctx, e, li, 5, T); }
-    if (!ly.glm_dense) {
-      encode_moe(e, ly, T);
-      capture(e, li, T);
-      return;
-    }
-    rmsnorm_for(e, x, ly.post_norm, xn, T, H, ly.gate_up);
-    gemm(e, xn, ly.gate_up, proj, T, 0);
-    lin.flush_split(e);
-    ActArgs aca{ly.gate_up.N / 2};
-    e.k("silu_mul").buf(0, proj).buf(1, act).args(2, aca);
-    e.threads(S3(aca.I, T), S3(256));
-    lin.a8_ready = false;
-    const bool cap = std::find(cap_layers.begin(), cap_layers.end(), li) != cap_layers.end();
-    gemm(e, act, ly.down, x, T, 1, !cap && li + 1 < (int)L.size());
-    if (cap) { lin.flush_split(e); capture(e, li, T); }
-  }
   // A GDN layer's mixer (conv, recurrence, verify tapes, output norm) into act; src/models/qwen35/gdn.h.
   void encode_gdn(Enc& e, Layer& ly, int T, int S, const GdnArgs& ga);
   // An attention layer's mixer (attn_prep, the split / packed / chunk / NAX / QSA / tree attention kernels and
@@ -1718,7 +1373,6 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   void encode_attn(Enc& e, Layer& ly, int T, int S, AttnArgs& aa);
   void encode_layer(Enc& e, id<MTLCommandBuffer> __strong& cb, Layer& ly, int li, int T, int S, AttnArgs& aa,
                     const GdnArgs& ga) {
-    if (cfg.glm) { encode_layer_glm(e, ly, li, T); return; }
     const int H = cfg.hidden;
     if (cfg.qwen4) {
       if (ly.ple) encode_ple(e, ly, T, S);
@@ -1992,7 +1646,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     i.family = cfg.family();
     i.vocab = cfg.vocab, i.hidden = cfg.hidden, i.moe = cfg.experts != 0;
     i.exact_ctx_limited = cfg.qwen4 && !qsa_on;
-    i.spill = !(cfg.qwen4 || cfg.glm);  // see the server's SPILL_DIR check (Gemma enabled 21 Nov: restored turns proven identical)
+    i.spill = !cfg.qwen4;  // see the server's SPILL_DIR check (Gemma enabled 21 Nov: restored turns proven identical)
     i.kv8 = kv8, i.kv4 = kv4, i.state_bf16 = state_bf16, i.kv4_rot = kv4_rot;
     i.row_inv = row_inv;
     return i;
@@ -2124,7 +1778,6 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
 
 // Member definitions by area (refactor P11c).
 #include "models/qwen35/load.h"
-#include "models/qwen35/glm_mtp_load.h"
 #include "models/qwen4/hyper.h"
 #include "models/qwen35/moe_qwen.h"
 #include "models/qwen35/attn_gqa.h"

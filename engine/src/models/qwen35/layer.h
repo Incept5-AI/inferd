@@ -26,12 +26,4 @@ struct Layer {
   BufRef iqn, ikn;                          // QSA q_layernorm / k_layernorm weights (zero-centred, raw)
   bool has_qsa = false;
   int iproj_fused = 0;                      // > 0: index rows are in_proj's rows from here (FN_FUSE_IPROJ)
-  // GLM-5.3: in_proj = [q_a | kv_a (latent 512 + k_pe 64) | indexer wk 128 | indexer weights_proj 32] (full layers),
-  // qb = [q_b (64 x 256) | indexer wq_b (32 x 128)], q_norm / k_norm = q_a / kv_a RMSNorm weights, embed_q / unembed_out
-  // per-head 4-bit matrices, ikn_w / ikn_b the indexer key LayerNorm, ebias the router's correction bias (f32).
-  QLinear qb;
-  MoeW embed_q, unembed_out;
-  BufRef embed_qd, unembed_d;  // the same, dequantized to bf16 at load (prefill tensor-op GEMMs; NAX GPUs)
-  BufRef ikn_w, ikn_b, ebias;
-  bool glm_full = false, glm_dense = false;
 };

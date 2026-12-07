@@ -1,6 +1,6 @@
 # inferd knobs
 
-Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 574 knobs: 52 same-bits, 99 bit-changing, 224 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 81 experimental, 118 tooling.
+Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 554 knobs: 52 same-bits, 88 bit-changing, 219 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 80 experimental, 115 tooling.
 
 Values are those after the preset layer and before any model rule; `*` = the default has a model / machine / launch rule (see the doc). `--knobs` (or `INFERD_KNOBS=1`) prints the same table from a binary; `--print-config` prints the values a loaded server resolved.
 
@@ -22,7 +22,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `FN_ATTN_P16` | 0 | 0 | 1 | 0 | bit-changing | flash-next | Flash-Next attn_fn (decode / verify rows, QSA tiles): bf16 P instead of the hi/lo split (PPrec HiLo, the exact default since 22 Nov); on in `legacy` |
 | `FN_ROUTER_BF16` | 0 | 0 | 1 | 0 | bit-changing | flash-next | Flash-Next prefill (>= FN_ROUTER_GEMM rows): bf16 router logits (the bf16 GEMM) instead of fp32 (split-K GEMM, fp32 out, as decode); on in `legacy` |
 
-## correctness (99)
+## correctness (88)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -35,8 +35,6 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `QA8` | bit-changing | all | 0 | 0 | 0 | -1 | OPT-IN, not in any preset: int8-activation prefill GEMM on packed 4-bit weights (>= QA8_MIN rows; needs W4A8=1): 1 force, -1 where it applies (NAX, not Flash-Next, not with PF8=1), 0 off. FAILS D10 on the 27B (with W4A8, see W4A8). Cost: 27B dKL +0.013-0.016; 4B / 9B 4-bit fail D10 (x2.5-3.0); Gemma... |
 | `PF8` | bit-changing | all | 0 | 0 | 0 | -1 | OPT-IN, never automatic since 21 Nov: rotated int8 prefill GEMM with int8 weight copies (needs W4A8=1): 1 force, -1 the old room rule (server: by KV room, off where QA8 is on, off for Flash-Next; tools: NAX and a >= 40 GiB budget), 0 off. Cost: 9B 8-bit fails D10 (median x3.3, M5 Pro). Gain: prefill... |
 | `MOE_QA8` | bit-changing | qwen moe, flash-next | 0 | 0 | 0 | 1 | OPT-IN: int8 activations for routed experts (QA8G) from MOE_QA8_MIN rows (needs QA8 on). Cost: 35B dKL +0.0004 / +0.0019, not significant (Studio P0) |
-| `GLM_A8` | bit-changing | glm53 | 0 | 0 | 0 | 0 | OPT-IN, GLM-5.3: turn on the int8-activation paths (W4A8, QA8 where it applies, QA8G) unless set explicitly. Cost: significant at v8 / c256 (P0 20 Nov, inside the band); gain: B=16 decode +15% |
-| `GLM_ROUTER_BF16` | bit-changing | glm53 | 0 | 0 | 0 | 0 | GLM-5.3: bf16 router logits instead of fp32 |
 | `STATE_BF16` | bit-changing | all | 0 | 0 | 0 | 0 | GDN recurrent state in bf16 instead of fp32 (not lossless) |
 | `ANE_UNITS` | bit-changing | qwen dense | 0 | 0 | 0 | -1 | OPT-IN since 21 Nov: FFN units split onto the Neural Engine during prefill (fp16 there, rotated W8A8): N units, -2 = the `ane` preset's rule (27B: 32 on <= 12-core NAX GPUs, else 0), -1 = the old machine rule (26 on M4 / M4 Pro <= 20 cores without NAX, 20 on the 96 GB 30-core M3 Max 27B, 0 elsewhere... |
 | `ANE_A8` | bit-changing | qwen dense | 1 | 1 | 1 | 1 | ANE split: int8 rotated activations for gate/up |
@@ -72,7 +70,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `VISION` | bit-changing | all | 0 | 0 | 0 | 0 | the server will take image requests (reserves VISION_MARGIN_GIB) |
 | `DRAFT` | bit-changing | qwen dense (dflash2) | - | - | - | - | DFlash2 drafter checkpoint directory, or "mtp" for the model's MTP head |
 | `MTP` | bit-changing | all | 0 | 0 | 0 | 0 | Flash-Next: load the checkpoint's MTP head as the drafter |
-| `MTP_FOLD` | bit-changing | flash-next, glm53 | 1 | 1 | 1 | 1 | MTP: fold the head's norms into its weights |
+| `MTP_FOLD` | bit-changing | flash-next, qwen4-35b | 1 | 1 | 1 | 1 | MTP: fold the head's norms into its weights |
 | `RING8` | bit-changing | qwen dense (dflash2) | 1 | 1 | 1 | 1 | 8-bit drafter context rings |
 | `DRAFT_BITS` | bit-changing | qwen dense (dflash2) | 4 | 4 | 4 | 4 | drafter linears' bits (4 or 8) |
 | `DRAFT_VOCAB` | bit-changing | qwen dense (dflash2) | 0* | 0* | 0* | 0* | drafter head restricted to the first N vocabulary rows (0 off) [default: 98304 for the 248320-token Qwen vocabulary (22 Nov), else 0] |
@@ -108,15 +106,6 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `ROW_INV_MOE` | bit-changing | all | 2 | 2 | 2 | 2 | ROW_INV MoE route: 1 = the strict four-launch kernels (kernels/moe/moe_x.metal: one row on the fold, 2..64 rows on the unique-expert path); 2 = the sorted tensor-unit path (moe_sort + omg_gqmm, router per-row GEMV, shared experts tile-major on wxa16t) for every ROW_INV step, one row included |
 | `ROW_INV_ATTN` | bit-changing | all | 1 | 1 | 1 | 1 | ROW_INV attention: 0 = every row on attn_gqa_row (one KV read per row); 1 = sequences of <= NAX_ROWS rows (decode rows included) on attn_paged_nax (tensor tiles, the KV read once per sequence), longer runs on attn_gqa_row; fixed ATTN_SPLIT_LEN splits either way |
 | `ROW_CLASS` | bit-changing | all | 0* | 0* | 0* | 0* | Qwen scheduler row classes (IDEAS #76, as DS_CLASS / G5_ROWCLASS): while sequences decode and prompts prefill, steps alternate between every decode / verify row and ONE prompt's chunk, cut as when the request is alone (the alone budget; MID_SNAP as alone), so with ROW_INV a reply does not depend on ... |
-| `GLM_LMQA` | bit-changing | glm53 | 64 | 64 | 64 | 64 | GLM-5.3: decode attention (steps < GLM_SMLA_ROWS rows) on LatentMqaDecode with chunks of this many keys (multiple of 16; 0 = glm_attn_mma split + combine). glm53-decode lane |
-| `GLM_ROUTE_FUSE` | bit-changing | glm53 | 2 | 2 | 2 | 2 | GLM-5.3 decode steps (<= 8 rows): 1 = router GEMV one row per threadgroup (moe_router16's arithmetic) + routing and plan in one launch; 2 = the same with the router split over K into 8 simdgroups (exact class, a different summation order). glm53-decode lane |
-| `GLM_DN_PAR` | bit-changing | glm53 | 2 | 2 | 2 | 2 | GLM-5.3 decode MoE down + combine: 1 = glm_dn_par (every slot in parallel, moe_dn2's expressions; NOT byte-identical: fast-math contraction differs, 1-5 outputs in 1e4); 2 = glm_dn_rows (each weight row read by a whole simdgroup in 32-byte lane loads; exact class, a different summation order). glm53... |
-| `GLM_OPROJ_SK` | bit-changing | glm53 | 4 | 4 | 4 | 4 | GLM-5.3: attention output projection at steps of <= 2 rows as a split-K matvec over this many K slices (qmv4's arithmetic per slice, fp32 partials summed in slice order; 0/1 = qmv4). glm53-decode lane |
-| `GLM_AU_SG` | bit-changing | glm53 | 0 | 0 | 0 | 0 | GLM-5.3: absorb / unembed at steps of <= 8 rows with one simdgroup per weight row, weights read once for every row (fp32, a different summation order than glm_absorb / glm_unembed). glm53-decode lane |
-| `GLM_GU_ROWS` | bit-changing | glm53 | 2 | 2 | 2 | 2 | GLM-5.3 decode MoE gate/up with 32-byte lane loads (glm_gu_rows; exact class, a different summation order than moe_gu2; row invariant at T 1 / 2). N >= 2: only at steps of <= N rows (2: the B = 1 depth-1 verify == plain set, 4: depth 2 / B = 2; wider steps keep moe_gu2). glm53-decode lane |
-| `GLM_ROWS2` | bit-changing | glm53 | 48 | 48 | 48 | 48 | GLM-5.3 verify == plain: one-row steps run the two-row kernel instantiations, so a verify row (T = 2) gets the decode row's bits (fast math compiles the R = 1 / 2 templates differently; glm_rowdiff, 22 Nov). Bits: 1 glm_qmv4_sk_r2, 2 qmv r2 (the shared GEMV at M = 1), 4 glm_gu_rows_t2 (with GLM_GU_R... |
-| `GLM_MTP` | bit-changing | glm53 | - | - | - | - | GLM-5.3: directory holding the MTP layer's BF16 tensors (zai-org GLM-5.3-BF16 layer 78, shards 270-274); quantized to MLX affine 4-bit g64 at load and run as the MTP drafter (MTP_K drafts per cycle, default 1 for GLM). glm53-decode lane |
-| `GLM_INPROJ_SK` | bit-changing | glm53 | 3 | 3 | 3 | 3 | GLM-5.3: the fused input projection (q_a \| kv_a \| indexer k \| head weights; K 6,144) at steps of <= 2 rows as a split-K matvec over this many K slices (0/1 = qmv4). glm53-decode lane |
 | `DF_TAP` | bit-changing | all | 3 | 3 | 3 | 3 | Qwen4 target (hyper-connection streams) feeding a DFlash2 drafter: the 2,048-wide tap after target layer i. 3 (default) the next layer's attention read (RadixArk's Qwen4 DFlash2: 5.18 tokens per cycle on the M5 Pro, where 0 the mean of the streams gave 2.69, 1 their sum, 2 stream 0 2.19, 4 the final... |
 | `ATTN_HILO` | bit-changing | all | 0 | 0 | 0 | 0 | bf16-KV verify / chunk attention (attn_mpp, attn_shared): 1 = P as bf16 hi + lo (two P V matmuls), 3 = also q as hi + lo (two S matmuls); IDEAS #13/#35, opt-in until measured |
 | `LMQA_PF_MIN` | bit-changing | deepseek | 1073741824 | 1073741824 | 1073741824 | 1073741824 | LatentMqaDecode: rows from which LMQA_PF_C / LMQA_PF_NAX / LMQA_PF_HG apply (test arms; default off) |
@@ -126,7 +115,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `X1_PICK` | bit-changing | all | 0 | 0 | 0 | 0 | StepPipeline (refactor X1, stage 2): a greedy row without a grammar or logit processing takes its token from the GPU's pick ring (row_pick: the host argmax's rule, lowest index on ties) instead of a host argmax over the logits, and a lone decode row's token is fed from the previous step's pick on th... |
 | `X1_LOOK` | bit-changing | all | 0 | 0 | 0 | 0 | StepPipeline (refactor X1, stage 3; needs X1_PICK=1 and no drafter): while every running request decodes greedily with no grammar, logit processing or logprobs and nothing waits, step n+1 (tokens fed from step n's picks on the GPU) is recorded and submitted before step n's picks are read. Drains (wa... |
 
-## perf (236)
+## perf (231)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -236,7 +225,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `MOE_V2` | bit-changing? | qwen moe, flash-next | 0* | 0* | 0* | 0* | MoE v2 kernels up to this many rows [default: 4 for Flash-Next, else 8] |
 | `MOE_ROUTER_GEMM` | bit-changing? | qwen moe, flash-next | 64 | 64 | 64 | 64 | 35B-A3B router as a GEMM from this many rows (0 off) |
 | `MOE_QA8_MIN` | bit-changing? | qwen moe, flash-next | 9 | 9 | 9 | 9 | QA8G from this many rows |
-| `MOE_OGQ` | same-bits | qwen moe, flash-next | 0 | 0 | 0 | 0 | default 2 on Flash-Next (26 Nov, identical bits) and, from ogq-all (26 Nov, identical bits in every byte leg), on Qwen3.6-35B-A3B, GLM-5.3, GLM-5.3-Flash, Hy4-flash and Inkling 2 Mini (NVFP4 layers); 0 on DeepSeek V4.1 Flash (MXFP4, opt-in). MoE prefill (sorted rows, NAX GPUs, affine 4-bit g64 exper... |
+| `MOE_OGQ` | same-bits | qwen moe, flash-next | 0 | 0 | 0 | 0 | default 2 on Flash-Next (26 Nov, identical bits) and, from ogq-all (26 Nov, identical bits in every byte leg), on Qwen3.6-35B-A3B and Inkling 2 Mini (NVFP4 layers); 0 on DeepSeek V4.1 Flash (MXFP4, opt-in). MoE prefill (sorted rows, NAX GPUs, affine 4-bit g64 experts): oMLX 0.8.2's sorted gathered q... |
 | `MOE_QA8_WM` | bit-changing? | qwen moe, flash-next | 1 | 1 | 1 | 1 | QA8G tile WM |
 | `MOE_QA8_WN` | bit-changing? | qwen moe, flash-next | 2 | 2 | 2 | 2 | QA8G tile WN |
 | `MOE_SORT_MIN` | bit-changing? | qwen moe, flash-next | 128 | 128 | 128 | 128 | routed rows from which experts are sorted |
@@ -267,7 +256,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `GDN_FUSE2` | bit-changing? | all | 1 | 1 | 1 | 1 | Flash-Next GDN decode (one row per sequence, no verify): conv+prep and step+out-norm in two launches (gdn_cp1 / gdn_so1) |
 | `FN_NATIVE_VERIFY` | bit-changing? | flash-next | 2 | 2 | 2 | 2 | Flash-Next: 3-8 row steps (MTP verify, small decode batches) of native-width linears on qmvsh_r2 (2: bf16 activations in registers, each row's bits = the one-row decode GEMV's; laptop 4 rows 1.45x one row) or qmvs_r4 (1: 3-4 rows, spills, slower) instead of qmm on the widened 8-bit copy (0) |
 | `FN_STILE` | same-bits | flash-next | 1 | 1 | 1 | 1 | Flash-Next: 2 = also read native group-128 parts (GDN z/b/a, out_proj, a v_proj) at their own group in the native-width decode GEMVs (qmvstn / qmvsthn: same values, half the scale bytes). 1: tile-major copies of the dense linears' scales/biases ([N/8][kg][8], IDEAS #65) for the one/two-row decode GE... |
-| `MTP_DVOCAB` | bit-changing? | flash-next, glm53 | 81920 | 81920 | 81920 | 81920 | MTP drafts from the first N vocabulary rows of the lm_head (drafter-only: outputs unchanged, a draft outside N is rejected); 0 = full vocabulary. Default 81920 since fn-decode 22 Nov (160 agents 1,630.6 vs L1 controls 1,592.9 / 1,591.4, 480/480; served drafted decode up to +9%, fn-decode-2026-11-21 ... |
+| `MTP_DVOCAB` | bit-changing? | flash-next, qwen4-35b | 81920 | 81920 | 81920 | 81920 | MTP drafts from the first N vocabulary rows of the lm_head (drafter-only: outputs unchanged, a draft outside N is rejected); 0 = full vocabulary. Default 81920 since fn-decode 22 Nov (160 agents 1,630.6 vs L1 controls 1,592.9 / 1,591.4, 480/480; served drafted decode up to +9%, fn-decode-2026-11-21 ... |
 | `FN_NARROW_RW` | same-bits | flash-next | 1 | 1 | 1 | 1 | Flash-Next (tile-major scale copies, FN_STILE): one-row GEMVs of narrow outputs (N <= FN_NARROW_RW_N) on 1 output row per simdgroup instead of 4 (value 2, 2 rows a simdgroup, changed bits and was removed 28 Nov: now off like 0) (qmvst_w / qmv4t_w: the same per-row code and order; fn15). Default 1 si... |
 | `FN_NARROW_RW2` | same-bits | flash-next | 0 | 0 | 0 | 0 | Flash-Next (fn16): FN_NARROW_RW for two-row steps (2-row verify blocks, MTP_K=1): narrow outputs (N <= FN_NARROW_RW2_N) on 1 or 2 output rows per simdgroup (qmvst_w / qmv4t_w r2; the same per-row code and order). 0 = off |
 | `FN_NARROW_RW2_N` | same-bits | flash-next | 17000 | 17000 | 17000 | 17000 | FN_NARROW_RW2: largest N it applies to |
@@ -278,11 +267,6 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `QSA_GATHER_MAX` | bit-changing? | flash-next | 128 | 128 | 128 | 128 | QSA gathered attention: max sequences |
 | `QSA_UNION` | bit-changing? | flash-next | 1 | 1 | 1 | 1 | QSA block union |
 | `QSA_UNION_MAX` | bit-changing? | flash-next | 128 | 128 | 128 | 128 | QSA block union: max sequences |
-| `GLM_SC_MB` | bit-changing? | glm53 | 1024 | 1024 | 1024 | 1024 | GLM-5.3 attention score scratch (MiB) |
-| `GLM_TC_ROWS` | bit-changing? | glm53 | 64 | 64 | 64 | 64 | GLM-5.3 tensor-core GEMMs (embed_q / unembed_out bf16 copies) from this many rows |
-| `GLM_ATTN_TGS` | bit-changing? | glm53 | 256 | 256 | 256 | 256 | GLM-5.3 attention threadgroups to aim for |
-| `GLM_IDX_TC` | bit-changing? | glm53 | 1 | 1 | 1 | 1 | GLM-5.3 tensor-op indexer scores |
-| `GLM_SMLA_ROWS` | bit-changing? | glm53 | 64 | 64 | 64 | 64 | GLM-5.3 sparse MLA prefill kernel from this many rows |
 | `TOP16_SHARDS` | bit-changing? | all | 64 | 64 | 64 | 64 | drafter top-16: shards per row (0: one threadgroup) |
 | `DRAFT_BLOCK` | bit-changing? | qwen dense (dflash2) | 16* | 16* | 16* | 16* | drafter block size [default: 16 (8 for MoE targets); clamped to 2..16] |
 | `DRAFT_CHUNK` | bit-changing? | qwen dense (dflash2) | 64 | 64 | 64 | 64 | drafter context chunk |
@@ -290,10 +274,10 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `DRAFT_TAIL` | bit-changing? | qwen dense (dflash2) | 0* | 0* | 0* | 0* | drafter head rows from which specials start [default: 248032 for the 248320 vocabulary, else the vocabulary] |
 | `DRAFT_ATTN_MMA` | bit-changing? | qwen dense (dflash2) | 1 | 1 | 1 | 1 | drafter attention on simdgroup matrices |
 | `DRAFT_ATTN_MMA16` | bit-changing? | qwen dense (dflash2) | 1* | 1* | 1* | 1* | drafter attention for 16-row blocks on simdgroup matrices (8 simdgroups; drafts only) [default: on (22 Nov: drafter block M5 Pro 13.1 -> 11.0 ms, M6 18.7 -> 15.0; tokens per cycle unchanged)] |
-| `MTP_K` | bit-changing? | flash-next, glm53 | 3 | 3 | 3 | 3 | MTP drafts per cycle |
-| `MTP_MAX_DEC` | bit-changing? | flash-next, glm53 | -1* | -1* | -1* | -1* | MTP: above this many decoding sequences, decode without drafts (0 = no limit) [default: -1: the drafter's default (GLM-5.3 4, Qwen4-35B-A3B 4, else 0)] |
-| `MTP_WIDE` | bit-changing? | flash-next, glm53 | 96 | 96 | 96 | 96 | above this many decoders Flash-Next verifies 3 rows |
-| `MTP_CTX_SKIP` | bit-changing? | flash-next, glm53 | -1* | -1* | -1* | -1* | MTP: skip the head's context pass in pure decode steps above MTP_MAX_DEC decoders (no drafts there); the head's KV and saved hidden go stale for those positions, so later drafts accept less (outputs unchanged: every draft is verified) [default: -1 auto: 1 for Qwen4-35B-A3B, else 0] |
+| `MTP_K` | bit-changing? | flash-next, qwen4-35b | 3 | 3 | 3 | 3 | MTP drafts per cycle |
+| `MTP_MAX_DEC` | bit-changing? | flash-next, qwen4-35b | -1* | -1* | -1* | -1* | MTP: above this many decoding sequences, decode without drafts (0 = no limit) [default: -1: the drafter's default (Qwen4-35B-A3B 4, else 0)] |
+| `MTP_WIDE` | bit-changing? | flash-next, qwen4-35b | 96 | 96 | 96 | 96 | above this many decoders Flash-Next verifies 3 rows |
+| `MTP_CTX_SKIP` | bit-changing? | flash-next, qwen4-35b | -1* | -1* | -1* | -1* | MTP: skip the head's context pass in pure decode steps above MTP_MAX_DEC decoders (no drafts there); the head's KV and saved hidden go stale for those positions, so later drafts accept less (outputs unchanged: every draft is verified) [default: -1 auto: 1 for Qwen4-35B-A3B, else 0] |
 | `SPEC_AUTO` | bit-changing? | qwen dense (dflash2) | 1 | 1 | 1 | 1 | self-tuning draft block per load regime |
 | `SPEC_TUNE` | bit-changing? | qwen dense (dflash2) | 0 | 0 | 0 | 0 | SPEC_AUTO's block tuner: 0 = auto by machine (the default since 28 Nov, user decision; the start-up line prints the resolved mode) (q27-gap3 26 Nov): 3 with SPEC_TUNE_WIDE and SPEC_TUNE_WIDE_Q 0.9 (unless set) for a dense DFlash2 target on a NAX GPU of at most 40 cores (M5 Pro 8 x 16k +5.0% over mod... |
 | `SPEC_TUNE_PROBE` | bit-changing? | qwen dense (dflash2) | 8 | 8 | 8 | 8 | SPEC_TUNE=2: probe a non-best block every this many steps of a regime (0 never); SPEC_TUNE=3: re-measure a close contender every 2x this many steps |
@@ -440,8 +424,8 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `SNAP_GEN_FORCE` | experimental | all | 0 | 0 | 0 | 0 | force decode snapshots |
 | `SNAP_CAPTURE_CHECK` | experimental | all | 0 | 0 | 0 | 0 | SNAP_CAPTURE test: byte-compare each capture whose block committed exactly to its boundary with the sequence's own state (counts at disconnect) |
 | `SNAP_CAPTURE_SHIFT` | experimental | all | 0 | 0 | 0 | 0 | SNAP_CAPTURE negative control: store the state after k + this many rows under the boundary (wrong state on purpose; tests only). -1 stays eligible where SNAP_CAPTURE_CHECK compares (computed == boundary), so CHECK must report DIFF; +1 never reaches the check |
-| `MTP_IDS_CHECK` | experimental | flash-next, glm53 | 0 | 0 | 0 | 0 | MTP: check draft ids |
-| `MTP_SKIP_DRAFT` | experimental | flash-next, glm53 | 0 | 0 | 0 | 0 | MTP: junk drafts (test) |
+| `MTP_IDS_CHECK` | experimental | flash-next, qwen4-35b | 0 | 0 | 0 | 0 | MTP: check draft ids |
+| `MTP_SKIP_DRAFT` | experimental | flash-next, qwen4-35b | 0 | 0 | 0 | 0 | MTP: junk drafts (test) |
 | `DRAFT_SKIP` | experimental | qwen dense (dflash2) | 0 | 0 | 0 | 0 | drafter timing: 1 attn, 2 MLP, 4 head |
 | `MOE_STATS` | experimental | qwen moe, flash-next | 0 | 0 | 0 | 0 | MoE routing statistics |
 | `CASCADE_STATS` | experimental | all | 0 | 0 | 0 | 0 | cascade attention statistics |
@@ -460,7 +444,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `HY_PROF` | experimental | all | 0 | 0 | 0 | 0 | Hy4 ops context: per-dispatch profile |
 | `PLE_IDS_STALE` | experimental | all | 0 | 0 | 0 | 0 | A/B only (wrong outputs): DFlash2 verify rows on Qwen4 keep the host's placeholder PLE n-gram ids, as 0.7.0 / 0.7.1 did |
 
-## experiment (38)
+## experiment (37)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -495,7 +479,6 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `DS_ATTN_MMA_ROWS` | experimental | deepseek | 0 | 0 | 0 | 0 | DeepSeek simdgroup-matrix attention from this many rows (3.5x slower) |
 | `DS_NAIVE_INDEX` | experimental | deepseek | 0 | 0 | 0 | 0 | DeepSeek: naive indexer |
 | `DS_NO_BF16_GEMM` | experimental | deepseek | 0 | 0 | 0 | 0 | DeepSeek: no bf16 GEMMs |
-| `GLM_ATTN_MMA` | experimental | glm53 | 1 | 1 | 1 | 1 | GLM-5.3 key-split decode attention |
 | `DS_DEC_SPLIT` | experimental | deepseek | 0 | 0 | 0 | 0 | ds_server (with DS_CLASS): > 0 caps a decode step at min(DS_ROWS, 32) rows when DS_ROWS > 0. Read in tools/ds_server.mm |
 | `DS_GQMV_K` | experimental | deepseek | 0 | 0 | 0 | 0 | DeepSeek ds_gqmv (DS_GQMV): only the projection with this K (5120 gate/up, 2304 down); 0 = every projection (timing) |
 | `DS_ROWS_X` | experimental | deepseek | 0 | 0 | 0 | 0 | DeepSeek ds_rows: > 0 picks the ds_rowsx variant (timing) |
@@ -503,7 +486,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `DS_XL_K` | experimental | deepseek | 0 | 0 | 0 | 0 | DS_XL: only the projection with this K; 0 = every projection |
 | `HY_NO_QMV` | experimental | all | 0 | 0 | 0 | 0 | Hy4: no qmv (MLX's qmm at every row count) |
 
-## tool (77)
+## tool (74)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -511,7 +494,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `INK_MAX_TOKENS` | tooling | inkling | 1024 | 1024 | 1024 | 1024 | ink_test: rows per step the model is built for (the prefill chunk of bench). Read in tools/ink_test.mm |
 | `INK_MAX_CTX` | tooling | inkling | 8704 | 8704 | 8704 | 8704 | ink_test: tokens per slot (logits / gen / repeat / batch). Read in tools/ink_test.mm |
 | `INK_BENCH_PF` | tooling | inkling | 1 | 1 | 1 | 1 | ink_test bench: sequences prefilled together per step. Read in tools/ink_test.mm |
-| `MTP_TABLE_NEG` | tooling | flash-next, glm53 | 0 | 0 | 0 | 0 | mtp_table_test negative control: 1 judges draft coverage against the slot's previous table (the Spark ordering); the test must then fail. Read in tools/mtp_table_test.cc |
+| `MTP_TABLE_NEG` | tooling | flash-next, qwen4-35b | 0 | 0 | 0 | 0 | mtp_table_test negative control: 1 judges draft coverage against the slot's previous table (the Spark ordering); the test must then fail. Read in tools/mtp_table_test.cc |
 | `INK_BENCH_REFILL` | tooling | inkling | 0 | 0 | 0 | 0 | ink_test bench: re-prefill every slot for each B (default: slots are kept across the B list). Read in tools/ink_test.mm |
 | `INK_BENCH_ROWKS` | tooling | inkling | - | - | - | - | ink_test bench: a comma list of INK_ROWK values, one decode loop each on the same slots. Read in tools/ink_test.mm |
 | `INK_BENCH_DSPARK` | tooling | inkling | 0 | 0 | 0 | 0 | ink_test bench: attach the DSpark drafter (the context update's prefill cost). Read in tools/ink_test.mm |
@@ -573,9 +556,6 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `QSA_IX_DUMP` | tooling | flash-next | - | - | - | - | qsa_ix_test: dump partials |
 | `QSA_IX_TIME` | tooling | flash-next | - | - | - | - | qsa_ix_test: timing |
 | `QSA_IX_TIME_FEW` | tooling | flash-next | 0 | 0 | 0 | 0 | qsa_ix_test: fewer timing arms |
-| `RD_K` | tooling | all | 2 | 2 | 2 | 2 | glm_rowdiff: verify rows |
-| `RD_MAXSEQS` | tooling | all | 2 | 2 | 2 | 2 | glm_rowdiff: sequences |
-| `RD_OUT` | tooling | all | - | - | - | - | glm_rowdiff: output |
 | `SIM_BUDGETS` | tooling | all | - | - | - | - | tree_sim: budgets (12,16) |
 | `SIM_DECAYS` | tooling | all | - | - | - | - | tree_sim: decays (0) |
 | `SIM_DEPTHS` | tooling | all | - | - | - | - | tree_sim: depths (15) |

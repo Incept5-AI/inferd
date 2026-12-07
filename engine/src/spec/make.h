@@ -6,7 +6,6 @@
 #include <memory>
 #include "../core/spec.h"
 #include "../models/qwen4/mtp.h"
-#include "../models/qwen35/glm_mtp.h"
 #include "dflash2.h"
 #include "drafter.h"
 
@@ -27,13 +26,6 @@ inline std::unique_ptr<Drafter> make_drafter(Gpu& g, Model& m, int max_running) 
   if (Qwen35* q = m.as<Qwen35>(); q && q->mtp_head) {
     auto mtp = std::make_unique<MtpHeadDrafter>(g, *q);
     printf("inferd: MTP head drafter (block %d: %d drafts per cycle)\n", mtp->block, mtp->block - 1);
-    m.enable_spec(mtp->capture_layers(), mtp->verify_block());
-    return mtp;
-  }
-  if (Qwen35* q = m.as<Qwen35>(); q && q->glm_mtp_head) {  // GLM-5.3's MTP layer (GLM_MTP=<dir>, glm53-decode)
-    auto mtp = std::make_unique<GlmMtpDrafter>(g, *q);
-    printf("inferd: GLM MTP drafter (block %d: %d drafts per cycle; layer quantized at load in %.1f s)\n", mtp->block,
-           mtp->block - 1, q->glm_mtp_head->load_s);
     m.enable_spec(mtp->capture_layers(), mtp->verify_block());
     return mtp;
   }

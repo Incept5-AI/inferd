@@ -621,10 +621,8 @@ out=$(INFERD_RAM_GB=32 $R start ${=Q27} 2>&1)
 check "27B by path 32 GB: the 32 GB line, auto KV, no plan" eval '[[ $(line "engine    ") == *" 16 512 0 8 32768" && $out != *"memory    "* ]]'
 out=$(INFERD_RAM_GB=64 $R start --model $RL/q27 --draft $M/Qwen3.8-27B-DFlash2 --port $P1 --kv 40 --spill off 2>&1); rc=$?
 check "27B 64 GB --kv 40: refused (62.3 of 51.8 even at one snapshot an agent)" eval '(( rc != 0 )) && has "what you set does not fit even after snapshots 30 -> 16" && [[ ! -e $T/run/inferd-$P1.pid ]]'
-out=$(INFERD_RAM_GB=256 $R start --model $RL/glm --port $P1 --spill off 2>&1); rc=$?
-check "GLM-5.3 on 256 GB: refused, does not fit at all" eval '(( rc != 0 )) && has "this model does not fit this Mac at all (weights 389.6 GiB"'
-out=$(INFERD_RAM_GB=512 $R start --model $RL/glm --port $P1 --dry-run 2>&1)
-check "GLM-5.3 on 512 GB: agents cut to what holds their contexts (snapshots stay: no state)" eval 'has "fitted, agents 64 -> 43, KV 140 -> 73.9 GiB (the agents'"'"' contexts need 72.2)" && [[ $(line "engine    ") == *" 43 2048 73.9 192 262144" ]] && mem "(bf16 latents, exact)"'
+out=$(INFERD_RAM_GB=512 $R start --model $RL/glm --port $P1 --dry-run 2>&1); rc=$?
+check "GLM-5.3 (removed after v0.7.2): refused, even in a dry run, pointing at v0.7.2" eval '(( rc != 0 )) && has "GLM-5.3 (" && has "last-with-glm53" && [[ $out != *"engine    "* ]]'
 out=$(INFERD_RAM_GB=256 $R start --model $M/Qwen3.8-27B-4bit --port $P1 --dry-run 2>&1)
 check "a checkpoint without readable headers: not estimated, the line unchanged" eval 'mem "not estimated" && [[ $(line "engine    ") == *" 64 2048 140 192 262144" && $out != *warning* ]]'
 out=$(FAKE_OVER=1 INFERD_RAM_GB=256 $R start --model 27b --port $P1 --spill off 2>&1); rc=$?

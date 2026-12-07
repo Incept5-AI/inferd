@@ -143,11 +143,11 @@ ckpt_check() {
   return 0
 }
 # ckpt_mem DIR MTP(0|1): what run.sh's memory plan needs from a checkpoint, read without loading it (JavaScript for
-# Automation, as ckpt_scan). Sets MEM_FAM (qwen35, qwen35moe, qwen4 = Flash-Next, gemma4, glimmer, glm), MEM_HIDDEN,
+# Automation, as ckpt_scan). Sets MEM_FAM (qwen35, qwen35moe, qwen4 = Flash-Next, gemma4, glimmer), MEM_HIDDEN,
 # MEM_W (bytes of the weights the engine loads: every safetensors header's tensors, less the vision / audio towers,
 # which the front end runs, and the MTP head unless MTP is 1), MEM_B16 / MEM_B8 / MEM_B4 (KV bytes per token at bf16 /
-# KV8 / KV4, as Qwen35Config::cache_layout: the attention layers, the MTP layer's pool, Flash-Next's QSA index planes;
-# GLM-5.3 latents are always bf16) and MEM_SLOT (bytes per state slot: GDN conv tail + fp32 state, Flash-Next's PLE
+# KV8 / KV4, as Qwen35Config::cache_layout: the attention layers, the MTP layer's pool, Flash-Next's QSA index planes)
+# and MEM_SLOT (bytes per state slot: GDN conv tail + fp32 state, Flash-Next's PLE
 # history). Returns 1 when it cannot tell (no config, a missing dimension, a shard header it cannot read).
 # Checked against the engine's start-up lines (results/runsize-2026-11-28): Flash-Next bf16 28,672 B a token without
 # MTP and KV8 18,720 with it (917,504 / 599,040 B a block), 0.1078 GiB a slot; the 27B 65,536 / 33,280, 0.1434 GiB.
@@ -202,13 +202,6 @@ ckpt_mem() {
       tot += p.planes * (B * p.row * pb / 8 + (pb !== 16 ? B * 4 : 0));
     }
     return tot;
-  }
-  if (mt.indexOf("glm_moe_dsa") === 0) {  // per layer a 576-wide latent, plus 128-wide indexer keys on full layers
-    var it = c.indexer_types;
-    if (!Array.isArray(it) || it.length !== n) return "?";
-    for (l = 0; l < n; l++) { lay.push({planes: 1, row: 576, bf16: 1}); if (it[l] === "full") lay.push({planes: 1, row: 128, bf16: 1}); }
-    var g16 = blk(16) / B;
-    return ["glm", hid, wb, g16, g16, g16, 0].join(" ");
   }
   if (!/^(qwen3|qwen4_exp|gemma4|muse_glimmer)/.test(mt)) return "?";  // not a family build/inferd serves
   var gemma = mt.indexOf("gemma4") === 0, glimmer = mt.indexOf("muse_glimmer") === 0, q4 = mt.indexOf("qwen4_exp") === 0;

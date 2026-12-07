@@ -34,7 +34,7 @@
 #                               DeepSeek V4.1 Flash checkpoints (config model_type deepseek_v41) start
 #                               build/ds_server (Mac Studio class, 512 GB; --over-budget overrides); default
 #                               8 x 135168, --agents / --context override.
-#                               Removed after v0.7.2 (refused with a pointer to that release): Hy4-flash, GLM-5.3-Flash.
+#                               Removed after v0.7.2 (refused with a pointer to that release): Hy4-flash, GLM-5.3-Flash, GLM-5.3.
 #                               DeepSeek: Engram tables (tools/ds_engram_tables.py) and, for a checkpoint without a chat
 #                               template, a view with frontend/templates/deepseek-v4.1-flash.jinja, cached in
 #                               INFERD_CACHE (~/Library/Caches/inferd); DS_TABLES overrides the tables file.
@@ -105,6 +105,7 @@ need() {  # a check that stops a start; a dry run reports it and goes on
 REMOVED_TYPES=(
   hy_v4_flash  "Hy4-flash"     last-with-hy4
   glm5_next    "GLM-5.3-Flash" last-with-glm53
+  glm_moe_dsa  "GLM-5.3"       last-with-glm53
 )
 removed_check() {
   [[ -n ${MODEL:-} && -f $MODEL/config.json ]] || return 0
@@ -216,20 +217,18 @@ metal_budget() {
 }
 # The allocation a start will make, in GiB (mem_est N S KV -> REPLY; mem_parts sets the pieces), from ckpt_mem's facts
 # and terms fitted to the engine's start-up "memory:" lines (results/runsize-2026-11-28; error <= ~1 GiB on the
-# Flash-Next, 27B, 35B-A3B and GLM-5.3 lines):
+# Flash-Next, 27B, 35B-A3B and GLM-5.3 lines; GLM-5.3 itself was removed after v0.7.2):
 #   weights (headers) + scratch + (N + S) slots + drafter + KV
 #   scratch: rows = max(step, Flash-Next's 8192-row prefill step) + 16 N; dense Qwen3.5 0.1 + rows x hidden x 130 B,
-#     MoE (35B-A3B) and Gemma / Glimmer (not fitted) 0.1 / 1.0 + rows x hidden x 300 B, Flash-Next 8.8 + 0.0065 N,
-#     GLM-5.3 6.0 + 0.02 N
+#     MoE (35B-A3B) and Gemma / Glimmer (not fitted) 0.1 / 1.0 + rows x hidden x 300 B, Flash-Next 8.8 + 0.0065 N
 #   drafter: Flash-Next MTP 12.0 + 0.032 N; Qwen4-35B-A3B MTP 2.2 + 0.01 N (M5 Pro, 9 agents: 2.3); Qwen4-35B-A3B + DFlash2
-#     0.55 + 0.0064 (N + S) + 0.0014 x verify rows; DFlash2 (dense targets) 1.6 + 0.0204 (N + S) + 0.028 N (rings and verify tapes); GLM_MTP 0.5
+#     0.55 + 0.0064 (N + S) + 0.0014 x verify rows; DFlash2 (dense targets) 1.6 + 0.0204 (N + S) + 0.028 N (rings and verify tapes)
 mem_parts() {  # N S -> MP_W MP_SCR MP_STATE MP_DRAFT (GiB)
   local -i n=$1 s=$2 rows=$(( (STEP > MP_PF ? STEP : MP_PF) + 16 * $1 ))
   typeset -gF MP_W MP_SCR MP_STATE MP_DRAFT
   MP_W=$(( MEM_W / 1073741824.0 ))
   case $MEM_FAM in
     qwen4) MP_SCR=$(( 8.8 + 0.0065 * n )) ;;
-    glm) MP_SCR=$(( 6.0 + 0.02 * n )) ;;
     qwen35) MP_SCR=$(( 0.1 + rows * MEM_HIDDEN * 130.0 / 1073741824 )) ;;
     qwen35moe) MP_SCR=$(( 0.1 + rows * MEM_HIDDEN * 300.0 / 1073741824 )) ;;
     *) MP_SCR=$(( 1.0 + rows * MEM_HIDDEN * 300.0 / 1073741824 )) ;;
@@ -244,7 +243,6 @@ mem_parts() {  # N S -> MP_W MP_SCR MP_STATE MP_DRAFT (GiB)
     local -i vr=$(( 8 * n > 128 ? 128 : 8 * n ))
     MP_DRAFT=$(( 0.44 + 0.0064 * (n + s) + 0.107 + 0.0014 * vr ))
   elif [[ -n ${DRAFT:-} ]]; then MP_DRAFT=$(( 1.6 + 0.0204 * (n + s) + 0.028 * n ))
-  elif [[ $MEM_FAM == glm && -n ${GLM_MTP:-} ]]; then MP_DRAFT=0.5
   fi
 }
 mem_est() { mem_parts $1 $2; REPLY=$(( MP_W + MP_SCR + MP_STATE + MP_DRAFT + $3 )) }
@@ -328,8 +326,7 @@ mem_plan() {
   [[ $MP_PF == <-> ]] || MP_PF=8192
   [[ $MEM_FAM == gemma4 && ${KV8:-} != 1 ]] && kv8=0  # Gemma-4's rule keeps bf16 KV unless KV8=1
   typeset -gF MP_BPT
-  if [[ $MEM_FAM == glm ]]; then MP_BPT=$MEM_B16 kvp="bf16 latents"
-  elif (( kv8 )) && [[ ${KV4:-0} == 1 ]]; then MP_BPT=$MEM_B4 kvp="4-bit KV"
+  if (( kv8 )) && [[ ${KV4:-0} == 1 ]]; then MP_BPT=$MEM_B4 kvp="4-bit KV"
   elif (( kv8 )); then MP_BPT=$MEM_B8 kvp="8-bit KV"
   else MP_BPT=$MEM_B16 kvp="bf16 KV"; fi
   metal_budget; local -F budget=$REPLY margin room floor need kv0=$KV est
@@ -383,7 +380,7 @@ mem_plan() {
       MEM_NOTES+=("${why[1]}; this model does not fit this Mac at all (weights $(gib1 $MP_W) GiB, one agent without KV ~$(gib1 $REPLY)): use a Mac with more memory, or pass --over-budget to start it anyway")
     elif (( est > budget - margin )); then
       MEM_OVER=1
-      MEM_NOTES+=("${why[1]}; what you set does not fit$( (( ${#why} > 1 )) && print -r -- " even after ${(j:, :)why[2,-1]}"): lower --agents, --snapshots or --kv$( (( kv8 )) || [[ $MEM_FAM == (glm|gemma4) ]] || print -r -- ', or INFERD_PRESET=fast (8-bit KV, ~2x the tokens a GiB)'), or pass --over-budget to start it anyway")
+      MEM_NOTES+=("${why[1]}; what you set does not fit$( (( ${#why} > 1 )) && print -r -- " even after ${(j:, :)why[2,-1]}"): lower --agents, --snapshots or --kv$( (( kv8 )) || [[ $MEM_FAM == gemma4 ]] || print -r -- ', or INFERD_PRESET=fast (8-bit KV, ~2x the tokens a GiB)'), or pass --over-budget to start it anyway")
     else
       MEM_NOTES+=("${why[1]}: fitted, ${(j:, :)why[2,-1]}")
     fi
@@ -393,7 +390,7 @@ mem_plan() {
   kv_ctx $n; need=$REPLY
   MEM_LINE="estimated $(gib1 $est) of $(gib1 $budget) GiB ($MEM_FAM: weights $(gib1 $MP_W), scratch $(gib1 $MP_SCR), $(( n + s )) slots $(gib1 $MP_STATE), drafter $(gib1 $MP_DRAFT), KV $KV = $(printf %.2f $(( tok / 1e6 )))M tokens at $(printf %.0f $MP_BPT) B ($kvp, $preset))"
   local -i fit_n=$(( tok / (ACTX + 2560) ))
-  (( KV + 0.05 < need )) && MEM_NOTES+=("KV $KV GiB holds $(printf %.2f $(( tok / 1e6 )))M tokens ($kvp, preset $preset): about $fit_n of the $n agents' contexts of ${ACTX} tokens; the rest wait or are re-prefilled$( (( kv8 )) || [[ $MEM_FAM == (glm|gemma4) ]] || print -r -- '; INFERD_PRESET=fast (8-bit KV) holds about twice as many')")
+  (( KV + 0.05 < need )) && MEM_NOTES+=("KV $KV GiB holds $(printf %.2f $(( tok / 1e6 )))M tokens ($kvp, preset $preset): about $fit_n of the $n agents' contexts of ${ACTX} tokens; the rest wait or are re-prefilled$( (( kv8 )) || [[ $MEM_FAM == gemma4 ]] || print -r -- '; INFERD_PRESET=fast (8-bit KV) holds about twice as many')")
   return 0
 }
 # Qwen4-35B-A3B: the drafter by agent count (0.7.1, opt-in; off by default, user). With DRAFT_AUTO_AGENTS set (e.g. 4),

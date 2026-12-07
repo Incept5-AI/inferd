@@ -19,8 +19,6 @@ sha256.
 Kinds and their adapters (the scripts under refs/, run unchanged in their own python, --py or GATE_PY):
     last:mlx_lm          refs/lastref.py: mlx_lm (or mlx-vlm's language model) whole-sequence, last position:
                          exactly what ref_logits.py compare computes inline
-    last:glm[+dense]     refs/glm_ref.py ref [--dense]                  GLM-5.3 (mlx-lm git >= 4e9a1de6)
-    last:glm_stream[+dense|+router_f32]   refs/glm_ref_stream.py        GLM-5.3, layer-streamed
     tail:r0              refs/ref_dump.py r0 (MLX_ENABLE_TF32=0)          fp32 oracle, every tail position
     tail:r1 / tail:r1c<N> / tail:r1tf0   refs/ref_dump.py r1 [chunk N]    mlx_lm as shipped (the band members)
 DeepSeek's dsv41_ref.py writes an .npz of its own; `gate.py refs import` files any float32 [B, V] .bin under a kind.
@@ -108,13 +106,6 @@ def adapter_cmd(kind, model, toks, out, py, P=2048):
     if base == "last:r0q":  # fp32 oracle at the last position, quantized weights kept packed (lastref.py load_r0q)
         s = os.path.join(REFS, "lastref.py")
         return [py, s, model, toks, os.path.join(out, "last.bin")], {"LASTREF_MODE": "r0q", "MLX_ENABLE_TF32": "0"}, s
-    if base == "last:glm":
-        s = os.path.join(REFS, "glm_ref.py")
-        return [py, s, "ref", model, toks, os.path.join(out, "last.bin")] + (["--dense"] if var == "dense" else []), {}, s
-    if base == "last:glm_stream":
-        s = os.path.join(REFS, "glm_ref_stream.py")
-        extra = {"dense": ["--dense"], "router_f32": ["--router-f32"]}.get(var, [])
-        return [py, s, model, toks, os.path.join(out, "last.bin")] + extra, {}, s
     if base.startswith("tail:"):
         s = os.path.join(REFS, "ref_dump.py")
         name = base[5:]

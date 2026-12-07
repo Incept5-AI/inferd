@@ -1,5 +1,5 @@
 // Qwen35Config: the config.json of every Qwen35-served family (Qwen3.5/3.6/3.8 dense and MoE, Flash-Next, Gemma-4,
-// Glimmer, GLM-5.3), parsed and validated, plus the cache layout it implies (refactor P11c: moved out of src/qwen35.h
+// Glimmer), parsed and validated, plus the cache layout it implies (refactor P11c: moved out of src/qwen35.h
 // unchanged).
 #pragma once
 #include <cmath>
@@ -88,7 +88,8 @@ struct Qwen35Config {
   }
   void parse(const json::Value& root) {
     const json::Value& c = root.has("text_config") ? root["text_config"] : root;
-    if (c.has("model_type") && c["model_type"].s == "glm_moe_dsa") { parse_glm(c); return; }
+    if (c.has("model_type") && c["model_type"].s == "glm_moe_dsa")  // removed after v0.7.2 (tier 3)
+      bad_config("GLM-5.3 (glm_moe_dsa) is no longer supported: v0.7.2 is the last release that serves it (git tag last-with-glm53)");
     hidden = c["hidden_size"].i();
     if (c.has("num_experts") && c["num_experts"].i() > 0) {
       experts = c["num_experts"].i();
@@ -170,47 +171,6 @@ struct Qwen35Config {
     ldv = c["linear_value_head_dim"].i();
     conv_k = c["linear_conv_kernel_dim"].i();
   }
-  // GLM-5.3 (glm_moe_dsa, 2026-11-20): MLA attention on a 576-value latent KV (kv_lora 512 + rope 64), the DSA
-  // indexer in the "full" layers (top-k keys per row, shared by the following "shared" layers), sigmoid routing with a
-  // correction bias and an ungated shared expert, dense MLPs in the first layers. The engine's shapes are fixed in
-  // kernels/model/glm.metal; parse_glm refuses anything else. dh / hkv here only size generic scratch (KV is glm-specific).
-  bool glm = false;
-  int glm_qlora = 0, glm_dense = 0, glm_dense_inter = 0;
-  float glm_route_scale = 1;
-  std::vector<char> glm_full;  // per layer: runs the indexer
-  int glm_mtp = 0;             // GLM_MTP: the MTP layer loaded (pool `layers`: latent + indexer keys)
-  int glm_full_layers() const { int n = 0; for (char f : glm_full) n += f; return n; }
-  void parse_glm(const json::Value& c) {
-    glm = true;
-    hidden = c["hidden_size"].i();
-    layers = c["num_hidden_layers"].i();
-    vocab = c["vocab_size"].i();
-    hq = c["num_attention_heads"].i();
-    hkv = 1;
-    dh = 256;
-    rot = c["qk_rope_head_dim"].i();
-    eps = c["rms_norm_eps"].n;
-    theta = c["rope_parameters"]["rope_theta"].n;
-    experts = c["n_routed_experts"].i();
-    topk = c["num_experts_per_tok"].i();
-    moe_inter = c["moe_intermediate_size"].i();
-    inter = moe_inter * c["n_shared_experts"].i();
-    glm_qlora = c["q_lora_rank"].i();
-    glm_dense = c["first_k_dense_replace"].i();
-    glm_dense_inter = c["intermediate_size"].i();
-    glm_route_scale = c["routed_scaling_factor"].n;
-    interval = 0;
-    const bool shape = hq == 64 && c["kv_lora_rank"].i() == 512 && rot == 64 && c["qk_nope_head_dim"].i() == 192 &&
-                       c["v_head_dim"].i() == 256 && c["index_n_heads"].i() == 32 && c["index_head_dim"].i() == 128 &&
-                       c["index_topk"].i() == 2048 && c["n_group"].i() == 1 && c["scoring_func"].s == "sigmoid" &&
-                       c["rope_parameters"]["rope_type"].s == "default" && glm_qlora == 2048;
-    if (!shape) bad_config("glm_moe_dsa: only the GLM-5.3 attention shapes are implemented (kernels/model/glm.metal)");
-    for (auto& v : c["indexer_types"].a) glm_full.push_back(v.s == "full");
-    if ((int)glm_full.size() != layers || !glm_full[0]) bad_config("indexer_types");
-    // GLM_MTP=<dir>: the MTP layer (num_nextn_predict_layers 1, a full GLM layer with its own indexer) as a drafter; its
-    // latent KV and indexer keys are one more pool after the target's layers (cache_layout).
-    if (const char* d = knob::raw(KN::GLM_MTP); d && *d) glm_mtp = 1;
-  }
   // Dense attention families (no GDN): Muse Glimmer. kind per layer: 0 GDN, 1 sliding attention, 2 full attention.
   bool glimmer = false, gemma = false;
   // Qwen3.8-Flash-Next (qwen4_exp): hc residual streams mixed by a rank-hc_low gate around every block (no input
@@ -237,15 +197,15 @@ struct Qwen35Config {
   // 4-bit KV (KV4=1, with KV8): Qwen3.5-family dense attention with 256-dim heads only (the rotations are 256-point,
   // the NAX tile loads assume it); not Flash-Next (QSA planes, MTP), Gemma-4 or Glimmer.
   // KV8, decided once for the server's pool sizing and the model (they must match): int8 values + a float scale; bf16
-  // for Gemma-4 by default; GLM-5.3 always keeps bf16 latents (KV8 is not read there).
+  // for Gemma-4 by default.
   bool kv8_wanted() const {
-    const bool r = !glm && knob::on(KN::KV8, !gemma);
-    knob::note(KN::KV8, r, !knob::set(KN::KV8) || glm);
+    const bool r = knob::on(KN::KV8, !gemma);
+    knob::note(KN::KV8, r, !knob::set(KN::KV8));
     return r;
   }
   bool kv4_ok() const { return !qwen4 && !gemma && !glimmer && mtp == 0 && dh == 256; }
   // The runtime's name for this family (core::ModelInfo::family).
-  std::string family() const { return glm ? "glm_moe_dsa" : qwen4 ? "qwen4" : gemma ? "gemma4" : glimmer ? "glimmer" : "qwen35"; }
+  std::string family() const { return qwen4 ? "qwen4" : gemma ? "gemma4" : glimmer ? "glimmer" : "qwen35"; }
   bool kv4_wanted(bool kv8) const {
     if (!knob::on(KN::KV4)) return false;
     if (!kv8 || !kv4_ok()) { fprintf(stderr, "KV4=1 needs KV8 and a Qwen3.5-family model with 256-dim heads: ignored\n"); return false; }
@@ -270,18 +230,6 @@ struct Qwen35Config {
       c.kind = k, c.layer = layer, c.name = nm, c.per_slot = bytes, c.rollback = RollbackMode::Replay;
       lay.specs.push_back(c);
     };
-    if (glm) {  // per layer: latent plane [slots][576] (kc); indexer keys [slots][128] (vc, full layers only)
-      for (int l = 0; l < layers; l++) {
-        paged(CacheKind::PagedLatent, l, "L" + std::to_string(l) + ".latent", l, 0, 1, 576, Precision::BF16, false);
-        if (glm_full[l])
-          paged(CacheKind::PagedIndex, l, "L" + std::to_string(l) + ".idx", l, 1, 1, 128, Precision::BF16, false);
-      }
-      if (glm_mtp) {  // the MTP layer (always a full indexer layer)
-        paged(CacheKind::PagedLatent, -1, "mtp.latent", layers, 0, 1, 576, Precision::BF16, false);
-        paged(CacheKind::PagedIndex, -1, "mtp.idx", layers, 1, 1, 128, Precision::BF16, false);
-      }
-      return lay;
-    }
     const Precision kp = kv4 ? Precision::I4 : kv8 ? Precision::I8 : Precision::BF16;
     int pool = 0;
     for (int l = 0; l < layers; l++) {

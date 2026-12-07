@@ -691,7 +691,7 @@ struct LinearOps : route::RoutePolicy {
       // Narrow output, long K (Flash-Next's hyper-connection down projections: 384 x 10,240) leaves qmv (the route's
       // !narrow need): the GEMV gives N / 8 threadgroups, too few to stream the weights at bandwidth; split-K spreads K.
       case Kern::Qmv: {  // any K % 64 (the GEMVs skip a partial tail block)
-        int R = M <= 1 ? qmv_min_rows : qmv_rows;  // qmv_min_rows 2: GLM-5.3 GLM_ROWS2 (one-row steps on the R = 2 code)
+        int R = M <= 1 ? qmv_min_rows : qmv_rows;  // qmv_min_rows: the R of one-row steps (1; GLM-5.3 set 2 until v0.7.2)
         // FN_STILE (IDEAS #65): one/two rows read the tile-major scale copy (qmvst / qmv4t / qmv8t, the same bits)
         const bool st = W.st.buf != nil && R <= 2 && (W.bits == 4 || W.bits == 8);
         // FN_NARROW_RW (fn15; its 2-rows-a-simdgroup mode, which changed bits, removed 28 Nov): one-row steps of a narrow output (N <= FN_NARROW_RW_N; Flash-Next's 2,560 x 6,144 out /
@@ -730,12 +730,9 @@ struct LinearOps : route::RoutePolicy {
           e.groups(S3((M + R - 1) / R, (W.N + 7) / 8), S3(64));
           return;
         }
-        // GLM-5.3: rows independent of R (glm_qx.metal). st (FN_STILE's tile-major scales) exists only on Flash-Next
-        // linears, so the two never meet; st wins if they ever do (pso key 1 = st, 2 = strict).
-        const bool sx = qmv_strict && !st && W.bits == 4 && M <= 4;
-        if (sx) R = M;  // one pass over the weights for up to 4 rows (qmv_max 4 under GLM_ROWS2 bit 64)
-        e.k(pso(9, {W.bits, R, mode, st ? 1 : sx ? 2 : 0}, [&] {
-          snprintf(name, sizeof name, st ? "qmv%dt_r%d_m%d" : sx ? "glm_qmv%dx_r%d_m%d" : "qmv%d_r%d_m%d", W.bits, R, mode);
+        // pso key 1 = st (FN_STILE's tile-major scales, Flash-Next linears only); 2 was GLM-5.3's strict GEMV (until v0.7.2)
+        e.k(pso(9, {W.bits, R, mode, st ? 1 : 0}, [&] {
+          snprintf(name, sizeof name, st ? "qmv%dt_r%d_m%d" : "qmv%d_r%d_m%d", W.bits, R, mode);
           return named(name);
         })).buf(0, A).buf(1, W.wq).buf(2, st ? W.st : W.s).buf(3, st ? W.bt : W.b).buf(4, C).args(5, a);
         e.groups(S3((M + R - 1) / R, (W.N + 7) / 8), S3(64));

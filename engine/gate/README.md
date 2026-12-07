@@ -16,7 +16,7 @@ gate/
   presets.py       engine environments (exact, fast = --preset fast, legacy = the pre-21-Nov defaults, one option at a time);
                    pre-21-Nov baselines' preset-less `fast` runs are checked under INFERD_PRESET=legacy
   refs/            reference adapters, moved in unchanged (shims stay at tools/):
-                   ref_logits.py, tie_check.py, glm_ref.py, glm_ref_stream.py, dsv41_ref.py (+README),
+                   ref_logits.py, tie_check.py, dsv41_ref.py (+README),
                    ref_dump.py (per-position R0/R1), make_tokens.py, fetch_texts.sh,
                    lastref.py (new: ref_logits' inline reference as a file)
   tools/           qdump.mm, inv_dump.mm, spec_gtest.mm, build.sh (./build.sh calls it) -> build/
@@ -72,7 +72,7 @@ To gate against P0 on a machine, run `freeze` once on the P0 build (the merged m
 ```zsh
 gate.py refs make --model M --tokens T --kind tail:r0 --py ~/.venvs/gate/bin/python   # computed once, reused
 gate.py refs path|verify|pack --model M --tokens T --kind KIND
-gate.py refs import --model M --tokens T --kind last:glm --file ref.bin --note "20 Nov reference"
+gate.py refs import --model M --tokens T --kind last:r0q --file ref.bin --note "20 Nov reference"
 ```
 
 **Kinds.**
@@ -80,8 +80,6 @@ gate.py refs import --model M --tokens T --kind last:glm --file ref.bin --note "
 | kind | what it holds |
 |---|---|
 | `last:mlx_lm` | last-position logits, ref_logits' own computation |
-| `last:glm`, `last:glm+dense` | GLM references |
-| `last:glm_stream[+dense\|+router_f32]` | layer-streamed GLM references |
 | `tail:r0` | fp32 oracle at every tail position, with `MLX_ENABLE_TF32=0` |
 | `tail:r1`, `tail:r1c<N>`, `tail:r1tf0` | mlx_lm, the band members |
 

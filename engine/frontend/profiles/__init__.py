@@ -22,7 +22,6 @@ def select(model_dir):
 _SERVED_BY_TYPE = {
     "qwen4_exp": "qwen3.8-flash-next",
     "qwen4_moe": "qwen4-35b-a3b",
-    "glm_moe_dsa": "glm-5.3",
     "deepseek_v41": "deepseek-v4.1-flash",
     "inkling2_loop": "inkling-2-mini",
     "inkling2": "inkling-2-mini",
