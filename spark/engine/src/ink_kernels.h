@@ -3,6 +3,12 @@
 #include "common.h"
 #include "ink_model.h"
 
+// grid.y (and z) from a row / tile / pair count: a launch with grid.y > 65,535 fails, and the error is easily lost (gemm.h
+// launch_check: cudaFuncSetAttribute clears it). Every such Inkling launch goes through gy().
+inline unsigned gy(long n) {
+  if (n > 65535) DIE("grid.y %ld > 65535 (a row count on the y axis)", n);
+  return (unsigned)n;
+}
 namespace inkk {
 // Step tables shared by the per-row kernels: row -> sequence, position; sequence -> slot, first row (nseq + 1 entries).
 struct Step {
@@ -133,6 +139,13 @@ void moe_gemm2(const MoeGemm& a, bool swi, int maxtiles, cudaStream_t st);
 // decode-sized grouped GEMV (CUDA cores), tiles of <= PM pairs of one expert (PM = 1, 2, 4, 8)
 void moe_gemv(const MoeGemm& a, int PM, int maxtiles, cudaStream_t st);
 void swiglu(const bf16* GU, bf16* Hh, int R, cudaStream_t st);
+// fast MoE glue (2026-11-30): swiglu + max |hh| in one pass; swiglu straight to the W4A4 down activation (fixed scale)
+void swiglu_amax(const bf16* GU, bf16* Hh, int R, unsigned* amax, cudaStream_t st);
+void swiglu_q(const bf16* GU, const int* idx, const int* perm, const int* offs, const long long* sfoff, const float* gin,
+              int R, uint8_t* aq, uint8_t* sfa, cudaStream_t st);
+// k_fast_setup alone: amax_or_null = the amax already computed (in amax), or null = use `fixed` as the amax
+void fast_setup(const unsigned* amax_or_null, unsigned* amax, float fixed, const int* offs, const float* gs, int K,
+                long long* sfoff, int* cnt, float* alpha, float* gin, cudaStream_t st);
 void combine(const bf16* Y, const float* wt, const int* inv, float* O, int T, cudaStream_t st);
 // y[M][N] = x[M][K] W[N][K]^T, bf16 in, fp32 accumulate; out bf16 or f32 (ldy); M <= 64
 void skinny(const bf16* x, const bf16* W, void* y, bool f32out, int ldy, int M, int N, int K, cudaStream_t st);

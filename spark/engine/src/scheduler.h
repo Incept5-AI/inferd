@@ -106,6 +106,17 @@ class Scheduler {
   // from (its deepest prefix snapshot) until nothing else is left. 0 = the old rule.
   int hold_wait = env_int("SNAP_HOLD_WAIT", 0);
   long stat_hold_spared = 0, stat_hold_broken = 0;  // evictions the hold redirected / that had to take a held snapshot
+  // SNAP_PAGE_EVICT (opt-in, host-only): eviction for pages (admit, alloc_page) takes the snapshot that frees the most
+  // pages (pages only it references), superseded-then-LRU as the tie-break; one that frees none only when nothing else is
+  // left. Before, the LRU rule took snapshots whose pages running requests share (~1 page each) and emptied the pool
+  // (64 x 16k, KV_GB=34: 40 evictions for 40 pages). With it, SNAP_HOLD_WAIT applies on the slot path only.
+  int page_evict = env_int("SNAP_PAGE_EVICT", 0);
+  long stat_pe_evict = 0, stat_pe_pages = 0, stat_pe_zero = 0;  // page-path evictions, pages they freed, ones freeing 0
+  int frees(const Snapshot& sn) const {
+    int n = 0;
+    for (int p : sn.pages) n += page_ref[p] == 1;
+    return n;
+  }
   long steps = 0, emitted = 0, seq_cycles = 0, cache_hits = 0, cached_tokens = 0;
   // step-time breakdown since the last log line: drafts, host part of forward, wait for the GPU, the rest of the step
   double p_draft = 0, p_host = 0, p_wait = 0, p_all = 0;
@@ -583,7 +594,7 @@ class Scheduler {
 
   // ---- prefix cache
   int alloc_page() {
-    while (free_pages.empty() && evict_one(nullptr)) {
+    while (free_pages.empty() && evict_one(nullptr, true)) {
     }
     if (free_pages.empty()) return -1;
     int p = free_pages.back();
@@ -612,7 +623,30 @@ class Scheduler {
       if (b) held.insert(b);
     }
   }
-  bool evict_one(const Snapshot* keep) {
+  // for_pages: the caller is short of KV pages (admit, alloc_page), not of a snapshot slot (take_snapshot)
+  bool evict_one(const Snapshot* keep, bool for_pages = false) {
+    if (page_evict && for_pages) {
+      auto victim = snaps.end();
+      int vf = -1;
+      for (auto it = snaps.begin(); it != snaps.end(); ++it) {
+        if (&*it == keep) continue;
+        const int f = frees(*it);
+        if (victim == snaps.end() || f > vf ||
+            (f == vf && ((it->superseded && !victim->superseded) ||
+                         (it->superseded == victim->superseded && it->used < victim->used))))
+          victim = it, vf = f;
+      }
+      if (victim == snaps.end()) return false;
+      stat_pe_evict++, stat_pe_pages += vf, stat_pe_zero += vf == 0;
+      if (snap_log)
+        fprintf(stderr, "evict: len %zu end %d superseded %d age %.0f s, hits %ld; free pages %zu, sslots %zu, %zu snaps [pages %d]\n",
+                victim->toks.size(), victim->is_end, victim->superseded, now() - victim->used, victim->hits, free_pages.size(),
+                free_sslots.size(), snaps.size(), vf);
+      for (int p : victim->pages) unref_page(p);
+      free_sslots.push_back(victim->sslot);
+      snaps.erase(victim);
+      return true;
+    }
     std::unordered_set<const Snapshot*> held;
     if (hold_wait && !waiting.empty()) wait_holds(held);
     auto pick = [&](bool spare) {
@@ -828,7 +862,7 @@ class Scheduler {
       int L = best ? (int)best->toks.size() : tier_L, shared = best ? L / PAGE : 0;
       if (snap_log) fprintf(stderr, "admit: P %d restored %d, free pages %zu, %zu snaps\n", P, L, free_pages.size(), snaps.size());
       int fresh = need - shared;
-      while ((int)free_pages.size() < fresh && evict_one(best)) {
+      while ((int)free_pages.size() < fresh && evict_one(best, true)) {
       }
       if ((int)free_pages.size() < fresh) break;  // FIFO: wait for pages
       waiting.pop_front();

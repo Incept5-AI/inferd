@@ -11,6 +11,7 @@
 //   ink_check specb SNAP TOKS CTX B NCYC [WARM]  batched drafted cycles (the scheduler's protocol), ms/cycle, depth; SPECB_PLAIN=1
 //   ink_check snap SNAP TOKS L N    prefix snapshot / restore check (restored decode == original, byte for byte)
 #include <cuda_profiler_api.h>
+#include <cstdlib>
 #include <chrono>
 #include <cstring>
 #include <fstream>
@@ -34,6 +35,7 @@ static std::vector<std::vector<int>> read_toks(const char* path, int& B, int& Tn
 }
 
 int main(int argc, char** argv) {
+  setenv("INK_CHECK_LAUNCH", "1", 0);  // launch errors DIE here (gemm.h launch_check); INK_CHECK_LAUNCH=0 to disable
   if (argc < 3) {
     fprintf(stderr, "usage: see the header of tools/ink_check.cu\n");
     return 1;

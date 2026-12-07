@@ -578,6 +578,21 @@ void InkModel::row_kernel(bool conv, const void* X, bool xf32, const float* stk,
   a.nnorm = nnorm;
   a.Yf = Yf;
   inkk::row(a, inkk::Step{d_rseq, d_rpos, d_sslot, d_srow0}, T, st);
+  static const int rlog = env_int("INK_ROW_LOG", 0);  // profiling: DRAM byte model of each k_row launch (stderr)
+  if (rlog) {
+    static long cnt = 0;
+    if (cnt++ < rlog) {
+      double b = 0;  // per row, in units of D bytes
+      if (conv) b += (xf32 ? 4 : 2) + (base ? 4 : 0) + 4; else b += 4;
+      if (copy_to) b += 4;
+      const int nout = nq ? nq : 1;
+      if (nq) b += 4 * nb;
+      if (O) b += 4 * nout;
+      b += 2 * nnorm + (Yf ? 4 : 0);
+      fprintf(stderr, "rowlog %ld T %d conv %d xf32 %d base %d copy %d nb %d nq %d O %d nn %d Yf %d MB %.1f\n", cnt, T, (int)conv,
+              (int)xf32, base ? 1 : 0, copy_to ? 1 : 0, nb, nq, O ? 1 : 0, nnorm, Yf ? 1 : 0, b * D * T / 1e6);
+    }
+  }
 }
 
 void InkModel::conv_state(const void* X, bool xf32, int ld, float* stk, int C, int app) {
@@ -676,10 +691,23 @@ void InkModel::moe_fast(const InkLayer& y) {
   g.N = y.w13.N; g.K = y.w13.K; g.sfoff = a4sfoff; g.W = y.w13.w; g.SFW = y.w13_sf;
   g.w_stride = y.w13.w_stride; g.sfw_stride = y.w13_sfs; g.alpha = a4alpha; g.D = gu;
   gemm_fp4_grouped(g, st);
-  inkk::swiglu(gu, hh, R, st);
-  // down
-  inkk::fast_prep(hh, (size_t)R * INTER, a4amax + 1, offs, y.w2.gs, INTER, a4sfoff + NE, a4cnt, a4alpha + NE, a4gin + 1, st);
-  inkk::fast_quant(hh, INTER, nullptr, 1, idx, perm, offs, a4sfoff + NE, a4gin + 1, R, INTER, a4q, a4sf, st);
+  // down activation. INK_SWQ: 0 (default) = swiglu, amax, quant (three passes over hh); 1 (opt-in) = swiglu + amax
+  // fused, then quant (the same bits as 0); 2 = swiglu straight into the W4A4 activation with the fixed amax
+  // CAP_G x CAP_U (hh never stored; fast numerics change, wider KL tail, no faster)
+  static const int swq = env_int("INK_SWQ", 0);
+  if (swq == 2) {
+    inkk::fast_setup(nullptr, a4amax + 1, CAP_G * CAP_U, offs, y.w2.gs, INTER, a4sfoff + NE, a4cnt, a4alpha + NE, a4gin + 1, st);
+    inkk::swiglu_q(gu, idx, perm, offs, a4sfoff + NE, a4gin + 1, R, a4q, a4sf, st);
+  } else {
+    if (swq == 1) {
+      inkk::swiglu_amax(gu, hh, R, a4amax + 1, st);
+      inkk::fast_setup(a4amax + 1, a4amax + 1, 0.f, offs, y.w2.gs, INTER, a4sfoff + NE, a4cnt, a4alpha + NE, a4gin + 1, st);
+    } else {
+      inkk::swiglu(gu, hh, R, st);
+      inkk::fast_prep(hh, (size_t)R * INTER, a4amax + 1, offs, y.w2.gs, INTER, a4sfoff + NE, a4cnt, a4alpha + NE, a4gin + 1, st);
+    }
+    inkk::fast_quant(hh, INTER, nullptr, 1, idx, perm, offs, a4sfoff + NE, a4gin + 1, R, INTER, a4q, a4sf, st);
+  }
   g.N = y.w2.N; g.K = y.w2.K; g.sfoff = a4sfoff + NE; g.W = y.w2.w; g.SFW = y.w2_sf;
   g.w_stride = y.w2.w_stride; g.sfw_stride = y.w2_sfs; g.alpha = a4alpha + NE; g.D = ye;
   gemm_fp4_grouped(g, st);
@@ -687,6 +715,7 @@ void InkModel::moe_fast(const InkLayer& y) {
 }
 
 void InkModel::layer(int l, int pass) {
+  launch_check("ink layer");  // INK_CHECK_LAUNCH: the previous layer's launches (gemm.h)
   const InkLayer& y = L[l];
   const int app = app_of(l, pass);
   const bool msgs = y.loop && pass > 1, boundary = l % BLK == 0;
@@ -846,6 +875,7 @@ int InkModel::forward(const StepHost& h) {
   }
   const int nl = (int)h.logit_rows.size();
   if (nl) CK(cudaMemcpyAsync(h_argmax.data(), d_argmax, nl * 4, cudaMemcpyDeviceToHost, st));
+  launch_check("ink forward end");
   CK(cudaStreamSynchronize(st));
   CK(cudaGetLastError());
   return nl;
