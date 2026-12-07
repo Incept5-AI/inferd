@@ -60,6 +60,10 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   // Knobs re-read by decode_test's BENCH_VARIANTS (timing several configurations on one load).
   int moe_dn_hb = 8;  // MOE_DN_HB (moe_dn2b), re-read by knobs() (BENCH_VARIANTS)
   bool ix_ok = false, row1_ok = false;
+  // ix_tail (Qwen4-35B-A3B, GQ 8): QSA_IX without the gathered / union paths. set_batch puts the indexed rows last in
+  // qsa_rows, and attn_qsa takes the first qsa_nsp - qsa_noff (every other sparse row) as before.
+  bool ix_tail = false;
+  std::vector<int> ix_tail_rows;  // set_batch: this step's indexed rows, appended to qsa_rows after the others
   void knobs_ix() {
     qsa_ix = ix_ok ? knob::i(KN::QSA_IX) : 0;        // 1 qsa_ix (scalar, exact class), 2 qsa_nx (tensor units)
     // QSA_IX auto (fn15, 24 Nov, main's rule): in the server, unset QSA_IX = 2 iff the GPU has neural accelerators and
@@ -80,7 +84,8 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     if (ix_ok && knob::is_server() && !said) {
       said = true;
       fprintf(stderr, "inferd: QSA_IX=%d (%s): Flash-Next prefill attention %s; prefill output bits depend on it\n", qsa_ix,
-              why, qsa_ix == 2 ? "on qsa_nx (tensor units)" : qsa_ix == 1 ? "on qsa_ix (scalar)" : "on the union tiles");
+              why, qsa_ix == 2 ? (ix_tail ? "on qsa_nx_g8 (tensor units)" : "on qsa_nx (tensor units)")
+              : qsa_ix == 1 ? "on qsa_ix (scalar)" : ix_tail ? "on attn_qsa" : "on the union tiles");
     }
     if (cfg.qwen4 && knob::is_server()) {  // FN_NARROW_RW (default 1 since 25 Nov, identical bits): print the resolved value
       static bool said_rw = false;
@@ -556,6 +561,15 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
         qsa_gqs = g.alloc(qt * H * 48 * 4);
         qsa_gkb = g.alloc((size_t)qsa_gmax * 4);
         memset(qsa_gkb.ptr<int>(), 0, (size_t)qsa_gmax * 4);
+      }
+      // Qwen4-35B-A3B (8 query heads per KV head) has no gathered or union path (FN_MPP is the GQ 12 path), so before
+      // this its prefill chunks' sparse rows all took attn_qsa. QSA_IX needs neither: qsa_ix is written for any
+      // heads-per-KV-head count and qsa_nx / qsa_nx_kv8 are built for GQ 8 too (qsa_nx_g8 / qsa_nx_kv8_g8). Every
+      // other sparse row (decode, verify) keeps attn_qsa.
+      if (!qsa_gmax && cfg.qwen4 && cfg.hq == 8 * cfg.hkv && !kv4 && cfg.dh == 256 && cfg.qsa_ratio == 4) {
+        ix_ok = ix_tail = true;
+        qsa_ixrows = g.alloc((size_t)B * 4);
+        knobs_ix();
       }
     }
     qpack = g.alloc((size_t)max_seqs * cfg.hkv * 48 * cfg.dh * 2);  // attn_mpp: 8 rows x 6 heads per kv head
@@ -1116,6 +1130,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     qsa_maxn = 0;
     qsa_nix = 0;
     n_row1 = qsa_noff = n_mode0 = n_direct = 0;
+    ix_tail_rows.clear();
     if (h.stage != cur_stage) {  // the other staging set (lookahead): this step's tables go into their own buffers
       if (!look || h.stage < 0 || h.stage > 1) { fprintf(stderr, "set_batch: staging set %d without enable_lookahead\n", h.stage); abort(); }
       if (h.stage == 1 && (h.T() > max_seqs || h.T() != h.S())) {
@@ -1217,6 +1232,11 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
         if (j >= nd) {
           // QSA_IX: a prefill chunk's sparse rows take qsa_ix; qsa_maxn then describes the tile rows only
           const bool ix = qsa_ix && n > kMaxBlock;
+          if (ix && ix_tail) {  // appended after the step's other sparse rows (below)
+            ix_tail_rows.push_back(t);
+            qsa_maxnb = std::max(qsa_maxnb, (p + 1) / cfg.qsa_ratio);
+            continue;
+          }
           if ((size_t)qsa_nsp >= qsa_isix.size()) qsa_isix.resize(std::max<size_t>(64, 2 * qsa_isix.size()));
           qsa_isix[qsa_nsp] = ix ? 1 : r1 ? 2 : 0;
           qsa_noff += ix || r1;
@@ -1228,6 +1248,13 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
       }
       // sparse rows attend to at most topk * ratio + ratio - 1 positions (attention splits are planned on that)
       max_ctx = std::max(max_ctx, nd < n ? std::max(nd ? pos0 + nd : 0, cfg.qsa_dense_end()) : pos0 + n);
+    }
+    for (const int t : ix_tail_rows) {  // ix_tail: the indexed rows after every other sparse row
+      if ((size_t)qsa_nsp >= qsa_isix.size()) qsa_isix.resize(std::max<size_t>(64, 2 * qsa_isix.size()));
+      qsa_isix[qsa_nsp] = 1;
+      qsa_noff++;
+      qsa_ixrows.ptr<int>()[qsa_nix++] = t;
+      qsa_rows.ptr<int>()[qsa_nsp++] = t;
     }
     if (verify && T > tape_rows && io.spec_end > tape_rows) {  // the scheduler puts verify blocks first; tools stay small
       fprintf(stderr, "set_batch: verify rows end at %d > %d tape rows (%d rows in the step)\n", io.spec_end, tape_rows, T);

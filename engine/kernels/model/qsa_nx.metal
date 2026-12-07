@@ -31,7 +31,13 @@ using namespace metal;
 struct GqaArgs { int T, Hq, Hkv, Dh, max_blocks, splits, chunk, proj_stride; float scale; int qtiles, own_splits, ns, win, gated; };
 struct QsaIxArgs { int K, ratio, dense_end; };
 
-[[kernel, max_total_threads_per_threadgroup(64)]] void qsa_nx(
+// Built twice (build.sh): as is, the GQ 12 kernel `qsa_nx` (Flash-Next); with -DQSA_NX_GQA=8 -DQSA_NX_NAME=qsa_nx_g8,
+// the GQ 8 kernel (Qwen4-35B-A3B: 8 heads in rows 0..7 of the 16-row tile, rows 8..15 idle).
+#ifndef QSA_NX_GQA
+#define QSA_NX_GQA 12
+#define QSA_NX_NAME qsa_nx
+#endif
+[[kernel, max_total_threads_per_threadgroup(64)]] void QSA_NX_NAME(
     device const bfloat* q [[buffer(0)]], device const bfloat* Kc [[buffer(1)]], device const bfloat* Vc [[buffer(2)]],
     device const int* block_table [[buffer(3)]], device const int* pos [[buffer(4)]],
     device const int* tseq [[buffer(5)]], device float* part [[buffer(6)]], constant GqaArgs& p [[buffer(7)]],
@@ -39,8 +45,8 @@ struct QsaIxArgs { int K, ratio, dense_end; };
     uint2 tg [[threadgroup_position_in_grid]], ushort dh [[simdgroup_index_in_threadgroup]],
     ushort lane [[thread_index_in_simdgroup]]) {
   // Tensor-unit fragments (MLX NAX layout): each lane holds rows (fm, fm + 8) x columns (fn .. fn + 3) of a 16x16
-  // fragment. Rows are the 12 heads of the query (rows 12..15 idle); columns of S are keys.
-  constexpr int D = 256, GQA = 12;
+  // fragment. Rows are the GQA (12 or 8) heads of the query (rows GQA..15 idle); columns of S are keys.
+  constexpr int D = 256, GQA = QSA_NX_GQA;
   constexpr int TDH = 8;  // 16-wide head-dim fragments per half
   constexpr int SB = 8;   // groups (4 tokens each) per step: 32 keys
   typedef half PT;

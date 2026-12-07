@@ -53,6 +53,12 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
   argmax agreement with `main` 93-98% (docs/EXPERIMENTS.md §3, A22). Flash-Next, and `FN_GDN_PIPE` unset or 1 in the
   test tools, are byte-identical. With `FN_GDN_PIPE` on and `MID_SNAP=2`, a snapshot's armed rows now take the same
   kernel as the rest of their step (they always took `gdn_step_r`).
+- Mac, Qwen4-35B-A3B: `QSA_IX` now applies to it (it was Flash-Next only), so on GPUs with neural accelerators the
+  server reads prompt chunks' sparse rows on the tensor units (`qsa_nx_g8`, the GQ 8 build of `qsa_nx`). Prefill output
+  bits change, as they did for Flash-Next; `QSA_IX=0` keeps the previous path (`attn_qsa`), and the test tools keep 0.
+  Decode and verify rows keep `attn_qsa`. Served, fresh prompts: 34k tokens 4.48 -> 3.91 s, 87k 12.3 -> 10.8 s,
+  188k 31.0 -> 27.8 s. Teacher-forced next tokens after a 90k-199k prefill agree with `QSA_IX=0` at 94-97%, mean NLL
+  -0.006 to -0.001 (docs/EXPERIMENTS.md §3, A21). Flash-Next is byte-identical.
 
 ### Added
 - DGX Spark, experimental and off by default (docs/SPARK.md, Settings): the Inkling 2 Mini DFlash2 draft model
