@@ -70,17 +70,21 @@ inline void Qwen35::encode_gdn(Enc& e, Layer& ly, int T, int S, const GdnArgs& g
   if (fpf && fn_gdn_r > 1) {
     char sn[24];
     snprintf(sn, sizeof sn, "gdn_step_r%d%s", fn_gdn_r, state_bf16 ? "_s16" : "");
-    auto run = [&](const BufRef& start, const BufRef& len) {
-      if (fn_gdn_pipe && !state_bf16 && cfg.ldv % 16 == 0) {  // FN_GDN_PIPE (kernels/model/gdn_pipe.metal)
-        e.k("gdn_pipe").buf(0, co).buf(1, gb).buf(2, bb).buf(3, ssm_state[ly.idx]).buf(4, ybuf).buf(5, io.slot)
-            .args(6, ga).buf(7, start).buf(8, len).buf(9, io.spec);
-        e.groups(S3(cfg.ldv / 16, cfg.lhv, S), S3(128));
+    // FN_GDN_PIPE (kernels/model/gdn_pipe.metal): 1 every step on this path, 2 steps of >= FN_GDN_PIPE_MIN rows. One
+    // choice per step, so the parts of a step split at a snapshot point take the same kernel.
+    const bool pipe = (fn_gdn_pipe == 1 || (fn_gdn_pipe == 2 && T >= fn_gdn_pipe_min)) && !state_bf16 && cfg.ldv % 16 == 0;
+    auto run_on = [&](const BufRef& slot, const BufRef& start, const BufRef& len, const BufRef& spec, int ns) {
+      if (pipe) {
+        e.k("gdn_pipe").buf(0, co).buf(1, gb).buf(2, bb).buf(3, ssm_state[ly.idx]).buf(4, ybuf).buf(5, slot)
+            .args(6, ga).buf(7, start).buf(8, len).buf(9, spec);
+        e.groups(S3(cfg.ldv / 16, cfg.lhv, ns), S3(128));
         return;
       }
-      e.k(sn).buf(0, co).buf(1, gb).buf(2, bb).buf(3, ssm_state[ly.idx]).buf(4, ybuf).buf(5, io.slot)
-          .args(6, ga).buf(7, start).buf(8, len).buf(9, io.spec);
-      e.threads(S3(32, cfg.ldv / fn_gdn_r, S * cfg.lhv), S3(32, 4, 1));
+      e.k(sn).buf(0, co).buf(1, gb).buf(2, bb).buf(3, ssm_state[ly.idx]).buf(4, ybuf).buf(5, slot)
+          .args(6, ga).buf(7, start).buf(8, len).buf(9, spec);
+      e.threads(S3(32, cfg.ldv / fn_gdn_r, ns * cfg.lhv), S3(32, 4, 1));
     };
+    auto run = [&](const BufRef& start, const BufRef& len) { run_on(io.slot, start, len, io.spec, S); };
     if (ms_k) {  // MID_SNAP=2: every sequence up to its point (or end), the armed states copied, the armed rest from them
       run(io.seq_start, ms2_at(6));
       const size_t ps = (size_t)cfg.lhv * cfg.ldv * cfg.ldk * state_elem();
@@ -90,9 +94,7 @@ inline void Qwen35::encode_gdn(Enc& e, Layer& ly, int T, int S, const GdnArgs& g
         e.k("copy_u4").buf(0, ssm_state[ly.idx].at((size_t)src * ps)).buf(1, ssm_state[ly.idx].at((size_t)ms2[k].dst * ps)).args(2, nv);
         e.threads(S3(nv), S3(256));
       }
-      e.k(sn).buf(0, co).buf(1, gb).buf(2, bb).buf(3, ssm_state[ly.idx]).buf(4, ybuf).buf(5, ms2_at(7))
-          .args(6, ga).buf(7, ms2_at(8)).buf(8, ms2_at(9)).buf(9, ms2_at(5));
-      e.threads(S3(32, cfg.ldv / fn_gdn_r, ms_k * cfg.lhv), S3(32, 4, 1));
+      run_on(ms2_at(7), ms2_at(8), ms2_at(9), ms2_at(5), ms_k);
     } else if (ms) {  // mid-step snapshot: the rows before the point, a copy of the fp32 state, then the rest from it
       run(io.seq_start, ms_tab.at(4));
       const size_t ps = (size_t)cfg.lhv * cfg.ldv * cfg.ldk * state_elem();
