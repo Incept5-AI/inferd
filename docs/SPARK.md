@@ -9,14 +9,14 @@ snapshots, drafting verified by the model.
 - DGX Spark (GB10), DGX OS, NVIDIA driver 580 or newer, Docker with the NVIDIA container toolkit.
 - `docker pull vllm/vllm-openai:v0.32.0`: the front end runs in this image (tokenizer, chat templates, vision encoder).
 - Checkpoints in the Hugging Face cache (`~/.cache/huggingface`) or anywhere with `SNAP=/path`.
-- To build: CUDA 13.0 and g++ (the host conversion code in `engine/src/formats`). Prebuilt binaries: the `inferd-0.7.2-spark-cuda13-arm64.tar.gz` release download.
+- To build: CUDA 13.0 and g++ (the host conversion code in `engine/src/formats`). Prebuilt binaries: the `inferd-0.7.3-spark-cuda13-arm64.tar.gz` release download.
 
 ## Install
 
 ```bash
 # prebuilt
-sha256sum -c inferd-0.7.2-spark-cuda13-arm64.tar.gz.sha256
-tar xzf inferd-0.7.2-spark-cuda13-arm64.tar.gz && cd inferd-0.7.2-spark
+sha256sum -c inferd-0.7.3-spark-cuda13-arm64.tar.gz.sha256
+tar xzf inferd-0.7.3-spark-cuda13-arm64.tar.gz && cd inferd-0.7.3-spark
 # or from source
 cd backends/cuda && ./fetch_deps.sh && (cd engine && ./build.sh inferd fn_inferd ink_inferd q36_inferd ds_inferd emb_inferd)
 ```
@@ -72,6 +72,24 @@ source into that layout once, into `INFERD_CACHE` (default `~/.cache/inferd`), i
   own. Images need Unsloth's `mmproj-*.gguf` beside the quant folder or one level up (their repo layout), BF16 preferred.
   UD-IQ4_XS measures KL 0.026 here; llama.cpp on the same file 0.025.
 - Qwen's bf16 original: experts (and the MTP layer's) to FP8 blocks, n-gram table to FP8, everything else unchanged.
+
+### Qwen's updated MTP head for Qwen4-35B-A3B
+
+On 7 December 2026 Qwen replaced the MTP (draft) head in `Qwen/Qwen4-35B-A3B-FP8` (revision `aeea6b313e3c`) and
+`Qwen/Qwen4-35B-A3B` (bf16, revision `e45bb9529f2e`). Only shards 31, 32 and 33 of 33 changed, and in them only the
+`mtp.*` tensors; every other tensor is byte-identical (compared tensor by tensor, old revision against new).
+
+- **DGX Spark, `MODEL=q4` (Qwen's FP8 folder):** the engine reads the head from the checkpoint's shards as they are at
+  every start, with no conversion and no cache, so downloading the three changed shards is the whole update. `run.sh`
+  looks for revision `7e689cc8` in the Hugging Face cache; a newer revision downloaded beside it is used with
+  `SNAP=<its snapshot folder>`.
+- **`WEIGHTS=` sources:** a conversion made from the older files keeps what it converted; remove its folder under
+  `INFERD_CACHE` to convert again from the new files. `MODEL=q4n` reads RadixArk's NVFP4 checkpoint, which carries the
+  older head as of this release.
+- **Mac:** the head is read from the checkpoint too (Qwen's folders and Unsloth's GGUFs, whose first part was updated
+  the same day). The conversion cache is keyed by file names, sizes and headers, which the update leaves unchanged, so
+  remove the checkpoint's `.inferd-cache` entry once (or keep the new files under another folder) to have the new
+  head converted.
 
 Images are on by default (`VISION=0` turns them off) with Qwen's folders and with a GGUF + mmproj; the vision tower runs in the front end. All read the
 tokenizer and chat template from `tokenizer-compat/` (or the GGUF), copied to `data/q4fe` at start. Reasoning efforts follow

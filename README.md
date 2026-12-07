@@ -7,7 +7,7 @@
 That is 2,392 tokens a second written by 512 agents at once, each on its own 8k-token conversation, on one 512 GB Mac
 Studio M5 Ultra: Qwen4-35B-A3B from Unsloth's UD-IQ4_XS GGUF, the exact preset (the model's own numerics), 3,070 of
 3,072 answers right (`bench/quick64.py`, mean of 2 runs; measured on release 0.6.3; with
-that many agents 0.7.2 decodes without drafts by default, as before). The fast preset takes the same Mac to 2,888 tok/s at 253 W at the wall, 11.4 tokens per joule, and fits
+that many agents 0.7.3 decodes without drafts by default, as before). The fast preset takes the same Mac to 2,888 tok/s at 253 W at the wall, 11.4 tokens per joule, and fits
 1,024 agents. From a $1,299 Mac mini (M6,
 32 GB, 256 GB SSD) to a $22,299 Mac Studio (M5 Ultra, 512 GB, 1 TB SSD), Apple US list prices of the configurations we
 measured, or an NVIDIA DGX Spark, inferd runs all your agents at once, on your own machine. Your data stays put, and
@@ -19,7 +19,7 @@ decoding for every agent, a paged KV cache, a prefix cache that hands one agent'
 contexts that do not fit in memory, and an API that lets the agent framework decide what the cache keeps. Apache 2.0.
 
 **Website: [inferd.incept5.ai](https://inferd.incept5.ai)** · [Get started](#getting-started) ·
-[Benchmarks](#benchmarks) · [Release 0.7.2](https://github.com/Incept5-AI/inferd/releases/tag/v0.7.2)
+[Benchmarks](#benchmarks) · [Release 0.7.3](https://github.com/Incept5-AI/inferd/releases/tag/v0.7.3)
 
 ## What each machine runs
 
@@ -96,6 +96,36 @@ under exact and 2,813 under fast (18% less; `quick64.py`). On a DGX Spark, 64 ag
 less; agent-test sweep), and exact's full-precision cache holds fewer agents: the Spark was sized for 128 under exact
 against 256 under fast. The quality data: [docs/BENCHMARKS.md §6](docs/BENCHMARKS.md#6-quality); what
 each preset promises: [docs/PRESETS.md](docs/PRESETS.md).
+
+## What's new in 0.7.3
+
+7 December 2026 ([CHANGELOG](CHANGELOG.md)). **Fixes for many agents on a long-running server and for drafting; four
+model families removed; the source tree reorganised.**
+
+- **Fixed, Mac, many agents on a server that has already served other runs:** agents could lose their only resume
+  point and prefill their whole context again. 16 agents at 4k after smaller runs on one server (Qwen4-35B-A3B,
+  UD-Q4_K_M, exact, DFlash2, Mac mini M5 Pro): 16 of 16 contexts restored, 425-435 tok/s and 1.1 s to first token,
+  against 7-9 of 16, 239 tok/s and 6-8 s. Replies are byte-identical; a fresh server was not affected
+  (`SNAP_OWN_CONSUMED`).
+- **Fixed, DFlash2 drafter after a long prompt:** a prompt step wider than the drafter's context ring left the ring
+  wrong, so drafts were poor (Qwen4-35B-A3B, `--draft q4-dflash`, after a 6,000-token prompt: 1.89 -> 3.90 tokens per
+  cycle, 100 -> 207 tok/s for one stream in the engine's `spec_test` on a Mac Studio M5 Ultra). The committed tokens
+  are the same. Thanks to @hfeixas (#32).
+- **Fixed, Mac, Qwen4-35B-A3B with the n-gram table on the SSD (32 GB Macs by default):** drafting is back (0.7.2 had
+  turned it off there). Mac mini M6 32 GB, one stream: 60-62 tok/s against 45-46 undrafted. Replies there can differ
+  from 0.7.2's at near-ties; `MTP=0` keeps the undrafted replies.
+- **Removed:** GLM-5.3, GLM-5.3-Flash, Hy4-flash and the small Qwen3.5 dense builds (0.8B, 2B, 4B, 9B). v0.7.2 is the
+  last release that serves them (git tags `last-with-glm53`, `last-with-hy4`, `last-with-qwen35-small`); a start of
+  one is refused with a message that says so ([docs/MODELS.md](docs/MODELS.md)).
+- **Changed, source checkouts only:** the Mac engine is `backends/metal/` and the DGX Spark engine `backends/cuda/`.
+  Both tarballs unpack as before. The raw results archive (`results/`) left the tree; it is in the history at v0.7.2.
+- **Fixed, DGX Spark:** Inkling 2 Mini's fast preset failed silently on an 8,192-row prefill step; the tarball's
+  `BUILD-INFO` listed checksums that did not match four of its servers.
+- **Known issues, DGX Spark:** Qwen4-35B-A3B drafted replies are not byte-identical to plain greedy ones (earlier
+  notes said they were; the docs are corrected, the engine is unchanged). After a restart on a box with little free
+  memory the vision tower can fail to load, and image requests return 503 until memory is freed.
+- **Qwen's updated MTP head for Qwen4-35B-A3B (7 December):** the engine reads the head from the checkpoint, so the
+  three changed shards are the whole update ([docs/SPARK.md](docs/SPARK.md#qwens-updated-mtp-head-for-qwen4-35b-a3b)).
 
 ## What's new in 0.7.2
 
@@ -352,33 +382,33 @@ download stays `inferd-0.6.0-spark-cuda13-arm64.tar.gz` from the v0.6.0 release.
 ## Getting started
 
 You need a Mac with Apple Silicon on macOS 27 or 26 and Python 3.12, or an NVIDIA DGX Spark. The steps are for release
-0.7.2. **On a DGX Spark:** see [docs/SPARK.md](docs/SPARK.md). **On a Mac**, four steps (click one to open it); the same
+0.7.3. **On a DGX Spark:** see [docs/SPARK.md](docs/SPARK.md). **On a Mac**, four steps (click one to open it); the same
 steps, with a client example in 14 languages, are on **[inferd.incept5.ai](https://inferd.incept5.ai/start.html)**.
 
-<details><summary><b>1. Download and check</b>: the macOS 27 file from the v0.7.2 release</summary>
+<details><summary><b>1. Download and check</b>: the macOS 27 file from the v0.7.3 release</summary>
 
-Download [inferd-0.7.2-macos27-arm64.tar.gz](https://github.com/Incept5-AI/inferd/releases/download/v0.7.2/inferd-0.7.2-macos27-arm64.tar.gz)
-and its [.sha256](https://github.com/Incept5-AI/inferd/releases/download/v0.7.2/inferd-0.7.2-macos27-arm64.tar.gz.sha256)
-from the [v0.7.2 release](https://github.com/Incept5-AI/inferd/releases/tag/v0.7.2). No Xcode needed. The release gate
+Download [inferd-0.7.3-macos27-arm64.tar.gz](https://github.com/Incept5-AI/inferd/releases/download/v0.7.3/inferd-0.7.3-macos27-arm64.tar.gz)
+and its [.sha256](https://github.com/Incept5-AI/inferd/releases/download/v0.7.3/inferd-0.7.3-macos27-arm64.tar.gz.sha256)
+from the [v0.7.3 release](https://github.com/Incept5-AI/inferd/releases/tag/v0.7.3). No Xcode needed. The release gate
 passed from this file on a Mac Studio M5 Ultra and Mac minis M5 Pro, M6 and M4 Pro. (DGX Spark: the
-`inferd-0.7.2-spark-cuda13-arm64.tar.gz` file from the same release, see [docs/SPARK.md](docs/SPARK.md).)
+`inferd-0.7.3-spark-cuda13-arm64.tar.gz` file from the same release, see [docs/SPARK.md](docs/SPARK.md).)
 
 ```bash
-cd ~/Downloads && shasum -a 256 -c inferd-0.7.2-macos27-arm64.tar.gz.sha256   # prints OK
-tar xzf inferd-0.7.2-macos27-arm64.tar.gz && cd inferd-0.7.2
+cd ~/Downloads && shasum -a 256 -c inferd-0.7.3-macos27-arm64.tar.gz.sha256   # prints OK
+tar xzf inferd-0.7.3-macos27-arm64.tar.gz && cd inferd-0.7.3
 ```
 
-**macOS 26 (beta): build from source.** 0.7.2 has no macOS 26 download, and it is not tested on macOS 26. Why: our GPU
+**macOS 26 (beta): build from source.** 0.7.3 has no macOS 26 download, and it is not tested on macOS 26. Why: our GPU
 kernels are built and checked with macOS 27's Metal tools, and in our tests a build made for macOS 26 gave wrong answers
 when run on macOS 27 (MLX's neural-accelerator matrix kernels, on long prompts), so each build only runs on the macOS it
 was made for. Building on your macOS 26 Mac compiles it for that system, and it should work: release 0.4.0 passed the
 full release gate on two testers' macOS 26 Macs. But the M5 and M6 neural-accelerator paths behind the big multi-agent
 numbers have never been checked on macOS 26, so treat speed and results there as unverified, and tell us what you see.
 It needs Xcode (not just the Command Line Tools) and its Metal compiler, once: `xcodebuild -downloadComponent
-MetalToolchain` (see [Building from source](#building-from-source)). Then carry on from step 2 in `engine/` (the Mac engine's directory at v0.7.2; on `main` it is `backends/metal/`):
+MetalToolchain` (see [Building from source](#building-from-source)). Then carry on from step 2 in `backends/metal/` (the Mac engine's directory since 0.7.3; it was `engine/` up to v0.7.2):
 
 ```bash
-git clone https://github.com/Incept5-AI/inferd && cd inferd && git checkout v0.7.2 && cd engine
+git clone https://github.com/Incept5-AI/inferd && cd inferd && git checkout v0.7.3 && cd backends/metal
 ./build.sh                                   # under a minute
 ```
 
@@ -509,7 +539,7 @@ listen queue, a longer event timeout): [docs/MACHINES.md](docs/MACHINES.md#runni
 What one machine sustains with Qwen4-35B-A3B: every agent holds its own conversation and they all send their next turn
 at once, 512-token replies, every answer checked. Macs: Unsloth's UD-IQ4_XS GGUF, no drafter, `bench/quick64.py`, a
 fresh server per run, mean of 2 runs unless a row says otherwise, on release 0.6.3, before the Mac
-drafter (by default 0.7.2 drafts only with 4 or fewer agents decoding). DGX Spark: RadixArk's NVFP4 checkpoint with MTP drafts, release 0.6.4, the
+drafter (by default 0.7.3 drafts only with 4 or fewer agents decoding). DGX Spark: RadixArk's NVFP4 checkpoint with MTP drafts, release 0.6.4, the
 [agent-test](https://github.com/Incept5-AI/agent-test) sweep (each agent is brought to its context, then 3 rounds),
 mean of two Sparks. Total tokens a second; wall power where a plug was logging.
 

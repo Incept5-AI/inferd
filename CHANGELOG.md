@@ -13,6 +13,15 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 
 ## [Unreleased]
 
+## [0.7.3] - 2026-12-07
+
+Fixes for many agents on a long-running Mac server and for drafting (the DFlash2 context ring; Qwen4-35B-A3B on Macs
+that keep the n-gram table on the SSD), and a smaller tree: GLM-5.3, GLM-5.3-Flash, Hy4-flash and the small Qwen3.5
+dense builds are removed (v0.7.2 is the last release that serves them). In the repository the Mac engine is now
+`backends/metal/` and the DGX Spark engine `backends/cuda/`; both tarballs unpack as before. Served replies, one
+request at a time, are byte-identical to 0.7.2 on the models compared (Qwen4-35B-A3B and Qwen3.8-27B on the Mac),
+except Qwen4-35B-A3B with the n-gram table on the SSD (32 GB Macs by default), where drafting is back.
+
 ### Added
 - DGX Spark, experimental and off by default (docs/SPARK.md, Settings): the Inkling 2 Mini DFlash2 draft model
   (`DRAFT_DF2`), Inkling prefill kernels (`INK_ATTN_V2`, `INK_GATE_TILE`, `INK_SWQ`, `INK_ATTN_LO`), a swizzled tile
@@ -42,11 +51,6 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
   0.7.2"). The served names `qwen3.5-9b` / `-4b` / `-2b` / `-0.8b` are gone too.
 
 ### Fixed
-- DGX Spark, Inkling 2 Mini: a kernel launch whose row count exceeded the grid limit (65,535; reached with `PREFILL_CHUNK=8192`
-  in the fast preset) failed silently. Such launches now either fit or stop with a message.
-- DGX Spark tarball: `BUILD-INFO` listed the checksums of four servers (`fn_inferd`, `ds_inferd`, `q4_inferd`,
-  `q4n_inferd`) as they were before packaging rewrote their library path, so they did not match the shipped files
-  (0.7.2 and earlier). It now lists the shipped files' checksums. The tarball's own `.sha256` was always right.
 - DGX Spark, Inkling 2 Mini: a kernel launch whose row count exceeded the grid limit (65,535; reached with `PREFILL_CHUNK=8192`
   in the fast preset) failed silently. Such launches now either fit or stop with a message.
 - DGX Spark tarball: `BUILD-INFO` listed the checksums of four servers (`fn_inferd`, `ds_inferd`, `q4_inferd`,
@@ -91,6 +95,10 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
   (`backends/cuda/engine/run.sh`) and the 0.6.0 / 0.7.0 notes said they were; that rested on one prompt. Both paths
   are equally close to the bf16 original (KL 0.011-0.012). The live docs are corrected (docs/SPARK.md, PRESETS.md,
   LIMITS.md, BENCHMARKS.md section 6, the README's 0.7.0 note); the engine is unchanged.
+- DGX Spark, image input after a restart on a box with little free memory: the front end's vision tower can fail to
+  load at start (CUDA out of memory), and image requests then return HTTP 503 until memory is freed and
+  `VISION_RETRY_S` (300 s) has passed. Observed once in production on 7 December; the cause is not fully
+  established.
 
 ## [0.7.2] - 2026-12-07
 
