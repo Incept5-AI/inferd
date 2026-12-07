@@ -56,6 +56,10 @@ except Qwen4-35B-A3B with the n-gram table on the SSD (32 GB Macs by default), w
 - DGX Spark tarball: `BUILD-INFO` listed the checksums of four servers (`fn_inferd`, `ds_inferd`, `q4_inferd`,
   `q4n_inferd`) as they were before packaging rewrote their library path, so they did not match the shipped files
   (0.7.2 and earlier). It now lists the shipped files' checksums. The tarball's own `.sha256` was always right.
+- Mac, `./install.sh` on a new Python 3.12 environment failed with "Invalid version: 'stt'": the pip that Python 3.12
+  bundles (25.0.1) cannot read the metadata of a current release of a package `mlx-vlm` depends on. `install.sh` now
+  upgrades pip in the environment before it installs the front end's packages. (0.7.2 and earlier: run
+  `~/.venvs/inferd/bin/python -m pip install -U pip`, then `./install.sh` again.)
 - **Mac, many agents on a server that has already served other runs: agents re-prefilled their whole context.** When
   the snapshot pool was tight (chains left by earlier, smaller runs), the rule that frees a slot by dropping an already
   consumed snapshot could take another running agent's only resume point, so that agent's next turn started from
@@ -95,10 +99,11 @@ except Qwen4-35B-A3B with the n-gram table on the SSD (32 GB Macs by default), w
   (`backends/cuda/engine/run.sh`) and the 0.6.0 / 0.7.0 notes said they were; that rested on one prompt. Both paths
   are equally close to the bf16 original (KL 0.011-0.012). The live docs are corrected (docs/SPARK.md, PRESETS.md,
   LIMITS.md, BENCHMARKS.md section 6, the README's 0.7.0 note); the engine is unchanged.
-- DGX Spark, image input after a restart on a box with little free memory: the front end's vision tower can fail to
-  load at start (CUDA out of memory), and image requests then return HTTP 503 until memory is freed and
-  `VISION_RETRY_S` (300 s) has passed. Observed once in production on 7 December; the cause is not fully
-  established.
+- DGX Spark, image input: the front end's vision tower occasionally fails to load at start (CUDA out of memory
+  reported while the engine finishes starting; seen in 2 of about 65 starts on 7 December, cause not established). The
+  front end then answers image requests with 503 and does not retry the load for `VISION_RETRY_S` (300 s by default);
+  text requests are unaffected. Workaround: after a restart send one image request; if it fails, wait for the retry
+  window and send it again, or start with a smaller `VISION_RETRY_S` (e.g. 30).
 
 ## [0.7.2] - 2026-12-07
 

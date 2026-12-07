@@ -119,11 +119,14 @@ model families removed; the source tree reorganised.**
   one is refused with a message that says so ([docs/MODELS.md](docs/MODELS.md)).
 - **Changed, source checkouts only:** the Mac engine is `backends/metal/` and the DGX Spark engine `backends/cuda/`.
   Both tarballs unpack as before. The raw results archive (`results/`) left the tree; it is in the history at v0.7.2.
+- **Fixed, Mac, `./install.sh` on a new Python 3.12 environment:** it failed with "Invalid version: 'stt'" (the
+  bundled pip could not read a dependency's metadata); it now upgrades pip first.
 - **Fixed, DGX Spark:** Inkling 2 Mini's fast preset failed silently on an 8,192-row prefill step; the tarball's
   `BUILD-INFO` listed checksums that did not match four of its servers.
 - **Known issues, DGX Spark:** Qwen4-35B-A3B drafted replies are not byte-identical to plain greedy ones (earlier
-  notes said they were; the docs are corrected, the engine is unchanged). After a restart on a box with little free
-  memory the vision tower can fail to load, and image requests return 503 until memory is freed.
+  notes said they were; the docs are corrected, the engine is unchanged). The vision tower occasionally fails to load
+  at start; image requests then return 503 until the load is retried (`VISION_RETRY_S`, 300 s), so send one image
+  request after a restart ([CHANGELOG](CHANGELOG.md)).
 - **Qwen's updated MTP head for Qwen4-35B-A3B (7 December):** the engine reads the head from the checkpoint, so the
   three changed shards are the whole update ([docs/SPARK.md](docs/SPARK.md#qwens-updated-mtp-head-for-qwen4-35b-a3b)).
 
