@@ -30,17 +30,25 @@ inline void Qwen35::encode_qsa(Enc& e, const Layer& ly, int T) {
     // (qsa_select_v64 alone considered only the first 65,536 groups: wrong output past 262k tokens).
     const bool force_mem = knob::i(KN::QSA_SEL_MEM) != 0;
     const int vmax = knob::i(KN::QSA_SEL_VMAX);
-    // Few rows past 8,192 groups: the two-step selection spreads each row over its 8,192-group chunks (one
-    // threadgroup a chunk) instead of one threadgroup a row. Same selections (see qsa_select_chunk); Qwen4-35B-A3B one
-    // stream, 3-row step: 90k tokens 10.60 -> 10.29 ms, 200k 11.48 -> 10.55 (7 Dec 2026). Up to 32 chunks (1M tokens).
-    const int P = (nsc + kQsaChunk - 1) / kQsaChunk;
-    if (!force_mem && vpt > 8 && P <= 32 && n <= std::min(knob::i(KN::QSA_SEL_TWO), qsa_two_rows)) {
-      e.k("qsa_select_chunk").buf(0, qsa_sc).buf(1, qsa_rows).buf(2, io.pos).buf(3, qsa_cv).args(4, sl).buf(5, qsa_ci)
-          .buf(6, qsa_cn);
-      e.groups(S3(P, n), S3(1024));
-      e.k(P <= 4 ? "qsa_select_merge_v2" : P <= 8 ? "qsa_select_merge_v4" : P <= 16 ? "qsa_select_merge_v8" : "qsa_select_merge_v16")
-          .buf(0, qsa_cv).buf(1, qsa_rows).buf(2, io.pos).buf(3, qsa_sel).args(4, sl).buf(5, qsa_ci).buf(6, qsa_cn);
-      e.groups(S3(n), S3(1024));
+    // Two-step selection: each row is spread over its 8,192-group chunks (one threadgroup a chunk) instead of one
+    // threadgroup a row. Same selections (see qsa_select_chunk). Taken by steps of at most QSA_SEL_TWO rows past 8,192
+    // groups, and by any number of rows past QSA_SEL_VMAX register slots (where qsa_select_mem would run: 30-50%
+    // faster there at 3-2,048 rows; between 8,192 and 32,768 groups qsa_select_v32 wins at some row counts past 32).
+    // Qwen4-35B-A3B one stream, 3-row step: 90k tokens 10.60 -> 10.29 ms, 200k 11.48 -> 10.55 (7 Dec 2026). Up to
+    // 32 chunks (1M tokens); rows beyond the candidate buffers go in several dispatch pairs.
+    const int P = (nsc + kQsaChunk - 1) / kQsaChunk, two_max = std::min(knob::i(KN::QSA_SEL_TWO), qsa_two_rows);
+    if (!force_mem && two_max > 0 && vpt > 8 && P <= 32 && (n <= two_max || vpt > vmax)) {
+      const int per = qsa_two_slots / P;  // rows a dispatch pair: the candidate buffers hold qsa_two_slots chunks
+      for (int s0 = 0; s0 < n; s0 += per) {
+        const int m = std::min(per, n - s0);
+        struct { int K, ratio, row0, nsc; } s2{cfg.qsa_topk, cfg.qsa_ratio, r0 + s0, nsc};
+        e.k("qsa_select_chunk").buf(0, qsa_sc.at((size_t)s0 * nsc * 4)).buf(1, qsa_rows).buf(2, io.pos).buf(3, qsa_cv)
+            .args(4, s2).buf(5, qsa_ci).buf(6, qsa_cn);
+        e.groups(S3(P, m), S3(1024));
+        e.k(P <= 4 ? "qsa_select_merge_v2" : P <= 8 ? "qsa_select_merge_v4" : P <= 16 ? "qsa_select_merge_v8" : "qsa_select_merge_v16")
+            .buf(0, qsa_cv).buf(1, qsa_rows).buf(2, io.pos).buf(3, qsa_sel).args(4, s2).buf(5, qsa_ci).buf(6, qsa_cn);
+        e.groups(S3(m), S3(1024));
+      }
       continue;
     }
     e.k(force_mem || vpt > vmax ? "qsa_select_mem" : vpt <= 2 ? "qsa_select_v2" : vpt <= 8 ? "qsa_select_v8" : vpt <= 32 ? "qsa_select_v32" : "qsa_select_v64").buf(0, qsa_sc).buf(1, qsa_rows).buf(2, io.pos).buf(3, qsa_sel).args(4, sl);

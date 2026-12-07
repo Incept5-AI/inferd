@@ -1304,8 +1304,9 @@ kernel void qsa_select_mem(device const float* scf [[buffer(0)]], device const i
 }
 
 // Two-step selection for rows past 8,192 groups (32,768 tokens at ratio 4) when a step has few sparse rows
-// (QSA_SEL_TWO, 32 by default): qsa_select<V> and qsa_select_mem give each row one threadgroup, so a one-stream step
-// runs its selection on 1-3 GPU cores. qsa_select_chunk splits each row into chunks of QSA_CHUNK groups, one
+// (QSA_SEL_TWO, 32 by default), and for any number of rows past 32,768 groups (where qsa_select_mem would run):
+// qsa_select<V> and qsa_select_mem give each row one threadgroup, so a one-stream step runs its selection on 1-3 GPU
+// cores. qsa_select_chunk splits each row into chunks of QSA_CHUNK groups, one
 // threadgroup a chunk, and keeps each chunk's top K (value and group index, ascending); qsa_select_merge runs the same
 // search over a row's candidates (at most K a chunk) and writes their group indices to sel[t]. Exact: a chunk's K-th
 // largest is at most the row's K-th largest, so every group above the row's threshold is in its chunk's top K, and a
