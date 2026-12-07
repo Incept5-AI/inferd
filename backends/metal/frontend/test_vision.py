@@ -154,6 +154,56 @@ class Adapters(unittest.TestCase):
                 vision.load_vision(self._dir({"model_type": mt, "vision_config": {"x": 1}}))
 
 
+class ProcessorLoad(unittest.TestCase):
+    """vision._load_processor on a Qwen4-35B-A3B processor folder (toy tokenizer, Qwen's preprocessor settings, no
+    weights): it must return an image-capable processor that needs no PyTorch. transformers 5.26 maps qwen4_moe to its
+    own Qwen3VLProcessor, whose video processor needs torchvision: without the fallback every Qwen4 image request fails."""
+
+    def setUp(self):
+        import json, tempfile
+        from tokenizers import Tokenizer, decoders, models, pre_tokenizers
+        self.tmp = tempfile.TemporaryDirectory()
+        d = self.tmp.name
+        name = pre_tokenizers.ByteLevel.alphabet()
+        specials = ["<|endoftext|>", "<|im_start|>", "<|im_end|>", "<|vision_start|>", "<|vision_end|>", "<|vision_pad|>",
+                    "<|image_pad|>", "<|video_pad|>"]
+        tk = Tokenizer(models.BPE(vocab={c: i for i, c in enumerate(sorted(name))}, merges=[]))
+        tk.pre_tokenizer, tk.decoder = pre_tokenizers.ByteLevel(add_prefix_space=False), decoders.ByteLevel()
+        tk.add_special_tokens(specials)
+        tk.save(os.path.join(d, "tokenizer.json"))
+        self.image_pad = tk.token_to_id("<|image_pad|>")
+
+        def dump(f, obj):
+            with open(os.path.join(d, f), "w") as o:
+                json.dump(obj, o)
+        dump("tokenizer_config.json", {"tokenizer_class": "TokenizersBackend", "backend": "tokenizers", "eos_token": "<|im_end|>",
+                                       "pad_token": "<|endoftext|>", "extra_special_tokens": {
+                                           "image_token": "<|image_pad|>", "video_token": "<|video_pad|>",
+                                           "vision_bos_token": "<|vision_start|>", "vision_eos_token": "<|vision_end|>"}})
+        pc = {"size": {"longest_edge": 16777216, "shortest_edge": 65536}, "patch_size": 16, "temporal_patch_size": 2,
+              "merge_size": 2, "image_mean": [0.5, 0.5, 0.5], "image_std": [0.5, 0.5, 0.5]}
+        dump("preprocessor_config.json", {**pc, "image_processor_type": "Qwen2VLImageProcessorFast"})
+        dump("video_preprocessor_config.json", {**pc, "size": {"longest_edge": 25165824, "shortest_edge": 4096},
+                                                "video_processor_type": "Qwen3VLVideoProcessor"})
+        dump("config.json", {"model_type": "qwen4_moe", "architectures": ["Qwen4MoeForConditionalGeneration"],
+                             "image_token_id": self.image_pad})
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_qwen4_moe_processor_without_pytorch(self):
+        import numpy as np
+        self.assertNotIn("torch", sys.modules)
+        proc = vision._load_processor(self.tmp.name)
+        self.assertTrue(hasattr(proc, "image_processor"))
+        enc = proc(text=["<|vision_start|><|image_pad|><|vision_end|>red?"], images=[Image.new("RGB", (64, 64), (255, 0, 0))],
+                   return_tensors="np")
+        ids = np.asarray(enc["input_ids"])[0].tolist()
+        self.assertEqual(ids.count(self.image_pad), 64)  # 64 x 64 pixels -> a 16 x 16 patch grid... merged 2 x 2: 8 x 8
+        self.assertEqual(np.asarray(enc["image_grid_thw"]).tolist(), [[1, 16, 16]])
+        self.assertNotIn("torch", sys.modules)
+
+
 class Audio(unittest.TestCase):
     """input_audio decoding (vision.load_audio): base64 WAV -> mono float32 at the model's rate."""
 

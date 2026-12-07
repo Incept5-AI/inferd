@@ -253,6 +253,23 @@ def _processor_dir(model_dir):
     return view
 
 
+def _load_processor(pdir):
+    """The processor for a Qwen-tower checkpoint's (view) folder, never one that needs PyTorch. mlx_vlm registers no
+    processor for qwen4_moe (Qwen4-35B-A3B), so AutoProcessor returns the bare tokenizer (transformers up to 5.25) or,
+    since transformers 5.26 maps qwen4_moe to its own Qwen3VLProcessor, fails on that class's video processor, which
+    needs torchvision (not a dependency of inferd). Either way: mlx_vlm's torch-free Qwen3-VL processor (the one
+    AutoProcessor resolves to for the Qwen3.5 family), loaded directly; the preprocessor config is Qwen's own
+    (Qwen2VLImageProcessorFast settings)."""
+    try:
+        proc = AutoProcessor.from_pretrained(pdir)
+    except ImportError:
+        proc = None
+    if not hasattr(proc, "image_processor"):
+        from mlx_vlm.models.qwen3_vl.processing_qwen3_vl import Qwen3VLProcessor
+        proc = Qwen3VLProcessor.from_pretrained(pdir)
+    return proc
+
+
 class Vision:
     def __init__(self, model_dir):
         raw = json.load(open(f"{model_dir}/config.json"))
@@ -286,14 +303,7 @@ class Vision:
             importlib.import_module(f"mlx_vlm.models.{raw.get('model_type', '')}")
         except ImportError:
             pass
-        pdir = _processor_dir(model_dir)
-        self.proc = AutoProcessor.from_pretrained(pdir)
-        if not hasattr(self.proc, "image_processor"):
-            # mlx_vlm registers no processor for qwen4_moe (Qwen4-35B-A3B), so AutoProcessor returns the bare
-            # tokenizer: load mlx_vlm's torch-free Qwen3-VL processor (the one AutoProcessor resolves to for the
-            # Qwen3.5 family) directly; the preprocessor config is Qwen's own (Qwen2VLImageProcessorFast settings)
-            from mlx_vlm.models.qwen3_vl.processing_qwen3_vl import Qwen3VLProcessor
-            self.proc = Qwen3VLProcessor.from_pretrained(pdir)
+        self.proc = _load_processor(_processor_dir(model_dir))
         self.image_token = raw["image_token_id"]
         self.rope = types.SimpleNamespace(config=self.cfg)
         try:
