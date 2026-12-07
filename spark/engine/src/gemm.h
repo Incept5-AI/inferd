@@ -39,6 +39,10 @@ struct Mx8Act {
 };
 
 void gemm_init(size_t ws_bytes);
+// INK_CHECK_LAUNCH=1 (any model; ink_check sets it): DIE on a pending kernel-launch error, naming `where`. Checked at the
+// entry of every GEMM here. Needed because cudaFuncSetAttribute, which CUTLASS calls inside every GEMM, silently CLEARS a
+// pending launch error (2026-11-30: a k_swiglu launch with grid.y > 65,535 vanished that way).
+void launch_check(const char* where);
 void gemm_mx8(const Mx8Act& a, const Mx8W& w, bf16* D, int M, cudaStream_t st);  // D = A W^T (bf16)
 size_t sf32_offset_host(int r, int kb, int K);  // kb = index of the 32-wide K block
 size_t sf32_bytes(int rows, int K);

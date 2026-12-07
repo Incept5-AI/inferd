@@ -13,6 +13,21 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 
 ## [Unreleased]
 
+### Added
+- DGX Spark, experimental and off by default (docs/SPARK.md, Settings): the Inkling 2 Mini DFlash2 draft model
+  (`DRAFT_DF2`), Inkling prefill kernels (`INK_ATTN_V2`, `INK_GATE_TILE`, `INK_SWQ`, `INK_ATTN_LO`), a swizzled tile
+  order for the bf16 GEMMs (`GEMM_SWZ`) and page-aware snapshot eviction (`SNAP_PAGE_EVICT`). Default starts run the
+  0.7.2 code paths.
+- DGX Spark: the engine's gate, reference and comparison tools are in the repository (`spark/engine/tools/*.sh`,
+  `spark/tools/`; docs/SPARK.md, "Developing the Spark engine").
+
+### Fixed
+- DGX Spark, Inkling 2 Mini: a kernel launch whose row count exceeded the grid limit (65,535; reached with `PREFILL_CHUNK=8192`
+  in the fast preset) failed silently. Such launches now either fit or stop with a message.
+- DGX Spark tarball: `BUILD-INFO` listed the checksums of four servers (`fn_inferd`, `ds_inferd`, `q4_inferd`,
+  `q4n_inferd`) as they were before packaging rewrote their library path, so they did not match the shipped files
+  (0.7.2 and earlier). It now lists the shipped files' checksums. The tarball's own `.sha256` was always right.
+
 ### Removed
 - **GLM-5.3, GLM-5.3-Flash, Hy4-flash and the small Qwen3.5 dense builds (0.8B, 2B, 4B, 9B).** v0.7.2 is the last
   release that serves them (git tags `last-with-glm53`, `last-with-hy4`, `last-with-qwen35-small`). Their engine

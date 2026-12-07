@@ -1,6 +1,7 @@
 // Inkling 2 Mini's DSpark drafter on GB10 (see ink_drafter.h; study log the development notes). Weights are the checkpoint's bf16;
 // sums and softmaxes in f32.
 #include "ink_drafter.h"
+#include "ink_dflash2.h"
 
 #include <chrono>
 #include <cstring>
@@ -577,6 +578,29 @@ void Drafter::load(const std::string&, InkModel& target, int max_seqs, int max_c
   adapt = env_int("DRAFT_ADAPT", 1) != 0;
   fixed_k = std::max(0, std::min(env_int("DRAFT_K", block - 1), block - 1));
   target.enable_spec();
+  if (const char* d2 = getenv("DRAFT_DF2"); d2 && *d2) {  // DFlash2: its own weights, rings and forward (ink_dflash2.cu)
+    if (block != InkDF2::BLK) DIE("DRAFT_DF2 needs DRAFT_BLOCK %d (got %d)", InkDF2::BLK, block);
+    df2 = new InkDF2();
+    df2->load(d2, target, max_seqs, max_ctx_rows, n_slots);
+    const size_t B = max_b;
+    d_qid = dalloc<int>(B * (W - 1) * SAMPLE_QK);
+    d_qp = dalloc<float>(B * (W - 1) * SAMPLE_QK);
+    d_samp = dalloc<DraftSamp>(B);
+    d_qdst = dalloc<int>(B);
+    CK(cudaMallocHost(&h_samp, sizeof(DraftSamp) * B));
+    CK(cudaMallocHost(&h_qdst, 4 * B));
+    ctl.assign(target.max_slots, SlotCtl());
+    for (auto& c : ctl) c.d.cost = &cost[1];
+    fprintf(stderr, "df2: block %d (%s depth%s); device total %.2f GB\n", block, adapt ? "cost-priced" : "fixed",
+            adapt ? "" : (" " + std::to_string(fixed_k)).c_str(), DevMem::total() / 1e9);
+    const char* rev = getenv("DRAFT_DF2_REV");
+    fprintf(stderr, "drafter: dflash2 %s (%s)\n", rev && *rev ? rev : "unpinned", d2);
+    return;
+  }
+  {
+    const char* note = getenv("DRAFT_NOTE");
+    fprintf(stderr, "drafter: dspark%s%s%s\n", note && *note ? " (" : "", note && *note ? note : "", note && *note ? ")" : "");
+  }
   SafeTensors sf;
   sf.open(target.dir + "/mtp.safetensors");
   size_t wbytes = 0;
@@ -727,6 +751,7 @@ void Drafter::load(const std::string&, InkModel& target, int max_seqs, int max_c
 }
 
 void Drafter::copy_slot(int src, int dst) {
+  if (df2) { df2->copy_slot(src, dst); return; }
   const size_t ring = (size_t)NL * HKV * CAP * DH * 2, mk = (size_t)CAP * D * 2, tg = (size_t)CAP * 4;
   CK(cudaMemcpyAsync((char*)RK + dst * ring, (char*)RK + src * ring, ring, cudaMemcpyDeviceToDevice, st));
   CK(cudaMemcpyAsync((char*)RV + dst * ring, (char*)RV + src * ring, ring, cudaMemcpyDeviceToDevice, st));
@@ -736,6 +761,7 @@ void Drafter::copy_slot(int src, int dst) {
 
 void Drafter::append_context(const int* rows, const int* pos, const int* slot, int n) {
   if (n <= 0) return;
+  if (df2) { df2->append_context(rows, pos, slot, n); return; }
   if (n > max_ctx) DIE("dspark: %d context rows (max %d)", n, max_ctx);
   // a sequence that starts over (position 0) drops the slot's previous context
   for (int i = 0; i < n; i++)
@@ -750,7 +776,7 @@ void Drafter::append_context(const int* rows, const int* pos, const int* slot, i
   for (int l = 0; l < NL; l++) {
     bf16* kv = kvc + (size_t)l * max_ctx * kvw;
     lin(mix + (size_t)l * max_ctx * D, Ls[l].Wkvc, kv, false, n, kvw, D);
-    dsk::k_ctx_store<<<dim3(HKV, n), DH, 0, st>>>(kv, kn_ctx, RK, RV, tag, d_pos, d_slot, l, CAP);
+    dsk::k_ctx_store<<<dim3(HKV, gy(n)), DH, 0, st>>>(kv, kn_ctx, RK, RV, tag, d_pos, d_slot, l, CAP);
   }
   CK(cudaStreamSynchronize(st));  // the host arrays above are the caller's
 }
@@ -807,6 +833,13 @@ void Drafter::draft(const int* slot, const int* pos, const int* bonus, int S, in
     }
   }
   if (!B) return;
+  if (df2) {  // DFlash2 proposes all 7 drafts in one pass; the depth (nd) decides how many the verify step takes
+    std::vector<int> hd((size_t)B * (W - 1));
+    df2->propose(a_anchor.data(), a_pos.data(), a_slot.data(), B, hd.data(), q_on ? d_samp : nullptr, d_qdst, d_qid, d_qp);
+    for (int j = 0; j < B; j++)
+      for (int s = 0; s < nd[act[j]]; s++) out[(size_t)act[j] * (block - 1) + s] = hd[(size_t)j * (W - 1) + s];
+    return;
+  }
   if (B > max_b) DIE("dspark: %d sequences > %d", B, max_b);
   const int R = B * W, M7 = B * (W - 1);
   CK(cudaMemcpyAsync(d_anchor, a_anchor.data(), B * 4, cudaMemcpyHostToDevice, st));
@@ -818,15 +851,15 @@ void Drafter::draft(const int* slot, const int* pos, const int* bonus, int S, in
     const Lyr& L = Ls[l];
     dsk::k_rms<<<R, 256, 0, st>>>(h, L.in_ln, x, 0);
     lin(x, L.Wqkv, qkv, false, R, dsk::QKVW, D, q_qkv[l]);
-    dsk::k_qk<<<dim3(H + HKV, R), DH, 0, st>>>(qkv, L.qn, L.kn, Q, BK, d_bpos);
+    dsk::k_qk<<<dim3(H + HKV, gy(R)), DH, 0, st>>>(qkv, L.qn, L.kn, Q, BK, d_bpos);
     static const int attn2 = env_int("DRAFT_ATTN2", 1);
     if (attn2) dsk::k_attn2<<<dim3(HKV, B), 256, 0, st>>>(Q, BK, qkv, RK, RV, tag, d_bpos, d_bslot, ob, l, CAP, WINC);
-    else dsk::k_attn<<<dim3(HKV, R), 128, 0, st>>>(Q, BK, qkv, RK, RV, tag, d_bpos, d_bslot, ob, l, CAP, WINC);
+    else dsk::k_attn<<<dim3(HKV, gy(R)), 128, 0, st>>>(Q, BK, qkv, RK, RV, tag, d_bpos, d_bslot, ob, l, CAP, WINC);
     lin(ob, L.Wo, y, true, R, D, H * DH, q_o[l]);
     dsk::k_addf<<<cdiv(R * D, 256), 256, 0, st>>>(h, y, (size_t)R * D);
     dsk::k_rms<<<R, 256, 0, st>>>(h, L.post_ln, x, 0);
     lin(x, L.Wgu, gu, false, R, 2 * I, D, q_gu[l]);
-    dsk::k_silu<<<dim3(cdiv(I, 256), R), 256, 0, st>>>(gu, hh, I);
+    dsk::k_silu<<<dim3(cdiv(I, 256), gy(R)), 256, 0, st>>>(gu, hh, I);
     lin(hh, L.Wd, y, true, R, D, I, q_d[l]);
     dsk::k_addf<<<cdiv(R * D, 256), 256, 0, st>>>(h, y, (size_t)R * D);
   }

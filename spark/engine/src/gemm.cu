@@ -144,18 +144,45 @@ using Bf16GemmF = cutlass::gemm::device::Gemm<cutlass::bfloat16_t, cutlass::layo
                                               cutlass::gemm::GemmShape<128, 128, 32>, cutlass::gemm::GemmShape<64, 64, 32>,
                                               cutlass::gemm::GemmShape<16, 8, 16>>;
 
+// 2026-11-30: the same two GEMMs with an 8-wide threadblock swizzle (tile order only: same tiles, same bits). With the
+// identity order a wave walks all M tiles of one N column, so an A matrix larger than L2 (Inkling prefill chunks of 4,096+
+// rows) is re-read from DRAM for every N column: 8,192-row projections ran at ~27 TFLOPS vs ~70 at 2,048. Opt-in: GEMM_SWZ=1
+// (default 0 = the identity order every release so far has used).
+template <class Out>
+using Bf16GemmSwz = cutlass::gemm::device::Gemm<
+    cutlass::bfloat16_t, cutlass::layout::RowMajor, cutlass::bfloat16_t, cutlass::layout::ColumnMajor, Out,
+    cutlass::layout::RowMajor, float, cutlass::arch::OpClassTensorOp, cutlass::arch::Sm80,
+    cutlass::gemm::GemmShape<128, 128, 32>, cutlass::gemm::GemmShape<64, 64, 32>, cutlass::gemm::GemmShape<16, 8, 16>,
+    typename cutlass::gemm::device::DefaultGemmConfiguration<cutlass::arch::OpClassTensorOp, cutlass::arch::Sm80,
+                                                             cutlass::bfloat16_t, cutlass::bfloat16_t, Out,
+                                                             float>::EpilogueOutputOp,
+    cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<8>,
+    cutlass::gemm::device::DefaultGemmConfiguration<cutlass::arch::OpClassTensorOp, cutlass::arch::Sm80,
+                                                    cutlass::bfloat16_t, cutlass::bfloat16_t, Out, float>::kStages>;
+static bool gemm_swz() {
+  static const int v = [] { const char* e = getenv("GEMM_SWZ"); return e ? atoi(e) : 0; }();
+  return v != 0;
+}
+
 using T128 = Shape<_128, _128, _128>;
 
 }  // namespace
 
 static void* g_ws = nullptr;
 static size_t g_ws_bytes = 0;
+void launch_check(const char* where) {
+  static const bool on = [] { const char* e = getenv("INK_CHECK_LAUNCH"); return e && atoi(e) != 0; }();
+  if (!on) return;
+  const cudaError_t e = cudaGetLastError();
+  if (e != cudaSuccess) DIE("kernel launch error pending at %s: %s", where, cudaGetErrorString(e));
+}
 void gemm_init(size_t ws_bytes) {
   g_ws_bytes = ws_bytes;
   g_ws = dalloc<uint8_t>(ws_bytes);
 }
 
 void gemm_fp4(const Fp4Act& a, const Fp4W& w, bf16* D, const bf16* C, int M, cudaStream_t st) {
+  launch_check("gemm_fp4");
   float alpha = w.alpha_w / a.gin;  // dequant: (qa*sa/gin) * (qw*sw/gw)
   if (C)
     Fp4Gemm<T128, cutlass::bfloat16_t>::run(a.q, a.sf, w.q, w.sf, D, C, M, w.N, w.K, alpha, g_ws, g_ws_bytes, st);
@@ -164,6 +191,7 @@ void gemm_fp4(const Fp4Act& a, const Fp4W& w, bf16* D, const bf16* C, int M, cud
 }
 
 void gemm_fp8(const Fp8Act& a, const Fp8W& w, bf16* D, const bf16* C, int M, cudaStream_t st) {
+  launch_check("gemm_fp8");
   if (C)
     Fp8Gemm<T128, true>::run(a.q, a.scale, w.q, w.scale, D, C, M, w.N, w.K, g_ws, g_ws_bytes, st);
   else
@@ -171,7 +199,16 @@ void gemm_fp8(const Fp8Act& a, const Fp8W& w, bf16* D, const bf16* C, int M, cud
 }
 
 void gemm_bf16(const bf16* A, const bf16* W, bf16* D, int M, int N, int K, cudaStream_t st) {
+  launch_check("gemm_bf16");
   using E = cutlass::bfloat16_t;
+  if (gemm_swz()) {
+    using G = Bf16GemmSwz<cutlass::bfloat16_t>;
+    G g;
+    G::Arguments args({M, N, K}, {(E*)A, K}, {(E*)W, K}, {(E*)D, N}, {(E*)D, N}, {1.f, 0.f});
+    if (g.can_implement(args) != cutlass::Status::kSuccess) DIE("bf16 gemm can_implement M=%d N=%d K=%d", M, N, K);
+    if (g(args, nullptr, st) != cutlass::Status::kSuccess) DIE("bf16 gemm run");
+    return;
+  }
   Bf16Gemm g;
   Bf16Gemm::Arguments args({M, N, K}, {(E*)A, K}, {(E*)W, K}, {(E*)D, N}, {(E*)D, N}, {1.f, 0.f});
   if (g.can_implement(args) != cutlass::Status::kSuccess) DIE("bf16 gemm can_implement M=%d N=%d K=%d", M, N, K);
@@ -179,7 +216,16 @@ void gemm_bf16(const bf16* A, const bf16* W, bf16* D, int M, int N, int K, cudaS
 }
 
 void gemm_bf16_f32(const bf16* A, const bf16* W, float* D, int M, int N, int K, cudaStream_t st) {
+  launch_check("gemm_bf16_f32");
   using E = cutlass::bfloat16_t;
+  if (gemm_swz()) {
+    using G = Bf16GemmSwz<float>;
+    G g;
+    G::Arguments args({M, N, K}, {(E*)A, K}, {(E*)W, K}, {D, N}, {D, N}, {1.f, 0.f});
+    if (g.can_implement(args) != cutlass::Status::kSuccess) DIE("bf16->f32 gemm can_implement M=%d N=%d K=%d", M, N, K);
+    if (g(args, nullptr, st) != cutlass::Status::kSuccess) DIE("bf16->f32 gemm run");
+    return;
+  }
   Bf16GemmF g;
   Bf16GemmF::Arguments args({M, N, K}, {(E*)A, K}, {(E*)W, K}, {D, N}, {D, N}, {1.f, 0.f});
   if (g.can_implement(args) != cutlass::Status::kSuccess) DIE("bf16->f32 gemm can_implement M=%d N=%d K=%d", M, N, K);
@@ -317,10 +363,12 @@ int g_nsm = 0;
 using namespace fngemm;
 
 void gemm_mx8(const Mx8Act& a, const Mx8W& w, bf16* D, int M, cudaStream_t st) {
+  launch_check("gemm_mx8");
   Mx8Gemm<T128>::run(a.q, a.sf, w.q, w.sf, D, M, w.N, w.K, g_ws, g_ws_bytes, st);
 }
 
 void gemm_fp4_grouped(const MoeGemmArgs& a, cudaStream_t st) {
+  launch_check("gemm_fp4_grouped");
   using G = Fp4Grouped;
   if (g_grp.cap < a.E) {
     int c = a.E;

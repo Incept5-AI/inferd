@@ -193,3 +193,27 @@ Flash-Next with drafting, and any model in the fast preset, can differ from undr
 | `HC8_ROWS` | 256 | with `HC8=1`: steps of up to this many rows run the fp8 hyper-connection kernel in pieces of at most 128 rows, with no dequantising; not byte-identical above 128 rows (KL at the noise floor). `128` sends every step over 128 rows to `HC8_KEEP`'s copy, as 0.6.4 does |
 | `SKINNY_SUB` | 1 | the hyper-connection up projection adds its two K splits inside the block instead of through an fp32 partial buffer and a reduce kernel (byte-identical, about 5 ms off a 64-agent step); `0` = the two-kernel path |
 | `DRAFT_DEEP_N`, `DRAFT_WIDE_DEPTH` | 8, 2 (Qwen4; 4 for the other MTP models) | above `DRAFT_DEEP_N` decoders each sequence drafts at most `DRAFT_WIDE_DEPTH` tokens; up to it the draft chain adapts to its acceptance |
+| `SNAP_PAGE_EVICT` | 0 | experimental: when the KV pool runs out of pages, evict the snapshot that frees the most pages instead of the least recently used one |
+| `DRAFT_DF2` | unset | experimental, Inkling 2 Mini: a folder holding the `incoai/Inkling-2-Mini-DFlash2` draft model; drafting (`run.sh <port> 1`) then uses it instead of the checkpoint's own head. Needs `DRAFT_BLOCK=8`; `DF2_VMAP=<spark>/data/ink_dvocab.txt` gives it the 49k draft vocabulary (`DF2_VOCAB`), `DF2_GRAPH=0` turns its CUDA graph off. Building from source only: the tarball does not carry the vocabulary file |
+| `INK_ATTN_V2`, `INK_GATE_TILE`, `INK_SWQ`, `GEMM_SWZ` | 0 | experimental prefill kernels for Inkling 2 Mini (`GEMM_SWZ`: the bf16 GEMM tile order for every model). Written to give the same bits as the defaults; not part of the release gate yet |
+| `INK_ATTN_LO` | 1 | experimental, with `INK_ATTN_V2=1` under the fast preset: `0` rounds attention queries and probabilities to bf16 once (changes fast's numbers) |
+
+## Developing the Spark engine
+
+The sources are `spark/engine/src` (kernels and models), `spark/engine/tools` (servers, check tools, gate scripts) and
+`spark/tools` (Python: references, comparisons, served checks). There is no unit-test suite for the kernels:
+correctness is judged against a reference on the same weights, and a change that should not alter output is judged by
+bytes against the previous build.
+
+| Purpose | Tools |
+|---|---|
+| Reference logits (in the front end's image, on the GPU) | `tools/ref.py` (27B), `fnref.py` (Flash-Next), `q36ref.py`, `ink_ref.py`, `ds_ref.py`, `ds_mtp_ref.py`, `mtpref.py` |
+| Token sets | `tools/mktoks.py`, `fnmktoks.py`, `q36toks.py`, `ds_mktoks.py` |
+| Engine logits | `build/check check`, `fn_check check`, `q4_check check`, `q36_check`, `ink_check logits`, `ds_check` (each prints its usage) |
+| Comparison | `tools/compare.py`, `compare_stream.py`, `klpos.py`, `poscmp.py`, `fidcmp.py`, `ink_cmp.py`, `ds_compare.py` |
+| Gate scripts | `engine/tools/ink_gate.sh`, `ink_fastgate.sh`, `ds_gate.sh` (one box), `ds_mtp_gate.sh` (two boxes), `specab.sh` (Flash-Next drafting, offline) |
+| Served checks | `tools/sampling_test.py`, `vision_test.py`, `vision_ab.py`, `ds_served_smoke.py`, `ink_smoke.py`, `emb_api_test.py`, `emb_smoke.sh`, `emb_bench.py` |
+| Profiling | `tools/kernsum.sh` (per-kernel time from an nsys report), `ds_nsys_steps.py` |
+
+Two builds are equal when their outputs are: nvcc builds are not bit-reproducible, so compare logit dumps and served
+replies, never binaries. Run one model process at a time on a Spark (unified memory: an over-allocation hangs the box).

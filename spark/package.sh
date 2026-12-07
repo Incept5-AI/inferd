@@ -62,7 +62,8 @@ if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then dirty=$(git status 
   echo "nccl $(grep -E '^#define NCCL_(MAJOR|MINOR|PATCH) ' third_party/nccl/include/nccl.h | awk '{print $3}' | paste -sd. -)"
   echo "frontend_image vllm/vllm-openai:v0.32.0"
   echo "built_at $(date -u +%Y-%m-%dT%H:%M:%SZ)"
-  for b in $SERVERS; do echo "sha256 $b $(sha256sum < engine/build/$b | cut -d' ' -f1)"; done
+  # of the files as shipped: the NCCL-linked servers get their run path rewritten above, so the build tree's copies hash differently
+  for b in $SERVERS; do echo "sha256 $b $(sha256sum < $D/engine/build/$b | cut -d' ' -f1)"; done
 } > $D/BUILD-INFO
 
 # Self-containment: no sources, NCCL resolves from the tarball, nothing points back at this checkout

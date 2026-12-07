@@ -304,6 +304,9 @@ int main(int argc, char** argv) {
       if (sch.hold_wait)
         fprintf(stderr, "inferd: SNAP_HOLD_WAIT: %ld evictions spared a waiting request's resume point, %ld had to take one\n",
                 sch.stat_hold_spared, sch.stat_hold_broken);
+      if (sch.page_evict)
+        fprintf(stderr, "inferd: SNAP_PAGE_EVICT: %ld page evictions freed %ld pages (%ld freed none)\n", sch.stat_pe_evict,
+                sch.stat_pe_pages, sch.stat_pe_zero);
       if (sch.p_steps) {
         double k = 1000.0 / sch.p_steps;
         fprintf(stderr, "inferd: per step: %.1f ms = draft %.1f + host %.1f + gpu wait %.1f + other %.1f; %.1f rows (%.1f verify), %.2f verify rows/seq\n",

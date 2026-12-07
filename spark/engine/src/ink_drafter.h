@@ -34,9 +34,11 @@ struct InkDepth {
 };
 
 struct DsW8 { uint8_t* q = nullptr; float* s = nullptr; };
+struct InkDF2;  // ink_dflash2.h: DRAFT_DF2=<dir> proposes with incoai/Inkling-2-Mini-DFlash2 instead of DSpark
 
 struct Drafter {
   int block = 8, max_ctx = 2048;
+  InkDF2* df2 = nullptr;  // DRAFT_DF2 (2026-11-29): the DFlash2 draft model; null = the checkpoint's DSpark head
   std::vector<int> nd;  // drafts proposed per sequence by the last draft()
   void load(const std::string& dir, InkModel& target, int max_seqs, int max_ctx_rows);
   void copy_slot(int src, int dst);  // rings, tags and Markov ring of a slot (incl. snapshot slots)

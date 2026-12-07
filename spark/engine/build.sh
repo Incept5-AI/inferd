@@ -69,11 +69,11 @@ for t in $targets; do
     fn_inferd) OS=""; for f in $FNSRC src/sampler.cu tools/server.cu; do OS="$OS $(objf $f | tail -1)"; done
            nvcc $NVFLAGS $GEMM $OS -o build/fn_inferd -lcuda -lpthread $FNLINK ;;
     ink_inferd) OS=""; mkdir -p build/inkobj  # Inkling 2 Mini server (-DINK; the development notes)
-           for f in src/ink_kernels.cu src/ink_model.cu src/ink_drafter.cu src/sampler.cu tools/server.cu; do o=build/inkobj/$(basename ${f%.*}).o
+           for f in src/ink_kernels.cu src/ink_model.cu src/ink_drafter.cu src/ink_dflash2.cu src/sampler.cu tools/server.cu; do o=build/inkobj/$(basename ${f%.*}).o
              if [ ! -f $o ] || [ $f -nt $o ] || [ -n "$(find src -name '*.h' -newer $o | head -1)" ]; then echo "nvcc -DINK $f"; nvcc $NVFLAGS -DINK -c $f -o $o; fi
              OS="$OS $o"; done
            nvcc $NVFLAGS $GEMM $OS $(vck) -o build/ink_inferd -lcuda -lpthread ;;
-    ink_check) OS=""; for f in src/ink_kernels.cu src/ink_model.cu src/ink_drafter.cu tools/ink_check.cu; do OS="$OS $(obj $f | tail -1)"; done
+    ink_check) OS=""; for f in src/ink_kernels.cu src/ink_model.cu src/ink_drafter.cu src/ink_dflash2.cu tools/ink_check.cu; do OS="$OS $(obj $f | tail -1)"; done
            nvcc $NVFLAGS $GEMM $OS $(vck) -o build/ink_check -lcuda -lpthread ;;  # Inkling 2 Mini
     q36_*) mkdir -p build/q36obj  # Qwen3.6-35B-A3B (-DQ36; the development notes): q36_check q36_inferd
            # kernels.cu without FMA contraction: the GDN recurrence's fold of a verify's accepted rows then rounds exactly
