@@ -134,6 +134,9 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
       }
     }
     moe_dedup = knob::i(KN::MOE_DEDUP);
+    // Flash-Next / Qwen4 targets (2026-12-06): every step the four-launch path takes (up to MOE_V2 rows) folds the
+    // routing into gate/up, as one-row steps did; the other Qwen MoE targets keep it for one row (not measured there)
+    moe_fold = knob::i(KN::MOE_FOLD, cfg.qwen4 ? 8 : 1);
     moe_dn_hb = knob::i(KN::MOE_DN_HB);
     fn_split_row = knob::i(KN::FN_SPLIT_ROW);
     fn_mpp_min = knob::i(KN::FN_MPP_MIN);
@@ -975,6 +978,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   BufRef moe_planu, moe_actu, moe_doutu;  // ROW_INV unique-expert MoE: plan (CSR), gate/up act, down partials
   BufRef moe_act2;  // [8, topk + 1, moe_inter]
   int moe_dedup = 1, moe_stats = 0;
+  int moe_fold = 1;  // MOE_FOLD: steps of up to this many rows take moe_gu2f (routing folded in, no plan launch)
   size_t moe_plan_bytes() const { return (size_t)(1 + 8 * cfg.topk * 9) * 4; }
   // MOE_STATS: unique routed experts of layer li in the last step that took the four-launch path
   int moe_uniq(int li) const { return moe_stats ? moe_plan_buf.at(moe_plan_bytes() * li).ptr<int>()[0] : 0; }

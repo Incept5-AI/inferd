@@ -158,10 +158,9 @@ inline void Qwen35::encode_moe(Enc& e, const Layer& ly, int T) {
     const int xd = ly.down.flipped ? (ly.down.bits == 4 ? 8 : 0x80) : 0;
     struct { int E, k, stride, T, dedup; } pa{cfg.experts, k, ly.router.N, T, moe_dedup};
     const BufRef plan = moe_stats ? moe_plan_buf.at(moe_plan_bytes() * std::clamp((int)(&ly - L.data()), 0, cfg.layers)) : moe_plan_buf;
-    // MOE_FOLD (fn-decode): one row, the routing folded into gate/up (moe_gu2f): no plan launch
+    // MOE_FOLD (fn-decode): steps of up to MOE_FOLD rows, the routing folded into gate/up (moe_gu2f): no plan launch
     static const int rps0 = knob::i(KN::MOE_RPS);
-    static const bool fold_on = knob::i(KN::MOE_FOLD) != 0;
-    const bool fold = fold_on && !moe_stats && T == 1 && (rps0 == 1 || rps0 == 2 || rps0 == 4) && ly.egu.bits == 4 &&
+    const bool fold = T <= moe_fold && !moe_stats && (rps0 == 1 || rps0 == 2 || rps0 == 4) && ly.egu.bits == 4 &&
                       cfg.moe_inter % (8 * rps0) == 0 && cfg.experts <= 512 && k <= 16;
     if (!fold) {
       static const bool rk = knob::i(KN::MOE_PLAN_RANK) != 0 && cfg.experts <= 512;
@@ -181,7 +180,7 @@ inline void Qwen35::encode_moe(Enc& e, const Layer& ly, int T) {
         return lin.named(nm);
       })).buf(0, xn).buf(1, rlog).buf(2, ly.egu.wq).buf(3, ly.egu.s).buf(4, ly.egu.b).buf(5, ly.gate_up.wq)
           .buf(6, ly.gate_up.s).buf(7, ly.gate_up.b).buf(8, moe_act2).args(9, fa).buf(10, ridx).buf(11, rw).buf(12, rsg);
-      if (on("mgu")) e.groups(S3(cfg.moe_inter / (8 * rps), k + 1), S3(256));
+      if (on("mgu")) e.groups(S3(cfg.moe_inter / (8 * rps), k + 1, T), S3(256));
     } else {
     const int gt = T <= 1 ? 1 : T <= 2 ? 2 : T <= 4 ? 4 : 8;
     e.k(lin.pso(gur ? 27 : 23, {ly.egu.bits, ly.gate_up.bits, gur ? rps : gt}, [&] {
