@@ -13,6 +13,18 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 
 ## [Unreleased]
 
+### Added
+- DGX Spark, experimental and off by default (docs/SPARK.md, Settings): the Inkling 2 Mini DFlash2 draft model
+  (`DRAFT_DF2`), Inkling prefill kernels (`INK_ATTN_V2`, `INK_GATE_TILE`, `INK_SWQ`, `INK_ATTN_LO`), a swizzled tile
+  order for the bf16 GEMMs (`GEMM_SWZ`) and page-aware snapshot eviction (`SNAP_PAGE_EVICT`). Default starts run the
+  0.7.2 code paths.
+- DGX Spark: the engine's gate, reference and comparison tools are in the repository (`spark/engine/tools/*.sh`,
+  `spark/tools/`; docs/SPARK.md, "Developing the Spark engine").
+
+### Fixed
+- DGX Spark, Inkling 2 Mini: a kernel launch whose row count exceeded the grid limit (65,535; reached with `PREFILL_CHUNK=8192`
+  in the fast preset) failed silently. Such launches now either fit or stop with a message.
+
 ## [0.7.2] - 2026-12-07
 
 DeepSeek V4.1 Flash on two DGX Sparks drafts with its own DSpark head and keeps prompt snapshots on disk, with
