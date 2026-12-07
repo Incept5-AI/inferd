@@ -1303,6 +1303,143 @@ kernel void qsa_select_mem(device const float* scf [[buffer(0)]], device const i
   }
 }
 
+// Two-step selection for rows past 8,192 groups (32,768 tokens at ratio 4) when a step has few sparse rows
+// (QSA_SEL_TWO, 32 by default), and for any number of rows past 32,768 groups (where qsa_select_mem would run):
+// qsa_select<V> and qsa_select_mem give each row one threadgroup, so a one-stream step runs its selection on 1-3 GPU
+// cores. qsa_select_chunk splits each row into chunks of QSA_CHUNK groups, one
+// threadgroup a chunk, and keeps each chunk's top K (value and group index, ascending); qsa_select_merge runs the same
+// search over a row's candidates (at most K a chunk) and writes their group indices to sel[t]. Exact: a chunk's K-th
+// largest is at most the row's K-th largest, so every group above the row's threshold is in its chunk's top K, and a
+// chunk keeps its lowest-indexed ties, which are the ones the row takes. Same selections as qsa_select<V> and
+// qsa_select_mem, bit for bit (7 Dec 2026: 1-128 rows, 10,000-62,500 groups, and logits byte-identical at 143k and
+// 199k tokens). One stream, 3 rows at 200k tokens: 143 -> 41 us a layer.
+constant constexpr int QSA_CHUNK = 8192;  // groups a chunk (host: kQsaChunk in src/qwen35.h)
+
+// The search of qsa_select<V> over any list of n scores: S gives ok(j) (slot j holds a score), val(j) (its bits) and
+// put(o, j, x) (write the o-th selected slot). Validity is kept in a register bitmask, so VPT is at most 32.
+struct QsaChunkSrc {  // one chunk of a row's scores; writes each pick's value and group index
+  device const uint* u;
+  int c0, n;
+  device uint* ov;
+  device int* oi;
+  bool ok(int) const { return true; }
+  uint val(int j) const { return u[j]; }
+  void put(uint o, int j, uint x) const { ov[o] = x; oi[o] = c0 + j; }
+};
+struct QsaMergeSrc {  // a row's chunk candidates: K slots a chunk, the first cn[chunk] of them filled
+  device const uint* uv;
+  device const int* ui;
+  device const int* cn;
+  int K, n;
+  device int* out;
+  bool ok(int j) const { return j % K < cn[j / K]; }
+  uint val(int j) const { return uv[j]; }
+  void put(uint o, int j, uint) const { out[o] = ui[j]; }
+};
+template <int VPT, typename S>
+inline void qsa_topk_list(thread const S& s, uint K, uint tid, uint sg, uint lane, threadgroup uint (*red)[32],
+                          threadgroup uint* wg, threadgroup uint* we) {
+  constexpr int NT = 1024;
+  uint par = 0;
+  const int nb = s.n, vpt = min((nb + NT - 1) / NT, VPT);
+  ushort v[VPT];  // coarse keys (score bits >> 15)
+  uint vm = 0;    // bit i: slot tid + i * NT holds a score
+#pragma unroll
+  for (int i = 0; i < VPT; i++) {
+    const int j = (int)tid + i * NT;
+    const bool ok = i < vpt && j < nb && s.ok(j);
+    v[i] = ok ? ushort(s.val(j) >> 15) : ushort(0);
+    vm |= ok ? 1u << i : 0u;
+  }
+  uint c = 0;
+  for (int bit = 15; bit >= 0; bit--) {
+    const uint cand = c | (1u << bit);
+    uint n = 0;
+#pragma unroll
+    for (int i = 0; i < VPT; i++) n += ((vm >> i) & 1u) && v[i] >= cand;
+    if (qsa_block_sum(n, red, par, sg, lane) >= K) c = cand;
+  }
+  uint above = 0;
+#pragma unroll
+  for (int i = 0; i < VPT; i++) above += ((vm >> i) & 1u) && v[i] > c;
+  const uint need = K - qsa_block_sum(above, red, par, sg, lane);
+  uint thr = c << 15;
+  for (int bit = 14; bit >= 0; bit--) {
+    const uint cand = thr | (1u << bit);
+    uint n = 0;
+#pragma unroll
+    for (int i = 0; i < VPT; i++)
+      if (((vm >> i) & 1u) && v[i] == c) n += s.val(tid + i * NT) >= cand;
+    if (qsa_block_sum(n, red, par, sg, lane) >= need) thr = cand;
+  }
+  uint gt = 0;
+#pragma unroll
+  for (int i = 0; i < VPT; i++)
+    if ((vm >> i) & 1u) gt += v[i] > c || (v[i] == c && s.val(tid + i * NT) > thr);
+  const uint keq = K - qsa_block_sum(gt, red, par, sg, lane);
+  const int C = (nb + NT - 1) / NT, j0 = min(nb, (int)tid * C), j1 = min(nb, j0 + C);
+  uint ng = 0, ne = 0;
+  for (int j = j0; j < j1; j++) {
+    if (!s.ok(j)) continue;
+    const uint x = s.val(j);
+    ng += x > thr;
+    ne += x == thr;
+  }
+  const uint gb = simd_prefix_exclusive_sum(ng), eb = simd_prefix_exclusive_sum(ne);
+  if (lane == 31) { wg[sg] = gb + ng; we[sg] = eb + ne; }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  uint gbefore = gb, ebefore = eb;
+  for (uint k = 0; k < sg; k++) { gbefore += wg[k]; ebefore += we[k]; }
+  uint o = gbefore + min(ebefore, keq), etake = ebefore >= keq ? 0 : min(ne, keq - ebefore);
+  for (int j = j0; j < j1; j++) {
+    if (!s.ok(j)) continue;
+    const uint x = s.val(j);
+    if (x > thr) s.put(o++, j, x);
+    else if (x == thr && etake) { s.put(o++, j, x); etake--; }
+  }
+}
+// grid (chunks P = ceil(nsc / QSA_CHUNK), rows in this group), 1024 threads. cv / ci: [rows][P][K]; cn: [rows][P].
+kernel void qsa_select_chunk(device const float* scf [[buffer(0)]], device const int* rows [[buffer(1)]],
+                             device const int* pos [[buffer(2)]], device uint* cv [[buffer(3)]],
+                             constant QsaSelArgs& p [[buffer(4)]], device int* ci [[buffer(5)]],
+                             device int* cn [[buffer(6)]], uint2 tg [[threadgroup_position_in_grid]],
+                             uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+                             uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup uint red[2][32], wg[32], we[32];
+  const int ch = tg.x, y = tg.y, t = rows[p.row0 + y], P = (p.nsc + QSA_CHUNK - 1) / QSA_CHUNK;
+  const int c0 = ch * QSA_CHUNK, n = clamp((pos[t] + 1) / p.ratio - c0, 0, QSA_CHUNK);
+  device const uint* u = (device const uint*)(scf + (size_t)y * p.nsc) + c0;
+  const size_t at = ((size_t)y * P + ch) * p.K;
+  if (n <= p.K) {  // the whole chunk (a row's last one, or past the row's end: none)
+    for (int j = tid; j < n; j += 1024) { cv[at + j] = u[j]; ci[at + j] = c0 + j; }
+    if (tid == 0) cn[y * P + ch] = n;
+    return;
+  }
+  if (tid == 0) cn[y * P + ch] = p.K;
+  const QsaChunkSrc s{u, c0, n, cv + at, ci + at};
+  qsa_topk_list<QSA_CHUNK / 1024>(s, p.K, tid, sg, lane, red, wg, we);
+}
+// grid (rows in this group), 1024 threads. V: register slots a thread, covering ceil(P * K / 1024).
+template <int V>
+kernel void qsa_select_merge(device const uint* cv [[buffer(0)]], device const int* rows [[buffer(1)]],
+                             device const int* pos [[buffer(2)]], device int* sel [[buffer(3)]],
+                             constant QsaSelArgs& p [[buffer(4)]], device const int* ci [[buffer(5)]],
+                             device const int* cn [[buffer(6)]], uint tg [[threadgroup_position_in_grid]],
+                             uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+                             uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup uint red[2][32], wg[32], we[32];
+  const int y = tg, t = rows[p.row0 + y], P = (p.nsc + QSA_CHUNK - 1) / QSA_CHUNK;
+  const int nch = ((pos[t] + 1) / p.ratio + QSA_CHUNK - 1) / QSA_CHUNK;
+  const size_t at = (size_t)y * P * p.K;
+  const QsaMergeSrc s{cv + at, ci + at, cn + y * P, p.K, nch * p.K, sel + (size_t)t * p.K};
+  qsa_topk_list<V>(s, p.K, tid, sg, lane, red, wg, we);
+}
+#define QSA_MERGE(V)                                                                                            \
+  template [[host_name("qsa_select_merge_v" #V)]] kernel void qsa_select_merge<V>(device const uint*,            \
+      device const int*, device const int*, device int*, constant QsaSelArgs&, device const int*, device const int*, \
+      uint, uint, uint, uint);
+QSA_MERGE(2) QSA_MERGE(4) QSA_MERGE(8) QSA_MERGE(16)
+
 // Sparse attention of rows[y] over its selected groups (sel[t]) plus its incomplete tail: attn_gqa_row with the
 // positions taken from the selection list (ascending: K groups of `ratio` consecutive tokens, then the tail), split
 // p.splits ways over that list. Writes the same partials as attn_gqa_row (attn_combine merges them).

@@ -35,6 +35,16 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
   -> 23.78. Flash-Next, one stream, 3 rows at 200k: 20.30 -> 18.46. Shorter contexts are unchanged. Served
   (Qwen4-35B-A3B, `MTP_K=2 COPY_SAMPLED=1 COPY_K=15`, `conc.py --mode followup`, temperature 0.7): one agent at 150k
   170 -> 195 tok/s, two agents 254 -> 282. `QSA_SEL_VMAX=64` restores the old rule (docs/EXPERIMENTS.md §3, A18).
+- Mac, Flash-Next and Qwen4-35B-A3B, bit-identical speedup (replies unchanged): steps with up to 32 sparse rows
+  past 8,192 groups (32,768 tokens), and steps with any number of rows past 32,768 groups (131,072 tokens), run a
+  two-step top-k selection. `qsa_select_chunk` keeps each 8,192-group
+  chunk's top K, one threadgroup a chunk, and `qsa_select_merge_v*` selects from those candidates. Before, one
+  threadgroup did a whole row. Same selections as `qsa_select_v32` / `qsa_select_mem`. Qwen4-35B-A3B, one stream,
+  1-row step: 40k 8.16 -> 7.89 ms, 200k 9.03 -> 7.97, 250k 9.70 -> 8.06; 3-row step at 200k 11.48 -> 10.55; eight
+  streams x 3 at 200k 23.85 -> 22.70. Flash-Next, one stream, 3 rows at 200k: 18.50 -> 17.52. Served greedy
+  (`MTP_K=2 COPY_SAMPLED=1 COPY_K=15`, `conc.py --mode followup`): one agent at 150k 199 -> 219 tok/s, two agents
+  at 200k 283 -> 306. 2,048-token prompt chunk at 200k 396 -> 377 ms, 250k 447 -> 411; 16 streams x 3 at 200k
+  32.10 -> 31.32. `QSA_SEL_TWO=0` turns it off (docs/EXPERIMENTS.md §3, A19).
 
 ### Fixed
 - DGX Spark, Inkling 2 Mini: a kernel launch whose row count exceeded the grid limit (65,535; reached with `PREFILL_CHUNK=8192`

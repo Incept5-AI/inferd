@@ -475,6 +475,16 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
       qsa_sc_bytes = std::min((size_t)knob::strict(KN::QSA_SC_MB) << 20, (size_t)B * maxnb * 4);  // bounded (R03)
       qsa_sc_bytes = std::max(qsa_sc_bytes, maxnb * 4);
       qsa_sc = g.alloc(qsa_sc_bytes);
+      // two-step selection: each chunk's top K values and group indices, and their counts. QSA_SEL_TWO rows at the
+      // longest context, and at least 4,096 chunks (16 MiB; long prefill row groups go in several dispatch pairs)
+      qsa_two_rows = std::min(B, (int)knob::strict(KN::QSA_SEL_TWO));
+      if (qsa_two_rows) {
+        const size_t P = (maxnb + kQsaChunk - 1) / kQsaChunk, n = std::max((size_t)qsa_two_rows * P, (size_t)4096);
+        qsa_two_slots = (int)n;
+        qsa_cv = g.alloc(n * cfg.qsa_topk * 4);
+        qsa_ci = g.alloc(n * cfg.qsa_topk * 4);
+        qsa_cn = g.alloc(n * 4);
+      }
       qsa_gmax = knob::i(KN::QSA_GATHER) && fn_mpp ? std::min(B, knob::i(KN::QSA_GATHER_MAX)) : 0;
       if (qsa_gmax) {
         qsa_P = (cfg.qsa_dense_end() + KV_BLOCK - 1) / KV_BLOCK;
@@ -655,6 +665,9 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   int qsa_nsp = 0, qsa_maxnb = 0;  // this step's sparse rows and their most complete groups
   int qsa_maxn = 0;  // the most rows any sequence with sparse rows has in this step (> 8: a prefill chunk)
   size_t qsa_sc_bytes = 0;
+  BufRef qsa_cv, qsa_ci, qsa_cn;  // two-step selection: chunk candidates (values, group indices) and counts
+  int qsa_two_rows = 0, qsa_two_slots = 0;  // QSA_SEL_TWO at load (at most B); chunks the buffers hold
+  static constexpr int kQsaChunk = 8192;  // groups a chunk: QSA_CHUNK in kernels/model/qwen4.metal
   // Gathered path (QSA_GATHER, default on with fn_mpp): steps of at most qsa_gmax sparse rows copy each row's selected
   // K/V into a contiguous pool (qsa_gk / qsa_gv, P pages per row) and run attn_fn on it; more rows (prefill) use
   // attn_qsa. qsa_g*: per-row virtual batch (pos, flag indexed by the real row; start / len per sparse row).
