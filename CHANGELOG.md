@@ -45,6 +45,14 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
   not byte-identical where a step has 9-15 rows (other kernels, bf16 rounding); against the mlx reference at every
   position of 15 prompts the two paths are equally close (docs/EXPERIMENTS.md §6, P29). `MOE_V2=8` restores the old
   path.
+- Mac, Qwen4-35B-A3B: on GPUs with neural accelerators the server now runs the Gated DeltaNet recurrence of steps of
+  128 rows or more (prompt chunks) on `gdn_pipe`, the pipelined kernel `FN_GDN_PIPE=1` already offered (new value
+  `FN_GDN_PIPE=2`, threshold `FN_GDN_PIPE_MIN`). Prefill output bits change; `FN_GDN_PIPE=0` keeps `gdn_step_r`, and
+  the test tools keep 0. Decode and verify steps keep `gdn_step_r`. Served, fresh prompts: 34k tokens 4.47 -> 4.13-4.22 s,
+  87k 12.24 -> 11.37 s, 188k 31.0 -> 29.06 s. Teacher-forced NLL after a 90k-199k prefill +0.0015 / -0.0004 / -0.0003,
+  argmax agreement with `main` 93-98% (docs/EXPERIMENTS.md §3, A22). Flash-Next, and `FN_GDN_PIPE` unset or 1 in the
+  test tools, are byte-identical. With `FN_GDN_PIPE` on and `MID_SNAP=2`, a snapshot's armed rows now take the same
+  kernel as the rest of their step (they always took `gdn_step_r`).
 
 ### Added
 - DGX Spark, experimental and off by default (docs/SPARK.md, Settings): the Inkling 2 Mini DFlash2 draft model

@@ -150,6 +150,29 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     fn_gdn_pf = knob::i(KN::FN_GDN_PF);
     fn_gdn_r = knob::i(KN::FN_GDN_R);
     fn_gdn_pipe = knob::i(KN::FN_GDN_PIPE);
+    fn_gdn_pipe_min = knob::i(KN::FN_GDN_PIPE_MIN);
+    // FN_GDN_PIPE auto (Qwen4-35B-A3B): in the server, unset FN_GDN_PIPE = 2 on NAX GPUs, so prompt-chunk steps of
+    // >= FN_GDN_PIPE_MIN rows run the recurrence on gdn_pipe (2,048-row chunks 3-6% faster at 40k-200k context; at
+    // 3-64 rows gdn_step_r is as fast or faster, so decode and verify steps keep it). An explicit value (environment
+    // or preset) wins; the test tools keep 0 (their stored references). Prefill output bits depend on it.
+    // Qwen4-35B-A3B by shape (8 query heads per KV head; Flash-Next has 12), so a conversion that keeps the qwen4_exp
+    // layout (model_type qwen4_exp, qwen4_moe false) qualifies too.
+    const bool q4_35b = cfg.qwen4 && cfg.hq == 8 * cfg.hkv;
+    if (q4_35b && !knob::set(KN::FN_GDN_PIPE) && knob::is_server()) {
+      fn_gdn_pipe = g.nax ? 2 : 0;
+      knob::note(KN::FN_GDN_PIPE, fn_gdn_pipe, true);
+    }
+    if (q4_35b && knob::is_server()) {
+      static bool said_pipe = false;
+      if (!said_pipe) {
+        said_pipe = true;
+        char rows[48] = "";
+        if (fn_gdn_pipe == 2) snprintf(rows, sizeof rows, " for steps of >= %d rows", fn_gdn_pipe_min);
+        fprintf(stderr, "inferd: FN_GDN_PIPE=%d (%s): GDN prefill recurrence on %s%s; prefill output bits depend on it\n",
+                fn_gdn_pipe, knob::set(KN::FN_GDN_PIPE) ? "set explicitly" : g.nax ? "auto: NAX GPU" : "auto: no NAX",
+                fn_gdn_pipe ? "gdn_pipe" : "gdn_step_r", rows);
+      }
+    }
     fn_router_gemm = knob::i(KN::FN_ROUTER_GEMM);
     fn_gqmm_bm = knob::i(KN::FN_GQMM_BM);
     fn_qsa_splits = knob::i(KN::FN_QSA_SPLITS);
@@ -178,7 +201,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   // Flash-Next prefill (2026-11-02 night): GDN conv / recurrence kernels for steps of >= fn_gdn_pf rows (fn_gdn_r
   // value rows per simdgroup); the router as a bf16 GEMM for steps of >= fn_router_gemm rows. 0 turns each off.
   int fn_gdn_pf = 16, fn_gdn_r = 4, fn_router_gemm = 64;
-  int fn_gdn_pipe = 0;  // FN_GDN_PIPE
+  int fn_gdn_pipe = 0, fn_gdn_pipe_min = 128;  // FN_GDN_PIPE (2: steps of >= FN_GDN_PIPE_MIN rows), FN_GDN_PIPE_MIN
   // GDN_PF_ALL (engine-pf 2026-11-02): the Flash-Next prefill GDN kernels (conv per (channel, row), recurrence with
   // FN_GDN_R value rows per simdgroup; same arithmetic, bit-identical) for every GDN model, not just Flash-Next.
   int gdn_pf_all = knob::i(KN::GDN_PF_ALL);
