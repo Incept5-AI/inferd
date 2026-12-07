@@ -32,7 +32,7 @@ say so.
 
 **Not in any preset** (opt-in by name, with a stated cost): load-time quantisation (`--quant a8|a4`, see
 [LOADING.md](LOADING.md)), 4-bit KV (`KV4=1`), int8 activations (`W4A8=1`), the Neural Engine prefill split
-(`INFERD_PRESET=ane`, experimental). `engine/docs/KNOBS.md` lists every setting, its default under each preset and
+(`INFERD_PRESET=ane`, experimental). `backends/metal/docs/KNOBS.md` lists every setting, its default under each preset and
 whether it can change output bits.
 
 **Drafting and exactness, per model.** Drafts are always verified by the target model, so drafting never changes

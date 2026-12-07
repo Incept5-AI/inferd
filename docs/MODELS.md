@@ -1,8 +1,8 @@
 # Supported models
 
 inferd serves one model per server process, with an OpenAI-compatible API in front of it. Two engines share the
-front end and the API: the **Mac engine** (Metal, Apple Silicon) in `engine/` and the **Spark engine** (CUDA, NVIDIA
-DGX Spark / GB10) in `spark/`.
+front end and the API: the **Mac engine** (Metal, Apple Silicon) in `backends/metal/` and the **Spark engine** (CUDA, NVIDIA
+DGX Spark / GB10) in `backends/cuda/`.
 
 
 ## Mac (Apple Silicon)

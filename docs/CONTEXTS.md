@@ -1,6 +1,6 @@
 # Agent contexts and sessions
 
-> **Status: implemented** (merged 2 Nov 2026, `engine/src/core/scheduler.h`, `tools/server.mm`, `frontend/serve.py`).
+> **Status: implemented** (merged 2 Nov 2026, `backends/metal/src/core/scheduler.h`, `tools/server.mm`, `frontend/serve.py`).
 
 inferd's prefix cache works implicitly: any prompt that shares a prefix with an earlier one resumes from the deepest
 cached snapshot (docs/ARCHITECTURE.md, section 11). That is enough for an agent's own follow-up turns, but it does
@@ -123,7 +123,7 @@ first event came `INFERD_STALL_LOG` seconds (default 10, 0 off) or more after ac
 ## Where it pays
 
 Measured with [bench/agents_scenarios.py](../bench/agents_scenarios.py) (raw results and build states:
-[results/agent-scenarios/](../results/agent-scenarios/)), Qwen3.8-27B 4-bit + DFlash2, inferd deliberately short of
+[results/agent-scenarios/](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/agent-scenarios/)), Qwen3.8-27B 4-bit + DFlash2, inferd deliberately short of
 memory (Mac mini M5 Pro: 4 GiB KV, ~129k tokens; Mac mini M6: 2.4 GiB, ~78k). "before" is the build without this API
 (implicit prefix cache, SSD tier on); TTFT in seconds.
 
@@ -163,7 +163,7 @@ wrong record.
 
 ## Engine protocol (for other front ends)
 
-On inferd's Unix socket (JSON lines, `engine/tools/server.mm`):
+On inferd's Unix socket (JSON lines, `backends/metal/tools/server.mm`):
 
 - `{"op":"gen", ..., "ctx":"<name>", "pin":1, "ssd":1}`: compute the tokens as a context (whole blocks), register it
   under the name, pin it, write it to SSD. Done event: `{"id":N,"done":"stop","p":P,"c":0,"cached":K,"ctx":{"name",

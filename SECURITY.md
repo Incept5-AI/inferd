@@ -36,7 +36,7 @@ our own reviews are fixed in public and listed in the changelog (for example 0.3
 
 ## Scope
 
-In scope: the engine (`engine/`, `spark/`), the HTTP front end (`engine/frontend/`), `install.sh`, `run.sh` and the
+In scope: the engine (`backends/metal/`, `backends/cuda/`), the HTTP front end (`backends/metal/frontend/`), `install.sh`, `run.sh` and the
 release tarballs. Out of scope: the models themselves (their outputs, jailbreaks, prompt injection against a model),
 third-party code we vendor (report it upstream; tell us too if inferd is affected), and attacks that need the trust
 model below to be broken first (for example, a local process that already has access to the port when no key is set).

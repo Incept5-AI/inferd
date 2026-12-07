@@ -1,7 +1,7 @@
 # inferd roadmap
 
 This is what could still be improved, as of 2026-11-01 (release 0.1.1). Each item gives the evidence, with the
-study-log section title in quotes or a file in [`results/`](../results), the expected payoff, and a
+study-log section title in quotes or a file in [`results/`](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results), the expected payoff, and a
 rough difficulty.
 
 - **P0:** a correctness or robustness problem, or a gap that blocks the main use case (agent fleets on Qwen3.8-27B).
@@ -49,7 +49,7 @@ level on a fresh server and behind after a long uptime.
 - **F03** the speculative scratch is allocated before the KV pool is auto-sized, and auto sizing keeps 12% of the
   budget free above 64 GiB (1.5 GiB on small machines, as before).
 - **F10** if `inferd` dies, open requests end with an error and new ones get HTTP 503; `/health` returns 503.
-- Per-agent `max_context` and `priority` (engine/README.md).
+- Per-agent `max_context` and `priority` (backends/metal/README.md).
 
 Second pass (same evening; Studio GPU verification pending at push time): R01 pending snapshots can't be evicted or
 spilled before their GPU copy; R02 exact context limit and bounded verify width; R03 free-stack compaction; R04 engine
@@ -78,7 +78,7 @@ concurrency (E02), `ref_logits.py` and `persist_test.sh` should fail on mismatch
 ### P0-3. Tool calls and structured output in the OpenAI API
 - **Status (1 Nov 2026): tool calls done.** `serve.py` parses the Qwen `<tool_call>` markup into
   `message.tool_calls` and streaming `delta.tool_calls` (incremental argument deltas since 0.5.3, issue #12; `finish_reason: "tool_calls"`), converts
-  earlier calls' JSON-string arguments back for the template, and has a unit test (`engine/frontend/test_tools.py`).
+  earlier calls' JSON-string arguments back for the template, and has a unit test (`backends/metal/frontend/test_tools.py`).
   Used by [examples/tools-web-search](../examples/tools-web-search/) and [examples/tools-shell](../examples/tools-shell/).
 - **Structured output, phase 1 (2 Nov 2026):** `response_format` `json_object` / `json_schema` with schema validation and up to 2 retries (`frontend/structured.py`, HTTP 422 `json_validation_failed` when every attempt fails); 20/20 valid on the first attempt in the live set. Phase 2 (2 Nov 2026): `strict: true` is constrained decoding for a documented subset of JSON Schema (`src/grammar.h`), followed by the same schema validation; unsupported or over-budget schemas get HTTP 400. Greedy stays speculative (block tokens checked on the host, a rejected one replaced by its row's masked argmax); sampled strict requests are not speculated once the grammar is active (host sampler, frequency-tested). Strict live set: 20/20 first attempt, n = 20 schemas x 2 modes. Keyword table: [examples/structured-output](../examples/structured-output/#the-supported-subset).
 - **Still open:** user `stop` strings, and `temperature` defaults to 0.7 when absent.
@@ -274,7 +274,7 @@ measured faster single-stream), fewer dispatches (a decode step is ~1,250 dispat
   **Difficulty:** M.
 
 ### P2-4. Speculative sampling: lift the top-k ≤ 16 cap
-- **Evidence:** `engine/README.md` and "0.1.1". The sampled path uses the GPU top-16 per verify row. Since 2026-11-04
+- **Evidence:** `backends/metal/README.md` and "0.1.1". The sampled path uses the GPU top-16 per verify row. Since 2026-11-04
   (Codex review R03) requests it cannot draw exactly (top-k 0 or > 16) decode one token per step on the host sampler
   instead of being truncated silently, so the default request (temperature 0.7, top-k 0) is no longer speculated.
   Lifting the cap means a full-vocabulary softmax (log-sum-exp per verify row) and a full-vocabulary resample on the
@@ -286,7 +286,7 @@ measured faster single-stream), fewer dispatches (a decode step is ~1,250 dispat
 
 ### P2-6. Packaging and release
 - **Evidence:**
-  - `engine/run.sh` hard-codes a venv path (`~/.venvs/mlxvlm`), a model path on the original machine's external volume, and `~/inference/logs`.
+  - `backends/metal/run.sh` hard-codes a venv path (`~/.venvs/mlxvlm`), a model path on the original machine's external volume, and `~/inference/logs`.
   - The engine socket lives at `/tmp/inferd-<port>.sock`.
   - `bench/` scripts carry machine-specific paths.
   - `build.sh` prints two `-Wformat` warnings (`scheduler.h`).
@@ -302,7 +302,7 @@ measured faster single-stream), fewer dispatches (a decode step is ~1,250 dispat
 - **Difficulty:** S–M per item.
 
 ### P2-7. Configuration hygiene
-- **Evidence:** there are about 80 environment knobs (`grep getenv engine/src engine/tools/server.mm`), many of them
+- **Evidence:** there are about 80 environment knobs (`grep getenv backends/metal/src backends/metal/tools/server.mm`), many of them
   timing-only or dead experiments (`ATTN_V1`, `DEFER_SPLIT`, `NAX_X`, `QMVT_MAX`…). The docs disagree with the code in
   places: CLAUDE.md says `SPEC_WIDE` = 2, while `scheduler.h` defaults it to 4.
 - **Work:** one table of supported knobs; delete or hide the experiment-only ones.

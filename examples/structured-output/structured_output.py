@@ -54,7 +54,7 @@ def show(title, code, r, t):
           f"completion_tokens={d['usage']['completion_tokens']}  {time.time() - t:.2f}s\n")
     if "inferd" not in d or "json_attempts" not in d.get("inferd", {}):
         sys.exit("This server ignored response_format: it needs inferd's structured-output front end "
-                 "(engine/frontend/serve.py from 2 Nov 2026 or later).")
+                 "(backends/metal/frontend/serve.py from 2 Nov 2026 or later).")
     return json.loads(c)
 
 

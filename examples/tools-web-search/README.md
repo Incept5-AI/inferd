@@ -10,7 +10,7 @@ python3 web_search_agent.py "Who designed the Sydney Opera House, and when did i
 ```
 
 Start the server first (see [../README.md](../README.md#start-the-server)). Python standard library only.
-It needs the front end with **tool-call parsing** (`engine/frontend/serve.py`, November 2026): older front ends return
+It needs the front end with **tool-call parsing** (`backends/metal/frontend/serve.py`, November 2026): older front ends return
 the raw `<tool_call>` markup as text.
 
 ## What it shows

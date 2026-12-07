@@ -38,5 +38,5 @@ wall power from a smart plug at the socket (the whole machine; idle 13–15 W), 
 | 128 | 256 / 256 | yes | 1,378 / 1,597 | 293 W | 4.6 / 5.6 | 5.2 / 9.5 s |
 
 Priming (every agent's 16k context sent at once) takes most of the run: 284 s for 64 agents, 443 s for 100, 574 s for 128.
-Raw results (per-agent answers and timings, the plug readings, macOS's power counters): [results/agents-at-once-2026-11-05](../../results/agents-at-once-2026-11-05/). macOS's own
+Raw results (per-agent answers and timings, the plug readings, macOS's power counters): [results/agents-at-once-2026-11-05](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/agents-at-once-2026-11-05/). macOS's own
 counters (IOReport, via `mactop`) put the GPU at ~128 W and the chip's total at ~278 W during the rounds.

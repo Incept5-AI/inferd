@@ -1,7 +1,7 @@
 # Host-only tests (no GPU, no model weights): the native JSON parser and protocol helpers, grammar/sampler, SSD tier and
 # the front end's hardening suite (auth, budgets, validation, Unicode, cancellation, disconnects over a real socket,
 # context admission), structured output, tool calls, stop strings, streaming, the vLLM compatibility probe (fixture mode), the image decoder, the logits-gate
-# fixtures and the benchmark SSE client. GPU and model gates are run on real Macs with engine/tools/release_gate.sh
+# fixtures and the benchmark SSE client. GPU and model gates are run on real Macs with backends/metal/tools/release_gate.sh
 # (CONTRIBUTING.md, "Release gate"). The `lint` job adds the build's host-only checks (core_check, exact_lint, knob_lint)
 # and host tests on macOS 27; `metal-build` is a trial of the full build on a hosted runner. docs/CI.md has the map.
 name: host-tests
@@ -24,7 +24,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Native host tests (ASan + UBSan)
-        working-directory: engine
+        working-directory: backends/metal
         run: |
           mkdir -p build
           SAN="-fsanitize=address,undefined -fno-omit-frame-pointer -g"
@@ -33,7 +33,7 @@ jobs:
           clang++ -std=c++20 -O1 $SAN -Isrc tools/spill_test.cc -o build/spill_test
           ./build/grammar_test && ./build/json_test && ./build/spill_test
       - name: Front-end tests
-        working-directory: engine/frontend
+        working-directory: backends/metal/frontend
         run: |
           python -m pip install --quiet -r ../requirements-test.txt
           python test_hardening.py
@@ -51,10 +51,10 @@ jobs:
           python test_gen_snap.py
           python test_inkling_profile.py
       - name: Logits gate fixtures
-        working-directory: engine
+        working-directory: backends/metal
         run: python tools/test_ref_logits.py
       - name: run.sh tests (fake processes)
-        working-directory: engine
+        working-directory: backends/metal
         run: zsh test_run.sh && zsh test_run_start.sh
       - name: Benchmark client tests
         working-directory: bench
@@ -67,13 +67,13 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Core headers compile as plain C++ (core_check)
-        working-directory: engine
+        working-directory: backends/metal
         run: zsh tools/core_check.sh
       - name: Exact-kernel flags and no cross-threadgroup handoff (exact_lint)
-        working-directory: engine
+        working-directory: backends/metal
         run: python3 tools/exact_lint.py
       - name: Host-only tests (as build.sh builds them; no GPU, no model)
-        working-directory: engine
+        working-directory: backends/metal
         run: |
           mkdir -p build
           for t in registry_test snapgap_test kvelastic_test mtp_table_test route_test lproc_test srvproto_test srvconn_test sampler_test srvloop_test; do
@@ -86,7 +86,7 @@ jobs:
           done
           echo "== kvelastic_test"; ./build/kvelastic_test > /dev/null
       - name: Knob registry, gate presets and docs/KNOBS.md (knob_lint)
-        working-directory: engine
+        working-directory: backends/metal
         run: python3 tools/knob_lint.py
 
   metal-build:
@@ -103,5 +103,5 @@ jobs:
       - name: Metal toolchain
         run: xcrun metal --version 2>/dev/null || xcodebuild -downloadComponent MetalToolchain
       - name: Build (kernels, engine, tools; build.sh runs its host-only checks)
-        working-directory: engine
+        working-directory: backends/metal
         run: ./build.sh

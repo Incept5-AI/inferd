@@ -8,6 +8,11 @@ For the hardware and per-machine settings, see [MACHINES.md](MACHINES.md). The f
 diagnosis in date order, is the study log (not published; [EXPERIMENTS.md](EXPERIMENTS.md) summarises it). Charts are regenerated from the raw files by
 [`docs/make_charts.py`](make_charts.py).
 
+**Where the raw files are.** The `results/` folder left the repository after v0.7.2: its directory names and driver
+scripts name test machines, and new results are kept outside the source tree. Every "raw" link below points at the
+archive as it was at the [v0.7.2 tag](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results); to work with the
+files locally, run `git archive v0.7.2 results | tar x` in a checkout (the restored `results/` is ignored by git).
+
 **Contents**
 
 - [Summary](#summary)
@@ -88,7 +93,7 @@ Definitions:
 
 Other tools: [`bench/studio/shared_prefix.py`](../bench/studio/shared_prefix.py) (N agents on one shared document:
 fan-out then turns), [`bench/tfprompt.py`](../bench/tfprompt.py) (the competition prompt straight to the engine
-socket), `engine/tools/decode_test.mm` (kernel and step timings without a server: `bench`, `prefill`, `gemm`,
+socket), `backends/metal/tools/decode_test.mm` (kernel and step timings without a server: `bench`, `prefill`, `gemm`,
 `followup`) and `spec_test` (speculative cycle timings). The drivers that start each server and run the harnesses are
 `compare.sh` (lab script, not published) (Studio head-to-head),
 `agents64g.sh` (lab script, not published) (the overnight fleets),
@@ -105,7 +110,7 @@ socket), `engine/tools/decode_test.mm` (kernel and step timings without a server
   runs: `inferd3`–`inferd9`, `inferd11`–`inferd13`, `inferd14r`/`v0`/`v98304`, and all of section (e).
 - **Single runs.** Almost every cell is one run. Apple Silicon results vary run to run; on the Studio single-agent cells
   moved ±10% between runs of the same build (16k × 1: 136, 147, 157 tok/s in
-  [inferd14](../results/cmp/inferd14-agents.jsonl) and [inferd14r](../results/studio/cmp/inferd14r-agents.jsonl)).
+  [inferd14](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/cmp/inferd14-agents.jsonl) and [inferd14r](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/studio/cmp/inferd14r-agents.jsonl)).
   Treat differences under ~10% as noise unless repeated.
 - **Same weights and drafter.** Every Qwen3.8-27B comparison on the Macs used `mlx-community/Qwen3.8-27B-4bit` and the
   `incoai/Qwen3.8-27B-DFlash2` drafter for both inferd and Splash (Splash's resolved model files were checked to be the
@@ -142,16 +147,16 @@ Completed turns per minute (higher is better):
 
 | Machine, context | Engine | 8 agents | 16 | 32 | 64 | Raw |
 |---|---|---:|---:|---:|---:|---|
-| M6, 8k | inferd (GPU) | 9.67 | 9.51 | 9.58 | 9.66 | [raw](../results/night/m6/a64-inferd-m6-8k.jsonl) |
-| M6, 8k | inferd + Neural Engine | **10.99** | **10.94** | **11.16** | **11.27** | [raw](../results/night/m6/a64-inferdane24-m6-8k.jsonl) |
-| M6, 8k | Splash 1.5.0 | 8.73 | 7.54 | 8.85 | 6.82 ¹ | [raw](../results/night/m6/a64-splash-m6-8k.jsonl) |
-| M6, 16k | inferd (GPU) | 8.22 | 8.16 | 8.25 | not run | [raw](../results/night/m6/a64-inferd-m6-16k.jsonl) |
-| M6, 16k | inferd + Neural Engine | **9.32** | **8.78** | **9.04** | not run | [raw](../results/night/m6/a64-inferdane24-m6-16k.jsonl) |
-| M6, 16k | Splash 1.5.0 | 8.23 | 7.01 | 6.82 | not run | [raw](../results/night/m6/a64-splash-m6-16k.jsonl) |
-| M5 Pro, 16k | inferd (GPU) | **13.51** | **14.26** | **14.05** | **13.72** | [raw](../results/night/m5p/a64-inferd-m5p-16k.jsonl) |
-| M5 Pro, 16k | Splash 1.5.0 | 11.90 | 12.01 | 11.91 | 11.96 ¹ | [raw](../results/night/m5p/a64-splash-m5p-16k.jsonl) |
-| M5 Pro, 32k | inferd (GPU) | **11.31** | **12.76** | **11.03** | not run | [raw](../results/night/m5p/a64-inferd-m5p-32k.jsonl) |
-| M5 Pro, 32k | Splash 1.5.0 | 10.58 | 10.49 | 10.33 | not run | [raw](../results/night/m5p/a64-splash-m5p-32k.jsonl) |
+| M6, 8k | inferd (GPU) | 9.67 | 9.51 | 9.58 | 9.66 | [raw](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/night/m6/a64-inferd-m6-8k.jsonl) |
+| M6, 8k | inferd + Neural Engine | **10.99** | **10.94** | **11.16** | **11.27** | [raw](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/night/m6/a64-inferdane24-m6-8k.jsonl) |
+| M6, 8k | Splash 1.5.0 | 8.73 | 7.54 | 8.85 | 6.82 ¹ | [raw](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/night/m6/a64-splash-m6-8k.jsonl) |
+| M6, 16k | inferd (GPU) | 8.22 | 8.16 | 8.25 | not run | [raw](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/night/m6/a64-inferd-m6-16k.jsonl) |
+| M6, 16k | inferd + Neural Engine | **9.32** | **8.78** | **9.04** | not run | [raw](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/night/m6/a64-inferdane24-m6-16k.jsonl) |
+| M6, 16k | Splash 1.5.0 | 8.23 | 7.01 | 6.82 | not run | [raw](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/night/m6/a64-splash-m6-16k.jsonl) |
+| M5 Pro, 16k | inferd (GPU) | **13.51** | **14.26** | **14.05** | **13.72** | [raw](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/night/m5p/a64-inferd-m5p-16k.jsonl) |
+| M5 Pro, 16k | Splash 1.5.0 | 11.90 | 12.01 | 11.91 | 11.96 ¹ | [raw](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/night/m5p/a64-splash-m5p-16k.jsonl) |
+| M5 Pro, 32k | inferd (GPU) | **11.31** | **12.76** | **11.03** | not run | [raw](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/night/m5p/a64-inferd-m5p-32k.jsonl) |
+| M5 Pro, 32k | Splash 1.5.0 | 10.58 | 10.49 | 10.33 | not run | [raw](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/night/m5p/a64-splash-m5p-32k.jsonl) |
 
 ¹ **Splash refused requests at 64 agents.** In both 64-agent cells Splash answered 32 of the first-round requests
 with HTTP 503 (its request queue was full); those agents stopped, so the cell completed 64 of 96 attempted turns (32
@@ -177,39 +182,39 @@ identical weights (110–167 tokens a turn), so turns per minute is a fair compa
 
 | Machine | Engine (raw) | Agents | Turns/min | OK/attempted | TTFT p50 s | Turn p50 s | Gen tok/s | New tok/turn | Gen tok/turn | Cache hit | Wall s |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| M6 8k | [inferd](../results/night/m6/a64-inferd-m6-8k.jsonl) | 8 | 9.67 | 16/16 | 12.2 | 44.7 | 18.2 | 1,211 | 113 | 0.878 | 99 |
+| M6 8k | [inferd](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/night/m6/a64-inferd-m6-8k.jsonl) | 8 | 9.67 | 16/16 | 12.2 | 44.7 | 18.2 | 1,211 | 113 | 0.878 | 99 |
 | M6 8k | inferd | 16 | 9.51 | 32/32 | 58.3 | 93.7 | 19.0 | 1,215 | 120 | 0.878 | 202 |
 | M6 8k | inferd | 32 | 9.58 | 64/64 | 153.8 | 188.5 | 19.0 | 1,215 | 119 | 0.878 | 401 |
 | M6 8k | inferd | 64 | 9.66 | 128/128 | 348.0 | 383.2 | 18.9 | 1,214 | 117 | 0.878 | 795 |
-| M6 8k | [inferd + NE](../results/night/m6/a64-inferdane24-m6-8k.jsonl) | 8 | 10.99 | 16/16 | 13.3 | 41.7 | 22.2 | 1,217 | 121 | 0.878 | 87 |
+| M6 8k | [inferd + NE](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/night/m6/a64-inferdane24-m6-8k.jsonl) | 8 | 10.99 | 16/16 | 13.3 | 41.7 | 22.2 | 1,217 | 121 | 0.878 | 87 |
 | M6 8k | inferd + NE | 16 | 10.94 | 32/32 | 51.2 | 80.7 | 21.5 | 1,217 | 118 | 0.878 | 176 |
 | M6 8k | inferd + NE | 32 | 11.16 | 64/64 | 131.3 | 162.9 | 22.0 | 1,214 | 118 | 0.878 | 344 |
 | M6 8k | inferd + NE | 64 | 11.27 | 128/128 | 298.2 | 326.2 | 22.0 | 1,214 | 117 | 0.878 | 682 |
-| M6 8k | [Splash](../results/night/m6/a64-splash-m6-8k.jsonl) | 8 | 8.73 | 16/16 | 39.6 | 49.5 | 16.8 | 1,204 | 115 | 0.879 | 110 |
+| M6 8k | [Splash](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/night/m6/a64-splash-m6-8k.jsonl) | 8 | 8.73 | 16/16 | 39.6 | 49.5 | 16.8 | 1,204 | 115 | 0.879 | 110 |
 | M6 8k | Splash | 16 | 7.54 | 32/32 | 99.5 | 106.9 | 15.1 | 1,209 | 120 | 0.878 | 255 |
 | M6 8k | Splash | 32 | 8.85 | 64/64 | 183.5 | 197.6 | 17.5 | 1,207 | 119 | 0.879 | 434 |
 | M6 8k | Splash | 64 | 6.82 | 64/96 (32 × HTTP 503) | 253.9 | 261.7 | 13.9 | 1,209 | 122 | 0.878 | 563 |
-| M6 16k | [inferd](../results/night/m6/a64-inferd-m6-16k.jsonl) | 8 | 8.22 | 16/16 | 23.4 | 47.5 | 15.9 | 1,213 | 116 | 0.933 | 117 |
+| M6 16k | [inferd](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/night/m6/a64-inferd-m6-16k.jsonl) | 8 | 8.22 | 16/16 | 23.4 | 47.5 | 15.9 | 1,213 | 116 | 0.933 | 117 |
 | M6 16k | inferd | 16 | 8.16 | 32/32 | 72.5 | 102.4 | 17.6 | 1,218 | 129 | 0.933 | 235 |
 | M6 16k | inferd | 32 | 8.25 | 64/64 | 182.5 | 210.2 | 17.1 | 1,217 | 124 | 0.933 | 465 |
-| M6 16k | [inferd + NE](../results/night/m6/a64-inferdane24-m6-16k.jsonl) | 8 | 9.32 | 16/16 | 24.5 | 42.3 | 18.5 | 1,213 | 119 | 0.933 | 103 |
+| M6 16k | [inferd + NE](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/night/m6/a64-inferdane24-m6-16k.jsonl) | 8 | 9.32 | 16/16 | 24.5 | 42.3 | 18.5 | 1,213 | 119 | 0.933 | 103 |
 | M6 16k | inferd + NE | 16 | 8.78 | 32/32 | 74.9 | 93.7 | 21.6 | 1,223 | 148 | 0.933 | 219 |
 | M6 16k | inferd + NE | 32 | 9.04 | 64/64 | 179.6 | 197.7 | 21.4 | 1,224 | 142 | 0.933 | 425 |
-| M6 16k | [Splash](../results/night/m6/a64-splash-m6-16k.jsonl) | 8 | 8.23 | 16/16 | 40.9 | 48.9 | 15.1 | 1,212 | 110 | 0.933 | 117 |
+| M6 16k | [Splash](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/night/m6/a64-splash-m6-16k.jsonl) | 8 | 8.23 | 16/16 | 40.9 | 48.9 | 15.1 | 1,212 | 110 | 0.933 | 117 |
 | M6 16k | Splash | 16 | 7.01 | 32/32 | 117.3 | 124.4 | 13.9 | 1,217 | 119 | 0.933 | 274 |
 | M6 16k | Splash | 32 | 6.82 | 64/64 | 240.2 | 249.8 | 13.7 | 1,218 | 121 | 0.933 | 563 |
-| M5 Pro 16k | [inferd](../results/night/m5p/a64-inferd-m5p-16k.jsonl) | 8 | 13.51 | 16/16 | 10.6 | 32.3 | 30.3 | 1,224 | 134 | 0.933 | 71 |
+| M5 Pro 16k | [inferd](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/night/m5p/a64-inferd-m5p-16k.jsonl) | 8 | 13.51 | 16/16 | 10.6 | 32.3 | 30.3 | 1,224 | 134 | 0.933 | 71 |
 | M5 Pro 16k | inferd | 16 | 14.26 | 32/32 | 17.6 | 60.9 | 30.1 | 1,215 | 127 | 0.933 | 135 |
 | M5 Pro 16k | inferd | 32 | 14.05 | 64/64 | 20.7 | 119.9 | 32.6 | 1,225 | 139 | 0.933 | 273 |
 | M5 Pro 16k | inferd | 64 | 13.72 | 128/128 | 149.8 | 243.4 | 30.4 | 1,224 | 133 | 0.933 | 560 |
-| M5 Pro 16k | [Splash](../results/night/m5p/a64-splash-m5p-16k.jsonl) | 8 | 11.90 | 16/16 | 28.2 | 36.1 | 24.2 | 1,211 | 122 | 0.933 | 81 |
+| M5 Pro 16k | [Splash](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/night/m5p/a64-splash-m5p-16k.jsonl) | 8 | 11.90 | 16/16 | 28.2 | 36.1 | 24.2 | 1,211 | 122 | 0.933 | 81 |
 | M5 Pro 16k | Splash | 16 | 12.01 | 32/32 | 64.0 | 69.1 | 27.5 | 1,221 | 137 | 0.933 | 160 |
 | M5 Pro 16k | Splash | 32 | 11.91 | 64/64 | 126.7 | 133.9 | 29.2 | 1,226 | 147 | 0.932 | 322 |
 | M5 Pro 16k | Splash | 64 | 11.96 | 64/96 (32 × HTTP 503) | 124.8 | 132.8 | 28.3 | 1,228 | 142 | 0.932 | 321 |
-| M5 Pro 32k | [inferd](../results/night/m5p/a64-inferd-m5p-32k.jsonl) | 8 | 11.31 | 16/16 | 12.8 | 36.3 | 31.5 | 1,252 | 167 | 0.964 | 85 |
+| M5 Pro 32k | [inferd](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/night/m5p/a64-inferd-m5p-32k.jsonl) | 8 | 11.31 | 16/16 | 12.8 | 36.3 | 31.5 | 1,252 | 167 | 0.964 | 85 |
 | M5 Pro 32k | inferd | 16 | 12.76 | 32/32 | 20.1 | 73.5 | 24.7 | 1,226 | 116 | 0.965 | 150 |
 | M5 Pro 32k | inferd | 32 | 11.03 | 64/64 | 65.5 | 149.2 | 27.1 | 1,241 | 147 | 0.964 | 348 |
-| M5 Pro 32k | [Splash](../results/night/m5p/a64-splash-m5p-32k.jsonl) | 8 | 10.58 | 16/16 | 31.9 | 36.2 | 23.3 | 1,208 | 132 | 0.965 | 91 |
+| M5 Pro 32k | [Splash](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/night/m5p/a64-splash-m5p-32k.jsonl) | 8 | 10.58 | 16/16 | 31.9 | 36.2 | 23.3 | 1,208 | 132 | 0.965 | 91 |
 | M5 Pro 32k | Splash | 16 | 10.49 | 32/32 | 70.4 | 76.8 | 24.3 | 1,212 | 139 | 0.965 | 183 |
 | M5 Pro 32k | Splash | 32 | 10.33 | 64/64 | 149.9 | 161.7 | 22.9 | 1,210 | 133 | 0.965 | 372 |
 
@@ -222,9 +227,9 @@ larger than the machine.
 
 | Run | Result | Raw |
 |---|---|---|
-| M5 Pro 16k, drafter vocabulary cut off (`DRAFT_VOCAB=0`) vs on | 12.95 / 14.04 / 14.36 turns/min at 8 / 16 / 32 agents vs 13.51 / 14.26 / 14.05: inside run-to-run noise | [raw](../results/night/m5p/a64-inferdnocut-m5p-16k.jsonl) |
-| M6 8k, Neural Engine split only for steps of ≥ 1,024 rows (8 agents) | 10.88 turns/min (GPU alone 9.67). The split for steps of ≥ 512 rows gave 6.42 (the study log, "Split only for big steps"); its raw row is not in this repo | [raw](../results/night/m6/a64-inferdane24min1024-m6-8k.jsonl) |
-| M6 8k, label `inferdres` | **Failed run**: all 8 turns returned no content (prompt counted, 0 completion tokens). Not described in the study log; excluded from every table | [raw](../results/night/m6/a64-inferdres-m6-8k.jsonl) |
+| M5 Pro 16k, drafter vocabulary cut off (`DRAFT_VOCAB=0`) vs on | 12.95 / 14.04 / 14.36 turns/min at 8 / 16 / 32 agents vs 13.51 / 14.26 / 14.05: inside run-to-run noise | [raw](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/night/m5p/a64-inferdnocut-m5p-16k.jsonl) |
+| M6 8k, Neural Engine split only for steps of ≥ 1,024 rows (8 agents) | 10.88 turns/min (GPU alone 9.67). The split for steps of ≥ 512 rows gave 6.42 (the study log, "Split only for big steps"); its raw row is not in this repo | [raw](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/night/m6/a64-inferdane24min1024-m6-8k.jsonl) |
+| M6 8k, label `inferdres` | **Failed run**: all 8 turns returned no content (prompt counted, 0 completion tokens). Not described in the study log; excluded from every table | [raw](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/night/m6/a64-inferdres-m6-8k.jsonl) |
 
 ### (a3b) The Neural Engine prefill sweep behind the M6 split
 
@@ -235,8 +240,8 @@ the Neural Engine (`aneprefill.sh` (lab script, not published), 1 Nov, one run p
 
 | Units on the Neural Engine | 0 (GPU alone) | 6 | 10 | 12 | 14 | 16 | 18 | 20 | 24 | Raw |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
-| Mac mini M6, prefill tok/s | 259 | – | – | 295 | – | 309 | – | 320 | **335** (+29%) | [raw](../results/night/m6/ane-prefill.log) |
-| Mac mini M5 Pro, prefill tok/s | 475 | 462 | 474 | – | **488** (+3%) | – | 476 | – | – | [raw](../results/night/m5p/ane-prefill.log) |
+| Mac mini M6, prefill tok/s | 259 | – | – | 295 | – | 309 | – | 320 | **335** (+29%) | [raw](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/night/m6/ane-prefill.log) |
+| Mac mini M5 Pro, prefill tok/s | 475 | 462 | 474 | – | **488** (+3%) | – | 476 | – | – | [raw](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/night/m5p/ane-prefill.log) |
 
 The M6 curve was still rising at 24 units (the largest tried). In the server the split shortened the M6's 8k fleet
 prime from 31.2 to 25.5 s (+23%) once a residency set kept the GPU's memory wired; the M5 Pro's +3% was too small to
@@ -276,7 +281,7 @@ one engine at a time:
 **inferd builds in the tables:** `inferd10` = the 31 Oct milestone (8-bit KV, reworked verify attention, self-tuning
 draft block); "0.1.0 re-run" = cells re-run on the 0.1.0 release build (31 Oct evening: KV blocks in aligned groups,
 two attention threadgroups per core for one long sequence) on a server that had already run other fleets, from
-[inferd11](../results/cmp/inferd11-agents.jsonl) and [inferd12](../results/cmp/inferd12-agents.jsonl);
+[inferd11](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/cmp/inferd11-agents.jsonl) and [inferd12](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/cmp/inferd12-agents.jsonl);
 `inferd14` = the full sweep of 1 Nov 02:24–05:20 on the current dev build (drafter vocabulary cut off, `lane4` off).
 
 ### (b1) Agents on the Studio (conc.py follow-ups)
@@ -318,12 +323,12 @@ two attention threadgroups per core for one long sequence) on a server that had 
 | 256k | 4 | **190** | – | 186 | 187 | – | – |
 | 256k | 8 | 187 | – | – | – | – | – |
 
-⁴ inferd12; the same build's other 256k × 1 run gave 102 ([inferd11](../results/cmp/inferd11-agents.jsonl)).
+⁴ inferd12; the same build's other 256k × 1 run gave 102 ([inferd11](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/cmp/inferd11-agents.jsonl)).
 
-Raw: [inferd10](../results/cmp/inferd10-agents.jsonl), [inferd11](../results/cmp/inferd11-agents.jsonl),
-[inferd12](../results/cmp/inferd12-agents.jsonl), [inferd14](../results/cmp/inferd14-agents.jsonl),
-[Splash](../results/cmp/splash-agents.jsonl), [Kapitsa](../results/cmp/kapitsa-agents.jsonl),
-[mlx-serve](../results/cmp/mlxserve-agents.jsonl).
+Raw: [inferd10](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/cmp/inferd10-agents.jsonl), [inferd11](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/cmp/inferd11-agents.jsonl),
+[inferd12](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/cmp/inferd12-agents.jsonl), [inferd14](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/cmp/inferd14-agents.jsonl),
+[Splash](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/cmp/splash-agents.jsonl), [Kapitsa](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/cmp/kapitsa-agents.jsonl),
+[mlx-serve](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/cmp/mlxserve-agents.jsonl).
 Dates: Splash/Kapitsa/mlx-serve 30 Oct 2026 (01:34–11:11 CET); inferd10 31 Oct 13:10–17:00; inferd11/12 31 Oct
 20:14–21:07; inferd14 1 Nov 02:24–05:20.
 
@@ -360,7 +365,7 @@ cache eviction or one-at-a-time service).
 
 **Long-uptime slowdown.** The 128k × 4 cell measured 241 (milestone), 270 (0.1.0), 225 (inferd14, at the end of a
 21-cell sweep) and 256 / 249 on a freshly started server
-([inferd14r](../results/studio/cmp/inferd14r-agents.jsonl)). The KV-page fragmentation fix (aligned groups of 4)
+([inferd14r](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/studio/cmp/inferd14r-agents.jsonl)). The KV-page fragmentation fix (aligned groups of 4)
 recovered most of it on 31 Oct (`decode_test` with scattered pages: +10–14% per step at 128k–256k), but some slowdown
 after hours of runs remains, cause not yet found (the study log, "Overnight agent-fleet results").
 
@@ -368,21 +373,21 @@ after hours of runs remains, cause not yet found (the study log, "Overnight agen
 
 | Build (date) | 16k × 1 / 8 / 16 / 32 | 64k × 1 / 8 / 32 | Raw |
 |---|---|---|---|
-| inferd, before the drafter fix (30 Oct 04:02) | 110 / 372 / 467 / 521 | 90.4 / 259 / 324 | [raw](../results/cmp/inferd-agents.jsonl) |
-| inferd2, 16-row W4A8 tiles, tile-aware block (30 Oct 06:28) | 110 / 405 / 487 / 536 | – | [raw](../results/cmp/inferd2-agents.jsonl) |
-| inferd3, after block-8 fix, evening (30 Oct 15:46) | 135 / 451 / 515 / 506 | 116 / 289 / – | [raw](../results/cmp/inferd3-agents.jsonl) |
-| inferd10, milestone (31 Oct 13:10) | 147 / 485 / 563 / 599 | 139 / 362 / 430 | [raw](../results/cmp/inferd10-agents.jsonl) |
-| inferd14, current (1 Nov 02:24) | 136 / 480 / 568 / 607 | 121 / 369 / 424 | [raw](../results/cmp/inferd14-agents.jsonl) |
+| inferd, before the drafter fix (30 Oct 04:02) | 110 / 372 / 467 / 521 | 90.4 / 259 / 324 | [raw](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/cmp/inferd-agents.jsonl) |
+| inferd2, 16-row W4A8 tiles, tile-aware block (30 Oct 06:28) | 110 / 405 / 487 / 536 | – | [raw](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/cmp/inferd2-agents.jsonl) |
+| inferd3, after block-8 fix, evening (30 Oct 15:46) | 135 / 451 / 515 / 506 | 116 / 289 / – | [raw](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/cmp/inferd3-agents.jsonl) |
+| inferd10, milestone (31 Oct 13:10) | 147 / 485 / 563 / 599 | 139 / 362 / 430 | [raw](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/cmp/inferd10-agents.jsonl) |
+| inferd14, current (1 Nov 02:24) | 136 / 480 / 568 / 607 | 121 / 369 / 424 | [raw](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/cmp/inferd14-agents.jsonl) |
 
 Targeted A/B runs (smoke, single cells):
 
 | A/B | Result (total tok/s) | Raw |
 |---|---|---|
-| 128k × 8 follow-ups, bf16 KV vs 8-bit KV (31 Oct morning) | 220 (last done 18.6 s) vs 239 (17.1 s); Splash 268 (15.3 s) | [bf16](../results/cmp/inferd7-agents.jsonl), [KV8](../results/cmp/inferd7kv8-agents.jsonl) |
-| Self-tuning draft block off vs on (31 Oct) | 32k × 8: 449 vs 447; 32k × 16: 519 vs 512; 128k × 8: 263 vs **289** | [off](../results/cmp/inferd8-auto0-agents.jsonl), [on](../results/cmp/inferd8-auto1-agents.jsonl) |
-| KV allocator after a full pool (30 Oct night) | 64k × 4 273, × 8 310; 128k × 4 228 (fragmented pool before the fix, [inferd4](../results/cmp/inferd4-agents.jsonl): 241, 262 and 208) | [raw](../results/cmp/inferd5-agents.jsonl) |
-| `lane4` kernel off vs on (1 Nov) | 16k × 1 147 vs 125; 16k × 8 489 vs 488; 64k × 1 166 vs 129; 128k × 1 151 vs 107 | [off](../results/studio/cmp/inferd13n-agents.jsonl), [on](../results/studio/cmp/inferd13-agents.jsonl) |
-| Drafter vocabulary cut off vs on (1 Nov) | 16k × 1 150.5 vs 143.0; 64k × 1 156.6 vs 144.7; 16k × 8 474.6 vs 477.7 | [off](../results/studio/cmp/inferd14v0-agents.jsonl), [on](../results/studio/cmp/inferd14v98304-agents.jsonl) |
+| 128k × 8 follow-ups, bf16 KV vs 8-bit KV (31 Oct morning) | 220 (last done 18.6 s) vs 239 (17.1 s); Splash 268 (15.3 s) | [bf16](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/cmp/inferd7-agents.jsonl), [KV8](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/cmp/inferd7kv8-agents.jsonl) |
+| Self-tuning draft block off vs on (31 Oct) | 32k × 8: 449 vs 447; 32k × 16: 519 vs 512; 128k × 8: 263 vs **289** | [off](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/cmp/inferd8-auto0-agents.jsonl), [on](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/cmp/inferd8-auto1-agents.jsonl) |
+| KV allocator after a full pool (30 Oct night) | 64k × 4 273, × 8 310; 128k × 4 228 (fragmented pool before the fix, [inferd4](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/cmp/inferd4-agents.jsonl): 241, 262 and 208) | [raw](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/cmp/inferd5-agents.jsonl) |
+| `lane4` kernel off vs on (1 Nov) | 16k × 1 147 vs 125; 16k × 8 489 vs 488; 64k × 1 166 vs 129; 128k × 1 151 vs 107 | [off](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/studio/cmp/inferd13n-agents.jsonl), [on](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/studio/cmp/inferd13-agents.jsonl) |
+| Drafter vocabulary cut off vs on (1 Nov) | 16k × 1 150.5 vs 143.0; 64k × 1 156.6 vs 144.7; 16k × 8 474.6 vs 477.7 | [off](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/studio/cmp/inferd14v0-agents.jsonl), [on](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/studio/cmp/inferd14v98304-agents.jsonl) |
 
 ### (b3) Single-stream sweep (speed.py)
 
@@ -401,10 +406,10 @@ Median of 2 cold runs, 512 tokens out. Decode tok/s / prefill tok/s / TTFT s:
 | 128k | 127 / 1,021 / 129 | 78 / 1,144 / 116 | **153 / 1,217 / 109** | – | 124 / 1,095 / 121 |
 | 256k | 100 / 769 / 329 (0.1.0 build: 112 / 767 / 330) | 67 / 844 / 300 | **125 / 847 / 298** | – | – |
 
-Raw: [inferd6](../results/cmp/inferd6-sweep.jsonl), [inferd10 256k](../results/cmp/inferd10-sweep.jsonl),
-[inferd 30 Oct](../results/cmp/inferd-sweep.jsonl), [Splash](../results/cmp/splash-sweep.jsonl),
-[Kapitsa](../results/cmp/kapitsa-sweep.jsonl), [mlx-serve](../results/cmp/mlxserve-sweep.jsonl).
-Not used: [inferd9-sweep](../results/studio/cmp/inferd9-sweep.jsonl) (31 Oct, invalid: the QMST drafter bug; the copy
+Raw: [inferd6](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/cmp/inferd6-sweep.jsonl), [inferd10 256k](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/cmp/inferd10-sweep.jsonl),
+[inferd 30 Oct](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/cmp/inferd-sweep.jsonl), [Splash](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/cmp/splash-sweep.jsonl),
+[Kapitsa](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/cmp/kapitsa-sweep.jsonl), [mlx-serve](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/cmp/mlxserve-sweep.jsonl).
+Not used: [inferd9-sweep](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/studio/cmp/inferd9-sweep.jsonl) (31 Oct, invalid: the QMST drafter bug; the copy
 in `results/cmp/` is renamed `.invalid-qmst-bug`).
 
 Single-stream decode is 10–20% behind Splash at every length, with the same fall-off. Prefill trails Splash by 9–16%
@@ -414,7 +419,7 @@ vs 1,778 at 8k; 1,021 vs 1,144 at 128k), a regression noted but not yet explaine
 ### (b5) Shared-prefix fleets (Studio)
 
 N agents on one shared document (nonce per run): a fan-out (all first turns at once), then 2 rounds of ~1k-token
-turns. [raw](../results/studio/shared.jsonl), 30 Oct.
+turns. [raw](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/studio/shared.jsonl), 30 Oct.
 
 | Cell | Engine | Fan-out wall s | Fan-out cached tokens | Turns/min | Turn TTFT median s |
 |---|---|---:|---:|---:|---:|
@@ -434,10 +439,10 @@ Peak wired memory while each engine ran the head-to-head, from the 2 s samples:
 
 | Engine | Peak wired GiB | Raw | Note |
 |---|---:|---|---|
-| inferd (30 Oct) | 198.1 | [raw](../results/cmp/inferd-mem.tsv) | Mostly a pre-allocated 140 GiB KV pool (bf16 at the time: ~2.2–2.3M tokens; 8-bit KV since 31 Oct: ~4.5M) |
-| Splash 1.5.0 | 211.4 | [raw](../results/cmp/splash-mem.tsv) | the study log and the 30 Oct report say 224; the raw file's maximum is 211.4 (see caveats) |
-| Kapitsa 0.2.24 | 56.9 | [raw](../results/cmp/kapitsa-mem.tsv) | Runs out of concurrency rather than memory |
-| mlx-serve 26.10.2 | 67.6 | [raw](../results/cmp/mlxserve-mem.tsv) | Same |
+| inferd (30 Oct) | 198.1 | [raw](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/cmp/inferd-mem.tsv) | Mostly a pre-allocated 140 GiB KV pool (bf16 at the time: ~2.2–2.3M tokens; 8-bit KV since 31 Oct: ~4.5M) |
+| Splash 1.5.0 | 211.4 | [raw](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/cmp/splash-mem.tsv) | the study log and the 30 Oct report say 224; the raw file's maximum is 211.4 (see caveats) |
+| Kapitsa 0.2.24 | 56.9 | [raw](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/cmp/kapitsa-mem.tsv) | Runs out of concurrency rather than memory |
+| mlx-serve 26.10.2 | 67.6 | [raw](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/cmp/mlxserve-mem.tsv) | Same |
 
 ### (b7) Earlier baselines (other studies, context only)
 
@@ -472,7 +477,7 @@ higher than +56.3%.
 **inferd on the same prompt (ours, not a competition entry).** The challenge's own prompt tokens and model pair
 (TensorFold's Qwen3.8-27B MLX 4-bit, z-lab DFlash2) through inferd's socket with
 [`bench/tfprompt.py`](../bench/tfprompt.py) on the MacBook Pro M5 Max, 3 runs, a random leading token per run so the
-prefix cache cannot help ([raw](../results/cmp/tfprompt-m5max.jsonl), 31 Oct):
+prefix cache cannot help ([raw](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/cmp/tfprompt-m5max.jsonl), 31 Oct):
 
 | Metric | Median | Range |
 |---|---:|---|
@@ -496,22 +501,22 @@ M5 Ultra end to end (see (b2)); it is off by default.
 The Incept5-AI languages-benchmark v1: 8 challenges × 6 languages = 48 tests, graded by the benchmark's own
 `bench.py` (unmodified), run and graded on the Mac Studio M5 Ultra. Settings for every run: Qwen3.8-27B 4-bit, thinking
 on, effort medium, 32k token cap, 32 tests in flight, the repo's Qwen sampling (temperature 0.6, top-p 0.95, top-k 20).
-Raw: [results/code/](../results/code/).
+Raw: [results/code/](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/code/).
 
 | Run | Engine | Score /48 | Pass first try | Hit cap | Errors | Minutes | Total tok/s | Per-request tok/s (median) | Raw |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---|
-| r1 | inferd 0.1.1 | 37.5 | 34 | 0 | 0 | 5.2 | 659 | 26.7 | [raw](../results/code/v1-v1-q27-inferd011-medium-32k-r1.json) |
-| r2 | inferd 0.1.1 | 39.5 | 35 | 0 | 0 | 5.5 | 637 | 28.0 | [raw](../results/code/v1-v1-q27-inferd011-medium-32k-r2.json) |
-| r3 | inferd 0.1.1 | 43.5 | 41 | 0 | 0 | 4.4 | 716 | 27.9 | [raw](../results/code/v1-v1-q27-inferd011-medium-32k-r3.json) |
-| r1 | inferd 0.1.0 | 41.5 | 39 | 0 | 0 | 8.7 | 367 | 20.4 | [raw](../results/code/v1-v1-q27-inferd-medium-32k-r1.json) |
-| r2 | inferd 0.1.0 | 45.5 | 45 | 0 | 0 | 9.2 | 326 | 20.4 | [raw](../results/code/v1-v1-q27-inferd-medium-32k-r2.json) |
-| r3 | inferd 0.1.0 | 40.5 | 38 | 0 | 0 | 14.0 | 265 | 20.4 | [raw](../results/code/v1-v1-q27-inferd-medium-32k-r3.json) |
-| r1 | inferd, **8-bit** weights, 16 in flight, 64k window | 43.5 | 41 | 0 | 0 | 6.7 | 480 | 42.4 | [raw](../results/code/v1-v1-q27-8bit-fn5-medium-32k-w64k-w16-r1.json) |
-| r2 | inferd, **8-bit** weights, 16 in flight, 64k window | 44.0 | 42 | 0 | 0 | 4.8 | 558 | 41.7 | [raw](../results/code/v1-v1-q27-8bit-fn5-medium-32k-w64k-w16-r2.json) |
-| r3 | inferd, **8-bit** weights, 16 in flight, 64k window | 43.0 | 39 | 0 | 0 | 6.6 | 472 | 38.2 | [raw](../results/code/v1-v1-q27-8bit-fn5-medium-32k-w64k-w16-r3.json) |
-| b-r1 | inferd, **Qwen3.8-Flash-Next** oQ4e + MTP + QSA, 16 in flight, 64k window | 45.5 | 43 | 0 | 0 | 3.5 | 523 | 36.1 | [raw](../results/code/v1-v1-fn-oq4e-final-medium-32k-w16-b-r1.json) |
-| b-r2 | inferd, **Qwen3.8-Flash-Next** oQ4e + MTP + QSA, 16 in flight, 64k window | 44.5 | 42 | 0 | 0 | 3.9 | 519 | 36.0 | [raw](../results/code/v1-v1-fn-oq4e-final-medium-32k-w16-b-r2.json) |
-| r0 | inferd, **Qwen3.8-Flash-Next** oQ4e + MTP + QSA, 16 in flight, 64k window | 45.5 | 45 | 0 | 0 | 3.5 | 525 | 36.0 | [raw](../results/code/v1-v1-fn-oq4e-final-medium-32k-w16.json) |
+| r1 | inferd 0.1.1 | 37.5 | 34 | 0 | 0 | 5.2 | 659 | 26.7 | [raw](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/code/v1-v1-q27-inferd011-medium-32k-r1.json) |
+| r2 | inferd 0.1.1 | 39.5 | 35 | 0 | 0 | 5.5 | 637 | 28.0 | [raw](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/code/v1-v1-q27-inferd011-medium-32k-r2.json) |
+| r3 | inferd 0.1.1 | 43.5 | 41 | 0 | 0 | 4.4 | 716 | 27.9 | [raw](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/code/v1-v1-q27-inferd011-medium-32k-r3.json) |
+| r1 | inferd 0.1.0 | 41.5 | 39 | 0 | 0 | 8.7 | 367 | 20.4 | [raw](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/code/v1-v1-q27-inferd-medium-32k-r1.json) |
+| r2 | inferd 0.1.0 | 45.5 | 45 | 0 | 0 | 9.2 | 326 | 20.4 | [raw](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/code/v1-v1-q27-inferd-medium-32k-r2.json) |
+| r3 | inferd 0.1.0 | 40.5 | 38 | 0 | 0 | 14.0 | 265 | 20.4 | [raw](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/code/v1-v1-q27-inferd-medium-32k-r3.json) |
+| r1 | inferd, **8-bit** weights, 16 in flight, 64k window | 43.5 | 41 | 0 | 0 | 6.7 | 480 | 42.4 | [raw](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/code/v1-v1-q27-8bit-fn5-medium-32k-w64k-w16-r1.json) |
+| r2 | inferd, **8-bit** weights, 16 in flight, 64k window | 44.0 | 42 | 0 | 0 | 4.8 | 558 | 41.7 | [raw](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/code/v1-v1-q27-8bit-fn5-medium-32k-w64k-w16-r2.json) |
+| r3 | inferd, **8-bit** weights, 16 in flight, 64k window | 43.0 | 39 | 0 | 0 | 6.6 | 472 | 38.2 | [raw](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/code/v1-v1-q27-8bit-fn5-medium-32k-w64k-w16-r3.json) |
+| b-r1 | inferd, **Qwen3.8-Flash-Next** oQ4e + MTP + QSA, 16 in flight, 64k window | 45.5 | 43 | 0 | 0 | 3.5 | 523 | 36.1 | [raw](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/code/v1-v1-fn-oq4e-final-medium-32k-w16-b-r1.json) |
+| b-r2 | inferd, **Qwen3.8-Flash-Next** oQ4e + MTP + QSA, 16 in flight, 64k window | 44.5 | 42 | 0 | 0 | 3.9 | 519 | 36.0 | [raw](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/code/v1-v1-fn-oq4e-final-medium-32k-w16-b-r2.json) |
+| r0 | inferd, **Qwen3.8-Flash-Next** oQ4e + MTP + QSA, 16 in flight, 64k window | 45.5 | 45 | 0 | 0 | 3.5 | 525 | 36.0 | [raw](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/code/v1-v1-fn-oq4e-final-medium-32k-w16.json) |
 | r1–r3 | Splash 1.3.2 (the benchmark repo's published runs, same settings, same Studio) | 41.5 / 43.0 / 41.5 | 39 / 40 / 38 | 0 | 0 | 6.6–6.8 | 499–506 | 129–131 | the benchmark repo ⁵ |
 
 ⁵ The Splash runs are the benchmark repository's published example files; they are not copied into this repo, so the
@@ -534,20 +539,20 @@ link is to the report that embeds them. In-flight count was not recorded for the
 - **8-bit weights (1 Nov 2026).** mlx-community Qwen3.8-27B 8-bit, DFlash2, same settings except 16 tests in flight
   and a 64k server window (32k output cap). The highest mean so far and the tightest spread, but still within the ±3
   noise of the 4-bit runs. A first attempt with a 32k window lost 3–6 feedback rounds per run to "context too long"
-  (prompt + answer + 31k cap > 32k) and is not quoted ([log](../results/studio/code48.log)).
+  (prompt + answer + 31k cap > 32k) and is not quoted ([log](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/studio/code48.log)).
 - **v2 (120 tests), Qwen3.8-Flash-Next (2 Nov final build):** 62.0/120 at the 32k cap (48 tests capped, 0 errors,
   130 min, 16 in flight), **69.5/120** after re-running the 35 eligible capped tests at a 64k budget (9 still capped;
-  [run](../results/code/v2-v2-fn-oq4e-final-medium-32k-w16.json),
-  [re-run](../results/code/v2-v2-fn-oq4e-final-medium-32k-w16-rerun64k.json)). Qwen3.8-27B 4-bit on the M5 Pro (v2,
+  [run](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/code/v2-v2-fn-oq4e-final-medium-32k-w16.json),
+  [re-run](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/code/v2-v2-fn-oq4e-final-medium-32k-w16-rerun64k.json)). Qwen3.8-27B 4-bit on the M5 Pro (v2,
   32k cap): 30.5/120 with 88 tests capped, so the 27B needs the 64k re-run before it can be compared.
-- **Not run:** the 120-test v2 suite on inferd ([log](../results/studio/code-v2.log) shows two starts and no result
+- **Not run:** the 120-test v2 suite on inferd ([log](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/studio/code-v2.log) shows two starts and no result
   file). The three additional 0.1.1 v1 runs mentioned in the report are not in this repo.
 
 ---
 
 **Same-day comparison behind the website's coding figure (2 November):** inferd default 43.7 (42.5 / 43.5 / 45.0) vs
 Splash 1.5.0 41.8 (39.5 / 41.5 / 44.5), level within run-to-run noise; raw result files and the ablation arms:
-[results/quality-2026-11-02/](../results/quality-2026-11-02/README.md).
+[results/quality-2026-11-02/](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/quality-2026-11-02/README.md).
 
 ## (e) Other models
 
@@ -571,10 +576,10 @@ on the minis (speed.py 1 rep per size, conc.py follow-ups at 32k × 1 / 8 / 16, 
 
 | Model | Decode tok/s, 0.5k / 32k | Prefill tok/s, 4k / 32k | 32k agents ×1 / ×8 / ×16, total tok/s | ×16 per stream | ×16 TTFT median | Raw |
 |---|---|---|---|---:|---:|---|
-| Qwen3.5-9B | 136 / 115 | 5,877 / 5,216 | 117 / 480 / 656 | 45 | 1.2 s | [speed](../results/models/studio/speed-q9.jsonl), [agents](../results/models/studio/conc-q9.jsonl) |
-| Qwen3.6-35B-A3B | 154 / 136 | 7,163 / 6,858 ⁶ | 138 / 414 / 547 | 38 | 1.5 s | [speed](../results/models/studio/speed-q35moe.jsonl), [agents](../results/models/studio/conc-q35moe.jsonl) |
-| Muse Glimmer 30B | 44 / 40 | 1,852 / 1,874 | 39 / 155 / 229 | 16 | 4.2 s | [speed](../results/models/studio/speed-glimmer.jsonl), [agents](../results/models/studio/conc-glimmer.jsonl) |
-| Gemma-4-31B (bf16 KV) | 28 / 20 | 1,493 / 1,155 | 18 / 37 (×4) / – ; 8k × 16: 124 | 9.4 (8k) | 11.8 s (8k) | [speed](../results/models/studio/speed-gemma31.jsonl), [agents](../results/models/studio/conc-gemma31.jsonl) |
+| Qwen3.5-9B | 136 / 115 | 5,877 / 5,216 | 117 / 480 / 656 | 45 | 1.2 s | [speed](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/models/studio/speed-q9.jsonl), [agents](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/models/studio/conc-q9.jsonl) |
+| Qwen3.6-35B-A3B | 154 / 136 | 7,163 / 6,858 ⁶ | 138 / 414 / 547 | 38 | 1.5 s | [speed](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/models/studio/speed-q35moe.jsonl), [agents](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/models/studio/conc-q35moe.jsonl) |
+| Muse Glimmer 30B | 44 / 40 | 1,852 / 1,874 | 39 / 155 / 229 | 16 | 4.2 s | [speed](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/models/studio/speed-glimmer.jsonl), [agents](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/models/studio/conc-glimmer.jsonl) |
+| Gemma-4-31B (bf16 KV) | 28 / 20 | 1,493 / 1,155 | 18 / 37 (×4) / – ; 8k × 16: 124 | 9.4 (8k) | 11.8 s (8k) | [speed](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/models/studio/speed-gemma31.jsonl), [agents](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/models/studio/conc-gemma31.jsonl) |
 
 Agent rows use the final run of each model in the file (`q9-fix`, `q35moe-fix`, `glimmer-fix`; Gemma's only run).
 ⁶ The Qwen3.6-35B-A3B speed file holds two sessions: the first (`q35moe-inferd`, 10:39) prefilled at ~1,960 / ~1,870
@@ -591,15 +596,15 @@ Single run per cell. Decode tok/s at 0.5k / 4k / 32k; prefill tok/s at 4k / 32k;
 
 | Machine | Model | Decode 0.5k / 4k / 32k | Prefill 4k / 32k | 32k × 1 / × 8 / × 16 | Raw |
 |---|---|---|---|---|---|
-| M5 Pro | Qwen3.5-9B | 52.8 / 52.5 / 46.5 | 1,670 / 1,355 | 45.9 / 170 / 223 | [speed](../results/models/m5-pro/speed-q9-m5-pro.jsonl), [agents](../results/models/m5-pro/conc-q9-m5-pro.jsonl) |
-| M5 Pro | Qwen3.6-35B-A3B | 112.5 / 111.0 / 78.2 | 2,460 / 2,264 | 75.6 / 137 / 57.4 ⁷ | [speed](../results/models/m5-pro/speed-q35moe-m5-pro.jsonl), [agents](../results/models/m5-pro/conc-q35moe-m5-pro.jsonl) |
-| M5 Pro | Qwen3.6-35B-A3B, re-run `s48` ⁸ | 112.2 / 111.4 / 78.8 | 2,988 / 2,277 | – / – / 174 | [speed](../results/models/m5-pro/speed-q35moe-m5-pro-s48.jsonl), [agents](../results/models/m5-pro/conc-q35moe-m5-pro-s48.jsonl) |
-| M5 Pro | Muse Glimmer 30B | 16.1 / 16.0 / 14.1 | 419 / 404 | 13.8 / 58.9 / 14.3 ⁷ | [speed](../results/models/m5-pro/speed-glimmer-m5-pro.jsonl), [agents](../results/models/m5-pro/conc-glimmer-m5-pro.jsonl) |
-| M5 Pro | Gemma-4-31B (bf16 KV) ⁹ | 9.9 / 9.1 / 7.8 (16k) | 334 / 303 (16k) | 8k: 8.6 (× 1) / 18.1 (× 3) | [speed](../results/models/m5-pro/speed-gemma31-m5-pro.jsonl), [agents](../results/models/m5-pro/conc-gemma31-m5-pro.jsonl) |
-| M6 | Qwen3.5-9B | 31.0 / 30.6 / 27.3 | 1,017 / 850 | 26.9 / 91.1 / 115 | [speed](../results/models/m6/speed-q9-m6.jsonl), [agents](../results/models/m6/conc-q9-m6.jsonl) |
-| M6 | Qwen3.6-35B-A3B | 79.1 / 82.5 / 56.2 | 1,637 / 1,389 | 53.1 / 92.2 / 28.1 ⁷ | [speed](../results/models/m6/speed-q35moe-m6.jsonl), [agents](../results/models/m6/conc-q35moe-m6.jsonl) |
-| M6 | Qwen3.6-35B-A3B, re-run `spill` ⁸ | 82.2 / 79.4 / 56.9 | 1,837 / 1,392 | – / 92.7 / 87.2 | [speed](../results/models/m6/speed-q35moe-m6-spill.jsonl), [agents](../results/models/m6/conc-q35moe-m6-spill.jsonl) |
-| M6 | Muse Glimmer 30B | 9.2 / 9.1 / 8.4 | 248 / 234 | 8.3 / 32.5 / **pending** | [speed](../results/models/m6/speed-glimmer-m6.jsonl), [agents](../results/models/m6/conc-glimmer-m6.jsonl) |
+| M5 Pro | Qwen3.5-9B | 52.8 / 52.5 / 46.5 | 1,670 / 1,355 | 45.9 / 170 / 223 | [speed](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/models/m5-pro/speed-q9-m5-pro.jsonl), [agents](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/models/m5-pro/conc-q9-m5-pro.jsonl) |
+| M5 Pro | Qwen3.6-35B-A3B | 112.5 / 111.0 / 78.2 | 2,460 / 2,264 | 75.6 / 137 / 57.4 ⁷ | [speed](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/models/m5-pro/speed-q35moe-m5-pro.jsonl), [agents](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/models/m5-pro/conc-q35moe-m5-pro.jsonl) |
+| M5 Pro | Qwen3.6-35B-A3B, re-run `s48` ⁸ | 112.2 / 111.4 / 78.8 | 2,988 / 2,277 | – / – / 174 | [speed](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/models/m5-pro/speed-q35moe-m5-pro-s48.jsonl), [agents](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/models/m5-pro/conc-q35moe-m5-pro-s48.jsonl) |
+| M5 Pro | Muse Glimmer 30B | 16.1 / 16.0 / 14.1 | 419 / 404 | 13.8 / 58.9 / 14.3 ⁷ | [speed](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/models/m5-pro/speed-glimmer-m5-pro.jsonl), [agents](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/models/m5-pro/conc-glimmer-m5-pro.jsonl) |
+| M5 Pro | Gemma-4-31B (bf16 KV) ⁹ | 9.9 / 9.1 / 7.8 (16k) | 334 / 303 (16k) | 8k: 8.6 (× 1) / 18.1 (× 3) | [speed](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/models/m5-pro/speed-gemma31-m5-pro.jsonl), [agents](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/models/m5-pro/conc-gemma31-m5-pro.jsonl) |
+| M6 | Qwen3.5-9B | 31.0 / 30.6 / 27.3 | 1,017 / 850 | 26.9 / 91.1 / 115 | [speed](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/models/m6/speed-q9-m6.jsonl), [agents](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/models/m6/conc-q9-m6.jsonl) |
+| M6 | Qwen3.6-35B-A3B | 79.1 / 82.5 / 56.2 | 1,637 / 1,389 | 53.1 / 92.2 / 28.1 ⁷ | [speed](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/models/m6/speed-q35moe-m6.jsonl), [agents](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/models/m6/conc-q35moe-m6.jsonl) |
+| M6 | Qwen3.6-35B-A3B, re-run `spill` ⁸ | 82.2 / 79.4 / 56.9 | 1,837 / 1,392 | – / 92.7 / 87.2 | [speed](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/models/m6/speed-q35moe-m6-spill.jsonl), [agents](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/models/m6/conc-q35moe-m6-spill.jsonl) |
+| M6 | Muse Glimmer 30B | 9.2 / 9.1 / 8.4 | 248 / 234 | 8.3 / 32.5 / **pending** | [speed](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/models/m6/speed-glimmer-m6.jsonl), [agents](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/models/m6/conc-glimmer-m6.jsonl) |
 | M6 | Gemma-4-31B | not run | not run | not run | 32 GB cannot hold its bf16 KV (≈ 900 KB a token) beside 18 GB of weights |
 
 ⁷ **Collapsed 16-agent cells.** These cells have worst TTFTs of 112 s (35B-A3B, M5 Pro), 263 s (35B-A3B, M6) and 503 s
@@ -647,7 +652,7 @@ Qwen3.8-27B 4-bit on an M4 Pro (no GPU neural accelerators), fixed build: decode
 DFlash2 drafter (15.1 without), prefill ~106 tok/s; conc.py at 4k, total decode 19.0 / 55.7 / 60.9 / 65.0 tok/s at
 1 / 4 / 8 / 16 agents (no drafter: 14.9 / 20.6 / 39.0 / 73.1). **Not fully tested.** See
 [MACHINES.md](MACHINES.md#mac-mini-m4-pro-works-lightly-tested-1-november-2026); raw rows in
-[results/models/m4-pro/](../results/models/m4-pro/). Invalid (wrong kernels or the drafter bug): `*.prefix-bug.jsonl`,
+[results/models/m4-pro/](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/models/m4-pro/). Invalid (wrong kernels or the drafter bug): `*.prefix-bug.jsonl`,
 `speed-m4pro-nodraft.jsonl`, `conc-m4pro-nodraft.jsonl`, `speed-m4pro.jsonl`, `conc-m4pro.jsonl`.
 
 ### (e5) Qwen3.8-27B 8-bit (mlx-community) on the Studio and the M5 Pro (1 Nov 2026)
@@ -663,9 +668,9 @@ Logits match mlx_lm (top-1 ok, cos ≥ 0.9997 on all four sequences), DFlash2 dr
 Single stream (speed.py, 2 cold reps): 130 / 114 / 111 / 108 tok/s decode and 776 / 1,664 / 1,607 / 1,499 tok/s
 prefill at 0.5k / 4k / 16k / 32k. Decode step at 8k: 29.4 / 50.8 / 101.5 ms at B = 1 / 16 / 64 (4-bit 20.1 / 35.3 /
 91.3). At fleet scale 8-bit keeps ~92% of 4-bit throughput. Raw rows:
-[q27-8bit-conc.jsonl](../results/models/studio/q27-8bit-conc.jsonl) (the `q27-8bit` 16k × 32 row at 19:12 is
+[q27-8bit-conc.jsonl](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/models/studio/q27-8bit-conc.jsonl) (the `q27-8bit` 16k × 32 row at 19:12 is
 **invalid**: a second large model was running on the Studio; use the `q27-8bit-rerun` row) and
-[q27-8bit-speed.jsonl](../results/models/studio/q27-8bit-speed.jsonl).
+[q27-8bit-speed.jsonl](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/models/studio/q27-8bit-speed.jsonl).
 
 Mac mini M5 Pro (64 GB), same checkpoint: logits pass; decode step at B=1 103 ms (4-bit 60 ms). speed.py: 33–39
 tok/s decode, 260–430 prefill (4-bit 54–63 and 340–450). 16k fleet, 8 agents: 13.82 turns/min (4-bit 12.72 in the
@@ -674,7 +679,7 @@ overnight 4-bit figure) and are not quoted.
 
 ### (e6) 8-bit vs bf16 KV accuracy at long context (1 Nov 2026)
 
-`engine/tools/kv_check` prefills a long real text and feeds its last 256 tokens teacher-forced (R=1: decode path;
+`backends/metal/tools/kv_check` prefills a long real text and feeds its last 256 tokens teacher-forced (R=1: decode path;
 R=5: verify-attention path), and `kv_ref.py` compares every kept row with mlx_lm (bf16 KV). Qwen3.8-27B 4-bit, two
 texts (engine source, docs), mean KL in nats (top-1 agreement 96–100% in every arm):
 
@@ -699,7 +704,7 @@ released together, each with its own 14,336-token prompt and 6,400 generated tok
 one at a time, so the 8th user waited ~9 minutes for a first token and end-to-end throughput fell to 65 tok/s.
 inferd prefills in chunks interleaved with decoding and admits by KV budget. Harness: [bench/wall.py](../bench/wall.py)
 (distinct prompts, `ignore_eos`, thinking off, greedy); Mac Studio M5 Ultra, one trial per level
-([raw](../results/studio/wall.jsonl), [log](../results/studio/wall.log)).
+([raw](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/studio/wall.jsonl), [log](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/studio/wall.log)).
 
 | Model on inferd (Studio) | N | TTFT median | Last user's first token | Decode, all users generating | End-to-end (A_e2e) |
 |---|---:|---:|---:|---:|---:|
@@ -712,7 +717,7 @@ inferd prefills in chunks interleaved with decoding and admits by KV budget. Har
 | | 8 | 42.0 s | **74.5 s** | **694** | **343** |
 
 **Final build of 2 Nov (819c396: QSA, ~4k tok/s Flash-Next prefill, copy drafts and DFlash2 trees for one stream)**,
-same harness, one trial per level ([raw](../results/studio/wall-final.jsonl), [log](../results/studio/wall-final.log)):
+same harness, one trial per level ([raw](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/studio/wall-final.jsonl), [log](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/studio/wall-final.log)):
 
 | Model on inferd (Studio) | N | TTFT median | Last user's first token | Decode, all users generating | End-to-end (A_e2e) |
 |---|---:|---:|---:|---:|---:|
@@ -727,7 +732,7 @@ same harness, one trial per level ([raw](../results/studio/wall-final.jsonl), [l
 
 **TensorFold with its arrival-order prefill (2 Nov, afternoon).** TensorFold 1.2.1 has an opt-in
 `TENSORFOLD_PREFILL_POLICY=fcfs` (its PR #1843) that our first TensorFold runs did not use. Re-run with it,
-`--parallel 8 --context 32768`, same harness and weights ([log](../results/studio/wall-tf-fcfs.log)):
+`--parallel 8 --context 32768`, same harness and weights ([log](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/studio/wall-tf-fcfs.log)):
 
 | Flash-Next, Studio | N | Last user's first token | Decode, all generating | End-to-end |
 |---|---:|---:|---:|---:|
@@ -741,8 +746,8 @@ below are TensorFold's defaults, which serve one prompt at a time.
 
 **Like for like on the Studio (2 Nov 2026): TensorFold 1.2.1 on the same oQ4e Flash-Next weights, same harness.**
 Default server (one request at a time) and `--parallel 8 --context 32768` (its concurrent mode; at the default 256k
-context the 8 slots don't fit its 70% RAM policy). Raw: [wall-tf.log](../results/studio/wall-tf.log),
-[wall-tf-par8.log](../results/studio/wall-tf-par8.log), rows in [wall.jsonl](../results/studio/wall.jsonl).
+context the 8 slots don't fit its 70% RAM policy). Raw: [wall-tf.log](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/studio/wall-tf.log),
+[wall-tf-par8.log](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/studio/wall-tf-par8.log), rows in [wall.jsonl](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/studio/wall.jsonl).
 
 | Flash-Next oQ4e, Studio | N | Last user's first token | Decode, all users generating | End-to-end (A_e2e) |
 |---|---:|---:|---:|---:|
@@ -777,7 +782,7 @@ identical prompts (fixed run ids, [script](../bench/studio/tf_fixed_prompts.py))
 output** (the same request at 276 and 117 tok/s), mean 216; its fast mode ~275 tok/s drafts ~15.5 tokens per cycle
 (block 16, "lanes width=16"; its counters: 21,068 drafted, 8,890 kept over 20 requests) and commits ~7.5 in ~27 ms. The
 gap is the block length, not the verify kernels: block-16 drafting is in progress. Raw:
-[tfdiag-1.2.1.jsonl](../results/studio/tfdiag-1.2.1.jsonl), [tfcmp-1.2.1.jsonl](../results/studio/tfcmp-1.2.1.jsonl)
+[tfdiag-1.2.1.jsonl](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/studio/tfdiag-1.2.1.jsonl), [tfcmp-1.2.1.jsonl](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/studio/tfcmp-1.2.1.jsonl)
 (speed.py's random run ids make three reps per cell too noisy to rank the engines).
 
 **Update (2 Nov morning): block 16, then 16-node tree verification.** The drafter's top-16 per position grows a
@@ -796,7 +801,7 @@ gap). Fleets level (16k ×8 470 → 478, ×16 575 → 567, 3 cells each); logits
 
 DFlash2 drafts a block of tokens (4, 5 or 8) each cycle and the target verifies them in one pass; acceptance is the
 mean tokens committed per cycle (accepted drafts plus the bonus token). The engine logs it with `INFERD_DEBUG=1`
-("commit N" lines; samples in [results/studio/night3.log](../results/studio/night3.log)). **Most of the figures below
+("commit N" lines; samples in [results/studio/night3.log](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/studio/night3.log)). **Most of the figures below
 come from the study log only**: the per-cycle histograms were read from server logs that are not in this repo.
 
 | Date | Setting | Tokens per cycle | Source |
@@ -971,7 +976,7 @@ the totals are level and inferd's last agent starts 4× sooner. TensorFold did n
 
 TensorFold 1.2.2 (3 Nov) beside 1.2.1, each arm launched exactly as its 1.2.1 run; new options as extra arms
 (`TENSORFOLD_PREFILL_ORDER=srpt`, `--prompt-cache-disk`). inferd 4a1c66a (rows re-used where measured on the same
-defaults: (k)'s wall.py candidates, the 27B mixed arm, the 3 Nov Studio sweep). Raw: [results/tf122/](../results/tf122/).
+defaults: (k)'s wall.py candidates, the 27B mixed arm, the 3 Nov Studio sweep). Raw: [results/tf122/](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/tf122/).
 
 **N agents at once (Studio, wall.py, 3 trials), total s:**
 
@@ -1040,7 +1045,7 @@ The 0.2.0 numbers match or beat the 1–3 November builds within run-to-run nois
 
 Two M6 boxes (32 GB; macOS 27.0 and 27.2, level within noise), same weights (Qwen3.8-27B 4-bit + DFlash2; Qwen3.5-9B
 4-bit and 8-bit) and harness for every engine. Full tables, configs and raw files:
-[results/m6-h2h-2026-11-04/](../results/m6-h2h-2026-11-04/README.md); the benchmark-queue jobs that followed are
+[results/m6-h2h-2026-11-04/](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/m6-h2h-2026-11-04/README.md); the benchmark-queue jobs that followed are
 summarised there too.
 
 - **TensorFold 1.2.2 cannot load the 27B on 32 GB**: refused in all 25 configurations (down to one stream, a 1,024-token
@@ -1059,7 +1064,7 @@ summarised there too.
 ## (p) oMLX 0.7.4.dev1 vs inferd 0.2.0 on the Mac Studio, 4 November
 
 Same weights (Qwen3.8-27B 4-bit + DFlash2; Flash-Next oQ4e; 27B 8-bit) and harness; 0 errors. Full tables and the
-prefill-accelerator estimate: [results/omlx074-2026-11-04/](../results/omlx074-2026-11-04/README.md).
+prefill-accelerator estimate: [results/omlx074-2026-11-04/](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/omlx074-2026-11-04/README.md).
 
 | | inferd 0.2.0 | oMLX 0.7.4.dev1 | oMLX 0.7.3 |
 |---|---|---|---|
@@ -1075,12 +1080,12 @@ packed 4-bit weights directly (no 22.7 GiB int8 copy like inferd's PF8). That ke
 collapse on the Studio: 0.7.3 was already 6.6 s, 0.7.4 5.7–6.0 s, inferd 9.1 s flat.
 
 **Flash-Next with 16 and 32 agents released together (Studio, 4 November, single trial):** raw rows and logs in
-[results/wall1632-2026-11-04/](../results/wall1632-2026-11-04/README.md) (the website's 16/32-agent card).
+[results/wall1632-2026-11-04/](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/wall1632-2026-11-04/README.md) (the website's 16/32-agent card).
 
 ## (q) Benchmark queues on five minis, 4 November (Qwen3.5-9B 4-/8-bit, Qwen3.8-27B)
 
 Every mini (two M6, two M5 Pro, one M4 Pro) ran a job queue on inferd 0.2.0 against TensorFold 1.2.2 (and Splash 1.5
-where installed), same checkpoints and harness. Every table: [results/queue-2026-11-04/](../results/queue-2026-11-04/README.md)
+where installed), same checkpoints and harness. Every table: [results/queue-2026-11-04/](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/queue-2026-11-04/README.md)
 (harness in its `harness/`). Headlines, 16 agents taking turns (total tok/s, inferd vs TensorFold 1.2.2):
 
 | machine | 9B 4-bit, 4k | 9B 4-bit, 16k | 9B 8-bit, 16k |
@@ -1255,7 +1260,7 @@ tokenizers.
 ## (v) M4 Pro prefill: the Neural Engine split on by default (5 November)
 
 Mac mini M4 Pro (20-core GPU, no GPU neural accelerators, 64 GB, macOS 27.0.1), Qwen3.8-27B 4-bit (mlx-community) +
-DFlash2. Raw rows: [results/m4pf-2026-11-05/](../results/m4pf-2026-11-05/).
+DFlash2. Raw rows: [results/m4pf-2026-11-05/](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/m4pf-2026-11-05/).
 
 **Where prefill went before** (`decode_test prefill`, 8,192 tokens, 2,048-row chunks, `PROF_KERNELS=1`): MLX's
 quantized GEMM (`mlx_qmm_sg`) 93.0%, attention (`attn_shared_kv8`) 3.8%, GDN (`gdn_step_r4`) 1.7%, everything else
@@ -1513,7 +1518,7 @@ errors. Total tok/s, mean (min–max), against the same test on 0.3.0 (st030):
 | 64 | 893.9 (892–896) | 848.7 |
 
 Reading: level at 1–4 agents, 2–5% faster from 8 agents up (the drafter-attention kernel, (aa)). The trials agree within
-3%. Raw: [results/studio/st041-27b-16k-followups.jsonl](../results/studio/st041-27b-16k-followups.jsonl). The README
+3%. Raw: [results/studio/st041-27b-16k-followups.jsonl](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/studio/st041-27b-16k-followups.jsonl). The README
 chart now uses these for the 27B's 1–64 points.
 
 ## (ad) Release 0.4.1 on the Mac minis, and the 27B at 128 agents x 3 (5 November)
@@ -1531,12 +1536,12 @@ each on a fresh server, 0 errors. Total tok/s, mean (min-max), and the slowest f
 On the 32 GB M6 the default 8-bit KV pool holds about 91k tokens, fewer than 8 x 16k, so eight agents take turns through
 the SSD tier; `KV4=1` doubles the pool and keeps all eight resident (its accuracy cost is in (o)). The M5 Pro levels off
 from 16 agents at 16k. `examples/run_all.sh` passed 14 of 16 demos on both minis; the two coding-smoke demos need Node
-and `tsx`, which those minis do not have. Raw: [results/minis-041-2026-11-05](../results/minis-041-2026-11-05/).
+and `tsx`, which those minis do not have. Raw: [results/minis-041-2026-11-05](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/minis-041-2026-11-05/).
 
 **Mac Studio, Qwen3.8-27B at 128 agents, three runs** (`bench/quick64.py`, 16k contexts, 2 rounds, every answer
 checked, the 0.4.0 engine): 950.8 / 936.6 / 935.5 tok/s, mean 941.0; wall power 292-294 W, 3.18-3.26 tokens per joule;
 256/256 answers right and all 128 agents generating at once in every run. The README chart's 128-agent 27B point is
-now this mean. Raw: [results/agents-at-once-2026-11-05](../results/agents-at-once-2026-11-05/) (`run-b27-128*`).
+now this mean. Raw: [results/agents-at-once-2026-11-05](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/agents-at-once-2026-11-05/) (`run-b27-128*`).
 
 ## (ae) 128 and 160 agents on the Studio: past 1,600 tok/s, and three new defaults (7–8 November)
 
@@ -1548,7 +1553,7 @@ now this mean. Raw: [results/agents-at-once-2026-11-05](../results/agents-at-onc
 - **Power:** at the wall.
 - **Trials:** a fresh server for every run.
 
-Every run, its server line and its rounds are in [results/s128-2026-11-07](../results/s128-2026-11-07/) (`runs.tsv`,
+Every run, its server line and its rounds are in [results/s128-2026-11-07](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/s128-2026-11-07/) (`runs.tsv`,
 one JSONL per run).
 
 **128 agents, five runs per setting** (4 Nov's setting first; each row adds one change):
@@ -1679,14 +1684,14 @@ starts of the same path, unexplained. `SG_TILES` is on by default up to 40 GPU c
 30-core machine; the M4 Pro, M4 Max and 40-core M3 Max are unmeasured, and the 80-core M3 Ultra keeps the 0.4.2
 routing. Fill rows on W4A8 / QA8 tiles (neural accelerators) are unmeasured and off by default.
 
-Raw rows: [results/m3max-2026-11-15](../results/m3max-2026-11-15/) (its `README.md` names each file).
+Raw rows: [results/m3max-2026-11-15](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/m3max-2026-11-15/) (its `README.md` names each file).
 
 ## (ag) M3 Max prefill: the Neural Engine split, the cause of the cut replies, and a 20-unit default (15 November)
 
 **Setup.** MacBook Pro M3 Max (30-core GPU, 96 GB, no GPU neural accelerators), macOS 27; Qwen3.8-27B 4-bit + DFlash2;
 branch `perf/decode-throughput` on top of 0.4.2, not released. Server runs: the engine alone on a private socket
 (16 running, 1,024-token steps, 6 GiB KV, 24 snapshots), N streams start together on 2,048-token prompts that are not
-in the cache, greedy. Raw rows: [results/m3max-2026-11-15](../results/m3max-2026-11-15/).
+in the cache, greedy. Raw rows: [results/m3max-2026-11-15](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/m3max-2026-11-15/).
 
 **1. The Neural Engine beside this GPU.** `tools/ane_probe`, one FFN slice (hidden 5,120, int8 weights), best ms per
 evaluation:
@@ -1820,7 +1825,7 @@ An external tester's Mac Studio M5 Max (40-core GPU, 128 GB; a desktop, not the 
 `step_tokens` 1024, `max_ctx` 147456. Greedy, thinking off, `max_tokens` 512. Host uptime was about 7 days on
 9 November and about 11 days on 13 November. LM Studio was present but not serving; another local
 OpenAI-compatible server on port 8000 was stopped for the runs. Raw:
-[results/m5max-studio-128g-0.4.1/](../results/m5max-studio-128g-0.4.1/).
+[results/m5max-studio-128g-0.4.1/](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/m5max-studio-128g-0.4.1/).
 
 **9 November, `./run.sh start --model 27b`** (the 128 GB default: 16 agents, 24 GiB KV, 30 snapshots, max ctx
 147456, SSD tier 96 GiB). Start-up: `GPU budget 107.5 GiB; model + state + scratch 21.9, drafter 2.8, PF8 0.0, KV 24.0 -> 48.7 allocated`.
@@ -1890,15 +1895,15 @@ Not product comparisons, but the measurements the design decisions rest on (Mac 
 
 | Measurement | Value | Source |
 |---|---|---|
-| Memory bandwidth, streaming read 1–16 GiB | 1,135–1,142 GB/s | [results/micro-2026-10-29-r2.txt](../results/micro-2026-10-29-r2.txt) |
+| Memory bandwidth, streaming read 1–16 GiB | 1,135–1,142 GB/s | [results/micro-2026-10-29-r2.txt](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/micro-2026-10-29-r2.txt) |
 | fp16 GEMM 4096³, best tile (128×64) | 124 TFLOPS | same |
 | Decode-shaped GEMM (27B MLP, 5120 → 17408), M = 1 → 64 rows | flat at 0.23–0.24 ms (~760 GB/s) | same |
 | int8 × int8 → int32 tensor rate | 223 TOPS | the study log, "W4A8" |
-| All linear layers per step, default routing (`qmv4` at M = 1, W4A8 above), M = 1 / 5 / 16 / 24 | 16.7–17.1 / 19.6 / 20.2 / 24.5 ms (weight-read floor 14.0 ms) | [results/studio/night2.log](../results/studio/night2.log) |
+| All linear layers per step, default routing (`qmv4` at M = 1, W4A8 above), M = 1 / 5 / 16 / 24 | 16.7–17.1 / 19.6 / 20.2 / 24.5 ms (weight-read floor 14.0 ms) | [results/studio/night2.log](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/studio/night2.log) |
 | Host overhead per step | ~0.5 ms (MLX: 8.6 ms) | the study log, "Native engine, day 1" |
 | Raw batched decode, 64 sequences × 2k (no speculation) | 865 tok/s (unscheduled MLX: 591) | the study log, "Ragged batches" |
 | SSD tier restore, 3 agents × 5.3k tokens (MacBook Pro M5 Max) | follow-up TTFT 0.24–0.33 s vs 7.2 s re-prefill; replies identical | the study log, "SSD tier" |
-| Persistent SSD tier across a restart (Studio, 3 × 5.3k) | 6 of 6 replies identical; ~0.23 s restore vs 3 s re-prefill | [results/studio/persist.log](../results/studio/persist.log) |
+| Persistent SSD tier across a restart (Studio, 3 × 5.3k) | 6 of 6 replies identical; ~0.23 s restore vs 3 s re-prefill | [results/studio/persist.log](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/studio/persist.log) |
 
 ---
 
@@ -1923,11 +1928,11 @@ Not product comparisons, but the measurements the design decisions rest on (Mac 
 
 | Item | Sources disagree | What this document uses |
 |---|---|---|
-| Splash 1.5.0 peak wired memory on the Studio | the study log and the 30 Oct report: 224 GiB; [splash-mem.tsv](../results/cmp/splash-mem.tsv) maximum: 211.4 GiB | The raw 211.4, with the discrepancy noted. The 224 may come from a sample not in this file |
+| Splash 1.5.0 peak wired memory on the Studio | the study log and the 30 Oct report: 224 GiB; [splash-mem.tsv](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/cmp/splash-mem.tsv) maximum: 211.4 GiB | The raw 211.4, with the discrepancy noted. The 224 may come from a sample not in this file |
 | Splash at 64 agents on the M5 Pro, 16k | the study log lists it as "–"; the raw file has a 64-agent cell (11.96 turns/min, 32 refused) | The raw cell, with the refusal caveat |
 | Qwen3.6-35B-A3B prefill on the Studio | The raw file holds two sessions (~1,960 and ~7,163 tok/s at 4k) | The second session, as the study log does; both are listed |
-| One agent at 16k on the Studio | 147 (milestone), 142 (0.1.0, quoted in `engine/README.md`), 136 (inferd14), 147 / 157 (inferd14r) | All listed; treat as 136–157 |
-| 256k × 1 on the 0.1.0 build | 102 ([inferd11](../results/cmp/inferd11-agents.jsonl)) and 111 ([inferd12](../results/cmp/inferd12-agents.jsonl)); README quotes 111 | Both listed |
+| One agent at 16k on the Studio | 147 (milestone), 142 (0.1.0, quoted in `backends/metal/README.md`), 136 (inferd14), 147 / 157 (inferd14r) | All listed; treat as 136–157 |
+| 256k × 1 on the 0.1.0 build | 102 ([inferd11](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/cmp/inferd11-agents.jsonl)) and 111 ([inferd12](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/cmp/inferd12-agents.jsonl)); README quotes 111 | Both listed |
 | Engine versions in the 30 Oct report | The 30 Oct internal report compared against Splash 1.3.2 and Kapitsa 0.1.37 (19–22 Oct, raw not in repo); the head-to-head used Splash 1.5.0 and Kapitsa 0.2.24 | The head-to-head only |
 
 **Pending or not run**

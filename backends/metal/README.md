@@ -1,0 +1,297 @@
+# inferd engine
+
+A native inference engine for Apple Silicon, built for many concurrent agents on one model: continuous batching,
+speculative decoding with a DFlash2 drafter, 8-bit paged KV, a prefix cache that hands one agent's context to the
+next, and an SSD tier that parks contexts on disk when memory runs out. C++/Objective-C++ and Metal; no MLX runtime
+in the engine (the front end uses MLX only for the vision tower).
+
+Model: **Qwen3.8-27B** (mlx-community 4-bit, 8-bit or bf16) with the **incoai Qwen3.8-27B-DFlash2** drafter.
+
+## Requirements
+
+- An M5-class or newer GPU (the kernels use the Metal 4 tensor units). M4-family GPUs work but are only lightly
+  tested (Mac mini M4 Pro, 2026-11-01). Tested on M5 Ultra (Mac Studio), M5 Max
+  (MacBook Pro), M5 Pro (Mac mini, 64 GB) and M6 (Mac mini, 32 GB).
+- macOS 27 for the prebuilt `build/` (`build/BUILD-INFO`; a build refuses to start on another macOS major). macOS 26
+  is a beta, source build only, and no 0.5.x release is tested on it: a macOS 26 Metal target computes wrong logits
+  on macOS 27, so one build cannot serve both ([SUPPORT.md](../../SUPPORT.md#platforms)). To build from source, use Xcode (not just the Command Line Tools) and
+  its Metal toolchain (`./build.sh`; if it reports "missing Metal Toolchain", run
+  `xcodebuild -downloadComponent MetalToolchain` once, about 690 MB). With the Command Line Tools selected
+  (`xcode-select -p`), `./build.sh` uses `/Applications/Xcode.app` by itself; `sudo xcode-select -s
+  /Applications/Xcode.app/Contents/Developer` makes that permanent.
+- Python 3.12 with `fastapi uvicorn transformers` for the OpenAI front end, plus `mlx mlx-vlm pillow numpy` for images
+  and `mlx-lm` for the release gate's logits reference, `tools/ref_logits.py` (`requirements.txt`: Pillow 13.0.0,
+  which fixes decoder advisories in 12.3.0). `requirements-test.txt` is the host-test set (CI).
+- Weights: `mlx-community/Qwen3.8-27B-4bit` (revision 10c35caa includes the vision tower; no MTP head),
+  `lmstudio-community` 4-bit or mlx-community 8-bit, and `incoai/Qwen3.8-27B-DFlash2`.
+
+## Run
+
+```bash
+./install.sh --model 27b                 # venv ~/.venvs/inferd + requirements; the 27B + drafter into ~/models,
+                                         # unless a complete copy is already in ~/models, the HF cache or LM Studio
+./install.sh --list                      # what each model name finds, and where (also ./run.sh models)
+./run.sh start --model 27b               # sized from the Mac's memory (docs/MACHINES.md); --dry-run prints it
+# or the explicit form, unchanged:
+python3 -m venv ~/.venvs/inferd && ~/.venvs/inferd/bin/pip install -r requirements.txt
+export MODEL=~/models/Qwen3.8-27B-4bit DRAFT=~/models/Qwen3.8-27B-DFlash2 PY=~/.venvs/inferd/bin/python
+./run.sh 8300 64 2048 140 192 262144     # start: port, max agents, step tokens, KV GiB, snapshots, max context
+curl localhost:8300/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"model":"qwen3.8-27b","messages":[{"role":"user","content":"Hello"}]}'
+./run.sh status 8300                     # pids, engine socket, log paths (exit 0 when both processes run, 3 if not)
+./run.sh stop 8300                       # stop what run.sh started on 8300; exit 0 when nothing is running
+./run.sh clean 8300                      # delete 8300's SSD tier (it persists across restarts); not while running
+```
+
+**Stopping:** always `./run.sh stop PORT`. The engine socket is no longer `/tmp/inferd-PORT.sock` (it lives in an
+owner-only run directory, below), so stopping by `lsof` on that old path finds nothing and would leave inferd running,
+holding its GPU memory. `stop` signals only the processes recorded in its pid files (or, from an older `run.sh`, our
+own inferd / front end found on the port or the old `/tmp` socket): SIGTERM, a wait of up to `STOP_WAIT` (60 s;
+inferd writes the SSD tier on SIGTERM), then SIGKILL. Anything else on the port is reported and left alone. Starting
+on a port first does the same stop. `./test_run.sh` checks stop / status / argument handling with fake processes (no
+model needed); `./test_run_start.sh` checks the named start (options, memory-based sizing, `--dry-run`, where a model
+is found, install.sh's use of a found copy) and that the positional form, stop and status behave as before.
+
+**Where a named model is found** (`tools/models.zsh`, shared by `install.sh` and `run.sh start`): the first complete
+copy of the exact repo id in `$INFERD_MODELS/<dir>` (default `~/models`), then the Hugging Face cache
+(`$HF_HUB_CACHE`, else `$HF_HOME/hub`, else `~/.cache/huggingface/hub`; `models--<org>--<name>/snapshots/<rev>`, the
+one `refs/main` names, else the newest complete one; links into `blobs/` are followed), then LM Studio
+(`$LMSTUDIO_MODELS/<org>/<name>`, default `~/.lmstudio/models`, then `~/.cache/lm-studio/models`). Complete:
+`config.json` and every shard in `model.safetensors.index.json` present and non-empty (or `model.safetensors`).
+Exact repo ids are preferred; the known equivalent builds per name (`MI_EQUIV`, `MI_DRAFT_EQUIV`) are accepted by default
+(since 0.4.0, with a note; `--exact` / `INFERD_EQUIVALENT=0` refuses them); every
+candidate's `config.json` must match `MI_FACTS` (architecture, layers, hidden size, quantization bits and group size),
+so an 8-bit checkpoint is refused for `27b`. The dry run and the start print the chosen copy and why; skipped copies
+are reported as notes. `install.sh --download` forces `hf download` into the models directory. JSON is read with
+JavaScript for Automation (`osascript`), so the search needs no Python.
+
+**API:** a drop-in for vLLM's OpenAI-compatible server ([docs/API-COMPAT.md](../../docs/API-COMPAT.md): every vLLM endpoint
+and request field, and what inferd does with each). `/v1/chat/completions` and `/v1/completions` (streaming and not,
+`n` choices, `logprobs` / `top_logprobs`, penalties, `min_p`, `logit_bias`, `min_tokens`, `stop_token_ids`, tools with
+every `tool_choice`, `response_format` and vLLM's `guided_json` / `guided_choice` / `guided_regex` /
+`structured_outputs`, `usage.prompt_tokens_details.cached_tokens`), `/v1/models`, `/tokenize`, `/detokenize`,
+`/metrics` (Prometheus, `inferd:` names), `/version`, `/ping`, `/health` (503 when the engine process has gone; engine
+errors come back as HTTP errors, or as an SSE `error` event once a stream has started). Embeddings, scoring, audio and
+LoRA endpoints answer 501. Penalties, `min_p`, `logit_bias` and `min_tokens` decode one token per step on the host
+sampler (no speculation) for the requests that use them; `logprobs` stays speculative.
+`backends/metal/frontend/test_vllm_compat.py --url http://127.0.0.1:8300` checks a running server against the whole list.
+
+**Per-agent policy** (optional request fields, top level or under `"inferd": {...}`):
+
+- `max_context`: this agent's cap on prompt + output tokens. A longer prompt gets HTTP 400 `context_length_exceeded`;
+  generation stops at the cap with `finish_reason: "length"`. KV memory is allocated as each agent's context grows,
+  so an 8k agent never holds 128k of memory; the cap stops an agent from growing past its budget.
+- `priority` (integer, -10 to 10, default 0): when the KV pool runs dry, the lowest-priority sequence not yet
+  scheduled in that step is preempted first (newest among equals). Give a long-context coding agent a higher priority
+  than short search agents. It does not reorder admission.
+
+Both act only when a request is admitted or the pool runs out, never per step: decode step times at 1/16/64
+sequences were identical before and after (1 Nov 2026).
+
+**Stop strings:** `stop` (a string or a list of strings) ends generation at the first occurrence in the answer text
+(content and tool-call markup; with thinking on, not the reasoning), trims it (`include_stop_str_in_output: true` keeps
+it) and reports `finish_reason: "stop"`, streaming or not.
+
+**Images:** send them inline (`data:` URLs). Fetching `http(s)` URLs and reading local paths are off by default
+(`INFERD_IMAGE_URLS=1`, `INFERD_IMAGE_FILES=1`; see the trust model below before enabling either).
+The front end keeps up to 256 MiB of recent vision embeddings in RAM per loaded vision tower. A repeat of the
+same decoded pixels reuses these embeddings. For the Qwen3VL processor, repeated image bytes also reuse their
+verified image grid before image decode or resize. Raw bytes and decoded pixels use the same request budgets.
+Set `INFERD_VISION_FEATURE_CACHE_MIB=0` to disable, or set a different size in MiB (256 MiB is about 25k image tokens
+on the 27B, 51k on Flash-Next).
+Logs go to `~/inference/logs/` (`INFERD_LOGS`). `run.sh` requires `MODEL`, checks its arguments and the build, uses
+`PY` (default `python3`), and on a restart stops only the processes it started on that port (pid files; SIGTERM, up
+to `STOP_WAIT`=60 s, then SIGKILL; `run.sh stop PORT` does that alone).
+
+### Security and limits
+
+**Trust model: one trusted local user.** Anyone who can reach the HTTP port, or the engine's Unix socket, can run
+generations and create, offload or delete *any* context or session: context and session names are not ownership,
+and there are no per-user namespaces, quotas or authorization. The front end binds `127.0.0.1` by default, which
+still admits every local process. Do not present inferd as a multi-tenant service. Caches are shared too: a prefix-cache
+or vision-cache hit is visible in response timing, so any client can tell whether an image or a prompt prefix was sent
+recently by someone else.
+
+- `INFERD_API_KEY=<secret>`: every endpoint (`/health` included) requires `Authorization: Bearer <secret>`. It is
+  **required** (the front end refuses to start without one of 16+ characters) when `--host` (`INFERD_HOST=` for `run.sh`)
+  is not a loopback address. One key is one tenant: it keeps other hosts out, it does not isolate agents.
+- `INFERD_API_KEYS_FILE=<file>` (0.5.4): scoped keys (`read`, `metrics`, `admin`), revocable without a restart, with a
+  per-key audit log ([SECURITY.md](../../SECURITY.md#credentials)).
+- The engine socket lives in an owner-only directory (`$TMPDIR/inferd-<uid>`, mode 700; `INFERD_RUN_DIR`), the
+  socket itself is mode 600, and `run.sh` refuses a stale path that is not a socket owned by you. The front end
+  refuses to connect to a socket that is not yours.
+- `INFERD_IMAGE_URLS=1` lets any caller make the server fetch any `http(s)` URL, internal hosts and redirects
+  included; `INFERD_IMAGE_FILES=1` lets any caller read any image file your user can read. Enable them only when
+  every caller is trusted with that access.
+
+**Budgets** (environment; defaults leave 64 agents with 64k contexts untouched). Overload is HTTP 503 with
+`Retry-After` (code `server_overloaded`); oversized input is 413 (`request_too_large`); malformed input is 400 with
+an OpenAI-style error (`max_tokens: 0`, non-finite numbers, wrong types, a session id over 128 characters).
+
+| Variable | Default | Bounds |
+|---|---|---|
+| `INFERD_MAX_BODY_MB` | 100 | one request body (inline images included) |
+| `INFERD_MAX_INFLIGHT` | 256 | requests in progress, open streams included (`/health` exempt) |
+| `INFERD_MAX_INFLIGHT_MB` | 1024 | their bodies together |
+| `INFERD_MAX_PREPROCESS` / `INFERD_PREPROCESS_WAIT` | 16 / 60 s | concurrent tokenize/render/vision jobs; longest wait for one |
+| `INFERD_MAX_MESSAGES` / `INFERD_MAX_PROMPT_CHARS` | 10000 / 8000000 | messages and text characters per request |
+| `INFERD_MAX_PROMPT_TOKENS` / `INFERD_MAX_OUTPUT_TOKENS` | 1048576 / 262144 | rendered prompt; `max_tokens` |
+| `INFERD_EVENT_QUEUE` | 8192 | engine events buffered for a client that stops reading its stream; beyond it the request is cancelled with an SSE error |
+| `INFERD_CLIENT_STALL` | 300 s (0: off) | a stream whose client has read none of its waiting events for this long is cancelled with an SSE error, freeing its engine seat; a slow client that keeps reading is not affected |
+| `INFERD_TOKCACHE_MB` | 256 | tokenizer cache, measured in retained bytes (strings, 4-byte token arrays, entries) |
+| `INFERD_MAX_CONTEXTS` | 256 | saved contexts (a create reserves its slot before it computes: concurrent creates cannot overshoot) |
+| `INFERD_MAX_CONTEXT_MB` | 1024 | estimated bytes all saved contexts retain in the front end (messages, tools, token ids) |
+| `INFERD_EVENT_TIMEOUT` | 1800 s (0: off) | a request with no engine event for this long is abandoned (HTTP 504 / SSE error) and cancelled |
+| `INFERD_IMAGE_DECODE` / `INFERD_IMAGE_DECODE_TIMEOUT` | `subprocess` / 10 s | images (PNG, JPEG, WebP, GIF only) decode in a child process killed at the deadline; `inline` decodes in the front end |
+| `INFERD_MAX_SESSIONS` / `INFERD_SESSION_TTL` | 4096 / 0 (off) | session ids kept; the least recently used idle ones, or those idle past the TTL, are dropped from the engine |
+| `INFERD_GEN_SNAP` | `auto` | decode snapshots (state saved while an answer is generated, thinking off): `auto` takes them only when the chat template renders an earlier answer exactly as generated (Qwen3.8 does; Qwen3.6 drops the empty think block, so its follow-ups resume at the previous prompt's end); `1` / `0` force |
+| `INFERD_RETRY_AFTER` | 2 s | the `Retry-After` value | Greedy requests are always speculated (the drafts are verified exactly). Sampled ones (temperature > 0) use
+speculative sampling where it is exact: `top_k` 1–64 (the GPU sampler sees each verify row's top 64 logits), or `top_k` off with `top_p` < 1 (the nucleus is placed against the full softmax; a row whose nucleus does not fit in the 64 is sampled by the host, `inferd.sampling.host_sampled_rows`). `top_k` above 64, or off with `top_p` 1, decodes one token per step on the host sampler (the full distribution); `"inferd": {"spec_sampling": "truncate"}` opts into truncation to the 64 candidates instead. Omitted `top_k` / `top_p` come from the checkpoint's `generation_config.json` (Qwen3.8: 20 / 0.95), so the default sampled request is speculated. The response's `inferd.sampling` reports the effective settings (src/core/sampling.h, Codex review 2026-11-04 R03). `SPEC_SAMPLE=0` turns speculative sampling off.
+
+### Sizing by machine
+
+| Machine | `run.sh` arguments | SSD tier | Notes |
+|---|---|---|---|
+| M5 Ultra, 256 GB | `8300 64 2048 140 192 262144` | optional | 4.5M tokens of KV: 32 agents × 128k stay resident. 192 snapshots (5 Nov): with 96, a 64-agent fleet re-read contexts (8k fleet, 64 in flight: 59.6 → 95.3 turns/min with 192; +16 GiB of state) |
+| M5 Max / M5 Pro, 64 GB | `8300 16 1024 24 30 147456` | `SPILL_DIR=… SPILL_GIB=96` | ~770k tokens resident |
+| M6, 32 GB | `8300 16 1024 0 8 32768` | `SPILL_DIR=… SPILL_GIB=64` | auto KV: 2.9 GiB (~92k tokens) beside the drafter; agents beyond that queue and swap via SSD. `KV4=1` doubles it (182k: eight 16k agents resident) at a small accuracy cost |
+
+**The drafter on small machines:** keep it on. On the 32 GB M6 (27B 4-bit, 2 Nov 2026) it gives 39 vs 9.5 tok/s
+for one stream and 92 vs 41 / 89 vs 64 total tok/s for 8 / 16 agents with 8k contexts, although it leaves 2.4 GiB of
+KV instead of 5.2; without it, 16 agents' worst time to first token is lower (13 s vs 54 s) because more contexts stay
+resident. It costs ~2.8 GiB there (weights 1.1, context rings 42 MiB per state slot, scratch and verify tapes ~0.8), so
+on 32 GB keep `snapshots` small and `step tokens` at 1024. On GPUs without neural accelerators (M3/M4) a verify row
+costs ~3× a decode row; up to 0.2.0 the drafter lost at 16 agents there (M4 Pro 4k: 65 vs 73 tok/s). Since 9dd55ad (8-bit
+context rings, verify scratch sized for the real rows) it no longer loses: on an external M4 Pro 48 GB (98a2b19, 2 trials
+each, 4k follow-ups) the drafter wins 1.3-1.7x at 1-8 agents, and at 16 agents on and off are level (74.2 / 67.6 vs
+63.6 / 68.1 tok/s; one 9dd55ad trial had read 69.0 vs 63.2 as a win), with about twice the median first token (12-13 s
+vs 6.6-7.1 s). Leave it on for fewer than 16 agents; at 16+ choose by whether throughput or first-token latency matters.
+
+Snapshots (`run.sh`'s fifth argument): about 2 × the agent count. With thinking off, a turn is snapshotted while it
+decodes (when a step ends on a block boundary, at most every 64 tokens, and at its end when that falls on one), so an
+agent's next turn resumes near the end of its previous answer; snapshots made redundant by a newer one on the same
+chain are evicted first. Pure-attention models (Muse Glimmer, Gemma-4) need no snapshots for their cached prefixes.
+
+**KV is bf16 by default** (the `exact` preset, since 21 November 2026), which holds roughly half the tokens of 8-bit KV
+in the same memory. For agent capacity run `--preset fast` (or `KV8=1`): 8-bit KV with no detectable cost on the 27B,
+9B and 4B (it stays off for Gemma-4, where it has one); the server's KV-room messages say so when the preset chose bf16.
+`KV4=1` stores it in 4 bits (Qwen3.5-family models
+with 256-dim heads: the 27B, 9B, 35B-A3B), twice the tokens again: K and V are Hadamard-rotated per head before
+quantizing (the queries rotate alike; the output is rotated back), one scale per token and head. It is not lossless:
+on the 27B at 8k-32k it adds ~0.006 nats of KL against mlx_lm (8-bit KV: ~0.0014) and moves top-1 agreement from
+98-99% to 96-98%, so it stays off unless the pool is what limits you (a 32 GB Mac with 16k agents: on the M6, `KV4=1` takes 8 agents at 16k from 66.6 to 92.6 tok/s and their worst
+first token from 35 s to 4 s, all resident; 4 November 2026). A request whose context does not fit waits; when
+the pool runs dry mid-turn the newest sequence is preempted and resumes from its cached prefix (RAM or SSD).
+
+**Elastic KV** (opt-in since 0.5.6, `ELASTIC_KV=1` or `run.sh start --kv-min / --kv-max / --kv-shared`): for several
+models on one Mac. The pool grows and gives back extents of 16,384 tokens inside one KV budget the engines share
+(`KV_SHARED_GIB`; default the GPU budget less every engine's fixed memory and the headroom), from `KV_MIN_GIB` up to
+`KV_MAX_GIB`. Another engine's want is met from free extents first, then from extents of cached prefixes untouched
+for `ELASTIC_COLD_S` (30 s), evicted to the SSD tier when it is on. `GET /v1/memory` shows the lease and the reasons
+for each grow and reclaim. See [docs/SERVING.md](../../docs/SERVING.md#elastic-kv-several-models-on-one-mac).
+
+## What is different here
+
+- **Agent-first scheduling.** Every admitted agent decodes in the same step (no lane cap), so time to first token
+  stays at 1–5 s with 32 agents. Admission is by KV budget, not count, and preemption parks a context in the prefix
+  cache or on SSD instead of failing.
+- **Context hand-off.** A block trie with recurrent-state snapshots: an agent's follow-up turn, a fork, or a second
+  agent on the same document resumes from the cached prefix (98–99% cache hits in fleet tests). Evicted chains are
+  written to the SSD tier content-addressed and restored at ~2 GB/s on a later match.
+- **Self-tuning speculation.** The draft block (4, 5 or 8) is chosen per load regime from measured step times and
+  acceptance, so 1 agent and 32 agents each get the block that maximises their throughput.
+- **Integer verify path (opt-in).** W4A8 linears (`W4A8=1`) and int8 query × int8 KV attention (`--preset fast`) on
+  the tensor units, head-plane KV pages.
+
+## Numbers (31 October 2026, M5 Ultra, Qwen3.8-27B 4-bit, agents with 512-token turns)
+
+Total tok/s (Splash 1.5.0 on the same Mac in brackets):
+
+| Context | 1 agent | 4 | 8 | 16 | 32 |
+|---|---|---|---|---|---|
+| 16k | 142 (172) | 366 (354) | 485 (369) | 563 (369) | 606 |
+| 32k | 150 (148) | 405 (321) | 465 (391) | 518 (354) | 549 |
+| 64k | 146 (147) | 323 (292) | 363 (311) | 390 (300) | 430 (311) |
+| 128k | 146 (149) | 270 (265) | 291 (268) | 292 (266) | |
+| 256k | 111 (132) | 190 (187) | 187 | | |
+
+The full comparison is in [docs/RESULTS.md](../../docs/RESULTS.md).
+
+## Known limits
+
+- One model family (Qwen3.8 / Qwen3.5-style hybrid attention + Gated DeltaNet). The 4-bit mlx-community build has no
+  MTP head (its current revision does have the vision tower).
+- One agent at 16k (142 vs 172) and at 256k (111 vs 132) trails Splash; prefill is ~10% behind it.
+- The SSD tier is a cache: it is cleared when the model, drafter or KV geometry changes. Otherwise it **persists across
+  `run.sh stop` and restarts** (that is the point: agents' contexts come back from it), so it keeps its disk space
+  (up to `SPILL_GIB`, 64–96 GiB under `run.sh start`) in `~/Library/Caches/inferd/spill-<port>` or `SPILL_DIR`.
+  `./run.sh clean [port]` deletes that port's tier (`<dir>/inferd-spill` and its lock, in the directory the last start
+  used) and refuses while a server runs on the port.
+- Elastic KV (`ELASTIC_KV`) is for the Qwen3.8 / 3.5 / 3.6 server (`inferd`) only; the DeepSeek and
+  Inkling servers keep fixed pools. A model without an SSD tier (Flash-Next) recomputes the prefixes it gave back.
+
+## Tuning knobs (environment)
+
+Every knob is registered in `src/core/config.h` with its class (correctness, ops, perf, debug, experiment, tool), its
+kind when it changes outputs (exact, approx, drafter-only, model-defined), its default or default rule, its range and a
+one-line doc. `inferd ... --print-config` (also `decode_test`, `spec_test`, `ds_server`) prints every
+knob as that run resolved it, with a correctness hash, then exits; inferd prints after its warm-up, the test tools after
+their run. An unknown knob-like name in the environment (`DRAFT_BLOK=8`) and a value that does not parse cleanly
+(`W4A8_MAX=64k`, read as 64 as before) get a start-up warning.
+
+**Presets** (`--preset NAME` or `INFERD_PRESET`; an explicit knob in the environment always wins; the server's first
+log line names the preset):
+
+| preset | what it turns on | cost | gain |
+|---|---|---|---|
+| `exact` (**the default** since 21 Nov 2026) | nothing: bf16 KV, bf16 activations, every approximation off | inside mlx_lm's band on every measured model | — |
+| `fast` | `KV8` + `ATTN_IQ` (the same on every Mac class) | no detectable cost on the 27B, 9B, 4B (KV8 stays off for Gemma-4) | ~2× the KV tokens; 8-stream decode −5 to −26% step time |
+| `legacy` | the defaults before 21 Nov (KV8, ATTN_IQ, W4A8, QA8 / PF8 auto rules, MOE_QA8, the ANE machine rule) | see the opt-ins below | for comparing with older numbers only |
+
+**Opt-ins with a measured cost** (in no preset; never switched on automatically; costs from
+results/p0-2026-11-20 and results/p0-minis-2026-11-21, "D10" = the exact-pass rule):
+
+| knob | what | cost | gain |
+|---|---|---|---|
+| `W4A8=1` | int8 activations for 3..`W4A8_MAX` rows (QA8, MOE_QA8, PF8 need it) | **fails our D10 gate** on the 27B (with `QA8=-1`, KV8: median KL ×2.0–2.5, dKL +0.009 to +0.014, CIs in results/q27fleet-2026-11-29) as on the 4B/9B 4-bit (×2.1–2.7); in no preset | 8-stream decode / verify −21 to −28% step time (27B) |
+| `QA8=1` (`-1`: where it applies) | int8-activation prefill GEMM, ≥ `QA8_MIN` rows | 27B dKL +0.013–0.016; 4B/9B 4-bit fail D10; Gemma ×1.73 | prefill +34–53% (27B Studio), +41–63% (minis) |
+
+**The 27B's int8 line (named opt-in, not a preset):** `--preset fast W4A8=1 QA8=-1` (fast + int8 activations, the
+0.4.2 defaults' numerics). It fails D10 (above), so neither `exact` nor `fast` turns it on; use it only where that cost is
+acceptable for the throughput (Studio 8k agent fleet: see results/q27fleet-2026-11-29).
+| `MOE_QA8=1` | int8 activations for routed experts (needs QA8 on) | 35B dKL +0.0004–0.0019, not significant | part of the 35B's +28–37% prefill |
+| `PF8=1` (`-1`: the old room rule) | rotated int8 prefill GEMM with int8 weight copies | 9B 8-bit fails D10 (×3.3) | 9B 8-bit prefill +53–65% (M5 Pro) |
+| `ANE_UNITS=N` (`-1`: the old machine rule) | FFN units on the Neural Engine during prefill (fp16, rotated W8A8) | 27B on M4 Pro: none detectable vs mlx_lm | 27B prefill +65–71% (M4 Pro) |
+| `DS_A8=256 DS_A8D=256` | DeepSeek V4.1 int8 experts / down projections | level with exact on 7 positions (one prompt) | served prefill +11–13% |
+
+`KV8` (1 in `fast`, 0 in `exact`), `KV4` (4-bit KV, opt-in, 0: twice the tokens of 8-bit KV at a measured accuracy cost, see above),
+`STATE_BF16` (0.4.2, opt-in, 0: the Gated DeltaNet state stored in bf16, arithmetic still fp32; half the state memory and
+traffic, +3-7% total tok/s at 8-16 agents on the M5 Pro, M6 and Studio, and the M6's slowest 16k first token at 16
+agents 55 s → 6 s; KL vs mlx_lm +0.0001-0.0003),
+`RING8` (8-bit drafter context rings: drafts only, the output stays exact; 1, 0 = bf16), `ATTN_IQ` (int8 queries, 1 in `fast`, 0 in `exact` and under `KV4`), `SPEC_AUTO` (self-tuning block, 1), `DRAFT_BLOCK` (widest block, 16; the drafter's trained block is 8),
+`SPEC_BLOCKS` (fixed block by load, e.g. `8:4,16:3`), `ADMIT_RESERVE` (generated tokens budgeted per admitted turn,
+512), `SPILL_DIR`/`SPILL_GIB`, `W4A8` (opt-in, above), `INFERD_DEBUG` (per-step logs and the tuner table), `SPILL_DEBUG`,
+`SPEC_ROWS` (verify rows to size the drafter and GDN tapes for; default from the block policy, 0 = the old
+max_running x 16 sizing), `SNAP_GEN` (decode snapshot interval, 128; 0 off; taken only for requests the front end marks, see `INFERD_GEN_SNAP`), `SNAP_GEN_FORCE` (N > 0: with N or more decoders, shorten blocks to land
+every `SNAP_GEN`; 0, default: cost 4-6%), `SNAP_REDUNDANT` (evict snapshots superseded on their chain first, 1), `PREFIX_ANY` (pure-attention models resume at any cached block without a snapshot slot, 1),
+`TREE` (token-tree verification for one greedy decoder: nodes per tree, 16, or 8 under `SG_POLICY`; 0 = chains), `TREE_SEQS` (decoders that
+get trees, 1), `TREE_GPU` (build the trees on the GPU, 0), `TREE_TEMP` (1.5), `TREE_KIDS` (4).
+`SG_TILES` (no neural accelerators: 8-row GEMM tiles from 6 rows; on up to 40 GPU cores, measured on an M3 Max only; 0 =
+the 0.4.2 routing), `SG_POLICY` (the block policy for those tiles, 1: start at 8 for one or two decoders and 4 above,
+tuner 2/3/4/5/8, 8-node trees), `SPEC_FILL` (the spare rows of a step's last GEMM row tile go out as extra verify rows,
+up to this many a sequence; 8 with `SG_TILES`, 0 with neural accelerators until measured there; +8-15% at 3, 5 and 7
+streams on the M3 Max), `SPEC_FILL_PRIO` (best acceptance first, 1).
+`QA8` (int8-activation prefill GEMMs on the checkpoint's packed 4-bit weights, no copy; adapted from oMLX's
+`oq_a8_nax`, see NOTICE; an opt-in, 0 by default: 1 force, -1 = where it applies (neural accelerators, not Flash-Next;
+an auto `PF8=-1` then stays off)), `QA8_MIN` (rows, 256), `QA8_TILE` (tile index; default 2 = 128x64 on 30+ GPU cores, 1 = 64x64 below), `QA8_RF` (grid order, 0 = column tiles fastest).
+`MOE_QA8` (Qwen3.6-35B-A3B: routed experts on int8 activations in prefill and verify steps of 16+ rows; opt-in, 0),
+`MOE_ROUTER_GEMM` (rows from which the 35B's router is a GEMM, 64; 0 off), `DRAFT_ATTN_MMA` (drafter attention on
+simdgroup matrices for blocks of up to 8 rows, 1).
+`WARMUP` (inferd runs two throwaway requests before it listens, so the first real request does not pay for the
+GPU's first use of the weights; 1, 0 off), `PSO_LOG` (log every pipeline creation and its time).
+See `CLAUDE.md` in the project root for the rest.
+
+## Changes
+
+Every release, with breaking changes called out, is in [CHANGELOG.md](../../CHANGELOG.md); measured figures and the
+full notes are in each [GitHub release](https://github.com/Incept5-AI/inferd/releases).

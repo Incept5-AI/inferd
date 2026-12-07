@@ -1,6 +1,6 @@
 # Model revisions
 
-`install.sh --model <name>` and `run.sh start --model <name>` know four named models and, since 0.7.1, one drafter-only name (`engine/tools/models.zsh`).
+`install.sh --model <name>` and `run.sh start --model <name>` know four named models and, since 0.7.1, one drafter-only name (`backends/metal/tools/models.zsh`).
 Since 0.5.1, `install.sh` downloads each name at the revision below and a named start prefers that snapshot in the
 Hugging Face cache (`INFERD_UNPINNED=1` takes the repository's current `main`). In 0.5.0 a download took the current
 `main`, so a later upload by the publisher changed what you got. The revisions are what each name resolved to on

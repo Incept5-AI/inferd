@@ -1,7 +1,7 @@
 # Testing inferd
 
 This page says what needs testing, how to test it, and how to report what you find. All numbers quoted come from
-the study log (summarised in [EXPERIMENTS.md](EXPERIMENTS.md)) or from the raw rows in [`results/`](../results). If a claim here disagrees
+the study log (summarised in [EXPERIMENTS.md](EXPERIMENTS.md)) or from the raw rows in [`results/`](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results). If a claim here disagrees
 with the study log, the study log is right. Please open an issue for the mismatch.
 
 Coverage legend used throughout:
@@ -86,7 +86,7 @@ On the minis, `agents.py` runs N:N fleets: M6 at 8 to 64 agents (8k and 16k), M5
 | Thinking on (`enable_thinking`, `reasoning_content`) | **Light** | Most benchmarks run with thinking off. The coding suite ran at effort `medium`. |
 | Streaming SSE, `stream_options.include_usage`, `cached_tokens` | **Tested** | The harnesses read these fields. |
 | Client disconnect / cancel | **Untested** | `serve.py` sends `cancel` when a stream ends early, but nothing tests it. |
-| **Tool calling** through the OpenAI API | **Works** (1 Nov 2026) | `<tool_call>` output comes back as `message.tool_calls` / streaming `delta.tool_calls`, parallel calls included. Unit test `engine/frontend/test_tools.py`; live in `examples/tools-*`. |
+| **Tool calling** through the OpenAI API | **Works** (1 Nov 2026) | `<tool_call>` output comes back as `message.tool_calls` / streaming `delta.tool_calls`, parallel calls included. Unit test `backends/metal/frontend/test_tools.py`; live in `examples/tools-*`. |
 | **JSON mode / `response_format` / structured output** | **Light** | `response_format`, `guided_json` / `guided_choice` / `guided_regex` / `structured_outputs` ([API-COMPAT.md](API-COMPAT.md)); `test_structured.py`, `test_vllm_compat.py`. |
 | User `stop` sequences, `stop_token_ids`, vLLM request fields | **Light** | `test_tools.py`; `test_vllm_compat.py` (fixture mode in CI, `--url` against a live server: every vLLM endpoint and field, [API-COMPAT.md](API-COMPAT.md)). |
 | Neural Engine prefill split (`ANE_UNITS`) | **Light** (M6 fleets; one M3 Max) | +12–23% on M6 fleets. +3% on the M5 Pro, so not used there. 30-core M3 Max (96 GB): default since 15 Nov (20 units), 4k prefill +47–53%, and every token of 8 cold streams checked against mlx_lm (RESULTS.md (ag)). M4 / M4 Pro: opt-in (`ANE_UNITS=26`) until an agent fleet has run there with the 15 Nov fix for the cut replies. |
@@ -111,10 +111,10 @@ On the minis, `agents.py` runs N:N fleets: M6 at 8 to 64 agents (8k and 16k), M5
 seq 1: cos 0.99996  max|diff| 0.412  KL 0.00004  top1 ok (' the')  top5 overlap 5/5
 ```
 
-Run everything from `engine/`, because the tools load `build/core.metallib` relative to the current directory:
+Run everything from `backends/metal/`, because the tools load `build/core.metallib` relative to the current directory:
 
 ```bash
-cd engine
+cd backends/metal
 export M=/path/to/Qwen3.8-27B-4bit
 PY=/path/to/venv/bin/python        # needs mlx and mlx_lm (see CONTRIBUTING.md)
 
@@ -265,7 +265,7 @@ as the template: it compares replies against a reference and expects all of them
 
 ### 2.6 Tool calls and structured output
 
-Tool calls are parsed (`python3 engine/frontend/test_tools.py`, 8 tests, no engine needed). Live checks: run
+Tool calls are parsed (`python3 backends/metal/frontend/test_tools.py`, 8 tests, no engine needed). Live checks: run
 `examples/tools-web-search` and `examples/tools-shell`, streaming and not, thinking on and off, with multiple calls
 per turn and arguments that contain JSON strings. Structured output (`response_format`) is still unsupported.
 
@@ -276,7 +276,7 @@ per turn and arguments that contain JSON strings. Structured output (`response_f
 ### 3.1 Smoke tests: after every kernel or scheduler change (seconds to minutes)
 
 ```bash
-cd engine && ./build.sh
+cd backends/metal && ./build.sh
 # 1. Correctness (§2.1): chunks 1, 5, 24 (and 256, 1536 on `make ... 4 2048` after any build or GEMM change);
 #    compare must pass: top-1 everywhere, cos >= 0.999 on seqs 1-3 (typically 0.9995+)
 # 2. Decode step times at B = 1 / 16 / 64. ALWAYS run this after touching a shared kernel.
@@ -306,7 +306,7 @@ same machine**, not against these.
 ### 3.2 Server smoke (minutes)
 
 ```bash
-MODEL=$M DRAFT=$D ./run.sh 8300 64 2048 140 96 262144     # Studio sizing; see engine/README.md for the minis
+MODEL=$M DRAFT=$D ./run.sh 8300 64 2048 140 96 262144     # Studio sizing; see backends/metal/README.md for the minis
 python3 bench/studio/conc.py --url http://127.0.0.1:8300 --model qwen3.8-27b --label smoke-<commit> \
   --mode followup --ctx 32k --n 1,16 --max-tokens 512 --timeout 7200 --out results/smoke-<commit>-agents.jsonl
 ```
@@ -347,7 +347,7 @@ PYTHONPATH=bench/studio python3 bench/agents.py --url http://127.0.0.1:8300 --mo
 
 (`agents.py` imports `speed.py`, which is why `PYTHONPATH` is set.) For a cell `N:K`, K requests are in flight and the
 rest of the fleet stays parked in the cache. The older five-cell set is `4:4,8:8,8:4,16:16,16:4` with 3 rounds
-(`fleet-inferd2.sh` (lab script, not published)). Server sizing for the minis is in `engine/README.md`. They use `kv_gib 0` (auto), an SSD
+(`fleet-inferd2.sh` (lab script, not published)). Server sizing for the minis is in `backends/metal/README.md`. They use `kv_gib 0` (auto), an SSD
 tier, and `max_ctx` = context + 8k (24576 for 16k, 40960 for 32k).
 
 **Shared-prefix fleet** (`bench/shared_prefix.py`): N agents fan out on one shared document, then take turns of about

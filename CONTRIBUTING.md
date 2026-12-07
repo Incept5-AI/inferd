@@ -10,7 +10,7 @@ Start with these:
 1. **[`docs/EXPERIMENTS.md`](docs/EXPERIMENTS.md)**, the summary of the study log. Every design decision, measured number, failed experiment and dated
    post-mortem ("Diagnosed YYYY-MM-DD: …") is there. It's long, so read it with this file open. When it disagrees with
    anything else, it's the source of truth.
-2. **[`engine/README.md`](engine/README.md)**, the release README: install, run, API, sizing per machine.
+2. **[`backends/metal/README.md`](backends/metal/README.md)**, the release README: install, run, API, sizing per machine.
 3. **[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)**: how a step, the scheduler and the caches fit together.
 4. **[`docs/TESTING.md`](docs/TESTING.md)**: what's tested, what isn't, and how to test and report.
 5. **[`docs/ROADMAP.md`](docs/ROADMAP.md)**: what to improve next, with evidence and priorities.
@@ -19,26 +19,26 @@ Start with these:
 
 | Path | What it is |
 |---|---|
-| `engine/src/qwen35.h` | The model: fused projections, paged KV (32-token blocks, head-plane layout), GDN state slots, ragged steps (`set_batch` + `encode_step`), the kernel routing per M |
-| `engine/src/core/scheduler.h` | Continuous batching, chunked prefill, the prefix cache (block trie + GDN snapshots), admission, preemption, the draft-block tuner |
-| `engine/src/core/spill.h` | The SSD tier under the prefix cache (content-addressed blocks, per-chain state files, optional persistence) |
-| `engine/src/spec/` (`drafter.h` interfaces, `dflash2.h`), `kernels/model/spec.metal` | The DFlash2 drafter, speculative verify / accept / replay, speculative sampling |
-| `engine/src/moe.h`, `kernels/moe/moe.metal` | MoE (Qwen3.6-35B-A3B smoke port) |
-| `engine/src/ane.h`, `kernels/model/ane.metal` | The Neural Engine FFN split for prefill (`ANE_UNITS`) |
-| `engine/src/backend/metal/gpu.h`, `weights.h`, `json.h` | Metal device/pipelines, checkpoint loading (bits detected per tensor), a small JSON parser |
-| `engine/kernels/common/core.metal` | Our kernels: `qmv4/8`, embeddings, norms, GDN, attention prep, `attn_gqa` + `attn_combine` |
-| `engine/kernels/linear/w4a8.metal` | W4A8 / W8A8 GEMMs: int8 activations × the checkpoint's 4-/8-bit weights on the integer tensor path |
-| `engine/kernels/attn/attn_paged.metal`, `attn_mpp.metal` | Paged NAX verify attention, and the `matmul2d` verify/cascade/chunk-tile attention |
-| `engine/kernels/*/mlx_*.metal`, `linear/qmm_splitk.metal` | MLX's NAX quantized matmul, bf16 GEMM and flash attention (vendored), plus our split-K derivative |
-| `engine/src/ops/route.h`, `linear.h` | The GEMM route table (kernel per row range and weight format, `INFERD_DEBUG` dump) and its Metal dispatch |
-| `engine/third_party/mlx/` | MLX v0.32.3 kernel headers, MIT. Unmodified except for the patches listed in its `README` |
-| `engine/tools/server.mm` → `build/inferd` | The engine as a server on a Unix socket (JSON lines) |
-| `engine/frontend/serve.py`, `vision.py` | The OpenAI-compatible API (chat template, tokenizer, SSE, usage) and the vision tower (MLX) |
-| `engine/tools/decode_test.mm`, `spec_test.mm` | Correctness and timing tools (see below) |
-| `engine/tools/ref_logits.py` | The mlx_lm reference for `decode_test check` |
+| `backends/metal/src/qwen35.h` | The model: fused projections, paged KV (32-token blocks, head-plane layout), GDN state slots, ragged steps (`set_batch` + `encode_step`), the kernel routing per M |
+| `backends/metal/src/core/scheduler.h` | Continuous batching, chunked prefill, the prefix cache (block trie + GDN snapshots), admission, preemption, the draft-block tuner |
+| `backends/metal/src/core/spill.h` | The SSD tier under the prefix cache (content-addressed blocks, per-chain state files, optional persistence) |
+| `backends/metal/src/spec/` (`drafter.h` interfaces, `dflash2.h`), `kernels/model/spec.metal` | The DFlash2 drafter, speculative verify / accept / replay, speculative sampling |
+| `backends/metal/src/moe.h`, `kernels/moe/moe.metal` | MoE (Qwen3.6-35B-A3B smoke port) |
+| `backends/metal/src/ane.h`, `kernels/model/ane.metal` | The Neural Engine FFN split for prefill (`ANE_UNITS`) |
+| `backends/metal/src/backend/metal/gpu.h`, `weights.h`, `json.h` | Metal device/pipelines, checkpoint loading (bits detected per tensor), a small JSON parser |
+| `backends/metal/kernels/common/core.metal` | Our kernels: `qmv4/8`, embeddings, norms, GDN, attention prep, `attn_gqa` + `attn_combine` |
+| `backends/metal/kernels/linear/w4a8.metal` | W4A8 / W8A8 GEMMs: int8 activations × the checkpoint's 4-/8-bit weights on the integer tensor path |
+| `backends/metal/kernels/attn/attn_paged.metal`, `attn_mpp.metal` | Paged NAX verify attention, and the `matmul2d` verify/cascade/chunk-tile attention |
+| `backends/metal/kernels/*/mlx_*.metal`, `linear/qmm_splitk.metal` | MLX's NAX quantized matmul, bf16 GEMM and flash attention (vendored), plus our split-K derivative |
+| `backends/metal/src/ops/route.h`, `linear.h` | The GEMM route table (kernel per row range and weight format, `INFERD_DEBUG` dump) and its Metal dispatch |
+| `backends/metal/third_party/mlx/` | MLX v0.32.3 kernel headers, MIT. Unmodified except for the patches listed in its `README` |
+| `backends/metal/tools/server.mm` → `build/inferd` | The engine as a server on a Unix socket (JSON lines) |
+| `backends/metal/frontend/serve.py`, `vision.py` | The OpenAI-compatible API (chat template, tokenizer, SSE, usage) and the vision tower (MLX) |
+| `backends/metal/tools/decode_test.mm`, `spec_test.mm` | Correctness and timing tools (see below) |
+| `backends/metal/tools/ref_logits.py` | The mlx_lm reference for `decode_test check` |
 | `bench/` | Load harnesses (`studio/conc.py`, `studio/speed.py`, `agents.py`, `shared_prefix.py`, `spill_test.py`) and the driver scripts that produced `results/` |
-| `micro/` | Microbenchmarks from the first days (bandwidth, `matmul2d` types, MLX baselines) |
-| `results/`, `reports/` | Raw benchmark rows (`.jsonl`) and the HTML reports built from them |
+| `backends/metal/micro/` | Microbenchmarks from the first days (bandwidth, `matmul2d` types, MLX baselines) |
+| `results/` (history only) | Raw benchmark rows (`.jsonl`) up to v0.7.2: `git archive v0.7.2 results \| tar x` ([docs/RESULTS.md](docs/RESULTS.md)) |
 
 ## Prerequisites
 
@@ -63,10 +63,10 @@ Start with these:
 
   ```bash
   python3.12 -m venv ~/.venvs/inferd
-  ~/.venvs/inferd/bin/pip install -r engine/requirements.txt   # fastapi uvicorn transformers mlx mlx-vlm mlx-lm pillow numpy
+  ~/.venvs/inferd/bin/pip install -r backends/metal/requirements.txt   # fastapi uvicorn transformers mlx mlx-vlm mlx-lm pillow numpy
   ```
 
-  (`engine/install.sh` does this, and also handles a venv made by uv, which has no pip.)
+  (`backends/metal/install.sh` does this, and also handles a venv made by uv, which has no pip.)
 
   The benchmark harnesses in `bench/` use only the standard library.
 
@@ -94,7 +94,7 @@ family is chosen from `config.json`'s `model_type`. They're untuned smoke ports 
 ## Build
 
 ```bash
-cd engine && ./build.sh
+cd backends/metal && ./build.sh
 ```
 
 This compiles every `kernels/*/*.metal` to `build/core.metallib` (`xcrun metal -std=metal4.0`) and builds the server
@@ -106,7 +106,7 @@ the compile list and the `xcrun metallib` line.
 ## Run the server
 
 ```bash
-cd engine
+cd backends/metal
 export MODEL=/path/to/Qwen3.8-27B-4bit DRAFT=/path/to/Qwen3.8-27B-DFlash2 PY=~/.venvs/inferd/bin/python
 ./run.sh 8300 64 2048 140 96 262144     # port, max agents, step tokens, KV GiB, snapshot slots, max context
 curl localhost:8300/v1/chat/completions -H 'Content-Type: application/json' \
@@ -117,7 +117,7 @@ curl localhost:8300/v1/chat/completions -H 'Content-Type: application/json' \
   `~/inference/logs/inferd-<port>.log` and `serve-<port>.log`, and the start-up lines report memory, KV pool size and
   slots. Running it again on the same port replaces the old server.
 - **Always set `MODEL` and `PY`.** The script's defaults point at the original development machine's paths.
-- Sizing per machine is in `engine/README.md`. For example, a 64 GB Mac uses `8300 16 1024 24 30 147456` with
+- Sizing per machine is in `backends/metal/README.md`. For example, a 64 GB Mac uses `8300 16 1024 24 30 147456` with
   `SPILL_DIR=… SPILL_GIB=96`, and a 32 GB Mac uses `8300 4 1024 3 8 40960` with an SSD tier. **On the Mac Studio,
   give an explicit KV size**: auto sizing (`kv_gib` 0) has hung it with a small model.
 - Without `DRAFT`, speculation is off. Requests with `temperature` > 0 use speculative sampling where it is exact: `top_k` 1–64 (the GPU sampler sees each verify row's top 64 logits), or `top_k` off with `top_p` < 1 (the nucleus is placed against the full softmax; a row whose nucleus does not fit in the 64 is sampled by the host, `inferd.sampling.host_sampled_rows`). `top_k` above 64, or off with `top_p` 1, decodes one token per step on the host sampler (the full distribution); `"inferd": {"spec_sampling": "truncate"}` opts into truncation to the 64 candidates instead. Omitted `top_k` / `top_p` come from the checkpoint's `generation_config.json` (Qwen3.8: 20 / 0.95), so the default sampled request is speculated. The response's `inferd.sampling` reports the effective settings (src/core/sampling.h, Codex review 2026-11-04 R03). When
@@ -135,7 +135,7 @@ Run these after every kernel or scheduler change. They take seconds to minutes. 
 [TESTING §2–3](docs/TESTING.md).
 
 ```bash
-cd engine
+cd backends/metal
 export M=$MODEL D=$DRAFT
 $PY tools/ref_logits.py make $M /tmp/toks.txt 4 2048     # seq 0 repetitive, 1-3 real text (docs, scheduler source)
 for c in 1 24 256 1536; do ./build/decode_test check $M /tmp/toks.txt /tmp/eng.bin $c && $PY tools/ref_logits.py compare $M /tmp/toks.txt /tmp/eng.bin; done
@@ -161,12 +161,12 @@ The workflow so far:
 2. **Build on a Mac with the Metal toolchain** (`./build.sh`).
 3. **Run where the hardware is.** Either sync the source and build there:
    ```bash
-   rsync -a engine/ <studio>:inferd/engine/
-   ssh <studio> 'cd inferd/engine && ./build.sh'
+   rsync -a backends/metal/ <studio>:inferd/backends/metal/
+   ssh <studio> 'cd inferd/backends/metal && ./build.sh'
    ```
    or, for a machine with no toolchain, build locally and copy the build. Use the same macOS major version on both.
    ```bash
-   rsync -a engine/build/ <mini>:inferd/engine/build/
+   rsync -a backends/metal/build/ <mini>:inferd/backends/metal/build/
    ```
 4. **Smoke-test** (above). For kernel work, a Mac mini M5 Pro is a fine dev box: same NAX units, about 1/3 the speed.
    Use 2k prompts there, because its GPU runs out of memory with 8 × 6k speculative runs.
@@ -190,14 +190,14 @@ The workflow so far:
   int spec_wide = getenv("SPEC_WIDE") ? atoi(getenv("SPEC_WIDE")) : 4;   // why 4: measured ...
   ```
   New experimental paths go in **off by default** behind a knob, and are made default only after a server A/B on the
-  Studio *and* a logits check. Document user-facing knobs in `engine/README.md`.
+  Studio *and* a logits check. Document user-facing knobs in `backends/metal/README.md`.
 - **Kernels.**
   - Make modes template parameters or function constants, not runtime branches. A runtime branch in a final store
     made W4A8 1.7× slower.
   - Instantiate for every row count the caller can send.
   - Handle all three weight precisions (4/8/16).
 - **Vendored MLX code stays unmodified** unless there's no alternative. Any patch must be minimal, gated by a function
-  constant, and listed in `engine/third_party/mlx/README`.
+  constant, and listed in `backends/metal/third_party/mlx/README`.
 - **After touching any shared kernel**, always measure the 27B decode at **B = 1 / 16 / 64**
   (`decode_test bench $M 1,16,64 2048`) **and** verify blocks (rows 5 and 8), and run the logits check. A change that
   only touched the head-shape templating once cost 15–23% at B = 16–64 while B = 1 and the logits looked fine.
@@ -275,7 +275,7 @@ Each of these has already cost someone hours. Most come with a study-log post-mo
 
 **Tooling**
 
-- The tools load `build/core.metallib` relative to the current directory, so run them from `engine/`. `inferd` uses
+- The tools load `build/core.metallib` relative to the current directory, so run them from `backends/metal/`. `inferd` uses
   `INFERD_HOME`, which `run.sh` sets.
 - On macOS, zsh doesn't word-split `${x:+--flag $x}`. Write `--flag=$x`.
 
@@ -285,9 +285,9 @@ Every pull request runs the host-only tests in CI (`.github/workflows/host-tests
 protocol, grammar/sampler and SSD-tier tests under AddressSanitizer and UndefinedBehaviorSanitizer, and the front
 end's hardening (auth, budgets, validation, Unicode, cancellation, disconnects over a real socket, context admission),
 structured-output, tool-call, stop-string, streaming, image-decoder, logits-gate-fixture and benchmark-client tests.
-They need no GPU and no weights; `engine/requirements-test.txt` lists their Python packages.
+They need no GPU and no weights; `backends/metal/requirements-test.txt` lists their Python packages.
 
-A release candidate also passes the hardware gate on each qualified Mac, from `engine/` after `./build.sh`, with no
+A release candidate also passes the hardware gate on each qualified Mac, from `backends/metal/` after `./build.sh`, with no
 other model process running:
 
 ```bash
@@ -319,8 +319,8 @@ drafter revisions and the machine with every result, and compare like with like.
     near speculation;
   - the machine, macOS, env knobs and thermal state ([TESTING §4](docs/TESTING.md#4-how-to-report-a-result));
   - the study log entry.
-- Don't commit weights, `build/`, SSD-tier directories or logs. Raw result rows (`.jsonl`) under `results/` are
-  welcome when the PR quotes them.
+- Don't commit weights, `build/`, SSD-tier directories or logs. Raw result rows (`.jsonl`) are no longer kept in
+  the tree (the archive up to v0.7.2 is in the history): attach the rows a PR quotes to the PR.
 - Don't put usernames, home paths, hostnames or IP addresses in code, scripts or results. Refer to machines by
   hardware name (Mac Studio M5 Ultra, Mac mini M6, …).
 - **Privacy and identity scan.** CI runs `tools/privacy_scan.py` on every push and pull request: no host names, home

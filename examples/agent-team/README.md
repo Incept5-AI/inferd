@@ -31,7 +31,7 @@ With plenty of memory nothing is evicted, both runs look the same, and the compa
 `run_all.sh`, whose server has a large pool). To see the API work, start inferd small, for example:
 
 ```bash
-cd engine && ./run.sh 8300 8 1024 1 8 32768       # 8 sequences, 1 GiB of KV (~32k tokens), 8 cached snapshots: 16 slots
+cd backends/metal && ./run.sh 8300 8 1024 1 8 32768       # 8 sequences, 1 GiB of KV (~32k tokens), 8 cached snapshots: 16 slots
 ```
 
 The pressure in this demo comes mostly from **snapshot slots**, not KV blocks. Qwen3.8 is a hybrid model: a cached

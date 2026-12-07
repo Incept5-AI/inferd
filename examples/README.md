@@ -37,7 +37,7 @@ server, which is how the engine comparisons in [docs/RESULTS.md](../docs/RESULTS
 ## Start the server
 
 ```bash
-cd engine
+cd backends/metal
 export MODEL=~/models/Qwen3.8-27B-4bit          # mlx-community 4-bit (revision 10c35caa+ has the vision tower)
 export DRAFT=~/models/Qwen3.8-27B-DFlash2       # incoai/Qwen3.8-27B-DFlash2
 VISION=1 PY=~/.venvs/inferd/bin/python DRAFT_BITS=4 ./run.sh 8300 16 1024 16 32 32768
@@ -52,8 +52,8 @@ front end's vision tower on machines with 64 GB or less. Text-only runs can drop
 by port:
 
 ```bash
-cd engine && ./run.sh status 8300
-cd engine && ./run.sh stop 8300
+cd backends/metal && ./run.sh status 8300
+cd backends/metal && ./run.sh stop 8300
 ```
 
 Builds before 3 November 2026 have no `status`/`stop` and put the engine socket at `/tmp/inferd-PORT.sock` (newer
@@ -76,7 +76,7 @@ All scripts default to `http://127.0.0.1:8300/v1`; set `INFERD_URL` to point els
   generation stops at the cap with `finish_reason: "length"`. The server-wide maximum still applies: prompt +
   `max_tokens` above `run.sh`'s last argument is refused.
 - **Tool calls** come back OpenAI-style (`message.tool_calls`, `finish_reason: "tool_calls"`), and `role: "tool"`
-  results go back in. This needs the November 2026 front end (`engine/frontend/serve.py` with tool-call parsing).
+  results go back in. This needs the November 2026 front end (`backends/metal/frontend/serve.py` with tool-call parsing).
   With streaming, content streams normally and the tool calls arrive whole in one final delta.
 - **The prefix cache** resumes an agent's next turn from where its last prompt ended. Keep each agent's effort fixed:
   the effort is written into the system prompt, so changing it changes the prefix.

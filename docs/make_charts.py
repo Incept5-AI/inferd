@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """make_charts.py -- static SVG charts for docs/RESULTS.md, built from the raw result files (Python 3.9+, stdlib only).
 
-Every chart reads the raw rows under results/ and writes one self-contained SVG to docs/img/. Each SVG has an explicit
+Every chart reads the raw rows under results/ (not in the tree after v0.7.2: restore the archive first with
+`git archive v0.7.2 results | tar x` at the repository root) and writes one self-contained SVG to docs/img/. Each SVG has an explicit
 white background (so it reads on light and dark pages), labelled axes with units, a legend, and a footer naming the
 source files and the date of the data.
 

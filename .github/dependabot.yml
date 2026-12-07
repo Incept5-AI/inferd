@@ -4,10 +4,10 @@
 # their updates also need the logits gate before they ship in a release.
 version: 2
 updates:
-  # The front end's and the release gate's Python dependencies: engine/requirements.txt (run time) and
-  # engine/requirements-test.txt (host tests, CI). Both live in engine/.
+  # The front end's and the release gate's Python dependencies: backends/metal/requirements.txt (run time) and
+  # backends/metal/requirements-test.txt (host tests, CI). Both live in backends/metal/.
   - package-ecosystem: pip
-    directory: /engine
+    directory: /backends/metal
     schedule:
       interval: weekly
       day: monday

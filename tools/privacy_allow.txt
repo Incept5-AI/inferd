@@ -4,8 +4,3 @@
 
 # The project's public contact address (SECURITY.md).
 allow \binfo@incept5\.com\b
-
-# Legacy raw benchmark archive (Nov 2026): directory names and driver scripts there name the test machines. The tree
-# scan skips it until the archive leaves this repository (plan: results move to the private results database). Lines a
-# commit adds under results/ are still scanned.
-skip results/*

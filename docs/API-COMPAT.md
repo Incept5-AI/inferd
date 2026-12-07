@@ -1,6 +1,6 @@
 # vLLM / OpenAI API compatibility
 
-inferd's HTTP front end (`engine/frontend/serve.py`) aims to be a drop-in for vLLM's OpenAI-compatible server:
+inferd's HTTP front end (`backends/metal/frontend/serve.py`) aims to be a drop-in for vLLM's OpenAI-compatible server:
 OpenAI SDKs, LiteLLM, LangChain and code written against vLLM's extra request fields should work unchanged. Every
 documented vLLM field and endpoint is in one of three states:
 
@@ -8,12 +8,12 @@ documented vLLM field and endpoint is in one of three states:
 - **ignored**: accepted with no effect, for a documented reason (listed below);
 - **rejected**: a clean OpenAI-style error (`{"error": {"message", "type", "code", "param"}}`, HTTP 400 or 501).
 
-None of them should crash, hang or silently do something else. `engine/frontend/test_vllm_compat.py` checks all of
+None of them should crash, hang or silently do something else. `backends/metal/frontend/test_vllm_compat.py` checks all of
 this: with `--url` it runs against a live server and prints the table below; without it, CI runs it against the real
 front end and a fake engine (`.github/workflows/host-tests.yml`).
 
 ```bash
-python3 engine/frontend/test_vllm_compat.py --url http://127.0.0.1:8300 [--key $INFERD_API_KEY] [--markdown out.md]
+python3 backends/metal/frontend/test_vllm_compat.py --url http://127.0.0.1:8300 [--key $INFERD_API_KEY] [--markdown out.md]
 ```
 
 ## Endpoints

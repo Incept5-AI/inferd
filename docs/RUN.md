@@ -28,7 +28,7 @@
 
 Environment: `INFERD_PRESET=exact|fast` ([PRESETS.md](PRESETS.md)), `VISION` (default 1; `VISION=0` for text only), `INFERD_API_KEY` (bearer token) or
 `INFERD_API_KEYS_FILE` (scoped keys; one of them required when `INFERD_HOST` is not loopback; SECURITY.md), `INFERD_MODELS` (default `~/models`), `INFERD_LOGS`. `./run.sh --help`
-has the complete list; `engine/docs/KNOBS.md` lists every engine setting.
+has the complete list; `backends/metal/docs/KNOBS.md` lists every engine setting.
 
 ## Choosing a drafter for Qwen4
 

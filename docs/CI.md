@@ -27,15 +27,15 @@ accepted as the committer of a merge made on github.com). An outside contributor
 either rewrites the commits with their noreply address, or a maintainer adds `identity <their address>` to
 `tools/privacy_allow.txt` on `main` first (merged unrebased, their commits keep their identity).
 
-`tools/privacy_allow.txt` also lists public strings the rules would flag, and the paths the tree scan skips: today the
-legacy raw-results archive under `results/`, whose directory names and driver scripts name test machines. Lines a
-commit adds there are still scanned. Locally: `git config core.hooksPath tools/hooks` runs the same scan before every
+`tools/privacy_allow.txt` also lists public strings the rules would flag. It can name paths the tree scan skips
+(`skip <glob>`); none is skipped today (the legacy raw-results archive under `results/`, the one skipped path, left the
+tree after v0.7.2). Locally: `git config core.hooksPath tools/hooks` runs the same scan before every
 push.
 
 ## What hosted runners cannot do
 
 - **Metal kernels.** The kernels are Metal 4 and must be built on macOS 27 with Xcode's Metal toolchain (never a lower
-  target: [build.sh](../engine/build.sh)). The hosted `xcode-27` image (macOS 27.0, Xcode 27.0 to 27.2) does not
+  target: [build.sh](../backends/metal/build.sh)). The hosted `xcode-27` image (macOS 27.0, Xcode 27.0 to 27.2) does not
   include the toolchain component; the `metal-build` job downloads it (about 690 MB) and runs `./build.sh`. It is
   marked `continue-on-error` until it has passed; when it does, make it required. Even when it builds, hosted Macs are
   virtual machines without the M5's GPU neural accelerators, so no GPU test runs there.
@@ -44,8 +44,8 @@ push.
   **self-hosted macOS runner**: an M5-family Mac (or newer) on macOS 27 with Xcode and its Metal toolchain, the gate's
   model weights on local disk, and nothing else loading a model while a job runs. An M1 to M4 Mac additionally covers
   the no-neural-accelerator paths.
-- **The CUDA engine.** `spark/engine/build.sh` compiles for `sm_121a` with CUDA 13, links CUTLASS and NCCL
-  (`spark/fetch_deps.sh`, which needs docker) and its tests need the GPU. A hosted Linux runner has no CUDA toolkit;
+- **The CUDA engine.** `backends/cuda/engine/build.sh` compiles for `sm_121a` with CUDA 13, links CUTLASS and NCCL
+  (`backends/cuda/fetch_deps.sh`, which needs docker) and its tests need the GPU. A hosted Linux runner has no CUDA toolkit;
   installing CUDA 13 for arm64 Linux on every run is possible in principle for a compile-only check (`nvcc -c` needs
   no GPU), but it is untested here and slow, so it is not in CI. The Spark checks need a **self-hosted arm64 Linux
   runner on a DGX Spark** (GB10, CUDA 13, docker, the gate's weights), with no serving model sharing the GPU while a
@@ -54,4 +54,4 @@ push.
 ## Tiers that are not on GitHub yet
 
 S1 (same-bits byte-compare or KL per touched model) and the nightly regression matrix need the self-hosted runners
-above; until then they run by hand with `engine/tools/release_gate.sh` and the gate tools in `engine/gate/`.
+above; until then they run by hand with `backends/metal/tools/release_gate.sh` and the gate tools in `backends/metal/gate/`.

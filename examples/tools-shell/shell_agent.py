@@ -3,7 +3,7 @@
 Tight budget: max_context 4096, reasoning effort none (thinking off).
 
     python3 shell_agent.py ["your task"]     # server on http://127.0.0.1:8300 (INFERD_URL to change)
-Python standard library only. Needs inferd's front end with tool-call parsing (engine/frontend/serve.py, Nov 2026).
+Python standard library only. Needs inferd's front end with tool-call parsing (backends/metal/frontend/serve.py, Nov 2026).
 
 The guard, not the model, is the security boundary: commands are parsed with shlex (no shell), the program must be on
 the allow-list, shell metacharacters are refused, and every path argument must resolve inside the sandbox.
