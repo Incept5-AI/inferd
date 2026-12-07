@@ -1,6 +1,6 @@
 # inferd knobs
 
-Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 674 knobs: 68 same-bits, 125 bit-changing, 241 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 105 experimental, 135 tooling.
+Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 676 knobs: 68 same-bits, 125 bit-changing, 242 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 106 experimental, 135 tooling.
 
 Values are those after the preset layer and before any model rule; `*` = the default has a model / machine / launch rule (see the doc). `--knobs` (or `INFERD_KNOBS=1`) prints the same table from a binary; `--print-config` prints the values a loaded server resolved.
 
@@ -152,7 +152,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `X1_LOOK` | bit-changing | all | 0 | 0 | 0 | 0 | StepPipeline (refactor X1, stage 3; needs X1_PICK=1 and no drafter): while every running request decodes greedily with no grammar, logit processing or logprobs and nothing waits, step n+1 (tokens fed from step n's picks on the GPU) is recorded and submitted before step n's picks are read. Drains (wa... |
 | `HY4_CLASS` | bit-changing | hy4 | 1 | 1 | 1 | 1 | hy4_server: no mixed steps (a decode step never shares a step with a prefill chunk, IDEAS #76: batch-invariant replies); 0 = mixed steps. Read in tools/hy4_server.mm |
 
-## perf (265)
+## perf (266)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -421,6 +421,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `HY4_PREFIX_ALIGN` | bit-changing? | hy4 | 32 | 32 | 32 | 32 | hy4_server with HY4_PREFIX_FAST: reused prefix lengths are a multiple of this (else of the prefill rows) |
 | `HY4_PREFIX_MIN` | bit-changing? | hy4 | 256 | 256 | 256 | 256 | hy4_server: the shortest matched prefix a slot reuses |
 | `HY_MQ_MIN` | bit-changing? | hy4 | 1073741824 | 1073741824 | 1073741824 | 1073741824 | Hy4: rows from which prefill uses the prefill MQA kernels (hy_lmqa_mq*); default never, so a prefill row has the decode row's bits; 16 = the old split (other prefill bits) |
+| `Q4_BLOCK_CAP` | bit-changing? | all | 8 | 8 | 8 | 8 | DFlash2 on Qwen4-35B-A3B: the most rows of a draft block (0.7.1 capped it at 8 for a verify bug found to be the PLE n-gram ids, q4-single 6 Dec) |
 
 ## ops (44)
 
@@ -471,7 +472,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `HY_ENGRAM_RESIDENT` | same-bits | hy4 | 0* | 0* | 0* | 0* | Hy4 Engram tables read into anonymous memory once (the same bytes; ~9.9 GiB a layer at 4-bit g32); 0 = a read-only mapping (pages on first touch) [default: hy4_server: 1 (set at start unless given); tools: 0] |
 | `INFERD_KNOBS` | same-bits | all | 0 | 0 | 0 | 0 | 1 (or --knobs): print the knob table (class, landing class, models, default, exact / fast / legacy / ane values, resolved value) after the preset layer, then exit; no model is loaded |
 
-## debug (56)
+## debug (57)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -531,6 +532,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `HY_FORCE_DENSE` | experimental | hy4 | 0 | 0 | 0 | 0 | Hy4: sparse attention layers run dense (debug only) |
 | `HY_GPU_TIME` | experimental | hy4 | 0 | 0 | 0 | 0 | Hy4 ops context: record GPU time per command buffer |
 | `HY_PROF` | experimental | hy4 | 0 | 0 | 0 | 0 | Hy4 ops context: per-dispatch profile |
+| `PLE_IDS_STALE` | experimental | all | 0 | 0 | 0 | 0 | A/B only (wrong outputs): DFlash2 verify rows on Qwen4 keep the host's placeholder PLE n-gram ids, as 0.7.0 / 0.7.1 did |
 
 ## experiment (49)
 

@@ -150,16 +150,19 @@ struct Checkpoint {
       if (man["key"].type == json::Value::Str && man["key"].s == key) {
         auto h = std::make_unique<formats::SafetensorsSource>(cd);  // a cache hit converts nothing (pf.c cleared below)
         for (auto& u : man["unwritten"].a) h->t.erase(u.s);
-        // A start with the MTP head (MTP=1 / DRAFT=mtp) needs mtp.*, which an entry written by a start without it lists
-        // unwritten (or, before 0.6.5, never held): convert again, and the entry is rewritten with them.
-        const char* dr = knob::raw(KN::DRAFT);
-        const bool want_mtp = knob::on(KN::MTP) || (dr && std::string(dr) == "mtp");
-        auto has_mtp = [](const auto& tm) {
-          auto it = tm.lower_bound("mtp.");
-          return it != tm.end() && it->first.rfind("mtp.", 0) == 0;
+        // A start with the MTP head (knob::mtp_head_wanted(), the config's own decision) needs every mtp.* tensor,
+        // which an entry written by a start without it lists unwritten (or, before 0.6.5, never held): convert again,
+        // and the entry is rewritten with them. The whole head, not "any mtp.*": a start without the head still reads
+        // the head's two hc_norm weights (Qwen35::detect_norm_fold scans every layers.*.hc_norm, 0.7.0+), so a
+        // qdump-written entry held 2 of the 70 and passed an "any" check, and the start died "MTP: no mtp.* tensors"
+        // (0.7.1, results/convcache-mtp-2026-12-06). Starts without the head take the hit exactly as before.
+        auto head_missing = [&] {
+          for (auto it = c->t.lower_bound("mtp."); it != c->t.end() && it->first.rfind("mtp.", 0) == 0; ++it)
+            if (!h->t.count(it->first)) return true;
+          return false;
         };
-        if (want_mtp && has_mtp(c->t) && !has_mtp(h->t)) {
-          fprintf(stderr, "load: conversion cache %s has no MTP head: converting again to add it\n", cd.c_str());
+        if (knob::mtp_head_wanted() && head_missing()) {
+          fprintf(stderr, "load: conversion cache %s lacks the MTP head: converting again to add it\n", cd.c_str());
           // Close the entry's file before it is rewritten: SafetensorsSource never closes its descriptors, and an open
           // descriptor keeps the deleted file's blocks (a 32 GB M6, 9.5 GiB free: the rewrite ran out of space).
           std::set<int> fds;
