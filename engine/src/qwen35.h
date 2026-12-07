@@ -63,7 +63,8 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   // ix_tail (Qwen4-35B-A3B, GQ 8): QSA_IX without the gathered / union paths. set_batch puts the indexed rows last in
   // qsa_rows, and attn_qsa takes the first qsa_nsp - qsa_noff (every other sparse row) as before.
   bool ix_tail = false;
-  std::vector<int> ix_tail_rows;  // set_batch: this step's indexed rows, appended to qsa_rows after the others
+  std::vector<std::pair<int, int>> ix_tail_rows;  // set_batch: this step's indexed rows (row, its chunk's first row),
+                                                  // appended to qsa_rows after the others
   void knobs_ix() {
     qsa_ix = ix_ok ? knob::i(KN::QSA_IX) : 0;        // 1 qsa_ix (scalar, exact class), 2 qsa_nx (tensor units)
     // QSA_IX auto (fn15, 24 Nov, main's rule): in the server, unset QSA_IX = 2 iff the GPU has neural accelerators and
@@ -79,6 +80,18 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
       snprintf(why, sizeof why, knob::set(KN::QSA_IX) ? "set explicitly" : "default of the test tools");
     }
     fn_row1 = row1_ok && knob::i(KN::FN_ATTN_ROW1);
+    // QSA_SCORE_NX auto (QSA_IX's rule): in the server, unset = 1 iff the GPU has neural accelerators (prompt chunk at
+    // 200k tokens -7%, 7 Dec 2026); the test tools keep 0 (their stored references). Prefill output bits depend on it.
+    const bool snx_auto = !knob::set(KN::QSA_SCORE_NX) && knob::is_server();
+    const int snx = snx_auto ? (g.nax ? 1 : 0) : knob::i(KN::QSA_SCORE_NX);
+    qsa_snx = cfg.qsa && g.nax && cfg.qsa_heads == 4 && cfg.qsa_dim == 128 && snx;  // qsa_score_nx
+    static bool said_snx = false;
+    if (cfg.qsa && knob::is_server() && !said_snx) {
+      said_snx = true;
+      fprintf(stderr, "inferd: QSA_SCORE_NX=%d (%s): Flash-Next indexer scores of prompt chunks %s; prefill output bits depend on it\n",
+              qsa_snx ? 1 : 0, snx_auto ? (g.nax ? "auto: NAX GPU" : "auto: no NAX") : "set explicitly",
+              qsa_snx ? "on qsa_score_nx (tensor units)" : "on qsa_score");
+    }
     if (!g.nax) qsa_ix = std::min(qsa_ix, 1);  // qsa_nx (bf16 KV) / qsa_nx_kv8 (8-bit KV): NAX GPUs only
     static bool said = false;
     if (ix_ok && knob::is_server() && !said) {
@@ -740,6 +753,12 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   int dbg_splits = 0;  // the last encode_attn's partial splits (tools/qsa_ix_test reads attn_part with it)
   BufRef qsa_ixrows;
   std::vector<uint8_t> qsa_isix;
+  // QSA_SCORE_NX: per sparse row, its sequence's first row when the sequence has more than kMaxBlock rows in the step
+  // (a prefill chunk; its rows are scored on the tensor units in runs of one sequence), else -1 (qsa_score). Kept
+  // with the batch state: encode_qsa reads it.
+  std::vector<int> qsa_pfkey;
+  int qsa_npf = 0;  // sparse rows of prefill chunks this step
+  bool qsa_snx = false;
 
   // GPU copy of one slot's recurrent state (conv + GDN) to another: prefix-cache snapshot and restore.
   size_t ple_slot_bytes() const { return ple_state.buf ? (size_t)kPleHist * cfg.hc * cfg.hidden * 2 : 0; }
@@ -1129,6 +1148,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     qsa_maxnb = 0;
     qsa_maxn = 0;
     qsa_nix = 0;
+    qsa_npf = 0;
     n_row1 = qsa_noff = n_mode0 = n_direct = 0;
     ix_tail_rows.clear();
     if (h.stage != cur_stage) {  // the other staging set (lookahead): this step's tables go into their own buffers
@@ -1233,7 +1253,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
           // QSA_IX: a prefill chunk's sparse rows take qsa_ix; qsa_maxn then describes the tile rows only
           const bool ix = qsa_ix && n > kMaxBlock;
           if (ix && ix_tail) {  // appended after the step's other sparse rows (below)
-            ix_tail_rows.push_back(t);
+            ix_tail_rows.emplace_back(t, r0);
             qsa_maxnb = std::max(qsa_maxnb, (p + 1) / cfg.qsa_ratio);
             continue;
           }
@@ -1242,6 +1262,9 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
           qsa_noff += ix || r1;
           if (ix) qsa_ixrows.ptr<int>()[qsa_nix++] = t;
           else if (!r1) qsa_maxn = std::max(qsa_maxn, n);
+          if ((size_t)qsa_nsp >= qsa_pfkey.size()) qsa_pfkey.resize(std::max<size_t>(64, 2 * qsa_pfkey.size()));
+          qsa_pfkey[qsa_nsp] = n > kMaxBlock ? r0 : -1;
+          qsa_npf += n > kMaxBlock;
           qsa_rows.ptr<int>()[qsa_nsp++] = t;
           qsa_maxnb = std::max(qsa_maxnb, (p + 1) / cfg.qsa_ratio);
         }
@@ -1249,11 +1272,15 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
       // sparse rows attend to at most topk * ratio + ratio - 1 positions (attention splits are planned on that)
       max_ctx = std::max(max_ctx, nd < n ? std::max(nd ? pos0 + nd : 0, cfg.qsa_dense_end()) : pos0 + n);
     }
-    for (const int t : ix_tail_rows) {  // ix_tail: the indexed rows after every other sparse row
+    for (const auto& [t, key] : ix_tail_rows) {  // ix_tail: the indexed rows after every other sparse row
       if ((size_t)qsa_nsp >= qsa_isix.size()) qsa_isix.resize(std::max<size_t>(64, 2 * qsa_isix.size()));
       qsa_isix[qsa_nsp] = 1;
       qsa_noff++;
       qsa_ixrows.ptr<int>()[qsa_nix++] = t;
+      // prefill-chunk rows (an indexed row always is one): their chunk's key, as above, for the QSA_SCORE_NX runs
+      if ((size_t)qsa_nsp >= qsa_pfkey.size()) qsa_pfkey.resize(std::max<size_t>(64, 2 * qsa_pfkey.size()));
+      qsa_pfkey[qsa_nsp] = key;
+      qsa_npf++;
       qsa_rows.ptr<int>()[qsa_nsp++] = t;
     }
     if (verify && T > tape_rows && io.spec_end > tape_rows) {  // the scheduler puts verify blocks first; tools stay small
@@ -1305,6 +1332,8 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     int qsa_nu = 0, qsa_ulrows = 0;  // qsa_ulrows sizes the union tiles' key split (QSA_UNION_BOUND): MTP's drafter
                                      // passes call set_batch between the target's set_batch and its encode
     int max_ctx = 1, attn_units = 1, nax_tiles = 1, n_out = 0, sh_tiles = 0, qsa_nsp = 0, qsa_maxnb = 0, qsa_maxn = 0;
+    std::vector<int> qsa_pfkey;
+    int qsa_npf = 0;
     bool any_multi = false, any_nax = false, any_mpp = false, any_mpp32 = false, any_chunk = false, any_ext = false,
          any_sample = false, any_sample_full = false, samp_wide = false, cascade = false;
     std::vector<FlashSeq> flash;
@@ -1320,6 +1349,8 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     b.qsa_ixrows = qsa_ixrows; b.qsa_nix = qsa_nix;
     b.row1_rows = row1_rows; b.n_row1 = n_row1; b.qsa_noff = qsa_noff; b.n_mode0 = n_mode0; b.n_direct = n_direct;
     b.qsa_nsp = qsa_nsp; b.qsa_maxnb = qsa_maxnb; b.qsa_maxn = qsa_maxn;
+    b.qsa_npf = qsa_npf;
+    if (qsa_npf) b.qsa_pfkey.assign(qsa_pfkey.begin(), qsa_pfkey.begin() + qsa_nsp);
     b.max_ctx = max_ctx; b.attn_units = attn_units; b.nax_tiles = nax_tiles; b.n_out = io.n_out; b.sh_tiles = sh_tiles;
     b.any_multi = any_multi; b.any_nax = any_nax; b.any_mpp = any_mpp; b.any_mpp32 = any_mpp32;
     b.any_chunk = any_chunk; b.any_ext = io.any_ext; b.any_sample = io.any_sample; b.any_sample_full = io.any_sample_full; b.samp_wide = io.samp_wide; b.cascade = cascade;
@@ -1335,6 +1366,8 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     qsa_ixrows = b.qsa_ixrows; qsa_nix = b.qsa_nix;
     row1_rows = b.row1_rows; n_row1 = b.n_row1; qsa_noff = b.qsa_noff; n_mode0 = b.n_mode0; n_direct = b.n_direct;
     qsa_nsp = b.qsa_nsp; qsa_maxnb = b.qsa_maxnb; qsa_maxn = b.qsa_maxn;
+    qsa_npf = b.qsa_npf;
+    if (qsa_npf) std::copy(b.qsa_pfkey.begin(), b.qsa_pfkey.end(), qsa_pfkey.begin());
     max_ctx = b.max_ctx; attn_units = b.attn_units; nax_tiles = b.nax_tiles; io.n_out = b.n_out; sh_tiles = b.sh_tiles;
     any_multi = b.any_multi; any_nax = b.any_nax; any_mpp = b.any_mpp; any_mpp32 = b.any_mpp32;
     any_chunk = b.any_chunk; io.any_ext = b.any_ext; io.any_sample = b.any_sample; io.any_sample_full = b.any_sample_full; io.samp_wide = b.samp_wide; cascade = b.cascade;

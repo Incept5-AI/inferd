@@ -92,6 +92,14 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
   (`MTP_K=2 COPY_SAMPLED=1 COPY_K=15`, `conc.py --mode followup`): one agent at 150k 199 -> 219 tok/s, two agents
   at 200k 283 -> 306. 2,048-token prompt chunk at 200k 396 -> 377 ms, 250k 447 -> 411; 16 streams x 3 at 200k
   32.10 -> 31.32. `QSA_SEL_TWO=0` turns it off (docs/EXPERIMENTS.md §3, A19).
+- Mac, Flash-Next and Qwen4-35B-A3B on GPUs with neural accelerators: the server scores prompt-chunk rows for the sparse
+  attention's indexer on the tensor units (`qsa_score_nx`, new `QSA_SCORE_NX`; server default 1 on NAX GPUs, the test
+  tools keep 0, and the server prints the resolved value). Same products as `qsa_score` (bf16 x bf16, exact in fp32),
+  summed in another order, so a selection can change where two groups' scores tie to fp32 rounding: prefill output bits
+  depend on it, as with `QSA_IX`. Decode and verify rows keep `qsa_score`. Qwen4-35B-A3B served, fresh prompts:
+  188k tokens 30.96 -> 29.2 s, 245k 43.4 -> 40.4 s; 2,048-token chunk at 200k 504.2 -> 468.7 ms. Teacher-forced next
+  tokens after a 90k-199k prefill agree with `QSA_SCORE_NX=0` at 93-97% (`QSA_IX=2`: 93-96%); mean NLL within
+  +-0.01 (docs/EXPERIMENTS.md §3, A20).
 
 ### Fixed
 - DGX Spark, Inkling 2 Mini: a kernel launch whose row count exceeded the grid limit (65,535; reached with `PREFILL_CHUNK=8192`
