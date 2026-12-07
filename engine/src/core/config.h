@@ -334,7 +334,7 @@ constexpr double kBig = 1e18;
   X(ATTN_SPLIT_TGS_MPP, Perf, None, Atoi, 128, "", -kBig, kBig, "attention split threadgroups, attn_mpp") \
   X(ATTN_SPLIT_TGS_MPP32, Perf, None, Atoi, 128, "", -kBig, kBig, "attention split threadgroups, attn_mpp 32-row") \
   X(ATTN_SPLIT_TGS_ONE, Perf, None, Atoi, 0, "max(128, 2 x GPU cores)", -kBig, kBig, "attention split threadgroups, one row") \
-  X(MOE_V2, Perf, None, Atoi, 0, "4 for Flash-Next, else 8", -kBig, kBig, "MoE v2 kernels up to this many rows") \
+  X(MOE_V2, Perf, None, Atoi, 8, "", -kBig, kBig, "MoE v2 kernels up to this many rows") \
   X(MOE_ROUTER_GEMM, Perf, None, Atoi, 64, "", -kBig, kBig, "35B-A3B router as a GEMM from this many rows (0 off)") \
   X(MOE_QA8_MIN, Perf, None, Atoi, 9, "", -kBig, kBig, "QA8G from this many rows") \
   X(FN_GDN_PIPE, Correctness, Exact, Atoi, 0, "", 0, 1, "Flash-Next prefill (FN_GDN_PF steps): the Gated DeltaNet recurrence on oMLX 0.8.2's software-pipelined blocked-sequential kernel (kernels/model/gdn_pipe.metal: 8 lanes per value row, 12-token blocks). Same per-step fp32 math as gdn_step_r, another summation order of the two dots: output bits differ (fn-decode §42). 0 = gdn_step_r") \
@@ -342,7 +342,7 @@ constexpr double kBig = 1e18;
   X(MOE_QA8_WM, Perf, None, Atoi, 1, "", -kBig, kBig, "QA8G tile WM") \
   X(MOE_QA8_WN, Perf, None, Atoi, 2, "", -kBig, kBig, "QA8G tile WN") \
   X(MOE_SORT_MIN, Perf, None, Atoi, 128, "", -kBig, kBig, "routed rows from which experts are sorted") \
-  X(HC_V2, Perf, None, Atoi, 4, "", -kBig, kBig, "hyper-connection v2 kernels up to this many rows") \
+  X(HC_V2, Perf, None, Atoi, 8, "", -kBig, kBig, "hyper-connection v2 kernels up to this many rows") \
   X(HC_NAT, Perf, Exact, Atoi, 0, "", 0, 1, "hyper-connection v2 kernels read native-width (4-bit) copies of their weights (hc_ndn / hc_umn: byte-identical to the widened 8-bit copy, half the bytes; ~170 MB more memory on Qwen4-35B)") \
   X(HC_FUSE_UP, Perf, None, Atoi, 1, "", -kBig, kBig, "rows up to which the HC up-projection is fused") \
   X(GDN_PF_ALL, Perf, None, Atoi, 1, "", -kBig, kBig, "GDN prefill kernel for every chunk") \

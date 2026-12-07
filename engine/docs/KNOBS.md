@@ -222,14 +222,14 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `ATTN_SPLIT_TGS_MPP` | bit-changing? | all | 128 | 128 | 128 | 128 | attention split threadgroups, attn_mpp |
 | `ATTN_SPLIT_TGS_MPP32` | bit-changing? | all | 128 | 128 | 128 | 128 | attention split threadgroups, attn_mpp 32-row |
 | `ATTN_SPLIT_TGS_ONE` | bit-changing? | all | 0* | 0* | 0* | 0* | attention split threadgroups, one row [default: max(128, 2 x GPU cores)] |
-| `MOE_V2` | bit-changing? | qwen moe, flash-next | 0* | 0* | 0* | 0* | MoE v2 kernels up to this many rows [default: 4 for Flash-Next, else 8] |
+| `MOE_V2` | bit-changing? | qwen moe, flash-next | 8 | 8 | 8 | 8 | MoE v2 kernels up to this many rows |
 | `MOE_ROUTER_GEMM` | bit-changing? | qwen moe, flash-next | 64 | 64 | 64 | 64 | 35B-A3B router as a GEMM from this many rows (0 off) |
 | `MOE_QA8_MIN` | bit-changing? | qwen moe, flash-next | 9 | 9 | 9 | 9 | QA8G from this many rows |
 | `MOE_OGQ` | same-bits | qwen moe, flash-next | 0 | 0 | 0 | 0 | default 2 on Flash-Next (26 Nov, identical bits) and, from ogq-all (26 Nov, identical bits in every byte leg), on Qwen3.6-35B-A3B and Inkling 2 Mini (NVFP4 layers); 0 on DeepSeek V4.1 Flash (MXFP4, opt-in). MoE prefill (sorted rows, NAX GPUs, affine 4-bit g64 experts): oMLX 0.8.2's sorted gathered q... |
 | `MOE_QA8_WM` | bit-changing? | qwen moe, flash-next | 1 | 1 | 1 | 1 | QA8G tile WM |
 | `MOE_QA8_WN` | bit-changing? | qwen moe, flash-next | 2 | 2 | 2 | 2 | QA8G tile WN |
 | `MOE_SORT_MIN` | bit-changing? | qwen moe, flash-next | 128 | 128 | 128 | 128 | routed rows from which experts are sorted |
-| `HC_V2` | bit-changing? | flash-next | 4 | 4 | 4 | 4 | hyper-connection v2 kernels up to this many rows |
+| `HC_V2` | bit-changing? | flash-next | 8 | 8 | 8 | 8 | hyper-connection v2 kernels up to this many rows |
 | `HC_NAT` | bit-changing? | flash-next | 0 | 0 | 0 | 0 | hyper-connection v2 kernels read native-width (4-bit) copies of their weights (hc_ndn / hc_umn: byte-identical to the widened 8-bit copy, half the bytes; ~170 MB more memory on Qwen4-35B) |
 | `HC_FUSE_UP` | bit-changing? | flash-next | 1 | 1 | 1 | 1 | rows up to which the HC up-projection is fused |
 | `GDN_PF_ALL` | bit-changing? | all | 1 | 1 | 1 | 1 | GDN prefill kernel for every chunk |

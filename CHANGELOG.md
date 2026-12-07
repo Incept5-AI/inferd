@@ -13,6 +13,16 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 
 ## [Unreleased]
 
+### Breaking
+- Mac, Flash-Next and Qwen4-35B-A3B: steps of 5-8 rows stay on the tuned MoE and hyper-connection kernels (`MOE_V2`
+  and `HC_V2` default 8; both were 4 on these targets, and `MOE_V2` was already 8 on the others). Such a step is two
+  streams drafting with the MTP head, a context-copy chain, or a DFlash2 block of 8 rows. It costs 5-13% less
+  (Qwen4-35B-A3B: 6 rows 14.2 -> 12.6 ms, 8 rows 15.4 -> 14.5; Flash-Next: 6 rows 24.5 -> 22.4, 8 rows 26.8 -> 25.4).
+  Served with the default knobs, two sessions at once: Qwen4-35B-A3B +2 to +5% total tok/s, Flash-Next +0.4 to +2.6%;
+  other session counts are unchanged. Replies are not byte-identical where a step has 5-8 rows (other kernels, bf16
+  rounding); `ref_logits.py compare` passes before and after (docs/EXPERIMENTS.md §6, P26). `MOE_V2=4 HC_V2=4` restores
+  the old path.
+
 ### Added
 - DGX Spark, experimental and off by default (docs/SPARK.md, Settings): the Inkling 2 Mini DFlash2 draft model
   (`DRAFT_DF2`), Inkling prefill kernels (`INK_ATTN_V2`, `INK_GATE_TILE`, `INK_SWQ`, `INK_ATTN_LO`), a swizzled tile
