@@ -24,10 +24,13 @@ inline void Qwen35::encode_qsa(Enc& e, const Layer& ly, int T) {
     e.groups(S3((nsc + 255) / 256, n), S3(256));
     struct { int K, ratio, row0, nsc; } sl{cfg.qsa_topk, cfg.qsa_ratio, r0, nsc};
     const int vpt = (nsc + 1023) / 1024;
-    // past 64 register slots a thread (> 65,536 groups, > 262,144 tokens) the scores are re-read from memory
-    // (qsa_select_mem): qsa_select_v64 alone considered only the first 65,536 groups (wrong output past 262k tokens)
+    // Past QSA_SEL_VMAX register slots a thread (32: > 32,768 groups, > 131,072 tokens at ratio 4) the scores are
+    // re-read from memory (qsa_select_mem): same selections, and faster than qsa_select_v64 at 33-64 slots (one stream,
+    // 3-row step, 140k-250k tokens: 1.3-1.6 ms less a step, 7 Dec 2026). Past 64 slots only qsa_select_mem holds the row
+    // (qsa_select_v64 alone considered only the first 65,536 groups: wrong output past 262k tokens).
     const bool force_mem = knob::i(KN::QSA_SEL_MEM) != 0;
-    e.k(force_mem || vpt > 64 ? "qsa_select_mem" : vpt <= 2 ? "qsa_select_v2" : vpt <= 8 ? "qsa_select_v8" : vpt <= 32 ? "qsa_select_v32" : "qsa_select_v64").buf(0, qsa_sc).buf(1, qsa_rows).buf(2, io.pos).buf(3, qsa_sel).args(4, sl);
+    const int vmax = knob::i(KN::QSA_SEL_VMAX);
+    e.k(force_mem || vpt > vmax ? "qsa_select_mem" : vpt <= 2 ? "qsa_select_v2" : vpt <= 8 ? "qsa_select_v8" : vpt <= 32 ? "qsa_select_v32" : "qsa_select_v64").buf(0, qsa_sc).buf(1, qsa_rows).buf(2, io.pos).buf(3, qsa_sel).args(4, sl);
     e.groups(S3(n), S3(1024));
   }
 }

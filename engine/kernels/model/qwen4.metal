@@ -1175,7 +1175,8 @@ inline uint qsa_block_sum(uint v, threadgroup uint (*red)[32], thread uint& par,
   par ^= 1;
   return s;
 }
-// QSA_VPT: register slots per thread (the host picks the smallest of 2 / 8 / 32 / 64 covering the step's groups).
+// QSA_VPT: register slots per thread (the host picks the smallest of 2 / 8 / 32 / 64 covering the step's groups, up to
+// QSA_SEL_VMAX slots: 32 by default, past it qsa_select_mem).
 template <int QSA_VPT>
 kernel void qsa_select(device const float* scf [[buffer(0)]], device const int* rows [[buffer(1)]],
                        device const int* pos [[buffer(2)]], device int* sel [[buffer(3)]],
@@ -1246,12 +1247,14 @@ kernel void qsa_select(device const float* scf [[buffer(0)]], device const int* 
       device const int*, device int*, constant QsaSelArgs&, uint, uint, uint, uint);
 QSA_SEL(2) QSA_SEL(8) QSA_SEL(32) QSA_SEL(64)
 
-// qsa_select_mem: the same selection for rows with more than 1024 * 64 = 65,536 groups (contexts past 262,144 tokens
-// at ratio 4), where the register cache above cannot hold every coarse key: phases 1 and 2 read the scores from memory
-// on each pass instead of from registers. The counts are the same numbers, so the selection is identical to
-// qsa_select<V> for any row both can hold (checked at 64k and 256k groups, results/q4-tune-2026-12-04); only slower
-// (31 passes over the row's scores). Before this kernel the host picked qsa_select_v64 for any width, which considered
-// only the first 65,536 groups of longer rows: wrong selections and broken output past 262k tokens (4 Dec 2026).
+// qsa_select_mem: the same selection for rows with more than 1024 * QSA_SEL_VMAX groups (32,768 by default: contexts
+// past 131,072 tokens at ratio 4; at most 65,536, where the register cache above cannot hold every coarse key): phases
+// 1 and 2 read the scores from memory on each pass instead of from registers. The counts are the same numbers, so the
+// selection is identical to qsa_select<V> for any row both can hold (checked at 64k and 256k groups,
+// results/q4-tune-2026-12-04; logits byte-identical to qsa_select_v64 at 143k tokens, 7 Dec 2026). 31 passes over the
+// row's scores: slower than qsa_select_v32, but faster than qsa_select_v64 (7 Dec 2026, see QSA_SEL_VMAX). Before this
+// kernel the host picked qsa_select_v64 for any width, which considered only the first 65,536 groups of longer rows:
+// wrong selections and broken output past 262k tokens (4 Dec 2026).
 kernel void qsa_select_mem(device const float* scf [[buffer(0)]], device const int* rows [[buffer(1)]],
                            device const int* pos [[buffer(2)]], device int* sel [[buffer(3)]],
                            constant QsaSelArgs& p [[buffer(4)]], uint tg [[threadgroup_position_in_grid]],

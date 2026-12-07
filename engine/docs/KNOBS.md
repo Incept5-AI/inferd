@@ -1,6 +1,6 @@
 # inferd knobs
 
-Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 675 knobs: 67 same-bits, 125 bit-changing, 242 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 106 experimental, 135 tooling.
+Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 676 knobs: 67 same-bits, 125 bit-changing, 243 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 106 experimental, 135 tooling.
 
 Values are those after the preset layer and before any model rule; `*` = the default has a model / machine / launch rule (see the doc). `--knobs` (or `INFERD_KNOBS=1`) prints the same table from a binary; `--print-config` prints the values a loaded server resolved.
 
@@ -152,7 +152,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `X1_LOOK` | bit-changing | all | 0 | 0 | 0 | 0 | StepPipeline (refactor X1, stage 3; needs X1_PICK=1 and no drafter): while every running request decodes greedily with no grammar, logit processing or logprobs and nothing waits, step n+1 (tokens fed from step n's picks on the GPU) is recorded and submitted before step n's picks are read. Drains (wa... |
 | `HY4_CLASS` | bit-changing | hy4 | 1 | 1 | 1 | 1 | hy4_server: no mixed steps (a decode step never shares a step with a prefill chunk, IDEAS #76: batch-invariant replies); 0 = mixed steps. Read in tools/hy4_server.mm |
 
-## perf (265)
+## perf (266)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -210,6 +210,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `ELASTIC_SHRINK_PER_STEP` | bit-changing? | all | 4 | 4 | 4 | 4 | elastic KV: extents given back per tick (bounds the pause) |
 | `MOE_OGQ8` | bit-changing? | qwen moe, flash-next | 1 | 1 | 1 | 1 | Qwen MoE: 8-bit routed experts on the sorted gathered qmm (omg_gqmm _b8; MOE_OGQ) instead of the MLX gathered qmm. Default: on for Qwen4 (logits md5 identical; 64 x 16k +5.7%), off for other MoE models unless set to 1. 0 = the MLX kernel |
 | `QMM_SPLITK_MAX` | bit-changing? | all | 16 | 16 | 16 | 16 | qmm split-K: at most this many K splits (16 = the default rule; 1 = no split-K: the plain qmm). Bit-changing: the sum order differs |
+| `QSA_SEL_VMAX` | bit-changing? | flash-next | 32* | 32* | 32* | 32* | Qwen4 sparse attention: most register slots a thread of the top-k selection (qsa_select_v32 / _v64) before the memory-reading one (qsa_select_mem) takes the row. 32: past 32,768 groups (131,072 tokens at ratio 4); 64: the earlier rule (qsa_select_v64 up to 65,536 groups) [default: 32 (7 Dec 2026: Qw... |
 | `CB_SPLIT` | bit-changing? | all | 0* | 0* | 0* | 0* | layers per command buffer (0 = one buffer per step) [default: 16 in inferd, 0 in the test tools] |
 | `W4A8_MAX` | bit-changing? | all | 256* | 256* | 256* | 256* | rows from which multi-row GEMMs leave W4A8 for MLX qmm / QA8 [default: 256; no-NAX: SG_MIN (or unlimited)] |
 | `W4A8_TM` | bit-changing? | all | 0 | 0 | 0 | 0 | W4A8 row tile (0: auto, 16 rows at M <= 16) |
@@ -483,7 +484,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `INK_LOOP_POOL` | experimental | inkling | 1 | 1 | 1 | 1 | ink_server: one autorelease pool per loop iteration (IDEAS #98); 0 = main's single pool, as before 23 Nov. Allocated size and footprint are flat either way on the M6 (12 x 4k, 1,536 steps). Read in tools/ink_server.mm |
 | `NAX_ON_NONAX` | experimental | all | 0 | 0 | 0 | 0 | allow MLX-NAX kernels on a GPU without neural accelerators (wrong results; experiments only) |
 | `DS_ROWS_TCHK` | experimental | deepseek | 0 | 0 | 0 | 0 | DeepSeek V4.1 DS_ROWS_T diagnostic: every tile call also runs the reference row kernel into a scratch and counts differing bytes on the GPU (ds_gen prints the table per shape); slow |
-| `QSA_SEL_MEM` | experimental | flash-next | 0 | 0 | 0 | 0 | Qwen4 sparse attention: 1 = always use the memory-reading top-k selection (qsa_select_mem; the default uses it only past 65,536 groups). Same selections, slower: for checking that both paths agree |
+| `QSA_SEL_MEM` | experimental | flash-next | 0 | 0 | 0 | 0 | Qwen4 sparse attention: 1 = always use the memory-reading top-k selection (qsa_select_mem; the default uses it past QSA_SEL_VMAX x 1,024 groups). Same selections, slower at shorter contexts: for checking that both paths agree |
 | `INFERD_DEBUG` | experimental | all | 0 | 0 | 0 | 0 | scheduler and server debug log |
 | `X1_CHECK` | experimental | all | 0 | 0 | 0 | 0 | StepPipeline test: every GPU pick against the host argmax of the same logits, and every GPU-fed token against the host's; abort on a difference |
 | `X1_PROF` | experimental | all | 0 | 0 | 0 | 0 | scheduler: where a lone decoder's step time goes (timing only): a summary line to stderr every N such steps (wall vs GPU, submissions, host waits; refactor X1) |
