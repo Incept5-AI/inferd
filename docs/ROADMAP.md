@@ -1,7 +1,7 @@
 # inferd roadmap
 
 This is what could still be improved, as of 2026-11-01 (release 0.1.1). Each item gives the evidence, with the
-study-log section title in quotes or a file in [`results/`](../results), the expected payoff, and a
+study-log section title in quotes or a file in [`results/`](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results), the expected payoff, and a
 rough difficulty.
 
 - **P0:** a correctness or robustness problem, or a gap that blocks the main use case (agent fleets on Qwen3.8-27B).

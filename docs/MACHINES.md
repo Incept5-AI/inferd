@@ -20,7 +20,7 @@ in the study log (summarised in [EXPERIMENTS.md](EXPERIMENTS.md)).
 | MacBook Pro M3 Max (**lightly tested**, external tester) | 30-core, no neural accelerators | 36 GB | not logged | not measured | v0.4.0 self-tests 15/15 on macOS 27.2, Xcode 27.2 (5 Nov 2026; RESULTS.md (ab)) |
 | A 128 GB Mac on **macOS 26.6** (**lightly tested**, external tester; chip not reported) | not reported | 128 GB | not logged | not measured (decode step 34 ms) | First macOS 26 run: source build and the v0.4.0 macOS 26 prebuilt, full release gate (5 Nov 2026) |
 
-Sources: Studio bandwidth and working set, [results/micro-2026-10-29-r2.txt](../results/micro-2026-10-29-r2.txt); mini
+Sources: Studio bandwidth and working set, [results/micro-2026-10-29-r2.txt](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/micro-2026-10-29-r2.txt); mini
 core counts, memory and effective decode bandwidth (one 16 GB weight pass per plain decode step: M6 100 ms, M5 Pro
 55 ms), the study log "Mac minis (2026-10-30)"; the M6 budget, the study log "0.1.1" correction of 1 Nov. "Effective" bandwidth is
 what a full decode step achieved, not the chip's peak.
@@ -37,7 +37,7 @@ A plain decode step reads all ~16 GB of the 27B's 4-bit weights. Single-stream d
 
 | Machine | Plain decode step (1 token) | Weight-read floor | Speculative single stream (8k, DFlash2) |
 |---|---:|---:|---:|
-| Mac Studio M5 Ultra | 16.7–17.1 ms (all linear layers; [night2.log](../results/studio/night2.log)) | 14.0 ms | 191 tok/s ([inferd6](../results/cmp/inferd6-sweep.jsonl)) |
+| Mac Studio M5 Ultra | 16.7–17.1 ms (all linear layers; [night2.log](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/studio/night2.log)) | 14.0 ms | 191 tok/s ([inferd6](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/cmp/inferd6-sweep.jsonl)) |
 | Mac mini M5 Pro | 55 ms | – | 58.5 tok/s (the study log, "Minis, generated tok/s") |
 | Mac mini M6 | 100 ms | – | 28–31 tok/s (same) |
 
@@ -56,7 +56,7 @@ on the Studio, 1 to 16 rows cost 16.7 to 20.2 ms for all linear layers; on the M
 An agent turn adds ~1.2k new tokens of tool output and generates ~100–140, so on the minis about two thirds of a
 fleet's wall time is prefill (the study log, "Neural Engine FFN split"). On the Studio the multi-agent cells are
 decode-bound instead. Sources: the study log "Agent fleets (2026-10-30 evening)", "Mac minis (2026-10-30)",
-[ane-prefill logs](../results/night/m6/ane-prefill.log).
+[ane-prefill logs](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/night/m6/ane-prefill.log).
 
 ### The Neural Engine split pays on the M6, the M4 Pro and the M3 Max, not on the M5 generation
 
@@ -73,7 +73,7 @@ pays only where the Neural Engine is fast relative to the GPU:
 | Mac Studio M5 Ultra | not measured | – | – | not used (Splash's own calibration gives the split 3.8% there) |
 
 Sources: the study log "Neural Engine FFN split for prefill (2026-11-01 night)" and its "Diagnosed" section;
-[M6 sweep](../results/night/m6/ane-prefill.log), [M5 Pro sweep](../results/night/m5p/ane-prefill.log), and the fleet
+[M6 sweep](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/night/m6/ane-prefill.log), [M5 Pro sweep](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/night/m5p/ane-prefill.log), and the fleet
 files in RESULTS.md (a). M3 Max: RESULTS.md (ag). Splash 1.5.0's own split share is 0.74 on the M6 and 0.41 on the M5
 Pro.
 
@@ -287,7 +287,7 @@ sysctl kern.ipc.somaxconn     # 1024
 ## Mac mini M4 Pro: works, lightly tested (1 November 2026)
 
 **Status: not fully tested.** One afternoon of checks on one machine (64 GB, 20-core GPU, macOS 27.0.1). Use it to
-try inferd on older Macs, not for benchmarks or claims. Raw rows: [results/models/m4-pro/](../results/models/m4-pro/).
+try inferd on older Macs, not for benchmarks or claims. Raw rows: [results/models/m4-pro/](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/models/m4-pro/).
 
 The M4 has Metal 4 but no GPU neural accelerators (`supportsFamily(MTLGPUFamilyApple10)` is false). What that changed:
 

@@ -27,9 +27,9 @@ accepted as the committer of a merge made on github.com). An outside contributor
 either rewrites the commits with their noreply address, or a maintainer adds `identity <their address>` to
 `tools/privacy_allow.txt` on `main` first (merged unrebased, their commits keep their identity).
 
-`tools/privacy_allow.txt` also lists public strings the rules would flag, and the paths the tree scan skips: today the
-legacy raw-results archive under `results/`, whose directory names and driver scripts name test machines. Lines a
-commit adds there are still scanned. Locally: `git config core.hooksPath tools/hooks` runs the same scan before every
+`tools/privacy_allow.txt` also lists public strings the rules would flag. It can name paths the tree scan skips
+(`skip <glob>`); none is skipped today (the legacy raw-results archive under `results/`, the one skipped path, left the
+tree after v0.7.2). Locally: `git config core.hooksPath tools/hooks` runs the same scan before every
 push.
 
 ## What hosted runners cannot do

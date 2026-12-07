@@ -3,6 +3,7 @@ __pycache__/
 *.air
 .DS_Store
 release/
+/results/
 publish/
 backends/metal/gate-*.log
 

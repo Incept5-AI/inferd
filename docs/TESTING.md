@@ -1,7 +1,7 @@
 # Testing inferd
 
 This page says what needs testing, how to test it, and how to report what you find. All numbers quoted come from
-the study log (summarised in [EXPERIMENTS.md](EXPERIMENTS.md)) or from the raw rows in [`results/`](../results). If a claim here disagrees
+the study log (summarised in [EXPERIMENTS.md](EXPERIMENTS.md)) or from the raw rows in [`results/`](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results). If a claim here disagrees
 with the study log, the study log is right. Please open an issue for the mismatch.
 
 Coverage legend used throughout:

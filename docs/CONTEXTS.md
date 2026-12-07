@@ -123,7 +123,7 @@ first event came `INFERD_STALL_LOG` seconds (default 10, 0 off) or more after ac
 ## Where it pays
 
 Measured with [bench/agents_scenarios.py](../bench/agents_scenarios.py) (raw results and build states:
-[results/agent-scenarios/](../results/agent-scenarios/)), Qwen3.8-27B 4-bit + DFlash2, inferd deliberately short of
+[results/agent-scenarios/](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/agent-scenarios/)), Qwen3.8-27B 4-bit + DFlash2, inferd deliberately short of
 memory (Mac mini M5 Pro: 4 GiB KV, ~129k tokens; Mac mini M6: 2.4 GiB, ~78k). "before" is the build without this API
 (implicit prefix cache, SSD tier on); TTFT in seconds.
 

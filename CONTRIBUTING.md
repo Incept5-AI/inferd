@@ -38,7 +38,7 @@ Start with these:
 | `engine/tools/ref_logits.py` | The mlx_lm reference for `decode_test check` |
 | `bench/` | Load harnesses (`studio/conc.py`, `studio/speed.py`, `agents.py`, `shared_prefix.py`, `spill_test.py`) and the driver scripts that produced `results/` |
 | `micro/` | Microbenchmarks from the first days (bandwidth, `matmul2d` types, MLX baselines) |
-| `results/`, `reports/` | Raw benchmark rows (`.jsonl`) and the HTML reports built from them |
+| `results/` (history only) | Raw benchmark rows (`.jsonl`) up to v0.7.2: `git archive v0.7.2 results \| tar x` ([docs/RESULTS.md](docs/RESULTS.md)) |
 
 ## Prerequisites
 
@@ -319,8 +319,8 @@ drafter revisions and the machine with every result, and compare like with like.
     near speculation;
   - the machine, macOS, env knobs and thermal state ([TESTING §4](docs/TESTING.md#4-how-to-report-a-result));
   - the study log entry.
-- Don't commit weights, `build/`, SSD-tier directories or logs. Raw result rows (`.jsonl`) under `results/` are
-  welcome when the PR quotes them.
+- Don't commit weights, `build/`, SSD-tier directories or logs. Raw result rows (`.jsonl`) are no longer kept in
+  the tree (the archive up to v0.7.2 is in the history): attach the rows a PR quotes to the PR.
 - Don't put usernames, home paths, hostnames or IP addresses in code, scripts or results. Refer to machines by
   hardware name (Mac Studio M5 Ultra, Mac mini M6, …).
 - **Privacy and identity scan.** CI runs `tools/privacy_scan.py` on every push and pull request: no host names, home
