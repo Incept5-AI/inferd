@@ -1,6 +1,6 @@
 # inferd knobs
 
-Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 554 knobs: 52 same-bits, 88 bit-changing, 219 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 80 experimental, 115 tooling.
+Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 555 knobs: 53 same-bits, 88 bit-changing, 219 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 80 experimental, 115 tooling.
 
 Values are those after the preset layer and before any model rule; `*` = the default has a model / machine / launch rule (see the doc). `--knobs` (or `INFERD_KNOBS=1`) prints the same table from a binary; `--print-config` prints the values a loaded server resolved.
 
@@ -115,7 +115,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `X1_PICK` | bit-changing | all | 0 | 0 | 0 | 0 | StepPipeline (refactor X1, stage 2): a greedy row without a grammar or logit processing takes its token from the GPU's pick ring (row_pick: the host argmax's rule, lowest index on ties) instead of a host argmax over the logits, and a lone decode row's token is fed from the previous step's pick on th... |
 | `X1_LOOK` | bit-changing | all | 0 | 0 | 0 | 0 | StepPipeline (refactor X1, stage 3; needs X1_PICK=1 and no drafter): while every running request decodes greedily with no grammar, logit processing or logprobs and nothing waits, step n+1 (tokens fed from step n's picks on the GPU) is recorded and submitted before step n's picks are read. Drains (wa... |
 
-## perf (231)
+## perf (232)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -253,6 +253,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `MOE_RPS_DN` | bit-changing? | qwen moe, flash-next | 1 | 1 | 1 | 1 | Qwen MoE down: outputs per simdgroup (moe_dn2r; 1 = moe_dn2). 2 was slower on the Studio (21 Nov) |
 | `QSA_UNION_BOUND` | bit-changing? | flash-next | 1 | 1 | 1 | 1 | Flash-Next QSA union tiles: split the keys rows x qsa_dense_end can hold, not the pool capacity (0: the old capacity split) |
 | `MOE_FOLD` | bit-changing? | qwen moe, flash-next | 1 | 1 | 1 | 1 | Qwen MoE one-row decode: routing (moe_topk, fp32) folded into the gate/up launch (moe_gu2f), no moe_plan launch |
+| `MOE_ROUTER_ROWS` | same-bits | qwen moe, flash-next | 0* | 0* | 0* | 0* | Qwen MoE bf16 router (four-launch path) on steps of 2 to this many rows: one threadgroup column per row (moe_router16r) instead of the rows looped inside a thread (moe_router16); the same per-row expressions and summation order, byte-identical on Flash-Next and Qwen4-35B-A3B at 1-8 rows (0: off) [de... |
 | `GDN_FUSE2` | bit-changing? | all | 1 | 1 | 1 | 1 | Flash-Next GDN decode (one row per sequence, no verify): conv+prep and step+out-norm in two launches (gdn_cp1 / gdn_so1) |
 | `FN_NATIVE_VERIFY` | bit-changing? | flash-next | 2 | 2 | 2 | 2 | Flash-Next: 3-8 row steps (MTP verify, small decode batches) of native-width linears on qmvsh_r2 (2: bf16 activations in registers, each row's bits = the one-row decode GEMV's; laptop 4 rows 1.45x one row) or qmvs_r4 (1: 3-4 rows, spills, slower) instead of qmm on the widened 8-bit copy (0) |
 | `FN_STILE` | same-bits | flash-next | 1 | 1 | 1 | 1 | Flash-Next: 2 = also read native group-128 parts (GDN z/b/a, out_proj, a v_proj) at their own group in the native-width decode GEMVs (qmvstn / qmvsthn: same values, half the scale bytes). 1: tile-major copies of the dense linears' scales/biases ([N/8][kg][8], IDEAS #65) for the one/two-row decode GE... |

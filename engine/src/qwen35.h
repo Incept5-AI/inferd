@@ -107,6 +107,8 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     hc_nat = knob::i(KN::HC_NAT) != 0;
     // Qwen3.6-35B-A3B (2026-11-04): up to 8 rows (one DFlash2 verify block), 8-bit router through moe_router8
     moe_v2 = knob::i(KN::MOE_V2, cfg.qwen4 ? 4 : 8);
+    // Flash-Next / Qwen4 targets (2026-12-06): measured there
+    moe_router_rows = knob::i(KN::MOE_ROUTER_ROWS, cfg.qwen4 ? 8 : 0);
     // ROW_INV (28 Nov): auto under `exact` on the Qwen MoE targets of this path (not Flash-Next, Gemma)
     // with the kernels it needs (NAX GPU for wxa16t, attn_gqa_row, the four-launch MoE). Resolved again on the second
     // knobs() call, once use_gqa is known.
@@ -952,6 +954,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   // (routed + shared down and the weighted sum) in kernels/moe/moe.metal, instead of ~9 dispatches. Real text: a 4-row
   // verify block picks ~27 distinct experts of 40 (0.68), 8 rows 0.53 (mlx_vlm router, 700 tokens).
   int moe_v2 = 0;
+  int moe_router_rows = 0;  // MOE_ROUTER_ROWS: moe_router16r (a threadgroup column per row) on steps of 2 .. this many rows
   int row_inv = 0, row_inv_rows = 64, row_inv_moe = 1, row_inv_attn = 0;  // ROW_INV / ROW_INV_ROWS / ROW_INV_MOE (knobs())
   bool step_rinv = false;  // this step takes the ROW_INV routes (set_batch)
   BufRef moe_planu, moe_actu, moe_doutu;  // ROW_INV unique-expert MoE: plan (CSR), gate/up act, down partials
