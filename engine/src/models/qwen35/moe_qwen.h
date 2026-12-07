@@ -26,8 +26,20 @@ inline void Qwen35::moe_mv(Enc& e, const BufRef& in, const MoeW& W, const BufRef
   e.groups(S3((W.N + 7) / 8, R), S3(256));
 }
 
+// MOE_FOLD's conditions (encode_moe): moe_gu2f routes inside the gate/up launch and takes every row on its own
+// threadgroups, so it has no row limit of its own.
+inline bool Qwen35::moe_fold_ok(const Layer& ly, int T) const {
+  static const int rps0 = knob::i(KN::MOE_RPS);
+  return T <= moe_fold && !cfg.glm && !moe_stats && (rps0 == 1 || rps0 == 2 || rps0 == 4) && ly.egu.bits == 4 &&
+         cfg.moe_inter % (8 * rps0) == 0 && cfg.experts <= 512 && cfg.topk <= 16;
+}
+
 inline bool Qwen35::moe2(const Layer& ly, int T) const {
-  return T <= std::min(moe_v2, 8) && moe_act2.buf && (cfg.qwen4 || cfg.glm ? ly.router.bits == 16 : ly.router.bits == 8) &&
+  // Steps of 9 .. 16 rows (2026-12-06) stay here only when every launch is per row: the fold (moe_gu2f, no plan), the
+  // per-row bf16 router (moe_router16r, encode_moe) and the down kernels (moe_dn2 / moe_dn2r / moe_dn2b, row = tg.y).
+  // The other kernels of this path hold 8 rows: moe_router16, moe_router8, moe_plan and moe_gu2.
+  const bool wide = T > 8 && T <= moe_act2_rows && moe_fold_ok(ly, T) && ly.router.bits == 16;
+  return T <= std::min(moe_v2, wide ? 16 : 8) && moe_act2.buf && (cfg.qwen4 || cfg.glm ? ly.router.bits == 16 : ly.router.bits == 8) &&
          cfg.topk <= 16 &&
          cfg.experts <= 512 && ly.egu.bits == 4 && ly.edown.bits == 4 && (ly.gate_up.bits == 4 || ly.gate_up.bits == 8) &&
          (ly.down.bits == 4 || ly.down.bits == 8) && cfg.inter == cfg.moe_inter && cfg.moe_inter % 64 == 0 &&
@@ -159,8 +171,9 @@ inline void Qwen35::encode_moe(Enc& e, const Layer& ly, int T) {
       })).buf(0, xn).buf(1, ly.router.wq).buf(2, ly.router.s).buf(3, ly.router.b).buf(4, rlog).args(5, r1);
       e.groups(S3((ly.router.N + 7) / 8), S3(256));
     } else if (on("mrouter")) {
-      // MOE_ROUTER_ROWS: steps of 2 .. that many rows give every row its own threadgroups (moe_router16r, same bits)
-      const bool rr = T >= 2 && T <= moe_router_rows;
+      // MOE_ROUTER_ROWS: steps of 2 .. that many rows give every row its own threadgroups (moe_router16r, same bits).
+      // A step of 9+ rows (moe2()) always does: moe_router16 holds 8 rows.
+      const bool rr = T >= 2 && (T <= moe_router_rows || T > 8);
       e.k(rr ? "moe_router16r" : "moe_router16").buf(0, xn).buf(1, ly.router.wq).buf(2, rlog).args(3, r1);
       e.groups(S3((ly.router.N + 3) / 4, rr ? T : 1), S3(256));
     }
@@ -181,9 +194,7 @@ inline void Qwen35::encode_moe(Enc& e, const Layer& ly, int T) {
       e.k("moe_plan_given").buf(0, ridx).buf(1, plan).args(2, pa);
     }
     // MOE_FOLD (fn-decode): steps of up to MOE_FOLD rows, the routing folded into gate/up (moe_gu2f): no plan launch
-    static const int rps0 = knob::i(KN::MOE_RPS);
-    const bool fold = T <= moe_fold && !cfg.glm && !moe_stats && (rps0 == 1 || rps0 == 2 || rps0 == 4) && ly.egu.bits == 4 &&
-                      cfg.moe_inter % (8 * rps0) == 0 && cfg.experts <= 512 && k <= 16;
+    const bool fold = moe_fold_ok(ly, T);
     if (cfg.glm) {
     } else if (!fold) {
       static const bool rk = knob::i(KN::MOE_PLAN_RANK) != 0 && cfg.experts <= 512;
