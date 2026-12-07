@@ -65,6 +65,7 @@ cp -p frontend/test_hardening.py frontend/test_structured.py frontend/test_tools
   frontend/test_gguf_view.py frontend/test_vision_feature_cache.py frontend/test_vision_source_cache.py $D/frontend/  # run by release_gate.sh
 mkdir -p $D/frontend/profiles $D/frontend/templates && cp -p frontend/profiles/*.py $D/frontend/profiles/ && cp -p frontend/templates/*.jinja $D/frontend/templates/
 cp -p tools/ds_engram_tables.py $D/tools/  # run.sh: DeepSeek's Engram tables  # serve.py imports profiles (served_name, Inkling)
+cp -p tools/qwen4_ple_multipliers.py $D/tools/  # run.sh names it for mlx-community Qwen4 folders (the n-gram multipliers)
 cp -p ../LICENSE $D/LICENSE
 cp -p third_party/mlx/LICENSE third_party/mlx/README $D/third_party/mlx/
 {
@@ -113,7 +114,7 @@ EOF
 chmod 755 $D/run.sh $D/install.sh $D/tools/release_gate.sh
 
 # Self-containment: every file run.sh, install.sh and the gate use is present; no sources slipped in
-for f in build/inferd build/ink_server build/ds_server build/glm5f_server build/hy4_server build/load_plan build/core.metallib build/inkling.metallib build/hy4.metallib tools/ds_engram_tables.py frontend/templates/deepseek-v4.1-flash.jinja build/BUILD-INFO run.sh install.sh requirements.txt tools/models.zsh \
+for f in build/inferd build/ink_server build/ds_server build/glm5f_server build/hy4_server build/load_plan build/core.metallib build/inkling.metallib build/hy4.metallib tools/ds_engram_tables.py tools/qwen4_ple_multipliers.py frontend/templates/deepseek-v4.1-flash.jinja build/BUILD-INFO run.sh install.sh requirements.txt tools/models.zsh \
          tools/release_gate.sh tools/ref_logits.py tools/tie_check.py gate/refs/ref_logits.py gate/refs/tie_check.py gate/refs/lastref.py gate/gate.py tools/corpus/ARCHITECTURE.md tools/corpus/RESULTS.md tools/corpus/EXPERIMENTS.md frontend/serve.py frontend/structured.py frontend/vision.py frontend/vision_feature_cache.py frontend/image_decode.py frontend/gguf_view.py \
          LICENSE NOTICE README.md third_party/mlx/LICENSE; do
   [[ -f $D/$f ]] || die "staging is missing $f"

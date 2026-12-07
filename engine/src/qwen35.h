@@ -994,6 +994,33 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   bool dbg_ple = false;  // PLE_DUMP (decode_test): copy hx and the queries at the PLE layer
   BufRef dbg_hx, dbg_q;
   BufRef ple_tape;  // verify steps: the PLE conv inputs [max_tokens, hc * H] (enable_spec)
+  // Block drafters (DFlash2) on Qwen4: the drafts reach the verify rows on the GPU (draft_select), so set_batch hashed
+  // placeholders for those rows' PLE n-gram ids. Recompute every speculative sequence's row ids from io.tok after the
+  // drafter's pass, as MTP's ids_fix does (same kernel, all = 0). h2[b] = {token at pos0 - 1, token at pos0 - 2} of step
+  // sequence b (anything below position 0). Without it (0.7.0 / 0.7.1) DFlash2 verify rows past the first saw the PLE
+  // embeddings of placeholder n-grams: replies differed from plain decoding (sp2: '\begin{2,3,5' vs '\begin{array}'),
+  // and good drafts were rejected (q4-single, 6 Dec 2026). The mapped table (PLE_SSD) gathers rows on the host from the
+  // host's ids, which this cannot fix: ple_ids_fix_ok() is false there and the server keeps drafting off.
+  BufRef bd_hist[2], bd_ngtab;
+  int bd_cur = 0;
+  bool ple_ids_fix_ok() const { return !ple_ids_buf.buf || ple_table.mapped.empty(); }
+  void ple_ids_fix(Enc& e, const std::vector<std::array<int, 2>>& h2, int maxn) {
+    if (!ple_ids_buf.buf || h2.empty() || !ple_table.mapped.empty()) return;
+    if (!bd_ngtab.buf) {
+      const std::vector<int64_t> t = ngram.table();
+      bd_ngtab = g.alloc(t.size() * 8);
+      memcpy(bd_ngtab.ptr<char>(), t.data(), t.size() * 8);
+      for (BufRef& r : bd_hist) r = g.alloc((size_t)max_seqs * 2 * 4);
+    }
+    const int S = (int)h2.size();
+    const BufRef& hist = bd_hist[bd_cur];  // two, alternating: the previous step may still read the other
+    bd_cur ^= 1;
+    for (int b = 0; b < S; b++) { hist.ptr<int>()[2 * b] = h2[b][0]; hist.ptr<int>()[2 * b + 1] = h2[b][1]; }
+    struct { int heads_per, ngram, heads, eos, all; } na{ngram.heads_per, ngram.ngram, ngram.heads, ngram.eos, 0};
+    e.k("ple_ids_gpu").buf(0, io.tok).buf(1, io.seq_start).buf(2, io.seq_len).buf(3, io.spec).buf(4, io.pos).buf(5, hist)
+        .buf(6, bd_ngtab).buf(7, ple_ids_buf).args(8, na);
+    e.threads(S3(ngram.heads, maxn, S), S3(ngram.heads, 1, 1));
+  }
   Layer::Hyper load_hyper(const Checkpoint& ck, const std::string& p, bool inject);
   // bf16 router [E, H] plus the shared expert's gate as row E (dequantized to bf16)
   MoeW load_router16(const Checkpoint& ck, const std::string& p);
@@ -2000,6 +2027,11 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   void slot_regions(int s, const core::RegionFn& f) override { cache.slot_regions(s, f); }
   void copy_slot(ops::StepRecorder& r, int src, int dst) override { cache.encode_copy_slot(metal::rec(r).blit(), src, dst); }
   void zero_slot(ops::StepRecorder& r, int s) override { cache.encode_zero_slot(metal::rec(r).blit(), s); }
+  void drafts_written(ops::StepRecorder& r, const std::vector<std::array<int, 2>>& h2, int maxn) override {
+    static const bool stale = knob::present(KN::PLE_IDS_STALE);  // A/B only: the 0.7.1 behaviour
+    if (!stale && ple_ids_buf.buf && ple_table.mapped.empty() && !h2.empty()) ple_ids_fix(metal::rec(r).enc(), h2, maxn);
+  }
+  bool block_drafts_ok() const override { return ple_ids_fix_ok(); }
   void copy_page(ops::StepRecorder& r, int src_block, int dst_block) override {
     cache.encode_copy_page(metal::rec(r).blit(), src_block, dst_block);
   }
