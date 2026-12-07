@@ -24,6 +24,9 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 ### Fixed
 - DGX Spark, Inkling 2 Mini: a kernel launch whose row count exceeded the grid limit (65,535; reached with `PREFILL_CHUNK=8192`
   in the fast preset) failed silently. Such launches now either fit or stop with a message.
+- DGX Spark tarball: `BUILD-INFO` listed the checksums of four servers (`fn_inferd`, `ds_inferd`, `q4_inferd`,
+  `q4n_inferd`) as they were before packaging rewrote their library path, so they did not match the shipped files
+  (0.7.2 and earlier). It now lists the shipped files' checksums. The tarball's own `.sha256` was always right.
 
 ## [0.7.2] - 2026-12-07
 
