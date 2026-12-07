@@ -108,7 +108,11 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     // Qwen3.6-35B-A3B (2026-11-04): up to 8 rows (one DFlash2 verify block), 8-bit router through moe_router8.
     // Flash-Next / Qwen4 targets (2026-12-06): 8 rows too (was 4, like HC_V2): a step of 5-8 rows, which is two
     // streams of an MTP verify block or one copy chain, stays on the four-launch MoE and the hc_nd8 / hc_um8 kernels.
-    moe_v2 = knob::i(KN::MOE_V2);
+    // 15 rows there for the MoE (2026-12-06): a step of 9-15 rows, which is three to five streams of an MTP verify
+    // block or a longer copy chain, keeps the per-row launches (moe2(): only with the fold, MOE_FOLD). Not 16: the
+    // general path sorts from MOE_SORT_MIN routed rows (128: 16 token rows on Qwen4-35B-A3B, 13 on Flash-Next), and
+    // at 16 rows the sorted route ties (Qwen4-35B-A3B) or wins by 1% (Flash-Next). MOE_V2=16 still takes it.
+    moe_v2 = knob::i(KN::MOE_V2, cfg.qwen4 ? 15 : 8);
     // Flash-Next / Qwen4 targets (2026-12-06): measured there
     moe_router_rows = knob::i(KN::MOE_ROUTER_ROWS, cfg.qwen4 ? 8 : 0);
     // ROW_INV (28 Nov): auto under `exact` on the Qwen MoE targets of this path (not Flash-Next, Gemma)
@@ -136,7 +140,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     moe_dedup = knob::i(KN::MOE_DEDUP);
     // Flash-Next / Qwen4 targets (2026-12-06): every step the four-launch path takes (up to MOE_V2 rows) folds the
     // routing into gate/up, as one-row steps did; the other Qwen MoE targets keep it for one row (not measured there)
-    moe_fold = knob::i(KN::MOE_FOLD, cfg.qwen4 ? 8 : 1);
+    moe_fold = knob::i(KN::MOE_FOLD, cfg.qwen4 ? 16 : 1);
     moe_dn_hb = knob::i(KN::MOE_DN_HB);
     fn_split_row = knob::i(KN::FN_SPLIT_ROW);
     fn_mpp_min = knob::i(KN::FN_MPP_MIN);
@@ -452,7 +456,8 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
         ogq_cnt = g.alloc(16);
         ogq_rmap = g.alloc(R * 4);
       }
-      if (cfg.topk <= 16) moe_act2 = g.alloc((size_t)8 * (cfg.topk + 1) * cfg.moe_inter * 2);
+      moe_act2_rows = std::clamp(B, 8, 16);  // 9 .. 16 rows: moe2()
+      if (cfg.topk <= 16) moe_act2 = g.alloc((size_t)moe_act2_rows * (cfg.topk + 1) * cfg.moe_inter * 2);
       // MOE_STATS=1: one plan per layer, so the unique-expert count of every layer's step can be read back (moe_uniq)
       moe_stats = knob::i(KN::MOE_STATS);
       if (cfg.topk <= 16) moe_plan_buf = g.alloc((size_t)(1 + 8 * cfg.topk * 9) * 4 * (moe_stats ? cfg.layers + 1 : 1));
@@ -976,7 +981,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   int row_inv = 0, row_inv_rows = 64, row_inv_moe = 1, row_inv_attn = 0;  // ROW_INV / ROW_INV_ROWS / ROW_INV_MOE (knobs())
   bool step_rinv = false;  // this step takes the ROW_INV routes (set_batch)
   BufRef moe_planu, moe_actu, moe_doutu;  // ROW_INV unique-expert MoE: plan (CSR), gate/up act, down partials
-  BufRef moe_act2;  // [8, topk + 1, moe_inter]
+  BufRef moe_act2;  // [moe_act2_rows, topk + 1, moe_inter]
   int moe_dedup = 1, moe_stats = 0;
   int moe_fold = 1;  // MOE_FOLD: steps of up to this many rows take moe_gu2f (routing folded in, no plan launch)
   size_t moe_plan_bytes() const { return (size_t)(1 + 8 * cfg.topk * 9) * 4; }
@@ -986,6 +991,8 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   // The 35B-A3B (qwen3_5_moe) takes the same launches with its 8-bit router (moe_router8) and x += (2026-11-04): each
   // row's arithmetic is the same whatever T, so a verify block's rows compute what single-row decode computes.
   bool moe2(const Layer& ly, int T) const;
+  bool moe_fold_ok(const Layer& ly, int T) const;  // MOE_FOLD applies to a step of T rows
+  int moe_act2_rows = 8;  // rows moe_act2 holds (8, or up to 16 when the step can be that wide)
   void encode_moe_rinv(Enc& e, const Layer& ly, int T);  // ROW_INV MoE (moe_qwen.h)
   int moe_sort_min = knob::i(KN::MOE_SORT_MIN);  // routed rows from which to sort (fewer: per-row GEMV, faster to ~8 tokens)
   void gqmm(Enc& e, const BufRef& A, const MoeW& W, const BufRef& C, int R);
