@@ -7,8 +7,8 @@
 - Not served (a clean 501): the Responses API, LoRA adapters, audio transcription / speech, reranking and scoring.
   Embeddings are served on the Spark (`run_emb.sh`), not on the Mac.
 - For a single user on short contexts, some engines are faster; inferd's lead is where many agents share a machine.
-- `exact` guarantees the checkpoint's numerics and verified drafting (equal to plain decoding except at near-tie
-  positions; byte-identical only for the models listed in PRESETS.md), not bit-identical text between a request run alone
+- `exact` guarantees the checkpoint's numerics and verified drafting (every committed token is the target model's own
+  choice on the drafted path; equal to plain decoding only for the models listed in PRESETS.md), not bit-identical text between a request run alone
   and the same request beside others for every model ([PRESETS.md](PRESETS.md)).
 
 **Mac**

@@ -172,7 +172,11 @@ For many concurrent Inkling agents on a Spark, use the fast preset (about 2.3x e
 Drafts are always verified by the target model, so drafting never changes which tokens are acceptable. On the Spark engine, in
 the exact preset, Qwen3.8-27B, Qwen3.6-35B-A3B and Inkling 2 Mini produce byte-identical output with and without
 drafting (the Mac engine's guarantee differs: see PRESETS.md).
-Flash-Next with drafting, and any model in the fast preset, can differ from undrafted decoding at near-tie positions.
+Qwen4-35B-A3B and Flash-Next do not: a drafted step reaches the same recurrent state by a different rounding, the
+logits move by about one logit on most positions, and a greedy reply can leave the plain one wherever the top two
+tokens are that close (12 of 24 test replies for Qwen4-35B-A3B FP8; margins at the first difference 0 to 2.25 logits).
+Both paths are equally close to the bf16 original (KL 0.011-0.012). Any model in the fast preset can differ in the
+same way.
 
 ## Settings
 

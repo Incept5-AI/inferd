@@ -85,6 +85,13 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
   tokens are the same at all three lengths, and served single-stream replies are byte-identical with and without the
   fix. Thanks to @hfeixas (#32).
 
+### Known issues
+- DGX Spark, Qwen4-35B-A3B: drafted greedy replies are not byte-identical to plain ones in `exact` (12 of 24 test
+  replies differ, margins at the first difference up to 2.25 logits; 13 of 24 in `fast`). The Spark `run.sh`
+  (`backends/cuda/engine/run.sh`) and the 0.6.0 / 0.7.0 notes said they were; that rested on one prompt. Both paths
+  are equally close to the bf16 original (KL 0.011-0.012). The live docs are corrected (docs/SPARK.md, PRESETS.md,
+  LIMITS.md, BENCHMARKS.md section 6, the README's 0.7.0 note); the engine is unchanged.
+
 ## [0.7.2] - 2026-12-07
 
 DeepSeek V4.1 Flash on two DGX Sparks drafts with its own DSpark head and keeps prompt snapshots on disk, with

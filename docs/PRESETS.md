@@ -42,7 +42,11 @@ which tokens are acceptable. Under `exact`:
   byte-exact row invariance for the dense 27B is opt-in, not the default. Flash-Next (MTP) and Qwen3.6-35B-A3B can also
   differ at near-tie positions.
 - Spark engine: Qwen3.8-27B, Qwen3.6-35B-A3B and Inkling 2 Mini are byte-identical with and without drafting (the
-  Spark engine's own measured guarantee). Flash-Next with drafting can differ at near-ties.
+  Spark engine's own measured guarantee). Qwen4-35B-A3B and Flash-Next are not: a drafted step reaches the same
+  recurrent state by a different rounding, the logits move by about one logit on most positions, and a greedy reply
+  can leave the plain one wherever the top two tokens are that close (12 of 24 test replies for Qwen4-35B-A3B FP8;
+  margins at the first difference 0 to 2.25 logits, so not all under 0.5). Both paths are equally close to the bf16
+  original (KL 0.011-0.012).
 - Any model under `fast` can differ from undrafted decoding at near-tie positions.
 - Qwen4-35B-A3B (DFlash2, or MTP on 32 GB Macs where the PLE table stays on SSD) matches plain decoding except at
   near-tie positions.

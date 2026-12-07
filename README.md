@@ -146,7 +146,8 @@ Unsloth's GGUFs on both platforms.**
   byte-identical to drafting off and the speed is as before. `MTP=0` (or `--draft none`) turns it off; on 32 GB Macs
   `run.sh` drafts only with `--agents` 2 or fewer, since the drafter's memory would otherwise come out of the KV cache.
 - **DGX Spark: the drafter from an Unsloth GGUF.** `MODEL=q4 WEIGHTS=<UD-Q4_K_M>` converts the file's MTP block and
-  drafts as Qwen's FP8 release does (lossless against plain greedy, 3.35 tokens a cycle): fast preset, 16k follow-ups,
+  drafts as Qwen's FP8 release does (3.35 tokens a cycle; drafted replies are verified by the model but are not
+  byte-identical to plain greedy, see docs/SPARK.md): fast preset, 16k follow-ups,
   79 / 435 / 643 / 872 tok/s at 1 / 16 / 32 / 64 agents, against 46 / 274 / 374 / 538 without it.
 - **DGX Spark: faster Qwen4 decode with many agents** (contributed on the `dgx-optimisation` branch): 513 / 759 / 1,051
   tok/s at 16 / 32 / 64 agents on 16k follow-ups, against 472 / 715 / 955 for 0.6.4.
