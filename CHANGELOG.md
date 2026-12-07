@@ -69,6 +69,17 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
   stream: 60-62 tok/s against 45-46 with `MTP=0` (what 0.7.2 served); the re-gather costs about 0.5 ms of a 43 ms
   cycle. Replies there can differ from 0.7.2's at near-ties; `MTP=0` or `--draft none` keeps 0.7.2's undrafted
   replies. Macs with the table in memory are unaffected.
+- **DFlash2 drafter: a prompt step wider than the drafter's context ring left the ring wrong.** `encode_context`
+  entered every row of a step into the slot's ring (window + 16 entries, 2,064 for the Qwen4 drafter) in one dispatch,
+  one thread per row, at entry `pos % ring`. A prefill step is up to `PREFILL_STEP` rows (8,192 on Flash-Next / Qwen4
+  targets, and `spec_test` prefills a prompt in one step), so rows a multiple of the ring apart wrote the same entry
+  at once and the entry kept whichever landed last. Drafts after a long prompt were built on a wrong context:
+  Qwen4-35B-A3B with `--draft q4-dflash`, `spec_test` at `DRAFT_BLOCK=8`, 2.19 tokens per cycle after a 6,000-token
+  prompt against 3.65 after 2,000 tokens, slower than plain decoding (121 against 124 tok/s). Only the newest `ring`
+  rows of a slot are entered now: 3.87 tokens per cycle (211 tok/s) after 6,000 tokens and 2.89 -> 3.70 after 20,000;
+  a served 4.7k-token rewrite writes 151 -> 234 tok/s. Drafter only: the replies are the same token for token (every
+  draft is verified). Measured with the n-gram ids fix (#31) applied on both sides; on `main` alone the 6,000-token
+  prompt goes 1.96 -> 3.15 tokens per cycle (docs/EXPERIMENTS.md §12).
 
 ## [0.7.2] - 2026-12-07
 
