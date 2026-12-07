@@ -887,7 +887,7 @@ CITE = re.compile(r"(omlx|mlx-lm|mlx_lm|llama\.cpp|vllm|flashinfer|tensorfold|sp
 
 def cmd_notice(args):
     engine = os.path.abspath(args.engine)
-    notice = os.path.join(engine, "..", "NOTICE")
+    notice = os.path.join(engine, "..", "..", "NOTICE")
     kdir = os.path.join(engine, "kernels")
     if not os.path.exists(notice) or not os.path.isdir(kdir):
         print("notice: no checkout (NOTICE or kernels/ missing): skipped")

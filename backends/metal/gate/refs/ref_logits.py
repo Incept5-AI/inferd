@@ -29,7 +29,7 @@ SHORT = [REPEAT * 8,
          "Paris est la capitale de la France et la plus grande ville du pays. " * 6]
 
 
-CORPUS = ("docs/ARCHITECTURE.md", "docs/RESULTS.md", "engine/src/core/scheduler.h", "docs/EXPERIMENTS.md")
+CORPUS = ("docs/ARCHITECTURE.md", "docs/RESULTS.md", "backends/metal/src/core/scheduler.h", "docs/EXPERIMENTS.md")
 
 
 # A release tarball has no sources: tools/package.sh copies the docs to tools/corpus/, and the code text is the shipped
@@ -40,8 +40,8 @@ CORPUS_PKG = ("tools/corpus/ARCHITECTURE.md", "tools/corpus/RESULTS.md", "fronte
 def corpus():
     """Real long texts, fixed: prose (docs) and code. From a checkout, the repository's (CORPUS); from a release tarball,
     the copies it ships (CORPUS_PKG)."""
-    # (moved to engine/gate/refs/ in P3: the checkout root is three levels up, a release tarball's root two)
-    for root, names in ((os.path.abspath(os.path.join(HERE, "..", "..", "..")), CORPUS), (os.path.abspath(os.path.join(HERE, "..", "..")), CORPUS_PKG)):
+    # (backends/metal/gate/refs/: the checkout root is four levels up, a release tarball's root two)
+    for root, names in ((os.path.abspath(os.path.join(HERE, "..", "..", "..", "..")), CORPUS), (os.path.abspath(os.path.join(HERE, "..", "..")), CORPUS_PKG)):
         files = [os.path.join(root, f) for f in names]
         if all(os.path.exists(f) for f in files):
             return files
