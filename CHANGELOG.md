@@ -13,6 +13,16 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 
 ## [Unreleased]
 
+### Changed
+- Mac, Flash-Next and Qwen4-35B-A3B on GPUs with neural accelerators: the server scores prompt-chunk rows for the sparse
+  attention's indexer on the tensor units (`qsa_score_nx`, new `QSA_SCORE_NX`; server default 1 on NAX GPUs, the test
+  tools keep 0, and the server prints the resolved value). Same products as `qsa_score` (bf16 x bf16, exact in fp32),
+  summed in another order, so a selection can change where two groups' scores tie to fp32 rounding: prefill output bits
+  depend on it, as with `QSA_IX`. Decode and verify rows keep `qsa_score`. Qwen4-35B-A3B served, fresh prompts:
+  188k tokens 30.96 -> 29.2 s, 245k 43.4 -> 40.4 s; 2,048-token chunk at 200k 504.2 -> 468.7 ms. Teacher-forced next
+  tokens after a 90k-199k prefill agree with `QSA_SCORE_NX=0` at 93-97% (`QSA_IX=2`: 93-96%); mean NLL within
+  +-0.01 (docs/EXPERIMENTS.md §3, A20).
+
 ## [0.7.2] - 2026-12-07
 
 DeepSeek V4.1 Flash on two DGX Sparks drafts with its own DSpark head and keeps prompt snapshots on disk, with

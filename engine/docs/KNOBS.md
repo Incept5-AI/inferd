@@ -1,6 +1,6 @@
 # inferd knobs
 
-Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 675 knobs: 67 same-bits, 125 bit-changing, 242 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 106 experimental, 135 tooling.
+Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 676 knobs: 67 same-bits, 125 bit-changing, 243 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 106 experimental, 135 tooling.
 
 Values are those after the preset layer and before any model rule; `*` = the default has a model / machine / launch rule (see the doc). `--knobs` (or `INFERD_KNOBS=1`) prints the same table from a binary; `--print-config` prints the values a loaded server resolved.
 
@@ -152,7 +152,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `X1_LOOK` | bit-changing | all | 0 | 0 | 0 | 0 | StepPipeline (refactor X1, stage 3; needs X1_PICK=1 and no drafter): while every running request decodes greedily with no grammar, logit processing or logprobs and nothing waits, step n+1 (tokens fed from step n's picks on the GPU) is recorded and submitted before step n's picks are read. Drains (wa... |
 | `HY4_CLASS` | bit-changing | hy4 | 1 | 1 | 1 | 1 | hy4_server: no mixed steps (a decode step never shares a step with a prefill chunk, IDEAS #76: batch-invariant replies); 0 = mixed steps. Read in tools/hy4_server.mm |
 
-## perf (265)
+## perf (266)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -290,6 +290,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `QSA_IX` | bit-changing? | flash-next | 0* | 0* | 0* | 0* | Server default (unset): QSA_IX=2 iff the GPU has neural accelerators and max_running <= 64, else 0; the start-up line prints the resolved value and why ("QSA_IX=2 (auto: NAX GPU, max_running 16 <= 64)"); prefill output bits depend on it, so compare texts across presets only at the same value. Test t... |
 | `FN_ATTN_ROW1` | bit-changing? | flash-next | 0 | 0 | 0 | 0 | Flash-Next one-row decode sequences on attn_row1 (qsa_ix.metal, exact class): K / V in place, dense inside the QSA dense window and the selection past it, attn_combine and the gate fused: one launch instead of q pack + attn_fn (+ union, gather) + attn_gqa_row + attn_combine. Changes decode bits vs t... |
 | `QSA_IX_HPT` | same-bits | flash-next | 1 | 1 | 1 | 1 | qsa_ix: query heads per threadgroup (1, 2, 3 or 4; byte-identical, K / V rows shared by the heads of a threadgroup) |
+| `QSA_SCORE_NX` | bit-changing? | flash-next | 0* | 0* | 0* | 0* | Qwen4 / Flash-Next indexer: scores of prefill-chunk rows (sequences with more than kMaxBlock rows in the step) on the neural accelerators (qsa_score_nx, 16 x 64 matmul2d tiles). Same products as qsa_score (bf16 x bf16, exact in fp32), summed in another order, so selections can change at near-ties: p... |
 | `QSA_UG2_Y` | bit-changing? | flash-next | 1024 | 1024 | 1024 | 1024 | qsa_ugather2: keys in flight per tile and kv head (capped by what the tile can hold) |
 | `FN_ROUTER_GEMM` | bit-changing? | flash-next | 64 | 64 | 64 | 64 | Flash-Next router as a GEMM from this many rows |
 | `FN_INJ_NORM` | bit-changing? | flash-next | 1 | 1 | 1 | 1 | Flash-Next fused injection norm |
