@@ -112,8 +112,8 @@ model families removed; the source tree reorganised.**
   cycle, 100 -> 207 tok/s for one stream in the engine's `spec_test` on a Mac Studio M5 Ultra). The committed tokens
   are the same. Thanks to @hfeixas (#32).
 - **Fixed, Mac, Qwen4-35B-A3B with the n-gram table on the SSD (32 GB Macs by default):** drafting is back (0.7.2 had
-  turned it off there). Mac mini M6 32 GB, one stream: 60-62 tok/s against 45-46 undrafted. Replies there can differ
-  from 0.7.2's at near-ties; `MTP=0` keeps the undrafted replies.
+  turned it off there). Mac mini M6 32 GB, one stream: 60-62 tok/s against 45-46 undrafted. Drafted replies can
+  differ from plain ones (14 of 24 test prompts differ from 0.7.2's there); `MTP=0` keeps the undrafted replies.
 - **Removed:** GLM-5.3, GLM-5.3-Flash, Hy4-flash and the small Qwen3.5 dense builds (0.8B, 2B, 4B, 9B). v0.7.2 is the
   last release that serves them (git tags `last-with-glm53`, `last-with-hy4`, `last-with-qwen35-small`); a start of
   one is refused with a message that says so ([docs/MODELS.md](docs/MODELS.md)).

@@ -72,11 +72,13 @@ except Qwen4-35B-A3B with the n-gram table on the SSD (32 GB Macs by default), w
 - **Mac, Qwen4-35B-A3B with the n-gram table on the SSD (`PLE_SSD`, the default on 32 GB Macs): drafting is back.**
   0.7.2 turned the MTP head and DFlash2 off there because drafted verify rows read the embeddings of placeholder
   n-grams. The verify rows' table rows are now gathered again on the host once the drafts are written, before the
-  step is committed, so drafted replies match plain decoding except at near-tie positions (logit gaps up to 0.5 on
-  8 test prompts), as on Macs that keep the table in memory. Mac mini M6 32 GB, UD-IQ4_XS with `GGUF_MID_BITS=4`, one
-  stream: 60-62 tok/s against 45-46 with `MTP=0` (what 0.7.2 served); the re-gather costs about 0.5 ms of a 43 ms
-  cycle. Replies there can differ from 0.7.2's at near-ties; `MTP=0` or `--draft none` keeps 0.7.2's undrafted
-  replies. Macs with the table in memory are unaffected.
+  step is committed. Drafting with the table on the SSD now gives the same replies as drafting with it in memory
+  (24 of 24 test prompts, one stream, greedy, UD-IQ4_XS with `GGUF_MID_BITS=4`, Mac mini M5 Pro). As on every Mac,
+  Qwen4-35B-A3B's drafted replies can differ from plain greedy ones (12 of those 24 prompts, with the table in either
+  place); both are the model's own verified output from the same weights. Mac mini M6 32 GB, same file, one stream:
+  60-62 tok/s against 45-46 with `MTP=0` (what 0.7.2 served); the re-gather costs about 0.5 ms of a 43 ms cycle.
+  Replies on those Macs therefore differ from 0.7.2's on some prompts (14 of 24 in our check); `MTP=0` or
+  `--draft none` keeps 0.7.2's undrafted replies (24 of 24 identical). Macs with the table in memory are unaffected.
 - **DFlash2 drafter: a prompt step wider than the drafter's context ring left the ring wrong.** `encode_context`
   entered every row of a step into the slot's ring (window + 16 entries, 2,064 for the Qwen4 drafter) in one dispatch,
   one thread per row, at entry `pos % ring`. A prefill step is up to `PREFILL_STEP` rows (8,192 on Flash-Next / Qwen4
