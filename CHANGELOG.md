@@ -45,6 +45,7 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
   not byte-identical where a step has 9-15 rows (other kernels, bf16 rounding); against the mlx reference at every
   position of 15 prompts the two paths are equally close (docs/EXPERIMENTS.md §6, P29). `MOE_V2=8` restores the old
   path.
+
 ### Changed
 - Mac, Flash-Next and Qwen4-35B-A3B, bit-identical speedup (replies unchanged): the MoE router of a step of 2 or more
   rows on the four-launch path (up to `MOE_V2` rows) gives every row its own threadgroups (`moe_router16r`) instead of
