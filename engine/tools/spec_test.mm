@@ -240,6 +240,15 @@ int main(int argc, char** argv) {
             for (int b = 0; b < B; b++) ts.push_back({b * d.block, vrow[b], computed[b], tree_n});
             d.encode_tree(e, ts, tparams, d.block);
           }
+          if (!knob::present(KN::PLE_IDS_STALE)) {  // the drafts are in the rows: Qwen4's PLE n-gram ids from them
+            std::vector<std::array<int, 2>> h2;
+            int maxn = 1;
+            for (int b = 0; b < B; b++) {
+              h2.push_back({computed[b] >= 1 ? toks[b][computed[b] - 1] : 0, computed[b] >= 2 ? toks[b][computed[b] - 2] : 0});
+              maxn = std::max(maxn, vw[b].n);
+            }
+            m.ple_ids_fix(e, h2, maxn);
+          }
           e.end();
           if (knob::raw(KN::SPEC_PROF)) {  // time the drafter on its own (costs one extra sync per cycle)
             commit_cb(cb);

@@ -74,24 +74,6 @@ elif [ "${MODEL:-27b}" = ink ]; then  # Inkling 2 Mini; spec=1: DSpark (mtp.safe
   SNAP=${SNAP:-$(ls -d ~/.cache/huggingface/hub/models--thinkingmachines--Inkling-2-Mini/snapshots/*)}
   BIN=./build/ink_inferd; DRAFT=mtp; NAME=${NAME:-inkling-2-mini}
   export INK_GRAPH=${INK_GRAPH:-1} MAX_CTX=${MAX_CTX:-131072}
-  # Drafter (2026-11-30): incoai/Inkling-2-Mini-DFlash2 at the pinned revision below when present (the HF cache
-  # snapshot of that revision, or ~/models/hf/Inkling-2-Mini-DFlash2), its model.safetensors checked against the pinned
-  # sha256; otherwise the checkpoint's DSpark head. DRAFT_DF2=<dir> uses that directory as is (unpinned);
-  # DRAFT_DF2= (set, empty) forces DSpark. inferd prints the drafter in use at start-up ("drafter: ...").
-  DF2_REV=4f9088ea66c21f2b99ed657d1941c306b03e84d2
-  DF2_SHA=217980ab00d116693fa5946df7bbfd967caf5fac1f529afd541fbd470ddb54ee
-  if [ "$SPEC" = 1 ] && [ -z "${DRAFT_DF2+x}" ]; then
-    DF2_CAND="$HOME/.cache/huggingface/hub/models--incoai--Inkling-2-Mini-DFlash2/snapshots/$DF2_REV $HOME/models/hf/Inkling-2-Mini-DFlash2"
-    for d in $DF2_CAND; do
-      if [ -f "$d/model.safetensors" ] && [ "$(sha256sum < "$d/model.safetensors" | cut -c1-64)" = "$DF2_SHA" ]; then
-        export DRAFT_DF2=$d DRAFT_DF2_REV=$DF2_REV; break
-      fi
-    done
-    [ -n "${DRAFT_DF2:-}" ] || export DRAFT_DF2= DRAFT_NOTE="DFlash2 ${DF2_REV:0:12} not found (or sha256 mismatch) at ${DF2_CAND// / or }"
-  elif [ -n "${DRAFT_DF2:-}" ]; then export DRAFT_DF2_REV=${DRAFT_DF2_REV:-unpinned}
-  else export DRAFT_NOTE="DRAFT_DF2 set empty: DSpark forced"
-  fi
-  export DF2_VMAP=${DF2_VMAP-$(cd .. && pwd)/data/ink_dvocab.txt}
 else
   SNAP=${SNAP:-$(ls -d ~/.cache/huggingface/hub/models--unsloth--Qwen3.8-27B-NVFP4/snapshots/16b6*)}
   DRAFT=${DRAFT:-$(ls -d ~/.cache/huggingface/hub/models--incoai--Qwen3.8-27B-DFlash2/snapshots/*)}
@@ -128,9 +110,11 @@ SNAPMNT=""  # a checkpoint outside the HF cache (e.g. ~/models/<name>): mounted 
 case "$SNAP" in $HOME/.cache/huggingface/*) ;; *) SNAPMNT="-v $(dirname "$SNAP"):/snap:ro"; CSNAP=/snap/$(basename "$SNAP");; esac
 if [ -n "${FE:-}" ]; then  # MODEL=q4 / q4n: tokenizer + template + configs, under the mounted checkout
   # VISION=1: the front end loads the tower from the checkpoint itself, so link its index and the shards holding
-  # model.visual.* into the folder (link targets are the checkpoint's paths inside the front-end container)
+  # model.visual.* into the folder (link targets are the checkpoint's paths inside the front-end container). The links
+  # from an earlier VISION=1 start go first in every start: left behind, a VISION=0 server answered an image with 503
+  # "vision tower could not be loaded" (no GPU in its container) instead of 400 "no vision tower".
+  rm -f $FE/*.safetensors $FE/model.safetensors.index.json $FE/preprocessor_config.json
   if [ "${VISION:-0}" = 1 ]; then
-    rm -f $FE/*.safetensors $FE/model.safetensors.index.json
     cp -L "$SNAP/preprocessor_config.json" $FE/ 2>/dev/null || true  # the image processor (vision_qwen.py builds it)
     ln -s "$CSNAP/model.safetensors.index.json" $FE/model.safetensors.index.json
     for f in $(python3 -c "import json,sys; print(' '.join(sorted({f for k, f in json.load(open(sys.argv[1]))['weight_map'].items() if k.startswith('model.visual.')})))" "$SNAP/model.safetensors.index.json"); do

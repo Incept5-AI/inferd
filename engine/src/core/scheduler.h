@@ -2997,6 +2997,17 @@ struct Scheduler {
           if (work[j].tree) ts.push_back({dblk[j] * L, step_host.seq_row0[j], work[j].pos0, work[j].n});
         d->encode_tree(rec, ts, tree_params, L);
       }
+      {  // the drafts are in the verify rows now: the model's host-derived inputs for them (Qwen4 PLE n-gram ids)
+        std::vector<std::array<int, 2>> h2;
+        int maxn = 1;
+        for (size_t j = 0; j < who.size(); j++) {
+          const Seq& s = running[who[j]];
+          const int p0 = work[j].pos0;
+          h2.push_back({p0 >= 1 ? s.tokens[p0 - 1] : 0, p0 >= 2 ? s.tokens[p0 - 2] : 0});
+          maxn = std::max(maxn, counts[j]);
+        }
+        m.drafts_written(rec, h2, maxn);
+      }
       rec.end_pass();
       const bool host_tree = n_tree && !tree_gpu;
       if (hk.split() || host_tree) rec.flush();  // draft on the GPU while the target step is encoded (host trees wait on it)
