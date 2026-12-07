@@ -71,13 +71,6 @@ int main(int argc, char** argv) {
     m.follow();
     return 0;
   }
-#elif defined(GLM)  // GLM-5.3-Flash (the development notes): <model_dir> is Mia's EXL3 pack; KV_GB sizes the MLA page pool
-  m.load(argv[1], max_rows, std::max(max_seqs * blk + max_seqs, 64), max_seqs, env_int("MAX_CTX", 32768),
-         env_int("SNAPSHOTS", 40), -1);
-  if (m.rank > 0) {
-    m.follow();
-    return 0;
-  }
 #else
   m.load(argv[1], max_rows, std::max(max_seqs * blk + max_seqs, 64), max_seqs, (size_t)env_int("KV_GB", 52) << 30,
          env_int("SNAPSHOTS", 48));
@@ -96,8 +89,6 @@ int main(int argc, char** argv) {
     if (ddir != "mtp") DIE("Inkling speculation: pass 'mtp' as the draft argument (DSpark, mtp.safetensors)");
 #elif defined(DS)
     // [MTP] the drafter was loaded with the model (DsModel::mtp); Drafter is its scheduler shim (ds_drafter.h)
-#elif defined(GLM)
-    // DFlash2 (the development notes): Drafter::load turns on the target's taps; the KDA state stays pending across verify blocks
 #else
     m.enable_capture({5, 19, 33, 47, 61});
 #endif

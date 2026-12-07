@@ -14,8 +14,6 @@
 #include "ink_drafter.h"  // Inkling 2 Mini (ink_inferd): its own Drafter (DSpark), same interface
 #elif defined(DS)
 #include "ds_drafter.h"  // DeepSeek V4.1 (ds_inferd): no drafter yet
-#elif defined(GLM)
-#include "glm_drafter.h"  // GLM-5.3-Flash (glm_inferd): no drafter yet
 #else
 #include "drafter.h"
 #endif
@@ -133,9 +131,6 @@ class Scheduler {
 #elif defined(DS)
   static constexpr bool kLogitsF32 = true;
   static constexpr int kLogitsLd = ds::VOC, kVocab = ds::VOC, kHid = 0;  // no image input
-#elif defined(GLM)
-  static constexpr bool kLogitsF32 = true;
-  static constexpr int kLogitsLd = glm::VOC, kVocab = glm::VOC, kHid = 0;  // no image input yet
 #else
   static constexpr bool kLogitsF32 = false;
   static constexpr int kLogitsLd = VOCAB, kVocab = VOCAB, kHid = HID;
@@ -161,7 +156,7 @@ class Scheduler {
 #else
     end_snap = env_int("END_SNAP", 0);  // the DFlash2 ring is not position-addressed like the MTP state
 #endif
-#if defined(INK) || defined(DS) || defined(GLM)
+#if defined(INK) || defined(DS)
     max_ctx = std::min(max_ctx, m.max_ctx);  // the block table's row length (DS: the state's capacity)
     end_snap = env_int("END_SNAP", 1);       // all state is position-addressed
 #endif
@@ -190,8 +185,6 @@ class Scheduler {
     int P = (int)r->prompt.size();
 #ifdef DS
     constexpr int kTurnTok = 128803;  // <｜User｜>: before it the prefix is shared (a pack's system prompt, earlier turns)
-#elif defined(GLM)
-    constexpr int kTurnTok = 154827;  // <|user|> (GLM-5.3-Flash; the development notes): without it GLM never got a turn snapshot
 #else
     constexpr int kTurnTok = 248045;  // <|im_start|>
 #endif
@@ -279,7 +272,7 @@ class Scheduler {
       }
     }
 #endif
-#if !defined(DS) && !defined(GLM)
+#if !defined(DS)
     // SPEC_Q (2026-11-26; Inkling's DSpark too since 2026-11-26 night, the development notes): sampled requests get drafts sampled
     // from the drafter's own processed distribution (verified with min(1, p/q) in the sampler); greedy requests and
     // SPEC_Q=0 keep deterministic drafts.
@@ -535,7 +528,7 @@ class Scheduler {
       if (dr) {
         const int nd = ndr(i);
         const int* dp = dptr(i);
-#if !defined(DS) && !defined(GLM)
+#if !defined(DS)
         bool q = dr->q_on && r->temperature >= 1e-5f;
 #ifdef FN
         q = q && r->cdraft.empty();  // a copy chain's drafts are deterministic
@@ -567,7 +560,7 @@ class Scheduler {
       }
       CK(cudaEventRecord(s_ev0, m.st));
     }
-#if !defined(DS) && !defined(GLM)
+#if !defined(DS)
     const int* qid = dr && dr->q_on ? dr->d_qid : nullptr;
     const float* qp = dr && dr->q_on ? dr->d_qp : nullptr;
 #else
