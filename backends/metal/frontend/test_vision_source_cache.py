@@ -169,6 +169,12 @@ class RealProcessorTest(unittest.TestCase):
             mixed = self.v.prepare(prompt([a, c, b]))
             self.assertEqual(decode.call_count, 1)
         self.assertEqual(warm, cold)
+        # issue #24: serve.py asks for the rows per image; they are the cache's objects and join to the same bytes
+        tokens, rows, mrope, delta = self.v.prepare(prompt([a, c, b]), chunks=True)
+        self.assertIsInstance(rows, tuple)
+        self.assertEqual(len(rows), 3)
+        self.assertEqual((tokens, b"".join(rows), mrope, delta), mixed)
+        self.assertTrue(all(any(r is e for e in self.v.feature_cache.entries.values()) for r in rows))
         fresh = vision.Vision.prepare.__get__(self.v)
         self.v.feature_cache = vision.VisionFeatureCache(0)
         self.assertEqual(fresh(prompt([a, c, b]))[0], mixed[0])  # tokens (grids, content keys)

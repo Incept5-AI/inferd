@@ -1405,6 +1405,116 @@ class EngineFrames(unittest.TestCase):  # issue #13: a large frame (image embeds
         self.assertEqual(got, [2])
         self.assertLess(dt, 5.0, f"{mib} MiB frame took {dt:.1f} s")
 
+    # ---- issue #24: image rows go into the frame without becoming Python strings, and the frame's memory comes back
+    def test_embeds_frame_is_the_json_line(self):
+        import base64
+        rnd = random.Random(24)
+        cases = [(), (b"",), (b"a",), (b"ab",), (b"abc",), (b"a", b"b"), (b"ab", b"cd"), (b"a", b"", b"bc", b"defg"),
+                 tuple(rnd.randbytes(n) for n in (5, 1, 7, 2, 3 * 24576 + 1, 24575, 2, 100001)),
+                 (bytearray(rnd.randbytes(1000)), memoryview(rnd.randbytes(77)))]
+        for chunks in cases:
+            raw = b"".join(bytes(c) for c in chunks)
+            for extra in ({}, {"mrope": [1, 2, 3], "rope_delta": -4},
+                          {"stop": ['"embeds": "x"', "é", "\u2028"], "max_tokens": 5}):
+                body = {"tokens": [248045, 7, 250001], "embeds": S.Embeds(chunks), **extra, "op": "gen", "id": 9}
+                want = (json.dumps(dict(body, embeds=base64.b64encode(raw).decode())) + "\n").encode()
+                got = S._frame(body)
+                self.assertIs(type(got), memoryview)
+                self.assertEqual(bytes(got), want, (len(raw), extra))
+                self.assertEqual(len(S.Embeds(chunks)), len(base64.b64encode(raw)))
+        self.assertEqual(len(S.Embeds(b"abcd")), 8)  # one bytes object is one chunk
+        self.assertEqual(json.loads(bytes(S._frame({"tokens": [1], "embeds": S.Embeds(b"abcd")})))["embeds"], "YWJjZA==")
+
+    def test_embeds_frame_through_a_real_socket(self):
+        import base64, hashlib, threading
+        rows = tuple(os.urandom(1 << 20) + bytes([i]) for i in range(48))  # 48 MiB of rows, chunks not multiples of 3
+        a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        got = []
+
+        def drain():
+            parts, n = [], 0
+            while chunk := b.recv(1 << 20):
+                parts.append(chunk)
+                n += chunk.count(b"\n")
+                if n == 2:
+                    break
+            got.append(b"".join(parts))
+        th = threading.Thread(target=drain)
+        th.start()
+
+        async def main():
+            eng = S.Engine()
+            _, eng.writer = await asyncio.open_unix_connection(sock=a)
+            eng.writer.write(b"x" * (64 << 10) + b"\n")  # an earlier frame, not yet sent
+            t = time.perf_counter()
+            await eng.submit(2, {"tokens": [1], "embeds": S.Embeds(rows)})
+            while eng.writer.transport.get_write_buffer_size():
+                await asyncio.sleep(0.001)
+            dt = time.perf_counter() - t
+            eng.writer.close()
+            return dt
+        dt = run(main())
+        th.join(20)
+        b.close()
+        line = json.loads(got[0].split(b"\n")[1])
+        self.assertEqual((line["op"], line["id"], line["tokens"]), ("gen", 2, [1]))
+        self.assertEqual(hashlib.sha256(base64.b64decode(line["embeds"], validate=True)).digest(),
+                         hashlib.sha256(b"".join(rows)).digest())
+        self.assertLess(dt, 5.0, f"a 64 MiB frame took {dt:.1f} s")
+
+    def test_large_frames_are_built_one_at_a_time(self):
+        """With the engine not taking writes, waiting requests must not each hold a finished frame."""
+        built, orig = [], S._frame
+
+        def counting(obj):
+            if isinstance(obj.get("embeds"), S.Embeds):
+                built.append(obj["id"])
+            return orig(obj)
+
+        async def main():
+            eng, fake = fresh()
+            fake.drain_gate = asyncio.Event()
+            rows = S.Embeds((b"r" * (3 << 20), b"s" * (3 << 20)))  # 8 MiB of base64: above _FRAME_OFFLOOP
+            tasks = [asyncio.create_task(eng.submit(10 + i, {"tokens": [1], "embeds": rows})) for i in range(4)]
+            for _ in range(200):
+                await asyncio.sleep(0.01)
+                if built:
+                    break
+            await asyncio.sleep(0.2)
+            held = list(built)
+            fake.drain_gate.set()
+            await asyncio.gather(*tasks)
+            return held, [m["id"] for m in fake.ops if m["op"] == "gen"], {len(m["embeds"]) for m in fake.ops if m["op"] == "gen"}
+        S._frame = counting
+        try:
+            held, sent, sizes = run(main())
+        finally:
+            S._frame = orig
+        self.assertEqual(held, [10])  # the three behind the lock had built nothing yet
+        self.assertEqual(sorted(sent), [10, 11, 12, 13])
+        self.assertEqual(sizes, {8 << 20})
+
+    @unittest.skipUnless(sys.platform == "darwin", "the footprint counter is macOS's")
+    def test_frame_memory_is_returned(self):
+        import ctypes
+
+        def footprint():
+            buf = (ctypes.c_uint64 * 64)()
+            ctypes.CDLL("/usr/lib/libproc.dylib").proc_pid_rusage(os.getpid(), 2, buf)
+            return int(buf[9])  # ri_phys_footprint
+        rows = S.Embeds(tuple(os.urandom(1 << 20) for _ in range(48)))  # 48 MiB of rows -> a 64 MiB frame
+        S._frame({"tokens": [1], "embeds": rows}).release()
+        before = footprint()
+        for i in range(12):
+            f = S._frame({"tokens": list(range(1000)), "embeds": rows, "id": i})
+            self.assertEqual(len(f), len(rows) + len(json.dumps({"tokens": list(range(1000)), "embeds": "", "id": i})) + 1)
+            f.release()
+            del f
+        grown = footprint() - before
+        # twelve 64 MiB frames built and dropped: the old path (bytes -> base64 str -> JSON str -> bytes) left hundreds
+        # of MiB of freed malloc blocks in the footprint on macOS 27; the mapped frame leaves nothing
+        self.assertLess(grown, 16 << 20, f"footprint grew by {grown >> 20} MiB over 12 frames")
+
     def test_stalled_reader_cancelled_slow_reader_kept(self):
         S.LIM.client_stall = 0.3
 

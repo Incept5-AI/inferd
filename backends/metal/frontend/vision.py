@@ -337,8 +337,12 @@ class Vision:
             raise RuntimeError(f"image processor hook ran {proc.image_processor.calls} times, expected 1")
         return enc
 
-    def prepare(self, messages, tools=None, add_generation_prompt=True, continue_final_message=False, **template_kw):
-        """OpenAI chat messages with image parts -> (tokens, embeds bytes, mrope flat list, rope_delta)."""
+    emb_chunks = True  # prepare(chunks=True) returns the rows as one bytes object per image (serve.py: Embeds)
+
+    def prepare(self, messages, tools=None, add_generation_prompt=True, continue_final_message=False, chunks=False,
+                **template_kw):
+        """OpenAI chat messages with image parts -> (tokens, embeds bytes, mrope flat list, rope_delta). chunks=True:
+        the embeds as a tuple of per-image bytes (the feature cache's own objects, not a joined copy)."""
         images, sources, records, msgs, budget = [], [], [], [], Budget()
         # Byte-identical images skip decode and resize through the processor's image_processor call
         # (_tokenize_with_cached_grids), which mlx_vlm's and transformers' Qwen3-VL processors both make.
@@ -408,7 +412,7 @@ class Vision:
 
         pixels = np.asarray(enc["pixel_values"]) if prepared else np.empty(0)
         emb = self.feature_cache.encode(pixels, grid_np, keys, merge, self._encode_images,
-                                        prepared=prepared if early_hits else None)
+                                        prepared=prepared if early_hits else None, chunks=chunks)
         pos, delta = qlang.LanguageModel.get_rope_index(self.rope, mx.array(ids[None]), grid, None, None)
         mx.eval(pos, delta)
         mrope = np.array(pos)[:, 0, :].T.reshape(-1).astype(int).tolist()  # [L, 3] flattened

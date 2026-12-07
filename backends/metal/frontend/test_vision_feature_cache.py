@@ -37,6 +37,23 @@ class VisionFeatureCacheTests(unittest.TestCase):
         self.assertEqual(self.encode(live, "a", "c", "b", "c"), expected)
         self.assertEqual(self.batches, [([33] * 16, [[1, 4, 4]])])
 
+    def test_chunks_are_the_cached_objects(self):
+        # issue #24: serve.py takes the rows per image, uncopied; joined they are what encode() returns
+        live, cold = VisionFeatureCache(64), VisionFeatureCache(0)
+        images = [self.images[key] for key in ("a", "c", "b", "c")]
+        pixels = np.concatenate([p for p, _ in images])
+        grid = np.array([g for _, g in images])
+        keys = ("a", "c", "b", "c")
+        joined = live.encode(pixels, grid, keys, 4, self.tower)
+        chunks = live.encode(pixels, grid, keys, 4, self.tower, chunks=True)
+        self.assertIsInstance(chunks, tuple)
+        self.assertEqual(b"".join(chunks), joined)
+        self.assertEqual(len(chunks), 4)
+        self.assertIs(chunks[1], chunks[3])                 # the same image twice: one object
+        self.assertTrue(all(c is live.entries[k] for c, k in zip(chunks, keys)))
+        one = cold.encode(pixels, grid, keys, 4, self.tower, chunks=True)   # cache off: one tower call, one chunk
+        self.assertEqual((len(one), b"".join(one)), (1, cold.encode(pixels, grid, keys, 4, self.tower)))
+
     def test_most_recent_hit_survives_eviction(self):
         cache = VisionFeatureCache(12)
         self.encode(cache, "a", "b")

@@ -45,8 +45,15 @@ class VisionFeatureCache:
         self.entries[key] = value
         self.nbytes += len(value)
 
-    def encode(self, pixels, grid, keys, merge, run_tower, *, prepared=None):
-        """Run only missing images, then concatenate BF16 bytes in prompt order."""
+    def encode(self, pixels, grid, keys, merge, run_tower, *, prepared=None, chunks=False):
+        """Run only missing images, then concatenate BF16 bytes in prompt order. chunks=True: the per-image bytes as a
+        tuple instead (the cached objects themselves: nothing is copied, issue #24)."""
+        out = self._encode(pixels, grid, keys, merge, run_tower, prepared)
+        if chunks:
+            return out if isinstance(out, tuple) else (out,)
+        return b"".join(out) if isinstance(out, tuple) else out
+
+    def _encode(self, pixels, grid, keys, merge, run_tower, prepared):
         if not self.max_bytes:
             return run_tower(pixels, grid).tobytes()
         patch_counts = np.prod(grid, axis=1, dtype=np.int64)
@@ -86,4 +93,4 @@ class VisionFeatureCache:
                 self._put(key, feature)
                 offset += count
 
-        return b"".join(features[key] for key in keys)
+        return tuple(features[key] for key in keys)

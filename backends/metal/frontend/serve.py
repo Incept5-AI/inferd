@@ -1,8 +1,8 @@
 # OpenAI-compatible HTTP front end for inferd (the native engine).
 # Handles chat templating and tokenization, streams tokens back as SSE; inferd does all model work.
 #   python serve.py --model <dir> --socket <run dir>/inferd.sock --port 8300 [--name <id>; default from config.json] (run.sh starts both)
-import argparse, array, asyncio, base64, collections, contextlib, glob, hmac, ipaddress, itertools, json, math, os, re
-import contextvars, signal, stat, sys, threading, time, uuid
+import argparse, array, asyncio, binascii, collections, contextlib, glob, hmac, ipaddress, itertools, json, math
+import contextvars, mmap, os, re, secrets, signal, stat, sys, threading, time, uuid
 
 from jinja2 import TemplateError
 
@@ -592,8 +592,72 @@ def vision():
 _FRAME_OFFLOOP = 4 << 20  # bodies above this (embeds characters + 8 per token) are serialised in a worker thread
 
 
+class Embeds:
+    """A prompt's image rows (bf16 bytes, in prompt order) as the adapter's chunks: never joined, and never a base64
+    Python string (issue #24). Until 0.7.2 a request with images held its rows four times over as it was sent: the
+    joined bytes, their base64 text, the JSON line and its encoded copy, and it kept the base64 text for as long as the
+    request ran (measured: 17-22 KB per image token and in-flight request at hidden size 2560). Those are malloc
+    blocks of hundreds of MB, and macOS (27.2) keeps freed blocks of that size in the process's footprint: a front end
+    serving long screenshot histories grew by gigabytes that never came back. _frame() now writes the base64 text
+    straight into the frame, which is an anonymous mapping and goes back to the system when the transport has sent it.
+    len() is the length of the base64 text, i.e. what the rows add to the frame."""
+    __slots__ = ("chunks", "nbytes")
+
+    def __init__(self, emb):
+        chunks = (emb,) if isinstance(emb, (bytes, bytearray, memoryview)) else tuple(emb)
+        self.chunks = tuple(c for c in chunks if len(c))
+        self.nbytes = sum(len(c) for c in self.chunks)
+
+    def __len__(self):
+        return (self.nbytes + 2) // 3 * 4
+
+    def b64_into(self, buf, at, step=24 << 10):
+        """Write the base64 text of the concatenated chunks into buf[at:]; returns the end offset. Pieces of `step`
+        bytes (a multiple of 3): the temporaries are 32 KiB whatever the rows' size, below the allocator's large
+        blocks (4 MiB pieces still left about 10 MiB of footprint behind per request)."""
+        carry = b""
+        for c in self.chunks:
+            mv, i = memoryview(c).cast("B"), 0
+            if carry:
+                i = min(3 - len(carry), len(mv))
+                carry += bytes(mv[:i])
+                if len(carry) < 3:
+                    continue
+                buf[at:at + 4] = binascii.b2a_base64(carry, newline=False)
+                at, carry = at + 4, b""
+            n = (len(mv) - i) // 3 * 3
+            for j in range(i, i + n, step):
+                out = binascii.b2a_base64(mv[j:min(j + step, i + n)], newline=False)
+                buf[at:at + len(out)] = out
+                at += len(out)
+            carry = bytes(mv[i + n:])
+        if carry:
+            out = binascii.b2a_base64(carry, newline=False)
+            buf[at:at + len(out)] = out
+            at += len(out)
+        return at
+
+
 def _frame(obj):
-    return memoryview((json.dumps(obj) + "\n").encode())
+    """One request line for the engine, as a memoryview. With image rows (Embeds) the line is byte for byte what
+    json.dumps would give with the rows as a base64 string, built in an anonymous mapping (unmapped when the last
+    view of it is released)."""
+    emb = obj.get("embeds")
+    if not isinstance(emb, Embeds):
+        return memoryview((json.dumps(obj) + "\n").encode())
+    mark = secrets.token_hex(16)
+    head, sep, tail = json.dumps(dict(obj, embeds=mark)).partition('"' + mark + '"')  # same key order as obj
+    if not sep or mark in tail:
+        raise RuntimeError("frame: the embeds placeholder is not unique")
+    head, tail = head.encode() + b'"', b'"' + tail.encode() + b"\n"
+    n = len(head) + len(emb) + len(tail)
+    mm = mmap.mmap(-1, n, flags=mmap.MAP_PRIVATE | mmap.MAP_ANON)
+    mm[:len(head)] = head
+    at = emb.b64_into(mm, len(head))
+    if at + len(tail) != n:
+        raise RuntimeError("frame: base64 length mismatch")
+    mm[at:] = tail
+    return memoryview(mm)
 
 
 class Engine:
@@ -687,10 +751,13 @@ class Engine:
                 q.put_nowait({"id": rid, "done": "error: engine disconnected", "p": 0, "c": 0, "cached": 0})
 
     async def submit(self, rid, body, op="gen"):
-        # serialised before anything is registered (a cancellation here leaves nothing behind) and outside the lock
+        # A small frame is serialised before anything is registered (a cancellation here leaves nothing behind) and
+        # outside the lock. A large one (image rows, a very long prompt) is built in a worker thread once the lock is
+        # held, so at most one exists at a time however many requests are waiting (issue #24: with an engine that had
+        # stopped reading, every waiting request used to hold its finished frame).
         msg = dict(body, op=op, id=rid)
         big = len(body.get("embeds") or "") + 8 * len(body.get("tokens") or ()) > _FRAME_OFFLOOP
-        frame = await asyncio.to_thread(_frame, msg) if big else _frame(msg)
+        frame = None if big else _frame(msg)
         q = asyncio.Queue()
         self.queues[rid] = q
         if _REPLY_END and op == "gen" and "tokens" in body and not body.get("prefill_only") and not body.get("ctx"):
@@ -707,8 +774,11 @@ class Engine:
             async with self.lock:
                 if tr is not None:
                     tr.mark("locked")
+                if frame is None:
+                    frame = await asyncio.to_thread(_frame, msg)
                 self.writer.write(frame)
                 written = True  # in the transport's buffer: the engine may act on it from here on
+                del frame  # the transport holds what is still unsent; the mapping goes when that is gone
                 if tr is not None:
                     tr.mark("written")
                 await self.writer.drain()
@@ -1473,9 +1543,11 @@ def render(body):
             elif cont or not agp:
                 tokens, emb, mrope, delta = v.prepare(body["messages"], tools=tools, add_generation_prompt=agp,
                                                       continue_final_message=cont, **kw)
+            elif getattr(v, "emb_chunks", False):  # the Qwen tower: one bytes object per image, as cached
+                tokens, emb, mrope, delta = v.prepare(body["messages"], tools=tools, chunks=True, **kw)
             else:
                 tokens, emb, mrope, delta = v.prepare(body["messages"], tools=tools, **kw)
-        out = {"tokens": tokens, "embeds": base64.b64encode(emb).decode()}
+        out = {"tokens": tokens, "embeds": Embeds(emb)}  # the adapter's chunks; base64 only inside the frame
         if mrope is not None:
             out.update(mrope=mrope, rope_delta=delta)
         return out, thinking

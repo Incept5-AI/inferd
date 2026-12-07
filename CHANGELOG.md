@@ -19,6 +19,17 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
   the first divergence (docs/TESTING.md §2.2). It ships in the release tarball with the other gate tools.
 
 ### Fixed
+- Mac front end: requests with images made the front end's memory grow and not come back (#24). A request's image
+  rows were held as the joined bytes, their base64 text, the JSON line and its encoded copy, and the base64 text
+  stayed for as long as the request ran: 17 KB per image token and in-flight request at hidden size 2,560 (2.7 GiB for
+  8 waiting requests of 20,000 image tokens). Worse, macOS 27.2 keeps freed allocations of that size in the process's
+  footprint: 40 such requests one after another, each answered, took the front end from 44 MiB to 4.8 GiB at its
+  highest. The rows now go from the feature cache straight into the request line, which is built in an anonymous
+  mapping and released once sent; a large line is built only when its turn at the engine socket comes, so waiting
+  requests hold none. The same 40 requests leave the front end at 144 MiB (98 MiB of it the image cache), 8 waiting
+  ones at 150 MiB, and at 281 MiB when the engine has stopped reading. The bytes sent to the engine are identical,
+  and a 130 MiB line is built in 59 ms where base64 plus JSON took 183 ms (stand-in engine and image adapter, the
+  real front end, a Mac mini M6, macOS 27.2.1, Python 3.12).
 - **DGX Spark: image input failed on most default starts** (Qwen4-35B-A3B FP8 `./run.sh`: the vision tower's load ended
   in "CUDA error: out of memory" on 7 of 9 such starts on 7 December, then every image request got HTTP 503 for 300 s,
   and again after it). The memory was there (about 18 GiB of MemAvailable) but held as page cache of the checkpoint inferd
