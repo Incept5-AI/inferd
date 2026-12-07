@@ -64,62 +64,62 @@ H = os.path.expanduser
 # or a refcache tail kind), streams_glm5f / streams_hy4 (final-layer streams through the model's fp32 head).
 SETS = {
     "ds2047": dict(ref_class="bf16-io", model=H("~/models/DeepSeek-V4.1-Flash-1017-oQ4e-mtp"), toks=H("~/inference/results/dsv41/tok2048.txt"),
-                   host="studio-512", r0=H("~/inference/results/dsv41/t2048/ref.npz"), r0_form="npz",
+                   host="Mac Studio M5 Ultra 512 GB", r0=H("~/inference/results/dsv41/t2048/ref.npz"), r0_form="npz",
                    r0_key="logits", r0_rows=(1, 2048), form="f32rows", positions=(1, 2048),
                    note="DS 2,047 (results/ds-decode-2026-11-21 qat.sh/qat.py): ds_gen --tail 2047 q<QAT>.tail.bin; "
                         "R0 = dsv41_ref t2048 (fakequant off). No R1: A/B against a base arm only"),
     "hy4-8k": dict(ref_class="fp32-act", model=H("~/models/Hy4-flash-MLX-4bit-MTP"), toks=H("~/inference/ref/hy4/seq8k.txt"),
-                   host="studio-512 (R0 made on mini-m4-pro: ~/inference/ref/hy4, copy the .npy + seq beside the dumps)",
+                   host="Mac Studio M5 Ultra 512 GB (R0 made on a Mac mini M4 Pro: ~/inference/ref/hy4, copy the .npy + seq beside the dumps)",
                    r0=H("~/inference/ref/hy4/8k/l41_s0.npy"), form="streams_hy4", first_row=7167,
                    note="Hy4 576 (results/hy4-decode-2026-11-21 gate_pos.py, m4chain.sh): hy4_test logits HY4_DUMP "
                         "HY4_DUMP_LAYER=41 [T][4][3072]; rows 7167..T-2. No R1"),
     "glm5f": dict(ref_class="bf16-io", model=H("~/models/GLM-5.3-Flash-oQ4e-mtp"), toks=H("~/inference/results/glm5f/wide-j3k/toks.txt"),
-                  host="studio-256", r0=H("~/inference/results/glm5f-gate/r0.bin"),
+                  host="Mac Studio M5 Ultra 256 GB", r0=H("~/inference/results/glm5f-gate/r0.bin"),
                   r1=H("~/inference/results/glm5f-gate/r1.bin"), form="streams_glm5f", first_row=2048,
                   note="GLM-F 8,184 (results/glm5f-gate-2026-11-22): ref_glm5f_pos.py streams (TF32 off = R0, on = R1); "
                        "glm5f_test step G5_DUMPX G5_STEP_PF=2048 [B][T-1-F][4][D]"),
-    "ink300": dict(ref_class="fp32-act", model=H("~/models/Inkling-2-Mini"), toks=H("~/inference/inkling/toks300.txt"), host="mini-m5-pro-2",
+    "ink300": dict(ref_class="fp32-act", model=H("~/models/Inkling-2-Mini"), toks=H("~/inference/inkling/toks300.txt"), host="Mac mini M5 Pro",
                    r0=H("~/inference/inkling/ref300_all.bin"), r1=H("~/inference/inkling/r1bf16_300_all.bin"),
                    form="f32rows", stride=10,
                    note="Inkling (results/inkling2-mini-2026-11-22): ref_inkling.py logits ... ALL.bin 10 / ink_test "
                         "logits ... ALL.bin 10; rows = positions S-1, 2S-1, ... per sequence"),
-    "ink1400": dict(ref_class="fp32-act", model=H("~/models/Inkling-2-Mini"), toks=H("~/inference/inkling/toks1400.txt"), host="mini-m5-pro-2",
+    "ink1400": dict(ref_class="fp32-act", model=H("~/models/Inkling-2-Mini"), toks=H("~/inference/inkling/toks1400.txt"), host="Mac mini M5 Pro",
                     r0=H("~/inference/inkling/ref1400_all.bin"), r1=H("~/inference/inkling/r1_1400_all.bin"), form="f32rows", stride=20, note="as ink300, 2 x 1400"),
-    "ink8k": dict(ref_class="fp32-act", model=H("~/models/Inkling-2-Mini"), toks=H("~/inference/inkling/toks8k.txt"), host="mini-m5-pro-2",
+    "ink8k": dict(ref_class="fp32-act", model=H("~/models/Inkling-2-Mini"), toks=H("~/inference/inkling/toks8k.txt"), host="Mac mini M5 Pro",
                   r0=H("~/inference/inkling/ref8k_all.bin"), r1=H("~/inference/inkling/r1_8k_all.bin"), form="f32rows", stride=16,
                   note="Inkling #18 (results/inkling2-mini-2026-11-22): 2 x 8192 of toks16k.txt (real text + code), every 16th "
                        "position (1,024): past the 1,024 sliding window and the rings"),
-    "ink8k0": dict(ref_class="fp32-act", model=H("~/models/Inkling-2-Mini"), toks=H("~/inference/inkling/toks8k_s0.txt"), host="mini-m5-pro-2",
+    "ink8k0": dict(ref_class="fp32-act", model=H("~/models/Inkling-2-Mini"), toks=H("~/inference/inkling/toks8k_s0.txt"), host="Mac mini M5 Pro",
                    r0=H("~/inference/inkling/ref8k_s0_all.bin"), r1=H("~/inference/inkling/r1_8k_s0_all.bin"), form="f32rows", stride=16,
                    note="ink8k sequence 0 (the one with an R1): 512 positions"),
-    "inkdec": dict(ref_class="fp32-act", model=H("~/models/Inkling-2-Mini"), toks=H("~/inference/inkling/toksdec.txt"), host="mini-m6-2",
+    "inkdec": dict(ref_class="fp32-act", model=H("~/models/Inkling-2-Mini"), toks=H("~/inference/inkling/toksdec.txt"), host="Mac mini M6 32 GB",
                    r0=H("~/inference/inkling/refdec_all.bin"), r1=H("~/inference/inkling/r1_dec_all.bin"), form="f32rows", stride=8,
                    note="Inkling decode-route set (23 Nov, results/inkling2-mini-2026-11-22 scripts/mkdec.py): 32 x 512 tokens, "
                         "16 code files + 16 prose documents, every 8th position (2,048). Built to judge the route of 9+ decode "
                         "rows: ink_test tfdec ... R 8 teacher-forces real steps of R rows; logits ... 1 ALL 8 is the row kernels"),
-    "fn-r0q": dict(ref_class="fp32-act", model=H("~/models/Qwen3.8-Flash-Next-oQ4e-mtp"), toks=None, host="studio-256", form="tail",
+    "fn-r0q": dict(ref_class="fp32-act", model=H("~/models/Qwen3.8-Flash-Next-oQ4e-mtp"), toks=None, host="Mac Studio M5 Ultra 256 GB", form="tail",
                    r0_kind="tail:r0q", r1_kind="tail:r1", P=2048,
                    note="Flash-Next: R0 = the r0q oracle (fn-decode 81f5069: fp32 params, scales and biases, packed "
                         "ints kept, TF32 off); engine arms = qdump dirs"),
     "27b-r0": dict(ref_class="fp32-act", model=H("~/models/Qwen3.8-27B-4bit"), toks=H("~/inference/q27s/tok27/qb.txt"),
-                   host="studio-512 (r0 only) / mini-m5-pro (r0, r1, r1c512; --model ~/models/Qwen3.8-27B-MLX-4bit)",
+                   host="Mac Studio M5 Ultra 512 GB (r0 only) / Mac mini M5 Pro (r0, r1, r1c512; --model ~/models/Qwen3.8-27B-MLX-4bit)",
                    form="tail", r0_kind="tail:r0", r1_kind="tail:r1", P=2048,
-                   note="27B R0 (results/q27-single-2026-11-21, 22 Nov: r0job.sh + r0_part.py on studio-512, ckpt "
+                   note="27B R0 (results/q27-single-2026-11-21, 22 Nov: r0job.sh + r0_part.py on a Mac Studio M5 Ultra 512 GB, ckpt "
                         "5ff0eac76f35f56e): ref_dump.py r0 (fp32 dequantized, TF32 off), the 12 qb sequences, tail "
                         "[2048, T); arms = qdump tail dirs. The D16 tile-major verdict (c1 / v8 / c2048) was made on it"),
     # GLM-5.3 (glm53-decode lane, results/glm53-decode-2026-11-22): engine arms are qdump dirs (H 2048, R 1: one-row decode
     # steps over the tail, every scored row on the sparse top-2048 path); wide G=2, l8 G=1. R0 / R1 = glm_ref_tail.py r0
-    # (fp32-act, dequantized fp32 layers) / r1 (mlx bf16, fp32 router), layer-streamed on studio-512.
+    # (fp32-act, dequantized fp32 layers) / r1 (mlx bf16, fp32 router), layer-streamed on a Mac Studio M5 Ultra 512 GB.
     "glm53-wide": dict(ref_class="fp32-act", model=H("~/models/GLM-5.3-4bit"), toks=H("~/inference/qbase/glm53-toks.txt"),
-                       host="studio-512", form="tail", P=2048, r0=H("~/inference/qbase/dumps/glm53/wide/r0"),
+                       host="Mac Studio M5 Ultra 512 GB", form="tail", P=2048, r0=H("~/inference/qbase/dumps/glm53/wide/r0"),
                        r1=H("~/inference/qbase/dumps/glm53/wide/r1"),
                        note="GLM-5.3 wide (P0 2026-11-20): 12 x 2,560 prose/code/math/chat, tail [2048, 2560)"),
     "glm53-l8": dict(ref_class="fp32-act", model=H("~/models/GLM-5.3-4bit"), toks=H("~/inference/qbase/glm53-long8.txt"),
-                     host="studio-512", form="tail", P=15872, r0=H("~/inference/qbase/dumps/glm53/long8/r0"),
+                     host="Mac Studio M5 Ultra 512 GB", form="tail", P=15872, r0=H("~/inference/qbase/dumps/glm53/long8/r0"),
                      r1=H("~/inference/qbase/dumps/glm53/long8/r1"),
                      note="GLM-5.3 long8 (22 Nov, mk_long8.py): 8 x 16,384 (2 prose, 2 code, math, 2 chat, agent), "
                           "tail [15872, 16384): every row on the sparse path"),
-    "qb": dict(ref_class="fp32-act", model=None, toks=None, host="mini-m5-pro-2 / mini-m6-2", form="tail", r0_kind="tail:r0",
+    "qb": dict(ref_class="fp32-act", model=None, toks=None, host="Mac mini M5 Pro / Mac mini M6 32 GB", form="tail", r0_kind="tail:r0",
                r1_kind="tail:r1", P=2048, note="small models' 12 x 512 qb sets (gate.py tokens --set qb); --model/--toks"),
 }
 

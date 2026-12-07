@@ -202,7 +202,7 @@ Every int8-activation path fails each of the four checks on its own. The median 
 - The rule is calibrated on one model and 12 sequences. P7 should check it on the 4B/9B/35B data, at 24+ sequences
   per domain.
 
-**Check on a second model.** Qwen3.5-4B 4-bit on mini-m6-2: 12 × 512 positions, band = R1 and R1 chunk 512
+**Check on a second model.** Qwen3.5-4B 4-bit on a Mac mini M6 32 GB: 12 × 512 positions, band = R1 and R1 chunk 512
 (`refactor-gate-2026-11-20`).
 - `exact` passes on all four paths, with median ratio upper bounds of 0.93–0.97. Its mean D upper bound is < 0 on
   c1, v8 and c2048: closer to R0 than mlx_lm, which is the "more exact than R1" claim.
@@ -213,7 +213,7 @@ Every int8-activation path fails each of the four checks on its own. The median 
 
 ### The median floor (22 Nov, D10 amendment)
 
-**Why.** On `ink8k0` (Inkling 2, 512 positions of one 8k sequence, mini-m5-pro-2) the decode arm c1 failed D10 on the
+**Why.** On `ink8k0` (Inkling 2, 512 positions of one 8k sequence, a Mac mini M5 Pro) the decode arm c1 failed D10 on the
 median leg alone: median 2.31e-5 against R1's 2.47e-5, point ratio 0.93, upper bound 1.29. Its mean, p99 and flips
 pass. A 512-position set cannot show a median ratio ≤ 1.25 with 95% confidence (the interval is [0.61, 1.29] for an
 arm R1-like at every other leg), and at a median of 2.5e-5 nats the difference is immaterial. The medians are not
@@ -228,8 +228,8 @@ It is drawn after the other statistics, so every pre-floor number is unchanged.
 so it cannot bind there. The lowest median of any arm that fails the median leg against a real R1 is 1.76e-4
 (9B 8-bit W4A8 v8; point ratio 2.65), 3.5× above it.
 
-**Checked** against every stored D10 run with per-position data (379 verdicts: the qb sets of P0 on the minis and
-studio-256, the 20 Nov 27B baseline, the 27B tail:r0 runs, the Inkling sets, GLM-5.3 wide / l8 / ms4 / long16k):
+**Checked** against every stored D10 run with per-position data (379 verdicts: the qb sets of P0 on the Mac minis and
+a Mac Studio M5 Ultra 256 GB, the 20 Nov 27B baseline, the 27B tail:r0 runs, the Inkling sets, GLM-5.3 wide / l8 / ms4 / long16k):
 one overall verdict changes, `ink8k0` c1 (fail → pass). `ink8k0` c1024
 now passes the median leg but still fails on the mean (one position at KL 0.926). Every known-approximate arm
 (`fast`, W4A8, QA8, PF8, `INK_W8=1/3`, ANE 33 units) keeps its verdict. The alternatives were rejected on the same
