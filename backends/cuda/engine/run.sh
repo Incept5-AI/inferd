@@ -35,7 +35,7 @@ elif [ "${MODEL:-27b}" = q4 ]; then  # Qwen4-35B-A3B in Qwen's FP8 layout (-DFN 
       echo "q4: converting $W ($KIND) into $OUTD (once; a few minutes)"
       rm -rf $OUTD; mkdir -p $OUTD
       TOOLS=$(cd ../tools && pwd); PYL=$CACHE/pylib
-      VIEW=$TOOLS/gguf_view.py; [ -f $VIEW ] || VIEW=$(cd ../.. && pwd)/engine/frontend/gguf_view.py  # tarball / repo checkout
+      VIEW=$TOOLS/gguf_view.py; [ -f $VIEW ] || VIEW=$(cd ../.. && pwd)/metal/frontend/gguf_view.py  # tarball / repo checkout
       if [ $KIND = gguf ] && [ ! -d $PYL/gguf ]; then  # gguf-py (MIT) for the dequantisers, pinned, installed once
         docker run --rm --user $(id -u):$(id -g) -e HOME=/tmp -v $CACHE:/c --entrypoint pip vllm/vllm-openai:v0.32.0 \
           install -q --no-deps --target /c/pylib gguf==0.19.0 || { echo "q4: could not install gguf-py"; exit 1; }

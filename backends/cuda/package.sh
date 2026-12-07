@@ -47,11 +47,11 @@ cp -p engine/run.sh engine/stop.sh engine/run_ep1.sh engine/run_ds1.sh engine/ru
 cp -p data/fn_draft_vocab48k.txt $D/data/
 [ -f data/ds_meta.bin ] && cp -p data/ds_meta.bin $D/data/  # DeepSeek's Engram hashing tables (tools/ds_meta.py)
 cp -p tools/ds_meta.py tools/vision_test.py tools/conv_fp8pc.py tools/conv_gguf_q4.py tools/conv_hf_bf16_q4.py $D/tools/
-cp -p ../engine/frontend/gguf_view.py $D/tools/ || die "../engine/frontend/gguf_view.py missing (Qwen4 GGUF view)"  # shared with the Mac front end
+cp -p ../metal/frontend/gguf_view.py $D/tools/ || die "../metal/frontend/gguf_view.py missing (Qwen4 GGUF view)"  # shared with the Mac front end
 cp -p third_party/nccl/lib/libnccl.so.2 $D/third_party/nccl/lib/
 cp -p third_party/nccl/LICENSE.txt $D/third_party/nccl/ 2>/dev/null || die "third_party/nccl/LICENSE.txt missing (fetch_deps.sh)"
-cp -p ../LICENSE ../NOTICE $D/
-cp -p ../docs/SPARK.md $D/README.md 2>/dev/null || die "docs/SPARK.md missing"
+cp -p ../../LICENSE ../../NOTICE $D/
+cp -p ../../docs/SPARK.md $D/README.md 2>/dev/null || die "docs/SPARK.md missing"
 commit=$(git rev-parse HEAD 2>/dev/null || echo unknown)
 if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then dirty=$(git status --porcelain --untracked-files=no | wc -l | tr -d ' '); else dirty=n/a; fi  # a source tarball is not a git checkout (pipefail-safe)
 {

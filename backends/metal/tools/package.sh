@@ -58,7 +58,7 @@ cp -p tools/models.zsh tools/release_gate.sh tools/ref_logits.py tools/tie_check
 # shims to them) and, when gate/tools/build.sh ran, its three harness binaries. No .mm sources ship.
 mkdir -p $D/gate/refs && cp -p gate/*.py gate/README.md $D/gate/ && cp -p gate/refs/*.py gate/refs/*.md $D/gate/refs/
 for b in qdump inv_dump spec_gtest; do [[ -x build/$b ]] && cp -p build/$b $D/build/; done
-mkdir -p $D/tools/corpus && cp -p ../docs/ARCHITECTURE.md ../docs/RESULTS.md ../docs/EXPERIMENTS.md $D/tools/corpus/  # ref_logits.py's long prompts
+mkdir -p $D/tools/corpus && cp -p ../../docs/ARCHITECTURE.md ../../docs/RESULTS.md ../../docs/EXPERIMENTS.md $D/tools/corpus/  # ref_logits.py's long prompts
 cp -p frontend/serve.py frontend/structured.py frontend/vision.py frontend/vision_feature_cache.py frontend/image_decode.py frontend/gguf_view.py $D/frontend/  # gguf_view: run.sh, a GGUF start (0.5.1)
 cp -p frontend/test_hardening.py frontend/test_structured.py frontend/test_tools.py frontend/test_stream.py \
   frontend/test_image_decode.py frontend/test_vision.py frontend/test_served_name.py frontend/test_template.py \
@@ -66,10 +66,10 @@ cp -p frontend/test_hardening.py frontend/test_structured.py frontend/test_tools
 mkdir -p $D/frontend/profiles $D/frontend/templates && cp -p frontend/profiles/*.py $D/frontend/profiles/ && cp -p frontend/templates/*.jinja $D/frontend/templates/
 cp -p tools/ds_engram_tables.py $D/tools/  # run.sh: DeepSeek's Engram tables  # serve.py imports profiles (served_name, Inkling)
 cp -p tools/qwen4_ple_multipliers.py $D/tools/  # run.sh names it for mlx-community Qwen4 folders (the n-gram multipliers)
-cp -p ../LICENSE $D/LICENSE
+cp -p ../../LICENSE $D/LICENSE
 cp -p third_party/mlx/LICENSE third_party/mlx/README $D/third_party/mlx/
 {
-  cat ../NOTICE
+  cat ../../NOTICE
   print "\nIn this binary distribution the MLX kernels are compiled into build/core.metallib; MLX's licence is"
   print "third_party/mlx/LICENSE and the vendored version and patches are listed in third_party/mlx/README."
 } > $D/NOTICE

@@ -1,22 +1,22 @@
-engine/build/
+backends/metal/build/
 __pycache__/
 *.air
 .DS_Store
 release/
 publish/
-engine/gate-*.log
+backends/metal/gate-*.log
 
 CLAUDE.md
 
 # Spark (CUDA) engine
-spark/engine/build/
-spark/third_party/
-spark/run/
-spark/logs/
-spark/data/ds_meta.bin
-spark/release/
-spark/.venv-pkg/
-spark/tmp/
-spark/results/
-spark/prof/
-spark/data/q4fe/
+backends/cuda/engine/build/
+backends/cuda/third_party/
+backends/cuda/run/
+backends/cuda/logs/
+backends/cuda/data/ds_meta.bin
+backends/cuda/release/
+backends/cuda/.venv-pkg/
+backends/cuda/tmp/
+backends/cuda/results/
+backends/cuda/prof/
+backends/cuda/data/q4fe/

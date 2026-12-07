@@ -269,7 +269,7 @@ def _pairs():
 def _corpus():
     here = os.path.dirname(os.path.abspath(__file__))
     texts = []
-    for d in (os.path.join(here, "..", "..", "docs"), here, os.path.join(here, "..", "tools", "corpus")):
+    for d in (os.path.join(here, "..", "..", "..", "docs"), here, os.path.join(here, "..", "tools", "corpus")):
         if os.path.isdir(d):
             for f in sorted(os.listdir(d)):
                 p = os.path.join(d, f)

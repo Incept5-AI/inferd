@@ -114,7 +114,7 @@ class Limits(unittest.TestCase):
             vision.load_image(data_url(b.getvalue()), vision.Budget())
 
     def test_ocr_samples(self):  # the examples/ocr-agents documents (JPEG), as that demo sends them
-        sd = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../examples/ocr-agents/samples")
+        sd = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../../examples/ocr-agents/samples")
         files = sorted(f for f in os.listdir(sd) if f.endswith(".jpg")) if os.path.isdir(sd) else []
         for f in files:
             with open(os.path.join(sd, f), "rb") as fh:
