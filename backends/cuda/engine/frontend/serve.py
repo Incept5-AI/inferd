@@ -350,7 +350,10 @@ def _load_vision():
         # tower keys: Qwen / Inkling (model.visual.), mlx-community (vision_tower.), DeepSeek V4.1 (vision.*, aligner.*;
         # vision_ds.py, 8 Dec)
         if not any(k.startswith(("vision_tower.", "model.visual.", "vision.")) for k in keys):
-            mt = json.load(open(f"{args.model}/config.json")).get("model_type", "?")
+            try:
+                mt = json.load(open(f"{args.model}/config.json")).get("model_type", "?")
+            except (OSError, ValueError):
+                mt = "?"
             raise ValueError(f"this checkpoint ({mt}) has no vision tower weights (no vision_tower.*, model.visual.* or "
                              "vision.* tensors in its index); images are not supported")
         if os.environ.get("VISION") != "1":  # inferd sized its KV pool without room for the tower (see run.sh)

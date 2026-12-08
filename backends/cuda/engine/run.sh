@@ -96,6 +96,10 @@ if [ -z "${VISION:-}" ]; then
   esac
   [ $VISION = 1 ] && echo "run.sh: vision tower found: image input on (VISION=0 turns it off)"
 fi
+# DeepSeek two-box (ds-vision, 8 Dec): the tower's own room-making (frontend/vision_ds.py: drop the checkpoint's page
+# cache, touch memory only down to MemAvailable 6 GiB) replaces the front end's _make_room, which touches down to 4 GiB:
+# the memory guard (tools/ds_memguard.sh) stops both ranks below FLOOR_GIB, 4 in the production configuration.
+[ "${MODEL:-27b}" = ds ] && VISION_FREE_GIB=${VISION_FREE_GIB:-0}
 [ "$SPEC" = 1 ] || DRAFT=-
 ROOT=$(cd .. && pwd); RUN=$ROOT/run; LOGS=$ROOT/logs; mkdir -p $RUN $LOGS; chmod 700 $RUN
 [ "${MODEL:-27b}" = ds ] && . ./ds_meta_ensure.sh "$DS_RELEASE" "$DS_META" "$ROOT" "$SNAP"  # first start: build data/ds_meta.bin (not shipped)

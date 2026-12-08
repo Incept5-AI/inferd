@@ -154,15 +154,26 @@ class TowerState(unittest.TestCase):
         finally:
             S._load_vision = orig
 
-    def test_deepseek_tower_is_named_not_denied(self):
+    def test_deepseek_tower_loads(self):
+        # DeepSeek V4.1's tower (vision.* + aligner.*) is run since ds-vision (vision_ds.py): it loads like the others
         reset(fails=0)
         idx = os.path.join(S.args.model, "model.safetensors.index.json")
         saved = open(idx).read()
         json.dump({"weight_map": {"vision.blocks.0.attn.wqkv.weight": "a", "aligner.w1.weight": "a"}}, open(idx, "w"))
         try:
+            self.assertIsInstance(S.vision(), FakeVision)
+        finally:
+            open(idx, "w").write(saved)
+
+    def test_no_tower_keys_is_unsupported(self):
+        reset(fails=0)
+        idx = os.path.join(S.args.model, "model.safetensors.index.json")
+        saved = open(idx).read()
+        json.dump({"weight_map": {"model.layers.0.mlp.gate.weight": "a"}}, open(idx, "w"))
+        try:
             with self.assertRaises(ValueError) as cm:
                 S.vision()
-            self.assertIn("has a vision tower (DeepSeek V4.1)", str(cm.exception))
+            self.assertIn("no vision tower weights", str(cm.exception))
         finally:
             open(idx, "w").write(saved)
 
