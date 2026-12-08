@@ -84,7 +84,7 @@ else
   # processor / vision directory. KV_SCALES=<dir|file> supplies k/v scales for KV8=1; CONV_MLP=nvfp4 (27B).
 fi
 # Images are on by default (0.7.1) when the checkpoint carries a vision tower the front end runs (Qwen3.8-27B, Flash-Next,
-# Inkling, Qwen4-35B-A3B; a GGUF only with its mmproj); VISION=0 turns them off. The tower takes 1.3-1.9 GiB of device
+# Inkling, Qwen4-35B-A3B, DeepSeek V4.1 Flash; a GGUF only with its mmproj); VISION=0 turns them off. The tower takes 1.3-1.9 GiB of device
 # memory beside inferd (Qwen4 FP8, at rest / 8 concurrent images, 8 Dec 2026) and ~2.6 GiB of MemAvailable in all: a
 # configuration sized to the last GB (e.g. Flash-Next at KV_GB=20) needs VISION=0 or a smaller KV_GB. The front end makes
 # free memory for it out of page cache before each load and retries a failed load (frontend/serve.py, _Tower).
@@ -92,6 +92,7 @@ if [ -z "${VISION:-}" ]; then
   VISION=0
   case "${MODEL:-27b}" in
     27b|fn|ink|q36|q4|q4n) cat "$SNAP"/*.index.json 2>/dev/null | grep -q -E '"(model\.visual|vision_tower)\.' && VISION=1;;
+    ds) cat "$SNAP"/*.index.json 2>/dev/null | grep -q -E '"vision\.blocks\.' && VISION=1;;  # DeepSeek V4.1 (ds-vision): vision.* + aligner.*
   esac
   [ $VISION = 1 ] && echo "run.sh: vision tower found: image input on (VISION=0 turns it off)"
 fi
