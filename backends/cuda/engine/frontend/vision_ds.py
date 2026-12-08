@@ -279,6 +279,9 @@ class Vision:
         self.stats = {"images": 0, "encode_s": 0.0, "tokens": 0}
         self.lock = threading.Lock()
         self.fcache, self.fbytes = collections.OrderedDict(), 0
+        # VISION_DS_RELEASE (default 1): empty torch's cache after each tower run, so the activations (~0.8 GiB for a
+        # page) do not stay reserved beside inferd between images
+        self.release = os.environ.get("VISION_DS_RELEASE", "1") != "0"
         self.fcap = int(os.environ.get("VISION_FEAT_CACHE_MB", "1024")) << 20
 
     def encode_image(self, img, prep=None):
@@ -333,6 +336,8 @@ class Vision:
                 arr = rows.contiguous().view(torch.uint16).cpu().numpy().astype("<u2")
                 self.fcache[idents[k]] = arr
                 self.fbytes += arr.nbytes
+            if todo and self.release:  # hand the activations back (unified memory: inferd's box runs close to full)
+                torch.cuda.empty_cache()
             for k in range(len(images)):
                 self.fcache.move_to_end(idents[k])
             parts = [self.fcache[idents[k]] for k in range(len(images))]
