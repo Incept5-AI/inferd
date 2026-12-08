@@ -51,6 +51,16 @@ kernel void ink_embed(device const int* tok [[buffer(0)]], device const bfloat* 
   for (int d = tid; d < a.D; d += 256) X[(size_t)r * a.D + d] = float(w[d]) * (float(e[d]) * rs);
 }
 
+// Image rows (inkling-vision, from lane mm-ink): row rows[i] of X takes the bf16 embeds row i instead of the normalised
+// token embedding.
+kernel void ink_embed_rows(device const int* rows [[buffer(0)]], device const bfloat* src [[buffer(1)]],
+                           device float* X [[buffer(2)]], constant InkRow& a [[buffer(3)]],
+                           uint i [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+  device const bfloat* s = src + (size_t)i * a.D;
+  device float* x = X + (size_t)rows[i] * a.D;
+  for (int d = tid; d < a.D; d += 256) x[d] = float(s[d]);
+}
+
 // ---- block attention residual (Inkling2LoopBlockAttentionResidual / MessageAttentionResidual):
 // states = blocks[0 .. nb-1] (stride blk_stride floats) + the partial state P; each is RMS-normalised (no gamma, eps);
 // out[q][r] = sum_i softmax_i(Q[q] . n_i / sqrt(D)) n_i for each of the Q queries (out stride out_stride floats).

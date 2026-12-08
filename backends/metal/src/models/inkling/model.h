@@ -387,6 +387,7 @@ struct Inkling {
     stape = i(max_seqs);
     for (int s = 0; s < max_seqs; s++) stape.ptr<int>()[s] = -1;
     ckeep = i(3 * max_seqs);
+    img_rows = i(T); img_emb = b(T * D);  // image rows (set_images): the step's rows that take an embeds row
   }
 
   // ---- drafted decoding (src/models/inkling/dspark.h). Taps: the partial block sum entering the target layer visits
@@ -405,6 +406,23 @@ struct Inkling {
     if (l < cfg.core_start) return l;
     if (l < cfg.core_end) return cfg.core_start + (p - 1) * cfg.nloop() + (l - cfg.core_start);
     return l + (cfg.passes - 1) * cfg.nloop();
+  }
+  // ---- image rows (inkling-vision, from lane mm-ink 28 Nov): prompt rows whose id is >= V (frontend/vision.py
+  // image_keys, from the padded vocabulary) take a bf16 embeds row INSTEAD of embed + embed_norm, as transformers'
+  // Inkling2LoopModel scatters the image features over the normalised embeddings. set_step gives those rows id 0 in
+  // `toks` (only the embedding reads ids), so no kernel indexes a table with them; set_images (after set_step) names
+  // the rows and their embeds, and encode() copies them over the embedding rows. A step without image rows dispatches
+  // exactly what it did before.
+  BufRef img_rows, img_emb;
+  int n_img = 0;
+  void set_images(const std::vector<std::pair<int, const uint16_t*>>& rows) {
+    if ((int)rows.size() > T) { fprintf(stderr, "inkling: %zu image rows > %d step rows\n", rows.size(), T); abort(); }
+    n_img = (int)rows.size();
+    for (int i = 0; i < n_img; i++) {
+      if (rows[i].first < 0 || rows[i].first >= T) { fprintf(stderr, "inkling: image row %d outside the step\n", rows[i].first); abort(); }
+      img_rows.ptr<int>()[i] = rows[i].first;
+      memcpy(img_emb.ptr<uint16_t>() + (size_t)i * cfg.D, rows[i].second, (size_t)cfg.D * 2);
+    }
   }
   void enable_taps() {
     if (taps.buf) return;
@@ -1099,6 +1117,9 @@ struct Inkling {
       }
     }
     memcpy(toks.ptr<int>(), tok.data(), T * 4);
+    n_img = 0;
+    for (int r = 0; r < T; r++)  // image rows (id >= V): a valid id for the embedding kernel; set_images overwrites the row
+      if (tok[r] < 0 || tok[r] >= cfg.V) toks.ptr<int>()[r] = 0;
     memcpy(rseq.ptr<int>(), h_rseq.data(), T * 4);
     memcpy(rpos.ptr<int>(), h_rpos.data(), T * 4);
     memcpy(rloc.ptr<int>(), h_rloc.data(), T * 4);
@@ -1115,6 +1136,10 @@ struct Inkling {
       InkRow a{T, D, cfg.eps, 0, 0, 0, 0};
       e.k("ink_embed").buf(0, toks).buf(1, embed).buf(2, embed_norm).buf(3, blocks).args(4, a);
       e.groups(MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
+      if (n_img) {
+        e.k("ink_embed_rows").buf(0, img_rows).buf(1, img_emb).buf(2, blocks).args(3, a);
+        e.groups(MTLSizeMake(n_img, 1, 1), MTLSizeMake(256, 1, 1));
+      }
     }
     BufRef h = blocks, nx = h0;
     auto run = [&](int l, int pass) {

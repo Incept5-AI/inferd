@@ -149,9 +149,63 @@ class Adapters(unittest.TestCase):
             vision.load_vision(self._dir({"model_type": "qwen3_5", "vision_config": {"depth": 1}}))
 
     def test_unsupported_family(self):
-        for mt in ("gemma4", "inkling2_loop", "glm5_next", "hy_v4_flash"):
+        for mt in ("gemma4", "glm5_next", "hy_v4_flash"):
             with self.assertRaisesRegex(ValueError, "not supported for " + mt):
                 vision.load_vision(self._dir({"model_type": mt, "vision_config": {"x": 1}}))
+
+    def test_inkling_without_tower(self):  # inkling-vision: Inkling has an adapter; a folder without the tower refuses
+        with self.assertRaisesRegex(ValueError, "no vision tower"):
+            vision.load_vision(self._dir({"model_type": "inkling2_loop", "vision_config": {
+                "native_patch_size": 20, "adapter_merge_size": 2, "hidden_size": 1024, "num_attention_heads": 16,
+                "layer_norm_eps": 1e-5, "posemb_grid_size": 32, "num_hidden_layers": 23},
+                "text_config": {"vocab_size": 201024}}))
+
+
+class InklingPrep(unittest.TestCase):
+    """Inkling's pixels and prompt (no weights): 40 px cells, -1 padding, vLLM's rounding, token-then-2x2 patch order;
+    each pad becomes one content key per cell from the padded vocabulary, the per-image rows come back as chunks."""
+
+    def _v(self):
+        v = vision.InklingVision.__new__(vision.InklingVision)
+        v.p, v.m = 20, 2
+        return v
+
+    def test_grid_and_padding(self):
+        v = self._v()
+        img = Image.new("RGB", (50, 30), (255, 255, 255))
+        self.assertEqual(v.grid(img), (1, 2))  # rows (height), cols (width)
+        x, rows, cols = v.patches(img)
+        self.assertEqual((rows, cols, tuple(x.shape)), (1, 2, (8, 1200)))
+        import numpy as np
+        a = np.array(x.astype(vision.mx.float32)).reshape(1, 2, 2, 2, 20, 20, 3)  # [rows, cols, my, mx, py, px, c]
+        self.assertAlmostEqual(float(a[0, 0, 0, 0, 0, 0, 0]), 1.0, places=2)    # white pixel -> ~1
+        self.assertLess(float(a[0, 1, 0, 1, 0, 19, 0]), -1.0)                    # x = 79: padding (-1 on 0..255) < -1
+        self.assertAlmostEqual(float(a[0, 1, 0, 0, 0, 9, 1]), 1.0, places=2)     # x = 49: last real column
+        self.assertLess(float(a[0, 1, 0, 0, 0, 10, 1]), -1.0)                    # x = 50: padding
+
+    def test_prepare_expands_pads(self):
+        import collections, threading
+        v = self._v()
+        v.vocab, v.prep_digest, v.fcap = 201024, b"d" * 32, 1 << 20
+        v.fcache, v.fbytes, v.lock = collections.OrderedDict(), 0, threading.Lock()
+        v.encode_text = lambda text: [7, v.PAD_ID, 8, v.PAD_ID, 9]
+        v._encode_one = lambda img: (vision.mx.zeros((v.grid(img)[0] * v.grid(img)[1], 2304), vision.mx.bfloat16), v.grid(img))
+        url = lambda img: "data:image/png;base64," + base64.b64encode((lambda b: (img.save(b, "PNG"), b.getvalue())[1])(io.BytesIO())).decode()
+        a, b = Image.new("RGB", (80, 40), (255, 0, 0)), Image.new("RGB", (40, 120), (0, 0, 255))
+        msgs = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": url(a)}},
+                                             {"type": "image_url", "image_url": {"url": url(b)}},
+                                             {"type": "text", "text": "x"}]}]
+        tokens, parts, mrope, delta = v.prepare(msgs, render=lambda m: "")
+        self.assertEqual((mrope, delta), (None, 0))
+        self.assertEqual(len(tokens), 3 + 2 + 3)  # 80x40: 1x2 cells; 40x120: 3x1
+        self.assertEqual((tokens[0], tokens[3], tokens[7]), (7, 8, 9))
+        self.assertTrue(all(201024 <= t < 201024 + 2 ** 24 for t in tokens[1:3] + tokens[4:7]))
+        self.assertEqual([len(p) for p in parts], [2 * 2304 * 2, 3 * 2304 * 2])
+        tokens2, _, _, _ = v.prepare(msgs, render=lambda m: "")  # the same images: the same keys (prefix cache)
+        self.assertEqual(tokens, tokens2)
+        msgs[0]["content"] = msgs[0]["content"][:1] + [{"type": "text", "text": "x"}]
+        with self.assertRaisesRegex(ValueError, "2 image placeholders for 1 images"):
+            v.prepare(msgs, render=lambda m: "")
 
 
 class ProcessorLoad(unittest.TestCase):

@@ -394,6 +394,39 @@ int main(int argc, char** argv) {
             }
     if (bad) { fprintf(stderr, "srvproto_test: FAIL: admission and the context rule disagree in %d of %d cases\n", bad, n); return 1; }
   }
+  {  // inkling-vision (8 Dec): image rows under a non-ds dialect. control_h lets "embeds" through only when the engine
+     // takes image rows (hidden > 0); parse_gen then wants text ids in [0, V), image keys in [img_v, img_v + 2^24) with
+     // one row of `hidden` each, in order. Without hidden the refusal is the one before (golden above).
+    const int H = 2, IV = kV + 5;  // the image-key base above V (Inkling: padded 201,024 vs unpadded 200,058)
+    const std::string row2 = "AAAAAAAA";  // base64 of 6 bytes = 3 bf16 values: not a whole number of rows
+    struct Case { const char* line; bool ok; size_t rows; };
+    const std::string k0 = std::to_string(IV), k1 = std::to_string(IV + 7), mid = std::to_string(kV + 1);
+    const std::vector<std::pair<std::string, std::pair<bool, size_t>>> cases = {
+      {"{\"id\":1,\"tokens\":[1,2,3]}", {true, 0}},                                                  // text only
+      {"{\"id\":2,\"tokens\":[1," + k0 + "," + k1 + ",3],\"embeds\":\"AAAAAAAAAAA=\"}", {true, 4}},  // 2 keys x 2
+      {"{\"id\":3,\"tokens\":[1," + k0 + ",3],\"embeds\":\"AAAAAAAAAAA=\"}", {false, 0}},           // rows != keys
+      {"{\"id\":4,\"tokens\":[1," + mid + ",3]}", {false, 0}},                                         // in [V, img_v)
+      {"{\"id\":5,\"tokens\":[1," + k0 + "],\"embeds\":\"" + row2 + "\"}", {false, 0}},           // odd rows
+    };
+    int bad = 0;
+    for (auto& [line, want] : cases) {
+      srv::Line l;
+      srv::parse_line(srv::kInk, line, l);
+      Out sink;
+      std::vector<Req*> none;
+      const bool gen = srv::control_h(srv::kInk, l, sink, H, none) == srv::Op::gen;
+      Req r;
+      const bool ok = gen && srv::parse_gen(srv::kInk, l, r, kV, 1 << 20, sink, 0, H, IV);
+      if (ok != want.first || (ok && r.embeds.size() != want.second)) {
+        if (bad++ < 5) fprintf(stderr, "srvproto_test: ink images: %s -> %s (%zu values)\n", line.c_str(), ok ? "ok" : "refused", r.embeds.size());
+      }
+      Out s0;
+      srv::Line l0;
+      srv::parse_line(srv::kInk, line, l0);
+      if (line.find("embeds") != std::string::npos && srv::control(srv::kInk, l0, s0, none) != srv::Op::done) bad++;  // hidden 0
+    }
+    if (bad) { fprintf(stderr, "srvproto_test: FAIL: %d ink image-row case(s) wrong\n", bad); return 1; }
+  }
   {  // S3 fix 4: a request cancelled before admission is answered in every per-model dialect
     int answered = 0;
     for (auto& l : out.lines) answered += l.rfind("{\"id\":100,\"done\":\"cancelled\"", 0) == 0;

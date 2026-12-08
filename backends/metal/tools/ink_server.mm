@@ -12,6 +12,11 @@
 // (INK_SPEC_ROWS), where every verify row is computed as a one-row decode is: drafted output == plain output.
 // INK_DFLASH=<dir> (29 Nov; the default drafter when run.sh finds it): the same drafted rounds with Inco AI's DFlash2 draft for Inkling
 // (incoai/Inkling-2-Mini-DFlash2; src/models/inkling/dflash.h) in place of DSpark; verification is unchanged.
+// Images (inkling-vision, 8 Dec; from lane mm-ink): "embeds" (base64 bf16 [n][2304]) with prompt ids in [V, V + 2^24)
+// (V = the padded vocabulary 201,024; frontend/vision.py InklingVision), one embeds row per such id in order (srv_proto
+// parse_gen, Engine::hidden / img_v); those prompt rows take their embeds row instead of the normalised token embedding
+// (models/inkling/model.h set_images). Only prefill rows can be image rows. The drafters never embed a prompt id (their
+// anchors are sampled tokens, their context the target's taps). Requests without images run exactly as before.
 #include <chrono>
 #include <condition_variable>
 #include <deque>
@@ -61,6 +66,7 @@ struct Req : srv::Stream {
   InkDepth dep;
   std::vector<int> drafts;
   std::vector<float> pre_logits;  // an exact repeat of a snapshot's prompt: its last row's logits (no prefill step)
+  std::vector<int> eix;  // images: eix[pos] = the embeds row of prompt position pos (-1: text); empty without images
   double t_arrive = 0;
 };
 // snap: tokens at the state snapshot (a prompt's end), snapst: the conv states there
@@ -210,6 +216,7 @@ int main(int argc, char** argv) {
       // drafting, the jstop trim), the per-request statistics on finishing and the slot bookkeeping on release.
       srv::Engine e;
       e.d = &srv::kInk, e.name = "ink_server", e.V = m.cfg.Vu, e.cap = cap, e.reserve = ink_reserve, e.max_running = max_running;
+      e.hidden = m.cfg.D, e.img_v = m.cfg.V;  // images: one bf16 row of D per prompt id in [V, V + 2^24) (set_images)
       e.bounds = bounds;
       e.make = [] { return new Req; };
       e.destroy = [](srv::Stream* s) { delete static_cast<Req*>(s); };
@@ -225,6 +232,10 @@ int main(int argc, char** argv) {
         Req* r = &static_cast<Req&>(st);
         const long long id = r->id;
         r->t_arrive = now();
+        if (!r->embeds.empty()) {  // parse_gen checked one row per image id, in order
+          int k = 0;
+          for (int t : r->prompt) r->eix.push_back(t >= m.cfg.V ? k++ : -1);
+        }
         if (trace) fprintf(stderr, "TR %.1f arrive %lld p=%zu\n", (r->t_arrive - tz) * 1e3, id, r->prompt.size());
       };
       // Admission: the longest cached slot whose tokens the prompt extends; else a free slot (LRU).
@@ -345,11 +356,19 @@ int main(int argc, char** argv) {
         }
         if (!W.empty()) {
           std::vector<int> tok, p0, n, sl, rows, tp;
+          std::vector<std::pair<int, const uint16_t*>> img;  // the step's image rows (prefill chunks only)
           for (size_t i = 0; i < W.size(); i++) {
             auto& w = W[i];
             if (!w.n) continue;
             const int r0 = (int)tok.size();
-            for (int j = 0; j < w.n; j++) tok.push_back(w.toks[j]);
+            const Req* wr = who[i];
+            if (!wr->decoding && !wr->eix.empty()) {
+              for (int j = 0; j < w.n; j++) {
+                if (wr->eix[w.pos + j] >= 0) img.push_back({r0 + j, wr->embeds.data() + (size_t)wr->eix[w.pos + j] * m.cfg.D});
+                tok.push_back(w.toks[j]);
+              }
+            } else
+              for (int j = 0; j < w.n; j++) tok.push_back(w.toks[j]);
             p0.push_back(w.pos); n.push_back(w.n); sl.push_back(w.slot); tp.push_back(w.tape);
             lrow0[i] = (int)rows.size();
             if (w.k) for (int j = 0; j <= w.k; j++) rows.push_back(r0 + j);
@@ -359,6 +378,7 @@ int main(int argc, char** argv) {
           double tset = 0;
           if (!tok.empty()) {
             m.set_step(tok, p0, n, sl, &tp);
+            if (!img.empty()) m.set_images(img);
             tset = now() - t0;
             m.run(rows);
           }

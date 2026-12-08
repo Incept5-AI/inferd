@@ -550,20 +550,23 @@ inline void reap_waiting(const Dialect& d, C& waiting, Sink&& sink, Release&& re
 enum class Op { gen, done };  // gen: parse the request (parse_gen); done: the line is answered (or needs no answer)
 
 // The control ops of a per-model server: cancel (marks the streams in cs), stats, vocab (ignored), unknown ops and,
-// except under ds, requests for what the per-model servers do not do (contexts, structured output, images).
+// except under ds, requests for what the per-model servers do not do (contexts, structured output, images; images are
+// let through to parse_gen when the engine takes image rows: control_h with hidden > 0, inkling-vision 8 Dec).
 template <class Sink, class... Cs>
-inline Op control(const Dialect& d, const Line& l, Sink&& sink, Cs&... cs) {
+inline Op control_h(const Dialect& d, const Line& l, Sink&& sink, int hidden, Cs&... cs) {
   if (!l.bad.empty()) { sink(error_line(d, l.id, "error: bad request: " + l.bad)); return Op::done; }
   if (l.op == "cancel") { mark_cancel(l.id, cs...); return Op::done; }
   if (l.op == "vocab") return Op::done;
   if (l.op == "stats") { sink(head(d, l.id) + "\"done\":\"ok\",\"stats\":{}}"); return Op::done; }  // S3: ds had no key
   if (l.op != "gen") { sink(error_line(d, l.id, "error: bad request: unknown op")); return Op::done; }  // server.mm's text
-  if (!d.ds && (l.v.has("ctx") || l.v.has("json_schema") || l.v.has("embeds"))) {
+  if (!d.ds && (l.v.has("ctx") || l.v.has("json_schema") || (l.v.has("embeds") && hidden <= 0))) {
     sink(error_line(d, l.id, std::string("error: not supported by ") + d.name + (d.unsupported_yet ? " yet" : "")));
     return Op::done;
   }
   return Op::gen;
 }
+template <class Sink, class... Cs>
+inline Op control(const Dialect& d, const Line& l, Sink&& sink, Cs&... cs) { return control_h(d, l, sink, 0, cs...); }
 
 // The common "gen" fields of a dialect into r (throws on a field it reads strictly and that does not hold its type).
 inline void parse_fields(const Dialect& d, const json::Value& v, Stream& r) {
@@ -605,7 +608,8 @@ inline void parse_fields(const Dialect& d, const json::Value& v, Stream& r) {
 // json i(), which throws) that does not hold its type refuses the request (S3: the throw left the loop and ended the
 // process).
 template <class Sink>
-inline bool parse_gen(const Dialect& d, const Line& l, Stream& r, int V, int cap, Sink&& sink, int reserve = 0, int hidden = 0) {
+inline bool parse_gen(const Dialect& d, const Line& l, Stream& r, int V, int cap, Sink&& sink, int reserve = 0, int hidden = 0,
+                      int img_v = 0) {
   const json::Value& v = l.v;
   r.id = l.id;
   r.max_tokens = d.max_tokens;
@@ -619,15 +623,17 @@ inline bool parse_gen(const Dialect& d, const Line& l, Stream& r, int V, int cap
     sink(error_line(d, r.id, std::string("error: not supported by ") + d.name + " (contexts, structured output, images)", &r));
     return false;
   }
-  // ds-vision (8 Dec): image-span rows. Prompt ids in [V, V + 2^24) are image rows (content keys, frontend/vision.py),
-  // each taking the next row of "embeds" (base64 bf16, `hidden` wide); text ids stay in [0, V). Only when the engine
-  // set Engine::hidden (ds_server); text-only requests are parsed exactly as before.
-  if (d.ds && hidden > 0) {
+  // ds-vision (8 Dec): image-span rows. Prompt ids in [B, B + 2^24) are image rows (content keys, frontend/vision.py),
+  // each taking the next row of "embeds" (base64 bf16, `hidden` wide); text ids stay in [0, V). B = img_v when set,
+  // else V (inkling-vision: Inkling's keys start at its padded vocabulary 201,024, its V is the unpadded 200,058). Only
+  // when the engine set Engine::hidden (ds_server, ink_server); without it requests are parsed exactly as before.
+  if (hidden > 0) {
+    const int64_t B = img_v > 0 ? img_v : V;
     size_t images = 0;
     std::string bad;
     for (int t : r.prompt) {
       if (t >= 0 && t < V) continue;
-      if (t < V || (int64_t)t >= (int64_t)V + (1 << 24)) { bad = "token id " + std::to_string(t) + " out of range"; break; }
+      if (t < B || (int64_t)t >= B + (1 << 24)) { bad = "token id " + std::to_string(t) + " out of range"; break; }
       images++;
     }
     if (bad.empty() && v.has("embeds")) {

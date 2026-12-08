@@ -699,6 +699,217 @@ class GemmaUnifiedMedia:
         return tokens, np.array(emb.view(mx.uint16)).astype("<u2").tobytes(), None, 0
 
 
+class InklingVision:
+    """Inkling 2 Mini (model_type inkling2_loop; inkling-vision 8 Dec, from lane mm-ink 28 Nov): an MLX port of the
+    DGX Spark front end's vision_ink.py (backends/cuda/engine/frontend; references: transformers 5.24 models/inkling2
+    and vLLM nightly vllm/models/inkling2), weights from the checkpoint's own model.visual.* tensors (422, bf16).
+      - PE-style ViT: 23 layers, width 1024, 16 heads, 2-D axial RoPE (pairs 0..15 rotate by x + 1, 16..31 by y + 1,
+        the CLS token at (0, 0)), layer scale, full attention within one image; 20 px native patches; then a 2x2 merge
+        projector 4096 -> gelu -> 2304.
+      - No resize: each image is padded (pixel value -1 on the 0..255 scale) to a multiple of 40 px and every 40 x 40
+        cell is one decoder token, so a W x H image costs ceil(W/40) * ceil(H/40) tokens.
+      - Pixels: CLIP-normalised in f32, rounded to bf16, mapped back to [-1, 1] (vLLM's gather_patches rounding points).
+      - The template emits `<|content_image|><|unused_200054|>` per image part; the pad (200054) is expanded into one
+        content-keyed id >= vocab per cell (image_keys), whose embeds row is the projector's output.
+      - The engine takes those rows INSTEAD of the normalised token embedding (transformers' masked_scatter after
+        embed_norm); 1-D positions (mrope None, rope_delta 0); the language model is causal over image rows."""
+    needs_render = True
+    PAD_ID = 200054  # <|unused_200054|>
+    CELL = 40
+    CLIP_MEAN = (0.48145466, 0.4578275, 0.40821073)
+    CLIP_STD = (0.26862954, 0.26130258, 0.27577711)
+    PROC_CLIP_STD = (0.26862954, 0.2613026, 0.2757771)  # the processor's float32-rounded constants (vLLM)
+
+    def __init__(self, model_dir, encode):
+        import collections, threading
+        raw = json.load(open(f"{model_dir}/config.json"))
+        vc = raw["vision_config"]
+        self.encode_text = encode
+        self.p, self.m = vc["native_patch_size"], vc["adapter_merge_size"]
+        if self.p * self.m != self.CELL:
+            raise ValueError(f"inkling2 vision: patch {self.p} x merge {self.m} != {self.CELL}")
+        self.width, self.heads = vc["hidden_size"], vc["num_attention_heads"]
+        self.hd = self.width // self.heads
+        self.eps = vc["layer_norm_eps"]
+        self.g = vc["posemb_grid_size"]
+        self.nl = vc["num_hidden_layers"]
+        self.vocab = raw.get("text_config", raw)["vocab_size"]  # 201024 (padded): image keys start here
+        if not _tower_keys(model_dir, ("model.visual.",)):
+            raise ValueError("this checkpoint has no vision tower; images are not supported")
+        w = {k.removeprefix("model.visual."): v for k, v in _load_prefixed(model_dir, ("model.visual.",)).items()}
+        if len(w) != self.nl * 18 + 8:
+            raise ValueError(f"inkling2 vision: expected {self.nl * 18 + 8} model.visual.* tensors, found {len(w)}")
+        # INK_VISION_F32=1 (checks only): the whole tower in f32 (no bf16 rounding points), to test the math against
+        # transformers' f32 modules
+        self.dt = mx.float32 if os.environ.get("INK_VISION_F32") == "1" else mx.bfloat16
+        bf = lambda k: w[k].astype(self.dt)
+        e = "backbone.embeddings."
+        self.w_patch = bf(e + "patch_embedding.weight")  # [1024, 1200], features (py, px, c)
+        self.pos_grid = np.array(w[e + "position_embedding"].astype(mx.float32)).reshape(self.g, self.g, -1)
+        self.cls = (w[e + "class_embedding"].astype(mx.float32) + w[e + "cls_position_embedding"].astype(mx.float32)).astype(self.dt)
+        self.ln_pre = (bf("backbone.ln_pre.weight"), bf("backbone.ln_pre.bias"))
+        self.layers = []
+        for i in range(self.nl):
+            L = f"backbone.layers.{i}."
+            a = L + "self_attn."
+            self.layers.append(dict(
+                ln1=(bf(L + "ln_1.weight"), bf(L + "ln_1.bias")), ln2=(bf(L + "ln_2.weight"), bf(L + "ln_2.bias")),
+                qkv_w=mx.concatenate([bf(a + "q_proj.weight"), bf(a + "k_proj.weight"), bf(a + "v_proj.weight")]),
+                qkv_b=mx.concatenate([bf(a + "q_proj.bias"), bf(a + "k_proj.bias"), bf(a + "v_proj.bias")]),
+                o_w=bf(a + "out_proj.weight"), o_b=bf(a + "out_proj.bias"),
+                fc_w=bf(L + "mlp.c_fc.weight"), fc_b=bf(L + "mlp.c_fc.bias"),
+                pr_w=bf(L + "mlp.c_proj.weight"), pr_b=bf(L + "mlp.c_proj.bias"),
+                g1=bf(L + "ls_1.gamma"), g2=bf(L + "ls_2.gamma")))
+        self.proj_in, self.proj_out = bf("proj_in.weight"), bf("proj_out.weight")
+        # rope: 16 frequencies 10000^(-d/64), d = 0, 4, ...
+        self.inv_freq = np.array([10000.0 ** (-d / self.hd) for d in range(0, self.hd, 4)], dtype=np.float32)
+        mx.eval(self.w_patch, self.cls, self.ln_pre, self.layers, self.proj_in, self.proj_out)
+        del w
+        self.prep_digest = hashlib.sha256(json.dumps({"processor": "inkling2-cell40-pad-1-clip-pe", "vision": vc,
+                                                      "vocab": self.vocab, "image_token": self.PAD_ID},
+                                                     sort_keys=True).encode()).digest()
+        # tower features by image identity (an agent re-sends every earlier image each turn); serve.py holds
+        # _vision_lock around prepare, the lock here keeps the cache consistent if that ever changes
+        self.fcache, self.fbytes = collections.OrderedDict(), 0
+        self.fcap = _env_int("INFERD_VISION_FEATURE_CACHE_MIB", 256) << 20
+        self.lock = threading.Lock()
+
+    # ---- the tower (vision_ink.py's ops and rounding points; bf16 ops compute in f32 and round once) ----
+    def _bf(self, x):
+        """f32 numpy -> bf16-rounded f32 (round to nearest even, as torch's .to(bfloat16))."""
+        if getattr(self, "dt", mx.bfloat16) == mx.float32:
+            return x.astype(np.float32)
+        return np.array(mx.array(x, dtype=mx.float32).astype(mx.bfloat16).astype(mx.float32))
+
+    def grid(self, img):
+        return math.ceil(img.size[1] / self.CELL), math.ceil(img.size[0] / self.CELL)
+
+    def patches(self, img):
+        """PIL RGB -> (bf16 [rows*cols*4, 1200] native patches in token-then-2x2 order, rows, cols)."""
+        a = np.asarray(img.convert("RGB"), dtype=np.uint8)
+        H, W, _ = a.shape
+        rows, cols = self.grid(img)
+        x = np.full((rows * self.CELL, cols * self.CELL, 3), -1.0, dtype=np.float32)
+        x[:H, :W] = a.astype(np.float32)
+        mean, std = np.array(self.CLIP_MEAN, np.float32), np.array(self.CLIP_STD, np.float32)
+        x = self._bf((x / np.float32(255.0) - mean) / np.array(self.PROC_CLIP_STD, np.float32))
+        x = np.float32(2.0) * (x * std + mean) - np.float32(1.0)
+        p, m = self.p, self.m
+        x = x.reshape(rows, m, p, cols, m, p, 3).transpose(0, 3, 1, 4, 2, 5, 6)  # [rows, cols, my, mx, py, px, c]
+        return mx.array(x.reshape(rows * cols * m * m, p * p * 3)).astype(getattr(self, "dt", mx.bfloat16)), rows, cols
+
+    def _pos(self, Hn, Wn):
+        """The 32x32 position grid resized bilinearly (align_corners False, no antialias: torch F.interpolate) to
+        Hn x Wn, f32 [Hn, Wn, C]."""
+        def idx(n_out):
+            s = np.float32(self.g) / np.float32(n_out)
+            src = np.maximum((np.arange(n_out, dtype=np.float32) + np.float32(0.5)) * s - np.float32(0.5), 0).astype(np.float32)
+            i0 = np.minimum(np.floor(src).astype(np.int64), self.g - 1)
+            i1 = np.minimum(i0 + 1, self.g - 1)
+            return i0, i1, (src - i0).astype(np.float32)
+        y0, y1, ly = idx(Hn)
+        x0, x1, lx = idx(Wn)
+        G = self.pos_grid
+        ly, lx = ly[:, None, None], lx[None, :, None]
+        top = (np.float32(1) - lx) * G[y0][:, x0] + lx * G[y0][:, x1]
+        bot = (np.float32(1) - lx) * G[y1][:, x0] + lx * G[y1][:, x1]
+        return ((np.float32(1) - ly) * top + ly * bot).astype(np.float32)
+
+    @staticmethod
+    def _ln(x, wb, eps):
+        return mx.fast.layer_norm(x, wb[0], wb[1], eps)
+
+    def _gelu(self, x):  # erf GELU in f32, one bf16 rounding (torch's bf16 gelu)
+        x32 = x.astype(mx.float32)
+        return (x32 * 0.5 * (1.0 + mx.erf(x32 * 0.7071067811865476))).astype(self.dt)
+
+    def _encode_one(self, img):
+        patches, rows, cols = self.patches(img)
+        m, D = self.m, self.width
+        Hn, Wn = rows * m, cols * m
+        pe = patches @ self.w_patch.T  # bf16
+        pos = self._pos(Hn, Wn)
+        ty, tx, my, mxx = np.meshgrid(np.arange(rows), np.arange(cols), np.arange(m), np.arange(m), indexing="ij")
+        y = (ty * m + my).reshape(-1)
+        x = (tx * m + mxx).reshape(-1)
+        h = (pe.astype(mx.float32) + mx.array(self._bf(pos[y, x]))).astype(self.dt)
+        h = mx.concatenate([self.cls[None], h])
+        h = self._ln(h, self.ln_pre, self.eps)
+        # rope angles per row: [N, 32] pairs (x first, then y); CLS (0, 0)
+        yy = np.concatenate([[0], y + 1]).astype(np.float32)
+        xx = np.concatenate([[0], x + 1]).astype(np.float32)
+        ang = np.concatenate([xx[:, None] * self.inv_freq, yy[:, None] * self.inv_freq], 1).astype(np.float32)
+        cos, sin = mx.array(np.cos(ang))[:, None, :], mx.array(np.sin(ang))[:, None, :]  # [N, 1, 32]
+        N = h.shape[0]
+        H, hd = self.heads, self.hd
+
+        def rope(t):  # bf16 [N, H, hd] interleaved pairs -> rotated in f32, bf16 out
+            t = t.astype(mx.float32).reshape(N, H, hd // 2, 2)
+            e, o = t[..., 0], t[..., 1]
+            return mx.stack([e * cos - o * sin, o * cos + e * sin], -1).reshape(N, H, hd).astype(self.dt)
+
+        for L in self.layers:
+            n = self._ln(h, L["ln1"], self.eps)
+            qkv = mx.addmm(L["qkv_b"], n, L["qkv_w"].T)
+            q, k, v = (qkv[:, i * D:(i + 1) * D].reshape(N, H, hd) for i in range(3))
+            q, k = rope(q), rope(k)
+            q, k, v = (t.transpose(1, 0, 2)[None] for t in (q, k, v))
+            o = mx.fast.scaled_dot_product_attention(q, k, v, scale=hd ** -0.5)  # no mask: full attention in the image
+            o = mx.addmm(L["o_b"], o[0].transpose(1, 0, 2).reshape(N, D), L["o_w"].T)
+            h = h + o * L["g1"]
+            n = self._ln(h, L["ln2"], self.eps)
+            u = mx.addmm(L["pr_b"], self._gelu(mx.addmm(L["fc_b"], n, L["fc_w"].T)), L["pr_w"].T)
+            h = h + u * L["g2"]
+        pooled = h[1:].reshape(rows * cols, m * m * D)
+        out = self._gelu(pooled @ self.proj_in.T) @ self.proj_out.T
+        mx.eval(out)
+        return out, (rows, cols)
+
+    def encode(self, images):
+        """PIL images -> (bf16 [sum tokens, 2304], [(rows, cols)])."""
+        feats, grids = [], []
+        for img in images:
+            f, g = self._encode_one(img)
+            feats.append(f)
+            grids.append(g)
+        return mx.concatenate(feats), grids
+
+    # ---- the prompt ----
+    def prepare(self, messages, tools=None, render=None, **template_kw):
+        budget = Budget()
+        images = _collect_images(messages, budget)
+        text = render(messages)
+        ids = list(self.encode_text(text))
+        pads = [i for i, t in enumerate(ids) if t == self.PAD_ID]
+        if len(pads) != len(images):
+            raise ValueError(f"the prompt has {len(pads)} image placeholders for {len(images)} images")
+        grids = [self.grid(im) for im in images]
+        idents = [image_identity(images[k], (1,) + grids[k], self.prep_digest) for k in range(len(images))]
+        with self.lock:
+            for k in range(len(images)):
+                if idents[k] in self.fcache:
+                    continue
+                f, g2 = self._encode_one(images[k])
+                if tuple(g2) != grids[k]:
+                    raise RuntimeError("inkling vision: encoder grid differs from the prompt grid")
+                a = np.array(f.astype(mx.bfloat16).view(mx.uint16)).astype("<u2").tobytes()
+                self.fcache[idents[k]] = a
+                self.fbytes += len(a)
+            parts = tuple(self.fcache[idents[k]] for k in range(len(images)))  # held here: eviction cannot drop them
+            for k in range(len(images)):
+                self.fcache.move_to_end(idents[k])
+            while self.fbytes > self.fcap and self.fcache:
+                _, old = self.fcache.popitem(last=False)
+                self.fbytes -= len(old)
+        tokens, prev = [], 0
+        for k, (i, (rows, cols)) in enumerate(zip(pads, grids)):
+            tokens += ids[prev:i]
+            tokens += image_keys(idents[k], rows * cols, self.vocab)
+            prev = i + 1
+        tokens += ids[prev:]
+        return tokens, parts, None, 0
+
+
 def load_vision(model_dir, encode=None):
     """The image adapter for this checkpoint, or ValueError naming why images are not supported."""
     raw = json.load(open(f"{model_dir}/config.json"))
@@ -715,6 +926,8 @@ def load_vision(model_dir, encode=None):
         return Vision(model_dir)
     if mt == "deepseek_v41":
         return DeepseekVision(model_dir, encode)
+    if mt == "inkling2_loop":
+        return InklingVision(model_dir, encode)
     if mt == "gemma4_unified":
         return GemmaUnifiedMedia(model_dir, encode)
     if mt.startswith("muse_glimmer"):
