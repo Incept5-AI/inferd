@@ -157,7 +157,8 @@ _OWN_SPLIT = bool(PROFILE) and getattr(PROFILE, "own_split", True)  # GLM's prof
 
 # The tower's state (0.7.4): a failed load is retried with back-off (10, 30, 60, 120, 240 s, then every VISION_RETRY_S,
 # default 300) and logged each time; GET /health reports it ("vision"); an image request meanwhile gets HTTP 503 saying
-# when the next attempt is, with Retry-After. Before every attempt the tower's memory is made free (_make_room): on a
+# when the next attempt is, with Retry-After. Before every attempt the tower's memory is made free (_make_room) and the
+# CUDA context created at once (_cuda_context): on a
 # DGX Spark (unified memory) a CUDA allocation fails with "out of memory" while the kernel still holds the memory as
 # clean page cache (the checkpoint just read by inferd), and does not reclaim it for the GPU; an ordinary allocation
 # does make it reclaim. Measured 8 Dec 2026: the default Qwen4 FP8 start left MemFree ~1 GiB with ~18 GiB MemAvailable,
@@ -212,6 +213,7 @@ class _Tower:
         self.state = "loading"
         try:
             _make_room()
+            _cuda_context()
             v = _load_vision()
         except ValueError:
             self.state, self.error = "unsupported", None
@@ -292,11 +294,11 @@ def _meminfo():
 
 
 def _make_room():
-    """Before a tower load: if MemFree is under VISION_FREE_GIB (default 4) and MemAvailable can cover it, touch that
+    """Before a tower load: if MemFree is under VISION_FREE_GIB (default 8) and MemAvailable can cover it, touch that
     much ordinary memory so the kernel turns clean page cache into free memory the GPU allocation can use, then let it
     go. VISION_FREE_GIB=0 turns this off. Never takes more than MemAvailable less 4 GiB; never fatal."""
     try:
-        need = float(os.environ.get("VISION_FREE_GIB") or 4) * 2 ** 30
+        need = float(os.environ.get("VISION_FREE_GIB") or 8) * 2 ** 30
         if need <= 0:
             return
         mi = _meminfo()
@@ -321,6 +323,21 @@ def _make_room():
               file=sys.stderr, flush=True)
     except Exception as e:  # /proc missing (not Linux) etc.: load as before
         print(f"serve: vision: room check skipped ({type(e).__name__}: {e})", file=sys.stderr, flush=True)
+
+
+def _cuda_context():
+    """Create this process's CUDA context now, while the memory _make_room() freed is still free: the tower's first CUDA
+    call is its weights' move to the GPU, after reading them from disk (which fills the page cache again), and that call
+    is where the default-start failures happened (8 Dec 2026: torch Module.to, "CUDA error: out of memory", with MemFree
+    4.6 GiB just before the read). Not fatal: a failure here is the load's failure, retried by the caller."""
+    torch = sys.modules.get("torch")
+    if torch is None:
+        try:
+            import torch
+        except ImportError:  # no torch (tests): nothing to create
+            return
+    if torch.cuda.is_available():
+        torch.empty(1, device="cuda")
 
 
 def _load_vision():

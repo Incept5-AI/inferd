@@ -137,11 +137,12 @@ docker run -d --name ${FE_NAME:-isfe} --network host --user $(id -u):$(id -g) -e
 for i in $(seq 1 60); do curl -sf http://127.0.0.1:$PORT/v1/models >/dev/null && break; sleep 2; done
 curl -s http://127.0.0.1:$PORT/v1/models; echo
 # VISION=1 (0.7.4): say whether image input is up. The front end loads the tower after it answers (~20 s) and, when a
-# load fails, retries by itself with back-off; GET /health's "vision" shows the state. VISION_WAIT_S=0 skips the wait.
+# load fails, retries by itself with back-off (10 s, 30 s, ...); GET /health's "vision" shows the state. run.sh waits up
+# to VISION_WAIT_S (120) for "ready", so the first two retries are inside the wait; VISION_WAIT_S=0 skips it.
 if [ "${VISION:-0}" = 1 ] && [ "${VISION_WAIT_S:-120}" -gt 0 ]; then
   for i in $(seq 1 ${VISION_WAIT_S:-120}); do
     VS=$(curl -s http://127.0.0.1:$PORT/health | python3 -c 'import json, sys; v = json.load(sys.stdin).get("vision") or {}; print(v.get("state", "?"), v.get("next_attempt_in_s", ""), (v.get("last_error") or "")[:160])' 2>/dev/null)
-    case "$VS" in ready*|retrying*|unsupported*) break;; esac; sleep 1
+    case "$VS" in ready*|unsupported*) break;; esac; sleep 1  # a first failed attempt is retried after 10 s, then 30 s
   done
   case "$VS" in
     ready*) echo "run.sh: image input: ready";;

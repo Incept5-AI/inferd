@@ -114,7 +114,7 @@ presence 1.5).
 (or a model) can fail to allocate with tens of GB "free"; the converters drop their own cache, and
 `python3 -c "import os; fd=os.open(PATH, os.O_RDONLY); os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)"` drops a file's.
 Since 0.7.4 the front end makes room for the tower itself: before each load it touches enough ordinary memory to turn
-page cache into free memory (`VISION_FREE_GIB`, 4 GiB free by default; never more than MemAvailable less 4 GiB), and a
+page cache into free memory (`VISION_FREE_GIB`, 8 GiB free by default; never more than MemAvailable less 4 GiB), creates its CUDA context at once, and a
 load that still fails is retried after 10, 30, 60, 120, 240 s, then every `VISION_RETRY_S` (300), with a log line each
 time. `GET /health` reports the tower (`"vision": {"state": "ready" | "loading" | "retrying" | "off" | "unsupported", ...}`,
 with the next attempt's time while retrying); an image request meanwhile gets HTTP 503 saying when the next attempt is
@@ -230,7 +230,7 @@ same way.
 | `MAX_CTX` | per model | longest context (set it for Flash-Next) |
 | `PREFILL_CHUNK`, `PREFILL_BUSY` | 2048, 1024 | prompt chunk; prefill rows per step while others decode |
 | `VISION` | 1 when the checkpoint has a vision tower the front end runs, else 0 | image input (0.7.1: on by default; `VISION=0` off) |
-| `VISION_FREE_GIB`, `VISION_RETRY_S`, `VISION_WAIT_S` | 4, 300, 120 | free memory made before each tower load (0 = off); the longest wait between load attempts; how long run.sh waits to report the tower |
+| `VISION_FREE_GIB`, `VISION_RETRY_S`, `VISION_WAIT_S` | 8, 300, 120 | free memory made before each tower load (0 = off); the longest wait between load attempts; how long run.sh waits to report the tower |
 | `INFERD_SAMPLING_DEFAULTS` | the model's generation_config | `greedy` for greedy by default |
 | `EXACT_GEMM2`, `ATTN16F` | 0 | opt-in exact kernels for specific shapes |
 | `GDN_RECUR2` | 0 | Qwen4 (`q4n` / `q4`): GDN recurrence with two threads per state column, about +4% decode step at 64 agents; not byte-identical (KL vs bf16 unchanged on `q4n` fast: 0.0445 vs 0.0446) |
