@@ -40,12 +40,14 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
   ones at 150 MiB, and at 281 MiB when the engine has stopped reading. The bytes sent to the engine are identical,
   and a 130 MiB line is built in 59 ms where base64 plus JSON took 183 ms (stand-in engine and image adapter, the
   real front end, a Mac mini M6, macOS 27.2.1, Python 3.12).
-- **DGX Spark: image input failed on most default starts** (Qwen4-35B-A3B FP8 `./run.sh`: the vision tower's load ended
-  in "CUDA error: out of memory" on 7 of 9 such starts on 7 December, then every image request got HTTP 503 for 300 s,
-  and again after it). The memory was there (about 18 GiB of MemAvailable) but held as page cache of the checkpoint inferd
-  had just read, which a CUDA allocation on GB10 does not reclaim. The front end now turns page cache into free memory
-  before each tower load (`VISION_FREE_GIB`, default 8 GiB free; no sudo, nothing dropped that is not reclaimable) and creates its CUDA context at once, and
-  no KV is taken from the engine. Text replies are unchanged.
+- **DGX Spark: image input failed on many starts** (Qwen4-35B-A3B FP8 `./run.sh`: 7 of 9 default starts on
+  7 December; Qwen3.8-Flash-Next at production settings, every attempt on one box): the vision tower's load ended in
+  "CUDA error: out of memory", then every image request got HTTP 503 for 300 s, and again after it. Memory was not the
+  limit (a CUDA context costs ~0.25 GiB; 8-18 GiB were available): the front end read the tower's weights first and
+  created its CUDA context with their move to the GPU, and that creation failed. The front end now creates the context
+  before reading the weights (in tests on the box that failed: 3 of 3 loads instead of 0 of 2), and also turns page
+  cache into free memory before each load (`VISION_FREE_GIB`, default 8 GiB free; no sudo, only reclaimable memory). No
+  KV is taken from the engine. Text replies are unchanged.
 - **DGX Spark: image input could be down for 5 minutes with nothing saying so.** A failed tower load is retried after
   10, 30, 60, 120 and 240 s, then every `VISION_RETRY_S` (300), with a log line each time (and where it failed);
   `GET /health` reports the tower's state (`"vision": {"state": ...}`, the last error and the next attempt), an image
