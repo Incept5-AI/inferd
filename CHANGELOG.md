@@ -13,6 +13,12 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 
 ## [Unreleased]
 
+### Fixed
+- `run.sh start`: a GLM-5.3 checkpoint (`model_type` only under `text_config`) and a text-only small Qwen3.5 config
+  (`hidden_size` at the top level) could start instead of being refused with the pointer to v0.7.2 on a macOS whose
+  `plutil` answers a missing key differently from macOS 27's (seen on macOS 15). The config is now read one key at a
+  time, and a value counts only when `plutil` found it.
+
 ## [0.7.3] - 2026-12-07
 
 Fixes for many agents on a long-running Mac server and for drafting (the DFlash2 context ring; Qwen4-35B-A3B on Macs
