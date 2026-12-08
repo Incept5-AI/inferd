@@ -27,6 +27,16 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
   to 0.7.3 (served, one request at a time; on the Spark with and without drafting). Measured on two DGX Sparks: the
   tower costs ~1.9 GiB of memory on the first box, and ~0.5 s for a page image. On the Mac the tower runs in MLX in
   the front end, and an earlier front-end error (HTTP 400 `'vocab_size'` on the 4-bit checkpoints) is fixed.
+- **Images for Inkling 2 Mini on the Mac** (the DGX Spark already took them). The front end runs the checkpoint's own
+  vision tower in MLX (read from its `model.visual.*` tensors; nothing from the model folder runs): every 40 x 40 pixel
+  cell of an image is one prompt token, with no resizing, as Inkling's own processor does. `ink_server` takes those
+  rows in place of the token embedding, as the reference implementation (transformers' Inkling2) does. Checked
+  against that reference running in float32: the same first token, top-5 in the same order and the same reply.
+  Images work with drafting on (DFlash2 or DSpark; replies identical to drafting off), through the prefix cache
+  (images are cached by content, so a different image never reuses another's rows), in tool results and at the
+  default start of every Mac class, the 32 GB Mac mini M6 included. Requests without images are byte-identical to
+  before (served, one request at a time, and the engine's logits). The engine's socket protocol now accepts image
+  rows from any per-model server that declares their width (`srv::Engine::hidden`).
 
 ### Fixed
 - Mac, Qwen4-35B-A3B folders that keep Qwen's Python tokenizer and nothing else (`tokenization_qwen4.py` and
