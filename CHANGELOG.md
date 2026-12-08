@@ -60,6 +60,11 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
   188k 31.0 -> 27.8 s. Teacher-forced next tokens after a 90k-199k prefill agree with `QSA_IX=0` at 94-97%, mean NLL
   -0.006 to -0.001 (docs/EXPERIMENTS.md §3, A21). Flash-Next is byte-identical.
 
+### Added
+- `backends/metal/gate/refs/commit_check.py` (from pull request #31, by Helder Feixas): scores every committed token of a
+  `spec_test` speculative run against single-row plain decoding of the same text, where `tie_check.py` looks only at
+  the first divergence (docs/TESTING.md §2.2). It ships in the release tarball with the other gate tools.
+
 ### Changed
 - Mac, Flash-Next and Qwen4-35B-A3B, bit-identical speedup (replies unchanged): the MoE router of a step of 2 or more
   rows on the four-launch path (up to `MOE_V2` rows) gives every row its own threadgroups (`moe_router16r`) instead of
@@ -92,12 +97,18 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
   188k tokens 30.96 -> 29.2 s, 245k 43.4 -> 40.4 s; 2,048-token chunk at 200k 504.2 -> 468.7 ms. Teacher-forced next
   tokens after a 90k-199k prefill agree with `QSA_SCORE_NX=0` at 93-97% (`QSA_IX=2`: 93-96%); mean NLL within
   +-0.01 (docs/EXPERIMENTS.md §3, A20).
+||||||| 3f1b8c1
 
 ### Fixed
 - `run.sh start`: a GLM-5.3 checkpoint (`model_type` only under `text_config`) and a text-only small Qwen3.5 config
   (`hidden_size` at the top level) could start instead of being refused with the pointer to v0.7.2 on a macOS whose
   `plutil` answers a missing key differently from macOS 27's (seen on macOS 15). The config is now read one key at a
   time, and a value counts only when `plutil` found it.
+- Credit owed in the 0.7.2 notes: the Qwen4 DFlash2 n-gram ids fault fixed there ("verify rows 2-8 used n-gram (PLE)
+  ids hashed from placeholder tokens") was found and reported first by Helder Feixas (@hfeixas) in pull request #31,
+  with the cause, a fix and per-token evidence. His pull request is merged: the engine keeps 0.7.2's equivalent code
+  (both fixes run the same kernel on the same rows) and gains his `commit_check.py`; his write-up is
+  docs/EXPERIMENTS.md §12.
 
 ## [0.7.3] - 2026-12-07
 
