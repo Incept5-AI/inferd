@@ -44,7 +44,7 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
   in "CUDA error: out of memory" on 7 of 9 such starts on 7 December, then every image request got HTTP 503 for 300 s,
   and again after it). The memory was there (about 18 GiB of MemAvailable) but held as page cache of the checkpoint inferd
   had just read, which a CUDA allocation on GB10 does not reclaim. The front end now turns page cache into free memory
-  before each tower load (`VISION_FREE_GIB`, default 4 GiB free; no sudo, nothing dropped that is not reclaimable), and
+  before each tower load (`VISION_FREE_GIB`, default 8 GiB free; no sudo, nothing dropped that is not reclaimable) and creates its CUDA context at once, and
   no KV is taken from the engine. Text replies are unchanged.
 - **DGX Spark: image input could be down for 5 minutes with nothing saying so.** A failed tower load is retried after
   10, 30, 60, 120 and 240 s, then every `VISION_RETRY_S` (300), with a log line each time (and where it failed);
@@ -54,6 +54,13 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 - Mac: a vision tower that failed to load (it loads on the first image request) answered HTTP 500 "internal error" and
   was loaded again by every image request. It now answers 503 with the reason and `Retry-After`, retries on the same
   back-off as the Spark, and `GET /health` reports it too.
+- **Mac: concurrent image requests ran the GPU out of memory on a 32-64 GB Mac at the default sizing, with a Qwen4
+  GGUF + mmproj** (64 GB mini, 0.7.2 / 0.7.3: 5 of 8 concurrent image requests failed; agent families of 32 and 64 with
+  page images, 6 and 8 GPU step failures). A checkpoint with a vision tower keeps 1 GiB of the GPU budget for the front
+  end's tower (`VISION_MARGIN_GIB`, budgets up to 64 GiB), but the engine reads a GGUF, which carries no vision config,
+  so a GGUF start kept none. `run.sh` now gives a GGUF that serves images the same 1 GiB. **Changed default (sizing):**
+  the KV pool of such a start is 1 GiB smaller (64 GB mini, Qwen4 UD-IQ4_XS default start: 11.3 -> 10.3 GiB); set
+  `VISION=0` (no images) or `VISION_MARGIN_GIB=0` to keep the old pool. Text replies are unchanged.
 - Mac: a GPU step that ran out of memory ended every running request with a bare `error` (in a stream:
   `{"error": {"message": "error"}}`). The reason now reaches the client (`error: GPU step failed: Insufficient Memory
   ...`), and a non-streaming request gets HTTP 503 (`gpu_out_of_memory`, with `Retry-After`) instead of 500.

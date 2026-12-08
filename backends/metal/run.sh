@@ -896,6 +896,15 @@ if (( GGUF )); then
   [[ -n ${o_tok:-} ]] && gv+=(--tokenizer "$o_tok")
   (( DRY )) && gv+=(--dry-run)
   FEMODEL=$("${gv[@]}") || die "cannot serve $GGUF_SRC (frontend/gguf_view.py, above)"
+  # A GGUF that serves images (Qwen4 with its mmproj: the view's config.json carries the tower's vision_config) gets the
+  # same room for the front end's vision tower as a checkpoint with a vision_config (VISION_MARGIN_GIB, 1 GiB on
+  # budgets up to 64 GiB). The engine reads the GGUF, which has no vision_config, so its auto KV sizing kept no room for
+  # the tower, and concurrent image requests ran the GPU out of memory: 64 GB mini, 0.7.2, Qwen4 UD-IQ4_XS + mmproj,
+  # default start, 5 of 8 concurrent image requests failed; agent families of 32, 6 GPU step failures; with the 1 GiB,
+  # 0 (vision-074, 8 Dec 2026). Costs 1 GiB of the KV pool (11.3 -> 10.3 GiB at the default start there).
+  if [[ ${VISION:-1} == 1 && -z ${VISION_MARGIN_GIB:-} ]] && (( ! DRY )) && grep -q '"vision_config"' "$FEMODEL/config.json" 2>/dev/null; then
+    metal_budget; (( REPLY <= 64 )) && export VISION_MARGIN_GIB=1
+  fi
   # RESIDENCY=1 (an MTLResidencySet over every buffer) for every GGUF start unless set: weights dequantised from a GGUF
   # compress well, and near a full machine macOS compressed them whenever Metal unwired a buffer and decompressed them
   # on every step (29 Nov 2026, 256 GB Mac Studio, 27B Q8_0 at bf16, 219.4 of 224.0 GiB: ~3.5M compressions / 5 s, warm-up
