@@ -17,6 +17,16 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 - `backends/metal/gate/refs/commit_check.py` (from pull request #31, by Helder Feixas): scores every committed token of a
   `spec_test` speculative run against single-row plain decoding of the same text, where `tie_check.py` looks only at
   the first divergence (docs/TESTING.md §2.2). It ships in the release tarball with the other gate tools.
+- **Images for DeepSeek V4.1 Flash**, on the DGX Spark (two boxes, tensor parallel) and on the Mac. The front end runs
+  the checkpoint's own vision tower (ViT + aligner, read from its safetensors; nothing from the model folder runs) and
+  lays each image out as DeepSeek's V4.1 code does (`[start, (image x w, newline) x h, end]`, up to 1,024 tokens an
+  image); the engine takes those rows as input, routes them with the checkpoint's `bias_vl` and keeps them out of the
+  Engram n-gram tables, as DeepSeek's reference does. Images with drafting on are supported. On the Spark the tower
+  starts with the server when the checkpoint has one (`VISION=0` turns it off) and frees the served checkpoint's page
+  cache first, since a CUDA allocation on a DGX Spark does not reclaim it. Requests without images are byte-identical
+  to 0.7.3 (served, one request at a time; on the Spark with and without drafting). Measured on two DGX Sparks: the
+  tower costs ~1.9 GiB of memory on the first box, and ~0.5 s for a page image. On the Mac the tower runs in MLX in
+  the front end, and an earlier front-end error (HTTP 400 `'vocab_size'` on the 4-bit checkpoints) is fixed.
 
 ### Fixed
 - Mac, Qwen4-35B-A3B folders that keep Qwen's Python tokenizer and nothing else (`tokenization_qwen4.py` and
