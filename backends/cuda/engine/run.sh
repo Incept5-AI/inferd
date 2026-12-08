@@ -97,9 +97,10 @@ if [ -z "${VISION:-}" ]; then
   [ $VISION = 1 ] && echo "run.sh: vision tower found: image input on (VISION=0 turns it off)"
 fi
 # DeepSeek two-box (ds-vision, 8 Dec): the tower's own room-making (frontend/vision_ds.py: drop the checkpoint's page
-# cache, touch memory only down to MemAvailable 6 GiB) replaces the front end's _make_room, which touches down to 4 GiB:
+# cache before the CUDA context (VISION_DROP_CACHE), touch memory only down to MemAvailable 6 GiB) replaces the front end's
+# _make_room, which touches down to 4 GiB:
 # the memory guard (tools/ds_memguard.sh) stops both ranks below FLOOR_GIB, 4 in the production configuration.
-[ "${MODEL:-27b}" = ds ] && VISION_FREE_GIB=${VISION_FREE_GIB:-0}
+[ "${MODEL:-27b}" = ds ] && VISION_FREE_GIB=${VISION_FREE_GIB:-0} VISION_DROP_CACHE=${VISION_DROP_CACHE:-1}
 [ "$SPEC" = 1 ] || DRAFT=-
 ROOT=$(cd .. && pwd); RUN=$ROOT/run; LOGS=$ROOT/logs; mkdir -p $RUN $LOGS; chmod 700 $RUN
 [ "${MODEL:-27b}" = ds ] && . ./ds_meta_ensure.sh "$DS_RELEASE" "$DS_META" "$ROOT" "$SNAP"  # first start: build data/ds_meta.bin (not shipped)
@@ -135,7 +136,7 @@ docker rm -f ${FE_NAME:-isfe} >/dev/null 2>&1
 # VISION=1 (2026-11-26): image input; the front end runs the vision tower on the GPU (frontend/vision_*.py)
 docker run -d --name ${FE_NAME:-isfe} --network host --user $(id -u):$(id -g) -e HOME=/tmp -e HF_HUB_OFFLINE=1 ${INK_THINK_OFF:+-e INK_THINK_OFF=$INK_THINK_OFF} \
   $([ "${VISION:-0}" = 1 ] && echo "--gpus all -e VISION=1") \
-  $(for v in VISION_COMPILE VISION_FEAT_CACHE_MB VISION_RETRY_S VISION_FREE_GIB VISION_TIMING INFERD_IMAGE_DECODE INFERD_IMAGE_CACHE INFERD_IMAGE_DECODE_TIMEOUT INFERD_SAMPLING_DEFAULTS; do [ -n "${!v:-}" ] && echo "-e $v=${!v}"; done) \
+  $(for v in VISION_COMPILE VISION_FEAT_CACHE_MB VISION_RETRY_S VISION_FREE_GIB VISION_DROP_CACHE VISION_TIMING INFERD_IMAGE_DECODE INFERD_IMAGE_CACHE INFERD_IMAGE_DECODE_TIMEOUT INFERD_SAMPLING_DEFAULTS; do [ -n "${!v:-}" ] && echo "-e $v=${!v}"; done) \
   -v $HOME/.cache/huggingface:/hf:ro $SNAPMNT -v $ROOT:/w \
   --entrypoint python3 vllm/vllm-openai:v0.32.0 /w/engine/frontend/serve.py --model "$CSNAP" --max-model-len "${MAX_CTX:-0}" \
   --socket /w/run/inferd.sock --port $PORT --name $NAME > /dev/null

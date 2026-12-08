@@ -297,6 +297,15 @@ def _make_room():
     """Before a tower load: if MemFree is under VISION_FREE_GIB (default 8) and MemAvailable can cover it, touch that
     much ordinary memory so the kernel turns clean page cache into free memory the GPU allocation can use, then let it
     go. VISION_FREE_GIB=0 turns this off. Never takes more than MemAvailable less 4 GiB; never fatal."""
+    # VISION_DROP_CACHE=1 (run.sh sets it for DeepSeek, ds-vision): first drop the served checkpoint's own page cache
+    # (posix_fadvise, no memory touched: inferd holds its weights on the device), so the CUDA context and the tower get
+    # free memory without pushing MemAvailable toward the memory guard's floor
+    if os.environ.get("VISION_DROP_CACHE") == "1":
+        try:
+            from vision_ds import drop_page_cache
+            drop_page_cache(args.model)
+        except Exception as e:  # never fatal
+            print(f"serve: vision: page-cache drop skipped ({type(e).__name__}: {e})", file=sys.stderr, flush=True)
     try:
         need = float(os.environ.get("VISION_FREE_GIB") or 8) * 2 ** 30
         if need <= 0:
