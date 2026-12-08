@@ -238,6 +238,69 @@ class Tower:
         return self.span(a, n_llm_h, n_llm_w), v
 
 
+def drop_page_cache(model_dir):
+    """posix_fadvise(DONTNEED) over the checkpoint's safetensors shards (links resolved): the kernel drops their clean
+    cached pages. VISION_DS_DROPCACHE=0 turns it off. Never fatal; logs what MemFree did."""
+    if os.environ.get("VISION_DS_DROPCACHE", "1") == "0" or not hasattr(os, "posix_fadvise"):
+        return
+    def free_gib():
+        try:
+            for ln in open("/proc/meminfo"):
+                if ln.startswith("MemFree:"):
+                    return int(ln.split()[1]) / 2**20
+        except OSError:
+            pass
+        return float("nan")
+    f0, n = free_gib(), 0
+    for f in sorted(os.listdir(model_dir)):
+        if not f.endswith(".safetensors"):
+            continue
+        try:
+            fd = os.open(os.path.realpath(os.path.join(model_dir, f)), os.O_RDONLY)
+            try:
+                os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+                n += 1
+            finally:
+                os.close(fd)
+        except OSError:
+            pass
+    print(f"vision: dropped the page cache of {n} checkpoint files: MemFree {f0:.1f} -> {free_gib():.1f} GiB", flush=True)
+
+
+def make_room():
+    """If MemFree is under VISION_DS_FREE_GIB (default 3: weights 0.9 GiB, context, a page's fp32 activations 0.7 GiB),
+    touch ordinary memory so the kernel turns clean page cache into free memory, then let it go (vision-074's
+    _make_room, 8 Dec). Never takes MemAvailable below VISION_DS_KEEP_GIB (default 6: inferd's memory guard stops both
+    ranks under FLOOR_GIB, 4 in production). Never fatal."""
+    try:
+        mi = {}
+        for ln in open("/proc/meminfo"):
+            k, v = ln.split(":", 1)
+            mi[k] = int(v.split()[0]) * 1024
+        need = float(os.environ.get("VISION_DS_FREE_GIB") or 3) * 2**30
+        keep = float(os.environ.get("VISION_DS_KEEP_GIB") or 6) * 2**30
+        free, avail = mi.get("MemFree", 0), mi.get("MemAvailable", 0)
+        if free >= need:
+            return
+        n = int(min(need - free + (512 << 20), avail - keep))
+        if n < (256 << 20):
+            print(f"vision: MemFree {free / 2**30:.1f} GiB, MemAvailable {avail / 2**30:.1f} GiB: no room to reclaim", flush=True)
+            return
+        import mmap
+        chunk = 64 << 20
+        z = b"\x01" * chunk
+        m = mmap.mmap(-1, n)
+        try:
+            for i in range(0, n - chunk + 1, chunk):
+                m[i:i + chunk] = z
+        finally:
+            m.close()
+        print(f"vision: MemFree was {free / 2**30:.1f} GiB (MemAvailable {avail / 2**30:.1f}): touched {n / 2**30:.1f} GiB "
+              "to reclaim page cache", flush=True)
+    except Exception as e:  # noqa: BLE001
+        print(f"vision: room check skipped ({type(e).__name__}: {e})", flush=True)
+
+
 def load_tower_tensors(model_dir):
     """The tower's tensors only (vision.*, aligner.*, image_*), via the index, with safetensors (no pickle)."""
     from safetensors import safe_open
@@ -264,14 +327,38 @@ class Vision:
         raw = json.load(open(f"{model_dir}/config.json"))
         self.vc = check_config(raw)
         t0 = time.time()
-        # the CUDA context first, before any weight is read or moved (a loaded DGX Spark, 8 Dec: on a loaded GB10 a context created
-        # by the first weight copy failed with out of memory 9 of 9 times with 8-12 GiB free; context first: 3 of 3)
-        torch.empty(1, device="cuda")
-        torch.cuda.synchronize()
-        w = load_tower_tensors(model_dir)
-        dtype = os.environ.get("VISION_DS_DTYPE", "fp32")  # fp32 = the reference's numerics (8 Dec GPU check)
-        self.tower = Tower(w, self.vc, dtype=dtype)
+        # On a DGX Spark (unified memory) a CUDA allocation fails with "out of memory" while the memory is clean page
+        # cache: 8 Dec, rank 0 of the R&D pair after inferd's start, MemFree 0.7 GiB with MemAvailable 9.9 GiB, the
+        # tower's load failed. inferd holds its weights on the device, so the served checkpoint's cached pages are only
+        # cache: drop them (posix_fadvise DONTNEED, read-only, no memory touched), then create the CUDA context before
+        # any weight is read or moved (a loaded DGX Spark, 8 Dec: context first loaded 3 of 3), then drop the tower shard's pages.
+        for attempt in range(1, 4):  # the context and the weights; up to 3 attempts, the room made again before each
+            try:
+                drop_page_cache(model_dir)
+                make_room()
+                torch.empty(1, device="cuda")
+                torch.cuda.synchronize()
+                w = load_tower_tensors(model_dir)
+                dtype = os.environ.get("VISION_DS_DTYPE", "fp32")  # fp32 = the reference's numerics (8 Dec GPU check)
+                self.tower = Tower(w, self.vc, dtype=dtype)
+                break
+            except Exception as e:  # noqa: BLE001
+                import traceback
+                tb = traceback.extract_tb(e.__traceback__)[-3:]
+                print(f"vision: tower load attempt {attempt} failed ({type(e).__name__}: {str(e)[:120]}) in "
+                      + " <- ".join(f"{os.path.basename(f.filename)}:{f.lineno} {f.name}" for f in reversed(tb)), flush=True)
+                w = None
+                import gc
+                gc.collect()
+                try:
+                    torch.cuda.empty_cache()
+                except Exception:  # noqa: BLE001
+                    pass
+                if attempt == 3:
+                    raise
+                time.sleep(10)
         del w
+        drop_page_cache(model_dir)
         self.tok = AutoTokenizer.from_pretrained(model_dir)  # as serve.py loads it (the template is the checkpoint's)
         if self.tok.convert_tokens_to_ids(IMAGE_TOKEN) != IMAGE_TOKEN_ID:
             raise ValueError(f"vision_ds: tokenizer: {IMAGE_TOKEN} is not id {IMAGE_TOKEN_ID}")
