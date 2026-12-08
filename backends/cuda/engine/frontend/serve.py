@@ -347,11 +347,12 @@ def _load_vision():
         for f in glob.glob(f"{args.model}/*.index.json"):
             with open(f) as fh:
                 keys.update(json.load(fh)["weight_map"])
-        if not any(k.startswith(("vision_tower.", "model.visual.")) for k in keys):
-            if any(k.startswith(("vision.", "aligner.")) for k in keys):  # DeepSeek V4.1's tower (vision.*, aligner.*)
-                raise ValueError("image input is not supported for this model on the DGX Spark yet: the checkpoint has "
-                                 "a vision tower (DeepSeek V4.1), but this engine does not run it")
-            raise ValueError("this checkpoint has no vision tower; images are not supported")
+        # tower keys: Qwen / Inkling (model.visual.), mlx-community (vision_tower.), DeepSeek V4.1 (vision.*, aligner.*;
+        # vision_ds.py, 8 Dec)
+        if not any(k.startswith(("vision_tower.", "model.visual.", "vision.")) for k in keys):
+            mt = json.load(open(f"{args.model}/config.json")).get("model_type", "?")
+            raise ValueError(f"this checkpoint ({mt}) has no vision tower weights (no vision_tower.*, model.visual.* or "
+                             "vision.* tensors in its index); images are not supported")
         if os.environ.get("VISION") != "1":  # inferd sized its KV pool without room for the tower (see run.sh)
             print("serve: loading the vision tower without VISION=1: inferd left no GPU room for it; on machines with "
                   "64 GiB or less, restart with VISION=1 before image work", file=sys.stderr, flush=True)
