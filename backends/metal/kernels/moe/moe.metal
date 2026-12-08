@@ -292,6 +292,31 @@ kernel void moe_router16(device const bfloat* x [[buffer(0)]], device const bflo
   if (hk == 0 && lane < (uint)p.T && n < p.N) y[(size_t)lane * p.N + n] = part[sg][lane] + part[sg + 1][lane];
 }
 
+// moe_router16r (MOE_ROUTER_ROWS): moe_router16 with one threadgroup column per row (row t = tg.y) instead of the rows
+// looped inside a thread: the same per-row expressions and summation order, so the same bits; a thread's work no
+// longer grows with the step's rows. grid: threadgroups (ceil(N / 4), T).
+kernel void moe_router16r(device const bfloat* x [[buffer(0)]], device const bfloat* W [[buffer(1)]],
+                          device float* y [[buffer(2)]], constant RouterArgs& p [[buffer(3)]],
+                          uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                          uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup float part[8];
+  const int n = tg.x * 4 + sg / 2, hk = sg & 1, K2 = p.K / 2, t = tg.y;
+  float acc = 0;
+  if (n < p.N) {
+    device const bfloat* w = W + (size_t)n * p.K + hk * K2;
+    device const bfloat* xt = x + (size_t)t * p.K + hk * K2;
+    for (int k = lane * 4; k < K2; k += 128) {
+      const float w0 = w[k], w1 = w[k + 1], w2 = w[k + 2], w3 = w[k + 3];
+      device const bfloat* xr = xt + k;
+      acc += w0 * float(xr[0]) + w1 * float(xr[1]) + w2 * float(xr[2]) + w3 * float(xr[3]);
+    }
+  }
+  const float v = simd_sum(acc);
+  if (lane == 0) part[sg] = v;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (hk == 0 && lane == 0 && n < p.N) y[(size_t)t * p.N + n] = part[sg] + part[sg + 1];
+}
+
 // Softmax over E logits (fp32) and the top-k in descending order, renormalised: one simdgroup (as moe_route).
 // E <= 512. Register form (fn-decode 22 Nov): every loop over the lane's 16 slots is unrolled with the runtime bound
 // (per) as a predicate and the cleared slot chosen by predicate, so v[] stays in registers (the old runtime trip count
@@ -760,10 +785,12 @@ kernel void moe_dn2r(device const bfloat* act [[buffer(0)]], device const int* r
 MGUR(4, 8, 1) MGUR(4, 8, 2) MGUR(4, 8, 4) MGUR(4, 4, 1) MGUR(4, 4, 2) MGUR(4, 4, 4)
 MDNR(4, 8, 2) MDNR(4, 8, 4) MDNR(4, 4, 2) MDNR(4, 4, 4)
 
-// ---- One-row gate/up with the routing folded in (fn-decode, 21 Nov 2026; oMLX's routed decode shape) ----
+// ---- Gate/up with the routing folded in (fn-decode, 21 Nov 2026; oMLX's routed decode shape) ----
 // moe_gu2r without the plan launch: every simdgroup runs moe_topk on the router logits (fp32, the same code as
 // moe_plan, so the same picks and weights) and takes pick u = tg.y; slot k is the shared expert. Threadgroup (0, 0)
-// writes ridx / rw / rsg for the down launch. T == 1 only. grid: (I / (8 * RPS), k + 1), 256 threads.
+// of a row writes ridx / rw / rsg for the down launch. Row t = tg.z: every row is its own column of threadgroups with
+// the one-row expressions, so a row's bits do not depend on how many rows the step has (no dedup across rows: an
+// expert two rows picked is read by both). grid: (I / (8 * RPS), k + 1, T), 256 threads.
 struct MoeFoldArgs { int k, I, K, xr, T, E, stride; };
 template <int EB, int SB, int RPS>
 kernel void moe_gu2f(device const bfloat* x [[buffer(0)]], device const float* rlog [[buffer(1)]],
@@ -772,21 +799,23 @@ kernel void moe_gu2f(device const bfloat* x [[buffer(0)]], device const float* r
                      device const bfloat* SS [[buffer(6)]], device const bfloat* SBi [[buffer(7)]],
                      device bfloat* act [[buffer(8)]], constant MoeFoldArgs& p [[buffer(9)]],
                      device int* ridx [[buffer(10)]], device float* rw [[buffer(11)]], device float* rsg [[buffer(12)]],
-                     uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                     uint3 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                      uint lane [[thread_index_in_simdgroup]]) {
-  const int u = tg.y, kk = p.k, I = p.I, K = p.K, G = K / 64;
+  const int u = tg.y, t = tg.z, kk = p.k, I = p.I, K = p.K, G = K / 64;
   const int n0 = (tg.x * 8 + sg) * RPS;
   const bool shared = u >= kk;
+  device const float* rl = rlog + (size_t)t * p.stride;  // row t's router logits
+  device const bfloat* xt = x + (size_t)t * K;  // row t's input
   threadgroup int te;
   if (sg == 0 && (!shared || tg.x == 0)) {  // one simdgroup per threadgroup routes (moe_topk, fp32)
     int idx[16];
     float wt[16];
-    // pick u needs only rounds 0 .. u; threadgroup (0, 0) writes every pick and weight for the down launch
-    moe_topk(rlog, p.E, kk, lane, idx, wt, tg.x == 0 && tg.y == 0 ? kk : shared ? 0 : u + 1);
+    // pick u needs only rounds 0 .. u; threadgroup (0, 0) of the row writes every pick and weight for the down launch
+    moe_topk(rl, p.E, kk, lane, idx, wt, tg.x == 0 && tg.y == 0 ? kk : shared ? 0 : u + 1);
     if (lane == 0) te = shared ? 0 : idx[u];
     if (tg.x == 0 && tg.y == 0 && lane == 0) {
-      for (int j = 0; j < kk; j++) { ridx[j] = idx[j]; rw[j] = wt[j]; }
-      rsg[0] = 1.f / (1.f + exp(-rlog[p.E]));
+      for (int j = 0; j < kk; j++) { ridx[t * kk + j] = idx[j]; rw[t * kk + j] = wt[j]; }
+      rsg[t] = 1.f / (1.f + exp(-rl[p.E]));
     }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -802,7 +831,7 @@ kernel void moe_gu2f(device const bfloat* x [[buffer(0)]], device const float* r
   for (int r = 0; r < RPS; r++) ag[r] = au[r] = 0;
   for (int k = lane * 16; k < K; k += 512) {
     float xv[16];
-    const float sx = ld16(x + k, xv);
+    const float sx = ld16(xt + k, xv);
 #pragma unroll
     for (int r = 0; r < RPS; r++) {
       const size_t rg = base + n0 + r, ru = rg + I;
@@ -820,14 +849,14 @@ kernel void moe_gu2f(device const bfloat* x [[buffer(0)]], device const float* r
     const float sg2 = simd_sum(ag[r]), su2 = simd_sum(au[r]);
     if (lane == 0) {
       const float g = float(bfloat(sg2)), uu = float(bfloat(su2));
-      act[(size_t)j * I + n0 + r] = bfloat(float(bfloat(g / (1.f + exp(-g)))) * uu);
+      act[((size_t)t * (kk + 1) + j) * I + n0 + r] = bfloat(float(bfloat(g / (1.f + exp(-g)))) * uu);
     }
   }
 }
 #define MGUF(EB, SB, RPS) template [[host_name("moe_gu2f_" #EB "_" #SB "_r" #RPS)]] kernel void moe_gu2f<EB, SB, RPS>( \
     device const bfloat*, device const float*, device const uchar*, device const bfloat*, device const bfloat*,            \
     device const uchar*, device const bfloat*, device const bfloat*, device bfloat*, constant MoeFoldArgs&, device int*,    \
-    device float*, device float*, uint2, uint, uint);
+    device float*, device float*, uint3, uint, uint);
 MGUF(4, 8, 1) MGUF(4, 8, 2) MGUF(4, 8, 4) MGUF(4, 4, 1) MGUF(4, 4, 2) MGUF(4, 4, 4)
 
 
