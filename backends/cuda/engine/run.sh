@@ -84,8 +84,10 @@ else
   # processor / vision directory. KV_SCALES=<dir|file> supplies k/v scales for KV8=1; CONV_MLP=nvfp4 (27B).
 fi
 # Images are on by default (0.7.1) when the checkpoint carries a vision tower the front end runs (Qwen3.8-27B, Flash-Next,
-# Inkling, Qwen4-35B-A3B; a GGUF only with its mmproj); VISION=0 turns them off. The tower takes ~3 GB of device memory
-# beside inferd: a configuration sized to the last GB (e.g. Flash-Next at KV_GB=20) needs VISION=0 or a smaller KV_GB.
+# Inkling, Qwen4-35B-A3B; a GGUF only with its mmproj); VISION=0 turns them off. The tower takes 1.3-1.9 GiB of device
+# memory beside inferd (Qwen4 FP8, at rest / 8 concurrent images, 8 Dec 2026) and ~2.6 GiB of MemAvailable in all: a
+# configuration sized to the last GB (e.g. Flash-Next at KV_GB=20) needs VISION=0 or a smaller KV_GB. The front end makes
+# free memory for it out of page cache before each load and retries a failed load (frontend/serve.py, _Tower).
 if [ -z "${VISION:-}" ]; then
   VISION=0
   case "${MODEL:-27b}" in
@@ -128,9 +130,21 @@ docker rm -f ${FE_NAME:-isfe} >/dev/null 2>&1
 # VISION=1 (2026-11-26): image input; the front end runs the vision tower on the GPU (frontend/vision_*.py)
 docker run -d --name ${FE_NAME:-isfe} --network host --user $(id -u):$(id -g) -e HOME=/tmp -e HF_HUB_OFFLINE=1 ${INK_THINK_OFF:+-e INK_THINK_OFF=$INK_THINK_OFF} \
   $([ "${VISION:-0}" = 1 ] && echo "--gpus all -e VISION=1") \
-  $(for v in VISION_COMPILE VISION_FEAT_CACHE_MB VISION_RETRY_S VISION_TIMING INFERD_IMAGE_DECODE INFERD_IMAGE_CACHE INFERD_IMAGE_DECODE_TIMEOUT INFERD_SAMPLING_DEFAULTS; do [ -n "${!v:-}" ] && echo "-e $v=${!v}"; done) \
+  $(for v in VISION_COMPILE VISION_FEAT_CACHE_MB VISION_RETRY_S VISION_FREE_GIB VISION_TIMING INFERD_IMAGE_DECODE INFERD_IMAGE_CACHE INFERD_IMAGE_DECODE_TIMEOUT INFERD_SAMPLING_DEFAULTS; do [ -n "${!v:-}" ] && echo "-e $v=${!v}"; done) \
   -v $HOME/.cache/huggingface:/hf:ro $SNAPMNT -v $ROOT:/w \
   --entrypoint python3 vllm/vllm-openai:v0.32.0 /w/engine/frontend/serve.py --model "$CSNAP" --max-model-len "${MAX_CTX:-0}" \
   --socket /w/run/inferd.sock --port $PORT --name $NAME > /dev/null
 for i in $(seq 1 60); do curl -sf http://127.0.0.1:$PORT/v1/models >/dev/null && break; sleep 2; done
 curl -s http://127.0.0.1:$PORT/v1/models; echo
+# VISION=1 (0.7.4): say whether image input is up. The front end loads the tower after it answers (~20 s) and, when a
+# load fails, retries by itself with back-off; GET /health's "vision" shows the state. VISION_WAIT_S=0 skips the wait.
+if [ "${VISION:-0}" = 1 ] && [ "${VISION_WAIT_S:-120}" -gt 0 ]; then
+  for i in $(seq 1 ${VISION_WAIT_S:-120}); do
+    VS=$(curl -s http://127.0.0.1:$PORT/health | python3 -c 'import json, sys; v = json.load(sys.stdin).get("vision") or {}; print(v.get("state", "?"), v.get("next_attempt_in_s", ""), (v.get("last_error") or "")[:160])' 2>/dev/null)
+    case "$VS" in ready*|retrying*|unsupported*) break;; esac; sleep 1
+  done
+  case "$VS" in
+    ready*) echo "run.sh: image input: ready";;
+    *) echo "run.sh: image input: NOT READY (vision ${VS:-unknown}); the front end retries the tower by itself: GET /health";;
+  esac
+fi

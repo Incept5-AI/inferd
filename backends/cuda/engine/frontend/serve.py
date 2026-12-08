@@ -155,33 +155,172 @@ PROFILE = profiles.select(args.model)
 _OWN_SPLIT = bool(PROFILE) and getattr(PROFILE, "own_split", True)  # GLM's profile renders only (profiles/glm.py)
 
 
-_vision_init = threading.Lock()
+# The tower's state (0.7.4): a failed load is retried with back-off (10, 30, 60, 120, 240 s, then every VISION_RETRY_S,
+# default 300) and logged each time; GET /health reports it ("vision"); an image request meanwhile gets HTTP 503 saying
+# when the next attempt is, with Retry-After. Before every attempt the tower's memory is made free (_make_room): on a
+# DGX Spark (unified memory) a CUDA allocation fails with "out of memory" while the kernel still holds the memory as
+# clean page cache (the checkpoint just read by inferd), and does not reclaim it for the GPU; an ordinary allocation
+# does make it reclaim. Measured 8 Dec 2026: the default Qwen4 FP8 start left MemFree ~1 GiB with ~18 GiB MemAvailable,
+# and the tower's load failed on 7 of 9 such starts.
+_VISION_BACKOFF = (10, 30, 60, 120, 240)
 
 
-_vision_err = None  # (time, message) of the last failed tower load: image requests fail fast for VISION_RETRY_S
+class _Tower:
+    def __init__(self):
+        self.lock = threading.Lock()  # one load attempt at a time
+        self.state = "off"   # off (loads on the first image request), loading, ready, retrying, unsupported
+        self.attempts = 0    # failed attempts since the last success
+        self.error = None    # the last failure, as logged
+        self.next_at = None  # wall time of the next attempt (retrying)
+        self.since = time.time()
 
+    def cap(self):
+        return float(os.environ.get("VISION_RETRY_S") or 300)
 
-def vision():
-    global _vision, _vision_err
-    with _vision_init:
-        if _vision is not None:
-            return _vision
-        retry = float(os.environ.get("VISION_RETRY_S") or 300)
-        if _vision_err and time.time() - _vision_err[0] < retry:
-            raise ApiError(503, f"image input unavailable: {_vision_err[1]}", "vision_unavailable")
+    def delay(self):  # seconds before the next attempt, after self.attempts failures
+        k = self.attempts - 1
+        return min(self.cap(), _VISION_BACKOFF[k] if k < len(_VISION_BACKOFF) else self.cap())
+
+    def view(self):
+        v = {"state": self.state, "failed_attempts": self.attempts}
+        if self.error:
+            v["last_error"] = self.error
+        if self.state == "retrying" and self.next_at:
+            v["next_attempt_in_s"] = max(0, round(self.next_at - time.time()))
+        torch = sys.modules.get("torch")  # the tower's CUDA memory in this process (torch's allocator)
+        if torch is not None and self.state == "ready":
+            with contextlib.suppress(Exception):
+                c = torch.cuda
+                v["gpu_gib"] = {"allocated": round(c.memory_allocated() / 2 ** 30, 3),
+                                "reserved": round(c.memory_reserved() / 2 ** 30, 3),
+                                "peak_reserved": round(c.max_memory_reserved() / 2 ** 30, 3)}
+        return v
+
+    def unavailable(self):  # the 503 an image request gets while the tower is not ready
+        if self.state in ("off", "loading"):
+            return ApiError(503, "image input not ready yet: the vision tower is loading"
+                            + (f" (attempt {self.attempts + 1})" if self.attempts else "") + "; retry shortly",
+                            "vision_unavailable", retry_after=5)
+        wait = max(1, math.ceil((self.next_at or time.time()) - time.time()))
+        return ApiError(503, f"image input unavailable: {self.error}; the next load attempt is in {wait} s "
+                             f"(attempt {self.attempts + 1}); text requests are unaffected", "vision_unavailable",
+                        retry_after=wait)
+
+    def attempt(self):
+        """One load attempt (under self.lock). -> the Vision object, or raises ValueError (no tower: 400) / ApiError."""
+        global _vision
+        self.state = "loading"
         try:
-            return _load_vision()
+            _make_room()
+            v = _load_vision()
         except ValueError:
-            raise  # no tower in this checkpoint: the client's request cannot be served (400 below)
-        except Exception as e:  # out of GPU memory etc.: free what the attempt took, fail fast until the retry time
-            _vision_err = (time.time(), f"the vision tower could not be loaded ({type(e).__name__}: {str(e)[:160]})")
-            print(f"serve: {_vision_err[1]}", file=sys.stderr, flush=True)
+            self.state, self.error = "unsupported", None
+            raise
+        except Exception as e:  # out of GPU memory etc.: free what the attempt took, retry after the back-off
+            self.attempts += 1
+            self.error = f"the vision tower could not be loaded ({type(e).__name__}: {str(e)[:160]})"
+            self.state, self.next_at = "retrying", time.time() + self.delay()
+            print(f"serve: vision tower load attempt {self.attempts} failed ({type(e).__name__}: {str(e)[:160]}); "
+                  f"next attempt in {self.delay():.0f} s (at {time.strftime('%H:%M:%SZ', time.gmtime(self.next_at))}); "
+                  "image requests answer 503 until then, text is unaffected", file=sys.stderr, flush=True)
+            import traceback
+            tb = traceback.extract_tb(e.__traceback__)[-3:]  # where it failed: for the operator, not the client
+            print("serve: vision: failed in " + " <- ".join(f"{os.path.basename(f.filename)}:{f.lineno} {f.name}"
+                                                           for f in reversed(tb)), file=sys.stderr, flush=True)
+            _vision = None
             try:
+                import gc
+                gc.collect()
                 import torch
                 torch.cuda.empty_cache()
             except Exception:
                 pass
-            raise ApiError(503, f"image input unavailable: {_vision_err[1]}", "vision_unavailable") from None
+            raise self.unavailable() from None
+        if self.attempts:
+            print(f"serve: vision tower loaded after {self.attempts} failed attempt(s)", file=sys.stderr, flush=True)
+        self.state, self.attempts, self.error, self.next_at = "ready", 0, None, None
+        return v
+
+    def loop(self):
+        """VISION=1: load at start, and keep retrying with back-off until it loads (or the checkpoint has no tower)."""
+        while _vision is None and self.state != "unsupported":
+            if self.next_at and time.time() < self.next_at:
+                time.sleep(min(1.0, self.next_at - time.time()))
+                continue
+            with self.lock:
+                try:
+                    self.attempt()
+                except ValueError as e:
+                    print(f"serve: vision tower not loaded: {e}", file=sys.stderr, flush=True)
+                    return
+                except ApiError:
+                    pass
+
+
+TOWER = _Tower()
+
+
+def vision():
+    """The tower for an image request: loaded, or an ApiError 503 that says when the next attempt is."""
+    if _vision is not None:
+        return _vision
+    if TOWER.state == "unsupported":
+        raise ValueError("this checkpoint has no vision tower; images are not supported")
+    if os.environ.get("VISION") == "1":  # the start-up loop owns the attempts; a request during one waits for it
+        if TOWER.state in ("off", "loading") and TOWER.lock.acquire(timeout=180):
+            TOWER.lock.release()
+        if _vision is not None:
+            return _vision
+        if TOWER.state == "unsupported":
+            raise ValueError("this checkpoint has no vision tower; images are not supported")
+        raise TOWER.unavailable()
+    with TOWER.lock:  # VISION unset: the first image request loads it; after a failure, the first one past the back-off
+        if _vision is not None:
+            return _vision
+        if TOWER.state == "retrying" and time.time() < TOWER.next_at:
+            raise TOWER.unavailable()
+        return TOWER.attempt()
+
+
+def _meminfo():
+    out = {}
+    with open("/proc/meminfo") as f:
+        for ln in f:
+            k, v = ln.split(":", 1)
+            out[k] = int(v.split()[0]) << 10
+    return out
+
+
+def _make_room():
+    """Before a tower load: if MemFree is under VISION_FREE_GIB (default 4) and MemAvailable can cover it, touch that
+    much ordinary memory so the kernel turns clean page cache into free memory the GPU allocation can use, then let it
+    go. VISION_FREE_GIB=0 turns this off. Never takes more than MemAvailable less 4 GiB; never fatal."""
+    try:
+        need = float(os.environ.get("VISION_FREE_GIB") or 4) * 2 ** 30
+        if need <= 0:
+            return
+        mi = _meminfo()
+        free, avail = mi.get("MemFree", 0), mi.get("MemAvailable", 0)
+        if free >= need:
+            return
+        n = int(min(need - free + (1 << 30), avail - (4 << 30), 16 << 30))
+        if n <= 0:
+            print(f"serve: vision: MemFree {free / 2**30:.1f} GiB, MemAvailable {avail / 2**30:.1f} GiB: no room to "
+                  "reclaim for the tower", file=sys.stderr, flush=True)
+            return
+        import mmap
+        chunk, z = 64 << 20, b"\x01" * (64 << 20)
+        m = mmap.mmap(-1, n)
+        try:
+            for i in range(0, n - chunk + 1, chunk):
+                m[i:i + chunk] = z
+        finally:
+            m.close()
+        print(f"serve: vision: MemFree was {free / 2**30:.1f} GiB (MemAvailable {avail / 2**30:.1f}): reclaimed "
+              f"{n / 2**30:.1f} GiB of page cache for the tower; MemFree now {_meminfo().get('MemFree', 0) / 2**30:.1f}",
+              file=sys.stderr, flush=True)
+    except Exception as e:  # /proc missing (not Linux) etc.: load as before
+        print(f"serve: vision: room check skipped ({type(e).__name__}: {e})", file=sys.stderr, flush=True)
 
 
 def _load_vision():
@@ -399,15 +538,8 @@ class Guard:
 async def startup():
     await engine.connect()
     asyncio.create_task(_expire_loop())
-    if os.environ.get("VISION") == "1":  # load + warm the vision tower now, not on the first image request
-        threading.Thread(target=lambda: _safe(vision), daemon=True).start()
-
-
-def _safe(fn):
-    try:
-        fn()
-    except Exception as e:  # image requests then fail with this error; text is unaffected
-        print(f"serve: vision tower not loaded: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
+    if os.environ.get("VISION") == "1":  # load + warm the vision tower now (retrying with back-off), not on the first image request
+        threading.Thread(target=TOWER.loop, daemon=True).start()
 
 
 @app.exception_handler(Exception)
@@ -443,8 +575,8 @@ async def tokenize(request: Request):
 @app.get("/health")
 async def health():
     if not engine.alive:
-        return JSONResponse({"ok": False, "error": "engine disconnected"}, status_code=503)
-    return {"ok": True}
+        return JSONResponse({"ok": False, "error": "engine disconnected", "vision": TOWER.view()}, status_code=503)
+    return {"ok": True, "vision": TOWER.view()}  # vision.state: off / loading / ready / retrying / unsupported
 
 
 # Tool calls, Qwen3.x markup (the chat template's own format):
