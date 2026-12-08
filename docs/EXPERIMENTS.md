@@ -541,7 +541,8 @@ drafter was run (by the code any target whose step can exceed the ring has it, a
 prompt is longer than the ring); no many-agent benchmark.
 
 **DFlash2 on a Qwen4 target: drafted verify rows kept the host's n-gram ids (found 2026-12-06)** *(found while
-comparing 0.7.1's Qwen4 drafter with the MTP head)*.
+comparing 0.7.1's Qwen4 drafter with the MTP head; reported first by Helder Feixas in pull request #31, whose write-up
+and measurements these are)*.
 Symptom: with a DFlash2 drafter on Qwen4-35B-A3B (`--draft q4-dflash`, `DRAFT=`), greedy output leaves plain decoding
 early and keeps committing tokens plain decoding would not pick. 0.7.1 recorded near-tie divergences at blocks of 8 and
 12 rows and a token below the model's top 20 at 16 rows, and capped drafted Qwen4 blocks at 8 rows. On a long code
@@ -566,9 +567,9 @@ GPU afterwards (their host tokens are placeholders), so the ids have to be hashe
 does that (`MtpHeadDrafter::ids_fix`, kernel `ple_ids_gpu`); the DFlash2 path did not, in the scheduler or in
 `spec_test`. Every drafted row was scored with the n-gram embedding of a placeholder context, and an accepted row left
 KV and GDN state computed from it. Context-copy chains are host tokens and the MTP head recomputes the ids, so neither
-was affected. Fix: `Qwen35::fix_draft_ids` (the same kernel, behind `spec::TargetTaps`), called through
-`BlockDrafter::fix_ids` after `encode_block` in the same pass, by the scheduler and by `spec_test`; nothing happens for
-targets without the embedding or on tree steps (Qwen4 has no token-tree verify). Acceptance on the prompt above is 3.65
+was affected. Fix as proposed in the pull request: `Qwen35::fix_draft_ids` (the same kernel, behind
+`spec::TargetTaps`), called through `BlockDrafter::fix_ids` after `encode_block` in the same pass, by the scheduler and
+by `spec_test`; nothing happens for targets without the embedding or on tree steps (Qwen4 has no token-tree verify). Acceptance on the prompt above is 3.65
 tokens per cycle with the fix (3.92 before, with the wrong tokens counted), and 3.99 / 4.03 at 12 / 16 rows.
 
 Served (`MTP=0 DRAFT=<drafter>`, 262k context, greedy, thinking off, 1,500 tokens on a short code prompt and a short
@@ -591,6 +592,17 @@ and the MTP path, which had the recompute, was the one checked on Qwen4. Not don
 are (the 12- and 16-row rows above are one prompt on one pack); no GGUF pack was run (0.7.1's finding was on
 UD-IQ4_XS), nor an M5 Pro or M6; and the many-agent benchmark was not repeated, so 0.7.1's `--draft q4-dflash` agent
 figures were measured on the old path.
+
+*What is in the tree.* The same fix was written independently later that day and shipped in 0.7.2 (6553003):
+`Qwen35::ple_ids_fix`, called through `Model::drafts_written` after the drafter's pass. When the pull request was
+merged, that code was kept and the pull request's `fix_draft_ids` / `fix_ids` were not added, since both run the same
+kernel on the same rows with the same two history tokens. The switches in the tables above are the pull request's
+own and exist only on its branch: on `main`, `PLE_IDS_STALE=1` is its `SKIP_FIX_IDS=1`, and `Q4_BLOCK_CAP=12` / `16`
+(with `DRAFT_BLOCK` to match) is its `Q4_WIDE=1`. Two differences, neither reachable on the path measured above:
+0.7.2 keeps two history buffers and alternates them (the previous step may still be reading the other), and it treats
+the n-gram table on the SSD (`PLE_SSD`) separately, because rows gathered on the host cannot be corrected by a GPU
+recompute. The tables are the author's measurements on his branch; the tool that produced them,
+`gate/refs/commit_check.py`, came in with the merge.
 
 ### Reuse vision embeddings across chat turns (2026-11-26, updated 2026-11-27)
 

@@ -205,7 +205,7 @@ continuations, so a wrong token further on is never compared. `python gate/refs/
 position's top token it sits. Plain decoding of its own output scores 0 on nearly every token, and a verify path that
 only rounds differently stays within a fraction of a logit. A row scored on wrong inputs shows as tokens several
 logits down: the Qwen4 n-gram ids fault of 2026-12-06 was 59 of 808 tokens more than 0.75 below the top token, worst
-10.5, where the fixed path has none (EXPERIMENTS §12). It exits 1 when a token is further down than `--max-gap`
+10.5, where the fixed path has none (EXPERIMENTS §12; `PLE_IDS_STALE=1` brings the fault back for a comparison). It exits 1 when a token is further down than `--max-gap`
 (default 0.75), takes `--rows 0` to score the plain row as a control and `--trace <SPEC_TRACE file>` to name the
 cycle and row of each failing token, and needs about 1 MB of disk per token on a 248k vocabulary while it runs. Use
 a long prompt (see the first trap below): on short chat prompts few drafts are accepted and there is little to score.

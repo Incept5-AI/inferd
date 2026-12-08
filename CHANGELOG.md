@@ -13,11 +13,21 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 
 ## [Unreleased]
 
+### Added
+- `backends/metal/gate/refs/commit_check.py` (from pull request #31, by Helder Feixas): scores every committed token of a
+  `spec_test` speculative run against single-row plain decoding of the same text, where `tie_check.py` looks only at
+  the first divergence (docs/TESTING.md §2.2). It ships in the release tarball with the other gate tools.
+
 ### Fixed
 - `run.sh start`: a GLM-5.3 checkpoint (`model_type` only under `text_config`) and a text-only small Qwen3.5 config
   (`hidden_size` at the top level) could start instead of being refused with the pointer to v0.7.2 on a macOS whose
   `plutil` answers a missing key differently from macOS 27's (seen on macOS 15). The config is now read one key at a
   time, and a value counts only when `plutil` found it.
+- Credit owed in the 0.7.2 notes: the Qwen4 DFlash2 n-gram ids fault fixed there ("verify rows 2-8 used n-gram (PLE)
+  ids hashed from placeholder tokens") was found and reported first by Helder Feixas (@hfeixas) in pull request #31,
+  with the cause, a fix and per-token evidence. His pull request is merged: the engine keeps 0.7.2's equivalent code
+  (both fixes run the same kernel on the same rows) and gains his `commit_check.py`; his write-up is
+  docs/EXPERIMENTS.md §12.
 
 ## [0.7.3] - 2026-12-07
 
