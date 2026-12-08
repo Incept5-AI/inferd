@@ -495,6 +495,8 @@ void DsModel::load(const std::string& dir, const std::string& rel, const std::st
   CK(cudaMallocHost(&h_tab, tab_ints * 4));
   d_tab2 = dalloc<int>(tab_ints);
   CK(cudaMallocHost(&h_tab2, tab_ints * 4));
+  d_imgf = dalloc<int>((size_t)2 * R);  // image-row flags (ds-vision): the step's rows, the rows after the cone
+  CK(cudaMallocHost(&h_imgf, (size_t)2 * R * 4));
   hs = dalloc<bf16>((size_t)R * HC * D);
   x = dalloc<bf16>((size_t)R * D);
   xn = dalloc<bf16>((size_t)max_logits * D);
@@ -626,6 +628,11 @@ void DsModel::load_layer(int l) {
   }
   y.gate_w = up_plain<half>(P + "ffn.gate.weight", "F16", al);
   y.gate_b = up_f32(P + "ffn.gate.bias", al);
+  if (has(P + "ffn.gate.bias_vl")) {  // image rows select experts with this bias (weights stay unbiased)
+    const DsTensor &tb = T(P + "ffn.gate.bias"), &tv = T(P + "ffn.gate.bias_vl");
+    if (tv.dtype != tb.dtype || tv.bytes != tb.bytes) DIE("%sffn.gate.bias_vl: %s, %zu bytes; gate.bias %s, %zu", P.c_str(), tv.dtype.c_str(), tv.bytes, tb.dtype.c_str(), tb.bytes);
+    y.gate_bvl = up_f32(P + "ffn.gate.bias_vl", al);
+  }
   const Split ns = world > 1 ? NCOL : WHOLE, ks = world > 1 ? KROW : WHOLE;
   y.s_w1 = up_x3(P + "ffn.shared_experts.w1", ns, rank * Il, Il, al);
   y.s_w3 = up_x3(P + "ffn.shared_experts.w3", ns, rank * Il, Il, al);
@@ -797,6 +804,17 @@ void DsModel::follow() {
       memcpy(&h_block_table[(size_t)h.seq_slot[s] * max_pages], p, (size_t)npg * 4);
       p += npg;
     }
+    h.emb.clear();  // ds-vision: image rows from rank 0 (see forward)
+    const int nruns = *p++;
+    size_t nimg = 0;
+    for (int i = 0; i < nruns; i++) nimg += p[2 * i + 1];
+    emb_rx.resize(nimg * D);
+    for (int i = 0, o = 0; i < nruns; i++) {
+      const int row = *p++, n = *p++;
+      xfer(ctl, emb_rx.data() + (size_t)o * D, (size_t)n * D * 2, false);
+      h.emb.push_back({row, n, emb_rx.data() + (size_t)o * D});
+      o += n;
+    }
     forward_local(h);
   }
 }
@@ -813,7 +831,12 @@ int DsModel::forward(const StepHost& h) {
       b.push_back(npg);
       b.insert(b.end(), bt, bt + npg);
     }
+    // ds-vision: the step's image rows (runs of row, count), then their bf16 data right after the message. A step
+    // without image rows sends one 0 here and nothing after it.
+    b.push_back((int)h.emb.size());
+    for (const EmbRun& e : h.emb) b.push_back(e.row), b.push_back(e.n);
     ctl_send(CTL_STEP, b);
+    for (const EmbRun& e : h.emb) xfer(ctl, (void*)e.src, (size_t)e.n * D * 2, true);
   }
   // DS_STEPLOG=<file> (rank 0): one line per forward, "unix_time ms rows seqs", to line slow steps up with system logs
   static FILE* slog = getenv("DS_STEPLOG") && rank == 0 ? fopen(getenv("DS_STEPLOG"), "a") : nullptr;
@@ -1133,7 +1156,18 @@ void DsModel::set_step(const StepHost& h) {
     memcpy(p, v.data(), v.size() * 4);
     p += n, dp += n;
   };
-  put(d_tok, h.tokens, rows_cap);
+  img_step = false;
+  for (int t : h.tokens) img_step |= t >= VOC;
+  if (img_step) {  // ds-vision: image rows read embedding row 0 (overwritten by their own rows after ds_embed)
+    if (h.emb.empty()) DIE("image rows without embeddings");
+    tok_clean.assign(h.tokens.begin(), h.tokens.end());
+    std::vector<int> f(M, 0);
+    for (int r = 0; r < M; r++)
+      if (tok_clean[r] >= VOC) tok_clean[r] = 0, f[r] = 1;
+    imgf0 = f;
+    img_flags(0, f);
+  }
+  put(d_tok, img_step ? tok_clean : h.tokens, rows_cap);
   put(d_rpos, h.row_pos, rows_cap);
   put(d_rseq, h.row_seq, rows_cap);
   put(d_lat2, lat2, rows_cap);
@@ -1170,8 +1204,13 @@ void DsModel::engram_gather(const StepHost& h) {
   for (int s = 0; s < S; s++) {
     const int slot = h.seq_slot[s], r0 = h.seq_row0[s], r1 = h.seq_row0[s + 1], ctx0 = h.seq_ctx0[s];
     std::vector<int>& hist = eng_hist[slot];  // compressed ids at ctx0-1, ctx0-2, ctx0-3 (as many as exist)
+    // ds-vision: an image-span row (id >= VOC) is a dead source (-1, also in the 3-position history): it blocks its
+    // shift and every higher one, as a position before 0 does (mlx_vlm 0.7.8 NgramHashState.DEAD)
     auto cid_at = [&](int pos) -> int {  // compressed id at absolute position pos (pos >= max(0, ctx0 - 3))
-      if (pos >= ctx0) return tmap[h.tokens[r0 + pos - ctx0]];
+      if (pos >= ctx0) {
+        const int t = h.tokens[r0 + pos - ctx0];
+        return t >= VOC ? -1 : tmap[t];
+      }
       return hist[ctx0 - 1 - pos];
     };
     for (int r = r0; r < r1; r++) {
@@ -1180,7 +1219,9 @@ void DsModel::engram_gather(const StepHost& h) {
       bool blocked = false;
       for (int k = 0; k < 4; k++) {
         blocked = blocked || pos < k;
-        tok[k] = blocked ? pad_cid : cid_at(pos - k);
+        const int c = blocked ? 0 : cid_at(pos - k);
+        blocked = blocked || c < 0;
+        tok[k] = blocked ? pad_cid : c;
       }
       for (int li = 0; li < 2; li++) {
         uint8_t* out = h_erows + ((size_t)li * max_rows + r) * rb;
@@ -1345,6 +1386,14 @@ int DsModel::cone_compact(const StepHost& h, const std::vector<int>& kc, const s
   return M2;
 }
 
+void DsModel::img_flags(int slot_, const std::vector<int>& f) {
+  if ((int)f.size() > rows_cap) DIE("ds-vision: %zu image flags > %d rows", f.size(), rows_cap);
+  img_slot = slot_;
+  int* hp = h_imgf + (size_t)slot_ * rows_cap;
+  memcpy(hp, f.data(), f.size() * 4);
+  CK(cudaMemcpyAsync(d_imgf + (size_t)slot_ * rows_cap, hp, f.size() * 4, cudaMemcpyHostToDevice, st));
+}
+
 int DsModel::forward_local(const StepHost& h) {
   set_step(h);
   CK(cudaStreamSynchronize(st));  // h_tab / h_erows are reused: the previous step's copies are done
@@ -1393,8 +1442,14 @@ int DsModel::forward_local(const StepHost& h) {
   bool use_graph = graph_on && !stream && !cone_step && run_layers == NL && dump_layers.empty() && !mtp && M == S &&
                    M <= graph_rows && NLG == M && !n_vt;
   for (int s = 0; use_graph && s < S; s++) use_graph = !h.seq_spec[s] && !h.seq_npend[s];
+  use_graph = use_graph && !img_step;
   auto issue = [&]() -> int {
   ds_embed(d_tok, embed, hs, M, st);
+  if (img_step)  // ds-vision: image rows take their own row in all HC streams (pageable host memory, ordered on st)
+    for (const EmbRun& e : h.emb)
+      for (int s = 0; s < HC; s++)
+        CK(cudaMemcpy2DAsync(hs + ((size_t)e.row * HC + s) * D, (size_t)HC * D * 2, e.src, (size_t)D * 2, (size_t)D * 2,
+                             e.n, cudaMemcpyHostToDevice, st));
   for (int l = 0; l < run_layers; l++) {
     if (stream) load_layer(l);
     DsLayer& y = L[l];
@@ -1403,12 +1458,32 @@ int DsModel::forward_local(const StepHost& h) {
       engram_upload(li);
       ds_eng_dequant(d_erows + (size_t)li * max_rows * ENG_COLS * (ENG_DIM + 8), eemb, M, st);
       lin(eemb, false, ENG_K, M, y.g_wkv, ekv, false, (HC + 1) * D);
+      if (img_step) {  // ds-vision: image rows get a zero value row, so the gate adds nothing (mlx_vlm: gate 0)
+        if (l >= cone_mid && cone_mid > 0) DIE("ds-vision: an Engram layer after the cone midpoint");
+        for (int r = 0; r < M;) {
+          if (!imgf0[r]) { r++; continue; }
+          int n = 1;
+          while (r + n < M && imgf0[r + n]) n++;
+          CK(cudaMemset2DAsync(ekv + ((size_t)r * (HC + 1) + HC) * D, (size_t)(HC + 1) * D * 2, 0, (size_t)D * 2, n, st));
+          r += n;
+        }
+      }
       ds_eng_gate(hs, ekv, y.g_qk, M, st);
     }
     if (cone_step && l == cone_mid) {  // exact cone: compress every row, then keep each sequence's cone
       ds_hc(hs, M, y.hc_fn[0], y.hc_scale[0], y.hc_base[0], mixF, y.attn_norm, x, mixA, st, hc_tmp);
       attn_compress(l);
       cone_compact(h, kc, nt, mixF);
+      if (img_step) {  // ds-vision: the kept rows' image flags (tail rows come from skipped chunks: never image rows)
+        std::vector<int> f;
+        for (int s = 0; s < S; s++) {
+          const int r0 = h.seq_row0[s], T = h.seq_row0[s + 1] - r0;
+          for (int i = 0; i < nt[s]; i++) f.push_back(0);
+          for (int i = 0; i < kc[s]; i++) f.push_back(imgf0[r0 + T - kc[s] + i]);
+        }
+        if ((int)f.size() != M) DIE("ds-vision: %zu flags for %d rows after the cone", f.size(), M);
+        img_flags(1, f);
+      }
       skip_comp = true;
       if (!M) {  // every sequence skipped the decoder half
         skip_comp = false;
@@ -1738,7 +1813,10 @@ void DsModel::moe(int l) {
   float* pw = wts + (size_t)rows_cap * TOPK;
   int* pos_of = sel + (size_t)rows_cap * TOPK;
   ds_gemv_f16(x, D, y.gate_w, rlog, M, NE, D, st);
-  ds_route(rlog, y.gate_b, sel, rw, M, st);
+  if (img_step && y.gate_bvl)  // ds-vision: image rows select with bias_vl; text-only steps run ds_route as before
+    ds_route_vl(rlog, y.gate_b, y.gate_bvl, d_imgf + (size_t)img_slot * rows_cap, sel, rw, M, st);
+  else
+    ds_route(rlog, y.gate_b, sel, rw, M, st);
   ds_moe_group(sel, rw, M, cnt, offs, pair_row, pair_e, pw, pos_of, jobs, njobs, st);
   // shared expert -> ffn (fp32; rounded to bf16 like the reference when nothing is split)
   if (!(fuse_small && lin_dual(x, D, M, y.s_w1, y.s_w3, g, u, Il))) {  // DS_FUSE_SMALL: one launch for both

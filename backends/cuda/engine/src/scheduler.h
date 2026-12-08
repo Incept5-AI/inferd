@@ -141,7 +141,7 @@ class Scheduler {
   static constexpr int kLogitsLd = ink::VPAD, kVocab = ink::VU, kHid = ink::D;
 #elif defined(DS)
   static constexpr bool kLogitsF32 = true;
-  static constexpr int kLogitsLd = ds::VOC, kVocab = ds::VOC, kHid = 0;  // no image input
+  static constexpr int kLogitsLd = ds::VOC, kVocab = ds::VOC, kHid = ds::D;  // image rows: ds-vision (8 Dec)
 #else
   static constexpr bool kLogitsF32 = false;
   static constexpr int kLogitsLd = VOCAB, kVocab = VOCAB, kHid = HID;
@@ -361,6 +361,17 @@ class Scheduler {
           n = std::min(n, sp - r->prefilled);
           break;
         }
+#ifdef DS
+      // ds-vision: an image span (a run of ids >= vocab) is prefilled in one chunk when it fits: a chunk that would end
+      // inside a span which starts after the chunk's first row ends before that span instead. Text-only prompts and
+      // spans longer than a chunk are unchanged.
+      if (!r->img_idx.empty() && r->prefilled + n < P && r->prompt[r->prefilled + n - 1] >= kVocab &&
+          r->prompt[r->prefilled + n] >= kVocab) {
+        int s0 = r->prefilled + n - 1;
+        while (s0 > r->prefilled && r->prompt[s0 - 1] >= kVocab) s0--;
+        if (s0 > r->prefilled) n = s0 - r->prefilled;
+      }
+#endif
       int pend = 1;
 #ifdef DS
       // DS_CONE: a chunk may skip the decoder half when the next point that needs the full state (the prompt's end,
@@ -374,6 +385,9 @@ class Scheduler {
             break;
           }
         pend = need_at - (r->prefilled + n) < m.cone_rows ? 1 : 0;
+        // ds-vision: a chunk with image rows runs the decoder half (its rows never go to a tail ring)
+        if (!pend && !r->img_idx.empty())
+          for (int i = r->prefilled; i < r->prefilled + n && !pend; i++) pend = r->prompt[i] >= kVocab;
         int after = 0;
         for (int s = 0; s < (int)hs.seq_slot.size(); s++)
           after += m.cone_after(hs.seq_slot[s], hs.seq_ctx0[s], hs.seq_row0[s + 1] - hs.seq_row0[s], hs.seq_pend[s]);

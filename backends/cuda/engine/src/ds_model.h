@@ -59,6 +59,7 @@ struct DsLayer {
   half* i_wp = nullptr;  // weights_proj [32][D]
   half* gate_w = nullptr;
   float* gate_b = nullptr;
+  float* gate_bvl = nullptr;  // ffn.gate.bias_vl: the selection bias of image-span rows (null: the checkpoint has none)
   X3W e_w1, e_w3, e_w2;  // routed experts, E = 384, local intermediate slice
   X3W s_w1, s_w3, s_w2;  // shared expert, local slice
   X3W g_wkv;             // Engram wkv (6144 -> 25600)
@@ -281,6 +282,17 @@ class DsModel {
   float* part2 = nullptr;
   size_t part2_elems = 0;
   int max_keys = 0;  // longest index-key row (max_ctx)
+  // Image input (ds-vision, 8 Dec): prompt ids >= VOC are image-span rows (content keys). Their input row comes from
+  // StepHost::emb in all HC streams, the MoE selection uses gate_bvl, the Engram value is zeroed and the n-gram hash
+  // treats them as dead sources (mlx_vlm 0.7.8 deepseek_v41). img_step: this step has image rows; h_imgf / d_imgf:
+  // per-row flags of the step's row set (slot 0) and of the rows kept after the DS_CONE compaction (slot 1).
+  bool img_step = false;
+  int img_slot = 0;
+  int *h_imgf = nullptr, *d_imgf = nullptr;
+  std::vector<int> imgf0;              // slot 0 flags (host)
+  std::vector<uint16_t> emb_rx;        // rank > 0: the step's image rows received from rank 0
+  std::vector<int> tok_clean;          // image steps: the token ids with image rows mapped to 0 (embedding row)
+  void img_flags(int slot_, const std::vector<int>& f);
   void set_step(const StepHost& h);
   void attention(int l);
   void moe(int l);

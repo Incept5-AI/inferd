@@ -64,6 +64,9 @@ void ds_attn(const bf16* q, const bf16* kvw, const bf16* ring_l, const bf16* poo
 void ds_ring_store(const bf16* kvw, bf16* ring_l, const DsRows& r, int M, cudaStream_t st);
 // MoE routing: rlog [M][384] -> sel [M][6], wts [M][6] (sqrt softplus, bias selects, normalised x 1.5)
 void ds_route(const float* rlog, const float* bias, int* sel, float* wts, int M, cudaStream_t st);
+// ds-vision: ds_route with bias_vl on the rows whose flag vlf[row] is set (image-span rows)
+void ds_route_vl(const float* rlog, const float* bias, const float* bias_vl, const int* vlf, int* sel, float* wts, int M,
+                 cudaStream_t st);
 // Expert grouping: pairs (row, slot) sorted by expert: pair_row / pair_e / pair_w [P], pos_of [M*6] = pair index,
 // jobs (X3Job {e, first pair, count}) for experts with pairs, njobs. cnt / offs scratch [384].
 struct X3Job;

@@ -1280,9 +1280,13 @@ __global__ void k_ring_store(const bf16* kvw, bf16* ring_l, DsRows r, int M) {
 }
 
 // ---------------------------------------------------------------- MoE
-__global__ void k_route(const float* rlog, const float* bias, int* sel, float* wts, int M) {
+// VL (ds-vision): image rows (vlf[row]) select with bias_vl; k_route<false> is the text kernel, unchanged.
+template <bool VL>
+__global__ void k_route(const float* rlog, const float* bias_t, int* sel, float* wts, int M, const float* bias_vl = nullptr,
+                        const int* vlf = nullptr) {
   const int row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, lane = threadIdx.x & 31;
   if (row >= M) return;
+  const float* bias = VL && vlf[row] ? bias_vl : bias_t;
   constexpr int PL = NE / 32;  // 12
   float sv[PL], key[PL];
 #pragma unroll
@@ -1634,7 +1638,11 @@ void ds_ring_store(const bf16* kvw, bf16* ring_l, const DsRows& r, int M, cudaSt
   if (M) k_ring_store<<<nb((long)M * HD / 8, 256), 256, 0, st>>>(kvw, ring_l, r, M);
 }
 void ds_route(const float* rlog, const float* bias, int* sel, float* wts, int M, cudaStream_t st) {
-  if (M) k_route<<<nb((long)M * 32, 256), 256, 0, st>>>(rlog, bias, sel, wts, M);
+  if (M) k_route<false><<<nb((long)M * 32, 256), 256, 0, st>>>(rlog, bias, sel, wts, M);
+}
+void ds_route_vl(const float* rlog, const float* bias, const float* bias_vl, const int* vlf, int* sel, float* wts, int M,
+                 cudaStream_t st) {
+  if (M) k_route<true><<<nb((long)M * 32, 256), 256, 0, st>>>(rlog, bias, sel, wts, M, bias_vl, vlf);
 }
 void ds_moe_group(const int* sel, const float* wts, int M, int* cnt, int* offs, int* pair_row, int* pair_e,
                   float* pair_w, int* pos_of, X3Job* jobs, int* njobs, cudaStream_t st) {
