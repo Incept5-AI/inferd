@@ -343,9 +343,14 @@ def _cuda_context():
 def _load_vision():
     global _vision
     if _vision is None:
-        has = any(k.startswith(("vision_tower.", "model.visual.")) for f in glob.glob(f"{args.model}/*.index.json")
-                  for k in json.load(open(f))["weight_map"])
-        if not has:
+        keys = set()
+        for f in glob.glob(f"{args.model}/*.index.json"):
+            with open(f) as fh:
+                keys.update(json.load(fh)["weight_map"])
+        if not any(k.startswith(("vision_tower.", "model.visual.")) for k in keys):
+            if any(k.startswith(("vision.", "aligner.")) for k in keys):  # DeepSeek V4.1's tower (vision.*, aligner.*)
+                raise ValueError("image input is not supported for this model on the DGX Spark yet: the checkpoint has "
+                                 "a vision tower (DeepSeek V4.1), but this engine does not run it")
             raise ValueError("this checkpoint has no vision tower; images are not supported")
         if os.environ.get("VISION") != "1":  # inferd sized its KV pool without room for the tower (see run.sh)
             print("serve: loading the vision tower without VISION=1: inferd left no GPU room for it; on machines with "

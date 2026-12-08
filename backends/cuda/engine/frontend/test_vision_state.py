@@ -154,6 +154,18 @@ class TowerState(unittest.TestCase):
         finally:
             S._load_vision = orig
 
+    def test_deepseek_tower_is_named_not_denied(self):
+        reset(fails=0)
+        idx = os.path.join(S.args.model, "model.safetensors.index.json")
+        saved = open(idx).read()
+        json.dump({"weight_map": {"vision.blocks.0.attn.wqkv.weight": "a", "aligner.w1.weight": "a"}}, open(idx, "w"))
+        try:
+            with self.assertRaises(ValueError) as cm:
+                S.vision()
+            self.assertIn("has a vision tower (DeepSeek V4.1)", str(cm.exception))
+        finally:
+            open(idx, "w").write(saved)
+
     def test_lazy_load_without_vision_env(self):
         reset(fails=1)
         with self.assertRaises(S.ApiError) as cm:
