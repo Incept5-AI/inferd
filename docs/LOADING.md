@@ -37,8 +37,11 @@ Since 0.5.1, `run.sh start` serves a llama.cpp GGUF file directly:
   role and `reasoning_effort: high`. A GGUF made with llama.cpp's own converter carries the release's template unchanged.
   `--tokenizer <folder>` uses a Hugging Face folder's tokenizer, chat template and stop tokens instead (any folder with
   `tokenizer.json` and `tokenizer_config.json`, e.g. the MLX checkpoint's); its vocabulary must match the GGUF's.
-- **Text only:** an `mmproj` file is not read, so an image request gets HTTP 400; use the MLX or Hugging Face
-  checkpoint for images. The GGUF's MTP layer is not used.
+- **Images (Qwen4-35B-A3B only, since 0.6.3):** a Qwen4 GGUF serves images when the model's vision projector,
+  llama.cpp's `mmproj-*.gguf` (BF16 preferred, then F16, F32), is in the GGUF's folder or the folder above it (Unsloth's
+  repository layout); the start prints "images from mmproj-BF16.gguf". Without one, and for every other GGUF, the start
+  is text only and an image request gets HTTP 400; use the MLX or Hugging Face checkpoint for images there. The GGUF's
+  MTP layer is not used.
 - **Drafter:** a DFlash2 drafter (`--draft`) works with a GGUF start, with or without `--quant` (the drafter is
   never re-quantised; 0.5.0 failed to load it under `--quant`).
 - **Ollama:** Ollama keeps GGUFs as blobs without a `.gguf` name (`~/.ollama/models/blobs/sha256-...`). inferd

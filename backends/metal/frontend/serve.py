@@ -493,18 +493,94 @@ _vision_lock = threading.Lock()  # one image encode at a time (MLX in worker thr
 import structured  # response_format: JSON extraction, schema validation, retries (structured.py)
 
 
+# The tower's state (0.7.4): it loads on the first image request (MLX, in this process); a failed load is not retried
+# by every request but after a back-off (10, 30, 60, 120, 240 s, then every VISION_RETRY_S, default 300), each failure
+# logged; meanwhile an image request gets HTTP 503 that says when the next attempt is, with Retry-After. GET /health
+# reports the state and the tower's GPU memory ("vision").
+_VISION_BACKOFF = (10, 30, 60, 120, 240)
+
+
+class _Tower:
+    def __init__(self):
+        self.lock = threading.Lock()  # one load attempt at a time
+        self.state = "off"   # off (loads on the first image request), loading, ready, retrying, unsupported
+        self.attempts = 0    # failed attempts since the last success
+        self.error = None    # the last failure
+        self.next_at = None  # wall time from which the next image request may try again (retrying)
+
+    def cap(self):
+        return float(os.environ.get("VISION_RETRY_S") or 300)
+
+    def delay(self):  # seconds before the next attempt, after self.attempts failures
+        k = self.attempts - 1
+        return min(self.cap(), _VISION_BACKOFF[k] if k < len(_VISION_BACKOFF) else self.cap())
+
+    def view(self):
+        v = {"state": self.state, "failed_attempts": self.attempts}
+        if self.error:
+            v["last_error"] = self.error
+        if self.state == "retrying" and self.next_at:
+            v["next_attempt_in_s"] = max(0, round(self.next_at - time.time()))
+        mx = sys.modules.get("mlx.core")  # the tower's MLX memory in this process (imported only with the tower)
+        if mx is not None and self.state == "ready":
+            with contextlib.suppress(Exception):
+                g = lambda n: getattr(mx, n, None) or getattr(mx.metal, n)  # noqa: E731
+                v["gpu_gib"] = {"active": round(g("get_active_memory")() / 2 ** 30, 3),
+                                "peak": round(g("get_peak_memory")() / 2 ** 30, 3),
+                                "cache": round(g("get_cache_memory")() / 2 ** 30, 3)}
+        return v
+
+    def unavailable(self):  # the 503 an image request gets inside the back-off
+        wait = max(1, math.ceil((self.next_at or time.time()) - time.time()))
+        return ApiError(503, f"image input unavailable: {self.error}; the next load attempt is in {wait} s "
+                             f"(attempt {self.attempts + 1}); text requests are unaffected", "vision_unavailable",
+                        retry_after=wait)
+
+    def attempt(self):
+        """One load attempt (under self.lock) -> the tower; ValueError (400, and remembered) when this model has none."""
+        global _vision
+        self.state = "loading"
+        try:
+            if os.environ.get("VISION") != "1":  # inferd sized its KV pool without room for the tower (see run.sh)
+                print("serve: loading the vision tower with VISION=0: inferd left no GPU room for it; on machines with "
+                      "64 GiB or less, restart without VISION=0 (vision is on by default) before image work", file=sys.stderr, flush=True)
+            try:  # per model_type (vision.py): ValueError (400) when the family has no adapter
+                from vision import load_vision
+            except ImportError as e:  # MLX / mlx_vlm missing from this environment
+                raise ValueError(f"image and audio input are unavailable here ({str(e)[:120]})") from None
+            _vision = load_vision(args.model, encode=encode_cached)
+        except ValueError as e:
+            self.state, self.error = "unsupported", str(e)[:300]
+            raise
+        except Exception as e:  # out of GPU memory etc.: retry after the back-off, never on every request
+            self.attempts += 1
+            self.error = f"the vision tower could not be loaded ({type(e).__name__}: {str(e)[:160]})"
+            self.state, self.next_at = "retrying", time.time() + self.delay()
+            print(f"serve: vision tower load attempt {self.attempts} failed ({type(e).__name__}: {str(e)[:160]}); "
+                  f"image requests answer 503 for {self.delay():.0f} s, then the next one tries again; text is "
+                  "unaffected", file=sys.stderr, flush=True)
+            _vision = None
+            raise self.unavailable() from None
+        if self.attempts:
+            print(f"serve: vision tower loaded after {self.attempts} failed attempt(s)", file=sys.stderr, flush=True)
+        self.state, self.attempts, self.error, self.next_at = "ready", 0, None, None
+        return _vision
+
+
+TOWER = _Tower()
+
+
 def vision():
-    global _vision
-    if _vision is None:
-        if os.environ.get("VISION") != "1":  # inferd sized its KV pool without room for the tower (see run.sh)
-            print("serve: loading the vision tower with VISION=0: inferd left no GPU room for it; on machines with "
-                  "64 GiB or less, restart without VISION=0 (vision is on by default) before image work", file=sys.stderr, flush=True)
-        try:  # per model_type (vision.py): ValueError (400) when the family has no adapter
-            from vision import load_vision
-        except ImportError as e:  # MLX / mlx_vlm missing from this environment
-            raise ValueError(f"image and audio input are unavailable here ({str(e)[:120]})") from None
-        _vision = load_vision(args.model, encode=encode_cached)
-    return _vision
+    if _vision is not None:
+        return _vision
+    if TOWER.state == "unsupported":
+        raise ValueError(TOWER.error)
+    with TOWER.lock:
+        if _vision is not None:
+            return _vision
+        if TOWER.state == "retrying" and time.time() < TOWER.next_at:
+            raise TOWER.unavailable()
+        return TOWER.attempt()
 
 
 # Frames to the engine go to the transport as memoryviews (issue #13). macOS Unix sockets take ~8 KiB per send
@@ -826,8 +902,8 @@ async def model_card(name: str):
 @app.get("/health")
 async def health():
     if not engine.alive:
-        return JSONResponse({"ok": False, "error": "engine disconnected"}, status_code=503)
-    return {"ok": True}
+        return JSONResponse({"ok": False, "error": "engine disconnected", "vision": TOWER.view()}, status_code=503)
+    return {"ok": True, "vision": TOWER.view()}  # vision.state: off (loads on the first image) / loading / ready / retrying / unsupported
 
 
 @app.api_route("/ping", methods=["GET", "POST"])
@@ -1322,6 +1398,18 @@ def _template_messages(messages):
             m = {**m, "tool_calls": calls, "content": m.get("content") or ""}
         out.append(m)
     return out
+
+
+def _gpu_oom(done):
+    """An engine step that failed for GPU memory ("error: GPU step failed: ... Insufficient Memory ...")."""
+    d = str(done)
+    return d.startswith("error") and ("Insufficient Memory" in d or "OutOfMemory" in d or "out of memory" in d)
+
+
+def _gpu_oom_message(done):
+    return (f"{done} -- the GPU ran out of memory for this step (with images: the vision tower's working memory and the "
+            "engine's KV pool share the GPU budget); the request was not completed: retry, or start the server with "
+            "a smaller --kv / fewer --agents")
 
 
 def _has_images(messages):
@@ -3464,7 +3552,7 @@ async def complete(body, prompts=None):
                         await engine.cancel_quiet(rid)  # a stop string: end the engine's work, finish as "stop"
                         ev = dict(await _drain_done(q), done="stop", c=used)
                     elif str(ev["done"]).startswith("error") or ev["done"] == "cancelled":
-                        yield ("error", ev["done"])  # an engine failure is an error event, never a normal finish
+                        yield ("error", _gpu_oom_message(ev["done"]) if _gpu_oom(ev["done"]) else ev["done"])  # an engine failure is an error event, never a normal finish
                         return
                     # The engine's "c" is vLLM's completion_tokens (len(output.token_ids)): the EOS / stop_token_ids token
                     # that ended the reply counts though no token event carried it (its text is never shown), so the
@@ -3607,6 +3695,9 @@ async def complete(body, prompts=None):
         if str(ev["done"]).startswith("error"):
             if "overloaded" in ev["done"]:  # the engine's inbox is full (INFERD_INBOX_MIB): retryable, as the front end's own
                 return ApiError(503, ev["done"], "server_overloaded", retry_after=LIM.retry_after).response()
+            if _gpu_oom(ev["done"]):  # a GPU step ran out of memory (family E2): retryable, and say so
+                return ApiError(503, _gpu_oom_message(ev["done"]), "gpu_out_of_memory",
+                                retry_after=LIM.retry_after).response()
             code = 504 if ev.get("_timeout") else 503 if ("disconnected" in ev["done"] or "too slow" in ev["done"]) \
                 else 400 if ("too long" in ev["done"] or "max_context" in ev["done"] or "json_schema" in ev["done"]
                              or "bad request" in ev["done"] or "not supported" in ev["done"]) else 500

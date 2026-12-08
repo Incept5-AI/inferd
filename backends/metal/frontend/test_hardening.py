@@ -522,6 +522,27 @@ class SamplingFields(unittest.TestCase):
             r = run(main(why))
             self.assertEqual(r.status_code, 400, (why, r.text))
 
+    def test_gpu_oom_step_is_503_with_reason(self):  # 0.7.4, family E2: the client used to get a bare "error"
+        why = "error: GPU step failed: Insufficient Memory (00000008:kIOGPUCommandBufferCallbackErrorOutOfMemory)"
+
+        async def main(stream):
+            eng, fake = fresh()
+
+            async def handle(m):
+                fake.send({"id": m["id"], "done": why, "p": 0, "c": 0, "cached": 0})
+            fake.handle = handle
+            async with client() as c:
+                return await c.post("/v1/chat/completions", json={**CHAT, "stream": stream})
+        r = run(main(False))
+        self.assertEqual(r.status_code, 503, r.text)
+        self.assertEqual(r.json()["error"]["code"], "gpu_out_of_memory")
+        self.assertIn("Insufficient Memory", r.json()["error"]["message"])
+        self.assertIn("retry-after", {k.lower() for k in r.headers})
+        r = run(main(True))
+        err = [json.loads(ln[6:]) for ln in r.text.splitlines() if ln.startswith("data: {") and '"error"' in ln]
+        self.assertTrue(err and "Insufficient Memory" in err[0]["error"]["message"], r.text)
+        self.assertIn("ran out of memory", err[0]["error"]["message"])
+
     def test_return_token_ids(self):  # vLLM >= 0.10.2
         async def main(path, body):
             eng, fake = fresh()
@@ -1622,6 +1643,80 @@ class ListPaging(unittest.TestCase):
         self.assertEqual(([d["id"] for d in p1["data"]], p1["has_more"]), (ids[:4], True))
         self.assertEqual(([d["id"] for d in p2["data"]], p2["has_more"]), (ids[4:], False))
         self.assertEqual((empty["data"], empty["has_more"], empty["first_id"]), ([], False, None))
+
+
+# ------------------------------------------------------------------------------- 0.7.4: the vision tower's load state
+class VisionTower(unittest.TestCase):
+    """A failed tower load: 503 with Retry-After and the reason (not a 500), no new attempt inside the back-off, a
+    retry after it; GET /health reports the state."""
+    IMG = {"model": "m", "messages": [{"role": "user", "content": [
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}, {"type": "text", "text": "colour?"}]}]}
+
+    def setUp(self):
+        self.vis = sys.modules["vision"]
+        self.calls = [0]
+        self.fail = [1]
+
+        class Tower:
+            needs_render = False
+
+            def prepare(_self, msgs, tools=None, **kw):
+                return [1, 2, 3], b"", None, None
+
+        def load_vision(model, encode=None):
+            self.calls[0] += 1
+            if self.fail[0] > 0:
+                self.fail[0] -= 1
+                raise RuntimeError("[metal::malloc] Resource limit exceeded")
+            return Tower()
+        sys.modules["vision"] = types.SimpleNamespace(has_images=lambda m: True, load_vision=load_vision)
+        S._vision, S.TOWER = None, S._Tower()
+        self.backoff = S._VISION_BACKOFF
+
+    def tearDown(self):
+        sys.modules["vision"] = self.vis
+        S._vision, S.TOWER, S._VISION_BACKOFF = None, S._Tower(), self.backoff
+
+    def test_failed_load_is_503_with_reason_then_retried(self):
+        S._VISION_BACKOFF = (0.3,)
+
+        async def main():
+            eng, fake = fresh()
+            async with client() as c:
+                r1 = await c.post("/v1/chat/completions", json=self.IMG)
+                r2 = await c.post("/v1/chat/completions", json=self.IMG)  # inside the back-off: no new attempt
+                h = (await c.get("/health")).json()
+                return r1, r2, h
+        r1, r2, h = run(main())
+        self.assertEqual(r1.status_code, 503)
+        self.assertIn("Resource limit exceeded", r1.json()["error"]["message"])
+        self.assertIn("next load attempt", r1.json()["error"]["message"])
+        self.assertEqual(r1.json()["error"]["code"], "vision_unavailable")
+        self.assertTrue(int(r1.headers["retry-after"]) >= 1)
+        self.assertEqual(r2.status_code, 503)
+        self.assertEqual(self.calls[0], 1)
+        self.assertEqual(h["vision"]["state"], "retrying")
+        self.assertEqual(h["vision"]["failed_attempts"], 1)
+        time.sleep(0.35)
+        S.vision()  # past the back-off: the next image request loads it
+        self.assertEqual((self.calls[0], S.TOWER.state, S.TOWER.attempts), (2, "ready", 0))
+
+    def test_no_adapter_is_400_and_remembered(self):
+        def none(model, encode=None):
+            self.calls[0] += 1
+            raise ValueError("images are not supported for model_type 'x'")
+        sys.modules["vision"].load_vision = none
+        for _ in range(2):
+            with self.assertRaises(ValueError):
+                S.vision()
+        self.assertEqual((self.calls[0], S.TOWER.view()["state"]), (1, "unsupported"))
+
+    def test_health_before_any_image(self):
+        async def main():
+            eng, fake = fresh()
+            async with client() as c:
+                return (await c.get("/health")).json()
+        self.assertEqual(run(main())["vision"], {"state": "off", "failed_attempts": 0})
 
 
 if __name__ == "__main__":

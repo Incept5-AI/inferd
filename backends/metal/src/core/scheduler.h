@@ -2389,6 +2389,9 @@ struct Scheduler {
     return sampling::sample(lg, V, s.req.temperature, s.req.top_p, s.req.top_k, s.rng);
   }
 
+  // A failed GPU step ends every running sequence with this reason, so the client is told why (0.7.4, family E2: the
+  // stream used to end with a bare "error"). The front end turns an out-of-memory one into a retryable 503.
+  static std::string step_error(const std::string& err) { return "error: GPU step failed: " + err.substr(0, 300); }
   void finish(size_t i, const std::string& reason) {
     Seq& s = running[i];
     cap_release(s);  // SNAP_CAPTURE: an unresolved reservation (a failed step) goes back
@@ -2485,7 +2488,7 @@ struct Scheduler {
     if (!err.empty() && next) { next->rec->wait(); next->rec->error(); next->live = false; }
     if (!err.empty()) {
       fprintf(stderr, "step failed: %s\n", err.c_str());
-      for (int i = (int)running.size() - 1; i >= 0; i--) finish(i, "error");
+      for (int i = (int)running.size() - 1; i >= 0; i--) finish(i, step_error(err));
       return false;
     }
     const int n = (int)running.size();
@@ -2525,7 +2528,7 @@ struct Scheduler {
       stat_drain++;
       if (!err.empty()) {
         fprintf(stderr, "step failed: %s\n", err.c_str());
-        for (int i = n - 1; i >= 0; i--) finish(i, fin[i] ? why[i] : "error");
+        for (int i = n - 1; i >= 0; i--) finish(i, fin[i] ? why[i] : step_error(err));
         return false;
       }
       const int* pn = m.picks(next->ring);
@@ -3267,7 +3270,7 @@ struct Scheduler {
     pending_snaps.clear();
     if (!err.empty()) {
       fprintf(stderr, "step failed: %s\n", err.c_str());
-      for (int i = (int)running.size() - 1; i >= 0; i--) finish(i, "error");
+      for (int i = (int)running.size() - 1; i >= 0; i--) finish(i, step_error(err));
       return true;
     }
 
