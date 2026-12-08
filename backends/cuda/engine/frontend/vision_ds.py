@@ -15,8 +15,10 @@
 #     aligner output or the checkpoint's learned image_start / image_newline / image_end vector;
 #   - 1-D positions: mrope None, delta 0.
 # The tower's weights are read from the checkpoint's own safetensors (vision.*, aligner.*, image_*); nothing from the
-# model folder is executed. VISION_DS_DTYPE=fp32 runs the activations in float32 as mlx_vlm does (its fp32 patches
-# promote every bf16 linear to fp32); the default bf16 runs them in bfloat16 (fp32 rotary, norms and softmax stats).
+# model folder is executed. The default VISION_DS_DTYPE=fp32 runs the activations in float32 as mlx_vlm does (its fp32
+# patches promote every bf16 linear to fp32): on a GB10 it matches mlx_vlm on the CPU to one bf16 step on every span row
+# (8 Dec), ~0.5 s -> ~1.7 s for a page. VISION_DS_DTYPE=bf16 (opt-in) is 3.3x faster but drifts: span row-cos down to
+# 0.84 on a 1920x1080 image.
 import collections
 import hashlib
 import json
@@ -267,7 +269,7 @@ class Vision:
         torch.empty(1, device="cuda")
         torch.cuda.synchronize()
         w = load_tower_tensors(model_dir)
-        dtype = os.environ.get("VISION_DS_DTYPE", "bf16")
+        dtype = os.environ.get("VISION_DS_DTYPE", "fp32")  # fp32 = the reference's numerics (8 Dec GPU check)
         self.tower = Tower(w, self.vc, dtype=dtype)
         del w
         self.tok = AutoTokenizer.from_pretrained(model_dir)  # as serve.py loads it (the template is the checkpoint's)
