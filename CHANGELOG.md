@@ -60,14 +60,6 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
   188k 31.0 -> 27.8 s. Teacher-forced next tokens after a 90k-199k prefill agree with `QSA_IX=0` at 94-97%, mean NLL
   -0.006 to -0.001 (docs/EXPERIMENTS.md §3, A21). Flash-Next is byte-identical.
 
-### Added
-- DGX Spark, experimental and off by default (docs/SPARK.md, Settings): the Inkling 2 Mini DFlash2 draft model
-  (`DRAFT_DF2`), Inkling prefill kernels (`INK_ATTN_V2`, `INK_GATE_TILE`, `INK_SWQ`, `INK_ATTN_LO`), a swizzled tile
-  order for the bf16 GEMMs (`GEMM_SWZ`) and page-aware snapshot eviction (`SNAP_PAGE_EVICT`). Default starts run the
-  0.7.2 code paths.
-- DGX Spark: the engine's gate, reference and comparison tools are in the repository (`spark/engine/tools/*.sh`,
-  `spark/tools/`; docs/SPARK.md, "Developing the Spark engine").
-
 ### Changed
 - Mac, Flash-Next and Qwen4-35B-A3B, bit-identical speedup (replies unchanged): the MoE router of a step of 2 or more
   rows on the four-launch path (up to `MOE_V2` rows) gives every row its own threadgroups (`moe_router16r`) instead of
@@ -100,12 +92,49 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
   188k tokens 30.96 -> 29.2 s, 245k 43.4 -> 40.4 s; 2,048-token chunk at 200k 504.2 -> 468.7 ms. Teacher-forced next
   tokens after a 90k-199k prefill agree with `QSA_SCORE_NX=0` at 93-97% (`QSA_IX=2`: 93-96%); mean NLL within
   +-0.01 (docs/EXPERIMENTS.md §3, A20).
+
+### Fixed
+- `run.sh start`: a GLM-5.3 checkpoint (`model_type` only under `text_config`) and a text-only small Qwen3.5 config
+  (`hidden_size` at the top level) could start instead of being refused with the pointer to v0.7.2 on a macOS whose
+  `plutil` answers a missing key differently from macOS 27's (seen on macOS 15). The config is now read one key at a
+  time, and a value counts only when `plutil` found it.
+
+## [0.7.3] - 2026-12-07
+
+Fixes for many agents on a long-running Mac server and for drafting (the DFlash2 context ring; Qwen4-35B-A3B on Macs
+that keep the n-gram table on the SSD), and a smaller tree: GLM-5.3, GLM-5.3-Flash, Hy4-flash and the small Qwen3.5
+dense builds are removed (v0.7.2 is the last release that serves them). In the repository the Mac engine is now
+`backends/metal/` and the DGX Spark engine `backends/cuda/`; both tarballs unpack as before. Served replies, one
+request at a time, are byte-identical to 0.7.2 on the models compared (Qwen4-35B-A3B and Qwen3.8-27B on the Mac),
+except Qwen4-35B-A3B with the n-gram table on the SSD (32 GB Macs by default), where drafting is back.
+
+### Added
+- DGX Spark, experimental and off by default (docs/SPARK.md, Settings): the Inkling 2 Mini DFlash2 draft model
+  (`DRAFT_DF2`), Inkling prefill kernels (`INK_ATTN_V2`, `INK_GATE_TILE`, `INK_SWQ`, `INK_ATTN_LO`), a swizzled tile
+  order for the bf16 GEMMs (`GEMM_SWZ`) and page-aware snapshot eviction (`SNAP_PAGE_EVICT`). Default starts run the
+  0.7.2 code paths.
+- DGX Spark: the engine's gate, reference and comparison tools are in the repository (`spark/engine/tools/*.sh`,
+  `spark/tools/`; docs/SPARK.md, "Developing the Spark engine").
+
+### Changed
 - **Repository layout** (sources only; both release tarballs unpack exactly as before): the Mac engine moved from
   `engine/` to `backends/metal/` (with `micro/` inside it) and the DGX Spark engine from `spark/` to `backends/cuda/`.
   No file's content changed in the move; a build from source now starts with `cd backends/metal && ./build.sh` (Mac)
   or `cd backends/cuda && ./fetch_deps.sh` (Spark). Entries below this one name files by their path at the time.
 - The raw results archive (`results/`, October and November 2026) is no longer in the tree; it is in the history up to
   v0.7.2 (`git archive v0.7.2 results | tar x`; docs/RESULTS.md).
+- docs/PRESETS.md: drafted replies are not reproducible run to run while `SPEC_AUTO` is on (`SPEC_AUTO=0` makes them
+  repeat exactly), and Qwen4-35B-A3B's drafting exactness is stated.
+- Tests: `snapgap_test` runs its fleet cases at the default `SNAP_KEEP_GAP` (a leaked setting had every case at 64),
+  and gains fleets in turn on one scheduler and per-rule eviction counters.
+
+### Removed
+- **GLM-5.3, GLM-5.3-Flash, Hy4-flash and the small Qwen3.5 dense builds (0.8B, 2B, 4B, 9B).** v0.7.2 is the last
+  release that serves them (git tags `last-with-glm53`, `last-with-hy4`, `last-with-qwen35-small`). Their engine
+  servers (`glm5f_server`, `hy4_server`), test tools, kernels, gate references and 121 settings are gone from `main`;
+  a start of one of their checkpoints is refused with a message naming v0.7.2. The Qwen3.5 model class stays (it is
+  Qwen3.8-27B's engine), and every kept model's replies are byte-identical to 0.7.2 (docs/MODELS.md, "Removed after
+  0.7.2"). The served names `qwen3.5-9b` / `-4b` / `-2b` / `-0.8b` are gone too.
 
 ### Fixed
 - DGX Spark, Inkling 2 Mini: a kernel launch whose row count exceeded the grid limit (65,535; reached with `PREFILL_CHUNK=8192`
@@ -113,7 +142,29 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 - DGX Spark tarball: `BUILD-INFO` listed the checksums of four servers (`fn_inferd`, `ds_inferd`, `q4_inferd`,
   `q4n_inferd`) as they were before packaging rewrote their library path, so they did not match the shipped files
   (0.7.2 and earlier). It now lists the shipped files' checksums. The tarball's own `.sha256` was always right.
-
+- Mac, `./install.sh` on a new Python 3.12 environment failed with "Invalid version: 'stt'": the pip that Python 3.12
+  bundles (25.0.1) cannot read the metadata of a current release of a package `mlx-vlm` depends on. `install.sh` now
+  upgrades pip in the environment before it installs the front end's packages. (0.7.2 and earlier: run
+  `~/.venvs/inferd/bin/python -m pip install -U pip`, then `./install.sh` again.)
+- **Mac, many agents on a server that has already served other runs: agents re-prefilled their whole context.** When
+  the snapshot pool was tight (chains left by earlier, smaller runs), the rule that frees a slot by dropping an already
+  consumed snapshot could take another running agent's only resume point, so that agent's next turn started from
+  nothing: 16 agents at 4k after 1 / 2 / 4 / 8-agent runs on one server restored 7-9 of 16 contexts a round, at
+  239 tok/s and a 6-8 s median time to first token (Qwen4-35B-A3B, UD-Q4_K_M, `exact`, DFlash2, Mac mini M5 Pro). The
+  rule now takes the requesting chain's own shallower snapshot first, and another running chain's only while that chain
+  keeps another resume point (`SNAP_OWN_CONSUMED=3`, the default): 16 of 16 restores, 425-435 tok/s, 1.1 s. A fresh
+  server was not affected and is unchanged. Host-only: which snapshots stay cached, never a step's bits, so replies are
+  byte-identical; `SNAP_OWN_CONSUMED=0` restores the old rule (1 = own snapshots only).
+- **Mac, Qwen4-35B-A3B with the n-gram table on the SSD (`PLE_SSD`, the default on 32 GB Macs): drafting is back.**
+  0.7.2 turned the MTP head and DFlash2 off there because drafted verify rows read the embeddings of placeholder
+  n-grams. The verify rows' table rows are now gathered again on the host once the drafts are written, before the
+  step is committed. Drafting with the table on the SSD now gives the same replies as drafting with it in memory
+  (24 of 24 test prompts, one stream, greedy, UD-IQ4_XS with `GGUF_MID_BITS=4`, Mac mini M5 Pro). As on every Mac,
+  Qwen4-35B-A3B's drafted replies can differ from plain greedy ones (12 of those 24 prompts, with the table in either
+  place); both are the model's own verified output from the same weights. Mac mini M6 32 GB, same file, one stream:
+  60-62 tok/s against 45-46 with `MTP=0` (what 0.7.2 served); the re-gather costs about 0.5 ms of a 43 ms cycle.
+  Replies on those Macs therefore differ from 0.7.2's on some prompts (14 of 24 in our check); `MTP=0` or
+  `--draft none` keeps 0.7.2's undrafted replies (24 of 24 identical). Macs with the table in memory are unaffected.
 - **DFlash2 drafter: a prompt step wider than the drafter's context ring left the ring wrong.** `encode_context`
   entered every row of a step into the slot's ring (window + 16 entries, 2,064 for the Qwen4 drafter) in one dispatch,
   one thread per row, at entry `pos % ring`. A prefill step is up to `PREFILL_STEP` rows (8,192 on Flash-Next / Qwen4
@@ -124,15 +175,28 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
   rows of a slot are entered now: 3.87 tokens per cycle (211 tok/s) after 6,000 tokens and 2.89 -> 3.70 after 20,000;
   a served 4.7k-token rewrite writes 151 -> 234 tok/s. Drafter only: the replies are the same token for token (every
   draft is verified). Measured with the n-gram ids fix (#31) applied on both sides; on `main` alone the 6,000-token
-  prompt goes 1.96 -> 3.15 tokens per cycle (docs/EXPERIMENTS.md §12).
+  prompt goes 1.96 -> 3.15 tokens per cycle (docs/EXPERIMENTS.md §12). Checked again on this release's line (0.7.2's
+  n-gram ids fix in; UD-Q4_K_M GGUF, Mac Studio M5 Ultra 512 GB, the same `spec_test` shape): 1.89 -> 3.90 tokens per
+  cycle after 6,000 tokens (100 -> 207 tok/s), 3.13 -> 4.00 after 20,000, unchanged at 2,000 (3.85); the committed
+  tokens are the same at all three lengths, and served single-stream replies are byte-identical with and without the
+  fix. Thanks to @hfeixas (#32).
 
-### Removed
-- **GLM-5.3, GLM-5.3-Flash, Hy4-flash and the small Qwen3.5 dense builds (0.8B, 2B, 4B, 9B).** v0.7.2 is the last
-  release that serves them (git tags `last-with-glm53`, `last-with-hy4`, `last-with-qwen35-small`). Their engine
-  servers (`glm5f_server`, `hy4_server`), test tools, kernels, gate references and 121 settings are gone from `main`;
-  a start of one of their checkpoints is refused with a message naming v0.7.2. The Qwen3.5 model class stays (it is
-  Qwen3.8-27B's engine), and every kept model's replies are byte-identical to 0.7.2 (docs/MODELS.md, "Removed after
-  0.7.2"). The served names `qwen3.5-9b` / `-4b` / `-2b` / `-0.8b` are gone too.
+### Known issues
+- DGX Spark, Qwen4-35B-A3B: drafted greedy replies are not byte-identical to plain ones in `exact` (12 of 24 test
+  replies differ, margins at the first difference up to 2.25 logits; 13 of 24 in `fast`). The Spark `run.sh`
+  (`backends/cuda/engine/run.sh`) and the 0.6.0 / 0.7.0 notes said they were; that rested on one prompt. Both paths
+  are equally close to the bf16 original (KL 0.011-0.012). The live docs are corrected (docs/SPARK.md, PRESETS.md,
+  LIMITS.md, BENCHMARKS.md section 6, the README's 0.7.0 note); the engine is unchanged.
+- DGX Spark, image input: the front end's vision tower occasionally fails to load at start (CUDA out of memory
+  reported while the engine finishes starting; seen in 2 of about 65 starts on 7 December, cause not established). The
+  front end then answers image requests with 503 and does not retry the load for `VISION_RETRY_S` (300 s by default);
+  text requests are unaffected. Workaround: after a restart send one image request; if it fails, wait for the retry
+  window and send it again, or start with a smaller `VISION_RETRY_S` (e.g. 30).
+- Mac, conversion cache: a model file replaced or patched in place (for example the first part of a Qwen4-35B-A3B
+  GGUF with Qwen's updated MTP head of 7 December) is still served from the existing cache entry, because the cache
+  does not look at the weights' contents. Remove that model's entry under `.inferd-cache` beside the model folder
+  after changing a file (docs/SPARK.md, "Qwen's updated MTP head for Qwen4-35B-A3B"). To be fixed: the cache key
+  should include the source file's identity.
 
 ## [0.7.2] - 2026-12-07
 

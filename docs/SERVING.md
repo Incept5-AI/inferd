@@ -82,7 +82,8 @@ number of agents from it, each with its own `max_context`, `effort` and `priorit
 
 Drafts are always verified by the model, and sampled requests use speculative sampling, which keeps the model's
 distribution. Under `exact`, Inkling 2 Mini gives byte-identical replies with and without drafting; the other models match plain
-decoding except at near-tie positions ([PRESETS.md](PRESETS.md)).
+decoding except at near-tie positions, and Qwen4-35B-A3B's drafted replies can differ from plain ones
+([PRESETS.md](PRESETS.md)).
 
 - **DFlash2** (Qwen3.8-27B): a separate small drafter that attends to the target's hidden states and proposes a
   block of tokens per cycle; the block size adapts to the load.

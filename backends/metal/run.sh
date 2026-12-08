@@ -108,10 +108,20 @@ REMOVED_TYPES=(
   glm5_next    "GLM-5.3-Flash" last-with-glm53
   glm_moe_dsa  "GLM-5.3"       last-with-glm53
 )
+cfg_value() {  # file keypath... -> the first key path that holds a plain value (a name or a number)
+  # A value counts only on exit 0 and when it is one plain token. On macOS 15 (the CI runner) a missing key made
+  # `$(plutil -extract a ... || plutil -extract b ...)` capture more than b's value (plutil's message for a, it seems),
+  # so a GLM-5.3 config (model_type only under text_config) was not refused.
+  local f=$1 k v; shift
+  for k; do
+    v=$(plutil -extract $k raw -o - $f 2>/dev/null) && [[ -n $v && $v != *[^[:alnum:]_.-]* ]] &&
+      { print -r -- $v; return 0 }
+  done
+  return 1
+}
 removed_check() {
   [[ -n ${MODEL:-} && -f $MODEL/config.json ]] || return 0
-  local i mt=$(plutil -extract model_type raw -o - $MODEL/config.json 2>/dev/null ||
-               plutil -extract text_config.model_type raw -o - $MODEL/config.json 2>/dev/null)
+  local i mt=$(cfg_value $MODEL/config.json model_type text_config.model_type)
   for (( i = 1; i < ${#REMOVED_TYPES}; i += 3 )); do
     [[ $mt == ${REMOVED_TYPES[i]}* ]] &&
       die "${REMOVED_TYPES[i+1]} ($MODEL, model_type $mt) is no longer supported: v0.7.2 is the last release that serves it (git tag ${REMOVED_TYPES[i+2]}; https://github.com/Incept5-AI/inferd/releases/tag/v0.7.2)"
@@ -119,8 +129,7 @@ removed_check() {
   # The small Qwen3.5 dense builds (0.8B / 2B / 4B / 9B: hidden size 1024 / 2048 / 2560 / 4096). They run on the 27B's own
   # model class, which stays, so only this start refuses them.
   if [[ $mt == (qwen3_5|qwen3_5_text) ]]; then
-    local h=$(plutil -extract text_config.hidden_size raw -o - $MODEL/config.json 2>/dev/null ||
-              plutil -extract hidden_size raw -o - $MODEL/config.json 2>/dev/null)
+    local h=$(cfg_value $MODEL/config.json text_config.hidden_size hidden_size)
     [[ $h == (1024|2048|2560|4096) ]] &&
       die "the small Qwen3.5 dense models ($MODEL, hidden size $h: the 0.8B / 2B / 4B / 9B builds) are no longer supported: v0.7.2 is the last release that serves them (git tag last-with-qwen35-small; https://github.com/Incept5-AI/inferd/releases/tag/v0.7.2)"
   fi

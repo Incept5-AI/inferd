@@ -9,14 +9,14 @@ snapshots, drafting verified by the model.
 - DGX Spark (GB10), DGX OS, NVIDIA driver 580 or newer, Docker with the NVIDIA container toolkit.
 - `docker pull vllm/vllm-openai:v0.32.0`: the front end runs in this image (tokenizer, chat templates, vision encoder).
 - Checkpoints in the Hugging Face cache (`~/.cache/huggingface`) or anywhere with `SNAP=/path`.
-- To build: CUDA 13.0 and g++ (the host conversion code in `engine/src/formats`). Prebuilt binaries: the `inferd-0.7.2-spark-cuda13-arm64.tar.gz` release download.
+- To build: CUDA 13.0 and g++ (the host conversion code in `engine/src/formats`). Prebuilt binaries: the `inferd-0.7.3-spark-cuda13-arm64.tar.gz` release download.
 
 ## Install
 
 ```bash
 # prebuilt
-sha256sum -c inferd-0.7.2-spark-cuda13-arm64.tar.gz.sha256
-tar xzf inferd-0.7.2-spark-cuda13-arm64.tar.gz && cd inferd-0.7.2-spark
+sha256sum -c inferd-0.7.3-spark-cuda13-arm64.tar.gz.sha256
+tar xzf inferd-0.7.3-spark-cuda13-arm64.tar.gz && cd inferd-0.7.3-spark
 # or from source
 cd backends/cuda && ./fetch_deps.sh && (cd engine && ./build.sh inferd fn_inferd ink_inferd q36_inferd ds_inferd emb_inferd)
 ```
@@ -72,6 +72,37 @@ source into that layout once, into `INFERD_CACHE` (default `~/.cache/inferd`), i
   own. Images need Unsloth's `mmproj-*.gguf` beside the quant folder or one level up (their repo layout), BF16 preferred.
   UD-IQ4_XS measures KL 0.026 here; llama.cpp on the same file 0.025.
 - Qwen's bf16 original: experts (and the MTP layer's) to FP8 blocks, n-gram table to FP8, everything else unchanged.
+
+### Qwen's updated MTP head for Qwen4-35B-A3B
+
+On 7 December 2026 Qwen replaced the MTP (draft) head in `Qwen/Qwen4-35B-A3B-FP8` (revision `aeea6b313e3c`) and
+`Qwen/Qwen4-35B-A3B` (bf16, revision `e45bb9529f2e`). Only shards 31, 32 and 33 of 33 changed, and in them only the
+`mtp.*` tensors; every other tensor is byte-identical (compared tensor by tensor, old revision against new).
+
+- **DGX Spark, `MODEL=q4` (Qwen's FP8 folder):** the engine reads the head from the checkpoint's shards as they are at
+  every start, with no conversion and no cache, so downloading the three changed shards is the whole update. `run.sh`
+  looks for revision `7e689cc8` in the Hugging Face cache; a newer revision downloaded beside it is used with
+  `SNAP=<its snapshot folder>`.
+- **`WEIGHTS=` sources:** a conversion made from the older files keeps what it converted; remove its folder under
+  `INFERD_CACHE` to convert again from the new files. `MODEL=q4n` reads RadixArk's NVFP4 checkpoint, which carries the
+  older head as of this release.
+- **Mac:** the head is read from the checkpoint too (Qwen's folders and Unsloth's GGUFs, whose first part was updated
+  the same day), but through the conversion cache, which does not look at the weights' contents: a file replaced or
+  patched in place is served from the existing cache entry, with the head that entry was converted with (the log says
+  "conversion cache hit"; measured with a GGUF). After replacing or patching the GGUF's first part, remove that
+  model's entry under `.inferd-cache` beside the model folder, so the next start converts again.
+
+Measured on release 0.7.2, old head against new, 3 runs per figure on a fresh server each:
+
+| Qwen's FP8 on one DGX Spark, `exact`, MTP drafting | old head | new head |
+|---|--:|--:|
+| one stream, 13 prompts, greedy, tok/s | 56.1 | 62.9 |
+| tokens per drafting cycle, same runs | 2.36 | 2.79 |
+| agent turns on 4k contexts, 1 / 4 / 16 agents, tok/s | 61.0 / 152.5 / 334.5 | 75.8 / 176.1 / 360.7 |
+
+Plain (undrafted) replies are unchanged. On a Mac mini M5 Pro one stream goes from 90.3 to 106.4 tok/s; on the Mac's
+`bench/quick64.py` runs the head makes no measurable difference (their later rounds are carried by context-copy
+drafts).
 
 Images are on by default (`VISION=0` turns them off) with Qwen's folders and with a GGUF + mmproj; the vision tower runs in the front end. All read the
 tokenizer and chat template from `tokenizer-compat/` (or the GGUF), copied to `data/q4fe` at start. Reasoning efforts follow
@@ -172,7 +203,11 @@ For many concurrent Inkling agents on a Spark, use the fast preset (about 2.3x e
 Drafts are always verified by the target model, so drafting never changes which tokens are acceptable. On the Spark engine, in
 the exact preset, Qwen3.8-27B, Qwen3.6-35B-A3B and Inkling 2 Mini produce byte-identical output with and without
 drafting (the Mac engine's guarantee differs: see PRESETS.md).
-Flash-Next with drafting, and any model in the fast preset, can differ from undrafted decoding at near-tie positions.
+Qwen4-35B-A3B and Flash-Next do not: a drafted step reaches the same recurrent state by a different rounding, the
+logits move by about one logit on most positions, and a greedy reply can leave the plain one wherever the top two
+tokens are that close (12 of 24 test replies for Qwen4-35B-A3B FP8; margins at the first difference 0 to 2.25 logits).
+Both paths are equally close to the bf16 original (KL 0.011-0.012). Any model in the fast preset can differ in the
+same way.
 
 ## Settings
 

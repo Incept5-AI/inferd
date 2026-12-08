@@ -523,7 +523,7 @@ costs 17-25% throughput; without it, two identical HLE-lite runs scored 57 and t
 
 **Drafted output equals plain output** (exact): Flash-Next MTP, 8 of 8 served reference cells (Studio 256 GB); Inkling
 DSpark with sampled drafting, 56/56 replies under exact and 56/56 under fast (M5 Pro); DeepSeek DSpark, 32/32
-(Studio 512 GB); the 35B with MTP and Inkling with DSpark on a DGX Spark, byte-identical.
+(Studio 512 GB); Qwen3.6-35B-A3B with MTP and Inkling with DSpark on a DGX Spark, byte-identical.
 
 ## 7. Published by others
 

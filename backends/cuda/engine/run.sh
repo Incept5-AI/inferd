@@ -52,7 +52,8 @@ elif [ "${MODEL:-27b}" = q4 ]; then  # Qwen4-35B-A3B in Qwen's FP8 layout (-DFN 
   fi
   SNAP=${SNAP:-$(ls -d ~/.cache/huggingface/hub/models--Qwen--Qwen4-35B-A3B-FP8/snapshots/7e689cc8aa1658cac9c3186dacd502852f312385)}
   BIN=./build/q4_inferd; DRAFT=mtp; NAME=${NAME:-qwen4-35b-a3b}
-  # MTP drafter (the checkpoint's FP8 MTP layer; lossless in exact: drafted == plain greedy, 2026-12-04), tuned as q4n:
+  # MTP drafter (the checkpoint's FP8 MTP layer; drafts are verified by the target, but drafted replies are not
+  # byte-identical to plain greedy: 12 of 24 differed in exact, 7 Dec 2026), tuned as q4n:
   # 3 drafts, FP8 draft head over the first 98,304 vocabulary rows, CUDA graphs. Arg 2 = 0 turns drafting off; a converted
   # GGUF has no MTP layer, so drafting is off there.
   grep -q '"mtp\.' $SNAP/model.safetensors.index.json || { SPEC=0; echo "q4: no MTP layer in $SNAP: drafting off"; }

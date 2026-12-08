@@ -107,7 +107,14 @@ if [[ -f $stamp && $(<$stamp) == $want ]] &&
 else
   say "installing the front end's packages (requirements.txt)"
   # A venv made by uv has no pip: install with uv itself when it is on PATH, else bootstrap pip with ensurepip
+  # pip first: the pip that `python -m venv` bundles can be too old for today's packages (Python 3.12's pip 25.0.1
+  # stops with "Invalid version" on the metadata of a package mlx-vlm depends on)
+  pip_up() {
+    "$VENV/bin/python" -m pip install --disable-pip-version-check -q --upgrade pip ||
+      say "could not upgrade pip in the venv; going on with $("$VENV/bin/python" -m pip --version 2>/dev/null | cut -d' ' -f1-2)"
+  }
   if "$VENV/bin/python" -I -c 'import pip' 2>/dev/null; then
+    pip_up
     "$VENV/bin/python" -m pip install --disable-pip-version-check -q -r requirements.txt ||
       die "pip install -r requirements.txt failed"
   elif (( ${+commands[uv]} )); then
@@ -119,6 +126,7 @@ else
     "$VENV/bin/python" -m ensurepip --upgrade >/dev/null ||
       die "$VENV has no pip and ensurepip failed: install uv (https://docs.astral.sh/uv/) and run ./install.sh again,
   or recreate the venv with pip (move $VENV away; ./install.sh makes a new one)"
+    pip_up
     "$VENV/bin/python" -m pip install --disable-pip-version-check -q -r requirements.txt ||
       die "pip install -r requirements.txt failed"
   fi

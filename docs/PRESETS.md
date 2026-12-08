@@ -5,7 +5,7 @@ the same under both.
 
 | | **exact** (default) | **fast** |
 |---|---|---|
-| What it promises | The checkpoint's own numerics: bf16 activations, bf16 KV cache, full-precision recurrent state. Drafts are always verified by the model: a drafted reply equals plain decoding token for token except at near-tie positions (byte-identical for the models listed below). | Measured-cost approximations that buy capacity or speed, each one checked against `exact` on many positions before it joined the preset. |
+| What it promises | The checkpoint's own numerics: bf16 activations, bf16 KV cache, full-precision recurrent state. Drafts are always verified by the model: a drafted reply equals plain decoding token for token except at near-tie positions (byte-identical for some models, and not held for Qwen4-35B-A3B: see the per-model list below). | Measured-cost approximations that buy capacity or speed, each one checked against `exact` on many positions before it joined the preset. |
 | KV cache | bf16 | 8-bit (values + a scale per slot and head): about twice the tokens in the same memory |
 | Typical use | quality-sensitive work, evaluations, reproducibility | many agents on a memory-bound machine |
 
@@ -42,8 +42,19 @@ which tokens are acceptable. Under `exact`:
   byte-exact row invariance for the dense 27B is opt-in, not the default. Flash-Next (MTP) and Qwen3.6-35B-A3B can also
   differ at near-tie positions.
 - Spark engine: Qwen3.8-27B, Qwen3.6-35B-A3B and Inkling 2 Mini are byte-identical with and without drafting (the
-  Spark engine's own measured guarantee). Flash-Next with drafting can differ at near-ties.
+  Spark engine's own measured guarantee). Qwen4-35B-A3B and Flash-Next are not: a drafted step reaches the same
+  recurrent state by a different rounding, the logits move by about one logit on most positions, and a greedy reply
+  can leave the plain one wherever the top two tokens are that close (12 of 24 test replies for Qwen4-35B-A3B FP8;
+  margins at the first difference 0 to 2.25 logits, so not all under 0.5). Both paths are equally close to the bf16
+  original (KL 0.011-0.012).
 - Any model under `fast` can differ from undrafted decoding at near-tie positions.
+- Mac, Qwen4-35B-A3B (the MTP head or DFlash2): drafted greedy replies can differ from plain ones (12 of 24 test
+  prompts with the MTP head, UD-IQ4_XS, one stream; the margins at those positions were not measured). Drafting gives
+  the same replies whether the n-gram (PLE) table is in memory or on the SSD (24 of 24). `MTP=0` or `--draft none`
+  serves plain decoding.
+- Drafted replies are not reproducible run to run while `SPEC_AUTO` is on (the default): it picks the draft block from
+  measured timings, and a different block gives near-tie positions a different outcome. `SPEC_AUTO=0` makes drafted
+  replies repeat exactly across restarts; undrafted replies always do.
 
 **What "exact" does not promise:** bit-identical text across different batch sizes for every model. Inkling 2 Mini,
 DeepSeek V4.1 Flash routes steps by row class by default, so a reply is the same whether it

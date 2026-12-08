@@ -1,6 +1,6 @@
 # inferd knobs
 
-Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 559 knobs: 53 same-bits, 88 bit-changing, 223 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 80 experimental, 115 tooling.
+Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 561 knobs: 53 same-bits, 88 bit-changing, 225 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 80 experimental, 115 tooling.
 
 Values are those after the preset layer and before any model rule; `*` = the default has a model / machine / launch rule (see the doc). `--knobs` (or `INFERD_KNOBS=1`) prints the same table from a binary; `--print-config` prints the values a loaded server resolved.
 
@@ -115,7 +115,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `X1_PICK` | bit-changing | all | 0 | 0 | 0 | 0 | StepPipeline (refactor X1, stage 2): a greedy row without a grammar or logit processing takes its token from the GPU's pick ring (row_pick: the host argmax's rule, lowest index on ties) instead of a host argmax over the logits, and a lone decode row's token is fed from the previous step's pick on th... |
 | `X1_LOOK` | bit-changing | all | 0 | 0 | 0 | 0 | StepPipeline (refactor X1, stage 3; needs X1_PICK=1 and no drafter): while every running request decodes greedily with no grammar, logit processing or logprobs and nothing waits, step n+1 (tokens fed from step n's picks on the GPU) is recorded and submitted before step n's picks are read. Drains (wa... |
 
-## perf (236)
+## perf (238)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -352,6 +352,8 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `SNAP_DSNAP_FIRST` | bit-changing? | all | 1 | 1 | 1 | 1 | slot eviction's redundant rule takes redundant decode snapshots (mid-reply points from SNAP_GEN / SNAP_CAPTURE) before redundant turn starts and ends (q27fleet 29 Nov: the 27B agent fleet's primed contexts went first as the oldest redundant snapshots, and agents re-prefilled 8-9k each; host-only; 0 ... |
 | `SNAP_KEEP_LIVE` | bit-changing? | all | 1 | 1 | 1 | 1 | slot eviction keeps every chain's last snapshot while redundant or consumed ones exist (a snapshot swaps out its own chain's shallower one; decode snapshots never take a chain's last) (fn-decode c43; host-only; 0 = the old rule) |
 | `SNAP_TAIL` | bit-changing? | all | 1 | 1 | 1 | 1 | requests flagged tail_trim (the front end strips earlier replies' whitespace) keep no snapshot past the last position the next prompt reproduces, and hold the one below it while unconfirmed (fn-decode c44; host-only; 0 = off) |
+| `SNAP_OWN_CONSUMED` | bit-changing? | all | 3 | 3 | 3 | 3 | SNAP_KEEP_LIVE's consumed rule: 3 (default) the requesting chain's own shallower snapshot first; a required snapshot may take another running chain's only while that chain keeps another snapshot on its unshared path, a decode snapshot never (snapgap SNAP_TAIL 160 x 160: 6 misses of 480, own-only 10,... |
+| `SNAP_SLOT_LRU` | bit-changing? | all | 0 | 0 | 0 | 0 | experiment, off (did not help: 212 vs 256 tok/s): slot eviction: an inner node's snapshot older than every leaf candidate goes first (finished chains keep their snapshots on inner nodes; without this, live agents' turn-end leaves went first: 16 x 4k quick64 after an 8-agent run re-prefilled 2-6 cont... |
 | `SNAP_KEEP_PE` | same-bits | all | 0 | 0 | 0 | 0 | keep the newest prompt-end snapshot of each cached chain out of redundant eviction (and last in the any-snapshot fallback): a follow-up whose re-rendered history diverges inside the previous reply then resumes at the previous prompt's end instead of re-prefilling the whole context (fn-decode c38; ho... |
 | `DS_XQMV_MR` | same-bits | deepseek | 1 | 1 | 1 | 1 | DeepSeek ds_xqmv: 0 keeps 8 pairs an expert in the accumulators; any other value (or unset) sizes them for the call's rows (2 / 4 / 8; IDEAS #59, same bits) |
 | `Q4_BLOCK_CAP` | bit-changing? | all | 8 | 8 | 8 | 8 | DFlash2 on Qwen4-35B-A3B: the most rows of a draft block (0.7.1 capped it at 8 for a verify bug found to be the PLE n-gram ids, q4-single 6 Dec) |

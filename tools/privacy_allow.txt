@@ -4,3 +4,7 @@
 
 # The project's public contact address (SECURITY.md).
 allow \binfo@incept5\.com\b
+
+# Outside contributor (pull request #32, merged at its unrebased head so the author keeps credit): the address is
+# already public in that pull request's commits on GitHub.
+identity mrhelderfeixas@gmail.com
