@@ -262,6 +262,10 @@ class Vision:
         raw = json.load(open(f"{model_dir}/config.json"))
         self.vc = check_config(raw)
         t0 = time.time()
+        # the CUDA context first, before any weight is read or moved (a loaded DGX Spark, 8 Dec: on a loaded GB10 a context created
+        # by the first weight copy failed with out of memory 9 of 9 times with 8-12 GiB free; context first: 3 of 3)
+        torch.empty(1, device="cuda")
+        torch.cuda.synchronize()
         w = load_tower_tensors(model_dir)
         dtype = os.environ.get("VISION_DS_DTYPE", "bf16")
         self.tower = Tower(w, self.vc, dtype=dtype)
@@ -274,6 +278,8 @@ class Vision:
                                                       "dtype": dtype}, sort_keys=True).encode()).digest()
         self.encode_image(Image.new("RGB", (448, 448), (128, 128, 128)))  # warm-up: cuBLAS / SDPA handles
         torch.cuda.synchronize()
+        if os.environ.get("VISION_DS_RELEASE", "1") != "0":
+            torch.cuda.empty_cache()  # the warm-up's activations
         print(f"vision: DeepSeek V4.1 tower loaded in {time.time() - t0:.1f}s ({N_TENSORS} tensors, "
               f"{self.tower.bytes / 2**20:.0f} MiB, activations {dtype})", flush=True)
         self.stats = {"images": 0, "encode_s": 0.0, "tokens": 0}
