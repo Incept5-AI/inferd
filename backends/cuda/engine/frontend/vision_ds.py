@@ -7,7 +7,9 @@
 #     ImageOps.pad to the patch grid with grey 127 (or a plain resize when max_wh_ratio applies), [-1, 1];
 #   - ViT: 32 pre-norm blocks (RMSNorm eps 1e-6, full attention with 2-D RoPE (rotate-half, 16 h + 16 w
 #     frequencies), SwiGLU with a fused gate|up w1), final RMSNorm;
-#   - Aligner: 3x3 space-to-depth (a partial block is zero-padded), channel-major, w1 -> GELU (erf) -> w2 -> 5120;
+#   - Aligner: 3x3 space-to-depth (a partial block is zero-padded), channel-major, w1 -> GELU -> w2 -> 5120. The GELU is
+#     the tanh form: mlx_vlm's deepseek_v41 Aligner uses nn.GELU(approx="precise"), which in MLX is the tanh
+#     approximation (its erf GELU is approx="none"); the two differ by < 1 bf16 ulp in the span rows (measured);
 #   - span per image: [image_start, (IMAGE x w, image_newline) x h, image_end], h * (w + 1) + 2 rows. EVERY span row
 #     is an image row for the engine (id >= vocab, content-keyed by vision_common.image_keys), its embedding the
 #     aligner output or the checkpoint's learned image_start / image_newline / image_end vector;
@@ -214,7 +216,7 @@ class Tower:
         if pad_h or pad_w:
             x = F.pad(x, (0, 0, 0, pad_w, 0, pad_h))
         x = x.reshape(h_out, r, w_out, r, d).permute(0, 2, 4, 1, 3).reshape(h_out * w_out, d * r * r)
-        return self._lin(F.gelu(self._lin(x, self.al["w1.weight"], self.al["w1.bias"])),
+        return self._lin(F.gelu(self._lin(x, self.al["w1.weight"], self.al["w1.bias"]), approximate="tanh"),
                          self.al["w2.weight"], self.al["w2.bias"])
 
     def span(self, feats, n_llm_h, n_llm_w):
