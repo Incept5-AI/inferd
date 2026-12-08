@@ -2,8 +2,8 @@
 // front end (frontend/serve.py) and benchmarks drive it. 2026-11-20, first serving version: src/dsv41_model.h with
 // continuous batching (every running sequence decodes one row per step; prompts are prefilled in chunks beside them,
 // up to step_tokens rows a step), greedy or host-sampled tokens (temperature / top_p / top_k / seed), stop ids,
-// max_tokens, cancel, the logits processing fields and logprobs of src/core/logits_proc.h. No structured output,
-// contexts or images: such requests answer an error. "vocab" is accepted and ignored, other ops answer an error.
+// max_tokens, cancel, the logits processing fields and logprobs of src/core/logits_proc.h. No structured output or
+// contexts: such requests answer an error. Images (ds-vision, 8 Dec): prompt ids >= V with "embeds" rows (Item::emb). "vocab" is accepted and ignored, other ops answer an error.
 // p20-ds (21 Nov): greedy steps take GPU picks (no logits copy); DS_CONE marks a prompt's last chunk (prompt_end);
 // DS_DSPARK=K: a greedy request decoding alone runs DSpark rounds (draft, verify up to K drafts, keep the matching
 // prefix + the target's token): its output is identical to plain decoding.
@@ -143,6 +143,14 @@ int main(int argc, char** argv) {
       // DS_CLASS steps, packing, Engram prefetch, GPU picks or its own sampler), the token check before each token.
       srv::Engine e;
       e.d = &srv::kDs, e.name = "ds_server", e.V = m.V, e.cap = max_ctx, e.max_running = max_running;
+      e.hidden = m.H;  // ds-vision: image-span rows ("embeds", one bf16 row of H per prompt id >= V; Dsv41::Item::emb)
+      // the embeds rows of r's image keys from prompt position p0 on (null: r has none)
+      auto emb_at = [&](const Req& r, int p0) -> const uint16_t* {
+        if (r.embeds.empty()) return nullptr;
+        size_t k = 0;
+        for (int p = 0; p < p0; p++) k += r.prompt[p] >= m.V;
+        return r.embeds.data() + k * (size_t)m.H;
+      };
       e.bounds = bounds;
       e.cancel_first = true;  // a cancelled request leaves before admission (its place is free for a waiting one)
       e.make = [] { return new Req; };
@@ -281,7 +289,7 @@ int main(int argc, char** argv) {
           if (pass == 1 && r != turn) continue;
           const int k = std::min(budget, (int)r->prompt.size() - r->done_pref);
           items.push_back({r->seq.get(), std::vector<int>(r->prompt.begin() + r->done_pref, r->prompt.begin() + r->done_pref + k), false,
-                           r->done_pref + k == (int)r->prompt.size()});
+                           r->done_pref + k == (int)r->prompt.size(), emb_at(*r, r->done_pref)});
           who.push_back(r);
           budget -= k;
         }
@@ -311,7 +319,7 @@ int main(int argc, char** argv) {
             const int k = std::min(step_tokens, (int)r->prompt.size() - r->done_pref);  // its cut when alone
             if (k <= pack_min || used + k > step_tokens) break;  // turn order is kept: stop at the first that does not fit
             items.push_back({r->seq.get(), std::vector<int>(r->prompt.begin() + r->done_pref, r->prompt.begin() + r->done_pref + k), false,
-                             r->done_pref + k == (int)r->prompt.size()});
+                             r->done_pref + k == (int)r->prompt.size(), emb_at(*r, r->done_pref)});
             who.push_back(r);
             if (!m.fits(items)) { items.pop_back(); who.pop_back(); break; }
             used += k; turn_last = r->adm; packed_chunks++;

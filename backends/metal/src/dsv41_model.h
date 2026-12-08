@@ -571,6 +571,7 @@ struct Dsv41 {
     DsLin wqa, wqb, wkv, wob, cwkv, cwg, iwqb, iwp, iwk, s1, s2, s3, egwkv;
     BufRef woa8, woa8s;  // DS_WOA8: wo_a as MXFP8 codes / E8M0 scales (empty: bf16 rows)
     BufRef hcA[3], hcF[3], anw, qnw, kvnw, fnw, sinks, woa, cnw, iknw, gw, gb, egqw, egkw, freqs;
+    BufRef gbvl;  // mm: ffn.gate.bias_vl, the selection bias of image-span rows (empty: the checkpoint has none)
     MxExperts w1, w2, w3;
     const TensorInfo *egw = nullptr, *egs = nullptr, *egb = nullptr;
     int egfd[3] = {-1, -1, -1};
@@ -594,6 +595,10 @@ struct Dsv41 {
   size_t pf_hits = 0;                    // Engram rows served from a prefetch (all layers)          // CED: rows per item from which it applies (DS_CED, 0 = off); midpoint layer
   BufRef ridx, rw, offs, perm, inv, xs, g1, u3, act, dn, sg, su, sa, so, emb, egkv, egw_rows, egs_rows, egb_rows, lg, lgb, selpool, rlog, iota, rowof;
   BufRef dummy;
+  // mm: image-span rows of the step. imgsel: one flag per row for each row set (in, after the cone, after CED: 3 x
+  // max_rows ints); imgrows: the rows that take an embeds row; imgemb: those rows (grown on the first image step).
+  BufRef imgsel, imgrows, imgemb;
+  size_t imgemb_rows = 0;
   // p20-ds decode: LatentMqa attention (one op for both layer kinds: window 128 + an optional list), GPU selection
   std::unique_ptr<ops::LatentMqaDecode> lmqa;
   BufRef bt_ring, bt_iota, zint, selcnt, candmask, pkv, pki, pks;  // + greedy picks: partials, picks
@@ -692,6 +697,11 @@ struct Dsv41 {
       }
       if (y.isrc) { y.iwqb = ds_load_lin(g, ck, p + "attn.indexer.wq_b"); y.iwp = ds_load_lin(g, ck, p + "attn.indexer.weights_proj"); }
       y.gw = ck.load(g, p + "ffn.gate.weight"); y.gb = ck.load(g, p + "ffn.gate.bias");
+      if (ck.has(p + "ffn.gate.bias_vl")) {  // mm: image rows select experts with this bias (weights stay unbiased)
+        const TensorInfo &tb = ck.info(p + "ffn.gate.bias"), &tv = ck.info(p + "ffn.gate.bias_vl");
+        if (tv.dtype != tb.dtype || tv.nbytes != tb.nbytes) { fprintf(stderr, "deepseek_v41: %sffn.gate.bias_vl: %s, %zu bytes; gate.bias %s, %zu\n", p.c_str(), tv.dtype.c_str(), tv.nbytes, tb.dtype.c_str(), tb.nbytes); exit(1); }
+        y.gbvl = ck.load(g, p + "ffn.gate.bias_vl");
+      }
       y.w1 = load_mx_experts(g, ck, p + "ffn.experts.w1", 4);
       y.w3 = load_mx_experts(g, ck, p + "ffn.experts.w3", 4);
       y.w2 = load_mx_experts(g, ck, p + "ffn.experts.w2", 4);
@@ -755,6 +765,7 @@ struct Dsv41 {
     for (size_t b = 0; b < RK; b++) ones.ptr<float>()[b] = 1.f;
     pkv = B(std::max<size_t>(R, 64) * 64 * 4); pki = B(std::max<size_t>(R, 64) * 64 * 4); pks = B(R * 4);
     zint = B(R * 4);
+    imgsel = B(3 * R * 4); imgrows = B(R * 4);
     memset(zint.ptr<char>(), 0, R * 4);
     bt_ring = B(kDsTab * 4); bt_iota = B(kDsTab * 4);
     for (int j = 0; j < kDsTab; j++) { bt_ring.ptr<int>()[j] = j % (kDsRing / 32); bt_iota.ptr<int>()[j] = j; }
@@ -1048,7 +1059,10 @@ struct Dsv41 {
   // inputs so verify_keep() can roll a rejected tail back.
   // prompt_end (DS_CONE): this chunk ends the prompt (or whatever the caller will read next), so the decoder half runs
   // on its cone; false skips the decoder half for the chunk (one throwaway row) and only saves the midpoint's input rows.
-  struct Item { DsSeq* s; std::vector<int> toks; bool all_rows = false; bool prompt_end = true; };
+  // emb (mm, image prompts): bf16 rows [n, H] for this item's toks >= V (image-span rows: content keys), the i-th such
+  // id taking row i; null when it has none. Those rows take the row as their input, the image routing bias (bias_vl)
+  // and no Engram (their compressed token is dead for the n-gram hash, and their gate is zero).
+  struct Item { DsSeq* s; std::vector<int> toks; bool all_rows = false; bool prompt_end = true; const uint16_t* emb = nullptr; };
   // The rows an item keeps from the midpoint on: kc of its own last rows, nt tail rows saved by its earlier chunks.
   // Decode / verify rows and chunks after a full decoder pass read valid rings (no tail rows; the cone may still drop a
   // long chunk's early rows); a chunk that skips the decoder half keeps one throwaway row; after a skipped chunk, the
@@ -1190,15 +1204,57 @@ struct Dsv41 {
     const int R_in = R;
     const int R_after = rows_after(items, &cone_step);  // = R without a cone
     if (R_after > max_rows) { fprintf(stderr, "deepseek_v41: step of %d rows after the cone > %d\n", R_after, max_rows); abort(); }
+    // mm: image-span rows (ids >= V). The token buffer gets id 0 there (the embedding pass reads a valid row, then
+    // the image rows are overwritten); hist keeps the content keys (prefix matching).
+    std::vector<int> img_row;  // this step's image rows (row index), in row order
     for (int i = 0; i < n; i++) {
       DsSeq& s = *items[i].s;
       if (s.pos + (int)items[i].toks.size() > s.cap) { fprintf(stderr, "deepseek_v41: sequence over its capacity\n"); abort(); }
       for (int r = 0; r < (int)items[i].toks.size(); r++) {
-        tok.ptr<int>()[ro[i] + r] = items[i].toks[r];
+        int t = items[i].toks[r];
+        if (t >= V) {
+          if (!items[i].emb) { fprintf(stderr, "deepseek_v41: image row (id %d) without embeds\n", t); abort(); }
+          img_row.push_back(ro[i] + r);
+          t = 0;
+        }
+        tok.ptr<int>()[ro[i] + r] = t;
         posb.ptr<int>()[ro[i] + r] = s.pos + r;
       }
       s.hist.insert(s.hist.end(), items[i].toks.begin(), items[i].toks.end());
     }
+    const bool img_step = !img_row.empty();
+    std::vector<int> sel_h;   // img_step: the current row set's flags (host copy of the imgsel slice in use)
+    BufRef sel_b;             // that slice
+    int sel_slot = 0;
+    if (img_step) {
+      const int ni = (int)img_row.size();
+      if ((size_t)ni > imgemb_rows) {  // between steps: nothing in flight reads it
+        if (imgemb.buf) g.release(imgemb.buf);
+        imgemb_rows = std::max<size_t>(ni, std::min<size_t>(max_rows, (size_t)ni * 2));
+        imgemb = g.alloc(imgemb_rows * H * 2);
+      }
+      sel_h.assign(R, 0);
+      for (int i = 0, j = 0; i < n; i++) {
+        int k = 0;  // the item's image rows so far: its embeds row
+        for (int r = 0; r < (int)items[i].toks.size(); r++)
+          if (items[i].toks[r] >= V) {
+            memcpy(imgemb.ptr<char>() + (size_t)j * H * 2, items[i].emb + (size_t)k * H, (size_t)H * 2);
+            sel_h[ro[i] + r] = 1;
+            j++; k++;
+          }
+      }
+      memcpy(imgrows.ptr<int>(), img_row.data(), (size_t)ni * 4);
+      sel_b = imgsel;
+      memcpy(sel_b.ptr<int>(), sel_h.data(), (size_t)R * 4);
+    }
+    // mm: a compaction (cone / CED) moved the rows: the flags of the new row set into the next imgsel slice
+    auto sel_set = [&](std::vector<int> nh) {
+      sel_h = std::move(nh);
+      sel_slot++;
+      if (sel_slot > 2) { fprintf(stderr, "deepseek_v41: more than two row compactions in a step\n"); abort(); }
+      sel_b = imgsel.at((size_t)sel_slot * max_rows * 4);
+      memcpy(sel_b.ptr<int>(), sel_h.data(), sel_h.size() * 4);
+    };
     const double te0 = CFAbsoluteTimeGetCurrent();
     if (pf_group) dispatch_group_wait(pf_group, DISPATCH_TIME_FOREVER);  // a prefetch for this step has finished
     // host reads first: rows depend only on tokens. DS_ENGRAM_ASYNC (decode and verify steps, no prefetch involved):
@@ -1248,6 +1304,10 @@ struct Dsv41 {
       struct { int H; } a{H};
       e.k("ds_embed4").buf(0, tok).buf(1, embed).buf(2, st).args(3, a);
       e.threads(MTLSizeMake(H, R, 1), MTLSizeMake(256, 1, 1));
+      if (img_step) {  // mm: image rows take their embeds row in all 4 streams
+        e.k("ds_embed_rows").buf(0, imgrows).buf(1, imgemb).buf(2, st).args(3, a);
+        e.threads(MTLSizeMake(H, img_row.size(), 1), MTLSizeMake(256, 1, 1));
+      }
     }
     // CED (DS_CED=N, opt-in; oMLX's "CED prefill"): items with >= N rows run the decoder half (layers mid .. end, which
     // read only the midpoint layer's compressed KV) on their last `window` rows. The midpoint layer still compresses
@@ -1301,7 +1361,7 @@ struct Dsv41 {
         bool compressed_early = false;
         if (y.engram) {
           if (eg_async_step) dispatch_group_wait(y.eg_grp, DISPATCH_TIME_FOREVER);
-          engram_apply(e, y, R);
+          engram_apply(e, y, R, img_step ? (int)img_row.size() : 0);
         }
         if (taps_on)
           for (int k = 0; k < 3; k++)
@@ -1375,6 +1435,12 @@ struct Dsv41 {
               for (int r = 0; r < nt[i] + kc[i]; r++) posb2.ptr<int>()[ro2[i] + r] = first_p + r;
               s.pos = first_p;  // the kept rows' first position (the step end adds their count)
             }
+            if (img_step) {  // mm: the kept rows' image flags, by position (tail rows included)
+              std::vector<int> nh(ro2[n], 0);
+              for (int i = 0; i < n; i++)
+                for (int r = 0; r < ro2[i + 1] - ro2[i]; r++) nh[ro2[i] + r] = items[i].s->hist[items[i].s->pos + r] >= V;
+              sel_set(std::move(nh));
+            }
             std::swap(st, st2); std::swap(mixF, mixF2); std::swap(posb, posb2);
             ro = ro2; R = ro2[n];
             // the midpoint's boundary again, on the kept rows
@@ -1410,6 +1476,11 @@ struct Dsv41 {
               std::swap(a, b);
             };
             gather(st, st2, 4 * H / 2); gather(mixA, mixA2, 24); gather(xn, xn2, H / 2); gather(posb, posb2, 1);
+            if (img_step) {  // mm: the kept rows' image flags
+              std::vector<int> nh(R2);
+              for (int k = 0; k < R2; k++) nh[k] = sel_h[keep[k]];
+              sel_set(std::move(nh));
+            }
             ro = ro2; R = R2;
           }
           const BufRef& xl = qat ? xq : xn;  // QAT: FP8 input of the FP8 linears
@@ -1632,6 +1703,13 @@ struct Dsv41 {
           const int E_ = y.w1.E, K = c.topk, RK = R * K, I = c.moe_inter;
           struct { int E, H, k; float rs; } ra{E_, H, K, c.routed_scale};
           struct { int I; float lim; } swa{I, c.swiglu_limit};
+          // mm: a step with image rows selects with bias_vl on those rows (ds_router_topk_vl: the same code with the
+          // bias chosen per row); text-only steps encode exactly what they did before.
+          const bool vl = img_step && y.gbvl.buf;
+          auto router_vl = [&] {
+            e.k("ds_router_topk_vl").buf(0, rlog).buf(1, y.gb).buf(2, ridx).buf(3, rw).args(4, ra).buf(5, y.gbvl).buf(6, sel_b);
+            e.groups(MTLSizeMake(R, 1, 1), MTLSizeMake(32, 1, 1));
+          };
           // DS_DEC_PHASES: router, shared expert and routed experts as 5 dependency levels (same kernels, same bits)
           const bool phf = dec_phases && e.conc && !qat && R <= gather_rows && !(xqmv_rows > 0 && R >= xqmv_rows) && !router_rank &&
                            R <= ds_rows_cap() && H % 64 == 0 && E_ % 8 == 0 &&
@@ -1642,8 +1720,11 @@ struct Dsv41 {
             ds_run_lin(g, e, xn, y.s1, sg, R);
             ds_run_lin(g, e, xn, y.s3, su, R);
             e.bar();
+            if (vl) router_vl();
+            else {
             e.k("ds_router_topk").buf(0, rlog).buf(1, y.gb).buf(2, ridx).buf(3, rw).args(4, ra);
             e.groups(MTLSizeMake(R, 1, 1), MTLSizeMake(32, 1, 1));
+            }
             e.k("ds_swiglu").buf(0, sg).buf(1, su).buf(2, sa).args(3, swa);
             e.threads(MTLSizeMake(I, R, 1), MTLSizeMake(256, 1, 1));
             e.bar();
@@ -1673,7 +1754,8 @@ struct Dsv41 {
               e.k("ds_gemv_f32").buf(0, xn).buf(1, y.gw).buf(2, rlog).args(3, gv);
               e.groups(MTLSizeMake((E_ + 7) / 8, R, 1), MTLSizeMake(256, 1, 1));
             }
-            if (router_rank && E_ <= 1024 && K <= 16) {  // the same picks, every expert's rank in parallel
+            if (vl) router_vl();
+            else if (router_rank && E_ <= 1024 && K <= 16) {  // the same picks, every expert's rank in parallel
               e.k("ds_router_rank").buf(0, rlog).buf(1, y.gb).buf(2, ridx).buf(3, rw).args(4, ra);
               e.groups(MTLSizeMake(R, 1, 1), MTLSizeMake(128, 1, 1));
             } else {
@@ -1972,7 +2054,11 @@ struct Dsv41 {
       bool blocked = false;
       for (int k = 0; k < 4; k++) {
         blocked = blocked || p < k;
-        tk[k] = blocked ? pad : tmap[tok(p - k)];
+        // mm: an image-span row (id >= V) is a dead source: it blocks this shift and every higher one (pad), as a
+        // position before 0 does (mlx_vlm NgramHashState.DEAD)
+        const int t = blocked ? 0 : tok(p - k);
+        blocked = blocked || t >= V;
+        tk[k] = blocked ? pad : tmap[t];
       }
       uint64_t roll = (uint64_t)(tk[0] * y.eg_mult[0]);
       for (int o = 1; o < 4; o++) {
@@ -2071,13 +2157,20 @@ struct Dsv41 {
     engram_read(y, ids.data(), ids.size(), y.egr);
   }
   // Dequantize the rows, project them, gate and add to the streams (encoded into the step's command buffer).
-  void engram_apply(Enc& e, Layer& y, int R) {
+  // nimg (mm): the step's image rows (imgrows) get a zero Engram value row, so the gate adds nothing to them
+  // (mlx_vlm's _engram_apply_gate: gate = 0 off the token mask).
+  void engram_apply(Enc& e, Layer& y, int R, int nimg = 0) {
     const int W = c.engram_dim;
     struct { int rows, D; } da{R * 24, W};
     e.k("ds_engram_dequant").buf(0, y.egr[0]).buf(1, y.egr[1]).buf(2, y.egr[2]).buf(3, emb).args(4, da);
     e.threads(MTLSizeMake(W, R * 24, 1), MTLSizeMake(256, 1, 1));
     if (qat) fq8(e, emb, emb, (size_t)R * 24 * W);  // QAT: FP8 rows into the Engram projection
     ds_run_lin(g, e, emb, y.egwkv, egkv, R);
+    if (nimg > 0) {
+      struct { int H; } za{H};
+      e.k("ds_eg_zero_val").buf(0, imgrows).buf(1, egkv).args(2, za);
+      e.threads(MTLSizeMake(H, nimg, 1), MTLSizeMake(256, 1, 1));
+    }
     struct { int H; float eps; } ga{H, c.eps};
     e.k("ds_engram_gate").buf(0, st).buf(1, egkv).buf(2, y.egqw).buf(3, y.egkw).args(4, ga);
     e.groups(MTLSizeMake(4, R, 1), MTLSizeMake(256, 1, 1));

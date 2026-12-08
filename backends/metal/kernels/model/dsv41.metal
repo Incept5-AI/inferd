@@ -821,3 +821,67 @@ kernel void ds_router_topk(device const float* logits [[buffer(0)]], device cons
     wts[(size_t)t * p.k + lane] = chs[lane] / (sum + 1e-20f) * p.route_scale;
   }
 }
+
+// mm (image prompts): ds_router_topk with the selection bias chosen per row: bias_vl where img[t] (image-span rows,
+// mlx_vlm DeepseekV41MoEGate), else the text bias. Otherwise the same code, so the same picks and weights.
+kernel void ds_router_topk_vl(device const float* logits [[buffer(0)]], device const float* bias_t [[buffer(1)]],
+                           device int* idx [[buffer(2)]], device float* wts [[buffer(3)]], constant DsRouterArgs& p [[buffer(4)]],
+                           device const float* bias_vl [[buffer(5)]], device const int* img [[buffer(6)]],
+                           uint t [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+  // (p20-ds, 22 Nov) each lane's scores are computed once (E <= 1024: 32 a lane), not once per pick; the picks are
+  // marked in a per-lane bit mask. Same values, same comparisons, same order: the same bits as before.
+  device const float* lr = logits + (size_t)t * p.E;
+  device const float* bias = img[t] ? bias_vl : bias_t;
+  float vv[32], ss[32];
+  const int ne = (p.E - (int)lane + 31) / 32;
+  for (int i = 0; i < 32; i++) {
+    if (i >= ne) break;
+    const int e = (int)lane + 32 * i;
+    const float l = lr[e], sc = sqrt(l > 20.f ? l : log(1.f + exp(l)));
+    ss[i] = sc; vv[i] = sc + bias[e];
+  }
+  uint used = 0u;
+  int ch[16];
+  float chs[16], sum = 0.f;
+  for (int j = 0; j < p.k; j++) {
+    float bv = -INFINITY, bs = 0.f;
+    int best = 0x7fffffff;
+    for (int i = 0; i < 32; i++) {
+      if (i >= ne) break;
+      if (used & (1u << i)) continue;
+      const int e = (int)lane + 32 * i;
+      const float v = vv[i];
+      if (v > bv || (v == bv && e < best)) { bv = v; best = e; bs = ss[i]; }
+    }
+    for (int o = 16; o > 0; o >>= 1) {  // argmax across lanes, ties to the lowest expert
+      const float ov = simd_shuffle_down(bv, o), os = simd_shuffle_down(bs, o);
+      const int oe = simd_shuffle_down(best, o);
+      if (ov > bv || (ov == bv && oe < best)) { bv = ov; best = oe; bs = os; }
+    }
+    best = simd_broadcast(best, 0); bs = simd_broadcast(bs, 0);
+    if (best % 32 == (int)lane) used |= 1u << (best / 32);
+    ch[j] = best; chs[j] = bs; sum += bs;
+  }
+  if (lane < (uint)p.k) {
+    idx[(size_t)t * p.k + lane] = ch[lane];
+    wts[(size_t)t * p.k + lane] = chs[lane] / (sum + 1e-20f) * p.route_scale;
+  }
+}
+
+// mm: image-span rows take their embeds row (bf16 [n, H], row j for rows[j]) in all 4 streams. grid (H, n).
+kernel void ds_embed_rows(device const int* rows [[buffer(0)]], device const bfloat* emb [[buffer(1)]], device bfloat* streams [[buffer(2)]],
+                          constant DsEmbArgs& p [[buffer(3)]], uint2 gid [[thread_position_in_grid]]) {
+  const int h = gid.x, j = gid.y;
+  if (h >= p.H) return;
+  const bfloat v = emb[(size_t)j * p.H + h];
+  for (int s = 0; s < 4; s++) streams[((size_t)rows[j] * 4 + s) * p.H + h] = v;
+}
+
+// mm: zero the Engram value row (kv [R, 5, H], slot 4) of image-span rows, so ds_engram_gate adds gate * 0 there.
+// grid (H, n).
+kernel void ds_eg_zero_val(device const int* rows [[buffer(0)]], device bfloat* kv [[buffer(1)]], constant DsEmbArgs& p [[buffer(2)]],
+                           uint2 gid [[thread_position_in_grid]]) {
+  const int h = gid.x, j = gid.y;
+  if (h >= p.H) return;
+  kv[(size_t)rows[j] * 5 * p.H + (size_t)4 * p.H + h] = bfloat(0.f);
+}

@@ -461,16 +461,22 @@ class DeepseekVision:
         from mlx_vlm.models.deepseek_v41 import processing_deepseek_v41 as dp
         from mlx_vlm.models.deepseek_v41.config import ModelConfig
         from mlx_vlm.models.deepseek_v41.vision import Aligner, ViT
+        import mlx.nn as nn
         raw = json.load(open(f"{model_dir}/config.json"))
         self.dp, self.encode = dp, encode
         self.cfg = ModelConfig.from_dict(raw)
-        self.vocab = raw["vocab_size"]
+        self.vocab = raw.get("text_config", raw)["vocab_size"]  # the oQ4e checkpoints nest it (was a 400 'vocab_size')
         self.image_token = raw["image_token_id"]
         self.vit, self.aligner = ViT(self.cfg), Aligner(self.cfg)
+        # DeepSeek's own V4.1 code (inference/vision.py) uses the exact GELU in the Aligner (F.gelu); mlx_vlm 0.7.8 uses
+        # the tanh form. Exact, as the CUDA front end (vision_ds.py), so both engines feed the same rows.
+        self.aligner.act = nn.GELU()
         w = _load_prefixed(model_dir, ("vision.", "aligner.", "image_start", "image_end", "image_newline"))
         if not any(k.startswith("vision.") for k in w):
             raise ValueError("this checkpoint has no vision tower; images are not supported")
-        self.vit.load_weights([(k.removeprefix("vision."), v) for k, v in w.items() if k.startswith("vision.")])
+        # the oQ4e / -inferd checkpoints name the ViT FFN vision.blocks.N.ffn.*, the release and mlx_vlm .mlp.*
+        self.vit.load_weights([(k.removeprefix("vision.").replace(".ffn.", ".mlp."), v) for k, v in w.items()
+                               if k.startswith("vision.")])
         self.aligner.load_weights([(k.removeprefix("aligner."), v) for k, v in w.items() if k.startswith("aligner.")])
         self.marks = {dp.IMAGE_START: w["image_start"], dp.IMAGE_NEW_LINE: w["image_newline"], dp.IMAGE_END: w["image_end"]}
         mx.eval(self.vit.parameters(), self.aligner.parameters(), list(self.marks.values()))
@@ -490,7 +496,8 @@ class DeepseekVision:
         tokens = np.array(toks, dtype=np.int64)
         rows = []
         for k, sp in enumerate(spans):
-            feats = self.aligner(self.vit(sp.patches, sp.n_vit_h, sp.n_vit_w), sp.n_vit_h, sp.n_vit_w)
+            # bf16 patches, as DeepSeek's reference (image_processor.py) and the CUDA front end run the tower
+            feats = self.aligner(self.vit(sp.patches.astype(mx.bfloat16), sp.n_vit_h, sp.n_vit_w), sp.n_vit_h, sp.n_vit_w)
             ty = sp.types
             order, out = 0, []
             for c in ty:

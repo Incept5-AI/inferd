@@ -458,6 +458,7 @@ struct Stream {
   int stop_tok = -1;             // the stop id that ended the stream
   lproc::Params proc;            // vLLM's logits processing and logprobs (src/core/logits_proc.h)
   lproc::State pst;
+  std::vector<uint16_t> embeds;  // ds-vision (kDs with Engine::hidden): bf16 [image rows, hidden], one per prompt id >= V
   bool is_stop(int t) const { return std::find(stop.begin(), stop.end(), t) != stop.end(); }
 };
 
@@ -604,7 +605,7 @@ inline void parse_fields(const Dialect& d, const json::Value& v, Stream& r) {
 // json i(), which throws) that does not hold its type refuses the request (S3: the throw left the loop and ended the
 // process).
 template <class Sink>
-inline bool parse_gen(const Dialect& d, const Line& l, Stream& r, int V, int cap, Sink&& sink, int reserve = 0) {
+inline bool parse_gen(const Dialect& d, const Line& l, Stream& r, int V, int cap, Sink&& sink, int reserve = 0, int hidden = 0) {
   const json::Value& v = l.v;
   r.id = l.id;
   r.max_tokens = d.max_tokens;
@@ -614,9 +615,31 @@ inline bool parse_gen(const Dialect& d, const Line& l, Stream& r, int V, int cap
     sink(error_line(d, r.id, "error: bad request: " + proto::plain(e.what())));
     return false;
   }
-  if (d.ds && (v.has("ctx") || v.has("json_schema") || v.has("embeds"))) {
+  if (d.ds && (v.has("ctx") || v.has("json_schema") || (v.has("embeds") && hidden <= 0))) {
     sink(error_line(d, r.id, std::string("error: not supported by ") + d.name + " (contexts, structured output, images)", &r));
     return false;
+  }
+  // ds-vision (8 Dec): image-span rows. Prompt ids in [V, V + 2^24) are image rows (content keys, frontend/vision.py),
+  // each taking the next row of "embeds" (base64 bf16, `hidden` wide); text ids stay in [0, V). Only when the engine
+  // set Engine::hidden (ds_server); text-only requests are parsed exactly as before.
+  if (d.ds && hidden > 0) {
+    size_t images = 0;
+    std::string bad;
+    for (int t : r.prompt) {
+      if (t >= 0 && t < V) continue;
+      if (t < V || (int64_t)t >= (int64_t)V + (1 << 24)) { bad = "token id " + std::to_string(t) + " out of range"; break; }
+      images++;
+    }
+    if (bad.empty() && v.has("embeds")) {
+      try { r.embeds = base64_u16(v["embeds"].s); } catch (const std::exception& e) { bad = e.what(); }
+    }
+    if (bad.empty() && r.embeds.size() != images * (size_t)hidden)
+      bad = "embeds hold " + std::to_string(r.embeds.size() / hidden) + (r.embeds.size() % hidden ? "+" : "") +
+            " rows of hidden size for " + std::to_string(images) + " image tokens";
+    if (!bad.empty()) {
+      sink(error_line(d, r.id, "error: bad request: " + bad, &r));
+      return false;
+    }
   }
   // IDEAS #97: every sampling field serve.py forwards is honoured or refused, never dropped
   if (const std::string bad = lproc::parse(v, r.proc, V); !bad.empty()) {

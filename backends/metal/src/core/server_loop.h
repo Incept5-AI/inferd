@@ -40,6 +40,7 @@ struct Engine {
   const Dialect* d = nullptr;
   const char* name = "";
   int V = 0, cap = 0, reserve = 0, max_running = 1;
+  int hidden = 0;  // ds-vision: > 0 accepts "embeds" (image-span rows of this width) under kDs; 0 refuses them as before
   Bounds bounds;  // the connection's input bounds (R02: server.mm's since S7, the per-model servers' since S8)
   // op(line, tok): the engine answers a line itself (true): server.mm takes every line into its own request handling
   // (cancel, stats, vocab, ctx_* / session_*, gen into the Scheduler). false, or no hook: the loop parses it (parse_line,
@@ -167,7 +168,7 @@ inline void serve(Engine& e, int fd, size_t max_out, double stall_s) {
         if (!parse_line(d, line, l)) { alive = false; return; }
         if (control(d, l, sink, running, waiting) == Op::done) continue;
         Stream* s = e.make();
-        if (!parse_gen(d, l, *s, e.V, e.cap, sink, e.reserve)) { e.destroy(s); continue; }
+        if (!parse_gen(d, l, *s, e.V, e.cap, sink, e.reserve, e.hidden)) { e.destroy(s); continue; }
         e.arrived(*s);
         waiting.push_back(s);
       }
