@@ -1,24 +1,24 @@
 # Vision for DeepSeek V4.1 Flash (model_type deepseek_v41) in inferd-spark (2026-12-08). Same interface as
 # vision_ink.py: prepare(messages, tools, **template_kw) -> (tokens, embeds bytes bf16 [rows, 5120], None, 0).
-# Reference: mlx_vlm 0.7.8 models/deepseek_v41 (processing_deepseek_v41.py: plan_image_grid / load_image /
-# image_token_types; vision.py: ViT + Aligner; deepseek_v41.py: merge_image_embeddings; helpers in
-# deepseek_v4/vision.py). Not exllamav3's deepseek_v4_vision (the V4 layout with image_pad; V4.1 has none).
+# Reference: DeepSeek's own inference code for this release (deepseek-ai/DeepSeek-V4.1-Flash-1017 rev 1bae0e10,
+# inference/{image_processor,vision,model}.py, read as text, never run), which mlx_vlm 0.7.8 models/deepseek_v41
+# follows (processing_deepseek_v41.py, vision.py, deepseek_v41.py) except for the two points noted below. Not
+# exllamav3's deepseek_v4_vision (V4-Flash-Vision-Exp: the V4 layout with image_pad; V4.1 has none).
 #   - resize plan from the config (patch 14, downsample 3, max_image_tokens 1024, min_pixels 295936, max_wh_ratio),
 #     ImageOps.pad to the patch grid with grey 127 (or a plain resize when max_wh_ratio applies), [-1, 1];
 #   - ViT: 32 pre-norm blocks (RMSNorm eps 1e-6, full attention with 2-D RoPE (rotate-half, 16 h + 16 w
 #     frequencies), SwiGLU with a fused gate|up w1), final RMSNorm;
 #   - Aligner: 3x3 space-to-depth (a partial block is zero-padded), channel-major, w1 -> GELU -> w2 -> 5120. The GELU is
-#     the tanh form: mlx_vlm's deepseek_v41 Aligner uses nn.GELU(approx="precise"), which in MLX is the tanh
-#     approximation (its erf GELU is approx="none"); the two differ by < 1 bf16 ulp in the span rows (measured);
+#     exact (erf), as DeepSeek's vision.py (F.gelu); mlx_vlm uses MLX's approx="precise" (tanh): < 1 bf16 ulp apart;
 #   - span per image: [image_start, (IMAGE x w, image_newline) x h, image_end], h * (w + 1) + 2 rows. EVERY span row
 #     is an image row for the engine (id >= vocab, content-keyed by vision_common.image_keys), its embedding the
 #     aligner output or the checkpoint's learned image_start / image_newline / image_end vector;
 #   - 1-D positions: mrope None, delta 0.
 # The tower's weights are read from the checkpoint's own safetensors (vision.*, aligner.*, image_*); nothing from the
-# model folder is executed. The default VISION_DS_DTYPE=fp32 runs the activations in float32 as mlx_vlm does (its fp32
-# patches promote every bf16 linear to fp32): on a GB10 it matches mlx_vlm on the CPU to one bf16 step on every span row
-# (8 Dec), ~0.5 s -> ~1.7 s for a page. VISION_DS_DTYPE=bf16 (opt-in) is 3.3x faster but drifts: span row-cos down to
-# 0.84 on a 1920x1080 image.
+# model folder is executed. Activations run in bfloat16 by default, as DeepSeek's reference does (bf16 patches and
+# linears; RMSNorm and rotary in fp32). VISION_DS_DTYPE=fp32 runs them in float32 as mlx_vlm does (its fp32 patches
+# promote the linears): on a GB10 that matches mlx_vlm on the CPU to one bf16 step (8 Dec) but costs 3.3x (a page
+# ~1.7 s instead of ~0.5 s) and twice the activation memory; bf16 vs that: span cos >= 0.9963, single rows to 0.84.
 import collections
 import hashlib
 import json
@@ -218,7 +218,7 @@ class Tower:
         if pad_h or pad_w:
             x = F.pad(x, (0, 0, 0, pad_w, 0, pad_h))
         x = x.reshape(h_out, r, w_out, r, d).permute(0, 2, 4, 1, 3).reshape(h_out * w_out, d * r * r)
-        return self._lin(F.gelu(self._lin(x, self.al["w1.weight"], self.al["w1.bias"]), approximate="tanh"),
+        return self._lin(F.gelu(self._lin(x, self.al["w1.weight"], self.al["w1.bias"]), approximate="none"),
                          self.al["w2.weight"], self.al["w2.bias"])
 
     def span(self, feats, n_llm_h, n_llm_w):
@@ -339,7 +339,7 @@ class Vision:
                 torch.empty(1, device="cuda")
                 torch.cuda.synchronize()
                 w = load_tower_tensors(model_dir)
-                dtype = os.environ.get("VISION_DS_DTYPE", "fp32")  # fp32 = the reference's numerics (8 Dec GPU check)
+                dtype = os.environ.get("VISION_DS_DTYPE", "bf16")  # DeepSeek's reference dtype; fp32 = mlx_vlm's
                 self.tower = Tower(w, self.vc, dtype=dtype)
                 break
             except Exception as e:  # noqa: BLE001
