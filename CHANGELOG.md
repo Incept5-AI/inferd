@@ -13,6 +13,14 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 
 ## [Unreleased]
 
+## [0.7.4] - 2026-12-11
+
+Images on every model inferd serves, on both platforms: DeepSeek V4.1 Flash (DGX Spark and Mac) and Inkling 2 Mini on
+the Mac join Qwen4-35B-A3B, Qwen3.8-27B and Qwen3.8-Flash-Next. The DGX Spark's vision tower now loads at the default
+start (it failed on 7 of 9 default Qwen4-35B-A3B FP8 starts in 0.7.3), and concurrent image requests no longer run a
+32-64 GB Mac out of GPU memory. Requests without images are byte-identical to 0.7.3 on the models compared; the one
+changed default (a GGUF that serves images keeps 1 GiB for the tower on the Mac) is listed under Changed.
+
 ### Added
 - `backends/metal/gate/refs/commit_check.py` (from pull request #31, by Helder Feixas): scores every committed token of a
   `spec_test` speculative run against single-row plain decoding of the same text, where `tie_check.py` looks only at
@@ -37,6 +45,15 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
   default start of every Mac class, the 32 GB Mac mini M6 included. Requests without images are byte-identical to
   before (served, one request at a time, and the engine's logits). The engine's socket protocol now accepts image
   rows from any per-model server that declares their width (`srv::Engine::hidden`).
+
+### Changed
+- Mac, default sizing of a GGUF start that serves images (a Qwen4-35B-A3B GGUF with its `mmproj-*.gguf`): the KV pool
+  is 1 GiB smaller, kept for the front end's vision tower (64 GB Mac mini, Qwen4 UD-IQ4_XS: 11.3 -> 10.3 GiB). This
+  fixes failed concurrent image requests (see Fixed); `VISION_MARGIN_GIB=0` or `VISION=0` keeps 0.7.3's pool.
+- Mac front-end requirements (`backends/metal/requirements.txt`, used by `./install.sh`): transformers 5.26.0,
+  mlx-vlm 0.8.3, fastapi 0.165.1, uvicorn 0.55.0 (were 5.24.1 / 0.8.1 / 0.165.0 / 0.54.0; #45, #46). Measured on a
+  Mac Studio with Qwen4-35B-A3B and Qwen3.8-Flash-Next: the same answers and gate results; the MLX vision tower's GPU
+  peak under 8 concurrent images is ~0.27 GiB higher (2.56 -> 2.83 GiB).
 
 ### Fixed
 - Mac, Qwen4-35B-A3B folders that keep Qwen's Python tokenizer and nothing else (`tokenization_qwen4.py` and
@@ -97,6 +114,20 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
   with the cause, a fix and per-token evidence. His pull request is merged: the engine keeps 0.7.2's equivalent code
   (both fixes run the same kernel on the same rows) and gains his `commit_check.py`; his write-up is
   docs/EXPERIMENTS.md §12.
+
+### Known issues
+- **Mac, DeepSeek V4.1 Flash and Inkling 2 Mini: no structured output.** A request with `response_format` json_schema
+  (or vLLM's `guided_json` / `structured_outputs.json`) is refused with HTTP 400 (`not supported by ds_server` /
+  `not supported by ink_server yet`); every such request, by design of those two servers. docs/API-COMPAT.md and
+  docs/FEATURES.md list structured output without this exception. On the DGX Spark both models pass the structured
+  output test.
+- **Mac, Inkling 2 Mini: no tool calls in the functionality suite's tool test.** The model answers in text ("I'll check
+  the current weather in Lisbon for you.") instead of calling the tool: 3 of 3 runs (Mac mini M5 Pro twice, Mac Studio
+  once). On the DGX Spark the same test makes the call.
+- Mac, DeepSeek V4.1 Flash: the refusal text for an unsupported request still reads `(contexts, structured output,
+  images)` although images are supported; only the wording is wrong.
+- Mac, conversion cache (unchanged from 0.7.3): a model file replaced in place is still served from its existing
+  `.inferd-cache` entry; remove that entry after changing a file.
 
 ## [0.7.3] - 2026-12-07
 
