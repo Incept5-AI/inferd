@@ -1534,6 +1534,8 @@ def render(body):
     if force:
         kw["enable_thinking"] = False
     thinking = kw.get("enable_thinking", True)
+    if QWEN4_SAMPLING and kw.get("reasoning_effort") in ("off", "none"):
+        thinking = False  # template_kw turns these into thinking off: the reply must not be split as reasoning
     if EFFORT_TEMPLATE:
         thinking = template_kw(kw)["reasoning_effort"] != "no_think"
     if PROFILE:  # the profile maps the switches onto its template and splits the reply itself
