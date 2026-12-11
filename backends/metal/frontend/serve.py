@@ -375,12 +375,12 @@ def _answers_rerendered():
     so a follow-up diverges right before the answer and only the prompt-end snapshot can resume it. There, decode
     snapshots are worse than useless: they make that prompt-end snapshot look redundant (a deeper one on the same
     chain), and slot pressure evicted it first (35B, 16k x 32 follow-ups: 20 of 32 agents re-prefilled, 269 tok/s).
-    INFERD_GEN_SNAP=1/0 overrides the probe."""
+    INFERD_GEN_SNAP=1/0 overrides the probe; "think" is auto plus decode snapshots with thinking on (see below)."""
     v = os.environ.get("INFERD_GEN_SNAP", "auto")
     if v in ("0", "1"):
         return v == "1"
-    if v != "auto":
-        sys.exit(f"serve: INFERD_GEN_SNAP={v!r} is not auto, 0 or 1")
+    if v not in ("auto", "think"):
+        sys.exit(f"serve: INFERD_GEN_SNAP={v!r} is not auto, think, 0 or 1")
     u1, u2, a = ({"role": "user", "content": "Probe question one."}, {"role": "user", "content": "Probe two."},
                  "Probe answer with some words.")
     try:
@@ -394,6 +394,27 @@ def _answers_rerendered():
 
 
 GEN_SNAP = _answers_rerendered()
+
+
+def _thinking_rerendered():
+    """Does the template keep an earlier turn's reasoning byte for byte (Qwen4: preserve_thinking by default)? Then a
+    thinking reply is a resume point too, and an agent's next turn need not prefill the reply again."""
+    u1, u2 = {"role": "user", "content": "Probe question one."}, {"role": "user", "content": "Probe two."}
+    r, a = "Probe reasoning with some words.", "Probe answer with some words."
+    try:
+        on = template_kw({"enable_thinking": True})
+        p1 = tok.apply_chat_template([u1], add_generation_prompt=True, tokenize=False, **on)
+        p2 = tok.apply_chat_template([u1, {"role": "assistant", "content": a, "reasoning_content": r}, u2],
+                                     add_generation_prompt=True, tokenize=False, **on)
+    except Exception:
+        return False
+    return p2.startswith(p1 + r + THINK_END + a)
+
+
+GEN_SNAP_THINK = os.environ.get("INFERD_GEN_SNAP") == "think" and GEN_SNAP and _thinking_rerendered()
+if os.environ.get("INFERD_GEN_SNAP") == "think":
+    print(f"serve: decode snapshots with thinking on: {'on' if GEN_SNAP_THINK else 'off (the template does not keep reasoning as generated)'}",
+          file=sys.stderr, flush=True)
 
 
 def _trims_answers():
@@ -3417,7 +3438,8 @@ async def complete(body, prompts=None):
     if no_cache:
         gen["no_cache"] = 1
     session = policy.get("session")  # validated: 1..128 characters, never truncated
-    if GEN_SNAP and not thinking and not no_cache:  # the next turn re-renders this answer token for token: snapshot while decoding
+    keeps = not thinking or (GEN_SNAP_THINK and (body.get("chat_template_kwargs") or {}).get("preserve_thinking") is not False)
+    if GEN_SNAP and keeps and not no_cache:  # the next turn re-renders this answer token for token: snapshot while decoding
         gen["gen_snap"] = 1
         if TAIL_TRIM:
             gen["tail_trim"] = 1
