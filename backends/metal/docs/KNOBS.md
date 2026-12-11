@@ -1,6 +1,6 @@
 # inferd knobs
 
-Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 556 knobs: 52 same-bits, 88 bit-changing, 221 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 80 experimental, 115 tooling.
+Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 557 knobs: 52 same-bits, 88 bit-changing, 222 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 80 experimental, 115 tooling.
 
 Values are those after the preset layer and before any model rule; `*` = the default has a model / machine / launch rule (see the doc). `--knobs` (or `INFERD_KNOBS=1`) prints the same table from a binary; `--print-config` prints the values a loaded server resolved.
 
@@ -353,7 +353,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `DS_XQMV_MR` | same-bits | deepseek | 1 | 1 | 1 | 1 | DeepSeek ds_xqmv: 0 keeps 8 pairs an expert in the accumulators; any other value (or unset) sizes them for the call's rows (2 / 4 / 8; IDEAS #59, same bits) |
 | `Q4_BLOCK_CAP` | bit-changing? | all | 8 | 8 | 8 | 8 | DFlash2 on Qwen4-35B-A3B: the most rows of a draft block (0.7.1 capped it at 8 for a verify bug found to be the PLE n-gram ids, q4-single 6 Dec) |
 
-## ops (40)
+## ops (41)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -387,6 +387,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `PREFILL_STEP` | bit-changing? | all | 0* | 0* | 0* | 0* | rows a step may hold while nothing decodes [default: 8192 for Flash-Next, else 0] |
 | `PLE_SSD` | bit-changing? | all | -1* | -1* | -1* | -1* | Qwen4 PLE n-gram table: 1 = left on SSD (rows gathered on the host), 0 = in GPU memory, -1 = auto [default: -1 (auto: table > RAM / 4)] |
 | `RESIDENCY` | same-bits | all | 0* | 0* | 0* | 0* | MTLResidencySet over every buffer [default: on with ANE_UNITS > 0 or without neural accelerators, else off] |
+| `KEEPWARM_MS` | bit-changing? | all | 0 | 0 | 0 | 0 | with a residency set: submit an empty-work command buffer every N ms so macOS does not unwire and compress the weights while the server is idle (0 = off) |
 | `SPILL_DIR` | same-bits | all | - | - | - | - | SSD tier directory (off unless set) |
 | `SPILL_GIB` | same-bits | all | 64 | 64 | 64 | 64 | SSD tier quota (GiB) |
 | `SPILL_PERSIST` | same-bits | all | 0 | 0 | 0 | 0 | SSD tier survives restarts |

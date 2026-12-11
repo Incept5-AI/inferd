@@ -28,6 +28,32 @@ struct Gpu {
   // Whoever waits on the step's final buffer checks these for errors, then clears the list.
   std::vector<id<MTLCommandBuffer>> early;
 
+  // KEEPWARM_MS: macOS unwires a residency set a few seconds after the queue goes quiet and then compresses its pages
+  // (M5 Max, 128 GB, 91 GiB allocated: 60 s idle cost the next request 8 s). A 16-byte fill on the same queue keeps the
+  // set wired. The timer lives as long as the process; command queues are thread safe.
+  dispatch_source_t keepwarm_timer = nil;
+  void start_keepwarm(int ms) {
+    id<MTLBuffer> b = [dev newBufferWithLength:16 options:MTLResourceStorageModeShared];
+    [resident addAllocation:b];
+    [resident commit];
+    id<MTLCommandQueue> q = queue;
+    id<MTLResidencySet> set = resident;
+    keepwarm_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+    dispatch_source_set_timer(keepwarm_timer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)ms * NSEC_PER_MSEC), (uint64_t)ms * NSEC_PER_MSEC, NSEC_PER_MSEC * 100);
+    dispatch_source_set_event_handler(keepwarm_timer, ^{
+      @autoreleasepool {
+        [set requestResidency];
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLBlitCommandEncoder> e = [cb blitCommandEncoder];
+        [e fillBuffer:b range:NSMakeRange(0, 16) value:0];
+        [e endEncoding];
+        [cb commit];
+      }
+    });
+    dispatch_resume(keepwarm_timer);
+    fprintf(stderr, "inferd: KEEPWARM_MS=%d\n", ms);
+  }
+
   explicit Gpu(const std::string& metallib) {
     dev = MTLCreateSystemDefaultDevice();
     io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AGXAccelerator"));
@@ -54,6 +80,8 @@ struct Gpu {
       resident = [dev newResidencySetWithDescriptor:d error:&err];
       if (resident) { [resident requestResidency]; [queue addResidencySet:resident]; }
     }
+    const char* kw = knob::raw(KN::KEEPWARM_MS);
+    if (resident && kw && atoi(kw) > 0) start_keepwarm(atoi(kw));
     lib = [dev newLibraryWithURL:[NSURL fileURLWithPath:[NSString stringWithUTF8String:metallib.c_str()]] error:&err];
     if (!lib) { fprintf(stderr, "metallib %s: %s\n", metallib.c_str(), err.localizedDescription.UTF8String); exit(1); }
   }

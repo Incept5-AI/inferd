@@ -255,6 +255,7 @@ constexpr double kBig = 1e18;
   X(QSA_SEL_MEM, Debug, None, Int, 0, "", 0, 1, "Qwen4 sparse attention: 1 = always use the memory-reading top-k selection (qsa_select_mem; the default uses it only past 65,536 groups). Same selections, slower: for checking that both paths agree") \
   X(PLE_SSD, Ops, None, Int, -1, "-1 (auto: table > RAM / 4)", -1, 1, "Qwen4 PLE n-gram table: 1 = left on SSD (rows gathered on the host), 0 = in GPU memory, -1 = auto") \
   X(RESIDENCY, Ops, None, Atoi, 0, "on with ANE_UNITS > 0 or without neural accelerators, else off", -kBig, kBig, "MTLResidencySet over every buffer") \
+  X(KEEPWARM_MS, Ops, None, Atoi, 0, "", 0, 3600000, "with a residency set: submit an empty-work command buffer every N ms so macOS does not unwire and compress the weights while the server is idle (0 = off)") \
   X(SPILL_DIR, Ops, None, Str, 0, "", -kBig, kBig, "SSD tier directory (off unless set)") \
   X(SPILL_GIB, Ops, None, Num, 64, "", 0, 1 << 20, "SSD tier quota (GiB)") \
   X(SPILL_PERSIST, Ops, None, Flag, 0, "", 0, 1, "SSD tier survives restarts") \
