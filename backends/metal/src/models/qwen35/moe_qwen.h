@@ -66,7 +66,7 @@ inline bool Qwen35::ogq_ok(const Layer& ly) const {
   const bool og8 = knob::user_set(KN::MOE_OGQ8) ? knob::i(KN::MOE_OGQ8) != 0 : cfg.qwen4;
   const bool b8 = ly.egu.bits == 8 && ly.edown.bits == 8 && og8;
   // MOE_OGQ_MIX (Qwen4): 4-bit gate/up with 8-bit down or the reverse; each projection takes its own width's omg_gqmm
-  const bool mix_on = knob::i(KN::MOE_OGQ_MIX) != 0;
+  const bool mix_on = knob::i(KN::MOE_OGQ_MIX) == 1;  // 2 / 3: one projection only (encode_moe), diagnostic
   const bool w48 = (ly.egu.bits == 4 || ly.egu.bits == 8) && (ly.edown.bits == 4 || ly.edown.bits == 8);
   const bool mix = mix_on && cfg.qwen4 && og8 && w48 && ly.egu.bits != ly.edown.bits;
   return moe_ogq > 0 && g.nax && ogq_rmap.buf && cfg.experts <= 1024 && (b4 || b8 || mix) &&
@@ -290,7 +290,19 @@ inline void Qwen35::encode_moe(Enc& e, const Layer& ly, int T) {
     return;
   }
   struct { int K, div; } ga{H, k};
-  if (ogq_ok(ly) && moe_ogq == 2) {  // MOE_OGQ=2: gate/up from the token rows in place, silu(gate) * up in its epilogue
+  // MOE_OGQ_MIX 2 / 3 (diagnostic, mixed-width layers only): one projection on omg_gqmm, the other on MLX's gathered qmm
+  const int mixd = cfg.qwen4 && moe_ogq == 2 && ly.egu.bits != ly.edown.bits && g.nax && ogq_rmap.buf ? knob::i(KN::MOE_OGQ_MIX) : 0;
+  if (mixd == 2) {
+    ogq(e, xn, ly.egu, eact, R, T, 0, 2);
+    gqmm(e, eact, ly.edown, edown_out, R);
+  } else if (mixd == 3) {
+    e.k("moe_gather").buf(0, xn).buf(1, mperm).buf(2, mxs).args(3, ga);
+    e.threads(S3(H, R), S3(256));
+    gqmm(e, mxs, ly.egu, egu_out, R);
+    e.k("moe_silu_mul").buf(0, egu_out).buf(1, eact).args(2, ma);
+    e.threads(S3(cfg.moe_inter, R), S3(256));
+    ogq(e, eact, ly.edown, edown_out, R, T, 1, 0);
+  } else if (ogq_ok(ly) && moe_ogq == 2) {  // MOE_OGQ=2: gate/up from the token rows in place, silu(gate) * up in its epilogue
     ogq(e, xn, ly.egu, eact, R, T, 0, 2);
     ogq(e, eact, ly.edown, edown_out, R, T, 1, 0);
   } else if (ogq_ok(ly)) {  // MOE_OGQ=1: both projections on omg_gqmm, the gather and silu_mul as before
