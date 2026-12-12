@@ -347,7 +347,7 @@ constexpr double kBig = 1e18;
   X(ATTN_SPLIT_TGS_MPP, Perf, None, Atoi, 128, "", -kBig, kBig, "attention split threadgroups, attn_mpp") \
   X(ATTN_SPLIT_TGS_MPP32, Perf, None, Atoi, 128, "", -kBig, kBig, "attention split threadgroups, attn_mpp 32-row") \
   X(ATTN_SPLIT_TGS_ONE, Perf, None, Atoi, 0, "max(128, 2 x GPU cores)", -kBig, kBig, "attention split threadgroups, one row") \
-  X(MOE_V2, Perf, None, Atoi, 0, "4 for Flash-Next, else 8", -kBig, kBig, "MoE v2 kernels up to this many rows") \
+  X(MOE_V2, Perf, None, Atoi, 0, "8 for Qwen4-35B-A3B on GPUs of >= 40 cores (not under legacy), 4 for Flash-Next and Qwen4-35B-A3B elsewhere, else 8", -kBig, kBig, "MoE v2 kernels up to this many rows") \
   X(MOE_ROUTER_GEMM, Perf, None, Atoi, 64, "", -kBig, kBig, "35B-A3B router as a GEMM from this many rows (0 off)") \
   X(MOE_QA8_MIN, Perf, None, Atoi, 9, "", -kBig, kBig, "QA8G from this many rows") \
   X(FN_GDN_PIPE, Correctness, Exact, Atoi, 0, "server: auto", 0, 2, "Flash-Next prefill (FN_GDN_PF steps): the Gated DeltaNet recurrence on oMLX 0.8.2's software-pipelined blocked-sequential kernel (kernels/model/gdn_pipe.metal: 8 lanes per value row, 12-token blocks). Same per-step fp32 math as gdn_step_r, another summation order of the two dots: output bits differ (fn-decode §42). 0 = gdn_step_r; 1 = every step on this path; 2 = steps of >= FN_GDN_PIPE_MIN rows (prompt chunks), the rest gdn_step_r. Server default (unset) on Qwen4-35B-A3B: 2 on NAX GPUs, else 0 (2,048-row chunks 3-6% faster at 40k-200k context on an M5 Ultra; 3-64-row steps no faster); the start-up line prints the resolved value. Other models and the test tools: 0") \
@@ -355,9 +355,9 @@ constexpr double kBig = 1e18;
   X(MOE_OGQ, Perf, None, Atoi, 0, "", 0, 2, "default 2 on Flash-Next (26 Nov, identical bits) and, from ogq-all (26 Nov, identical bits in every byte leg), on Qwen3.6-35B-A3B and Inkling 2 Mini (NVFP4 layers); 0 on DeepSeek V4.1 Flash (MXFP4, opt-in). MoE prefill (sorted rows, NAX GPUs, affine 4-bit g64 experts): oMLX 0.8.2's sorted gathered qmm (kernels/moe/omg_gather.metal: segmented single-expert tiles, tile-on-x grid, its _plan per call). 1 = both projections on it (gather + silu_mul unchanged); 2 = also silu(gate) * up in the gate/up epilogue and the token rows read in place (no gather copy). Same bits as MLX's gqmm (fn-decode §42). 0 = off") \
   X(MOE_QA8_WM, Perf, None, Atoi, 1, "", -kBig, kBig, "QA8G tile WM") \
   X(MOE_QA8_WN, Perf, None, Atoi, 2, "", -kBig, kBig, "QA8G tile WN") \
-  X(MOE2_E8, Perf, None, Atoi, 0, "", 0, 1, "four-launch MoE (MOE_V2) also on 8-bit experts (GGUF Q5_K / Q6_K experts widen to 8 bits; q4-single 6 Dec): one read per unique expert for every row that picked it") \
+  X(MOE2_E8, Perf, None, Atoi, 0, "1 for Qwen4-35B-A3B (not under legacy), else 0", 0, 1, "four-launch MoE (MOE_V2) also on 8-bit experts (GGUF Q5_K / Q6_K experts widen to 8 bits; q4-single 6 Dec): one read per unique expert for every row that picked it") \
   X(MOE_SORT_MIN, Perf, None, Atoi, 128, "", -kBig, kBig, "routed rows from which experts are sorted") \
-  X(HC_V2, Perf, None, Atoi, 4, "", -kBig, kBig, "hyper-connection v2 kernels up to this many rows") \
+  X(HC_V2, Perf, None, Atoi, 4, "8 for Qwen4-35B-A3B on GPUs of >= 40 cores (not under legacy), else 4", -kBig, kBig, "hyper-connection v2 kernels up to this many rows") \
   X(HC_NAT, Perf, Exact, Atoi, 0, "", 0, 1, "hyper-connection v2 kernels read native-width (4-bit) copies of their weights (hc_ndn / hc_umn: byte-identical to the widened 8-bit copy, half the bytes; ~170 MB more memory on Qwen4-35B)") \
   X(HC_FUSE_UP, Perf, None, Atoi, 1, "", -kBig, kBig, "rows up to which the HC up-projection is fused") \
   X(GDN_PF_ALL, Perf, None, Atoi, 1, "", -kBig, kBig, "GDN prefill kernel for every chunk") \

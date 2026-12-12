@@ -109,11 +109,16 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   }
   void knobs() {
     knobs_ix();
-    hc_v2 = knob::i(KN::HC_V2);
+    // gap-verify (12 Dec): Qwen4-35B-A3B's 8-row verify block and its decode rows on the four-launch MoE (8-bit experts
+    // included) and the two-launch hyper-connection. Reorders, gated as D16 asks; not under `legacy`.
+    // MOE2_E8 everywhere (decode: Studio 9.35 -> 7.83 ms a step, M5 Pro 16.4 -> 15.9); the 8-row routes only on GPUs of
+    // >= 40 cores (the M5 Ultra: 8-row step 16.0 -> 15.3 ms; on the 20-core M5 Pro they are slower than 0.7.5's).
+    const bool q4v = cfg.qwen4_moe && knob::g_preset != "legacy", q4w = q4v && g.cores >= 40;
+    hc_v2 = knob::i(KN::HC_V2, q4w ? 8 : 4);
     hc_nat = knob::i(KN::HC_NAT) != 0;
     // Qwen3.6-35B-A3B (2026-11-04): up to 8 rows (one DFlash2 verify block), 8-bit router through moe_router8
-    moe_v2 = knob::i(KN::MOE_V2, cfg.qwen4 ? 4 : 8);
-    moe2_e8 = knob::i(KN::MOE2_E8);
+    moe_v2 = knob::i(KN::MOE_V2, q4w ? 8 : cfg.qwen4 ? 4 : 8);
+    moe2_e8 = knob::i(KN::MOE2_E8, q4v ? 1 : 0);
     // ROW_INV (28 Nov): auto under `exact` on the Qwen MoE targets of this path (not Flash-Next, Gemma)
     // with the kernels it needs (NAX GPU for wxa16t, attn_gqa_row, the four-launch MoE). Resolved again on the second
     // knobs() call, once use_gqa is known.

@@ -233,7 +233,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `ATTN_SPLIT_TGS_MPP` | bit-changing? | all | 128 | 128 | 128 | 128 | attention split threadgroups, attn_mpp |
 | `ATTN_SPLIT_TGS_MPP32` | bit-changing? | all | 128 | 128 | 128 | 128 | attention split threadgroups, attn_mpp 32-row |
 | `ATTN_SPLIT_TGS_ONE` | bit-changing? | all | 0* | 0* | 0* | 0* | attention split threadgroups, one row [default: max(128, 2 x GPU cores)] |
-| `MOE_V2` | bit-changing? | qwen moe, flash-next | 0* | 0* | 0* | 0* | MoE v2 kernels up to this many rows [default: 4 for Flash-Next, else 8] |
+| `MOE_V2` | bit-changing? | qwen moe, flash-next | 0* | 0* | 0* | 0* | MoE v2 kernels up to this many rows [default: 8 for Qwen4-35B-A3B on GPUs of >= 40 cores (not under legacy), 4 for Flash-Next and Qwen4-35B-A3B elsewhere, else 8] |
 | `MOE_ROUTER_GEMM` | bit-changing? | qwen moe, flash-next | 64 | 64 | 64 | 64 | 35B-A3B router as a GEMM from this many rows (0 off) |
 | `MOE_QA8_MIN` | bit-changing? | qwen moe, flash-next | 9 | 9 | 9 | 9 | QA8G from this many rows |
 | `FN_GDN_PIPE_MIN` | bit-changing? | flash-next | 128 | 128 | 128 | 128 | FN_GDN_PIPE=2: the fewest rows a step needs for its GDN recurrence to take gdn_pipe (Qwen4-35B-A3B, M5 Ultra: gdn_pipe 0.6% slower at 32 rows, even at 64, 1.3% faster at 128, 2.9% at 256) |
@@ -242,7 +242,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `MOE_QA8_WN` | bit-changing? | qwen moe, flash-next | 2 | 2 | 2 | 2 | QA8G tile WN |
 | `MOE2_E8` | bit-changing? | all | 0 | 0 | 0 | 0 | four-launch MoE (MOE_V2) also on 8-bit experts (GGUF Q5_K / Q6_K experts widen to 8 bits; q4-single 6 Dec): one read per unique expert for every row that picked it |
 | `MOE_SORT_MIN` | bit-changing? | qwen moe, flash-next | 128 | 128 | 128 | 128 | routed rows from which experts are sorted |
-| `HC_V2` | bit-changing? | flash-next | 4 | 4 | 4 | 4 | hyper-connection v2 kernels up to this many rows |
+| `HC_V2` | bit-changing? | flash-next | 4* | 4* | 4* | 4* | hyper-connection v2 kernels up to this many rows [default: 8 for Qwen4-35B-A3B on GPUs of >= 40 cores (not under legacy), else 4] |
 | `HC_NAT` | bit-changing? | flash-next | 0 | 0 | 0 | 0 | hyper-connection v2 kernels read native-width (4-bit) copies of their weights (hc_ndn / hc_umn: byte-identical to the widened 8-bit copy, half the bytes; ~170 MB more memory on Qwen4-35B) |
 | `HC_FUSE_UP` | bit-changing? | flash-next | 1 | 1 | 1 | 1 | rows up to which the HC up-projection is fused |
 | `GDN_PF_ALL` | bit-changing? | all | 1 | 1 | 1 | 1 | GDN prefill kernel for every chunk |
