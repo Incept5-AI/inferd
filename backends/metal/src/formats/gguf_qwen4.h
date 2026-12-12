@@ -51,7 +51,10 @@ struct GgufQwen4Source : TensorSource {
   const GgufSource& g0() const { return *shards[0]; }
   int64_t meta(const std::string& k) const {
     if (!g0().cfg.has(k)) bad("metadata " + k + " missing");
-    return g0().cfg[k].i64();
+    int64_t v = 0;
+    try { v = g0().cfg[k].i64(); } catch (const std::exception&) { bad("metadata " + k + " is not an integer"); }
+    if (v < 0 || v > (1ll << 31) - 1) bad("metadata " + k + " out of range");  // callers narrow to int (GGUF-THREATS 6.2)
+    return v;
   }
   int shard_of(const std::string& s) const {
     for (size_t i = 0; i < shards.size(); i++) if (shards[i]->t.count(s)) return (int)i;

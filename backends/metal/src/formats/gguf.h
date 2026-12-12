@@ -17,7 +17,9 @@
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <algorithm>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 #include "affine.h"
@@ -322,7 +324,7 @@ struct GgufSource : TensorSource {
           if (depth > 2) bad("nested arrays");
           const uint32_t et = u32();
           const uint64_t n = u64();
-          if (n > fsize) bad("array longer than the file");
+          if (n > fsize || n > (1u << 24)) bad("array of more than 16M elements");  // memory cap (GGUF-THREATS 6.2)
           v.type = json::Value::Arr;
           v.a.reserve(std::min<uint64_t>(n, 1 << 20));
           for (uint64_t i = 0; i < n; i++) v.a.push_back(value(et, depth + 1));
@@ -340,15 +342,21 @@ struct GgufSource : TensorSource {
     const uint64_t nt = u64(), nkv = u64();
     if (nt > (1u << 24) || nkv > (1u << 24)) bad("tensor or metadata count out of range");
     cfg.type = json::Value::Obj;
+    std::set<std::string> seen_keys;
     for (uint64_t i = 0; i < nkv; i++) {
       const std::string k = str();
       const uint32_t ty = u32();
       json::Value v = value(ty, 0);
+      if (!seen_keys.insert(k).second) bad("metadata key " + k + " appears twice");
       if (k.rfind("tokenizer.", 0) == 0 && v.type == json::Value::Arr) continue;  // vocab tables: not config
       cfg.o[k] = v;
     }
-    if (cfg.has("general.alignment")) alignment = (uint64_t)cfg["general.alignment"].i64();
-    if (!alignment || (alignment & (alignment - 1))) bad("general.alignment must be a power of two");
+    if (cfg.has("general.alignment")) {  // a number in a small range before it is read as one (GGUF-THREATS 6.3)
+      const json::Value& al = cfg["general.alignment"];
+      if (al.type != json::Value::Num || !(al.n >= 1 && al.n <= 65536)) bad("general.alignment out of range");
+      alignment = (uint64_t)al.n;
+    }
+    if (!alignment || (alignment & (alignment - 1)) || alignment > 65536) bad("general.alignment must be a power of two <= 65536");
     struct Info { std::string name; std::vector<int64_t> ne; uint32_t type; uint64_t off; };
     std::vector<Info> infos;
     for (uint64_t i = 0; i < nt; i++) {
@@ -366,6 +374,8 @@ struct GgufSource : TensorSource {
       infos.push_back(in);
     }
     data_off = (pos + alignment - 1) / alignment * alignment;
+    struct Ext { uint64_t off, n; std::string name; };
+    std::vector<Ext> extents;
     for (auto& in : infos) {
       const gguf::TypeInfo ty = gguf::type_info(in.type);
       if (!ty.block) bad(in.name + ": ggml type " + std::to_string(in.type));
@@ -373,7 +383,8 @@ struct GgufSource : TensorSource {
       for (auto d : in.ne) { if (elems > (1ull << 40) / (uint64_t)d) bad(in.name + ": too large"); elems *= (uint64_t)d; }
       if (in.ne[0] % ty.block) bad(in.name + ": row of " + std::to_string(in.ne[0]) + " is not whole " + ty.name + " blocks");
       const uint64_t nbytes = elems / ty.block * ty.bytes;
-      if (in.off % alignment || in.off > fsize - data_off || nbytes > fsize - data_off - in.off) bad(in.name + ": data outside the file");
+      if (data_off > fsize || in.off % alignment || in.off > fsize - data_off || nbytes > fsize - data_off - in.off) bad(in.name + ": data outside the file");
+      extents.push_back({in.off, nbytes, in.name});
       std::vector<int64_t> shape(in.ne.rbegin(), in.ne.rend());  // canonical: slowest first ([N, K])
       const bool native = in.type == gguf::F32 || in.type == gguf::F16 || in.type == gguf::BF16;
       TensorInfo ti{native ? fd : -1 - (int)gtype.size(), native ? ty.name : "BF16", shape, (size_t)(data_off + in.off),
@@ -384,6 +395,9 @@ struct GgufSource : TensorSource {
       raw_bytes[in.name] = nbytes;
       raw_off[in.name] = data_off + in.off;
     }
+    std::sort(extents.begin(), extents.end(), [](const Ext& a, const Ext& b) { return a.off < b.off; });
+    for (size_t i = 1; i < extents.size(); i++)  // offsets and sizes are bounded by the file above: no wrap
+      if (extents[i - 1].off + extents[i - 1].n > extents[i].off) bad(extents[i - 1].name + " and " + extents[i].name + ": data overlap");
     // content id: sha256 of the header bytes and the file size
     unsigned char hd[CC_SHA256_DIGEST_LENGTH];
     CC_SHA256(buf.data(), (CC_LONG)std::min<uint64_t>(pos, buf.size()), hd);
@@ -417,6 +431,28 @@ struct GgufSource : TensorSource {
       gguf::dequant(ty, rp + (size_t)r0 * rb, (size_t)n * KK, op + (size_t)r0 * KK);
     });
     return out;
+  }
+  // The stored blocks of rows [r0, r0 + nr) of tensor `name` (canonical [.., K] layout), copied as they are into dst
+  // (nr x row_bytes bytes): the native-block path (GGUF_NATIVE). Every bound is checked here again, not only at parse.
+  size_t row_bytes(const std::string& name) const {
+    const TensorInfo& ti = t.at(name);
+    const gguf::TypeInfo inf = gguf::type_info(gtype.at(name));
+    if (!inf.block || ti.shape.back() % inf.block) bad(name + ": rows are not whole blocks");
+    return (size_t)(ti.shape.back() / inf.block) * (size_t)inf.bytes;
+  }
+  int64_t rows_of(const std::string& name) const {
+    const TensorInfo& ti = t.at(name);
+    int64_t rows = 1;
+    for (size_t i = 0; i + 1 < ti.shape.size(); i++) rows *= ti.shape[i];
+    return rows;
+  }
+  void read_raw_rows(const std::string& name, int64_t r0, int64_t nr, void* dst, size_t cap) const {
+    const size_t rb = row_bytes(name);
+    const int64_t rows = rows_of(name);
+    if (r0 < 0 || nr < 0 || r0 > rows || nr > rows - r0) bad(name + ": raw row range");
+    if ((size_t)nr > cap / std::max<size_t>(rb, 1)) bad(name + ": raw rows larger than the destination");
+    if ((uint64_t)rows * rb != raw_bytes.at(name)) bad(name + ": raw size");
+    if (!SafetensorsSource::pread_all(fd, dst, (size_t)nr * rb, raw_off.at(name) + (size_t)r0 * rb)) bad(name + ": short read");
   }
   void read(const TensorInfo& ti, void* dst) const override {
     if (ti.fd >= 0) {
