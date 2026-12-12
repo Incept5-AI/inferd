@@ -13,6 +13,35 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 
 ## [Unreleased]
 
+### Breaking
+- Mac, Qwen4-35B-A3B: **the drafter is now chosen per machine.** A start with no `--draft`, `DRAFT`, `MTP` or
+  `DRAFT_CHOICE` takes the drafter measured fastest for its chip class (Mac Studio M5 Ultra, M5 / M6 Pro and Max, 32 GB
+  Macs with GPU neural accelerators such as the Mac mini M6, and M1-M4) and its `--agents` band, from a table in `run.sh`
+  (`Q4_DRAFT_TABLE`; docs/RUN.md "Choosing a drafter for Qwen4"): mostly a DFlash2 drafter from 2 agents up, where
+  0.7.5's default MTP head stops drafting and ran below no drafter at all at 16-64 agents. A drafter that is not on disk
+  at its pinned revision, or that the memory guard refuses, falls back to the next one measured; nothing is downloaded.
+  `run.sh: drafter:` names the choice and the reason, and `DRAFT_REASON` carries it to `--print-config`. Drafting is
+  verified on the target, but on Qwen4 drafted replies can differ from plain decoding at near-ties (0.7.3 notes), so
+  replies can change where the default drafter changed: a minor-release change. To keep 0.7.5's choice:
+  `DRAFT_CHOICE=mtp` (or `MTP=1`). Measured in results `gap-draft-2026-12-12` (quick64 and ctxbench, exact, two
+  interleaved runs a cell, wall power logged).
+
+### Added
+- Mac, a config file for `run.sh start`: `${INFERD_CONFIG:-~/.config/inferd/config}`, one `NAME=value` knob a line
+  (`#` comments). The environment wins over the file and the command line over both; an unknown knob or a malformed
+  line stops the start.
+- Mac, `DRAFT_CHOICE=auto|mtp|q4-dflash|q4-dflash-inco|none` (environment or config file): which Qwen4-35B-A3B drafter
+  a start uses when `--draft`, `DRAFT` and `MTP` are not given; `auto` (the default) is the per-machine table.
+- Mac, `q4-dflash-inco`: Inco AI's DFlash2 drafter for Qwen4-35B-A3B (`incoai/Qwen4-35B-A3B-DFlash2` @ c5a91526, a
+  fine-tune of RadixArk's on long contexts; `./install.sh --model q4-dflash-inco`, 790 MB; `--draft q4-dflash-inco`).
+- Mac, `run.sh start ... --print-config`: loads the model as that start would and prints every knob as the engine
+  resolved it (including the drafter choice and why), then exits; no front end.
+- `run.sh plan` / `build/load_plan` print the size of Qwen4's PLE n-gram table.
+
+### Fixed
+- Mac, Qwen4-35B-A3B on 32 GB Macs: run.sh's drafter memory guard counted the PLE n-gram table as GPU memory although
+  the engine leaves it on the SSD there (11.9 GiB), so it refused every DFlash2 drafter (`DRAFT_AUTO_AGENTS`).
+
 ## [0.7.5] - 2026-12-12
 
 0.7.4 was prepared but never published; 0.7.5 is the first release after 0.7.3 and contains everything below. Beyond

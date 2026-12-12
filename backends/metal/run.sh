@@ -523,6 +523,9 @@ q4_auto_mem() {
   if [[ $ple == <->(|.<->) ]] && { [[ ${PLE_SSD:-} == 1 ]] || { [[ ${PLE_SSD:--1} == -1 ]] && (( ple > RAM_GB / 4.0 )); }; }; then
     w=$(( w - ple ))
   fi
+  # ... and so is the MTP head, which neither side of this comparison loads (a DFlash2 drafter, or no drafter)
+  local hd=$(print -r -- "$lp" | sed -n 's|.*MTP head \([0-9.]*\) GiB.*|\1|p')
+  [[ $hd == <->(|.<->) ]] && w=$(( w - hd ))
   if [[ ${KV8:-} == 1 ]] || [[ -z ${KV8:-} && ${INFERD_PRESET:-exact} == (fast|legacy) ]]; then bpt=$(( kvb[2] * 1048576.0 / 32 ))
   else bpt=$(( kvb[1] * 1048576.0 / 32 )); fi
   metal_budget; budget=$REPLY
@@ -544,19 +547,21 @@ q4_auto_mem() {
 # drafter falls back to the next measured one and never to a download. Classes (q4_chip_class): ultra = M5 / M6 Ultra
 # (Mac Studio), pro = M5 / M6 Pro and Max with 48 GB or more, 32gb = a GPU with neural accelerators and under 48 GB
 # (Mac mini M6), no-nax = M1-M4 (no GPU neural accelerators; measured on the M4 Pro). Above the last band (and above
-# DRAFT_AUTO_MAX_AGENTS) the start keeps the MTP head, which drafts only up to MTP_MAX_DEC decoders: plain decoding.
+# DRAFT_AUTO_MAX_AGENTS, default 128) the start drafts with nothing: at 384 agents DFlash2 cost 12% on the Mac Studio, and the
+# MTP head, which drafts only up to MTP_MAX_DEC decoders, ran 3-5% below no drafter at 16-64 agents.
 Q4_DRAFT_TABLE=(
-  # class   agents    fastest first
-  ultra     1 1       q4-dflash-inco q4-dflash mtp none
-  ultra     2 4       mtp q4-dflash-inco q4-dflash none
-  ultra     5 128     q4-dflash-inco q4-dflash mtp none
-  pro       1 1       q4-dflash-inco q4-dflash mtp none
-  pro       2 4       mtp q4-dflash-inco q4-dflash none
-  pro       5 128     q4-dflash-inco q4-dflash mtp none
-  32gb      1 2       mtp q4-dflash-inco q4-dflash none
-  32gb      3 128     q4-dflash-inco q4-dflash none
-  no-nax    1 4       mtp q4-dflash-inco q4-dflash none
-  no-nax    5 128     none
+  # class  agents  fastest first          quick64 x 8k exact, 2 interleaved runs, tok/s (results/gap-draft-2026-12-12)
+  ultra    1 1     mtp q4-dflash-inco q4-dflash none   # M5 Ultra: MTP 347, Inco 275, RadixArk 272, none 138
+  ultra    2 4     q4-dflash-inco q4-dflash mtp none   # 4: 731 / 733 / 632 / 355 (2: DFlash2 ahead, mac-q4-dflash2-2026-12-05)
+  ultra    5 128   q4-dflash-inco q4-dflash none mtp   # 16: 1,483 / 1,458 / none 726 / MTP 691; 64: 2,370 / 2,350 / 1,499 / 1,423
+  pro      1 1     mtp q4-dflash q4-dflash-inco none   # M5 Pro: MTP 155, RadixArk 133, Inco 124, none 67
+  pro      2 4     q4-dflash q4-dflash-inco mtp none   # 4: 278 / 282 / 250 / 152
+  pro      5 128   q4-dflash q4-dflash-inco none mtp   # 16: 482 / 476 / none 307 / MTP 300
+  32gb     1 1     mtp q4-dflash-inco q4-dflash none   # M6 32 GB (x 4k): MTP 107, Inco 88, RadixArk 83, none 45
+  32gb     2 128   q4-dflash-inco q4-dflash none       # 2: 134 / 120 / none 70 / MTP 77; 4: 168 / 172 / 95, MTP does not start (no KV left)
+  no-nax   1 1     q4-dflash-inco mtp q4-dflash none   # M4 Pro: Inco 107, MTP 106 (a tie; fresh-text decode: DFlash2 +10-20%)
+  no-nax   2 4     mtp q4-dflash-inco q4-dflash none   # 4: MTP 176, Inco 152, RadixArk 152, none 125
+  no-nax   5 128   q4-dflash-inco q4-dflash none mtp   # 16: 251 / 243 / none 166 / MTP 158
 )
 q4_chip_class() {  # -> CHIP (the chip's name), CHIP_CLASS (a Q4_DRAFT_TABLE class)
   local g=0 t=
@@ -616,8 +621,8 @@ q4_drafter() {
       (( hi )) && q4_draft_row $CHIP_CLASS $hi && order=($reply)
     fi
     if (( mx > 0 && n > mx )) || (( ! ${#order} )); then
-      order=(mtp none)
-      src="table: ${CHIP:-this chip} ($CHIP_CLASS), $n agents: above the measured bands (DFlash2 costs more than it saves when this many decode at once; MTP drafts only up to MTP_MAX_DEC decoders)"
+      order=(none)
+      src="table: ${CHIP:-this chip} ($CHIP_CLASS), $n agents: above the measured bands (DFlash2 cost more than it saved at 384 agents on the Mac Studio; the MTP head drafts only up to MTP_MAX_DEC decoders and ran below no drafter at 16-64)"
     else
       src="table: ${CHIP:-this chip} ($CHIP_CLASS), $n agents"
     fi
@@ -637,7 +642,7 @@ q4_drafter() {
         if [[ $ch == auto ]]; then  # the memory guard (0.7.1): KV must still hold the agents' contexts with the drafter
           if ! q4_auto_mem $RUNNING $SNAPS; then skip+=("$c: no memory estimate for this checkpoint (build/load_plan)"); continue; fi
           if (( AK_WITH < AK_NEED && AK_WITH < AK_WITHOUT )); then
-            skip+=("$c: memory guard: KV would be ~$(gib1 $AK_WITH) GiB, below the $RUNNING agents' contexts (~$(gib1 $AK_NEED) GiB at --agent-context $ACTX)")
+            skip+=("$c: memory guard: KV would be ~$(gib1 $AK_WITH) GiB with it (~$(gib1 $AK_WITHOUT) without), below the $RUNNING agents' contexts (~$(gib1 $AK_NEED) GiB at --agent-context $ACTX)")
             continue
           fi
         fi

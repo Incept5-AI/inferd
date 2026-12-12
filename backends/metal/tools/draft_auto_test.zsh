@@ -25,7 +25,8 @@ for d in RadixArk-Qwen4-35B-A3B-Dflash2 incoai-Qwen4-35B-A3B-DFlash2; do
 done
 fails=0
 run() {  # label expect-regex [env ...] -- [run.sh start args ...]
-  local label=$1 want=$2; shift 2; local ev=(); while [[ $1 != -- ]]; do ev+=$1; shift; done; shift
+  local label=$1 want=$2; shift 2; local ev=(); while (( $# )) && [[ $1 != -- ]]; do ev+=$1; shift; done
+  (( $# )) || { print -r -- "FAIL $label: the case has no -- separator"; fails=$(( fails + 1 )); return; }; shift
   local out
   out=$(env -u DRAFT -u MTP -u DRAFT_AUTO_AGENTS -u DRAFT_AUTO_MAX_AGENTS -u DRAFT_CHOICE -u INFERD_CHIP \
         HF_HUB_CACHE=$T/empty/hub LMSTUDIO_MODELS=$T/lms INFERD_CACHE=$T/cache INFERD_CONFIG=${CFG:-$T/none.conf} \
@@ -44,27 +45,29 @@ NONAX=(INFERD_CHIP="Apple M4 Pro" INFERD_RAM_GB=64 INFERD_METAL_GIB=51.8)
 A=(--context 16384 --agent-context 8192)
 DR=drafter:  # the start line
 # --- the table, one case per row (Q4_DRAFT_TABLE): the first drafter of the row, everything on disk
-run "ultra, 1 agent"      "$DR q4-dflash-inco .*\(table: Apple M5 Ultra \(ultra\), 1 agents\)" $ULTRA -- --agents 1 $A
-run "ultra, 4 agents"     "$DR the checkpoint's MTP head \(table: Apple M5 Ultra \(ultra\), 4 agents\)" $ULTRA -- --agents 4 $A
+run "ultra, 1 agent"      "$DR the checkpoint's MTP head \(table: Apple M5 Ultra \(ultra\), 1 agents\)" $ULTRA -- --agents 1 $A
+run "ultra, 4 agents"     "$DR q4-dflash-inco .*\(table: Apple M5 Ultra \(ultra\), 4 agents\)" $ULTRA -- --agents 4 $A
 run "ultra, 64 agents"    "$DR q4-dflash-inco .*\(table: Apple M5 Ultra \(ultra\), 64 agents\)" $ULTRA -- --agents 64 $A
 run "ultra, 64 agents: DRAFT on the engine line, no MTP=1" "^engine .*DRAFT=[^ ]*incoai-Qwen4-35B-A3B-DFlash2" $ULTRA -- --agents 64 $A
 run "ultra, 64 agents: no MTP=1" '!^engine .* MTP=1' $ULTRA -- --agents 64 $A
-run "pro, 1 agent"        "$DR q4-dflash-inco .*\(table: Apple M5 Pro \(pro\), 1 agents\)" $PRO -- --agents 1 $A
-run "pro, 4 agents"       "$DR the checkpoint's MTP head \(table: Apple M5 Pro \(pro\), 4 agents\)" $PRO -- --agents 4 $A
-run "pro, 16 agents"      "$DR q4-dflash-inco .*\(table: Apple M5 Pro \(pro\), 16 agents\)" $PRO -- --agents 16 $A
+run "pro, 1 agent"        "$DR the checkpoint's MTP head \(table: Apple M5 Pro \(pro\), 1 agents\)" $PRO -- --agents 1 $A
+run "pro, 4 agents"       "$DR q4-dflash [^ ]*RadixArk.*\(table: Apple M5 Pro \(pro\), 4 agents\)" $PRO -- --agents 4 $A
+run "pro, 16 agents"      "$DR q4-dflash [^ ]*RadixArk.*\(table: Apple M5 Pro \(pro\), 16 agents\)" $PRO -- --agents 16 $A
 run "32gb, 1 agent"       "$DR the checkpoint's MTP head \(table: Apple M6 \(32gb\), 1 agents\)" $SMALL -- --agents 1 $A
 run "32gb, 4 agents"      "$DR q4-dflash-inco .*\(table: Apple M6 \(32gb\), 4 agents\)" $SMALL -- --agents 4 --context 8192 --agent-context 4096
-run "no-nax, 1 agent"     "$DR the checkpoint's MTP head \(table: Apple M4 Pro \(no-nax\), 1 agents\)" $NONAX -- --agents 1 $A
-run "no-nax, 16 agents"   "$DR none \(table: Apple M4 Pro \(no-nax\), 16 agents\)" $NONAX -- --agents 16 $A
+run "no-nax, 1 agent"     "$DR q4-dflash-inco .*\(table: Apple M4 Pro \(no-nax\), 1 agents\)" $NONAX -- --agents 1 $A
+run "no-nax, 4 agents"     "$DR the checkpoint's MTP head \(table: Apple M4 Pro \(no-nax\), 4 agents\)" $NONAX -- --agents 4 $A
+run "no-nax, 16 agents"   "$DR q4-dflash-inco .*\(table: Apple M4 Pro \(no-nax\), 16 agents\)" $NONAX -- --agents 16 $A
 run "M5 Max 128 GB is the pro class" "\(table: Apple M5 Max \(pro\), 16 agents\)" INFERD_CHIP="Apple M5 Max" INFERD_RAM_GB=128 INFERD_METAL_GIB=96 -- --agents 16 $A
 run "no --agents: the sizing's agents (Studio 64)" "\(table: Apple M5 Ultra \(ultra\), 64 agents\)" $ULTRA -- $A
 run "the reason reaches the engine (DRAFT_REASON, dry-run line)" "^          \(chosen: q4-dflash-inco .*table" $ULTRA -- --agents 64 $A
 # --- fallbacks
 run "Inco's not on disk: RadixArk's, with the reason" "$DR q4-dflash .*RadixArk.*\(table: .*\); skipped: q4-dflash-inco: incoai/Qwen4-35B-A3B-DFlash2 at revision c5a9152 is not on this Mac" $ULTRA INFERD_MODELS=$T/onlyr -- --agents 64 $A
-run "neither on disk: the next measured (MTP head)" "$DR the checkpoint's MTP head \(table: .*\); skipped: q4-dflash-inco: .*; q4-dflash: " $ULTRA INFERD_MODELS=$T/empty -- --agents 64 $A
-run "not the pinned revisions: as not on disk" "$DR the checkpoint's MTP head .*skipped: q4-dflash-inco: .* is not on this Mac" $ULTRA INFERD_MODELS=$T/fake -- --agents 64 $A
-run "memory guard, 64 GB, 64 agents x 16k: MTP head" "$DR the checkpoint's MTP head .*skipped: q4-dflash-inco: memory guard: KV would be" $PRO -- --agents 64 --context 16384 --agent-context 16384
-run "above the bands (DRAFT_AUTO_MAX_AGENTS 128): MTP head" "$DR the checkpoint's MTP head \(table: .*384 agents: above the measured bands" $ULTRA -- --agents 384 --context 8192 --agent-context 4096
+run "neither on disk: the next measured (none at 64 agents)" "$DR none \(table: .*\); skipped: q4-dflash-inco: .*; q4-dflash: " $ULTRA INFERD_MODELS=$T/empty -- --agents 64 $A
+run "neither on disk, 4 agents: the next measured (MTP head)" "$DR the checkpoint's MTP head \(table: .*\); skipped: q4-dflash-inco: .*; q4-dflash: " $ULTRA INFERD_MODELS=$T/empty -- --agents 4 $A
+run "not the pinned revisions: as not on disk" "$DR none .*skipped: q4-dflash-inco: .* is not on this Mac" $ULTRA INFERD_MODELS=$T/fake -- --agents 64 $A
+run "memory guard, 64 GB, 64 agents x 16k: no drafter" "$DR none .*skipped: q4-dflash: memory guard: KV would be" $PRO -- --agents 64 --context 16384 --agent-context 16384
+run "above the bands (DRAFT_AUTO_MAX_AGENTS 128): no drafter" "$DR none \(table: .*384 agents: above the measured bands" $ULTRA -- --agents 384 --context 8192 --agent-context 4096
 run "DRAFT_AUTO_MAX_AGENTS=0: no upper bound" "$DR q4-dflash-inco .*\(table: .*384 agents\)" $ULTRA DRAFT_AUTO_MAX_AGENTS=0 -- --agents 384 --context 8192 --agent-context 4096
 # --- overrides, in order
 run "--draft none" "$DR none \(--draft none\)" $ULTRA -- --agents 64 $A --draft none
@@ -101,7 +104,7 @@ GF=(); [[ -d $M ]] && GF=($M/*.gguf(N)) && GF=(${(o)GF:#*/mtp-*}) && GF=(${GF:#*
 if (( ${#GF} )); then
   M0=$M M=${GF[1]}
   run "GGUF file, ultra, 64 agents: table" "$DR q4-dflash-inco .*\(table: Apple M5 Ultra \(ultra\), 64 agents\)" $ULTRA -- --agents 64 $A
-  run "GGUF file, memory guard, 64 GB, 64 agents x 16k: MTP head" "$DR the checkpoint's MTP head .*memory guard" $PRO -- --agents 64 --context 16384 --agent-context 16384
+  run "GGUF file, memory guard, 64 GB, 64 agents x 16k: no drafter" "$DR none .*memory guard" $PRO -- --agents 64 --context 16384 --agent-context 16384
   M=$M0
 else
   print -r -- "skip GGUF-file cases: $M is not a GGUF folder or file"
