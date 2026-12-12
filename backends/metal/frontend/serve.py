@@ -1,7 +1,7 @@
 # OpenAI-compatible HTTP front end for inferd (the native engine).
 # Handles chat templating and tokenization, streams tokens back as SSE; inferd does all model work.
 #   python serve.py --model <dir> --socket <run dir>/inferd.sock --port 8300 [--name <id>; default from config.json] (run.sh starts both)
-import argparse, array, asyncio, binascii, collections, contextlib, glob, hmac, ipaddress, itertools, json, math
+import argparse, array, ast, asyncio, binascii, collections, contextlib, glob, hmac, ipaddress, itertools, json, math
 import contextvars, mmap, os, re, secrets, signal, stat, sys, threading, time, uuid
 
 from jinja2 import TemplateError
@@ -1071,6 +1071,35 @@ def _param_types(tools):
     return out
 
 
+def _coerce_param(v, typ):
+    """A non-string parameter's text -> its value. JSON first; then what the model writes instead (Python's True / False /
+    None, single-quoted lists and dicts, "3.0" for an integer) when the schema says which type it wants, as the
+    reference Qwen parsers do. Anything else stays the text it was."""
+    try:
+        r = json.loads(v)
+        return int(r) if typ == "integer" and isinstance(r, float) and r == int(r) else r  # "3.0" for an integer
+    except ValueError:
+        pass
+    t = v.strip()
+    if typ == "boolean" and t.lower() in ("true", "false"):
+        return t.lower() == "true"
+    if typ == "null" and t.lower() in ("none", "null"):
+        return None
+    if typ in ("integer", "number"):
+        try:
+            f = float(t)
+            return int(f) if typ == "integer" and f == int(f) else f
+        except ValueError:
+            return v
+    if typ in ("array", "object"):
+        try:
+            r = ast.literal_eval(t)
+            return r if isinstance(r, (list, dict)) else v
+        except (ValueError, SyntaxError):
+            return v
+    return v
+
+
 def parse_tool_calls(text, tools=None):
     """-> (content before the first call or None, [OpenAI tool_calls]). No markup: (text, [])."""
     i = text.find(TOOL_OPEN)
@@ -1081,10 +1110,7 @@ def parse_tool_calls(text, tools=None):
         name, schema, arguments = m.group(1), types.get(m.group(1), {}), {}
         for k, v in _PARAM_RE.findall(m.group(2)):
             if schema.get(k) != "string":  # numbers, booleans, arrays, objects arrive as JSON text
-                try:
-                    v = json.loads(v)
-                except ValueError:
-                    pass
+                v = _coerce_param(v, schema.get(k))
             arguments[k] = v
         calls.append({"id": f"call_{uuid.uuid4().hex[:24]}", "type": "function",
                       "function": {"name": name, "arguments": json.dumps(arguments, ensure_ascii=False)}})

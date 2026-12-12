@@ -4,12 +4,12 @@
 import ast, json, os, re, unittest, uuid
 
 _SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "serve.py")
-_WANT = {"TOOL_OPEN", "_TOOL_RE", "_PARAM_RE", "_param_types", "parse_tool_calls", "_template_messages",
+_WANT = {"TOOL_OPEN", "_TOOL_RE", "_PARAM_RE", "_param_types", "_coerce_param", "parse_tool_calls", "_template_messages",
          "parse_stop", "_first_stop", "cut_at_stop", "StopMatcher", "_held", "ToolDialect", "_DSML", "TOOL_DIALECTS", "tool_dialect", "ToolStream"}
 _tree = ast.parse(open(_SRC).read())
 _nodes = [n for n in _tree.body if (isinstance(n, (ast.FunctionDef, ast.ClassDef)) and n.name in _WANT)
           or (isinstance(n, ast.Assign) and any(getattr(t, "id", None) in _WANT for t in n.targets))]
-ns = {"re": re, "json": json, "uuid": uuid}
+ns = {"re": re, "json": json, "uuid": uuid, "ast": ast}
 exec(compile(ast.Module(body=_nodes, type_ignores=[]), _SRC, "exec"), ns)
 parse, template_messages = ns["parse_tool_calls"], ns["_template_messages"]
 parse_stop, cut_at_stop, StopMatcher = ns["parse_stop"], ns["cut_at_stop"], ns["StopMatcher"]
@@ -22,6 +22,18 @@ TOOLS = [{"type": "function", "function": {"name": "web_search", "parameters": {
 
 
 class ToolCalls(unittest.TestCase):
+    def test_typed_parameters_the_model_writes_python_style(self):  # urgent "True" arrived as the string "True"
+        tools = [{"type": "function", "function": {"name": "f", "parameters": {"type": "object", "properties": {
+            "urgent": {"type": "boolean"}, "n": {"type": "integer"}, "x": {"type": "number"}, "xs": {"type": "array"},
+            "o": {"type": "object"}, "s": {"type": "string"}}}}}]
+        text = "<tool_call>\n<function=f>\n" + "".join(f"<parameter={k}>\n{v}\n</parameter>\n" for k, v in (
+            ("urgent", "True"), ("n", "3.0"), ("x", "2"), ("xs", "['a', 'b']"), ("o", "{'k': None}"), ("s", "True"))) + \
+            "</function>\n</tool_call>"
+        args = json.loads(parse(text, tools)[1][0]["function"]["arguments"])
+        self.assertEqual(args, {"urgent": True, "n": 3, "x": 2, "xs": ["a", "b"], "o": {"k": None}, "s": "True"})
+        self.assertIs(args["urgent"], True)
+        self.assertIsInstance(args["n"], int)
+
     def test_plain_text_untouched(self):
         self.assertEqual(parse("Paris is the capital of France.", TOOLS), ("Paris is the capital of France.", []))
 
