@@ -9,6 +9,10 @@ if [ "${MODEL:-27b}" = fn ]; then
   SNAP=${SNAP:-$(ls -d ~/.cache/huggingface/hub/models--nvidia--Qwen3.8-Flash-Next-FP4-Local/snapshots/*)}
   BIN=./build/fn_inferd; DRAFT=mtp; NAME=${NAME:-qwen3.8-flash-next}
   export FN_GRAPH=${FN_GRAPH:-1}  # CUDA graphs on by default for serving (2026-11-24: 2-trial 1-64 curve passed, +11% at 1 agent)
+  # KV pool: the engine's own default (52 GiB) plus Flash-Next's 76.6 GB of weights is more than a 128 GB Spark holds, so a
+  # default start was killed by the kernel's OOM killer right after loading (0.7.4 vision leg, 11 Dec 2026). 14 GiB is what
+  # production serves Flash-Next with images on (since 8 Dec; the vision tower needs ~2.6 GiB of MemAvailable).
+  export KV_GB=${KV_GB:-14}
   # Single-stream drafting (2026-11-28, development notes "Flash-Next single-stream gap"): 48k frequency-ordered draft vocabulary and
   # chains up to 11 drafts at one decoder (2+ decoders unchanged). Draft-side only. MTP_VMAP= (empty) turns the map off.
   export MTP_VMAP=${MTP_VMAP-$(cd .. && pwd)/data/fn_draft_vocab48k.txt} DRAFT_BLOCK=${DRAFT_BLOCK:-12} DRAFT_SOLO_PCT=${DRAFT_SOLO_PCT:-50}

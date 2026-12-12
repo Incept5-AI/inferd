@@ -225,7 +225,7 @@ same way.
 | `MODEL` | `27b` | `27b`, `fn`, `ink`, `q36`, `ds`, `q4n`, `q4` |
 | `SNAP`, `DRAFT` | HF cache | checkpoint / drafter directory |
 | `MAX_SEQS` | 32 | concurrent sequences |
-| `KV_GB` | 52 (size per model) | KV pool (Flash-Next 16-20, 27B 36-48, DeepSeek per box). Flash-Next allocates about 94 GiB of device memory in all even at `KV_GB=16`: it needs a whole Spark |
+| `KV_GB` | 52 (size per model; Flash-Next: 14 from run.sh) | KV pool (Flash-Next 14 with images, up to 20 with `VISION=0`; 27B 36-48, DeepSeek per box). Flash-Next allocates about 94 GiB of device memory in all even at `KV_GB=16`: it needs a whole Spark |
 | `SNAPSHOTS` | 48 | prefix-cache state snapshots |
 | `MAX_CTX` | per model | longest context (set it for Flash-Next) |
 | `PREFILL_CHUNK`, `PREFILL_BUSY` | 2048, 1024 | prompt chunk; prefill rows per step while others decode |
