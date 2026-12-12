@@ -1,6 +1,6 @@
 # inferd knobs
 
-Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 558 knobs: 52 same-bits, 88 bit-changing, 223 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 80 experimental, 115 tooling.
+Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 559 knobs: 52 same-bits, 88 bit-changing, 224 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 80 experimental, 115 tooling.
 
 Values are those after the preset layer and before any model rule; `*` = the default has a model / machine / launch rule (see the doc). `--knobs` (or `INFERD_KNOBS=1`) prints the same table from a binary; `--print-config` prints the values a loaded server resolved.
 
@@ -115,7 +115,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `X1_PICK` | bit-changing | all | 0 | 0 | 0 | 0 | StepPipeline (refactor X1, stage 2): a greedy row without a grammar or logit processing takes its token from the GPU's pick ring (row_pick: the host argmax's rule, lowest index on ties) instead of a host argmax over the logits, and a lone decode row's token is fed from the previous step's pick on th... |
 | `X1_LOOK` | bit-changing | all | 0 | 0 | 0 | 0 | StepPipeline (refactor X1, stage 3; needs X1_PICK=1 and no drafter): while every running request decodes greedily with no grammar, logit processing or logprobs and nothing waits, step n+1 (tokens fed from step n's picks on the GPU) is recorded and submitted before step n's picks are read. Drains (wa... |
 
-## perf (234)
+## perf (235)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -162,6 +162,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `ELASTIC_GROW_MS` | bit-changing? | all | 100 | 100 | 100 | 100 | elastic KV: after a refused grow, the ledger is not asked again for this long |
 | `ELASTIC_SHRINK_PER_STEP` | bit-changing? | all | 4 | 4 | 4 | 4 | elastic KV: extents given back per tick (bounds the pause) |
 | `MOE_OGQ8` | bit-changing? | qwen moe, flash-next | 1 | 1 | 1 | 1 | Qwen MoE: 8-bit routed experts on the sorted gathered qmm (omg_gqmm _b8; MOE_OGQ) instead of the MLX gathered qmm. Default: on for Qwen4 (logits md5 identical; 64 x 16k +5.7%), off for other MoE models unless set to 1. 0 = the MLX kernel |
+| `MOE_OGQ_MIX` | bit-changing? | qwen moe, flash-next | 1 | 1 | 1 | 1 | Qwen4 MoE prefill: layers whose routed gate/up and down differ in width (4-bit and 8-bit: GGUF imports such as UD-Q4_K_M's Q4_K / IQ4_XS gate/up with Q5_K down, 32 of 40 layers) on omg_gqmm too, each projection at its own width, instead of moe_gather + MLX's gathered qmm + moe_silu_mul for both (gap... |
 | `QMM_SPLITK_MAX` | bit-changing? | all | 16 | 16 | 16 | 16 | qmm split-K: at most this many K splits (16 = the default rule; 1 = no split-K: the plain qmm). Bit-changing: the sum order differs |
 | `CB_SPLIT` | bit-changing? | all | 0* | 0* | 0* | 0* | layers per command buffer (0 = one buffer per step) [default: 16 in inferd, 0 in the test tools] |
 | `W4A8_MAX` | bit-changing? | all | 256* | 256* | 256* | 256* | rows from which multi-row GEMMs leave W4A8 for MLX qmm / QA8 [default: 256; no-NAX: SG_MIN (or unlimited)] |

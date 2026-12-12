@@ -65,7 +65,11 @@ inline bool Qwen35::ogq_ok(const Layer& ly) const {
   // 8-bit experts: on by default for Qwen4 (logits md5 checked identical), opt-in (MOE_OGQ8=1) for other MoE models
   const bool og8 = knob::user_set(KN::MOE_OGQ8) ? knob::i(KN::MOE_OGQ8) != 0 : cfg.qwen4;
   const bool b8 = ly.egu.bits == 8 && ly.edown.bits == 8 && og8;
-  return moe_ogq > 0 && g.nax && ogq_rmap.buf && cfg.experts <= 1024 && (b4 || b8) &&
+  // MOE_OGQ_MIX (Qwen4): 4-bit gate/up with 8-bit down or the reverse; each projection takes its own width's omg_gqmm
+  const bool mix_on = knob::i(KN::MOE_OGQ_MIX) != 0;
+  const bool w48 = (ly.egu.bits == 4 || ly.egu.bits == 8) && (ly.edown.bits == 4 || ly.edown.bits == 8);
+  const bool mix = mix_on && cfg.qwen4 && og8 && w48 && ly.egu.bits != ly.edown.bits;
+  return moe_ogq > 0 && g.nax && ogq_rmap.buf && cfg.experts <= 1024 && (b4 || b8 || mix) &&
          ly.egu.K % 64 == 0 && ly.egu.N % 64 == 0 && ly.edown.K % 64 == 0 && ly.edown.N % 64 == 0 &&
          ly.egu.N == 2 * ly.edown.K;
 }
