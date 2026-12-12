@@ -1,6 +1,6 @@
 # inferd knobs
 
-Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 559 knobs: 52 same-bits, 88 bit-changing, 224 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 80 experimental, 115 tooling.
+Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 561 knobs: 52 same-bits, 88 bit-changing, 226 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 80 experimental, 115 tooling.
 
 Values are those after the preset layer and before any model rule; `*` = the default has a model / machine / launch rule (see the doc). `--knobs` (or `INFERD_KNOBS=1`) prints the same table from a binary; `--print-config` prints the values a loaded server resolved.
 
@@ -115,7 +115,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `X1_PICK` | bit-changing | all | 0 | 0 | 0 | 0 | StepPipeline (refactor X1, stage 2): a greedy row without a grammar or logit processing takes its token from the GPU's pick ring (row_pick: the host argmax's rule, lowest index on ties) instead of a host argmax over the logits, and a lone decode row's token is fed from the previous step's pick on th... |
 | `X1_LOOK` | bit-changing | all | 0 | 0 | 0 | 0 | StepPipeline (refactor X1, stage 3; needs X1_PICK=1 and no drafter): while every running request decodes greedily with no grammar, logit processing or logprobs and nothing waits, step n+1 (tokens fed from step n's picks on the GPU) is recorded and submitted before step n's picks are read. Drains (wa... |
 
-## perf (235)
+## perf (237)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -174,6 +174,8 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `QA8_TILE` | bit-changing? | all | -1 | -1 | -1 | -1 | QA8 tile (index into kQa8Tiles; -1 per machine) |
 | `QA8_RF` | bit-changing? | all | -1 | -1 | -1 | -1 | QA8 rasterisation: 1 row tiles fastest, 0 columns, -1 auto |
 | `PF8_MIN` | bit-changing? | all | 512 | 512 | 512 | 512 | PF8 from this many rows |
+| `QMM_BM128` | bit-changing? | all | 0 | 0 | 0 | 0 | NAX qmm (4-/8-bit, mlx_qmm_b*) with 128-row tiles for steps of >= QMM_BM128_MIN rows: 1 = 8 simdgroups of the 64-row tile's 32 x 32 sub-tile (256 threads), 2 = 4 simdgroups of 64 x 32. One dequantized weight tile serves twice the rows; each output keeps the 64-row tile's fragments and K order (same ... |
+| `QMM_BM128_MIN` | bit-changing? | all | 1024 | 1024 | 1024 | 1024 | QMM_BM128: the fewest rows a step needs for the 128-row tile |
 | `QMM_BM16` | same-bits | all | 1 | 1 | 1 | 1 | NAX qmm / split-K with a 16-row tile (2 simdgroups) for M <= 16: the 32-row tile's second half only multiplied padding; same per-simdgroup work, same bits |
 | `WXA16_MIN` | bit-changing? | qwen dense | 0* | 0* | 0* | 0* | rows from which bf16-activation GEMMs on the neural accelerators (wxa16) take 4/8-bit linears on NAX GPUs (exact: fp32 accumulation, no weight copy); 1 = the decode row too, so verify rows get the decode row's bits; 0 off [default: 0 (opt-in until gated)] |
 | `WXA16_MAX` | bit-changing? | qwen dense | 16 | 16 | 16 | 16 | most rows wxa16 takes (its tile is 16 rows) |
