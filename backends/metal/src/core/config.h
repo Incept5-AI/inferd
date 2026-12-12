@@ -247,6 +247,8 @@ constexpr double kBig = 1e18;
   X(ANE_MARGIN_GIB, Ops, None, Num, 0.5, "", 0, 1 << 20, "GPU budget headroom for the ANE split's surfaces") \
   X(DRAFT_AUTO_AGENTS, Ops, None, Atoi, 0, "", 0, 1 << 16, "run.sh, Qwen4-35B-A3B on the Mac, opt-in: with no --draft / DRAFT / MTP set and DRAFT_AUTO_AGENTS < --agents <= DRAFT_AUTO_MAX_AGENTS, start with RadixArk's DFlash2 drafter (q4-dflash, blocks of 8) instead of the MTP head when it is on disk at its pinned revision and KV still holds the agents' contexts (0, the default = off: the MTP head as in 0.7.0; e.g. 4)") \
   X(DRAFT_AUTO_MAX_AGENTS, Ops, None, Atoi, 128, "", 0, 1 << 16, "run.sh, Qwen4-35B-A3B on the Mac: the upper end of DRAFT_AUTO_AGENTS' band; above this many --agents the start keeps the MTP head (which does not draft above 4 decoders), since DFlash2 costs more than it saves there (0 = no bound)") \
+  X(DRAFT_CHOICE, Ops, None, Str, 0, "", -kBig, kBig, "run.sh, Qwen4-35B-A3B on the Mac: which drafter a start uses when neither --draft nor DRAFT / MTP is given: auto (the default) = the per-machine table (run.sh q4_draft_table, docs/RUN.md: the fastest drafter measured for this chip class and --agents band, falling back when a drafter is not on disk or the memory guard refuses it), or mtp (the checkpoint's head), q4-dflash (RadixArk's DFlash2), q4-dflash-inco (Inco AI's DFlash2), none. Settable in the config file (INFERD_CONFIG)") \
+  X(DRAFT_REASON, Frontend, None, Str, 0, "", -kBig, kBig, "run.sh: set by a Qwen4-35B-A3B start to say which drafter it chose and why (the same text as its `run.sh: drafter:` line); informational, read by nothing") \
   X(VISION_MARGIN_GIB, Ops, None, Num, 0, "1 GiB with VISION=1 on budgets up to 64 GiB, else 0", 0, 1 << 20, "GPU budget headroom for the front end's vision tower") \
   X(PF8_KV_FRAC, Ops, None, Num, 1, "", 0, 64, "PF8 auto: KV room (x max_running x max_ctx) the copies must leave") \
   X(PREFILL_STEP, Ops, None, Int, 0, "8192 for Flash-Next, else 0", 0, 1 << 20, "rows a step may hold while nothing decodes") \
@@ -636,7 +638,9 @@ constexpr double kBig = 1e18;
   X(INFERD_RETRY_AFTER, Frontend, None, Str, 0, "", -kBig, kBig, "front end") X(INFERD_RUN_DIR, Frontend, None, Str, 0, "", -kBig, kBig, "run.sh") \
   X(INFERD_SESSION_TTL, Frontend, None, Str, 0, "", -kBig, kBig, "front end") X(INFERD_STRICT_MODEL, Frontend, None, Str, 0, "", -kBig, kBig, "front end") \
   X(INFERD_TOKCACHE_MB, Frontend, None, Str, 0, "", -kBig, kBig, "front end") X(INFERD_TRUST_REQUEST_CHAT_TEMPLATE, Frontend, None, Str, 0, "", -kBig, kBig, "front end") \
-  X(INFERD_URL, Frontend, None, Str, 0, "", -kBig, kBig, "front end") X(INFERD_VENV, Frontend, None, Str, 0, "", -kBig, kBig, "run.sh")
+  X(INFERD_URL, Frontend, None, Str, 0, "", -kBig, kBig, "front end") X(INFERD_VENV, Frontend, None, Str, 0, "", -kBig, kBig, "run.sh") \
+  X(INFERD_CONFIG, Frontend, None, Str, 0, "", -kBig, kBig, "run.sh: the config file (default ~/.config/inferd/config): NAME=value knob lines, under the environment") \
+  X(INFERD_CHIP, Frontend, None, Str, 0, "", -kBig, kBig, "run.sh: the chip name for the drafter table (default: sysctl machdep.cpu.brand_string, e.g. Apple M5 Pro); tests set it")
 // clang-format on
 
 enum class K : uint16_t {
@@ -940,7 +944,7 @@ inline std::string models_of(size_t j) {
   if (pre("ANE_") || pre("WXA16") || pre("QMMT_") || n == "KV4" || n == "KV4_ROT") return "qwen dense";
   if (pre("MOE_")) return "qwen moe, flash-next";
   if (pre("MTP_")) return "flash-next, qwen4-35b";
-  if (n == "DRAFT_AUTO_AGENTS" || n == "DRAFT_AUTO_MAX_AGENTS") return "qwen4-35b (run.sh)";
+  if (n == "DRAFT_AUTO_AGENTS" || n == "DRAFT_AUTO_MAX_AGENTS" || n == "DRAFT_CHOICE") return "qwen4-35b (run.sh)";
   if (pre("DRAFT") || pre("SPEC_") || pre("TREE") || pre("COPY_") || n == "RING8") return "qwen dense (dflash2)";
   return "all";
 }

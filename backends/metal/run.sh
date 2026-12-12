@@ -1,7 +1,11 @@
 #!/bin/zsh
 # Start, stop or inspect inferd + the OpenAI front end on one port.
-#   run.sh start --model 27b|27b-8bit|flash-next|inkling|<dir> [--draft <dir>|none] [--port 8300] [--agents N] [--context N]
+#   run.sh start --model 27b|27b-8bit|flash-next|inkling|<dir> [--draft <dir>|<name>|none] [--port 8300] [--agents N] [--context N]
 #                [--agent-context N] [--kv GiB] [--snapshots N] [--spill <dir>|off] [--exact] [--over-budget] [--dry-run]
+#                [--print-config]   load the model as this start would, print every knob as the engine resolved it
+#                               (with DRAFT_CHOICE / DRAFT_REASON: which drafter and why), exit; no front end
+#                               Knobs also come from the config file ${INFERD_CONFIG:-~/.config/inferd/config}, one
+#                               NAME=value a line, under the environment (config_load below; docs/RUN.md)
 #                [--kv-min GiB] [--kv-max GiB] [--kv-shared GiB]   elastic KV (issue #24; ELASTIC_KV): see the --kv-min case
 #                               named start: a model name resolves, with its drafter, to the first complete copy in
 #                               INFERD_MODELS (default ~/models, where install.sh downloads), the Hugging Face cache,
@@ -78,9 +82,11 @@
 # (budgets <= 64 GiB) for the front end's MLX vision tower, so image work on a full 32-64 GB machine does not hit a GPU
 # out-of-memory step failure. Only checkpoints with a vision_config reserve it. VISION=0 opts out (text-only fleets on a
 # 32 GB Mac get that 1 GiB back as KV).
-# DRAFT_AUTO_AGENTS (default 0 = off; e.g. 4) and DRAFT_AUTO_MAX_AGENTS (default 128; 0 no bound), 0.7.1, opt-in:
-# Qwen4-35B-A3B starts with --agents in that band draft with RadixArk's DFlash2 (q4-dflash) instead of the MTP head when it is on disk at its pinned revision and KV holds the agents' contexts
-# (q4_draft_auto below; docs/RUN.md). --draft, --draft none, MTP=0 and MTP=1 win.
+# Qwen4-35B-A3B's drafter: --draft (a name, a directory or none), then DRAFT / MTP from the environment or the config file,
+# then DRAFT_CHOICE (auto | mtp | q4-dflash | q4-dflash-inco | none; environment, then config file), else the
+# per-machine table Q4_DRAFT_TABLE (q4_drafter below; docs/RUN.md): the fastest drafter measured for this chip class
+# and --agents band that is on disk and passes the memory guard. `run.sh: drafter:` says which and why.
+# DRAFT_AUTO_AGENTS > 0 (0.7.1's opt-in by --agents, with DRAFT_AUTO_MAX_AGENTS) still replaces the table when set.
 # Small machines: kv_gib 0 sizes the pool from what is left. 32 GB (M6): `run.sh 8300 16 512 0 8 32768` with DRAFT
 # set and SPILL_DIR on (the drafter wins there: 1 stream 39 vs 9.5 tok/s, 16 agents x 8k 89 vs 64; README "Sizing").
 # M3/M4 (no neural accelerators): keep the drafter on for 1-8 agents (1.3-1.7x); at 16 agents on and off are level in
@@ -89,6 +95,7 @@
 # pattern, and refuses if a process it does not recognise holds the port.
 emulate -L zsh
 setopt no_unset pipe_fail
+VISION_ENV=${+VISION}  # for the config file: VISION=0 there applies unless the environment set VISION
 export VISION=${VISION:-1}  # vision on by default (see the VISION note above); VISION=0 opts out
 SELF=${0:A} ORIG_PWD=$PWD  # named start: relative --model / --draft / --spill paths are the caller's
 cd "${0:A:h}" || exit 1
@@ -97,10 +104,41 @@ die() { print -u2 -r -- "run.sh: $*"; exit 1; }
 int_in() {  # name value lo hi
   [[ $2 == <-> ]] && (( $2 >= $3 && $2 <= $4 )) || die "$1 must be an integer in $3..$4 (got '$2')"
 }
-DRY=0 NAMED=0
+DRY=0 NAMED=0 PRINTCFG=0
 need() {  # a check that stops a start; a dry run reports it and goes on
   if (( DRY )); then print -u2 -r -- "run.sh: warning (dry run): $*"; else die "$*"; fi
 }
+# The config file: ${INFERD_CONFIG:-~/.config/inferd/config}, read by `run.sh start`. One knob a line,
+# `NAME=value` (any knob of `./build/inferd --knobs`, e.g. DRAFT_CHOICE=q4-dflash or INFERD_PRESET=fast); `#` starts a
+# comment, blank lines are skipped, a value may be quoted, and a leading ~/ is the home directory. Nothing is evaluated.
+# The environment wins: a knob already set there keeps its value (the command line wins over both). A name that is not
+# a knob stops the start, so a typo does not silently do nothing. CFG_SET: the names the file set (for the start lines).
+CFG_FILE= CFG_SET=()
+config_load() {
+  setopt local_options extended_glob
+  local f=${INFERD_CONFIG:-$HOME/.config/inferd/config} line n v no=0
+  local -a names
+  if [[ -n ${INFERD_CONFIG:-} ]]; then [[ -f $f && -r $f ]] || die "INFERD_CONFIG=$f is not a readable file"
+  else [[ -f $f && -r $f ]] || return 0; fi
+  CFG_FILE=$f
+  [[ -x build/inferd ]] && names=(${(f)"$(./build/inferd --knobs 2>/dev/null | awk -F'\t' '$0 !~ /^#/ { print $1 }')"})
+  while IFS= read -r line || [[ -n $line ]]; do
+    no=$(( no + 1 ))
+    line=${line%%[[:space:]]#\#*}; line=${${line##[[:space:]]#}%%[[:space:]]#}
+    [[ -z $line ]] && continue
+    [[ $line == [A-Z][A-Z0-9_]#[[:space:]]#=* ]] || die "$f line $no: not NAME=value: $line"
+    n=${${line%%=*}%%[[:space:]]#} v=${${line#*=}##[[:space:]]#}
+    [[ $v == \"*\" || $v == \'*\' ]] && v=${${v[2,-1]}[1,-2]}
+    [[ $v == '~'/* ]] && v=$HOME/${v#'~'/}
+    (( ${#names} )) && (( ! ${names[(Ie)$n]} )) && die "$f line $no: $n is not an inferd knob (./build/inferd --knobs lists them)"
+    if (( ${+parameters[$n]} )) && [[ ${parameters[$n]} == *export* ]] && { [[ $n != VISION ]] || (( VISION_ENV )); }; then
+      continue  # the environment wins (VISION: run.sh's own default of 1 does not count)
+    fi
+    export $n=$v
+    CFG_SET+=($n)
+  done < $f
+}
+cfg_src() { (( ${CFG_SET[(Ie)$1]} )) && print -r -- "config file $CFG_FILE" || print -r -- "environment"; }
 # Models removed from main after v0.7.2 (tier 3; config.json model_type -> name and the tag of the last commit that
 # serves them). A checkpoint of one of them is refused at once, even in a dry run, with one message.
 REMOVED_TYPES=(
@@ -478,6 +516,13 @@ q4_auto_mem() {
   sc=$(print -r -- "$lp" | sed -n 's|.*scratch ~\([0-9.]*\).*|\1|p')
   kvb=(${=$(print -r -- "$lp" | sed -n 's|.*KV per 32-token block \([0-9.]*\) MiB exact / \([0-9.]*\) MiB fast.*|\1 \2|p')})
   [[ $w == <->(|.<->) && $sl == <->(|.<->) && $sc == <->(|.<->) && ${#kvb} == 2 ]] || return 1
+  # Qwen4's PLE n-gram table is in those weights, but the engine leaves it on the SSD when it is over RAM / 4 (PLE_SSD
+  # auto; 1 forces it, 0 keeps it in GPU memory): on a 32 GB Mac 11.9 GiB that is not GPU memory (gap-draft, 12 Dec:
+  # without this the guard refused every drafter on the M6, estimating -9.9 GiB of KV where the engine had 0.2-1 GiB)
+  local ple=$(print -r -- "$lp" | sed -n 's|.*PLE n-gram table \([0-9.]*\) GiB.*|\1|p')
+  if [[ $ple == <->(|.<->) ]] && { [[ ${PLE_SSD:-} == 1 ]] || { [[ ${PLE_SSD:--1} == -1 ]] && (( ple > RAM_GB / 4.0 )); }; }; then
+    w=$(( w - ple ))
+  fi
   if [[ ${KV8:-} == 1 ]] || [[ -z ${KV8:-} && ${INFERD_PRESET:-exact} == (fast|legacy) ]]; then bpt=$(( kvb[2] * 1048576.0 / 32 ))
   else bpt=$(( kvb[1] * 1048576.0 / 32 )); fi
   metal_budget; budget=$REPLY
@@ -491,6 +536,117 @@ q4_auto_mem() {
   if [[ $KV != 0 ]]; then (( AK_WITHOUT > KV )) && AK_WITHOUT=$KV; (( AK_WITH > KV )) && AK_WITH=$KV; fi
   AK_NEED=$(( n * (ACTX + 2560.0) * bpt / 1073741824 ))
   return 0
+}
+# Qwen4-35B-A3B's drafter by machine class and --agents band: the fastest one measured there (results/gap-draft-2026-12-12,
+# quick64 x 8k exact (x 4k on the 32 GB class) for agent counts, ctxbench single-user decode for one agent; docs/RUN.md
+# "Choosing a drafter for Qwen4"). A row: class, first and last --agents of the band, then the drafters fastest first;
+# a start takes the first one that is on this Mac (and, for a DFlash2 drafter, passes the memory guard), so a missing
+# drafter falls back to the next measured one and never to a download. Classes (q4_chip_class): ultra = M5 / M6 Ultra
+# (Mac Studio), pro = M5 / M6 Pro and Max with 48 GB or more, 32gb = a GPU with neural accelerators and under 48 GB
+# (Mac mini M6), no-nax = M1-M4 (no GPU neural accelerators; measured on the M4 Pro). Above the last band (and above
+# DRAFT_AUTO_MAX_AGENTS) the start keeps the MTP head, which drafts only up to MTP_MAX_DEC decoders: plain decoding.
+Q4_DRAFT_TABLE=(
+  # class   agents    fastest first
+  ultra     1 1       q4-dflash-inco q4-dflash mtp none
+  ultra     2 4       mtp q4-dflash-inco q4-dflash none
+  ultra     5 128     q4-dflash-inco q4-dflash mtp none
+  pro       1 1       q4-dflash-inco q4-dflash mtp none
+  pro       2 4       mtp q4-dflash-inco q4-dflash none
+  pro       5 128     q4-dflash-inco q4-dflash mtp none
+  32gb      1 2       mtp q4-dflash-inco q4-dflash none
+  32gb      3 128     q4-dflash-inco q4-dflash none
+  no-nax    1 4       mtp q4-dflash-inco q4-dflash none
+  no-nax    5 128     none
+)
+q4_chip_class() {  # -> CHIP (the chip's name), CHIP_CLASS (a Q4_DRAFT_TABLE class)
+  local g=0 t=
+  CHIP=${INFERD_CHIP:-$(/usr/sbin/sysctl -n machdep.cpu.brand_string 2>/dev/null)}
+  [[ $CHIP =~ 'M([0-9]+)( (Pro|Max|Ultra))?' ]] && g=${match[1]} t=${match[3]}
+  if (( g < 5 )); then CHIP_CLASS=no-nax
+  elif (( RAM_GB < 48 )); then CHIP_CLASS=32gb
+  elif [[ $t == Ultra ]]; then CHIP_CLASS=ultra
+  else CHIP_CLASS=pro; fi
+}
+q4_draft_row() {  # CLASS N -> reply: the drafters of the row whose band holds N, fastest first (empty: no row)
+  local i j; reply=()
+  for (( i = 1; i <= ${#Q4_DRAFT_TABLE}; i++ )); do
+    [[ ${Q4_DRAFT_TABLE[i]} == $1 && ${Q4_DRAFT_TABLE[i+1]} == <-> ]] || continue
+    (( $2 >= Q4_DRAFT_TABLE[i+1] && $2 <= Q4_DRAFT_TABLE[i+2] )) || continue
+    for (( j = i + 3; j <= ${#Q4_DRAFT_TABLE}; j++ )); do
+      [[ ${Q4_DRAFT_TABLE[j]} == (mtp|q4-dflash|q4-dflash-inco|none) ]] || break
+      reply+=(${Q4_DRAFT_TABLE[j]})
+    done
+    return 0
+  done
+}
+# q4_drafter: the drafter of a Qwen4-35B-A3B start given no --draft. In order: DRAFT or MTP from the environment or
+# the config file (kept as given), DRAFT_AUTO_AGENTS > 0 (0.7.1's opt-in rule, q4_draft_auto), DRAFT_CHOICE other than
+# auto (environment, then config file), else the table for this chip class and --agents (RUNNING when --agents is not
+# given). Sets DRAFT / MTP, and DA_LINE: what and why (printed at start, and exported as DRAFT_REASON so the engine's
+# --print-config shows it). A DFlash2 drafter is used only from a complete copy at its pinned revision (never downloaded).
+q4_drafter() {
+  local ch=${DRAFT_CHOICE:-auto} d why src n=${o_agents:-$RUNNING} skip=() c
+  [[ $ch == (auto|mtp|q4-dflash|q4-dflash-inco|none) ]] ||
+    die "DRAFT_CHOICE must be auto, mtp, q4-dflash, q4-dflash-inco or none (got '$ch' from the $(cfg_src DRAFT_CHOICE))"
+  export DRAFT_CHOICE=$ch
+  # DRAFT_CHOICE from the environment outranks DRAFT / MTP from the config file (environment > config file > table)
+  if [[ $ch != auto ]] && (( ! ${CFG_SET[(Ie)DRAFT_CHOICE]} )) && (( ${CFG_SET[(Ie)DRAFT]} || ${CFG_SET[(Ie)MTP]} )); then
+    (( ${CFG_SET[(Ie)DRAFT]} )) && DRAFT= DA_DRAFT_ENV=
+    (( ${CFG_SET[(Ie)MTP]} )) && { unset MTP; DA_MTP_SET=0 DA_MTP_ENV=; }
+  fi
+  if [[ -n $DA_DRAFT_ENV ]]; then DA_LINE="DFlash2 $DRAFT (DRAFT set in the $(cfg_src DRAFT))"; return; fi
+  if (( DA_MTP_SET )); then
+    if [[ $DA_MTP_ENV != 0 ]]; then DA_LINE="the checkpoint's MTP head (MTP=$DA_MTP_ENV set in the $(cfg_src MTP))"
+    else DA_LINE="none (MTP=0 set in the $(cfg_src MTP))"; fi
+    return
+  fi
+  if [[ ${DRAFT_AUTO_AGENTS:-0} != 0 ]]; then q4_draft_auto; return; fi
+  q4_chip_class
+  local -a order
+  if [[ $ch != auto ]]; then
+    order=($ch) src="DRAFT_CHOICE=$ch in the $(cfg_src DRAFT_CHOICE)"
+  else
+    local mx=${DRAFT_AUTO_MAX_AGENTS:-128}
+    [[ $mx == <-> ]] || die "DRAFT_AUTO_MAX_AGENTS must be a non-negative integer (got '$mx'; 0 = no upper bound)"
+    q4_draft_row $CHIP_CLASS $n; order=($reply)
+    if (( ! ${#order} && mx == 0 )); then  # no upper bound: past the last band, that band's drafters
+      local i hi=0; for (( i = 1; i <= ${#Q4_DRAFT_TABLE}; i++ )); do
+        [[ ${Q4_DRAFT_TABLE[i]} == $CHIP_CLASS && ${Q4_DRAFT_TABLE[i+2]} == <-> ]] && (( Q4_DRAFT_TABLE[i+2] > hi )) && hi=${Q4_DRAFT_TABLE[i+2]}
+      done
+      (( hi )) && q4_draft_row $CHIP_CLASS $hi && order=($reply)
+    fi
+    if (( mx > 0 && n > mx )) || (( ! ${#order} )); then
+      order=(mtp none)
+      src="table: ${CHIP:-this chip} ($CHIP_CLASS), $n agents: above the measured bands (DFlash2 costs more than it saves when this many decode at once; MTP drafts only up to MTP_MAX_DEC decoders)"
+    else
+      src="table: ${CHIP:-this chip} ($CHIP_CLASS), $n agents"
+    fi
+  fi
+  for c in $order; do
+    case $c in
+      none) DRAFT= MTP=0; why=none; break ;;
+      mtp)
+        if (( ${Q4HEAD:-0} )); then DRAFT= MTP=1 why="the checkpoint's MTP head"; break; fi
+        skip+=("mtp: the checkpoint has no MTP head") ;;
+      q4-dflash|q4-dflash-inco)
+        draft_info $c
+        if ! model_find draft || ! draft_pinned $FOUND; then
+          skip+=("$c: $MI_DRAFT_REPO at revision ${MI_DRAFT_REV[1,7]} is not on this Mac (./install.sh --model $c)"); continue
+        fi
+        d=$FOUND
+        if [[ $ch == auto ]]; then  # the memory guard (0.7.1): KV must still hold the agents' contexts with the drafter
+          if ! q4_auto_mem $RUNNING $SNAPS; then skip+=("$c: no memory estimate for this checkpoint (build/load_plan)"); continue; fi
+          if (( AK_WITH < AK_NEED && AK_WITH < AK_WITHOUT )); then
+            skip+=("$c: memory guard: KV would be ~$(gib1 $AK_WITH) GiB, below the $RUNNING agents' contexts (~$(gib1 $AK_NEED) GiB at --agent-context $ACTX)")
+            continue
+          fi
+        fi
+        DRAFT=$d dwhy="$MI_DRAFT_REPO, $REPLY; $src"; unset MTP; why="$c $d"; break ;;
+    esac
+  done
+  if [[ -z $why ]]; then DRAFT= MTP=0 why=none; skip+=("none of the drafters asked for is available: no drafter"); fi
+  DA_LINE="$why ($src)"
+  (( ${#skip} )) && DA_LINE+="; skipped: ${(j:; :)skip}"
 }
 usage() { sed -n '2,/^emulate/p' "$SELF" | sed '$d' | sed 's/^# \{0,1\}//'; }
 CMD=start
@@ -522,6 +678,7 @@ elif [[ ${1:-} == start ]]; then
     [[ $1 == --*=* ]] && set -- "${1%%=*}" "${1#*=}" "${@:2}"
     case $1 in
       --dry-run) DRY=1; shift; continue ;;
+      --print-config) PRINTCFG=1; shift; continue ;;
       --equivalent) INFERD_EQUIVALENT=1; shift; continue ;;
       --exact) INFERD_EQUIVALENT=0; shift; continue ;;
       --over-budget) INFERD_OVER_BUDGET=1; shift; continue ;;
@@ -543,6 +700,7 @@ elif [[ ${1:-} == start ]]; then
     esac
     shift 2
   done
+  config_load  # the config file's knobs, under the environment's (above)
   o_draft_name=; [[ -n $o_draft && $o_draft != */* && $o_draft != none ]] && o_draft_name=$o_draft  # maybe a drafter name
   DA_DRAFT_ENV=${DRAFT:-} DA_MTP_SET=${+MTP} DA_MTP_ENV=${MTP-}  # what the caller set, for the drafter auto-selection
   for v in o_model o_draft o_spill o_tok; do  # ~ (unexpanded after --opt=) and relative paths are the caller's
@@ -700,7 +858,12 @@ elif [[ ${1:-} == start ]]; then
   int_in snapshots "$SNAPS" 0 1048576
   [[ $KV == <->(|.<->) ]] && (( KV <= 65536 )) || die "kv_gib must be a number in 0..65536 (got '$KV'; 0 = auto)"
   DA_LINE=
-  (( ${Q4MOE:-0} )) && [[ -z $o_draft && -z $DA_DRAFT_ENV ]] && q4_draft_auto
+  if (( ${Q4MOE:-0} )); then
+    if [[ $o_draft == none ]]; then DA_LINE="none (--draft none)"
+    elif [[ -n $o_draft ]]; then DA_LINE="$DRAFT (--draft ${o_draft_name:-$o_draft})"
+    else q4_drafter; fi
+    export DRAFT_REASON=$DA_LINE
+  fi
   [[ -n $DA_LINE ]] && print -u2 -r -- "run.sh: drafter: $DA_LINE"
   mem_plan
   if (( MEM_OVER )) && [[ ${INFERD_OVER_BUDGET:-0} != 1 ]]; then
@@ -971,6 +1134,7 @@ if (( DRY )); then  # print what a start would run, and start nothing
   [[ -n $mwhy ]] && print -r -- "          ($mwhy)"
   print -r -- "drafter   $drafter"
   [[ -n $dwhy && $drafter == $DRAFT ]] && print -r -- "          ($dwhy)"
+  [[ -n ${DRAFT_REASON:-} ]] && print -r -- "          (chosen: $DRAFT_REASON)"
   if [[ -n $BRSRV ]]; then
     print -r -- "sizing    for a $SIZING (this Mac: $RAM_GB GB): agents $RUNNING, max context $MAXCTX, prefill rows $STEP"
     print -r -- "SSD tier  off"
@@ -989,6 +1153,16 @@ if (( DRY )); then  # print what a start would run, and start nothing
   print -r -- "front end ${(q-)PY} -I frontend/serve.py --model ${(q-)FEMODEL} --socket ${(q-)SOCK} --host ${(q-)HOST} --port $PORT"
   print -r -- "logs      $LOGS/inferd-$PORT.log $LOGS/serve-$PORT.log"
   exit 0
+fi
+# --print-config: load the model as this start would (same engine arguments and environment, so DRAFT, MTP,
+# DRAFT_CHOICE and DRAFT_REASON included), print every knob as the engine resolved it, and exit. Starts no front end and
+# leaves a server already on the port alone; it loads the model, so on a small Mac stop that server first.
+if (( PRINTCFG )); then
+  [[ -z $BRSRV ]] && (( ! ${INK:-0} )) || die "--print-config: run build/${BRSRV:-ink_server} --print-config with its own arguments (run.sh start --dry-run prints them)"
+  mkdir -p -m 700 -- "$RUN" || die "cannot create $RUN"
+  INFERD_HOME=$PWD DRAFT=${DRAFT:-} ./build/inferd "$MODEL" "$RUN/inferd-printcfg-$$.sock" "$RUNNING" "$STEP" "$KV" "$SNAPS" "$MAXCTX" \
+    --print-config 2>/dev/null
+  rc=$?; rm -f -- "$RUN/inferd-printcfg-$$.sock"; exit $rc
 fi
 mkdir -p -- "$LOGS" || die "cannot create the log directory $LOGS"
 LOGS=${LOGS:A}  # absolute, so status run from anywhere names the right files

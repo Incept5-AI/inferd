@@ -25,14 +25,19 @@
 INFERD_MODEL_NAMES=(27b 27b-8bit flash-next inkling)
 # Drafter-only names (0.7.1): `run.sh start --draft <name>` and `install.sh --model <name>` find or download just the
 # drafter, for a target given by folder or GGUF. q4-dflash: RadixArk's DFlash2 drafter for Qwen4-35B-A3B (the source of
-# the FITQ / TensorFold build; one BF16 model.safetensors, 790 MB).
-INFERD_DRAFT_NAMES=(q4-dflash)
+# the FITQ / TensorFold build; one BF16 model.safetensors, 790 MB). q4-dflash-inco: Inco AI's fine-tune of it on long
+# contexts (Apache-2.0, the same layout and size; run.sh's per-machine table picks between them, docs/RUN.md).
+INFERD_DRAFT_NAMES=(q4-dflash q4-dflash-inco)
 draft_info() {  # NAME: sets MI_DRAFT_* (not MI_*), returns 1 for a name it does not know
   case $1 in
     q4-dflash) MI_DRAFT_REPO=RadixArk/Qwen4-35B-A3B-Dflash2 MI_DRAFT_DIR=RadixArk-Qwen4-35B-A3B-Dflash2
                MI_DRAFT_REV=cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7
                MI_DRAFT_FACTS="DFlash2DraftModel 5 2048 - -" MI_DRAFT_EQUIV=()
                MI_DRAFT_SHA=50dd263ecee4e8e8ec26c1a7c3d3b9630450305483c35cad2f4b60cb7ad3dc9d ;;  # model.safetensors at that revision
+    q4-dflash-inco) MI_DRAFT_REPO=incoai/Qwen4-35B-A3B-DFlash2 MI_DRAFT_DIR=incoai-Qwen4-35B-A3B-DFlash2
+               MI_DRAFT_REV=c5a9152602aa9af9165e518f1df3aa09688217fe
+               MI_DRAFT_FACTS="DFlash2DraftModel 5 2048 - -" MI_DRAFT_EQUIV=()
+               MI_DRAFT_SHA=9b707b7f542bedc150929ccaa303f1d9a86214d9ea8dabdb24f09189373881a1 ;;  # model.safetensors (= the Hub's LFS oid)
     *) return 1 ;;
   esac
 }
