@@ -53,6 +53,10 @@ static std::vector<float> rnd_vec(size_t n, float a) {
   for (auto& x : v) x = bf16_f(f_bf16(u(rng)));
   return v;
 }
+static uint64_t fnv(const void* p, size_t n, uint64_t h = 1469598103934665603ull) {  // output bytes, for A/B byte compares
+  for (size_t i = 0; i < n; i++) { h ^= ((const uint8_t*)p)[i]; h *= 1099511628211ull; }
+  return h;
+}
 static float r16(float x) { return bf16_f(f_bf16(x)); }
 static double ulp16(double v) { return std::ldexp(1.0, std::ilogb(std::fabs(v) + 1e-30) - 7); }  // one bf16 step at |v|
 // the two bf16 values around v (truncated and rounded up)
@@ -99,7 +103,8 @@ int main(int argc, char** argv) {
           }
         const bool ok = worst <= 1;
         fails += !ok;
-        printf("gg_qmv %-6s K %4d: worst err / tol %.3f %s\n", gguf::type_info(ty).name, K, worst, ok ? "ok" : "FAIL");
+        printf("gg_qmv %-6s K %4d: worst err / tol %.3f %s (out %016llx)\n", gguf::type_info(ty).name, K, worst, ok ? "ok" : "FAIL",
+               (unsigned long long)fnv(Y.ptr<uint8_t>(), (size_t)R * N * 4));
       }
     // ---- 2. the MoE chain
     const int E = 16, k = 4, I = 512, H = 2048;
@@ -202,8 +207,9 @@ int main(int argc, char** argv) {
           }
         }
         fails += nbad > 0;
-        printf("moe chain %-6s T %d: gate/up worst %.3f, down worst %.3f (of tolerance) %s\n", gguf::type_info(et).name, T, wgu, wdn,
-               nbad ? "FAIL" : "ok");
+        printf("moe chain %-6s T %d: gate/up worst %.3f, down worst %.3f (of tolerance) %s (out %016llx)\n", gguf::type_info(et).name, T,
+               wgu, wdn, nbad ? "FAIL" : "ok",
+               (unsigned long long)fnv(OUT.ptr<uint8_t>(), (size_t)T * H * 2, fnv(ACT.ptr<uint8_t>(), (size_t)T * (k + 1) * I * 2)));
       }
     printf(fails ? "gguf_gg_test: FAILED (%d)\n" : "gguf_gg_test: ok\n", fails);
     return fails ? 1 : 0;
