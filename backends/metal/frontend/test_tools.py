@@ -33,6 +33,9 @@ class ToolCalls(unittest.TestCase):
         self.assertEqual(args, {"urgent": True, "n": 3, "x": 2, "xs": ["a", "b"], "o": {"k": None}, "s": "True"})
         self.assertIs(args["urgent"], True)
         self.assertIsInstance(args["n"], int)
+        for w in ((1,), (5,), (len(text),)):  # the streamed arguments (what the server returns) agree, at every width
+            _, calls, _, _ = run_stream(text, tools, w)
+            self.assertEqual(json.loads(calls[0][2]), args, w)
 
     def test_plain_text_untouched(self):
         self.assertEqual(parse("Paris is the capital of France.", TOOLS), ("Paris is the capital of France.", []))

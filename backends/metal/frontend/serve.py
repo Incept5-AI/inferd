@@ -1267,10 +1267,7 @@ class ToolStream:
                 self._args(out, json.dumps(v, ensure_ascii=False)[1:-1])
             self._args(out, '"')
         else:
-            try:
-                pv = json.loads(c["v"] + v)
-            except ValueError:
-                pv = c["v"] + v
+            pv = _coerce_param(c["v"] + v, self.types.get(c["name"], {}).get(c.get("key")))
             self._args(out, json.dumps(pv, ensure_ascii=False))
 
     def feed(self, text):
