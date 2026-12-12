@@ -35,6 +35,15 @@ inline bool Qwen35::moe2(const Layer& ly, int T) const {
 }
 
 inline void Qwen35::gqmm(Enc& e, const BufRef& A, const MoeW& W, const BufRef& C, int R) {
+  if (W.gt) {  // GGUF_NATIVE: kernels/moe/moe_gg.metal gg_gqmm (any GPU: fp32 simdgroup matrices)
+    if (W.N % 32 || W.K % 64) { fprintf(stderr, "GGUF_NATIVE: gathered GEMM needs N %% 32 == 0 and K %% 64 == 0\n"); exit(1); }
+    struct { int R, N, K, E, rb; } a{R, W.N, W.K, W.E, (int)W.rb};
+    char nm[24];
+    snprintf(nm, sizeof nm, "gg_gqmm_%u", W.gt);
+    e.k(nm).buf(0, A).buf(1, W.wq).buf(4, moffs).buf(5, C).args(6, a);
+    e.groups(S3(W.N / 32, (R + 31) / 32 + std::min(W.E, R)), S3(128));
+    return;
+  }
   if (!g.nax) {  // M1-M4: the NAX gathered qmm is wrong there (src/ops/gather.h)
     gqmm_sg(g, e, A, W.wq, W.s, W.b, moffs, C, R, W.N, W.K, W.E, W.bits);
     return;
@@ -136,7 +145,9 @@ inline void Qwen35::encode_moe(Enc& e, const Layer& ly, int T) {
   const BufRef& dst = cfg.qwen4 ? blk_out : x;
   if (cfg.qwen4) hyper_pre(e, ly.mhc, T, true, xn);
   else rmsnorm_for(e, x, ly.post_norm, xn, T, H, ly.gate_up);
-  if (ly.egu.gt || ly.edown.gt) { encode_moe_gg(e, ly, T); return; }  // GGUF_NATIVE: every step on the native-block launches
+  // GGUF_NATIVE: decode-sized steps on the native-block launches; larger steps take the sorted path below, whose gathered
+  // GEMM (gqmm) runs the native-block tile kernel
+  if ((ly.egu.gt || ly.edown.gt) && T <= 8) { encode_moe_gg(e, ly, T); return; }
   if (step_rinv && row_inv_moe == 1 && moe2(ly, 1)) { encode_moe_rinv(e, ly, T); return; }  // ROW_INV: strict row kernels
   const bool rsort = step_rinv && row_inv_moe == 2;  // ROW_INV_MOE=2: the sorted path at every row count
   if (!rsort && moe2(ly, T)) {  // four launches: router GEMV; routing plan; gate/up SwiGLU (routed and shared); down + combine
@@ -263,7 +274,7 @@ inline void Qwen35::encode_moe(Enc& e, const Layer& ly, int T) {
   // routed experts
   struct { int I; } ma{cfg.moe_inter};
   struct { int H, k, assign; } ca{H, k, cfg.qwen4};
-  if (R < moe_sort_min && !rsort) {  // a few rows: one GEMV per (token, expert) row
+  if (R < moe_sort_min && !rsort && !ly.egu.gt && !ly.edown.gt) {  // a few rows: one GEMV per (token, expert) row
     moe_mv(e, xn, ly.egu, egu_out, R, k, true, false);
     e.k("moe_silu_mul").buf(0, egu_out).buf(1, eact).args(2, ma);
     e.threads(S3(cfg.moe_inter, R), S3(256));
@@ -407,9 +418,9 @@ inline void Qwen35::encode_moe_rinv(Enc& e, const Layer& ly, int T) {
 }
 
 // GGUF_NATIVE (gap-gguf lane, 12 Dec 2026): the four-launch MoE (router, plan, gate/up SwiGLU, down + combine) with the
-// routed experts in their stored GGUF blocks (kernels/moe/moe_gg.metal), for any step, in chunks of <= 8 rows (the plan
-// and moe_act2 hold 8). The shared expert and router are as the affine path loads them. A step of many rows (prefill)
-// is correct but slow here until the native gathered GEMM lands.
+// routed experts in their stored GGUF blocks (kernels/moe/moe_gg.metal), for steps of <= 8 rows (encode_moe sends
+// larger steps to the sorted path and gg_gqmm). The loop takes chunks of <= 8 rows (what the plan and moe_act2 hold), so
+// it stays correct for any T. The shared expert and router are as the affine path loads them.
 inline void Qwen35::encode_moe_gg(Enc& e, const Layer& ly, int T) {
   const int H = cfg.hidden, k = cfg.topk, I = cfg.moe_inter, N = ly.router.N;
   if (!ly.egu.gt || !ly.edown.gt || ly.egu.K != H || ly.edown.K != I || ly.egu.N != 2 * I || ly.edown.N != H || H % 512 ||

@@ -272,3 +272,127 @@ GG_TYPE(12)
 GG_TYPE(13)
 GG_TYPE(14)
 GG_TYPE(23)
+
+// ---- Steps of many rows (prefill): a gathered GEMM over expert-sorted rows (moe_sort), own code ----
+// 16 consecutive weights at column k of a native row, as values: w = A * q - B, formed exactly as gg_dot16 forms them.
+template <int ET>
+inline void gg_deq16(device const uchar* row, int k, thread float* w) {
+  uchar q[16];
+  if (ET == 8) {
+    device const uchar* b = row + (k >> 5) * 34;
+    gg_ld16s(b + 2 + (k & 31), q);
+    const float d = gg_half(b);
+#pragma unroll
+    for (int i = 0; i < 16; i++) w[i] = d * float(as_type<char>(q[i]));
+  } else if (ET == 12 || ET == 13) {
+    constexpr int BB = ET == 12 ? 144 : 176, QS = ET == 12 ? 16 : 48;
+    device const uchar* b = row + (k >> 8) * BB;
+    const int o = k & 255, j = o >> 5, l0 = o & 31, sh = (j & 1) * 4;
+    int sc, m;
+    gg_scale_min_k4(b + 4, j, sc, m);
+    gg_ld16a(b + QS + (j >> 1) * 32 + l0, q);
+    const float dl = gg_half(b) * float(sc), ml = gg_half(b + 2) * float(m);
+    if (ET == 12) {
+#pragma unroll
+      for (int i = 0; i < 16; i++) w[i] = dl * float((q[i] >> sh) & 15) - ml;
+    } else {
+      uchar h[16];
+      gg_ld16a(b + 16 + l0, h);
+#pragma unroll
+      for (int i = 0; i < 16; i++) w[i] = dl * float(((q[i] >> sh) & 15) | (((h[i] >> j) & 1) << 4)) - ml;
+    }
+  } else if (ET == 14) {
+    device const uchar* b = row + (k >> 8) * 210;
+    const int o = k & 255, hf = o >> 7, g = (o & 127) >> 5, l0 = o & 31;
+    uchar h[16];
+    gg_ld16s(b + hf * 64 + (g & 1) * 32 + l0, q);
+    gg_ld16s(b + 128 + hf * 32 + l0, h);
+    const int nsh = (g >> 1) * 4, hsh = 2 * g;
+    const float dl = gg_half(b + 208) * float(((device const char*)b)[192 + (o >> 4)]);
+#pragma unroll
+    for (int i = 0; i < 16; i++) w[i] = dl * float((int)(((q[i] >> nsh) & 15) | (((h[i] >> hsh) & 3) << 4)) - 32);
+  } else {
+    device const uchar* b = row + (k >> 8) * 136;
+    const int o = k & 255, j = o >> 5, hi = (o >> 4) & 1;
+    const int shw = b[2] | (b[3] << 8);
+    const int ls = ((b[4 + (j >> 1)] >> (4 * (j & 1))) & 15) | (((shw >> (2 * j)) & 3) << 4);
+    gg_ld16b(b + 8 + j * 16, q);
+    const float dl = gg_half(b) * float(ls - 32);
+#pragma unroll
+    for (int i = 0; i < 16; i++) w[i] = dl * kIQ4NL[hi ? q[i] >> 4 : q[i] & 15];
+  }
+}
+
+// C[q, n] = bf16(sum_k A[q, k] * W[e(q)][n][k]) for rows q sorted by expert (offs[e] = expert e's first row, R rows in
+// all). Tiles of 32 rows of one expert x 32 outputs; per 64-column K slice the weights are decoded to fp32 in
+// threadgroup memory and the 4 simdgroups (2 x 2) multiply 8 x 8 fp32 fragments. N % 32 == 0, K % 64 == 0.
+// grid: threadgroups (N / 32, ceil(R / 32) + min(E, R)), 128 threads (tiles past the last expert's exit).
+struct GgGqmmArgs { int R, N, K, E, rb; };
+template <int ET>
+kernel void gg_gqmm(device const bfloat* A [[buffer(0)]], device const uchar* W [[buffer(1)]],
+                    device const int* offs [[buffer(4)]], device bfloat* C [[buffer(5)]],
+                    constant GgGqmmArgs& p [[buffer(6)]], uint2 tg [[threadgroup_position_in_grid]],
+                    uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+  constexpr int BM = 32, BN = 32, BK = 64, LD = BK + 4;
+  threadgroup float Xs[BM * LD];
+  threadgroup float Ws[BN * LD];
+  threadgroup float Cs[BM * BN];
+  // which (expert, row tile) this threadgroup is: walk the experts' tile counts
+  int y = tg.y, e = -1, r0 = 0, nr = 0;
+  for (int x = 0; x < p.E; x++) {
+    const int s = offs[x], cnt = (x + 1 < p.E ? offs[x + 1] : p.R) - s, nt = (cnt + BM - 1) / BM;
+    if (y < nt) { e = x; r0 = s + y * BM; nr = min(BM, cnt - y * BM); break; }
+    y -= nt;
+  }
+  if (e < 0) return;
+  const int n0 = tg.x * BN;
+  const int lr = tid >> 2, lk = (tid & 3) * 16;  // this thread's tile row and 16-column run in a K slice
+  device const uchar* wrow = W + ((size_t)e * p.N + n0 + lr) * (size_t)p.rb;
+  device const bfloat* arow = A + (size_t)(r0 + min(lr, nr - 1)) * p.K;
+  const int sm = (sg >> 1) * 16, sn = (sg & 1) * 16;
+  simdgroup_float8x8 acc[2][2];
+#pragma unroll
+  for (int i = 0; i < 2; i++)
+#pragma unroll
+    for (int j = 0; j < 2; j++) acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.f);
+  for (int k0 = 0; k0 < p.K; k0 += BK) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float w[16];
+    gg_deq16<ET>(wrow, k0 + lk, w);
+#pragma unroll
+    for (int i = 0; i < 16; i++) {
+      Ws[lr * LD + lk + i] = w[i];
+      Xs[lr * LD + lk + i] = lr < nr ? float(arow[k0 + lk + i]) : 0.f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma unroll
+    for (int kk = 0; kk < BK; kk += 8) {
+      simdgroup_float8x8 a[2], b[2];
+#pragma unroll
+      for (int i = 0; i < 2; i++) simdgroup_load(a[i], Xs + (sm + 8 * i) * LD + kk, LD);
+#pragma unroll
+      for (int j = 0; j < 2; j++) simdgroup_load(b[j], Ws + (sn + 8 * j) * LD + kk, LD, ulong2(0, 0), true);
+#pragma unroll
+      for (int i = 0; i < 2; i++)
+#pragma unroll
+        for (int j = 0; j < 2; j++) simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma unroll
+  for (int i = 0; i < 2; i++)
+#pragma unroll
+    for (int j = 0; j < 2; j++) simdgroup_store(acc[i][j], Cs + (sm + 8 * i) * BN + sn + 8 * j, BN);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (int i = tid; i < BM * BN; i += 128) {
+    const int r = i / BN, c = i % BN;
+    if (r < nr) C[(size_t)(r0 + r) * p.N + n0 + c] = bfloat(Cs[i]);
+  }
+}
+#define GG_GQMM(ET) template [[host_name("gg_gqmm_" #ET)]] kernel void gg_gqmm<ET>(device const bfloat*, device const uchar*, \
+    device const int*, device bfloat*, constant GgGqmmArgs&, uint2, uint, uint);
+GG_GQMM(8)
+GG_GQMM(12)
+GG_GQMM(13)
+GG_GQMM(14)
+GG_GQMM(23)
