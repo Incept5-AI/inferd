@@ -1077,7 +1077,7 @@ def _coerce_param(v, typ):
     reference Qwen parsers do. Anything else stays the text it was."""
     try:
         r = json.loads(v)
-        return int(r) if typ == "integer" and isinstance(r, float) and r == int(r) else r  # "3.0" for an integer
+        return int(r) if typ == "integer" and isinstance(r, float) and math.isfinite(r) and r == int(r) else r  # "3.0" for an integer
     except ValueError:
         pass
     t = v.strip()
@@ -1088,7 +1088,7 @@ def _coerce_param(v, typ):
     if typ in ("integer", "number"):
         try:
             f = float(t)
-            return int(f) if typ == "integer" and f == int(f) else f
+            return int(f) if typ == "integer" and math.isfinite(f) and f == int(f) else f
         except ValueError:
             return v
     if typ in ("array", "object"):

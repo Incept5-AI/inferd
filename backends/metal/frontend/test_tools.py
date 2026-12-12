@@ -1,7 +1,7 @@
 # Tool-call parsing and stop strings in serve.py, on canned model text (stdlib unittest; no engine, no model needed).
 #   python3 frontend/test_tools.py
 # serve.py parses argv and loads a tokenizer at import, so the tool helpers are lifted out of its source with ast.
-import ast, json, os, re, unittest, uuid
+import ast, json, math, os, re, unittest, uuid
 
 _SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "serve.py")
 _WANT = {"TOOL_OPEN", "_TOOL_RE", "_PARAM_RE", "_param_types", "_coerce_param", "parse_tool_calls", "_template_messages",
@@ -9,7 +9,7 @@ _WANT = {"TOOL_OPEN", "_TOOL_RE", "_PARAM_RE", "_param_types", "_coerce_param", 
 _tree = ast.parse(open(_SRC).read())
 _nodes = [n for n in _tree.body if (isinstance(n, (ast.FunctionDef, ast.ClassDef)) and n.name in _WANT)
           or (isinstance(n, ast.Assign) and any(getattr(t, "id", None) in _WANT for t in n.targets))]
-ns = {"re": re, "json": json, "uuid": uuid, "ast": ast}
+ns = {"re": re, "json": json, "uuid": uuid, "ast": ast, "math": math}
 exec(compile(ast.Module(body=_nodes, type_ignores=[]), _SRC, "exec"), ns)
 parse, template_messages = ns["parse_tool_calls"], ns["_template_messages"]
 parse_stop, cut_at_stop, StopMatcher = ns["parse_stop"], ns["cut_at_stop"], ns["StopMatcher"]
@@ -33,6 +33,8 @@ class ToolCalls(unittest.TestCase):
         self.assertEqual(args, {"urgent": True, "n": 3, "x": 2, "xs": ["a", "b"], "o": {"k": None}, "s": "True"})
         self.assertIs(args["urgent"], True)
         self.assertIsInstance(args["n"], int)
+        for inf in ("Infinity", "1e999", "-Infinity"):  # int(inf) raised OverflowError out of the reply parser
+            self.assertEqual(ns["_coerce_param"](inf, "integer"), float(inf))
         for w in ((1,), (5,), (len(text),)):  # the streamed arguments (what the server returns) agree, at every width
             _, calls, _, _ = run_stream(text, tools, w)
             self.assertEqual(json.loads(calls[0][2]), args, w)
