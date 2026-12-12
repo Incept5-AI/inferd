@@ -55,18 +55,20 @@ of the two runs):
 | | 4 | 632 | 733 | **731** | 355 |
 | | 16 | 691 | 1,458 | **1,483** | 726 |
 | | 64 | 1,423 | 2,350 | **2,370** | 1,499 |
-| Mac mini M5 Pro | 1 | **155** | 133 | 124 | 67 |
-| | 4 | 250 | **278** | 282 | 152 |
-| | 16 | 300 | **482** | 476 | 307 |
+| Mac mini M5 Pro | 1 | **156** | 129 | 127 | 67 |
+| | 4 | 259 | **280** | 278 | 148 |
+| | 16 | 298 | **493** | 492 | 303 |
+| | 64 (KV binds) | 90 | 127 | 128 | **138** |
 | Mac mini M6, 32 GB | 1 | **107** | 83 | 88 | 45 |
 | | 2 | 77 | 120 | **134** | 70 |
 | | 4 | does not start (no KV left) | 172 | **168** | 95 |
-| Mac mini M4 Pro | 1 | 106 | 101 | **107** | 58 |
-| | 4 | **176** | 152 | 152 | 125 |
-| | 16 | 158 | 243 | **251** | 166 |
+| Mac mini M4 Pro | 1 | 107 | 100 | **104** | 59 |
+| | 4 | **169** | 151 | 154 | 125 |
+| | 16 | 159 | 246 | **247** | 166 |
 
-Bold is the table's choice; the two DFlash2 drafters are within noise of each other everywhere (3%), so each class takes
-the one ahead over all its cells. What the numbers say:
+Bold is the table's choice (at 64 agents on the M5 Pro, the memory guard's: see below). The two DFlash2 drafters are
+within noise of each other everywhere (3%), so each class takes the one ahead over all its cells; on the M1-M4 GPU one
+agent is a tie with the MTP head, settled by fresh-text decode. What the numbers say:
 
 - **One agent, the MTP head**, except on the M1-M4 GPUs where it ties with DFlash2. This depends on the text: quick64's
   agent rewrites code it wrote a turn before, and the MTP head drafts that kind of copy far better (Mac Studio rounds 2
@@ -79,7 +81,7 @@ the one ahead over all its cells. What the numbers say:
 - **32 GB Macs:** the MTP head takes about 1 GiB more than a DFlash2 drafter, so at 2 agents its KV no longer holds both
   contexts (77 tok/s, against 134 with Inco's) and at 4 agents an `exact` start has no KV left at all.
 - **Where KV binds, no drafter.** A drafter's memory comes out of KV: on the 64 GB M5 Pro at 64 agents x 8k (`exact`)
-  every agent waits its turn and no drafter is fastest (137 tok/s, against 130 / 126 with DFlash2 and 90 with the MTP
+  every agent waits its turn and no drafter is fastest (138 tok/s, against 128 / 127 with DFlash2 and 90 with the MTP
   head). The memory guard below covers this.
 - **Above 128 agents, no drafter** (Mac Studio, 384 agents x 4k, `fast`: DFlash2 2,902 tok/s against 3,288 without).
 
@@ -92,16 +94,17 @@ the one ahead over all its cells. What the numbers say:
 4. The table, for this Mac's class and `--agents` (without `--agents`, the agents the start is sized for: 64 on a Mac
    Studio, 16 on smaller Macs). A drafter that is not on the Mac at its pinned revision is skipped, never downloaded
    (`./install.sh --model q4-dflash` / `--model q4-dflash-inco` fetch them, 790 MB each), and so is a DFlash2 drafter
-   whose memory would leave KV short of every agent's context (`--agents` x (`--agent-context` + 2,560) tokens) when it
-   would not be short without it; the start then takes the next drafter measured for that row.
+   whose memory would leave KV short of every agent's context (`--agents` x (`--agent-context` + 2,560) tokens); the
+   start then takes the next drafter measured for that row. (Checked on the M6 at 16k contexts: at 2 agents the guard
+   passes and DFlash2 runs 117 tok/s against 70 without; at 4 it refuses, and DFlash2 would have run 36 against 40.)
 
 `DRAFT_AUTO_AGENTS` > 0 still selects 0.7.1's rule (RadixArk's DFlash2 above that many agents, the MTP head below)
 instead of the table.
 
 One line at start says what was chosen and why, for example
 `run.sh: drafter: q4-dflash-inco /Users/you/models/incoai-Qwen4-35B-A3B-DFlash2 (table: Apple M5 Ultra (ultra), 64 agents)`
-or `run.sh: drafter: none (table: Apple M5 Pro (pro), 64 agents); skipped: q4-dflash: memory guard: KV would be ~6.6 GiB,
-below the 64 agents' contexts (~27.6 GiB at --agent-context 16384); ...`. `--dry-run` prints the same under `drafter`,
+or `run.sh: drafter: none (table: Apple M5 Pro (pro), 64 agents); skipped: q4-dflash: memory guard: KV would be ~8.6 GiB
+with it (~10.2 without), below the 64 agents' contexts (~27.8 GiB at --agent-context 16384); ...`. `--dry-run` prints the same under `drafter`,
 and the engine gets it as `DRAFT_REASON` (with `DRAFT_CHOICE`), so `./run.sh start ... --print-config` lists both.
 
 The choice is made once per server, at start, from `--agents`, not from how many agents are decoding at the moment: a
