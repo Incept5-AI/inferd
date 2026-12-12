@@ -9,14 +9,14 @@ snapshots, drafting verified by the model.
 - DGX Spark (GB10), DGX OS, NVIDIA driver 580 or newer, Docker with the NVIDIA container toolkit.
 - `docker pull vllm/vllm-openai:v0.32.0`: the front end runs in this image (tokenizer, chat templates, vision encoder).
 - Checkpoints in the Hugging Face cache (`~/.cache/huggingface`) or anywhere with `SNAP=/path`.
-- To build: CUDA 13.0 and g++ (the host conversion code in `engine/src/formats`). Prebuilt binaries: the `inferd-0.7.4-spark-cuda13-arm64.tar.gz` release download.
+- To build: CUDA 13.0 and g++ (the host conversion code in `engine/src/formats`). Prebuilt binaries: the `inferd-0.7.5-spark-cuda13-arm64.tar.gz` release download.
 
 ## Install
 
 ```bash
 # prebuilt
-sha256sum -c inferd-0.7.4-spark-cuda13-arm64.tar.gz.sha256
-tar xzf inferd-0.7.4-spark-cuda13-arm64.tar.gz && cd inferd-0.7.4-spark
+sha256sum -c inferd-0.7.5-spark-cuda13-arm64.tar.gz.sha256
+tar xzf inferd-0.7.5-spark-cuda13-arm64.tar.gz && cd inferd-0.7.5-spark
 # or from source
 cd backends/cuda && ./fetch_deps.sh && (cd engine && ./build.sh inferd fn_inferd ink_inferd q36_inferd ds_inferd emb_inferd)
 ```
@@ -113,7 +113,7 @@ presence 1.5).
 **GB10 unified memory:** CUDA counts the page cache as used memory. After copying or converting large files, the vision tower
 (or a model) can fail to allocate with tens of GB "free"; the converters drop their own cache, and
 `python3 -c "import os; fd=os.open(PATH, os.O_RDONLY); os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)"` drops a file's.
-Since 0.7.4 the front end makes room for the tower itself: before each load it touches enough ordinary memory to turn
+Since 0.7.5 the front end makes room for the tower itself: before each load it touches enough ordinary memory to turn
 page cache into free memory (`VISION_FREE_GIB`, 8 GiB free by default; never more than MemAvailable less 4 GiB), creates its CUDA context at once, and a
 load that still fails is retried after 10, 30, 60, 120, 240 s, then every `VISION_RETRY_S` (300), with a log line each
 time. `GET /health` reports the tower (`"vision": {"state": "ready" | "loading" | "retrying" | "off" | "unsupported", ...}`,

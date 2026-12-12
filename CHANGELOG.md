@@ -13,7 +13,11 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 
 ## [Unreleased]
 
-## [0.7.4] - 2026-12-11
+## [0.7.5] - 2026-12-12
+
+0.7.4 was prepared but never published; 0.7.5 is the first release after 0.7.3 and contains everything below. Beyond
+0.7.4's changes it fixes Qwen4-35B-A3B tool calls (lost with thinking off; typed arguments sent as strings) and a
+DGX Spark Qwen3.8-Flash-Next default start that ran out of memory, and adds two opt-in settings for agent loops.
 
 Images on every model inferd serves, on both platforms: DeepSeek V4.1 Flash (DGX Spark and Mac) and Inkling 2 Mini on
 the Mac join Qwen4-35B-A3B, Qwen3.8-27B and Qwen3.8-Flash-Next. The DGX Spark's vision tower now loads at the default
@@ -22,6 +26,14 @@ start (it failed on 7 of 9 default Qwen4-35B-A3B FP8 starts in 0.7.3), and concu
 changed default (a GGUF that serves images keeps 1 GiB for the tower on the Mac) is listed under Changed.
 
 ### Added
+- Mac, `KEEPWARM_MS=<ms>` (opt-in, default 0; with `RESIDENCY=1`): every N ms the engine re-requests its residency set
+  and submits a 16-byte GPU fill, so macOS does not unwire and compress the weights while the server is idle. Measured
+  on a 128 GB M5 Max with Qwen4-35B-A3B: the first request after 60 s idle took 8.1 s, 0.15 s with `KEEPWARM_MS`. Cost:
+  the weights stay wired in memory while the server runs.
+- Mac, `INFERD_GEN_SNAP=think` (opt-in): decode snapshots for replies with thinking on, when the chat template keeps
+  earlier reasoning byte for byte (Qwen4-35B-A3B), so an agent's next turn resumes after the reply instead of
+  prefilling it again. On Hermes tool loops the share of prefill spent re-reading the model's own replies fell from 32%
+  to 7%. Not a default: it has not yet passed the byte-exactness gate.
 - `backends/metal/gate/refs/commit_check.py` (from pull request #31, by Helder Feixas): scores every committed token of a
   `spec_test` speculative run against single-row plain decoding of the same text, where `tie_check.py` looks only at
   the first divergence (docs/TESTING.md §2.2). It ships in the release tarball with the other gate tools.
@@ -47,6 +59,11 @@ changed default (a GGUF that serves images keeps 1 GiB for the tower on the Mac)
   rows from any per-model server that declares their width (`srv::Engine::hidden`).
 
 ### Changed
+- DGX Spark, Qwen3.8-Flash-Next (`MODEL=fn`): the default KV pool is 14 GiB (`KV_GB=14`, set by `run.sh`), was the
+  engine's 52 GiB. 52 GiB plus Flash-Next's 76.6 GB of weights is more than a 128 GB Spark holds, so a start with no
+  settings was killed by the kernel's out-of-memory killer after loading (2 of 2 starts). 14 GiB holds 488,256 tokens
+  and leaves ~12 GiB of memory with the vision tower loaded (2 of 2 starts and 2 of 2 restarts with images). A start
+  that sets `KV_GB` is unchanged.
 - Mac, default sizing of a GGUF start that serves images (a Qwen4-35B-A3B GGUF with its `mmproj-*.gguf`): the KV pool
   is 1 GiB smaller, kept for the front end's vision tower (64 GB Mac mini, Qwen4 UD-IQ4_XS: 11.3 -> 10.3 GiB). This
   fixes failed concurrent image requests (see Fixed); `VISION_MARGIN_GIB=0` or `VISION=0` keeps 0.7.3's pool.
@@ -56,6 +73,13 @@ changed default (a GGUF that serves images keeps 1 GiB for the tower on the Mac)
   peak under 8 concurrent images is ~0.27 GiB higher (2.56 -> 2.83 GiB).
 
 ### Fixed
+- Mac, Qwen4-35B-A3B with `reasoning_effort` `"none"` or `"off"`: the template turned thinking off, but the reply parser
+  still treated the reply as reasoning, so the whole reply, tool calls included, came back as `reasoning_content` with
+  no `tool_calls` (Hermes agent tool tasks: 0 of 10 before, 10 of 10 after).
+- Mac, tool calls: a parameter the model writes Python-style (`True` / `False` / `None`, single-quoted lists and dicts,
+  `3.0` for an integer) is converted to the type the tool's schema asks for, as the reference Qwen parsers do; it was
+  sent on as a string (`"True"`). Both the streaming and the non-streaming parser. A 30-case tool-calling suite on
+  Qwen4-35B-A3B, 90 calls per row: effort none 93.3% -> 100%, low 91.1% -> 97.8%, high 90.0% -> 96.7%.
 - Mac, Qwen4-35B-A3B folders that keep Qwen's Python tokenizer and nothing else (`tokenization_qwen4.py` and
   `tiktoken.model` at the root, `auto_map` in `tokenizer_config.json`, no `tokenizer.json`, no `tokenizer-compat/`, no
   chat template; e.g. `mlx-community/Qwen4-35B-A3B-oQ4e-mtp`): the front end could not load a tokenizer without
