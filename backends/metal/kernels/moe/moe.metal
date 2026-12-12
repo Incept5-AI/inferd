@@ -276,15 +276,22 @@ kernel void moe_router16(device const bfloat* x [[buffer(0)]], device const bflo
   float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
   if (n < p.N) {
     device const bfloat* w = W + (size_t)n * p.K + hk * K2;
+    // gap-verify (12 Dec): the row loops unrolled to the 8-row bound with T as a predicate, so acc[] stays in registers
+    // (a run-time trip count indexing acc[] kept it in stack memory, IDEAS #118); each row's sum is the same expression
+    // in the same order, so the logits do not change.
     for (int k = lane * 4; k < K2; k += 128) {
       const float w0 = w[k], w1 = w[k + 1], w2 = w[k + 2], w3 = w[k + 3];
-      for (int t = 0; t < p.T; t++) {
+#pragma unroll
+      for (int t = 0; t < 8; t++) {
+        if (t >= p.T) break;
         device const bfloat* xr = x + (size_t)t * p.K + hk * K2 + k;
         acc[t] += w0 * float(xr[0]) + w1 * float(xr[1]) + w2 * float(xr[2]) + w3 * float(xr[3]);
       }
     }
   }
-  for (int t = 0; t < p.T; t++) {
+#pragma unroll
+  for (int t = 0; t < 8; t++) {
+    if (t >= p.T) break;
     const float v = simd_sum(acc[t]);
     if (lane == 0) part[sg][t] = v;
   }
