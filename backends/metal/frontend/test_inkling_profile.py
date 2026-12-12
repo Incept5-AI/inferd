@@ -68,13 +68,13 @@ class T(unittest.TestCase):
         self.assertEqual(P.final("Hello there.<|end_message|><|content_model_end_sampling|>"), (None, "Hello there."))
 
 
-import ast, json, re, uuid  # noqa: E402
+import ast, json, math, re, uuid  # noqa: E402
 from profiles.inkling import _tool_markup  # noqa: E402
 _SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "serve.py")
-_WANT = {"TOOL_OPEN", "_param_types", "_held", "ToolDialect", "_DSML", "TOOL_DIALECTS", "ToolStream"}
+_WANT = {"TOOL_OPEN", "_param_types", "_coerce_param", "_held", "ToolDialect", "_DSML", "TOOL_DIALECTS", "ToolStream"}
 _nodes = [n for n in ast.parse(open(_SRC).read()).body if (isinstance(n, (ast.FunctionDef, ast.ClassDef)) and n.name in _WANT)
           or (isinstance(n, ast.Assign) and any(getattr(t, "id", None) in _WANT for t in n.targets))]
-_ns = {"re": re, "json": json, "uuid": uuid}
+_ns = {"re": re, "json": json, "uuid": uuid, "ast": ast, "math": math}
 exec(compile(ast.Module(body=_nodes, type_ignores=[]), _SRC, "exec"), _ns)
 ToolStream = _ns["ToolStream"]
 CALLS = [{"name": "Write", "args": {"file_path": "/a.py", "content": 'def f():\n    return "q\\\\" # é \U0001F600 </x>\n'}},
