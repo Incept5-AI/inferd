@@ -983,6 +983,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   // row's arithmetic is the same whatever T, so a verify block's rows compute what single-row decode computes.
   bool moe2(const Layer& ly, int T) const;
   void encode_moe_rinv(Enc& e, const Layer& ly, int T);  // ROW_INV MoE (moe_qwen.h)
+  void encode_moe_gg(Enc& e, const Layer& ly, int T);    // GGUF_NATIVE MoE: native-block experts (moe_qwen.h)
   int moe_sort_min = knob::i(KN::MOE_SORT_MIN);  // routed rows from which to sort (fewer: per-row GEMV, faster to ~8 tokens)
   void gqmm(Enc& e, const BufRef& A, const MoeW& W, const BufRef& C, int R);
   // QA8G (2026-11-05): the 35B-A3B's routed experts on int8 activations (one scale per row per 64-group, as QA8) x the

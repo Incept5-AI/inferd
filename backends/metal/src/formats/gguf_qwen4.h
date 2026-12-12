@@ -74,7 +74,15 @@ struct GgufQwen4Source : TensorSource {
     }
   }
   int mid_bits = 8;
-  std::map<std::string, std::pair<int, int>> census;  // "TYPE -> N-bit" -> (tensors, 0)
+  std::map<std::string, std::pair<int, int>> census;
+  // GGUF_NATIVE (gap-gguf lane, 12 Dec 2026; ops decision D5a): routed-expert stacks whose GGUF type has a native
+  // block kernel (kernels/moe/moe_gg.metal) keep the file's blocks. They leave this source's tensor set (never
+  // dequantised, never re-quantised, never written to the conversion cache) and are read by native_read().
+  bool native = false;
+  std::map<std::string, std::string> native_src;  // canonical weight name -> source tensor
+  static bool native_type(uint32_t ty) {
+    return ty == gguf::Q4_K || ty == gguf::Q5_K || ty == gguf::Q6_K || ty == gguf::Q8_0 || ty == gguf::IQ4_XS;
+  }  // "TYPE -> N-bit" -> (tensors, 0)
 
   // The shards of a split GGUF (<stem>-0000k-of-0000n.gguf, split.count), opened in order; a single file as is.
   static std::vector<std::string> shard_paths(const std::string& first) {
@@ -92,6 +100,7 @@ struct GgufQwen4Source : TensorSource {
   }
 
   explicit GgufQwen4Source(const std::string& first) {
+    native = knob::i(KN::GGUF_NATIVE) != 0;
     mid_bits = knob::i(KN::GGUF_MID_BITS);
     if (mid_bits == 0) mid_bits = 8;  // default: never below the source
     if (mid_bits != 4 && mid_bits != 8) bad("GGUF_MID_BITS must be 0 (default, = 8), 4 or 8");
@@ -100,6 +109,7 @@ struct GgufQwen4Source : TensorSource {
     if (g0().cfg["general.architecture"].s != "qwen4exp") bad("general.architecture is " + g0().cfg["general.architecture"].s + ", not qwen4exp");
     if (g0().cfg.has("split.count") && (size_t)meta("split.count") != shards.size()) bad("split.count does not match the shard files");
     for (auto& s : shards) sha += s->id().substr(0, 16);
+    if (native) sha = "native-" + sha;  // another tensor set: never the requantising load's conversion cache entry
     const std::string a = "qwen4exp.";
     const int blocks = (int)meta(a + "block_count"), nextn = g0().cfg.has(a + "nextn_predict_layers") ? (int)meta(a + "nextn_predict_layers") : 0;
     layers = blocks - nextn;
@@ -216,6 +226,13 @@ struct GgufQwen4Source : TensorSource {
 
     // ---- the tensor map
     auto put = [&](const std::string& c, std::vector<Part> parts, Perm p, bool linear, std::vector<int64_t> shape = {}, int64_t col0 = 0) {
+      if (native && linear && p == Perm::None && parts.size() == 1 && c.find(".switch_mlp.") != std::string::npos &&
+          has(parts[0].src) && native_type(src_type(parts[0].src)) && src_info(parts[0].src).shape.size() == 3) {
+        if (native_src.count(c) || t.count(c)) bad(c + " mapped twice");
+        native_src[c] = parts[0].src;
+        census[std::string(gguf::type_info(src_type(parts[0].src)).name) + " -> native"].first++;
+        return;
+      }
       int64_t rows = 0, K = -1;
       uint32_t ty = gguf::F32;
       int cls = 0;
@@ -357,7 +374,8 @@ struct GgufQwen4Source : TensorSource {
     {  // the precision classes taken (a GGUF's linears re-quantised to MLX affine group 64 at these widths)
       std::string line;
       for (auto& [k, v] : census) line += (line.empty() ? "" : ", ") + k + " x" + std::to_string(v.first);
-      fprintf(stderr, "GGUF qwen4exp (%zu file%s): linears %s%s\n", shards.size(), shards.size() > 1 ? "s" : "", line.c_str(),
+      fprintf(stderr, "GGUF qwen4exp (%zu file%s): linears %s%s%s\n", shards.size(), shards.size() > 1 ? "s" : "", line.c_str(),
+              native ? " (GGUF_NATIVE: routed experts in their stored blocks)" : "",
               mid_bits == 4 ? " (5-bit types -> 4: GGUF_MID_BITS=4, the tight-memory opt-in)" : " (5-bit types -> 8, never below the source; GGUF_MID_BITS=4 for tight memory)");
     }
     // the n-gram multipliers, as tools/qwen4_ple_multipliers.py writes them (mlx-lm checks them in sanitize)
@@ -375,6 +393,55 @@ struct GgufQwen4Source : TensorSource {
   }
   std::vector<double> ple_sizes, ple_offs, ple_mults;
   int64_t ple_d = 0;
+
+  // A native expert stack: the canonical weights' source tensors [E, N_i, K] (one GGUF type), stacked along N per
+  // expert as [E][sum N_i][row bytes] exactly as the file stores each row's blocks.
+  struct NativeStack { uint32_t type = 0; int E = 0, N = 0, K = 0; size_t rb = 0; std::vector<std::string> srcs; std::vector<int> ns; };
+  bool native_has(const std::string& c) const { return native_src.count(c) > 0; }
+  NativeStack native_stack(const std::vector<std::string>& canon) const {
+    NativeStack st;
+    for (auto& c : canon) {
+      auto it = native_src.find(c);
+      if (it == native_src.end()) bad(c + ": not a native stack");
+      const std::string& s = it->second;
+      const TensorInfo& si = src_info(s);
+      const uint32_t ty = src_type(s);
+      if (si.shape.size() != 3) bad(s + ": a native expert stack must be [E, N, K]");
+      const int64_t E = si.shape[0], N = si.shape[1], K = si.shape[2];
+      const gguf::TypeInfo inf = gguf::type_info(ty);
+      if (!native_type(ty) || !inf.block || K % inf.block || K % 512 || E < 1 || E > 4096 || N < 1 || N > (1 << 20) || K > (1 << 20))
+        bad(s + ": unsupported native stack (" + inf.name + " [" + std::to_string(E) + ", " + std::to_string(N) + ", " + std::to_string(K) + "])");
+      if (st.srcs.empty()) { st.type = ty; st.E = (int)E; st.K = (int)K; st.rb = (size_t)(K / inf.block) * inf.bytes; }
+      else if (ty != st.type || E != st.E || K != st.K)
+        bad(s + ": parts of one native stack differ in type or shape (" + inf.name + " vs " + gguf::type_info(st.type).name + ")");
+      if (shards[shard_of(s)]->row_bytes(s) != st.rb) bad(s + ": row bytes");
+      st.srcs.push_back(s);
+      st.ns.push_back((int)N);
+      st.N += (int)N;
+    }
+    if (st.srcs.empty()) bad("empty native stack");
+    return st;
+  }
+  size_t native_bytes(const NativeStack& st) const { return (size_t)st.E * st.N * st.rb; }
+  // Fill dst (cap bytes, >= native_bytes) with the stack; every read is bounds-checked by GgufSource::read_raw_rows.
+  void native_read(const NativeStack& st, uint8_t* dst, size_t cap) const {
+    if (cap < native_bytes(st)) bad("native stack: destination too small");
+    if (st.srcs.size() == 1) {
+      const GgufSource& g = *shards[shard_of(st.srcs[0])];
+      g.read_raw_rows(st.srcs[0], 0, (int64_t)st.E * st.N, dst, cap);
+      return;
+    }
+    int n0 = 0;
+    for (size_t i = 0; i < st.srcs.size(); i++) {
+      const GgufSource& g = *shards[shard_of(st.srcs[i])];
+      const int N = st.ns[i];
+      std::vector<uint8_t> tmp((size_t)st.E * N * st.rb);
+      g.read_raw_rows(st.srcs[i], 0, (int64_t)st.E * N, tmp.data(), tmp.size());
+      for (int e = 0; e < st.E; e++)
+        memcpy(dst + ((size_t)e * st.N + n0) * st.rb, tmp.data() + (size_t)e * N * st.rb, (size_t)N * st.rb);
+      n0 += N;
+    }
+  }
   std::string mult_name;
 
   // ConvertedSource's precision hook: the MLX affine width for a canonical linear (0: keep bf16 / not a linear)

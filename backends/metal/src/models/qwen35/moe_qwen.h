@@ -136,6 +136,7 @@ inline void Qwen35::encode_moe(Enc& e, const Layer& ly, int T) {
   const BufRef& dst = cfg.qwen4 ? blk_out : x;
   if (cfg.qwen4) hyper_pre(e, ly.mhc, T, true, xn);
   else rmsnorm_for(e, x, ly.post_norm, xn, T, H, ly.gate_up);
+  if (ly.egu.gt || ly.edown.gt) { encode_moe_gg(e, ly, T); return; }  // GGUF_NATIVE: every step on the native-block launches
   if (step_rinv && row_inv_moe == 1 && moe2(ly, 1)) { encode_moe_rinv(e, ly, T); return; }  // ROW_INV: strict row kernels
   const bool rsort = step_rinv && row_inv_moe == 2;  // ROW_INV_MOE=2: the sorted path at every row count
   if (!rsort && moe2(ly, T)) {  // four launches: router GEMV; routing plan; gate/up SwiGLU (routed and shared); down + combine
@@ -402,5 +403,54 @@ inline void Qwen35::encode_moe_rinv(Enc& e, const Layer& ly, int T) {
     if (dnb) e.groups(S3(H / dhb, n), S3(256));
     else e.groups(S3((H + 7) / 8, n), S3(256));
   }
+  lin.a8_ready = false;
+}
+
+// GGUF_NATIVE (gap-gguf lane, 12 Dec 2026): the four-launch MoE (router, plan, gate/up SwiGLU, down + combine) with the
+// routed experts in their stored GGUF blocks (kernels/moe/moe_gg.metal), for any step, in chunks of <= 8 rows (the plan
+// and moe_act2 hold 8). The shared expert and router are as the affine path loads them. A step of many rows (prefill)
+// is correct but slow here until the native gathered GEMM lands.
+inline void Qwen35::encode_moe_gg(Enc& e, const Layer& ly, int T) {
+  const int H = cfg.hidden, k = cfg.topk, I = cfg.moe_inter, N = ly.router.N;
+  if (!ly.egu.gt || !ly.edown.gt || ly.egu.K != H || ly.edown.K != I || ly.egu.N != 2 * I || ly.edown.N != H || H % 512 ||
+      I % 512 || k > 16 || cfg.experts > 512 || !moe_act2.buf || !moe_plan_buf.buf || (ly.gate_up.bits != 4 && ly.gate_up.bits != 8) ||
+      (ly.down.bits != 4 && ly.down.bits != 8) || (ly.router.bits != 16 && ly.router.bits != 8) || ly.router.E != 1) {
+    fprintf(stderr, "GGUF_NATIVE: this layer's MoE shapes have no native route (H %d, I %d, k %d, E %d)\n", H, I, k, cfg.experts);
+    exit(1);
+  }
+  const BufRef& dst = cfg.qwen4 ? blk_out : x;
+  const int xg = ly.gate_up.flipped ? (ly.gate_up.bits == 4 ? 8 : 0x80) : 0;
+  const int xd = ly.down.flipped ? (ly.down.bits == 4 ? 8 : 0x80) : 0;
+  char nm[40];
+  for (int r0 = 0; r0 < T; r0 += 8) {
+    const int n = std::min(8, T - r0);
+    const BufRef xr = xn.at((size_t)r0 * H * 2), dr = dst.at((size_t)r0 * H * 2), rl = rlog.at((size_t)r0 * N * 4);
+    const BufRef ri = ridx.at((size_t)r0 * k * 4), rwv = rw.at((size_t)r0 * k * 4), rs = rsg.at((size_t)r0 * 4);
+    struct { int N, K, T; } r1{N, H, n};
+    if (ly.router.bits == 8) {
+      const int rt = n <= 1 ? 1 : n <= 2 ? 2 : n <= 4 ? 4 : 8;
+      snprintf(nm, sizeof nm, "moe_router8_t%d", rt);
+      e.k(nm).buf(0, xr).buf(1, ly.router.wq).buf(2, ly.router.s).buf(3, ly.router.b).buf(4, rl).args(5, r1);
+      e.groups(S3((N + 7) / 8), S3(256));
+    } else {
+      e.k("moe_router16").buf(0, xr).buf(1, ly.router.wq).buf(2, rl).args(3, r1);
+      e.groups(S3((N + 3) / 4), S3(256));
+    }
+    struct { int E, k, stride, T, dedup; } pa{cfg.experts, k, N, n, moe_dedup};
+    e.k("moe_plan").buf(0, rl).buf(1, ri).buf(2, rwv).buf(3, rs).buf(4, moe_plan_buf).args(5, pa);
+    e.groups(S3(1), S3(256));
+    const int gt = n <= 1 ? 1 : n <= 2 ? 2 : n <= 4 ? 4 : 8;
+    struct { int k, I, K, xr, T, rb; } ga{k, I, H, xg, n, (int)ly.egu.rb};
+    snprintf(nm, sizeof nm, "moe_gg_gu_%u_%d_t%d", ly.egu.gt, ly.gate_up.bits, gt);
+    e.k(nm).buf(0, xr).buf(1, moe_plan_buf).buf(2, ly.egu.wq).buf(5, ly.gate_up.wq).buf(6, ly.gate_up.s).buf(7, ly.gate_up.b)
+        .buf(8, moe_act2).args(9, ga);
+    e.groups(S3(I / 8, n * k + n), S3(256));
+    struct { int k, I, H, xr, assign, rb; } da{k, I, H, xd, cfg.qwen4, (int)ly.edown.rb};
+    snprintf(nm, sizeof nm, "moe_gg_dn_%u_%d", ly.edown.gt, ly.down.bits);
+    e.k(nm).buf(0, moe_act2).buf(1, ri).buf(2, rwv).buf(3, rs).buf(4, ly.edown.wq).buf(7, ly.down.wq).buf(8, ly.down.s)
+        .buf(9, ly.down.b).buf(10, dr).args(11, da);
+    e.groups(S3((H + 7) / 8, n), S3(256));
+  }
+  if (cfg.qwen4) hyper_inject(e, blk_out, T, moe_next);
   lin.a8_ready = false;
 }

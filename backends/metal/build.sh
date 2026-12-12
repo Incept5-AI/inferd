@@ -45,6 +45,7 @@ xcrun metal -std=metal4.0 -O3 -c kernels/linear/w4a8.metal -o build/w4a8.air
 xcrun metal -std=metal4.0 -O3 -c kernels/model/ane.metal -o build/ane.air
 xcrun metal -std=metal4.0 -O3 -c kernels/attn/attn_mpp.metal -o build/attn_mpp.air
 xcrun metal -std=metal4.0 -O3 -c kernels/moe/moe.metal -o build/moe.air
+xcrun metal -std=metal4.0 -O3 -c kernels/moe/moe_gg.metal -o build/moe_gg.air  # GGUF_NATIVE: routed experts in stored GGUF blocks (gap-gguf)
 xcrun metal -std=metal4.0 -O3 -c kernels/model/qwen4.metal -o build/qwen4.air
 xcrun metal -std=metal4.0 -O3 -c kernels/model/qsa_nx.metal -o build/qsa_nx.air  # QSA_IX=2 / FN_ATTN_ROW1=2: tensor-unit in-place QSA attention (adapted from oMLX, own file)
 xcrun metal -std=metal4.0 -O3 -c kernels/model/qsa_nx8.metal -o build/qsa_nx8.air  # QSA_IX=2 under KV8: qsa_nx_kv8 (own file; qsa_nx.air unchanged)
@@ -79,7 +80,7 @@ xcrun metal -std=metal4.0 -O3 "${EXACT[@]}" -c kernels/model/dsv41_rowst.metal -
 xcrun metal -std=metal4.1 -O3 -fno-fast-math -c kernels/model/dsv41_mma.metal -o build/dsv41_mma.air  # p20-ds matmul2d row tiles (metal4.1: fp8 tensors); drafts only
 xcrun metal -std=metal4.0 -O3 "${EXACT[@]}" -c kernels/model/qsa_ix.metal -o build/qsa_ix.air  # QSA_IX: indexed in-place QSA prefill attention (own file)
 xcrun metal -std=metal4.0 -O3 "${EXACT[@]}" -c kernels/moe/moe_x.metal -o build/moe_x.air  # ROW_INV: strict copies of the Qwen MoE row kernels
-xcrun metallib build/tree.air build/qmvb.air build/wxa16.air build/qmm_tiled.air build/qwen4.air build/mlx_gather.air build/moe.air build/w4a8.air build/ane.air build/attn_mpp.air build/core.air build/mlx_qmm.air build/mlx_qmm_sg.air build/qmm_splitk.air build/spec.air build/mlx_attn.air build/attn_paged.air build/mlx_gemm.air build/mlx_gemm_splitk.air build/fnp_gather.air build/pf8.air build/qa8.air build/mlx_fpq.air build/mlx_fpq_nax.air build/dsv41.air build/a8mx.air build/dsattn_nax.air build/lmqa.air build/lmqa_nax.air build/dsv41_dec.air build/dsv41_mma.air build/dsv41_gqmv.air build/pipeline.air build/dsv41_rowst.air build/qsa_ug.air build/qsa_ix.air build/qsa_nx.air build/qsa_nx8.air build/omg_gather.air build/gdn_pipe.air build/moe_x.air -o build/core.metallib
+xcrun metallib build/tree.air build/qmvb.air build/wxa16.air build/qmm_tiled.air build/qwen4.air build/mlx_gather.air build/moe.air build/moe_gg.air build/w4a8.air build/ane.air build/attn_mpp.air build/core.air build/mlx_qmm.air build/mlx_qmm_sg.air build/qmm_splitk.air build/spec.air build/mlx_attn.air build/attn_paged.air build/mlx_gemm.air build/mlx_gemm_splitk.air build/fnp_gather.air build/pf8.air build/qa8.air build/mlx_fpq.air build/mlx_fpq_nax.air build/dsv41.air build/a8mx.air build/dsattn_nax.air build/lmqa.air build/lmqa_nax.air build/dsv41_dec.air build/dsv41_mma.air build/dsv41_gqmv.air build/pipeline.air build/dsv41_rowst.air build/qsa_ug.air build/qsa_ix.air build/qsa_nx.air build/qsa_nx8.air build/omg_gather.air build/gdn_pipe.air build/moe_x.air -o build/core.metallib
 clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framework IOKit -framework IOSurface tools/decode_test.mm -o build/decode_test
 clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framework IOKit -framework IOSurface tools/server.mm -o build/inferd
 clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framework IOKit -framework IOSurface tools/spec_test.mm -o build/spec_test
@@ -111,6 +112,7 @@ clang++ -std=c++20 -O2 -Isrc tools/quant_test.cc -o build/quant_test  # host-onl
 clang++ -std=c++20 -O2 -Isrc tools/convert_check.cc -o build/convert_check  # host-only: a bf16 checkpoint quantised here vs a published MLX conversion, byte for byte
 clang++ -std=c++20 -O2 -ffp-contract=off -Isrc tools/gguf_test.cc -o build/gguf_test  # host-only: src/formats/gguf.h (tools/gguf_test.py: dequantisation == gguf-py on a real file)
 clang++ -std=c++20 -O2 -ffp-contract=off -Isrc tools/gguf_fuzz_test.cc -o build/gguf_fuzz_test  # host-only: the GGUF reader on malformed files (GGUF-THREATS.md; CI runs it under ASan + UBSan)
+clang++ -std=c++20 -O2 -ffp-contract=off -fobjc-arc -framework Metal -framework Foundation -framework IOKit -framework IOSurface -Isrc tools/gguf_gg_test.mm -o build/gguf_gg_test  # GPU, no model: GGUF_NATIVE kernels vs the host dequantiser
 clang++ -std=c++20 -O2 -ffp-contract=off -Isrc tools/gguf_map_check.cc -o build/gguf_map_check  # host-only: the qwen35 GGUF map vs an MLX bf16 checkpoint
 clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framework IOKit -framework IOSurface tools/load_plan.mm -o build/load_plan  # dry-run start-up planner (headers only): run.sh plan
 clang++ -std=c++20 -O2 -Isrc tools/kvelastic_test.cc -o build/kvelastic_test  # host-only: elastic KV (issue #24): the real Scheduler + ElasticKV + ledger, two engines on one budget

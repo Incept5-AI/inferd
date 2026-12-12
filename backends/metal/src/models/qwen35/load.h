@@ -111,8 +111,20 @@ inline Layer Qwen35::load_layer(const Checkpoint& ck, const std::string& p, int 
     ly.down = load_qlinear_any(g, ck, {p + "mlp.shared_expert.down_proj"}, 0, false, !cfg.qwen4);
     if (ck.info(p + "mlp.gate.weight").dtype == "BF16") ly.router = load_router16(ck, p + "mlp.");
     else ly.router = load_moe(g, ck, {p + "mlp.gate", p + "mlp.shared_expert_gate"});
-    ly.egu = load_moe(g, ck, {p + "mlp.switch_mlp.gate_proj", p + "mlp.switch_mlp.up_proj"});
-    ly.edown = load_moe(g, ck, {p + "mlp.switch_mlp.down_proj"});
+    const formats::GgufQwen4Source* gn = ck.gguf_native();
+    const std::string sw = p + "mlp.switch_mlp.";
+    if (gn && (gn->native_has(sw + "gate_proj.weight") || gn->native_has(sw + "down_proj.weight"))) {
+      // GGUF_NATIVE: the stored blocks (both stacks, or neither: the native MoE launches read both)
+      if (!gn->native_has(sw + "gate_proj.weight") || !gn->native_has(sw + "up_proj.weight") || !gn->native_has(sw + "down_proj.weight")) {
+        fprintf(stderr, "GGUF_NATIVE: %s: some routed-expert stacks have no native kernel; unset GGUF_NATIVE for this file\n", p.c_str());
+        exit(1);
+      }
+      ly.egu = load_moe_native(g, *gn, {sw + "gate_proj", sw + "up_proj"});
+      ly.edown = load_moe_native(g, *gn, {sw + "down_proj"});
+    } else {
+      ly.egu = load_moe(g, ck, {sw + "gate_proj", sw + "up_proj"});
+      ly.edown = load_moe(g, ck, {sw + "down_proj"});
+    }
   } else {
     ly.gate_up = load_qlinear_w(g, ck, {p + "mlp.gate_proj", p + "mlp.up_proj"});
     ly.down = load_qlinear_w(g, ck, {p + "mlp.down_proj"});

@@ -39,7 +39,21 @@ struct Checkpoint {
   // quant: the LOAD_QUANT bits for this checkpoint; -1 (default) = the knob. The DFlash2 drafter passes 0: it
   // quantises its own bf16 linears (load_qlinear_bf16_q8), so LOAD_QUANT on it failed the load (0.5.0).
   explicit Checkpoint(const std::string& d, const formats::NameMap& m = formats::NameMap::mlx(), int quant = -1)
-      : src(open(d, m, quant)), dir(src->dir), nocache(src->nocache), t(src->t), config(src->cfg) {}
+      : src(open(d, m, quant)), dir(src->dir), nocache(src->nocache), t(src->t), config(src->cfg), path0(d) {}
+  // GGUF_NATIVE (Qwen4 GGUF only): the source whose native expert stacks the loaders read. The converted source's own
+  // GGUF reader when there is one; after a conversion-cache hit (a safetensors entry without the experts) the GGUF is
+  // opened again here, headers only. nullptr when the knob is off or the checkpoint is not a qwen4exp GGUF.
+  std::string path0;
+  mutable std::unique_ptr<formats::GgufQwen4Source> gq_reopen;
+  const formats::GgufQwen4Source* gguf_native() const {
+    if (!knob::i(KN::GGUF_NATIVE)) return nullptr;
+    if (auto* c = dynamic_cast<const formats::ConvertedSource*>(src.get()))
+      if (auto* q = dynamic_cast<const formats::GgufQwen4Source*>(c->inner.get())) return q->native ? q : nullptr;
+    const std::string gg = gguf_entry(path0);
+    if (gg.empty() || gguf_arch(gg) != "qwen4exp") return nullptr;
+    if (!gq_reopen) gq_reopen = std::make_unique<formats::GgufQwen4Source>(gg);
+    return gq_reopen->native ? gq_reopen.get() : nullptr;
+  }
   // The source for a directory: the safetensors index as it is (today's path: an MLX checkpoint and no LOAD_QUANT),
   // or a ConvertedSource over it for an HF-named checkpoint (names + sanitize, exact) and / or LOAD_QUANT (lossy).
   static std::unique_ptr<formats::TensorSource> open(const std::string& d, const formats::NameMap& m, int quant = -1) {
