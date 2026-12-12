@@ -2762,7 +2762,10 @@ struct Scheduler {
         r.copy.ng = ng;
         int match = 0;
         const int n = r.copy.propose(r.tokens, r.computed, L - 1, r.cdraft, match);
-        if (n < L - 1 || match < copy_df) r.cdraft.clear();
+        // and only while the copy chain's learnt acceptance at this match length (CopyPolicy buckets, from earlier copy
+        // cycles) beats the drafter's recent tokens per cycle at the same rows (quick64, 12 Dec: copy cycles committed
+        // 4.0-4.5 tokens against the chain's ~4.2, so a fixed match rule alone was a coin toss on agent turns)
+        if (n < L - 1 || match < copy_df || copy_pol.choose(match, L - 1, L) <= 0) r.cdraft.clear();
         r.cmatch = match;
       }
     }
@@ -3357,6 +3360,8 @@ struct Scheduler {
           stat_copy_committed += c;
           (s.req.temperature > 0 ? copy_pol_s : copy_pol).copy_done(s.cmatch, (int)s.cdraft.size(), c);
           s.cdraft.clear();
+        } else if (d && copy_df > 0 && counts[j] == L && !work[j].tree && s.req.temperature <= 0) {
+          copy_pol.mtp_done(c);  // COPY_DF: the drafter chain's tokens per cycle, the baseline copy chains must beat
         } else if (mtp && counts[j] == L) {
           copy_pol.mtp_done(c);  // every sequence, as before COPY_SAMPLED: the greedy table's MTP baseline is unchanged
           if (s.req.temperature > 0) copy_pol_s.mtp_done(c);
