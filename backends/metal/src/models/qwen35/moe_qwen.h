@@ -29,7 +29,7 @@ inline void Qwen35::moe_mv(Enc& e, const BufRef& in, const MoeW& W, const BufRef
 inline bool Qwen35::moe2(const Layer& ly, int T) const {
   return T <= std::min(moe_v2, 8) && moe_act2.buf && (cfg.qwen4 ? ly.router.bits == 16 : ly.router.bits == 8) &&
          cfg.topk <= 16 &&
-         cfg.experts <= 512 && ly.egu.bits == 4 && ly.edown.bits == 4 && (ly.gate_up.bits == 4 || ly.gate_up.bits == 8) &&
+         cfg.experts <= 512 && (ly.egu.bits == 4 || (ly.egu.bits == 8 && moe2_e8)) && (ly.edown.bits == 4 || (ly.edown.bits == 8 && moe2_e8)) && (ly.gate_up.bits == 4 || ly.gate_up.bits == 8) &&
          (ly.down.bits == 4 || ly.down.bits == 8) && cfg.inter == cfg.moe_inter && cfg.moe_inter % 64 == 0 &&
          cfg.hidden % 64 == 0 && cfg.moe_inter % 128 == 0 && ly.router.N <= cfg.experts + 1;
 }

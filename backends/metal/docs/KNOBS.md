@@ -240,6 +240,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `MOE_OGQ` | same-bits | qwen moe, flash-next | 0 | 0 | 0 | 0 | default 2 on Flash-Next (26 Nov, identical bits) and, from ogq-all (26 Nov, identical bits in every byte leg), on Qwen3.6-35B-A3B and Inkling 2 Mini (NVFP4 layers); 0 on DeepSeek V4.1 Flash (MXFP4, opt-in). MoE prefill (sorted rows, NAX GPUs, affine 4-bit g64 experts): oMLX 0.8.2's sorted gathered q... |
 | `MOE_QA8_WM` | bit-changing? | qwen moe, flash-next | 1 | 1 | 1 | 1 | QA8G tile WM |
 | `MOE_QA8_WN` | bit-changing? | qwen moe, flash-next | 2 | 2 | 2 | 2 | QA8G tile WN |
+| `MOE2_E8` | bit-changing? | all | 0 | 0 | 0 | 0 | four-launch MoE (MOE_V2) also on 8-bit experts (GGUF Q5_K / Q6_K experts widen to 8 bits; q4-single 6 Dec): one read per unique expert for every row that picked it |
 | `MOE_SORT_MIN` | bit-changing? | qwen moe, flash-next | 128 | 128 | 128 | 128 | routed rows from which experts are sorted |
 | `HC_V2` | bit-changing? | flash-next | 4 | 4 | 4 | 4 | hyper-connection v2 kernels up to this many rows |
 | `HC_NAT` | bit-changing? | flash-next | 0 | 0 | 0 | 0 | hyper-connection v2 kernels read native-width (4-bit) copies of their weights (hc_ndn / hc_umn: byte-identical to the widened 8-bit copy, half the bytes; ~170 MB more memory on Qwen4-35B) |

@@ -355,6 +355,7 @@ constexpr double kBig = 1e18;
   X(MOE_OGQ, Perf, None, Atoi, 0, "", 0, 2, "default 2 on Flash-Next (26 Nov, identical bits) and, from ogq-all (26 Nov, identical bits in every byte leg), on Qwen3.6-35B-A3B and Inkling 2 Mini (NVFP4 layers); 0 on DeepSeek V4.1 Flash (MXFP4, opt-in). MoE prefill (sorted rows, NAX GPUs, affine 4-bit g64 experts): oMLX 0.8.2's sorted gathered qmm (kernels/moe/omg_gather.metal: segmented single-expert tiles, tile-on-x grid, its _plan per call). 1 = both projections on it (gather + silu_mul unchanged); 2 = also silu(gate) * up in the gate/up epilogue and the token rows read in place (no gather copy). Same bits as MLX's gqmm (fn-decode §42). 0 = off") \
   X(MOE_QA8_WM, Perf, None, Atoi, 1, "", -kBig, kBig, "QA8G tile WM") \
   X(MOE_QA8_WN, Perf, None, Atoi, 2, "", -kBig, kBig, "QA8G tile WN") \
+  X(MOE2_E8, Perf, None, Atoi, 0, "", 0, 1, "four-launch MoE (MOE_V2) also on 8-bit experts (GGUF Q5_K / Q6_K experts widen to 8 bits; q4-single 6 Dec): one read per unique expert for every row that picked it") \
   X(MOE_SORT_MIN, Perf, None, Atoi, 128, "", -kBig, kBig, "routed rows from which experts are sorted") \
   X(HC_V2, Perf, None, Atoi, 4, "", -kBig, kBig, "hyper-connection v2 kernels up to this many rows") \
   X(HC_NAT, Perf, Exact, Atoi, 0, "", 0, 1, "hyper-connection v2 kernels read native-width (4-bit) copies of their weights (hc_ndn / hc_umn: byte-identical to the widened 8-bit copy, half the bytes; ~170 MB more memory on Qwen4-35B)") \

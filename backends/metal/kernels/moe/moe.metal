@@ -534,6 +534,7 @@ kernel void moe_gu2(device const bfloat* x [[buffer(0)]], device const int* plan
   for (int k = lane * 16; k < K; k += 512) {
     const float sg_ = ES[rg * G + k / 64], bg_ = EBi[rg * G + k / 64];
     const float su_ = ES[ru * G + k / 64], bu_ = EBi[ru * G + k / 64];
+    if (EB == 4) {
     const uint2 a = *(device const uint2*)(wg + k / 2), b = *(device const uint2*)(wu + k / 2);  // weights once
 #pragma unroll
     for (int t = 0; t < TM; t++) {  // every row that picked this expert
@@ -548,6 +549,16 @@ kernel void moe_gu2(device const bfloat* x [[buffer(0)]], device const int* plan
       }
       ag[t] += sg_ * dg + bg_ * sx;
       au[t] += su_ * du + bu_ * sx;
+    }
+    } else {  // 8-bit experts (q4-single, 6 Dec: GGUF Q5_K / Q6_K experts widen to 8 bits): moe_dot16 per row, weights from cache
+#pragma unroll
+    for (int t = 0; t < TM; t++) {
+      if (pick[t] < 0) continue;
+      float xv[16];
+      const float sx = ld16(x + (size_t)t * K + k, xv);
+      ag[t] += sg_ * moe_dot16<EB>(wg, k, xv, 0) + bg_ * sx;
+      au[t] += su_ * moe_dot16<EB>(wu, k, xv, 0) + bu_ * sx;
+    }
     }
   }
 #pragma unroll
@@ -582,6 +593,30 @@ template [[host_name("moe_gu2_4_4_t8")]] kernel void moe_gu2<4, 4, 8>(device con
     device const int*, device const uchar*, device const bfloat*, device const bfloat*, device const uchar*,
     device const bfloat*, device const bfloat*, device bfloat*, constant MoeGuArgs&, uint2, uint, uint);
 
+template [[host_name("moe_gu2_8_8_t1")]] kernel void moe_gu2<8, 8, 1>(device const bfloat*,
+    device const int*, device const uchar*, device const bfloat*, device const bfloat*, device const uchar*,
+    device const bfloat*, device const bfloat*, device bfloat*, constant MoeGuArgs&, uint2, uint, uint);
+template [[host_name("moe_gu2_8_8_t2")]] kernel void moe_gu2<8, 8, 2>(device const bfloat*,
+    device const int*, device const uchar*, device const bfloat*, device const bfloat*, device const uchar*,
+    device const bfloat*, device const bfloat*, device bfloat*, constant MoeGuArgs&, uint2, uint, uint);
+template [[host_name("moe_gu2_8_8_t4")]] kernel void moe_gu2<8, 8, 4>(device const bfloat*,
+    device const int*, device const uchar*, device const bfloat*, device const bfloat*, device const uchar*,
+    device const bfloat*, device const bfloat*, device bfloat*, constant MoeGuArgs&, uint2, uint, uint);
+template [[host_name("moe_gu2_8_8_t8")]] kernel void moe_gu2<8, 8, 8>(device const bfloat*,
+    device const int*, device const uchar*, device const bfloat*, device const bfloat*, device const uchar*,
+    device const bfloat*, device const bfloat*, device bfloat*, constant MoeGuArgs&, uint2, uint, uint);
+template [[host_name("moe_gu2_8_4_t1")]] kernel void moe_gu2<8, 4, 1>(device const bfloat*,
+    device const int*, device const uchar*, device const bfloat*, device const bfloat*, device const uchar*,
+    device const bfloat*, device const bfloat*, device bfloat*, constant MoeGuArgs&, uint2, uint, uint);
+template [[host_name("moe_gu2_8_4_t2")]] kernel void moe_gu2<8, 4, 2>(device const bfloat*,
+    device const int*, device const uchar*, device const bfloat*, device const bfloat*, device const uchar*,
+    device const bfloat*, device const bfloat*, device bfloat*, constant MoeGuArgs&, uint2, uint, uint);
+template [[host_name("moe_gu2_8_4_t4")]] kernel void moe_gu2<8, 4, 4>(device const bfloat*,
+    device const int*, device const uchar*, device const bfloat*, device const bfloat*, device const uchar*,
+    device const bfloat*, device const bfloat*, device bfloat*, constant MoeGuArgs&, uint2, uint, uint);
+template [[host_name("moe_gu2_8_4_t8")]] kernel void moe_gu2<8, 4, 8>(device const bfloat*,
+    device const int*, device const uchar*, device const bfloat*, device const bfloat*, device const uchar*,
+    device const bfloat*, device const bfloat*, device bfloat*, constant MoeGuArgs&, uint2, uint, uint);
 // Launch 3: out[t, h] = bf16(sum_j w[t, j] * bf16(<down_e(j)[h], act_j>) + sg[t] * bf16(<shared_down[h], act_k>))
 // (moe_qmv + moe_combine with assign; x += for !assign). One simdgroup per h; its four 8-lane groups take slots
 // j = group, group + 4, ... (j = k: the shared expert), 16 columns per lane per 128-column block (I % 128 == 0).
@@ -641,6 +676,14 @@ template [[host_name("moe_dn2_4_8")]] kernel void moe_dn2<4, 8>(device const bfl
     device const uchar*, device const bfloat*, device const bfloat*, device bfloat*, constant MoeDnArgs&, uint2, uint,
     uint);
 template [[host_name("moe_dn2_4_4")]] kernel void moe_dn2<4, 4>(device const bfloat*, device const int*,
+    device const float*, device const float*, device const uchar*, device const bfloat*, device const bfloat*,
+    device const uchar*, device const bfloat*, device const bfloat*, device bfloat*, constant MoeDnArgs&, uint2, uint,
+    uint);
+template [[host_name("moe_dn2_8_8")]] kernel void moe_dn2<8, 8>(device const bfloat*, device const int*,
+    device const float*, device const float*, device const uchar*, device const bfloat*, device const bfloat*,
+    device const uchar*, device const bfloat*, device const bfloat*, device bfloat*, constant MoeDnArgs&, uint2, uint,
+    uint);
+template [[host_name("moe_dn2_8_4")]] kernel void moe_dn2<8, 4>(device const bfloat*, device const int*,
     device const float*, device const float*, device const uchar*, device const bfloat*, device const bfloat*,
     device const uchar*, device const bfloat*, device const bfloat*, device bfloat*, constant MoeDnArgs&, uint2, uint,
     uint);
