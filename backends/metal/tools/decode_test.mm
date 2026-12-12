@@ -97,10 +97,12 @@ int main(int argc, char** argv) {
       }
       int last_n = 0;
       double gsum = 0;  // GPU seconds over every step (ogq-all: speed from the same real-text runs as the bytes)
-      // LOGITS_ALL=<prefix> (chunk 1 only): every step's logits appended to <prefix>_<b+1>.f32, one file per sequence
+      // LOGITS_ALL=<prefix> (later steps of 1 token): every step's logits (its last row) appended to <prefix>_<b+1>.f32,
+      // one file per sequence. A first step of F > 1 tokens (chunk "F,1") writes position F - 1 and then every later
+      // position: KL sets with P = F - 1 score the prefill path's state through the decode rows (gap-gguf, 12 Dec).
       std::vector<std::unique_ptr<std::ofstream>> allf;
       if (const char* la = knob::raw(KN::LOGITS_ALL)) {
-        if (first != 1 || chunk != 1) { fprintf(stderr, "check: LOGITS_ALL needs chunk 1\n"); return 1; }
+        if (chunk != 1) { fprintf(stderr, "check: LOGITS_ALL needs steps of 1 token after the first (chunk 1 or \"F,1\")\n"); return 1; }
         for (int b = 0; b < B; b++) allf.push_back(std::make_unique<std::ofstream>(std::string(la) + "_" + std::to_string(b + 1) + ".f32", std::ios::binary));
       }
       for (int t = 0; t < T; t += (t == 0 ? first : chunk)) {
