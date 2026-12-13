@@ -90,3 +90,13 @@ inline void gg_dec16(device const uchar* row, int k, thread GG16& d, threadgroup
   }
 }
 // sum_i w_i x[i] = a * sum_i q[i] x[i] - b * sx (sx = sum_i x[i]); the symmetric types skip the b term
+
+// The gathered GEMMs' tile list (gg_tiles, kernels/moe/moe_gg.metal): tiles[0].x = the number of tiles, tiles[1 + t] =
+// (expert, first sorted row, rows) of tile t, TM rows each. Written once per launch by one thread; each GEMM
+// threadgroup reads its own entry (it used to walk every expert's offsets itself, all 128 threads, every threadgroup).
+inline bool gg_tile(device const int4* tiles, uint y, thread int& e, thread int& r0, thread int& nr) {
+  if ((int)y >= tiles[0].x) return false;
+  const int4 t = tiles[1 + y];
+  e = t.x, r0 = t.y, nr = t.z;
+  return true;
+}

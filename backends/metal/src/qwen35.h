@@ -445,6 +445,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
         ogq_cnt = g.alloc(16);
         ogq_rmap = g.alloc(R * 4);
       }
+      if (knob::i(KN::GGUF_NATIVE)) gg_tiles = g.alloc((R / 32 + cfg.experts + 2) * 16);  // gg_tiles' list (32-row tiles at most)
       if (cfg.topk <= 16) moe_act2 = g.alloc((size_t)8 * (cfg.topk + 1) * cfg.moe_inter * 2);
       // MOE_STATS=1: one plan per layer, so the unique-expert count of every layer's step can be read back (moe_uniq)
       moe_stats = knob::i(KN::MOE_STATS);
@@ -995,6 +996,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   // MOE_OGQ default: 2 on every MoE target of this path (Flash-Next: main's approval 26 Nov; Qwen3.6-35B-A3B:
   // ogq-all 26 Nov, identical bits in every byte leg); dense models never reach the routed experts.
   int ogq_default() const { return cfg.experts > 0 ? 2 : 0; }
+  BufRef gg_tiles;  // GGUF_NATIVE: the gathered GEMMs' tile list (kernels/moe/moe_gg.metal gg_tiles)
   BufRef ogq_tiles[2], ogq_cnt, ogq_rmap;  // MOE_OGQ: tile lists (gate/up, down), their counts, sorted row -> token row
   void ogq(Enc& e, const BufRef& A, const MoeW& W, const BufRef& C, int R, int T, int which, int epi);
   bool ogq_ok(const Layer& ly) const;

@@ -40,15 +40,20 @@ inline void Qwen35::gqmm(Enc& e, const BufRef& A, const MoeW& W, const BufRef& C
     struct { int R, N, K, E, rb; } a{R, W.N, W.K, W.E, (int)W.rb};
     char nm[24];
     static const int nax_mode = knob::i(KN::GGUF_NATIVE_NAX);
-    if (g.nax && nax_mode && W.N % 64 == 0 && W.K % 128 == 0) {  // kernels/moe/moe_gg_nax.metal: TM x 64 tiles on matmul2d
-      const int tm = nax_mode == 32 || nax_mode == 64 ? nax_mode : R / std::max(W.E, 1) >= 16 ? 64 : 32;
+    if (!gg_tiles.buf) { fprintf(stderr, "GGUF_NATIVE: no tile list (the knob was off when the model was built)\n"); exit(1); }
+    const bool nax = g.nax && nax_mode && W.N % 64 == 0 && W.K % 128 == 0;
+    const int tm = !nax ? 32 : nax_mode == 32 || nax_mode == 64 ? nax_mode : R / std::max(W.E, 1) >= 16 ? 64 : 32;
+    struct { int R, E, TM; } ta{R, W.E, tm};
+    e.k("gg_tiles").buf(0, moffs).buf(1, gg_tiles).args(2, ta);  // (expert, row tile) list, once per launch
+    e.threads(S3(1), S3(1));
+    if (nax) {  // kernels/moe/moe_gg_nax.metal: TM x 64 tiles on matmul2d
       snprintf(nm, sizeof nm, "gg_gqmm_nax_%u_m%d", W.gt, tm);
-      e.k(nm).buf(0, A).buf(1, W.wq).buf(4, moffs).buf(5, C).args(6, a);
+      e.k(nm).buf(0, A).buf(1, W.wq).buf(4, gg_tiles).buf(5, C).args(6, a);
       e.groups(S3(W.N / 64, (R + tm - 1) / tm + std::min(W.E, R)), S3(128));
       return;
     }
     snprintf(nm, sizeof nm, "gg_gqmm_%u", W.gt);
-    e.k(nm).buf(0, A).buf(1, W.wq).buf(4, moffs).buf(5, C).args(6, a);
+    e.k(nm).buf(0, A).buf(1, W.wq).buf(4, gg_tiles).buf(5, C).args(6, a);
     e.groups(S3(W.N / 32, (R + 31) / 32 + std::min(W.E, R)), S3(128));
     return;
   }

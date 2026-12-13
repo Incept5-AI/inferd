@@ -27,7 +27,7 @@ using DT2 = dextents<int32_t, 2>;
 struct GgGqmmArgs { int R, N, K, E, rb; };
 template <int ET, int TM>
 kernel void gg_gqmm_nax(device const bfloat* A [[buffer(0)]], device const uchar* W [[buffer(1)]],
-                        device const int* offs [[buffer(4)]], device bfloat* C [[buffer(5)]],
+                        device const int4* tiles [[buffer(4)]], device bfloat* C [[buffer(5)]],
                         constant GgGqmmArgs& p [[buffer(6)]], uint2 tg [[threadgroup_position_in_grid]],
                         uint tid [[thread_index_in_threadgroup]]) {
   constexpr int TN = 64, BK = 128, RL = ET == 14 ? 16 : 32, NR = BK / RL;
@@ -37,13 +37,8 @@ kernel void gg_gqmm_nax(device const bfloat* A [[buffer(0)]], device const uchar
   threadgroup float Sa[TN * NR], Sb[HB ? TN * NR : 1], Xs[HB ? TM * NR : 1];
   threadgroup float tq[16];
   gg_tq_init<ET>(tq, tid);
-  int y = tg.y, e = -1, r0 = 0, nr = 0;
-  for (int x = 0; x < p.E; x++) {
-    const int s = offs[x], cnt = (x + 1 < p.E ? offs[x + 1] : p.R) - s, nt = (cnt + TM - 1) / TM;
-    if (y < nt) { e = x; r0 = s + y * TM; nr = min(TM, cnt - y * TM); break; }
-    y -= nt;
-  }
-  if (e < 0) return;
+  int e, r0, nr;  // this threadgroup's (expert, row tile): gg_tiles' list (TM-row tiles)
+  if (!gg_tile(tiles, tg.y, e, r0, nr)) return;
   const int n0 = tg.x * TN;
   auto tA = tensor<threadgroup bfloat, DT2, tensor_inline>(As, DT2(BK, TM));
   auto tW = tensor<threadgroup int8_t, DT2, tensor_inline>((threadgroup int8_t*)Ws, DT2(BK, TN));
@@ -115,7 +110,7 @@ kernel void gg_gqmm_nax(device const bfloat* A [[buffer(0)]], device const uchar
   }
 }
 #define GG_GQMM_NAX1(ET, TM) template [[host_name("gg_gqmm_nax_" #ET "_m" #TM)]] kernel void gg_gqmm_nax<ET, TM>( \
-    device const bfloat*, device const uchar*, device const int*, device bfloat*, constant GgGqmmArgs&, uint2, uint);
+    device const bfloat*, device const uchar*, device const int4*, device bfloat*, constant GgGqmmArgs&, uint2, uint);
 #define GG_GQMM_NAX(ET) GG_GQMM_NAX1(ET, 32) GG_GQMM_NAX1(ET, 64)
 GG_GQMM_NAX(8)
 GG_GQMM_NAX(12)

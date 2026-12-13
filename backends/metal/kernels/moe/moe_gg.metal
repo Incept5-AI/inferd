@@ -391,9 +391,22 @@ inline void gg_deq16(device const uchar* row, int k, thread float* w, threadgrou
 // threadgroup memory and the 4 simdgroups (2 x 2) multiply 8 x 8 fp32 fragments. N % 32 == 0, K % 64 == 0.
 // grid: threadgroups (N / 32, ceil(R / 32) + min(E, R)), 128 threads (tiles past the last expert's exit).
 struct GgGqmmArgs { int R, N, K, E, rb; };
+// The tile list for TM-row tiles over expert-sorted rows (moe_sort's offsets): one thread, once per launch.
+struct GgTilesArgs { int R, E, TM; };
+kernel void gg_tiles(device const int* offs [[buffer(0)]], device int4* tiles [[buffer(1)]],
+                     constant GgTilesArgs& p [[buffer(2)]], uint tid [[thread_position_in_grid]]) {
+  if (tid != 0) return;
+  int n = 0;
+  for (int x = 0; x < p.E; x++) {
+    const int s = offs[x], cnt = (x + 1 < p.E ? offs[x + 1] : p.R) - s;
+    for (int r = 0; r < cnt; r += p.TM) tiles[1 + n++] = int4(x, s + r, min(p.TM, cnt - r), 0);
+  }
+  tiles[0] = int4(n, 0, 0, 0);
+}
+
 template <int ET>
 kernel void gg_gqmm(device const bfloat* A [[buffer(0)]], device const uchar* W [[buffer(1)]],
-                    device const int* offs [[buffer(4)]], device bfloat* C [[buffer(5)]],
+                    device const int4* tiles [[buffer(4)]], device bfloat* C [[buffer(5)]],
                     constant GgGqmmArgs& p [[buffer(6)]], uint2 tg [[threadgroup_position_in_grid]],
                     uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
   threadgroup float tq[16];
@@ -402,14 +415,8 @@ kernel void gg_gqmm(device const bfloat* A [[buffer(0)]], device const uchar* W 
   threadgroup float Xs[BM * LD];
   threadgroup float Ws[BN * LD];
   threadgroup float Cs[BM * BN];
-  // which (expert, row tile) this threadgroup is: walk the experts' tile counts
-  int y = tg.y, e = -1, r0 = 0, nr = 0;
-  for (int x = 0; x < p.E; x++) {
-    const int s = offs[x], cnt = (x + 1 < p.E ? offs[x + 1] : p.R) - s, nt = (cnt + BM - 1) / BM;
-    if (y < nt) { e = x; r0 = s + y * BM; nr = min(BM, cnt - y * BM); break; }
-    y -= nt;
-  }
-  if (e < 0) return;
+  int e, r0, nr;  // this threadgroup's (expert, row tile): gg_tiles' list (BM-row tiles)
+  if (!gg_tile(tiles, tg.y, e, r0, nr)) return;
   const int n0 = tg.x * BN;
   const int lr = tid >> 2, lk = (tid & 3) * 16;  // this thread's tile row and 16-column run in a K slice
   device const uchar* wrow = W + ((size_t)e * p.N + n0 + lr) * (size_t)p.rb;
@@ -455,7 +462,7 @@ kernel void gg_gqmm(device const bfloat* A [[buffer(0)]], device const uchar* W 
   }
 }
 #define GG_GQMM(ET) template [[host_name("gg_gqmm_" #ET)]] kernel void gg_gqmm<ET>(device const bfloat*, device const uchar*, \
-    device const int*, device bfloat*, constant GgGqmmArgs&, uint2, uint, uint);
+    device const int4*, device bfloat*, constant GgGqmmArgs&, uint2, uint, uint);
 GG_GQMM(8)
 GG_GQMM(12)
 GG_GQMM(13)

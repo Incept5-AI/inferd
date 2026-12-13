@@ -261,8 +261,12 @@ int main(int argc, char** argv) {
         else snprintf(nm, sizeof nm, "gg_gqmm_%u", ty);
         id<MTLCommandBuffer> cb = [g.queue commandBuffer];
         Enc e(g, cb);
-        e.k(nm).buf(0, A).buf(1, W).buf(4, O).buf(5, C).args(6, ga);
         const int tm = nax == 2 ? 64 : 32;
+        BufRef TL = g.alloc((size_t)(R / 32 + E + 2) * 16);  // gg_tiles' list, as Qwen35::gqmm builds it
+        struct { int R, E, TM; } ta{R, E, tm};
+        e.k("gg_tiles").buf(0, O).buf(1, TL).args(2, ta);
+        e.threads(S3(1), S3(1));
+        e.k(nm).buf(0, A).buf(1, W).buf(4, TL).buf(5, C).args(6, ga);
         e.groups(S3(N / (nax ? 64 : 32), (R + tm - 1) / tm + std::min(E, R)), S3(128));
         e.end();
         [cb commit];
