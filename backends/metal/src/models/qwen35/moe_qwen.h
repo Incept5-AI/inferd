@@ -167,7 +167,8 @@ inline void Qwen35::encode_moe(Enc& e, const Layer& ly, int T) {
   // the sorted path's tiles are nearly empty, 2x slower than the decode launches on the M6, ggf-bench-iq4-m62-6)
   static const int gg_rows = knob::i(KN::GGUF_NATIVE_ROWS), gg_urows = knob::i(KN::GGUF_NATIVE_UROWS);
   if ((ly.egu.gt || ly.edown.gt) && T <= gg_rows) { encode_moe_gg(e, ly, T); return; }
-  // GGUF_NATIVE_UROWS: mid-size steps (many agents' verify blocks) read each unique expert once (encode_moe_ggu)
+  // GGUF_NATIVE_UROWS (opt-in, default 0): mid-size steps read each unique expert once (encode_moe_ggu); measured slower
+  // than the sorted path's 16-row NAX tiles on both machines (ggf-bench-*-12)
   if ((ly.egu.gt || ly.edown.gt) && T <= gg_urows && T * cfg.topk <= 1024 && cfg.experts <= 512 && moe_planu.buf) {
     encode_moe_ggu(e, ly, T);
     return;
