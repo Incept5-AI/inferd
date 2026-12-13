@@ -22,7 +22,7 @@ template <int ET>
 inline float gg_apply16(thread const GG16& d, thread const float* x, float sx) {
   float s = 0;
 #pragma unroll
-  for (int i = 0; i < 16; i++) s += d.q[i] * x[i];
+  for (int i = 0; i < 16; i++) s += float(d.q[i]) * x[i];
   if (ET == 12 || ET == 13) return d.a * s - d.b * sx;
   return d.a * s;
 }

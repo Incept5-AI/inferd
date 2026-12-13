@@ -37,7 +37,9 @@ inline void gg_ld16s(device const uchar* p, thread uchar* o) {
 
 // 16 consecutive weights of a native row at column k, decoded once: w_i = a * q[i] - b (b = 0 for the symmetric
 // types), q[i] the quantised value as an exact float. ET: the ggml type id (8 Q8_0, 12 Q4_K, 13 Q5_K, 14 Q6_K, 23 IQ4_XS).
-struct GG16 { float q[16]; float a, b; };
+// q: the quantised values (integers |q| <= 127, or IQ4_XS's codebook values), exact in half: half the registers of
+// float, so a gate / up pair decoded once for several rows does not spill (the values, and every result, unchanged).
+struct GG16 { half q[16]; float a, b; };
 template <int ET>
 inline void gg_dec16(device const uchar* row, int k, thread GG16& d, threadgroup const float* tq) {
   uchar q[16];
@@ -46,7 +48,7 @@ inline void gg_dec16(device const uchar* row, int k, thread GG16& d, threadgroup
     device const uchar* b = row + (k >> 5) * 34;
     gg_ld16s(b + 2 + (k & 31), q);
 #pragma unroll
-    for (int i = 0; i < 16; i++) d.q[i] = float(as_type<char>(q[i]));
+    for (int i = 0; i < 16; i++) d.q[i] = half(as_type<char>(q[i]));
     d.a = gg_half(b);
   } else if (ET == 12 || ET == 13) {  // Q4_K / Q5_K
     constexpr int BB = ET == 12 ? 144 : 176, QS = ET == 12 ? 16 : 48;
@@ -57,12 +59,12 @@ inline void gg_dec16(device const uchar* row, int k, thread GG16& d, threadgroup
     gg_ld16a(b + QS + (j >> 1) * 32 + l0, q);
     if (ET == 12) {
 #pragma unroll
-      for (int i = 0; i < 16; i++) d.q[i] = float((q[i] >> sh) & 15);
+      for (int i = 0; i < 16; i++) d.q[i] = half((q[i] >> sh) & 15);
     } else {
       uchar h[16];
       gg_ld16a(b + 16 + l0, h);
 #pragma unroll
-      for (int i = 0; i < 16; i++) d.q[i] = float(((q[i] >> sh) & 15) | (((h[i] >> j) & 1) << 4));
+      for (int i = 0; i < 16; i++) d.q[i] = half(((q[i] >> sh) & 15) | (((h[i] >> j) & 1) << 4));
     }
     d.a = gg_half(b) * float(sc);
     d.b = gg_half(b + 2) * float(m);
@@ -74,7 +76,7 @@ inline void gg_dec16(device const uchar* row, int k, thread GG16& d, threadgroup
     gg_ld16s(b + 128 + hf * 32 + l0, h);
     const int nsh = (g >> 1) * 4, hsh = 2 * g;
 #pragma unroll
-    for (int i = 0; i < 16; i++) d.q[i] = float((int)(((q[i] >> nsh) & 15) | (((h[i] >> hsh) & 3) << 4)) - 32);
+    for (int i = 0; i < 16; i++) d.q[i] = half((int)(((q[i] >> nsh) & 15) | (((h[i] >> hsh) & 3) << 4)) - 32);
     d.a = gg_half(b + 208) * float(((device const char*)b)[192 + (o >> 4)]);
   } else {  // IQ4_XS
     device const uchar* b = row + (k >> 8) * 136;
@@ -83,7 +85,7 @@ inline void gg_dec16(device const uchar* row, int k, thread GG16& d, threadgroup
     const int ls = ((b[4 + (j >> 1)] >> (4 * (j & 1))) & 15) | (((shw >> (2 * j)) & 3) << 4);
     gg_ld16b(b + 8 + j * 16, q);
 #pragma unroll
-    for (int i = 0; i < 16; i++) d.q[i] = tq[hi ? q[i] >> 4 : q[i] & 15];
+    for (int i = 0; i < 16; i++) d.q[i] = half(tq[hi ? q[i] >> 4 : q[i] & 15]);
     d.a = gg_half(b) * float(ls - 32);
   }
 }
