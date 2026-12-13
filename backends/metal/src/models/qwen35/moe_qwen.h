@@ -165,8 +165,13 @@ inline void Qwen35::encode_moe(Enc& e, const Layer& ly, int T) {
   // GEMM (gqmm) runs the native-block tile kernel
   // (GGUF_NATIVE_ROWS, default 8: above it each unique expert's weights are read once by gg_gqmm(_nax); at 5-8 rows
   // the sorted path's tiles are nearly empty, 2x slower than the decode launches on the M6, ggf-bench-iq4-m62-6)
-  static const int gg_rows = knob::i(KN::GGUF_NATIVE_ROWS);
+  static const int gg_rows = knob::i(KN::GGUF_NATIVE_ROWS), gg_urows = knob::i(KN::GGUF_NATIVE_UROWS);
   if ((ly.egu.gt || ly.edown.gt) && T <= gg_rows) { encode_moe_gg(e, ly, T); return; }
+  // GGUF_NATIVE_UROWS: mid-size steps (many agents' verify blocks) read each unique expert once (encode_moe_ggu)
+  if ((ly.egu.gt || ly.edown.gt) && T <= gg_urows && T * cfg.topk <= 1024 && cfg.experts <= 512 && moe_planu.buf) {
+    encode_moe_ggu(e, ly, T);
+    return;
+  }
   if (step_rinv && row_inv_moe == 1 && moe2(ly, 1)) { encode_moe_rinv(e, ly, T); return; }  // ROW_INV: strict row kernels
   const bool rsort = step_rinv && row_inv_moe == 2;  // ROW_INV_MOE=2: the sorted path at every row count
   if (!rsort && moe2(ly, T)) {  // four launches: router GEMV; routing plan; gate/up SwiGLU (routed and shared); down + combine
@@ -490,6 +495,47 @@ inline void Qwen35::encode_moe_gg(Enc& e, const Layer& ly, int T) {
     if (dnb) e.groups(S3(H / dhb, n), S3(256));
     else e.groups(S3((H + 7) / 8, n), S3(256));
   }
+  if (cfg.qwen4) hyper_inject(e, blk_out, T, moe_next);
+  lin.a8_ready = false;
+}
+
+// GGUF_NATIVE, mid-size steps (gap-gguf, 13 Dec): router (moe_router16, 8 rows a launch), xmoe_planu's unique-expert plan,
+// moe_gg_gu2u / moe_gg_dn2u (kernels/moe/moe_gg.metal: each unique routed expert's stored blocks read once for all the
+// rows that picked it), xmoe_combu's combine. quick64 16 agents ran 495 tok/s native against 640 requantised on the
+// sorted path's mostly empty NAX tiles (build 9, runs 1424 / 1421).
+inline void Qwen35::encode_moe_ggu(Enc& e, const Layer& ly, int T) {
+  const int H = cfg.hidden, k = cfg.topk, I = cfg.moe_inter, N = ly.router.N, NM = T * k;
+  if (!ly.egu.gt || !ly.edown.gt || ly.egu.K != H || ly.edown.K != I || H % 512 || I % 128 || ly.router.bits != 16 ||
+      (ly.gate_up.bits != 4 && ly.gate_up.bits != 8) || (ly.down.bits != 4 && ly.down.bits != 8) || H % 8) {
+    fprintf(stderr, "GGUF_NATIVE: this layer's MoE shapes have no unique-expert route\n");
+    exit(1);
+  }
+  const BufRef& dst = cfg.qwen4 ? blk_out : x;
+  const int xg = ly.gate_up.flipped ? (ly.gate_up.bits == 4 ? 8 : 0x80) : 0;
+  const int xd = ly.down.flipped ? (ly.down.bits == 4 ? 8 : 0x80) : 0;
+  for (int r0 = 0; r0 < T; r0 += 8) {  // router logits, 8 rows a launch (as the decode launches compute them)
+    const int n = std::min(8, T - r0);
+    struct { int N, K, T; } r1{N, H, n};
+    e.k("moe_router16").buf(0, xn.at((size_t)r0 * H * 2)).buf(1, ly.router.wq).buf(2, rlog.at((size_t)r0 * N * 4)).args(3, r1);
+    e.groups(S3((N + 3) / 4), S3(256));
+  }
+  struct { int E, k, stride, T, NM; } pu{cfg.experts, k, N, T, NM};
+  e.k("xmoe_planu").buf(0, rlog).buf(1, ridx).buf(2, rw).buf(3, rsg).buf(4, moe_planu).args(5, pu);
+  e.groups(S3(1), S3(1024));
+  char nm[40];
+  struct { int k, I, K, xr, T, NM, rb; } gu{k, I, H, xg, T, NM, (int)ly.egu.rb};
+  snprintf(nm, sizeof nm, "moe_gg_gu2u_%u_%d", ly.egu.gt, ly.gate_up.bits);
+  e.k(nm).buf(0, xn).buf(1, moe_planu).buf(2, ly.egu.wq).buf(5, ly.gate_up.wq).buf(6, ly.gate_up.s).buf(7, ly.gate_up.b)
+      .buf(8, moe_actu).args(9, gu);
+  e.groups(S3(I / 8, NM + 1), S3(256));
+  struct { int k, I, H, xr, T, NM, rb; } du{k, I, H, xd, T, NM, (int)ly.edown.rb};
+  snprintf(nm, sizeof nm, "moe_gg_dn2u_%u_%d_h8", ly.edown.gt, ly.down.bits);
+  e.k(nm).buf(0, moe_actu).buf(1, moe_planu).buf(2, ly.edown.wq).buf(5, ly.down.wq).buf(6, ly.down.s).buf(7, ly.down.b)
+      .buf(8, moe_doutu).args(9, du);
+  e.groups(S3(H / 8, NM + 1), S3(256));
+  struct { int k, H, assign; } cu{k, H, cfg.qwen4};
+  e.k("xmoe_combu").buf(0, moe_doutu).buf(1, rw).buf(2, rsg).buf(3, dst).args(4, cu);
+  e.threads(S3(H, T), S3(256));
   if (cfg.qwen4) hyper_inject(e, blk_out, T, moe_next);
   lin.a8_ready = false;
 }

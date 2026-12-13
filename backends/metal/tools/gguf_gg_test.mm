@@ -7,6 +7,8 @@
 //      1 bf16 ulp-ish, |err| <= 1e-2 * scale).
 //   3. gg_gqmm (the prefill gathered GEMM) per type at K 512 / 2048 over expert-sorted rows with random counts (empty
 //      experts, partial tiles) against an fp64 dot (bf16 output: one bf16 step plus fp32 rounding; unwritten = NaN fails).
+//   5. the mid-size chain (xmoe_planu -> moe_gg_gu2u -> moe_gg_dn2u -> xmoe_combu) at T 12 and 33, against a host
+//      reference fed the GPU's routing (tolerances as in 2).
 //   build/gguf_gg_test [metallib (default build/core.metallib)]
 #include <cmath>
 #include <cstdio>
@@ -289,6 +291,105 @@ int main(int argc, char** argv) {
         fails += !ok;
         printf("%s %-6s K %4d: %d rows over %d experts, worst err / tol %.3f %s (out %016llx)\n", nax == 5 ? "gg_gqmm_nax16" : nax == 4 ? "gg_gqmm_nax64w" : nax == 3 ? "gg_gqmm_nax32w" : nax == 2 ? "gg_gqmm_nax64" : nax ? "gg_gqmm_nax32" : "gg_gqmm", gguf::type_info(ty).name, K, R, E,
                worst, ok ? "ok" : "FAIL", (unsigned long long)fnv(C.ptr<uint8_t>(), (size_t)R * N * 2));
+      }
+    // ---- 5. the mid-size chain (GGUF_NATIVE_UROWS): xmoe_planu -> moe_gg_gu2u -> moe_gg_dn2u -> xmoe_combu
+    for (uint32_t et : {gguf::Q4_K, gguf::IQ4_XS, gguf::Q5_K, gguf::Q6_K})
+      for (int T : {12, 33}) {
+        const int E = 16, k = 4, I = 512, H = 2048, NM = T * k;
+        auto gu = rand_rows(et, E * 2 * I, H), dn = rand_rows(et, E * H, I);
+        const size_t rbg = gu.size() / (E * 2 * I), rbd = dn.size() / (E * H);
+        auto guf = deq(et, gu.data(), E * 2 * I, H), dnf = deq(et, dn.data(), E * H, I);
+        auto aff = [&](int Nr, int Kc, BufRef& q, BufRef& sc_, BufRef& b, std::vector<float>& f) {
+          q = g.alloc((size_t)Nr * Kc), sc_ = g.alloc((size_t)Nr * (Kc / 64) * 2), b = g.alloc((size_t)Nr * (Kc / 64) * 2);
+          f.resize((size_t)Nr * Kc);
+          for (int n = 0; n < Nr; n++)
+            for (int j = 0; j < Kc / 64; j++) {
+              const float sv = r16(0.0005f + 0.0001f * (rng() % 10)), bv = r16(-0.06f);
+              sc_.ptr<uint16_t>()[n * (Kc / 64) + j] = f_bf16(sv);
+              b.ptr<uint16_t>()[n * (Kc / 64) + j] = f_bf16(bv);
+              for (int c = 0; c < 64; c++) {
+                const uint8_t v = (uint8_t)rng();
+                q.ptr<uint8_t>()[(size_t)n * Kc + j * 64 + c] = v;
+                f[(size_t)n * Kc + j * 64 + c] = sv * v + bv;
+              }
+            }
+        };
+        BufRef sgq, sgs, sgb, sdq, sds, sdb;
+        std::vector<float> sgf, sdf;
+        aff(2 * I, H, sgq, sgs, sgb, sgf);
+        aff(H, I, sdq, sds, sdb, sdf);
+        auto x = rnd_vec((size_t)T * H, 1.f);
+        std::vector<float> lg((size_t)T * (E + 1));
+        for (auto& v : lg) v = std::uniform_real_distribution<float>(-2, 2)(rng);
+        BufRef GU = g.alloc(gu.size()), DN = g.alloc(dn.size()), X = g.alloc(x.size() * 2), RL = g.alloc(lg.size() * 4);
+        BufRef RI = g.alloc(NM * 4), RW = g.alloc(NM * 4), RS = g.alloc(T * 4), PL = g.alloc((2 + 3 * NM) * 4);
+        BufRef ACT = g.alloc((size_t)T * (k + 1) * I * 2), DO = g.alloc((size_t)T * (k + 1) * H * 2), OUT = g.alloc((size_t)T * H * 2);
+        memcpy(GU.ptr<uint8_t>(), gu.data(), gu.size());
+        memcpy(DN.ptr<uint8_t>(), dn.data(), dn.size());
+        put_bf16(X, x);
+        memcpy(RL.ptr<float>(), lg.data(), lg.size() * 4);
+        id<MTLCommandBuffer> cb = [g.queue commandBuffer];
+        Enc e(g, cb);
+        struct { int E, k, stride, T, NM; } pu{E, k, E + 1, T, NM};
+        e.k("xmoe_planu").buf(0, RL).buf(1, RI).buf(2, RW).buf(3, RS).buf(4, PL).args(5, pu);
+        e.groups(S3(1), S3(1024));
+        char nm[40];
+        struct { int k, I, K, xr, T, NM, rb; } ga{k, I, H, 0, T, NM, (int)rbg};
+        snprintf(nm, sizeof nm, "moe_gg_gu2u_%u_8", et);
+        e.k(nm).buf(0, X).buf(1, PL).buf(2, GU).buf(5, sgq).buf(6, sgs).buf(7, sgb).buf(8, ACT).args(9, ga);
+        e.groups(S3(I / 8, NM + 1), S3(256));
+        struct { int k, I, H, xr, T, NM, rb; } da{k, I, H, 0, T, NM, (int)rbd};
+        snprintf(nm, sizeof nm, "moe_gg_dn2u_%u_8_h8", et);
+        e.k(nm).buf(0, ACT).buf(1, PL).buf(2, DN).buf(5, sdq).buf(6, sds).buf(7, sdb).buf(8, DO).args(9, da);
+        e.groups(S3(H / 8, NM + 1), S3(256));
+        struct { int k, H, assign; } ca{k, H, 1};
+        e.k("xmoe_combu").buf(0, DO).buf(1, RW).buf(2, RS).buf(3, OUT).args(4, ca);
+        e.threads(S3(H, T), S3(256));
+        e.end();
+        [cb commit];
+        [cb waitUntilCompleted];
+        double wgu = 0, wdn = 0;
+        int nbad = 0;
+        for (int t = 0; t < T; t++) {
+          for (int j = 0; j <= k; j++) {
+            const int ex = j < k ? RI.ptr<int>()[t * k + j] : -1;
+            if (j < k && (ex < 0 || ex >= E)) { printf("bad routing\n"); return 1; }
+            for (int n = 0; n < I; n++) {
+              double a = 0, b = 0;
+              const float* wg = j < k ? &guf[((size_t)ex * 2 * I + n) * H] : &sgf[(size_t)n * H];
+              const float* wu = j < k ? &guf[((size_t)ex * 2 * I + n + I) * H] : &sgf[(size_t)(n + I) * H];
+              for (int c = 0; c < H; c++) { a += (double)wg[c] * x[(size_t)t * H + c]; b += (double)wu[c] * x[(size_t)t * H + c]; }
+              const float got = bf16_f(ACT.ptr<uint16_t>()[((size_t)t * (k + 1) + j) * I + n]);
+              double err = 1e30;
+              for (float gc : nb16(a))
+                for (float uc : nb16(b)) {
+                  const float rf = r16(r16(gc / (1.f + std::exp(-gc))) * uc);
+                  err = std::min(err, std::fabs(got - rf) / (std::fabs(rf) * 0.02 + 1e-3));
+                }
+              wgu = std::max(wgu, err);
+              nbad += err > 1;
+            }
+          }
+          for (int h = 0; h < H; h++) {
+            double acc = 0, mag = 0, slack = 0;
+            for (int j = 0; j <= k; j++) {
+              const float* w = j < k ? &dnf[((size_t)RI.ptr<int>()[t * k + j] * H + h) * I] : &sdf[(size_t)h * I];
+              double d = 0;
+              for (int c = 0; c < I; c++) d += (double)w[c] * bf16_f(ACT.ptr<uint16_t>()[((size_t)t * (k + 1) + j) * I + c]);
+              const double wt = j < k ? RW.ptr<float>()[t * k + j] : RS.ptr<float>()[t];
+              acc += wt * r16((float)d);
+              mag += std::fabs(wt * d);
+              slack += std::fabs(wt) * ulp16(d);
+            }
+            const float got = bf16_f(OUT.ptr<uint16_t>()[(size_t)t * H + h]);
+            const double err = std::fabs(got - acc) / (slack + ulp16(acc) + 1e-5 * mag + 1e-4);
+            wdn = std::max(wdn, err);
+            nbad += err > 1;
+          }
+        }
+        fails += nbad > 0;
+        printf("mid-size chain %-6s T %2d: gate/up worst %.3f, down worst %.3f (of tolerance) %s (out %016llx)\n", gguf::type_info(et).name,
+               T, wgu, wdn, nbad ? "FAIL" : "ok", (unsigned long long)fnv(OUT.ptr<uint8_t>(), (size_t)T * H * 2));
       }
     printf(fails ? "gguf_gg_test: FAILED (%d)\n" : "gguf_gg_test: ok\n", fails);
     return fails ? 1 : 0;
