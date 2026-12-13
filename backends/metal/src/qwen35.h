@@ -445,7 +445,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
         ogq_cnt = g.alloc(16);
         ogq_rmap = g.alloc(R * 4);
       }
-      if (knob::i(KN::GGUF_NATIVE)) gg_tiles = g.alloc((R / 32 + cfg.experts + 2) * 16);  // gg_tiles' list (32-row tiles at most)
+      if (knob::i(KN::GGUF_NATIVE)) gg_tiles = g.alloc((R / 16 + cfg.experts + 2) * 16);  // gg_tiles' list (16-row tiles at the smallest)
       if (cfg.topk <= 16) moe_act2 = g.alloc((size_t)8 * (cfg.topk + 1) * cfg.moe_inter * 2);
       // MOE_STATS=1: one plan per layer, so the unique-expert count of every layer's step can be read back (moe_uniq)
       moe_stats = knob::i(KN::MOE_STATS);

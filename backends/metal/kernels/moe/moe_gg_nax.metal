@@ -11,9 +11,10 @@
 // (13 Dec: a first version staged unsigned codes with a +32 / +128 offset folded into b; on UD-IQ4_XS its P1024 KL
 // median was 14% above the fp32 simdgroup route's, the offset's cancellation amplifying the tensor op's rounding.) The decode of the blocks is gguf_dec.h's
 // (the same functions as moe_gg.metal), so codes and scales are the file's.
-// Tiles: TM (32 or 64) rows of one expert x TN outputs (64, or 128 on 8 simdgroups: GGUF_NAX_TILE), K slices of BK
+// Tiles: TM (16, 32 or 64) rows of one expert x TN outputs (64, or 128 on 8 simdgroups: GGUF_NAX_TILE), K slices of BK
 // (128; 64 for the wide tile) staged in threadgroup memory.
-// TM = 64 halves the weight decodes when experts hold many rows (prefill chunks: ~64 rows an expert at 2,048 tokens).
+// TM = 64 halves the weight decodes when experts hold many rows (prefill chunks: ~64 rows an expert at 2,048 tokens);
+// TM = 16 keeps mid-size steps (many agents' verify blocks: ~2 rows an expert) from computing mostly empty tiles.
 // The b term is compiled out for the types whose b is 0 (Q6_K, Q8_0, IQ4_XS).
 // grid: threadgroups (N / TN, ceil(R / TM) + min(E, R)), 32 * NSG threads. N % TN == 0, K % BK == 0.
 #include <metal_stdlib>
@@ -116,7 +117,7 @@ kernel void gg_gqmm_nax(device const bfloat* A [[buffer(0)]], device const uchar
 #define GG_GQMM_NAXW(ET, TM) template [[host_name("gg_gqmm_nax_" #ET "_m" #TM "_n128")]] kernel void \
     gg_gqmm_nax<ET, TM, 128, 64, 8>(device const bfloat*, device const uchar*, device const int4*, device bfloat*, \
     constant GgGqmmArgs&, uint2, uint);
-#define GG_GQMM_NAX(ET) GG_GQMM_NAX1(ET, 32) GG_GQMM_NAX1(ET, 64) GG_GQMM_NAXW(ET, 32) GG_GQMM_NAXW(ET, 64)
+#define GG_GQMM_NAX(ET) GG_GQMM_NAX1(ET, 16) GG_GQMM_NAX1(ET, 32) GG_GQMM_NAX1(ET, 64) GG_GQMM_NAXW(ET, 32) GG_GQMM_NAXW(ET, 64)
 GG_GQMM_NAX(8)
 GG_GQMM_NAX(12)
 GG_GQMM_NAX(13)

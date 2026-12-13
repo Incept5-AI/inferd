@@ -42,7 +42,8 @@ inline void Qwen35::gqmm(Enc& e, const BufRef& A, const MoeW& W, const BufRef& C
     static const int nax_mode = knob::i(KN::GGUF_NATIVE_NAX);
     if (!gg_tiles.buf) { fprintf(stderr, "GGUF_NATIVE: no tile list (the knob was off when the model was built)\n"); exit(1); }
     const bool nax = g.nax && nax_mode && W.N % 64 == 0 && W.K % 128 == 0;
-    const int tm = !nax ? 32 : nax_mode == 32 || nax_mode == 64 ? nax_mode : R / std::max(W.E, 1) >= 16 ? 64 : 32;
+    const int per = R / std::max(W.E, 1);  // mean rows an expert
+    const int tm = !nax ? 32 : nax_mode == 16 || nax_mode == 32 || nax_mode == 64 ? nax_mode : per >= 16 ? 64 : per >= 4 ? 32 : 16;
     struct { int R, E, TM; } ta{R, W.E, tm};
     e.k("gg_tiles").buf(0, moffs).buf(1, gg_tiles).args(2, ta);  // (expert, row tile) list, once per launch
     e.threads(S3(1), S3(1));
