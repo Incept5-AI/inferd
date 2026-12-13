@@ -68,8 +68,10 @@ kernel void gg_gqmm_nax(device const bfloat* A [[buffer(0)]], device const uchar
       const int row = u / (BK / 16), kk = (u % (BK / 16)) * 16;
       GG16 d;
       gg_dec16<ET>(W + ((size_t)e * p.N + n0 + row) * (size_t)p.rb, k0 + kk, d, tq);
+      char c[16];  // one 16-byte store (row * BK + kk is a multiple of 16)
 #pragma unroll
-      for (int i = 0; i < 16; i++) Ws[row * BK + kk + i] = (char)(int)d.q[i];
+      for (int i = 0; i < 16; i++) c[i] = (char)(int)d.q[i];
+      *(threadgroup uint4*)(Ws + row * BK + kk) = *(thread uint4*)c;
       if (kk % RL == 0) {
         Sa[row * NR + kk / RL] = d.a;
         if (HB) Sb[row * NR + kk / RL] = d.b;
@@ -78,12 +80,18 @@ kernel void gg_gqmm_nax(device const bfloat* A [[buffer(0)]], device const uchar
     // activations: TM rows x BK (rows past this tile's count are zero), and (Q4_K / Q5_K) each run's sum in k order
     for (int u = tid; u < TM * 4; u += 128) {
       const int row = u / 4, seg = (u % 4) * 32;
-      device const bfloat* ar = A + (size_t)(r0 + min(row, nr - 1)) * p.K + k0 + seg;
+      device const bfloat* ar = A + (size_t)(r0 + min(row, nr - 1)) * p.K + k0 + seg;  // 64-byte aligned (K % 128 == 0)
+      threadgroup uint4* dst = (threadgroup uint4*)(As + row * BK + seg);
       float sx = 0;
-      for (int i = 0; i < 32; i++) {
-        const bfloat v = row < nr ? ar[i] : bfloat(0.f);
-        As[row * BK + seg + i] = v;
-        if (HB) sx += float(v);
+#pragma unroll
+      for (int v = 0; v < 4; v++) {  // 4 x 8 values, 16-byte loads and stores
+        const uint4 w = row < nr ? ((device const uint4*)ar)[v] : uint4(0);
+        dst[v] = w;
+        if (HB) {
+          thread const bfloat* b8 = (thread const bfloat*)&w;
+#pragma unroll
+          for (int i = 0; i < 8; i++) sx += float(b8[i]);
+        }
       }
       if (HB) Xs[row * NR + seg / RL] = sx;  // RL is 32 for Q4_K / Q5_K
     }
