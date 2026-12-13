@@ -136,9 +136,10 @@ inline void Qwen35::encode_moe(Enc& e, const Layer& ly, int T) {
   const BufRef& dst = cfg.qwen4 ? blk_out : x;
   if (cfg.qwen4) hyper_pre(e, ly.mhc, T, true, xn);
   else rmsnorm_for(e, x, ly.post_norm, xn, T, H, ly.gate_up);
-  if (step_rinv && row_inv_moe == 1 && moe2(ly, 1)) { encode_moe_rinv(e, ly, T); return; }  // ROW_INV: strict row kernels
+  // LOOP: an adapted layer (lora_cur) takes the unfused path below, where its router and shared-expert LoRAs go in
+  if (step_rinv && row_inv_moe == 1 && moe2(ly, 1) && !lora_cur) { encode_moe_rinv(e, ly, T); return; }  // ROW_INV: strict row kernels
   const bool rsort = step_rinv && row_inv_moe == 2;  // ROW_INV_MOE=2: the sorted path at every row count
-  if (!rsort && moe2(ly, T)) {  // four launches: router GEMV; routing plan; gate/up SwiGLU (routed and shared); down + combine
+  if (!rsort && !lora_cur && moe2(ly, T)) {  // four launches: router GEMV; routing plan; gate/up SwiGLU (routed and shared); down + combine
     struct { int N, K, T; } r1{ly.router.N, H, T};
     if (on("mrouter") && ly.router.bits == 8) {
       const int rt = T <= 1 ? 1 : T <= 2 ? 2 : T <= 4 ? 4 : 8;
@@ -212,12 +213,14 @@ inline void Qwen35::encode_moe(Enc& e, const Layer& ly, int T) {
   }
   // shared expert -> sh_out
   gemm(e, xn, ly.gate_up, proj, T, 0);
+  if (lora_cur) loop_lora(e, lora_cur->gu, xn, proj, ly.gate_up.N, T, false);  // LOOP: shared gate / up LoRAs
   ActArgs aca{cfg.inter};
   e.k("silu_mul").buf(0, proj).buf(1, act).args(2, aca);
   e.threads(S3(cfg.inter, T), S3(256));
   lin.a8_ready = false;
   gemm(e, act, ly.down, sh_out, T, 0);
   lin.flush_split(e);
+  if (lora_cur) loop_lora(e, lora_cur->dn, act, sh_out, cfg.hidden, T, false);  // LOOP: shared down LoRA
   // router
   struct { int E, k, stride, norm; } ra{cfg.experts, k, ly.router.N, 1};
   static const bool fn_rbf = knob::i(KN::FN_ROUTER_BF16) != 0;
@@ -232,6 +235,7 @@ inline void Qwen35::encode_moe(Enc& e, const Layer& ly, int T) {
     auto pso = g.pso_fc("mlx_gemm_splitk_bf16_nt_bm64_bn64_bk256", {{200, T % 64 == 0}, {201, N % 64 == 0}});
     e.k(pso).buf(0, xn).buf(1, ly.router.wq).buf(2, rlog).args(3, sp);
     e.groups(S3(tn * tm, 1, 1), S3(128));
+    if (lora_cur) loop_lora(e, lora_cur->router, xn, rlog, ly.router.N, T, true);  // LOOP: router LoRA (fp32 logits)
     e.k("moe_route").buf(0, rlog).buf(1, ridx).buf(2, rw).buf(3, rsg).args(4, ra);
     e.groups(S3(T), S3(32));
   } else if (cfg.qwen4 && g.nax && fn_router_gemm > 0 && T >= fn_router_gemm && ly.router.bits == 16) {
@@ -243,6 +247,7 @@ inline void Qwen35::encode_moe(Enc& e, const Layer& ly, int T) {
     lin.a8_ready = false;
     gemm(e, xn, rq, rlog, T, 0);
     lin.flush_split(e);
+    if (lora_cur) loop_lora(e, lora_cur->router, xn, rlog, ly.router.N, T, false);  // LOOP: router LoRA (bf16 logits)
     e.k("moe_route_bf").buf(0, rlog).buf(1, ridx).buf(2, rw).buf(3, rsg).args(4, ra);
     e.groups(S3(T), S3(32));
   } else if (!cfg.qwen4 && g.nax && !rsort && moe_router_gemm > 0 && T >= moe_router_gemm && ly.router.bits == 8 && ly.router.E == 1) {
@@ -256,6 +261,7 @@ inline void Qwen35::encode_moe(Enc& e, const Layer& ly, int T) {
     e.groups(S3(T), S3(32));
   } else {
   moe_mv(e, xn, ly.router, rlog, T, 1, false, true);
+  if (lora_cur) loop_lora(e, lora_cur->router, xn, rlog, ly.router.N, T, true);  // LOOP: router LoRA (fp32 logits)
   e.k("moe_route").buf(0, rlog).buf(1, ridx).buf(2, rw).buf(3, rsg).args(4, ra);
   e.groups(S3(T), S3(32));
   }

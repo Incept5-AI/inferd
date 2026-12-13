@@ -149,6 +149,13 @@ struct SafetensorsSource : TensorSource {
     }
   }
 
+  // One safetensors file with no config.json (LOOP's adapter sidecar, models/qwen4/loop.h): the same header checks and
+  // reads; cfg stays empty, the read is cached (a small file).
+  struct OneFile {};
+  SafetensorsSource(OneFile, const std::string& path) : names(NameMap::mlx()) {
+    dir = path.substr(0, path.rfind('/'));
+    index_file(path);
+  }
   explicit SafetensorsSource(const std::string& d, const NameMap& m = NameMap::mlx()) : names(m) {
     dir = d;
     try {

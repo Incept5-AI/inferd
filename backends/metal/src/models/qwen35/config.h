@@ -3,6 +3,8 @@
 // unchanged).
 #pragma once
 #include <cmath>
+#include <fstream>
+#include <sstream>
 #include <string>
 #include <vector>
 #include "../../core/cache.h"
@@ -30,6 +32,7 @@ struct Qwen35Config {
       exit(1);
     }
     validate();
+    loop_parse();
     const int budget = (int)knob::strict(KN::QSA_INDEXER_BUDGET);
     if (budget != 0) {
       if (budget != 2048 && budget != 4096 && budget != 8192)
@@ -232,12 +235,13 @@ struct Qwen35Config {
     };
     const Precision kp = kv4 ? Precision::I4 : kv8 ? Precision::I8 : Precision::BF16;
     int pool = 0;
-    for (int l = 0; l < layers; l++) {
+    for (int l = 0; l < nl(); l++) {  // nl(): with LOOP, the extra passes' virtual attention layers after the real ones
       if (is_linear(l)) continue;
-      const bool win = sandwich() && !global(l) && window > 0;
+      const int ls = loop_src(l);  // geometry of the layer a virtual one repeats (itself otherwise)
+      const bool win = sandwich() && !global(ls) && window > 0;
       const CacheKind k = win ? CacheKind::PagedWindow : CacheKind::PagedKV;
       for (int side = 0; side < 2; side++)
-        paged(k, l, "L" + std::to_string(l) + (side ? ".v" : ".k"), pool, side, layer_hkv(l), layer_dh(l), kp, kv8,
+        paged(k, l, "L" + std::to_string(l) + (side ? ".v" : ".k"), pool, side, layer_hkv(ls), layer_dh(ls), kp, kv8,
               win ? window : 0);
       pool++;
     }
@@ -250,7 +254,7 @@ struct Qwen35Config {
         paged(CacheKind::PagedIndex, -1, "qsa" + std::to_string(i) + (side ? ".v" : ".k"), pool, side, hkv, dh,
               kv8 ? Precision::I8 : Precision::BF16, kv8);
     if (ple_hist) slot(CacheKind::SlotFixed, -1, "ple", (size_t)ple_hist * hc * hidden * 2);
-    for (int l = 0, i = 0; l < layers; l++) {
+    for (int l = 0, i = 0; l < nl(); l++) {  // (LOOP: the virtual GDN layers' slots after the real ones)
       if (!is_linear(l)) continue;
       slot(CacheKind::SlotRecurrent, l, "gdn" + std::to_string(i) + ".conv", (size_t)(conv_k - 1) * conv_dim() * 2);
       slot(CacheKind::SlotRecurrent, l, "gdn" + std::to_string(i) + ".ssm", (size_t)lhv * ldv * ldk * (state_bf16 ? 2 : 4));
@@ -292,8 +296,50 @@ struct Qwen35Config {
   std::vector<int> kind;
   int window = 0;
   float post_eps = 0, qk_scale = 1, out_mult = 1, softcap = 0;
-  int attn_layers() const { int n = 0; for (int l = 0; l < layers; l++) n += !is_linear(l); return n; }
-  bool is_linear(int l) const { return interval ? (l + 1) % interval != 0 : false; }
+  int attn_layers() const { int n = 0; for (int l = 0; l < nl(); l++) n += !is_linear(l); return n; }
+  bool is_linear(int l) const { l = loop_src(l); return interval ? (l + 1) % interval != 0 : false; }
+  // LOOP (Flash-Next recurrent depth, models/qwen4/loop.h): the core [loop_c0, loop_c1) runs loop_T times. Each extra
+  // pass's layers are virtual layers layers + (p - 1) * (c1 - c0) + j (j = 0 .. c1 - c0 - 1) with their own caches:
+  // attention pools after the real ones (before the MTP pool), GDN slots after the real ones. Off: loop_T = 1, nl() = layers.
+  int loop_T = 1, loop_c0 = 0, loop_c1 = 0;
+  std::string loop_dir;
+  int loop_virt() const { return loop_T > 1 ? (loop_T - 1) * (loop_c1 - loop_c0) : 0; }
+  int nl() const { return layers + loop_virt(); }
+  int loop_src(int l) const { return l < layers || loop_T <= 1 ? l : loop_c0 + (l - layers) % (loop_c1 - loop_c0); }
+  void loop_parse() {
+    const char* d = knob::raw(KN::LOOP);
+    if (!d || !*d) return;
+    if (!qwen4 || qwen4_moe) bad_config("LOOP: the looped adapter is for Flash-Next (qwen4_exp) only");
+    loop_dir = d;
+    json::Value m;
+    try {
+      std::ifstream f(loop_dir + "/loop_adapter_mlx.json");
+      if (!f) bad_config("LOOP: cannot read " + loop_dir + "/loop_adapter_mlx.json");
+      std::stringstream ss;
+      ss << f.rdbuf();
+      m = json::parse(ss.str());
+    } catch (std::exception& e) {
+      bad_config(std::string("LOOP: loop_adapter_mlx.json: ") + e.what());
+    }
+    auto str = [&](const char* k, const char* want) {
+      if (m.has(k) && m[k].s != want) bad_config(std::string("LOOP: ") + k + " = " + m[k].s + " (supported: " + want + ")");
+    };
+    if (!m.has("format") || m["format"].s != "mlx_serve_looped_qwen4_exp_v1") bad_config("LOOP: format is not mlx_serve_looped_qwen4_exp_v1");
+    str("mixer_source", "core_exit");
+    str("s_hat_mode", "mul_ref_rms");
+    str("dtype", "bfloat16");
+    if (m.has("delta_rms_match") && m["delta_rms_match"].type == json::Value::Bool && m["delta_rms_match"].b)
+      bad_config("LOOP: delta_rms_match is not supported");
+    if (m.has("loop_cd_omega") && m["loop_cd_omega"].n != 0) bad_config("LOOP: loop_cd_omega != 0 (LoopCD) is not supported");
+    loop_T = m["num_passes"].i();
+    loop_c0 = m["core_start"].i();
+    loop_c1 = m["core_end"].i();
+    if (m["hc_count"].i() != hc || m["hidden_size"].i() != hidden) bad_config("LOOP: hc_count / hidden_size differ from the model");
+    if (loop_T < 2 || loop_T > 8) bad_config("LOOP: num_passes " + std::to_string(loop_T) + " (supported: 2..8; 1 = no adapter)");
+    if (loop_c0 < 1 || loop_c1 > layers || loop_c0 >= loop_c1) bad_config("LOOP: core range");
+    // the virtual layers' kinds repeat the core's (is_linear maps them back), and the PLE stays in the prelude
+    for (int l : ple_ids) if (l >= loop_c0) bad_config("LOOP: a PLE layer inside or after the core");
+  }
   float attn_scale(int d = 0) const { return gemma ? 1.f : qk_scale / sqrtf((float)(d ? d : dh)); }
   int layer_window(int l) const { return !kind.empty() && kind[l] == 1 ? window : 0; }
   int layer_rot(int l) const {  // Glimmer: NoPE global layers
