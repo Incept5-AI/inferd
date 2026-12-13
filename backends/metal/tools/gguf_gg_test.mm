@@ -239,9 +239,10 @@ int main(int argc, char** argv) {
                (unsigned long long)fnv(OUT.ptr<uint8_t>(), (size_t)T * H * 2, fnv(ACT.ptr<uint8_t>(), (size_t)T * (k + 1) * I * 2)));
       }
     // ---- 3. gg_gqmm: the gathered GEMM over expert-sorted rows (prefill), random expert counts (some empty, partial tiles)
+    for (int nax = 0; nax < (g.nax ? 2 : 1); nax++)  // 4. gg_gqmm_nax (matmul2d), GPUs with neural accelerators
     for (uint32_t ty : types)
       for (int K : {512, 2048}) {
-        const int E = 12, N = 64;
+        const int E = 12, N = 128;
         std::vector<int> cnt(E), offs(E);
         int R = 0;
         for (int x = 0; x < E; x++) { cnt[x] = x % 5 == 3 ? 0 : (int)(rng() % 77); offs[x] = R; R += cnt[x]; }
@@ -256,11 +257,11 @@ int main(int argc, char** argv) {
         memset(C.ptr<uint8_t>(), 0xff, (size_t)R * N * 2);  // NaN: an unwritten output fails
         struct { int R, N, K, E, rb; } ga{R, N, K, E, (int)rb};
         char nm[24];
-        snprintf(nm, sizeof nm, "gg_gqmm_%u", ty);
+        snprintf(nm, sizeof nm, "%s_%u", nax ? "gg_gqmm_nax" : "gg_gqmm", ty);
         id<MTLCommandBuffer> cb = [g.queue commandBuffer];
         Enc e(g, cb);
         e.k(nm).buf(0, A).buf(1, W).buf(4, O).buf(5, C).args(6, ga);
-        e.groups(S3(N / 32, (R + 31) / 32 + std::min(E, R)), S3(128));
+        e.groups(S3(N / (nax ? 64 : 32), (R + 31) / 32 + std::min(E, R)), S3(128));
         e.end();
         [cb commit];
         [cb waitUntilCompleted];
@@ -278,7 +279,7 @@ int main(int argc, char** argv) {
         }
         const bool ok = worst <= 1;
         fails += !ok;
-        printf("gg_gqmm %-6s K %4d: %d rows over %d experts, worst err / tol %.3f %s (out %016llx)\n", gguf::type_info(ty).name, K, R, E,
+        printf("%s %-6s K %4d: %d rows over %d experts, worst err / tol %.3f %s (out %016llx)\n", nax ? "gg_gqmm_nax" : "gg_gqmm", gguf::type_info(ty).name, K, R, E,
                worst, ok ? "ok" : "FAIL", (unsigned long long)fnv(C.ptr<uint8_t>(), (size_t)R * N * 2));
       }
     printf(fails ? "gguf_gg_test: FAILED (%d)\n" : "gguf_gg_test: ok\n", fails);

@@ -1,0 +1,110 @@
+// GGUF_NATIVE prefill on the neural accelerators (gap-gguf lane, 13 Dec 2026): gg_gqmm's gathered GEMM over
+// expert-sorted rows with the products on matmul2d. Own code; the tensor-op pattern is wxa16.metal's (integer weight
+// codes x bf16 activations, fp32 accumulation, scale and bias applied per run in an fp32 epilogue).
+// Exact class: no weight is rounded. Per K run of RL values (RL = 32; 16 for Q6_K, whose scales cover 16) with one
+// scale a and offset b, the stored value is w = a * code - b', code an integer 0..255 staged as uint8:
+//   Q4_K / Q5_K  code = q,           b' = dmin * m
+//   Q6_K         code = q6 (0..63),  b' = 32 a          (w = a (q6 - 32))
+//   Q8_0         code = q + 128,     b' = 128 a
+//   IQ4_XS       code = kIQ4NL[q] + 128, b' = 128 a
+// (b' = b + off * a with off 0 / 32 / 128, a power of two: exact). Then sum_k w_k x_k = a * P - b' * X with
+// P = sum_k code_k x_k (matmul2d, fp32) and X = sum_k x_k (fp32, in k order). The decode of the blocks is gguf_dec.h's
+// (the same functions as moe_gg.metal), so codes and scales are the file's.
+// Tiles: 32 rows of one expert x 64 outputs, K slices of 128 staged in threadgroup memory, 4 simdgroups.
+// grid: threadgroups (N / 64, ceil(R / 32) + min(E, R)), 128 threads. N % 64 == 0, K % 128 == 0.
+#include <metal_stdlib>
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace metal;
+using namespace mpp::tensor_ops;
+using DT2 = dextents<int32_t, 2>;
+
+#include "gguf_dec.h"
+
+struct GgGqmmArgs { int R, N, K, E, rb; };
+template <int ET>
+kernel void gg_gqmm_nax(device const bfloat* A [[buffer(0)]], device const uchar* W [[buffer(1)]],
+                        device const int* offs [[buffer(4)]], device bfloat* C [[buffer(5)]],
+                        constant GgGqmmArgs& p [[buffer(6)]], uint2 tg [[threadgroup_position_in_grid]],
+                        uint tid [[thread_index_in_threadgroup]]) {
+  constexpr int TM = 32, TN = 64, BK = 128, RL = ET == 14 ? 16 : 32, NR = BK / RL;
+  constexpr int OFF = ET == 14 ? 32 : (ET == 8 || ET == 23) ? 128 : 0;
+  threadgroup bfloat As[TM * BK];
+  threadgroup uchar Ws[TN * BK];
+  threadgroup float Sa[TN * NR], Sb[TN * NR], Xs[TM * NR];
+  threadgroup float tq[16];
+  gg_tq_init<ET>(tq, tid);
+  int y = tg.y, e = -1, r0 = 0, nr = 0;
+  for (int x = 0; x < p.E; x++) {
+    const int s = offs[x], cnt = (x + 1 < p.E ? offs[x + 1] : p.R) - s, nt = (cnt + TM - 1) / TM;
+    if (y < nt) { e = x; r0 = s + y * TM; nr = min(TM, cnt - y * TM); break; }
+    y -= nt;
+  }
+  if (e < 0) return;
+  const int n0 = tg.x * TN;
+  auto tA = tensor<threadgroup bfloat, DT2, tensor_inline>(As, DT2(BK, TM));
+  auto tW = tensor<threadgroup uint8_t, DT2, tensor_inline>((threadgroup uint8_t*)Ws, DT2(BK, TN));
+  constexpr auto desc = matmul2d_descriptor(TM, TN, RL, false, true, false);
+  matmul2d<desc, execution_simdgroups<4>> op;
+  using AT = decltype(tA.slice(0, 0));
+  using WT = decltype(tW.slice(0, 0));
+  auto part = op.template get_destination_cooperative_tensor<AT, WT, float>();
+  auto acc = op.template get_destination_cooperative_tensor<AT, WT, float>();
+  const int cap = acc.get_capacity();
+  short nn[64], mm[64];
+  for (uint16_t i = 0; i < cap; ++i) {
+    acc[i] = 0;
+    auto ix = acc.get_multidimensional_index(i);
+    nn[i] = (short)min((int)ix[0], TN - 1);
+    mm[i] = (short)min((int)ix[1], TM - 1);
+  }
+  for (int k0 = 0; k0 < p.K; k0 += BK) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // weights: TN rows x BK / 16 runs of 16 -> codes, and each run's (a, b')
+    for (int u = tid; u < TN * (BK / 16); u += 128) {
+      const int row = u / (BK / 16), kk = (u % (BK / 16)) * 16;
+      GG16 d;
+      gg_dec16<ET>(W + ((size_t)e * p.N + n0 + row) * (size_t)p.rb, k0 + kk, d, tq);
+#pragma unroll
+      for (int i = 0; i < 16; i++) Ws[row * BK + kk + i] = (uchar)(int)(d.q[i] + (float)OFF);
+      if (kk % RL == 0) {
+        Sa[row * NR + kk / RL] = d.a;
+        Sb[row * NR + kk / RL] = d.b + (float)OFF * d.a;
+      }
+    }
+    // activations: TM rows x BK (rows past this tile's count are zero), and each run's sum in k order
+    {
+      const int row = tid / 4, seg = (tid % 4) * 32;
+      device const bfloat* ar = A + (size_t)(r0 + min(row, nr - 1)) * p.K + k0 + seg;
+      float sx = 0;
+      for (int i = 0; i < 32; i++) {
+        const bfloat v = row < nr ? ar[i] : bfloat(0.f);
+        As[row * BK + seg + i] = v;
+        sx += float(v);
+        if (RL == 16 && i == 15) { Xs[row * NR + seg / 16] = sx; sx = 0; }
+      }
+      Xs[row * NR + (seg + 32 - RL) / RL] = sx;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int r = 0; r < NR; r++) {
+      auto mA = tA.slice(r * RL, 0);
+      auto mW = tW.slice(r * RL, 0);
+      op.run(mA, mW, part);
+      for (uint16_t i = 0; i < cap; ++i)
+        acc[i] = fma(-Sb[nn[i] * NR + r], Xs[mm[i] * NR + r], fma(Sa[nn[i] * NR + r], part[i], acc[i]));
+    }
+  }
+  for (uint16_t i = 0; i < cap; ++i) {
+    auto ix = acc.get_multidimensional_index(i);
+    const int n = ix[0], m = ix[1];
+    if (!acc.is_valid_element(i) || m >= nr || n >= TN) continue;
+    C[(size_t)(r0 + m) * p.N + n0 + n] = bfloat(acc[i]);
+  }
+}
+#define GG_GQMM_NAX(ET) template [[host_name("gg_gqmm_nax_" #ET)]] kernel void gg_gqmm_nax<ET>(device const bfloat*, \
+    device const uchar*, device const int*, device bfloat*, constant GgGqmmArgs&, uint2, uint);
+GG_GQMM_NAX(8)
+GG_GQMM_NAX(12)
+GG_GQMM_NAX(13)
+GG_GQMM_NAX(14)
+GG_GQMM_NAX(23)

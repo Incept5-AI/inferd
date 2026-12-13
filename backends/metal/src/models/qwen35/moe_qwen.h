@@ -39,6 +39,13 @@ inline void Qwen35::gqmm(Enc& e, const BufRef& A, const MoeW& W, const BufRef& C
     if (W.N % 32 || W.K % 64) { fprintf(stderr, "GGUF_NATIVE: gathered GEMM needs N %% 32 == 0 and K %% 64 == 0\n"); exit(1); }
     struct { int R, N, K, E, rb; } a{R, W.N, W.K, W.E, (int)W.rb};
     char nm[24];
+    static const bool nax_on = knob::i(KN::GGUF_NATIVE_NAX) != 0;
+    if (g.nax && nax_on && W.N % 64 == 0 && W.K % 128 == 0) {  // kernels/moe/moe_gg_nax.metal: 32 x 64 tiles on matmul2d
+      snprintf(nm, sizeof nm, "gg_gqmm_nax_%u", W.gt);
+      e.k(nm).buf(0, A).buf(1, W.wq).buf(4, moffs).buf(5, C).args(6, a);
+      e.groups(S3(W.N / 64, (R + 31) / 32 + std::min(W.E, R)), S3(128));
+      return;
+    }
     snprintf(nm, sizeof nm, "gg_gqmm_%u", W.gt);
     e.k(nm).buf(0, A).buf(1, W.wq).buf(4, moffs).buf(5, C).args(6, a);
     e.groups(S3(W.N / 32, (R + 31) / 32 + std::min(W.E, R)), S3(128));
