@@ -26,6 +26,17 @@ inline void gg_scale_min_k4(device const uchar* s, int j, thread int& sc, thread
   else { sc = (s[j + 4] & 0xF) | ((s[j - 4] >> 6) << 4); m = (s[j + 4] >> 4) | ((s[j] >> 6) << 4); }
 }
 
+// IQ4_XS's codebook in threadgroup memory (as llama.cpp's Metal IQ4 kernels keep it): a per-value lookup with a
+// data-dependent index into `constant` memory cost the M6 ~5% at decode. Same values, so the same bytes. Every kernel
+// calls this first, before any early return (it holds a barrier); other types skip it.
+template <int ET>
+inline void gg_tq_init(threadgroup float* tq, uint tid) {
+  if (ET == 23) {
+    if (tid < 16) tq[tid] = kIQ4NL[tid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+}
+
 // 16 bytes at p into registers. Rows of Q4_K (144 B), Q5_K (176 B) and the 16-byte runs they are read in are 16-aligned;
 // IQ4_XS (136 B) 8-aligned; Q6_K (210 B) and Q8_0 (34 B) only 2-aligned (loads sized to match).
 inline void gg_ld16a(device const uchar* p, thread uchar* o) { *(thread uint4*)o = *(device const uint4*)p; }
@@ -42,7 +53,7 @@ inline void gg_ld16s(device const uchar* p, thread uchar* o) {
 // types), q[i] the quantised value as an exact float. ET: the ggml type id (8 Q8_0, 12 Q4_K, 13 Q5_K, 14 Q6_K, 23 IQ4_XS).
 struct GG16 { float q[16]; float a, b; };
 template <int ET>
-inline void gg_dec16(device const uchar* row, int k, thread GG16& d) {
+inline void gg_dec16(device const uchar* row, int k, thread GG16& d, threadgroup const float* tq) {
   uchar q[16];
   d.b = 0;
   if (ET == 8) {  // Q8_0
@@ -86,7 +97,7 @@ inline void gg_dec16(device const uchar* row, int k, thread GG16& d) {
     const int ls = ((b[4 + (j >> 1)] >> (4 * (j & 1))) & 15) | (((shw >> (2 * j)) & 3) << 4);
     gg_ld16b(b + 8 + j * 16, q);
 #pragma unroll
-    for (int i = 0; i < 16; i++) d.q[i] = kIQ4NL[hi ? q[i] >> 4 : q[i] & 15];
+    for (int i = 0; i < 16; i++) d.q[i] = tq[hi ? q[i] >> 4 : q[i] & 15];
     d.a = gg_half(b) * float(ls - 32);
   }
 }
@@ -100,9 +111,9 @@ inline float gg_apply16(thread const GG16& d, thread const float* x, float sx) {
   return d.a * s;
 }
 template <int ET>
-inline float gg_dot16(device const uchar* row, int k, thread const float* x, float sx) {
+inline float gg_dot16(device const uchar* row, int k, thread const float* x, float sx, threadgroup const float* tq) {
   GG16 d;
-  gg_dec16<ET>(row, k, d);
+  gg_dec16<ET>(row, k, d, tq);
   return gg_apply16<ET>(d, x, sx);
 }
 
@@ -143,6 +154,8 @@ kernel void moe_gg_gu(device const bfloat* x [[buffer(0)]], device const int* pl
                       device bfloat* act [[buffer(8)]], constant MoeGgGuArgs& p [[buffer(9)]],
                       uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                       uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup float tq[16];
+  gg_tq_init<ET>(tq, sg * 32 + lane);
   const int u = tg.y, T = p.T, kk = p.k, NU = T * kk, I = p.I, K = p.K, G = K / 64;
   const int n = tg.x * 8 + sg;
   if (n >= I) return;
@@ -181,8 +194,8 @@ kernel void moe_gg_gu(device const bfloat* x [[buffer(0)]], device const int* pl
   for (int t = 0; t < TM; t++) ag[t] = au[t] = 0;
   for (int k = lane * 16; k < K; k += 512) {
     GG16 dg, du;  // the weights decoded once for every row that picked this expert
-    gg_dec16<ET>(wg, k, dg);
-    gg_dec16<ET>(wu, k, du);
+    gg_dec16<ET>(wg, k, dg, tq);
+    gg_dec16<ET>(wu, k, du, tq);
 #pragma unroll
     for (int t = 0; t < TM; t++) {
       if (pick[t] < 0) continue;
@@ -212,6 +225,8 @@ kernel void moe_gg_dn(device const bfloat* act [[buffer(0)]], device const int* 
                       device bfloat* out [[buffer(10)]], constant MoeGgDnArgs& p [[buffer(11)]],
                       uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                       uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup float tq[16];
+  gg_tq_init<ET>(tq, sg * 32 + lane);
   const int t = tg.y, I = p.I, H = p.H, R = (p.k + 1) * I;
   const int h = tg.x * 8 + sg;
   if (h >= H) return;
@@ -227,7 +242,7 @@ kernel void moe_gg_dn(device const bfloat* act [[buffer(0)]], device const int* 
       for (int k = sub * 16; k < I; k += 128) {
         float xv[16];
         const float sx = gg_ld16(xj + k, xv);
-        d += gg_dot16<ET>(w, k, xv, sx);
+        d += gg_dot16<ET>(w, k, xv, sx, tq);
       }
     } else {
       device const uchar* w = SW + (size_t)h * I * SB / 8;
@@ -260,6 +275,8 @@ kernel void moe_gg_gu2r(device const bfloat* x [[buffer(0)]], device const int* 
                         device bfloat* act [[buffer(8)]], constant MoeGgGuArgs& p [[buffer(9)]],
                         uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                         uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup float tq[16];
+  gg_tq_init<ET>(tq, sg * 32 + lane);
   const int u = tg.y, kk = p.k, NU = kk, I = p.I, K = p.K, G = K / 64;
   const int n0 = (tg.x * 8 + sg) * RPS;
   if (n0 >= I) return;
@@ -281,8 +298,8 @@ kernel void moe_gg_gu2r(device const bfloat* x [[buffer(0)]], device const int* 
         au[r] += float(SS[ru * G + k / 64]) * gg_aff16<SB>(SW + ru * K * SB / 8, k, xv, p.xr) + float(SBi[ru * G + k / 64]) * sx;
       } else {
         const size_t rg = (size_t)e * 2 * I + n0 + r, ru = rg + I;
-        ag[r] += gg_dot16<ET>(EW + rg * (size_t)p.rb, k, xv, sx);
-        au[r] += gg_dot16<ET>(EW + ru * (size_t)p.rb, k, xv, sx);
+        ag[r] += gg_dot16<ET>(EW + rg * (size_t)p.rb, k, xv, sx, tq);
+        au[r] += gg_dot16<ET>(EW + ru * (size_t)p.rb, k, xv, sx, tq);
       }
     }
   }
@@ -307,6 +324,8 @@ kernel void moe_gg_dnb(device const bfloat* act [[buffer(0)]], device const int*
                        device const bfloat* SS [[buffer(8)]], device const bfloat* SBi [[buffer(9)]],
                        device bfloat* out [[buffer(10)]], constant MoeGgDnArgs& p [[buffer(11)]],
                        uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup float tq[16];
+  gg_tq_init<ET>(tq, tid);
   threadgroup float dj[HB][17];
   const int t = tg.y, I = p.I, H = p.H, R = (p.k + 1) * I, h0 = tg.x * HB;
   const int G = I / 64, q0 = tid / 8, sub = tid % 8, NP = (p.k + 1) * HB;
@@ -320,7 +339,7 @@ kernel void moe_gg_dnb(device const bfloat* act [[buffer(0)]], device const int*
       for (int k = sub * 16; k < I; k += 128) {
         float xv[16];
         const float sx = gg_ld16(xj + k, xv);
-        d += gg_dot16<ET>(w, k, xv, sx);
+        d += gg_dot16<ET>(w, k, xv, sx, tq);
       }
     } else {
       device const uchar* w = SW + (size_t)h * I * SB / 8;
@@ -369,6 +388,8 @@ template <int ET>
 kernel void gg_qmv(device const bfloat* x [[buffer(0)]], device const uchar* W [[buffer(1)]], device float* y [[buffer(2)]],
                    constant GgMvArgs& p [[buffer(3)]], uint2 tg [[threadgroup_position_in_grid]],
                    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup float tq[16];
+  gg_tq_init<ET>(tq, sg * 32 + lane);
   const int n = tg.x * 8 + sg, r = tg.y;
   if (n >= p.N) return;
   device const uchar* w = W + (size_t)n * p.rb;
@@ -377,7 +398,7 @@ kernel void gg_qmv(device const bfloat* x [[buffer(0)]], device const uchar* W [
   for (int k = lane * 16; k < p.K; k += 512) {
     float xv[16];
     const float sx = gg_ld16(xr + k, xv);
-    acc += gg_dot16<ET>(w, k, xv, sx);
+    acc += gg_dot16<ET>(w, k, xv, sx, tq);
   }
   acc = simd_sum(acc);
   if (lane == 0) y[(size_t)r * p.N + n] = acc;
@@ -402,7 +423,7 @@ GG_TYPE(23)
 // ---- Steps of many rows (prefill): a gathered GEMM over expert-sorted rows (moe_sort), own code ----
 // 16 consecutive weights at column k of a native row, as values: w = A * q - B, formed exactly as gg_dot16 forms them.
 template <int ET>
-inline void gg_deq16(device const uchar* row, int k, thread float* w) {
+inline void gg_deq16(device const uchar* row, int k, thread float* w, threadgroup const float* tq) {
   uchar q[16];
   if (ET == 8) {
     device const uchar* b = row + (k >> 5) * 34;
@@ -445,7 +466,7 @@ inline void gg_deq16(device const uchar* row, int k, thread float* w) {
     gg_ld16b(b + 8 + j * 16, q);
     const float dl = gg_half(b) * float(ls - 32);
 #pragma unroll
-    for (int i = 0; i < 16; i++) w[i] = dl * kIQ4NL[hi ? q[i] >> 4 : q[i] & 15];
+    for (int i = 0; i < 16; i++) w[i] = dl * tq[hi ? q[i] >> 4 : q[i] & 15];
   }
 }
 
@@ -459,6 +480,8 @@ kernel void gg_gqmm(device const bfloat* A [[buffer(0)]], device const uchar* W 
                     device const int* offs [[buffer(4)]], device bfloat* C [[buffer(5)]],
                     constant GgGqmmArgs& p [[buffer(6)]], uint2 tg [[threadgroup_position_in_grid]],
                     uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float tq[16];
+  gg_tq_init<ET>(tq, tid);
   constexpr int BM = 32, BN = 32, BK = 64, LD = BK + 4;
   threadgroup float Xs[BM * LD];
   threadgroup float Ws[BN * LD];
@@ -484,7 +507,7 @@ kernel void gg_gqmm(device const bfloat* A [[buffer(0)]], device const uchar* W 
   for (int k0 = 0; k0 < p.K; k0 += BK) {
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float w[16];
-    gg_deq16<ET>(wrow, k0 + lk, w);
+    gg_deq16<ET>(wrow, k0 + lk, w, tq);
 #pragma unroll
     for (int i = 0; i < 16; i++) {
       Ws[lr * LD + lk + i] = w[i];
