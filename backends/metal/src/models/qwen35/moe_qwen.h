@@ -46,10 +46,12 @@ inline void Qwen35::gqmm(Enc& e, const BufRef& A, const MoeW& W, const BufRef& C
     struct { int R, E, TM; } ta{R, W.E, tm};
     e.k("gg_tiles").buf(0, moffs).buf(1, gg_tiles).args(2, ta);  // (expert, row tile) list, once per launch
     e.threads(S3(1), S3(1));
-    if (nax) {  // kernels/moe/moe_gg_nax.metal: TM x 64 tiles on matmul2d
-      snprintf(nm, sizeof nm, "gg_gqmm_nax_%u_m%d", W.gt, tm);
+    if (nax) {  // kernels/moe/moe_gg_nax.metal: TM x 64 tiles on matmul2d (GGUF_NAX_TILE 1: TM x 128 on 8 simdgroups)
+      static const int wide_k = knob::i(KN::GGUF_NAX_TILE);
+      const bool wide = wide_k == 1 && W.N % 128 == 0 && W.K % 64 == 0;
+      snprintf(nm, sizeof nm, "gg_gqmm_nax_%u_m%d%s", W.gt, tm, wide ? "_n128" : "");
       e.k(nm).buf(0, A).buf(1, W.wq).buf(4, gg_tiles).buf(5, C).args(6, a);
-      e.groups(S3(W.N / 64, (R + tm - 1) / tm + std::min(W.E, R)), S3(128));
+      e.groups(S3(W.N / (wide ? 128 : 64), (R + tm - 1) / tm + std::min(W.E, R)), S3(wide ? 256 : 128));
       return;
     }
     snprintf(nm, sizeof nm, "gg_gqmm_%u", W.gt);

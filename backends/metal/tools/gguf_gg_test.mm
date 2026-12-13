@@ -239,7 +239,8 @@ int main(int argc, char** argv) {
                (unsigned long long)fnv(OUT.ptr<uint8_t>(), (size_t)T * H * 2, fnv(ACT.ptr<uint8_t>(), (size_t)T * (k + 1) * I * 2)));
       }
     // ---- 3. gg_gqmm: the gathered GEMM over expert-sorted rows (prefill), random expert counts (some empty, partial tiles)
-    for (int nax = 0; nax < (g.nax ? 3 : 1); nax++)  // 4. gg_gqmm_nax (matmul2d; nax 1: 32-row tiles, 2: 64), NAX GPUs
+    for (int nax = 0; nax < (g.nax ? 5 : 1); nax++)  // 4. gg_gqmm_nax (matmul2d; nax 1 / 2: 32 / 64-row tiles, 3 / 4: the
+                                                       // same 128 outputs wide on 8 simdgroups), NAX GPUs
     for (uint32_t ty : types)
       for (int K : {512, 2048}) {
         const int E = 12, N = 128;
@@ -257,17 +258,17 @@ int main(int argc, char** argv) {
         memset(C.ptr<uint8_t>(), 0xff, (size_t)R * N * 2);  // NaN: an unwritten output fails
         struct { int R, N, K, E, rb; } ga{R, N, K, E, (int)rb};
         char nm[24];
-        if (nax) snprintf(nm, sizeof nm, "gg_gqmm_nax_%u_m%d", ty, nax == 1 ? 32 : 64);
+        if (nax) snprintf(nm, sizeof nm, "gg_gqmm_nax_%u_m%d%s", ty, nax % 2 ? 32 : 64, nax >= 3 ? "_n128" : "");
         else snprintf(nm, sizeof nm, "gg_gqmm_%u", ty);
         id<MTLCommandBuffer> cb = [g.queue commandBuffer];
         Enc e(g, cb);
-        const int tm = nax == 2 ? 64 : 32;
+        const int tm = nax && nax % 2 == 0 ? 64 : 32, tn = nax >= 3 ? 128 : nax ? 64 : 32;
         BufRef TL = g.alloc((size_t)(R / 32 + E + 2) * 16);  // gg_tiles' list, as Qwen35::gqmm builds it
         struct { int R, E, TM; } ta{R, E, tm};
         e.k("gg_tiles").buf(0, O).buf(1, TL).args(2, ta);
         e.threads(S3(1), S3(1));
         e.k(nm).buf(0, A).buf(1, W).buf(4, TL).buf(5, C).args(6, ga);
-        e.groups(S3(N / (nax ? 64 : 32), (R + tm - 1) / tm + std::min(E, R)), S3(128));
+        e.groups(S3(N / tn, (R + tm - 1) / tm + std::min(E, R)), S3(nax >= 3 ? 256 : 128));
         e.end();
         [cb commit];
         [cb waitUntilCompleted];
@@ -285,7 +286,7 @@ int main(int argc, char** argv) {
         }
         const bool ok = worst <= 1;
         fails += !ok;
-        printf("%s %-6s K %4d: %d rows over %d experts, worst err / tol %.3f %s (out %016llx)\n", nax == 2 ? "gg_gqmm_nax64" : nax ? "gg_gqmm_nax32" : "gg_gqmm", gguf::type_info(ty).name, K, R, E,
+        printf("%s %-6s K %4d: %d rows over %d experts, worst err / tol %.3f %s (out %016llx)\n", nax == 4 ? "gg_gqmm_nax64w" : nax == 3 ? "gg_gqmm_nax32w" : nax == 2 ? "gg_gqmm_nax64" : nax ? "gg_gqmm_nax32" : "gg_gqmm", gguf::type_info(ty).name, K, R, E,
                worst, ok ? "ok" : "FAIL", (unsigned long long)fnv(C.ptr<uint8_t>(), (size_t)R * N * 2));
       }
     printf(fails ? "gguf_gg_test: FAILED (%d)\n" : "gguf_gg_test: ok\n", fails);
