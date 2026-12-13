@@ -147,7 +147,8 @@ inline void Qwen35::encode_moe(Enc& e, const Layer& ly, int T) {
   else rmsnorm_for(e, x, ly.post_norm, xn, T, H, ly.gate_up);
   // GGUF_NATIVE: decode-sized steps on the native-block launches; larger steps take the sorted path below, whose gathered
   // GEMM (gqmm) runs the native-block tile kernel
-  if ((ly.egu.gt || ly.edown.gt) && T <= 8) { encode_moe_gg(e, ly, T); return; }
+  // (MOE_V2 rows, as the affine path: 4 on Qwen4; above it each unique expert's weights are read once by gg_gqmm)
+  if ((ly.egu.gt || ly.edown.gt) && T <= std::min(moe_v2, 8)) { encode_moe_gg(e, ly, T); return; }
   if (step_rinv && row_inv_moe == 1 && moe2(ly, 1)) { encode_moe_rinv(e, ly, T); return; }  // ROW_INV: strict row kernels
   const bool rsort = step_rinv && row_inv_moe == 2;  // ROW_INV_MOE=2: the sorted path at every row count
   if (!rsort && moe2(ly, T)) {  // four launches: router GEMV; routing plan; gate/up SwiGLU (routed and shared); down + combine
@@ -452,15 +453,24 @@ inline void Qwen35::encode_moe_gg(Enc& e, const Layer& ly, int T) {
     e.groups(S3(1), S3(256));
     const int gt = n <= 1 ? 1 : n <= 2 ? 2 : n <= 4 ? 4 : 8;
     struct { int k, I, K, xr, T, rb; } ga{k, I, H, xg, n, (int)ly.egu.rb};
-    snprintf(nm, sizeof nm, "moe_gg_gu_%u_%d_t%d", ly.egu.gt, ly.gate_up.bits, gt);
+    // one row: RPS outputs per simdgroup (MOE_RPS, moe_gg_gu2r; byte-identical to moe_gg_gu, gguf_gg_test)
+    static const int rps = knob::i(KN::MOE_RPS);
+    const bool gur = n == 1 && (rps == 2 || rps == 4) && I % (8 * rps) == 0;
+    if (gur) snprintf(nm, sizeof nm, "moe_gg_gu2r_%u_%d_r%d", ly.egu.gt, ly.gate_up.bits, rps);
+    else snprintf(nm, sizeof nm, "moe_gg_gu_%u_%d_t%d", ly.egu.gt, ly.gate_up.bits, gt);
     e.k(nm).buf(0, xr).buf(1, moe_plan_buf).buf(2, ly.egu.wq).buf(5, ly.gate_up.wq).buf(6, ly.gate_up.s).buf(7, ly.gate_up.b)
         .buf(8, moe_act2).args(9, ga);
-    e.groups(S3(I / 8, n * k + n), S3(256));
+    e.groups(S3(I / (8 * (gur ? rps : 1)), n * k + n), S3(256));
     struct { int k, I, H, xr, assign, rb; } da{k, I, H, xd, cfg.qwen4, (int)ly.edown.rb};
-    snprintf(nm, sizeof nm, "moe_gg_dn_%u_%d", ly.edown.gt, ly.down.bits);
+    // HB consecutive outputs of every slot per threadgroup (MOE_DN_HB 8 / 16, moe_gg_dnb; byte-identical to moe_gg_dn)
+    const int dhb = moe_dn_hb;
+    const bool dnb = (dhb == 8 || dhb == 16) && H % dhb == 0 && k + 1 <= 16;
+    if (dnb) snprintf(nm, sizeof nm, "moe_gg_dnb_%u_%d_h%d", ly.edown.gt, ly.down.bits, dhb);
+    else snprintf(nm, sizeof nm, "moe_gg_dn_%u_%d", ly.edown.gt, ly.down.bits);
     e.k(nm).buf(0, moe_act2).buf(1, ri).buf(2, rwv).buf(3, rs).buf(4, ly.edown.wq).buf(7, ly.down.wq).buf(8, ly.down.s)
         .buf(9, ly.down.b).buf(10, dr).args(11, da);
-    e.groups(S3((H + 7) / 8, n), S3(256));
+    if (dnb) e.groups(S3(H / dhb, n), S3(256));
+    else e.groups(S3((H + 7) / 8, n), S3(256));
   }
   if (cfg.qwen4) hyper_inject(e, blk_out, T, moe_next);
   lin.a8_ready = false;

@@ -250,6 +250,118 @@ kernel void moe_gg_dn(device const bfloat* act [[buffer(0)]], device const int* 
   }
 }
 
+// One-row gate/up with RPS outputs per simdgroup (moe_gu2r's shape: the activations loaded once for RPS outputs). Each
+// output's code is moe_gg_gu's at TM = 1 (same K order, same gg_dot16), so the bytes are identical. T == 1 only.
+// grid: threadgroups (I / (8 * RPS), k + 1), 256 threads.
+template <int ET, int SB, int RPS>
+kernel void moe_gg_gu2r(device const bfloat* x [[buffer(0)]], device const int* plan [[buffer(1)]],
+                        device const uchar* EW [[buffer(2)]], device const uchar* SW [[buffer(5)]],
+                        device const bfloat* SS [[buffer(6)]], device const bfloat* SBi [[buffer(7)]],
+                        device bfloat* act [[buffer(8)]], constant MoeGgGuArgs& p [[buffer(9)]],
+                        uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                        uint lane [[thread_index_in_simdgroup]]) {
+  const int u = tg.y, kk = p.k, NU = kk, I = p.I, K = p.K, G = K / 64;
+  const int n0 = (tg.x * 8 + sg) * RPS;
+  if (n0 >= I) return;
+  const bool shared = u >= NU;
+  if (!shared && u >= plan[0]) return;
+  const int e = shared ? 0 : plan[1 + u];
+  const int j = shared ? kk : plan[1 + NU + u * 8];
+  float ag[RPS], au[RPS];
+#pragma unroll
+  for (int r = 0; r < RPS; r++) ag[r] = au[r] = 0;
+  for (int k = lane * 16; k < K; k += 512) {
+    float xv[16];
+    const float sx = gg_ld16(x + k, xv);
+#pragma unroll
+    for (int r = 0; r < RPS; r++) {
+      if (shared) {
+        const size_t rg = n0 + r, ru = rg + I;
+        ag[r] += float(SS[rg * G + k / 64]) * gg_aff16<SB>(SW + rg * K * SB / 8, k, xv, p.xr) + float(SBi[rg * G + k / 64]) * sx;
+        au[r] += float(SS[ru * G + k / 64]) * gg_aff16<SB>(SW + ru * K * SB / 8, k, xv, p.xr) + float(SBi[ru * G + k / 64]) * sx;
+      } else {
+        const size_t rg = (size_t)e * 2 * I + n0 + r, ru = rg + I;
+        ag[r] += gg_dot16<ET>(EW + rg * (size_t)p.rb, k, xv, sx);
+        au[r] += gg_dot16<ET>(EW + ru * (size_t)p.rb, k, xv, sx);
+      }
+    }
+  }
+#pragma unroll
+  for (int r = 0; r < RPS; r++) {
+    const float g2 = simd_sum(ag[r]), u2 = simd_sum(au[r]);
+    if (lane == 0) {
+      const float g = float(bfloat(g2)), uu = float(bfloat(u2));
+      act[(size_t)j * I + n0 + r] = bfloat(float(bfloat(g / (1.f + exp(-g)))) * uu);
+    }
+  }
+}
+
+// Down + combine with each threadgroup covering HB consecutive outputs of every slot (moe_dn2b's shape: expert rows
+// read in runs). Every (h, slot) dot is moe_gg_dn's (lanes sub * 16 + 128 i, the same xor reduction, the same bf16
+// rounding) and the combine reproduces moe_gg_dn's order, so the bytes are identical to moe_gg_dn. Any T, k + 1 <= 16.
+// grid: threadgroups (H / HB, T), 256 threads.
+template <int ET, int SB, int HB>
+kernel void moe_gg_dnb(device const bfloat* act [[buffer(0)]], device const int* ridx [[buffer(1)]],
+                       device const float* rw [[buffer(2)]], device const float* rsg [[buffer(3)]],
+                       device const uchar* EW [[buffer(4)]], device const uchar* SW [[buffer(7)]],
+                       device const bfloat* SS [[buffer(8)]], device const bfloat* SBi [[buffer(9)]],
+                       device bfloat* out [[buffer(10)]], constant MoeGgDnArgs& p [[buffer(11)]],
+                       uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup float dj[HB][17];
+  const int t = tg.y, I = p.I, H = p.H, R = (p.k + 1) * I, h0 = tg.x * HB;
+  const int G = I / 64, q0 = tid / 8, sub = tid % 8, NP = (p.k + 1) * HB;
+  device const bfloat* ar = act + (size_t)t * R;
+  for (int q = q0; q < NP; q += 32) {
+    const int j = q / HB, hh = q % HB, h = h0 + hh;
+    device const bfloat* xj = ar + j * I;
+    float d = 0;
+    if (j < p.k) {
+      device const uchar* w = EW + ((size_t)ridx[t * p.k + j] * H + h) * (size_t)p.rb;
+      for (int k = sub * 16; k < I; k += 128) {
+        float xv[16];
+        const float sx = gg_ld16(xj + k, xv);
+        d += gg_dot16<ET>(w, k, xv, sx);
+      }
+    } else {
+      device const uchar* w = SW + (size_t)h * I * SB / 8;
+      for (int k = sub * 16; k < I; k += 128) {
+        float xv[16];
+        const float sx = gg_ld16(xj + k, xv);
+        d += float(SS[(size_t)h * G + k / 64]) * gg_aff16<SB>(w, k, xv, p.xr) + float(SBi[(size_t)h * G + k / 64]) * sx;
+      }
+    }
+    d += simd_shuffle_xor(d, 4);
+    d += simd_shuffle_xor(d, 2);
+    d += simd_shuffle_xor(d, 1);
+    if (sub == 0) dj[hh][j] = float(bfloat(d));
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const int sg = tid / 32, lane = tid % 32, grp = lane / 8;
+  for (int hh = sg; hh < HB; hh += 8) {
+    float acc = 0;
+    for (int j = grp; j <= p.k; j += 4) acc += (j < p.k ? rw[t * p.k + j] : rsg[t]) * dj[hh][j];
+    acc += simd_shuffle_xor(acc, 8);
+    acc += simd_shuffle_xor(acc, 16);
+    if (lane == 0) {
+      device bfloat& o = out[(size_t)t * H + h0 + hh];
+      o = p.assign ? bfloat(acc) : bfloat(float(o) + float(bfloat(acc)));
+    }
+  }
+}
+#define GG_GU2R(ET, SB, RPS) template [[host_name("moe_gg_gu2r_" #ET "_" #SB "_r" #RPS)]] kernel void moe_gg_gu2r<ET, SB, RPS>( \
+    device const bfloat*, device const int*, device const uchar*, device const uchar*, device const bfloat*,                  \
+    device const bfloat*, device bfloat*, constant MoeGgGuArgs&, uint2, uint, uint);
+#define GG_DNB(ET, SB, HB) template [[host_name("moe_gg_dnb_" #ET "_" #SB "_h" #HB)]] kernel void moe_gg_dnb<ET, SB, HB>( \
+    device const bfloat*, device const int*, device const float*, device const float*, device const uchar*,           \
+    device const uchar*, device const bfloat*, device const bfloat*, device bfloat*, constant MoeGgDnArgs&, uint2, uint);
+#define GG_TUNED(ET) GG_GU2R(ET, 4, 2) GG_GU2R(ET, 8, 2) GG_GU2R(ET, 4, 4) GG_GU2R(ET, 8, 4) \
+    GG_DNB(ET, 4, 8) GG_DNB(ET, 8, 8) GG_DNB(ET, 4, 16) GG_DNB(ET, 8, 16)
+GG_TUNED(8)
+GG_TUNED(12)
+GG_TUNED(13)
+GG_TUNED(14)
+GG_TUNED(23)
+
 // A native GEMV for tests and tools: y[r, n] = sum_k W[n][k] * x[r][k] (float out), W [N] rows of rb bytes (ET).
 // grid: threadgroups (ceil(N / 8), R), 256 threads.
 struct GgMvArgs { int N, K, rb; };

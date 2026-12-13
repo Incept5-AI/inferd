@@ -163,6 +163,31 @@ int main(int argc, char** argv) {
         e.end();
         [cb commit];
         [cb waitUntilCompleted];
+        // the tuned launches (moe_gg_gu2r at one row, moe_gg_dnb) must reproduce moe_gg_gu / moe_gg_dn byte for byte
+        {
+          BufRef ACT2 = g.alloc((size_t)8 * (k + 1) * I * 2), OUT2 = g.alloc((size_t)T * H * 2);
+          for (int v = 0; v < 4; v++) {
+            const int rps = v < 2 ? 2 : 4, hb = v % 2 ? 16 : 8;
+            memcpy(ACT2.ptr<uint8_t>(), ACT.ptr<uint8_t>(), (size_t)8 * (k + 1) * I * 2);
+            id<MTLCommandBuffer> c2 = [g.queue commandBuffer];
+            Enc e2(g, c2);
+            if (T == 1) {
+              snprintf(nm, sizeof nm, "moe_gg_gu2r_%u_8_r%d", et, rps);
+              memset(ACT2.ptr<uint8_t>(), 0, (size_t)(k + 1) * I * 2);
+              e2.k(nm).buf(0, X).buf(1, PL).buf(2, GU).buf(5, sgq).buf(6, sgs).buf(7, sgb).buf(8, ACT2).args(9, ga);
+              e2.groups(S3(I / (8 * rps), k + 1), S3(256));
+            }
+            snprintf(nm, sizeof nm, "moe_gg_dnb_%u_8_h%d", et, hb);
+            e2.k(nm).buf(0, ACT2).buf(1, RI).buf(2, RW).buf(3, RS).buf(4, DN).buf(7, sdq).buf(8, sds).buf(9, sdb).buf(10, OUT2).args(11, da);
+            e2.groups(S3(H / hb, T), S3(256));
+            e2.end();
+            [c2 commit];
+            [c2 waitUntilCompleted];
+            const bool sa = !memcmp(ACT2.ptr<uint8_t>(), ACT.ptr<uint8_t>(), (size_t)T * (k + 1) * I * 2);
+            const bool so = !memcmp(OUT2.ptr<uint8_t>(), OUT.ptr<uint8_t>(), (size_t)T * H * 2);
+            if (!sa || !so) { printf("  FAIL tuned %s T %d rps %d hb %d: act %s, out %s\n", gguf::type_info(et).name, T, rps, hb, sa ? "same" : "DIFFERS", so ? "same" : "DIFFERS"); fails++; }
+          }
+        }
         // reference, on the GPU's routing
         double wgu = 0, wdn = 0;
         int nbad = 0;
