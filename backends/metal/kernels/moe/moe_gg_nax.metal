@@ -11,8 +11,10 @@
 // (13 Dec: a first version staged unsigned codes with a +32 / +128 offset folded into b; on UD-IQ4_XS its P1024 KL
 // median was 14% above the fp32 simdgroup route's, the offset's cancellation amplifying the tensor op's rounding.) The decode of the blocks is gguf_dec.h's
 // (the same functions as moe_gg.metal), so codes and scales are the file's.
-// Tiles: 32 rows of one expert x 64 outputs, K slices of 128 staged in threadgroup memory, 4 simdgroups.
-// grid: threadgroups (N / 64, ceil(R / 32) + min(E, R)), 128 threads. N % 64 == 0, K % 128 == 0.
+// Tiles: TM (32 or 64) rows of one expert x 64 outputs, K slices of 128 staged in threadgroup memory, 4 simdgroups.
+// TM = 64 halves the weight decodes when experts hold many rows (prefill chunks: ~64 rows an expert at 2,048 tokens).
+// The b term is compiled out for the types whose b is 0 (Q6_K, Q8_0, IQ4_XS).
+// grid: threadgroups (N / 64, ceil(R / TM) + min(E, R)), 128 threads. N % 64 == 0, K % 128 == 0.
 #include <metal_stdlib>
 #include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
@@ -23,15 +25,16 @@ using DT2 = dextents<int32_t, 2>;
 #include "gguf_dec.h"
 
 struct GgGqmmArgs { int R, N, K, E, rb; };
-template <int ET>
+template <int ET, int TM>
 kernel void gg_gqmm_nax(device const bfloat* A [[buffer(0)]], device const uchar* W [[buffer(1)]],
                         device const int* offs [[buffer(4)]], device bfloat* C [[buffer(5)]],
                         constant GgGqmmArgs& p [[buffer(6)]], uint2 tg [[threadgroup_position_in_grid]],
                         uint tid [[thread_index_in_threadgroup]]) {
-  constexpr int TM = 32, TN = 64, BK = 128, RL = ET == 14 ? 16 : 32, NR = BK / RL;
+  constexpr int TN = 64, BK = 128, RL = ET == 14 ? 16 : 32, NR = BK / RL;
+  constexpr bool HB = ET == 12 || ET == 13;  // a nonzero b (dmin * m): Q4_K / Q5_K only
   threadgroup bfloat As[TM * BK];
   threadgroup char Ws[TN * BK];
-  threadgroup float Sa[TN * NR], Sb[TN * NR], Xs[TM * NR];
+  threadgroup float Sa[TN * NR], Sb[HB ? TN * NR : 1], Xs[HB ? TM * NR : 1];
   threadgroup float tq[16];
   gg_tq_init<ET>(tq, tid);
   int y = tg.y, e = -1, r0 = 0, nr = 0;
@@ -51,7 +54,7 @@ kernel void gg_gqmm_nax(device const bfloat* A [[buffer(0)]], device const uchar
   auto part = op.template get_destination_cooperative_tensor<AT, WT, float>();
   auto acc = op.template get_destination_cooperative_tensor<AT, WT, float>();
   const int cap = acc.get_capacity();
-  short nn[64], mm[64];
+  short nn[128], mm[128];
   for (uint16_t i = 0; i < cap; ++i) {
     acc[i] = 0;
     auto ix = acc.get_multidimensional_index(i);
@@ -69,29 +72,31 @@ kernel void gg_gqmm_nax(device const bfloat* A [[buffer(0)]], device const uchar
       for (int i = 0; i < 16; i++) Ws[row * BK + kk + i] = (char)(int)d.q[i];
       if (kk % RL == 0) {
         Sa[row * NR + kk / RL] = d.a;
-        Sb[row * NR + kk / RL] = d.b;
+        if (HB) Sb[row * NR + kk / RL] = d.b;
       }
     }
-    // activations: TM rows x BK (rows past this tile's count are zero), and each run's sum in k order
-    {
-      const int row = tid / 4, seg = (tid % 4) * 32;
+    // activations: TM rows x BK (rows past this tile's count are zero), and (Q4_K / Q5_K) each run's sum in k order
+    for (int u = tid; u < TM * 4; u += 128) {
+      const int row = u / 4, seg = (u % 4) * 32;
       device const bfloat* ar = A + (size_t)(r0 + min(row, nr - 1)) * p.K + k0 + seg;
       float sx = 0;
       for (int i = 0; i < 32; i++) {
         const bfloat v = row < nr ? ar[i] : bfloat(0.f);
         As[row * BK + seg + i] = v;
-        sx += float(v);
-        if (RL == 16 && i == 15) { Xs[row * NR + seg / 16] = sx; sx = 0; }
+        if (HB) sx += float(v);
       }
-      Xs[row * NR + (seg + 32 - RL) / RL] = sx;
+      if (HB) Xs[row * NR + seg / RL] = sx;  // RL is 32 for Q4_K / Q5_K
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (int r = 0; r < NR; r++) {
       auto mA = tA.slice(r * RL, 0);
       auto mW = tW.slice(r * RL, 0);
       op.run(mA, mW, part);
-      for (uint16_t i = 0; i < cap; ++i)
-        acc[i] = fma(-Sb[nn[i] * NR + r], Xs[mm[i] * NR + r], fma(Sa[nn[i] * NR + r], part[i], acc[i]));
+      if (HB)
+        for (uint16_t i = 0; i < cap; ++i)
+          acc[i] = fma(-Sb[nn[i] * NR + r], Xs[mm[i] * NR + r], fma(Sa[nn[i] * NR + r], part[i], acc[i]));
+      else
+        for (uint16_t i = 0; i < cap; ++i) acc[i] = fma(Sa[nn[i] * NR + r], part[i], acc[i]);
     }
   }
   for (uint16_t i = 0; i < cap; ++i) {
@@ -101,8 +106,9 @@ kernel void gg_gqmm_nax(device const bfloat* A [[buffer(0)]], device const uchar
     C[(size_t)(r0 + m) * p.N + n0 + n] = bfloat(acc[i]);
   }
 }
-#define GG_GQMM_NAX(ET) template [[host_name("gg_gqmm_nax_" #ET)]] kernel void gg_gqmm_nax<ET>(device const bfloat*, \
-    device const uchar*, device const int*, device bfloat*, constant GgGqmmArgs&, uint2, uint);
+#define GG_GQMM_NAX1(ET, TM) template [[host_name("gg_gqmm_nax_" #ET "_m" #TM)]] kernel void gg_gqmm_nax<ET, TM>( \
+    device const bfloat*, device const uchar*, device const int*, device bfloat*, constant GgGqmmArgs&, uint2, uint);
+#define GG_GQMM_NAX(ET) GG_GQMM_NAX1(ET, 32) GG_GQMM_NAX1(ET, 64)
 GG_GQMM_NAX(8)
 GG_GQMM_NAX(12)
 GG_GQMM_NAX(13)

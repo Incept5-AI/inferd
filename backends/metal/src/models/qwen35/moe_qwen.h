@@ -39,11 +39,12 @@ inline void Qwen35::gqmm(Enc& e, const BufRef& A, const MoeW& W, const BufRef& C
     if (W.N % 32 || W.K % 64) { fprintf(stderr, "GGUF_NATIVE: gathered GEMM needs N %% 32 == 0 and K %% 64 == 0\n"); exit(1); }
     struct { int R, N, K, E, rb; } a{R, W.N, W.K, W.E, (int)W.rb};
     char nm[24];
-    static const bool nax_on = knob::i(KN::GGUF_NATIVE_NAX) != 0;
-    if (g.nax && nax_on && W.N % 64 == 0 && W.K % 128 == 0) {  // kernels/moe/moe_gg_nax.metal: 32 x 64 tiles on matmul2d
-      snprintf(nm, sizeof nm, "gg_gqmm_nax_%u", W.gt);
+    static const int nax_mode = knob::i(KN::GGUF_NATIVE_NAX);
+    if (g.nax && nax_mode && W.N % 64 == 0 && W.K % 128 == 0) {  // kernels/moe/moe_gg_nax.metal: TM x 64 tiles on matmul2d
+      const int tm = nax_mode == 32 || nax_mode == 64 ? nax_mode : R / std::max(W.E, 1) >= 16 ? 64 : 32;
+      snprintf(nm, sizeof nm, "gg_gqmm_nax_%u_m%d", W.gt, tm);
       e.k(nm).buf(0, A).buf(1, W.wq).buf(4, moffs).buf(5, C).args(6, a);
-      e.groups(S3(W.N / 64, (R + 31) / 32 + std::min(W.E, R)), S3(128));
+      e.groups(S3(W.N / 64, (R + tm - 1) / tm + std::min(W.E, R)), S3(128));
       return;
     }
     snprintf(nm, sizeof nm, "gg_gqmm_%u", W.gt);
@@ -154,8 +155,10 @@ inline void Qwen35::encode_moe(Enc& e, const Layer& ly, int T) {
   else rmsnorm_for(e, x, ly.post_norm, xn, T, H, ly.gate_up);
   // GGUF_NATIVE: decode-sized steps on the native-block launches; larger steps take the sorted path below, whose gathered
   // GEMM (gqmm) runs the native-block tile kernel
-  // (MOE_V2 rows, as the affine path: 4 on Qwen4; above it each unique expert's weights are read once by gg_gqmm)
-  if ((ly.egu.gt || ly.edown.gt) && T <= std::min(moe_v2, 8)) { encode_moe_gg(e, ly, T); return; }
+  // (GGUF_NATIVE_ROWS, default 8: above it each unique expert's weights are read once by gg_gqmm(_nax); at 5-8 rows
+  // the sorted path's tiles are nearly empty, 2x slower than the decode launches on the M6, ggf-bench-iq4-m62-6)
+  static const int gg_rows = knob::i(KN::GGUF_NATIVE_ROWS);
+  if ((ly.egu.gt || ly.edown.gt) && T <= gg_rows) { encode_moe_gg(e, ly, T); return; }
   if (step_rinv && row_inv_moe == 1 && moe2(ly, 1)) { encode_moe_rinv(e, ly, T); return; }  // ROW_INV: strict row kernels
   const bool rsort = step_rinv && row_inv_moe == 2;  // ROW_INV_MOE=2: the sorted path at every row count
   if (!rsort && moe2(ly, T)) {  // four launches: router GEMV; routing plan; gate/up SwiGLU (routed and shared); down + combine
