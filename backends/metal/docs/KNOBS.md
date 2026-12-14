@@ -1,6 +1,6 @@
 # inferd knobs
 
-Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 557 knobs: 52 same-bits, 88 bit-changing, 222 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 80 experimental, 115 tooling.
+Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 561 knobs: 52 same-bits, 88 bit-changing, 223 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 80 experimental, 118 tooling.
 
 Values are those after the preset layer and before any model rule; `*` = the default has a model / machine / launch rule (see the doc). `--knobs` (or `INFERD_KNOBS=1`) prints the same table from a binary; `--print-config` prints the values a loaded server resolved.
 
@@ -353,7 +353,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `DS_XQMV_MR` | same-bits | deepseek | 1 | 1 | 1 | 1 | DeepSeek ds_xqmv: 0 keeps 8 pairs an expert in the accumulators; any other value (or unset) sizes them for the call's rows (2 / 4 / 8; IDEAS #59, same bits) |
 | `Q4_BLOCK_CAP` | bit-changing? | all | 8 | 8 | 8 | 8 | DFlash2 on Qwen4-35B-A3B: the most rows of a draft block (0.7.1 capped it at 8 for a verify bug found to be the PLE n-gram ids, q4-single 6 Dec) |
 
-## ops (41)
+## ops (42)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -382,6 +382,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `ANE_MARGIN_GIB` | bit-changing? | qwen dense | 0.5 | 0.5 | 0.5 | 0.5 | GPU budget headroom for the ANE split's surfaces |
 | `DRAFT_AUTO_AGENTS` | bit-changing? | qwen4-35b (run.sh) | 0 | 0 | 0 | 0 | run.sh, Qwen4-35B-A3B on the Mac, opt-in: with no --draft / DRAFT / MTP set and DRAFT_AUTO_AGENTS < --agents <= DRAFT_AUTO_MAX_AGENTS, start with RadixArk's DFlash2 drafter (q4-dflash, blocks of 8) instead of the MTP head when it is on disk at its pinned revision and KV still holds the agents' conte... |
 | `DRAFT_AUTO_MAX_AGENTS` | bit-changing? | qwen4-35b (run.sh) | 128 | 128 | 128 | 128 | run.sh, Qwen4-35B-A3B on the Mac: the upper end of DRAFT_AUTO_AGENTS' band; above this many --agents the start keeps the MTP head (which does not draft above 4 decoders), since DFlash2 costs more than it saves there (0 = no bound) |
+| `DRAFT_CHOICE` | bit-changing? | qwen4-35b (run.sh) | - | - | - | - | run.sh, Qwen4-35B-A3B on the Mac: which drafter a start uses when neither --draft nor DRAFT / MTP is given: auto (the default) = the per-machine table (run.sh q4_draft_table, docs/RUN.md: the fastest drafter measured for this chip class and --agents band, falling back when a drafter is not on disk o... |
 | `VISION_MARGIN_GIB` | bit-changing? | all | 0* | 0* | 0* | 0* | GPU budget headroom for the front end's vision tower [default: 1 GiB with VISION=1 on budgets up to 64 GiB, else 0] |
 | `PF8_KV_FRAC` | bit-changing? | all | 1 | 1 | 1 | 1 | PF8 auto: KV room (x max_running x max_ctx) the copies must leave |
 | `PREFILL_STEP` | bit-changing? | all | 0* | 0* | 0* | 0* | rows a step may hold while nothing decodes [default: 8192 for Flash-Next, else 0] |
@@ -568,10 +569,11 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `TAIL_NOWS` | tooling | all | 0 | 0 | 0 | 0 | snapgap_test: control, no tails |
 | `TAIL_ONLY` | tooling | all | - | - | - | - | snapgap_test: one tail scenario |
 
-## frontend (41)
+## frontend (44)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
+| `DRAFT_REASON` | tooling | front end | - | - | - | - | run.sh: set by a Qwen4-35B-A3B start to say which drafter it chose and why (the same text as its `run.sh: drafter:` line); informational, read by nothing |
 | `INFERD_API_KEY` | tooling | front end | - | - | - | - | front end |
 | `INFERD_EQUIVALENT` | tooling | front end | - | - | - | - | run.sh |
 | `INFERD_EVENT_QUEUE` | tooling | front end | - | - | - | - | front end |
@@ -613,3 +615,5 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `INFERD_TRUST_REQUEST_CHAT_TEMPLATE` | tooling | front end | - | - | - | - | front end |
 | `INFERD_URL` | tooling | front end | - | - | - | - | front end |
 | `INFERD_VENV` | tooling | front end | - | - | - | - | run.sh |
+| `INFERD_CONFIG` | tooling | front end | - | - | - | - | run.sh: the config file (default ~/.config/inferd/config): NAME=value knob lines, under the environment |
+| `INFERD_CHIP` | tooling | front end | - | - | - | - | run.sh: the chip name for the drafter table (default: sysctl machdep.cpu.brand_string, e.g. Apple M5 Pro); tests set it |

@@ -58,11 +58,13 @@ int main(int argc, char** argv) {
     return k.find("vision_tower.") == std::string::npos && k.find("model.visual.") == std::string::npos &&
            (cfg.qwen4 || k.rfind("mtp.", 0) != 0);
   };
-  size_t file_bytes = 0, bf16_lin = 0, other = 0, quantised = 0;
+  size_t file_bytes = 0, bf16_lin = 0, other = 0, quantised = 0, ngram = 0, mtp = 0;
   int64_t lin_rows_k = 0;  // sum of N * K over bf16 linears (elements)
   for (auto& [k, ti] : ck.t) {
     if (!served(k)) continue;
     file_bytes += ti.nbytes;
+    if (k.find("ngram_embedding") != std::string::npos) ngram += ti.nbytes;  // Qwen4's PLE n-gram table (+ scales / biases)
+    if (k.rfind("mtp.", 0) == 0) mtp += ti.nbytes;                           // Qwen4's MTP head (loaded only with MTP=1)
     const bool lin = ti.dtype == "BF16" && ti.shape.size() == 2 && k.size() > 7 && k.compare(k.size() - 7, 7, ".weight") == 0 && ti.shape[1] % 64 == 0;
     if (lin) { bf16_lin += ti.nbytes; lin_rows_k += ti.shape[0] * ti.shape[1]; }
     else if (ti.dtype == "U32" || k.find(".scales") != std::string::npos || k.find(".biases") != std::string::npos) quantised += ti.nbytes;
@@ -109,6 +111,10 @@ int main(int argc, char** argv) {
   for (auto& n : notes) printf("  %s\n", n.c_str());
   printf("\n  state per slot %.2f MiB (x %d agents + %d snapshots); KV per 32-token block %.2f MiB exact / %.2f MiB fast (KV8)\n",
          slot * 1024, run_n, run_s, lx.block_bytes() / 1048576.0, lf.block_bytes() / 1048576.0);
+  // run.sh's drafter memory guard reads this: the engine leaves the table on the SSD when it is over RAM / 4 (PLE_SSD
+  // auto, models/qwen4: 11.9 GiB of Qwen4-35B-A3B's 4-bit table on a 32 GB Mac), so it is not GPU memory there
+  if (ngram) printf("  PLE n-gram table %.2f GiB (in the weights above; left on the SSD when over RAM / 4: PLE_SSD)\n", ngram / G);
+  if (cfg.qwen4 && mtp) printf("  MTP head %.2f GiB (in the weights above; loaded only when it drafts: MTP=1)\n", mtp / G);
   printf("  start: run.sh start --model %s [--quant <row>] [--preset exact|fast]; a LOSSY row is never a preset default\n", dir.c_str());
   return 0;
 }
