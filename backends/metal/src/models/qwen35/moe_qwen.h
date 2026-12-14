@@ -35,6 +35,31 @@ inline bool Qwen35::moe2(const Layer& ly, int T) const {
 }
 
 inline void Qwen35::gqmm(Enc& e, const BufRef& A, const MoeW& W, const BufRef& C, int R) {
+  if (W.gt) {  // GGUF_NATIVE: kernels/moe/moe_gg.metal gg_gqmm (any GPU: fp32 simdgroup matrices)
+    if (W.N % 32 || W.K % 64) { fprintf(stderr, "GGUF_NATIVE: gathered GEMM needs N %% 32 == 0 and K %% 64 == 0\n"); exit(1); }
+    struct { int R, N, K, E, rb; } a{R, W.N, W.K, W.E, (int)W.rb};
+    char nm[24];
+    static const int nax_mode = knob::i(KN::GGUF_NATIVE_NAX);
+    if (!gg_tiles.buf) { fprintf(stderr, "GGUF_NATIVE: no tile list (the knob was off when the model was built)\n"); exit(1); }
+    const bool nax = g.nax && nax_mode && W.N % 64 == 0 && W.K % 128 == 0;
+    const int per = R / std::max(W.E, 1);  // mean rows an expert
+    const int tm = !nax ? 32 : nax_mode == 16 || nax_mode == 32 || nax_mode == 64 ? nax_mode : per >= 16 ? 64 : per >= 4 ? 32 : 16;
+    struct { int R, E, TM; } ta{R, W.E, tm};
+    e.k("gg_tiles").buf(0, moffs).buf(1, gg_tiles).args(2, ta);  // (expert, row tile) list, once per launch
+    e.threads(S3(1), S3(1));
+    if (nax) {  // kernels/moe/moe_gg_nax.metal: TM x 64 tiles on matmul2d (GGUF_NAX_TILE 1: TM x 128 on 8 simdgroups)
+      static const int wide_k = knob::i(KN::GGUF_NAX_TILE);
+      const bool wide = wide_k == 1 && W.N % 128 == 0 && W.K % 64 == 0;
+      snprintf(nm, sizeof nm, "gg_gqmm_nax_%u_m%d%s", W.gt, tm, wide ? "_n128" : "");
+      e.k(nm).buf(0, A).buf(1, W.wq).buf(4, gg_tiles).buf(5, C).args(6, a);
+      e.groups(S3(W.N / (wide ? 128 : 64), (R + tm - 1) / tm + std::min(W.E, R)), S3(wide ? 256 : 128));
+      return;
+    }
+    snprintf(nm, sizeof nm, "gg_gqmm_%u", W.gt);
+    e.k(nm).buf(0, A).buf(1, W.wq).buf(4, gg_tiles).buf(5, C).args(6, a);
+    e.groups(S3(W.N / 32, (R + 31) / 32 + std::min(W.E, R)), S3(128));
+    return;
+  }
   if (!g.nax) {  // M1-M4: the NAX gathered qmm is wrong there (src/ops/gather.h)
     gqmm_sg(g, e, A, W.wq, W.s, W.b, moffs, C, R, W.N, W.K, W.E, W.bits);
     return;
@@ -140,6 +165,18 @@ inline void Qwen35::encode_moe(Enc& e, const Layer& ly, int T) {
   const BufRef& dst = cfg.qwen4 ? blk_out : x;
   if (cfg.qwen4) hyper_pre(e, ly.mhc, T, true, xn);
   else rmsnorm_for(e, x, ly.post_norm, xn, T, H, ly.gate_up);
+  // GGUF_NATIVE: decode-sized steps on the native-block launches; larger steps take the sorted path below, whose gathered
+  // GEMM (gqmm) runs the native-block tile kernel
+  // (GGUF_NATIVE_ROWS, default 8: above it each unique expert's weights are read once by gg_gqmm(_nax); at 5-8 rows
+  // the sorted path's tiles are nearly empty, 2x slower than the decode launches on the M6, ggf-bench-iq4-m62-6)
+  static const int gg_rows = knob::i(KN::GGUF_NATIVE_ROWS), gg_urows = knob::i(KN::GGUF_NATIVE_UROWS);
+  if ((ly.egu.gt || ly.edown.gt) && T <= gg_rows) { encode_moe_gg(e, ly, T); return; }
+  // GGUF_NATIVE_UROWS (opt-in, default 0): mid-size steps read each unique expert once (encode_moe_ggu); measured slower
+  // than the sorted path's 16-row NAX tiles on both machines (ggf-bench-*-12)
+  if ((ly.egu.gt || ly.edown.gt) && T <= gg_urows && T * cfg.topk <= 1024 && cfg.experts <= 512 && moe_planu.buf) {
+    encode_moe_ggu(e, ly, T);
+    return;
+  }
   if (step_rinv && row_inv_moe == 1 && moe2(ly, 1)) { encode_moe_rinv(e, ly, T); return; }  // ROW_INV: strict row kernels
   const bool rsort = step_rinv && row_inv_moe == 2;  // ROW_INV_MOE=2: the sorted path at every row count
   if (!rsort && moe2(ly, T)) {  // four launches: router GEMV; routing plan; gate/up SwiGLU (routed and shared); down + combine
@@ -266,7 +303,7 @@ inline void Qwen35::encode_moe(Enc& e, const Layer& ly, int T) {
   // routed experts
   struct { int I; } ma{cfg.moe_inter};
   struct { int H, k, assign; } ca{H, k, cfg.qwen4};
-  if (R < moe_sort_min && !rsort) {  // a few rows: one GEMV per (token, expert) row
+  if (R < moe_sort_min && !rsort && !ly.egu.gt && !ly.edown.gt) {  // a few rows: one GEMV per (token, expert) row
     moe_mv(e, xn, ly.egu, egu_out, R, k, true, false);
     e.k("moe_silu_mul").buf(0, egu_out).buf(1, eact).args(2, ma);
     e.threads(S3(cfg.moe_inter, R), S3(256));
@@ -418,5 +455,104 @@ inline void Qwen35::encode_moe_rinv(Enc& e, const Layer& ly, int T) {
     if (dnb) e.groups(S3(H / dhb, n), S3(256));
     else e.groups(S3((H + 7) / 8, n), S3(256));
   }
+  lin.a8_ready = false;
+}
+
+// GGUF_NATIVE (gap-gguf lane, 12 Dec 2026): the four-launch MoE (router, plan, gate/up SwiGLU, down + combine) with the
+// routed experts in their stored GGUF blocks (kernels/moe/moe_gg.metal), for steps of <= 8 rows (encode_moe sends
+// larger steps to the sorted path and gg_gqmm). The loop takes chunks of <= 8 rows (what the plan and moe_act2 hold), so
+// it stays correct for any T. The shared expert and router are as the affine path loads them.
+inline void Qwen35::encode_moe_gg(Enc& e, const Layer& ly, int T) {
+  const int H = cfg.hidden, k = cfg.topk, I = cfg.moe_inter, N = ly.router.N;
+  if (!ly.egu.gt || !ly.edown.gt || ly.egu.K != H || ly.edown.K != I || ly.egu.N != 2 * I || ly.edown.N != H || H % 512 ||
+      I % 512 || k > 16 || cfg.experts > 512 || !moe_act2.buf || !moe_plan_buf.buf || (ly.gate_up.bits != 4 && ly.gate_up.bits != 8) ||
+      (ly.down.bits != 4 && ly.down.bits != 8) || (ly.router.bits != 16 && ly.router.bits != 8) || ly.router.E != 1) {
+    fprintf(stderr, "GGUF_NATIVE: this layer's MoE shapes have no native route (H %d, I %d, k %d, E %d)\n", H, I, k, cfg.experts);
+    exit(1);
+  }
+  const BufRef& dst = cfg.qwen4 ? blk_out : x;
+  const int xg = ly.gate_up.flipped ? (ly.gate_up.bits == 4 ? 8 : 0x80) : 0;
+  const int xd = ly.down.flipped ? (ly.down.bits == 4 ? 8 : 0x80) : 0;
+  char nm[40];
+  for (int r0 = 0; r0 < T; r0 += 8) {
+    const int n = std::min(8, T - r0);
+    const BufRef xr = xn.at((size_t)r0 * H * 2), dr = dst.at((size_t)r0 * H * 2), rl = rlog.at((size_t)r0 * N * 4);
+    const BufRef ri = ridx.at((size_t)r0 * k * 4), rwv = rw.at((size_t)r0 * k * 4), rs = rsg.at((size_t)r0 * 4);
+    struct { int N, K, T; } r1{N, H, n};
+    if (ly.router.bits == 8) {
+      const int rt = n <= 1 ? 1 : n <= 2 ? 2 : n <= 4 ? 4 : 8;
+      snprintf(nm, sizeof nm, "moe_router8_t%d", rt);
+      e.k(nm).buf(0, xr).buf(1, ly.router.wq).buf(2, ly.router.s).buf(3, ly.router.b).buf(4, rl).args(5, r1);
+      e.groups(S3((N + 7) / 8), S3(256));
+    } else {
+      e.k("moe_router16").buf(0, xr).buf(1, ly.router.wq).buf(2, rl).args(3, r1);
+      e.groups(S3((N + 3) / 4), S3(256));
+    }
+    struct { int E, k, stride, T, dedup; } pa{cfg.experts, k, N, n, moe_dedup};
+    e.k("moe_plan").buf(0, rl).buf(1, ri).buf(2, rwv).buf(3, rs).buf(4, moe_plan_buf).args(5, pa);
+    e.groups(S3(1), S3(256));
+    const int gt = n <= 1 ? 1 : n <= 2 ? 2 : n <= 4 ? 4 : 8;
+    struct { int k, I, K, xr, T, rb; } ga{k, I, H, xg, n, (int)ly.egu.rb};
+    // one row: RPS outputs per simdgroup (MOE_RPS, moe_gg_gu2r; byte-identical to moe_gg_gu, gguf_gg_test)
+    static const int rps = knob::i(KN::MOE_RPS);
+    const bool gur = n == 1 && (rps == 2 || rps == 4) && I % (8 * rps) == 0;
+    if (gur) snprintf(nm, sizeof nm, "moe_gg_gu2r_%u_%d_r%d", ly.egu.gt, ly.gate_up.bits, rps);
+    else snprintf(nm, sizeof nm, "moe_gg_gu_%u_%d_t%d", ly.egu.gt, ly.gate_up.bits, gt);
+    e.k(nm).buf(0, xr).buf(1, moe_plan_buf).buf(2, ly.egu.wq).buf(5, ly.gate_up.wq).buf(6, ly.gate_up.s).buf(7, ly.gate_up.b)
+        .buf(8, moe_act2).args(9, ga);
+    e.groups(S3(I / (8 * (gur ? rps : 1)), n * k + n), S3(256));
+    struct { int k, I, H, xr, assign, rb; } da{k, I, H, xd, cfg.qwen4, (int)ly.edown.rb};
+    // HB consecutive outputs of every slot per threadgroup (MOE_DN_HB 8 / 16, moe_gg_dnb; byte-identical to moe_gg_dn)
+    const int dhb = moe_dn_hb;
+    const bool dnb = (dhb == 8 || dhb == 16) && H % dhb == 0 && k + 1 <= 16;
+    if (dnb) snprintf(nm, sizeof nm, "moe_gg_dnb_%u_%d_h%d", ly.edown.gt, ly.down.bits, dhb);
+    else snprintf(nm, sizeof nm, "moe_gg_dn_%u_%d", ly.edown.gt, ly.down.bits);
+    e.k(nm).buf(0, moe_act2).buf(1, ri).buf(2, rwv).buf(3, rs).buf(4, ly.edown.wq).buf(7, ly.down.wq).buf(8, ly.down.s)
+        .buf(9, ly.down.b).buf(10, dr).args(11, da);
+    if (dnb) e.groups(S3(H / dhb, n), S3(256));
+    else e.groups(S3((H + 7) / 8, n), S3(256));
+  }
+  if (cfg.qwen4) hyper_inject(e, blk_out, T, moe_next);
+  lin.a8_ready = false;
+}
+
+// GGUF_NATIVE, mid-size steps (gap-gguf, 13 Dec): router (moe_router16, 8 rows a launch), xmoe_planu's unique-expert plan,
+// moe_gg_gu2u / moe_gg_dn2u (kernels/moe/moe_gg.metal: each unique routed expert's stored blocks read once for all the
+// rows that picked it), xmoe_combu's combine. quick64 16 agents ran 495 tok/s native against 640 requantised on the
+// sorted path's mostly empty NAX tiles (build 9, runs 1424 / 1421).
+inline void Qwen35::encode_moe_ggu(Enc& e, const Layer& ly, int T) {
+  const int H = cfg.hidden, k = cfg.topk, I = cfg.moe_inter, N = ly.router.N, NM = T * k;
+  if (!ly.egu.gt || !ly.edown.gt || ly.egu.K != H || ly.edown.K != I || H % 512 || I % 128 || ly.router.bits != 16 ||
+      (ly.gate_up.bits != 4 && ly.gate_up.bits != 8) || (ly.down.bits != 4 && ly.down.bits != 8) || H % 8) {
+    fprintf(stderr, "GGUF_NATIVE: this layer's MoE shapes have no unique-expert route\n");
+    exit(1);
+  }
+  const BufRef& dst = cfg.qwen4 ? blk_out : x;
+  const int xg = ly.gate_up.flipped ? (ly.gate_up.bits == 4 ? 8 : 0x80) : 0;
+  const int xd = ly.down.flipped ? (ly.down.bits == 4 ? 8 : 0x80) : 0;
+  for (int r0 = 0; r0 < T; r0 += 8) {  // router logits, 8 rows a launch (as the decode launches compute them)
+    const int n = std::min(8, T - r0);
+    struct { int N, K, T; } r1{N, H, n};
+    e.k("moe_router16").buf(0, xn.at((size_t)r0 * H * 2)).buf(1, ly.router.wq).buf(2, rlog.at((size_t)r0 * N * 4)).args(3, r1);
+    e.groups(S3((N + 3) / 4), S3(256));
+  }
+  struct { int E, k, stride, T, NM; } pu{cfg.experts, k, N, T, NM};
+  e.k("xmoe_planu").buf(0, rlog).buf(1, ridx).buf(2, rw).buf(3, rsg).buf(4, moe_planu).args(5, pu);
+  e.groups(S3(1), S3(1024));
+  char nm[40];
+  struct { int k, I, K, xr, T, NM, rb; } gu{k, I, H, xg, T, NM, (int)ly.egu.rb};
+  snprintf(nm, sizeof nm, "moe_gg_gu2u_%u_%d", ly.egu.gt, ly.gate_up.bits);
+  e.k(nm).buf(0, xn).buf(1, moe_planu).buf(2, ly.egu.wq).buf(5, ly.gate_up.wq).buf(6, ly.gate_up.s).buf(7, ly.gate_up.b)
+      .buf(8, moe_actu).args(9, gu);
+  e.groups(S3(I / 8, NM + 1), S3(256));
+  struct { int k, I, H, xr, T, NM, rb; } du{k, I, H, xd, T, NM, (int)ly.edown.rb};
+  snprintf(nm, sizeof nm, "moe_gg_dn2u_%u_%d_h8", ly.edown.gt, ly.down.bits);
+  e.k(nm).buf(0, moe_actu).buf(1, moe_planu).buf(2, ly.edown.wq).buf(5, ly.down.wq).buf(6, ly.down.s).buf(7, ly.down.b)
+      .buf(8, moe_doutu).args(9, du);
+  e.groups(S3(H / 8, NM + 1), S3(256));
+  struct { int k, H, assign; } cu{k, H, cfg.qwen4};
+  e.k("xmoe_combu").buf(0, moe_doutu).buf(1, rw).buf(2, rsg).buf(3, dst).args(4, cu);
+  e.threads(S3(H, T), S3(256));
+  if (cfg.qwen4) hyper_inject(e, blk_out, T, moe_next);
   lin.a8_ready = false;
 }

@@ -8,7 +8,25 @@
 struct MoeW {  // one stacked affine matrix [E, N, K]
   BufRef wq, s, b;
   int E = 0, N = 0, K = 0, bits = 0;
+  // GGUF_NATIVE: gt = the ggml block type of a native stack (0: MLX affine). wq then holds [E][N][rb] bytes as the
+  // file stores them (s / b unused, bits 0 so no affine route ever matches); kernels/moe/moe_gg.metal reads it.
+  uint32_t gt = 0;
+  size_t rb = 0;
 };
+
+// A GGUF_NATIVE expert stack (the canonical weights' source tensors, stacked along N per expert).
+inline MoeW load_moe_native(Gpu& g, const formats::GgufQwen4Source& src, const std::vector<std::string>& prefixes) {
+  std::vector<std::string> canon;
+  for (auto& p : prefixes) canon.push_back(p + ".weight");
+  const auto st = src.native_stack(canon);
+  MoeW m;
+  m.E = st.E, m.N = st.N, m.K = st.K, m.bits = 0, m.gt = st.type, m.rb = st.rb;
+  const size_t n = src.native_bytes(st);
+  m.wq = g.alloc(n);
+  src.native_read(st, m.wq.ptr<uint8_t>(), n);
+  m.s = m.b = m.wq;
+  return m;
+}
 
 // Stack tensors that share E and K along N per expert: out[e] = [t0[e]; t1[e]; ...]. 2-D tensors count as E = 1.
 inline MoeW load_moe(Gpu& g, const Checkpoint& ck, const std::vector<std::string>& prefixes) {

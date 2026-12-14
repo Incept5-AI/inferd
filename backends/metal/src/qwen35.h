@@ -473,12 +473,16 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
         ogq_cnt = g.alloc(16);
         ogq_rmap = g.alloc(R * 4);
       }
+      if (knob::i(KN::GGUF_NATIVE)) gg_tiles = g.alloc((R / 16 + cfg.experts + 2) * 16);  // gg_tiles' list (16-row tiles at the smallest)
       if (cfg.topk <= 16) moe_act2 = g.alloc((size_t)8 * (cfg.topk + 1) * cfg.moe_inter * 2);
       // MOE_STATS=1: one plan per layer, so the unique-expert count of every layer's step can be read back (moe_uniq)
       moe_stats = knob::i(KN::MOE_STATS);
       if (cfg.topk <= 16) moe_plan_buf = g.alloc((size_t)(1 + 8 * cfg.topk * 9) * 4 * (moe_stats ? cfg.layers + 1 : 1));
-      if (row_inv && cfg.topk <= 16) {  // ROW_INV unique-expert path (moe_qwen.h encode_moe_rinv), steps of 2..row_inv_rows rows
-        const size_t R1 = (size_t)row_inv_rows, NM = R1 * cfg.topk;
+      // ROW_INV unique-expert path (moe_qwen.h encode_moe_rinv), steps of 2..row_inv_rows rows; GGUF_NATIVE's
+      // unique-expert launches (encode_moe_ggu) share these buffers, sized for the larger of the two
+      const int gg_ur = knob::i(KN::GGUF_NATIVE) ? knob::i(KN::GGUF_NATIVE_UROWS) : 0;
+      if ((row_inv || gg_ur) && cfg.topk <= 16) {
+        const size_t R1 = (size_t)std::max(row_inv ? row_inv_rows : 0, gg_ur), NM = R1 * cfg.topk;
         moe_planu = g.alloc((2 + 3 * NM) * 4);
         moe_actu = g.alloc(R1 * (cfg.topk + 1) * cfg.moe_inter * 2);
         moe_doutu = g.alloc(R1 * (cfg.topk + 1) * H * 2);
@@ -1020,6 +1024,8 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   // row's arithmetic is the same whatever T, so a verify block's rows compute what single-row decode computes.
   bool moe2(const Layer& ly, int T) const;
   void encode_moe_rinv(Enc& e, const Layer& ly, int T);  // ROW_INV MoE (moe_qwen.h)
+  void encode_moe_gg(Enc& e, const Layer& ly, int T);    // GGUF_NATIVE MoE: native-block experts (moe_qwen.h)
+  void encode_moe_ggu(Enc& e, const Layer& ly, int T);   // GGUF_NATIVE MoE, mid-size steps: unique-expert launches
   int moe_sort_min = knob::i(KN::MOE_SORT_MIN);  // routed rows from which to sort (fewer: per-row GEMV, faster to ~8 tokens)
   void gqmm(Enc& e, const BufRef& A, const MoeW& W, const BufRef& C, int R);
   // QA8G (2026-11-05): the 35B-A3B's routed experts on int8 activations (one scale per row per 64-group, as QA8) x the
@@ -1031,6 +1037,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   // MOE_OGQ default: 2 on every MoE target of this path (Flash-Next: main's approval 26 Nov; Qwen3.6-35B-A3B:
   // ogq-all 26 Nov, identical bits in every byte leg); dense models never reach the routed experts.
   int ogq_default() const { return cfg.experts > 0 ? 2 : 0; }
+  BufRef gg_tiles;  // GGUF_NATIVE: the gathered GEMMs' tile list (kernels/moe/moe_gg.metal gg_tiles)
   BufRef ogq_tiles[2], ogq_cnt, ogq_rmap;  // MOE_OGQ: tile lists (gate/up, down), their counts, sorted row -> token row
   void ogq(Enc& e, const BufRef& A, const MoeW& W, const BufRef& C, int R, int T, int which, int epi);
   bool ogq_ok(const Layer& ly) const;
