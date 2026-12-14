@@ -155,6 +155,25 @@ inline void Qwen35::encode_ple(Enc& e, const Layer& ly, int T, int S) {
   // Verify steps keep speculative sequences' conv history and tape the conv inputs; ple_conv_replay advances the
   // history over the committed rows once acceptance is known (like gdn_conv / gdn_conv_replay).
   struct { int C, K, D, verify, ms; } pc{HH, 4, 3, verify && ple_tape.buf ? 1 : 0, ms_dst >= 0 || ms_n > 0 ? 1 : 0};  // ms: MID_SNAP
+  // PLE_CONV_PF (gap-prefill): steps of >= that many rows run the conv one thread per (channel, row) (ple_pf.metal: the
+  // same expressions, the same bits), then the MID_SNAP history and the slots' histories (read the old ones first)
+  static const int ple_pf = knob::i(KN::PLE_CONV_PF);
+  if (ple_pf > 0 && T >= ple_pf) {
+    e.k("ple_conv_pf").buf(0, hnorm).buf(1, ple_gv).buf(2, ly.ple_conv).buf(3, ple_state).buf(4, hx).buf(5, io.slot)
+        .buf(6, io.seq_start).buf(7, io.tseq).args(8, pc).buf(9, pc.verify ? ple_tape : hnorm);
+    e.threads(S3(HH, T), S3(256));
+    struct { int C, K, D, verify, mode; } ps{HH, 4, 3, pc.verify, 1};
+    if (pc.ms) {
+      e.k("ple_conv_pf_state").buf(0, hnorm).buf(3, ple_state).buf(5, io.slot).buf(6, io.seq_start).buf(7, io.seq_len)
+          .args(8, ps).buf(10, io.spec).buf(11, ms_n > 0 ? ms2_at(0) : ms_tab);
+      e.threads(S3(HH, S), S3(256));
+    }
+    ps.mode = 0;
+    e.k("ple_conv_pf_state").buf(0, hnorm).buf(3, ple_state).buf(5, io.slot).buf(6, io.seq_start).buf(7, io.seq_len)
+        .args(8, ps).buf(10, io.spec).buf(11, ms_n > 0 ? ms2_at(0) : ms_tab);
+    e.threads(S3(HH, S), S3(256));
+    return;
+  }
   e.k("ple_conv").buf(0, hnorm).buf(1, ple_gv).buf(2, ly.ple_conv).buf(3, ple_state).buf(4, hx).buf(5, io.slot)
       .buf(6, io.seq_start).buf(7, io.seq_len).args(8, pc).buf(9, pc.verify ? ple_tape : hnorm).buf(10, io.spec)
       .buf(11, ms_n > 0 ? ms2_at(0) : ms_tab);

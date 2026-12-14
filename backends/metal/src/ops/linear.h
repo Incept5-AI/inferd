@@ -354,12 +354,15 @@ struct LinearOps : route::RoutePolicy {
     }
     const BufRef& out = mode == 1 ? tmp : C;
     int zero = 0;
-    e.k(pso(5, {W.bits, bm, W.N % 64 == 0, W.flipped}, [&] {
-      snprintf(name, sizeof name, "mlx_qmm_b%d_bm%d_al%s", W.bits, bm, W.N % 64 == 0 ? "true" : "false");
+    const int big = bm == 64 ? qmm_big(M, W.bits) : 0;  // QMM_BM128
+    if (big) bm = 128;
+    e.k(pso(5, {W.bits, bm + big, W.N % 64 == 0, W.flipped}, [&] {
+      if (big) snprintf(name, sizeof name, "mlx_qmm_b%d_bm128_w%d_al%s", W.bits, big == 1 ? 4 : 2, W.N % 64 == 0 ? "true" : "false");
+      else snprintf(name, sizeof name, "mlx_qmm_b%d_bm%d_al%s", W.bits, bm, W.N % 64 == 0 ? "true" : "false");
       return fc(name, {{40, W.flipped}});
     })).buf(0, W.wq).buf(1, W.s).buf(2, W.b).buf(3, A).buf(4, out).args(5, W.K).args(6, W.N).args(7, M);
     e.args(8, zero).args(11, W.ldk);  // patched: activation / weight row lengths (0 = K)
-    e.groups(S3((W.N + 63) / 64, (M + bm - 1) / bm), S3(bm == 16 ? 64 : 128));
+    e.groups(S3((W.N + 63) / 64, (M + bm - 1) / bm), S3(bm == 16 ? 64 : big == 1 ? 256 : 128));
     if (mode == 1) {
       ActArgs aa{W.N};
       e.k("add_inplace").buf(0, C).buf(1, tmp).args(2, aa);
@@ -369,6 +372,12 @@ struct LinearOps : route::RoutePolicy {
   // NAX qmm row tile by M: 16 (QMM_BM16, 2 simdgroups: same bits as the 32-row tile's rows 0..15), 32, 64.
   const bool qmm_bm16 = knob::on(KN::QMM_BM16);
   int qmm_bm(int M) const { return M <= 16 && qmm_bm16 ? 16 : M <= 32 ? 32 : 64; }
+  // QMM_BM128 (gap-prefill): 128-row tiles at M >= QMM_BM128_MIN (1: 8 simdgroups, 2: 4 simdgroups); read per call so
+  // decode_test's BENCH_VARIANTS can switch it on one load
+  int qmm_big(int M, int bits) const {
+    const int v = knob::i(KN::QMM_BM128);
+    return v >= 1 && v <= 2 && (bits == 4 || bits == 8) && M >= knob::i(KN::QMM_BM128_MIN) ? v : 0;
+  }
 
   // The routing's view of a linear (route.h).
   static route::Shape shape(const QLinear& W) {

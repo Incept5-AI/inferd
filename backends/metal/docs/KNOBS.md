@@ -100,7 +100,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `FN_ROUTER_BF16` | bit-changing | flash-next | 0 | 0 | 0 | 1 | Flash-Next prefill (>= FN_ROUTER_GEMM rows): bf16 router logits (the bf16 GEMM) instead of fp32 (split-K GEMM, fp32 out, as decode); on in `legacy` |
 | `DS_CLASS` | bit-changing | deepseek | 1 | 1 | 1 | 1 | DeepSeek server (IDEAS #76): no mixed steps. A step holds either every decode row or ONE request's prompt chunk (requests take turns), cut where it is cut when the request is alone, so a reply does not depend on who else is being served; 0 = decode rows and prompt chunks share a step (the old rule: ... |
 | `DS_CLASS_PACK` | bit-changing | deepseek | 1 | 1 | 1 | 1 | DeepSeek server with DS_CLASS: a prompt-chunk step also takes other prefilling requests' chunks, in turn order, each cut as when its request is alone, each > max(32, DS_GATHER_ROWS) = 64 rows (alone, a chunk of <= 64 rows runs the routed experts on the gather GEMVs; packed it would run the expert GE... |
-| `FN_GDN_PIPE` | bit-changing | flash-next | 0 | 0 | 0 | 0 | Flash-Next prefill (FN_GDN_PF steps): the Gated DeltaNet recurrence on oMLX 0.8.2's software-pipelined blocked-sequential kernel (kernels/model/gdn_pipe.metal: 8 lanes per value row, 12-token blocks). Same per-step fp32 math as gdn_step_r, another summation order of the two dots: output bits differ ... |
+| `FN_GDN_PIPE` | bit-changing | flash-next | 0* | 0* | 0* | 0* | Flash-Next prefill (FN_GDN_PF steps): the Gated DeltaNet recurrence on oMLX 0.8.2's software-pipelined blocked-sequential kernel (kernels/model/gdn_pipe.metal: 8 lanes per value row, 12-token blocks). Same per-step fp32 math as gdn_step_r, another summation order of the two dots: output bits differ ... |
 | `ROW_INV` | bit-changing | all | -1* | -1* | -1* | -1* | exact drafted == plain on MoE + drafter targets: every decode / verify row of a step of <= ROW_INV_ROWS rows computes what it computes alone. Attention rows on the one-row kernel (attn_gqa_row) with fixed ATTN_SPLIT_LEN-key splits from position 0 (a row's splits depend on its own position only); den... |
 | `ROW_INV_ROWS` | bit-changing | all | 64 | 64 | 64 | 64 | ROW_INV: the most rows a step may have to keep the row-invariant routes (larger steps, i.e. prefill chunks, take the prefill kernels) |
 | `ROW_INV_MOE` | bit-changing | all | 2 | 2 | 2 | 2 | ROW_INV MoE route: 1 = the strict four-launch kernels (kernels/moe/moe_x.metal: one row on the fold, 2..64 rows on the unique-expert path); 2 = the sorted tensor-unit path (moe_sort + omg_gqmm, router per-row GEMV, shared experts tile-major on wxa16t) for every ROW_INV step, one row included |
@@ -115,7 +115,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `X1_PICK` | bit-changing | all | 0 | 0 | 0 | 0 | StepPipeline (refactor X1, stage 2): a greedy row without a grammar or logit processing takes its token from the GPU's pick ring (row_pick: the host argmax's rule, lowest index on ties) instead of a host argmax over the logits, and a lone decode row's token is fed from the previous step's pick on th... |
 | `X1_LOOK` | bit-changing | all | 0 | 0 | 0 | 0 | StepPipeline (refactor X1, stage 3; needs X1_PICK=1 and no drafter): while every running request decodes greedily with no grammar, logit processing or logprobs and nothing waits, step n+1 (tokens fed from step n's picks on the GPU) is recorded and submitted before step n's picks are read. Drains (wa... |
 
-## perf (233)
+## perf (238)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -162,6 +162,8 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `ELASTIC_GROW_MS` | bit-changing? | all | 100 | 100 | 100 | 100 | elastic KV: after a refused grow, the ledger is not asked again for this long |
 | `ELASTIC_SHRINK_PER_STEP` | bit-changing? | all | 4 | 4 | 4 | 4 | elastic KV: extents given back per tick (bounds the pause) |
 | `MOE_OGQ8` | bit-changing? | qwen moe, flash-next | 1 | 1 | 1 | 1 | Qwen MoE: 8-bit routed experts on the sorted gathered qmm (omg_gqmm _b8; MOE_OGQ) instead of the MLX gathered qmm. Default: on for Qwen4 (logits md5 identical; 64 x 16k +5.7%), off for other MoE models unless set to 1. 0 = the MLX kernel |
+| `PLE_CONV_PF` | bit-changing? | all | 16 | 16 | 16 | 16 | Qwen4 PLE conv for steps of >= this many rows on ple_conv_pf (kernels/model/ple_pf.metal: one thread per channel and row instead of one per channel walking the rows; the same expressions, the same bits; gap-prefill 12 Dec). 0 = ple_conv for every step |
+| `MOE_OGQ_MIX` | bit-changing? | qwen moe, flash-next | 0 | 0 | 0 | 0 | OFF (wrong replies, gap-prefill 12 Dec): Qwen4 MoE prefill on omg_gqmm for layers whose routed gate/up and down differ in width (GGUF imports such as UD-Q4_K_M: 4-bit gate/up, 8-bit down in 32 of 40 layers), each projection at its own width, instead of moe_gather + MLX's gathered qmm. With it on, se... |
 | `QMM_SPLITK_MAX` | bit-changing? | all | 16 | 16 | 16 | 16 | qmm split-K: at most this many K splits (16 = the default rule; 1 = no split-K: the plain qmm). Bit-changing: the sum order differs |
 | `CB_SPLIT` | bit-changing? | all | 0* | 0* | 0* | 0* | layers per command buffer (0 = one buffer per step) [default: 16 in inferd, 0 in the test tools] |
 | `W4A8_MAX` | bit-changing? | all | 256* | 256* | 256* | 256* | rows from which multi-row GEMMs leave W4A8 for MLX qmm / QA8 [default: 256; no-NAX: SG_MIN (or unlimited)] |
@@ -173,6 +175,8 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `QA8_TILE` | bit-changing? | all | -1 | -1 | -1 | -1 | QA8 tile (index into kQa8Tiles; -1 per machine) |
 | `QA8_RF` | bit-changing? | all | -1 | -1 | -1 | -1 | QA8 rasterisation: 1 row tiles fastest, 0 columns, -1 auto |
 | `PF8_MIN` | bit-changing? | all | 512 | 512 | 512 | 512 | PF8 from this many rows |
+| `QMM_BM128` | bit-changing? | all | 0 | 0 | 0 | 0 | NAX qmm (4-/8-bit, mlx_qmm_b*) with 128-row tiles for steps of >= QMM_BM128_MIN rows: 1 = 8 simdgroups of the 64-row tile's 32 x 32 sub-tile (256 threads), 2 = 4 simdgroups of 64 x 32. One dequantized weight tile serves twice the rows; each output keeps the 64-row tile's fragments and K order (same ... |
+| `QMM_BM128_MIN` | bit-changing? | all | 1024 | 1024 | 1024 | 1024 | QMM_BM128: the fewest rows a step needs for the 128-row tile |
 | `QMM_BM16` | same-bits | all | 1 | 1 | 1 | 1 | NAX qmm / split-K with a 16-row tile (2 simdgroups) for M <= 16: the 32-row tile's second half only multiplied padding; same per-simdgroup work, same bits |
 | `WXA16_MIN` | bit-changing? | qwen dense | 0* | 0* | 0* | 0* | rows from which bf16-activation GEMMs on the neural accelerators (wxa16) take 4/8-bit linears on NAX GPUs (exact: fp32 accumulation, no weight copy); 1 = the decode row too, so verify rows get the decode row's bits; 0 off [default: 0 (opt-in until gated)] |
 | `WXA16_MAX` | bit-changing? | qwen dense | 16 | 16 | 16 | 16 | most rows wxa16 takes (its tile is 16 rows) |
@@ -225,6 +229,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `MOE_V2` | bit-changing? | qwen moe, flash-next | 0* | 0* | 0* | 0* | MoE v2 kernels up to this many rows [default: 4 for Flash-Next, else 8] |
 | `MOE_ROUTER_GEMM` | bit-changing? | qwen moe, flash-next | 64 | 64 | 64 | 64 | 35B-A3B router as a GEMM from this many rows (0 off) |
 | `MOE_QA8_MIN` | bit-changing? | qwen moe, flash-next | 9 | 9 | 9 | 9 | QA8G from this many rows |
+| `FN_GDN_PIPE_MIN` | bit-changing? | flash-next | 128 | 128 | 128 | 128 | FN_GDN_PIPE=2: the fewest rows a step needs for its GDN recurrence to take gdn_pipe (Qwen4-35B-A3B, M5 Ultra: gdn_pipe 0.6% slower at 32 rows, even at 64, 1.3% faster at 128, 2.9% at 256) |
 | `MOE_OGQ` | same-bits | qwen moe, flash-next | 0 | 0 | 0 | 0 | default 2 on Flash-Next (26 Nov, identical bits) and, from ogq-all (26 Nov, identical bits in every byte leg), on Qwen3.6-35B-A3B and Inkling 2 Mini (NVFP4 layers); 0 on DeepSeek V4.1 Flash (MXFP4, opt-in). MoE prefill (sorted rows, NAX GPUs, affine 4-bit g64 experts): oMLX 0.8.2's sorted gathered q... |
 | `MOE_QA8_WM` | bit-changing? | qwen moe, flash-next | 1 | 1 | 1 | 1 | QA8G tile WM |
 | `MOE_QA8_WN` | bit-changing? | qwen moe, flash-next | 2 | 2 | 2 | 2 | QA8G tile WN |
