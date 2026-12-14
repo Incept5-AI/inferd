@@ -383,6 +383,9 @@ struct Scheduler {
   int copy_k = (int)knob::strict(KN::COPY_K);
   int copy_check = knob::i(KN::COPY_CHECK);
   int copy_trust = knob::i(KN::COPY_TRUST);  // match length to use without d1
+  // COPY_DF (DFlash2, greedy; gap-spec 12 Dec): a copy chain of exactly the block's L - 1 drafts replaces the drafter's
+  // chain when its n-gram match is at least copy_df tokens long. Same rows as the chain, so the step's shape is unchanged.
+  int copy_df = knob::i(KN::COPY_DF);
   uint64_t stat_copy_cycles = 0, stat_copy_committed = 0;
   CopyPolicy copy_pol;  // COPY_DRAFT=1: adaptive chain length (tokens per ms); COPY_DRAFT=2: always the longest chain
   // COPY_SAMPLED: sampled sequences choose their chains from their own table. A sampled verify accepts a draft with
@@ -2752,6 +2755,20 @@ struct Scheduler {
         if (!use) r.cdraft.clear();
       }
     }
+    if (d && copy_df > 0 && L > 2) {  // COPY_DF: DFlash2 context-copy chains (same rows as the chain they replace)
+      static const int ng = knob::i(KN::COPY_NG);
+      for (auto& r : running) {
+        if (!r.decoding() || !r.spec_ok || r.req.temperature > 0 || r.req.grammar || r.req.proc.logprobs >= 0 || tree_for(r)) continue;
+        r.copy.ng = ng;
+        int match = 0;
+        const int n = r.copy.propose(r.tokens, r.computed, L - 1, r.cdraft, match);
+        // and only while the copy chain's learnt acceptance at this match length (CopyPolicy buckets, from earlier copy
+        // cycles) beats the drafter's recent tokens per cycle at the same rows (quick64, 12 Dec: copy cycles committed
+        // 4.0-4.5 tokens against the chain's ~4.2, so a fixed match rule alone was a coin toss on agent turns)
+        if (n < L - 1 || match < copy_df || copy_pol.choose(match, L - 1, L) <= 0) r.cdraft.clear();
+        r.cmatch = match;
+      }
+    }
     auto rows_for = [&](const Seq& s) {
       int r = tree_for(s) ? tree_nodes : s.spec_ok ? (s.cdraft.empty() ? L + s.fill : 1 + (int)s.cdraft.size()) : 1;
       // land on the next decode snapshot boundary (a tree commits up to kMaxBlock tokens: a chain of `need` rows then)
@@ -2786,7 +2803,7 @@ struct Scheduler {
       std::vector<Seq*> el;
       if (spare > 0)
         for (auto& r : running)
-          if (r.spec_ok && rows_for(r) == L) el.push_back(&r);
+          if (r.spec_ok && rows_for(r) == L && r.cdraft.empty()) el.push_back(&r);
       if (spec_fill_prio) std::stable_sort(el.begin(), el.end(), [](const Seq* a, const Seq* b) { return a->acc > b->acc; });
       for (bool any = true; any && spare > 0;) {
         any = false;
@@ -3061,6 +3078,7 @@ struct Scheduler {
         Seq& s = running[who[j]];
         ctx.insert(ctx.end(), s.pend.begin(), s.pend.end());
         s.pend.clear();
+        if (work[j].spec && !s.cdraft.empty()) continue;  // COPY_DF: the copy chain is already in the verify rows
         if (work[j].spec) dblk[j] = (int)blocks.size();
         if (work[j].spec)  // the last field: rows to draft (SPEC_FILL sequences verify more than L)
           blocks.push_back({s.slot, s.computed, s.tokens[s.computed], step_host.seq_row0[j], work[j].tree, work[j].n,
@@ -3336,17 +3354,20 @@ struct Scheduler {
             memset(adm_hist, 0, sizeof adm_hist);
           }
         }
+        const bool dcopy = d && !s.cdraft.empty();  // COPY_DF: not a drafter cycle (tuner, acceptance EMA)
         if (!s.cdraft.empty()) {
           stat_copy_cycles++;
           stat_copy_committed += c;
           (s.req.temperature > 0 ? copy_pol_s : copy_pol).copy_done(s.cmatch, (int)s.cdraft.size(), c);
           s.cdraft.clear();
+        } else if (d && copy_df > 0 && counts[j] == L && !work[j].tree && s.req.temperature <= 0) {
+          copy_pol.mtp_done(c);  // COPY_DF: the drafter chain's tokens per cycle, the baseline copy chains must beat
         } else if (mtp && counts[j] == L) {
           copy_pol.mtp_done(c);  // every sequence, as before COPY_SAMPLED: the greedy table's MTP baseline is unchanged
           if (s.req.temperature > 0) copy_pol_s.mtp_done(c);
         }
-        if (counts[j] > 1 && !work[j].tree) tuner.accepted(counts[j], c);
-        if (counts[j] > 1 && !work[j].tree) s.acc += ((float)c / counts[j] - s.acc) / 16;
+        if (counts[j] > 1 && !work[j].tree && !dcopy) tuner.accepted(counts[j], c);
+        if (counts[j] > 1 && !work[j].tree && !dcopy) s.acc += ((float)c / counts[j] - s.acc) / 16;
         if (s.fill > 0 && counts[j] == L + s.fill) {
           stat_fill_cycles++;
           stat_fill_rows += s.fill;

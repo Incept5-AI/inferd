@@ -22,7 +22,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `FN_ATTN_P16` | 0 | 0 | 1 | 0 | bit-changing | flash-next | Flash-Next attn_fn (decode / verify rows, QSA tiles): bf16 P instead of the hi/lo split (PPrec HiLo, the exact default since 22 Nov); on in `legacy` |
 | `FN_ROUTER_BF16` | 0 | 0 | 1 | 0 | bit-changing | flash-next | Flash-Next prefill (>= FN_ROUTER_GEMM rows): bf16 router logits (the bf16 GEMM) instead of fp32 (split-K GEMM, fp32 out, as decode); on in `legacy` |
 
-## correctness (88)
+## correctness (89)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -75,6 +75,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `DRAFT_BITS` | bit-changing | qwen dense (dflash2) | 4 | 4 | 4 | 4 | drafter linears' bits (4 or 8) |
 | `DRAFT_VOCAB` | bit-changing | qwen dense (dflash2) | 0* | 0* | 0* | 0* | drafter head restricted to the first N vocabulary rows (0 off) [default: 98304 for the 248320-token Qwen vocabulary (22 Nov), else 0] |
 | `COPY_DRAFT` | bit-changing | qwen dense (dflash2) | 1 | 1 | 1 | 1 | context-copy drafts |
+| `COPY_DF` | bit-changing | qwen dense (dflash2) | 16* | 16* | 16* | 16* | DFlash2: verify a context-copy chain (n-gram COPY_NG) in place of the drafter's chain, in the same rows, when the sequence's last COPY_DF tokens also occurred earlier and the copy fills the block and copy cycles at that match length have committed more than the drafter's recent chains (CopyPolicy) (... |
 | `DS_A8` | bit-changing | deepseek | 0 | 0 | 0 | 0 | OPT-IN, DeepSeek V4.1: int8-activation expert GEMMs from this many rows (0 off; measured at 256). Cost: KL level with exact on the 7-position P0 set (9.3e-4 vs 9.9e-4 mean, one prompt); gain: served prefill +11-13% (with DS_A8D) |
 | `DS_A8D` | bit-changing | deepseek | 0 | 0 | 0 | 0 | OPT-IN, DeepSeek V4.1: int8 activations for the down projection too, from this many rows (measured at 256 with DS_A8) |
 | `DS_CED` | bit-changing | deepseek | 0 | 0 | 0 | 0 | DeepSeek V4.1: compressed-cache prefill (CED; never cacheable). A separate named option: not in `fast` |
