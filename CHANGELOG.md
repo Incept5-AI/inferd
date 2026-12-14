@@ -13,18 +13,54 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 
 ## [Unreleased]
 
-### Breaking
+## [0.7.6] - 2026-12-14
+
+Faster Qwen4-35B-A3B on the Mac: a drafter chosen per machine, faster prompt reading and decode steps, and prompt-copy
+drafts; two opt-in research features (native GGUF expert kernels, the looped Flash-Next adapter).
+
+**A patch release that changes replies.** The policy above says a patch release changes a default only to stop wrong
+output or where every reply stays byte-identical. 0.7.6 breaks that rule on purpose (the maintainers chose the patch
+number): four of its new defaults change the replies of a Qwen4-35B-A3B start on the Mac. Each is a reorder of the same
+computation or a change of which drafted tokens are verified, not a lower precision, and each passed our gate for a
+reply-changing default: many-position KL against the bf16 model no worse than 0.7.5's (8-bit and bf16 KV), served
+reference replies re-taken, and drafted against plain decoding with no new divergence. They are listed under
+**Changed**, each with how to turn it off. The three engine changes apply to Qwen4-35B-A3B only; prompt-copy drafts
+apply to any start with a DFlash2 drafter. In our byte comparisons against 0.7.5, Qwen3.8-27B and Qwen3.8-Flash-Next
+are unchanged, and so is a Qwen4-35B-A3B start with the changes turned off. The DGX Spark engine is unchanged.
+
+### Changed
 - Mac, Qwen4-35B-A3B: **the drafter is now chosen per machine.** A start with no `--draft`, `DRAFT`, `MTP` or
   `DRAFT_CHOICE` takes the drafter measured fastest for its chip class (Mac Studio M5 Ultra, M5 / M6 Pro and Max, 32 GB
   Macs with GPU neural accelerators such as the Mac mini M6, and M1-M4) and its `--agents` band, from a table in `run.sh`
   (`Q4_DRAFT_TABLE`; docs/RUN.md "Choosing a drafter for Qwen4"): mostly a DFlash2 drafter from 2 agents up, where
-  0.7.5's default MTP head stops drafting and ran below no drafter at all at 16-64 agents. A drafter that is not on disk
-  at its pinned revision, or that the memory guard refuses, falls back to the next one measured; nothing is downloaded.
-  `run.sh: drafter:` names the choice and the reason, and `DRAFT_REASON` carries it to `--print-config`. Drafting is
-  verified on the target, but on Qwen4 drafted replies can differ from plain decoding at near-ties (0.7.3 notes), so
-  replies can change where the default drafter changed: a minor-release change. To keep 0.7.5's choice:
-  `DRAFT_CHOICE=mtp` (or `MTP=1`). Measured in results `gap-draft-2026-12-12` (quick64 and ctxbench, exact, two
-  interleaved runs a cell, wall power logged).
+  0.7.5's default MTP head stops drafting and ran below no drafter at all at 16-64 agents. Measured (quick64, exact,
+  two interleaved runs a cell): Mac Studio 16 agents 691 -> 1,483 tok/s, 64 agents 1,423 -> 2,370; M5 Pro mini 16
+  agents 298 -> 493; M6 mini 2 agents 77 -> 134; one agent unchanged. A drafter that is not on disk at its pinned
+  revision, or that the memory guard refuses, falls back to the next one measured; nothing is downloaded.
+  `run.sh: drafter:` names the choice and the reason, and `DRAFT_REASON` carries it to `--print-config`. **Replies:**
+  drafting is verified on the target, but on Qwen4 drafted replies can differ from plain decoding at near-ties (0.7.3
+  notes), so replies can change where the default drafter changed. To keep 0.7.5's choice: `DRAFT_CHOICE=mtp` (or
+  `MTP=1`).
+- Mac, Qwen4-35B-A3B, **prompt reading 16-25% faster** on GPUs with neural accelerators (M5 and later): the sparse
+  attention of prompt rows runs on the tensor units (`QSA_IX=2`, Qwen4's 8 query heads a KV head; `qsa_nx_g8`) and the
+  Gated DeltaNet recurrence of prompt chunks on the pipelined kernel (`FN_GDN_PIPE=2`). Both from pull request #44 by
+  Helder Feixas (@hfeixas), commits for issues #42 and #43, picked with his authorship; the rest of #44 is not in
+  0.7.6. Served prompt reading on a Mac Studio M5 Ultra (UD-Q4_K_M, code, 4k / 16k / 32k): 8,500 / 8,016 / 7,780 ->
+  10,013 / 9,967 / 9,700 tok/s; M5 Pro mini +16% / +24% / +21%. **Replies:** a reorder of the same sums, so bits
+  differ after prompts of 2k tokens and more. To turn it off: `QSA_IX=0 FN_GDN_PIPE=0`.
+- Mac, Qwen4-35B-A3B, **cheaper decode and verify steps**: decode rows take the four-launch MoE also on 8-bit experts
+  (`MOE2_E8=1`; a GGUF's Q5_K / Q6_K experts load as 8-bit), and on GPUs of 40 cores or more (M5 Ultra) the 8-row verify
+  block takes the four-launch MoE and the two-launch hyper-connection (`MOE_V2=8`, `HC_V2=8`). Mac Studio M5 Ultra:
+  decode step 8.7 -> 7.2 ms, 8-row verify step 15.9 -> 15.3 ms; single-user served decode +5-8% on code. Not under
+  `legacy`. **Replies:** a reorder, bits differ. To turn it off: `MOE2_E8=0 MOE_V2=4 HC_V2=4`.
+- Mac, **prompt-copy drafts for DFlash2 drafters** (`COPY_DF=16`): when the text being written repeats a stretch of the
+  context at least 16 tokens long, and copies have recently been accepted better than the drafter's own chains, the
+  verify rows take the copied tokens instead of the drafter's (same rows, same step). Greedy requests without a grammar
+  or logprobs only. Measured (Mac Studio, quick64, Qwen4 UD-Q4_K_M + Inco DFlash2): 4 agents +13%; 1, 16 and 64 agents
+  level within run-to-run noise. **Replies:** verification is exact, but on Qwen4 drafted replies can differ from plain
+  decoding at near-ties, so different drafts can change a reply. To turn it off: `COPY_DF=0`.
+- Mac, Qwen4-35B-A3B prompt reading: the PLE short convolution of prompt-sized steps runs one thread per channel and row
+  (`PLE_CONV_PF=16`). Same bits (byte-compared on three Macs), about 1% faster.
 
 ### Added
 - Mac, a config file for `run.sh start`: `${INFERD_CONFIG:-~/.config/inferd/config}`, one `NAME=value` knob a line
@@ -37,10 +73,35 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 - Mac, `run.sh start ... --print-config`: loads the model as that start would and prints every knob as the engine
   resolved it (including the drafter choice and why), then exits; no front end.
 - `run.sh plan` / `build/load_plan` print the size of Qwen4's PLE n-gram table.
+- Mac, **`GGUF_NATIVE=1` (opt-in, default off): Qwen4-35B-A3B GGUF experts in their own blocks.** The routed experts of
+  a Qwen4-35B-A3B GGUF (Q4_K, Q5_K, Q6_K, Q8_0, IQ4_XS) are kept as stored and run on native block kernels, instead of
+  being dequantised and re-quantised to 4- or 8-bit at load. Closer to the bf16 model: many-position KL against bf16
+  -26% on UD-Q4_K_M and -34% on UD-IQ4_XS, top-1 +1.3 / +1.6 points. Decode is up to 12% faster on a Mac Studio, and
+  the smaller expert footprint lets a 32 GB Mac mini M6 start 16 exact agents or the MTP drafter where the requantised
+  load cannot. **Not a default yet:** prompt reading is 15-30% slower (its gathered GEMM for steps over 8 rows), and
+  quick64 at 16-64 agents on a Mac Studio 8-13% slower. Off, every load is byte-identical to 0.7.5's.
+- Mac, **`LOOP=<adapter dir>` (opt-in): the looped Qwen3.8-Flash-Next adapter** (recurrent depth: the core layers run
+  T times, each pass with its own KV, sparse-attention index and DeltaNet state, under full multi-agent serving, the
+  prefix cache and MTP drafting). It reads the adapter's own MLX sidecar (`loop_adapter_mlx.safetensors` + `.json`).
+  Many-position KL against an independent MLX implementation of the same looped model: 0.015 (T = 2), 0.018 (T = 3),
+  below the stock engine's own distance from mlx-vlm (0.022). It costs 1.4-1.75x per token at T = 2. Unset, nothing
+  changes. For research: on our quality sets it saved 31-35% of reasoning tokens at high effort and gained no points.
+- GGUF reader: duplicate metadata keys, a non-numeric or non-power-of-two alignment, oversized arrays, overlapping
+  tensor data and out-of-range Qwen4 metadata are refused with an error (some used to abort the process); a fuzz test
+  (`build/gguf_fuzz_test`, also under ASan and UBSan in CI) checks every case.
+- `decode_test check` takes a first step of any size before single-row steps (chunk `"F,1"`), for KL sets whose state
+  comes from one prompt step.
 
 ### Fixed
 - Mac, Qwen4-35B-A3B on 32 GB Macs: run.sh's drafter memory guard counted the PLE n-gram table as GPU memory although
   the engine leaves it on the SSD there (11.9 GiB), so it refused every DFlash2 drafter (`DRAFT_AUTO_AGENTS`).
+
+### Known issues
+- `MOE_OGQ_MIX=1` (off by default) gives wrong replies on GGUF imports whose expert projections differ in width (such
+  as UD-Q4_K_M); leave it off. `QMM_BM128` (off) measured no gain.
+- The drafter table's bands are measured at 1, 2 (M6), 4, 16 and 64 agents; 5-8 and 65-128 agents are interpolated, and
+  the M5 Max (128 GB) is mapped to the M5 / M6 Pro row unmeasured. The `fast` preset was not measured for the table.
+- DGX Spark: no 0.7.6 download yet; use 0.7.3's (docs/SPARK.md). The Spark engine has no change in 0.7.6.
 
 ## [0.7.5] - 2026-12-12
 

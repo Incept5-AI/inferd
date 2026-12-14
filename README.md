@@ -7,7 +7,7 @@
 That is 2,392 tokens a second written by 512 agents at once, each on its own 8k-token conversation, on one 512 GB Mac
 Studio M5 Ultra: Qwen4-35B-A3B from Unsloth's UD-IQ4_XS GGUF, the exact preset (the model's own numerics), 3,070 of
 3,072 answers right (`bench/quick64.py`, mean of 2 runs; measured on release 0.6.3; with
-that many agents 0.7.5 decodes without drafts by default, as before). The fast preset takes the same Mac to 2,888 tok/s at 253 W at the wall, 11.4 tokens per joule, and fits
+that many agents 0.7.6 decodes without drafts by default, as before). The fast preset takes the same Mac to 2,888 tok/s at 253 W at the wall, 11.4 tokens per joule, and fits
 1,024 agents. From a $1,299 Mac mini (M6,
 32 GB, 256 GB SSD) to a $22,299 Mac Studio (M5 Ultra, 512 GB, 1 TB SSD), Apple US list prices of the configurations we
 measured, or an NVIDIA DGX Spark, inferd runs all your agents at once, on your own machine. Your data stays put, and
@@ -19,7 +19,7 @@ decoding for every agent, a paged KV cache, a prefix cache that hands one agent'
 contexts that do not fit in memory, and an API that lets the agent framework decide what the cache keeps. Apache 2.0.
 
 **Website: [inferd.incept5.ai](https://inferd.incept5.ai)** · [Get started](#getting-started) ·
-[Benchmarks](#benchmarks) · [Release 0.7.5](https://github.com/Incept5-AI/inferd/releases/tag/v0.7.5)
+[Benchmarks](#benchmarks) · [Release 0.7.6](https://github.com/Incept5-AI/inferd/releases/tag/v0.7.6)
 
 ## What each machine runs
 
@@ -96,6 +96,23 @@ under exact and 2,813 under fast (18% less; `quick64.py`). On a DGX Spark, 64 ag
 less; agent-test sweep), and exact's full-precision cache holds fewer agents: the Spark was sized for 128 under exact
 against 256 under fast. The quality data: [docs/BENCHMARKS.md §6](docs/BENCHMARKS.md#6-quality); what
 each preset promises: [docs/PRESETS.md](docs/PRESETS.md).
+
+## What's new in 0.7.6
+
+14 December 2026 ([CHANGELOG](CHANGELOG.md)). **Faster Qwen4-35B-A3B on the Mac.** A patch release that changes some
+replies: four new Qwen4-35B-A3B defaults reorder the same computation or change which drafted tokens are verified. Each
+passed our gate for a reply-changing default (many-position KL against the bf16 model no worse than 0.7.5's, served
+references re-taken, drafted against plain decoding), and each can be turned off ([CHANGELOG](CHANGELOG.md)).
+
+- **Changed, the drafter is chosen per Mac** from measured runs, by chip class and `--agents` (mostly a DFlash2 drafter
+  from 2 agents up): Mac Studio 16 agents 691 -> 1,483 tok/s, 64 agents 1,423 -> 2,370; M6 mini 2 agents 77 -> 134.
+  Override it with `DRAFT_CHOICE` or the new config file `~/.config/inferd/config`; `--print-config` shows the choice.
+- **Changed, prompt reading 16-25% faster** on M5 and later (pull request #44 by Helder Feixas, two of its commits),
+  and **decode and verify steps cheaper** (Mac Studio decode step 8.7 -> 7.2 ms).
+- **Changed, prompt-copy drafts** for DFlash2 drafters (`COPY_DF`): +13% at 4 agents on a Mac Studio, level elsewhere.
+- **Added, opt-in:** `GGUF_NATIVE=1` keeps a Qwen4 GGUF's experts in their own blocks (KL against bf16 -26% to -34%;
+  prompt reading slower, so not a default) and `LOOP=<dir>` serves the looped Qwen3.8-Flash-Next adapter (recurrent
+  depth) for research.
 
 ## What's new in 0.7.5
 
@@ -419,23 +436,23 @@ download stays `inferd-0.6.0-spark-cuda13-arm64.tar.gz` from the v0.6.0 release.
 ## Getting started
 
 You need a Mac with Apple Silicon on macOS 27 or 26 and Python 3.12, or an NVIDIA DGX Spark. The steps are for release
-0.7.5. **On a DGX Spark:** see [docs/SPARK.md](docs/SPARK.md). **On a Mac**, four steps (click one to open it); the same
+0.7.6. **On a DGX Spark:** see [docs/SPARK.md](docs/SPARK.md). **On a Mac**, four steps (click one to open it); the same
 steps, with a client example in 14 languages, are on **[inferd.incept5.ai](https://inferd.incept5.ai/start.html)**.
 
-<details><summary><b>1. Download and check</b>: the macOS 27 file from the v0.7.5 release</summary>
+<details><summary><b>1. Download and check</b>: the macOS 27 file from the v0.7.6 release</summary>
 
-Download [inferd-0.7.5-macos27-arm64.tar.gz](https://github.com/Incept5-AI/inferd/releases/download/v0.7.5/inferd-0.7.5-macos27-arm64.tar.gz)
-and its [.sha256](https://github.com/Incept5-AI/inferd/releases/download/v0.7.5/inferd-0.7.5-macos27-arm64.tar.gz.sha256)
-from the [v0.7.5 release](https://github.com/Incept5-AI/inferd/releases/tag/v0.7.5). No Xcode needed. The release gate
-passed from this file on a Mac Studio M5 Ultra and Mac minis M5 Pro, M6 and M4 Pro. (DGX Spark: the
-`inferd-0.7.5-spark-cuda13-arm64.tar.gz` file from the same release, see [docs/SPARK.md](docs/SPARK.md).)
+Download [inferd-0.7.6-macos27-arm64.tar.gz](https://github.com/Incept5-AI/inferd/releases/download/v0.7.6/inferd-0.7.6-macos27-arm64.tar.gz)
+and its [.sha256](https://github.com/Incept5-AI/inferd/releases/download/v0.7.6/inferd-0.7.6-macos27-arm64.tar.gz.sha256)
+from the [v0.7.6 release](https://github.com/Incept5-AI/inferd/releases/tag/v0.7.6). No Xcode needed. The release gate
+passed from this file on a Mac Studio M5 Ultra and Mac minis M5 Pro, M6 and M4 Pro. (DGX Spark: 0.7.6 changes
+nothing on the Spark and has no Spark download yet; see [docs/SPARK.md](docs/SPARK.md).)
 
 ```bash
-cd ~/Downloads && shasum -a 256 -c inferd-0.7.5-macos27-arm64.tar.gz.sha256   # prints OK
-tar xzf inferd-0.7.5-macos27-arm64.tar.gz && cd inferd-0.7.5
+cd ~/Downloads && shasum -a 256 -c inferd-0.7.6-macos27-arm64.tar.gz.sha256   # prints OK
+tar xzf inferd-0.7.6-macos27-arm64.tar.gz && cd inferd-0.7.6
 ```
 
-**macOS 26 (beta): build from source.** 0.7.5 has no macOS 26 download, and it is not tested on macOS 26. Why: our GPU
+**macOS 26 (beta): build from source.** 0.7.6 has no macOS 26 download, and it is not tested on macOS 26. Why: our GPU
 kernels are built and checked with macOS 27's Metal tools, and in our tests a build made for macOS 26 gave wrong answers
 when run on macOS 27 (MLX's neural-accelerator matrix kernels, on long prompts), so each build only runs on the macOS it
 was made for. Building on your macOS 26 Mac compiles it for that system, and it should work: release 0.4.0 passed the
@@ -445,7 +462,7 @@ It needs Xcode (not just the Command Line Tools) and its Metal compiler, once: `
 MetalToolchain` (see [Building from source](#building-from-source)). Then carry on from step 2 in `backends/metal/` (the Mac engine's directory since 0.7.3; it was `engine/` up to v0.7.2):
 
 ```bash
-git clone https://github.com/Incept5-AI/inferd && cd inferd && git checkout v0.7.5 && cd backends/metal
+git clone https://github.com/Incept5-AI/inferd && cd inferd && git checkout v0.7.6 && cd backends/metal
 ./build.sh                                   # under a minute
 ```
 
@@ -576,7 +593,7 @@ listen queue, a longer event timeout): [docs/MACHINES.md](docs/MACHINES.md#runni
 What one machine sustains with Qwen4-35B-A3B: every agent holds its own conversation and they all send their next turn
 at once, 512-token replies, every answer checked. Macs: Unsloth's UD-IQ4_XS GGUF, no drafter, `bench/quick64.py`, a
 fresh server per run, mean of 2 runs unless a row says otherwise, on release 0.6.3, before the Mac
-drafter (by default 0.7.5 drafts only with 4 or fewer agents decoding). DGX Spark: RadixArk's NVFP4 checkpoint with MTP drafts, release 0.6.4, the
+drafter (0.7.6 picks the Qwen4 drafter per Mac and agent count: [docs/RUN.md](docs/RUN.md)). DGX Spark: RadixArk's NVFP4 checkpoint with MTP drafts, release 0.6.4, the
 [agent-test](https://github.com/Incept5-AI/agent-test) sweep (each agent is brought to its context, then 3 rounds),
 mean of two Sparks. Total tokens a second; wall power where a plug was logging.
 
