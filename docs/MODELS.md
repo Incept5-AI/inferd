@@ -28,8 +28,10 @@ DeepSeek V4.1 Flash runs on its own engine server, which `run.sh start --model <
 `model_type`. It is Mac Studio-class (a start on a smaller Mac is refused; `--over-budget` overrides) and starts with
 conservative defaults (8 agents x 128k; `--agents` / `--context` change them). No SSD tier and no separate drafter.
 DeepSeek's first start computes its Engram hashing tables from the tokenizer (cached in `~/Library/Caches/inferd`), and
-a checkpoint without a chat template is served with the official DeepSeek-V4.1-Flash-1017 chat template (from the
-`deepseek-ai` release, MIT), shipped in `frontend/templates/`.
+a checkpoint without a chat template is served with the official DeepSeek-V4.1-Flash-1214 chat template (from the
+`deepseek-ai` release, MIT), shipped in `frontend/templates/`. It renders every well-formed request exactly as the 1017
+template did (DeepSeek's five encoding fixtures and our tool / image cases are byte-identical), so it serves both 1017 and
+1214 checkpoints; it adds input checks (an image token typed inside text is refused).
 
 ### Removed after 0.7.2
 
