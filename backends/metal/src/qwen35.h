@@ -46,6 +46,7 @@ static int gpu_cores() {
 #include "models/qwen35/args.h"
 #include "models/qwen35/config.h"
 #include "models/qwen35/layer.h"
+#include "models/qwen4/loop.h"
 
 // Qwen35 implements the runtime's Model interface (src/core/model.h), its command-buffer hooks and the GEMM row tiling the
 // spec policy reads through DeviceCaps.
@@ -346,6 +347,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
       ly.idx = ly.linear ? ng++ : na++;
       L.push_back(ly);
     }
+    loop_init(ng, na);  // LOOP: the extra passes' virtual layers take the next GDN / attention indices (before the MTP pool)
     if (cfg.mtp) load_mtp(ck, P, na);
     if (cfg.qwen4 && knob::i(KN::FN_STILE)) {  // IDEAS #65: tile-major scale copies for the decode GEMVs
       size_t bytes = 0;
@@ -439,6 +441,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
       injw_alt = g.alloc((size_t)B * cfg.hc * 4);
       hparts = g.alloc((size_t)B * cfg.hc * 384 * 4);
       blk_out = g.alloc((size_t)B * H * 2);
+      loop_alloc(B);
       if (ple_table.W) {
         ple_ids_buf = g.alloc(ple_ids_bytes(B));
         ple_ids_rows = B;
@@ -730,6 +733,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   std::vector<const Layer*> kv_layers() const {
     std::vector<const Layer*> r;
     for (auto& ly : L) if (!ly.linear) r.push_back(&ly);
+    for (auto& ly : LV) if (!ly.linear) r.push_back(&ly);  // LOOP: the extra passes' attention layers (pools after L's)
     if (mtp_head) r.push_back(&mtp_head->ly);
     return r;
   }
@@ -1441,6 +1445,22 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   // sparse rows, scores (qsa_score) and the top-k selection (qsa_select), in row groups that fit the score scratch.
   void encode_qsa(Enc& e, const Layer& ly, int T);
 
+  // LOOP (models/qwen4/loop.h, loop_enc.h): the adapter, the extra passes' virtual layers (Layer copies with their own
+  // idx, refreshed from L before each use), the pass buffers [T, hc * H] (anchor, s_prev), the norms' output, the
+  // rank-R products, per-row norm statistics, LOOP_STATS's per-pass differences; lora_cur: the LoRA sites of the layer
+  // being encoded (null outside the extra passes and the coda's adapted layers).
+  std::unique_ptr<LoopAdapter> loop;
+  std::vector<Layer> LV;
+  BufRef loop_anchor, loop_sprev, loop_cat, loop_h, loop_stats, loop_dstat;
+  const LoopLayer* lora_cur = nullptr;
+  void loop_init(int& ng, int& na);
+  void loop_alloc(int B);
+  void loop_lora(Enc& e, const LoopLora& s, const BufRef& xin, const BufRef& y, int ys, int T, bool f32out);
+  void loop_mark(Enc& e, int T, const BufRef& dst);
+  void loop_entry(Enc& e, int T, int p);
+  void loop_mixer(Enc& e, int T, int p, int j);
+  template <class Run> void loop_layers(Enc& e, int T, Run&& run);
+
   AttnArgs attn_args(int T) const {
     return AttnArgs{T, cfg.hq, cfg.hkv, cfg.dh, cfg.rot, cfg.attn_proj(), max_blocks, cfg.eps, cfg.theta,
                     cfg.attn_scale(), kv_ns()};
@@ -1462,6 +1482,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
       rmsnorm_for(e, x, ly.in_norm, xn, T, H, ly.in_proj);
     }
     gemm(e, xn, ly.in_proj, proj, T, 0);
+    if (lora_cur) loop_lora(e, lora_cur->in, xn, proj, ly.in_proj.N, T, false);  // LOOP: q/k/v or qkv/z/b/a LoRAs
     if (ly.has_qsa && qsa_on && on("attn") && !ly.iproj_fused) {
       // the in_proj GEMM left xn's int8 rows in a8u when both take the W4A8 path (same K): reuse them
       if (lin.w4a8_route(ly.in_proj, T) && lin.w4a8_route(ly.iproj, T) && ly.in_proj.K == ly.iproj.K && on("gemm")) lin.a8_ready = true;
@@ -1485,6 +1506,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     }
     if (cfg.qwen4) {
       gemm(e, act, ly.out_proj, blk_out, T, 0);
+      if (lora_cur) loop_lora(e, lora_cur->out, act, blk_out, cfg.hidden, T, false);  // LOOP: out_proj / o_proj LoRA
       hyper_inject(e, blk_out, T, &ly.mhc);
       // the hyper-connection after this layer's MoE: the next layer's (unless it starts with the PLE, which reads
       // the streams first), the final mixer after the last layer, none for a layer outside L (the MTP head's)
@@ -1626,15 +1648,17 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     }
     int li = 0;
     AttnArgs aa = attn_args(T);
-    for (auto& ly : L) {
+    auto run = [&](Layer& ly, int idx) {
       if (cb_split && li > 0 && li % cb_split == 0 && !lin.pending.S && !lin.a8_ready && !(cfg.qwen4 && no_split_step)) {
         e.end();
         commit_early(cb);
         e.restart(cb);
       }
-      encode_layer(e, cb, ly, li, T, S, aa, ga);
+      encode_layer(e, cb, ly, idx, T, S, aa, ga);
       li++;
-    }
+    };
+    if (loop) loop_layers(e, T, run);  // LOOP: prelude, core x T (extra passes on virtual layers), coda
+    else for (auto& ly : L) run(ly, li);
     lin.flush_split(e);
     if (cfg.qwen4) {  // the final mixer folds the streams (its norm is the final norm), then the output rows
       hyper_pre(e, mixer, T, false, blk_out);
@@ -1694,7 +1718,8 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
             .buf(5, spec).args(6, pc);
         e.threads(S3(pc.C, S), S3(256));
       }
-      for (auto& ly : L) {
+      for (size_t i = 0; i < L.size() + LV.size(); i++) {  // (LOOP: the virtual GDN layers' states replay too)
+        const Layer& ly = i < L.size() ? L[i] : LV[i - L.size()];
         if (!ly.linear || tree_only || !on("replay")) continue;  // SKIP=replay: timing only (the state never advances)
         // SNAP_CAPTURE: the _snap variants also store the state after rs_tab's k committed rows (same arithmetic)
         e.k(rs_any ? "gdn_conv_replay_snap" : "gdn_conv_replay").buf(0, tape_x[ly.idx]).buf(1, conv_state[ly.idx]).buf(2, io.slot).buf(3, io.seq_start)
@@ -1871,3 +1896,4 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
 #include "models/qwen4/qsa.h"
 #include "models/qwen35/gdn.h"
 #include "models/qwen35/tree_gpu.h"
+#include "models/qwen4/loop_enc.h"

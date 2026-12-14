@@ -41,6 +41,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `ANE_A8D` | bit-changing | qwen dense | 0 | 0 | 0 | 0 | ANE split: int8 activations for down too (overflows on the laptop) |
 | `Q4_NATIVE56` | bit-changing | all | 0 | 0 | 0 | 0 | mixed-width linears: keep native 5/6 bits instead of widening to 8 (both exact) |
 | `QSA` | bit-changing | flash-next | 1 | 1 | 1 | 1 | Flash-Next QSA sparse-attention indexer (0: every attention layer dense) |
+| `LOOP` | bit-changing | all | - | - | - | - | Flash-Next recurrent-depth (looped) adapter: a directory with loop_adapter_mlx.safetensors + loop_adapter_mlx.json (the mlx_serve_looped_qwen4_exp_v1 sidecar, pre-folded for its num_passes T). The core layers run T times, each extra pass on its own KV / QSA / GDN state, with the adapter's entry, mix... |
 | `QSA_INDEXER_BUDGET` | bit-changing | flash-next | 0 | 0 | 0 | 0 | Flash-Next QSA token budget (0: checkpoint, 2048/4096/8192: override). Larger budgets allocate extra GPU scratch beyond the memory plan |
 | `LOAD_QUANT` | bit-changing | all | 0 | 0 | 0 | 0 | OPT-IN, LOSSY vs the checkpoint, in no preset (loaders lane 28 Nov): quantise every bf16 linear / embedding of the text model at load to MLX affine at this many bits, group 64 (4 or 8; 2, 3, 5, 6 load through the mixed-width path), with MLX's own rule (src/formats/affine.h: the bytes mlx_vlm's conve... |
 | `GGUF_NATIVE` | bit-changing | all | 0 | 0 | 0 | 0 | OPT-IN (gap-gguf lane, 12 Dec; ops D5a): Qwen4 GGUF (qwen4exp) loads keep the routed experts in their stored GGUF blocks (Q4_K, Q5_K, Q6_K, Q8_0, IQ4_XS) and run them on native block kernels (kernels/moe/moe_gg.metal) instead of dequantising and re-quantising them to MLX affine at load. Steps of <= ... |
@@ -411,10 +412,11 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `PRETOUCH` | same-bits | all | 0 | 0 | 0 | 0 | touch every page of each GPU buffer when it is allocated (it is zero then): the whole footprint is physical at load, so a server that does not fit fails at load rather than at its first step, when the untouched KV pool and scratch are first backed (GLM-5.3-Flash, 256 GB Studio, 23 Nov: free fell 30 ... |
 | `INFERD_KNOBS` | same-bits | all | 0 | 0 | 0 | 0 | 1 (or --knobs): print the knob table (class, landing class, models, default, exact / fast / legacy / ane values, resolved value) after the preset layer, then exit; no model is loaded |
 
-## debug (43)
+## debug (44)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
+| `LOOP_STATS` | experimental | all | 0 | 0 | 0 | 0 | LOOP: per step, the relative change of the core's exit state between passes (\|\|s_p - s_{p-1}\|\| / \|\|s_{p-1}\|\|, every row) into a host-readable buffer (decode_test / research tools) |
 | `INK_ARGMAX_CHECK` | experimental | inkling | 0 | 0 | 0 | 0 | ink_server: copy every row's logits to the host and abort if the GPU greedy pick (ink_argmax) differs from the host scan (testing). Read in tools/ink_server.mm |
 | `INK_SPLIT_ONLY` | experimental | inkling | 0 | 0 | 0 | 0 | Inkling 2 Mini: every sequence on the split-K attention, also chunks of 16+ rows (testing; other bits than the tiled route). Read in models/inkling/model.h |
 | `INK_TRACE` | experimental | inkling | 0 | 0 | 0 | 0 | ink_server: one stderr line per step (rows by kind, step and drafter ms) and per request event. Read in tools/ink_server.mm |

@@ -170,16 +170,18 @@ inline void Qwen35::encode_moe(Enc& e, const Layer& ly, int T) {
   // (GGUF_NATIVE_ROWS, default 8: above it each unique expert's weights are read once by gg_gqmm(_nax); at 5-8 rows
   // the sorted path's tiles are nearly empty, 2x slower than the decode launches on the M6, ggf-bench-iq4-m62-6)
   static const int gg_rows = knob::i(KN::GGUF_NATIVE_ROWS), gg_urows = knob::i(KN::GGUF_NATIVE_UROWS);
-  if ((ly.egu.gt || ly.edown.gt) && T <= gg_rows) { encode_moe_gg(e, ly, T); return; }
+  if ((ly.egu.gt || ly.edown.gt) && T <= gg_rows && !lora_cur) { encode_moe_gg(e, ly, T); return; }
   // GGUF_NATIVE_UROWS (opt-in, default 0): mid-size steps read each unique expert once (encode_moe_ggu); measured slower
   // than the sorted path's 16-row NAX tiles on both machines (ggf-bench-*-12)
-  if ((ly.egu.gt || ly.edown.gt) && T <= gg_urows && T * cfg.topk <= 1024 && cfg.experts <= 512 && moe_planu.buf) {
+  if ((ly.egu.gt || ly.edown.gt) && T <= gg_urows && !lora_cur && T * cfg.topk <= 1024 && cfg.experts <= 512 && moe_planu.buf) {
     encode_moe_ggu(e, ly, T);
     return;
   }
-  if (step_rinv && row_inv_moe == 1 && moe2(ly, 1)) { encode_moe_rinv(e, ly, T); return; }  // ROW_INV: strict row kernels
+  // LOOP: an adapted layer (lora_cur) takes the unfused path below, where its router and shared-expert LoRAs go in (the
+  // sorted path there also serves GGUF_NATIVE stacks)
+  if (step_rinv && row_inv_moe == 1 && moe2(ly, 1) && !lora_cur) { encode_moe_rinv(e, ly, T); return; }  // ROW_INV: strict row kernels
   const bool rsort = step_rinv && row_inv_moe == 2;  // ROW_INV_MOE=2: the sorted path at every row count
-  if (!rsort && moe2(ly, T)) {  // four launches: router GEMV; routing plan; gate/up SwiGLU (routed and shared); down + combine
+  if (!rsort && !lora_cur && moe2(ly, T)) {  // four launches: router GEMV; routing plan; gate/up SwiGLU (routed and shared); down + combine
     struct { int N, K, T; } r1{ly.router.N, H, T};
     if (on("mrouter") && ly.router.bits == 8) {
       const int rt = T <= 1 ? 1 : T <= 2 ? 2 : T <= 4 ? 4 : 8;
@@ -253,12 +255,14 @@ inline void Qwen35::encode_moe(Enc& e, const Layer& ly, int T) {
   }
   // shared expert -> sh_out
   gemm(e, xn, ly.gate_up, proj, T, 0);
+  if (lora_cur) loop_lora(e, lora_cur->gu, xn, proj, ly.gate_up.N, T, false);  // LOOP: shared gate / up LoRAs
   ActArgs aca{cfg.inter};
   e.k("silu_mul").buf(0, proj).buf(1, act).args(2, aca);
   e.threads(S3(cfg.inter, T), S3(256));
   lin.a8_ready = false;
   gemm(e, act, ly.down, sh_out, T, 0);
   lin.flush_split(e);
+  if (lora_cur) loop_lora(e, lora_cur->dn, act, sh_out, cfg.hidden, T, false);  // LOOP: shared down LoRA
   // router
   struct { int E, k, stride, norm; } ra{cfg.experts, k, ly.router.N, 1};
   static const bool fn_rbf = knob::i(KN::FN_ROUTER_BF16) != 0;
@@ -273,6 +277,7 @@ inline void Qwen35::encode_moe(Enc& e, const Layer& ly, int T) {
     auto pso = g.pso_fc("mlx_gemm_splitk_bf16_nt_bm64_bn64_bk256", {{200, T % 64 == 0}, {201, N % 64 == 0}});
     e.k(pso).buf(0, xn).buf(1, ly.router.wq).buf(2, rlog).args(3, sp);
     e.groups(S3(tn * tm, 1, 1), S3(128));
+    if (lora_cur) loop_lora(e, lora_cur->router, xn, rlog, ly.router.N, T, true);  // LOOP: router LoRA (fp32 logits)
     e.k("moe_route").buf(0, rlog).buf(1, ridx).buf(2, rw).buf(3, rsg).args(4, ra);
     e.groups(S3(T), S3(32));
   } else if (cfg.qwen4 && g.nax && fn_router_gemm > 0 && T >= fn_router_gemm && ly.router.bits == 16) {
@@ -284,6 +289,7 @@ inline void Qwen35::encode_moe(Enc& e, const Layer& ly, int T) {
     lin.a8_ready = false;
     gemm(e, xn, rq, rlog, T, 0);
     lin.flush_split(e);
+    if (lora_cur) loop_lora(e, lora_cur->router, xn, rlog, ly.router.N, T, false);  // LOOP: router LoRA (bf16 logits)
     e.k("moe_route_bf").buf(0, rlog).buf(1, ridx).buf(2, rw).buf(3, rsg).args(4, ra);
     e.groups(S3(T), S3(32));
   } else if (!cfg.qwen4 && g.nax && !rsort && moe_router_gemm > 0 && T >= moe_router_gemm && ly.router.bits == 8 && ly.router.E == 1) {
@@ -297,6 +303,7 @@ inline void Qwen35::encode_moe(Enc& e, const Layer& ly, int T) {
     e.groups(S3(T), S3(32));
   } else {
   moe_mv(e, xn, ly.router, rlog, T, 1, false, true);
+  if (lora_cur) loop_lora(e, lora_cur->router, xn, rlog, ly.router.N, T, true);  // LOOP: router LoRA (fp32 logits)
   e.k("moe_route").buf(0, rlog).buf(1, ridx).buf(2, rw).buf(3, rsg).args(4, ra);
   e.groups(S3(T), S3(32));
   }
