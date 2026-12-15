@@ -221,12 +221,34 @@ X3W DsModel::up_x3(const std::string& p, Split sp, int lo, int len, std::vector<
     return std::string(b);
   };
   const int lo_e = fmt.empty() ? 0 : (sp == WHOLE ? lo : 0);
+  if (!has(name(lo_e) + ".trellis") && has(name(lo_e) + ".weight")) {
+    // 15 Dec: the 1214 EXL3 packs (exllamav3 1.6.7 / 1.7.1) keep some small linears unquantized: F16 [N][K] (out x in).
+    // Loaded transposed to [K][N] for x3_linear's dense path.
+    const DsTensor& t = T(name(lo_e) + ".weight");
+    if (t.dtype != "F16" || t.shape.size() != 2) DIE("%s.weight: %s, expected F16 [N][K]", name(lo_e).c_str(), t.dtype.c_str());
+    if (!fmt.empty() || E != 1 || sp != WHOLE) DIE("%s: a dense F16 linear cannot be sliced or grouped", p.c_str());
+    X3W w;
+    w.N = (int)t.shape[0], w.K = (int)t.shape[1];
+    if (w.K % 128 || w.N % 128) DIE("%s: dense K %d / N %d not multiples of 128", p.c_str(), w.K, w.N);
+    std::vector<uint16_t> a((size_t)w.N * w.K), b((size_t)w.K * w.N);
+    read(t, 0, a.size() * 2, a.data());
+    for (int n = 0; n < w.N; n++)
+      for (int k = 0; k < w.K; k++) b[(size_t)k * w.N + n] = a[(size_t)n * w.K + k];
+    half* d = dalloc<half>(b.size());
+    al.push_back(d);
+    CK(cudaMemcpy(d, b.data(), b.size() * 2, cudaMemcpyHostToDevice));
+    w.dw = d;
+    weight_bytes += b.size() * 2;
+    return w;
+  }
   const DsTensor& t0 = T(name(lo_e) + ".trellis");
-  if (t0.dtype != "I16" || t0.shape.size() != 3) DIE("%s: bad trellis", name(lo_e).c_str());
-  const int KT = (int)t0.shape[0], NT = (int)t0.shape[1], bits = (int)t0.shape[2] / 16;
+  if (t0.dtype != "I16" || t0.shape.size() != 3 || t0.shape[2] % 8) DIE("%s: bad trellis", name(lo_e).c_str());
+  // half-bits: 16 * bits u16 per tile, 40 = 2.5 bits (exllamav3 1.7.1 half-integer rates, mul1 only)
+  const int KT = (int)t0.shape[0], NT = (int)t0.shape[1], hb = (int)t0.shape[2] / 8;
   if (!has(name(lo_e) + ".mul1")) DIE("%s: only the mul1 codebook is supported", name(lo_e).c_str());
   X3W w;
-  w.bits = bits;
+  w.bits = hb / 2;
+  w.hb = hb;
   w.E = E;
   w.K = KT * 16;
   w.N = NT * 16;
@@ -238,7 +260,7 @@ X3W DsModel::up_x3(const std::string& p, Split sp, int lo, int len, std::vector<
     if (lo % 128 || len % 128 || lo + len > w.K) DIE("%s: bad row slice", p.c_str());
     k0 = lo, w.K = len;
   }
-  const size_t tb = (size_t)32 * bits;  // bytes per tile
+  const size_t tb = (size_t)16 * hb;  // bytes per tile
   const size_t per = w.tr_stride() * 4;
   uint32_t* dtr = dalloc<uint32_t>(w.tr_stride() * E);
   half* dsu = dalloc<half>((size_t)E * w.K);
@@ -247,7 +269,7 @@ X3W DsModel::up_x3(const std::string& p, Split sp, int lo, int len, std::vector<
   for (int e = 0; e < E; e++) {
     const std::string nm = name(lo_e + e);
     const DsTensor& tt = T(nm + ".trellis");
-    if ((int)tt.shape[0] != KT || (int)tt.shape[1] != NT || (int)tt.shape[2] != bits * 16)
+    if ((int)tt.shape[0] != KT || (int)tt.shape[1] != NT || (int)tt.shape[2] != hb * 8)
       DIE("%s: shape differs from its group", nm.c_str());
     char* dst = (char*)(dtr + w.tr_stride() * e);
     if (sp == NCOL) {
@@ -619,6 +641,14 @@ void DsModel::load_layer(int l) {
     y.c_wkv = up_x3(P + "attn.compressor.wkv", WHOLE, 0, 0, al);
     if (y.ratio > 1) y.c_wgate = up_x3(P + "attn.compressor.wgate", WHOLE, 0, 0, al);
     y.c_norm = up_plain<bf16>(P + "attn.compressor.norm.weight", "BF16", al);
+    if (has(P + "attn.compressor.ape")) {  // 1214 packs (exllamav3's port): an absolute position term, all zeros there
+      const DsTensor& ta = T(P + "attn.compressor.ape");
+      if (ta.dtype != "F32") DIE("%sattn.compressor.ape: %s", P.c_str(), ta.dtype.c_str());
+      std::vector<float> v(ta.bytes / 4);
+      read(ta, 0, ta.bytes, v.data());
+      for (float f : v)
+        if (f != 0.f) DIE("%sattn.compressor.ape is not zero: not supported", P.c_str());
+    }
     y.i_wk = up_x3(P + "attn.indexer.wk", WHOLE, 0, 0, al);
     y.i_knorm = up_plain<bf16>(P + "attn.indexer.k_norm.weight", "BF16", al);
   }
@@ -630,7 +660,9 @@ void DsModel::load_layer(int l) {
   y.gate_b = up_f32(P + "ffn.gate.bias", al);
   if (has(P + "ffn.gate.bias_vl")) {  // image rows select experts with this bias (weights stay unbiased)
     const DsTensor &tb = T(P + "ffn.gate.bias"), &tv = T(P + "ffn.gate.bias_vl");
-    if (tv.dtype != tb.dtype || tv.bytes != tb.bytes) DIE("%sffn.gate.bias_vl: %s, %zu bytes; gate.bias %s, %zu", P.c_str(), tv.dtype.c_str(), tv.bytes, tb.dtype.c_str(), tb.bytes);
+    // element counts must match (1214 packs: bias F16 beside an F32 bias_vl; both are widened to fp32)
+    auto elems = [](const DsTensor& t) { return t.bytes / (t.dtype == "F32" ? 4 : 2); };
+    if (elems(tv) != elems(tb)) DIE("%sffn.gate.bias_vl: %s, %zu bytes; gate.bias %s, %zu", P.c_str(), tv.dtype.c_str(), tv.bytes, tb.dtype.c_str(), tb.bytes);
     y.gate_bvl = up_f32(P + "ffn.gate.bias_vl", al);
   }
   const Split ns = world > 1 ? NCOL : WHOLE, ks = world > 1 ? KROW : WHOLE;
@@ -646,9 +678,19 @@ void DsModel::load_layer(int l) {
     std::vector<float> qw(HC * D), kw(HC * D);
     const DsTensor& tq = T(P + "engram.q_weight");
     const DsTensor& tk = T(P + "engram.k_weight");
-    if (tq.dtype != "F32" || tk.dtype != "F32") DIE("Engram q/k weights: expected F32");
-    read(tq, 0, qw.size() * 4, qw.data());
-    read(tk, 0, kw.size() * 4, kw.data());
+    // F32 (the 1017 pack) or BF16 (the release and the 1214 packs): widened exactly to fp32
+    auto rd = [&](const DsTensor& t, std::vector<float>& v) {
+      if (t.dtype == "F32" && t.bytes == v.size() * 4) return read(t, 0, v.size() * 4, v.data());
+      if (t.dtype != "BF16" || t.bytes != v.size() * 2) DIE("Engram q/k weights: %s, expected F32 or BF16", t.dtype.c_str());
+      std::vector<uint16_t> raw(v.size());
+      read(t, 0, raw.size() * 2, raw.data());
+      for (size_t i = 0; i < v.size(); i++) {
+        const uint32_t u = (uint32_t)raw[i] << 16;
+        memcpy(&v[i], &u, 4);
+      }
+    };
+    rd(tq, qw);
+    rd(tk, kw);
     for (size_t i = 0; i < qw.size(); i++) qw[i] *= kw[i];
     y.g_qk = dalloc<float>(qw.size());
     al.push_back(y.g_qk);
@@ -1780,7 +1822,7 @@ static int dense_ks(int M, const X3W& w, size_t part_elems, int copies) {
 }
 // DS_FUSE_SMALL: two same-shaped dense linears of one input (shared expert w1 / w3) in one launch; false: not taken
 bool DsModel::lin_dual(const bf16* in, int ldx, int rows, const X3W& a, const X3W& b, bf16* oa_, bf16* ob, int ldo) {
-  if (rows > 64 || a.K != b.K || a.N != b.N || a.bits != b.bits || a.cb != b.cb || a.E != 1 || b.E != 1) return false;
+  if (rows > 64 || a.K != b.K || a.N != b.N || a.hb != b.hb || a.cb != b.cb || a.E != 1 || b.E != 1 || a.dw || b.dw) return false;
   const int ks = dense_ks(rows, a, xs.part_elems, 2);
   if (!ks || (size_t)2 * rows * a.K > xs.xh_elems) return false;
   x3_had_in(in, false, ldx, rows, a, xs.xh, st);
@@ -1861,7 +1903,7 @@ void DsModel::moe(int l) {
   }();
   static const int ks_rows13 = env_int("DS_MOE_KS_ROWS", 64);
   if (fuse13 && P <= std::max(96, ks_rows13 * TOPK) && (size_t)ks13 * 2 * P * y.e_w1.N <= part2_elems &&
-      y.e_w1.K == y.e_w3.K && y.e_w1.N == y.e_w3.N && y.e_w1.bits == y.e_w3.bits) {
+      y.e_w1.K == y.e_w3.K && y.e_w1.N == y.e_w3.N && y.e_w1.hb == y.e_w3.hb) {
     x3_had_in(x, false, D, P, y.e_w1, xh1, st, pair_row, pair_e);
     x3_had_in(x, false, D, P, y.e_w3, xh1 + (size_t)P * D, st, pair_row, pair_e);  // rows [P, 2P): this step's P
     ds_moe_dup_jobs(jobs, njobs, jobs13, njobs13, NE, P, st);

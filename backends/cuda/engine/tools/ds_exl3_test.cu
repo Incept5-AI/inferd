@@ -18,7 +18,7 @@ static SafeTensors ST;
 struct HostLin {
   std::vector<uint32_t> tr;
   std::vector<half> suh, svh;
-  int K = 0, N = 0, bits = 0, cb = 2;  // cb: 2 mul1 (DeepSeek), 1 mcg (GLM-5.3-Flash)
+  int K = 0, N = 0, hb = 0, cb = 2;  // hb: half-bits (5 = 2.5 bits)  // cb: 2 mul1 (DeepSeek), 1 mcg (GLM-5.3-Flash)
 };
 static HostLin host_lin(const std::string& p) {
   HostLin h;
@@ -26,7 +26,8 @@ static HostLin host_lin(const std::string& p) {
   if (t.dtype != "I16" || t.shape.size() != 3) DIE("%s: trellis %s", p.c_str(), t.dtype.c_str());
   h.K = (int)t.shape[0] * 16;
   h.N = (int)t.shape[1] * 16;
-  h.bits = (int)t.shape[2] / 16;
+  h.hb = (int)t.shape[2] / 8;
+  if ((int)t.shape[2] % 8) DIE("%s: trellis width %d", p.c_str(), (int)t.shape[2]);
   h.tr.resize(t.bytes / 4);
   memcpy(h.tr.data(), t.data, t.bytes);
   const STensor& su = ST.get(p + ".suh");
@@ -48,25 +49,92 @@ static T* up(const std::vector<T>& v) {
 }
 // fp64 W[:, :ncols] from the host decoder (the first ncols / 16 tile columns)
 static std::vector<double> host_cols(const HostLin& h, int ncols) {
-  const int NT = h.N / 16, nt = ncols / 16, w32 = 8 * h.bits;
+  const int NT = h.N / 16, nt = ncols / 16, w32 = 4 * h.hb;
   std::vector<uint32_t> sub((size_t)(h.K / 16) * nt * w32);
   for (int tk = 0; tk < h.K / 16; tk++)
     memcpy(&sub[(size_t)tk * nt * w32], &h.tr[(size_t)tk * NT * w32], (size_t)nt * w32 * 4);
   std::vector<double> W((size_t)h.K * ncols);
-  x3_host_dequant(sub.data(), h.suh.data(), h.svh.data(), h.K, ncols, h.bits, W.data(), h.cb);
+  x3_host_dequant(sub.data(), h.suh.data(), h.svh.data(), h.K, ncols, h.hb, W.data(), h.cb);
   return W;
 }
 
+// Dense F16 linear (15 Dec: the 1214 packs keep e.g. indexer.wk and engram.wkv unquantized, F16 [N][K]): x3_linear's
+// dense path vs an fp64 host product of the same fp16-rounded inputs, fp32 and bf16 outputs, store and accumulate.
+static void test_dense(const std::string& p, cudaStream_t st) {
+  const STensor& t = ST.get(p + ".weight");
+  if (t.dtype != "F16" || t.shape.size() != 2) DIE("%s.weight: %s", p.c_str(), t.dtype.c_str());
+  const int N = (int)t.shape[0], K = (int)t.shape[1];
+  printf("== %s  dense F16, K %d N %d\n", p.c_str(), K, N);
+  std::vector<uint16_t> w((size_t)N * K), wt((size_t)K * N);
+  memcpy(w.data(), t.data, t.bytes);
+  for (int n = 0; n < N; n++)
+    for (int k = 0; k < K; k++) wt[(size_t)k * N + n] = w[(size_t)n * K + k];
+  X3W dw;
+  dw.K = K, dw.N = N;
+  {
+    half* d = dalloc<half>(wt.size());
+    CK(cudaMemcpy(d, wt.data(), wt.size() * 2, cudaMemcpyHostToDevice));
+    dw.dw = d;
+  }
+  auto hf = [](uint16_t b) { __half_raw r; r.x = b; return (double)__half2float(__half(r)); };
+  const int MAXM = 160;
+  std::mt19937 rng(2);
+  std::normal_distribution<float> nd(0.f, 1.f);
+  std::vector<bf16> x((size_t)MAXM * K);
+  for (auto& v : x) v = __float2bfloat16(nd(rng));
+  bf16* dx = up(x);
+  X3Scratch s;
+  s.xh_elems = (size_t)64 * K;      // small scratch on purpose: M > 64 runs in row blocks
+  s.part_elems = (size_t)64 * N;
+  s.xh = dalloc<half>(s.xh_elems);
+  s.part = dalloc<float>(s.part_elems);
+  s.job = dalloc<X3Job>(1);
+  float* dy = dalloc<float>((size_t)MAXM * N);
+  bf16* dyb = dalloc<bf16>((size_t)MAXM * N);
+  const int nc = std::min(N, env_int("NCOLS", 256));
+  for (int M : {1, 5, 64, 65, 160}) {
+    for (int mode = 0; mode < 3; mode++) {  // 0 fp32 store, 1 fp32 accumulate onto 1.0, 2 bf16 store
+      if (mode == 1) {
+        std::vector<float> one((size_t)M * N, 1.f);
+        CK(cudaMemcpy(dy, one.data(), one.size() * 4, cudaMemcpyHostToDevice));
+      }
+      if (mode < 2) x3_linear(dx, false, K, M, dw, dy, true, N, mode == 1, s, st);
+      else x3_linear(dx, false, K, M, dw, dyb, false, N, false, s, st);
+      std::vector<float> y((size_t)M * N);
+      if (mode < 2) {
+        CK(cudaMemcpyAsync(y.data(), dy, y.size() * 4, cudaMemcpyDeviceToHost, st));
+      } else {
+        std::vector<bf16> yb((size_t)M * N);
+        CK(cudaMemcpyAsync(yb.data(), dyb, yb.size() * 2, cudaMemcpyDeviceToHost, st));
+        CK(cudaStreamSynchronize(st));
+        for (size_t i = 0; i < y.size(); i++) y[i] = __bfloat162float(yb[i]);
+      }
+      CK(cudaStreamSynchronize(st));
+      double num = 0, den = 0;
+      for (int m = 0; m < M; m++)
+        for (int n = 0; n < nc; n++) {
+          double r = mode == 1 ? 1.0 : 0.0;
+          for (int k = 0; k < K; k++)
+            r += (double)__half2float(__float2half_rn(__bfloat162float(x[(size_t)m * K + k]))) * hf(w[(size_t)n * K + k]);
+          const double d = y[(size_t)m * N + n] - r;
+          num += d * d, den += r * r;
+        }
+      printf("  M %3d %s: rel L2 err %.2e\n", M, mode == 0 ? "fp32" : mode == 1 ? "fp32 acc" : "bf16", std::sqrt(num / den));
+    }
+  }
+}
+
 static void test_one(const std::string& p, cudaStream_t st) {
+  if (!ST.has(p + ".trellis") && ST.has(p + ".weight")) return test_dense(p, st);
   HostLin h = host_lin(p);
   const int ncols = std::min(h.N, env_int("NCOLS", 256));
-  printf("== %s  K %d N %d bits %d codebook %s\n", p.c_str(), h.K, h.N, h.bits, h.cb == 1 ? "mcg" : "mul1");
+  printf("== %s  K %d N %d bits %g codebook %s\n", p.c_str(), h.K, h.N, h.hb / 2.0, h.cb == 1 ? "mcg" : "mul1");
   X3W w;
   w.cb = h.cb;
   w.tr = up(h.tr);
   w.suh = up(h.suh);
   w.svh = up(h.svh);
-  w.K = h.K, w.N = h.N, w.bits = h.bits;
+  w.K = h.K, w.N = h.N, w.bits = h.hb / 2, w.hb = h.hb;
   // 1. decode, bit for bit (the first 64 tiles of the first tile row + the last tile)
   {
     std::vector<half> g((size_t)h.K * h.N);
@@ -78,7 +146,7 @@ static void test_one(const std::string& p, cudaStream_t st) {
     uint16_t t[256];
     const int NT = h.N / 16, KT = h.K / 16;
     auto check_tile = [&](int tk, int tn) {
-      x3_host_decode_tile(&h.tr[((size_t)tk * NT + tn) * 8 * h.bits], h.bits, t, h.cb);
+      x3_host_decode_tile(&h.tr[((size_t)tk * NT + tn) * 4 * h.hb], h.hb, t, h.cb);
       for (int r = 0; r < 16; r++)
         for (int c = 0; c < 16; c++) {
           uint16_t gb;
@@ -172,9 +240,9 @@ static void test_grouped(int layer, int n, cudaStream_t st, const char* fmt = "l
     snprintf(nm, sizeof nm, fmt, layer, e);
     hs.push_back(host_lin(nm));
   }
-  const int K = hs[0].K, N = hs[0].N, bits = hs[0].bits;
+  const int K = hs[0].K, N = hs[0].N, hb = hs[0].hb;
   X3W w;
-  w.K = K, w.N = N, w.bits = bits, w.E = n;
+  w.K = K, w.N = N, w.bits = hb / 2, w.hb = hb, w.E = n;
   w.cb = hs[0].cb;
   std::vector<uint32_t> tr;
   std::vector<half> su, sv;
@@ -226,7 +294,7 @@ static void test_grouped(int layer, int n, cudaStream_t st, const char* fmt = "l
       }
     }
   }
-  printf("== grouped: layer %d, %d experts (%d bits), %d rows, %d jobs: rel L2 err %.2e\n", layer, n, bits, M, nj,
+  printf("== grouped: layer %d, %d experts (%g bits), %d rows, %d jobs: rel L2 err %.2e\n", layer, n, hb / 2.0, M, nj,
          std::sqrt(num / den));
 }
 
@@ -247,14 +315,14 @@ static void time_grouped(int layer, const char* fmt, cudaStream_t st) {
     }
   // TP_HALF=1: rank 0's TP=2 slice (w1 / w3: the first half of the columns; w2: the first half of the K rows)
   const bool half_tp = env_int("TP_HALF", 0) != 0, krow = strstr(fmt, "w2") != nullptr;
-  const int K0 = hs[0].K, N0 = hs[0].N, bits = hs[0].bits;
+  const int K0 = hs[0].K, N0 = hs[0].N, hb = hs[0].hb;
   const int K = half_tp && krow ? K0 / 2 : K0, N = half_tp && !krow ? N0 / 2 : N0;
   X3W w;
-  w.K = K, w.N = N, w.bits = bits, w.E = n * nrot;
+  w.K = K, w.N = N, w.bits = hb / 2, w.hb = hb, w.E = n * nrot;
   w.cb = hs[0].cb;
   std::vector<uint32_t> tr;
   std::vector<half> su, sv;
-  const size_t tw = (size_t)8 * bits;  // u32 words per 16x16 tile
+  const size_t tw = (size_t)4 * hb;  // u32 words per 16x16 tile
   for (auto& h : hs) {
     for (int kt = 0; kt < K / 16; kt++)  // trellis [K/16][N/16][tile]: keep tiles of the slice
       tr.insert(tr.end(), h.tr.begin() + ((size_t)kt * (N0 / 16)) * tw, h.tr.begin() + ((size_t)kt * (N0 / 16) + N / 16) * tw);
@@ -289,8 +357,8 @@ static void time_grouped(int layer, const char* fmt, cudaStream_t st) {
   float ms;
   CK(cudaEventElapsedTime(&ms, a, b));
   const double us = 1000.0 * ms / reps, gb = tr.size() * 4.0 / 1e9 / nrot;
-  printf("== grouped decode timing: layer %d %s, %d experts x 1 row, K %d N %d, %d bits, ksplit %d: %.1f us, %.1f GB/s\n",
-         layer, fmt, n, K, N, bits, ks, us, gb / (us * 1e-6));
+  printf("== grouped decode timing: layer %d %s, %d experts x 1 row, K %d N %d, %g bits, ksplit %d: %.1f us, %.1f GB/s\n",
+         layer, fmt, n, K, N, hb / 2.0, ks, us, gb / (us * 1e-6));
 }
 
 // BW=1: the GPU's plain read bandwidth (uint4 loads, grid-stride, summed so nothing is optimized away) over BW_MB

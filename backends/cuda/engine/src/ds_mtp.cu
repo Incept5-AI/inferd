@@ -402,8 +402,12 @@ void DsMtp::load(const std::string& dir) {
   if (main_proj.K != 3 * D || main_proj.N != D) DIE("dspark: main_proj is %d x %d", main_proj.K, main_proj.N);
   main_norm = m.up_plain<bf16>("mtp.0.main_norm.weight", "BF16", al);
   norm2 = m.up_plain<bf16>("mtp.2.norm.weight", "BF16", al);
-  membed = m.up_plain<bf16>("mtp.2.markov_head.embed.weight", "BF16", al);
-  mhead = m.up_plain<half>("mtp.2.markov_head.head.weight", "F16", al, (size_t)rank * Vl * 256, (size_t)Vl * 256);
+  // the 1214 packs name them markov_w1 (= the release's embed, BF16 byte for byte) and markov_w2 (= head, as F16):
+  // checked against the 1214 release by range reads, 15 Dec (results/ds1214-2026-12-14 section 10)
+  const bool mw = !m.has("mtp.2.markov_head.embed.weight") && m.has("mtp.2.markov_head.markov_w1.weight");
+  membed = m.up_plain<bf16>(mw ? "mtp.2.markov_head.markov_w1.weight" : "mtp.2.markov_head.embed.weight", "BF16", al);
+  mhead = m.up_plain<half>(mw ? "mtp.2.markov_head.markov_w2.weight" : "mtp.2.markov_head.head.weight", "F16", al,
+                           (size_t)rank * Vl * 256, (size_t)Vl * 256);
   // state + scratch
   const int nst = m.max_slots + m.n_snap, R = m.rows_cap;
   dring = dalloc<bf16>((size_t)NS * nst * DR * HD);
