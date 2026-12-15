@@ -469,6 +469,8 @@ constexpr double kBig = 1e18;
   X(DS_QMV_ROWS, Perf, None, Atoi, 8, "", -kBig, kBig, "DeepSeek: GEMV up to this many rows") \
   X(DS_GEMM16_ROWS, Perf, None, Atoi, 16, "", -kBig, kBig, "DeepSeek: bf16 GEMM from this many rows") \
   X(DS_XQMV, Perf, None, Atoi, 0, "", 0, 64, "DeepSeek MoE: from this many rows up to DS_GATHER_ROWS (decode, DSpark verify), routed experts through ds_xqmv: each expert's weights read once for every (row, pick) that chose it, per-pair bits = mxfp4_gather_qmv[_fast] (tools/ds_xqmv_test); 0 = off") \
+  X(DS_XPLAN_PAR, Perf, None, Flag, 1, "", 0, 1, "DeepSeek MoE (ds-mac, 15 Dec): ds_xqmv's plan (pairs grouped by expert) built by one threadgroup in parallel (ds_xplan_par) instead of one GPU thread (2.1 ms a call at 384 pairs); per-pair outputs bit-identical (tools/ds_xqmv_test). 0 = the serial ds_xplan") \
+  X(DS_XQMV_PHASED, Perf, None, Flag, 1, "", 0, 1, "DeepSeek MoE (ds-mac, 15 Dec): with DS_XQMV, decode-sized steps keep the phased FFN (DS_DEC_PHASES) with the plan, ds_xqmv2 gate/up and ds_xqmv down as levels of it (same kernels, same per-pair bits); 0 = DS_XQMV turns the phases off from its row count up (the old rule)") \
   X(DS_GATHER_ROWS, Perf, None, Atoi, 64, "", -kBig, kBig, "DeepSeek MoE: gather GEMVs up to this many rows") \
   X(DS_INDEX_GEMM_ROWS, Perf, None, Atoi, 16, "", -kBig, kBig, "DeepSeek indexer GEMM from this many rows") \
   X(DS_INDEX_NAX, Perf, None, Atoi, 64, "", -kBig, kBig, "DeepSeek indexer on NAX from this many rows") \

@@ -472,6 +472,12 @@ inline int ds_xmr(int rows) {
   return off || rows > 4 ? kXMR : rows > 2 ? 4 : 2;
 }
 inline void ds_xplan_run(Enc& e, const BufRef& ridx, const BufRef& plan, int np, int mr = kXMR) {
+  static const bool par = knob::i(KN::DS_XPLAN_PAR) > 0;  // ds-mac: one threadgroup in parallel (same per-pair bits)
+  if (par && np <= 1024) {
+    e.k("ds_xplan_par").buf(0, ridx).buf(1, plan).args(2, np).args(3, np).args(4, mr);
+    e.groups(MTLSizeMake(1, 1, 1), MTLSizeMake(1024, 1, 1));
+    return;
+  }
   e.k("ds_xplan").buf(0, ridx).buf(1, plan).args(2, np).args(3, np).args(4, mr);
   e.threads(MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
 }
@@ -1712,7 +1718,9 @@ struct Dsv41 {
             e.groups(MTLSizeMake(R, 1, 1), MTLSizeMake(32, 1, 1));
           };
           // DS_DEC_PHASES: router, shared expert and routed experts as 5 dependency levels (same kernels, same bits)
-          const bool phf = dec_phases && e.conc && !qat && R <= gather_rows && !(xqmv_rows > 0 && R >= xqmv_rows) && !router_rank &&
+          // ds-mac (15 Dec): DS_XQMV inside the phases (plan level after the router; xqmv2 gate/up, then xqmv down)
+          const bool phx = xqmv_rows > 0 && R >= xqmv_rows && y.w1.bits == 4;
+          const bool phf = dec_phases && e.conc && !qat && R <= gather_rows && (phx ? xqmv_phased : true) && !router_rank &&
                            R <= ds_rows_cap() && H % 64 == 0 && E_ % 8 == 0 &&
                            ds_rows_ok(y.s1, R) && ds_rows_ok(y.s3, R) && ds_rows_ok(y.s2, R) && mhc_fused;
           if (phf) {
@@ -1731,6 +1739,24 @@ struct Dsv41 {
             e.bar();
             // DS_XSKIP (timing only, outputs wrong): 1 drops the routed gate/up and down GEMVs, 2 only down, 3 only gate/up
             static const int xskip = knob::i(KN::DS_XSKIP, 0);
+            if (phx) {  // each picked expert's weights once for all its pairs (per-pair bits = the gather GEMVs')
+              BufRef plan = tmp(ds_xplan_ints(RK) * 4);
+              const int mr = ds_xmr(R);
+              ds_xplan_run(e, ridx, plan, RK, mr);
+              ds_run_lin(g, e, sa, y.s2, so, R);
+              e.bar();
+              ds_xqmv2_run(e, xn, y.w1, y.w3, plan, g1, u3, RK, K, mr);
+              e.bar();
+              e.k("ds_swiglu").buf(0, g1).buf(1, u3).buf(2, act).args(3, swa);
+              e.threads(MTLSizeMake(I, RK, 1), MTLSizeMake(256, 1, 1));
+              e.bar();
+              ds_xqmv_run(e, act, y.w2, plan, dn, RK, 1, mr);
+              e.bar();
+              struct { int H, k; } cbx{H, K};
+              e.k("ds_comb_expand").buf(0, dn).buf(1, iota).buf(2, rw).buf(3, so).buf(4, st).buf(5, mixF).args(6, cbx);
+              e.threads(MTLSizeMake(H, R, 1), MTLSizeMake(256, 1, 1));
+              e.phases_end();
+            } else {
             if (xskip != 1 && xskip != 3) {
               mx_gather_qmv(g, e, xn, H, y.w1, rowof, ridx, g1, RK, dummy);
               mx_gather_qmv(g, e, xn, H, y.w3, rowof, ridx, u3, RK, dummy);
@@ -1746,6 +1772,7 @@ struct Dsv41 {
             e.k("ds_comb_expand").buf(0, dn).buf(1, iota).buf(2, rw).buf(3, so).buf(4, st).buf(5, mixF).args(6, cba);
             e.threads(MTLSizeMake(H, R, 1), MTLSizeMake(256, 1, 1));
             e.phases_end();
+            }
           } else {
           {  // router logits as a GEMV, then the selection (one simdgroup per row)
             if (R <= ds_rows_cap() && H % 64 == 0 && E_ % 8 == 0)
@@ -1994,6 +2021,7 @@ struct Dsv41 {
   int gather_rows = knob::i(KN::DS_GATHER_ROWS);
   bool engram_async = knob::on(KN::DS_ENGRAM_ASYNC), eg_async_step = false;
   int xqmv_rows = knob::i(KN::DS_XQMV);  // MoE: gather GEMVs up to this many rows
+  bool xqmv_phased = knob::i(KN::DS_XQMV_PHASED) > 0;  // ds-mac: DS_XQMV inside the phased FFN (else phases off there)
   // DS_LMQA (p20-ds): sequences with at most this many rows in a step attend through ops::LatentMqaDecode (split-K
   // fp32, deterministic, window rows read in place from the ring); 0 = ds_attn3 / the prefill kernels for every row.
   int lmqa_rows = knob::i(KN::DS_LMQA);

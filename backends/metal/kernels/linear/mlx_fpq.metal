@@ -283,6 +283,44 @@ kernel void ds_xplan(device const int* ridx [[buffer(0)]], device int* plan [[bu
   }
   plan[0] = ng;
 }
+// ds_xplan_par (ds-mac, 15 Dec): the same plan built by one threadgroup in parallel (ds_xplan is one thread: 2.1 ms at
+// 384 pairs, 40 times a step). Groups are in expert order (ds_xplan: first appearance); within a group the pairs keep
+// increasing pair order; a group holds at most cap pairs. Each pair's arithmetic does not depend on its group, so the
+// outputs are bit-identical (tools/ds_xqmv_test). Expert ids < 512; launch with 1024 threads.
+kernel void ds_xplan_par(device const int* ridx [[buffer(0)]], device int* plan [[buffer(1)]], constant int& np [[buffer(2)]],
+                         constant int& maxg [[buffer(3)]], constant int& cap [[buffer(4)]], uint t [[thread_index_in_threadgroup]],
+                         uint nt [[threads_per_threadgroup]]) {
+  threadgroup int cnt[512];
+  threadgroup int gb[512];
+  threadgroup int rx[1024];
+  for (uint e = t; e < 512; e += nt) cnt[e] = 0;
+  for (uint p = t; p < (uint)np && p < 1024; p += nt) rx[p] = ridx[p];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint e = t; e < 512; e += nt) {
+    int c = 0;
+    for (int p = 0; p < np; p++) c += rx[p] == (int)e;
+    cnt[e] = c;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (t == 0) {
+    int g = 0;
+    for (int e = 0; e < 512; e++) { gb[e] = g; g += (cnt[e] + cap - 1) / cap; }
+    plan[0] = g;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint e = t; e < 512; e += nt)
+    for (int c = 0; c * cap < cnt[e]; c++) {
+      const int g = gb[e] + c;
+      plan[1 + 2 * g] = (int)e;
+      plan[2 + 2 * g] = min(cap, cnt[e] - c * cap);
+    }
+  for (uint p = t; p < (uint)np; p += nt) {
+    const int e = rx[p];
+    int slot = 0;
+    for (uint q = 0; q < p; q++) slot += rx[q] == e;
+    plan[1 + 2 * maxg + XMR * (gb[e] + slot / cap) + slot % cap] = (int)p;
+  }
+}
 // DUAL: two matrices of the same shape on the same x (gate and up) in one launch: grid y covers N / 8 of each; the second
 // half reads w2 / s2 and writes y2. Same per-output arithmetic.
 // MR (p20-ds verify row cost, IDEAS #59): the most pairs a group holds (ds_xplan's cap); accumulators sized for it.
