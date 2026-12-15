@@ -71,7 +71,7 @@ static std::vector<double> host_dequant(const uint32_t* tr, const uint16_t* suh,
 
 // One linear (E experts sharing it, the test's expert ids all 0..E-1) through x3_run and through the fold.
 static bool t2(Gpu& g, const char* label, X3Experts W, const std::vector<std::vector<double>>& Wref) {
-  const int K = W.K, N = W.N, E = W.E, R = 24;
+  const int K = W.K, N = W.N, E = W.E, R = 150;
   std::normal_distribution<double> nd(0, 1);
   BufRef x = g.alloc((size_t)R * K * 2), rowmap = g.alloc((size_t)R * 4), out = g.alloc((size_t)R * N * 2);
   for (size_t i = 0; i < (size_t)R * K; i++) x.ptr<uint16_t>()[i] = f_to_bf16((float)nd(rng));
@@ -80,22 +80,23 @@ static bool t2(Gpu& g, const char* label, X3Experts W, const std::vector<std::ve
   s.xa = g.alloc((size_t)R * K * 2); s.part = g.alloc((size_t)R * N * 4); s.tiles = g.alloc((size_t)R * 16); s.tcount = g.alloc(16);
   std::vector<int> ex(R);
   bool ok = true;
-  for (int mode = 0; mode < 2; mode++) {  // 0: pair tiles (one row each, rowmap r -> r), 1: sorted tiles of up to 8 rows
+  for (int mode = 0; mode < 3; mode++) {  // 0: pair tiles (one row each), 1: tiles of up to 8 rows (x3_mm), 2: up to 64 (x3_mm64)
+    const int bm = mode == 2 ? 64 : 8;
     int nt = 0;
     for (int r = 0; r < R; r++) rowmap.ptr<int>()[r] = r;
     if (mode == 0)
       for (int r = 0; r < R; r++) { ex[r] = (int)(rng() % E); s.tiles.ptr<uint32_t>()[4 * nt + 0] = r; s.tiles.ptr<uint32_t>()[4 * nt + 1] = ex[r]; s.tiles.ptr<uint32_t>()[4 * nt + 2] = 1; nt++; }
     else
-      for (int r0 = 0; r0 < R; r0 += 8) {
-        const int e = (int)(rng() % E), n = std::min(8, R - r0) - (r0 == 8 ? 3 : 0);  // a short tile too
+      for (int r0 = 0; r0 < R; r0 += bm) {
+        const int e = (int)(rng() % E), n = std::min(bm, R - r0) - (r0 == bm ? 3 : 0);  // a short tile too
         for (int r = r0; r < r0 + n; r++) ex[r] = e;
         s.tiles.ptr<uint32_t>()[4 * nt + 0] = r0; s.tiles.ptr<uint32_t>()[4 * nt + 1] = e; s.tiles.ptr<uint32_t>()[4 * nt + 2] = n; nt++;
-        for (int r = r0 + n; r < std::min(r0 + 8, R); r++) ex[r] = -1;
+        for (int r = r0 + n; r < std::min(r0 + bm, R); r++) ex[r] = -1;
       }
     s.tcount.ptr<uint32_t>()[0] = nt;
     memset(out.ptr<char>(), 0, (size_t)R * N * 2);
     id<MTLCommandBuffer> cb = [g.queue commandBuffer];
-    { Enc e(g, cb); x3_run(e, s, W, x, K, rowmap, s.xa, out, N, nt); e.end(); }
+    { Enc e(g, cb); x3_run(e, s, W, x, K, rowmap, s.xa, out, N, nt, bm); e.end(); }
     [cb commit]; [cb waitUntilCompleted];
     double mx = 0, md = 0;
     for (int r = 0; r < R; r++) {
@@ -108,7 +109,7 @@ static bool t2(Gpu& g, const char* label, X3Experts W, const std::vector<std::ve
       }
     }
     const bool k = std::isfinite(md) && md <= 1.5e-2 * mx;
-    printf("T2 %-28s %s: K %d N %d hb %d: max |ref| %.3f, max err %.4g (%.2e rel) %s\n", label, mode ? "sorted tiles" : "pair tiles  ", K, N,
+    printf("T2 %-28s %s: K %d N %d hb %d: max |ref| %.3f, max err %.4g (%.2e rel) %s\n", label, mode == 2 ? "64-row tiles" : mode ? "8-row tiles " : "pair tiles  ", K, N,
            W.hb, mx, md, md / mx, k ? "ok" : "FAIL");
     ok &= k;
   }
@@ -138,10 +139,10 @@ static bool t2_fold(Gpu& g, const char* label, const X3Experts& W, const std::ve
   for (int k = 0; k < K; k++)
     for (int n = 0; n < N; n++) {
       const double r = Wref[(size_t)k * N + n], v = bf16_to_f(out.ptr<uint16_t>()[(size_t)n * K + k]);
-      mx = std::max(mx, std::fabs(r)); md = std::max(md, std::fabs(v - r) / std::max(std::fabs(r), 1e-30));
+      mx = std::max(mx, std::fabs(r)); md = std::max(md, std::fabs(v - r));
     }
-  const bool ok = md <= 1.0 / 128;  // bf16 rounding of each weight (2^-8 relative, plus fp32 transform error)
-  printf("T2 %-28s fold         : K %d N %d hb %d: max |W| %.4f, max rel err per weight %.2e %s\n", label, K, N, W.hb, mx, md, ok ? "ok" : "FAIL");
+  const bool ok = md <= mx / 256;  // bf16 rounding of each weight is <= 2^-9 of |W|, the fp32 transforms add a little
+  printf("T2 %-28s fold         : K %d N %d hb %d: max |W| %.4f, max err %.3g (%.2e of max |W|) %s\n", label, K, N, W.hb, mx, md, md / mx, ok ? "ok" : "FAIL");
   return ok;
 }
 

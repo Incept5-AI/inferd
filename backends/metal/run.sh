@@ -837,6 +837,9 @@ elif [[ ${1:-} == start ]]; then
                SIZING="$SIZING, DSpark drafts (DS_DSPARK=$DS_DSPARK for up to $DS_DSPARK_SEQS requests)"
              fi ;;
     esac
+    # EXL3 packs (Mia 1214: ~192 GiB resident, Engram from DS_ENGRAM_FP8 on disk) and DS_X3_EXPERTS (a pack's experts
+    # beside the oQ4e's spine, ~196 GiB) fit a 256 GB Mac's 224 GiB GPU budget (ds-256, 15 Dec).
+    if [[ $BR == ds ]] && { [[ -n ${DS_X3_EXPERTS:-} ]] || grep -q -E '"quant_method": *"exl3"' $MODEL/config.json; }; then BRMIN=256; fi
     int_in agents "$RUNNING" 1 4096
     int_in max_ctx "$MAXCTX" 256 16777216
     if (( RAM_GB < BRMIN )) && [[ ${INFERD_OVER_BUDGET:-0} != 1 ]]; then

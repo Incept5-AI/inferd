@@ -1890,14 +1890,14 @@ struct Dsv41 {
               struct { int K, div; } gta{H, K};
               e.k("moe_gather").buf(0, xe).buf(1, perm).buf(2, xs).args(3, gta);
               e.threads(MTLSizeMake(H, RK, 1), MTLSizeMake(256, 1, 1));
-              const int mt = (RK + 7) / 8 + std::min(E_, RK);
-              struct { int E, M, BM, max_tiles; } ta{E_, RK, 8, mt};
+              const int bm = 64, mt = (RK + bm - 1) / bm + std::min(E_, RK);  // x3_mm64: each expert decoded once per 64 rows
+              struct { int E, M, BM, max_tiles; } ta{E_, RK, bm, mt};
               e.k("ds_a8_tiles").buf(0, offs).buf(1, x3s.tiles).buf(2, x3s.tcount).args(3, ta);
               e.threads(MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
-              x3_run(e, x3s, y.xw1, xs, H, iota, x3s.xa, g1, I, mt);
-              x3_run(e, x3s, y.xw3, xs, H, iota, x3s.xb, u3, I, mt);
+              x3_run(e, x3s, y.xw1, xs, H, iota, x3s.xa, g1, I, mt, bm);
+              x3_run(e, x3s, y.xw3, xs, H, iota, x3s.xb, u3, I, mt, bm);
               swiglu_routed(perm);
-              x3_run(e, x3s, y.xw2, act, I, iota, x3s.xa, dn, H, mt);
+              x3_run(e, x3s, y.xw2, act, I, iota, x3s.xa, dn, H, mt, bm);
             }
           } else if (R <= gather_rows && xqmv_rows > 0 && R >= xqmv_rows && mx4) {
             // several rows: each expert's weights once for every pair that picked it (same per-pair bits as below)

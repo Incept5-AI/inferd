@@ -114,6 +114,63 @@ template <int HB>
     device float*, device const uint4*, device const uint*, constant X3MmArgs&, uint2, uint, uint);
 X3_MM(4) X3_MM(5) X3_MM(6) X3_MM(8) X3_MM(10) X3_MM(12) X3_MM(16)
 
+// Prefill: tiles of up to 64 rows of one expert (ds_a8_tiles BM 64). A threadgroup = 4 simdgroups, a 64-column strip:
+// per 16-deep k step each simdgroup decodes one 16x16 tile (its 16 columns) into threadgroup memory, the rows' xh are
+// staged beside it, and each simdgroup multiplies its 16 rows x 64 columns on 8x8 simdgroup matrices (fp32 acc).
+// grid: threadgroups (ceil(N / 64), max_tiles) x 128.
+template <int HB>
+[[kernel]] void x3_mm64(device const half* xh [[buffer(0)]], device const uint* tr [[buffer(1)]],
+                        device float* part [[buffer(2)]], device const uint4* tiles [[buffer(3)]],
+                        device const uint* tcount [[buffer(4)]], constant X3MmArgs& p [[buffer(5)]],
+                        uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                        uint lane [[thread_index_in_simdgroup]], uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup half Ws[16][64];
+  threadgroup half Xs[64][16];
+  threadgroup float Os[64][64];
+  if (tg.y >= tcount[0]) return;
+  const uint4 t = tiles[tg.y];
+  const int NT = p.N / 16, KT = p.K / 16, tn = int(tg.x) * 4 + int(sg);
+  const int rows = min(int(t.z), 64), g = int(lane) >> 2, q = int(lane) & 3;
+  const bool live = tn < NT;
+  device const uint* w = tr + (size_t)t.y * p.estride + (size_t)(live ? tn : 0) * 4 * HB;
+  simdgroup_float8x8 acc[2][8];
+  for (int i = 0; i < 2; i++)
+    for (int j = 0; j < 8; j++) acc[i][j] = simdgroup_float8x8(0.f);
+  for (int kt = 0; kt < KT; kt++) {
+    half v[8];
+    if (live) x3_decode_lane<HB>(w + (size_t)kt * NT * 4 * HB, int(lane), v);
+    else for (int j = 0; j < 8; j++) v[j] = 0.h;
+    for (int j = 0; j < 8; j++) Ws[2 * q + (j & 1) + 8 * ((j >> 1) & 1)][int(sg) * 16 + g + 8 * (j >> 2)] = v[j];
+    for (int i = int(tid); i < 64 * 16; i += 128) {  // 64 rows x 16 k of xh (zero past the tile's rows)
+      const int r = i >> 4, k = i & 15;
+      Xs[r][k] = r < rows ? xh[(size_t)(t.x + r) * p.K + kt * 16 + k] : 0.h;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int kk = 0; kk < 16; kk += 8) {
+      simdgroup_half8x8 a0, a1, b;
+      simdgroup_load(a0, &Xs[int(sg) * 16][kk], 16);
+      simdgroup_load(a1, &Xs[int(sg) * 16 + 8][kk], 16);
+      for (int j = 0; j < 8; j++) {
+        simdgroup_load(b, &Ws[kk][j * 8], 64);
+        simdgroup_multiply_accumulate(acc[0][j], a0, b, acc[0][j]);
+        simdgroup_multiply_accumulate(acc[1][j], a1, b, acc[1][j]);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  for (int i = 0; i < 2; i++)
+    for (int j = 0; j < 8; j++) simdgroup_store(acc[i][j], &Os[int(sg) * 16 + i * 8][j * 8], 64);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const int n0 = int(tg.x) * 64;
+  for (int i = int(tid); i < 64 * 64; i += 128) {
+    const int r = i >> 6, n = i & 63;
+    if (r < rows && n0 + n < p.N) part[(size_t)(t.x + r) * p.N + n0 + n] = Os[r][n];
+  }
+}
+#define X3_MM64(HB) template [[host_name("x3_mm64_" #HB)]] [[kernel]] void x3_mm64<HB>(device const half*, device const uint*, \
+    device float*, device const uint4*, device const uint*, constant X3MmArgs&, uint2, uint, uint, uint);
+X3_MM64(4) X3_MM64(5) X3_MM64(6) X3_MM64(8) X3_MM64(10) X3_MM64(12) X3_MM64(16)
+
 struct X3OutArgs { int N, ldo; };
 // grid: threadgroups (N / 128, X3_BM, max_tiles) x 32 threads.
 kernel void x3_had_out(device const float* part [[buffer(0)]], device const half* svh [[buffer(1)]],

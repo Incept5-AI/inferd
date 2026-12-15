@@ -197,17 +197,18 @@ struct X3Scratch {
   int max_tiles = 0;
 };
 // out[tile rows] = (x[rowmap[row]] @ W_e) for every tile (row0, e, rows); x bf16 rows of stride ldx.
+// bm: the tile list's most rows a tile (8: x3_mm, decoded per 8 rows; 64: x3_mm64, simdgroup matrices).
 inline void x3_run(Enc& e, const X3Scratch& s, const X3Experts& W, const BufRef& x, int ldx, const BufRef& rowmap,
-                   const BufRef& xh, const BufRef& out, int ldo, int max_tiles) {
+                   const BufRef& xh, const BufRef& out, int ldo, int max_tiles, int bm = 8) {
   struct { int K, ldx, max_tiles; } ia{W.K, ldx, max_tiles};
   e.k("x3_had_in").buf(0, x).buf(1, rowmap).buf(2, W.suh).buf(3, xh).buf(4, s.tiles).buf(5, s.tcount).args(6, ia);
-  e.groups(MTLSizeMake(W.K / 128, 8, max_tiles), MTLSizeMake(32, 1, 1));
+  e.groups(MTLSizeMake(W.K / 128, bm, max_tiles), MTLSizeMake(32, 1, 1));
   char name[16];
-  snprintf(name, sizeof name, "x3_mm_%d", W.hb);
+  snprintf(name, sizeof name, bm > 8 ? "x3_mm64_%d" : "x3_mm_%d", W.hb);
   struct { int K, N; uint64_t estride; } ma{W.K, W.N, (uint64_t)W.estride};
   e.k(name).buf(0, xh).buf(1, W.tr).buf(2, s.part).buf(3, s.tiles).buf(4, s.tcount).args(5, ma);
   e.groups(MTLSizeMake((W.N / 16 + 3) / 4, max_tiles, 1), MTLSizeMake(128, 1, 1));
   struct { int N, ldo; } oa{W.N, ldo};
   e.k("x3_had_out").buf(0, s.part).buf(1, W.svh).buf(2, out).buf(3, s.tiles).buf(4, s.tcount).args(5, oa);
-  e.groups(MTLSizeMake(W.N / 128, 8, max_tiles), MTLSizeMake(32, 1, 1));
+  e.groups(MTLSizeMake(W.N / 128, bm, max_tiles), MTLSizeMake(32, 1, 1));
 }
