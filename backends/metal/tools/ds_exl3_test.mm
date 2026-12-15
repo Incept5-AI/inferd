@@ -193,6 +193,20 @@ static void bench(Gpu& g) {
     char w[64]; snprintf(w, sizeof w, "pairs %d (1 row)", P);
     run(w, P, 1, (double)P * K * N);
   }
+  for (int P : {48, 96, 384}) {  // decode pairs grouped by expert (DS_X3_SORT_ROWS): random picks, 8-row tiles
+    std::vector<int> pick(P);
+    for (auto& v : pick) v = (int)(rng() % E);
+    std::sort(pick.begin(), pick.end());
+    int nt = 0;
+    for (int i = 0; i < P;) {
+      int j = i;
+      while (j < P && pick[j] == pick[i] && j - i < 8) j++;
+      uint32_t* t = s.tiles.ptr<uint32_t>() + 4 * nt; t[0] = i; t[1] = pick[i]; t[2] = j - i; nt++;
+      i = j;
+    }
+    char w[64]; snprintf(w, sizeof w, "pairs %d grouped, %d tiles", P, nt);
+    run(w, nt, 8, (double)nt * K * N);
+  }
   for (int bm : {8, 64, 65})  // 65: 64-row tiles on matmul2d
     for (int R : {2048, 4096, 12288}) {
       s.nax = bm == 65;
