@@ -45,7 +45,13 @@ template <int HB> inline void x3_decode_lane(device const uint* tile, int lane, 
   const uint c = HB >= 5 ? tile[(w0 + 2) % W32] : 0u, d = HB >= 12 ? tile[(w0 + 3) % W32] : 0u;
   // (64-bit windows measured faster than 32-bit selects on M5 Ultra: 4.84 vs 6.38 ms for 384 decode pairs)
   const ulong hi = (ulong(a) << 32) | ulong(b), lo = (ulong(c) << 32) | ulong(d);
-  for (int j = 0; j < 8; j++) v[j] = x3_mul1(x3_win16(hi, lo, off + x3_off<HB>(j)));
+  if (x3_off<HB>(7) + 16 <= 64) {
+    // one variable shift: the lane's 64 bits from `off`, then every window at a compile-time position in them
+    const ulong al = off == 0 ? hi : (hi << off) | (lo >> (64 - off));
+    for (int j = 0; j < 8; j++) v[j] = x3_mul1(uint(al >> (48 - x3_off<HB>(j))) & 0xffffu);
+  } else {
+    for (int j = 0; j < 8; j++) v[j] = x3_mul1(x3_win16(hi, lo, off + x3_off<HB>(j)));
+  }
 }
 
 // Unnormalised Walsh-Hadamard of 128 values, 4 consecutive per lane (Sylvester / natural order), as fwht128.
