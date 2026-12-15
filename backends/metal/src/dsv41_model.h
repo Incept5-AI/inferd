@@ -706,6 +706,15 @@ struct Dsv41 {
     drop(s.tail_st); drop(s.tail_mix);  // the cone ring (it stayed in the residency set: ~105 MiB a freed sequence)
     [g.resident commit];
   }
+  // A finished sequence kept for its prefix (ds_server's cache): without DS_REPLAY its cone ring is never read again
+  // (restore() clears the tail), so it is released here and allocated again by restore(): ~105 MiB less per kept
+  // sequence on DeepSeek V4.1 (ds-256: 64 agents on a 256 GB Mac).
+  void park_seq(DsSeq& s) {
+    if (replay_rows > 0 || !s.tail_st.buf) return;
+    g.release(s.tail_st.buf); g.release(s.tail_mix.buf);  // out of the residency set; ARC frees them with the BufRefs
+    s.tail_st = {}; s.tail_mix = {};
+    s.tail_end = -1; s.tail_n = 0;
+  }
 
   void load(const std::string& tables_json, int max_rows_) {
     c.parse(ck.config);
@@ -935,10 +944,11 @@ struct Dsv41 {
 
   // Bytes one request holds on the GPU in ds_server: its sequence (seq_bytes), the exact prefill cone's ring (tail_st,
   // tail_mix, when the cone is on) and its prompt-end snapshot (window rings, pending rows, the cone ring under replay).
-  size_t req_bytes(int cap) const {
+  // kept = true: a finished sequence in the cache (park_seq has released its cone ring unless DS_REPLAY keeps it).
+  size_t req_bytes(int cap, bool kept = false) const {
     const size_t cone = cone_mid > 0 ? (size_t)cone_ring * 4 * H * 2 + (size_t)cone_ring * 24 * 4 : 0;
     const size_t snap = (size_t)c.layers * kDsRing * D * 2 + (size_t)c.layers * 2 * D * 2 + (replay_rows > 0 ? cone : 0);
-    return seq_bytes(cap) + cone + snap;
+    return seq_bytes(cap) + (kept && replay_rows == 0 ? 0 : cone) + snap;
   }
   // Bytes a sequence of `cap` tokens holds in caches (for admission).
   size_t seq_bytes(int cap) const {
@@ -1011,6 +1021,7 @@ struct Dsv41 {
   }
   void restore(DsSeq& s, const DsSnap& sn) {
     if (sn.dec_stale) { fprintf(stderr, "deepseek_v41: restore of a snapshot taken mid-prompt (DS_CONE tail not kept)\n"); abort(); }
+    if (cone_mid > 0 && !s.tail_st.buf) { s.tail_st = g.alloc((size_t)cone_ring * 4 * H * 2); s.tail_mix = g.alloc((size_t)cone_ring * 24 * 4); }  // park_seq
     s.pos = sn.pos; s.hist = sn.hist; s.G = sn.G;
     s.tail_end = -1; s.tail_n = 0; s.dec_stale = false;  // the cone's tail ring is not part of a snapshot
     id<MTLCommandBuffer> cb = [g.queue commandBuffer];
