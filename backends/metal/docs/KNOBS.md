@@ -426,7 +426,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `SPILL_PERSIST` | same-bits | all | 0 | 0 | 0 | 0 | SSD tier survives restarts |
 | `WARMUP` | same-bits | all | 1 | 1 | 1 | 1 | warm-up requests before the socket listens |
 | `SPEC_ROWS` | bit-changing? | qwen dense (dflash2) | 0* | 0* | 0* | 0* | verify rows the drafter scratch, logits and GDN tapes are sized for (0: the old sizing) [default: Scheduler::spec_rows_cap(max_running, drafter block)] |
-| `DS_DEC_PER_PF` | bit-changing? | deepseek | 1 | 1 | 1 | 1 | DeepSeek server with DS_CLASS: decode steps between two prompt-chunk steps while both kinds wait (1 = alternate; more favours the decoding requests over the prefilling ones). Scheduling only: replies do not change |
+| `DS_DEC_PER_PF` | bit-changing? | deepseek | 1 | 1 | 1 | 1 | DeepSeek server with DS_CLASS (0, ds-mac 15 Dec: every waiting prompt chunk runs before the next decode step): decode steps between two prompt-chunk steps while both kinds wait (1 = alternate; more favours the decoding requests over the prefilling ones). Scheduling only: replies do not change |
 | `DS_SEQ_CAP` | bit-changing? | deepseek | 0* | 0* | 0* | 0* | DeepSeek server: tokens per sequence slot [default: max_ctx] |
 | `DS_CACHE_SEQS` | bit-changing? | deepseek | 0* | 0* | 0* | 0* | DeepSeek server: finished sequences kept for reuse [default: 2 x max_running] |
 | `PRETOUCH` | same-bits | all | 0 | 0 | 0 | 0 | touch every page of each GPU buffer when it is allocated (it is zero then): the whole footprint is physical at load, so a server that does not fit fails at load rather than at its first step, when the untouched KV pool and scratch are first backed (GLM-5.3-Flash, 256 GB Studio, 23 Nov: free fell 30 ... |

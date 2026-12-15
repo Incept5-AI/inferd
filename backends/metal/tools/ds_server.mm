@@ -63,7 +63,7 @@ int main(int argc, char** argv) {
   // up to DS_ROWS rows are batch invariant: ds_batch_test), so a served reply equals the same request sent alone.
   // DS_DEC_PER_PF decode steps run between two chunk steps while both kinds wait. 0: one mixed step (the old rule).
   const bool cls = knob::i(KN::DS_CLASS) > 0;
-  const int dec_per_pf = std::max(1, knob::i(KN::DS_DEC_PER_PF));
+  const int dec_per_pf = std::max(0, knob::i(KN::DS_DEC_PER_PF));  // 0 (ds-mac): prompt chunks first, decode waits
   unsigned long long steps_dec = 0, steps_pf = 0, steps_mix = 0;
   // More decoding requests than DS_ROWS: a decode round is several steps of at most DS_ROWS rows (each request one
   // row a round), so every decode step stays on the batch-invariant row kernels whatever the number of requests.
