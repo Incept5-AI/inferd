@@ -13,6 +13,7 @@
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
+#include <array>
 #include <deque>
 #include <list>
 #include <memory>
@@ -99,6 +100,13 @@ int main(int argc, char** argv) {
     uint64_t ch_id = 0;
     int ch_pos = -1, ch_d[8];
     size_t sp_chained = 0, sp_early_bad = 0;
+    const int dspark_seqs = dr ? knob::i(KN::DS_DSPARK_SEQS) : 1;  // drafted rounds of up to this many requests
+    const int multi_k = knob::i(KN::DS_DSPARK_MULTI_K);
+    size_t sp_mrounds = 0, sp_macc = 0, sp_mrows = 0, sp_msteps = 0;  // per request taking part in a drafted round of 2+
+    // a drafted round of 2+ requests must stay a decode-shaped step on the row kernels: each item <= DS_MID_DEC rows
+    // (8; above it the step is not decode-shaped and the row cap drops to 8) and all items <= min(DS_ROWS, 32) rows
+    const int multi_item = knob::i(KN::DS_MID_DEC) > 0 ? knob::i(KN::DS_MID_DEC) : 8;
+    const int multi_rows = knob::i(KN::DS_ROWS) > 0 ? std::min(knob::i(KN::DS_ROWS), 32) : 0;
     printf("ds_server: deepseek_v41 loaded in %.1f s; max_running %d, step_tokens %d, max_ctx %d\n",
            CFAbsoluteTimeGetCurrent() - t0, max_running, step_tokens, max_ctx);
     fflush(stdout);
@@ -249,6 +257,51 @@ int main(int argc, char** argv) {
             return;  // released by srv::serve after the round (retire)
           }
         }
+        // DS_DSPARK_SEQS (ds-mac, 15 Dec): a drafted round for 2..dspark_seqs greedy requests that all decode, with nobody
+        // prefilling or waiting. Each request drafts its own block from its own context; one verify step takes every
+        // request's anchor + drafts as all_rows items. The step is decode-shaped (each item <= kVerifyMax + 1 rows) and
+        // stays within the row kernels' cap, whose per-row bits do not depend on the other rows (DS_ROWS, IDEAS #76), so
+        // each request keeps exactly the tokens it would decode plainly.
+        if (dr && dspark_seqs > 1 && running.size() >= 2 && (int)running.size() <= dspark_seqs && tok.waiting == 0 &&
+            multi_rows > 0) {
+          bool ok = true;
+          for (Req* r : running) ok = ok && r->done_pref == (int)r->prompt.size() && r->plain_greedy() && !r->finished;
+          const int n = (int)running.size(), cap = multi_rows;
+          int kq = std::min({multi_k, dr->W, Dsv41::kVerifyMax, dspark_k, multi_item - 1});
+          while (kq > 0 && n * (kq + 1) > cap) kq--;  // every request's block fits the row kernels' cap
+          if (ok && kq > 0) {
+            std::vector<int> kk(n), P(n), anchor(n);
+            std::vector<std::array<int, 8>> d(n);
+            std::vector<Dsv41::Item> vi;
+            int any = 0;
+            for (int i = 0; i < n; i++) {
+              Req& r = *running[i];
+              DsSeq& s = *r.seq;
+              anchor[i] = r.gen.back(); P[i] = s.pos;
+              kk[i] = std::max(0, std::min(kq, r.max_tokens - (int)r.gen.size() - 1));
+              if (kk[i] > 0) dr->draft(s, anchor[i], P[i], d[i].data());
+              vi.push_back({&s, {anchor[i]}, true});
+              for (int j = 0; j < kk[i]; j++) vi.back().toks.push_back(d[i][j]);
+              any += kk[i];
+            }
+            if (any > 0) {
+              ch_pos = -1;
+              std::vector<int> pk(n * (kq + 1) + 1);
+              m.step(vi, nullptr, pk.data());
+              sp_msteps++;
+              for (int i = 0, r0 = 0, t0 = 0; i < n; r0 += kk[i] + 1, t0 += m.rows_out[i], i++) {  // r0: pick rows; t0: tap rows
+                Req& r = *running[i];
+                int a = 0;
+                while (a < kk[i] && d[i][a] == pk[r0 + a]) a++;
+                m.verify_keep(*r.seq, P[i], a + 1);
+                dr->ingest(*r.seq, t0, P[i], a + 1);
+                sp_mrounds++; sp_macc += a; sp_mrows += kk[i] + 1;
+                for (int j = 0; j <= a && !r.finished; j++) emit(r, j < a ? d[i][j] : pk[r0 + a]);
+              }
+              return;
+            }
+          }
+        }
         // one step: decode rows first, then prefill chunks up to the budget
         std::vector<Dsv41::Item> items;
         std::vector<Req*> who;
@@ -373,6 +426,14 @@ int main(int argc, char** argv) {
         else m.step(items, logits.data());
         (pass == 0 ? steps_dec : pass == 1 ? steps_pf : steps_mix)++;
         if (pass == 1) { dec_run = 0; last_adm = turn_last; } else if (pass == 0 && !round_open && dec_run < (1 << 20)) dec_run++;
+        // DS_DSPARK_SEQS > 1: a plain decode step of at most that many requests also gives the drafter their new rows, so
+        // a later drafted round drafts from a complete context (drafts only; the step's tokens are already chosen)
+        if (dr && dspark_seqs > 1 && pass != 1 && n_dec <= dspark_seqs)
+          for (size_t i = 0, r0 = 0; i < items.size(); r0 += m.rows_out[i], i++) {
+            Req& q = *who[i];
+            if (q.done_pref < (int)q.prompt.size() || m.rows_out[i] != 1) continue;
+            dr->ingest(*q.seq, (int)r0, q.seq->pos - 1, 1);
+          }
         if (dr)  // DSpark context: the last rows of every prompt chunk (taps rows follow the items' rows at the step's end)
           for (size_t i = 0, r0 = 0; i < items.size(); r0 += m.rows_out[i], i++) {
             Req& q = *who[i];
@@ -395,6 +456,9 @@ int main(int argc, char** argv) {
       e.gone = [&] {
         printf("ds_server: client disconnected; steps so far: %llu decode, %llu prompt chunk, %llu mixed (DS_CLASS %d, DS_DEC_PER_PF %d; %llu chunks packed beside another)\n",
                steps_dec, steps_pf, steps_mix, (int)cls, dec_per_pf, packed_chunks);
+        if (sp_msteps)
+          printf("ds_server: dspark rounds of 2+ requests: %zu steps, %zu request rounds, %zu drafts accepted of %zu verified rows (%.2f tokens a request round)\n",
+                 (size_t)sp_msteps, sp_mrounds, sp_macc, sp_mrows, sp_mrounds ? 1.0 + (double)sp_macc / sp_mrounds : 0.0);
         fflush(stdout);
       };
       srv::serve(e, fd, max_out, out_stall);
