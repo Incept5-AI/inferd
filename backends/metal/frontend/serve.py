@@ -67,7 +67,7 @@ def _version():
                 return ln.split(None, 1)[1].strip()
     except OSError:
         pass
-    return "0.7.6"
+    return "0.7.7"
 
 
 VERSION = _version()  # inferd; GET /version

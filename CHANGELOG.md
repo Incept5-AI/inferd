@@ -13,6 +13,12 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 
 ## [Unreleased]
 
+## [0.7.7] - 2026-12-15
+
+DeepSeek V4.1 Flash 1214 on the Mac and the DGX Spark, and seven opt-in Qwen4-35B-A3B / Flash-Next speedups from pull
+request #44 (Helder Feixas). With those knobs unset, every Qwen4-35B-A3B, Qwen3.8-Flash-Next and Qwen3.8-27B start
+computes what 0.7.6 does.
+
 ### Added
 - DGX Spark, DeepSeek V4.1 Flash: **the 1214 release** (`deepseek-ai/DeepSeek-V4.1-Flash-1214`, same architecture and
   tokenizer as 1017, every weight new) through its EXL3 packs. Tested: `Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw`
@@ -26,6 +32,9 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
   BF16 Engram q/k weights, an all-zero `compressor.ape`). KL against the 1214 release reference on our 24,576-position
   panel: mean 0.062, top-1 0.912 (the 1017 pack on the same panel: 0.105, 0.898). A 1214 pack takes ~1.3 GiB more
   device memory a rank than the 1017 pack at the same settings.
+- Mac, DeepSeek V4.1 Flash: the 1214 release as `mlx-community/DeepSeek-V4.1-Flash-1214-oQ4e-mtp` on a Mac Studio M5
+  Ultra 512 GB, images included; the 1017 oQ4e still loads. Exact preset, `bench/quick64.py`, mean of 5 runs: 8 agents
+  138.5 tok/s and 16 agents 160.0, against 136.2 and 156.0 for the 1017 checkpoint.
 - `engine/tools/ds_memguard.sh` is now in the Spark tarball (docs/SPARK.md named it, but releases did not ship it).
 
 - Mac, Flash-Next and Qwen4-35B-A3B: **seven opt-in speedups from pull request #44 by Helder Feixas (@hfeixas),
