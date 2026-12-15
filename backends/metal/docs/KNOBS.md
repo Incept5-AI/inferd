@@ -1,6 +1,6 @@
 # inferd knobs
 
-Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 584 knobs: 53 same-bits, 93 bit-changing, 239 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 81 experimental, 118 tooling.
+Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 586 knobs: 53 same-bits, 93 bit-changing, 241 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 81 experimental, 118 tooling.
 
 Values are those after the preset layer and before any model rule; `*` = the default has a model / machine / launch rule (see the doc). `--knobs` (or `INFERD_KNOBS=1`) prints the same table from a binary; `--print-config` prints the values a loaded server resolved.
 
@@ -120,7 +120,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `X1_PICK` | bit-changing | all | 0 | 0 | 0 | 0 | StepPipeline (refactor X1, stage 2): a greedy row without a grammar or logit processing takes its token from the GPU's pick ring (row_pick: the host argmax's rule, lowest index on ties) instead of a host argmax over the logits, and a lone decode row's token is fed from the previous step's pick on th... |
 | `X1_LOOK` | bit-changing | all | 0 | 0 | 0 | 0 | StepPipeline (refactor X1, stage 3; needs X1_PICK=1 and no drafter): while every running request decodes greedily with no grammar, logit processing or logprobs and nothing waits, step n+1 (tokens fed from step n's picks on the GPU) is recorded and submitted before step n's picks are read. Drains (wa... |
 
-## perf (250)
+## perf (252)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -349,7 +349,9 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `DS_XQMV` | bit-changing? | deepseek | 0 | 0 | 0 | 0 | DeepSeek MoE: from this many rows up to DS_GATHER_ROWS (decode, DSpark verify), routed experts through ds_xqmv: each expert's weights read once for every (row, pick) that chose it, per-pair bits = mxfp4_gather_qmv[_fast] (tools/ds_xqmv_test); 0 = off |
 | `DS_XPLAN_PAR` | bit-changing? | deepseek | 1 | 1 | 1 | 1 | DeepSeek MoE (ds-mac, 15 Dec): ds_xqmv's plan (pairs grouped by expert) built by one threadgroup in parallel (ds_xplan_par) instead of one GPU thread (2.1 ms a call at 384 pairs); per-pair outputs bit-identical (tools/ds_xqmv_test). 0 = the serial ds_xplan |
 | `DS_XQMV_PHASED` | bit-changing? | deepseek | 1 | 1 | 1 | 1 | DeepSeek MoE (ds-mac, 15 Dec): with DS_XQMV, decode-sized steps keep the phased FFN (DS_DEC_PHASES) with the plan, ds_xqmv2 gate/up and ds_xqmv down as levels of it (same kernels, same per-pair bits); 0 = DS_XQMV turns the phases off from its row count up (the old rule) |
-| `DS_XQMV_SWAP` | bit-changing? | deepseek | 0 | 0 | 0 | 0 | DeepSeek MoE (ds-mac, 15 Dec): ds_xqmv launched as (output blocks, groups) so neighbouring threadgroups stream one expert's rows; launch shape only, per-pair bits unchanged |
+| `DS_XQMV_SWAP` | bit-changing? | deepseek | 0 | 0 | 0 | 0 | DeepSeek MoE (ds-mac, 15 Dec): ds_xqmv launched as (output blocks, groups) so neighbouring threadgroups stream one expert's rows (bit 1: gate/up, bit 2: down); launch shape only, per-pair bits unchanged |
+| `DS_XQMV_MR_UP` | bit-changing? | deepseek | 0 | 0 | 0 | 0 | DeepSeek MoE (ds-mac): ds_xqmv gate/up accumulators / plan cap (2, 4 or 8; 0 = by rows); per-pair bits unchanged |
+| `DS_XQMV_MR_DN` | bit-changing? | deepseek | 0 | 0 | 0 | 0 | DeepSeek MoE (ds-mac): ds_xqmv down accumulators / plan cap (2, 4 or 8; 0 = by rows); per-pair bits unchanged |
 | `DS_GATHER_ROWS` | bit-changing? | deepseek | 64 | 64 | 64 | 64 | DeepSeek MoE: gather GEMVs up to this many rows |
 | `DS_INDEX_GEMM_ROWS` | bit-changing? | deepseek | 16 | 16 | 16 | 16 | DeepSeek indexer GEMM from this many rows |
 | `DS_INDEX_NAX` | bit-changing? | deepseek | 64 | 64 | 64 | 64 | DeepSeek indexer on NAX from this many rows |

@@ -482,6 +482,11 @@ inline void ds_xplan_run(Enc& e, const BufRef& ridx, const BufRef& plan, int np,
   e.threads(MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
 }
 inline bool ds_xqmv_swap() { static const bool v = knob::i(KN::DS_XQMV_SWAP) > 0; return v; }
+inline int ds_xqmv_swap_bits() { static const int v = knob::i(KN::DS_XQMV_SWAP); return v; }  // 1 gate/up, 2 down
+// per-projection accumulator size (0: ds_xmr); a group holds at most this many pairs (plan cap)
+inline int ds_xmr(int rows);
+inline int ds_xmr_up(int rows) { static const int v = knob::i(KN::DS_XQMV_MR_UP); return v == 2 || v == 4 || v == 8 ? v : ds_xmr(rows); }
+inline int ds_xmr_dn(int rows) { static const int v = knob::i(KN::DS_XQMV_MR_DN); return v == 2 || v == 4 || v == 8 ? v : ds_xmr(rows); }
 inline void ds_xqmv_run(Enc& e, const BufRef& x, const MxExperts& W, const BufRef& plan, const BufRef& y, int np, int xdiv,
                         int mr = kXMR, int sw = -1) {
   const bool fast = route::RoutePolicy::mx_qmv_fast(W.N, W.K, W.bits);
@@ -1745,17 +1750,18 @@ struct Dsv41 {
             // DS_XSKIP (timing only, outputs wrong): 1 drops the routed gate/up and down GEMVs, 2 only down, 3 only gate/up
             static const int xskip = knob::i(KN::DS_XSKIP, 0);
             if (phx) {  // each picked expert's weights once for all its pairs (per-pair bits = the gather GEMVs')
-              BufRef plan = tmp(ds_xplan_ints(RK) * 4);
-              const int mr = ds_xmr(R);
+              const int mr = ds_xmr_up(R), mr2 = ds_xmr_dn(R);
+              BufRef plan = tmp(ds_xplan_ints(RK) * 4), plan2 = mr2 == mr ? plan : tmp(ds_xplan_ints(RK) * 4);
               ds_xplan_run(e, ridx, plan, RK, mr);
+              if (mr2 != mr) ds_xplan_run(e, ridx, plan2, RK, mr2);
               ds_run_lin(g, e, sa, y.s2, so, R);
               e.bar();
-              ds_xqmv2_run(e, xn, y.w1, y.w3, plan, g1, u3, RK, K, mr);
+              ds_xqmv2_run(e, xn, y.w1, y.w3, plan, g1, u3, RK, K, mr, ds_xqmv_swap_bits() & 1);
               e.bar();
               e.k("ds_swiglu").buf(0, g1).buf(1, u3).buf(2, act).args(3, swa);
               e.threads(MTLSizeMake(I, RK, 1), MTLSizeMake(256, 1, 1));
               e.bar();
-              ds_xqmv_run(e, act, y.w2, plan, dn, RK, 1, mr);
+              ds_xqmv_run(e, act, y.w2, plan2, dn, RK, 1, mr2, (ds_xqmv_swap_bits() >> 1) & 1);
               e.bar();
               struct { int H, k; } cbx{H, K};
               e.k("ds_comb_expand").buf(0, dn).buf(1, iota).buf(2, rw).buf(3, so).buf(4, st).buf(5, mixF).args(6, cbx);
@@ -1813,12 +1819,13 @@ struct Dsv41 {
           };
           if (R <= gather_rows && xqmv_rows > 0 && R >= xqmv_rows && y.w1.bits == 4) {
             // several rows: each expert's weights once for every pair that picked it (same per-pair bits as below)
-            BufRef plan = tmp(ds_xplan_ints(RK) * 4);
-            const int mr = ds_xmr(R);
+            const int mr = ds_xmr_up(R), mr2 = ds_xmr_dn(R);
+            BufRef plan = tmp(ds_xplan_ints(RK) * 4), plan2 = mr2 == mr ? plan : tmp(ds_xplan_ints(RK) * 4);
             ds_xplan_run(e, ridx, plan, RK, mr);
-            ds_xqmv2_run(e, xe, y.w1, y.w3, plan, g1, u3, RK, K, mr);
+            if (mr2 != mr) ds_xplan_run(e, ridx, plan2, RK, mr2);
+            ds_xqmv2_run(e, xe, y.w1, y.w3, plan, g1, u3, RK, K, mr, ds_xqmv_swap_bits() & 1);
             swiglu_routed(iota);
-            ds_xqmv_run(e, act, y.w2, plan, dn, RK, 1, mr);
+            ds_xqmv_run(e, act, y.w2, plan2, dn, RK, 1, mr2, (ds_xqmv_swap_bits() >> 1) & 1);
             cinv = &iota;
           } else if (R <= gather_rows) {  // decode: one GEMV per (row, expert), outputs in (row, slot) order
             mx_gather_qmv(g, e, xe, H, y.w1, rowof, ridx, g1, RK, dummy);
