@@ -136,6 +136,12 @@ struct Drafter {
   // DS_MTP_JOINT (1): with S >= 2 decoding sequences, one depth for the whole step: argmax over k of the summed expected
   // tokens / the step time measured at (S, k) (the step is shared, so per-request picks mis-attribute its time).
   bool joint = true;
+  // DS_MTP_PURE (1; ds-conc 15 Dec): round times are recorded only for steps that carried no prefill rows. A step with a
+  // prefill chunk (up to PREFILL_BUSY rows) costs about the same at every depth, and those times had priced depth 5 as
+  // nearly free at 64 sequences (884 ms for 384 verify rows, where 128 rows cost ~420 ms). Set by the scheduler for the
+  // step it just ran; read when the next round is timed. Host-only: depth never changes greedy output.
+  bool step_mixed = false;
+  const bool pure = env_int("DS_MTP_PURE", 1) != 0;
   struct Joint { int cur = -1, rounds = 0, dir = -1; };
   std::vector<Joint> jt;
   double j_t = 0;
@@ -170,7 +176,8 @@ struct Drafter {
     std::vector<int> ks(S);
     bool any = false;
     const bool jstep = autod && joint && S >= 2;
-    if (jstep && j_timed && j_S == S && j_k >= 0) times[S].add(j_k, t0 - j_t);  // the last step's time at (S, its k)
+    const bool clean = !(pure && step_mixed);
+    if (jstep && j_timed && j_S == S && j_k >= 0 && clean) times[S].add(j_k, t0 - j_t);  // the last step's time at (S, its k)
     for (int i = 0; i < S; i++) {
       Slot& s = sl[slot[i]];
       const int P = pos[i];
@@ -183,7 +190,7 @@ struct Drafter {
         for (int j = 0; j < a; j++) d.out.push_back(s.last_d[j]);
         d.out.push_back(bonus[i]);
         d.resolve();
-        if (!jstep && s.timed && s.last_S == S) times[S].add(s.last_k, t0 - s.last_t);
+        if (!jstep && s.timed && s.last_S == S && clean) times[S].add(s.last_k, t0 - s.last_t);
       } else {
         s.dep.reset(P);
         s.dep.out.push_back(bonus[i]);

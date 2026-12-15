@@ -400,6 +400,9 @@ class Scheduler {
       budget -= n;
     }
     vision_rows(dec, pfs);
+#ifdef DS
+    if (dr) dr->step_mixed = !pfs.empty();  // DS_MTP_PURE: this step's time is not a decode round's
+#endif
     double t2 = now();
     int nl = m.forward(hs);
     if (nl) sample_rows(dec, pfs, dptr, ndr);
