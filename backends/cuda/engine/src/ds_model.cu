@@ -441,6 +441,8 @@ void DsModel::load(const std::string& dir, const std::string& rel, const std::st
   }
   if (n_pages_ > 0) n_pages = n_pages_;
   else if (n_pages_ == 0) n_pages = max_slots * max_pages;  // ds_check: identity block table
+  else if (getenv("KV_MB"))  // ds-conc (15 Dec): the pool in MiB, for budgets between whole GiB (KV_GB's unit)
+    n_pages = (int)std::min<size_t>(((size_t)env_int("KV_MB", 8192) << 20) / page_bytes, 1 << 30);
   else if (getenv("KV_GB")) n_pages = (int)std::min<size_t>(((size_t)env_int("KV_GB", 8) << 30) / page_bytes, 1 << 30);
   else n_pages = nst * max_pages;  // the old capacity: every live and snapshot slot at MAX_CTX
   tp_init();
@@ -553,8 +555,13 @@ void DsModel::load(const std::string& dir, const std::string& rel, const std::st
   rlog = dalloc<float>((size_t)R * NE);
   wts = dalloc<float>((size_t)R * TOPK * 2);  // [P] route weights | [P] pair weights
   ye = dalloc<float>((size_t)P * D);
-  ltmp = dalloc<float>((size_t)max_logits * Vl * world);
-  logits = dalloc<float>((size_t)max_logits * VOC);
+  // Logits (ds-conc, 15 Dec): rank 0 writes its vocabulary half straight into `logits` (row stride VOC) and receives
+  // rank 1's half into the MoE scratch `ye` (free by then), so no [max_logits][VOC] gather buffer is needed; rank 1
+  // keeps only its half (`ltmp`, [max_logits][Vl]) and no full logits. Was ltmp [max_logits][VOC] on both ranks plus
+  // logits on both (~0.46 GiB a rank at 64 sequences x block 6). The same values in the same places: bit-identical.
+  if (world > 1 && (size_t)P * D < (size_t)max_logits * Vl) DIE("logits: MoE scratch smaller than a vocabulary half");
+  ltmp = world > 1 && rank > 0 ? dalloc<float>((size_t)max_logits * Vl) : nullptr;
+  logits = world == 1 || rank == 0 ? dalloc<float>((size_t)max_logits * VOC) : nullptr;
   topk = dalloc<int>((size_t)R * ITOPK);
   sel = dalloc<int>((size_t)P * 2);  // sel | pos_of
   cnt = dalloc<int>(NE);
@@ -1573,22 +1580,23 @@ int DsModel::forward_local(const StepHost& h) {
   }
   ds_hc(hs, M, nullptr, nullptr, nullptr, mixF, final_norm, x, nullptr, st);
   ds_gather_rows(x, D, d_lrows, NLG, xn, st);
-  float* lo = world > 1 ? ltmp + (size_t)rank * NLG * Vl : logits;
-  const int ldl = world > 1 ? Vl : VOC;
+  float* lo = world > 1 && rank > 0 ? ltmp : logits;
+  const int ldl = world > 1 && rank > 0 ? Vl : VOC;
   for (int r0 = 0; r0 < NLG; r0 += 64) {  // skinny passes: no reconstruct scratch for the head
     X3Scratch s2 = xs;
     s2.wq = nullptr;
     x3_linear(xn + (size_t)r0 * D, false, D, std::min(64, NLG - r0), head, lo + (size_t)r0 * ldl, true, ldl, false, s2, st);
   }
-  if (world > 1) {
-    if (ncclAllGather(ltmp + (size_t)rank * NLG * Vl, ltmp, (size_t)NLG * Vl, ncclFloat32, (ncclComm_t)nccl, st) !=
-        ncclSuccess)
-      DIE("ncclAllGather");
-    for (int r = 0; r < world; r++)
-      CK(cudaMemcpy2DAsync(logits + (size_t)r * Vl, (size_t)VOC * 4, ltmp + (size_t)r * NLG * Vl, (size_t)Vl * 4,
-                           (size_t)Vl * 4, NLG, cudaMemcpyDeviceToDevice, st));
+  if (world > 1) {  // rank 1's half to rank 0 (world is 1 or 2)
+    if (ncclGroupStart() != ncclSuccess) DIE("ncclGroupStart");
+    const ncclResult_t e = rank == 0 ? ncclRecv(ye, (size_t)NLG * Vl, ncclFloat32, 1, (ncclComm_t)nccl, st)
+                                     : ncclSend(ltmp, (size_t)NLG * Vl, ncclFloat32, 0, (ncclComm_t)nccl, st);
+    if (e != ncclSuccess || ncclGroupEnd() != ncclSuccess) DIE("logits: ncclSend / ncclRecv");
+    if (rank == 0)
+      CK(cudaMemcpy2DAsync(logits + Vl, (size_t)VOC * 4, ye, (size_t)Vl * 4, (size_t)Vl * 4, NLG,
+                           cudaMemcpyDeviceToDevice, st));
   }
-  ds_argmax(logits, VOC, NLG, d_argmax, st);
+  if (logits) ds_argmax(logits, VOC, NLG, d_argmax, st);
   return NLG;
   };
   int n;

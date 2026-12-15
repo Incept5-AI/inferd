@@ -753,7 +753,7 @@ class Scheduler {
     m.copy_slot(r->slot, sn.sslot);
     if (dr) dr->copy_slot(r->slot, sn.sslot);
 #ifdef DS
-    if (!m.tier_dir.empty() && L >= m.tier_min) m.tier_put(sn.hash, sn.sslot, sn.pages, sn.toks);  // write-through
+    if (!m.tier_dir.empty() && m.tier_wt && L >= m.tier_min) m.tier_put(sn.hash, sn.sslot, sn.pages, sn.toks);  // write-through
 #endif
     sn.used = now();
     sn.turn = L == r->turn_snap;

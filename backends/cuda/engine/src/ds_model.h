@@ -141,6 +141,9 @@ class DsModel {
   std::map<uint64_t, TierEnt> tier;
   size_t tier_host_cap = 0, tier_disk_cap = 0, tier_host_used = 0, tier_disk_used = 0;
   int tier_min = 4096;
+  // DS_TIER_WT (ds-conc, 15 Dec; default 1 = as before): 0 writes a snapshot to the disk tier only when it is evicted, not
+  // when it is taken (write-through), so many agents' turns do not each pay a synchronous write. Host-only.
+  int tier_wt = env_int("DS_TIER_WT", 1);
   long tier_clock = 0, tier_puts = 0, tier_gets = 0, tier_disk_gets = 0;
   std::string tier_dir;
   bool tier_on() const { return tier_host_cap > 0 || !tier_dir.empty(); }
