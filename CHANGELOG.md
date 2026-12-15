@@ -15,7 +15,8 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 
 ## [0.7.7] - 2026-12-15
 
-DeepSeek V4.1 Flash 1214 on the Mac and the DGX Spark, and seven opt-in Qwen4-35B-A3B / Flash-Next speedups from pull
+DeepSeek V4.1 Flash 1214 on the Mac and the DGX Spark, DeepSeek with up to 64 agents at once on two DGX Sparks, DSpark
+drafts by default for DeepSeek on the Mac, and seven opt-in Qwen4-35B-A3B / Flash-Next speedups from pull
 request #44 (Helder Feixas). With those knobs unset, every Qwen4-35B-A3B, Qwen3.8-Flash-Next and Qwen3.8-27B start
 computes what 0.7.6 does.
 
@@ -35,6 +36,19 @@ computes what 0.7.6 does.
 - Mac, DeepSeek V4.1 Flash: the 1214 release as `mlx-community/DeepSeek-V4.1-Flash-1214-oQ4e-mtp` on a Mac Studio M5
   Ultra 512 GB, images included; the 1017 oQ4e still loads. Exact preset, `bench/quick64.py`, mean of 5 runs: 8 agents
   138.5 tok/s and 16 agents 160.0, against 136.2 and 156.0 for the 1017 checkpoint.
+- DGX Spark, DeepSeek V4.1 Flash on two Sparks: **many agents at once.** The engine's limits were the live and
+  snapshot slots, not the KV pool: with 16 of each, agents beyond 16 re-read their whole context every turn. New knobs
+  and the settings we measured are in docs/SPARK.md ("DeepSeek with many agents"):
+  - `KV_MB`: the compressed KV pool in MiB (finer than `KV_GB`).
+  - `DS_KV8=1`: the pool's rows in FP8 (the indexer keys stay bf16), 0.62x the bytes per page. Opt-in, and part of
+    the `fast` preset (`DS_FAST=1`); `exact` keeps bf16 rows. KL against bf16 rows on the same build, 1,024
+    teacher-forced positions per document: mean 0.0021 (JSON 16k), 0.0029 (code 16k), 0.0071 (prose 16k), 0.0075
+    (prose 64k); top-1 agreement 94.7-98.8%, next-token loss within 0.002.
+  - `DS_TIER_WT=0` (opt-in; default 1 = as before): write a snapshot to the disk tier only when it is evicted, not
+    when it is taken.
+  - Measured with the 1214 Mia pack, TP=2, `bench/quick64.py` 16k x 3 rounds, one run per cell, every answer
+    correct and every agent decoding at once: exact with `MAX_SEQS=32 SNAPSHOTS=40` (KV_GB 2), 32 agents 267.1 tok/s
+    (16 slots: 37.8); fast with `MAX_SEQS=64 SNAPSHOTS=68 KV_MB=2300`, images on, 64 agents 341.9 tok/s (16 slots: 31.3).
 - `engine/tools/ds_memguard.sh` is now in the Spark tarball (docs/SPARK.md named it, but releases did not ship it).
 
 - Mac, Flash-Next and Qwen4-35B-A3B: **seven opt-in speedups from pull request #44 by Helder Feixas (@hfeixas),
@@ -65,6 +79,15 @@ computes what 0.7.6 does.
     Qwen4-35B-A3B served prompts: 188k tokens 30.96 -> 29.2 s, 245k 43.4 -> 40.4 s.
 
 ### Changed
+- Mac, DeepSeek V4.1 Flash: **DSpark drafts by default** when the checkpoint has its MTP head (`DS_DSPARK=4`), and
+  2-4 greedy requests decoding together share one verify step (`DS_DSPARK_SEQS=4`); with more decoders the server
+  decodes plainly as before. Replies are byte-identical to plain decoding (served references at 1, 4 and 8
+  streams). Mac Studio M5 Ultra, 1214 oQ4e, exact, quick64 16k: 1 agent 45.9 -> 96.4 tok/s, 2 agents 64.6 -> 111.4,
+  4 agents 94.0 -> 128.9. `--draft none` or `DS_DSPARK=0` turns it off.
+- DGX Spark, DeepSeek V4.1 Flash: draft depth is priced only from decode-only steps (`DS_MTP_PURE`, default on), and
+  the logits no longer go through a full-size gather buffer (0.23 GiB less on rank 0 at 64 sequences). Replies are
+  byte-identical to the previous build at 16, 32 and 64 slots, drafted and undrafted.
+- The DGX Spark download is built with CUDA 13.5 (0.7.4-0.7.6: 13.0).
 - DGX Spark, DeepSeek V4.1 Flash: with neither `SNAP` nor `DS_RELEASE` set, `run.sh` (MODEL=ds) and `run_ds1.sh`
   take the 1214 pack and the 1214 release from the Hugging Face cache when the 1214 pack is there, else the 1017 pair
   as before (`engine/ds_defaults.sh`). `DS_RELEASE` always follows the pack's version: a 1214 pack must never read
