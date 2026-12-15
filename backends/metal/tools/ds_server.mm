@@ -80,7 +80,7 @@ int main(int argc, char** argv) {
   setenv("RESIDENCY", "1", 0);  // 279 GiB of weights: without a residency set every command buffer re-wires its layer
   @autoreleasepool {
     Gpu g("build/core.metallib");
-    Checkpoint ck(argv[1]);
+    Checkpoint ck(argv[1], ds_names(argv[1]));  // EXL3 packs: release names (models/dsv41/exl3.h)
     Dsv41 m(g, ck);
     const double t0 = CFAbsoluteTimeGetCurrent();
     m.load(argv[3], step_tokens + max_running);

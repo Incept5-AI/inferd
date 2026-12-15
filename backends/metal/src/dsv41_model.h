@@ -36,6 +36,7 @@
 #include "core/config.h"
 #include "core/json.h"
 #include "ops/lmqa_decode.h"
+#include "models/dsv41/exl3.h"
 
 struct DsLin {
   MxLinear mx;
@@ -46,7 +47,17 @@ struct DsLin {
 };
 inline DsLin ds_load_lin(Gpu& g, const Checkpoint& ck, const std::string& p) {
   DsLin l;
+  if (ck.has(p + ".trellis")) {  // EXL3 pack (models/dsv41/exl3.h): folded to bf16 at load
+    l.bf = x3_fold(g, ck, p, l.K, l.N);
+    return l;
+  }
   const TensorInfo& w = ck.info(p + ".weight");
+  if (w.dtype == "F16") {  // EXL3 packs keep small linears as F16 (BF16 / FP8 values in the release: exact in BF16)
+    if (w.shape.size() != 2) ck.reject(p + ".weight", "expected a 2-D F16 linear");
+    l.bf = x3_load_f16_as(g, ck, p + ".weight", "BF16");
+    l.N = (int)w.shape[0]; l.K = (int)w.shape[1];
+    return l;
+  }
   if (w.dtype == "U32") {
     if (ck.has(p + ".biases")) ck.reject(p + ".weight", "affine-quantized linears are not supported here");
     const TensorInfo& s = ck.info(p + ".scales");
@@ -587,6 +598,7 @@ struct Dsv41 {
     BufRef hcA[3], hcF[3], anw, qnw, kvnw, fnw, sinks, woa, cnw, iknw, gw, gb, egqw, egkw, freqs;
     BufRef gbvl;  // mm: ffn.gate.bias_vl, the selection bias of image-span rows (empty: the checkpoint has none)
     MxExperts w1, w2, w3;
+    X3Experts xw1, xw2, xw3;  // EXL3 packs: the routed experts (w1..w3 then hold only E)
     const TensorInfo *egw = nullptr, *egs = nullptr, *egb = nullptr;
     // Engram table tensors as read: egn tensors, each egrb[k] bytes a row from file offset egoff[k] (4-bit: packed
     // weight W / 2, bf16 scales W / 16, bf16 biases W / 16; DS_ENGRAM_FP8: E4M3 weight W, E8M0 scale W / 32).
@@ -638,6 +650,23 @@ struct Dsv41 {
   size_t arena_cap = 0, arena_off = 0;
 
   Dsv41(Gpu& g_, Checkpoint& ck_) : g(g_), ck(ck_) {}
+  X3Scratch x3s;          // EXL3 packs: routed-expert scratch (xh, fp32 partials, tile list)
+  size_t x3_bytes = 0;
+  // attn.wo_a: [o_groups * o_lora, K] bf16 rows; EXL3 packs store it as o_groups slices (each [o_lora] x K), folded.
+  BufRef ds_load_woa(const std::string& p) {
+    if (!ck.has(p + "attn.wo_a.slice.0.trellis")) return ds_load_as(g, ck, p + "attn.wo_a.weight");
+    int K0 = 0, N0 = 0, hb = 0;
+    x3_shape(ck, p + "attn.wo_a.slice.0", K0, N0, hb);
+    const int G = c.o_groups;
+    BufRef out = g.alloc((size_t)G * N0 * K0 * 2);
+    for (int s = 0; s < G; s++) {
+      int K_ = 0, N_ = 0;
+      x3_fold_into(g, ck, p + "attn.wo_a.slice." + std::to_string(s), out.at((size_t)s * N0 * K0 * 2), K_, N_);
+      if (K_ != K0 || N_ != N0) ck.reject(p + "attn.wo_a.slice." + std::to_string(s) + ".trellis", "slices differ");
+    }
+    if ((size_t)G * N0 != (size_t)c.o_groups * c.o_lora) ck.reject(p + "attn.wo_a.slice.0.trellis", "wo_a slices do not make o_groups x o_lora rows");
+    return out;
+  }
 
   void arena_reserve(size_t bytes) {
     arena_off = 0;
@@ -681,7 +710,8 @@ struct Dsv41 {
     for (auto& v : tj["token_map"].a) tmap.push_back(v.i());
     pad = tj["pad"].i();
     embed = ck.load(g, P + "embed.weight");
-    head = ck.load(g, P + "head.weight");
+    if (ck.has(P + "head.trellis")) { int K_, N_; head = x3_fold(g, ck, P + "head", K_, N_); }
+    else head = ds_load_as(g, ck, P + "head.weight");
     fnorm = ck.load(g, P + "norm.weight");
     L.resize(c.layers);
     int ei = 0;
@@ -699,7 +729,7 @@ struct Dsv41 {
       for (int i = 0; i < 3; i++) { y.hcA[i] = ck.load(g, p + "hc_attn" + hn[i]); y.hcF[i] = ck.load(g, p + "hc_ffn" + hn[i]); }
       y.anw = ck.load(g, p + "attn_norm.weight"); y.qnw = ck.load(g, p + "attn.q_norm.weight");
       y.kvnw = ck.load(g, p + "attn.kv_norm.weight"); y.fnw = ck.load(g, p + "ffn_norm.weight");
-      y.sinks = ck.load(g, p + "attn.attn_sink"); y.woa = ck.load(g, p + "attn.wo_a.weight");
+      y.sinks = ck.load(g, p + "attn.attn_sink"); y.woa = ds_load_woa(p);
       if (ds_woa8_on()) {
         const size_t nw = (size_t)c.o_groups * c.o_lora * (c.heads * c.head_dim / c.o_groups);
         if (!ds_mx8_from_bf16(g, y.woa, nw, y.woa8, y.woa8s)) {
@@ -717,15 +747,26 @@ struct Dsv41 {
         y.iknw = ck.load(g, p + "attn.indexer.k_norm.weight");
       }
       if (y.isrc) { y.iwqb = ds_load_lin(g, ck, p + "attn.indexer.wq_b"); y.iwp = ds_load_lin(g, ck, p + "attn.indexer.weights_proj"); }
-      y.gw = ck.load(g, p + "ffn.gate.weight"); y.gb = ck.load(g, p + "ffn.gate.bias");
+      y.gw = ds_load_as(g, ck, p + "ffn.gate.weight"); y.gb = ds_load_as(g, ck, p + "ffn.gate.bias", true);
       if (ck.has(p + "ffn.gate.bias_vl")) {  // mm: image rows select experts with this bias (weights stay unbiased)
         const TensorInfo &tb = ck.info(p + "ffn.gate.bias"), &tv = ck.info(p + "ffn.gate.bias_vl");
-        if (tv.dtype != tb.dtype || tv.nbytes != tb.nbytes) { fprintf(stderr, "deepseek_v41: %sffn.gate.bias_vl: %s, %zu bytes; gate.bias %s, %zu\n", p.c_str(), tv.dtype.c_str(), tv.nbytes, tb.dtype.c_str(), tb.nbytes); exit(1); }
+        const size_t tbn = tb.dtype == "F16" ? tb.nbytes * 2 : tb.nbytes;  // EXL3 packs: F16 bias, loaded as F32
+        if (tv.dtype != (tb.dtype == "F16" ? std::string("F32") : tb.dtype) || tv.nbytes != tbn) { fprintf(stderr, "deepseek_v41: %sffn.gate.bias_vl: %s, %zu bytes; gate.bias %s, %zu\n", p.c_str(), tv.dtype.c_str(), tv.nbytes, tb.dtype.c_str(), tb.nbytes); exit(1); }
         y.gbvl = ck.load(g, p + "ffn.gate.bias_vl");
       }
+      if (ck.has(p + "ffn.experts.0.w1.trellis")) {  // EXL3 pack: the experts stay EXL3 (x3_run)
+        y.xw1 = load_x3_experts(g, ck, p + "ffn.experts", "w1", c.experts);
+        y.xw3 = load_x3_experts(g, ck, p + "ffn.experts", "w3", c.experts);
+        y.xw2 = load_x3_experts(g, ck, p + "ffn.experts", "w2", c.experts);
+        if (y.xw1.K != c.hidden || y.xw1.N != c.moe_inter || y.xw3.K != c.hidden || y.xw3.N != c.moe_inter ||
+            y.xw2.K != c.moe_inter || y.xw2.N != c.hidden) { fprintf(stderr, "deepseek_v41: layer %d EXL3 expert shapes differ from config\n", l); exit(1); }
+        y.w1.E = y.w3.E = y.w2.E = c.experts;
+        x3_bytes += (y.xw1.estride + y.xw2.estride + y.xw3.estride) * 4 * c.experts;
+      } else {
       y.w1 = load_ds_experts(g, ck, p + "ffn.experts.w1", c.hidden, 4);
       y.w3 = load_ds_experts(g, ck, p + "ffn.experts.w3", c.hidden, 4);
       y.w2 = load_ds_experts(g, ck, p + "ffn.experts.w2", c.moe_inter, 4);
+      }
       if (y.w1.E != c.experts) { fprintf(stderr, "deepseek_v41: %d experts in the files, %d in config: expert-pruned (REAP) checkpoints are not supported\n", y.w1.E, c.experts); exit(1); }
       y.s1 = ds_load_lin(g, ck, p + "ffn.shared_experts.w1"); y.s3 = ds_load_lin(g, ck, p + "ffn.shared_experts.w3");
       y.s2 = ds_load_lin(g, ck, p + "ffn.shared_experts.w2");
@@ -733,6 +774,11 @@ struct Dsv41 {
         y.egwkv = ds_load_lin(g, ck, p + "engram.wkv");
         y.egqw = ck.load(g, p + "engram.q_weight"); y.egkw = ck.load(g, p + "engram.k_weight");
         const char* fp8dir = knob::raw(KN::DS_ENGRAM_FP8);
+        if ((!fp8dir || !*fp8dir) && !ck.has(p + "engram.embed.weight")) {
+          fprintf(stderr, "deepseek_v41: the checkpoint has no Engram tables (an EXL3 pack): set DS_ENGRAM_FP8 to a folder with the "
+                          "release's shards 47 / 48\n");
+          exit(1);
+        }
         if (fp8dir && *fp8dir) {  // the release's FP8 tables (ds-256): own reader, own descriptors, the checkpoint's are unused
           ds_engram_fp8_open(y, fp8dir, l, c.engram_dim);
         } else {
@@ -782,6 +828,13 @@ struct Dsv41 {
     xs = B(RK * H * 2); g1 = B(RK * I * 2); u3 = B(RK * I * 2); act = B(RK * I * 2); dn = B(RK * H * 2);
     sg = B(R * I * 2); su = B(R * I * 2); sa = B(R * I * 2); so = B(R * H * 2);
     emb = B(R * 24 * c.engram_dim * 2); egkv = B(R * 5 * H * 2);
+    if (L[0].xw1 || std::any_of(L.begin(), L.end(), [](const Layer& y) { return (bool)y.xw1; })) {
+      const size_t W_ = std::max<size_t>(H, I);
+      x3s.max_tiles = (int)(RK + c.experts);
+      x3s.xa = B(RK * W_ * 2); x3s.xb = B(RK * W_ * 2); x3s.part = B(RK * W_ * 4);
+      x3s.tiles = B((size_t)x3s.max_tiles * 16); x3s.tcount = B(16);
+      fprintf(stderr, "deepseek_v41: EXL3 routed experts, %.1f GiB; dense EXL3 linears folded to bf16\n", x3_bytes / 1073741824.0);
+    }
     for (Layer& y : L)
       if (y.engram)
         for (BufRef* b : {y.egr, y.egrB})
@@ -1740,7 +1793,7 @@ struct Dsv41 {
             e.groups(MTLSizeMake(R, 1, 1), MTLSizeMake(32, 1, 1));
           };
           // DS_DEC_PHASES: router, shared expert and routed experts as 5 dependency levels (same kernels, same bits)
-          const bool phf = dec_phases && e.conc && !qat && R <= gather_rows && !(xqmv_rows > 0 && R >= xqmv_rows) && !router_rank &&
+          const bool phf = dec_phases && e.conc && !qat && !y.xw1 && R <= gather_rows && !(xqmv_rows > 0 && R >= xqmv_rows) && !router_rank &&
                            R <= ds_rows_cap() && H % 64 == 0 && E_ % 8 == 0 &&
                            ds_rows_ok(y.s1, R) && ds_rows_ok(y.s3, R) && ds_rows_ok(y.s2, R) && mhc_fused;
           if (phf) {
@@ -1807,8 +1860,33 @@ struct Dsv41 {
               e.threads(MTLSizeMake(I, RK, 1), MTLSizeMake(256, 1, 1));
             }
           };
-          const bool mx4 = y.w1.mx4() && y.w3.mx4() && y.w2.mx4();  // MXFP4-only kernels below (affine experts: generic)
-          if (R <= gather_rows && xqmv_rows > 0 && R >= xqmv_rows && mx4) {
+          const bool mx4 = !y.xw1 && y.w1.mx4() && y.w3.mx4() && y.w2.mx4();  // MXFP4-only kernels below (affine experts: generic)
+          if (y.xw1) {  // EXL3 pack (models/dsv41/exl3.h): Hadamard in, trellis GEMM, Hadamard out, per tile of rows
+            if (R <= gather_rows) {  // decode: one tile per (row, expert) pair, outputs in (row, slot) order
+              e.k("x3_pair_tiles").buf(0, ridx).buf(1, x3s.tiles).buf(2, x3s.tcount).args(3, RK);
+              e.threads(MTLSizeMake(RK, 1, 1), MTLSizeMake(64, 1, 1));
+              x3_run(e, x3s, y.xw1, xe, H, rowof, x3s.xa, g1, I, RK);
+              x3_run(e, x3s, y.xw3, xe, H, rowof, x3s.xb, u3, I, RK);
+              swiglu_routed(iota);
+              x3_run(e, x3s, y.xw2, act, I, iota, x3s.xa, dn, H, RK);
+              cinv = &iota;
+            } else {  // prefill: rows sorted by expert, tiles of up to 8 rows of one expert
+              struct { int R, E; } sa_{RK, E_};
+              e.k("moe_sort").buf(0, ridx).buf(1, offs).buf(2, perm).buf(3, inv).args(4, sa_);
+              e.groups(MTLSizeMake(1, 1, 1), MTLSizeMake(1024, 1, 1));
+              struct { int K, div; } gta{H, K};
+              e.k("moe_gather").buf(0, xe).buf(1, perm).buf(2, xs).args(3, gta);
+              e.threads(MTLSizeMake(H, RK, 1), MTLSizeMake(256, 1, 1));
+              const int mt = (RK + 7) / 8 + std::min(E_, RK);
+              struct { int E, M, BM, max_tiles; } ta{E_, RK, 8, mt};
+              e.k("ds_a8_tiles").buf(0, offs).buf(1, x3s.tiles).buf(2, x3s.tcount).args(3, ta);
+              e.threads(MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
+              x3_run(e, x3s, y.xw1, xs, H, iota, x3s.xa, g1, I, mt);
+              x3_run(e, x3s, y.xw3, xs, H, iota, x3s.xb, u3, I, mt);
+              swiglu_routed(perm);
+              x3_run(e, x3s, y.xw2, act, I, iota, x3s.xa, dn, H, mt);
+            }
+          } else if (R <= gather_rows && xqmv_rows > 0 && R >= xqmv_rows && mx4) {
             // several rows: each expert's weights once for every pair that picked it (same per-pair bits as below)
             BufRef plan = tmp(ds_xplan_ints(RK) * 4);
             const int mr = ds_xmr(R);
