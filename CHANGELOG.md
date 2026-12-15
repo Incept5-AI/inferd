@@ -96,6 +96,11 @@ computes what 0.7.6 does.
   request exactly as the 1017 template did and adds the release's input checks.
 
 ### Fixed
+- DGX Spark, DeepSeek V4.1 Flash on two Sparks: with neither `KV_MB` nor `KV_GB` set, `run.sh` and `run_ds1.sh` now
+  size the KV pool at 2 GiB a rank. The engine's own default sized it for every live and snapshot slot at the full
+  context, which with the 1214 pack and DSpark drafting left rank 0 about 1 GiB of free memory, so the vision tower
+  could fail to load (CUDA out of memory) at the default start. Replies are unchanged (the pool size does not change
+  bits); an explicit `KV_MB` / `KV_GB` still wins.
 - CHANGELOG [0.7.6] listed "DGX Spark: no 0.7.6 download yet" as a known issue; the Spark tarball is attached to the
   v0.7.6 release. The line is removed.
 
