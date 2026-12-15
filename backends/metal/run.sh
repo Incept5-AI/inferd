@@ -776,6 +776,19 @@ elif [[ ${1:-} == start ]]; then
       export PREFILL_STEP=${PREFILL_STEP:-$(( RAM_GB < 48 ? 1024 : 2048 ))}
       SNAP_PER=1
     fi
+    # A Qwen4 GGUF on the 32 GB class (q4-gap, 16 Dec 2026): read the routed experts in their stored blocks
+    # (GGUF_NATIVE=1). The default load widens the 5-bit experts to 8 bits and left an `exact` start on a 32 GB M6
+    # either unable to start (no KV room) or, with the GGUF_MID_BITS=4 approximation, a 0.3 GiB KV pool that cannot
+    # hold one 16k prompt; native blocks take 20.5 GiB, leave ~1 GiB of bf16 KV (~39k tokens) there, are more faithful
+    # (UD-IQ4_XS KL 0.029 against 0.044 requantised) and decode at the same speed (prefill -26% on the M6; gap-gguf).
+    # GGUF_NATIVE or GGUF_MID_BITS set anywhere (environment, config file) keeps the user's choice.
+    if (( GGUF )) && [[ -z ${GGUF_NATIVE:-} && -z ${GGUF_MID_BITS:-} ]]; then
+      q4_chip_class
+      if [[ $CHIP_CLASS == 32gb ]]; then
+        export GGUF_NATIVE=1
+        print -u2 -r -- "run.sh: Qwen4 GGUF on a 32 GB Mac: routed experts read in their stored blocks (GGUF_NATIVE=1; GGUF_NATIVE=0 widens them to 8 bits as before)"
+      fi
+    fi
   fi
   # The 32 GB class's 512-token step is for dense models: a MoE step re-reads every routed expert, so bigger steps
   # win there (M6 exact prefill 8k, Qwen3.6-35B-A3B: 512 / 1024 / 2048 rows = 1,384 / 1,671 / 1,810 tok/s; the dense
