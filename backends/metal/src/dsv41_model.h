@@ -642,6 +642,7 @@ struct Dsv41 {
     for (auto& [l, b] : s.comp) drop(b);
     for (auto& [l, b] : s.idxk) drop(b);
     for (auto& [l, b] : s.pend) drop(b);
+    drop(s.tail_st); drop(s.tail_mix);  // the cone ring (it stayed in the residency set: ~105 MiB a freed sequence)
     [g.resident commit];
   }
 
