@@ -38,12 +38,88 @@ struct Req : srv::Stream {
   // vLLM's logits processing and logprobs (Stream::proc, src/core/logits_proc.h): such a request samples on the host
   // from its logits row on every token (no GPU picks, no DSpark rounds).
   bool plain_greedy() const { return temperature <= 0 && !proc.needs_row(); }
+  // DS_SPEC_SAMPLE: a sampled request (no logits processing / logprobs) may take drafted rounds (spec_pick)
+  bool spec_sampled() const { return temperature > 0 && !proc.needs_row(); }
 };
 // Finished sequences kept for prefix reuse (an agent's next turn re-sends the whole conversation): LRU.
 struct Cached { std::unique_ptr<DsSeq> seq; std::unique_ptr<DsSnap> snap; uint64_t used = 0; };
 
 // The host sampler is srv::sample (src/core/srv_proto.h, S4; ds keeps its own arithmetic: same seeds, same tokens).
 static int sample(const float* lg, int V, Req& r) { return srv::sample(srv::kDs, lg, V, r); }
+
+// DS_SPEC_SAMPLE (ds-mac, 15 Dec): speculative sampling for DSpark / copy drafts. The target p at a verified row is the
+// plain sampler's distribution (kDs: the best top_k by logit, weights exp((l - max) / T), the shortest prefix reaching
+// top_p, renormalised). Drafts are deterministic (q = a point mass on d), so min(1, p/q) accepts d with probability p(d),
+// and a rejection draws from the residual norm(max(0, p - q)) = p without d. A draft outside the nucleus has p(d) = 0:
+// always rejected, the residual is p itself. Lossless: P(x) = p(d)[x = d] + (1 - p(d)) p(x)[x != d] / (1 - p(d)) = p(x).
+struct SpecDist {
+  std::vector<int> id;     // the kept ids (empty: all of V, weights indexed by id)
+  std::vector<double> w;   // their weights (same order as id, or by id)
+  double tot = 0;          // the kept mass
+  double weight(int t) const {
+    if (id.empty()) return t >= 0 && t < (int)w.size() ? w[t] : 0.0;
+    for (size_t i = 0; i < id.size(); i++) if (id[i] == t) return w[i];
+    return 0.0;
+  }
+};
+static void spec_dist(const float* lg, int V, const Req& r, SpecDist& D) {
+  const double T = r.temperature;
+  D.id.clear(); D.w.clear(); D.tot = 0;
+  float mx = lg[0];
+  for (int v = 1; v < V; v++) mx = std::max(mx, lg[v]);
+  const int k = r.top_k > 0 ? std::min(r.top_k, V) : V;
+  if (k == V && r.top_p >= 1.f) {  // the whole vocabulary: no sort
+    D.w.resize(V);
+    for (int v = 0; v < V; v++) { D.w[v] = std::exp((lg[v] - mx) / T); D.tot += D.w[v]; }
+    return;
+  }
+  std::vector<int> idx(V);
+  for (int v = 0; v < V; v++) idx[v] = v;
+  auto by = [&](int a, int b) { return lg[a] > lg[b]; };
+  double s = 0;
+  if (k < V) {
+    std::partial_sort(idx.begin(), idx.begin() + k, idx.end(), by);
+    for (int i = 0; i < k; i++) s += std::exp((lg[idx[i]] - mx) / T);
+  } else {
+    for (int v = 0; v < V; v++) s += std::exp((lg[v] - mx) / T);
+  }
+  int n = k;
+  if (r.top_p < 1.f) {  // the nucleus: sorted prefixes of growing size until the cumulative mass reaches top_p
+    for (int m : {64, 1024, k}) {
+      m = std::min(m, k);
+      if (k == V) std::partial_sort(idx.begin(), idx.begin() + m, idx.end(), by);  // the top m of V (k < V: sorted)
+      double cum = 0;
+      int got = -1;
+      for (int i = 0; i < m; i++) { cum += std::exp((lg[idx[i]] - mx) / T) / s; if (cum >= r.top_p) { got = i + 1; break; } }
+      if (got > 0) { n = got; break; }
+      if (m == k) break;
+    }
+  }
+  D.id.assign(idx.begin(), idx.begin() + n);
+  D.w.resize(n);
+  for (int i = 0; i < n; i++) { D.w[i] = std::exp((lg[idx[i]] - mx) / T); D.tot += D.w[i]; }
+}
+// One verified row of a sampled request: draft d (< 0: none, a plain draw from p). Returns the token; *acc says whether
+// it is the accepted draft.
+static int spec_pick(const float* lg, int V, Req& r, int d, bool* acc) {
+  SpecDist D;
+  spec_dist(lg, V, r, D);
+  *acc = false;
+  const double pd = d >= 0 ? D.weight(d) : 0.0;
+  if (d >= 0 && pd > 0 && std::uniform_real_distribution<double>(0, 1)(r.rng) * D.tot < pd) { *acc = true; return d; }
+  const double tot = D.tot - pd;  // the residual's mass (p without d)
+  double u = std::uniform_real_distribution<double>(0, tot)(r.rng);
+  const int n = D.id.empty() ? V : (int)D.id.size();
+  int last = -1;
+  for (int i = 0; i < n; i++) {
+    const int t = D.id.empty() ? i : D.id[i];
+    if (t == d || D.w[i] <= 0) continue;
+    last = t;
+    u -= D.w[i];
+    if (u <= 0) return t;
+  }
+  return last;  // rounding: the last kept id
+}
 
 int main(int argc, char** argv) {
   knob::init(argc, argv, "ds_server");  // --preset, --print-config (printed once loaded)
@@ -114,6 +190,9 @@ int main(int argc, char** argv) {
     const int copy_max = std::min(knob::i(KN::DS_COPY_DRAFT), std::max(mid_rows, verify_rows) - 1), copy_min = std::max(1, knob::i(KN::DS_COPY_MIN));
     size_t cp_rounds = 0, cp_acc = 0, cp_drafted = 0;
     const bool copy_hybrid = knob::i(KN::DS_COPY_HYBRID) > 0;
+    const bool spec_sample = knob::i(KN::DS_SPEC_SAMPLE) > 0;
+    size_t ss_rounds = 0, ss_acc = 0, ss_drafted = 0;  // sampled drafted request rounds, drafts accepted / proposed
+    auto spec_ok = [&](const Req& r) { return r.plain_greedy() || (spec_sample && r.spec_sampled()); };
     size_t hy_rounds = 0, hy_drafted = 0, hy_acc = 0;
     int hy_k = 0;
     // DS_COPY_POLICY 1: take the copy drafts when their expected accepted tokens (sum of p^i, p the request's copy
@@ -313,7 +392,8 @@ int main(int argc, char** argv) {
           if ((uint64_t)r.id != sp_last) { sp_last = r.id; sp_depth.new_request(); }
           const int k0 = sp_auto && kmax > 0 ? sp_depth.choose(kmax) : kmax;
           const int k = k0;
-          if (r.done_pref == (int)r.prompt.size() && r.plain_greedy() && (kmax > 0 || copy_max > 0)) {
+          if (r.done_pref == (int)r.prompt.size() && spec_ok(r) && (kmax > 0 || copy_max > 0)) {
+            const bool smp = !r.plain_greedy();  // DS_SPEC_SAMPLE: the verify returns its rows' logits; spec_pick decides
             const double ta = CFAbsoluteTimeGetCurrent();
             DsSeq& s = *r.seq;
             const int anchor = r.gen.back(), P = s.pos;
@@ -342,12 +422,24 @@ int main(int argc, char** argv) {
             ch_pos = -1;
             std::vector<Dsv41::Item> vi{{&s, {anchor}, true}};
             for (int j = 0; j < k; j++) vi[0].toks.push_back(d[j]);
-            const bool chain = sp_early && k > 0 && !cp && k <= dr->W;
+            const bool chain = sp_early && k > 0 && !cp && k <= dr->W && !smp;  // the chain assumes the greedy bonus token
             if (chain) { dr->reserve(); m.after_picks = [&](Enc& e) { dr->encode_chain(e, s, P, k); }; }
-            m.step(vi, nullptr, pk);
+            if (smp && logits.size() < (size_t)(k + 1) * m.V) logits.resize((size_t)(k + 1) * m.V);
+            m.step(vi, smp ? logits.data() : nullptr, pk);
             m.after_picks = nullptr;
-            int a = 0;
-            while (a < k && d[a] == pk[a]) a++;
+            int a = 0, last;
+            if (!smp) {
+              while (a < k && d[a] == pk[a]) a++;
+              last = pk[a];
+            } else {
+              for (;;) {
+                bool acc = false;
+                const int t = spec_pick(logits.data() + (size_t)a * m.V, m.V, r, a < k ? d[a] : -1, &acc);
+                if (!acc) { last = t; break; }
+                a++;
+              }
+              ss_rounds++; ss_acc += a; ss_drafted += k;
+            }
             if (chain) {
               const int* er = dr->early_res.ptr<int>();
               if (er[0] == a && er[1] == pk[a]) { ch_id = r.id; ch_pos = P + a + 1; memcpy(ch_d, dr->drafts.ptr<int>(), (size_t)dr->W * 4); }
@@ -364,7 +456,7 @@ int main(int argc, char** argv) {
               sp_rounds++; sp_acc += ad; sp_hk[std::min(kd, 8)]++;
               sp_depth.update(kd, ad, CFAbsoluteTimeGetCurrent() - ta);
             }
-            for (int j = 0; j <= a && !r.finished; j++) emit(r, j < a ? d[j] : pk[a]);
+            for (int j = 0; j <= a && !r.finished; j++) emit(r, j < a ? d[j] : last);
             if (!r.finished) sp_depth.resolve(r.gen);
             if (r.finished) {
               printf("ds_server: dspark %zu rounds, %zu drafts accepted (%.2f tokens a round, all requests so far)\n", sp_rounds,
@@ -386,7 +478,11 @@ int main(int argc, char** argv) {
         if (dr && dspark_seqs > 1 && running.size() >= 2 && (int)running.size() <= dspark_seqs && tok.waiting == 0 &&
             multi_rows > 0) {
           bool ok = true;
-          for (Req* r : running) ok = ok && r->done_pref == (int)r->prompt.size() && r->plain_greedy() && !r->finished;
+          bool smp = false;  // DS_SPEC_SAMPLE: a sampled request in the round (the verify then returns its rows' logits)
+          for (Req* r : running) {
+            ok = ok && r->done_pref == (int)r->prompt.size() && spec_ok(*r) && !r->finished;
+            smp = smp || !r->plain_greedy();
+          }
           const int n = (int)running.size(), cap = multi_rows;
           int kq = std::min({multi_k, dr->W, Dsv41::kVerifyMax, dspark_k, multi_item - 1});
           while (kq > 0 && n * (kq + 1) > cap) kq--;  // every request's block fits the row kernels' cap
@@ -434,13 +530,27 @@ int main(int argc, char** argv) {
             if (any > 0) {
               ch_pos = -1;
               std::vector<int> pk(65);  // every verified row of the step (<= 64 head rows; copy rounds may be deeper than kq)
-              m.step(vi, nullptr, pk.data());
+              int rows = 0;
+              for (int i = 0; i < n; i++) rows += kk[i] + 1;
+              if (smp && logits.size() < (size_t)rows * m.V) logits.resize((size_t)rows * m.V);
+              m.step(vi, smp ? logits.data() : nullptr, pk.data());
               sp_msteps++;
               std::vector<int> acc(n), t0s(n);
               std::vector<DsSeq*> sqs(n);
               for (int i = 0, r0 = 0, t0 = 0; i < n; r0 += kk[i] + 1, t0 += m.rows_out[i], i++) {  // r0: pick rows; t0: tap rows
+                Req& rq = *running[i];
                 int a = 0;
-                while (a < kk[i] && d[i][a] == pk[r0 + a]) a++;
+                if (rq.plain_greedy()) {
+                  while (a < kk[i] && d[i][a] == pk[r0 + a]) a++;
+                } else {
+                  for (;;) {
+                    bool ac = false;
+                    const int t = spec_pick(logits.data() + (size_t)(r0 + a) * m.V, m.V, rq, a < kk[i] ? d[i][a] : -1, &ac);
+                    if (!ac) { pk[r0 + a] = t; break; }  // the row's token is now the sampled one
+                    a++;
+                  }
+                  ss_rounds++; ss_acc += a; ss_drafted += kk[i];
+                }
                 acc[i] = a + 1; t0s[i] = t0; sqs[i] = running[i]->seq.get();
                 if (!batch_dr) { m.verify_keep(*sqs[i], P[i], a + 1); dr->ingest(*sqs[i], t0, P[i], a + 1); }
               }
@@ -616,6 +726,8 @@ int main(int argc, char** argv) {
                steps_dec, steps_pf, steps_mix, (int)cls, dec_per_pf, packed_chunks);
         if (copy_max > 0)
           printf("ds_server: copy drafts: %zu request rounds, %zu of %zu drafts accepted\n", cp_rounds, cp_acc, cp_drafted);
+        if (spec_sample)
+          printf("ds_server: DS_SPEC_SAMPLE: %zu sampled drafted request rounds, %zu of %zu drafts accepted\n", ss_rounds, ss_acc, ss_drafted);
         if (copy_hybrid)
           printf("ds_server: DSpark + copy tails: %zu rounds, %zu of %zu tail drafts accepted\n", hy_rounds, hy_acc, hy_drafted);
         if (live_reuse) printf("ds_server: DS_LIVE_REUSE: %zu turns resumed after the previous reply\n", live_hits);

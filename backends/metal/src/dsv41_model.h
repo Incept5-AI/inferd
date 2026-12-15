@@ -1206,6 +1206,7 @@ struct Dsv41 {
 
   // One step over several sequences; writes each item's last-row logits (f32, V each) to out[i * V] (out may be null),
   // and with picks, each item's greedy token (argmax on the GPU, ties to the lower id) to picks[i].
+  // With all_rows items (a DSpark verify), out gets every head row's logits in the order of the picks instead.
   void step(std::vector<Item>& items, float* out, int* picks = nullptr) {
     const int n = (int)items.size();
     std::vector<int> ro(n + 1, 0), pos0(n);
@@ -1987,6 +1988,7 @@ struct Dsv41 {
       }
       finish();
       memcpy(picks, pks.ptr<int>(), (size_t)hr * 4);
+      if (out) memcpy(out, lg.ptr<float>(), (size_t)hr * V * 4);  // DS_SPEC_SAMPLE: every head row's logits, in pick order
       picks = nullptr;  // written
     } else if (n >= 8 && ds_rows_max > 0 && H % 64 == 0 && V % 8 == 0) {
       // many sequences: gather their last rows, then the row kernels in 8-row tiles (fp32 logits, the same bits as one
