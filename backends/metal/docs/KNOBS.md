@@ -1,6 +1,6 @@
 # inferd knobs
 
-Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 575 knobs: 52 same-bits, 91 bit-changing, 233 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 81 experimental, 118 tooling.
+Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 579 knobs: 53 same-bits, 91 bit-changing, 236 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 81 experimental, 118 tooling.
 
 Values are those after the preset layer and before any model rule; `*` = the default has a model / machine / launch rule (see the doc). `--knobs` (or `INFERD_KNOBS=1`) prints the same table from a binary; `--print-config` prints the values a loaded server resolved.
 
@@ -118,7 +118,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `X1_PICK` | bit-changing | all | 0 | 0 | 0 | 0 | StepPipeline (refactor X1, stage 2): a greedy row without a grammar or logit processing takes its token from the GPU's pick ring (row_pick: the host argmax's rule, lowest index on ties) instead of a host argmax over the logits, and a lone decode row's token is fed from the previous step's pick on th... |
 | `X1_LOOK` | bit-changing | all | 0 | 0 | 0 | 0 | StepPipeline (refactor X1, stage 3; needs X1_PICK=1 and no drafter): while every running request decodes greedily with no grammar, logit processing or logprobs and nothing waits, step n+1 (tokens fed from step n's picks on the GPU) is recorded and submitted before step n's picks are read. Drains (wa... |
 
-## perf (243)
+## perf (247)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -172,6 +172,8 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `PLE_CONV_PF` | bit-changing? | all | 16 | 16 | 16 | 16 | Qwen4 PLE conv for steps of >= this many rows on ple_conv_pf (kernels/model/ple_pf.metal: one thread per channel and row instead of one per channel walking the rows; the same expressions, the same bits; gap-prefill 12 Dec). 0 = ple_conv for every step |
 | `MOE_OGQ_MIX` | bit-changing? | qwen moe, flash-next | 0 | 0 | 0 | 0 | OFF (wrong replies, gap-prefill 12 Dec): Qwen4 MoE prefill on omg_gqmm for layers whose routed gate/up and down differ in width (GGUF imports such as UD-Q4_K_M: 4-bit gate/up, 8-bit down in 32 of 40 layers), each projection at its own width, instead of moe_gather + MLX's gathered qmm. With it on, se... |
 | `QMM_SPLITK_MAX` | bit-changing? | all | 16 | 16 | 16 | 16 | qmm split-K: at most this many K splits (16 = the default rule; 1 = no split-K: the plain qmm). Bit-changing: the sum order differs |
+| `QSA_SEL_VMAX` | bit-changing? | flash-next | 32* | 32* | 32* | 32* | Qwen4 sparse attention: most register slots a thread of the top-k selection (qsa_select_v32 / _v64) before the memory-reading one (qsa_select_mem) takes the row. 32: past 32,768 groups (131,072 tokens at ratio 4); 64: the earlier rule (qsa_select_v64 up to 65,536 groups) [default: 32 (7 Dec 2026: Qw... |
+| `QSA_SEL_TWO` | bit-changing? | flash-next | 32* | 32* | 32* | 32* | Qwen4 sparse attention: two-step top-k selection (qsa_select_chunk over 8,192-group chunks, one threadgroup a chunk, then qsa_select_merge): taken by steps of at most this many sparse rows past 8,192 groups (32,768 tokens at ratio 4), and by any number of rows past QSA_SEL_VMAX x 1,024 groups. 0 = o... |
 | `CB_SPLIT` | bit-changing? | all | 0* | 0* | 0* | 0* | layers per command buffer (0 = one buffer per step) [default: 16 in inferd, 0 in the test tools] |
 | `W4A8_MAX` | bit-changing? | all | 256* | 256* | 256* | 256* | rows from which multi-row GEMMs leave W4A8 for MLX qmm / QA8 [default: 256; no-NAX: SG_MIN (or unlimited)] |
 | `W4A8_TM` | bit-changing? | all | 0 | 0 | 0 | 0 | W4A8 row tile (0: auto, 16 rows at M <= 16) |
@@ -233,7 +235,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `ATTN_SPLIT_TGS_MPP` | bit-changing? | all | 128 | 128 | 128 | 128 | attention split threadgroups, attn_mpp |
 | `ATTN_SPLIT_TGS_MPP32` | bit-changing? | all | 128 | 128 | 128 | 128 | attention split threadgroups, attn_mpp 32-row |
 | `ATTN_SPLIT_TGS_ONE` | bit-changing? | all | 0* | 0* | 0* | 0* | attention split threadgroups, one row [default: max(128, 2 x GPU cores)] |
-| `MOE_V2` | bit-changing? | qwen moe, flash-next | 0* | 0* | 0* | 0* | MoE v2 kernels up to this many rows [default: 8 for Qwen4-35B-A3B on GPUs of >= 40 cores (not under legacy), 4 for Flash-Next and Qwen4-35B-A3B elsewhere, else 8] |
+| `MOE_V2` | bit-changing? | qwen moe, flash-next | 0* | 0* | 0* | 0* | MoE v2 kernels up to this many rows (9-16 rows: only where MOE_FOLD covers the step and the router is bf16; the plan-path kernels hold 8 rows) [default: 15 for Qwen4-35B-A3B and 8 for Flash-Next on GPUs of >= 40 cores (not under legacy), 4 for both elsewhere, else 8] |
 | `MOE_ROUTER_GEMM` | bit-changing? | qwen moe, flash-next | 64 | 64 | 64 | 64 | 35B-A3B router as a GEMM from this many rows (0 off) |
 | `MOE_QA8_MIN` | bit-changing? | qwen moe, flash-next | 9 | 9 | 9 | 9 | QA8G from this many rows |
 | `FN_GDN_PIPE_MIN` | bit-changing? | flash-next | 128 | 128 | 128 | 128 | FN_GDN_PIPE=2: the fewest rows a step needs for its GDN recurrence to take gdn_pipe (Qwen4-35B-A3B, M5 Ultra: gdn_pipe 0.6% slower at 32 rows, even at 64, 1.3% faster at 128, 2.9% at 256) |
@@ -242,7 +244,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `MOE_QA8_WN` | bit-changing? | qwen moe, flash-next | 2 | 2 | 2 | 2 | QA8G tile WN |
 | `MOE2_E8` | bit-changing? | all | 0* | 0* | 0* | 0* | four-launch MoE (MOE_V2) also on 8-bit experts (GGUF Q5_K / Q6_K experts widen to 8 bits; q4-single 6 Dec): one read per unique expert for every row that picked it [default: 1 for Qwen4-35B-A3B (not under legacy), else 0] |
 | `MOE_SORT_MIN` | bit-changing? | qwen moe, flash-next | 128 | 128 | 128 | 128 | routed rows from which experts are sorted |
-| `HC_V2` | bit-changing? | flash-next | 4* | 4* | 4* | 4* | hyper-connection v2 kernels up to this many rows [default: 8 for Qwen4-35B-A3B on GPUs of >= 40 cores (not under legacy), else 4] |
+| `HC_V2` | bit-changing? | flash-next | 4* | 4* | 4* | 4* | hyper-connection v2 kernels up to this many rows [default: 8 for Flash-Next and Qwen4-35B-A3B on GPUs of >= 40 cores (not under legacy), else 4] |
 | `HC_NAT` | bit-changing? | flash-next | 0 | 0 | 0 | 0 | hyper-connection v2 kernels read native-width (4-bit) copies of their weights (hc_ndn / hc_umn: byte-identical to the widened 8-bit copy, half the bytes; ~170 MB more memory on Qwen4-35B) |
 | `HC_FUSE_UP` | bit-changing? | flash-next | 1 | 1 | 1 | 1 | rows up to which the HC up-projection is fused |
 | `GDN_PF_ALL` | bit-changing? | all | 1 | 1 | 1 | 1 | GDN prefill kernel for every chunk |
@@ -256,6 +258,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `QSA_IX` | bit-changing? | flash-next | 0* | 0* | 0* | 0* | Server default (unset): QSA_IX=2 iff the GPU has neural accelerators and max_running <= 64, else 0; the start-up line prints the resolved value and why ("QSA_IX=2 (auto: NAX GPU, max_running 16 <= 64)"); prefill output bits depend on it, so compare texts across presets only at the same value. Test t... |
 | `FN_ATTN_ROW1` | bit-changing? | flash-next | 0 | 0 | 0 | 0 | Flash-Next one-row decode sequences on attn_row1 (qsa_ix.metal, exact class): K / V in place, dense inside the QSA dense window and the selection past it, attn_combine and the gate fused: one launch instead of q pack + attn_fn (+ union, gather) + attn_gqa_row + attn_combine. Changes decode bits vs t... |
 | `QSA_IX_HPT` | same-bits | flash-next | 1 | 1 | 1 | 1 | qsa_ix: query heads per threadgroup (1, 2, 3 or 4; byte-identical, K / V rows shared by the heads of a threadgroup) |
+| `QSA_SCORE_NX` | bit-changing? | flash-next | 0* | 0* | 0* | 0* | Qwen4 / Flash-Next indexer: scores of prefill-chunk rows (sequences with more than kMaxBlock rows in the step) on the neural accelerators (qsa_score_nx, 16 x 64 matmul2d tiles). Same products as qsa_score (bf16 x bf16, exact in fp32), summed in another order, so selections can change at near-ties: p... |
 | `QSA_UG2_Y` | bit-changing? | flash-next | 1024 | 1024 | 1024 | 1024 | qsa_ugather2: keys in flight per tile and kv head (capped by what the tile can hold) |
 | `FN_ROUTER_GEMM` | bit-changing? | flash-next | 64 | 64 | 64 | 64 | Flash-Next router as a GEMM from this many rows |
 | `FN_INJ_NORM` | bit-changing? | flash-next | 1 | 1 | 1 | 1 | Flash-Next fused injection norm |
@@ -265,7 +268,8 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `MOE_DN_HB` | bit-changing? | qwen moe, flash-next | 8 | 8 | 8 | 8 | Qwen MoE down + combine (moe_dn2b): each threadgroup takes 8 / 16 / 32 consecutive outputs of every slot, so expert rows are read in runs (laptop FN shapes 31 -> 28 / 22 / 30 us). 8: byte-identical to moe_dn2 in every check so far; 16 / 32 differ in rare ulps (fast-math codegen, IDEAS #42: exact cla... |
 | `MOE_RPS_DN` | bit-changing? | qwen moe, flash-next | 1 | 1 | 1 | 1 | Qwen MoE down: outputs per simdgroup (moe_dn2r; 1 = moe_dn2). 2 was slower on the Studio (21 Nov) |
 | `QSA_UNION_BOUND` | bit-changing? | flash-next | 1 | 1 | 1 | 1 | Flash-Next QSA union tiles: split the keys rows x qsa_dense_end can hold, not the pool capacity (0: the old capacity split) |
-| `MOE_FOLD` | bit-changing? | qwen moe, flash-next | 1 | 1 | 1 | 1 | Qwen MoE one-row decode: routing (moe_topk, fp32) folded into the gate/up launch (moe_gu2f), no moe_plan launch |
+| `MOE_FOLD` | bit-changing? | qwen moe, flash-next | 1* | 1* | 1* | 1* | Qwen MoE decode steps of up to this many rows: routing (moe_topk, fp32) folded into the gate/up launch (moe_gu2f), no moe_plan launch; every row on its own threadgroups with the one-row expressions (0: off; 1: one-row steps only, the behaviour before 2026-12-06) [default: 16 for Flash-Next and Qwen4... |
+| `MOE_ROUTER_ROWS` | same-bits | qwen moe, flash-next | 0* | 0* | 0* | 0* | Qwen MoE bf16 router (four-launch path) on steps of 2 to this many rows: one threadgroup column per row (moe_router16r) instead of the rows looped inside a thread (moe_router16); the same per-row expressions and summation order, byte-identical on Flash-Next and Qwen4-35B-A3B at 1-8 rows (0: off). A ... |
 | `GDN_FUSE2` | bit-changing? | all | 1 | 1 | 1 | 1 | Flash-Next GDN decode (one row per sequence, no verify): conv+prep and step+out-norm in two launches (gdn_cp1 / gdn_so1) |
 | `FN_NATIVE_VERIFY` | bit-changing? | flash-next | 2 | 2 | 2 | 2 | Flash-Next: 3-8 row steps (MTP verify, small decode batches) of native-width linears on qmvsh_r2 (2: bf16 activations in registers, each row's bits = the one-row decode GEMV's; laptop 4 rows 1.45x one row) or qmvs_r4 (1: 3-4 rows, spills, slower) instead of qmm on the widened 8-bit copy (0) |
 | `FN_STILE` | same-bits | flash-next | 1 | 1 | 1 | 1 | Flash-Next: 2 = also read native group-128 parts (GDN z/b/a, out_proj, a v_proj) at their own group in the native-width decode GEMVs (qmvstn / qmvsthn: same values, half the scale bytes). 1: tile-major copies of the dense linears' scales/biases ([N/8][kg][8], IDEAS #65) for the one/two-row decode GE... |
@@ -426,7 +430,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `INK_LOOP_POOL` | experimental | inkling | 1 | 1 | 1 | 1 | ink_server: one autorelease pool per loop iteration (IDEAS #98); 0 = main's single pool, as before 23 Nov. Allocated size and footprint are flat either way on the M6 (12 x 4k, 1,536 steps). Read in tools/ink_server.mm |
 | `NAX_ON_NONAX` | experimental | all | 0 | 0 | 0 | 0 | allow MLX-NAX kernels on a GPU without neural accelerators (wrong results; experiments only) |
 | `DS_ROWS_TCHK` | experimental | deepseek | 0 | 0 | 0 | 0 | DeepSeek V4.1 DS_ROWS_T diagnostic: every tile call also runs the reference row kernel into a scratch and counts differing bytes on the GPU (ds_gen prints the table per shape); slow |
-| `QSA_SEL_MEM` | experimental | flash-next | 0 | 0 | 0 | 0 | Qwen4 sparse attention: 1 = always use the memory-reading top-k selection (qsa_select_mem; the default uses it only past 65,536 groups). Same selections, slower: for checking that both paths agree |
+| `QSA_SEL_MEM` | experimental | flash-next | 0 | 0 | 0 | 0 | Qwen4 sparse attention: 1 = always use the memory-reading top-k selection (qsa_select_mem; the default uses it past QSA_SEL_VMAX x 1,024 groups). Same selections, slower at shorter contexts: for checking that both paths agree |
 | `INFERD_DEBUG` | experimental | all | 0 | 0 | 0 | 0 | scheduler and server debug log |
 | `X1_CHECK` | experimental | all | 0 | 0 | 0 | 0 | StepPipeline test: every GPU pick against the host argmax of the same logits, and every GPU-fed token against the host's; abort on a difference |
 | `X1_PROF` | experimental | all | 0 | 0 | 0 | 0 | scheduler: where a lone decoder's step time goes (timing only): a summary line to stderr every N such steps (wall vs GPU, submissions, host waits; refactor X1) |

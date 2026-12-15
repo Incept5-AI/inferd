@@ -64,7 +64,8 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   // ix_tail (Qwen4-35B-A3B, GQ 8): QSA_IX without the gathered / union paths. set_batch puts the indexed rows last in
   // qsa_rows, and attn_qsa takes the first qsa_nsp - qsa_noff (every other sparse row) as before.
   bool ix_tail = false;
-  std::vector<int> ix_tail_rows;  // set_batch: this step's indexed rows, appended to qsa_rows after the others
+  std::vector<std::pair<int, int>> ix_tail_rows;  // set_batch: this step's indexed rows (row, its chunk's first row),
+                                                  // appended to qsa_rows after the others
   void knobs_ix() {
     qsa_ix = ix_ok ? knob::i(KN::QSA_IX) : 0;        // 1 qsa_ix (scalar, exact class), 2 qsa_nx (tensor units)
     // QSA_IX auto (fn15, 24 Nov, main's rule): in the server, unset QSA_IX = 2 iff the GPU has neural accelerators and
@@ -80,6 +81,18 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
       snprintf(why, sizeof why, knob::set(KN::QSA_IX) ? "set explicitly" : "default of the test tools");
     }
     fn_row1 = row1_ok && knob::i(KN::FN_ATTN_ROW1);
+    // QSA_SCORE_NX auto (QSA_IX's rule): in the server, unset = 1 iff the GPU has neural accelerators (prompt chunk at
+    // 200k tokens -7%, 7 Dec 2026); the test tools keep 0 (their stored references). Prefill output bits depend on it.
+    const bool snx_auto = !knob::set(KN::QSA_SCORE_NX) && knob::is_server();
+    const int snx = snx_auto ? (g.nax ? 1 : 0) : knob::i(KN::QSA_SCORE_NX);
+    qsa_snx = cfg.qsa && g.nax && cfg.qsa_heads == 4 && cfg.qsa_dim == 128 && snx;  // qsa_score_nx
+    static bool said_snx = false;
+    if (cfg.qsa && knob::is_server() && !said_snx) {
+      said_snx = true;
+      fprintf(stderr, "inferd: QSA_SCORE_NX=%d (%s): Flash-Next indexer scores of prompt chunks %s; prefill output bits depend on it\n",
+              qsa_snx ? 1 : 0, snx_auto ? (g.nax ? "auto: NAX GPU" : "auto: no NAX") : "set explicitly",
+              qsa_snx ? "on qsa_score_nx (tensor units)" : "on qsa_score");
+    }
     if (!g.nax) qsa_ix = std::min(qsa_ix, 1);  // qsa_nx (bf16 KV) / qsa_nx_kv8 (8-bit KV): NAX GPUs only
     static bool said = false;
     if (ix_ok && knob::is_server() && !said) {
@@ -113,12 +126,23 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     // included) and the two-launch hyper-connection. Reorders, gated as D16 asks; not under `legacy`.
     // MOE2_E8 everywhere (decode: Studio 9.35 -> 7.83 ms a step, M5 Pro 16.4 -> 15.9); the 8-row routes only on GPUs of
     // >= 40 cores (the M5 Ultra: 8-row step 16.0 -> 15.3 ms; on the 20-core M5 Pro they are slower than 0.7.5's).
-    const bool q4v = cfg.qwen4_moe && knob::g_preset != "legacy", q4w = q4v && g.cores >= 40;
-    hc_v2 = knob::i(KN::HC_V2, q4w ? 8 : 4);
+    // PR #44 (hfeixas, merged in 0.7.7) extends the >= 40-core rows to Flash-Next (hcw: either target, not legacy).
+    const bool q4v = cfg.qwen4_moe && knob::g_preset != "legacy";
+    const bool hcw = cfg.qwen4 && knob::g_preset != "legacy" && g.cores >= 40;
+    hc_v2 = knob::i(KN::HC_V2, hcw ? 8 : 4);
     hc_nat = knob::i(KN::HC_NAT) != 0;
-    // Qwen3.6-35B-A3B (2026-11-04): up to 8 rows (one DFlash2 verify block), 8-bit router through moe_router8
-    moe_v2 = knob::i(KN::MOE_V2, q4w ? 8 : cfg.qwen4 ? 4 : 8);
+    // Qwen3.6-35B-A3B (2026-11-04): up to 8 rows (one DFlash2 verify block), 8-bit router through moe_router8.
+    // Flash-Next / Qwen4 targets on GPUs of >= 40 cores (PR #44, hfeixas, 6 Dec; merged in 0.7.7): steps of 5-8 rows
+    // (two streams of an MTP verify block, one copy chain, a DFlash2 block) stay on the four-launch MoE and the hc_nd8 /
+    // hc_um8 kernels; on Qwen4-35B-A3B also steps of 9-15 rows (three to five MTP streams, a longer copy chain), which
+    // keep the per-row launches (moe2(): only with the fold, MOE_FOLD). Not 16: the general path sorts from MOE_SORT_MIN
+    // routed rows (128: 16 token rows on Qwen4-35B-A3B), and at 16 rows the sorted route ties. MOE_V2=16 still takes
+    // it. Flash-Next stays at 8 (its 12-row KL failed D10 on the median, PR #44 legs 9 Dec). On smaller GPUs (M5 Pro,
+    // M6 minis) these row limits were slower (8 agents x 4k -4.4% / -3.4%, PR #44 legs x12 / x13): 0.7.6's 4 rows.
+    moe_v2 = knob::i(KN::MOE_V2, hcw ? (cfg.qwen4_moe ? 15 : 8) : cfg.qwen4 ? 4 : 8);
     moe2_e8 = knob::i(KN::MOE2_E8, q4v ? 1 : 0);
+    // PR #44 (#35): the per-row bf16 router on steps of 2-8 rows (same bits); on the same GPUs as the row limits above
+    moe_router_rows = knob::i(KN::MOE_ROUTER_ROWS, hcw ? 8 : 0);
     // ROW_INV (28 Nov): auto under `exact` on the Qwen MoE targets of this path (not Flash-Next, Gemma)
     // with the kernels it needs (NAX GPU for wxa16t, attn_gqa_row, the four-launch MoE). Resolved again on the second
     // knobs() call, once use_gqa is known.
@@ -142,6 +166,10 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
       }
     }
     moe_dedup = knob::i(KN::MOE_DEDUP);
+    // Flash-Next / Qwen4 targets (2026-12-06): every step the four-launch path takes (up to MOE_V2 rows) folds the
+    // routing into gate/up, as one-row steps did; the other Qwen MoE targets keep it for one row (not measured there).
+    // 0.7.7: on the GPUs of the row limits above (hcw); elsewhere one-row steps only, as in 0.7.6
+    moe_fold = knob::i(KN::MOE_FOLD, hcw ? 16 : 1);
     moe_dn_hb = knob::i(KN::MOE_DN_HB);
     fn_split_row = knob::i(KN::FN_SPLIT_ROW);
     fn_mpp_min = knob::i(KN::FN_MPP_MIN);
@@ -483,7 +511,8 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
         ogq_rmap = g.alloc(R * 4);
       }
       if (knob::i(KN::GGUF_NATIVE)) gg_tiles = g.alloc((R / 16 + cfg.experts + 2) * 16);  // gg_tiles' list (16-row tiles at the smallest)
-      if (cfg.topk <= 16) moe_act2 = g.alloc((size_t)8 * (cfg.topk + 1) * cfg.moe_inter * 2);
+      moe_act2_rows = std::clamp(B, 8, 16);  // 9 .. 16 rows: moe2()
+      if (cfg.topk <= 16) moe_act2 = g.alloc((size_t)moe_act2_rows * (cfg.topk + 1) * cfg.moe_inter * 2);
       // MOE_STATS=1: one plan per layer, so the unique-expert count of every layer's step can be read back (moe_uniq)
       moe_stats = knob::i(KN::MOE_STATS);
       if (cfg.topk <= 16) moe_plan_buf = g.alloc((size_t)(1 + 8 * cfg.topk * 9) * 4 * (moe_stats ? cfg.layers + 1 : 1));
@@ -514,6 +543,16 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
       qsa_sc_bytes = std::min((size_t)knob::strict(KN::QSA_SC_MB) << 20, (size_t)B * maxnb * 4);  // bounded (R03)
       qsa_sc_bytes = std::max(qsa_sc_bytes, maxnb * 4);
       qsa_sc = g.alloc(qsa_sc_bytes);
+      // two-step selection: each chunk's top K values and group indices, and their counts. QSA_SEL_TWO rows at the
+      // longest context, and at least 4,096 chunks (16 MiB; long prefill row groups go in several dispatch pairs)
+      qsa_two_rows = std::min(B, (int)knob::strict(KN::QSA_SEL_TWO));
+      if (qsa_two_rows) {
+        const size_t P = (maxnb + kQsaChunk - 1) / kQsaChunk, n = std::max((size_t)qsa_two_rows * P, (size_t)4096);
+        qsa_two_slots = (int)n;
+        qsa_cv = g.alloc(n * cfg.qsa_topk * 4);
+        qsa_ci = g.alloc(n * cfg.qsa_topk * 4);
+        qsa_cn = g.alloc(n * 4);
+      }
       qsa_gmax = knob::i(KN::QSA_GATHER) && fn_mpp ? std::min(B, knob::i(KN::QSA_GATHER_MAX)) : 0;
       if (qsa_gmax) {
         qsa_P = (cfg.qsa_dense_end() + KV_BLOCK - 1) / KV_BLOCK;
@@ -703,6 +742,9 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   int qsa_nsp = 0, qsa_maxnb = 0;  // this step's sparse rows and their most complete groups
   int qsa_maxn = 0;  // the most rows any sequence with sparse rows has in this step (> 8: a prefill chunk)
   size_t qsa_sc_bytes = 0;
+  BufRef qsa_cv, qsa_ci, qsa_cn;  // two-step selection: chunk candidates (values, group indices) and counts
+  int qsa_two_rows = 0, qsa_two_slots = 0;  // QSA_SEL_TWO at load (at most B); chunks the buffers hold
+  static constexpr int kQsaChunk = 8192;  // groups a chunk: QSA_CHUNK in kernels/model/qwen4.metal
   // Gathered path (QSA_GATHER, default on with fn_mpp): steps of at most qsa_gmax sparse rows copy each row's selected
   // K/V into a contiguous pool (qsa_gk / qsa_gv, P pages per row) and run attn_fn on it; more rows (prefill) use
   // attn_qsa. qsa_g*: per-row virtual batch (pos, flag indexed by the real row; start / len per sparse row).
@@ -728,6 +770,12 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   int dbg_splits = 0;  // the last encode_attn's partial splits (tools/qsa_ix_test reads attn_part with it)
   BufRef qsa_ixrows;
   std::vector<uint8_t> qsa_isix;
+  // QSA_SCORE_NX: per sparse row, its sequence's first row when the sequence has more than kMaxBlock rows in the step
+  // (a prefill chunk; its rows are scored on the tensor units in runs of one sequence), else -1 (qsa_score). Kept
+  // with the batch state: encode_qsa reads it.
+  std::vector<int> qsa_pfkey;
+  int qsa_npf = 0;  // sparse rows of prefill chunks this step
+  bool qsa_snx = false;
 
   // GPU copy of one slot's recurrent state (conv + GDN) to another: prefix-cache snapshot and restore.
   size_t ple_slot_bytes() const { return ple_state.buf ? (size_t)kPleHist * cfg.hc * cfg.hidden * 2 : 0; }
@@ -1022,11 +1070,13 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   // verify block picks ~27 distinct experts of 40 (0.68), 8 rows 0.53 (mlx_vlm router, 700 tokens).
   int moe_v2 = 0;
   int moe2_e8 = 0;  // MOE2_E8 (knobs())
+  int moe_router_rows = 0;  // MOE_ROUTER_ROWS: moe_router16r (a threadgroup column per row) on steps of 2 .. this many rows
   int row_inv = 0, row_inv_rows = 64, row_inv_moe = 1, row_inv_attn = 0;  // ROW_INV / ROW_INV_ROWS / ROW_INV_MOE (knobs())
   bool step_rinv = false;  // this step takes the ROW_INV routes (set_batch)
   BufRef moe_planu, moe_actu, moe_doutu;  // ROW_INV unique-expert MoE: plan (CSR), gate/up act, down partials
-  BufRef moe_act2;  // [8, topk + 1, moe_inter]
+  BufRef moe_act2;  // [moe_act2_rows, topk + 1, moe_inter]
   int moe_dedup = 1, moe_stats = 0;
+  int moe_fold = 1;  // MOE_FOLD: steps of up to this many rows take moe_gu2f (routing folded in, no plan launch)
   size_t moe_plan_bytes() const { return (size_t)(1 + 8 * cfg.topk * 9) * 4; }
   // MOE_STATS: unique routed experts of layer li in the last step that took the four-launch path
   int moe_uniq(int li) const { return moe_stats ? moe_plan_buf.at(moe_plan_bytes() * li).ptr<int>()[0] : 0; }
@@ -1034,6 +1084,8 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   // The 35B-A3B (qwen3_5_moe) takes the same launches with its 8-bit router (moe_router8) and x += (2026-11-04): each
   // row's arithmetic is the same whatever T, so a verify block's rows compute what single-row decode computes.
   bool moe2(const Layer& ly, int T) const;
+  bool moe_fold_ok(const Layer& ly, int T) const;  // MOE_FOLD applies to a step of T rows
+  int moe_act2_rows = 8;  // rows moe_act2 holds (8, or up to 16 when the step can be that wide)
   void encode_moe_rinv(Enc& e, const Layer& ly, int T);  // ROW_INV MoE (moe_qwen.h)
   void encode_moe_gg(Enc& e, const Layer& ly, int T);    // GGUF_NATIVE MoE: native-block experts (moe_qwen.h)
   void encode_moe_ggu(Enc& e, const Layer& ly, int T);   // GGUF_NATIVE MoE, mid-size steps: unique-expert launches
@@ -1136,6 +1188,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     qsa_maxnb = 0;
     qsa_maxn = 0;
     qsa_nix = 0;
+    qsa_npf = 0;
     n_row1 = qsa_noff = n_mode0 = n_direct = 0;
     ix_tail_rows.clear();
     if (h.stage != cur_stage) {  // the other staging set (lookahead): this step's tables go into their own buffers
@@ -1242,7 +1295,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
           // QSA_IX: a prefill chunk's sparse rows take qsa_ix; qsa_maxn then describes the tile rows only
           const bool ix = qsa_ix && n > kMaxBlock;
           if (ix && ix_tail) {  // appended after the step's other sparse rows (below)
-            ix_tail_rows.push_back(t);
+            ix_tail_rows.emplace_back(t, r0);
             qsa_maxnb = std::max(qsa_maxnb, (p + 1) / cfg.qsa_ratio);
             continue;
           }
@@ -1251,6 +1304,9 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
           qsa_noff += ix || r1;
           if (ix) qsa_ixrows.ptr<int>()[qsa_nix++] = t;
           else if (!r1) qsa_maxn = std::max(qsa_maxn, n);
+          if ((size_t)qsa_nsp >= qsa_pfkey.size()) qsa_pfkey.resize(std::max<size_t>(64, 2 * qsa_pfkey.size()));
+          qsa_pfkey[qsa_nsp] = n > kMaxBlock ? r0 : -1;
+          qsa_npf += n > kMaxBlock;
           qsa_rows.ptr<int>()[qsa_nsp++] = t;
           qsa_maxnb = std::max(qsa_maxnb, (p + 1) / cfg.qsa_ratio);
         }
@@ -1258,11 +1314,15 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
       // sparse rows attend to at most topk * ratio + ratio - 1 positions (attention splits are planned on that)
       max_ctx = std::max(max_ctx, nd < n ? std::max(nd ? pos0 + nd : 0, cfg.qsa_dense_end()) : pos0 + n);
     }
-    for (const int t : ix_tail_rows) {  // ix_tail: the indexed rows after every other sparse row
+    for (const auto& [t, key] : ix_tail_rows) {  // ix_tail: the indexed rows after every other sparse row
       if ((size_t)qsa_nsp >= qsa_isix.size()) qsa_isix.resize(std::max<size_t>(64, 2 * qsa_isix.size()));
       qsa_isix[qsa_nsp] = 1;
       qsa_noff++;
       qsa_ixrows.ptr<int>()[qsa_nix++] = t;
+      // prefill-chunk rows (an indexed row always is one): their chunk's key, as above, for the QSA_SCORE_NX runs
+      if ((size_t)qsa_nsp >= qsa_pfkey.size()) qsa_pfkey.resize(std::max<size_t>(64, 2 * qsa_pfkey.size()));
+      qsa_pfkey[qsa_nsp] = key;
+      qsa_npf++;
       qsa_rows.ptr<int>()[qsa_nsp++] = t;
     }
     if (verify && T > tape_rows && io.spec_end > tape_rows) {  // the scheduler puts verify blocks first; tools stay small
@@ -1314,6 +1374,8 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     int qsa_nu = 0, qsa_ulrows = 0;  // qsa_ulrows sizes the union tiles' key split (QSA_UNION_BOUND): MTP's drafter
                                      // passes call set_batch between the target's set_batch and its encode
     int max_ctx = 1, attn_units = 1, nax_tiles = 1, n_out = 0, sh_tiles = 0, qsa_nsp = 0, qsa_maxnb = 0, qsa_maxn = 0;
+    std::vector<int> qsa_pfkey;
+    int qsa_npf = 0;
     bool any_multi = false, any_nax = false, any_mpp = false, any_mpp32 = false, any_chunk = false, any_ext = false,
          any_sample = false, any_sample_full = false, samp_wide = false, cascade = false;
     std::vector<FlashSeq> flash;
@@ -1331,6 +1393,8 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     b.qsa_ixrows = qsa_ixrows; b.qsa_nix = qsa_nix;
     b.row1_rows = row1_rows; b.n_row1 = n_row1; b.qsa_noff = qsa_noff; b.n_mode0 = n_mode0; b.n_direct = n_direct;
     b.qsa_nsp = qsa_nsp; b.qsa_maxnb = qsa_maxnb; b.qsa_maxn = qsa_maxn;
+    b.qsa_npf = qsa_npf;
+    if (qsa_npf) b.qsa_pfkey.assign(qsa_pfkey.begin(), qsa_pfkey.begin() + qsa_nsp);
     b.max_ctx = max_ctx; b.attn_units = attn_units; b.nax_tiles = nax_tiles; b.n_out = io.n_out; b.sh_tiles = sh_tiles;
     b.any_multi = any_multi; b.any_nax = any_nax; b.any_mpp = any_mpp; b.any_mpp32 = any_mpp32;
     b.any_chunk = any_chunk; b.any_ext = io.any_ext; b.any_sample = io.any_sample; b.any_sample_full = io.any_sample_full; b.samp_wide = io.samp_wide; b.cascade = cascade;
@@ -1347,6 +1411,8 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     qsa_ixrows = b.qsa_ixrows; qsa_nix = b.qsa_nix;
     row1_rows = b.row1_rows; n_row1 = b.n_row1; qsa_noff = b.qsa_noff; n_mode0 = b.n_mode0; n_direct = b.n_direct;
     qsa_nsp = b.qsa_nsp; qsa_maxnb = b.qsa_maxnb; qsa_maxn = b.qsa_maxn;
+    qsa_npf = b.qsa_npf;
+    if (qsa_npf) std::copy(b.qsa_pfkey.begin(), b.qsa_pfkey.end(), qsa_pfkey.begin());
     max_ctx = b.max_ctx; attn_units = b.attn_units; nax_tiles = b.nax_tiles; io.n_out = b.n_out; sh_tiles = b.sh_tiles;
     any_multi = b.any_multi; any_nax = b.any_nax; any_mpp = b.any_mpp; any_mpp32 = b.any_mpp32;
     any_chunk = b.any_chunk; io.any_ext = b.any_ext; io.any_sample = b.any_sample; io.any_sample_full = b.any_sample_full; io.samp_wide = b.samp_wide; cascade = b.cascade;
