@@ -651,6 +651,18 @@ struct Dsv41 {
 
   Dsv41(Gpu& g_, Checkpoint& ck_) : g(g_), ck(ck_) {}
   X3Scratch x3s;          // EXL3 packs: routed-expert scratch (xh, fp32 partials, tile list)
+  std::unique_ptr<Checkpoint> x3ck;  // DS_X3_EXPERTS: the EXL3 pack the routed experts come from
+  const Checkpoint& x3_experts_ck() {
+    const char* d = knob::raw(KN::DS_X3_EXPERTS);
+    if (!d || !*d) return ck;
+    if (!x3ck) {
+      if (!ds_is_exl3(d)) { fprintf(stderr, "DS_X3_EXPERTS=%s: not an EXL3 pack (config.json quantization_config)\n", d); exit(1); }
+      x3ck = std::make_unique<Checkpoint>(d, ds_exl3_names());
+      fprintf(stderr, "deepseek_v41: routed experts from the EXL3 pack %s (DS_X3_EXPERTS)\n", d);
+    }
+    if (!x3ck->has("language_model.layers.0.ffn.experts.0.w1.trellis")) { fprintf(stderr, "DS_X3_EXPERTS: no EXL3 experts in %s\n", d); exit(1); }
+    return *x3ck;
+  }
   size_t x3_bytes = 0;
   // attn.wo_a: [o_groups * o_lora, K] bf16 rows; EXL3 packs store it as o_groups slices (each [o_lora] x K), folded.
   BufRef ds_load_woa(const std::string& p) {
@@ -754,10 +766,11 @@ struct Dsv41 {
         if (tv.dtype != (tb.dtype == "F16" ? std::string("F32") : tb.dtype) || tv.nbytes != tbn) { fprintf(stderr, "deepseek_v41: %sffn.gate.bias_vl: %s, %zu bytes; gate.bias %s, %zu\n", p.c_str(), tv.dtype.c_str(), tv.nbytes, tb.dtype.c_str(), tb.nbytes); exit(1); }
         y.gbvl = ck.load(g, p + "ffn.gate.bias_vl");
       }
-      if (ck.has(p + "ffn.experts.0.w1.trellis")) {  // EXL3 pack: the experts stay EXL3 (x3_run)
-        y.xw1 = load_x3_experts(g, ck, p + "ffn.experts", "w1", c.experts);
-        y.xw3 = load_x3_experts(g, ck, p + "ffn.experts", "w3", c.experts);
-        y.xw2 = load_x3_experts(g, ck, p + "ffn.experts", "w2", c.experts);
+      const Checkpoint& xck = x3_experts_ck();  // DS_X3_EXPERTS: another folder's EXL3 experts
+      if (xck.has(p + "ffn.experts.0.w1.trellis")) {  // EXL3 pack: the experts stay EXL3 (x3_run)
+        y.xw1 = load_x3_experts(g, xck, p + "ffn.experts", "w1", c.experts);
+        y.xw3 = load_x3_experts(g, xck, p + "ffn.experts", "w3", c.experts);
+        y.xw2 = load_x3_experts(g, xck, p + "ffn.experts", "w2", c.experts);
         if (y.xw1.K != c.hidden || y.xw1.N != c.moe_inter || y.xw3.K != c.hidden || y.xw3.N != c.moe_inter ||
             y.xw2.K != c.moe_inter || y.xw2.N != c.hidden) { fprintf(stderr, "deepseek_v41: layer %d EXL3 expert shapes differ from config\n", l); exit(1); }
         y.w1.E = y.w3.E = y.w2.E = c.experts;
