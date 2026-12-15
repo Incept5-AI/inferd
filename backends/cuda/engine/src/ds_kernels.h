@@ -36,6 +36,12 @@ void ds_rope(bf16* x, int rows, int heads, int dim, const int* pos, const int* r
 // RoPE (as above, 1 head) and scatter into the paged store: row pos / ratio of the row's sequence = rope(src row i)
 void ds_rope_store(const bf16* src, int rows, int dim, const int* rowmap, const DsRows& r, int ratio,
                    const float* table, bool rope, bf16* dst, int rpp, cudaStream_t st);
+// DS_KV8 (fast preset only; ds-conc 15 Dec): the compressed rows of the pool as FP8 E4M3 with one fp32 scale a row
+// (amax / 448), rows of DS_KV8_ROW bytes (512 codes, the scale, padding). The kernels take such a pool as its base pointer
+// with bit 0 set; ds_rope_store8 writes rows (RoPE applied, rounded to bf16, then quantized). Index keys stay bf16.
+constexpr int DS_KV8_ROW = 512 + 16;
+void ds_rope_store8(const bf16* src, int rows, const int* rowmap, const DsRows& r, int ratio, const float* table,
+                    uint8_t* dst, int rpp, cudaStream_t st);
 // Ratio-2 compressor: for each listed row (odd position p), latent = sum_i kv_i softmax_i(sc) over (p-1, p) (p-1 from
 // the previous row of the step or the slot's pending row), RMSNorm(w) -> bf16 lat[i]. Then every sequence whose last
 // row has an even position stows that row's kv / sc as the slot's pending row.

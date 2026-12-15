@@ -1,5 +1,6 @@
 // DeepSeek V4.1 kernels (see ds_kernels.h). First light: correctness first, fp32 arithmetic, fixed orders.
 #include <cfloat>
+#include <cuda_fp8.h>
 
 #include "ds_exl3.h"
 #include "ds_kernels.h"
@@ -512,6 +513,34 @@ __global__ void __launch_bounds__(TOPK_T) k_cand(const float* sc, int ld, DsRows
 }
 
 // ---------------------------------------------------------------- attention core
+// DS_KV8 key rows (ds_kernels.h): a pool base / key pointer with bit 0 set is an FP8 row; kv_load returns 8 bf16 values
+// either way (an FP8 code times its row scale, rounded to bf16). A bf16 pool takes the unchanged load.
+__device__ __forceinline__ const bf16* pool_row(const bf16* pool, const DsRows& r, int s, int t, int rpp) {
+  const uintptr_t u = reinterpret_cast<uintptr_t>(pool);
+  if (!(u & 1)) return pool + ds_prow(r, s, t, rpp, HD);
+  const uint8_t* b = reinterpret_cast<const uint8_t*>(u & ~(uintptr_t)1);
+  return reinterpret_cast<const bf16*>(reinterpret_cast<uintptr_t>(b + ds_prow(r, s, t, rpp, DS_KV8_ROW)) | 1);
+}
+__device__ __forceinline__ float kv8_f(uint8_t c) {
+  return __half2float(__half(__nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t)c, __NV_E4M3)));
+}
+__device__ __forceinline__ uint4 kv_load(const bf16* p, int c) {
+  const uintptr_t u = reinterpret_cast<uintptr_t>(p);
+  if (!(u & 1)) return reinterpret_cast<const uint4*>(p)[c];
+  const uint8_t* row = reinterpret_cast<const uint8_t*>(u & ~(uintptr_t)1);
+  const float sc = *reinterpret_cast<const float*>(row + HD);
+  const uint2 w = reinterpret_cast<const uint2*>(row)[c];
+  const uint8_t* b = reinterpret_cast<const uint8_t*>(&w);
+  uint4 o;
+  uint32_t* oo = &o.x;
+#pragma unroll
+  for (int i = 0; i < 4; i++) {
+    const __nv_bfloat162 v = __floats2bfloat162_rn(kv8_f(b[2 * i]) * sc, kv8_f(b[2 * i + 1]) * sc);
+    oo[i] = *reinterpret_cast<const uint32_t*>(&v);
+  }
+  return o;
+}
+
 constexpr int AT_H = 16, AT_KT = 16, AT_MAXK = WIN + ITOPK, AT_LDK = HD + 8;
 constexpr size_t AT_SMEM = (size_t)AT_H * HD * 2 + (size_t)AT_KT * AT_LDK * 2 + (size_t)AT_H * AT_MAXK * 4 +
                            (size_t)AT_MAXK * sizeof(void*);
@@ -544,7 +573,7 @@ __global__ void __launch_bounds__(256) k_attn(const bf16* __restrict__ q, const 
     for (int i = tid; i < ITOPK; i += 256) {
       const int t = tk[i];
       if (t >= 0) {
-        kp[nwin + i] = pool + ds_prow(r, s, t, rpp, HD);
+        kp[nwin + i] = pool_row(pool, r, s, t, rpp);
         if (i == ITOPK - 1 || tk[i + 1] < 0) nk_s = nwin + i + 1;
       }
     }
@@ -560,7 +589,7 @@ __global__ void __launch_bounds__(256) k_attn(const bf16* __restrict__ q, const 
     for (int i = tid; i < AT_KT * HD / 8; i += 256) {
       const int kk = i / (HD / 8), c = i % (HD / 8);
       uint4 v = make_uint4(0, 0, 0, 0);
-      if (kk < kt) v = reinterpret_cast<const uint4*>(kp[k0 + kk])[c];
+      if (kk < kt) v = kv_load(kp[k0 + kk], c);
       *reinterpret_cast<uint4*>(ks + kk * AT_LDK + c * 8) = v;
     }
     __syncthreads();
@@ -602,7 +631,7 @@ __global__ void __launch_bounds__(256) k_attn(const bf16* __restrict__ q, const 
     const int kt = min(AT_KT, nk - k0);
     for (int i = tid; i < AT_KT * HD / 8; i += 256) {
       const int kk = i / (HD / 8), c = i % (HD / 8);
-      if (kk < kt) *reinterpret_cast<uint4*>(ks + kk * AT_LDK + c * 8) = reinterpret_cast<const uint4*>(kp[k0 + kk])[c];
+      if (kk < kt) *reinterpret_cast<uint4*>(ks + kk * AT_LDK + c * 8) = kv_load(kp[k0 + kk], c);
     }
     __syncthreads();
     for (int kk = 0; kk < kt; kk++) {
@@ -695,7 +724,7 @@ __global__ void __launch_bounds__(256) k_attn_tc(const bf16* __restrict__ q, con
     for (int i = tid; i < ITOPK; i += 256) {
       const int t = tk[i];
       if (t >= 0) {
-        kp[nwin + i] = pool + ds_prow(r, s, t, rpp, HD);
+        kp[nwin + i] = pool_row(pool, r, s, t, rpp);
         if (i == ITOPK - 1 || tk[i + 1] < 0) nk_s = nwin + i + 1;
       }
     }
@@ -717,7 +746,7 @@ __global__ void __launch_bounds__(256) k_attn_tc(const bf16* __restrict__ q, con
     for (int i = tid; i < TC_KT * HD / 8; i += 256) {
       const int kk = i / (HD / 8), c = i % (HD / 8);
       uint4 v = make_uint4(0, 0, 0, 0);
-      if (kk < kt) v = reinterpret_cast<const uint4*>(kp[kb0 + k0 + kk])[c];
+      if (kk < kt) v = kv_load(kp[kb0 + k0 + kk], c);
       *reinterpret_cast<uint4*>(ks + kk * TC_LD + c * 8) = v;
     }
   };
@@ -851,7 +880,7 @@ __device__ __forceinline__ const bf16* ax_key(int i, int nwin, int lo, int ctx0,
     const int pp = lo + i;
     return pp >= ctx0 ? kvw + (size_t)(row0 + pp - ctx0) * HD : ring_l + ((size_t)slot * RING + pp % RING) * HD;
   }
-  return pool + ds_prow(r, s, tk[i - nwin], rpp, HD);
+  return pool_row(pool, r, s, tk[i - nwin], rpp);
 }
 // the row's key count, as k_attn_tc: nwin, plus the valid selected rows (ascending, then -1)
 __device__ __forceinline__ void ax_count(int& nk_s, int nwin, const bf16* pool, const int* tk) {
@@ -894,7 +923,7 @@ __global__ void __launch_bounds__(256) k_attn_x_sc(const bf16* __restrict__ q, c
     for (int i = tid; i < TC_KT * HD / 8; i += 256) {
       const int kk = i / (HD / 8), c = i % (HD / 8);
       uint4 v = make_uint4(0, 0, 0, 0);
-      if (kk < kt) v = reinterpret_cast<const uint4*>(ax_key(k0 + kk, nwin, lo, ctx0, row0, slot, kvw, ring_l, pool, rpp, tk, r, s))[c];
+      if (kk < kt) v = kv_load(ax_key(k0 + kk, nwin, lo, ctx0, row0, slot, kvw, ring_l, pool, rpp, tk, r, s), c);
       *reinterpret_cast<uint4*>(ks + kk * TC_LD + c * 8) = v;
     }
     __syncthreads();
@@ -969,7 +998,7 @@ __global__ void __launch_bounds__(256) k_attn_x_pv(const bf16* __restrict__ kvw,
     {  // this CTA's dims of 32 keys (zero rows past the end, as k_attn_tc's stage)
       const int kk = tid / (AX_D / 8), c = tid % (AX_D / 8);
       uint4 v = make_uint4(0, 0, 0, 0);
-      if (kk < kt) v = reinterpret_cast<const uint4*>(ax_key(k0 + kk, nwin, lo, ctx0, row0, slot, kvw, ring_l, pool, rpp, tk, r, s) + dz)[c];
+      if (kk < kt) v = kv_load(ax_key(k0 + kk, nwin, lo, ctx0, row0, slot, kvw, ring_l, pool, rpp, tk, r, s), c + dz / 8);
       *reinterpret_cast<uint4*>(vs + kk * AX_LD + c * 8) = v;
     }
     __syncthreads();
@@ -1067,7 +1096,7 @@ __global__ void __launch_bounds__(256) k_attn_inv(const bf16* __restrict__ q, co
     for (int i = tid; i < ITOPK; i += 256) {
       const int tt = tk[i];
       if (tt >= 0) {
-        kp[nwin + i] = pool + ds_prow(r, s, tt, rpp, HD);
+        kp[nwin + i] = pool_row(pool, r, s, tt, rpp);
         if (i == ITOPK - 1 || tk[i + 1] < 0) nk_s = nwin + i + 1;
       }
     }
@@ -1091,7 +1120,7 @@ __global__ void __launch_bounds__(256) k_attn_inv(const bf16* __restrict__ q, co
       for (int i = tid; i < TC_KT * HD / 8; i += 256) {
         const int kk = i / (HD / 8), c = i % (HD / 8);
         uint4 v = make_uint4(0, 0, 0, 0);
-        if (kk < kt) v = reinterpret_cast<const uint4*>(kp[kb0 + k0 + kk])[c];
+        if (kk < kt) v = kv_load(kp[kb0 + k0 + kk], c);
         *reinterpret_cast<uint4*>(ks + kk * TC_LD + c * 8) = v;
       }
     };
@@ -1533,6 +1562,40 @@ void ds_rope(bf16* x, int rows, int heads, int dim, const int* pos, const int* r
 void ds_rope_store(const bf16* src, int rows, int dim, const int* rowmap, const DsRows& r, int ratio,
                    const float* table, bool rope, bf16* dst, int rpp, cudaStream_t st) {
   if (rows) k_rope_store<<<nb((long)rows * dim / 2, 256), 256, 0, st>>>(src, rows, dim, rowmap, r, ratio, table, rope, dst, rpp);
+}
+// DS_KV8: one block of 256 threads a row (2 elements each): the values k_rope_store writes (RoPE on the last 64 dims,
+// rounded to bf16), then the row's amax, scale = amax / 448 (1 for an all-zero row), codes = E4M3(v / scale), saturating.
+__global__ void __launch_bounds__(256) k_rope_store8(const bf16* src, const int* rowmap, DsRows r, int ratio,
+                                                     const float* table, uint8_t* dst, int rpp) {
+  __shared__ float red[8];
+  const int n = blockIdx.x, k = threadIdx.x;
+  const int row = rowmap ? rowmap[n] : n;
+  const int p = r.rpos[row], j = p / ratio;
+  const bf16* e = src + (size_t)n * HD + 2 * k;
+  float a = bf(e[0]), b = bf(e[1]);
+  const int pr = k - (HD - 64) / 2;
+  if (pr >= 0) {
+    const int pp = j * ratio;
+    float oa, ob;
+    rot(a, b, table[(size_t)pp * 64 + pr], table[(size_t)pp * 64 + 32 + pr], oa, ob);
+    a = oa, b = ob;
+  }
+  a = bf(__float2bfloat16_rn(a)), b = bf(__float2bfloat16_rn(b));
+  float m = warp_max(fmaxf(fabsf(a), fabsf(b)));
+  if ((k & 31) == 0) red[k >> 5] = m;
+  __syncthreads();
+  m = red[0];
+#pragma unroll
+  for (int i = 1; i < 8; i++) m = fmaxf(m, red[i]);
+  const float sc = m > 0.f ? m / 448.f : 1.f, inv = 1.f / sc;
+  uint8_t* o = dst + ds_prow(r, r.rseq[row], j, rpp, DS_KV8_ROW);
+  o[2 * k] = (uint8_t)__nv_cvt_float_to_fp8(a * inv, __NV_SATFINITE, __NV_E4M3);
+  o[2 * k + 1] = (uint8_t)__nv_cvt_float_to_fp8(b * inv, __NV_SATFINITE, __NV_E4M3);
+  if (k == 0) *reinterpret_cast<float*>(o + HD) = sc;
+}
+void ds_rope_store8(const bf16* src, int rows, const int* rowmap, const DsRows& r, int ratio, const float* table,
+                    uint8_t* dst, int rpp, cudaStream_t st) {
+  if (rows) k_rope_store8<<<rows, 256, 0, st>>>(src, rowmap, r, ratio, table, dst, rpp);
 }
 void ds_compress2(const float* kv, const float* sc, const int* rows, int n, const DsRows& r, int S, float* pend_kv,
                   float* pend_sc, const bf16* norm_w, bf16* lat, cudaStream_t st) {

@@ -434,10 +434,11 @@ void DsModel::load(const std::string& dir, const std::string& rel, const std::st
   }
   // paged compressed rows + index keys (30 Nov)
   max_pages = cdiv(max_ctx + 1, PG);
+  kv8 = env_int("DS_KV8", 0) != 0;  // fast preset only (bit-changing): ds_model.h
   page_bytes = 0;
   for (int i = 0; i < NSRC; i++) {
     rpp[i] = PG / ratio[kv_src_l[i]];
-    page_bytes += (size_t)rpp[i] * (HD + ID) * 2;
+    page_bytes += (size_t)rpp[i] * (prow_b() + ID * 2);
   }
   if (n_pages_ > 0) n_pages = n_pages_;
   else if (n_pages_ == 0) n_pages = max_slots * max_pages;  // ds_check: identity block table
@@ -449,6 +450,10 @@ void DsModel::load(const std::string& dir, const std::string& rel, const std::st
   if (world > 1) {  // rank 1 addresses rank 0's page ids: same pool size on both
     if (rank == 0) xfer(ctl, &n_pages, sizeof n_pages, true);
     else xfer(ctl, &n_pages, sizeof n_pages, false);
+    int k8 = kv8;  // DS_KV8 must be the same on both ranks (the pages' layout)
+    if (rank == 0) xfer(ctl, &k8, sizeof k8, true);
+    else xfer(ctl, &k8, sizeof k8, false);
+    if (k8 != (int)kv8) DIE("DS_KV8 differs between the ranks (rank 0: %d)", k8);
   }
   tier_init();
   h_block_table.assign((size_t)max_slots * max_pages, 0);
@@ -471,7 +476,7 @@ void DsModel::load(const std::string& dir, const std::string& rel, const std::st
     tail_mix = dalloc<float>((size_t)n_tails * cone_ring * NMIX);
   }
   for (int i = 0; i < NSRC; i++) {
-    pool[i] = dalloc<bf16>((size_t)n_pages * rpp[i] * HD);
+    pool[i] = reinterpret_cast<bf16*>(dalloc<uint8_t>((size_t)n_pages * rpp[i] * prow_b()));
     ikey[i] = dalloc<bf16>((size_t)n_pages * rpp[i] * ID);
   }
   pend_kv = dalloc<float>((size_t)3 * nst * HD);
@@ -944,8 +949,8 @@ void DsModel::copy_page(int src, int dst) {
   if (world > 1 && rank == 0) ctl_send(CTL_COPY_PAGE, {src, dst});
   if (src < 0 || dst < 0 || src >= n_pages || dst >= n_pages) DIE("copy_page %d -> %d out of range", src, dst);
   for (int i = 0; i < NSRC; i++) {
-    CK(cudaMemcpyAsync(pool[i] + (size_t)dst * rpp[i] * HD, pool[i] + (size_t)src * rpp[i] * HD,
-                       (size_t)rpp[i] * HD * 2, cudaMemcpyDeviceToDevice, st));
+    CK(cudaMemcpyAsync(poolb(i) + (size_t)dst * rpp[i] * prow_b(), poolb(i) + (size_t)src * rpp[i] * prow_b(),
+                       (size_t)rpp[i] * prow_b(), cudaMemcpyDeviceToDevice, st));
     CK(cudaMemcpyAsync(ikey[i] + (size_t)dst * rpp[i] * ID, ikey[i] + (size_t)src * rpp[i] * ID,
                        (size_t)rpp[i] * ID * 2, cudaMemcpyDeviceToDevice, st));
   }
@@ -992,7 +997,7 @@ void DsModel::tier_state(int slot, const std::vector<int>& pages, uint8_t* buf, 
   o += sizeof meta;
   for (int pg : pages)
     for (int i = 0; i < NSRC; i++) {
-      mv(pool[i] + (size_t)pg * rpp[i] * HD, (size_t)rpp[i] * HD * 2);
+      mv(poolb(i) + (size_t)pg * rpp[i] * prow_b(), (size_t)rpp[i] * prow_b());
       mv(ikey[i] + (size_t)pg * rpp[i] * ID, (size_t)rpp[i] * ID * 2);
     }
   CK(cudaStreamSynchronize(st));
@@ -1680,7 +1685,8 @@ void DsModel::attn_compress(int l) {
       lin(lat, false, HD, n, y.i_wk, ik, false, ID);
       ds_rmsnorm(ik, ID, ik, ID, y.i_knorm, n, ID, st);
       ds_rope_store(ik, n, ID, rmap, R, y.ratio, rope_comp, true, ikey[ks], rpp[ks], st);
-      ds_rope_store(lat, n, HD, rmap, R, y.ratio, rope_comp, true, pool[ks], rpp[ks], st);
+      if (kv8) ds_rope_store8(lat, n, rmap, R, y.ratio, rope_comp, poolb(ks), rpp[ks], st);
+      else ds_rope_store(lat, n, HD, rmap, R, y.ratio, rope_comp, true, pool[ks], rpp[ks], st);
     }
   }
 }
@@ -1783,7 +1789,7 @@ void DsModel::attention(int l) {
   bf16* ring_l = ring + (size_t)l * (max_slots + n_snap) * RING * HD;
   if (l2pf && M <= 64)  // during the attention core: this layer's output projections
     prefetch({{y.wo_a.tr, y.wo_a.tr_stride() * y.wo_a.E * 4}, {y.wo_b.tr, y.wo_b.tr_stride() * 4}});
-  ds_attn(q, kvw, ring_l, y.ratio ? pool[y.kvslot] : nullptr, y.ratio ? rpp[y.kvslot] : 0, y.ratio ? topk : nullptr,
+  ds_attn(q, kvw, ring_l, y.ratio ? pool_arg(y.kvslot) : nullptr, y.ratio ? rpp[y.kvslot] : 0, y.ratio ? topk : nullptr,
           y.sink, R, table, Hl, max_slots, o, M, st, xs.part, xs.part_elems);  // part: DS_ATTN_SPLIT scratch
   ds_ring_store(kvw, ring_l, R, M, st);
   // DS_FUSE_SMALL at one row: the OGl output groups in one grouped launch (row g = group g, its own suh / svh via

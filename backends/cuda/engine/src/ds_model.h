@@ -94,6 +94,14 @@ class DsModel {
   bf16 *pool[ds::NSRC] = {}, *ikey[ds::NSRC] = {};  // [n_pages][rpp][HD] / [n_pages][rpp][ID]
   int rpp[ds::NSRC] = {};                           // rows per page: PG / ratio
   size_t page_bytes = 0;                            // one page of every source (pool + keys)
+  // DS_KV8 (opt-in, fast preset only; ds-conc 15 Dec): pool rows as FP8 E4M3 + an fp32 scale a row (DS_KV8_ROW bytes,
+  // ds_kernels.h) instead of 512 bf16; index keys stay bf16. 0.62x the page bytes. Bit-changing: the KL gate decides.
+  bool kv8 = false;
+  size_t prow_b() const { return kv8 ? (size_t)DS_KV8_ROW : (size_t)ds::HD * 2; }  // bytes of one pool row
+  uint8_t* poolb(int i) const { return reinterpret_cast<uint8_t*>(pool[i]); }
+  const bf16* pool_arg(int i) const {  // the kernels' pool argument: bit 0 set marks an FP8 pool
+    return kv8 ? reinterpret_cast<const bf16*>(reinterpret_cast<uintptr_t>(pool[i]) | 1) : pool[i];
+  }
   float *pend_kv = nullptr, *pend_sc = nullptr;  // ratio-2 sources (3): [3][slots][HD]
   std::vector<std::vector<int>> eng_hist;        // per slot: compressed ids of the last 3 tokens (pos-1, -2, -3)
   // outputs
