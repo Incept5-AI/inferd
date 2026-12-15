@@ -85,6 +85,39 @@ static bool run(Gpu& g, const Case& c, int E, int B, int R) {
   return ok;
 }
 
+// DS_ENGRAM_FP8: ds_engram_dequant_fp8 vs the E4M3 x 2^(e - 127) definition (dsq_ref.py's LUT), every code x 9
+// exponents, exact (bf16 holds the product). NaN codes must stay NaN.
+static bool fp8_rows(Gpu& g) {
+  const int D = 256, rows = 9;
+  BufRef w = g.alloc((size_t)rows * D), s = g.alloc((size_t)rows * D / 32), emb = g.alloc((size_t)rows * D * 2);
+  const int ex[rows] = {127, 120, 134, 100, 140, 127 - 9, 127 + 9, 110, 128};
+  for (int r = 0; r < rows; r++) {
+    for (int d = 0; d < D; d++) w.ptr<uint8_t>()[r * D + d] = (uint8_t)d;
+    for (int j = 0; j < D / 32; j++) s.ptr<uint8_t>()[r * D / 32 + j] = (uint8_t)ex[r];
+  }
+  id<MTLCommandBuffer> cb = [g.queue commandBuffer];
+  {
+    Enc e(g, cb);
+    struct { int rows, D; } da{rows, D};
+    e.k("ds_engram_dequant_fp8").buf(0, w).buf(1, s).buf(3, emb).args(4, da);
+    e.threads(MTLSizeMake(D, rows, 1), MTLSizeMake(256, 1, 1));
+    e.end();
+  }
+  [cb commit]; [cb waitUntilCompleted];
+  int bad = 0;
+  for (int r = 0; r < rows; r++)
+    for (int b = 0; b < 256; b++) {
+      const int sg = b >> 7 & 1, e = b >> 3 & 15, m = b & 7;
+      double x = (e == 15 && m == 7) ? NAN : e == 0 ? m / 8.0 * std::ldexp(1.0, -6) : (1 + m / 8.0) * std::ldexp(1.0, e - 7);
+      if (sg) x = -x;
+      x *= std::ldexp(1.0, ex[r] - 127);
+      const float v = bf16_to_f(emb.ptr<uint16_t>()[r * D + b]);
+      if (std::isnan(x) ? !std::isnan(v) : (double)v != x) bad++;
+    }
+  printf("fp8 Engram rows: %d / %d codes x exponents differ %s\n", bad, rows * 256, bad ? "FAIL" : "ok");
+  return bad == 0;
+}
+
 int main(int argc, char** argv) {
   @autoreleasepool {
     Gpu g(argc > 1 ? argv[1] : "build/core.metallib");
@@ -93,6 +126,7 @@ int main(int argc, char** argv) {
       for (int gs : {64, 128})
         for (Case c : {Case{256, 5120, bits, gs}, Case{320, 2304, bits, gs}}) ok &= run(g, c, 8, 12, 96);
     for (int bits : {2, 3}) ok &= run(g, Case{256, 5120, bits, 128}, 8, 12, 1024);  // >= 16 rows an expert: bm 64
+    ok &= fp8_rows(g);
     printf("ds_affine_test: %s\n", ok ? "ok" : "FAILED");
     return ok ? 0 : 1;
   }

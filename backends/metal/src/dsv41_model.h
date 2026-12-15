@@ -23,6 +23,7 @@
 #include <memory>
 #include <vector>
 #include <dispatch/dispatch.h>
+#include <dirent.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <unistd.h>
@@ -33,6 +34,7 @@
 #include "ops/ogq.h"
 #include "dsv41.h"
 #include "core/config.h"
+#include "core/json.h"
 #include "ops/lmqa_decode.h"
 
 struct DsLin {
@@ -586,6 +588,12 @@ struct Dsv41 {
     BufRef gbvl;  // mm: ffn.gate.bias_vl, the selection bias of image-span rows (empty: the checkpoint has none)
     MxExperts w1, w2, w3;
     const TensorInfo *egw = nullptr, *egs = nullptr, *egb = nullptr;
+    // Engram table tensors as read: egn tensors, each egrb[k] bytes a row from file offset egoff[k] (4-bit: packed
+    // weight W / 2, bf16 scales W / 16, bf16 biases W / 16; DS_ENGRAM_FP8: E4M3 weight W, E8M0 scale W / 32).
+    bool egfp8 = false;
+    int egn = 3;
+    uint64_t egoff[3] = {0, 0, 0};
+    size_t egrb[3] = {0, 0, 0};
     int egfd[3] = {-1, -1, -1};
     const char* egmap[3] = {nullptr, nullptr, nullptr};
     char* egres[3] = {nullptr, nullptr, nullptr};  // DS_ENGRAM_RESIDENT=1: the three table tensors in host memory  // the three table tensors, mapped read-only (DS_ENGRAM_PREAD=1: pread)
@@ -724,8 +732,14 @@ struct Dsv41 {
       if (y.engram) {
         y.egwkv = ds_load_lin(g, ck, p + "engram.wkv");
         y.egqw = ck.load(g, p + "engram.q_weight"); y.egkw = ck.load(g, p + "engram.k_weight");
+        const char* fp8dir = knob::raw(KN::DS_ENGRAM_FP8);
+        if (fp8dir && *fp8dir) {  // the release's FP8 tables (ds-256): own reader, own descriptors, the checkpoint's are unused
+          ds_engram_fp8_open(y, fp8dir, l, c.engram_dim);
+        } else {
         y.egw = &ck.info(p + "engram.embed.weight"); y.egs = &ck.info(p + "engram.embed.scales"); y.egb = &ck.info(p + "engram.embed.biases");
         const TensorInfo* tis[3] = {y.egw, y.egs, y.egb};
+        y.egoff[0] = y.egw->off; y.egoff[1] = y.egs->off; y.egoff[2] = y.egb->off;
+        y.egrb[0] = c.engram_dim / 2; y.egrb[1] = y.egrb[2] = c.engram_dim / 32 * 2;
         for (int k = 0; k < 3; k++) {  // own descriptors with the file cache on: random 128-byte rows, hot n-grams repeat
           char path[PATH_MAX];
           if (fcntl(tis[k]->fd, F_GETPATH, path) == -1 || (y.egfd[k] = open(path, O_RDONLY)) < 0) { perror("engram table"); exit(1); }
@@ -750,6 +764,7 @@ struct Dsv41 {
           fprintf(stderr, "deepseek_v41: Engram tables of layer %d resident: %.1f GiB in %.1f s\n", l, tot / 1073741824.0,
                   CFAbsoluteTimeGetCurrent() - t0);
         }
+        }
         auto& J = tj["layers"].a[ei++];
         for (auto& v : J["multipliers"].a) y.eg_mult.push_back(v.i64());
         for (auto& row : J["primes"].a) for (auto& v : row.a) y.eg_primes.push_back(v.i64());
@@ -769,7 +784,8 @@ struct Dsv41 {
     emb = B(R * 24 * c.engram_dim * 2); egkv = B(R * 5 * H * 2);
     for (Layer& y : L)
       if (y.engram)
-        for (BufRef* b : {y.egr, y.egrB}) { b[0] = B(R * 24 * c.engram_dim / 2); b[1] = B(R * 24 * c.engram_dim / 32 * 2); b[2] = B(R * 24 * c.engram_dim / 32 * 2); }
+        for (BufRef* b : {y.egr, y.egrB})
+          for (int k = 0; k < 3; k++) b[k] = B(R * 24 * (k < y.egn ? y.egrb[k] : 0));
     lg = B((size_t)V * 4 * 64);
     lgb = B((size_t)V * 2 * 64);
     selpool = B(R * KSEL * 4);
@@ -2085,19 +2101,69 @@ struct Dsv41 {
     }
   }
   // Copy the rows of ids (id < 0: skipped) into dst (packed 4-bit, scales, biases), in parallel.
+  // DS_ENGRAM_FP8 (ds-256): layer l's Engram table from the release's FP8 shards in dir (layers.<l>.engram.embed.weight
+  // F8_E4M3 [rows, W] and .scale F8_E8M0 [rows, W / 32]), read with our own descriptors (pread, or DS_ENGRAM_MMAP).
+  void ds_engram_fp8_open(Layer& y, const std::string& dir, int l, int W) {
+    const std::string wn = "layers." + std::to_string(l) + ".engram.embed.weight", sn = "layers." + std::to_string(l) + ".engram.embed.scale";
+    std::string fw, fs; uint64_t ow = 0, os_ = 0; int64_t rw = -1, rs = -1;
+    DIR* dp = opendir(dir.c_str());
+    if (!dp) { fprintf(stderr, "DS_ENGRAM_FP8: cannot open %s\n", dir.c_str()); exit(1); }
+    while (dirent* de = readdir(dp)) {
+      const std::string n = de->d_name;
+      if (n.size() < 12 || n.substr(n.size() - 12) != ".safetensors") continue;
+      const std::string path = dir + "/" + n;
+      const int fd = open(path.c_str(), O_RDONLY);
+      uint64_t hl = 0;
+      if (fd < 0 || pread(fd, &hl, 8, 0) != 8 || hl < 2 || hl > (100ull << 20)) { if (fd >= 0) close(fd); continue; }
+      std::string h(hl, '\0');
+      const bool ok = pread(fd, h.data(), hl, 8) == (ssize_t)hl;
+      close(fd);
+      if (!ok) continue;
+      json::Value hv = json::parse(h);
+      for (const std::string* name : {&wn, &sn}) {
+        if (!hv.has(*name)) continue;
+        const json::Value& v = hv[*name];
+        const bool isw = name == &wn;
+        if (v["dtype"].s != (isw ? "F8_E4M3" : "F8_E8M0") || v["shape"].a.size() != 2 ||
+            v["shape"].a[1].i64() != (isw ? W : W / 32)) {
+          fprintf(stderr, "DS_ENGRAM_FP8: %s in %s: expected %s [rows, %d]\n", name->c_str(), path.c_str(), isw ? "F8_E4M3" : "F8_E8M0", isw ? W : W / 32);
+          exit(1);
+        }
+        (isw ? fw : fs) = path; (isw ? ow : os_) = 8 + hl + v["data_offsets"].a[0].u64(); (isw ? rw : rs) = v["shape"].a[0].i64();
+      }
+    }
+    closedir(dp);
+    if (fw.empty() || fs.empty() || rw != rs) { fprintf(stderr, "DS_ENGRAM_FP8: layer %d's table (%s, %s) not found in %s\n", l, wn.c_str(), sn.c_str(), dir.c_str()); exit(1); }
+    for (size_t i = 0; i < c.engram_layers.size(); i++)
+      if (c.engram_layers[i] == l && c.engram_rows[i] != rw) { fprintf(stderr, "DS_ENGRAM_FP8: layer %d has %lld rows, config %lld\n", l, (long long)rw, (long long)c.engram_rows[i]); exit(1); }
+    y.egfp8 = true; y.egn = 2;
+    y.egoff[0] = ow; y.egoff[1] = os_; y.egrb[0] = (size_t)W; y.egrb[1] = (size_t)W / 32;
+    const std::string* paths[2] = {&fw, &fs};
+    for (int k = 0; k < 2; k++) {
+      if ((y.egfd[k] = open(paths[k]->c_str(), O_RDONLY)) < 0) { perror("DS_ENGRAM_FP8 table"); exit(1); }
+      struct stat st_;
+      if (knob::on(KN::DS_ENGRAM_MMAP) && fstat(y.egfd[k], &st_) == 0) {
+        void* m_ = mmap(nullptr, (size_t)st_.st_size, PROT_READ, MAP_SHARED, y.egfd[k], 0);
+        if (m_ != MAP_FAILED) { madvise(m_, (size_t)st_.st_size, MADV_RANDOM); y.egmap[k] = (const char*)m_; }
+      }
+    }
+    if (knob::on(KN::DS_ENGRAM_RESIDENT)) { fprintf(stderr, "DS_ENGRAM_FP8: DS_ENGRAM_RESIDENT is not supported with FP8 tables\n"); exit(1); }
+    fprintf(stderr, "deepseek_v41: Engram layer %d: release FP8 table, %lld rows (%s)\n", l, (long long)rw, fw.c_str());
+  }
   void engram_read(Layer& y, const int64_t* idp, size_t nid, const BufRef* dst) {
-    const int W = c.engram_dim;
-    const size_t wb = W / 2, sb = W / 32 * 2;
+    const int n = y.egn;  // tensors a row: 3 (4-bit: weight, scales, biases) or 2 (FP8: weight, scale)
+    const size_t wb = y.egrb[0], sb = y.egrb[1], bb = y.egrb[2];
     char *pw = dst[0].ptr<char>(), *ps = dst[1].ptr<char>(), *pb = dst[2].ptr<char>();
-    const size_t ow = y.egw->off, os_ = y.egs->off, ob = y.egb->off;
-    if (y.egres[0] || (y.egmap[0] && y.egmap[1] && y.egmap[2])) {
+    const size_t ow = y.egoff[0], os_ = y.egoff[1], ob = y.egoff[2];
+    if (y.egres[0] || (y.egmap[0] && y.egmap[1] && (n < 3 || y.egmap[2]))) {
       const char *mw = y.egres[0] ? y.egres[0] : y.egmap[0] + ow, *ms = y.egres[1] ? y.egres[1] : y.egmap[1] + os_,
-                 *mb = y.egres[2] ? y.egres[2] : y.egmap[2] + ob;
+                 *mb = n < 3 ? nullptr : y.egres[2] ? y.egres[2] : y.egmap[2] + ob;
       dispatch_apply((nid + 255) / 256, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t blk) {
         for (size_t k = blk * 256; k < std::min(nid, blk * 256 + 256); k++) {
           if (idp[k] < 0) continue;
           const size_t r = (size_t)idp[k];
-          memcpy(pw + k * wb, mw + r * wb, wb); memcpy(ps + k * sb, ms + r * sb, sb); memcpy(pb + k * sb, mb + r * sb, sb);
+          memcpy(pw + k * wb, mw + r * wb, wb); memcpy(ps + k * sb, ms + r * sb, sb);
+          if (mb) memcpy(pb + k * bb, mb + r * bb, bb);
         }
       });
       return;
@@ -2112,7 +2178,7 @@ struct Dsv41 {
         if (idp[k] < 0) continue;
         const size_t r = (size_t)idp[k];
         if (pread(fw, pw + k * wb, wb, ow + r * wb) != (ssize_t)wb || pread(fs, ps + k * sb, sb, os_ + r * sb) != (ssize_t)sb ||
-            pread(fb, pb + k * sb, sb, ob + r * sb) != (ssize_t)sb) bad = true;
+            (n == 3 && pread(fb, pb + k * bb, bb, ob + r * bb) != (ssize_t)bb)) bad = true;
       }
     });
     if (bad) { perror("engram pread"); exit(1); }
@@ -2150,8 +2216,7 @@ struct Dsv41 {
   }
 
   void engram_rows(Layer& y, std::vector<Item>& items, const std::vector<int>& ro, int R) {
-    const int W = c.engram_dim, n = (int)items.size();
-    const size_t wb = W / 2, sb = W / 32 * 2;
+    const int n = (int)items.size();
     std::vector<int64_t> ids((size_t)R * 24, -1);
     for (int i = 0; i < n; i++) {
       DsSeq& s = *items[i].s;
@@ -2159,8 +2224,8 @@ struct Dsv41 {
       const EgPrefetch* hit = nullptr;
       for (auto& q : pf) if (q.s == &s && q.p0 == s.pos && q.toks == items[i].toks) { hit = &q; break; }
       if (hit) {  // prefetched: copy the rows
-        for (int k = 0; k < 3; k++) {
-          const size_t rb = k == 0 ? wb : sb;
+        for (int k = 0; k < y.egn; k++) {
+          const size_t rb = y.egrb[k];
           memcpy(y.egr[k].ptr<char>() + (size_t)ro[i] * 24 * rb, y.egrB[k].ptr<char>() + (size_t)hit->row0 * 24 * rb, (size_t)T * 24 * rb);
         }
         pf_hits += T;
@@ -2176,7 +2241,8 @@ struct Dsv41 {
   void engram_apply(Enc& e, Layer& y, int R, int nimg = 0) {
     const int W = c.engram_dim;
     struct { int rows, D; } da{R * 24, W};
-    e.k("ds_engram_dequant").buf(0, y.egr[0]).buf(1, y.egr[1]).buf(2, y.egr[2]).buf(3, emb).args(4, da);
+    if (y.egfp8) e.k("ds_engram_dequant_fp8").buf(0, y.egr[0]).buf(1, y.egr[1]).buf(3, emb).args(4, da);
+    else e.k("ds_engram_dequant").buf(0, y.egr[0]).buf(1, y.egr[1]).buf(2, y.egr[2]).buf(3, emb).args(4, da);
     e.threads(MTLSizeMake(W, R * 24, 1), MTLSizeMake(256, 1, 1));
     if (qat) fq8(e, emb, emb, (size_t)R * 24 * W);  // QAT: FP8 rows into the Engram projection
     ds_run_lin(g, e, emb, y.egwkv, egkv, R);

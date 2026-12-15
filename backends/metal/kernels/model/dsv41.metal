@@ -421,6 +421,19 @@ kernel void ds_engram_dequant(device const uchar* w [[buffer(0)]], device const 
   emb[(size_t)r * p.D + d] = bfloat(q * float(s[gi]) + float(b[gi]));
 }
 
+// DS_ENGRAM_FP8 (ds-256): the release's FP8 rows, E4M3 values x 2^(e - 127) per 32 (E8M0); exact in bfloat (3 mantissa
+// bits; the products stay inside bfloat's exponent range). E4M3: s.eeee.mmm, bias 7, no infinities, 0x7f / 0xff NaN.
+kernel void ds_engram_dequant_fp8(device const uchar* w [[buffer(0)]], device const uchar* s [[buffer(1)]],
+                                  device bfloat* emb [[buffer(3)]], constant DsEgDqArgs& p [[buffer(4)]], uint2 gid [[thread_position_in_grid]]) {
+  const int d = gid.x, r = gid.y;
+  if (d >= p.D || r >= p.rows) return;
+  const uint b = w[(size_t)r * p.D + d], e = (b >> 3) & 15, m = b & 7;
+  float v = (e == 15 && m == 7) ? NAN : e == 0 ? float(m) * 0.001953125f : ldexp(1.f + float(m) * 0.125f, int(e) - 7);
+  if (b & 128) v = -v;
+  const int sc = int(s[(size_t)r * (p.D / 32) + d / 32]) - 127;
+  emb[(size_t)r * p.D + d] = bfloat(ldexp(v, sc));
+}
+
 // Engram gate and write: kv [T, (hc + 1) H] = keys of the 4 streams then the shared value. Per (t, stream s):
 //   score = <h_s * qw_s * kw_s, key_s> * rsqrt(mean(h_s^2) + eps) * rsqrt(mean(key_s^2) + eps) * H^-0.5,
 //   gate = sigmoid(sign(score) * sqrt(max(|score|, 1e-6))), streams[t, s] += gate * value (fp32, bf16 out).

@@ -481,6 +481,7 @@ constexpr double kBig = 1e18;
   X(DS_ENGRAM_ASYNC, Perf, None, Flag, 1, "", 0, 1, "DeepSeek Engram (default since 22 Nov, eg1: bit-identical, 16k prose decode 40.3 -> 42.3 tok/s): a decode / verify step's row reads run in the background, each Engram layer (1, 14) waiting for its rows just before it is encoded (the same rows: same bits)") \
   X(DS_ENGRAM_MMAP, Perf, None, Flag, 0, "", 0, 1, "DeepSeek Engram rows by memcpy from a mapping instead of pread") \
   X(DS_ENGRAM_RESIDENT, Perf, None, Flag, 0, "", 0, 1, "DeepSeek Engram tables held in host memory") \
+  X(DS_ENGRAM_FP8, Correctness, None, Str, 0, "", -kBig, kBig, "DeepSeek: Engram rows from the release's FP8 tables in this directory (its safetensors with layers.N.engram.embed.weight F8_E4M3 and .scale F8_E8M0, e.g. the release's shards 47 / 48) instead of the checkpoint's 4-bit tables: the release's own values (E4M3 x 2^e is exact in bf16), 2 reads a row instead of 3 (ds-256)") \
   X(DS_NO_PREFETCH, Perf, None, Present, 0, "", 0, 1, "DeepSeek server: no Engram prefetch of the next chunk") \
   X(LMQA_PF_MIN, Correctness, Exact, Atoi, 1 << 30, "", 1, 1 << 30, "LatentMqaDecode: rows from which LMQA_PF_C / LMQA_PF_NAX / LMQA_PF_HG apply (test arms; default off)") \
   X(LMQA_PF_C, Correctness, Exact, Atoi, 0, "", 0, 256, "LatentMqaDecode: key chunk of prefill-sized steps (0 = the shape's chunk)") \
