@@ -451,6 +451,18 @@ inline void mx_gather_qmv(Gpu& g, Enc& e, const BufRef& x, int ldx, const MxExpe
     return;
   }
   // qmv_fast's rule (route.h, as mx_gemm): the down projection (K 2304) is not a multiple of its K step.
+  if (W.affine) {  // MLX affine experts (kernels/moe/ds_affine.metal): MLX's own qmv_fast rule, biases in buffer 2
+    const bool af = W.N % 8 == 0 && W.K % 512 == 0;
+    snprintf(name, sizeof name, "affine_gather_qmv%s_bfloat16_t_gs_%d_b_%d", af ? "_fast" : "", W.gs, W.bits);
+    const int K = W.K, N = W.N, one = 1;
+    const int xshape[3] = {B, 1, K}, wshape[3] = {W.E, N, K}, bshape[1] = {B};
+    const int64_t xstr[1] = {ldx}, wstr[1] = {(int64_t)N * K * W.bits / 32}, sstr[1] = {(int64_t)N * K / W.gs}, lstr[1] = {1}, rstr[1] = {1};
+    e.k(g.pso_fc(name, {{40, false}})).buf(0, W.w).buf(1, W.s).buf(2, W.b).buf(3, x).buf(4, lhs).buf(5, rhs).buf(6, y)
+        .args(7, K).args(8, N).args(9, one).args(10, xshape).args(11, xstr).args(12, one).args(13, wshape).args(14, wstr)
+        .args(15, sstr).args(16, sstr).args(17, one).args(18, bshape).args(19, lstr).args(20, rstr);
+    e.groups(MTLSizeMake(1, (N + 7) / 8, B), MTLSizeMake(32, 2, 1));
+    return;
+  }
   snprintf(name, sizeof name, "%s_gather_qmv%s_bfloat16_t_gs_32_b_%d", W.mode(), fast ? "_fast" : "", W.bits);
   const int K = W.K, N = W.N, one = 1;
   const int xshape[3] = {B, 1, K}, wshape[3] = {W.E, N, K}, bshape[1] = {B};
@@ -703,9 +715,9 @@ struct Dsv41 {
         if (tv.dtype != tb.dtype || tv.nbytes != tb.nbytes) { fprintf(stderr, "deepseek_v41: %sffn.gate.bias_vl: %s, %zu bytes; gate.bias %s, %zu\n", p.c_str(), tv.dtype.c_str(), tv.nbytes, tb.dtype.c_str(), tb.nbytes); exit(1); }
         y.gbvl = ck.load(g, p + "ffn.gate.bias_vl");
       }
-      y.w1 = load_mx_experts(g, ck, p + "ffn.experts.w1", 4);
-      y.w3 = load_mx_experts(g, ck, p + "ffn.experts.w3", 4);
-      y.w2 = load_mx_experts(g, ck, p + "ffn.experts.w2", 4);
+      y.w1 = load_ds_experts(g, ck, p + "ffn.experts.w1", c.hidden, 4);
+      y.w3 = load_ds_experts(g, ck, p + "ffn.experts.w3", c.hidden, 4);
+      y.w2 = load_ds_experts(g, ck, p + "ffn.experts.w2", c.moe_inter, 4);
       if (y.w1.E != c.experts) { fprintf(stderr, "deepseek_v41: %d experts in the files, %d in config: expert-pruned (REAP) checkpoints are not supported\n", y.w1.E, c.experts); exit(1); }
       y.s1 = ds_load_lin(g, ck, p + "ffn.shared_experts.w1"); y.s3 = ds_load_lin(g, ck, p + "ffn.shared_experts.w3");
       y.s2 = ds_load_lin(g, ck, p + "ffn.shared_experts.w2");
@@ -1779,7 +1791,8 @@ struct Dsv41 {
               e.threads(MTLSizeMake(I, RK, 1), MTLSizeMake(256, 1, 1));
             }
           };
-          if (R <= gather_rows && xqmv_rows > 0 && R >= xqmv_rows && y.w1.bits == 4) {
+          const bool mx4 = y.w1.mx4() && y.w3.mx4() && y.w2.mx4();  // MXFP4-only kernels below (affine experts: generic)
+          if (R <= gather_rows && xqmv_rows > 0 && R >= xqmv_rows && mx4) {
             // several rows: each expert's weights once for every pair that picked it (same per-pair bits as below)
             BufRef plan = tmp(ds_xplan_ints(RK) * 4);
             const int mr = ds_xmr(R);
@@ -1794,7 +1807,7 @@ struct Dsv41 {
             swiglu_routed(iota);
             mx_gather_qmv(g, e, act, I, y.w2, iota, ridx, dn, RK, dummy);
             cinv = &iota;
-          } else if (a8_rows > 0 && RK >= a8_rows && H % 64 == 0 && I == 2304 && H == 5120 && y.w1.bits == 4) {
+          } else if (a8_rows > 0 && RK >= a8_rows && H % 64 == 0 && I == 2304 && H == 5120 && mx4) {
             // prefill, A8 (kernels/moe/a8mx.metal, oMLX's INT8-activation sorted gather): int8 token rows once, then the
             // gate/up GEMM with the clamped SwiGLU in its epilogue, int8 hidden rows per 64-group, the down GEMM.
             struct { int R, E; } sa_{RK, E_};
@@ -1832,7 +1845,7 @@ struct Dsv41 {
             // MOE_OGQ (ogq-all, default 0 here): MXFP4 experts on oMLX's sorted gathered qmm (omg_gqmm_fp4, src/ops/ogq.h;
             // same dequant and tensor ops as mx_gqmm); 2 = w1 / w3 read the token rows in place (no moe_gather).
             static const int ogl = knob::i(KN::MOE_OGQ);
-            auto fp4ok = [&](const MxExperts& W) { return W.bits == 4 && ogq_shape_ok(g.nax, 4, W.N, W.K, E_); };
+            auto fp4ok = [&](const MxExperts& W) { return W.mx4() && ogq_shape_ok(g.nax, 4, W.N, W.K, E_); };
             const bool og = ogl > 0 && fp4ok(y.w1) && fp4ok(y.w3) && fp4ok(y.w2);
             const bool og_map = og && ogl >= 2;
             if (og) {
