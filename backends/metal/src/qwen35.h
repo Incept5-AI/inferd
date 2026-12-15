@@ -83,8 +83,9 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     fn_row1 = row1_ok && knob::i(KN::FN_ATTN_ROW1);
     // QSA_SCORE_NX auto (QSA_IX's rule): in the server, unset = 1 iff the GPU has neural accelerators (prompt chunk at
     // 200k tokens -7%, 7 Dec 2026); the test tools keep 0 (their stored references). Prefill output bits depend on it.
-    const bool snx_auto = !knob::set(KN::QSA_SCORE_NX) && knob::is_server();
-    const int snx = snx_auto ? (g.nax ? 1 : 0) : knob::i(KN::QSA_SCORE_NX);
+    // 0.7.7: no server auto yet (PR #44's rule was 1 on NAX GPUs); opt-in until its gates pass
+    const bool snx_auto = false;
+    const int snx = knob::i(KN::QSA_SCORE_NX);
     qsa_snx = cfg.qsa && g.nax && cfg.qsa_heads == 4 && cfg.qsa_dim == 128 && snx;  // qsa_score_nx
     static bool said_snx = false;
     if (cfg.qsa && knob::is_server() && !said_snx) {
@@ -126,23 +127,18 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     // included) and the two-launch hyper-connection. Reorders, gated as D16 asks; not under `legacy`.
     // MOE2_E8 everywhere (decode: Studio 9.35 -> 7.83 ms a step, M5 Pro 16.4 -> 15.9); the 8-row routes only on GPUs of
     // >= 40 cores (the M5 Ultra: 8-row step 16.0 -> 15.3 ms; on the 20-core M5 Pro they are slower than 0.7.5's).
-    // PR #44 (hfeixas, merged in 0.7.7) extends the >= 40-core rows to Flash-Next (hcw: either target, not legacy).
-    const bool q4v = cfg.qwen4_moe && knob::g_preset != "legacy";
-    const bool hcw = cfg.qwen4 && knob::g_preset != "legacy" && g.cores >= 40;
-    hc_v2 = knob::i(KN::HC_V2, hcw ? 8 : 4);
+    // PR #44 (hfeixas, merged in 0.7.7): his row limits (MOE_V2 15, HC_V2 8 on Flash-Next, MOE_FOLD 16,
+    // MOE_ROUTER_ROWS 8) are opt-in in 0.7.7 until their KL / served / speed gates on 0.7.7 pass; defaults as 0.7.6.
+    const bool q4v = cfg.qwen4_moe && knob::g_preset != "legacy", q4w = q4v && g.cores >= 40;
+    hc_v2 = knob::i(KN::HC_V2, q4w ? 8 : 4);
     hc_nat = knob::i(KN::HC_NAT) != 0;
     // Qwen3.6-35B-A3B (2026-11-04): up to 8 rows (one DFlash2 verify block), 8-bit router through moe_router8.
-    // Flash-Next / Qwen4 targets on GPUs of >= 40 cores (PR #44, hfeixas, 6 Dec; merged in 0.7.7): steps of 5-8 rows
-    // (two streams of an MTP verify block, one copy chain, a DFlash2 block) stay on the four-launch MoE and the hc_nd8 /
-    // hc_um8 kernels; on Qwen4-35B-A3B also steps of 9-15 rows (three to five MTP streams, a longer copy chain), which
-    // keep the per-row launches (moe2(): only with the fold, MOE_FOLD). Not 16: the general path sorts from MOE_SORT_MIN
-    // routed rows (128: 16 token rows on Qwen4-35B-A3B), and at 16 rows the sorted route ties. MOE_V2=16 still takes
-    // it. Flash-Next stays at 8 (its 12-row KL failed D10 on the median, PR #44 legs 9 Dec). On smaller GPUs (M5 Pro,
-    // M6 minis) these row limits were slower (8 agents x 4k -4.4% / -3.4%, PR #44 legs x12 / x13): 0.7.6's 4 rows.
-    moe_v2 = knob::i(KN::MOE_V2, hcw ? (cfg.qwen4_moe ? 15 : 8) : cfg.qwen4 ? 4 : 8);
+    // PR #44 (opt-in): MOE_V2 up to 15 keeps steps of 9-15 rows on the per-row launches (moe2(): only with the fold,
+    // MOE_FOLD >= the step's rows, and a bf16 router). Not 16: the general path sorts from MOE_SORT_MIN routed rows.
+    moe_v2 = knob::i(KN::MOE_V2, q4w ? 8 : cfg.qwen4 ? 4 : 8);
     moe2_e8 = knob::i(KN::MOE2_E8, q4v ? 1 : 0);
-    // PR #44 (#35): the per-row bf16 router on steps of 2-8 rows (same bits); on the same GPUs as the row limits above
-    moe_router_rows = knob::i(KN::MOE_ROUTER_ROWS, hcw ? 8 : 0);
+    // PR #44 (#35, opt-in): the per-row bf16 router (moe_router16r) on steps of 2 .. MOE_ROUTER_ROWS rows
+    moe_router_rows = knob::i(KN::MOE_ROUTER_ROWS);
     // ROW_INV (28 Nov): auto under `exact` on the Qwen MoE targets of this path (not Flash-Next, Gemma)
     // with the kernels it needs (NAX GPU for wxa16t, attn_gqa_row, the four-launch MoE). Resolved again on the second
     // knobs() call, once use_gqa is known.
@@ -168,8 +164,8 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     moe_dedup = knob::i(KN::MOE_DEDUP);
     // Flash-Next / Qwen4 targets (2026-12-06): every step the four-launch path takes (up to MOE_V2 rows) folds the
     // routing into gate/up, as one-row steps did; the other Qwen MoE targets keep it for one row (not measured there).
-    // 0.7.7: on the GPUs of the row limits above (hcw); elsewhere one-row steps only, as in 0.7.6
-    moe_fold = knob::i(KN::MOE_FOLD, hcw ? 16 : 1);
+    // 0.7.7: one-row steps only by default, as in 0.7.6 (PR #44's row counts are opt-in)
+    moe_fold = knob::i(KN::MOE_FOLD);
     moe_dn_hb = knob::i(KN::MOE_DN_HB);
     fn_split_row = knob::i(KN::FN_SPLIT_ROW);
     fn_mpp_min = knob::i(KN::FN_MPP_MIN);
