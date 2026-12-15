@@ -933,6 +933,13 @@ struct Dsv41 {
     }
   }
 
+  // Bytes one request holds on the GPU in ds_server: its sequence (seq_bytes), the exact prefill cone's ring (tail_st,
+  // tail_mix, when the cone is on) and its prompt-end snapshot (window rings, pending rows, the cone ring under replay).
+  size_t req_bytes(int cap) const {
+    const size_t cone = cone_mid > 0 ? (size_t)cone_ring * 4 * H * 2 + (size_t)cone_ring * 24 * 4 : 0;
+    const size_t snap = (size_t)c.layers * kDsRing * D * 2 + (size_t)c.layers * 2 * D * 2 + (replay_rows > 0 ? cone : 0);
+    return seq_bytes(cap) + cone + snap;
+  }
   // Bytes a sequence of `cap` tokens holds in caches (for admission).
   size_t seq_bytes(int cap) const {
     size_t b = (size_t)c.layers * kDsRing * D * 2;

@@ -112,14 +112,12 @@ int main(int argc, char** argv) {
     // many as fit after the running ones, with 2 GiB to spare. DS_CACHE_SEQS set by hand is taken as it is.
     if (!knob::user_set(KN::DS_CACHE_SEQS)) {
       const double budget = (double)g.dev.recommendedMaxWorkingSetSize, used = (double)g.dev.currentAllocatedSize;
-      const double per = (double)m.seq_bytes(seq_cap), spare = budget - used - 2.0 * 1073741824.0;
+      const double per = (double)m.req_bytes(seq_cap), spare = budget - used - 2.0 * 1073741824.0;
       const int fit = per > 0 ? (int)(spare / per) - max_running : cache_n;
-      if (fit < cache_n) {
-        cache_n = std::max(0, fit);
-        printf("ds_server: GPU budget %.1f GiB, %.1f allocated after load, %.3f GiB a sequence of %d tokens: %d finished "
-               "sequences kept (of %d)%s\n", budget / 1073741824.0, used / 1073741824.0, per / 1073741824.0, seq_cap, cache_n,
-               2 * max_running, fit < 0 ? "; the running sequences alone exceed the budget" : "");
-      }
+      if (fit < cache_n) cache_n = std::max(0, fit);
+      printf("ds_server: GPU budget %.1f GiB, %.1f allocated after load, %.3f GiB a request of %d tokens: %d finished "
+             "sequences kept (default %d)%s\n", budget / 1073741824.0, used / 1073741824.0, per / 1073741824.0, seq_cap, cache_n,
+             2 * max_running, fit < 0 ? "; WARNING: the running sequences alone exceed the budget (lower --agents or --context)" : "");
     }
     printf("ds_server: deepseek_v41 loaded in %.1f s; max_running %d, step_tokens %d, max_ctx %d\n",
            CFAbsoluteTimeGetCurrent() - t0, max_running, step_tokens, max_ctx);
