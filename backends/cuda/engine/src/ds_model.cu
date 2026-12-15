@@ -434,7 +434,7 @@ void DsModel::load(const std::string& dir, const std::string& rel, const std::st
   }
   // paged compressed rows + index keys (30 Nov)
   max_pages = cdiv(max_ctx + 1, PG);
-  kv8 = env_int("DS_KV8", 0) != 0;  // fast preset only (bit-changing): ds_model.h
+  kv8 = env_int("DS_KV8", env_int("DS_FAST", 0)) != 0;  // fast preset (DS_FAST=1) only, bit-changing: ds_model.h
   page_bytes = 0;
   for (int i = 0; i < NSRC; i++) {
     rpp[i] = PG / ratio[kv_src_l[i]];
