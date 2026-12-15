@@ -564,8 +564,9 @@ void DsModel::load(const std::string& dir, const std::string& rel, const std::st
   // rank 1's half into the MoE scratch `ye` (free by then), so no [max_logits][VOC] gather buffer is needed; rank 1
   // keeps only its half (`ltmp`, [max_logits][Vl]) and no full logits. Was ltmp [max_logits][VOC] on both ranks plus
   // logits on both (~0.46 GiB a rank at 64 sequences x block 6). The same values in the same places: bit-identical.
-  if (world > 1 && (size_t)P * D < (size_t)max_logits * Vl) DIE("logits: MoE scratch smaller than a vocabulary half");
-  ltmp = world > 1 && rank > 0 ? dalloc<float>((size_t)max_logits * Vl) : nullptr;
+  // rank 0's receive buffer: the MoE scratch when it is large enough (the server), else its own (ds_check's big KEEP)
+  ltmp = world > 1 && (rank > 0 || (size_t)P * D < (size_t)max_logits * Vl) ? dalloc<float>((size_t)max_logits * Vl)
+                                                                             : nullptr;
   logits = world == 1 || rank == 0 ? dalloc<float>((size_t)max_logits * VOC) : nullptr;
   topk = dalloc<int>((size_t)R * ITOPK);
   sel = dalloc<int>((size_t)P * 2);  // sel | pos_of
@@ -1594,11 +1595,12 @@ int DsModel::forward_local(const StepHost& h) {
   }
   if (world > 1) {  // rank 1's half to rank 0 (world is 1 or 2)
     if (ncclGroupStart() != ncclSuccess) DIE("ncclGroupStart");
-    const ncclResult_t e = rank == 0 ? ncclRecv(ye, (size_t)NLG * Vl, ncclFloat32, 1, (ncclComm_t)nccl, st)
+    float* rx = ltmp ? ltmp : ye;  // rank 0: see load()
+    const ncclResult_t e = rank == 0 ? ncclRecv(rx, (size_t)NLG * Vl, ncclFloat32, 1, (ncclComm_t)nccl, st)
                                      : ncclSend(ltmp, (size_t)NLG * Vl, ncclFloat32, 0, (ncclComm_t)nccl, st);
     if (e != ncclSuccess || ncclGroupEnd() != ncclSuccess) DIE("logits: ncclSend / ncclRecv");
     if (rank == 0)
-      CK(cudaMemcpy2DAsync(logits + Vl, (size_t)VOC * 4, ye, (size_t)Vl * 4, (size_t)Vl * 4, NLG,
+      CK(cudaMemcpy2DAsync(logits + Vl, (size_t)VOC * 4, rx, (size_t)Vl * 4, (size_t)Vl * 4, NLG,
                            cudaMemcpyDeviceToDevice, st));
   }
   if (logits) ds_argmax(logits, VOC, NLG, d_argmax, st);
