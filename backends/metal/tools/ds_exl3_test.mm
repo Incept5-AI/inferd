@@ -77,7 +77,7 @@ static bool t2(Gpu& g, const char* label, X3Experts W, const std::vector<std::ve
   for (size_t i = 0; i < (size_t)R * K; i++) x.ptr<uint16_t>()[i] = f_to_bf16((float)nd(rng));
   X3Scratch s;
   s.max_tiles = R;
-  s.xa = g.alloc((size_t)R * K * 2); s.part = g.alloc((size_t)R * N * 4); s.tiles = g.alloc((size_t)R * 16); s.tcount = g.alloc(16);
+  s.xa = g.alloc((size_t)R * K * 2); s.part = g.alloc((size_t)R * N * 4 * 8); s.part_floats = (size_t)R * N * 8; s.tiles = g.alloc((size_t)R * 16); s.tcount = g.alloc(16);
   std::vector<int> ex(R);
   bool ok = true;
   for (int mode = 0; mode < 3; mode++) {  // 0: pair tiles (one row each), 1: tiles of up to 8 rows (x3_mm), 2: up to 64 (x3_mm64)
@@ -96,7 +96,7 @@ static bool t2(Gpu& g, const char* label, X3Experts W, const std::vector<std::ve
     s.tcount.ptr<uint32_t>()[0] = nt;
     memset(out.ptr<char>(), 0, (size_t)R * N * 2);
     id<MTLCommandBuffer> cb = [g.queue commandBuffer];
-    { Enc e(g, cb); x3_run(e, s, W, x, K, rowmap, s.xa, out, N, nt, bm); e.end(); }
+    { Enc e(g, cb); x3_run(e, s, W, x, K, rowmap, s.xa, out, N, nt, mode == 0 ? 1 : bm, R); e.end(); }
     [cb commit]; [cb waitUntilCompleted];
     double mx = 0, md = 0;
     for (int r = 0; r < R; r++) {
@@ -159,9 +159,56 @@ static X3Experts synth(Gpu& g, int E, int K, int N, int hb, std::vector<std::vec
   return W;
 }
 
+// --bench (timing, no checks): the routed-expert path at DeepSeek shapes (K 5120 -> N 2304, hb 6), 384 experts of random
+// tiles: decode pairs (P pairs, one row each) and prefill (R rows sorted into 64-row tiles), GPU ms per x3_run.
+static void bench(Gpu& g) {
+  const int E = 384, K = 5120, N = 2304, hb = 6;
+  X3Experts W;
+  W.E = E; W.K = K; W.N = N; W.hb = hb; W.estride = (size_t)(K / 16) * (N / 16) * 4 * hb;
+  W.tr = g.alloc(W.estride * 4 * E); W.suh = g.alloc((size_t)E * K * 2); W.svh = g.alloc((size_t)E * N * 2);
+  for (size_t i = 0; i < W.estride * E; i++) W.tr.ptr<uint32_t>()[i] = (uint32_t)rng();
+  for (size_t i = 0; i < (size_t)E * K; i++) W.suh.ptr<uint16_t>()[i] = x3_f2h(1.0);
+  for (size_t i = 0; i < (size_t)E * N; i++) W.svh.ptr<uint16_t>()[i] = x3_f2h(0.01);
+  const int RMAX = 12288;
+  BufRef x = g.alloc((size_t)RMAX * K * 2), rowmap = g.alloc((size_t)RMAX * 4), out = g.alloc((size_t)RMAX * N * 2);
+  for (int r = 0; r < RMAX; r++) rowmap.ptr<int>()[r] = r;
+  for (size_t i = 0; i < (size_t)RMAX * K; i++) x.ptr<uint16_t>()[i] = f_to_bf16(0.01f * (float)(i % 7));
+  X3Scratch s;
+  s.max_tiles = RMAX + E;
+  s.xa = g.alloc((size_t)RMAX * K * 2); s.part = g.alloc((size_t)RMAX * N * 4); s.part_floats = (size_t)RMAX * N; s.tiles = g.alloc((size_t)s.max_tiles * 16); s.tcount = g.alloc(16);
+  auto run = [&](const char* what, int nt, int bm, double values) {
+    s.tcount.ptr<uint32_t>()[0] = nt;
+    double best = 1e9;
+    for (int it = 0; it < 4; it++) {
+      id<MTLCommandBuffer> cb = [g.queue commandBuffer];
+      { Enc e(g, cb); x3_run(e, s, W, x, K, rowmap, s.xa, out, N, nt, bm, bm == 1 ? nt : RMAX); e.end(); }
+      [cb commit]; [cb waitUntilCompleted];
+      best = std::min(best, (cb.GPUEndTime - cb.GPUStartTime) * 1e3);
+    }
+    printf("bench %-34s %8.3f ms GPU  %7.1f G weights decoded/s\n", what, best, values / best / 1e6);
+  };
+  for (int P : {6, 48, 96, 384}) {  // decode: 1 / 8 / 16 / 64 agents x top-6
+    for (int p = 0; p < P; p++) { uint32_t* t = s.tiles.ptr<uint32_t>() + 4 * p; t[0] = p; t[1] = (uint32_t)(rng() % E); t[2] = 1; }
+    char w[64]; snprintf(w, sizeof w, "pairs %d (1 row)", P);
+    run(w, P, 1, (double)P * K * N);
+  }
+  for (int bm : {8, 64})
+    for (int R : {2048, 4096, 12288}) {  // prefill: R sorted rows (2048 / 4096 tokens x 6 / 2048 tokens) in bm-row tiles
+      int nt = 0, r = 0;
+      const int per = R / E;
+      for (int e = 0; e < E && r < R; e++) {
+        int left = e == E - 1 ? R - r : per;
+        while (left > 0) { const int n = std::min(bm, left); uint32_t* t = s.tiles.ptr<uint32_t>() + 4 * nt; t[0] = r; t[1] = e; t[2] = n; nt++; r += n; left -= n; }
+      }
+      char w[64]; snprintf(w, sizeof w, "prefill %d rows, %d tiles of <= %d", R, nt, bm);
+      run(w, nt, bm, (double)nt * K * N);
+    }
+}
+
 int main(int argc, char** argv) {
   @autoreleasepool {
     Gpu g(argc > 1 ? argv[1] : "build/core.metallib");
+    if (argc > 2 && std::string(argv[2]) == "--bench") { bench(g); return 0; }
     bool ok = true;
     for (int hb : {4, 5, 6, 8, 10, 12, 16}) ok &= t1(g, hb);
     std::vector<std::vector<double>> ref;

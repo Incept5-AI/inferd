@@ -195,20 +195,31 @@ inline BufRef ds_load_as(Gpu& g, const Checkpoint& ck, const std::string& name, 
 struct X3Scratch {
   BufRef xa, xb, part, tiles, tcount;
   int max_tiles = 0;
+  size_t part_floats = 0;  // the part buffer's size: K-split partials need ksplit x rows x N
+  int ksplit_max = 8;
 };
 // out[tile rows] = (x[rowmap[row]] @ W_e) for every tile (row0, e, rows); x bf16 rows of stride ldx.
 // bm: the tile list's most rows a tile (8: x3_mm, decoded per 8 rows; 64: x3_mm64, simdgroup matrices).
 inline void x3_run(Enc& e, const X3Scratch& s, const X3Experts& W, const BufRef& x, int ldx, const BufRef& rowmap,
-                   const BufRef& xh, const BufRef& out, int ldo, int max_tiles, int bm = 8) {
+                   const BufRef& xh, const BufRef& out, int ldo, int max_tiles, int bm = 8, int rows = 0) {
+  if (rows <= 0) rows = max_tiles * bm;  // rows the tiles cover (row0 + n <= rows)
   struct { int K, ldx, max_tiles; } ia{W.K, ldx, max_tiles};
   e.k("x3_had_in").buf(0, x).buf(1, rowmap).buf(2, W.suh).buf(3, xh).buf(4, s.tiles).buf(5, s.tcount).args(6, ia);
   e.groups(MTLSizeMake(W.K / 128, bm, max_tiles), MTLSizeMake(32, 1, 1));
   char name[16];
   snprintf(name, sizeof name, bm > 8 ? "x3_mm64_%d" : "x3_mm_%d", W.hb);
-  struct { int K, N; uint64_t estride; } ma{W.K, W.N, (uint64_t)W.estride};
+  // split-K for few tiles (decode): enough threadgroups to fill the GPU; partials of max_tiles rows each
+  const int strips = (W.N / 16 + 3) / 4, KT = W.K / 16;
+  int ks = 1;
+  if (bm <= 8) {
+    if (strips * max_tiles < 1024) ks = std::max(1, std::min({s.ksplit_max, KT / 8, (2048 + strips * max_tiles - 1) / (strips * max_tiles)}));
+    while (ks > 1 && (size_t)ks * rows * W.N > s.part_floats) ks--;
+  }
+  const uint64_t pss = (uint64_t)rows * W.N;
+  struct { int K, N; uint64_t estride; int ksplit; uint64_t pss; } ma{W.K, W.N, (uint64_t)W.estride, ks, pss};
   e.k(name).buf(0, xh).buf(1, W.tr).buf(2, s.part).buf(3, s.tiles).buf(4, s.tcount).args(5, ma);
-  e.groups(MTLSizeMake((W.N / 16 + 3) / 4, max_tiles, 1), MTLSizeMake(128, 1, 1));
-  struct { int N, ldo; } oa{W.N, ldo};
+  e.groups(MTLSizeMake(strips, max_tiles, bm > 8 ? 1 : ks), MTLSizeMake(128, 1, 1));
+  struct { int N, ldo, ksplit; uint64_t pss; } oa{W.N, ldo, bm > 8 ? 1 : ks, pss};
   e.k("x3_had_out").buf(0, s.part).buf(1, W.svh).buf(2, out).buf(3, s.tiles).buf(4, s.tcount).args(5, oa);
   e.groups(MTLSizeMake(W.N / 128, bm, max_tiles), MTLSizeMake(32, 1, 1));
 }

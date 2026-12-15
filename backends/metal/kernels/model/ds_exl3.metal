@@ -25,7 +25,8 @@ inline uint x3_win16(ulong hi, ulong lo, int d) {
 // mul1: x = state * 0x83DCD12D, h = 1024 + (sum of x's 4 bytes) as fp16, value = fma_fp16(h, 0x1EEE, 0xC931).
 inline half x3_mul1(uint s) {
   const uint x = s * 0x83DCD12Du;
-  const uint h = 0x6400u + (x & 255u) + ((x >> 8) & 255u) + ((x >> 16) & 255u) + (x >> 24);
+  uint b = (x & 0x00ff00ffu) + ((x >> 8) & 0x00ff00ffu);  // the 4 bytes' sum in 2 adds (no carries: <= 510 a half)
+  const uint h = 0x6400u + (b & 0xffffu) + (b >> 16);
   return fma(as_type<half>(ushort(h)), as_type<half>(ushort(0x1eee)), as_type<half>(ushort(0xc931)));
 }
 // Value j of a lane's 8 ends (j >> 1) HB + (j & 1) ceil(HB / 2) bits after value 0 (integer and half-integer rates).
@@ -38,6 +39,7 @@ template <int HB> inline void x3_decode_lane(device const uint* tile, int lane, 
   const int w0 = first >> 5, off = first & 31;
   const uint a = tile[w0], b = tile[(w0 + 1) % W32];
   const uint c = HB >= 5 ? tile[(w0 + 2) % W32] : 0u, d = HB >= 12 ? tile[(w0 + 3) % W32] : 0u;
+  // (64-bit windows measured faster than 32-bit selects on M5 Ultra: 4.84 vs 6.38 ms for 384 decode pairs)
   const ulong hi = (ulong(a) << 32) | ulong(b), lo = (ulong(c) << 32) | ulong(d);
   for (int j = 0; j < 8; j++) v[j] = x3_mul1(x3_win16(hi, lo, off + x3_off<HB>(j)));
 }
@@ -73,15 +75,17 @@ kernel void x3_had_in(device const bfloat* x [[buffer(0)]], device const int* ro
   for (int j = 0; j < 4; j++) o[j] = half(v[j] * X3_HAD_SCALE);
 }
 
-struct X3MmArgs { int K, N; ulong estride; };  // estride: u32 words per expert
-// grid: threadgroups (ceil(N / 64), max_tiles) x 128 threads (4 simdgroups, one 16-column strip each).
+struct X3MmArgs { int K, N; ulong estride; int ksplit; ulong pss; };  // estride: u32 words per expert; pss: floats per K-split partial
+// grid: threadgroups (ceil(N / 64), max_tiles, ksplit) x 128 threads (4 simdgroups, one 16-column strip each); split
+// z covers k tiles [z KT / ksplit, (z + 1) KT / ksplit) into partial z (summed in a fixed order by x3_had_out).
 template <int HB>
 [[kernel]] void x3_mm(device const half* xh [[buffer(0)]], device const uint* tr [[buffer(1)]],
                       device float* part [[buffer(2)]], device const uint4* tiles [[buffer(3)]],
                       device const uint* tcount [[buffer(4)]], constant X3MmArgs& p [[buffer(5)]],
-                      uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                      uint3 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                       uint lane [[thread_index_in_simdgroup]]) {
   if (tg.y >= tcount[0]) return;
+  part += (size_t)tg.z * p.pss;
   const uint4 t = tiles[tg.y];
   const int NT = p.N / 16, KT = p.K / 16, tn = int(tg.x) * 4 + int(sg);
   if (tn >= NT) return;
@@ -90,7 +94,8 @@ template <int HB>
   device const half* xb = xh + (size_t)t.x * p.K + 2 * q;
   float a0[X3_BM], a1[X3_BM];
   for (int r = 0; r < X3_BM; r++) a0[r] = a1[r] = 0.f;
-  for (int kt = 0; kt < KT; kt++) {
+  const int k0 = int(tg.z) * KT / p.ksplit, k1 = (int(tg.z) + 1) * KT / p.ksplit;
+  for (int kt = k0; kt < k1; kt++) {
     half v[8];
     x3_decode_lane<HB>(w + (size_t)kt * NT * 4 * HB, int(lane), v);
     for (int r = 0; r < rows; r++) {
@@ -111,12 +116,13 @@ template <int HB>
   }
 }
 #define X3_MM(HB) template [[host_name("x3_mm_" #HB)]] [[kernel]] void x3_mm<HB>(device const half*, device const uint*, \
-    device float*, device const uint4*, device const uint*, constant X3MmArgs&, uint2, uint, uint);
+    device float*, device const uint4*, device const uint*, constant X3MmArgs&, uint3, uint, uint);
 X3_MM(4) X3_MM(5) X3_MM(6) X3_MM(8) X3_MM(10) X3_MM(12) X3_MM(16)
 
-// Prefill: tiles of up to 64 rows of one expert (ds_a8_tiles BM 64). A threadgroup = 4 simdgroups, a 64-column strip:
-// per 16-deep k step each simdgroup decodes one 16x16 tile (its 16 columns) into threadgroup memory, the rows' xh are
-// staged beside it, and each simdgroup multiplies its 16 rows x 64 columns on 8x8 simdgroup matrices (fp32 acc).
+// Prefill: tiles of up to 64 rows of one expert (ds_a8_tiles BM 64). A threadgroup = 4 simdgroups, a 64-column strip;
+// per stage of 4 k tiles (64 deep) each simdgroup decodes its 16 columns' 4 tiles into threadgroup memory, the rows'
+// xh (64 x 64) are staged beside them, and each simdgroup multiplies its 16 rows x 64 columns on 8x8 simdgroup matrices
+// (fp32 acc). One buffer holds Ws + Xs during the loop and the fp32 output tile after it.
 // grid: threadgroups (ceil(N / 64), max_tiles) x 128.
 template <int HB>
 [[kernel]] void x3_mm64(device const half* xh [[buffer(0)]], device const uint* tr [[buffer(1)]],
@@ -124,54 +130,71 @@ template <int HB>
                         device const uint* tcount [[buffer(4)]], constant X3MmArgs& p [[buffer(5)]],
                         uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                         uint lane [[thread_index_in_simdgroup]], uint tid [[thread_index_in_threadgroup]]) {
-  threadgroup half Ws[16][64];
-  threadgroup half Xs[64][16];
-  threadgroup float Os[64][64];
+  threadgroup float buf[64 * 64];
+  threadgroup half* Ws = (threadgroup half*)buf;  // [64 k][64 n]
+  threadgroup half* Xs = Ws + 64 * 64;            // [64 rows][64 k]
   if (tg.y >= tcount[0]) return;
   const uint4 t = tiles[tg.y];
   const int NT = p.N / 16, KT = p.K / 16, tn = int(tg.x) * 4 + int(sg);
   const int rows = min(int(t.z), 64), g = int(lane) >> 2, q = int(lane) & 3;
   const bool live = tn < NT;
   device const uint* w = tr + (size_t)t.y * p.estride + (size_t)(live ? tn : 0) * 4 * HB;
-  simdgroup_float8x8 acc[2][8];
-  for (int i = 0; i < 2; i++)
-    for (int j = 0; j < 8; j++) acc[i][j] = simdgroup_float8x8(0.f);
-  for (int kt = 0; kt < KT; kt++) {
-    half v[8];
-    if (live) x3_decode_lane<HB>(w + (size_t)kt * NT * 4 * HB, int(lane), v);
-    else for (int j = 0; j < 8; j++) v[j] = 0.h;
-    for (int j = 0; j < 8; j++) Ws[2 * q + (j & 1) + 8 * ((j >> 1) & 1)][int(sg) * 16 + g + 8 * (j >> 2)] = v[j];
-    for (int i = int(tid); i < 64 * 16; i += 128) {  // 64 rows x 16 k of xh (zero past the tile's rows)
-      const int r = i >> 4, k = i & 15;
-      Xs[r][k] = r < rows ? xh[(size_t)(t.x + r) * p.K + kt * 16 + k] : 0.h;
+  // each simdgroup owns its 16 columns for all rows; 8-row blocks past the tile's rows are skipped (work ~ rows)
+  const int nrb = (rows + 7) / 8;
+  // named accumulators (an indexed array spilled: 139 ms instead of ~15 at 32 rows an expert)
+  simdgroup_float8x8 acc00 = simdgroup_float8x8(0.f), acc01 = simdgroup_float8x8(0.f), acc10 = simdgroup_float8x8(0.f), acc11 = simdgroup_float8x8(0.f), acc20 = simdgroup_float8x8(0.f), acc21 = simdgroup_float8x8(0.f), acc30 = simdgroup_float8x8(0.f), acc31 = simdgroup_float8x8(0.f), acc40 = simdgroup_float8x8(0.f), acc41 = simdgroup_float8x8(0.f), acc50 = simdgroup_float8x8(0.f), acc51 = simdgroup_float8x8(0.f), acc60 = simdgroup_float8x8(0.f), acc61 = simdgroup_float8x8(0.f), acc70 = simdgroup_float8x8(0.f), acc71 = simdgroup_float8x8(0.f);
+  for (int kt0 = 0; kt0 < KT; kt0 += 4) {
+    const int nk = min(4, KT - kt0);
+    for (int u = 0; u < 4; u++) {
+      half v[8];
+      if (live && u < nk) x3_decode_lane<HB>(w + (size_t)(kt0 + u) * NT * 4 * HB, int(lane), v);
+      else for (int j = 0; j < 8; j++) v[j] = 0.h;
+      for (int j = 0; j < 8; j++)
+        Ws[(u * 16 + 2 * q + (j & 1) + 8 * ((j >> 1) & 1)) * 64 + int(sg) * 16 + g + 8 * (j >> 2)] = v[j];
+    }
+    for (int i = int(tid); i < 64 * 16; i += 128) {  // 64 rows x 64 k as half4 (zero past the tile's rows / K)
+      const int r = i >> 4, k4 = (i & 15) * 4;
+      half4 x4 = half4(0.h);
+      if (r >= nrb * 8) continue;
+      if (r < rows && k4 < nk * 16) x4 = *(device const half4*)(xh + (size_t)(t.x + r) * p.K + kt0 * 16 + k4);
+      *(threadgroup half4*)(Xs + r * 64 + k4) = x4;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (int kk = 0; kk < 16; kk += 8) {
-      simdgroup_half8x8 a0, a1, b;
-      simdgroup_load(a0, &Xs[int(sg) * 16][kk], 16);
-      simdgroup_load(a1, &Xs[int(sg) * 16 + 8][kk], 16);
-      for (int j = 0; j < 8; j++) {
-        simdgroup_load(b, &Ws[kk][j * 8], 64);
-        simdgroup_multiply_accumulate(acc[0][j], a0, b, acc[0][j]);
-        simdgroup_multiply_accumulate(acc[1][j], a1, b, acc[1][j]);
-      }
+    for (int kk = 0; kk < nk * 16; kk += 8) {
+      simdgroup_half8x8 a, b0, b1;
+      simdgroup_load(b0, Ws + kk * 64 + int(sg) * 16, 64);
+      simdgroup_load(b1, Ws + kk * 64 + int(sg) * 16 + 8, 64);
+      if (nrb > 0) { simdgroup_load(a, Xs + 0 + kk, 64); simdgroup_multiply_accumulate(acc00, a, b0, acc00); simdgroup_multiply_accumulate(acc01, a, b1, acc01); }
+      if (nrb > 1) { simdgroup_load(a, Xs + 512 + kk, 64); simdgroup_multiply_accumulate(acc10, a, b0, acc10); simdgroup_multiply_accumulate(acc11, a, b1, acc11); }
+      if (nrb > 2) { simdgroup_load(a, Xs + 1024 + kk, 64); simdgroup_multiply_accumulate(acc20, a, b0, acc20); simdgroup_multiply_accumulate(acc21, a, b1, acc21); }
+      if (nrb > 3) { simdgroup_load(a, Xs + 1536 + kk, 64); simdgroup_multiply_accumulate(acc30, a, b0, acc30); simdgroup_multiply_accumulate(acc31, a, b1, acc31); }
+      if (nrb > 4) { simdgroup_load(a, Xs + 2048 + kk, 64); simdgroup_multiply_accumulate(acc40, a, b0, acc40); simdgroup_multiply_accumulate(acc41, a, b1, acc41); }
+      if (nrb > 5) { simdgroup_load(a, Xs + 2560 + kk, 64); simdgroup_multiply_accumulate(acc50, a, b0, acc50); simdgroup_multiply_accumulate(acc51, a, b1, acc51); }
+      if (nrb > 6) { simdgroup_load(a, Xs + 3072 + kk, 64); simdgroup_multiply_accumulate(acc60, a, b0, acc60); simdgroup_multiply_accumulate(acc61, a, b1, acc61); }
+      if (nrb > 7) { simdgroup_load(a, Xs + 3584 + kk, 64); simdgroup_multiply_accumulate(acc70, a, b0, acc70); simdgroup_multiply_accumulate(acc71, a, b1, acc71); }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
-  for (int i = 0; i < 2; i++)
-    for (int j = 0; j < 8; j++) simdgroup_store(acc[i][j], &Os[int(sg) * 16 + i * 8][j * 8], 64);
+  if (nrb > 0) { simdgroup_store(acc00, buf + 0 + int(sg) * 16, 64); simdgroup_store(acc01, buf + 0 + int(sg) * 16 + 8, 64); }
+  if (nrb > 1) { simdgroup_store(acc10, buf + 512 + int(sg) * 16, 64); simdgroup_store(acc11, buf + 512 + int(sg) * 16 + 8, 64); }
+  if (nrb > 2) { simdgroup_store(acc20, buf + 1024 + int(sg) * 16, 64); simdgroup_store(acc21, buf + 1024 + int(sg) * 16 + 8, 64); }
+  if (nrb > 3) { simdgroup_store(acc30, buf + 1536 + int(sg) * 16, 64); simdgroup_store(acc31, buf + 1536 + int(sg) * 16 + 8, 64); }
+  if (nrb > 4) { simdgroup_store(acc40, buf + 2048 + int(sg) * 16, 64); simdgroup_store(acc41, buf + 2048 + int(sg) * 16 + 8, 64); }
+  if (nrb > 5) { simdgroup_store(acc50, buf + 2560 + int(sg) * 16, 64); simdgroup_store(acc51, buf + 2560 + int(sg) * 16 + 8, 64); }
+  if (nrb > 6) { simdgroup_store(acc60, buf + 3072 + int(sg) * 16, 64); simdgroup_store(acc61, buf + 3072 + int(sg) * 16 + 8, 64); }
+  if (nrb > 7) { simdgroup_store(acc70, buf + 3584 + int(sg) * 16, 64); simdgroup_store(acc71, buf + 3584 + int(sg) * 16 + 8, 64); }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   const int n0 = int(tg.x) * 64;
-  for (int i = int(tid); i < 64 * 64; i += 128) {
-    const int r = i >> 6, n = i & 63;
-    if (r < rows && n0 + n < p.N) part[(size_t)(t.x + r) * p.N + n0 + n] = Os[r][n];
+  for (int i = int(tid); i < 64 * 16; i += 128) {
+    const int r = i >> 4, n4 = (i & 15) * 4;
+    if (r < rows && n0 + n4 < p.N) *(device float4*)(part + (size_t)(t.x + r) * p.N + n0 + n4) = *(threadgroup float4*)(buf + r * 64 + n4);
   }
 }
 #define X3_MM64(HB) template [[host_name("x3_mm64_" #HB)]] [[kernel]] void x3_mm64<HB>(device const half*, device const uint*, \
     device float*, device const uint4*, device const uint*, constant X3MmArgs&, uint2, uint, uint, uint);
 X3_MM64(4) X3_MM64(5) X3_MM64(6) X3_MM64(8) X3_MM64(10) X3_MM64(12) X3_MM64(16)
 
-struct X3OutArgs { int N, ldo; };
+struct X3OutArgs { int N, ldo, ksplit; ulong pss; };
 // grid: threadgroups (N / 128, X3_BM, max_tiles) x 32 threads.
 kernel void x3_had_out(device const float* part [[buffer(0)]], device const half* svh [[buffer(1)]],
                        device bfloat* out [[buffer(2)]], device const uint4* tiles [[buffer(3)]],
@@ -181,8 +204,11 @@ kernel void x3_had_out(device const float* part [[buffer(0)]], device const half
   const uint4 t = tiles[tg.z];
   if (tg.y >= t.z) return;
   const int row = int(t.x + tg.y), col = int(tg.x) * 128 + int(lane) * 4;
-  device const float* pr = part + (size_t)row * p.N + col;
-  float v[4] = {pr[0], pr[1], pr[2], pr[3]};
+  float v[4] = {0.f, 0.f, 0.f, 0.f};
+  for (int z = 0; z < p.ksplit; z++) {
+    device const float* pr = part + (size_t)z * p.pss + (size_t)row * p.N + col;
+    for (int j = 0; j < 4; j++) v[j] += pr[j];
+  }
   x3_fwht128(v, lane);
   device const half* sv = svh + (size_t)t.y * p.N + col;
   device bfloat* o = out + (size_t)row * p.ldo + col;
