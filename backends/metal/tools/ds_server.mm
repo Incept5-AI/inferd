@@ -113,6 +113,9 @@ int main(int argc, char** argv) {
     const int mid_rows = knob::i(KN::DS_MID_DEC) > 0 ? knob::i(KN::DS_MID_DEC) : 8;
     const int copy_max = std::min(knob::i(KN::DS_COPY_DRAFT), std::max(mid_rows, verify_rows) - 1), copy_min = std::max(1, knob::i(KN::DS_COPY_MIN));
     size_t cp_rounds = 0, cp_acc = 0, cp_drafted = 0;
+    const bool copy_hybrid = knob::i(KN::DS_COPY_HYBRID) > 0;
+    size_t hy_rounds = 0, hy_drafted = 0, hy_acc = 0;
+    int hy_k = 0;
     // DS_COPY_POLICY 1: take the copy drafts when their expected accepted tokens (sum of p^i, p the request's copy
     // acceptance EMA) beat DSpark's at depth k (DS_COPY_DSPARK_P per draft, the measured ~0.65); 0: when c > k
     const int copy_policy = knob::i(KN::DS_COPY_POLICY);
@@ -143,10 +146,12 @@ int main(int argc, char** argv) {
       if (r.cp_p < 0) r.cp_p = knob::f(KN::DS_COPY_P0, 0.7);
       r.cp_p = 0.7 * r.cp_p + 0.3 * obs;
     };
-    auto copy_propose = [&](const Req& r, int kmax, int* out) -> int {
+    // ext / next: tokens appended after the reply so far (DS_COPY_HYBRID: DSpark's drafts), matched and copied as part
+    // of the text
+    auto copy_propose = [&](const Req& r, int kmax, int* out, const int* ext = nullptr, int next = 0) -> int {
       if (copy_max <= 0 || kmax <= 0) return 0;
-      const int np = (int)r.prompt.size(), n = np + (int)r.gen.size();
-      auto at = [&](int i) { return i < np ? r.prompt[i] : r.gen[i - np]; };
+      const int np = (int)r.prompt.size(), ng = (int)r.gen.size(), n = np + ng + next;
+      auto at = [&](int i) { return i < np ? r.prompt[i] : i < np + ng ? r.gen[i - np] : ext[i - np - ng]; };
       const int last = at(n - 1);
       int best_j = -1, best_l = 0;
       for (int j = n - 2; j >= 0 && best_l < 64; j--) {
@@ -322,10 +327,22 @@ int main(int argc, char** argv) {
               if (ch_id == (uint64_t)r.id && ch_pos == P) { memcpy(d, ch_d, sizeof ch_d); sp_chained++; } else dr->draft(s, anchor, P, d);
               sp_depth.note(r.gen.size(), d, dr->W);
             }
+            // DS_COPY_HYBRID (ds-mac): after DSpark's k drafts, the copy continuation of (text + those drafts), so a round
+            // that would accept all of DSpark's drafts can go on into a copied span (verified the same way)
+            if (!cp && k > 0 && copy_hybrid && copy_max > 0) {
+              const int room = std::min({copy_max, verify_rows - 1, r.max_tokens - (int)r.gen.size() - 1}) - k;
+              if (room > 0) {
+                int ex[16];
+                const int ce = copy_propose(r, room, ex, d, k);
+                for (int j = 0; j < ce; j++) d[k + j] = ex[j];
+                if (ce > 0) { hy_rounds++; hy_drafted += ce; hy_k = k; }
+                k += ce;
+              }
+            }
             ch_pos = -1;
             std::vector<Dsv41::Item> vi{{&s, {anchor}, true}};
             for (int j = 0; j < k; j++) vi[0].toks.push_back(d[j]);
-            const bool chain = sp_early && k > 0 && !cp;
+            const bool chain = sp_early && k > 0 && !cp && k <= dr->W;
             if (chain) { dr->reserve(); m.after_picks = [&](Enc& e) { dr->encode_chain(e, s, P, k); }; }
             m.step(vi, nullptr, pk);
             m.after_picks = nullptr;
@@ -338,10 +355,14 @@ int main(int argc, char** argv) {
             }
             m.verify_keep(s, P, a + 1);
             if (!chain) dr->ingest(s, 0, P, a + 1);
+            const int kd = hy_k > 0 ? hy_k : k;  // DSpark's own depth (a hybrid round's copy tail aside)
+            if (hy_k > 0 && k > hy_k) hy_acc += std::max(0, a - hy_k);
+            hy_k = 0;
             if (cp) { cp_rounds++; cp_acc += a; cp_drafted += k; copy_note(r, a, k); }
             else {
-              sp_rounds++; sp_acc += a; sp_hk[k]++;
-              sp_depth.update(k, a, CFAbsoluteTimeGetCurrent() - ta);
+              const int ad = std::min(a, kd);
+              sp_rounds++; sp_acc += ad; sp_hk[std::min(kd, 8)]++;
+              sp_depth.update(kd, ad, CFAbsoluteTimeGetCurrent() - ta);
             }
             for (int j = 0; j <= a && !r.finished; j++) emit(r, j < a ? d[j] : pk[a]);
             if (!r.finished) sp_depth.resolve(r.gen);
@@ -595,6 +616,8 @@ int main(int argc, char** argv) {
                steps_dec, steps_pf, steps_mix, (int)cls, dec_per_pf, packed_chunks);
         if (copy_max > 0)
           printf("ds_server: copy drafts: %zu request rounds, %zu of %zu drafts accepted\n", cp_rounds, cp_acc, cp_drafted);
+        if (copy_hybrid)
+          printf("ds_server: DSpark + copy tails: %zu rounds, %zu of %zu tail drafts accepted\n", hy_rounds, hy_acc, hy_drafted);
         if (live_reuse) printf("ds_server: DS_LIVE_REUSE: %zu turns resumed after the previous reply\n", live_hits);
         if (sp_msteps)
           printf("ds_server: dspark rounds of 2+ requests: %zu steps, %zu request rounds, %zu drafts accepted of %zu verified rows (%.2f tokens a request round)\n",
