@@ -52,8 +52,8 @@ backends/cuda/fetch_deps.sh downloads, and the Spark binary release bundles, NVI
 used at build time) and NCCL 2.30.7 (BSD 3-Clause License; libnccl.so.2 and its LICENSE.txt in third_party/nccl).
 
 backends/metal/frontend/templates/deepseek-v4.1-flash.jinja (the chat template run.sh serves for DeepSeek V4.1 Flash checkpoints
-that ship none) is the official chat_template.jinja of deepseek-ai/DeepSeek-V4.1-Flash-1017 (Copyright (c) 2023
-DeepSeek, MIT License), unmodified (sha256 95b7033a693b321ceaefb6f89ad07d1e0cf2b095305711f934a4ac649456739d).
+that ship none) is the official chat_template.jinja of deepseek-ai/DeepSeek-V4.1-Flash-1214 (revision 1589ebaa;
+Copyright (c) 2023 DeepSeek, MIT License), unmodified (sha256 fdcec095c496ddd4f7bf5272d906814a2f59c781a9a5075feefa6eae337b9910).
 backends/metal/frontend/templates/qwen4-35b-a3b.jinja (the chat template the front end serves for Qwen4-35B-A3B folders that
 ship none as data) is tokenizer-compat/chat_template.jinja of Qwen/Qwen4-35B-A3B (Copyright 2026 Alibaba Cloud, Apache
 License 2.0), unmodified (sha256 33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0).

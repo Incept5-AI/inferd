@@ -50,21 +50,29 @@ __device__ __forceinline__ uint32_t cb_pair(uint32_t s0, uint32_t s1) {
   else return cb_mul1(s0, s1);
 }
 
+// Half-bit rates (HB = 2 x bits; 15 Dec, the 1214 EXL3 packs): an integer rate K has HB = 2K; a half-integer rate KA + 0.5
+// (exllamav3 1.7.1 frac_k, mul1 only) has HB = 2KA + 1 and alternates KA- and (KA + 1)-bit steps (odd positions carry
+// the extra bit, MASK 0xAAAA), so 8 consecutive positions from an even one take 4 HB bits in both cases. Value j of a
+// lane's 8 ends (j >> 1) HB + (j & 1) ceil(HB / 2) bits after value 0's window end, and value 0 ends HB / 2 bits into
+// the lane's 4 HB-bit block. Integer HB gives exactly the old j * bits offsets (same code, same bytes).
+template <int HB>
+__device__ __forceinline__ constexpr int x3_off(int j) { return (j >> 1) * HB + (j & 1) * ((HB + 1) / 2); }
+
 // This lane's 8 values of a tile: b0 = B fragment of columns 0-7, b1 = columns 8-15 (k rows 2t,2t+1 | 2t+8,2t+9).
-template <int BITS, int CB = 2>
+template <int HB, int CB = 2>
 __device__ __forceinline__ void decode_lane(const uint32_t* __restrict__ tile, int lane, uint32_t (&b0)[2],
                                             uint32_t (&b1)[2]) {
-  constexpr int W32 = 8 * BITS, RING = 256 * BITS;
-  const int first = (8 * lane * BITS + BITS - 16 + RING) % RING;
+  constexpr int W32 = 4 * HB, RING = 128 * HB;
+  const int first = (4 * HB * lane + HB / 2 - 16 + RING) % RING;
   const int w0 = first >> 5, off = first & 31;
   const uint32_t a = __ldg(tile + w0), b = __ldg(tile + (w0 + 1) % W32);
   uint32_t c = 0, d = 0;
-  if (BITS >= 3) c = __ldg(tile + (w0 + 2) % W32);
-  if (BITS >= 6) d = __ldg(tile + (w0 + 3) % W32);
+  if (HB >= 5) c = __ldg(tile + (w0 + 2) % W32);
+  if (HB >= 12) d = __ldg(tile + (w0 + 3) % W32);
   const uint64_t hi = ((uint64_t)a << 32) | b, lo = ((uint64_t)c << 32) | d;
   uint32_t s[8];
 #pragma unroll
-  for (int j = 0; j < 8; j++) s[j] = win16(hi, lo, off + j * BITS);
+  for (int j = 0; j < 8; j++) s[j] = win16(hi, lo, off + x3_off<HB>(j));
   b0[0] = cb_pair<CB>(s[0], s[1]);
   b0[1] = cb_pair<CB>(s[2], s[3]);
   b1[0] = cb_pair<CB>(s[4], s[5]);
@@ -167,12 +175,12 @@ __global__ void x3_had_out_k(const float* __restrict__ part, size_t pss, int ksp
   }
 }
 
-// v2 (DS_X3_V2=1, 2026-11-28): the warp loads a tile's 8*BITS words with one coalesced load (lane i: words i,
+// v2 (DS_X3_V2=1, 2026-11-28): the warp loads a tile's 4*HB words with one coalesced load (lane i: words i,
 // i + 32) and every lane takes its window by shuffles, instead of 2-4 scattered 32-bit loads per lane. Same decoded
 // values, same mma order, so results are byte-identical to v1.
-template <int BITS>
+template <int HB>
 struct TileRegs {
-  static constexpr int W32 = 8 * BITS, WPL = (W32 + 31) / 32;
+  static constexpr int W32 = 4 * HB, WPL = (W32 + 31) / 32;
   uint32_t w[WPL];
   __device__ __forceinline__ void load(const uint32_t* __restrict__ tile, int lane) {
 #pragma unroll
@@ -191,18 +199,18 @@ struct TileRegs {
     return v;
   }
 };
-template <int BITS, int CB = 2>
-__device__ __forceinline__ void decode_regs(const TileRegs<BITS>& t, int lane, uint32_t (&b0)[2], uint32_t (&b1)[2]) {
-  constexpr int W32 = 8 * BITS, RING = 256 * BITS;
-  const int first = (8 * lane * BITS + BITS - 16 + RING) % RING;
+template <int HB, int CB = 2>
+__device__ __forceinline__ void decode_regs(const TileRegs<HB>& t, int lane, uint32_t (&b0)[2], uint32_t (&b1)[2]) {
+  constexpr int W32 = 4 * HB, RING = 128 * HB;
+  const int first = (4 * HB * lane + HB / 2 - 16 + RING) % RING;
   const int w0 = first >> 5, off = first & 31;
   const uint32_t a = t.get(w0), b = t.get((w0 + 1) % W32);
-  const uint32_t c = BITS >= 3 ? t.get((w0 + 2) % W32) : 0u;
-  const uint32_t d = BITS >= 6 ? t.get((w0 + 3) % W32) : 0u;
+  const uint32_t c = HB >= 5 ? t.get((w0 + 2) % W32) : 0u;
+  const uint32_t d = HB >= 12 ? t.get((w0 + 3) % W32) : 0u;
   const uint64_t hi = ((uint64_t)a << 32) | b, lo = ((uint64_t)c << 32) | d;
   uint32_t s[8];
 #pragma unroll
-  for (int j = 0; j < 8; j++) s[j] = win16(hi, lo, off + j * BITS);
+  for (int j = 0; j < 8; j++) s[j] = win16(hi, lo, off + x3_off<HB>(j));
   b0[0] = cb_pair<CB>(s[0], s[1]);
   b0[1] = cb_pair<CB>(s[2], s[3]);
   b1[0] = cb_pair<CB>(s[4], s[5]);
@@ -213,7 +221,7 @@ constexpr int MM_WARPS = 8;   // n-tiles (16 columns each) per CTA: one 128-colu
 constexpr int MM_KCH = 4;     // k-tiles staged per smem round
 constexpr int MM_LDA = 72;    // smem row stride (halves): 64 + 8 pad (conflict-free fragment loads)
 
-template <int BITS, int MT, bool V2, int CB>
+template <int HB, int MT, bool V2, int CB>
 __global__ void __launch_bounds__(MM_WARPS * 32) x3_mm_k(const half* __restrict__ xh, int K, int N,
                                                          const uint32_t* __restrict__ tr, size_t tr_stride,
                                                          const X3Job* __restrict__ jobs, const int* __restrict__ njobs,
@@ -227,7 +235,7 @@ __global__ void __launch_bounds__(MM_WARPS * 32) x3_mm_k(const half* __restrict_
   const int tn = blockIdx.x * MM_WARPS + warp;
   const int k_lo = blockIdx.y * kps, k_hi = min(KT, k_lo + kps);
   if (k_lo >= k_hi) return;
-  constexpr int W32 = 8 * BITS;
+  constexpr int W32 = 4 * HB;
   const uint32_t* base = job.e >= e_hi ? tr_hi + (size_t)(job.e - e_hi) * tr_stride : tr + (size_t)job.e * tr_stride;
   float* pout = part + (size_t)blockIdx.y * pss;
   const int g = lane >> 2, t = lane & 3;
@@ -240,14 +248,14 @@ __global__ void __launch_bounds__(MM_WARPS * 32) x3_mm_k(const half* __restrict_
       for (int h = 0; h < 2; h++)
 #pragma unroll
         for (int i = 0; i < 4; i++) acc[m][h][i] = 0.f;
-    TileRegs<BITS> nxt[MM_KCH];  // v2: the next chunk's tiles, loaded before this chunk's math (register prefetch)
+    TileRegs<HB> nxt[MM_KCH];  // v2: the next chunk's tiles, loaded before this chunk's math (register prefetch)
     if (V2 && tn < NT)
 #pragma unroll
       for (int kk = 0; kk < MM_KCH; kk++)
         if (k_lo + kk < k_hi) nxt[kk].load(base + ((size_t)(k_lo + kk) * NT + tn) * W32, lane);
     for (int kc = k_lo; kc < k_hi; kc += MM_KCH) {
       const int nk = min(MM_KCH, k_hi - kc);
-      TileRegs<BITS> cur[MM_KCH];
+      TileRegs<HB> cur[MM_KCH];
       if (V2) {
 #pragma unroll
         for (int kk = 0; kk < MM_KCH; kk++) cur[kk] = nxt[kk];
@@ -270,8 +278,8 @@ __global__ void __launch_bounds__(MM_WARPS * 32) x3_mm_k(const half* __restrict_
         for (int kk = 0; kk < MM_KCH; kk++) {
           if (kk < nk) {
             uint32_t b0[2], b1[2];
-            if (V2) decode_regs<BITS, CB>(cur[kk], lane, b0, b1);
-            else decode_lane<BITS, CB>(base + ((size_t)(kc + kk) * NT + tn) * W32, lane, b0, b1);
+            if (V2) decode_regs<HB, CB>(cur[kk], lane, b0, b1);
+            else decode_lane<HB, CB>(base + ((size_t)(kc + kk) * NT + tn) * W32, lane, b0, b1);
 #pragma unroll
             for (int m = 0; m < MT; m++) {
               if (m * 16 < nr) {
@@ -308,7 +316,7 @@ __global__ void __launch_bounds__(MM_WARPS * 32) x3_mm_k(const half* __restrict_
   }
 }
 
-// DS_X3_STG (30 Nov / 1 Dec): the trellis of the CTA's 8 adjacent tiles per k-tile (8 x 32 BITS bytes, contiguous) is
+// DS_X3_STG (30 Nov / 1 Dec): the trellis of the CTA's 8 adjacent tiles per k-tile (8 x 16 HB bytes, contiguous) is
 // staged into shared memory with cp.async 16-byte copies, STG_N stages deep (STG_N - 1 chunks of MM_KCH k-tiles in
 // flight); each warp then fills the same TileRegs from shared memory and decodes as x3_mm_k v2. Same values and mma
 // order: bit-identical to x3_mm_k. (The v2 kernel issues one 64-96-byte load per warp and tile.)
@@ -322,32 +330,32 @@ template <int N>
 __device__ __forceinline__ void cp_async_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N)); }
 
 // decode_lane's arithmetic on a tile in shared memory (plain loads instead of __ldg): the same 8 values
-template <int BITS, int CB>
+template <int HB, int CB>
 __device__ __forceinline__ void decode_smem(const uint32_t* tile, int lane, uint32_t (&b0)[2], uint32_t (&b1)[2]) {
-  constexpr int W32 = 8 * BITS, RING = 256 * BITS;
-  const int first = (8 * lane * BITS + BITS - 16 + RING) % RING;
+  constexpr int W32 = 4 * HB, RING = 128 * HB;
+  const int first = (4 * HB * lane + HB / 2 - 16 + RING) % RING;
   const int w0 = first >> 5, off = first & 31;
   const uint32_t a = tile[w0], b = tile[(w0 + 1) % W32];
   uint32_t c = 0, d = 0;
-  if (BITS >= 3) c = tile[(w0 + 2) % W32];
-  if (BITS >= 6) d = tile[(w0 + 3) % W32];
+  if (HB >= 5) c = tile[(w0 + 2) % W32];
+  if (HB >= 12) d = tile[(w0 + 3) % W32];
   const uint64_t hi = ((uint64_t)a << 32) | b, lo = ((uint64_t)c << 32) | d;
   uint32_t s[8];
 #pragma unroll
-  for (int j = 0; j < 8; j++) s[j] = win16(hi, lo, off + j * BITS);
+  for (int j = 0; j < 8; j++) s[j] = win16(hi, lo, off + x3_off<HB>(j));
   b0[0] = cb_pair<CB>(s[0], s[1]);
   b0[1] = cb_pair<CB>(s[2], s[3]);
   b1[0] = cb_pair<CB>(s[4], s[5]);
   b1[1] = cb_pair<CB>(s[6], s[7]);
 }
 
-template <int BITS, int MT, int CB, bool DIRECT = false>
+template <int HB, int MT, int CB, bool DIRECT = false>
 __global__ void __launch_bounds__(MM_WARPS * 32) x3_mm_stg_k(const half* __restrict__ xh, int K, int N,
                                                              const uint32_t* __restrict__ tr, size_t tr_stride,
                                                              const X3Job* __restrict__ jobs, const int* __restrict__ njobs,
                                                              float* __restrict__ part, size_t pss, int kps,
                                                              const uint32_t* __restrict__ tr_hi, int e_hi) {
-  constexpr int W32 = 8 * BITS, ROW = MM_WARPS * W32;  // u32 words of one k-tile row of the CTA's 8 tiles
+  constexpr int W32 = 4 * HB, ROW = MM_WARPS * W32;  // u32 words of one k-tile row of the CTA's 8 tiles
   __shared__ __align__(16) half As[MT * 16 * MM_LDA];
   __shared__ __align__(16) uint32_t Ts[STG_N][MM_KCH][ROW];
   if (njobs && (int)blockIdx.z >= *njobs) return;
@@ -402,7 +410,7 @@ __global__ void __launch_bounds__(MM_WARPS * 32) x3_mm_stg_k(const half* __restr
           for (int kk = 0; kk < MM_KCH; kk++) {
             if (kk < nk) {
               uint32_t b0[2], b1[2];
-              decode_smem<BITS, CB>(&Ts[stage][kk][warp * W32], lane, b0, b1);
+              decode_smem<HB, CB>(&Ts[stage][kk][warp * W32], lane, b0, b1);
 #pragma unroll
               for (int m = 0; m < MT; m++) {
                 if (m * 16 < nr) {
@@ -425,12 +433,12 @@ __global__ void __launch_bounds__(MM_WARPS * 32) x3_mm_stg_k(const half* __restr
         stage = (stage + 1) % STG_N;
         continue;
       }
-      TileRegs<BITS> cur[MM_KCH];
+      TileRegs<HB> cur[MM_KCH];
       if (tn < NT)
 #pragma unroll
         for (int kk = 0; kk < MM_KCH; kk++)
 #pragma unroll
-          for (int r = 0; r < TileRegs<BITS>::WPL; r++) {
+          for (int r = 0; r < TileRegs<HB>::WPL; r++) {
             const int i = r * 32 + lane;
             cur[kk].w[r] = i < W32 ? Ts[stage][kk][warp * W32 + i] : 0u;
           }
@@ -443,7 +451,7 @@ __global__ void __launch_bounds__(MM_WARPS * 32) x3_mm_stg_k(const half* __restr
         for (int kk = 0; kk < MM_KCH; kk++) {
           if (kk < nk) {
             uint32_t b0[2], b1[2];
-            decode_regs<BITS, CB>(cur[kk], lane, b0, b1);
+            decode_regs<HB, CB>(cur[kk], lane, b0, b1);
 #pragma unroll
             for (int m = 0; m < MT; m++) {
               if (m * 16 < nr) {
@@ -481,7 +489,7 @@ __global__ void __launch_bounds__(MM_WARPS * 32) x3_mm_stg_k(const half* __restr
   }
 }
 
-template <int BITS, int CB>
+template <int HB, int CB>
 __global__ void x3_recon_k(const uint32_t* __restrict__ tr, int K, int N, half* __restrict__ out) {
   const int lane = threadIdx.x & 31;
   const long tile = ((long)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
@@ -489,7 +497,7 @@ __global__ void x3_recon_k(const uint32_t* __restrict__ tr, int K, int N, half* 
   if (tile >= (long)(K / 16) * NT) return;
   const int tk = (int)(tile / NT), tn = (int)(tile % NT);
   uint32_t b0[2], b1[2];
-  decode_lane<BITS, CB>(tr + (size_t)tile * 8 * BITS, lane, b0, b1);
+  decode_lane<HB, CB>(tr + (size_t)tile * 4 * HB, lane, b0, b1);
   const int g = lane >> 2, t = lane & 3;
   const half* h0 = reinterpret_cast<const half*>(b0);
   const half* h1 = reinterpret_cast<const half*>(b1);
@@ -505,10 +513,33 @@ __global__ void x3_recon_k(const uint32_t* __restrict__ tr, int K, int N, half* 
   o[(2 * t + 9) * N + g + 8] = h1[3];
 }
 
+// Dense F16 linears (X3W::dw, 15 Dec): x (bf16 / fp32) -> fp16 rows, and the fp32 GEMM result -> out (op)= alpha * y
+__global__ void x3_dense_in_k(const void* __restrict__ x, int xf32, int ldx, int M, int K, half* __restrict__ xh) {
+  const long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= (long)M * K) return;
+  const int row = (int)(i / K), col = (int)(i % K);
+  const float v = xf32 ? ((const float*)x)[(size_t)row * ldx + col] : __bfloat162float(((const bf16*)x)[(size_t)row * ldx + col]);
+  xh[i] = __float2half_rn(v);
+}
+__global__ void x3_dense_out_k(const float* __restrict__ part, int M, int N, void* __restrict__ out, int of32, int ldo,
+                               int acc, const float* __restrict__ alpha) {
+  const long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= (long)M * N) return;
+  const int row = (int)(i / N), col = (int)(i % N);
+  float v = part[i] * (alpha ? alpha[row] : 1.f);
+  if (of32) {
+    float* o = (float*)out + (size_t)row * ldo + col;
+    *o = acc ? *o + v : v;
+  } else {
+    bf16* o = (bf16*)out + (size_t)row * ldo + col;
+    *o = __float2bfloat16_rn(acc ? __bfloat162float(*o) + v : v);
+  }
+}
+
 }  // namespace
 int ds_knob_epoch = 0;
 namespace {
-template <int BITS, bool V2, int CB>
+template <int HB, bool V2, int CB>
 void launch_mm3(int MT, dim3 grid, const half* xh, const X3W& w, const X3Job* jobs, const int* nj, float* part,
                 size_t pss, int kps, cudaStream_t st) {
   // DS_X3_STG (bit-identical): 1 | 2 = grouped (expert) one-row launches through x3_mm_stg_k (2: decode from shared
@@ -524,32 +555,32 @@ void launch_mm3(int MT, dim3 grid, const half* xh, const X3W& w, const X3Job* jo
   }
   const int stg = stg_env > 10 ? stg_env - 10 : nj ? stg_env : (stg_dense > 0 && kps >= stg_dense ? 2 : 0);
   if (MT == 1 && V2 && stg == 2)
-    x3_mm_stg_k<BITS, 1, CB, true><<<grid, MM_WARPS * 32, 0, st>>>(xh, w.K, w.N, w.tr, w.tr_stride(), jobs, nj, part, pss, kps, w.tr_hi, w.e_hi);
+    x3_mm_stg_k<HB, 1, CB, true><<<grid, MM_WARPS * 32, 0, st>>>(xh, w.K, w.N, w.tr, w.tr_stride(), jobs, nj, part, pss, kps, w.tr_hi, w.e_hi);
   else if (MT == 1 && V2 && stg)
-    x3_mm_stg_k<BITS, 1, CB><<<grid, MM_WARPS * 32, 0, st>>>(xh, w.K, w.N, w.tr, w.tr_stride(), jobs, nj, part, pss, kps, w.tr_hi, w.e_hi);
+    x3_mm_stg_k<HB, 1, CB><<<grid, MM_WARPS * 32, 0, st>>>(xh, w.K, w.N, w.tr, w.tr_stride(), jobs, nj, part, pss, kps, w.tr_hi, w.e_hi);
   else if (MT == 1)
-    x3_mm_k<BITS, 1, V2, CB><<<grid, MM_WARPS * 32, 0, st>>>(xh, w.K, w.N, w.tr, w.tr_stride(), jobs, nj, part, pss, kps, w.tr_hi, w.e_hi);
+    x3_mm_k<HB, 1, V2, CB><<<grid, MM_WARPS * 32, 0, st>>>(xh, w.K, w.N, w.tr, w.tr_stride(), jobs, nj, part, pss, kps, w.tr_hi, w.e_hi);
   else if (MT == 2)
-    x3_mm_k<BITS, 2, V2, CB><<<grid, MM_WARPS * 32, 0, st>>>(xh, w.K, w.N, w.tr, w.tr_stride(), jobs, nj, part, pss, kps, w.tr_hi, w.e_hi);
+    x3_mm_k<HB, 2, V2, CB><<<grid, MM_WARPS * 32, 0, st>>>(xh, w.K, w.N, w.tr, w.tr_stride(), jobs, nj, part, pss, kps, w.tr_hi, w.e_hi);
   else
-    x3_mm_k<BITS, 4, V2, CB><<<grid, MM_WARPS * 32, 0, st>>>(xh, w.K, w.N, w.tr, w.tr_stride(), jobs, nj, part, pss, kps, w.tr_hi, w.e_hi);
+    x3_mm_k<HB, 4, V2, CB><<<grid, MM_WARPS * 32, 0, st>>>(xh, w.K, w.N, w.tr, w.tr_stride(), jobs, nj, part, pss, kps, w.tr_hi, w.e_hi);
 }
 // mul1 (cb 2) keeps v1 and v2; mcg (cb 1, GLM) only v2, and only 4 bits (the GLM pack): fewer instantiations
-template <int BITS, bool V2>
+template <int HB, bool V2>
 void launch_mm2(int MT, dim3 grid, const half* xh, const X3W& w, const X3Job* jobs, const int* nj, float* part,
                 size_t pss, int kps, cudaStream_t st) {
-  if (w.cb == 2) launch_mm3<BITS, V2, 2>(MT, grid, xh, w, jobs, nj, part, pss, kps, st);
-  else if constexpr (V2 && BITS == 4) {
-    if (w.cb == 1) launch_mm3<BITS, V2, 1>(MT, grid, xh, w, jobs, nj, part, pss, kps, st);
+  if (w.cb == 2) launch_mm3<HB, V2, 2>(MT, grid, xh, w, jobs, nj, part, pss, kps, st);
+  else if constexpr (V2 && HB == 8) {
+    if (w.cb == 1) launch_mm3<HB, V2, 1>(MT, grid, xh, w, jobs, nj, part, pss, kps, st);
     else DIE("EXL3: codebook %d not supported", w.cb);
-  } else DIE("EXL3: codebook %d with %d bits%s not built", w.cb, BITS, V2 ? "" : " (v1)");
+  } else DIE("EXL3: codebook %d with %d half-bits%s not built", w.cb, HB, V2 ? "" : " (v1)");
 }
-template <int BITS>
+template <int HB>
 void launch_mm(int MT, dim3 grid, const half* xh, const X3W& w, const X3Job* jobs, const int* nj, float* part,
                size_t pss, int kps, cudaStream_t st) {
   static const bool v2 = !getenv("DS_X3_V2") || atoi(getenv("DS_X3_V2")) != 0;  // default on (byte-identical, 28 Nov); 0 = v1
-  if (v2) launch_mm2<BITS, true>(MT, grid, xh, w, jobs, nj, part, pss, kps, st);
-  else launch_mm2<BITS, false>(MT, grid, xh, w, jobs, nj, part, pss, kps, st);
+  if (v2) launch_mm2<HB, true>(MT, grid, xh, w, jobs, nj, part, pss, kps, st);
+  else launch_mm2<HB, false>(MT, grid, xh, w, jobs, nj, part, pss, kps, st);
 }
 
 }  // namespace
@@ -557,6 +588,7 @@ void launch_mm(int MT, dim3 grid, const half* xh, const X3W& w, const X3Job* job
 void x3_had_in(const void* x, bool xf32, int ldx, int M, const X3W& w, half* xh, cudaStream_t st, const int* rowmap,
                const int* row_e, const int* nrows_dev) {
   if (M <= 0) return;
+  if (w.dw) DIE("x3_had_in: dense F16 linear (use x3_linear)");
   const long warps = (long)M * (w.K / 128);
   x3_had_in_k<<<(unsigned)cdiv((int)warps, 4), 128, 0, st>>>(x, xf32, ldx, M, w.K, w.suh, xh, rowmap, row_e, nrows_dev);
   CK(cudaGetLastError());
@@ -580,14 +612,16 @@ int x3_mm(const half* xh, const X3W& w, const X3Job* jobs, const int* njobs_dev,
   const int ks = cdiv(KT, kps);
   dim3 grid(cdiv(NT, MM_WARPS), ks, njobs_max);
   const int MT = max_rows <= 16 ? 1 : max_rows <= 32 ? 2 : 4;
-  switch (w.bits) {
-    case 2: launch_mm<2>(MT, grid, xh, w, jobs, njobs_dev, part, pss, kps, st); break;
-    case 3: launch_mm<3>(MT, grid, xh, w, jobs, njobs_dev, part, pss, kps, st); break;
+  if (w.dw) DIE("x3_mm: dense F16 linear (use x3_linear)");
+  switch (w.hb) {  // half-bits: 5 = 2.5 bits (half-integer, mul1)
     case 4: launch_mm<4>(MT, grid, xh, w, jobs, njobs_dev, part, pss, kps, st); break;
     case 5: launch_mm<5>(MT, grid, xh, w, jobs, njobs_dev, part, pss, kps, st); break;
     case 6: launch_mm<6>(MT, grid, xh, w, jobs, njobs_dev, part, pss, kps, st); break;
     case 8: launch_mm<8>(MT, grid, xh, w, jobs, njobs_dev, part, pss, kps, st); break;
-    default: DIE("EXL3: %d bits not supported", w.bits);
+    case 10: launch_mm<10>(MT, grid, xh, w, jobs, njobs_dev, part, pss, kps, st); break;
+    case 12: launch_mm<12>(MT, grid, xh, w, jobs, njobs_dev, part, pss, kps, st); break;
+    case 16: launch_mm<16>(MT, grid, xh, w, jobs, njobs_dev, part, pss, kps, st); break;
+    default: DIE("EXL3: %d half-bits not supported", w.hb);
   }
   CK(cudaGetLastError());
   return ks;
@@ -617,19 +651,21 @@ void x3_reconstruct(const X3W& w, int e, half* out, cudaStream_t st) {
   const long tiles = (long)(w.K / 16) * (w.N / 16);
   const uint32_t* tr = w.tr + (size_t)e * w.tr_stride();
   const unsigned grid = (unsigned)cdiv((int)tiles, 8);
+  if (w.dw) DIE("x3_reconstruct: dense F16 linear");
   if (w.cb == 1) {
-    if (w.bits != 4) DIE("EXL3: mcg with %d bits not built", w.bits);
-    x3_recon_k<4, 1><<<grid, 256, 0, st>>>(tr, w.K, w.N, out);
+    if (w.hb != 8) DIE("EXL3: mcg with %d half-bits not built", w.hb);
+    x3_recon_k<8, 1><<<grid, 256, 0, st>>>(tr, w.K, w.N, out);
   } else if (w.cb != 2) {
     DIE("EXL3: codebook %d not supported", w.cb);
-  } else switch (w.bits) {
-    case 2: x3_recon_k<2, 2><<<grid, 256, 0, st>>>(tr, w.K, w.N, out); break;
-    case 3: x3_recon_k<3, 2><<<grid, 256, 0, st>>>(tr, w.K, w.N, out); break;
+  } else switch (w.hb) {
     case 4: x3_recon_k<4, 2><<<grid, 256, 0, st>>>(tr, w.K, w.N, out); break;
     case 5: x3_recon_k<5, 2><<<grid, 256, 0, st>>>(tr, w.K, w.N, out); break;
     case 6: x3_recon_k<6, 2><<<grid, 256, 0, st>>>(tr, w.K, w.N, out); break;
     case 8: x3_recon_k<8, 2><<<grid, 256, 0, st>>>(tr, w.K, w.N, out); break;
-    default: DIE("EXL3: %d bits not supported", w.bits);
+    case 10: x3_recon_k<10, 2><<<grid, 256, 0, st>>>(tr, w.K, w.N, out); break;
+    case 12: x3_recon_k<12, 2><<<grid, 256, 0, st>>>(tr, w.K, w.N, out); break;
+    case 16: x3_recon_k<16, 2><<<grid, 256, 0, st>>>(tr, w.K, w.N, out); break;
+    default: DIE("EXL3: %d half-bits not supported", w.hb);
   }
   CK(cudaGetLastError());
 }
@@ -650,6 +686,21 @@ void x3_gemm_f16(const half* A, const half* B, float* D, int M, int N, int K, cu
 void x3_linear(const void* x, bool xf32, int ldx, int M, const X3W& w, void* out, bool of32, int ldo, bool accumulate,
                const X3Scratch& s, cudaStream_t st, const float* alpha) {
   if (M <= 0) return;
+  if (w.dw) {  // dense F16 W^T [K][N]: fp16 x @ W (CUTLASS, fp32 accumulate), in row blocks that fit the scratch
+    const int rb = (int)std::min<size_t>({(size_t)M, s.part_elems / w.N, s.xh_elems / w.K});
+    if (rb < 1) DIE("x3_linear: scratch too small for dense %d x %d", w.K, w.N);
+    for (int r0 = 0; r0 < M; r0 += rb) {
+      const int m = std::min(rb, M - r0);
+      const void* xr = xf32 ? (const void*)((const float*)x + (size_t)r0 * ldx) : (const void*)((const bf16*)x + (size_t)r0 * ldx);
+      x3_dense_in_k<<<(unsigned)cdiv((int)((long)m * w.K), 256), 256, 0, st>>>(xr, xf32, ldx, m, w.K, s.xh);
+      x3_gemm_f16(s.xh, w.dw, s.part, m, w.N, w.K, st);
+      void* orow = of32 ? (void*)((float*)out + (size_t)r0 * ldo) : (void*)((bf16*)out + (size_t)r0 * ldo);
+      x3_dense_out_k<<<(unsigned)cdiv((int)((long)m * w.N), 256), 256, 0, st>>>(s.part, m, w.N, orow, of32, ldo,
+                                                                                accumulate, alpha ? alpha + r0 : nullptr);
+      CK(cudaGetLastError());
+    }
+    return;
+  }
   if ((size_t)M * w.K > s.xh_elems) DIE("x3_linear: xh scratch too small (%d x %d)", M, w.K);
   x3_had_in(x, xf32, ldx, M, w, s.xh, st);
   if (M <= 64 || !s.wq) {
@@ -685,12 +736,18 @@ static uint16_t f2h_bits(double v) {
   return __half_raw(h).x;
 }
 
-void x3_host_decode_tile(const uint32_t* tile, int bits, uint16_t out[256], int cb) {
-  const int ring = 256 * bits;
+void x3_host_decode_tile(const uint32_t* tile, int hb, uint16_t out[256], int cb) {
+  const int ring = 128 * hb;
+  // window ends written as exllamav3 1.7.1 quant/frac.cu defines them (prefix sums of per-position step widths
+  // D(i) = KA + bit (i mod 16) of MASK 0xAAAA for half-integer rates, K for integer ones): an independent statement
+  // of the GPU kernels' closed form (x3_off)
+  std::vector<int> ends(256);
+  for (int p = 0, s = 0; p < 256; p++) ends[p] = s += (hb & 1) ? hb / 2 + ((0xAAAA >> (p & 15)) & 1) : hb / 2;
+  if (ends[255] != ring) DIE("x3_host_decode_tile: %d half-bits: ring %d != %d", hb, ends[255], ring);
   auto bit = [&](int i) -> uint32_t { return (tile[i / 32] >> (31 - (i % 32))) & 1u; };
   const double scale = h2f(0x1eee), bias = h2f(0xc931);
   for (int p = 0; p < 256; p++) {
-    const int end = (p + 1) * bits;
+    const int end = ends[p];
     const int start = (end - 16 + ring) % ring;
     uint32_t s = 0;
     for (int b = 0; b < 16; b++) s = (s << 1) | bit((start + b) % ring);
@@ -711,12 +768,12 @@ void x3_host_decode_tile(const uint32_t* tile, int bits, uint16_t out[256], int 
   }
 }
 
-void x3_host_dequant(const uint32_t* tr, const half* suh, const half* svh, int K, int N, int bits, double* W, int cb) {
+void x3_host_dequant(const uint32_t* tr, const half* suh, const half* svh, int K, int N, int hb, double* W, int cb) {
   const int KT = K / 16, NT = N / 16;
   uint16_t t[256];
   for (int tk = 0; tk < KT; tk++)
     for (int tn = 0; tn < NT; tn++) {
-      x3_host_decode_tile(tr + ((size_t)tk * NT + tn) * 8 * bits, bits, t, cb);
+      x3_host_decode_tile(tr + ((size_t)tk * NT + tn) * 4 * hb, hb, t, cb);
       for (int r = 0; r < 16; r++)
         for (int c = 0; c < 16; c++) W[(size_t)(tk * 16 + r) * N + tn * 16 + c] = h2f(t[r * 16 + c]);
     }

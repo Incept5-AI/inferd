@@ -17,8 +17,7 @@ if [ "${MODEL:-27b}" = fn ]; then
   # chains up to 11 drafts at one decoder (2+ decoders unchanged). Draft-side only. MTP_VMAP= (empty) turns the map off.
   export MTP_VMAP=${MTP_VMAP-$(cd .. && pwd)/data/fn_draft_vocab48k.txt} DRAFT_BLOCK=${DRAFT_BLOCK:-12} DRAFT_SOLO_PCT=${DRAFT_SOLO_PCT:-50}
 elif [ "${MODEL:-27b}" = ds ]; then  # DeepSeek V4.1 Flash, EXL3 pack; DS_WORLD=2 DS_RANK=0 DS_ADDR=<rank0-ip>
-  SNAP=${SNAP:-$(ls -d ~/.cache/huggingface/hub/models--Mia-AiLab--DeepSeek-V4.1-Flash-1017-EXL3-EAQ-v1-2.9-bpw/snapshots/*)}
-  export DS_RELEASE=${DS_RELEASE:-$(ls -d ~/.cache/huggingface/hub/models--deepseek-ai--DeepSeek-V4.1-Flash-1017/snapshots/*)}
+  . ./ds_defaults.sh  # SNAP + DS_RELEASE: the 1214 pair when the 1214 pack is in the HF cache, else 1017
   export DS_META=${DS_META:-$(cd .. && pwd)/data/ds_meta.bin} MAX_CTX=${MAX_CTX:-32768}
   BIN=./build/ds_inferd; DRAFT=mtp; NAME=${NAME:-deepseek-v4.1-flash}  # spec=1: DSpark (mtp.*); rank 1 needs DS_MTP=1
 elif [ "${MODEL:-27b}" = q36 ]; then  # Qwen3.6-35B-A3B NVFP4; spec=1: its MTP head (DRAFT_BLOCK 4 = 3 drafts)

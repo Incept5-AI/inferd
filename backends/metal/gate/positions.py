@@ -5,7 +5,7 @@ samples as the exactness verdict. Each model's lane built its own set and script
 way, against references the lanes already made (it points at them and does not rebuild them):
 
   set       model         positions                                   R0 / R1                          dump form
-  ds2047    DeepSeek V4.1 1 x 2,047 (tok2048, rows 1..2047)           dsv41_ref t2048 (ref.npz) / -     f32 rows
+  ds2047    DeepSeek V4.1 1 x 2,047 (tok2048, rows 1..2047)           dsv41_ref t2048 (1214) / -        f32 rows
   ink300    Inkling 2     4 x 30 (every 10th of 300)                  ref_inkling.py f32 / bf16         f32 rows
   ink1400   Inkling 2     2 x 70 (every 20th of 1,400)                ref_inkling.py f32 / bf16         f32 rows
   ink8k     Inkling 2     2 x 512 (every 16th of 8,192)               ref_inkling.py f32 / bf16         f32 rows
@@ -59,11 +59,15 @@ H = os.path.expanduser
 # Set registry. form: f32rows (raw float32 rows of V logits), npz (key, slice), tail (qdump/ref_dump s<b>.f32/.bf16 dir
 # or a refcache tail kind), streams_* (final-layer streams; no set uses them since v0.7.2).
 SETS = {
-    "ds2047": dict(ref_class="bf16-io", model=H("~/models/DeepSeek-V4.1-Flash-1017-oQ4e-mtp"), toks=H("~/inference/results/dsv41/tok2048.txt"),
-                   host="Mac Studio M5 Ultra 512 GB", r0=H("~/inference/results/dsv41/t2048/ref.npz"), r0_form="npz",
-                   r0_key="logits", r0_rows=(1, 2048), form="f32rows", positions=(1, 2048),
-                   note="DS 2,047 (results/ds-decode-2026-11-21 qat.sh/qat.py): ds_gen --tail 2047 q<QAT>.tail.bin; "
-                        "R0 = dsv41_ref t2048 (fakequant off). No R1: A/B against a base arm only"),
+    # 1214 since 15 Dec (the 1017 oQ4e was replaced on the test Studio; results/ds1214-2026-12-14 section 11, K2 runs 1615 / 1618).
+    # R0 is dsq_ref.py's [1, T, V] logits .npy (dsv41_ref imported unmodified, the 1017 R0's settings): the npz form
+    # with r0_key 0 takes sequence 0 of it. 1017's set was the same with model ...-1017-oQ4e-mtp and r0
+    # ~/inference/results/dsv41/t2048/ref.npz, r0_key "logits".
+    "ds2047": dict(ref_class="bf16-io", model=H("~/models/DeepSeek-V4.1-Flash-1214-oQ4e-mtp"), toks=H("~/inference/results/dsv41/tok2048.txt"),
+                   host="Mac Studio M5 Ultra 512 GB", r0=H("~/inference/results/dsv41/t2048-1214/ref.logits.npy"), r0_form="npz",
+                   r0_key=0, r0_rows=(1, 2048), form="f32rows", positions=(1, 2048),
+                   note="DS 2,047 (results/ds-decode-2026-11-21 qat.sh/qat.py): ds_gen --tail 2047 <prefix>.tail.bin; "
+                        "R0 = dsv41_ref t2048 (fakequant off) on the 1214 oQ4e. No R1: A/B against a base arm only"),
     "ink300": dict(ref_class="fp32-act", model=H("~/models/Inkling-2-Mini"), toks=H("~/inference/inkling/toks300.txt"), host="Mac mini M5 Pro",
                    r0=H("~/inference/inkling/ref300_all.bin"), r1=H("~/inference/inkling/r1bf16_300_all.bin"),
                    form="f32rows", stride=10,

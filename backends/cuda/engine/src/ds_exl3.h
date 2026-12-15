@@ -20,12 +20,16 @@ struct X3W {
   const half* suh = nullptr;     // [E][K]
   const half* svh = nullptr;     // [E][N]
   int K = 0, N = 0, bits = 0, E = 1;
+  int hb = 0;  // half-bits per weight (2 x bits; odd = a half-integer rate, exllamav3 1.7.1, e.g. 5 = 2.5 bits): sets the tile size
+  // dense F16 linear instead of a trellis (15 Dec: the 1214 packs keep small linears unquantized): W^T fp16 [K][N]
+  // row-major; only x3_linear takes it (the trellis kernels DIE on it); suh / svh / tr unused
+  const half* dw = nullptr;
   int cb = 2;  // codebook (exllamav3 numbering): 2 = mul1 (DeepSeek packs), 1 = mcg (GLM-5.3-Flash pack; the development notes)
   // optional second expert set (grouped launches; DS_MOE_FUSE13): job experts e >= e_hi read tr_hi + (e - e_hi) x the
   // same stride (two same-shaped matrices, e.g. w1 and w3, in one launch)
   const uint32_t* tr_hi = nullptr;
   int e_hi = 1 << 30;
-  size_t tr_stride() const { return (size_t)(K / 16) * (N / 16) * 8 * bits; }  // u32 words per expert
+  size_t tr_stride() const { return (size_t)(K / 16) * (N / 16) * 4 * hb; }  // u32 words per expert
 };
 
 // Grouped work: job j covers rows [row0, row0 + rows) of xh / part, all multiplied by expert e's weights.
@@ -75,6 +79,6 @@ void x3_linear(const void* x, bool xf32, int ldx, int M, const X3W& w, void* out
 int x3_pick_ksplit(int M, const X3W& w);
 
 // Host reference (tests): Wq tile decode to fp16 bits, and the full fp64 dequantization W [K][N]. cb: 2 mul1, 1 mcg.
-void x3_host_decode_tile(const uint32_t* tile, int bits, uint16_t out[256], int cb = 2);  // out[row*16+col] fp16 bits
-void x3_host_dequant(const uint32_t* tr, const half* suh, const half* svh, int K, int N, int bits, double* W,
+void x3_host_decode_tile(const uint32_t* tile, int hb, uint16_t out[256], int cb = 2);  // hb: half-bits  // out[row*16+col] fp16 bits
+void x3_host_dequant(const uint32_t* tr, const half* suh, const half* svh, int K, int N, int hb, double* W,
                      int cb = 2);

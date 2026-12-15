@@ -46,7 +46,28 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
   position of 15 prompts the two paths are equally close (docs/EXPERIMENTS.md §6, P29). `MOE_V2=8` restores the old
   path.
 
+### Added
+- DGX Spark, DeepSeek V4.1 Flash: **the 1214 release** (`deepseek-ai/DeepSeek-V4.1-Flash-1214`, same architecture and
+  tokenizer as 1017, every weight new) through its EXL3 packs. Tested: `Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw`
+  (exllamav3 1.7.1), with the 1214 release's config, index, tokenizer and Engram shards 47-48 (`DS_RELEASE`). The 1214
+  packs use two things the 1017 pack did not, both now supported by `ds_inferd`:
+  - **half-integer EXL3 rates** (exllamav3 1.7.1: the routed experts of layers 18-25 at 2.5 bits, alternating 2- and
+    3-bit trellis steps); the trellis kernels take half-bit widths, and integer packs decode exactly as before;
+  - **unquantized F16 linears** beside the trellis ones (indexer.wk, engram.wkv, the compressor projections), run as an
+    fp16 GEMM with fp32 accumulation;
+  plus the 1214 pack's tensor names and dtypes (`markov_w1` / `markov_w2`, an F16 gate bias beside an F32 `bias_vl`,
+  BF16 Engram q/k weights, an all-zero `compressor.ape`). KL against the 1214 release reference on our 24,576-position
+  panel: mean 0.062, top-1 0.912 (the 1017 pack on the same panel: 0.105, 0.898). A 1214 pack takes ~1.3 GiB more
+  device memory a rank than the 1017 pack at the same settings.
+- `engine/tools/ds_memguard.sh` is now in the Spark tarball (docs/SPARK.md named it, but releases did not ship it).
+
 ### Changed
+- DGX Spark, DeepSeek V4.1 Flash: with neither `SNAP` nor `DS_RELEASE` set, `run.sh` (MODEL=ds) and `run_ds1.sh`
+  take the 1214 pack and the 1214 release from the Hugging Face cache when the 1214 pack is there, else the 1017 pair
+  as before (`engine/ds_defaults.sh`). `DS_RELEASE` always follows the pack's version: a 1214 pack must never read
+  1017's Engram tables. Replies of a 1017 start are byte-identical to 0.7.6 (ds_check prefill and decode dumps).
+- The DeepSeek chat template shipped in `frontend/templates/` is now the 1214 release's; it renders every well-formed
+  request exactly as the 1017 template did and adds the release's input checks.
 - Mac, Flash-Next and Qwen4-35B-A3B, bit-identical speedup (replies unchanged): the MoE router of a step of 2 or more
   rows on the four-launch path (up to `MOE_V2` rows) gives every row its own threadgroups (`moe_router16r`) instead of
   looping the rows inside a thread. `MOE_ROUTER_ROWS` is 8 on these targets and 0 elsewhere. Qwen4-35B-A3B (90k

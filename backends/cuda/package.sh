@@ -4,7 +4,7 @@
 #      same relative layout as this tree, so engine/run.sh runs unchanged from the unpacked directory:
 #        engine/build/{inferd,fn_inferd,ink_inferd,q36_inferd,ds_inferd,emb_inferd}   the servers
 #        engine/build/{check,fn_check,ink_check,q36_check,ds_check,emb_check,sampler_test}   the gate tools
-#        engine/{run.sh,stop.sh,run_ep1.sh,run_ds1.sh,run_emb.sh,stop_emb.sh,ds_meta_ensure.sh}, engine/frontend/
+#        engine/{run.sh,stop.sh,run_ep1.sh,run_ds1.sh,run_emb.sh,stop_emb.sh,ds_meta_ensure.sh,ds_defaults.sh,tools/ds_memguard.sh}, engine/frontend/
 #        data/fn_draft_vocab48k.txt, tools/{ds_meta.py,vision_test.py,conv_fp8pc.py}
 #        third_party/nccl/{lib/libnccl.so.2,LICENSE.txt}   (fn_inferd / ds_inferd / *_check link it)
 #        LICENSE, NOTICE, README.md, BUILD-INFO
@@ -42,7 +42,9 @@ for b in $SERVERS $TOOLS; do
     "$PATCHELF" --set-rpath '$ORIGIN/../../third_party/nccl/lib' $D/engine/build/$b
   fi
 done
-cp -p engine/run.sh engine/stop.sh engine/run_ep1.sh engine/run_ds1.sh engine/run_emb.sh engine/stop_emb.sh engine/ds_meta_ensure.sh $D/engine/
+cp -p engine/run.sh engine/stop.sh engine/run_ep1.sh engine/run_ds1.sh engine/run_emb.sh engine/stop_emb.sh engine/ds_meta_ensure.sh engine/ds_defaults.sh $D/engine/
+# DeepSeek's memory guard (docs/SPARK.md; production runs it beside both ranks): shipped since 0.7.7 (15 Dec, ds1214)
+mkdir -p $D/engine/tools && cp -p engine/tools/ds_memguard.sh $D/engine/tools/
 (cd engine && find frontend -name '*.py' -not -path '*/__pycache__/*' | cpio -pdm --quiet $D/engine)
 cp -p data/fn_draft_vocab48k.txt $D/data/
 [ -f data/ds_meta.bin ] && cp -p data/ds_meta.bin $D/data/  # DeepSeek's Engram hashing tables (tools/ds_meta.py)

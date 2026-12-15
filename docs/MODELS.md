@@ -17,7 +17,7 @@ DGX Spark / GB10) in `backends/cuda/`.
 | **Inkling 2 Mini** | `thinkingmachines/Inkling-2-Mini` (named model `inkling`) | DFlash2 draft model (`incoai/Inkling-2-Mini-DFlash2`, the default when present; 8-bit linears), else DSpark (the checkpoint's `mtp.safetensors`) | images | 32 GB |
 | **Gemma-4** (31B) | MLX | none | none in 0.5.0 (text only) | by size |
 | **Muse Glimmer 30B** | MLX | none | images | by size |
-| **DeepSeek V4.1 Flash** | MLX oQ4e (`DeepSeek-V4.1-Flash-1017-oQ4e-mtp`) | none | none | Mac Studio, 512 GB |
+| **DeepSeek V4.1 Flash** | MLX oQ4e (`mlx-community/DeepSeek-V4.1-Flash-1214-oQ4e-mtp`; the 1017 oQ4e still loads) | none | images | Mac Studio, 512 GB |
 
 Any checkpoint of a supported family starts by path (`run.sh start --model /path/to/checkpoint`); the named starts
 (`27b`, `27b-8bit`, `flash-next`, ...) also find the weights for you in `~/models`, the Hugging Face cache or LM Studio
@@ -28,8 +28,10 @@ DeepSeek V4.1 Flash runs on its own engine server, which `run.sh start --model <
 `model_type`. It is Mac Studio-class (a start on a smaller Mac is refused; `--over-budget` overrides) and starts with
 conservative defaults (8 agents x 128k; `--agents` / `--context` change them). No SSD tier and no separate drafter.
 DeepSeek's first start computes its Engram hashing tables from the tokenizer (cached in `~/Library/Caches/inferd`), and
-a checkpoint without a chat template is served with the official DeepSeek-V4.1-Flash-1017 chat template (from the
-`deepseek-ai` release, MIT), shipped in `frontend/templates/`.
+a checkpoint without a chat template is served with the official DeepSeek-V4.1-Flash-1214 chat template (from the
+`deepseek-ai` release, MIT), shipped in `frontend/templates/`. It renders every well-formed request exactly as the 1017
+template did (DeepSeek's five encoding fixtures and our tool / image cases are byte-identical), so it serves both 1017 and
+1214 checkpoints; it adds input checks (an image token typed inside text is refused).
 
 ### Removed after 0.7.2
 
@@ -54,7 +56,7 @@ The Qwen3.5 model class itself stays: it is Qwen3.8-27B's engine. Only the small
 | **Qwen3.8-Flash-Next** | `fn` | `nvidia/Qwen3.8-Flash-Next-FP4-Local` | built-in MTP | 1, or 2 (expert parallel) |
 | **Inkling 2 Mini** | `ink` | `thinkingmachines/Inkling-2-Mini` | DSpark | 1 |
 | **Qwen3.6-35B-A3B** | `q36` | `unsloth/Qwen3.6-35B-A3B-NVFP4` | built-in MTP | 1 |
-| **DeepSeek V4.1 Flash** | `ds` | `Mia-AiLab/DeepSeek-V4.1-Flash-1017-EXL3-EAQ-v1-2.9-bpw` (+ from the official release only its config, index and the two Engram-table shards) | its own DSpark head (0.7.2) | 2 (tensor parallel) |
+| **DeepSeek V4.1 Flash** | `ds` | 1214: `Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw` (+ from the official release `deepseek-ai/DeepSeek-V4.1-Flash-1214` only its config, index, tokenizer and the two Engram-table shards); the 1017 pack still loads | its own DSpark head (0.7.2) | 2 (tensor parallel) |
 | **Qwen3 Embedding** 0.6B / 4B / 8B | `run_emb.sh` | the HF repos, served bf16 / 8-bit / 4-bit | n/a | 1 |
 
 Spark checkpoints load natively as HF safetensors in their quantized formats (NVFP4, per-channel FP8, MXFP8: the
