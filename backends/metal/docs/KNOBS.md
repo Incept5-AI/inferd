@@ -347,12 +347,12 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `ANE_MIN_ROWS` | bit-changing? | qwen dense | 1024 | 1024 | 1024 | 1024 | ANE split from this many rows |
 | `DS_QMV_ROWS` | bit-changing? | deepseek | 8 | 8 | 8 | 8 | DeepSeek: GEMV up to this many rows |
 | `DS_GEMM16_ROWS` | bit-changing? | deepseek | 16 | 16 | 16 | 16 | DeepSeek: bf16 GEMM from this many rows |
-| `DS_XQMV` | bit-changing? | deepseek | 0 | 0 | 0 | 0 | DeepSeek MoE: from this many rows up to DS_GATHER_ROWS (decode, DSpark verify), routed experts through ds_xqmv: each expert's weights read once for every (row, pick) that chose it, per-pair bits = mxfp4_gather_qmv[_fast] (tools/ds_xqmv_test); 0 = off |
+| `DS_XQMV` | bit-changing? | deepseek | 9 | 9 | 9 | 9 | DeepSeek MoE (default 9 since ds-mac, 15 Dec: with MR_UP 4 swapped / MR_DN 2 and the parallel plan, dprof B = 32 / 64 steps -16.6%, served --ref 16 streams MATCH): from this many rows up to DS_GATHER_ROWS (decode, DSpark verify), routed experts through ds_xqmv: each expert's weights read once for ev... |
 | `DS_XPLAN_PAR` | bit-changing? | deepseek | 1 | 1 | 1 | 1 | DeepSeek MoE (ds-mac, 15 Dec): ds_xqmv's plan (pairs grouped by expert) built by one threadgroup in parallel (ds_xplan_par) instead of one GPU thread (2.1 ms a call at 384 pairs); per-pair outputs bit-identical (tools/ds_xqmv_test). 0 = the serial ds_xplan |
 | `DS_XQMV_PHASED` | bit-changing? | deepseek | 1 | 1 | 1 | 1 | DeepSeek MoE (ds-mac, 15 Dec): with DS_XQMV, decode-sized steps keep the phased FFN (DS_DEC_PHASES) with the plan, ds_xqmv2 gate/up and ds_xqmv down as levels of it (same kernels, same per-pair bits); 0 = DS_XQMV turns the phases off from its row count up (the old rule) |
-| `DS_XQMV_SWAP` | bit-changing? | deepseek | 0 | 0 | 0 | 0 | DeepSeek MoE (ds-mac, 15 Dec): ds_xqmv launched as (output blocks, groups) so neighbouring threadgroups stream one expert's rows (bit 1: gate/up, bit 2: down); launch shape only, per-pair bits unchanged |
-| `DS_XQMV_MR_UP` | bit-changing? | deepseek | 0 | 0 | 0 | 0 | DeepSeek MoE (ds-mac): ds_xqmv gate/up accumulators / plan cap (2, 4 or 8; 0 = by rows); per-pair bits unchanged |
-| `DS_XQMV_MR_DN` | bit-changing? | deepseek | 0 | 0 | 0 | 0 | DeepSeek MoE (ds-mac): ds_xqmv down accumulators / plan cap (2, 4 or 8; 0 = by rows); per-pair bits unchanged |
+| `DS_XQMV_SWAP` | bit-changing? | deepseek | 1 | 1 | 1 | 1 | DeepSeek MoE (ds-mac, 15 Dec): ds_xqmv launched as (output blocks, groups) so neighbouring threadgroups stream one expert's rows (bit 1: gate/up, bit 2: down); launch shape only, per-pair bits unchanged |
+| `DS_XQMV_MR_UP` | bit-changing? | deepseek | 4 | 4 | 4 | 4 | DeepSeek MoE (ds-mac): ds_xqmv gate/up accumulators / plan cap (2, 4 or 8; 0 = by rows); per-pair bits unchanged |
+| `DS_XQMV_MR_DN` | bit-changing? | deepseek | 2 | 2 | 2 | 2 | DeepSeek MoE (ds-mac): ds_xqmv down accumulators / plan cap (2, 4 or 8; 0 = by rows); per-pair bits unchanged |
 | `DS_GATHER_ROWS` | bit-changing? | deepseek | 64 | 64 | 64 | 64 | DeepSeek MoE: gather GEMVs up to this many rows |
 | `DS_INDEX_GEMM_ROWS` | bit-changing? | deepseek | 16 | 16 | 16 | 16 | DeepSeek indexer GEMM from this many rows |
 | `DS_INDEX_NAX` | bit-changing? | deepseek | 64 | 64 | 64 | 64 | DeepSeek indexer on NAX from this many rows |
