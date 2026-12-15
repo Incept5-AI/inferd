@@ -135,9 +135,13 @@ MODEL=q4n Q4_DENSE8=1 LM8=1 HC8=1 STATE=bf16 KV8=1 KV_GB=22 MAX_SEQS=64 SNAPSHOT
   `EP=2 EP_RANK=0 EP_ADDR=<first box's fabric IP> MODEL=fn ./run.sh`. Use the same `MAX_SEQS`, `PREFILL_CHUNK`,
   `KV_GB`, `SNAPSHOTS`, `STATE`, `MAX_CTX` on both.
 - **DeepSeek V4.1 Flash, tensor parallel (2 boxes required):** weights: an EXL3 pack (tested:
-  `Mia-AiLab/DeepSeek-V4.1-Flash-1017-EXL3-EAQ-v1-2.9-bpw`, set `SNAP=`; its `tokenizer.json` is the one used), plus,
-  from the official release `deepseek-ai/DeepSeek-V4.1-Flash-1017` (`DS_RELEASE=`), only `config.json`,
-  `model.safetensors.index.json` and shards 47-48 (the Engram tables). The Engram hashing tables (`data/ds_meta.bin`)
+  `Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw` for the 1214 release; the 1017 pack
+  `Mia-AiLab/DeepSeek-V4.1-Flash-1017-EXL3-EAQ-v1-2.9-bpw` still loads; `SNAP=`; its `tokenizer.json` is the one used),
+  plus, from the official release the pack was made from (`deepseek-ai/DeepSeek-V4.1-Flash-1214`, or `-1017` for the
+  1017 pack; `DS_RELEASE=`), only `config.json`, `model.safetensors.index.json`, `tokenizer.json` and shards 47-48 (the
+  Engram tables, 189 GiB, read from disk). The pack and the release must be the same version: every 1214 weight,
+  Engram tables included, differs from 1017. With neither set, `run.sh` and `run_ds1.sh` take the 1214 pair from the
+  Hugging Face cache when the 1214 pack is there, else the 1017 pair (`engine/ds_defaults.sh`). The Engram hashing tables (`data/ds_meta.bin`)
   are built automatically on first start (a few seconds, logged). Then on the second
   box `DS_ADDR=<first box's fabric IP> ./run_ds1.sh`, on the first `DS_WORLD=2 DS_RANK=0 DS_ADDR=<same IP> MODEL=ds ./run.sh`.
   Drafting (0.7.2): `run.sh <port> 1` drafts with the checkpoint's own DSpark head (its `mtp.*` blocks, 3.4 GiB on the
