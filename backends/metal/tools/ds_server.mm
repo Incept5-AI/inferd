@@ -27,7 +27,7 @@
 // The protocol fields (id, prompt, reply `gen`, sampling, stop ids in arrival order, stop_tok, cached) are
 // srv::Stream's (src/core/srv_proto.h, dialect srv::kDs: max_tokens 16 when the request has none).
 struct Req : srv::Stream {
-  double cp_p = 0.85;  // DS_COPY_POLICY: this request's copy-draft acceptance per token (EMA)
+  double cp_p = -1;  // DS_COPY_POLICY: this request's copy-draft acceptance per token (EMA; < 0 = DS_COPY_P0 on first use)
   bool bad = false;  // ended by an invalid pick (non-finite logits): its state is not reused
   int done_pref = 0;
   std::unique_ptr<DsSeq> seq;
@@ -120,14 +120,27 @@ int main(int argc, char** argv) {
     auto copy_pick = [&](const Req& r, int c, int k) -> bool {
       if (c < 1) return false;
       if (copy_policy <= 0) return c > k;
+      const double p = r.cp_p < 0 ? knob::f(KN::DS_COPY_P0, 0.7) : r.cp_p;
       double ec = 0, t = 1;
-      for (int i = 0; i < c; i++) { t *= r.cp_p; ec += t; }
+      for (int i = 0; i < c; i++) { t *= p; ec += t; }
       double ed = 0; t = 1;
       for (int i = 0; i < k; i++) { t *= dsp_p; ed += t; }
       return ec > ed;
     };
+    // DS_COPY_POLICY 1 also caps a copy round's depth where another row stops paying: the prefix probability p^d >= 0.3
+    // (p = the request's acceptance EMA, starting at DS_COPY_P0), so a request's first copies are short and grow as they
+    // are accepted (a failed 15-row verify costs ~2.5x a 5-row one)
+    const double copy_p0 = knob::f(KN::DS_COPY_P0, 0.7);
+    auto copy_cap = [&](Req& r, int c) -> int {
+      if (copy_policy <= 0 || c <= 1) return c;
+      if (r.cp_p < 0) r.cp_p = copy_p0;
+      const double p = std::min(r.cp_p, 0.999);
+      const int d = std::max(1, (int)std::floor(std::log(0.3) / std::log(p)));
+      return std::min(c, d);
+    };
     auto copy_note = [&](Req& r, int a, int k) {
       const double obs = a >= k ? 1.0 : (double)a / (a + 1);
+      if (r.cp_p < 0) r.cp_p = knob::f(KN::DS_COPY_P0, 0.7);
       r.cp_p = 0.7 * r.cp_p + 0.3 * obs;
     };
     auto copy_propose = [&](const Req& r, int kmax, int* out) -> int {
@@ -300,7 +313,7 @@ int main(int argc, char** argv) {
             const int anchor = r.gen.back(), P = s.pos;
             int d[16], pk[16];
             int dc[16];
-            const int c = copy_propose(r, std::min(copy_max, r.max_tokens - (int)r.gen.size() - 1), dc);
+            const int c = copy_cap(r, copy_propose(r, std::min(copy_max, r.max_tokens - (int)r.gen.size() - 1), dc));
             const bool cp = copy_pick(r, c, k);  // a copy round: its drafts instead of DSpark's
             int k = cp ? c : k0;
             if (cp) memcpy(d, dc, sizeof dc);
@@ -368,7 +381,7 @@ int main(int argc, char** argv) {
               DsSeq& s = *r.seq;
               anchor[i] = r.gen.back(); P[i] = s.pos;
               kk[i] = std::max(0, std::min(kq, r.max_tokens - (int)r.gen.size() - 1));
-              const int c = copy_propose(r, std::min({copy_max, std::max(multi_item, verify_rows) - 1, r.max_tokens - (int)r.gen.size() - 1}), d[i].data());
+              const int c = copy_cap(r, copy_propose(r, std::min({copy_max, std::max(multi_item, verify_rows) - 1, r.max_tokens - (int)r.gen.size() - 1}), d[i].data()));
               iscp[i] = copy_pick(r, c, kk[i]);
               if (iscp[i]) kk[i] = c;
               else if (kk[i] > 0) {

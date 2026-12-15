@@ -1,6 +1,6 @@
 # inferd knobs
 
-Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 593 knobs: 53 same-bits, 97 bit-changing, 244 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 81 experimental, 118 tooling.
+Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 594 knobs: 53 same-bits, 97 bit-changing, 245 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 81 experimental, 118 tooling.
 
 Values are those after the preset layer and before any model rule; `*` = the default has a model / machine / launch rule (see the doc). `--knobs` (or `INFERD_KNOBS=1`) prints the same table from a binary; `--print-config` prints the values a loaded server resolved.
 
@@ -124,7 +124,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `X1_PICK` | bit-changing | all | 0 | 0 | 0 | 0 | StepPipeline (refactor X1, stage 2): a greedy row without a grammar or logit processing takes its token from the GPU's pick ring (row_pick: the host argmax's rule, lowest index on ties) instead of a host argmax over the logits, and a lone decode row's token is fed from the previous step's pick on th... |
 | `X1_LOOK` | bit-changing | all | 0 | 0 | 0 | 0 | StepPipeline (refactor X1, stage 3; needs X1_PICK=1 and no drafter): while every running request decodes greedily with no grammar, logit processing or logprobs and nothing waits, step n+1 (tokens fed from step n's picks on the GPU) is recorded and submitted before step n's picks are read. Drains (wa... |
 
-## perf (255)
+## perf (256)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -155,6 +155,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `INK_SPEC_GPROBE` | bit-changing? | inkling | 1 | 1 | 1 | 1 | ink_server: one draft-probe cadence per server; 0 = per request. Read in tools/ink_server.mm |
 | `DS_COPY_POLICY` | bit-changing? | deepseek | 0 | 0 | 0 | 0 | DeepSeek V4.1 server, copy drafts: 1 = take them when their expected accepted tokens (from the request's copy acceptance EMA) beat DSpark's at its depth; 0 = when there are more of them |
 | `DS_COPY_DSPARK_P` | bit-changing? | deepseek | 0* | 0* | 0* | 0* | DeepSeek V4.1 server, DS_COPY_POLICY 1: DSpark's acceptance per draft assumed in the comparison [default: 0.65] |
+| `DS_COPY_P0` | bit-changing? | deepseek | 0* | 0* | 0* | 0* | DeepSeek V4.1 server, DS_COPY_POLICY 1: a request's starting copy acceptance per token (its first copy rounds are capped at the depth where p^d >= 0.3) [default: 0.7] |
 | `DS_DSPARK_BATCH` | bit-changing? | deepseek | 1 | 1 | 1 | 1 | DeepSeek V4.1 server, drafted rounds of 2+ requests (ds-mac, 15 Dec): every request's drafter pass in one command buffer, and the keeps + drafter ingests in another (one wait each instead of one per request); the same kernels and inputs, so the same drafts and output. 0 = one buffer per request |
 | `DS_DSPARK_XQMV` | bit-changing? | deepseek | 1 | 1 | 1 | 1 | DeepSeek V4.1 DSpark (default since 22 Nov, with HEAD8 in dx1): the drafter's routed experts through ds_xplan + ds_xqmv (each picked expert read once for the block's rows) rather than one gather GEMV per (row, pick); drafts only, output unchanged |
 | `DS_DSPARK_HEAD8` | bit-changing? | deepseek | 1 | 1 | 1 | 1 | DeepSeek V4.1 DSpark (default since 22 Nov; dx1: drafter 4.1 -> 3.5 ms, acceptance unchanged, prose 2k/16k +5/+6%): the drafter's head from an MXFP8 copy of the target head's first DS_DSPARK_VOCAB rows, made at load (half the bytes of bf16; drafts only, output unchanged) |
