@@ -13,39 +13,6 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 
 ## [Unreleased]
 
-### Breaking
-- Mac, Flash-Next and Qwen4-35B-A3B: steps of 5-8 rows stay on the tuned MoE and hyper-connection kernels (`MOE_V2`
-  and `HC_V2` default 8; both were 4 on these targets, and `MOE_V2` was already 8 on the others). Such a step is two
-  streams drafting with the MTP head, a context-copy chain, or a DFlash2 block of 8 rows. It costs 5-13% less
-  (Qwen4-35B-A3B: 6 rows 14.2 -> 12.6 ms, 8 rows 15.4 -> 14.5; Flash-Next: 6 rows 24.5 -> 22.4, 8 rows 26.8 -> 25.4).
-  Served with the default knobs, two sessions at once: Qwen4-35B-A3B +2 to +5% total tok/s, Flash-Next +0.4 to +2.6%;
-  other session counts are unchanged. Replies are not byte-identical where a step has 5-8 rows (other kernels, bf16
-  rounding); `ref_logits.py compare` passes before and after (docs/EXPERIMENTS.md §6, P26). `MOE_V2=4 HC_V2=4` restores
-  the old path.
-- Mac, Flash-Next and Qwen4-35B-A3B: a step of 2 or more rows on the four-launch MoE path (up to `MOE_V2` rows) folds
-  the routing into the gate/up launch, as one-row steps already did. `MOE_FOLD` is now a row count: 8 on these targets,
-  1 on the other Qwen MoE targets. Such a step no longer launches `moe_plan`, so a layer's MoE is three launches at any
-  row count. Qwen4-35B-A3B (90k context): 2 rows 9.38 -> 9.02 ms, 3 rows 10.52 -> 10.19, 4 rows 11.29 -> 10.98.
-  Flash-Next: 2 rows 15.38 -> 14.99, 3 rows 17.85 -> 17.50, 4 rows unchanged. Served with the default knobs,
-  Qwen4-35B-A3B, one session: fresh code 235 -> 243 tok/s greedy and 225 -> 228 sampled. One-row steps are
-  byte-identical. Replies are not byte-identical where a step has 2 or more rows (every row now runs the one-row
-  expressions; bf16 rounding); `ref_logits.py compare` passes before and after (docs/EXPERIMENTS.md §6, P27).
-  `MOE_FOLD=1` restores the old path.
-- Mac, Flash-Next and Qwen4-35B-A3B: a step of 9-15 rows stays on the four-launch MoE (`MOE_V2` 15 on these targets,
-  was 8; `MOE_FOLD` 16, was 8), where every launch takes each row on its own threadgroups: the fold (`moe_gu2f`), the
-  per-row router (`moe_router16r`, which such a step always uses) and the down kernels. Such a step is three to five
-  streams of an MTP verify block or a longer context-copy chain. It went to the general path, which below
-  `MOE_SORT_MIN` routed rows runs one GEMV per (token, expert) row. Qwen4-35B-A3B (90k context): 9 rows 16.55 -> 14.97
-  ms, 12 rows 18.34 -> 16.63, 15 rows 20.18 -> 18.35. Flash-Next: 9 rows 29.04 -> 26.48, 12 rows 32.48 -> 29.46, 15
-  rows 33.25 -> 32.89. Steps of 8 rows or fewer and of 16 or more are unchanged (16 rows is the sorted route on both
-  sides; the per-row launches tie it on Qwen4-35B-A3B and lose 1% on Flash-Next, so `MOE_V2=16` is opt-in). Served with
-  the default knobs, three sessions at once, total tok/s: Qwen4-35B-A3B fresh code 436 -> 457 greedy and 424 -> 456
-  sampled, Flash-Next 282 -> 292 and 278 -> 306; one and two sessions are unchanged. With `MTP_K=2`, Qwen4-35B-A3B 3 /
-  4 / 5 sessions: 450 / 538 / 610 -> 480 / 568 / 651 greedy and 434 / 521 / 598 -> 469 / 557 / 628 sampled. Replies are
-  not byte-identical where a step has 9-15 rows (other kernels, bf16 rounding); against the mlx reference at every
-  position of 15 prompts the two paths are equally close (docs/EXPERIMENTS.md §6, P29). `MOE_V2=8` restores the old
-  path.
-
 ### Added
 - DGX Spark, DeepSeek V4.1 Flash: **the 1214 release** (`deepseek-ai/DeepSeek-V4.1-Flash-1214`, same architecture and
   tokenizer as 1017, every weight new) through its EXL3 packs. Tested: `Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw`
@@ -61,6 +28,33 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
   device memory a rank than the 1017 pack at the same settings.
 - `engine/tools/ds_memguard.sh` is now in the Spark tarball (docs/SPARK.md named it, but releases did not ship it).
 
+- Mac, Flash-Next and Qwen4-35B-A3B: **seven opt-in speedups from pull request #44 by Helder Feixas (@hfeixas),
+  merged with his commits and authorship.** None is a default in 0.7.7: with them all at their 0.7.7 defaults the
+  engine computes what 0.7.6 does, byte for byte (Studio, M5 Pro and M6 byte legs; results/pr44-077). They become
+  defaults once each passes our gate for a default on the release that turns it on (many-position KL against bf16 in
+  bf16 and 8-bit KV, served references, drafted against plain decoding, measured speed per Mac class). His figures are
+  from a Mac Studio M5 Ultra with Qwen4-35B-A3B oQ4e-mtp; to turn one on, set the knob in the environment or the
+  config file:
+  - `MOE_ROUTER_ROWS=8`: the MoE router of steps of 2-8 rows gives every row its own threadgroups (`moe_router16r`).
+    The same expressions in the same order, meant to be byte-identical (it was on 0.7.3; not yet byte-compared on
+    0.7.7). 3-4-row steps about 2% faster.
+  - `MOE_FOLD=<rows>` (now a row count; 1 = one-row steps, as before): steps of up to that many rows on the four-launch
+    MoE fold the routing into the gate/up launch (no `moe_plan`). Replies change at steps of 2 or more rows (bf16
+    rounding). Qwen4-35B-A3B 90k context: 2 rows 9.38 -> 9.02 ms, 4 rows 11.29 -> 10.98.
+  - `MOE_V2=15` (with `MOE_FOLD=16`): steps of 9-15 rows stay on the four-launch MoE with per-row launches.
+    Qwen4-35B-A3B 12 rows 18.34 -> 16.63 ms; three sessions +5% (his served runs). Replies change at 9-15-row steps.
+  - `HC_V2=8` on Flash-Next (Qwen4-35B-A3B already has it on GPUs of 40 cores or more): steps of 5-8 rows on the
+    two-launch hyper-connection kernels. Flash-Next 8 rows 26.8 -> 25.4 ms. Replies change at 5-8-row steps.
+    Together with the two above, in our tests on 0.7.3 (Mac Studio, Qwen4-35B-A3B UD-IQ4_XS, MTP drafter, 8 agents x
+    4k): 493 -> 549 tok/s; on the M5 Pro and M6 minis the same settings were 3-4% slower, so they are meant for M5 Max /
+    Ultra class GPUs.
+  - `QSA_SEL_VMAX=32` and `QSA_SEL_TWO=32`: the sparse attention's top-k selection past 32k tokens (two-step, chunked)
+    and past 131k (reading scores from memory). The same selections, byte-identical in our tests to 139k tokens on
+    0.7.3. Qwen4-35B-A3B one stream, 3-row step at 139k: 12.5 -> 10.3 ms.
+  - `QSA_SCORE_NX=1` (GPUs with neural accelerators): the indexer scores of prompt chunks on the tensor units. The
+    same products summed in another order: a selection can change at fp32 ties, so prompt reading's bits change.
+    Qwen4-35B-A3B served prompts: 188k tokens 30.96 -> 29.2 s, 245k 43.4 -> 40.4 s.
+
 ### Changed
 - DGX Spark, DeepSeek V4.1 Flash: with neither `SNAP` nor `DS_RELEASE` set, `run.sh` (MODEL=ds) and `run_ds1.sh`
   take the 1214 pack and the 1214 release from the Hugging Face cache when the 1214 pack is there, else the 1017 pair
@@ -68,37 +62,10 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
   1017's Engram tables. Replies of a 1017 start are byte-identical to 0.7.6 (ds_check prefill and decode dumps).
 - The DeepSeek chat template shipped in `frontend/templates/` is now the 1214 release's; it renders every well-formed
   request exactly as the 1017 template did and adds the release's input checks.
-- Mac, Flash-Next and Qwen4-35B-A3B, bit-identical speedup (replies unchanged): the MoE router of a step of 2 or more
-  rows on the four-launch path (up to `MOE_V2` rows) gives every row its own threadgroups (`moe_router16r`) instead of
-  looping the rows inside a thread. `MOE_ROUTER_ROWS` is 8 on these targets and 0 elsewhere. Qwen4-35B-A3B (90k
-  context): 2 rows 9.52 -> 9.25 ms, 3 rows 10.55 -> 10.31, 4 rows 11.33 -> 10.99. Flash-Next: 2 rows 15.29 -> 15.11, 3
-  rows 17.68 -> 17.36, 4 rows 19.76 -> 19.38. Served with the default knobs, Qwen4-35B-A3B, one session: fresh code 241
-  -> 248 tok/s greedy and 226 -> 232 sampled. `MOE_ROUTER_ROWS=0` restores the old kernel (docs/EXPERIMENTS.md §6, P28).
-- Mac, Flash-Next and Qwen4-35B-A3B, bit-identical speedup (replies unchanged): past 131,072 tokens of context (more
-  than 32,768 groups a row at ratio 4) the sparse attention's top-k selection runs `qsa_select_mem` instead of
-  `qsa_select_v64`. Both pick the same groups, and `qsa_select_v64` was the slower of the two. Qwen4-35B-A3B, one
-  stream, 3-row step: 135k 12.55 -> 11.05 ms, 200k 13.05 -> 11.47, 250k 13.31 -> 12.13; eight streams at 200k 26.49
-  -> 23.78. Flash-Next, one stream, 3 rows at 200k: 20.30 -> 18.46. Shorter contexts are unchanged. Served
-  (Qwen4-35B-A3B, `MTP_K=2 COPY_SAMPLED=1 COPY_K=15`, `conc.py --mode followup`, temperature 0.7): one agent at 150k
-  170 -> 195 tok/s, two agents 254 -> 282. `QSA_SEL_VMAX=64` restores the old rule (docs/EXPERIMENTS.md §3, A18).
-- Mac, Flash-Next and Qwen4-35B-A3B, bit-identical speedup (replies unchanged): steps with up to 32 sparse rows
-  past 8,192 groups (32,768 tokens), and steps with any number of rows past 32,768 groups (131,072 tokens), run a
-  two-step top-k selection. `qsa_select_chunk` keeps each 8,192-group
-  chunk's top K, one threadgroup a chunk, and `qsa_select_merge_v*` selects from those candidates. Before, one
-  threadgroup did a whole row. Same selections as `qsa_select_v32` / `qsa_select_mem`. Qwen4-35B-A3B, one stream,
-  1-row step: 40k 8.16 -> 7.89 ms, 200k 9.03 -> 7.97, 250k 9.70 -> 8.06; 3-row step at 200k 11.48 -> 10.55; eight
-  streams x 3 at 200k 23.85 -> 22.70. Flash-Next, one stream, 3 rows at 200k: 18.50 -> 17.52. Served greedy
-  (`MTP_K=2 COPY_SAMPLED=1 COPY_K=15`, `conc.py --mode followup`): one agent at 150k 199 -> 219 tok/s, two agents
-  at 200k 283 -> 306. 2,048-token prompt chunk at 200k 396 -> 377 ms, 250k 447 -> 411; 16 streams x 3 at 200k
-  32.10 -> 31.32. `QSA_SEL_TWO=0` turns it off (docs/EXPERIMENTS.md §3, A19).
-- Mac, Flash-Next and Qwen4-35B-A3B on GPUs with neural accelerators: the server scores prompt-chunk rows for the sparse
-  attention's indexer on the tensor units (`qsa_score_nx`, new `QSA_SCORE_NX`; server default 1 on NAX GPUs, the test
-  tools keep 0, and the server prints the resolved value). Same products as `qsa_score` (bf16 x bf16, exact in fp32),
-  summed in another order, so a selection can change where two groups' scores tie to fp32 rounding: prefill output bits
-  depend on it, as with `QSA_IX`. Decode and verify rows keep `qsa_score`. Qwen4-35B-A3B served, fresh prompts:
-  188k tokens 30.96 -> 29.2 s, 245k 43.4 -> 40.4 s; 2,048-token chunk at 200k 504.2 -> 468.7 ms. Teacher-forced next
-  tokens after a 90k-199k prefill agree with `QSA_SCORE_NX=0` at 93-97% (`QSA_IX=2`: 93-96%); mean NLL within
-  +-0.01 (docs/EXPERIMENTS.md §3, A20).
+
+### Fixed
+- CHANGELOG [0.7.6] listed "DGX Spark: no 0.7.6 download yet" as a known issue; the Spark tarball is attached to the
+  v0.7.6 release. The line is removed.
 
 ## [0.7.6] - 2026-12-14
 
@@ -188,7 +155,6 @@ are unchanged, and so is a Qwen4-35B-A3B start with the changes turned off. The 
   as UD-Q4_K_M); leave it off. `QMM_BM128` (off) measured no gain.
 - The drafter table's bands are measured at 1, 2 (M6), 4, 16 and 64 agents; 5-8 and 65-128 agents are interpolated, and
   the M5 Max (128 GB) is mapped to the M5 / M6 Pro row unmeasured. The `fast` preset was not measured for the table.
-- DGX Spark: no 0.7.6 download yet; use 0.7.3's (docs/SPARK.md). The Spark engine has no change in 0.7.6.
 
 ## [0.7.5] - 2026-12-12
 
