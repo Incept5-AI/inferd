@@ -1448,7 +1448,10 @@ struct Dsv41 {
             need += R * (size_t)H + R * 4 + RK_ * 4 + RK_ * I_ + (I_ / 64) * RK_ * 4 + ((RK_ + 31) / 32 + E_) * 16 * 2 + 16 + 8 * 256;
           }
           for (int i = 0; i < n; i++) {
-            const int T = ro[i + 1] - ro[i] + (l == cone_mid ? cone_rows : 0);  // (the cone may add tail rows)
+            // the cone adds the tail rows cone_plan gives a stale prompt-end chunk (it was counted as cone_rows for every
+            // item: with packed chunks the arena reserve reached 11.8 GiB and ran a 256 GB Mac out of memory, ds-256)
+            int T = ro[i + 1] - ro[i];
+            if (l == cone_mid) { int kc_ = 0, nt_ = 0; cone_plan(items[i], T, kc_, nt_); T += nt_; }
             need += ((size_t)(std::min(items[i].s->pos, c.window - 1) + T) * D * 2 + 256) + 2 * ((size_t)(T + 1) * D * 2 + 256);
             if (lmqa && T <= lmqa_rows) need += lmqa->plan(T, c.window + KSEL).scratch_bytes + 256;
             if (ratio > 0) {
