@@ -501,12 +501,16 @@ int main(int argc, char** argv) {
         if (pass == 1) { dec_run = 0; last_adm = turn_last; } else if (pass == 0 && !round_open && dec_run < (1 << 20)) dec_run++;
         // DS_DSPARK_SEQS > 1: a plain decode step of at most that many requests also gives the drafter their new rows, so
         // a later drafted round drafts from a complete context (drafts only; the step's tokens are already chosen)
-        if (dr && dspark_seqs > 1 && pass != 1 && n_dec <= dspark_seqs)
+        if (dr && dspark_seqs > 1 && pass != 1 && n_dec <= dspark_seqs) {
+          std::vector<DsSeq*> iq;
+          std::vector<int> ir, ip;
           for (size_t i = 0, r0 = 0; i < items.size(); r0 += m.rows_out[i], i++) {
             Req& q = *who[i];
             if (q.done_pref < (int)q.prompt.size() || m.rows_out[i] != 1) continue;
-            dr->ingest(*q.seq, (int)r0, q.seq->pos - 1, 1);
+            iq.push_back(q.seq.get()); ir.push_back((int)r0); ip.push_back(q.seq->pos - 1);
           }
+          if (!iq.empty()) dr->ingest_many(iq.data(), ir.data(), ip.data(), (int)iq.size());  // one wait (same kernels)
+        }
         if (dr)  // DSpark context: the last rows of every prompt chunk (taps rows follow the items' rows at the step's end)
           for (size_t i = 0, r0 = 0; i < items.size(); r0 += m.rows_out[i], i++) {
             Req& q = *who[i];

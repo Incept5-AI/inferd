@@ -489,6 +489,18 @@ struct DsDraft {
     e.end();
     m.commit(cb);
   }
+  // ds-mac: one-row ingests of several sequences after a plain decode step, in one command buffer and one wait
+  void ingest_many(DsSeq* const* ss, const int* row0, const int* Ps, int n) {
+    if (n == 1) { ingest(*ss[0], row0[0], Ps[0], 1); return; }
+    while ((int)ipos_slot.size() < n) ipos_slot.push_back(g.alloc(kIngestMax * 4));
+    const BufRef ip = ipos;
+    id<MTLCommandBuffer> cb = [g.queue commandBuffer];
+    Enc e(g, cb);
+    for (int j = 0; j < n; j++) { ipos = ipos_slot[j]; encode_ingest(e, *ss[j], row0[j], Ps[j], 1); }
+    ipos = ip;
+    e.end();
+    m.commit(cb);
+  }
   size_t pass_bytes() const {
     return m.lmqa->plan(W, m.c.window + W).scratch_bytes + 4 * ((size_t)W * (4 * m.H / 512 + 1) * 25 * 4 + 256) + 65536;
   }
