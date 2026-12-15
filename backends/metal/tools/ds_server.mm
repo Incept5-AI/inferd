@@ -108,7 +108,9 @@ int main(int argc, char** argv) {
     // tokens that followed the longest recent match (at least DS_COPY_MIN tokens long) are proposed as drafts, up to
     // DS_COPY_DRAFT of them (<= 7: an item stays a decode-shaped row-kernel step). A round takes them instead of DSpark's
     // when there are more of them. Verified like DSpark's, so the output is the same.
-    const int copy_max = std::min(knob::i(KN::DS_COPY_DRAFT), 7), copy_min = std::max(1, knob::i(KN::DS_COPY_MIN));
+    const int verify_rows = std::max(1, std::min(knob::i(KN::DS_VERIFY_ROWS), Dsv41::kVerifyMax + 1));
+    const int mid_rows = knob::i(KN::DS_MID_DEC) > 0 ? knob::i(KN::DS_MID_DEC) : 8;
+    const int copy_max = std::min(knob::i(KN::DS_COPY_DRAFT), std::max(mid_rows, verify_rows) - 1), copy_min = std::max(1, knob::i(KN::DS_COPY_MIN));
     size_t cp_rounds = 0, cp_acc = 0, cp_drafted = 0;
     auto copy_propose = [&](const Req& r, int kmax, int* out) -> int {
       if (copy_max <= 0 || kmax <= 0) return 0;
@@ -250,14 +252,14 @@ int main(int argc, char** argv) {
             const double ta = CFAbsoluteTimeGetCurrent();
             DsSeq& s = *r.seq;
             const int anchor = r.gen.back(), P = s.pos;
-            int d[8], pk[8];
-            int dc[8];
+            int d[16], pk[16];
+            int dc[16];
             const int c = copy_propose(r, std::min(copy_max, r.max_tokens - (int)r.gen.size() - 1), dc);
             const bool cp = c >= 1 && c > k;  // a copy round: its drafts instead of DSpark's
             int k = cp ? c : k0;
             if (cp) memcpy(d, dc, sizeof dc);
             else if (k > 0) {
-              if (ch_id == (uint64_t)r.id && ch_pos == P) { memcpy(d, ch_d, sizeof d); sp_chained++; } else dr->draft(s, anchor, P, d);
+              if (ch_id == (uint64_t)r.id && ch_pos == P) { memcpy(d, ch_d, sizeof ch_d); sp_chained++; } else dr->draft(s, anchor, P, d);
               sp_depth.note(r.gen.size(), d, dr->W);
             }
             ch_pos = -1;
@@ -309,7 +311,7 @@ int main(int argc, char** argv) {
           while (kq > 0 && n * (kq + 1) > cap) kq--;  // every request's block fits the row kernels' cap
           if (ok && kq > 0) {
             std::vector<int> kk(n), P(n), anchor(n);
-            std::vector<std::array<int, 8>> d(n);
+            std::vector<std::array<int, 16>> d(n);
             std::vector<Dsv41::Item> vi;
             int any = 0;
             std::vector<DsSeq*> dsq;
@@ -320,7 +322,7 @@ int main(int argc, char** argv) {
               DsSeq& s = *r.seq;
               anchor[i] = r.gen.back(); P[i] = s.pos;
               kk[i] = std::max(0, std::min(kq, r.max_tokens - (int)r.gen.size() - 1));
-              const int c = copy_propose(r, std::min({copy_max, multi_item - 1, r.max_tokens - (int)r.gen.size() - 1}), d[i].data());
+              const int c = copy_propose(r, std::min({copy_max, std::max(multi_item, verify_rows) - 1, r.max_tokens - (int)r.gen.size() - 1}), d[i].data());
               iscp[i] = c >= 1 && c > kk[i];
               if (iscp[i]) kk[i] = c;
               else if (kk[i] > 0) {
@@ -331,7 +333,7 @@ int main(int argc, char** argv) {
             if (!dsq.empty()) {  // DS_DSPARK_BATCH: every request's pass in one command buffer (the same drafts)
               std::vector<std::array<int, 8>> dout(dsq.size());
               dr->draft_many(dsq.data(), dan.data(), dP.data(), reinterpret_cast<int(*)[8]>(dout.data()), (int)dsq.size());
-              for (size_t j = 0; j < dsq.size(); j++) d[dix[j]] = dout[j];
+              for (size_t j = 0; j < dsq.size(); j++) std::copy(dout[j].begin(), dout[j].end(), d[dix[j]].begin());
             }
             {  // copy rounds may be deeper than kq: trim the deepest until every request's rows fit the row kernels' cap
               int tot = 0;

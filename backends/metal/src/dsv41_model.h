@@ -1122,7 +1122,7 @@ struct Dsv41 {
     return R <= max_rows && rows_after(items) <= max_rows;
   }
   std::vector<int> rows_out;  // per item: rows it had at the step's end (DS_CONE shrinks a prompt chunk to its cone)
-  static constexpr int kVerifyMax = 8;
+  static constexpr int kVerifyMax = 15;  // ds-mac (15 Dec): 8 -> 15 for deeper copy-draft verifies (DS_VERIFY_ROWS)
   // Testing (ds_gen --all, the 2,047-position prefill gate): when set, a one-item step writes the fp32 logits of every
   // row (the decode head's row kernels, 64 rows a pass) to all_out [R, V]; needs DS_CONE=0 (the cone drops rows).
   float* all_out = nullptr;
@@ -1214,8 +1214,13 @@ struct Dsv41 {
     if (R > max_rows) { fprintf(stderr, "deepseek_v41: step of %d rows > %d\n", R, max_rows); abort(); }
     {  // decode-shaped: every sequence has at most DS_MID_DEC rows (0: any step, the cap goes by total rows)
       static const int mid = knob::i(KN::DS_MID_DEC);
+      // ds-mac: a verify item (all_rows) of up to DS_VERIFY_ROWS rows also counts as decode-shaped (prompt chunks keep mid)
+      static const int vrows = std::min(knob::i(KN::DS_VERIFY_ROWS), kVerifyMax + 1);
       int mx = 0;
-      for (int i = 0; i < n; i++) mx = std::max(mx, ro[i + 1] - ro[i]);
+      for (int i = 0; i < n; i++) {
+        const int t = ro[i + 1] - ro[i];
+        mx = std::max(mx, items[i].all_rows && t <= vrows ? std::min(t, std::max(mid, 1)) : t);
+      }
       ds_rows_wide = mid <= 0 || mx <= mid;
     }
     // DS_CONE: the step runs the cone when any row is a prompt chunk's (more rows than items, a chunk that skips the
