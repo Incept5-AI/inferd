@@ -11,7 +11,11 @@
 // Load time (dense linears folded to bf16, W_eff = diag(suh) H Wq H diag(svh), out x in):
 //   x3_recon_f32_<hb>  Wq -> fp32 [K][N];  x3_fold_k  H along K (x suh);  x3_fold_n  H along N (x svh) -> bf16 [N][K]
 #include <metal_stdlib>
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace metal;
+using namespace mpp::tensor_ops;
+using X3DT2 = dextents<int32_t, 2>;
 
 constant float X3_HAD_SCALE = 0.08838834764831845f;  // 1 / sqrt(128)
 constant int X3_BM = 8;                               // rows of a tile (the decode is shared by them)
@@ -190,6 +194,69 @@ template <int HB>
     if (r < rows && n0 + n4 < p.N) *(device float4*)(part + (size_t)(t.x + r) * p.N + n0 + n4) = *(threadgroup float4*)(buf + r * 64 + n4);
   }
 }
+// x3_mm64n: x3_mm64 on the neural accelerators (matmul2d, half x half -> float, NAX GPUs): the same staging (4 k tiles
+// a stage, Ws [64 k][64 n], Xs [64 rows][64 k]); each simdgroup runs Xs[32 rows] x Ws[:, its 16 columns] for the
+// first 32 rows and, if the tile has more, the next 32 (multiply-accumulate into cooperative tensors).
+template <int HB>
+[[kernel]] void x3_mm64n(device const half* xh [[buffer(0)]], device const uint* tr [[buffer(1)]],
+                         device float* part [[buffer(2)]], device const uint4* tiles [[buffer(3)]],
+                         device const uint* tcount [[buffer(4)]], constant X3MmArgs& p [[buffer(5)]],
+                         uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                         uint lane [[thread_index_in_simdgroup]], uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup half Ws[64 * 64];  // [64 k][64 n]
+  threadgroup half Xs[64 * 64];  // [64 rows][64 k]
+  if (tg.y >= tcount[0]) return;
+  const uint4 t = tiles[tg.y];
+  const int NT = p.N / 16, KT = p.K / 16, tn = int(tg.x) * 4 + int(sg);
+  const int rows = min(int(t.z), 64), g = int(lane) >> 2, q = int(lane) & 3;
+  const bool live = tn < NT, two = rows > 32;
+  device const uint* w = tr + (size_t)t.y * p.estride + (size_t)(live ? tn : 0) * 4 * HB;
+  constexpr auto desc = matmul2d_descriptor(32, 16, 64, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc, execution_simdgroups<1>> op;
+  using TT = tensor<threadgroup half, X3DT2, tensor_inline>;
+  auto acc0 = op.template get_destination_cooperative_tensor<TT, TT, float>();
+  auto acc1 = op.template get_destination_cooperative_tensor<TT, TT, float>();
+  for (uint16_t i = 0; i < acc0.get_capacity(); ++i) { acc0[i] = 0; acc1[i] = 0; }
+  for (int kt0 = 0; kt0 < KT; kt0 += 4) {
+    const int nk = min(4, KT - kt0);
+    for (int u = 0; u < 4; u++) {
+      half v[8];
+      if (live && u < nk) x3_decode_lane<HB>(w + (size_t)(kt0 + u) * NT * 4 * HB, int(lane), v);
+      else for (int j = 0; j < 8; j++) v[j] = 0.h;
+      for (int j = 0; j < 8; j++)
+        Ws[(u * 16 + 2 * q + (j & 1) + 8 * ((j >> 1) & 1)) * 64 + int(sg) * 16 + g + 8 * (j >> 2)] = v[j];
+    }
+    for (int i = int(tid); i < 64 * 16; i += 128) {
+      const int r = i >> 4, k4 = (i & 15) * 4;
+      if (r >= (two ? 64 : 32)) continue;
+      half4 x4 = half4(0.h);
+      if (r < rows && k4 < nk * 16) x4 = *(device const half4*)(xh + (size_t)(t.x + r) * p.K + kt0 * 16 + k4);
+      *(threadgroup half4*)(Xs + r * 64 + k4) = x4;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    TT mB(Ws + int(sg) * 16, X3DT2(16, 64), array<int32_t, 2>{1, 64});
+    TT mA0(Xs, X3DT2(64, 32), array<int32_t, 2>{1, 64});
+    op.run(mA0, mB, acc0);
+    if (two) {
+      TT mA1(Xs + 32 * 64, X3DT2(64, 32), array<int32_t, 2>{1, 64});
+      op.run(mA1, mB, acc1);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  const int n0 = int(tg.x) * 64 + int(sg) * 16;
+  if (!live) return;
+  for (uint16_t i = 0; i < acc0.get_capacity(); ++i) {
+    if (!acc0.is_valid_element(i)) continue;
+    auto ix = acc0.get_multidimensional_index(i);
+    const int n = ix[0], m = ix[1];
+    if (m < rows) part[(size_t)(t.x + m) * p.N + n0 + n] = acc0[i];
+    if (two && m + 32 < rows) part[(size_t)(t.x + m + 32) * p.N + n0 + n] = acc1[i];
+  }
+}
+#define X3_MM64N(HB) template [[host_name("x3_mm64n_" #HB)]] [[kernel]] void x3_mm64n<HB>(device const half*, device const uint*, \
+    device float*, device const uint4*, device const uint*, constant X3MmArgs&, uint2, uint, uint, uint);
+X3_MM64N(4) X3_MM64N(5) X3_MM64N(6) X3_MM64N(8) X3_MM64N(10) X3_MM64N(12) X3_MM64N(16)
+
 #define X3_MM64(HB) template [[host_name("x3_mm64_" #HB)]] [[kernel]] void x3_mm64<HB>(device const half*, device const uint*, \
     device float*, device const uint4*, device const uint*, constant X3MmArgs&, uint2, uint, uint, uint);
 X3_MM64(4) X3_MM64(5) X3_MM64(6) X3_MM64(8) X3_MM64(10) X3_MM64(12) X3_MM64(16)

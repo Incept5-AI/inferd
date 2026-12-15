@@ -197,6 +197,7 @@ struct X3Scratch {
   int max_tiles = 0;
   size_t part_floats = 0;  // the part buffer's size: K-split partials need ksplit x rows x N
   int ksplit_max = 8;
+  bool nax = false;  // prefill tiles on matmul2d (x3_mm64n) instead of 8x8 simdgroup matrices (x3_mm64)
 };
 // out[tile rows] = (x[rowmap[row]] @ W_e) for every tile (row0, e, rows); x bf16 rows of stride ldx.
 // bm: the tile list's most rows a tile (8: x3_mm, decoded per 8 rows; 64: x3_mm64, simdgroup matrices).
@@ -207,7 +208,7 @@ inline void x3_run(Enc& e, const X3Scratch& s, const X3Experts& W, const BufRef&
   e.k("x3_had_in").buf(0, x).buf(1, rowmap).buf(2, W.suh).buf(3, xh).buf(4, s.tiles).buf(5, s.tcount).args(6, ia);
   e.groups(MTLSizeMake(W.K / 128, bm, max_tiles), MTLSizeMake(32, 1, 1));
   char name[16];
-  snprintf(name, sizeof name, bm > 8 ? "x3_mm64_%d" : "x3_mm_%d", W.hb);
+  snprintf(name, sizeof name, bm > 8 ? (s.nax ? "x3_mm64n_%d" : "x3_mm64_%d") : "x3_mm_%d", W.hb);
   // split-K for few tiles (decode): enough threadgroups to fill the GPU; partials of max_tiles rows each
   const int strips = (W.N / 16 + 3) / 4, KT = W.K / 16;
   int ks = 1;

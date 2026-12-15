@@ -80,8 +80,9 @@ static bool t2(Gpu& g, const char* label, X3Experts W, const std::vector<std::ve
   s.xa = g.alloc((size_t)R * K * 2); s.part = g.alloc((size_t)R * N * 4 * 8); s.part_floats = (size_t)R * N * 8; s.tiles = g.alloc((size_t)R * 16); s.tcount = g.alloc(16);
   std::vector<int> ex(R);
   bool ok = true;
-  for (int mode = 0; mode < 3; mode++) {  // 0: pair tiles (one row each), 1: tiles of up to 8 rows (x3_mm), 2: up to 64 (x3_mm64)
-    const int bm = mode == 2 ? 64 : 8;
+  for (int mode = 0; mode < (g.nax ? 4 : 3); mode++) {  // 0: pair tiles, 1: up to 8 rows (x3_mm), 2: up to 64 (x3_mm64), 3: x3_mm64n
+    const int bm = mode >= 2 ? 64 : 8;
+    s.nax = mode == 3;
     int nt = 0;
     for (int r = 0; r < R; r++) rowmap.ptr<int>()[r] = r;
     if (mode == 0)
@@ -109,7 +110,7 @@ static bool t2(Gpu& g, const char* label, X3Experts W, const std::vector<std::ve
       }
     }
     const bool k = std::isfinite(md) && md <= 1.5e-2 * mx;
-    printf("T2 %-28s %s: K %d N %d hb %d: max |ref| %.3f, max err %.4g (%.2e rel) %s\n", label, mode == 2 ? "64-row tiles" : mode ? "8-row tiles " : "pair tiles  ", K, N,
+    printf("T2 %-28s %s: K %d N %d hb %d: max |ref| %.3f, max err %.4g (%.2e rel) %s\n", label, mode == 3 ? "64-row NAX  " : mode == 2 ? "64-row tiles" : mode ? "8-row tiles " : "pair tiles  ", K, N,
            W.hb, mx, md, md / mx, k ? "ok" : "FAIL");
     ok &= k;
   }
@@ -192,16 +193,19 @@ static void bench(Gpu& g) {
     char w[64]; snprintf(w, sizeof w, "pairs %d (1 row)", P);
     run(w, P, 1, (double)P * K * N);
   }
-  for (int bm : {8, 64})
-    for (int R : {2048, 4096, 12288}) {  // prefill: R sorted rows (2048 / 4096 tokens x 6 / 2048 tokens) in bm-row tiles
+  for (int bm : {8, 64, 65})  // 65: 64-row tiles on matmul2d
+    for (int R : {2048, 4096, 12288}) {
+      s.nax = bm == 65;
+      const int bmx = bm;
+      if (bm == 65 && !g.nax) continue;  // prefill: R sorted rows (2048 / 4096 tokens x 6 / 2048 tokens) in bm-row tiles
       int nt = 0, r = 0;
       const int per = R / E;
       for (int e = 0; e < E && r < R; e++) {
         int left = e == E - 1 ? R - r : per;
-        while (left > 0) { const int n = std::min(bm, left); uint32_t* t = s.tiles.ptr<uint32_t>() + 4 * nt; t[0] = r; t[1] = e; t[2] = n; nt++; r += n; left -= n; }
+        while (left > 0) { const int n = std::min(bm == 65 ? 64 : bm, left); uint32_t* t = s.tiles.ptr<uint32_t>() + 4 * nt; t[0] = r; t[1] = e; t[2] = n; nt++; r += n; left -= n; }
       }
-      char w[64]; snprintf(w, sizeof w, "prefill %d rows, %d tiles of <= %d", R, nt, bm);
-      run(w, nt, bm, (double)nt * K * N);
+      char w[64]; snprintf(w, sizeof w, "prefill %d rows, %d tiles of <= %d%s", R, nt, bmx == 65 ? 64 : bmx, bmx == 65 ? " NAX" : "");
+      run(w, nt, bmx == 65 ? 64 : bmx, (double)nt * K * N);
     }
 }
 

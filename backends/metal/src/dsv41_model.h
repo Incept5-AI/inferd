@@ -845,6 +845,7 @@ struct Dsv41 {
       const size_t W_ = std::max<size_t>(H, I);
       x3s.max_tiles = (int)(RK + c.experts);
       x3s.xa = B(RK * W_ * 2); x3s.xb = B(RK * W_ * 2); x3s.part = B(RK * W_ * 4); x3s.part_floats = RK * W_;
+      x3s.nax = g.nax && knob::on(KN::DS_X3_NAX);
       x3s.tiles = B((size_t)x3s.max_tiles * 16); x3s.tcount = B(16);
       fprintf(stderr, "deepseek_v41: EXL3 routed experts, %.1f GiB; dense EXL3 linears folded to bf16\n", x3_bytes / 1073741824.0);
     }
