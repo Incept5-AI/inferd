@@ -151,6 +151,10 @@ int main(int argc, char** argv) {
       }
       return c;
     };
+    const int live_max = knob::i(KN::DS_LIVE_REUSE);  // live resumes only while fewer requests than this are admitted
+    const bool live_reuse = live_max > 0;
+    int active = 0;  // admitted and not yet retired
+    size_t live_hits = 0;
     size_t sp_mrounds = 0, sp_macc = 0, sp_mrows = 0, sp_msteps = 0;  // per request taking part in a drafted round of 2+
     // a drafted round of 2+ requests must stay a decode-shaped step on the row kernels: each item <= DS_MID_DEC rows
     // (8; above it the step is not decode-shaped and the row cap drops to 8) and all items <= min(DS_ROWS, 32) rows
@@ -186,6 +190,7 @@ int main(int argc, char** argv) {
       uint64_t dround = 1;
       bool round_open = false;  // a decode round's later steps come before any chunk step
       auto retire = [&](Req& r) {  // keep the sequence (and its prompt-end snapshot) for the next turn, LRU-bounded
+        if (r.seq) active--;
         if (r.seq && r.snap && cache_n > 0 && !r.bad) {
           cache.push_back(Cached{std::move(r.seq), std::move(r.snap), ++tick});
           while ((int)cache.size() > cache_n) {
@@ -231,7 +236,29 @@ int main(int argc, char** argv) {
           if (!std::equal(sn.hist.begin(), sn.hist.begin() + sn.pos, r->prompt.begin())) continue;
           if (best == cache.end() || sn.pos > best->snap->pos) best = it;
         }
-        if (best != cache.end()) {
+        // DS_LIVE_REUSE (ds-mac, 15 Dec): a cached sequence's live state (its prompt and the reply it decoded, every fed
+        // token) also counts when it is a prefix of this prompt: an agent's next turn re-sends the reply, and resuming
+        // after it skips re-prefilling the reply (quick64 rounds 2-3: ~540 tokens an agent). The reply's rows are the ones
+        // its decode steps computed (as when the turn ran), so no restore is needed; the prompt-end snapshot stays the
+        // fallback when the re-sent text tokenises differently.
+        auto live = cache.end();
+        if (live_reuse && active < live_max)
+          for (auto it = cache.begin(); it != cache.end(); ++it) {
+            const DsSeq& sq = *it->seq;
+            if (sq.pos <= 0 || sq.pos >= (int)r->prompt.size() || (int)sq.hist.size() != sq.pos || sq.dec_stale ||
+                sq.cap < (int)r->prompt.size() + r->max_tokens + 8)
+              continue;
+            if (it->snap->pos >= sq.pos) continue;  // nothing decoded beyond the snapshot
+            if (!std::equal(sq.hist.begin(), sq.hist.end(), r->prompt.begin())) continue;
+            if (live == cache.end() || sq.pos > live->seq->pos) live = it;
+          }
+        if (live != cache.end() && (best == cache.end() || live->seq->pos > best->snap->pos)) {
+          r->seq = std::move(live->seq);
+          r->done_pref = r->cached = r->seq->pos;
+          r->snap = std::move(live->snap);  // reused for this prompt's own end
+          cache.erase(live);
+          live_hits++;
+        } else if (best != cache.end()) {
           r->seq = std::move(best->seq);
           m.restore(*r->seq, *best->snap);
           r->done_pref = r->cached = best->snap->pos;
@@ -243,6 +270,7 @@ int main(int argc, char** argv) {
           if (dr) dr->init_seq(*r->seq);
         }
         r->adm = ++adm_seq;
+        active++;
         return true;
       };
       e.round = [&](std::vector<srv::Stream*>& streams, const srv::Tok& tok) {
@@ -553,6 +581,7 @@ int main(int argc, char** argv) {
                steps_dec, steps_pf, steps_mix, (int)cls, dec_per_pf, packed_chunks);
         if (copy_max > 0)
           printf("ds_server: copy drafts: %zu request rounds, %zu of %zu drafts accepted\n", cp_rounds, cp_acc, cp_drafted);
+        if (live_reuse) printf("ds_server: DS_LIVE_REUSE: %zu turns resumed after the previous reply\n", live_hits);
         if (sp_msteps)
           printf("ds_server: dspark rounds of 2+ requests: %zu steps, %zu request rounds, %zu drafts accepted of %zu verified rows (%.2f tokens a request round)\n",
                  (size_t)sp_msteps, sp_mrounds, sp_macc, sp_mrows, sp_mrounds ? 1.0 + (double)sp_macc / sp_mrounds : 0.0);

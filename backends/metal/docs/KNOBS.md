@@ -1,6 +1,6 @@
 # inferd knobs
 
-Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 592 knobs: 53 same-bits, 96 bit-changing, 244 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 81 experimental, 118 tooling.
+Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 593 knobs: 53 same-bits, 97 bit-changing, 244 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 81 experimental, 118 tooling.
 
 Values are those after the preset layer and before any model rule; `*` = the default has a model / machine / launch rule (see the doc). `--knobs` (or `INFERD_KNOBS=1`) prints the same table from a binary; `--print-config` prints the values a loaded server resolved.
 
@@ -22,7 +22,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `FN_ATTN_P16` | 0 | 0 | 1 | 0 | bit-changing | flash-next | Flash-Next attn_fn (decode / verify rows, QSA tiles): bf16 P instead of the hi/lo split (PPrec HiLo, the exact default since 22 Nov); on in `legacy` |
 | `FN_ROUTER_BF16` | 0 | 0 | 1 | 0 | bit-changing | flash-next | Flash-Next prefill (>= FN_ROUTER_GEMM rows): bf16 router logits (the bf16 GEMM) instead of fp32 (split-K GEMM, fp32 out, as decode); on in `legacy` |
 
-## correctness (96)
+## correctness (97)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -93,6 +93,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `DS_INDEX_DEC` | bit-changing | deepseek | 1 | 1 | 1 | 1 | DeepSeek V4.1: indexer scores of decode rows (< DS_INDEX_GEMM_ROWS) through ds_index_dec (fp32, fixed order); 0 = ds_index_score |
 | `DS_CONE` | bit-changing | deepseek | 1 | 1 | 1 | 1 | DeepSeek V4.1: exact prefill cone (the decoder half of a prompt chunk on its last window + 19 x 127 rows only). Default since 21 Nov 23:00: last-position logits bit-identical to every row at 4k / 8k / 16k / 64k, ds_attn3 and HL (c6b, c7, pfE vs pfF); prefill 16k 1,041 -> 1,785 tok/s; 0 = every row |
 | `DS_DSPARK` | bit-changing | deepseek | 0 | 0 | 0 | 0 | DeepSeek V4.1 server: DSpark drafts (the checkpoint's mtp.0-2) for a greedy request decoding alone, verifying up to this many a round (0 off); output identical |
+| `DS_LIVE_REUSE` | bit-changing | deepseek | 0 | 0 | 0 | 0 | DeepSeek V4.1 server (ds-mac, 15 Dec; a count since copy drafts: only while at most this many requests are admitted, because with many agents the short resumed chunks cannot be packed): prefix reuse also from a cached sequence's live state (prompt + the reply it decoded) when that is a prefix of the... |
 | `DS_DSPARK_SEQS` | bit-changing | deepseek | 1 | 1 | 1 | 1 | DeepSeek V4.1 server with DS_DSPARK (ds-mac, 15 Dec): drafted rounds also when 2..this many greedy requests decode together and none prefills or waits: each drafts its own block and one verify step takes every request's anchor + drafts (all_rows items, decode-shaped, <= DS_ROWS rows in total, so eve... |
 | `DS_COPY_DRAFT` | bit-changing | deepseek | 0 | 0 | 0 | 0 | DeepSeek V4.1 server (ds-mac, 15 Dec): context-copy drafts beside DSpark: up to this many tokens that followed the longest recent earlier match (>= DS_COPY_MIN tokens) of the request's last tokens; a round takes them instead of DSpark's when there are more; verified the same way, so output identical... |
 | `DS_VERIFY_ROWS` | bit-changing | deepseek | 8 | 8 | 8 | 8 | DeepSeek V4.1 (ds-mac, 15 Dec): a verify item (DSpark / copy drafts, all_rows) of up to this many rows counts as decode-shaped, so its rows take the row kernels as decode rows do (prompt chunks keep DS_MID_DEC). Above 8 only with deeper copy drafts; bits per row must equal plain decode (served --ref... |
