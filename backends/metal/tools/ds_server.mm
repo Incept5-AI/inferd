@@ -166,6 +166,7 @@ int main(int argc, char** argv) {
     };
     const int live_max = knob::i(KN::DS_LIVE_REUSE);  // live resumes only while fewer requests than this are admitted
     const bool live_reuse = live_max > 0;
+    const int live_min = std::max(1, knob::i(KN::DS_LIVE_MIN));  // tokens a live resume must save over the snapshot
     int active = 0;  // admitted and not yet retired
     size_t live_hits = 0;
     size_t sp_mrounds = 0, sp_macc = 0, sp_mrows = 0, sp_msteps = 0;  // per request taking part in a drafted round of 2+
@@ -261,7 +262,7 @@ int main(int argc, char** argv) {
             if (sq.pos <= 0 || sq.pos >= (int)r->prompt.size() || (int)sq.hist.size() != sq.pos || sq.dec_stale ||
                 sq.cap < (int)r->prompt.size() + r->max_tokens + 8)
               continue;
-            if (it->snap->pos >= sq.pos) continue;  // nothing decoded beyond the snapshot
+            if (it->snap->pos + live_min > sq.pos) continue;  // too little decoded beyond the snapshot to pay (DS_LIVE_MIN)
             if (!std::equal(sq.hist.begin(), sq.hist.end(), r->prompt.begin())) continue;
             if (live == cache.end() || sq.pos > live->seq->pos) live = it;
           }

@@ -1,6 +1,6 @@
 # inferd knobs
 
-Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 594 knobs: 53 same-bits, 97 bit-changing, 245 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 81 experimental, 118 tooling.
+Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 595 knobs: 53 same-bits, 97 bit-changing, 246 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 81 experimental, 118 tooling.
 
 Values are those after the preset layer and before any model rule; `*` = the default has a model / machine / launch rule (see the doc). `--knobs` (or `INFERD_KNOBS=1`) prints the same table from a binary; `--print-config` prints the values a loaded server resolved.
 
@@ -124,7 +124,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `X1_PICK` | bit-changing | all | 0 | 0 | 0 | 0 | StepPipeline (refactor X1, stage 2): a greedy row without a grammar or logit processing takes its token from the GPU's pick ring (row_pick: the host argmax's rule, lowest index on ties) instead of a host argmax over the logits, and a lone decode row's token is fed from the previous step's pick on th... |
 | `X1_LOOK` | bit-changing | all | 0 | 0 | 0 | 0 | StepPipeline (refactor X1, stage 3; needs X1_PICK=1 and no drafter): while every running request decodes greedily with no grammar, logit processing or logprobs and nothing waits, step n+1 (tokens fed from step n's picks on the GPU) is recorded and submitted before step n's picks are read. Drains (wa... |
 
-## perf (256)
+## perf (257)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -153,6 +153,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `INK_SPEC_MIXED` | bit-changing? | inkling | 0 | 0 | 0 | 0 | ink_server: let drafts ride in steps that carry a prefill chunk. Read in tools/ink_server.mm |
 | `INK_SPEC_PRIOR` | bit-changing? | inkling | 1 | 1 | 1 | 1 | ink_server: a new request starts from the server-wide acceptance rate and probe interval; 0 = from 0.5 and 8. Read in tools/ink_server.mm |
 | `INK_SPEC_GPROBE` | bit-changing? | inkling | 1 | 1 | 1 | 1 | ink_server: one draft-probe cadence per server; 0 = per request. Read in tools/ink_server.mm |
+| `DS_LIVE_MIN` | bit-changing? | deepseek | 256 | 256 | 256 | 256 | DeepSeek V4.1 server, DS_LIVE_REUSE: a live resume only when it saves at least this many tokens over the prompt-end snapshot (a short reply re-prefills with the new turn in one packable chunk; a resume would leave an unpackable small one) |
 | `DS_COPY_POLICY` | bit-changing? | deepseek | 0 | 0 | 0 | 0 | DeepSeek V4.1 server, copy drafts: 1 = take them when their expected accepted tokens (from the request's copy acceptance EMA) beat DSpark's at its depth; 0 = when there are more of them |
 | `DS_COPY_DSPARK_P` | bit-changing? | deepseek | 0* | 0* | 0* | 0* | DeepSeek V4.1 server, DS_COPY_POLICY 1: DSpark's acceptance per draft assumed in the comparison [default: 0.65] |
 | `DS_COPY_P0` | bit-changing? | deepseek | 0* | 0* | 0* | 0* | DeepSeek V4.1 server, DS_COPY_POLICY 1: a request's starting copy acceptance per token (its first copy rounds are capped at the depth where p^d >= 0.3) [default: 0.7] |
