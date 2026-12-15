@@ -828,7 +828,7 @@ elif [[ ${1:-} == start ]]; then
     o_spill=off DRAFT=
     case $BR in
       ds)    RUNNING=${o_agents:-8} MAXCTX=${o_ctx:-135168} STEP=2048 BRNAME="DeepSeek V4.1 Flash" BRMIN=512
-             # DSpark drafts (the checkpoint's own mtp.0-2 head) by default when the checkpoint has it, for up to 8 greedy
+             # DSpark drafts (the checkpoint's own mtp.0-2 head) by default when the checkpoint has it, for up to 4 greedy
              # requests decoding together (ds-mac, 15 Dec: drafted replies equal plain ones, served --ref n = 1 / 4 / 8; quick64 x 16k:
              # 1 / 2 / 4 agents 95.5 / 109.2 / 125.4 tok/s against 45.9 / 64.6 / 94.0 plain, 8 agents 132.7 against 138.5, so 4);
              # --draft none, or DS_DSPARK=0 in the environment, decodes plainly
