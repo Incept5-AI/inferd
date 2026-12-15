@@ -19,6 +19,10 @@ if [ "${MODEL:-27b}" = fn ]; then
 elif [ "${MODEL:-27b}" = ds ]; then  # DeepSeek V4.1 Flash, EXL3 pack; DS_WORLD=2 DS_RANK=0 DS_ADDR=<rank0-ip>
   . ./ds_defaults.sh  # SNAP + DS_RELEASE: the 1214 pair when the 1214 pack is in the HF cache, else 1017
   export DS_META=${DS_META:-$(cd .. && pwd)/data/ds_meta.bin} MAX_CTX=${MAX_CTX:-32768}
+  # KV pool (0.7.7): 2 GiB unless set (KV_MB / KV_GB). Unset, the engine sized it for every live and snapshot slot at MAX_CTX
+  # (32 + 40 slots x 32k = 7.09 GiB a box), which left the first box ~3 GiB: the vision tower's CUDA context then failed with
+  # out of memory on some starts (r077b ds-tp2 vs1, 15 Dec). 2 GiB = 655k positions, the production setting.
+  [ -z "${KV_MB:-}" ] && export KV_GB=${KV_GB:-2}
   BIN=./build/ds_inferd; DRAFT=mtp; NAME=${NAME:-deepseek-v4.1-flash}  # spec=1: DSpark (mtp.*); rank 1 needs DS_MTP=1
 elif [ "${MODEL:-27b}" = q36 ]; then  # Qwen3.6-35B-A3B NVFP4; spec=1: its MTP head (DRAFT_BLOCK 4 = 3 drafts)
   SNAP=${SNAP:-$HOME/.cache/huggingface/hub/models--unsloth--Qwen3.6-35B-A3B-NVFP4/snapshots/739af1e7aac320af1682ed1e0cce369af4c5265d}

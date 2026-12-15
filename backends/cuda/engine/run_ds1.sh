@@ -6,6 +6,7 @@ cd "$(dirname "$0")"
 . ./ds_defaults.sh  # SNAP + DS_RELEASE: the 1214 pair when the 1214 pack is in the HF cache, else 1017
 ROOT=$(cd .. && pwd); LOGS=$ROOT/logs; RUN=$ROOT/run; mkdir -p $LOGS $RUN
 export DS_META=${DS_META:-$ROOT/data/ds_meta.bin} MAX_CTX=${MAX_CTX:-32768}
+[ -z "${KV_MB:-}" ] && export KV_GB=${KV_GB:-2}  # as run.sh (rank 1 takes rank 0's page count; kept equal for clarity)
 . ./ds_meta_ensure.sh "$DS_RELEASE" "$DS_META" "$ROOT" "$SNAP"  # first start: build data/ds_meta.bin (not shipped)
 DS_WORLD=2 DS_RANK=1 nohup ./build/ds_inferd "$SNAP" $RUN/ds1.sock - > $LOGS/ds1.log 2>&1 &
 echo $! > $RUN/ds1.pid
