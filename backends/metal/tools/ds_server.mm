@@ -398,7 +398,7 @@ int main(int argc, char** argv) {
             }
             if (any > 0) {
               ch_pos = -1;
-              std::vector<int> pk(n * (kq + 1) + 1);
+              std::vector<int> pk(65);  // every verified row of the step (<= 64 head rows; copy rounds may be deeper than kq)
               m.step(vi, nullptr, pk.data());
               sp_msteps++;
               std::vector<int> acc(n), t0s(n);
