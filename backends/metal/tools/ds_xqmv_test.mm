@@ -50,9 +50,10 @@ int main(int argc, char** argv) {
         for (int p = 0; p < np; p++) lhs.ptr<uint32_t>()[p] = p / sh.xdiv;
         BufRef y2 = g.alloc((size_t)np * N * 2), y3 = g.alloc((size_t)np * N * 2);
         BufRef y4 = g.alloc((size_t)np * N * 2), y5 = g.alloc((size_t)np * N * 2);
-        double t[8] = {};
-        BufRef y6 = g.alloc((size_t)np * N * 2), y7 = g.alloc((size_t)np * N * 2);
-        for (int v = 0; v < 8; v++) {
+        double t[11] = {};
+        BufRef y6 = g.alloc((size_t)np * N * 2), y7 = g.alloc((size_t)np * N * 2), y8 = g.alloc((size_t)np * N * 2),
+               y9 = g.alloc((size_t)np * N * 2), y10 = g.alloc((size_t)np * N * 2), y11 = g.alloc((size_t)np * N * 2);
+        for (int v = 0; v < 11; v++) {
           for (int rep = 0; rep < 2; rep++) {
             const int n = rep ? 20 : 1;
             id<MTLCommandBuffer> cb = [g.queue commandBuffer];
@@ -65,7 +66,10 @@ int main(int argc, char** argv) {
               else if (v == 4) { ds_xplan_run(e, ridx, plan, np); ds_xqmv2_run(e, x, W, W, plan, y5, y5, np, sh.xdiv); }
               else if (v == 5) { ds_xplan_run(e, ridx, plan, np, 2); ds_xqmv_run(e, x, W, plan, y6, np, sh.xdiv, 2); }
               else if (v == 6) { ds_xplan_run(e, ridx, plan, np, 4); ds_xqmv_run(e, x, W, plan, y7, np, sh.xdiv, 4); }
-              else ds_xplan_run(e, ridx, plan, np, mr);
+              else if (v == 7) ds_xplan_run(e, ridx, plan, np, mr);
+              else if (v == 8) { ds_xplan_run(e, ridx, plan, np, mr); ds_xqmv_run(e, x, W, plan, y8, np, sh.xdiv, mr, 1); }
+              else if (v == 9) { ds_xplan_run(e, ridx, plan, np, mr); ds_xqmv2_run(e, x, W, W, plan, y9, y10, np, sh.xdiv, mr, 1); }
+              else { ds_xplan_run(e, ridx, plan, np, 4); ds_xqmv_run(e, x, W, plan, y11, np, sh.xdiv, 4, 1); }
             }
             e.end(); [cb commit]; [cb waitUntilCompleted];
             if (rep) t[v] = (cb.GPUEndTime - cb.GPUStartTime) / n * 1e6;
@@ -75,11 +79,13 @@ int main(int argc, char** argv) {
         for (size_t i = 0; i < (size_t)np * N; i++)
           diff += (y0.ptr<uint16_t>()[i] != y1.ptr<uint16_t>()[i]) + (y0.ptr<uint16_t>()[i] != y2.ptr<uint16_t>()[i]) +
                   (y0.ptr<uint16_t>()[i] != y3.ptr<uint16_t>()[i]) + (y0.ptr<uint16_t>()[i] != y4.ptr<uint16_t>()[i]) +
-                  (y0.ptr<uint16_t>()[i] != y6.ptr<uint16_t>()[i]) + (y0.ptr<uint16_t>()[i] != y7.ptr<uint16_t>()[i]);
+                  (y0.ptr<uint16_t>()[i] != y6.ptr<uint16_t>()[i]) + (y0.ptr<uint16_t>()[i] != y7.ptr<uint16_t>()[i]) +
+                  (y0.ptr<uint16_t>()[i] != y8.ptr<uint16_t>()[i]) + (y0.ptr<uint16_t>()[i] != y9.ptr<uint16_t>()[i]) +
+                  (y0.ptr<uint16_t>()[i] != y10.ptr<uint16_t>()[i]) + (y0.ptr<uint16_t>()[i] != y11.ptr<uint16_t>()[i]);
         fails += diff != 0;
         printf("%s N %d K %d rows %d (%d pairs, %d experts): %zu outputs differ; gather %.1f us, xqmv m%d %.1f us (m8 %.1f), "
-               "xqmv2 (both halves) %.1f us (m8 %.1f); xqmv m2 %.1f, m4 %.1f; xplan alone %.1f us\n", diff ? "FAIL" : "ok  ", N, K, R, np,
-               uniq, diff, t[0], mr, t[1], t[3], t[2], t[4], t[5], t[6], t[7]);
+               "xqmv2 (both halves) %.1f us (m8 %.1f); xqmv m2 %.1f, m4 %.1f; xplan alone %.1f us; swapped grid: xqmv %.1f, xqmv2 %.1f, xqmv m4 %.1f\n",
+               diff ? "FAIL" : "ok  ", N, K, R, np, uniq, diff, t[0], mr, t[1], t[3], t[2], t[4], t[5], t[6], t[7], t[8], t[9], t[10]);
       }
     }
     printf("ds_xqmv_test: %d failures\n", fails);

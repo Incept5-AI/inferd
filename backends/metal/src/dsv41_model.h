@@ -481,24 +481,29 @@ inline void ds_xplan_run(Enc& e, const BufRef& ridx, const BufRef& plan, int np,
   e.k("ds_xplan").buf(0, ridx).buf(1, plan).args(2, np).args(3, np).args(4, mr);
   e.threads(MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
 }
+inline bool ds_xqmv_swap() { static const bool v = knob::i(KN::DS_XQMV_SWAP) > 0; return v; }
 inline void ds_xqmv_run(Enc& e, const BufRef& x, const MxExperts& W, const BufRef& plan, const BufRef& y, int np, int xdiv,
-                        int mr = kXMR) {
+                        int mr = kXMR, int sw = -1) {
   const bool fast = route::RoutePolicy::mx_qmv_fast(W.N, W.K, W.bits);
+  const bool swp = sw < 0 ? ds_xqmv_swap() : sw > 0;
   struct { int K, N, xdiv, maxg; long wstr, sstr; } a{W.K, W.N, xdiv, np, (long)W.N * W.K * W.bits / 32, (long)W.N * W.K / 32};
-  const std::string sfx = mr == kXMR ? "" : "_m" + std::to_string(mr);
+  const std::string sfx = std::string(mr == kXMR ? "" : "_m" + std::to_string(mr)) + (swp ? "_s" : "");
   e.k((std::string(fast ? "ds_xqmv_fast_mxfp4" : "ds_xqmv_mxfp4") + sfx).c_str()).buf(0, W.w).buf(1, W.s).buf(2, x).buf(3, plan).buf(4, y).args(5, a)
       .buf(6, W.w).buf(7, W.s).buf(8, y);
-  e.groups(MTLSizeMake(np, (W.N + 7) / 8, 1), MTLSizeMake(32, 2, 1));
+  if (swp) e.groups(MTLSizeMake((W.N + 7) / 8, np, 1), MTLSizeMake(32, 2, 1));
+  else e.groups(MTLSizeMake(np, (W.N + 7) / 8, 1), MTLSizeMake(32, 2, 1));
 }
 // gate and up (same shape, same x) in one launch
 inline void ds_xqmv2_run(Enc& e, const BufRef& x, const MxExperts& W, const MxExperts& W2, const BufRef& plan, const BufRef& y,
-                         const BufRef& y2, int np, int xdiv, int mr = kXMR) {
+                         const BufRef& y2, int np, int xdiv, int mr = kXMR, int sw = -1) {
   const bool fast = route::RoutePolicy::mx_qmv_fast(W.N, W.K, W.bits);
+  const bool swp = sw < 0 ? ds_xqmv_swap() : sw > 0;
   struct { int K, N, xdiv, maxg; long wstr, sstr; } a{W.K, W.N, xdiv, np, (long)W.N * W.K * W.bits / 32, (long)W.N * W.K / 32};
-  const std::string sfx = mr == kXMR ? "" : "_m" + std::to_string(mr);
+  const std::string sfx = std::string(mr == kXMR ? "" : "_m" + std::to_string(mr)) + (swp ? "_s" : "");
   e.k((std::string(fast ? "ds_xqmv2_fast_mxfp4" : "ds_xqmv2_mxfp4") + sfx).c_str()).buf(0, W.w).buf(1, W.s).buf(2, x).buf(3, plan).buf(4, y).args(5, a)
       .buf(6, W2.w).buf(7, W2.s).buf(8, y2);
-  e.groups(MTLSizeMake(np, 2 * ((W.N + 7) / 8), 1), MTLSizeMake(32, 2, 1));
+  if (swp) e.groups(MTLSizeMake(2 * ((W.N + 7) / 8), np, 1), MTLSizeMake(32, 2, 1));
+  else e.groups(MTLSizeMake(np, 2 * ((W.N + 7) / 8), 1), MTLSizeMake(32, 2, 1));
 }
 
 // YaRN RoPE "frequencies" (the per-pair divisor of the position) as mlx's YarnRoPE, dims = rope_dim.
