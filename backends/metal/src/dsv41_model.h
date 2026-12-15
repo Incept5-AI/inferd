@@ -880,11 +880,17 @@ struct Dsv41 {
   // compressed rows and index keys are cut to the kept groups; a ratio-2 source whose kept end is odd gets its pending
   // row back from the step's saved compressor inputs; Engram's token history is cut.
   void verify_keep(DsSeq& s, int p0, int keep) {
+    id<MTLCommandBuffer> cb = [g.queue commandBuffer];
+    Enc e(g, cb);
+    verify_keep_enc(e, s, p0, keep);
+    e.end();
+    commit(cb);
+  }
+  // verify_keep's work into the caller's encoder (ds-mac: several sequences' keeps in one command buffer)
+  void verify_keep_enc(Enc& e, DsSeq& s, int p0, int keep) {
     const int q = p0 + keep;
     s.pos = q;
     s.hist.resize(q);
-    id<MTLCommandBuffer> cb = [g.queue commandBuffer];
-    Enc e(g, cb);
     for (int l = 0; l < c.layers; l++) {
       if (!L[l].src) continue;
       s.G[l] = q / L[l].ratio;
@@ -894,8 +900,6 @@ struct Dsv41 {
         copy16(e, s.vk.at(l).at((size_t)(kVerifyMax + 1 + r) * D * 2), s.pend.at(l).at((size_t)D * 2), D);
       }
     }
-    e.end();
-    commit(cb);
   }
 
   // Snapshot / restore (prefix reuse for agents' follow-up turns).

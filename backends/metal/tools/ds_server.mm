@@ -102,6 +102,7 @@ int main(int argc, char** argv) {
     size_t sp_chained = 0, sp_early_bad = 0;
     const int dspark_seqs = dr ? knob::i(KN::DS_DSPARK_SEQS) : 1;  // drafted rounds of up to this many requests
     const int multi_k = knob::i(KN::DS_DSPARK_MULTI_K);
+    const bool batch_dr = knob::i(KN::DS_DSPARK_BATCH) > 0;  // one command buffer for the round's passes / keeps
     size_t sp_mrounds = 0, sp_macc = 0, sp_mrows = 0, sp_msteps = 0;  // per request taking part in a drafted round of 2+
     // a drafted round of 2+ requests must stay a decode-shaped step on the row kernels: each item <= DS_MID_DEC rows
     // (8; above it the step is not decode-shaped and the row cap drops to 8) and all items <= min(DS_ROWS, 32) rows
@@ -274,13 +275,25 @@ int main(int argc, char** argv) {
             std::vector<std::array<int, 8>> d(n);
             std::vector<Dsv41::Item> vi;
             int any = 0;
+            std::vector<DsSeq*> dsq;
+            std::vector<int> dan, dP, dix;
             for (int i = 0; i < n; i++) {
               Req& r = *running[i];
               DsSeq& s = *r.seq;
               anchor[i] = r.gen.back(); P[i] = s.pos;
               kk[i] = std::max(0, std::min(kq, r.max_tokens - (int)r.gen.size() - 1));
-              if (kk[i] > 0) dr->draft(s, anchor[i], P[i], d[i].data());
-              vi.push_back({&s, {anchor[i]}, true});
+              if (kk[i] > 0) {
+                if (batch_dr) { dsq.push_back(&s); dan.push_back(anchor[i]); dP.push_back(P[i]); dix.push_back(i); }
+                else dr->draft(s, anchor[i], P[i], d[i].data());
+              }
+            }
+            if (!dsq.empty()) {  // DS_DSPARK_BATCH: every request's pass in one command buffer (the same drafts)
+              std::vector<std::array<int, 8>> dout(dsq.size());
+              dr->draft_many(dsq.data(), dan.data(), dP.data(), reinterpret_cast<int(*)[8]>(dout.data()), (int)dsq.size());
+              for (size_t j = 0; j < dsq.size(); j++) d[dix[j]] = dout[j];
+            }
+            for (int i = 0; i < n; i++) {
+              vi.push_back({running[i]->seq.get(), {anchor[i]}, true});
               for (int j = 0; j < kk[i]; j++) vi.back().toks.push_back(d[i][j]);
               any += kk[i];
             }
@@ -289,12 +302,18 @@ int main(int argc, char** argv) {
               std::vector<int> pk(n * (kq + 1) + 1);
               m.step(vi, nullptr, pk.data());
               sp_msteps++;
+              std::vector<int> acc(n), t0s(n);
+              std::vector<DsSeq*> sqs(n);
               for (int i = 0, r0 = 0, t0 = 0; i < n; r0 += kk[i] + 1, t0 += m.rows_out[i], i++) {  // r0: pick rows; t0: tap rows
-                Req& r = *running[i];
                 int a = 0;
                 while (a < kk[i] && d[i][a] == pk[r0 + a]) a++;
-                m.verify_keep(*r.seq, P[i], a + 1);
-                dr->ingest(*r.seq, t0, P[i], a + 1);
+                acc[i] = a + 1; t0s[i] = t0; sqs[i] = running[i]->seq.get();
+                if (!batch_dr) { m.verify_keep(*sqs[i], P[i], a + 1); dr->ingest(*sqs[i], t0, P[i], a + 1); }
+              }
+              if (batch_dr) dr->keep_ingest_many(sqs.data(), t0s.data(), P.data(), acc.data(), n);
+              for (int i = 0, r0 = 0; i < n; r0 += kk[i] + 1, i++) {
+                Req& r = *running[i];
+                const int a = acc[i] - 1;
                 sp_mrounds++; sp_macc += a; sp_mrows += kk[i] + 1;
                 for (int j = 0; j <= a && !r.finished; j++) emit(r, j < a ? d[i][j] : pk[r0 + a]);
               }
