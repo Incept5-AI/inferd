@@ -27,6 +27,7 @@
 // The protocol fields (id, prompt, reply `gen`, sampling, stop ids in arrival order, stop_tok, cached) are
 // srv::Stream's (src/core/srv_proto.h, dialect srv::kDs: max_tokens 16 when the request has none).
 struct Req : srv::Stream {
+  double cp_p = 0.85;  // DS_COPY_POLICY: this request's copy-draft acceptance per token (EMA)
   bool bad = false;  // ended by an invalid pick (non-finite logits): its state is not reused
   int done_pref = 0;
   std::unique_ptr<DsSeq> seq;
@@ -112,6 +113,23 @@ int main(int argc, char** argv) {
     const int mid_rows = knob::i(KN::DS_MID_DEC) > 0 ? knob::i(KN::DS_MID_DEC) : 8;
     const int copy_max = std::min(knob::i(KN::DS_COPY_DRAFT), std::max(mid_rows, verify_rows) - 1), copy_min = std::max(1, knob::i(KN::DS_COPY_MIN));
     size_t cp_rounds = 0, cp_acc = 0, cp_drafted = 0;
+    // DS_COPY_POLICY 1: take the copy drafts when their expected accepted tokens (sum of p^i, p the request's copy
+    // acceptance EMA) beat DSpark's at depth k (DS_COPY_DSPARK_P per draft, the measured ~0.65); 0: when c > k
+    const int copy_policy = knob::i(KN::DS_COPY_POLICY);
+    const double dsp_p = knob::f(KN::DS_COPY_DSPARK_P, 0.65);
+    auto copy_pick = [&](const Req& r, int c, int k) -> bool {
+      if (c < 1) return false;
+      if (copy_policy <= 0) return c > k;
+      double ec = 0, t = 1;
+      for (int i = 0; i < c; i++) { t *= r.cp_p; ec += t; }
+      double ed = 0; t = 1;
+      for (int i = 0; i < k; i++) { t *= dsp_p; ed += t; }
+      return ec > ed;
+    };
+    auto copy_note = [&](Req& r, int a, int k) {
+      const double obs = a >= k ? 1.0 : (double)a / (a + 1);
+      r.cp_p = 0.7 * r.cp_p + 0.3 * obs;
+    };
     auto copy_propose = [&](const Req& r, int kmax, int* out) -> int {
       if (copy_max <= 0 || kmax <= 0) return 0;
       const int np = (int)r.prompt.size(), n = np + (int)r.gen.size();
@@ -255,7 +273,7 @@ int main(int argc, char** argv) {
             int d[16], pk[16];
             int dc[16];
             const int c = copy_propose(r, std::min(copy_max, r.max_tokens - (int)r.gen.size() - 1), dc);
-            const bool cp = c >= 1 && c > k;  // a copy round: its drafts instead of DSpark's
+            const bool cp = copy_pick(r, c, k);  // a copy round: its drafts instead of DSpark's
             int k = cp ? c : k0;
             if (cp) memcpy(d, dc, sizeof dc);
             else if (k > 0) {
@@ -278,7 +296,7 @@ int main(int argc, char** argv) {
             }
             m.verify_keep(s, P, a + 1);
             if (!chain) dr->ingest(s, 0, P, a + 1);
-            if (cp) { cp_rounds++; cp_acc += a; cp_drafted += k; }
+            if (cp) { cp_rounds++; cp_acc += a; cp_drafted += k; copy_note(r, a, k); }
             else {
               sp_rounds++; sp_acc += a; sp_hk[k]++;
               sp_depth.update(k, a, CFAbsoluteTimeGetCurrent() - ta);
@@ -323,7 +341,7 @@ int main(int argc, char** argv) {
               anchor[i] = r.gen.back(); P[i] = s.pos;
               kk[i] = std::max(0, std::min(kq, r.max_tokens - (int)r.gen.size() - 1));
               const int c = copy_propose(r, std::min({copy_max, std::max(multi_item, verify_rows) - 1, r.max_tokens - (int)r.gen.size() - 1}), d[i].data());
-              iscp[i] = c >= 1 && c > kk[i];
+              iscp[i] = copy_pick(r, c, kk[i]);
               if (iscp[i]) kk[i] = c;
               else if (kk[i] > 0) {
                 if (batch_dr) { dsq.push_back(&s); dan.push_back(anchor[i]); dP.push_back(P[i]); dix.push_back(i); }
@@ -368,7 +386,7 @@ int main(int argc, char** argv) {
                 Req& r = *running[i];
                 const int a = acc[i] - 1;
                 sp_mrounds++; sp_macc += a; sp_mrows += kk[i] + 1;
-                if (iscp[i]) { cp_rounds++; cp_acc += a; cp_drafted += kk[i]; }
+                if (iscp[i]) { cp_rounds++; cp_acc += a; cp_drafted += kk[i]; copy_note(r, a, kk[i]); }
                 for (int j = 0; j <= a && !r.finished; j++) emit(r, j < a ? d[i][j] : pk[r0 + a]);
               }
               return;
