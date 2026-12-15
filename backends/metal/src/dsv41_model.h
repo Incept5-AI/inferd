@@ -1875,7 +1875,8 @@ struct Dsv41 {
           };
           const bool mx4 = !y.xw1 && y.w1.mx4() && y.w3.mx4() && y.w2.mx4();  // MXFP4-only kernels below (affine experts: generic)
           if (y.xw1) {  // EXL3 pack (models/dsv41/exl3.h): Hadamard in, trellis GEMM, Hadamard out, per tile of rows
-            if (R <= gather_rows) {  // decode: one tile per (row, expert) pair, outputs in (row, slot) order
+            static const int x3_sort_rows = knob::i(KN::DS_X3_SORT_ROWS);
+            if (R <= gather_rows && R < x3_sort_rows) {  // decode: one tile per (row, expert) pair, outputs in (row, slot) order
               e.k("x3_pair_tiles").buf(0, ridx).buf(1, x3s.tiles).buf(2, x3s.tcount).args(3, RK);
               e.threads(MTLSizeMake(RK, 1, 1), MTLSizeMake(64, 1, 1));
               x3_run(e, x3s, y.xw1, xe, H, rowof, x3s.xa, g1, I, RK);
@@ -1890,7 +1891,7 @@ struct Dsv41 {
               struct { int K, div; } gta{H, K};
               e.k("moe_gather").buf(0, xe).buf(1, perm).buf(2, xs).args(3, gta);
               e.threads(MTLSizeMake(H, RK, 1), MTLSizeMake(256, 1, 1));
-              const int bm = 64, mt = (RK + bm - 1) / bm + std::min(E_, RK);  // x3_mm64: each expert decoded once per 64 rows
+              const int bm = R <= gather_rows ? 8 : 64, mt = (RK + bm - 1) / bm + std::min(E_, RK);  // x3_mm64: each expert decoded once per 64 rows
               struct { int E, M, BM, max_tiles; } ta{E_, RK, bm, mt};
               e.k("ds_a8_tiles").buf(0, offs).buf(1, x3s.tiles).buf(2, x3s.tcount).args(3, ta);
               e.threads(MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
