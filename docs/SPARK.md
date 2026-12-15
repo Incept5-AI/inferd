@@ -150,6 +150,15 @@ MODEL=q4n Q4_DENSE8=1 LM8=1 HC8=1 STATE=bf16 KV8=1 KV_GB=22 MAX_SEQS=64 SNAPSHOT
   same with or without drafts. `DS_SNAP_DIR=<dir>` keeps prompt snapshots (packs, long system prompts) on disk, so they
   survive a restart (`DISK_SNAP_GB` caps it); `engine/tools/ds_memguard.sh` stops the servers on a box whose free
   memory falls below `FLOOR_GIB` (8) instead of letting it hang.
+  **Many agents (0.7.7):** `MAX_SEQS` is how many conversations decode at once, and every conversation needs a snapshot
+  slot to resume from, or its next turn re-prefills its whole context. Set `SNAPSHOTS` to at least the number of agents
+  plus a few, and size the KV pool for all of their contexts: a page holds 256 positions of every KV-source layer
+  (800 KiB, about 3,200 bytes a position, held on both boxes), so an agent at 16-18k tokens takes ~70 pages. `KV_MB`
+  sets the pool in MiB (finer than `KV_GB`). Measured on two Sparks with quick64 (16k contexts, 3 rounds, answers
+  checked): 16 live + 16 snapshots served 32 agents at 38 tok/s (half of them re-prefilled every turn); 32 + 40 with
+  `KV_GB=2` served 32 agents at 257-267 tok/s with the first box at ~5.5 GiB MemAvailable (vision on); 64 + 68 with
+  `KV_GB=4` served 64 agents at 316 tok/s, but only with the vision tower off (it costs the first box ~1.8 GiB). The
+  first requests after a start take another ~1.5 GiB on each box: judge free memory under load, not at start.
 
 Both two-box modes use NCCL over the QSFP link. Set `NCCL_SOCKET_IFNAME` to the QSFP interface (e.g. `enp1s0f1np1`;
 `ip -br link` lists the interfaces, `ibdev2netdev` maps RoCE devices to them). If the box has two fabric ports, also pin
@@ -242,6 +251,9 @@ same way.
 | `HC8_ROWS` | 256 | with `HC8=1`: steps of up to this many rows run the fp8 hyper-connection kernel in pieces of at most 128 rows, with no dequantising; not byte-identical above 128 rows (KL at the noise floor). `128` sends every step over 128 rows to `HC8_KEEP`'s copy, as 0.6.4 does |
 | `SKINNY_SUB` | 1 | the hyper-connection up projection adds its two K splits inside the block instead of through an fp32 partial buffer and a reduce kernel (byte-identical, about 5 ms off a 64-agent step); `0` = the two-kernel path |
 | `DRAFT_DEEP_N`, `DRAFT_WIDE_DEPTH` | 8, 2 (Qwen4; 4 for the other MTP models) | above `DRAFT_DEEP_N` decoders each sequence drafts at most `DRAFT_WIDE_DEPTH` tokens; up to it the draft chain adapts to its acceptance |
+| `KV_MB` | unset | DeepSeek: the KV pool in MiB (overrides `KV_GB`; for sizing many agents against free memory) |
+| `DS_KV8` | 0 | DeepSeek, opt-in (not part of exact): the compressed KV rows as FP8 with one scale a row, 0.62x the pool bytes a position (64 agents x 16k in ~2.3 GiB a box instead of ~3.7); index keys stay bf16. Both boxes must set it alike. KL against exact on 1,024 positions a document: see CHANGELOG |
+| `DS_MTP_PURE` | 1 | DeepSeek drafting: price draft depth from decode-only steps (steps carrying a prefill chunk are not timed); `0` = the 0.7.6 timing |
 | `SNAP_PAGE_EVICT` | 0 | experimental: when the KV pool runs out of pages, evict the snapshot that frees the most pages instead of the least recently used one |
 | `DRAFT_DF2` | unset | experimental, Inkling 2 Mini: a folder holding the `incoai/Inkling-2-Mini-DFlash2` draft model; drafting (`run.sh <port> 1`) then uses it instead of the checkpoint's own head. Needs `DRAFT_BLOCK=8`; `DF2_VMAP=<spark>/data/ink_dvocab.txt` gives it the 49k draft vocabulary (`DF2_VOCAB`), `DF2_GRAPH=0` turns its CUDA graph off. Building from source only: the tarball does not carry the vocabulary file |
 | `INK_ATTN_V2`, `INK_GATE_TILE`, `INK_SWQ`, `GEMM_SWZ` | 0 | experimental prefill kernels for Inkling 2 Mini (`GEMM_SWZ`: the bf16 GEMM tile order for every model). Written to give the same bits as the defaults; not part of the release gate yet |
