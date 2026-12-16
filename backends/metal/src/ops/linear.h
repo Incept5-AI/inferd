@@ -391,7 +391,8 @@ struct LinearOps : route::RoutePolicy {
   // WxA16 (kernels/linear/wxa16.metal): bf16 activations x unflipped 4/8-bit weights on matmul2d, 16-row tiles, fp32
   // accumulation and an fma epilogue; a row's bits do not depend on the other rows or on M (the split depends on the
   // weight shape only). WXA16_MIN..WXA16_MAX rows on NAX GPUs; WXA16_MIN = 1 also takes the decode row.
-  const int wx_min = knob::i(KN::WXA16_MIN), wx_max = knob::i(KN::WXA16_MAX);
+  int wx_min = knob::i(KN::WXA16_MIN);  // the model may set its context default (Qwen35::knobs: Qwen4 on 16..39-core NAX GPUs)
+  const int wx_max = knob::i(KN::WXA16_MAX);
   const int wx_tn = knob::i(KN::WXA16_TN), wx_nsg = knob::i(KN::WXA16_NSG), wx_split = knob::i(KN::WXA16_SPLIT);
   BufRef wx_xs;  // float [16, K/64] group sums of the activations
   const int wxp_min = knob::i(KN::WXA16P_MIN), wxp_tm = knob::i(KN::WXA16P_TM), wxp_nsg = knob::i(KN::WXA16P_NSG);

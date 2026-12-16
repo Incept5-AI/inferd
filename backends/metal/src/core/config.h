@@ -308,7 +308,7 @@ constexpr double kBig = 1e18;
   X(QMM_BM128, Perf, None, Int, 0, "", 0, 2, "NAX qmm (4-/8-bit, mlx_qmm_b*) with 128-row tiles for steps of >= QMM_BM128_MIN rows: 1 = 8 simdgroups of the 64-row tile's 32 x 32 sub-tile (256 threads), 2 = 4 simdgroups of 64 x 32. One dequantized weight tile serves twice the rows; each output keeps the 64-row tile's fragments and K order (same bits expected; byte legs decide). 0 = the 64-row tile (gap-prefill, 12 Dec: opt-in until measured)") \
   X(QMM_BM128_MIN, Perf, None, Int, 1024, "", 64, 1 << 20, "QMM_BM128: the fewest rows a step needs for the 128-row tile") \
   X(QMM_BM16, Perf, None, Flag, 1, "", 0, 1, "NAX qmm / split-K with a 16-row tile (2 simdgroups) for M <= 16: the 32-row tile's second half only multiplied padding; same per-simdgroup work, same bits") \
-  X(WXA16_MIN, Perf, None, Atoi, 0, "0 (opt-in until gated)", 0, 16, "rows from which bf16-activation GEMMs on the neural accelerators (wxa16) take 4/8-bit linears on NAX GPUs (exact: fp32 accumulation, no weight copy); 1 = the decode row too, so verify rows get the decode row's bits; 0 off") \
+  X(WXA16_MIN, Perf, None, Atoi, 0, "3 for Qwen4-35B-A3B on 16..39-core NAX GPUs (the M5 Pro: 8-row step -3%, D10 pass; q4-kern K9), else 0", 0, 16, "rows from which bf16-activation GEMMs on the neural accelerators (wxa16) take 4/8-bit linears on NAX GPUs (exact: fp32 accumulation, no weight copy); 1 = the decode row too, so verify rows get the decode row's bits; 0 off") \
   X(WXA16_MAX, Perf, None, Atoi, 16, "", 0, 16, "most rows wxa16 takes (its tile is 16 rows)") \
   X(WXA16_TN, Perf, None, Atoi, 128, "", 32, 256, "wxa16 column tile (32/64/128/256)") \
   X(WXA16_NSG, Perf, None, Atoi, 4, "", 1, 4, "wxa16 simdgroups per tile") \

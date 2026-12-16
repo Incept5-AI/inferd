@@ -13,6 +13,13 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 
 ## [Unreleased]
 
+### Changed
+- Qwen4-35B-A3B on 16..39-core GPUs with neural accelerators (the 20-core M5 Pro): speculative verify steps of 3..16
+  rows run their 4- / 8-bit linears on the tensor units (wxa16: bf16 activations x the stored codes, fp32 accumulation;
+  `WXA16_MIN` defaults to 3 there). Exact class, other bits: many-position KL against bf16 passes in bf16 and 8-bit KV.
+  An 8-row verify step is 3% faster (33.6 -> 32.5 ms on UD-Q4_K_M) and single-user decode 1-3%. The 12-core Mac mini M6
+  and 40+ core GPUs keep MLX's quantized matmul (slower there or not measured). `WXA16_MIN=0` restores 0.7.8's route.
+
 ### Fixed
 - `run.sh`, Qwen4-35B-A3B: the drafter's memory guard counts an agent's context as `--agent-context` + 2,560 tokens
   but never more than `--context`, the longest context the server takes. A start such as `--agents 4 --context 8192`

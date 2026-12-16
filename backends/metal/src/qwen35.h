@@ -137,6 +137,10 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     // MOE_FOLD >= the step's rows, and a bf16 router). Not 16: the general path sorts from MOE_SORT_MIN routed rows.
     moe_v2 = knob::i(KN::MOE_V2, q4w ? 8 : cfg.qwen4 ? 4 : 8);
     moe2_e8 = knob::i(KN::MOE2_E8, q4v ? 1 : 0);
+    // q4-kern K8 / K9 (16 Dec): Qwen4-35B-A3B's verify steps of 3..16 rows on wxa16 (bf16 x stored codes on matmul2d,
+    // fp32) on 16..39-core NAX GPUs: the 20-core M5 Pro's 8-row step 33.6 -> 32.5 ms (UD-Q4_K_M); D10 passes in bf16 and
+    // KV8. Not on the 12-core M6 (R 8: 48.7 -> 49.1, R 4: 35.8 -> 37.9) nor, unmeasured, on 40+ cores.
+    lin.wx_min = knob::i(KN::WXA16_MIN, q4v && g.nax && g.cores >= 16 && g.cores < 40 ? 3 : 0);
     // PR #44 (#35, opt-in): the per-row bf16 router (moe_router16r) on steps of 2 .. MOE_ROUTER_ROWS rows
     moe_router_rows = knob::i(KN::MOE_ROUTER_ROWS);
     // ROW_INV (28 Nov): auto under `exact` on the Qwen MoE targets of this path (not Flash-Next, Gemma)
