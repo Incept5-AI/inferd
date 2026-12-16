@@ -51,10 +51,14 @@ inline void mx_gemm(Gpu& g, Enc& e, const BufRef& A, const MxLinear& W, const Bu
 }
 
 // Stacked MX-quantized experts [E, N, K] (oMLX: prefix.weight U32 [E, N, K * bits / 32], prefix.scales U8 [E, N, K / 32]).
+// affine (ds-256): MLX affine experts of low-bit MLX checkpoints: weight U32 [E, N, K * bits / 32], bf16 scales and
+// biases [E, N, K / gs], bits 2 / 3 / 4 / 8, gs 64 / 128 (kernels/moe/ds_affine*.metal). Every MXFP4-only path checks mx4().
 struct MxExperts {
-  BufRef w, s;
-  int E = 0, N = 0, K = 0, bits = 4;
-  const char* mode() const { return bits == 8 ? "mxfp8" : "mxfp4"; }
+  BufRef w, s, b;
+  int E = 0, N = 0, K = 0, bits = 4, gs = 32;
+  bool affine = false;
+  const char* mode() const { return affine ? "affine" : bits == 8 ? "mxfp8" : "mxfp4"; }
+  bool mx4() const { return !affine && bits == 4; }
 };
 
 inline MxExperts load_mx_experts(Gpu& g, const Checkpoint& ck, const std::string& p, int bits) {
@@ -75,9 +79,51 @@ inline MxExperts load_mx_experts(Gpu& g, const Checkpoint& ck, const std::string
   return m;
 }
 
+// Stacked experts of input width K: MX (prefix.weight + U8 scales, `mx_bits`) as before, or MLX affine when the
+// checkpoint has prefix.biases (bits and group size from the shapes; K is the model's, so neither is guessed).
+inline MxExperts load_ds_experts(Gpu& g, const Checkpoint& ck, const std::string& p, int K, int mx_bits) {
+  if (!ck.has(p + ".biases")) return load_mx_experts(g, ck, p, mx_bits);
+  MxExperts m;
+  const TensorInfo& w = ck.info(p + ".weight");
+  const TensorInfo& s = ck.info(p + ".scales");
+  const TensorInfo& b = ck.info(p + ".biases");
+  if (w.dtype != "U32" || s.dtype != "BF16" || b.dtype != "BF16" || w.shape.size() != 3 || s.shape != b.shape || s.shape.size() != 3)
+    ck.reject(p + ".weight", "expected affine experts (U32 weight, BF16 scales and biases, 3-D)");
+  m.affine = true;
+  m.E = (int)w.shape[0]; m.N = (int)w.shape[1]; m.K = K;
+  if (w.shape[2] * 32 % K || s.shape[2] == 0 || K % s.shape[2]) ck.reject(p + ".weight", "shapes do not match K " + std::to_string(K));
+  m.bits = (int)(w.shape[2] * 32 / K);
+  m.gs = (int)(K / s.shape[2]);
+  if ((m.bits != 2 && m.bits != 3 && m.bits != 4 && m.bits != 8) || (m.gs != 64 && m.gs != 128))
+    ck.reject(p + ".weight", "affine experts need 2 / 3 / 4 / 8 bits and group 64 or 128 (have " + std::to_string(m.bits) +
+              " bits, group " + std::to_string(m.gs) + ")");
+  if (s.shape[0] != m.E || s.shape[1] != m.N) ck.reject(p + ".scales", "scales do not match");
+  m.w = g.alloc(w.nbytes); m.s = g.alloc(s.nbytes); m.b = g.alloc(b.nbytes);
+  ck.read_into(w, m.w.ptr<char>(), w.nbytes);
+  ck.read_into(s, m.s.ptr<char>(), s.nbytes);
+  ck.read_into(b, m.b.ptr<char>(), b.nbytes);
+  return m;
+}
+
 // C [R, N] = rows of A [R, K] sorted by expert, each times its expert's W^T; offs[e] = the first row of expert e
 // (kernels/moe/moe.metal moe_sort). MLX's fp_gather_qmm_rhs_nax (rows per tile bm 32 or 64).
 inline void mx_gqmm(Gpu& g, Enc& e, const BufRef& A, const MxExperts& W, const BufRef& offs, const BufRef& C, int R) {
+  if (W.affine) {  // MLX's affine gathered qmm (kernels/moe/ds_affine*.metal); never flipped (constant 40)
+    char name[64];
+    if (!g.nax) {
+      snprintf(name, sizeof name, "ds_agqmm_sg_b%d_g%d", W.bits, W.gs);
+      e.k(g.pso_fc(name, {{40, false}, {201, W.N % 32 == 0}, {202, W.K % 32 == 0}}))
+          .buf(0, A).buf(1, W.w).buf(2, W.s).buf(3, W.b).buf(4, offs).buf(5, C).args(6, R).args(7, W.N).args(8, W.K).args(9, W.E);
+      e.groups(MTLSizeMake((W.N + 31) / 32, (R + 15) / 16 + std::min(W.E, R), 1), MTLSizeMake(64, 1, 1));
+      return;
+    }
+    const int bm = R / std::max(W.E, 1) >= 16 ? 64 : 16;
+    snprintf(name, sizeof name, "ds_agqmm_b%d_g%d_bm%d", W.bits, W.gs, bm);
+    e.k(g.pso_fc(name, {{40, false}, {200, false}, {201, W.N % 64 == 0}, {202, W.K % 64 == 0}}))
+        .buf(0, A).buf(1, W.w).buf(2, W.s).buf(3, W.b).buf(4, offs).buf(5, C).args(6, R).args(7, W.N).args(8, W.K).args(9, W.E);
+    e.groups(MTLSizeMake((W.N + 63) / 64, (R + bm - 1) / bm + std::min(W.E, R), 1), MTLSizeMake(bm == 64 ? 128 : 64, 1, 1));
+    return;
+  }
   if (!g.nax) {  // M1-M4: the NAX gathered qmm is wrong there (src/ops/gather.h); MLX's non-NAX fp_gather_qmm_rhs
     char name[160];
     snprintf(name, sizeof name, "%s_gather_qmm_rhs_nt_bfloat16_t_gs_32_b_%d_bm_16_bn_32_bk_32_wm_1_wn_2", W.mode(), W.bits);

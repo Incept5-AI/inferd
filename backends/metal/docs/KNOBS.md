@@ -1,6 +1,6 @@
 # inferd knobs
 
-Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 597 knobs: 53 same-bits, 99 bit-changing, 246 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 81 experimental, 118 tooling.
+Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 601 knobs: 53 same-bits, 101 bit-changing, 248 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 81 experimental, 118 tooling.
 
 Values are those after the preset layer and before any model rule; `*` = the default has a model / machine / launch rule (see the doc). `--knobs` (or `INFERD_KNOBS=1`) prints the same table from a binary; `--print-config` prints the values a loaded server resolved.
 
@@ -22,7 +22,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `FN_ATTN_P16` | 0 | 0 | 1 | 0 | bit-changing | flash-next | Flash-Next attn_fn (decode / verify rows, QSA tiles): bf16 P instead of the hi/lo split (PPrec HiLo, the exact default since 22 Nov); on in `legacy` |
 | `FN_ROUTER_BF16` | 0 | 0 | 1 | 0 | bit-changing | flash-next | Flash-Next prefill (>= FN_ROUTER_GEMM rows): bf16 router logits (the bf16 GEMM) instead of fp32 (split-K GEMM, fp32 out, as decode); on in `legacy` |
 
-## correctness (99)
+## correctness (101)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -119,6 +119,8 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `ROW_CLASS` | bit-changing | all | 0* | 0* | 0* | 0* | Qwen scheduler row classes (IDEAS #76, as DS_CLASS / G5_ROWCLASS): while sequences decode and prompts prefill, steps alternate between every decode / verify row and ONE prompt's chunk, cut as when the request is alone (the alone budget; MID_SNAP as alone), so with ROW_INV a reply does not depend on ... |
 | `DF_TAP` | bit-changing | all | 3 | 3 | 3 | 3 | Qwen4 target (hyper-connection streams) feeding a DFlash2 drafter: the 2,048-wide tap after target layer i. 3 (default) the next layer's attention read (RadixArk's Qwen4 DFlash2: 5.18 tokens per cycle on the M5 Pro, where 0 the mean of the streams gave 2.69, 1 their sum, 2 stream 0 2.19, 4 the final... |
 | `ATTN_HILO` | bit-changing | all | 0 | 0 | 0 | 0 | bf16-KV verify / chunk attention (attn_mpp, attn_shared): 1 = P as bf16 hi + lo (two P V matmuls), 3 = also q as hi + lo (two S matmuls); IDEAS #13/#35, opt-in until measured |
+| `DS_X3_EXPERTS` | bit-changing | deepseek | - | - | - | - | DeepSeek: the routed experts from the EXL3 pack in this directory (e.g. Mia-AiLab's 1214 pack), every other tensor from the model folder (e.g. the oQ4e: the release's own spine); with DS_ENGRAM_FP8 this is the form the pack's KL panel measured (ds-256) |
+| `DS_ENGRAM_FP8` | bit-changing | deepseek | - | - | - | - | DeepSeek: Engram rows from the release's FP8 tables in this directory (its safetensors with layers.N.engram.embed.weight F8_E4M3 and .scale F8_E8M0, e.g. the release's shards 47 / 48) instead of the checkpoint's 4-bit tables: the release's own values (E4M3 x 2^e is exact in bf16), 2 reads a row inst... |
 | `LMQA_PF_MIN` | bit-changing | deepseek | 1073741824 | 1073741824 | 1073741824 | 1073741824 | LatentMqaDecode: rows from which LMQA_PF_C / LMQA_PF_NAX / LMQA_PF_HG apply (test arms; default off) |
 | `LMQA_PF_C` | bit-changing | deepseek | 0 | 0 | 0 | 0 | LatentMqaDecode: key chunk of prefill-sized steps (0 = the shape's chunk) |
 | `LMQA_PF_NAX` | bit-changing | deepseek | 0 | 0 | 0 | 0 | LatentMqaDecode: the NAX path on prefill-sized steps |
@@ -126,7 +128,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `X1_PICK` | bit-changing | all | 0 | 0 | 0 | 0 | StepPipeline (refactor X1, stage 2): a greedy row without a grammar or logit processing takes its token from the GPU's pick ring (row_pick: the host argmax's rule, lowest index on ties) instead of a host argmax over the logits, and a lone decode row's token is fed from the previous step's pick on th... |
 | `X1_LOOK` | bit-changing | all | 0 | 0 | 0 | 0 | StepPipeline (refactor X1, stage 3; needs X1_PICK=1 and no drafter): while every running request decodes greedily with no grammar, logit processing or logprobs and nothing waits, step n+1 (tokens fed from step n's picks on the GPU) is recorded and submitted before step n's picks are read. Drains (wa... |
 
-## perf (257)
+## perf (259)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -375,6 +377,8 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `DS_ENGRAM_ASYNC` | same-bits | deepseek | 1 | 1 | 1 | 1 | DeepSeek Engram (default since 22 Nov, eg1: bit-identical, 16k prose decode 40.3 -> 42.3 tok/s): a decode / verify step's row reads run in the background, each Engram layer (1, 14) waiting for its rows just before it is encoded (the same rows: same bits) |
 | `DS_ENGRAM_MMAP` | same-bits | deepseek | 0 | 0 | 0 | 0 | DeepSeek Engram rows by memcpy from a mapping instead of pread |
 | `DS_ENGRAM_RESIDENT` | same-bits | deepseek | 0 | 0 | 0 | 0 | DeepSeek Engram tables held in host memory |
+| `DS_X3_NAX` | bit-changing? | deepseek | 1 | 1 | 1 | 1 | DeepSeek EXL3 experts: prefill tiles on the neural accelerators (matmul2d, x3_mm64n) on NAX GPUs; 0 = 8x8 simdgroup matrices (x3_mm64) |
+| `DS_X3_SORT_ROWS` | bit-changing? | deepseek | 8 | 8 | 8 | 8 | DeepSeek EXL3 experts: decode-sized steps of at least this many rows group their (row, expert) pairs by expert (8-row tiles: an expert's tiles decoded once for all its rows) instead of one tile per pair. Default 8 (ds-256 bench, M5 Ultra, GPU ms a projection: 48 pairs 1.19 -> 0.75, 96 1.33 -> 1.26, ... |
 | `DS_NO_PREFETCH` | same-bits | deepseek | 0 | 0 | 0 | 0 | DeepSeek server: no Engram prefetch of the next chunk |
 | `LMQA_PF_HG` | bit-changing? | deepseek | 0 | 0 | 0 | 0 | LatentMqaDecode: head group of prefill-sized steps (0 = the route's) |
 | `SNAP_KEEP_GAP` | same-bits | all | 0 | 0 | 0 | 0 | (opt-in: 64 cost follow-up rows on the 27B, fn-decode §32) when a turn ends within this many tokens after its chain's deepest snapshot, keep the newest shallower snapshot at least this far before the end out of redundant eviction: a follow-up whose re-rendered reply leaves the chain near its end (Q... |

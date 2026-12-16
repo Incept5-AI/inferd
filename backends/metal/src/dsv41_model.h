@@ -23,6 +23,7 @@
 #include <memory>
 #include <vector>
 #include <dispatch/dispatch.h>
+#include <dirent.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <unistd.h>
@@ -33,7 +34,9 @@
 #include "ops/ogq.h"
 #include "dsv41.h"
 #include "core/config.h"
+#include "core/json.h"
 #include "ops/lmqa_decode.h"
+#include "models/dsv41/exl3.h"
 
 struct DsLin {
   MxLinear mx;
@@ -44,7 +47,17 @@ struct DsLin {
 };
 inline DsLin ds_load_lin(Gpu& g, const Checkpoint& ck, const std::string& p) {
   DsLin l;
+  if (ck.has(p + ".trellis")) {  // EXL3 pack (models/dsv41/exl3.h): folded to bf16 at load
+    l.bf = x3_fold(g, ck, p, l.K, l.N);
+    return l;
+  }
   const TensorInfo& w = ck.info(p + ".weight");
+  if (w.dtype == "F16") {  // EXL3 packs keep small linears as F16 (BF16 / FP8 values in the release: exact in BF16)
+    if (w.shape.size() != 2) ck.reject(p + ".weight", "expected a 2-D F16 linear");
+    l.bf = x3_load_f16_as(g, ck, p + ".weight", "BF16");
+    l.N = (int)w.shape[0]; l.K = (int)w.shape[1];
+    return l;
+  }
   if (w.dtype == "U32") {
     if (ck.has(p + ".biases")) ck.reject(p + ".weight", "affine-quantized linears are not supported here");
     const TensorInfo& s = ck.info(p + ".scales");
@@ -451,6 +464,18 @@ inline void mx_gather_qmv(Gpu& g, Enc& e, const BufRef& x, int ldx, const MxExpe
     return;
   }
   // qmv_fast's rule (route.h, as mx_gemm): the down projection (K 2304) is not a multiple of its K step.
+  if (W.affine) {  // MLX affine experts (kernels/moe/ds_affine.metal): MLX's own qmv_fast rule, biases in buffer 2
+    const bool af = W.N % 8 == 0 && W.K % 512 == 0;
+    snprintf(name, sizeof name, "affine_gather_qmv%s_bfloat16_t_gs_%d_b_%d", af ? "_fast" : "", W.gs, W.bits);
+    const int K = W.K, N = W.N, one = 1;
+    const int xshape[3] = {B, 1, K}, wshape[3] = {W.E, N, K}, bshape[1] = {B};
+    const int64_t xstr[1] = {ldx}, wstr[1] = {(int64_t)N * K * W.bits / 32}, sstr[1] = {(int64_t)N * K / W.gs}, lstr[1] = {1}, rstr[1] = {1};
+    e.k(g.pso_fc(name, {{40, false}})).buf(0, W.w).buf(1, W.s).buf(2, W.b).buf(3, x).buf(4, lhs).buf(5, rhs).buf(6, y)
+        .args(7, K).args(8, N).args(9, one).args(10, xshape).args(11, xstr).args(12, one).args(13, wshape).args(14, wstr)
+        .args(15, sstr).args(16, sstr).args(17, one).args(18, bshape).args(19, lstr).args(20, rstr);
+    e.groups(MTLSizeMake(1, (N + 7) / 8, B), MTLSizeMake(32, 2, 1));
+    return;
+  }
   snprintf(name, sizeof name, "%s_gather_qmv%s_bfloat16_t_gs_32_b_%d", W.mode(), fast ? "_fast" : "", W.bits);
   const int K = W.K, N = W.N, one = 1;
   const int xshape[3] = {B, 1, K}, wshape[3] = {W.E, N, K}, bshape[1] = {B};
@@ -589,7 +614,14 @@ struct Dsv41 {
     BufRef hcA[3], hcF[3], anw, qnw, kvnw, fnw, sinks, woa, cnw, iknw, gw, gb, egqw, egkw, freqs;
     BufRef gbvl;  // mm: ffn.gate.bias_vl, the selection bias of image-span rows (empty: the checkpoint has none)
     MxExperts w1, w2, w3;
+    X3Experts xw1, xw2, xw3;  // EXL3 packs: the routed experts (w1..w3 then hold only E)
     const TensorInfo *egw = nullptr, *egs = nullptr, *egb = nullptr;
+    // Engram table tensors as read: egn tensors, each egrb[k] bytes a row from file offset egoff[k] (4-bit: packed
+    // weight W / 2, bf16 scales W / 16, bf16 biases W / 16; DS_ENGRAM_FP8: E4M3 weight W, E8M0 scale W / 32).
+    bool egfp8 = false;
+    int egn = 3;
+    uint64_t egoff[3] = {0, 0, 0};
+    size_t egrb[3] = {0, 0, 0};
     int egfd[3] = {-1, -1, -1};
     const char* egmap[3] = {nullptr, nullptr, nullptr};
     char* egres[3] = {nullptr, nullptr, nullptr};  // DS_ENGRAM_RESIDENT=1: the three table tensors in host memory  // the three table tensors, mapped read-only (DS_ENGRAM_PREAD=1: pread)
@@ -634,6 +666,35 @@ struct Dsv41 {
   size_t arena_cap = 0, arena_off = 0;
 
   Dsv41(Gpu& g_, Checkpoint& ck_) : g(g_), ck(ck_) {}
+  X3Scratch x3s;          // EXL3 packs: routed-expert scratch (xh, fp32 partials, tile list)
+  std::unique_ptr<Checkpoint> x3ck;  // DS_X3_EXPERTS: the EXL3 pack the routed experts come from
+  const Checkpoint& x3_experts_ck() {
+    const char* d = knob::raw(KN::DS_X3_EXPERTS);
+    if (!d || !*d) return ck;
+    if (!x3ck) {
+      if (!ds_is_exl3(d)) { fprintf(stderr, "DS_X3_EXPERTS=%s: not an EXL3 pack (config.json quantization_config)\n", d); exit(1); }
+      x3ck = std::make_unique<Checkpoint>(d, ds_exl3_names());
+      fprintf(stderr, "deepseek_v41: routed experts from the EXL3 pack %s (DS_X3_EXPERTS)\n", d);
+    }
+    if (!x3ck->has("language_model.layers.0.ffn.experts.0.w1.trellis")) { fprintf(stderr, "DS_X3_EXPERTS: no EXL3 experts in %s\n", d); exit(1); }
+    return *x3ck;
+  }
+  size_t x3_bytes = 0;
+  // attn.wo_a: [o_groups * o_lora, K] bf16 rows; EXL3 packs store it as o_groups slices (each [o_lora] x K), folded.
+  BufRef ds_load_woa(const std::string& p) {
+    if (!ck.has(p + "attn.wo_a.slice.0.trellis")) return ds_load_as(g, ck, p + "attn.wo_a.weight");
+    int K0 = 0, N0 = 0, hb = 0;
+    x3_shape(ck, p + "attn.wo_a.slice.0", K0, N0, hb);
+    const int G = c.o_groups;
+    BufRef out = g.alloc((size_t)G * N0 * K0 * 2);
+    for (int s = 0; s < G; s++) {
+      int K_ = 0, N_ = 0;
+      x3_fold_into(g, ck, p + "attn.wo_a.slice." + std::to_string(s), out.at((size_t)s * N0 * K0 * 2), K_, N_);
+      if (K_ != K0 || N_ != N0) ck.reject(p + "attn.wo_a.slice." + std::to_string(s) + ".trellis", "slices differ");
+    }
+    if ((size_t)G * N0 != (size_t)c.o_groups * c.o_lora) ck.reject(p + "attn.wo_a.slice.0.trellis", "wo_a slices do not make o_groups x o_lora rows");
+    return out;
+  }
 
   void arena_reserve(size_t bytes) {
     arena_off = 0;
@@ -661,6 +722,15 @@ struct Dsv41 {
     drop(s.tail_st); drop(s.tail_mix);  // the cone ring (it stayed in the residency set: ~105 MiB a freed sequence)
     [g.resident commit];
   }
+  // A finished sequence kept for its prefix (ds_server's cache): without DS_REPLAY its cone ring is never read again
+  // (restore() clears the tail), so it is released here and allocated again by restore(): ~105 MiB less per kept
+  // sequence on DeepSeek V4.1 (ds-256: 64 agents on a 256 GB Mac).
+  void park_seq(DsSeq& s) {
+    if (replay_rows > 0 || !s.tail_st.buf) return;
+    g.release(s.tail_st.buf); g.release(s.tail_mix.buf);  // out of the residency set; ARC frees them with the BufRefs
+    s.tail_st = {}; s.tail_mix = {};
+    s.tail_end = -1; s.tail_n = 0;
+  }
 
   void load(const std::string& tables_json, int max_rows_) {
     c.parse(ck.config);
@@ -677,7 +747,8 @@ struct Dsv41 {
     for (auto& v : tj["token_map"].a) tmap.push_back(v.i());
     pad = tj["pad"].i();
     embed = ck.load(g, P + "embed.weight");
-    head = ck.load(g, P + "head.weight");
+    if (ck.has(P + "head.trellis")) { int K_, N_; head = x3_fold(g, ck, P + "head", K_, N_); }
+    else head = ds_load_as(g, ck, P + "head.weight");
     fnorm = ck.load(g, P + "norm.weight");
     L.resize(c.layers);
     int ei = 0;
@@ -695,7 +766,7 @@ struct Dsv41 {
       for (int i = 0; i < 3; i++) { y.hcA[i] = ck.load(g, p + "hc_attn" + hn[i]); y.hcF[i] = ck.load(g, p + "hc_ffn" + hn[i]); }
       y.anw = ck.load(g, p + "attn_norm.weight"); y.qnw = ck.load(g, p + "attn.q_norm.weight");
       y.kvnw = ck.load(g, p + "attn.kv_norm.weight"); y.fnw = ck.load(g, p + "ffn_norm.weight");
-      y.sinks = ck.load(g, p + "attn.attn_sink"); y.woa = ck.load(g, p + "attn.wo_a.weight");
+      y.sinks = ck.load(g, p + "attn.attn_sink"); y.woa = ds_load_woa(p);
       if (ds_woa8_on()) {
         const size_t nw = (size_t)c.o_groups * c.o_lora * (c.heads * c.head_dim / c.o_groups);
         if (!ds_mx8_from_bf16(g, y.woa, nw, y.woa8, y.woa8s)) {
@@ -713,23 +784,46 @@ struct Dsv41 {
         y.iknw = ck.load(g, p + "attn.indexer.k_norm.weight");
       }
       if (y.isrc) { y.iwqb = ds_load_lin(g, ck, p + "attn.indexer.wq_b"); y.iwp = ds_load_lin(g, ck, p + "attn.indexer.weights_proj"); }
-      y.gw = ck.load(g, p + "ffn.gate.weight"); y.gb = ck.load(g, p + "ffn.gate.bias");
+      y.gw = ds_load_as(g, ck, p + "ffn.gate.weight"); y.gb = ds_load_as(g, ck, p + "ffn.gate.bias", true);
       if (ck.has(p + "ffn.gate.bias_vl")) {  // mm: image rows select experts with this bias (weights stay unbiased)
         const TensorInfo &tb = ck.info(p + "ffn.gate.bias"), &tv = ck.info(p + "ffn.gate.bias_vl");
-        if (tv.dtype != tb.dtype || tv.nbytes != tb.nbytes) { fprintf(stderr, "deepseek_v41: %sffn.gate.bias_vl: %s, %zu bytes; gate.bias %s, %zu\n", p.c_str(), tv.dtype.c_str(), tv.nbytes, tb.dtype.c_str(), tb.nbytes); exit(1); }
+        const size_t tbn = tb.dtype == "F16" ? tb.nbytes * 2 : tb.nbytes;  // EXL3 packs: F16 bias, loaded as F32
+        if (tv.dtype != (tb.dtype == "F16" ? std::string("F32") : tb.dtype) || tv.nbytes != tbn) { fprintf(stderr, "deepseek_v41: %sffn.gate.bias_vl: %s, %zu bytes; gate.bias %s, %zu\n", p.c_str(), tv.dtype.c_str(), tv.nbytes, tb.dtype.c_str(), tb.nbytes); exit(1); }
         y.gbvl = ck.load(g, p + "ffn.gate.bias_vl");
       }
-      y.w1 = load_mx_experts(g, ck, p + "ffn.experts.w1", 4);
-      y.w3 = load_mx_experts(g, ck, p + "ffn.experts.w3", 4);
-      y.w2 = load_mx_experts(g, ck, p + "ffn.experts.w2", 4);
+      const Checkpoint& xck = x3_experts_ck();  // DS_X3_EXPERTS: another folder's EXL3 experts
+      if (xck.has(p + "ffn.experts.0.w1.trellis")) {  // EXL3 pack: the experts stay EXL3 (x3_run)
+        y.xw1 = load_x3_experts(g, xck, p + "ffn.experts", "w1", c.experts);
+        y.xw3 = load_x3_experts(g, xck, p + "ffn.experts", "w3", c.experts);
+        y.xw2 = load_x3_experts(g, xck, p + "ffn.experts", "w2", c.experts);
+        if (y.xw1.K != c.hidden || y.xw1.N != c.moe_inter || y.xw3.K != c.hidden || y.xw3.N != c.moe_inter ||
+            y.xw2.K != c.moe_inter || y.xw2.N != c.hidden) { fprintf(stderr, "deepseek_v41: layer %d EXL3 expert shapes differ from config\n", l); exit(1); }
+        y.w1.E = y.w3.E = y.w2.E = c.experts;
+        x3_bytes += (y.xw1.estride + y.xw2.estride + y.xw3.estride) * 4 * c.experts;
+      } else {
+      y.w1 = load_ds_experts(g, ck, p + "ffn.experts.w1", c.hidden, 4);
+      y.w3 = load_ds_experts(g, ck, p + "ffn.experts.w3", c.hidden, 4);
+      y.w2 = load_ds_experts(g, ck, p + "ffn.experts.w2", c.moe_inter, 4);
+      }
       if (y.w1.E != c.experts) { fprintf(stderr, "deepseek_v41: %d experts in the files, %d in config: expert-pruned (REAP) checkpoints are not supported\n", y.w1.E, c.experts); exit(1); }
       y.s1 = ds_load_lin(g, ck, p + "ffn.shared_experts.w1"); y.s3 = ds_load_lin(g, ck, p + "ffn.shared_experts.w3");
       y.s2 = ds_load_lin(g, ck, p + "ffn.shared_experts.w2");
       if (y.engram) {
         y.egwkv = ds_load_lin(g, ck, p + "engram.wkv");
         y.egqw = ck.load(g, p + "engram.q_weight"); y.egkw = ck.load(g, p + "engram.k_weight");
+        const char* fp8dir = knob::raw(KN::DS_ENGRAM_FP8);
+        if ((!fp8dir || !*fp8dir) && !ck.has(p + "engram.embed.weight")) {
+          fprintf(stderr, "deepseek_v41: the checkpoint has no Engram tables (an EXL3 pack): set DS_ENGRAM_FP8 to a folder with the "
+                          "release's shards 47 / 48\n");
+          exit(1);
+        }
+        if (fp8dir && *fp8dir) {  // the release's FP8 tables (ds-256): own reader, own descriptors, the checkpoint's are unused
+          ds_engram_fp8_open(y, fp8dir, l, c.engram_dim);
+        } else {
         y.egw = &ck.info(p + "engram.embed.weight"); y.egs = &ck.info(p + "engram.embed.scales"); y.egb = &ck.info(p + "engram.embed.biases");
         const TensorInfo* tis[3] = {y.egw, y.egs, y.egb};
+        y.egoff[0] = y.egw->off; y.egoff[1] = y.egs->off; y.egoff[2] = y.egb->off;
+        y.egrb[0] = c.engram_dim / 2; y.egrb[1] = y.egrb[2] = c.engram_dim / 32 * 2;
         for (int k = 0; k < 3; k++) {  // own descriptors with the file cache on: random 128-byte rows, hot n-grams repeat
           char path[PATH_MAX];
           if (fcntl(tis[k]->fd, F_GETPATH, path) == -1 || (y.egfd[k] = open(path, O_RDONLY)) < 0) { perror("engram table"); exit(1); }
@@ -754,6 +848,7 @@ struct Dsv41 {
           fprintf(stderr, "deepseek_v41: Engram tables of layer %d resident: %.1f GiB in %.1f s\n", l, tot / 1073741824.0,
                   CFAbsoluteTimeGetCurrent() - t0);
         }
+        }
         auto& J = tj["layers"].a[ei++];
         for (auto& v : J["multipliers"].a) y.eg_mult.push_back(v.i64());
         for (auto& row : J["primes"].a) for (auto& v : row.a) y.eg_primes.push_back(v.i64());
@@ -771,9 +866,18 @@ struct Dsv41 {
     xs = B(RK * H * 2); g1 = B(RK * I * 2); u3 = B(RK * I * 2); act = B(RK * I * 2); dn = B(RK * H * 2);
     sg = B(R * I * 2); su = B(R * I * 2); sa = B(R * I * 2); so = B(R * H * 2);
     emb = B(R * 24 * c.engram_dim * 2); egkv = B(R * 5 * H * 2);
+    if (L[0].xw1 || std::any_of(L.begin(), L.end(), [](const Layer& y) { return (bool)y.xw1; })) {
+      const size_t W_ = std::max<size_t>(H, I);
+      x3s.max_tiles = (int)(RK + c.experts);
+      x3s.xa = B(RK * W_ * 2); x3s.xb = B(RK * W_ * 2); x3s.part = B(RK * W_ * 4); x3s.part_floats = RK * W_;
+      x3s.nax = g.nax && knob::on(KN::DS_X3_NAX);
+      x3s.tiles = B((size_t)x3s.max_tiles * 16); x3s.tcount = B(16);
+      fprintf(stderr, "deepseek_v41: EXL3 routed experts, %.1f GiB; dense EXL3 linears folded to bf16\n", x3_bytes / 1073741824.0);
+    }
     for (Layer& y : L)
       if (y.engram)
-        for (BufRef* b : {y.egr, y.egrB}) { b[0] = B(R * 24 * c.engram_dim / 2); b[1] = B(R * 24 * c.engram_dim / 32 * 2); b[2] = B(R * 24 * c.engram_dim / 32 * 2); }
+        for (BufRef* b : {y.egr, y.egrB})
+          for (int k = 0; k < 3; k++) b[k] = B(R * 24 * (k < y.egn ? y.egrb[k] : 0));
     lg = B((size_t)V * 4 * 64);
     lgb = B((size_t)V * 2 * 64);
     selpool = B(R * KSEL * 4);
@@ -854,6 +958,14 @@ struct Dsv41 {
     }
   }
 
+  // Bytes one request holds on the GPU in ds_server: its sequence (seq_bytes), the exact prefill cone's ring (tail_st,
+  // tail_mix, when the cone is on) and its prompt-end snapshot (window rings, pending rows, the cone ring under replay).
+  // kept = true: a finished sequence in the cache (park_seq has released its cone ring unless DS_REPLAY keeps it).
+  size_t req_bytes(int cap, bool kept = false) const {
+    const size_t cone = cone_mid > 0 ? (size_t)cone_ring * 4 * H * 2 + (size_t)cone_ring * 24 * 4 : 0;
+    const size_t snap = (size_t)c.layers * kDsRing * D * 2 + (size_t)c.layers * 2 * D * 2 + (replay_rows > 0 ? cone : 0);
+    return seq_bytes(cap) + (kept && replay_rows == 0 ? 0 : cone) + snap;
+  }
   // Bytes a sequence of `cap` tokens holds in caches (for admission).
   size_t seq_bytes(int cap) const {
     size_t b = (size_t)c.layers * kDsRing * D * 2;
@@ -929,6 +1041,7 @@ struct Dsv41 {
   }
   void restore(DsSeq& s, const DsSnap& sn) {
     if (sn.dec_stale) { fprintf(stderr, "deepseek_v41: restore of a snapshot taken mid-prompt (DS_CONE tail not kept)\n"); abort(); }
+    if (cone_mid > 0 && !s.tail_st.buf) { s.tail_st = g.alloc((size_t)cone_ring * 4 * H * 2); s.tail_mix = g.alloc((size_t)cone_ring * 24 * 4); }  // park_seq
     s.pos = sn.pos; s.hist = sn.hist; s.G = sn.G;
     s.tail_end = -1; s.tail_n = 0; s.dec_stale = false;  // the cone's tail ring is not part of a snapshot
     id<MTLCommandBuffer> cb = [g.queue commandBuffer];
@@ -1372,7 +1485,10 @@ struct Dsv41 {
             need += R * (size_t)H + R * 4 + RK_ * 4 + RK_ * I_ + (I_ / 64) * RK_ * 4 + ((RK_ + 31) / 32 + E_) * 16 * 2 + 16 + 8 * 256;
           }
           for (int i = 0; i < n; i++) {
-            const int T = ro[i + 1] - ro[i] + (l == cone_mid ? cone_rows : 0);  // (the cone may add tail rows)
+            // the cone adds the tail rows cone_plan gives a stale prompt-end chunk (it was counted as cone_rows for every
+            // item: with packed chunks the arena reserve reached 11.8 GiB and ran a 256 GB Mac out of memory, ds-256)
+            int T = ro[i + 1] - ro[i];
+            if (l == cone_mid) { int kc_ = 0, nt_ = 0; cone_plan(items[i], T, kc_, nt_); T += nt_; }
             need += ((size_t)(std::min(items[i].s->pos, c.window - 1) + T) * D * 2 + 256) + 2 * ((size_t)(T + 1) * D * 2 + 256);
             if (lmqa && T <= lmqa_rows) need += lmqa->plan(T, c.window + KSEL).scratch_bytes + 256;
             if (ratio > 0) {
@@ -1738,9 +1854,10 @@ struct Dsv41 {
             e.groups(MTLSizeMake(R, 1, 1), MTLSizeMake(32, 1, 1));
           };
           // DS_DEC_PHASES: router, shared expert and routed experts as 5 dependency levels (same kernels, same bits)
-          // ds-mac (15 Dec): DS_XQMV inside the phases (plan level after the router; xqmv2 gate/up, then xqmv down)
-          const bool phx = xqmv_rows > 0 && R >= xqmv_rows && y.w1.bits == 4;
-          const bool phf = dec_phases && e.conc && !qat && R <= gather_rows && (phx ? xqmv_phased : true) && !router_rank &&
+          // ds-mac (15 Dec): DS_XQMV inside the phases (plan level after the router; xqmv2 gate/up, then xqmv down). The
+          // xqmv kernels are MXFP4-only: affine (MLX 2/3/4/8-bit) experts take the phased gather GEMVs, EXL3 experts no phases.
+          const bool phx = xqmv_rows > 0 && R >= xqmv_rows && !y.xw1 && y.w1.mx4() && y.w3.mx4() && y.w2.mx4();
+          const bool phf = dec_phases && e.conc && !qat && !y.xw1 && R <= gather_rows && (phx ? xqmv_phased : true) && !router_rank &&
                            R <= ds_rows_cap() && H % 64 == 0 && E_ % 8 == 0 &&
                            ds_rows_ok(y.s1, R) && ds_rows_ok(y.s3, R) && ds_rows_ok(y.s2, R) && mhc_fused;
           if (phf) {
@@ -1827,7 +1944,34 @@ struct Dsv41 {
               e.threads(MTLSizeMake(I, RK, 1), MTLSizeMake(256, 1, 1));
             }
           };
-          if (R <= gather_rows && xqmv_rows > 0 && R >= xqmv_rows && y.w1.bits == 4) {
+          const bool mx4 = !y.xw1 && y.w1.mx4() && y.w3.mx4() && y.w2.mx4();  // MXFP4-only kernels below (affine experts: generic)
+          if (y.xw1) {  // EXL3 pack (models/dsv41/exl3.h): Hadamard in, trellis GEMM, Hadamard out, per tile of rows
+            static const int x3_sort_rows = knob::i(KN::DS_X3_SORT_ROWS);
+            if (R <= gather_rows && R < x3_sort_rows) {  // decode: one tile per (row, expert) pair, outputs in (row, slot) order
+              e.k("x3_pair_tiles").buf(0, ridx).buf(1, x3s.tiles).buf(2, x3s.tcount).args(3, RK);
+              e.threads(MTLSizeMake(RK, 1, 1), MTLSizeMake(64, 1, 1));
+              x3_run(e, x3s, y.xw1, xe, H, rowof, x3s.xa, g1, I, RK, 1, RK);
+              x3_run(e, x3s, y.xw3, xe, H, rowof, x3s.xb, u3, I, RK, 1, RK);
+              swiglu_routed(iota);
+              x3_run(e, x3s, y.xw2, act, I, iota, x3s.xa, dn, H, RK, 1, RK);
+              cinv = &iota;
+            } else {  // prefill: rows sorted by expert, tiles of up to 8 rows of one expert
+              struct { int R, E; } sa_{RK, E_};
+              e.k("moe_sort").buf(0, ridx).buf(1, offs).buf(2, perm).buf(3, inv).args(4, sa_);
+              e.groups(MTLSizeMake(1, 1, 1), MTLSizeMake(1024, 1, 1));
+              struct { int K, div; } gta{H, K};
+              e.k("moe_gather").buf(0, xe).buf(1, perm).buf(2, xs).args(3, gta);
+              e.threads(MTLSizeMake(H, RK, 1), MTLSizeMake(256, 1, 1));
+              const int bm = R <= gather_rows ? 8 : 64, mt = (RK + bm - 1) / bm + std::min(E_, RK);  // x3_mm64: each expert decoded once per 64 rows
+              struct { int E, M, BM, max_tiles; } ta{E_, RK, bm, mt};
+              e.k("ds_a8_tiles").buf(0, offs).buf(1, x3s.tiles).buf(2, x3s.tcount).args(3, ta);
+              e.threads(MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
+              x3_run(e, x3s, y.xw1, xs, H, iota, x3s.xa, g1, I, mt, bm, RK);
+              x3_run(e, x3s, y.xw3, xs, H, iota, x3s.xb, u3, I, mt, bm, RK);
+              swiglu_routed(perm);
+              x3_run(e, x3s, y.xw2, act, I, iota, x3s.xa, dn, H, mt, bm, RK);
+            }
+          } else if (R <= gather_rows && xqmv_rows > 0 && R >= xqmv_rows && mx4) {
             // several rows: each expert's weights once for every pair that picked it (same per-pair bits as below)
             const int mr = ds_xmr_up(R), mr2 = ds_xmr_dn(R);
             BufRef plan = tmp(ds_xplan_ints(RK) * 4), plan2 = mr2 == mr ? plan : tmp(ds_xplan_ints(RK) * 4);
@@ -1843,7 +1987,7 @@ struct Dsv41 {
             swiglu_routed(iota);
             mx_gather_qmv(g, e, act, I, y.w2, iota, ridx, dn, RK, dummy);
             cinv = &iota;
-          } else if (a8_rows > 0 && RK >= a8_rows && H % 64 == 0 && I == 2304 && H == 5120 && y.w1.bits == 4) {
+          } else if (a8_rows > 0 && RK >= a8_rows && H % 64 == 0 && I == 2304 && H == 5120 && mx4) {
             // prefill, A8 (kernels/moe/a8mx.metal, oMLX's INT8-activation sorted gather): int8 token rows once, then the
             // gate/up GEMM with the clamped SwiGLU in its epilogue, int8 hidden rows per 64-group, the down GEMM.
             struct { int R, E; } sa_{RK, E_};
@@ -1881,7 +2025,7 @@ struct Dsv41 {
             // MOE_OGQ (ogq-all, default 0 here): MXFP4 experts on oMLX's sorted gathered qmm (omg_gqmm_fp4, src/ops/ogq.h;
             // same dequant and tensor ops as mx_gqmm); 2 = w1 / w3 read the token rows in place (no moe_gather).
             static const int ogl = knob::i(KN::MOE_OGQ);
-            auto fp4ok = [&](const MxExperts& W) { return W.bits == 4 && ogq_shape_ok(g.nax, 4, W.N, W.K, E_); };
+            auto fp4ok = [&](const MxExperts& W) { return W.mx4() && ogq_shape_ok(g.nax, 4, W.N, W.K, E_); };
             const bool og = ogl > 0 && fp4ok(y.w1) && fp4ok(y.w3) && fp4ok(y.w2);
             const bool og_map = og && ogl >= 2;
             if (og) {
@@ -2123,19 +2267,69 @@ struct Dsv41 {
     }
   }
   // Copy the rows of ids (id < 0: skipped) into dst (packed 4-bit, scales, biases), in parallel.
+  // DS_ENGRAM_FP8 (ds-256): layer l's Engram table from the release's FP8 shards in dir (layers.<l>.engram.embed.weight
+  // F8_E4M3 [rows, W] and .scale F8_E8M0 [rows, W / 32]), read with our own descriptors (pread, or DS_ENGRAM_MMAP).
+  void ds_engram_fp8_open(Layer& y, const std::string& dir, int l, int W) {
+    const std::string wn = "layers." + std::to_string(l) + ".engram.embed.weight", sn = "layers." + std::to_string(l) + ".engram.embed.scale";
+    std::string fw, fs; uint64_t ow = 0, os_ = 0; int64_t rw = -1, rs = -1;
+    DIR* dp = opendir(dir.c_str());
+    if (!dp) { fprintf(stderr, "DS_ENGRAM_FP8: cannot open %s\n", dir.c_str()); exit(1); }
+    while (dirent* de = readdir(dp)) {
+      const std::string n = de->d_name;
+      if (n.size() < 12 || n.substr(n.size() - 12) != ".safetensors") continue;
+      const std::string path = dir + "/" + n;
+      const int fd = open(path.c_str(), O_RDONLY);
+      uint64_t hl = 0;
+      if (fd < 0 || pread(fd, &hl, 8, 0) != 8 || hl < 2 || hl > (100ull << 20)) { if (fd >= 0) close(fd); continue; }
+      std::string h(hl, '\0');
+      const bool ok = pread(fd, h.data(), hl, 8) == (ssize_t)hl;
+      close(fd);
+      if (!ok) continue;
+      json::Value hv = json::parse(h);
+      for (const std::string* name : {&wn, &sn}) {
+        if (!hv.has(*name)) continue;
+        const json::Value& v = hv[*name];
+        const bool isw = name == &wn;
+        if (v["dtype"].s != (isw ? "F8_E4M3" : "F8_E8M0") || v["shape"].a.size() != 2 ||
+            v["shape"].a[1].i64() != (isw ? W : W / 32)) {
+          fprintf(stderr, "DS_ENGRAM_FP8: %s in %s: expected %s [rows, %d]\n", name->c_str(), path.c_str(), isw ? "F8_E4M3" : "F8_E8M0", isw ? W : W / 32);
+          exit(1);
+        }
+        (isw ? fw : fs) = path; (isw ? ow : os_) = 8 + hl + v["data_offsets"].a[0].u64(); (isw ? rw : rs) = v["shape"].a[0].i64();
+      }
+    }
+    closedir(dp);
+    if (fw.empty() || fs.empty() || rw != rs) { fprintf(stderr, "DS_ENGRAM_FP8: layer %d's table (%s, %s) not found in %s\n", l, wn.c_str(), sn.c_str(), dir.c_str()); exit(1); }
+    for (size_t i = 0; i < c.engram_layers.size(); i++)
+      if (c.engram_layers[i] == l && c.engram_rows[i] != rw) { fprintf(stderr, "DS_ENGRAM_FP8: layer %d has %lld rows, config %lld\n", l, (long long)rw, (long long)c.engram_rows[i]); exit(1); }
+    y.egfp8 = true; y.egn = 2;
+    y.egoff[0] = ow; y.egoff[1] = os_; y.egrb[0] = (size_t)W; y.egrb[1] = (size_t)W / 32;
+    const std::string* paths[2] = {&fw, &fs};
+    for (int k = 0; k < 2; k++) {
+      if ((y.egfd[k] = open(paths[k]->c_str(), O_RDONLY)) < 0) { perror("DS_ENGRAM_FP8 table"); exit(1); }
+      struct stat st_;
+      if (knob::on(KN::DS_ENGRAM_MMAP) && fstat(y.egfd[k], &st_) == 0) {
+        void* m_ = mmap(nullptr, (size_t)st_.st_size, PROT_READ, MAP_SHARED, y.egfd[k], 0);
+        if (m_ != MAP_FAILED) { madvise(m_, (size_t)st_.st_size, MADV_RANDOM); y.egmap[k] = (const char*)m_; }
+      }
+    }
+    if (knob::on(KN::DS_ENGRAM_RESIDENT)) { fprintf(stderr, "DS_ENGRAM_FP8: DS_ENGRAM_RESIDENT is not supported with FP8 tables\n"); exit(1); }
+    fprintf(stderr, "deepseek_v41: Engram layer %d: release FP8 table, %lld rows (%s)\n", l, (long long)rw, fw.c_str());
+  }
   void engram_read(Layer& y, const int64_t* idp, size_t nid, const BufRef* dst) {
-    const int W = c.engram_dim;
-    const size_t wb = W / 2, sb = W / 32 * 2;
+    const int n = y.egn;  // tensors a row: 3 (4-bit: weight, scales, biases) or 2 (FP8: weight, scale)
+    const size_t wb = y.egrb[0], sb = y.egrb[1], bb = y.egrb[2];
     char *pw = dst[0].ptr<char>(), *ps = dst[1].ptr<char>(), *pb = dst[2].ptr<char>();
-    const size_t ow = y.egw->off, os_ = y.egs->off, ob = y.egb->off;
-    if (y.egres[0] || (y.egmap[0] && y.egmap[1] && y.egmap[2])) {
+    const size_t ow = y.egoff[0], os_ = y.egoff[1], ob = y.egoff[2];
+    if (y.egres[0] || (y.egmap[0] && y.egmap[1] && (n < 3 || y.egmap[2]))) {
       const char *mw = y.egres[0] ? y.egres[0] : y.egmap[0] + ow, *ms = y.egres[1] ? y.egres[1] : y.egmap[1] + os_,
-                 *mb = y.egres[2] ? y.egres[2] : y.egmap[2] + ob;
+                 *mb = n < 3 ? nullptr : y.egres[2] ? y.egres[2] : y.egmap[2] + ob;
       dispatch_apply((nid + 255) / 256, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t blk) {
         for (size_t k = blk * 256; k < std::min(nid, blk * 256 + 256); k++) {
           if (idp[k] < 0) continue;
           const size_t r = (size_t)idp[k];
-          memcpy(pw + k * wb, mw + r * wb, wb); memcpy(ps + k * sb, ms + r * sb, sb); memcpy(pb + k * sb, mb + r * sb, sb);
+          memcpy(pw + k * wb, mw + r * wb, wb); memcpy(ps + k * sb, ms + r * sb, sb);
+          if (mb) memcpy(pb + k * bb, mb + r * bb, bb);
         }
       });
       return;
@@ -2150,7 +2344,7 @@ struct Dsv41 {
         if (idp[k] < 0) continue;
         const size_t r = (size_t)idp[k];
         if (pread(fw, pw + k * wb, wb, ow + r * wb) != (ssize_t)wb || pread(fs, ps + k * sb, sb, os_ + r * sb) != (ssize_t)sb ||
-            pread(fb, pb + k * sb, sb, ob + r * sb) != (ssize_t)sb) bad = true;
+            (n == 3 && pread(fb, pb + k * bb, bb, ob + r * bb) != (ssize_t)bb)) bad = true;
       }
     });
     if (bad) { perror("engram pread"); exit(1); }
@@ -2188,8 +2382,7 @@ struct Dsv41 {
   }
 
   void engram_rows(Layer& y, std::vector<Item>& items, const std::vector<int>& ro, int R) {
-    const int W = c.engram_dim, n = (int)items.size();
-    const size_t wb = W / 2, sb = W / 32 * 2;
+    const int n = (int)items.size();
     std::vector<int64_t> ids((size_t)R * 24, -1);
     for (int i = 0; i < n; i++) {
       DsSeq& s = *items[i].s;
@@ -2197,8 +2390,8 @@ struct Dsv41 {
       const EgPrefetch* hit = nullptr;
       for (auto& q : pf) if (q.s == &s && q.p0 == s.pos && q.toks == items[i].toks) { hit = &q; break; }
       if (hit) {  // prefetched: copy the rows
-        for (int k = 0; k < 3; k++) {
-          const size_t rb = k == 0 ? wb : sb;
+        for (int k = 0; k < y.egn; k++) {
+          const size_t rb = y.egrb[k];
           memcpy(y.egr[k].ptr<char>() + (size_t)ro[i] * 24 * rb, y.egrB[k].ptr<char>() + (size_t)hit->row0 * 24 * rb, (size_t)T * 24 * rb);
         }
         pf_hits += T;
@@ -2214,7 +2407,8 @@ struct Dsv41 {
   void engram_apply(Enc& e, Layer& y, int R, int nimg = 0) {
     const int W = c.engram_dim;
     struct { int rows, D; } da{R * 24, W};
-    e.k("ds_engram_dequant").buf(0, y.egr[0]).buf(1, y.egr[1]).buf(2, y.egr[2]).buf(3, emb).args(4, da);
+    if (y.egfp8) e.k("ds_engram_dequant_fp8").buf(0, y.egr[0]).buf(1, y.egr[1]).buf(3, emb).args(4, da);
+    else e.k("ds_engram_dequant").buf(0, y.egr[0]).buf(1, y.egr[1]).buf(2, y.egr[2]).buf(3, emb).args(4, da);
     e.threads(MTLSizeMake(W, R * 24, 1), MTLSizeMake(256, 1, 1));
     if (qat) fq8(e, emb, emb, (size_t)R * 24 * W);  // QAT: FP8 rows into the Engram projection
     ds_run_lin(g, e, emb, y.egwkv, egkv, R);

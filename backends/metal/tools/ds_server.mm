@@ -130,7 +130,7 @@ int main(int argc, char** argv) {
   const int max_ctx = argc > 6 ? atoi(argv[6]) : 131072;
   const bool no_prefetch = knob::present(KN::DS_NO_PREFETCH);  // Engram prefetch of the next prompt chunk (default on)
   const int seq_cap = knob::i(KN::DS_SEQ_CAP, max_ctx);  // room for later turns
-  const int cache_n = knob::i(KN::DS_CACHE_SEQS, 2 * max_running);  // finished sequences kept
+  int cache_n = knob::i(KN::DS_CACHE_SEQS, 2 * max_running);  // finished sequences kept (sized to the budget below)
   // DS_CLASS (default 1; IDEAS #76): no mixed steps. A step holds either every decode row, or ONE request's prompt chunk
   // (prefilling requests take turns), cut where it is cut when the request is alone: up to step_tokens rows from its
   // own position. The model's kernels route by a step's rows, so in a mixed step a decode row beside a chunk ran the
@@ -157,7 +157,7 @@ int main(int argc, char** argv) {
   setenv("RESIDENCY", "1", 0);  // 279 GiB of weights: without a residency set every command buffer re-wires its layer
   @autoreleasepool {
     Gpu g("build/core.metallib");
-    Checkpoint ck(argv[1]);
+    Checkpoint ck(argv[1], ds_names(argv[1]));  // EXL3 packs: release names (models/dsv41/exl3.h)
     Dsv41 m(g, ck);
     const double t0 = CFAbsoluteTimeGetCurrent();
     m.load(argv[3], step_tokens + max_running);
@@ -258,6 +258,21 @@ int main(int argc, char** argv) {
     // (8; above it the step is not decode-shaped and the row cap drops to 8) and all items <= min(DS_ROWS, 32) rows
     const int multi_item = knob::i(KN::DS_MID_DEC) > 0 ? knob::i(KN::DS_MID_DEC) : 8;
     const int multi_rows = knob::i(KN::DS_ROWS) > 0 ? std::min(knob::i(KN::DS_ROWS), 32) : 0;
+    // Finished sequences kept for their prefixes: 2 x max_running by default, but on a Mac whose GPU budget cannot hold
+    // them (a 256 GB Mac with an EXL3 pack: 64 agents x 32k + 128 kept ran out of GPU memory, ds-256 probe run 1882) as
+    // many as fit after the running ones, with 2 GiB to spare. DS_CACHE_SEQS set by hand is taken as it is.
+    if (!knob::user_set(KN::DS_CACHE_SEQS)) {
+      const double budget = (double)g.dev.recommendedMaxWorkingSetSize, used = (double)g.dev.currentAllocatedSize;
+      const double per = (double)m.req_bytes(seq_cap), kept = (double)m.req_bytes(seq_cap, true);
+      const double spare = budget - used - 2.0 * 1073741824.0 - max_running * per;
+      const int fit = kept > 0 ? (int)(spare / kept) : cache_n;
+      if (fit < cache_n) cache_n = std::max(0, fit);
+      printf("ds_server: GPU budget %.1f GiB, %.1f allocated after load, %.3f GiB a running request / %.3f a kept one of %d "
+             "tokens: %d finished sequences kept (default %d)%s\n", budget / 1073741824.0, used / 1073741824.0, per / 1073741824.0,
+             kept / 1073741824.0, seq_cap, cache_n, 2 * max_running,
+             spare < 0 ? "; WARNING: the running sequences alone exceed the budget (lower --agents or --context)" :
+             cache_n < max_running ? "; fewer than --agents: agents' later turns may re-prefill" : "");
+    }
     printf("ds_server: deepseek_v41 loaded in %.1f s; max_running %d, step_tokens %d, max_ctx %d\n",
            CFAbsoluteTimeGetCurrent() - t0, max_running, step_tokens, max_ctx);
     fflush(stdout);
@@ -290,6 +305,7 @@ int main(int argc, char** argv) {
       auto retire = [&](Req& r) {  // keep the sequence (and its prompt-end snapshot) for the next turn, LRU-bounded
         if (r.seq) active--;
         if (r.seq && r.snap && cache_n > 0 && !r.bad) {
+          m.park_seq(*r.seq);  // its cone ring is not needed while it waits (Dsv41::park_seq)
           cache.push_back(Cached{std::move(r.seq), std::move(r.snap), ++tick});
           while ((int)cache.size() > cache_n) {
             auto lru = std::min_element(cache.begin(), cache.end(), [](const Cached& a, const Cached& b) { return a.used < b.used; });

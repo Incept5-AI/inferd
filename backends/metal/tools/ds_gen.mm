@@ -9,6 +9,8 @@
 // reference that stores every position. The last one is also OUT_PREFIX.logits.bin.
 // --draft K (p20-ds step 5): greedy generation with DSpark drafts, verifying up to K (<= 5) drafts a round; prints the
 // tokens (comparable with a run without --draft: they must be identical), rounds and accepted drafts.
+// --each (ds-256): every sequence of TOKENS in turn on one load (a fresh sequence each), with --all or --tail, files
+// OUT_PREFIX.s<i>.all.bin / .tail.bin; no decode. For panel KL on big models (one load instead of one per sequence).
 // --all (p20-ds): the prompt through the prefill path (chunks of C) writing every position's logits (f32 [T, V]) to
 // OUT_PREFIX.all.bin: the prefill half of the 2,047-position gate (allpos.py). Needs DS_CONE=0.
 #include <algorithm>
@@ -24,7 +26,7 @@ int main(int argc, char** argv) {
   setenv("RESIDENCY", "1", 0);  // 279 GiB of weights: without a residency set every command buffer re-wires its layer
   @autoreleasepool {
     int C = 512, N = 16, Tmax = 0, nseq = 1, tail = 0, dk = -1, dbench = 0;
-    bool pair = false, all = false;
+    bool pair = false, all = false, each = false;
     std::string kos;  // --kos "set;set;...": after the plain decode, knock-out timing (Dsv41 ds_ko; output garbage)
     for (int i = 5; i < argc; i++) {
       std::string a = argv[i];
@@ -37,6 +39,7 @@ int main(int argc, char** argv) {
       else if (a == "--draft" && i + 1 < argc) dk = atoi(argv[++i]);
       else if (a == "--nseq" && i + 1 < argc) nseq = atoi(argv[++i]);
       else if (a == "--all") all = true;
+      else if (a == "--each") each = true;
       else if (a == "--kos" && i + 1 < argc) kos = argv[++i];
     }
     std::ifstream tf(argv[2]);
@@ -44,15 +47,45 @@ int main(int argc, char** argv) {
     if (!tok_header(tf, argv[2], B, T)) return 1;
     std::vector<int> toks(T);
     if (!tok_ids(tf, argv[2], toks)) return 1;
-    if (Tmax > 0 && Tmax < T) { toks.resize(Tmax); T = Tmax; }
+    std::vector<std::vector<int>> rows{toks};
+    if (each) {
+      for (int b = 1; b < B; b++) { rows.emplace_back(T); if (!tok_ids(tf, argv[2], rows.back())) return 1; }
+      if (!all && tail <= 0) { fprintf(stderr, "--each needs --all or --tail\n"); return 1; }
+      if (pair || nseq != 1 || dk >= 0) { fprintf(stderr, "--each: one sequence at a time, no drafts\n"); return 1; }
+    }
+    if (Tmax > 0 && Tmax < T) { for (auto& r : rows) r.resize(Tmax); toks.resize(Tmax); T = Tmax; }
     Gpu g("build/core.metallib");
-    Checkpoint ck(argv[1]);
+    Checkpoint ck(argv[1], ds_names(argv[1]));  // EXL3 packs: release names (models/dsv41/exl3.h)
     Dsv41 m(g, ck);
     const double t0 = CFAbsoluteTimeGetCurrent();
     m.load(argv[3], nseq * std::max(C, 1));
     fprintf(stderr, "loaded in %.1f s\n", CFAbsoluteTimeGetCurrent() - t0);
     std::unique_ptr<DsDraft> dr;
     if (dk >= 0) { dr = std::make_unique<DsDraft>(m); dr->load(); if (nseq != 1) { fprintf(stderr, "--draft: one sequence\n"); return 1; } }
+    if (each) {  // --each: one load, every sequence
+      std::vector<float> lg(m.V), al(all ? (size_t)T * m.V : 0);
+      for (int b = 0; b < (int)rows.size(); b++) {
+        DsSeq s;
+        m.init_seq(s, T + 16);
+        std::vector<float> tl;
+        const double tb = CFAbsoluteTimeGetCurrent();
+        for (int p = 0; p < T;) {
+          const int e = p >= T - tail ? p + 1 : std::min(T - tail, p + C);
+          std::vector<Dsv41::Item> items{{&s, std::vector<int>(rows[b].begin() + p, rows[b].begin() + e), false, e >= T - tail}};
+          if (all) m.all_out = al.data() + (size_t)p * m.V;
+          m.step(items, lg.data());
+          m.all_out = nullptr;
+          if (p >= T - tail) tl.insert(tl.end(), lg.begin(), lg.end());
+          p = e;
+        }
+        const std::string pre = std::string(argv[4]) + ".s" + std::to_string(b);
+        if (tail > 0) std::ofstream(pre + ".tail.bin", std::ios::binary).write((char*)tl.data(), tl.size() * 4);
+        if (all) std::ofstream(pre + ".all.bin", std::ios::binary).write((char*)al.data(), al.size() * 4);
+        printf("sequence %d: %d tokens in %.1f s\n", b, T, CFAbsoluteTimeGetCurrent() - tb);
+        fflush(stdout);
+      }
+      return 0;
+    }
     std::vector<DsSeq> seqs(nseq);
     int kocap = 0;  // --kos: room for every set's steps (KO_STEPS + 4 each)
     if (!kos.empty()) kocap = (int)(std::count(kos.begin(), kos.end(), ';') + 1) * ((knob::i(KN::KO_STEPS, 64)) + 4);

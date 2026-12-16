@@ -41,7 +41,7 @@ int main(int argc, char** argv) {
     if (nb < B) { fprintf(stderr, "need %d prompts\n", B); return 1; }
     T = std::min(T, Tm);
     Gpu g("build/core.metallib");
-    Checkpoint ck(argv[1]);
+    Checkpoint ck(argv[1], ds_names(argv[1]));  // EXL3 packs: release names (models/dsv41/exl3.h)
     Dsv41 m(g, ck);
     m.load(argv[3], two_ends || ragged_big ? 2 * C : std::max(C, B));
     const int V = m.V;
