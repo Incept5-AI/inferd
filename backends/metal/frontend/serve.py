@@ -871,6 +871,17 @@ async def _send_json(send, status, payload, headers=()):
     await send({"type": "http.response.body", "body": body})
 
 
+def _engine_err_kind(done):
+    """(type, code) of an engine failure for the client. A prompt the server cannot hold (the engine's "context too
+    long": over max_ctx, or longer than the whole KV pool, 0.7.7) is the client's request, as OpenAI reports it:
+    invalid_request_error / context_length_exceeded, in a JSON body and in a stream's error event alike (q4-gap,
+    16 Dec 2026: the stream said server_error / engine_error, the JSON body invalid_request_error / engine_error)."""
+    d = str(done)
+    if "context too long" in d:
+        return "invalid_request_error", "context_length_exceeded"
+    return "server_error", "server_overloaded" if "overloaded" in d else "engine_error"
+
+
 def _err(message, typ, code):
     return {"error": {"message": message, "type": typ, "code": code}}
 
@@ -3756,9 +3767,8 @@ async def complete(body, prompts=None):
                     elif it[0] == "chunk":
                         yield line([it[1]], **it[2])
                     elif it[0] == "error":
-                        yield "data: " + json.dumps({"error": {"message": it[1], "type": "server_error",
-                                                               "code": "server_overloaded" if "overloaded" in it[1]
-                                                               else "engine_error"}}) + "\n\n"
+                        et, ec = _engine_err_kind(it[1])
+                        yield "data: " + json.dumps({"error": {"message": it[1], "type": et, "code": ec}}) + "\n\n"
                         yield "data: [DONE]\n\n"
                         return
                     else:
@@ -3826,8 +3836,10 @@ async def complete(body, prompts=None):
             code = 504 if ev.get("_timeout") else 503 if ("disconnected" in ev["done"] or "too slow" in ev["done"]) \
                 else 400 if ("too long" in ev["done"] or "max_context" in ev["done"] or "json_schema" in ev["done"]
                              or "bad request" in ev["done"] or "not supported" in ev["done"]) else 500
+            ec = _engine_err_kind(ev["done"])[1]
             return JSONResponse({"error": {"message": ev["done"], "type": "server_error" if code != 400 else
-                                           "invalid_request_error", "code": "engine_error"}}, status_code=code)
+                                           "invalid_request_error", "code": ec if code == 400 else "engine_error"}},
+                                status_code=code)
         evs.append(ev)
         text = tok.decode([t for t in out if t not in skip] if skip else out, skip_special_tokens=False)
         reasoning = None

@@ -1564,6 +1564,43 @@ class InboxOverload(unittest.TestCase):  # the engine's full inbox: 503 + Retry-
         self.assertEqual(ev[-1]["error"]["code"], "server_overloaded")
 
 
+class ContextTooLong(unittest.TestCase):  # q4-gap 16 Dec: the engine's refusals of a prompt it cannot hold (over max_ctx,
+    # or longer than the whole KV pool) are context_length_exceeded / invalid_request_error in a JSON body (400) and in a
+    # stream's error event alike; the engine's message is kept. Other 400s keep engine_error.
+    MSGS = ("error: context too long",
+            "error: context too long (the prompt is 15436 tokens; this server's KV pool holds 11968)")
+
+    def ask(self, msg, path, body):
+        async def main():
+            eng, fake = fresh()
+
+            async def handle(m):
+                if m["op"] == "gen":
+                    fake.send({"id": m["id"], "done": msg, "p": 0, "c": 0, "cached": 0})
+            fake.handle = handle
+            async with client() as c:
+                return await c.post(path, json=body)
+        return run(main())
+
+    def test_json_and_stream(self):
+        for msg in self.MSGS:
+            # (/v1/completions takes the same branch; the stub tokenizer cannot serve it here: ctxerr run 2107 has it live)
+            for path, body in (("/v1/chat/completions", {**CHAT, "enable_thinking": False}),):
+                r = self.ask(msg, path, body)
+                self.assertEqual(r.status_code, 400, r.text)
+                e = r.json()["error"]
+                self.assertEqual((e["type"], e["code"], e["message"]), ("invalid_request_error", "context_length_exceeded", msg))
+            r = self.ask(msg, "/v1/chat/completions", {**CHAT, "enable_thinking": False, "stream": True})
+            ev = [json.loads(l[6:]) for l in r.text.splitlines() if l.startswith("data: {")]
+            e = ev[-1]["error"]
+            self.assertEqual((e["type"], e["code"], e["message"]), ("invalid_request_error", "context_length_exceeded", msg))
+
+    def test_other_400_unchanged(self):
+        r = self.ask("error: bad request: json_schema too deep", "/v1/chat/completions", {**CHAT, "enable_thinking": False})
+        self.assertEqual(r.status_code, 400, r.text)
+        self.assertEqual(r.json()["error"]["code"], "engine_error")
+
+
 
 # ------------------------------------------------------------------------------------------------ 0.5.4 scoped keys
 READ_K, MET_K, ADM_K, DEF_K = "r" * 20 + "1", "m" * 20 + "2", "a" * 20 + "3", "d" * 32
