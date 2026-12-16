@@ -96,6 +96,14 @@ computes what 0.7.6 does.
   request exactly as the 1017 template did and adds the release's input checks.
 
 ### Fixed
+- Mac, DeepSeek V4.1 Flash: a GPU memory leak. Each sequence the server freed (evicted from the prefix cache, or not
+  cached) left its ~100 MiB prefill-cone buffer in the residency set, so a busy server lost about 100 MiB per new
+  conversation once its cache was full (6.2 GiB over 40 new conversations in our test) and could run out of GPU memory
+  within a day of heavy agent use. Replies are unchanged.
+- Mac: a prompt that the whole KV pool cannot hold is now refused at admission with `context_length_exceeded`
+  (HTTP 400), instead of being admitted and answered with an empty reply. This could happen on a 32 GB Mac, whose
+  automatic pool is smaller than one maximum-length request. The server also warns at start when the pool holds less
+  than one maximum-context request. Requests that fit are unchanged.
 - DGX Spark, DeepSeek V4.1 Flash on two Sparks: with neither `KV_MB` nor `KV_GB` set, `run.sh` and `run_ds1.sh` now
   size the KV pool at 2 GiB a rank. The engine's own default sized it for every live and snapshot slot at the full
   context, which with the 1214 pack and DSpark drafting left rank 0 about 1 GiB of free memory, so the vision tower
