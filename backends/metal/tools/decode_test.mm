@@ -137,7 +137,7 @@ int main(int argc, char** argv) {
       if (const char* pd = knob::raw(KN::PLE_DUMP)) {  // debug: the last step's PLE buffers (bf16), rows = B * last_n
         const int rows = B * last_n, H = m.cfg.hidden, HH = m.cfg.hc * H, E = m.ngram.heads * m.ple_table.W;
         auto put = [&](const char* sfx, const BufRef& b, size_t bytes) { std::ofstream d(std::string(pd) + sfx, std::ios::binary); d.write(b.ptr<char>(), bytes); };
-        if (!m.ple_table.mapped.empty()) put(".emb", m.ple_host_emb(), (size_t)rows * E * 2);
+        if (m.ple_table.on_ssd()) put(".emb", m.ple_host_emb(), (size_t)rows * E * 2);
         else put(".emb", m.ple_emb, (size_t)rows * E * 2);
         put(".kv", m.ple_kvout, (size_t)rows * (HH + H) * 2);
         put(".k", m.ple_k, (size_t)rows * HH * 2);

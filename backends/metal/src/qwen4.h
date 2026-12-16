@@ -6,6 +6,7 @@
 #include <cmath>
 #include "weights.h"
 #include "core/config.h"
+#include "formats/nvfp4.h"
 
 // MLX quantization of one tensor prefix: the per-tensor override in config.json's "quantization", else the default.
 struct QSpec { int bits = 4, gs = 64; };
@@ -313,8 +314,10 @@ struct NGram {
 struct PleTable {
   BufRef w[4], s[4], b[4];
   int rows_per_part = 0, W = 0, bits = 4;  // bits: 4, or 8 for the Qwen4 per-head tables (load_heads)
-  void load(Gpu& g, const Checkpoint& ck, const std::string& prefix) {  // prefix ...ngram_embedding.shards.
+  void load(Gpu& g, const Checkpoint& ck, const std::string& prefix, const NGram* ng = nullptr) {  // prefix ...ngram_embedding.shards.
     const std::string head = prefix.substr(0, prefix.size() - std::string("shards.").size());
+    if (const formats::Qwen4HfSource* nv = ck.nv_native())
+      if (const auto* f = nv->ngram_fp8(head.substr(0, head.size() - 1))) return load_fp8(*f, ng);
     if (!ck.has(prefix + "0.weight") && ck.has(head + "0.weight")) return load_heads(g, ck, head);
     std::vector<std::string> names;
     for (int i = 0; ck.has(prefix + std::to_string(i) + ".weight"); i++) names.push_back(prefix + std::to_string(i));
@@ -351,6 +354,27 @@ struct PleTable {
   // from the checkpoint (page cache) and host_rows dequantizes the rows a step needs (same q * scale + bias, bf16).
   struct MHead { const uint8_t* w; const uint16_t* s; const uint16_t* b; int64_t first; int rows, gs; };
   std::vector<MHead> mapped;
+  // An FP8 E4M3 table as the checkpoint stores it (NVIDIA's NVFP4 Qwen4, nvfp4-mac lane): equal row shards of fp8_R rows
+  // mapped from the files, one scale. Always read per step on the host (the SSD path): row = bf16(e4m3 x scale), the
+  // value a bf16 load of the table holds (bf16(e4m3) is exact, then one fp32 product rounded to bf16, as qwen4_hf.h).
+  std::vector<const uint8_t*> fp8;
+  int64_t fp8_R = 0;
+  float fp8_scale = 0;
+  bool on_ssd() const { return !mapped.empty() || !fp8.empty(); }  // rows gathered on the host (no GPU table)
+  void load_fp8(const formats::Qwen4HfSource::NgramFp8& f, const NGram* ng) {
+    if (f.W % 64 || f.W > 4096 || f.R < 1 || f.shards.empty()) { fprintf(stderr, "PLE: FP8 table shape\n"); exit(1); }
+    if (ng) {  // the engine's own head sizes and offsets (from the config) must be the checkpoint's
+      if (ng->size.size() != f.sizes.size()) { fprintf(stderr, "PLE: FP8 table has %zu heads, the config %zu\n", f.sizes.size(), ng->size.size()); exit(1); }
+      for (size_t h = 0; h < f.sizes.size(); h++)
+        if (ng->size[h] != f.sizes[h] || ng->offset[h] != f.offs[h]) { fprintf(stderr, "PLE: FP8 table head %zu differs from the config's\n", h); exit(1); }
+    }
+    for (auto& ti : f.shards) fp8.push_back(map_tensor(ti));
+    fp8_R = f.R, fp8_scale = f.scale, W = (int)f.W, bits = 8, rows_per_part = 1;
+    double rows = 0;
+    for (auto v : f.sizes) rows += (double)v;
+    fprintf(stderr, "PLE: FP8 n-gram table read from the checkpoint per step (%zu shards, %.1f GiB, scale %g)\n", fp8.size(),
+            rows * f.W / (1 << 30), (double)fp8_scale);
+  }
   static const uint8_t* map_tensor(const TensorInfo& ti) {
     const size_t pg = (size_t)getpagesize(), lead = ti.off % pg;
     void* m = ti.fd < 0 ? MAP_FAILED : mmap(nullptr, ti.nbytes + lead, PROT_READ, MAP_SHARED, ti.fd, (off_t)(ti.off - lead));
@@ -365,6 +389,19 @@ struct PleTable {
   }
   // out[i * heads * W + h * W + d] for ids[i * heads + h], i < n.
   void host_rows(const int* ids, int n, int heads, uint16_t* out) const {
+    if (!fp8.empty()) {
+      const uint8_t* const* sh = fp8.data();
+      const int64_t R = fp8_R;
+      const int width = W;
+      const float sc = fp8_scale;
+      dispatch_apply((size_t)n * heads, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t k) {
+        const int64_t id = ids[k];
+        const uint8_t* w = sh[id / R] + (size_t)(id % R) * width;
+        uint16_t* o = out + k * width;
+        for (int d = 0; d < width; d++) o[d] = to_bf(formats::e4m3_f(w[d]) * sc);
+      });
+      return;
+    }
     const MHead* hd = mapped.data();
     const int width = W, bitw = bits;
     dispatch_apply((size_t)n * heads, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t k) {

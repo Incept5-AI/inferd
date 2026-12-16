@@ -310,7 +310,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   bool enable_lookahead() override {
     if (!cfg.qwen4) return false;  // fn-look: Flash-Next only
     if (look) return true;
-    if (!ple_table.mapped.empty()) return false;  // PLE on SSD hashes and reads on the host: no GPU-fed steps
+    if (ple_table.on_ssd()) return false;  // PLE on SSD hashes and reads on the host: no GPU-fed steps
     if (!pick_ring[0].buf || Enc::prof || ane_rows(1) > 0) return false;
     stage_bs[1] = alloc_batch(max_seqs);
     if (ple_ids_buf.buf) {
@@ -510,7 +510,10 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
         ogq_cnt = g.alloc(16);
         ogq_rmap = g.alloc(R * 4);
       }
-      if (knob::i(KN::GGUF_NATIVE)) gg_tiles = g.alloc((R / 16 + cfg.experts + 2) * 16);  // gg_tiles' list (16-row tiles at the smallest)
+      // gg_tiles' list (16-row tiles at the smallest): GGUF_NATIVE, or routed experts loaded native (NVFP4)
+      bool native_moe = knob::i(KN::GGUF_NATIVE) != 0;
+      for (auto& ly : L) native_moe = native_moe || ly.egu.gt || ly.edown.gt;
+      if (native_moe) gg_tiles = g.alloc((R / 16 + cfg.experts + 2) * 16);
       moe_act2_rows = std::clamp(B, 8, 16);  // 9 .. 16 rows: moe2()
       if (cfg.topk <= 16) moe_act2 = g.alloc((size_t)moe_act2_rows * (cfg.topk + 1) * cfg.moe_inter * 2);
       // MOE_STATS=1: one plan per layer, so the unique-expert count of every layer's step can be read back (moe_uniq)
@@ -926,7 +929,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   PleTable ple_table;
   static constexpr int kPleHist = 9;  // (conv kernel 4 - 1) * dilation 3
   int ple_ids_rows = 0;  // rows ple_ids_buf holds: the mapped table's host rows follow the ids
-  size_t ple_ids_bytes(int rows) const { return (size_t)rows * ngram.heads * (4 + (ple_table.mapped.empty() ? 0 : ple_table.W * 2)); }
+  size_t ple_ids_bytes(int rows) const { return (size_t)rows * ngram.heads * (4 + (!ple_table.on_ssd() ? 0 : ple_table.W * 2)); }
   BufRef ple_host_emb() const { return ple_ids_buf.at((size_t)ple_ids_rows * ngram.heads * 4); }
   BufRef ple_ids_buf, ple_emb, ple_kvout, ple_k, ple_gv, ple_state;
   bool dbg_ple = false;  // PLE_DUMP (decode_test): copy hx and the queries at the PLE layer
@@ -944,7 +947,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   int bd_cur = 0;
   bool ple_ids_fix_ok() const { return true; }  // mapped tables: ple_ssd_regather (host, after the drafts)
   void ple_ids_fix(Enc& e, const std::vector<std::array<int, 2>>& h2, int maxn) {
-    if (!ple_ids_buf.buf || h2.empty() || !ple_table.mapped.empty()) return;
+    if (!ple_ids_buf.buf || h2.empty() || ple_table.on_ssd()) return;
     if (!bd_ngtab.buf) {
       const std::vector<int64_t> t = ngram.table();
       bd_ngtab = g.alloc(t.size() * 8);
@@ -1280,8 +1283,8 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
       if (ple_ids_buf.buf) {  // the n-grams read the tokens before the first row: the sequence's context, not h.toks(b)
         h.context(b, ple_ctx);
         ngram.ids(ple_ctx.data() + core::StepHost::kCtxBefore, pos0, n, ple_ids_buf.ptr<int>() + (size_t)r0 * ngram.heads);
-        if (!ple_table.mapped.empty() && h.seq_spec[b] && !h.seq_tree[b]) ssd_rows.push_back({r0, pos0, n, ple_ctx});
-        if (!ple_table.mapped.empty())  // PLE on SSD: this step's rows, beside its ids (so lookahead staging covers them)
+        if (ple_table.on_ssd() && h.seq_spec[b] && !h.seq_tree[b]) ssd_rows.push_back({r0, pos0, n, ple_ctx});
+        if (ple_table.on_ssd())  // PLE on SSD: this step's rows, beside its ids (so lookahead staging covers them)
           ple_table.host_rows(ple_ids_buf.ptr<int>() + (size_t)r0 * ngram.heads, n, ngram.heads,
                               ple_host_emb().ptr<uint16_t>() + (size_t)r0 * ngram.heads * ple_table.W);
       }
@@ -1689,7 +1692,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
       e.k("tok_feed").buf(0, io.tok).buf(1, io.seq_start).buf(2, feed_bufs[cur_stage]).buf(3, pick_ring[step_pick ^ 1]).args(4, S);
       e.threads(S3(S), S3(std::min(S, 64)));
     }
-    if (step_blind && ple_ids_buf.buf && !ple_table.mapped.empty()) {
+    if (step_blind && ple_ids_buf.buf && ple_table.on_ssd()) {
       fprintf(stderr, "PLE on SSD: a step fed on the GPU has no host token ids (run without lookahead)\n");
       exit(1);
     }
@@ -1845,12 +1848,12 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   void zero_slot(ops::StepRecorder& r, int s) override { cache.encode_zero_slot(metal::rec(r).blit(), s); }
   void drafts_written(ops::StepRecorder& r, const std::vector<std::array<int, 2>>& h2, int maxn) override {
     static const bool stale = knob::present(KN::PLE_IDS_STALE);  // A/B only: the 0.7.1 behaviour
-    if (!stale && ple_ids_buf.buf && ple_table.mapped.empty() && !h2.empty()) ple_ids_fix(metal::rec(r).enc(), h2, maxn);
-    if (!stale && !ple_table.mapped.empty()) ple_ssd_regather(r);
+    if (!stale && ple_ids_buf.buf && !ple_table.on_ssd() && !h2.empty()) ple_ids_fix(metal::rec(r).enc(), h2, maxn);
+    if (!stale && ple_table.on_ssd()) ple_ssd_regather(r);
   }
   void mtp_drafts_written(ops::StepRecorder& r) override {
     static const bool stale = knob::present(KN::PLE_IDS_STALE);
-    if (!stale && !ple_table.mapped.empty()) ple_ssd_regather(r);
+    if (!stale && ple_table.on_ssd()) ple_ssd_regather(r);
   }
   bool block_drafts_ok() const override { return ple_ids_fix_ok(); }
   void copy_page(ops::StepRecorder& r, int src_block, int dst_block) override {

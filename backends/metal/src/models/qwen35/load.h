@@ -86,7 +86,7 @@ inline Layer Qwen35::load_layer(const Checkpoint& ck, const std::string& p, int 
       ngram.init(ck.config.has("text_config") ? ck.config["text_config"] : ck.config, ck,
                  q + "ple_embedding.layer_multipliers", (int)(std::find(cfg.ple_ids.begin(), cfg.ple_ids.end(), l) - cfg.ple_ids.begin()));
       fprintf(stderr, "loading the PLE n-gram table...\n");
-      ple_table.load(g, ck, q + "ple_embedding.ngram_embedding.shards.");
+      ple_table.load(g, ck, q + "ple_embedding.ngram_embedding.shards.", &ngram);
     }
   } else if (cfg.gemma) {  // plain (not centered) sandwich norms, a GELU MLP below, and a per-layer output scalar
     ly.in_norm = ck.load(g, p + "input_layernorm.weight");
@@ -121,6 +121,15 @@ inline Layer Qwen35::load_layer(const Checkpoint& ck, const std::string& p, int 
       }
       ly.egu = load_moe_native(g, *gn, {sw + "gate_proj", sw + "up_proj"});
       ly.edown = load_moe_native(g, *gn, {sw + "down_proj"});
+    } else if (const formats::Qwen4HfSource* nv = gn ? nullptr : ck.nv_native();
+               nv && (nv->native_has(sw + "gate_proj.weight") || nv->native_has(sw + "down_proj.weight"))) {
+      // NVIDIA NVFP4 routed experts, read natively (kernels/moe/gguf_dec.h type 100 on the GGUF_NATIVE launches)
+      if (!nv->native_has(sw + "gate_proj.weight") || !nv->native_has(sw + "up_proj.weight") || !nv->native_has(sw + "down_proj.weight")) {
+        fprintf(stderr, "NVFP4: %s: the routed experts are not all NVFP4\n", p.c_str());
+        exit(1);
+      }
+      ly.egu = load_moe_native(g, *nv, {sw + "gate_proj", sw + "up_proj"});
+      ly.edown = load_moe_native(g, *nv, {sw + "down_proj"});
     } else {
       ly.egu = load_moe(g, ck, {sw + "gate_proj", sw + "up_proj"});
       ly.edown = load_moe(g, ck, {sw + "down_proj"});

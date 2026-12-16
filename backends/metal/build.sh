@@ -122,6 +122,7 @@ clang++ -std=c++20 -O2 -Isrc tools/convert_check.cc -o build/convert_check  # ho
 clang++ -std=c++20 -O2 -ffp-contract=off -Isrc tools/gguf_test.cc -o build/gguf_test  # host-only: src/formats/gguf.h (tools/gguf_test.py: dequantisation == gguf-py on a real file)
 clang++ -std=c++20 -O2 -ffp-contract=off -Isrc tools/gguf_fuzz_test.cc -o build/gguf_fuzz_test  # host-only: the GGUF reader on malformed files (GGUF-THREATS.md; CI runs it under ASan + UBSan)
 clang++ -std=c++20 -O2 -ffp-contract=off -fobjc-arc -framework Metal -framework Foundation -framework IOKit -framework IOSurface -Isrc tools/gguf_gg_test.mm -o build/gguf_gg_test  # GPU, no model: GGUF_NATIVE kernels vs the host dequantiser
+clang++ -std=c++20 -O2 -ffp-contract=off -fobjc-arc -framework Metal -framework Foundation -framework IOKit -framework IOSurface -Isrc tools/nvfp4_test.mm -o build/nvfp4_test  # GPU, no model (or a checkpoint): NVFP4 native experts vs fp64
 clang++ -std=c++20 -O2 -ffp-contract=off -Isrc tools/gguf_map_check.cc -o build/gguf_map_check  # host-only: the qwen35 GGUF map vs an MLX bf16 checkpoint
 clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framework IOKit -framework IOSurface tools/load_plan.mm -o build/load_plan  # dry-run start-up planner (headers only): run.sh plan
 clang++ -std=c++20 -O2 -Isrc tools/kvelastic_test.cc -o build/kvelastic_test  # host-only: elastic KV (issue #24): the real Scheduler + ElasticKV + ledger, two engines on one budget

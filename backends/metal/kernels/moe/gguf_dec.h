@@ -35,8 +35,27 @@ inline void gg_ld16s(device const uchar* p, thread uchar* o) {
   for (int i = 0; i < 8; i++) *(thread ushort*)(o + 2 * i) = *(device const ushort*)(p + 2 * i);
 }
 
+// NVFP4 (ET 100, an inferd id, not a ggml type; nvfp4-mac lane, 16 Dec 2026): NVIDIA ModelOpt's routed experts as the
+// checkpoint stores them, rows repacked without changing a value (src/formats/nvfp4.h):
+//   row = 16-byte header (fp32 weight_scale_2, 12 zero bytes) + K / 256 blocks of 144 B: 128 B of e2m1 codes (two a
+//   byte, even element in the low nibble, as the file) then the 16 e4m3 block scales of those 256 values (one per 16).
+// w = e2m1(code) x e4m3(scale) x weight_scale_2. Decoded here as q = 2 x e2m1 (an integer: 0, 1, 2, 3, 4, 6, 8, 12 and
+// their negatives) and a = fp32(e4m3 x weight_scale_2) x 0.5 (the 0.5 is exact). The activations stay bf16 (W4A16):
+// NVIDIA's W4A4 also quantises them with the static input_scale, which is not read here.
+constant constexpr int kNvHdr = 16, kNvBlk = 144;
+inline float nv_e4m3(uint b) {  // e4m3fn -> float (0x7f / 0xff are NaN in the format; the loader rejects them)
+  const uint e = (b >> 3) & 15u, m = b & 7u;
+  const float v = e ? as_type<float>(((e + 120u) << 23) | (m << 20)) : float(m) * 0x1p-9f;
+  return (b & 0x80u) ? -v : v;
+}
+inline half nv_e2m1x2(uint c) {  // 2 x e2m1(c): magnitudes 0, 1, 2, 3, 4, 6, 8, 12 as nibbles of one constant
+  const half v = half((0xC8643210u >> (4u * (c & 7u))) & 15u);
+  return (c & 8u) ? -v : v;
+}
+
 // 16 consecutive weights of a native row at column k, decoded once: w_i = a * q[i] - b (b = 0 for the symmetric
-// types), q[i] the quantised value as an exact float. ET: the ggml type id (8 Q8_0, 12 Q4_K, 13 Q5_K, 14 Q6_K, 23 IQ4_XS).
+// types), q[i] the quantised value as an exact float. ET: the ggml type id (8 Q8_0, 12 Q4_K, 13 Q5_K, 14 Q6_K, 23 IQ4_XS),
+// or 100 for NVFP4 (above).
 // q: the quantised values (integers |q| <= 127, or IQ4_XS's codebook values), exact in half: half the registers of
 // float, so a gate / up pair decoded once for several rows does not spill (the values, and every result, unchanged).
 struct GG16 { half q[16]; float a, b; };
@@ -78,6 +97,13 @@ inline void gg_dec16(device const uchar* row, int k, thread GG16& d, threadgroup
 #pragma unroll
     for (int i = 0; i < 16; i++) d.q[i] = half((int)(((q[i] >> nsh) & 15) | (((h[i] >> hsh) & 3) << 4)) - 32);
     d.a = gg_half(b + 208) * float(((device const char*)b)[192 + (o >> 4)]);
+  } else if (ET == 100) {  // NVFP4
+    device const uchar* b = row + kNvHdr + (k >> 8) * kNvBlk;
+    const int o = k & 255;
+    *(thread uint2*)q = *(device const uint2*)(b + (o >> 1));  // 8 bytes: 16 codes
+#pragma unroll
+    for (int i = 0; i < 8; i++) { d.q[2 * i] = nv_e2m1x2(q[i] & 15u); d.q[2 * i + 1] = nv_e2m1x2(q[i] >> 4); }
+    d.a = nv_e4m3(b[128 + (o >> 4)]) * *(device const float*)row * 0.5f;
   } else {  // IQ4_XS
     device const uchar* b = row + (k >> 8) * 136;
     const int o = k & 255, j = o >> 5, hi = (o >> 4) & 1;

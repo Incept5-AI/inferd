@@ -121,7 +121,7 @@ inline void Qwen35::encode_ple(Enc& e, const Layer& ly, int T, int S) {
   const int H = cfg.hidden, HH = cfg.hc * H;
   struct { int heads, W, rows_per_part, bits; } ga{ngram.heads, ple_table.W, ple_table.rows_per_part, ple_table.bits};
   auto& t = ple_table;
-  const bool host_ple = !t.mapped.empty();
+  const bool host_ple = t.on_ssd();
   const BufRef emb = host_ple ? ple_host_emb() : ple_emb;
   if (!host_ple) {
     e.k("ple_gather").buf(0, t.w[0]).buf(1, t.w[1]).buf(2, t.w[2]).buf(3, t.w[3]).buf(4, t.s[0]).buf(5, t.s[1])

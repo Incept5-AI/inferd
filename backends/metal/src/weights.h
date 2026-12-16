@@ -54,6 +54,24 @@ struct Checkpoint {
     if (!gq_reopen) gq_reopen = std::make_unique<formats::GgufQwen4Source>(gg);
     return gq_reopen->native ? gq_reopen.get() : nullptr;
   }
+  // An NVIDIA ModelOpt NVFP4 Qwen4 checkpoint (nvfp4-mac lane): the source whose native expert stacks and FP8 n-gram
+  // table the loaders read (formats/qwen4_hf.h, `native`). The converted source's own reader when there is one; after a
+  // conversion-cache hit (an entry without them) the checkpoint is opened again here, headers only. nullptr otherwise.
+  mutable std::unique_ptr<formats::Qwen4HfSource> nv_reopen;
+  mutable int nv_state = -1;  // -1 unknown, 0 none, 1 the converted source's, 2 nv_reopen
+  const formats::Qwen4HfSource* nv_native() const {
+    if (nv_state < 0) {
+      nv_state = 0;
+      if (auto* c = dynamic_cast<const formats::ConvertedSource*>(src.get()))
+        if (auto* q = dynamic_cast<const formats::Qwen4HfSource*>(c->inner.get())) nv_state = q->native ? 1 : 0;
+      if (!nv_state && qwen4_hf(path0)) {
+        auto q = std::make_unique<formats::Qwen4HfSource>(path0);
+        if (q->native) nv_reopen = std::move(q), nv_state = 2;
+      }
+    }
+    if (nv_state == 1) return dynamic_cast<const formats::Qwen4HfSource*>(dynamic_cast<const formats::ConvertedSource*>(src.get())->inner.get());
+    return nv_state == 2 ? nv_reopen.get() : nullptr;
+  }
   // The source for a directory: the safetensors index as it is (today's path: an MLX checkpoint and no LOAD_QUANT),
   // or a ConvertedSource over it for an HF-named checkpoint (names + sanitize, exact) and / or LOAD_QUANT (lossy).
   static std::unique_ptr<formats::TensorSource> open(const std::string& d, const formats::NameMap& m, int quant = -1) {

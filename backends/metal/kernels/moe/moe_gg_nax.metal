@@ -7,6 +7,7 @@
 //   Q6_K         code = q6 - 32,           b = 0
 //   Q8_0         code = q,                 b = 0
 //   IQ4_XS       code = kIQ4NL[q],         b = 0
+//   NVFP4 (100)  code = 2 x e2m1(q),       b = 0   (runs of 16: one e4m3 block scale each; a = e4m3 x scale_2 / 2)
 // Then sum_k w_k x_k = a * P - b * X with P = sum_k code_k x_k (matmul2d, fp32) and X = sum_k x_k (fp32, in k order).
 // (13 Dec: a first version staged unsigned codes with a +32 / +128 offset folded into b; on UD-IQ4_XS its P1024 KL
 // median was 14% above the fp32 simdgroup route's, the offset's cancellation amplifying the tensor op's rounding.) The decode of the blocks is gguf_dec.h's
@@ -32,7 +33,7 @@ kernel void gg_gqmm_nax(device const bfloat* A [[buffer(0)]], device const uchar
                         device const int4* tiles [[buffer(4)]], device bfloat* C [[buffer(5)]],
                         constant GgGqmmArgs& p [[buffer(6)]], uint2 tg [[threadgroup_position_in_grid]],
                         uint tid [[thread_index_in_threadgroup]]) {
-  constexpr int RL = ET == 14 ? 16 : 32, NR = BK / RL, NT = 32 * NSG, SEG = BK / 32;  // NT threads; SEG 32-value runs a row
+  constexpr int RL = ET == 14 || ET == 100 ? 16 : 32, NR = BK / RL, NT = 32 * NSG, SEG = BK / 32;  // NT threads; SEG 32-value runs a row
   constexpr bool HB = ET == 12 || ET == 13;  // a nonzero b (dmin * m): Q4_K / Q5_K only
   threadgroup bfloat As[TM * BK];
   threadgroup char Ws[TN * BK];
@@ -123,3 +124,4 @@ GG_GQMM_NAX(12)
 GG_GQMM_NAX(13)
 GG_GQMM_NAX(14)
 GG_GQMM_NAX(23)
+GG_GQMM_NAX(100)

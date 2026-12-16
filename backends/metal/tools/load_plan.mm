@@ -70,6 +70,15 @@ int main(int argc, char** argv) {
     else if (ti.dtype == "U32" || k.find(".scales") != std::string::npos || k.find(".biases") != std::string::npos) quantised += ti.nbytes;
     else other += ti.nbytes;
   }
+  // NVIDIA NVFP4 (nvfp4-mac): the routed experts load natively (not in ck.t; GPU memory at their repacked size) and
+  // the FP8 n-gram table is always read from the checkpoint per step (never GPU memory, so not in the weights)
+  size_t nv_native = 0, ngram_fp8 = 0;
+  if (const formats::Qwen4HfSource* nv = ck.nv_native()) {
+    for (auto& [c, s] : nv->nv_src) nv_native += (size_t)s.E * s.N * formats::nvfp4::row_bytes(s.K);
+    for (auto& [p, f] : nv->ng_fp8) ngram_fp8 += f.shards.size() * (size_t)(f.R * f.W);
+    file_bytes += nv_native;
+    other += nv_native;
+  }
   const bool gg = ck.src->kind().find("gguf") != std::string::npos;
   size_t read_bytes = file_bytes;  // what a cold start reads: a GGUF's own (4-6 bit) bytes, not the bf16 view
   if (gg) { struct stat st; if (stat(dir.c_str(), &st) == 0) read_bytes = (size_t)st.st_size; }
@@ -114,6 +123,8 @@ int main(int argc, char** argv) {
   // run.sh's drafter memory guard reads this: the engine leaves the table on the SSD when it is over RAM / 4 (PLE_SSD
   // auto, models/qwen4: 11.9 GiB of Qwen4-35B-A3B's 4-bit table on a 32 GB Mac), so it is not GPU memory there
   if (ngram) printf("  PLE n-gram table %.2f GiB (in the weights above; left on the SSD when over RAM / 4: PLE_SSD)\n", ngram / G);
+  if (nv_native) printf("  NVFP4 routed experts %.2f GiB, native (in the weights above)\n", nv_native / G);
+  if (ngram_fp8) printf("  PLE n-gram table (FP8, %.2f GiB) read from the checkpoint per step: not GPU memory\n", ngram_fp8 / G);
   if (cfg.qwen4 && mtp) printf("  MTP head %.2f GiB (in the weights above; loaded only when it drafts: MTP=1)\n", mtp / G);
   printf("  start: run.sh start --model %s [--quant <row>] [--preset exact|fast]; a LOSSY row is never a preset default\n", dir.c_str());
   return 0;

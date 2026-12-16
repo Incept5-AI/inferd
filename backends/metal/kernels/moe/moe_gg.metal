@@ -296,6 +296,7 @@ GG_TUNED(12)
 GG_TUNED(13)
 GG_TUNED(14)
 GG_TUNED(23)
+GG_TUNED(100)
 
 // ---- Mid-size steps (GGUF_NATIVE_ROWS < T <= GGUF_NATIVE_UROWS): every unique routed expert read once ----
 // The ROW_INV unique-expert launches (kernels/moe/moe_x.metal: xmoe_planu's CSR plan, xmoe_combu's combine) with the
@@ -422,6 +423,7 @@ GG_UNIQ(12)
 GG_UNIQ(13)
 GG_UNIQ(14)
 GG_UNIQ(23)
+GG_UNIQ(100)
 
 // A native GEMV for tests and tools: y[r, n] = sum_k W[n][k] * x[r][k] (float out), W [N] rows of rb bytes (ET).
 // grid: threadgroups (ceil(N / 8), R), 256 threads.
@@ -461,6 +463,7 @@ GG_TYPE(12)
 GG_TYPE(13)
 GG_TYPE(14)
 GG_TYPE(23)
+GG_TYPE(100)
 
 // ---- Steps of many rows (prefill): a gathered GEMM over expert-sorted rows (moe_sort), own code ----
 // 16 consecutive weights at column k of a native row, as values: w = A * q - B, formed exactly as gg_dot16 forms them.
@@ -500,6 +503,11 @@ inline void gg_deq16(device const uchar* row, int k, thread float* w, threadgrou
     const float dl = gg_half(b + 208) * float(((device const char*)b)[192 + (o >> 4)]);
 #pragma unroll
     for (int i = 0; i < 16; i++) w[i] = dl * float((int)(((q[i] >> nsh) & 15) | (((h[i] >> hsh) & 3) << 4)) - 32);
+  } else if (ET == 100) {  // NVFP4 (gguf_dec.h): w = a * q, as gg_dec16 forms them
+    GG16 d;
+    gg_dec16<100>(row, k, d, tq);
+#pragma unroll
+    for (int i = 0; i < 16; i++) w[i] = d.a * float(d.q[i]);
   } else {
     device const uchar* b = row + (k >> 8) * 136;
     const int o = k & 255, j = o >> 5, hi = (o >> 4) & 1;
@@ -594,3 +602,4 @@ GG_GQMM(12)
 GG_GQMM(13)
 GG_GQMM(14)
 GG_GQMM(23)
+GG_GQMM(100)

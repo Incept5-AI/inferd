@@ -14,8 +14,10 @@ struct MoeW {  // one stacked affine matrix [E, N, K]
   size_t rb = 0;
 };
 
-// A GGUF_NATIVE expert stack (the canonical weights' source tensors, stacked along N per expert).
-inline MoeW load_moe_native(Gpu& g, const formats::GgufQwen4Source& src, const std::vector<std::string>& prefixes) {
+// A native expert stack (the canonical weights' source tensors, stacked along N per expert): GGUF_NATIVE blocks
+// (formats::GgufQwen4Source) or NVIDIA NVFP4 rows (formats::Qwen4HfSource, type 100).
+template <class Src>
+inline MoeW load_moe_native(Gpu& g, const Src& src, const std::vector<std::string>& prefixes) {
   std::vector<std::string> canon;
   for (auto& p : prefixes) canon.push_back(p + ".weight");
   const auto st = src.native_stack(canon);

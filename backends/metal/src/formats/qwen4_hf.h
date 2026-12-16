@@ -17,6 +17,12 @@
 //     down_proj [E, H, I] -> switch_mlp.down_proj; per-expert experts.e.*_proj stacked as [E, N, K]
 //   - block_inject_weight rows appended to input_mix_weight_down (the hyper-connection down projection)
 //   - n-gram shard_i (equal row shards) re-split into one table per head (ngram_embedding.h) by the head sizes
+// NVIDIA ModelOpt NVFP4 checkpoints (nvidia/Qwen4-35B-A3B-NVFP4, RadixArk's; nvfp4-mac lane, 16 Dec 2026): routed
+// experts NVFP4 (formats/nvfp4.h), the n-gram table FP8 E4M3 with one F32 scale, the rest bf16. Such a checkpoint is
+// served natively (`native`): the expert stacks and the FP8 table leave this source's tensor set (never decoded, never
+// re-quantised, never written to the conversion cache). The loaders read the experts through native_stack /
+// native_read (rows repacked, no value changed; kernels/moe/gguf_dec.h type 100) and the table through ngram_fp8
+// (rows read from the file per step: PleTable). Only the routed experts may be NVFP4.
 // Every value transform is exact relative to mlx-lm's (same fp32 arithmetic and rounding); quantisation happens in the
 // ConvertedSource. Host-only: plain C++.
 #pragma once
@@ -26,6 +32,7 @@
 #include <regex>
 #include "source.h"
 #include "affine.h"
+#include "nvfp4.h"
 
 namespace formats {
 
@@ -56,6 +63,90 @@ struct Qwen4HfSource : TensorSource {
   std::vector<Recipe> rec;  // synthesised tensor i has fd = -(i + 1)
   size_t n_fp8 = 0;
 
+  // ---- NVFP4 (native): see the header comment
+  bool native = false;
+  struct NvPart { TensorInfo w, sc, s2; };
+  struct NvStack { int64_t E = 0, N = 0, K = 0; std::vector<NvPart> parts; };  // one part per expert
+  std::map<std::string, NvStack> nv_src;  // canonical switch_mlp weight name -> the per-expert source tensors
+  struct NgramFp8 {  // the FP8 n-gram table as the checkpoint stores it: equal row shards [R, W], one scale
+    std::vector<TensorInfo> shards;
+    int64_t R = 0, W = 0;
+    float scale = 0;
+    std::vector<int64_t> sizes, offs;  // the checkpoint's head sizes and offsets (the engine checks its own against them)
+  };
+  std::map<std::string, NgramFp8> ng_fp8;  // canonical table prefix (...ngram_embedding) -> table
+  struct NativeStack { uint32_t type = 0; int E = 0, N = 0, K = 0; size_t rb = 0; std::vector<std::string> srcs; std::vector<int> ns; };
+  // An NVFP4 weight: U8 codes with an F8_E4M3 weight_scale and an F32 weight_scale_2 beside it.
+  bool nv_weight(const std::string& k) const {
+    const auto& T = inner->t;
+    auto it = T.find(k);
+    return it != T.end() && it->second.dtype == "U8" && T.count(k + "_scale") && T.count(k + "_scale_2");
+  }
+  NvPart nv_part(const std::string& k) const {
+    const auto& T = inner->t;
+    const TensorInfo &w = T.at(k), &sc = T.at(k + "_scale"), &s2 = T.at(k + "_scale_2");
+    if (w.shape.size() != 2 || w.shape[0] < 1 || w.shape[1] < 1) bad(k, "NVFP4: expected a 2-D U8 weight");
+    const int64_t N = w.shape[0], K = w.shape[1] * 2;
+    if (K % nvfp4::kBlock) bad(k, "NVFP4: K " + std::to_string(K) + " is not a multiple of 256");
+    if (sc.dtype != "F8_E4M3" || sc.shape != std::vector<int64_t>{N, K / 16}) bad(k + "_scale", "NVFP4: expected F8_E4M3 [N, K / 16]");
+    if (s2.dtype != "F32" || s2.nbytes != 4) bad(k + "_scale_2", "NVFP4: expected an F32 scalar");
+    return {w, sc, s2};
+  }
+  bool native_has(const std::string& c) const { return nv_src.count(c) > 0; }
+  NativeStack native_stack(const std::vector<std::string>& canon) const {
+    NativeStack st;
+    for (auto& c : canon) {
+      auto it = nv_src.find(c);
+      if (it == nv_src.end()) bad(c, "not a native NVFP4 stack");
+      const NvStack& s = it->second;
+      if (st.srcs.empty()) { st.type = nvfp4::kType; st.E = (int)s.E; st.K = (int)s.K; st.rb = nvfp4::row_bytes(s.K); }
+      else if (s.E != st.E || s.K != st.K) bad(c, "parts of one native stack differ in shape");
+      st.srcs.push_back(c);
+      st.ns.push_back((int)s.N);
+      st.N += (int)s.N;
+    }
+    if (st.srcs.empty()) bad(dir, "empty native stack");
+    return st;
+  }
+  size_t native_bytes(const NativeStack& st) const { return (size_t)st.E * st.N * st.rb; }
+  // dst[e][n] = row n (parts stacked along N) of expert e, repacked (nvfp4::pack_row); in parallel over experts. A NaN
+  // block scale or a non-finite / zero weight_scale_2 stops the load.
+  void native_read(const NativeStack& st, uint8_t* dst, size_t cap) const {
+    if (cap < native_bytes(st)) bad(dir, "native stack: destination too small");
+    const Qwen4HfSource* self = this;
+    const NativeStack* sp = &st;
+    dispatch_apply((size_t)st.E, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t e) {
+      int n0 = 0;
+      for (size_t i = 0; i < sp->srcs.size(); i++) {
+        const NvPart& p = self->nv_src.at(sp->srcs[i]).parts[e];
+        const int64_t N = sp->ns[i], K = sp->K;
+        std::vector<uint8_t> q((size_t)(N * K / 2)), sc((size_t)(N * K / 16));
+        float s2 = 0;
+        if (p.w.nbytes != q.size() || p.sc.nbytes != sc.size()) self->bad(sp->srcs[i], "NVFP4 expert " + std::to_string(e) + ": sizes");
+        self->read_range(p.w, 0, q.size(), q.data());
+        self->read_range(p.sc, 0, sc.size(), sc.data());
+        self->read_range(p.s2, 0, 4, &s2);
+        if (!std::isfinite(s2) || s2 == 0) self->bad(sp->srcs[i], "NVFP4 expert " + std::to_string(e) + ": weight_scale_2 is not finite and nonzero");
+        for (uint8_t b : sc)
+          if (nvfp4::e4m3_nan(b)) self->bad(sp->srcs[i], "NVFP4 expert " + std::to_string(e) + ": a NaN block scale");
+        for (int64_t n = 0; n < N; n++)
+          nvfp4::pack_row(q.data() + n * (K / 2), sc.data() + n * (K / 16), s2, K, dst + ((size_t)e * sp->N + n0 + n) * sp->rb);
+        n0 += (int)N;
+      }
+    });
+  }
+  const NgramFp8* ngram_fp8(const std::string& canon_prefix) const {
+    auto it = ng_fp8.find(canon_prefix);
+    return it == ng_fp8.end() ? nullptr : &it->second;
+  }
+  // A ModelOpt NVFP4 checkpoint: any routed-expert weight in NVFP4 (the index alone, no tensor read).
+  static bool nvfp4_dir(const SafetensorsSource& s) {
+    static const std::regex xp(R"(.*\.mlp\.experts\.\d+\.(gate_proj|up_proj|down_proj)\.weight)");
+    for (auto& [k, ti] : s.t)
+      if (ti.dtype == "U8" && s.t.count(k + "_scale_2") && std::regex_match(k, xp)) return true;
+    return false;
+  }
+
   static bool ends(const std::string& s, const std::string& x) {
     return s.size() >= x.size() && s.compare(s.size() - x.size(), x.size(), x) == 0;
   }
@@ -84,6 +175,7 @@ struct Qwen4HfSource : TensorSource {
     nocache = inner->nocache;
     cfg = inner->cfg;
     const auto& T = inner->t;
+    native = nvfp4_dir(*inner);
     auto canon = [](const std::string& k) {
       return k.rfind("model.language_model.", 0) == 0 ? "model." + k.substr(21) : k;
     };
@@ -95,6 +187,9 @@ struct Qwen4HfSource : TensorSource {
     for (auto& [k, ti] : T) {
       if (k.rfind("model.visual.", 0) == 0) continue;
       if (ends(k, ".weight_scale_inv") || ends(k, "ngram_embedding.weight_scale")) continue;  // read with their weights
+      if (native && ends(k, ".weight_scale") && nv_weight(k.substr(0, k.size() - 6))) continue;  // NVFP4: with the weight
+      if (native && ends(k, ".weight_scale_2") && nv_weight(k.substr(0, k.size() - 8))) continue;
+      if (native && ends(k, ".input_scale") && nv_weight(k.substr(0, k.size() - 11) + "weight")) continue;  // W4A16: unused
       if (ends(k, "ple_embedding.ngram_heads_offsets") || ends(k, "ple_embedding.ngram_heads_vocab_sizes")) continue;
       std::smatch m;
       if (std::regex_match(k, m, xpert)) { experts[{m[1].str(), m[3].str()}][std::stoi(m[2].str())] = k; continue; }
@@ -109,6 +204,7 @@ struct Qwen4HfSource : TensorSource {
         continue;
       }
       const std::string c = canon(k);
+      if (native && nv_weight(k)) bad(k, "NVFP4 outside the routed experts is not supported");
       if (ends(k, "mlp.experts.gate_up_proj")) {  // fused bf16 [E, 2I, H]: gate rows [0, I), up rows [I, 2I)
         if (ti.dtype != "BF16" || ti.shape.size() != 3 || ti.shape[1] % 2) bad(k, "expected BF16 [E, 2I, H]");
         const int64_t E = ti.shape[0], I = ti.shape[1] / 2, H = ti.shape[2];
@@ -134,6 +230,20 @@ struct Qwen4HfSource : TensorSource {
       if (!es.count(0) || !es.count((int)E - 1)) bad(base, "experts not numbered 0..E-1");
       const TensorInfo& t0 = T.at(es.at(0));
       if (t0.shape.size() != 2) bad(es.at(0), "expected a 2-D expert weight");
+      if (native && nv_weight(es.at(0))) {  // NVFP4: the native stack (no synthesised tensor)
+        NvStack ns;
+        for (int64_t e = 0; e < E; e++) {
+          const std::string& k = es.at((int)e);
+          if (!nv_weight(k)) bad(k, "an expert of an NVFP4 stack is not NVFP4");
+          ns.parts.push_back(nv_part(k));
+          const auto& w = ns.parts.back().w;
+          if (e == 0) ns.N = w.shape[0], ns.K = w.shape[1] * 2;
+          else if (w.shape[0] != ns.N || w.shape[1] * 2 != ns.K) bad(k, "experts differ in shape");
+        }
+        ns.E = E;
+        nv_src[canon(base) + ".switch_mlp." + proj + ".weight"] = std::move(ns);
+        continue;
+      }
       Recipe r{Recipe::Experts, {}, E, t0.shape[0], t0.shape[1]};
       for (int64_t e = 0; e < E; e++) {
         const std::string& k = es.at((int)e);
@@ -173,6 +283,31 @@ struct Qwen4HfSource : TensorSource {
       for (int i = 0; i < ns; i++) {
         const TensorInfo& ti = T.at(sh.at(i));
         if (ti.shape != s0.shape || ti.dtype != s0.dtype) bad(sh.at(i), "n-gram shards differ in shape or dtype");
+      }
+      if (native && s0.dtype == "F8_E4M3") {  // the FP8 table as stored: read per row by PleTable (no synthesised heads)
+        const std::string sk = p + ".weight_scale";
+        if (!T.count(sk)) bad(sk, "FP8 n-gram table without a weight_scale");
+        const TensorInfo& st = T.at(sk);
+        NgramFp8 nf;
+        if (st.dtype == "F32" && st.nbytes == 4) inner->read(st, &nf.scale);
+        else if (st.dtype == "BF16" && st.nbytes == 2) { uint16_t h = 0; inner->read(st, &h); nf.scale = bf16_f(h); }
+        else bad(sk, "FP8 n-gram table scale is not an F32 or BF16 scalar");
+        if (!std::isfinite(nf.scale)) bad(sk, "not finite");
+        nf.R = R, nf.W = W, nf.sizes = sizes, nf.offs = offs;
+        for (int i = 0; i < ns; i++) {
+          const TensorInfo& ti = T.at(sh.at(i));
+          if (ti.fd < 0 || ti.nbytes != (size_t)(R * W)) bad(sh.at(i), "FP8 n-gram shard bytes");
+          nf.shards.push_back(ti);
+        }
+        int64_t total = 0;
+        for (size_t h = 0; h < sizes.size(); h++) {
+          if (offs[h] != total) bad(pe + "ngram_heads_offsets", "offsets do not follow the sizes");
+          total += sizes[h];
+        }
+        if (total > (int64_t)ns * R || total <= (int64_t)(ns - 1) * R) bad(p, "head sizes do not fit the shards");
+        ng_fp8[canon(p)] = std::move(nf);
+        n_fp8++;
+        continue;
       }
       uint16_t ts = 0;
       if (s0.dtype == "F8_E4M3") {
@@ -240,8 +375,10 @@ struct Qwen4HfSource : TensorSource {
           o[i * K + j] = f_bf16(e4m3_f(b[i * K + j]) * sc[(i / 128) * bc + j / 128]);
     });
   }
-  std::string id() const override { return inner->id() + "-qwen4hf1"; }
-  std::string kind() const override { return std::string("safetensors+hf-qwen4") + (fp8 ? "+fp8" : ""); }
+  std::string id() const override { return inner->id() + (native ? "-qwen4hf1nv1" : "-qwen4hf1"); }
+  std::string kind() const override {
+    return std::string("safetensors+hf-qwen4") + (fp8 ? "+fp8" : "") + (native ? "+nvfp4 (routed experts and the n-gram table native)" : "");
+  }
 };
 
 }  // namespace formats
