@@ -1,6 +1,6 @@
 # inferd knobs
 
-Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 581 knobs: 53 same-bits, 93 bit-changing, 236 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 81 experimental, 118 tooling.
+Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 597 knobs: 53 same-bits, 99 bit-changing, 246 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 81 experimental, 118 tooling.
 
 Values are those after the preset layer and before any model rule; `*` = the default has a model / machine / launch rule (see the doc). `--knobs` (or `INFERD_KNOBS=1`) prints the same table from a binary; `--print-config` prints the values a loaded server resolved.
 
@@ -22,7 +22,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `FN_ATTN_P16` | 0 | 0 | 1 | 0 | bit-changing | flash-next | Flash-Next attn_fn (decode / verify rows, QSA tiles): bf16 P instead of the hi/lo split (PPrec HiLo, the exact default since 22 Nov); on in `legacy` |
 | `FN_ROUTER_BF16` | 0 | 0 | 1 | 0 | bit-changing | flash-next | Flash-Next prefill (>= FN_ROUTER_GEMM rows): bf16 router logits (the bf16 GEMM) instead of fp32 (split-K GEMM, fp32 out, as decode); on in `legacy` |
 
-## correctness (93)
+## correctness (99)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -93,7 +93,13 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `DS_INDEX_DEC` | bit-changing | deepseek | 1 | 1 | 1 | 1 | DeepSeek V4.1: indexer scores of decode rows (< DS_INDEX_GEMM_ROWS) through ds_index_dec (fp32, fixed order); 0 = ds_index_score |
 | `DS_CONE` | bit-changing | deepseek | 1 | 1 | 1 | 1 | DeepSeek V4.1: exact prefill cone (the decoder half of a prompt chunk on its last window + 19 x 127 rows only). Default since 21 Nov 23:00: last-position logits bit-identical to every row at 4k / 8k / 16k / 64k, ds_attn3 and HL (c6b, c7, pfE vs pfF); prefill 16k 1,041 -> 1,785 tok/s; 0 = every row |
 | `DS_DSPARK` | bit-changing | deepseek | 0 | 0 | 0 | 0 | DeepSeek V4.1 server: DSpark drafts (the checkpoint's mtp.0-2) for a greedy request decoding alone, verifying up to this many a round (0 off); output identical |
+| `DS_LIVE_REUSE` | bit-changing | deepseek | 0 | 0 | 0 | 0 | DeepSeek V4.1 server (ds-mac, 15 Dec; a count since copy drafts: only while at most this many requests are admitted, because with many agents the short resumed chunks cannot be packed): prefix reuse also from a cached sequence's live state (prompt + the reply it decoded) when that is a prefix of the... |
 | `DS_DSPARK_SEQS` | bit-changing | deepseek | 1 | 1 | 1 | 1 | DeepSeek V4.1 server with DS_DSPARK (ds-mac, 15 Dec): drafted rounds also when 2..this many greedy requests decode together and none prefills or waits: each drafts its own block and one verify step takes every request's anchor + drafts (all_rows items, decode-shaped, <= DS_ROWS rows in total, so eve... |
+| `DS_COPY_DRAFT` | bit-changing | deepseek | 0 | 0 | 0 | 0 | DeepSeek V4.1 server (ds-mac, 15 Dec): context-copy drafts beside DSpark: up to this many tokens that followed the longest recent earlier match (>= DS_COPY_MIN tokens) of the request's last tokens; a round takes them instead of DSpark's when there are more; verified the same way, so output identical... |
+| `DS_VERIFY_ROWS` | bit-changing | deepseek | 8 | 8 | 8 | 8 | DeepSeek V4.1 (ds-mac, 15 Dec): a verify item (DSpark / copy drafts, all_rows) of up to this many rows counts as decode-shaped, so its rows take the row kernels as decode rows do (prompt chunks keep DS_MID_DEC). Above 8 only with deeper copy drafts; bits per row must equal plain decode (served --ref... |
+| `DS_COPY_HYBRID` | bit-changing | deepseek | 0 | 0 | 0 | 0 | DeepSeek V4.1 server, alone rounds (ds-mac): after DSpark's drafts, the copy continuation of the text plus those drafts (up to DS_VERIFY_ROWS rows in all); verified the same way, so output identical |
+| `DS_SPEC_SAMPLE` | bit-changing | deepseek | 0 | 0 | 0 | 0 | DeepSeek V4.1 server (ds-mac): sampled requests (temperature > 0, no logits processing or logprobs) take DSpark / copy rounds with speculative sampling: a draft is accepted with probability p(d) under the plain sampler's distribution, a rejection draws from p without d; lossless in distribution, gre... |
+| `DS_COPY_MIN` | bit-changing | deepseek | 3 | 3 | 3 | 3 | DeepSeek V4.1 server: the shortest match (tokens) DS_COPY_DRAFT copies from |
 | `DS_DSPARK_MULTI_K` | bit-changing | deepseek | 3 | 3 | 3 | 3 | DeepSeek V4.1 server: drafts each request verifies in a drafted round of 2+ requests (DS_DSPARK_SEQS; fixed depth, capped so the step stays within DS_ROWS rows) |
 | `DS_DSPARK_HEAD16` | bit-changing | deepseek | 0 | 0 | 0 | 0 | DeepSeek V4.1 DSpark: the drafter's head (5 rows x 129,280) as a bf16 GEMM rather than the fp32 row kernels (drafts only; output unchanged) |
 | `DS_DSPARK_TOP64` | bit-changing | deepseek | 0 | 0 | 0 | 0 | DeepSeek V4.1 DSpark: the Markov bias on the head's top-64 candidates only (TF 1.3.2's form; drafts only, output unchanged). Off since 22 Nov: the checkpoint's rule biases the whole vocabulary (dr1: prose 0.63 -> 1.05 drafts accepted a round at K=5, code 2.54 -> 2.71) |
@@ -120,7 +126,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `X1_PICK` | bit-changing | all | 0 | 0 | 0 | 0 | StepPipeline (refactor X1, stage 2): a greedy row without a grammar or logit processing takes its token from the GPU's pick ring (row_pick: the host argmax's rule, lowest index on ties) instead of a host argmax over the logits, and a lone decode row's token is fed from the previous step's pick on th... |
 | `X1_LOOK` | bit-changing | all | 0 | 0 | 0 | 0 | StepPipeline (refactor X1, stage 3; needs X1_PICK=1 and no drafter): while every running request decodes greedily with no grammar, logit processing or logprobs and nothing waits, step n+1 (tokens fed from step n's picks on the GPU) is recorded and submitted before step n's picks are read. Drains (wa... |
 
-## perf (247)
+## perf (257)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -149,6 +155,11 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `INK_SPEC_MIXED` | bit-changing? | inkling | 0 | 0 | 0 | 0 | ink_server: let drafts ride in steps that carry a prefill chunk. Read in tools/ink_server.mm |
 | `INK_SPEC_PRIOR` | bit-changing? | inkling | 1 | 1 | 1 | 1 | ink_server: a new request starts from the server-wide acceptance rate and probe interval; 0 = from 0.5 and 8. Read in tools/ink_server.mm |
 | `INK_SPEC_GPROBE` | bit-changing? | inkling | 1 | 1 | 1 | 1 | ink_server: one draft-probe cadence per server; 0 = per request. Read in tools/ink_server.mm |
+| `DS_LIVE_MIN` | bit-changing? | deepseek | 256 | 256 | 256 | 256 | DeepSeek V4.1 server, DS_LIVE_REUSE: a live resume only when it saves at least this many tokens over the prompt-end snapshot (a short reply re-prefills with the new turn in one packable chunk; a resume would leave an unpackable small one) |
+| `DS_COPY_POLICY` | bit-changing? | deepseek | 0 | 0 | 0 | 0 | DeepSeek V4.1 server, copy drafts: 1 = take them when their expected accepted tokens (from the request's copy acceptance EMA) beat DSpark's at its depth; 0 = when there are more of them |
+| `DS_COPY_DSPARK_P` | bit-changing? | deepseek | 0* | 0* | 0* | 0* | DeepSeek V4.1 server, DS_COPY_POLICY 1: DSpark's acceptance per draft assumed in the comparison [default: 0.65] |
+| `DS_COPY_P0` | bit-changing? | deepseek | 0* | 0* | 0* | 0* | DeepSeek V4.1 server, DS_COPY_POLICY 1: a request's starting copy acceptance per token (its first copy rounds are capped at the depth where p^d >= 0.3) [default: 0.7] |
+| `DS_DSPARK_BATCH` | bit-changing? | deepseek | 1 | 1 | 1 | 1 | DeepSeek V4.1 server, drafted rounds of 2+ requests (ds-mac, 15 Dec): every request's drafter pass in one command buffer, and the keeps + drafter ingests in another (one wait each instead of one per request); the same kernels and inputs, so the same drafts and output. 0 = one buffer per request |
 | `DS_DSPARK_XQMV` | bit-changing? | deepseek | 1 | 1 | 1 | 1 | DeepSeek V4.1 DSpark (default since 22 Nov, with HEAD8 in dx1): the drafter's routed experts through ds_xplan + ds_xqmv (each picked expert read once for the block's rows) rather than one gather GEMV per (row, pick); drafts only, output unchanged |
 | `DS_DSPARK_HEAD8` | bit-changing? | deepseek | 1 | 1 | 1 | 1 | DeepSeek V4.1 DSpark (default since 22 Nov; dx1: drafter 4.1 -> 3.5 ms, acceptance unchanged, prose 2k/16k +5/+6%): the drafter's head from an MXFP8 copy of the target head's first DS_DSPARK_VOCAB rows, made at load (half the bytes of bf16; drafts only, output unchanged) |
 | `DS_DSPARK_MKFUSE` | bit-changing? | deepseek | 1 | 1 | 1 | 1 | DeepSeek (default since 22 Nov, dp2 part b: with the other, the XQMV drafter 3.47 -> 3.38 ms a pass, code 16k fixed K=3 69.5 -> 70.3 tok/s, the same drafts and accepted histogram, tokens == plain) V4.1 DSpark: the Markov chain in W + 1 dispatches instead of 2W (each row's ds_markov_part threadgroups... |
@@ -346,7 +357,12 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `ANE_MIN_ROWS` | bit-changing? | qwen dense | 1024 | 1024 | 1024 | 1024 | ANE split from this many rows |
 | `DS_QMV_ROWS` | bit-changing? | deepseek | 8 | 8 | 8 | 8 | DeepSeek: GEMV up to this many rows |
 | `DS_GEMM16_ROWS` | bit-changing? | deepseek | 16 | 16 | 16 | 16 | DeepSeek: bf16 GEMM from this many rows |
-| `DS_XQMV` | bit-changing? | deepseek | 0 | 0 | 0 | 0 | DeepSeek MoE: from this many rows up to DS_GATHER_ROWS (decode, DSpark verify), routed experts through ds_xqmv: each expert's weights read once for every (row, pick) that chose it, per-pair bits = mxfp4_gather_qmv[_fast] (tools/ds_xqmv_test); 0 = off |
+| `DS_XQMV` | bit-changing? | deepseek | 9 | 9 | 9 | 9 | DeepSeek MoE (default 9 since ds-mac, 15 Dec: with MR_UP 4 swapped / MR_DN 2 and the parallel plan, dprof B = 32 / 64 steps -16.6%, served --ref 16 streams MATCH): from this many rows up to DS_GATHER_ROWS (decode, DSpark verify), routed experts through ds_xqmv: each expert's weights read once for ev... |
+| `DS_XPLAN_PAR` | bit-changing? | deepseek | 1 | 1 | 1 | 1 | DeepSeek MoE (ds-mac, 15 Dec): ds_xqmv's plan (pairs grouped by expert) built by one threadgroup in parallel (ds_xplan_par) instead of one GPU thread (2.1 ms a call at 384 pairs); per-pair outputs bit-identical (tools/ds_xqmv_test). 0 = the serial ds_xplan |
+| `DS_XQMV_PHASED` | bit-changing? | deepseek | 1 | 1 | 1 | 1 | DeepSeek MoE (ds-mac, 15 Dec): with DS_XQMV, decode-sized steps keep the phased FFN (DS_DEC_PHASES) with the plan, ds_xqmv2 gate/up and ds_xqmv down as levels of it (same kernels, same per-pair bits); 0 = DS_XQMV turns the phases off from its row count up (the old rule) |
+| `DS_XQMV_SWAP` | bit-changing? | deepseek | 1 | 1 | 1 | 1 | DeepSeek MoE (ds-mac, 15 Dec): ds_xqmv launched as (output blocks, groups) so neighbouring threadgroups stream one expert's rows (bit 1: gate/up, bit 2: down); launch shape only, per-pair bits unchanged |
+| `DS_XQMV_MR_UP` | bit-changing? | deepseek | 4 | 4 | 4 | 4 | DeepSeek MoE (ds-mac): ds_xqmv gate/up accumulators / plan cap (2, 4 or 8; 0 = by rows); per-pair bits unchanged |
+| `DS_XQMV_MR_DN` | bit-changing? | deepseek | 2 | 2 | 2 | 2 | DeepSeek MoE (ds-mac): ds_xqmv down accumulators / plan cap (2, 4 or 8; 0 = by rows); per-pair bits unchanged |
 | `DS_GATHER_ROWS` | bit-changing? | deepseek | 64 | 64 | 64 | 64 | DeepSeek MoE: gather GEMVs up to this many rows |
 | `DS_INDEX_GEMM_ROWS` | bit-changing? | deepseek | 16 | 16 | 16 | 16 | DeepSeek indexer GEMM from this many rows |
 | `DS_INDEX_NAX` | bit-changing? | deepseek | 64 | 64 | 64 | 64 | DeepSeek indexer on NAX from this many rows |
@@ -413,7 +429,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `SPILL_PERSIST` | same-bits | all | 0 | 0 | 0 | 0 | SSD tier survives restarts |
 | `WARMUP` | same-bits | all | 1 | 1 | 1 | 1 | warm-up requests before the socket listens |
 | `SPEC_ROWS` | bit-changing? | qwen dense (dflash2) | 0* | 0* | 0* | 0* | verify rows the drafter scratch, logits and GDN tapes are sized for (0: the old sizing) [default: Scheduler::spec_rows_cap(max_running, drafter block)] |
-| `DS_DEC_PER_PF` | bit-changing? | deepseek | 1 | 1 | 1 | 1 | DeepSeek server with DS_CLASS: decode steps between two prompt-chunk steps while both kinds wait (1 = alternate; more favours the decoding requests over the prefilling ones). Scheduling only: replies do not change |
+| `DS_DEC_PER_PF` | bit-changing? | deepseek | 1 | 1 | 1 | 1 | DeepSeek server with DS_CLASS (0, ds-mac 15 Dec: every waiting prompt chunk runs before the next decode step): decode steps between two prompt-chunk steps while both kinds wait (1 = alternate; more favours the decoding requests over the prefilling ones). Scheduling only: replies do not change |
 | `DS_SEQ_CAP` | bit-changing? | deepseek | 0* | 0* | 0* | 0* | DeepSeek server: tokens per sequence slot [default: max_ctx] |
 | `DS_CACHE_SEQS` | bit-changing? | deepseek | 0* | 0* | 0* | 0* | DeepSeek server: finished sequences kept for reuse [default: 2 x max_running] |
 | `PRETOUCH` | same-bits | all | 0 | 0 | 0 | 0 | touch every page of each GPU buffer when it is allocated (it is zero then): the whole footprint is physical at load, so a server that does not fit fails at load rather than at its first step, when the untouched KV pool and scratch are first backed (GLM-5.3-Flash, 256 GB Studio, 23 Nov: free fell 30 ... |

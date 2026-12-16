@@ -27,6 +27,7 @@
 // The protocol fields (id, prompt, reply `gen`, sampling, stop ids in arrival order, stop_tok, cached) are
 // srv::Stream's (src/core/srv_proto.h, dialect srv::kDs: max_tokens 16 when the request has none).
 struct Req : srv::Stream {
+  double cp_p = -1;  // DS_COPY_POLICY: this request's copy-draft acceptance per token (EMA; < 0 = DS_COPY_P0 on first use)
   bool bad = false;  // ended by an invalid pick (non-finite logits): its state is not reused
   int done_pref = 0;
   std::unique_ptr<DsSeq> seq;
@@ -37,12 +38,88 @@ struct Req : srv::Stream {
   // vLLM's logits processing and logprobs (Stream::proc, src/core/logits_proc.h): such a request samples on the host
   // from its logits row on every token (no GPU picks, no DSpark rounds).
   bool plain_greedy() const { return temperature <= 0 && !proc.needs_row(); }
+  // DS_SPEC_SAMPLE: a sampled request (no logits processing / logprobs) may take drafted rounds (spec_pick)
+  bool spec_sampled() const { return temperature > 0 && !proc.needs_row(); }
 };
 // Finished sequences kept for prefix reuse (an agent's next turn re-sends the whole conversation): LRU.
 struct Cached { std::unique_ptr<DsSeq> seq; std::unique_ptr<DsSnap> snap; uint64_t used = 0; };
 
 // The host sampler is srv::sample (src/core/srv_proto.h, S4; ds keeps its own arithmetic: same seeds, same tokens).
 static int sample(const float* lg, int V, Req& r) { return srv::sample(srv::kDs, lg, V, r); }
+
+// DS_SPEC_SAMPLE (ds-mac, 15 Dec): speculative sampling for DSpark / copy drafts. The target p at a verified row is the
+// plain sampler's distribution (kDs: the best top_k by logit, weights exp((l - max) / T), the shortest prefix reaching
+// top_p, renormalised). Drafts are deterministic (q = a point mass on d), so min(1, p/q) accepts d with probability p(d),
+// and a rejection draws from the residual norm(max(0, p - q)) = p without d. A draft outside the nucleus has p(d) = 0:
+// always rejected, the residual is p itself. Lossless: P(x) = p(d)[x = d] + (1 - p(d)) p(x)[x != d] / (1 - p(d)) = p(x).
+struct SpecDist {
+  std::vector<int> id;     // the kept ids (empty: all of V, weights indexed by id)
+  std::vector<double> w;   // their weights (same order as id, or by id)
+  double tot = 0;          // the kept mass
+  double weight(int t) const {
+    if (id.empty()) return t >= 0 && t < (int)w.size() ? w[t] : 0.0;
+    for (size_t i = 0; i < id.size(); i++) if (id[i] == t) return w[i];
+    return 0.0;
+  }
+};
+static void spec_dist(const float* lg, int V, const Req& r, SpecDist& D) {
+  const double T = r.temperature;
+  D.id.clear(); D.w.clear(); D.tot = 0;
+  float mx = lg[0];
+  for (int v = 1; v < V; v++) mx = std::max(mx, lg[v]);
+  const int k = r.top_k > 0 ? std::min(r.top_k, V) : V;
+  if (k == V && r.top_p >= 1.f) {  // the whole vocabulary: no sort
+    D.w.resize(V);
+    for (int v = 0; v < V; v++) { D.w[v] = std::exp((lg[v] - mx) / T); D.tot += D.w[v]; }
+    return;
+  }
+  std::vector<int> idx(V);
+  for (int v = 0; v < V; v++) idx[v] = v;
+  auto by = [&](int a, int b) { return lg[a] > lg[b]; };
+  double s = 0;
+  if (k < V) {
+    std::partial_sort(idx.begin(), idx.begin() + k, idx.end(), by);
+    for (int i = 0; i < k; i++) s += std::exp((lg[idx[i]] - mx) / T);
+  } else {
+    for (int v = 0; v < V; v++) s += std::exp((lg[v] - mx) / T);
+  }
+  int n = k;
+  if (r.top_p < 1.f) {  // the nucleus: sorted prefixes of growing size until the cumulative mass reaches top_p
+    for (int m : {64, 1024, k}) {
+      m = std::min(m, k);
+      if (k == V) std::partial_sort(idx.begin(), idx.begin() + m, idx.end(), by);  // the top m of V (k < V: sorted)
+      double cum = 0;
+      int got = -1;
+      for (int i = 0; i < m; i++) { cum += std::exp((lg[idx[i]] - mx) / T) / s; if (cum >= r.top_p) { got = i + 1; break; } }
+      if (got > 0) { n = got; break; }
+      if (m == k) break;
+    }
+  }
+  D.id.assign(idx.begin(), idx.begin() + n);
+  D.w.resize(n);
+  for (int i = 0; i < n; i++) { D.w[i] = std::exp((lg[idx[i]] - mx) / T); D.tot += D.w[i]; }
+}
+// One verified row of a sampled request: draft d (< 0: none, a plain draw from p). Returns the token; *acc says whether
+// it is the accepted draft.
+static int spec_pick(const float* lg, int V, Req& r, int d, bool* acc) {
+  SpecDist D;
+  spec_dist(lg, V, r, D);
+  *acc = false;
+  const double pd = d >= 0 ? D.weight(d) : 0.0;
+  if (d >= 0 && pd > 0 && std::uniform_real_distribution<double>(0, 1)(r.rng) * D.tot < pd) { *acc = true; return d; }
+  const double tot = D.tot - pd;  // the residual's mass (p without d)
+  double u = std::uniform_real_distribution<double>(0, tot)(r.rng);
+  const int n = D.id.empty() ? V : (int)D.id.size();
+  int last = -1;
+  for (int i = 0; i < n; i++) {
+    const int t = D.id.empty() ? i : D.id[i];
+    if (t == d || D.w[i] <= 0) continue;
+    last = t;
+    u -= D.w[i];
+    if (u <= 0) return t;
+  }
+  return last;  // rounding: the last kept id
+}
 
 int main(int argc, char** argv) {
   knob::init(argc, argv, "ds_server");  // --preset, --print-config (printed once loaded)
@@ -62,7 +139,7 @@ int main(int argc, char** argv) {
   // up to DS_ROWS rows are batch invariant: ds_batch_test), so a served reply equals the same request sent alone.
   // DS_DEC_PER_PF decode steps run between two chunk steps while both kinds wait. 0: one mixed step (the old rule).
   const bool cls = knob::i(KN::DS_CLASS) > 0;
-  const int dec_per_pf = std::max(1, knob::i(KN::DS_DEC_PER_PF));
+  const int dec_per_pf = std::max(0, knob::i(KN::DS_DEC_PER_PF));  // 0 (ds-mac): prompt chunks first, decode waits
   unsigned long long steps_dec = 0, steps_pf = 0, steps_mix = 0;
   // More decoding requests than DS_ROWS: a decode round is several steps of at most DS_ROWS rows (each request one
   // row a round), so every decode step stays on the batch-invariant row kernels whatever the number of requests.
@@ -102,6 +179,80 @@ int main(int argc, char** argv) {
     size_t sp_chained = 0, sp_early_bad = 0;
     const int dspark_seqs = dr ? knob::i(KN::DS_DSPARK_SEQS) : 1;  // drafted rounds of up to this many requests
     const int multi_k = knob::i(KN::DS_DSPARK_MULTI_K);
+    const bool batch_dr = knob::i(KN::DS_DSPARK_BATCH) > 0;  // one command buffer for the round's passes / keeps
+    // DS_COPY_DRAFT (ds-mac, 15 Dec; TensorFold's "DSpark + copies"): context-copy drafts. The last tokens of the request
+    // (its prompt and the reply so far, ending in the anchor) are matched against earlier positions of the same text; the
+    // tokens that followed the longest recent match (at least DS_COPY_MIN tokens long) are proposed as drafts, up to
+    // DS_COPY_DRAFT of them (<= 7: an item stays a decode-shaped row-kernel step). A round takes them instead of DSpark's
+    // when there are more of them. Verified like DSpark's, so the output is the same.
+    const int verify_rows = std::max(1, std::min(knob::i(KN::DS_VERIFY_ROWS), Dsv41::kVerifyMax + 1));
+    const int mid_rows = knob::i(KN::DS_MID_DEC) > 0 ? knob::i(KN::DS_MID_DEC) : 8;
+    const int copy_max = std::min(knob::i(KN::DS_COPY_DRAFT), std::max(mid_rows, verify_rows) - 1), copy_min = std::max(1, knob::i(KN::DS_COPY_MIN));
+    size_t cp_rounds = 0, cp_acc = 0, cp_drafted = 0;
+    const bool copy_hybrid = knob::i(KN::DS_COPY_HYBRID) > 0;
+    const bool spec_sample = knob::i(KN::DS_SPEC_SAMPLE) > 0;
+    size_t ss_rounds = 0, ss_acc = 0, ss_drafted = 0;  // sampled drafted request rounds, drafts accepted / proposed
+    auto spec_ok = [&](const Req& r) { return r.plain_greedy() || (spec_sample && r.spec_sampled()); };
+    size_t hy_rounds = 0, hy_drafted = 0, hy_acc = 0;
+    int hy_k = 0;
+    // DS_COPY_POLICY 1: take the copy drafts when their expected accepted tokens (sum of p^i, p the request's copy
+    // acceptance EMA) beat DSpark's at depth k (DS_COPY_DSPARK_P per draft, the measured ~0.65); 0: when c > k
+    const int copy_policy = knob::i(KN::DS_COPY_POLICY);
+    const double dsp_p = knob::f(KN::DS_COPY_DSPARK_P, 0.65);
+    auto copy_pick = [&](const Req& r, int c, int k) -> bool {
+      if (c < 1) return false;
+      if (copy_policy <= 0) return c > k;
+      const double p = r.cp_p < 0 ? knob::f(KN::DS_COPY_P0, 0.7) : r.cp_p;
+      double ec = 0, t = 1;
+      for (int i = 0; i < c; i++) { t *= p; ec += t; }
+      double ed = 0; t = 1;
+      for (int i = 0; i < k; i++) { t *= dsp_p; ed += t; }
+      return ec > ed;
+    };
+    // DS_COPY_POLICY 1 also caps a copy round's depth where another row stops paying: the prefix probability p^d >= 0.3
+    // (p = the request's acceptance EMA, starting at DS_COPY_P0), so a request's first copies are short and grow as they
+    // are accepted (a failed 15-row verify costs ~2.5x a 5-row one)
+    const double copy_p0 = knob::f(KN::DS_COPY_P0, 0.7);
+    auto copy_cap = [&](Req& r, int c) -> int {
+      if (copy_policy <= 0 || c <= 1) return c;
+      if (r.cp_p < 0) r.cp_p = copy_p0;
+      const double p = std::min(r.cp_p, 0.999);
+      const int d = std::max(1, (int)std::floor(std::log(0.3) / std::log(p)));
+      return std::min(c, d);
+    };
+    auto copy_note = [&](Req& r, int a, int k) {
+      const double obs = a >= k ? 1.0 : (double)a / (a + 1);
+      if (r.cp_p < 0) r.cp_p = knob::f(KN::DS_COPY_P0, 0.7);
+      r.cp_p = 0.7 * r.cp_p + 0.3 * obs;
+    };
+    // ext / next: tokens appended after the reply so far (DS_COPY_HYBRID: DSpark's drafts), matched and copied as part
+    // of the text
+    auto copy_propose = [&](const Req& r, int kmax, int* out, const int* ext = nullptr, int next = 0) -> int {
+      if (copy_max <= 0 || kmax <= 0) return 0;
+      const int np = (int)r.prompt.size(), ng = (int)r.gen.size(), n = np + ng + next;
+      auto at = [&](int i) { return i < np ? r.prompt[i] : i < np + ng ? r.gen[i - np] : ext[i - np - ng]; };
+      const int last = at(n - 1);
+      int best_j = -1, best_l = 0;
+      for (int j = n - 2; j >= 0 && best_l < 64; j--) {
+        if (at(j) != last) continue;
+        int l = 1;
+        while (l < 64 && j - l >= 0 && at(j - l) == at(n - 1 - l)) l++;
+        if (l > best_l) { best_l = l; best_j = j; }
+      }
+      if (best_j < 0 || best_l < copy_min) return 0;
+      int c = 0;
+      for (int i = best_j + 1; i < n && c < kmax; i++) {
+        const int t = at(i);
+        if (t < 0 || t >= m.V) break;  // image keys are no drafts
+        out[c++] = t;
+      }
+      return c;
+    };
+    const int live_max = knob::i(KN::DS_LIVE_REUSE);  // live resumes only while fewer requests than this are admitted
+    const bool live_reuse = live_max > 0;
+    const int live_min = std::max(1, knob::i(KN::DS_LIVE_MIN));  // tokens a live resume must save over the snapshot
+    int active = 0;  // admitted and not yet retired
+    size_t live_hits = 0;
     size_t sp_mrounds = 0, sp_macc = 0, sp_mrows = 0, sp_msteps = 0;  // per request taking part in a drafted round of 2+
     // a drafted round of 2+ requests must stay a decode-shaped step on the row kernels: each item <= DS_MID_DEC rows
     // (8; above it the step is not decode-shaped and the row cap drops to 8) and all items <= min(DS_ROWS, 32) rows
@@ -137,6 +288,7 @@ int main(int argc, char** argv) {
       uint64_t dround = 1;
       bool round_open = false;  // a decode round's later steps come before any chunk step
       auto retire = [&](Req& r) {  // keep the sequence (and its prompt-end snapshot) for the next turn, LRU-bounded
+        if (r.seq) active--;
         if (r.seq && r.snap && cache_n > 0 && !r.bad) {
           cache.push_back(Cached{std::move(r.seq), std::move(r.snap), ++tick});
           while ((int)cache.size() > cache_n) {
@@ -182,7 +334,29 @@ int main(int argc, char** argv) {
           if (!std::equal(sn.hist.begin(), sn.hist.begin() + sn.pos, r->prompt.begin())) continue;
           if (best == cache.end() || sn.pos > best->snap->pos) best = it;
         }
-        if (best != cache.end()) {
+        // DS_LIVE_REUSE (ds-mac, 15 Dec): a cached sequence's live state (its prompt and the reply it decoded, every fed
+        // token) also counts when it is a prefix of this prompt: an agent's next turn re-sends the reply, and resuming
+        // after it skips re-prefilling the reply (quick64 rounds 2-3: ~540 tokens an agent). The reply's rows are the ones
+        // its decode steps computed (as when the turn ran), so no restore is needed; the prompt-end snapshot stays the
+        // fallback when the re-sent text tokenises differently.
+        auto live = cache.end();
+        if (live_reuse && active < live_max)
+          for (auto it = cache.begin(); it != cache.end(); ++it) {
+            const DsSeq& sq = *it->seq;
+            if (sq.pos <= 0 || sq.pos >= (int)r->prompt.size() || (int)sq.hist.size() != sq.pos || sq.dec_stale ||
+                sq.cap < (int)r->prompt.size() + r->max_tokens + 8)
+              continue;
+            if (it->snap->pos + live_min > sq.pos) continue;  // too little decoded beyond the snapshot to pay (DS_LIVE_MIN)
+            if (!std::equal(sq.hist.begin(), sq.hist.end(), r->prompt.begin())) continue;
+            if (live == cache.end() || sq.pos > live->seq->pos) live = it;
+          }
+        if (live != cache.end() && (best == cache.end() || live->seq->pos > best->snap->pos)) {
+          r->seq = std::move(live->seq);
+          r->done_pref = r->cached = r->seq->pos;
+          r->snap = std::move(live->snap);  // reused for this prompt's own end
+          cache.erase(live);
+          live_hits++;
+        } else if (best != cache.end()) {
           r->seq = std::move(best->seq);
           m.restore(*r->seq, *best->snap);
           r->done_pref = r->cached = best->snap->pos;
@@ -194,6 +368,7 @@ int main(int argc, char** argv) {
           if (dr) dr->init_seq(*r->seq);
         }
         r->adm = ++adm_seq;
+        active++;
         return true;
       };
       e.round = [&](std::vector<srv::Stream*>& streams, const srv::Tok& tok) {
@@ -215,25 +390,56 @@ int main(int argc, char** argv) {
           Req& r = *running.front();
           const int kmax = std::min({dspark_k, dr->W, r.max_tokens - (int)r.gen.size() - 1});
           if ((uint64_t)r.id != sp_last) { sp_last = r.id; sp_depth.new_request(); }
-          const int k = sp_auto && kmax > 0 ? sp_depth.choose(kmax) : kmax;
-          if (r.done_pref == (int)r.prompt.size() && r.plain_greedy() && kmax > 0) {
+          const int k0 = sp_auto && kmax > 0 ? sp_depth.choose(kmax) : kmax;
+          const int k = k0;
+          if (r.done_pref == (int)r.prompt.size() && spec_ok(r) && (kmax > 0 || copy_max > 0)) {
+            const bool smp = !r.plain_greedy();  // DS_SPEC_SAMPLE: the verify returns its rows' logits; spec_pick decides
             const double ta = CFAbsoluteTimeGetCurrent();
             DsSeq& s = *r.seq;
             const int anchor = r.gen.back(), P = s.pos;
-            int d[8], pk[8];
-            if (k > 0) {
-              if (ch_id == (uint64_t)r.id && ch_pos == P) { memcpy(d, ch_d, sizeof d); sp_chained++; } else dr->draft(s, anchor, P, d);
+            int d[16], pk[16];
+            int dc[16];
+            const int c = copy_cap(r, copy_propose(r, std::min(copy_max, r.max_tokens - (int)r.gen.size() - 1), dc));
+            const bool cp = copy_pick(r, c, k);  // a copy round: its drafts instead of DSpark's
+            int k = cp ? c : k0;
+            if (cp) memcpy(d, dc, sizeof dc);
+            else if (k > 0) {
+              if (ch_id == (uint64_t)r.id && ch_pos == P) { memcpy(d, ch_d, sizeof ch_d); sp_chained++; } else dr->draft(s, anchor, P, d);
               sp_depth.note(r.gen.size(), d, dr->W);
+            }
+            // DS_COPY_HYBRID (ds-mac): after DSpark's k drafts, the copy continuation of (text + those drafts), so a round
+            // that would accept all of DSpark's drafts can go on into a copied span (verified the same way)
+            if (!cp && k > 0 && copy_hybrid && copy_max > 0) {
+              const int room = std::min({copy_max, verify_rows - 1, r.max_tokens - (int)r.gen.size() - 1}) - k;
+              if (room > 0) {
+                int ex[16];
+                const int ce = copy_propose(r, room, ex, d, k);
+                for (int j = 0; j < ce; j++) d[k + j] = ex[j];
+                if (ce > 0) { hy_rounds++; hy_drafted += ce; hy_k = k; }
+                k += ce;
+              }
             }
             ch_pos = -1;
             std::vector<Dsv41::Item> vi{{&s, {anchor}, true}};
             for (int j = 0; j < k; j++) vi[0].toks.push_back(d[j]);
-            const bool chain = sp_early && k > 0;
+            const bool chain = sp_early && k > 0 && !cp && k <= dr->W && !smp;  // the chain assumes the greedy bonus token
             if (chain) { dr->reserve(); m.after_picks = [&](Enc& e) { dr->encode_chain(e, s, P, k); }; }
-            m.step(vi, nullptr, pk);
+            if (smp && logits.size() < (size_t)(k + 1) * m.V) logits.resize((size_t)(k + 1) * m.V);
+            m.step(vi, smp ? logits.data() : nullptr, pk);
             m.after_picks = nullptr;
-            int a = 0;
-            while (a < k && d[a] == pk[a]) a++;
+            int a = 0, last;
+            if (!smp) {
+              while (a < k && d[a] == pk[a]) a++;
+              last = pk[a];
+            } else {
+              for (;;) {
+                bool acc = false;
+                const int t = spec_pick(logits.data() + (size_t)a * m.V, m.V, r, a < k ? d[a] : -1, &acc);
+                if (!acc) { last = t; break; }
+                a++;
+              }
+              ss_rounds++; ss_acc += a; ss_drafted += k;
+            }
             if (chain) {
               const int* er = dr->early_res.ptr<int>();
               if (er[0] == a && er[1] == pk[a]) { ch_id = r.id; ch_pos = P + a + 1; memcpy(ch_d, dr->drafts.ptr<int>(), (size_t)dr->W * 4); }
@@ -241,9 +447,16 @@ int main(int argc, char** argv) {
             }
             m.verify_keep(s, P, a + 1);
             if (!chain) dr->ingest(s, 0, P, a + 1);
-            sp_rounds++; sp_acc += a; sp_hk[k]++;
-            sp_depth.update(k, a, CFAbsoluteTimeGetCurrent() - ta);
-            for (int j = 0; j <= a && !r.finished; j++) emit(r, j < a ? d[j] : pk[a]);
+            const int kd = hy_k > 0 ? hy_k : k;  // DSpark's own depth (a hybrid round's copy tail aside)
+            if (hy_k > 0 && k > hy_k) hy_acc += std::max(0, a - hy_k);
+            hy_k = 0;
+            if (cp) { cp_rounds++; cp_acc += a; cp_drafted += k; copy_note(r, a, k); }
+            else {
+              const int ad = std::min(a, kd);
+              sp_rounds++; sp_acc += ad; sp_hk[std::min(kd, 8)]++;
+              sp_depth.update(kd, ad, CFAbsoluteTimeGetCurrent() - ta);
+            }
+            for (int j = 0; j <= a && !r.finished; j++) emit(r, j < a ? d[j] : last);
             if (!r.finished) sp_depth.resolve(r.gen);
             if (r.finished) {
               printf("ds_server: dspark %zu rounds, %zu drafts accepted (%.2f tokens a round, all requests so far)\n", sp_rounds,
@@ -265,37 +478,88 @@ int main(int argc, char** argv) {
         if (dr && dspark_seqs > 1 && running.size() >= 2 && (int)running.size() <= dspark_seqs && tok.waiting == 0 &&
             multi_rows > 0) {
           bool ok = true;
-          for (Req* r : running) ok = ok && r->done_pref == (int)r->prompt.size() && r->plain_greedy() && !r->finished;
+          bool smp = false;  // DS_SPEC_SAMPLE: a sampled request in the round (the verify then returns its rows' logits)
+          for (Req* r : running) {
+            ok = ok && r->done_pref == (int)r->prompt.size() && spec_ok(*r) && !r->finished;
+            smp = smp || !r->plain_greedy();
+          }
           const int n = (int)running.size(), cap = multi_rows;
           int kq = std::min({multi_k, dr->W, Dsv41::kVerifyMax, dspark_k, multi_item - 1});
           while (kq > 0 && n * (kq + 1) > cap) kq--;  // every request's block fits the row kernels' cap
           if (ok && kq > 0) {
             std::vector<int> kk(n), P(n), anchor(n);
-            std::vector<std::array<int, 8>> d(n);
+            std::vector<std::array<int, 16>> d(n);
             std::vector<Dsv41::Item> vi;
             int any = 0;
+            std::vector<DsSeq*> dsq;
+            std::vector<int> dan, dP, dix;
+            std::vector<char> iscp(n, 0);
             for (int i = 0; i < n; i++) {
               Req& r = *running[i];
               DsSeq& s = *r.seq;
               anchor[i] = r.gen.back(); P[i] = s.pos;
               kk[i] = std::max(0, std::min(kq, r.max_tokens - (int)r.gen.size() - 1));
-              if (kk[i] > 0) dr->draft(s, anchor[i], P[i], d[i].data());
-              vi.push_back({&s, {anchor[i]}, true});
+              const int c = copy_cap(r, copy_propose(r, std::min({copy_max, std::max(multi_item, verify_rows) - 1, r.max_tokens - (int)r.gen.size() - 1}), d[i].data()));
+              iscp[i] = copy_pick(r, c, kk[i]);
+              if (iscp[i]) kk[i] = c;
+              else if (kk[i] > 0) {
+                if (batch_dr) { dsq.push_back(&s); dan.push_back(anchor[i]); dP.push_back(P[i]); dix.push_back(i); }
+                else dr->draft(s, anchor[i], P[i], d[i].data());
+              }
+            }
+            if (!dsq.empty()) {  // DS_DSPARK_BATCH: every request's pass in one command buffer (the same drafts)
+              std::vector<std::array<int, 8>> dout(dsq.size());
+              dr->draft_many(dsq.data(), dan.data(), dP.data(), reinterpret_cast<int(*)[8]>(dout.data()), (int)dsq.size());
+              for (size_t j = 0; j < dsq.size(); j++) std::copy(dout[j].begin(), dout[j].end(), d[dix[j]].begin());
+            }
+            {  // copy rounds may be deeper than kq: trim the deepest until every request's rows fit the row kernels' cap
+              int tot = 0;
+              for (int i = 0; i < n; i++) tot += kk[i] + 1;
+              while (tot > cap) {
+                int w = 0;
+                for (int i = 1; i < n; i++) if (kk[i] > kk[w]) w = i;
+                if (kk[w] == 0) break;
+                kk[w]--; tot--;
+              }
+            }
+            for (int i = 0; i < n; i++) {
+              vi.push_back({running[i]->seq.get(), {anchor[i]}, true});
               for (int j = 0; j < kk[i]; j++) vi.back().toks.push_back(d[i][j]);
               any += kk[i];
             }
             if (any > 0) {
               ch_pos = -1;
-              std::vector<int> pk(n * (kq + 1) + 1);
-              m.step(vi, nullptr, pk.data());
+              std::vector<int> pk(65);  // every verified row of the step (<= 64 head rows; copy rounds may be deeper than kq)
+              int rows = 0;
+              for (int i = 0; i < n; i++) rows += kk[i] + 1;
+              if (smp && logits.size() < (size_t)rows * m.V) logits.resize((size_t)rows * m.V);
+              m.step(vi, smp ? logits.data() : nullptr, pk.data());
               sp_msteps++;
+              std::vector<int> acc(n), t0s(n);
+              std::vector<DsSeq*> sqs(n);
               for (int i = 0, r0 = 0, t0 = 0; i < n; r0 += kk[i] + 1, t0 += m.rows_out[i], i++) {  // r0: pick rows; t0: tap rows
-                Req& r = *running[i];
+                Req& rq = *running[i];
                 int a = 0;
-                while (a < kk[i] && d[i][a] == pk[r0 + a]) a++;
-                m.verify_keep(*r.seq, P[i], a + 1);
-                dr->ingest(*r.seq, t0, P[i], a + 1);
+                if (rq.plain_greedy()) {
+                  while (a < kk[i] && d[i][a] == pk[r0 + a]) a++;
+                } else {
+                  for (;;) {
+                    bool ac = false;
+                    const int t = spec_pick(logits.data() + (size_t)(r0 + a) * m.V, m.V, rq, a < kk[i] ? d[i][a] : -1, &ac);
+                    if (!ac) { pk[r0 + a] = t; break; }  // the row's token is now the sampled one
+                    a++;
+                  }
+                  ss_rounds++; ss_acc += a; ss_drafted += kk[i];
+                }
+                acc[i] = a + 1; t0s[i] = t0; sqs[i] = running[i]->seq.get();
+                if (!batch_dr) { m.verify_keep(*sqs[i], P[i], a + 1); dr->ingest(*sqs[i], t0, P[i], a + 1); }
+              }
+              if (batch_dr) dr->keep_ingest_many(sqs.data(), t0s.data(), P.data(), acc.data(), n);
+              for (int i = 0, r0 = 0; i < n; r0 += kk[i] + 1, i++) {
+                Req& r = *running[i];
+                const int a = acc[i] - 1;
                 sp_mrounds++; sp_macc += a; sp_mrows += kk[i] + 1;
+                if (iscp[i]) { cp_rounds++; cp_acc += a; cp_drafted += kk[i]; copy_note(r, a, kk[i]); }
                 for (int j = 0; j <= a && !r.finished; j++) emit(r, j < a ? d[i][j] : pk[r0 + a]);
               }
               return;
@@ -428,12 +692,16 @@ int main(int argc, char** argv) {
         if (pass == 1) { dec_run = 0; last_adm = turn_last; } else if (pass == 0 && !round_open && dec_run < (1 << 20)) dec_run++;
         // DS_DSPARK_SEQS > 1: a plain decode step of at most that many requests also gives the drafter their new rows, so
         // a later drafted round drafts from a complete context (drafts only; the step's tokens are already chosen)
-        if (dr && dspark_seqs > 1 && pass != 1 && n_dec <= dspark_seqs)
+        if (dr && dspark_seqs > 1 && pass != 1 && n_dec <= dspark_seqs) {
+          std::vector<DsSeq*> iq;
+          std::vector<int> ir, ip;
           for (size_t i = 0, r0 = 0; i < items.size(); r0 += m.rows_out[i], i++) {
             Req& q = *who[i];
             if (q.done_pref < (int)q.prompt.size() || m.rows_out[i] != 1) continue;
-            dr->ingest(*q.seq, (int)r0, q.seq->pos - 1, 1);
+            iq.push_back(q.seq.get()); ir.push_back((int)r0); ip.push_back(q.seq->pos - 1);
           }
+          if (!iq.empty()) dr->ingest_many(iq.data(), ir.data(), ip.data(), (int)iq.size());  // one wait (same kernels)
+        }
         if (dr)  // DSpark context: the last rows of every prompt chunk (taps rows follow the items' rows at the step's end)
           for (size_t i = 0, r0 = 0; i < items.size(); r0 += m.rows_out[i], i++) {
             Req& q = *who[i];
@@ -456,6 +724,13 @@ int main(int argc, char** argv) {
       e.gone = [&] {
         printf("ds_server: client disconnected; steps so far: %llu decode, %llu prompt chunk, %llu mixed (DS_CLASS %d, DS_DEC_PER_PF %d; %llu chunks packed beside another)\n",
                steps_dec, steps_pf, steps_mix, (int)cls, dec_per_pf, packed_chunks);
+        if (copy_max > 0)
+          printf("ds_server: copy drafts: %zu request rounds, %zu of %zu drafts accepted\n", cp_rounds, cp_acc, cp_drafted);
+        if (spec_sample)
+          printf("ds_server: DS_SPEC_SAMPLE: %zu sampled drafted request rounds, %zu of %zu drafts accepted\n", ss_rounds, ss_acc, ss_drafted);
+        if (copy_hybrid)
+          printf("ds_server: DSpark + copy tails: %zu rounds, %zu of %zu tail drafts accepted\n", hy_rounds, hy_acc, hy_drafted);
+        if (live_reuse) printf("ds_server: DS_LIVE_REUSE: %zu turns resumed after the previous reply\n", live_hits);
         if (sp_msteps)
           printf("ds_server: dspark rounds of 2+ requests: %zu steps, %zu request rounds, %zu drafts accepted of %zu verified rows (%.2f tokens a request round)\n",
                  (size_t)sp_msteps, sp_mrounds, sp_macc, sp_mrows, sp_mrounds ? 1.0 + (double)sp_macc / sp_mrounds : 0.0);

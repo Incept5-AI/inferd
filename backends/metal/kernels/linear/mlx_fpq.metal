@@ -283,17 +283,58 @@ kernel void ds_xplan(device const int* ridx [[buffer(0)]], device int* plan [[bu
   }
   plan[0] = ng;
 }
+// ds_xplan_par (ds-mac, 15 Dec): the same plan built by one threadgroup in parallel (ds_xplan is one thread: 2.1 ms at
+// 384 pairs, 40 times a step). Groups are in expert order (ds_xplan: first appearance); within a group the pairs keep
+// increasing pair order; a group holds at most cap pairs. Each pair's arithmetic does not depend on its group, so the
+// outputs are bit-identical (tools/ds_xqmv_test). Expert ids < 512; launch with 1024 threads.
+kernel void ds_xplan_par(device const int* ridx [[buffer(0)]], device int* plan [[buffer(1)]], constant int& np [[buffer(2)]],
+                         constant int& maxg [[buffer(3)]], constant int& cap [[buffer(4)]], uint t [[thread_index_in_threadgroup]],
+                         uint nt [[threads_per_threadgroup]]) {
+  threadgroup int cnt[512];
+  threadgroup int gb[512];
+  threadgroup int rx[1024];
+  for (uint e = t; e < 512; e += nt) cnt[e] = 0;
+  for (uint p = t; p < (uint)np && p < 1024; p += nt) rx[p] = ridx[p];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint e = t; e < 512; e += nt) {
+    int c = 0;
+    for (int p = 0; p < np; p++) c += rx[p] == (int)e;
+    cnt[e] = c;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (t == 0) {
+    int g = 0;
+    for (int e = 0; e < 512; e++) { gb[e] = g; g += (cnt[e] + cap - 1) / cap; }
+    plan[0] = g;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint e = t; e < 512; e += nt)
+    for (int c = 0; c * cap < cnt[e]; c++) {
+      const int g = gb[e] + c;
+      plan[1 + 2 * g] = (int)e;
+      plan[2 + 2 * g] = min(cap, cnt[e] - c * cap);
+    }
+  for (uint p = t; p < (uint)np; p += nt) {
+    const int e = rx[p];
+    int slot = 0;
+    for (uint q = 0; q < p; q++) slot += rx[q] == e;
+    plan[1 + 2 * maxg + XMR * (gb[e] + slot / cap) + slot % cap] = (int)p;
+  }
+}
 // DUAL: two matrices of the same shape on the same x (gate and up) in one launch: grid y covers N / 8 of each; the second
 // half reads w2 / s2 and writes y2. Same per-output arithmetic.
 // MR (p20-ds verify row cost, IDEAS #59): the most pairs a group holds (ds_xplan's cap); accumulators sized for it.
-template <typename T, int group_size, int bits, bool FAST, bool DUAL = false, int MR = XMR>
+// SW (ds-mac, 15 Dec): grid (output blocks, groups) instead of (groups, output blocks), so neighbouring threadgroups
+// stream one expert's rows (the gather GEMV's order) rather than one row block of every expert. Launch shape only.
+template <typename T, int group_size, int bits, bool FAST, bool DUAL = false, int MR = XMR, bool SW = false>
 [[kernel]] void ds_xqmv(const device uint32_t* w_ [[buffer(0)]], const device uint8_t* scales_ [[buffer(1)]],
                         const device T* x [[buffer(2)]], const device int* plan [[buffer(3)]], device T* y_ [[buffer(4)]],
                         constant DsXArgs& a [[buffer(5)]], const device uint32_t* w2 [[buffer(6)]],
                         const device uint8_t* s2 [[buffer(7)]], device T* y2 [[buffer(8)]],
-                        uint3 tid_ [[threadgroup_position_in_grid]],
+                        uint3 tid_in [[threadgroup_position_in_grid]],
                         uint simd_gid [[simdgroup_index_in_threadgroup]], uint simd_lid [[thread_index_in_simdgroup]]) {
   const int ny = (a.N + 7) / 8;
+  const uint3 tid_ = SW ? uint3(tid_in.y, tid_in.x, tid_in.z) : tid_in;
   const bool second = DUAL && (int)tid_.y >= ny;
   const device uint32_t* w = second ? w2 : w_;
   const device uint8_t* scales = second ? s2 : scales_;
@@ -380,4 +421,14 @@ DS_XQMV_INSTM("ds_xqmv_fast_mxfp4_m2", true, false, 2) DS_XQMV_INSTM("ds_xqmv_mx
 DS_XQMV_INSTM("ds_xqmv2_fast_mxfp4_m2", true, true, 2) DS_XQMV_INSTM("ds_xqmv2_mxfp4_m2", false, true, 2)
 DS_XQMV_INSTM("ds_xqmv_fast_mxfp4_m4", true, false, 4) DS_XQMV_INSTM("ds_xqmv_mxfp4_m4", false, false, 4)
 DS_XQMV_INSTM("ds_xqmv2_fast_mxfp4_m4", true, true, 4) DS_XQMV_INSTM("ds_xqmv2_mxfp4_m4", false, true, 4)
+#define DS_XQMV_INSTS(name, fast, dual, mr) \
+  template [[host_name(name)]] [[kernel]] void ds_xqmv<bfloat16_t, 32, 4, fast, dual, mr, true>( \
+      const device uint32_t*, const device uint8_t*, const device bfloat16_t*, const device int*, device bfloat16_t*, \
+      constant DsXArgs&, const device uint32_t*, const device uint8_t*, device bfloat16_t*, uint3, uint, uint);
+DS_XQMV_INSTS("ds_xqmv_fast_mxfp4_s", true, false, 8) DS_XQMV_INSTS("ds_xqmv_mxfp4_s", false, false, 8)
+DS_XQMV_INSTS("ds_xqmv2_fast_mxfp4_s", true, true, 8) DS_XQMV_INSTS("ds_xqmv2_mxfp4_s", false, true, 8)
+DS_XQMV_INSTS("ds_xqmv_fast_mxfp4_m4_s", true, false, 4) DS_XQMV_INSTS("ds_xqmv_mxfp4_m4_s", false, false, 4)
+DS_XQMV_INSTS("ds_xqmv2_fast_mxfp4_m4_s", true, true, 4) DS_XQMV_INSTS("ds_xqmv2_mxfp4_m4_s", false, true, 4)
+DS_XQMV_INSTS("ds_xqmv_fast_mxfp4_m2_s", true, false, 2) DS_XQMV_INSTS("ds_xqmv_mxfp4_m2_s", false, false, 2)
+DS_XQMV_INSTS("ds_xqmv2_fast_mxfp4_m2_s", true, true, 2) DS_XQMV_INSTS("ds_xqmv2_mxfp4_m2_s", false, true, 2)
 

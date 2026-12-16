@@ -1,3 +1,4 @@
+#include <array>
 // DSpark: DeepSeek V4.1 Flash's own drafter (the checkpoint's mtp.0-2 stages), p20-ds step 5 (21 Nov 2026).
 // Spec with citations into oMLX 0.8.0 and TensorFold 1.3.2: results/ds-decode-2026-11-21 (README, "DSpark").
 //
@@ -438,6 +439,67 @@ struct DsDraft {
     m.commit(cb);
     memcpy(out, drafts.ptr<int>(), (size_t)W * 4);
     if (dump) dump_pass(anchor, P, out);
+  }
+  // ds-mac (15 Dec): several sequences' passes in ONE command buffer and one wait (batched DSpark rounds: one wait
+  // instead of n). Each pass gets its own input / output buffers (the host writes them before the buffer runs), the
+  // members are pointed at them while its kernels are encoded, and a barrier separates passes (shared scratch). Each
+  // pass's kernels and inputs are draft()'s, so its drafts are the same.
+  std::vector<std::array<BufRef, 5>> mslot;  // dtok, dpos, dposm1, anchor_b, drafts per pass
+  void draft_many(DsSeq* const* ss, const int* anchors, const int* Ps, int (*out)[8], int n) {
+    if (n == 1) { draft(*ss[0], anchors[0], Ps[0], out[0]); return; }
+    while ((int)mslot.size() < n) mslot.push_back({g.alloc(64), g.alloc(64), g.alloc(64), g.alloc(16), g.alloc(64)});
+    const std::array<BufRef, 5> keep{dtok, dpos, dposm1, anchor_b, drafts};
+    reserve();
+    id<MTLCommandBuffer> cb = [g.queue commandBuffer];
+    Enc e(g, cb, phases);
+    for (int j = 0; j < n; j++) {
+      auto& sl = mslot[j];
+      for (int i = 0; i < W; i++) {
+        sl[0].ptr<int>()[i] = i == 0 ? anchors[j] : noise;
+        sl[1].ptr<int>()[i] = Ps[j] + i;
+        sl[2].ptr<int>()[i] = Ps[j] - 1;
+      }
+      sl[3].ptr<int>()[0] = anchors[j];
+      dtok = sl[0]; dpos = sl[1]; dposm1 = sl[2]; anchor_b = sl[3]; drafts = sl[4];
+      if (j > 0) { e.bar(); m.arena_reserve(pass_bytes()); }  // the next pass reuses the scratch after this one
+      encode_pass(e, *ss[j]);
+    }
+    dtok = keep[0]; dpos = keep[1]; dposm1 = keep[2]; anchor_b = keep[3]; drafts = keep[4];
+    e.end();
+    m.commit(cb);
+    for (int j = 0; j < n; j++) memcpy(out[j], mslot[j][4].ptr<int>(), (size_t)W * 4);
+  }
+  // ds-mac: the target's keep and the drafter's ingest for several sequences after one batched verify step, in one
+  // command buffer and one wait (each with its own position buffer; the same kernels as verify_keep + ingest).
+  std::vector<BufRef> ipos_slot;
+  void keep_ingest_many(DsSeq* const* ss, const int* row0, const int* Ps, const int* keep, int n) {
+    while ((int)ipos_slot.size() < n) ipos_slot.push_back(g.alloc(kIngestMax * 4));
+    const BufRef ip = ipos;
+    id<MTLCommandBuffer> cb = [g.queue commandBuffer];
+    Enc e(g, cb);
+    for (int j = 0; j < n; j++) m.verify_keep_enc(e, *ss[j], Ps[j], keep[j]);
+    for (int j = 0; j < n; j++) {
+      int r0 = row0[j], p0 = Ps[j], k = keep[j];
+      if (k > kIngestMax) { r0 += k - kIngestMax; p0 += k - kIngestMax; k = kIngestMax; }
+      if (k <= 0) continue;
+      ipos = ipos_slot[j];
+      encode_ingest(e, *ss[j], r0, p0, k);
+    }
+    ipos = ip;
+    e.end();
+    m.commit(cb);
+  }
+  // ds-mac: one-row ingests of several sequences after a plain decode step, in one command buffer and one wait
+  void ingest_many(DsSeq* const* ss, const int* row0, const int* Ps, int n) {
+    if (n == 1) { ingest(*ss[0], row0[0], Ps[0], 1); return; }
+    while ((int)ipos_slot.size() < n) ipos_slot.push_back(g.alloc(kIngestMax * 4));
+    const BufRef ip = ipos;
+    id<MTLCommandBuffer> cb = [g.queue commandBuffer];
+    Enc e(g, cb);
+    for (int j = 0; j < n; j++) { ipos = ipos_slot[j]; encode_ingest(e, *ss[j], row0[j], Ps[j], 1); }
+    ipos = ip;
+    e.end();
+    m.commit(cb);
   }
   size_t pass_bytes() const {
     return m.lmqa->plan(W, m.c.window + W).scratch_bytes + 4 * ((size_t)W * (4 * m.H / 512 + 1) * 25 * 4 + 256) + 65536;

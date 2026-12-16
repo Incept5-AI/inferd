@@ -472,27 +472,43 @@ inline int ds_xmr(int rows) {
   return off || rows > 4 ? kXMR : rows > 2 ? 4 : 2;
 }
 inline void ds_xplan_run(Enc& e, const BufRef& ridx, const BufRef& plan, int np, int mr = kXMR) {
+  static const bool par = knob::i(KN::DS_XPLAN_PAR) > 0;  // ds-mac: one threadgroup in parallel (same per-pair bits)
+  if (par && np <= 1024) {
+    e.k("ds_xplan_par").buf(0, ridx).buf(1, plan).args(2, np).args(3, np).args(4, mr);
+    e.groups(MTLSizeMake(1, 1, 1), MTLSizeMake(1024, 1, 1));
+    return;
+  }
   e.k("ds_xplan").buf(0, ridx).buf(1, plan).args(2, np).args(3, np).args(4, mr);
   e.threads(MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
 }
+inline bool ds_xqmv_swap() { static const bool v = knob::i(KN::DS_XQMV_SWAP) > 0; return v; }
+inline int ds_xqmv_swap_bits() { static const int v = knob::i(KN::DS_XQMV_SWAP); return v; }  // 1 gate/up, 2 down
+// per-projection accumulator size (0: ds_xmr); a group holds at most this many pairs (plan cap)
+inline int ds_xmr(int rows);
+inline int ds_xmr_up(int rows) { static const int v = knob::i(KN::DS_XQMV_MR_UP); return v == 2 || v == 4 || v == 8 ? v : ds_xmr(rows); }
+inline int ds_xmr_dn(int rows) { static const int v = knob::i(KN::DS_XQMV_MR_DN); return v == 2 || v == 4 || v == 8 ? v : ds_xmr(rows); }
 inline void ds_xqmv_run(Enc& e, const BufRef& x, const MxExperts& W, const BufRef& plan, const BufRef& y, int np, int xdiv,
-                        int mr = kXMR) {
+                        int mr = kXMR, int sw = -1) {
   const bool fast = route::RoutePolicy::mx_qmv_fast(W.N, W.K, W.bits);
+  const bool swp = sw < 0 ? ds_xqmv_swap() : sw > 0;
   struct { int K, N, xdiv, maxg; long wstr, sstr; } a{W.K, W.N, xdiv, np, (long)W.N * W.K * W.bits / 32, (long)W.N * W.K / 32};
-  const std::string sfx = mr == kXMR ? "" : "_m" + std::to_string(mr);
+  const std::string sfx = std::string(mr == kXMR ? "" : "_m" + std::to_string(mr)) + (swp ? "_s" : "");
   e.k((std::string(fast ? "ds_xqmv_fast_mxfp4" : "ds_xqmv_mxfp4") + sfx).c_str()).buf(0, W.w).buf(1, W.s).buf(2, x).buf(3, plan).buf(4, y).args(5, a)
       .buf(6, W.w).buf(7, W.s).buf(8, y);
-  e.groups(MTLSizeMake(np, (W.N + 7) / 8, 1), MTLSizeMake(32, 2, 1));
+  if (swp) e.groups(MTLSizeMake((W.N + 7) / 8, np, 1), MTLSizeMake(32, 2, 1));
+  else e.groups(MTLSizeMake(np, (W.N + 7) / 8, 1), MTLSizeMake(32, 2, 1));
 }
 // gate and up (same shape, same x) in one launch
 inline void ds_xqmv2_run(Enc& e, const BufRef& x, const MxExperts& W, const MxExperts& W2, const BufRef& plan, const BufRef& y,
-                         const BufRef& y2, int np, int xdiv, int mr = kXMR) {
+                         const BufRef& y2, int np, int xdiv, int mr = kXMR, int sw = -1) {
   const bool fast = route::RoutePolicy::mx_qmv_fast(W.N, W.K, W.bits);
+  const bool swp = sw < 0 ? ds_xqmv_swap() : sw > 0;
   struct { int K, N, xdiv, maxg; long wstr, sstr; } a{W.K, W.N, xdiv, np, (long)W.N * W.K * W.bits / 32, (long)W.N * W.K / 32};
-  const std::string sfx = mr == kXMR ? "" : "_m" + std::to_string(mr);
+  const std::string sfx = std::string(mr == kXMR ? "" : "_m" + std::to_string(mr)) + (swp ? "_s" : "");
   e.k((std::string(fast ? "ds_xqmv2_fast_mxfp4" : "ds_xqmv2_mxfp4") + sfx).c_str()).buf(0, W.w).buf(1, W.s).buf(2, x).buf(3, plan).buf(4, y).args(5, a)
       .buf(6, W2.w).buf(7, W2.s).buf(8, y2);
-  e.groups(MTLSizeMake(np, 2 * ((W.N + 7) / 8), 1), MTLSizeMake(32, 2, 1));
+  if (swp) e.groups(MTLSizeMake(2 * ((W.N + 7) / 8), np, 1), MTLSizeMake(32, 2, 1));
+  else e.groups(MTLSizeMake(np, 2 * ((W.N + 7) / 8), 1), MTLSizeMake(32, 2, 1));
 }
 
 // YaRN RoPE "frequencies" (the per-pair divisor of the position) as mlx's YarnRoPE, dims = rope_dim.
@@ -864,11 +880,17 @@ struct Dsv41 {
   // compressed rows and index keys are cut to the kept groups; a ratio-2 source whose kept end is odd gets its pending
   // row back from the step's saved compressor inputs; Engram's token history is cut.
   void verify_keep(DsSeq& s, int p0, int keep) {
+    id<MTLCommandBuffer> cb = [g.queue commandBuffer];
+    Enc e(g, cb);
+    verify_keep_enc(e, s, p0, keep);
+    e.end();
+    commit(cb);
+  }
+  // verify_keep's work into the caller's encoder (ds-mac: several sequences' keeps in one command buffer)
+  void verify_keep_enc(Enc& e, DsSeq& s, int p0, int keep) {
     const int q = p0 + keep;
     s.pos = q;
     s.hist.resize(q);
-    id<MTLCommandBuffer> cb = [g.queue commandBuffer];
-    Enc e(g, cb);
     for (int l = 0; l < c.layers; l++) {
       if (!L[l].src) continue;
       s.G[l] = q / L[l].ratio;
@@ -878,8 +900,6 @@ struct Dsv41 {
         copy16(e, s.vk.at(l).at((size_t)(kVerifyMax + 1 + r) * D * 2), s.pend.at(l).at((size_t)D * 2), D);
       }
     }
-    e.end();
-    commit(cb);
   }
 
   // Snapshot / restore (prefix reuse for agents' follow-up turns).
@@ -1102,7 +1122,7 @@ struct Dsv41 {
     return R <= max_rows && rows_after(items) <= max_rows;
   }
   std::vector<int> rows_out;  // per item: rows it had at the step's end (DS_CONE shrinks a prompt chunk to its cone)
-  static constexpr int kVerifyMax = 8;
+  static constexpr int kVerifyMax = 15;  // ds-mac (15 Dec): 8 -> 15 for deeper copy-draft verifies (DS_VERIFY_ROWS)
   // Testing (ds_gen --all, the 2,047-position prefill gate): when set, a one-item step writes the fp32 logits of every
   // row (the decode head's row kernels, 64 rows a pass) to all_out [R, V]; needs DS_CONE=0 (the cone drops rows).
   float* all_out = nullptr;
@@ -1186,6 +1206,7 @@ struct Dsv41 {
 
   // One step over several sequences; writes each item's last-row logits (f32, V each) to out[i * V] (out may be null),
   // and with picks, each item's greedy token (argmax on the GPU, ties to the lower id) to picks[i].
+  // With all_rows items (a DSpark verify), out gets every head row's logits in the order of the picks instead.
   void step(std::vector<Item>& items, float* out, int* picks = nullptr) {
     const int n = (int)items.size();
     std::vector<int> ro(n + 1, 0), pos0(n);
@@ -1194,8 +1215,13 @@ struct Dsv41 {
     if (R > max_rows) { fprintf(stderr, "deepseek_v41: step of %d rows > %d\n", R, max_rows); abort(); }
     {  // decode-shaped: every sequence has at most DS_MID_DEC rows (0: any step, the cap goes by total rows)
       static const int mid = knob::i(KN::DS_MID_DEC);
+      // ds-mac: a verify item (all_rows) of up to DS_VERIFY_ROWS rows also counts as decode-shaped (prompt chunks keep mid)
+      static const int vrows = std::min(knob::i(KN::DS_VERIFY_ROWS), kVerifyMax + 1);
       int mx = 0;
-      for (int i = 0; i < n; i++) mx = std::max(mx, ro[i + 1] - ro[i]);
+      for (int i = 0; i < n; i++) {
+        const int t = ro[i + 1] - ro[i];
+        mx = std::max(mx, items[i].all_rows && t <= vrows ? std::min(t, std::max(mid, 1)) : t);
+      }
       ds_rows_wide = mid <= 0 || mx <= mid;
     }
     // DS_CONE: the step runs the cone when any row is a prompt chunk's (more rows than items, a chunk that skips the
@@ -1712,7 +1738,9 @@ struct Dsv41 {
             e.groups(MTLSizeMake(R, 1, 1), MTLSizeMake(32, 1, 1));
           };
           // DS_DEC_PHASES: router, shared expert and routed experts as 5 dependency levels (same kernels, same bits)
-          const bool phf = dec_phases && e.conc && !qat && R <= gather_rows && !(xqmv_rows > 0 && R >= xqmv_rows) && !router_rank &&
+          // ds-mac (15 Dec): DS_XQMV inside the phases (plan level after the router; xqmv2 gate/up, then xqmv down)
+          const bool phx = xqmv_rows > 0 && R >= xqmv_rows && y.w1.bits == 4;
+          const bool phf = dec_phases && e.conc && !qat && R <= gather_rows && (phx ? xqmv_phased : true) && !router_rank &&
                            R <= ds_rows_cap() && H % 64 == 0 && E_ % 8 == 0 &&
                            ds_rows_ok(y.s1, R) && ds_rows_ok(y.s3, R) && ds_rows_ok(y.s2, R) && mhc_fused;
           if (phf) {
@@ -1731,6 +1759,25 @@ struct Dsv41 {
             e.bar();
             // DS_XSKIP (timing only, outputs wrong): 1 drops the routed gate/up and down GEMVs, 2 only down, 3 only gate/up
             static const int xskip = knob::i(KN::DS_XSKIP, 0);
+            if (phx) {  // each picked expert's weights once for all its pairs (per-pair bits = the gather GEMVs')
+              const int mr = ds_xmr_up(R), mr2 = ds_xmr_dn(R);
+              BufRef plan = tmp(ds_xplan_ints(RK) * 4), plan2 = mr2 == mr ? plan : tmp(ds_xplan_ints(RK) * 4);
+              ds_xplan_run(e, ridx, plan, RK, mr);
+              if (mr2 != mr) ds_xplan_run(e, ridx, plan2, RK, mr2);
+              ds_run_lin(g, e, sa, y.s2, so, R);
+              e.bar();
+              ds_xqmv2_run(e, xn, y.w1, y.w3, plan, g1, u3, RK, K, mr, ds_xqmv_swap_bits() & 1);
+              e.bar();
+              e.k("ds_swiglu").buf(0, g1).buf(1, u3).buf(2, act).args(3, swa);
+              e.threads(MTLSizeMake(I, RK, 1), MTLSizeMake(256, 1, 1));
+              e.bar();
+              ds_xqmv_run(e, act, y.w2, plan2, dn, RK, 1, mr2, (ds_xqmv_swap_bits() >> 1) & 1);
+              e.bar();
+              struct { int H, k; } cbx{H, K};
+              e.k("ds_comb_expand").buf(0, dn).buf(1, iota).buf(2, rw).buf(3, so).buf(4, st).buf(5, mixF).args(6, cbx);
+              e.threads(MTLSizeMake(H, R, 1), MTLSizeMake(256, 1, 1));
+              e.phases_end();
+            } else {
             if (xskip != 1 && xskip != 3) {
               mx_gather_qmv(g, e, xn, H, y.w1, rowof, ridx, g1, RK, dummy);
               mx_gather_qmv(g, e, xn, H, y.w3, rowof, ridx, u3, RK, dummy);
@@ -1746,6 +1793,7 @@ struct Dsv41 {
             e.k("ds_comb_expand").buf(0, dn).buf(1, iota).buf(2, rw).buf(3, so).buf(4, st).buf(5, mixF).args(6, cba);
             e.threads(MTLSizeMake(H, R, 1), MTLSizeMake(256, 1, 1));
             e.phases_end();
+            }
           } else {
           {  // router logits as a GEMV, then the selection (one simdgroup per row)
             if (R <= ds_rows_cap() && H % 64 == 0 && E_ % 8 == 0)
@@ -1781,12 +1829,13 @@ struct Dsv41 {
           };
           if (R <= gather_rows && xqmv_rows > 0 && R >= xqmv_rows && y.w1.bits == 4) {
             // several rows: each expert's weights once for every pair that picked it (same per-pair bits as below)
-            BufRef plan = tmp(ds_xplan_ints(RK) * 4);
-            const int mr = ds_xmr(R);
+            const int mr = ds_xmr_up(R), mr2 = ds_xmr_dn(R);
+            BufRef plan = tmp(ds_xplan_ints(RK) * 4), plan2 = mr2 == mr ? plan : tmp(ds_xplan_ints(RK) * 4);
             ds_xplan_run(e, ridx, plan, RK, mr);
-            ds_xqmv2_run(e, xe, y.w1, y.w3, plan, g1, u3, RK, K, mr);
+            if (mr2 != mr) ds_xplan_run(e, ridx, plan2, RK, mr2);
+            ds_xqmv2_run(e, xe, y.w1, y.w3, plan, g1, u3, RK, K, mr, ds_xqmv_swap_bits() & 1);
             swiglu_routed(iota);
-            ds_xqmv_run(e, act, y.w2, plan, dn, RK, 1, mr);
+            ds_xqmv_run(e, act, y.w2, plan2, dn, RK, 1, mr2, (ds_xqmv_swap_bits() >> 1) & 1);
             cinv = &iota;
           } else if (R <= gather_rows) {  // decode: one GEMV per (row, expert), outputs in (row, slot) order
             mx_gather_qmv(g, e, xe, H, y.w1, rowof, ridx, g1, RK, dummy);
@@ -1939,6 +1988,7 @@ struct Dsv41 {
       }
       finish();
       memcpy(picks, pks.ptr<int>(), (size_t)hr * 4);
+      if (out) memcpy(out, lg.ptr<float>(), (size_t)hr * V * 4);  // DS_SPEC_SAMPLE: every head row's logits, in pick order
       picks = nullptr;  // written
     } else if (n >= 8 && ds_rows_max > 0 && H % 64 == 0 && V % 8 == 0) {
       // many sequences: gather their last rows, then the row kernels in 8-row tiles (fp32 logits, the same bits as one
@@ -1994,6 +2044,7 @@ struct Dsv41 {
   int gather_rows = knob::i(KN::DS_GATHER_ROWS);
   bool engram_async = knob::on(KN::DS_ENGRAM_ASYNC), eg_async_step = false;
   int xqmv_rows = knob::i(KN::DS_XQMV);  // MoE: gather GEMVs up to this many rows
+  bool xqmv_phased = knob::i(KN::DS_XQMV_PHASED) > 0;  // ds-mac: DS_XQMV inside the phased FFN (else phases off there)
   // DS_LMQA (p20-ds): sequences with at most this many rows in a step attend through ops::LatentMqaDecode (split-K
   // fp32, deterministic, window rows read in place from the ring); 0 = ds_attn3 / the prefill kernels for every row.
   int lmqa_rows = knob::i(KN::DS_LMQA);
