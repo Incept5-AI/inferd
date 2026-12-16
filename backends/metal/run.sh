@@ -843,7 +843,7 @@ elif [[ ${1:-} == start ]]; then
     # EXL3 pack's routed experts beside the oQ4e's spine (the release's own weights) and the release's FP8 Engram tables
     # (KL vs the release 0.0577 on the 1214 panel = the pack's own number). Both are found next to the model folder or in
     # ~/models: a folder whose config.json says quant_method "exl3" (model_type deepseek_v41; a name with "mia" first),
-    # and a folder holding the release's shards 47 and 48 (a name with "engram" first). DS_X3_EXPERTS / DS_ENGRAM_FP8 set
+    # and a folder holding the release's shards 47 and 48 (one on the internal SSD first, then a name with "engram"). DS_X3_EXPERTS / DS_ENGRAM_FP8 set
     # by hand win. Keep the Engram folder on the internal SSD: rows are read at random (results/ds-256-2026-12-15 §5, §9).
     if [[ $BR == ds ]] && (( RAM_GB < 512 )) && [[ -z ${DS_X3_EXPERTS:-} ]] && ! grep -q -E '"quant_method": *"exl3"' $MODEL/config.json; then
       local -a ds_roots ds_c
@@ -862,7 +862,9 @@ elif [[ ${1:-} == start ]]; then
             [[ -f $d/model-00047-of-00048.safetensors && -f $d/model-00048-of-00048.safetensors ]] && ds_c+=($d)
           done
           ds_c=(${(u)${(@)ds_c:A}})
-          [[ -n $ds_c ]] && export DS_ENGRAM_FP8=${${(M)ds_c:#*engram*}[1]:-$ds_c[1]}
+          # the internal SSD first (rows are read at random), then a name with "engram"
+          local -a ds_in=(${ds_c:#/Volumes/*})
+          [[ -n $ds_c ]] && export DS_ENGRAM_FP8=${${(M)ds_in:#*engram*}[1]:-${ds_in[1]:-${${(M)ds_c:#*engram*}[1]:-$ds_c[1]}}}
         fi
         [[ -n ${DS_ENGRAM_FP8:-} ]] || die "DeepSeek V4.1 Flash on a $RAM_GB GB Mac: found the EXL3 pack $DS_PACK but not the release's Engram tables (a folder with the 1214 release's model-00047-of-00048.safetensors and model-00048-of-00048.safetensors, ideally on the internal SSD); set DS_ENGRAM_FP8=<folder>"
         SIZING="$SIZING, 256 GB class: routed experts from ${DS_PACK:t}, Engram from ${DS_ENGRAM_FP8:A}"
