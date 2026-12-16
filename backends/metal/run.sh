@@ -776,6 +776,16 @@ elif [[ ${1:-} == start ]]; then
       export PREFILL_STEP=${PREFILL_STEP:-$(( RAM_GB < 48 ? 1024 : 2048 ))}
       SNAP_PER=1
     fi
+    # The 48-64 GB class (q4-gap, 16 Dec 2026): the n-gram table (11.9 GiB) on the SSD, as the engine's auto already
+    # does on 32 GB (table > RAM / 4). Resident, it left exact 64 agents x 4k on a 64 GB M5 Pro a 1.7 GiB bf16 KV pool
+    # (71k tokens): ~13 decoding at once, first tokens after ~2 min, 125 tok/s. On the SSD: 13.6 GiB of KV, all 64 at
+    # once, 460 tok/s; served replies byte-identical (the same rows, gathered on the host). The host gather costs ~6% of
+    # single-user decode, and 16 agents fit with the table resident (470 tok/s), so only starts for --agents >= 32 move
+    # it. PLE_SSD set keeps the user's choice.
+    if [[ -z ${PLE_SSD:-} && ${o_agents:-} == <-> ]] && (( RAM_GB >= 48 && RAM_GB < 128 && o_agents >= 32 )); then
+      export PLE_SSD=1
+      print -u2 -r -- "run.sh: Qwen4, ${o_agents} agents on a ${RAM_GB} GB Mac: n-gram table left on the SSD for KV room (PLE_SSD=1; PLE_SSD=0 keeps it in GPU memory)"
+    fi
     # A Qwen4 GGUF on the 32 GB class (q4-gap, 16 Dec 2026): read the routed experts in their stored blocks
     # (GGUF_NATIVE=1). The default load widens the 5-bit experts to 8 bits and left an `exact` start on a 32 GB M6
     # either unable to start (no KV room) or, with the GGUF_MID_BITS=4 approximation, a 0.3 GiB KV pool that cannot
