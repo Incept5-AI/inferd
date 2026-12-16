@@ -885,7 +885,7 @@ elif [[ ${1:-} == start ]]; then
         [[ -f $d/config.json ]] && grep -q -E '"quant_method": *"exl3"' $d/config.json && grep -q -E '"model_type": *"deepseek_v41"' $d/config.json && ds_c+=($d)
       done
       ds_c=(${(u)${(@)ds_c:A}})
-      DS_PACK=${${(M)ds_c:#*[Mm]ia*}[1]:-$ds_c[1]}
+      DS_PACK=${${(M)ds_c:#*[Mm]ia*}[1]:-${ds_c[1]:-}}
       if [[ -n $DS_PACK ]]; then
         export DS_X3_EXPERTS=$DS_PACK
         if [[ -z ${DS_ENGRAM_FP8:-} ]]; then
@@ -896,7 +896,7 @@ elif [[ ${1:-} == start ]]; then
           ds_c=(${(u)${(@)ds_c:A}})
           # the internal SSD first (rows are read at random), then a name with "engram"
           local -a ds_in=(${ds_c:#/Volumes/*})
-          [[ -n $ds_c ]] && export DS_ENGRAM_FP8=${${(M)ds_in:#*engram*}[1]:-${ds_in[1]:-${${(M)ds_c:#*engram*}[1]:-$ds_c[1]}}}
+          [[ -n $ds_c ]] && export DS_ENGRAM_FP8=${${(M)ds_in:#*engram*}[1]:-${ds_in[1]:-${${(M)ds_c:#*engram*}[1]:-${ds_c[1]:-}}}}
         fi
         [[ -n ${DS_ENGRAM_FP8:-} ]] || die "DeepSeek V4.1 Flash on a $RAM_GB GB Mac: found the EXL3 pack $DS_PACK but not the release's Engram tables (a folder with the 1214 release's model-00047-of-00048.safetensors and model-00048-of-00048.safetensors, ideally on the internal SSD); set DS_ENGRAM_FP8=<folder>"
         SIZING="$SIZING, 256 GB class: routed experts from ${DS_PACK:t}, Engram from ${DS_ENGRAM_FP8:A}"
