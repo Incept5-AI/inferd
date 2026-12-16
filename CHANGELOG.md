@@ -13,18 +13,72 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 
 ## [Unreleased]
 
+## [0.7.8] - 2026-12-16
+
+DeepSeek V4.1 Flash 1214 on a 256 GB Mac Studio, faster DeepSeek on the Mac from 4 to 64 agents, and Qwen4-35B-A3B
+fixes for 32 GB and 64 GB Macs.
+
+### Added
+- Mac, DeepSeek V4.1 Flash 1214 **on a Mac Studio M5 Ultra 256 GB.** The routed experts come from
+  `Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw` (EXL3, 2.5-3 bits; new Metal trellis kernels), the rest of the
+  model from `mlx-community/DeepSeek-V4.1-Flash-1214-oQ4e-mtp`, and the Engram tables from the 1214 release's own FP8
+  shards 47-48, read from disk. `run.sh start --model <the 1214 oQ4e>` finds the EXL3 pack and the Engram folder by
+  itself on a Mac under 512 GB (put the 189 GiB of Engram shards on the internal SSD: a USB drive is too slow for their
+  random reads) and says what is missing. Quality: KL against the 1214 release on our 28,672-position panel 0.0577 (the
+  pack itself, measured the same way: 0.0570); against the same weights in our reference, 1.48e-3 (the oQ4e on a
+  512 GB Mac: 1.33e-3). Images, tools, reasoning and streaming work. Speed, quick64 16k, exact: 1 agent 36.2 tok/s,
+  64 agents 114.7 tok/s (0.53 tokens per joule); the trellis decode makes it slower than the 4-bit build on a 512 GB
+  Studio.
+- Mac, DeepSeek V4.1 Flash: `DS_ENGRAM_FP8=<dir>` reads the release's FP8 Engram tables instead of a pack's 4-bit
+  ones (KL 0.023 closer to the release; opt-in on a 512 GB Mac), and affine 2/3/4/8-bit MLX routed experts load.
+- Mac, DeepSeek V4.1 Flash, opt-in: context-copy drafts beside DSpark (`DS_COPY_DRAFT`; they cost single users 2-5% at
+  4-16k in our tests, so they stay off by default).
+
 ### Changed
+- Mac, DeepSeek V4.1 Flash, **faster with many agents**, replies byte-identical to plain decoding (served references
+  at 1, 4, 8 and 16 streams): routed experts read once per step for every request that picked them (`DS_XQMV`); prompt
+  chunks scheduled before decode rows (`DS_DEC_PER_PF=0`); DSpark drafts for up to 8 requests decoding together
+  (`DS_DSPARK_SEQS=8`). Mac Studio M5 Ultra 512 GB, 1214 oQ4e, exact, quick64 16k (0.7.7 -> 0.7.8): 4 agents
+  128.9 -> 139.3 tok/s, 16 agents 160.0 -> 175.2, 32 agents 173.7 -> 194.7, 64 agents 175.9 -> 190.1.
+- Mac, DeepSeek V4.1 Flash: a follow-up turn resumes from the sequence that wrote the previous reply instead of reading
+  that reply again (`DS_LIVE_REUSE=64`, at least 256 tokens saved). The reply's positions come from decode rather than
+  prefill, so a follow-up's bits differ from 0.7.7's; both are exact, and decode-built positions are closer to the
+  reference (KL 1.33e-3 against 2.56e-3). `DS_LIVE_REUSE=0` restores 0.7.7's behaviour.
+- Mac, Qwen4-35B-A3B GGUF **on 32 GB Macs**: the routed experts are read in their stored GGUF blocks by default
+  (`GGUF_NATIVE=1`), so an exact start fits with its drafter and holds about 39k tokens of context (0.7.7 could not
+  start exact there; `GGUF_MID_BITS=4` was an approximation). It is also closer to bf16: KL 0.029 against 0.044
+  (UD-IQ4_XS, 8,192 positions, bf16 KV and 8-bit KV). Prefill is about 26% slower than the requantised load on an M6.
+- Mac, Qwen4-35B-A3B **on 48-64 GB Macs started for 32 or more agents**: the per-layer n-gram table (11.9 GiB) stays on
+  the SSD (`PLE_SSD=1`, as on 32 GB Macs), leaving room for every agent's context. Mac mini M5 Pro 64 GB, UD-Q4_K_M,
+  exact, quick64 64 agents x 4k: 125 -> 460 tok/s, all 64 decoding at once. Replies byte-identical; it costs about 6%
+  of single-user decode, so default and single-user starts keep the table resident. `PLE_SSD=0` turns it off.
+- Mac, DeepSeek V4.1 Flash: **drafting while sampling** (`DS_SPEC_SAMPLE=1`). DSpark drafts are now used for requests
+  with temperature > 0 too: a draft token is accepted with the probability the sampler gives it (after temperature,
+  top_k and top_p) and otherwise resampled from the rest, so outputs follow the same distribution as plain sampling
+  (two-sample tests on 120 cells: no difference beyond noise), but a given seed gives a different sample than 0.7.7.
+  Sampled decode on a Mac Studio M5 Ultra 512 GB, ~4k prompts: 35 tok/s -> 58-130 depending on the text. Greedy
+  replies are byte-identical. `DS_SPEC_SAMPLE=0` restores plain sampling.
 - Qwen4-35B-A3B on 16..39-core GPUs with neural accelerators (the 20-core M5 Pro): speculative verify steps of 3..16
-  rows run their 4- / 8-bit linears on the tensor units (wxa16: bf16 activations x the stored codes, fp32 accumulation;
-  `WXA16_MIN` defaults to 3 there). Exact class, other bits: many-position KL against bf16 passes in bf16 and 8-bit KV.
-  An 8-row verify step is 3% faster (33.6 -> 32.5 ms on UD-Q4_K_M) and single-user decode 1-3%. The 12-core Mac mini M6
-  and 40+ core GPUs keep MLX's quantized matmul (slower there or not measured). `WXA16_MIN=0` restores 0.7.8's route.
+  rows run their 4- / 8-bit linears on the tensor units (`WXA16_MIN` defaults to 3 there). Exact class, other bits:
+  many-position KL against bf16 passes in bf16 and 8-bit KV. An 8-row verify step is 3% faster (33.6 -> 32.5 ms on
+  UD-Q4_K_M) and single-user decode 1-3%. `WXA16_MIN=0` restores 0.7.7's route.
+- API: a prompt the server cannot hold (over the context limit, or over the whole KV pool) is now reported as
+  `context_length_exceeded` with type `invalid_request_error`, as OpenAI does: HTTP 400 for a non-streaming request,
+  and the stream's error event for a streaming one.
 
 ### Fixed
+- Mac, DeepSeek V4.1 Flash: a scratch-arena estimate that counted the prefill cone for every chunk in a step, and kept
+  sequences that held a prefill buffer they never read again (~0.1 GiB each). Together they ran 64 agents out of GPU
+  memory on a 256 GB Mac. Replies are unchanged.
 - `run.sh`, Qwen4-35B-A3B: the drafter's memory guard counts an agent's context as `--agent-context` + 2,560 tokens
-  but never more than `--context`, the longest context the server takes. A start such as `--agents 4 --context 8192`
-  on a 32 GB Mac assumed 16k-token contexts and dropped DFlash2; it now keeps it. Starts whose `--context` is at least
-  `--agent-context` + 2,560 choose as before.
+  but never more than `--context`. A start such as `--agents 4 --context 8192` on a 32 GB Mac assumed 16k-token
+  contexts and dropped the drafter; it now keeps it.
+- CHANGELOG [0.7.7] said a prompt the KV pool cannot hold is refused with "HTTP 400 `context_length_exceeded`". In
+  0.7.7 it was HTTP 400 with code `engine_error` for a non-streaming request, and an error event in the stream (HTTP 200)
+  for a streaming one; 0.7.8 reports it as above.
+
+### Known issues
+- DeepSeek V4.1 on the Mac does not support structured output (`response_format` json_schema returns 400).
 
 ## [0.7.7] - 2026-12-15
 

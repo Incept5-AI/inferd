@@ -7,7 +7,7 @@
 That is 2,392 tokens a second written by 512 agents at once, each on its own 8k-token conversation, on one 512 GB Mac
 Studio M5 Ultra: Qwen4-35B-A3B from Unsloth's UD-IQ4_XS GGUF, the exact preset (the model's own numerics), 3,070 of
 3,072 answers right (`bench/quick64.py`, mean of 2 runs; measured on release 0.6.3; with
-that many agents 0.7.7 decodes without drafts by default, as before). The fast preset takes the same Mac to 2,888 tok/s at 253 W at the wall, 11.4 tokens per joule, and fits
+that many agents 0.7.8 decodes without drafts by default, as before). The fast preset takes the same Mac to 2,888 tok/s at 253 W at the wall, 11.4 tokens per joule, and fits
 1,024 agents. From a $1,299 Mac mini (M6,
 32 GB, 256 GB SSD) to a $22,299 Mac Studio (M5 Ultra, 512 GB, 1 TB SSD), Apple US list prices of the configurations we
 measured, or an NVIDIA DGX Spark, inferd runs all your agents at once, on your own machine. Your data stays put, and
@@ -19,7 +19,7 @@ decoding for every agent, a paged KV cache, a prefix cache that hands one agent'
 contexts that do not fit in memory, and an API that lets the agent framework decide what the cache keeps. Apache 2.0.
 
 **Website: [inferd.incept5.ai](https://inferd.incept5.ai)** · [Get started](#getting-started) ·
-[Benchmarks](#benchmarks) · [Release 0.7.7](https://github.com/Incept5-AI/inferd/releases/tag/v0.7.7)
+[Benchmarks](#benchmarks) · [Release 0.7.8](https://github.com/Incept5-AI/inferd/releases/tag/v0.7.8)
 
 ## What each machine runs
 
@@ -96,6 +96,22 @@ under exact and 2,813 under fast (18% less; `quick64.py`). On a DGX Spark, 64 ag
 less; agent-test sweep), and exact's full-precision cache holds fewer agents: the Spark was sized for 128 under exact
 against 256 under fast. The quality data: [docs/BENCHMARKS.md §6](docs/BENCHMARKS.md#6-quality); what
 each preset promises: [docs/PRESETS.md](docs/PRESETS.md).
+
+## What's new in 0.7.8
+
+16 December 2026 ([CHANGELOG](CHANGELOG.md)). **DeepSeek V4.1 Flash 1214 on a 256 GB Mac Studio, and faster DeepSeek
+on the Mac.**
+
+- **Added, DeepSeek V4.1 Flash 1214 on a Mac Studio M5 Ultra 256 GB:** the Mia-AiLab EXL3 experts beside the 1214
+  oQ4e, with the release's Engram tables read from the internal SSD. `run.sh start --model <the 1214 oQ4e>` finds the
+  rest. KL against the release 0.0577, as for the pack itself; images, tools and streaming work. Quick64 16k, exact:
+  1 agent 36.2 tok/s, 64 agents 114.7.
+- **Changed, DeepSeek on the Mac:** routed experts read once per step for all requests, DSpark drafts for up to 8
+  requests and for sampled requests, prompt chunks first, and follow-up turns resumed without re-reading the reply.
+  Mac Studio M5 Ultra 512 GB, quick64 16k: 16 agents 160.0 -> 175.2 tok/s, 64 agents 175.9 -> 190.1; sampled decode
+  35 -> 58-130 tok/s.
+- **Changed, Qwen4-35B-A3B:** exact GGUF starts on 32 GB Macs (and closer to bf16); 64 agents on a 64 GB Mac mini
+  125 -> 460 tok/s; a prompt too long for the server is `context_length_exceeded`.
 
 ## What's new in 0.7.7
 
@@ -453,23 +469,23 @@ download stays `inferd-0.6.0-spark-cuda13-arm64.tar.gz` from the v0.6.0 release.
 ## Getting started
 
 You need a Mac with Apple Silicon on macOS 27 or 26 and Python 3.12, or an NVIDIA DGX Spark. The steps are for release
-0.7.7. **On a DGX Spark:** see [docs/SPARK.md](docs/SPARK.md). **On a Mac**, four steps (click one to open it); the same
+0.7.8. **On a DGX Spark:** see [docs/SPARK.md](docs/SPARK.md). **On a Mac**, four steps (click one to open it); the same
 steps, with a client example in 14 languages, are on **[inferd.incept5.ai](https://inferd.incept5.ai/start.html)**.
 
-<details><summary><b>1. Download and check</b>: the macOS 27 file from the v0.7.7 release</summary>
+<details><summary><b>1. Download and check</b>: the macOS 27 file from the v0.7.8 release</summary>
 
-Download [inferd-0.7.7-macos27-arm64.tar.gz](https://github.com/Incept5-AI/inferd/releases/download/v0.7.7/inferd-0.7.7-macos27-arm64.tar.gz)
-and its [.sha256](https://github.com/Incept5-AI/inferd/releases/download/v0.7.7/inferd-0.7.7-macos27-arm64.tar.gz.sha256)
-from the [v0.7.7 release](https://github.com/Incept5-AI/inferd/releases/tag/v0.7.7). No Xcode needed. The release gate
+Download [inferd-0.7.8-macos27-arm64.tar.gz](https://github.com/Incept5-AI/inferd/releases/download/v0.7.8/inferd-0.7.8-macos27-arm64.tar.gz)
+and its [.sha256](https://github.com/Incept5-AI/inferd/releases/download/v0.7.8/inferd-0.7.8-macos27-arm64.tar.gz.sha256)
+from the [v0.7.8 release](https://github.com/Incept5-AI/inferd/releases/tag/v0.7.8). No Xcode needed. The release gate
 passed from this file on a Mac Studio M5 Ultra and Mac minis M5 Pro, M6 and M4 Pro. (DGX Spark: the
-`inferd-0.7.7-spark-cuda13-arm64.tar.gz` file from the same release, see [docs/SPARK.md](docs/SPARK.md).)
+`inferd-0.7.8-spark-cuda13-arm64.tar.gz` file from the same release, see [docs/SPARK.md](docs/SPARK.md).)
 
 ```bash
-cd ~/Downloads && shasum -a 256 -c inferd-0.7.7-macos27-arm64.tar.gz.sha256   # prints OK
-tar xzf inferd-0.7.7-macos27-arm64.tar.gz && cd inferd-0.7.7
+cd ~/Downloads && shasum -a 256 -c inferd-0.7.8-macos27-arm64.tar.gz.sha256   # prints OK
+tar xzf inferd-0.7.8-macos27-arm64.tar.gz && cd inferd-0.7.8
 ```
 
-**macOS 26 (beta): build from source.** 0.7.7 has no macOS 26 download, and it is not tested on macOS 26. Why: our GPU
+**macOS 26 (beta): build from source.** 0.7.8 has no macOS 26 download, and it is not tested on macOS 26. Why: our GPU
 kernels are built and checked with macOS 27's Metal tools, and in our tests a build made for macOS 26 gave wrong answers
 when run on macOS 27 (MLX's neural-accelerator matrix kernels, on long prompts), so each build only runs on the macOS it
 was made for. Building on your macOS 26 Mac compiles it for that system, and it should work: release 0.4.0 passed the
@@ -479,7 +495,7 @@ It needs Xcode (not just the Command Line Tools) and its Metal compiler, once: `
 MetalToolchain` (see [Building from source](#building-from-source)). Then carry on from step 2 in `backends/metal/` (the Mac engine's directory since 0.7.3; it was `engine/` up to v0.7.2):
 
 ```bash
-git clone https://github.com/Incept5-AI/inferd && cd inferd && git checkout v0.7.7 && cd backends/metal
+git clone https://github.com/Incept5-AI/inferd && cd inferd && git checkout v0.7.8 && cd backends/metal
 ./build.sh                                   # under a minute
 ```
 
