@@ -13,6 +13,12 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 
 ## [Unreleased]
 
+### Fixed
+- `run.sh`, Qwen4-35B-A3B: the drafter's memory guard counts an agent's context as `--agent-context` + 2,560 tokens
+  but never more than `--context`, the longest context the server takes. A start such as `--agents 4 --context 8192`
+  on a 32 GB Mac assumed 16k-token contexts and dropped DFlash2; it now keeps it. Starts whose `--context` is at least
+  `--agent-context` + 2,560 choose as before.
+
 ## [0.7.7] - 2026-12-15
 
 DeepSeek V4.1 Flash 1214 on the Mac and the DGX Spark, DeepSeek with up to 64 agents at once on two DGX Sparks, DSpark

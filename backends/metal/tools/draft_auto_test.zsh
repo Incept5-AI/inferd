@@ -67,6 +67,8 @@ run "neither on disk: the next measured (none at 64 agents)" "$DR none \(table: 
 run "neither on disk, 4 agents: the next measured (MTP head)" "$DR the checkpoint's MTP head \(table: .*\); skipped: q4-dflash-inco: .*; q4-dflash: " $ULTRA INFERD_MODELS=$T/empty -- --agents 4 $A
 run "not the pinned revisions: as not on disk" "$DR none .*skipped: q4-dflash-inco: .* is not on this Mac" $ULTRA INFERD_MODELS=$T/fake -- --agents 64 $A
 run "memory guard, 64 GB, 64 agents x 16k: no drafter" "$DR none .*skipped: q4-dflash: memory guard: KV would be" $PRO -- --agents 64 --context 16384 --agent-context 16384
+run "memory guard, 32gb, 4 agents x 16k: no drafter (gap-draft 3: DFlash2 38 vs none 40)" "$DR none .*skipped: q4-dflash-inco: memory guard: KV would be .* at 18944 tokens each: --agent-context 16384 \+ 2,560 turns" $SMALL -- --agents 4 --context 32768
+run "memory guard, 32gb, 4 agents, --context 8192: an agent holds at most the max context, so the drafter" "$DR q4-dflash-inco .*\(table: Apple M6 \(32gb\), 4 agents\)" $SMALL -- --agents 4 --context 8192
 run "above the bands (DRAFT_AUTO_MAX_AGENTS 128): no drafter" "$DR none \(table: .*384 agents: above the measured bands" $ULTRA -- --agents 384 --context 8192 --agent-context 4096
 run "DRAFT_AUTO_MAX_AGENTS=0: no upper bound" "$DR q4-dflash-inco .*\(table: .*384 agents\)" $ULTRA DRAFT_AUTO_MAX_AGENTS=0 -- --agents 384 --context 8192 --agent-context 4096
 # --- overrides, in order

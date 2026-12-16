@@ -94,9 +94,11 @@ agent is a tie with the MTP head, settled by fresh-text decode. What the numbers
 4. The table, for this Mac's class and `--agents` (without `--agents`, the agents the start is sized for: 64 on a Mac
    Studio, 16 on smaller Macs). A drafter that is not on the Mac at its pinned revision is skipped, never downloaded
    (`./install.sh --model q4-dflash` / `--model q4-dflash-inco` fetch them, 790 MB each), and so is a DFlash2 drafter
-   whose memory would leave KV short of every agent's context (`--agents` x (`--agent-context` + 2,560) tokens); the
-   start then takes the next drafter measured for that row. (Checked on the M6 at 16k contexts: at 2 agents the guard
-   passes and DFlash2 runs 117 tok/s against 70 without; at 4 it refuses, and DFlash2 would have run 36 against 40.)
+   whose memory would leave KV short of every agent's context (`--agents` x (`--agent-context` + 2,560) tokens, an
+   agent counted at no more than `--context`); the start then takes the next drafter measured for that row. (Checked on
+   the M6 at 16k contexts: at 2 agents the guard passes and DFlash2 runs 117 tok/s against 70 without; at 4 it refuses,
+   and DFlash2 would have run 36 against 40. At 4k contexts DFlash2 runs about twice as fast as none at 4 agents, so
+   give agents with short contexts a matching `--agent-context` or `--context`.)
 
 `DRAFT_AUTO_AGENTS` > 0 still selects 0.7.1's rule (RadixArk's DFlash2 above that many agents, the MTP head below)
 instead of the table.
@@ -104,7 +106,7 @@ instead of the table.
 One line at start says what was chosen and why, for example
 `run.sh: drafter: q4-dflash-inco /Users/you/models/incoai-Qwen4-35B-A3B-DFlash2 (table: Apple M5 Ultra (ultra), 64 agents)`
 or `run.sh: drafter: none (table: Apple M5 Pro (pro), 64 agents); skipped: q4-dflash: memory guard: KV would be ~8.6 GiB
-with it (~10.2 without), below the 64 agents' contexts (~27.8 GiB at --agent-context 16384); ...`. `--dry-run` prints the same under `drafter`,
+with it (~10.2 without), below the 64 agents' contexts (~27.8 GiB at 18944 tokens each: --agent-context 16384 + 2,560 turns); ...`. `--dry-run` prints the same under `drafter`,
 and the engine gets it as `DRAFT_REASON` (with `DRAFT_CHOICE`), so `./run.sh start ... --print-config` lists both.
 
 The choice is made once per server, at start, from `--agents`, not from how many agents are decoding at the moment: a

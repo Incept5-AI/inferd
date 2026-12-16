@@ -489,12 +489,16 @@ q4_draft_auto() {
     return
   fi
   if (( AK_WITH < AK_NEED && AK_WITH < AK_WITHOUT )); then
-    DA_LINE="$cur (auto: memory guard: with q4-dflash KV would be ~$(gib1 $AK_WITH) GiB, below the $RUNNING agents' contexts (~$(gib1 $AK_NEED) GiB at --agent-context $ACTX); --draft q4-dflash forces it)"
+    DA_LINE="$cur (auto: memory guard: with q4-dflash KV would be ~$(gib1 $AK_WITH) GiB, below the $RUNNING agents' contexts (~$(gib1 $AK_NEED) GiB at $AK_CTX tokens each: $(q4_ctx_why)); --draft q4-dflash forces it)"
     return
   fi
   DRAFT=$dd dwhy="$dwhy2; chosen automatically"
   [[ -z $DA_MTP_ENV ]] && unset MTP
   DA_LINE="q4-dflash (auto: --agents $o_agents > DRAFT_AUTO_AGENTS=$th; MTP drafts only at <=4 decoders) $dd"
+}
+q4_ctx_why() {  # why AK_CTX tokens an agent, for the guard's line
+  if (( AK_CTX < ACTX + 2560 )); then print -r -- "--context $MAXCTX, below --agent-context $ACTX + 2,560 turns"
+  else print -r -- "--agent-context $ACTX + 2,560 turns"; fi
 }
 # q4_auto_mem N S -> AK_WITH, AK_WITHOUT (GiB of KV with / without the DFlash2 drafter) and AK_NEED (GiB for N agents'
 # contexts), from build/load_plan's facts for this checkpoint (weights for the LOAD_QUANT row, scratch, state a slot,
@@ -537,7 +541,12 @@ q4_auto_mem() {
   typeset -gF AK_WITH AK_WITHOUT AK_NEED
   AK_WITHOUT=$room AK_WITH=$(( room - dfl ))
   if [[ $KV != 0 ]]; then (( AK_WITHOUT > KV )) && AK_WITHOUT=$KV; (( AK_WITH > KV )) && AK_WITH=$KV; fi
-  AK_NEED=$(( n * (ACTX + 2560.0) * bpt / 1073741824 ))
+  # an agent's context is --agent-context plus 2,560 tokens of turns, but never more than the server's max context
+  # (--context): no request can hold more (q4-kern, 16 Dec: quick64 x 4k starts with --context 16384, and the guard
+  # sized 18,944 tokens an agent, so it dropped the drafter on the M6 at 4-8 agents: 95 tok/s against 187 with it)
+  typeset -gi AK_CTX=$(( ACTX + 2560 ))
+  [[ ${MAXCTX:-} == <-> ]] && (( MAXCTX > 0 && AK_CTX > MAXCTX )) && AK_CTX=$MAXCTX
+  AK_NEED=$(( n * (AK_CTX + 0.0) * bpt / 1073741824 ))
   return 0
 }
 # Qwen4-35B-A3B's drafter by machine class and --agents band: the fastest one measured there (results/gap-draft-2026-12-12,
@@ -642,7 +651,7 @@ q4_drafter() {
         if [[ $ch == auto ]]; then  # the memory guard (0.7.1): KV must still hold the agents' contexts with the drafter
           if ! q4_auto_mem $RUNNING $SNAPS; then skip+=("$c: no memory estimate for this checkpoint (build/load_plan)"); continue; fi
           if (( AK_WITH < AK_NEED && AK_WITH < AK_WITHOUT )); then
-            skip+=("$c: memory guard: KV would be ~$(gib1 $AK_WITH) GiB with it (~$(gib1 $AK_WITHOUT) without), below the $RUNNING agents' contexts (~$(gib1 $AK_NEED) GiB at --agent-context $ACTX)")
+            skip+=("$c: memory guard: KV would be ~$(gib1 $AK_WITH) GiB with it (~$(gib1 $AK_WITHOUT) without), below the $RUNNING agents' contexts (~$(gib1 $AK_NEED) GiB at $AK_CTX tokens each: $(q4_ctx_why))")
             continue
           fi
         fi
