@@ -1,6 +1,6 @@
 # inferd knobs
 
-Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 583 knobs: 53 same-bits, 93 bit-changing, 238 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 81 experimental, 118 tooling.
+Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 585 knobs: 53 same-bits, 95 bit-changing, 238 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 81 experimental, 118 tooling.
 
 Values are those after the preset layer and before any model rule; `*` = the default has a model / machine / launch rule (see the doc). `--knobs` (or `INFERD_KNOBS=1`) prints the same table from a binary; `--print-config` prints the values a loaded server resolved.
 
@@ -22,7 +22,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `FN_ATTN_P16` | 0 | 0 | 1 | 0 | bit-changing | flash-next | Flash-Next attn_fn (decode / verify rows, QSA tiles): bf16 P instead of the hi/lo split (PPrec HiLo, the exact default since 22 Nov); on in `legacy` |
 | `FN_ROUTER_BF16` | 0 | 0 | 1 | 0 | bit-changing | flash-next | Flash-Next prefill (>= FN_ROUTER_GEMM rows): bf16 router logits (the bf16 GEMM) instead of fp32 (split-K GEMM, fp32 out, as decode); on in `legacy` |
 
-## correctness (93)
+## correctness (95)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -113,6 +113,8 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `ROW_CLASS` | bit-changing | all | 0* | 0* | 0* | 0* | Qwen scheduler row classes (IDEAS #76, as DS_CLASS / G5_ROWCLASS): while sequences decode and prompts prefill, steps alternate between every decode / verify row and ONE prompt's chunk, cut as when the request is alone (the alone budget; MID_SNAP as alone), so with ROW_INV a reply does not depend on ... |
 | `DF_TAP` | bit-changing | all | 3 | 3 | 3 | 3 | Qwen4 target (hyper-connection streams) feeding a DFlash2 drafter: the 2,048-wide tap after target layer i. 3 (default) the next layer's attention read (RadixArk's Qwen4 DFlash2: 5.18 tokens per cycle on the M5 Pro, where 0 the mean of the streams gave 2.69, 1 their sum, 2 stream 0 2.19, 4 the final... |
 | `ATTN_HILO` | bit-changing | all | 0 | 0 | 0 | 0 | bf16-KV verify / chunk attention (attn_mpp, attn_shared): 1 = P as bf16 hi + lo (two P V matmuls), 3 = also q as hi + lo (two S matmuls); IDEAS #13/#35, opt-in until measured |
+| `DS_X3_EXPERTS` | bit-changing | deepseek | - | - | - | - | DeepSeek: the routed experts from the EXL3 pack in this directory (e.g. Mia-AiLab's 1214 pack), every other tensor from the model folder (e.g. the oQ4e: the release's own spine); with DS_ENGRAM_FP8 this is the form the pack's KL panel measured (ds-256) |
+| `DS_ENGRAM_FP8` | bit-changing | deepseek | - | - | - | - | DeepSeek: Engram rows from the release's FP8 tables in this directory (its safetensors with layers.N.engram.embed.weight F8_E4M3 and .scale F8_E8M0, e.g. the release's shards 47 / 48) instead of the checkpoint's 4-bit tables: the release's own values (E4M3 x 2^e is exact in bf16), 2 reads a row inst... |
 | `LMQA_PF_MIN` | bit-changing | deepseek | 1073741824 | 1073741824 | 1073741824 | 1073741824 | LatentMqaDecode: rows from which LMQA_PF_C / LMQA_PF_NAX / LMQA_PF_HG apply (test arms; default off) |
 | `LMQA_PF_C` | bit-changing | deepseek | 0 | 0 | 0 | 0 | LatentMqaDecode: key chunk of prefill-sized steps (0 = the shape's chunk) |
 | `LMQA_PF_NAX` | bit-changing | deepseek | 0 | 0 | 0 | 0 | LatentMqaDecode: the NAX path on prefill-sized steps |
