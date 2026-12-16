@@ -1899,6 +1899,19 @@ struct Scheduler {
       if (clamp && (long)s.req.prompt.size() < limit && (long)s.req.prompt.size() + std::max(0, s.req.max_tokens) > limit)
         s.req.max_tokens = (int)(limit - (long)s.req.prompt.size());
       const long total = (long)s.req.prompt.size() + std::max(0, s.req.max_tokens);
+      // A prompt the whole KV pool cannot hold (q4-gap, 16 Dec 2026): refused here with the pool's size, where it was
+      // admitted and then never placed (a 32 GB M6, exact, Qwen4 GGUF: a 368-block pool against a 20,480-token max_ctx,
+      // every 16k request came back as an empty reply with no error). Requests that fit are untouched.
+      const long pool_tok = ((long)(ek ? ek->max_ext * ek->E : mcap.n_blocks) - 1) * KV_BLOCK;
+      if (total <= limit && (long)s.req.prompt.size() >= pool_tok) {
+        const std::string msg = "error: context too long (the prompt is " + std::to_string(s.req.prompt.size()) +
+                                " tokens; this server's KV pool holds " + std::to_string(pool_tok) + ")";
+        emit(Event{s.req.id, {}, true, msg, P, 0, 0});
+        release_wait_hold(waiting[qi]);
+        waiting.erase(waiting.begin() + qi);
+        continue;
+      }
+      if (clamp && total <= limit && total > pool_tok) s.req.max_tokens = (int)(pool_tok - (long)s.req.prompt.size());
       const char* why = total > limit ? "error: context too long"
                         : mi.exact_ctx_limited && !qwen4_long && total > qwen4_exact ? "error: context too long (Flash-Next with QSA=0: 2,048 tokens without the sparse indexer; FN_ALLOW_LONG=1 runs it inexactly)"
                         : nullptr;

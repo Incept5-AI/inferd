@@ -339,6 +339,9 @@ int main(int argc, char** argv) {
     if (!kv8_hint.empty() && (double)n_blocks * KV_BLOCK < (double)max_running * max_ctx)
       printf("inferd: note: the KV pool holds %.1fM tokens, less than max_running x max_ctx = %.1fM%s\n",
              n_blocks * (double)KV_BLOCK / 1e6, (double)max_running * max_ctx / 1e6, kv8_hint.c_str());
+    if (!elastic && (long)(n_blocks - 1) * KV_BLOCK < (long)max_ctx)  // q4-gap 16 Dec: say it at start, not per request
+      printf("inferd: WARNING: the KV pool holds %ld tokens, less than one request's max context (%d): longer prompts are "
+             "refused (context_length_exceeded)%s\n", (long)(n_blocks - 1) * KV_BLOCK, max_ctx, kv8_hint.c_str());
     printf("inferd: memory: GPU budget %.1f GiB; model + state + scratch %.1f, drafter %.1f, PF8 %.1f, KV %.1f%s -> %.1f allocated\n",
            budget, after_model - pf8_in_model, used - after_model - (q.lin.pf8_bytes / gib - pf8_in_model), q.lin.pf8_bytes / gib,
            elastic ? ek.committed_gib() : n_blocks * (double)block_bytes / gib, elastic ? " (elastic: committed)" : auto_kv ? " (auto)" : "",
