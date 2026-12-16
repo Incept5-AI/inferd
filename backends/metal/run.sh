@@ -851,12 +851,12 @@ elif [[ ${1:-} == start ]]; then
     o_spill=off DRAFT=
     case $BR in
       ds)    RUNNING=${o_agents:-8} MAXCTX=${o_ctx:-135168} STEP=2048 BRNAME="DeepSeek V4.1 Flash" BRMIN=512
-             # DSpark drafts (the checkpoint's own mtp.0-2 head) by default when the checkpoint has it, for up to 4 greedy
-             # requests decoding together (ds-mac, 15 Dec: drafted replies equal plain ones, served --ref n = 1 / 4 / 8; quick64 x 16k:
-             # 1 / 2 / 4 agents 95.5 / 109.2 / 125.4 tok/s against 45.9 / 64.6 / 94.0 plain, 8 agents 132.7 against 138.5, so 4);
+             # DSpark drafts (the checkpoint's own mtp.0-2 head) by default when the checkpoint has it, for up to 8
+             # requests decoding together (ds-mac: drafted replies equal plain ones, served --ref n = 1 / 4 / 8 / 16; 0.7.7
+             # took 4, 0.7.8 takes 8 with batched drafter rounds); sampled requests draft too (DS_SPEC_SAMPLE);
              # --draft none, or DS_DSPARK=0 in the environment, decodes plainly
              if [[ ${o_draft:-} != none ]] && grep -q '"language_model.mtp.0.attn_norm.weight"' $MODEL/model.safetensors.index.json 2>/dev/null; then
-               export DS_DSPARK=${DS_DSPARK:-4} DS_DSPARK_SEQS=${DS_DSPARK_SEQS:-4}
+               export DS_DSPARK=${DS_DSPARK:-4} DS_DSPARK_SEQS=${DS_DSPARK_SEQS:-8}
                SIZING="$SIZING, DSpark drafts (DS_DSPARK=$DS_DSPARK for up to $DS_DSPARK_SEQS requests)"
              fi ;;
     esac
