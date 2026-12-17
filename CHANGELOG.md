@@ -23,6 +23,11 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
   unchanged). Snapshots stream through one pinned buffer (`TIER_BUF_MB`, 32), so a 200k-token snapshot never needs
   its size in host memory.
 
+### Fixed
+- DGX Spark run.sh: the front-end container now receives `INFERD_MAX_PREPROCESS`, `INFERD_PREPROCESS_WAIT`,
+  `INFERD_MAX_INFLIGHT`, `INFERD_MAX_INFLIGHT_MB`, `MALLOC_ARENA_MAX` and `MALLOC_TRIM_THRESHOLD_`, so its memory can be
+  bounded on a box that runs close to its limit (they were documented limits but never reached the container).
+
 ## [0.7.8] - 2026-12-16
 
 DeepSeek V4.1 Flash 1214 on a 256 GB Mac Studio, faster DeepSeek on the Mac from 4 to 64 agents, and Qwen4-35B-A3B
