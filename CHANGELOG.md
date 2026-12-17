@@ -27,6 +27,10 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 - DGX Spark run.sh: the front-end container now receives `INFERD_MAX_PREPROCESS`, `INFERD_PREPROCESS_WAIT`,
   `INFERD_MAX_INFLIGHT`, `INFERD_MAX_INFLIGHT_MB`, `MALLOC_ARENA_MAX` and `MALLOC_TRIM_THRESHOLD_`, so its memory can be
   bounded on a box that runs close to its limit (they were documented limits but never reached the container).
+- DGX Spark, Qwen-family vision (Qwen4-35B-A3B, Flash-Next): the tower runs in batches of at most `VISION_TOWER_PATCHES`
+  patch rows (default 32768; 0 = one batch) and the CUDA caching allocator is emptied after each request's tower work,
+  so an image pack no longer keeps ~9 GiB of tower activations reserved on a unified-memory Spark. The front end logs
+  peak allocated and reserved memory per request that runs the tower.
 
 ## [0.7.8] - 2026-12-16
 
