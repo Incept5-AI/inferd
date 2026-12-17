@@ -704,7 +704,16 @@ class Scheduler {
     int L = r->pos - r->npend, P = (int)r->prompt.size(), head = r->snap_at.empty() ? P : r->snap_at.back();
     if (L < min_snap || L - P < 16 || L - P > (int)r->gen.size()) return;  // a short reply is not worth a snapshot
     r->prompt.insert(r->prompt.end(), r->gen.begin(), r->gen.end());
+#ifdef FN
+    // FN tier: an end-of-turn snapshot is not written through (a pack question's end snapshot is the whole pack again,
+    // GiBs a question, written synchronously in the step loop); it still spills to the tier if evicted unsuperseded
+    end_snapping = true;
+    const bool took = take_snapshot(r, L);
+    end_snapping = false;
+    if (!took) return;
+#else
     if (!take_snapshot(r, L)) return;
+#endif
     auto& nw = snaps.back();
     nw.is_end = true;
     for (auto& sn : snaps) {
@@ -724,6 +733,7 @@ class Scheduler {
   }
 #endif
   // true if a new snapshot was added (it is then snaps.back())
+  bool end_snapping = false;  // FN: take_snapshot called for an end-of-turn snapshot (no tier write-through)
   bool take_snapshot(Req* r, int L) {
     uint64_t h = 1469598103934665603ULL;
     for (int i = 0; i < L; i++) h = fnv_step(h, r->prompt[i]);
@@ -755,8 +765,10 @@ class Scheduler {
     }
     m.copy_slot(r->slot, sn.sslot);
     if (dr) dr->copy_slot(r->slot, sn.sslot);
-#if defined(DS) || defined(FN)
+#if defined(DS)
     if (!m.tier_dir.empty() && m.tier_wt && L >= m.tier_min) m.tier_put(sn.hash, sn.sslot, sn.pages, sn.toks);  // write-through
+#elif defined(FN)
+    if (!m.tier_dir.empty() && m.tier_wt && !end_snapping && L >= m.tier_min) m.tier_put(sn.hash, sn.sslot, sn.pages, sn.toks);
 #endif
     sn.used = now();
     sn.turn = L == r->turn_snap;
@@ -903,6 +915,11 @@ class Scheduler {
         r->prefilled = r->cached = tier_L;
         cache_hits++;
         cached_tokens += tier_L;
+#ifdef FN
+        // keep the restored prefix on the GPU as a snapshot too, so the next question on this pack is a GPU hit rather
+        // than another restore from the tier (the entry exists, so this writes nothing)
+        if (m.n_snap) take_snapshot(r.get(), tier_L);
+#endif
 #endif
       } else {
         m.reset_slot(r->slot);
