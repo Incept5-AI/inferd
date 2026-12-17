@@ -420,7 +420,8 @@ int main(int argc, char** argv) {
         // prompts with images only: cutting a text prompt's prefill there changes its bits (cut-exercising served --ref
         // vs 0.7.8, 17 Dec: a 16k document + question answered differently), and text replies must stay identical
         bool has_img = false;
-        for (int t : r->prompt) if (t >= m.V) { has_img = true; break; }
+        static const bool mid_on = knob::i(KN::DS_MID_SNAP) != 0;
+        if (mid_on) for (int t : r->prompt) if (t >= m.V) { has_img = true; break; }
         if (has_img)
         for (int p = (int)r->prompt.size() - 1; p >= 0; p--)
           if (r->prompt[p] == kDsUserTok) {
