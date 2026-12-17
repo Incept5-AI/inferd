@@ -8,6 +8,7 @@
 //   Q8_0         code = q,                 b = 0
 //   IQ4_XS       code = kIQ4NL[q],         b = 0
 //   NVFP4 (100)  code = 2 x e2m1(q),       b = 0   (runs of 16: one e4m3 block scale each; a = e4m3 x scale_2 / 2)
+//   NVFP4 (101)  as 100, rows without the header, scale_2 from the side table S (gguf_dec.h nv_s2)
 // Then sum_k w_k x_k = a * P - b * X with P = sum_k code_k x_k (matmul2d, fp32) and X = sum_k x_k (fp32, in k order).
 // (13 Dec: a first version staged unsigned codes with a +32 / +128 offset folded into b; on UD-IQ4_XS its P1024 KL
 // median was 14% above the fp32 simdgroup route's, the offset's cancellation amplifying the tensor op's rounding.) The decode of the blocks is gguf_dec.h's
@@ -30,10 +31,10 @@ using DT2 = dextents<int32_t, 2>;
 struct GgGqmmArgs { int R, N, K, E, rb; };
 template <int ET, int TM, int TN = 64, int BK = 128, int NSG = 4>
 kernel void gg_gqmm_nax(device const bfloat* A [[buffer(0)]], device const uchar* W [[buffer(1)]],
-                        device const int4* tiles [[buffer(4)]], device bfloat* C [[buffer(5)]],
+                        device const float* S [[buffer(2)]], device const int4* tiles [[buffer(4)]], device bfloat* C [[buffer(5)]],
                         constant GgGqmmArgs& p [[buffer(6)]], uint2 tg [[threadgroup_position_in_grid]],
                         uint tid [[thread_index_in_threadgroup]]) {
-  constexpr int RL = ET == 14 || ET == 100 ? 16 : 32, NR = BK / RL, NT = 32 * NSG, SEG = BK / 32;  // NT threads; SEG 32-value runs a row
+  constexpr int RL = ET == 14 || ET == 100 || ET == 101 ? 16 : 32, NR = BK / RL, NT = 32 * NSG, SEG = BK / 32;  // NT threads; SEG 32-value runs a row
   constexpr bool HB = ET == 12 || ET == 13;  // a nonzero b (dmin * m): Q4_K / Q5_K only
   threadgroup bfloat As[TM * BK];
   threadgroup char Ws[TN * BK];
@@ -65,7 +66,8 @@ kernel void gg_gqmm_nax(device const bfloat* A [[buffer(0)]], device const uchar
     for (int u = tid; u < TN * (BK / 16); u += NT) {
       const int row = u / (BK / 16), kk = (u % (BK / 16)) * 16;
       GG16 d;
-      gg_dec16<ET>(W + ((size_t)e * p.N + n0 + row) * (size_t)p.rb, k0 + kk, d, tq);
+      const size_t gr = (size_t)e * p.N + n0 + row;
+      gg_dec16<ET>(W + gr * (size_t)p.rb, k0 + kk, d, tq, nv_s2<ET>(S, gr));
       char c[16];  // one 16-byte store (row * BK + kk is a multiple of 16)
 #pragma unroll
       for (int i = 0; i < 16; i++) c[i] = (char)(int)d.q[i];
@@ -113,10 +115,10 @@ kernel void gg_gqmm_nax(device const bfloat* A [[buffer(0)]], device const uchar
   }
 }
 #define GG_GQMM_NAX1(ET, TM) template [[host_name("gg_gqmm_nax_" #ET "_m" #TM)]] kernel void gg_gqmm_nax<ET, TM>( \
-    device const bfloat*, device const uchar*, device const int4*, device bfloat*, constant GgGqmmArgs&, uint2, uint);
+    device const bfloat*, device const uchar*, device const float*, device const int4*, device bfloat*, constant GgGqmmArgs&, uint2, uint);
 // GGUF_NAX_TILE 1: 128 outputs a tile on 8 simdgroups (K slices of 64 to stay inside threadgroup memory)
 #define GG_GQMM_NAXW(ET, TM) template [[host_name("gg_gqmm_nax_" #ET "_m" #TM "_n128")]] kernel void \
-    gg_gqmm_nax<ET, TM, 128, 64, 8>(device const bfloat*, device const uchar*, device const int4*, device bfloat*, \
+    gg_gqmm_nax<ET, TM, 128, 64, 8>(device const bfloat*, device const uchar*, device const float*, device const int4*, device bfloat*, \
     constant GgGqmmArgs&, uint2, uint);
 #define GG_GQMM_NAX(ET) GG_GQMM_NAX1(ET, 16) GG_GQMM_NAX1(ET, 32) GG_GQMM_NAX1(ET, 64) GG_GQMM_NAXW(ET, 32) GG_GQMM_NAXW(ET, 64)
 GG_GQMM_NAX(8)
@@ -125,3 +127,4 @@ GG_GQMM_NAX(13)
 GG_GQMM_NAX(14)
 GG_GQMM_NAX(23)
 GG_GQMM_NAX(100)
+GG_GQMM_NAX(101)

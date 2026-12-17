@@ -1,6 +1,6 @@
 # inferd knobs
 
-Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 602 knobs: 53 same-bits, 102 bit-changing, 248 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 81 experimental, 118 tooling.
+Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 602 knobs: 53 same-bits, 101 bit-changing, 249 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 81 experimental, 118 tooling.
 
 Values are those after the preset layer and before any model rule; `*` = the default has a model / machine / launch rule (see the doc). `--knobs` (or `INFERD_KNOBS=1`) prints the same table from a binary; `--print-config` prints the values a loaded server resolved.
 
@@ -22,7 +22,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `FN_ATTN_P16` | 0 | 0 | 1 | 0 | bit-changing | flash-next | Flash-Next attn_fn (decode / verify rows, QSA tiles): bf16 P instead of the hi/lo split (PPrec HiLo, the exact default since 22 Nov); on in `legacy` |
 | `FN_ROUTER_BF16` | 0 | 0 | 1 | 0 | bit-changing | flash-next | Flash-Next prefill (>= FN_ROUTER_GEMM rows): bf16 router logits (the bf16 GEMM) instead of fp32 (split-K GEMM, fp32 out, as decode); on in `legacy` |
 
-## correctness (102)
+## correctness (101)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -93,7 +93,6 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `DS_INDEX_DEC` | bit-changing | deepseek | 1 | 1 | 1 | 1 | DeepSeek V4.1: indexer scores of decode rows (< DS_INDEX_GEMM_ROWS) through ds_index_dec (fp32, fixed order); 0 = ds_index_score |
 | `DS_CONE` | bit-changing | deepseek | 1 | 1 | 1 | 1 | DeepSeek V4.1: exact prefill cone (the decoder half of a prompt chunk on its last window + 19 x 127 rows only). Default since 21 Nov 23:00: last-position logits bit-identical to every row at 4k / 8k / 16k / 64k, ds_attn3 and HL (c6b, c7, pfE vs pfF); prefill 16k 1,041 -> 1,785 tok/s; 0 = every row |
 | `DS_DSPARK` | bit-changing | deepseek | 0 | 0 | 0 | 0 | DeepSeek V4.1 server: DSpark drafts (the checkpoint's mtp.0-2) for a greedy request decoding alone, verifying up to this many a round (0 off); output identical |
-| `DS_MID_SNAP` | bit-changing | deepseek | 1 | 1 | 1 | 1 | DeepSeek V4.1 server (packimg, 17 Dec): a prompt with images also cuts its prefill and keeps a snapshot at the start of its last user turn, so other questions on the same pack resume there; 0 = prompt-end snapshots only |
 | `DS_LIVE_REUSE` | bit-changing | deepseek | 64 | 64 | 64 | 64 | DeepSeek V4.1 server (ds-mac, 15 Dec; a count since copy drafts: only while at most this many requests are admitted, because with many agents the short resumed chunks cannot be packed): prefix reuse also from a cached sequence's live state (prompt + the reply it decoded) when that is a prefix of the... |
 | `DS_DSPARK_SEQS` | bit-changing | deepseek | 1 | 1 | 1 | 1 | DeepSeek V4.1 server with DS_DSPARK (ds-mac, 15 Dec): drafted rounds also when 2..this many greedy requests decode together and none prefills or waits: each drafts its own block and one verify step takes every request's anchor + drafts (all_rows items, decode-shaped, <= DS_ROWS rows in total, so eve... |
 | `DS_COPY_DRAFT` | bit-changing | deepseek | 0 | 0 | 0 | 0 | DeepSeek V4.1 server (ds-mac, 15 Dec): context-copy drafts beside DSpark: up to this many tokens that followed the longest recent earlier match (>= DS_COPY_MIN tokens) of the request's last tokens; a round takes them instead of DSpark's when there are more; verified the same way, so output identical... |
@@ -129,7 +128,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `X1_PICK` | bit-changing | all | 0 | 0 | 0 | 0 | StepPipeline (refactor X1, stage 2): a greedy row without a grammar or logit processing takes its token from the GPU's pick ring (row_pick: the host argmax's rule, lowest index on ties) instead of a host argmax over the logits, and a lone decode row's token is fed from the previous step's pick on th... |
 | `X1_LOOK` | bit-changing | all | 0 | 0 | 0 | 0 | StepPipeline (refactor X1, stage 3; needs X1_PICK=1 and no drafter): while every running request decodes greedily with no grammar, logit processing or logprobs and nothing waits, step n+1 (tokens fed from step n's picks on the GPU) is recorded and submitted before step n's picks are read. Drains (wa... |
 
-## perf (259)
+## perf (260)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -137,6 +136,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `LOAD_PREFETCH_GIB` | bit-changing? | all | 4 | 4 | 4 | 4 | converted loads: most converted-but-unread output the prefetch workers may hold (GiB) |
 | `GGUF_NATIVE_NAX` | bit-changing? | all | 1 | 1 | 1 | 1 | GGUF_NATIVE prefill (steps over GGUF_NATIVE_ROWS rows) on GPUs with neural accelerators: 1 (auto) = gg_gqmm_nax with 64-row tiles when the step averages >= 16 rows an expert, 32 at >= 4, else 16; 16 / 32 / 64 = that tile; 0 = gg_gqmm (fp32 simdgroup tiles, any GPU). The stored codes x bf16 activatio... |
 | `GGUF_NATIVE_UROWS` | bit-changing? | all | 0 | 0 | 0 | 0 | GGUF_NATIVE (default 0 = off: slower than the sorted NAX GEMM's 16-row tiles on both machines, 16-64 rows: Studio 25.6 / 41.1 / 71.4 ms against 22.4 / 28.2 / 36.6, M6 79.8 / 138.1 / 254.6 against 69.3 / 103.3 / 154.1, ggf-bench-*-12 runs 1435 / 1436): steps over GGUF_NATIVE_ROWS and up to this many ... |
+| `NVFP4_ROWHDR` | bit-changing? | all | 1 | 1 | 1 | 1 | NVFP4 routed experts read natively (ModelOpt checkpoints, Basalt packs): 1 = type-100 rows, each with a 16-byte header holding its weight_scale_2; 0 = type-101 rows without the header and the scales in one fp32 table per stack (one entry per expert and part), 16 B less per row (0.47 GiB on Qwen4-35B... |
 | `GGUF_NAX_TILE` | bit-changing? | all | 0 | 0 | 0 | 0 | GGUF_NATIVE prefill on NAX GPUs: 0 = 64 outputs a tile on 4 simdgroups (K slices of 128), 1 = 128 outputs on 8 simdgroups (K slices of 64) |
 | `GGUF_NATIVE_ROWS` | bit-changing? | all | 8 | 8 | 8 | 8 | GGUF_NATIVE: steps of up to this many rows run the decode-sized launches (moe_gg_*), larger steps the sorted path (gg_gqmm / gg_gqmm_nax). 8: at 5-8 rows the sorted path's mostly empty tiles cost 2x on the M6 (ggf-bench-iq4-m62-6) |
 | `INK_ROWK` | bit-changing? | inkling | 8 | 8 | 8 | 8 | Inkling 2 Mini: the most row-class rows the row kernels take (above it the grouped expert GEMV / GEMM route); 0 = no limit. ink_test bench sweeps it. Read in models/inkling/model.h |

@@ -27,9 +27,10 @@ inline float gg_apply16(thread const GG16& d, thread const float* x, float sx) {
   return d.a * s;
 }
 template <int ET>
-inline float gg_dot16(device const uchar* row, int k, thread const float* x, float sx, threadgroup const float* tq) {
+inline float gg_dot16(device const uchar* row, int k, thread const float* x, float sx, threadgroup const float* tq,
+                      device const float* s2 = nullptr) {
   GG16 d;
-  gg_dec16<ET>(row, k, d, tq);
+  gg_dec16<ET>(row, k, d, tq, s2);
   return gg_apply16<ET>(d, x, sx);
 }
 
@@ -65,7 +66,7 @@ inline float gg_ld16(device const bfloat* p, thread float* x) {
 struct MoeGgGuArgs { int k, I, K, xr, T, rb; };
 template <int ET, int SB, int TM>
 kernel void moe_gg_gu(device const bfloat* x [[buffer(0)]], device const int* plan [[buffer(1)]],
-                      device const uchar* EW [[buffer(2)]], device const uchar* SW [[buffer(5)]],
+                      device const uchar* EW [[buffer(2)]], device const float* S [[buffer(3)]], device const uchar* SW [[buffer(5)]],
                       device const bfloat* SS [[buffer(6)]], device const bfloat* SBi [[buffer(7)]],
                       device bfloat* act [[buffer(8)]], constant MoeGgGuArgs& p [[buffer(9)]],
                       uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
@@ -102,6 +103,8 @@ kernel void moe_gg_gu(device const bfloat* x [[buffer(0)]], device const int* pl
   const size_t rg = (size_t)e * 2 * I + n, ru = rg + I;
   device const uchar* wg = EW + rg * (size_t)p.rb;
   device const uchar* wu = EW + ru * (size_t)p.rb;
+  device const float* s2g = nv_s2<ET>(S, rg);  // ET 101's table entries (nullptr otherwise)
+  device const float* s2u = nv_s2<ET>(S, ru);
   int pick[TM];
 #pragma unroll
   for (int t = 0; t < TM; t++) pick[t] = t < T ? upick[t] : -1;
@@ -110,8 +113,8 @@ kernel void moe_gg_gu(device const bfloat* x [[buffer(0)]], device const int* pl
   for (int t = 0; t < TM; t++) ag[t] = au[t] = 0;
   for (int k = lane * 16; k < K; k += 512) {
     GG16 dg, du;  // the weights decoded once for every row that picked this expert
-    gg_dec16<ET>(wg, k, dg, tq);
-    gg_dec16<ET>(wu, k, du, tq);
+    gg_dec16<ET>(wg, k, dg, tq, s2g);
+    gg_dec16<ET>(wu, k, du, tq, s2u);
 #pragma unroll
     for (int t = 0; t < TM; t++) {
       if (pick[t] < 0) continue;
@@ -136,7 +139,7 @@ struct MoeGgDnArgs { int k, I, H, xr, assign, rb; };
 template <int ET, int SB>
 kernel void moe_gg_dn(device const bfloat* act [[buffer(0)]], device const int* ridx [[buffer(1)]],
                       device const float* rw [[buffer(2)]], device const float* rsg [[buffer(3)]],
-                      device const uchar* EW [[buffer(4)]], device const uchar* SW [[buffer(7)]],
+                      device const uchar* EW [[buffer(4)]], device const float* S [[buffer(5)]], device const uchar* SW [[buffer(7)]],
                       device const bfloat* SS [[buffer(8)]], device const bfloat* SBi [[buffer(9)]],
                       device bfloat* out [[buffer(10)]], constant MoeGgDnArgs& p [[buffer(11)]],
                       uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
@@ -155,10 +158,11 @@ kernel void moe_gg_dn(device const bfloat* act [[buffer(0)]], device const int* 
     if (j < p.k) {
       const size_t r = (size_t)ridx[t * p.k + j] * H + h;
       device const uchar* w = EW + r * (size_t)p.rb;
+      device const float* s2 = nv_s2<ET>(S, r);
       for (int k = sub * 16; k < I; k += 128) {
         float xv[16];
         const float sx = gg_ld16(xj + k, xv);
-        d += gg_dot16<ET>(w, k, xv, sx, tq);
+        d += gg_dot16<ET>(w, k, xv, sx, tq, s2);
       }
     } else {
       device const uchar* w = SW + (size_t)h * I * SB / 8;
@@ -186,7 +190,7 @@ kernel void moe_gg_dn(device const bfloat* act [[buffer(0)]], device const int* 
 // grid: threadgroups (I / (8 * RPS), k + 1), 256 threads.
 template <int ET, int SB, int RPS>
 kernel void moe_gg_gu2r(device const bfloat* x [[buffer(0)]], device const int* plan [[buffer(1)]],
-                        device const uchar* EW [[buffer(2)]], device const uchar* SW [[buffer(5)]],
+                        device const uchar* EW [[buffer(2)]], device const float* S [[buffer(3)]], device const uchar* SW [[buffer(5)]],
                         device const bfloat* SS [[buffer(6)]], device const bfloat* SBi [[buffer(7)]],
                         device bfloat* act [[buffer(8)]], constant MoeGgGuArgs& p [[buffer(9)]],
                         uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
@@ -200,6 +204,9 @@ kernel void moe_gg_gu2r(device const bfloat* x [[buffer(0)]], device const int* 
   if (!shared && u >= plan[0]) return;
   const int e = shared ? 0 : plan[1 + u];
   const int j = shared ? kk : plan[1 + NU + u * 8];
+  // ET 101: rows n0 .. n0 + RPS - 1 of the gate (up) part share one table entry (I % (8 RPS) == 0)
+  device const float* s2g = shared ? nullptr : nv_s2<ET>(S, (size_t)e * 2 * I + n0);
+  device const float* s2u = shared ? nullptr : nv_s2<ET>(S, (size_t)e * 2 * I + n0 + I);
   float ag[RPS], au[RPS];
 #pragma unroll
   for (int r = 0; r < RPS; r++) ag[r] = au[r] = 0;
@@ -214,8 +221,8 @@ kernel void moe_gg_gu2r(device const bfloat* x [[buffer(0)]], device const int* 
         au[r] += float(SS[ru * G + k / 64]) * gg_aff16<SB>(SW + ru * K * SB / 8, k, xv, p.xr) + float(SBi[ru * G + k / 64]) * sx;
       } else {
         const size_t rg = (size_t)e * 2 * I + n0 + r, ru = rg + I;
-        ag[r] += gg_dot16<ET>(EW + rg * (size_t)p.rb, k, xv, sx, tq);
-        au[r] += gg_dot16<ET>(EW + ru * (size_t)p.rb, k, xv, sx, tq);
+        ag[r] += gg_dot16<ET>(EW + rg * (size_t)p.rb, k, xv, sx, tq, s2g);
+        au[r] += gg_dot16<ET>(EW + ru * (size_t)p.rb, k, xv, sx, tq, s2u);
       }
     }
   }
@@ -236,7 +243,7 @@ kernel void moe_gg_gu2r(device const bfloat* x [[buffer(0)]], device const int* 
 template <int ET, int SB, int HB>
 kernel void moe_gg_dnb(device const bfloat* act [[buffer(0)]], device const int* ridx [[buffer(1)]],
                        device const float* rw [[buffer(2)]], device const float* rsg [[buffer(3)]],
-                       device const uchar* EW [[buffer(4)]], device const uchar* SW [[buffer(7)]],
+                       device const uchar* EW [[buffer(4)]], device const float* S [[buffer(5)]], device const uchar* SW [[buffer(7)]],
                        device const bfloat* SS [[buffer(8)]], device const bfloat* SBi [[buffer(9)]],
                        device bfloat* out [[buffer(10)]], constant MoeGgDnArgs& p [[buffer(11)]],
                        uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
@@ -251,11 +258,13 @@ kernel void moe_gg_dnb(device const bfloat* act [[buffer(0)]], device const int*
     device const bfloat* xj = ar + j * I;
     float d = 0;
     if (j < p.k) {
-      device const uchar* w = EW + ((size_t)ridx[t * p.k + j] * H + h) * (size_t)p.rb;
+      const size_t r = (size_t)ridx[t * p.k + j] * H + h;
+      device const uchar* w = EW + r * (size_t)p.rb;
+      device const float* s2 = nv_s2<ET>(S, r);
       for (int k = sub * 16; k < I; k += 128) {
         float xv[16];
         const float sx = gg_ld16(xj + k, xv);
-        d += gg_dot16<ET>(w, k, xv, sx, tq);
+        d += gg_dot16<ET>(w, k, xv, sx, tq, s2);
       }
     } else {
       device const uchar* w = SW + (size_t)h * I * SB / 8;
@@ -284,11 +293,11 @@ kernel void moe_gg_dnb(device const bfloat* act [[buffer(0)]], device const int*
   }
 }
 #define GG_GU2R(ET, SB, RPS) template [[host_name("moe_gg_gu2r_" #ET "_" #SB "_r" #RPS)]] kernel void moe_gg_gu2r<ET, SB, RPS>( \
-    device const bfloat*, device const int*, device const uchar*, device const uchar*, device const bfloat*,                  \
+    device const bfloat*, device const int*, device const uchar*, device const float*, device const uchar*, device const bfloat*,                  \
     device const bfloat*, device bfloat*, constant MoeGgGuArgs&, uint2, uint, uint);
 #define GG_DNB(ET, SB, HB) template [[host_name("moe_gg_dnb_" #ET "_" #SB "_h" #HB)]] kernel void moe_gg_dnb<ET, SB, HB>( \
     device const bfloat*, device const int*, device const float*, device const float*, device const uchar*,           \
-    device const uchar*, device const bfloat*, device const bfloat*, device bfloat*, constant MoeGgDnArgs&, uint2, uint);
+    device const float*, device const uchar*, device const bfloat*, device const bfloat*, device bfloat*, constant MoeGgDnArgs&, uint2, uint);
 #define GG_TUNED(ET) GG_GU2R(ET, 4, 2) GG_GU2R(ET, 8, 2) GG_GU2R(ET, 4, 4) GG_GU2R(ET, 8, 4) \
     GG_DNB(ET, 4, 8) GG_DNB(ET, 8, 8) GG_DNB(ET, 4, 16) GG_DNB(ET, 8, 16)
 GG_TUNED(8)
@@ -297,6 +306,7 @@ GG_TUNED(13)
 GG_TUNED(14)
 GG_TUNED(23)
 GG_TUNED(100)
+GG_TUNED(101)
 
 // ---- Mid-size steps (GGUF_NATIVE_ROWS < T <= GGUF_NATIVE_UROWS): every unique routed expert read once ----
 // The ROW_INV unique-expert launches (kernels/moe/moe_x.metal: xmoe_planu's CSR plan, xmoe_combu's combine) with the
@@ -307,7 +317,7 @@ GG_TUNED(100)
 struct MoeGgGuUArgs { int k, I, K, xr, T, NM, rb; };
 template <int ET, int SB>
 kernel void moe_gg_gu2u(device const bfloat* x [[buffer(0)]], device const int* plan [[buffer(1)]],
-                        device const uchar* EW [[buffer(2)]], device const uchar* SW [[buffer(5)]],
+                        device const uchar* EW [[buffer(2)]], device const float* S [[buffer(3)]], device const uchar* SW [[buffer(5)]],
                         device const bfloat* SS [[buffer(6)]], device const bfloat* SBi [[buffer(7)]],
                         device bfloat* act [[buffer(8)]], constant MoeGgGuUArgs& p [[buffer(9)]],
                         uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
@@ -323,6 +333,8 @@ kernel void moe_gg_gu2u(device const bfloat* x [[buffer(0)]], device const int* 
   const size_t rg = (shared ? 0 : (size_t)plan[1 + u] * 2 * I) + n, ru = rg + I;
   device const uchar* wg = shared ? SW + rg * K * SB / 8 : EW + rg * (size_t)p.rb;
   device const uchar* wu = shared ? SW + ru * K * SB / 8 : EW + ru * (size_t)p.rb;
+  device const float* s2g = shared ? nullptr : nv_s2<ET>(S, rg);
+  device const float* s2u = shared ? nullptr : nv_s2<ET>(S, ru);
   for (int b0 = 0; b0 < cnt; b0 += 8) {
     const int nb = min(8, cnt - b0);
     int row[8], pk[8];
@@ -344,8 +356,8 @@ kernel void moe_gg_gu2u(device const bfloat* x [[buffer(0)]], device const int* 
         }
       } else {
         GG16 dg, du;  // decoded once for the batch's rows
-        gg_dec16<ET>(wg, k, dg, tq);
-        gg_dec16<ET>(wu, k, du, tq);
+        gg_dec16<ET>(wg, k, dg, tq, s2g);
+        gg_dec16<ET>(wu, k, du, tq, s2u);
         for (int i = 0; i < 8; i++) {
           if (i >= nb) break;
           float xv[16];
@@ -372,7 +384,7 @@ kernel void moe_gg_gu2u(device const bfloat* x [[buffer(0)]], device const int* 
 struct MoeGgDnUArgs { int k, I, H, xr, T, NM, rb; };
 template <int ET, int SB, int HB>
 kernel void moe_gg_dn2u(device const bfloat* act [[buffer(0)]], device const int* plan [[buffer(1)]],
-                        device const uchar* EW [[buffer(2)]], device const uchar* SW [[buffer(5)]],
+                        device const uchar* EW [[buffer(2)]], device const float* S [[buffer(3)]], device const uchar* SW [[buffer(5)]],
                         device const bfloat* SS [[buffer(6)]], device const bfloat* SBi [[buffer(7)]],
                         device bfloat* dout [[buffer(8)]], constant MoeGgDnUArgs& p [[buffer(9)]],
                         uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
@@ -392,10 +404,11 @@ kernel void moe_gg_dn2u(device const bfloat* act [[buffer(0)]], device const int
     float d = 0;
     if (!shared) {
       device const uchar* w = EW + ((size_t)e * H + h) * (size_t)p.rb;
+      device const float* s2 = nv_s2<ET>(S, (size_t)e * H + h);
       for (int k = sub * 16; k < I; k += 128) {
         float xv[16];
         const float sx = gg_ld16(xj + k, xv);
-        d += gg_dot16<ET>(w, k, xv, sx, tq);
+        d += gg_dot16<ET>(w, k, xv, sx, tq, s2);
       }
     } else {
       device const uchar* w = SW + (size_t)h * I * SB / 8;
@@ -412,10 +425,10 @@ kernel void moe_gg_dn2u(device const bfloat* act [[buffer(0)]], device const int
   }
 }
 #define GG_GU2U(ET, SB) template [[host_name("moe_gg_gu2u_" #ET "_" #SB)]] kernel void moe_gg_gu2u<ET, SB>( \
-    device const bfloat*, device const int*, device const uchar*, device const uchar*, device const bfloat*,  \
+    device const bfloat*, device const int*, device const uchar*, device const float*, device const uchar*, device const bfloat*,  \
     device const bfloat*, device bfloat*, constant MoeGgGuUArgs&, uint2, uint, uint);
 #define GG_DN2U(ET, SB) template [[host_name("moe_gg_dn2u_" #ET "_" #SB "_h8")]] kernel void moe_gg_dn2u<ET, SB, 8>( \
-    device const bfloat*, device const int*, device const uchar*, device const uchar*, device const bfloat*,          \
+    device const bfloat*, device const int*, device const uchar*, device const float*, device const uchar*, device const bfloat*,          \
     device const bfloat*, device bfloat*, constant MoeGgDnUArgs&, uint2, uint);
 #define GG_UNIQ(ET) GG_GU2U(ET, 4) GG_GU2U(ET, 8) GG_DN2U(ET, 4) GG_DN2U(ET, 8)
 GG_UNIQ(8)
@@ -424,51 +437,55 @@ GG_UNIQ(13)
 GG_UNIQ(14)
 GG_UNIQ(23)
 GG_UNIQ(100)
+GG_UNIQ(101)
 
 // A native GEMV for tests and tools: y[r, n] = sum_k W[n][k] * x[r][k] (float out), W [N] rows of rb bytes (ET).
 // grid: threadgroups (ceil(N / 8), R), 256 threads.
 struct GgMvArgs { int N, K, rb; };
 template <int ET>
 kernel void gg_qmv(device const bfloat* x [[buffer(0)]], device const uchar* W [[buffer(1)]], device float* y [[buffer(2)]],
-                   constant GgMvArgs& p [[buffer(3)]], uint2 tg [[threadgroup_position_in_grid]],
+                   constant GgMvArgs& p [[buffer(3)]], device const float* S [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
                    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
   threadgroup float tq[16];
   gg_tq_init<ET>(tq, sg * 32 + lane);
   const int n = tg.x * 8 + sg, r = tg.y;
   if (n >= p.N) return;
   device const uchar* w = W + (size_t)n * p.rb;
+  device const float* s2 = nv_s2<ET>(S, n);
   device const bfloat* xr = x + (size_t)r * p.K;
   float acc = 0;
   for (int k = lane * 16; k < p.K; k += 512) {
     float xv[16];
     const float sx = gg_ld16(xr + k, xv);
-    acc += gg_dot16<ET>(w, k, xv, sx, tq);
+    acc += gg_dot16<ET>(w, k, xv, sx, tq, s2);
   }
   acc = simd_sum(acc);
   if (lane == 0) y[(size_t)r * p.N + n] = acc;
 }
 
 #define GG_GU(ET, SB, TM) template [[host_name("moe_gg_gu_" #ET "_" #SB "_t" #TM)]] kernel void moe_gg_gu<ET, SB, TM>( \
-    device const bfloat*, device const int*, device const uchar*, device const uchar*, device const bfloat*,           \
+    device const bfloat*, device const int*, device const uchar*, device const float*, device const uchar*, device const bfloat*,           \
     device const bfloat*, device bfloat*, constant MoeGgGuArgs&, uint2, uint, uint);
 #define GG_DN(ET, SB) template [[host_name("moe_gg_dn_" #ET "_" #SB)]] kernel void moe_gg_dn<ET, SB>(device const bfloat*, \
-    device const int*, device const float*, device const float*, device const uchar*, device const uchar*,               \
+    device const int*, device const float*, device const float*, device const uchar*, device const float*, device const uchar*, \
     device const bfloat*, device const bfloat*, device bfloat*, constant MoeGgDnArgs&, uint2, uint, uint);
 #define GG_ALL_SB(ET, SB) GG_GU(ET, SB, 1) GG_GU(ET, SB, 2) GG_GU(ET, SB, 4) GG_GU(ET, SB, 8) GG_DN(ET, SB)
 #define GG_TYPE(ET) GG_ALL_SB(ET, 4) GG_ALL_SB(ET, 8) \
     template [[host_name("gg_qmv_" #ET)]] kernel void gg_qmv<ET>(device const bfloat*, device const uchar*, device float*, \
-        constant GgMvArgs&, uint2, uint, uint);
+        constant GgMvArgs&, device const float*, uint2, uint, uint);
 GG_TYPE(8)
 GG_TYPE(12)
 GG_TYPE(13)
 GG_TYPE(14)
 GG_TYPE(23)
 GG_TYPE(100)
+GG_TYPE(101)
 
 // ---- Steps of many rows (prefill): a gathered GEMM over expert-sorted rows (moe_sort), own code ----
 // 16 consecutive weights at column k of a native row, as values: w = A * q - B, formed exactly as gg_dot16 forms them.
 template <int ET>
-inline void gg_deq16(device const uchar* row, int k, thread float* w, threadgroup const float* tq) {
+inline void gg_deq16(device const uchar* row, int k, thread float* w, threadgroup const float* tq,
+                     device const float* s2 = nullptr) {
   uchar q[16];
   if (ET == 8) {
     device const uchar* b = row + (k >> 5) * 34;
@@ -503,9 +520,9 @@ inline void gg_deq16(device const uchar* row, int k, thread float* w, threadgrou
     const float dl = gg_half(b + 208) * float(((device const char*)b)[192 + (o >> 4)]);
 #pragma unroll
     for (int i = 0; i < 16; i++) w[i] = dl * float((int)(((q[i] >> nsh) & 15) | (((h[i] >> hsh) & 3) << 4)) - 32);
-  } else if (ET == 100) {  // NVFP4 (gguf_dec.h): w = a * q, as gg_dec16 forms them
+  } else if (ET == 100 || ET == 101) {  // NVFP4 (gguf_dec.h): w = a * q, as gg_dec16 forms them
     GG16 d;
-    gg_dec16<100>(row, k, d, tq);
+    gg_dec16<ET>(row, k, d, tq, s2);
 #pragma unroll
     for (int i = 0; i < 16; i++) w[i] = d.a * float(d.q[i]);
   } else {
@@ -540,7 +557,7 @@ kernel void gg_tiles(device const int* offs [[buffer(0)]], device int4* tiles [[
 
 template <int ET>
 kernel void gg_gqmm(device const bfloat* A [[buffer(0)]], device const uchar* W [[buffer(1)]],
-                    device const int4* tiles [[buffer(4)]], device bfloat* C [[buffer(5)]],
+                    device const float* S [[buffer(2)]], device const int4* tiles [[buffer(4)]], device bfloat* C [[buffer(5)]],
                     constant GgGqmmArgs& p [[buffer(6)]], uint2 tg [[threadgroup_position_in_grid]],
                     uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
   threadgroup float tq[16];
@@ -554,6 +571,7 @@ kernel void gg_gqmm(device const bfloat* A [[buffer(0)]], device const uchar* W 
   const int n0 = tg.x * BN;
   const int lr = tid >> 2, lk = (tid & 3) * 16;  // this thread's tile row and 16-column run in a K slice
   device const uchar* wrow = W + ((size_t)e * p.N + n0 + lr) * (size_t)p.rb;
+  device const float* s2 = nv_s2<ET>(S, (size_t)e * p.N + n0 + lr);
   device const bfloat* arow = A + (size_t)(r0 + min(lr, nr - 1)) * p.K;
   const int sm = (sg >> 1) * 16, sn = (sg & 1) * 16;
   simdgroup_float8x8 acc[2][2];
@@ -564,7 +582,7 @@ kernel void gg_gqmm(device const bfloat* A [[buffer(0)]], device const uchar* W 
   for (int k0 = 0; k0 < p.K; k0 += BK) {
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float w[16];
-    gg_deq16<ET>(wrow, k0 + lk, w, tq);
+    gg_deq16<ET>(wrow, k0 + lk, w, tq, s2);
 #pragma unroll
     for (int i = 0; i < 16; i++) {
       Ws[lr * LD + lk + i] = w[i];
@@ -596,10 +614,11 @@ kernel void gg_gqmm(device const bfloat* A [[buffer(0)]], device const uchar* W 
   }
 }
 #define GG_GQMM(ET) template [[host_name("gg_gqmm_" #ET)]] kernel void gg_gqmm<ET>(device const bfloat*, device const uchar*, \
-    device const int4*, device bfloat*, constant GgGqmmArgs&, uint2, uint, uint);
+    device const float*, device const int4*, device bfloat*, constant GgGqmmArgs&, uint2, uint, uint);
 GG_GQMM(8)
 GG_GQMM(12)
 GG_GQMM(13)
 GG_GQMM(14)
 GG_GQMM(23)
 GG_GQMM(100)
+GG_GQMM(101)

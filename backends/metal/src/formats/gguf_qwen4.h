@@ -428,7 +428,8 @@ struct GgufQwen4Source : TensorSource {
   // expert as [E][sum N_i][row bytes] exactly as the file stores each row's blocks.
   struct NativeStack { uint32_t type = 0; int E = 0, N = 0, K = 0; size_t rb = 0; std::vector<std::string> srcs; std::vector<int> ns; };
   bool native_has(const std::string& c) const { return native_src.count(c) > 0; }
-  NativeStack native_stack(const std::vector<std::string>& canon) const {
+  // nv_hdr false (NVFP4_ROWHDR=0): Basalt's NVFP4 stacks as type-101 rows plus a side table (nvfp4.h)
+  NativeStack native_stack(const std::vector<std::string>& canon, bool nv_hdr = true) const {
     NativeStack st;
     for (auto& c : canon) {
       auto it = native_src.find(c);
@@ -442,10 +443,13 @@ struct GgufQwen4Source : TensorSource {
       if (!native_type(ty) || !inf.block || K % inf.block || K % 512 || E < 1 || E > 4096 || N < 1 || N > (1 << 20) || K > (1 << 20) ||
           (ty == nvfp4::kType && !basalt))
         bad(s + ": unsupported native stack (" + inf.name + " [" + std::to_string(E) + ", " + std::to_string(N) + ", " + std::to_string(K) + "])");
-      if (st.srcs.empty()) { st.type = ty; st.E = (int)E; st.K = (int)K; st.rb = ty == nvfp4::kType ? nvfp4::row_bytes(K) : (size_t)(K / inf.block) * inf.bytes; }
-      else if (ty != st.type || E != st.E || K != st.K)
+      const bool side = ty == nvfp4::kType && !nv_hdr;
+      const uint32_t sty = side ? nvfp4::kTypeSide : ty;
+      const size_t srb = ty == nvfp4::kType ? nvfp4::row_bytes(K) : (size_t)(K / inf.block) * inf.bytes;  // the shard's rows
+      if (st.srcs.empty()) { st.type = sty; st.E = (int)E; st.K = (int)K; st.rb = side ? nvfp4::row_bytes(K, false) : srb; }
+      else if (sty != st.type || E != st.E || K != st.K)
         bad(s + ": parts of one native stack differ in type or shape (" + inf.name + " vs " + gguf::type_info(st.type).name + ")");
-      if (shards[shard_of(s)]->row_bytes(s) != st.rb) bad(s + ": row bytes");
+      if (shards[shard_of(s)]->row_bytes(s) != srb) bad(s + ": row bytes");
       st.srcs.push_back(s);
       st.ns.push_back((int)N);
       st.N += (int)N;
@@ -455,8 +459,28 @@ struct GgufQwen4Source : TensorSource {
   }
   size_t native_bytes(const NativeStack& st) const { return (size_t)st.E * st.N * st.rb; }
   // Fill dst (cap bytes, >= native_bytes) with the stack; every read is bounds-checked by GgufSource::read_raw_rows.
-  void native_read(const NativeStack& st, uint8_t* dst, size_t cap) const {
+  // Type 101 (Basalt NVFP4 without row headers): s2tab[e * parts + i] = part i's weight_scale_2 of expert e.
+  void native_read(const NativeStack& st, uint8_t* dst, size_t cap, float* s2tab = nullptr) const {
     if (cap < native_bytes(st)) bad("native stack: destination too small");
+    if (st.type == nvfp4::kTypeSide) {
+      if (!basalt || !s2tab) bad("native stack: type 101 needs a Basalt pack and a scale table");
+      const size_t np = st.srcs.size();
+      std::vector<float> s2e((size_t)st.E);
+      int n0 = 0;
+      for (size_t i = 0; i < np; i++) {
+        const int N = st.ns[i];
+        if (np == 1) pack()->read_nv_rows(st.srcs[i], 0, (int64_t)st.E * N, dst, cap, false, s2e.data());
+        else {
+          std::vector<uint8_t> tmp((size_t)st.E * N * st.rb);
+          pack()->read_nv_rows(st.srcs[i], 0, (int64_t)st.E * N, tmp.data(), tmp.size(), false, s2e.data());
+          for (int e = 0; e < st.E; e++)
+            memcpy(dst + ((size_t)e * st.N + n0) * st.rb, tmp.data() + (size_t)e * N * st.rb, (size_t)N * st.rb);
+        }
+        for (int e = 0; e < st.E; e++) s2tab[(size_t)e * np + i] = s2e[(size_t)e];
+        n0 += N;
+      }
+      return;
+    }
     if (st.srcs.size() == 1) {
       const GgufSource& g = *shards[shard_of(st.srcs[0])];
       g.read_raw_rows(st.srcs[0], 0, (int64_t)st.E * st.N, dst, cap);

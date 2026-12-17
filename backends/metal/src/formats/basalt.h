@@ -312,10 +312,16 @@ struct BasaltShard : GgufSource {
   mutable std::vector<uint8_t> lbuf;
   void read_raw_rows(const std::string& name, int64_t r0, int64_t nr, void* dst, size_t cap) const override {
     if (gtype.at(name) != nvfp4::kType) return GgufSource::read_raw_rows(name, r0, nr, dst, cap);
+    read_nv_rows(name, r0, nr, dst, cap, true, nullptr);
+  }
+  // The same rows as type-100 rows (hdr) or type-101 rows (no header; s2e[e] = expert e's weight_scale_2 of this
+  // stack, all E experts, when s2e is given).
+  void read_nv_rows(const std::string& name, int64_t r0, int64_t nr, void* dst, size_t cap, bool hdr, float* s2e) const {
+    if (gtype.at(name) != nvfp4::kType) bad(name + ": not an NVFP4 expert stack");
     const int l = expert_role.at(name).first, role = expert_role.at(name).second;
     const Layer& L = layers.at(l);
     const int64_t N = role < 2 ? FF : H, K = role < 2 ? H : FF;
-    const size_t orb = nvfp4::row_bytes(K), brb = (size_t)K / 64 * 36, rbH = (size_t)H / 64 * 36;
+    const size_t orb = nvfp4::row_bytes(K, hdr), brb = (size_t)K / 64 * 36, rbH = (size_t)H / 64 * 36;
     if (r0 < 0 || nr < 0 || r0 + nr > (int64_t)E * N) bad(name + ": raw row range");
     if ((size_t)nr > cap / orb) bad(name + ": raw rows larger than the destination");
     std::lock_guard<std::mutex> g(lmu);
@@ -334,24 +340,28 @@ struct BasaltShard : GgufSource {
       const uint8_t* b = base + (size_t)e * blob;
       float s2;
       memcpy(&s2, b + tail + 4 * role, 4);
-      repack_row(b + role_off + (size_t)j * brb, K, s2, out + i * orb);
+      repack_row(b + role_off + (size_t)j * brb, K, s2, out + i * orb, hdr);
     });
     // every s2 must be finite and positive (Basalt's own check)
     for (int e = 0; e < E; e++) {
       float s2;
       memcpy(&s2, base + (size_t)e * blob + tail + 4 * role, 4);
       if (!(std::isfinite(s2) && s2 > 0)) bad(name + ": an expert scale that is not finite and positive");
+      if (s2e) s2e[e] = s2;
     }
   }
   // One row of ggml NVFP4 blocks (K / 64 x 36 B) -> a type-100 row: header {s2}, then per 256 values the ModelOpt-order
   // codes (value v: byte v / 2, low nibble for even v) and the 16 UE4M3 scales in order. Bytes move; nothing is rounded.
-  static void repack_row(const uint8_t* src, int64_t K, float s2, uint8_t* out) {
-    memset(out, 0, nvfp4::kHeader);
-    memcpy(out, &s2, 4);
+  // hdr false: a type-101 row (the same blocks, no header).
+  static void repack_row(const uint8_t* src, int64_t K, float s2, uint8_t* out, bool hdr = true) {
+    if (hdr) {
+      memset(out, 0, nvfp4::kHeader);
+      memcpy(out, &s2, 4);
+    }
     for (int64_t b64 = 0; b64 < K / 64; b64++) {
       const uint8_t* blk = src + b64 * 36;
       const int64_t v0 = b64 * 64, ob = v0 / nvfp4::kBlock, vin = v0 % nvfp4::kBlock;
-      uint8_t* o = out + nvfp4::kHeader + ob * nvfp4::kBlockBytes;
+      uint8_t* o = out + (hdr ? nvfp4::kHeader : 0) + ob * nvfp4::kBlockBytes;
       for (int s = 0; s < 4; s++) o[nvfp4::kBlock / 2 + (vin + 16 * s) / 16] = blk[s];
       for (int s = 0; s < 4; s++)
         for (int tt = 0; tt < 16; tt++) {

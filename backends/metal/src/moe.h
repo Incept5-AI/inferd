@@ -12,20 +12,40 @@ struct MoeW {  // one stacked affine matrix [E, N, K]
   // file stores them (s / b unused, bits 0 so no affine route ever matches); kernels/moe/moe_gg.metal reads it.
   uint32_t gt = 0;
   size_t rb = 0;
+  // NVFP4 type 101 (NVFP4_ROWHDR=0): the weight_scale_2 side table (formats/nvfp4.h table_bytes layout), bound to the
+  // native kernels as S (kernels/moe/gguf_dec.h nv_s2). Unset for every other type.
+  BufRef nvs;
 };
 
 // A native expert stack (the canonical weights' source tensors, stacked along N per expert): GGUF_NATIVE blocks
-// (formats::GgufQwen4Source) or NVIDIA NVFP4 rows (formats::Qwen4HfSource, type 100).
+// (formats::GgufQwen4Source) or NVIDIA NVFP4 rows (formats::Qwen4HfSource, Basalt packs: type 100, or type 101 with
+// NVFP4_ROWHDR=0: rows without the 16-byte header, weight_scale_2 per (expert, part) in a side table after the rows).
 template <class Src>
 inline MoeW load_moe_native(Gpu& g, const Src& src, const std::vector<std::string>& prefixes) {
+  static const bool nv_hdr = knob::i(KN::NVFP4_ROWHDR) != 0;
   std::vector<std::string> canon;
   for (auto& p : prefixes) canon.push_back(p + ".weight");
-  const auto st = src.native_stack(canon);
+  const auto st = src.native_stack(canon, nv_hdr);
   MoeW m;
   m.E = st.E, m.N = st.N, m.K = st.K, m.bits = 0, m.gt = st.type, m.rb = st.rb;
   const size_t n = src.native_bytes(st);
-  m.wq = g.alloc(n);
-  src.native_read(st, m.wq.ptr<uint8_t>(), n);
+  if (st.type == formats::nvfp4::kTypeSide) {
+    // the table: {int Np, 0, 0, 0}, then s2[E * parts]; every part the same N (a row's entry is its index / Np)
+    const int np = (int)st.ns.size();
+    for (int v : st.ns)
+      if (v != st.ns[0]) { fprintf(stderr, "NVFP4_ROWHDR=0: %s: the stack's parts differ in rows\n", prefixes[0].c_str()); exit(1); }
+    if ((int64_t)st.E * st.N >= (1ll << 31) || st.rb % 16) { fprintf(stderr, "NVFP4_ROWHDR=0: %s: stack too large\n", prefixes[0].c_str()); exit(1); }
+    const size_t toff = (n + 255) / 256 * 256;
+    id<MTLBuffer> buf = g.alloc(toff + formats::nvfp4::table_bytes(st.E, np));
+    m.wq = BufRef(buf, 0);
+    m.nvs = BufRef(buf, toff);
+    int32_t* hd = m.nvs.ptr<int32_t>();
+    hd[0] = st.ns[0], hd[1] = hd[2] = hd[3] = 0;
+    src.native_read(st, m.wq.ptr<uint8_t>(), n, (float*)(hd + 4));
+  } else {
+    m.wq = g.alloc(n);
+    src.native_read(st, m.wq.ptr<uint8_t>(), n);
+  }
   m.s = m.b = m.wq;
   return m;
 }

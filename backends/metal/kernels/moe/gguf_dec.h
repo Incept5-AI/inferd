@@ -42,7 +42,16 @@ inline void gg_ld16s(device const uchar* p, thread uchar* o) {
 // w = e2m1(code) x e4m3(scale) x weight_scale_2. Decoded here as q = 2 x e2m1 (an integer: 0, 1, 2, 3, 4, 6, 8, 12 and
 // their negatives) and a = fp32(e4m3 x weight_scale_2) x 0.5 (the 0.5 is exact). The activations stay bf16 (W4A16):
 // NVIDIA's W4A4 also quantises them with the static input_scale, which is not read here.
+// NVFP4 with a side table (ET 101, NVFP4_ROWHDR=0): the same rows without the 16-byte header; weight_scale_2 comes from
+// the stack's table S (src/formats/nvfp4.h: 16-byte header {int Np}, then fp32 per (expert, part)), entry r / Np for
+// global row r. a is formed from the same fp32 operands in the same order as ET 100, so every result is the same bits.
+// Kernels take S as one more buffer (unused, unbound, for every other type) and pass gg_dec16 the row's entry.
 constant constexpr int kNvHdr = 16, kNvBlk = 144;
+template <int ET>
+inline device const float* nv_s2(device const float* S, size_t r) {  // the s2 entry of global row r (ET 101 only)
+  if (ET != 101) return nullptr;
+  return S + 4 + uint(r) / uint(((device const int*)S)[0]);  // E x N < 2^31 (load_moe_native checks)
+}
 inline float nv_e4m3(uint b) {  // e4m3fn -> float (0x7f / 0xff are NaN in the format; the loader rejects them)
   const uint e = (b >> 3) & 15u, m = b & 7u;
   const float v = e ? as_type<float>(((e + 120u) << 23) | (m << 20)) : float(m) * 0x1p-9f;
@@ -55,12 +64,13 @@ inline half nv_e2m1x2(uint c) {  // 2 x e2m1(c): magnitudes 0, 1, 2, 3, 4, 6, 8,
 
 // 16 consecutive weights of a native row at column k, decoded once: w_i = a * q[i] - b (b = 0 for the symmetric
 // types), q[i] the quantised value as an exact float. ET: the ggml type id (8 Q8_0, 12 Q4_K, 13 Q5_K, 14 Q6_K, 23 IQ4_XS),
-// or 100 for NVFP4 (above).
+// or 100 / 101 for NVFP4 (above; s2: ET 101's table entry for this row, nv_s2).
 // q: the quantised values (integers |q| <= 127, or IQ4_XS's codebook values), exact in half: half the registers of
 // float, so a gate / up pair decoded once for several rows does not spill (the values, and every result, unchanged).
 struct GG16 { half q[16]; float a, b; };
 template <int ET>
-inline void gg_dec16(device const uchar* row, int k, thread GG16& d, threadgroup const float* tq) {
+inline void gg_dec16(device const uchar* row, int k, thread GG16& d, threadgroup const float* tq,
+                     device const float* s2 = nullptr) {
   uchar q[16];
   d.b = 0;
   if (ET == 8) {  // Q8_0
@@ -104,6 +114,13 @@ inline void gg_dec16(device const uchar* row, int k, thread GG16& d, threadgroup
 #pragma unroll
     for (int i = 0; i < 8; i++) { d.q[2 * i] = nv_e2m1x2(q[i] & 15u); d.q[2 * i + 1] = nv_e2m1x2(q[i] >> 4); }
     d.a = nv_e4m3(b[128 + (o >> 4)]) * *(device const float*)row * 0.5f;
+  } else if (ET == 101) {  // NVFP4, s2 from the side table: ET 100's decode at the row's start, the same a
+    device const uchar* b = row + (k >> 8) * kNvBlk;
+    const int o = k & 255;
+    *(thread uint2*)q = *(device const uint2*)(b + (o >> 1));  // 8-aligned: rows of K / 256 x 144 B, o % 16 == 0
+#pragma unroll
+    for (int i = 0; i < 8; i++) { d.q[2 * i] = nv_e2m1x2(q[i] & 15u); d.q[2 * i + 1] = nv_e2m1x2(q[i] >> 4); }
+    d.a = nv_e4m3(b[128 + (o >> 4)]) * *s2 * 0.5f;
   } else {  // IQ4_XS
     device const uchar* b = row + (k >> 8) * 136;
     const int o = k & 255, j = o >> 5, hi = (o >> 4) & 1;

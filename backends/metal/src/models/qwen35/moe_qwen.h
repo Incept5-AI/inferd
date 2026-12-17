@@ -64,11 +64,13 @@ inline void Qwen35::gqmm(Enc& e, const BufRef& A, const MoeW& W, const BufRef& C
       const bool wide = wide_k == 1 && W.N % 128 == 0 && W.K % 64 == 0;
       snprintf(nm, sizeof nm, "gg_gqmm_nax_%u_m%d%s", W.gt, tm, wide ? "_n128" : "");
       e.k(nm).buf(0, A).buf(1, W.wq).buf(4, gg_tiles).buf(5, C).args(6, a);
+      if (W.nvs.buf) e.buf(2, W.nvs);  // NVFP4 type 101: the weight_scale_2 table
       e.groups(S3(W.N / (wide ? 128 : 64), (R + tm - 1) / tm + std::min(W.E, R)), S3(wide ? 256 : 128));
       return;
     }
     snprintf(nm, sizeof nm, "gg_gqmm_%u", W.gt);
     e.k(nm).buf(0, A).buf(1, W.wq).buf(4, gg_tiles).buf(5, C).args(6, a);
+    if (W.nvs.buf) e.buf(2, W.nvs);
     e.groups(S3(W.N / 32, (R + 31) / 32 + std::min(W.E, R)), S3(128));
     return;
   }
@@ -519,6 +521,7 @@ inline void Qwen35::encode_moe_gg(Enc& e, const Layer& ly, int T) {
     else snprintf(nm, sizeof nm, "moe_gg_gu_%u_%d_t%d", ly.egu.gt, ly.gate_up.bits, gt);
     e.k(nm).buf(0, xr).buf(1, moe_plan_buf).buf(2, ly.egu.wq).buf(5, ly.gate_up.wq).buf(6, ly.gate_up.s).buf(7, ly.gate_up.b)
         .buf(8, moe_act2).args(9, ga);
+    if (ly.egu.nvs.buf) e.buf(3, ly.egu.nvs);  // NVFP4 type 101: the weight_scale_2 table
     e.groups(S3(I / (8 * (gur ? rps : 1)), n * k + n), S3(256));
     struct { int k, I, H, xr, assign, rb; } da{k, I, H, xd, cfg.qwen4, (int)ly.edown.rb};
     // HB consecutive outputs of every slot per threadgroup (MOE_DN_HB 8 / 16, moe_gg_dnb; byte-identical to moe_gg_dn)
@@ -528,6 +531,7 @@ inline void Qwen35::encode_moe_gg(Enc& e, const Layer& ly, int T) {
     else snprintf(nm, sizeof nm, "moe_gg_dn_%u_%d", ly.edown.gt, ly.down.bits);
     e.k(nm).buf(0, moe_act2).buf(1, ri).buf(2, rwv).buf(3, rs).buf(4, ly.edown.wq).buf(7, ly.down.wq).buf(8, ly.down.s)
         .buf(9, ly.down.b).buf(10, dr).args(11, da);
+    if (ly.edown.nvs.buf) e.buf(5, ly.edown.nvs);
     if (dnb) e.groups(S3(H / dhb, n), S3(256));
     else e.groups(S3((H + 7) / 8, n), S3(256));
   }
@@ -563,11 +567,13 @@ inline void Qwen35::encode_moe_ggu(Enc& e, const Layer& ly, int T) {
   snprintf(nm, sizeof nm, "moe_gg_gu2u_%u_%d", ly.egu.gt, ly.gate_up.bits);
   e.k(nm).buf(0, xn).buf(1, moe_planu).buf(2, ly.egu.wq).buf(5, ly.gate_up.wq).buf(6, ly.gate_up.s).buf(7, ly.gate_up.b)
       .buf(8, moe_actu).args(9, gu);
+  if (ly.egu.nvs.buf) e.buf(3, ly.egu.nvs);
   e.groups(S3(I / 8, NM + 1), S3(256));
   struct { int k, I, H, xr, T, NM, rb; } du{k, I, H, xd, T, NM, (int)ly.edown.rb};
   snprintf(nm, sizeof nm, "moe_gg_dn2u_%u_%d_h8", ly.edown.gt, ly.down.bits);
   e.k(nm).buf(0, moe_actu).buf(1, moe_planu).buf(2, ly.edown.wq).buf(5, ly.down.wq).buf(6, ly.down.s).buf(7, ly.down.b)
       .buf(8, moe_doutu).args(9, du);
+  if (ly.edown.nvs.buf) e.buf(3, ly.edown.nvs);
   e.groups(S3(H / 8, NM + 1), S3(256));
   struct { int k, H, assign; } cu{k, H, cfg.qwen4};
   e.k("xmoe_combu").buf(0, moe_doutu).buf(1, rw).buf(2, rsg).buf(3, dst).args(4, cu);

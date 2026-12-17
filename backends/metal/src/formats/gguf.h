@@ -54,6 +54,7 @@ inline TypeInfo type_info(uint32_t t) {
     case Q2_K: return {"Q2_K", 256, 84, false};
     case MXFP4: return {"MXFP4", 32, 17, false};
     case 100: return {"NVFP4 (type 100 rows)", 256, 144, false};  // inferd native rows (nvfp4.h; + a 16-byte row header)
+    case 101: return {"NVFP4 (type 101 rows)", 256, 144, false};  // the same without the header (nvfp4.h side table)
     case 1001: return {"I8 rows", 1, 1, true};   // Basalt int8 rows + fp32 row scale (basalt.h)
     case 1002: return {"FP8 rows", 1, 1, true};  // Basalt E4M3 rows + bf16 row scale (basalt.h)
     default: return {"unsupported", 0, 0, false};

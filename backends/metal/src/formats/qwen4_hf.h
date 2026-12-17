@@ -93,13 +93,17 @@ struct Qwen4HfSource : TensorSource {
     return {w, sc, s2};
   }
   bool native_has(const std::string& c) const { return nv_src.count(c) > 0; }
-  NativeStack native_stack(const std::vector<std::string>& canon) const {
+  // nv_hdr false (NVFP4_ROWHDR=0): type-101 rows (no header) and a side table of weight_scale_2 (nvfp4.h)
+  NativeStack native_stack(const std::vector<std::string>& canon, bool nv_hdr = true) const {
     NativeStack st;
     for (auto& c : canon) {
       auto it = nv_src.find(c);
       if (it == nv_src.end()) bad(c, "not a native NVFP4 stack");
       const NvStack& s = it->second;
-      if (st.srcs.empty()) { st.type = nvfp4::kType; st.E = (int)s.E; st.K = (int)s.K; st.rb = nvfp4::row_bytes(s.K); }
+      if (st.srcs.empty()) {
+        st.type = nv_hdr ? nvfp4::kType : nvfp4::kTypeSide;
+        st.E = (int)s.E; st.K = (int)s.K; st.rb = nvfp4::row_bytes(s.K, nv_hdr);
+      }
       else if (s.E != st.E || s.K != st.K) bad(c, "parts of one native stack differ in shape");
       st.srcs.push_back(c);
       st.ns.push_back((int)s.N);
@@ -110,9 +114,12 @@ struct Qwen4HfSource : TensorSource {
   }
   size_t native_bytes(const NativeStack& st) const { return (size_t)st.E * st.N * st.rb; }
   // dst[e][n] = row n (parts stacked along N) of expert e, repacked (nvfp4::pack_row); in parallel over experts. A NaN
-  // block scale or a non-finite / zero weight_scale_2 stops the load.
-  void native_read(const NativeStack& st, uint8_t* dst, size_t cap) const {
+  // block scale or a non-finite / zero weight_scale_2 stops the load. Type 101: rows without the header, and
+  // s2tab[e * parts + i] = part i's weight_scale_2 of expert e (the caller writes the table header).
+  void native_read(const NativeStack& st, uint8_t* dst, size_t cap, float* s2tab = nullptr) const {
     if (cap < native_bytes(st)) bad(dir, "native stack: destination too small");
+    const bool hdr = st.type == nvfp4::kType;
+    if (!hdr && !s2tab) bad(dir, "native stack: type 101 needs a scale table");
     const Qwen4HfSource* self = this;
     const NativeStack* sp = &st;
     dispatch_apply((size_t)st.E, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t e) {
@@ -130,7 +137,8 @@ struct Qwen4HfSource : TensorSource {
         for (uint8_t b : sc)
           if (nvfp4::e4m3_nan(b)) self->bad(sp->srcs[i], "NVFP4 expert " + std::to_string(e) + ": a NaN block scale");
         for (int64_t n = 0; n < N; n++)
-          nvfp4::pack_row(q.data() + n * (K / 2), sc.data() + n * (K / 16), s2, K, dst + ((size_t)e * sp->N + n0 + n) * sp->rb);
+          nvfp4::pack_row(q.data() + n * (K / 2), sc.data() + n * (K / 16), s2, K, dst + ((size_t)e * sp->N + n0 + n) * sp->rb, hdr);
+        if (!hdr) s2tab[e * sp->srcs.size() + i] = s2;
         n0 += (int)N;
       }
     });

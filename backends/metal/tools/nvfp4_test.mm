@@ -14,6 +14,11 @@
 //   6. (with a checkpoint dir) real tensors: layer 0's (and the last layer's) gate|up and down stacks through
 //      Qwen4HfSource::native_read, every value of 4 experts against the file's bytes in fp64; gg_qmv on those rows vs an
 //      fp64 dot; the FP8 n-gram table's rows (PleTable host_rows' rule) for 4,096 random ids vs fp64.
+//   7. type 101 (NVFP4_ROWHDR=0: rows without the header, weight_scale_2 in a side table) against type 100, byte for
+//      byte (memcmp of the outputs), on the same random stacks (an s2 per expert and part, any non-NaN scale byte):
+//      gg_qmv, moe_gg_gu (TM 1/2/4/8) + moe_gg_dn, moe_gg_gu2r (r2/r4), moe_gg_dnb (h8/h16), moe_gg_gu2u + moe_gg_dn2u,
+//      gg_gqmm and gg_gqmm_nax (every tile), shared expert 4- and 8-bit, at several row counts; and the host repacks
+//      (nvfp4::pack_row, BasaltShard::repack_row) type 101 = type 100 minus the header.
 //   build/nvfp4_test [metallib (default build/core.metallib)] [checkpoint dir]
 #include <cmath>
 #include <cstdio>
@@ -22,6 +27,7 @@
 #include "../src/backend/metal/gpu.h"
 #include "../src/formats/convert.h"
 #include "../src/formats/qwen4_hf.h"
+#include "../src/formats/basalt.h"
 
 using namespace formats;
 static std::mt19937 rng(1612);
@@ -186,6 +192,59 @@ static int check_chain(int T, int k, int I, int H, const Stack& gu, const Stack&
     }
   }
   return nbad;
+}
+
+
+// ---- 7's stacks: the same weights as type-100 rows and as type-101 rows + side table (nvfp4.h)
+struct Pair {
+  int E = 0, N = 0, K = 0, np = 0;
+  std::vector<uint8_t> r100, r101, tab;  // tab: {int Np, 0, 0, 0} + float s2[E * np]
+};
+static Pair rand_pair(int E, int np, int Np, int K) {
+  Pair q;
+  q.E = E, q.N = np * Np, q.K = K, q.np = np;
+  const size_t rb0 = nvfp4::row_bytes(K), rb1 = nvfp4::row_bytes(K, false);
+  q.r100.resize((size_t)E * q.N * rb0);
+  q.r101.resize((size_t)E * q.N * rb1);
+  q.tab.assign(nvfp4::table_bytes(E, np), 0);
+  const int32_t npv = Np;
+  memcpy(q.tab.data(), &npv, 4);
+  std::vector<uint8_t> codes((size_t)Np * K / 2), scales((size_t)Np * K / 16);
+  for (int e = 0; e < E; e++)
+    for (int p = 0; p < np; p++) {
+      // s2 over a wide range (incl. ones whose products with small e4m3 scales are fp32 subnormals); any non-NaN scale byte
+      const int ex = rng() % 4 == 0 ? (int)(rng() % 140) : 6 + (int)(rng() % 8);  // mostly checkpoint-like, some extreme
+      const float s2 = std::ldexp(std::uniform_real_distribution<float>(1.f, 2.f)(rng), -ex);
+      for (auto& b : codes) b = (uint8_t)rng();
+      for (auto& b : scales) { do b = (uint8_t)rng(); while (nvfp4::e4m3_nan(b)); }
+      memcpy(&q.tab[nvfp4::kTabHeader + ((size_t)e * np + p) * 4], &s2, 4);
+      for (int n = 0; n < Np; n++) {
+        const size_t r = (size_t)e * q.N + (size_t)p * Np + n;
+        nvfp4::pack_row(&codes[(size_t)n * K / 2], &scales[(size_t)n * K / 16], s2, K, &q.r100[r * rb0], true);
+        nvfp4::pack_row(&codes[(size_t)n * K / 2], &scales[(size_t)n * K / 16], s2, K, &q.r101[r * rb1], false);
+      }
+    }
+  return q;
+}
+struct PairBufs { BufRef w0, w1, S; size_t rb0, rb1; };
+static PairBufs upload(Gpu& g, const Pair& q) {
+  PairBufs b;
+  b.w0 = g.alloc(q.r100.size()), b.w1 = g.alloc(q.r101.size()), b.S = g.alloc(q.tab.size());
+  memcpy(b.w0.ptr<uint8_t>(), q.r100.data(), q.r100.size());
+  memcpy(b.w1.ptr<uint8_t>(), q.r101.data(), q.r101.size());
+  memcpy(b.S.ptr<uint8_t>(), q.tab.data(), q.tab.size());
+  b.rb0 = nvfp4::row_bytes(q.K), b.rb1 = nvfp4::row_bytes(q.K, false);
+  return b;
+}
+static void fill_junk(BufRef b, size_t n) { for (size_t i = 0; i < n; i++) b.ptr<uint8_t>()[i] = (uint8_t)(0xA5 ^ i); }
+// one identity result line: name, both outputs compared over n bytes
+static int same_line(const char* what, const void* a, const void* b, size_t n, int& cases) {
+  cases++;
+  if (!memcmp(a, b, n)) return 0;
+  size_t i = 0;
+  while (((const uint8_t*)a)[i] == ((const uint8_t*)b)[i]) i++;
+  printf("  DIFFERS: %s (%zu bytes, first difference at byte %zu)\n", what, n, i);
+  return 1;
 }
 
 int main(int argc, char** argv) {
@@ -395,6 +454,262 @@ int main(int argc, char** argv) {
       fails += nbad > 0;
       printf("mid-size chain NVFP4 T %2d: gate/up worst %.3f, down worst %.3f (of tolerance) %s (out %016llx)\n", T, wgu, wdn,
              nbad ? "FAIL" : "ok", (unsigned long long)fnv(OUT.ptr<uint8_t>(), (size_t)T * H * 2));
+    }
+    // ---- 7. type 101 vs type 100, byte for byte
+    {
+      int cases = 0, diffs = 0;
+      // the host repacks: type 101 rows are type 100 rows without their 16-byte header
+      {
+        int bad = 0;
+        for (int K : {512, 2048}) {
+          Rows w = rand_rows(4, K);
+          const size_t rb1 = nvfp4::row_bytes(K, false);
+          std::vector<uint8_t> r1(4 * rb1), g0((size_t)4 * w.rb), g1(4 * rb1), src((size_t)4 * K / 64 * 36);
+          for (int r = 0; r < 4; r++) nvfp4::pack_row(&w.codes[(size_t)r * K / 2], &w.scales[(size_t)r * K / 16], w.s2, K, &r1[r * rb1], false);
+          for (int r = 0; r < 4; r++) bad += memcmp(&r1[r * rb1], &w.packed[r * w.rb + nvfp4::kHeader], rb1) != 0;
+          for (auto& b : src) b = (uint8_t)rng();
+          for (int r = 0; r < 4; r++) {
+            BasaltShard::repack_row(&src[(size_t)r * K / 64 * 36], K, w.s2, &g0[r * w.rb], true);
+            BasaltShard::repack_row(&src[(size_t)r * K / 64 * 36], K, w.s2, &g1[r * rb1], false);
+            bad += memcmp(&g1[r * rb1], &g0[r * w.rb + nvfp4::kHeader], rb1) != 0;
+          }
+        }
+        cases += 16;
+        diffs += bad;
+        printf("type 101 host repacks (pack_row, BasaltShard::repack_row; K 512 / 2048): %d rows differ from type 100 minus its header %s\n", bad, bad ? "FAIL" : "ok");
+      }
+      // gg_qmv: a gate|up-shaped stack (2 parts), every row, R rows of activations
+      {
+        const int E = 4, I = 64, K = 2048, N = E * 2 * I;
+        Pair q = rand_pair(E, 2, I, K);
+        PairBufs b = upload(g, q);
+        int d = 0;
+        for (int R : {1, 3, 8, 16, 64, 256}) {
+          auto x = rnd_vec((size_t)R * K, 1.f);
+          BufRef X = g.alloc(x.size() * 2), Y0 = g.alloc((size_t)R * N * 4), Y1 = g.alloc((size_t)R * N * 4);
+          put_bf16(X, x);
+          fill_junk(Y0, (size_t)R * N * 4), fill_junk(Y1, (size_t)R * N * 4);
+          struct { int N, K, rb; } a0{N, K, (int)b.rb0}, a1{N, K, (int)b.rb1};
+          run(g, [&](Enc& e) {
+            e.k("gg_qmv_100").buf(0, X).buf(1, b.w0).buf(2, Y0).args(3, a0); e.groups(S3((N + 7) / 8, R), S3(256));
+            e.k("gg_qmv_101").buf(0, X).buf(1, b.w1).buf(2, Y1).args(3, a1).buf(4, b.S); e.groups(S3((N + 7) / 8, R), S3(256));
+          });
+          char nm[64];
+          snprintf(nm, sizeof nm, "gg_qmv R %d", R);
+          d += same_line(nm, Y0.ptr<uint8_t>(), Y1.ptr<uint8_t>(), (size_t)R * N * 4, cases);
+        }
+        diffs += d;
+        printf("type 101 = 100: gg_qmv (K %d, %d rows of 2 parts x %d experts) at R 1/3/8/16/64/256: %d differ %s\n", K, N, E, d, d ? "FAIL" : "ok");
+      }
+      // the decode-sized chain: moe_plan once, then each launch on type 100 and on type 101
+      {
+        const int E = 16, k = 4, I = 512, H = 2048;
+        Pair gq = rand_pair(E, 2, I, H), dq = rand_pair(E, 1, H, I);
+        PairBufs gb = upload(g, gq), db = upload(g, dq);
+        BufRef sgq, sgs, sgb, sdq, sds, sdb;
+        std::vector<float> sgf, sdf;
+        aff(g, 2 * I, H, sgq, sgs, sgb, sgf);
+        aff(g, H, I, sdq, sds, sdb, sdf);
+        int dgu = 0, ddn = 0, dr = 0, dh = 0, ngu = 0, ndn = 0, nr = 0, nh = 0;
+        for (int T : {1, 2, 3, 4, 8}) {
+          auto x = rnd_vec((size_t)T * H, 1.f);
+          std::vector<float> lg((size_t)T * (E + 1));
+          for (auto& v : lg) v = std::uniform_real_distribution<float>(-2, 2)(rng);
+          BufRef X = g.alloc(x.size() * 2), RL = g.alloc(lg.size() * 4), RI = g.alloc(T * k * 4), RW = g.alloc(T * k * 4),
+                 RS = g.alloc(T * 4), PL = g.alloc((1 + 8 * k * 9) * 4);
+          put_bf16(X, x);
+          memcpy(RL.ptr<float>(), lg.data(), lg.size() * 4);
+          run(g, [&](Enc& e) {
+            struct { int E, k, stride, T, dedup; } pa{E, k, E + 1, T, 1};
+            e.k("moe_plan").buf(0, RL).buf(1, RI).buf(2, RW).buf(3, RS).buf(4, PL).args(5, pa);
+            e.groups(S3(1), S3(256));
+          });
+          const size_t an = (size_t)T * (k + 1) * I * 2, on = (size_t)T * H * 2;
+          // a fixed activation input for the down launches (bf16 of moderate size), so each launch is compared alone
+          auto av = rnd_vec((size_t)T * (k + 1) * I, 1.f);
+          BufRef AIN = g.alloc(an);
+          put_bf16(AIN, av);
+          for (int SB : {4, 8}) {
+            struct { int k, I, K, xr, T, rb; } ga0{k, I, H, 0, T, (int)gb.rb0}, ga1{k, I, H, 0, T, (int)gb.rb1};
+            struct { int k, I, H, xr, assign, rb; } da0{k, I, H, 0, 1, (int)db.rb0}, da1{k, I, H, 0, 1, (int)db.rb1};
+            char n0[48], n1[48], what[96];
+            for (int TM : {1, 2, 4, 8}) {
+              if (TM < T) continue;
+              BufRef A0 = g.alloc((size_t)8 * (k + 1) * I * 2), A1 = g.alloc((size_t)8 * (k + 1) * I * 2);
+              fill_junk(A0, an), fill_junk(A1, an);
+              snprintf(n0, sizeof n0, "moe_gg_gu_100_%d_t%d", SB, TM);
+              snprintf(n1, sizeof n1, "moe_gg_gu_101_%d_t%d", SB, TM);
+              run(g, [&](Enc& e) {
+                e.k(n0).buf(0, X).buf(1, PL).buf(2, gb.w0).buf(5, sgq).buf(6, sgs).buf(7, sgb).buf(8, A0).args(9, ga0);
+                e.groups(S3(I / 8, T * k + T), S3(256));
+                e.k(n1).buf(0, X).buf(1, PL).buf(2, gb.w1).buf(3, gb.S).buf(5, sgq).buf(6, sgs).buf(7, sgb).buf(8, A1).args(9, ga1);
+                e.groups(S3(I / 8, T * k + T), S3(256));
+              });
+              snprintf(what, sizeof what, "%s T %d", n1, T);
+              dgu += same_line(what, A0.ptr<uint8_t>(), A1.ptr<uint8_t>(), an, ngu);
+            }
+            if (T == 1)
+              for (int rps : {2, 4}) {
+                BufRef A0 = g.alloc(an), A1 = g.alloc(an);
+                fill_junk(A0, an), fill_junk(A1, an);
+                snprintf(n0, sizeof n0, "moe_gg_gu2r_100_%d_r%d", SB, rps);
+                snprintf(n1, sizeof n1, "moe_gg_gu2r_101_%d_r%d", SB, rps);
+                run(g, [&](Enc& e) {
+                  e.k(n0).buf(0, X).buf(1, PL).buf(2, gb.w0).buf(5, sgq).buf(6, sgs).buf(7, sgb).buf(8, A0).args(9, ga0);
+                  e.groups(S3(I / (8 * rps), k + 1), S3(256));
+                  e.k(n1).buf(0, X).buf(1, PL).buf(2, gb.w1).buf(3, gb.S).buf(5, sgq).buf(6, sgs).buf(7, sgb).buf(8, A1).args(9, ga1);
+                  e.groups(S3(I / (8 * rps), k + 1), S3(256));
+                });
+                snprintf(what, sizeof what, "%s T 1", n1);
+                dr += same_line(what, A0.ptr<uint8_t>(), A1.ptr<uint8_t>(), an, nr);
+              }
+            for (int hb : {0, 8, 16}) {  // 0: moe_gg_dn
+              for (int assign : {1, 0}) {
+                BufRef O0 = g.alloc(on), O1 = g.alloc(on);
+                fill_junk(O0, on);
+                if (!assign) for (size_t i = 0; i < on / 2; i++) O0.ptr<uint16_t>()[i] = f_bf16(0.01f * (int)(i % 37) - 0.18f);
+                memcpy(O1.ptr<uint8_t>(), O0.ptr<uint8_t>(), on);
+                da0.assign = da1.assign = assign;
+                if (hb) {
+                  snprintf(n0, sizeof n0, "moe_gg_dnb_100_%d_h%d", SB, hb);
+                  snprintf(n1, sizeof n1, "moe_gg_dnb_101_%d_h%d", SB, hb);
+                } else {
+                  snprintf(n0, sizeof n0, "moe_gg_dn_100_%d", SB);
+                  snprintf(n1, sizeof n1, "moe_gg_dn_101_%d", SB);
+                }
+                const MTLSize grid = hb ? S3(H / hb, T) : S3((H + 7) / 8, T);
+                run(g, [&](Enc& e) {
+                  e.k(n0).buf(0, AIN).buf(1, RI).buf(2, RW).buf(3, RS).buf(4, db.w0).buf(7, sdq).buf(8, sds).buf(9, sdb).buf(10, O0).args(11, da0);
+                  e.groups(grid, S3(256));
+                  e.k(n1).buf(0, AIN).buf(1, RI).buf(2, RW).buf(3, RS).buf(4, db.w1).buf(5, db.S).buf(7, sdq).buf(8, sds).buf(9, sdb).buf(10, O1).args(11, da1);
+                  e.groups(grid, S3(256));
+                });
+                snprintf(what, sizeof what, "%s T %d assign %d", n1, T, assign);
+                (hb ? dh : ddn) += same_line(what, O0.ptr<uint8_t>(), O1.ptr<uint8_t>(), on, hb ? nh : ndn);
+              }
+            }
+          }
+        }
+        diffs += dgu + ddn + dr + dh;
+        cases += ngu + ndn + nr + nh;
+        printf("type 101 = 100: moe_gg_gu  (TM 1/2/4/8 >= T, T 1/2/3/4/8, shared 4/8-bit): %d of %d differ %s\n", dgu, ngu, dgu ? "FAIL" : "ok");
+        printf("type 101 = 100: moe_gg_gu2r (r2/r4, T 1, shared 4/8-bit): %d of %d differ %s\n", dr, nr, dr ? "FAIL" : "ok");
+        printf("type 101 = 100: moe_gg_dn  (T 1/2/3/4/8, assign and accumulate, shared 4/8-bit): %d of %d differ %s\n", ddn, ndn, ddn ? "FAIL" : "ok");
+        printf("type 101 = 100: moe_gg_dnb (h8/h16, T 1/2/3/4/8, assign and accumulate, shared 4/8-bit): %d of %d differ %s\n", dh, nh, dh ? "FAIL" : "ok");
+      }
+      // the mid-size launches: xmoe_planu once, then moe_gg_gu2u / moe_gg_dn2u on each type
+      {
+        const int E = 16, k = 4, I = 512, H = 2048;
+        Pair gq = rand_pair(E, 2, I, H), dq = rand_pair(E, 1, H, I);
+        PairBufs gb = upload(g, gq), db = upload(g, dq);
+        BufRef sgq, sgs, sgb, sdq, sds, sdb;
+        std::vector<float> sgf, sdf;
+        aff(g, 2 * I, H, sgq, sgs, sgb, sgf);
+        aff(g, H, I, sdq, sds, sdb, sdf);
+        int du = 0, dd = 0, nu = 0, nd = 0;
+        for (int T : {3, 12, 16, 33, 64}) {
+          const int NM = T * k;
+          auto x = rnd_vec((size_t)T * H, 1.f);
+          std::vector<float> lg((size_t)T * (E + 1));
+          for (auto& v : lg) v = std::uniform_real_distribution<float>(-2, 2)(rng);
+          BufRef X = g.alloc(x.size() * 2), RL = g.alloc(lg.size() * 4), RI = g.alloc(NM * 4), RW = g.alloc(NM * 4), RS = g.alloc(T * 4),
+                 PL = g.alloc((2 + 3 * NM) * 4);
+          put_bf16(X, x);
+          memcpy(RL.ptr<float>(), lg.data(), lg.size() * 4);
+          run(g, [&](Enc& e) {
+            struct { int E, k, stride, T, NM; } pu{E, k, E + 1, T, NM};
+            e.k("xmoe_planu").buf(0, RL).buf(1, RI).buf(2, RW).buf(3, RS).buf(4, PL).args(5, pu);
+            e.groups(S3(1), S3(1024));
+          });
+          const size_t an = (size_t)T * (k + 1) * I * 2, dn = (size_t)T * (k + 1) * H * 2;
+          auto av = rnd_vec((size_t)T * (k + 1) * I, 1.f);
+          BufRef AIN = g.alloc(an);
+          put_bf16(AIN, av);
+          for (int SB : {4, 8}) {
+            char n0[48], n1[48], what[96];
+            BufRef A0 = g.alloc(an), A1 = g.alloc(an), D0 = g.alloc(dn), D1 = g.alloc(dn);
+            fill_junk(A0, an), fill_junk(A1, an), fill_junk(D0, dn), fill_junk(D1, dn);
+            struct { int k, I, K, xr, T, NM, rb; } ga0{k, I, H, 0, T, NM, (int)gb.rb0}, ga1{k, I, H, 0, T, NM, (int)gb.rb1};
+            struct { int k, I, H, xr, T, NM, rb; } da0{k, I, H, 0, T, NM, (int)db.rb0}, da1{k, I, H, 0, T, NM, (int)db.rb1};
+            run(g, [&](Enc& e) {
+              snprintf(n0, sizeof n0, "moe_gg_gu2u_100_%d", SB);
+              snprintf(n1, sizeof n1, "moe_gg_gu2u_101_%d", SB);
+              e.k(n0).buf(0, X).buf(1, PL).buf(2, gb.w0).buf(5, sgq).buf(6, sgs).buf(7, sgb).buf(8, A0).args(9, ga0);
+              e.groups(S3(I / 8, NM + 1), S3(256));
+              e.k(n1).buf(0, X).buf(1, PL).buf(2, gb.w1).buf(3, gb.S).buf(5, sgq).buf(6, sgs).buf(7, sgb).buf(8, A1).args(9, ga1);
+              e.groups(S3(I / 8, NM + 1), S3(256));
+              snprintf(n0, sizeof n0, "moe_gg_dn2u_100_%d_h8", SB);
+              snprintf(n1, sizeof n1, "moe_gg_dn2u_101_%d_h8", SB);
+              e.k(n0).buf(0, AIN).buf(1, PL).buf(2, db.w0).buf(5, sdq).buf(6, sds).buf(7, sdb).buf(8, D0).args(9, da0);
+              e.groups(S3(H / 8, NM + 1), S3(256));
+              e.k(n1).buf(0, AIN).buf(1, PL).buf(2, db.w1).buf(3, db.S).buf(5, sdq).buf(6, sds).buf(7, sdb).buf(8, D1).args(9, da1);
+              e.groups(S3(H / 8, NM + 1), S3(256));
+            });
+            snprintf(what, sizeof what, "moe_gg_gu2u_101_%d T %d", SB, T);
+            du += same_line(what, A0.ptr<uint8_t>(), A1.ptr<uint8_t>(), an, nu);
+            snprintf(what, sizeof what, "moe_gg_dn2u_101_%d_h8 T %d", SB, T);
+            dd += same_line(what, D0.ptr<uint8_t>(), D1.ptr<uint8_t>(), dn, nd);
+          }
+        }
+        diffs += du + dd;
+        cases += nu + nd;
+        printf("type 101 = 100: moe_gg_gu2u (T 3/12/16/33/64, shared 4/8-bit): %d of %d differ %s\n", du, nu, du ? "FAIL" : "ok");
+        printf("type 101 = 100: moe_gg_dn2u (T 3/12/16/33/64, shared 4/8-bit): %d of %d differ %s\n", dd, nd, dd ? "FAIL" : "ok");
+      }
+      // the gathered GEMMs: a gate|up stack (2 parts) and a down stack (1 part), R expert-sorted rows
+      {
+        const int E = 16, I = 512, H = 2048;
+        Pair gq = rand_pair(E, 2, I, H), dq = rand_pair(E, 1, H, I);
+        PairBufs gb = upload(g, gq), db = upload(g, dq);
+        std::vector<std::string> kn = {"gg_gqmm"};
+        if (g.nax) for (const char* v : {"gg_gqmm_nax_m16", "gg_gqmm_nax_m32", "gg_gqmm_nax_m64", "gg_gqmm_nax_m32_n128", "gg_gqmm_nax_m64_n128"}) kn.push_back(v);
+        for (auto& kname : kn) {
+          int d = 0, n = 0;
+          const bool nax = kname != "gg_gqmm", wide = kname.find("n128") != std::string::npos;
+          const int tm = !nax ? 32 : kname.find("m16") != std::string::npos ? 16 : kname.find("m32") != std::string::npos ? 32 : 64;
+          const int tn = !nax ? 32 : wide ? 128 : 64;
+          for (int R : {1, 3, 8, 16, 64, 256, 1000})
+            for (int which = 0; which < 2; which++) {
+              const Pair& q = which ? dq : gq;
+              const PairBufs& b = which ? db : gb;
+              const int N = q.N, K = q.K;
+              std::vector<int> cnt(E, 0), offs(E);
+              for (int r = 0; r < R; r++) cnt[(rng() % 3 == 0) ? (int)(rng() % E) : (int)(rng() % 3)]++;  // skewed, some empty
+              int acc = 0;
+              for (int x = 0; x < E; x++) { offs[x] = acc; acc += cnt[x]; }
+              auto a = rnd_vec((size_t)R * K, 1.f);
+              BufRef A = g.alloc(a.size() * 2), O = g.alloc(E * 4), C0 = g.alloc((size_t)R * N * 2), C1 = g.alloc((size_t)R * N * 2),
+                     TL = g.alloc((size_t)(R / 16 + E + 2) * 16);
+              put_bf16(A, a);
+              memcpy(O.ptr<int>(), offs.data(), E * 4);
+              fill_junk(C0, (size_t)R * N * 2), fill_junk(C1, (size_t)R * N * 2);
+              struct { int R, N, K, E, rb; } a0{R, N, K, E, (int)b.rb0}, a1{R, N, K, E, (int)b.rb1};
+              char n0[48], n1[48];
+              const std::string sfx = nax ? kname.substr(strlen("gg_gqmm_nax")) : "";
+              snprintf(n0, sizeof n0, "%s_100%s", nax ? "gg_gqmm_nax" : "gg_gqmm", sfx.c_str());
+              snprintf(n1, sizeof n1, "%s_101%s", nax ? "gg_gqmm_nax" : "gg_gqmm", sfx.c_str());
+              const MTLSize grid = S3(N / tn, (R + tm - 1) / tm + std::min(E, R)), tg = S3(nax && wide ? 256 : 128);
+              run(g, [&](Enc& e) {
+                struct { int R, E, TM; } ta{R, E, tm};
+                e.k("gg_tiles").buf(0, O).buf(1, TL).args(2, ta);
+                e.threads(S3(1), S3(1));
+                e.k(n0).buf(0, A).buf(1, b.w0).buf(4, TL).buf(5, C0).args(6, a0);
+                e.groups(grid, tg);
+                e.k(n1).buf(0, A).buf(1, b.w1).buf(2, b.S).buf(4, TL).buf(5, C1).args(6, a1);
+                e.groups(grid, tg);
+              });
+              char what[96];
+              snprintf(what, sizeof what, "%s %s R %d", n1, which ? "down" : "gate|up", R);
+              d += same_line(what, C0.ptr<uint8_t>(), C1.ptr<uint8_t>(), (size_t)R * N * 2, n);
+            }
+          diffs += d;
+          cases += n;
+          printf("type 101 = 100: %-20s (gate|up [16, 1024, 2048] and down [16, 2048, 512], R 1/3/8/16/64/256/1000): %d of %d differ %s\n",
+                 kname.c_str(), d, n, d ? "FAIL" : "ok");
+        }
+      }
+      fails += diffs > 0;
+      printf("type 101 vs type 100: %d comparisons, %d differ %s\n", cases, diffs, diffs ? "FAIL" : "ok");
     }
     // ---- 6. real tensors
     if (argc > 2) {
