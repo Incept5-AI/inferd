@@ -62,11 +62,13 @@ NC_MV16("nc_mv16_r8_m0", 0, 8)
 NC_MV16("nc_mv16_r8_m2", 2, 8)
 
 // ---- embedding into the 3 streams: S[t][s][d] = E[tok[t]][d]
+// image rows (imap[t] >= 0) take their row of imgb (the vision adapter's output) instead of the token embedding
 kernel void nc_embed(device const bfloat* E [[buffer(0)]], device const int* tok [[buffer(1)]],
-                     device float* S [[buffer(2)]], constant NcEmbed& a [[buffer(3)]], uint2 id [[thread_position_in_grid]]) {
+                     device float* S [[buffer(2)]], constant NcEmbed& a [[buffer(3)]], device const int* imap [[buffer(4)]],
+                     device const bfloat* imgb [[buffer(5)]], uint2 id [[thread_position_in_grid]]) {
   const int d = id.x, t = id.y;
   if (d >= a.D || t >= a.T) return;
-  const float x = float(E[(size_t)tok[t] * a.D + d]);
+  const float x = imap[t] >= 0 ? float(imgb[(size_t)t * a.D + d]) : float(E[(size_t)tok[t] * a.D + d]);
   for (int s = 0; s < 3; s++) S[((size_t)t * 3 + s) * a.D + d] = x;
 }
 
@@ -172,10 +174,12 @@ kernel void nc_gdp_scan(device const float* CV [[buffer(0)]], device const float
                         device const float* Kn [[buffer(2)]], device const float* B [[buffer(3)]],
                         device const float* G [[buffer(4)]], device float* state [[buffer(5)]],
                         device float* O [[buffer(6)]], constant NcGdp& a [[buffer(7)]], device const int4* sq [[buffer(8)]],
+                        device float* tape [[buffer(9)]],
                         uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
   const int h = tg.x, i = tid / 4, c = tid % 4, H = a.H, NH = a.NH, dk = 128, dv = 64;
   const int C = H * dk + H * NH * dk + H * NH * dv;
   const int4 q = sq[tg.y];
+  const int r0 = q.x;
   device float* st = state + (((size_t)q.z * H + h) * dv + i) * dk + c * 32;
   float S[32];
   for (int j = 0; j < 32; j++) S[j] = st[j];
@@ -198,6 +202,10 @@ kernel void nc_gdp_scan(device const float* CV [[buffer(0)]], device const float
     o += simd_shuffle_xor(o, 1);
     o += simd_shuffle_xor(o, 2);
     if (c == 0) O[((size_t)t * H + h) * dv + i] = o;
+    if (a.tape && tg.y == 0) {
+      device float* tp = tape + ((((size_t)(t - r0) * H + h) * dv + i) * dk + c * 32);
+      for (int j = 0; j < 32; j++) tp[j] = S[j];
+    }
   }
   for (int j = 0; j < 32; j++) st[j] = S[j];
 }
@@ -505,4 +513,57 @@ kernel void nc_gather_rows(device const bfloat* X [[buffer(0)]], device const in
                            device bfloat* Y [[buffer(2)]], constant int& D [[buffer(3)]], uint2 id [[thread_position_in_grid]]) {
   if ((int)id.x >= D) return;
   Y[(size_t)id.y * D + id.x] = X[(size_t)rows[id.y] * D + id.x];
+}
+
+// ---- speculative verify (single sequence = the step's first): the conv tail after each row i of sequence 0,
+// tape_c [i][3][C], from the old state and the step's rows (run before nc_conv_state updates the state). grid (C, n)
+kernel void nc_conv_tape(device const bfloat* X [[buffer(0)]], device const float* st [[buffer(1)]],
+                         device float* tp [[buffer(2)]], constant NcConv& a [[buffer(3)]], device const int4* sq [[buffer(4)]],
+                         uint2 id [[thread_position_in_grid]]) {
+  const int c = id.x, i = id.y;
+  const int4 q = sq[0];
+  if (c >= a.C || i >= q.y) return;
+  device const float* sts = st + (size_t)q.z * 3 * a.C;
+  for (int j = 0; j < 3; j++) {
+    const int m = i + 1 + j;  // index into old state (3) ++ rows
+    tp[((size_t)i * 3 + j) * a.C + c] = m < 3 ? sts[m * a.C + c] : float(X[(size_t)(q.x + m - 3) * a.ld + c]);
+  }
+}
+kernel void nc_copy_f(device const float* X [[buffer(0)]], device float* Y [[buffer(1)]], constant uint& n [[buffer(2)]],
+                      uint i [[thread_position_in_grid]]) {
+  if (i < n) Y[i] = X[i];
+}
+// ---- MTP drafter helpers. RMS norm (weight) of rows -> bf16 Y[t * ldy + d]; source: SRC 0 = bf16 X (stride ldx),
+// 1 = f32 X (stride ldx), 2 = the embedding row of token tok[t] (bf16 table, stride D). grid T x 256
+template <int SRC>
+kernel void nc_rms(device const void* Xv [[buffer(0)]], device const bfloat* w [[buffer(1)]], device bfloat* Y [[buffer(2)]],
+                   constant NcRms& a [[buffer(3)]], device const int* tok [[buffer(4)]],
+                   uint t [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                   uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float red[8];
+  float v[16];
+  float ss = 0;
+  int n = 0;
+  for (int d = tid; d < a.D; d += 256, n++) {
+    float x;
+    if (SRC == 0) x = float(((device const bfloat*)Xv)[(size_t)t * a.ldx + d]);
+    else if (SRC == 1) x = ((device const float*)Xv)[(size_t)t * a.ldx + d];
+    else x = float(((device const bfloat*)Xv)[(size_t)tok[t] * a.D + d]);
+    v[n] = x;
+    ss = fma(x, x, ss);
+  }
+  const float rs = precise::rsqrt(tg_sum<8>(ss, red, lane, sg) / a.D + a.eps);
+  n = 0;
+  for (int d = tid; d < a.D; d += 256, n++) Y[(size_t)t * a.ldy + d] = bfloat(float(w[d]) * (v[n] * rs));
+}
+template [[host_name("nc_rms_b")]] kernel void nc_rms<0>(device const void*, device const bfloat*, device bfloat*, constant NcRms&, device const int*, uint, uint, uint, uint);
+template [[host_name("nc_rms_f")]] kernel void nc_rms<1>(device const void*, device const bfloat*, device bfloat*, constant NcRms&, device const int*, uint, uint, uint, uint);
+template [[host_name("nc_rms_e")]] kernel void nc_rms<2>(device const void*, device const bfloat*, device bfloat*, constant NcRms&, device const int*, uint, uint, uint, uint);
+// R (f32 [n]) = (add ? R : 0) + U0 + (n_upd > 1 ? U1 : 0)
+kernel void nc_resid(device float* R [[buffer(0)]], device const bfloat* U0 [[buffer(1)]], device const bfloat* U1 [[buffer(2)]],
+                     constant int4& a [[buffer(3)]], uint i [[thread_position_in_grid]]) {
+  if ((int)i >= a.x) return;
+  float u = float(U0[i]);
+  if (a.z > 1) u += float(U1[i]);
+  R[i] = a.y ? R[i] + u : u;
 }

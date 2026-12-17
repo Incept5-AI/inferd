@@ -12,7 +12,9 @@ struct NcEmbed { int T, D; };
 struct NcConv { int T, C, ld; };
 // GDP gates and norms: H heads, dk 128, dv 64, NH Householder steps. Gate logits at column goff of the projection
 // rows (stride ld): beta [H][NH] at boff, decay [H] at doff, output gate [H dv] at zoff.
-struct NcGdp { int T, H, dk, dv, NH, ld, boff, doff, zoff; float scale, eps; };
+// tape: 1 = the scan also writes the state after every row of the step's first sequence to tape [row][H][dv][dk]
+// (speculative verify: the accepted prefix's state is copied back from it)
+struct NcGdp { int T, H, dk, dv, NH, ld, boff, doff, zoff; float scale, eps; int tape; };
 // Dense causal attention, one sequence: q rows [T][H][Dh] (stride ldq), cache [pos][Dh] bf16 (1 KV head)
 struct NcAttn { int T, H, Dh, ctx, ldq; float scale; };
 struct NcKv { int T, Dh, ctx, ld, koff, voff; };
@@ -25,3 +27,5 @@ struct NcLn { int T, D, ld; float eps; };
 struct NcIx { int T, ldq, ldk, ctx; float wscale; };
 struct NcSel { int T, topk, ctx; };
 // Ragged steps: per row int4 {slot, pos, index in its sequence, sequence}; per sequence int4 {first row, rows, slot, 0}.
+// MTP drafter: RMS norm of bf16 / f32 rows into a strided bf16 output; f32 residual updates
+struct NcRms { int T, D, ldx, ldy; float eps; };

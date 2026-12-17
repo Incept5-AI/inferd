@@ -177,6 +177,15 @@ struct Model {
     int gidx = -1, aidx = -1;                    // index among GDP / attention layers
     id<MTLBuffer> ixqn_w, ixqn_b, ixq, ixkw, ixkn_w, ixkn_b;  // DSA indexer: q LayerNorm, wq_b, [wk; weights_proj], k LayerNorm
   };
+  // MTP drafter (params.json "mtp": 1 layer, depth up to 3, MoE with shortcut, its own DSA): load_mtp. Its attention
+  // caches are attention index nA (kc / vc / ixk), its layer `mtp`.
+  bool has_mtp = false;
+  Layer mtp;
+  id<MTLBuffer> mtp_lin, mtp_ne, mtp_nh, mtp_nf, mcat, mres, mh, dlog;
+  // speculative verify tapes (enable_spec): per GDP layer the state / conv tail after each verify row
+  int tape_rows = 0;
+  bool tape_on = false;
+  std::vector<id<MTLBuffer>> tapes, tapec;
   bool dsa = false;  // max_ctx > topk: the indexer runs (its key cache is written on every step)
   std::vector<id<MTLBuffer>> ixk;  // per attention layer: [slot][max_ctx][128] f32
   id<MTLBuffer> ixln, ixqo, ixkwo, ixsc, ixidx, ixcnt;
@@ -189,7 +198,7 @@ struct Model {
   std::vector<id<MTLBuffer>> kc, vc;    // per attention layer: [slot][max_ctx][256] bf16
   // scratch
   id<MTLBuffer> S, xn, sc, fn, P, CV, Qn, Kn, Bt, G, O, go, ao, u0, u1, ffh, rl, idx, wt, lat, eh, ye, lat2, lhs, iota,
-      fin, logits, toks, dummy, rtab, stab, otab, fout;
+      fin, logits, toks, dummy, rtab, stab, otab, fout, imap, imgb;
   size_t weight_bytes = 0;
 
   id<MTLBuffer> bufb(size_t n) { return g.alloc(std::max<size_t>(n, 16)); }
@@ -222,11 +231,13 @@ struct Model {
     return c;
   }
 
-  Model(Gpu& g, const std::string& dir, const json::Value& params, int max_tokens, int n_slots, int max_ctx, int max_out)
+  Model(Gpu& g, const std::string& dir, const json::Value& params, int max_tokens, int n_slots, int max_ctx, int max_out,
+        bool with_mtp = false)
       : g(g), cfg(params), max_tokens(max_tokens), n_slots(n_slots), max_ctx((max_ctx + 31) / 32 * 32), max_out(max_out),
         max_seqs(n_slots) {
     Tensors ts(dir);
     load_all(ts);
+    if (with_mtp) load_mtp(ts);
     alloc_caches();
     alloc_scratch();
   }
@@ -322,13 +333,14 @@ struct Model {
   void alloc_caches() {
     const size_t C = cfg.convC();
     dsa = max_ctx > cfg.topk;
+    const int nAc = nA + (has_mtp ? 1 : 0);
     if (dsa)
-      for (int i = 0; i < nA; i++) ixk.push_back(bufb((size_t)n_slots * max_ctx * 128 * 4));
+      for (int i = 0; i < nAc; i++) ixk.push_back(bufb((size_t)n_slots * max_ctx * 128 * 4));
     for (int i = 0; i < nG; i++) {
       cst.push_back(bufb((size_t)n_slots * 3 * C * 4));
       sst.push_back(bufb((size_t)n_slots * cfg.gH * cfg.dv * cfg.dk * 4));
     }
-    for (int i = 0; i < nA; i++) {
+    for (int i = 0; i < nAc; i++) {
       kc.push_back(bufb((size_t)n_slots * max_ctx * cfg.Dh * 2));
       vc.push_back(bufb((size_t)n_slots * max_ctx * cfg.Dh * 2));
     }
@@ -359,6 +371,7 @@ struct Model {
     logits = bufb((size_t)max_out * cfg.V * 4);
     toks = bufb(T * 4);
     dummy = bufb(64);
+    imap = bufb(T * 4); imgb = bufb(T * D * 2);
     rtab = bufb(T * 16); stab = bufb((size_t)n_slots * 16); otab = bufb((size_t)max_out * 4); fout = bufb((size_t)max_out * D * 2);
     if (dsa) {
       ixln = bufb(T * D * 2); ixqo = bufb(T * 512 * 2); ixkwo = bufb(T * 132 * 2);
@@ -418,12 +431,17 @@ struct Model {
     NcConv cv{T, C, N};
     e.k("nc_conv").buf(0, P).buf(1, cst[y.gidx]).buf(2, y.convw).buf(3, CV).args(4, cv).buf(5, rtab);
     e.threads(MTLSizeMake(C, T, 1), MTLSizeMake(256, 1, 1));
+    if (tape_on) {
+      e.k("nc_conv_tape").buf(0, P).buf(1, cst[y.gidx]).buf(2, tapec[y.gidx]).args(3, cv).buf(4, stab);
+      e.threads(MTLSizeMake(C, tape_rows, 1), MTLSizeMake(256, 1, 1));
+    }
     e.k("nc_conv_state").buf(0, P).buf(1, cst[y.gidx]).args(2, cv).buf(3, stab);
     e.threads(MTLSizeMake(C, S, 1), MTLSizeMake(256, 1, 1));
-    NcGdp a{T, H, cfg.dk, cfg.dv, cfg.NH, N, C + H * cfg.dv, C + H * cfg.dv + H * cfg.NH, C, 1.f / std::sqrt((float)cfg.dk), cfg.eps};
+    NcGdp a{T, H, cfg.dk, cfg.dv, cfg.NH, N, C + H * cfg.dv, C + H * cfg.dv + H * cfg.NH, C, 1.f / std::sqrt((float)cfg.dk), cfg.eps,
+            tape_on ? 1 : 0};
     e.k("nc_gdp_prep").buf(0, CV).buf(1, P).buf(2, y.alog).buf(3, y.dtb).buf(4, Qn).buf(5, Kn).buf(6, Bt).buf(7, G).args(8, a);
     e.groups(MTLSizeMake(T, H, 1), MTLSizeMake(128, 1, 1));
-    e.k("nc_gdp_scan").buf(0, CV).buf(1, Qn).buf(2, Kn).buf(3, Bt).buf(4, G).buf(5, sst[y.gidx]).buf(6, O).args(7, a).buf(8, stab);
+    e.k("nc_gdp_scan").buf(0, CV).buf(1, Qn).buf(2, Kn).buf(3, Bt).buf(4, G).buf(5, sst[y.gidx]).buf(6, O).args(7, a).buf(8, stab).buf(9, tape_on ? tapes[y.gidx] : dummy);
     e.groups(MTLSizeMake(H, S, 1), MTLSizeMake(256, 1, 1));
     e.k("nc_gdp_out").buf(0, O).buf(1, P).buf(2, y.onorm).buf(3, go).args(4, a);
     e.groups(MTLSizeMake(T, H, 1), MTLSizeMake(cfg.dv, 1, 1));
@@ -483,7 +501,8 @@ struct Model {
   // A ragged step: sequences, each n rows of tokens at positions pos0.. in its slot (the caller keeps pos0 + n <=
   // max_ctx; every slot at most once). Logits (f32 [n_out][V]): each sequence's last `out` rows, in sequence order.
   // Returns the GPU time in seconds.
-  struct Seq { int slot, pos0, n; const int* tok; int out = 1; };
+  // emb / eix (images): eix[i] >= 0 makes row i take row eix[i] of emb (bf16 [rows][D]) instead of its token's embedding
+  struct Seq { int slot, pos0, n; const int* tok; int out = 1; const uint16_t* emb = nullptr; const int* eix = nullptr; };
   double step(const std::vector<Seq>& seqs) {
     int T = 0, n_out = 0, maxn = 0;
     std::vector<int> rt, st, orow;
@@ -497,6 +516,11 @@ struct Model {
       for (int i = 0; i < q.n; i++) rt.insert(rt.end(), {q.slot, q.pos0 + i, i, (int)si});
       for (int i = q.n - q.out; i < q.n; i++) orow.push_back(T + i);
       memcpy((int*)toks.contents + T, q.tok, q.n * 4);
+      for (int i = 0; i < q.n; i++) {
+        const int k = q.eix ? q.eix[i] : -1;
+        ((int*)imap.contents)[T + i] = k;
+        if (k >= 0) memcpy((uint16_t*)imgb.contents + (size_t)(T + i) * cfg.D, q.emb + (size_t)k * cfg.D, cfg.D * 2);
+      }
       T += q.n;
       maxn = std::max(maxn, q.pos0 + q.n);
     }
@@ -514,7 +538,7 @@ struct Model {
       id<MTLCommandBuffer> cb = [g.queue commandBuffer];
       Enc e(g, cb);
       NcEmbed em{T, cfg.D};
-      e.k("nc_embed").buf(0, embed).buf(1, toks).buf(2, this->S).args(3, em);
+      e.k("nc_embed").buf(0, embed).buf(1, toks).buf(2, this->S).args(3, em).buf(4, imap).buf(5, imgb);
       e.threads(MTLSizeMake(cfg.D, T, 1), MTLSizeMake(256, 1, 1));
       for (const Layer& y : Ls) {
         read(e, y.ac.r, y.anorm, xn, T);
@@ -548,7 +572,9 @@ struct Model {
     return t;
   }
   // one sequence: T tokens at pos0 in slot, logits for the last n_out rows
-  double step(int slot, const int* tok, int pos0, int T, int n_out) { return step({Seq{slot, pos0, T, tok, n_out}}); }
+  double step(int slot, const int* tok, int pos0, int T, int n_out, const uint16_t* emb = nullptr, const int* eix = nullptr) {
+    return step({Seq{slot, pos0, T, tok, n_out, emb, eix}});
+  }
   const float* logit_rows() const { return (const float*)logits.contents; }
 
   // slot state: zero (a new sequence) / copy (prefix snapshots)
@@ -559,6 +585,138 @@ struct Model {
       memset((char*)sst[i].contents + (size_t)s * ssz, 0, ssz);
     }
   }
+  // ---- MTP drafter
+  void load_mtp(const Tensors& ts) {
+    const std::string M = "mtp_layers.0.";
+    if (!ts.has(M + "attention.wq.weight")) { fprintf(stderr, "nemochonk: no MTP head in the checkpoint\n"); exit(1); }
+    Layer& y = mtp;
+    y.b = {'*', 'E', -1, -1};
+    y.aidx = nA;
+    y.anorm = load(ts, {M + "attention_norm.weight"});
+    size_t r = 0;
+    y.Wp = load(ts, {M + "attention.wq.weight", M + "attention.wk.weight", M + "attention.wv.weight"}, &r);
+    y.np = (int)r;
+    y.Wo = load(ts, {M + "attention.wo.weight"});
+    const std::string I = M + "attention.indexer.";
+    y.ixqn_w = load(ts, {I + "q_input_norm.weight"});
+    y.ixqn_b = load(ts, {I + "q_input_norm.bias"});
+    y.ixq = load(ts, {I + "wq_b.weight"});
+    y.ixkw = load(ts, {I + "wk.weight", I + "weights_proj.weight"});
+    y.ixkn_w = load(ts, {I + "k_norm.weight"});
+    y.ixkn_b = load(ts, {I + "k_norm.bias"});
+    y.fnorm = load(ts, {M + "ffn_norm.weight"});
+    y.snorm = load(ts, {M + "shortcut_moe_pre_norm.weight"});
+    y.gate = load(ts, {M + "gate.weight"});
+    y.rbias = loadf(ts, M + "router_biases");
+    y.down = load(ts, {M + "routed_expert_down_proj.weight"});
+    y.up = load(ts, {M + "routed_expert_up_proj.weight"});
+    y.lnorm = load(ts, {M + "routed_expert_norm.weight"});
+    y.W1 = load(ts, {M + "shared_experts.w1.weight"});
+    y.W2 = load(ts, {M + "shared_experts.w2.weight"});
+    y.f1 = (int)ts.info(M + "shared_experts.w1.weight").shape[0];
+    auto stack = [&](const char* w, const char* suffix) {
+      std::vector<std::string> n;
+      for (int e = 0; e < cfg.E; e++) n.push_back(M + "experts." + std::to_string(e) + "." + w + ".weight" + suffix);
+      return n;
+    };
+    y.e1w = load(ts, stack("w1", "")); y.e1s = load(ts, stack("w1", "_scale"));
+    y.e2w = load(ts, stack("w2", "")); y.e2s = load(ts, stack("w2", "_scale"));
+    mtp_lin = load(ts, {"mtp_linear.weight"});
+    mtp_ne = load(ts, {"mtp_norm_e.weight"});
+    mtp_nh = load(ts, {"mtp_norm_h.weight"});
+    mtp_nf = load(ts, {"mtp_norm.weight"});
+    has_mtp = true;
+    const size_t T = max_tokens, D = cfg.D;
+    mcat = bufb(T * 2 * D * 2); mres = bufb(T * D * 4); mh = bufb(T * D * 2); dlog = bufb((size_t)cfg.V * 4);
+    fprintf(stderr, "nemochonk: MTP head loaded (%.1f GiB of weights in all)\n", weight_bytes / 1073741824.0);
+  }
+  // One drafter pass over n rows of the sequence in `slot`: row i pairs the hidden H[i] (bf16 [n][D]: the target's
+  // final-norm output at position pos0 + i, or the drafter's own output for depth > 1) with tok[i] (the token at
+  // position pos0 + i + 1) and writes the drafter's K / V / indexer key at cache position pos0 + i. The last row's
+  // output hidden goes to mh (row n - 1) and its logits to dlog. Returns the GPU time.
+  double draft(int slot, const int* tok, BufRef H, int pos0, int n) {
+    const int D = cfg.D;
+    std::vector<int> rt;
+    for (int i = 0; i < n; i++) rt.insert(rt.end(), {slot, pos0 + i, i, 0});
+    memcpy(rtab.contents, rt.data(), rt.size() * 4);
+    for (int i = 0; i < n; i++) ((int*)toks.contents)[i] = tok[i] >= cfg.V ? 10 : tok[i];  // image rows: the [IMG] embedding
+    double t = 0;
+    @autoreleasepool {
+      id<MTLCommandBuffer> cb = [g.queue commandBuffer];
+      Enc e(g, cb);
+      NcRms re{n, D, D, 2 * D, cfg.eps}, rh{n, D, D, 2 * D, cfg.eps}, rf{n, D, D, D, cfg.eps};
+      e.k("nc_rms_e").buf(0, embed).buf(1, mtp_ne).buf(2, mcat).args(3, re).buf(4, toks);
+      e.groups(MTLSizeMake(n, 1, 1), MTLSizeMake(256, 1, 1));
+      e.k("nc_rms_b").buf(0, H).buf(1, mtp_nh).buf(2, BufRef(mcat, (size_t)D * 2)).args(3, rh).buf(4, toks);
+      e.groups(MTLSizeMake(n, 1, 1), MTLSizeMake(256, 1, 1));
+      lin(e, mcat, mtp_lin, u0, n, D, 2 * D);
+      struct I4 { int x, y, z, w; };
+      const I4 set{n * D, 0, 1, 0}, add1{n * D, 1, 1, 0}, add2{n * D, 1, 2, 0};
+      e.k("nc_resid").buf(0, mres).buf(1, u0).buf(2, u0).args(3, set);
+      e.threads(MTLSizeMake(n * D, 1, 1), MTLSizeMake(256, 1, 1));
+      const Layer& y = mtp;
+      e.k("nc_rms_f").buf(0, mres).buf(1, y.anorm).buf(2, xn).args(3, rf).buf(4, toks);
+      e.groups(MTLSizeMake(n, 1, 1), MTLSizeMake(256, 1, 1));
+      e.k("nc_rms_f").buf(0, mres).buf(1, y.snorm).buf(2, sc).args(3, rf).buf(4, toks);  // shortcut: the layer input
+      e.groups(MTLSizeMake(n, 1, 1), MTLSizeMake(256, 1, 1));
+      attn(e, y, n, pos0 + n);  // -> u0
+      e.k("nc_resid").buf(0, mres).buf(1, u0).buf(2, u0).args(3, add1);
+      e.threads(MTLSizeMake(n * D, 1, 1), MTLSizeMake(256, 1, 1));
+      e.k("nc_rms_f").buf(0, mres).buf(1, y.fnorm).buf(2, fn).args(3, rf).buf(4, toks);
+      e.groups(MTLSizeMake(n, 1, 1), MTLSizeMake(256, 1, 1));
+      moe(e, y, n);  // routed -> u1
+      lin(e, fn, y.W1, ffh, n, y.f1, D);
+      relu2(e, ffh, n, y.f1, false);
+      lin(e, ffh, y.W2, u0, n, D, y.f1);
+      e.k("nc_resid").buf(0, mres).buf(1, u0).buf(2, u1).args(3, add2);
+      e.threads(MTLSizeMake(n * D, 1, 1), MTLSizeMake(256, 1, 1));
+      e.k("nc_rms_f").buf(0, mres).buf(1, mtp_nf).buf(2, mh).args(3, rf).buf(4, toks);
+      e.groups(MTLSizeMake(n, 1, 1), MTLSizeMake(256, 1, 1));
+      NcMv p{1, cfg.V, D, D, cfg.V};
+      e.k("nc_mv16_m2").buf(0, BufRef(mh, (size_t)(n - 1) * D * 2)).buf(1, head).buf(2, dlog).args(3, p);
+      e.groups(MTLSizeMake(1, (cfg.V + 7) / 8, 1), MTLSizeMake(256, 1, 1));
+      e.end();
+      [cb commit];
+      [cb waitUntilCompleted];
+      if (cb.error) { fprintf(stderr, "nemochonk: GPU error (draft): %s\n", cb.error.localizedDescription.UTF8String); exit(1); }
+      t = cb.GPUEndTime - cb.GPUStartTime;
+    }
+    return t;
+  }
+  const float* draft_logits() const { return (const float*)dlog.contents; }
+  // the target's final-norm rows of the last step (the drafter's hidden input)
+  BufRef fin_rows(int r0) const { return BufRef(fin, (size_t)r0 * cfg.D * 2); }
+  BufRef mtp_hidden(int row) const { return BufRef(mh, (size_t)row * cfg.D * 2); }
+
+  // ---- speculative verify: tapes for up to `rows` verify rows; set_tape(true) makes the next steps write them (the
+  // step's first sequence); commit_rows(slot, k) sets the slot's GDP state to the state after verify row k
+  void enable_spec(int rows) {
+    tape_rows = rows;
+    const size_t C = cfg.convC(), ss = (size_t)cfg.gH * cfg.dv * cfg.dk * 4;
+    for (int i = 0; i < nG; i++) { tapes.push_back(bufb(rows * ss)); tapec.push_back(bufb((size_t)rows * 3 * C * 4)); }
+  }
+  void set_tape(bool on) { tape_on = on; }
+  double commit_rows(int slot, int k) {
+    const size_t C = cfg.convC(), ss = (size_t)cfg.gH * cfg.dv * cfg.dk;
+    double t = 0;
+    @autoreleasepool {
+      id<MTLCommandBuffer> cb = [g.queue commandBuffer];
+      Enc e(g, cb);
+      const uint n1 = (uint)ss, n2 = (uint)(3 * C);
+      for (int i = 0; i < nG; i++) {
+        e.k("nc_copy_f").buf(0, BufRef(tapes[i], (size_t)k * ss * 4)).buf(1, BufRef(sst[i], (size_t)slot * ss * 4)).args(2, n1);
+        e.threads(MTLSizeMake(n1, 1, 1), MTLSizeMake(256, 1, 1));
+        e.k("nc_copy_f").buf(0, BufRef(tapec[i], (size_t)k * 3 * C * 4)).buf(1, BufRef(cst[i], (size_t)slot * 3 * C * 4)).args(2, n2);
+        e.threads(MTLSizeMake(n2, 1, 1), MTLSizeMake(256, 1, 1));
+      }
+      e.end();
+      [cb commit];
+      [cb waitUntilCompleted];
+      t = cb.GPUEndTime - cb.GPUStartTime;
+    }
+    return t;
+  }
+
   // a slot's recurrent state (GDP conv + delta states) to / from host memory: the prefix snapshot at a prompt's end
   // (K/V and indexer keys are position-indexed, so the rows before the snapshot stay valid)
   size_t state_bytes() const { return (size_t)nG * gdp_slot_bytes(); }
