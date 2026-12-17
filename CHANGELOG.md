@@ -30,6 +30,9 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
   once instead of N times in a row.
 
 ### Fixed
+- DGX Spark run.sh: the front-end container now receives `INFERD_MAX_PREPROCESS`, `INFERD_PREPROCESS_WAIT`,
+  `INFERD_MAX_INFLIGHT`, `INFERD_MAX_INFLIGHT_MB`, `MALLOC_ARENA_MAX` and `MALLOC_TRIM_THRESHOLD_`, so its memory can be
+  bounded on a box that runs close to its limit (they were documented limits but never reached the container).
 - DGX Spark, DeepSeek V4.1 Flash: a prefix restored from the disk tier is kept on the GPU as a snapshot, so the next
   question on the same pack does not restore it from disk again.
 - DGX Spark, DeepSeek V4.1 Flash: end-of-turn snapshots are no longer written through to the disk tier (they still spill
