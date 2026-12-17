@@ -109,6 +109,12 @@ class Scheduler {
   // left. Before, the LRU rule took snapshots whose pages running requests share (~1 page each) and emptied the pool
   // (64 x 16k, KV_GB=34: 40 evictions for 40 pages). With it, SNAP_HOLD_WAIT applies on the slot path only.
   int page_evict = env_int("SNAP_PAGE_EVICT", 0);
+  // SNAP_PIN_MIN (tokens; 0 = off, the default): a snapshot at least this long (a knowledge pack's prefix) is evicted only
+  // when no other snapshot can go, on the slot path and the page path. Eviction is otherwise LRU, so an idle pack lost its
+  // GPU copy under agent load and its next question paid a multi-GB restore from disk (q4pack, 17 Dec).
+  int pin_min = env_int("SNAP_PIN_MIN", 0);
+  long stat_pin_evict = 0;
+  bool pinned(const Snapshot& sn) const { return pin_min > 0 && (int)sn.toks.size() >= pin_min; }
   long stat_pe_evict = 0, stat_pe_pages = 0, stat_pe_zero = 0;  // page-path evictions, pages they freed, ones freeing 0
   int frees(const Snapshot& sn) const {
     int n = 0;
@@ -638,15 +644,21 @@ class Scheduler {
     if (page_evict && for_pages) {
       auto victim = snaps.end();
       int vf = -1;
-      for (auto it = snaps.begin(); it != snaps.end(); ++it) {
-        if (&*it == keep) continue;
-        const int f = frees(*it);
-        if (victim == snaps.end() || f > vf ||
-            (f == vf && ((it->superseded && !victim->superseded) ||
-                         (it->superseded == victim->superseded && it->used < victim->used))))
-          victim = it, vf = f;
-      }
+      for (int pass = pin_min > 0 ? 0 : 1; pass < 2 && victim == snaps.end(); pass++)  // pass 0: pinned ones spared
+        for (auto it = snaps.begin(); it != snaps.end(); ++it) {
+          if (&*it == keep || (pass == 0 && pinned(*it))) continue;
+          const int f = frees(*it);
+          if (victim == snaps.end() || f > vf ||
+              (f == vf && ((it->superseded && !victim->superseded) ||
+                           (it->superseded == victim->superseded && it->used < victim->used))))
+            victim = it, vf = f;
+        }
       if (victim == snaps.end()) return false;
+      if (pinned(*victim)) {
+        stat_pin_evict++;
+        fprintf(stderr, "evict: PINNED snapshot of %zu tokens (no other candidate; pages path, %zu free pages)\n",
+                victim->toks.size(), free_pages.size());
+      }
       stat_pe_evict++, stat_pe_pages += vf, stat_pe_zero += vf == 0;
       if (snap_log)
         fprintf(stderr, "evict: len %zu end %d superseded %d age %.0f s, hits %ld; free pages %zu, sslots %zu, %zu snaps [pages %d]\n",
@@ -659,22 +671,36 @@ class Scheduler {
     }
     std::unordered_set<const Snapshot*> held;
     if (hold_wait && !waiting.empty()) wait_holds(held);
+    bool spare_pins = pin_min > 0;
     auto pick = [&](bool spare) {
       auto victim = snaps.end();
       for (auto it = snaps.begin(); it != snaps.end(); ++it)
-        if (&*it != keep && !(spare && held.count(&*it)) &&
+        if (&*it != keep && !(spare && held.count(&*it)) && !(spare_pins && pinned(*it)) &&
             (victim == snaps.end() || (it->superseded && !victim->superseded) ||
              (it->superseded == victim->superseded && it->used < victim->used)))
           victim = it;
       return victim;
     };
-    auto victim = pick(!held.empty());
-    if (!held.empty()) {
-      if (victim == snaps.end()) {  // only held snapshots left: take one as before
-        victim = pick(false);
-        if (victim != snaps.end()) stat_hold_broken++;
-      } else if (pick(false) != victim) {
-        stat_hold_spared++;
+    auto choose = [&]() {
+      auto victim = pick(!held.empty());
+      if (!held.empty()) {
+        if (victim == snaps.end()) {  // only held snapshots left: take one as before
+          victim = pick(false);
+          if (victim != snaps.end()) stat_hold_broken++;
+        } else if (pick(false) != victim) {
+          stat_hold_spared++;
+        }
+      }
+      return victim;
+    };
+    auto victim = choose();
+    if (victim == snaps.end() && spare_pins) {  // only pinned snapshots left: one of them goes
+      spare_pins = false;
+      victim = choose();
+      if (victim != snaps.end()) {
+        stat_pin_evict++;
+        fprintf(stderr, "evict: PINNED snapshot of %zu tokens (no other candidate; %zu free pages, %zu free slots)\n",
+                victim->toks.size(), free_pages.size(), free_sslots.size());
       }
     }
     if (victim == snaps.end()) return false;

@@ -13,6 +13,9 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 
 ## [Unreleased]
 
+- Spark: `SNAP_PIN_MIN` (tokens, default 0 = off): prefix snapshots at least this long are evicted last, after every other
+  snapshot, so a knowledge pack stays on the GPU beside many agents. Replies unchanged; off by default.
+
 ### Added
 - Spark, Flash-Next and Qwen4-35B-A3B: **prompt snapshots on disk** (`SNAP_DIR`, `DISK_SNAP_GB`, `HOST_SNAP_GB`,
   `TIER_MIN`, `TIER_WT`), DeepSeek's snapshot tier for the FN engine: a knowledge pack or long system prompt survives

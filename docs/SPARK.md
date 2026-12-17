@@ -150,6 +150,9 @@ MODEL=q4n Q4_DENSE8=1 LM8=1 HC8=1 STATE=bf16 KV8=1 KV_GB=22 MAX_SEQS=64 SNAPSHOT
   same with or without drafts. `DS_SNAP_DIR=<dir>` keeps prompt snapshots (packs, long system prompts) on disk, so they
   survive a restart (`DISK_SNAP_GB` caps it); `engine/tools/ds_memguard.sh` stops the servers on a box whose free
   memory falls below `FLOOR_GIB` (8) instead of letting it hang.
+  **Pinned packs (unreleased):** `SNAP_PIN_MIN=<tokens>` (0, off) keeps GPU snapshots of at least that many tokens (a
+  knowledge pack's prefix) until no other snapshot can be evicted, so agents' turns never push an idle pack out to disk.
+  A pinned eviction is logged. Size `KV_GB` so the pinned packs plus the agents' contexts fit.
   **Prompt snapshots on disk for Flash-Next and Qwen4-35B-A3B (unreleased):** `SNAP_DIR=<dir>` gives these models the
   same tier: a snapshot of at least `TIER_MIN` tokens (4096) is written to `<dir>` when it is taken (`TIER_WT=0`: only
   when it is evicted from the GPU), the oldest entries go first above `DISK_SNAP_GB` (200), and a later prompt that
