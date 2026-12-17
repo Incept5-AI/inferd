@@ -159,7 +159,7 @@ struct Config {
 struct Model {
   Gpu& g;
   Config cfg;
-  int max_tokens, n_slots, max_ctx, max_out;
+  int max_tokens, n_slots, max_ctx, max_out, max_seqs;
 
   struct Conn { float r[3], w[3], k[3]; };  // read sigmoid, 2 sigmoid(write), retention
   struct Layer {
@@ -189,7 +189,7 @@ struct Model {
   std::vector<id<MTLBuffer>> kc, vc;    // per attention layer: [slot][max_ctx][256] bf16
   // scratch
   id<MTLBuffer> S, xn, sc, fn, P, CV, Qn, Kn, Bt, G, O, go, ao, u0, u1, ffh, rl, idx, wt, lat, eh, ye, lat2, lhs, iota,
-      fin, logits, toks, dummy;
+      fin, logits, toks, dummy, rtab, stab, otab, fout;
   size_t weight_bytes = 0;
 
   id<MTLBuffer> bufb(size_t n) { return g.alloc(std::max<size_t>(n, 16)); }
@@ -223,7 +223,8 @@ struct Model {
   }
 
   Model(Gpu& g, const std::string& dir, const json::Value& params, int max_tokens, int n_slots, int max_ctx, int max_out)
-      : g(g), cfg(params), max_tokens(max_tokens), n_slots(n_slots), max_ctx((max_ctx + 31) / 32 * 32), max_out(max_out) {
+      : g(g), cfg(params), max_tokens(max_tokens), n_slots(n_slots), max_ctx((max_ctx + 31) / 32 * 32), max_out(max_out),
+        max_seqs(n_slots) {
     Tensors ts(dir);
     load_all(ts);
     alloc_caches();
@@ -358,6 +359,7 @@ struct Model {
     logits = bufb((size_t)max_out * cfg.V * 4);
     toks = bufb(T * 4);
     dummy = bufb(64);
+    rtab = bufb(T * 16); stab = bufb((size_t)n_slots * 16); otab = bufb((size_t)max_out * 4); fout = bufb((size_t)max_out * D * 2);
     if (dsa) {
       ixln = bufb(T * D * 2); ixqo = bufb(T * 512 * 2); ixkwo = bufb(T * 132 * 2);
       ixsc = bufb(T * (size_t)max_ctx * 4); ixidx = bufb(T * (size_t)cfg.topk * 4); ixcnt = bufb(T * 4);
@@ -410,57 +412,55 @@ struct Model {
     e.threads(MTLSizeMake(cols, n, 1), MTLSizeMake(256, 1, 1));
   }
 
-  void gdp(Enc& e, const Layer& y, int slot, int T) {
+  void gdp(Enc& e, const Layer& y, int T, int S) {
     const int C = cfg.convC(), N = y.np, H = cfg.gH;
     lin(e, xn, y.Wp, P, T, N, cfg.D);
     NcConv cv{T, C, N};
-    BufRef cs(cst[y.gidx], (size_t)slot * 3 * C * 4);
-    e.k("nc_conv").buf(0, P).buf(1, cs).buf(2, y.convw).buf(3, CV).args(4, cv);
+    e.k("nc_conv").buf(0, P).buf(1, cst[y.gidx]).buf(2, y.convw).buf(3, CV).args(4, cv).buf(5, rtab);
     e.threads(MTLSizeMake(C, T, 1), MTLSizeMake(256, 1, 1));
-    e.k("nc_conv_state").buf(0, P).buf(1, cs).args(2, cv);
-    e.threads(MTLSizeMake(C, 1, 1), MTLSizeMake(256, 1, 1));
+    e.k("nc_conv_state").buf(0, P).buf(1, cst[y.gidx]).args(2, cv).buf(3, stab);
+    e.threads(MTLSizeMake(C, S, 1), MTLSizeMake(256, 1, 1));
     NcGdp a{T, H, cfg.dk, cfg.dv, cfg.NH, N, C + H * cfg.dv, C + H * cfg.dv + H * cfg.NH, C, 1.f / std::sqrt((float)cfg.dk), cfg.eps};
     e.k("nc_gdp_prep").buf(0, CV).buf(1, P).buf(2, y.alog).buf(3, y.dtb).buf(4, Qn).buf(5, Kn).buf(6, Bt).buf(7, G).args(8, a);
     e.groups(MTLSizeMake(T, H, 1), MTLSizeMake(128, 1, 1));
-    BufRef ss(sst[y.gidx], (size_t)slot * H * cfg.dv * cfg.dk * 4);
-    e.k("nc_gdp_scan").buf(0, CV).buf(1, Qn).buf(2, Kn).buf(3, Bt).buf(4, G).buf(5, ss).buf(6, O).args(7, a);
-    e.groups(MTLSizeMake(H, 1, 1), MTLSizeMake(256, 1, 1));
+    e.k("nc_gdp_scan").buf(0, CV).buf(1, Qn).buf(2, Kn).buf(3, Bt).buf(4, G).buf(5, sst[y.gidx]).buf(6, O).args(7, a).buf(8, stab);
+    e.groups(MTLSizeMake(H, S, 1), MTLSizeMake(256, 1, 1));
     e.k("nc_gdp_out").buf(0, O).buf(1, P).buf(2, y.onorm).buf(3, go).args(4, a);
     e.groups(MTLSizeMake(T, H, 1), MTLSizeMake(cfg.dv, 1, 1));
     lin(e, go, y.Wo, u0, T, cfg.D, H * cfg.dv);
   }
-  void attn(Enc& e, const Layer& y, int slot, int pos0, int T) {
+  // maxn: the most keys a row of the step has (its position + 1)
+  void attn(Enc& e, const Layer& y, int T, int maxn) {
     const int N = y.np, Dh = cfg.Dh;
     lin(e, xn, y.Wp, P, T, N, cfg.D);
-    BufRef k(kc[y.aidx], (size_t)slot * max_ctx * Dh * 2), v(vc[y.aidx], (size_t)slot * max_ctx * Dh * 2);
-    NcKv kv{T, Dh, pos0, N, cfg.H * Dh, cfg.H * Dh + Dh};
-    e.k("nc_kv_store").buf(0, P).buf(1, k).buf(2, v).args(3, kv);
+    id<MTLBuffer> k = kc[y.aidx], v = vc[y.aidx];
+    NcKv kv{T, Dh, max_ctx, N, cfg.H * Dh, cfg.H * Dh + Dh};
+    e.k("nc_kv_store").buf(0, P).buf(1, k).buf(2, v).args(3, kv).buf(4, rtab);
     e.threads(MTLSizeMake(Dh, T, 1), MTLSizeMake(256, 1, 1));
-    NcAttn a{T, cfg.H, Dh, pos0, N, 1.f / std::sqrt((float)Dh)};
+    NcAttn a{T, cfg.H, Dh, max_ctx, N, 1.f / std::sqrt((float)Dh)};
     if (dsa) {  // the indexer's keys for these rows (every step), then the selection when a row has > topk keys
       NcLn ln{T, cfg.D, cfg.D, 1e-6f};
       lin(e, xn, y.ixkw, ixkwo, T, 132, cfg.D);
-      BufRef ik(ixk[y.aidx], (size_t)slot * max_ctx * 128 * 4);
-      NcIx ix{T, pos0, 512, 132, max_ctx, 1.f / std::sqrt(128.f) / std::sqrt(4.f)};
-      e.k("nc_ix_k").buf(0, ixkwo).buf(1, y.ixkn_w).buf(2, y.ixkn_b).buf(3, ik).args(4, ix);
+      NcIx ix{T, 512, 132, max_ctx, 1.f / std::sqrt(128.f) / std::sqrt(4.f)};
+      e.k("nc_ix_k").buf(0, ixkwo).buf(1, y.ixkn_w).buf(2, y.ixkn_b).buf(3, ixk[y.aidx]).args(4, ix).buf(5, rtab);
       e.groups(MTLSizeMake(T, 1, 1), MTLSizeMake(128, 1, 1));
-      if (pos0 + T > cfg.topk) {
+      if (maxn > cfg.topk) {
         e.k("nc_layernorm").buf(0, xn).buf(1, y.ixqn_w).buf(2, y.ixqn_b).buf(3, ixln).args(4, ln);
         e.groups(MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
         lin(e, ixln, y.ixq, ixqo, T, 512, cfg.D);
-        e.k("nc_ix_score").buf(0, ixqo).buf(1, ixkwo).buf(2, ik).buf(3, ixsc).args(4, ix);
-        e.groups(MTLSizeMake((pos0 + T + 7) / 8, T, 1), MTLSizeMake(256, 1, 1));
-        NcSel sl{T, pos0, cfg.topk, max_ctx};
-        e.k("nc_ix_topk").buf(0, ixsc).buf(1, ixidx).buf(2, ixcnt).args(3, sl);
+        e.k("nc_ix_score").buf(0, ixqo).buf(1, ixkwo).buf(2, ixk[y.aidx]).buf(3, ixsc).args(4, ix).buf(5, rtab);
+        e.groups(MTLSizeMake((maxn + 7) / 8, T, 1), MTLSizeMake(256, 1, 1));
+        NcSel sl{T, cfg.topk, max_ctx};
+        e.k("nc_ix_topk").buf(0, ixsc).buf(1, ixidx).buf(2, ixcnt).args(3, sl).buf(4, rtab);
         e.groups(MTLSizeMake(T, 1, 1), MTLSizeMake(1024, 1, 1));
         const int tk = cfg.topk;
-        e.k("nc_attn_sel").buf(0, P).buf(1, k).buf(2, v).buf(3, ao).args(4, a).buf(5, ixidx).buf(6, ixcnt).args(7, tk);
+        e.k("nc_attn_sel").buf(0, P).buf(1, k).buf(2, v).buf(3, ao).args(4, a).buf(5, ixidx).buf(6, ixcnt).args(7, tk).buf(8, rtab);
         e.groups(MTLSizeMake(T, cfg.H, 1), MTLSizeMake(256, 1, 1));
         lin(e, ao, y.Wo, u0, T, cfg.D, cfg.H * Dh);
         return;
       }
     }
-    e.k("nc_attn").buf(0, P).buf(1, k).buf(2, v).buf(3, ao).args(4, a);
+    e.k("nc_attn").buf(0, P).buf(1, k).buf(2, v).buf(3, ao).args(4, a).buf(5, rtab);
     e.groups(MTLSizeMake(T, cfg.H, 1), MTLSizeMake(256, 1, 1));
     lin(e, ao, y.Wo, u0, T, cfg.D, cfg.H * Dh);
   }
@@ -480,27 +480,48 @@ struct Model {
     lin(e, lat2, y.up, u1, T, cfg.D, cfg.Lat);
   }
 
-  // One step: T tokens of the sequence in `slot` at positions pos0.. (the caller keeps pos0 + T <= max_ctx);
-  // logits (f32 [n_out][V]) for the step's last n_out rows. Returns the GPU wall time in seconds.
-  double step(int slot, const int* tok, int pos0, int T, int n_out) {
-    if (T > max_tokens || n_out > max_out || n_out > T || pos0 + T > max_ctx || slot >= n_slots) {
-      fprintf(stderr, "nemochonk: step out of range (T %d, n_out %d, pos0 %d, slot %d)\n", T, n_out, pos0, slot);
+  // A ragged step: sequences, each n rows of tokens at positions pos0.. in its slot (the caller keeps pos0 + n <=
+  // max_ctx; every slot at most once). Logits (f32 [n_out][V]): each sequence's last `out` rows, in sequence order.
+  // Returns the GPU time in seconds.
+  struct Seq { int slot, pos0, n; const int* tok; int out = 1; };
+  double step(const std::vector<Seq>& seqs) {
+    int T = 0, n_out = 0, maxn = 0;
+    std::vector<int> rt, st, orow;
+    for (size_t si = 0; si < seqs.size(); si++) {
+      const Seq& q = seqs[si];
+      if (q.slot >= n_slots || q.pos0 + q.n > max_ctx || q.out > q.n || q.n < 1) {
+        fprintf(stderr, "nemochonk: bad step sequence (slot %d, pos0 %d, n %d)\n", q.slot, q.pos0, q.n);
+        exit(1);
+      }
+      st.insert(st.end(), {T, q.n, q.slot, 0});
+      for (int i = 0; i < q.n; i++) rt.insert(rt.end(), {q.slot, q.pos0 + i, i, (int)si});
+      for (int i = q.n - q.out; i < q.n; i++) orow.push_back(T + i);
+      memcpy((int*)toks.contents + T, q.tok, q.n * 4);
+      T += q.n;
+      maxn = std::max(maxn, q.pos0 + q.n);
+    }
+    n_out = (int)orow.size();
+    const int S = (int)seqs.size();
+    if (T > max_tokens || n_out > max_out || S > max_seqs) {
+      fprintf(stderr, "nemochonk: step too large (T %d, n_out %d, S %d)\n", T, n_out, S);
       exit(1);
     }
-    memcpy(toks.contents, tok, T * 4);
+    memcpy(rtab.contents, rt.data(), rt.size() * 4);
+    memcpy(stab.contents, st.data(), st.size() * 4);
+    memcpy(otab.contents, orow.data(), orow.size() * 4);
     double t = 0;
     @autoreleasepool {
       id<MTLCommandBuffer> cb = [g.queue commandBuffer];
       Enc e(g, cb);
       NcEmbed em{T, cfg.D};
-      e.k("nc_embed").buf(0, embed).buf(1, toks).buf(2, S).args(3, em);
+      e.k("nc_embed").buf(0, embed).buf(1, toks).buf(2, this->S).args(3, em);
       e.threads(MTLSizeMake(cfg.D, T, 1), MTLSizeMake(256, 1, 1));
       for (const Layer& y : Ls) {
         read(e, y.ac.r, y.anorm, xn, T);
         const bool moe_l = y.b.ffn == 'E';
         if (moe_l) read(e, y.sr, y.snorm, sc, T);
-        if (y.b.mixer == 'M') gdp(e, y, slot, T);
-        else attn(e, y, slot, pos0, T);
+        if (y.b.mixer == 'M') gdp(e, y, T, S);
+        else attn(e, y, T, maxn);
         write(e, y.ac, u0, nil, T);
         if (!y.b.ffn) continue;
         read(e, y.fc.r, y.fnorm, fn, T);
@@ -511,10 +532,12 @@ struct Model {
         write(e, y.fc, u0, moe_l ? u1 : nil, T);
       }
       read(e, fr, fnorm_w, fin, T);
+      const int D = cfg.D;
+      e.k("nc_gather_rows").buf(0, fin).buf(1, otab).buf(2, fout).args(3, D);
+      e.threads(MTLSizeMake(D, n_out, 1), MTLSizeMake(256, 1, 1));
       NcMv p{n_out, cfg.V, cfg.D, cfg.D, cfg.V};
       const int R = n_out <= 4 ? 4 : 8;
-      e.k(R == 4 ? "nc_mv16_m2" : "nc_mv16_r8_m2").buf(0, BufRef(fin, (size_t)(T - n_out) * cfg.D * 2)).buf(1, head)
-          .buf(2, logits).args(3, p);
+      e.k(R == 4 ? "nc_mv16_m2" : "nc_mv16_r8_m2").buf(0, fout).buf(1, head).buf(2, logits).args(3, p);
       e.groups(MTLSizeMake((n_out + R - 1) / R, (cfg.V + 7) / 8, 1), MTLSizeMake(256, 1, 1));
       e.end();
       [cb commit];
@@ -524,6 +547,8 @@ struct Model {
     }
     return t;
   }
+  // one sequence: T tokens at pos0 in slot, logits for the last n_out rows
+  double step(int slot, const int* tok, int pos0, int T, int n_out) { return step({Seq{slot, pos0, T, tok, n_out}}); }
   const float* logit_rows() const { return (const float*)logits.contents; }
 
   // slot state: zero (a new sequence) / copy (prefix snapshots)

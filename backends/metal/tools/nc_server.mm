@@ -1,7 +1,6 @@
 // nc_server: Mistral NemoChonk behind inferd's engine socket protocol (the subset frontend/serve.py uses, through
-// srv::serve as ink_server does), lane nemochonk, 17 Dec 2026. Smoke-test server: every step runs ONE sequence
-// (a prefill chunk of up to prefill_rows rows, or one decode row); a round steps each running request once, so
-// requests interleave but are not batched. Prefix resume when a prompt extends a free slot's fed tokens (the GDP
+// srv::serve as ink_server does), lane nemochonk, 17 Dec 2026. Continuous batching: one ragged step per round with
+// every decoding request's next token plus prefill chunks up to prefill_rows rows. Prefix resume when a prompt extends a free slot's fed tokens (the GDP
 // states cannot rewind, so only an exact prefix of what the slot holds counts).
 //   nc_server <model_dir> <socket> [max_running=4] [max_ctx=2048] [prefill_rows=512]
 // max_ctx above 2048 turns on the DSA indexer (top-2048 keys per row).
@@ -49,7 +48,7 @@ int main(int argc, char** argv) {
     const json::Value params = json::parse(ps.str());
     const int cap = (max_ctx + 31) / 32 * 32;
     const int nslot = max_running;
-    nc::Model m(g, argv[1], params, pf_rows, nslot, cap, 1);
+    nc::Model m(g, argv[1], params, pf_rows + max_running, nslot, cap, max_running);
     fprintf(stderr, "nc_server: loaded %.1f GiB in %.0f s; %d slots x %d tokens, %d prefill rows a step; %.1f GiB allocated (budget %.1f)%s\n",
             m.weight_bytes / 1073741824.0, now() - t0, nslot, cap, pf_rows, g.dev.currentAllocatedSize / 1073741824.0,
             g.dev.recommendedMaxWorkingSetSize / 1073741824.0, m.dsa ? "; DSA indexer on" : "");
@@ -98,35 +97,53 @@ int main(int argc, char** argv) {
         return true;
       };
       e.round = [&](std::vector<srv::Stream*>& streams, const srv::Tok& tok) {
+        // One ragged step: every decoding request's next token (1 row each), then prefill chunks within pf_rows.
+        std::vector<nc::Model::Seq> seqs;
+        std::vector<Req*> who;
+        std::vector<int> one(streams.size());
+        int budget = pf_rows;
+        for (size_t i = 0; i < streams.size(); i++) {
+          Req* r = static_cast<Req*>(streams[i]);
+          if (r->cancelled || r->ended || !r->decoding) continue;
+          one[i] = r->next;
+          seqs.push_back({r->slot, (int)r->fed.size(), 1, &one[i], 1});
+          who.push_back(r);
+        }
         for (srv::Stream* x : streams) {
           Req* r = static_cast<Req*>(x);
-          if (r->cancelled || r->ended) continue;
+          if (r->cancelled || r->ended || r->decoding || budget <= 0) continue;
+          const int pos = (int)r->fed.size(), n = std::min<int>(budget, (int)r->prompt.size() - pos);
+          budget -= n;
+          seqs.push_back({r->slot, pos, n, r->prompt.data() + pos, 1});
+          who.push_back(r);
+        }
+        if (seqs.empty()) return;
+        const double t1 = now();
+        m.step(seqs);
+        const double dt = now() - t1;
+        for (size_t j = 0; j < seqs.size(); j++) {
+          Req* r = who[j];
+          const float* row = m.logit_rows() + (size_t)j * V;
           if (r->decoding) {
-            const int t = r->next;
-            const double t1 = now();
-            m.step(r->slot, &t, (int)r->fed.size(), 1, 1);
-            r->fed.push_back(t);
-            r->t_dec += now() - t1;
+            r->fed.push_back(seqs[j].tok[0]);
+            r->t_dec += dt;
             r->n_dec++;
-            tok(*r, -1, m.logit_rows(), V);
+            tok(*r, -1, row, V);
             continue;
           }
-          const int pos = (int)r->fed.size(), n = std::min<int>(pf_rows, (int)r->prompt.size() - pos);
-          const double t1 = now();
-          m.step(r->slot, r->prompt.data() + pos, pos, n, 1);
-          r->t_pf += now() - t1;
-          r->fed.insert(r->fed.end(), r->prompt.begin() + pos, r->prompt.begin() + pos + n);
-          if ((int)r->fed.size() == (int)r->prompt.size()) {
+          r->fed.insert(r->fed.end(), seqs[j].tok, seqs[j].tok + seqs[j].n);
+          r->t_pf += dt;
+          if (r->fed.size() == r->prompt.size()) {
             r->decoding = true;
             r->t_first = now();
-            tok(*r, -1, m.logit_rows(), V);
+            tok(*r, -1, row, V);
           }
         }
       };
       e.finished = [&](srv::Stream& st) {
         Req* r = &static_cast<Req&>(st);
         const int pre = (int)r->prompt.size() - r->cached;
-        fprintf(stderr, "nc_server: req %lld: prompt %zu (cached %d) prefill %.2f s = %.1f tok/s, first token %.2f s; %d decode steps %.2f tok/s\n",
+        fprintf(stderr, "nc_server: req %lld: prompt %zu (cached %d) prefill steps %.2f s (%.1f tok/s), first token %.2f s; %d decode steps %.2f tok/s (shared steps)\n",
                 r->id, r->prompt.size(), r->cached, r->t_pf, r->t_pf > 0 ? pre / r->t_pf : 0., r->t_first - r->t_arrive,
                 r->n_dec, r->t_dec > 0 ? r->n_dec / r->t_dec : 0.);
       };
