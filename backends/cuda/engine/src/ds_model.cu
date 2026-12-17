@@ -1012,7 +1012,7 @@ void DsModel::tier_init() {
   tier_host_cap = (size_t)env_int("HOST_SNAP_GB", 0) << 30;
   tier_disk_cap = (size_t)env_int("DISK_SNAP_GB", 200) << 30;
   tier_min = env_int("TIER_MIN", 4096);
-  tier_dir = getenv("DS_SNAP_DIR") ? getenv("DS_SNAP_DIR") : getenv("SNAP_DIR") ? getenv("SNAP_DIR") : "";
+  tier_dir = getenv("DS_SNAP_DIR") ? getenv("DS_SNAP_DIR") : "";
   if (!tier_dir.empty()) {
     mkdir(tier_dir.c_str(), 0700);
     std::vector<std::pair<double, uint64_t>> order;

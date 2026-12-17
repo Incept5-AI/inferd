@@ -156,7 +156,9 @@ MODEL=q4n Q4_DENSE8=1 LM8=1 HC8=1 STATE=bf16 KV8=1 KV_GB=22 MAX_SEQS=64 SNAPSHOT
   starts with it is restored from disk instead of prefilled, also after a restart. `HOST_SNAP_GB` keeps a copy in host
   memory as well (off: unified memory). Entries are signed with the checkpoint, the numerics settings and the engine
   binary, so another model, preset or build never restores them (they stay on disk until removed;
-  `TIER_ANY_BUILD=1` keeps them across engine upgrades). Not with `EP=2`. DeepSeek also accepts `SNAP_DIR`.
+  `TIER_ANY_BUILD=1` keeps them across engine upgrades). Not with `EP=2`. Reads and writes stream through one
+  pinned buffer of `TIER_BUF_MB` (32), flushed and dropped from the page cache chunk by chunk, so the host memory a
+  snapshot needs does not grow with its size.
   **Many agents (0.7.7):** `MAX_SEQS` is how many conversations decode at once, and every conversation needs a snapshot
   slot to resume from, or its next turn re-prefills its whole context. Set `SNAPSHOTS` to at least the number of agents
   plus a few, and size the KV pool for all of their contexts: a page holds 256 positions of every KV-source layer

@@ -20,6 +20,7 @@
 #include "sampler.h"
 #include "safetensors.h"
 #include "step.h"
+#include "tier_io.h"
 #include <nvtx3/nvToolsExt.h>
 
 // NVTX range for nsys timelines (no cost without a profiler attached)
@@ -140,7 +141,7 @@ class Model {
   // DISK_SNAP_GB LRU, default 200; files survive a restart). TIER_MIN (4096): shorter snapshots are not kept. Off unless
   // SNAP_DIR or HOST_SNAP_GB is set. Entries carry a signature of the checkpoint (config + index + shard sizes), the
   // numerics knobs and the binary: a different model, preset or build never restores them (they are left on disk).
-  // Not under EP=2 (refused at start with a log line).
+  // Not under EP=2 (refused at start with a log line). Disk I/O streams through tier_io (bounded host memory).
   struct TierEnt {
     std::vector<int> toks;
     int L = 0, npages = 0;
@@ -162,6 +163,9 @@ class Model {
   void tier_trim();
   std::string tier_path(uint64_t id) const;
   void tier_state(int slot, const std::vector<int>& pages, uint8_t* buf, bool save);
+  size_t tier_walk(int slot, const std::vector<int>& pages, const std::function<void(void*, size_t)>& mv,
+                   const std::function<void(int*)>& hostmv);
+  TierIO tier_io;  // the disk tier's one pinned staging buffer (TIER_BUF_MB)
   int forward(const StepHost& h);
 
  private:

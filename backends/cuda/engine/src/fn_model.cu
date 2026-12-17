@@ -2331,40 +2331,52 @@ std::string Model::tier_path(uint64_t id) const {
   return tier_dir + b;
 }
 
-// Copy a slot's state + pages to (save) or from a host blob, in copy_slot / copy_page's order.
-void Model::tier_state(int slot, const std::vector<int>& pages, uint8_t* buf, bool save) {
+// Walk a slot's state + pages in copy_slot / copy_page's order: mv(device pointer, bytes) for each region; the 16
+// bytes of n-gram tokens go through hostmv. Returns the bytes walked (= tier_slot_bytes + pages x tier_page_bytes).
+size_t Model::tier_walk(int slot, const std::vector<int>& pages, const std::function<void(void*, size_t)>& mv,
+                        const std::function<void(int*)>& hostmv) {
   mtp_flush();
   size_t o = 0;
-  auto mv = [&](void* dev, size_t n) {
-    if (save) CK(cudaMemcpyAsync(buf + o, dev, n, cudaMemcpyDeviceToHost, st));
-    else CK(cudaMemcpyAsync(dev, buf + o, n, cudaMemcpyHostToDevice, st));
-    o += n;
-  };
+  auto m2 = [&](void* p, size_t n) { mv(p, n), o += n; };
   const size_t sb = (size_t)GDN_VH * GDN_DK * GDN_DV * state_esz(), cb = (size_t)3 * GDN_CONV * 2, pb = (size_t)PLE_HIST * HCW;
-  for (auto p : gstate) mv((uint8_t*)p + (size_t)slot * sb, sb);
-  for (auto p : cstate) mv((uint8_t*)p + (size_t)slot * cb, cb);
-  mv(ple_cs + (size_t)slot * pb, pb * 2);
-  if (has_mtp) mv(mtp_prev + (size_t)slot * HCW, HCW * 2);
-  int meta[4];
-  if (save) {
-    meta[0] = h_ple_tok[slot * 2], meta[1] = h_ple_tok[slot * 2 + 1], meta[2] = h_recent[slot * 2], meta[3] = h_recent[slot * 2 + 1];
-    memcpy(buf + o, meta, sizeof meta);
-  } else {
-    memcpy(meta, buf + o, sizeof meta);
-    h_ple_tok[slot * 2] = meta[0], h_ple_tok[slot * 2 + 1] = meta[1], h_recent[slot * 2] = meta[2], h_recent[slot * 2 + 1] = meta[3];
-  }
+  for (auto p : gstate) m2((uint8_t*)p + (size_t)slot * sb, sb);
+  for (auto p : cstate) m2((uint8_t*)p + (size_t)slot * cb, cb);
+  m2(ple_cs + (size_t)slot * pb, pb * 2);
+  if (has_mtp) m2(mtp_prev + (size_t)slot * HCW, HCW * 2);
+  int meta[4] = {h_ple_tok[slot * 2], h_ple_tok[slot * 2 + 1], h_recent[slot * 2], h_recent[slot * 2 + 1]};
+  hostmv(meta);
+  h_ple_tok[slot * 2] = meta[0], h_ple_tok[slot * 2 + 1] = meta[1], h_recent[slot * 2] = meta[2], h_recent[slot * 2 + 1] = meta[3];
   o += sizeof meta;
   const size_t ib = (size_t)PAGE * IDX_D, kb = (size_t)(PAGE / 4) * IDX_D;
   for (int pg : pages)
     for (size_t i = 0; i < kc.size(); i++) {
       const size_t vb = (size_t)ATT_KVH * PAGE * ATT_D * kv_esz_at((int)i);
-      mv((uint8_t*)kc[i] + (size_t)pg * vb, vb);
-      mv((uint8_t*)vc[i] + (size_t)pg * vb, vb);
-      mv(idxk[i] + (size_t)pg * ib, ib * 2);
-      mv(cbk[i] + (size_t)pg * kb, kb * 2);
+      m2((uint8_t*)kc[i] + (size_t)pg * vb, vb);
+      m2((uint8_t*)vc[i] + (size_t)pg * vb, vb);
+      m2(idxk[i] + (size_t)pg * ib, ib * 2);
+      m2(cbk[i] + (size_t)pg * kb, kb * 2);
     }
+  if (o != tier_slot_bytes + pages.size() * tier_page_bytes)
+    DIE("tier: blob layout %zu != %zu", o, tier_slot_bytes + pages.size() * tier_page_bytes);
+  return o;
+}
+
+// host-memory copy (HOST_SNAP_GB only: that tier's size is its cap)
+void Model::tier_state(int slot, const std::vector<int>& pages, uint8_t* buf, bool save) {
+  size_t o = 0;
+  tier_walk(slot, pages,
+            [&](void* dev, size_t n) {
+              if (save) CK(cudaMemcpyAsync(buf + o, dev, n, cudaMemcpyDeviceToHost, st));
+              else CK(cudaMemcpyAsync(dev, buf + o, n, cudaMemcpyHostToDevice, st));
+              o += n;
+            },
+            [&](int* meta) {
+              CK(cudaStreamSynchronize(st));
+              if (save) memcpy(buf + o, meta, 16);
+              else memcpy(meta, buf + o, 16);
+              o += 16;
+            });
   CK(cudaStreamSynchronize(st));
-  if (o != tier_slot_bytes + pages.size() * tier_page_bytes) DIE("tier: blob layout %zu != %zu", o, tier_slot_bytes + pages.size() * tier_page_bytes);
 }
 
 void Model::tier_init(const std::string& model_dir) {
@@ -2421,6 +2433,7 @@ void Model::tier_init(const std::string& model_dir) {
     }
   }
   tier_sig = h;
+  if (!tier_dir.empty()) tier_io.init(st);
   size_t foreign = 0;
   if (!tier_dir.empty()) {
     mkdir(tier_dir.c_str(), 0700);
@@ -2463,10 +2476,10 @@ void Model::tier_init(const std::string& model_dir) {
     for (auto& [t, id] : order) tier[id].used = ++tier_clock;
   }
   fprintf(stderr, "fn: snapshot tier: host %.1f GiB, disk %s (cap %.0f GiB), %zu entries on disk (%.2f GiB), %zu of other "
-                  "builds/configs left alone, min %d, write-through %d, sig %016llx, %.1f MiB per 1k tokens\n",
+                  "builds/configs left alone, min %d, write-through %d, sig %016llx, %.1f MiB per 1k tokens, staging buffer %zu MiB\n",
           tier_host_cap / 1073741824.0, tier_dir.empty() ? "off" : tier_dir.c_str(), tier_disk_cap / 1073741824.0, tier.size(),
           tier_disk_used / 1073741824.0, foreign, tier_min, tier_wt, (unsigned long long)tier_sig,
-          tier_page_bytes * (1000.0 / PAGE) / 1048576.0);
+          tier_page_bytes * (1000.0 / PAGE) / 1048576.0, tier_io.cap >> 20);
 }
 
 void Model::tier_trim() {
@@ -2499,29 +2512,33 @@ void Model::tier_put(uint64_t id, int sslot, const std::vector<int>& pages, cons
   TierEnt e;
   e.L = L, e.npages = (int)pages.size(), e.bytes = tier_slot_bytes + pages.size() * tier_page_bytes, e.used = ++tier_clock;
   e.toks = toks;
-  std::vector<uint8_t> buf(e.bytes);
-  tier_state(sslot, pages, buf.data(), true);
+  if (tier_host_cap) {
+    e.host.resize(e.bytes);
+    tier_state(sslot, pages, e.host.data(), true);
+  }
   const double t1 = fn_now_s();
-  if (!tier_dir.empty()) {
+  if (!tier_dir.empty() && tier_io.buf) {
+    // streamed: device -> TIER_BUF_MB pinned buffer -> file, flushed and dropped from the page cache chunk by chunk
     const std::string path = tier_path(id), tmp = path + ".tmp";
-    FILE* fp = fopen(tmp.c_str(), "wb");
     FnTierHdr hd{};
     memcpy(hd.magic, "FNTIER01", 8);
     hd.L = L, hd.npages = e.npages, hd.ntoks = L, hd.page = PAGE;
     hd.id = id, hd.sig = tier_sig, hd.page_bytes = tier_page_bytes, hd.slot_bytes = tier_slot_bytes, hd.blob_bytes = e.bytes;
-    bool ok = fp && fwrite(&hd, sizeof hd, 1, fp) == 1 && fwrite(toks.data(), 4, L, fp) == (size_t)L &&
-              fwrite(buf.data(), 1, buf.size(), fp) == buf.size() && fflush(fp) == 0 && fdatasync(fileno(fp)) == 0;
-    if (fp) posix_fadvise(fileno(fp), 0, 0, POSIX_FADV_DONTNEED), fclose(fp);
+    bool ok = tier_io.open_write(tmp.c_str(), &hd, sizeof hd);
+    tier_io.host_out(toks.data(), (size_t)L * 4);
+    tier_walk(sslot, pages, [&](void* dev, size_t n) { tier_io.dev_out(dev, n); },
+              [&](int* meta) { tier_io.host_out(meta, 16); });
+    ok = tier_io.close_write() && ok;
     if (ok && rename(tmp.c_str(), path.c_str()) == 0) e.disk = true, tier_disk_used += e.bytes;
     else unlink(tmp.c_str()), fprintf(stderr, "fn: tier: could not write %s\n", path.c_str());
   }
-  if (tier_host_cap) e.host = std::move(buf), tier_host_used += e.bytes;
+  if (!e.host.empty()) tier_host_used += e.bytes;
   if (e.host.empty() && !e.disk) return;
   const size_t bytes = e.bytes;
   tier[id] = std::move(e);
   tier_puts++;
-  fprintf(stderr, "fn: tier put %016llx: %d tokens, %d pages, %.0f MiB, save %.0f ms, disk %.0f ms\n", (unsigned long long)id, L,
-          (int)pages.size(), bytes / 1048576.0, 1e3 * (t1 - t0), 1e3 * (fn_now_s() - t1));
+  fprintf(stderr, "fn: tier put %016llx: %d tokens, %d pages, %.0f MiB, host copy %.0f ms, disk %.0f ms (staged through %zu MiB)\n",
+          (unsigned long long)id, L, (int)pages.size(), bytes / 1048576.0, 1e3 * (t1 - t0), 1e3 * (fn_now_s() - t1), tier_io.cap >> 20);
   tier_trim();
 }
 
@@ -2535,14 +2552,11 @@ bool Model::tier_get(uint64_t id, int slot, const std::vector<int>& pages) {
   if (!e.host.empty()) {
     tier_state(slot, pages, e.host.data(), false);
   } else {
-    std::vector<uint8_t> buf(e.bytes);
-    FILE* fp = fopen(tier_path(id).c_str(), "rb");
-    FnTierHdr hd{};
-    const bool ok = fp && fread(&hd, sizeof hd, 1, fp) == 1 && fseek(fp, (long)hd.ntoks * 4, SEEK_CUR) == 0 &&
-                    fread(buf.data(), 1, buf.size(), fp) == buf.size();
-    if (fp) posix_fadvise(fileno(fp), 0, 0, POSIX_FADV_DONTNEED), fclose(fp);
+    // streamed: file -> TIER_BUF_MB pinned buffer -> device
+    bool ok = tier_io.open_read(tier_path(id).c_str(), (off_t)sizeof(FnTierHdr) + (off_t)e.L * 4);
+    tier_walk(slot, pages, [&](void* dev, size_t n) { tier_io.dev_in(dev, n); }, [&](int* meta) { tier_io.host_in(meta, 16); });
+    ok = tier_io.close_read() && ok;
     if (!ok) DIE("tier: cannot read %s", tier_path(id).c_str());
-    tier_state(slot, pages, buf.data(), false);
     from_disk = true;
     tier_disk_gets++;
   }
