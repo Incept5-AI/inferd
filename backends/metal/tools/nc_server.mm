@@ -31,7 +31,9 @@ struct Req : srv::Stream {
   int n_dec = 0;
   double t_dec = 0;
 };
-struct Slot { long long owner = -1; std::vector<int> toks; double used = 0; };
+// toks: what the slot's live state holds; snap / snapst: the state at the last prompt's end (a follow-up turn whose
+// template re-renders the reply differently from the generated tokens resumes there)
+struct Slot { long long owner = -1; std::vector<int> toks, snap; std::vector<char> snapst; double used = 0; };
 
 int main(int argc, char** argv) {
   knob::init(argc, argv, "nc_server");
@@ -81,19 +83,24 @@ int main(int argc, char** argv) {
       e.admit = [&](srv::Stream& st, const srv::Tok&) {
         Req* r = &static_cast<Req&>(st);
         int best = -1, best_len = 0, lru = -1;
+        bool best_snap = false;
         for (int s = 0; s < nslot; s++) {
           if (slots[s].owner != -1) continue;
           const auto& t = slots[s].toks;
           if (!t.empty() && t.size() < r->prompt.size() && (int)t.size() > best_len &&
-              std::equal(t.begin(), t.end(), r->prompt.begin())) { best = s; best_len = (int)t.size(); }
+              std::equal(t.begin(), t.end(), r->prompt.begin())) { best = s; best_len = (int)t.size(); best_snap = false; }
+          const auto& sn = slots[s].snap;
+          if (!sn.empty() && sn.size() < r->prompt.size() && (int)sn.size() > best_len &&
+              std::equal(sn.begin(), sn.end(), r->prompt.begin())) { best = s; best_len = (int)sn.size(); best_snap = true; }
           if (lru < 0 || slots[s].used < slots[lru].used) lru = s;
         }
         if (best < 0 && lru < 0) return false;
         const int s = best >= 0 ? best : lru;
         slots[s].owner = r->id;
         r->slot = s;
+        if (best >= 0 && best_snap) { m.load_state(s, slots[s].snapst); slots[s].toks = slots[s].snap; }
         if (best >= 0) { r->fed = slots[s].toks; r->cached = best_len; }
-        else { r->fed.clear(); m.zero_slot(s); slots[s].toks.clear(); }
+        else { r->fed.clear(); m.zero_slot(s); slots[s].toks.clear(); slots[s].snap.clear(); }
         return true;
       };
       e.round = [&](std::vector<srv::Stream*>& streams, const srv::Tok& tok) {
@@ -134,6 +141,8 @@ int main(int argc, char** argv) {
           r->fed.insert(r->fed.end(), seqs[j].tok, seqs[j].tok + seqs[j].n);
           r->t_pf += dt;
           if (r->fed.size() == r->prompt.size()) {
+            slots[r->slot].snap = r->fed;  // the snapshot at the prompt's end (before any reply token is fed)
+            m.save_state(r->slot, slots[r->slot].snapst);
             r->decoding = true;
             r->t_first = now();
             tok(*r, -1, row, V);

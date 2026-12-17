@@ -559,6 +559,26 @@ struct Model {
       memset((char*)sst[i].contents + (size_t)s * ssz, 0, ssz);
     }
   }
+  // a slot's recurrent state (GDP conv + delta states) to / from host memory: the prefix snapshot at a prompt's end
+  // (K/V and indexer keys are position-indexed, so the rows before the snapshot stay valid)
+  size_t state_bytes() const { return (size_t)nG * gdp_slot_bytes(); }
+  void save_state(int s, std::vector<char>& out) const {
+    const size_t C = cfg.convC(), cb = 3 * C * 4, sb = (size_t)cfg.gH * cfg.dv * cfg.dk * 4;
+    out.resize(state_bytes());
+    char* o = out.data();
+    for (int i = 0; i < nG; i++) {
+      memcpy(o, (char*)cst[i].contents + (size_t)s * cb, cb); o += cb;
+      memcpy(o, (char*)sst[i].contents + (size_t)s * sb, sb); o += sb;
+    }
+  }
+  void load_state(int s, const std::vector<char>& in) {
+    const size_t C = cfg.convC(), cb = 3 * C * 4, sb = (size_t)cfg.gH * cfg.dv * cfg.dk * 4;
+    const char* o = in.data();
+    for (int i = 0; i < nG; i++) {
+      memcpy((char*)cst[i].contents + (size_t)s * cb, o, cb); o += cb;
+      memcpy((char*)sst[i].contents + (size_t)s * sb, o, sb); o += sb;
+    }
+  }
   void copy_slot(int src, int dst, int n_pos) {  // GDP states and the first n_pos K/V rows
     const size_t C = cfg.convC(), ssz = (size_t)cfg.gH * cfg.dv * cfg.dk * 4, kv = (size_t)max_ctx * cfg.Dh * 2;
     for (int i = 0; i < nG; i++) {
