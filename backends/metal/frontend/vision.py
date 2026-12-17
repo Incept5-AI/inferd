@@ -4,7 +4,7 @@
 #             can tell different images apart; inferd takes these rows' embeddings from `embeds`),
 #   embeds  - bf16 [n_image_tokens, hidden] image features in prompt order,
 #   mrope   - interleaved M-RoPE positions [L, 3] (t, h, w), and rope_delta for the generated tokens.
-import base64, glob, hashlib, importlib, io, json, math, os, re, shutil, tempfile, types, urllib.request
+import base64, collections, glob, hashlib, importlib, io, json, math, os, re, shutil, tempfile, types, urllib.request
 from copy import copy
 
 import mlx.core as mx
@@ -483,6 +483,11 @@ class DeepseekVision:
         self.prep_digest = hashlib.sha256(json.dumps({"vision": raw.get("vision_config"), "vocab": self.vocab,
                                                       "image_token": self.image_token, "type": "deepseek_v41"},
                                                      sort_keys=True).encode()).digest()
+        # packimg (17 Dec): span rows by image identity (LRU, INFERD_VISION_FEATURE_CACHE_MIB), as the Spark front end's
+        # vision_ds.py: a document pack re-sent with every question ran the ViT on every image every time (59 figure
+        # sheets: ~101 s of image prep per question on a Studio M5 Ultra)
+        self.fcache, self.fbytes = collections.OrderedDict(), 0
+        self.fcap = _env_int("INFERD_VISION_FEATURE_CACHE_MIB", 1024) << 20
 
     def prepare(self, messages, tools=None, render=None, **template_kw):
         budget = Budget()
@@ -494,11 +499,18 @@ class DeepseekVision:
             raise ValueError(f"the prompt has {n_ph} image placeholders for {len(images)} images")
         toks, types, spans = self.dp.prepare_vl_inputs(ids, images, self.cfg)
         tokens = np.array(toks, dtype=np.int64)
-        rows = []
+        parts = []
         for k, sp in enumerate(spans):
+            ty = sp.types
+            ident = image_identity(images[k], [1, sp.n_vit_h, sp.n_vit_w], self.prep_digest)
+            tokens[sp.start:sp.start + len(ty)] = image_keys(ident, len(ty), self.vocab)
+            hit = self.fcache.get(ident)
+            if hit is not None:
+                self.fcache.move_to_end(ident)
+                parts.append(hit)
+                continue
             # bf16 patches, as DeepSeek's reference (image_processor.py) and the CUDA front end run the tower
             feats = self.aligner(self.vit(sp.patches.astype(mx.bfloat16), sp.n_vit_h, sp.n_vit_w), sp.n_vit_h, sp.n_vit_w)
-            ty = sp.types
             order, out = 0, []
             for c in ty:
                 if c == self.dp.IMAGE:
@@ -507,12 +519,16 @@ class DeepseekVision:
                     out.append(self.marks[c])
             if order != feats.shape[0]:
                 raise ValueError(f"image {k}: {feats.shape[0]} aligner rows for {order} image slots")
-            rows.append(mx.stack(out).astype(mx.bfloat16))
-            ident = image_identity(images[k], [1, sp.n_vit_h, sp.n_vit_w], self.prep_digest)
-            tokens[sp.start:sp.start + len(ty)] = image_keys(ident, len(ty), self.vocab)
-        emb = mx.concatenate(rows) if rows else mx.zeros((0, self.cfg.hidden_size), mx.bfloat16)
-        mx.eval(emb)
-        return tokens.tolist(), np.array(emb.view(mx.uint16)).astype("<u2").tobytes(), None, 0
+            row = mx.stack(out).astype(mx.bfloat16)
+            mx.eval(row)
+            b = np.array(row.view(mx.uint16)).astype("<u2").tobytes()
+            self.fcache[ident] = b
+            self.fbytes += len(b)
+            parts.append(b)
+        while self.fbytes > self.fcap and len(self.fcache) > len(spans):
+            _, old = self.fcache.popitem(last=False)
+            self.fbytes -= len(old)
+        return tokens.tolist(), b"".join(parts), None, 0
 
 
 def _as_image_parts(messages):
