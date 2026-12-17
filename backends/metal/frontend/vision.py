@@ -954,7 +954,10 @@ class NemoChonkVision:
         if not _tower_keys(model_dir, pre):
             raise ValueError("this checkpoint has no vision tower; images are not supported")
         w = _load_prefixed(model_dir, pre)
-        bf = lambda k: w[k].astype(mx.bfloat16)
+        # f32 by default: the tower's residual activations reach ~3e5 and its bf16 linears then drift (adapter cosine vs the
+        # f32 reference 0.988 bf16 / 0.9995 f32 on an unresized photo; 3.5 vs 6.7 GiB MLX peak). NC_VISION_BF16=1: bf16.
+        self.dt = mx.bfloat16 if os.environ.get("NC_VISION_BF16") == "1" else mx.float32
+        bf = lambda k: w[k].astype(self.dt)
         cw = bf("vision_encoder.patch_conv.weight")  # [D, 3, p, p]
         self.w_patch = cw.reshape(cw.shape[0], -1)
         self.ln_pre = bf("vision_encoder.ln_pre.weight")
@@ -1015,41 +1018,47 @@ class NemoChonkVision:
         p, D, H, hd = self.p, self.D, self.heads, self.hd
         Hp, Wp = ht * self.m, wt * self.m
         x = a.reshape(Hp, p, Wp, p, 3).transpose(0, 2, 4, 1, 3).reshape(Hp * Wp, 3 * p * p)  # rows (y, x), (c, ky, kx)
-        h = mx.array(x).astype(mx.bfloat16) @ self.w_patch.T
-        h = mx.fast.rms_norm(h, self.ln_pre, 1e-5)
+        # the residual stream stays f32 (its activations reach ~3e5: in bf16 the tower drifts to cosine 0.955 against
+        # the f32 reference on a photo, 0.9995 with an f32 stream); linears in the tower's dtype
+        h = (mx.array(x).astype(self.dt) @ self.w_patch.T).astype(mx.float32)
+        self.taps = {"patch_embeds": h}
+        f32 = lambda w_: w_.astype(mx.float32)
+        h = mx.fast.rms_norm(h, f32(self.ln_pre), 1e-5)
         yy, xx = np.meshgrid(np.arange(Hp), np.arange(Wp), indexing="ij")
         ang = np.concatenate([yy.reshape(-1, 1) * self.f_row, xx.reshape(-1, 1) * self.f_col], 1).astype(np.float32)  # [N, 64]
         cos, sin = mx.array(np.cos(ang))[:, None, :], mx.array(np.sin(ang))[:, None, :]
         N = h.shape[0]
 
-        def rope(t):  # [N, H, hd] bf16, interleaved pairs, rotated in f32 (vLLM's complex path), bf16 out
+        def rope(t):  # [N, H, hd], interleaved pairs, rotated in f32 (vLLM's complex path)
             t = t.astype(mx.float32).reshape(N, H, hd // 2, 2)
             re, im = t[..., 0], t[..., 1]
-            return mx.stack([re * cos - im * sin, re * sin + im * cos], -1).reshape(N, H, hd).astype(mx.bfloat16)
+            return mx.stack([re * cos - im * sin, re * sin + im * cos], -1).reshape(N, H, hd).astype(self.dt)
 
         for L in self.layers:
-            n = mx.fast.rms_norm(h, L["an"], 1e-5)
+            n = mx.fast.rms_norm(h, f32(L["an"]), 1e-5).astype(self.dt)
             qkv = n @ L["qkv"].T
             q, k, v = (qkv[:, i * D:(i + 1) * D].reshape(N, H, hd) for i in range(3))
             q, k = rope(q), rope(k)
             q, k, v = (t.transpose(1, 0, 2)[None] for t in (q, k, v))
             o = mx.fast.scaled_dot_product_attention(q, k, v, scale=hd ** -0.5)
-            h = h + o[0].transpose(1, 0, 2).reshape(N, D) @ L["wo"].T
-            n = mx.fast.rms_norm(h, L["fn"], 1e-5)
+            h = h + (o[0].transpose(1, 0, 2).reshape(N, D) @ L["wo"].T).astype(mx.float32)
+            n = mx.fast.rms_norm(h, f32(L["fn"]), 1e-5).astype(self.dt)
             gu = n @ L["w13"].T
             g, u = gu[:, :L["w2"].shape[1]], gu[:, L["w2"].shape[1]:]
-            h = h + (nn_silu(g) * u) @ L["w2"].T
+            h = h + ((nn_silu(g) * u) @ L["w2"].T).astype(mx.float32)
             mx.eval(h)
-        h = mx.fast.rms_norm(h, self.pre_norm, 1e-5)
+        self.taps["enc_out"] = h
+        h = mx.fast.rms_norm(h, f32(self.pre_norm), 1e-5).astype(self.dt)
         m = self.m
         h = h.reshape(ht, m, wt, m, D).transpose(0, 2, 4, 1, 3).reshape(ht * wt, D * m * m)  # channel-major (F.unfold)
         h = h @ self.merge_w.T
+        self.taps["merged"] = h
         z = (h @ self.w_in.T).astype(mx.float32)
         if self.gelu_tanh:
             z = 0.5 * z * (1.0 + mx.tanh(0.7978845608028654 * (z + 0.044715 * z * z * z)))
         else:
             z = z * 0.5 * (1.0 + mx.erf(z * 0.7071067811865476))
-        out = z.astype(mx.bfloat16) @ self.w_out.T
+        out = z.astype(self.dt) @ self.w_out.T
         mx.eval(out)
         mx.clear_cache()
         return out, (wt, ht)
