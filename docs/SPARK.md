@@ -150,6 +150,13 @@ MODEL=q4n Q4_DENSE8=1 LM8=1 HC8=1 STATE=bf16 KV8=1 KV_GB=22 MAX_SEQS=64 SNAPSHOT
   same with or without drafts. `DS_SNAP_DIR=<dir>` keeps prompt snapshots (packs, long system prompts) on disk, so they
   survive a restart (`DISK_SNAP_GB` caps it); `engine/tools/ds_memguard.sh` stops the servers on a box whose free
   memory falls below `FLOOR_GIB` (8) instead of letting it hang.
+  **Prompt snapshots on disk for Flash-Next and Qwen4-35B-A3B (unreleased):** `SNAP_DIR=<dir>` gives these models the
+  same tier: a snapshot of at least `TIER_MIN` tokens (4096) is written to `<dir>` when it is taken (`TIER_WT=0`: only
+  when it is evicted from the GPU), the oldest entries go first above `DISK_SNAP_GB` (200), and a later prompt that
+  starts with it is restored from disk instead of prefilled, also after a restart. `HOST_SNAP_GB` keeps a copy in host
+  memory as well (off: unified memory). Entries are signed with the checkpoint, the numerics settings and the engine
+  binary, so another model, preset or build never restores them (they stay on disk until removed;
+  `TIER_ANY_BUILD=1` keeps them across engine upgrades). Not with `EP=2`. DeepSeek also accepts `SNAP_DIR`.
   **Many agents (0.7.7):** `MAX_SEQS` is how many conversations decode at once, and every conversation needs a snapshot
   slot to resume from, or its next turn re-prefills its whole context. Set `SNAPSHOTS` to at least the number of agents
   plus a few, and size the KV pool for all of their contexts: a page holds 256 positions of every KV-source layer

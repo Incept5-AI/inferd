@@ -13,6 +13,12 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 
 ## [Unreleased]
 
+### Added
+- Spark, Flash-Next and Qwen4-35B-A3B: **prompt snapshots on disk** (`SNAP_DIR`, `DISK_SNAP_GB`, `HOST_SNAP_GB`,
+  `TIER_MIN`, `TIER_WT`), DeepSeek's snapshot tier for the FN engine: a knowledge pack or long system prompt survives
+  eviction and restarts and is restored instead of prefilled. Off unless `SNAP_DIR` or `HOST_SNAP_GB` is set (replies
+  unchanged). DeepSeek accepts `SNAP_DIR` as well as `DS_SNAP_DIR`.
+
 ## [0.7.8] - 2026-12-16
 
 DeepSeek V4.1 Flash 1214 on a 256 GB Mac Studio, faster DeepSeek on the Mac from 4 to 64 agents, and Qwen4-35B-A3B

@@ -682,7 +682,7 @@ class Scheduler {
       fprintf(stderr, "evict: len %zu end %d superseded %d age %.0f s, hits %ld; free pages %zu, sslots %zu, %zu snaps%s\n", victim->toks.size(),
               victim->is_end, victim->superseded, now() - victim->used, victim->hits, free_pages.size(), free_sslots.size(), snaps.size(),
               held.empty() ? "" : held.count(&*victim) ? " [held]" : " [hold]");
-#ifdef DS
+#if defined(DS) || defined(FN)
     tier_spill(*victim);
 #endif
     for (int p : victim->pages) unref_page(p);
@@ -714,8 +714,8 @@ class Scheduler {
     }
   }
 
-#ifdef DS
-  // DS snapshot tier (DsModel::tier_put; the development notes, 30 Nov): an evicted snapshot of at least TIER_MIN tokens is saved
+#if defined(DS) || defined(FN)
+  // DS snapshot tier (and FN's since fn-tier, 17 Dec: Model::tier_put in fn_model.cu) (DsModel::tier_put; the development notes, 30 Nov): an evicted snapshot of at least TIER_MIN tokens is saved
   // to host memory / disk before its pages go; with a disk tier, long snapshots are also written through when taken,
   // so a pack survives a restart. Superseded turn snapshots are not kept (their conversation moved on).
   void tier_spill(const Snapshot& sn) {
@@ -755,7 +755,7 @@ class Scheduler {
     }
     m.copy_slot(r->slot, sn.sslot);
     if (dr) dr->copy_slot(r->slot, sn.sslot);
-#ifdef DS
+#if defined(DS) || defined(FN)
     if (!m.tier_dir.empty() && m.tier_wt && L >= m.tier_min) m.tier_put(sn.hash, sn.sslot, sn.pages, sn.toks);  // write-through
 #endif
     sn.used = now();
@@ -847,7 +847,7 @@ class Scheduler {
       uint64_t tier_id = 0;  // DS: a longer prefix found in the snapshot tier (host / disk) than on the GPU
       int tier_L = 0;
       bool any_tier = false;
-#ifdef DS
+#if defined(DS) || defined(FN)
       any_tier = !m.tier.empty();
 #endif
       if (!snaps.empty() || any_tier) {
@@ -860,7 +860,7 @@ class Scheduler {
               std::equal(sn.toks.begin(), sn.toks.end(), r->prompt.begin()))
             best = &sn;
         }
-#ifdef DS
+#if defined(DS) || defined(FN)
         const int gL = best ? (int)best->toks.size() : 0;
         for (auto& [id, e] : m.tier)
           if (e.L > std::max(gL, tier_L) && e.L < P && H[e.L] == id && (int)e.toks.size() == e.L &&
@@ -896,7 +896,7 @@ class Scheduler {
         if (best->is_end) r->snap_at.clear();  // only a short tail to compute: a header snapshot would cost another agent's slot
         cache_hits++;
         cached_tokens += L;
-#ifdef DS
+#if defined(DS) || defined(FN)
       } else if (tier_L) {
         m.tier_get(tier_id, r->slot, std::vector<int>(r->pages.begin(), r->pages.begin() + cdiv(tier_L, PAGE)));
         r->src_len = tier_L, r->src_hash = tier_id;

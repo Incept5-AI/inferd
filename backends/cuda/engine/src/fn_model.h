@@ -133,6 +133,35 @@ class Model {
   void copy_page(int src, int dst);
   void enable_capture(const std::vector<int>&) {}
   void reset_slot(int slot);
+  // Snapshot tier (fn-tier, 17 Dec 2026; DeepSeek's DsModel tier ported): a snapshot's state (its pages' K/V + index /
+  // block keys of every attention layer incl. the MTP layer, and the slot state copy_slot moves: GDN state, conv state,
+  // PLE history, MTP hidden, the n-gram tokens) saved off the GPU, keyed by the scheduler's prefix hash, and restored
+  // into a live slot's fresh pages on a hit. Host: HOST_SNAP_GB (LRU). Disk: SNAP_DIR (write-through unless TIER_WT=0,
+  // DISK_SNAP_GB LRU, default 200; files survive a restart). TIER_MIN (4096): shorter snapshots are not kept. Off unless
+  // SNAP_DIR or HOST_SNAP_GB is set. Entries carry a signature of the checkpoint (config + index + shard sizes), the
+  // numerics knobs and the binary: a different model, preset or build never restores them (they are left on disk).
+  // Not under EP=2 (refused at start with a log line).
+  struct TierEnt {
+    std::vector<int> toks;
+    int L = 0, npages = 0;
+    long used = 0;
+    std::vector<uint8_t> host;
+    bool disk = false;
+    size_t bytes = 0;
+  };
+  std::map<uint64_t, TierEnt> tier;
+  size_t tier_host_cap = 0, tier_disk_cap = 0, tier_host_used = 0, tier_disk_used = 0, tier_page_bytes = 0, tier_slot_bytes = 0;
+  int tier_min = 4096, tier_wt = 1;
+  long tier_clock = 0, tier_puts = 0, tier_gets = 0, tier_disk_gets = 0;
+  uint64_t tier_sig = 0;
+  std::string tier_dir;
+  bool tier_on() const { return tier_host_cap > 0 || !tier_dir.empty(); }
+  void tier_init(const std::string& model_dir);
+  void tier_put(uint64_t id, int sslot, const std::vector<int>& pages, const std::vector<int>& toks);
+  bool tier_get(uint64_t id, int slot, const std::vector<int>& pages);
+  void tier_trim();
+  std::string tier_path(uint64_t id) const;
+  void tier_state(int slot, const std::vector<int>& pages, uint8_t* buf, bool save);
   int forward(const StepHost& h);
 
  private:
