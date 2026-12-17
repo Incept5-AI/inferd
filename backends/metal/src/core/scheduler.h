@@ -256,7 +256,10 @@ struct Scheduler {
     lproc::State pst;                          // processed requests: the history penalties / bad_words read
     std::vector<spec::CtxRow> pend;            // last step's committed rows, to enter into the drafter context
     std::mt19937_64 rng;
-    std::vector<int> ext_idx;  // per prompt position: image feature row, or -1 (empty for text-only prompts)
+    std::vector<int> ext_idx;  // per prompt position: image feature row, or -1 (empty for text-only prompts); -2: omitted (embeds_skip)
+    // Lazy image rows: the trie node this sequence resumed from, pinned (chain + snapshot) while the sequence lives, so
+    // a preemption can never lose the prefix that holds its omitted rows (it re-admits from the same node). -1: none.
+    int lazy_pin = -1;
     bool mtp_fold = false;     // MTP: the last step left this sequence's d1 / pass-0 state on the GPU (MtpDrafter::fold)
     CopyIndex copy;            // COPY_DRAFT: n-gram index of tokens (src/core/copydraft.h)
     std::vector<int> cdraft;   // COPY_DRAFT: this step's copy chain (verified instead of the MTP drafts), or empty
@@ -1047,10 +1050,15 @@ struct Scheduler {
   }
   bool idle() const { return waiting.empty() && running.empty(); }
 
+  void lazy_unpin(Seq& s) {
+    if (s.lazy_pin >= 0 && cache.nodes.count(s.lazy_pin)) pin_chain(s.lazy_pin, -1);
+    s.lazy_pin = -1;
+  }
   void cancel(uint64_t id) {
     drain();  // a running sequence's slot and blocks may be in use by the step in flight
     for (auto it = waiting.begin(); it != waiting.end(); ++it)
       if (it->req.id == id) {
+        lazy_unpin(*it);  // a preempted lazy sequence waiting to resume
         emit(Event{id, {}, true, "cancelled", (int)it->req.prompt.size(), 0, 0});
         waiting.erase(it);
         return;
@@ -2015,6 +2023,10 @@ struct Scheduler {
         if (cache.nodes[best_node].snapshot >= 0) restores.push_back({cache.nodes[best_node].snapshot, s.slot});
         s.computed = s.cached = best_depth * KV_BLOCK;
         if (s.resumed) s.cached = was_cached;  // report the first admission's hit, not the resume's
+        if (s.req.embeds_skip > 0 && s.lazy_pin < 0) {  // its omitted image rows live in this prefix: keep it
+          pin_chain(best_node, 1);
+          s.lazy_pin = best_node;
+        }
         if (!s.req.session.empty()) mark_session(s, best_node, best_depth);  // until its own turn snapshots deeper
       } else {
         zeros.push_back(s.slot);
@@ -2428,6 +2440,7 @@ struct Scheduler {
   static std::string step_error(const std::string& err) { return "error: GPU step failed: " + err.substr(0, 300); }
   void finish(size_t i, const std::string& reason) {
     Seq& s = running[i];
+    lazy_unpin(s);
     cap_release(s);  // SNAP_CAPTURE: an unresolved reservation (a failed step) goes back
     if (s.req.prefill_only && reason == "stop") ctx_finish(s, -1);  // a context save: register / pin, then its event
     else {  // "spec": whether the request was admitted to speculative decoding (sampling contract, R03)
