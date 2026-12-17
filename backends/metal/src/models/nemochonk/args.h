@@ -1,0 +1,26 @@
+// Argument structs shared by kernels/model/nemochonk.metal and src/models/nemochonk/model.h (Mistral NemoChonk,
+// lane nemochonk, 17 Dec 2026). Plain structs of int/float only: the same layout in Metal and C++.
+#pragma once
+
+struct NcMv { int M, N, K, lda, ldc; };  // bf16 GEMV: C[m][n] = sum_k A[m][k] W[n][k]
+// Wide residual (3 streams, f32 [T][3][D]): read = sum_s rw[s] S[s], then RMS norm x w -> bf16 [T][D]
+struct NcRead { int T, D; float eps, r0, r1, r2; };
+// write: S[s] = S[s] ret[s] + wr[s] (U0 + U1), U0 / U1 bf16 [T][D] (n_upd 1 or 2)
+struct NcWrite { int T, D, n_upd; float w0, w1, w2, k0, k1, k2; };
+struct NcEmbed { int T, D; };
+// GDP short conv over C channels: in bf16 rows (stride ld), state f32 [3][C] (oldest first), out f32 [T][C]
+struct NcConv { int T, C, ld; };
+// GDP gates and norms: H heads, dk 128, dv 64, NH Householder steps. Gate logits at column goff of the projection
+// rows (stride ld): beta [H][NH] at boff, decay [H] at doff, output gate [H dv] at zoff.
+struct NcGdp { int T, H, dk, dv, NH, ld, boff, doff, zoff; float scale, eps; };
+// Dense causal attention, one sequence: q rows [T][H][Dh] (stride ldq), cache [pos][Dh] bf16 (1 KV head)
+struct NcAttn { int T, H, Dh, pos0, ldq; float scale; };
+struct NcKv { int T, Dh, pos0, ld, koff, voff; };
+struct NcAct { int n, ld, cols; float clamp; };
+struct NcRoute { int T, E, K; float scale; };
+struct NcComb { int T, L, K; float eps; };
+// DSA lightning indexer (contexts past topk keys): LayerNorm with bias; per-key scores sum_h w_h relu(q_h . k);
+// per-row top-k key list (ascending key order) for the sparse attention.
+struct NcLn { int T, D, ld; float eps; };
+struct NcIx { int T, pos0, ldq, ldk, ctx; float wscale; };
+struct NcSel { int T, pos0, topk, ctx; };

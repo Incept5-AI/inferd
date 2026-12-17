@@ -1,0 +1,552 @@
+// Mistral NemoChonk (Mistral 5 Nano: mistralai/NemoChonk-Nano-95B-A7B-Preview, Mistral consolidated format) in
+// inferd: the model (lane nemochonk, 17 Dec 2026). Text only, correctness first: simple fp32 kernels
+// (kernels/model/nemochonk.metal), MLX's NAX bf16 GEMM for the bf16 linears of steps over 8 rows, MLX's mxfp4
+// gathered GEMV for the routed experts (the checkpoint's own MXFP4 bytes and E8M0 scales, read natively).
+//
+// References: vLLM PR #75326 (vllm/models/mistral/mistral_large5/nvidia, Mistral's own implementation) and llama.cpp
+// PR #35028 (src/models/nemochonk.cpp). Exact by default: the checkpoint's bf16 weights (the "FP8" linears are stored
+// as bf16 with 1x32 block scales; the reference serving path re-quantises them and their activations to FP8 /
+// MXFP8, which we do not), fp32 residual streams, GDP states, convolutions, router and softmax.
+//
+// Architecture (params.json): 72 pattern characters ("M-M-M*EMEM...") = 40 blocks, each a mixer (M = GDP, * = sparse
+// MQA attention) plus an optional FFN (- = dense, E = latent MoE); checkpoint tensors keep the character index.
+//   Wide residual: 3 f32 streams; a read = RMSnorm(sum_s sigmoid(r_s) S_s) x w; a write S_s = S_s (1 - 0.1
+//   sigmoid(-k_s)) + 2 sigmoid(w_s) u. Embedding repeated into the 3 streams; the head reads with its own readout.
+//   GDP: gated delta rule with NH = 3 Householder steps per token (decay on the first, q read after the last), 24
+//   heads, dk 128, dv 64, short conv 4 + SiLU over q|k|v, L2-normed q / k, then a Mamba2 gated RMS norm per head.
+//   Attention: 16 query heads, 1 KV head x 256, NoPE, scale 1/16. DSA top-2048: dense attention up to 2,048 keys
+//   (identical to sparse there); past that the lightning indexer (LayerNorm'd q 4 x 128, LayerNorm'd k 128, score
+//   sum_h w_h relu(q_h . k) with w = weights_proj x 1/sqrt(128 x 4)) picks each row's top-2048 keys. The reference
+//   serves the indexer and the KV cache in FP8; we keep them f32 / bf16.
+//   MoE: router (fp32) on a "shortcut" read taken at block start, sigmoid scores, top-10 by score + bias, weights
+//   renormalised x 3.16; latent 3072 -> 768, 512 MXFP4 experts 768 -> 4096 -> 768 (tanh-clamped relu^2, clamp 16),
+//   RMS norm of the latent sum, 768 -> 3072; shared expert (3072 -> 4096 -> 3072) on the post-mixer FFN read; one
+//   write of routed + shared.
+// Caches: per slot, per GDP layer a conv state [3][16896] f32 and a state [24][64][128] f32; per attention layer K
+// and V [max_ctx][256] bf16. A step runs ONE sequence (slot) of T rows (prefill chunk or decode).
+#pragma once
+#include <cmath>
+#include <cstdio>
+#include <fcntl.h>
+#include <fstream>
+#include <map>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <unistd.h>
+#include <vector>
+#include "../../backend/metal/gpu.h"
+#include "../../core/json.h"
+#include "../../ops/linear.h"  // MlxGemmParams
+#include "args.h"
+
+namespace nc {
+
+inline float bf2f(uint16_t h) { uint32_t u = (uint32_t)h << 16; float f; memcpy(&f, &u, 4); return f; }
+inline float sigm(float x) { return 1.f / (1.f + std::exp(-x)); }
+
+// Mistral consolidated safetensors: consolidated.safetensors.index.json + shards (or one consolidated.safetensors).
+struct Tensors {
+  struct T { std::string file, dtype; std::vector<int64_t> shape; size_t off = 0, nbytes = 0; };
+  std::map<std::string, T> t;
+  std::map<std::string, int> fds;
+  std::string dir;
+  explicit Tensors(const std::string& d) : dir(d) {
+    std::vector<std::string> files;
+    std::ifstream ix(d + "/consolidated.safetensors.index.json");
+    if (ix) {
+      std::stringstream ss; ss << ix.rdbuf();
+      json::Value v = json::parse(ss.str());
+      std::map<std::string, int> seen;
+      for (auto& [k, f] : v["weight_map"].o) if (!seen[f.s]++) files.push_back(f.s);
+    } else files.push_back("consolidated.safetensors");
+    for (auto& f : files) {
+      const int fd = open((d + "/" + f).c_str(), O_RDONLY);
+      if (fd < 0) { fprintf(stderr, "nemochonk: cannot open %s/%s\n", d.c_str(), f.c_str()); exit(1); }
+      fds[f] = fd;
+      uint64_t n = 0;
+      if (pread(fd, &n, 8, 0) != 8) { fprintf(stderr, "nemochonk: short read %s\n", f.c_str()); exit(1); }
+      std::string h(n, '\0');
+      if (pread(fd, h.data(), n, 8) != (ssize_t)n) { fprintf(stderr, "nemochonk: short header %s\n", f.c_str()); exit(1); }
+      json::Value hv = json::parse(h);
+      for (auto& [k, e] : hv.o) {
+        if (k == "__metadata__") continue;
+        T x;
+        x.file = f;
+        x.dtype = e["dtype"].s;
+        for (auto& s : e["shape"].a) x.shape.push_back((int64_t)s.n);
+        x.off = 8 + n + (size_t)e["data_offsets"][0].n;
+        x.nbytes = (size_t)e["data_offsets"][1].n - (size_t)e["data_offsets"][0].n;
+        t[k] = x;
+      }
+    }
+  }
+  const T& info(const std::string& k) const {
+    auto it = t.find(k);
+    if (it == t.end()) { fprintf(stderr, "nemochonk: missing tensor %s\n", k.c_str()); exit(1); }
+    return it->second;
+  }
+  bool has(const std::string& k) const { return t.count(k) > 0; }
+  void read(const std::string& k, void* dst) const {
+    const T& x = info(k);
+    const int fd = fds.at(x.file);
+    size_t done = 0;
+    while (done < x.nbytes) {
+      const ssize_t r = pread(fd, (char*)dst + done, std::min<size_t>(x.nbytes - done, 1 << 30), x.off + done);
+      if (r <= 0) { fprintf(stderr, "nemochonk: read failed %s\n", k.c_str()); exit(1); }
+      done += r;
+    }
+  }
+  std::vector<float> f32(const std::string& k) const {
+    const T& x = info(k);
+    std::vector<float> v;
+    if (x.dtype == "F32") { v.resize(x.nbytes / 4); read(k, v.data()); }
+    else if (x.dtype == "BF16") {
+      std::vector<uint16_t> h(x.nbytes / 2);
+      read(k, h.data());
+      v.resize(h.size());
+      for (size_t i = 0; i < h.size(); i++) v[i] = bf2f(h[i]);
+    } else { fprintf(stderr, "nemochonk: %s: dtype %s\n", k.c_str(), x.dtype.c_str()); exit(1); }
+    return v;
+  }
+};
+
+struct Config {
+  int D = 3072, L = 72, H = 16, Dh = 256, V = 262144, Fd = 12288;
+  int gH = 24, dk = 128, dv = 64, NH = 3, conv = 4;
+  int E = 512, K = 10, Fe = 4096, Lat = 768;
+  float eps = 1e-5f, clamp = 16.f, rscale = 3.16f, max_forget = 0.1f;
+  int topk = 2048;
+  std::string pattern;
+  struct Block { char mixer, ffn; int mi, fi; };  // ffn 0: none; mi / fi = checkpoint layer index
+  std::vector<Block> blocks;
+  explicit Config(const json::Value& p) {
+    auto gi = [&](const json::Value& o, const char* k, int& v) { if (o.has(k)) v = (int)o[k].n; };
+    auto gf = [&](const json::Value& o, const char* k, float& v) { if (o.has(k)) v = (float)o[k].n; };
+    gi(p, "dim", D); gi(p, "n_layers", L); gi(p, "n_heads", H); gi(p, "head_dim", Dh); gi(p, "vocab_size", V);
+    gi(p, "hidden_dim", Fd); gf(p, "norm_eps", eps); gf(p, "squared_relu_tanh_clamp_scale", clamp);
+    const auto& g = p["gdp"];
+    gi(g, "n_qk_heads", gH); gi(g, "qk_head_dim", dk); gi(g, "v_head_dim", dv); gi(g, "num_householder", NH);
+    gi(g, "conv_kernel_size", conv);
+    const auto& m = p["moe"];
+    gi(m, "num_experts", E); gi(m, "num_experts_per_tok", K); gi(m, "expert_hidden_dim", Fe);
+    gi(m, "expert_latent_dim", Lat); gf(m, "routed_scale", rscale);
+    gi(p["dsa"], "topk", topk);
+    gf(p["residual"]["wide_residual"]["retention"], "max_forget", max_forget);
+    pattern = p["pattern"].s.empty() ? p["hybrid_layer_pattern"].s : p["pattern"].s;
+    auto bad = [&](const char* w) { fprintf(stderr, "nemochonk: unsupported config: %s\n", w); exit(1); };
+    if ((int)pattern.size() != L) bad("pattern length != n_layers");
+    for (int i = 0; i < L;) {
+      Block b{pattern[i], 0, i, -1};
+      if (b.mixer != 'M' && b.mixer != '*') bad("pattern: a block must start with M or *");
+      // the checkpoint keeps a dense FFN under its own character's index, a MoE FFN under the mixer's (the E
+      // characters have no tensors)
+      if (i + 1 < L && (pattern[i + 1] == '-' || pattern[i + 1] == 'E')) { b.ffn = pattern[i + 1]; b.fi = b.ffn == 'E' ? i : i + 1; i += 2; }
+      else i += 1;
+      blocks.push_back(b);
+    }
+    if (dk != 128 || dv != 64 || NH != 3 || conv != 4 || Dh != 256 || p["n_kv_heads"].n != 1 || K > 16 || E != 512)
+      bad("shape (dk 128, dv 64, 3 Householder steps, conv 4, Dh 256, 1 KV head, top-k <= 16, 512 experts)");
+    if (m["renorm_strategy"].s != "NORMALIZED_SIGMOID" || m["router_bias_space"].s != "score") bad("routing");
+    if (p["nope"].s != "nope") bad("RoPE");
+    if (p["gdp"]["decay"]["lower_bound"].type != json::Value::Null) bad("decay lower bound");
+    if (p["ffn_type"].s != "squared_relu") bad("ffn_type");
+  }
+  int convC() const { return gH * dk + gH * NH * dk + gH * NH * dv; }  // 16896
+  int gdpN() const { return convC() + gH * dv + gH * NH + gH; }        // + output gate, beta, decay = 18528
+};
+
+struct Model {
+  Gpu& g;
+  Config cfg;
+  int max_tokens, n_slots, max_ctx, max_out;
+
+  struct Conn { float r[3], w[3], k[3]; };  // read sigmoid, 2 sigmoid(write), retention
+  struct Layer {
+    Config::Block b;
+    Conn ac, fc;  // mixer / ffn connections
+    float sr[3];  // shortcut read
+    id<MTLBuffer> anorm, fnorm, snorm;
+    id<MTLBuffer> Wp, Wo;  // GDP: [q k v gate beta decay] x D, o: D x 1536; attention: [q k v] x D, o: D x 4096
+    int np = 0, no_k = 0;
+    id<MTLBuffer> convw, alog, dtb, onorm;  // GDP
+    id<MTLBuffer> W1, W2;                   // dense FFN or shared expert
+    int f1 = 0;
+    id<MTLBuffer> gate, rbias, down, up, lnorm;  // MoE
+    id<MTLBuffer> e1w, e1s, e2w, e2s;            // experts [E][N][K/2] u8, [E][N][K/32] u8
+    int gidx = -1, aidx = -1;                    // index among GDP / attention layers
+    id<MTLBuffer> ixqn_w, ixqn_b, ixq, ixkw, ixkn_w, ixkn_b;  // DSA indexer: q LayerNorm, wq_b, [wk; weights_proj], k LayerNorm
+  };
+  bool dsa = false;  // max_ctx > topk: the indexer runs (its key cache is written on every step)
+  std::vector<id<MTLBuffer>> ixk;  // per attention layer: [slot][max_ctx][128] f32
+  id<MTLBuffer> ixln, ixqo, ixkwo, ixsc, ixidx, ixcnt;
+  std::vector<Layer> Ls;
+  id<MTLBuffer> embed, head, fnorm_w;
+  float fr[3];
+  int nG = 0, nA = 0;
+  // caches
+  std::vector<id<MTLBuffer>> cst, sst;  // per GDP layer: [slot][3][C] f32, [slot][24][64][128] f32
+  std::vector<id<MTLBuffer>> kc, vc;    // per attention layer: [slot][max_ctx][256] bf16
+  // scratch
+  id<MTLBuffer> S, xn, sc, fn, P, CV, Qn, Kn, Bt, G, O, go, ao, u0, u1, ffh, rl, idx, wt, lat, eh, ye, lat2, lhs, iota,
+      fin, logits, toks, dummy;
+  size_t weight_bytes = 0;
+
+  id<MTLBuffer> bufb(size_t n) { return g.alloc(std::max<size_t>(n, 16)); }
+  id<MTLBuffer> load(const Tensors& ts, const std::vector<std::string>& names, size_t* rows_out = nullptr) {
+    size_t bytes = 0, rows = 0;
+    for (auto& n : names) { bytes += ts.info(n).nbytes; rows += ts.info(n).shape[0]; }
+    id<MTLBuffer> b = bufb(bytes);
+    size_t off = 0;
+    for (auto& n : names) { ts.read(n, (char*)b.contents + off); off += ts.info(n).nbytes; }
+    weight_bytes += bytes;
+    if (rows_out) *rows_out = rows;
+    return b;
+  }
+  id<MTLBuffer> loadf(const Tensors& ts, const std::string& n) {
+    auto v = ts.f32(n);
+    id<MTLBuffer> b = bufb(v.size() * 4);
+    memcpy(b.contents, v.data(), v.size() * 4);
+    weight_bytes += v.size() * 4;
+    return b;
+  }
+  Conn conn(const Tensors& ts, const std::string& p, bool write) {
+    Conn c{};
+    auto r = ts.f32(p + ".reader.read_logit");
+    for (int s = 0; s < 3; s++) c.r[s] = sigm(r[s]);
+    if (write) {
+      auto w = ts.f32(p + ".writer.write_logit");
+      auto k = ts.f32(p + ".writer.discount.retention_logit");
+      for (int s = 0; s < 3; s++) { c.w[s] = 2.f * sigm(w[s]); c.k[s] = 1.f - cfg.max_forget * sigm(-k[s]); }
+    }
+    return c;
+  }
+
+  Model(Gpu& g, const std::string& dir, const json::Value& params, int max_tokens, int n_slots, int max_ctx, int max_out)
+      : g(g), cfg(params), max_tokens(max_tokens), n_slots(n_slots), max_ctx((max_ctx + 31) / 32 * 32), max_out(max_out) {
+    Tensors ts(dir);
+    load_all(ts);
+    alloc_caches();
+    alloc_scratch();
+  }
+
+  void load_all(const Tensors& ts) {
+    const int D = cfg.D;
+    embed = load(ts, {"tok_embeddings.weight"});
+    head = load(ts, {"output.weight"});
+    fnorm_w = load(ts, {"norm.weight"});
+    { auto r = ts.f32("wide_residual_readout.read_logit"); for (int s = 0; s < 3; s++) fr[s] = sigm(r[s]); }
+    // experts are the bulk (28 layers x 1.7 GB): read layers on a few threads
+    Ls.resize(cfg.blocks.size());
+    for (size_t bi = 0; bi < cfg.blocks.size(); bi++) {
+      Layer& y = Ls[bi];
+      y.b = cfg.blocks[bi];
+      const std::string M = "layers." + std::to_string(y.b.mi) + ".";
+      y.ac = conn(ts, M + "attention_connection", true);
+      y.anorm = load(ts, {M + "attention_norm.weight"});
+      if (y.b.mixer == 'M') {
+        y.gidx = nG++;
+        size_t r = 0;
+        y.Wp = load(ts, {M + "attention.wq.weight", M + "attention.wk.weight", M + "attention.wv.weight",
+                         M + "attention.wo_gate.weight", M + "attention.w_beta.weight", M + "attention.w_decay.weight"}, &r);
+        if ((int)r != cfg.gdpN()) { fprintf(stderr, "nemochonk: GDP projection rows %zu != %d\n", r, cfg.gdpN()); exit(1); }
+        y.np = (int)r;
+        y.Wo = load(ts, {M + "attention.wo.weight"});
+        y.no_k = cfg.gH * cfg.dv;
+        std::vector<float> cw;
+        for (const char* p : {"q", "k", "v"}) { auto v = ts.f32(M + "attention." + p + "_conv1d.weight"); cw.insert(cw.end(), v.begin(), v.end()); }
+        if ((int)cw.size() != cfg.convC() * 4) { fprintf(stderr, "nemochonk: conv taps %zu\n", cw.size()); exit(1); }
+        y.convw = bufb(cw.size() * 4);
+        memcpy(y.convw.contents, cw.data(), cw.size() * 4);
+        y.alog = loadf(ts, M + "attention.decay.A_log");
+        y.dtb = loadf(ts, M + "attention.decay.dt_bias");
+        y.onorm = load(ts, {M + "attention.o_norm.weight"});
+      } else {
+        y.aidx = nA++;
+        size_t r = 0;
+        y.Wp = load(ts, {M + "attention.wq.weight", M + "attention.wk.weight", M + "attention.wv.weight"}, &r);
+        y.np = (int)r;  // 4096 + 256 + 256
+        y.Wo = load(ts, {M + "attention.wo.weight"});
+        y.no_k = cfg.H * cfg.Dh;
+        const std::string I = M + "attention.indexer.";
+        y.ixqn_w = load(ts, {I + "q_input_norm.weight"});
+        y.ixqn_b = load(ts, {I + "q_input_norm.bias"});
+        y.ixq = load(ts, {I + "wq_b.weight"});
+        y.ixkw = load(ts, {I + "wk.weight", I + "weights_proj.weight"});
+        y.ixkn_w = load(ts, {I + "k_norm.weight"});
+        y.ixkn_b = load(ts, {I + "k_norm.bias"});
+      }
+      if (!y.b.ffn) continue;
+      const std::string F = "layers." + std::to_string(y.b.fi) + ".";
+      y.fc = conn(ts, F + "ffn_connection", true);
+      y.fnorm = load(ts, {F + "ffn_norm.weight"});
+      if (y.b.ffn == '-') {
+        y.W1 = load(ts, {F + "ffn.ffn.w1.weight"});
+        y.W2 = load(ts, {F + "ffn.ffn.w2.weight"});
+        y.f1 = (int)ts.info(F + "ffn.ffn.w1.weight").shape[0];
+      } else {
+        { auto r = ts.f32(F + "shortcut_moe_reader.read_logit"); for (int s = 0; s < 3; s++) y.sr[s] = sigm(r[s]); }
+        y.snorm = load(ts, {F + "shortcut_moe_pre_norm.weight"});
+        y.gate = load(ts, {F + "gate.weight"});
+        y.rbias = loadf(ts, F + "router_biases");
+        y.down = load(ts, {F + "routed_expert_down_proj.weight"});
+        y.up = load(ts, {F + "routed_expert_up_proj.weight"});
+        y.lnorm = load(ts, {F + "routed_expert_norm.weight"});
+        y.W1 = load(ts, {F + "shared_experts.w1.weight"});
+        y.W2 = load(ts, {F + "shared_experts.w2.weight"});
+        y.f1 = (int)ts.info(F + "shared_experts.w1.weight").shape[0];
+        auto stack = [&](const char* w, const char* suffix) {
+          std::vector<std::string> n;
+          for (int e = 0; e < cfg.E; e++) n.push_back(F + "experts." + std::to_string(e) + "." + w + ".weight" + suffix);
+          return n;
+        };
+        const auto& i1 = ts.info(F + "experts.0.w1.weight");
+        const auto& i2 = ts.info(F + "experts.0.w2.weight");
+        if (i1.dtype != "U8" || i1.shape[0] != cfg.Fe || i1.shape[1] * 2 != cfg.Lat || i2.shape[0] != cfg.Lat || i2.shape[1] * 2 != cfg.Fe) {
+          fprintf(stderr, "nemochonk: unexpected expert layout\n");
+          exit(1);
+        }
+        // the 4 stacks on 4 threads (the SanDisk reads at ~3 GB/s per stream)
+        std::thread t1([&] { y.e1w = load(ts, stack("w1", "")); });
+        std::thread t2([&] { y.e1s = load(ts, stack("w1", "_scale")); });
+        std::thread t3([&] { y.e2w = load(ts, stack("w2", "")); });
+        std::thread t4([&] { y.e2s = load(ts, stack("w2", "_scale")); });
+        t1.join(); t2.join(); t3.join(); t4.join();
+      }
+      fprintf(stderr, "\rnemochonk: loaded block %zu / %zu (%.1f GiB)", bi + 1, cfg.blocks.size(), weight_bytes / 1073741824.0);
+    }
+    fprintf(stderr, "\n");
+  }
+
+  void alloc_caches() {
+    const size_t C = cfg.convC();
+    dsa = max_ctx > cfg.topk;
+    if (dsa)
+      for (int i = 0; i < nA; i++) ixk.push_back(bufb((size_t)n_slots * max_ctx * 128 * 4));
+    for (int i = 0; i < nG; i++) {
+      cst.push_back(bufb((size_t)n_slots * 3 * C * 4));
+      sst.push_back(bufb((size_t)n_slots * cfg.gH * cfg.dv * cfg.dk * 4));
+    }
+    for (int i = 0; i < nA; i++) {
+      kc.push_back(bufb((size_t)n_slots * max_ctx * cfg.Dh * 2));
+      vc.push_back(bufb((size_t)n_slots * max_ctx * cfg.Dh * 2));
+    }
+  }
+  size_t gdp_slot_bytes() const { return (size_t)3 * cfg.convC() * 4 + (size_t)cfg.gH * cfg.dv * cfg.dk * 4; }
+  void alloc_scratch() {
+    const size_t T = max_tokens, D = cfg.D, R = T * cfg.K;
+    S = bufb(T * 3 * D * 4);
+    xn = bufb(T * D * 2); sc = bufb(T * D * 2); fn = bufb(T * D * 2);
+    P = bufb(T * cfg.gdpN() * 2);
+    CV = bufb(T * cfg.convC() * 4);
+    Qn = bufb(T * cfg.gH * cfg.dk * 4);
+    Kn = bufb(T * cfg.gH * cfg.NH * cfg.dk * 4);
+    Bt = bufb(T * cfg.gH * cfg.NH * 4);
+    G = bufb(T * cfg.gH * 4);
+    O = bufb(T * cfg.gH * cfg.dv * 4);
+    go = bufb(T * cfg.gH * cfg.dv * 2);
+    ao = bufb(T * cfg.H * cfg.Dh * 2);
+    u0 = bufb(T * D * 2); u1 = bufb(T * D * 2);
+    ffh = bufb(T * std::max(cfg.Fd, cfg.Fe) * 2);
+    rl = bufb(T * cfg.E * 4);
+    idx = bufb(R * 4); wt = bufb(R * 4);
+    lat = bufb(T * cfg.Lat * 2); lat2 = bufb(T * cfg.Lat * 2);
+    eh = bufb(R * cfg.Fe * 2); ye = bufb(R * cfg.Lat * 2);
+    lhs = bufb(R * 4); iota = bufb(R * 4);
+    for (size_t p = 0; p < R; p++) { ((int*)lhs.contents)[p] = (int)(p / cfg.K); ((int*)iota.contents)[p] = (int)p; }
+    fin = bufb(T * D * 2);
+    logits = bufb((size_t)max_out * cfg.V * 4);
+    toks = bufb(T * 4);
+    dummy = bufb(64);
+    if (dsa) {
+      ixln = bufb(T * D * 2); ixqo = bufb(T * 512 * 2); ixkwo = bufb(T * 132 * 2);
+      ixsc = bufb(T * (size_t)max_ctx * 4); ixidx = bufb(T * (size_t)cfg.topk * 4); ixcnt = bufb(T * 4);
+    }
+  }
+
+  // ---- dispatch helpers
+  // C [M][N] = A [M][K] W^T (bf16 W); M <= 8 or f32out: the fixed-order row kernel; else MLX's NAX bf16 GEMM.
+  void lin(Enc& e, id<MTLBuffer> A, id<MTLBuffer> W, id<MTLBuffer> C, int M, int N, int K, bool f32out = false, size_t coff = 0) {
+    if (M <= 8 || f32out || !g.nax) {
+      NcMv p{M, N, K, K, N};
+      const int R = M <= 4 ? 4 : 8;
+      e.k(R == 4 ? (f32out ? "nc_mv16_m2" : "nc_mv16_m0") : (f32out ? "nc_mv16_r8_m2" : "nc_mv16_r8_m0"))
+          .buf(0, A).buf(1, W).buf(2, BufRef(C, coff)).args(3, p);
+      e.groups(MTLSizeMake((M + R - 1) / R, (N + 7) / 8, 1), MTLSizeMake(256, 1, 1));
+      return;
+    }
+    const bool big = M >= 512;
+    const int BM = big ? 128 : 64, BN = 128, BK = big ? 512 : 256;
+    MlxGemmParams gp{M, N, K, K, K, N, (N + BN - 1) / BN, (M + BM - 1) / BM, 0, 0, 0, 0, K / BK, 0};
+    e.k(g.pso_fc(big ? "mlx_gemm_bf16_nt_bm128_bn128_bk512" : "mlx_gemm_bf16_nt_bm64_bn128_bk256",
+                 {{10, false}, {100, false}, {110, false}, {200, M % BM == 0}, {201, N % BN == 0}, {202, K % BK == 0}}))
+        .buf(0, A).buf(1, W).buf(3, BufRef(C, coff)).args(4, gp);
+    e.groups(MTLSizeMake(gp.tiles_n, gp.tiles_m, 1), MTLSizeMake(big ? 512 : 256, 1, 1));
+  }
+  // MLX mxfp4 gathered GEMV: y[p] = W[rhs[p]] x[lhs[p]] for B pairs (W [E][N][K] packed, E8M0 scales per 32)
+  void gqmv(Enc& e, id<MTLBuffer> x, int ldx, id<MTLBuffer> lhs_, id<MTLBuffer> rhs, id<MTLBuffer> w, id<MTLBuffer> s,
+            id<MTLBuffer> y, int B, int N, int K) {
+    const int one = 1, bits = 4, gsz = 32;
+    const int xshape[3] = {B, 1, K}, wshape[3] = {cfg.E, N, K}, bshape[1] = {B};
+    const int64_t xstr[1] = {ldx}, wstr[1] = {(int64_t)N * K * bits / 32}, sstr[1] = {(int64_t)N * K / gsz}, lstr[1] = {1}, rstr[1] = {1};
+    e.k("mxfp4_gather_qmv_bfloat16_t_gs_32_b_4").buf(0, w).buf(1, s).buf(2, dummy).buf(3, x).buf(4, lhs_).buf(5, rhs).buf(6, y)
+        .args(7, K).args(8, N).args(9, one).args(10, xshape).args(11, xstr).args(12, one).args(13, wshape).args(14, wstr)
+        .args(15, sstr).args(16, one).args(17, bshape).args(18, lstr).args(19, rstr);
+    e.groups(MTLSizeMake(1, (N + 7) / 8, B), MTLSizeMake(32, 2, 1));
+  }
+  void read(Enc& e, const float* r, id<MTLBuffer> w, id<MTLBuffer> Y, int T) {
+    NcRead a{T, cfg.D, cfg.eps, r[0], r[1], r[2]};
+    e.k("nc_read").buf(0, S).buf(1, w).buf(2, Y).args(3, a);
+    e.groups(MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
+  }
+  void write(Enc& e, const Conn& c, id<MTLBuffer> U0, id<MTLBuffer> U1, int T) {
+    NcWrite a{T, cfg.D, U1 ? 2 : 1, c.w[0], c.w[1], c.w[2], c.k[0], c.k[1], c.k[2]};
+    e.k("nc_write").buf(0, S).buf(1, U0).buf(2, U1 ? U1 : U0).args(3, a);
+    e.threads(MTLSizeMake(cfg.D, T, 1), MTLSizeMake(256, 1, 1));
+  }
+  void relu2(Enc& e, id<MTLBuffer> X, int n, int cols, bool rnd) {
+    NcAct a{n, cols, cols, cfg.clamp};
+    e.k(rnd ? "nc_relu2_r" : "nc_relu2_f").buf(0, X).args(1, a);
+    e.threads(MTLSizeMake(cols, n, 1), MTLSizeMake(256, 1, 1));
+  }
+
+  void gdp(Enc& e, const Layer& y, int slot, int T) {
+    const int C = cfg.convC(), N = y.np, H = cfg.gH;
+    lin(e, xn, y.Wp, P, T, N, cfg.D);
+    NcConv cv{T, C, N};
+    BufRef cs(cst[y.gidx], (size_t)slot * 3 * C * 4);
+    e.k("nc_conv").buf(0, P).buf(1, cs).buf(2, y.convw).buf(3, CV).args(4, cv);
+    e.threads(MTLSizeMake(C, T, 1), MTLSizeMake(256, 1, 1));
+    e.k("nc_conv_state").buf(0, P).buf(1, cs).args(2, cv);
+    e.threads(MTLSizeMake(C, 1, 1), MTLSizeMake(256, 1, 1));
+    NcGdp a{T, H, cfg.dk, cfg.dv, cfg.NH, N, C + H * cfg.dv, C + H * cfg.dv + H * cfg.NH, C, 1.f / std::sqrt((float)cfg.dk), cfg.eps};
+    e.k("nc_gdp_prep").buf(0, CV).buf(1, P).buf(2, y.alog).buf(3, y.dtb).buf(4, Qn).buf(5, Kn).buf(6, Bt).buf(7, G).args(8, a);
+    e.groups(MTLSizeMake(T, H, 1), MTLSizeMake(128, 1, 1));
+    BufRef ss(sst[y.gidx], (size_t)slot * H * cfg.dv * cfg.dk * 4);
+    e.k("nc_gdp_scan").buf(0, CV).buf(1, Qn).buf(2, Kn).buf(3, Bt).buf(4, G).buf(5, ss).buf(6, O).args(7, a);
+    e.groups(MTLSizeMake(H, 1, 1), MTLSizeMake(256, 1, 1));
+    e.k("nc_gdp_out").buf(0, O).buf(1, P).buf(2, y.onorm).buf(3, go).args(4, a);
+    e.groups(MTLSizeMake(T, H, 1), MTLSizeMake(cfg.dv, 1, 1));
+    lin(e, go, y.Wo, u0, T, cfg.D, H * cfg.dv);
+  }
+  void attn(Enc& e, const Layer& y, int slot, int pos0, int T) {
+    const int N = y.np, Dh = cfg.Dh;
+    lin(e, xn, y.Wp, P, T, N, cfg.D);
+    BufRef k(kc[y.aidx], (size_t)slot * max_ctx * Dh * 2), v(vc[y.aidx], (size_t)slot * max_ctx * Dh * 2);
+    NcKv kv{T, Dh, pos0, N, cfg.H * Dh, cfg.H * Dh + Dh};
+    e.k("nc_kv_store").buf(0, P).buf(1, k).buf(2, v).args(3, kv);
+    e.threads(MTLSizeMake(Dh, T, 1), MTLSizeMake(256, 1, 1));
+    NcAttn a{T, cfg.H, Dh, pos0, N, 1.f / std::sqrt((float)Dh)};
+    if (dsa) {  // the indexer's keys for these rows (every step), then the selection when a row has > topk keys
+      NcLn ln{T, cfg.D, cfg.D, 1e-6f};
+      lin(e, xn, y.ixkw, ixkwo, T, 132, cfg.D);
+      BufRef ik(ixk[y.aidx], (size_t)slot * max_ctx * 128 * 4);
+      NcIx ix{T, pos0, 512, 132, max_ctx, 1.f / std::sqrt(128.f) / std::sqrt(4.f)};
+      e.k("nc_ix_k").buf(0, ixkwo).buf(1, y.ixkn_w).buf(2, y.ixkn_b).buf(3, ik).args(4, ix);
+      e.groups(MTLSizeMake(T, 1, 1), MTLSizeMake(128, 1, 1));
+      if (pos0 + T > cfg.topk) {
+        e.k("nc_layernorm").buf(0, xn).buf(1, y.ixqn_w).buf(2, y.ixqn_b).buf(3, ixln).args(4, ln);
+        e.groups(MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
+        lin(e, ixln, y.ixq, ixqo, T, 512, cfg.D);
+        e.k("nc_ix_score").buf(0, ixqo).buf(1, ixkwo).buf(2, ik).buf(3, ixsc).args(4, ix);
+        e.groups(MTLSizeMake((pos0 + T + 7) / 8, T, 1), MTLSizeMake(256, 1, 1));
+        NcSel sl{T, pos0, cfg.topk, max_ctx};
+        e.k("nc_ix_topk").buf(0, ixsc).buf(1, ixidx).buf(2, ixcnt).args(3, sl);
+        e.groups(MTLSizeMake(T, 1, 1), MTLSizeMake(1024, 1, 1));
+        const int tk = cfg.topk;
+        e.k("nc_attn_sel").buf(0, P).buf(1, k).buf(2, v).buf(3, ao).args(4, a).buf(5, ixidx).buf(6, ixcnt).args(7, tk);
+        e.groups(MTLSizeMake(T, cfg.H, 1), MTLSizeMake(256, 1, 1));
+        lin(e, ao, y.Wo, u0, T, cfg.D, cfg.H * Dh);
+        return;
+      }
+    }
+    e.k("nc_attn").buf(0, P).buf(1, k).buf(2, v).buf(3, ao).args(4, a);
+    e.groups(MTLSizeMake(T, cfg.H, 1), MTLSizeMake(256, 1, 1));
+    lin(e, ao, y.Wo, u0, T, cfg.D, cfg.H * Dh);
+  }
+  void moe(Enc& e, const Layer& y, int T) {
+    const int R = T * cfg.K;
+    lin(e, sc, y.gate, rl, T, cfg.E, cfg.D, true);
+    NcRoute ra{T, cfg.E, cfg.K, cfg.rscale};
+    e.k("nc_topk").buf(0, rl).buf(1, y.rbias).buf(2, idx).buf(3, wt).args(4, ra);
+    e.groups(MTLSizeMake(T, 1, 1), MTLSizeMake(cfg.E, 1, 1));
+    lin(e, sc, y.down, lat, T, cfg.Lat, cfg.D);
+    gqmv(e, lat, cfg.Lat, lhs, idx, y.e1w, y.e1s, eh, R, cfg.Fe, cfg.Lat);
+    relu2(e, eh, R, cfg.Fe, true);
+    gqmv(e, eh, cfg.Fe, iota, idx, y.e2w, y.e2s, ye, R, cfg.Lat, cfg.Fe);
+    NcComb cb{T, cfg.Lat, cfg.K, cfg.eps};
+    e.k("nc_moe_comb").buf(0, ye).buf(1, wt).buf(2, y.lnorm).buf(3, lat2).args(4, cb);
+    e.groups(MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
+    lin(e, lat2, y.up, u1, T, cfg.D, cfg.Lat);
+  }
+
+  // One step: T tokens of the sequence in `slot` at positions pos0.. (the caller keeps pos0 + T <= max_ctx);
+  // logits (f32 [n_out][V]) for the step's last n_out rows. Returns the GPU wall time in seconds.
+  double step(int slot, const int* tok, int pos0, int T, int n_out) {
+    if (T > max_tokens || n_out > max_out || n_out > T || pos0 + T > max_ctx || slot >= n_slots) {
+      fprintf(stderr, "nemochonk: step out of range (T %d, n_out %d, pos0 %d, slot %d)\n", T, n_out, pos0, slot);
+      exit(1);
+    }
+    memcpy(toks.contents, tok, T * 4);
+    double t = 0;
+    @autoreleasepool {
+      id<MTLCommandBuffer> cb = [g.queue commandBuffer];
+      Enc e(g, cb);
+      NcEmbed em{T, cfg.D};
+      e.k("nc_embed").buf(0, embed).buf(1, toks).buf(2, S).args(3, em);
+      e.threads(MTLSizeMake(cfg.D, T, 1), MTLSizeMake(256, 1, 1));
+      for (const Layer& y : Ls) {
+        read(e, y.ac.r, y.anorm, xn, T);
+        const bool moe_l = y.b.ffn == 'E';
+        if (moe_l) read(e, y.sr, y.snorm, sc, T);
+        if (y.b.mixer == 'M') gdp(e, y, slot, T);
+        else attn(e, y, slot, pos0, T);
+        write(e, y.ac, u0, nil, T);
+        if (!y.b.ffn) continue;
+        read(e, y.fc.r, y.fnorm, fn, T);
+        if (moe_l) moe(e, y, T);  // routed -> u1
+        lin(e, fn, y.W1, ffh, T, y.f1, cfg.D);
+        relu2(e, ffh, T, y.f1, false);
+        lin(e, ffh, y.W2, u0, T, cfg.D, y.f1);
+        write(e, y.fc, u0, moe_l ? u1 : nil, T);
+      }
+      read(e, fr, fnorm_w, fin, T);
+      NcMv p{n_out, cfg.V, cfg.D, cfg.D, cfg.V};
+      const int R = n_out <= 4 ? 4 : 8;
+      e.k(R == 4 ? "nc_mv16_m2" : "nc_mv16_r8_m2").buf(0, BufRef(fin, (size_t)(T - n_out) * cfg.D * 2)).buf(1, head)
+          .buf(2, logits).args(3, p);
+      e.groups(MTLSizeMake((n_out + R - 1) / R, (cfg.V + 7) / 8, 1), MTLSizeMake(256, 1, 1));
+      e.end();
+      [cb commit];
+      [cb waitUntilCompleted];
+      if (cb.error) { fprintf(stderr, "nemochonk: GPU error: %s\n", cb.error.localizedDescription.UTF8String); exit(1); }
+      t = cb.GPUEndTime - cb.GPUStartTime;
+    }
+    return t;
+  }
+  const float* logit_rows() const { return (const float*)logits.contents; }
+
+  // slot state: zero (a new sequence) / copy (prefix snapshots)
+  void zero_slot(int s) {
+    const size_t C = cfg.convC(), ssz = (size_t)cfg.gH * cfg.dv * cfg.dk * 4;
+    for (int i = 0; i < nG; i++) {
+      memset((char*)cst[i].contents + (size_t)s * 3 * C * 4, 0, 3 * C * 4);
+      memset((char*)sst[i].contents + (size_t)s * ssz, 0, ssz);
+    }
+  }
+  void copy_slot(int src, int dst, int n_pos) {  // GDP states and the first n_pos K/V rows
+    const size_t C = cfg.convC(), ssz = (size_t)cfg.gH * cfg.dv * cfg.dk * 4, kv = (size_t)max_ctx * cfg.Dh * 2;
+    for (int i = 0; i < nG; i++) {
+      memcpy((char*)cst[i].contents + (size_t)dst * 3 * C * 4, (char*)cst[i].contents + (size_t)src * 3 * C * 4, 3 * C * 4);
+      memcpy((char*)sst[i].contents + (size_t)dst * ssz, (char*)sst[i].contents + (size_t)src * ssz, ssz);
+    }
+    for (size_t i = 0; i < ixk.size(); i++)
+      memcpy((char*)ixk[i].contents + (size_t)dst * max_ctx * 512, (char*)ixk[i].contents + (size_t)src * max_ctx * 512, (size_t)n_pos * 512);
+    for (int i = 0; i < nA; i++) {
+      memcpy((char*)kc[i].contents + dst * kv, (char*)kc[i].contents + src * kv, (size_t)n_pos * cfg.Dh * 2);
+      memcpy((char*)vc[i].contents + dst * kv, (char*)vc[i].contents + src * kv, (size_t)n_pos * cfg.Dh * 2);
+    }
+  }
+};
+
+}  // namespace nc

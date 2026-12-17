@@ -1,0 +1,138 @@
+"""Mistral NemoChonk (mistralai/NemoChonk-Nano-95B-A7B-Preview, "Mistral 5 Nano"; tokenizer v15, config.json model_type
+"nemochonk" from tools/nc_hfview.py) front-end profile for serve.py. Same four hooks as profiles/inkling.py:
+
+  template_kwargs(kw)   reasoning_effort -> the template's own low / high / max (it raises on anything else; default high):
+                          low, minimal -> low            medium, high, unknown strings -> high
+                          xhigh, max -> max              none / off / enable_thinking=false -> low
+                        The template has no switch lower than "low" (tekken's model_settings_builder enum is low/high/max
+                        and the prompt cannot say "no thinking"), so thinking off is the lowest effort; the model may still
+                        open a short [THINK] block, which the split routes to reasoning_content as it does for any effort.
+  prompt(text, kw)      unchanged: the template ends the prompt at [/INST] / [/TOOL_RESULTS], the reply starts there.
+  split / drain / final the reply grammar (mistral-common v13+/v15, vLLM's mistral parsers):
+        [THINK]reasoning[/THINK]answer text[TOOL_CALLS]name[ARGS]{json}[TOOL_CALLS]name2[ARGS]{json}</s>
+      [THINK]..[/THINK] -> reasoning_content (an unclosed block, cut off by max_tokens, is all reasoning); the rest ->
+      content; each [TOOL_CALLS]name[ARGS]{json} (no call id since v13; parallel calls repeat [TOOL_CALLS]) -> serve.py's
+      own tool-call markup (<tool_call><function=N><parameter=k>v</parameter>...), produced as the JSON arrives with
+      inkling._Call, so arguments stream and a call cut off by max_tokens stays open (incomplete).
+All markers are single special tokens, so they decode whole; a trailing partial marker is still held back defensively.
+"""
+import re
+
+from profiles.inkling import _Call
+
+THINK, ETHINK, TC, ARGS, EOS = "[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]", "</s>"
+_MARKS = (THINK, ETHINK, TC, ARGS, EOS)
+_PRE = '{"args":'  # _Call parses {"name": N, "args": {...}}: the arguments object follows this prefix
+_MAXM = max(map(len, _MARKS))
+_ANY = re.compile("|".join(re.escape(m) for m in _MARKS))
+_EFFORT = {"low": "low", "minimal": "low", "none": "low", "off": "low", "no_think": "low",
+           "medium": "high", "high": "high", "xhigh": "max", "max": "max"}
+
+
+def _hold(b):
+    """Length of a trailing fragment of b that could still grow into a marker."""
+    for k in range(min(len(b), _MAXM - 1), 0, -1):
+        if any(m.startswith(b[-k:]) for m in _MARKS):
+            return k
+    return 0
+
+
+class NemoChonk:
+    name = "nemochonk"
+
+    def template_kwargs(self, kw):
+        kw = dict(kw)
+        on = kw.pop("enable_thinking", True)
+        eff = kw.get("reasoning_effort")
+        if not on:
+            kw["reasoning_effort"] = "low"
+        elif eff is not None:
+            kw["reasoning_effort"] = _EFFORT.get(str(eff).lower(), "high")
+        return kw
+
+    def prompt(self, text, kw):
+        return text
+
+    @staticmethod
+    def _st():
+        return {"mode": "content", "buf": "", "name": "", "call": None}
+
+    def _end_call(self, st, c):
+        """The call's arguments ended ([TOOL_CALLS], </s> or the end of the stream)."""
+        call, name = st["call"], st["name"]
+        out = []
+        if call is None:  # [TOOL_CALLS]name with no [ARGS]
+            if name.strip():
+                c.append(f"<tool_call>\n<function={name.strip()}>\n</function>\n</tool_call>")
+        else:
+            call.feed("}", out)
+            if call.close(out):
+                c.extend(out)
+            elif not call.sent:  # malformed arguments before anything went out: keep them visible as text
+                raw = call.raw[len(_PRE):-1]
+                c.append(f"{TC}{name}{ARGS}{raw}")
+        st["mode"], st["call"], st["name"] = "content", None, ""
+
+    def _run(self, st, piece, final):
+        r, c = [], []
+        b = st["buf"] + piece
+        while b:
+            m = _ANY.search(b)
+            k = 0 if (m or final) else _hold(b)
+            end = m.start() if m else len(b) - k
+            text = b[:end]
+            mode = st["mode"]
+            if text:
+                if mode == "content":
+                    c.append(text)
+                elif mode == "think":
+                    r.append(text)
+                elif mode == "name":
+                    st["name"] += text
+                else:
+                    out = []
+                    st["call"].feed(text, out)
+                    c.extend(out)
+            if not m:
+                b = b[len(b) - k:] if k else ""
+                break
+            tok, b = m.group(0), b[m.end():]
+            if mode in ("name", "args") and tok in (TC, EOS, THINK, ETHINK):
+                self._end_call(st, c)
+                mode = "content"
+            if tok == THINK:
+                st["mode"] = "think"
+            elif tok == ETHINK:
+                st["mode"] = "content"
+            elif tok == TC:
+                st["mode"], st["name"] = "name", ""
+            elif tok == ARGS:
+                if mode == "name":
+                    st["call"] = _Call(st["name"].strip() or None)
+                    st["call"].feed(_PRE, [])
+                    st["mode"] = "args"
+                elif mode == "args":
+                    pass
+                else:
+                    (r if mode == "think" else c).append(tok)
+            elif tok == EOS:
+                st["mode"] = "content" if st["mode"] != "think" else "think"
+        st["buf"] = b
+        if final:
+            if st["mode"] == "args":  # cut off inside a call (max_tokens): an open call, never its JSON as text
+                call = st["call"]
+                if not call.sent:
+                    c.append(f"<tool_call>\n<function={call.hname}>\n" if call.hname else "<tool_call>\n")
+            st["mode"], st["call"], st["name"], st["buf"] = "content", None, "", ""
+        r, c = "".join(r), "".join(c)
+        return (r or None), (c or None)
+
+    def split(self, state, piece):
+        return self._run(state.setdefault("nc", self._st()), piece, False)
+
+    def drain(self, state, tail):
+        return self._run(state.setdefault("nc", self._st()), tail or "", True)
+
+    def final(self, text):
+        r, c = self._run(self._st(), text, True)
+        return r, (c or "")
