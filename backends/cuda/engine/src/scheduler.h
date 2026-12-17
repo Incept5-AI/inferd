@@ -759,8 +759,26 @@ class Scheduler {
   // to host memory / disk before its pages go; with a disk tier, long snapshots are also written through when taken,
   // so a pack survives a restart. Superseded turn snapshots are not kept (their conversation moved on).
   void tier_spill(const Snapshot& sn) {
-    if (m.tier_on() && !sn.superseded && (int)sn.toks.size() >= m.tier_min)
-      m.tier_put(sn.hash, sn.sslot, sn.pages, sn.toks);
+    if (!m.tier_on() || sn.superseded || (int)sn.toks.size() < m.tier_min) return;
+#ifdef FN
+    // FN: skip a snapshot that adds fewer than TIER_SPILL_NEW (4096) tokens to an entry already in the tier (a pack
+    // question's end snapshot = the pack + one question and answer: restoring the pack and recomputing ~100 tokens beats
+    // a synchronous 5 GB write in the step loop, which stalled every sequence ~2.8 s per eviction at 203k, 17 Dec)
+    static const int spill_new = env_int("TIER_SPILL_NEW", 4096);
+    if (spill_new > 0 && !m.tier.empty()) {
+      const int L = (int)sn.toks.size();
+      uint64_t h = 1469598103934665603ULL;
+      int covered = 0;
+      for (int i = 0; i < L && L - i > 0; i++) {
+        h = fnv_step(h, sn.toks[i]);
+        auto it = m.tier.find(h);
+        if (it != m.tier.end() && it->second.L == i + 1 && std::equal(it->second.toks.begin(), it->second.toks.end(), sn.toks.begin()))
+          covered = i + 1;
+      }
+      if (covered && L - covered < spill_new) return;
+    }
+#endif
+    m.tier_put(sn.hash, sn.sslot, sn.pages, sn.toks);
   }
 #endif
   // true if a new snapshot was added (it is then snaps.back())
