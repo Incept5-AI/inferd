@@ -977,9 +977,10 @@ class Scheduler {
         r->prefilled = r->cached = tier_L;
         cache_hits++;
         cached_tokens += tier_L;
-#ifdef FN
+#if defined(FN) || defined(DS)
         // keep the restored prefix on the GPU as a snapshot too, so the next question on this pack is a GPU hit rather
-        // than another restore from the tier (the entry exists, so this writes nothing)
+        // than another restore from the tier (the entry exists, so this writes nothing). DS since 17 Dec: after a restart
+        // every question of a 190k pack restored it from disk again (26 restores of 283-338 ms, dst-hold-b3).
         if (m.n_snap) take_snapshot(r.get(), tier_L);
 #endif
 #endif

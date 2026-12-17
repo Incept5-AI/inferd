@@ -30,6 +30,8 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
   once instead of N times in a row.
 
 ### Fixed
+- DGX Spark, DeepSeek V4.1 Flash: a prefix restored from the disk tier is kept on the GPU as a snapshot, so the next
+  question on the same pack does not restore it from disk again.
 - DGX Spark, DeepSeek V4.1 Flash: end-of-turn snapshots are no longer written through to the disk tier (they still spill
   when evicted). With a 190k-token pack every question wrote another 585 MiB a rank and stalled the step loop for up to
   ~4 s; prefix points (a pack's end, turn headers) are still written through. `DS_TIER_WT_END=1` restores the old rule.
