@@ -163,6 +163,77 @@ def read_gguf(path, tensors=True, offsets=False):
     return kv, ts
 
 
+# ---- Basalt packs (lane basalt, 17 Dec 2026): src/formats/basalt.h reads one as a qwen4exp GGUF. The pack's meta section
+# holds the GGUF metadata (gguf_kv: config, tokenizer.ggml.*) and its `gguf` section's tensors; it has no chat template
+# (Basalt renders its own protocol), so the template comes from --tokenizer or a tokenizer-compat/ folder beside the pack
+# (Qwen's current Hugging Face tokenizer files). Its vision projector is a whole GGUF in the vision/mmproj section,
+# written once into the view.
+BASALT_MAGIC = b"BASALTMF"
+
+
+def is_basalt(path):
+    try:
+        with open(path, "rb") as f:
+            return f.read(8) == BASALT_MAGIC
+    except OSError:
+        return False
+
+
+def _basalt_sections(path):
+    size = os.path.getsize(path)
+    with open(path, "rb") as f:
+        h = f.read(65536)
+    if len(h) != 65536 or h[:8] != BASALT_MAGIC:
+        raise Refused(f"{path} is not a Basalt pack")
+    ver, ns, fb = struct.unpack_from("<IIQ", h, 8)
+    if ver not in (2, 3) or h[24] or h[25] or fb != size or ns > (65536 - 64) // 128:
+        raise Refused(f"{path}: an unsupported or truncated Basalt pack (version {ver}; only one-file packs are read)")
+    sec = {}
+    for i in range(ns):
+        e = h[64 + 128 * i: 64 + 128 * (i + 1)]
+        name = e[:64].rstrip(b"\0").decode("utf-8", "replace")
+        off, n = struct.unpack_from("<QQ", e, 64)
+        if off > size or n > size - off:
+            raise Refused(f"{path}: section {name} outside the file")
+        sec[name] = (off, n)
+    return sec
+
+
+def read_basalt(path):
+    """(gguf metadata, [(tensor name, ggml type, dims)], sections) of a Basalt pack."""
+    sec = _basalt_sections(path)
+    if "meta" not in sec or sec["meta"][1] > 64 << 20:
+        raise Refused(f"{path}: no meta section")
+    with open(path, "rb") as f:
+        f.seek(sec["meta"][0])
+        meta = json.loads(f.read(sec["meta"][1]).rstrip(b"\0"))
+    if meta.get("format") != "basalt":
+        raise Refused(f"{path}: meta.format is not basalt")
+    kv = dict(meta.get("gguf_kv") or {})
+    ts = [(n, int(v["type_id"]), list(v["shape"])) for n, v in (meta.get("tensors") or {}).items()]
+    return kv, ts, sec
+
+
+def _basalt_mmproj(path, sec, out):
+    """The pack's vision/mmproj section (a whole GGUF) as out/mmproj-basalt.gguf; None when the pack has none."""
+    if "vision/mmproj" not in sec:
+        return None
+    off, n = sec["vision/mmproj"]
+    dst = os.path.join(out, "mmproj-basalt.gguf")
+    with open(path, "rb") as f, open(dst, "wb") as o:
+        f.seek(off)
+        left = n
+        while left:
+            b = f.read(min(left, 64 << 20))
+            if not b:
+                raise Refused(f"{path}: short read of vision/mmproj")
+            o.write(b)
+            left -= len(b)
+    if not is_gguf(dst):
+        raise Refused(f"{path}: vision/mmproj is not a GGUF")
+    return dst
+
+
 def _f32(x):
     """A float32 metadata value as the shortest decimal that rounds to it (0.949999988 -> 0.95)."""
     if not isinstance(x, float):
@@ -347,7 +418,11 @@ def _from_folder(kv, tdir, out):
     toks = kv.get("tokenizer.ggml.tokens")
     if toks:
         types = kv.get("tokenizer.ggml.token_type") or [1] * len(toks)
-        ggid = {t: i for i, (t, ty) in enumerate(zip(toks, types)) if ty != 5}
+        top = max(ids.values()) if ids else -1
+        # unused rows (type 5), and the embedding's padding rows past the tokenizer's last id that a Basalt pack names
+        # <|reserved_token_N|> (Qwen4: 248,077 tokens in a 248,320-row table)
+        ggid = {t: i for i, (t, ty) in enumerate(zip(toks, types))
+                if ty != 5 and not (i > top and re.fullmatch(r"<\|reserved_token_\d+\|>", t))}
         diff = sum(1 for t, i in ids.items() if ggid.get(t) != i) + sum(1 for t in ggid if t not in ids)
         if diff:
             raise Refused(f"--tokenizer {tdir} does not match the GGUF's vocabulary ({diff} tokens differ): "
@@ -454,6 +529,8 @@ def build(path, root, tokenizer=None, log=None, dry=False):
     log = log or (lambda m: None)
     given = os.path.abspath(path)  # the name (an Ollama blob through a link keeps the link's name)
     path = os.path.realpath(path)
+    if is_basalt(path):
+        return build_basalt(path, root, tokenizer, log, dry)
     if not is_gguf(path):
         raise Refused(f"{path} is not a GGUF file (no GGUF magic)")
     stamp = _stamp(path, tokenizer)
@@ -515,8 +592,81 @@ def build(path, root, tokenizer=None, log=None, dry=False):
     return view
 
 
+def build_basalt(path, root, tokenizer, log, dry):
+    """build() for a Basalt pack: tokenizer and template from --tokenizer or <pack dir>/tokenizer-compat (vocabulary
+    checked against the pack's), config from its GGUF metadata, images from its vision/mmproj section."""
+    if not tokenizer:
+        side = os.path.join(os.path.dirname(path), "tokenizer-compat")
+        if not os.path.isfile(os.path.join(side, "tokenizer.json")):
+            raise Refused(f"{os.path.basename(path)} is a Basalt pack, which carries no chat template: pass --tokenizer "
+                          "<folder> (Qwen4's Hugging Face tokenizer files) or put them in tokenizer-compat/ beside the pack")
+        tokenizer = side
+    st = os.stat(path)
+    tdir = os.path.abspath(tokenizer)
+    stamp = {"view": VIEW_VERSION, "basalt": 1, "file": path, "size": st.st_size, "mtime_ns": st.st_mtime_ns,
+             "tokenizer": {f: os.stat(os.path.join(tdir, f)).st_mtime_ns for f in TOKENIZER_FILES
+                           if os.path.isfile(os.path.join(tdir, f))}, "tokenizer_dir": tdir}
+    key = hashlib.sha256(json.dumps(stamp, sort_keys=True).encode()).hexdigest()[:16]
+    stem = os.path.basename(path)
+    stem = stem[:-7] if stem.endswith(".basalt") else stem
+    view = os.path.join(root, key, stem)
+    try:
+        if _load(os.path.join(view, "inferd_view.json")) == stamp:
+            log(f"Basalt view (cached): {view}")
+            return view
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    kv, ts, sec = read_basalt(path)
+    check(kv, ts, path)
+    if kv.get("general.architecture") != "qwen4exp":
+        raise Refused(f"{path}: only Qwen4 (qwen4exp) Basalt packs are served")
+    if dry:
+        tmp = tempfile.mkdtemp(prefix="gguf-view-")
+    else:
+        os.makedirs(os.path.join(root, key), mode=0o700, exist_ok=True)
+        tmp = tempfile.mkdtemp(prefix=".tmp-", dir=os.path.join(root, key))
+    try:
+        n, tpl_src = _from_folder(kv, tokenizer, tmp)
+        tok_src = "folder " + tdir
+        cfg = _config(kv, ts, path, tok_src, tok_src if tpl_src == "folder" else "pack")
+        cfg["inferd_gguf"].update(container="basalt", note="built by frontend/gguf_view.py from a Basalt pack")
+        mm = None if dry else _basalt_mmproj(path, sec, tmp)
+        if mm:
+            names = {t: i for i, t in enumerate(kv["tokenizer.ggml.tokens"])}
+            vc, ids = _vision(mm, names)
+            if vc["out_hidden_size"] != cfg["text_config"].get("hidden_size"):
+                raise Refused(f"{path}: vision/mmproj projects to {vc['out_hidden_size']}, the model's hidden size is "
+                              f"{cfg['text_config'].get('hidden_size')}")
+            final_mm = os.path.join(view, os.path.basename(mm))
+            cfg.update(ids, vision_config=vc)
+            cfg["inferd_gguf"].update(vision=True, mmproj=final_mm, note="built by frontend/gguf_view.py from a Basalt "
+                                      "pack: images from its vision/mmproj section")
+            _write(tmp, "preprocessor_config.json", json.dumps(QWEN4_PREPROC, indent=2))
+            _write(tmp, "video_preprocessor_config.json", json.dumps(QWEN4_VIDEO_PREPROC, indent=2))
+        _write(tmp, "config.json", json.dumps(cfg, indent=2))
+        _write(tmp, "inferd_view.json", json.dumps(stamp, indent=2))
+        if dry:
+            shutil.rmtree(tmp)
+            log(f"Basalt view (dry run, not written): {view}")
+            return view
+        if os.path.isdir(view):
+            shutil.rmtree(view)
+        os.rename(tmp, view)
+    except BaseException:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
+    log(f"Basalt view: {view}: {n} tokens, tokenizer and chat template from {tdir}; "
+        + ("images from the pack's vision/mmproj" if mm else "text only"))
+    return view
+
+
 def facts(path):
     """'qwen35 HIDDEN LAYERS' for run.sh's memory plan, after the same checks a start makes. Raises Refused."""
+    if is_basalt(os.path.realpath(path)):
+        kv, ts, _ = read_basalt(os.path.realpath(path))
+        arch = check(kv, ts, path)
+        a = arch + "."
+        return f"{arch} {kv[a + 'embedding_length']} {kv[a + 'block_count'] - kv.get(a + 'nextn_predict_layers', 0)}"
     kv, ts = read_gguf(os.path.realpath(path))
     arch = check(kv, ts, path)
     a = arch + "."

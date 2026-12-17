@@ -312,12 +312,22 @@ ceil1() { local -i t=$(( $1 * 10 )); (( t < $1 * 10 )) && t+=1; REPLY=$(printf %
 # A GGUF file (0.5.1): recognised by its magic, whatever its name. The engine opens a GGUF by its .gguf name, so a file
 # without one (an Ollama blob) is served through a link named <file>.gguf in INFERD_CACHE/gguf/links/<hash of its path>.
 # Run once, before the memory plan (named start) or before the checks (positional form).
-GGUF=0 GGUF_SRC= GGUF_DONE=0 GGUF_ARCH=
+GGUF=0 GGUF_SRC= GGUF_DONE=0 GGUF_ARCH= BASALT=0
 CACHE=${INFERD_CACHE:-$HOME/Library/Caches/inferd}
 gguf_detect() {
   GGUF_DONE=1
   # A directory of GGUF files (no config.json, no safetensors; e.g. a split Qwen4 download): its first part (sorted,
   # MTP-only files skipped). The engine reads the other parts of a split file itself.
+  # A Basalt pack (.basalt, magic BASALTMF; lane basalt): served as a Qwen4 GGUF (src/formats/basalt.h reads it as one
+  # shard of the qwen4exp map; frontend/gguf_view.py builds its view). A directory holding one pack is the pack.
+  if [[ -n ${MODEL:-} && -d $MODEL && ! -f $MODEL/config.json ]]; then
+    local bp=($MODEL/*.basalt(N))
+    (( ${#bp} == 1 )) && MODEL=${bp[1]}
+  fi
+  if [[ -n ${MODEL:-} && -f $MODEL && $(head -c 8 -- "$MODEL" 2>/dev/null) == BASALTMF ]]; then
+    GGUF=1 GGUF_SRC=${MODEL:A} GGUF_ARCH=qwen4exp BASALT=1
+    return 0
+  fi
   if [[ -n ${MODEL:-} && -d $MODEL && ! -f $MODEL/config.json ]]; then
     local gg=($MODEL/*.gguf(N:t))
     gg=(${(o)gg:#mtp-*})
