@@ -231,8 +231,16 @@ int main(int argc, char** argv) {
           std::string err;
           int nimg = 0;
           for (int t : r->prompt) nimg += t >= Scheduler::kVocab;
+          const int skip = v.has("embeds_skip") ? (int)v["embeds_skip"].i() : 0;  // lazy image rows (packimg)
+          if (skip < 0 || skip > nimg) err = "error: embeds_skip out of range";
+          r->embeds_skip = err.empty() ? skip : 0;
+          nimg -= r->embeds_skip;  // rows the file holds
           std::string ef = v.has("embeds_file") ? v["embeds_file"].s : "";
-          if (nimg || !ef.empty()) {
+          if (err.empty() && nimg == 0 && r->embeds_skip > 0) {  // every row omitted: no file
+            r->img_idx.assign(r->prompt.size(), -1);
+            for (int i = 0, k = 0; i < (int)r->prompt.size(); i++)
+              if (r->prompt[i] >= Scheduler::kVocab) r->img_idx[i] = k++ < r->embeds_skip ? -2 : -1;
+          } else if (err.empty() && (nimg || !ef.empty())) {
             const size_t row = (size_t)Scheduler::kHid * 2;
             FILE* f = ef.empty() || ef.find('/') != std::string::npos || !Scheduler::kHid ? nullptr
                       : fopen((run_dir + "/" + ef).c_str(), "rb");
@@ -252,7 +260,7 @@ int main(int argc, char** argv) {
             if (err.empty()) {
               r->img_idx.assign(r->prompt.size(), -1);
               for (int i = 0, k = 0; i < (int)r->prompt.size(); i++)
-                if (r->prompt[i] >= Scheduler::kVocab) r->img_idx[i] = k++;
+                if (r->prompt[i] >= Scheduler::kVocab) { r->img_idx[i] = k < r->embeds_skip ? -2 : k - r->embeds_skip; k++; }
             }
           }
           if (err.empty() && v.has("mrope")) {

@@ -40,7 +40,12 @@ struct Req {
   bool sampled() const { return temperature >= 1e-5f || pen() || !bias.empty() || min_tokens > 0; }
   // images (2026-11-26): prompt ids >= vocab are image rows whose input embeddings come from img_emb
   std::vector<uint16_t> img_emb;  // bf16 [n image rows][hidden], prompt order
-  std::vector<int> img_idx;       // [P]: row of img_emb for an image position, -1 otherwise (empty: no images)
+  std::vector<int> img_idx;       // [P]: row of img_emb for an image position, -1 otherwise (empty: no images); -2: omitted
+  // Lazy image rows (packimg, 17 Dec; 0.7.9): the first embeds_skip image rows are not in img_emb. Admission checks that
+  // the prefix it resumes from (a GPU snapshot or the tier) covers them all, else the request ends at once with
+  // "error: embeds needed" and the front end resends it with every row. (No preemption here: an admitted sequence keeps
+  // its pages, so admission is the only point that needs the rows.)
+  int embeds_skip = 0;
   std::vector<int> mrope;         // empty, or [P][3] (t, h, w) M-RoPE positions of the prompt (27B)
   int rope_delta = 0;             // positions after the prompt: p + rope_delta (with mrope)
   std::unordered_set<int> stop;
@@ -912,6 +917,15 @@ class Scheduler {
 #endif
       }
       int L = best ? (int)best->toks.size() : tier_L, shared = best ? L / PAGE : 0;
+      if (r->embeds_skip > 0) {
+        bool missing = false;
+        for (int p = L; p < (int)r->img_idx.size() && !missing; p++) missing = r->img_idx[p] == -2;
+        if (missing) {
+          sink.done(r->id, "error: embeds needed (cached prefix " + std::to_string(L) + ")", P, 0, 0);
+          waiting.pop_front();
+          continue;
+        }
+      }
       if (snap_log) fprintf(stderr, "admit: P %d restored %d, free pages %zu, %zu snaps\n", P, L, free_pages.size(), snaps.size());
       int fresh = need - shared;
       while ((int)free_pages.size() < fresh && evict_one(best, true)) {

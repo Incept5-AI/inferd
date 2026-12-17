@@ -433,7 +433,46 @@ class Engine:
             for rid, q in list(self.queues.items()):
                 q.put_nowait({"id": rid, "done": "error: engine disconnected", "p": 0, "c": 0, "cached": 0})
 
+    lazy_misses = 0
+
     async def submit(self, rid, body, op="gen"):
+        """_submit_raw, plus lazy image rows: a request the engine refuses with "error: embeds needed" is sent again with
+        every row (a new embeds file); one whose prefill starts marks its images as held by the engine."""
+        lazy = body.get("_lazy") if op == "gen" else None
+        body = {k: v for k, v in body.items() if k != "_lazy"}
+        q = await self._submit_raw(rid, body, op)
+        if lazy is None:
+            return q
+        out = asyncio.Queue()
+
+        async def relay(q):
+            first = True
+            while True:
+                try:
+                    ev = await asyncio.wait_for(q.get(), 5.0)
+                except asyncio.TimeoutError:
+                    if self.queues.get(rid) is not q:  # released (client gone)
+                        return
+                    continue
+                if first:
+                    first = False
+                    done = str(ev.get("done") or "")
+                    if done.startswith("error: embeds needed") and body.get("embeds_skip"):
+                        self.lazy_misses += 1
+                        full = {k: v for k, v in body.items() if k != "embeds_skip"}
+                        full["embeds_file"] = await asyncio.to_thread(_write_embeds, lazy["emb"])
+                        q = await self._submit_raw(rid, full, op)
+                        first = True
+                        continue
+                    if not done.startswith("error"):
+                        _img_mark_seen(lazy["keys"])
+                out.put_nowait(ev)
+                if "done" in ev:
+                    return
+        self.background(relay(q))
+        return out
+
+    async def _submit_raw(self, rid, body, op="gen"):
         q = asyncio.Queue()
         self.queues[rid] = q
         written = False
@@ -776,6 +815,74 @@ def _template_messages(messages):
     return out
 
 
+def _write_embeds(emb):
+    """The embeddings go to inferd as a file in its run directory (the socket's), which it reads and removes."""
+    name = f"img-{os.getpid()}-{next(_emb_ids)}.bin"
+    path = os.path.join(os.path.dirname(args.socket), name)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(emb)
+    return name
+
+
+# ---- Lazy image rows (packimg, 17 Dec; 0.7.9, the Mac's lazyemb ported). A document pack with images is re-sent with
+# every question; with its prefix cached the engine needs none of its image rows, yet every question wrote and read
+# them all (Qwen4, 39 figure sheets: ~240 MB). The front end remembers which images the engine has prefilled (by their
+# content-key id runs) and leaves the rows of a LEADING run of such images out ("embeds_skip"). The engine checks at
+# admission that the prefix it resumes from covers them, else it ends the request at once with "error: embeds needed"
+# and Engine.submit resends it with every row. INFERD_LAZY_EMBEDS=0 turns it off.
+LAZY_EMBEDS = os.environ.get("INFERD_LAZY_EMBEDS", "1") != "0"
+_IMG_SEEN = collections.OrderedDict()
+_IMG_SEEN_MAX = 65536
+
+
+def _image_runs(tokens, vocab):
+    runs, i, n = [], 0, len(tokens)
+    while i < n:
+        if tokens[i] >= vocab:
+            j = i
+            while j < n and tokens[j] >= vocab:
+                j += 1
+            runs.append((i, j))
+            i = j
+        else:
+            i += 1
+    return runs
+
+
+def _lazy_embeds(out, tokens, emb, v):
+    """Fill out's embeds_file / embeds_skip / _lazy for a prompt with images; False: not applicable (send every row)."""
+    mod = sys.modules.get(type(v).__module__)
+    vocab = getattr(v, "vocab", None) or getattr(mod, "VOCAB", None)
+    if not LAZY_EMBEDS or not vocab or type(v).__module__ == "vision_ink":
+        return False
+    runs = _image_runs(tokens, vocab)
+    rows = sum(b - a for a, b in runs)
+    if not rows or len(emb) % rows:
+        return False
+    rb = len(emb) // rows
+    import hashlib
+    keys = [hashlib.blake2b(array.array("q", tokens[a:b]).tobytes(), digest_size=16).digest() for a, b in runs]
+    n = 0
+    while n < len(keys) and keys[n] in _IMG_SEEN:
+        n += 1
+    skip = sum(b - a for a, b in runs[:n])
+    if skip < rows:
+        out["embeds_file"] = _write_embeds(memoryview(emb)[skip * rb:])
+    if skip:
+        out["embeds_skip"] = skip
+    out["_lazy"] = {"keys": keys, "emb": emb}
+    return True
+
+
+def _img_mark_seen(keys):
+    for k in keys:
+        _IMG_SEEN[k] = None
+        _IMG_SEEN.move_to_end(k)
+    while len(_IMG_SEEN) > _IMG_SEEN_MAX:
+        _IMG_SEEN.popitem(last=False)
+
+
 def render(body):
     """-> (inferd request fields for the prompt, thinking on)."""
     kw = dict(body.get("chat_template_kwargs") or {})
@@ -796,13 +903,9 @@ def render(body):
         else:
             with _vision_lock:
                 tokens, emb, mrope, delta = v.prepare(body["messages"], tools=tools, **kw)
-        # the embeddings go to inferd as a file in its run directory (the socket's), which it reads and removes
-        name = f"img-{os.getpid()}-{next(_emb_ids)}.bin"
-        path = os.path.join(os.path.dirname(args.socket), name)
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "wb") as f:
-            f.write(emb)
-        out = {"tokens": tokens, "embeds_file": name}
+        out = {"tokens": tokens}
+        if not _lazy_embeds(out, tokens, emb, v):
+            out["embeds_file"] = _write_embeds(emb)
         pts = snap_points(tokens, True)
         if pts:
             out["snap_at"] = pts
