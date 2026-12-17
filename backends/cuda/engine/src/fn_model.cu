@@ -17,6 +17,7 @@
 #include <thread>
 #include <chrono>
 #include <cstring>
+#include <cerrno>
 #include <thread>
 #include <mutex>
 #include <condition_variable>
@@ -2436,7 +2437,8 @@ void Model::tier_init(const std::string& model_dir) {
   if (!tier_dir.empty()) tier_io.init(st);
   size_t foreign = 0;
   if (!tier_dir.empty()) {
-    mkdir(tier_dir.c_str(), 0700);
+    for (size_t i = 1; i <= tier_dir.size(); i++)  // mkdir -p (the parent may not exist yet: every write failed, 17 Dec)
+      if (i == tier_dir.size() || tier_dir[i] == '/') mkdir(tier_dir.substr(0, i).c_str(), 0700);
     std::vector<std::pair<double, uint64_t>> order;
     char pre[24];
     snprintf(pre, sizeof pre, "%016llx-", (unsigned long long)tier_sig);
@@ -2530,7 +2532,7 @@ void Model::tier_put(uint64_t id, int sslot, const std::vector<int>& pages, cons
               [&](int* meta) { tier_io.host_out(meta, 16); });
     ok = tier_io.close_write() && ok;
     if (ok && rename(tmp.c_str(), path.c_str()) == 0) e.disk = true, tier_disk_used += e.bytes;
-    else unlink(tmp.c_str()), fprintf(stderr, "fn: tier: could not write %s\n", path.c_str());
+    else unlink(tmp.c_str()), fprintf(stderr, "fn: tier: could not write %s (%s)\n", path.c_str(), strerror(errno));
   }
   if (!e.host.empty()) tier_host_used += e.bytes;
   if (e.host.empty() && !e.disk) return;

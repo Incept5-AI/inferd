@@ -815,7 +815,15 @@ def render(body):
     if PROFILE and PROFILE.thinks(kw):
         out["_thinks"] = 1  # the reply's thinking is not re-rendered by the next turn: no decode snapshot
     if text.startswith(_SEG + "system"):  # agents sharing this system prompt resume after it (prefix cache)
-        end = text.find(_SEG, 1)
+        # after the LAST of the leading system blocks: Qwen4's template opens with its own one-line block
+        # ("Reasoning effort is set to ..."), and a hint after that alone (~10 tokens, under MIN_SNAP) left a pack's
+        # system prompt with no snapshot at all: every pack question re-prefilled the whole pack (dswarm, 17 Dec)
+        end = pos = 0
+        while text.startswith(_SEG + "system", pos):
+            nxt = text.find(_SEG, pos + 1)
+            if nxt < 0:
+                break
+            end = pos = nxt
         if end > 0:
             out["snap_at"] = [len(encode_cached(text[:end]))]
     return out, thinking
