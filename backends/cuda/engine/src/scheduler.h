@@ -103,6 +103,9 @@ class Scheduler {
   // SNAP_HOLD_WAIT (opt-in, host-only; inferd f18d131): eviction spares the snapshot each waiting request would resume
   // from (its deepest prefix snapshot) until nothing else is left. 0 = the old rule.
   int hold_wait = env_int("SNAP_HOLD_WAIT", 0);
+#ifdef DS
+  int tier_wt_end = env_int("DS_TIER_WT_END", 0);  // 1: end snapshots written through too (before 17 Dec)
+#endif
   long stat_hold_spared = 0, stat_hold_broken = 0;  // evictions the hold redirected / that had to take a held snapshot
   // SNAP_PAGE_EVICT (opt-in, host-only): eviction for pages (admit, alloc_page) takes the snapshot that frees the most
   // pages (pages only it references), superseded-then-LRU as the tie-break; one that frees none only when nothing else is
@@ -730,8 +733,8 @@ class Scheduler {
     int L = r->pos - r->npend, P = (int)r->prompt.size(), head = r->snap_at.empty() ? P : r->snap_at.back();
     if (L < min_snap || L - P < 16 || L - P > (int)r->gen.size()) return;  // a short reply is not worth a snapshot
     r->prompt.insert(r->prompt.end(), r->gen.begin(), r->gen.end());
-#ifdef FN
-    // FN tier: an end-of-turn snapshot is not written through (a pack question's end snapshot is the whole pack again,
+#if defined(FN) || defined(DS)
+    // FN / DS tier: an end-of-turn snapshot is not written through (a pack question's end snapshot is the whole pack again,
     // GiBs a question, written synchronously in the step loop); it still spills to the tier if evicted unsuperseded
     end_snapping = true;
     const bool took = take_snapshot(r, L);
@@ -759,7 +762,7 @@ class Scheduler {
   }
 #endif
   // true if a new snapshot was added (it is then snaps.back())
-  bool end_snapping = false;  // FN: take_snapshot called for an end-of-turn snapshot (no tier write-through)
+  bool end_snapping = false;  // FN / DS: take_snapshot called for an end-of-turn snapshot (no tier write-through)
   bool take_snapshot(Req* r, int L) {
     uint64_t h = 1469598103934665603ULL;
     for (int i = 0; i < L; i++) h = fnv_step(h, r->prompt[i]);
@@ -792,7 +795,12 @@ class Scheduler {
     m.copy_slot(r->slot, sn.sslot);
     if (dr) dr->copy_slot(r->slot, sn.sslot);
 #if defined(DS)
-    if (!m.tier_dir.empty() && m.tier_wt && L >= m.tier_min) m.tier_put(sn.hash, sn.sslot, sn.pages, sn.toks);  // write-through
+    // written through: prefix points (the turn header <｜User｜>, which for a pack is the end of the pack's system prompt;
+    // the front end's hints), not end snapshots. An end snapshot is one conversation's prompt + reply: with a 190k pack
+    // every question wrote another 585 MiB a rank (26 questions = 16.5 GB on an R&D Spark, 17 Dec) and stalled the step loop
+    // 0.3-4 s each. It still spills to the tier if it is evicted. DS_TIER_WT_END=1 restores writing them through.
+    if (!m.tier_dir.empty() && m.tier_wt && (!end_snapping || tier_wt_end) && L >= m.tier_min)
+      m.tier_put(sn.hash, sn.sslot, sn.pages, sn.toks);
 #elif defined(FN)
     // written through: shared-prefix points only (the front end's hints, e.g. a pack's system-prompt end). A turn-header
     // snapshot (the final <|im_start|>, after this request's own question) or an end snapshot is this conversation's

@@ -24,6 +24,9 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
   its size in host memory.
 
 ### Fixed
+- DGX Spark, DeepSeek V4.1 Flash: end-of-turn snapshots are no longer written through to the disk tier (they still spill
+  when evicted). With a 190k-token pack every question wrote another 585 MiB a rank and stalled the step loop for up to
+  ~4 s; prefix points (a pack's end, turn headers) are still written through. `DS_TIER_WT_END=1` restores the old rule.
 - DGX Spark, DeepSeek V4.1 Flash: the disk snapshot tier no longer holds a whole snapshot in host memory while it
   writes or reads it. A 190k-token snapshot (585 MiB) was copied into one host buffer on each rank and written with
   that much dirty page cache, a transient of about 1.2 GiB at the end of every long prefill; on a box running close to
