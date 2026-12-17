@@ -970,38 +970,155 @@ std::string DsModel::tier_path(uint64_t id) const {
   snprintf(b, sizeof b, "/%016llx.r%d.dstier", (unsigned long long)id, rank);
   return tier_dir + b;
 }
-// Copy a slot's state + pages to (save) or from a host blob. Layout: rings [NL][RING][HD] bf16, pending kv / gate
-// [3][HD] f32 each, Engram history (count + 3) and length, then per page every source's pool rows and index keys.
-void DsModel::tier_state(int slot, const std::vector<int>& pages, uint8_t* buf, bool save) {
+void DsModel::tier_walk(int slot, const std::vector<int>& pages, bool save,
+                        const std::function<void(void*, size_t)>& dev, const std::function<void(void*, size_t)>& hostseg) {
   const int nst = max_slots + n_snap;
-  size_t o = 0;
-  auto mv = [&](void* dev, size_t n) {
-    if (save) CK(cudaMemcpyAsync(buf + o, dev, n, cudaMemcpyDeviceToHost, st));
-    else CK(cudaMemcpyAsync(dev, buf + o, n, cudaMemcpyHostToDevice, st));
-    o += n;
-  };
-  for (int l = 0; l < NL; l++) mv(ring + ((size_t)l * nst + slot) * RING * HD, (size_t)RING * HD * 2);
-  for (int i = 0; i < 3; i++) mv(pend_kv + ((size_t)i * nst + slot) * HD, HD * 4);
-  for (int i = 0; i < 3; i++) mv(pend_sc + ((size_t)i * nst + slot) * HD, HD * 4);
+  for (int l = 0; l < NL; l++) dev(ring + ((size_t)l * nst + slot) * RING * HD, (size_t)RING * HD * 2);
+  for (int i = 0; i < 3; i++) dev(pend_kv + ((size_t)i * nst + slot) * HD, HD * 4);
+  for (int i = 0; i < 3; i++) dev(pend_sc + ((size_t)i * nst + slot) * HD, HD * 4);
   int meta[5] = {0, 0, 0, 0, 0};
   if (save) {
     meta[0] = (int)eng_hist[slot].size();
     for (int i = 0; i < meta[0]; i++) meta[1 + i] = eng_hist[slot][i];
     meta[4] = slot_len[slot];
-    memcpy(buf + o, meta, sizeof meta);
-  } else {
-    memcpy(meta, buf + o, sizeof meta);
+  }
+  hostseg(meta, sizeof meta);
+  if (!save) {
     eng_hist[slot].assign(meta + 1, meta + 1 + meta[0]);
     slot_len[slot] = meta[4];
     cone_release(slot);
   }
-  o += sizeof meta;
   for (int pg : pages)
     for (int i = 0; i < NSRC; i++) {
-      mv(poolb(i) + (size_t)pg * rpp[i] * prow_b(), (size_t)rpp[i] * prow_b());
-      mv(ikey[i] + (size_t)pg * rpp[i] * ID, (size_t)rpp[i] * ID * 2);
+      dev(poolb(i) + (size_t)pg * rpp[i] * prow_b(), (size_t)rpp[i] * prow_b());
+      dev(ikey[i] + (size_t)pg * rpp[i] * ID, (size_t)rpp[i] * ID * 2);
     }
+}
+// Copy a slot's state + pages to (save) or from a host blob. Layout: rings [NL][RING][HD] bf16, pending kv / gate
+// [3][HD] f32 each, Engram history (count + 3) and length, then per page every source's pool rows and index keys.
+void DsModel::tier_state(int slot, const std::vector<int>& pages, uint8_t* buf, bool save) {
+  size_t o = 0;
+  tier_walk(slot, pages, save,
+            [&](void* d, size_t n) {
+              if (save) CK(cudaMemcpyAsync(buf + o, d, n, cudaMemcpyDeviceToHost, st));
+              else CK(cudaMemcpyAsync(d, buf + o, n, cudaMemcpyHostToDevice, st));
+              o += n;
+            },
+            [&](void* h, size_t n) {
+              if (save) memcpy(buf + o, h, n);
+              else memcpy(h, buf + o, n);
+              o += n;
+            });
   CK(cudaStreamSynchronize(st));
+}
+static bool write_all(int fd, const void* p, size_t n) {
+  const uint8_t* b = (const uint8_t*)p;
+  while (n) {
+    ssize_t k = write(fd, b, n);
+    if (k <= 0) return false;
+    b += k, n -= (size_t)k;
+  }
+  return true;
+}
+static bool read_all(int fd, void* p, size_t n) {
+  uint8_t* b = (uint8_t*)p;
+  while (n) {
+    ssize_t k = read(fd, b, n);
+    if (k <= 0) return false;
+    b += k, n -= (size_t)k;
+  }
+  return true;
+}
+// Streamed disk write: header, token ids (rank 0), then the blob through the staging buffer. Every full chunk is
+// written, forced to disk (sync_file_range) and dropped from the page cache, so the extra host memory is one chunk of
+// staging plus at most one chunk of dirty pages, whatever the snapshot's size.
+bool DsModel::tier_write_stream(const std::string& tmp, const void* hdr, size_t hdr_n, const std::vector<int>& toks,
+                                int slot, const std::vector<int>& pages) {
+  if (tier_stage.size() != tier_chunk) tier_stage.assign(tier_chunk, 0);
+  const int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+  if (fd < 0) return false;
+  bool ok = write_all(fd, hdr, hdr_n) && (toks.empty() || write_all(fd, toks.data(), toks.size() * 4));
+  off_t done = 0;  // bytes forced to disk and dropped
+  off_t pos = (off_t)lseek(fd, 0, SEEK_CUR);
+  size_t fill = 0;
+  auto flush = [&]() {
+    if (!ok || !fill) return;
+    CK(cudaStreamSynchronize(st));
+    ok = write_all(fd, tier_stage.data(), fill);
+    pos += (off_t)fill, fill = 0;
+    if (ok) {
+      sync_file_range(fd, done, pos - done, SYNC_FILE_RANGE_WAIT_BEFORE | SYNC_FILE_RANGE_WRITE | SYNC_FILE_RANGE_WAIT_AFTER);
+      posix_fadvise(fd, done, pos - done, POSIX_FADV_DONTNEED);
+      done = pos;
+    }
+  };
+  tier_walk(slot, pages, true,
+            [&](void* d, size_t n) {
+              uint8_t* p = (uint8_t*)d;
+              while (n && ok) {
+                const size_t k = std::min(n, tier_chunk - fill);
+                CK(cudaMemcpyAsync(tier_stage.data() + fill, p, k, cudaMemcpyDeviceToHost, st));
+                fill += k, p += k, n -= k;
+                if (fill == tier_chunk) flush();
+              }
+            },
+            [&](void* h, size_t n) {
+              uint8_t* p = (uint8_t*)h;
+              while (n && ok) {
+                CK(cudaStreamSynchronize(st));  // the staging bytes before it must have landed (in order anyway)
+                const size_t k = std::min(n, tier_chunk - fill);
+                memcpy(tier_stage.data() + fill, p, k);
+                fill += k, p += k, n -= k;
+                if (fill == tier_chunk) flush();
+              }
+            });
+  flush();
+  if (ok) ok = fdatasync(fd) == 0;
+  posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+  return close(fd) == 0 && ok;
+}
+// Streamed disk read into slot / pages, the inverse: the blob is read a chunk at a time into the staging buffer.
+bool DsModel::tier_read_stream(const std::string& path, int slot, const std::vector<int>& pages) {
+  if (tier_stage.size() != tier_chunk) tier_stage.assign(tier_chunk, 0);
+  const int fd = open(path.c_str(), O_RDONLY);
+  if (fd < 0) return false;
+  TierHdr hd{};
+  bool ok = read_all(fd, &hd, sizeof hd) && lseek(fd, (off_t)hd.ntoks * 4, SEEK_CUR) >= 0;
+  posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+  size_t have = 0, at = 0;  // bytes in the stage, bytes of it consumed
+  auto refill = [&]() {
+    CK(cudaStreamSynchronize(st));  // the stage's previous bytes have been copied to the GPU
+    const off_t p0 = lseek(fd, 0, SEEK_CUR);
+    ssize_t k = read(fd, tier_stage.data(), tier_chunk);
+    if (k <= 0) { ok = false; return; }
+    posix_fadvise(fd, p0, k, POSIX_FADV_DONTNEED);
+    have = (size_t)k, at = 0;
+  };
+  tier_walk(slot, pages, false,
+            [&](void* d, size_t n) {
+              uint8_t* p = (uint8_t*)d;
+              while (n && ok) {
+                if (at == have) refill();
+                if (!ok) break;
+                const size_t k = std::min(n, have - at);
+                CK(cudaMemcpyAsync(p, tier_stage.data() + at, k, cudaMemcpyHostToDevice, st));
+                at += k, p += k, n -= k;
+              }
+            },
+            [&](void* h, size_t n) {
+              uint8_t* p = (uint8_t*)h;
+              while (n && ok) {
+                if (at == have) refill();
+                if (!ok) break;
+                const size_t k = std::min(n, have - at);
+                memcpy(p, tier_stage.data() + at, k);
+                at += k, p += k, n -= k;
+              }
+            });
+  CK(cudaStreamSynchronize(st));
+  posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+  close(fd);
+  return ok;
 }
 static size_t tier_blob_bytes(size_t page_bytes, int npages) {
   return (size_t)NL * RING * HD * 2 + (size_t)6 * HD * 4 + 5 * 4 + (size_t)npages * page_bytes;
@@ -1123,6 +1240,24 @@ void DsModel::tier_put(uint64_t id, int sslot, const std::vector<int>& pages, co
   TierEnt e;
   e.L = L, e.npages = (int)pages.size(), e.bytes = tier_blob_bytes(page_bytes, e.npages), e.used = ++tier_clock;
   if (rank == 0) e.toks = toks;
+  if (tier_stream && !tier_dir.empty() && !tier_host_cap) {  // disk only: stream, no whole-snapshot host buffer
+    const std::string path = tier_path(id), tmp = path + ".tmp";
+    TierHdr hd{};
+    memcpy(hd.magic, "DSTIER01", 8);
+    hd.L = L, hd.npages = e.npages, hd.rank = rank, hd.ntoks = rank == 0 ? L : 0, hd.pg = PG;
+    hd.id = id, hd.page_bytes = page_bytes, hd.blob_bytes = e.bytes;
+    const bool ok = tier_write_stream(tmp, &hd, sizeof hd, rank == 0 ? toks : std::vector<int>(), sslot, pages);
+    if (ok && rename(tmp.c_str(), path.c_str()) == 0) e.disk = true, tier_disk_used += e.bytes;
+    else unlink(tmp.c_str()), fprintf(stderr, "ds: tier: rank %d could not write %s\n", rank, path.c_str());
+    if (!e.disk) return;
+    tier[id] = std::move(e);
+    tier_puts++;
+    if (rank == 0)
+      fprintf(stderr, "ds: tier put %016llx: %d tokens, %d pages, %.0f MiB, streamed (%zu MiB chunks) %.0f ms\n",
+              (unsigned long long)id, L, (int)pages.size(), tier[id].bytes / 1048576.0, tier_chunk >> 20, 1e3 * (now_s() - t0));
+    tier_trim();
+    return;
+  }
   std::vector<uint8_t> buf(e.bytes);
   tier_state(sslot, pages, buf.data(), true);
   const double t1 = now_s();
@@ -1164,6 +1299,10 @@ bool DsModel::tier_get(uint64_t id, int slot, const std::vector<int>& pages) {
   bool from_disk = false;
   if (!e.host.empty()) {
     tier_state(slot, pages, e.host.data(), false);
+  } else if (tier_stream) {
+    if (!tier_read_stream(tier_path(id), slot, pages)) DIE("tier: rank %d cannot read %s", rank, tier_path(id).c_str());
+    from_disk = true;
+    tier_disk_gets++;
   } else {
     std::vector<uint8_t> buf(e.bytes);
     FILE* fp = fopen(tier_path(id).c_str(), "rb");

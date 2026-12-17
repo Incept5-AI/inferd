@@ -215,6 +215,20 @@ class DsModel {
   void tier_trim();
   std::string tier_path(uint64_t id) const;
   void tier_state(int slot, const std::vector<int>& pages, uint8_t* buf, bool save);
+  // The same walk over a slot's state + pages, one segment at a time: dev(ptr, n) for device memory, hostseg(ptr, n)
+  // for the host-side metadata block. tier_state (a whole host blob) and the streamed disk path both use it.
+  void tier_walk(int slot, const std::vector<int>& pages, bool save, const std::function<void(void*, size_t)>& dev,
+                 const std::function<void(void*, size_t)>& hostseg);
+  // TIER_STREAM (default 1, dswarm 17 Dec): disk writes and reads go through one fixed staging buffer of TIER_CHUNK_MB
+  // (default 32) with sync_file_range + POSIX_FADV_DONTNEED per chunk, instead of a host vector of the whole snapshot
+  // (585 MiB at 190k tokens) plus that much dirty page cache. On a production Spark the whole-blob transient at the end of a 190k
+  // pack warm took MemAvailable under the memory guard's 4 GiB floor (17 Dec 02:09Z). Same file format, same bytes.
+  int tier_stream = env_int("TIER_STREAM", 1);
+  size_t tier_chunk = (size_t)std::max(1, env_int("TIER_CHUNK_MB", 32)) << 20;
+  std::vector<uint8_t> tier_stage;  // allocated on first use, tier_chunk bytes, kept
+  bool tier_write_stream(const std::string& tmp, const void* hdr, size_t hdr_n, const std::vector<int>& toks, int slot,
+                         const std::vector<int>& pages);
+  bool tier_read_stream(const std::string& path, int slot, const std::vector<int>& pages);
   void ctl_send(int type, const std::vector<int>& payload);
   void allreduce(float* x, size_t n);
   int forward_local(const StepHost& h);

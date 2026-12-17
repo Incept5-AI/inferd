@@ -23,6 +23,14 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
   unchanged). Snapshots stream through one pinned buffer (`TIER_BUF_MB`, 32), so a 200k-token snapshot never needs
   its size in host memory.
 
+### Fixed
+- DGX Spark, DeepSeek V4.1 Flash: the disk snapshot tier no longer holds a whole snapshot in host memory while it
+  writes or reads it. A 190k-token snapshot (585 MiB) was copied into one host buffer on each rank and written with
+  that much dirty page cache, a transient of about 1.2 GiB at the end of every long prefill; on a box running close to
+  its memory-guard floor that stopped the server. Writes and reads now go through one fixed staging buffer
+  (`TIER_CHUNK_MB`, 32) and each chunk is forced to disk and dropped from the page cache. Same files, same bytes;
+  `TIER_STREAM=0` restores the old path.
+
 ## [0.7.8] - 2026-12-16
 
 DeepSeek V4.1 Flash 1214 on a 256 GB Mac Studio, faster DeepSeek on the Mac from 4 to 64 agents, and Qwen4-35B-A3B
