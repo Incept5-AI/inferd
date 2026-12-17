@@ -177,6 +177,7 @@ inline srv::Engine engine(Scheduler& sch, int vocab, std::mutex& sch_mu, const s
       for (auto& t : arr_field(v, "mrope")) r.mrope.push_back(t.i());
       if (v.has("rope_delta")) r.rope_delta = v["rope_delta"].i();
       if (v.has("embeds")) r.embeds = base64_u16(str_field(v, "embeds", SIZE_MAX));
+      if (v.has("embeds_skip")) r.embeds_skip = (int)v["embeds_skip"].i();
       if (v.has("json_schema")) {  // structured output (src/core/grammar.h); a schema needs the "vocab" op first
         if (!gram::vocab()) {
           sch.emit(Event{id, {}, true, "error: json_schema needs the vocab op first", (int)r.prompt.size(), 0, 0});

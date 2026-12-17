@@ -619,6 +619,58 @@ def vision():
 _FRAME_OFFLOOP = 4 << 20  # bodies above this (embeds characters + 8 per token) are serialised in a worker thread
 
 
+# ---- Lazy image rows (packimg, 17 Dec; 0.7.9 prototype). A document pack with images is re-sent with every question,
+# and with its prefix cached the engine needs none of its image rows: yet every question base64-encoded and shipped all
+# of them (Qwen4, 39 figure sheets: ~240 MB of rows, ~3.5 s of a 3.7 s TTFT). The front end remembers which images the
+# engine has prefilled (by their content-key id runs) and leaves the rows of a LEADING run of such images out
+# ("embeds_skip": how many rows). The engine checks at admission that its cached prefix covers them; if not, it ends the
+# request at once with "error: embeds needed" and submit() resends it with every row. INFERD_LAZY_EMBEDS=0 turns it off.
+LAZY_EMBEDS = os.environ.get("INFERD_LAZY_EMBEDS", "1") != "0"
+_IMG_SEEN = collections.OrderedDict()   # content-key run (bytes of a hash) -> None, least recently used first
+_IMG_SEEN_MAX = 65536
+
+
+def _image_runs(tokens, vocab):
+    """[(start, end)] of the runs of content-key ids (>= vocab) in a prompt: one run per image."""
+    runs, i, n = [], 0, len(tokens)
+    while i < n:
+        if tokens[i] >= vocab:
+            j = i
+            while j < n and tokens[j] >= vocab:
+                j += 1
+            runs.append((i, j))
+            i = j
+        else:
+            i += 1
+    return runs
+
+
+def _lazy_embeds(out, tokens, emb, vocab):
+    if not LAZY_EMBEDS or not vocab or isinstance(emb, (bytes, bytearray, memoryview)):
+        return
+    chunks = tuple(emb)
+    runs = _image_runs(tokens, vocab)
+    if len(runs) != len(chunks):  # adjacent images merged into one run, or another layout: send everything
+        return
+    import hashlib
+    keys = [hashlib.blake2b(array.array("q", tokens[a:b]).tobytes(), digest_size=16).digest() for a, b in runs]
+    n = 0
+    while n < len(keys) and keys[n] in _IMG_SEEN:
+        n += 1
+    out["_lazy"] = {"keys": keys, "all": out["embeds"]}
+    if n:
+        out["embeds"] = Embeds(chunks[n:])
+        out["embeds_skip"] = sum(b - a for a, b in runs[:n])
+
+
+def _img_mark_seen(keys):
+    for k in keys:
+        _IMG_SEEN[k] = None
+        _IMG_SEEN.move_to_end(k)
+    while len(_IMG_SEEN) > _IMG_SEEN_MAX:
+        _IMG_SEEN.popitem(last=False)
+
+
 class Embeds:
     """A prompt's image rows (bf16 bytes, in prompt order) as the adapter's chunks: never joined, and never a base64
     Python string (issue #24). Until 0.7.2 a request with images held its rows four times over as it was sent: the
@@ -778,6 +830,46 @@ class Engine:
                 q.put_nowait({"id": rid, "done": "error: engine disconnected", "p": 0, "c": 0, "cached": 0})
 
     async def submit(self, rid, body, op="gen"):
+        """_submit_raw, plus lazy image rows (_lazy_embeds): a request sent without some rows that the engine refuses
+        with "error: embeds needed" is sent again with every row; a request whose prefill starts marks its images
+        as held by the engine."""
+        lazy = body.get("_lazy") if op == "gen" else None
+        if lazy is None:
+            return await self._submit_raw(rid, {k: v for k, v in body.items() if k != "_lazy"}, op)
+        body = {k: v for k, v in body.items() if k != "_lazy"}
+        q = await self._submit_raw(rid, body, op)
+        out = asyncio.Queue()
+
+        async def relay(q):
+            first = True
+            while True:
+                try:
+                    ev = await asyncio.wait_for(q.get(), 5.0)
+                except asyncio.TimeoutError:
+                    if self.queues.get(rid) is not q:  # released (client gone): nothing more will arrive
+                        return
+                    continue
+                if first:
+                    first = False
+                    done = str(ev.get("done") or "")
+                    if done.startswith("error: embeds needed") and body.get("embeds_skip"):
+                        self.lazy_misses += 1
+                        full = dict(body, embeds=lazy["all"])
+                        full.pop("embeds_skip", None)
+                        q = await self._submit_raw(rid, full, op)
+                        first = True
+                        continue
+                    if not done.startswith("error"):
+                        _img_mark_seen(lazy["keys"])
+                out.put_nowait(ev)
+                if "done" in ev:
+                    return
+        self.background(relay(q))
+        return out
+
+    lazy_misses = 0
+
+    async def _submit_raw(self, rid, body, op="gen"):
         # A small frame is serialised before anything is registered (a cancellation here leaves nothing behind) and
         # outside the lock. A large one (image rows, a very long prompt) is built in a worker thread once the lock is
         # held, so at most one exists at a time however many requests are waiting (issue #24: with an engine that had
@@ -1611,6 +1703,8 @@ def render(body):
             else:
                 tokens, emb, mrope, delta = v.prepare(body["messages"], tools=tools, **kw)
         out = {"tokens": tokens, "embeds": Embeds(emb)}  # the adapter's chunks; base64 only inside the frame
+        if getattr(v, "emb_chunks", False):  # the Qwen towers on the core scheduler (other engines take every row)
+            _lazy_embeds(out, tokens, emb, getattr(v, "vocab", None))
         pts = snap_points(tokens, True, final_turn=agp and not cont)
         if pts:
             out["snap_at"] = pts
