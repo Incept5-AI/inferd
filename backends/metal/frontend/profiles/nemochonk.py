@@ -16,6 +16,7 @@
       inkling._Call, so arguments stream and a call cut off by max_tokens stays open (incomplete).
 All markers are single special tokens, so they decode whole; a trailing partial marker is still held back defensively.
 """
+import os
 import re
 
 from profiles.inkling import _Call
@@ -48,8 +49,11 @@ class NemoChonk:
             # Thinking off (lane nemochonk, 17 Dec): the template's lowest effort ("low") still reasons for > 1,024
             # tokens on agent-sized tasks, so "off" renders low AND opens the reply with an empty, closed think block
             # (prompt below). Not an official Mistral mode: measured separately (README, nemochonk-2026-12-17).
+            # INFERD_NC_THINK_OFF=low: thinking off is plain effort low WITH its reasoning (Mistral's lowest supported
+            # setting; the benchmark arm "what a user gets"), no empty think block.
             kw["reasoning_effort"] = "low"
-            kw["_nc_nothink"] = True
+            if os.environ.get("INFERD_NC_THINK_OFF", "empty") != "low":
+                kw["_nc_nothink"] = True
         elif eff is not None:
             kw["reasoning_effort"] = _EFFORT.get(str(eff).lower(), "high")
         return kw
