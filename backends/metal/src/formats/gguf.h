@@ -53,6 +53,9 @@ inline TypeInfo type_info(uint32_t t) {
     case Q5_1: return {"Q5_1", 32, 24, true};
     case Q2_K: return {"Q2_K", 256, 84, false};
     case MXFP4: return {"MXFP4", 32, 17, false};
+    case 100: return {"NVFP4 (type 100 rows)", 256, 144, false};  // inferd native rows (nvfp4.h; + a 16-byte row header)
+    case 1001: return {"I8 rows", 1, 1, true};   // Basalt int8 rows + fp32 row scale (basalt.h)
+    case 1002: return {"FP8 rows", 1, 1, true};  // Basalt E4M3 rows + bf16 row scale (basalt.h)
     default: return {"unsupported", 0, 0, false};
   }
 }
@@ -277,6 +280,8 @@ struct GgufSource : TensorSource {
     fprintf(stderr, "invalid GGUF file %s: %s\n", dir.c_str(), what.c_str());
     exit(1);
   }
+  struct Bare {};
+  explicit GgufSource(Bare) {}  // a subclass that fills the index itself (BasaltShard, basalt.h)
   explicit GgufSource(const std::string& path) {
     dir = path;
     fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
@@ -408,7 +413,7 @@ struct GgufSource : TensorSource {
   std::map<std::string, uint64_t> raw_off;
 
   // fp32 values of tensor `name`, rows [r0, r0 + nr) of its canonical [.., K] layout (nr < 0: all)
-  std::vector<float> dequant_rows(const std::string& name, int64_t r0 = 0, int64_t nr = -1) const {
+  virtual std::vector<float> dequant_rows(const std::string& name, int64_t r0 = 0, int64_t nr = -1) const {
     const TensorInfo& ti = t.at(name);
     const uint32_t ty = gtype.at(name);
     const gguf::TypeInfo inf = gguf::type_info(ty);
@@ -434,7 +439,7 @@ struct GgufSource : TensorSource {
   }
   // The stored blocks of rows [r0, r0 + nr) of tensor `name` (canonical [.., K] layout), copied as they are into dst
   // (nr x row_bytes bytes): the native-block path (GGUF_NATIVE). Every bound is checked here again, not only at parse.
-  size_t row_bytes(const std::string& name) const {
+  virtual size_t row_bytes(const std::string& name) const {
     const TensorInfo& ti = t.at(name);
     const gguf::TypeInfo inf = gguf::type_info(gtype.at(name));
     if (!inf.block || ti.shape.back() % inf.block) bad(name + ": rows are not whole blocks");
@@ -446,7 +451,7 @@ struct GgufSource : TensorSource {
     for (size_t i = 0; i + 1 < ti.shape.size(); i++) rows *= ti.shape[i];
     return rows;
   }
-  void read_raw_rows(const std::string& name, int64_t r0, int64_t nr, void* dst, size_t cap) const {
+  virtual void read_raw_rows(const std::string& name, int64_t r0, int64_t nr, void* dst, size_t cap) const {
     const size_t rb = row_bytes(name);
     const int64_t rows = rows_of(name);
     if (r0 < 0 || nr < 0 || r0 > rows || nr > rows - r0) bad(name + ": raw row range");

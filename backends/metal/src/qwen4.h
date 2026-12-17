@@ -318,6 +318,10 @@ struct PleTable {
     const std::string head = prefix.substr(0, prefix.size() - std::string("shards.").size());
     if (const formats::Qwen4HfSource* nv = ck.nv_native())
       if (const auto* f = nv->ngram_fp8(head.substr(0, head.size() - 1))) return load_fp8(*f, ng);
+    if (const formats::GgufQwen4Source* gq = ck.gguf_native()) {
+      formats::GgufQwen4Source::NgramIq4 f;
+      if (gq->ngram_iq4(head.substr(0, head.size() - 1), f)) return load_iq4(f, ng);
+    }
     if (!ck.has(prefix + "0.weight") && ck.has(head + "0.weight")) return load_heads(g, ck, head);
     std::vector<std::string> names;
     for (int i = 0; ck.has(prefix + std::to_string(i) + ".weight"); i++) names.push_back(prefix + std::to_string(i));
@@ -360,7 +364,26 @@ struct PleTable {
   std::vector<const uint8_t*> fp8;
   int64_t fp8_R = 0;
   float fp8_scale = 0;
-  bool on_ssd() const { return !mapped.empty() || !fp8.empty(); }  // rows gathered on the host (no GPU table)
+  // A Basalt pack's IQ4_NL table (basalt lane): rows of W values as W / 32 blocks {fp16 d, 16 bytes of 4-bit indices
+  // into kIQ4NL}, mapped from the pack and read per step on the host: row = bf16(d x kIQ4NL[q]), the value the table holds
+  // (d x an int8 is exact in fp32), rounded once to bf16 as every host-row path here.
+  const uint8_t* iq4 = nullptr;
+  size_t iq4_rb = 0;
+  bool on_ssd() const { return !mapped.empty() || !fp8.empty() || iq4; }  // rows gathered on the host (no GPU table)
+  void load_iq4(const formats::GgufQwen4Source::NgramIq4& f, const NGram* ng) {
+    if (f.W % 32 || f.W > 4096 || f.rows < 1) { fprintf(stderr, "PLE: IQ4_NL table shape\n"); exit(1); }
+    if (ng) {
+      if (ng->size.size() != f.sizes.size()) { fprintf(stderr, "PLE: IQ4_NL table has %zu heads, the config %zu\n", f.sizes.size(), ng->size.size()); exit(1); }
+      for (size_t h = 0; h < f.sizes.size(); h++)
+        if (ng->size[h] != f.sizes[h] || ng->offset[h] != f.offs[h]) { fprintf(stderr, "PLE: IQ4_NL table head %zu differs from the config's\n", h); exit(1); }
+    }
+    iq4_rb = (size_t)f.W / 32 * 18;
+    TensorInfo ti{f.fd, "U8", {f.rows, (int64_t)iq4_rb}, (size_t)f.off, (size_t)f.rows * iq4_rb};
+    iq4 = map_tensor(ti);
+    W = (int)f.W, bits = 8, rows_per_part = 1;
+    fprintf(stderr, "PLE: IQ4_NL n-gram table read from the Basalt pack per step (%lld rows, %.1f GiB)\n", (long long)f.rows,
+            (double)f.rows * iq4_rb / (1 << 30));
+  }
   void load_fp8(const formats::Qwen4HfSource::NgramFp8& f, const NGram* ng) {
     if (f.W % 64 || f.W > 4096 || f.R < 1 || f.shards.empty()) { fprintf(stderr, "PLE: FP8 table shape\n"); exit(1); }
     if (ng) {  // the engine's own head sizes and offsets (from the config) must be the checkpoint's
@@ -389,6 +412,25 @@ struct PleTable {
   }
   // out[i * heads * W + h * W + d] for ids[i * heads + h], i < n.
   void host_rows(const int* ids, int n, int heads, uint16_t* out) const {
+    if (iq4) {
+      const uint8_t* base = iq4;
+      const size_t rb = iq4_rb;
+      const int width = W;
+      dispatch_apply((size_t)n * heads, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t k) {
+        const uint8_t* r = base + (size_t)ids[k] * rb;
+        uint16_t* o = out + k * width;
+        for (int b = 0; b < width / 32; b++) {
+          const uint8_t* blk = r + b * 18;
+          uint16_t hd; memcpy(&hd, blk, 2);
+          const float d = formats::f16_f(hd);
+          for (int i = 0; i < 16; i++) {
+            o[b * 32 + i] = to_bf(d * (float)formats::gguf::kIQ4NL[blk[2 + i] & 15]);
+            o[b * 32 + 16 + i] = to_bf(d * (float)formats::gguf::kIQ4NL[blk[2 + i] >> 4]);
+          }
+        }
+      });
+      return;
+    }
     if (!fp8.empty()) {
       const uint8_t* const* sh = fp8.data();
       const int64_t R = fp8_R;

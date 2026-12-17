@@ -46,9 +46,14 @@ struct Checkpoint {
   std::string path0;
   mutable std::unique_ptr<formats::GgufQwen4Source> gq_reopen;
   const formats::GgufQwen4Source* gguf_native() const {
-    if (!knob::i(KN::GGUF_NATIVE)) return nullptr;
+    const bool pack = formats::basalt::is_pack(path0);  // a Basalt pack: its experts and n-gram table are always native
+    if (!pack && !knob::i(KN::GGUF_NATIVE)) return nullptr;
     if (auto* c = dynamic_cast<const formats::ConvertedSource*>(src.get()))
       if (auto* q = dynamic_cast<const formats::GgufQwen4Source*>(c->inner.get())) return q->native ? q : nullptr;
+    if (pack) {
+      if (!gq_reopen) gq_reopen = std::make_unique<formats::GgufQwen4Source>(path0);
+      return gq_reopen.get();
+    }
     const std::string gg = gguf_entry(path0);
     if (gg.empty() || gguf_arch(gg) != "qwen4exp") return nullptr;
     if (!gq_reopen) gq_reopen = std::make_unique<formats::GgufQwen4Source>(gg);
@@ -78,8 +83,10 @@ struct Checkpoint {
     const int qb = quant >= 0 ? quant : knob::i(KN::LOAD_QUANT);
     // A .gguf file (llama.cpp): the qwen35 architecture, every tensor dequantised to bf16 (GgufQwen35Source), then
     // LOAD_QUANT's MLX re-quantisation on top when set (the default for machines where bf16 does not fit: load_plan).
-    const std::string gg = gguf_entry(d);
-    if (!gg.empty() && gguf_arch(gg) == "qwen4exp") {
+    // A Basalt pack (formats/basalt.h): Qwen4 through the same map as a qwen4exp GGUF; its int8 linears go to MLX affine
+    // 8 from their stored codes (affine_direct), the rest at its precision class as a GGUF's.
+    const std::string gg = formats::basalt::is_pack(d) ? d : gguf_entry(d);
+    if (!gg.empty() && (formats::basalt::is_pack(gg) || gguf_arch(gg) == "qwen4exp")) {
       // A Qwen4 GGUF (llama.cpp qwen4exp; split files included): every tensor dequantised to bf16 by the Qwen4 map,
       // then each linear re-quantised to MLX affine at its GGUF type's precision class (8: Q5_K and wider, F16/BF16;
       // 4: 4-bit types and below), group 64; LOAD_QUANT=8 instead takes every linear to 8 bits.

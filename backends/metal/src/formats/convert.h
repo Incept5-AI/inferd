@@ -390,12 +390,19 @@ struct ConvertedSource : TensorSource {
     const int64_t K = w.shape.back();
     int64_t N = 1;
     for (size_t i = 0; i + 1 < w.shape.size(); i++) N *= w.shape[i];
-    std::vector<uint16_t> src((size_t)N * K);
-    inner->read(w, src.data());
     auto qz = std::make_shared<Quant>();
     qz->q.resize((size_t)N * K * bits / 8);
     qz->s.resize((size_t)N * (K / gs));
     qz->b.resize(qz->s.size());
+    if (inner->affine_direct(w, bits, gs, qz->q.data(), qz->s.data(), qz->b.data())) {  // stored codes, no bf16 round trip
+      std::lock_guard<std::mutex> l(mu);
+      conv_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+      conv_out += qz->q.size() + qz->s.size() * 4;
+      conv_n++;
+      return qz;
+    }
+    std::vector<uint16_t> src((size_t)N * K);
+    inner->read(w, src.data());
     const int64_t chunk = 64, nchunks = (N + chunk - 1) / chunk;
     const uint16_t* sp = src.data();
     uint8_t* qp = qz->q.data();

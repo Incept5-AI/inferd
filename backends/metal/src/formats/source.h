@@ -43,6 +43,9 @@ struct TensorSource {
   const json::Value& config() const { return cfg; }
   const std::map<std::string, TensorInfo>& tensors() const { return t; }
   virtual void read(const TensorInfo& ti, void* dst) const = 0;  // exactly ti.nbytes into dst
+  // A linear this source can write as MLX affine (codes, bf16 scales and biases; `bits` wide, groups of `gs`) without
+  // reading it as bf16 first (Basalt's int8 rows: basalt.h). false: ConvertedSource quantises the bf16 read as usual.
+  virtual bool affine_direct(const TensorInfo&, int /*bits*/, int /*gs*/, uint8_t*, uint16_t*, uint16_t*) const { return false; }
   virtual std::string id() const = 0;
   virtual std::string kind() const = 0;
   std::string note;  // a start-up line about how this source was opened (e.g. a conversion-cache hit), or empty

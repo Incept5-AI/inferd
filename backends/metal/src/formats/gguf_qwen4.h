@@ -32,6 +32,7 @@
 #include <regex>
 #include <set>
 #include "gguf.h"
+#include "basalt.h"
 #include "../core/config.h"
 
 namespace formats {
@@ -69,6 +70,7 @@ struct GgufQwen4Source : TensorSource {
   static int bits_class(uint32_t ty, int mid) {
     switch (ty) {
       case gguf::F32: case gguf::F16: case gguf::BF16: case gguf::Q8_0: case gguf::Q6_K: return 8;
+      case basalt::kI8Row: case basalt::kF8Row: return 8;  // Basalt int8 / FP8 rows (basalt.h)
       case gguf::Q5_K: case gguf::Q5_0: case gguf::Q5_1: return mid;
       default: return 4;  // Q4_0, Q4_K, IQ4_NL, IQ4_XS, Q3_K, IQ3_S (and anything narrower)
     }
@@ -81,7 +83,8 @@ struct GgufQwen4Source : TensorSource {
   bool native = false;
   std::map<std::string, std::string> native_src;  // canonical weight name -> source tensor
   static bool native_type(uint32_t ty) {
-    return ty == gguf::Q4_K || ty == gguf::Q5_K || ty == gguf::Q6_K || ty == gguf::Q8_0 || ty == gguf::IQ4_XS;
+    return ty == gguf::Q4_K || ty == gguf::Q5_K || ty == gguf::Q6_K || ty == gguf::Q8_0 || ty == gguf::IQ4_XS ||
+           ty == nvfp4::kType;  // Basalt's NVFP4 experts, repacked to type-100 rows by BasaltShard
   }  // "TYPE -> N-bit" -> (tensors, 0)
 
   // The shards of a split GGUF (<stem>-0000k-of-0000n.gguf, split.count), opened in order; a single file as is.
@@ -99,12 +102,24 @@ struct GgufQwen4Source : TensorSource {
     return v;
   }
 
+  // A Basalt pack (basalt.h): one shard that serves the pack's own storage. Its experts (NVFP4) and n-gram table
+  // (IQ4_NL) are always native (GGUF_NATIVE is not consulted), its int8 linears go to MLX affine 8 by affine_direct.
+  bool basalt = false;
+  const BasaltShard* pack() const { return basalt ? static_cast<const BasaltShard*>(shards[0].get()) : nullptr; }
   explicit GgufQwen4Source(const std::string& first) {
-    native = knob::i(KN::GGUF_NATIVE) != 0;
+    if (basalt::is_pack(first)) {
+      basalt = true;
+      shards.push_back(std::make_unique<BasaltShard>(first));
+    } else {
+      for (auto& p : shard_paths(first)) shards.push_back(std::make_unique<GgufSource>(p));
+    }
+    init(first);
+  }
+  void init(const std::string& first) {
+    native = basalt || knob::i(KN::GGUF_NATIVE) != 0;
     mid_bits = knob::i(KN::GGUF_MID_BITS);
     if (mid_bits == 0) mid_bits = 8;  // default: never below the source
     if (mid_bits != 4 && mid_bits != 8) bad("GGUF_MID_BITS must be 0 (default, = 8), 4 or 8");
-    for (auto& p : shard_paths(first)) shards.push_back(std::make_unique<GgufSource>(p));
     dir = first;
     if (g0().cfg["general.architecture"].s != "qwen4exp") bad("general.architecture is " + g0().cfg["general.architecture"].s + ", not qwen4exp");
     if (g0().cfg.has("split.count") && (size_t)meta("split.count") != shards.size()) bad("split.count does not match the shard files");
@@ -349,6 +364,10 @@ struct GgufQwen4Source : TensorSource {
         if (!has("per_layer_token_embd.weight")) bad("per_layer_token_embd.weight missing");
         const TensorInfo& pe = src_info("per_layer_token_embd.weight");
         if (pe.shape.back() != ple_d) bad("per_layer_token_embd row width " + std::to_string(pe.shape.back()) + " != " + std::to_string(ple_d));
+        if (basalt) {  // the IQ4_NL table is read per step from the mapped pack (PleTable::load_iq4): no head tensors
+          if (pe.shape[0] < (int64_t)(ple_offs.back() + ple_sizes.back())) bad("per_layer_token_embd has fewer rows than the heads' total");
+          ple_prefix = pp + "ple_embedding.ngram_embedding";
+        } else
         for (size_t h = 0; h < ple_sizes.size(); h++)
           put(pp + "ple_embedding.ngram_embedding." + std::to_string(h) + ".weight",
               rows_of("per_layer_token_embd.weight", (int64_t)ple_offs[h], (int64_t)ple_sizes[h]), Perm::None, true);
@@ -393,6 +412,17 @@ struct GgufQwen4Source : TensorSource {
   }
   std::vector<double> ple_sizes, ple_offs, ple_mults;
   int64_t ple_d = 0;
+  std::string ple_prefix;  // a Basalt pack: the canonical ngram_embedding prefix whose table is native (else empty)
+  struct NgramIq4 { int fd; uint64_t off; int64_t rows, W; std::vector<int64_t> sizes, offs; };
+  // The IQ4_NL n-gram table of a Basalt pack (rows of W values, W / 32 blocks of 18 B), for PleTable::load_iq4
+  bool ngram_iq4(const std::string& canon_prefix, NgramIq4& out) const {
+    const BasaltShard* p = pack();
+    if (!p || canon_prefix != ple_prefix || !p->ple_rows) return false;
+    out = {p->fd, p->ple_off, p->ple_rows, p->ple_W, {}, {}};
+    for (double v : ple_sizes) out.sizes.push_back((int64_t)v);
+    for (double v : ple_offs) out.offs.push_back((int64_t)v);
+    return true;
+  }
 
   // A native expert stack: the canonical weights' source tensors [E, N_i, K] (one GGUF type), stacked along N per
   // expert as [E][sum N_i][row bytes] exactly as the file stores each row's blocks.
@@ -409,9 +439,10 @@ struct GgufQwen4Source : TensorSource {
       if (si.shape.size() != 3) bad(s + ": a native expert stack must be [E, N, K]");
       const int64_t E = si.shape[0], N = si.shape[1], K = si.shape[2];
       const gguf::TypeInfo inf = gguf::type_info(ty);
-      if (!native_type(ty) || !inf.block || K % inf.block || K % 512 || E < 1 || E > 4096 || N < 1 || N > (1 << 20) || K > (1 << 20))
+      if (!native_type(ty) || !inf.block || K % inf.block || K % 512 || E < 1 || E > 4096 || N < 1 || N > (1 << 20) || K > (1 << 20) ||
+          (ty == nvfp4::kType && !basalt))
         bad(s + ": unsupported native stack (" + inf.name + " [" + std::to_string(E) + ", " + std::to_string(N) + ", " + std::to_string(K) + "])");
-      if (st.srcs.empty()) { st.type = ty; st.E = (int)E; st.K = (int)K; st.rb = (size_t)(K / inf.block) * inf.bytes; }
+      if (st.srcs.empty()) { st.type = ty; st.E = (int)E; st.K = (int)K; st.rb = ty == nvfp4::kType ? nvfp4::row_bytes(K) : (size_t)(K / inf.block) * inf.bytes; }
       else if (ty != st.type || E != st.E || K != st.K)
         bad(s + ": parts of one native stack differ in type or shape (" + inf.name + " vs " + gguf::type_info(st.type).name + ")");
       if (shards[shard_of(s)]->row_bytes(s) != st.rb) bad(s + ": row bytes");
@@ -448,6 +479,47 @@ struct GgufQwen4Source : TensorSource {
   int bits_for(const std::string& c) const {
     auto it = m.find(c);
     return it == m.end() ? 0 : it->second.bits;
+  }
+
+  // Basalt's int8 rows straight to MLX affine 8-bit: code = c + 128, scale = bf16(s), bias = -128 x bf16(s) (exact: a
+  // power-of-two multiple), so a value is bf16(s) x c: the stored int8 code times its row scale rounded once to bf16
+  // (relative 2^-9), where a bf16 read then MLX's rule would round every value and then re-quantise it. The same row
+  // and column moves as read() (V-head order, concatenated parts); the row scale follows its row.
+  bool affine_direct(const TensorInfo& ti, int bits, int gs, uint8_t* q, uint16_t* s, uint16_t* b) const override {
+    if (!basalt || bits != 8 || ti.fd >= 0 || !by_fd.count(ti.fd)) return false;
+    const auto& mp = m.at(by_fd.at(ti.fd));
+    for (auto& pt : mp.parts) if (shards[pt.shard]->gtype.at(pt.src) != basalt::kI8Row) return false;
+    if (mp.perm != Perm::None && mp.perm != Perm::VRowsQkv && mp.perm != Perm::VRows && mp.perm != Perm::VCols) return false;
+    const BasaltShard& p = *pack();
+    std::vector<int8_t> c, cc;
+    std::vector<float> sc, ss;
+    for (auto& pt : mp.parts) {
+      p.read_rowq(pt.src, pt.r0, pt.nr, cc, ss);
+      c.insert(c.end(), cc.begin(), cc.end());
+      sc.insert(sc.end(), ss.begin(), ss.end());
+    }
+    const int64_t rows = (int64_t)sc.size(), K = rows ? (int64_t)c.size() / rows : 0;
+    if (!rows || K % gs || (int64_t)c.size() != rows * K || ti.shape.back() != K) bad("affine_direct: shape");
+    std::vector<int8_t> y(c.size());
+    std::vector<float> ys(sc.size());
+    const int64_t vstart = (int64_t)2 * nk * dk;
+    for (int64_t r = 0; r < rows; r++) {
+      int64_t to = r;
+      if (mp.perm == Perm::VRowsQkv) to = r < vstart ? r : vstart + grouped_of_tiled(r - vstart, dv);
+      else if (mp.perm == Perm::VRows) to = grouped_of_tiled(r, dv);
+      ys[to] = sc[r];
+      if (mp.perm == Perm::VCols)
+        for (int64_t k = 0; k < K; k++) y[(size_t)to * K + grouped_of_tiled(k, dv)] = c[(size_t)r * K + k];
+      else memcpy(&y[(size_t)to * K], &c[(size_t)r * K], (size_t)K);
+    }
+    const int64_t G = K / gs;
+    for (int64_t r = 0; r < rows; r++) {
+      const uint16_t sb = f_bf16(ys[r]);
+      const uint16_t bb = f_bf16(-128.0f * bf16_f(sb));
+      for (int64_t g = 0; g < G; g++) s[r * G + g] = sb, b[r * G + g] = bb;
+      for (int64_t k = 0; k < K; k++) q[(size_t)r * K + k] = (uint8_t)((int)y[(size_t)r * K + k] + 128);
+    }
+    return true;
   }
 
   // tiled index -> grouped index of one V-head unit: llama.cpp wrote grouped [k][r][d] as tiled [r][k][d]
