@@ -121,6 +121,9 @@ for i in $(seq 1 400); do
   sleep 2
 done
 grep "listening on" $LOGS/inferd.log || { echo "inferd failed"; tail $LOGS/inferd.log; exit 1; }
+# a path into the HF cache written with ".." (e.g. ~/models/../.cache/huggingface/...) must still map to /hf: a
+# snapshot directory mounted on its own holds only symlinks to ../../blobs, which do not resolve in the container
+case "$SNAP" in */../*|*/./*) SNAP=$(realpath -s -m "$SNAP");; esac
 CSNAP=/hf/${SNAP#$HOME/.cache/huggingface/}
 SNAPMNT=""  # a checkpoint outside the HF cache (e.g. ~/models/<name>): mounted read-only at /snap
 case "$SNAP" in $HOME/.cache/huggingface/*) ;; *) SNAPMNT="-v $(dirname "$SNAP"):/snap:ro"; CSNAP=/snap/$(basename "$SNAP");; esac
