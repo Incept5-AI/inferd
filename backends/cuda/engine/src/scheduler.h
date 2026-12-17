@@ -45,6 +45,7 @@ struct Req {
   int rope_delta = 0;             // positions after the prompt: p + rope_delta (with mrope)
   std::unordered_set<int> stop;
   std::vector<int> snap_at;  // prompt positions worth a prefix-cache snapshot (sorted)
+  bool prefix_waited = false;  // PREFIX_WAIT_MIN: counted once
   int turn_snap = -1;        // the final turn header's position (a conversation's own snapshot, not a shared hint)
   int src_len = 0;           // the snapshot this request restored from (length, hash), 0: none
   uint64_t src_hash = 0;
@@ -887,9 +888,32 @@ class Scheduler {
     }
   }
 
+  // PREFIX_WAIT_MIN (tokens; 0 = off, the default): a waiting request whose prompt starts with one of a RUNNING request's
+  // snapshot points (at least this many tokens) that the running one has not prefilled past yet is not admitted until
+  // that snapshot exists; it then resumes from it. Requests behind it are admitted meanwhile. Without it a cold fan-out
+  // (one document, N sub-agents sent together) prefills the document N times, one after the other: 190k tokens, 4
+  // sub-agents, TTFT 266 / 266 / 535 / 802 s on two R&D Sparks (lane ptc, 17 Dec).
+  int prefix_wait_min = env_int("PREFIX_WAIT_MIN", 0);
+  long stat_prefix_waits = 0;
+  bool waits_for_inflight(const Req& r) const {
+    const int P = (int)r.prompt.size();
+    for (auto& q : running) {
+      if (q->prefilled >= (int)q->prompt.size()) continue;  // done prefilling: its snapshots exist (or never will)
+      for (int sp : q->snap_at)
+        if (sp >= prefix_wait_min && sp > q->prefilled && sp < P && sp <= (int)q->prompt.size() &&
+            std::equal(q->prompt.begin(), q->prompt.begin() + sp, r.prompt.begin()))
+          return true;
+    }
+    return false;
+  }
   void admit() {
-    while (!waiting.empty() && !free_slots.empty()) {
-      auto r = waiting.front();
+    for (auto wit = waiting.begin(); wit != waiting.end() && !free_slots.empty();) {
+      auto r = *wit;
+      if (prefix_wait_min > 0 && waits_for_inflight(*r)) {
+        if (!r->prefix_waited) r->prefix_waited = true, stat_prefix_waits++;
+        ++wit;
+        continue;
+      }
       int P = (int)r->prompt.size();
       int need = cdiv(P + r->max_tokens + block + 1, PAGE);
       // longest snapshot that is a prefix of the prompt (leaving at least one token to compute)
@@ -925,7 +949,7 @@ class Scheduler {
       while ((int)free_pages.size() < fresh && evict_one(best, true)) {
       }
       if ((int)free_pages.size() < fresh) break;  // FIFO: wait for pages
-      waiting.pop_front();
+      wit = waiting.erase(wit);
       r->slot = free_slots.back();
       free_slots.pop_back();
       for (int i = 0; i < shared; i++) {

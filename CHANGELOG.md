@@ -23,6 +23,12 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
   unchanged). Snapshots stream through one pinned buffer (`TIER_BUF_MB`, 32), so a 200k-token snapshot never needs
   its size in host memory.
 
+### Added
+- DGX Spark: `PREFIX_WAIT_MIN` (tokens, default 0 = off). A waiting request whose prompt starts with a snapshot point
+  (at least this long) that a running request is still prefilling waits for that snapshot and resumes from it, while
+  requests behind it are admitted. A cold fan-out (one long document, N sub-agents at once) then prefills the document
+  once instead of N times in a row.
+
 ### Fixed
 - DGX Spark, DeepSeek V4.1 Flash: end-of-turn snapshots are no longer written through to the disk tier (they still spill
   when evicted). With a 190k-token pack every question wrote another 585 MiB a rank and stalled the step loop for up to
