@@ -94,7 +94,7 @@ panel. Some of what we found:
 What exact costs, and you choose per server: on a 512 GB Mac Studio, 256 Qwen4-35B-A3B agents on 8k wrote 2,318 tok/s
 under exact and 2,813 under fast (18% less; `quick64.py`). On a DGX Spark, 64 agents on 16k wrote 640 against 711 (10%
 less; agent-test sweep), and exact's full-precision cache holds fewer agents: the Spark was sized for 128 under exact
-against 256 under fast. The quality data: [docs/BENCHMARKS.md §6](docs/BENCHMARKS.md#6-quality); what
+against 256 under fast. The quality data: [docs/BENCHMARKS.md §4](docs/BENCHMARKS.md#4-quality); what
 each preset promises: [docs/PRESETS.md](docs/PRESETS.md).
 
 ## What's new in 0.7.8
