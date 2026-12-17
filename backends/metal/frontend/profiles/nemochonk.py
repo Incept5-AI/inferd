@@ -44,14 +44,18 @@ class NemoChonk:
         kw = dict(kw)
         on = kw.pop("enable_thinking", True)
         eff = kw.get("reasoning_effort")
-        if not on:
+        if not on or (eff is not None and str(eff).lower() in ("none", "off")):
+            # Thinking off (lane nemochonk, 17 Dec): the template's lowest effort ("low") still reasons for > 1,024
+            # tokens on agent-sized tasks, so "off" renders low AND opens the reply with an empty, closed think block
+            # (prompt below). Not an official Mistral mode: measured separately (README, nemochonk-2026-12-17).
             kw["reasoning_effort"] = "low"
+            kw["_nc_nothink"] = True
         elif eff is not None:
             kw["reasoning_effort"] = _EFFORT.get(str(eff).lower(), "high")
         return kw
 
     def prompt(self, text, kw):
-        return text
+        return text + "[THINK][/THINK]" if kw.get("_nc_nothink") else text
 
     @staticmethod
     def _st():

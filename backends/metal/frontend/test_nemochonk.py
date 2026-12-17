@@ -93,11 +93,16 @@ class Kwargs(unittest.TestCase):
     def test_map(self):
         k = P.template_kwargs
         self.assertEqual(k({}), {})
-        for given, want in (("low", "low"), ("minimal", "low"), ("none", "low"), ("off", "low"), ("medium", "high"),
+        for given, want in (("low", "low"), ("minimal", "low"), ("medium", "high"),
                             ("high", "high"), ("xhigh", "max"), ("max", "max"), ("weird", "high")):
             self.assertEqual(k({"reasoning_effort": given}), {"reasoning_effort": want}, given)
-        self.assertEqual(k({"enable_thinking": False}), {"reasoning_effort": "low"})
-        self.assertEqual(k({"enable_thinking": False, "reasoning_effort": "max"}), {"reasoning_effort": "low"})
+        off = {"reasoning_effort": "low", "_nc_nothink": True}  # thinking off: low + an empty closed think block
+        for given in ("none", "off"):
+            self.assertEqual(k({"reasoning_effort": given}), off, given)
+        self.assertEqual(k({"enable_thinking": False}), off)
+        self.assertEqual(k({"enable_thinking": False, "reasoning_effort": "max"}), off)
+        self.assertEqual(P.prompt("x[/INST]", off), "x[/INST][THINK][/THINK]")
+        self.assertEqual(P.prompt("x[/INST]", {"reasoning_effort": "low"}), "x[/INST]")
         self.assertEqual(k({"enable_thinking": True, "reasoning_effort": "max"}), {"reasoning_effort": "max"})
         self.assertEqual(k({"enable_thinking": True}), {})
 

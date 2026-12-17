@@ -119,7 +119,12 @@ int main(int argc, char** argv) {
         for (srv::Stream* x : streams) {
           Req* r = static_cast<Req*>(x);
           if (r->cancelled || r->ended || r->decoding || budget <= 0) continue;
-          const int pos = (int)r->fed.size(), n = std::min<int>(budget, (int)r->prompt.size() - pos);
+          // the snapshot point: the prompt's end, or before a trailing [THINK][/THINK] (the front end's thinking-off
+          // suffix, which the next turn's template does not repeat)
+          const int P = (int)r->prompt.size();
+          const int snap_at = P >= 2 && r->prompt[P - 2] == 34 && r->prompt[P - 1] == 35 ? P - 2 : P;
+          const int pos = (int)r->fed.size();
+          const int n = std::min<int>(budget, (pos < snap_at ? snap_at : P) - pos);
           budget -= n;
           seqs.push_back({r->slot, pos, n, r->prompt.data() + pos, 1});
           who.push_back(r);
@@ -140,9 +145,13 @@ int main(int argc, char** argv) {
           }
           r->fed.insert(r->fed.end(), seqs[j].tok, seqs[j].tok + seqs[j].n);
           r->t_pf += dt;
-          if (r->fed.size() == r->prompt.size()) {
-            slots[r->slot].snap = r->fed;  // the snapshot at the prompt's end (before any reply token is fed)
+          const int P = (int)r->prompt.size();
+          const int snap_at = P >= 2 && r->prompt[P - 2] == 34 && r->prompt[P - 1] == 35 ? P - 2 : P;
+          if ((int)r->fed.size() == snap_at) {  // the snapshot (before any reply token is fed)
+            slots[r->slot].snap = r->fed;
             m.save_state(r->slot, slots[r->slot].snapst);
+          }
+          if (r->fed.size() == r->prompt.size()) {
             r->decoding = true;
             r->t_first = now();
             tok(*r, -1, row, V);
