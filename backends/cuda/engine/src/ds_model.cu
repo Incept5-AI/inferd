@@ -1035,11 +1035,11 @@ static bool read_all(int fd, void* p, size_t n) {
 bool DsModel::tier_write_stream(const std::string& tmp, const void* hdr, size_t hdr_n, const std::vector<int>& toks,
                                 int slot, const std::vector<int>& pages) {
   if (tier_stage.size() != tier_chunk) tier_stage.assign(tier_chunk, 0);
-  const int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+  const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
   if (fd < 0) return false;
   bool ok = write_all(fd, hdr, hdr_n) && (toks.empty() || write_all(fd, toks.data(), toks.size() * 4));
   off_t done = 0;  // bytes forced to disk and dropped
-  off_t pos = (off_t)lseek(fd, 0, SEEK_CUR);
+  off_t pos = (off_t)::lseek(fd, 0, SEEK_CUR);
   size_t fill = 0;
   auto flush = [&]() {
     if (!ok || !fill) return;
@@ -1075,21 +1075,21 @@ bool DsModel::tier_write_stream(const std::string& tmp, const void* hdr, size_t 
   flush();
   if (ok) ok = fdatasync(fd) == 0;
   posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
-  return close(fd) == 0 && ok;
+  return ::close(fd) == 0 && ok;
 }
 // Streamed disk read into slot / pages, the inverse: the blob is read a chunk at a time into the staging buffer.
 bool DsModel::tier_read_stream(const std::string& path, int slot, const std::vector<int>& pages) {
   if (tier_stage.size() != tier_chunk) tier_stage.assign(tier_chunk, 0);
-  const int fd = open(path.c_str(), O_RDONLY);
+  const int fd = ::open(path.c_str(), O_RDONLY);
   if (fd < 0) return false;
   TierHdr hd{};
-  bool ok = read_all(fd, &hd, sizeof hd) && lseek(fd, (off_t)hd.ntoks * 4, SEEK_CUR) >= 0;
+  bool ok = read_all(fd, &hd, sizeof hd) && ::lseek(fd, (off_t)hd.ntoks * 4, SEEK_CUR) >= 0;
   posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
   size_t have = 0, at = 0;  // bytes in the stage, bytes of it consumed
   auto refill = [&]() {
     CK(cudaStreamSynchronize(st));  // the stage's previous bytes have been copied to the GPU
-    const off_t p0 = lseek(fd, 0, SEEK_CUR);
-    ssize_t k = read(fd, tier_stage.data(), tier_chunk);
+    const off_t p0 = ::lseek(fd, 0, SEEK_CUR);
+    ssize_t k = ::read(fd, tier_stage.data(), tier_chunk);
     if (k <= 0) { ok = false; return; }
     posix_fadvise(fd, p0, k, POSIX_FADV_DONTNEED);
     have = (size_t)k, at = 0;
@@ -1117,7 +1117,7 @@ bool DsModel::tier_read_stream(const std::string& path, int slot, const std::vec
             });
   CK(cudaStreamSynchronize(st));
   posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
-  close(fd);
+  ::close(fd);
   return ok;
 }
 static size_t tier_blob_bytes(size_t page_bytes, int npages) {
