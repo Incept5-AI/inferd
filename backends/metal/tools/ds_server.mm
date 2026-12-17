@@ -330,10 +330,11 @@ int main(int argc, char** argv) {
       e.hidden = m.H;  // ds-vision: image-span rows ("embeds", one bf16 row of H per prompt id >= V; Dsv41::Item::emb)
       // the embeds rows of r's image keys from prompt position p0 on (null: r has none)
       auto emb_at = [&](const Req& r, int p0) -> const uint16_t* {
-        if (r.embeds.empty()) return nullptr;
+        if (r.embeds.empty() && r.embeds_skip == 0) return nullptr;
         size_t k = 0;
         for (int p = 0; p < p0; p++) k += r.prompt[p] >= m.V;
-        return r.embeds.data() + k * (size_t)m.H;
+        if (k < (size_t)r.embeds_skip) return nullptr;  // cannot happen: admission checked the resumed prefix covers them
+        return r.embeds.data() + (k - (size_t)r.embeds_skip) * (size_t)m.H;
       };
       // a prompt chunk of k rows from done_pref, cut so that it ends at the mid-prompt snapshot point when it would cross it
       auto mid_cut = [](const Req& r, int k) {
@@ -352,7 +353,7 @@ int main(int argc, char** argv) {
         // buffers and what they retain, MTLBuffer.contents' owners) lived until exit, so a replaced or freed buffer
         // (sequence caches, snapshots, regrown scratch) was never returned. Allocation lifetime only.
       e.iter = [](const std::function<void()>& body) { @autoreleasepool { body(); } };
-      e.admit = [&](srv::Stream& st, const srv::Tok&) {
+      e.admit = [&](srv::Stream& st, const srv::Tok& atok) {
         Req* r = &static_cast<Req&>(st);
         // prefix reuse: the cached sequence whose prompt-end snapshot is the longest prefix of this prompt
         auto best = cache.end();
@@ -385,6 +386,17 @@ int main(int argc, char** argv) {
             if (!std::equal(sq.hist.begin(), sq.hist.end(), r->prompt.begin())) continue;
             if (live == cache.end() || sq.pos > live->seq->pos) live = it;
           }
+        // lazy image rows: the prefix this request resumes from must hold every row it left out
+        if (r->embeds_skip > 0) {
+          const bool use_live = live != cache.end() && (best == cache.end() || live->seq->pos > best_pos());
+          const int resume = use_live ? live->seq->pos : best != cache.end() ? best_pos() : 0;
+          int k = 0;
+          for (int p = 0; p < resume; p++) k += r->prompt[p] >= m.V;
+          if (k < r->embeds_skip) {
+            atok.end(*r, "error: embeds needed (cached prefix " + std::to_string(resume) + ")");
+            return true;  // admitted and ended at once: no sequence taken, nothing cached is touched
+          }
+        }
         if (live != cache.end() && (best == cache.end() || live->seq->pos > best_pos())) {
           r->seq = std::move(live->seq);
           r->done_pref = r->cached = r->seq->pos;
@@ -416,7 +428,8 @@ int main(int argc, char** argv) {
       };
       e.round = [&](std::vector<srv::Stream*>& streams, const srv::Tok& tok) {
         std::vector<Req*> running;
-        for (srv::Stream* x : streams) running.push_back(static_cast<Req*>(x));
+        for (srv::Stream* x : streams)
+          if (static_cast<Req*>(x)->seq) running.push_back(static_cast<Req*>(x));  // an admission may end a request at once (lazy image rows refused): it has no sequence
         // emit one generated token of r (stop ids and max_tokens end it)
         auto emit = [&](Req& r, int t, const float* row = nullptr) {  // row: t's logits row (logprobs)
           if (t < 0 || t >= m.V) {  // an all-NaN row argmaxes to -1: end this request, never feed the id back (Engram tmap[-1])

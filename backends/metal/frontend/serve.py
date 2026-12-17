@@ -1705,6 +1705,16 @@ def render(body):
         out = {"tokens": tokens, "embeds": Embeds(emb)}  # the adapter's chunks; base64 only inside the frame
         if getattr(v, "emb_chunks", False):  # the Qwen towers on the core scheduler (other engines take every row)
             _lazy_embeds(out, tokens, emb, getattr(v, "vocab", None))
+        elif type(v).__name__ == "DeepseekVision" and isinstance(emb, (bytes, bytearray)):  # ds_server (dsmacpack)
+            runs = _image_runs(tokens, v.vocab)
+            rows = sum(b - a for a, b in runs)
+            if rows and len(emb) % rows == 0:
+                rb, mv, at, parts = len(emb) // rows, memoryview(emb), 0, []
+                for a, b in runs:
+                    parts.append(mv[at:at + (b - a) * rb])
+                    at += (b - a) * rb
+                out["embeds"] = Embeds(parts)
+                _lazy_embeds(out, tokens, parts, v.vocab)
         pts = snap_points(tokens, True, final_turn=agp and not cont)
         if pts:
             out["snap_at"] = pts
