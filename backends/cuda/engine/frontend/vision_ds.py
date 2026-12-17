@@ -414,9 +414,16 @@ class Vision:
         slots = [i for i, t in enumerate(ids) if t == IMAGE_TOKEN_ID]
         if len(slots) != len(images):
             raise ValueError(f"{len(slots)} image placeholders in the rendered prompt for {len(images)} images")
-        preps = [image_patches(im, self.vc) for im in images]  # CPU, outside the lock
-        grids = [(lh, lw, vh, vw) for (_, vh, vw, lh, lw) in preps]
+        # packimg (17 Dec): the grid comes from the resize plan alone, and patches are prepared only for images whose
+        # features are not cached (a document pack re-sends hundreds of the same images with every question)
+        grids = []
+        for im in images:
+            lh, lw, bh, bw = plan_image_grid(im.width, im.height, self.vc)
+            grids.append((lh, lw, bh // self.vc["patch_size"], bw // self.vc["patch_size"]))
         idents = [image_identity(images[k], grids[k], self.prep_digest) for k in range(len(images))]
+        with self.lock:
+            cached = {k for k in range(len(images)) if idents[k] in self.fcache}
+        preps = [None if k in cached else image_patches(images[k], self.vc) for k in range(len(images))]  # CPU, unlocked
         t0 = time.time()
         todo = []
         with self.lock:
@@ -427,7 +434,7 @@ class Vision:
                     continue
                 todo.append(k)
                 with torch.inference_mode():
-                    rows = self.encode_image(None, preps[k])
+                    rows = self.encode_image(None, preps[k] or image_patches(images[k], self.vc))
                 arr = rows.contiguous().view(torch.uint16).cpu().numpy().astype("<u2")
                 self.fcache[idents[k]] = arr
                 self.fbytes += arr.nbytes
