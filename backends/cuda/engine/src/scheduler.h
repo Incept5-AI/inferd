@@ -768,7 +768,11 @@ class Scheduler {
 #if defined(DS)
     if (!m.tier_dir.empty() && m.tier_wt && L >= m.tier_min) m.tier_put(sn.hash, sn.sslot, sn.pages, sn.toks);  // write-through
 #elif defined(FN)
-    if (!m.tier_dir.empty() && m.tier_wt && !end_snapping && L >= m.tier_min) m.tier_put(sn.hash, sn.sslot, sn.pages, sn.toks);
+    // written through: shared-prefix points only (the front end's hints, e.g. a pack's system-prompt end). A turn-header
+    // snapshot (the final <|im_start|>, after this request's own question) or an end snapshot is this conversation's
+    // alone: writing it cost 5 GB and ~3-6 s of a stalled step per pack question at 203k (17 Dec); it spills if evicted.
+    if (!m.tier_dir.empty() && m.tier_wt && !end_snapping && L != r->turn_snap && L >= m.tier_min)
+      m.tier_put(sn.hash, sn.sslot, sn.pages, sn.toks);
 #endif
     sn.used = now();
     sn.turn = L == r->turn_snap;
