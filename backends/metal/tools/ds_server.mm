@@ -416,7 +416,12 @@ int main(int argc, char** argv) {
           m.init_seq(*r->seq, std::max((int)r->prompt.size() + r->max_tokens + 8, std::min(max_ctx, seq_cap)));
           if (dr) dr->init_seq(*r->seq);
         }
-        // the start of the last user turn, when it lies past what is already computed (and the prompt is long)
+        // the start of the last user turn, when it lies past what is already computed (and the prompt is long) - for
+        // prompts with images only: cutting a text prompt's prefill there changes its bits (cut-exercising served --ref
+        // vs 0.7.8, 17 Dec: a 16k document + question answered differently), and text replies must stay identical
+        bool has_img = false;
+        for (int t : r->prompt) if (t >= m.V) { has_img = true; break; }
+        if (has_img)
         for (int p = (int)r->prompt.size() - 1; p >= 0; p--)
           if (r->prompt[p] == kDsUserTok) {
             if (p > r->done_pref && p >= kDsMidSnapMin) r->snap_mid = p;
