@@ -14,6 +14,9 @@ def select(model_dir):
     if mt in ("inkling2_loop", "inkling2"):
         from profiles.inkling import Inkling
         return Inkling()
+    if mt == "nemochonk":
+        from profiles.nemochonk import NemoChonk
+        return NemoChonk()
     return None
 
 
@@ -26,6 +29,7 @@ _SERVED_BY_TYPE = {
     "inkling2_loop": "inkling-2-mini",
     "inkling2": "inkling-2-mini",
     "qwen3_5_moe": "qwen3.6-35b-a3b",
+    "nemochonk": "nemochonk-nano-95b-a7b",
 }
 _QWEN35_DENSE_BY_HIDDEN = {5120: "qwen3.8-27b"}  # the small Qwen3.5 builds' names went with them after v0.7.2
 

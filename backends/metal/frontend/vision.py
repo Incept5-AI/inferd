@@ -970,6 +970,226 @@ class InklingVision:
         return tokens, parts, None, 0
 
 
+class NemoChonkVision:
+    """Mistral NemoChonk / Mistral 5 Nano (model_type "nemochonk": tools/nc_hfview.py's view of the consolidated
+    checkpoint; lane nemochonk, 17 Dec 2026). A Pixtral tower in MLX, from vLLM PR #75326's
+    vllm/model_executor/models/pixtral.py and mistral-common 1.13.1's ImageEncoder:
+      - Preprocessing (mistral-common, exactly): RGB (transparency over white), scale down so the longer side is <= 1540
+        (round), tokens per side = (side - 1) // 28 + 1, cv2.resize float32 INTER_CUBIC to tokens x 28, / 255, CLIP
+        mean / std.
+      - 14 px patches (conv as a linear over (c, ky, kx)), ln_pre RMS norm; 30 pre-norm blocks (RMS norm 1e-5, MHA 16 x
+        128 without biases, 2-D RoPE on interleaved pairs: 32 row frequencies theta^-(4i/128), 32 column frequencies
+        theta^-((4i+2)/128), theta 10000; SwiGLU 6144); full attention within one image; no final norm.
+      - pre_mm_projector_norm (RMS), 2 x 2 patch merger (each merged token concatenates its 4 patches channel-major,
+        F.unfold's order), merging_layer 8192 -> 2048, adapter w_in 2048 -> 3072, GELU (tanh), w_out 3072 -> 3072.
+      - Prompt: the template emits one [IMG] (id 10) per image; it becomes the mistral-common block ([IMG] x w +
+        [IMG_BREAK]) x h with the last [IMG_BREAK] replaced by [IMG_END] (13); each [IMG] becomes one content-keyed id
+        >= vocab whose embeds row is the adapter output (the engine takes it instead of the token embedding). NoPE
+        language model: no position remapping.
+    Memory: one image at a time (at most 110 x 110 patches), cache freed after each image; images capped by Budget."""
+    needs_render = True
+    IMG, BREAK, END = 10, 12, 13
+    MEAN = (0.48145466, 0.4578275, 0.40821073)
+    STD = (0.26862954, 0.26130258, 0.27577711)
+
+    def __init__(self, model_dir, encode):
+        import collections, threading
+        raw = json.load(open(f"{model_dir}/config.json"))
+        vc = raw["vision_config"]
+        ti = vc.get("tekken_image") or {}
+        self.encode_text = encode
+        self.vocab = raw["vocab_size"]
+        self.p = int(ti.get("image_patch_size", vc.get("patch_size", 14)))
+        self.m = int(ti.get("spatial_merge_size", vc.get("spatial_merge_size", 2)))
+        self.max_side = int(ti.get("max_image_size", vc.get("max_image_size", 1540)))
+        self.D, self.heads, self.nl = vc["hidden_size"], vc["num_attention_heads"], vc["num_hidden_layers"]
+        self.hd = self.D // self.heads
+        self.theta = float(vc.get("rope_theta", 10000.0))
+        if vc.get("mm_projector_id") != "patch_merge" or not vc.get("add_pre_mm_projector_layer_norm", False):
+            raise ValueError("nemochonk vision: expected the patch_merge projector with a pre-projector norm")
+        if vc.get("adapter_bias"):
+            raise ValueError("nemochonk vision: adapter biases are not implemented")
+        self.gelu_tanh = bool(vc.get("projector_gelu_tanh_approximate", False))
+        pre = ("vision_encoder.", "patch_merger.", "pre_mm_projector_norm.", "vision_language_adapter.")
+        if not _tower_keys(model_dir, pre):
+            raise ValueError("this checkpoint has no vision tower; images are not supported")
+        w = _load_prefixed(model_dir, pre)
+        # f32 by default: the tower's residual activations reach ~3e5 and its bf16 linears then drift (adapter cosine vs the
+        # f32 reference 0.988 bf16 / 0.9995 f32 on an unresized photo; 3.5 vs 6.7 GiB MLX peak). NC_VISION_BF16=1: bf16.
+        self.dt = mx.bfloat16 if os.environ.get("NC_VISION_BF16") == "1" else mx.float32
+        # The checkpoint's weights are bf16, so the f32 tower's weights are those bf16 values exactly: keep them stored
+        # as bf16 and upcast per matmul (NC_VISION_WSTORE=f32 stores f32 copies instead). Same numbers as f32 storage;
+        # half the resident memory (3.1 vs 6.2 GiB). The bf16-compute tower (NC_VISION_BF16=1) does not hold parity
+        # (adapter cosine 0.975 vs 0.9995 on a resized photo, and no subset of up to 8 layers kept in f32 restores it).
+        self.wstore = mx.float32 if os.environ.get("NC_VISION_WSTORE") == "f32" else mx.bfloat16
+        # NC_VISION_F32_LAYERS="i,j,..." (with NC_VISION_BF16=1): these transformer layers keep f32 weights / matmuls
+        f32l = os.environ.get("NC_VISION_F32_LAYERS", "")
+        self.f32_layers = {int(x) for x in f32l.split(",") if x.strip() != ""}
+        bf = lambda k: w[k].astype(self.wstore if self.dt == mx.float32 else self.dt)
+        cw = bf("vision_encoder.patch_conv.weight")  # [D, 3, p, p]
+        self.w_patch = cw.reshape(cw.shape[0], -1)
+        self.ln_pre = bf("vision_encoder.ln_pre.weight")
+        self.layers = []
+        for i in range(self.nl):
+            L = f"vision_encoder.transformer.layers.{i}."
+            ld = mx.float32 if i in self.f32_layers else self.dt
+            lw = lambda k: w[k].astype(self.wstore if ld == mx.float32 else ld)
+            self.layers.append(dict(
+                dt=ld, an=lw(L + "attention_norm.weight"), fn=lw(L + "ffn_norm.weight"),
+                qkv=mx.concatenate([lw(L + "attention.wq.weight"), lw(L + "attention.wk.weight"), lw(L + "attention.wv.weight")]),
+                wo=lw(L + "attention.wo.weight"),
+                w13=mx.concatenate([lw(L + "feed_forward.w1.weight"), lw(L + "feed_forward.w3.weight")]),
+                w2=lw(L + "feed_forward.w2.weight")))
+        self.pre_norm = bf("pre_mm_projector_norm.weight")
+        self.merge_w = bf("patch_merger.merging_layer.weight")
+        self.w_in, self.w_out = bf("vision_language_adapter.w_in.weight"), bf("vision_language_adapter.w_out.weight")
+        mx.eval(self.w_patch, self.ln_pre, self.layers, self.pre_norm, self.merge_w, self.w_in, self.w_out)
+        del w
+        f = 1.0 / (self.theta ** (np.arange(0, self.hd, 2, dtype=np.float32) / self.hd))  # [64]
+        self.f_row, self.f_col = f[::2].astype(np.float32), f[1::2].astype(np.float32)
+        self.prep_digest = hashlib.sha256(json.dumps({"processor": "mistral-common-1.13.1-cv2-cubic", "vision": vc,
+                                                      "vocab": self.vocab}, sort_keys=True).encode()).digest()
+        self.fcache, self.fbytes = collections.OrderedDict(), 0
+        self.fcap = _env_int("INFERD_VISION_FEATURE_CACHE_MIB", 256) << 20
+        self.lock = threading.Lock()
+
+    # ---- preprocessing (mistral-common ImageEncoder) ----
+    def grid(self, img):
+        """(w_tokens, h_tokens) of the merged token grid."""
+        w, h = img.size
+        r = max(h / self.max_side, w / self.max_side)
+        if r > 1:
+            w, h = max(round(w / r), 1), max(round(h / r), 1)
+        c = self.p * self.m
+        return (w - 1) // c + 1, (h - 1) // c + 1
+
+    @staticmethod
+    def _rgb(img):
+        if img.mode == "RGB":
+            return img
+        if img.mode != "RGBA":
+            img = img.convert("RGBA")
+        bg = Image.new("RGBA", img.size, "WHITE")
+        bg.paste(img, (0, 0), img)
+        return bg.convert("RGB")
+
+    def pixels(self, img):
+        import cv2
+        wt, ht = self.grid(img)
+        c = self.p * self.m
+        a = cv2.resize(np.array(self._rgb(img), dtype=np.float32), (wt * c, ht * c), interpolation=cv2.INTER_CUBIC)
+        a = np.divide(a, np.float32(255.0), dtype=np.float32)
+        a = (a - np.asarray(self.MEAN, np.float32)) / np.asarray(self.STD, np.float32)
+        return a.astype(np.float32), wt, ht  # [H, W, 3]
+
+    # ---- the tower ----
+    def _encode_one(self, img):
+        a, wt, ht = self.pixels(img)
+        p, D, H, hd = self.p, self.D, self.heads, self.hd
+        Hp, Wp = ht * self.m, wt * self.m
+        x = a.reshape(Hp, p, Wp, p, 3).transpose(0, 2, 4, 1, 3).reshape(Hp * Wp, 3 * p * p)  # rows (y, x), (c, ky, kx)
+        # the residual stream stays f32 (its activations reach ~3e5: in bf16 the tower drifts to cosine 0.955 against
+        # the f32 reference on a photo, 0.9995 with an f32 stream); linears in the tower's dtype
+        cw = lambda w_, dt_: w_ if w_.dtype == dt_ else w_.astype(dt_)  # stored bf16 -> the compute dtype
+        h = (mx.array(x).astype(self.dt) @ cw(self.w_patch, self.dt).T).astype(mx.float32)
+        self.taps = {"patch_embeds": h}
+        f32 = lambda w_: w_.astype(mx.float32)
+        h = mx.fast.rms_norm(h, f32(self.ln_pre), 1e-5)
+        yy, xx = np.meshgrid(np.arange(Hp), np.arange(Wp), indexing="ij")
+        ang = np.concatenate([yy.reshape(-1, 1) * self.f_row, xx.reshape(-1, 1) * self.f_col], 1).astype(np.float32)  # [N, 64]
+        cos, sin = mx.array(np.cos(ang))[:, None, :], mx.array(np.sin(ang))[:, None, :]
+        N = h.shape[0]
+
+        def rope(t, dt):  # [N, H, hd], interleaved pairs, rotated in f32 (vLLM's complex path)
+            t = t.astype(mx.float32).reshape(N, H, hd // 2, 2)
+            re, im = t[..., 0], t[..., 1]
+            return mx.stack([re * cos - im * sin, re * sin + im * cos], -1).reshape(N, H, hd).astype(dt)
+
+        self.layer_max = []
+        for L in self.layers:
+            dt = L["dt"]
+            n = mx.fast.rms_norm(h, f32(L["an"]), 1e-5).astype(dt)
+            qkv = n @ cw(L["qkv"], dt).T
+            q, k, v = (qkv[:, i * D:(i + 1) * D].reshape(N, H, hd) for i in range(3))
+            q, k = rope(q, dt), rope(k, dt)
+            q, k, v = (t.transpose(1, 0, 2)[None] for t in (q, k, v))
+            o = mx.fast.scaled_dot_product_attention(q, k, v, scale=hd ** -0.5)
+            h = h + (o[0].transpose(1, 0, 2).reshape(N, D) @ cw(L["wo"], dt).T).astype(mx.float32)
+            n = mx.fast.rms_norm(h, f32(L["fn"]), 1e-5).astype(dt)
+            gu = n @ cw(L["w13"], dt).T
+            g, u = gu[:, :L["w2"].shape[1]], gu[:, L["w2"].shape[1]:]
+            h = h + ((nn_silu(g) * u) @ cw(L["w2"], dt).T).astype(mx.float32)
+            mx.eval(h)
+            if os.environ.get("NC_VISION_STATS") == "1":
+                self.layer_max.append(float(mx.abs(h).max()))
+        self.taps["enc_out"] = h
+        h = mx.fast.rms_norm(h, f32(self.pre_norm), 1e-5).astype(self.dt)
+        m = self.m
+        h = h.reshape(ht, m, wt, m, D).transpose(0, 2, 4, 1, 3).reshape(ht * wt, D * m * m)  # channel-major (F.unfold)
+        h = h @ cw(self.merge_w, self.dt).T
+        self.taps["merged"] = h
+        z = (h @ cw(self.w_in, self.dt).T).astype(mx.float32)
+        if self.gelu_tanh:
+            z = 0.5 * z * (1.0 + mx.tanh(0.7978845608028654 * (z + 0.044715 * z * z * z)))
+        else:
+            z = z * 0.5 * (1.0 + mx.erf(z * 0.7071067811865476))
+        out = z.astype(self.dt) @ cw(self.w_out, self.dt).T
+        mx.eval(out)
+        mx.clear_cache()
+        return out, (wt, ht)
+
+    def encode(self, images):
+        feats, grids = [], []
+        for img in images:
+            f, g = self._encode_one(img)
+            feats.append(f)
+            grids.append(g)
+        return mx.concatenate(feats), grids
+
+    # ---- the prompt ----
+    def prepare(self, messages, tools=None, render=None, **template_kw):
+        budget = Budget()
+        images = _collect_images(messages, budget)
+        text = render(messages)
+        ids = list(self.encode_text(text))
+        slots = [i for i, t in enumerate(ids) if t == self.IMG]
+        if len(slots) != len(images):
+            raise ValueError(f"the prompt has {len(slots)} image placeholders for {len(images)} images")
+        grids = [self.grid(im) for im in images]
+        idents = [image_identity(images[k], (1, grids[k][1], grids[k][0]), self.prep_digest) for k in range(len(images))]
+        with self.lock:
+            for k in range(len(images)):
+                if idents[k] in self.fcache:
+                    continue
+                f, g2 = self._encode_one(images[k])
+                if tuple(g2) != tuple(grids[k]):
+                    raise RuntimeError("nemochonk vision: encoder grid differs from the prompt grid")
+                a = np.array(f.astype(mx.bfloat16).view(mx.uint16)).astype("<u2").tobytes()
+                self.fcache[idents[k]] = a
+                self.fbytes += len(a)
+            parts = tuple(self.fcache[idents[k]] for k in range(len(images)))
+            for k in range(len(images)):
+                self.fcache.move_to_end(idents[k])
+            while self.fbytes > self.fcap and self.fcache:
+                _, old = self.fcache.popitem(last=False)
+                self.fbytes -= len(old)
+        tokens, prev = [], 0
+        for k, (i, (wt, ht)) in enumerate(zip(slots, grids)):
+            tokens += ids[prev:i]
+            keys = image_keys(idents[k], wt * ht, self.vocab)
+            block = []
+            for r in range(ht):
+                block += keys[r * wt:(r + 1) * wt] + [self.BREAK]
+            block[-1] = self.END
+            tokens += block
+            prev = i + 1
+        tokens += ids[prev:]
+        return tokens, parts, None, 0
+
+
+def nn_silu(x):
+    return x * mx.sigmoid(x)
+
 def load_vision(model_dir, encode=None):
     """The image adapter for this checkpoint, or ValueError naming why images are not supported."""
     raw = json.load(open(f"{model_dir}/config.json"))
@@ -992,4 +1212,6 @@ def load_vision(model_dir, encode=None):
         return GemmaUnifiedMedia(model_dir, encode)
     if mt.startswith("muse_glimmer"):
         return GlimmerVision(model_dir, encode)
+    if mt == "nemochonk":
+        return NemoChonkVision(model_dir, encode)
     raise ValueError(f"images are not supported for {mt} checkpoints yet")

@@ -1,6 +1,6 @@
 # inferd knobs
 
-Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 602 knobs: 53 same-bits, 101 bit-changing, 249 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 81 experimental, 118 tooling.
+Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 626 knobs: 53 same-bits, 109 bit-changing, 253 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 84 experimental, 127 tooling.
 
 Values are those after the preset layer and before any model rule; `*` = the default has a model / machine / launch rule (see the doc). `--knobs` (or `INFERD_KNOBS=1`) prints the same table from a binary; `--print-config` prints the values a loaded server resolved.
 
@@ -22,7 +22,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `FN_ATTN_P16` | 0 | 0 | 1 | 0 | bit-changing | flash-next | Flash-Next attn_fn (decode / verify rows, QSA tiles): bf16 P instead of the hi/lo split (PPrec HiLo, the exact default since 22 Nov); on in `legacy` |
 | `FN_ROUTER_BF16` | 0 | 0 | 1 | 0 | bit-changing | flash-next | Flash-Next prefill (>= FN_ROUTER_GEMM rows): bf16 router logits (the bf16 GEMM) instead of fp32 (split-K GEMM, fp32 out, as decode); on in `legacy` |
 
-## correctness (101)
+## correctness (109)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -127,8 +127,16 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `FN_LOOKAHEAD` | bit-changing | flash-next | 1* | 1* | 1* | 1* | Flash-Next on Metal (fn-look): X1_PICK=1 + X1_LOOK=1, the GPU pick ring and lookahead for greedy no-grammar decode rows (no drafter); the same picks and bits; 0 = opt out, wait for every step [default: default 1 since fn28 (28 Nov; same bits: served --ref MATCH, single-user exact decode +4.6% / +3.7... |
 | `X1_PICK` | bit-changing | all | 0 | 0 | 0 | 0 | StepPipeline (refactor X1, stage 2): a greedy row without a grammar or logit processing takes its token from the GPU's pick ring (row_pick: the host argmax's rule, lowest index on ties) instead of a host argmax over the logits, and a lone decode row's token is fed from the previous step's pick on th... |
 | `X1_LOOK` | bit-changing | all | 0 | 0 | 0 | 0 | StepPipeline (refactor X1, stage 3; needs X1_PICK=1 and no drafter): while every running request decodes greedily with no grammar, logit processing or logprobs and nothing waits, step n+1 (tokens fed from step n's picks on the GPU) is recorded and submitted before step n's picks are read. Drains (wa... |
+| `NC_KV8` | bit-changing | all | 0 | 0 | 0 | 0 | OPT-IN for KV capacity, in no preset (18 Dec, coordinator; same on Mac and Spark): int8 K/V + a scale per position (MQA, one KV head), 12 -> 7.3 KB a token (with NC_IXQ=2: 5.2). FAILS formal D10 (gate/criteria.verdict; R0 = the 4c87db7-line exact, R1 = 3c8651a exact, blocks of 64): median leg at 32k... |
+| `NC_IXQ` | bit-changing | all | 0 | 0 | 0 | 0 | NemoChonk DSA indexer key cache: 0 f32, 1 bf16, 2 int8 + scale. IXQ=2 is an OPT-IN for KV capacity, in no preset (12 -> 8.6 KB a token): FAILS formal D10 on the median leg at 32k (ratio 1.12, UB 1.30); 8k (floor) and image-long (UB 1.12) pass; mean / p99 / flip legs pass. IXQ=1 (bf16 keys, 12 -> 10 ... |
+| `NC_W8` | bit-changing | all | 0 | 0 | 0 | 0 | OPT-IN, in no preset: MXFP8 copies of the bf16 linears for steps of <= 8 rows (1: the checkpoint's 1x32 scales; 2: also GDP / latent with computed scales). FAILS D10: 1,900-token decode KL 0.00285 / 0.00466 vs floor 0.00075 (Mac and Spark agree). Gain: one-row decode 48 -> 62 / 67 tok/s (Studio) |
+| `NC_MOE_PERPAIR` | bit-changing | all | 0 | 0 | 0 | 0 | NemoChonk: 1 = routed experts per pair everywhere (no grouping); same bits |
+| `NC_ROW_MAX` | bit-changing | all | 16 | 16 | 16 | 16 | NemoChonk (Mac): bf16 linears of 9..N-row steps on the fixed-order row kernel instead of MLX's GEMM (D16 reorder, KL-gated). B=16 254 -> 282 tok/s; 8 = the old route |
+| `NC_SORT_MIN` | bit-changing | all | 17 | 17 | 17 | 17 | NemoChonk (Mac, NAX): steps of >= N rows run routed experts sorted by expert on MLX's gather_qmm (D16 reorder, KL-gated); 4k prefill 1,125 -> 2,919 tok/s |
+| `NC_FUSE` | bit-changing | all | 1 | 1 | 1 | 1 | NemoChonk (Mac): fuse each wide-residual write with the next reads; same bits |
+| `NC_MOE_MMA` | bit-changing | all | 1 | 1 | 1 | 1 | NemoChonk (Spark): prefill-row routed experts on the tensor cores (k_xmma: bf16 mma of the exactly dequantised MXFP4 weights, f32 sums in another order; a reorder, KL-gated). 0 = per-pair GEMV |
 
-## perf (260)
+## perf (264)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -136,7 +144,6 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `LOAD_PREFETCH_GIB` | bit-changing? | all | 4 | 4 | 4 | 4 | converted loads: most converted-but-unread output the prefetch workers may hold (GiB) |
 | `GGUF_NATIVE_NAX` | bit-changing? | all | 1 | 1 | 1 | 1 | GGUF_NATIVE prefill (steps over GGUF_NATIVE_ROWS rows) on GPUs with neural accelerators: 1 (auto) = gg_gqmm_nax with 64-row tiles when the step averages >= 16 rows an expert, 32 at >= 4, else 16; 16 / 32 / 64 = that tile; 0 = gg_gqmm (fp32 simdgroup tiles, any GPU). The stored codes x bf16 activatio... |
 | `GGUF_NATIVE_UROWS` | bit-changing? | all | 0 | 0 | 0 | 0 | GGUF_NATIVE (default 0 = off: slower than the sorted NAX GEMM's 16-row tiles on both machines, 16-64 rows: Studio 25.6 / 41.1 / 71.4 ms against 22.4 / 28.2 / 36.6, M6 79.8 / 138.1 / 254.6 against 69.3 / 103.3 / 154.1, ggf-bench-*-12 runs 1435 / 1436): steps over GGUF_NATIVE_ROWS and up to this many ... |
-| `NVFP4_ROWHDR` | bit-changing? | all | 0 | 0 | 0 | 0 | NVFP4 routed experts read natively (ModelOpt checkpoints, Basalt packs): 0 (default since 17 Dec, lane basalt) = type-101 rows; 1 = type-100 rows, each with a 16-byte header holding its weight_scale_2; type-101 = rows without the header and the scales in one fp32 table per stack (one entry per exper... |
 | `GGUF_NAX_TILE` | bit-changing? | all | 0 | 0 | 0 | 0 | GGUF_NATIVE prefill on NAX GPUs: 0 = 64 outputs a tile on 4 simdgroups (K slices of 128), 1 = 128 outputs on 8 simdgroups (K slices of 64) |
 | `GGUF_NATIVE_ROWS` | bit-changing? | all | 8 | 8 | 8 | 8 | GGUF_NATIVE: steps of up to this many rows run the decode-sized launches (moe_gg_*), larger steps the sorted path (gg_gqmm / gg_gqmm_nax). 8: at 5-8 rows the sorted path's mostly empty tiles cost 2x on the M6 (ggf-bench-iq4-m62-6) |
 | `INK_ROWK` | bit-changing? | inkling | 8 | 8 | 8 | 8 | Inkling 2 Mini: the most row-class rows the row kernels take (above it the grouped expert GEMV / GEMM route); 0 = no limit. ink_test bench sweeps it. Read in models/inkling/model.h |
@@ -392,6 +399,11 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `SNAP_KEEP_PE` | same-bits | all | 0 | 0 | 0 | 0 | keep the newest prompt-end snapshot of each cached chain out of redundant eviction (and last in the any-snapshot fallback): a follow-up whose re-rendered history diverges inside the previous reply then resumes at the previous prompt's end instead of re-prefilling the whole context (fn-decode c38; ho... |
 | `DS_XQMV_MR` | same-bits | deepseek | 1 | 1 | 1 | 1 | DeepSeek ds_xqmv: 0 keeps 8 pairs an expert in the accumulators; any other value (or unset) sizes them for the call's rows (2 / 4 / 8; IDEAS #59, same bits) |
 | `Q4_BLOCK_CAP` | bit-changing? | all | 8 | 8 | 8 | 8 | DFlash2 on Qwen4-35B-A3B: the most rows of a draft block (0.7.1 capped it at 8 for a verify bug found to be the PLE n-gram ids, q4-single 6 Dec) |
+| `NC_GROUP_MAX` | bit-changing? | all | 2 | 2 | 2 | 2 | NemoChonk (Mac): group decode rows' experts (ds_xqmv) only in steps of <= this many grouped rows; same bits. +6% one row, -5% at 4-32 agents |
+| `NC_SORT_NAX` | bit-changing? | all | 1 | 1 | 1 | 1 | NC_SORT_MIN path: 1 NAX gather_qmm, 0 MLX's simdgroup-matrix gather_qmm (slower) |
+| `NC_HEAT` | bit-changing? | all | 200000 | 200000 | 200000 | 200000 | nc_server / nc_test bench (Mac): a spinning kernel on a second queue (N iterations a dispatch) while a request round ran in the last 50 ms, so the GPU clock stays up between light steps; same bits; 0 off. Default 200000 in nc_server (nc_test bench: opt-in). the 512 GB Mac Studio, one-row decode, wall plug, dec... |
+| `NC_MOE_MMA_MIN` | bit-changing? | all | 160 | 160 | 160 | 160 | NemoChonk (Spark): the fewest prefill-row expert pairs in a step that use NC_MOE_MMA |
+| `NC_ATTN_HG` | bit-changing? | all | 4 | 4 | 4 | 4 | NemoChonk (Spark): query heads per attention block; each K/V row is read once per group, bit-identical (1 = one head per block) |
 
 ## ops (42)
 
@@ -440,7 +452,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `PRETOUCH` | same-bits | all | 0 | 0 | 0 | 0 | touch every page of each GPU buffer when it is allocated (it is zero then): the whole footprint is physical at load, so a server that does not fit fails at load rather than at its first step, when the untouched KV pool and scratch are first backed (GLM-5.3-Flash, 256 GB Studio, 23 Nov: free fell 30 ... |
 | `INFERD_KNOBS` | same-bits | all | 0 | 0 | 0 | 0 | 1 (or --knobs): print the knob table (class, landing class, models, default, exact / fast / legacy / ane values, resolved value) after the preset layer, then exit; no model is loaded |
 
-## debug (44)
+## debug (46)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -488,8 +500,10 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `HY_GPU_TIME` | experimental | all | 0 | 0 | 0 | 0 | Hy4 ops context: record GPU time per command buffer |
 | `HY_PROF` | experimental | all | 0 | 0 | 0 | 0 | Hy4 ops context: per-dispatch profile |
 | `PLE_IDS_STALE` | experimental | all | 0 | 0 | 0 | 0 | A/B only (wrong outputs): DFlash2 verify rows on Qwen4 keep the host's placeholder PLE n-gram ids, as 0.7.0 / 0.7.1 did |
+| `NC_SYNC` | experimental | all | 0 | 0 | 0 | 0 | NemoChonk (Spark, debug): synchronise after every kernel to locate a CUDA error |
+| `NC_STEP_LOG` | experimental | all | 0 | 0 | 0 | 0 | nc_server: every N plain rounds, the mean wall ms a round split into outside / plan / step (GPU) / token handling; same bits |
 
-## experiment (37)
+## experiment (38)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -530,8 +544,9 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `DS_XL` | experimental | deepseek | 0 | 0 | 0 | 0 | DeepSeek routed experts on ds_xl (MLX's gather bodies) with PF * 10 + NSG, e.g. 14; 0 off (timing) |
 | `DS_XL_K` | experimental | deepseek | 0 | 0 | 0 | 0 | DS_XL: only the projection with this K; 0 = every projection |
 | `HY_NO_QMV` | experimental | all | 0 | 0 | 0 | 0 | Hy4: no qmv (MLX's qmm at every row count) |
+| `NC_MOE_GROUP_ALL` | experimental | all | 0 | 0 | 0 | 0 | NemoChonk (Spark, test): also group prefill-row experts by expert on the GEMV path (no gain on CUDA) |
 
-## tool (74)
+## tool (77)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -609,12 +624,21 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `SIM_TEMPS` | tooling | all | - | - | - | - | tree_sim: temperatures (1,1.5,2) |
 | `TAIL_NOWS` | tooling | all | 0 | 0 | 0 | 0 | snapgap_test: control, no tails |
 | `TAIL_ONLY` | tooling | all | - | - | - | - | snapgap_test: one tail scenario |
+| `NC_BENCH_NOFILL` | tooling | all | 0 | 0 | 0 | 0 | nc_test benchb: skip the prefill (cache values are zeros). NOT for MoE A/Bs: empty contexts concentrate routing on a few experts and overstate grouped / sorted expert gains (18 Dec: +29-35% no-fill vs +6-12% filled and +7-10% served) |
+| `NC_STRIDE` | tooling | all | 1 | 1 | 1 | 1 | nc_test / nc_check logits: write every Nth position's logits |
+| `NC_DECODE_TAIL` | tooling | all | 0 | 0 | 0 | 0 | nc_test / nc_check logits: run the last N positions as one-row decode steps |
 
-## frontend (44)
+## frontend (50)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
 | `DRAFT_REASON` | tooling | front end | - | - | - | - | run.sh: set by a Qwen4-35B-A3B start to say which drafter it chose and why (the same text as its `run.sh: drafter:` line); informational, read by nothing |
+| `NC_VISION_BF16` | tooling | front end | 0 | 0 | 0 | 0 | NemoChonk vision tower in bf16 compute (does NOT hold parity: adapter cosine 0.975 vs 0.9995; Spark: torch tower in bf16) |
+| `NC_VISION_WSTORE` | tooling | front end | - | - | - | - | NemoChonk vision (Mac): f32 = store the tower's weights as f32 copies; default bf16 storage upcast per matmul (same numbers, 3.1 vs 6.2 GiB) |
+| `NC_VISION_F32_LAYERS` | tooling | front end | - | - | - | - | NemoChonk vision (test): with NC_VISION_BF16, tower layers kept in f32 |
+| `NC_VISION_STATS` | tooling | front end | 0 | 0 | 0 | 0 | NemoChonk vision (test): print per-layer activation maxima |
+| `NC_VISION_PATCH_BUDGET` | tooling | front end | 12100 | 12100 | 12100 | 12100 | NemoChonk vision (Spark front end, vision_torch.py): patches per tower pass; images are batched under it, attention per image |
+| `INFERD_NC_THINK_OFF` | tooling | front end | - | - | - | - | NemoChonk profile: low = thinking-off is plain effort low (default: effort low + an empty [THINK][/THINK]) |
 | `INFERD_API_KEY` | tooling | front end | - | - | - | - | front end |
 | `INFERD_EQUIVALENT` | tooling | front end | - | - | - | - | run.sh |
 | `INFERD_EVENT_QUEUE` | tooling | front end | - | - | - | - | front end |
