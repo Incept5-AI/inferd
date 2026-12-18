@@ -23,10 +23,27 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
   unchanged). Snapshots stream through one pinned buffer (`TIER_BUF_MB`, 32), so a 200k-token snapshot never needs
   its size in host memory.
 
+### Added
+- DGX Spark: `PREFIX_WAIT_MIN` (tokens, default 0 = off). A waiting request whose prompt starts with a snapshot point
+  (at least this long) that a running request is still prefilling waits for that snapshot and resumes from it, while
+  requests behind it are admitted. A cold fan-out (one long document, N sub-agents at once) then prefills the document
+  once instead of N times in a row.
+
 ### Fixed
 - DGX Spark run.sh: the front-end container now receives `INFERD_MAX_PREPROCESS`, `INFERD_PREPROCESS_WAIT`,
   `INFERD_MAX_INFLIGHT`, `INFERD_MAX_INFLIGHT_MB`, `MALLOC_ARENA_MAX` and `MALLOC_TRIM_THRESHOLD_`, so its memory can be
   bounded on a box that runs close to its limit (they were documented limits but never reached the container).
+- DGX Spark, DeepSeek V4.1 Flash: a prefix restored from the disk tier is kept on the GPU as a snapshot, so the next
+  question on the same pack does not restore it from disk again.
+- DGX Spark, DeepSeek V4.1 Flash: end-of-turn snapshots are no longer written through to the disk tier (they still spill
+  when evicted). With a 190k-token pack every question wrote another 585 MiB a rank and stalled the step loop for up to
+  ~4 s; prefix points (a pack's end, turn headers) are still written through. `DS_TIER_WT_END=1` restores the old rule.
+- DGX Spark, DeepSeek V4.1 Flash: the disk snapshot tier no longer holds a whole snapshot in host memory while it
+  writes or reads it. A 190k-token snapshot (585 MiB) was copied into one host buffer on each rank and written with
+  that much dirty page cache, a transient of about 1.2 GiB at the end of every long prefill; on a box running close to
+  its memory-guard floor that stopped the server. Writes and reads now go through one fixed staging buffer
+  (`TIER_CHUNK_MB`, 32) and each chunk is forced to disk and dropped from the page cache. Same files, same bytes;
+  `TIER_STREAM=0` restores the old path.
 - DGX Spark, Qwen-family vision (Qwen4-35B-A3B, Flash-Next): the tower runs in batches of at most `VISION_TOWER_PATCHES`
   patch rows (default 32768; 0 = one batch) and the CUDA caching allocator is emptied after each request's tower work,
   so an image pack no longer keeps ~9 GiB of tower activations reserved on a unified-memory Spark. The front end logs

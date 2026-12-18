@@ -50,6 +50,7 @@ struct Req {
   int rope_delta = 0;             // positions after the prompt: p + rope_delta (with mrope)
   std::unordered_set<int> stop;
   std::vector<int> snap_at;  // prompt positions worth a prefix-cache snapshot (sorted)
+  bool prefix_waited = false;  // PREFIX_WAIT_MIN: counted once
   int turn_snap = -1;        // the final turn header's position (a conversation's own snapshot, not a shared hint)
   int src_len = 0;           // the snapshot this request restored from (length, hash), 0: none
   uint64_t src_hash = 0;
@@ -108,6 +109,9 @@ class Scheduler {
   // SNAP_HOLD_WAIT (opt-in, host-only; inferd f18d131): eviction spares the snapshot each waiting request would resume
   // from (its deepest prefix snapshot) until nothing else is left. 0 = the old rule.
   int hold_wait = env_int("SNAP_HOLD_WAIT", 0);
+#ifdef DS
+  int tier_wt_end = env_int("DS_TIER_WT_END", 0);  // 1: end snapshots written through too (before 17 Dec)
+#endif
   long stat_hold_spared = 0, stat_hold_broken = 0;  // evictions the hold redirected / that had to take a held snapshot
   // SNAP_PAGE_EVICT (opt-in, host-only): eviction for pages (admit, alloc_page) takes the snapshot that frees the most
   // pages (pages only it references), superseded-then-LRU as the tie-break; one that frees none only when nothing else is
@@ -735,8 +739,8 @@ class Scheduler {
     int L = r->pos - r->npend, P = (int)r->prompt.size(), head = r->snap_at.empty() ? P : r->snap_at.back();
     if (L < min_snap || L - P < 16 || L - P > (int)r->gen.size()) return;  // a short reply is not worth a snapshot
     r->prompt.insert(r->prompt.end(), r->gen.begin(), r->gen.end());
-#ifdef FN
-    // FN tier: an end-of-turn snapshot is not written through (a pack question's end snapshot is the whole pack again,
+#if defined(FN) || defined(DS)
+    // FN / DS tier: an end-of-turn snapshot is not written through (a pack question's end snapshot is the whole pack again,
     // GiBs a question, written synchronously in the step loop); it still spills to the tier if evicted unsuperseded
     end_snapping = true;
     const bool took = take_snapshot(r, L);
@@ -782,7 +786,7 @@ class Scheduler {
   }
 #endif
   // true if a new snapshot was added (it is then snaps.back())
-  bool end_snapping = false;  // FN: take_snapshot called for an end-of-turn snapshot (no tier write-through)
+  bool end_snapping = false;  // FN / DS: take_snapshot called for an end-of-turn snapshot (no tier write-through)
   bool take_snapshot(Req* r, int L) {
     uint64_t h = 1469598103934665603ULL;
     for (int i = 0; i < L; i++) h = fnv_step(h, r->prompt[i]);
@@ -815,7 +819,12 @@ class Scheduler {
     m.copy_slot(r->slot, sn.sslot);
     if (dr) dr->copy_slot(r->slot, sn.sslot);
 #if defined(DS)
-    if (!m.tier_dir.empty() && m.tier_wt && L >= m.tier_min) m.tier_put(sn.hash, sn.sslot, sn.pages, sn.toks);  // write-through
+    // written through: prefix points (the turn header <｜User｜>, which for a pack is the end of the pack's system prompt;
+    // the front end's hints), not end snapshots. An end snapshot is one conversation's prompt + reply: with a 190k pack
+    // every question wrote another 585 MiB a rank (26 questions = 16.5 GB on an R&D Spark, 17 Dec) and stalled the step loop
+    // 0.3-4 s each. It still spills to the tier if it is evicted. DS_TIER_WT_END=1 restores writing them through.
+    if (!m.tier_dir.empty() && m.tier_wt && (!end_snapping || tier_wt_end) && L >= m.tier_min)
+      m.tier_put(sn.hash, sn.sslot, sn.pages, sn.toks);
 #elif defined(FN)
     // written through: shared-prefix points only (the front end's hints, e.g. a pack's system-prompt end). A turn-header
     // snapshot (the final <|im_start|>, after this request's own question) or an end snapshot is this conversation's
@@ -902,9 +911,32 @@ class Scheduler {
     }
   }
 
+  // PREFIX_WAIT_MIN (tokens; 0 = off, the default): a waiting request whose prompt starts with one of a RUNNING request's
+  // snapshot points (at least this many tokens) that the running one has not prefilled past yet is not admitted until
+  // that snapshot exists; it then resumes from it. Requests behind it are admitted meanwhile. Without it a cold fan-out
+  // (one document, N sub-agents sent together) prefills the document N times, one after the other: 190k tokens, 4
+  // sub-agents, TTFT 266 / 266 / 535 / 802 s on two R&D Sparks (lane ptc, 17 Dec).
+  int prefix_wait_min = env_int("PREFIX_WAIT_MIN", 0);
+  long stat_prefix_waits = 0;
+  bool waits_for_inflight(const Req& r) const {
+    const int P = (int)r.prompt.size();
+    for (auto& q : running) {
+      if (q->prefilled >= (int)q->prompt.size()) continue;  // done prefilling: its snapshots exist (or never will)
+      for (int sp : q->snap_at)
+        if (sp >= prefix_wait_min && sp > q->prefilled && sp < P && sp <= (int)q->prompt.size() &&
+            std::equal(q->prompt.begin(), q->prompt.begin() + sp, r.prompt.begin()))
+          return true;
+    }
+    return false;
+  }
   void admit() {
-    while (!waiting.empty() && !free_slots.empty()) {
-      auto r = waiting.front();
+    for (auto wit = waiting.begin(); wit != waiting.end() && !free_slots.empty();) {
+      auto r = *wit;
+      if (prefix_wait_min > 0 && waits_for_inflight(*r)) {
+        if (!r->prefix_waited) r->prefix_waited = true, stat_prefix_waits++;
+        ++wit;
+        continue;
+      }
       int P = (int)r->prompt.size();
       int need = cdiv(P + r->max_tokens + block + 1, PAGE);
       // longest snapshot that is a prefix of the prompt (leaving at least one token to compute)
@@ -949,7 +981,7 @@ class Scheduler {
       while ((int)free_pages.size() < fresh && evict_one(best, true)) {
       }
       if ((int)free_pages.size() < fresh) break;  // FIFO: wait for pages
-      waiting.pop_front();
+      wit = waiting.erase(wit);
       r->slot = free_slots.back();
       free_slots.pop_back();
       for (int i = 0; i < shared; i++) {
@@ -977,9 +1009,10 @@ class Scheduler {
         r->prefilled = r->cached = tier_L;
         cache_hits++;
         cached_tokens += tier_L;
-#ifdef FN
+#if defined(FN) || defined(DS)
         // keep the restored prefix on the GPU as a snapshot too, so the next question on this pack is a GPU hit rather
-        // than another restore from the tier (the entry exists, so this writes nothing)
+        // than another restore from the tier (the entry exists, so this writes nothing). DS since 17 Dec: after a restart
+        // every question of a 190k pack restored it from disk again (26 restores of 283-338 ms, dst-hold-b3).
         if (m.n_snap) take_snapshot(r.get(), tier_L);
 #endif
 #endif
