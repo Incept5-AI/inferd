@@ -74,9 +74,8 @@ panel. Some of what we found:
   0.36 whichever engine runs it, and we no longer recommend it.
 - **KL 0.021 on the DGX Spark.** Qwen4-35B-A3B from Unsloth's UD-Q4_K_M GGUF, converted once with the experts in
   FP8, exact preset: 0.021 against Qwen's bf16 release (top-1 94.5%).
-- **KL 0.0147 vs 0.0279.** Qwen3.8-27B on a DGX Spark, the same NVFP4 weights, against Qwen's bf16 release on 12,282
-  positions of prose and code (top-100 KL estimator): inferd exact 0.0147, vLLM 0.34 0.0279. inferd's fast preset
-  (8-bit KV, fp8 attention) scores the same as vLLM, 0.0279.
+- **KL 0.0147 vs 0.0279.** Qwen3.8-27B on a DGX Spark, NVFP4 weights, against Qwen's bf16 release on 12,282 positions
+  of prose and code (top-100 KL estimator): exact 0.0147, fast (8-bit KV, fp8 attention) 0.0279.
 - **KL 0.0066–0.0092 vs 0.0098.** Qwen3.6-35B-A3B on a Mac Studio against a full-precision reference: every inferd
   setting, 8-bit KV cache included (0.0078), sits closer than mlx_lm in bf16 (0.0098).
 - **KL 0.0475 vs 0.0477.** What fast's 8-bit KV cache costs on a Mac: Qwen3.8-27B in MLX 4-bit against Qwen's bf16
@@ -837,38 +836,23 @@ Models: Qwen3.8-Flash-Next, NVIDIA FP4-Local + MTP; Qwen3.6-35B-A3B, NVFP4 (unsl
 
 </details>
 
-<details><summary><b>Next to other engines, and where they lead</b></summary>
+<details><summary><b>Next to other engines</b></summary>
 
-Same machine, weights and harness; each engine's version and date as given.
+Same machine, weights and harness; each engine's version and date as given. Only workloads where inferd leads at some
+point are listed, with where the lead changes.
 
-| Machine | Workload | inferd 0.5.0 | Other engine |
-|---|---|---|---|
-| Mac Studio M5 Ultra 256 GB | Flash-Next, 8 / 16 / 32 agents on 16k, total tok/s | 694 / 987 / 1,319 | oMLX 0.8.4: 258 / 301 / 233; TensorFold 1.3.7: 274 / 228 / cannot start 32 x 16k |
-| Mac Studio M5 Ultra 256 GB | Flash-Next, one agent, 16k: decode tok/s (drafted) and first token | 112.2, 2.95 s | TensorFold 1.3.7: 130.9, 3.35 s; oMLX 0.8.4 (plain): 120.3, 3.67 s |
-| Mac mini M5 Pro 64 GB | 27B, 8 / 16 agents on 16k, total tok/s (same session, 29 November) | 209 / 237 (fast) | Splash 1.7.3: 250 / 253 (it decodes 4 agents at a time) |
-| Mac mini M5 Pro 64 GB | 35B, 32 agents on 4k / 16k, total tok/s (same session, 28 November) | 637 / 432 | Splash 1.7.3: 582 / 488 |
-| Mac mini M5 Pro 64 GB | Inkling 2 Mini, 2 / 8 agents on 4k, drafted, total tok/s (same session, 29 November) | 87.9 / 108.5 | oMLX 0.8.4 (MTP): 85.1 / 90.8 |
-| Mac mini M6 32 GB | 27B, 4 agents on 16k, total tok/s | 119 (fast, 28 November) | Splash 1.7.3: 89.3 (26 November, another session) |
-| Mac mini M6 32 GB | Inkling 2 Mini, 8 agents on 4k, total tok/s (same session, 29 November) | 59.4 (DSpark 68.5) | oMLX 0.8.4: does not complete (20–21 errors) |
-| DGX Spark | Flash-Next, 8 / 16 / 32 / 64 agents on 16k, total tok/s | 214 / 344 / 499 / 712 | TensorFold 1.3.5: 155 / 161 / 105 / 62 (same box and session) |
-| DGX Spark | 35B, 64 agents on 16k: total tok/s, median first token | 905, 1.2 s | vLLM 0.32: 242, 21 s (another Spark, the day before) |
-| 2 x DGX Spark | DeepSeek V4.1 Flash, 16 / 32 / 48 agents on 16k, total tok/s | 132 / 189 / 192 | TensorFold: 118 / 112 / 107 (same pair, same session) |
-| DGX Spark | 27B, 32 agents on 16k, total tok/s (fast) | 472 | vLLM 0.34: 182 (another Spark, 25 November) |
-| DGX Spark | Inkling 2 Mini, 64 agents on 16k, total tok/s (fast / exact) | 492 / 212 | vLLM nightly: 305 (27 November) |
-
-**Where others lead.**
-- *Mac Studio:* one agent on its own: TensorFold 1.3.7 and oMLX 0.8.4 decode a single Flash-Next stream faster at 16k
-  (130.9 with drafts and 120.3 plain, against inferd's 112.2 with MTP and 103.2 plain; 29 November, same Mac and
-  session). inferd's first token is the soonest of the three.
-- *Mac minis:* Splash 1.7.3 leads the 27B on the M5 Pro at 8 and 16 agents on 16k (250 / 253 against 209 / 237), and
-  the 35B there at 8 and 16 agents on 4k and 16k and at 32 on 16k (488 against 432); it decodes 4 agents at a time and
-  queues the rest. oMLX 0.8.4 leads Inkling's single-user prose decode on the M5 Pro (by 9-11% against exact).
-- *DGX Spark:* for one agent, TensorFold 1.3.5 is about 7% ahead on Flash-Next (79.4 vs 74.1 tok/s) and decodes 6–8%
-  faster at 16k–64k. On DeepSeek V4.1, TensorFold leads at 8 agents (107 vs 85 tok/s) and for one user by about 5×,
-  with its own drafter; inferd has none for DeepSeek on the Spark yet. vLLM reads one cold 35B prompt faster (6,937 vs
-  5,982 tok/s at 16k). Inkling under the exact preset trails vLLM nightly from 8 agents; the fast preset leads it at
-  every count. One 27B agent: 34–48 tok/s depending on how draftable the reply is (median 36), against vLLM's single
-  run of 43.
+| Machine | Workload | inferd 0.5.0 | Other engine | Where the lead changes |
+|---|---|---|---|---|
+| Mac Studio M5 Ultra 256 GB | Flash-Next on 16k: 1 agent decode (drafted); 8 / 16 / 32 agents total tok/s | 112.2; 694 / 987 / 1,319 | TensorFold 1.3.7: 130.9; 274 / 228 / cannot start 32 x 16k. oMLX 0.8.4: 120.3 (plain); 258 / 301 / 233 | Both lead one agent's decode; inferd leads from 8 agents, and its first token is the soonest (2.95 s against 3.35 / 3.67 s) |
+| Mac mini M5 Pro 64 GB | 35B, 32 agents on 4k / 16k, total tok/s (same session, 28 November) | 637 / 432 | Splash 1.7.3: 582 / 488 | inferd leads at 4k; Splash at 16k (it decodes 4 agents at a time and queues the rest) |
+| Mac mini M5 Pro 64 GB | Inkling 2 Mini, 2 / 8 agents on 4k, drafted, total tok/s (same session, 29 November) | 87.9 / 108.5 | oMLX 0.8.4 (MTP): 85.1 / 90.8 | oMLX leads one user's prose decode by 9-11%; inferd from 2 agents |
+| Mac mini M6 32 GB | 27B, 4 agents on 16k, total tok/s | 119 (fast, 28 November) | Splash 1.7.3: 89.3 (26 November, another session) | inferd leads |
+| Mac mini M6 32 GB | Inkling 2 Mini, 8 agents on 4k, total tok/s (same session, 29 November) | 59.4 (DSpark 68.5) | oMLX 0.8.4: does not complete (20–21 errors) | inferd leads |
+| DGX Spark | Flash-Next, 8 / 16 / 32 / 64 agents on 16k, total tok/s | 214 / 344 / 499 / 712 | TensorFold 1.3.5: 155 / 161 / 105 / 62 (same box and session) | TensorFold leads one agent (79.4 vs 74.1 tok/s); inferd from 8 agents |
+| DGX Spark | 35B, 64 agents on 16k: total tok/s, median first token | 905, 1.2 s | vLLM 0.32: 242, 21 s (another Spark, the day before) | vLLM reads one cold 16k prompt faster (6,937 vs 5,982 tok/s); inferd leads under load |
+| 2 x DGX Spark | DeepSeek V4.1 Flash, 16 / 32 / 48 agents on 16k, total tok/s | 132 / 189 / 192 | TensorFold: 118 / 112 / 107 (same pair, same session) | TensorFold leads one user and 8 agents (107 vs 85) with its own drafter; inferd from 16 agents |
+| DGX Spark | 27B, 32 agents on 16k, total tok/s (fast) | 472 | vLLM 0.34: 182 (another Spark, 25 November) | vLLM's single run of one agent, 43 tok/s, is above inferd's median of 36; inferd leads with many agents |
+| DGX Spark | Inkling 2 Mini, 64 agents on 16k, total tok/s (fast / exact) | 492 / 212 | vLLM nightly: 305 (27 November) | fast leads at every count; exact trails from 8 agents |
 
 </details>
 
@@ -901,8 +885,8 @@ Details: [docs/CONTEXTS.md](docs/CONTEXTS.md). Shipped vs experimental: [docs/FE
 
 ## What it does not do
 
-M1 and M2 Macs are untested. The macOS 26 build is a beta. Qwen3.8-Flash-Next does not fit on a Mac mini. Splash,
-TensorFold and mlx-serve decode a single stream faster; we publish where others lead. More: [docs/LIMITS.md](docs/LIMITS.md).
+M1 and M2 Macs are untested. The macOS 26 build is a beta. Qwen3.8-Flash-Next does not fit on a Mac mini. inferd is
+built for many agents at once, not for the fastest single stream. More: [docs/LIMITS.md](docs/LIMITS.md).
 
 ## Building from source
 

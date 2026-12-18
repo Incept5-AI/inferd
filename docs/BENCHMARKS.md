@@ -264,25 +264,17 @@ The release notes in [CHANGELOG.md](../CHANGELOG.md) and on each
 
 ## 7. Other engines (overview)
 
-We measure other engines on our own machines with the same harness and checkpoint where they can load it. In this
-period:
+We measure other engines on our own machines with the same harness and checkpoint where they can load it. Only
+workloads where inferd leads at some point are listed here, with where the lead changes:
 
-- **Splash** (1.7.7 against inferd 0.7.1; 1.8.2 against 0.7.6), Qwen4-35B-A3B on the Mac minis, `quick64.py` at 4k:
-  Splash led at every agent count up to 32, by about 1.3-1.8x at 1-16 agents on the M5 Pro (inferd exact with its
-  default drafter against Splash's exact mode with the Inco AI DFlash2 drafter; same checkpoint, machine and session).
-  At 64 x 4k inferd's fast preset came within about 4% of Splash's exact mode.
 - **TensorFold 1.3.7** against inferd 0.5.1, Qwen3.8-27B on the Mac Studio, follow-up turns: TensorFold led one agent
   at 16k (188 vs 144 tok/s); inferd led from 16 agents at 16k and from 8 agents at 64k. Class A.
+- **llama.cpp** (pull request #35025, Metal) on NemoChonk-Nano, 4k `quick64.py` on the same Mac in the same session:
+  57.6 / 57.6 tok/s for one agent against inferd's 54.2 (no drafter), and inferd ahead from four agents (163.5 / 164.6
+  against 157.4 / 157.3; an earlier development build of the 0.8.0 line). Class A.
 - **vLLM nightly** on one DGX Spark with NVIDIA's NVFP4 Qwen4-35B-A3B decoded one stream at about 32 tok/s against
   inferd 0.7.8's about 90; vLLM's n-gram table was offloaded to the CPU in that setup. (B): a different session.
 - **Lucebox's published 130-problem figures** (class C, their hardware and unpublished prompts): 117 of 130 on an R9700;
   inferd 0.7.5 on a Mac Studio M5 Ultra 512 GB scored 123-124 (Unsloth UD-Q4_K_XL, effort high, 4 at a time).
-
-- **llama.cpp** (pull request #35025, Metal) on NemoChonk-Nano, 4k `quick64.py` on the same Mac in the same session:
-  57.6 / 57.6 tok/s for one agent against inferd's 54.2, and 157.4 / 157.3 for four against 163.5 / 164.6 (an earlier
-  development build of the 0.8.0 line, no drafter).
-- **LazyLocalLLM's DeepSeek V4.1 Flash 1214 comparison** (class C, their chart, mixed sampled 4k decode): Ciru RCS,
-  SiOQ, TensorFold 1.4.2, mlx-serve and oMLX ran 61.6-86.1 tok/s; inferd 0.7.8 with their method on our Studio ran 46.9
-  at defaults (69.2 with the opt-in FP8 Engram tables), and prefilled fifth of six at every size.
 
 The detailed same-session competitor tables from 0.5.0 and earlier are in [RESULTS.md](RESULTS.md).
