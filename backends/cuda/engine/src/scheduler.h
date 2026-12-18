@@ -40,7 +40,12 @@ struct Req {
   bool sampled() const { return temperature >= 1e-5f || pen() || !bias.empty() || min_tokens > 0; }
   // images (2026-11-26): prompt ids >= vocab are image rows whose input embeddings come from img_emb
   std::vector<uint16_t> img_emb;  // bf16 [n image rows][hidden], prompt order
-  std::vector<int> img_idx;       // [P]: row of img_emb for an image position, -1 otherwise (empty: no images)
+  std::vector<int> img_idx;       // [P]: row of img_emb for an image position, -1 otherwise (empty: no images); -2: omitted
+  // Lazy image rows (packimg, 17 Dec; 0.7.9): the first embeds_skip image rows are not in img_emb. Admission checks that
+  // the prefix it resumes from (a GPU snapshot or the tier) covers them all, else the request ends at once with
+  // "error: embeds needed" and the front end resends it with every row. (No preemption here: an admitted sequence keeps
+  // its pages, so admission is the only point that needs the rows.)
+  int embeds_skip = 0;
   std::vector<int> mrope;         // empty, or [P][3] (t, h, w) M-RoPE positions of the prompt (27B)
   int rope_delta = 0;             // positions after the prompt: p + rope_delta (with mrope)
   std::unordered_set<int> stop;
@@ -109,6 +114,12 @@ class Scheduler {
   // left. Before, the LRU rule took snapshots whose pages running requests share (~1 page each) and emptied the pool
   // (64 x 16k, KV_GB=34: 40 evictions for 40 pages). With it, SNAP_HOLD_WAIT applies on the slot path only.
   int page_evict = env_int("SNAP_PAGE_EVICT", 0);
+  // SNAP_PIN_MIN (tokens; 0 = off, the default): a snapshot at least this long (a knowledge pack's prefix) is evicted only
+  // when no other snapshot can go, on the slot path and the page path. Eviction is otherwise LRU, so an idle pack lost its
+  // GPU copy under agent load and its next question paid a multi-GB restore from disk (q4pack, 17 Dec).
+  int pin_min = env_int("SNAP_PIN_MIN", 0);
+  long stat_pin_evict = 0;
+  bool pinned(const Snapshot& sn) const { return pin_min > 0 && (int)sn.toks.size() >= pin_min; }
   long stat_pe_evict = 0, stat_pe_pages = 0, stat_pe_zero = 0;  // page-path evictions, pages they freed, ones freeing 0
   int frees(const Snapshot& sn) const {
     int n = 0;
@@ -638,15 +649,21 @@ class Scheduler {
     if (page_evict && for_pages) {
       auto victim = snaps.end();
       int vf = -1;
-      for (auto it = snaps.begin(); it != snaps.end(); ++it) {
-        if (&*it == keep) continue;
-        const int f = frees(*it);
-        if (victim == snaps.end() || f > vf ||
-            (f == vf && ((it->superseded && !victim->superseded) ||
-                         (it->superseded == victim->superseded && it->used < victim->used))))
-          victim = it, vf = f;
-      }
+      for (int pass = pin_min > 0 ? 0 : 1; pass < 2 && victim == snaps.end(); pass++)  // pass 0: pinned ones spared
+        for (auto it = snaps.begin(); it != snaps.end(); ++it) {
+          if (&*it == keep || (pass == 0 && pinned(*it))) continue;
+          const int f = frees(*it);
+          if (victim == snaps.end() || f > vf ||
+              (f == vf && ((it->superseded && !victim->superseded) ||
+                           (it->superseded == victim->superseded && it->used < victim->used))))
+            victim = it, vf = f;
+        }
       if (victim == snaps.end()) return false;
+      if (pinned(*victim)) {
+        stat_pin_evict++;
+        fprintf(stderr, "evict: PINNED snapshot of %zu tokens (no other candidate; pages path, %zu free pages)\n",
+                victim->toks.size(), free_pages.size());
+      }
       stat_pe_evict++, stat_pe_pages += vf, stat_pe_zero += vf == 0;
       if (snap_log)
         fprintf(stderr, "evict: len %zu end %d superseded %d age %.0f s, hits %ld; free pages %zu, sslots %zu, %zu snaps [pages %d]\n",
@@ -659,22 +676,36 @@ class Scheduler {
     }
     std::unordered_set<const Snapshot*> held;
     if (hold_wait && !waiting.empty()) wait_holds(held);
+    bool spare_pins = pin_min > 0;
     auto pick = [&](bool spare) {
       auto victim = snaps.end();
       for (auto it = snaps.begin(); it != snaps.end(); ++it)
-        if (&*it != keep && !(spare && held.count(&*it)) &&
+        if (&*it != keep && !(spare && held.count(&*it)) && !(spare_pins && pinned(*it)) &&
             (victim == snaps.end() || (it->superseded && !victim->superseded) ||
              (it->superseded == victim->superseded && it->used < victim->used)))
           victim = it;
       return victim;
     };
-    auto victim = pick(!held.empty());
-    if (!held.empty()) {
-      if (victim == snaps.end()) {  // only held snapshots left: take one as before
-        victim = pick(false);
-        if (victim != snaps.end()) stat_hold_broken++;
-      } else if (pick(false) != victim) {
-        stat_hold_spared++;
+    auto choose = [&]() {
+      auto victim = pick(!held.empty());
+      if (!held.empty()) {
+        if (victim == snaps.end()) {  // only held snapshots left: take one as before
+          victim = pick(false);
+          if (victim != snaps.end()) stat_hold_broken++;
+        } else if (pick(false) != victim) {
+          stat_hold_spared++;
+        }
+      }
+      return victim;
+    };
+    auto victim = choose();
+    if (victim == snaps.end() && spare_pins) {  // only pinned snapshots left: one of them goes
+      spare_pins = false;
+      victim = choose();
+      if (victim != snaps.end()) {
+        stat_pin_evict++;
+        fprintf(stderr, "evict: PINNED snapshot of %zu tokens (no other candidate; %zu free pages, %zu free slots)\n",
+                victim->toks.size(), free_pages.size(), free_sslots.size());
       }
     }
     if (victim == snaps.end()) return false;
@@ -682,7 +713,7 @@ class Scheduler {
       fprintf(stderr, "evict: len %zu end %d superseded %d age %.0f s, hits %ld; free pages %zu, sslots %zu, %zu snaps%s\n", victim->toks.size(),
               victim->is_end, victim->superseded, now() - victim->used, victim->hits, free_pages.size(), free_sslots.size(), snaps.size(),
               held.empty() ? "" : held.count(&*victim) ? " [held]" : " [hold]");
-#ifdef DS
+#if defined(DS) || defined(FN)
     tier_spill(*victim);
 #endif
     for (int p : victim->pages) unref_page(p);
@@ -704,7 +735,16 @@ class Scheduler {
     int L = r->pos - r->npend, P = (int)r->prompt.size(), head = r->snap_at.empty() ? P : r->snap_at.back();
     if (L < min_snap || L - P < 16 || L - P > (int)r->gen.size()) return;  // a short reply is not worth a snapshot
     r->prompt.insert(r->prompt.end(), r->gen.begin(), r->gen.end());
+#ifdef FN
+    // FN tier: an end-of-turn snapshot is not written through (a pack question's end snapshot is the whole pack again,
+    // GiBs a question, written synchronously in the step loop); it still spills to the tier if evicted unsuperseded
+    end_snapping = true;
+    const bool took = take_snapshot(r, L);
+    end_snapping = false;
+    if (!took) return;
+#else
     if (!take_snapshot(r, L)) return;
+#endif
     auto& nw = snaps.back();
     nw.is_end = true;
     for (auto& sn : snaps) {
@@ -714,16 +754,35 @@ class Scheduler {
     }
   }
 
-#ifdef DS
-  // DS snapshot tier (DsModel::tier_put; the development notes, 30 Nov): an evicted snapshot of at least TIER_MIN tokens is saved
+#if defined(DS) || defined(FN)
+  // DS snapshot tier (and FN's since fn-tier, 17 Dec: Model::tier_put in fn_model.cu) (DsModel::tier_put; the development notes, 30 Nov): an evicted snapshot of at least TIER_MIN tokens is saved
   // to host memory / disk before its pages go; with a disk tier, long snapshots are also written through when taken,
   // so a pack survives a restart. Superseded turn snapshots are not kept (their conversation moved on).
   void tier_spill(const Snapshot& sn) {
-    if (m.tier_on() && !sn.superseded && (int)sn.toks.size() >= m.tier_min)
-      m.tier_put(sn.hash, sn.sslot, sn.pages, sn.toks);
+    if (!m.tier_on() || sn.superseded || (int)sn.toks.size() < m.tier_min) return;
+#ifdef FN
+    // FN: skip a snapshot that adds fewer than TIER_SPILL_NEW (4096) tokens to an entry already in the tier (a pack
+    // question's end snapshot = the pack + one question and answer: restoring the pack and recomputing ~100 tokens beats
+    // a synchronous 5 GB write in the step loop, which stalled every sequence ~2.8 s per eviction at 203k, 17 Dec)
+    static const int spill_new = env_int("TIER_SPILL_NEW", 4096);
+    if (spill_new > 0 && !m.tier.empty()) {
+      const int L = (int)sn.toks.size();
+      uint64_t h = 1469598103934665603ULL;
+      int covered = 0;
+      for (int i = 0; i < L && L - i > 0; i++) {
+        h = fnv_step(h, sn.toks[i]);
+        auto it = m.tier.find(h);
+        if (it != m.tier.end() && it->second.L == i + 1 && std::equal(it->second.toks.begin(), it->second.toks.end(), sn.toks.begin()))
+          covered = i + 1;
+      }
+      if (covered && L - covered < spill_new) return;
+    }
+#endif
+    m.tier_put(sn.hash, sn.sslot, sn.pages, sn.toks);
   }
 #endif
   // true if a new snapshot was added (it is then snaps.back())
+  bool end_snapping = false;  // FN: take_snapshot called for an end-of-turn snapshot (no tier write-through)
   bool take_snapshot(Req* r, int L) {
     uint64_t h = 1469598103934665603ULL;
     for (int i = 0; i < L; i++) h = fnv_step(h, r->prompt[i]);
@@ -755,8 +814,14 @@ class Scheduler {
     }
     m.copy_slot(r->slot, sn.sslot);
     if (dr) dr->copy_slot(r->slot, sn.sslot);
-#ifdef DS
+#if defined(DS)
     if (!m.tier_dir.empty() && m.tier_wt && L >= m.tier_min) m.tier_put(sn.hash, sn.sslot, sn.pages, sn.toks);  // write-through
+#elif defined(FN)
+    // written through: shared-prefix points only (the front end's hints, e.g. a pack's system-prompt end). A turn-header
+    // snapshot (the final <|im_start|>, after this request's own question) or an end snapshot is this conversation's
+    // alone: writing it cost 5 GB and ~3-6 s of a stalled step per pack question at 203k (17 Dec); it spills if evicted.
+    if (!m.tier_dir.empty() && m.tier_wt && !end_snapping && L != r->turn_snap && L >= m.tier_min)
+      m.tier_put(sn.hash, sn.sslot, sn.pages, sn.toks);
 #endif
     sn.used = now();
     sn.turn = L == r->turn_snap;
@@ -847,7 +912,7 @@ class Scheduler {
       uint64_t tier_id = 0;  // DS: a longer prefix found in the snapshot tier (host / disk) than on the GPU
       int tier_L = 0;
       bool any_tier = false;
-#ifdef DS
+#if defined(DS) || defined(FN)
       any_tier = !m.tier.empty();
 #endif
       if (!snaps.empty() || any_tier) {
@@ -860,7 +925,7 @@ class Scheduler {
               std::equal(sn.toks.begin(), sn.toks.end(), r->prompt.begin()))
             best = &sn;
         }
-#ifdef DS
+#if defined(DS) || defined(FN)
         const int gL = best ? (int)best->toks.size() : 0;
         for (auto& [id, e] : m.tier)
           if (e.L > std::max(gL, tier_L) && e.L < P && H[e.L] == id && (int)e.toks.size() == e.L &&
@@ -870,6 +935,15 @@ class Scheduler {
 #endif
       }
       int L = best ? (int)best->toks.size() : tier_L, shared = best ? L / PAGE : 0;
+      if (r->embeds_skip > 0) {
+        bool missing = false;
+        for (int p = L; p < (int)r->img_idx.size() && !missing; p++) missing = r->img_idx[p] == -2;
+        if (missing) {
+          sink.done(r->id, "error: embeds needed (cached prefix " + std::to_string(L) + ")", P, 0, 0);
+          waiting.pop_front();
+          continue;
+        }
+      }
       if (snap_log) fprintf(stderr, "admit: P %d restored %d, free pages %zu, %zu snaps\n", P, L, free_pages.size(), snaps.size());
       int fresh = need - shared;
       while ((int)free_pages.size() < fresh && evict_one(best, true)) {
@@ -896,13 +970,18 @@ class Scheduler {
         if (best->is_end) r->snap_at.clear();  // only a short tail to compute: a header snapshot would cost another agent's slot
         cache_hits++;
         cached_tokens += L;
-#ifdef DS
+#if defined(DS) || defined(FN)
       } else if (tier_L) {
         m.tier_get(tier_id, r->slot, std::vector<int>(r->pages.begin(), r->pages.begin() + cdiv(tier_L, PAGE)));
         r->src_len = tier_L, r->src_hash = tier_id;
         r->prefilled = r->cached = tier_L;
         cache_hits++;
         cached_tokens += tier_L;
+#ifdef FN
+        // keep the restored prefix on the GPU as a snapshot too, so the next question on this pack is a GPU hit rather
+        // than another restore from the tier (the entry exists, so this writes nothing)
+        if (m.n_snap) take_snapshot(r.get(), tier_L);
+#endif
 #endif
       } else {
         m.reset_slot(r->slot);

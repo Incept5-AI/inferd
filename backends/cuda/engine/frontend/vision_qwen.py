@@ -189,16 +189,41 @@ class Vision:
         off = np.concatenate([[0], np.cumsum(rows)])
         todo = [k for k in range(nimg) if idents[k] not in self.fcache]
         if todo:
-            pv = torch.cat([enc["pixel_values"][off[k]:off[k + 1]] for k in todo]).to(self.dev, torch.bfloat16)
-            out = self.model(pv, grid_thw=grid[todo].to(self.dev))
-            f = (out.pooler_output if hasattr(out, "pooler_output") else out).to(torch.bfloat16).contiguous()
-            f = f.view(torch.uint16).cpu().numpy().astype("<u2")
-            o = 0
+            # The tower runs in batches of at most VISION_TOWER_PATCHES patch rows (an image larger than that runs on its
+            # own), then the caching allocator is emptied (sparkprod, 17 Dec, 0.7.9 item 28). One forward over a whole
+            # image pack (39 sheets, ~236k patch rows) kept ~9 GiB of activations reserved on a unified-memory Spark,
+            # out of MemAvailable and invisible in RSS. VISION_TOWER_PATCHES=0: one batch, as before.
+            budget = int(os.environ.get("VISION_TOWER_PATCHES", "32768"))
+            batches, cur, cur_rows = [], [], 0
             for k in todo:
-                n = rows[k] // (self.merge ** 2)
-                self.fcache[idents[k]] = f[o:o + n]
-                self.fbytes += f[o:o + n].nbytes
-                o += n
+                if cur and budget > 0 and cur_rows + rows[k] > budget:
+                    batches.append(cur)
+                    cur, cur_rows = [], 0
+                cur.append(k)
+                cur_rows += rows[k]
+            batches.append(cur)
+            if self.dev.type == "cuda":
+                torch.cuda.reset_peak_memory_stats(self.dev)
+            for b in batches:
+                pv = torch.cat([enc["pixel_values"][off[k]:off[k + 1]] for k in b]).to(self.dev, torch.bfloat16)
+                out = self.model(pv, grid_thw=grid[b].to(self.dev))
+                f = (out.pooler_output if hasattr(out, "pooler_output") else out).to(torch.bfloat16).contiguous()
+                f = f.view(torch.uint16).cpu().numpy().astype("<u2")
+                del pv, out
+                o = 0
+                for k in b:
+                    n = rows[k] // (self.merge ** 2)
+                    self.fcache[idents[k]] = f[o:o + n]
+                    self.fbytes += f[o:o + n].nbytes
+                    o += n
+            enc["pixel_values"] = None  # the request's patches (fp32, ~1.4 GB for a 39-sheet pack): not needed any more
+            if self.dev.type == "cuda":
+                pa, pr = torch.cuda.max_memory_allocated(self.dev), torch.cuda.max_memory_reserved(self.dev)
+                torch.cuda.empty_cache()
+                print(f"vision: tower {len(todo)} image(s), {sum(rows[k] for k in todo)} patch rows in {len(batches)} "
+                      f"batch(es) (VISION_TOWER_PATCHES {budget}); peak allocated {pa / 2**30:.2f} GiB, reserved "
+                      f"{pr / 2**30:.2f} GiB, after empty_cache {torch.cuda.memory_reserved(self.dev) / 2**30:.2f} GiB",
+                      flush=True)
             while self.fbytes > self.fcap and len(self.fcache) > nimg:
                 _, old = self.fcache.popitem(last=False)
                 self.fbytes -= old.nbytes

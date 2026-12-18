@@ -1611,6 +1611,9 @@ def render(body):
             else:
                 tokens, emb, mrope, delta = v.prepare(body["messages"], tools=tools, **kw)
         out = {"tokens": tokens, "embeds": Embeds(emb)}  # the adapter's chunks; base64 only inside the frame
+        pts = snap_points(tokens, True, final_turn=agp and not cont)
+        if pts:
+            out["snap_at"] = pts
         if mrope is not None:
             out.update(mrope=mrope, rope_delta=delta)
         return out, thinking
@@ -1627,10 +1630,69 @@ def render(body):
         text += force
     out = {"tokens": encode_cached(text)}
     if text.startswith(_SEG + "system"):  # agents sharing this system prompt resume after it (prefix cache)
-        end = text.find(_SEG, 1)
+        # after the LAST of the leading system blocks: Qwen4's template opens with its own one-line block
+        # ("Reasoning effort is set to ..."), and a hint after that alone (~10 tokens, under MIN_SNAP) left a pack's
+        # system prompt without a snapshot until a later prompt branched off it (dswarm, 17 Dec; Spark: fn-tier 234f3c1)
+        end = pos = 0
+        while text.startswith(_SEG + "system", pos):
+            nxt = text.find(_SEG, pos + 1)
+            if nxt < 0:
+                break
+            end = pos = nxt
         if end > 0:
             out["snap_at"] = [len(encode_cached(text[:end]))]
+    if agp and not cont and not force:
+        fin = [p for p in snap_points(out["tokens"], False) if p not in out.get("snap_at", [])][-1:]
+        if fin and fin[0] >= PACK_SNAP_MIN and fin[0] > max(out.get("snap_at", [0])):  # a long prefix before the final turn
+            out["snap_at"] = out.get("snap_at", []) + fin
     return out, thinking
+
+
+# ---- Snapshot hints (packimg + dswarm, 17 Dec): where the next request will share this prompt's prefix.
+# Two points, from token ids: (1) after the last leading system block (a system prompt / text pack; the text path has
+# always computed this one from the rendered text), and (2) the start of the final turn before the generation header:
+# everything before it (a document pack in a user turn, which Qwen3.x templates require for images; earlier turns) is
+# what a follow-up question re-renders identically. Without (2) a hybrid model kept only the generation-header snapshot,
+# which no other request shares, and every question re-prefilled an image pack. Point (2) is taken for prompts with
+# images, and for text prompts only when the prefix before it is at least PACK_SNAP_MIN tokens, so an ordinary chat
+# turn gains no snapshot.
+PACK_SNAP_MIN = 4096
+_TURN_IDS = []
+
+
+def _turn_ids():
+    """(id of the turn separator, id of the 'system' role token) when both are single tokens, else None."""
+    if not _TURN_IDS:
+        ids = None
+        if not PROFILE:
+            try:
+                s = tok.convert_tokens_to_ids(_SEG)
+                r = tok.encode("system", add_special_tokens=False)
+                if isinstance(s, int) and tok.convert_ids_to_tokens(s) == _SEG and len(r) == 1:
+                    ids = (s, r[0])
+            except Exception:
+                ids = None
+        _TURN_IDS.append(ids)
+    return _TURN_IDS[0]
+
+
+def snap_points(tokens, images, final_turn=True):
+    """Sorted snapshot hints for a rendered prompt (token ids, generation header last). [] when the template's turn
+    separator is not a single token (DeepSeek: its engine snapshots at <｜User｜> itself; profile models)."""
+    ids = _turn_ids()
+    if ids is None:
+        return []
+    seg, sysid = ids
+    starts = [i for i, t in enumerate(tokens) if t == seg]
+    pts = []
+    k = 0
+    while k < len(starts) and starts[k] + 1 < len(tokens) and tokens[starts[k] + 1] == sysid:
+        k += 1
+    if 0 < k < len(starts):
+        pts.append(starts[k])
+    if final_turn and len(starts) >= 2 and (images or starts[-2] >= PACK_SNAP_MIN):
+        pts.append(starts[-2])
+    return sorted(set(pts))
 
 
 # Per-turn tokenization: an agent's prompt is its previous prompt plus a few messages, but encoding the whole text

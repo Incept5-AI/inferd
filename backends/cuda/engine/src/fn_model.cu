@@ -3,6 +3,7 @@
 
 
 #include <dirent.h>
+#include <sys/stat.h>
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -16,6 +17,7 @@
 #include <thread>
 #include <chrono>
 #include <cstring>
+#include <cerrno>
 #include <thread>
 #include <mutex>
 #include <condition_variable>
@@ -1202,6 +1204,7 @@ void Model::load(const std::string& dir, int max_rows_, int max_logits_, int max
   gchunk.init(R, std::max(max_slots, 64));
   CK(cudaDeviceGetAttribute(&n_sm, cudaDevAttrMultiProcessorCount, 0));
   fprintf(stderr, "device memory allocated: %.1f GiB\n", DevMem::total() / double(1 << 30));
+  tier_init(dir);
   if (ple_w[0] && env_int("PLE_WARM", 1)) {
     auto w0 = std::chrono::steady_clock::now();
     #ifdef Q4
@@ -2295,4 +2298,273 @@ void Model::mtp_draft(const int* slot, const int* pos, const int* bonus, int S, 
     }
     act = next;
   }
+}
+
+
+// ---------------------------------------------------------------- snapshot tier (host / disk), fn-tier 17 Dec 2026
+// DeepSeek's tier (ds_model.cu) for the FN family (Flash-Next, Qwen4). One rank only (refused under EP).
+namespace {
+struct FnTierHdr {
+  char magic[8];
+  int32_t L, npages, ntoks, page;
+  uint64_t id, sig, page_bytes, slot_bytes, blob_bytes;
+};
+double fn_now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+uint64_t fnv_bytes(uint64_t h, const void* p, size_t n) {
+  const uint8_t* b = (const uint8_t*)p;
+  for (size_t i = 0; i < n; i++) h = (h ^ b[i]) * 1099511628211ULL;
+  return h;
+}
+uint64_t fnv_file(uint64_t h, const std::string& path) {
+  FILE* f = fopen(path.c_str(), "rb");
+  if (!f) return fnv_bytes(h, "-", 1);
+  char buf[65536];
+  size_t n;
+  while ((n = fread(buf, 1, sizeof buf, f)) > 0) h = fnv_bytes(h, buf, n);
+  fclose(f);
+  return h;
+}
+}  // namespace
+
+std::string Model::tier_path(uint64_t id) const {
+  char b[80];
+  snprintf(b, sizeof b, "/%016llx-%016llx.fntier", (unsigned long long)tier_sig, (unsigned long long)id);
+  return tier_dir + b;
+}
+
+// Walk a slot's state + pages in copy_slot / copy_page's order: mv(device pointer, bytes) for each region; the 16
+// bytes of n-gram tokens go through hostmv. Returns the bytes walked (= tier_slot_bytes + pages x tier_page_bytes).
+size_t Model::tier_walk(int slot, const std::vector<int>& pages, const std::function<void(void*, size_t)>& mv,
+                        const std::function<void(int*)>& hostmv) {
+  mtp_flush();
+  size_t o = 0;
+  auto m2 = [&](void* p, size_t n) { mv(p, n), o += n; };
+  const size_t sb = (size_t)GDN_VH * GDN_DK * GDN_DV * state_esz(), cb = (size_t)3 * GDN_CONV * 2, pb = (size_t)PLE_HIST * HCW;
+  for (auto p : gstate) m2((uint8_t*)p + (size_t)slot * sb, sb);
+  for (auto p : cstate) m2((uint8_t*)p + (size_t)slot * cb, cb);
+  m2(ple_cs + (size_t)slot * pb, pb * 2);
+  if (has_mtp) m2(mtp_prev + (size_t)slot * HCW, HCW * 2);
+  int meta[4] = {h_ple_tok[slot * 2], h_ple_tok[slot * 2 + 1], h_recent[slot * 2], h_recent[slot * 2 + 1]};
+  hostmv(meta);
+  h_ple_tok[slot * 2] = meta[0], h_ple_tok[slot * 2 + 1] = meta[1], h_recent[slot * 2] = meta[2], h_recent[slot * 2 + 1] = meta[3];
+  o += sizeof meta;
+  const size_t ib = (size_t)PAGE * IDX_D, kb = (size_t)(PAGE / 4) * IDX_D;
+  for (int pg : pages)
+    for (size_t i = 0; i < kc.size(); i++) {
+      const size_t vb = (size_t)ATT_KVH * PAGE * ATT_D * kv_esz_at((int)i);
+      m2((uint8_t*)kc[i] + (size_t)pg * vb, vb);
+      m2((uint8_t*)vc[i] + (size_t)pg * vb, vb);
+      m2(idxk[i] + (size_t)pg * ib, ib * 2);
+      m2(cbk[i] + (size_t)pg * kb, kb * 2);
+    }
+  if (o != tier_slot_bytes + pages.size() * tier_page_bytes)
+    DIE("tier: blob layout %zu != %zu", o, tier_slot_bytes + pages.size() * tier_page_bytes);
+  return o;
+}
+
+// host-memory copy (HOST_SNAP_GB only: that tier's size is its cap)
+void Model::tier_state(int slot, const std::vector<int>& pages, uint8_t* buf, bool save) {
+  size_t o = 0;
+  tier_walk(slot, pages,
+            [&](void* dev, size_t n) {
+              if (save) CK(cudaMemcpyAsync(buf + o, dev, n, cudaMemcpyDeviceToHost, st));
+              else CK(cudaMemcpyAsync(dev, buf + o, n, cudaMemcpyHostToDevice, st));
+              o += n;
+            },
+            [&](int* meta) {
+              CK(cudaStreamSynchronize(st));
+              if (save) memcpy(buf + o, meta, 16);
+              else memcpy(meta, buf + o, 16);
+              o += 16;
+            });
+  CK(cudaStreamSynchronize(st));
+}
+
+void Model::tier_init(const std::string& model_dir) {
+  tier_host_cap = (size_t)env_int("HOST_SNAP_GB", 0) << 30;
+  tier_disk_cap = (size_t)env_int("DISK_SNAP_GB", 200) << 30;
+  tier_min = env_int("TIER_MIN", 4096);
+  tier_wt = env_int("TIER_WT", 1);
+  tier_dir = getenv("SNAP_DIR") ? getenv("SNAP_DIR") : "";
+  if (!tier_on()) return;
+  if (ep > 1) {
+    fprintf(stderr, "fn: snapshot tier refused: not supported with EP=%d (SNAP_DIR / HOST_SNAP_GB ignored)\n", ep);
+    tier_host_cap = 0, tier_dir.clear();
+    return;
+  }
+  tier_slot_bytes = gstate.size() * (size_t)GDN_VH * GDN_DK * GDN_DV * state_esz() + cstate.size() * (size_t)3 * GDN_CONV * 2 +
+                    (size_t)PLE_HIST * HCW * 2 + (has_mtp ? (size_t)HCW * 2 : 0) + 4 * sizeof(int);
+  tier_page_bytes = 0;
+  for (size_t i = 0; i < kc.size(); i++)
+    tier_page_bytes += 2 * (size_t)ATT_KVH * PAGE * ATT_D * kv_esz_at((int)i) + ((size_t)PAGE + PAGE / 4) * IDX_D * 2;
+  // signature: the checkpoint (config + index + every shard's size), the geometry, the numerics knobs and the binary
+  uint64_t h = 1469598103934665603ULL;
+  h = fnv_file(h, model_dir + "/config.json");
+  h = fnv_file(h, model_dir + "/model.safetensors.index.json");
+  {
+    std::vector<std::pair<std::string, long long>> shards;
+    if (DIR* d = opendir(model_dir.c_str())) {
+      while (dirent* e = readdir(d)) {
+        std::string f = e->d_name;
+        struct stat sb;
+        if (f.size() > 12 && f.compare(f.size() - 12, 12, ".safetensors") == 0 && stat((model_dir + "/" + f).c_str(), &sb) == 0)
+          shards.push_back({f, (long long)sb.st_size});
+      }
+      closedir(d);
+    }
+    std::sort(shards.begin(), shards.end());
+    for (auto& [f, n] : shards) h = fnv_bytes(fnv_bytes(h, f.data(), f.size()), &n, sizeof n);
+  }
+  const long long geo[] = {(long long)tier_slot_bytes, (long long)tier_page_bytes, (long long)kc.size(), (long long)gstate.size(),
+                           (long long)state_esz(), kv8, mtp_kv16, has_mtp, PAGE};
+  h = fnv_bytes(h, geo, sizeof geo);
+  // knobs that change the numbers a prefill writes (a preset switch must not restore the other preset's KV/state)
+  static const char* knobs[] = {"EXACT", "KV8", "KV4", "STATE", "LM8", "HC8", "Q4_DENSE8", "ATTN8", "ATTN16", "ATTN16F", "ATTN_V1",
+                                "GDN_WY", "MTP_KV16", "MTP_BF16", "EXACT_TC", "EXACT_TC_VAR", "EXACT_GEMM2", "EXACT_BMMA_MAX", "FP8",
+                                "W4A8", "QA8", "DENSE8", "MOE8", "FN_FAST", "PRESET"};
+  for (const char* k : knobs) {
+    const char* v = getenv(k);
+    h = fnv_bytes(fnv_bytes(h, k, strlen(k)), v ? v : "\x01", v ? strlen(v) : 1);
+  }
+  if (!env_int("TIER_ANY_BUILD", 0)) {  // the engine binary: an upgrade starts an empty tier (re-warm), never mixes builds
+    struct stat sb;
+    if (stat("/proc/self/exe", &sb) == 0) {
+      long long id[2] = {(long long)sb.st_size, (long long)sb.st_mtime};
+      h = fnv_bytes(h, id, sizeof id);
+    }
+  }
+  tier_sig = h;
+  if (!tier_dir.empty()) tier_io.init(st);
+  size_t foreign = 0;
+  if (!tier_dir.empty()) {
+    for (size_t i = 1; i <= tier_dir.size(); i++)  // mkdir -p (the parent may not exist yet: every write failed, 17 Dec)
+      if (i == tier_dir.size() || tier_dir[i] == '/') mkdir(tier_dir.substr(0, i).c_str(), 0700);
+    std::vector<std::pair<double, uint64_t>> order;
+    char pre[24];
+    snprintf(pre, sizeof pre, "%016llx-", (unsigned long long)tier_sig);
+    if (DIR* d = opendir(tier_dir.c_str())) {
+      while (dirent* e = readdir(d)) {
+        const std::string f = e->d_name;
+        if (f.size() < 7 || f.compare(f.size() - 7, 7, ".fntier")) continue;
+        if (f.compare(0, 17, pre)) {
+          foreign++;
+          continue;
+        }
+        const std::string path = tier_dir + "/" + f;
+        FILE* fp = fopen(path.c_str(), "rb");
+        FnTierHdr hd{};
+        bool ok = fp && fread(&hd, sizeof hd, 1, fp) == 1 && !memcmp(hd.magic, "FNTIER01", 8) && hd.sig == tier_sig &&
+                  hd.page == PAGE && hd.page_bytes == tier_page_bytes && hd.slot_bytes == tier_slot_bytes &&
+                  hd.blob_bytes == tier_slot_bytes + (size_t)hd.npages * tier_page_bytes && hd.ntoks == hd.L && hd.L > 0;
+        TierEnt en;
+        if (ok) {
+          en.toks.resize(hd.ntoks);
+          ok = fread(en.toks.data(), 4, hd.ntoks, fp) == (size_t)hd.ntoks;
+        }
+        struct stat sb;
+        if (fp) fstat(fileno(fp), &sb), fclose(fp);
+        if (!ok) {
+          fprintf(stderr, "fn: tier: ignoring %s (layout differs)\n", path.c_str());
+          continue;
+        }
+        en.L = hd.L, en.npages = hd.npages, en.bytes = hd.blob_bytes, en.disk = true;
+        tier[hd.id] = std::move(en);
+        tier_disk_used += hd.blob_bytes;
+        order.push_back({(double)sb.st_mtim.tv_sec + 1e-9 * sb.st_mtim.tv_nsec, hd.id});
+      }
+      closedir(d);
+    }
+    std::sort(order.begin(), order.end());
+    for (auto& [t, id] : order) tier[id].used = ++tier_clock;
+  }
+  fprintf(stderr, "fn: snapshot tier: host %.1f GiB, disk %s (cap %.0f GiB), %zu entries on disk (%.2f GiB), %zu of other "
+                  "builds/configs left alone, min %d, write-through %d, sig %016llx, %.1f MiB per 1k tokens, staging buffer %zu MiB\n",
+          tier_host_cap / 1073741824.0, tier_dir.empty() ? "off" : tier_dir.c_str(), tier_disk_cap / 1073741824.0, tier.size(),
+          tier_disk_used / 1073741824.0, foreign, tier_min, tier_wt, (unsigned long long)tier_sig,
+          tier_page_bytes * (1000.0 / PAGE) / 1048576.0, tier_io.cap >> 20);
+}
+
+void Model::tier_trim() {
+  auto lru = [&](bool host) {
+    auto v = tier.end();
+    for (auto it = tier.begin(); it != tier.end(); ++it)
+      if ((host ? !it->second.host.empty() : it->second.disk) && (v == tier.end() || it->second.used < v->second.used)) v = it;
+    return v;
+  };
+  auto drop = [&](std::map<uint64_t, TierEnt>::iterator it, bool host_only) {
+    if (!it->second.host.empty()) tier_host_used -= it->second.bytes;
+    std::vector<uint8_t>().swap(it->second.host);
+    if (!host_only || !it->second.disk) {
+      if (it->second.disk) unlink(tier_path(it->first).c_str()), tier_disk_used -= it->second.bytes;
+      tier.erase(it);
+    }
+  };
+  for (auto v = lru(true); tier_host_used > tier_host_cap && v != tier.end(); v = lru(true)) drop(v, true);
+  for (auto v = lru(false); !tier_dir.empty() && tier_disk_used > tier_disk_cap && v != tier.end(); v = lru(false)) drop(v, false);
+}
+
+void Model::tier_put(uint64_t id, int sslot, const std::vector<int>& pages, const std::vector<int>& toks) {
+  const int L = (int)toks.size();
+  auto it = tier.find(id);
+  if (it != tier.end()) {
+    it->second.used = ++tier_clock;
+    return;
+  }
+  const double t0 = fn_now_s();
+  TierEnt e;
+  e.L = L, e.npages = (int)pages.size(), e.bytes = tier_slot_bytes + pages.size() * tier_page_bytes, e.used = ++tier_clock;
+  e.toks = toks;
+  if (tier_host_cap) {
+    e.host.resize(e.bytes);
+    tier_state(sslot, pages, e.host.data(), true);
+  }
+  const double t1 = fn_now_s();
+  if (!tier_dir.empty() && tier_io.buf) {
+    // streamed: device -> TIER_BUF_MB pinned buffer -> file, flushed and dropped from the page cache chunk by chunk
+    const std::string path = tier_path(id), tmp = path + ".tmp";
+    FnTierHdr hd{};
+    memcpy(hd.magic, "FNTIER01", 8);
+    hd.L = L, hd.npages = e.npages, hd.ntoks = L, hd.page = PAGE;
+    hd.id = id, hd.sig = tier_sig, hd.page_bytes = tier_page_bytes, hd.slot_bytes = tier_slot_bytes, hd.blob_bytes = e.bytes;
+    bool ok = tier_io.open_write(tmp.c_str(), &hd, sizeof hd);
+    tier_io.host_out(toks.data(), (size_t)L * 4);
+    tier_walk(sslot, pages, [&](void* dev, size_t n) { tier_io.dev_out(dev, n); },
+              [&](int* meta) { tier_io.host_out(meta, 16); });
+    ok = tier_io.close_write() && ok;
+    if (ok && rename(tmp.c_str(), path.c_str()) == 0) e.disk = true, tier_disk_used += e.bytes;
+    else unlink(tmp.c_str()), fprintf(stderr, "fn: tier: could not write %s (%s)\n", path.c_str(), strerror(errno));
+  }
+  if (!e.host.empty()) tier_host_used += e.bytes;
+  if (e.host.empty() && !e.disk) return;
+  const size_t bytes = e.bytes;
+  tier[id] = std::move(e);
+  tier_puts++;
+  fprintf(stderr, "fn: tier put %016llx: %d tokens, %d pages, %.0f MiB, host copy %.0f ms, disk %.0f ms (staged through %zu MiB)\n",
+          (unsigned long long)id, L, (int)pages.size(), bytes / 1048576.0, 1e3 * (t1 - t0), 1e3 * (fn_now_s() - t1), tier_io.cap >> 20);
+  tier_trim();
+}
+
+bool Model::tier_get(uint64_t id, int slot, const std::vector<int>& pages) {
+  auto it = tier.find(id);
+  if (it == tier.end()) return false;
+  TierEnt& e = it->second;
+  if ((int)pages.size() != e.npages) DIE("tier get: %zu pages for an entry of %d", pages.size(), e.npages);
+  const double t0 = fn_now_s();
+  bool from_disk = false;
+  if (!e.host.empty()) {
+    tier_state(slot, pages, e.host.data(), false);
+  } else {
+    // streamed: file -> TIER_BUF_MB pinned buffer -> device
+    bool ok = tier_io.open_read(tier_path(id).c_str(), (off_t)sizeof(FnTierHdr) + (off_t)e.L * 4);
+    tier_walk(slot, pages, [&](void* dev, size_t n) { tier_io.dev_in(dev, n); }, [&](int* meta) { tier_io.host_in(meta, 16); });
+    ok = tier_io.close_read() && ok;
+    if (!ok) DIE("tier: cannot read %s", tier_path(id).c_str());
+    from_disk = true;
+    tier_disk_gets++;
+  }
+  e.used = ++tier_clock;
+  tier_gets++;
+  fprintf(stderr, "fn: tier get %016llx: %d tokens into slot %d from %s, %.0f ms\n", (unsigned long long)id, e.L, slot,
+          from_disk ? "disk" : "host", 1e3 * (fn_now_s() - t0));
+  return true;
 }

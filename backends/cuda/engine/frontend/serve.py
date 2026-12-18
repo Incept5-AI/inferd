@@ -433,7 +433,46 @@ class Engine:
             for rid, q in list(self.queues.items()):
                 q.put_nowait({"id": rid, "done": "error: engine disconnected", "p": 0, "c": 0, "cached": 0})
 
+    lazy_misses = 0
+
     async def submit(self, rid, body, op="gen"):
+        """_submit_raw, plus lazy image rows: a request the engine refuses with "error: embeds needed" is sent again with
+        every row (a new embeds file); one whose prefill starts marks its images as held by the engine."""
+        lazy = body.get("_lazy") if op == "gen" else None
+        body = {k: v for k, v in body.items() if k != "_lazy"}
+        q = await self._submit_raw(rid, body, op)
+        if lazy is None:
+            return q
+        out = asyncio.Queue()
+
+        async def relay(q):
+            first = True
+            while True:
+                try:
+                    ev = await asyncio.wait_for(q.get(), 5.0)
+                except asyncio.TimeoutError:
+                    if self.queues.get(rid) is not q:  # released (client gone)
+                        return
+                    continue
+                if first:
+                    first = False
+                    done = str(ev.get("done") or "")
+                    if done.startswith("error: embeds needed") and body.get("embeds_skip"):
+                        self.lazy_misses += 1
+                        full = {k: v for k, v in body.items() if k != "embeds_skip"}
+                        full["embeds_file"] = await asyncio.to_thread(_write_embeds, lazy["emb"])
+                        q = await self._submit_raw(rid, full, op)
+                        first = True
+                        continue
+                    if not done.startswith("error"):
+                        _img_mark_seen(lazy["keys"])
+                out.put_nowait(ev)
+                if "done" in ev:
+                    return
+        self.background(relay(q))
+        return out
+
+    async def _submit_raw(self, rid, body, op="gen"):
         q = asyncio.Queue()
         self.queues[rid] = q
         written = False
@@ -776,6 +815,74 @@ def _template_messages(messages):
     return out
 
 
+def _write_embeds(emb):
+    """The embeddings go to inferd as a file in its run directory (the socket's), which it reads and removes."""
+    name = f"img-{os.getpid()}-{next(_emb_ids)}.bin"
+    path = os.path.join(os.path.dirname(args.socket), name)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(emb)
+    return name
+
+
+# ---- Lazy image rows (packimg, 17 Dec; 0.7.9, the Mac's lazyemb ported). A document pack with images is re-sent with
+# every question; with its prefix cached the engine needs none of its image rows, yet every question wrote and read
+# them all (Qwen4, 39 figure sheets: ~240 MB). The front end remembers which images the engine has prefilled (by their
+# content-key id runs) and leaves the rows of a LEADING run of such images out ("embeds_skip"). The engine checks at
+# admission that the prefix it resumes from covers them, else it ends the request at once with "error: embeds needed"
+# and Engine.submit resends it with every row. INFERD_LAZY_EMBEDS=0 turns it off.
+LAZY_EMBEDS = os.environ.get("INFERD_LAZY_EMBEDS", "1") != "0"
+_IMG_SEEN = collections.OrderedDict()
+_IMG_SEEN_MAX = 65536
+
+
+def _image_runs(tokens, vocab):
+    runs, i, n = [], 0, len(tokens)
+    while i < n:
+        if tokens[i] >= vocab:
+            j = i
+            while j < n and tokens[j] >= vocab:
+                j += 1
+            runs.append((i, j))
+            i = j
+        else:
+            i += 1
+    return runs
+
+
+def _lazy_embeds(out, tokens, emb, v):
+    """Fill out's embeds_file / embeds_skip / _lazy for a prompt with images; False: not applicable (send every row)."""
+    mod = sys.modules.get(type(v).__module__)
+    vocab = getattr(v, "vocab", None) or getattr(mod, "VOCAB", None)
+    if not LAZY_EMBEDS or not vocab or type(v).__module__ == "vision_ink":
+        return False
+    runs = _image_runs(tokens, vocab)
+    rows = sum(b - a for a, b in runs)
+    if not rows or len(emb) % rows:
+        return False
+    rb = len(emb) // rows
+    import hashlib
+    keys = [hashlib.blake2b(array.array("q", tokens[a:b]).tobytes(), digest_size=16).digest() for a, b in runs]
+    n = 0
+    while n < len(keys) and keys[n] in _IMG_SEEN:
+        n += 1
+    skip = sum(b - a for a, b in runs[:n])
+    if skip < rows:
+        out["embeds_file"] = _write_embeds(memoryview(emb)[skip * rb:])
+    if skip:
+        out["embeds_skip"] = skip
+    out["_lazy"] = {"keys": keys, "emb": emb}
+    return True
+
+
+def _img_mark_seen(keys):
+    for k in keys:
+        _IMG_SEEN[k] = None
+        _IMG_SEEN.move_to_end(k)
+    while len(_IMG_SEEN) > _IMG_SEEN_MAX:
+        _IMG_SEEN.popitem(last=False)
+
+
 def render(body):
     """-> (inferd request fields for the prompt, thinking on)."""
     kw = dict(body.get("chat_template_kwargs") or {})
@@ -796,13 +903,12 @@ def render(body):
         else:
             with _vision_lock:
                 tokens, emb, mrope, delta = v.prepare(body["messages"], tools=tools, **kw)
-        # the embeddings go to inferd as a file in its run directory (the socket's), which it reads and removes
-        name = f"img-{os.getpid()}-{next(_emb_ids)}.bin"
-        path = os.path.join(os.path.dirname(args.socket), name)
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "wb") as f:
-            f.write(emb)
-        out = {"tokens": tokens, "embeds_file": name}
+        out = {"tokens": tokens}
+        if not _lazy_embeds(out, tokens, emb, v):
+            out["embeds_file"] = _write_embeds(emb)
+        pts = snap_points(tokens, True)
+        if pts:
+            out["snap_at"] = pts
         if PROFILE and PROFILE.thinks(kw):
             out["_thinks"] = 1  # as for text: the reply's thinking is not re-rendered by the next turn
         if mrope is not None:
@@ -815,10 +921,68 @@ def render(body):
     if PROFILE and PROFILE.thinks(kw):
         out["_thinks"] = 1  # the reply's thinking is not re-rendered by the next turn: no decode snapshot
     if text.startswith(_SEG + "system"):  # agents sharing this system prompt resume after it (prefix cache)
-        end = text.find(_SEG, 1)
+        # after the LAST of the leading system blocks: Qwen4's template opens with its own one-line block
+        # ("Reasoning effort is set to ..."), and a hint after that alone (~10 tokens, under MIN_SNAP) left a pack's
+        # system prompt with no snapshot at all: every pack question re-prefilled the whole pack (dswarm, 17 Dec)
+        end = pos = 0
+        while text.startswith(_SEG + "system", pos):
+            nxt = text.find(_SEG, pos + 1)
+            if nxt < 0:
+                break
+            end = pos = nxt
         if end > 0:
             out["snap_at"] = [len(encode_cached(text[:end]))]
+    fin = [p for p in snap_points(out["tokens"], False) if p not in out.get("snap_at", [])][-1:]
+    if fin and fin[0] >= PACK_SNAP_MIN and fin[0] > max(out.get("snap_at", [0])):  # a long prefix before the final turn
+        out["snap_at"] = out.get("snap_at", []) + fin
     return out, thinking
+
+
+# ---- Snapshot hints (packimg + dswarm, 17 Dec): where the next request will share this prompt's prefix.
+# Two points, from token ids: (1) after the last leading system block (a system prompt / text pack; the text path has
+# always computed this one from the rendered text), and (2) the start of the final turn before the generation header:
+# everything before it (a document pack in a user turn, which Qwen3.x templates require for images; earlier turns) is
+# what a follow-up question re-renders identically. Without (2) a hybrid model kept only the generation-header snapshot,
+# which no other request shares, and every question re-prefilled an image pack. Point (2) is taken for prompts with
+# images, and for text prompts only when the prefix before it is at least PACK_SNAP_MIN tokens, so an ordinary chat
+# turn gains no snapshot.
+PACK_SNAP_MIN = 4096
+_TURN_IDS = []
+
+
+def _turn_ids():
+    """(id of the turn separator, id of the 'system' role token) when both are single tokens, else None."""
+    if not _TURN_IDS:
+        ids = None
+        if not PROFILE:
+            try:
+                s = tok.convert_tokens_to_ids(_SEG)
+                r = tok.encode("system", add_special_tokens=False)
+                if isinstance(s, int) and tok.convert_ids_to_tokens(s) == _SEG and len(r) == 1:
+                    ids = (s, r[0])
+            except Exception:
+                ids = None
+        _TURN_IDS.append(ids)
+    return _TURN_IDS[0]
+
+
+def snap_points(tokens, images, final_turn=True):
+    """Sorted snapshot hints for a rendered prompt (token ids, generation header last). [] when the template's turn
+    separator is not a single token (DeepSeek: its engine snapshots at <｜User｜> itself; profile models)."""
+    ids = _turn_ids()
+    if ids is None:
+        return []
+    seg, sysid = ids
+    starts = [i for i, t in enumerate(tokens) if t == seg]
+    pts = []
+    k = 0
+    while k < len(starts) and starts[k] + 1 < len(tokens) and tokens[starts[k] + 1] == sysid:
+        k += 1
+    if 0 < k < len(starts):
+        pts.append(starts[k])
+    if final_turn and len(starts) >= 2 and (images or starts[-2] >= PACK_SNAP_MIN):
+        pts.append(starts[-2])
+    return sorted(set(pts))
 
 
 # Per-turn tokenization: an agent's prompt is its previous prompt plus a few messages, but encoding the whole text
