@@ -23,7 +23,7 @@ if [[ -z ${SKIP_BUILD:-} ]]; then
   print "package.sh: ./build.sh"
   ./build.sh || die "build.sh failed"
 fi
-bins=(inferd ink_server ds_server load_plan decode_test spec_test spec_sample_test grammar_test json_test spill_test weights_test stephost_test lproc_test snapgap_test route_test gqmm_test mtp_table_test)  # inferd, ink_server (run.sh: Inkling 2 Mini), load_plan (run.sh plan) + what release_gate.sh runs
+bins=(inferd ink_server ds_server load_plan decode_test spec_test spec_sample_test grammar_test json_test spill_test weights_test stephost_test lproc_test snapgap_test route_test gqmm_test mtp_table_test ds_depth_test)  # inferd, ink_server (run.sh: Inkling 2 Mini), load_plan (run.sh plan) + what release_gate.sh runs
 for b in $bins; do [[ -x build/$b ]] || die "build/$b is missing: run ./build.sh"; done
 for l in core inkling; do [[ -f build/$l.metallib ]] || die "build/$l.metallib is missing: run ./build.sh"; done
 

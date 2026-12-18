@@ -56,7 +56,7 @@ struct DsDepth {
   struct Note { size_t at; int n; int d[KM]; };
   std::vector<Note> pend;
   explicit DsDepth(int mode_ = 1, int kcap_ = 3) : mode(mode_), kcap(kcap_ > 0 ? kcap_ : 8) {}
-  int zr = 0;  // modes 2 / 3: rounds in a row picked at k = 0 (a k = 0 round drafts nothing, so acceptance stops being seen)
+  int zr = 0;  // modes 2 / 3: rounds in a row with the pick at k = 0 (a k = 0 round drafts nothing, so acceptance stops being seen)
   void new_request() {
     if (mode < 2) return;
     for (int j = 0; j <= KM + 1; j++) cl[j] = 0;
@@ -167,13 +167,13 @@ struct DsDepth {
     }
     return c;
   }
-  // modes 2 / 3 (0.8.0, item 25): while the pick is 0, every 16th round drafts at the mode's first depth, as mode 1's
-  // zero_run does, so the full-depth acceptance keeps being measured and the pick can leave 0. Output is unchanged
-  // whatever k is.
+  // modes 2 / 3 (0.8.0, item 25): while the pick is 0, every 8th round drafts at the mode's first depth, as mode 1's
+  // zero_run does, so the full-depth acceptance keeps being measured and the pick can leave 0 (ds_depth_test: within
+  // ~70 rounds once drafts match again). Output is unchanged whatever k is.
   int choose2(int K) {
     const int k = mode == 3 ? choose3(K) : choose2b(K);
-    if (k != 0) { zr = 0; return k; }
-    if (++zr < 16) return 0;
+    if (cur != 0) { zr = 0; return k; }
+    if (++zr < 8 || k != 0) return k;
     zr = 0;
     const int Kc = std::min(K, kcap);
     const int K3 = mode == 3 && nd > 0 ? std::min(Kc, nd) : Kc;

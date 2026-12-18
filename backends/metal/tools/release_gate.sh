@@ -60,6 +60,7 @@ step "host: MTP draft chains vs the uploaded block table (mtp_table_test)" ./bui
 step "host: stephost" ./build/stephost_test
 step "host: weights" ./build/weights_test
 step "host: GEMM route table = the pre-P12 routing" ./build/route_test
+step "host: DeepSeek DSpark auto-depth leaves k = 0 (0.8.0 item 25)" ./build/ds_depth_test
 step "gpu: speculative sampler = the sampling contract" ./build/spec_sample_test
 step "gpu: sorted-MoE chain (moe_sort, moe_gather, gathered qmm routed on this GPU) = fp64" ./build/gqmm_test
 for t in test_hardening test_structured test_tools test_stream test_image_decode test_vision_feature_cache test_vision test_served_name test_gguf_view; do
