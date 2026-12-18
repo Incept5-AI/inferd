@@ -92,6 +92,20 @@ struct Model {
   float* h_logits = nullptr;
   cudaEvent_t ev0 = nullptr, ev1 = nullptr;
   size_t weight_bytes = 0;
+  // routed experts grouped by expert for the leading sequences of <= kGroupRows rows (decode / verify), per pair for
+  // prefill rows (same bits either way); NC_MOE_PERPAIR=1 turns grouping off
+  static constexpr int kGroupRows = 8;
+  const bool moe_grouped = !(getenv("NC_MOE_PERPAIR") && atoi(getenv("NC_MOE_PERPAIR")));
+  int moe_tg = 0;
+  const bool moe_group_all = getenv("NC_MOE_GROUP_ALL") && atoi(getenv("NC_MOE_GROUP_ALL"));  // test: prefill rows too
+  // query heads per attention block (k_attn_hg; 1 = k_attn): bit-identical, K / V read once per group
+  const int attn_hg = getenv("NC_ATTN_HG") ? atoi(getenv("NC_ATTN_HG")) : 4;
+  int* xplan = nullptr;
+  int* xtiles = nullptr;
+  // prefill rows' experts on the tensor cores (k_xmma: bf16 mma of the exactly dequantised MXFP4 weights, f32 sums in
+  // another order than k_xqmv: KL-gated); NC_MOE_MMA=0 keeps the per-pair GEMV; used from NC_MOE_MMA_MIN pairs
+  const bool moe_mma = !getenv("NC_MOE_MMA") || atoi(getenv("NC_MOE_MMA"));
+  const int moe_mma_min = getenv("NC_MOE_MMA_MIN") ? atoi(getenv("NC_MOE_MMA_MIN")) : 160;
 
   Model(const std::string& dir, const JVal& params, int max_tokens, int n_slots, int max_ctx, int max_out,
         bool with_mtp = false);

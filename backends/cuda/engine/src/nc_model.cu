@@ -46,8 +46,9 @@ __global__ void k_mv16(const bf16* __restrict__ A, const bf16* __restrict__ W, v
   float acc[R];
 #pragma unroll
   for (int i = 0; i < R; i++) acc[i] = 0;
-  for (int k = lane * 8; k < K; k += 256) {
-    const uint4 wv = *(const uint4*)(w + k);
+#pragma unroll 4
+  for (int k = lane * 8; k < K; k += 256) {  // unrolled: several weight loads in flight per lane (same order of sums)
+    const uint4 wv = __ldg((const uint4*)(w + k));
     const bf16* wb = (const bf16*)&wv;
     float wf[8];
 #pragma unroll
@@ -296,6 +297,75 @@ __global__ void k_attn(const bf16* Xq, const bf16* kc0, const bf16* vc0, bf16* Y
   for (int j = 0; j < 8; j++) Y[(size_t)t * H * Dh + h * Dh + d0 + j] = f2b(o[j] / L);
 }
 
+// the same attention with HG query heads per block (grid (T, H / HG)): every K / V row is read once for HG heads. Per
+// head the arithmetic of k_attn exactly (8 warps split the keys i = wp, wp + 8, ...; online softmax per warp; warps
+// combined in order), so the outputs are bit-identical; NC_ATTN_HG=1 keeps k_attn.
+template <bool SEL, int HG>
+__global__ void __launch_bounds__(256) k_attn_hg(const bf16* Xq, const bf16* kc0, const bf16* vc0, bf16* Y, int H, int ctx,
+                                                 int ldq, float scale, const int4* rt, const int* idx, const int* cnt, int topk) {
+  __shared__ float sm[8][HG], sl[8][HG], sacc[8][256];
+  const int t = blockIdx.x, h0 = blockIdx.y * HG, Dh = 256, lane = threadIdx.x & 31, wp = threadIdx.x >> 5, d0 = lane * 8;
+  const bf16* kc = kc0 + (size_t)rt[t].x * ctx * Dh;
+  const bf16* vc = vc0 + (size_t)rt[t].x * ctx * Dh;
+  const int n = SEL ? cnt[t] : rt[t].y + 1;
+  const int* list = SEL ? idx + (size_t)t * topk : nullptr;
+  float q[HG][8], m[HG], l[HG], acc[HG][8];
+#pragma unroll
+  for (int g = 0; g < HG; g++) {
+    const uint4 qv = *(const uint4*)(Xq + (size_t)t * ldq + (h0 + g) * Dh + d0);
+    const bf16* qb = (const bf16*)&qv;
+#pragma unroll
+    for (int j = 0; j < 8; j++) { q[g][j] = b2f(qb[j]) * scale; acc[g][j] = 0; }
+    m[g] = -INFINITY; l[g] = 0;
+  }
+  for (int i = wp; i < n; i += 8) {
+    const int k = SEL ? list[i] : i;
+    const uint4 kv = *(const uint4*)(kc + (size_t)k * Dh + d0);
+    const uint4 vv = *(const uint4*)(vc + (size_t)k * Dh + d0);
+    const bf16* kb = (const bf16*)&kv;
+    const bf16* vb = (const bf16*)&vv;
+    float kf[8], vf[8];
+#pragma unroll
+    for (int j = 0; j < 8; j++) { kf[j] = b2f(kb[j]); vf[j] = b2f(vb[j]); }
+#pragma unroll
+    for (int g = 0; g < HG; g++) {
+      float s = 0;
+#pragma unroll
+      for (int j = 0; j < 8; j++) s = fmaf(q[g][j], kf[j], s);
+      s = wsum(s);
+      const float mn = fmaxf(m[g], s), c = expf(m[g] - mn), p = expf(s - mn);
+      l[g] = l[g] * c + p;
+#pragma unroll
+      for (int j = 0; j < 8; j++) acc[g][j] = fmaf(p, vf[j], acc[g][j] * c);
+      m[g] = mn;
+    }
+  }
+#pragma unroll
+  for (int g = 0; g < HG; g++) {
+    if (lane == 0) { sm[wp][g] = m[g]; sl[wp][g] = l[g]; }
+#pragma unroll
+    for (int j = 0; j < 8; j++) sacc[wp][d0 + j] = acc[g][j];
+    __syncthreads();
+    if (wp == 0) {
+      float M = -INFINITY;
+      for (int w = 0; w < 8; w++) M = fmaxf(M, sm[w][g]);
+      float L = 0, o[8];
+#pragma unroll
+      for (int j = 0; j < 8; j++) o[j] = 0;
+      for (int w = 0; w < 8; w++) {
+        if (sm[w][g] == -INFINITY) continue;
+        const float c = expf(sm[w][g] - M);
+        L += sl[w][g] * c;
+#pragma unroll
+        for (int j = 0; j < 8; j++) o[j] = fmaf(c, sacc[w][d0 + j], o[j]);
+      }
+#pragma unroll
+      for (int j = 0; j < 8; j++) Y[(size_t)t * H * Dh + (h0 + g) * Dh + d0 + j] = f2b(o[j] / L);
+    }
+    __syncthreads();
+  }
+}
+
 // ---- tanh-clamped squared ReLU in place (RND: clamp rounded to bf16 first, the routed experts' torch path)
 template <bool RND>
 __global__ void k_relu2(bf16* X, int n, int cols, float clamp) {
@@ -352,8 +422,30 @@ __global__ void k_topk(const float* L, const float* bias, int* idx, float* wt, i
 // 32-wide group.
 __constant__ float kFp4[16] = {0.f, .5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f, -0.f, -.5f, -1.f, -1.5f, -2.f, -3.f, -4.f, -6.f};
 __device__ __forceinline__ float e8m0(uint8_t e) { return e ? __uint_as_float((uint32_t)e << 23) : __uint_as_float(0x00400000u); }
+// one 32-wide group's partial dot product (shared by the per-pair and grouped kernels: the same arithmetic, same bits)
+// lut: kFp4 copied to shared memory by the caller (a __constant__ read with lane-divergent indices serialises: the
+// per-pair GEMV ran at ~58 GB/s with it, 92% of all GPU time in a 2k prefill; nsys 18 Dec)
+__device__ __forceinline__ float xq_part(const uint4 wv, const bf16* __restrict__ xg, const float* lut) {
+  const uint8_t* wb = (const uint8_t*)&wv;
+  float part = 0;
+#pragma unroll
+  for (int j = 0; j < 4; j++) {
+    const uint4 xv = *(const uint4*)(xg + j * 8);
+    const bf16* xb = (const bf16*)&xv;
+#pragma unroll
+    for (int b = 0; b < 4; b++) {
+      const uint8_t v = wb[j * 4 + b];
+      part = fmaf(lut[v & 15], b2f(xb[2 * b]), part);
+      part = fmaf(lut[v >> 4], b2f(xb[2 * b + 1]), part);
+    }
+  }
+  return part;
+}
 __global__ void k_xqmv(const uint8_t* __restrict__ W, const uint8_t* __restrict__ Sc, const bf16* __restrict__ x, int ldx,
                        const int* lhs, const int* rhs, bf16* y, int N, int K) {
+  __shared__ float lut[16];
+  if (threadIdx.x < 16) lut[threadIdx.x] = kFp4[threadIdx.x];
+  __syncthreads();
   const int n = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31, p = blockIdx.y;
   if (n >= N) return;
   const int e = rhs[p];
@@ -361,25 +453,157 @@ __global__ void k_xqmv(const uint8_t* __restrict__ W, const uint8_t* __restrict_
   const uint8_t* s = Sc + ((size_t)e * N + n) * (K / 32);
   const bf16* xr = x + (size_t)lhs[p] * ldx;
   float acc = 0;
-  for (int g = lane; g < K / 32; g += 32) {
-    const uint4 wv = *(const uint4*)(w + g * 16);
-    const uint8_t* wb = (const uint8_t*)&wv;
-    float part = 0;
-#pragma unroll
-    for (int j = 0; j < 4; j++) {
-      const uint4 xv = *(const uint4*)(xr + g * 32 + j * 8);
-      const bf16* xb = (const bf16*)&xv;
-#pragma unroll
-      for (int b = 0; b < 4; b++) {
-        const uint8_t v = wb[j * 4 + b];
-        part = fmaf(kFp4[v & 15], b2f(xb[2 * b]), part);
-        part = fmaf(kFp4[v >> 4], b2f(xb[2 * b + 1]), part);
-      }
-    }
-    acc = fmaf(part, e8m0(s[g]), acc);
-  }
+  for (int g = lane; g < K / 32; g += 32) acc = fmaf(xq_part(*(const uint4*)(w + g * 16), xr + g * 32, lut), e8m0(s[g]), acc);
   acc = wsum(acc);
   if (lane == 0) y[(size_t)p * N + n] = f2b(acc);
+}
+// ---- routed experts grouped by expert (decode / verify rows; lane nemochonk's a1d45d1 idea, CUDA): each selected
+// expert's weights are read once for every pair that picked it. Per pair the arithmetic of k_xqmv (xq_part, the same
+// group order, the same warp sum): bit-identical outputs.
+// plan (one block, E threads): pairs [0, np) of idx sorted stably by expert; groups: gexp / gstart / gcnt, ngrp.
+// layout of `plan`: [0] ngrp, [1 .. E] gexp, [E+1 .. 2E] gstart, [2E+1 .. 3E] gcnt, [3E+1 ..] order (np)
+__global__ void k_xplan(const int* idx, int np, int E, int* plan) {
+  __shared__ int cnt[512], off[512], gid[512];
+  const int e = threadIdx.x;
+  int c = 0;
+  for (int p = 0; p < np; p++) c += idx[p] == e;
+  cnt[e] = c;
+  __syncthreads();
+  if (e == 0) {
+    int o = 0, g = 0;
+    for (int i = 0; i < E; i++) { off[i] = o; o += cnt[i]; gid[i] = cnt[i] ? g++ : -1; }
+    plan[0] = g;
+  }
+  __syncthreads();
+  if (c) {
+    const int g = gid[e];
+    plan[1 + g] = e; plan[1 + E + g] = off[e]; plan[1 + 2 * E + g] = c;
+    int* order = plan + 1 + 3 * E;
+    int k = off[e];
+    for (int p = 0; p < np; p++) if (idx[p] == e) order[k++] = p;
+  }
+}
+__global__ void k_xqmv_g(const uint8_t* __restrict__ W, const uint8_t* __restrict__ Sc, const bf16* __restrict__ x, int ldx,
+                         int xdiv, const int* plan, bf16* y, int N, int K, int E) {
+  __shared__ float lut[16];
+  const int g = blockIdx.y;
+  if (g >= plan[0]) return;
+  if (threadIdx.x < 16) lut[threadIdx.x] = kFp4[threadIdx.x];
+  __syncthreads();
+  const int n = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+  if (n >= N) return;
+  const int e = plan[1 + g], s0 = plan[1 + E + g], cnt = plan[1 + 2 * E + g];
+  const int* order = plan + 1 + 3 * E + s0;
+  const uint8_t* w = W + ((size_t)e * N + n) * (K / 2);
+  const uint8_t* s = Sc + ((size_t)e * N + n) * (K / 32);
+  for (int c0 = 0; c0 < cnt; c0 += 8) {
+    const int m = min(8, cnt - c0);
+    float acc[8];
+    const bf16* xr[8];
+#pragma unroll
+    for (int j = 0; j < 8; j++) { acc[j] = 0; xr[j] = x + (size_t)(j < m ? order[c0 + j] / xdiv : 0) * ldx; }
+    for (int gg = lane; gg < K / 32; gg += 32) {
+      const uint4 wv = *(const uint4*)(w + gg * 16);
+      const float sc = e8m0(s[gg]);
+#pragma unroll
+      for (int j = 0; j < 8; j++)
+        if (j < m) acc[j] = fmaf(xq_part(wv, xr[j] + gg * 32, lut), sc, acc[j]);
+    }
+#pragma unroll
+    for (int j = 0; j < 8; j++) {
+      if (j >= m) break;
+      const float v = wsum(acc[j]);
+      if (lane == 0) y[(size_t)order[c0 + j] * N + n] = f2b(v);
+    }
+  }
+}
+
+// ---- routed experts for prefill rows on the tensor cores (NC_MOE_MMA, default on; lane nc-spark 18 Dec): pairs grouped by
+// expert (k_xplan), tiles of 16 pairs x 128 outputs; MXFP4 weights dequantised to bf16 in shared memory (exact: an e2m1
+// value times a power of two), activations bf16, mma.sync m16n8k16 with f32 accumulation. The same products as k_xqmv in
+// another summation order (a reorder, not an approximation): KL-gated, not byte-identical.
+// tiles: [0] count, then (group, first pair in the group) per tile, from k_xtiles
+__global__ void k_xtiles(const int* plan, int E, int* tiles) {
+  if (threadIdx.x != 0) return;
+  int n = 0;
+  const int ng = plan[0];
+  for (int g = 0; g < ng; g++)
+    for (int r = 0; r < plan[1 + 2 * E + g]; r += 16) { tiles[1 + 2 * n] = g; tiles[2 + 2 * n] = r; n++; }
+  tiles[0] = n;
+}
+__device__ __forceinline__ void mma16816(float* c, const uint32_t* a, const uint32_t* b) {
+  asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+               : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+               : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+}
+// grid (N / 128, max tiles); 128 threads = 4 warps, warp w covers outputs [w * 32, w * 32 + 32) of the block's 128
+__global__ void __launch_bounds__(128) k_xmma(const uint8_t* __restrict__ W, const uint8_t* __restrict__ Sc,
+                                              const bf16* __restrict__ x, int ldx, int xdiv, const int* plan,
+                                              const int* tiles, bf16* y, int N, int K, int E) {
+  constexpr int KB = 32, PAD = 8;
+  __shared__ __align__(16) bf16 As[16][KB + PAD];
+  __shared__ __align__(16) bf16 Bs[128][KB + PAD];
+  __shared__ float lut[16];
+  __shared__ int rows[16];
+  const int t = blockIdx.y;
+  if (t >= tiles[0]) return;
+  const int g = tiles[1 + 2 * t], r0 = tiles[2 + 2 * t];
+  const int e = plan[1 + g], s0 = plan[1 + E + g], cnt = plan[1 + 2 * E + g];
+  const int* order = plan + 1 + 3 * E + s0;
+  const int m = min(16, cnt - r0), n0 = blockIdx.x * 128, tid = threadIdx.x, lane = tid & 31, wp = tid >> 5;
+  if (tid < 16) { lut[tid] = kFp4[tid]; rows[tid] = tid < m ? order[r0 + tid] : -1; }
+  __syncthreads();
+  float c[4][4];
+#pragma unroll
+  for (int j = 0; j < 4; j++) for (int q = 0; q < 4; q++) c[j][q] = 0;
+  const uint8_t* wbase = W + ((size_t)e * N + n0) * (K / 2);
+  const uint8_t* sbase = Sc + ((size_t)e * N + n0) * (K / 32);
+  for (int k0 = 0; k0 < K; k0 += KB) {
+    // A: 16 rows x 32 bf16 (zero rows past m): 16 x 4 uint4, threads 0..63
+    if (tid < 64) {
+      const int r = tid >> 2, q = tid & 3;
+      uint4 v = make_uint4(0, 0, 0, 0);
+      if (rows[r] >= 0) v = *(const uint4*)(x + (size_t)(rows[r] / xdiv) * ldx + k0 + q * 8);
+      *(uint4*)&As[r][q * 8] = v;
+    }
+    // B: 128 outputs x 32 k: thread tid dequantises output row tid (16 packed bytes + one E8M0 scale)
+    {
+      const uint4 wv = *(const uint4*)(wbase + (size_t)tid * (K / 2) + k0 / 2);
+      const float sc = e8m0(sbase[(size_t)tid * (K / 32) + k0 / 32]);
+      const uint8_t* wb = (const uint8_t*)&wv;
+      __align__(16) bf16 tmp[32];
+#pragma unroll
+      for (int b = 0; b < 16; b++) { tmp[2 * b] = f2b(lut[wb[b] & 15] * sc); tmp[2 * b + 1] = f2b(lut[wb[b] >> 4] * sc); }
+#pragma unroll
+      for (int q = 0; q < 4; q++) *(uint4*)&Bs[tid][q * 8] = *(const uint4*)&tmp[q * 8];
+    }
+    __syncthreads();
+#pragma unroll
+    for (int kk = 0; kk < KB; kk += 16) {
+      const int gr = lane >> 2, gc = (lane & 3) * 2;
+      uint32_t a[4];
+      a[0] = *(const uint32_t*)&As[gr][kk + gc];
+      a[1] = *(const uint32_t*)&As[gr + 8][kk + gc];
+      a[2] = *(const uint32_t*)&As[gr][kk + gc + 8];
+      a[3] = *(const uint32_t*)&As[gr + 8][kk + gc + 8];
+#pragma unroll
+      for (int j = 0; j < 4; j++) {
+        const int n = wp * 32 + j * 8 + gr;
+        uint32_t b[2];
+        b[0] = *(const uint32_t*)&Bs[n][kk + gc];
+        b[1] = *(const uint32_t*)&Bs[n][kk + gc + 8];
+        mma16816(c[j], a, b);
+      }
+    }
+    __syncthreads();
+  }
+  const int gr = lane >> 2, gc = (lane & 3) * 2;
+#pragma unroll
+  for (int j = 0; j < 4; j++) {
+    const int n = n0 + wp * 32 + j * 8 + gc;
+    if (gr < m) { bf16* o = y + (size_t)rows[gr] * N + n; o[0] = f2b(c[j][0]); o[1] = f2b(c[j][1]); }
+    if (gr + 8 < m) { bf16* o = y + (size_t)rows[gr + 8] * N + n; o[0] = f2b(c[j][2]); o[1] = f2b(c[j][3]); }
+  }
 }
 
 // ---- routed combine: r = bf16(sum_j wt ye); out = w rmsnorm(r); grid T x 256
@@ -816,6 +1040,8 @@ void Model::alloc_scratch() {
   lat = dalloc<bf16>(T * cfg.Lat); lat2 = dalloc<bf16>(T * cfg.Lat);
   eh = dalloc<bf16>(R * cfg.Fe); ye = dalloc<bf16>(R * cfg.Lat);
   lhs = dalloc<int>(R); iota = dalloc<int>(R);
+  xplan = dalloc<int>(2 * (1 + 3 * (size_t)cfg.E + R));  // decode / verify plan, then the prefill (MMA) plan
+  xtiles = dalloc<int>(1 + 2 * (R / 16 + cfg.E));
   {
     std::vector<int> a(R), b(R);
     for (size_t p = 0; p < R; p++) { a[p] = (int)(p / cfg.K); b[p] = (int)p; }
@@ -895,13 +1121,17 @@ void Model::attn(const Layer& y, int T, int maxn) {
       k_ix_score<<<dim3(cdiv(maxn, 8), T), 256, 0, st>>>(ixqo, ixkwo, ixk[y.aidx], ixsc, max_ctx, 512, kIxN,
                                                         1.f / std::sqrt(128.f) / std::sqrt(4.f), (const int4*)rtab);
       k_ix_topk<<<T, 1024, 0, st>>>(ixsc, ixidx, ixcnt, cfg.topk, max_ctx, (const int4*)rtab);
-      k_attn<true><<<dim3(T, cfg.H), 256, 0, st>>>(P, k, v, ao, cfg.H, max_ctx, N, scale, (const int4*)rtab, ixidx, ixcnt, cfg.topk);
+      if (attn_hg == 4) k_attn_hg<true, 4><<<dim3(T, cfg.H / 4), 256, 0, st>>>(P, k, v, ao, cfg.H, max_ctx, N, scale, (const int4*)rtab, ixidx, ixcnt, cfg.topk);
+      else if (attn_hg == 2) k_attn_hg<true, 2><<<dim3(T, cfg.H / 2), 256, 0, st>>>(P, k, v, ao, cfg.H, max_ctx, N, scale, (const int4*)rtab, ixidx, ixcnt, cfg.topk);
+      else k_attn<true><<<dim3(T, cfg.H), 256, 0, st>>>(P, k, v, ao, cfg.H, max_ctx, N, scale, (const int4*)rtab, ixidx, ixcnt, cfg.topk);
       kcheck("attn sel");
       lin(ao, y.Wo, u0, T, cfg.D, cfg.H * Dh);
       return;
     }
   }
-  k_attn<false><<<dim3(T, cfg.H), 256, 0, st>>>(P, k, v, ao, cfg.H, max_ctx, N, scale, (const int4*)rtab, nullptr, nullptr, 0);
+  if (attn_hg == 4) k_attn_hg<false, 4><<<dim3(T, cfg.H / 4), 256, 0, st>>>(P, k, v, ao, cfg.H, max_ctx, N, scale, (const int4*)rtab, nullptr, nullptr, 0);
+  else if (attn_hg == 2) k_attn_hg<false, 2><<<dim3(T, cfg.H / 2), 256, 0, st>>>(P, k, v, ao, cfg.H, max_ctx, N, scale, (const int4*)rtab, nullptr, nullptr, 0);
+  else k_attn<false><<<dim3(T, cfg.H), 256, 0, st>>>(P, k, v, ao, cfg.H, max_ctx, N, scale, (const int4*)rtab, nullptr, nullptr, 0);
   kcheck("attn");
   lin(ao, y.Wo, u0, T, cfg.D, cfg.H * Dh);
 }
@@ -911,9 +1141,30 @@ void Model::moe(const Layer& y, int T) {
   lin(sc, y.gate, rl, T, cfg.E, cfg.D, true);
   k_topk<<<T, cfg.E, 0, st>>>(rl, y.rbias, idx, wt, cfg.E, cfg.K, cfg.rscale);
   lin(sc, y.down, lat, T, cfg.Lat, cfg.D);
-  k_xqmv<<<dim3(cdiv(cfg.Fe, 8), R), 256, 0, st>>>(y.e1w, y.e1s, lat, cfg.Lat, lhs, idx, eh, cfg.Fe, cfg.Lat);
+  // rows [0, Tg) (decode / verify: the leading sequences of <= kGroupRows rows) grouped by expert, the rest per pair
+  const int Tg = moe_grouped ? (moe_group_all ? T : std::min(T, moe_tg)) : 0, Rg = Tg * cfg.K;
+  if (Rg) k_xplan<<<1, cfg.E, 0, st>>>(idx, Rg, cfg.E, xplan);
+  if (Rg) k_xqmv_g<<<dim3(cdiv(cfg.Fe, 8), Rg), 256, 0, st>>>(y.e1w, y.e1s, lat, cfg.Lat, cfg.K, xplan, eh, cfg.Fe, cfg.Lat, cfg.E);
+  // prefill rows [Tg, T): tensor-core tiles (NC_MOE_MMA) or per pair. The MMA plan groups the pairs [Rg, R) by expert.
+  const bool mma = moe_mma && R - Rg >= moe_mma_min;
+  int* pplan = xplan + (1 + 3 * (size_t)cfg.E + (size_t)max_tokens * cfg.K);
+  const int maxtiles = (R - Rg) / 16 + cfg.E;
+  if (mma) {
+    k_xplan<<<1, cfg.E, 0, st>>>(idx + Rg, R - Rg, cfg.E, pplan);
+    k_xtiles<<<1, 32, 0, st>>>(pplan, cfg.E, xtiles);
+    k_xmma<<<dim3(cfg.Fe / 128, maxtiles), 128, 0, st>>>(y.e1w, y.e1s, lat + (size_t)Tg * cfg.Lat, cfg.Lat, cfg.K, pplan, xtiles,
+                                                         eh + (size_t)Rg * cfg.Fe, cfg.Fe, cfg.Lat, cfg.E);
+  } else if (R > Rg)
+    k_xqmv<<<dim3(cdiv(cfg.Fe, 8), R - Rg), 256, 0, st>>>(y.e1w, y.e1s, lat, cfg.Lat, lhs + Rg, idx + Rg, eh + (size_t)Rg * cfg.Fe,
+                                                         cfg.Fe, cfg.Lat);
   k_relu2<true><<<dim3(cdiv(cfg.Fe, 256), R), 256, 0, st>>>(eh, R, cfg.Fe, cfg.clamp);
-  k_xqmv<<<dim3(cdiv(cfg.Lat, 8), R), 256, 0, st>>>(y.e2w, y.e2s, eh, cfg.Fe, iota, idx, ye, cfg.Lat, cfg.Fe);
+  if (Rg) k_xqmv_g<<<dim3(cdiv(cfg.Lat, 8), Rg), 256, 0, st>>>(y.e2w, y.e2s, eh, cfg.Fe, 1, xplan, ye, cfg.Lat, cfg.Fe, cfg.E);
+  if (mma)
+    k_xmma<<<dim3(cfg.Lat / 128, maxtiles), 128, 0, st>>>(y.e2w, y.e2s, eh + (size_t)Rg * cfg.Fe, cfg.Fe, 1, pplan, xtiles,
+                                                          ye + (size_t)Rg * cfg.Lat, cfg.Lat, cfg.Fe, cfg.E);
+  else if (R > Rg)
+    k_xqmv<<<dim3(cdiv(cfg.Lat, 8), R - Rg), 256, 0, st>>>(y.e2w, y.e2s, eh, cfg.Fe, iota + Rg, idx + Rg, ye + (size_t)Rg * cfg.Lat,
+                                                          cfg.Lat, cfg.Fe);
   k_moe_comb<<<T, 256, 0, st>>>(ye, wt, y.lnorm, lat2, cfg.Lat, cfg.K, cfg.eps);
   kcheck("moe");
   lin(lat2, y.up, u1, T, cfg.D, cfg.Lat);
@@ -946,6 +1197,8 @@ double Model::step(const std::vector<Seq>& seqs) {
     maxn = std::max(maxn, q.pos0 + q.n);
   }
   const int n_out = (int)orow.size(), Sq = (int)seqs.size();
+  moe_tg = 0;
+  for (const Seq& q : seqs) { if (q.n > kGroupRows) break; moe_tg += q.n; }
   if (n_out > max_out || Sq > max_seqs) DIE("nemochonk: step too large (n_out %d, S %d)", n_out, Sq);
   memcpy(h_otab, orow.data(), n_out * 4);
   CK(cudaMemcpyAsync(rtab, h_rtab, (size_t)T * 16, cudaMemcpyHostToDevice, st));
@@ -1000,6 +1253,7 @@ double Model::draft(int slot, const int* tok, const bf16* H, int pos0, int n) {
   }
   CK(cudaMemcpyAsync(rtab, h_rtab, (size_t)n * 16, cudaMemcpyHostToDevice, st));
   CK(cudaMemcpyAsync(toks, h_toks, (size_t)n * 4, cudaMemcpyHostToDevice, st));
+  moe_tg = n <= kGroupRows ? n : 0;
   CK(cudaEventRecord(ev0, st));
   k_rms<2><<<n, 256, 0, st>>>(embed, mtp_ne, mcat, D, D, 2 * D, cfg.eps, toks);
   k_rms<0><<<n, 256, 0, st>>>(H, mtp_nh, mcat + D, D, D, 2 * D, cfg.eps, toks);

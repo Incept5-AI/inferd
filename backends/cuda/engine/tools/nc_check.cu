@@ -4,6 +4,7 @@
 //   nc_check gen MODEL_DIR TOKENS N [chunk]
 //   nc_check spec MODEL_DIR TOKENS N DEPTHS [chunk=512]
 //   nc_check bench MODEL_DIR L [N=64] [chunk=512]
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <fstream>
@@ -83,12 +84,22 @@ int main(int argc, char** argv) {
       std::vector<float> last(V);
       std::vector<int> eix;
       { int k = 0; for (int t : s) eix.push_back(t >= V ? k++ : -1); }
-      for (int p = 0; p < (int)s.size(); p += chunk) {
-        const int T = std::min<int>(chunk, s.size() - p);
+      // NC_STRIDE=k: write only positions p with p % k == k - 1 (long KL panels); NC_DECODE_TAIL=n: the last n
+      // positions run as 1-row decode steps (the decode cache form) after the chunked prefill
+      const int stride = getenv("NC_STRIDE") ? std::max(1, atoi(getenv("NC_STRIDE"))) : 1;
+      const int tail = getenv("NC_DECODE_TAIL") ? atoi(getenv("NC_DECODE_TAIL")) : 0;
+      const int n = (int)s.size();
+      for (int p = 0; p < n;) {
+        const int T = p >= n - tail ? 1 : std::min<int>(chunk, std::max(1, n - tail) - p);
         const int nout = cmd == "logits" ? T : 1;
         gpu += m.step(0, s.data() + p, p, T, nout, emb.empty() ? nullptr : emb.data(), emb.empty() ? nullptr : eix.data() + p);
-        if (f) fwrite(m.logit_rows(), 4, (size_t)nout * V, f);
+        if (f)
+          for (int i = 0; i < nout; i++) {
+            const int pos = p + T - nout + i;
+            if (pos % stride == stride - 1) fwrite(m.logit_rows() + (size_t)i * V, 4, V, f);
+          }
         memcpy(last.data(), m.logit_rows() + (size_t)(nout - 1) * V, V * 4);
+        p += T;
       }
       if (f) fclose(f);
       int id[5];
@@ -137,8 +148,12 @@ int main(int argc, char** argv) {
       // plain
       m.zero_slot(0);
       int t = 0;
+      const double tpf = now(), upf = unix_now();
       for (int p = 0; p < n; p += chunk) { const int T = std::min(chunk, n - p); m.step(0, P.data() + p, p, T, 1); }
       t = argmax(m.logit_rows(), V);
+      const double pf_s = now() - tpf;
+      printf("PHASE seq%zu prefill %.3f %.3f\n", si, upf, unix_now());
+      printf("seq %zu prefill: %d tokens in %.2f s = %.1f tok/s (time to first token, engine-side)\n", si, n, pf_s, n / pf_s);
       std::vector<int> plain;
       std::vector<float> margin;
       double tp0 = now(), up0 = unix_now(), gplain = 0;
