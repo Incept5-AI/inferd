@@ -13,6 +13,30 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-18
+
+NemoChonk on the DGX Spark from the release files, and NemoChonk-Flash on a 512 GB Mac Studio.
+
+### Added
+- Mac, **NemoChonk-Flash-422B-A24B** (`mistralai/NemoChonk-Flash-422B-A24B-Preview` at 418b84aa) on a Mac Studio with
+  512 GB: `./install.sh --model nemochonk-flash`, `run.sh start --model nemochonk-flash` (or its checkpoint folder). The
+  start is sized to the Metal budget from a fit of 20 measured starts (64 agents x 64k by default, about 314 GiB with
+  the vision tower); Macs under 512 GB are refused (`--over-budget` overrides). Images, and MTP drafting at depth 1
+  for up to 4 agents. Its logits match an independent fp32 implementation at the bf16 floor (KL 0.0009, 1,900-token
+  panel).
+
+### Changed
+- The release gate's reference prompts (`ref_logits.py`) come from a frozen corpus (`gate/refs/corpus/`: 0.7.8's three
+  docs and its `serve.py`, byte for byte), in a checkout and in a release file alike. 0.8.0's gate read the live docs,
+  so a docs edit changed its prompts. Replies and engine bits are unchanged.
+
+### Fixed
+- DGX Spark, NemoChonk-Nano: images from the release file. 0.8.0's Spark tarball left `vision.py` out of
+  `engine/frontend_nc` (the torch tower reads its preprocessing from it), so the tower never loaded and image requests
+  returned 503; text was unaffected.
+- DGX Spark, NemoChonk-Nano: the first `MODEL=nc ./run.sh` for a checkpoint stopped with "nc: could not build the
+  view" (`nc_hfview.py` counted the value after `--template` as a positional argument). `--template=<path>` works too.
+
 ## [0.8.0] - 2026-12-18
 
 Mistral's NemoChonk-Nano-95B-A7B on the Mac and the DGX Spark, document packs with images, and prompt snapshots on disk
