@@ -665,7 +665,7 @@ constexpr double kBig = 1e18;
   X(NC_MOE_PERPAIR, Correctness, Exact, Flag, 0, "", 0, 1, "NemoChonk: 1 = routed experts per pair everywhere (no grouping); same bits") \
   X(NC_GROUP_MAX, Perf, None, Atoi, 2, "", 0, 1 << 16, "NemoChonk (Mac): group decode rows' experts (ds_xqmv) only in steps of <= this many grouped rows; same bits. +6% one row, -5% at 4-32 agents") \
   X(NC_ROW_MAX, Correctness, Exact, Atoi, 16, "", 8, 32, "NemoChonk (Mac): bf16 linears of 9..N-row steps on the fixed-order row kernel instead of MLX's GEMM (D16 reorder, KL-gated). B=16 254 -> 282 tok/s; 8 = the old route") \
-  X(NC_SORT_MIN, Correctness, Exact, Atoi, 33, "", 1, 1 << 30, "NemoChonk (Mac, NAX): steps of >= N rows run routed experts sorted by expert on MLX's gather_qmm (D16 reorder, KL-gated); 4k prefill 1,125 -> 2,919 tok/s") \
+  X(NC_SORT_MIN, Correctness, Exact, Atoi, 17, "", 1, 1 << 30, "NemoChonk (Mac, NAX): steps of >= N rows run routed experts sorted by expert on MLX's gather_qmm (D16 reorder, KL-gated); 4k prefill 1,125 -> 2,919 tok/s") \
   X(NC_SORT_NAX, Perf, None, Flag, 1, "", 0, 1, "NC_SORT_MIN path: 1 NAX gather_qmm, 0 MLX's simdgroup-matrix gather_qmm (slower)") \
   X(NC_FUSE, Correctness, Exact, Flag, 1, "", 0, 1, "NemoChonk (Mac): fuse each wide-residual write with the next reads; same bits") \
   X(NC_HEAT, Perf, None, Atoi, 0, "", 0, 1 << 30, "nc_server / nc_test bench (Mac): a spinning kernel on a second queue while requests run (N iterations a dispatch), so the GPU clock stays up between light steps; same bits. 200000: one-row decode 23.4 -> 17.7 ms GPU/token") \
@@ -674,6 +674,7 @@ constexpr double kBig = 1e18;
   X(NC_MOE_GROUP_ALL, Experiment, None, Flag, 0, "", 0, 1, "NemoChonk (Spark, test): also group prefill-row experts by expert on the GEMV path (no gain on CUDA)") \
   X(NC_ATTN_HG, Perf, None, Atoi, 4, "", 1, 16, "NemoChonk (Spark): query heads per attention block; each K/V row is read once per group, bit-identical (1 = one head per block)") \
   X(NC_SYNC, Debug, None, Flag, 0, "", 0, 1, "NemoChonk (Spark, debug): synchronise after every kernel to locate a CUDA error") \
+  X(NC_BENCH_NOFILL, Tool, None, Flag, 0, "", 0, 1, "nc_test benchb: skip the prefill (decode timing only; cache values are zeros)") \
   X(NC_STRIDE, Tool, None, Atoi, 1, "", 1, 1 << 16, "nc_test / nc_check logits: write every Nth position's logits") \
   X(NC_DECODE_TAIL, Tool, None, Atoi, 0, "", 0, 1 << 30, "nc_test / nc_check logits: run the last N positions as one-row decode steps") \
   X(NC_VISION_BF16, Frontend, None, Flag, 0, "", 0, 1, "NemoChonk vision tower in bf16 compute (does NOT hold parity: adapter cosine 0.975 vs 0.9995; Spark: torch tower in bf16)") \

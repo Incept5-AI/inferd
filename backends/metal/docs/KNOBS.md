@@ -1,6 +1,6 @@
 # inferd knobs
 
-Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 624 knobs: 53 same-bits, 109 bit-changing, 253 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 83 experimental, 126 tooling.
+Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 625 knobs: 53 same-bits, 109 bit-changing, 253 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 83 experimental, 127 tooling.
 
 Values are those after the preset layer and before any model rule; `*` = the default has a model / machine / launch rule (see the doc). `--knobs` (or `INFERD_KNOBS=1`) prints the same table from a binary; `--print-config` prints the values a loaded server resolved.
 
@@ -132,7 +132,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `NC_W8` | bit-changing | all | 0 | 0 | 0 | 0 | OPT-IN, in no preset: MXFP8 copies of the bf16 linears for steps of <= 8 rows (1: the checkpoint's 1x32 scales; 2: also GDP / latent with computed scales). FAILS D10: 1,900-token decode KL 0.00285 / 0.00466 vs floor 0.00075 (Mac and Spark agree). Gain: one-row decode 48 -> 62 / 67 tok/s (Studio) |
 | `NC_MOE_PERPAIR` | bit-changing | all | 0 | 0 | 0 | 0 | NemoChonk: 1 = routed experts per pair everywhere (no grouping); same bits |
 | `NC_ROW_MAX` | bit-changing | all | 16 | 16 | 16 | 16 | NemoChonk (Mac): bf16 linears of 9..N-row steps on the fixed-order row kernel instead of MLX's GEMM (D16 reorder, KL-gated). B=16 254 -> 282 tok/s; 8 = the old route |
-| `NC_SORT_MIN` | bit-changing | all | 33 | 33 | 33 | 33 | NemoChonk (Mac, NAX): steps of >= N rows run routed experts sorted by expert on MLX's gather_qmm (D16 reorder, KL-gated); 4k prefill 1,125 -> 2,919 tok/s |
+| `NC_SORT_MIN` | bit-changing | all | 17 | 17 | 17 | 17 | NemoChonk (Mac, NAX): steps of >= N rows run routed experts sorted by expert on MLX's gather_qmm (D16 reorder, KL-gated); 4k prefill 1,125 -> 2,919 tok/s |
 | `NC_FUSE` | bit-changing | all | 1 | 1 | 1 | 1 | NemoChonk (Mac): fuse each wide-residual write with the next reads; same bits |
 | `NC_MOE_MMA` | bit-changing | all | 1 | 1 | 1 | 1 | NemoChonk (Spark): prefill-row routed experts on the tensor cores (k_xmma: bf16 mma of the exactly dequantised MXFP4 weights, f32 sums in another order; a reorder, KL-gated). 0 = per-pair GEMV |
 
@@ -545,7 +545,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `HY_NO_QMV` | experimental | all | 0 | 0 | 0 | 0 | Hy4: no qmv (MLX's qmm at every row count) |
 | `NC_MOE_GROUP_ALL` | experimental | all | 0 | 0 | 0 | 0 | NemoChonk (Spark, test): also group prefill-row experts by expert on the GEMV path (no gain on CUDA) |
 
-## tool (76)
+## tool (77)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -623,6 +623,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `SIM_TEMPS` | tooling | all | - | - | - | - | tree_sim: temperatures (1,1.5,2) |
 | `TAIL_NOWS` | tooling | all | 0 | 0 | 0 | 0 | snapgap_test: control, no tails |
 | `TAIL_ONLY` | tooling | all | - | - | - | - | snapgap_test: one tail scenario |
+| `NC_BENCH_NOFILL` | tooling | all | 0 | 0 | 0 | 0 | nc_test benchb: skip the prefill (decode timing only; cache values are zeros) |
 | `NC_STRIDE` | tooling | all | 1 | 1 | 1 | 1 | nc_test / nc_check logits: write every Nth position's logits |
 | `NC_DECODE_TAIL` | tooling | all | 0 | 0 | 0 | 0 | nc_test / nc_check logits: run the last N positions as one-row decode steps |
 

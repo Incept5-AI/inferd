@@ -299,7 +299,10 @@ int main(int argc, char** argv) {
     const int B = atoi(argv[3]), L = atoi(argv[4]), N = argc > 5 ? atoi(argv[5]) : 64;
     nc::Model m(g, dir, params, 512 + B, B, L + N + 8, B);
     std::vector<int> toks(L);
-    for (int b = 0; b < B; b++) {
+    // NC_BENCH_NOFILL=1: skip the prefill (decode timing at context L does not depend on the cached values: attention
+    // reads all L keys, the indexer scores all L and selects 2,048); the KV / state hold zeros
+    const bool nofill = getenv("NC_BENCH_NOFILL") && atoi(getenv("NC_BENCH_NOFILL"));
+    for (int b = 0; b < B && !nofill; b++) {
       for (int i = 0; i < L; i++) toks[i] = 1000 + (i * 7919 + b * 104729) % 100000;
       m.zero_slot(b);
       for (int p = 0; p < L; p += 512) m.step(b, toks.data() + p, p, std::min(512, L - p), 1);
