@@ -107,9 +107,13 @@ document packs with images.**
   GB or more: `./install.sh --model nemochonk`, then `run.sh start --model nemochonk`; on a DGX Spark: `MODEL=nc
   engine/run.sh`. Many-position KL against llama.cpp's reference 0.0007, the bf16 noise floor. Speed, exact,
   `bench/quick64.py` 4k (3 rounds; 1,024-token replies on the Mac, 512 on the Spark), thinking off (our empty-`[THINK]`
-  mode), mean of 2 runs, on a build of the 0.8.0 line (lane build 3c8651a on the Mac, 55603d0 on the Spark): Mac Studio
+  mode), mean of 2 runs, on a build of the 0.8.0 line (development build 3c8651a on the Mac, 55603d0 on the Spark): Mac Studio
   M5 Ultra 512 GB 50 tok/s at 1 agent (81 with MTP), 357 at 32 and 587 at 128 agents; DGX Spark 19, 139 and 231. More in
   [NemoChonk-Nano on inferd](#nemochonk-nano-on-inferd) below.
+- **Tested, NemoChonk-Flash-422B-A24B** (`mistralai/NemoChonk-Flash-422B-A24B-Preview`, Mistral's larger model):
+  the same NemoChonk engine runs it on a Mac Studio with 512 GB, and its output matches an independent fp32
+  implementation at the bf16 noise floor (many-position KL 0.0009). It is still going through our longer test runs: a
+  422B model is bigger and slower, so its speed, capacity and quality runs take longer. Figures will follow.
 - **Added, document packs with images:** images the engine already holds are not sent again with each question, and
   both front ends place prompt snapshots where a pack's questions share them, so a question on a 268k-token image pack
   starts in ~0.6 s on a Mac Studio instead of ~3.7 s. DeepSeek on the Mac caches image features.
