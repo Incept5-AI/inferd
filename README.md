@@ -107,8 +107,8 @@ document packs with images.**
   engine/run.sh`. Many-position KL against llama.cpp's reference 0.0007, the bf16 noise floor. Speed, exact,
   `bench/quick64.py` 4k (3 rounds; 1,024-token replies on the Mac, 512 on the Spark), thinking off (our empty-`[THINK]`
   mode), mean of 2 runs: Mac Studio M5 Ultra 512 GB, release 0.8.0, 83 tok/s at 1 agent (with its MTP drafter, the
-  default), 351 at 32 and 582 at 128 agents; DGX Spark, a build of the 0.8.0 line (development build 55603d0), 139 and
-  231 at 32 and 128. More in
+  default), 351 at 32 and 582 at 128 agents; DGX Spark, release 0.8.0, 28 at 1 agent (with the drafter), 142 at 32
+  and 228 at 128. More in
   [NemoChonk-Nano on inferd](#nemochonk-nano-on-inferd) below.
 - **Tested, NemoChonk-Flash-422B-A24B** (`mistralai/NemoChonk-Flash-422B-A24B-Preview`, Mistral's larger model):
   the same NemoChonk engine runs it on a Mac Studio with 512 GB, and its output matches an independent fp32
@@ -171,7 +171,7 @@ the DGX Spark, the same model code as the release).
 | Mac Studio M5 Ultra 512 GB | release 0.8.0 | 8k | 2,639-2,642 | 64 / 76 |
 | Mac Studio M5 Ultra 512 GB | 0.8.0 line | 32k | 2,525 | 62-65 / 73-74 |
 | Mac Studio M5 Ultra 512 GB | 0.8.0 line | 128k | 1,938 | 54-55 / 62-64 |
-| DGX Spark | 0.8.0 line | 8k | 1,061-1,066 | 21-22 / 25-26 |
+| DGX Spark | release 0.8.0 | 8k | 1,063-1,066 | 22 / 26 |
 | DGX Spark | 0.8.0 line | 32k | 965-967 | 22 / 25 |
 | DGX Spark | 0.8.0 line | 128k | 503-504 | 20 / 24 |
 
@@ -182,10 +182,10 @@ total tok/s; 1,024-token replies on the Mac, 512 on the Spark; the drafter runs 
 |---|--:|--:|--:|--:|--:|--:|--:|--:|
 | Mac Studio M5 Ultra 512 GB, release 0.8.0 | 83 | | | | | 351 | | 582 (2.6 tok/J) |
 | Mac Studio M5 Ultra 512 GB, 0.8.0 line | 81 | 141 | 195 | 223 | 260 | 357 | 482 | 587 (2.7 tok/J) |
+| DGX Spark, release 0.8.0 | 28 | | | | | 142 | | 228 (2.0 tok/J) |
 | DGX Spark, 0.8.0 line | | | | 76 | 97 | 139 | 188 | 231 (2.0 tok/J) |
 
-The DGX Spark's 1-4 agent points were measured without the drafter and are left out here; its one-user figures above
-are with it.
+The DGX Spark's 1-4 agent points on the 0.8.0 line were measured without the drafter and are left out here.
 
 **Memory.** The exact preset keeps 12.0 KB of KV, indexer keys and state per token (13.6 KB with the MTP drafter),
 plus about 32 MB per agent. On a 256 GB Mac Studio (224 GiB for the GPU, room left for the vision tower) that is 751
