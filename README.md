@@ -108,8 +108,8 @@ document packs with images.**
   engine/run.sh`. Many-position KL against llama.cpp's reference 0.0007, the bf16 noise floor. Speed, exact,
   `bench/quick64.py` 4k (3 rounds; 1,024-token replies on the Mac, 512 on the Spark), thinking off (our empty-`[THINK]`
   mode), mean of 2 runs, on a build of the 0.8.0 line (lane build 3c8651a on the Mac, 55603d0 on the Spark): Mac Studio
-  M5 Ultra 512 GB 50 tok/s at 1 agent (81 with MTP), 357 at 32 and 587 at 128 agents; DGX Spark 19, 139 and 231. The
-  release's own measurements are in the [release notes](https://github.com/Incept5-AI/inferd/releases/tag/v0.8.0).
+  M5 Ultra 512 GB 50 tok/s at 1 agent (81 with MTP), 357 at 32 and 587 at 128 agents; DGX Spark 19, 139 and 231. More in
+  [NemoChonk-Nano on inferd](#nemochonk-nano-on-inferd) below.
 - **Added, document packs with images:** images the engine already holds are not sent again with each question, and
   both front ends place prompt snapshots where a pack's questions share them, so a question on a 268k-token image pack
   starts in ~0.6 s on a Mac Studio instead of ~3.7 s. DeepSeek on the Mac caches image features.
@@ -118,6 +118,97 @@ document packs with images.**
 - **Added, Mac:** NVIDIA ModelOpt NVFP4 Qwen4-35B-A3B checkpoints and Basalt packs load natively.
 - **Fixed, DeepSeek on the Mac:** DSpark drafting no longer switches itself off for the rest of a server's life after
   a request whose first drafts missed.
+
+## NemoChonk-Nano on inferd
+
+Mistral's **NemoChonk-Nano-95B-A7B** ("Mistral 5 Nano", `mistralai/NemoChonk-Nano-95B-A7B-Preview` at 9cd610c3) runs
+on inferd's own engine on the Mac and the DGX Spark, from Mistral's official weights as shipped: the routed experts in
+their own MXFP4 blocks (E8M0 scale per 32 values), every other linear in bf16 as stored, nothing re-quantised.
+
+**The model, in brief.** 95.2B parameters, 6.7B active per token. 40 blocks: 32 gated delta product mixers (a gated
+delta rule with three Householder steps per token, 24 heads) and 8 attention mixers (16 query heads, one 256-wide KV
+head, no rotary positions) whose DeepSeek-style sparse attention picks the top 2,048 keys with a lightning indexer.
+Three f32 residual streams are read and written through learned gates (a wide residual). 28 blocks carry a latent
+mixture of experts: a 768-wide latent, 512 MXFP4 experts with 10 chosen per token, and a shared expert; 4 carry a
+dense FFN. A Pixtral-style vision tower takes images, and the checkpoint's own MTP layer drafts.
+
+**Exact to the reference.** Many-position KL against llama.cpp's reference implementation (bf16 as stored plus the
+same MXFP4 experts), a 1,900-token panel, every position:
+
+| platform | path | KL mean | top-1 | our own floor (decode vs prefill) |
+|---|---|--:|--:|--:|
+| Mac | prefill (256-row chunks) | 0.00073 | 99.2% | 0.00075 |
+| Mac | decode (one row) | 0.00069 | 99.4% | |
+| DGX Spark | prefill (256-row chunks) | 0.00070 | 99.3% | 0.00072 |
+| DGX Spark | decode (one row) | 0.00057 | 99.3% | |
+
+The Mac and Spark engines agree with each other to the same floor (0.00070), at 8k and 32k too. `fast` is the same as
+`exact` for this model: its 8-bit KV and indexer-key options (`NC_KV8=1`, `NC_IXQ=1|2`) are capacity opt-ins whose
+KL is listed in [KNOBS](backends/metal/docs/KNOBS.md).
+
+**Images.** The vision tower runs in f32 (MLX on the Mac, torch on the Spark); against an independent fp32
+implementation its output matches to cosine 0.9995 or better on unresized images (1.000000 on the Spark). Images work at
+the default start on both platforms, one or several per request and several requests at once, and after a restart.
+
+**MTP drafting.** The checkpoint's MTP head drafts one token ahead for up to 4 requests at once; greedy replies are
+byte-identical to plain decoding (12 of 12 checks on each platform). It adds 21-60% to one user's decode, depending on
+the text and the context (below).
+
+The figures below were measured on **builds of the 0.8.0 line** (development builds 3c8651a on the Mac and 55603d0 on
+the DGX Spark, the same model code as the release), exact preset, thinking off in our own empty-`[THINK]` mode
+(the reply opens with an empty `[THINK][/THINK]`; it is not a Mistral setting, whose lowest is effort `low`).
+
+**One user** (`backends/metal/gate/ctxbench.py`, unique prompts, 512 tokens greedy, 2 runs per cell, prose and code;
+ranges span the runs and both texts):
+
+| machine | context | prefill tok/s | decode, no drafter | decode, MTP (prose / code) |
+|---|---|--:|--:|--:|
+| Mac Studio M5 Ultra 512 GB | 8k | 2,848 | 51-52 | 64-65 / 74-75 |
+| Mac Studio M5 Ultra 512 GB | 32k | 2,666 | 52-53 | 62-65 / 73-74 |
+| Mac Studio M5 Ultra 512 GB | 128k | 2,079 | 45 | 54-55 / 62-64 |
+| DGX Spark | 8k | 1,032-1,107 | 17.6-18.8 | 21-22 / 25-26 |
+| DGX Spark | 32k | 950-1,001 | 17.4-18.4 | 22 / 25 |
+| DGX Spark | 128k | 531-546 | 16.2-17.2 | 20 / 24 |
+
+**Many agents** (`bench/quick64.py`, 4k context per agent, 3 rounds, every answer checked and right, mean of 2 runs,
+no drafter, total tok/s; 1,024-token replies on the Mac, 512 on the Spark):
+
+| agents | 1 | 2 | 4 | 8 | 16 | 32 | 64 | 128 |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|
+| Mac Studio M5 Ultra 512 GB | 50 | 97 | 140 | 223 | 260 | 357 | 482 | 587 (2.7 tok/J) |
+| DGX Spark | 19 | 33 | 48 | 76 | 97 | 139 | 188 | 231 (2.1 tok/J) |
+
+With MTP at one agent the Mac reaches 81 tok/s (+60%).
+
+**Memory.** The exact preset keeps 12.0 KB of KV, indexer keys and state per token (13.6 KB with the MTP drafter),
+plus about 32 MB per agent. On a 256 GB Mac Studio (224 GiB for the GPU, room left for the vision tower) that is 751
+agents x 16k, 404 x 32k or 107 x 128k, each start measured; one 1,048,576-token context starts in 68.2 GiB. The
+8-bit opt-ins (`NC_KV8=1 NC_IXQ=2`) halve the bytes per token (1,487 agents x 16k).
+
+**Quality.** The 120-test (languages-benchmark 1.1.0, unmodified), thinking off in our empty-`[THINK]` mode, one run:
+**78.0 of 120** (65%), on development builds of the 0.8.0 line.
+
+**Run it.** On a Mac with 96 GB or more (sized to the GPU budget: 64 agents x 64k on 256 GB and up, 16 x 64k below):
+
+```bash
+./install.sh --model nemochonk          # mistralai/NemoChonk-Nano-95B-A7B-Preview at 9cd610c3 (63.3 GB)
+./run.sh start --model nemochonk        # MTP drafting on for 4 agents or fewer; --agents / --context as for any model
+```
+
+On a DGX Spark (`MODEL=nc`; `SNAP=<folder>`, default `~/models/NemoChonk-Nano-95B-A7B-Preview`; see
+[docs/SPARK.md](docs/SPARK.md); the 0.8.0 release notes show how to prepare the front end's view of the checkpoint
+once):
+
+```bash
+cd engine && MODEL=nc ./run.sh 8300 1   # MAX_SEQS (8) and MAX_CTX (32768) size it; MTP when MAX_SEQS <= 4
+```
+
+The model's licence is the Mistral 5 Ecosystem Open-Weight License (a modified MIT licence): check it before serving
+the model to others.
+
+**NemoChonk-Flash-422B-A24B**, the larger sibling, already runs on inferd's engine on a 512 GB Mac Studio in our
+testing, and its logits match an independent fp32 implementation at the bf16 floor (KL 0.0009 on a 1,900-token
+panel). More soon.
 
 ## What's new in 0.7.8
 
