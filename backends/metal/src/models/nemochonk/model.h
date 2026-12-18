@@ -198,7 +198,7 @@ struct Model {
   std::vector<id<MTLBuffer>> kc, vc;    // per attention layer: [slot][max_ctx][256] bf16
   // scratch
   id<MTLBuffer> S, xn, sc, fn, P, CV, Qn, Kn, Bt, G, O, go, ao, u0, u1, ffh, rl, idx, wt, lat, eh, ye, lat2, lhs, iota,
-      fin, logits, toks, dummy, rtab, stab, otab, fout, imap, imgb;
+      fin, logits, toks, dummy, rtab, stab, otab, fout, imap, imgb, xplan;
   size_t weight_bytes = 0;
 
   id<MTLBuffer> bufb(size_t n) { return g.alloc(std::max<size_t>(n, 16)); }
@@ -372,6 +372,7 @@ struct Model {
     toks = bufb(T * 4);
     dummy = bufb(64);
     imap = bufb(T * 4); imgb = bufb(T * D * 2);
+    xplan = bufb(((T + kChunkRows - 1) / kChunkRows) * xplan_ints(kChunkRows * cfg.K) * 4);
     rtab = bufb(T * 16); stab = bufb((size_t)n_slots * 16); otab = bufb((size_t)max_out * 4); fout = bufb((size_t)max_out * D * 2);
     if (dsa) {
       ixln = bufb(T * D * 2); ixqo = bufb(T * 512 * 2); ixkwo = bufb(T * 132 * 2);
@@ -482,6 +483,39 @@ struct Model {
     e.groups(MTLSizeMake(T, cfg.H, 1), MTLSizeMake(256, 1, 1));
     lin(e, ao, y.Wo, u0, T, cfg.D, cfg.H * Dh);
   }
+  // Routed experts, grouped (default): each expert's MXFP4 weights read once for every (row, pick) pair that chose
+  // it (DeepSeek's ds_xplan_par + ds_xqmv_mxfp4 from kernels/linear/mlx_fpq.metal: per pair the arithmetic of
+  // mxfp4_gather_qmv line for line, so the outputs are bit-identical to the per-pair path). Steps of more than 102
+  // rows run in chunks of <= 102 rows (1,020 pairs: the parallel planner's limit). NC_MOE_PERPAIR=1: the old path.
+  const bool moe_grouped = !getenv("NC_MOE_PERPAIR");
+  static constexpr int kXMR = 8, kChunkRows = 102;
+  static size_t xplan_ints(int np) { return 1 + 2 * (size_t)np + (size_t)kXMR * np; }
+  void xqmv(Enc& e, BufRef x, id<MTLBuffer> w, id<MTLBuffer> s, BufRef plan, BufRef y, int np, int xdiv, int N, int K, int mr) {
+    struct { int K, N, xdiv, maxg; long wstr, sstr; } a{K, N, xdiv, np, (long)N * K * 4 / 32, (long)N * K / 32};
+    const char* name = mr == 2 ? "ds_xqmv_mxfp4_m2" : mr == 4 ? "ds_xqmv_mxfp4_m4" : "ds_xqmv_mxfp4";
+    e.k(name).buf(0, w).buf(1, s).buf(2, x).buf(3, plan).buf(4, y).args(5, a).buf(6, w).buf(7, s).buf(8, y);
+    e.groups(MTLSizeMake(np, (N + 7) / 8, 1), MTLSizeMake(32, 2, 1));
+  }
+  void experts_grouped(Enc& e, const Layer& y, int T) {
+    const int K = cfg.K, Fe = cfg.Fe, Lat = cfg.Lat;
+    struct Ch { int r0, n, np, mr; size_t poff; };
+    std::vector<Ch> ch;
+    size_t poff = 0;
+    for (int r0 = 0; r0 < T; r0 += kChunkRows) {
+      const int n = std::min(kChunkRows, T - r0), np = n * K;
+      ch.push_back({r0, n, np, n <= 2 ? 2 : n <= 4 ? 4 : kXMR, poff});
+      poff += xplan_ints(np) * 4;
+    }
+    for (auto& c : ch) {
+      const int maxg = c.np, cap = c.mr;
+      e.k("ds_xplan_par").buf(0, BufRef(idx, (size_t)c.r0 * K * 4)).buf(1, BufRef(xplan, c.poff)).args(2, c.np).args(3, maxg).args(4, cap);
+      e.groups(MTLSizeMake(1, 1, 1), MTLSizeMake(1024, 1, 1));
+      xqmv(e, BufRef(lat, (size_t)c.r0 * Lat * 2), y.e1w, y.e1s, BufRef(xplan, c.poff), BufRef(eh, (size_t)c.r0 * K * Fe * 2), c.np, K, Fe, Lat, c.mr);
+    }
+    relu2(e, eh, T * K, Fe, true);
+    for (auto& c : ch)
+      xqmv(e, BufRef(eh, (size_t)c.r0 * K * Fe * 2), y.e2w, y.e2s, BufRef(xplan, c.poff), BufRef(ye, (size_t)c.r0 * K * Lat * 2), c.np, 1, Lat, Fe, c.mr);
+  }
   void moe(Enc& e, const Layer& y, int T) {
     const int R = T * cfg.K;
     lin(e, sc, y.gate, rl, T, cfg.E, cfg.D, true);
@@ -489,9 +523,12 @@ struct Model {
     e.k("nc_topk").buf(0, rl).buf(1, y.rbias).buf(2, idx).buf(3, wt).args(4, ra);
     e.groups(MTLSizeMake(T, 1, 1), MTLSizeMake(cfg.E, 1, 1));
     lin(e, sc, y.down, lat, T, cfg.Lat, cfg.D);
-    gqmv(e, lat, cfg.Lat, lhs, idx, y.e1w, y.e1s, eh, R, cfg.Fe, cfg.Lat);
-    relu2(e, eh, R, cfg.Fe, true);
-    gqmv(e, eh, cfg.Fe, iota, idx, y.e2w, y.e2s, ye, R, cfg.Lat, cfg.Fe);
+    if (moe_grouped) experts_grouped(e, y, T);
+    else {
+      gqmv(e, lat, cfg.Lat, lhs, idx, y.e1w, y.e1s, eh, R, cfg.Fe, cfg.Lat);
+      relu2(e, eh, R, cfg.Fe, true);
+      gqmv(e, eh, cfg.Fe, iota, idx, y.e2w, y.e2s, ye, R, cfg.Lat, cfg.Fe);
+    }
     NcComb cb{T, cfg.Lat, cfg.K, cfg.eps};
     e.k("nc_moe_comb").buf(0, ye).buf(1, wt).buf(2, y.lnorm).buf(3, lat2).args(4, cb);
     e.groups(MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
