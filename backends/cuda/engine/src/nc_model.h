@@ -126,7 +126,10 @@ struct Model {
   // another order than k_xqmv: KL-gated); NC_MOE_MMA=0 keeps the per-pair GEMV; used from NC_MOE_MMA_MIN pairs
   const bool moe_mma = !getenv("NC_MOE_MMA") || atoi(getenv("NC_MOE_MMA"));
   const int moe_mma_min = getenv("NC_MOE_MMA_MIN") ? atoi(getenv("NC_MOE_MMA_MIN")) : 160;
-  const int moe_mma_decode_min = getenv("NC_MOE_MMA_DECODE_MIN") ? atoi(getenv("NC_MOE_MMA_DECODE_MIN")) : 0;
+  // batched decode / verify rows' experts on k_xmma once a step carries >= this many pairs (160 = 16 decoders): a reorder
+  // (formal D10 with every decode row forced onto it, 18 Dec); one-row decode and verify (10-40 pairs) stay bit-identical.
+  // Rows lose batch invariance once >= 16 decode together (D16). 0 = the grouped GEMV for every decode row
+  const int moe_mma_decode_min = getenv("NC_MOE_MMA_DECODE_MIN") ? atoi(getenv("NC_MOE_MMA_DECODE_MIN")) : 160;
 
   Model(const std::string& dir, const JVal& params, int max_tokens, int n_slots, int max_ctx, int max_out,
         bool with_mtp = false);
