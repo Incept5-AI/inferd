@@ -39,12 +39,23 @@ MODEL=q36 ./run.sh                   # Qwen3.6-35B-A3B
 MODEL=q4  ./run.sh 8300 1            # Qwen4-35B-A3B, Qwen's FP8 release + its MTP head (see below)
 MODEL=q4  WEIGHTS=~/models/gguf/Qwen4-35B-A3B-UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf ./run.sh 8300 0   # an Unsloth GGUF
 MODEL=q4n ./run.sh 8300 1            # Qwen4-35B-A3B, RadixArk NVFP4 checkpoint + its MTP head (faster, less exact)
+MODEL=nc  ./run.sh                   # Mistral NemoChonk-Nano-95B-A7B (0.8.0; below)
 VISION=0 MODEL=fn MAX_CTX=131072 ./run.sh  # images off (on by default when the checkpoint has a vision tower)
 ./stop.sh
 QUANT=q8 ./run_emb.sh Qwen/Qwen3-Embedding-4B 8302 && ./stop_emb.sh   # embeddings (/v1/embeddings); q8 is the tested setting
 ```
 
 Logs go to `logs/inferd.log` and `logs/serve.log`.
+
+**Mistral NemoChonk-Nano-95B-A7B** (0.8.0): `mistralai/NemoChonk-Nano-95B-A7B-Preview` (Mistral's consolidated format,
+63.3 GB; `SNAP=<folder>`, default `~/models/NemoChonk-Nano-95B-A7B-Preview`, else the HF cache) on its own engine
+(`build/nc_server`) with the shared front end (`engine/frontend_nc/`, images through the tower in torch). `MAX_SEQS`
+(8) and `MAX_CTX` (32768; the DSA indexer runs above 2,048) size it; `./run.sh <port> 1` drafts with the checkpoint's
+MTP head at depth 1 when `MAX_SEQS` is 4 or less. The front end's tokenizer view is built once per checkpoint into
+`INFERD_CACHE`. Many-position KL against llama.cpp's reference 0.00070 (prefill) / 0.00057 (decode) on a 1,900-token
+panel, at the floor between our own two paths (0.00072). `fast` is the same as `exact` here; `NC_KV8=1` and
+`NC_IXQ=1|2` shrink the KV cache (opt-ins, KL in docs/KNOBS.md). The licence is the Mistral 5 Ecosystem Open-Weight
+License (modified MIT): check it before serving the model to others.
 
 **Qwen3.8-27B from Qwen's block-FP8 release** (instead of the NVFP4 checkpoint): convert once (~6 min, 27.1 GiB),
 which needs both `Qwen/Qwen3.8-27B-FP8` and `unsloth/Qwen3.8-27B-NVFP4` at revision 16b6615 in the HF cache:
@@ -150,10 +161,10 @@ MODEL=q4n Q4_DENSE8=1 LM8=1 HC8=1 STATE=bf16 KV8=1 KV_GB=22 MAX_SEQS=64 SNAPSHOT
   same with or without drafts. `DS_SNAP_DIR=<dir>` keeps prompt snapshots (packs, long system prompts) on disk, so they
   survive a restart (`DISK_SNAP_GB` caps it); `engine/tools/ds_memguard.sh` stops the servers on a box whose free
   memory falls below `FLOOR_GIB` (8) instead of letting it hang.
-  **Pinned packs (unreleased):** `SNAP_PIN_MIN=<tokens>` (0, off) keeps GPU snapshots of at least that many tokens (a
+  **Pinned packs (0.8.0):** `SNAP_PIN_MIN=<tokens>` (0, off) keeps GPU snapshots of at least that many tokens (a
   knowledge pack's prefix) until no other snapshot can be evicted, so agents' turns never push an idle pack out to disk.
   A pinned eviction is logged. Size `KV_GB` so the pinned packs plus the agents' contexts fit.
-  **Prompt snapshots on disk for Flash-Next and Qwen4-35B-A3B (unreleased):** `SNAP_DIR=<dir>` gives these models the
+  **Prompt snapshots on disk for Flash-Next and Qwen4-35B-A3B (0.8.0):** `SNAP_DIR=<dir>` gives these models the
   same tier: a snapshot of at least `TIER_MIN` tokens (4096) is written to `<dir>` when it is taken (`TIER_WT=0`: only
   when it is evicted from the GPU), the oldest entries go first above `DISK_SNAP_GB` (200), and a later prompt that
   starts with it is restored from disk instead of prefilled, also after a restart. `HOST_SNAP_GB` keeps a copy in host
@@ -161,7 +172,8 @@ MODEL=q4n Q4_DENSE8=1 LM8=1 HC8=1 STATE=bf16 KV8=1 KV_GB=22 MAX_SEQS=64 SNAPSHOT
   binary, so another model, preset or build never restores them (they stay on disk until removed;
   `TIER_ANY_BUILD=1` keeps them across engine upgrades). Not with `EP=2`. Reads and writes stream through one
   pinned buffer of `TIER_BUF_MB` (32), flushed and dropped from the page cache chunk by chunk, so the host memory a
-  snapshot needs does not grow with its size.
+  snapshot needs does not grow with its size. A file that is missing or cannot be read when it is needed is a cache
+  miss (logged; the entry is dropped and the prompt prefilled), for DeepSeek on both ranks at once.
   **Many agents (0.7.7):** `MAX_SEQS` is how many conversations decode at once, and every conversation needs a snapshot
   slot to resume from, or its next turn re-prefills its whole context. Set `SNAPSHOTS` to at least the number of agents
   plus a few, and size the KV pool for all of their contexts: a page holds 256 positions of every KV-source layer
