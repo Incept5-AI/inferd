@@ -118,7 +118,9 @@ struct Config {
   int gH = 24, dk = 128, dv = 64, NH = 3, conv = 4;
   int E = 512, K = 10, Fe = 4096, Lat = 768;
   float eps = 1e-5f, clamp = 16.f, rscale = 3.16f, max_forget = 0.1f;
-  int topk = 2048;
+  int topk = 2048, ixH = 4;  // DSA indexer heads (dsa.n_heads: Nano 4, Flash 8)
+  float glo = 0;              // GDP decay lower bound (gdp.decay.lower_bound: Flash -20; 0 = none)
+  bool bias_logit = false;    // moe.router_bias_space: "logit" (Flash) or "score" (Nano)
   std::string pattern;
   struct Block { char mixer, ffn; int mi, fi; };  // ffn 0: none; mi / fi = checkpoint layer index
   std::vector<Block> blocks;
@@ -133,7 +135,9 @@ struct Config {
     const auto& m = p["moe"];
     gi(m, "num_experts", E); gi(m, "num_experts_per_tok", K); gi(m, "expert_hidden_dim", Fe);
     gi(m, "expert_latent_dim", Lat); gf(m, "routed_scale", rscale);
-    gi(p["dsa"], "topk", topk);
+    gi(p["dsa"], "topk", topk); gi(p["dsa"], "n_heads", ixH);
+    if (p["gdp"]["decay"]["lower_bound"].type != json::Value::Null) glo = (float)p["gdp"]["decay"]["lower_bound"].n;
+    bias_logit = m["router_bias_space"].s == "logit";
     gf(p["residual"]["wide_residual"]["retention"], "max_forget", max_forget);
     pattern = p["pattern"].s.empty() ? p["hybrid_layer_pattern"].s : p["pattern"].s;
     auto bad = [&](const char* w) { fprintf(stderr, "nemochonk: unsupported config: %s\n", w); exit(1); };
@@ -149,9 +153,9 @@ struct Config {
     }
     if (dk != 128 || dv != 64 || NH != 3 || conv != 4 || Dh != 256 || p["n_kv_heads"].n != 1 || K > 16 || E != 512)
       bad("shape (dk 128, dv 64, 3 Householder steps, conv 4, Dh 256, 1 KV head, top-k <= 16, 512 experts)");
-    if (m["renorm_strategy"].s != "NORMALIZED_SIGMOID" || m["router_bias_space"].s != "score") bad("routing");
+    if (m["renorm_strategy"].s != "NORMALIZED_SIGMOID" || (m["router_bias_space"].s != "score" && !bias_logit)) bad("routing");
+    if (ixH < 1 || ixH > 16 || glo > 0) bad("indexer heads 1..16, decay lower bound <= 0");
     if (p["nope"].s != "nope") bad("RoPE");
-    if (p["gdp"]["decay"]["lower_bound"].type != json::Value::Null) bad("decay lower bound");
     if (p["ffn_type"].s != "squared_relu") bad("ffn_type");
   }
   int convC() const { return gH * dk + gH * NH * dk + gH * NH * dv; }  // 16896
@@ -418,7 +422,7 @@ struct Model {
     xplan = bufb(((T + kChunkRows - 1) / kChunkRows) * xplan_ints(kChunkRows * cfg.K) * 4);
     rtab = bufb(T * 16); stab = bufb((size_t)n_slots * 16); otab = bufb(std::max<size_t>(max_out, T) * 4); fout = bufb(std::max<size_t>(max_out, n_slots) * D * 2);
     if (dsa) {
-      ixln = bufb(T * D * 2); ixqo = bufb(T * 512 * 2); ixkwo = bufb(T * 132 * 2);
+      ixln = bufb(T * D * 2); ixqo = bufb(T * cfg.ixH * 128 * 2); ixkwo = bufb(T * (128 + cfg.ixH) * 2);
       ixsc = bufb(T * (size_t)max_ctx * 4); ixidx = bufb(T * (size_t)cfg.topk * 4); ixcnt = bufb(T * 4);
     }
   }
@@ -517,7 +521,7 @@ struct Model {
     e.k("nc_conv_state").buf(0, P).buf(1, cst[y.gidx]).args(2, cv).buf(3, stab);
     e.threads(MTLSizeMake(C, S, 1), MTLSizeMake(256, 1, 1));
     NcGdp a{T, H, cfg.dk, cfg.dv, cfg.NH, N, C + H * cfg.dv, C + H * cfg.dv + H * cfg.NH, C, 1.f / std::sqrt((float)cfg.dk), cfg.eps,
-            tape_on ? 1 : 0};
+            tape_on ? 1 : 0, cfg.glo};
     e.k("nc_gdp_prep").buf(0, CV).buf(1, P).buf(2, y.alog).buf(3, y.dtb).buf(4, Qn).buf(5, Kn).buf(6, Bt).buf(7, G).args(8, a);
     e.groups(MTLSizeMake(T, H, 1), MTLSizeMake(128, 1, 1));
     e.k("nc_gdp_scan").buf(0, CV).buf(1, Qn).buf(2, Kn).buf(3, Bt).buf(4, G).buf(5, sst[y.gidx]).buf(6, O).args(7, a).buf(8, stab).buf(9, tape_on ? tapes[y.gidx] : dummy);
@@ -538,15 +542,16 @@ struct Model {
     NcAttn a{T, cfg.H, Dh, max_ctx, N, 1.f / std::sqrt((float)Dh)};
     if (dsa) {  // the indexer's keys for these rows (every step), then the selection when a row has > topk keys
       NcLn ln{T, cfg.D, cfg.D, 1e-6f};
-      lin(e, xn, y.ixkw, ixkwo, T, 132, cfg.D);
-      NcIx ix{T, 512, 132, max_ctx, 1.f / std::sqrt(128.f) / std::sqrt(4.f)};
+      const int ixr = 128 + cfg.ixH;  // wk (128) + weights_proj (ixH)
+      lin(e, xn, y.ixkw, ixkwo, T, ixr, cfg.D);
+      NcIx ix{T, cfg.ixH * 128, ixr, max_ctx, 1.f / std::sqrt(128.f) / std::sqrt((float)cfg.ixH), cfg.ixH};
       e.k(ixq == 0 ? "nc_ix_k" : ixq == 1 ? "nc_ix_k_b16" : "nc_ix_k_q8").buf(0, ixkwo).buf(1, y.ixkn_w).buf(2, y.ixkn_b)
           .buf(3, ixk[y.aidx]).args(4, ix).buf(5, rtab).buf(6, ixs[y.aidx]);
       e.groups(MTLSizeMake(T, 1, 1), MTLSizeMake(128, 1, 1));
       if (maxn > cfg.topk) {
         e.k("nc_layernorm").buf(0, xn).buf(1, y.ixqn_w).buf(2, y.ixqn_b).buf(3, ixln).args(4, ln);
         e.groups(MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
-        lin(e, ixln, y.ixq, ixqo, T, 512, cfg.D, false, 0, &y.qixq);
+        lin(e, ixln, y.ixq, ixqo, T, cfg.ixH * 128, cfg.D, false, 0, &y.qixq);
         e.k(ixq == 0 ? "nc_ix_score" : ixq == 1 ? "nc_ix_score_b16" : "nc_ix_score_q8").buf(0, ixqo).buf(1, ixkwo)
             .buf(2, ixk[y.aidx]).buf(3, ixsc).args(4, ix).buf(5, rtab).buf(6, ixs[y.aidx]);
         e.groups(MTLSizeMake((maxn + 7) / 8, T, 1), MTLSizeMake(256, 1, 1));
@@ -622,6 +627,7 @@ struct Model {
   // units). D16: the same f32-accumulated products in another order than the per-pair GEMV (KL-gated, not same bits).
   const int sort_min = getenv("NC_SORT_MIN") ? atoi(getenv("NC_SORT_MIN")) : 17;  // 17: B=32 decode at 8k 400 -> 463 tok/s vs 33
   bool sorted_step = false;
+  bool mtp_shortcut = true;
   const bool sort_nax = !getenv("NC_SORT_NAX") || atoi(getenv("NC_SORT_NAX")) != 0;
   void gather_mm(Enc& e, BufRef A, id<MTLBuffer> w, id<MTLBuffer> s, id<MTLBuffer> C, int R, int N, int K) {
     const int E = cfg.E;
@@ -703,7 +709,7 @@ struct Model {
   void moe(Enc& e, const Layer& y, int T) {
     const int R = T * cfg.K;
     lin(e, sc, y.gate, rl, T, cfg.E, cfg.D, true);
-    NcRoute ra{T, cfg.E, cfg.K, cfg.rscale};
+    NcRoute ra{T, cfg.E, cfg.K, cfg.rscale, cfg.bias_logit ? 1 : 0};
     e.k("nc_topk").buf(0, rl).buf(1, y.rbias).buf(2, idx).buf(3, wt).args(4, ra);
     e.groups(MTLSizeMake(T, 1, 1), MTLSizeMake(cfg.E, 1, 1));
     lin(e, sc, y.down, lat, T, cfg.Lat, cfg.D, false, 0, &y.qdown);
@@ -848,6 +854,7 @@ struct Model {
   }
   // W bf16 [N][K] (device buffer) -> Q8; qs: the checkpoint's f32 scales [N][K / 32] (powers of two), or computed
   Q8 make_q8(id<MTLBuffer> W, int N, int K, const std::vector<float>* qs) {
+    if (qs && qs->empty()) qs = nullptr;  // no checkpoint scales: computed per 1x32 block
     Q8 q;
     q.w = bufb((size_t)N * K);
     q.s = bufb((size_t)N * K / 32);
@@ -884,6 +891,7 @@ struct Model {
     std::vector<float> v;
     for (auto& n : names) {
       const std::string k = n.substr(0, n.size() - std::string("weight").size()) + "qscale_weight";
+      if (!ts.has(k)) return {};  // no checkpoint scales (Flash: plain bf16 linears): computed scales
       auto x = ts.f32(k);
       v.insert(v.end(), x.begin(), x.end());
     }
@@ -899,7 +907,7 @@ struct Model {
         auto s2 = qscales(ts, {M + "attention.wo.weight"});
         y.qWo = make_q8(y.Wo, D, cfg.H * cfg.Dh, &s2);
         auto s3 = qscales(ts, {M + "attention.indexer.wq_b.weight"});
-        y.qixq = make_q8(y.ixq, 512, D, &s3);
+        y.qixq = make_q8(y.ixq, cfg.ixH * 128, D, s3.empty() ? nullptr : &s3);
       } else if (w8 >= 2) {
         y.qWp = make_q8(y.Wp, y.np, D, nullptr);
         y.qWo = make_q8(y.Wo, D, cfg.gH * cfg.dv, nullptr);
@@ -940,7 +948,8 @@ struct Model {
     y.ixkn_w = load(ts, {I + "k_norm.weight"});
     y.ixkn_b = load(ts, {I + "k_norm.bias"});
     y.fnorm = load(ts, {M + "ffn_norm.weight"});
-    y.snorm = load(ts, {M + "shortcut_moe_pre_norm.weight"});
+    mtp_shortcut = ts.has(M + "shortcut_moe_pre_norm.weight");  // Flash: none (the router reads the FFN norm)
+    if (mtp_shortcut) y.snorm = load(ts, {M + "shortcut_moe_pre_norm.weight"});
     y.gate = load(ts, {M + "gate.weight"});
     y.rbias = loadf(ts, M + "router_biases");
     y.down = load(ts, {M + "routed_expert_down_proj.weight"});
@@ -1006,13 +1015,19 @@ struct Model {
       const Layer& y = mtp;
       e.k("nc_rms_f").buf(0, mres).buf(1, y.anorm).buf(2, xn).args(3, rf).buf(4, toks);
       e.groups(MTLSizeMake(n, 1, 1), MTLSizeMake(256, 1, 1));
-      e.k("nc_rms_f").buf(0, mres).buf(1, y.snorm).buf(2, sc).args(3, rf).buf(4, toks);  // shortcut: the layer input
-      e.groups(MTLSizeMake(n, 1, 1), MTLSizeMake(256, 1, 1));
+      if (mtp_shortcut) {
+        e.k("nc_rms_f").buf(0, mres).buf(1, y.snorm).buf(2, sc).args(3, rf).buf(4, toks);  // shortcut: the layer input
+        e.groups(MTLSizeMake(n, 1, 1), MTLSizeMake(256, 1, 1));
+      }
       attn(e, y, n, maxn);  // -> u0
       e.k("nc_resid").buf(0, mres).buf(1, u0).buf(2, u0).args(3, add1);
       e.threads(MTLSizeMake(n * D, 1, 1), MTLSizeMake(256, 1, 1));
       e.k("nc_rms_f").buf(0, mres).buf(1, y.fnorm).buf(2, fn).args(3, rf).buf(4, toks);
       e.groups(MTLSizeMake(n, 1, 1), MTLSizeMake(256, 1, 1));
+      if (!mtp_shortcut) {  // no shortcut: the router and latent read the FFN norm (llama.cpp build_mtp)
+        e.k("nc_rms_f").buf(0, mres).buf(1, y.fnorm).buf(2, sc).args(3, rf).buf(4, toks);
+        e.groups(MTLSizeMake(n, 1, 1), MTLSizeMake(256, 1, 1));
+      }
       moe(e, y, n);  // routed -> u1
       lin(e, fn, y.W1, ffh, n, y.f1, D, false, 0, &y.qW1);
       relu2(e, ffh, n, y.f1, false);

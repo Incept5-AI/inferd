@@ -80,7 +80,7 @@ kernel void nc_read(device const float* S [[buffer(0)]], device const bfloat* w 
                     uint t [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
                     uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
   threadgroup float red[8];
-  float v[16];
+  float v[24];  // D <= 6144 (Nano 3072, Flash 5632)
   float ss = 0;
   device const float* s0 = S + (size_t)t * 3 * a.D;
   int n = 0;
@@ -166,7 +166,11 @@ kernel void nc_gdp_prep(device const float* CV [[buffer(0)]], device const bfloa
   }
   device const bfloat* p = P + (size_t)t * a.ld;
   if ((int)d < NH) B[((size_t)t * H + h) * NH + d] = sigm(float(p[a.boff + h * NH + d]));
-  if (d == 0) G[(size_t)t * H + h] = -precise::exp(alog[h]) * softplus(float(p[a.doff + h]) + dtb[h]);
+  if (d == 0) {
+    float g = -precise::exp(alog[h]) * softplus(float(p[a.doff + h]) + dtb[h]);
+    if (a.glo < 0) g = clamp(g, a.glo, 0.f);  // decay lower bound (Flash: -20; llama.cpp's ssm_decay_min clamp)
+    G[(size_t)t * H + h] = g;
+  }
 }
 
 // ---- GDP scan: per head, state St[dv][dk] (f32), per token: St *= exp(g); NH delta-rule steps
@@ -328,8 +332,9 @@ kernel void nc_topk(device const float* L [[buffer(0)]], device const float* bia
   threadgroup int bi[16];
   threadgroup int sel[16];
   threadgroup float sel_s[16];
-  const float score = sigm(L[(size_t)t * a.E + e]);
-  float key = score + bias[e];
+  const float lg = L[(size_t)t * a.E + e];
+  const float score = sigm(lg);
+  float key = a.logit ? lg + bias[e] : score + bias[e];  // selection only; the weights use the unbiased score
   const int nsg = a.E / 32;
   for (int j = 0; j < a.K; j++) {
     // argmax (largest key, then lowest index) over the group
@@ -370,7 +375,7 @@ kernel void nc_moe_comb(device const bfloat* Ye [[buffer(0)]], device const floa
                         uint t [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
                         uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
   threadgroup float red[8];
-  float v[4];
+  float v[8];  // latent <= 2048 (Nano 768, Flash 1536)
   float ss = 0;
   int n = 0;
   for (int d = tid; d < a.L; d += 256, n++) {
@@ -448,7 +453,7 @@ kernel void nc_ix_score(device const bfloat* Q [[buffer(0)]], device const bfloa
   else if (QK == 1) { device const bfloat* k = (device const bfloat*)K + kr * 128 + lane * 4; kv = float4(float(k[0]), float(k[1]), float(k[2]), float(k[3])); }
   else { device const char* k = (device const char*)K + kr * 128 + lane * 4; kv = float4(float(k[0]), float(k[1]), float(k[2]), float(k[3])) * KS[kr]; }
   float score = 0;
-  for (int h = 0; h < 4; h++) {
+  for (int h = 0; h < a.nh; h++) {
     device const bfloat* q = Q + (size_t)t * a.ldq + h * 128 + lane * 4;
     const float d = simd_sum(dot(float4(float(q[0]), float(q[1]), float(q[2]), float(q[3])), kv));
     score = fma(float(KW[(size_t)t * a.ldk + 128 + h]) * a.wscale, max(d, 0.f), score);
@@ -588,7 +593,7 @@ kernel void nc_rms(device const void* Xv [[buffer(0)]], device const bfloat* w [
                    uint t [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
                    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
   threadgroup float red[8];
-  float v[16];
+  float v[24];  // D <= 6144
   float ss = 0;
   int n = 0;
   for (int d = tid; d < a.D; d += 256, n++) {
