@@ -84,7 +84,7 @@ int main(int argc, char** argv) {
     // NC_HEAT=n (exact: no bits change): while requests are running, a second command queue keeps one small spinning
     // kernel (n iterations a dispatch) going, so the GPU's clock does not drop between light decode steps (measured
     // on the 512 GB Mac Studio: one-row decode 23.4 -> 17.7 ms GPU a token with n = 200000)
-    const int heat = getenv("NC_HEAT") ? atoi(getenv("NC_HEAT")) : 0;
+    const int heat = getenv("NC_HEAT") ? atoi(getenv("NC_HEAT")) : 200000;  // default on (18 Dec: +26% one-row decode, +4.5% tok/J)
     std::atomic<double> heat_last{0.0};  // the last round's time: heat while a round ran in the last 50 ms
     if (heat > 0) {
       id<MTLCommandQueue> q2 = [g.dev newCommandQueue];

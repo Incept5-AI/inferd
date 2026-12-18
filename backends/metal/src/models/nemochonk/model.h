@@ -617,10 +617,10 @@ struct Model {
     if (Tg * K < R)
       gqmv(e, eh, Fe, BufRef(iota, (size_t)Rg * 4), BufRef(idx, (size_t)Rg * 4), y.e2w, y.e2s, BufRef(ye, (size_t)Rg * Lat * 2), R - Rg, Lat, Fe);
   }
-  // Steps of >= NC_SORT_MIN rows (default 33: prefill chunks, large batches): the pairs sorted by expert and MLX's
+  // Steps of >= NC_SORT_MIN rows (default 17: prefill chunks, decode batches of 17+): the pairs sorted by expert and MLX's
   // NAX gather_qmm over the checkpoint's MXFP4 experts (each expert's weights read once per tile of its rows; tensor
   // units). D16: the same f32-accumulated products in another order than the per-pair GEMV (KL-gated, not same bits).
-  const int sort_min = getenv("NC_SORT_MIN") ? atoi(getenv("NC_SORT_MIN")) : 33;
+  const int sort_min = getenv("NC_SORT_MIN") ? atoi(getenv("NC_SORT_MIN")) : 17;  // 17: B=32 decode at 8k 400 -> 463 tok/s vs 33
   bool sorted_step = false;
   const bool sort_nax = !getenv("NC_SORT_NAX") || atoi(getenv("NC_SORT_NAX")) != 0;
   void gather_mm(Enc& e, BufRef A, id<MTLBuffer> w, id<MTLBuffer> s, id<MTLBuffer> C, int R, int N, int K) {
