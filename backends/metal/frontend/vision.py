@@ -957,6 +957,9 @@ class NemoChonkVision:
         # f32 by default: the tower's residual activations reach ~3e5 and its bf16 linears then drift (adapter cosine vs the
         # f32 reference 0.988 bf16 / 0.9995 f32 on an unresized photo; 3.5 vs 6.7 GiB MLX peak). NC_VISION_BF16=1: bf16.
         self.dt = mx.bfloat16 if os.environ.get("NC_VISION_BF16") == "1" else mx.float32
+        # NC_VISION_F32_LAYERS="i,j,..." (with NC_VISION_BF16=1): these transformer layers keep f32 weights / matmuls
+        f32l = os.environ.get("NC_VISION_F32_LAYERS", "")
+        self.f32_layers = {int(x) for x in f32l.split(",") if x.strip() != ""}
         bf = lambda k: w[k].astype(self.dt)
         cw = bf("vision_encoder.patch_conv.weight")  # [D, 3, p, p]
         self.w_patch = cw.reshape(cw.shape[0], -1)
@@ -964,12 +967,14 @@ class NemoChonkVision:
         self.layers = []
         for i in range(self.nl):
             L = f"vision_encoder.transformer.layers.{i}."
+            ld = mx.float32 if i in self.f32_layers else self.dt
+            lw = lambda k: w[k].astype(ld)
             self.layers.append(dict(
-                an=bf(L + "attention_norm.weight"), fn=bf(L + "ffn_norm.weight"),
-                qkv=mx.concatenate([bf(L + "attention.wq.weight"), bf(L + "attention.wk.weight"), bf(L + "attention.wv.weight")]),
-                wo=bf(L + "attention.wo.weight"),
-                w13=mx.concatenate([bf(L + "feed_forward.w1.weight"), bf(L + "feed_forward.w3.weight")]),
-                w2=bf(L + "feed_forward.w2.weight")))
+                dt=ld, an=lw(L + "attention_norm.weight"), fn=lw(L + "ffn_norm.weight"),
+                qkv=mx.concatenate([lw(L + "attention.wq.weight"), lw(L + "attention.wk.weight"), lw(L + "attention.wv.weight")]),
+                wo=lw(L + "attention.wo.weight"),
+                w13=mx.concatenate([lw(L + "feed_forward.w1.weight"), lw(L + "feed_forward.w3.weight")]),
+                w2=lw(L + "feed_forward.w2.weight")))
         self.pre_norm = bf("pre_mm_projector_norm.weight")
         self.merge_w = bf("patch_merger.merging_layer.weight")
         self.w_in, self.w_out = bf("vision_language_adapter.w_in.weight"), bf("vision_language_adapter.w_out.weight")
@@ -1029,24 +1034,28 @@ class NemoChonkVision:
         cos, sin = mx.array(np.cos(ang))[:, None, :], mx.array(np.sin(ang))[:, None, :]
         N = h.shape[0]
 
-        def rope(t):  # [N, H, hd], interleaved pairs, rotated in f32 (vLLM's complex path)
+        def rope(t, dt):  # [N, H, hd], interleaved pairs, rotated in f32 (vLLM's complex path)
             t = t.astype(mx.float32).reshape(N, H, hd // 2, 2)
             re, im = t[..., 0], t[..., 1]
-            return mx.stack([re * cos - im * sin, re * sin + im * cos], -1).reshape(N, H, hd).astype(self.dt)
+            return mx.stack([re * cos - im * sin, re * sin + im * cos], -1).reshape(N, H, hd).astype(dt)
 
+        self.layer_max = []
         for L in self.layers:
-            n = mx.fast.rms_norm(h, f32(L["an"]), 1e-5).astype(self.dt)
+            dt = L["dt"]
+            n = mx.fast.rms_norm(h, f32(L["an"]), 1e-5).astype(dt)
             qkv = n @ L["qkv"].T
             q, k, v = (qkv[:, i * D:(i + 1) * D].reshape(N, H, hd) for i in range(3))
-            q, k = rope(q), rope(k)
+            q, k = rope(q, dt), rope(k, dt)
             q, k, v = (t.transpose(1, 0, 2)[None] for t in (q, k, v))
             o = mx.fast.scaled_dot_product_attention(q, k, v, scale=hd ** -0.5)
             h = h + (o[0].transpose(1, 0, 2).reshape(N, D) @ L["wo"].T).astype(mx.float32)
-            n = mx.fast.rms_norm(h, f32(L["fn"]), 1e-5).astype(self.dt)
+            n = mx.fast.rms_norm(h, f32(L["fn"]), 1e-5).astype(dt)
             gu = n @ L["w13"].T
             g, u = gu[:, :L["w2"].shape[1]], gu[:, L["w2"].shape[1]:]
             h = h + ((nn_silu(g) * u) @ L["w2"].T).astype(mx.float32)
             mx.eval(h)
+            if os.environ.get("NC_VISION_STATS") == "1":
+                self.layer_max.append(float(mx.abs(h).max()))
         self.taps["enc_out"] = h
         h = mx.fast.rms_norm(h, f32(self.pre_norm), 1e-5).astype(self.dt)
         m = self.m

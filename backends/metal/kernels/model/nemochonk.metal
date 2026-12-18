@@ -202,8 +202,8 @@ kernel void nc_gdp_scan(device const float* CV [[buffer(0)]], device const float
     o += simd_shuffle_xor(o, 1);
     o += simd_shuffle_xor(o, 2);
     if (c == 0) O[((size_t)t * H + h) * dv + i] = o;
-    if (a.tape && tg.y == 0) {
-      device float* tp = tape + ((((size_t)(t - r0) * H + h) * dv + i) * dk + c * 32);
+    if (a.tape) {  // every row of the step (its global row index)
+      device float* tp = tape + ((((size_t)t * H + h) * dv + i) * dk + c * 32);
       for (int j = 0; j < 32; j++) tp[j] = S[j];
     }
   }
@@ -224,41 +224,63 @@ kernel void nc_gdp_out(device const float* O [[buffer(0)]], device const bfloat*
 }
 
 // ---- attention: store the step's K / V rows into the layer's cache [pos][Dh] bf16
-kernel void nc_kv_store(device const bfloat* X [[buffer(0)]], device bfloat* kc [[buffer(1)]],
-                        device bfloat* vc [[buffer(2)]], constant NcKv& a [[buffer(3)]], device const int4* rt [[buffer(4)]],
-                        uint2 id [[thread_position_in_grid]]) {
-  const int d = id.x, t = id.y;
-  if (d >= a.Dh || t >= a.T) return;
+// Q8 (KV8, `fast`): int8 K / V with one f32 scale per (slot, position) each (absmax / 127; 1 KV head). grid T x Dh (256)
+template <int Q8>
+kernel void nc_kv_store(device const bfloat* X [[buffer(0)]], device void* kc [[buffer(1)]],
+                        device void* vc [[buffer(2)]], constant NcKv& a [[buffer(3)]], device const int4* rt [[buffer(4)]],
+                        device float* ks [[buffer(5)]], device float* vs [[buffer(6)]],
+                        uint t [[threadgroup_position_in_grid]], uint d [[thread_index_in_threadgroup]],
+                        uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
   const size_t row = (size_t)rt[t].x * a.ctx + rt[t].y;
-  kc[row * a.Dh + d] = X[(size_t)t * a.ld + a.koff + d];
-  vc[row * a.Dh + d] = X[(size_t)t * a.ld + a.voff + d];
+  const bfloat k = X[(size_t)t * a.ld + a.koff + d], v = X[(size_t)t * a.ld + a.voff + d];
+  if (!Q8) {
+    ((device bfloat*)kc)[row * a.Dh + d] = k;
+    ((device bfloat*)vc)[row * a.Dh + d] = v;
+    return;
+  }
+  threadgroup float rk[8], rv[8];
+  const float mk = simd_max(fabs(float(k))), mv = simd_max(fabs(float(v)));
+  if (lane == 0) { rk[sg] = mk; rv[sg] = mv; }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float ak = 0, av = 0;
+  for (int i = 0; i < 8; i++) { ak = max(ak, rk[i]); av = max(av, rv[i]); }
+  const float sk = ak > 0 ? ak / 127.f : 1.f, sv = av > 0 ? av / 127.f : 1.f;
+  ((device char*)kc)[row * a.Dh + d] = char(rint(float(k) / sk));
+  ((device char*)vc)[row * a.Dh + d] = char(rint(float(v) / sv));
+  if (d == 0) { ks[row] = sk; vs[row] = sv; }
+}
+template [[host_name("nc_kv_store")]] kernel void nc_kv_store<0>(device const bfloat*, device void*, device void*, constant NcKv&, device const int4*, device float*, device float*, uint, uint, uint, uint);
+template [[host_name("nc_kv_store_q8")]] kernel void nc_kv_store<1>(device const bfloat*, device void*, device void*, constant NcKv&, device const int4*, device float*, device float*, uint, uint, uint, uint);
+// KV element loads (bf16 or int8 x the position's scale)
+template <int Q8> inline float kvld(device const void* base, size_t i, device const float* sc, size_t row) {
+  if (Q8) return float(((device const char*)base)[i]) * sc[row];
+  return float(((device const bfloat*)base)[i]);
 }
 // dense causal MQA (1 KV head, Dh = 256, NoPE), one sequence. grid (T, H), 256 threads: 8 simdgroups split the keys,
 // a lane holds 8 dims; online softmax per simdgroup, combined in order.
-kernel void nc_attn(device const bfloat* Xq [[buffer(0)]], device const bfloat* kc0 [[buffer(1)]],
-                    device const bfloat* vc0 [[buffer(2)]], device bfloat* Y [[buffer(3)]], constant NcAttn& a [[buffer(4)]],
-                    device const int4* rt [[buffer(5)]],
+template <int Q8>
+kernel void nc_attn(device const bfloat* Xq [[buffer(0)]], device const void* kc0 [[buffer(1)]],
+                    device const void* vc0 [[buffer(2)]], device bfloat* Y [[buffer(3)]], constant NcAttn& a [[buffer(4)]],
+                    device const int4* rt [[buffer(5)]], device const float* ks0 [[buffer(6)]], device const float* vs0 [[buffer(7)]],
                     uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
                     uint sg [[simdgroup_index_in_threadgroup]]) {
   threadgroup float sm[8], sl[8], sacc[8][256];
   const int t = tg.x, h = tg.y, Dh = 256, d0 = lane * 8;
   const int n = rt[t].y + 1;  // keys 0 .. pos
-  device const bfloat* kc = kc0 + (size_t)rt[t].x * a.ctx * Dh;
-  device const bfloat* vc = vc0 + (size_t)rt[t].x * a.ctx * Dh;
+  const size_t base = (size_t)rt[t].x * a.ctx;  // the slot's first cache row
   float q[8];
   device const bfloat* qp = Xq + (size_t)t * a.ldq + h * Dh + d0;
   for (int j = 0; j < 8; j++) q[j] = float(qp[j]) * a.scale;
   float m = -INFINITY, l = 0, acc[8];
   for (int j = 0; j < 8; j++) acc[j] = 0;
   for (int k = sg; k < n; k += 8) {
-    device const bfloat* kp = kc + (size_t)k * Dh + d0;
+    const size_t kr = base + k;
     float s = 0;
-    for (int j = 0; j < 8; j++) s = fma(q[j], float(kp[j]), s);
+    for (int j = 0; j < 8; j++) s = fma(q[j], kvld<Q8>(kc0, kr * Dh + d0 + j, ks0, kr), s);
     s = simd_sum(s);
     const float mn = max(m, s), c = precise::exp(m - mn), p = precise::exp(s - mn);
     l = l * c + p;
-    device const bfloat* vp = vc + (size_t)k * Dh + d0;
-    for (int j = 0; j < 8; j++) acc[j] = fma(p, float(vp[j]), acc[j] * c);
+    for (int j = 0; j < 8; j++) acc[j] = fma(p, kvld<Q8>(vc0, kr * Dh + d0 + j, vs0, kr), acc[j] * c);
     m = mn;
   }
   if (lane == 0) { sm[sg] = m; sl[sg] = l; }
@@ -377,9 +399,11 @@ kernel void nc_layernorm(device const bfloat* X [[buffer(0)]], device const bflo
   for (int d = tid; d < a.D; d += 256) Y[(size_t)t * a.D + d] = bfloat((float(x[d]) - mean) * rs * float(w[d]) + float(b[d]));
 }
 // indexer keys: LayerNorm(128, weight + bias) of KW[t][0..127] -> ixk[pos0 + t][128] f32; grid T x 128
+// Q: 0 f32 keys, 1 bf16, 2 int8 + one f32 scale per (slot, position) (absmax / 127)
+template <int Q>
 kernel void nc_ix_k(device const bfloat* KW [[buffer(0)]], device const bfloat* w [[buffer(1)]],
-                    device const bfloat* b [[buffer(2)]], device float* K [[buffer(3)]], constant NcIx& a [[buffer(4)]],
-                    device const int4* rt [[buffer(5)]],
+                    device const bfloat* b [[buffer(2)]], device void* K [[buffer(3)]], constant NcIx& a [[buffer(4)]],
+                    device const int4* rt [[buffer(5)]], device float* KS [[buffer(6)]],
                     uint t [[threadgroup_position_in_grid]], uint d [[thread_index_in_threadgroup]],
                     uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
   threadgroup float red[4];
@@ -387,19 +411,36 @@ kernel void nc_ix_k(device const bfloat* KW [[buffer(0)]], device const bfloat* 
   const float mean = tg_sum<4>(x, red, lane, sg) / 128.f;
   const float c = x - mean;
   const float rs = precise::rsqrt(tg_sum<4>(c * c, red, lane, sg) / 128.f + 1e-6f);
-  K[((size_t)rt[t].x * a.ctx + rt[t].y) * 128 + d] = c * rs * float(w[d]) + float(b[d]);
+  const float y = c * rs * float(w[d]) + float(b[d]);
+  const size_t row = (size_t)rt[t].x * a.ctx + rt[t].y;
+  if (Q == 0) ((device float*)K)[row * 128 + d] = y;
+  else if (Q == 1) ((device bfloat*)K)[row * 128 + d] = bfloat(y);
+  else {
+    threadgroup float rm[4];
+    const float m = simd_max(fabs(y));
+    if (lane == 0) rm[sg] = m;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float am = max(max(rm[0], rm[1]), max(rm[2], rm[3]));
+    const float sc = am > 0 ? am / 127.f : 1.f;
+    ((device char*)K)[row * 128 + d] = char(rint(y / sc));
+    if (d == 0) KS[row] = sc;
+  }
 }
 // scores[t][s] = sum_h wscale KW[t][128 + h] relu(q_h . k_s), s < pos0 + t + 1; grid (ceil(n_max / 8), T) x 256:
 // one simdgroup per key, a lane holds 4 dims of each head
+template <int QK>
 kernel void nc_ix_score(device const bfloat* Q [[buffer(0)]], device const bfloat* KW [[buffer(1)]],
-                        device const float* K [[buffer(2)]], device float* Sc [[buffer(3)]], constant NcIx& a [[buffer(4)]],
-                        device const int4* rt [[buffer(5)]],
+                        device const void* K [[buffer(2)]], device float* Sc [[buffer(3)]], constant NcIx& a [[buffer(4)]],
+                        device const int4* rt [[buffer(5)]], device const float* KS [[buffer(6)]],
                         uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
                         uint sg [[simdgroup_index_in_threadgroup]]) {
   const int t = tg.y, s = tg.x * 8 + sg, n = rt[t].y + 1;
   if (s >= n) return;
-  device const float* k = K + ((size_t)rt[t].x * a.ctx + s) * 128 + lane * 4;
-  const float4 kv = float4(k[0], k[1], k[2], k[3]);
+  const size_t kr = (size_t)rt[t].x * a.ctx + s;
+  float4 kv;
+  if (QK == 0) { device const float* k = (device const float*)K + kr * 128 + lane * 4; kv = float4(k[0], k[1], k[2], k[3]); }
+  else if (QK == 1) { device const bfloat* k = (device const bfloat*)K + kr * 128 + lane * 4; kv = float4(float(k[0]), float(k[1]), float(k[2]), float(k[3])); }
+  else { device const char* k = (device const char*)K + kr * 128 + lane * 4; kv = float4(float(k[0]), float(k[1]), float(k[2]), float(k[3])) * KS[kr]; }
   float score = 0;
   for (int h = 0; h < 4; h++) {
     device const bfloat* q = Q + (size_t)t * a.ldq + h * 128 + lane * 4;
@@ -462,16 +503,16 @@ kernel void nc_ix_topk(device const float* Sc [[buffer(0)]], device int* idx [[b
   if (tid == 0) cnt[t] = a.topk;
 }
 // sparse MQA over the selected keys (nc_attn's arithmetic over the key list); grid (T, H) x 256
-kernel void nc_attn_sel(device const bfloat* Xq [[buffer(0)]], device const bfloat* kc0 [[buffer(1)]],
-                        device const bfloat* vc0 [[buffer(2)]], device bfloat* Y [[buffer(3)]], constant NcAttn& a [[buffer(4)]],
+template <int Q8>
+kernel void nc_attn_sel(device const bfloat* Xq [[buffer(0)]], device const void* kc0 [[buffer(1)]],
+                        device const void* vc0 [[buffer(2)]], device bfloat* Y [[buffer(3)]], constant NcAttn& a [[buffer(4)]],
                         device const int* idx [[buffer(5)]], device const int* cnt [[buffer(6)]], constant int& topk [[buffer(7)]],
-                        device const int4* rt [[buffer(8)]],
+                        device const int4* rt [[buffer(8)]], device const float* ks0 [[buffer(9)]], device const float* vs0 [[buffer(10)]],
                         uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
                         uint sg [[simdgroup_index_in_threadgroup]]) {
   threadgroup float sm[8], sl[8], sacc[8][256];
   const int t = tg.x, h = tg.y, Dh = 256, d0 = lane * 8;
-  device const bfloat* kc = kc0 + (size_t)rt[t].x * a.ctx * Dh;
-  device const bfloat* vc = vc0 + (size_t)rt[t].x * a.ctx * Dh;
+  const size_t base = (size_t)rt[t].x * a.ctx;  // the slot's first cache row
   const int n = cnt[t];
   device const int* list = idx + (size_t)t * topk;
   float q[8];
@@ -481,14 +522,13 @@ kernel void nc_attn_sel(device const bfloat* Xq [[buffer(0)]], device const bflo
   for (int j = 0; j < 8; j++) acc[j] = 0;
   for (int i = sg; i < n; i += 8) {
     const int k = list[i];
-    device const bfloat* kp = kc + (size_t)k * Dh + d0;
+    const size_t kr = base + k;
     float s = 0;
-    for (int j = 0; j < 8; j++) s = fma(q[j], float(kp[j]), s);
+    for (int j = 0; j < 8; j++) s = fma(q[j], kvld<Q8>(kc0, kr * Dh + d0 + j, ks0, kr), s);
     s = simd_sum(s);
     const float mn = max(m, s), c = precise::exp(m - mn), p = precise::exp(s - mn);
     l = l * c + p;
-    device const bfloat* vp = vc + (size_t)k * Dh + d0;
-    for (int j = 0; j < 8; j++) acc[j] = fma(p, float(vp[j]), acc[j] * c);
+    for (int j = 0; j < 8; j++) acc[j] = fma(p, kvld<Q8>(vc0, kr * Dh + d0 + j, vs0, kr), acc[j] * c);
     m = mn;
   }
   if (lane == 0) { sm[sg] = m; sl[sg] = l; }
@@ -517,16 +557,17 @@ kernel void nc_gather_rows(device const bfloat* X [[buffer(0)]], device const in
 
 // ---- speculative verify (single sequence = the step's first): the conv tail after each row i of sequence 0,
 // tape_c [i][3][C], from the old state and the step's rows (run before nc_conv_state updates the state). grid (C, n)
+// every row t of the step: its sequence's conv tail after it, tp [t][3][C] (rt: slot, position, index in sequence)
 kernel void nc_conv_tape(device const bfloat* X [[buffer(0)]], device const float* st [[buffer(1)]],
-                         device float* tp [[buffer(2)]], constant NcConv& a [[buffer(3)]], device const int4* sq [[buffer(4)]],
+                         device float* tp [[buffer(2)]], constant NcConv& a [[buffer(3)]], device const int4* rt [[buffer(4)]],
                          uint2 id [[thread_position_in_grid]]) {
-  const int c = id.x, i = id.y;
-  const int4 q = sq[0];
-  if (c >= a.C || i >= q.y) return;
-  device const float* sts = st + (size_t)q.z * 3 * a.C;
+  const int c = id.x, t = id.y;
+  if (c >= a.C || t >= a.T) return;
+  const int i = rt[t].z, r0 = t - i;
+  device const float* sts = st + (size_t)rt[t].x * 3 * a.C;
   for (int j = 0; j < 3; j++) {
-    const int m = i + 1 + j;  // index into old state (3) ++ rows
-    tp[((size_t)i * 3 + j) * a.C + c] = m < 3 ? sts[m * a.C + c] : float(X[(size_t)(q.x + m - 3) * a.ld + c]);
+    const int m = i + 1 + j;  // index into old state (3) ++ the sequence's rows
+    tp[((size_t)t * 3 + j) * a.C + c] = m < 3 ? sts[m * a.C + c] : float(X[(size_t)(r0 + m - 3) * a.ld + c]);
   }
 }
 kernel void nc_copy_f(device const float* X [[buffer(0)]], device float* Y [[buffer(1)]], constant uint& n [[buffer(2)]],
@@ -566,4 +607,61 @@ kernel void nc_resid(device float* R [[buffer(0)]], device const bfloat* U0 [[bu
   float u = float(U0[i]);
   if (a.z > 1) u += float(U1[i]);
   R[i] = a.y ? R[i] + u : u;
+}
+
+template [[host_name("nc_attn")]] kernel void nc_attn<0>(device const bfloat*, device const void*, device const void*, device bfloat*, constant NcAttn&, device const int4*, device const float*, device const float*, uint2, uint, uint);
+template [[host_name("nc_attn_q8")]] kernel void nc_attn<1>(device const bfloat*, device const void*, device const void*, device bfloat*, constant NcAttn&, device const int4*, device const float*, device const float*, uint2, uint, uint);
+template [[host_name("nc_attn_sel")]] kernel void nc_attn_sel<0>(device const bfloat*, device const void*, device const void*, device bfloat*, constant NcAttn&, device const int*, device const int*, constant int&, device const int4*, device const float*, device const float*, uint2, uint, uint);
+template [[host_name("nc_attn_sel_q8")]] kernel void nc_attn_sel<1>(device const bfloat*, device const void*, device const void*, device bfloat*, constant NcAttn&, device const int*, device const int*, constant int&, device const int4*, device const float*, device const float*, uint2, uint, uint);
+
+#define NC_IXK(N, Q) template [[host_name(N)]] kernel void nc_ix_k<Q>(device const bfloat*, device const bfloat*, device const bfloat*, device void*, constant NcIx&, device const int4*, device float*, uint, uint, uint, uint);
+NC_IXK("nc_ix_k", 0) NC_IXK("nc_ix_k_b16", 1) NC_IXK("nc_ix_k_q8", 2)
+#define NC_IXS(N, Q) template [[host_name(N)]] kernel void nc_ix_score<Q>(device const bfloat*, device const bfloat*, device const void*, device float*, constant NcIx&, device const int4*, device const float*, uint2, uint, uint);
+NC_IXS("nc_ix_score", 0) NC_IXS("nc_ix_score_b16", 1) NC_IXS("nc_ix_score_q8", 2)
+
+// ---- fused write + reads (lane nemochonk, exact class): S[s] = S[s] k_s + w_s (U0 + U1), then Y1 = rmsnorm(sum_s a_s
+// S[s]) x w1 and (nread 2) Y2 likewise with b / w2. One threadgroup of 256 per row, d = tid + 256 i as nc_read.
+kernel void nc_wread(device float* S [[buffer(0)]], device const bfloat* U0 [[buffer(1)]], device const bfloat* U1 [[buffer(2)]],
+                     device const bfloat* W1 [[buffer(3)]], device bfloat* Y1 [[buffer(4)]], device const bfloat* W2 [[buffer(5)]],
+                     device bfloat* Y2 [[buffer(6)]], constant NcWR& a [[buffer(7)]],
+                     uint t [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                     uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float red[8];
+  float v1[24], v2[24];
+  float ss1 = 0, ss2 = 0;
+  device float* s0 = S + (size_t)t * 3 * a.D;
+  int n = 0;
+  for (int d = tid; d < a.D; d += 256, n++) {
+    float u = float(U0[(size_t)t * a.D + d]);
+    if (a.n_upd > 1) u += float(U1[(size_t)t * a.D + d]);
+    s0[d] = fma(a.w0, u, s0[d] * a.k0);
+    s0[a.D + d] = fma(a.w1, u, s0[a.D + d] * a.k1);
+    s0[2 * a.D + d] = fma(a.w2, u, s0[2 * a.D + d] * a.k2);
+    const float x = a.a0 * s0[d] + a.a1 * s0[a.D + d] + a.a2 * s0[2 * a.D + d];
+    v1[n] = x;
+    ss1 = fma(x, x, ss1);
+    if (a.nread > 1) {
+      const float y = a.b0 * s0[d] + a.b1 * s0[a.D + d] + a.b2 * s0[2 * a.D + d];
+      v2[n] = y;
+      ss2 = fma(y, y, ss2);
+    }
+  }
+  const float rs1 = precise::rsqrt(tg_sum<8>(ss1, red, lane, sg) / a.D + a.eps);
+  float rs2 = 0;
+  if (a.nread > 1) rs2 = precise::rsqrt(tg_sum<8>(ss2, red, lane, sg) / a.D + a.eps);
+  n = 0;
+  for (int d = tid; d < a.D; d += 256, n++) {
+    Y1[(size_t)t * a.D + d] = bfloat(float(W1[d]) * (v1[n] * rs1));
+    if (a.nread > 1) Y2[(size_t)t * a.D + d] = bfloat(float(W2[d]) * (v2[n] * rs2));
+  }
+}
+// the ds_xqmv plan of ONE row (its K experts are distinct: K groups of one pair), without ds_xplan_par's
+// threadgroup pass; per pair the expert GEMV arithmetic does not depend on the plan. grid 1 x K
+kernel void nc_plan1(device const int* idx [[buffer(0)]], device int* plan [[buffer(1)]], constant int& K [[buffer(2)]],
+                     uint g [[thread_position_in_grid]]) {
+  if ((int)g >= K) return;
+  if (g == 0) plan[0] = K;
+  plan[1 + 2 * g] = idx[g];
+  plan[2 + 2 * g] = 1;
+  plan[1 + 2 * K + 8 * g] = g;  // maxg = K, group stride 8 (XMR)
 }
