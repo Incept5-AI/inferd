@@ -106,9 +106,9 @@ document packs with images.**
   GB or more: `./install.sh --model nemochonk`, then `run.sh start --model nemochonk`; on a DGX Spark: `MODEL=nc
   engine/run.sh`. Many-position KL against llama.cpp's reference 0.0007, the bf16 noise floor. Speed, exact,
   `bench/quick64.py` 4k (3 rounds; 1,024-token replies on the Mac, 512 on the Spark), thinking off (our empty-`[THINK]`
-  mode), mean of 2 runs, on a build of the 0.8.0 line (development build 3c8651a on the Mac, 55603d0 on the Spark): Mac Studio
-  M5 Ultra 512 GB 81 tok/s at 1 agent (with its MTP drafter, the default), 357 at 32 and 587 at 128 agents; DGX Spark 139
-  and 231 at 32 and 128. More in
+  mode), mean of 2 runs: Mac Studio M5 Ultra 512 GB, release 0.8.0, 83 tok/s at 1 agent (with its MTP drafter, the
+  default), 351 at 32 and 582 at 128 agents; DGX Spark, a build of the 0.8.0 line (development build 55603d0), 139 and
+  231 at 32 and 128. More in
   [NemoChonk-Nano on inferd](#nemochonk-nano-on-inferd) below.
 - **Tested, NemoChonk-Flash-422B-A24B** (`mistralai/NemoChonk-Flash-422B-A24B-Preview`, Mistral's larger model):
   the same NemoChonk engine runs it on a Mac Studio with 512 GB, and its output matches an independent fp32
@@ -158,29 +158,31 @@ the default start on both platforms, one or several per request and several requ
 byte-identical to plain decoding (12 of 12 checks on each platform). It is on by default; the figures below for one to
 four agents are with it.
 
-The figures below were measured on **builds of the 0.8.0 line** (development builds 3c8651a on the Mac and 55603d0 on
-the DGX Spark, the same model code as the release), exact preset, thinking off in our own empty-`[THINK]` mode
-(the reply opens with an empty `[THINK][/THINK]`; it is not a Mistral setting, whose lowest is effort `low`).
+The figures below are exact preset, thinking off in our own empty-`[THINK]` mode (the reply opens with an empty
+`[THINK][/THINK]`; it is not a Mistral setting, whose lowest is effort `low`). Each row names its build: **release
+0.8.0** (the published tarball) or **a build of the 0.8.0 line** (development builds 3c8651a on the Mac and 55603d0 on
+the DGX Spark, the same model code as the release).
 
 **One user** (`backends/metal/gate/ctxbench.py`, unique prompts, 512 tokens greedy, 2 runs per cell, with the MTP drafter
 (the default); ranges span the runs):
 
-| machine | context | prefill tok/s | decode tok/s, prose / code |
-|---|---|--:|--:|
-| Mac Studio M5 Ultra 512 GB | 8k | 2,706 | 64-65 / 74-75 |
-| Mac Studio M5 Ultra 512 GB | 32k | 2,525 | 62-65 / 73-74 |
-| Mac Studio M5 Ultra 512 GB | 128k | 1,938 | 54-55 / 62-64 |
-| DGX Spark | 8k | 1,061-1,066 | 21-22 / 25-26 |
-| DGX Spark | 32k | 965-967 | 22 / 25 |
-| DGX Spark | 128k | 503-504 | 20 / 24 |
+| machine | build | context | prefill tok/s | decode tok/s, prose / code |
+|---|---|---|--:|--:|
+| Mac Studio M5 Ultra 512 GB | release 0.8.0 | 8k | 2,639-2,642 | 64 / 76 |
+| Mac Studio M5 Ultra 512 GB | 0.8.0 line | 32k | 2,525 | 62-65 / 73-74 |
+| Mac Studio M5 Ultra 512 GB | 0.8.0 line | 128k | 1,938 | 54-55 / 62-64 |
+| DGX Spark | 0.8.0 line | 8k | 1,061-1,066 | 21-22 / 25-26 |
+| DGX Spark | 0.8.0 line | 32k | 965-967 | 22 / 25 |
+| DGX Spark | 0.8.0 line | 128k | 503-504 | 20 / 24 |
 
 **Many agents** (`bench/quick64.py`, 4k context per agent, 3 rounds, every answer checked and right, mean of 2 runs,
 total tok/s; 1,024-token replies on the Mac, 512 on the Spark; the drafter runs for up to 4 requests by default):
 
-| agents | 1 | 2 | 4 | 8 | 16 | 32 | 64 | 128 |
+| machine, build | 1 | 2 | 4 | 8 | 16 | 32 | 64 | 128 |
 |---|--:|--:|--:|--:|--:|--:|--:|--:|
-| Mac Studio M5 Ultra 512 GB | 81 | 141 | 195 | 223 | 260 | 357 | 482 | 587 (2.7 tok/J) |
-| DGX Spark | | | | 76 | 97 | 139 | 188 | 231 (2.0 tok/J) |
+| Mac Studio M5 Ultra 512 GB, release 0.8.0 | 83 | | | | | 351 | | 582 (2.6 tok/J) |
+| Mac Studio M5 Ultra 512 GB, 0.8.0 line | 81 | 141 | 195 | 223 | 260 | 357 | 482 | 587 (2.7 tok/J) |
+| DGX Spark, 0.8.0 line | | | | 76 | 97 | 139 | 188 | 231 (2.0 tok/J) |
 
 The DGX Spark's 1-4 agent points were measured without the drafter and are left out here; its one-user figures above
 are with it.
