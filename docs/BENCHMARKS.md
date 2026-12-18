@@ -1,11 +1,13 @@
 # Benchmarks
 
 inferd is built for many agents with long contexts on one machine. This page covers the released builds from 0.5.1 to
-0.7.8, measured between 29 November and 16 December 2026: it leads with the latest release, then gives a few cells per
-earlier release, long contexts, output quality and fidelity, and a short overview of the other engines we measured.
-Every figure here is a row in the CSV files under [data/](data/), which hold every run we kept from those releases
-(about 800 agent runs, 190 single-stream cells, 150 quality arms with per-item results, 90 KL measurements). The
-0.5.0 page (measured 30 October to 29 November) and everything older are in [RESULTS.md](RESULTS.md).
+0.8.0, measured between 29 November and 18 December 2026, plus labelled development builds of the 0.8.0 line (the
+NemoChonk models and the Basalt reader were measured while their support was written; both ship in 0.8.0). It leads
+with 0.8.0, then 0.7.8, a few cells per earlier release, long contexts, output quality and fidelity, and a short
+overview of the other engines we measured. Every figure here is a row in the CSV files under [data/](data/), which hold
+every run we kept (about 1,000 agent runs, 360 single-stream cells, 150 quality arms with per-item results, 210 KL
+measurements, plus capacity, image and functional checks). The 0.5.0 page (measured 30 October to 29 November) and
+everything older are in [RESULTS.md](RESULTS.md).
 
 ## How we measure
 
@@ -17,6 +19,8 @@ Every figure here is a row in the CSV files under [data/](data/), which hold eve
   server per machine for a whole ladder of agent counts, each level extending the previous one through the prefix cache.
 - **Follow-up turns (`conc.py --mode followup`):** N agents each hold a conversation and send their next turn at once;
   aggregate tok/s. Used for the 0.5.1 Studio and 0.6.0 Spark rows.
+- **Capacity:** the most sessions of a given context a server starts with and serves (or, where marked, the engine's
+  own allocation probe).
 - **Single stream (`backends/metal/gate/ctxbench.py`):** one stream, cold prefill and decode, prose and code, with
   prompts that no earlier request has cached.
 - **Long context (needles):** one shared history of 128k to 1M tokens with hidden facts, then N users ask about it and
@@ -40,7 +44,77 @@ Every figure here is a row in the CSV files under [data/](data/), which hold eve
 This page and [data/](data/) hold our own measurements of inferd. Other engines get the short overview in section 7;
 the detailed same-session tables of earlier releases are kept, unchanged, in [RESULTS.md](RESULTS.md).
 
-## 1. Latest release: 0.7.8 (16 December)
+## 0. Release 0.8.0 (18 December) and the 0.8.0 line
+
+0.8.0 adds NemoChonk-Nano 95B-A7B (`mistralai/NemoChonk-Nano-95B-A7B-Preview`, its official 4-bit release) on the Mac
+and the DGX Spark, and reads Basalt NVFP4 packs on the Mac. The figures below were measured on **development builds of
+the 0.8.0 line** while that support was written; each row in [data/](data/) names the build's commit. They show what
+those builds did, not a re-measurement of the 0.8.0 tarball. For NemoChonk, "thinking off" is inferd's empty-THINK
+mode (thinking switched off as effort low with an empty `[THINK][/THINK]` block pre-filled), our mode rather than one
+the model's authors define. NemoChonk has one numeric path: `fast` computes what `exact` does.
+
+**NemoChonk-Nano, one Mac Studio M5 Ultra 512 GB** (build 3c8651a), `quick64.py`, 3 rounds x 512 tokens, no drafter,
+two runs per cell, every answer correct, 0 errors ([data/speed/agents.csv](data/speed/agents.csv)):
+
+| Agents | 4k context | 16k context |
+|---:|---:|---:|
+| 1 | 49.7 / 50.1 | 50.5 / 50.7 |
+| 8 | 217.8 / 227.7 | 199.6 / 190.3 |
+| 32 | 355.5 / 358.2 | 348.5 / 349.3 |
+| 64 | 481.8 / 482.1 | 432.7 / 438.8 |
+| 128 | 585.7 / 588.1 (2.71 / 2.75 tokens per joule, about 216 W) | – |
+
+With the checkpoint's MTP head drafting one token (depth 1): 79.9 / 81.2 tok/s for one agent at 4k, 193.9 / 195.0 for
+four. One stream (`ctxbench`, 512 tokens out, two reps): decode 52.1 / 51.1 tok/s on prose at 8k and 45.1 / 45.1 at
+128k; with MTP, code 73.5 / 74.9 at 8k and 63.7 / 62.4 at 128k; prefill 2,840-2,851 tok/s at 8k and 2,078-2,080 at
+128k ([data/speed/single_stream.csv](data/speed/single_stream.csv)).
+
+**How many sessions fit** ([data/speed/capacity.csv](data/speed/capacity.csv)): on a Mac Studio M5 Ultra 256 GB, real
+starts that served a request held 751 sessions of 16k, 404 of 32k, 107 of 128k or one of 1M tokens at defaults
+(1,487 / 861 / 244 with the opt-in 8-bit KV and int8 indexer keys, which are not a preset). On the 512 GB Studio,
+allocation probes fit every size tested up to 64 x 32k, 8 x 128k and 1 x 1M with or without the MTP head.
+
+**NemoChonk-Nano, one DGX Spark** (build 55603d0), `quick64.py`, no drafter, two runs per cell, every answer correct:
+19.0 / 19.0 tok/s for one agent at 4k, 189.7 / 185.6 at 64 x 4k, 232.2 / 230.3 at 128 x 4k, 176.9 at 64 x 16k (one
+run). Served A/B of the tensor-core expert path in decode steps (the default, `NC_MOE_MMA_DECODE_MIN=160`, against `=0`;
+two pairs, same box): 188.3 / 188.0 against 138.8 / 139.0 tok/s at 64 x 4k, 136.7 / 140.0 against 118.0 / 119.3 at 32 x 4k, level at 16.
+One stream on an earlier build of the line (its commit is inferred from the record, see the data): decode 18.78 / 18.71
+tok/s on prose at 8k, 26.27 / 25.29 on code with MTP.
+
+**Quality and fidelity.** The 120-test with thinking off scored **78.0 / 120** (exact, three builds of the line; 67.0 at
+the 32k first pass before its capped items were re-run at 64k and 128k; per-item results in
+[data/quality/items.csv](data/quality/items.csv), arm `QN01`). The low and max effort arms are not complete and not
+published. KL of the Mac engine against an independent fp32 torch reference on the same weights: 0.00081 and 0.00048
+(two panels, full vocabulary); the Spark engine against llama.cpp's logits for the same checkpoint: 0.00057 over 1,900
+positions, and against the Mac engine 0.00070. The fast-option gate tables (8-bit KV, int8 indexer keys and others,
+with each option's verdict) are in [data/fidelity/kl.csv](data/fidelity/kl.csv). Images: the vision tower matches the
+reference within cosine 0.975-1.000 per image, and the served image checks pass except two of eight colours in one
+eight-colour request (orange read as yellow, purple as maroon) on the Mac and one of eight on the Spark
+([data/quality/vision.csv](data/quality/vision.csv)).
+
+**NemoChonk-Flash 422B-A24B: preview, still in testing** (`mistralai/NemoChonk-Flash-422B-A24B-Preview`, Mac Studio M5
+Ultra 512 GB, build 6a8e95a). KL against the torch reference 0.00091-0.00141 on three panels; one stream decodes at
+12.8-15.1 tok/s (2k to 128k) and prefills 968 tok/s at 2k and 687 at 128k. These are early figures for a model whose support is
+not finished.
+
+**Basalt NVFP4 Qwen4-35B-A3B on the Mac** (`jesdga/Qwen4-35B-A3B-Basalt`, builds cf32a6d / 6b72547 / bfa36a5 of the line;
+the reader ships in 0.8.0): KL against Qwen4-35B-A3B bf16 0.0268-0.0269 on the decode path (top-64 estimator, 8,188
+positions; the Unsloth UD-IQ4_XS file on the same panel: 0.0270). Function suite 7/7 and image checks 3/3 on the M6,
+M5 Pro and Studio. `quick64.py` at 4k on a Mac mini M5 Pro 64 GB: one agent 136.2 / 148.7 tok/s (exact), 64 agents
+580.7 (exact) and 608.2 (fast), every answer correct; the same-session UD-IQ4_XS baseline ran 507.5 (exact) and 868.4
+(fast) at 64 agents ([data/speed/agents.csv](data/speed/agents.csv), [data/quality/functional.csv](data/quality/functional.csv)).
+
+**Also measured on release builds since the last update:**
+- **0.7.8, Qwen4-35B-A3B NVFP4 on one DGX Spark:** RadixArk's checkpoint with Qwen's 7 December MTP head, fast,
+  64 x 4k: 1,132.3 / 1,191.8 / 1,194.9 / 1,134.1 tok/s (4 runs; NVIDIA's checkpoint in the same session 1,075.9 /
+  1,053.7); one agent at 4k 114.8-119.3 (NVIDIA's 94.2-95.2). Its KL equals the earlier RadixArk revision's on every path
+  (the routed experts are unchanged).
+- **0.7.8, DeepSeek V4.1 Flash 1214 on a Mac Studio M5 Ultra 512 GB** with LazyLocalLLM's published method ("Finding
+  82"; 512-token replies, greedy code task): decode 85.1 / 79.0 / 74.9 tok/s and prefill 1,550.8 / 2,942.8 / 3,164.9
+  at 4k / 32k / 128k; 51.8 / 71.5 / 80.4 tok/s total for 1 / 4 / 8 users. A diagnostic arm with fixed drafting depth
+  (`DS_DSPARK_AUTO=0`, not a default) is in the data, labelled.
+
+## 1. Release 0.7.8 (16 December)
 
 **Qwen4-35B-A3B on one DGX Spark, NVIDIA's NVFP4 checkpoint** (`nvidia/Qwen4-35B-A3B-NVFP4`, MTP drafting by
 default), `quick64.py`, 3 rounds x 512 tokens, two fresh-server runs per cell (16 and 17 Dec), aggregate tok/s per run:
@@ -203,5 +277,12 @@ period:
   inferd 0.7.8's about 90; vLLM's n-gram table was offloaded to the CPU in that setup. (B): a different session.
 - **Lucebox's published 130-problem figures** (class C, their hardware and unpublished prompts): 117 of 130 on an R9700;
   inferd 0.7.5 on a Mac Studio M5 Ultra 512 GB scored 123-124 (Unsloth UD-Q4_K_XL, effort high, 4 at a time).
+
+- **llama.cpp** (pull request #35025, Metal) on NemoChonk-Nano, 4k `quick64.py` on the same Mac in the same session:
+  57.6 / 57.6 tok/s for one agent against inferd's 54.2, and 157.4 / 157.3 for four against 163.5 / 164.6 (an earlier
+  development build of the 0.8.0 line, no drafter).
+- **LazyLocalLLM's DeepSeek V4.1 Flash 1214 comparison** (class C, their chart, mixed sampled 4k decode): Ciru RCS,
+  SiOQ, TensorFold 1.4.2, mlx-serve and oMLX ran 61.6-86.1 tok/s; inferd 0.7.8 with their method on our Studio ran 46.9
+  at defaults (69.2 with the opt-in FP8 Engram tables), and prefilled fifth of six at every size.
 
 The detailed same-session competitor tables from 0.5.0 and earlier are in [RESULTS.md](RESULTS.md).

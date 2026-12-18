@@ -35,3 +35,24 @@ A score with request errors would have a short denominator and is not listed. Ca
 `arm_id`, `item_id`, `correct` (HLE-lite and bench130: 1 or 0; the 120 / 48-tests: 1, 0.5 or 0), `capped` (1 if the
 item hit the reply budget). For HLE-lite only the item id and whether it was right are published, never the question,
 options, answer key or the model's reply: HLE's authors ask that the questions stay out of training data.
+
+## vision.csv: image checks
+
+One row per check: `test` names it (a solid-colour image the model must name, several images in one request, many
+image requests at once, a restart, or a parity check of the vision tower's output against an independent reference
+implementation), `passed` / `total` where the check has a pass count, `reference` what the answer or output is
+compared with, `notes` the detail (cosine and maximum difference for parity checks).
+
+## functional.csv: functional checks
+
+One row per check run on a server started at defaults: the function suite (`func_suite.py`: model list, chat, system
+messages, tools, structured output, streaming, images), byte-identity of replies across runs or builds, and served-text
+equality against a reference build. `passed` / `total` counts the checks or runs.
+
+## NemoChonk-Nano on the 120-test
+
+Arm `QN01` (0.8.0 line) ran with thinking off, which for NemoChonk is inferd's empty-THINK mode (see the speed README).
+It ran across three development builds of the line, all in the exact preset (the first two byte-identical; the third
+reorders kernels within the exact class); `notes` say which tests ran on which build. Its capped items were re-run at
+larger budgets (64k, then 128k) and the row is the final score, with the 32k first pass in `notes`; the low and max effort
+arms were not complete and are not published.
