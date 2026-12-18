@@ -56,10 +56,16 @@ struct DsDepth {
   struct Note { size_t at; int n; int d[KM]; };
   std::vector<Note> pend;
   explicit DsDepth(int mode_ = 1, int kcap_ = 3) : mode(mode_), kcap(kcap_ > 0 ? kcap_ : 8) {}
+  int zr = 0;  // modes 2 / 3: rounds in a row picked at k = 0 (a k = 0 round drafts nothing, so acceptance stops being seen)
   void new_request() {
     if (mode < 2) return;
     for (int j = 0; j <= KM + 1; j++) cl[j] = 0;
     ctot = 0; pend.clear();
+    // 0.8.0 (item 25): k = 0 was absorbing. Acceptance is per request, so a request that started at k = 0 had nothing
+    // to re-price from, and every later request of the server start decoded at plain speed. A new request starts at
+    // the mode's first depth again when the last one ended at 0; a depth above 0 carries over as before.
+    if (cur == 0) cur = -1;
+    zr = 0;
   }
   // mode 2: drafts d[0..n) predict the output stream from index `at` on.
   void note(size_t at, const int* d, int n) {
@@ -161,8 +167,19 @@ struct DsDepth {
     }
     return c;
   }
+  // modes 2 / 3 (0.8.0, item 25): while the pick is 0, every 16th round drafts at the mode's first depth, as mode 1's
+  // zero_run does, so the full-depth acceptance keeps being measured and the pick can leave 0. Output is unchanged
+  // whatever k is.
   int choose2(int K) {
-    if (mode == 3) return choose3(K);
+    const int k = mode == 3 ? choose3(K) : choose2b(K);
+    if (k != 0) { zr = 0; return k; }
+    if (++zr < 16) return 0;
+    zr = 0;
+    const int Kc = std::min(K, kcap);
+    const int K3 = mode == 3 && nd > 0 ? std::min(Kc, nd) : Kc;
+    return std::min(mode == 3 ? kStart : 3, K3);
+  }
+  int choose2b(int K) {
     K = std::min(K, kcap);
     rounds++;
     if (cur < 0) cur = std::min(3, std::max(K, 1));
