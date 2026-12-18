@@ -401,7 +401,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `Q4_BLOCK_CAP` | bit-changing? | all | 8 | 8 | 8 | 8 | DFlash2 on Qwen4-35B-A3B: the most rows of a draft block (0.7.1 capped it at 8 for a verify bug found to be the PLE n-gram ids, q4-single 6 Dec) |
 | `NC_GROUP_MAX` | bit-changing? | all | 2 | 2 | 2 | 2 | NemoChonk (Mac): group decode rows' experts (ds_xqmv) only in steps of <= this many grouped rows; same bits. +6% one row, -5% at 4-32 agents |
 | `NC_SORT_NAX` | bit-changing? | all | 1 | 1 | 1 | 1 | NC_SORT_MIN path: 1 NAX gather_qmm, 0 MLX's simdgroup-matrix gather_qmm (slower) |
-| `NC_HEAT` | bit-changing? | all | 0 | 0 | 0 | 0 | nc_server / nc_test bench (Mac): a spinning kernel on a second queue while requests run (N iterations a dispatch), so the GPU clock stays up between light steps; same bits. 200000: one-row decode 23.4 -> 17.7 ms GPU/token |
+| `NC_HEAT` | bit-changing? | all | 200000 | 200000 | 200000 | 200000 | nc_server / nc_test bench (Mac): a spinning kernel on a second queue (N iterations a dispatch) while a request round ran in the last 50 ms, so the GPU clock stays up between light steps; same bits; 0 off. Default 200000 in nc_server (nc_test bench: opt-in). the 512 GB Mac Studio, one-row decode, wall plug, dec... |
 | `NC_MOE_MMA_MIN` | bit-changing? | all | 160 | 160 | 160 | 160 | NemoChonk (Spark): the fewest prefill-row expert pairs in a step that use NC_MOE_MMA |
 | `NC_ATTN_HG` | bit-changing? | all | 4 | 4 | 4 | 4 | NemoChonk (Spark): query heads per attention block; each K/V row is read once per group, bit-identical (1 = one head per block) |
 
