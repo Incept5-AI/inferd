@@ -548,6 +548,10 @@ class _Tower:
             v["last_error"] = self.error
         if self.state == "retrying" and self.next_at:
             v["next_attempt_in_s"] = max(0, round(self.next_at - time.time()))
+        if self.state == "ready" and hasattr(_vision, "gpu_gib"):  # a torch tower (vision_torch.py) reports its own
+            with contextlib.suppress(Exception):
+                v["gpu_gib"] = _vision.gpu_gib()
+            return v
         mx = sys.modules.get("mlx.core")  # the tower's MLX memory in this process (imported only with the tower)
         if mx is not None and self.state == "ready":
             with contextlib.suppress(Exception):
@@ -574,7 +578,10 @@ class _Tower:
             try:  # per model_type (vision.py): ValueError (400) when the family has no adapter
                 from vision import load_vision
             except ImportError as e:  # MLX / mlx_vlm missing from this environment
-                raise ValueError(f"image and audio input are unavailable here ({str(e)[:120]})") from None
+                try:  # no MLX (a DGX Spark, the vLLM image): the torch towers (vision_torch.py; lane nc-spark)
+                    from vision_torch import load_vision
+                except ImportError:
+                    raise ValueError(f"image and audio input are unavailable here ({str(e)[:120]})") from None
             _vision = load_vision(args.model, encode=encode_cached)
         except ValueError as e:
             self.state, self.error = "unsupported", str(e)[:300]
