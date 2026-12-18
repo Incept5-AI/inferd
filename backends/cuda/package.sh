@@ -44,10 +44,10 @@ for b in $SERVERS $TOOLS; do
 done
 cp -p engine/run.sh engine/stop.sh engine/run_ep1.sh engine/run_ds1.sh engine/run_emb.sh engine/stop_emb.sh engine/ds_meta_ensure.sh engine/ds_defaults.sh engine/run_nc.sh $D/engine/
 # NemoChonk (MODEL=nc, run_nc.sh): the shared front end, one source with the Mac (serve.py + its modules, profiles/,
-# templates/, vision_torch.py; vision.py imports MLX and is not used on a Spark) and tools/nc_hfview.py, as engine/frontend_nc/
+# templates/, vision_torch.py, and vision.py as the text vision_torch.py copies its preprocessing from) and tools/nc_hfview.py, as engine/frontend_nc/
 F=../metal/frontend; [ -f $F/serve.py ] && [ -f $F/profiles/nemochonk.py ] && [ -f $F/vision_torch.py ] || die "$F: the shared front end is missing"
 mkdir -p $D/engine/frontend_nc
-(cd $F && find . -maxdepth 1 -name '*.py' ! -name 'test_*' ! -name 'vision.py' ! -name 'live_*' | cpio -pdm --quiet $D/engine/frontend_nc)
+(cd $F && find . -maxdepth 1 -name '*.py' ! -name 'test_*' ! -name 'live_*' | cpio -pdm --quiet $D/engine/frontend_nc)  # vision.py too (0.8.1): vision_torch.py reads its preprocessing from it as text; importing it fails without MLX, so serve.py falls back to vision_torch
 (cd $F && find profiles templates -type f \( -name '*.py' -o -name '*.jinja' \) -not -path '*/__pycache__/*' | cpio -pdm --quiet $D/engine/frontend_nc)
 cp -p ../metal/tools/nc_hfview.py $D/engine/frontend_nc/ || die "../metal/tools/nc_hfview.py missing"
 # DeepSeek's memory guard (docs/SPARK.md; production runs it beside both ranks): shipped since 0.7.7 (15 Dec, ds1214)
