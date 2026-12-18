@@ -108,7 +108,8 @@ document packs with images.**
   engine/run.sh`. Many-position KL against llama.cpp's reference 0.0007, the bf16 noise floor. Speed, exact,
   `bench/quick64.py` 4k (3 rounds; 1,024-token replies on the Mac, 512 on the Spark), thinking off (our empty-`[THINK]`
   mode), mean of 2 runs, on a build of the 0.8.0 line (development build 3c8651a on the Mac, 55603d0 on the Spark): Mac Studio
-  M5 Ultra 512 GB 50 tok/s at 1 agent (81 with MTP), 357 at 32 and 587 at 128 agents; DGX Spark 19, 139 and 231. More in
+  M5 Ultra 512 GB 81 tok/s at 1 agent (with its MTP drafter, the default), 357 at 32 and 587 at 128 agents; DGX Spark 139
+  and 231 at 32 and 128. More in
   [NemoChonk-Nano on inferd](#nemochonk-nano-on-inferd) below.
 - **Tested, NemoChonk-Flash-422B-A24B** (`mistralai/NemoChonk-Flash-422B-A24B-Preview`, Mistral's larger model):
   the same NemoChonk engine runs it on a Mac Studio with 512 GB, and its output matches an independent fp32
@@ -155,34 +156,35 @@ implementation its output matches to cosine 0.9995 or better on unresized images
 the default start on both platforms, one or several per request and several requests at once, and after a restart.
 
 **MTP drafting.** The checkpoint's MTP head drafts one token ahead for up to 4 requests at once; greedy replies are
-byte-identical to plain decoding (12 of 12 checks on each platform). It adds 21-60% to one user's decode, depending on
-the text and the context (below).
+byte-identical to plain decoding (12 of 12 checks on each platform). It is on by default; the figures below for one to
+four agents are with it.
 
 The figures below were measured on **builds of the 0.8.0 line** (development builds 3c8651a on the Mac and 55603d0 on
 the DGX Spark, the same model code as the release), exact preset, thinking off in our own empty-`[THINK]` mode
 (the reply opens with an empty `[THINK][/THINK]`; it is not a Mistral setting, whose lowest is effort `low`).
 
-**One user** (`backends/metal/gate/ctxbench.py`, unique prompts, 512 tokens greedy, 2 runs per cell, prose and code;
-ranges span the runs and both texts):
+**One user** (`backends/metal/gate/ctxbench.py`, unique prompts, 512 tokens greedy, 2 runs per cell, with the MTP drafter
+(the default); ranges span the runs):
 
-| machine | context | prefill tok/s | decode, no drafter | decode, MTP (prose / code) |
-|---|---|--:|--:|--:|
-| Mac Studio M5 Ultra 512 GB | 8k | 2,848 | 51-52 | 64-65 / 74-75 |
-| Mac Studio M5 Ultra 512 GB | 32k | 2,666 | 52-53 | 62-65 / 73-74 |
-| Mac Studio M5 Ultra 512 GB | 128k | 2,079 | 45 | 54-55 / 62-64 |
-| DGX Spark | 8k | 1,032-1,107 | 17.6-18.8 | 21-22 / 25-26 |
-| DGX Spark | 32k | 950-1,001 | 17.4-18.4 | 22 / 25 |
-| DGX Spark | 128k | 531-546 | 16.2-17.2 | 20 / 24 |
+| machine | context | prefill tok/s | decode tok/s, prose / code |
+|---|---|--:|--:|
+| Mac Studio M5 Ultra 512 GB | 8k | 2,706 | 64-65 / 74-75 |
+| Mac Studio M5 Ultra 512 GB | 32k | 2,525 | 62-65 / 73-74 |
+| Mac Studio M5 Ultra 512 GB | 128k | 1,938 | 54-55 / 62-64 |
+| DGX Spark | 8k | 1,061-1,066 | 21-22 / 25-26 |
+| DGX Spark | 32k | 965-967 | 22 / 25 |
+| DGX Spark | 128k | 503-504 | 20 / 24 |
 
 **Many agents** (`bench/quick64.py`, 4k context per agent, 3 rounds, every answer checked and right, mean of 2 runs,
-no drafter, total tok/s; 1,024-token replies on the Mac, 512 on the Spark):
+total tok/s; 1,024-token replies on the Mac, 512 on the Spark; the drafter runs for up to 4 requests by default):
 
 | agents | 1 | 2 | 4 | 8 | 16 | 32 | 64 | 128 |
 |---|--:|--:|--:|--:|--:|--:|--:|--:|
-| Mac Studio M5 Ultra 512 GB | 50 | 97 | 140 | 223 | 260 | 357 | 482 | 587 (2.7 tok/J) |
-| DGX Spark | 19 | 33 | 48 | 76 | 97 | 139 | 188 | 231 (2.1 tok/J) |
+| Mac Studio M5 Ultra 512 GB | 81 | 141 | 195 | 223 | 260 | 357 | 482 | 587 (2.7 tok/J) |
+| DGX Spark | | | | 76 | 97 | 139 | 188 | 231 (2.0 tok/J) |
 
-With MTP at one agent the Mac reaches 81 tok/s (+60%).
+The DGX Spark's 1-4 agent points were measured without the drafter and are left out here; its one-user figures above
+are with it.
 
 **Memory.** The exact preset keeps 12.0 KB of KV, indexer keys and state per token (13.6 KB with the MTP drafter),
 plus about 32 MB per agent. On a 256 GB Mac Studio (224 GiB for the GPU, room left for the vision tower) that is 751
