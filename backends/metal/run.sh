@@ -1,6 +1,6 @@
 #!/bin/zsh
 # Start, stop or inspect inferd + the OpenAI front end on one port.
-#   run.sh start --model 27b|27b-8bit|flash-next|inkling|<dir> [--draft <dir>|<name>|none] [--port 8300] [--agents N] [--context N]
+#   run.sh start --model 27b|27b-8bit|flash-next|inkling|nemochonk|<dir> [--draft <dir>|<name>|none] [--port 8300] [--agents N] [--context N]
 #                [--agent-context N] [--kv GiB] [--snapshots N] [--spill <dir>|off] [--exact] [--over-budget] [--dry-run]
 #                [--print-config]   load the model as this start would, print every knob as the engine resolved it
 #                               (with DRAFT_CHOICE / DRAFT_REASON: which drafter and why), exit; no front end
@@ -38,6 +38,15 @@
 #                               DeepSeek V4.1 Flash checkpoints (config model_type deepseek_v41) start
 #                               build/ds_server (Mac Studio class, 512 GB; --over-budget overrides); default
 #                               8 x 135168, --agents / --context override.
+#                               Mistral NemoChonk Nano 95B-A7B checkpoints (Mistral's consolidated format: params.json
+#                               with a hybrid_layer_pattern, no config.json; named model `nemochonk`) start
+#                               build/nc_server: agents x context sized to Metal's budget from nc_est (the allocation
+#                               fit of 0.8.0's capacity starts) with room for the front end's vision tower; default
+#                               64 x 65536 (256 GB+) or 16 x 65536, fewer agents (then shorter contexts) where that does
+#                               not fit; the checkpoint's MTP head drafts (depth 1) for starts of up to 4 agents (where it
+#                               was measured to pay; nc_server drafts for at most 4 decoding requests); --draft none or
+#                               MTP=0|1 overrides. The front end's tokenizer / template view (tools/nc_hfview.py) is
+#                               built once per checkpoint in INFERD_CACHE/nc. NemoChonk-Flash 422B is not part of 0.8.0.
 #                               Removed after v0.7.2 (refused with a pointer to that release): Hy4-flash, GLM-5.3-Flash, GLM-5.3
 #                               and the small Qwen3.5 dense builds (0.8B / 2B / 4B / 9B).
 #                               DeepSeek: Engram tables (tools/ds_engram_tables.py) and, for a checkpoint without a chat
@@ -271,6 +280,43 @@ metal_budget() {
   else
     REPLY=$(printf %.1f $(( RAM_GB < 48 ? 0.78 * RAM_GB : RAM_GB < 128 ? 0.81 * RAM_GB : RAM_GB - 32.0 )))
   fi
+}
+# NemoChonk Nano (build/nc_server, 0.8.0): nc_server allocates every slot's KV, indexer keys and GDP state at start,
+# so its allocation (GiB) is a function of agents N, context C and options only. Least-squares fit of 56 actual starts
+# (results/nemochonk-2026-12-17, the 512 GB Mac Studio; max error 0.05-0.14 GiB; confirmed by the 256 GB Mac Studio starts at the predicted
+# maxima, 751 x 16,384 -> 218.2 GiB): exact 54.14 + 11.434 x N C / 1e6 + 0.0311 N + 1.94 C / 1e6; MTP head
+# 56.05 + 12.930 N C / 1e6 + 0.0319 N + 1.73 C / 1e6; the KV8 + IXQ=2 opt-ins (NC_KV8=1 NC_IXQ=2) 54.13 + 4.885 N C
+# / 1e6 + 0.0303 N + 1.91 C / 1e6 (with MTP 56.05 + 5.575, 0.0306, 1.68). Plus 5.7 GiB for the front end's vision tower
+# at its largest image (1540 x 1540, bf16-stored weights) and a 0.5 GiB margin.
+nc_est() {  # N C MTP(0|1) -> estimated GiB in REPLY (the engine's allocation + the tower + the margin)
+  local -F f a b c
+  if [[ ${NC_KV8:-0} == 1 ]]; then
+    if (( $3 )); then f=56.05 a=5.575 b=0.0306 c=1.68; else f=54.13 a=4.885 b=0.0303 c=1.91; fi
+  else
+    if (( $3 )); then f=56.05 a=12.930 b=0.0319 c=1.73; else f=54.14 a=11.434 b=0.0311 c=1.94; fi
+  fi
+  REPLY=$(printf %.1f $(( f + a * $1 * $2 / 1e6 + b * $1 + c * $2 / 1e6 + 5.7 + 0.5 )))
+}
+nc_size() {  # -> RUNNING MAXCTX STEP NC_MTP NC_EST NC_BUDGET NC_FIT; agents / context the user set are never changed
+  [[ -n $o_agents ]] || RUNNING=$(( RAM_GB >= 256 ? 64 : 16 ))
+  [[ -n $o_ctx ]] || MAXCTX=65536
+  int_in agents "$RUNNING" 1 4096
+  int_in max_ctx "$MAXCTX" 2048 1048576
+  STEP=512 NC_FIT=0
+  metal_budget; NC_BUDGET=$REPLY
+  local -F bud=$REPLY
+  nc_mtp() {
+    if [[ ${o_draft:-} == none ]]; then NC_MTP=0
+    elif [[ -n ${MTP:-} ]]; then [[ $MTP == 0 ]] && NC_MTP=0 || NC_MTP=1
+    else (( RUNNING <= 4 )) && NC_MTP=1 || NC_MTP=0; fi
+  }
+  while true; do
+    nc_mtp; nc_est $RUNNING $MAXCTX $NC_MTP; NC_EST=$REPLY
+    (( NC_EST <= bud )) && { NC_FIT=1; return; }
+    if [[ -z $o_agents ]] && (( RUNNING > 1 )); then RUNNING=$(( RUNNING / 2 ))
+    elif [[ -z $o_ctx ]] && (( MAXCTX > 8192 )); then MAXCTX=$(( MAXCTX / 2 ))
+    else return; fi
+  done
 }
 # The allocation a start will make, in GiB (mem_est N S KV -> REPLY; mem_parts sets the pieces), from ckpt_mem's facts
 # and terms fitted to the engine's start-up "memory:" lines (results/runsize-2026-11-28; error <= ~1 GiB on the
@@ -866,6 +912,13 @@ elif [[ ${1:-} == start ]]; then
     if grep -q -E '"model_type": *"deepseek_v41' $MODEL/config.json; then BR=ds; fi
 
   fi
+  # NemoChonk (Mistral's consolidated format: params.json with a hybrid layer pattern and GDP mixers, no config.json)
+  if (( ! INK )) && [[ -z $BR && -n ${MODEL:-} && ! -f $MODEL/config.json && -f $MODEL/params.json ]] &&
+     grep -q '"hybrid_layer_pattern"' $MODEL/params.json && grep -q '"gdp"' $MODEL/params.json; then
+    grep -q -E '"dim": *3072[,}]' $MODEL/params.json ||
+      need "$MODEL is a NemoChonk checkpoint other than Nano 95B-A7B (params.json dim is not 3072): 0.8.0 serves NemoChonk Nano only"
+    BR=nc
+  fi
   if [[ -n $BR ]]; then
     o_spill=off DRAFT=
     case $BR in
@@ -878,6 +931,11 @@ elif [[ ${1:-} == start ]]; then
                export DS_DSPARK=${DS_DSPARK:-4} DS_DSPARK_SEQS=${DS_DSPARK_SEQS:-8}
                SIZING="$SIZING, DSpark drafts (DS_DSPARK=$DS_DSPARK for up to $DS_DSPARK_SEQS requests)"
              fi ;;
+      nc)    nc_size
+             BRNAME="NemoChonk Nano 95B-A7B" BRMIN=96
+             (( NC_FIT )) || [[ ${INFERD_OVER_BUDGET:-0} == 1 ]] ||
+               need "NemoChonk Nano $RUNNING x $MAXCTX needs about $NC_EST GiB (weights, KV, state, the vision tower) of this Mac's $NC_BUDGET GiB Metal budget: lower --agents or --context (--over-budget starts it anyway)"
+             SIZING="$SIZING, ${NC_EST} of $NC_BUDGET GiB estimated$( (( NC_MTP )) && print -r -- ', MTP head drafting (depth 1)')" ;;
     esac
     # EXL3 packs (Mia 1214: ~192 GiB resident, Engram from DS_ENGRAM_FP8 on disk) and DS_X3_EXPERTS (a pack's experts
     # beside the oQ4e's spine, ~196 GiB) fit a 256 GB Mac's 224 GiB GPU budget (ds-256, 15 Dec).
@@ -1020,7 +1078,7 @@ holders() {  # pids listening on the port or holding the socket (current or lega
 }
 ours() {  # pid: our front end or engine for this port (by command line), never anything else
   local cmd=$(ps -o command= -p $1)
-  [[ $cmd == *frontend/serve.py*--port\ ${PORT}(|\ *) || $cmd == *build/(inferd|ink_server)\ *\ ($SOCK|$LEGACY)(|\ *) ]]
+  [[ $cmd == *frontend/serve.py*--port\ ${PORT}(|\ *) || $cmd == *build/(inferd|ink_server|nc_server)\ *\ ($SOCK|$LEGACY)(|\ *) ]]
 }
 stop_all() {  # -> 0, after stopping our processes on PORT; a holder we do not recognise is reported (start: fatal)
   local pid n=0 foreign=0
@@ -1096,7 +1154,7 @@ int_in max_ctx "$MAXCTX" 256 16777216
 [[ -n ${MODEL:-} ]] || die "set MODEL to the checkpoint directory (e.g. MODEL=~/models/Qwen3.8-27B-4bit)"
 (( GGUF_DONE )) || gguf_detect
 removed_check
-(( GGUF || ${mmiss:-0} )) || [[ -d $MODEL && -f $MODEL/config.json ]] || need "MODEL=$MODEL is not a checkpoint directory (no config.json)${mhint:-}"
+(( GGUF || ${mmiss:-0} )) || [[ ${BR:-} == nc ]] || [[ -d $MODEL && -f $MODEL/config.json ]] || need "MODEL=$MODEL is not a checkpoint directory (no config.json)${mhint:-}"
 # --quant converts bf16 weights (a bf16 / Hugging Face / GGUF source). An MLX checkpoint that is already quantised
 # (config.json "quantization": {...}, as mlx_lm / mlx_vlm write it) failed at load ("scales/biases are not [N, K/g]",
 # 29 Nov 2026): refuse it before anything starts.
@@ -1106,12 +1164,13 @@ if [[ ${LOAD_QUANT:-0} != 0 ]] && (( ! GGUF )) && [[ -f $MODEL/config.json ]] &&
   need "--quant a$LOAD_QUANT: $MODEL is an MLX checkpoint that is already quantised${qb:+ ($qb-bit)}; --quant converts bf16 weights (a bf16, Hugging Face or GGUF source). Use the checkpoint as it is (no --quant, or --quant keep), or point --model at a bf16 / Hugging Face / GGUF source of the model"
 fi
 (( ${dmiss:-0} )) || [[ -z ${DRAFT:-} || -f $DRAFT/config.json ]] || need "DRAFT=$DRAFT is not a drafter directory (no config.json)${dhint:-}"
-BRSRV= BRTAB= BRVIEW=
+BRSRV= BRTAB= BRVIEW= BRLIB=core
 case ${BR:-} in
   ds)    BRSRV=ds_server ;;
+  nc)    BRSRV=nc_server BRLIB=nemochonk ;;
 esac
 if [[ -n $BRSRV ]]; then
-  [[ -x build/$BRSRV && -f build/core.metallib ]] || need "build/$BRSRV or build/core.metallib is missing: run ./build.sh"
+  [[ -x build/$BRSRV && -f build/$BRLIB.metallib ]] || need "build/$BRSRV or build/$BRLIB.metallib is missing: run ./build.sh"
 elif (( ${INK:-0} )); then
   [[ -x build/ink_server && -f build/inkling.metallib ]] || need "build/ink_server or build/inkling.metallib is missing: run ./build.sh"
   (( INK_FIT )) || print -u2 -r -- "run.sh: warning: Inkling $RUNNING x $MAXCTX does not fit the $INK_BUDGET GiB Metal budget even at 128 prefill rows (estimated $INK_EST GiB): lower --agents or --context"
@@ -1202,9 +1261,23 @@ if [[ ${BR:-} == ds ]]; then
     }
   fi
 fi
+if [[ ${BR:-} == nc ]]; then
+  # NemoChonk: the front end's view of the checkpoint (tokenizer.json from tekken.json, the chat template, config.json
+  # for the profile and the vision tower; shards symlinked), built once per checkpoint by tools/nc_hfview.py
+  CACHE=${INFERD_CACHE:-$HOME/Library/Caches/inferd}
+  key=${${MODEL:A}//\//_}
+  BRVIEW=$CACHE/nc/$key.view FEMODEL=$BRVIEW
+  if [[ ! -s $BRVIEW/tokenizer.json || ! -s $BRVIEW/config.json ]]; then
+    (( DRY )) || {
+      mkdir -p -- ${BRVIEW:h} && "$PY" -I tools/nc_hfview.py "$MODEL" "$BRVIEW.tmp" >/dev/null && rm -rf -- "$BRVIEW" && mv -- "$BRVIEW.tmp" "$BRVIEW" ||
+        die "could not build NemoChonk's front-end view (tools/nc_hfview.py) into $BRVIEW"
+    }
+  fi
+fi
 BRARGS=()
 case ${BR:-} in
   ds)    BRARGS=("$MODEL" "$SOCK" "$BRTAB" $RUNNING $STEP $MAXCTX) ;;
+  nc)    BRARGS=("$MODEL" "$SOCK" $RUNNING $MAXCTX $STEP $NC_MTP) ;;
 esac
 if (( NAMED )); then  # what a named start resolved to, for the dry run and the start message
   mtp=${MTP:-0} spill=off
@@ -1213,6 +1286,7 @@ if (( NAMED )); then  # what a named start resolved to, for the dry run and the 
   [[ -n $DRAFT ]] && drafter=$DRAFT || drafter=none
   [[ $mtp != 0 ]] && drafter="the checkpoint's MTP head (MTP=$mtp)"
   (( ${INK:-0} )) && drafter=$INK_DRAFTER
+  [[ ${BR:-} == nc ]] && { (( ${NC_MTP:-0} )) && drafter="the checkpoint's MTP head (depth 1; nc_server drafts for up to 4 decoding requests)" || drafter=none; }
   env_line="INFERD_HOME=${(q-)PWD} DRAFT=${(q-)DRAFT}"
   [[ -n ${MTP:-} ]] && env_line+=" MTP=$MTP"
   (( GGUF )) && env_line+=" RESIDENCY=$RESIDENCY"

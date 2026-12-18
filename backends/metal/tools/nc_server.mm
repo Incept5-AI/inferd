@@ -84,7 +84,7 @@ int main(int argc, char** argv) {
     // NC_HEAT=n (exact: no bits change): while requests are running, a second command queue keeps one small spinning
     // kernel (n iterations a dispatch) going, so the GPU's clock does not drop between light decode steps (measured
     // on the 512 GB Mac Studio: one-row decode 23.4 -> 17.7 ms GPU a token with n = 200000)
-    const int heat = getenv("NC_HEAT") ? atoi(getenv("NC_HEAT")) : 200000;  // default on (18 Dec: +26% one-row decode, +4.5% tok/J)
+    const int heat = knob::i(KN::NC_HEAT);  // default on (18 Dec: +26% one-row decode, +4.5% tok/J)
     std::atomic<double> heat_last{0.0};  // the last round's time: heat while a round ran in the last 50 ms
     if (heat > 0) {
       id<MTLCommandQueue> q2 = [g.dev newCommandQueue];
@@ -103,7 +103,7 @@ int main(int argc, char** argv) {
       }).detach();
       fprintf(stderr, "nc_server: NC_HEAT=%d: GPU kept busy while requests run\n", heat);
     }
-    const int ls = srv::listen_unix(argv[2], 4, false);
+    const int ls = srv::listen_unix(argv[2], 4, true, "nc_server: socket");  // owner-only (0600), as ds_server (run.sh checks the mode)
     if (ls < 0) return 1;
     fprintf(stderr, "nc_server: listening on %s\n", argv[2]);
     const int V = m.cfg.V;
@@ -414,7 +414,7 @@ int main(int argc, char** argv) {
         struct StepLog {
           double t0, t1 = 0, t2 = 0, gpu = 0; int rows = 0;
           ~StepLog() {
-            static const int every = getenv("NC_STEP_LOG") ? atoi(getenv("NC_STEP_LOG")) : 0;
+            static const int every = knob::i(KN::NC_STEP_LOG);
             static double last = 0, out = 0, plan = 0, st = 0, g = 0, tk = 0; static long n = 0, rw = 0;
             if (!every || !t1) return;
             const double t3 = now();

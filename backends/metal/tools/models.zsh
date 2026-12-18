@@ -22,7 +22,7 @@
 # docs/RESULTS.md used. Memory: the 27B 4-bit runs on the 32 GB M6, the 8-bit on the 64 GB M5 Pro, Flash-Next needs
 # ~170 GiB (docs/FEATURES.md: Mac Studio only). z-lab/Qwen3.8-27B-DFlash2 is byte-identical to the incoai drafter (same
 # sha256 for model.safetensors and the same config.json).
-INFERD_MODEL_NAMES=(27b 27b-8bit flash-next inkling)
+INFERD_MODEL_NAMES=(27b 27b-8bit flash-next inkling nemochonk)
 # Drafter-only names (0.7.1): `run.sh start --draft <name>` and `install.sh --model <name>` find or download just the
 # drafter, for a target given by folder or GGUF. q4-dflash: RadixArk's DFlash2 drafter for Qwen4-35B-A3B (the source of
 # the FITQ / TensorFold build; one BF16 model.safetensors, 790 MB). q4-dflash-inco: Inco AI's fine-tune of it on long
@@ -88,6 +88,14 @@ model_info() {
                 MI_DRAFT_REPO=incoai/Inkling-2-Mini-DFlash2 MI_DRAFT_DIR=Inkling-2-Mini-DFlash2
                 MI_DRAFT_REV=4f9088ea66c21f2b99ed657d1941c306b03e84d2
                 MI_DRAFT_FACTS="DFlash2DraftModel 5 2304 - -" MI_DRAFT_EQUIV=() MI_MTP=0 ;;
+    # Mistral NemoChonk Nano 95B-A7B Preview (0.8.0; served by build/nc_server): Mistral's consolidated format (params.json,
+    # consolidated.safetensors.index.json, tekken.json; no config.json). Its own MTP head drafts (depth 1) where it pays.
+    # Facts come from params.json (ckpt_scan): "NemoChonk <n_layers> <dim>"; the bf16 linears and MXFP4 experts as shipped.
+    # MI_MTP stays 0: run.sh's nc_size turns the head on for starts of up to 4 agents (MTP=0|1 / --draft none override).
+    nemochonk)  MI_REPO=mistralai/NemoChonk-Nano-95B-A7B-Preview MI_DIR=NemoChonk-Nano-95B-A7B-Preview MI_MIN_GB=96
+                MI_REV=9cd610c3f4de49ebdaed5ca745acee74757713d6
+                MI_FACTS="NemoChonk 72 3072 - -" MI_EQUIV=()
+                MI_DRAFT_REPO= MI_DRAFT_DIR= MI_DRAFT_REV= MI_DRAFT_FACTS= MI_DRAFT_EQUIV=() MI_MTP=0 ;;  # MTP: run.sh nc_size decides (agents <= 4)
     *) return 1 ;;
   esac
 }
@@ -104,13 +112,20 @@ ckpt_scan() {
     if (s.isNil()) return undefined;
     try { return JSON.parse(s.js); } catch (e) { return null; }
   }
-  var c = rd(argv[0] + "/config.json");
-  if (!c || typeof c !== "object") return "noconfig";
-  var t = c.text_config || c, q = c.quantization || c.quantization_config, a = c.architectures;
   function v(x) { return x === undefined || x === null ? "?" : String(x).replace(/\s/g, "_"); }
-  var out = [Array.isArray(a) && a.length ? v(a[0]) : "?", v(t.num_hidden_layers), v(t.hidden_size),
-             q ? v(q.bits) : "-", q ? v(q.group_size) : "-"].join(" ");
-  var x = rd(argv[0] + "/model.safetensors.index.json");
+  var c = rd(argv[0] + "/config.json"), out, x;
+  if (c === undefined) {  // the Mistral consolidated format (NemoChonk): params.json + consolidated.safetensors.index.json
+    var p = rd(argv[0] + "/params.json");
+    if (!p || typeof p !== "object" || !p.hybrid_layer_pattern || !p.gdp) return "noconfig";
+    out = ["NemoChonk", v(p.n_layers), v(p.dim), "-", "-"].join(" ");
+    x = rd(argv[0] + "/consolidated.safetensors.index.json");
+  } else {
+    if (!c || typeof c !== "object") return "noconfig";
+    var t = c.text_config || c, q = c.quantization || c.quantization_config, a = c.architectures;
+    out = [Array.isArray(a) && a.length ? v(a[0]) : "?", v(t.num_hidden_layers), v(t.hidden_size),
+           q ? v(q.bits) : "-", q ? v(q.group_size) : "-"].join(" ");
+    x = rd(argv[0] + "/model.safetensors.index.json");
+  }
   if (x === undefined) return out + "\nnoindex";
   if (!x || typeof x.weight_map !== "object") return out + "\nbadindex";
   var s = {};
@@ -128,14 +143,16 @@ ckpt_scan() {
 # only); otherwise 1 with the reason in REPLY. Symlinks (the HF cache's snapshots point into blobs/) are followed.
 ckpt_check() {
   local d=$1 want=${2:-} f
-  [[ -f $d/config.json ]] || { REPLY="no config.json"; return 1 }
+  local idx=model.safetensors.index.json
+  [[ ! -f $d/config.json && -f $d/params.json ]] && idx=consolidated.safetensors.index.json  # Mistral's format (NemoChonk)
+  [[ -f $d/config.json || -f $d/params.json ]] || { REPLY="no config.json"; return 1 }
   ckpt_scan $d; case $? in
-    1) REPLY="config.json is not readable JSON"; return 1 ;;
-    2) REPLY="model.safetensors.index.json is not readable JSON"; return 1 ;;
+    1) REPLY="config.json (or params.json) is not readable JSON, or not a model this release serves"; return 1 ;;
+    2) REPLY="$idx is not readable JSON"; return 1 ;;
   esac
   local facts=$REPLY
-  if [[ -f $d/model.safetensors.index.json ]]; then
-    (( $#reply )) || { REPLY="model.safetensors.index.json lists no shards"; return 1 }
+  if [[ -f $d/$idx ]]; then
+    (( $#reply )) || { REPLY="$idx lists no shards"; return 1 }
     for f in $reply; do
       [[ -s $d/$f ]] || { REPLY="incomplete: $f is missing or empty"; return 1 }
     done
