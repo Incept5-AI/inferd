@@ -4,6 +4,7 @@
 //   nc_test bench MODEL_DIR PROMPT_LEN GEN [chunk=512]       single-stream prefill and decode tok/s, memory
 //   nc_test spec MODEL_DIR TOKENS N DEPTHS [chunk=512]       MTP drafter vs plain greedy (equality, acceptance, timing)
 // TOKENS: one sequence per line, space-separated token ids (the reference driver's tokens.txt).
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <fstream>
@@ -84,12 +85,22 @@ int main(int argc, char** argv) {
       std::vector<float> last(V);
       std::vector<int> eix;
       { int k = 0; for (int t : s) eix.push_back(t >= V ? k++ : -1); }
-      for (int p = 0; p < (int)s.size(); p += chunk) {
-        const int T = std::min<int>(chunk, s.size() - p);
+      // NC_STRIDE=k: write only positions p with p % k == k - 1 (long KL panels); NC_DECODE_TAIL=n: the last n
+      // positions run as 1-row decode steps (the decode cache form) after the chunked prefill
+      const int stride = getenv("NC_STRIDE") ? std::max(1, atoi(getenv("NC_STRIDE"))) : 1;
+      const int tail = getenv("NC_DECODE_TAIL") ? atoi(getenv("NC_DECODE_TAIL")) : 0;
+      const int n = (int)s.size();
+      for (int p = 0; p < n;) {
+        const int T = p >= n - tail ? 1 : std::min<int>(chunk, std::max(1, n - tail) - p);
         const int nout = cmd == "logits" ? T : 1;
         gpu += m.step(0, s.data() + p, p, T, nout, emb.empty() ? nullptr : emb.data(), emb.empty() ? nullptr : eix.data() + p);
-        if (f) fwrite(m.logit_rows(), 4, (size_t)nout * V, f);
+        if (f)
+          for (int i = 0; i < nout; i++) {
+            const int pos = p + T - nout + i;
+            if (pos % stride == stride - 1) fwrite(m.logit_rows() + (size_t)i * V, 4, V, f);
+          }
         memcpy(last.data(), m.logit_rows() + (size_t)(nout - 1) * V, V * 4);
+        p += T;
       }
       if (f) fclose(f);
       int id[5];
@@ -231,6 +242,7 @@ int main(int argc, char** argv) {
       for (int p = 0; p < L; p += chunk) gpu += m.step(0, toks.data() + p, p, std::min(chunk, L - p), 1);
       const double pf = now() - t1;
       int tok = argmax(m.logit_rows(), m.cfg.V), pos = L;
+      if (Enc::prof) Enc::prof->clear();  // the profile covers the decode steps of the last rep
       t1 = now();
       double gd = 0;
       for (int i = 0; i < N; i++) { gd += m.step(0, &tok, pos++, 1, 1); tok = argmax(m.logit_rows(), m.cfg.V); }
@@ -239,6 +251,14 @@ int main(int argc, char** argv) {
              rep, L, pf, L / pf, gpu, N, N / dt, gd / N * 1e3);
     }
     printf("GPU allocated %.1f GiB\n", g.dev.currentAllocatedSize / 1073741824.0);
+    if (Enc::prof) {  // PROF_KERNELS=1: GPU ms per kernel over the whole run (each dispatch its own command buffer)
+      std::vector<std::pair<double, std::string>> v;
+      double tot = 0;
+      for (auto& [k, ms] : *Enc::prof) { v.push_back({ms, k}); tot += ms; }
+      std::sort(v.rbegin(), v.rend());
+      printf("kernel profile (all steps, ms): total %.1f\n", tot);
+      for (size_t i = 0; i < v.size() && i < 25; i++) printf("  %8.1f  %5.1f%%  %s\n", v[i].first, 100 * v[i].first / tot, v[i].second.c_str());
+    }
     return 0;
   }
   fprintf(stderr, "unknown command %s\n", cmd.c_str());

@@ -186,6 +186,15 @@ struct Model {
   int tape_rows = 0;
   bool tape_on = false;
   std::vector<id<MTLBuffer>> tapes, tapec;
+  // `fast` cache options (each KL-gated separately): NC_KV8=1 int8 K / V + an f32 scale per (slot, position);
+  // NC_IXQ=1 bf16 / 2 int8 (+ scale) DSA indexer keys (default 0: f32)
+  const bool kv8 = getenv("NC_KV8") && atoi(getenv("NC_KV8")) > 0;
+  const int ixq = getenv("NC_IXQ") ? atoi(getenv("NC_IXQ")) : 0;
+  std::vector<id<MTLBuffer>> ksc, vsc, ixs;  // scales (KV8 / int8 indexer)
+  size_t kv_bytes_per_token() const {
+    const int nAc = nA + (has_mtp ? 1 : 0);
+    return (size_t)nAc * (2 * (kv8 ? cfg.Dh + 4 : cfg.Dh * 2) + (dsa ? (ixq == 0 ? 512 : ixq == 1 ? 256 : 132) : 0));
+  }
   bool dsa = false;  // max_ctx > topk: the indexer runs (its key cache is written on every step)
   std::vector<id<MTLBuffer>> ixk;  // per attention layer: [slot][max_ctx][128] f32
   id<MTLBuffer> ixln, ixqo, ixkwo, ixsc, ixidx, ixcnt;
@@ -335,14 +344,19 @@ struct Model {
     dsa = max_ctx > cfg.topk;
     const int nAc = nA + (has_mtp ? 1 : 0);
     if (dsa)
-      for (int i = 0; i < nAc; i++) ixk.push_back(bufb((size_t)n_slots * max_ctx * 128 * 4));
+      for (int i = 0; i < nAc; i++) {
+        ixk.push_back(bufb((size_t)n_slots * max_ctx * 128 * (ixq == 0 ? 4 : ixq == 1 ? 2 : 1)));
+        ixs.push_back(bufb(ixq == 2 ? (size_t)n_slots * max_ctx * 4 : 16));
+      }
     for (int i = 0; i < nG; i++) {
       cst.push_back(bufb((size_t)n_slots * 3 * C * 4));
       sst.push_back(bufb((size_t)n_slots * cfg.gH * cfg.dv * cfg.dk * 4));
     }
     for (int i = 0; i < nAc; i++) {
-      kc.push_back(bufb((size_t)n_slots * max_ctx * cfg.Dh * 2));
-      vc.push_back(bufb((size_t)n_slots * max_ctx * cfg.Dh * 2));
+      kc.push_back(bufb((size_t)n_slots * max_ctx * cfg.Dh * (kv8 ? 1 : 2)));
+      vc.push_back(bufb((size_t)n_slots * max_ctx * cfg.Dh * (kv8 ? 1 : 2)));
+      ksc.push_back(bufb(kv8 ? (size_t)n_slots * max_ctx * 4 : 16));
+      vsc.push_back(bufb(kv8 ? (size_t)n_slots * max_ctx * 4 : 16));
     }
   }
   size_t gdp_slot_bytes() const { return (size_t)3 * cfg.convC() * 4 + (size_t)cfg.gH * cfg.dv * cfg.dk * 4; }
@@ -400,8 +414,8 @@ struct Model {
     e.groups(MTLSizeMake(gp.tiles_n, gp.tiles_m, 1), MTLSizeMake(big ? 512 : 256, 1, 1));
   }
   // MLX mxfp4 gathered GEMV: y[p] = W[rhs[p]] x[lhs[p]] for B pairs (W [E][N][K] packed, E8M0 scales per 32)
-  void gqmv(Enc& e, id<MTLBuffer> x, int ldx, id<MTLBuffer> lhs_, id<MTLBuffer> rhs, id<MTLBuffer> w, id<MTLBuffer> s,
-            id<MTLBuffer> y, int B, int N, int K) {
+  void gqmv(Enc& e, id<MTLBuffer> x, int ldx, BufRef lhs_, BufRef rhs, id<MTLBuffer> w, id<MTLBuffer> s,
+            BufRef y, int B, int N, int K) {
     const int one = 1, bits = 4, gsz = 32;
     const int xshape[3] = {B, 1, K}, wshape[3] = {cfg.E, N, K}, bshape[1] = {B};
     const int64_t xstr[1] = {ldx}, wstr[1] = {(int64_t)N * K * bits / 32}, sstr[1] = {(int64_t)N * K / gsz}, lstr[1] = {1}, rstr[1] = {1};
@@ -454,32 +468,36 @@ struct Model {
     lin(e, xn, y.Wp, P, T, N, cfg.D);
     id<MTLBuffer> k = kc[y.aidx], v = vc[y.aidx];
     NcKv kv{T, Dh, max_ctx, N, cfg.H * Dh, cfg.H * Dh + Dh};
-    e.k("nc_kv_store").buf(0, P).buf(1, k).buf(2, v).args(3, kv).buf(4, rtab);
-    e.threads(MTLSizeMake(Dh, T, 1), MTLSizeMake(256, 1, 1));
+    id<MTLBuffer> ks = ksc[y.aidx], vs = vsc[y.aidx];
+    e.k(kv8 ? "nc_kv_store_q8" : "nc_kv_store").buf(0, P).buf(1, k).buf(2, v).args(3, kv).buf(4, rtab).buf(5, ks).buf(6, vs);
+    e.groups(MTLSizeMake(T, 1, 1), MTLSizeMake(Dh, 1, 1));
     NcAttn a{T, cfg.H, Dh, max_ctx, N, 1.f / std::sqrt((float)Dh)};
     if (dsa) {  // the indexer's keys for these rows (every step), then the selection when a row has > topk keys
       NcLn ln{T, cfg.D, cfg.D, 1e-6f};
       lin(e, xn, y.ixkw, ixkwo, T, 132, cfg.D);
       NcIx ix{T, 512, 132, max_ctx, 1.f / std::sqrt(128.f) / std::sqrt(4.f)};
-      e.k("nc_ix_k").buf(0, ixkwo).buf(1, y.ixkn_w).buf(2, y.ixkn_b).buf(3, ixk[y.aidx]).args(4, ix).buf(5, rtab);
+      e.k(ixq == 0 ? "nc_ix_k" : ixq == 1 ? "nc_ix_k_b16" : "nc_ix_k_q8").buf(0, ixkwo).buf(1, y.ixkn_w).buf(2, y.ixkn_b)
+          .buf(3, ixk[y.aidx]).args(4, ix).buf(5, rtab).buf(6, ixs[y.aidx]);
       e.groups(MTLSizeMake(T, 1, 1), MTLSizeMake(128, 1, 1));
       if (maxn > cfg.topk) {
         e.k("nc_layernorm").buf(0, xn).buf(1, y.ixqn_w).buf(2, y.ixqn_b).buf(3, ixln).args(4, ln);
         e.groups(MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
         lin(e, ixln, y.ixq, ixqo, T, 512, cfg.D);
-        e.k("nc_ix_score").buf(0, ixqo).buf(1, ixkwo).buf(2, ixk[y.aidx]).buf(3, ixsc).args(4, ix).buf(5, rtab);
+        e.k(ixq == 0 ? "nc_ix_score" : ixq == 1 ? "nc_ix_score_b16" : "nc_ix_score_q8").buf(0, ixqo).buf(1, ixkwo)
+            .buf(2, ixk[y.aidx]).buf(3, ixsc).args(4, ix).buf(5, rtab).buf(6, ixs[y.aidx]);
         e.groups(MTLSizeMake((maxn + 7) / 8, T, 1), MTLSizeMake(256, 1, 1));
         NcSel sl{T, cfg.topk, max_ctx};
         e.k("nc_ix_topk").buf(0, ixsc).buf(1, ixidx).buf(2, ixcnt).args(3, sl).buf(4, rtab);
         e.groups(MTLSizeMake(T, 1, 1), MTLSizeMake(1024, 1, 1));
         const int tk = cfg.topk;
-        e.k("nc_attn_sel").buf(0, P).buf(1, k).buf(2, v).buf(3, ao).args(4, a).buf(5, ixidx).buf(6, ixcnt).args(7, tk).buf(8, rtab);
+        e.k(kv8 ? "nc_attn_sel_q8" : "nc_attn_sel").buf(0, P).buf(1, k).buf(2, v).buf(3, ao).args(4, a).buf(5, ixidx).buf(6, ixcnt)
+            .args(7, tk).buf(8, rtab).buf(9, ks).buf(10, vs);
         e.groups(MTLSizeMake(T, cfg.H, 1), MTLSizeMake(256, 1, 1));
         lin(e, ao, y.Wo, u0, T, cfg.D, cfg.H * Dh);
         return;
       }
     }
-    e.k("nc_attn").buf(0, P).buf(1, k).buf(2, v).buf(3, ao).args(4, a).buf(5, rtab);
+    e.k(kv8 ? "nc_attn_q8" : "nc_attn").buf(0, P).buf(1, k).buf(2, v).buf(3, ao).args(4, a).buf(5, rtab).buf(6, ks).buf(7, vs);
     e.groups(MTLSizeMake(T, cfg.H, 1), MTLSizeMake(256, 1, 1));
     lin(e, ao, y.Wo, u0, T, cfg.D, cfg.H * Dh);
   }
@@ -496,8 +514,18 @@ struct Model {
     e.k(name).buf(0, w).buf(1, s).buf(2, x).buf(3, plan).buf(4, y).args(5, a).buf(6, w).buf(7, s).buf(8, y);
     e.groups(MTLSizeMake(np, (N + 7) / 8, 1), MTLSizeMake(32, 2, 1));
   }
+  // rows [0, Tg) grouped, rows [Tg, T) per pair (same bits either way: the per-pair arithmetic is identical). Grouping
+  // wins for the decode / verify rows (one read of each expert for all its rows), per pair for prefill chunks (a
+  // 512-row chunk: 1,125 tok/s per pair vs 814 grouped, 4k prompt).
+  int moe_tg = 0;  // set per step: the rows of the leading sequences with <= kGroupRows rows each
+  static constexpr int kGroupRows = 8;
   void experts_grouped(Enc& e, const Layer& y, int T) {
     const int K = cfg.K, Fe = cfg.Fe, Lat = cfg.Lat;
+    const int Tg = std::min(T, moe_tg), R = T * K, Rg = Tg * K;
+    if (Tg < T) {  // the prefill rows, per pair
+      gqmv(e, lat, Lat, BufRef(lhs, (size_t)Rg * 4), BufRef(idx, (size_t)Rg * 4), y.e1w, y.e1s, BufRef(eh, (size_t)Rg * Fe * 2), R - Rg, Fe, Lat);
+    }
+    T = Tg;
     struct Ch { int r0, n, np, mr; size_t poff; };
     std::vector<Ch> ch;
     size_t poff = 0;
@@ -512,9 +540,11 @@ struct Model {
       e.groups(MTLSizeMake(1, 1, 1), MTLSizeMake(1024, 1, 1));
       xqmv(e, BufRef(lat, (size_t)c.r0 * Lat * 2), y.e1w, y.e1s, BufRef(xplan, c.poff), BufRef(eh, (size_t)c.r0 * K * Fe * 2), c.np, K, Fe, Lat, c.mr);
     }
-    relu2(e, eh, T * K, Fe, true);
+    relu2(e, eh, R, Fe, true);
     for (auto& c : ch)
       xqmv(e, BufRef(eh, (size_t)c.r0 * K * Fe * 2), y.e2w, y.e2s, BufRef(xplan, c.poff), BufRef(ye, (size_t)c.r0 * K * Lat * 2), c.np, 1, Lat, Fe, c.mr);
+    if (Tg * K < R)
+      gqmv(e, eh, Fe, BufRef(iota, (size_t)Rg * 4), BufRef(idx, (size_t)Rg * 4), y.e2w, y.e2s, BufRef(ye, (size_t)Rg * Lat * 2), R - Rg, Lat, Fe);
   }
   void moe(Enc& e, const Layer& y, int T) {
     const int R = T * cfg.K;
@@ -563,6 +593,8 @@ struct Model {
     }
     n_out = (int)orow.size();
     const int S = (int)seqs.size();
+    moe_tg = 0;
+    for (const Seq& q : seqs) { if (q.n > kGroupRows) break; moe_tg += q.n; }
     if (T > max_tokens || n_out > max_out || S > max_seqs) {
       fprintf(stderr, "nemochonk: step too large (T %d, n_out %d, S %d)\n", T, n_out, S);
       exit(1);
@@ -677,6 +709,7 @@ struct Model {
     for (int i = 0; i < n; i++) rt.insert(rt.end(), {slot, pos0 + i, i, 0});
     memcpy(rtab.contents, rt.data(), rt.size() * 4);
     for (int i = 0; i < n; i++) ((int*)toks.contents)[i] = tok[i] >= cfg.V ? 10 : tok[i];  // image rows: the [IMG] embedding
+    moe_tg = n <= kGroupRows ? n : 0;
     double t = 0;
     @autoreleasepool {
       id<MTLCommandBuffer> cb = [g.queue commandBuffer];
