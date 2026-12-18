@@ -36,8 +36,8 @@ vck() {  # host-only load-time conversion (src/formats; plain C++, exact fp roun
 GEMM="$(obj src/gemm.cu | tail -1) $(obj src/gemv.cu | tail -1)"
 for t in $targets; do
   case $t in
-    nc_check) NC=$(obj src/nc_model.cu | tail -1); T=$(obj tools/nc_check.cu | tail -1); nvcc $NVFLAGS $GEMM $NC $T -o build/nc_check -lcuda ;;  # lane nc-spark: Mistral NemoChonk
-    nc_server) NC=$(obj src/nc_model.cu | tail -1); g++ -std=c++20 -O2 -I/usr/local/cuda/include -c tools/nc_server.cpp -o build/obj/nc_server.o; nvcc $NVFLAGS $GEMM $NC build/obj/nc_server.o -o build/nc_server -lcuda ;;  # lane nc-spark (srv::serve from backends/metal/src/core)
+    nc_check) NC="$(obj src/nc_model.cu | tail -1) $(obj src/skinny.cu | tail -1)"; T=$(obj tools/nc_check.cu | tail -1); nvcc $NVFLAGS $GEMM $NC $T -o build/nc_check -lcuda ;;  # lane nc-spark: Mistral NemoChonk
+    nc_server) NC="$(obj src/nc_model.cu | tail -1) $(obj src/skinny.cu | tail -1)"; g++ -std=c++20 -O2 -I/usr/local/cuda/include -c tools/nc_server.cpp -o build/obj/nc_server.o; nvcc $NVFLAGS $GEMM $NC build/obj/nc_server.o -o build/nc_server -lcuda ;;  # lane nc-spark (srv::serve from backends/metal/src/core)
     emb_inferd) EM=$(obj src/emb_model.cu | tail -1); T=$(obj tools/emb_server.cu | tail -1); nvcc $NVFLAGS $GEMM $EM $T -o build/emb_inferd -lcuda ;;
     emb_check) EM=$(obj src/emb_model.cu | tail -1); T=$(obj tools/emb_check.cu | tail -1); nvcc $NVFLAGS $GEMM $EM $T -o build/emb_check -lcuda ;;
     sampler_test) SM=$(obj src/sampler.cu | tail -1); T=$(obj tools/sampler_test.cu | tail -1); nvcc $NVFLAGS $SM $T -o build/sampler_test ;;

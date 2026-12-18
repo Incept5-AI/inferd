@@ -114,12 +114,19 @@ struct Model {
   const bool moe_group_all = getenv("NC_MOE_GROUP_ALL") && atoi(getenv("NC_MOE_GROUP_ALL"));  // test: prefill rows too
   // query heads per attention block (k_attn_hg; 1 = k_attn): bit-identical, K / V read once per group
   const int attn_hg = getenv("NC_ATTN_HG") ? atoi(getenv("NC_ATTN_HG")) : 4;
+  // bf16 linears of steps of 9..NC_SKINNY_MAX rows (<= 128) on gemm_bf16_skinny (weights streamed once, split-K tensor
+  // cores) instead of CUTLASS' 128-row tiles: a reorder; 0 = off
+  // DSA indexer scores in 16-row x 64-key tiles (k_ix_score_t; keys read once per 16 rows). OFF by default: its logits
+  // differ from k_ix_score's at 8k / 32k (18 Dec byte check), and 32k prefill gained ~3%; NC_IX_TILE=1 opt-in (a reorder)
+  const bool ix_tile = getenv("NC_IX_TILE") && atoi(getenv("NC_IX_TILE"));
+  const int skinny_max = std::min(128, getenv("NC_SKINNY_MAX") ? atoi(getenv("NC_SKINNY_MAX")) : 0);
   int* xplan = nullptr;
   int* xtiles = nullptr;
   // prefill rows' experts on the tensor cores (k_xmma: bf16 mma of the exactly dequantised MXFP4 weights, f32 sums in
   // another order than k_xqmv: KL-gated); NC_MOE_MMA=0 keeps the per-pair GEMV; used from NC_MOE_MMA_MIN pairs
   const bool moe_mma = !getenv("NC_MOE_MMA") || atoi(getenv("NC_MOE_MMA"));
   const int moe_mma_min = getenv("NC_MOE_MMA_MIN") ? atoi(getenv("NC_MOE_MMA_MIN")) : 160;
+  const int moe_mma_decode_min = getenv("NC_MOE_MMA_DECODE_MIN") ? atoi(getenv("NC_MOE_MMA_DECODE_MIN")) : 0;
 
   Model(const std::string& dir, const JVal& params, int max_tokens, int n_slots, int max_ctx, int max_out,
         bool with_mtp = false);

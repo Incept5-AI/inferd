@@ -17,8 +17,8 @@ cd "$(dirname "$0")"   # spark/
 die() { echo "package.sh: $*" >&2; exit 1; }
 VER=${1:-}; [[ $VER =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$ ]] || die "usage: ./package.sh VERSION"
 [ "$(uname -m)" = aarch64 ] || die "run on a DGX Spark (aarch64)"
-SERVERS="inferd fn_inferd ink_inferd q36_inferd ds_inferd emb_inferd q4n_inferd q4_inferd"
-TOOLS="check fn_check ink_check q36_check ds_check emb_check sampler_test q4n_check q4_check"
+SERVERS="inferd fn_inferd ink_inferd q36_inferd ds_inferd emb_inferd q4n_inferd q4_inferd nc_server"
+TOOLS="check fn_check ink_check q36_check ds_check emb_check sampler_test q4n_check q4_check nc_check"
 # patchelf: PATCHELF, else on PATH, else ~/.local/bin (pip install --user patchelf: no sudo needed; the PyPI wheel
 # carries the binary), else the venv in spark/.venv-pkg (created here with pip install patchelf)
 PATCHELF=${PATCHELF:-$(command -v patchelf || true)}
@@ -42,7 +42,14 @@ for b in $SERVERS $TOOLS; do
     "$PATCHELF" --set-rpath '$ORIGIN/../../third_party/nccl/lib' $D/engine/build/$b
   fi
 done
-cp -p engine/run.sh engine/stop.sh engine/run_ep1.sh engine/run_ds1.sh engine/run_emb.sh engine/stop_emb.sh engine/ds_meta_ensure.sh engine/ds_defaults.sh $D/engine/
+cp -p engine/run.sh engine/stop.sh engine/run_ep1.sh engine/run_ds1.sh engine/run_emb.sh engine/stop_emb.sh engine/ds_meta_ensure.sh engine/ds_defaults.sh engine/run_nc.sh $D/engine/
+# NemoChonk (MODEL=nc, run_nc.sh): the shared front end, one source with the Mac (serve.py + its modules, profiles/,
+# templates/, vision_torch.py; vision.py imports MLX and is not used on a Spark) and tools/nc_hfview.py, as engine/frontend_nc/
+F=../metal/frontend; [ -f $F/serve.py ] && [ -f $F/profiles/nemochonk.py ] && [ -f $F/vision_torch.py ] || die "$F: the shared front end is missing"
+mkdir -p $D/engine/frontend_nc
+(cd $F && find . -maxdepth 1 -name '*.py' ! -name 'test_*' ! -name 'vision.py' ! -name 'live_*' | cpio -pdm --quiet $D/engine/frontend_nc)
+(cd $F && find profiles templates -type f \( -name '*.py' -o -name '*.jinja' \) -not -path '*/__pycache__/*' | cpio -pdm --quiet $D/engine/frontend_nc)
+cp -p ../metal/tools/nc_hfview.py $D/engine/frontend_nc/ || die "../metal/tools/nc_hfview.py missing"
 # DeepSeek's memory guard (docs/SPARK.md; production runs it beside both ranks): shipped since 0.7.7 (15 Dec, ds1214)
 mkdir -p $D/engine/tools && cp -p engine/tools/ds_memguard.sh $D/engine/tools/
 (cd engine && find frontend -name '*.py' -not -path '*/__pycache__/*' | cpio -pdm --quiet $D/engine)
@@ -82,6 +89,8 @@ for f in $(cat $D/engine/run.sh $D/engine/run_ds1.sh $D/engine/run_ep1.sh $D/eng
   case " data/ds_meta.bin ${ALLOW_MISSING:-} " in *" $f "*) echo "package.sh: note: $f not in the tarball (ALLOW_MISSING)";; *)
     die "$f is missing from the tarball: a run script needs it at start (build it, e.g. python3 tools/ds_meta.py <DS_RELEASE dir> data/ds_meta.bin, or ALLOW_MISSING=$f)";; esac
 done
+hit=$(grep -rlE "/Users/|jdavies|\.ts\.net|spark-[0-9a-f]{4}\b|[J]ohns-M" $D/engine/frontend_nc $D/engine/*.sh 2>/dev/null | head -3 || true)
+[ -z "$hit" ] || die "a shipped script / front-end file names a builder path or host: $hit"
 srcs=$(find $D -name '*.cu' -o -name '*.cuh' -o -name '*.h' -o -name '*.cpp' | head -1)
 [ -z "$srcs" ] || die "sources in the staging directory: $srcs"
 for b in fn_inferd ds_inferd; do

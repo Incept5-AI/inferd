@@ -9,6 +9,7 @@
 #include <thread>
 
 #include "gemm.h"
+#include "skinny.h"
 
 namespace nc {
 
@@ -757,6 +758,58 @@ __global__ void k_ix_score(const bf16* Qx, const bf16* KW, const void* K, float*
   }
   if (lane == 0) Sc[(size_t)t * ctx + s] = score;
 }
+// the same scores, tiled (NC_IX_TILE=1, default): a block takes 16 query rows x 64 keys, the rows' queries in shared
+// memory, so each indexer key is read once per 16 rows instead of once per row (k_ix_score read ~26 GB per layer per
+// 512-row chunk at 100k keys). Per (row, key) k_ix_score's expression; whether the compiler contracts it the same way
+// is checked by bytes (NC_IX_TILE, off by default). grid (ceil(nmax / 64), ceil(T / 16)) x 256
+template <int Q>
+__global__ void __launch_bounds__(256) k_ix_score_t(const bf16* Qx, const bf16* KW, const void* K, float* Sc, int T, int ctx,
+                                                    int ldq, int ldk, float wscale, const int4* rt, const float* KS) {
+  __shared__ float qs[16][512];
+  __shared__ float ws[16][4];
+  __shared__ int npos[16], slot[16];
+  const int r0 = blockIdx.y * 16, lane = threadIdx.x & 31, wp = threadIdx.x >> 5;
+  for (int i = threadIdx.x; i < 16 * 512; i += 256) {
+    const int r = i / 512, c = i % 512;
+    qs[r][c] = r0 + r < T ? b2f(Qx[(size_t)(r0 + r) * ldq + c]) : 0.f;
+  }
+  if (threadIdx.x < 64) {
+    const int r = threadIdx.x / 4, h = threadIdx.x % 4;
+    ws[r][h] = r0 + r < T ? b2f(KW[(size_t)(r0 + r) * ldk + 128 + h]) * wscale : 0.f;
+  }
+  if (threadIdx.x < 16) {
+    const int r = threadIdx.x;
+    npos[r] = r0 + r < T ? rt[r0 + r].y + 1 : 0;
+    slot[r] = r0 + r < T ? rt[r0 + r].x : 0;
+  }
+  __syncthreads();
+  for (int ks = wp; ks < 64; ks += 8) {
+    const int s = blockIdx.x * 64 + ks;
+    int cached_slot = -1;
+    float4 kv = make_float4(0, 0, 0, 0);
+    for (int r = 0; r < 16; r++) {
+      if (s >= npos[r]) continue;
+      if (slot[r] != cached_slot) {  // rows of one sequence share a slot: load the key once
+        cached_slot = slot[r];
+        const size_t kr = (size_t)slot[r] * ctx + s;
+        if (Q == 0) kv = *(const float4*)((const float*)K + kr * 128 + lane * 4);
+        else if (Q == 1) { const bf16* k = (const bf16*)K + kr * 128 + lane * 4; kv = make_float4(b2f(k[0]), b2f(k[1]), b2f(k[2]), b2f(k[3])); }
+        else {
+          const int8_t* k = (const int8_t*)K + kr * 128 + lane * 4;
+          const float sc = KS[kr];
+          kv = make_float4(float(k[0]) * sc, float(k[1]) * sc, float(k[2]) * sc, float(k[3]) * sc);
+        }
+      }
+      float score = 0;
+      for (int h = 0; h < 4; h++) {
+        const float* q = &qs[r][h * 128 + lane * 4];
+        const float d = wsum(q[0] * kv.x + q[1] * kv.y + q[2] * kv.z + q[3] * kv.w);  // k_ix_score's expression
+        score = fmaf(ws[r][h], fmaxf(d, 0.f), score);
+      }
+      if (lane == 0) Sc[(size_t)(r0 + r) * ctx + s] = score;
+    }
+  }
+}
 __device__ __forceinline__ uint32_t ord_key(float f) {
   const uint32_t u = __float_as_uint(f);
   return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
@@ -1288,6 +1341,11 @@ void Model::lin(const bf16* A, const bf16* W, void* C, int M, int N, int K, bool
     kcheck("mv16");
     return;
   }
+  if (!f32out && M <= skinny_max && K % 64 == 0) {  // NC_SKINNY_MAX: decode-sized batches on the weight-streaming GEMM
+    gemm_bf16_skinny(A, W, (bf16*)C, M, N, K, st);
+    kcheck("skinny");
+    return;
+  }
   if (f32out) gemm_bf16_f32(A, W, (float*)C, M, N, K, st);
   else gemm_bf16(A, W, (bf16*)C, M, N, K, st);
   kcheck("gemm_bf16");
@@ -1333,11 +1391,18 @@ void Model::attn(const Layer& y, int T, int maxn) {
     if (maxn > cfg.topk) {
       k_layernorm<<<T, 256, 0, st>>>(xn, y.ixqn_w, y.ixqn_b, ixln, cfg.D, 1e-6f);
       lin(ixln, y.ixq, ixqo, T, 512, cfg.D, false, -1, &y.qixq);
-      const dim3 g(cdiv(maxn, 8), T);
       const float ws = 1.f / std::sqrt(128.f) / std::sqrt(4.f);
-      if (ixq == 0) k_ix_score<0><<<g, 256, 0, st>>>(ixqo, ixkwo, ixk[ai], ixsc, max_ctx, 512, kIxN, ws, (const int4*)rtab, nullptr);
-      else if (ixq == 1) k_ix_score<1><<<g, 256, 0, st>>>(ixqo, ixkwo, ixk[ai], ixsc, max_ctx, 512, kIxN, ws, (const int4*)rtab, nullptr);
-      else k_ix_score<2><<<g, 256, 0, st>>>(ixqo, ixkwo, ixk[ai], ixsc, max_ctx, 512, kIxN, ws, (const int4*)rtab, ixs[ai]);
+      if (ix_tile) {
+        const dim3 g(cdiv(maxn, 64), cdiv(T, 16));
+        if (ixq == 0) k_ix_score_t<0><<<g, 256, 0, st>>>(ixqo, ixkwo, ixk[ai], ixsc, T, max_ctx, 512, kIxN, ws, (const int4*)rtab, nullptr);
+        else if (ixq == 1) k_ix_score_t<1><<<g, 256, 0, st>>>(ixqo, ixkwo, ixk[ai], ixsc, T, max_ctx, 512, kIxN, ws, (const int4*)rtab, nullptr);
+        else k_ix_score_t<2><<<g, 256, 0, st>>>(ixqo, ixkwo, ixk[ai], ixsc, T, max_ctx, 512, kIxN, ws, (const int4*)rtab, ixs[ai]);
+      } else {
+        const dim3 g(cdiv(maxn, 8), T);
+        if (ixq == 0) k_ix_score<0><<<g, 256, 0, st>>>(ixqo, ixkwo, ixk[ai], ixsc, max_ctx, 512, kIxN, ws, (const int4*)rtab, nullptr);
+        else if (ixq == 1) k_ix_score<1><<<g, 256, 0, st>>>(ixqo, ixkwo, ixk[ai], ixsc, max_ctx, 512, kIxN, ws, (const int4*)rtab, nullptr);
+        else k_ix_score<2><<<g, 256, 0, st>>>(ixqo, ixkwo, ixk[ai], ixsc, max_ctx, 512, kIxN, ws, (const int4*)rtab, ixs[ai]);
+      }
       k_ix_topk<<<T, 1024, 0, st>>>(ixsc, ixidx, ixcnt, cfg.topk, max_ctx, (const int4*)rtab);
       sel_idx = ixidx; sel_cnt = ixcnt;
     }
@@ -1363,11 +1428,15 @@ void Model::moe(const Layer& y, int T) {
   k_topk<<<T, cfg.E, 0, st>>>(rl, y.rbias, idx, wt, cfg.E, cfg.K, cfg.rscale);
   lin(sc, y.down, lat, T, cfg.Lat, cfg.D, false, -1, &y.qdown);
   // rows [0, Tg) (decode / verify: the leading sequences of <= kGroupRows rows) grouped by expert, the rest per pair
-  const int Tg = moe_grouped ? (moe_group_all ? T : std::min(T, moe_tg)) : 0, Rg = Tg * cfg.K;
+  int Tg = moe_grouped ? (moe_group_all ? T : std::min(T, moe_tg)) : 0;
+  // NC_MOE_MMA_DECODE_MIN (opt-in, a reorder): a step whose grouped (decode / verify) rows carry at least this many
+  // expert pairs sends them to the tensor-core path too (the per-pair arithmetic stays for smaller batches)
+  if (moe_mma && moe_mma_decode_min > 0 && Tg * cfg.K >= moe_mma_decode_min) Tg = 0;
+  const int Rg = Tg * cfg.K;
   if (Rg) k_xplan<<<1, cfg.E, 0, st>>>(idx, Rg, cfg.E, xplan);
   if (Rg) k_xqmv_g<<<dim3(cdiv(cfg.Fe, 8), Rg), 256, 0, st>>>(y.e1w, y.e1s, lat, cfg.Lat, cfg.K, xplan, eh, cfg.Fe, cfg.Lat, cfg.E);
   // prefill rows [Tg, T): tensor-core tiles (NC_MOE_MMA) or per pair. The MMA plan groups the pairs [Rg, R) by expert.
-  const bool mma = moe_mma && R - Rg >= moe_mma_min;
+  const bool mma = moe_mma && R - Rg >= std::min(moe_mma_min, std::max(1, moe_mma_decode_min > 0 ? moe_mma_decode_min : moe_mma_min));
   int* pplan = xplan + (1 + 3 * (size_t)cfg.E + (size_t)max_tokens * cfg.K);
   const int maxtiles = (R - Rg) / 16 + cfg.E;
   if (mma) {
