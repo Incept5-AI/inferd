@@ -153,7 +153,7 @@ class Model {
   std::map<uint64_t, TierEnt> tier;
   size_t tier_host_cap = 0, tier_disk_cap = 0, tier_host_used = 0, tier_disk_used = 0, tier_page_bytes = 0, tier_slot_bytes = 0;
   int tier_min = 4096, tier_wt = 1;
-  long tier_clock = 0, tier_puts = 0, tier_gets = 0, tier_disk_gets = 0;
+  long tier_clock = 0, tier_puts = 0, tier_gets = 0, tier_disk_gets = 0, tier_misses = 0;
   uint64_t tier_sig = 0;
   std::string tier_dir;
   bool tier_on() const { return tier_host_cap > 0 || !tier_dir.empty(); }

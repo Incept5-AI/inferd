@@ -16,6 +16,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
+#include <cerrno>
 #include <deque>
 #include <mutex>
 #include <thread>
@@ -843,7 +844,7 @@ void DsModel::follow() {
       const int a = b[2], L = b[3], np = b[4];
       std::vector<int> pages(b.begin() + 5, b.begin() + 5 + np);
       if (hdr[0] == CTL_TIER_PUT) tier_put(id, a, pages, std::vector<int>(L, 0));  // only L matters here
-      else if (!tier_get(id, a, pages)) DIE("tier: rank %d has no entry %016llx", rank, (unsigned long long)id);
+      else tier_get(id, a, pages);  // a failure is agreed with rank 0 inside tier_get (item 30)
       continue;
     }
     const int* p = b.data();
@@ -1292,29 +1293,58 @@ bool DsModel::tier_get(uint64_t id, int slot, const std::vector<int>& pages) {
     b.insert(b.end(), pages.begin(), pages.end());
     ctl_send(CTL_TIER_GET, b);
   }
-  if (it == tier.end()) return false;
-  TierEnt& e = it->second;
-  if ((int)pages.size() != e.npages) DIE("tier get: %zu pages for an entry of %d", pages.size(), e.npages);
+  // 0.8.0 (item 30): an entry that cannot be restored on a rank (no entry, a file deleted or truncated under the running
+  // server, a disk error, a page count that does not match) is a cache miss, never a DIE. With TP = 2 both ranks read and
+  // then agree (one all-reduce of a failure flag), so a one-rank failure is a miss on both: both drop the entry, rank 0
+  // returns false and the scheduler resets the slot (mirrored to rank 1) and prefills the prompt normally.
   const double t0 = now_s();
-  bool from_disk = false;
-  if (!e.host.empty()) {
-    tier_state(slot, pages, e.host.data(), false);
-  } else if (tier_stream) {
-    if (!tier_read_stream(tier_path(id), slot, pages)) DIE("tier: rank %d cannot read %s", rank, tier_path(id).c_str());
-    from_disk = true;
-    tier_disk_gets++;
-  } else {
-    std::vector<uint8_t> buf(e.bytes);
-    FILE* fp = fopen(tier_path(id).c_str(), "rb");
-    TierHdr hd{};
-    const bool ok = fp && fread(&hd, sizeof hd, 1, fp) == 1 && fseek(fp, (long)hd.ntoks * 4, SEEK_CUR) == 0 &&
-                    fread(buf.data(), 1, buf.size(), fp) == buf.size();
-    if (fp) posix_fadvise(fileno(fp), 0, 0, POSIX_FADV_DONTNEED), fclose(fp);
-    if (!ok) DIE("tier: rank %d cannot read %s", rank, tier_path(id).c_str());
-    tier_state(slot, pages, buf.data(), false);
-    from_disk = true;
-    tier_disk_gets++;
+  bool from_disk = false, ok = it != tier.end();
+  const char* why = ok ? "" : "no entry on this rank";
+  if (ok && (int)pages.size() != it->second.npages) ok = false, why = "page count does not match the entry";
+  if (ok) {
+    TierEnt& e = it->second;
+    if (!e.host.empty()) {
+      tier_state(slot, pages, e.host.data(), false);
+    } else if (tier_stream) {
+      errno = 0;
+      if (!tier_read_stream(tier_path(id), slot, pages)) ok = false, why = errno ? strerror(errno) : "short read";
+      from_disk = true;
+    } else {
+      std::vector<uint8_t> buf(e.bytes);
+      errno = 0;
+      FILE* fp = fopen(tier_path(id).c_str(), "rb");
+      TierHdr hd{};
+      ok = fp && fread(&hd, sizeof hd, 1, fp) == 1 && fseek(fp, (long)hd.ntoks * 4, SEEK_CUR) == 0 &&
+           fread(buf.data(), 1, buf.size(), fp) == buf.size();
+      if (!ok) why = errno ? strerror(errno) : "short read";
+      if (fp) posix_fadvise(fileno(fp), 0, 0, POSIX_FADV_DONTNEED), fclose(fp);
+      if (ok) tier_state(slot, pages, buf.data(), false);
+      from_disk = true;
+    }
   }
+  bool all_ok = ok;
+  if (world > 1) {  // both ranks reach here for every CTL_TIER_GET, in the same order as every other collective
+    if (!tier_flag_d) CK(cudaMalloc(&tier_flag_d, sizeof(float)));
+    float f = ok ? 0.f : 1.f;
+    CK(cudaMemcpyAsync(tier_flag_d, &f, sizeof f, cudaMemcpyHostToDevice, st));
+    allreduce(tier_flag_d, 1);
+    CK(cudaMemcpyAsync(&f, tier_flag_d, sizeof f, cudaMemcpyDeviceToHost, st));
+    CK(cudaStreamSynchronize(st));
+    all_ok = f == 0.f;
+  }
+  if (!all_ok) {
+    fprintf(stderr, "ds: rank %d: tier get %016llx: %s (%s); entry dropped, the prompt is prefilled instead\n", rank,
+            (unsigned long long)id, ok ? "the other rank could not restore it" : why, tier_path(id).c_str());
+    if (it != tier.end()) {
+      if (!it->second.host.empty()) tier_host_used -= it->second.bytes;
+      if (it->second.disk) unlink(tier_path(id).c_str()), tier_disk_used -= it->second.bytes;
+      tier.erase(it);
+    }
+    tier_misses++;
+    return false;
+  }
+  TierEnt& e = it->second;
+  if (from_disk) tier_disk_gets++;
   e.used = ++tier_clock;
   tier_gets++;
   if (rank == 0)

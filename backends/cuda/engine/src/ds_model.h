@@ -152,7 +152,7 @@ class DsModel {
   // DS_TIER_WT (ds-conc, 15 Dec; default 1 = as before): 0 writes a snapshot to the disk tier only when it is evicted, not
   // when it is taken (write-through), so many agents' turns do not each pay a synchronous write. Host-only.
   int tier_wt = env_int("DS_TIER_WT", 1);
-  long tier_clock = 0, tier_puts = 0, tier_gets = 0, tier_disk_gets = 0;
+  long tier_clock = 0, tier_puts = 0, tier_gets = 0, tier_disk_gets = 0, tier_misses = 0;
   std::string tier_dir;
   bool tier_on() const { return tier_host_cap > 0 || !tier_dir.empty(); }
   // save snapshot slot sslot + its pages (covering [0, L)) under id (no-op if present: touched)
@@ -209,6 +209,7 @@ class DsModel {
   float *rope_main = nullptr, *rope_comp = nullptr;
   // TP
   void* nccl = nullptr;
+  float* tier_flag_d = nullptr;  // TP: one float for the tier-get agreement (item 30)
   int ctl = -1;
   void tp_init();
   void tier_init();

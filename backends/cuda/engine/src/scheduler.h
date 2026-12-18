@@ -1003,8 +1003,10 @@ class Scheduler {
         cache_hits++;
         cached_tokens += L;
 #if defined(DS) || defined(FN)
+      } else if (tier_L && !m.tier_get(tier_id, r->slot, std::vector<int>(r->pages.begin(), r->pages.begin() + cdiv(tier_L, PAGE)))) {
+        // 0.8.0 (item 30): the entry could not be restored (the engine logged why and dropped it): a miss, prefill from 0
+        m.reset_slot(r->slot);
       } else if (tier_L) {
-        m.tier_get(tier_id, r->slot, std::vector<int>(r->pages.begin(), r->pages.begin() + cdiv(tier_L, PAGE)));
         r->src_len = tier_L, r->src_hash = tier_id;
         r->prefilled = r->cached = tier_L;
         cache_hits++;

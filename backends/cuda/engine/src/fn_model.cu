@@ -2548,17 +2548,30 @@ bool Model::tier_get(uint64_t id, int slot, const std::vector<int>& pages) {
   auto it = tier.find(id);
   if (it == tier.end()) return false;
   TierEnt& e = it->second;
-  if ((int)pages.size() != e.npages) DIE("tier get: %zu pages for an entry of %d", pages.size(), e.npages);
+  // 0.8.0 (item 30): an entry that cannot be restored (a file deleted or truncated under the running server, a disk
+  // error, a page count that does not match) is a cache miss, never a DIE: log it, drop the entry, and return false so
+  // the scheduler resets the slot and prefills the prompt normally.
+  auto miss = [&](const char* why) {
+    fprintf(stderr, "fn: tier get %016llx: %s (%s); entry dropped, the prompt is prefilled instead\n",
+            (unsigned long long)id, why, tier_path(id).c_str());
+    if (!e.host.empty()) tier_host_used -= e.bytes;
+    if (e.disk) unlink(tier_path(id).c_str()), tier_disk_used -= e.bytes;
+    tier.erase(it);
+    tier_misses++;
+    return false;
+  };
+  if ((int)pages.size() != e.npages) return miss("page count does not match the entry");
   const double t0 = fn_now_s();
   bool from_disk = false;
   if (!e.host.empty()) {
     tier_state(slot, pages, e.host.data(), false);
   } else {
     // streamed: file -> TIER_BUF_MB pinned buffer -> device
+    errno = 0;
     bool ok = tier_io.open_read(tier_path(id).c_str(), (off_t)sizeof(FnTierHdr) + (off_t)e.L * 4);
     tier_walk(slot, pages, [&](void* dev, size_t n) { tier_io.dev_in(dev, n); }, [&](int* meta) { tier_io.host_in(meta, 16); });
     ok = tier_io.close_read() && ok;
-    if (!ok) DIE("tier: cannot read %s", tier_path(id).c_str());
+    if (!ok) return miss(errno ? strerror(errno) : "short read");
     from_disk = true;
     tier_disk_gets++;
   }
