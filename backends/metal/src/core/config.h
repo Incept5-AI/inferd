@@ -674,7 +674,8 @@ constexpr double kBig = 1e18;
   X(NC_MOE_GROUP_ALL, Experiment, None, Flag, 0, "", 0, 1, "NemoChonk (Spark, test): also group prefill-row experts by expert on the GEMV path (no gain on CUDA)") \
   X(NC_ATTN_HG, Perf, None, Atoi, 4, "", 1, 16, "NemoChonk (Spark): query heads per attention block; each K/V row is read once per group, bit-identical (1 = one head per block)") \
   X(NC_SYNC, Debug, None, Flag, 0, "", 0, 1, "NemoChonk (Spark, debug): synchronise after every kernel to locate a CUDA error") \
-  X(NC_BENCH_NOFILL, Tool, None, Flag, 0, "", 0, 1, "nc_test benchb: skip the prefill (decode timing only; cache values are zeros)") \
+  X(NC_BENCH_NOFILL, Tool, None, Flag, 0, "", 0, 1, "nc_test benchb: skip the prefill (cache values are zeros). NOT for MoE A/Bs: empty contexts concentrate routing on a few experts and overstate grouped / sorted expert gains (18 Dec: +29-35% no-fill vs +6-12% filled and +7-10% served)") \
+  X(NC_STEP_LOG, Debug, None, Atoi, 0, "", 0, 1 << 30, "nc_server: every N plain rounds, the mean wall ms a round split into outside / plan / step (GPU) / token handling; same bits") \
   X(NC_STRIDE, Tool, None, Atoi, 1, "", 1, 1 << 16, "nc_test / nc_check logits: write every Nth position's logits") \
   X(NC_DECODE_TAIL, Tool, None, Atoi, 0, "", 0, 1 << 30, "nc_test / nc_check logits: run the last N positions as one-row decode steps") \
   X(NC_VISION_BF16, Frontend, None, Flag, 0, "", 0, 1, "NemoChonk vision tower in bf16 compute (does NOT hold parity: adapter cosine 0.975 vs 0.9995; Spark: torch tower in bf16)") \

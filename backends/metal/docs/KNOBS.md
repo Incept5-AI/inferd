@@ -1,6 +1,6 @@
 # inferd knobs
 
-Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 625 knobs: 53 same-bits, 109 bit-changing, 253 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 83 experimental, 127 tooling.
+Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 626 knobs: 53 same-bits, 109 bit-changing, 253 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 84 experimental, 127 tooling.
 
 Values are those after the preset layer and before any model rule; `*` = the default has a model / machine / launch rule (see the doc). `--knobs` (or `INFERD_KNOBS=1`) prints the same table from a binary; `--print-config` prints the values a loaded server resolved.
 
@@ -452,7 +452,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `PRETOUCH` | same-bits | all | 0 | 0 | 0 | 0 | touch every page of each GPU buffer when it is allocated (it is zero then): the whole footprint is physical at load, so a server that does not fit fails at load rather than at its first step, when the untouched KV pool and scratch are first backed (GLM-5.3-Flash, 256 GB Studio, 23 Nov: free fell 30 ... |
 | `INFERD_KNOBS` | same-bits | all | 0 | 0 | 0 | 0 | 1 (or --knobs): print the knob table (class, landing class, models, default, exact / fast / legacy / ane values, resolved value) after the preset layer, then exit; no model is loaded |
 
-## debug (45)
+## debug (46)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -501,6 +501,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `HY_PROF` | experimental | all | 0 | 0 | 0 | 0 | Hy4 ops context: per-dispatch profile |
 | `PLE_IDS_STALE` | experimental | all | 0 | 0 | 0 | 0 | A/B only (wrong outputs): DFlash2 verify rows on Qwen4 keep the host's placeholder PLE n-gram ids, as 0.7.0 / 0.7.1 did |
 | `NC_SYNC` | experimental | all | 0 | 0 | 0 | 0 | NemoChonk (Spark, debug): synchronise after every kernel to locate a CUDA error |
+| `NC_STEP_LOG` | experimental | all | 0 | 0 | 0 | 0 | nc_server: every N plain rounds, the mean wall ms a round split into outside / plan / step (GPU) / token handling; same bits |
 
 ## experiment (38)
 
@@ -623,7 +624,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `SIM_TEMPS` | tooling | all | - | - | - | - | tree_sim: temperatures (1,1.5,2) |
 | `TAIL_NOWS` | tooling | all | 0 | 0 | 0 | 0 | snapgap_test: control, no tails |
 | `TAIL_ONLY` | tooling | all | - | - | - | - | snapgap_test: one tail scenario |
-| `NC_BENCH_NOFILL` | tooling | all | 0 | 0 | 0 | 0 | nc_test benchb: skip the prefill (decode timing only; cache values are zeros) |
+| `NC_BENCH_NOFILL` | tooling | all | 0 | 0 | 0 | 0 | nc_test benchb: skip the prefill (cache values are zeros). NOT for MoE A/Bs: empty contexts concentrate routing on a few experts and overstate grouped / sorted expert gains (18 Dec: +29-35% no-fill vs +6-12% filled and +7-10% served) |
 | `NC_STRIDE` | tooling | all | 1 | 1 | 1 | 1 | nc_test / nc_check logits: write every Nth position's logits |
 | `NC_DECODE_TAIL` | tooling | all | 0 | 0 | 0 | 0 | nc_test / nc_check logits: run the last N positions as one-row decode steps |
 

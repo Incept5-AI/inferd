@@ -407,6 +407,26 @@ int main(int argc, char** argv) {
           return;
         }
         // One ragged step: every decoding request's next token (1 row each), then prefill chunks within pf_rows.
+        const double t0 = now();
+        // NC_STEP_LOG=N (same bits): every N rounds, the mean wall time per round split into: outside the round (the
+        // server loop, socket I/O, the front end's pace), planning, the step (and its GPU time), and the per-row
+        // token handling (logit processing, sampling, detokenising, streaming)
+        struct StepLog {
+          double t0, t1 = 0, t2 = 0, gpu = 0; int rows = 0;
+          ~StepLog() {
+            static const int every = getenv("NC_STEP_LOG") ? atoi(getenv("NC_STEP_LOG")) : 0;
+            static double last = 0, out = 0, plan = 0, st = 0, g = 0, tk = 0; static long n = 0, rw = 0;
+            if (!every || !t1) return;
+            const double t3 = now();
+            if (last) out += t0 - last;
+            last = t3; plan += t1 - t0; st += t2 - t1; g += gpu; tk += t3 - t2; rw += rows;
+            if (++n % every == 0) {
+              fprintf(stderr, "nc_server: step log: %ld rounds, %.1f rows a round; ms a round: outside %.2f, plan %.2f, step %.2f (GPU %.2f), tokens %.2f\n",
+                      (long)every, (double)rw / every, out / every * 1e3, plan / every * 1e3, st / every * 1e3, g / every * 1e3, tk / every * 1e3);
+              out = plan = st = g = tk = 0; rw = 0;
+            }
+          }
+        } slog{t0};
         std::vector<nc::Model::Seq> seqs;
         std::vector<Req*> who;
         std::vector<int> one(streams.size());
@@ -434,8 +454,10 @@ int main(int argc, char** argv) {
         }
         if (seqs.empty()) return;
         const double t1 = now();
-        m.step(seqs);
+        slog.t1 = t1;
+        const double gpu = m.step(seqs);
         const double dt = now() - t1;
+        slog.t2 = now(); slog.gpu = gpu; slog.rows = (int)seqs.size();
         for (size_t j = 0; j < seqs.size(); j++) {
           Req* r = who[j];
           const float* row = m.logit_rows() + (size_t)j * V;
