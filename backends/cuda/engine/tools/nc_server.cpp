@@ -58,6 +58,7 @@ struct Req : srv::Stream {
 // request's prompt end; hsnap / hsnapst = the state at the end of its leading system prompt (NC_SNAP_SYS), so a
 // request with the same system prompt and a different question (a document pack: the gateway warms it with "Ready?")
 // resumes there. Invariant: hsnap is a prefix of snap and of toks (a slot is only ever extended from a whole match).
+constexpr int kSnapMinRows = 17;  // NC_SNAP_SYS: the smallest chunk that may end at a system-prompt snapshot
 struct Slot { long long owner = -1; std::vector<int> toks, snap, hsnap; std::vector<char> snapst, hsnapst; double used = 0; };
 
 int main(int argc, char** argv) {
@@ -104,7 +105,13 @@ int main(int argc, char** argv) {
       const int snap_at = P >= 2 && p[P - 2] == 34 && p[P - 1] == 35 ? P - 2 : P;
       return sys_min > 0 && h >= sys_min && h < snap_at ? h : 0;
     };
-    auto stop_at = [](const Req* r, int pos, int snap_at, int P) { return pos < r->hint ? r->hint : pos < snap_at ? snap_at : P; };
+    // The chunk that ends at the system prompt's end must carry >= kSnapMinRows rows: a shorter one runs on the small-row
+    // kernels (Mac: per-pair experts under 17 rows; Spark: GEMV <= 8, grouped experts under 16) where 0.8.0 computed those
+    // rows in a larger chunk, a reorder that failed the 8k KV8 KL leg (18 Dec). Such a request gets no snapshot.
+    auto stop_at = [](Req* r, int pos, int snap_at, int P, int budget) {
+      if (pos < r->hint && r->hint - pos <= budget && r->hint - pos < kSnapMinRows) r->hint = 0;
+      return pos < r->hint ? r->hint : pos < snap_at ? snap_at : P;
+    };
     auto save_hint = [&](Req* r) {  // the system-prompt snapshot, unless this request resumed at or past it
       if (r->hint && (int)r->fed.size() == r->hint && r->cached < r->hint) {
         slots[r->slot].hsnap = r->fed;
@@ -182,7 +189,7 @@ int main(int argc, char** argv) {
           const int P = (int)r->prompt.size();
           const int snap_at = P >= 2 && r->prompt[P - 2] == 34 && r->prompt[P - 1] == 35 ? P - 2 : P;
           const int pos = (int)r->fed.size();
-          const int n = std::min<int>(pf_rows, stop_at(r, pos, snap_at, P) - pos);
+          const int n = std::min<int>(pf_rows, stop_at(r, pos, snap_at, P, pf_rows) - pos);
           const double t1 = now();
           m.step(r->slot, r->prompt.data() + pos, pos, n, 1, r->embeds.empty() ? nullptr : r->embeds.data(),
                  r->eix.empty() ? nullptr : r->eix.data() + pos);
@@ -272,7 +279,7 @@ int main(int argc, char** argv) {
             const int P = (int)r->prompt.size();
             const int snap_at = P >= 2 && r->prompt[P - 2] == 34 && r->prompt[P - 1] == 35 ? P - 2 : P;
             const int pos = (int)r->fed.size();
-            const int n = std::min<int>(budget, stop_at(r, pos, snap_at, P) - pos);
+            const int n = std::min<int>(budget, stop_at(r, pos, snap_at, P, budget) - pos);
             budget -= n;
             seqs.push_back({r->slot, pos, n, r->prompt.data() + pos, 1, r->embeds.empty() ? nullptr : r->embeds.data(),
                             r->eix.empty() ? nullptr : r->eix.data() + pos});
@@ -462,7 +469,7 @@ int main(int argc, char** argv) {
           const int P = (int)r->prompt.size();
           const int snap_at = P >= 2 && r->prompt[P - 2] == 34 && r->prompt[P - 1] == 35 ? P - 2 : P;
           const int pos = (int)r->fed.size();
-          const int n = std::min<int>(budget, stop_at(r, pos, snap_at, P) - pos);
+          const int n = std::min<int>(budget, stop_at(r, pos, snap_at, P, budget) - pos);
           budget -= n;
           seqs.push_back({r->slot, pos, n, r->prompt.data() + pos, 1, r->embeds.empty() ? nullptr : r->embeds.data(),
                           r->eix.empty() ? nullptr : r->eix.data() + pos});

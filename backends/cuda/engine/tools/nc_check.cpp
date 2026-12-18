@@ -91,7 +91,7 @@ int main(int argc, char** argv) {
       const int n = (int)s.size();
       for (int p = 0; p < n;) {
         int T = p >= n - tail ? 1 : std::min<int>(chunk, std::max(1, n - tail) - p);
-        if (p < split && p + T > split) T = split - p;  // NC_SPLIT_AT: nc_server's NC_SNAP_SYS chunk boundary
+        if (p < split && p + T > split && split - p >= 17) T = split - p;  // NC_SPLIT_AT: nc_server's NC_SNAP_SYS chunk boundary (none when it would leave a chunk under 17 rows, as nc_server)
         const int nout = cmd == "logits" ? T : 1;
         gpu += m.step(0, s.data() + p, p, T, nout, emb.empty() ? nullptr : emb.data(), emb.empty() ? nullptr : eix.data() + p);
         if (f)
