@@ -56,6 +56,7 @@ struct Req : srv::Stream {
 struct Slot { long long owner = -1; std::vector<int> toks, snap; std::vector<char> snapst; double used = 0; };
 
 int main(int argc, char** argv) {
+  knob::init(argc, argv, "nc_server");
   if (argc < 3) { fprintf(stderr, "usage: nc_server <model_dir> <socket> [max_running] [max_ctx] [prefill_rows]\n"); return 1; }
   const int max_running = argc > 3 ? atoi(argv[3]) : 4, max_ctx = argc > 4 ? atoi(argv[4]) : 2048;
   const int pf_rows = argc > 5 ? atoi(argv[5]) : 512;
@@ -82,7 +83,7 @@ int main(int argc, char** argv) {
     fprintf(stderr, "nc_server: loaded %.1f GiB in %.0f s; %d slots x %d tokens, %d prefill rows a step; %.1f GiB device memory in use (of %.1f; unified)%s\n",
             m.weight_bytes / 1073741824.0, now() - t0, nslot, cap, pf_rows, gpu_used_gib(), gpu_total_gib(), m.dsa ? "; DSA indexer on" : "");
     std::vector<Slot> slots(nslot);
-    const int ls = srv::listen_unix(argv[2], 4, false);
+    const int ls = srv::listen_unix(argv[2], 4, true, "nc_server: socket");  // owner-only (0600), as ds_server (run.sh checks the mode)
     if (ls < 0) return 1;
     fprintf(stderr, "nc_server: listening on %s\n", argv[2]);
     const int V = m.cfg.V;
@@ -385,6 +386,26 @@ int main(int argc, char** argv) {
           return;
         }
         // One ragged step: every decoding request's next token (1 row each), then prefill chunks within pf_rows.
+        const double t0 = now();
+        // NC_STEP_LOG=N (same bits): every N rounds, the mean wall time per round split into: outside the round (the
+        // server loop, socket I/O, the front end's pace), planning, the step (and its GPU time), and the per-row
+        // token handling (logit processing, sampling, detokenising, streaming)
+        struct StepLog {
+          double t0, t1 = 0, t2 = 0, gpu = 0; int rows = 0;
+          ~StepLog() {
+            static const int every = knob::i(KN::NC_STEP_LOG);
+            static double last = 0, out = 0, plan = 0, st = 0, g = 0, tk = 0; static long n = 0, rw = 0;
+            if (!every || !t1) return;
+            const double t3 = now();
+            if (last) out += t0 - last;
+            last = t3; plan += t1 - t0; st += t2 - t1; g += gpu; tk += t3 - t2; rw += rows;
+            if (++n % every == 0) {
+              fprintf(stderr, "nc_server: step log: %ld rounds, %.1f rows a round; ms a round: outside %.2f, plan %.2f, step %.2f (GPU %.2f), tokens %.2f\n",
+                      (long)every, (double)rw / every, out / every * 1e3, plan / every * 1e3, st / every * 1e3, g / every * 1e3, tk / every * 1e3);
+              out = plan = st = g = tk = 0; rw = 0;
+            }
+          }
+        } slog{t0};
         std::vector<nc::Model::Seq> seqs;
         std::vector<Req*> who;
         std::vector<int> one(streams.size());
@@ -412,8 +433,10 @@ int main(int argc, char** argv) {
         }
         if (seqs.empty()) return;
         const double t1 = now();
-        m.step(seqs);
+        slog.t1 = t1;
+        const double gpu = m.step(seqs);
         const double dt = now() - t1;
+        slog.t2 = now(); slog.gpu = gpu; slog.rows = (int)seqs.size();
         for (size_t j = 0; j < seqs.size(); j++) {
           Req* r = who[j];
           const float* row = m.logit_rows() + (size_t)j * V;
