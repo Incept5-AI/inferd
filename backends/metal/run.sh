@@ -1,6 +1,6 @@
 #!/bin/zsh
 # Start, stop or inspect inferd + the OpenAI front end on one port.
-#   run.sh start --model 27b|27b-8bit|flash-next|inkling|nemochonk|<dir> [--draft <dir>|<name>|none] [--port 8300] [--agents N] [--context N]
+#   run.sh start --model 27b|27b-8bit|flash-next|inkling|nemochonk|nemochonk-flash|<dir> [--draft <dir>|<name>|none] [--port 8300] [--agents N] [--context N]
 #                [--agent-context N] [--kv GiB] [--snapshots N] [--spill <dir>|off] [--exact] [--over-budget] [--dry-run]
 #                [--print-config]   load the model as this start would, print every knob as the engine resolved it
 #                               (with DRAFT_CHOICE / DRAFT_REASON: which drafter and why), exit; no front end
@@ -46,7 +46,10 @@
 #                               not fit; the checkpoint's MTP head drafts (depth 1) for starts of up to 4 agents (where it
 #                               was measured to pay; nc_server drafts for at most 4 decoding requests); --draft none or
 #                               MTP=0|1 overrides. The front end's tokenizer / template view (tools/nc_hfview.py) is
-#                               built once per checkpoint in INFERD_CACHE/nc. NemoChonk-Flash 422B is not part of 0.8.0.
+#                               built once per checkpoint in INFERD_CACHE/nc. NemoChonk-Flash 422B-A24B (named model
+#                               `nemochonk-flash`, 0.8.1) runs on the same engine on a 512 GB Mac Studio (231 GiB of
+#                               weights; refused on smaller Macs, --over-budget overrides), sized the same way from
+#                               its own allocation fit.
 #                               Removed after v0.7.2 (refused with a pointer to that release): Hy4-flash, GLM-5.3-Flash, GLM-5.3
 #                               and the small Qwen3.5 dense builds (0.8B / 2B / 4B / 9B).
 #                               DeepSeek: Engram tables (tools/ds_engram_tables.py) and, for a checkpoint without a chat
@@ -288,9 +291,14 @@ metal_budget() {
 # 56.05 + 12.930 N C / 1e6 + 0.0319 N + 1.73 C / 1e6; the KV8 + IXQ=2 opt-ins (NC_KV8=1 NC_IXQ=2) 54.13 + 4.885 N C
 # / 1e6 + 0.0303 N + 1.91 C / 1e6 (with MTP 56.05 + 5.575, 0.0306, 1.68). Plus 5.7 GiB for the front end's vision tower
 # at its largest image (1540 x 1540, bf16-stored weights) and a 0.5 GiB margin.
-nc_est() {  # N C MTP(0|1) -> estimated GiB in REPLY (the engine's allocation + the tower + the margin)
+# NemoChonk-Flash 422B-A24B (0.8.1, NC_FLASH=1): least-squares fit of 20 actual starts on the 512 GB Mac Studio (1 x 8k
+# .. 64 x 64k and 1 x 1M; max error 0.05 / 0.20 GiB): 231.65 + 17.167 N C / 1e6 + 0.0628 N + 1.89 C / 1e6; MTP head
+# 238.05 + 18.606 N C / 1e6 + 0.0681 N + 1.68 C / 1e6 (the same tower and margin as Nano). Default 64 x 65536: ~314 GiB.
+nc_est() {  # N C MTP(0|1) -> estimated GiB in REPLY (the engine's allocation + the tower + the margin); NC_FLASH=1: Flash
   local -F f a b c
-  if [[ ${NC_KV8:-0} == 1 ]]; then
+  if (( ${NC_FLASH:-0} )); then  # Flash: exact only (its 8-bit caches were not measured; NC_KV8 keeps this, larger, estimate)
+    if (( $3 )); then f=238.05 a=18.606 b=0.0681 c=1.68; else f=231.65 a=17.167 b=0.0628 c=1.89; fi
+  elif [[ ${NC_KV8:-0} == 1 ]]; then
     if (( $3 )); then f=56.05 a=5.575 b=0.0306 c=1.68; else f=54.13 a=4.885 b=0.0303 c=1.91; fi
   else
     if (( $3 )); then f=56.05 a=12.930 b=0.0319 c=1.73; else f=54.14 a=11.434 b=0.0311 c=1.94; fi
@@ -298,7 +306,8 @@ nc_est() {  # N C MTP(0|1) -> estimated GiB in REPLY (the engine's allocation + 
   REPLY=$(printf %.1f $(( f + a * $1 * $2 / 1e6 + b * $1 + c * $2 / 1e6 + 5.7 + 0.5 )))
 }
 nc_size() {  # -> RUNNING MAXCTX STEP NC_MTP NC_EST NC_BUDGET NC_FIT; agents / context the user set are never changed
-  [[ -n $o_agents ]] || RUNNING=$(( RAM_GB >= 256 ? 64 : 16 ))
+  if (( ${NC_FLASH:-0} )); then [[ -n $o_agents ]] || RUNNING=64
+  else [[ -n $o_agents ]] || RUNNING=$(( RAM_GB >= 256 ? 64 : 16 )); fi
   [[ -n $o_ctx ]] || MAXCTX=65536
   int_in agents "$RUNNING" 1 4096
   int_in max_ctx "$MAXCTX" 2048 1048576
@@ -915,8 +924,11 @@ elif [[ ${1:-} == start ]]; then
   # NemoChonk (Mistral's consolidated format: params.json with a hybrid layer pattern and GDP mixers, no config.json)
   if (( ! INK )) && [[ -z $BR && -n ${MODEL:-} && ! -f $MODEL/config.json && -f $MODEL/params.json ]] &&
      grep -q '"hybrid_layer_pattern"' $MODEL/params.json && grep -q '"gdp"' $MODEL/params.json; then
-    grep -q -E '"dim": *3072[,}]' $MODEL/params.json ||
-      need "$MODEL is a NemoChonk checkpoint other than Nano 95B-A7B (params.json dim is not 3072): 0.8.0 serves NemoChonk Nano only"
+    NC_FLASH=0
+    if grep -q -E '"dim": *5632[,}]' $MODEL/params.json && grep -q -E '"n_layers": *92[,}]' $MODEL/params.json; then NC_FLASH=1
+    elif ! grep -q -E '"dim": *3072[,}]' $MODEL/params.json; then
+      need "$MODEL is a NemoChonk checkpoint other than Nano 95B-A7B or Flash 422B-A24B (params.json dim / n_layers): not served"
+    fi
     BR=nc
   fi
   if [[ -n $BR ]]; then
@@ -933,8 +945,9 @@ elif [[ ${1:-} == start ]]; then
              fi ;;
       nc)    nc_size
              BRNAME="NemoChonk Nano 95B-A7B" BRMIN=96
+             (( NC_FLASH )) && BRNAME="NemoChonk-Flash 422B-A24B (a 512 GB Mac Studio)" BRMIN=512
              (( NC_FIT )) || [[ ${INFERD_OVER_BUDGET:-0} == 1 ]] ||
-               need "NemoChonk Nano $RUNNING x $MAXCTX needs about $NC_EST GiB (weights, KV, state, the vision tower) of this Mac's $NC_BUDGET GiB Metal budget: lower --agents or --context (--over-budget starts it anyway)"
+               need "${BRNAME%% (*} $RUNNING x $MAXCTX needs about $NC_EST GiB (weights, KV, state, the vision tower) of this Mac's $NC_BUDGET GiB Metal budget: lower --agents or --context (--over-budget starts it anyway)"
              SIZING="$SIZING, ${NC_EST} of $NC_BUDGET GiB estimated$( (( NC_MTP )) && print -r -- ', MTP head drafting (depth 1)')" ;;
     esac
     # EXL3 packs (Mia 1214: ~192 GiB resident, Engram from DS_ENGRAM_FP8 on disk) and DS_X3_EXPERTS (a pack's experts

@@ -22,7 +22,7 @@
 # docs/RESULTS.md used. Memory: the 27B 4-bit runs on the 32 GB M6, the 8-bit on the 64 GB M5 Pro, Flash-Next needs
 # ~170 GiB (docs/FEATURES.md: Mac Studio only). z-lab/Qwen3.8-27B-DFlash2 is byte-identical to the incoai drafter (same
 # sha256 for model.safetensors and the same config.json).
-INFERD_MODEL_NAMES=(27b 27b-8bit flash-next inkling nemochonk)
+INFERD_MODEL_NAMES=(27b 27b-8bit flash-next inkling nemochonk nemochonk-flash)
 # Drafter-only names (0.7.1): `run.sh start --draft <name>` and `install.sh --model <name>` find or download just the
 # drafter, for a target given by folder or GGUF. q4-dflash: RadixArk's DFlash2 drafter for Qwen4-35B-A3B (the source of
 # the FITQ / TensorFold build; one BF16 model.safetensors, 790 MB). q4-dflash-inco: Inco AI's fine-tune of it on long
@@ -96,6 +96,12 @@ model_info() {
                 MI_REV=9cd610c3f4de49ebdaed5ca745acee74757713d6
                 MI_FACTS="NemoChonk 72 3072 - -" MI_EQUIV=()
                 MI_DRAFT_REPO= MI_DRAFT_DIR= MI_DRAFT_REV= MI_DRAFT_FACTS= MI_DRAFT_EQUIV=() MI_MTP=0 ;;  # MTP: run.sh nc_size decides (agents <= 4)
+    # Mistral NemoChonk-Flash 422B-A24B Preview (0.8.1): the same engine and format as Nano, 241 GB of weights (13 shards):
+    # a 512 GB Mac Studio. Its MTP head drafts (depth 1) for starts of up to 4 agents, as Nano's.
+    nemochonk-flash) MI_REPO=mistralai/NemoChonk-Flash-422B-A24B-Preview MI_DIR=NemoChonk-Flash-422B-A24B-Preview MI_MIN_GB=512
+                MI_REV=418b84aa0a1f4c912fe220f544f515a44b259389
+                MI_FACTS="NemoChonk 92 5632 - -" MI_EQUIV=()
+                MI_DRAFT_REPO= MI_DRAFT_DIR= MI_DRAFT_REV= MI_DRAFT_FACTS= MI_DRAFT_EQUIV=() MI_MTP=0 ;;
     *) return 1 ;;
   esac
 }

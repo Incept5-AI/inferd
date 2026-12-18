@@ -18,6 +18,7 @@ DGX Spark / GB10) in `backends/cuda/`.
 | **Gemma-4** (31B) | MLX | none | none in 0.5.0 (text only) | by size |
 | **Muse Glimmer 30B** | MLX | none | images | by size |
 | **Mistral NemoChonk Nano 95B-A7B** (0.8.0) | Mistral's own `mistralai/NemoChonk-Nano-95B-A7B-Preview` (consolidated format: bf16 linears + MXFP4 experts; named model `nemochonk`) | the checkpoint's MTP head (depth 1) for starts of up to 4 agents (nc_server drafts for up to 4 decoding requests; +40-60% at 1-4 agents, replies identical to plain); `--draft none` / `MTP=0\|1` override | images (Pixtral-class tower in the front end, f32 compute) | 96 GB (sized to the Metal budget; tested on Mac Studio M5 Ultra 256 / 512 GB) |
+| **Mistral NemoChonk-Flash 422B-A24B** (0.8.1) | `mistralai/NemoChonk-Flash-422B-A24B-Preview` (the same format; named model `nemochonk-flash`) | the checkpoint's MTP head (depth 1) for starts of up to 4 agents, as Nano (+85% at one stream, replies identical to plain) | images (the same front-end tower) | Mac Studio, 512 GB (231 GiB of weights) |
 | **DeepSeek V4.1 Flash** | MLX oQ4e (`mlx-community/DeepSeek-V4.1-Flash-1214-oQ4e-mtp`; the 1017 oQ4e still loads) | none | images | Mac Studio, 512 GB |
 
 Any checkpoint of a supported family starts by path (`run.sh start --model /path/to/checkpoint`); the named starts
@@ -30,7 +31,12 @@ folder holding Mistral's `params.json`) picks. The start is sized to the Mac's M
 allocations (weights 54 GiB, 12 KB of KV and indexer keys a token, 32 MB a slot, plus room for the vision tower): 64
 agents x 64k on 256 GB+ Macs, 16 x 64k on 128 GB, fewer where that does not fit; `--agents` / `--context` change them.
 Presets: `exact` and `fast` are the same for NemoChonk (its 8-bit KV and indexer caches, `NC_KV8=1` / `NC_IXQ=1|2`, are
-capacity opt-ins that did not pass the formal KL gate; see docs/KNOBS.md). NemoChonk-Flash 422B is not part of 0.8.0.
+capacity opt-ins that did not pass the formal KL gate; see docs/KNOBS.md).
+
+NemoChonk-Flash 422B-A24B (0.8.1) runs on the same engine on a Mac Studio with 512 GB (`run.sh start --model
+nemochonk-flash`; refused on smaller Macs, `--over-budget` overrides), sized the same way from its own allocation fit.
+Its output matches an independent fp32 implementation at the bf16 noise floor (many-position KL 0.0009); its longer
+speed, capacity and quality runs are still going.
 
 DeepSeek V4.1 Flash runs on its own engine server, which `run.sh start --model <dir>` picks from the checkpoint's
 `model_type`. It is Mac Studio-class (a start on a smaller Mac is refused; `--over-budget` overrides) and starts with
