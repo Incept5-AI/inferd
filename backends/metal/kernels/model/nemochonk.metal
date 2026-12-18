@@ -60,6 +60,8 @@ NC_MV16("nc_mv16_m0", 0, 4)
 NC_MV16("nc_mv16_m2", 2, 4)
 NC_MV16("nc_mv16_r8_m0", 0, 8)
 NC_MV16("nc_mv16_r8_m2", 2, 8)
+NC_MV16("nc_mv16_r16_m0", 0, 16)  // 9-16 rows, one weight read (a row's sum: the same expression as R = 4 / 8)
+NC_MV16("nc_mv16_r32_m0", 0, 32)  // 17-32 rows
 
 // ---- embedding into the 3 streams: S[t][s][d] = E[tok[t]][d]
 // image rows (imap[t] >= 0) take their row of imgb (the vision adapter's output) instead of the token embedding
@@ -364,6 +366,7 @@ kernel void nc_topk(device const float* L [[buffer(0)]], device const float* bia
 // ---- routed combine: r = bf16(sum_j wt[j] ye[t K + j]); out = w * rmsnorm(r) (latent L = 768). grid T x 256 threads
 kernel void nc_moe_comb(device const bfloat* Ye [[buffer(0)]], device const float* wt [[buffer(1)]],
                         device const bfloat* w [[buffer(2)]], device bfloat* Y [[buffer(3)]], constant NcComb& a [[buffer(4)]],
+                        device const int* inv [[buffer(5)]], constant int& sorted [[buffer(6)]],
                         uint t [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
                         uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
   threadgroup float red[8];
@@ -372,7 +375,10 @@ kernel void nc_moe_comb(device const bfloat* Ye [[buffer(0)]], device const floa
   int n = 0;
   for (int d = tid; d < a.L; d += 256, n++) {
     float acc = 0;
-    for (int j = 0; j < a.K; j++) acc = fma(wt[(size_t)t * a.K + j], float(Ye[((size_t)t * a.K + j) * a.L + d]), acc);
+    for (int j = 0; j < a.K; j++) {
+      const size_t r = sorted ? (size_t)inv[(size_t)t * a.K + j] : (size_t)t * a.K + j;  // sorted: the pair's sorted row
+      acc = fma(wt[(size_t)t * a.K + j], float(Ye[r * a.L + d]), acc);
+    }
     acc = float(bfloat(acc));
     v[n] = acc;
     ss = fma(acc, acc, ss);
@@ -664,4 +670,10 @@ kernel void nc_plan1(device const int* idx [[buffer(0)]], device int* plan [[buf
   plan[1 + 2 * g] = idx[g];
   plan[2 + 2 * g] = 1;
   plan[1 + 2 * K + 8 * g] = g;  // maxg = K, group stride 8 (XMR)
+}
+// ---- experiment (DVFS): one threadgroup spinning ~n iterations, to keep the GPU busy from a second queue
+kernel void nc_spin(device float* x [[buffer(0)]], constant int& n [[buffer(1)]], uint tid [[thread_position_in_grid]]) {
+  float a = x[tid];
+  for (int i = 0; i < n; i++) a = fma(a, 1.0000001f, 1e-7f);
+  x[tid] = a;
 }

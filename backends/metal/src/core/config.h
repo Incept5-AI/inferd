@@ -658,6 +658,31 @@ constexpr double kBig = 1e18;
   X(TAIL_NOWS, Tool, None, Present, 0, "", 0, 1, "snapgap_test: control, no tails") \
   X(TAIL_ONLY, Tool, None, Str, 0, "", -kBig, kBig, "snapgap_test: one tail scenario") \
   \
+  /* ---- NemoChonk (lane nemochonk, 18 Dec): Mac (nc_server / nc_test) and Spark (nc-spark) share this set; read in models/nemochonk/model.h, tools/nc_*.mm and the Spark port ---- */ \
+  X(NC_KV8, Correctness, Approx, Flag, 0, "", 0, 1, "NemoChonk: int8 K/V + a scale per position (MQA, one KV head). KL vs exact at the path floor (0.00071-0.00075, image 0.0044); fast candidate") \
+  X(NC_IXQ, Correctness, Approx, Atoi, 0, "", 0, 2, "NemoChonk DSA indexer key cache: 0 f32, 1 bf16, 2 int8 + scale. KL 0.0003-0.0007 (floor); fast candidate") \
+  X(NC_W8, Correctness, Approx, Atoi, 0, "", 0, 2, "OPT-IN, in no preset: MXFP8 copies of the bf16 linears for steps of <= 8 rows (1: the checkpoint's 1x32 scales; 2: also GDP / latent with computed scales). FAILS D10: 1,900-token decode KL 0.00285 / 0.00466 vs floor 0.00075 (Mac and Spark agree). Gain: one-row decode 48 -> 62 / 67 tok/s (Studio)") \
+  X(NC_MOE_PERPAIR, Correctness, Exact, Flag, 0, "", 0, 1, "NemoChonk: 1 = routed experts per pair everywhere (no grouping); same bits") \
+  X(NC_GROUP_MAX, Perf, None, Atoi, 2, "", 0, 1 << 16, "NemoChonk (Mac): group decode rows' experts (ds_xqmv) only in steps of <= this many grouped rows; same bits. +6% one row, -5% at 4-32 agents") \
+  X(NC_ROW_MAX, Correctness, Exact, Atoi, 16, "", 8, 32, "NemoChonk (Mac): bf16 linears of 9..N-row steps on the fixed-order row kernel instead of MLX's GEMM (D16 reorder, KL-gated). B=16 254 -> 282 tok/s; 8 = the old route") \
+  X(NC_SORT_MIN, Correctness, Exact, Atoi, 33, "", 1, 1 << 30, "NemoChonk (Mac, NAX): steps of >= N rows run routed experts sorted by expert on MLX's gather_qmm (D16 reorder, KL-gated); 4k prefill 1,125 -> 2,919 tok/s") \
+  X(NC_SORT_NAX, Perf, None, Flag, 1, "", 0, 1, "NC_SORT_MIN path: 1 NAX gather_qmm, 0 MLX's simdgroup-matrix gather_qmm (slower)") \
+  X(NC_FUSE, Correctness, Exact, Flag, 1, "", 0, 1, "NemoChonk (Mac): fuse each wide-residual write with the next reads; same bits") \
+  X(NC_HEAT, Perf, None, Atoi, 0, "", 0, 1 << 30, "nc_server / nc_test bench (Mac): a spinning kernel on a second queue while requests run (N iterations a dispatch), so the GPU clock stays up between light steps; same bits. 200000: one-row decode 23.4 -> 17.7 ms GPU/token") \
+  X(NC_MOE_MMA, Correctness, Exact, Flag, 1, "", 0, 1, "NemoChonk (Spark): prefill-row routed experts on the tensor cores (k_xmma: bf16 mma of the exactly dequantised MXFP4 weights, f32 sums in another order; a reorder, KL-gated). 0 = per-pair GEMV") \
+  X(NC_MOE_MMA_MIN, Perf, None, Atoi, 160, "", 0, 1 << 30, "NemoChonk (Spark): the fewest prefill-row expert pairs in a step that use NC_MOE_MMA") \
+  X(NC_MOE_GROUP_ALL, Experiment, None, Flag, 0, "", 0, 1, "NemoChonk (Spark, test): also group prefill-row experts by expert on the GEMV path (no gain on CUDA)") \
+  X(NC_ATTN_HG, Perf, None, Atoi, 4, "", 1, 16, "NemoChonk (Spark): query heads per attention block; each K/V row is read once per group, bit-identical (1 = one head per block)") \
+  X(NC_SYNC, Debug, None, Flag, 0, "", 0, 1, "NemoChonk (Spark, debug): synchronise after every kernel to locate a CUDA error") \
+  X(NC_STRIDE, Tool, None, Atoi, 1, "", 1, 1 << 16, "nc_test / nc_check logits: write every Nth position's logits") \
+  X(NC_DECODE_TAIL, Tool, None, Atoi, 0, "", 0, 1 << 30, "nc_test / nc_check logits: run the last N positions as one-row decode steps") \
+  X(NC_VISION_BF16, Frontend, None, Flag, 0, "", 0, 1, "NemoChonk vision tower in bf16 compute (does NOT hold parity: adapter cosine 0.975 vs 0.9995; Spark: torch tower in bf16)") \
+  X(NC_VISION_WSTORE, Frontend, None, Str, 0, "", -kBig, kBig, "NemoChonk vision (Mac): f32 = store the tower's weights as f32 copies; default bf16 storage upcast per matmul (same numbers, 3.1 vs 6.2 GiB)") \
+  X(NC_VISION_F32_LAYERS, Frontend, None, Str, 0, "", -kBig, kBig, "NemoChonk vision (test): with NC_VISION_BF16, tower layers kept in f32") \
+  X(NC_VISION_STATS, Frontend, None, Flag, 0, "", 0, 1, "NemoChonk vision (test): print per-layer activation maxima") \
+  X(NC_VISION_PATCH_BUDGET, Frontend, None, Atoi, 12100, "", 1, 1 << 30, "NemoChonk vision (Spark front end, vision_torch.py): patches per tower pass; images are batched under it, attention per image") \
+  X(INFERD_NC_THINK_OFF, Frontend, None, Str, 0, "", -kBig, kBig, "NemoChonk profile: low = thinking-off is plain effort low (default: effort low + an empty [THINK][/THINK])") \
+  \
   /* ---- read by frontend/serve.py and run.sh (registered for the unknown-knob check) ---- */ \
   X(INFERD_API_KEY, Frontend, None, Str, 0, "", -kBig, kBig, "front end") X(INFERD_EQUIVALENT, Frontend, None, Str, 0, "", -kBig, kBig, "run.sh") \
   X(INFERD_EVENT_QUEUE, Frontend, None, Str, 0, "", -kBig, kBig, "front end") X(INFERD_CLIENT_STALL, Frontend, None, Str, 0, "", -kBig, kBig, "front end") X(INFERD_EVENT_TIMEOUT, Frontend, None, Str, 0, "", -kBig, kBig, "front end") \

@@ -957,10 +957,15 @@ class NemoChonkVision:
         # f32 by default: the tower's residual activations reach ~3e5 and its bf16 linears then drift (adapter cosine vs the
         # f32 reference 0.988 bf16 / 0.9995 f32 on an unresized photo; 3.5 vs 6.7 GiB MLX peak). NC_VISION_BF16=1: bf16.
         self.dt = mx.bfloat16 if os.environ.get("NC_VISION_BF16") == "1" else mx.float32
+        # The checkpoint's weights are bf16, so the f32 tower's weights are those bf16 values exactly: keep them stored
+        # as bf16 and upcast per matmul (NC_VISION_WSTORE=f32 stores f32 copies instead). Same numbers as f32 storage;
+        # half the resident memory (3.1 vs 6.2 GiB). The bf16-compute tower (NC_VISION_BF16=1) does not hold parity
+        # (adapter cosine 0.975 vs 0.9995 on a resized photo, and no subset of up to 8 layers kept in f32 restores it).
+        self.wstore = mx.float32 if os.environ.get("NC_VISION_WSTORE") == "f32" else mx.bfloat16
         # NC_VISION_F32_LAYERS="i,j,..." (with NC_VISION_BF16=1): these transformer layers keep f32 weights / matmuls
         f32l = os.environ.get("NC_VISION_F32_LAYERS", "")
         self.f32_layers = {int(x) for x in f32l.split(",") if x.strip() != ""}
-        bf = lambda k: w[k].astype(self.dt)
+        bf = lambda k: w[k].astype(self.wstore if self.dt == mx.float32 else self.dt)
         cw = bf("vision_encoder.patch_conv.weight")  # [D, 3, p, p]
         self.w_patch = cw.reshape(cw.shape[0], -1)
         self.ln_pre = bf("vision_encoder.ln_pre.weight")
@@ -968,7 +973,7 @@ class NemoChonkVision:
         for i in range(self.nl):
             L = f"vision_encoder.transformer.layers.{i}."
             ld = mx.float32 if i in self.f32_layers else self.dt
-            lw = lambda k: w[k].astype(ld)
+            lw = lambda k: w[k].astype(self.wstore if ld == mx.float32 else ld)
             self.layers.append(dict(
                 dt=ld, an=lw(L + "attention_norm.weight"), fn=lw(L + "ffn_norm.weight"),
                 qkv=mx.concatenate([lw(L + "attention.wq.weight"), lw(L + "attention.wk.weight"), lw(L + "attention.wv.weight")]),
@@ -1025,7 +1030,8 @@ class NemoChonkVision:
         x = a.reshape(Hp, p, Wp, p, 3).transpose(0, 2, 4, 1, 3).reshape(Hp * Wp, 3 * p * p)  # rows (y, x), (c, ky, kx)
         # the residual stream stays f32 (its activations reach ~3e5: in bf16 the tower drifts to cosine 0.955 against
         # the f32 reference on a photo, 0.9995 with an f32 stream); linears in the tower's dtype
-        h = (mx.array(x).astype(self.dt) @ self.w_patch.T).astype(mx.float32)
+        cw = lambda w_, dt_: w_ if w_.dtype == dt_ else w_.astype(dt_)  # stored bf16 -> the compute dtype
+        h = (mx.array(x).astype(self.dt) @ cw(self.w_patch, self.dt).T).astype(mx.float32)
         self.taps = {"patch_embeds": h}
         f32 = lambda w_: w_.astype(mx.float32)
         h = mx.fast.rms_norm(h, f32(self.ln_pre), 1e-5)
@@ -1043,16 +1049,16 @@ class NemoChonkVision:
         for L in self.layers:
             dt = L["dt"]
             n = mx.fast.rms_norm(h, f32(L["an"]), 1e-5).astype(dt)
-            qkv = n @ L["qkv"].T
+            qkv = n @ cw(L["qkv"], dt).T
             q, k, v = (qkv[:, i * D:(i + 1) * D].reshape(N, H, hd) for i in range(3))
             q, k = rope(q, dt), rope(k, dt)
             q, k, v = (t.transpose(1, 0, 2)[None] for t in (q, k, v))
             o = mx.fast.scaled_dot_product_attention(q, k, v, scale=hd ** -0.5)
-            h = h + (o[0].transpose(1, 0, 2).reshape(N, D) @ L["wo"].T).astype(mx.float32)
+            h = h + (o[0].transpose(1, 0, 2).reshape(N, D) @ cw(L["wo"], dt).T).astype(mx.float32)
             n = mx.fast.rms_norm(h, f32(L["fn"]), 1e-5).astype(dt)
-            gu = n @ L["w13"].T
+            gu = n @ cw(L["w13"], dt).T
             g, u = gu[:, :L["w2"].shape[1]], gu[:, L["w2"].shape[1]:]
-            h = h + ((nn_silu(g) * u) @ L["w2"].T).astype(mx.float32)
+            h = h + ((nn_silu(g) * u) @ cw(L["w2"], dt).T).astype(mx.float32)
             mx.eval(h)
             if os.environ.get("NC_VISION_STATS") == "1":
                 self.layer_max.append(float(mx.abs(h).max()))
@@ -1060,14 +1066,14 @@ class NemoChonkVision:
         h = mx.fast.rms_norm(h, f32(self.pre_norm), 1e-5).astype(self.dt)
         m = self.m
         h = h.reshape(ht, m, wt, m, D).transpose(0, 2, 4, 1, 3).reshape(ht * wt, D * m * m)  # channel-major (F.unfold)
-        h = h @ self.merge_w.T
+        h = h @ cw(self.merge_w, self.dt).T
         self.taps["merged"] = h
-        z = (h @ self.w_in.T).astype(mx.float32)
+        z = (h @ cw(self.w_in, self.dt).T).astype(mx.float32)
         if self.gelu_tanh:
             z = 0.5 * z * (1.0 + mx.tanh(0.7978845608028654 * (z + 0.044715 * z * z * z)))
         else:
             z = z * 0.5 * (1.0 + mx.erf(z * 0.7071067811865476))
-        out = z.astype(self.dt) @ self.w_out.T
+        out = z.astype(self.dt) @ cw(self.w_out, self.dt).T
         mx.eval(out)
         mx.clear_cache()
         return out, (wt, ht)
