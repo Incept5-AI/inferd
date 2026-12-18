@@ -2,6 +2,7 @@
 // one-to-one port of the Mac lane's kernels/model/nemochonk.metal (same arithmetic, fp32 throughout; warps = simdgroups).
 #include "nc_model.h"
 
+#include <fcntl.h>
 #include <fstream>
 #include <sstream>
 #include <thread>
@@ -607,17 +608,25 @@ Model::Conn Model::conn(const SafeTensors& ts, const std::string& p, bool write)
   return c;
 }
 
-static SafeTensors open_ckpt(const std::string& dir) {
-  SafeTensors ts;
+static std::vector<std::string> ckpt_files(const std::string& dir) {
+  std::vector<std::string> files;
   std::ifstream ix(dir + "/consolidated.safetensors.index.json");
   if (ix) {
     std::stringstream ss; ss << ix.rdbuf();
     const std::string txt = ss.str();
     JVal v = JParse(txt).parse();
     std::map<std::string, int> seen;
-    for (auto& kv : v["weight_map"].o) if (!seen[kv.second.s]++) ts.open(dir + "/" + kv.second.s);
-  } else ts.open(dir + "/consolidated.safetensors");
-  return ts;
+    for (auto& kv : v["weight_map"].o) if (!seen[kv.second.s]++) files.push_back(dir + "/" + kv.second.s);
+  } else files.push_back(dir + "/consolidated.safetensors");
+  return files;
+}
+// Unified memory: the checkpoint's page cache competes with every later cudaMalloc (the front end's vision tower got
+// CUDA OOM with 61 GiB "available", 59 GiB of it this file's cache: 18 Dec). Drop it once uploaded, as fn_model does.
+static void drop_page_cache(const std::vector<std::string>& files) {
+  for (auto& f : files) {
+    const int fd = ::open(f.c_str(), O_RDONLY);
+    if (fd >= 0) { posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED); ::close(fd); }
+  }
 }
 
 Model::Model(const std::string& dir, const JVal& params, int max_tokens_, int n_slots_, int max_ctx_, int max_out_, bool with_mtp)
@@ -626,9 +635,14 @@ Model::Model(const std::string& dir, const JVal& params, int max_tokens_, int n_
   CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
   CK(cudaEventCreate(&ev0));
   CK(cudaEventCreate(&ev1));
-  SafeTensors ts = open_ckpt(dir);
-  load_all(ts);
-  if (with_mtp) load_mtp(ts);
+  const std::vector<std::string> files = ckpt_files(dir);
+  {
+    SafeTensors ts;
+    for (auto& f : files) ts.open(f);
+    load_all(ts);
+    if (with_mtp) load_mtp(ts);
+  }
+  drop_page_cache(files);
   alloc_caches();
   alloc_scratch();
   CK(cudaDeviceSynchronize());
