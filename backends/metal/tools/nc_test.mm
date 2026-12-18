@@ -90,9 +90,11 @@ int main(int argc, char** argv) {
       // positions run as 1-row decode steps (the decode cache form) after the chunked prefill
       const int stride = std::max(1, knob::i(KN::NC_STRIDE));
       const int tail = knob::i(KN::NC_DECODE_TAIL);
+      const int split = knob::i(KN::NC_SPLIT_AT);
       const int n = (int)s.size();
       for (int p = 0; p < n;) {
-        const int T = p >= n - tail ? 1 : std::min<int>(chunk, std::max(1, n - tail) - p);
+        int T = p >= n - tail ? 1 : std::min<int>(chunk, std::max(1, n - tail) - p);
+        if (p < split && p + T > split) T = split - p;  // NC_SPLIT_AT: nc_server's NC_SNAP_SYS chunk boundary
         const int nout = cmd == "logits" ? T : 1;
         gpu += m.step(0, s.data() + p, p, T, nout, emb.empty() ? nullptr : emb.data(), emb.empty() ? nullptr : eix.data() + p);
         if (f)

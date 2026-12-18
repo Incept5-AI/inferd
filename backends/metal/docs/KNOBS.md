@@ -1,6 +1,6 @@
 # inferd knobs
 
-Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 629 knobs: 53 same-bits, 110 bit-changing, 255 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 84 experimental, 127 tooling.
+Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 630 knobs: 53 same-bits, 110 bit-changing, 255 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 84 experimental, 128 tooling.
 
 Values are those after the preset layer and before any model rule; `*` = the default has a model / machine / launch rule (see the doc). `--knobs` (or `INFERD_KNOBS=1`) prints the same table from a binary; `--print-config` prints the values a loaded server resolved.
 
@@ -549,7 +549,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `HY_NO_QMV` | experimental | all | 0 | 0 | 0 | 0 | Hy4: no qmv (MLX's qmm at every row count) |
 | `NC_MOE_GROUP_ALL` | experimental | all | 0 | 0 | 0 | 0 | NemoChonk (Spark, test): also group prefill-row experts by expert on the GEMV path (no gain on CUDA) |
 
-## tool (77)
+## tool (78)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -628,6 +628,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `TAIL_NOWS` | tooling | all | 0 | 0 | 0 | 0 | snapgap_test: control, no tails |
 | `TAIL_ONLY` | tooling | all | - | - | - | - | snapgap_test: one tail scenario |
 | `NC_BENCH_NOFILL` | tooling | all | 0 | 0 | 0 | 0 | nc_test benchb: skip the prefill (cache values are zeros). NOT for MoE A/Bs: empty contexts concentrate routing on a few experts and overstate grouped / sorted expert gains (18 Dec: +29-35% no-fill vs +6-12% filled and +7-10% served) |
+| `NC_SPLIT_AT` | tooling | all | 0 | 0 | 0 | 0 | nc_test / nc_check logits: an extra prefill chunk boundary at this position (the split nc_server makes at a long system prompt's end, NC_SNAP_SYS), for the split-vs-unsplit KL gate; 0 = none |
 | `NC_STRIDE` | tooling | all | 1 | 1 | 1 | 1 | nc_test / nc_check logits: write every Nth position's logits |
 | `NC_DECODE_TAIL` | tooling | all | 0 | 0 | 0 | 0 | nc_test / nc_check logits: run the last N positions as one-row decode steps |
 
