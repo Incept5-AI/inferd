@@ -41,7 +41,8 @@ struct Req : srv::Stream {
   int n_dec = 0;
   double t_dec = 0;
   std::vector<int> eix;  // images: eix[pos] = the embeds row of prompt position pos (-1: text); empty without images
-  int hrow0 = -1;  // MTP batched: the row of the drafter's last pass (mh) that holds this request's output hidden
+  int hrow0 = -1;
+  int hint = 0;  // NC_SNAP_SYS: the leading system prompt's end (a snapshot point), 0 = none  // MTP batched: the row of the drafter's last pass (mh) that holds this request's output hidden
   int d0 = -1;  // MTP: the drafter's next first draft (from its last catch-up pass), -1 none
   int cycles = 0, emitted = 0;
   std::vector<int> reach = std::vector<int>(4), acc = std::vector<int>(4);
@@ -49,7 +50,11 @@ struct Req : srv::Stream {
 };
 // toks: what the slot's live state holds; snap / snapst: the state at the last prompt's end (a follow-up turn whose
 // template re-renders the reply differently from the generated tokens resumes there)
-struct Slot { long long owner = -1; std::vector<int> toks, snap; std::vector<char> snapst; double used = 0; };
+// A slot's caches: toks = what its KV holds (the last request's prompt + reply); snap / snapst = the state at that
+// request's prompt end; hsnap / hsnapst = the state at the end of its leading system prompt (NC_SNAP_SYS), so a
+// request with the same system prompt and a different question (a document pack: the gateway warms it with "Ready?")
+// resumes there. Invariant: hsnap is a prefix of snap and of toks (a slot is only ever extended from a whole match).
+struct Slot { long long owner = -1; std::vector<int> toks, snap, hsnap; std::vector<char> snapst, hsnapst; double used = 0; };
 
 int main(int argc, char** argv) {
   knob::init(argc, argv, "nc_server");
@@ -81,6 +86,29 @@ int main(int argc, char** argv) {
             m.weight_bytes / 1073741824.0, now() - t0, nslot, cap, pf_rows, g.dev.currentAllocatedSize / 1073741824.0,
             g.dev.recommendedMaxWorkingSetSize / 1073741824.0, m.dsa ? "; DSA indexer on" : "");
     std::vector<Slot> slots(nslot);
+    // NC_SNAP_SYS=N (lane nc-spark, 18 Dec; default 4096, 0 = off): a prompt whose leading system prompt (BOS, then
+    // [SYSTEM_PROMPT]..[/SYSTEM_PROMPT] blocks) is >= N tokens gets a prefill chunk boundary and a state snapshot at its end,
+    // so a later prompt with the same system prompt and a different question resumes there (a document pack's warm
+    // ends in a "Ready?" turn no ask repeats). Prompts under N are split and computed as before.
+    const int sys_min = knob::i(KN::NC_SNAP_SYS);
+    auto sys_hint = [&](const std::vector<int>& p) {
+      int q = !p.empty() && p[0] == 1 ? 1 : 0, h = 0;  // <s>
+      while (q < (int)p.size() && p[q] == 17) {  // [SYSTEM_PROMPT]
+        const auto it = std::find(p.begin() + q + 1, p.end(), 18);  // [/SYSTEM_PROMPT]
+        if (it == p.end()) break;
+        q = h = (int)(it - p.begin()) + 1;
+      }
+      const int P = (int)p.size();
+      const int snap_at = P >= 2 && p[P - 2] == 34 && p[P - 1] == 35 ? P - 2 : P;
+      return sys_min > 0 && h >= sys_min && h < snap_at ? h : 0;
+    };
+    auto stop_at = [](const Req* r, int pos, int snap_at, int P) { return pos < r->hint ? r->hint : pos < snap_at ? snap_at : P; };
+    auto save_hint = [&](Req* r) {  // the system-prompt snapshot, unless this request resumed at or past it
+      if (r->hint && (int)r->fed.size() == r->hint && r->cached < r->hint) {
+        slots[r->slot].hsnap = r->fed;
+        m.save_state(r->slot, slots[r->slot].hsnapst);
+      }
+    };
     // NC_HEAT=n (exact: no bits change): while requests are running, a second command queue keeps one small spinning
     // kernel (n iterations a dispatch) going, so the GPU's clock does not drop between light decode steps (measured
     // on the 512 GB Mac Studio: one-row decode 23.4 -> 17.7 ms GPU a token with n = 200000)
@@ -131,6 +159,7 @@ int main(int argc, char** argv) {
       e.arrived = [&](srv::Stream& st) {
         Req* r = &static_cast<Req&>(st);
         r->t_arrive = now();
+        r->hint = sys_hint(r->prompt);
         if (!r->embeds.empty()) {  // parse_gen checked one row per image id, in order
           int k = 0;
           for (int t : r->prompt) r->eix.push_back(t >= V ? k++ : -1);
@@ -138,25 +167,31 @@ int main(int argc, char** argv) {
       };
       e.admit = [&](srv::Stream& st, const srv::Tok&) {
         Req* r = &static_cast<Req&>(st);
-        int best = -1, best_len = 0, lru = -1;
-        bool best_snap = false;
+        int best = -1, best_len = 0, best_kind = 0, lru = -1, lru_pin = -1;  // kind: 0 toks, 1 snap, 2 hsnap
+        auto cand = [&](int s, const std::vector<int>& t, int kind) {
+          if (!t.empty() && t.size() < r->prompt.size() && (int)t.size() > best_len &&
+              std::equal(t.begin(), t.end(), r->prompt.begin())) { best = s; best_len = (int)t.size(); best_kind = kind; }
+        };
         for (int s = 0; s < nslot; s++) {
           if (slots[s].owner != -1) continue;
-          const auto& t = slots[s].toks;
-          if (!t.empty() && t.size() < r->prompt.size() && (int)t.size() > best_len &&
-              std::equal(t.begin(), t.end(), r->prompt.begin())) { best = s; best_len = (int)t.size(); best_snap = false; }
-          const auto& sn = slots[s].snap;
-          if (!sn.empty() && sn.size() < r->prompt.size() && (int)sn.size() > best_len &&
-              std::equal(sn.begin(), sn.end(), r->prompt.begin())) { best = s; best_len = (int)sn.size(); best_snap = true; }
-          if (lru < 0 || slots[s].used < slots[lru].used) lru = s;
+          cand(s, slots[s].toks, 0);
+          cand(s, slots[s].snap, 1);
+          cand(s, slots[s].hsnap, 2);
+          // a slot holding a system-prompt snapshot (a warmed pack) is reused last (NC_SNAP_SYS)
+          int& l = slots[s].hsnap.empty() ? lru : lru_pin;
+          if (l < 0 || slots[s].used < slots[l].used) l = s;
         }
+        if (lru < 0) lru = lru_pin;
         if (best < 0 && lru < 0) return false;
         const int s = best >= 0 ? best : lru;
         slots[s].owner = r->id;
         r->slot = s;
-        if (best >= 0 && best_snap) { m.load_state(s, slots[s].snapst); slots[s].toks = slots[s].snap; }
+        if (best >= 0 && best_kind == 1) { m.load_state(s, slots[s].snapst); slots[s].toks = slots[s].snap; }
+        if (best >= 0 && best_kind == 2) {  // KV past the system prompt is about to be overwritten: the end snapshot goes
+          m.load_state(s, slots[s].hsnapst); slots[s].toks = slots[s].hsnap; slots[s].snap.clear();
+        }
         if (best >= 0) { r->fed = slots[s].toks; r->cached = best_len; }
-        else { r->fed.clear(); m.zero_slot(s); slots[s].toks.clear(); slots[s].snap.clear(); }
+        else { r->fed.clear(); m.zero_slot(s); slots[s].toks.clear(); slots[s].snap.clear(); slots[s].hsnap.clear(); }
         return true;
       };
       // MTP single-user round: one request; prefill chunks feed the drafter's cache, decode runs draft -> verify ->
@@ -167,12 +202,13 @@ int main(int argc, char** argv) {
           const int P = (int)r->prompt.size();
           const int snap_at = P >= 2 && r->prompt[P - 2] == 34 && r->prompt[P - 1] == 35 ? P - 2 : P;
           const int pos = (int)r->fed.size();
-          const int n = std::min<int>(pf_rows, (pos < snap_at ? snap_at : P) - pos);
+          const int n = std::min<int>(pf_rows, stop_at(r, pos, snap_at, P) - pos);
           const double t1 = now();
           m.step(r->slot, r->prompt.data() + pos, pos, n, 1, r->embeds.empty() ? nullptr : r->embeds.data(),
                  r->eix.empty() ? nullptr : r->eix.data() + pos);
           r->t_pf += now() - t1;
           r->fed.insert(r->fed.end(), r->prompt.begin() + pos, r->prompt.begin() + pos + n);
+          save_hint(r);
           if ((int)r->fed.size() == snap_at) { slots[r->slot].snap = r->fed; m.save_state(r->slot, slots[r->slot].snapst); }
           std::vector<int> nx(r->prompt.begin() + pos + 1, r->prompt.begin() + pos + n);
           const bool done = (int)r->fed.size() == P;
@@ -256,7 +292,7 @@ int main(int argc, char** argv) {
             const int P = (int)r->prompt.size();
             const int snap_at = P >= 2 && r->prompt[P - 2] == 34 && r->prompt[P - 1] == 35 ? P - 2 : P;
             const int pos = (int)r->fed.size();
-            const int n = std::min<int>(budget, (pos < snap_at ? snap_at : P) - pos);
+            const int n = std::min<int>(budget, stop_at(r, pos, snap_at, P) - pos);
             budget -= n;
             seqs.push_back({r->slot, pos, n, r->prompt.data() + pos, 1, r->embeds.empty() ? nullptr : r->embeds.data(),
                             r->eix.empty() ? nullptr : r->eix.data() + pos});
@@ -274,7 +310,8 @@ int main(int argc, char** argv) {
             r->fed.insert(r->fed.end(), r->prompt.begin() + pos, r->prompt.begin() + pos + n);
             r->t_pf += dt;
             const int snap_at = P >= 2 && r->prompt[P - 2] == 34 && r->prompt[P - 1] == 35 ? P - 2 : P;
-            if ((int)r->fed.size() == snap_at) { slots[r->slot].snap = r->fed; m.save_state(r->slot, slots[r->slot].snapst); }
+            save_hint(r);
+          if ((int)r->fed.size() == snap_at) { slots[r->slot].snap = r->fed; m.save_state(r->slot, slots[r->slot].snapst); }
             int last = -1;
             if ((int)r->fed.size() == P) {
               r->decoding = true;
@@ -446,7 +483,7 @@ int main(int argc, char** argv) {
           const int P = (int)r->prompt.size();
           const int snap_at = P >= 2 && r->prompt[P - 2] == 34 && r->prompt[P - 1] == 35 ? P - 2 : P;
           const int pos = (int)r->fed.size();
-          const int n = std::min<int>(budget, (pos < snap_at ? snap_at : P) - pos);
+          const int n = std::min<int>(budget, stop_at(r, pos, snap_at, P) - pos);
           budget -= n;
           seqs.push_back({r->slot, pos, n, r->prompt.data() + pos, 1, r->embeds.empty() ? nullptr : r->embeds.data(),
                           r->eix.empty() ? nullptr : r->eix.data() + pos});
@@ -472,6 +509,7 @@ int main(int argc, char** argv) {
           r->t_pf += dt;
           const int P = (int)r->prompt.size();
           const int snap_at = P >= 2 && r->prompt[P - 2] == 34 && r->prompt[P - 1] == 35 ? P - 2 : P;
+          save_hint(r);
           if ((int)r->fed.size() == snap_at) {  // the snapshot (before any reply token is fed)
             slots[r->slot].snap = r->fed;
             m.save_state(r->slot, slots[r->slot].snapst);
