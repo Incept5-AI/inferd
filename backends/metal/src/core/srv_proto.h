@@ -459,6 +459,7 @@ struct Stream {
   lproc::Params proc;            // vLLM's logits processing and logprobs (src/core/logits_proc.h)
   lproc::State pst;
   std::vector<uint16_t> embeds;  // ds-vision (kDs with Engine::hidden): bf16 [image rows, hidden], one per prompt id >= V
+  int embeds_skip = 0;  // lazy image rows (packimg, 0.7.9): the first embeds_skip image rows are not in `embeds`
   bool is_stop(int t) const { return std::find(stop.begin(), stop.end(), t) != stop.end(); }
 };
 
@@ -639,9 +640,13 @@ inline bool parse_gen(const Dialect& d, const Line& l, Stream& r, int V, int cap
     if (bad.empty() && v.has("embeds")) {
       try { r.embeds = base64_u16(v["embeds"].s); } catch (const std::exception& e) { bad = e.what(); }
     }
-    if (bad.empty() && r.embeds.size() != images * (size_t)hidden)
+    if (bad.empty() && v.has("embeds_skip")) {
+      r.embeds_skip = (int)v["embeds_skip"].i();
+      if (r.embeds_skip < 0 || (size_t)r.embeds_skip > images) bad = "embeds_skip out of range";
+    }
+    if (bad.empty() && r.embeds.size() != (images - (size_t)r.embeds_skip) * (size_t)hidden)
       bad = "embeds hold " + std::to_string(r.embeds.size() / hidden) + (r.embeds.size() % hidden ? "+" : "") +
-            " rows of hidden size for " + std::to_string(images) + " image tokens";
+            " rows of hidden size for " + std::to_string(images - (size_t)r.embeds_skip) + " image tokens";
     if (!bad.empty()) {
       sink(error_line(d, r.id, "error: bad request: " + bad, &r));
       return false;

@@ -69,6 +69,11 @@ struct Request {
   std::vector<int> mrope;
   int rope_delta = 0;
   std::vector<uint16_t> embeds;
+  // Lazy image rows (packimg, 17 Dec; 0.7.9 prototype): the first embeds_skip image rows are NOT in `embeds`. The front
+  // end sends them only when it believes the engine already holds the prefix that contains them (a document pack
+  // asked again). Admission checks that the cached prefix covers every omitted row; otherwise the request ends at once
+  // with "error: embeds needed" (nothing generated) and the front end resends it with every row.
+  int embeds_skip = 0;
   // Structured output: a JSON Schema matcher (src/core/grammar.h). Host-sampled tokens are drawn under it. Greedy requests
   // stay speculative: a block's committed tokens are checked against it, and the first rejected one is replaced by that
   // row's masked argmax (exact); if drafts past it were already folded into the state, the sequence is re-queued to
@@ -251,7 +256,10 @@ struct Scheduler {
     lproc::State pst;                          // processed requests: the history penalties / bad_words read
     std::vector<spec::CtxRow> pend;            // last step's committed rows, to enter into the drafter context
     std::mt19937_64 rng;
-    std::vector<int> ext_idx;  // per prompt position: image feature row, or -1 (empty for text-only prompts)
+    std::vector<int> ext_idx;  // per prompt position: image feature row, or -1 (empty for text-only prompts); -2: omitted (embeds_skip)
+    // Lazy image rows: the trie node this sequence resumed from, pinned (chain + snapshot) while the sequence lives, so
+    // a preemption can never lose the prefix that holds its omitted rows (it re-admits from the same node). -1: none.
+    int lazy_pin = -1;
     bool mtp_fold = false;     // MTP: the last step left this sequence's d1 / pass-0 state on the GPU (MtpDrafter::fold)
     CopyIndex copy;            // COPY_DRAFT: n-gram index of tokens (src/core/copydraft.h)
     std::vector<int> cdraft;   // COPY_DRAFT: this step's copy chain (verified instead of the MTP drafts), or empty
@@ -970,9 +978,10 @@ struct Scheduler {
       images++;
     }
     if (images && r.prefill_only) return "error: contexts with images are not supported";
-    if (r.embeds.size() != images * (size_t)H)
+    if (r.embeds_skip < 0 || (size_t)r.embeds_skip > images) return "bad request: embeds_skip out of range";
+    if (r.embeds.size() != (images - (size_t)r.embeds_skip) * (size_t)H)
       return "bad request: embeds hold " + std::to_string(r.embeds.size() / H) + (r.embeds.size() % H ? "+" : "") +
-             " rows of hidden size for " + std::to_string(images) + " image tokens";
+             " rows of hidden size for " + std::to_string(images - (size_t)r.embeds_skip) + " image tokens";
     if (!r.mrope.empty() && r.mrope.size() != 3 * r.prompt.size()) return "bad request: mrope needs 3 positions per prompt token";
     if (r.max_tokens < 0 || r.max_context < 0 || r.top_k < 0) return "bad request: negative max_tokens / max_context / top_k";
     if (!std::isfinite(r.temperature) || r.temperature < 0 || !std::isfinite(r.top_p) || r.top_p < 0 || r.top_p > 1)
@@ -991,9 +1000,10 @@ struct Scheduler {
     s.req = std::move(r);
     s.tokens = s.req.prompt;
     s.stable_end = (int)s.tokens.size();
-    if (!s.req.embeds.empty()) {  // one row per image key id, in order (invalid() checked the counts)
+    if (!s.req.embeds.empty() || s.req.embeds_skip > 0) {  // one row per image key id, in order (invalid() checked the counts)
       int k = 0;
-      for (int t : s.tokens) s.ext_idx.push_back(t >= mi.vocab ? k++ : -1);
+      const int skip = s.req.embeds_skip;
+      for (int t : s.tokens) s.ext_idx.push_back(t >= mi.vocab ? (k++ < skip ? -2 : k - 1 - skip) : -1);  // -2: omitted
     }
     s.rng.seed(s.req.has_seed ? s.req.seed : s.req.id * 0x9E3779B97F4A7C15ull);  // seed 0 is a seed (Codex F05)
     if (s.req.prefill_only) {  // a saved context: whole KV blocks only (the tail is recomputed by each launch)
@@ -1040,10 +1050,15 @@ struct Scheduler {
   }
   bool idle() const { return waiting.empty() && running.empty(); }
 
+  void lazy_unpin(Seq& s) {
+    if (s.lazy_pin >= 0 && cache.nodes.count(s.lazy_pin)) pin_chain(s.lazy_pin, -1);
+    s.lazy_pin = -1;
+  }
   void cancel(uint64_t id) {
     drain();  // a running sequence's slot and blocks may be in use by the step in flight
     for (auto it = waiting.begin(); it != waiting.end(); ++it)
       if (it->req.id == id) {
+        lazy_unpin(*it);  // a preempted lazy sequence waiting to resume
         emit(Event{id, {}, true, "cancelled", (int)it->req.prompt.size(), 0, 0});
         waiting.erase(it);
         return;
@@ -1982,6 +1997,17 @@ struct Scheduler {
         waiting.erase(waiting.begin() + qi);
         continue;
       }
+      if (s.req.embeds_skip > 0) {  // lazy image rows: every omitted row must lie inside the prefix we resume from
+        const int resume = best_node >= 0 ? best_depth * KV_BLOCK : 0;
+        bool missing = false;
+        for (int p = resume; p < (int)s.ext_idx.size() && !missing; p++) missing = s.ext_idx[p] == -2;
+        if (missing) {
+          emit(Event{s.req.id, {}, true, "error: embeds needed (cached prefix " + std::to_string(resume) + ")", P, 0, 0});
+          release_wait_hold(waiting[qi]);
+          waiting.erase(waiting.begin() + qi);
+          continue;
+        }
+      }
       if (fanout_min > 0 && wait_for_leader(s, P, best_depth)) { adm_why = "leader"; if (blocked()) continue; break; }
       s.slot = free_slots.back();
       free_slots.pop_back();
@@ -1997,6 +2023,10 @@ struct Scheduler {
         if (cache.nodes[best_node].snapshot >= 0) restores.push_back({cache.nodes[best_node].snapshot, s.slot});
         s.computed = s.cached = best_depth * KV_BLOCK;
         if (s.resumed) s.cached = was_cached;  // report the first admission's hit, not the resume's
+        if (s.req.embeds_skip > 0 && s.lazy_pin < 0) {  // its omitted image rows live in this prefix: keep it
+          pin_chain(best_node, 1);
+          s.lazy_pin = best_node;
+        }
         if (!s.req.session.empty()) mark_session(s, best_node, best_depth);  // until its own turn snapshots deeper
       } else {
         zeros.push_back(s.slot);
@@ -2410,6 +2440,7 @@ struct Scheduler {
   static std::string step_error(const std::string& err) { return "error: GPU step failed: " + err.substr(0, 300); }
   void finish(size_t i, const std::string& reason) {
     Seq& s = running[i];
+    lazy_unpin(s);
     cap_release(s);  // SNAP_CAPTURE: an unresolved reservation (a failed step) goes back
     if (s.req.prefill_only && reason == "stop") ctx_finish(s, -1);  // a context save: register / pin, then its event
     else {  // "spec": whether the request was admitted to speculative decoding (sampling contract, R03)

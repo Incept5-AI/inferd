@@ -4,7 +4,7 @@
 #             can tell different images apart; inferd takes these rows' embeddings from `embeds`),
 #   embeds  - bf16 [n_image_tokens, hidden] image features in prompt order,
 #   mrope   - interleaved M-RoPE positions [L, 3] (t, h, w), and rope_delta for the generated tokens.
-import base64, glob, hashlib, importlib, io, json, math, os, re, shutil, tempfile, types, urllib.request
+import base64, collections, glob, hashlib, importlib, io, json, math, os, re, shutil, tempfile, types, urllib.request
 from copy import copy
 
 import mlx.core as mx
@@ -483,22 +483,71 @@ class DeepseekVision:
         self.prep_digest = hashlib.sha256(json.dumps({"vision": raw.get("vision_config"), "vocab": self.vocab,
                                                       "image_token": self.image_token, "type": "deepseek_v41"},
                                                      sort_keys=True).encode()).digest()
+        # packimg (17 Dec): span rows by image identity (LRU, INFERD_VISION_FEATURE_CACHE_MIB), as the Spark front end's
+        # vision_ds.py: a document pack re-sent with every question ran the ViT on every image every time (59 figure
+        # sheets: ~101 s of image prep per question on a Studio M5 Ultra)
+        self.fcache, self.fbytes = collections.OrderedDict(), 0
+        self.fcap = _env_int("INFERD_VISION_FEATURE_CACHE_MIB", 1024) << 20
+        # sha256 of an image's encoded bytes -> (identity, span length, pixels): a request whose images are all known
+        # skips decoding and mlx_vlm's prepare_vl_inputs (resize + patching of every image) and builds its key ids from
+        # the placeholders directly. Checked against the full path the first time (self.fast_ok), off on any mismatch.
+        self.smemo = collections.OrderedDict()
+        self.fast_ok = None
+
+    def _fast_tokens(self, ids, srcs):
+        out, k = [], 0
+        for t in ids:
+            if t == self.image_token:
+                ident, n, _ = self.smemo[srcs[k]]
+                out.extend(image_keys(ident, n, self.vocab))
+                k += 1
+            else:
+                out.append(int(t))
+        return out
 
     def prepare(self, messages, tools=None, render=None, **template_kw):
         budget = Budget()
-        images = _collect_images(messages, budget)
+        datas = []
+        for m in messages:
+            c = m.get("content")
+            if isinstance(c, list):
+                for p in c:
+                    if p.get("type") == "image_url":
+                        datas.append(_read_image_data(p["image_url"]["url"] if isinstance(p["image_url"], dict) else p["image_url"], budget))
+                    elif p.get("type") == "image":
+                        datas.append(_read_image_data(p.get("image") or p.get("url"), budget))
+        srcs = [hashlib.sha256(d).digest() for d in datas]
         text = render(messages)
         ids = self.encode(text)
         n_ph = sum(t == self.image_token for t in ids)
-        if n_ph != len(images):
-            raise ValueError(f"the prompt has {n_ph} image placeholders for {len(images)} images")
+        if n_ph != len(datas):
+            raise ValueError(f"the prompt has {n_ph} image placeholders for {len(datas)} images")
+        if self.fast_ok and srcs and all(x in self.smemo and self.smemo[x][0] in self.fcache for x in srcs):
+            for d, x in zip(datas, srcs):
+                budget.add(len(d), self.smemo[x][2])
+                self.smemo.move_to_end(x)
+                self.fcache.move_to_end(self.smemo[x][0])
+            return self._fast_tokens(ids, srcs), b"".join(self.fcache[self.smemo[x][0]] for x in srcs), None, 0
+        images = []
+        for d in datas:
+            img = _decode_image(d, None)
+            budget.add(len(d), img.size[0] * img.size[1])
+            images.append(img)
         toks, types, spans = self.dp.prepare_vl_inputs(ids, images, self.cfg)
         tokens = np.array(toks, dtype=np.int64)
-        rows = []
+        parts = []
         for k, sp in enumerate(spans):
+            ty = sp.types
+            ident = image_identity(images[k], [1, sp.n_vit_h, sp.n_vit_w], self.prep_digest)
+            tokens[sp.start:sp.start + len(ty)] = image_keys(ident, len(ty), self.vocab)
+            self.smemo[srcs[k]] = (ident, len(ty), images[k].size[0] * images[k].size[1])
+            hit = self.fcache.get(ident)
+            if hit is not None:
+                self.fcache.move_to_end(ident)
+                parts.append(hit)
+                continue
             # bf16 patches, as DeepSeek's reference (image_processor.py) and the CUDA front end run the tower
             feats = self.aligner(self.vit(sp.patches.astype(mx.bfloat16), sp.n_vit_h, sp.n_vit_w), sp.n_vit_h, sp.n_vit_w)
-            ty = sp.types
             order, out = 0, []
             for c in ty:
                 if c == self.dp.IMAGE:
@@ -507,12 +556,23 @@ class DeepseekVision:
                     out.append(self.marks[c])
             if order != feats.shape[0]:
                 raise ValueError(f"image {k}: {feats.shape[0]} aligner rows for {order} image slots")
-            rows.append(mx.stack(out).astype(mx.bfloat16))
-            ident = image_identity(images[k], [1, sp.n_vit_h, sp.n_vit_w], self.prep_digest)
-            tokens[sp.start:sp.start + len(ty)] = image_keys(ident, len(ty), self.vocab)
-        emb = mx.concatenate(rows) if rows else mx.zeros((0, self.cfg.hidden_size), mx.bfloat16)
-        mx.eval(emb)
-        return tokens.tolist(), np.array(emb.view(mx.uint16)).astype("<u2").tobytes(), None, 0
+            row = mx.stack(out).astype(mx.bfloat16)
+            mx.eval(row)
+            b = np.array(row.view(mx.uint16)).astype("<u2").tobytes()
+            self.fcache[ident] = b
+            self.fbytes += len(b)
+            parts.append(b)
+        while self.fbytes > self.fcap and len(self.fcache) > len(spans):
+            _, old = self.fcache.popitem(last=False)
+            self.fbytes -= len(old)
+        while len(self.smemo) > 65536:
+            self.smemo.popitem(last=False)
+        tokens = tokens.tolist()
+        if self.fast_ok is None and spans:  # the fast path must build exactly these ids
+            self.fast_ok = self._fast_tokens(ids, srcs) == tokens
+            if not self.fast_ok:
+                print("vision: DeepSeek fast image path disabled (its ids differ from prepare_vl_inputs')", flush=True)
+        return tokens, b"".join(parts), None, 0
 
 
 def _as_image_parts(messages):

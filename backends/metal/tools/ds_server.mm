@@ -35,6 +35,12 @@ struct Req : srv::Stream {
   uint64_t adm = 0;  // admission order (DS_CLASS: prefilling requests take turns in it)
   uint64_t dround = 0;  // DS_CLASS: the decode round this request last took a step in
   std::unique_ptr<DsSnap> snap;  // the state at this prompt's end (kept with the sequence for the next turn)
+  // packimg (17 Dec): a second snapshot at the start of the prompt's last user turn (<｜User｜>), as the Spark engine
+  // takes. Everything before it (a document pack, earlier turns) is what a different question re-sends; without it the
+  // only snapshot was the prompt's end, which no other question shares, and every question re-prefilled the pack
+  // (Mac, whole-manual pack of 241.8k tokens: TTFT ~185 s, cached 0). -1: none.
+  int snap_mid = -1;
+  std::unique_ptr<DsSnap> msnap;
   // vLLM's logits processing and logprobs (Stream::proc, src/core/logits_proc.h): such a request samples on the host
   // from its logits row on every token (no GPU picks, no DSpark rounds).
   bool plain_greedy() const { return temperature <= 0 && !proc.needs_row(); }
@@ -42,7 +48,9 @@ struct Req : srv::Stream {
   bool spec_sampled() const { return temperature > 0 && !proc.needs_row(); }
 };
 // Finished sequences kept for prefix reuse (an agent's next turn re-sends the whole conversation): LRU.
-struct Cached { std::unique_ptr<DsSeq> seq; std::unique_ptr<DsSnap> snap; uint64_t used = 0; };
+struct Cached { std::unique_ptr<DsSeq> seq; std::unique_ptr<DsSnap> snap; uint64_t used = 0; std::unique_ptr<DsSnap> msnap; };
+static constexpr int kDsUserTok = 128803;  // <｜User｜>
+static constexpr int kDsMidSnapMin = 1024;  // a mid-prompt snapshot only past this many tokens (a short chat gains none)
 
 // The host sampler is srv::sample (src/core/srv_proto.h, S4; ds keeps its own arithmetic: same seeds, same tokens).
 static int sample(const float* lg, int V, Req& r) { return srv::sample(srv::kDs, lg, V, r); }
@@ -306,12 +314,12 @@ int main(int argc, char** argv) {
         if (r.seq) active--;
         if (r.seq && r.snap && cache_n > 0 && !r.bad) {
           m.park_seq(*r.seq);  // its cone ring is not needed while it waits (Dsv41::park_seq)
-          cache.push_back(Cached{std::move(r.seq), std::move(r.snap), ++tick});
+          cache.push_back(Cached{std::move(r.seq), std::move(r.snap), ++tick, std::move(r.msnap)});
           while ((int)cache.size() > cache_n) {
             auto lru = std::min_element(cache.begin(), cache.end(), [](const Cached& a, const Cached& b) { return a.used < b.used; });
-            m.free_seq(*lru->seq); m.free_snap(*lru->snap); cache.erase(lru);
+            m.free_seq(*lru->seq); m.free_snap(*lru->snap); if (lru->msnap) m.free_snap(*lru->msnap); cache.erase(lru);
           }
-        } else if (r.seq) { m.free_seq(*r.seq); if (r.snap) m.free_snap(*r.snap); }
+        } else if (r.seq) { m.free_seq(*r.seq); if (r.snap) m.free_snap(*r.snap); if (r.msnap) m.free_snap(*r.msnap); }
       };
       // The request loop is srv::serve (src/core/server_loop.h, S6): input / output, parsing, control ops, cancels (before
       // admission, as here: Engine::cancel_first), admission order, stop / length, done and cancel lines. This server
@@ -322,10 +330,15 @@ int main(int argc, char** argv) {
       e.hidden = m.H;  // ds-vision: image-span rows ("embeds", one bf16 row of H per prompt id >= V; Dsv41::Item::emb)
       // the embeds rows of r's image keys from prompt position p0 on (null: r has none)
       auto emb_at = [&](const Req& r, int p0) -> const uint16_t* {
-        if (r.embeds.empty()) return nullptr;
+        if (r.embeds.empty() && r.embeds_skip == 0) return nullptr;
         size_t k = 0;
         for (int p = 0; p < p0; p++) k += r.prompt[p] >= m.V;
-        return r.embeds.data() + k * (size_t)m.H;
+        if (k < (size_t)r.embeds_skip) return nullptr;  // cannot happen: admission checked the resumed prefix covers them
+        return r.embeds.data() + (k - (size_t)r.embeds_skip) * (size_t)m.H;
+      };
+      // a prompt chunk of k rows from done_pref, cut so that it ends at the mid-prompt snapshot point when it would cross it
+      auto mid_cut = [](const Req& r, int k) {
+        return r.snap_mid > r.done_pref && r.done_pref + k > r.snap_mid ? r.snap_mid - r.done_pref : k;
       };
       e.bounds = bounds;
       e.cancel_first = true;  // a cancelled request leaves before admission (its place is free for a waiting one)
@@ -340,15 +353,22 @@ int main(int argc, char** argv) {
         // buffers and what they retain, MTLBuffer.contents' owners) lived until exit, so a replaced or freed buffer
         // (sequence caches, snapshots, regrown scratch) was never returned. Allocation lifetime only.
       e.iter = [](const std::function<void()>& body) { @autoreleasepool { body(); } };
-      e.admit = [&](srv::Stream& st, const srv::Tok&) {
+      e.admit = [&](srv::Stream& st, const srv::Tok& atok) {
         Req* r = &static_cast<Req&>(st);
         // prefix reuse: the cached sequence whose prompt-end snapshot is the longest prefix of this prompt
         auto best = cache.end();
+        bool best_mid = false;  // the match is the entry's mid-prompt snapshot (msnap), not its prompt-end one
+        auto best_pos = [&] { return best == cache.end() ? -1 : best_mid ? best->msnap->pos : best->snap->pos; };
         for (auto it = cache.begin(); it != cache.end(); ++it) {
-          const DsSnap& sn = *it->snap;
-          if (sn.pos <= 0 || sn.pos >= (int)r->prompt.size() || it->seq->cap < (int)r->prompt.size() + r->max_tokens + 8) continue;
-          if (!std::equal(sn.hist.begin(), sn.hist.begin() + sn.pos, r->prompt.begin())) continue;
-          if (best == cache.end() || sn.pos > best->snap->pos) best = it;
+          if (it->seq->cap < (int)r->prompt.size() + r->max_tokens + 8) continue;
+          for (int mid = 0; mid < 2; mid++) {
+            const DsSnap* sp = mid ? it->msnap.get() : it->snap.get();
+            if (!sp) continue;
+            const DsSnap& sn = *sp;
+            if (sn.pos <= 0 || sn.pos >= (int)r->prompt.size()) continue;
+            if (!std::equal(sn.hist.begin(), sn.hist.begin() + sn.pos, r->prompt.begin())) continue;
+            if (best == cache.end() || sn.pos > best_pos()) best = it, best_mid = mid;
+          }
         }
         // DS_LIVE_REUSE (ds-mac, 15 Dec): a cached sequence's live state (its prompt and the reply it decoded, every fed
         // token) also counts when it is a prefix of this prompt: an agent's next turn re-sends the reply, and resuming
@@ -366,30 +386,56 @@ int main(int argc, char** argv) {
             if (!std::equal(sq.hist.begin(), sq.hist.end(), r->prompt.begin())) continue;
             if (live == cache.end() || sq.pos > live->seq->pos) live = it;
           }
-        if (live != cache.end() && (best == cache.end() || live->seq->pos > best->snap->pos)) {
+        // lazy image rows: the prefix this request resumes from must hold every row it left out
+        if (r->embeds_skip > 0) {
+          const bool use_live = live != cache.end() && (best == cache.end() || live->seq->pos > best_pos());
+          const int resume = use_live ? live->seq->pos : best != cache.end() ? best_pos() : 0;
+          int k = 0;
+          for (int p = 0; p < resume; p++) k += r->prompt[p] >= m.V;
+          if (k < r->embeds_skip) {
+            atok.end(*r, "error: embeds needed (cached prefix " + std::to_string(resume) + ")");
+            return true;  // admitted and ended at once: no sequence taken, nothing cached is touched
+          }
+        }
+        if (live != cache.end() && (best == cache.end() || live->seq->pos > best_pos())) {
           r->seq = std::move(live->seq);
           r->done_pref = r->cached = r->seq->pos;
           r->snap = std::move(live->snap);  // reused for this prompt's own end
+          r->msnap = std::move(live->msnap);
           cache.erase(live);
           live_hits++;
         } else if (best != cache.end()) {
           r->seq = std::move(best->seq);
-          m.restore(*r->seq, *best->snap);
-          r->done_pref = r->cached = best->snap->pos;
+          m.restore(*r->seq, best_mid ? *best->msnap : *best->snap);
+          r->done_pref = r->cached = best_pos();
           r->snap = std::move(best->snap);  // reused for this prompt's own end
+          r->msnap = std::move(best->msnap);  // and its own mid point
           cache.erase(best);
         } else {
           r->seq = std::make_unique<DsSeq>();
           m.init_seq(*r->seq, std::max((int)r->prompt.size() + r->max_tokens + 8, std::min(max_ctx, seq_cap)));
           if (dr) dr->init_seq(*r->seq);
         }
+        // the start of the last user turn, when it lies past what is already computed (and the prompt is long) - for
+        // prompts with images only: cutting a text prompt's prefill there changes its bits (cut-exercising served --ref
+        // vs 0.7.8, 17 Dec: a 16k document + question answered differently), and text replies must stay identical
+        bool has_img = false;
+        static const bool mid_on = knob::i(KN::DS_MID_SNAP) != 0;
+        if (mid_on) for (int t : r->prompt) if (t >= m.V) { has_img = true; break; }
+        if (has_img)
+        for (int p = (int)r->prompt.size() - 1; p >= 0; p--)
+          if (r->prompt[p] == kDsUserTok) {
+            if (p > r->done_pref && p >= kDsMidSnapMin) r->snap_mid = p;
+            break;
+          }
         r->adm = ++adm_seq;
         active++;
         return true;
       };
       e.round = [&](std::vector<srv::Stream*>& streams, const srv::Tok& tok) {
         std::vector<Req*> running;
-        for (srv::Stream* x : streams) running.push_back(static_cast<Req*>(x));
+        for (srv::Stream* x : streams)
+          if (static_cast<Req*>(x)->seq) running.push_back(static_cast<Req*>(x));  // an admission may end a request at once (lazy image rows refused): it has no sequence
         // emit one generated token of r (stop ids and max_tokens end it)
         auto emit = [&](Req& r, int t, const float* row = nullptr) {  // row: t's logits row (logprobs)
           if (t < 0 || t >= m.V) {  // an all-NaN row argmaxes to -1: end this request, never feed the id back (Engram tmap[-1])
@@ -620,9 +666,9 @@ int main(int argc, char** argv) {
         for (auto& r : running) {
           if (r->done_pref == (int)r->prompt.size() || budget <= 0) continue;
           if (pass == 1 && r != turn) continue;
-          const int k = std::min(budget, (int)r->prompt.size() - r->done_pref);
+          const int k = mid_cut(*r, std::min(budget, (int)r->prompt.size() - r->done_pref));
           items.push_back({r->seq.get(), std::vector<int>(r->prompt.begin() + r->done_pref, r->prompt.begin() + r->done_pref + k), false,
-                           r->done_pref + k == (int)r->prompt.size(), emb_at(*r, r->done_pref)});
+                           r->done_pref + k == (int)r->prompt.size() || r->done_pref + k == r->snap_mid, emb_at(*r, r->done_pref)});
           who.push_back(r);
           budget -= k;
         }
@@ -649,10 +695,10 @@ int main(int argc, char** argv) {
             return wa != wb ? wb : a->adm < b->adm;
           });
           for (Req* r : pf) {
-            const int k = std::min(step_tokens, (int)r->prompt.size() - r->done_pref);  // its cut when alone
+            const int k = mid_cut(*r, std::min(step_tokens, (int)r->prompt.size() - r->done_pref));  // its cut when alone
             if (k <= pack_min || used + k > step_tokens) break;  // turn order is kept: stop at the first that does not fit
             items.push_back({r->seq.get(), std::vector<int>(r->prompt.begin() + r->done_pref, r->prompt.begin() + r->done_pref + k), false,
-                             r->done_pref + k == (int)r->prompt.size(), emb_at(*r, r->done_pref)});
+                             r->done_pref + k == (int)r->prompt.size() || r->done_pref + k == r->snap_mid, emb_at(*r, r->done_pref)});
             who.push_back(r);
             if (!m.fits(items)) { items.pop_back(); who.pop_back(); break; }
             used += k; turn_last = r->adm; packed_chunks++;
@@ -729,6 +775,10 @@ int main(int argc, char** argv) {
           Req& r = *who[i];
           if (r.done_pref < (int)r.prompt.size()) {
             r.done_pref += (int)items[i].toks.size();
+            if (r.done_pref == r.snap_mid) {  // the start of the last user turn: the state a different question resumes from
+              if (!r.msnap) r.msnap = std::make_unique<DsSnap>();
+              m.snapshot(*r.seq, *r.msnap);
+            }
             if (r.done_pref < (int)r.prompt.size()) continue;
             if (!r.snap) r.snap = std::make_unique<DsSnap>();
             m.snapshot(*r.seq, *r.snap);  // the prompt's end: where the next turn of this conversation resumes
