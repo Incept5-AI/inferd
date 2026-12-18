@@ -189,7 +189,24 @@ struct Model {
   // caches are attention index nA (kc / vc / ixk), its layer `mtp`.
   bool has_mtp = false;
   Layer mtp;
-  id<MTLBuffer> mtp_lin, mtp_ne, mtp_nh, mtp_nf, mcat, mres, mh, dlog;
+  id<MTLBuffer> mtp_lin, mtp_ne, mtp_nh, mtp_nf, mcat, mres, mh, dlog, mhin;
+  // copy rows (indices into `src`, bf16 [.][D]) into mhin, contiguous: the drafter's hidden inputs for a batched pass
+  BufRef gather_hidden(id<MTLBuffer> src, const std::vector<int>& rows) {
+    memcpy(otab.contents, rows.data(), rows.size() * 4);
+    @autoreleasepool {
+      id<MTLCommandBuffer> cb = [g.queue commandBuffer];
+      Enc e(g, cb);
+      const int D = cfg.D;
+      e.k("nc_gather_rows").buf(0, src).buf(1, otab).buf(2, mhin).args(3, D);
+      e.threads(MTLSizeMake(D, rows.size(), 1), MTLSizeMake(256, 1, 1));
+      e.end();
+      [cb commit];
+      [cb waitUntilCompleted];
+    }
+    return BufRef(mhin);
+  }
+  id<MTLBuffer> fin_buf() const { return fin; }
+  id<MTLBuffer> mh_buf() const { return mh; }
   // speculative verify tapes (enable_spec): per GDP layer the state / conv tail after each verify row
   int tape_rows = 0;
   bool tape_on = false;
@@ -397,7 +414,7 @@ struct Model {
     zeros = bufb(T * 4);  // NC_W8: the "expert" index of every row (0)
     imap = bufb(T * 4); imgb = bufb(T * D * 2);
     xplan = bufb(((T + kChunkRows - 1) / kChunkRows) * xplan_ints(kChunkRows * cfg.K) * 4);
-    rtab = bufb(T * 16); stab = bufb((size_t)n_slots * 16); otab = bufb((size_t)max_out * 4); fout = bufb((size_t)max_out * D * 2);
+    rtab = bufb(T * 16); stab = bufb((size_t)n_slots * 16); otab = bufb(std::max<size_t>(max_out, T) * 4); fout = bufb(std::max<size_t>(max_out, n_slots) * D * 2);
     if (dsa) {
       ixln = bufb(T * D * 2); ixqo = bufb(T * 512 * 2); ixkwo = bufb(T * 132 * 2);
       ixsc = bufb(T * (size_t)max_ctx * 4); ixidx = bufb(T * (size_t)cfg.topk * 4); ixcnt = bufb(T * 4);
@@ -455,6 +472,21 @@ struct Model {
     e.k("nc_write").buf(0, S).buf(1, U0).buf(2, U1 ? U1 : U0).args(3, a);
     e.threads(MTLSizeMake(cfg.D, T, 1), MTLSizeMake(256, 1, 1));
   }
+  // write + the next reads in one dispatch (NC_FUSE=0: the separate kernels; same bits)
+  const bool fuse_wr = !getenv("NC_FUSE") || atoi(getenv("NC_FUSE")) != 0;
+  void write_read(Enc& e, const Conn& c, id<MTLBuffer> U0, id<MTLBuffer> U1, int T, const float* r1, id<MTLBuffer> w1,
+                  id<MTLBuffer> Y1, const float* r2 = nullptr, id<MTLBuffer> w2 = nil, id<MTLBuffer> Y2 = nil) {
+    if (!fuse_wr) {
+      write(e, c, U0, U1, T);
+      read(e, r1, w1, Y1, T);
+      if (r2) read(e, r2, w2, Y2, T);
+      return;
+    }
+    NcWR a{T, cfg.D, U1 ? 2 : 1, r2 ? 2 : 1, c.w[0], c.w[1], c.w[2], c.k[0], c.k[1], c.k[2], cfg.eps,
+           r1[0], r1[1], r1[2], r2 ? r2[0] : 0.f, r2 ? r2[1] : 0.f, r2 ? r2[2] : 0.f};
+    e.k("nc_wread").buf(0, S).buf(1, U0).buf(2, U1 ? U1 : U0).buf(3, w1).buf(4, Y1).buf(5, r2 ? w2 : w1).buf(6, r2 ? Y2 : Y1).args(7, a);
+    e.groups(MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
+  }
   void relu2(Enc& e, id<MTLBuffer> X, int n, int cols, bool rnd) {
     NcAct a{n, cols, cols, cfg.clamp};
     e.k(rnd ? "nc_relu2_r" : "nc_relu2_f").buf(0, X).args(1, a);
@@ -468,8 +500,8 @@ struct Model {
     e.k("nc_conv").buf(0, P).buf(1, cst[y.gidx]).buf(2, y.convw).buf(3, CV).args(4, cv).buf(5, rtab);
     e.threads(MTLSizeMake(C, T, 1), MTLSizeMake(256, 1, 1));
     if (tape_on) {
-      e.k("nc_conv_tape").buf(0, P).buf(1, cst[y.gidx]).buf(2, tapec[y.gidx]).args(3, cv).buf(4, stab);
-      e.threads(MTLSizeMake(C, tape_rows, 1), MTLSizeMake(256, 1, 1));
+      e.k("nc_conv_tape").buf(0, P).buf(1, cst[y.gidx]).buf(2, tapec[y.gidx]).args(3, cv).buf(4, rtab);
+      e.threads(MTLSizeMake(C, T, 1), MTLSizeMake(256, 1, 1));
     }
     e.k("nc_conv_state").buf(0, P).buf(1, cst[y.gidx]).args(2, cv).buf(3, stab);
     e.threads(MTLSizeMake(C, S, 1), MTLSizeMake(256, 1, 1));
@@ -557,8 +589,13 @@ struct Model {
     }
     for (auto& c : ch) {
       const int maxg = c.np, cap = c.mr;
-      e.k("ds_xplan_par").buf(0, BufRef(idx, (size_t)c.r0 * K * 4)).buf(1, BufRef(xplan, c.poff)).args(2, c.np).args(3, maxg).args(4, cap);
-      e.groups(MTLSizeMake(1, 1, 1), MTLSizeMake(1024, 1, 1));
+      if (c.n == 1) {  // one row: the trivial plan (each of its K experts a group of one)
+        e.k("nc_plan1").buf(0, BufRef(idx, (size_t)c.r0 * K * 4)).buf(1, BufRef(xplan, c.poff)).args(2, K);
+        e.threads(MTLSizeMake(K, 1, 1), MTLSizeMake(32, 1, 1));
+      } else {
+        e.k("ds_xplan_par").buf(0, BufRef(idx, (size_t)c.r0 * K * 4)).buf(1, BufRef(xplan, c.poff)).args(2, c.np).args(3, maxg).args(4, cap);
+        e.groups(MTLSizeMake(1, 1, 1), MTLSizeMake(1024, 1, 1));
+      }
       xqmv(e, BufRef(lat, (size_t)c.r0 * Lat * 2), y.e1w, y.e1s, BufRef(xplan, c.poff), BufRef(eh, (size_t)c.r0 * K * Fe * 2), c.np, K, Fe, Lat, c.mr);
     }
     relu2(e, eh, R, Fe, true);
@@ -593,6 +630,11 @@ struct Model {
   struct Seq { int slot, pos0, n; const int* tok; int out = 1; const uint16_t* emb = nullptr; const int* eix = nullptr; };
   double step(const std::vector<Seq>& seqs) {
     int T = 0, n_out = 0, maxn = 0;
+    if (tape_on) {
+      int rows = 0;
+      for (auto& q : seqs) rows += q.n;
+      if (rows > tape_rows) { fprintf(stderr, "nemochonk: verify step of %d rows > tape rows %d\n", rows, tape_rows); exit(1); }
+    }
     std::vector<int> rt, st, orow;
     for (size_t si = 0; si < seqs.size(); si++) {
       const Seq& q = seqs[si];
@@ -630,22 +672,34 @@ struct Model {
       NcEmbed em{T, cfg.D};
       e.k("nc_embed").buf(0, embed).buf(1, toks).buf(2, this->S).args(3, em).buf(4, imap).buf(5, imgb);
       e.threads(MTLSizeMake(cfg.D, T, 1), MTLSizeMake(256, 1, 1));
-      for (const Layer& y : Ls) {
-        read(e, y.ac.r, y.anorm, xn, T);
+      // reads and writes: block i's write is fused with the next reads (its FFN read, or block i+1's mixer and
+      // shortcut reads, or the head's read) when NC_FUSE is on
+      {
+        const Layer& y0 = Ls[0];
+        read(e, y0.ac.r, y0.anorm, xn, T);
+        if (y0.b.ffn == 'E') read(e, y0.sr, y0.snorm, sc, T);
+      }
+      for (size_t li = 0; li < Ls.size(); li++) {
+        const Layer& y = Ls[li];
         const bool moe_l = y.b.ffn == 'E';
-        if (moe_l) read(e, y.sr, y.snorm, sc, T);
         if (y.b.mixer == 'M') gdp(e, y, T, S);
         else attn(e, y, T, maxn);
-        write(e, y.ac, u0, nil, T);
-        if (!y.b.ffn) continue;
-        read(e, y.fc.r, y.fnorm, fn, T);
+        // the reads after a write: this block's FFN read, else the next block's mixer (+ shortcut) reads, else the head
+        auto next_reads = [&](const Conn& c, id<MTLBuffer> U0, id<MTLBuffer> U1) {
+          if (li + 1 < Ls.size()) {
+            const Layer& z = Ls[li + 1];
+            if (z.b.ffn == 'E') write_read(e, c, U0, U1, T, z.ac.r, z.anorm, xn, z.sr, z.snorm, sc);
+            else write_read(e, c, U0, U1, T, z.ac.r, z.anorm, xn);
+          } else write_read(e, c, U0, U1, T, fr, fnorm_w, fin);
+        };
+        if (!y.b.ffn) { next_reads(y.ac, u0, nil); continue; }
+        write_read(e, y.ac, u0, nil, T, y.fc.r, y.fnorm, fn);
         if (moe_l) moe(e, y, T);  // routed -> u1
         lin(e, fn, y.W1, ffh, T, y.f1, cfg.D, false, 0, &y.qW1);
         relu2(e, ffh, T, y.f1, false);
         lin(e, ffh, y.W2, u0, T, cfg.D, y.f1, false, 0, &y.qW2);
-        write(e, y.fc, u0, moe_l ? u1 : nil, T);
+        next_reads(y.fc, u0, moe_l ? u1 : nil);
       }
-      read(e, fr, fnorm_w, fin, T);
       const int D = cfg.D;
       e.k("nc_gather_rows").buf(0, fin).buf(1, otab).buf(2, fout).args(3, D);
       e.threads(MTLSizeMake(D, n_out, 1), MTLSizeMake(256, 1, 1));
@@ -806,7 +860,8 @@ struct Model {
     mtp_nf = load(ts, {"mtp_norm.weight"});
     has_mtp = true;
     const size_t T = max_tokens, D = cfg.D;
-    mcat = bufb(T * 2 * D * 2); mres = bufb(T * D * 4); mh = bufb(T * D * 2); dlog = bufb((size_t)cfg.V * 4);
+    mcat = bufb(T * 2 * D * 2); mres = bufb(T * D * 4); mh = bufb(T * D * 2); dlog = bufb((size_t)n_slots * cfg.V * 4);
+    mhin = bufb(T * D * 2);
     fprintf(stderr, "nemochonk: MTP head loaded (%.1f GiB of weights in all)\n", weight_bytes / 1073741824.0);
   }
   // One drafter pass over n rows of the sequence in `slot`: row i pairs the hidden H[i] (bf16 [n][D]: the target's
@@ -814,10 +869,22 @@ struct Model {
   // position pos0 + i + 1) and writes the drafter's K / V / indexer key at cache position pos0 + i. The last row's
   // output hidden goes to mh (row n - 1) and its logits to dlog. Returns the GPU time.
   double draft(int slot, const int* tok, BufRef H, int pos0, int n) {
-    const int D = cfg.D;
-    std::vector<int> rt;
-    for (int i = 0; i < n; i++) rt.insert(rt.end(), {slot, pos0 + i, i, 0});
+    std::vector<DRow> rows;
+    for (int i = 0; i < n; i++) rows.push_back({slot, pos0 + i, tok[i]});
+    return draft(rows, H, {n - 1});
+  }
+  // drafter pass over rows of several sequences (row i: slot, cache position, input token; hidden H[i]); logits for
+  // the rows in `outs` go to dlog rows 0.. in that order (and their output hiddens stay in mh at their row)
+  struct DRow { int slot, pos, tok; };
+  double draft(const std::vector<DRow>& rows, BufRef H, const std::vector<int>& outs) {
+    const int D = cfg.D, n = (int)rows.size();
+    std::vector<int> rt, tk(n);
+    for (int i = 0; i < n; i++) { rt.insert(rt.end(), {rows[i].slot, rows[i].pos, i, 0}); tk[i] = rows[i].tok; }
     memcpy(rtab.contents, rt.data(), rt.size() * 4);
+    const int* tok = tk.data();
+    int maxn = 0;
+    for (auto& r : rows) maxn = std::max(maxn, r.pos + 1);
+    memcpy(otab.contents, outs.data(), outs.size() * 4);
     for (int i = 0; i < n; i++) ((int*)toks.contents)[i] = tok[i] >= cfg.V ? 10 : tok[i];  // image rows: the [IMG] embedding
     moe_tg = n <= kGroupRows ? n : 0;
     double t = 0;
@@ -839,7 +906,7 @@ struct Model {
       e.groups(MTLSizeMake(n, 1, 1), MTLSizeMake(256, 1, 1));
       e.k("nc_rms_f").buf(0, mres).buf(1, y.snorm).buf(2, sc).args(3, rf).buf(4, toks);  // shortcut: the layer input
       e.groups(MTLSizeMake(n, 1, 1), MTLSizeMake(256, 1, 1));
-      attn(e, y, n, pos0 + n);  // -> u0
+      attn(e, y, n, maxn);  // -> u0
       e.k("nc_resid").buf(0, mres).buf(1, u0).buf(2, u0).args(3, add1);
       e.threads(MTLSizeMake(n * D, 1, 1), MTLSizeMake(256, 1, 1));
       e.k("nc_rms_f").buf(0, mres).buf(1, y.fnorm).buf(2, fn).args(3, rf).buf(4, toks);
@@ -852,9 +919,12 @@ struct Model {
       e.threads(MTLSizeMake(n * D, 1, 1), MTLSizeMake(256, 1, 1));
       e.k("nc_rms_f").buf(0, mres).buf(1, mtp_nf).buf(2, mh).args(3, rf).buf(4, toks);
       e.groups(MTLSizeMake(n, 1, 1), MTLSizeMake(256, 1, 1));
-      NcMv p{1, cfg.V, D, D, cfg.V};
-      e.k("nc_mv16_m2").buf(0, BufRef(mh, (size_t)(n - 1) * D * 2)).buf(1, head).buf(2, dlog).args(3, p);
-      e.groups(MTLSizeMake(1, (cfg.V + 7) / 8, 1), MTLSizeMake(256, 1, 1));
+      const int no = (int)outs.size();
+      e.k("nc_gather_rows").buf(0, mh).buf(1, otab).buf(2, fout).args(3, D);
+      e.threads(MTLSizeMake(D, no, 1), MTLSizeMake(256, 1, 1));
+      NcMv p{no, cfg.V, D, D, cfg.V};
+      e.k(no <= 4 ? "nc_mv16_m2" : "nc_mv16_r8_m2").buf(0, fout).buf(1, head).buf(2, dlog).args(3, p);
+      e.groups(MTLSizeMake((no + (no <= 4 ? 3 : 7)) / (no <= 4 ? 4 : 8), (cfg.V + 7) / 8, 1), MTLSizeMake(256, 1, 1));
       e.end();
       [cb commit];
       [cb waitUntilCompleted];
@@ -876,6 +946,7 @@ struct Model {
     for (int i = 0; i < nG; i++) { tapes.push_back(bufb(rows * ss)); tapec.push_back(bufb((size_t)rows * 3 * C * 4)); }
   }
   void set_tape(bool on) { tape_on = on; }
+  int tape_capacity() const { return tape_rows; }
   double commit_rows(int slot, int k) {
     const size_t C = cfg.convC(), ss = (size_t)cfg.gH * cfg.dv * cfg.dk;
     double t = 0;

@@ -29,3 +29,5 @@ struct NcSel { int T, topk, ctx; };
 // Ragged steps: per row int4 {slot, pos, index in its sequence, sequence}; per sequence int4 {first row, rows, slot, 0}.
 // MTP drafter: RMS norm of bf16 / f32 rows into a strided bf16 output; f32 residual updates
 struct NcRms { int T, D, ldx, ldy; float eps; };
+// fused wide-residual write + up to 2 reads (exact: nc_write's then nc_read's arithmetic per element, same thread map)
+struct NcWR { int T, D, n_upd, nread; float w0, w1, w2, k0, k1, k2, eps, a0, a1, a2, b0, b1, b2; };

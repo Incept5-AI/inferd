@@ -149,8 +149,12 @@ int main(int argc, char** argv) {
       // plain
       m.zero_slot(0);
       int t = 0;
+      const double tpf = now(), upf = unix_now();
       for (int p = 0; p < n; p += chunk) { const int T = std::min(chunk, n - p); m.step(0, P.data() + p, p, T, 1); }
       t = argmax(m.logit_rows(), V);
+      const double pf_s = now() - tpf;
+      printf("PHASE seq%zu prefill %.3f %.3f\n", si, upf, unix_now());
+      printf("seq %zu prefill: %d tokens in %.2f s = %.1f tok/s (time to first token, engine-side)\n", si, n, pf_s, n / pf_s);
       std::vector<int> plain;
       std::vector<float> margin;
       double tp0 = now(), up0 = unix_now(), gplain = 0;

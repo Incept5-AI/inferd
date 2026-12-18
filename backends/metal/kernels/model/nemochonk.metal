@@ -202,8 +202,8 @@ kernel void nc_gdp_scan(device const float* CV [[buffer(0)]], device const float
     o += simd_shuffle_xor(o, 1);
     o += simd_shuffle_xor(o, 2);
     if (c == 0) O[((size_t)t * H + h) * dv + i] = o;
-    if (a.tape && tg.y == 0) {
-      device float* tp = tape + ((((size_t)(t - r0) * H + h) * dv + i) * dk + c * 32);
+    if (a.tape) {  // every row of the step (its global row index)
+      device float* tp = tape + ((((size_t)t * H + h) * dv + i) * dk + c * 32);
       for (int j = 0; j < 32; j++) tp[j] = S[j];
     }
   }
@@ -557,16 +557,17 @@ kernel void nc_gather_rows(device const bfloat* X [[buffer(0)]], device const in
 
 // ---- speculative verify (single sequence = the step's first): the conv tail after each row i of sequence 0,
 // tape_c [i][3][C], from the old state and the step's rows (run before nc_conv_state updates the state). grid (C, n)
+// every row t of the step: its sequence's conv tail after it, tp [t][3][C] (rt: slot, position, index in sequence)
 kernel void nc_conv_tape(device const bfloat* X [[buffer(0)]], device const float* st [[buffer(1)]],
-                         device float* tp [[buffer(2)]], constant NcConv& a [[buffer(3)]], device const int4* sq [[buffer(4)]],
+                         device float* tp [[buffer(2)]], constant NcConv& a [[buffer(3)]], device const int4* rt [[buffer(4)]],
                          uint2 id [[thread_position_in_grid]]) {
-  const int c = id.x, i = id.y;
-  const int4 q = sq[0];
-  if (c >= a.C || i >= q.y) return;
-  device const float* sts = st + (size_t)q.z * 3 * a.C;
+  const int c = id.x, t = id.y;
+  if (c >= a.C || t >= a.T) return;
+  const int i = rt[t].z, r0 = t - i;
+  device const float* sts = st + (size_t)rt[t].x * 3 * a.C;
   for (int j = 0; j < 3; j++) {
-    const int m = i + 1 + j;  // index into old state (3) ++ rows
-    tp[((size_t)i * 3 + j) * a.C + c] = m < 3 ? sts[m * a.C + c] : float(X[(size_t)(q.x + m - 3) * a.ld + c]);
+    const int m = i + 1 + j;  // index into old state (3) ++ the sequence's rows
+    tp[((size_t)t * 3 + j) * a.C + c] = m < 3 ? sts[m * a.C + c] : float(X[(size_t)(r0 + m - 3) * a.ld + c]);
   }
 }
 kernel void nc_copy_f(device const float* X [[buffer(0)]], device float* Y [[buffer(1)]], constant uint& n [[buffer(2)]],
@@ -617,3 +618,50 @@ template [[host_name("nc_attn_sel_q8")]] kernel void nc_attn_sel<1>(device const
 NC_IXK("nc_ix_k", 0) NC_IXK("nc_ix_k_b16", 1) NC_IXK("nc_ix_k_q8", 2)
 #define NC_IXS(N, Q) template [[host_name(N)]] kernel void nc_ix_score<Q>(device const bfloat*, device const bfloat*, device const void*, device float*, constant NcIx&, device const int4*, device const float*, uint2, uint, uint);
 NC_IXS("nc_ix_score", 0) NC_IXS("nc_ix_score_b16", 1) NC_IXS("nc_ix_score_q8", 2)
+
+// ---- fused write + reads (lane nemochonk, exact class): S[s] = S[s] k_s + w_s (U0 + U1), then Y1 = rmsnorm(sum_s a_s
+// S[s]) x w1 and (nread 2) Y2 likewise with b / w2. One threadgroup of 256 per row, d = tid + 256 i as nc_read.
+kernel void nc_wread(device float* S [[buffer(0)]], device const bfloat* U0 [[buffer(1)]], device const bfloat* U1 [[buffer(2)]],
+                     device const bfloat* W1 [[buffer(3)]], device bfloat* Y1 [[buffer(4)]], device const bfloat* W2 [[buffer(5)]],
+                     device bfloat* Y2 [[buffer(6)]], constant NcWR& a [[buffer(7)]],
+                     uint t [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                     uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float red[8];
+  float v1[24], v2[24];
+  float ss1 = 0, ss2 = 0;
+  device float* s0 = S + (size_t)t * 3 * a.D;
+  int n = 0;
+  for (int d = tid; d < a.D; d += 256, n++) {
+    float u = float(U0[(size_t)t * a.D + d]);
+    if (a.n_upd > 1) u += float(U1[(size_t)t * a.D + d]);
+    s0[d] = fma(a.w0, u, s0[d] * a.k0);
+    s0[a.D + d] = fma(a.w1, u, s0[a.D + d] * a.k1);
+    s0[2 * a.D + d] = fma(a.w2, u, s0[2 * a.D + d] * a.k2);
+    const float x = a.a0 * s0[d] + a.a1 * s0[a.D + d] + a.a2 * s0[2 * a.D + d];
+    v1[n] = x;
+    ss1 = fma(x, x, ss1);
+    if (a.nread > 1) {
+      const float y = a.b0 * s0[d] + a.b1 * s0[a.D + d] + a.b2 * s0[2 * a.D + d];
+      v2[n] = y;
+      ss2 = fma(y, y, ss2);
+    }
+  }
+  const float rs1 = precise::rsqrt(tg_sum<8>(ss1, red, lane, sg) / a.D + a.eps);
+  float rs2 = 0;
+  if (a.nread > 1) rs2 = precise::rsqrt(tg_sum<8>(ss2, red, lane, sg) / a.D + a.eps);
+  n = 0;
+  for (int d = tid; d < a.D; d += 256, n++) {
+    Y1[(size_t)t * a.D + d] = bfloat(float(W1[d]) * (v1[n] * rs1));
+    if (a.nread > 1) Y2[(size_t)t * a.D + d] = bfloat(float(W2[d]) * (v2[n] * rs2));
+  }
+}
+// the ds_xqmv plan of ONE row (its K experts are distinct: K groups of one pair), without ds_xplan_par's
+// threadgroup pass; per pair the expert GEMV arithmetic does not depend on the plan. grid 1 x K
+kernel void nc_plan1(device const int* idx [[buffer(0)]], device int* plan [[buffer(1)]], constant int& K [[buffer(2)]],
+                     uint g [[thread_position_in_grid]]) {
+  if ((int)g >= K) return;
+  if (g == 0) plan[0] = K;
+  plan[1 + 2 * g] = idx[g];
+  plan[2 + 2 * g] = 1;
+  plan[1 + 2 * K + 8 * g] = g;  // maxg = K, group stride 8 (XMR)
+}
