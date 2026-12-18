@@ -30,6 +30,12 @@ NemoChonk on the DGX Spark from the release files, and NemoChonk-Flash on a 512 
   docs and its `serve.py`, byte for byte), in a checkout and in a release file alike. 0.8.0's gate read the live docs,
   so a docs edit changed its prompts. Replies and engine bits are unchanged.
 
+- NemoChonk-Nano (Mac and DGX Spark): a leading system prompt of 4,096 tokens or more gets a state snapshot at its
+  end (`NC_SNAP_SYS`, default 4096; 0 turns it off), so a document pack warmed once now speeds up every later
+  question with the same system prompt (0.8.0 reused nothing across questions). No snapshot is taken where the chunk
+  ending at the system prompt would be under 17 rows. Replies are byte-identical to 0.8.0 unless 0.8.0's own last
+  chunk there was under 17 rows; that case passes the many-position KL gate in bf16 and 8-bit KV on both platforms.
+
 ### Fixed
 - DGX Spark, NemoChonk-Nano: images from the release file. 0.8.0's Spark tarball left `vision.py` out of
   `engine/frontend_nc` (the torch tower reads its preprocessing from it), so the tower never loaded and image requests

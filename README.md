@@ -107,6 +107,8 @@ on a 512 GB Mac Studio.**
 - **Added, NemoChonk-Flash-422B-A24B on a Mac Studio with 512 GB:** `./install.sh --model nemochonk-flash`, then
   `run.sh start --model nemochonk-flash`, sized to the GPU budget (64 agents x 64k by default), with images and its MTP
   drafter for up to 4 agents.
+- **Faster, NemoChonk-Nano document packs:** a long system prompt (4k tokens or more) is cached at its end, so a pack
+  warmed once answers every later question from the cache (a 195k-token pack: first token in about 1 s).
 - **Changed, the release gate:** its reference prompts come from a frozen copy of the text, so editing the docs can no
   longer change what the gate checks.
 
