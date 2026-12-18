@@ -29,12 +29,16 @@ SHORT = [REPEAT * 8,
          "Paris est la capitale de la France et la plus grande ville du pays. " * 6]
 
 
-CORPUS = ("docs/ARCHITECTURE.md", "docs/RESULTS.md", "backends/metal/src/core/scheduler.h", "docs/EXPERIMENTS.md")
+# 0.8.1: a FROZEN corpus (gate/refs/corpus/: the 0.7.8 release tarball's three docs and its frontend/serve.py, byte for
+# byte), so editing the docs or the front end can never change the gate's prompts. 0.8.0's gate read docs/RESULTS.md
+# live; a docs commit rewrote it and sequence 2's last position became a close call that flipped by machine.
+CORPUS = ("backends/metal/gate/refs/corpus/ARCHITECTURE.md", "backends/metal/gate/refs/corpus/RESULTS.md",
+          "backends/metal/gate/refs/corpus/serve.py.txt", "backends/metal/gate/refs/corpus/EXPERIMENTS.md")
 
 
-# A release tarball has no sources: tools/package.sh copies the docs to tools/corpus/, and the code text is the shipped
-# front end. Same kinds of text (prose, tables, code), so the same thresholds hold; sequence 2's tokens differ.
-CORPUS_PKG = ("tools/corpus/ARCHITECTURE.md", "tools/corpus/RESULTS.md", "frontend/serve.py", "tools/corpus/EXPERIMENTS.md")
+# A release tarball ships the same frozen files (tools/package.sh copies gate/refs/corpus/), so a checkout and a tarball
+# make the same prompts, and every release's gate makes 0.7.8's.
+CORPUS_PKG = ("gate/refs/corpus/ARCHITECTURE.md", "gate/refs/corpus/RESULTS.md", "gate/refs/corpus/serve.py.txt", "gate/refs/corpus/EXPERIMENTS.md")
 
 
 def corpus():

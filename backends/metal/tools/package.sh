@@ -58,7 +58,7 @@ cp -p tools/models.zsh tools/release_gate.sh tools/ref_logits.py tools/tie_check
 # shims to them) and, when gate/tools/build.sh ran, its three harness binaries. No .mm sources ship.
 mkdir -p $D/gate/refs && cp -p gate/*.py gate/README.md $D/gate/ && cp -p gate/refs/*.py gate/refs/*.md $D/gate/refs/
 for b in qdump inv_dump spec_gtest ds_gen nvfp4_test; do [[ -x build/$b ]] && cp -p build/$b $D/build/; done  # ds_gen: the dump tool of DeepSeek's ds2047 KL set (the T2 leg); nvfp4_test: NVFP4 checks on a checkpoint
-mkdir -p $D/tools/corpus && cp -p ../../docs/ARCHITECTURE.md ../../docs/RESULTS.md ../../docs/EXPERIMENTS.md $D/tools/corpus/  # ref_logits.py's long prompts
+mkdir -p $D/gate/refs/corpus && cp -p gate/refs/corpus/ARCHITECTURE.md gate/refs/corpus/RESULTS.md gate/refs/corpus/EXPERIMENTS.md gate/refs/corpus/serve.py.txt $D/gate/refs/corpus/  # ref_logits.py's long prompts: the frozen corpus (0.8.1)
 cp -p frontend/serve.py frontend/structured.py frontend/vision.py frontend/vision_feature_cache.py frontend/image_decode.py frontend/gguf_view.py frontend/tokview.py $D/frontend/  # gguf_view: run.sh, a GGUF start (0.5.1)
 cp -p frontend/test_hardening.py frontend/test_structured.py frontend/test_tools.py frontend/test_stream.py \
   frontend/test_image_decode.py frontend/test_vision.py frontend/test_served_name.py frontend/test_template.py \
@@ -117,7 +117,7 @@ chmod 755 $D/run.sh $D/install.sh $D/tools/release_gate.sh
 
 # Self-containment: every file run.sh, install.sh and the gate use is present; no sources slipped in
 for f in build/inferd build/ink_server build/ds_server build/nc_server build/load_plan build/core.metallib build/inkling.metallib build/nemochonk.metallib tools/nc_hfview.py frontend/templates/nemochonk.jinja frontend/profiles/nemochonk.py tools/ds_engram_tables.py tools/qwen4_ple_multipliers.py frontend/templates/deepseek-v4.1-flash.jinja frontend/templates/qwen4-35b-a3b.jinja frontend/tokview.py build/BUILD-INFO run.sh install.sh requirements.txt tools/models.zsh \
-         tools/release_gate.sh tools/ref_logits.py tools/tie_check.py gate/refs/ref_logits.py gate/refs/tie_check.py gate/refs/lastref.py gate/gate.py tools/corpus/ARCHITECTURE.md tools/corpus/RESULTS.md tools/corpus/EXPERIMENTS.md frontend/serve.py frontend/structured.py frontend/vision.py frontend/vision_feature_cache.py frontend/image_decode.py frontend/gguf_view.py \
+         tools/release_gate.sh tools/ref_logits.py tools/tie_check.py gate/refs/ref_logits.py gate/refs/tie_check.py gate/refs/lastref.py gate/gate.py gate/refs/corpus/ARCHITECTURE.md gate/refs/corpus/RESULTS.md gate/refs/corpus/EXPERIMENTS.md gate/refs/corpus/serve.py.txt frontend/serve.py frontend/structured.py frontend/vision.py frontend/vision_feature_cache.py frontend/image_decode.py frontend/gguf_view.py \
          LICENSE NOTICE README.md third_party/mlx/LICENSE; do
   [[ -f $D/$f ]] || die "staging is missing $f"
 done
