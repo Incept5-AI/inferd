@@ -26,7 +26,7 @@ contexts that do not fit in memory, and an API that lets the agent framework dec
 | Machine | Price | Models |
 |---|---|---|
 | Mac Studio M5 Ultra, 512 GB | from $22,299 | Runs every model here, including DeepSeek V4.1 Flash, which needs 512 GB. |
-| Mac Studio M5 Ultra, 256 GB | from $9,499 | Runs Qwen3.8-Flash-Next, Qwen4-35B-A3B, Qwen3.8-27B and Qwen3.6-35B-A3B. |
+| Mac Studio M5 Ultra, 256 GB | from $9,499 | Runs Qwen3.8-Flash-Next, Mistral NemoChonk Nano 95B-A7B, Qwen4-35B-A3B, Qwen3.8-27B and Qwen3.6-35B-A3B. |
 | Mac mini M5 Pro, 64 GB | from $2,899 | Runs Qwen3.8-27B, the Qwen4-35B-A3B and Qwen3.6-35B-A3B mixture-of-experts models and Inkling 2 Mini. |
 | Mac mini M6, 32 GB | from $1,299 | Runs Qwen4-35B-A3B (Unsloth's UD-IQ4_XS at 4 bits: 8 agents on 8k, or 2 on 64k, text and images), Qwen3.8-27B with its drafter and Inkling 2 Mini. Flash-Next does not fit on a mini. |
 | NVIDIA DGX Spark, 128 GB | | Runs Qwen3.8-Flash-Next, Qwen4-35B-A3B, Qwen3.6-35B-A3B, Qwen3.8-27B and Inkling 2 Mini. |

@@ -162,4 +162,8 @@ xcrun metal -std=metal4.0 -O3 "${EXACT[@]}" -c kernels/model/inkling_dflash.meta
 xcrun metallib build/inkling.air build/inkling_head.air build/inkling_gqmv.air build/inkling_dspark.air build/mlx_gemm.air build/mlx_fpq.air build/mlx_fpq_nax.air build/moe.air build/inkling_tu.air build/inkling_dflash.air build/spec.air -o build/inkling.metallib
 clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framework IOKit -framework IOSurface tools/ink_test.mm -o build/ink_test
 clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framework IOKit -framework IOSurface tools/ink_server.mm -o build/ink_server
+# NemoChonk Nano 95B-A7B (0.8.0, lane nemochonk): its own metallib (nemochonk kernels without fast math + MLX's NAX bf16
+# GEMM, fp-quantized MXFP4 kernels and moe_sort / moe_gather: the .air files built above, same source and flags),
+# build/nc_server (run.sh: NemoChonk checkpoints) and build/nc_test (logits / bench / gate legs).
+zsh tools/build_nc.sh
 gate/tools/build.sh  # the gate harness tools: qdump, inv_dump, spec_gtest (refactor P3/P4)

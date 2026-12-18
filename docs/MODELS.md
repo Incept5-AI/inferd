@@ -17,12 +17,20 @@ DGX Spark / GB10) in `backends/cuda/`.
 | **Inkling 2 Mini** | `thinkingmachines/Inkling-2-Mini` (named model `inkling`) | DFlash2 draft model (`incoai/Inkling-2-Mini-DFlash2`, the default when present; 8-bit linears), else DSpark (the checkpoint's `mtp.safetensors`) | images | 32 GB |
 | **Gemma-4** (31B) | MLX | none | none in 0.5.0 (text only) | by size |
 | **Muse Glimmer 30B** | MLX | none | images | by size |
+| **Mistral NemoChonk Nano 95B-A7B** (0.8.0) | Mistral's own `mistralai/NemoChonk-Nano-95B-A7B-Preview` (consolidated format: bf16 linears + MXFP4 experts; named model `nemochonk`) | the checkpoint's MTP head (depth 1) for starts of up to 4 agents (nc_server drafts for up to 4 decoding requests; +40-60% at 1-4 agents, replies identical to plain); `--draft none` / `MTP=0\|1` override | images (Pixtral-class tower in the front end, f32 compute) | 96 GB (sized to the Metal budget; tested on Mac Studio M5 Ultra 256 / 512 GB) |
 | **DeepSeek V4.1 Flash** | MLX oQ4e (`mlx-community/DeepSeek-V4.1-Flash-1214-oQ4e-mtp`; the 1017 oQ4e still loads) | none | images | Mac Studio, 512 GB |
 
 Any checkpoint of a supported family starts by path (`run.sh start --model /path/to/checkpoint`); the named starts
 (`27b`, `27b-8bit`, `flash-next`, ...) also find the weights for you in `~/models`, the Hugging Face cache or LM Studio
 (see [RUN.md](RUN.md)). GPUs: M5 / M6 class (with GPU neural accelerators) are the primary target; M1 to M4 GPUs run a
 separate, lighter-tested path (see [MACHINES.md](MACHINES.md)).
+
+NemoChonk Nano runs on its own engine server (`build/nc_server`), which `run.sh start --model nemochonk` (or a checkpoint
+folder holding Mistral's `params.json`) picks. The start is sized to the Mac's Metal budget from a fit of measured
+allocations (weights 54 GiB, 12 KB of KV and indexer keys a token, 32 MB a slot, plus room for the vision tower): 64
+agents x 64k on 256 GB+ Macs, 16 x 64k on 128 GB, fewer where that does not fit; `--agents` / `--context` change them.
+Presets: `exact` and `fast` are the same for NemoChonk (its 8-bit KV and indexer caches, `NC_KV8=1` / `NC_IXQ=1|2`, are
+capacity opt-ins that did not pass the formal KL gate; see docs/KNOBS.md). NemoChonk-Flash 422B is not part of 0.8.0.
 
 DeepSeek V4.1 Flash runs on its own engine server, which `run.sh start --model <dir>` picks from the checkpoint's
 `model_type`. It is Mac Studio-class (a start on a smaller Mac is refused; `--over-budget` overrides) and starts with

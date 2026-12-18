@@ -88,8 +88,8 @@ int main(int argc, char** argv) {
       { int k = 0; for (int t : s) eix.push_back(t >= V ? k++ : -1); }
       // NC_STRIDE=k: write only positions p with p % k == k - 1 (long KL panels); NC_DECODE_TAIL=n: the last n
       // positions run as 1-row decode steps (the decode cache form) after the chunked prefill
-      const int stride = getenv("NC_STRIDE") ? std::max(1, atoi(getenv("NC_STRIDE"))) : 1;
-      const int tail = getenv("NC_DECODE_TAIL") ? atoi(getenv("NC_DECODE_TAIL")) : 0;
+      const int stride = std::max(1, knob::i(KN::NC_STRIDE));
+      const int tail = knob::i(KN::NC_DECODE_TAIL);
       const int n = (int)s.size();
       for (int p = 0; p < n;) {
         const int T = p >= n - tail ? 1 : std::min<int>(chunk, std::max(1, n - tail) - p);
@@ -236,8 +236,8 @@ int main(int argc, char** argv) {
   }
   // NC_HEAT=n (experiment): a second command queue keeps one small spinning kernel (n iterations) running in the
   // background, so the GPU never idles between steps (does the one-row slowdown follow the GPU's clock state?)
-  if (getenv("NC_HEAT")) {
-    const int n = atoi(getenv("NC_HEAT"));
+  if (knob::present(KN::NC_HEAT)) {  // nc_test: opt-in (nc_server: on by default)
+    const int n = knob::i(KN::NC_HEAT);
     id<MTLCommandQueue> q2 = [g.dev newCommandQueue];
     id<MTLBuffer> hb = g.alloc(64 * 4);
     std::thread([&g, q2, hb, n] {
@@ -301,7 +301,7 @@ int main(int argc, char** argv) {
     std::vector<int> toks(L);
     // NC_BENCH_NOFILL=1: skip the prefill (decode timing at context L does not depend on the cached values: attention
     // reads all L keys, the indexer scores all L and selects 2,048); the KV / state hold zeros
-    const bool nofill = getenv("NC_BENCH_NOFILL") && atoi(getenv("NC_BENCH_NOFILL"));
+    const bool nofill = knob::on(KN::NC_BENCH_NOFILL);
     for (int b = 0; b < B && !nofill; b++) {
       for (int i = 0; i < L; i++) toks[i] = 1000 + (i * 7919 + b * 104729) % 100000;
       m.zero_slot(b);

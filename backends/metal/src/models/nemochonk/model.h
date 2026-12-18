@@ -35,6 +35,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include "../../core/config.h"  // the knob registry (NC_*: knob::, as knob_lint requires)
 #include <unistd.h>
 #include <vector>
 #include "../../backend/metal/gpu.h"
@@ -218,8 +219,8 @@ struct Model {
   std::vector<id<MTLBuffer>> tapes, tapec;
   // `fast` cache options (each KL-gated separately): NC_KV8=1 int8 K / V + an f32 scale per (slot, position);
   // NC_IXQ=1 bf16 / 2 int8 (+ scale) DSA indexer keys (default 0: f32)
-  const bool kv8 = getenv("NC_KV8") && atoi(getenv("NC_KV8")) > 0;
-  const int ixq = getenv("NC_IXQ") ? atoi(getenv("NC_IXQ")) : 0;
+  const bool kv8 = knob::on(KN::NC_KV8);
+  const int ixq = knob::i(KN::NC_IXQ);
   std::vector<id<MTLBuffer>> ksc, vsc, ixs;  // scales (KV8 / int8 indexer)
   size_t kv_bytes_per_token() const {
     const int nAc = nA + (has_mtp ? 1 : 0);
@@ -488,7 +489,7 @@ struct Model {
     e.threads(MTLSizeMake(cfg.D, T, 1), MTLSizeMake(256, 1, 1));
   }
   // write + the next reads in one dispatch (NC_FUSE=0: the separate kernels; same bits)
-  const bool fuse_wr = !getenv("NC_FUSE") || atoi(getenv("NC_FUSE")) != 0;
+  const bool fuse_wr = knob::on(KN::NC_FUSE);
   void write_read(Enc& e, const Conn& c, id<MTLBuffer> U0, id<MTLBuffer> U1, int T, const float* r1, id<MTLBuffer> w1,
                   id<MTLBuffer> Y1, const float* r2 = nullptr, id<MTLBuffer> w2 = nil, id<MTLBuffer> Y2 = nil) {
     if (!fuse_wr) {
@@ -574,7 +575,7 @@ struct Model {
   // it (DeepSeek's ds_xplan_par + ds_xqmv_mxfp4 from kernels/linear/mlx_fpq.metal: per pair the arithmetic of
   // mxfp4_gather_qmv line for line, so the outputs are bit-identical to the per-pair path). Steps of more than 102
   // rows run in chunks of <= 102 rows (1,020 pairs: the parallel planner's limit). NC_MOE_PERPAIR=1: the old path.
-  const bool moe_grouped = !getenv("NC_MOE_PERPAIR");
+  const bool moe_grouped = !knob::present(KN::NC_MOE_PERPAIR);
   static constexpr int kXMR = 8, kChunkRows = 102;
   static size_t xplan_ints(int np) { return 1 + 2 * (size_t)np + (size_t)kXMR * np; }
   void xqmv(Enc& e, BufRef x, id<MTLBuffer> w, id<MTLBuffer> s, BufRef plan, BufRef y, int np, int xdiv, int N, int K, int mr) {
@@ -588,8 +589,8 @@ struct Model {
   // 512-row chunk: 1,125 tok/s per pair vs 814 grouped, 4k prompt).
   int moe_tg = 0;  // set per step: the rows of the leading sequences with <= kGroupRows rows each
   static constexpr int kGroupRows = 8;
-  const int group_max = getenv("NC_GROUP_MAX") ? atoi(getenv("NC_GROUP_MAX")) : 2;
-  const int row_max = getenv("NC_ROW_MAX") ? atoi(getenv("NC_ROW_MAX")) : 16;  // 32-row tiles lost (B=32 418 -> 308)
+  const int group_max = knob::i(KN::NC_GROUP_MAX);
+  const int row_max = knob::i(KN::NC_ROW_MAX);  // 32-row tiles lost (B=32 418 -> 308)
   void experts_grouped(Enc& e, const Layer& y, int T) {
     const int K = cfg.K, Fe = cfg.Fe, Lat = cfg.Lat;
     const int Tg = std::min(T, moe_tg), R = T * K, Rg = Tg * K;
@@ -625,10 +626,10 @@ struct Model {
   // Steps of >= NC_SORT_MIN rows (default 17: prefill chunks, decode batches of 17+): the pairs sorted by expert and MLX's
   // NAX gather_qmm over the checkpoint's MXFP4 experts (each expert's weights read once per tile of its rows; tensor
   // units). D16: the same f32-accumulated products in another order than the per-pair GEMV (KL-gated, not same bits).
-  const int sort_min = getenv("NC_SORT_MIN") ? atoi(getenv("NC_SORT_MIN")) : 17;  // 17: B=32 decode at 8k 400 -> 463 tok/s vs 33
+  const int sort_min = knob::i(KN::NC_SORT_MIN);  // 17: B=32 decode at 8k 400 -> 463 tok/s vs 33
   bool sorted_step = false;
   bool mtp_shortcut = true;
-  const bool sort_nax = !getenv("NC_SORT_NAX") || atoi(getenv("NC_SORT_NAX")) != 0;
+  const bool sort_nax = knob::on(KN::NC_SORT_NAX);
   void gather_mm(Enc& e, BufRef A, id<MTLBuffer> w, id<MTLBuffer> s, id<MTLBuffer> C, int R, int N, int K) {
     const int E = cfg.E;
     char name[160];
@@ -838,7 +839,7 @@ struct Model {
     }
   }
   // ---- NC_W8 (`fast`): MXFP8 copies of the bf16 linears (see Q8)
-  const int w8 = getenv("NC_W8") ? atoi(getenv("NC_W8")) : 0;
+  const int w8 = knob::i(KN::NC_W8);
   static uint8_t e4m3(float v) {  // round to nearest even, saturating at 448 (e4m3fn)
     static std::vector<float> pos = [] { std::vector<float> t(127); for (int b = 0; b < 127; b++) {
       const int ex = b >> 3, m = b & 7; t[b] = ex == 0 ? m / 8.f * std::ldexp(1.f, -6) : (1 + m / 8.f) * std::ldexp(1.f, ex - 7); } return t; }();
