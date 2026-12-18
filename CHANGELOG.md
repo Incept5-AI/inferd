@@ -13,41 +13,91 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 
 ## [Unreleased]
 
-- Spark: `SNAP_PIN_MIN` (tokens, default 0 = off): prefix snapshots at least this long are evicted last, after every other
-  snapshot, so a knowledge pack stays on the GPU beside many agents. Replies unchanged; off by default.
+## [0.8.0] - 2026-12-18
+
+Mistral's NemoChonk-Nano-95B-A7B on the Mac and the DGX Spark, document packs with images, and prompt snapshots on disk
+for every Spark model.
 
 ### Added
-- Spark, Flash-Next and Qwen4-35B-A3B: **prompt snapshots on disk** (`SNAP_DIR`, `DISK_SNAP_GB`, `HOST_SNAP_GB`,
-  `TIER_MIN`, `TIER_WT`), DeepSeek's snapshot tier for the FN engine: a knowledge pack or long system prompt survives
-  eviction and restarts and is restored instead of prefilled. Off unless `SNAP_DIR` or `HOST_SNAP_GB` is set (replies
-  unchanged). Snapshots stream through one pinned buffer (`TIER_BUF_MB`, 32), so a 200k-token snapshot never needs
-  its size in host memory.
+- **NemoChonk-Nano-95B-A7B** (`mistralai/NemoChonk-Nano-95B-A7B-Preview` at 9cd610c3, "Mistral 5 Nano", the official
+  checkpoint: MXFP4 routed experts, bf16 elsewhere) **on the Mac and the DGX Spark**: its own engine (`nc_server`:
+  gated delta product, wide residual, DSA sparse attention, latent MoE), images (the Pixtral-style tower in f32),
+  MTP drafting at depth 1 for up to 4 requests, tool calls and reasoning. Mac: `run.sh start --model nemochonk`
+  (`./install.sh --model nemochonk` fetches it), sized to the Metal budget; it needs a Mac with at least 96 GB.
+  DGX Spark: `MODEL=nc engine/run.sh` (the same front end, the tower in torch). Quality: many-position KL against
+  llama.cpp's reference (bf16 as stored plus the checkpoint's own MXFP4 experts) 0.00073 on the Mac and 0.00070 on the
+  Spark, at the floor between our own prefill and decode paths (0.00075 / 0.00072); greedy drafted replies are
+  identical to plain ones. `fast` is the same as `exact` for this model: its 8-bit KV and indexer-key options
+  (`NC_KV8`, `NC_IXQ`) are KV-capacity opt-ins, with their KL in docs/KNOBS.md. The "thinking off" mode is ours
+  (an empty `[THINK][/THINK]` opening the reply), not a Mistral setting; Mistral's lowest setting is effort `low`.
+  Licence: the Mistral 5 Ecosystem Open-Weight License (modified MIT); check it before serving the model to others.
+- Mac and Spark: **document packs with images.** Images the engine already holds are not sent again (`embeds_skip`;
+  `INFERD_LAZY_EMBEDS=0` turns it off): a pack of 39 figure sheets re-sent with every question no longer ships ~240 MB
+  of image rows, and on a Mac Studio the first token of a question on a 268k-token image pack comes after ~0.6 s
+  instead of ~3.7 s. A request whose image prefix was evicted is refused before its first event and resent whole by
+  the front end; on the Mac the prefix it resumed from is pinned until it finishes.
+- Mac, DeepSeek V4.1 Flash: image features cached by image identity (`INFERD_VISION_FEATURE_CACHE_MIB`, 1024), and
+  a request whose images are all cached skips decoding them. A 59-sheet pack spent ~101 s in the vision tower on every
+  question before.
+- Mac, Qwen4-35B-A3B: NVIDIA ModelOpt NVFP4 checkpoints (`nvidia/Qwen4-35B-A3B-NVFP4`, RadixArk's) load natively, the
+  routed experts in their own NVFP4 blocks and the n-gram table in FP8; and Basalt packs (`.basalt`) are read as a
+  Qwen4 GGUF (supported, not a default: the Unsloth UD-IQ4_XS GGUF stays the recommended Mac build). KL against bf16
+  on our panel: 0.0269 (the UD-IQ4_XS GGUF: 0.0270).
+- DGX Spark, Flash-Next and Qwen4-35B-A3B: **prompt snapshots on disk** (`SNAP_DIR`, `DISK_SNAP_GB`, `HOST_SNAP_GB`,
+  `TIER_MIN`, `TIER_WT`), the snapshot tier DeepSeek had: a knowledge pack or a long system prompt survives eviction
+  and restarts and is restored instead of prefilled. Off unless `SNAP_DIR` or `HOST_SNAP_GB` is set. Snapshots stream
+  through one pinned buffer (`TIER_BUF_MB`, 32) and restores read ahead (`TIER_READ_DEPTH`, 4; `O_DIRECT` unless
+  `TIER_DIRECT=0`): a 203k-token Qwen4 snapshot restores in well under a second instead of 3.2 s. A snapshot an
+  existing entry already covers to within `TIER_SPILL_NEW` (4096) tokens is not written again.
+- DGX Spark: `SNAP_PIN_MIN` (tokens, default 0 = off): prefix snapshots at least this long are evicted last, so a
+  knowledge pack stays on the GPU beside many agents.
+- DGX Spark: `PREFIX_WAIT_MIN` (tokens, default 0 = off): a waiting request whose prompt starts with a snapshot point
+  that a running request is still prefilling waits for that snapshot, so a cold fan-out (one document, N sub-agents)
+  prefills the document once instead of N times.
 
-### Added
-- DGX Spark: `PREFIX_WAIT_MIN` (tokens, default 0 = off). A waiting request whose prompt starts with a snapshot point
-  (at least this long) that a running request is still prefilling waits for that snapshot and resumes from it, while
-  requests behind it are admitted. A cold fan-out (one long document, N sub-agents at once) then prefills the document
-  once instead of N times in a row.
+### Changed
+- Both front ends: **snapshot hints** at the end of the last leading system block (Qwen4's template opens with its own
+  one-line system block, so a pack's system prompt got no snapshot and every pack question re-prefilled it), and, for
+  image prompts and for prefixes of 4,096 tokens or more, at the start of the final turn. Replies are unchanged (served
+  references against 0.7.8).
+- Mac, DeepSeek V4.1 Flash: DSpark's automatic depth no longer stays at zero drafts. Once a request's first rounds
+  priced k = 0 best, that request and every later one on the same server decoded at plain speed (on a Mac Studio
+  512 GB, 1214 oQ4e: ~47 tok/s instead of 85-91, and drafting while sampling never proposed a draft). A new request
+  now starts at the first depth again, and while the pick is 0 every 8th round drafts, so acceptance keeps being
+  measured. Greedy replies are unchanged.
+- Mac, Qwen4-35B-A3B NVFP4: routed-expert rows without the 16-byte row header (type 101, `NVFP4_ROWHDR=0`, the default):
+  0.47 GiB less GPU memory, the same bits.
+- DGX Spark, Qwen-family vision (Qwen4-35B-A3B, Flash-Next): the tower runs in batches of at most
+  `VISION_TOWER_PATCHES` patch rows (32768; 0 = one batch) and the CUDA cache is emptied after each request's tower
+  work, so an image pack no longer keeps ~9 GiB of tower activations reserved.
+- DGX Spark, DeepSeek V4.1 Flash: the disk tier streams through one staging buffer (`TIER_CHUNK_MB`, 32; `TIER_STREAM=0`
+  restores the old path) instead of holding a whole snapshot (585 MiB at 190k tokens, ~1.2 GiB with its page cache) in
+  host memory; end-of-turn snapshots are no longer written through (`DS_TIER_WT_END=1` restores); a prefix restored
+  from the tier is kept on the GPU, so the next question on the same pack does not read it from disk again.
 
 ### Fixed
-- DGX Spark run.sh: the front-end container now receives `INFERD_MAX_PREPROCESS`, `INFERD_PREPROCESS_WAIT`,
-  `INFERD_MAX_INFLIGHT`, `INFERD_MAX_INFLIGHT_MB`, `MALLOC_ARENA_MAX` and `MALLOC_TRIM_THRESHOLD_`, so its memory can be
-  bounded on a box that runs close to its limit (they were documented limits but never reached the container).
-- DGX Spark, DeepSeek V4.1 Flash: a prefix restored from the disk tier is kept on the GPU as a snapshot, so the next
-  question on the same pack does not restore it from disk again.
-- DGX Spark, DeepSeek V4.1 Flash: end-of-turn snapshots are no longer written through to the disk tier (they still spill
-  when evicted). With a 190k-token pack every question wrote another 585 MiB a rank and stalled the step loop for up to
-  ~4 s; prefix points (a pack's end, turn headers) are still written through. `DS_TIER_WT_END=1` restores the old rule.
-- DGX Spark, DeepSeek V4.1 Flash: the disk snapshot tier no longer holds a whole snapshot in host memory while it
-  writes or reads it. A 190k-token snapshot (585 MiB) was copied into one host buffer on each rank and written with
-  that much dirty page cache, a transient of about 1.2 GiB at the end of every long prefill; on a box running close to
-  its memory-guard floor that stopped the server. Writes and reads now go through one fixed staging buffer
-  (`TIER_CHUNK_MB`, 32) and each chunk is forced to disk and dropped from the page cache. Same files, same bytes;
-  `TIER_STREAM=0` restores the old path.
-- DGX Spark, Qwen-family vision (Qwen4-35B-A3B, Flash-Next): the tower runs in batches of at most `VISION_TOWER_PATCHES`
-  patch rows (default 32768; 0 = one batch) and the CUDA caching allocator is emptied after each request's tower work,
-  so an image pack no longer keeps ~9 GiB of tower activations reserved on a unified-memory Spark. The front end logs
-  peak allocated and reserved memory per request that runs the tower.
+- DGX Spark: a missing or unreadable disk-tier file (deleted, truncated, a disk error) is now a cache miss: the entry
+  is dropped, the reason logged, and the prompt prefilled. It stopped the server before. DeepSeek on two Sparks: both
+  ranks agree on the miss, so the pair stays in step.
+- DGX Spark run.sh: the front-end container receives the documented memory and request limits
+  (`INFERD_MAX_PREPROCESS`, `INFERD_PREPROCESS_WAIT`, `INFERD_MAX_INFLIGHT`, `INFERD_MAX_INFLIGHT_MB`,
+  `MALLOC_ARENA_MAX`, `MALLOC_TRIM_THRESHOLD_`, `INFERD_IMAGE_MAX_COUNT`, `INFERD_IMAGE_REQ_BYTES`,
+  `INFERD_IMAGE_REQ_PIXELS`, `INFERD_MAX_BODY_MB`, `INFERD_MAX_PROMPT_CHARS`, `INFERD_MAX_PROMPT_TOKENS`); they never
+  reached it.
+- DGX Spark run.sh: a `SNAP` path containing `..` no longer breaks the front end's tokenizer mount; the disk tier
+  creates its directory's parents.
+
+### Known issues
+- DGX Spark disk tier: entries are signed with the engine binary (FN) or not at all (DeepSeek). Moving a Flash-Next or
+  Qwen4 server to 0.8.0 makes it ignore the snapshots an older build wrote (the packs are prefilled once again);
+  DeepSeek entries are not checked against the build that wrote them, so clear `DS_SNAP_DIR` when moving a DeepSeek
+  server to a build whose numerics differ.
+- DGX Spark: checkpoint pages can stay in the page cache after a model loads, so `MemAvailable` overstates what the
+  GPU can still allocate by up to ~8 GiB (Flash-Next).
+- Mac, DeepSeek V4.1 Flash: a snapshot at the last user turn of an image prompt (`DS_MID_SNAP=1`) lets other
+  questions on an image pack resume there, but it changes that prompt's bits and has no many-position KL yet, so it is
+  off by default.
+- DeepSeek V4.1 on the Mac does not support structured output (`response_format` json_schema returns 400).
 
 ## [0.7.8] - 2026-12-16
 
