@@ -8,7 +8,7 @@
 #include <sstream>
 #include <string>
 #include <vector>
-#include "../src/gemm.h"
+#include "../../../metal/src/core/config.h"
 #include "../src/nc_model.h"
 
 static double gpu_used_gib() { size_t f = 0, t = 0; cudaMemGetInfo(&f, &t); return (t - f) / 1073741824.0; }
@@ -45,6 +45,7 @@ static void top5(const float* x, int n, int* id) {
 }
 
 int main(int argc, char** argv) {
+  knob::init(argc, argv, "nc_check");
   if (argc < 4) { fprintf(stderr, "usage: nc_check logits|gen|spec|bench MODEL_DIR ...\n"); return 1; }
   const std::string cmd = argv[1], dir = argv[2];
   std::ifstream pf(dir + "/params.json");
@@ -84,8 +85,8 @@ int main(int argc, char** argv) {
       { int k = 0; for (int t : s) eix.push_back(t >= V ? k++ : -1); }
       // NC_STRIDE=k: write only positions p with p % k == k - 1 (long KL panels); NC_DECODE_TAIL=n: the last n
       // positions run as 1-row decode steps (the decode cache form) after the chunked prefill
-      const int stride = getenv("NC_STRIDE") ? std::max(1, atoi(getenv("NC_STRIDE"))) : 1;
-      const int tail = getenv("NC_DECODE_TAIL") ? atoi(getenv("NC_DECODE_TAIL")) : 0;
+      const int stride = std::max(1, knob::i(KN::NC_STRIDE));
+      const int tail = knob::i(KN::NC_DECODE_TAIL);
       const int n = (int)s.size();
       for (int p = 0; p < n;) {
         const int T = p >= n - tail ? 1 : std::min<int>(chunk, std::max(1, n - tail) - p);
@@ -261,7 +262,7 @@ int main(int argc, char** argv) {
     std::vector<int> toks(L);
     // NC_BENCH_NOFILL=1: skip the prefill (decode timing at context L does not depend on the cached values: attention
     // reads all L keys, the indexer scores all L and selects 2,048); the KV / state hold zeros
-    const bool nofill = getenv("NC_BENCH_NOFILL") && atoi(getenv("NC_BENCH_NOFILL"));
+    const bool nofill = knob::on(KN::NC_BENCH_NOFILL);
     for (int b = 0; b < B && !nofill; b++) {
       for (int i = 0; i < L; i++) toks[i] = 1000 + (i * 7919 + b * 104729) % 100000;
       m.zero_slot(b);
