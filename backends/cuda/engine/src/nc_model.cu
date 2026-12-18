@@ -2,6 +2,7 @@
 // one-to-one port of the Mac lane's kernels/model/nemochonk.metal (same arithmetic, fp32 throughout; warps = simdgroups).
 #include "nc_model.h"
 
+#include <algorithm>
 #include <fcntl.h>
 #include <fstream>
 #include <sstream>
@@ -77,6 +78,47 @@ __global__ void k_mv16(const bf16* __restrict__ A, const bf16* __restrict__ W, v
   }
 }
 
+// ---- NC_W8: MXFP8 GEMV for <= 8 rows: C[m][n] = sum_k A[m][k] e4m3(Wq[n][k]) 2^(Ws[n][k / 32] - 127); K % 256 == 0.
+// One warp per n (k_mv16's layout: a lane 8 elements per 256), R rows per block.
+template <int R>
+__global__ void k_mv8(const bf16* __restrict__ A, const uint8_t* __restrict__ Wq, const uint8_t* __restrict__ Ws, bf16* C,
+                      int M, int N, int K, int lda, int ldc) {
+  const int n = blockIdx.y * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31, m0 = blockIdx.x * R;
+  if (n >= N) return;
+  const uint8_t* w = Wq + (size_t)n * K;
+  const uint8_t* ws = Ws + (size_t)n * (K / 32);
+  float acc[R];
+#pragma unroll
+  for (int i = 0; i < R; i++) acc[i] = 0;
+#pragma unroll 4
+  for (int k = lane * 8; k < K; k += 256) {
+    const uint2 wv = __ldg((const uint2*)(w + k));
+    const float sc = __uint_as_float((uint32_t)ws[k >> 5] << 23);
+    const __nv_fp8_e4m3* wb = (const __nv_fp8_e4m3*)&wv;
+    float wf[8];
+#pragma unroll
+    for (int j = 0; j < 8; j++) wf[j] = float(wb[j]) * sc;
+#pragma unroll
+    for (int i = 0; i < R; i++) {
+      if (m0 + i >= M) break;
+      const uint4 xv = *(const uint4*)(A + (size_t)(m0 + i) * lda + k);
+      const bf16* xb = (const bf16*)&xv;
+      float s0 = 0, s1 = 0;
+#pragma unroll
+      for (int j = 0; j < 4; j++) s0 = fmaf(wf[j], b2f(xb[j]), s0);
+#pragma unroll
+      for (int j = 4; j < 8; j++) s1 = fmaf(wf[j], b2f(xb[j]), s1);
+      acc[i] += s0 + s1;
+    }
+  }
+#pragma unroll
+  for (int i = 0; i < R; i++) {
+    if (m0 + i >= M) break;
+    const float v = wsum(acc[i]);
+    if (lane == 0) C[(size_t)(m0 + i) * ldc + n] = f2b(v);
+  }
+}
+
 // ---- embedding into the 3 streams (image rows take their imgb row)
 __global__ void k_embed(const bf16* E, const int* tok, float* S, int T, int D, const int* imap, const bf16* imgb) {
   const int d = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
@@ -143,15 +185,16 @@ __global__ void k_conv_state(const bf16* X, float* st, int C, int ld, const int4
   }
   for (int i = 0; i < 3; i++) sts[i * C + c] = n[i];
 }
-// conv tail after each verify row of sequence 0 (before k_conv_state); grid (C, n)
-__global__ void k_conv_tape(const bf16* X, const float* st, float* tp, int C, int ld, const int4* sq) {
-  const int c = blockIdx.x * blockDim.x + threadIdx.x, i = blockIdx.y;
-  const int4 q = sq[0];
-  if (c >= C || i >= q.y) return;
-  const float* sts = st + (size_t)q.z * 3 * C;
+// conv tail after each row of the step (verify tapes, before k_conv_state; the Mac's 4c87db7 per-row form): tp[t][3][C]
+// = the last 3 inputs of (state ++ the sequence's rows up to row t); grid (C, T)
+__global__ void k_conv_tape(const bf16* X, const float* st, float* tp, int T, int C, int ld, const int4* rt) {
+  const int c = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
+  if (c >= C || t >= T) return;
+  const int i = rt[t].z, r0 = t - i;
+  const float* sts = st + (size_t)rt[t].x * 3 * C;
   for (int j = 0; j < 3; j++) {
     const int m = i + 1 + j;
-    tp[((size_t)i * 3 + j) * C + c] = m < 3 ? sts[m * C + c] : b2f(X[(size_t)(q.x + m - 3) * ld + c]);
+    tp[((size_t)t * 3 + j) * C + c] = m < 3 ? sts[m * C + c] : b2f(X[(size_t)(r0 + m - 3) * ld + c]);
   }
 }
 
@@ -184,7 +227,6 @@ __global__ void __launch_bounds__(256) k_gdp_scan(const float* CV, const float* 
   const int h = blockIdx.x, i = threadIdx.x / 4, c = threadIdx.x % 4, H = a.H, NH = a.NH, dk = 128, dv = 64;
   const int C = H * dk + H * NH * dk + H * NH * dv;
   const int4 q = sq[blockIdx.y];
-  const int r0 = q.x;
   float* stp = state + (((size_t)q.z * H + h) * dv + i) * dk + c * 32;
   float S[32];
 #pragma unroll
@@ -212,8 +254,8 @@ __global__ void __launch_bounds__(256) k_gdp_scan(const float* CV, const float* 
     o += __shfl_xor_sync(0xffffffffu, o, 1);
     o += __shfl_xor_sync(0xffffffffu, o, 2);
     if (c == 0) O[((size_t)t * H + h) * dv + i] = o;
-    if (a.tape && blockIdx.y == 0) {
-      float* tp = tape + ((((size_t)(t - r0) * H + h) * dv + i) * dk + c * 32);
+    if (a.tape) {  // every row of the step, at its global row index
+      float* tp = tape + ((((size_t)t * H + h) * dv + i) * dk + c * 32);
 #pragma unroll
       for (int j = 0; j < 32; j++) tp[j] = S[j];
     }
@@ -231,23 +273,56 @@ __global__ void k_gdp_out(const float* O, const bf16* P, const bf16* w, bf16* Y,
   Y[(size_t)t * a.H * dv + h * dv + i] = f2b(b2f(w[h * dv + i]) * (y * rs));
 }
 
-// ---- attention: K / V rows into the cache [slot][pos][Dh] bf16
-__global__ void k_kv_store(const bf16* X, bf16* kc, bf16* vc, int T, int Dh, int ctx, int ld, int koff, int voff, const int4* rt) {
+// ---- attention: K / V rows into the cache [slot][pos][Dh]: bf16, or (Q8) int8 with one f32 scale per (slot, position)
+// each, absmax / 127, round half to even (the Mac's nc_kv_store_q8). grid T x 256 (Dh)
+template <bool Q8>
+__global__ void k_kv_store(const bf16* X, void* kc, void* vc, int T, int Dh, int ctx, int ld, int koff, int voff, const int4* rt,
+                           float* ks, float* vs) {
+  __shared__ float rk[8], rv[8];
   const int d = threadIdx.x, t = blockIdx.x;
-  if (d >= Dh || t >= T) return;
   const size_t row = (size_t)rt[t].x * ctx + rt[t].y;
-  kc[row * Dh + d] = X[(size_t)t * ld + koff + d];
-  vc[row * Dh + d] = X[(size_t)t * ld + voff + d];
+  const bf16 k = X[(size_t)t * ld + koff + d], v = X[(size_t)t * ld + voff + d];
+  if (!Q8) {
+    ((bf16*)kc)[row * Dh + d] = k;
+    ((bf16*)vc)[row * Dh + d] = v;
+    return;
+  }
+  float mk = fabsf(b2f(k)), mv = fabsf(b2f(v));
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) { mk = fmaxf(mk, __shfl_xor_sync(0xffffffffu, mk, o)); mv = fmaxf(mv, __shfl_xor_sync(0xffffffffu, mv, o)); }
+  if ((d & 31) == 0) { rk[d >> 5] = mk; rv[d >> 5] = mv; }
+  __syncthreads();
+  float ak = 0, av = 0;
+  for (int i = 0; i < 8; i++) { ak = fmaxf(ak, rk[i]); av = fmaxf(av, rv[i]); }
+  const float sk = ak > 0 ? ak / 127.f : 1.f, sv = av > 0 ? av / 127.f : 1.f;
+  ((int8_t*)kc)[row * Dh + d] = (int8_t)rintf(b2f(k) / sk);
+  ((int8_t*)vc)[row * Dh + d] = (int8_t)rintf(b2f(v) / sv);
+  if (d == 0) { ks[row] = sk; vs[row] = sv; }
+}
+// 8 K or V elements of a cache row as floats (bf16, or int8 x the row's scale)
+template <bool Q8>
+__device__ __forceinline__ void kv8ld(const void* base, size_t row, int d0, const float* sc, float* out) {
+  if (Q8) {
+    const uint2 u = *(const uint2*)((const int8_t*)base + row * 256 + d0);
+    const int8_t* b = (const int8_t*)&u;
+    const float s = sc[row];
+#pragma unroll
+    for (int j = 0; j < 8; j++) out[j] = float(b[j]) * s;
+  } else {
+    const uint4 u = *(const uint4*)((const bf16*)base + row * 256 + d0);
+    const bf16* b = (const bf16*)&u;
+#pragma unroll
+    for (int j = 0; j < 8; j++) out[j] = b2f(b[j]);
+  }
 }
 // dense causal MQA (1 KV head, Dh 256, NoPE) or sparse over a key list (SEL); grid (T, H) x 256: 8 warps split the
 // keys, a lane holds 8 dims; online softmax per warp, combined in order
-template <bool SEL>
-__global__ void k_attn(const bf16* Xq, const bf16* kc0, const bf16* vc0, bf16* Y, int H, int ctx, int ldq, float scale,
-                       const int4* rt, const int* idx, const int* cnt, int topk) {
+template <bool SEL, bool Q8>
+__global__ void k_attn(const bf16* Xq, const void* kc0, const void* vc0, bf16* Y, int H, int ctx, int ldq, float scale,
+                       const int4* rt, const int* idx, const int* cnt, int topk, const float* ks, const float* vs) {
   __shared__ float sm[8], sl[8], sacc[8][256];
   const int t = blockIdx.x, h = blockIdx.y, Dh = 256, lane = threadIdx.x & 31, wp = threadIdx.x >> 5, d0 = lane * 8;
-  const bf16* kc = kc0 + (size_t)rt[t].x * ctx * Dh;
-  const bf16* vc = vc0 + (size_t)rt[t].x * ctx * Dh;
+  const size_t base = (size_t)rt[t].x * ctx;
   const int n = SEL ? cnt[t] : rt[t].y + 1;
   const int* list = SEL ? idx + (size_t)t * topk : nullptr;
   float q[8];
@@ -262,18 +337,17 @@ __global__ void k_attn(const bf16* Xq, const bf16* kc0, const bf16* vc0, bf16* Y
   for (int j = 0; j < 8; j++) acc[j] = 0;
   for (int i = wp; i < n; i += 8) {
     const int k = SEL ? list[i] : i;
-    const uint4 kv = *(const uint4*)(kc + (size_t)k * Dh + d0);
-    const bf16* kb = (const bf16*)&kv;
+    float kf[8], vf[8];
+    kv8ld<Q8>(kc0, base + k, d0, ks, kf);
     float s = 0;
 #pragma unroll
-    for (int j = 0; j < 8; j++) s = fmaf(q[j], b2f(kb[j]), s);
+    for (int j = 0; j < 8; j++) s = fmaf(q[j], kf[j], s);
     s = wsum(s);
     const float mn = fmaxf(m, s), c = expf(m - mn), p = expf(s - mn);
     l = l * c + p;
-    const uint4 vv = *(const uint4*)(vc + (size_t)k * Dh + d0);
-    const bf16* vb = (const bf16*)&vv;
+    kv8ld<Q8>(vc0, base + k, d0, vs, vf);
 #pragma unroll
-    for (int j = 0; j < 8; j++) acc[j] = fmaf(p, b2f(vb[j]), acc[j] * c);
+    for (int j = 0; j < 8; j++) acc[j] = fmaf(p, vf[j], acc[j] * c);
     m = mn;
   }
   if (lane == 0) { sm[wp] = m; sl[wp] = l; }
@@ -300,13 +374,13 @@ __global__ void k_attn(const bf16* Xq, const bf16* kc0, const bf16* vc0, bf16* Y
 // the same attention with HG query heads per block (grid (T, H / HG)): every K / V row is read once for HG heads. Per
 // head the arithmetic of k_attn exactly (8 warps split the keys i = wp, wp + 8, ...; online softmax per warp; warps
 // combined in order), so the outputs are bit-identical; NC_ATTN_HG=1 keeps k_attn.
-template <bool SEL, int HG>
-__global__ void __launch_bounds__(256) k_attn_hg(const bf16* Xq, const bf16* kc0, const bf16* vc0, bf16* Y, int H, int ctx,
-                                                 int ldq, float scale, const int4* rt, const int* idx, const int* cnt, int topk) {
+template <bool SEL, int HG, bool Q8>
+__global__ void __launch_bounds__(256) k_attn_hg(const bf16* Xq, const void* kc0, const void* vc0, bf16* Y, int H, int ctx,
+                                                 int ldq, float scale, const int4* rt, const int* idx, const int* cnt, int topk,
+                                                 const float* ks, const float* vs) {
   __shared__ float sm[8][HG], sl[8][HG], sacc[8][256];
   const int t = blockIdx.x, h0 = blockIdx.y * HG, Dh = 256, lane = threadIdx.x & 31, wp = threadIdx.x >> 5, d0 = lane * 8;
-  const bf16* kc = kc0 + (size_t)rt[t].x * ctx * Dh;
-  const bf16* vc = vc0 + (size_t)rt[t].x * ctx * Dh;
+  const size_t base = (size_t)rt[t].x * ctx;
   const int n = SEL ? cnt[t] : rt[t].y + 1;
   const int* list = SEL ? idx + (size_t)t * topk : nullptr;
   float q[HG][8], m[HG], l[HG], acc[HG][8];
@@ -320,13 +394,9 @@ __global__ void __launch_bounds__(256) k_attn_hg(const bf16* Xq, const bf16* kc0
   }
   for (int i = wp; i < n; i += 8) {
     const int k = SEL ? list[i] : i;
-    const uint4 kv = *(const uint4*)(kc + (size_t)k * Dh + d0);
-    const uint4 vv = *(const uint4*)(vc + (size_t)k * Dh + d0);
-    const bf16* kb = (const bf16*)&kv;
-    const bf16* vb = (const bf16*)&vv;
     float kf[8], vf[8];
-#pragma unroll
-    for (int j = 0; j < 8; j++) { kf[j] = b2f(kb[j]); vf[j] = b2f(vb[j]); }
+    kv8ld<Q8>(kc0, base + k, d0, ks, kf);
+    kv8ld<Q8>(vc0, base + k, d0, vs, vf);
 #pragma unroll
     for (int g = 0; g < HG; g++) {
       float s = 0;
@@ -638,25 +708,50 @@ __global__ void k_layernorm(const bf16* X, const bf16* w, const bf16* b, bf16* Y
   const float rs = rsqrtf(bsum<8>(v, red) / D + eps);
   for (int d = threadIdx.x; d < D; d += 256) Y[(size_t)t * D + d] = f2b((b2f(x[d]) - mean) * rs * b2f(w[d]) + b2f(b[d]));
 }
-// indexer keys: LayerNorm(128) of KW[t][0..127] -> K[slot][pos][128] f32; grid T x 128
-__global__ void k_ix_k(const bf16* KW, const bf16* w, const bf16* b, float* K, int ctx, int ldk, const int4* rt) {
-  __shared__ float red[4];
+// indexer keys: LayerNorm(128) of KW[t][0..127] -> K[slot][pos][128]: f32 (Q 0), bf16 (1), int8 + a scale per position
+// (2: absmax / 127, round half to even; the Mac's nc_ix_k_q8); grid T x 128
+template <int Q>
+__global__ void k_ix_k(const bf16* KW, const bf16* w, const bf16* b, void* K, int ctx, int ldk, const int4* rt, float* KS) {
+  __shared__ float red[4], rm[4];
   const int t = blockIdx.x, d = threadIdx.x;
   const float x = b2f(KW[(size_t)t * ldk + d]);
   const float mean = bsum<4>(x, red) / 128.f;
   const float c = x - mean;
   const float rs = rsqrtf(bsum<4>(c * c, red) / 128.f + 1e-6f);
-  K[((size_t)rt[t].x * ctx + rt[t].y) * 128 + d] = c * rs * b2f(w[d]) + b2f(b[d]);
+  const float y = c * rs * b2f(w[d]) + b2f(b[d]);
+  const size_t row = (size_t)rt[t].x * ctx + rt[t].y;
+  if (Q == 0) ((float*)K)[row * 128 + d] = y;
+  else if (Q == 1) ((bf16*)K)[row * 128 + d] = f2b(y);
+  else {
+    float m = fabsf(y);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    if ((d & 31) == 0) rm[d >> 5] = m;
+    __syncthreads();
+    const float am = fmaxf(fmaxf(rm[0], rm[1]), fmaxf(rm[2], rm[3]));
+    const float sc = am > 0 ? am / 127.f : 1.f;
+    ((int8_t*)K)[row * 128 + d] = (int8_t)rintf(y / sc);
+    if (d == 0) KS[row] = sc;
+  }
 }
 // scores[t][s] = sum_h wscale KW[t][128 + h] relu(q_h . k_s); grid (ceil(nmax/8), T) x 256: a warp per key
-__global__ void k_ix_score(const bf16* Q, const bf16* KW, const float* K, float* Sc, int ctx, int ldq, int ldk, float wscale,
-                           const int4* rt) {
+template <int Q>
+__global__ void k_ix_score(const bf16* Qx, const bf16* KW, const void* K, float* Sc, int ctx, int ldq, int ldk, float wscale,
+                           const int4* rt, const float* KS) {
   const int t = blockIdx.y, lane = threadIdx.x & 31, s = blockIdx.x * 8 + (threadIdx.x >> 5), n = rt[t].y + 1;
   if (s >= n) return;
-  const float4 kv = *(const float4*)(K + ((size_t)rt[t].x * ctx + s) * 128 + lane * 4);
+  const size_t kr = (size_t)rt[t].x * ctx + s;
+  float4 kv;
+  if (Q == 0) kv = *(const float4*)((const float*)K + kr * 128 + lane * 4);
+  else if (Q == 1) { const bf16* k = (const bf16*)K + kr * 128 + lane * 4; kv = make_float4(b2f(k[0]), b2f(k[1]), b2f(k[2]), b2f(k[3])); }
+  else {
+    const int8_t* k = (const int8_t*)K + kr * 128 + lane * 4;
+    const float sc = KS[kr];
+    kv = make_float4(float(k[0]) * sc, float(k[1]) * sc, float(k[2]) * sc, float(k[3]) * sc);
+  }
   float score = 0;
   for (int h = 0; h < 4; h++) {
-    const bf16* q = Q + (size_t)t * ldq + h * 128 + lane * 4;
+    const bf16* q = Qx + (size_t)t * ldq + h * 128 + lane * 4;
     const float d = wsum(b2f(q[0]) * kv.x + b2f(q[1]) * kv.y + b2f(q[2]) * kv.z + b2f(q[3]) * kv.w);
     score = fmaf(b2f(KW[(size_t)t * ldk + 128 + h]) * wscale, fmaxf(d, 0.f), score);
   }
@@ -865,6 +960,7 @@ Model::Model(const std::string& dir, const JVal& params, int max_tokens_, int n_
     for (auto& f : files) ts.open(f);
     load_all(ts);
     if (with_mtp) load_mtp(ts);
+    quant_w8(ts);
   }
   drop_page_cache(files);
   alloc_caches();
@@ -998,8 +1094,9 @@ void Model::load_mtp(const SafeTensors& ts) {
   mtp_nf = (bf16*)up(ts, {"mtp_norm.weight"});
   has_mtp = true;
   const size_t T = max_tokens, D = cfg.D;
-  mcat = dalloc<bf16>(T * 2 * D); mres = dalloc<float>(T * D); mh = dalloc<bf16>(T * D); dlog = dalloc<float>(cfg.V);
-  CK(cudaMallocHost(&h_dlog, (size_t)cfg.V * 4));
+  mcat = dalloc<bf16>(T * 2 * D); mres = dalloc<float>(T * D); mh = dalloc<bf16>(T * D); mhin = dalloc<bf16>(T * D);
+  dlog = dalloc<float>((size_t)max_out * cfg.V);
+  CK(cudaMallocHost(&h_dlog, (size_t)max_out * cfg.V * 4));
   fprintf(stderr, "nemochonk: MTP head loaded (%.1f GiB of weights in all)\n", weight_bytes / 1073741824.0);
 }
 
@@ -1007,18 +1104,26 @@ void Model::alloc_caches() {
   const size_t C = cfg.convC();
   dsa = max_ctx > cfg.topk;
   const int nAc = nA + (has_mtp ? 1 : 0);
+  const size_t ixe = ixq == 0 ? 4 : ixq == 1 ? 2 : 1;
   if (dsa)
-    for (int i = 0; i < nAc; i++) ixk.push_back(dalloc<float>((size_t)n_slots * max_ctx * 128));
+    for (int i = 0; i < nAc; i++) {
+      ixk.push_back(dalloc<uint8_t>((size_t)n_slots * max_ctx * 128 * ixe));
+      ixs.push_back(ixq == 2 ? dalloc<float>((size_t)n_slots * max_ctx) : nullptr);
+    }
   for (int i = 0; i < nG; i++) {
     cst.push_back(dalloc<float>((size_t)n_slots * 3 * C));
     sst.push_back(dalloc<float>((size_t)n_slots * cfg.gH * cfg.dv * cfg.dk));
     CK(cudaMemset(cst.back(), 0, (size_t)n_slots * 3 * C * 4));
     CK(cudaMemset(sst.back(), 0, (size_t)n_slots * cfg.gH * cfg.dv * cfg.dk * 4));
   }
+  const size_t kve = kv8 ? 1 : 2;
   for (int i = 0; i < nAc; i++) {
-    kc.push_back(dalloc<bf16>((size_t)n_slots * max_ctx * cfg.Dh));
-    vc.push_back(dalloc<bf16>((size_t)n_slots * max_ctx * cfg.Dh));
+    kc.push_back(dalloc<uint8_t>((size_t)n_slots * max_ctx * cfg.Dh * kve));
+    vc.push_back(dalloc<uint8_t>((size_t)n_slots * max_ctx * cfg.Dh * kve));
+    ks.push_back(kv8 ? dalloc<float>((size_t)n_slots * max_ctx) : nullptr);
+    vs.push_back(kv8 ? dalloc<float>((size_t)n_slots * max_ctx) : nullptr);
   }
+  if (kv8 || ixq) fprintf(stderr, "nemochonk: fast cache forms: NC_KV8=%d NC_IXQ=%d (%zu bytes per token per slot)\n", kv8, ixq, kv_bytes_per_token());
 }
 void Model::alloc_scratch() {
   const size_t T = max_tokens, D = cfg.D, R = T * cfg.K;
@@ -1062,10 +1167,114 @@ void Model::alloc_scratch() {
   }
 }
 
+
+// ---------------------------------------------------------------------------------------------------------- NC_W8
+// e4m3 rounding and the block-scale rule: the Mac lane's model.h (e3a857e) verbatim, so both engines hold the same bytes.
+static uint8_t e4m3(float v) {  // round to nearest even, saturating at 448 (e4m3fn)
+  static std::vector<float> pos = [] { std::vector<float> t(127); for (int b = 0; b < 127; b++) {
+    const int ex = b >> 3, m = b & 7; t[b] = ex == 0 ? m / 8.f * std::ldexp(1.f, -6) : (1 + m / 8.f) * std::ldexp(1.f, ex - 7); } return t; }();
+  const uint8_t sgn = v < 0 ? 0x80 : 0;
+  float a = std::fabs(v);
+  if (!(a < 448.f)) return sgn | 0x7E;
+  int lo = int(std::upper_bound(pos.begin(), pos.end(), a) - pos.begin()) - 1;
+  if (lo < 0) return sgn;
+  if (lo >= 126) return sgn | 126;
+  const float d0 = a - pos[lo], d1 = pos[lo + 1] - a;
+  const int b = d0 < d1 ? lo : d1 < d0 ? lo + 1 : ((lo & 1) == 0 ? lo : lo + 1);
+  return sgn | (uint8_t)b;
+}
+static float hbf(uint16_t h) { uint32_t u = (uint32_t)h << 16; float f; memcpy(&f, &u, 4); return f; }
+// the bf16 tensors `names` (concatenated rows, [N][K]) -> MXFP8; own_scales: the checkpoint's <name>qscale_weight (f32,
+// powers of two, [rows][K / 32]); else computed power-of-two scales (absmax / 448 rounded up)
+Model::Q8 Model::make_q8(const SafeTensors& ts, const std::vector<std::string>& names, int N, int K, bool own_scales) {
+  const int G = K / 32;
+  std::vector<const uint16_t*> rowsrc;
+  std::vector<const float*> scsrc;
+  std::vector<std::vector<float>> scbuf;
+  for (auto& n : names) {
+    const STensor& t = ts.get(n);
+    if (t.dtype != "BF16" || t.shape[1] != K) DIE("nemochonk: NC_W8: %s is not bf16 [*][%d]", n.c_str(), K);
+    for (int64_t r = 0; r < t.shape[0]; r++) rowsrc.push_back((const uint16_t*)t.data + (size_t)r * K);
+    if (own_scales) {
+      const std::string k = n.substr(0, n.size() - std::string("weight").size()) + "qscale_weight";
+      scbuf.push_back(host_f32(ts.get(k)));
+      if ((int64_t)scbuf.back().size() != t.shape[0] * G) DIE("nemochonk: NC_W8: %s has %zu scales", k.c_str(), scbuf.back().size());
+      for (int64_t r = 0; r < t.shape[0]; r++) scsrc.push_back(scbuf.back().data() + (size_t)r * G);
+    }
+  }
+  if ((int)rowsrc.size() != N) DIE("nemochonk: NC_W8: %d rows, expected %d", (int)rowsrc.size(), N);
+  std::vector<uint8_t> qw((size_t)N * K), sw((size_t)N * G);
+  auto job = [&](int n0, int n1) {
+    for (int n = n0; n < n1; n++)
+      for (int gi = 0; gi < G; gi++) {
+        const uint16_t* r = rowsrc[n] + gi * 32;
+        float sc;
+        if (own_scales) sc = scsrc[n][gi];
+        else {
+          float am = 0;
+          for (int j = 0; j < 32; j++) am = std::max(am, std::fabs(hbf(r[j])));
+          sc = am > 0 ? std::ldexp(1.f, (int)std::ceil(std::log2(am / 448.f))) : 1.f;
+        }
+        int ex = 0;
+        const float fr = std::frexp(sc, &ex);
+        if (fr != 0.5f) DIE("nemochonk: NC_W8: a block scale is not a power of two");
+        sw[(size_t)n * G + gi] = (uint8_t)(127 + ex - 1);
+        for (int j = 0; j < 32; j++) qw[(size_t)n * K + gi * 32 + j] = e4m3(hbf(r[j]) / sc);
+      }
+  };
+  std::vector<std::thread> th;
+  const int nt = 16;
+  for (int i = 0; i < nt; i++) th.emplace_back(job, (int)((long)N * i / nt), (int)((long)N * (i + 1) / nt));
+  for (auto& t : th) t.join();
+  Q8 q;
+  q.w = dalloc<uint8_t>(qw.size());
+  q.s = dalloc<uint8_t>(sw.size());
+  CK(cudaMemcpy(q.w, qw.data(), qw.size(), cudaMemcpyHostToDevice));
+  CK(cudaMemcpy(q.s, sw.data(), sw.size(), cudaMemcpyHostToDevice));
+  weight_bytes += qw.size() + sw.size();
+  return q;
+}
+void Model::quant_w8(const SafeTensors& ts) {
+  if (!w8) return;
+  const int D = cfg.D;
+  auto both = [&](Layer& y, const std::string& M, const std::string& F) {
+    if (y.b.mixer == '*') {
+      y.qWp = make_q8(ts, {M + "attention.wq.weight", M + "attention.wk.weight", M + "attention.wv.weight"}, y.np, D, true);
+      y.qWo = make_q8(ts, {M + "attention.wo.weight"}, D, cfg.H * cfg.Dh, true);
+      y.qixq = make_q8(ts, {M + "attention.indexer.wq_b.weight"}, 512, D, true);
+    } else if (w8 >= 2) {
+      y.qWp = make_q8(ts, {M + "attention.wq.weight", M + "attention.wk.weight", M + "attention.wv.weight", M + "attention.wo_gate.weight",
+                           M + "attention.w_beta.weight", M + "attention.w_decay.weight"}, y.np, D, false);
+      y.qWo = make_q8(ts, {M + "attention.wo.weight"}, D, cfg.gH * cfg.dv, false);
+    }
+    if (y.b.ffn == '-') {
+      y.qW1 = make_q8(ts, {F + "ffn.ffn.w1.weight"}, y.f1, D, true);
+      y.qW2 = make_q8(ts, {F + "ffn.ffn.w2.weight"}, D, y.f1, true);
+    } else if (y.b.ffn == 'E') {
+      y.qW1 = make_q8(ts, {F + "shared_experts.w1.weight"}, y.f1, D, true);
+      y.qW2 = make_q8(ts, {F + "shared_experts.w2.weight"}, D, y.f1, true);
+      if (w8 >= 2) {
+        y.qdown = make_q8(ts, {F + "routed_expert_down_proj.weight"}, cfg.Lat, D, false);
+        y.qup = make_q8(ts, {F + "routed_expert_up_proj.weight"}, D, cfg.Lat, false);
+      }
+    }
+  };
+  for (Layer& y : Ls) both(y, "layers." + std::to_string(y.b.mi) + ".", "layers." + std::to_string(y.b.fi) + ".");
+  if (has_mtp) both(mtp, "mtp_layers.0.", "mtp_layers.0.");
+  fprintf(stderr, "nemochonk: NC_W8=%d: MXFP8 copies made (%.1f GiB of weights in all)\n", w8, weight_bytes / 1073741824.0);
+}
+
 // ---------------------------------------------------------------------------------------------------------- dispatch
 // C [M][N] = A [M][K] W^T; M <= 8 (or N % 8 != 0): the row kernel; else CUTLASS bf16 GEMM (f32 or bf16 out).
-void Model::lin(const bf16* A, const bf16* W, void* C, int M, int N, int K, bool f32out, int ldc) {
+void Model::lin(const bf16* A, const bf16* W, void* C, int M, int N, int K, bool f32out, int ldc, const Q8* q) {
   if (ldc < 0) ldc = N;
+  if (q && q->w && M <= 8 && !f32out) {
+    dim3 g(cdiv(M, M <= 4 ? 4 : 8), cdiv(N, 8));
+    if (M <= 4) k_mv8<4><<<g, 256, 0, st>>>(A, q->w, q->s, (bf16*)C, M, N, K, K, ldc);
+    else k_mv8<8><<<g, 256, 0, st>>>(A, q->w, q->s, (bf16*)C, M, N, K, K, ldc);
+    kcheck("mv8");
+    return;
+  }
   if (M <= 8 || N % 8 || ldc != N) {
     const int R = M <= 4 ? 4 : 8;
     dim3 g(cdiv(M, R), cdiv(N, 8));
@@ -1093,9 +1302,9 @@ void Model::write(const Conn& c, const bf16* U0, const bf16* U1, int T) {
 
 void Model::gdp(const Layer& y, int T, int Sq) {
   const int C = cfg.convC(), N = y.np, H = cfg.gH;
-  lin(xn, y.Wp, P, T, N, cfg.D);
+  lin(xn, y.Wp, P, T, N, cfg.D, false, -1, &y.qWp);
   k_conv<<<dim3(cdiv(C, 256), T), 256, 0, st>>>(P, cst[y.gidx], y.convw, CV, T, C, N, (const int4*)rtab);
-  if (tape_on) k_conv_tape<<<dim3(cdiv(C, 256), tape_rows), 256, 0, st>>>(P, cst[y.gidx], tapec[y.gidx], C, N, (const int4*)stab);
+  if (tape_on) k_conv_tape<<<dim3(cdiv(C, 256), T), 256, 0, st>>>(P, cst[y.gidx], tapec[y.gidx], T, C, N, (const int4*)rtab);
   k_conv_state<<<dim3(cdiv(C, 256), Sq), 256, 0, st>>>(P, cst[y.gidx], C, N, (const int4*)stab);
   GdpA a{T, H, cfg.dk, cfg.dv, cfg.NH, N, C, C + H * cfg.dv, C + H * cfg.dv + H * cfg.NH, 1.f / std::sqrt((float)cfg.dk), cfg.eps,
          tape_on ? 1 : 0};
@@ -1103,44 +1312,56 @@ void Model::gdp(const Layer& y, int T, int Sq) {
   k_gdp_scan<<<dim3(H, Sq), 256, 0, st>>>(CV, Qn, Kn, Bt, G, sst[y.gidx], O, a, (const int4*)stab, tape_on ? tapes[y.gidx] : nullptr);
   k_gdp_out<<<dim3(T, H), 64, 0, st>>>(O, P, y.onorm, go, a);
   kcheck("gdp");
-  lin(go, y.Wo, u0, T, cfg.D, H * cfg.dv);
+  lin(go, y.Wo, u0, T, cfg.D, H * cfg.dv, false, -1, &y.qWo);
 }
 
 void Model::attn(const Layer& y, int T, int maxn) {
-  const int N = y.np, Dh = cfg.Dh;
-  lin(xn, y.Wp, P, T, N, cfg.D);
-  bf16 *k = kc[y.aidx], *v = vc[y.aidx];
-  k_kv_store<<<T, 256, 0, st>>>(P, k, v, T, Dh, max_ctx, N, cfg.H * Dh, cfg.H * Dh + Dh, (const int4*)rtab);
+  const int N = y.np, Dh = cfg.Dh, ai = y.aidx;
+  lin(xn, y.Wp, P, T, N, cfg.D, false, -1, &y.qWp);
+  void *k = kc[ai], *v = vc[ai];
+  const float *ksc = ks[ai], *vsc = vs[ai];
+  if (kv8) k_kv_store<true><<<T, 256, 0, st>>>(P, k, v, T, Dh, max_ctx, N, cfg.H * Dh, cfg.H * Dh + Dh, (const int4*)rtab, ks[ai], vs[ai]);
+  else k_kv_store<false><<<T, 256, 0, st>>>(P, k, v, T, Dh, max_ctx, N, cfg.H * Dh, cfg.H * Dh + Dh, (const int4*)rtab, nullptr, nullptr);
   const float scale = 1.f / std::sqrt((float)Dh);
+  const int* sel_idx = nullptr;
+  const int* sel_cnt = nullptr;
   if (dsa) {
     lin(xn, y.ixkw, ixkwo, T, kIxN, cfg.D);
-    k_ix_k<<<T, 128, 0, st>>>(ixkwo, y.ixkn_w, y.ixkn_b, ixk[y.aidx], max_ctx, kIxN, (const int4*)rtab);
+    if (ixq == 0) k_ix_k<0><<<T, 128, 0, st>>>(ixkwo, y.ixkn_w, y.ixkn_b, ixk[ai], max_ctx, kIxN, (const int4*)rtab, nullptr);
+    else if (ixq == 1) k_ix_k<1><<<T, 128, 0, st>>>(ixkwo, y.ixkn_w, y.ixkn_b, ixk[ai], max_ctx, kIxN, (const int4*)rtab, nullptr);
+    else k_ix_k<2><<<T, 128, 0, st>>>(ixkwo, y.ixkn_w, y.ixkn_b, ixk[ai], max_ctx, kIxN, (const int4*)rtab, ixs[ai]);
     if (maxn > cfg.topk) {
       k_layernorm<<<T, 256, 0, st>>>(xn, y.ixqn_w, y.ixqn_b, ixln, cfg.D, 1e-6f);
-      lin(ixln, y.ixq, ixqo, T, 512, cfg.D);
-      k_ix_score<<<dim3(cdiv(maxn, 8), T), 256, 0, st>>>(ixqo, ixkwo, ixk[y.aidx], ixsc, max_ctx, 512, kIxN,
-                                                        1.f / std::sqrt(128.f) / std::sqrt(4.f), (const int4*)rtab);
+      lin(ixln, y.ixq, ixqo, T, 512, cfg.D, false, -1, &y.qixq);
+      const dim3 g(cdiv(maxn, 8), T);
+      const float ws = 1.f / std::sqrt(128.f) / std::sqrt(4.f);
+      if (ixq == 0) k_ix_score<0><<<g, 256, 0, st>>>(ixqo, ixkwo, ixk[ai], ixsc, max_ctx, 512, kIxN, ws, (const int4*)rtab, nullptr);
+      else if (ixq == 1) k_ix_score<1><<<g, 256, 0, st>>>(ixqo, ixkwo, ixk[ai], ixsc, max_ctx, 512, kIxN, ws, (const int4*)rtab, nullptr);
+      else k_ix_score<2><<<g, 256, 0, st>>>(ixqo, ixkwo, ixk[ai], ixsc, max_ctx, 512, kIxN, ws, (const int4*)rtab, ixs[ai]);
       k_ix_topk<<<T, 1024, 0, st>>>(ixsc, ixidx, ixcnt, cfg.topk, max_ctx, (const int4*)rtab);
-      if (attn_hg == 4) k_attn_hg<true, 4><<<dim3(T, cfg.H / 4), 256, 0, st>>>(P, k, v, ao, cfg.H, max_ctx, N, scale, (const int4*)rtab, ixidx, ixcnt, cfg.topk);
-      else if (attn_hg == 2) k_attn_hg<true, 2><<<dim3(T, cfg.H / 2), 256, 0, st>>>(P, k, v, ao, cfg.H, max_ctx, N, scale, (const int4*)rtab, ixidx, ixcnt, cfg.topk);
-      else k_attn<true><<<dim3(T, cfg.H), 256, 0, st>>>(P, k, v, ao, cfg.H, max_ctx, N, scale, (const int4*)rtab, ixidx, ixcnt, cfg.topk);
-      kcheck("attn sel");
-      lin(ao, y.Wo, u0, T, cfg.D, cfg.H * Dh);
-      return;
+      sel_idx = ixidx; sel_cnt = ixcnt;
     }
   }
-  if (attn_hg == 4) k_attn_hg<false, 4><<<dim3(T, cfg.H / 4), 256, 0, st>>>(P, k, v, ao, cfg.H, max_ctx, N, scale, (const int4*)rtab, nullptr, nullptr, 0);
-  else if (attn_hg == 2) k_attn_hg<false, 2><<<dim3(T, cfg.H / 2), 256, 0, st>>>(P, k, v, ao, cfg.H, max_ctx, N, scale, (const int4*)rtab, nullptr, nullptr, 0);
-  else k_attn<false><<<dim3(T, cfg.H), 256, 0, st>>>(P, k, v, ao, cfg.H, max_ctx, N, scale, (const int4*)rtab, nullptr, nullptr, 0);
+  const int4* rt = (const int4*)rtab;
+  const int tk = cfg.topk;
+#define NC_ATTN(SEL, Q8)                                                                                                     \
+  do {                                                                                                                      \
+    if (attn_hg == 4) k_attn_hg<SEL, 4, Q8><<<dim3(T, cfg.H / 4), 256, 0, st>>>(P, k, v, ao, cfg.H, max_ctx, N, scale, rt, sel_idx, sel_cnt, tk, ksc, vsc); \
+    else if (attn_hg == 2) k_attn_hg<SEL, 2, Q8><<<dim3(T, cfg.H / 2), 256, 0, st>>>(P, k, v, ao, cfg.H, max_ctx, N, scale, rt, sel_idx, sel_cnt, tk, ksc, vsc); \
+    else k_attn<SEL, Q8><<<dim3(T, cfg.H), 256, 0, st>>>(P, k, v, ao, cfg.H, max_ctx, N, scale, rt, sel_idx, sel_cnt, tk, ksc, vsc); \
+  } while (0)
+  if (sel_idx) { if (kv8) NC_ATTN(true, true); else NC_ATTN(true, false); }
+  else { if (kv8) NC_ATTN(false, true); else NC_ATTN(false, false); }
+#undef NC_ATTN
   kcheck("attn");
-  lin(ao, y.Wo, u0, T, cfg.D, cfg.H * Dh);
+  lin(ao, y.Wo, u0, T, cfg.D, cfg.H * Dh, false, -1, &y.qWo);
 }
 
 void Model::moe(const Layer& y, int T) {
   const int R = T * cfg.K;
   lin(sc, y.gate, rl, T, cfg.E, cfg.D, true);
   k_topk<<<T, cfg.E, 0, st>>>(rl, y.rbias, idx, wt, cfg.E, cfg.K, cfg.rscale);
-  lin(sc, y.down, lat, T, cfg.Lat, cfg.D);
+  lin(sc, y.down, lat, T, cfg.Lat, cfg.D, false, -1, &y.qdown);
   // rows [0, Tg) (decode / verify: the leading sequences of <= kGroupRows rows) grouped by expert, the rest per pair
   const int Tg = moe_grouped ? (moe_group_all ? T : std::min(T, moe_tg)) : 0, Rg = Tg * cfg.K;
   if (Rg) k_xplan<<<1, cfg.E, 0, st>>>(idx, Rg, cfg.E, xplan);
@@ -1167,16 +1388,21 @@ void Model::moe(const Layer& y, int T) {
                                                           cfg.Lat, cfg.Fe);
   k_moe_comb<<<T, 256, 0, st>>>(ye, wt, y.lnorm, lat2, cfg.Lat, cfg.K, cfg.eps);
   kcheck("moe");
-  lin(lat2, y.up, u1, T, cfg.D, cfg.Lat);
+  lin(lat2, y.up, u1, T, cfg.D, cfg.Lat, false, -1, &y.qup);
 }
 void Model::ffn_dense(const Layer& y, int T) {
-  lin(fn, y.W1, ffh, T, y.f1, cfg.D);
+  lin(fn, y.W1, ffh, T, y.f1, cfg.D, false, -1, &y.qW1);
   k_relu2<false><<<dim3(cdiv(y.f1, 256), T), 256, 0, st>>>(ffh, T, y.f1, cfg.clamp);
-  lin(ffh, y.W2, u0, T, cfg.D, y.f1);
+  lin(ffh, y.W2, u0, T, cfg.D, y.f1, false, -1, &y.qW2);
 }
 
 double Model::step(const std::vector<Seq>& seqs) {
   int T = 0, maxn = 0;
+  if (tape_on) {
+    int rows = 0;
+    for (auto& q : seqs) rows += q.n;
+    if (rows > tape_rows) DIE("nemochonk: verify step of %d rows > tape rows %d", rows, tape_rows);
+  }
   std::vector<int> orow;
   for (size_t si = 0; si < seqs.size(); si++) {
     const Seq& q = seqs[si];
@@ -1246,13 +1472,25 @@ void Model::zero_slot(int s) {
 }
 
 double Model::draft(int slot, const int* tok, const bf16* H, int pos0, int n) {
-  const int D = cfg.D;
+  std::vector<DRow> rows;
+  for (int i = 0; i < n; i++) rows.push_back({slot, pos0 + i, tok[i]});
+  return draft(rows, H, {n - 1});
+}
+// a drafter pass over rows of several sequences (row i: slot, cache position, input token; hidden H[i]); logits for the
+// rows in `outs` go to draft_logits() rows 0.. in that order, their output hiddens stay in mh at their row (Mac 4c87db7)
+double Model::draft(const std::vector<DRow>& rows, const bf16* H, const std::vector<int>& outs) {
+  const int D = cfg.D, n = (int)rows.size(), no = (int)outs.size();
+  if (n > max_tokens || no > max_out) DIE("nemochonk: draft pass too large (%d rows, %d outputs)", n, no);
+  int maxn = 0;
   for (int i = 0; i < n; i++) {
-    int* r4 = h_rtab + (size_t)i * 4; r4[0] = slot; r4[1] = pos0 + i; r4[2] = i; r4[3] = 0;
-    h_toks[i] = tok[i] >= cfg.V ? 10 : tok[i];  // image rows: the [IMG] embedding
+    int* r4 = h_rtab + (size_t)i * 4; r4[0] = rows[i].slot; r4[1] = rows[i].pos; r4[2] = i; r4[3] = 0;
+    h_toks[i] = rows[i].tok >= cfg.V ? 10 : rows[i].tok;  // image rows: the [IMG] embedding
+    maxn = std::max(maxn, rows[i].pos + 1);
   }
+  memcpy(h_otab, outs.data(), no * 4);
   CK(cudaMemcpyAsync(rtab, h_rtab, (size_t)n * 16, cudaMemcpyHostToDevice, st));
   CK(cudaMemcpyAsync(toks, h_toks, (size_t)n * 4, cudaMemcpyHostToDevice, st));
+  CK(cudaMemcpyAsync(otab, h_otab, (size_t)no * 4, cudaMemcpyHostToDevice, st));
   moe_tg = n <= kGroupRows ? n : 0;
   CK(cudaEventRecord(ev0, st));
   k_rms<2><<<n, 256, 0, st>>>(embed, mtp_ne, mcat, D, D, 2 * D, cfg.eps, toks);
@@ -1262,21 +1500,30 @@ double Model::draft(int slot, const int* tok, const bf16* H, int pos0, int n) {
   const Layer& y = mtp;
   k_rms<1><<<n, 256, 0, st>>>(mres, y.anorm, xn, D, D, D, cfg.eps, toks);
   k_rms<1><<<n, 256, 0, st>>>(mres, y.snorm, sc, D, D, D, cfg.eps, toks);
-  attn(y, n, pos0 + n);
+  attn(y, n, maxn);
   k_resid<<<cdiv(n * D, 256), 256, 0, st>>>(mres, u0, u0, n * D, 1, 1);
   k_rms<1><<<n, 256, 0, st>>>(mres, y.fnorm, fn, D, D, D, cfg.eps, toks);
   moe(y, n);
   ffn_dense(y, n);
   k_resid<<<cdiv(n * D, 256), 256, 0, st>>>(mres, u0, u1, n * D, 1, 2);
   k_rms<1><<<n, 256, 0, st>>>(mres, mtp_nf, mh, D, D, D, cfg.eps, toks);
-  lin(mh + (size_t)(n - 1) * D, head, dlog, 1, cfg.V, D, true);
+  k_gather_rows<<<dim3(cdiv(D, 256), no), 256, 0, st>>>(mh, otab, fout, D);
+  lin(fout, head, dlog, no, cfg.V, D, true);
   CK(cudaEventRecord(ev1, st));
-  CK(cudaMemcpyAsync(h_dlog, dlog, (size_t)cfg.V * 4, cudaMemcpyDeviceToHost, st));
+  CK(cudaMemcpyAsync(h_dlog, dlog, (size_t)no * cfg.V * 4, cudaMemcpyDeviceToHost, st));
   CK(cudaStreamSynchronize(st));
   kcheck("draft");
   float ms = 0;
   CK(cudaEventElapsedTime(&ms, ev0, ev1));
   return ms / 1000.0;
+}
+// rows (indices into src, bf16 [.][D]) copied contiguous into mhin: the drafter's hidden inputs for a batched pass
+const bf16* Model::gather_hidden(const bf16* src, const std::vector<int>& rows) {
+  memcpy(h_otab, rows.data(), rows.size() * 4);
+  CK(cudaMemcpyAsync(otab, h_otab, rows.size() * 4, cudaMemcpyHostToDevice, st));
+  k_gather_rows<<<dim3(cdiv(cfg.D, 256), (int)rows.size()), 256, 0, st>>>(src, otab, mhin, cfg.D);
+  CK(cudaStreamSynchronize(st));
+  return mhin;
 }
 
 void Model::enable_spec(int rows) {
@@ -1318,19 +1565,33 @@ void Model::load_state(int s, const std::vector<char>& in) {
   CK(cudaStreamSynchronize(st));
 }
 void Model::copy_slot(int src, int dst, int n_pos) {
-  const size_t C = cfg.convC(), ssz = (size_t)cfg.gH * cfg.dv * cfg.dk, kv = (size_t)max_ctx * cfg.Dh;
+  const size_t C = cfg.convC(), ssz = (size_t)cfg.gH * cfg.dv * cfg.dk;
   for (int i = 0; i < nG; i++) {
     CK(cudaMemcpyAsync(cst[i] + (size_t)dst * 3 * C, cst[i] + (size_t)src * 3 * C, 3 * C * 4, cudaMemcpyDeviceToDevice, st));
     CK(cudaMemcpyAsync(sst[i] + (size_t)dst * ssz, sst[i] + (size_t)src * ssz, ssz * 4, cudaMemcpyDeviceToDevice, st));
   }
-  for (size_t i = 0; i < ixk.size(); i++)
-    CK(cudaMemcpyAsync(ixk[i] + (size_t)dst * max_ctx * 128, ixk[i] + (size_t)src * max_ctx * 128, (size_t)n_pos * 512,
-                       cudaMemcpyDeviceToDevice, st));
+  const size_t ixe = ixq == 0 ? 4 : ixq == 1 ? 2 : 1, kve = kv8 ? 1 : 2, ctx = max_ctx;
+  for (size_t i = 0; i < ixk.size(); i++) {
+    CK(cudaMemcpyAsync(ixk[i] + dst * ctx * 128 * ixe, ixk[i] + src * ctx * 128 * ixe, (size_t)n_pos * 128 * ixe, cudaMemcpyDeviceToDevice, st));
+    if (ixs[i]) CK(cudaMemcpyAsync(ixs[i] + dst * ctx, ixs[i] + src * ctx, (size_t)n_pos * 4, cudaMemcpyDeviceToDevice, st));
+  }
   for (int i = 0; i < nA; i++) {
-    CK(cudaMemcpyAsync(kc[i] + dst * kv, kc[i] + src * kv, (size_t)n_pos * cfg.Dh * 2, cudaMemcpyDeviceToDevice, st));
-    CK(cudaMemcpyAsync(vc[i] + dst * kv, vc[i] + src * kv, (size_t)n_pos * cfg.Dh * 2, cudaMemcpyDeviceToDevice, st));
+    const size_t kv = ctx * cfg.Dh * kve;
+    CK(cudaMemcpyAsync(kc[i] + dst * kv, kc[i] + src * kv, (size_t)n_pos * cfg.Dh * kve, cudaMemcpyDeviceToDevice, st));
+    CK(cudaMemcpyAsync(vc[i] + dst * kv, vc[i] + src * kv, (size_t)n_pos * cfg.Dh * kve, cudaMemcpyDeviceToDevice, st));
+    if (kv8) {
+      CK(cudaMemcpyAsync(ks[i] + dst * ctx, ks[i] + src * ctx, (size_t)n_pos * 4, cudaMemcpyDeviceToDevice, st));
+      CK(cudaMemcpyAsync(vs[i] + dst * ctx, vs[i] + src * ctx, (size_t)n_pos * 4, cudaMemcpyDeviceToDevice, st));
+    }
   }
   CK(cudaStreamSynchronize(st));
+}
+// cache bytes per token per slot: K / V (+ scales) and indexer keys (+ scales) of every attention set (MTP included)
+size_t Model::kv_bytes_per_token() const {
+  const size_t sets = nA + (has_mtp ? 1 : 0);
+  const size_t kvb = kv8 ? 2 * (cfg.Dh + 4) : 2 * cfg.Dh * 2;
+  const size_t ixb = !dsa ? 0 : ixq == 0 ? 512 : ixq == 1 ? 256 : 132;
+  return sets * (kvb + ixb);
 }
 
 }  // namespace nc

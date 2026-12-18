@@ -41,6 +41,11 @@ struct Model {
   cudaStream_t st = nullptr;
 
   struct Conn { float r[3], w[3], k[3]; };
+  // `fast` NC_W8 (KL-gated; the Mac lane's e3a857e, its quantiser verbatim): MXFP8 copies (e4m3 [N][K] + an e8m0 scale per
+  // 32 [N][K / 32]) of bf16 linears, used for steps of <= 8 rows. 1: the linears with the checkpoint's own 1x32 qscales
+  // (attention, dense FFN, shared experts, indexer wq_b); 2: also the GDP projections and the latent down / up (computed
+  // power-of-two scales). The bf16 weights stay for larger steps.
+  struct Q8 { uint8_t* w = nullptr; uint8_t* s = nullptr; };
   struct Layer {
     Config::Block b{};
     Conn ac{}, fc{};
@@ -57,18 +62,21 @@ struct Model {
     uint8_t *e1w = nullptr, *e1s = nullptr, *e2w = nullptr, *e2s = nullptr;
     int gidx = -1, aidx = -1;
     bf16 *ixqn_w = nullptr, *ixqn_b = nullptr, *ixq = nullptr, *ixkw = nullptr, *ixkn_w = nullptr, *ixkn_b = nullptr;
+    Q8 qWp, qWo, qW1, qW2, qixq, qdown, qup;
   };
+  const int w8 = getenv("NC_W8") ? atoi(getenv("NC_W8")) : 0;
   static constexpr int kIxN = 136;  // indexer [wk (128); weights_proj (4)] padded to 136 rows (CUTLASS N % 8)
 
   bool has_mtp = false;
   Layer mtp;
-  bf16 *mtp_lin = nullptr, *mtp_ne = nullptr, *mtp_nh = nullptr, *mtp_nf = nullptr, *mcat = nullptr, *mh = nullptr;
+  bf16 *mtp_lin = nullptr, *mtp_ne = nullptr, *mtp_nh = nullptr, *mtp_nf = nullptr, *mcat = nullptr, *mh = nullptr, *mhin = nullptr;
   float *mres = nullptr, *dlog = nullptr, *h_dlog = nullptr;
   int tape_rows = 0;
   bool tape_on = false;
   std::vector<float*> tapes, tapec;
   bool dsa = false;
-  std::vector<float*> ixk;
+  std::vector<uint8_t*> ixk;  // indexer keys [slot][pos][128]: f32, bf16 (NC_IXQ=1) or int8 (NC_IXQ=2, scale per position)
+  std::vector<float*> ixs;
   bf16 *ixln = nullptr, *ixqo = nullptr, *ixkwo = nullptr;
   float* ixsc = nullptr;
   int *ixidx = nullptr, *ixcnt = nullptr;
@@ -77,7 +85,13 @@ struct Model {
   float fr[3];
   int nG = 0, nA = 0;
   std::vector<float*> cst, sst;
-  std::vector<bf16*> kc, vc;
+  std::vector<uint8_t*> kc, vc;  // [slot][pos][256]: bf16, or int8 with NC_KV8 (scales ks / vs per (slot, position))
+  std::vector<float*> ks, vs;
+  // `fast` cache forms (the Mac lane's fa75ab9, same rounding): NC_KV8=1 int8 K / V, one f32 scale per (slot, position)
+  // each (absmax / 127); NC_IXQ=1 bf16 indexer keys, 2 int8 + a scale per position. KL-gated.
+  const int kv8 = getenv("NC_KV8") ? atoi(getenv("NC_KV8")) : 0;
+  const int ixq = getenv("NC_IXQ") ? atoi(getenv("NC_IXQ")) : 0;
+  size_t kv_bytes_per_token() const;
   // scratch
   float *S = nullptr, *CV = nullptr, *Qn = nullptr, *Kn = nullptr, *Bt = nullptr, *G = nullptr, *O = nullptr, *rl = nullptr,
         *wt = nullptr, *logits = nullptr;
@@ -120,6 +134,12 @@ struct Model {
   void zero_slot(int s);
   // MTP drafter (see the Mac model): H = device bf16 rows [n][D]
   double draft(int slot, const int* tok, const bf16* H, int pos0, int n);
+  struct DRow { int slot, pos, tok; };
+  double draft(const std::vector<DRow>& rows, const bf16* H, const std::vector<int>& outs);
+  const bf16* gather_hidden(const bf16* src, const std::vector<int>& rows);
+  const bf16* fin_buf() const { return fin; }
+  const bf16* mh_buf() const { return mh; }
+  int tape_capacity() const { return tape_rows; }
   const float* draft_logits() const { return h_dlog; }
   const bf16* fin_rows(int r0) const { return fin + (size_t)r0 * cfg.D; }
   const bf16* mtp_hidden(int row) const { return mh + (size_t)row * cfg.D; }
@@ -139,7 +159,9 @@ struct Model {
   void* up(const SafeTensors& ts, const std::vector<std::string>& names, size_t* rows = nullptr, size_t pad_bytes = 0);
   float* upf(const SafeTensors& ts, const std::string& n);
   Conn conn(const SafeTensors& ts, const std::string& p, bool write);
-  void lin(const bf16* A, const bf16* W, void* C, int M, int N, int K, bool f32out = false, int ldc = -1);
+  void lin(const bf16* A, const bf16* W, void* C, int M, int N, int K, bool f32out = false, int ldc = -1, const Q8* q = nullptr);
+  Q8 make_q8(const SafeTensors& ts, const std::vector<std::string>& names, int N, int K, bool own_scales);
+  void quant_w8(const SafeTensors& ts);
   void read(const float* r, const bf16* w, bf16* Y, int T);
   void write(const Conn& c, const bf16* U0, const bf16* U1, int T);
   void gdp(const Layer& y, int T, int S);
