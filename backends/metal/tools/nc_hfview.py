@@ -61,9 +61,18 @@ def build(model_dir, out_dir, template=TEMPLATE):
 
 
 if __name__ == "__main__":
-    a = [x for x in sys.argv[1:] if not x.startswith("--")]
+    # 0.8.1: the value after --template is not a positional (0.8.0 counted it as a third one and printed this usage, so
+    # the DGX Spark's run_nc.sh, which passes --template, could not build a view on a checkpoint's first start)
+    argv, t, a = sys.argv[1:], TEMPLATE, []
+    while argv:
+        x = argv.pop(0)
+        if x == "--template" and argv:
+            t = argv.pop(0)
+        elif x.startswith("--template="):
+            t = x.split("=", 1)[1]
+        elif not x.startswith("--"):
+            a.append(x)
     if len(a) != 2:
         sys.exit(__doc__)
-    t = sys.argv[sys.argv.index("--template") + 1] if "--template" in sys.argv else TEMPLATE
     build(a[0], a[1], t)
     print("wrote", a[1])
