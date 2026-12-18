@@ -104,10 +104,10 @@ def port_test():
 def port_server():
     s = open(os.path.join(BK, "metal/tools/nc_server.mm")).read()
     rep = [('#include <mach/mach.h>\n', ''),
-           ('#include "../src/core/logits_proc.h"', '#include "../../metal/src/core/config.h"\n#include "../../metal/src/core/logits_proc.h"'),
-           ('#include "../src/core/sampling.h"', '#include "../../metal/src/core/sampling.h"'),
-           ('#include "../src/core/srv_proto.h"', '#include "../../metal/src/core/srv_proto.h"'),
-           ('#include "../src/core/server_loop.h"', '#include "../../metal/src/core/server_loop.h"'),
+           ('#include "../src/core/logits_proc.h"', '#include "../../../metal/src/core/config.h"\n#include "../../../metal/src/core/logits_proc.h"'),
+           ('#include "../src/core/sampling.h"', '#include "../../../metal/src/core/sampling.h"'),
+           ('#include "../src/core/srv_proto.h"', '#include "../../../metal/src/core/srv_proto.h"'),
+           ('#include "../src/core/server_loop.h"', '#include "../../../metal/src/core/server_loop.h"'),
            ('#include "../src/models/nemochonk/model.h"', '#include "../src/nc_model.h"'),
            ('    const json::Value params = json::parse(ps.str());', '    const std::string ptxt = ps.str();\n    const JVal params = JParse(ptxt).parse();'),
            ('e.iter = [&](const std::function<void()>& body) { @autoreleasepool { body(); } };', 'e.iter = [&](const std::function<void()>& body) { body(); };')]

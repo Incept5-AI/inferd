@@ -19,11 +19,11 @@
 #include <sstream>
 #include <sys/socket.h>
 #include <sys/un.h>
-#include "../../metal/src/core/config.h"
-#include "../../metal/src/core/logits_proc.h"
-#include "../../metal/src/core/sampling.h"
-#include "../../metal/src/core/srv_proto.h"
-#include "../../metal/src/core/server_loop.h"
+#include "../../../metal/src/core/config.h"
+#include "../../../metal/src/core/logits_proc.h"
+#include "../../../metal/src/core/sampling.h"
+#include "../../../metal/src/core/srv_proto.h"
+#include "../../../metal/src/core/server_loop.h"
 #include "../src/nc_model.h"
 
 static double gpu_used_gib() { size_t f = 0, t = 0; cudaMemGetInfo(&f, &t); return (t - f) / 1073741824.0; }
