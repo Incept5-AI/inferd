@@ -6,6 +6,7 @@
 // TOKENS: one sequence per line, space-separated token ids (the reference driver's tokens.txt).
 #include <algorithm>
 #include <chrono>
+#include <thread>
 #include <cstdio>
 #include <fstream>
 #include <sstream>
@@ -233,6 +234,25 @@ int main(int argc, char** argv) {
     }
     return 0;
   }
+  // NC_HEAT=n (experiment): a second command queue keeps one small spinning kernel (n iterations) running in the
+  // background, so the GPU never idles between steps (does the one-row slowdown follow the GPU's clock state?)
+  if (getenv("NC_HEAT")) {
+    const int n = atoi(getenv("NC_HEAT"));
+    id<MTLCommandQueue> q2 = [g.dev newCommandQueue];
+    id<MTLBuffer> hb = g.alloc(64 * 4);
+    std::thread([&g, q2, hb, n] {
+      for (;;) @autoreleasepool {
+        id<MTLCommandBuffer> cb = [q2 commandBuffer];
+        Enc e(g, cb);
+        e.k("nc_spin").buf(0, hb).args(1, n);
+        e.threads(MTLSizeMake(64, 1, 1), MTLSizeMake(64, 1, 1));
+        e.end();
+        [cb commit];
+        [cb waitUntilCompleted];
+      }
+    }).detach();
+    fprintf(stderr, "NC_HEAT=%d: background spinner on a second queue\n", n);
+  }
   if (cmd == "bench") {
     const int L = atoi(argv[3]), N = argc > 4 ? atoi(argv[4]) : 64, chunk = argc > 5 ? atoi(argv[5]) : 512;
     nc::Model m(g, dir, params, chunk, 1, L + N + 8, 1);
@@ -262,6 +282,47 @@ int main(int argc, char** argv) {
       std::sort(v.rbegin(), v.rend());
       printf("kernel profile (all steps, ms): total %.1f\n", tot);
       for (size_t i = 0; i < v.size() && i < 25; i++) printf("  %8.1f  %5.1f%%  %s\n", v[i].first, 100 * v[i].first / tot, v[i].second.c_str());
+    }
+    return 0;
+  }
+  if (cmd == "moecheck") {
+    nc::Model m(g, dir, params, 512, 1, 64, 1);
+    for (int T : {1, 4, 33, 128, 512}) {
+      auto [d1, d2] = m.moe_check(T);
+      printf("moecheck T=%d: max |eh per-pair - eh sorted| %.4g, max |ye| diff %.4g\n", T, d1, d2);
+    }
+    return 0;
+  }
+  if (cmd == "benchb") {
+    // nc_test benchb MODEL_DIR B PROMPT_LEN GEN: B sequences prefilled one by one, then GEN decode steps of B rows
+    // (one per sequence): aggregate decode tok/s; PROF_KERNELS=1 profiles the decode steps
+    const int B = atoi(argv[3]), L = atoi(argv[4]), N = argc > 5 ? atoi(argv[5]) : 64;
+    nc::Model m(g, dir, params, 512 + B, B, L + N + 8, B);
+    std::vector<int> toks(L);
+    for (int b = 0; b < B; b++) {
+      for (int i = 0; i < L; i++) toks[i] = 1000 + (i * 7919 + b * 104729) % 100000;
+      m.zero_slot(b);
+      for (int p = 0; p < L; p += 512) m.step(b, toks.data() + p, p, std::min(512, L - p), 1);
+    }
+    std::vector<int> cur(B, 1046);
+    if (Enc::prof) Enc::prof->clear();
+    const double t1 = now();
+    double gd = 0;
+    for (int i = 0; i < N; i++) {
+      std::vector<nc::Model::Seq> sq;
+      for (int b = 0; b < B; b++) sq.push_back({b, L + i, 1, &cur[b], 1});
+      gd += m.step(sq);
+      for (int b = 0; b < B; b++) cur[b] = argmax(m.logit_rows() + (size_t)b * m.cfg.V, m.cfg.V);
+    }
+    const double dt = now() - t1;
+    printf("benchb B=%d ctx %d: %d steps, %.1f ms/step (GPU %.1f), %.1f tok/s aggregate\n", B, L, N, dt / N * 1e3, gd / N * 1e3, B * N / dt);
+    if (Enc::prof) {
+      std::vector<std::pair<double, std::string>> v;
+      double tot = 0;
+      for (auto& [k, ms] : *Enc::prof) { v.push_back({ms, k}); tot += ms; }
+      std::sort(v.rbegin(), v.rend());
+      printf("kernel profile (ms over %d steps): total %.1f\n", N, tot);
+      for (size_t i = 0; i < v.size() && i < 20; i++) printf("  %8.1f  %5.1f%%  %s\n", v[i].first, 100 * v[i].first / tot, v[i].second.c_str());
     }
     return 0;
   }

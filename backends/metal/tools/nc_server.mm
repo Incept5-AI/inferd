@@ -5,6 +5,9 @@
 //   nc_server <model_dir> <socket> [max_running=4] [max_ctx=2048] [prefill_rows=512] [mtp_depth=0]
 // max_ctx above 2048 turns on the DSA indexer (top-2048 keys per row).
 #include <array>
+#include <atomic>
+#include <thread>
+#include <unistd.h>
 #include <chrono>
 #include <deque>
 #include <fstream>
@@ -78,6 +81,28 @@ int main(int argc, char** argv) {
             m.weight_bytes / 1073741824.0, now() - t0, nslot, cap, pf_rows, g.dev.currentAllocatedSize / 1073741824.0,
             g.dev.recommendedMaxWorkingSetSize / 1073741824.0, m.dsa ? "; DSA indexer on" : "");
     std::vector<Slot> slots(nslot);
+    // NC_HEAT=n (exact: no bits change): while requests are running, a second command queue keeps one small spinning
+    // kernel (n iterations a dispatch) going, so the GPU's clock does not drop between light decode steps (measured
+    // on the 512 GB Mac Studio: one-row decode 23.4 -> 17.7 ms GPU a token with n = 200000)
+    const int heat = getenv("NC_HEAT") ? atoi(getenv("NC_HEAT")) : 0;
+    std::atomic<double> heat_last{0.0};  // the last round's time: heat while a round ran in the last 50 ms
+    if (heat > 0) {
+      id<MTLCommandQueue> q2 = [g.dev newCommandQueue];
+      id<MTLBuffer> hb = g.alloc(64 * 4);
+      std::thread([&g, q2, hb, heat, &heat_last] {
+        for (;;) @autoreleasepool {
+          if (now() - heat_last.load() > 0.05) { usleep(2000); continue; }
+          id<MTLCommandBuffer> cb = [q2 commandBuffer];
+          Enc e(g, cb);
+          e.k("nc_spin").buf(0, hb).args(1, heat);
+          e.threads(MTLSizeMake(64, 1, 1), MTLSizeMake(64, 1, 1));
+          e.end();
+          [cb commit];
+          [cb waitUntilCompleted];
+        }
+      }).detach();
+      fprintf(stderr, "nc_server: NC_HEAT=%d: GPU kept busy while requests run\n", heat);
+    }
     const int ls = srv::listen_unix(argv[2], 4, false);
     if (ls < 0) return 1;
     fprintf(stderr, "nc_server: listening on %s\n", argv[2]);
@@ -367,6 +392,7 @@ int main(int argc, char** argv) {
         }
       };
       e.round = [&](std::vector<srv::Stream*>& streams, const srv::Tok& tok) {
+        heat_last.store(now());
         if (mtp_k && max_running > 1) {
           std::vector<Req*> rs;
           for (srv::Stream* x : streams) { Req* r = static_cast<Req*>(x); if (!r->cancelled && !r->ended) rs.push_back(r); }

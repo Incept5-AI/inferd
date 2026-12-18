@@ -27,6 +27,7 @@
 #pragma once
 #include <algorithm>
 #include <cmath>
+#include <random>
 #include <cstdio>
 #include <fcntl.h>
 #include <fstream>
@@ -232,7 +233,7 @@ struct Model {
   std::vector<id<MTLBuffer>> kc, vc;    // per attention layer: [slot][max_ctx][256] bf16
   // scratch
   id<MTLBuffer> S, xn, sc, fn, P, CV, Qn, Kn, Bt, G, O, go, ao, u0, u1, ffh, rl, idx, wt, lat, eh, ye, lat2, lhs, iota,
-      fin, logits, toks, dummy, rtab, stab, otab, fout, imap, imgb, xplan, zeros;
+      fin, logits, toks, dummy, rtab, stab, otab, fout, imap, imgb, xplan, zeros, moffs, mperm, minv, mxs;
   size_t weight_bytes = 0;
 
   id<MTLBuffer> bufb(size_t n) { return g.alloc(std::max<size_t>(n, 16)); }
@@ -412,6 +413,7 @@ struct Model {
     toks = bufb(T * 4);
     dummy = bufb(64);
     zeros = bufb(T * 4);  // NC_W8: the "expert" index of every row (0)
+    moffs = bufb((cfg.E + 1) * 4); mperm = bufb(R * 4); minv = bufb(R * 4); mxs = bufb(R * cfg.Lat * 2);
     imap = bufb(T * 4); imgb = bufb(T * D * 2);
     xplan = bufb(((T + kChunkRows - 1) / kChunkRows) * xplan_ints(kChunkRows * cfg.K) * 4);
     rtab = bufb(T * 16); stab = bufb((size_t)n_slots * 16); otab = bufb(std::max<size_t>(max_out, T) * 4); fout = bufb(std::max<size_t>(max_out, n_slots) * D * 2);
@@ -435,9 +437,18 @@ struct Model {
       e.groups(MTLSizeMake(1, (N + 7) / 8, M), MTLSizeMake(32, 2, 1));
       return;
     }
-    if (M <= 8 || f32out || !g.nax) {
+    // the fixed-order row kernel up to row_max rows (NC_ROW_MAX, default 16: 16 rows on MLX's GEMM ran 20 ms a step
+    // against ~9 for one weight read): every row then computes what a one-row decode does (D16: the same f32 sums in
+    // another order than the GEMM's; 9-32-row steps change bits, 1-8-row and prefill chunks do not)
+    if (M <= 8 || f32out || !g.nax || (M <= row_max && !f32out)) {
       NcMv p{M, N, K, K, N};
-      const int R = M <= 4 ? 4 : 8;
+      // f32 outputs (router) of any M keep the R = 8 kernels with their f32 store: the 16/32-row kernels store bf16
+      const int R = M <= 4 ? 4 : (M <= 8 || f32out || M > row_max) ? 8 : M <= 16 ? 16 : 32;
+      if (R > 8) {
+        e.k(R == 16 ? "nc_mv16_r16_m0" : "nc_mv16_r32_m0").buf(0, A).buf(1, W).buf(2, BufRef(C, coff)).args(3, p);
+        e.groups(MTLSizeMake((M + R - 1) / R, (N + 7) / 8, 1), MTLSizeMake(256, 1, 1));
+        return;
+      }
       e.k(R == 4 ? (f32out ? "nc_mv16_m2" : "nc_mv16_m0") : (f32out ? "nc_mv16_r8_m2" : "nc_mv16_r8_m0"))
           .buf(0, A).buf(1, W).buf(2, BufRef(C, coff)).args(3, p);
       e.groups(MTLSizeMake((M + R - 1) / R, (N + 7) / 8, 1), MTLSizeMake(256, 1, 1));
@@ -572,6 +583,8 @@ struct Model {
   // 512-row chunk: 1,125 tok/s per pair vs 814 grouped, 4k prompt).
   int moe_tg = 0;  // set per step: the rows of the leading sequences with <= kGroupRows rows each
   static constexpr int kGroupRows = 8;
+  const int group_max = getenv("NC_GROUP_MAX") ? atoi(getenv("NC_GROUP_MAX")) : 2;
+  const int row_max = getenv("NC_ROW_MAX") ? atoi(getenv("NC_ROW_MAX")) : 16;  // 32-row tiles lost (B=32 418 -> 308)
   void experts_grouped(Enc& e, const Layer& y, int T) {
     const int K = cfg.K, Fe = cfg.Fe, Lat = cfg.Lat;
     const int Tg = std::min(T, moe_tg), R = T * K, Rg = Tg * K;
@@ -604,6 +617,89 @@ struct Model {
     if (Tg * K < R)
       gqmv(e, eh, Fe, BufRef(iota, (size_t)Rg * 4), BufRef(idx, (size_t)Rg * 4), y.e2w, y.e2s, BufRef(ye, (size_t)Rg * Lat * 2), R - Rg, Lat, Fe);
   }
+  // Steps of >= NC_SORT_MIN rows (default 33: prefill chunks, large batches): the pairs sorted by expert and MLX's
+  // NAX gather_qmm over the checkpoint's MXFP4 experts (each expert's weights read once per tile of its rows; tensor
+  // units). D16: the same f32-accumulated products in another order than the per-pair GEMV (KL-gated, not same bits).
+  const int sort_min = getenv("NC_SORT_MIN") ? atoi(getenv("NC_SORT_MIN")) : 33;
+  bool sorted_step = false;
+  const bool sort_nax = !getenv("NC_SORT_NAX") || atoi(getenv("NC_SORT_NAX")) != 0;
+  void gather_mm(Enc& e, BufRef A, id<MTLBuffer> w, id<MTLBuffer> s, id<MTLBuffer> C, int R, int N, int K) {
+    const int E = cfg.E;
+    char name[160];
+    if (!sort_nax) {  // MLX's simdgroup-matrix gather_qmm_rhs (16 x 32 x 32 tiles, 1 x 2 simdgroups)
+      const int bm = 16;
+      snprintf(name, sizeof name, "mxfp4_gather_qmm_rhs_nt_bfloat16_t_gs_32_b_4_bm_16_bn_32_bk_32_wm_1_wn_2");
+      e.k(g.pso_fc(name, {{200, false}, {201, N % 32 == 0}, {202, K % 32 == 0}}))
+          .buf(0, A).buf(1, w).buf(2, s).buf(3, dummy).buf(4, moffs).buf(5, C).args(6, R).args(7, N).args(8, K).args(9, E);
+      e.groups(MTLSizeMake((N + 31) / 32, std::min(R, (R + bm - 1) / bm + E - 1), 1), MTLSizeMake(32, 2, 1));
+      return;
+    }
+    const int bm = R / cfg.E >= 16 ? 64 : 32;
+    snprintf(name, sizeof name, "mxfp4_gather_qmm_rhs_nax_nt_bfloat16_t_gs_32_b_4_bm_%d_bn_64_bk_64_wm_2_wn_2", bm);
+    e.k(g.pso_fc(name, {{200, false}, {201, N % 64 == 0}, {202, K % 64 == 0}}))
+        .buf(0, A).buf(1, w).buf(2, s).buf(3, dummy).buf(4, moffs).buf(5, C).args(6, R).args(7, N).args(8, K).args(9, E);
+    e.groups(MTLSizeMake((N + 63) / 64, std::min(R, (R + bm - 1) / bm + E - 1), 1), MTLSizeMake(32, 2, 2));
+  }
+  void experts_sorted(Enc& e, const Layer& y, int T) {
+    const int R = T * cfg.K, Lat = cfg.Lat, Fe = cfg.Fe;
+    struct { int R, E; } sa{R, cfg.E};
+    e.k("moe_sort").buf(0, idx).buf(1, moffs).buf(2, mperm).buf(3, minv).args(4, sa);
+    e.groups(MTLSizeMake(1, 1, 1), MTLSizeMake(1024, 1, 1));
+    struct { int K, div; } ga{Lat, cfg.K};
+    e.k("moe_gather").buf(0, lat).buf(1, mperm).buf(2, mxs).args(3, ga);
+    e.threads(MTLSizeMake(Lat, R, 1), MTLSizeMake(256, 1, 1));
+    gather_mm(e, BufRef(mxs), y.e1w, y.e1s, eh, R, Fe, Lat);   // sorted rows
+    relu2(e, eh, R, Fe, true);
+    gather_mm(e, BufRef(eh), y.e2w, y.e2s, ye, R, Lat, Fe);    // sorted rows; nc_moe_comb reads them through inv
+  }
+  // tests (nc_test moecheck): the first MoE layer's routed experts for T random latent rows and random picks, per pair
+  // vs sorted; returns the max |diff| of eh (pre-activation) and of ye, both in pair order
+  std::pair<float, float> moe_check(int T) {
+    const Layer* y = nullptr;
+    for (auto& l : Ls) if (l.b.ffn == 'E') { y = &l; break; }
+    const int R = T * cfg.K, Lat = cfg.Lat, Fe = cfg.Fe;
+    std::mt19937 rng(1);
+    uint16_t* lp = (uint16_t*)lat.contents;
+    for (int i = 0; i < T * Lat; i++) { float f = std::uniform_real_distribution<float>(-1, 1)(rng); uint32_t u; memcpy(&u, &f, 4); lp[i] = u >> 16; }
+    int* ip = (int*)idx.contents;
+    for (int t = 0; t < T; t++) for (int j = 0; j < cfg.K; j++) ip[t * cfg.K + j] = (t * 37 + j * 101) % cfg.E;
+    std::vector<uint16_t> eh1(R * (size_t)Fe), ye1(R * (size_t)Lat);
+    auto run = [&](bool srt) {
+      @autoreleasepool {
+        id<MTLCommandBuffer> cb = [g.queue commandBuffer];
+        Enc e(g, cb);
+        if (!srt) {
+          gqmv(e, lat, Lat, lhs, idx, y->e1w, y->e1s, eh, R, Fe, Lat);
+          gqmv(e, eh, Fe, iota, idx, y->e2w, y->e2s, ye, R, Lat, Fe);
+        } else {
+          struct { int R, E; } sa{R, cfg.E};
+          e.k("moe_sort").buf(0, idx).buf(1, moffs).buf(2, mperm).buf(3, minv).args(4, sa);
+          e.groups(MTLSizeMake(1, 1, 1), MTLSizeMake(1024, 1, 1));
+          struct { int K, div; } ga{Lat, cfg.K};
+          e.k("moe_gather").buf(0, lat).buf(1, mperm).buf(2, mxs).args(3, ga);
+          e.threads(MTLSizeMake(Lat, R, 1), MTLSizeMake(256, 1, 1));
+          gather_mm(e, BufRef(mxs), y->e1w, y->e1s, eh, R, Fe, Lat);
+          gather_mm(e, BufRef(eh), y->e2w, y->e2s, ye, R, Lat, Fe);
+        }
+        e.end(); [cb commit]; [cb waitUntilCompleted];
+      }
+    };
+    run(false);
+    memcpy(eh1.data(), eh.contents, eh1.size() * 2);
+    memcpy(ye1.data(), ye.contents, ye1.size() * 2);
+    // NOTE: per-pair ye came from per-pair eh; the sorted ye from sorted eh (same eh values, permuted)
+    run(true);
+    const int* inv = (const int*)minv.contents;
+    float d1 = 0, d2 = 0;
+    for (int r = 0; r < R; r++) {
+      const int q = inv[r];
+      for (int n = 0; n < Fe; n++) d1 = std::max(d1, std::fabs(bf2f(eh1[(size_t)r * Fe + n]) - bf2f(((uint16_t*)eh.contents)[(size_t)q * Fe + n])));
+      for (int n = 0; n < Lat; n++) d2 = std::max(d2, std::fabs(bf2f(ye1[(size_t)r * Lat + n]) - bf2f(((uint16_t*)ye.contents)[(size_t)q * Lat + n])));
+    }
+    const int* off = (const int*)moffs.contents;
+    fprintf(stderr, "moe_check T=%d: offsets[0..3] %d %d %d %d, inv[0..3] %d %d %d %d\n", T, off[0], off[1], off[2], off[3], inv[0], inv[1], inv[2], inv[3]);
+    return {d1, d2};
+  }
   void moe(Enc& e, const Layer& y, int T) {
     const int R = T * cfg.K;
     lin(e, sc, y.gate, rl, T, cfg.E, cfg.D, true);
@@ -611,14 +707,17 @@ struct Model {
     e.k("nc_topk").buf(0, rl).buf(1, y.rbias).buf(2, idx).buf(3, wt).args(4, ra);
     e.groups(MTLSizeMake(T, 1, 1), MTLSizeMake(cfg.E, 1, 1));
     lin(e, sc, y.down, lat, T, cfg.Lat, cfg.D, false, 0, &y.qdown);
-    if (moe_grouped) experts_grouped(e, y, T);
+    sorted_step = g.nax && T >= sort_min;
+    if (sorted_step) experts_sorted(e, y, T);
+    else if (moe_grouped) experts_grouped(e, y, T);
     else {
       gqmv(e, lat, cfg.Lat, lhs, idx, y.e1w, y.e1s, eh, R, cfg.Fe, cfg.Lat);
       relu2(e, eh, R, cfg.Fe, true);
       gqmv(e, eh, cfg.Fe, iota, idx, y.e2w, y.e2s, ye, R, cfg.Lat, cfg.Fe);
     }
     NcComb cb{T, cfg.Lat, cfg.K, cfg.eps};
-    e.k("nc_moe_comb").buf(0, ye).buf(1, wt).buf(2, y.lnorm).buf(3, lat2).args(4, cb);
+    const int srt = sorted_step ? 1 : 0;
+    e.k("nc_moe_comb").buf(0, ye).buf(1, wt).buf(2, y.lnorm).buf(3, lat2).args(4, cb).buf(5, minv).args(6, srt);
     e.groups(MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
     lin(e, lat2, y.up, u1, T, cfg.D, cfg.Lat, false, 0, &y.qup);
   }
@@ -658,6 +757,9 @@ struct Model {
     const int S = (int)seqs.size();
     moe_tg = 0;
     for (const Seq& q : seqs) { if (q.n > kGroupRows) break; moe_tg += q.n; }
+    // measured (quick64 4k, 2 runs): grouping wins for 1 row (+6%), loses at 4-32 decoders (-5%), so the default
+    // groups steps whose grouped rows are <= NC_GROUP_MAX (2); same bits either way
+    if (moe_tg > group_max) moe_tg = 0;
     if (T > max_tokens || n_out > max_out || S > max_seqs) {
       fprintf(stderr, "nemochonk: step too large (T %d, n_out %d, S %d)\n", T, n_out, S);
       exit(1);
