@@ -118,6 +118,39 @@ int main(int argc, char** argv) {
         m.save_state(r->slot, slots[r->slot].hsnapst);
       }
     };
+    // Prefill order (lane ncopt, 19 Dec; host only: a request's rows compute the same whatever else shares its step, and
+    // one request alone is never reordered). 0.8.0 handed a round's prefill budget out in arrival order, so a short ask
+    // resumed from a pack waited 11.6 s behind another client's 10.9k cold prefill (a production DGX Spark, 18 Dec). Now requests with at
+    // most NC_PF_SHORT prompt tokens left go first, fewest left first (ties: arrival); longer ones follow in arrival
+    // order. No starvation: while short requests take the budget, the oldest long request still gets NC_PF_FLOOR rows a
+    // round (so it runs at >= NC_PF_FLOOR / prefill_rows of its FIFO speed, and at full speed again once the short ones
+    // are through, each within NC_PF_SHORT / (prefill_rows - NC_PF_FLOOR) rounds). NC_PF_SHORT=0: arrival order (0.8.0).
+    const int pf_short = knob::i(KN::NC_PF_SHORT), pf_floor = std::min(knob::i(KN::NC_PF_FLOOR), pf_rows);
+    // take_prefill(pre, budget, add): pre = the prefilling requests in arrival order; add(r, pos, n) for each chunk, in
+    // step order; returns the budget left.
+    auto take_prefill = [&](const std::vector<Req*>& pre, int budget, const std::function<void(Req*, int, int)>& add) {
+      auto left = [](const Req* r) { return (int)r->prompt.size() - (int)r->fed.size(); };
+      std::vector<Req*> ord, lg;
+      for (Req* r : pre) (pf_short > 0 && left(r) <= pf_short ? ord : lg).push_back(r);
+      std::stable_sort(ord.begin(), ord.end(), [&](const Req* a, const Req* b) { return left(a) < left(b); });
+      const int reserve = !ord.empty() && !lg.empty() ? std::min(pf_floor, left(lg[0])) : 0;
+      const size_t ns = ord.size();
+      ord.insert(ord.end(), lg.begin(), lg.end());
+      for (size_t i = 0; i < ord.size() && budget > 0; i++) {
+        Req* r = ord[i];
+        const int avail = budget - (i < ns ? reserve : 0);
+        if (avail <= 0) continue;
+        // the snapshot point: the prompt's end, or before a trailing [THINK][/THINK] (the front end's thinking-off
+        // suffix, which the next turn's template does not repeat)
+        const int P = (int)r->prompt.size();
+        const int snap_at = P >= 2 && r->prompt[P - 2] == 34 && r->prompt[P - 1] == 35 ? P - 2 : P;
+        const int pos = (int)r->fed.size();
+        const int n = std::min<int>(avail, stop_at(r, pos, snap_at, P, avail) - pos);
+        budget -= n;
+        add(r, pos, n);
+      }
+      return budget;
+    };
     const int ls = srv::listen_unix(argv[2], 4, true, "nc_server: socket");  // owner-only (0600), as ds_server (run.sh checks the mode)
     if (ls < 0) return 1;
     fprintf(stderr, "nc_server: listening on %s\n", argv[2]);
@@ -273,18 +306,11 @@ int main(int argc, char** argv) {
         if (!pre.empty()) {
           std::vector<nc::Model::Seq> seqs;
           std::vector<Req*> who;
-          int budget = pf_rows;
-          for (Req* r : pre) {
-            if (budget <= 0) break;
-            const int P = (int)r->prompt.size();
-            const int snap_at = P >= 2 && r->prompt[P - 2] == 34 && r->prompt[P - 1] == 35 ? P - 2 : P;
-            const int pos = (int)r->fed.size();
-            const int n = std::min<int>(budget, stop_at(r, pos, snap_at, P, budget) - pos);
-            budget -= n;
+          take_prefill(pre, pf_rows, [&](Req* r, int pos, int n) {
             seqs.push_back({r->slot, pos, n, r->prompt.data() + pos, 1, r->embeds.empty() ? nullptr : r->embeds.data(),
                             r->eix.empty() ? nullptr : r->eix.data() + pos});
             who.push_back(r);
-          }
+          });
           const double t1 = now();
           m.step(seqs);
           const double dt = now() - t1;
@@ -453,7 +479,6 @@ int main(int argc, char** argv) {
         std::vector<nc::Model::Seq> seqs;
         std::vector<Req*> who;
         std::vector<int> one(streams.size());
-        int budget = pf_rows;
         for (size_t i = 0; i < streams.size(); i++) {
           Req* r = static_cast<Req*>(streams[i]);
           if (r->cancelled || r->ended || !r->decoding) continue;
@@ -461,20 +486,16 @@ int main(int argc, char** argv) {
           seqs.push_back({r->slot, (int)r->fed.size(), 1, &one[i], 1});
           who.push_back(r);
         }
+        std::vector<Req*> pre;
         for (srv::Stream* x : streams) {
           Req* r = static_cast<Req*>(x);
-          if (r->cancelled || r->ended || r->decoding || budget <= 0) continue;
-          // the snapshot point: the prompt's end, or before a trailing [THINK][/THINK] (the front end's thinking-off
-          // suffix, which the next turn's template does not repeat)
-          const int P = (int)r->prompt.size();
-          const int snap_at = P >= 2 && r->prompt[P - 2] == 34 && r->prompt[P - 1] == 35 ? P - 2 : P;
-          const int pos = (int)r->fed.size();
-          const int n = std::min<int>(budget, stop_at(r, pos, snap_at, P, budget) - pos);
-          budget -= n;
+          if (!r->cancelled && !r->ended && !r->decoding) pre.push_back(r);
+        }
+        take_prefill(pre, pf_rows, [&](Req* r, int pos, int n) {
           seqs.push_back({r->slot, pos, n, r->prompt.data() + pos, 1, r->embeds.empty() ? nullptr : r->embeds.data(),
                           r->eix.empty() ? nullptr : r->eix.data() + pos});
           who.push_back(r);
-        }
+        });
         if (seqs.empty()) return;
         const double t1 = now();
         slog.t1 = t1;
