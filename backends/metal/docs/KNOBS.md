@@ -1,6 +1,6 @@
 # inferd knobs
 
-Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 631 knobs: 53 same-bits, 111 bit-changing, 255 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 84 experimental, 128 tooling.
+Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 632 knobs: 53 same-bits, 111 bit-changing, 256 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 84 experimental, 128 tooling.
 
 Values are those after the preset layer and before any model rule; `*` = the default has a model / machine / launch rule (see the doc). `--knobs` (or `INFERD_KNOBS=1`) prints the same table from a binary; `--print-config` prints the values a loaded server resolved.
 
@@ -409,7 +409,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `NC_ATTN_HG` | bit-changing? | all | 4 | 4 | 4 | 4 | NemoChonk (Spark): query heads per attention block; each K/V row is read once per group, bit-identical (1 = one head per block) |
 | `NC_SNAP_SYS` | bit-changing? | all | 4096 | 4096 | 4096 | 4096 | nc_server (NemoChonk): a leading system prompt of >= N tokens gets a prefill chunk boundary and a state snapshot at its end, so a prompt with the same system prompt and a different question (a document pack after its warm) resumes there; slots holding one are reused last; no snapshot when the chunk ... |
 
-## ops (42)
+## ops (43)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -441,6 +441,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `DRAFT_CHOICE` | bit-changing? | qwen4-35b (run.sh) | - | - | - | - | run.sh, Qwen4-35B-A3B on the Mac: which drafter a start uses when neither --draft nor DRAFT / MTP is given: auto (the default) = the per-machine table (run.sh q4_draft_table, docs/RUN.md: the fastest drafter measured for this chip class and --agents band, falling back when a drafter is not on disk o... |
 | `VISION_MARGIN_GIB` | bit-changing? | all | 0* | 0* | 0* | 0* | GPU budget headroom for the front end's vision tower [default: 1 GiB with VISION=1 on budgets up to 64 GiB, else 0] |
 | `PF8_KV_FRAC` | bit-changing? | all | 1 | 1 | 1 | 1 | PF8 auto: KV room (x max_running x max_ctx) the copies must leave |
+| `DS_STEP` | bit-changing? | deepseek | 0* | 0* | 0* | 0* | run.sh, DeepSeek V4.1 (dsopt, 19 Dec): ds_server's step_tokens, the rows one prompt chunk (or one packed prefill step) holds; 0 = run.sh's default. A request's last-position logits are the same bits at chunks of 2048 and 8192 (dso-prof-1, 32k) [default: 2048] |
 | `PREFILL_STEP` | bit-changing? | all | 0* | 0* | 0* | 0* | rows a step may hold while nothing decodes [default: 8192 for Flash-Next, else 0] |
 | `PLE_SSD` | bit-changing? | all | -1* | -1* | -1* | -1* | Qwen4 PLE n-gram table: 1 = left on SSD (rows gathered on the host), 0 = in GPU memory, -1 = auto [default: -1 (auto: table > RAM / 4)] |
 | `RESIDENCY` | same-bits | all | 0* | 0* | 0* | 0* | MTLResidencySet over every buffer [default: on with ANE_UNITS > 0 or without neural accelerators, else off] |

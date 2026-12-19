@@ -275,6 +275,7 @@ constexpr double kBig = 1e18;
   X(DRAFT_REASON, Frontend, None, Str, 0, "", -kBig, kBig, "run.sh: set by a Qwen4-35B-A3B start to say which drafter it chose and why (the same text as its `run.sh: drafter:` line); informational, read by nothing") \
   X(VISION_MARGIN_GIB, Ops, None, Num, 0, "1 GiB with VISION=1 on budgets up to 64 GiB, else 0", 0, 1 << 20, "GPU budget headroom for the front end's vision tower") \
   X(PF8_KV_FRAC, Ops, None, Num, 1, "", 0, 64, "PF8 auto: KV room (x max_running x max_ctx) the copies must leave") \
+  X(DS_STEP, Ops, None, Int, 0, "2048", 0, 1 << 16, "run.sh, DeepSeek V4.1 (dsopt, 19 Dec): ds_server's step_tokens, the rows one prompt chunk (or one packed prefill step) holds; 0 = run.sh's default. A request's last-position logits are the same bits at chunks of 2048 and 8192 (dso-prof-1, 32k)") \
   X(PREFILL_STEP, Ops, None, Int, 0, "8192 for Flash-Next, else 0", 0, 1 << 20, "rows a step may hold while nothing decodes") \
   X(MOE_OGQ8, Perf, None, Int, 1, "", 0, 1, "Qwen MoE: 8-bit routed experts on the sorted gathered qmm (omg_gqmm _b8; MOE_OGQ) instead of the MLX gathered qmm. Default: on for Qwen4 (logits md5 identical; 64 x 16k +5.7%), off for other MoE models unless set to 1. 0 = the MLX kernel") \
   X(PLE_CONV_PF, Perf, None, Int, 16, "", 0, 1 << 20, "Qwen4 PLE conv for steps of >= this many rows on ple_conv_pf (kernels/model/ple_pf.metal: one thread per channel and row instead of one per channel walking the rows; the same expressions, the same bits; gap-prefill 12 Dec). 0 = ple_conv for every step") \

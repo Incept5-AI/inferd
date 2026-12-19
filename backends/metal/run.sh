@@ -935,6 +935,7 @@ elif [[ ${1:-} == start ]]; then
     o_spill=off DRAFT=
     case $BR in
       ds)    RUNNING=${o_agents:-8} MAXCTX=${o_ctx:-135168} STEP=2048 BRNAME="DeepSeek V4.1 Flash" BRMIN=512
+             if (( ${DS_STEP:-0} > 0 )); then STEP=$DS_STEP; fi  # DS_STEP: ds_server's step_tokens (dsopt A/Bs)
              # DSpark drafts (the checkpoint's own mtp.0-2 head) by default when the checkpoint has it, for up to 8
              # requests decoding together (ds-mac: drafted replies equal plain ones, served --ref n = 1 / 4 / 8 / 16; 0.7.7
              # took 4, 0.7.8 takes 8 with batched drafter rounds); sampled requests draft too (DS_SPEC_SAMPLE);
