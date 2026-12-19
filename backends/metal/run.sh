@@ -628,11 +628,10 @@ Q4_DRAFT_TABLE=(
   ultra    1 1     mtp q4-dflash-inco q4-dflash none   # M5 Ultra: MTP 347, Inco 275, RadixArk 272, none 138
   ultra    2 4     q4-dflash-inco q4-dflash mtp none   # 4: 731 / 733 / 632 / 355 (2: DFlash2 ahead, mac-q4-dflash2-2026-12-05)
   ultra    5 128   q4-dflash-inco q4-dflash none mtp   # 16: 1,483 / 1,458 / none 726 / MTP 691; 64: 2,370 / 2,350 / 1,499 / 1,423
-  pro      1 1     mtp q4-dflash q4-dflash-inco none   # M5 Pro: MTP 156, RadixArk 129, Inco 127, none 67
-  pro      2 4     q4-dflash q4-dflash-inco mtp none   # 4: 280 / 278 / MTP 259 / none 148
+  pro      1 4     mtp q4-dflash q4-dflash-inco none   # M5 Pro: MTP 156, RadixArk 129, Inco 127, none 67; q4opt 19 Dec (x 4k, MTP_K 1): 2 agents MTP 215.9 / 203.6, RadixArk 190.2 / 180.4; 4 MTP 300.5 / 256.2 / 278.0, RadixArk 236.5 / 256.9 / 264.1
   pro      5 128   q4-dflash q4-dflash-inco none mtp   # 16: 493 / 492 / none 303 / MTP 298; 64 x 8k (KV-bound): none 138 > 127 / 128 > MTP 90 (the guard)
-  32gb     1 1     mtp q4-dflash-inco q4-dflash none   # M6 32 GB (x 4k): MTP 107, Inco 88, RadixArk 83, none 45
-  32gb     2 128   q4-dflash-inco q4-dflash none       # 2: 134 / 120 / none 70 / MTP 77; 4: 168 / 172 / 95, MTP does not start (no KV left)
+  32gb     1 2     mtp q4-dflash-inco q4-dflash none   # M6 32 GB (x 4k): MTP 107, Inco 88, RadixArk 83, none 45; 2 (q4opt 19 Dec, MTP_K 1): MTP 129.5 / 128.0, Inco 106.8 / 106.3
+  32gb     3 128   q4-dflash-inco q4-dflash none       # 2 (MTP_K 3): 134 / 120 / none 70 / MTP 77; 4: 168 / 172 / 95 (q4opt, MTP_K 1: Inco 132.1 / 146.2, MTP 105.6 / 115.4)
   no-nax   1 1     q4-dflash-inco mtp q4-dflash none   # M4 Pro: MTP 107, Inco 104 (a tie; fresh-text decode: DFlash2 +10-20%)
   no-nax   2 4     mtp q4-dflash-inco q4-dflash none   # 4: MTP 169, Inco 154, RadixArk 151, none 125
   no-nax   5 128   q4-dflash-inco q4-dflash none mtp   # 16: 247 / 246 / none 166 / MTP 159
