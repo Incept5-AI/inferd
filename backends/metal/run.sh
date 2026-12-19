@@ -943,6 +943,14 @@ elif [[ ${1:-} == start ]]; then
              if [[ ${o_draft:-} != none ]] && grep -q '"language_model.mtp.0.attn_norm.weight"' $MODEL/model.safetensors.index.json 2>/dev/null; then
                export DS_DSPARK=${DS_DSPARK:-4} DS_DSPARK_SEQS=${DS_DSPARK_SEQS:-8}
                SIZING="$SIZING, DSpark drafts (DS_DSPARK=$DS_DSPARK for up to $DS_DSPARK_SEQS requests)"
+             fi
+             # dsopt (19 Dec): on a 512 GB Mac the checkpoint's 4-bit Engram tables (2 x 57 GiB) are read into host memory
+             # at load (+~17 s): every prompt chunk's rows come from memory instead of ~0.24 ms a row of SSD reads (same rows,
+             # same bits; served prefill 4k +33%, 16k +12.5%, 32k +7%, results/opt-2026-12-19/dsopt). Not with the release's
+             # FP8 tables (DS_ENGRAM_FP8) and not below 448 GB. DS_ENGRAM_RESIDENT=0 in the environment keeps the reads.
+             if [[ -z ${DS_ENGRAM_RESIDENT:-} && -z ${DS_ENGRAM_FP8:-} ]] && (( RAM_GB >= 448 )); then
+               export DS_ENGRAM_RESIDENT=1
+               SIZING="$SIZING, Engram tables resident (DS_ENGRAM_RESIDENT=1)"
              fi ;;
       nc)    nc_size
              BRNAME="NemoChonk Nano 95B-A7B" BRMIN=96
