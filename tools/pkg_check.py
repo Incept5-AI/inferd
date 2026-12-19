@@ -112,7 +112,8 @@ def check_py(staged, src, optional):
             rel = os.path.relpath(path, staged)
             pkg = os.path.dirname(rel).replace(os.sep, ".")
             try:
-                tree = ast.parse(open(path, encoding="utf-8").read(), filename=rel)
+                with open(path, encoding="utf-8") as f:
+                    tree = ast.parse(f.read(), filename=rel)
             except SyntaxError as e:
                 missing.append(f"{rel}:{e.lineno}: does not parse ({e.msg})")
                 continue
@@ -149,7 +150,9 @@ def check_paths(root, scripts, allow):
         if not os.path.isfile(p):
             missing[s] = f"{s} (the script itself)"
             continue
-        for n, line in enumerate(open(p, encoding="utf-8", errors="replace"), 1):
+        with open(p, encoding="utf-8", errors="replace") as f:
+            lines = f.readlines()
+        for n, line in enumerate(lines, 1):
             code = line.split(" #", 1)[0] if not line.lstrip().startswith("#") else ""
             code = DOTDIR.sub(" ", VARDIR.sub(" ", code))  # "$E/build/x", "${0:A:h}/tools/x": relative to the release root
             for m in PATH.finditer(code):
