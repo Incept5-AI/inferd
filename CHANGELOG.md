@@ -60,6 +60,8 @@ Every speed figure below is served (ctxbench or quick64 through the server), exa
     1-4 agents on a 64 GB Mac mini M5 Pro and 1-2 agents on a 32 GB Mac mini M6: single-user prose decode +23% (M5 Pro)
     and +35% (M6); 2 agents x 4k +10% (M5 Pro) and +13% (M6). Drafted replies can differ from 0.8.0 at near-ties only;
     plain (`--draft none`) replies are unchanged.
+  - The MTP head's rollback tapes are sized for the verify rows a step can carry (`MTP_TAPES`, same bits): about 1 GiB
+    less memory at 1,024-row steps, so 1-2 agent MTP starts keep it as KV.
   - Start sizing: a 32 GB Mac mini M6 now starts and serves 16 agents x 4k (0.8.0 could not start it;
     with bf16 KV 4-6 of them decode at a time and the rest queue); on a 64 GB M5 Pro a start without
     `--agent-context` keeps the DFlash2 drafter when it leaves one agent's context of KV: 64 agents x 4k 468-472 ->
@@ -69,6 +71,8 @@ Every speed figure below is served (ctxbench or quick64 through the server), exa
 - Packaging: a computed completeness check of both release stagings (`tools/pkg_check.py`; it would have caught 0.8.0's
   missing `vision.py`); the CUDA build rebuilds by content and stops on a failed compile; 16 front-end and `run.sh`
   settings are registered knobs (no more unknown-knob warnings).
+- One list of host tests (`tools/host_tests.txt`) for `build.sh`, `release_gate.sh`, `package.sh` and CI, which runs
+  it under ASan and UBSan.
 - NemoChonk-Nano (Mac and DGX Spark): a leading system prompt of 4,096 tokens or more gets a state snapshot at its
   end (`NC_SNAP_SYS`, default 4096; 0 turns it off), so a document pack warmed once now speeds up every later
   question with the same system prompt (0.8.0 reused nothing across questions). No snapshot is taken where the chunk
@@ -77,6 +81,10 @@ Every speed figure below is served (ctxbench or quick64 through the server), exa
 
 ### Fixed
 - DGX Spark: a request repeating an image the engine no longer held could stop the server.
+- DGX Spark, NemoChonk-Nano: the engine no longer stops when its front end goes away in the middle of a reply (a
+  SIGPIPE on Linux).
+- DGX Spark: the engine's JSON parser rejects malformed input (unterminated strings and escapes, bad numbers or
+  literals, excessive nesting) instead of reading past it.
 - DGX Spark front end (Qwen4-35B-A3B, Flash-Next, DeepSeek): `tool_choice: "none"` now leaves tool-call markup as
   text instead of returning `tool_calls`, and `parallel_tool_calls: false` returns the first call only, as on the Mac;
   0.8.0 ignored both. `parallel_tool_calls` must be true or false (400 otherwise, as on the Mac). Requests without these
