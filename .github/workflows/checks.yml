@@ -68,5 +68,11 @@ jobs:
             g++ -std=c++20 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -ffp-contract=off -pthread -Isrc tools/$t.cc -o build/$t
             echo "== $t"; ./build/$t > build/$t.out 2>&1 || { tail -30 build/$t.out; exit 1; }
           done
+      - name: JSON parser tests (src/json.h, ASan + UBSan)
+        working-directory: backends/cuda/engine
+        run: |
+          mkdir -p build
+          g++ -std=c++17 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -Wall -Werror -Isrc tools/json_test.cpp -o build/json_test
+          ./build/json_test
       - name: Python byte-compiles
         run: python3 -m compileall -q backends/cuda/engine/frontend backends/cuda/tools
