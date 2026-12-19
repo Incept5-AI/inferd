@@ -36,8 +36,13 @@ struct Req {
   uint32_t seed0 = 0, seed1 = 0;
   bool seeded = false;  // the request carried a seed (submit() draws a fresh key otherwise)
   std::vector<std::pair<int, float>> bias;  // logit_bias
+  // Thinking budget (thinkstop, 19 Dec; the Mac's src/core/logits_proc.h has the contract): until the reply writes tb_end,
+  // output tokens tb_at, tb_at + 1, ... are forced to tb_force (a +1e6 logit bias on that row), the last one tb_end.
+  int tb_at = -1, tb_end = -1;
+  std::vector<int> tb_force;
+  bool tb_done = false;  // the reply has written tb_end
   bool pen() const { return rep != 1.f || pres != 0.f || freq != 0.f; }
-  bool sampled() const { return temperature >= 1e-5f || pen() || !bias.empty() || min_tokens > 0; }
+  bool sampled() const { return temperature >= 1e-5f || pen() || !bias.empty() || min_tokens > 0 || tb_at >= 0; }
   // images (2026-11-26): prompt ids >= vocab are image rows whose input embeddings come from img_emb
   std::vector<uint16_t> img_emb;  // bf16 [n image rows][hidden], prompt order
   std::vector<int> img_idx;       // [P]: row of img_emb for an image position, -1 otherwise (empty: no images); -2: omitted
@@ -560,6 +565,11 @@ class Scheduler {
         for (int j = 0; j < nprev; j++) at(prev[j]).extra++;  // drafts before this row count as generated
       if (ngen_before < r->min_tokens)
         for (int t : r->stop) at(t).ban = 1;
+      if (r->tb_at >= 0 && ngen_before >= r->tb_at && ngen_before - r->tb_at < (int)r->tb_force.size()) {
+        bool done = r->tb_done;  // a draft earlier in this block that is the end token also ends the thinking
+        for (int j = 0; j < nprev && !done; j++) done = prev[j] == r->tb_end;
+        if (!done) at(r->tb_force[ngen_before - r->tb_at]).bias += 1e6f;
+      }
       R.fix0 = (int)sfix.size(), R.nfix = (int)fx.size();
       for (auto& kv : fx) sfix.push_back(kv.second);
       srows.push_back(R);
@@ -856,6 +866,7 @@ class Scheduler {
     std::string reason;
     for (int t : toks) {
       r->gen.push_back(t);
+      if (r->tb_at >= 0 && t == r->tb_end) r->tb_done = true;
       if (r->pen()) smp.add(r->slot, t);
       if (r->stop.count(t)) {
         reason = "stop";

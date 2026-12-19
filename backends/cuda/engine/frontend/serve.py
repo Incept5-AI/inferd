@@ -1241,6 +1241,31 @@ def v_effort_fields(d, where=""):
         v_type(kw, "reasoning_effort", str, "a string", where + "chat_template_kwargs.")
 
 
+# Thinking budget (lane thinkstop, 19 Dec 2026): as the Mac front end (backends/metal/frontend/serve.py TB_BRIDGE, the
+# contract and the README API docs). The engine forces the bridge + end-of-thinking ids from output index "at" on, until
+# the reply writes that token itself (src/scheduler.h Req::tb_*: a logit bias on those rows; drafts keep running).
+_TB_RE = re.compile(r"\s*(-?)(\d+(?:\.\d+)?)\s*([kK]?)\s*")
+TB_BRIDGE = "\n\nI have to give my final answer now.\n"
+TB_ANSWER_MIN = _env_num("INFERD_THINKING_ANSWER_MIN", 1024, 0, 1 << 20)
+
+
+def thinking_budget_of(v, param="thinking_budget"):
+    """A validated thinking_budget -> tokens (int; 0 = off). Integers, or strings "2k" / "-2k" / "1.5k" (k = 1,024)."""
+    if v is None:
+        return 0
+    if isinstance(v, bool) or not isinstance(v, (int, str)):
+        raise _bad(param, 'must be an integer number of tokens, or a string such as "2k" or "-2k"')
+    if isinstance(v, str):
+        m = _TB_RE.fullmatch(v)
+        x = float(m.group(2)) * (1024 if m.group(3) else 1) if m else None
+        if x is None or x != int(x):
+            raise _bad(param, 'must be an integer number of tokens, or a string such as "2k" or "-2k"')
+        v = -int(x) if m.group(1) else int(x)
+    if abs(v) > LIM.output_tokens:
+        raise _bad(param, f"must lie within +-{LIM.output_tokens} tokens")
+    return v
+
+
 def v_policy(b):
     """The per-agent fields, top level or under "inferd" (which wins); -> the merged policy."""
     ext = v_type(b, "inferd", dict, "an object")
@@ -1256,6 +1281,8 @@ def v_policy(b):
     v_int(pol, "priority", -_I32, _I32, "inferd.")  # clamped to -10..10 below (the engine clamps too)
     v_int(pol, "json_retries", -_I32, _I32, "inferd.")  # range checked by structured_chat
     v_type(pol, "constrained", bool, "true or false", "inferd.")
+    if pol.get("thinking_budget") is not None:
+        thinking_budget_of(pol["thinking_budget"], "thinking_budget")
     return pol
 
 
@@ -1826,6 +1853,17 @@ async def complete(body):
             gen[k] = int(policy[k])
     if "priority" in gen:
         gen["priority"] = max(-10, min(10, gen["priority"]))  # a bounded scale; the engine clamps too
+    tb = None  # thinking budget (TB_BRIDGE): {"budget", "cut_at", "end"} when it applies to this request
+    tbn = thinking_budget_of(policy.get("thinking_budget"))
+    if tbn and thinking and not PROFILE and THINK_END in tok.get_vocab():
+        end_id = tok.convert_tokens_to_ids(THINK_END)
+        force_ids = list(tok.encode(TB_BRIDGE, add_special_tokens=False)) + [end_id]
+        room = min([gen["max_tokens"]] + [c - n_prompt for c in (gen.get("max_context"), args.max_model_len) if c and c > 0])
+        at = tbn if tbn > 0 else room + tbn  # the first forced output token
+        at = max(0, min(at, room - len(force_ids) - TB_ANSWER_MIN))
+        if at < room:
+            gen["think_budget"] = {"at": at, "end": end_id, "force": force_ids}
+            tb = {"budget": tbn, "cut_at": at, "end": end_id}
     if gen.get("max_context") and n_prompt >= gen["max_context"]:
         return JSONResponse({"error": {"message": f"prompt is {n_prompt} tokens, max_context is "
                                        f"{gen['max_context']}", "type": "invalid_request_error",
@@ -1871,8 +1909,17 @@ async def complete(body):
         return r, None
 
     def usage(ev):
-        return {"prompt_tokens": ev["p"], "completion_tokens": ev["c"], "total_tokens": ev["p"] + ev["c"],
-                "prompt_tokens_details": {"cached_tokens": ev["cached"]}}
+        u = {"prompt_tokens": ev["p"], "completion_tokens": ev["c"], "total_tokens": ev["p"] + ev["c"],
+             "prompt_tokens_details": {"cached_tokens": ev["cached"]}}
+        if tb and ev.get("_tb"):  # thinking budget: the reasoning tokens, the end-of-thinking token included
+            u["completion_tokens_details"] = {"reasoning_tokens": ev["_tb"]["reasoning_tokens"]}
+        return u
+
+    def tb_report(n_out, end_at):
+        """The thinking budget's outcome: n_out tokens generated, the first end-of-thinking token at end_at."""
+        fired = n_out > tb["cut_at"] and (end_at is None or end_at >= tb["cut_at"])
+        return {"budget": tb["budget"], "cut_at": tb["cut_at"], "fired": fired,
+                "reasoning_tokens": end_at + 1 if end_at is not None else n_out}
 
     finish_map = {"stop": "stop", "length": "length"}
     # 0.8.1, as the Mac front end: tool_choice "none" leaves tool markup as text (no tool_calls), and
@@ -1898,6 +1945,7 @@ async def complete(body):
         async def events():
             dt, state = Detok(), {"reasoning": thinking, "buf": "", "tool": None, "pend": ""}
             sm, used = (StopMatcher(stops, keep_stop) if stops else None), 0
+            tb_n, tb_at = 0, None  # thinking budget: tokens seen, the first end-of-thinking token's index
 
             def chunk(delta, finish=None):
                 return "data: " + json.dumps({"id": cid, "object": "chat.completion.chunk", "created": created,
@@ -1908,6 +1956,10 @@ async def complete(body):
                     ev = await q.get()
                     if "t" in ev:
                         used += len(ev["t"])
+                        if tb:
+                            if tb_at is None and tb["end"] in ev["t"]:
+                                tb_at = tb_n + ev["t"].index(tb["end"])
+                            tb_n += len(ev["t"])
                         piece = "".join(dt.add(t) for t in ev["t"])
                         r, c = split(state, piece)
                         hit = False
@@ -1958,7 +2010,14 @@ async def complete(body):
                             finish = "tool_calls" if finish == "stop" else finish
                         else:
                             yield chunk({"content": state["tool"]})
-                    yield chunk({}, finish)
+                    if tb:
+                        ev = dict(ev, _tb=tb_report(tb_n, tb_at))
+                        yield "data: " + json.dumps({"id": cid, "object": "chat.completion.chunk", "created": created,
+                                                     "model": model, "choices": [{"index": 0, "delta": {},
+                                                                                  "finish_reason": finish}],
+                                                     "inferd": {"thinking_budget": ev["_tb"]}}) + "\n\n"
+                    else:
+                        yield chunk({}, finish)
                     if (body.get("stream_options") or {}).get("include_usage"):
                         yield "data: " + json.dumps({"id": cid, "object": "chat.completion.chunk", "created": created,
                                                      "model": model, "choices": [], "usage": usage(ev)}) + "\n\n"
@@ -1996,6 +2055,8 @@ async def complete(body):
                                                                 or "bad request" in ev["done"]) else 500
         return JSONResponse({"error": {"message": ev["done"], "type": "server_error" if code != 400 else "invalid_request_error",
                                        "code": "engine_error"}}, status_code=code)
+    if tb:
+        ev = dict(ev, _tb=tb_report(len(out), out.index(tb["end"]) if tb["end"] in out else None))
     text = tok.decode(out, skip_special_tokens=False)
     reasoning = None
     if _OWN_SPLIT:
@@ -2020,7 +2081,7 @@ async def complete(body):
         msg["reasoning_content"] = reasoning
     return JSONResponse({"id": cid, "object": "chat.completion", "created": created, "model": model,
                          "choices": [{"index": 0, "message": msg, "finish_reason": finish}],
-                         "usage": usage(ev)})
+                         "usage": usage(ev), **({"inferd": {"thinking_budget": ev["_tb"]}} if tb else {})})
 
 
 # Structured output (response_format): the instruction goes on the last user turn, the answer's JSON is extracted and

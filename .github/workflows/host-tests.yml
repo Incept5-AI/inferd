@@ -41,6 +41,7 @@ jobs:
           python test_structured.py
           python test_tools.py
           python test_stream.py
+          python test_thinking_budget.py
           python test_image_decode.py
           python test_vllm_compat.py
           python test_tokview.py

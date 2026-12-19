@@ -891,6 +891,9 @@ An ordinary OpenAI chat request plus one optional field:
 - `"session"` keeps an agent's latest turn cached, or parked on SSD, so it resumes in 0.2–0.7 s from memory or SSD
   instead of a 15–18 s re-read. `"cache": "drop"` runs one-off work without disturbing anyone's cache.
 - `effort`, `max_context` and `priority` are per agent, so a cheap helper and an expensive planner share one server.
+- `"thinking_budget": 32768` (or `"32k"`, or `"-16k"` to stop thinking 16k tokens before the request's end) caps a
+  thinking reply's reasoning: at the cut the model is told to answer and goes on in the same sequence. Off unless set;
+  details and the measured effect per model: [docs/API-COMPAT.md](docs/API-COMPAT.md#thinking-budget).
 - `GET /v1/cache` shows what is cached, pinned, parked and free; every reply reports `cached_tokens`, so a framework can
   check its caching strategy instead of guessing.
 

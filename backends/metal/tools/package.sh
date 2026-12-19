@@ -64,7 +64,7 @@ mkdir -p $D/gate/refs && cp -p gate/*.py gate/README.md $D/gate/ && cp -p gate/r
 for b in qdump inv_dump spec_gtest ds_gen nvfp4_test; do [[ -x build/$b ]] && cp -p build/$b $D/build/; done  # ds_gen: the dump tool of DeepSeek's ds2047 KL set (the T2 leg); nvfp4_test: NVFP4 checks on a checkpoint
 mkdir -p $D/gate/refs/corpus && cp -p gate/refs/corpus/ARCHITECTURE.md gate/refs/corpus/RESULTS.md gate/refs/corpus/EXPERIMENTS.md gate/refs/corpus/serve.py.txt $D/gate/refs/corpus/  # ref_logits.py's long prompts: the frozen corpus (0.8.1)
 cp -p frontend/serve.py frontend/structured.py frontend/vision.py frontend/vision_feature_cache.py frontend/image_decode.py frontend/gguf_view.py frontend/tokview.py $D/frontend/  # gguf_view: run.sh, a GGUF start (0.5.1)
-cp -p frontend/test_hardening.py frontend/test_structured.py frontend/test_tools.py frontend/test_stream.py \
+cp -p frontend/test_hardening.py frontend/test_structured.py frontend/test_tools.py frontend/test_stream.py frontend/test_thinking_budget.py \
   frontend/test_image_decode.py frontend/test_vision.py frontend/test_served_name.py frontend/test_template.py \
   frontend/test_gguf_view.py frontend/test_vision_feature_cache.py frontend/test_vision_source_cache.py $D/frontend/  # run by release_gate.sh
 mkdir -p $D/frontend/profiles $D/frontend/templates && cp -p frontend/profiles/*.py $D/frontend/profiles/ && cp -p frontend/templates/*.jinja $D/frontend/templates/

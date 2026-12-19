@@ -10,6 +10,13 @@
 // A request with any of these set is "active": servers sample it on the host from the full logits row, one token
 // per step, never from GPU picks, pipelined picks or drafts (none of those paths sees per-token history). Logprobs
 // are always the RAW target model's (vLLM's default raw_logprobs), so they need the logits row but not processing.
+//
+// Thinking budget (lane thinkstop, 19 Dec; serve.py's `thinking_budget`): "think_budget":{"at":A,"end":E,"force":[...]}.
+// While the reply has not written E (the model's end-of-thinking token), output tokens A, A+1, ... are forced to
+// force[0], force[1], ... (every other token -inf; the last forced id is E), so the model leaves its reasoning after A
+// tokens and continues into its answer in the same sequence: no re-prefill. A model that writes E before A is never cut.
+// The front end computes A from the request (an absolute budget, or an offset from this request's end) and the bridge
+// text. Like every other field here it makes the request active (host sampler, one token per step).
 #pragma once
 #include <algorithm>
 #include <cmath>
@@ -32,9 +39,11 @@ struct Params {
   std::vector<std::vector<int>> bad;        // bad_words as token sequences
   int min_tokens = 0;
   int logprobs = -1;                        // >= 0: each token event carries ,"lp":[...] with the top N
+  int tb_at = -1, tb_end = -1;              // thinking budget: the first forced output index (-1: off), the end token
+  std::vector<int> tb_force;                // the forced ids (bridge + end token; the last one is tb_end)
   bool active() const {
     return presence != 0 || frequency != 0 || repetition != 1 || min_p > 0 || !bias.empty() || min_tokens > 0 ||
-           !allowed.empty() || !bad.empty();
+           !allowed.empty() || !bad.empty() || tb_at >= 0;
   }
   bool needs_row() const { return active() || logprobs >= 0; }  // the host must see the row's logits
 };
@@ -45,11 +54,13 @@ struct State {
   std::vector<uint8_t> seen;               // repetition_penalty: tokens in prompt + output ([vocab], lazily)
   std::vector<int> seen_ids;
   std::vector<int> out;                    // the output tokens (bad_words only)
+  bool tb_done = false;                    // thinking budget: the reply has written the end-of-thinking token
   void note_seen(int t) {
     if (t >= 0 && t < (int)seen.size() && !seen[t]) { seen[t] = 1; seen_ids.push_back(t); }
   }
   void init(const Params& p, const std::vector<int>& prompt, int V) {
     out_n.clear(); seen.clear(); seen_ids.clear(); out.clear();
+    tb_done = false;
     if (p.repetition != 1) {
       seen.assign(V, 0);
       for (int t : prompt) note_seen(t);
@@ -58,6 +69,7 @@ struct State {
   // Every delivered output token of an active request, in order.
   void note(const Params& p, int t) {
     if (!p.active()) return;
+    if (p.tb_at >= 0 && t == p.tb_end) tb_done = true;
     if (!seen.empty()) note_seen(t);
     auto it = std::find_if(out_n.begin(), out_n.end(), [&](auto& e) { return e.first == t; });
     if (it == out_n.end()) out_n.push_back({t, 1});
@@ -83,6 +95,12 @@ inline std::string check(const Params& p, int V) {
     if (w.empty() || w.size() > (size_t)kMaxBadLen) return "bad_words: token sequences of 1..64 ids";
     for (int t : w)
       if (t < 0 || t >= V) return "bad_words ids must lie in [0, vocab)";
+  }
+  if (p.tb_at >= 0) {
+    if (p.tb_force.empty() || p.tb_force.size() > (size_t)kMaxBadLen || p.tb_force.back() != p.tb_end)
+      return "think_budget: force must be 1..64 ids ending with its end token";
+    for (int t : p.tb_force)
+      if (t < 0 || t >= V) return "think_budget ids must lie in [0, vocab)";
   }
   return "";
 }
@@ -127,6 +145,15 @@ inline std::string parse(const json::Value& v, Params& p, int V) {
         p.bad.push_back(std::move(ids));
       }
     }
+    if (v.has("think_budget")) {  // {"at":A,"end":E,"force":[ids...]} (see the header)
+      const json::Value& b = v["think_budget"];
+      if (b.type != json::Value::Obj || !b.has("at") || !b.has("end") || !b.has("force") || b["force"].type != json::Value::Arr)
+        throw std::runtime_error("think_budget must be {\"at\": N, \"end\": id, \"force\": [ids]}");
+      p.tb_at = b["at"].i();
+      p.tb_end = b["end"].i();
+      if (p.tb_at < 0) throw std::runtime_error("think_budget.at must be >= 0");
+      for (auto& e : b["force"].a) p.tb_force.push_back(e.i());
+    }
   } catch (const std::exception& e) {
     return e.what();
   }
@@ -154,6 +181,14 @@ inline void mask(float* x, int V, const Params& p, const int* out, int n_out) {
 // Every processing step, in place on float logits x[V] (the raw row converted to float). generated: output tokens so
 // far; stop: the request's stop ids (masked until min_tokens).
 inline void apply(float* x, int V, const Params& p, const State& s, int generated, const int* stop, int n_stop) {
+  // thinking budget: output index generated is forced (the model's logit for the forced id is kept, every other -inf)
+  if (p.tb_at >= 0 && !s.tb_done && generated >= p.tb_at && generated - p.tb_at < (int)p.tb_force.size()) {
+    const int f = p.tb_force[generated - p.tb_at];
+    const float keep = std::isfinite(x[f]) ? x[f] : 0.f;
+    for (int i = 0; i < V; i++) x[i] = -INFINITY;
+    x[f] = keep;
+    return;
+  }
   mask(x, V, p, s.out.data(), (int)s.out.size());
   for (auto& [t, b] : p.bias) x[t] += b;
   if (generated < p.min_tokens)

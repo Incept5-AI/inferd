@@ -73,6 +73,7 @@ inferd's own endpoints (`/v1/contexts`, `/v1/sessions`, `/v1/cache`) are in [CON
 | `parallel_tool_calls: false` | works: the first call only (the DGX Spark front end since 0.8.1). Not a boolean: 400 |
 | `chat_template` | rejected (400) unless the server runs with `INFERD_TRUST_REQUEST_CHAT_TEMPLATE=1` (vLLM's `--trust-request-chat-template`) |
 | `chat_template_kwargs` (`enable_thinking`, `reasoning_effort`, others) | works (passed to the template) |
+| `thinking_budget` (inferd; top level or under `inferd`) | works (chat, 0.8.1): caps the reply's thinking. See "Thinking budget" below |
 | `add_generation_prompt`, `continue_final_message` | works (text prompts; with images: 400) |
 | `echo` | works: chat prepends the last message when it is the assistant's; completions prepends the prompt |
 | `documents` | works (passed to the template; Qwen3.x templates do not use them) |
@@ -98,6 +99,35 @@ one stream that is roughly the plain-decode speed (no drafter gain). Other reque
 `Request::processed`). `logprobs` keeps speculation on the core engine; it switches off token-tree verification for
 that request (chains only) and costs a host pass over the vocabulary per token. On the DeepSeek and
 Inkling servers a `logprobs` request also takes the host path (no GPU picks, pipelining or drafts for it).
+
+## Thinking budget
+
+`"thinking_budget": N` (chat; top level or under `"inferd"`) limits how long a thinking reply reasons before it must
+answer. Measured in the thinkstop study (19 Dec 2026, HLE-lite, 173 items, paired against no budget): Qwen4-35B-A3B at
+effort low with a 64k `max_tokens` scored 76 / 173 against 68 with a budget of 32k (p 0.008, 36% fewer tokens);
+NemoChonk-Nano at max effort 95 against 91 with 32k (not significant, 36% fewer tokens); DeepSeek V4.1 Flash at low gained
+nothing. Budgets under about 8k cost accuracy on every model.
+
+- `N > 0`: the reply may think for at most N tokens. `N < 0`: its thinking is cut once the reply is within |N| tokens of
+  **this request's end**, min(the model's context, prompt + `max_tokens`, `max_context`): `-2048` cuts 2,048 tokens before
+  the end. `0` or absent: off; the request is exactly what it was without the field. Strings `"2k"`, `"-2k"`, `"1.5k"`
+  (k = 1,024) are accepted; anything else is 400.
+- At the cut the engine appends "\n\nI have to give my final answer now.\n" and the model's own end-of-thinking token
+  (`</think>`, NemoChonk's `[/THINK]`) to the same sequence and the model continues into its answer: no second request,
+  no re-prefill. A reply whose thinking ends before the budget is unchanged.
+- **Room for the answer:** the cut never comes later than `INFERD_THINKING_ANSWER_MIN` tokens (default 1,024; front-end
+  environment) plus the bridge before the end, whatever N says. A budget larger than that, or a negative offset smaller
+  than it, cuts there instead; a request too short for any thinking and that much answer is cut at once. Code needs far
+  more room than a multiple-choice answer: in the study, 16k after the cut was the minimum for whole programs, so give
+  coding requests an offset of at least `-16k`.
+- Ignored, with no error, when thinking is off, the model has no thinking block, or the reply continues a message
+  (`continue_final_message`, `add_generation_prompt: false`). `/v1/completions` ignores it (no thinking split there).
+- Reported only when the budget applies: `usage.completion_tokens_details.reasoning_tokens` (the reasoning, its end token
+  included) and `inferd.thinking_budget` (`budget`, `cut_at` = the output index of the first forced token, `fired`,
+  `reasoning_tokens`; a list over choices, and on the final chunk of a stream).
+- **Cost:** on the Mac engines a budgeted request decodes on the host sampler, one token per step (as logits processing
+  does, below), so one stream loses its drafter gain. The DGX Spark engine of Qwen4-35B-A3B and DeepSeek V4.1 forces
+  the tokens with a logit bias on the verify rows and keeps drafting.
 
 ## Response shape
 

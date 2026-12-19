@@ -61,6 +61,10 @@ class NemoChonk:
     def prompt(self, text, kw):
         return text + "[THINK][/THINK]" if kw.get("_nc_nothink") else text
 
+    def think_end(self, kw):
+        """The end-of-thinking token a thinking budget appends (serve.py TB_BRIDGE); None with thinking off."""
+        return None if kw.get("_nc_nothink") else ETHINK
+
     @staticmethod
     def _st():
         return {"mode": "content", "buf": "", "name": "", "call": None}

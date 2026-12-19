@@ -6,6 +6,7 @@
 //   3. history: whole 3-token generations with penalties / bad_words / min_tokens (State across tokens) vs the exact
 //      joint distribution enumerated over a 6-token vocabulary, chi-squared on the 216 sequences;
 //   4. parse: shapes and ranges refused with a reason, never thrown.
+//   5. thinking budget (thinkstop, 19 Dec): forced ids at A.., greedy and sampled, never once the end token is written.
 // Fixed seeds: the result is deterministic. Threshold: chi-squared p > 1e-6 (a correct sampler fails a case ~never;
 // a wrong one by a few % fails by orders of magnitude at 200k draws).
 #include <cassert>
@@ -297,8 +298,49 @@ static void seeds() {
   CHECK(!S("{\"seed\":true}", o).empty(), "seed bool refused");
 }
 
+// A whole generation under a thinking budget: the "model" prefers token 2 everywhere; ids 6, 7 are the bridge, 5 the end.
+static void think_budget() {
+  const int V = 8;
+  lproc::Params p;
+  std::string why = lproc::parse(json::parse("{\"think_budget\":{\"at\":3,\"end\":5,\"force\":[6,7,5]}}"), p, V);
+  CHECK(why.empty() && p.active() && p.tb_at == 3 && p.tb_force.size() == 3, "parse: %s", why.c_str());
+  for (float temp : {0.f, 1.f}) {
+    lproc::State s;
+    s.init(p, {0, 1}, V);
+    std::mt19937_64 rng(7);
+    std::vector<int> out;
+    for (int g = 0; g < 10; g++) {
+      std::vector<float> x = {0, 0, 9, 0, 0, -1, -1, -1};
+      lproc::apply(x.data(), V, p, s, g, nullptr, 0);
+      const int t = lproc::pick(x.data(), V, temp, 1, 0, 0, rng);
+      out.push_back(t);
+      s.note(p, t);
+    }
+    CHECK(out[0] == 2 && out[2] == 2 && out[3] == 6 && out[4] == 7 && out[5] == 5 && out[6] == 2 && out[9] == 2 && s.tb_done,
+          "forced 6 7 5 at 3..5 (T %g): %d %d %d %d %d %d", temp, out[2], out[3], out[4], out[5], out[6], out[9]);
+  }
+  {  // the model writes the end token itself before the budget: never cut
+    lproc::State s;
+    s.init(p, {}, V);
+    s.note(p, 2);
+    s.note(p, 5);
+    std::vector<float> x = {0, 0, 9, 0, 0, -1, -1, -1};
+    lproc::apply(x.data(), V, p, s, 3, nullptr, 0);
+    CHECK(x[2] == 9 && x[6] == -1, "no cut after a natural end: %g %g", x[2], x[6]);
+  }
+  lproc::Params q;
+  CHECK(!lproc::parse(json::parse("{\"think_budget\":{\"at\":3,\"end\":5,\"force\":[6,7]}}"), q, V).empty(), "force must end with end");
+  lproc::Params r;
+  CHECK(!lproc::parse(json::parse("{\"think_budget\":{\"at\":-1,\"end\":5,\"force\":[5]}}"), r, V).empty(), "at < 0 refused");
+  lproc::Params u;
+  CHECK(!lproc::parse(json::parse("{\"think_budget\":{\"at\":1,\"end\":9,\"force\":[9]}}"), u, V).empty(), "end out of range refused");
+  lproc::Params w;
+  CHECK(!lproc::parse(json::parse("{\"think_budget\":3}"), w, V).empty(), "non-object refused");
+}
+
 int main() {
   semantics();
+  think_budget();
   parsing();
   distribution();
   history();
