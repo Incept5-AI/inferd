@@ -956,6 +956,9 @@ elif [[ ${1:-} == start ]]; then
              if [[ -z ${DS_ENGRAM_RESIDENT:-} && -z ${DS_ENGRAM_FP8:-} ]] && (( RAM_GB >= 448 )); then
                export DS_ENGRAM_RESIDENT=1
                SIZING="$SIZING, Engram tables resident (DS_ENGRAM_RESIDENT=1)"
+               # with the reads gone, 4096-row prompt chunks fill the routed-expert tiles better: served single-user prefill
+               # +6-8% (4k / 16k / 32k), quick64 16 / 64 x 16k level (191.9 vs 189.9, 210.2 vs 209.9); same bits
+               if (( ${DS_STEP:-0} <= 0 )); then STEP=4096; fi
              fi ;;
       nc)    nc_size
              BRNAME="NemoChonk Nano 95B-A7B" BRMIN=96
