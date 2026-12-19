@@ -135,6 +135,17 @@ int main(int argc, char** argv) {
     // round (so it runs at >= NC_PF_FLOOR / prefill_rows of its FIFO speed, and at full speed again once the short ones
     // are through, each within NC_PF_SHORT / (prefill_rows - NC_PF_FLOOR) rounds). NC_PF_SHORT=0: arrival order (0.8.0).
     const int pf_short = knob::i(KN::NC_PF_SHORT), pf_floor = std::min(knob::i(KN::NC_PF_FLOOR), pf_rows);
+    // chunk_n(seg, avail): rows to prefill now of a segment of seg rows (to the next snapshot point or the prompt's end)
+    // with avail rows of budget. A budget above prefill_rows (NC_PF_IDLE) takes whole multiples of prefill_rows and
+    // leaves the segment's last seg % prefill_rows rows for a chunk of their own, as prefill_rows-sized steps would: a
+    // tail of under 17 rows runs on the small-row kernels (Mac per-pair experts, Spark row GEMV), so merging it into a
+    // large chunk moved bits (Mac Studio served --ref, 19 Dec: a 1,039-token prompt, 512 + 512 + 15 vs 1,039). Rows in
+    // chunks of >= 17 compute the same in any chunk size, so the bits equal 0.8.0's.
+    auto chunk_n = [&](int seg, int avail) {
+      int n = std::min(seg, avail);
+      if (seg > pf_rows && n >= pf_rows) n -= n % pf_rows;
+      return n;
+    };
     // take_prefill(pre, budget, add): pre = the prefilling requests in arrival order; add(r, pos, n) for each chunk, in
     // step order; returns the budget left.
     auto take_prefill = [&](const std::vector<Req*>& pre, int budget, const std::function<void(Req*, int, int)>& add) {
@@ -154,7 +165,7 @@ int main(int argc, char** argv) {
         const int P = (int)r->prompt.size();
         const int snap_at = P >= 2 && r->prompt[P - 2] == 34 && r->prompt[P - 1] == 35 ? P - 2 : P;
         const int pos = (int)r->fed.size();
-        const int n = std::min<int>(avail, stop_at(r, pos, snap_at, P, avail) - pos);
+        const int n = chunk_n(stop_at(r, pos, snap_at, P, avail) - pos, avail);
         budget -= n;
         add(r, pos, n);
       }
@@ -254,7 +265,7 @@ int main(int argc, char** argv) {
           const int P = (int)r->prompt.size();
           const int snap_at = P >= 2 && r->prompt[P - 2] == 34 && r->prompt[P - 1] == 35 ? P - 2 : P;
           const int pos = (int)r->fed.size();
-          const int n = std::min<int>(pf_idle, stop_at(r, pos, snap_at, P, pf_idle) - pos);
+          const int n = chunk_n(stop_at(r, pos, snap_at, P, pf_idle) - pos, pf_idle);
           const double t1 = now();
           m.step(r->slot, r->prompt.data() + pos, pos, n, 1, r->embeds.empty() ? nullptr : r->embeds.data(),
                  r->eix.empty() ? nullptr : r->eix.data() + pos);
