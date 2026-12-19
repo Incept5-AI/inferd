@@ -1,6 +1,6 @@
 # inferd knobs
 
-Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 638 knobs: 53 same-bits, 111 bit-changing, 262 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 84 experimental, 128 tooling.
+Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 639 knobs: 53 same-bits, 111 bit-changing, 263 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 84 experimental, 128 tooling.
 
 Values are those after the preset layer and before any model rule; `*` = the default has a model / machine / launch rule (see the doc). `--knobs` (or `INFERD_KNOBS=1`) prints the same table from a binary; `--print-config` prints the values a loaded server resolved.
 
@@ -138,7 +138,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `NC_MOE_MMA` | bit-changing | all | 1 | 1 | 1 | 1 | NemoChonk (Spark): prefill-row routed experts on the tensor cores (k_xmma: bf16 mma of the exactly dequantised MXFP4 weights, f32 sums in another order; a reorder, KL-gated). 0 = per-pair GEMV |
 | `NC_MOE_MMA_DECODE_MIN` | bit-changing | all | 160 | 160 | 160 | 160 | NemoChonk (Spark): a step whose decode rows carry at least this many expert pairs (160 = 16 decoders) runs them on the tensor-core experts too (k_xmma: a reorder, through the formal D10 gate 18 Dec; never in a verify step); 0 = decode rows always on the per-pair arithmetic |
 
-## perf (273)
+## perf (274)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -412,9 +412,10 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `NC_XMMA_MT` | bit-changing? | all | 4 | 4 | 4 | 4 | NemoChonk (Spark): k_xmma tiles of 16 x N pairs of one expert (1, 2 or 4); each dequantised weight slice serves N row groups; every row's mma sequence unchanged |
 | `NC_ATTN_HG` | bit-changing? | all | 4 | 4 | 4 | 4 | NemoChonk (Spark): query heads per attention block; each K/V row is read once per group, bit-identical (1 = one head per block) |
 | `NC_SNAP_SYS` | bit-changing? | all | 4096 | 4096 | 4096 | 4096 | nc_server (NemoChonk): a leading system prompt of >= N tokens gets a prefill chunk boundary and a state snapshot at its end, so a prompt with the same system prompt and a different question (a document pack after its warm) resumes there; slots holding one are reused last; no snapshot when the chunk ... |
-| `NC_PF_SHORT` | bit-changing? | all | 2048 | 2048 | 2048 | 2048 | nc_server (NemoChonk): requests with at most N prompt tokens left to prefill take a round's prefill budget first, fewest left first; longer ones follow in arrival order (host only: same bits per request; one request alone is unchanged). 0 = arrival order for all (0.8.0) |
+| `NC_PF_SHORT` | bit-changing? | all | 32768 | 32768 | 32768 | 32768 | nc_server (NemoChonk): requests with at most N prompt tokens left to prefill take a round's prefill budget first, fewest left first; longer ones follow in arrival order (host only: same bits per request; one request alone is unchanged). 0 = arrival order for all (0.8.0) |
 | `NC_PF_IDLE` | bit-changing? | all | 2048 | 2048 | 2048 | 2048 | nc_server (NemoChonk): prefill rows in a round with no request decoding (larger chunks read the routed experts' weights fewer times; rows compute the same in any chunk size); 0 = prefill_rows |
 | `NC_PF_FLOOR` | bit-changing? | all | 128 | 128 | 128 | 128 | nc_server (NemoChonk), NC_PF_SHORT: the oldest longer prefill still gets this many rows a round while short ones go first (no starvation) |
+| `NC_KEEPALIVE_S` | bit-changing? | all | 30 | 30 | 30 | 30 | nc_server (NemoChonk): a request still prefilling gets a keepalive event every N s, so the front end's INFERD_EVENT_TIMEOUT never abandons a long cold prompt; 0 = none (0.8.0) |
 
 ## ops (42)
 

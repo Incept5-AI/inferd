@@ -45,7 +45,7 @@ struct Req : srv::Stream {
   std::vector<int> fed;
   int slot = -1, next = -1;
   bool decoding = false;
-  double t_arrive = 0, t_first = 0, t_pf = 0;
+  double t_arrive = 0, t_first = 0, t_pf = 0, t_ka = 0;
   int n_dec = 0;
   double t_dec = 0;
   std::vector<int> eix;  // images: eix[pos] = the embeds row of prompt position pos (-1: text); empty without images
@@ -162,6 +162,7 @@ int main(int argc, char** argv) {
       }
       return budget;
     };
+    const double ka_s = knob::i(KN::NC_KEEPALIVE_S);
     const int ls = srv::listen_unix(argv[2], 4, true, "nc_server: socket");  // owner-only (0600), as ds_server (run.sh checks the mode)
     if (ls < 0) return 1;
     fprintf(stderr, "nc_server: listening on %s\n", argv[2]);
@@ -453,6 +454,20 @@ int main(int argc, char** argv) {
         }
       };
       e.round = [&](std::vector<srv::Stream*>& streams, const srv::Tok& tok) {
+        // NC_KEEPALIVE_S (lane ncopt, 19 Dec): a request still prefilling gets {"id", "ka": tokens fed} every N s, so the
+        // front end's INFERD_EVENT_TIMEOUT (1,800 s without an engine event) does not abandon a long cold prompt (a 506k
+        // prefill took ~3,060 s on a DGX Spark). The front end takes it as an event and passes nothing on.
+        if (ka_s > 0) {
+          const double tn = now();
+          for (srv::Stream* x : streams) {
+            Req* r = static_cast<Req*>(x);
+            if (r->cancelled || r->ended || r->decoding) continue;
+            if (!r->t_ka) r->t_ka = r->t_arrive;
+            if (tn - r->t_ka < ka_s) continue;
+            r->t_ka = tn;
+            tok.write("{\"id\":" + std::to_string(r->id) + ",\"ka\":" + std::to_string(r->fed.size()) + "}\n");
+          }
+        }
         if (mtp_k && max_running > 1) {
           std::vector<Req*> rs;
           for (srv::Stream* x : streams) { Req* r = static_cast<Req*>(x); if (!r->cancelled && !r->ended) rs.push_back(r); }
