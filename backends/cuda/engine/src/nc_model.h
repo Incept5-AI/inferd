@@ -130,7 +130,7 @@ struct Model {
   // (formal D10 with every decode row forced onto it, 18 Dec); one-row decode and verify (10-40 pairs) stay bit-identical.
   // Rows lose batch invariance once >= 16 decode together (D16). 0 = the grouped GEMV for every decode row
   // NC_XMMA_MT (lane ncopt, 19 Dec): k_xmma tiles of 16 x MT pairs (1, 2 or 4); each row's arithmetic is unchanged
-  const int xmma_mt = getenv("NC_XMMA_MT") ? atoi(getenv("NC_XMMA_MT")) : 1;
+  const int xmma_mt = getenv("NC_XMMA_MT") ? atoi(getenv("NC_XMMA_MT")) : 4;
   const int moe_mma_decode_min = getenv("NC_MOE_MMA_DECODE_MIN") ? atoi(getenv("NC_MOE_MMA_DECODE_MIN")) : 160;
 
   Model(const std::string& dir, const JVal& params, int max_tokens, int n_slots, int max_ctx, int max_out,

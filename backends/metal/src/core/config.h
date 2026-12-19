@@ -676,7 +676,7 @@ constexpr double kBig = 1e18;
   X(NC_MOE_MMA_DECODE_MIN, Correctness, Exact, Atoi, 160, "", 0, 1 << 30, "NemoChonk (Spark): a step whose decode rows carry at least this many expert pairs (160 = 16 decoders) runs them on the tensor-core experts too (k_xmma: a reorder, through the formal D10 gate 18 Dec; never in a verify step); 0 = decode rows always on the per-pair arithmetic") \
   X(NC_SKINNY_MAX, Perf, None, Atoi, 0, "", 0, 128, "NemoChonk (Spark, opt-in): bf16 linears of 9..N-row steps on gemm_bf16_skinny (weights streamed once, split-K tensor cores; a reorder, +2-8% benchb); 0 = off") \
   X(NC_IX_TILE, Correctness, Exact, Flag, 0, "", 0, 1, "NemoChonk (Spark, opt-in): tiled DSA indexer scoring (k_ix_score_t; a reorder, not byte-identical, ~3% at 32k prefill)") \
-  X(NC_XMMA_MT, Perf, None, Atoi, 1, "", 1, 4, "NemoChonk (Spark): k_xmma tiles of 16 x N pairs of one expert (1, 2 or 4); each dequantised weight slice serves N row groups; every row's mma sequence unchanged") \
+  X(NC_XMMA_MT, Perf, None, Atoi, 4, "", 1, 4, "NemoChonk (Spark): k_xmma tiles of 16 x N pairs of one expert (1, 2 or 4); each dequantised weight slice serves N row groups; every row's mma sequence unchanged") \
   X(NC_MOE_GROUP_ALL, Experiment, None, Flag, 0, "", 0, 1, "NemoChonk (Spark, test): also group prefill-row experts by expert on the GEMV path (no gain on CUDA)") \
   X(NC_ATTN_HG, Perf, None, Atoi, 4, "", 1, 16, "NemoChonk (Spark): query heads per attention block; each K/V row is read once per group, bit-identical (1 = one head per block)") \
   X(NC_SYNC, Debug, None, Flag, 0, "", 0, 1, "NemoChonk (Spark, debug): synchronise after every kernel to locate a CUDA error") \
