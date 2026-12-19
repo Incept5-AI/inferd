@@ -241,6 +241,9 @@ class DsModel {
   bf16* tail_st = nullptr;
   float* tail_mix = nullptr;
   int *d_tab2 = nullptr, *h_tab2 = nullptr;
+  // DS_CONE_SHRINK: one table region per decoder layer (host pinned + device), so no layer waits for the stream
+  int *d_tab3 = nullptr, *h_tab3 = nullptr;
+  size_t tab3_ints = 0;
   bool skip_comp = false;  // the midpoint's compressor already ran on every row of the step
  public:
   // DS_GRAPH (30 Nov): decode-only steps replayed from CUDA graphs (both ranks; the NCCL collectives are captured too).

@@ -525,6 +525,11 @@ void DsModel::load(const std::string& dir, const std::string& rel, const std::st
   CK(cudaMallocHost(&h_tab, tab_ints * 4));
   d_tab2 = dalloc<int>(tab_ints);
   CK(cudaMallocHost(&h_tab2, tab_ints * 4));
+  if (env_int("DS_CONE_SHRINK", 0)) {
+    tab3_ints = (size_t)2 * R + 2 * (max_slots + 2) + max_logits + 64;
+    d_tab3 = dalloc<int>(tab3_ints * NL);
+    CK(cudaMallocHost(&h_tab3, tab3_ints * NL * 4));
+  }
   d_imgf = dalloc<int>((size_t)2 * R);  // image-row flags (ds-vision): the step's rows, the rows after the cone
   CK(cudaMallocHost(&h_imgf, (size_t)2 * R * 4));
   hs = dalloc<bf16>((size_t)R * HC * D);
@@ -1650,9 +1655,11 @@ int DsModel::cone_shrink(int l, float* mixF) {
     }
     CK(cudaMemcpyAsync(base, tmp, (size_t)M2 * b.rb, cudaMemcpyDeviceToDevice, st));
   }
-  CK(cudaStreamSynchronize(st));  // h_tab2 / d_tab2 are rewritten: the earlier tables' copy and readers are done
-  int* p = h_tab2;
-  int* dp = d_tab2;
+  // this layer's own table region: nothing queued reads it, and the next step starts with a stream sync
+  int* p = h_tab3 + (size_t)l * tab3_ints;
+  int* dp = d_tab3 + (size_t)l * tab3_ints;
+  int* const p0 = p;
+  int* const dp0 = dp;
   auto put = [&](int*& dst, const std::vector<int>& v, int n) {
     dst = dp;
     memcpy(p, v.data(), v.size() * 4);
@@ -1663,7 +1670,7 @@ int DsModel::cone_shrink(int l, float* mixF) {
   put(d_srow0, row0, max_slots + 2);
   put(d_sctx0, ctx0, max_slots + 2);
   put(d_lrows, lrows, max_logits);
-  CK(cudaMemcpyAsync(d_tab2, h_tab2, (size_t)(p - h_tab2) * 4, cudaMemcpyHostToDevice, st));
+  CK(cudaMemcpyAsync(dp0, p0, (size_t)(p - p0) * 4, cudaMemcpyHostToDevice, st));
   hrpos = rpos, hrseq = rseq, hsrow0 = row0, hsctx0 = ctx0, hlrows = lrows;
   M = M2;
   return M2;
