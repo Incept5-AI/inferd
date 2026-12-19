@@ -66,7 +66,8 @@ mkdir -p $D/gate/refs/corpus && cp -p gate/refs/corpus/ARCHITECTURE.md gate/refs
 cp -p frontend/serve.py frontend/structured.py frontend/vision.py frontend/vision_feature_cache.py frontend/image_decode.py frontend/gguf_view.py frontend/tokview.py $D/frontend/  # gguf_view: run.sh, a GGUF start (0.5.1)
 cp -p frontend/test_hardening.py frontend/test_structured.py frontend/test_tools.py frontend/test_stream.py \
   frontend/test_image_decode.py frontend/test_vision.py frontend/test_served_name.py frontend/test_template.py \
-  frontend/test_gguf_view.py frontend/test_vision_feature_cache.py frontend/test_vision_source_cache.py $D/frontend/  # run by release_gate.sh
+  frontend/test_gguf_view.py frontend/test_vision_feature_cache.py frontend/test_vision_source_cache.py \
+  frontend/test_glimmer_profile.py $D/frontend/  # run by release_gate.sh
 mkdir -p $D/frontend/profiles $D/frontend/templates && cp -p frontend/profiles/*.py $D/frontend/profiles/ && cp -p frontend/templates/*.jinja $D/frontend/templates/
 cp -p tools/ds_engram_tables.py $D/tools/  # run.sh: DeepSeek's Engram tables  # serve.py imports profiles (served_name, Inkling)
 cp -p tools/qwen4_ple_multipliers.py $D/tools/  # run.sh names it for mlx-community Qwen4 folders (the n-gram multipliers)
