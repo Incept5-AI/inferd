@@ -557,7 +557,7 @@ struct Model {
             .buf(2, ixk[y.aidx]).buf(3, ixsc).args(4, ix).buf(5, rtab).buf(6, ixs[y.aidx]);
         e.groups(MTLSizeMake((maxn + 7) / 8, T, 1), MTLSizeMake(256, 1, 1));
         NcSel sl{T, cfg.topk, max_ctx};
-        e.k("nc_ix_topk").buf(0, ixsc).buf(1, ixidx).buf(2, ixcnt).args(3, sl).buf(4, rtab);
+        e.k(ix_radix ? "nc_ix_topk_radix" : "nc_ix_topk").buf(0, ixsc).buf(1, ixidx).buf(2, ixcnt).args(3, sl).buf(4, rtab);
         e.groups(MTLSizeMake(T, 1, 1), MTLSizeMake(1024, 1, 1));
         const int tk = cfg.topk;
         e.k(kv8 ? "nc_attn_sel_q8" : "nc_attn_sel").buf(0, P).buf(1, k).buf(2, v).buf(3, ao).args(4, a).buf(5, ixidx).buf(6, ixcnt)
@@ -590,6 +590,7 @@ struct Model {
   int moe_tg = 0;  // set per step: the rows of the leading sequences with <= kGroupRows rows each
   static constexpr int kGroupRows = 8;
   const int group_max = knob::i(KN::NC_GROUP_MAX);
+  const bool ix_radix = knob::on(KN::NC_IX_RADIX);  // the indexer top-k threshold by radix select (same keys)
   const int row_max = knob::i(KN::NC_ROW_MAX);  // 32-row tiles lost (B=32 418 -> 308)
   void experts_grouped(Enc& e, const Layer& y, int T) {
     const int K = cfg.K, Fe = cfg.Fe, Lat = cfg.Lat;

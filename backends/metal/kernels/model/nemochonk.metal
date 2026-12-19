@@ -463,6 +463,7 @@ kernel void nc_ix_score(device const bfloat* Q [[buffer(0)]], device const bfloa
 inline uint ord_key(float f) { const uint u = as_type<uint>(f); return (u & 0x80000000u) ? ~u : (u | 0x80000000u); }
 // per row: the topk keys with the largest scores (ties: lower key first), listed in ascending key order; rows with
 // n <= topk list every key. grid T x 1024
+template <int RADIX>
 kernel void nc_ix_topk(device const float* Sc [[buffer(0)]], device int* idx [[buffer(1)]], device int* cnt [[buffer(2)]],
                        constant NcSel& a [[buffer(3)]], device const int4* rt [[buffer(4)]], uint t [[threadgroup_position_in_grid]],
                        uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
@@ -477,8 +478,38 @@ kernel void nc_ix_topk(device const float* Sc [[buffer(0)]], device int* idx [[b
     return;
   }
   device const float* sc = Sc + (size_t)t * a.ctx;
-  // the largest threshold th with count(key >= th) >= topk, bit by bit from the top
+  // the largest threshold th with count(key >= th) >= topk, bit by bit from the top; RADIX (NC_IX_RADIX, lane ncopt
+  // 19 Dec): the same value (the topk-th largest key) by an 8-bit radix select, 4 passes over the row instead of 32
   uint th = 0;
+  if (RADIX) {
+    threadgroup atomic_uint hist[8][256];
+    threadgroup uint sel[2];
+    uint prefix = 0, mask = 0, need = (uint)a.topk;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+      for (int i = tid; i < 8 * 256; i += 1024) atomic_store_explicit(&hist[i / 256][i % 256], 0u, memory_order_relaxed);
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      for (int s = tid; s < n; s += 1024) {
+        const uint k = ord_key(sc[s]);
+        if ((k & mask) == prefix) atomic_fetch_add_explicit(&hist[sg & 7][(k >> shift) & 255], 1u, memory_order_relaxed);
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (tid == 0) {
+        uint c = 0;
+        int d = 255;
+        for (; d > 0; d--) {
+          uint h = 0;
+          for (int i = 0; i < 8; i++) h += atomic_load_explicit(&hist[i][d], memory_order_relaxed);
+          if (c + h >= need) break;
+          c += h;
+        }
+        sel[0] = (uint)d; sel[1] = need - c;
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      prefix |= sel[0] << shift; mask |= 255u << shift; need = sel[1];
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    th = prefix;
+  } else
   for (int bit = 31; bit >= 0; bit--) {
     const uint cand = th | (1u << bit);
     uint c = 0;
@@ -682,3 +713,6 @@ kernel void nc_spin(device float* x [[buffer(0)]], constant int& n [[buffer(1)]]
   for (int i = 0; i < n; i++) a = fma(a, 1.0000001f, 1e-7f);
   x[tid] = a;
 }
+
+template [[host_name("nc_ix_topk")]] kernel void nc_ix_topk<0>(device const float*, device int*, device int*, constant NcSel&, device const int4*, uint, uint, uint, uint);
+template [[host_name("nc_ix_topk_radix")]] kernel void nc_ix_topk<1>(device const float*, device int*, device int*, constant NcSel&, device const int4*, uint, uint, uint, uint);
