@@ -830,7 +830,9 @@ __global__ void __launch_bounds__(256) k_ix_score_t(const bf16* Qx, const bf16* 
       float score = 0;
       for (int h = 0; h < 4; h++) {
         const float* q = &qs[r][h * 128 + lane * 4];
-        const float d = wsum(q[0] * kv.x + q[1] * kv.y + q[2] * kv.z + q[3] * kv.w);  // k_ix_score's expression
+        // k_ix_score's arithmetic as nvcc 13.5 compiles it (its SASS, lane ncopt 19 Dec): FMUL q1 ky, then FFMA q0 kx,
+        // q2 kz, q3 kw, spelled out so this kernel cannot contract differently
+        const float d = wsum(__fmaf_rn(q[3], kv.w, __fmaf_rn(q[2], kv.z, __fmaf_rn(q[0], kv.x, __fmul_rn(q[1], kv.y)))));
         score = fmaf(ws[r][h], fmaxf(d, 0.f), score);
       }
       if (lane == 0) Sc[(size_t)(r0 + r) * ctx + s] = score;
