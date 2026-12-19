@@ -1,6 +1,6 @@
 # inferd knobs
 
-Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 631 knobs: 53 same-bits, 110 bit-changing, 256 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 84 experimental, 128 tooling.
+Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 632 knobs: 53 same-bits, 110 bit-changing, 257 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 84 experimental, 128 tooling.
 
 Values are those after the preset layer and before any model rule; `*` = the default has a model / machine / launch rule (see the doc). `--knobs` (or `INFERD_KNOBS=1`) prints the same table from a binary; `--print-config` prints the values a loaded server resolved.
 
@@ -409,7 +409,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `NC_ATTN_HG` | bit-changing? | all | 4 | 4 | 4 | 4 | NemoChonk (Spark): query heads per attention block; each K/V row is read once per group, bit-identical (1 = one head per block) |
 | `NC_SNAP_SYS` | bit-changing? | all | 4096 | 4096 | 4096 | 4096 | nc_server (NemoChonk): a leading system prompt of >= N tokens gets a prefill chunk boundary and a state snapshot at its end, so a prompt with the same system prompt and a different question (a document pack after its warm) resumes there; slots holding one are reused last; no snapshot when the chunk ... |
 
-## ops (42)
+## ops (43)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -453,6 +453,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `DS_DEC_PER_PF` | bit-changing? | deepseek | 0 | 0 | 0 | 0 | DeepSeek server with DS_CLASS (0, ds-mac 15 Dec: every waiting prompt chunk runs before the next decode step): decode steps between two prompt-chunk steps while both kinds wait (1 = alternate; more favours the decoding requests over the prefilling ones). Scheduling only: replies do not change |
 | `DS_SEQ_CAP` | bit-changing? | deepseek | 0* | 0* | 0* | 0* | DeepSeek server: tokens per sequence slot [default: max_ctx] |
 | `DS_CACHE_SEQS` | bit-changing? | deepseek | 0* | 0* | 0* | 0* | DeepSeek server: finished sequences kept for reuse [default: 2 x max_running] |
+| `MTP_TAPES` | bit-changing? | flash-next, qwen4-35b | 1* | 1* | 1* | 1* | Qwen4-35B-A3B MTP head: GDN rollback tapes sized for the verify rows a step can carry (max_seqs x block) instead of every prefill row (~1 GiB at 1,024 rows); 0 = the old sizing [default: 1 (q4opt, 19 Dec)] |
 | `PRETOUCH` | same-bits | all | 0 | 0 | 0 | 0 | touch every page of each GPU buffer when it is allocated (it is zero then): the whole footprint is physical at load, so a server that does not fit fails at load rather than at its first step, when the untouched KV pool and scratch are first backed (GLM-5.3-Flash, 256 GB Studio, 23 Nov: free fell 30 ... |
 | `INFERD_KNOBS` | same-bits | all | 0 | 0 | 0 | 0 | 1 (or --knobs): print the knob table (class, landing class, models, default, exact / fast / legacy / ane values, resolved value) after the preset layer, then exit; no model is loaded |
 

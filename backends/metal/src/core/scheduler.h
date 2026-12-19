@@ -2980,7 +2980,7 @@ struct Scheduler {
     if (work.empty()) { x1prof.last_ok = false; return false; }
     // Verify blocks first: the GDN tapes hold only the first rows of a step (Qwen35::enable_spec). Rows are
     // independent of their position in the step, so this changes no output.
-    if (d && mspec.tape_rows < mcap.max_tokens) {
+    if ((d || mtp) && mspec.tape_rows < mcap.max_tokens) {  // mtp: MTP_TAPES (q4opt)
       std::vector<size_t> ord(work.size());
       for (size_t j = 0; j < ord.size(); j++) ord[j] = j;
       std::stable_partition(ord.begin(), ord.end(), [&](size_t j) { return work[j].spec; });
