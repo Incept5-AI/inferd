@@ -47,7 +47,8 @@ int main(int argc, char** argv) {
   int run_n = ram < 48 ? 16 : ram < 256 ? 16 : 64, run_s = ram < 48 ? 8 : ram < 128 ? 30 : ram < 256 ? 30 : 192;
   if (agents) { run_n = agents; if (snaps < 0) run_s = ram < 48 ? agents : 2 * agents; }
   if (snaps >= 0) run_s = snaps;
-  const double margin = budget > 64 ? 0.12 * budget : 1.5, scratch = 2.0;
+  const double margin = budget > 64 ? 0.12 * budget : 1.5;
+  double scratch = 2.0;
 
   setenv("LOAD_QUANT", "0", 1);
   Checkpoint ck(dir);
@@ -79,7 +80,31 @@ int main(int argc, char** argv) {
     file_bytes += nv_native;
     other += nv_native;
   }
+  // GGUF_NATIVE (a Qwen4 GGUF on the 32 GB class: run.sh's default there): the routed experts load in their stored
+  // blocks from the GGUF, so they are not in ck.t either (a conversion-cache hit holds only the rest). Before q4opt
+  // (19 Dec) they were not counted: the plan on a 32 GB M6 read 13.6 GiB of weights (2.9 without the n-gram table) where
+  // the engine allocates ~19, so run.sh's drafter memory guard passed every start and --agents 16 failed with "no room
+  // for a KV pool" (cmp-tfsp r2910 / r2971). Their GPU memory is their stored size (src/moe.h native_bytes).
+  size_t gg_native = 0;
+  if (const formats::GgufQwen4Source* gq = ck.gguf_native()) {
+    for (auto& [c, s] : gq->native_src) {
+      const size_t b = gq->native_bytes(gq->native_stack({c}));
+      gg_native += b;
+      if (c.rfind("mtp.", 0) == 0) mtp += b;  // the MTP head's experts: GPU memory only when it drafts
+    }
+    file_bytes += gg_native;
+    other += gg_native;
+  }
   const bool gg = ck.src->kind().find("gguf") != std::string::npos;
+  // Scratch on that path, from the engine's own allocations (ALLOC_LOG_MIB, Mac mini M6 32 GB, UD-IQ4_XS, PREFILL_STEP 1,024, run
+  // r3086): model + state + scratch 21.8 GiB = 19.0 of weights (as counted above) + 1.9 of state (32 slots) + ~0.8, and
+  // 20.3 at 8 slots (~0.7): the activations scale with the prefill step's rows (~2 GiB at 8,192, run.sh's note), so
+  // 0.5 + 0.25 GiB a 1,024 rows. Only this path: other checkpoints keep the 2 GiB the guard was set against.
+  if (gg_native && cfg.qwen4) {
+    const char* ps = getenv("PREFILL_STEP");
+    const double rows = ps && atoi(ps) > 0 ? atoi(ps) : 8192;
+    scratch = 0.5 + 0.25 * rows / 1024;
+  }
   size_t read_bytes = file_bytes;  // what a cold start reads: a GGUF's own (4-6 bit) bytes, not the bf16 view
   if (gg) { struct stat st; if (stat(dir.c_str(), &st) == 0) read_bytes = (size_t)st.st_size; }
   const std::string fam = family_for(ck.config);
@@ -124,6 +149,7 @@ int main(int argc, char** argv) {
   // auto, models/qwen4: 11.9 GiB of Qwen4-35B-A3B's 4-bit table on a 32 GB Mac), so it is not GPU memory there
   if (ngram) printf("  PLE n-gram table %.2f GiB (in the weights above; left on the SSD when over RAM / 4: PLE_SSD)\n", ngram / G);
   if (nv_native) printf("  NVFP4 routed experts %.2f GiB, native (in the weights above)\n", nv_native / G);
+  if (gg_native) printf("  GGUF routed experts %.2f GiB in their stored blocks (GGUF_NATIVE; in the weights above)\n", gg_native / G);
   if (ngram_fp8) printf("  PLE n-gram table (FP8, %.2f GiB) read from the checkpoint per step: not GPU memory\n", ngram_fp8 / G);
   if (cfg.qwen4 && mtp) printf("  MTP head %.2f GiB (in the weights above; loaded only when it drafts: MTP=1)\n", mtp / G);
   printf("  start: run.sh start --model %s [--quant <row>] [--preset exact|fast]; a LOSSY row is never a preset default\n", dir.c_str());
