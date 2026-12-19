@@ -52,5 +52,7 @@ jobs:
           g++ --version | head -1
           g++ -O3 -std=c++17 -ffp-contract=off -fno-fast-math -pthread -Wall -Isrc tools/fp8pc_check.cpp src/formats/vckpt.cpp -o build/fp8pc_check
           ./build/fp8pc_check 2>&1 | head -3 || true  # usage line: the binary links and starts
+      - name: Shared front-end files are identical on both platforms
+        run: cmp backends/metal/frontend/structured.py backends/cuda/engine/frontend/structured.py
       - name: Python byte-compiles
         run: python3 -m compileall -q backends/cuda/engine/frontend backends/cuda/tools

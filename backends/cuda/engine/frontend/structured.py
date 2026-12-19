@@ -4,12 +4,14 @@
 # The model is told what is required (an instruction appended to the last user turn, so the system prompt and the
 # conversation so far stay a cacheable prefix), its answer is extracted (code fences and surrounding prose are
 # dropped) and validated against the schema, and on failure serve.py asks again with the validation error.
+# ONE SOURCE, TWO COPIES: backends/cuda/engine/frontend/structured.py must stay byte-identical to
+# backends/metal/frontend/structured.py (edit the Mac file and copy it; CI's checks.yml compares them).
 import functools, json, re
 
 DEFAULT_RETRIES = 2
 MAX_RETRIES = 5
 
-# Budgets, the same as the engine's (src/grammar.h, gram::kMax*): a schema over one is refused with HTTP 400.
+# Budgets, the same as the engine's (src/core/grammar.h, gram::kMax*): a schema over one is refused with HTTP 400.
 MAX_SCHEMA_BYTES = 64 << 10
 MAX_PATTERN_BYTES = 512
 MAX_PATTERN_DEPTH = 32
@@ -375,7 +377,7 @@ def validate(v, schema, root=None, path="$", depth=0, budget=None):
 
 
 # ---------------------------------------------------------------- patterns: one bounded regex subset
-# The same subset and limits as the engine's grammar (src/grammar.h, compile_regex), so a pattern means the same in
+# The same subset and limits as the engine's grammar (src/core/grammar.h, compile_regex), so a pattern means the same in
 # both places: literals; . (not newline); classes [a-z] [^...]; escapes \d \w \s \D \W \S \n \t \r \f \v and escaped
 # punctuation; groups ( ) and (?: ); |; quantifiers * + ? {m} {m,} {m,n} (m, n <= 64; lazy/possessive suffixes allowed,
 # same language); ^ only at the start, $ only at the end; ASCII only. Unanchored ends search, as JSON Schema's pattern
@@ -808,8 +810,9 @@ def _bytes_to_unicode():
     return {chr(c): b for b, c in zip(bs, cs)}
 
 
-def vocab_op(tok):
-    """-> the inferd "vocab" op line (bytes): every token id's bytes as hex, and the added/special ids (never JSON)."""
+def vocab_op(tok, extra=None):
+    """-> the inferd "vocab" op line (bytes): every token id's bytes as hex, and the added/special ids (never JSON);
+    `extra`: more fields for the same op (serve.py: "tail_ws", the engine's SNAP_TAIL classes)."""
     dec, n = _bytes_to_unicode(), len(tok)
     added = set(getattr(tok, "added_tokens_decoder", {}) or {})
     pieces = tok.convert_ids_to_tokens(list(range(n)))
@@ -826,4 +829,4 @@ def vocab_op(tok):
         else:  # sentencepiece piece
             b = p.replace("▁", " ").encode()
         hexes.append(b.hex())
-    return (json.dumps({"op": "vocab", "hex": hexes, "special": special}) + "\n").encode()
+    return (json.dumps({"op": "vocab", "hex": hexes, "special": special, **(extra or {})}) + "\n").encode()

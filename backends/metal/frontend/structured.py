@@ -4,6 +4,8 @@
 # The model is told what is required (an instruction appended to the last user turn, so the system prompt and the
 # conversation so far stay a cacheable prefix), its answer is extracted (code fences and surrounding prose are
 # dropped) and validated against the schema, and on failure serve.py asks again with the validation error.
+# ONE SOURCE, TWO COPIES: backends/cuda/engine/frontend/structured.py must stay byte-identical to
+# backends/metal/frontend/structured.py (edit the Mac file and copy it; CI's checks.yml compares them).
 import functools, json, re
 
 DEFAULT_RETRIES = 2
