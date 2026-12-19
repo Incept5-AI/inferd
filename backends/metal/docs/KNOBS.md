@@ -1,6 +1,6 @@
 # inferd knobs
 
-Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 630 knobs: 53 same-bits, 110 bit-changing, 255 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 84 experimental, 128 tooling.
+Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 646 knobs: 53 same-bits, 110 bit-changing, 255 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 84 experimental, 144 tooling.
 
 Values are those after the preset layer and before any model rule; `*` = the default has a model / machine / launch rule (see the doc). `--knobs` (or `INFERD_KNOBS=1`) prints the same table from a binary; `--print-config` prints the values a loaded server resolved.
 
@@ -632,7 +632,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `NC_STRIDE` | tooling | all | 1 | 1 | 1 | 1 | nc_test / nc_check logits: write every Nth position's logits |
 | `NC_DECODE_TAIL` | tooling | all | 0 | 0 | 0 | 0 | nc_test / nc_check logits: run the last N positions as one-row decode steps |
 
-## frontend (50)
+## frontend (66)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -686,3 +686,19 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `INFERD_VENV` | tooling | front end | - | - | - | - | run.sh |
 | `INFERD_CONFIG` | tooling | front end | - | - | - | - | run.sh: the config file (default ~/.config/inferd/config): NAME=value knob lines, under the environment |
 | `INFERD_CHIP` | tooling | front end | - | - | - | - | run.sh: the chip name for the drafter table (default: sysctl machdep.cpu.brand_string, e.g. Apple M5 Pro); tests set it |
+| `INFERD_API_KEYS_FILE` | tooling | front end | - | - | - | - | front end: scoped API keys file (mode 600) |
+| `INFERD_AUDIT_LOG` | tooling | front end | - | - | - | - | front end: per-request audit log (on with a keys file; 0 off; or a file) |
+| `INFERD_AUDIO_MAX_COUNT` | tooling | front end | - | - | - | - | front end: audio clips per request (default 8) |
+| `INFERD_GEN_IDS` | tooling | front end | - | - | - | - | front end: earlier assistant turns re-enter as the engine's own ids |
+| `INFERD_LAZY_EMBEDS` | tooling | front end | - | - | - | - | front end: image rows sent only when the engine asks (0 off) |
+| `INFERD_SSE_KEEPALIVE` | tooling | front end | - | - | - | - | front end: SSE keep-alive seconds (default 15; 0 off) |
+| `INFERD_STALL_LOG` | tooling | front end | - | - | - | - | front end: log a request whose first event took this many seconds (default 10; 0 off) |
+| `INFERD_TAIL_TRIM` | tooling | front end | - | - | - | - | front end: the tail-whitespace flag (0 off) |
+| `INFERD_VISION_FEATURE_CACHE_MIB` | tooling | front end | - | - | - | - | front end: vision feature cache (MiB, default 256) |
+| `VISION_RETRY_S` | tooling | front end | - | - | - | - | front end: vision tower retry interval after the back-off (s, default 300) |
+| `INK_VISION_F32` | tooling | front end | - | - | - | - | front end (checks only): the Inkling vision tower in f32 |
+| `INFERD_CACHE` | tooling | front end | - | - | - | - | run.sh: cache directory (GGUF views) |
+| `INFERD_METAL_GIB` | tooling | front end | - | - | - | - | run.sh: override the Metal GPU budget used for sizing (GiB) |
+| `INFERD_OVER_BUDGET` | tooling | front end | - | - | - | - | run.sh: start a model over this Mac's budget anyway (= --over-budget) |
+| `INFERD_ANY_PYTHON` | tooling | front end | - | - | - | - | install.sh: accept a Python other than 3.12 |
+| `INFERD_UNPINNED` | tooling | front end | - | - | - | - | install.sh: the repository's current main instead of the pinned release |
