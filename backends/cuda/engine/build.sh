@@ -5,24 +5,28 @@ cd "$(dirname "$0")"
 export PATH=/usr/local/cuda/bin:$PATH
 CUTLASS=${CUTLASS:-$(cd .. && pwd)/third_party/cutlass}
 mkdir -p build/obj
+rm -f build/.compile-failed  # cobj's marker (below)
 NVFLAGS="-O3 -std=c++17 -arch=sm_121a --expt-relaxed-constexpr --expt-extended-lambda -lineinfo \
   -I$CUTLASS/include -I$CUTLASS/tools/util/include -DNDEBUG -Xcompiler=-fno-strict-aliasing \
   -diag-suppress 20012,177,550,186"
-obj() {  # obj <src> : compile if newer than object
-  local src=$1 o=build/obj/$(basename ${1%.*}).o
-  if [ ! -f $o ] || [ $src -nt $o ] || [ -n "$(find src -name '*.h' -newer $o -o -name '*.cuh' -newer $o | head -1)" ]; then
-    echo "nvcc $src"; nvcc $NVFLAGS -c $src -o $o
+# Rebuild rule (19 Dec, refactor lane): an object is rebuilt unless <obj>.key holds the md5 of what built it: the nvcc
+# flags, the source and every header under src/ and tools/ (and the Mac core headers nc_server / nc_check include).
+# Content, not mtimes: rsync -a keeps old mtimes, so a synced .cu older than its object was silently not rebuilt; the
+# ink and ds paths also ignored .cuh headers. A failed compile removes the object, so a stale one can never be linked
+# (before, `$(obj x | tail -1)` swallowed nvcc's exit status and linked the old object).
+HKEY=$( { find src tools ../../metal/src/core \( -name '*.h' -o -name '*.cuh' \) 2>/dev/null | LC_ALL=C sort | xargs cat; } | md5sum | cut -c1-32)
+cobj() {  # cobj <obj> <src> [nvcc flags...]: compile <src> into <obj> when its key changed; prints <obj>
+  local o=$1 src=$2; shift 2
+  local k=$( { echo "$NVFLAGS $*"; echo $HKEY; cat $src; } | md5sum | cut -c1-32)
+  if [ ! -f $o ] || [ "$(cat $o.key 2>/dev/null)" != "$k" ]; then
+    echo "nvcc $* $src" >&2; rm -f $o.key
+    nvcc $NVFLAGS "$@" -c $src -o $o || { rm -f $o; touch build/.compile-failed; echo "build.sh: nvcc failed on $src" >&2; return 1; }
+    echo $k > $o.key
   fi
   echo $o
 }
-objf() {  # objf <src> : Flash-Next build (-DFN) into build/fnobj
-  local src=$1 o=build/fnobj/$(basename ${1%.*}).o
-  mkdir -p build/fnobj
-  if [ ! -f $o ] || [ $src -nt $o ] || [ -n "$(find src -name '*.h' -newer $o -o -name '*.cuh' -newer $o | head -1)" ]; then
-    echo "nvcc -DFN $src"; nvcc $NVFLAGS -DFN -I$NCCL/include -c $src -o $o
-  fi
-  echo $o
-}
+obj() { cobj build/obj/$(basename ${1%.*}).o $1; }  # obj <src>
+objf() { mkdir -p build/fnobj; cobj build/fnobj/$(basename ${1%.*}).o $1 -DFN -I$NCCL/include; }  # Flash-Next build (-DFN)
 NCCL=${NCCL:-$(cd .. && pwd)/third_party/nccl}
 FNLINK="-L$NCCL/lib -l:libnccl.so.2 -Xlinker -rpath=$NCCL/lib"
 FNSRC="src/skinny.cu src/kernels.cu src/attn.cu src/gdn_chunk.cu src/fn_kernels.cu src/fn_model.cu src/fn_drafter.cu"
@@ -53,16 +57,12 @@ for t in $targets; do
     inferd) K=$(obj src/kernels.cu | tail -1); M=$(obj src/model.cu | tail -1); A=$(obj src/attn.cu | tail -1); GC=$(obj src/gdn_chunk.cu | tail -1); DR=$(obj src/drafter.cu | tail -1); SM=$(obj src/sampler.cu | tail -1); T=$(obj tools/server.cu | tail -1)
            nvcc $NVFLAGS $GEMM $K $M $A $GC $DR $SM $T $(vck) -o build/inferd -lcuda -lpthread ;;
     q4_*) mkdir -p build/q4obj  # Qwen4-35B-A3B-FP8 (-DFN -DQ4): q4_check q4_inferd
-          q4o() { local o=build/q4obj/$(basename ${1%.*}).o
-            if [ ! -f $o ] || [ $1 -nt $o ] || [ -n "$(find src -name '*.h' -newer $o -o -name '*.cuh' -newer $o | head -1)" ]; then echo "nvcc -DFN -DQ4 $1" >&2; nvcc $NVFLAGS -DFN -DQ4 -I$NCCL/include -c $1 -o $o; fi
-            echo $o; }
+          q4o() { cobj build/q4obj/$(basename ${1%.*}).o $1 -DFN -DQ4 -I$NCCL/include; }
           case $t in q4_check) T=tools/check.cu ;; *) T=tools/server.cu ;; esac
           OS=""; for f in $FNSRC src/q4_moe.cu src/sampler.cu $T; do OS="$OS $(q4o $f)"; done
           nvcc $NVFLAGS $GEMM $OS $(vck) -o build/$t -lcuda -lpthread $FNLINK ;;
     q4n_*) mkdir -p build/q4nobj  # Qwen4-35B-A3B NVFP4 W4A4 experts (RadixArk ModelOpt; -DFN -DQ4 -DQ4NV): q4n_check q4n_inferd
-          q4no() { local o=build/q4nobj/$(basename ${1%.*}).o
-            if [ ! -f $o ] || [ $1 -nt $o ] || [ -n "$(find src -name '*.h' -newer $o -o -name '*.cuh' -newer $o | head -1)" ]; then echo "nvcc -DFN -DQ4 -DQ4NV $1" >&2; nvcc $NVFLAGS -DFN -DQ4 -DQ4NV -I$NCCL/include -c $1 -o $o || exit 1; fi
-            echo $o; }
+          q4no() { cobj build/q4nobj/$(basename ${1%.*}).o $1 -DFN -DQ4 -DQ4NV -I$NCCL/include; }
           case $t in q4n_check) T=tools/check.cu ;; *) T=tools/server.cu ;; esac
           OS=""; for f in $FNSRC src/q4_moe.cu src/sampler.cu $T; do OS="$OS $(q4no $f)" || exit 1; done
           nvcc $NVFLAGS $GEMM $OS $(vck) -o build/$t -lcuda -lpthread $FNLINK ;;
@@ -71,18 +71,16 @@ for t in $targets; do
     fn_inferd) OS=""; for f in $FNSRC src/sampler.cu tools/server.cu; do OS="$OS $(objf $f | tail -1)"; done
            nvcc $NVFLAGS $GEMM $OS -o build/fn_inferd -lcuda -lpthread $FNLINK ;;
     ink_inferd) OS=""; mkdir -p build/inkobj  # Inkling 2 Mini server (-DINK; the development notes)
-           for f in src/ink_kernels.cu src/ink_model.cu src/ink_drafter.cu src/ink_dflash2.cu src/sampler.cu tools/server.cu; do o=build/inkobj/$(basename ${f%.*}).o
-             if [ ! -f $o ] || [ $f -nt $o ] || [ -n "$(find src -name '*.h' -newer $o | head -1)" ]; then echo "nvcc -DINK $f"; nvcc $NVFLAGS -DINK -c $f -o $o; fi
-             OS="$OS $o"; done
+           for f in src/ink_kernels.cu src/ink_model.cu src/ink_drafter.cu src/ink_dflash2.cu src/sampler.cu tools/server.cu; do
+             OS="$OS $(cobj build/inkobj/$(basename ${f%.*}).o $f -DINK)"; done
            nvcc $NVFLAGS $GEMM $OS $(vck) -o build/ink_inferd -lcuda -lpthread ;;
     ink_check) OS=""; for f in src/ink_kernels.cu src/ink_model.cu src/ink_drafter.cu src/ink_dflash2.cu tools/ink_check.cu; do OS="$OS $(obj $f | tail -1)"; done
            nvcc $NVFLAGS $GEMM $OS $(vck) -o build/ink_check -lcuda -lpthread ;;  # Inkling 2 Mini
     q36_*) mkdir -p build/q36obj  # Qwen3.6-35B-A3B (-DQ36; the development notes): q36_check q36_inferd
            # kernels.cu without FMA contraction: the GDN recurrence's fold of a verify's accepted rows then rounds exactly
            # like plain decode's row update (exact: drafted == plain bytes; the development notes)
-           q3o() { local o=build/q36obj/$(basename ${1%.*}).o fl=""; [ $1 = src/kernels.cu ] && fl=-fmad=false
-             if [ ! -f $o ] || [ $1 -nt $o ] || [ -n "$(find src -name '*.h' -newer $o -o -name '*.cuh' -newer $o | head -1)" ]; then echo "nvcc -DQ36 $fl $1" >&2; nvcc $NVFLAGS -DQ36 $fl -c $1 -o $o; fi
-             echo $o; }
+           q3o() { local fl=""; [ $1 = src/kernels.cu ] && fl=-fmad=false
+             cobj build/q36obj/$(basename ${1%.*}).o $1 -DQ36 $fl; }
            Q36SRC="src/kernels.cu src/attn.cu src/gdn_chunk.cu src/q36_kernels.cu src/q36_model.cu src/q36_drafter.cu"
            case $t in
              q36_check) OS=""; for f in $Q36SRC tools/check.cu; do OS="$OS $(q3o $f)"; done
@@ -91,9 +89,7 @@ for t in $targets; do
                         nvcc $NVFLAGS $GEMM $OS $(vck) -o build/q36_inferd -lcuda -lpthread ;;
            esac ;;
     ds_*) mkdir -p build/dsobj  # DeepSeek V4.1 Flash (-DDS; the development notes): ds_exl3_test ds_check ds_inferd
-           dso() { local o=build/dsobj/$(basename ${1%.*}).o
-             if [ ! -f $o ] || [ $1 -nt $o ] || [ -n "$(find src -name '*.h' -newer $o | head -1)" ]; then echo "nvcc -DDS $1" >&2; nvcc $NVFLAGS -DDS -I$NCCL/include -c $1 -o $o; fi
-             echo $o; }
+           dso() { cobj build/dsobj/$(basename ${1%.*}).o $1 -DDS -I$NCCL/include; }
            case $t in
              ds_exl3_test) nvcc $NVFLAGS $(dso src/ds_exl3.cu) $(dso tools/ds_exl3_test.cu) -o build/ds_exl3_test -lcuda ;;
              ds_check) OS=""; for f in src/ds_exl3.cu src/ds_kernels.cu src/ds_model.cu src/ds_mtp.cu tools/ds_check.cu; do OS="$OS $(dso $f)"; done
@@ -104,4 +100,6 @@ for t in $targets; do
                        nvcc $NVFLAGS $OS -o build/ds_mtp_check -lcuda -lpthread $FNLINK ;;  # [MTP] DSpark checks
            esac ;;
   esac
+  # cobj runs inside $(...): its failure cannot stop this script, so it leaves a marker (and no object) behind
+  [ ! -e build/.compile-failed ] || { rm -f build/.compile-failed build/$t; echo "build.sh: $t: a compile failed (above)" >&2; exit 1; }
 done

@@ -9,6 +9,9 @@ Checks, over the C++ / Objective-C++ sources in src/, tools/ and gate/tools/ (no
      preset cannot drift from the engine's).            [needs build/registry_test]
   4. docs/KNOBS.md is what `build/registry_test --markdown` prints (regenerate: build/registry_test --markdown >
      docs/KNOBS.md).                                    [needs build/registry_test]
+  5. Every environment name the front end (frontend/*.py, profiles/) reads, and every INFERD_* name run.sh / install.sh
+     read, is registered when it shares a prefix with a registered knob: the engine's start-up check (warn_unknown)
+     otherwise prints "not a known knob (ignored)" for a setting that works (19 Dec: INFERD_AUDIT_LOG and 16 more).
 
   tools/knob_lint.py [engine_dir]     exit 1 on any finding; one line per finding
 """
@@ -45,9 +48,40 @@ def strip_comments(line):
     return line if i < 0 else line[:i]
 
 
+PY_ENV = re.compile(r"""(?:os\.environ\.get|os\.getenv|environ\.get|_env_num|_env_int|_env_float|_env_flag)\(\s*["']([A-Z][A-Z0-9_]*)["']"""
+                    r"""|os\.environ\[\s*["']([A-Z][A-Z0-9_]*)["']\s*\]|["']([A-Z][A-Z0-9_]*)["']\s+(?:not\s+)?in\s+os\.environ""")
+SH_ENV = re.compile(r"\$\{?(INFERD_[A-Z0-9_]*)")
+SH_INTERNAL = {"INFERD_DRAFT_NAMES"}  # run.sh's own arrays, never read from the environment
+
+
+def unregistered_env(engine, names):
+    """Check 5: env names read by the front end / run scripts that warn_unknown would call unknown."""
+    prefixes = {n.split("_")[0] for n in names if "_" in n and not n.startswith("_")} - {"NO"}
+    bad, seen = [], set()
+    py = []
+    for d in ("frontend", os.path.join("frontend", "profiles")):
+        p = os.path.join(engine, d)
+        if os.path.isdir(p):
+            py += [os.path.join(d, f) for f in sorted(os.listdir(p)) if f.endswith(".py") and not f.startswith("test_")]
+    for rel, rx in [(r, PY_ENV) for r in py] + [(r, SH_ENV) for r in ("run.sh", "install.sh")]:
+        path = os.path.join(engine, rel)
+        if not os.path.exists(path):
+            continue
+        with open(path, errors="replace") as f:
+            for no, line in enumerate(f, 1):
+                for m in rx.finditer(line):
+                    n = next(g for g in (m.groups() if m.groups() else (m.group(1),)) if g)
+                    if n in names or n in seen or n in SH_INTERNAL or n.split("_")[0] not in prefixes:
+                        continue
+                    seen.add(n)
+                    bad.append(f"{rel}:{no}: {n} is read here but not registered: the engine warns it is unknown "
+                               f"(add an X({n}, Frontend, ...) row to src/core/config.h)")
+    return bad
+
+
 def lint(engine):
     names = registered(engine)
-    bad = []
+    bad = unregistered_env(engine, names)
     for rel in sources(engine):
         with open(os.path.join(engine, rel), errors="replace") as f:
             for no, line in enumerate(f, 1):

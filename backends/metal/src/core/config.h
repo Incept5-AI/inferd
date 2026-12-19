@@ -711,7 +711,16 @@ constexpr double kBig = 1e18;
   X(INFERD_TOKCACHE_MB, Frontend, None, Str, 0, "", -kBig, kBig, "front end") X(INFERD_TRUST_REQUEST_CHAT_TEMPLATE, Frontend, None, Str, 0, "", -kBig, kBig, "front end") \
   X(INFERD_URL, Frontend, None, Str, 0, "", -kBig, kBig, "front end") X(INFERD_VENV, Frontend, None, Str, 0, "", -kBig, kBig, "run.sh") \
   X(INFERD_CONFIG, Frontend, None, Str, 0, "", -kBig, kBig, "run.sh: the config file (default ~/.config/inferd/config): NAME=value knob lines, under the environment") \
-  X(INFERD_CHIP, Frontend, None, Str, 0, "", -kBig, kBig, "run.sh: the chip name for the drafter table (default: sysctl machdep.cpu.brand_string, e.g. Apple M5 Pro); tests set it")
+  X(INFERD_CHIP, Frontend, None, Str, 0, "", -kBig, kBig, "run.sh: the chip name for the drafter table (default: sysctl machdep.cpu.brand_string, e.g. Apple M5 Pro); tests set it") \
+  /* ---- registered 19 Dec (knob_lint check 5): read by the front end / run.sh / install.sh, so the engine no longer warns "not a known knob (ignored)" when they are set ---- */ \
+  X(INFERD_API_KEYS_FILE, Frontend, None, Str, 0, "", -kBig, kBig, "front end: scoped API keys file (mode 600)") X(INFERD_AUDIT_LOG, Frontend, None, Str, 0, "", -kBig, kBig, "front end: per-request audit log (on with a keys file; 0 off; or a file)") \
+  X(INFERD_AUDIO_MAX_COUNT, Frontend, None, Str, 0, "", -kBig, kBig, "front end: audio clips per request (default 8)") X(INFERD_GEN_IDS, Frontend, None, Str, 0, "", -kBig, kBig, "front end: earlier assistant turns re-enter as the engine's own ids") \
+  X(INFERD_LAZY_EMBEDS, Frontend, None, Str, 0, "", -kBig, kBig, "front end: image rows sent only when the engine asks (0 off)") X(INFERD_SSE_KEEPALIVE, Frontend, None, Str, 0, "", -kBig, kBig, "front end: SSE keep-alive seconds (default 15; 0 off)") \
+  X(INFERD_STALL_LOG, Frontend, None, Str, 0, "", -kBig, kBig, "front end: log a request whose first event took this many seconds (default 10; 0 off)") X(INFERD_TAIL_TRIM, Frontend, None, Str, 0, "", -kBig, kBig, "front end: the tail-whitespace flag (0 off)") \
+  X(INFERD_VISION_FEATURE_CACHE_MIB, Frontend, None, Str, 0, "", -kBig, kBig, "front end: vision feature cache (MiB, default 256)") X(VISION_RETRY_S, Frontend, None, Str, 0, "", -kBig, kBig, "front end: vision tower retry interval after the back-off (s, default 300)") \
+  X(INK_VISION_F32, Frontend, None, Str, 0, "", -kBig, kBig, "front end (checks only): the Inkling vision tower in f32") X(INFERD_CACHE, Frontend, None, Str, 0, "", -kBig, kBig, "run.sh: cache directory (GGUF views)") \
+  X(INFERD_METAL_GIB, Frontend, None, Str, 0, "", -kBig, kBig, "run.sh: override the Metal GPU budget used for sizing (GiB)") X(INFERD_OVER_BUDGET, Frontend, None, Str, 0, "", -kBig, kBig, "run.sh: start a model over this Mac's budget anyway (= --over-budget)") \
+  X(INFERD_ANY_PYTHON, Frontend, None, Str, 0, "", -kBig, kBig, "install.sh: accept a Python other than 3.12") X(INFERD_UNPINNED, Frontend, None, Str, 0, "", -kBig, kBig, "install.sh: the repository's current main instead of the pinned release")
 // clang-format on
 
 enum class K : uint16_t {
