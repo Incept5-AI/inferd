@@ -2,9 +2,10 @@
 # package.sh VERSION: the DGX Spark binary release, run on a Spark (GB10, aarch64) from spark/.
 #   -> release/inferd-VERSION-spark-cuda13-arm64.tar.gz and its .sha256, unpacking to inferd-VERSION-spark/ with the
 #      same relative layout as this tree, so engine/run.sh runs unchanged from the unpacked directory:
-#        engine/build/{inferd,fn_inferd,ink_inferd,q36_inferd,ds_inferd,emb_inferd}   the servers
-#        engine/build/{check,fn_check,ink_check,q36_check,ds_check,emb_check,sampler_test}   the gate tools
-#        engine/{run.sh,stop.sh,run_ep1.sh,run_ds1.sh,run_emb.sh,stop_emb.sh,ds_meta_ensure.sh,ds_defaults.sh,tools/ds_memguard.sh}, engine/frontend/
+#        engine/build/: the servers and gate tools in SERVERS / TOOLS below (the one list: inferd fn_ ink_ q36_ ds_ emb_
+#                       q4_ q4n_ inferd, nc_server; their *_check tools and sampler_test)
+#        engine/{run.sh,run_nc.sh,stop.sh,run_ep1.sh,run_ds1.sh,run_emb.sh,stop_emb.sh,ds_meta_ensure.sh,ds_defaults.sh,tools/ds_memguard.sh},
+#        engine/frontend/, engine/frontend_nc/ (the Mac front end for NemoChonk)
 #        data/fn_draft_vocab48k.txt, tools/{ds_meta.py,vision_test.py,conv_fp8pc.py}
 #        third_party/nccl/{lib/libnccl.so.2,LICENSE.txt}   (fn_inferd / ds_inferd / *_check link it)
 #        LICENSE, NOTICE, README.md, BUILD-INFO
