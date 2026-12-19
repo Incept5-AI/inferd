@@ -71,7 +71,8 @@ Every speed figure below is served (ctxbench or quick64 through the server), exa
   `DS_COPY_HYBRID` 2: drafted replies identical to plain decoding, 47 of 47); on a 512 GB Mac Studio the 4-bit Engram
   tables stay in memory (`DS_ENGRAM_RESIDENT=1`) with 4,096-row prompt chunks. 512 GB Studio: prefill 4k ~1,834 ->
   ~2,860 tok/s, 16k ~3,063 -> ~3,860, 32k ~3,443 -> ~4,070; quick64 1 x 16k 100.1 -> 126.2 tok/s (+26%), 4 x 16k
-  144.3 -> 182.3 (+26%), 16 and 64 agents level or better. The 256 GB Studio gets the row skipping and the copy drafts.
+  144.3 -> 182.3 (+26%), 16 and 64 agents level or better. The 256 GB Studio gets the row skipping and the copy drafts:
+  prefill +13% at 4k (+3-4% at 16-32k), one agent +12% and four agents +22% on quick64 x 16k.
 - **Qwen4-35B-A3B, Mac:**
   - GGUF experts on the native path prefill in larger tiles (same bits): +7-10% prefill on a 32 GB Mac mini M6.
   - On NAX GPUs under 40 cores the Qwen4 MTP head drafts 1 token deep (`MTP_K` 1), and it is the default drafter for
