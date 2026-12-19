@@ -658,6 +658,39 @@ template [[host_name("nc_attn_sel_q8")]] kernel void nc_attn_sel<1>(device const
 
 #define NC_IXK(N, Q) template [[host_name(N)]] kernel void nc_ix_k<Q>(device const bfloat*, device const bfloat*, device const bfloat*, device void*, constant NcIx&, device const int4*, device float*, uint, uint, uint, uint);
 NC_IXK("nc_ix_k", 0) NC_IXK("nc_ix_k_b16", 1) NC_IXK("nc_ix_k_q8", 2)
+// the same scores, tiled over rows (NC_IX_TILE, lane ncopt 19 Dec): a simdgroup keeps its key in registers for RT query
+// rows instead of re-reading 512 B (f32 keys) per row; every (row, key) score is nc_ix_score's code on the same
+// inputs. grid (ceil(maxn / 8), ceil(T / RT)), 256 threads
+template <int QK, int RT>
+kernel void nc_ix_score_t(device const bfloat* Q [[buffer(0)]], device const bfloat* KW [[buffer(1)]],
+                          device const void* K [[buffer(2)]], device float* Sc [[buffer(3)]], constant NcIx& a [[buffer(4)]],
+                          device const int4* rt [[buffer(5)]], device const float* KS [[buffer(6)]],
+                          uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
+                          uint sg [[simdgroup_index_in_threadgroup]]) {
+  const int s = tg.x * 8 + sg, t0 = tg.y * RT;
+  int cached = -1;
+  float4 kv = 0;
+  for (int t = t0; t < min(t0 + RT, a.T); t++) {
+    const int n = rt[t].y + 1;
+    if (s >= n) continue;
+    if (rt[t].x != cached) {
+      cached = rt[t].x;
+      const size_t kr = (size_t)rt[t].x * a.ctx + s;
+      if (QK == 0) { device const float* k = (device const float*)K + kr * 128 + lane * 4; kv = float4(k[0], k[1], k[2], k[3]); }
+      else if (QK == 1) { device const bfloat* k = (device const bfloat*)K + kr * 128 + lane * 4; kv = float4(float(k[0]), float(k[1]), float(k[2]), float(k[3])); }
+      else { device const char* k = (device const char*)K + kr * 128 + lane * 4; kv = float4(float(k[0]), float(k[1]), float(k[2]), float(k[3])) * KS[kr]; }
+    }
+    float score = 0;
+    for (int h = 0; h < a.nh; h++) {
+      device const bfloat* q = Q + (size_t)t * a.ldq + h * 128 + lane * 4;
+      const float d = simd_sum(dot(float4(float(q[0]), float(q[1]), float(q[2]), float(q[3])), kv));
+      score = fma(float(KW[(size_t)t * a.ldk + 128 + h]) * a.wscale, max(d, 0.f), score);
+    }
+    if (lane == 0) Sc[(size_t)t * a.ctx + s] = score;
+  }
+}
+#define NC_IXST(N, Q) template [[host_name(N)]] kernel void nc_ix_score_t<Q, 16>(device const bfloat*, device const bfloat*, device const void*, device float*, constant NcIx&, device const int4*, device const float*, uint2, uint, uint);
+NC_IXST("nc_ix_score_t", 0) NC_IXST("nc_ix_score_t_b16", 1) NC_IXST("nc_ix_score_t_q8", 2)
 #define NC_IXS(N, Q) template [[host_name(N)]] kernel void nc_ix_score<Q>(device const bfloat*, device const bfloat*, device const void*, device float*, constant NcIx&, device const int4*, device const float*, uint2, uint, uint);
 NC_IXS("nc_ix_score", 0) NC_IXS("nc_ix_score_b16", 1) NC_IXS("nc_ix_score_q8", 2)
 

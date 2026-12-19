@@ -553,9 +553,15 @@ struct Model {
         e.k("nc_layernorm").buf(0, xn).buf(1, y.ixqn_w).buf(2, y.ixqn_b).buf(3, ixln).args(4, ln);
         e.groups(MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
         lin(e, ixln, y.ixq, ixqo, T, cfg.ixH * 128, cfg.D, false, 0, &y.qixq);
-        e.k(ixq == 0 ? "nc_ix_score" : ixq == 1 ? "nc_ix_score_b16" : "nc_ix_score_q8").buf(0, ixqo).buf(1, ixkwo)
-            .buf(2, ixk[y.aidx]).buf(3, ixsc).args(4, ix).buf(5, rtab).buf(6, ixs[y.aidx]);
-        e.groups(MTLSizeMake((maxn + 7) / 8, T, 1), MTLSizeMake(256, 1, 1));
+        if (ix_tile && T > 1) {  // NC_IX_TILE: each key read once per 16 rows (same per-(row, key) code)
+          e.k(ixq == 0 ? "nc_ix_score_t" : ixq == 1 ? "nc_ix_score_t_b16" : "nc_ix_score_t_q8").buf(0, ixqo).buf(1, ixkwo)
+              .buf(2, ixk[y.aidx]).buf(3, ixsc).args(4, ix).buf(5, rtab).buf(6, ixs[y.aidx]);
+          e.groups(MTLSizeMake((maxn + 7) / 8, (T + 15) / 16, 1), MTLSizeMake(256, 1, 1));
+        } else {
+          e.k(ixq == 0 ? "nc_ix_score" : ixq == 1 ? "nc_ix_score_b16" : "nc_ix_score_q8").buf(0, ixqo).buf(1, ixkwo)
+              .buf(2, ixk[y.aidx]).buf(3, ixsc).args(4, ix).buf(5, rtab).buf(6, ixs[y.aidx]);
+          e.groups(MTLSizeMake((maxn + 7) / 8, T, 1), MTLSizeMake(256, 1, 1));
+        }
         NcSel sl{T, cfg.topk, max_ctx};
         e.k(ix_radix ? "nc_ix_topk_radix" : "nc_ix_topk").buf(0, ixsc).buf(1, ixidx).buf(2, ixcnt).args(3, sl).buf(4, rtab);
         e.groups(MTLSizeMake(T, 1, 1), MTLSizeMake(1024, 1, 1));
@@ -590,7 +596,8 @@ struct Model {
   int moe_tg = 0;  // set per step: the rows of the leading sequences with <= kGroupRows rows each
   static constexpr int kGroupRows = 8;
   const int group_max = knob::i(KN::NC_GROUP_MAX);
-  const bool ix_radix = knob::on(KN::NC_IX_RADIX);  // the indexer top-k threshold by radix select (same keys)
+  const bool ix_radix = knob::on(KN::NC_IX_RADIX);
+  const bool ix_tile = knob::on(KN::NC_IX_TILE);  // the indexer scores tiled over 16 rows (same per-(row, key) code)  // the indexer top-k threshold by radix select (same keys)
   const int row_max = knob::i(KN::NC_ROW_MAX);  // 32-row tiles lost (B=32 418 -> 308)
   void experts_grouped(Enc& e, const Layer& y, int T) {
     const int K = cfg.K, Fe = cfg.Fe, Lat = cfg.Lat;
