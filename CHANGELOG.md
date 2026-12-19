@@ -55,15 +55,15 @@ Every speed figure below is served (ctxbench or quick64 through the server), exa
   ~2,860 tok/s, 16k ~3,063 -> ~3,860, 32k ~3,443 -> ~4,070; quick64 1 x 16k 100.1 -> 126.2 tok/s (+26%), 4 x 16k
   144.3 -> 182.3 (+26%), 16 and 64 agents level or better. The 256 GB Studio gets the row skipping and the copy drafts.
 - **Qwen4-35B-A3B, Mac:**
-  - GGUF experts on the native path prefill in larger tiles (same bits): +6-8% prefill on a 32 GB Mac mini M6.
+  - GGUF experts on the native path prefill in larger tiles (same bits): +7-10% prefill on a 32 GB Mac mini M6.
   - On NAX GPUs under 40 cores the Qwen4 MTP head drafts 1 token deep (`MTP_K` 1), and it is the default drafter for
-    1-4 agents on a 64 GB Mac mini M5 Pro and 1-2 agents on a 32 GB Mac mini M6: single-user prose decode +20% (M5 Pro)
-    and +30% (M6); 2 agents x 4k +13% (M5 Pro) and +15% (M6). Drafted replies can differ from 0.8.0 at near-ties only;
+    1-4 agents on a 64 GB Mac mini M5 Pro and 1-2 agents on a 32 GB Mac mini M6: single-user prose decode +23% (M5 Pro)
+    and +35% (M6); 2 agents x 4k +10% (M5 Pro) and +13% (M6). Drafted replies can differ from 0.8.0 at near-ties only;
     plain (`--draft none`) replies are unchanged.
   - Start sizing: a 32 GB Mac mini M6 now starts and serves 16 agents x 4k (0.8.0 could not start it;
     with bf16 KV 4-6 of them decode at a time and the rest queue); on a 64 GB M5 Pro a start without
     `--agent-context` keeps the DFlash2 drafter when it leaves one agent's context of KV: 64 agents x 4k 468-472 ->
-    731-738 tok/s.
+    713-750 tok/s.
 - **Qwen4-35B-A3B, DGX Spark:** the QSA indexer scores run on a rows x blocks grid (`QSA_SPLIT`, same bits): 16k decode
   +3-4.5% (NVFP4 fast) and +3% (FP8 exact).
 - Packaging: a computed completeness check of both release stagings (`tools/pkg_check.py`; it would have caught 0.8.0's
