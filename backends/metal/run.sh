@@ -724,6 +724,14 @@ q4_drafter() {
               skip+=("$c: memory guard (32 GB): KV would be ~$(gib1 $w32) GiB with it after the server's margin, below one agent's context (~$(gib1 $one) GiB at $AK_CTX tokens: $(q4_ctx_why))")
               continue
             fi
+          elif [[ $CHIP_CLASS == pro && -z ${o_actx:-} ]] && (( AK_WITH - 1.0 >= AK_NEED / RUNNING )); then
+            # The pro class without --agent-context (q4opt, 19 Dec; cmp-tfsp item 46): the start does not say how much
+            # of --context its agents hold, so the guard asks, as on the 32 GB class, for one agent's context of KV after
+            # the server's 1.5 GiB base margin. 64 agents x 4k at --context 16384 on a 64 GB M5 Pro: RadixArk 733.8 tok/s
+            # against 467.9 with no drafter, when the all-agents rule (24 GiB for 64 x 16,384 tokens, 12.4 with the drafter)
+            # had dropped it. A start that gives --agent-context keeps the all-agents rule below (64 x 8k, KV-bound: no
+            # drafter 138 against DFlash2 127 / 128 tok/s, gap-draft 12 Dec).
+            :
           elif (( AK_WITH < AK_NEED && AK_WITH < AK_WITHOUT )); then
             skip+=("$c: memory guard: KV would be ~$(gib1 $AK_WITH) GiB with it (~$(gib1 $AK_WITHOUT) without), below the $RUNNING agents' contexts (~$(gib1 $AK_NEED) GiB at $AK_CTX tokens each: $(q4_ctx_why))")
             continue

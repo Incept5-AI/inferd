@@ -70,6 +70,7 @@ run "neither on disk: the next measured (none at 64 agents)" "$DR none \(table: 
 run "neither on disk, 4 agents: the next measured (MTP head)" "$DR the checkpoint's MTP head \(table: .*\); skipped: q4-dflash-inco: .*; q4-dflash: " $ULTRA INFERD_MODELS=$T/empty -- --agents 4 $A
 run "not the pinned revisions: as not on disk" "$DR none .*skipped: q4-dflash-inco: .* is not on this Mac" $ULTRA INFERD_MODELS=$T/fake -- --agents 64 $A
 run "memory guard, 64 GB, 64 agents x 16k: no drafter" "$DR none .*skipped: q4-dflash: memory guard: KV would be" $PRO -- --agents 64 --context 16384 --agent-context 16384
+run "pro, 64 agents, no --agent-context (q4opt: one agent's context): RadixArk" "$DR q4-dflash [^ ]*RadixArk.*\(table: Apple M5 Pro \(pro\), 64 agents\)" $PRO -- --agents 64 --context 16384
 # q4opt (19 Dec): the 32 GB guard asks for one agent's context (gap-draft 3's 4 x 16k: DFlash2 38 vs none 40, a near tie;
 # 8 x 4k at --context 16384: Inco 160 / 163 vs none 116), and refuses where the drafter leaves no room for it
 run "memory guard, 32gb, 4 agents x 16k: one agent's context fits, so the drafter" "$DR q4-dflash-inco .*\(table: Apple M6 \(32gb\), 4 agents\)" $SMALL -- --agents 4 --context 32768
