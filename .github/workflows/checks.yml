@@ -54,5 +54,8 @@ jobs:
           ./build/fp8pc_check 2>&1 | head -3 || true  # usage line: the binary links and starts
       - name: Shared front-end files are identical on both platforms
         run: cmp backends/metal/frontend/structured.py backends/cuda/engine/frontend/structured.py
+      - name: Generated Spark NemoChonk tools match the Mac sources (nc_port.py)
+        working-directory: backends
+        run: python3 cuda/engine/tools/nc_port.py --check
       - name: Python byte-compiles
         run: python3 -m compileall -q backends/cuda/engine/frontend backends/cuda/tools
