@@ -129,6 +129,10 @@ struct Model {
   // batched decode / verify rows' experts on k_xmma once a step carries >= this many pairs (160 = 16 decoders): a reorder
   // (formal D10 with every decode row forced onto it, 18 Dec); one-row decode and verify (10-40 pairs) stay bit-identical.
   // Rows lose batch invariance once >= 16 decode together (D16). 0 = the grouped GEMV for every decode row
+  // NC_SCAN (lane ncopt, 19 Dec): the staged, row-split GDP scan (k_gdp_scan2: same bits) for steps of >= NC_SCAN_MIN rows
+  const bool scan2 = getenv("NC_SCAN") && atoi(getenv("NC_SCAN"));
+  const int scan2_min = getenv("NC_SCAN_MIN") ? atoi(getenv("NC_SCAN_MIN")) : 1;
+  const int scan2_rs = getenv("NC_SCAN_RS") ? atoi(getenv("NC_SCAN_RS")) : 4;
   const int moe_mma_decode_min = getenv("NC_MOE_MMA_DECODE_MIN") ? atoi(getenv("NC_MOE_MMA_DECODE_MIN")) : 160;
 
   Model(const std::string& dir, const JVal& params, int max_tokens, int n_slots, int max_ctx, int max_out,

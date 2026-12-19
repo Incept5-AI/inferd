@@ -264,6 +264,76 @@ __global__ void __launch_bounds__(256) k_gdp_scan(const float* CV, const float* 
 #pragma unroll
   for (int j = 0; j < 32; j++) stp[j] = S[j];
 }
+// ---- GDP scan, staged (NC_SCAN=1, lane ncopt 19 Dec): the same per-row arithmetic as k_gdp_scan (rows are independent:
+// row i's state, dots and updates never read another row), so the outputs, states and tapes are bit-identical. Two
+// changes: the 64 state rows are split over RS blocks (grid (H, S, RS)), so one prefill runs 24 x RS chains instead of
+// 24; and each block stages TS tokens' k / q / v / beta / decay in shared memory (one cooperative load per TS tokens)
+// instead of a dependent global load per delta step. k / q quarters are padded to 33 floats (no bank conflicts).
+template <int TS, int RS>
+__global__ void __launch_bounds__(256 / RS) k_gdp_scan2(const float* CV, const float* Q, const float* Kn, const float* B,
+                                                        const float* G, float* state, float* O, GdpA a, const int4* sq, float* tape) {
+  constexpr int R = 64 / RS, NT = 256 / RS, NHM = 4, PQ = 132;  // rows a block, threads a block, NH <= 4, padded 128
+  __shared__ float sk[TS * NHM * PQ], sqv[TS * PQ], sv[TS * NHM * R], sb[TS * NHM], sd[TS];
+  const int h = blockIdx.x, il = threadIdx.x / 4, c = threadIdx.x % 4, H = a.H, NH = a.NH, dk = 128, dv = 64;
+  const int i = blockIdx.z * R + il;
+  const int C = H * dk + H * NH * dk + H * NH * dv;
+  const int4 q = sq[blockIdx.y];
+  float* stp = state + (((size_t)q.z * H + h) * dv + i) * dk + c * 32;
+  float S[32];
+#pragma unroll
+  for (int j = 0; j < 32; j++) S[j] = stp[j];
+  for (int t0 = q.x; t0 < q.x + q.y; t0 += TS) {
+    const int n = min(TS, q.x + q.y - t0);
+    __syncthreads();
+    for (int e = threadIdx.x; e < n * NH * dk; e += NT) {
+      const int tt = e / (NH * dk), u = (e / dk) % NH, col = e % dk;
+      sk[(tt * NHM + u) * PQ + (col >> 5) * 33 + (col & 31)] = Kn[(((size_t)(t0 + tt) * H + h) * NH + u) * dk + col];
+    }
+    for (int e = threadIdx.x; e < n * dk; e += NT) {
+      const int tt = e / dk, col = e % dk;
+      sqv[tt * PQ + (col >> 5) * 33 + (col & 31)] = Q[((size_t)(t0 + tt) * H + h) * dk + col];
+    }
+    for (int e = threadIdx.x; e < n * NH * R; e += NT) {
+      const int tt = e / (NH * R), u = (e / R) % NH, r = e % R;
+      sv[(tt * NHM + u) * R + r] = CV[(size_t)(t0 + tt) * C + H * dk + H * NH * dk + (h * NH + u) * dv + blockIdx.z * R + r];
+    }
+    for (int e = threadIdx.x; e < n * NH; e += NT) sb[(e / NH) * NHM + e % NH] = B[((size_t)(t0 + e / NH) * H + h) * NH + e % NH];
+    for (int e = threadIdx.x; e < n; e += NT) sd[e] = expf(G[(size_t)(t0 + e) * H + h]);
+    __syncthreads();
+    for (int tt = 0; tt < n; tt++) {
+      const int t = t0 + tt;
+      const float decay = sd[tt];
+#pragma unroll
+      for (int j = 0; j < 32; j++) S[j] *= decay;
+      for (int u = 0; u < NH; u++) {
+        const float* k = sk + (tt * NHM + u) * PQ + c * 33;
+        float kv = 0;
+#pragma unroll
+        for (int j = 0; j < 32; j++) kv = fmaf(S[j], k[j], kv);
+        kv += __shfl_xor_sync(0xffffffffu, kv, 1);
+        kv += __shfl_xor_sync(0xffffffffu, kv, 2);
+        const float v = sv[(tt * NHM + u) * R + il];
+        const float delta = (v - kv) * sb[tt * NHM + u];
+#pragma unroll
+        for (int j = 0; j < 32; j++) S[j] = fmaf(delta, k[j], S[j]);
+      }
+      const float* qp = sqv + tt * PQ + c * 33;
+      float o = 0;
+#pragma unroll
+      for (int j = 0; j < 32; j++) o = fmaf(S[j], qp[j], o);
+      o += __shfl_xor_sync(0xffffffffu, o, 1);
+      o += __shfl_xor_sync(0xffffffffu, o, 2);
+      if (c == 0) O[((size_t)t * H + h) * dv + i] = o;
+      if (a.tape) {
+        float* tp = tape + ((((size_t)t * H + h) * dv + i) * dk + c * 32);
+#pragma unroll
+        for (int j = 0; j < 32; j++) tp[j] = S[j];
+      }
+    }
+  }
+#pragma unroll
+  for (int j = 0; j < 32; j++) stp[j] = S[j];
+}
 // ---- GDP output: rmsnorm_per_head(o * silu(z)) * w; grid (T, H) x 64
 __global__ void k_gdp_out(const float* O, const bf16* P, const bf16* w, bf16* Y, GdpA a) {
   __shared__ float red[2];
@@ -1367,7 +1437,14 @@ void Model::gdp(const Layer& y, int T, int Sq) {
   GdpA a{T, H, cfg.dk, cfg.dv, cfg.NH, N, C, C + H * cfg.dv, C + H * cfg.dv + H * cfg.NH, 1.f / std::sqrt((float)cfg.dk), cfg.eps,
          tape_on ? 1 : 0};
   k_gdp_prep<<<dim3(T, H), 128, 0, st>>>(CV, P, y.alog, y.dtb, Qn, Kn, Bt, G, a);
-  k_gdp_scan<<<dim3(H, Sq), 256, 0, st>>>(CV, Qn, Kn, Bt, G, sst[y.gidx], O, a, (const int4*)stab, tape_on ? tapes[y.gidx] : nullptr);
+  // NC_SCAN (lane ncopt, 19 Dec): 1 = k_gdp_scan2 (bit-identical) for steps of >= scan2_min rows, 0 = k_gdp_scan
+  if (scan2 && T >= scan2_min && cfg.NH <= 4) {
+    if (scan2_rs == 4) k_gdp_scan2<8, 4><<<dim3(H, Sq, 4), 64, 0, st>>>(CV, Qn, Kn, Bt, G, sst[y.gidx], O, a, (const int4*)stab, tape_on ? tapes[y.gidx] : nullptr);
+    else if (scan2_rs == 2) k_gdp_scan2<8, 2><<<dim3(H, Sq, 2), 128, 0, st>>>(CV, Qn, Kn, Bt, G, sst[y.gidx], O, a, (const int4*)stab, tape_on ? tapes[y.gidx] : nullptr);
+    else if (scan2_rs == 8) k_gdp_scan2<8, 8><<<dim3(H, Sq, 8), 32, 0, st>>>(CV, Qn, Kn, Bt, G, sst[y.gidx], O, a, (const int4*)stab, tape_on ? tapes[y.gidx] : nullptr);
+    else k_gdp_scan2<8, 1><<<dim3(H, Sq, 1), 256, 0, st>>>(CV, Qn, Kn, Bt, G, sst[y.gidx], O, a, (const int4*)stab, tape_on ? tapes[y.gidx] : nullptr);
+  } else
+    k_gdp_scan<<<dim3(H, Sq), 256, 0, st>>>(CV, Qn, Kn, Bt, G, sst[y.gidx], O, a, (const int4*)stab, tape_on ? tapes[y.gidx] : nullptr);
   k_gdp_out<<<dim3(T, H), 64, 0, st>>>(O, P, y.onorm, go, a);
   kcheck("gdp");
   lin(go, y.Wo, u0, T, cfg.D, H * cfg.dv, false, -1, &y.qWo);

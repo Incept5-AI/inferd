@@ -525,8 +525,17 @@ struct Model {
             tape_on ? 1 : 0, cfg.glo};
     e.k("nc_gdp_prep").buf(0, CV).buf(1, P).buf(2, y.alog).buf(3, y.dtb).buf(4, Qn).buf(5, Kn).buf(6, Bt).buf(7, G).args(8, a);
     e.groups(MTLSizeMake(T, H, 1), MTLSizeMake(128, 1, 1));
-    e.k("nc_gdp_scan").buf(0, CV).buf(1, Qn).buf(2, Kn).buf(3, Bt).buf(4, G).buf(5, sst[y.gidx]).buf(6, O).args(7, a).buf(8, stab).buf(9, tape_on ? tapes[y.gidx] : dummy);
-    e.groups(MTLSizeMake(H, S, 1), MTLSizeMake(256, 1, 1));
+    // NC_SCAN (lane ncopt, 19 Dec): nc_gdp_scan2 (bit-identical: staged tokens, rows split over NC_SCAN_RS groups) for
+    // steps of >= NC_SCAN_MIN rows
+    static const int scan2 = knob::i(KN::NC_SCAN), scan2_min = knob::i(KN::NC_SCAN_MIN), scan2_rs = knob::i(KN::NC_SCAN_RS);
+    if (scan2 && T >= scan2_min && cfg.NH <= 4) {
+      const int rs = scan2_rs == 2 || scan2_rs == 4 || scan2_rs == 8 ? scan2_rs : 1;
+      e.k(rs == 8 ? "nc_gdp_scan2_8" : rs == 4 ? "nc_gdp_scan2_4" : rs == 2 ? "nc_gdp_scan2_2" : "nc_gdp_scan2_1").buf(0, CV).buf(1, Qn).buf(2, Kn).buf(3, Bt).buf(4, G).buf(5, sst[y.gidx]).buf(6, O).args(7, a).buf(8, stab).buf(9, tape_on ? tapes[y.gidx] : dummy);
+      e.groups(MTLSizeMake(H, S, rs), MTLSizeMake(256 / rs, 1, 1));
+    } else {
+      e.k("nc_gdp_scan").buf(0, CV).buf(1, Qn).buf(2, Kn).buf(3, Bt).buf(4, G).buf(5, sst[y.gidx]).buf(6, O).args(7, a).buf(8, stab).buf(9, tape_on ? tapes[y.gidx] : dummy);
+      e.groups(MTLSizeMake(H, S, 1), MTLSizeMake(256, 1, 1));
+    }
     e.k("nc_gdp_out").buf(0, O).buf(1, P).buf(2, y.onorm).buf(3, go).args(4, a);
     e.groups(MTLSizeMake(T, H, 1), MTLSizeMake(cfg.dv, 1, 1));
     lin(e, go, y.Wo, u0, T, cfg.D, H * cfg.dv, false, 0, &y.qWo);

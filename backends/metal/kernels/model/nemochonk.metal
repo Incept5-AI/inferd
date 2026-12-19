@@ -216,6 +216,77 @@ kernel void nc_gdp_scan(device const float* CV [[buffer(0)]], device const float
   for (int j = 0; j < 32; j++) st[j] = S[j];
 }
 
+// ---- GDP scan, staged (NC_SCAN=1, lane ncopt 19 Dec): nc_gdp_scan's per-row arithmetic unchanged (rows are
+// independent), so outputs, states and tapes are bit-identical; the 64 state rows split over RS threadgroups (grid
+// (H, S, RS)) and TS tokens' k / q / v / beta / decay staged in threadgroup memory per cooperative load. k / q quarters
+// padded to 33 floats.
+template <int TS, int RS>
+kernel void nc_gdp_scan2(device const float* CV [[buffer(0)]], device const float* Q [[buffer(1)]],
+                         device const float* Kn [[buffer(2)]], device const float* B [[buffer(3)]],
+                         device const float* G [[buffer(4)]], device float* state [[buffer(5)]],
+                         device float* O [[buffer(6)]], constant NcGdp& a [[buffer(7)]], device const int4* sq [[buffer(8)]],
+                         device float* tape [[buffer(9)]],
+                         uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+  constexpr int R = 64 / RS, NT = 256 / RS, NHM = 4, PQ = 132;
+  threadgroup float sk[TS * NHM * PQ], sqv[TS * PQ], sv[TS * NHM * R], sb[TS * NHM], sd[TS];
+  const int h = tg.x, il = tid / 4, c = tid % 4, H = a.H, NH = a.NH, dk = 128, dv = 64;
+  const int i = tg.z * R + il;
+  const int C = H * dk + H * NH * dk + H * NH * dv;
+  const int4 q = sq[tg.y];
+  device float* st = state + (((size_t)q.z * H + h) * dv + i) * dk + c * 32;
+  float S[32];
+  for (int j = 0; j < 32; j++) S[j] = st[j];
+  for (int t0 = q.x; t0 < q.x + q.y; t0 += TS) {
+    const int n = min(TS, q.x + q.y - t0);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int e = tid; e < n * NH * dk; e += NT) {
+      const int tt = e / (NH * dk), u = (e / dk) % NH, col = e % dk;
+      sk[(tt * NHM + u) * PQ + (col >> 5) * 33 + (col & 31)] = Kn[(((size_t)(t0 + tt) * H + h) * NH + u) * dk + col];
+    }
+    for (int e = tid; e < n * dk; e += NT) {
+      const int tt = e / dk, col = e % dk;
+      sqv[tt * PQ + (col >> 5) * 33 + (col & 31)] = Q[((size_t)(t0 + tt) * H + h) * dk + col];
+    }
+    for (int e = tid; e < n * NH * R; e += NT) {
+      const int tt = e / (NH * R), u = (e / R) % NH, r = e % R;
+      sv[(tt * NHM + u) * R + r] = CV[(size_t)(t0 + tt) * C + H * dk + H * NH * dk + (h * NH + u) * dv + tg.z * R + r];
+    }
+    for (int e = tid; e < n * NH; e += NT) sb[(e / NH) * NHM + e % NH] = B[((size_t)(t0 + e / NH) * H + h) * NH + e % NH];
+    for (int e = tid; e < n; e += NT) sd[e] = precise::exp(G[(size_t)(t0 + e) * H + h]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int tt = 0; tt < n; tt++) {
+      const int t = t0 + tt;
+      const float decay = sd[tt];
+      for (int j = 0; j < 32; j++) S[j] *= decay;
+      for (int u = 0; u < NH; u++) {
+        threadgroup const float* k = sk + (tt * NHM + u) * PQ + c * 33;
+        float kv = 0;
+        for (int j = 0; j < 32; j++) kv = fma(S[j], k[j], kv);
+        kv += simd_shuffle_xor(kv, 1);
+        kv += simd_shuffle_xor(kv, 2);
+        const float v = sv[(tt * NHM + u) * R + il];
+        const float delta = (v - kv) * sb[tt * NHM + u];
+        for (int j = 0; j < 32; j++) S[j] = fma(delta, k[j], S[j]);
+      }
+      threadgroup const float* qp = sqv + tt * PQ + c * 33;
+      float o = 0;
+      for (int j = 0; j < 32; j++) o = fma(S[j], qp[j], o);
+      o += simd_shuffle_xor(o, 1);
+      o += simd_shuffle_xor(o, 2);
+      if (c == 0) O[((size_t)t * H + h) * dv + i] = o;
+      if (a.tape) {
+        device float* tp = tape + ((((size_t)t * H + h) * dv + i) * dk + c * 32);
+        for (int j = 0; j < 32; j++) tp[j] = S[j];
+      }
+    }
+  }
+  for (int j = 0; j < 32; j++) st[j] = S[j];
+}
+#define NC_SCAN2(RS) template [[host_name("nc_gdp_scan2_" #RS)]] kernel void nc_gdp_scan2<8, RS>(device const float*, \
+  device const float*, device const float*, device const float*, device const float*, device float*, device float*, \
+  constant NcGdp&, device const int4*, device float*, uint3, uint);
+NC_SCAN2(1) NC_SCAN2(2) NC_SCAN2(4) NC_SCAN2(8)
+
 // ---- GDP output: y = rmsnorm_per_head(o * silu(z)) * w (Mamba2 gated norm, norm after gate). grid (T, H), 64 threads
 kernel void nc_gdp_out(device const float* O [[buffer(0)]], device const bfloat* P [[buffer(1)]],
                        device const bfloat* w [[buffer(2)]], device bfloat* Y [[buffer(3)]], constant NcGdp& a [[buffer(4)]],
