@@ -292,5 +292,41 @@ class Audio(unittest.TestCase):
         self.assertFalse(vision.has_audio([{"role": "user", "content": "hi"}]))
 
 
+
+class GlimmerIJ(unittest.TestCase):
+    """Muse Glimmer 1.5 (vision_config.use_ij_pos_encoding): the patch embedder gets (t, w, h) so its own 1.0 swap
+    yields the row-major order; 1.0 configs and mlx_vlm builds that read the flag themselves are left alone."""
+
+    def _model(self, native=False):
+        seen = []
+
+        class PE:
+            def _position_embeddings(self, grid):
+                seen.append([tuple(g) for g in grid])
+                return "pos"
+        pe = PE()
+        if native:
+            pe.use_ij_pos_encoding = False
+        return type("M", (), {"vision_tower": type("V", (), {"patch_embedder": pe})()})(), pe, seen
+
+    def test_swapped_for_15(self):
+        m, pe, seen = self._model()
+        self.assertTrue(vision.glimmer_ij(m, {"use_ij_pos_encoding": True}))
+        self.assertEqual(pe._position_embeddings([[1, 20, 140], (1, 48, 48)]), "pos")
+        self.assertEqual(seen, [[(1, 140, 20), (1, 48, 48)]])
+
+    def test_untouched_for_10(self):
+        m, pe, seen = self._model()
+        self.assertFalse(vision.glimmer_ij(m, {}))
+        pe._position_embeddings([[1, 20, 140]])
+        self.assertEqual(seen, [[(1, 20, 140)]])
+
+    def test_native_flag_used(self):
+        m, pe, seen = self._model(native=True)
+        self.assertTrue(vision.glimmer_ij(m, {"use_ij_pos_encoding": True}))
+        self.assertTrue(pe.use_ij_pos_encoding)
+        pe._position_embeddings([[1, 20, 140]])
+        self.assertEqual(seen, [[(1, 20, 140)]])  # not swapped twice
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
