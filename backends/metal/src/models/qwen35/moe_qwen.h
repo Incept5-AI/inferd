@@ -50,7 +50,7 @@ inline void Qwen35::gqmm(Enc& e, const BufRef& A, const MoeW& W, const BufRef& C
   if (W.gt) {  // GGUF_NATIVE: kernels/moe/moe_gg.metal gg_gqmm (any GPU: fp32 simdgroup matrices)
     if (W.N % 32 || W.K % 64) { fprintf(stderr, "GGUF_NATIVE: gathered GEMM needs N %% 32 == 0 and K %% 64 == 0\n"); exit(1); }
     struct { int R, N, K, E, rb; } a{R, W.N, W.K, W.E, (int)W.rb};
-    char nm[24];
+    char nm[40];
     static const int nax_mode = knob::i(KN::GGUF_NATIVE_NAX);
     if (!gg_tiles.buf) { fprintf(stderr, "GGUF_NATIVE: no tile list (the knob was off when the model was built)\n"); exit(1); }
     const bool nax = g.nax && nax_mode && W.N % 64 == 0 && W.K % 128 == 0;
@@ -62,7 +62,8 @@ inline void Qwen35::gqmm(Enc& e, const BufRef& A, const MoeW& W, const BufRef& C
     if (nax) {  // kernels/moe/moe_gg_nax.metal: TM x 64 tiles on matmul2d (GGUF_NAX_TILE 1: TM x 128 on 8 simdgroups)
       static const int wide_k = knob::i(KN::GGUF_NAX_TILE);
       const bool wide = wide_k == 1 && W.N % 128 == 0 && W.K % 64 == 0;
-      snprintf(nm, sizeof nm, "gg_gqmm_nax_%u_m%d%s", W.gt, tm, wide ? "_n128" : "");
+      static const bool reg = knob::on(KN::GGUF_NAX_REG);  // q4opt: register-resident epilogue indices (same bits)
+      snprintf(nm, sizeof nm, "gg_gqmm_nax_%u_m%d%s%s", W.gt, tm, wide ? "_n128" : "", reg ? "_r" : "");
       e.k(nm).buf(0, A).buf(1, W.wq).buf(4, gg_tiles).buf(5, C).args(6, a);
       if (W.nvs.buf) e.buf(2, W.nvs);  // NVFP4 type 101: the weight_scale_2 table
       e.groups(S3(W.N / (wide ? 128 : 64), (R + tm - 1) / tm + std::min(W.E, R)), S3(wide ? 256 : 128));

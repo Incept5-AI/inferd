@@ -29,7 +29,7 @@ using DT2 = dextents<int32_t, 2>;
 #include "gguf_dec.h"
 
 struct GgGqmmArgs { int R, N, K, E, rb; };
-template <int ET, int TM, int TN = 64, int BK = 128, int NSG = 4>
+template <int ET, int TM, int TN = 64, int BK = 128, int NSG = 4, bool GG_NAX_REG = false>
 kernel void gg_gqmm_nax(device const bfloat* A [[buffer(0)]], device const uchar* W [[buffer(1)]],
                         device const float* S [[buffer(2)]], device const int4* tiles [[buffer(4)]], device bfloat* C [[buffer(5)]],
                         constant GgGqmmArgs& p [[buffer(6)]], uint2 tg [[threadgroup_position_in_grid]],
@@ -53,8 +53,14 @@ kernel void gg_gqmm_nax(device const bfloat* A [[buffer(0)]], device const uchar
   auto part = op.template get_destination_cooperative_tensor<AT, WT, float>();
   auto acc = op.template get_destination_cooperative_tensor<AT, WT, float>();
   const int cap = acc.get_capacity();
-  short nn[128], mm[128];
-  for (uint16_t i = 0; i < cap; ++i) {
+  // GG_NAX_REG (q4opt, 19 Dec; same arithmetic, same bits): the epilogue's index lists as fixed-size arrays over the
+  // destination's own capacity (TM x TN / threads) with unrolled loops, so they can live in registers; the 128-entry
+  // arrays with runtime-bounded loops (copied from the prefill kernel) put them in stack memory, which q4-kern found
+  // in the NX decode kernel (K4).
+  constexpr int CAPM = TM * TN / (32 * NSG);
+  short nn[GG_NAX_REG ? CAPM : 128], mm[GG_NAX_REG ? CAPM : 128];
+  if (GG_NAX_REG && cap != CAPM) return;  // never: matmul2d's destination holds TM x TN over the threadgroup
+  for (uint16_t i = 0; i < (GG_NAX_REG ? CAPM : cap); ++i) {
     acc[i] = 0;
     auto ix = acc.get_multidimensional_index(i);
     nn[i] = (short)min((int)ix[0], TN - 1);
@@ -100,7 +106,16 @@ kernel void gg_gqmm_nax(device const bfloat* A [[buffer(0)]], device const uchar
       auto mA = tA.slice(r * RL, 0);
       auto mW = tW.slice(r * RL, 0);
       op.run(mA, mW, part);
-      if (HB)
+      if (GG_NAX_REG) {
+        if (HB) {
+#pragma unroll
+          for (int i = 0; i < CAPM; ++i)
+            acc[i] = fma(-Sb[nn[i] * NR + r], Xs[mm[i] * NR + r], fma(Sa[nn[i] * NR + r], part[i], acc[i]));
+        } else {
+#pragma unroll
+          for (int i = 0; i < CAPM; ++i) acc[i] = fma(Sa[nn[i] * NR + r], part[i], acc[i]);
+        }
+      } else if (HB)
         for (uint16_t i = 0; i < cap; ++i)
           acc[i] = fma(-Sb[nn[i] * NR + r], Xs[mm[i] * NR + r], fma(Sa[nn[i] * NR + r], part[i], acc[i]));
       else
@@ -120,7 +135,14 @@ kernel void gg_gqmm_nax(device const bfloat* A [[buffer(0)]], device const uchar
 #define GG_GQMM_NAXW(ET, TM) template [[host_name("gg_gqmm_nax_" #ET "_m" #TM "_n128")]] kernel void \
     gg_gqmm_nax<ET, TM, 128, 64, 8>(device const bfloat*, device const uchar*, device const float*, device const int4*, device bfloat*, \
     constant GgGqmmArgs&, uint2, uint);
-#define GG_GQMM_NAX(ET) GG_GQMM_NAX1(ET, 16) GG_GQMM_NAX1(ET, 32) GG_GQMM_NAX1(ET, 64) GG_GQMM_NAXW(ET, 32) GG_GQMM_NAXW(ET, 64)
+// GGUF_NAX_REG (q4opt): the same kernels with register-resident epilogue indices, host names suffixed _r
+#define GG_GQMM_NAX1R(ET, TM) template [[host_name("gg_gqmm_nax_" #ET "_m" #TM "_r")]] kernel void gg_gqmm_nax<ET, TM, 64, 128, 4, true>( \
+    device const bfloat*, device const uchar*, device const float*, device const int4*, device bfloat*, constant GgGqmmArgs&, uint2, uint);
+#define GG_GQMM_NAXWR(ET, TM) template [[host_name("gg_gqmm_nax_" #ET "_m" #TM "_n128_r")]] kernel void \
+    gg_gqmm_nax<ET, TM, 128, 64, 8, true>(device const bfloat*, device const uchar*, device const float*, device const int4*, device bfloat*, \
+    constant GgGqmmArgs&, uint2, uint);
+#define GG_GQMM_NAX(ET) GG_GQMM_NAX1(ET, 16) GG_GQMM_NAX1(ET, 32) GG_GQMM_NAX1(ET, 64) GG_GQMM_NAXW(ET, 32) GG_GQMM_NAXW(ET, 64) \
+    GG_GQMM_NAX1R(ET, 16) GG_GQMM_NAX1R(ET, 32) GG_GQMM_NAX1R(ET, 64) GG_GQMM_NAXWR(ET, 32) GG_GQMM_NAXWR(ET, 64)
 GG_GQMM_NAX(8)
 GG_GQMM_NAX(12)
 GG_GQMM_NAX(13)
