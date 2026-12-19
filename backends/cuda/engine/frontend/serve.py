@@ -1303,6 +1303,7 @@ def check_chat(b):
         v_type(b, k, bool, "true or false")
     v_effort_fields(b)
     v_tools(b)
+    v_type(b, "parallel_tool_calls", bool, "true or false")
     try:
         stops = parse_stop(b.get("stop"))
     except ValueError as e:
@@ -1874,7 +1875,10 @@ async def complete(body):
                 "prompt_tokens_details": {"cached_tokens": ev["cached"]}}
 
     finish_map = {"stop": "stop", "length": "length"}
-    tools = body.get("tools")
+    # 0.8.1, as the Mac front end: tool_choice "none" leaves tool markup as text (no tool_calls), and
+    # parallel_tool_calls false keeps the first call only. (required / a named function are still not enforced here.)
+    tools = body.get("tools") if body.get("tool_choice") != "none" else None
+    one_call = body.get("parallel_tool_calls") is False
 
     def tool_hold(state, c):
         """With tools: stream content up to a <tool_call>, hold everything from there for the final delta."""
@@ -1948,6 +1952,7 @@ async def complete(body):
                         yield chunk({"content": state["pend"]})
                     if state["tool"] is not None:  # tool calls go out whole, as one final delta
                         _, calls = parse_tool_calls(state["tool"], tools)
+                        calls = calls[:1] if one_call else calls
                         if calls:
                             yield chunk({"tool_calls": [dict(c, index=n) for n, c in enumerate(calls)]})
                             finish = "tool_calls" if finish == "stop" else finish
@@ -2006,6 +2011,7 @@ async def complete(body):
     calls = []
     if tools:
         text, calls = parse_tool_calls(text, tools)
+        calls = calls[:1] if one_call else calls
     msg = {"role": "assistant", "content": text}
     if calls:
         msg["tool_calls"] = calls
