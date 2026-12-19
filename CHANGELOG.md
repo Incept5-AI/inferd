@@ -60,8 +60,6 @@ Every speed figure below is served (ctxbench or quick64 through the server), exa
     1-4 agents on a 64 GB Mac mini M5 Pro and 1-2 agents on a 32 GB Mac mini M6: single-user prose decode +20% (M5 Pro)
     and +30% (M6); 2 agents x 4k +13% (M5 Pro) and +15% (M6). Drafted replies can differ from 0.8.0 at near-ties only;
     plain (`--draft none`) replies are unchanged.
-  - The MTP head's rollback tapes are sized for the verify rows a step can carry (`MTP_TAPES`, same bits): 1.8 GiB
-    more KV at 4 agents on the M5 Pro.
   - Start sizing: a 32 GB Mac mini M6 now starts 16 agents x 4k (0.8.0 could not); on a 64 GB M5 Pro a start without
     `--agent-context` keeps the DFlash2 drafter when it leaves one agent's context of KV: 64 agents x 4k 468-472 ->
     731-738 tok/s.
