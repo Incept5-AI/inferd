@@ -265,6 +265,10 @@ class DsModel {
  private:
   void cone_release(int slot);
   int cone_compact(const StepHost& h, const std::vector<int>& kc, const std::vector<int>& nt, float* mixF);
+  // DS_CONE_SHRINK (dsopt, 19 Dec; the Mac engine's rule): before decoder layer l of a cone step, keep each sequence's
+  // last WIN + (NL - 1 - l) x (WIN - 1) rows (the rows whose inputs are exact at l). hlrows: the logit rows after the cone.
+  int cone_shrink(int l, float* mixF);
+  std::vector<int> hlrows;
   void attn_compress(int l);
   void topk_check(int l, int r0, int nr, int ld);  // DS_TOPK_CHECK, one tile of rows
   // step tables
