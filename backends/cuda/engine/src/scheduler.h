@@ -972,7 +972,11 @@ class Scheduler {
         for (int p = L; p < (int)r->img_idx.size() && !missing; p++) missing = r->img_idx[p] == -2;
         if (missing) {
           sink.done(r->id, "error: embeds needed (cached prefix " + std::to_string(L) + ")", P, 0, 0);
-          waiting.pop_front();
+          // erase THIS request (wit), not the front: since PREFIX_WAIT (d824db9, 0.8.0) admit walks `waiting` with an
+          // iterator, and pop_front() here left wit dangling whenever the refused request was the front one, so the
+          // next ++/erase on it was a use-after-free: q4_inferd SIGSEGV'd silently on a repeated image request whose
+          // rows the engine no longer held (a production DGX Spark, 19 Dec, 0.8.1-rc.2; reproduced, exit 139).
+          wit = waiting.erase(wit);
           continue;
         }
       }
