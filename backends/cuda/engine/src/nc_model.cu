@@ -703,24 +703,40 @@ __global__ void __launch_bounds__(128) k_xmma(const uint8_t* __restrict__ W, con
   for (int u = 0; u < MT; u++) for (int j = 0; j < 4; j++) for (int q = 0; q < 4; q++) c[u][j][q] = 0;
   const uint8_t* wbase = W + ((size_t)e * N + n0) * (K / 2);
   const uint8_t* sbase = Sc + ((size_t)e * N + n0) * (K / 32);
+  // the next K slice's weights, scale and activations are loaded into registers while this slice's mma runs (lane ncopt,
+  // 19 Dec: the same values and arithmetic, only the load schedule changes)
+  constexpr int NA = (64 * MT + 127) / 128;
+  auto lda = [&](int k0, uint4* av) {
+#pragma unroll
+    for (int u = 0; u < NA; u++) {
+      const int i = tid + u * 128;
+      av[u] = make_uint4(0, 0, 0, 0);
+      if (i < 64 * MT) { const int r = i >> 2, q = i & 3; if (rows[r] >= 0) av[u] = *(const uint4*)(x + (size_t)(rows[r] / xdiv) * ldx + k0 + q * 8); }
+    }
+  };
+  uint4 av[NA], wv = *(const uint4*)(wbase + (size_t)tid * (K / 2));
+  float sc = e8m0(sbase[(size_t)tid * (K / 32)]);
+  lda(0, av);
   for (int k0 = 0; k0 < K; k0 += KB) {
-    // A: 16 rows x 32 bf16 (zero rows past m): 16 x 4 uint4, threads 0..63
-    for (int i = tid; i < 64 * MT; i += 128) {
-      const int r = i >> 2, q = i & 3;
-      uint4 v = make_uint4(0, 0, 0, 0);
-      if (rows[r] >= 0) v = *(const uint4*)(x + (size_t)(rows[r] / xdiv) * ldx + k0 + q * 8);
-      *(uint4*)&As[r][q * 8] = v;
+    // A: 16 x MT rows x 32 bf16 (zero rows past m)
+#pragma unroll
+    for (int u = 0; u < NA; u++) {
+      const int i = tid + u * 128;
+      if (i < 64 * MT) *(uint4*)&As[i >> 2][(i & 3) * 8] = av[u];
     }
     // B: 128 outputs x 32 k: thread tid dequantises output row tid (16 packed bytes + one E8M0 scale)
     {
-      const uint4 wv = *(const uint4*)(wbase + (size_t)tid * (K / 2) + k0 / 2);
-      const float sc = e8m0(sbase[(size_t)tid * (K / 32) + k0 / 32]);
       const uint8_t* wb = (const uint8_t*)&wv;
       __align__(16) bf16 tmp[32];
 #pragma unroll
       for (int b = 0; b < 16; b++) { tmp[2 * b] = f2b(lut[wb[b] & 15] * sc); tmp[2 * b + 1] = f2b(lut[wb[b] >> 4] * sc); }
 #pragma unroll
       for (int q = 0; q < 4; q++) *(uint4*)&Bs[tid][q * 8] = *(const uint4*)&tmp[q * 8];
+    }
+    if (k0 + KB < K) {
+      wv = *(const uint4*)(wbase + (size_t)tid * (K / 2) + (k0 + KB) / 2);
+      sc = e8m0(sbase[(size_t)tid * (K / 32) + (k0 + KB) / 32]);
+      lda(k0 + KB, av);
     }
     __syncthreads();
 #pragma unroll
