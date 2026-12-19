@@ -943,6 +943,11 @@ elif [[ ${1:-} == start ]]; then
              if [[ ${o_draft:-} != none ]] && grep -q '"language_model.mtp.0.attn_norm.weight"' $MODEL/model.safetensors.index.json 2>/dev/null; then
                export DS_DSPARK=${DS_DSPARK:-4} DS_DSPARK_SEQS=${DS_DSPARK_SEQS:-8}
                SIZING="$SIZING, DSpark drafts (DS_DSPARK=$DS_DSPARK for up to $DS_DSPARK_SEQS requests)"
+               # dsopt (19 Dec): context-copy drafts beside DSpark (7 deep, taken when the request's copy acceptance beats
+               # DSpark's at its depth; no hybrid rounds): quick64 1 / 4 x 16k +27% / +26% with hybrid, single-user fresh
+               # text within noise without it (results/opt-2026-12-19/dsopt). Drafts are verified: replies unchanged.
+               export DS_COPY_DRAFT=${DS_COPY_DRAFT:-7} DS_COPY_POLICY=${DS_COPY_POLICY:-1}
+               SIZING="$SIZING, copy drafts (DS_COPY_DRAFT=$DS_COPY_DRAFT)"
              fi
              # dsopt (19 Dec): on a 512 GB Mac the checkpoint's 4-bit Engram tables (2 x 57 GiB) are read into host memory
              # at load (+~17 s): every prompt chunk's rows come from memory instead of ~0.24 ms a row of SSD reads (same rows,
