@@ -56,9 +56,10 @@ Every speed figure below is served (ctxbench or quick64 through the server), exa
   144.3 -> 182.3 (+26%), 16 and 64 agents level or better. The 256 GB Studio gets the row skipping and the copy drafts.
 - **Qwen4-35B-A3B, Mac:**
   - GGUF experts on the native path prefill in larger tiles (same bits): +6-8% prefill on a 32 GB Mac mini M6.
-  - The MTP head drafts one token a cycle (`MTP_K` 1) on GPUs with neural accelerators and under 40 cores, and is the
-    default drafter for 1-4 agents on a 64 GB Mac mini M5 Pro and 1-2 agents on a 32 GB Mac mini M6: single-user prose
-    decode +20% (M5 Pro) and +30% (M6); 2 agents x 4k +13% (M5 Pro) and +15% (M6).
+  - On NAX GPUs under 40 cores the Qwen4 MTP head drafts 1 token deep (`MTP_K` 1), and it is the default drafter for
+    1-4 agents on a 64 GB Mac mini M5 Pro and 1-2 agents on a 32 GB Mac mini M6: single-user prose decode +20% (M5 Pro)
+    and +30% (M6); 2 agents x 4k +13% (M5 Pro) and +15% (M6). Drafted replies can differ from 0.8.0 at near-ties only;
+    plain (`--draft none`) replies are unchanged.
   - The MTP head's rollback tapes are sized for the verify rows a step can carry (`MTP_TAPES`, same bits): 1.8 GiB
     more KV at 4 agents on the M5 Pro.
   - Start sizing: a 32 GB Mac mini M6 now starts 16 agents x 4k (0.8.0 could not); on a 64 GB M5 Pro a start without
