@@ -842,6 +842,7 @@ __device__ __forceinline__ uint32_t ord_key(float f) {
   return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
 }
 // per row: the topk largest scores (ties: lower key), listed in ascending key order; grid T x 1024
+template <bool RADIX>
 __global__ void __launch_bounds__(1024) k_ix_topk(const float* Sc, int* idx, int* cnt, int topk, int ctx, const int4* rt) {
   __shared__ uint32_t red[32], scan_gt[1024], scan_eq[1024];
   const int t = blockIdx.x, tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
@@ -854,6 +855,34 @@ __global__ void __launch_bounds__(1024) k_ix_topk(const float* Sc, int* idx, int
   }
   const float* sc = Sc + (size_t)t * ctx;
   uint32_t th = 0;
+  if (RADIX) {
+    // the same threshold (the topk-th largest key, which is what the bit bisection finds) by an 8-bit radix select:
+    // 4 passes over the row instead of 32 (lane ncopt, 19 Dec); per-warp histograms, then a fixed-order scan
+    __shared__ uint32_t hist[32][256];
+    __shared__ uint32_t sel[2];
+    uint32_t prefix = 0, mask = 0, need = (uint32_t)topk;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+      for (int i = lane; i < 256; i += 32) hist[w][i] = 0;
+      __syncthreads();
+      for (int s = tid; s < n; s += 1024) {
+        const uint32_t k = ord_key(sc[s]);
+        if ((k & mask) == prefix) atomicAdd(&hist[w][(k >> shift) & 255], 1u);
+      }
+      __syncthreads();
+      if (tid < 256) { uint32_t c = 0; for (int i = 0; i < 32; i++) c += hist[i][tid]; hist[0][tid] = c; }
+      __syncthreads();
+      if (tid == 0) {
+        uint32_t c = 0;
+        int d = 255;
+        for (; d > 0; d--) { if (c + hist[0][d] >= need) break; c += hist[0][d]; }
+        sel[0] = (uint32_t)d; sel[1] = need - c;
+      }
+      __syncthreads();
+      prefix |= sel[0] << shift; mask |= 255u << shift; need = sel[1];
+      __syncthreads();
+    }
+    th = prefix;
+  } else
   for (int bit = 31; bit >= 0; bit--) {
     const uint32_t cand = th | (1u << bit);
     uint32_t c = 0;
@@ -1435,7 +1464,8 @@ void Model::attn(const Layer& y, int T, int maxn) {
         else if (ixq == 1) k_ix_score<1><<<g, 256, 0, st>>>(ixqo, ixkwo, ixk[ai], ixsc, max_ctx, 512, kIxN, ws, (const int4*)rtab, nullptr);
         else k_ix_score<2><<<g, 256, 0, st>>>(ixqo, ixkwo, ixk[ai], ixsc, max_ctx, 512, kIxN, ws, (const int4*)rtab, ixs[ai]);
       }
-      k_ix_topk<<<T, 1024, 0, st>>>(ixsc, ixidx, ixcnt, cfg.topk, max_ctx, (const int4*)rtab);
+      if (ix_radix) k_ix_topk<true><<<T, 1024, 0, st>>>(ixsc, ixidx, ixcnt, cfg.topk, max_ctx, (const int4*)rtab);
+      else k_ix_topk<false><<<T, 1024, 0, st>>>(ixsc, ixidx, ixcnt, cfg.topk, max_ctx, (const int4*)rtab);
       sel_idx = ixidx; sel_cnt = ixcnt;
     }
   }

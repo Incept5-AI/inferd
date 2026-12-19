@@ -1,6 +1,6 @@
 # inferd knobs
 
-Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 637 knobs: 53 same-bits, 112 bit-changing, 260 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 84 experimental, 128 tooling.
+Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 638 knobs: 53 same-bits, 112 bit-changing, 261 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 84 experimental, 128 tooling.
 
 Values are those after the preset layer and before any model rule; `*` = the default has a model / machine / launch rule (see the doc). `--knobs` (or `INFERD_KNOBS=1`) prints the same table from a binary; `--print-config` prints the values a loaded server resolved.
 
@@ -139,7 +139,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `NC_MOE_MMA_DECODE_MIN` | bit-changing | all | 160 | 160 | 160 | 160 | NemoChonk (Spark): a step whose decode rows carry at least this many expert pairs (160 = 16 decoders) runs them on the tensor-core experts too (k_xmma: a reorder, through the formal D10 gate 18 Dec; never in a verify step); 0 = decode rows always on the per-pair arithmetic |
 | `NC_IX_TILE` | bit-changing | all | 0 | 0 | 0 | 0 | NemoChonk (Spark, opt-in): tiled DSA indexer scoring (k_ix_score_t; a reorder, not byte-identical, ~3% at 32k prefill) |
 
-## perf (271)
+## perf (272)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -408,6 +408,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `NC_HEAT` | bit-changing? | all | 200000 | 200000 | 200000 | 200000 | nc_server / nc_test bench (Mac): a spinning kernel on a second queue (N iterations a dispatch) while a request round ran in the last 50 ms, so the GPU clock stays up between light steps; same bits; 0 off. Default 200000 in nc_server (nc_test bench: opt-in). the 512 GB Mac Studio, one-row decode, wal... |
 | `NC_MOE_MMA_MIN` | bit-changing? | all | 160 | 160 | 160 | 160 | NemoChonk (Spark): the fewest prefill-row expert pairs in a step that use NC_MOE_MMA |
 | `NC_SKINNY_MAX` | bit-changing? | all | 0 | 0 | 0 | 0 | NemoChonk (Spark, opt-in): bf16 linears of 9..N-row steps on gemm_bf16_skinny (weights streamed once, split-K tensor cores; a reorder, +2-8% benchb); 0 = off |
+| `NC_IX_RADIX` | bit-changing? | all | 1 | 1 | 1 | 1 | NemoChonk (Spark): the DSA indexer's top-k threshold by an 8-bit radix select (4 passes over a row's scores instead of 32 bisection passes); the same threshold and keys; 0 = bisection |
 | `NC_XMMA_MT` | bit-changing? | all | 4 | 4 | 4 | 4 | NemoChonk (Spark): k_xmma tiles of 16 x N pairs of one expert (1, 2 or 4); each dequantised weight slice serves N row groups; every row's mma sequence unchanged |
 | `NC_ATTN_HG` | bit-changing? | all | 4 | 4 | 4 | 4 | NemoChonk (Spark): query heads per attention block; each K/V row is read once per group, bit-identical (1 = one head per block) |
 | `NC_SNAP_SYS` | bit-changing? | all | 4096 | 4096 | 4096 | 4096 | nc_server (NemoChonk): a leading system prompt of >= N tokens gets a prefill chunk boundary and a state snapshot at its end, so a prompt with the same system prompt and a different question (a document pack after its warm) resumes there; slots holding one are reused last; no snapshot when the chunk ... |

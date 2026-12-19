@@ -129,6 +129,9 @@ struct Model {
   // batched decode / verify rows' experts on k_xmma once a step carries >= this many pairs (160 = 16 decoders): a reorder
   // (formal D10 with every decode row forced onto it, 18 Dec); one-row decode and verify (10-40 pairs) stay bit-identical.
   // Rows lose batch invariance once >= 16 decode together (D16). 0 = the grouped GEMV for every decode row
+  // NC_IX_RADIX (lane ncopt, 19 Dec): the indexer's top-k threshold by an 8-bit radix select (4 passes over a row's
+  // scores instead of 32 bisection passes); the same threshold, so the same selected keys
+  const bool ix_radix = !getenv("NC_IX_RADIX") || atoi(getenv("NC_IX_RADIX"));
   // NC_XMMA_MT (lane ncopt, 19 Dec): k_xmma tiles of 16 x MT pairs (1, 2 or 4); each row's arithmetic is unchanged
   const int xmma_mt = getenv("NC_XMMA_MT") ? atoi(getenv("NC_XMMA_MT")) : 4;
   const int moe_mma_decode_min = getenv("NC_MOE_MMA_DECODE_MIN") ? atoi(getenv("NC_MOE_MMA_DECODE_MIN")) : 160;
