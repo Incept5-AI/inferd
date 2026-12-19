@@ -94,6 +94,11 @@ struct Qwen35Config {
     if (c.has("model_type") && c["model_type"].s == "glm_moe_dsa")  // removed after v0.7.2 (tier 3)
       bad_config("GLM-5.3 (glm_moe_dsa) is no longer supported: v0.7.2 is the last release that serves it (git tag last-with-glm53)");
     hidden = c["hidden_size"].i();
+    // tie_word_embeddings, text_config's first, then the top level's: -1 when neither says (the loader then keeps its
+    // old rule, the embedding as the head when no lm_head is stored: Gemma-4)
+    for (const json::Value* v : {&c, &root})
+      if (tie < 0 && v->has("tie_word_embeddings") && (*v)["tie_word_embeddings"].type == json::Value::Bool)
+        tie = (*v)["tie_word_embeddings"].b ? 1 : 0;
     if (c.has("num_experts") && c["num_experts"].i() > 0) {
       experts = c["num_experts"].i();
       topk = c["num_experts_per_tok"].i();
@@ -176,6 +181,7 @@ struct Qwen35Config {
   }
   // Dense attention families (no GDN): Muse Glimmer. kind per layer: 0 GDN, 1 sliding attention, 2 full attention.
   bool glimmer = false, gemma = false;
+  int tie = -1;  // config tie_word_embeddings: 1 true, 0 false, -1 not stated
   // Qwen3.8-Flash-Next (qwen4_exp): hc residual streams mixed by a rank-hc_low gate around every block (no input
   // norms), n-gram per-layer embeddings on ple_ids, sigmoid-gated GDN output, 512-expert MoE with a bf16 router.
   bool qwen4 = false;
