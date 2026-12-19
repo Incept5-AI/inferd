@@ -571,6 +571,49 @@ __global__ void __launch_bounds__(IDX_D) idx_compress_kernel(StepDev sd, const b
 }
 
 constexpr int SEL_T = 256;
+// One complete block's indexer score (ReLU over the IDX_H heads, x 1/sqrt(IDX_D)). Shared by both selection paths so a
+// score has the same bits whichever kernel computes it.
+__device__ __forceinline__ float idx_score(const float* q, const bf16* kb, float rs) {
+  float acc[IDX_H] = {0.f, 0.f, 0.f, 0.f};
+  for (int c = 0; c < IDX_D; c += 8) {
+    int4 raw = *(const int4*)(kb + c);
+    const bf16* kv = (const bf16*)&raw;
+#pragma unroll
+    for (int e = 0; e < 8; e++) {
+      float kf = bf(kv[e]);
+#pragma unroll
+      for (int h = 0; h < IDX_H; h++) acc[h] += q[h * IDX_D + c + e] * kf;
+    }
+  }
+  float s = 0.f;
+#pragma unroll
+  for (int h = 0; h < IDX_H; h++) s += fmaxf(acc[h], 0.f);
+  return s * rs;
+}
+// QSA_SPLIT (default on, 19 Dec): the scores of a row's complete blocks are computed by grid.y CTAs of SEL_T blocks each
+// (one block per thread) instead of by the row's single selection CTA, which walked a 16k context's 4,096 blocks alone
+// on one SM while the others idled. Same arithmetic per score (idx_score), so the selection is byte-identical.
+__global__ void __launch_bounds__(SEL_T) idx_score_kernel(StepDev sd, const bf16* iq, const bf16* cbk, float* scores,
+                                                        int maxb) {
+  __shared__ float q[IDX_H * IDX_D];
+  int r = blockIdx.x, t = threadIdx.x;
+  int pos = sd.row_pos[r], nb = (pos + 1) / QSA_RATIO;
+  if (nb <= QSA_TOPB) return;
+  if (nb > maxb) nb = maxb;
+  const int j0 = blockIdx.y * SEL_T;
+  if (j0 >= nb) return;
+  for (int i = t; i < IDX_H * IDX_D; i += SEL_T) q[i] = bf(iq[(size_t)r * IDX_H * IDX_D + i]);
+  __syncthreads();
+  const int j = j0 + t;
+  if (j >= nb) return;
+  int slot = sd.seq_slot[sd.row_seq[r]];
+  const int* bt = sd.block_table + (size_t)slot * sd.max_pages;
+  int p0 = j * QSA_RATIO;
+  const bf16* kb = cbk + ((size_t)bt[p0 / PAGE] * (PAGE / 4) + (p0 % PAGE) / 4) * IDX_D;
+  const float rs = rsqrtf((float)IDX_D);
+  scores[(size_t)r * maxb + j] = idx_score(q, kb, rs);
+}
+template <bool SCORE>
 __global__ void __launch_bounds__(SEL_T) idx_select_kernel(StepDev sd, const bf16* iq, const bf16* cbk, float* scores,
                                                          int maxb, uint32_t* sel, int selw, int* nbr) {
   extern __shared__ uint32_t sbits[];  // selw words
@@ -587,30 +630,18 @@ __global__ void __launch_bounds__(SEL_T) idx_select_kernel(StepDev sd, const bf1
   if (t == 0) nbr[r] = nb;
   int slot = sd.seq_slot[sd.row_seq[r]];
   const int* bt = sd.block_table + (size_t)slot * sd.max_pages;
-  for (int i = t; i < IDX_H * IDX_D; i += SEL_T) q[i] = bf(iq[(size_t)r * IDX_H * IDX_D + i]);
+  if (SCORE)
+    for (int i = t; i < IDX_H * IDX_D; i += SEL_T) q[i] = bf(iq[(size_t)r * IDX_H * IDX_D + i]);
   for (int i = t; i < selw; i += SEL_T) sbits[i] = 0;
   __syncthreads();
   float* sc = scores + (size_t)r * maxb;
   const float rs = rsqrtf((float)IDX_D);
-  for (int j = t; j < nb; j += SEL_T) {
-    int p0 = j * QSA_RATIO;
-    const bf16* kb = cbk + ((size_t)bt[p0 / PAGE] * (PAGE / 4) + (p0 % PAGE) / 4) * IDX_D;
-    float acc[IDX_H] = {0.f, 0.f, 0.f, 0.f};
-    for (int c = 0; c < IDX_D; c += 8) {
-      int4 raw = *(const int4*)(kb + c);
-      const bf16* kv = (const bf16*)&raw;
-#pragma unroll
-      for (int e = 0; e < 8; e++) {
-        float kf = bf(kv[e]);
-#pragma unroll
-        for (int h = 0; h < IDX_H; h++) acc[h] += q[h * IDX_D + c + e] * kf;
-      }
+  if (SCORE)
+    for (int j = t; j < nb; j += SEL_T) {
+      int p0 = j * QSA_RATIO;
+      const bf16* kb = cbk + ((size_t)bt[p0 / PAGE] * (PAGE / 4) + (p0 % PAGE) / 4) * IDX_D;
+      sc[j] = idx_score(q, kb, rs);
     }
-    float s = 0.f;
-#pragma unroll
-    for (int h = 0; h < IDX_H; h++) s += fmaxf(acc[h], 0.f);
-    sc[j] = s * rs;
-  }
   __syncthreads();
   // radix select of the QSA_TOPB-th largest (scores >= 0: float bits order like unsigned ints)
   if (t == 0) s_k = QSA_TOPB, s_pref = 0;
@@ -736,7 +767,13 @@ void k_idx_compress(const StepDev& sd, const bf16* idxk, const bf16* ikn, bf16* 
 }
 void k_idx_select(const StepDev& sd, const bf16* iq, const bf16* cbk, float* scores, int maxb, uint32_t* sel, int selw,
                   int* nbr, cudaStream_t st) {
-  idx_select_kernel<<<sd.M, SEL_T, selw * 4, st>>>(sd, iq, cbk, scores, maxb, sel, selw, nbr);
+  static const int split = env_int("QSA_SPLIT", 1);
+  if (split) {
+    idx_score_kernel<<<dim3(sd.M, cdiv(maxb, SEL_T)), SEL_T, 0, st>>>(sd, iq, cbk, scores, maxb);
+    idx_select_kernel<false><<<sd.M, SEL_T, selw * 4, st>>>(sd, iq, cbk, scores, maxb, sel, selw, nbr);
+  } else {
+    idx_select_kernel<true><<<sd.M, SEL_T, selw * 4, st>>>(sd, iq, cbk, scores, maxb, sel, selw, nbr);
+  }
 }
 
 namespace {
