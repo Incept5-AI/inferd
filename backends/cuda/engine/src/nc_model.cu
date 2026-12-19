@@ -1398,10 +1398,15 @@ void Model::lin(const bf16* A, const bf16* W, void* C, int M, int N, int K, bool
     kcheck("mv8");
     return;
   }
-  if (M <= 8 || N % 8 || ldc != N) {
-    const int R = M <= 4 ? 4 : 8;
+  if (M <= 8 || N % 8 || ldc != N || (tape_on && M <= 16)) {
+    // verify steps of 9..16 rows (lane ncopt, 19 Dec): R = 16, each row's sums in k_mv16's fixed order (bit-identical to
+    // its one-row decode), one weight read for all rows
+    const int R = M <= 4 ? 4 : M <= 8 ? 8 : 16;
     dim3 g(cdiv(M, R), cdiv(N, 8));
-    if (R == 4) {
+    if (R == 16) {
+      if (f32out) k_mv16<16, true><<<g, 256, 0, st>>>(A, W, C, M, N, K, K, ldc);
+      else k_mv16<16, false><<<g, 256, 0, st>>>(A, W, C, M, N, K, K, ldc);
+    } else if (R == 4) {
       if (f32out) k_mv16<4, true><<<g, 256, 0, st>>>(A, W, C, M, N, K, K, ldc);
       else k_mv16<4, false><<<g, 256, 0, st>>>(A, W, C, M, N, K, K, ldc);
     } else {
@@ -1508,7 +1513,8 @@ void Model::moe(const Layer& y, int T) {
   int Tg = moe_grouped ? (moe_group_all ? T : std::min(T, moe_tg)) : 0;
   // NC_MOE_MMA_DECODE_MIN (opt-in, a reorder): a step whose grouped (decode / verify) rows carry at least this many
   // expert pairs sends them to the tensor-core path too (the per-pair arithmetic stays for smaller batches)
-  if (moe_mma && moe_mma_decode_min > 0 && Tg * cfg.K >= moe_mma_decode_min) Tg = 0;
+  // Never in a verify step (lane ncopt, 19 Dec: up to 16 drafted rows): a verify row computes what a one-row decode does.
+  if (moe_mma && moe_mma_decode_min > 0 && Tg * cfg.K >= moe_mma_decode_min && !tape_on) Tg = 0;
   const int Rg = Tg * cfg.K;
   if (Rg) k_xplan<<<1, cfg.E, 0, st>>>(idx, Rg, cfg.E, xplan);
   if (Rg) k_xqmv_g<<<dim3(cdiv(cfg.Fe, 8), Rg), 256, 0, st>>>(y.e1w, y.e1s, lat, cfg.Lat, cfg.K, xplan, eh, cfg.Fe, cfg.Lat, cfg.E);
