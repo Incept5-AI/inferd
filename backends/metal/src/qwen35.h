@@ -1387,6 +1387,11 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     bool step_rinv = false;  // ROW_INV step
     std::vector<SsdRows> ssd_rows;  // PLE on SSD: the step's verify sequences (MTP's draft passes plan their own batch
                                     // between the target's set_batch and the re-gather)
+    // io.spec_end (StepDev::fill): the end of the step's verify rows, which the GDN tape copy (models/qwen35/gdn.h,
+    // tape_save) reads when a step has more rows than the tapes. MTP's draft passes call set_batch between the
+    // target's set_batch and its step; without this the target ran with the last pass's 0 and never saved its verify
+    // rows into the tapes (MTP_TAPES=1: degenerate replies with 2+ sequences, opt2 19 Dec).
+    int spec_end = 0;
   };
   BatchState stage_bs[2];  // lookahead: the two staging sets (enable_lookahead)
   BatchState save_batch() const {
@@ -1404,6 +1409,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     b.flash = flash;
     b.step_pick = step_pick; b.any_feed = any_feed; b.step_blind = step_blind; b.step_rinv = step_rinv;
     b.ssd_rows = ssd_rows;
+    b.spec_end = io.spec_end;
     return b;
   }
   void load_batch(const BatchState& b) {
@@ -1422,6 +1428,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     flash = b.flash;
     step_pick = b.step_pick; any_feed = b.any_feed; step_blind = b.step_blind; step_rinv = b.step_rinv;
     ssd_rows = b.ssd_rows;
+    io.spec_end = b.spec_end;
   }
   // Buffers for a batch of up to `seqs` single-row sequences (no PLE ids, no cascade).
   BatchState alloc_batch(int seqs) {
