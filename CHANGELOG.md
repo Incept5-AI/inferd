@@ -30,7 +30,13 @@ Every speed figure below is served (ctxbench or quick64 through the server), exa
   budget 32k: 76 / 173 against 68 (p 0.008) with 36% fewer tokens; NemoChonk max, 128k, budget 32k: 95 against 91 (not
   significant), 36% fewer tokens. On the Mac a budgeted request decodes on the host sampler (no drafter gain for that
   stream); budgets under ~8k cost accuracy. [docs/API-COMPAT.md](docs/API-COMPAT.md#thinking-budget).
-- Mac, **NemoChonk-Flash-422B-A24B** (`mistralai/NemoChonk-Flash-422B-A24B-Preview` at 418b84aa) on a Mac Studio with
+- Mac, **Muse Glimmer 1.5** (`Avifenesh/Muse-Glimmer-1.5-30B-INT4-MLX` at 8eda84af, with Meta's DFlash2 drafter
+  `meta-models/Muse-Glimmer-1.5-30B-assistant` via `--draft`), served as `muse-glimmer-1.5-30b`: the front end reads its
+  ATEM channels (`to=self` is reasoning, `to=user` / commentary is content, `to=<tool>` is a tool call), maps
+  `reasoning_effort` onto the template's low / medium / high / xhigh (default medium, `INFERD_GLIMMER_EFFORT`), and
+  thinking off (`enable_thinking: false` or effort none / off) opens the reply on the user channel at effort low (ours, not
+  a Meta mode). Images with the 1.5 tower's row-major patch positions (`use_ij_pos_encoding`). Needs a Mac with 64 GB.
+ (`mistralai/NemoChonk-Flash-422B-A24B-Preview` at 418b84aa) on a Mac Studio with
   512 GB: `./install.sh --model nemochonk-flash`, `run.sh start --model nemochonk-flash` (or its checkpoint folder). The
   start is sized to the Metal budget from a fit of 20 measured starts (64 agents x 64k by default, about 314 GiB with
   the vision tower); Macs under 512 GB are refused (`--over-budget` overrides). Images, and MTP drafting at depth 1
@@ -90,6 +96,8 @@ Every speed figure below is served (ctxbench or quick64 through the server), exa
   chunk there was under 17 rows; that case passes the many-position KL gate in bf16 and 8-bit KV on both platforms.
 
 ### Fixed
+- Mac: a Qwen3.5-family checkpoint with no `lm_head` whose config says `tie_word_embeddings: false` is refused instead of
+  silently tied to the embedding (it served garbage); a root-level `lm_head.*` beside `language_model.*` is accepted.
 - DGX Spark: a request repeating an image the engine no longer held could stop the server.
 - DGX Spark, NemoChonk-Nano: the engine no longer stops when its front end goes away in the middle of a reply (a
   SIGPIPE on Linux).
