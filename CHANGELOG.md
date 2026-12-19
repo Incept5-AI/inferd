@@ -32,10 +32,12 @@ Every speed figure below is served (ctxbench or quick64 through the server), exa
   stream); budgets under ~8k cost accuracy. [docs/API-COMPAT.md](docs/API-COMPAT.md#thinking-budget).
 - Mac, **Muse Glimmer 1.5** (`Avifenesh/Muse-Glimmer-1.5-30B-INT4-MLX` at 8eda84af, with Meta's DFlash2 drafter
   `meta-models/Muse-Glimmer-1.5-30B-assistant` via `--draft`), served as `muse-glimmer-1.5-30b`: the front end reads its
-  ATEM channels (`to=self` is reasoning, `to=user` / commentary is content, `to=<tool>` is a tool call), maps
+  ATEM channels (`to=self` is reasoning, `to=user` / commentary is content, `to=<tool>` becomes `tool_calls`, streamed
+  per call), maps
   `reasoning_effort` onto the template's low / medium / high / xhigh (default medium, `INFERD_GLIMMER_EFFORT`), and
   thinking off (`enable_thinking: false` or effort none / off) opens the reply on the user channel at effort low (ours, not
-  a Meta mode). Images with the 1.5 tower's row-major patch positions (`use_ij_pos_encoding`). Needs a Mac with 64 GB.
+  a Meta mode). Images with the 1.5 tower's row-major patch positions (`use_ij_pos_encoding`). Tested on 64 GB+ Macs;
+  the 32 GB Mac mini M6 is pending.
  (`mistralai/NemoChonk-Flash-422B-A24B-Preview` at 418b84aa) on a Mac Studio with
   512 GB: `./install.sh --model nemochonk-flash`, `run.sh start --model nemochonk-flash` (or its checkpoint folder). The
   start is sized to the Metal budget from a fit of 20 measured starts (64 agents x 64k by default, about 314 GiB with
@@ -96,8 +98,9 @@ Every speed figure below is served (ctxbench or quick64 through the server), exa
   chunk there was under 17 rows; that case passes the many-position KL gate in bf16 and 8-bit KV on both platforms.
 
 ### Fixed
-- Mac: a Qwen3.5-family checkpoint with no `lm_head` whose config says `tie_word_embeddings: false` is refused instead of
-  silently tied to the embedding (it served garbage); a root-level `lm_head.*` beside `language_model.*` is accepted.
+- Mac: a checkpoint loaded by the dense / Qwen3.5-family loader (Qwen3.5-3.8, Qwen4, Muse Glimmer, Gemma-4) with no
+  `lm_head` whose config says `tie_word_embeddings: false` is refused instead of silently tied to the embedding (it
+  served garbage); a root-level `lm_head.*` beside `language_model.*` is accepted.
 - DGX Spark: a request repeating an image the engine no longer held could stop the server.
 - DGX Spark, NemoChonk-Nano: the engine no longer stops when its front end goes away in the middle of a reply (a
   SIGPIPE on Linux).
