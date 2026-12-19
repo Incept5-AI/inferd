@@ -13,9 +13,11 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 
 ## [Unreleased]
 
-## [0.8.1] - 2026-12-18
+## [0.8.1] - 2026-12-19
 
-NemoChonk on the DGX Spark from the release files, and NemoChonk-Flash on a 512 GB Mac Studio.
+Faster prefill and decode for the three main models (NemoChonk-Nano, DeepSeek V4.1 Flash 1214, Qwen4-35B-A3B) on the Mac
+and the DGX Spark, NemoChonk on the DGX Spark from the release files, and NemoChonk-Flash on a 512 GB Mac Studio.
+Every speed figure below is served (ctxbench or quick64 through the server), exact preset, two runs or more.
 
 ### Added
 - Mac, **NemoChonk-Flash-422B-A24B** (`mistralai/NemoChonk-Flash-422B-A24B-Preview` at 418b84aa) on a Mac Studio with
@@ -24,12 +26,49 @@ NemoChonk on the DGX Spark from the release files, and NemoChonk-Flash on a 512 
   the vision tower); Macs under 512 GB are refused (`--over-budget` overrides). Images, and MTP drafting at depth 1
   for up to 4 agents. Its logits match an independent fp32 implementation at the bf16 floor (KL 0.0009, 1,900-token
   panel).
+- NemoChonk-Nano: `NC_KEEPALIVE_S` (default 30): the engine sends a keepalive event every 30 s while a long prompt
+  prefills, so the front end no longer gives up on a ~500k-token cold prompt; `run_nc.sh` passes
+  `INFERD_EVENT_TIMEOUT` through to the front end.
+- DeepSeek: `DS_STEP` in `run.sh` sets the prompt chunk (default 2,048, or 4,096 where the Engram tables are resident);
+  `DS_CONE_SHRINK` on the DGX Spark (opt-in, byte-identical; not yet a default there).
+- `MTP_CTX_SKIP=2` (opt-in diagnostic): the Qwen4 MTP head skips its context pass on prompt steps (+4-12% prefill on a
+  32 GB Mac mini M6, -2-3% decode).
 
 ### Changed
 - The release gate's reference prompts (`ref_logits.py`) come from a frozen corpus (`gate/refs/corpus/`: 0.7.8's three
   docs and its `serve.py`, byte for byte), in a checkout and in a release file alike. 0.8.0's gate read the live docs,
   so a docs edit changed its prompts. Replies and engine bits are unchanged.
-
+- **NemoChonk-Nano, DGX Spark prefill** (same bits: logits and served replies byte-identical to 0.8.0's kernels):
+  expert matmul tiles share one dequantised weight slice across 4 row groups with register prefetch, the DSA indexer
+  scores 16 rows a tile and finds its top-k threshold by radix select, and a server with nobody decoding prefills
+  2,048 rows a step (`NC_PF_IDLE`). Single user, 1 x 135k server: 8k 1,124 -> 1,544 tok/s (+37%), 32k 1,024 -> 1,372
+  (+34%), 128k 554 -> 898 (+62%); decode unchanged; prefill tokens per joule +40-75%.
+- **NemoChonk-Nano, Mac prefill** (same bits): the idle-server 2,048-row steps, the radix top-k and the tiled indexer:
+  8k 2,832 -> 3,470 tok/s (+22%), 32k 2,567 -> 3,130 (+22%), 128k 1,842 -> 2,217 (+20%) on a Mac Studio.
+- NemoChonk-Nano (Mac and DGX Spark): a short or resumed prompt (<= `NC_PF_SHORT`, 32,768 tokens left) now goes ahead
+  of another client's long cold prefill, which keeps `NC_PF_FLOOR` (128) rows a step. A pack question beside an 8.9k
+  cold prefill: 7.5 -> 1.3 s (DGX Spark), 2.65 -> 1.67 s (Mac). Single-request replies are unchanged.
+- **DeepSeek V4.1 Flash 1214, Mac:** the exact prefill skips rows of the last layers that no output needs
+  (`DS_CONE_SHRINK`, same bits); context-copy drafts beside DSpark (`DS_COPY_DRAFT` 7, `DS_COPY_POLICY` 1, gated tails
+  `DS_COPY_HYBRID` 2: drafted replies identical to plain decoding, 47 of 47); on a 512 GB Mac Studio the 4-bit Engram
+  tables stay in memory (`DS_ENGRAM_RESIDENT=1`) with 4,096-row prompt chunks. 512 GB Studio: prefill 4k ~1,834 ->
+  ~2,860 tok/s, 16k ~3,063 -> ~3,860, 32k ~3,443 -> ~4,070; quick64 1 x 16k 100.1 -> 126.2 tok/s (+26%), 4 x 16k
+  144.3 -> 182.3 (+26%), 16 and 64 agents level or better. The 256 GB Studio gets the row skipping and the copy drafts.
+- **Qwen4-35B-A3B, Mac:**
+  - GGUF experts on the native path prefill in larger tiles (same bits): +6-8% prefill on a 32 GB Mac mini M6.
+  - The MTP head drafts one token a cycle (`MTP_K` 1) on GPUs with neural accelerators and under 40 cores, and is the
+    default drafter for 1-4 agents on a 64 GB Mac mini M5 Pro and 1-2 agents on a 32 GB Mac mini M6: single-user prose
+    decode +20% (M5 Pro) and +30% (M6); 2 agents x 4k +13% (M5 Pro) and +15% (M6).
+  - The MTP head's rollback tapes are sized for the verify rows a step can carry (`MTP_TAPES`, same bits): 1.8 GiB
+    more KV at 4 agents on the M5 Pro.
+  - Start sizing: a 32 GB Mac mini M6 now starts 16 agents x 4k (0.8.0 could not); on a 64 GB M5 Pro a start without
+    `--agent-context` keeps the DFlash2 drafter when it leaves one agent's context of KV: 64 agents x 4k 468-472 ->
+    731-738 tok/s.
+- **Qwen4-35B-A3B, DGX Spark:** the QSA indexer scores run on a rows x blocks grid (`QSA_SPLIT`, same bits): 16k decode
+  +3-4.5% (NVFP4 fast) and +3% (FP8 exact).
+- Packaging: a computed completeness check of both release stagings (`tools/pkg_check.py`; it would have caught 0.8.0's
+  missing `vision.py`); the CUDA build rebuilds by content and stops on a failed compile; 16 front-end and `run.sh`
+  settings are registered knobs (no more unknown-knob warnings).
 - NemoChonk-Nano (Mac and DGX Spark): a leading system prompt of 4,096 tokens or more gets a state snapshot at its
   end (`NC_SNAP_SYS`, default 4096; 0 turns it off), so a document pack warmed once now speeds up every later
   question with the same system prompt (0.8.0 reused nothing across questions). No snapshot is taken where the chunk
