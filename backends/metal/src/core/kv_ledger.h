@@ -208,6 +208,9 @@ struct ElasticKV {
     snprintf(b, sizeof b, "%.3f ", now_s());
     events.push_back(b + s);
     while (events.size() > 32) events.pop_front();
+    // 0.8.1 (issue #24): every grow / reclaim also goes to the engine log, so the events after the last /v1/memory
+    // sample survive a hang (the list above keeps only the last 32 and is lost with the process)
+    fprintf(stderr, "elastic KV: %s%s\n", b, s.c_str());
   }
   void setup(int n_blocks_virtual, int extent_blocks, size_t extent_bytes, double min_gib, double max_gib) {
     E = extent_blocks;
