@@ -91,6 +91,12 @@ class Channels(unittest.TestCase):
         self.assertEqual(P.final("Hello there."), (None, "Hello there."))
         self.assertEqual(stream("Hello there.<|eot|>"), (None, "Hello there."))
 
+    def test_thinking_off_reply(self):  # the reply opens inside the user message: content at once, as it streams
+        self.assertEqual(P.final("left: red, right: blue<|eot|>"), (None, "left: red, right: blue"))
+        st = {}
+        self.assertEqual(P.split(st, "left"), (None, "left"))
+        self.assertEqual(stream("toast is ready<|eot|>"), (None, "toast is ready"))  # "to" then "ast": not a header
+
     def test_cut_off_in_reasoning(self):  # max_tokens inside to=self: all reasoning, no answer
         r, c = P.final(" to=self<|message|>thinking about it")
         self.assertEqual((r, c), ("thinking about it", ""))
@@ -141,8 +147,12 @@ class Switches(unittest.TestCase):
     def test_effort_map(self):
         T = P.template_kwargs
         self.assertEqual(T({}), {"reasoning_effort": "medium"})
-        self.assertEqual(T({"enable_thinking": False}), {"reasoning_effort": "low"})
-        for a, b in (("none", "low"), ("off", "low"), ("minimal", "low"), ("low", "low"), ("medium", "medium"),
+        off = {"reasoning_effort": "low", "_gl_nothink": True}
+        for k in ({"enable_thinking": False}, {"reasoning_effort": "none"}, {"reasoning_effort": "off"}):
+            self.assertEqual(T(k), off, k)
+        self.assertEqual(P.prompt("X<|start|>assistant", off), "X<|start|>assistant to=user<|message|>")
+        self.assertEqual(P.prompt("X", {"reasoning_effort": "low"}), "X")
+        for a, b in (("minimal", "low"), ("low", "low"), ("medium", "medium"),
                      ("high", "high"), ("xhigh", "xhigh"), ("max", "xhigh"), ("MAX", "xhigh"), ("bogus", "medium")):
             self.assertEqual(T({"reasoning_effort": a}), {"reasoning_effort": b}, a)
         os.environ["INFERD_GLIMMER_EFFORT"] = "low"

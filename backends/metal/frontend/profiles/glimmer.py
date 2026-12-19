@@ -3,13 +3,16 @@ as profiles/inkling.py:
 
   template_kwargs(kw)   reasoning_effort -> the 1.5 template's own low / medium / high / xhigh (it raises on anything
                         else; 1.0's template reads none of them and ignores the field):
-                          none, off, no_think, minimal, enable_thinking=false -> low   (Glimmer always reasons: there
-                                                                                         is no way to turn it off)
+                          none, off, no_think, enable_thinking=false -> low + thinking off (below)
+                          minimal -> low
                           low / medium / high / xhigh -> themselves; max -> xhigh; anything else -> the default
                         Default when the request names no effort: medium (INFERD_GLIMMER_EFFORT overrides). The
                         template's own default is xhigh, which the house rule never ships as a silent default
                         (results/glimmer15-2026-12-19).
-  prompt(text, kw)      unchanged: the template ends the prompt with the generation header "<|start|>assistant".
+  prompt(text, kw)      the template ends the prompt with the generation header "<|start|>assistant". Thinking off
+                        appends " to=user<|message|>": the reply opens inside the user message, with no to=self
+                        reasoning. Glimmer has no official switch for that (Meta: it always reasons); like NemoChonk's
+                        empty think block it is our mode, measured separately.
   split / drain / final the reply grammar (the ATEM channels the template renders for earlier assistant turns):
         " to=self<|message|>reasoning<|eom|><|start|>assistant to=user<|message|>answer<|eot|>"
       Each message is `<|start|>assistant to=RECIPIENT<|message|>BODY` ended by <|eom|> (more messages follow) or
@@ -105,8 +108,10 @@ class Glimmer:
         kw = dict(kw)
         on = kw.pop("enable_thinking", True)
         eff = kw.get("reasoning_effort")
-        if on is False:
-            kw["reasoning_effort"] = "low"
+        if on is False or (eff is not None and str(eff).strip().lower() in ("none", "off", "no_think")):
+            # Thinking off: Glimmer has no such switch (it always reasons), so the reply is opened on the user channel
+            # (prompt below) at the lowest effort. Not an official Meta mode (as NemoChonk's empty think block).
+            kw["reasoning_effort"], kw["_gl_nothink"] = "low", True
         elif eff is None:
             kw["reasoning_effort"] = default_effort()
         else:
@@ -114,7 +119,7 @@ class Glimmer:
         return kw
 
     def prompt(self, text, kw):
-        return text
+        return text + " to=user<|message|>" if kw.get("_gl_nothink") else text
 
     @staticmethod
     def _st():
@@ -159,7 +164,9 @@ class Glimmer:
         mode = st["mode"]
         if mode == "header":
             st["hdr"] += text
-            if len(st["hdr"]) > _HDR_MAX:  # no channel header: the reply is content as written
+            h = st["hdr"].lstrip()
+            if len(st["hdr"]) > _HDR_MAX or (h and not any(x.startswith(h[:len(x)]) for x in ("to=", "assistant"))):
+                # no channel header (thinking off opens the reply inside the user message): content as written
                 c.append(st["hdr"])
                 st["said_c"], st["hdr"] = True, ""
                 st["mode"], st["rcpt"] = "body", "user"
