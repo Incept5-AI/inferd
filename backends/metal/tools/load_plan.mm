@@ -96,14 +96,14 @@ int main(int argc, char** argv) {
     other += gg_native;
   }
   const bool gg = ck.src->kind().find("gguf") != std::string::npos;
-  // Scratch on that path, from the engine's own allocations (ALLOC_LOG_MIB, Mac mini M6 32 GB, UD-IQ4_XS, PREFILL_STEP 1,024, run
-  // r3086): model + state + scratch 21.8 GiB = 19.0 of weights (as counted above) + 1.9 of state (32 slots) + ~0.8, and
-  // 20.3 at 8 slots (~0.7): the activations scale with the prefill step's rows (~2 GiB at 8,192, run.sh's note), so
-  // 0.5 + 0.25 GiB a 1,024 rows. Only this path: other checkpoints keep the 2 GiB the guard was set against.
+  // Scratch on that path, from the engine's own memory lines (Mac mini M6 32 GB, UD-IQ4_XS): at PREFILL_STEP 1,024 model + state
+  // + scratch 21.8 GiB at 32 slots (r3086) and 20.6 at 2 slots with the MTP head (r3122) = 19.0 of weights (as counted
+  // above) + state + ~0.85; at 2,048 rows the same 1-agent start used 1.35 GiB more (r3128, no room left for KV). So
+  // 0.85 GiB up to 1,024 rows and 1.35 GiB a 1,024 rows above, capped at 4. Only this path: other checkpoints keep the
+  // 2 GiB the guard was set against.
   if (gg_native && cfg.qwen4) {
-    const char* ps = getenv("PREFILL_STEP");
-    const double rows = ps && atoi(ps) > 0 ? atoi(ps) : 8192;
-    scratch = 0.5 + 0.25 * rows / 1024;
+    const double rows = knob::present(KN::PREFILL_STEP) && knob::i(KN::PREFILL_STEP) > 0 ? knob::i(KN::PREFILL_STEP) : 8192;
+    scratch = std::min(4.0, 0.85 + 1.35 * std::max(0.0, rows - 1024) / 1024);
   }
   size_t read_bytes = file_bytes;  // what a cold start reads: a GGUF's own (4-6 bit) bytes, not the bf16 view
   if (gg) { struct stat st; if (stat(dir.c_str(), &st) == 0) read_bytes = (size_t)st.st_size; }
@@ -131,7 +131,10 @@ int main(int argc, char** argv) {
     // from the conversion cache (written when cold > LOAD_BUDGET_S): the converted bytes, no conversion
     const double budget_s = knob::strictf(KN::LOAD_BUDGET_S);
     const double cached = r.bits && start > budget_s ? wb * G / 1e9 / disk + 3.0 : start;
-    const double kv = budget - margin - scratch - wb - (run_n + run_s) * slot;
+    // GPU memory of those weights: without the n-gram table when the engine leaves it on the SSD (over RAM / 4, PLE_SSD
+    // auto) and without the MTP head (loaded only when it drafts), as run.sh's q4_auto_mem counts them
+    const double gpu_w = wb - (ngram > ram * G / 4 ? ngram : 0) / G - (cfg.qwen4 ? mtp : 0) / G;
+    const double kv = budget - margin - scratch - gpu_w - (run_n + run_s) * slot;
     const double tx = kv > 0 ? kv * G / lx.block_bytes() * lx.page_tokens : 0, tf = kv > 0 ? kv * G / lf.block_bytes() * lf.page_tokens : 0;
     char ex[32], fa[32];
     snprintf(ex, sizeof ex, "%.0fk (%.0fx16k)", tx / 1000, tx / 16384);
