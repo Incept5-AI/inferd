@@ -715,7 +715,17 @@ q4_drafter() {
         d=$FOUND
         if [[ $ch == auto ]]; then  # the memory guard (0.7.1): KV must still hold the agents' contexts with the drafter
           if ! q4_auto_mem $RUNNING $SNAPS; then skip+=("$c: no memory estimate for this checkpoint (build/load_plan)"); continue; fi
-          if (( AK_WITH < AK_NEED && AK_WITH < AK_WITHOUT )); then
+          if [[ $CHIP_CLASS == 32gb ]]; then
+            # The 32 GB class (q4opt, 19 Dec): no exact start there holds every agent's 16k context, so the guard asks
+            # only that the drafter leave KV for one request of an agent's context, with the server's own 1.5 GiB base
+            # margin (q4_auto_mem keeps 0.5). Mac mini M6 32 GB, UD-IQ4_XS, quick64 x 4k, --context 16384: 8 agents Inco 160.2 /
+            # 162.7 tok/s against 115.7 without; 16 agents with Inco leave no KV pool at all ("no room", cmp-tfsp r2971).
+            local -F one=$(( AK_NEED / RUNNING )) w32=$(( AK_WITH - 1.0 ))
+            if (( w32 < one )); then
+              skip+=("$c: memory guard (32 GB): KV would be ~$(gib1 $w32) GiB with it after the server's margin, below one agent's context (~$(gib1 $one) GiB at $AK_CTX tokens: $(q4_ctx_why))")
+              continue
+            fi
+          elif (( AK_WITH < AK_NEED && AK_WITH < AK_WITHOUT )); then
             skip+=("$c: memory guard: KV would be ~$(gib1 $AK_WITH) GiB with it (~$(gib1 $AK_WITHOUT) without), below the $RUNNING agents' contexts (~$(gib1 $AK_NEED) GiB at $AK_CTX tokens each: $(q4_ctx_why))")
             continue
           fi
