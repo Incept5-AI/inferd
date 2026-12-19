@@ -538,10 +538,10 @@ rm -rf $IDF $IDS $MN
 # --- the Studio-class models with their own engine servers (29 Nov): dispatch by model_type, defaults, the DeepSeek view
 br() { out=$(env INFERD_RAM_GB=${BRRAM:-512} INFERD_CACHE=$T/cache "$@" 2>&1) }
 br $R start --port $P1 --model $M/DSV41 --dry-run
-check "DeepSeek V4.1: ds_server with tables, 8 x 135168, 2048 rows" eval '[[ $(line "engine    ") == *" ./build/ds_server $M/DSV41 $SOCK1 $T/cache/ds/"*".tables.json 8 2048 135168" ]]'
+check "DeepSeek V4.1: ds_server with tables, 8 x 135168, 4096 rows (512 GB: Engram tables resident, dsopt)" eval '[[ $(line "engine    ") == *" ./build/ds_server $M/DSV41 $SOCK1 $T/cache/ds/"*".tables.json 8 4096 135168" && $(line "sizing    ") == *"DS_ENGRAM_RESIDENT=1"* ]]'
 check "DeepSeek V4.1: no chat template -> the front end loads the view" eval '[[ $(line "front end ") == *"--model $T/cache/ds/"*".view "* && $(line "SSD tier  ") == off ]]'
 br $R start --port $P1 --model $M/DSV41 --agents 16 --context 32768 --dry-run
-check "DeepSeek V4.1: --agents / --context override" eval '[[ $(line "engine    ") == *".tables.json 16 2048 32768" ]]'
+check "DeepSeek V4.1: --agents / --context override" eval '[[ $(line "engine    ") == *".tables.json 16 4096 32768" ]]'
 br $R start --port $P1 --model $M/G5F --dry-run; rc=$?
 check "GLM-5.3-Flash (removed after v0.7.2): refused, pointing at v0.7.2" eval '(( rc != 0 )) && has "GLM-5.3-Flash" && has "v0.7.2 is the last release" && has "last-with-glm53" && [[ $out != *"engine    "* ]]'
 br $R start --port $P1 --model $M/HY4 --agents 2 --dry-run; rc=$?
@@ -549,10 +549,10 @@ check "Hy4-flash (removed after v0.7.2): refused, even in a dry run, pointing at
 BRRAM=256 br $R start --port $P1 --model $M/DSV41 --dry-run
 check "DeepSeek V4.1 on 256 GB: refused (needs 512 GB)" eval 'has "DeepSeek V4.1 Flash needs a Mac with at least 512 GB"'
 BRRAM=256 br $R start --port $P1 --model $M/DSV41 --dry-run --over-budget
-check "--over-budget starts it anyway" eval '[[ $(line "engine    ") == *ds_server* ]]'
+check "--over-budget starts it anyway (256 GB: tables read from SSD, 2048-row chunks)" eval '[[ $(line "engine    ") == *ds_server*" 8 2048 135168" && $(line "sizing    ") != *"DS_ENGRAM_RESIDENT=1"* ]]'
 print -r -- '{"token_map": []}' > $T/dstab.json
 br env DS_TABLES=$T/dstab.json $R start --port $P1 --model $M/DSV41 --spill off; rc=$?
-check "DeepSeek V4.1 real start (fake engine): up, ds_server gets its six arguments" eval '(( rc == 0 )) && has "up on 127.0.0.1:$P1" && [[ $(<$REC/ds_server-inferd-$P1.sock.txt) == "argv $M/DSV41 $SOCK1 $T/dstab.json 8 2048 135168"* ]]'
+check "DeepSeek V4.1 real start (fake engine): up, ds_server gets its six arguments" eval '(( rc == 0 )) && has "up on 127.0.0.1:$P1" && [[ $(<$REC/ds_server-inferd-$P1.sock.txt) == "argv $M/DSV41 $SOCK1 $T/dstab.json 8 4096 135168"* ]]'
 check "DeepSeek V4.1 view: the template and eos 1, the checkpoint's files linked" eval 'v=($T/cache/ds/*.view(N)); [[ -f $v[1]/chat_template.jinja && -L $v[1]/config.json && $(<$v[1]/generation_config.json) == *"[1]"* ]]'
 out=$($R stop $P1 2>&1)
 check "DeepSeek V4.1 stop stops both processes" eval 'has "stopped 2 process(es)"'
