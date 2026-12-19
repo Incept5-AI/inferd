@@ -75,11 +75,7 @@ Every speed figure below is served (ctxbench or quick64 through the server), exa
   chunk there was under 17 rows; that case passes the many-position KL gate in bf16 and 8-bit KV on both platforms.
 
 ### Fixed
-- **DGX Spark (Qwen4-35B-A3B, Flash-Next, DeepSeek, Inkling): two requests with the same image could crash the server.**
-  When a request left out image rows the engine no longer held, the engine refused it so the front end could resend it
-  whole; since 0.8.0 that refusal could free the wrong queue entry, and the engine stopped with no message (the front
-  end then answered 503 "engine disconnected"). 0.8.0 DGX Spark users who send images should upgrade. NemoChonk-Nano
-  and the Mac were not affected.
+- DGX Spark: a request repeating an image the engine no longer held could stop the server.
 - DGX Spark front end (Qwen4-35B-A3B, Flash-Next, DeepSeek): `tool_choice: "none"` now leaves tool-call markup as
   text instead of returning `tool_calls`, and `parallel_tool_calls: false` returns the first call only, as on the Mac;
   0.8.0 ignored both. `parallel_tool_calls` must be true or false (400 otherwise, as on the Mac). Requests without these
