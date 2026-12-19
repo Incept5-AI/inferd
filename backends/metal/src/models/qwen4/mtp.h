@@ -63,14 +63,20 @@ struct MtpHeadDrafter final : MtpDrafter {
   // for 3-4, none above 4 (MTP_MAX_DEC and MTP_WIDE override). M5 Pro, UD-IQ4_XS, exact, quick64 8k, tok/s drafted vs
   // plain: 1 agent 4 rows 165 vs 67; 2 agents 4 rows 178 vs 105; 4 agents 4 rows 82, 2 rows 258, plain 148; 8 agents
   // 4 rows 111, 2 rows 163, plain 213 (results/mac-q4-mtp-2026-12-05).
-  static constexpr int kQ4MaxDec = 4, kQ4WideN = 2;
+  static constexpr int kQ4MaxDec = 4, kQ4WideN = 2, kQ4SmallK = 1;
   MtpHeadDrafter(Gpu& g, Qwen35& m) : g(g), m(m), run(m), head(head_of(m)) {
     max_dec = knob::i(KN::MTP_MAX_DEC) >= 0 ? knob::i(KN::MTP_MAX_DEC) : m.cfg.qwen4_moe ? kQ4MaxDec : 0;
     if (m.cfg.qwen4_moe && !knob::present(KN::MTP_WIDE)) { wide_n = kQ4WideN; wide_L = 2; }
     // Above max_dec nothing drafts, yet the head's context pass (fuse + its MoE layer over every row) cost 7% at 8
     // agents (M5 Pro 8k: 190.0 vs 207.6 plain; skipping it 201.8; 16 agents 285.3 / 300.6): skipped there for Qwen4.
     ctx_skip = m.cfg.qwen4_moe;
-    const int K = knob::i(KN::MTP_K);
+    int K = knob::i(KN::MTP_K);
+    // Qwen4-35B-A3B on GPUs with neural accelerators under 40 cores (Mac mini M5 Pro 20, M6 12): one draft a cycle
+    // (2-row verify blocks) unless MTP_K is set. A 2-row verify costs 18.2 ms against 24.1 for 4 rows on the M5 Pro
+    // (q4-gap D3) and the head's 2nd / 3rd drafts are accepted too rarely to pay for theirs. Served, 1 agent, exact
+    // (results/opt-2026-12-19/q4opt Q5-Q6): ctxbench decode code / prose M5 Pro 88-91 / 64-65 -> 93 / 76-80 tok/s, M6 55-56 /
+    // 38-40 -> 61-62 / 52-53; quick64 1 x 4k level (M5 Pro ~150 -> ~154, M6 98.6 -> see Q6).
+    if (m.cfg.qwen4_moe && !knob::user_set(KN::MTP_K) && g.nax && g.cores < 40) K = kQ4SmallK;
     block = std::max(2, std::min(kMaxBlock, K + 1));
     if (m.cfg.qwen4_moe && block > 8) {  // the Scheduler's q4_rows: Qwen4-35B-A3B verify blocks past 8 rows are not lossless
       fprintf(stderr, "inferd: MTP_K=%d clamped to 7 for this Qwen4 target: wider verify blocks are not lossless yet\n", K);

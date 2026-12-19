@@ -317,7 +317,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `DRAFT_TAIL` | bit-changing? | qwen dense (dflash2) | 0* | 0* | 0* | 0* | drafter head rows from which specials start [default: 248032 for the 248320 vocabulary, else the vocabulary] |
 | `DRAFT_ATTN_MMA` | bit-changing? | qwen dense (dflash2) | 1 | 1 | 1 | 1 | drafter attention on simdgroup matrices |
 | `DRAFT_ATTN_MMA16` | bit-changing? | qwen dense (dflash2) | 1* | 1* | 1* | 1* | drafter attention for 16-row blocks on simdgroup matrices (8 simdgroups; drafts only) [default: on (22 Nov: drafter block M5 Pro 13.1 -> 11.0 ms, M6 18.7 -> 15.0; tokens per cycle unchanged)] |
-| `MTP_K` | bit-changing? | flash-next, qwen4-35b | 3 | 3 | 3 | 3 | MTP drafts per cycle |
+| `MTP_K` | bit-changing? | flash-next, qwen4-35b | 3* | 3* | 3* | 3* | MTP drafts per cycle [default: 3; 1 for Qwen4-35B-A3B on NAX GPUs under 40 cores (q4opt, 19 Dec)] |
 | `MTP_MAX_DEC` | bit-changing? | flash-next, qwen4-35b | -1* | -1* | -1* | -1* | MTP: above this many decoding sequences, decode without drafts (0 = no limit) [default: -1: the drafter's default (Qwen4-35B-A3B 4, else 0)] |
 | `MTP_WIDE` | bit-changing? | flash-next, qwen4-35b | 96 | 96 | 96 | 96 | above this many decoders Flash-Next verifies 3 rows |
 | `MTP_CTX_SKIP` | bit-changing? | flash-next, qwen4-35b | -1* | -1* | -1* | -1* | MTP: skip the head's context pass in pure decode steps above MTP_MAX_DEC decoders (no drafts there; 2: also every step with prompt rows and no verify rows, a timing diagnostic); the head's KV and saved hidden go stale for those positions, so later drafts accept less (outputs unchanged: every draft i... |
