@@ -30,11 +30,7 @@ static int argmax_row(const float* x) {
   for (int i = 1; i < 262144; i++) if (x[i] > x[a]) a = i;
   return a;
 }
-static constexpr int kMaxDraftSeqs = 8;
-// the most verify rows a drafted step may carry (lane ncopt, 19 Dec: 8 -> 16): rows up to 16 run the fixed-order row
-// kernels (Mac NC_ROW_MAX; Spark k_mv16 R = 16 in verify steps) and per-pair / grouped experts (Mac sorted experts from
-// 17 rows; Spark: no tensor-core experts in verify steps), so every verify row still computes what a one-row decode does
-static constexpr int kMaxVerifyRows = 16;
+static constexpr int kMaxDraftSeqs = 4;
 static const srv::Dialect kNc{"nc_server", false, false, true, 1, true, 256, true};
 
 struct Req : srv::Stream {
@@ -88,12 +84,11 @@ int main(int argc, char** argv) {
     const json::Value params = json::parse(ps.str());
     const int cap = (max_ctx + 31) / 32 * 32;
     const int nslot = max_running;
-    // drafting runs while at most kMaxDraftSeqs requests decode and the verify step has <= kMaxVerifyRows rows (the row
-    // kernels); the tapes (31.6 MB a row) are sized for that many rows
+    // drafting runs while at most kMaxDraftSeqs requests decode (verify rows stay on the row kernels: <= 8 rows at
+    // depth 1); the tapes (31.6 MB a row) are sized for that many
     const int draft_seqs = std::min(max_running, kMaxDraftSeqs);
-    const int vrows = std::min(kMaxVerifyRows, draft_seqs * (mtp_k + 1));
     nc::Model m(g, argv[1], params, pf_idle + max_running + draft_seqs * mtp_k, nslot, cap, std::max(max_running, draft_seqs * (mtp_k + 1)), mtp_k > 0);
-    if (mtp_k) { m.enable_spec(vrows); fprintf(stderr, "nc_server: MTP drafter on, depth %d (greedy and sampled requests)\n", mtp_k); }
+    if (mtp_k) { m.enable_spec(draft_seqs * (mtp_k + 1)); fprintf(stderr, "nc_server: MTP drafter on, depth %d (greedy and sampled requests)\n", mtp_k); }
     fprintf(stderr, "nc_server: loaded %.1f GiB in %.0f s; %d slots x %d tokens, %d prefill rows a step (%d with nothing decoding); %.1f GiB allocated (budget %.1f)%s\n",
             m.weight_bytes / 1073741824.0, now() - t0, nslot, cap, pf_rows, pf_idle, g.dev.currentAllocatedSize / 1073741824.0,
             g.dev.recommendedMaxWorkingSetSize / 1073741824.0, m.dsa ? "; DSA indexer on" : "");
@@ -401,9 +396,9 @@ int main(int argc, char** argv) {
         std::vector<int> kd(B);  // drafts per request (0: plain row)
         for (int b = 0; b < B; b++) {
           Req* r = dec[b];
-          // drafts only while the verify step stays on the row kernels (<= kMaxVerifyRows rows: every verify row then computes
+          // drafts only while the verify step stays on the row kernels (<= 8 rows: every verify row then computes
           // what a one-row decode does, so drafted replies equal plain ones)
-          kd[b] = B <= kMaxDraftSeqs && B * (K + 1) <= kMaxVerifyRows && r->d0 >= 0 && (int)r->fed.size() + K + 1 <= cap ? K : 0;
+          kd[b] = B <= kMaxDraftSeqs && B * (K + 1) <= 8 && r->d0 >= 0 && (int)r->fed.size() + K + 1 <= cap ? K : 0;
           d[b][0] = r->d0;
         }
         const double t1 = now();
