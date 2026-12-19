@@ -89,6 +89,15 @@ for f in $(cat $D/engine/run.sh $D/engine/run_ds1.sh $D/engine/run_ep1.sh $D/eng
   case " data/ds_meta.bin ${ALLOW_MISSING:-} " in *" $f "*) echo "package.sh: note: $f not in the tarball (ALLOW_MISSING)";; *)
     die "$f is missing from the tarball: a run script needs it at start (build it, e.g. python3 tools/ds_meta.py <DS_RELEASE dir> data/ds_meta.bin, or ALLOW_MISSING=$f)";; esac
 done
+# Every file the staged Python imports or reads by name (the 0.8.0 frontend_nc lacked vision.py, which vision_torch.py
+# reads as text), and every literal path the run scripts name: computed by ../../tools/pkg_check.py, not listed
+PKG_CHECK=../../tools/pkg_check.py; [ -f $PKG_CHECK ] || die "$PKG_CHECK is missing"
+python3 $PKG_CHECK py $D/engine/frontend engine/frontend || die "the staged engine/frontend lacks a file it imports (above)"
+python3 $PKG_CHECK py $D/engine/frontend_nc ../metal/frontend || die "the staged engine/frontend_nc lacks a file it imports (above)"
+python3 $PKG_CHECK py $D/tools tools || die "the staged tools/ lack a file they import (above)"
+pc_allow="--allow data/ds_meta.bin --allow data/q4fe"; for f in ${ALLOW_MISSING:-}; do pc_allow="$pc_allow --allow $f"; done  # q4fe: made at start
+python3 $PKG_CHECK paths $D engine/run.sh engine/run_ds1.sh engine/run_ep1.sh engine/run_emb.sh engine/run_nc.sh engine/stop.sh engine/stop_emb.sh engine/ds_meta_ensure.sh engine/ds_defaults.sh $pc_allow ||
+  die "a shipped run script names a file the release lacks (above)"
 hit=$(grep -rlE "/Users/|jdavies|\.ts\.net|spark-[0-9a-f]{4}\b|[J]ohns-M" $D/engine/frontend_nc $D/engine/*.sh 2>/dev/null | head -3 || true)
 [ -z "$hit" ] || die "a shipped script / front-end file names a builder path or host: $hit"
 srcs=$(find $D -name '*.cu' -o -name '*.cuh' -o -name '*.h' -o -name '*.cpp' | head -1)

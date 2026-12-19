@@ -130,6 +130,14 @@ done
 for f in ${(u)${(f)"$(grep -o -E 'frontend && [^ ]+ [a-z_0-9]+\.py|frontend && [A-Z_]+=[^ ]+ [^ ]+ [a-z_0-9]+\.py' tools/release_gate.sh | grep -o -E '[a-z_0-9]+\.py$')"}}; do
   [[ -f $D/frontend/$f ]] || die "staging is missing frontend/$f (used by release_gate.sh)"
 done
+# ... and every file the staged Python imports or reads by name, and every literal path run.sh / install.sh / the gate
+# name (computed, not listed: the 0.8.0 Spark NemoChonk front end shipped without vision.py; ../../tools/pkg_check.py)
+PKG_CHECK=../../tools/pkg_check.py
+[[ -f $PKG_CHECK ]] || die "$PKG_CHECK is missing"
+python3 $PKG_CHECK py $D/frontend frontend || die "the staged front end lacks a file it imports (above)"
+python3 $PKG_CHECK py $D/tools tools || die "the staged tools/ lack a file they import (above)"
+python3 $PKG_CHECK py $D/gate gate || die "the staged gate/ lacks a file it imports (above)"
+python3 $PKG_CHECK paths $D run.sh install.sh tools/release_gate.sh || die "a shipped script names a file the release lacks (above)"
 # Privacy: no builder paths or names inside any staged binary or metallib
 for b in $D/build/*(.N); do
   [[ ${b:t} == BUILD-INFO ]] && continue

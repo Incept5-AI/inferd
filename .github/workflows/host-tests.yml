@@ -54,6 +54,8 @@ jobs:
           python test_inkling_profile.py
           # the DGX Spark front end's vision-tower state (no GPU, no torch; the same packages)
           python ../../cuda/engine/frontend/test_vision_state.py
+      - name: Release packaging check (tools/pkg_check.py, run by both package scripts)
+        run: python tools/test_pkg_check.py
       - name: Logits gate fixtures
         working-directory: backends/metal
         run: python tools/test_ref_logits.py
