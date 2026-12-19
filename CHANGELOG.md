@@ -37,6 +37,14 @@ NemoChonk on the DGX Spark from the release files, and NemoChonk-Flash on a 512 
   chunk there was under 17 rows; that case passes the many-position KL gate in bf16 and 8-bit KV on both platforms.
 
 ### Fixed
+- DGX Spark front end (Qwen4-35B-A3B, Flash-Next, DeepSeek): `tool_choice: "none"` now leaves tool-call markup as
+  text instead of returning `tool_calls`, and `parallel_tool_calls: false` returns the first call only, as on the Mac;
+  0.8.0 ignored both. `parallel_tool_calls` must be true or false (400 otherwise, as on the Mac). Requests without these
+  fields are unchanged (served replies identical to 0.8.0).
+- Elastic KV (`ELASTIC_KV=1`): every grow and reclaim of shared KV memory is also written to the engine log, so the
+  events after the last `/v1/memory` sample survive a hang (issue #24).
+- Docs: the 1,135-1,142 GB/s memory bandwidth figure is the 256 GB Mac Studio's peak; a single short `./micro bw` run
+  often reads far lower, and the 512 GB model peaks near 1,000-1,017 GB/s (issue #9).
 - DGX Spark, NemoChonk-Nano: images from the release file. 0.8.0's Spark tarball left `vision.py` out of
   `engine/frontend_nc` (the torch tower reads its preprocessing from it), so the tower never loaded and image requests
   returned 503; text was unaffected.

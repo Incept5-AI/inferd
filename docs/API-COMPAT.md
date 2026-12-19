@@ -69,8 +69,8 @@ inferd's own endpoints (`/v1/contexts`, `/v1/sessions`, `/v1/cache`) are in [CON
 | `guided_regex`, `structured_outputs.regex` | works (chat) for the grammar's regex subset: decoded as an anchored JSON string pattern and unquoted. A pattern outside the subset is 400 |
 | `guided_grammar`, `structured_outputs.grammar`, `structural_tag` | rejected (400): no context-free grammars |
 | `guided_decoding_backend`, `guided_whitespace_pattern`, `structured_outputs.backend` / `disable_*` / `whitespace_pattern` | ignored |
-| `tools`, `tool_choice` `auto` / `none` / `required` / named | works. `none`: tool markup stays text, no `tool_calls`. `required` / named: the reply is forced to open with the call's markup (thinking off for that request); named returns exactly one call to that function |
-| `parallel_tool_calls: false` | works: the first call only |
+| `tools`, `tool_choice` `auto` / `none` / `required` / named | works. `none`: tool markup stays text, no `tool_calls`. `required` / named: the reply is forced to open with the call's markup (thinking off for that request); named returns exactly one call to that function. DGX Spark front end of Qwen4-35B-A3B, Flash-Next and DeepSeek (NemoChonk on a Spark runs the front end described here): `none` as here since 0.8.1 (0.8.0 ignored it); `required` / named are not enforced there yet |
+| `parallel_tool_calls: false` | works: the first call only (the DGX Spark front end since 0.8.1). Not a boolean: 400 |
 | `chat_template` | rejected (400) unless the server runs with `INFERD_TRUST_REQUEST_CHAT_TEMPLATE=1` (vLLM's `--trust-request-chat-template`) |
 | `chat_template_kwargs` (`enable_thinking`, `reasoning_effort`, others) | works (passed to the template) |
 | `add_generation_prompt`, `continue_final_message` | works (text prompts; with images: 400) |
