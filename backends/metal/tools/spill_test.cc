@@ -262,7 +262,11 @@ int main() {
     stat((d + "/model.safetensors").c_str(), &sb);
     file[8 + hdr.size() + 199999] = 'y';  // last byte of the data: in the final sampled window
     write("model.safetensors", file);
+#ifdef __APPLE__
     struct timespec ts[2] = {sb.st_atimespec, sb.st_mtimespec};
+#else
+    struct timespec ts[2] = {sb.st_atim, sb.st_mtim};  // POSIX 2008 names (Linux)
+#endif
     utimensat(AT_FDCWD, (d + "/model.safetensors").c_str(), ts, 0);  // same size and mtime: only the content differs
     CHECK(a != SpillTier::content_id(d), "replaced data at the same size and mtime changes the id");
     write("config.json", "{\"a\":2}");

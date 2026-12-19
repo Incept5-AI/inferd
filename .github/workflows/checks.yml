@@ -57,5 +57,16 @@ jobs:
       - name: Generated Spark NemoChonk tools match the Mac sources (nc_port.py)
         working-directory: backends
         run: python3 cuda/engine/tools/nc_port.py --check
+      - name: Metal host core on Linux (the Spark's nc_server links src/core; g++, ASan + UBSan)
+        working-directory: backends/metal
+        run: |
+          # sampler_test (libstdc++'s partial_sort orders ties differently from the Mac golden draws: a decision for
+          # R8) and gguf_fuzz_test (formats/gguf.h uses libdispatch) are Mac-only for now; grammar_test under ASan ran over
+          # 12 min with g++ on a Spark (43 s with clang on a Mac): the host job runs it under ASan on macOS.
+          mkdir -p build
+          for t in json_test lproc_test spill_test snapgap_test mtp_table_test route_test registry_test srvproto_test srvconn_test srvloop_test kvelastic_test; do
+            g++ -std=c++20 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -ffp-contract=off -pthread -Isrc tools/$t.cc -o build/$t
+            echo "== $t"; ./build/$t > build/$t.out 2>&1 || { tail -30 build/$t.out; exit 1; }
+          done
       - name: Python byte-compiles
         run: python3 -m compileall -q backends/cuda/engine/frontend backends/cuda/tools

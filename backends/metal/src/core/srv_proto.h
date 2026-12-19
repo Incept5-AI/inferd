@@ -51,12 +51,21 @@ inline int listen_unix(const char* path, int backlog, bool owner_only, const cha
   return ls;
 }
 
+// send() flags for event writes. macOS sets SO_NOSIGPIPE on the socket (srv::Conn); Linux has no such option, so a
+// write after the client closed raised SIGPIPE and ended the process (the Spark's nc_server, which links this core;
+// srvloop_test on Linux, 19 Dec 2026). Linux passes MSG_NOSIGNAL instead; where SO_NOSIGPIPE exists nothing changes.
+#if defined(MSG_NOSIGNAL) && !defined(SO_NOSIGPIPE)
+constexpr int kSendFlags = MSG_NOSIGNAL;
+#else
+constexpr int kSendFlags = 0;
+#endif
+
 // One event line on a blocking socket (the per-model servers' writer: retries EINTR / EAGAIN; a closed client ends it).
 inline void send_line(int fd, const std::string& s) {
   std::string out = s + "\n";
   size_t off = 0;
   while (off < out.size()) {
-    ssize_t n = send(fd, out.data() + off, out.size() - off, 0);
+    ssize_t n = send(fd, out.data() + off, out.size() - off, kSendFlags);
     if (n < 0) { if (errno == EINTR || errno == EAGAIN) { poll(nullptr, 0, 1); continue; } return; }
     off += (size_t)n;
   }
@@ -128,7 +137,7 @@ inline void read_lines(int fd, size_t max_line, OnLine&& on_line, OnOversize&& o
 // in read) around every step. Returns false when the client is gone; `sent` counts the bytes the client has taken.
 inline bool flush_out(int fd, std::string& out, size_t& off, uint64_t& sent) {
   while (off < out.size()) {
-    ssize_t n = send(fd, out.data() + off, out.size() - off, 0);
+    ssize_t n = send(fd, out.data() + off, out.size() - off, kSendFlags);
     if (n > 0) { off += (size_t)n; sent += (uint64_t)n; continue; }
     if (n < 0 && errno == EINTR) continue;
     if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
