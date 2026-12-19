@@ -37,7 +37,7 @@ struct Req : srv::Stream {
   std::vector<int> fed;
   int slot = -1, next = -1;
   bool decoding = false;
-  double t_arrive = 0, t_first = 0, t_pf = 0;
+  double t_arrive = 0, t_first = 0, t_pf = 0, t_ka = 0;
   int n_dec = 0;
   double t_dec = 0;
   std::vector<int> eix;  // images: eix[pos] = the embeds row of prompt position pos (-1: text); empty without images
@@ -62,6 +62,12 @@ int main(int argc, char** argv) {
   if (argc < 3) { fprintf(stderr, "usage: nc_server <model_dir> <socket> [max_running] [max_ctx] [prefill_rows]\n"); return 1; }
   const int max_running = argc > 3 ? atoi(argv[3]) : 4, max_ctx = argc > 4 ? atoi(argv[4]) : 2048;
   const int pf_rows = argc > 5 ? atoi(argv[5]) : 512;
+  // NC_PF_IDLE (lane ncopt, 19 Dec): a round with no request decoding takes up to this many prefill rows (default 2048;
+  // 0 = prefill_rows). Rows compute the same in any chunk size (Mac: sorted experts / row kernels per row; Spark: k_xmma
+  // and the GEMMs per row), so this only changes how fast a prefill goes when nobody waits for a token: the routed
+  // experts' weights are read once per step, so 4x the rows read them a quarter as often (Spark 8k: +43% with
+  // NC_XMMA_MT=4). With decoders in the round the budget stays prefill_rows, so their tokens do not wait longer.
+  const int pf_idle = std::max(pf_rows, knob::i(KN::NC_PF_IDLE));
   // MTP drafting (lane nemochonk, 17 Dec): depth 1..3 with the checkpoint's MTP head, single user only (max_running 1),
   // greedy requests without logits processing; verify in one step, GDP state rollback from the verify tapes.
   const int mtp_k = argc > 6 ? atoi(argv[6]) : 0;
@@ -81,10 +87,10 @@ int main(int argc, char** argv) {
     // drafting runs while at most kMaxDraftSeqs requests decode (verify rows stay on the row kernels: <= 8 rows at
     // depth 1); the tapes (31.6 MB a row) are sized for that many
     const int draft_seqs = std::min(max_running, kMaxDraftSeqs);
-    nc::Model m(g, argv[1], params, pf_rows + max_running + draft_seqs * mtp_k, nslot, cap, std::max(max_running, draft_seqs * (mtp_k + 1)), mtp_k > 0);
+    nc::Model m(g, argv[1], params, pf_idle + max_running + draft_seqs * mtp_k, nslot, cap, std::max(max_running, draft_seqs * (mtp_k + 1)), mtp_k > 0);
     if (mtp_k) { m.enable_spec(draft_seqs * (mtp_k + 1)); fprintf(stderr, "nc_server: MTP drafter on, depth %d (greedy and sampled requests)\n", mtp_k); }
-    fprintf(stderr, "nc_server: loaded %.1f GiB in %.0f s; %d slots x %d tokens, %d prefill rows a step; %.1f GiB allocated (budget %.1f)%s\n",
-            m.weight_bytes / 1073741824.0, now() - t0, nslot, cap, pf_rows, g.dev.currentAllocatedSize / 1073741824.0,
+    fprintf(stderr, "nc_server: loaded %.1f GiB in %.0f s; %d slots x %d tokens, %d prefill rows a step (%d with nothing decoding); %.1f GiB allocated (budget %.1f)%s\n",
+            m.weight_bytes / 1073741824.0, now() - t0, nslot, cap, pf_rows, pf_idle, g.dev.currentAllocatedSize / 1073741824.0,
             g.dev.recommendedMaxWorkingSetSize / 1073741824.0, m.dsa ? "; DSA indexer on" : "");
     std::vector<Slot> slots(nslot);
     // NC_SNAP_SYS=N (lane nc-spark, 18 Dec; default 4096, 0 = off): a prompt whose leading system prompt (BOS, then
@@ -116,9 +122,54 @@ int main(int argc, char** argv) {
         m.save_state(r->slot, slots[r->slot].hsnapst);
       }
     };
+    // Prefill order (lane ncopt, 19 Dec; host only: a request's rows compute the same whatever else shares its step, and
+    // one request alone is never reordered). 0.8.0 handed a round's prefill budget out in arrival order, so a short ask
+    // resumed from a pack waited 11.6 s behind another client's 10.9k cold prefill (a production DGX Spark, 18 Dec). Now requests with at
+    // most NC_PF_SHORT prompt tokens left go first, fewest left first (ties: arrival); longer ones follow in arrival
+    // order. No starvation: while short requests take the budget, the oldest long request still gets NC_PF_FLOOR rows a
+    // round (so it runs at >= NC_PF_FLOOR / prefill_rows of its FIFO speed, and at full speed again once the short ones
+    // are through, each within NC_PF_SHORT / (prefill_rows - NC_PF_FLOOR) rounds). NC_PF_SHORT=0: arrival order (0.8.0).
+    const int pf_short = knob::i(KN::NC_PF_SHORT), pf_floor = std::min(knob::i(KN::NC_PF_FLOOR), pf_rows);
+    // chunk_n(seg, avail): rows to prefill now of a segment of seg rows (to the next snapshot point or the prompt's end)
+    // with avail rows of budget. A budget above prefill_rows (NC_PF_IDLE) takes whole multiples of prefill_rows and
+    // leaves the segment's last seg % prefill_rows rows for a chunk of their own, as prefill_rows-sized steps would: a
+    // tail of under 17 rows runs on the small-row kernels (Mac per-pair experts, Spark row GEMV), so merging it into a
+    // large chunk moved bits (Mac Studio served --ref, 19 Dec: a 1,039-token prompt, 512 + 512 + 15 vs 1,039). Rows in
+    // chunks of >= 17 compute the same in any chunk size, so the bits equal 0.8.0's.
+    auto chunk_n = [&](int seg, int avail) {
+      int n = std::min(seg, avail);
+      if (seg > pf_rows && n >= pf_rows) n -= n % pf_rows;
+      return n;
+    };
+    // take_prefill(pre, budget, add): pre = the prefilling requests in arrival order; add(r, pos, n) for each chunk, in
+    // step order; returns the budget left.
+    auto take_prefill = [&](const std::vector<Req*>& pre, int budget, const std::function<void(Req*, int, int)>& add) {
+      auto left = [](const Req* r) { return (int)r->prompt.size() - (int)r->fed.size(); };
+      std::vector<Req*> ord, lg;
+      for (Req* r : pre) (pf_short > 0 && left(r) <= pf_short ? ord : lg).push_back(r);
+      std::stable_sort(ord.begin(), ord.end(), [&](const Req* a, const Req* b) { return left(a) < left(b); });
+      const int reserve = !ord.empty() && !lg.empty() ? std::min(pf_floor, left(lg[0])) : 0;
+      const size_t ns = ord.size();
+      ord.insert(ord.end(), lg.begin(), lg.end());
+      for (size_t i = 0; i < ord.size() && budget > 0; i++) {
+        Req* r = ord[i];
+        const int avail = budget - (i < ns ? reserve : 0);
+        if (avail <= 0) continue;
+        // the snapshot point: the prompt's end, or before a trailing [THINK][/THINK] (the front end's thinking-off
+        // suffix, which the next turn's template does not repeat)
+        const int P = (int)r->prompt.size();
+        const int snap_at = P >= 2 && r->prompt[P - 2] == 34 && r->prompt[P - 1] == 35 ? P - 2 : P;
+        const int pos = (int)r->fed.size();
+        const int n = chunk_n(stop_at(r, pos, snap_at, P, avail) - pos, avail);
+        budget -= n;
+        add(r, pos, n);
+      }
+      return budget;
+    };
     // NC_HEAT=n (exact: no bits change): while requests are running, a second command queue keeps one small spinning
     // kernel (n iterations a dispatch) going, so the GPU's clock does not drop between light decode steps (measured
     // on the 512 GB Mac Studio: one-row decode 23.4 -> 17.7 ms GPU a token with n = 200000)
+    const double ka_s = knob::i(KN::NC_KEEPALIVE_S);
     const int heat = knob::i(KN::NC_HEAT);  // default on (18 Dec: +26% one-row decode, +4.5% tok/J)
     std::atomic<double> heat_last{0.0};  // the last round's time: heat while a round ran in the last 50 ms
     if (heat > 0) {
@@ -209,7 +260,7 @@ int main(int argc, char** argv) {
           const int P = (int)r->prompt.size();
           const int snap_at = P >= 2 && r->prompt[P - 2] == 34 && r->prompt[P - 1] == 35 ? P - 2 : P;
           const int pos = (int)r->fed.size();
-          const int n = std::min<int>(pf_rows, stop_at(r, pos, snap_at, P, pf_rows) - pos);
+          const int n = chunk_n(stop_at(r, pos, snap_at, P, pf_idle) - pos, pf_idle);
           const double t1 = now();
           m.step(r->slot, r->prompt.data() + pos, pos, n, 1, r->embeds.empty() ? nullptr : r->embeds.data(),
                  r->eix.empty() ? nullptr : r->eix.data() + pos);
@@ -293,18 +344,11 @@ int main(int argc, char** argv) {
         if (!pre.empty()) {
           std::vector<nc::Model::Seq> seqs;
           std::vector<Req*> who;
-          int budget = pf_rows;
-          for (Req* r : pre) {
-            if (budget <= 0) break;
-            const int P = (int)r->prompt.size();
-            const int snap_at = P >= 2 && r->prompt[P - 2] == 34 && r->prompt[P - 1] == 35 ? P - 2 : P;
-            const int pos = (int)r->fed.size();
-            const int n = std::min<int>(budget, stop_at(r, pos, snap_at, P, budget) - pos);
-            budget -= n;
+          take_prefill(pre, pre.size() < rs.size() ? pf_rows : pf_idle, [&](Req* r, int pos, int n) {
             seqs.push_back({r->slot, pos, n, r->prompt.data() + pos, 1, r->embeds.empty() ? nullptr : r->embeds.data(),
                             r->eix.empty() ? nullptr : r->eix.data() + pos});
             who.push_back(r);
-          }
+          });
           const double t1 = now();
           m.step(seqs);
           const double dt = now() - t1;
@@ -437,6 +481,20 @@ int main(int argc, char** argv) {
       };
       e.round = [&](std::vector<srv::Stream*>& streams, const srv::Tok& tok) {
         heat_last.store(now());
+        // NC_KEEPALIVE_S (lane ncopt, 19 Dec): a request still prefilling gets {"id", "ka": tokens fed} every N s, so the
+        // front end's INFERD_EVENT_TIMEOUT (1,800 s without an engine event) does not abandon a long cold prompt (a 506k
+        // prefill took ~3,060 s on a DGX Spark). The front end takes it as an event and passes nothing on.
+        if (ka_s > 0) {
+          const double tn = now();
+          for (srv::Stream* x : streams) {
+            Req* r = static_cast<Req*>(x);
+            if (r->cancelled || r->ended || r->decoding) continue;
+            if (!r->t_ka) r->t_ka = r->t_arrive;
+            if (tn - r->t_ka < ka_s) continue;
+            r->t_ka = tn;
+            tok.write("{\"id\":" + std::to_string(r->id) + ",\"ka\":" + std::to_string(r->fed.size()) + "}\n");
+          }
+        }
         if (mtp_k && max_running > 1) {
           std::vector<Req*> rs;
           for (srv::Stream* x : streams) { Req* r = static_cast<Req*>(x); if (!r->cancelled && !r->ended) rs.push_back(r); }
@@ -474,7 +532,6 @@ int main(int argc, char** argv) {
         std::vector<nc::Model::Seq> seqs;
         std::vector<Req*> who;
         std::vector<int> one(streams.size());
-        int budget = pf_rows;
         for (size_t i = 0; i < streams.size(); i++) {
           Req* r = static_cast<Req*>(streams[i]);
           if (r->cancelled || r->ended || !r->decoding) continue;
@@ -482,20 +539,16 @@ int main(int argc, char** argv) {
           seqs.push_back({r->slot, (int)r->fed.size(), 1, &one[i], 1});
           who.push_back(r);
         }
+        std::vector<Req*> pre;
         for (srv::Stream* x : streams) {
           Req* r = static_cast<Req*>(x);
-          if (r->cancelled || r->ended || r->decoding || budget <= 0) continue;
-          // the snapshot point: the prompt's end, or before a trailing [THINK][/THINK] (the front end's thinking-off
-          // suffix, which the next turn's template does not repeat)
-          const int P = (int)r->prompt.size();
-          const int snap_at = P >= 2 && r->prompt[P - 2] == 34 && r->prompt[P - 1] == 35 ? P - 2 : P;
-          const int pos = (int)r->fed.size();
-          const int n = std::min<int>(budget, stop_at(r, pos, snap_at, P, budget) - pos);
-          budget -= n;
+          if (!r->cancelled && !r->ended && !r->decoding) pre.push_back(r);
+        }
+        take_prefill(pre, who.empty() ? pf_idle : pf_rows, [&](Req* r, int pos, int n) {
           seqs.push_back({r->slot, pos, n, r->prompt.data() + pos, 1, r->embeds.empty() ? nullptr : r->embeds.data(),
                           r->eix.empty() ? nullptr : r->eix.data() + pos});
           who.push_back(r);
-        }
+        });
         if (seqs.empty()) return;
         const double t1 = now();
         slog.t1 = t1;

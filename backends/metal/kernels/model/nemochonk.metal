@@ -463,6 +463,7 @@ kernel void nc_ix_score(device const bfloat* Q [[buffer(0)]], device const bfloa
 inline uint ord_key(float f) { const uint u = as_type<uint>(f); return (u & 0x80000000u) ? ~u : (u | 0x80000000u); }
 // per row: the topk keys with the largest scores (ties: lower key first), listed in ascending key order; rows with
 // n <= topk list every key. grid T x 1024
+template <int RADIX>
 kernel void nc_ix_topk(device const float* Sc [[buffer(0)]], device int* idx [[buffer(1)]], device int* cnt [[buffer(2)]],
                        constant NcSel& a [[buffer(3)]], device const int4* rt [[buffer(4)]], uint t [[threadgroup_position_in_grid]],
                        uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
@@ -477,8 +478,38 @@ kernel void nc_ix_topk(device const float* Sc [[buffer(0)]], device int* idx [[b
     return;
   }
   device const float* sc = Sc + (size_t)t * a.ctx;
-  // the largest threshold th with count(key >= th) >= topk, bit by bit from the top
+  // the largest threshold th with count(key >= th) >= topk, bit by bit from the top; RADIX (NC_IX_RADIX, lane ncopt
+  // 19 Dec): the same value (the topk-th largest key) by an 8-bit radix select, 4 passes over the row instead of 32
   uint th = 0;
+  if (RADIX) {
+    threadgroup atomic_uint hist[8][256];
+    threadgroup uint sel[2];
+    uint prefix = 0, mask = 0, need = (uint)a.topk;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+      for (int i = tid; i < 8 * 256; i += 1024) atomic_store_explicit(&hist[i / 256][i % 256], 0u, memory_order_relaxed);
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      for (int s = tid; s < n; s += 1024) {
+        const uint k = ord_key(sc[s]);
+        if ((k & mask) == prefix) atomic_fetch_add_explicit(&hist[sg & 7][(k >> shift) & 255], 1u, memory_order_relaxed);
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (tid == 0) {
+        uint c = 0;
+        int d = 255;
+        for (; d > 0; d--) {
+          uint h = 0;
+          for (int i = 0; i < 8; i++) h += atomic_load_explicit(&hist[i][d], memory_order_relaxed);
+          if (c + h >= need) break;
+          c += h;
+        }
+        sel[0] = (uint)d; sel[1] = need - c;
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      prefix |= sel[0] << shift; mask |= 255u << shift; need = sel[1];
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    th = prefix;
+  } else
   for (int bit = 31; bit >= 0; bit--) {
     const uint cand = th | (1u << bit);
     uint c = 0;
@@ -627,6 +658,39 @@ template [[host_name("nc_attn_sel_q8")]] kernel void nc_attn_sel<1>(device const
 
 #define NC_IXK(N, Q) template [[host_name(N)]] kernel void nc_ix_k<Q>(device const bfloat*, device const bfloat*, device const bfloat*, device void*, constant NcIx&, device const int4*, device float*, uint, uint, uint, uint);
 NC_IXK("nc_ix_k", 0) NC_IXK("nc_ix_k_b16", 1) NC_IXK("nc_ix_k_q8", 2)
+// the same scores, tiled over rows (NC_IX_TILE, lane ncopt 19 Dec): a simdgroup keeps its key in registers for RT query
+// rows instead of re-reading 512 B (f32 keys) per row; every (row, key) score is nc_ix_score's code on the same
+// inputs. grid (ceil(maxn / 8), ceil(T / RT)), 256 threads
+template <int QK, int RT>
+kernel void nc_ix_score_t(device const bfloat* Q [[buffer(0)]], device const bfloat* KW [[buffer(1)]],
+                          device const void* K [[buffer(2)]], device float* Sc [[buffer(3)]], constant NcIx& a [[buffer(4)]],
+                          device const int4* rt [[buffer(5)]], device const float* KS [[buffer(6)]],
+                          uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
+                          uint sg [[simdgroup_index_in_threadgroup]]) {
+  const int s = tg.x * 8 + sg, t0 = tg.y * RT;
+  int cached = -1;
+  float4 kv = 0;
+  for (int t = t0; t < min(t0 + RT, a.T); t++) {
+    const int n = rt[t].y + 1;
+    if (s >= n) continue;
+    if (rt[t].x != cached) {
+      cached = rt[t].x;
+      const size_t kr = (size_t)rt[t].x * a.ctx + s;
+      if (QK == 0) { device const float* k = (device const float*)K + kr * 128 + lane * 4; kv = float4(k[0], k[1], k[2], k[3]); }
+      else if (QK == 1) { device const bfloat* k = (device const bfloat*)K + kr * 128 + lane * 4; kv = float4(float(k[0]), float(k[1]), float(k[2]), float(k[3])); }
+      else { device const char* k = (device const char*)K + kr * 128 + lane * 4; kv = float4(float(k[0]), float(k[1]), float(k[2]), float(k[3])) * KS[kr]; }
+    }
+    float score = 0;
+    for (int h = 0; h < a.nh; h++) {
+      device const bfloat* q = Q + (size_t)t * a.ldq + h * 128 + lane * 4;
+      const float d = simd_sum(dot(float4(float(q[0]), float(q[1]), float(q[2]), float(q[3])), kv));
+      score = fma(float(KW[(size_t)t * a.ldk + 128 + h]) * a.wscale, max(d, 0.f), score);
+    }
+    if (lane == 0) Sc[(size_t)t * a.ctx + s] = score;
+  }
+}
+#define NC_IXST(N, Q) template [[host_name(N)]] kernel void nc_ix_score_t<Q, 16>(device const bfloat*, device const bfloat*, device const void*, device float*, constant NcIx&, device const int4*, device const float*, uint2, uint, uint);
+NC_IXST("nc_ix_score_t", 0) NC_IXST("nc_ix_score_t_b16", 1) NC_IXST("nc_ix_score_t_q8", 2)
 #define NC_IXS(N, Q) template [[host_name(N)]] kernel void nc_ix_score<Q>(device const bfloat*, device const bfloat*, device const void*, device float*, constant NcIx&, device const int4*, device const float*, uint2, uint, uint);
 NC_IXS("nc_ix_score", 0) NC_IXS("nc_ix_score_b16", 1) NC_IXS("nc_ix_score_q8", 2)
 
@@ -682,3 +746,6 @@ kernel void nc_spin(device float* x [[buffer(0)]], constant int& n [[buffer(1)]]
   for (int i = 0; i < n; i++) a = fma(a, 1.0000001f, 1e-7f);
   x[tid] = a;
 }
+
+template [[host_name("nc_ix_topk")]] kernel void nc_ix_topk<0>(device const float*, device int*, device int*, constant NcSel&, device const int4*, uint, uint, uint, uint);
+template [[host_name("nc_ix_topk_radix")]] kernel void nc_ix_topk<1>(device const float*, device int*, device int*, constant NcSel&, device const int4*, uint, uint, uint, uint);

@@ -594,12 +594,12 @@ __global__ void k_xqmv_g(const uint8_t* __restrict__ W, const uint8_t* __restric
 // value times a power of two), activations bf16, mma.sync m16n8k16 with f32 accumulation. The same products as k_xqmv in
 // another summation order (a reorder, not an approximation): KL-gated, not byte-identical.
 // tiles: [0] count, then (group, first pair in the group) per tile, from k_xtiles
-__global__ void k_xtiles(const int* plan, int E, int* tiles) {
+__global__ void k_xtiles(const int* plan, int E, int* tiles, int step) {
   if (threadIdx.x != 0) return;
   int n = 0;
   const int ng = plan[0];
   for (int g = 0; g < ng; g++)
-    for (int r = 0; r < plan[1 + 2 * E + g]; r += 16) { tiles[1 + 2 * n] = g; tiles[2 + 2 * n] = r; n++; }
+    for (int r = 0; r < plan[1 + 2 * E + g]; r += step) { tiles[1 + 2 * n] = g; tiles[2 + 2 * n] = r; n++; }
   tiles[0] = n;
 }
 __device__ __forceinline__ void mma16816(float* c, const uint32_t* a, const uint32_t* b) {
@@ -608,39 +608,54 @@ __device__ __forceinline__ void mma16816(float* c, const uint32_t* a, const uint
                : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
 }
 // grid (N / 128, max tiles); 128 threads = 4 warps, warp w covers outputs [w * 32, w * 32 + 32) of the block's 128
+// MT (NC_XMMA_MT, lane ncopt 19 Dec): a tile carries up to 16 x MT pairs of one expert, so each dequantised weight
+// slice in shared memory serves MT row groups (weight reads / MT); every row's mma sequence over K is unchanged
+template <int MT>
 __global__ void __launch_bounds__(128) k_xmma(const uint8_t* __restrict__ W, const uint8_t* __restrict__ Sc,
                                               const bf16* __restrict__ x, int ldx, int xdiv, const int* plan,
                                               const int* tiles, bf16* y, int N, int K, int E) {
   constexpr int KB = 32, PAD = 8;
-  __shared__ __align__(16) bf16 As[16][KB + PAD];
+  __shared__ __align__(16) bf16 As[16 * MT][KB + PAD];
   __shared__ __align__(16) bf16 Bs[128][KB + PAD];
   __shared__ float lut[16];
-  __shared__ int rows[16];
+  __shared__ int rows[16 * MT];
   const int t = blockIdx.y;
   if (t >= tiles[0]) return;
   const int g = tiles[1 + 2 * t], r0 = tiles[2 + 2 * t];
   const int e = plan[1 + g], s0 = plan[1 + E + g], cnt = plan[1 + 2 * E + g];
   const int* order = plan + 1 + 3 * E + s0;
-  const int m = min(16, cnt - r0), n0 = blockIdx.x * 128, tid = threadIdx.x, lane = tid & 31, wp = tid >> 5;
-  if (tid < 16) { lut[tid] = kFp4[tid]; rows[tid] = tid < m ? order[r0 + tid] : -1; }
+  const int m = min(16 * MT, cnt - r0), n0 = blockIdx.x * 128, tid = threadIdx.x, lane = tid & 31, wp = tid >> 5;
+  if (tid < 16) lut[tid] = kFp4[tid];
+  for (int i = tid; i < 16 * MT; i += 128) rows[i] = i < m ? order[r0 + i] : -1;
   __syncthreads();
-  float c[4][4];
+  float c[MT][4][4];
 #pragma unroll
-  for (int j = 0; j < 4; j++) for (int q = 0; q < 4; q++) c[j][q] = 0;
+  for (int u = 0; u < MT; u++) for (int j = 0; j < 4; j++) for (int q = 0; q < 4; q++) c[u][j][q] = 0;
   const uint8_t* wbase = W + ((size_t)e * N + n0) * (K / 2);
   const uint8_t* sbase = Sc + ((size_t)e * N + n0) * (K / 32);
+  // the next K slice's weights, scale and activations are loaded into registers while this slice's mma runs (lane ncopt,
+  // 19 Dec: the same values and arithmetic, only the load schedule changes)
+  constexpr int NA = (64 * MT + 127) / 128;
+  auto lda = [&](int k0, uint4* av) {
+#pragma unroll
+    for (int u = 0; u < NA; u++) {
+      const int i = tid + u * 128;
+      av[u] = make_uint4(0, 0, 0, 0);
+      if (i < 64 * MT) { const int r = i >> 2, q = i & 3; if (rows[r] >= 0) av[u] = *(const uint4*)(x + (size_t)(rows[r] / xdiv) * ldx + k0 + q * 8); }
+    }
+  };
+  uint4 av[NA], wv = *(const uint4*)(wbase + (size_t)tid * (K / 2));
+  float sc = e8m0(sbase[(size_t)tid * (K / 32)]);
+  lda(0, av);
   for (int k0 = 0; k0 < K; k0 += KB) {
-    // A: 16 rows x 32 bf16 (zero rows past m): 16 x 4 uint4, threads 0..63
-    if (tid < 64) {
-      const int r = tid >> 2, q = tid & 3;
-      uint4 v = make_uint4(0, 0, 0, 0);
-      if (rows[r] >= 0) v = *(const uint4*)(x + (size_t)(rows[r] / xdiv) * ldx + k0 + q * 8);
-      *(uint4*)&As[r][q * 8] = v;
+    // A: 16 x MT rows x 32 bf16 (zero rows past m)
+#pragma unroll
+    for (int u = 0; u < NA; u++) {
+      const int i = tid + u * 128;
+      if (i < 64 * MT) *(uint4*)&As[i >> 2][(i & 3) * 8] = av[u];
     }
     // B: 128 outputs x 32 k: thread tid dequantises output row tid (16 packed bytes + one E8M0 scale)
     {
-      const uint4 wv = *(const uint4*)(wbase + (size_t)tid * (K / 2) + k0 / 2);
-      const float sc = e8m0(sbase[(size_t)tid * (K / 32) + k0 / 32]);
       const uint8_t* wb = (const uint8_t*)&wv;
       __align__(16) bf16 tmp[32];
 #pragma unroll
@@ -648,33 +663,45 @@ __global__ void __launch_bounds__(128) k_xmma(const uint8_t* __restrict__ W, con
 #pragma unroll
       for (int q = 0; q < 4; q++) *(uint4*)&Bs[tid][q * 8] = *(const uint4*)&tmp[q * 8];
     }
+    if (k0 + KB < K) {
+      wv = *(const uint4*)(wbase + (size_t)tid * (K / 2) + (k0 + KB) / 2);
+      sc = e8m0(sbase[(size_t)tid * (K / 32) + (k0 + KB) / 32]);
+      lda(k0 + KB, av);
+    }
     __syncthreads();
 #pragma unroll
     for (int kk = 0; kk < KB; kk += 16) {
       const int gr = lane >> 2, gc = (lane & 3) * 2;
-      uint32_t a[4];
-      a[0] = *(const uint32_t*)&As[gr][kk + gc];
-      a[1] = *(const uint32_t*)&As[gr + 8][kk + gc];
-      a[2] = *(const uint32_t*)&As[gr][kk + gc + 8];
-      a[3] = *(const uint32_t*)&As[gr + 8][kk + gc + 8];
+      uint32_t b[4][2];
 #pragma unroll
       for (int j = 0; j < 4; j++) {
         const int n = wp * 32 + j * 8 + gr;
-        uint32_t b[2];
-        b[0] = *(const uint32_t*)&Bs[n][kk + gc];
-        b[1] = *(const uint32_t*)&Bs[n][kk + gc + 8];
-        mma16816(c[j], a, b);
+        b[j][0] = *(const uint32_t*)&Bs[n][kk + gc];
+        b[j][1] = *(const uint32_t*)&Bs[n][kk + gc + 8];
+      }
+#pragma unroll
+      for (int u = 0; u < MT; u++) {
+        if (u * 16 >= m) break;
+        uint32_t a[4];
+        a[0] = *(const uint32_t*)&As[u * 16 + gr][kk + gc];
+        a[1] = *(const uint32_t*)&As[u * 16 + gr + 8][kk + gc];
+        a[2] = *(const uint32_t*)&As[u * 16 + gr][kk + gc + 8];
+        a[3] = *(const uint32_t*)&As[u * 16 + gr + 8][kk + gc + 8];
+#pragma unroll
+        for (int j = 0; j < 4; j++) mma16816(c[u][j], a, b[j]);
       }
     }
     __syncthreads();
   }
   const int gr = lane >> 2, gc = (lane & 3) * 2;
 #pragma unroll
-  for (int j = 0; j < 4; j++) {
-    const int n = n0 + wp * 32 + j * 8 + gc;
-    if (gr < m) { bf16* o = y + (size_t)rows[gr] * N + n; o[0] = f2b(c[j][0]); o[1] = f2b(c[j][1]); }
-    if (gr + 8 < m) { bf16* o = y + (size_t)rows[gr + 8] * N + n; o[0] = f2b(c[j][2]); o[1] = f2b(c[j][3]); }
-  }
+  for (int u = 0; u < MT; u++)
+#pragma unroll
+    for (int j = 0; j < 4; j++) {
+      const int n = n0 + wp * 32 + j * 8 + gc, r = u * 16 + gr;
+      if (r < m) { bf16* o = y + (size_t)rows[r] * N + n; o[0] = f2b(c[u][j][0]); o[1] = f2b(c[u][j][1]); }
+      if (r + 8 < m) { bf16* o = y + (size_t)rows[r + 8] * N + n; o[0] = f2b(c[u][j][2]); o[1] = f2b(c[u][j][3]); }
+    }
 }
 
 // ---- routed combine: r = bf16(sum_j wt ye); out = w rmsnorm(r); grid T x 256
@@ -803,7 +830,9 @@ __global__ void __launch_bounds__(256) k_ix_score_t(const bf16* Qx, const bf16* 
       float score = 0;
       for (int h = 0; h < 4; h++) {
         const float* q = &qs[r][h * 128 + lane * 4];
-        const float d = wsum(q[0] * kv.x + q[1] * kv.y + q[2] * kv.z + q[3] * kv.w);  // k_ix_score's expression
+        // k_ix_score's arithmetic as nvcc 13.5 compiles it (its SASS, lane ncopt 19 Dec): FMUL q1 ky, then FFMA q0 kx,
+        // q2 kz, q3 kw, spelled out so this kernel cannot contract differently
+        const float d = wsum(__fmaf_rn(q[3], kv.w, __fmaf_rn(q[2], kv.z, __fmaf_rn(q[0], kv.x, __fmul_rn(q[1], kv.y)))));
         score = fmaf(ws[r][h], fmaxf(d, 0.f), score);
       }
       if (lane == 0) Sc[(size_t)(r0 + r) * ctx + s] = score;
@@ -815,6 +844,7 @@ __device__ __forceinline__ uint32_t ord_key(float f) {
   return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
 }
 // per row: the topk largest scores (ties: lower key), listed in ascending key order; grid T x 1024
+template <bool RADIX>
 __global__ void __launch_bounds__(1024) k_ix_topk(const float* Sc, int* idx, int* cnt, int topk, int ctx, const int4* rt) {
   __shared__ uint32_t red[32], scan_gt[1024], scan_eq[1024];
   const int t = blockIdx.x, tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
@@ -827,6 +857,34 @@ __global__ void __launch_bounds__(1024) k_ix_topk(const float* Sc, int* idx, int
   }
   const float* sc = Sc + (size_t)t * ctx;
   uint32_t th = 0;
+  if (RADIX) {
+    // the same threshold (the topk-th largest key, which is what the bit bisection finds) by an 8-bit radix select:
+    // 4 passes over the row instead of 32 (lane ncopt, 19 Dec); per-warp histograms, then a fixed-order scan
+    __shared__ uint32_t hist[32][256];
+    __shared__ uint32_t sel[2];
+    uint32_t prefix = 0, mask = 0, need = (uint32_t)topk;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+      for (int i = lane; i < 256; i += 32) hist[w][i] = 0;
+      __syncthreads();
+      for (int s = tid; s < n; s += 1024) {
+        const uint32_t k = ord_key(sc[s]);
+        if ((k & mask) == prefix) atomicAdd(&hist[w][(k >> shift) & 255], 1u);
+      }
+      __syncthreads();
+      if (tid < 256) { uint32_t c = 0; for (int i = 0; i < 32; i++) c += hist[i][tid]; hist[0][tid] = c; }
+      __syncthreads();
+      if (tid == 0) {
+        uint32_t c = 0;
+        int d = 255;
+        for (; d > 0; d--) { if (c + hist[0][d] >= need) break; c += hist[0][d]; }
+        sel[0] = (uint32_t)d; sel[1] = need - c;
+      }
+      __syncthreads();
+      prefix |= sel[0] << shift; mask |= 255u << shift; need = sel[1];
+      __syncthreads();
+    }
+    th = prefix;
+  } else
   for (int bit = 31; bit >= 0; bit--) {
     const uint32_t cand = th | (1u << bit);
     uint32_t c = 0;
@@ -1403,7 +1461,8 @@ void Model::attn(const Layer& y, int T, int maxn) {
         else if (ixq == 1) k_ix_score<1><<<g, 256, 0, st>>>(ixqo, ixkwo, ixk[ai], ixsc, max_ctx, 512, kIxN, ws, (const int4*)rtab, nullptr);
         else k_ix_score<2><<<g, 256, 0, st>>>(ixqo, ixkwo, ixk[ai], ixsc, max_ctx, 512, kIxN, ws, (const int4*)rtab, ixs[ai]);
       }
-      k_ix_topk<<<T, 1024, 0, st>>>(ixsc, ixidx, ixcnt, cfg.topk, max_ctx, (const int4*)rtab);
+      if (ix_radix) k_ix_topk<true><<<T, 1024, 0, st>>>(ixsc, ixidx, ixcnt, cfg.topk, max_ctx, (const int4*)rtab);
+      else k_ix_topk<false><<<T, 1024, 0, st>>>(ixsc, ixidx, ixcnt, cfg.topk, max_ctx, (const int4*)rtab);
       sel_idx = ixidx; sel_cnt = ixcnt;
     }
   }
@@ -1438,20 +1497,24 @@ void Model::moe(const Layer& y, int T) {
   // prefill rows [Tg, T): tensor-core tiles (NC_MOE_MMA) or per pair. The MMA plan groups the pairs [Rg, R) by expert.
   const bool mma = moe_mma && R - Rg >= std::min(moe_mma_min, std::max(1, moe_mma_decode_min > 0 ? moe_mma_decode_min : moe_mma_min));
   int* pplan = xplan + (1 + 3 * (size_t)cfg.E + (size_t)max_tokens * cfg.K);
-  const int maxtiles = (R - Rg) / 16 + cfg.E;
+  const int mt = xmma_mt == 2 || xmma_mt == 4 ? xmma_mt : 1;
+  const int maxtiles = (R - Rg) / (16 * mt) + cfg.E;
+  auto xmma = [&](const uint8_t* w, const uint8_t* sc, const bf16* xx, int ldx, int xdiv, bf16* yy, int N, int K) {
+    if (mt == 4) k_xmma<4><<<dim3(N / 128, maxtiles), 128, 0, st>>>(w, sc, xx, ldx, xdiv, pplan, xtiles, yy, N, K, cfg.E);
+    else if (mt == 2) k_xmma<2><<<dim3(N / 128, maxtiles), 128, 0, st>>>(w, sc, xx, ldx, xdiv, pplan, xtiles, yy, N, K, cfg.E);
+    else k_xmma<1><<<dim3(N / 128, maxtiles), 128, 0, st>>>(w, sc, xx, ldx, xdiv, pplan, xtiles, yy, N, K, cfg.E);
+  };
   if (mma) {
     k_xplan<<<1, cfg.E, 0, st>>>(idx + Rg, R - Rg, cfg.E, pplan);
-    k_xtiles<<<1, 32, 0, st>>>(pplan, cfg.E, xtiles);
-    k_xmma<<<dim3(cfg.Fe / 128, maxtiles), 128, 0, st>>>(y.e1w, y.e1s, lat + (size_t)Tg * cfg.Lat, cfg.Lat, cfg.K, pplan, xtiles,
-                                                         eh + (size_t)Rg * cfg.Fe, cfg.Fe, cfg.Lat, cfg.E);
+    k_xtiles<<<1, 32, 0, st>>>(pplan, cfg.E, xtiles, 16 * mt);
+    xmma(y.e1w, y.e1s, lat + (size_t)Tg * cfg.Lat, cfg.Lat, cfg.K, eh + (size_t)Rg * cfg.Fe, cfg.Fe, cfg.Lat);
   } else if (R > Rg)
     k_xqmv<<<dim3(cdiv(cfg.Fe, 8), R - Rg), 256, 0, st>>>(y.e1w, y.e1s, lat, cfg.Lat, lhs + Rg, idx + Rg, eh + (size_t)Rg * cfg.Fe,
                                                          cfg.Fe, cfg.Lat);
   k_relu2<true><<<dim3(cdiv(cfg.Fe, 256), R), 256, 0, st>>>(eh, R, cfg.Fe, cfg.clamp);
   if (Rg) k_xqmv_g<<<dim3(cdiv(cfg.Lat, 8), Rg), 256, 0, st>>>(y.e2w, y.e2s, eh, cfg.Fe, 1, xplan, ye, cfg.Lat, cfg.Fe, cfg.E);
   if (mma)
-    k_xmma<<<dim3(cfg.Lat / 128, maxtiles), 128, 0, st>>>(y.e2w, y.e2s, eh + (size_t)Rg * cfg.Fe, cfg.Fe, 1, pplan, xtiles,
-                                                          ye + (size_t)Rg * cfg.Lat, cfg.Lat, cfg.Fe, cfg.E);
+    xmma(y.e2w, y.e2s, eh + (size_t)Rg * cfg.Fe, cfg.Fe, 1, ye + (size_t)Rg * cfg.Lat, cfg.Lat, cfg.Fe);
   else if (R > Rg)
     k_xqmv<<<dim3(cdiv(cfg.Lat, 8), R - Rg), 256, 0, st>>>(y.e2w, y.e2s, eh, cfg.Fe, iota + Rg, idx + Rg, ye + (size_t)Rg * cfg.Lat,
                                                           cfg.Lat, cfg.Fe);

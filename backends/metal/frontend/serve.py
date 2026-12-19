@@ -803,6 +803,9 @@ class Engine:
                 q = self.queues.get(rid)
                 if q is None:
                     continue
+                if "ka" in ev:  # an engine keepalive (long prefill): wakes next_event, no stall / queue accounting
+                    q.put_nowait(ev)
+                    continue
                 why = None
                 if "done" not in ev and q.qsize() >= LIM.event_queue:
                     # The consumer (a client that stopped reading its stream) is that far behind: the request ends
@@ -1562,13 +1565,19 @@ def _abandoned(rid=None):
 
 
 async def next_event(q, rid=None):
-    """The request's next engine event, or _abandoned() after INFERD_EVENT_TIMEOUT seconds without one."""
-    if not LIM.event_timeout:
-        return await q.get()
-    try:
-        return await asyncio.wait_for(q.get(), LIM.event_timeout)
-    except asyncio.TimeoutError:
-        return _abandoned(rid)
+    """The request's next engine event, or _abandoned() after INFERD_EVENT_TIMEOUT seconds without one. A keepalive
+    ({"id", "ka"}: nc_server during a long prefill, lane ncopt 19 Dec) counts as an engine event for the timeout and is
+    not returned."""
+    while True:
+        if not LIM.event_timeout:
+            ev = await q.get()
+        else:
+            try:
+                ev = await asyncio.wait_for(q.get(), LIM.event_timeout)
+            except asyncio.TimeoutError:
+                return _abandoned(rid)
+        if "ka" not in ev:
+            return ev
 
 
 # ---- Client disconnects (Codex review 2026-11-04, R07). A non-streaming request waits for the engine without reading

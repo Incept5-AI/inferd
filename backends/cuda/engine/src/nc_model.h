@@ -118,7 +118,7 @@ struct Model {
   // cores) instead of CUTLASS' 128-row tiles: a reorder; 0 = off
   // DSA indexer scores in 16-row x 64-key tiles (k_ix_score_t; keys read once per 16 rows). OFF by default: its logits
   // differ from k_ix_score's at 8k / 32k (18 Dec byte check), and 32k prefill gained ~3%; NC_IX_TILE=1 opt-in (a reorder)
-  const bool ix_tile = getenv("NC_IX_TILE") && atoi(getenv("NC_IX_TILE"));
+  const bool ix_tile = !getenv("NC_IX_TILE") || atoi(getenv("NC_IX_TILE"));  // default on since 19 Dec (ncopt: byte-identical, 128k +41%)
   const int skinny_max = std::min(128, getenv("NC_SKINNY_MAX") ? atoi(getenv("NC_SKINNY_MAX")) : 0);
   int* xplan = nullptr;
   int* xtiles = nullptr;
@@ -129,6 +129,11 @@ struct Model {
   // batched decode / verify rows' experts on k_xmma once a step carries >= this many pairs (160 = 16 decoders): a reorder
   // (formal D10 with every decode row forced onto it, 18 Dec); one-row decode and verify (10-40 pairs) stay bit-identical.
   // Rows lose batch invariance once >= 16 decode together (D16). 0 = the grouped GEMV for every decode row
+  // NC_IX_RADIX (lane ncopt, 19 Dec): the indexer's top-k threshold by an 8-bit radix select (4 passes over a row's
+  // scores instead of 32 bisection passes); the same threshold, so the same selected keys
+  const bool ix_radix = !getenv("NC_IX_RADIX") || atoi(getenv("NC_IX_RADIX"));
+  // NC_XMMA_MT (lane ncopt, 19 Dec): k_xmma tiles of 16 x MT pairs (1, 2 or 4); each row's arithmetic is unchanged
+  const int xmma_mt = getenv("NC_XMMA_MT") ? atoi(getenv("NC_XMMA_MT")) : 4;
   const int moe_mma_decode_min = getenv("NC_MOE_MMA_DECODE_MIN") ? atoi(getenv("NC_MOE_MMA_DECODE_MIN")) : 160;
 
   Model(const std::string& dir, const JVal& params, int max_tokens, int n_slots, int max_ctx, int max_out,

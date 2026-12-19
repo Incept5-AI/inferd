@@ -56,7 +56,7 @@ docker run -d --name ${FE_NAME:-isfe} --network host --user $(id -u):$(id -g) -e
   -e PYTHONDONTWRITEBYTECODE=1 $([ "$VISION" = 1 ] && echo "--gpus all -e VISION=1") \
   $(for v in INFERD_IMAGE_MAX_COUNT INFERD_IMAGE_REQ_BYTES INFERD_IMAGE_REQ_PIXELS INFERD_MAX_PREPROCESS MALLOC_ARENA_MAX \
              INFERD_MAX_INFLIGHT_MB INFERD_IMAGE_DECODE INFERD_IMAGE_CACHE INFERD_IMAGE_DECODE_TIMEOUT INFERD_SAMPLING_DEFAULTS \
-             INFERD_NC_THINK_OFF INFERD_VISION_FEATURE_CACHE_MIB NC_VISION_BF16 NC_VISION_PATCH_BUDGET VISION_RETRY_S; do
+             INFERD_NC_THINK_OFF INFERD_EVENT_TIMEOUT INFERD_VISION_FEATURE_CACHE_MIB NC_VISION_BF16 NC_VISION_PATCH_BUDGET VISION_RETRY_S; do
        [ -n "${!v:-}" ] && echo "-e $v=${!v}"; done) \
   -v "$SNAP":/snap:ro -v $VIEW:/view:ro -v $FENC:/fe:ro -v $RUN:/run_nc \
   --entrypoint python3 vllm/vllm-openai:v0.32.0 -I /fe/serve.py --model /view --max-model-len $MAX_CTX \
