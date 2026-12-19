@@ -70,6 +70,12 @@ int main(int argc, char** argv) {
   if (argc < 3) { fprintf(stderr, "usage: nc_server <model_dir> <socket> [max_running] [max_ctx] [prefill_rows]\n"); return 1; }
   const int max_running = argc > 3 ? atoi(argv[3]) : 4, max_ctx = argc > 4 ? atoi(argv[4]) : 2048;
   const int pf_rows = argc > 5 ? atoi(argv[5]) : 512;
+  // NC_PF_IDLE (lane ncopt, 19 Dec): a round with no request decoding takes up to this many prefill rows (default 2048;
+  // 0 = prefill_rows). Rows compute the same in any chunk size (Mac: sorted experts / row kernels per row; Spark: k_xmma
+  // and the GEMMs per row), so this only changes how fast a prefill goes when nobody waits for a token: the routed
+  // experts' weights are read once per step, so 4x the rows read them a quarter as often (Spark 8k: +43% with
+  // NC_XMMA_MT=4). With decoders in the round the budget stays prefill_rows, so their tokens do not wait longer.
+  const int pf_idle = std::max(pf_rows, knob::i(KN::NC_PF_IDLE));
   // MTP drafting (lane nemochonk, 17 Dec): depth 1..3 with the checkpoint's MTP head, single user only (max_running 1),
   // greedy requests without logits processing; verify in one step, GDP state rollback from the verify tapes.
   const int mtp_k = argc > 6 ? atoi(argv[6]) : 0;
@@ -89,10 +95,10 @@ int main(int argc, char** argv) {
     // kernels); the tapes (31.6 MB a row) are sized for that many rows
     const int draft_seqs = std::min(max_running, kMaxDraftSeqs);
     const int vrows = std::min(kMaxVerifyRows, draft_seqs * (mtp_k + 1));
-    nc::Model m(argv[1], params, pf_rows + max_running + draft_seqs * mtp_k, nslot, cap, std::max(max_running, draft_seqs * (mtp_k + 1)), mtp_k > 0);
+    nc::Model m(argv[1], params, pf_idle + max_running + draft_seqs * mtp_k, nslot, cap, std::max(max_running, draft_seqs * (mtp_k + 1)), mtp_k > 0);
     if (mtp_k) { m.enable_spec(vrows); fprintf(stderr, "nc_server: MTP drafter on, depth %d (greedy and sampled requests)\n", mtp_k); }
-    fprintf(stderr, "nc_server: loaded %.1f GiB in %.0f s; %d slots x %d tokens, %d prefill rows a step; %.1f GiB device memory in use (of %.1f; unified)%s\n",
-            m.weight_bytes / 1073741824.0, now() - t0, nslot, cap, pf_rows, gpu_used_gib(), gpu_total_gib(), m.dsa ? "; DSA indexer on" : "");
+    fprintf(stderr, "nc_server: loaded %.1f GiB in %.0f s; %d slots x %d tokens, %d prefill rows a step (%d with nothing decoding); %.1f GiB device memory in use (of %.1f; unified)%s\n",
+            m.weight_bytes / 1073741824.0, now() - t0, nslot, cap, pf_rows, pf_idle, gpu_used_gib(), gpu_total_gib(), m.dsa ? "; DSA indexer on" : "");
     std::vector<Slot> slots(nslot);
     // NC_SNAP_SYS=N (lane nc-spark, 18 Dec; default 4096, 0 = off): a prompt whose leading system prompt (BOS, then
     // [SYSTEM_PROMPT]..[/SYSTEM_PROMPT] blocks) is >= N tokens gets a prefill chunk boundary and a state snapshot at its end,
@@ -227,7 +233,7 @@ int main(int argc, char** argv) {
           const int P = (int)r->prompt.size();
           const int snap_at = P >= 2 && r->prompt[P - 2] == 34 && r->prompt[P - 1] == 35 ? P - 2 : P;
           const int pos = (int)r->fed.size();
-          const int n = std::min<int>(pf_rows, stop_at(r, pos, snap_at, P, pf_rows) - pos);
+          const int n = std::min<int>(pf_idle, stop_at(r, pos, snap_at, P, pf_idle) - pos);
           const double t1 = now();
           m.step(r->slot, r->prompt.data() + pos, pos, n, 1, r->embeds.empty() ? nullptr : r->embeds.data(),
                  r->eix.empty() ? nullptr : r->eix.data() + pos);
@@ -311,7 +317,7 @@ int main(int argc, char** argv) {
         if (!pre.empty()) {
           std::vector<nc::Model::Seq> seqs;
           std::vector<Req*> who;
-          take_prefill(pre, pf_rows, [&](Req* r, int pos, int n) {
+          take_prefill(pre, pre.size() < rs.size() ? pf_rows : pf_idle, [&](Req* r, int pos, int n) {
             seqs.push_back({r->slot, pos, n, r->prompt.data() + pos, 1, r->embeds.empty() ? nullptr : r->embeds.data(),
                             r->eix.empty() ? nullptr : r->eix.data() + pos});
             who.push_back(r);
@@ -496,7 +502,7 @@ int main(int argc, char** argv) {
           Req* r = static_cast<Req*>(x);
           if (!r->cancelled && !r->ended && !r->decoding) pre.push_back(r);
         }
-        take_prefill(pre, pf_rows, [&](Req* r, int pos, int n) {
+        take_prefill(pre, who.empty() ? pf_idle : pf_rows, [&](Req* r, int pos, int n) {
           seqs.push_back({r->slot, pos, n, r->prompt.data() + pos, 1, r->embeds.empty() ? nullptr : r->embeds.data(),
                           r->eix.empty() ? nullptr : r->eix.data() + pos});
           who.push_back(r);
