@@ -58,7 +58,9 @@ inline void Qwen35::gqmm(Enc& e, const BufRef& A, const MoeW& W, const BufRef& C
     // Auto (q4opt, 19 Dec): 32-row tiles from 4 rows an expert (before: 64 from 16). An M6 GPU, Qwen4-35B shapes, a
     // 1,024-token step (8,192 routed rows, ~32 an expert), random blocks, ms a launch: IQ4_XS gate/up 64-row 8.27, 32-row
     // 7.48; Q4_K down 4.98 / 4.19 (the 64-row tiles run half empty); every tile shape writes the same bytes (scratch qbench).
-    const int tm = !nax ? 32 : nax_mode == 16 || nax_mode == 32 || nax_mode == 64 ? nax_mode : per >= 4 ? 32 : 16;
+    // NVFP4 stacks (types 100 / 101: Basalt packs, nvfp4-mac) keep the 0.8.0 rule: their tile shapes were not byte-compared.
+    const bool q4o = W.gt < 100;
+    const int tm = !nax ? 32 : nax_mode == 16 || nax_mode == 32 || nax_mode == 64 ? nax_mode : per >= (q4o ? 1 << 30 : 16) ? 64 : per >= 4 ? 32 : 16;
     struct { int R, E, TM; } ta{R, W.E, tm};
     e.k("gg_tiles").buf(0, moffs).buf(1, gg_tiles).args(2, ta);  // (expert, row tile) list, once per launch
     e.threads(S3(1), S3(1));
@@ -71,7 +73,8 @@ inline void Qwen35::gqmm(Enc& e, const BufRef& A, const MoeW& W, const BufRef& C
       // (Q6_K 4.27 vs 4.73, Q8_0 3.44 vs 3.80). Same bytes as every other shape.
       const bool wide_auto = W.gt == 12 || W.gt == 13 || W.gt == 23;
       const bool wide = (wide_k == 1 || (wide_k == 2 && wide_auto)) && tm >= 32 && W.N % 128 == 0 && W.K % 64 == 0;
-      static const bool reg = knob::on(KN::GGUF_NAX_REG);  // q4opt: register-resident epilogue indices (same bits)
+      static const bool reg_k = knob::on(KN::GGUF_NAX_REG);  // q4opt: register-resident epilogue indices (same bits)
+      const bool reg = reg_k && (q4o || knob::user_set(KN::GGUF_NAX_REG));
       snprintf(nm, sizeof nm, "gg_gqmm_nax_%u_m%d%s%s", W.gt, tm, wide ? "_n128" : "", reg ? "_r" : "");
       e.k(nm).buf(0, A).buf(1, W.wq).buf(4, gg_tiles).buf(5, C).args(6, a);
       if (W.nvs.buf) e.buf(2, W.nvs);  // NVFP4 type 101: the weight_scale_2 table
