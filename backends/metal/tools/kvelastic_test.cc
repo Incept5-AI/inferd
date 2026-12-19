@@ -44,7 +44,7 @@ struct Engine {
     };
     m.on_batch = [this] {  // runs in set_batch: every block a step reads or writes must be mapped
       if (!sc->ek) return;
-      for (auto* bl : m.h.seq_blocks)
+      for (auto* bl : sc->step_host.seq_blocks)  // this step's tables (m.h is still the previous step's here: stale pointers)
         for (int b : *bl) CHECK(mapped[b / kE], "block %d in unmapped extent %d", b, b / kE);
     };
     if (!elastic) return;

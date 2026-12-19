@@ -11,6 +11,7 @@
 //   build/srvproto_test --record F  # write the output to F
 #include <algorithm>
 #include <cmath>
+#include <climits>
 #include <cstdio>
 #include <cstring>
 #include <deque>
@@ -315,7 +316,9 @@ int invariants(const std::vector<std::string>& lines) {
       continue;
     }
     if (l.rfind("EVENT ", 0) == 0 || l.rfind("OPDONE ", 0) == 0) continue;  // synthetic events: JSON only
-    const long long id = (long long)v["id"].n;
+    // An id outside long long (the golden file's u64-max case) gets one shared key: casting it is undefined (UBSan).
+    const double idn = v["id"].n;
+    const long long id = idn >= -9.2e18 && idn <= 9.2e18 ? (long long)idn : LLONG_MIN;
     if (v.has("t")) toks[sec][id]++;
     const int stop = v.has("done") && v.has("stop_tok") && v["stop_tok"].n >= 0 ? 1 : 0;
     if (v.has("done") && v.has("c") && (long long)v["c"].n != toks[sec][id] + stop) {

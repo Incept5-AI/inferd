@@ -140,13 +140,8 @@ clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framew
 clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation tools/stephost_test.mm -o build/stephost_test  # host-only: StepHost context before rows (Flash-Next PLE n-grams)
 zsh tools/core_check.sh  # host-only: src/core/*.h compile as plain C++ with no Metal include (P15)
 python3 tools/exact_lint.py  # host-only: exact-kernel flags and no cross-threadgroup handoff (C2)
-build/registry_test  # host-only: option-kind rules and the reviewed exact / fast differences (Q1)
-build/srvproto_test  # host-only: src/core/srv_proto.h reproduces tools/testdata/srvproto_golden.txt (every server dialect)
-build/srvconn_test  # host-only: the shared reader delivers what server.mm's / ink_server's / glm5f_server's readers did
-build/sampler_test  # host-only: srv::sample reproduces tools/testdata/sampler_golden.txt (65,280 seeded draws)
-build/srvloop_test  # host-only: the shared request loop as a client sees it (stub model: tokens, stops, cancels, admission, disconnect)
-build/kvelastic_test > /dev/null  # host-only: elastic KV grows, gives back, never maps out a live block, same tokens as a fixed pool
-build/schedloop_test  # host-only: the real Scheduler under srv::serve gives 249ba8e's bytes, step for step (lockstep stub model)
+zsh tools/host_tests.sh check  # tools/host_tests.txt: every listed host test has a source and a compile line above (R6)
+zsh tools/host_tests.sh run  # every host-only test in tools/host_tests.txt (the list release_gate.sh and CI run too; R6)
 python3 tools/knob_lint.py  # host-only: every knob read through the registry; gate EXACT and docs/KNOBS.md current (Q1)
 # Inkling 2 Mini (branch inkling): its own metallib (inkling kernels, built without fast math, + MLX's NAX bf16 GEMM,
 # MLX's FP-quantized gathered kernels for the NVFP4 / MXFP8 experts and moe_sort / moe_gather) and the test tool.

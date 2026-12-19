@@ -24,6 +24,8 @@ if [[ -z ${SKIP_BUILD:-} ]]; then
   ./build.sh || die "build.sh failed"
 fi
 bins=(inferd ink_server ds_server nc_server load_plan decode_test spec_test spec_sample_test grammar_test json_test spill_test weights_test stephost_test lproc_test snapgap_test route_test gqmm_test mtp_table_test ds_depth_test)  # inferd, ink_server (run.sh: Inkling 2 Mini), nc_server (run.sh: NemoChonk Nano), load_plan (run.sh plan) + what release_gate.sh runs
+bins=(${(u)bins} ${(f)"$(zsh tools/host_tests.sh list | cut -d' ' -f1)"})  # + every host test release_gate.sh runs (tools/host_tests.txt, R6)
+bins=(${(u)bins})
 for b in $bins; do [[ -x build/$b ]] || die "build/$b is missing: run ./build.sh"; done
 for l in core inkling nemochonk; do [[ -f build/$l.metallib ]] || die "build/$l.metallib is missing: run ./build.sh"; done
 
@@ -54,6 +56,8 @@ for b in $bins; do cp -p build/$b $D/build/; done
 cp -p build/core.metallib build/inkling.metallib build/nemochonk.metallib $D/build/
 cp -p run.sh install.sh requirements.txt $D/
 cp -p tools/models.zsh tools/release_gate.sh tools/ref_logits.py tools/tie_check.py tools/test_ref_logits.py $D/tools/
+cp -p tools/host_tests.sh tools/host_tests.txt $D/tools/  # release_gate.sh runs the host-test list through it (R6)
+mkdir -p $D/tools/testdata && cp -p tools/testdata/srvproto_golden.txt tools/testdata/sampler_golden.txt $D/tools/testdata/  # read by srvproto_test / sampler_test
 # The gate harness (P3): its Python (the reference adapters live in gate/refs/; tools/ref_logits.py and tie_check.py are
 # shims to them) and, when gate/tools/build.sh ran, its three harness binaries. No .mm sources ship.
 mkdir -p $D/gate/refs && cp -p gate/*.py gate/README.md $D/gate/ && cp -p gate/refs/*.py gate/refs/*.md $D/gate/refs/
@@ -113,7 +117,7 @@ Optional check of this build on your Mac (a few minutes, no other model running)
 \`build/BUILD-INFO\` records the commit, the macOS target and the binaries' hashes. Licence: Apache 2.0 (LICENSE);
 third-party notices: NOTICE.
 EOF
-chmod 755 $D/run.sh $D/install.sh $D/tools/release_gate.sh
+chmod 755 $D/run.sh $D/install.sh $D/tools/release_gate.sh $D/tools/host_tests.sh
 
 # Self-containment: every file run.sh, install.sh and the gate use is present; no sources slipped in
 for f in build/inferd build/ink_server build/ds_server build/nc_server build/load_plan build/core.metallib build/inkling.metallib build/nemochonk.metallib tools/nc_hfview.py frontend/templates/nemochonk.jinja frontend/profiles/nemochonk.py tools/ds_engram_tables.py tools/qwen4_ple_multipliers.py frontend/templates/deepseek-v4.1-flash.jinja frontend/templates/qwen4-35b-a3b.jinja frontend/tokview.py build/BUILD-INFO run.sh install.sh requirements.txt tools/models.zsh \
@@ -126,6 +130,9 @@ for f in ${(u)${(f)"$(grep -o -E 'build/[a-z_0-9]+|tools/[a-z_0-9]+\.py' tools/r
          ${(u)${(f)"$(sed -n 's/^for t in \(test_[a-z_ ]*\); do$/\1/p' tools/release_gate.sh | tr ' ' '\n' | sed 's|^|frontend/|; s|$|.py|')"}}; do
   [[ $f == build/core ]] && f=build/core.metallib
   [[ -f $D/$f ]] || die "staging is missing $f (used by release_gate.sh)"
+done
+for f in ${(f)"$(zsh tools/host_tests.sh list | cut -d' ' -f1)"}; do  # ... and every host test it runs from the list
+  [[ -x $D/build/$f ]] || die "staging is missing build/$f (tools/host_tests.txt, run by release_gate.sh)"
 done
 for f in ${(u)${(f)"$(grep -o -E 'frontend && [^ ]+ [a-z_0-9]+\.py|frontend && [A-Z_]+=[^ ]+ [^ ]+ [a-z_0-9]+\.py' tools/release_gate.sh | grep -o -E '[a-z_0-9]+\.py$')"}}; do
   [[ -f $D/frontend/$f ]] || die "staging is missing frontend/$f (used by release_gate.sh)"

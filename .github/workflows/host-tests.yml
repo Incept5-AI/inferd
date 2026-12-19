@@ -79,19 +79,12 @@ jobs:
       - name: Exact-kernel flags and no cross-threadgroup handoff (exact_lint)
         working-directory: backends/metal
         run: python3 tools/exact_lint.py
-      - name: Host-only tests (as build.sh builds them; no GPU, no model)
+      - name: Host-only tests (tools/host_tests.txt, the list build.sh and release_gate.sh run; ASan + UBSan)
         working-directory: backends/metal
         run: |
-          mkdir -p build
-          for t in registry_test snapgap_test kvelastic_test mtp_table_test route_test lproc_test srvproto_test srvconn_test sampler_test srvloop_test; do
-            clang++ -std=c++20 -O2 -Isrc tools/$t.cc -o build/$t
-          done
-          clang++ -std=c++20 -O2 -fobjc-arc -framework Foundation -Isrc tools/schedloop_test.mm -o build/schedloop_test
-          clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation tools/stephost_test.mm -o build/stephost_test
-          for t in registry_test snapgap_test mtp_table_test route_test lproc_test srvproto_test srvconn_test sampler_test srvloop_test schedloop_test stephost_test; do
-            echo "== $t"; ./build/$t
-          done
-          echo "== kvelastic_test"; ./build/kvelastic_test > /dev/null
+          zsh tools/host_tests.sh check
+          zsh tools/host_tests.sh build --without metallib -- -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer
+          zsh tools/host_tests.sh run --without metallib
       - name: Knob registry, gate presets and docs/KNOBS.md (knob_lint)
         working-directory: backends/metal
         run: python3 tools/knob_lint.py

@@ -1,0 +1,29 @@
+# The host-only test list (refactor R6, 19 Dec 2026): tests that need no GPU work and no model. One list, read by
+# tools/host_tests.sh, which build.sh, tools/release_gate.sh and CI (.github/workflows/host-tests.yml) all call, so the
+# three runners can no longer drift apart. Add a test here, not to a runner.
+#
+# Columns: name, kind, args (- for none), needs (- for nothing).
+#   kind:  cc    tools/<name>.cc, plain C++ (-Isrc -ffp-contract=off)
+#          objc  tools/<name>.mm with Foundation
+#          mtl   tools/<name>.mm with Metal + Foundation + IOKit + IOSurface (links Metal; does no GPU work)
+#   needs: metallib  reads build/core.metallib (CI's lint job has none: `host_tests.sh run --without metallib`)
+# build.sh keeps its own compile line for every test (its flags make the shipped binaries); `host_tests.sh check`
+# fails when a test listed here is not built by build.sh.
+grammar_test      cc    -     -
+json_test         cc    -     -
+lproc_test        cc    -     -
+spill_test        cc    -     -
+snapgap_test      cc    -     -
+mtp_table_test    cc    -     -
+route_test        cc    -     -
+registry_test     cc    -     -
+srvproto_test     cc    -     -
+srvconn_test      cc    -     -
+sampler_test      cc    -     -
+srvloop_test      cc    -     -
+kvelastic_test    cc    -     -
+gguf_fuzz_test    cc    1000  -
+schedloop_test    objc  -     -
+stephost_test     mtl   -     -
+ds_depth_test     mtl   -     -
+weights_test      mtl   -     metallib

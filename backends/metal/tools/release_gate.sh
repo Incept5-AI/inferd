@@ -1,7 +1,7 @@
 #!/bin/zsh
 # release_gate.sh MODEL [DRAFT]: the hardware gate for a release candidate on one Mac (2026-11-03; 2026-11-04 Codex
 # review R04/R08). Run from engine/ after ./build.sh, with no other model process on the machine. Steps, each must pass:
-#   1. host tests (grammar, json, spill, weights), spec_sample_test (the GPU speculative sampler's top-K and accept /
+#   1. host tests (tools/host_tests.txt: the list build.sh and CI run too), spec_sample_test (the GPU speculative sampler's top-K and accept /
 #      resample distribution vs src/core/sampling.h, no model), gqmm_test (the sorted-MoE chain and the
 #      gathered qmm this GPU routes to vs fp64, no model; 2026-11-21, the M1-M4 35B-A3B bug), the front-end tests (hardening, structured output, tools, streaming,
 #      image decoder, vision) and the logits-gate fixtures (compare must FAIL on deliberately bad logits)
@@ -51,16 +51,8 @@ sha() { shasum -a 256 "$1" 2>/dev/null | cut -c1-16; }
   [ -n "$D" ] && echo "draft: $D (config sha256 $(sha $D/config.json))"
   echo "python: $PY ($($PY -c 'import sys, PIL; print(sys.version.split()[0], "Pillow", PIL.__version__)' 2>&1))"
 } | tee -a $LOG
-step "host: grammar" ./build/grammar_test
-step "host: json" ./build/json_test
-step "host: logits processing" ./build/lproc_test
-step "host: spill" ./build/spill_test
-step "host: snapshot eviction (SNAP_KEEP_LIVE / SNAP_KEEP_GAP; the follow-up cache-miss regression)" ./build/snapgap_test
-step "host: MTP draft chains vs the uploaded block table (mtp_table_test)" ./build/mtp_table_test
-step "host: stephost" ./build/stephost_test
-step "host: weights" ./build/weights_test
-step "host: GEMM route table = the pre-P12 routing" ./build/route_test
-step "host: DeepSeek DSpark auto-depth leaves k = 0 (0.8.0 item 25)" ./build/ds_depth_test
+# host-only tests: tools/host_tests.txt, the one list build.sh and CI run too (R6, 19 Dec 2026)
+while read -r t a; do step "host: $t" ./build/$t ${=a} < /dev/null; done < <(zsh tools/host_tests.sh list)
 step "gpu: speculative sampler = the sampling contract" ./build/spec_sample_test
 step "gpu: sorted-MoE chain (moe_sort, moe_gather, gathered qmm routed on this GPU) = fp64" ./build/gqmm_test
 for t in test_hardening test_structured test_tools test_stream test_image_decode test_vision_feature_cache test_vision test_served_name test_gguf_view; do

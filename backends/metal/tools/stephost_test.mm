@@ -57,7 +57,9 @@ int main() {
       ng.ids(hist[s].data() + p0, p0, n, b.data());
       CHECK(a == b, "seq %d at %d: n-gram ids differ from the history's", s, p0);
       checked += n;
-      if (s > 0) {  // the P9a read (h.toks(s)[-1], [-2] = the previous sequence's rows): must differ where it applies
+      // the P9a read (h.toks(s)[-1], [-2] = the previous sequence's rows): must differ where it applies. Only where those
+      // rows exist: with fewer than min(p0, 2) rows before the sequence it read before the vector (ASan, 19 Dec).
+      if (s > 0 && host.seq_row0[s] >= std::min(p0, 2)) {
         ng.ids(host.toks(s), p0, n, o.data());
         old_diff += p0 >= 1 && o != b;
       }
