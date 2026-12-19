@@ -165,8 +165,15 @@ def _tower_tensors(model_dir, prefixes):
 
 
 def _vision_src():
-    """vision.py's text (read, never imported: it needs MLX)."""
-    return open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "vision.py"), encoding="utf-8").read()
+    """vision.py's text (read, never imported: it needs MLX). Missing -> ImportError, so serve.py answers "image input is
+    unavailable here" instead of retrying the tower forever (0.8.0: the Spark frontend_nc shipped without vision.py and the
+    FileNotFoundError left the tower in "retrying")."""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "vision.py")
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read()
+    except FileNotFoundError:
+        raise ImportError(f"vision_torch.py needs vision.py beside it ({path} is missing: an incomplete install)") from None
 
 
 def _shared_from_vision(names):
