@@ -51,7 +51,7 @@ Measured ceilings and a profile of where a step goes:
 
 | measurement | result | machine, date | Source |
 |---|---|---|---|
-| streaming read bandwidth | 1,135–1,142 GB/s | Ultra, 10-29 | "Measured ceilings, M5 Ultra" |
+| streaming read bandwidth | 1,135–1,142 GB/s (peak: a single short run can read ~330-360; the 512 GB Studio peaks at ~1,000-1,017; [#9](https://github.com/Incept5-AI/inferd/issues/9)) | Ultra, 10-29 | "Measured ceilings, M5 Ultra" |
 | fp16 `matmul2d` 4096³ by tile | 124 TFLOPS (128×64), 121 (64×64), 64 (the header's 64×32 example) | Ultra, 10-29 | same |
 | decode-shaped GEMM (5120 → 17408) | flat 0.23–0.24 ms from M = 1 to 64 (~760 GB/s, 67% of peak); M = 128 0.39 ms, 512 1.5 ms, 2048 3.25 ms (112 TFLOPS) | Ultra, 10-29 | same |
 | `matmul2d` element types | int8 × int8 → int32 223 TOPS vs fp16/bf16 124; bf16 × int8 gains nothing; block scales only power-of-two `fp8_ue8m0` per 32 (cannot carry MLX's affine group scales) | Ultra, 10-30 | "W4A8: int8 activations…" |

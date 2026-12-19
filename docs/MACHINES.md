@@ -8,7 +8,7 @@ in the study log (summarised in [EXPERIMENTS.md](EXPERIMENTS.md)).
 
 | Machine | GPU | Memory | GPU memory budget | Measured memory speed | Role in the study |
 |---|---|---|---|---|---|
-| Mac Studio M5 Ultra | 80-core | 256 GB | 224 GiB (Metal's recommended working set) | 1,135–1,142 GB/s streaming read | Main development and benchmark machine |
+| Mac Studio M5 Ultra | 80-core | 256 GB | 224 GiB (Metal's recommended working set) | 1,135–1,142 GB/s streaming read (peak; 512 GB model ~1,000-1,017; a short idle run can read ~330-360: [#9](https://github.com/Incept5-AI/inferd/issues/9)) | Main development and benchmark machine |
 | Mac mini M6 | 12-core | 32 GB | ~25 GiB (stock limit; Splash's `--max-memory 25559M` matches it) | ~159 GB/s effective in plain decode | Small-machine fleets; the Neural Engine split |
 | Mac mini M5 Pro | 20-core | 64 GB | 51.8 GiB (stock limit, from the inferd start-up log) | ~292 GB/s effective in plain decode | Small-machine fleets; kernel checks |
 | MacBook Pro M5 Max | 40-core | 128 GB | stock limit (not logged) | ~520 GB/s achieved by the `lane4` GEMM | Development laptop: builds, kernel experiments |

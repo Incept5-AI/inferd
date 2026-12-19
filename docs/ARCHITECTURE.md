@@ -46,9 +46,15 @@ Contents
 
   | quantity | value |
   |---|---:|
-  | streaming read bandwidth | 1,135–1,142 GB/s |
+  | streaming read bandwidth | 1,135–1,142 GB/s (peak; see the note below) |
   | fp16/bf16 `matmul2d`, 4096³ | 124 TFLOPS |
   | int8 × int8 → int32 `matmul2d`, 4096³ | 223 TOPS |
+
+  The bandwidth figure is a peak, not what one short `./micro bw` run will show. Re-measured on 7 Dec (macOS 27.2.1,
+  [issue #9](https://github.com/Incept5-AI/inferd/issues/9)): each reading lands in a high mode (256 GB Studio: median
+  1,130 GB/s, highest 1,148; 512 GB Studio: median 1,004, highest 1,017) or a low mode (359 / 329 GB/s), depending on
+  the memory system's power state when the few-millisecond burst arrives. Serving keeps the GPU busy, so the engine
+  sees the high mode.
 
 - **The model class** *(study log: "The models are both hybrid GDN (3 linear : 1 full attention)")*. Qwen3.8-27B has 64
   layers; every fourth layer (`full_attention_interval` = 4) is gated full attention with 4 KV heads × 256 dims and 24

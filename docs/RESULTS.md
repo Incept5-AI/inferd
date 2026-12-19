@@ -2542,7 +2542,7 @@ Not product comparisons, but the measurements the design decisions rest on (Mac 
 
 | Measurement | Value | Source |
 |---|---|---|
-| Memory bandwidth, streaming read 1–16 GiB | 1,135–1,142 GB/s | [results/micro-2026-10-29-r2.txt](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/micro-2026-10-29-r2.txt) |
+| Memory bandwidth, streaming read 1–16 GiB | 1,135–1,142 GB/s (peak, 256 GB Studio; 7 Dec re-measure: 1,130 median of the high mode, 359 of the low mode a short run often lands in; 512 GB Studio 1,004 / 329: [#9](https://github.com/Incept5-AI/inferd/issues/9)) | [results/micro-2026-10-29-r2.txt](https://github.com/Incept5-AI/inferd/tree/v0.7.2/results/micro-2026-10-29-r2.txt) |
 | fp16 GEMM 4096³, best tile (128×64) | 124 TFLOPS | same |
 | Decode-shaped GEMM (27B MLP, 5120 → 17408), M = 1 → 64 rows | flat at 0.23–0.24 ms (~760 GB/s) | same |
 | int8 × int8 → int32 tensor rate | 223 TOPS | the study log, "W4A8" |
