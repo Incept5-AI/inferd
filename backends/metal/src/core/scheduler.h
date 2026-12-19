@@ -2980,7 +2980,7 @@ struct Scheduler {
     if (work.empty()) { x1prof.last_ok = false; return false; }
     // Verify blocks first: the GDN tapes hold only the first rows of a step (Qwen35::enable_spec). Rows are
     // independent of their position in the step, so this changes no output.
-    if (d && mspec.tape_rows < mcap.max_tokens) {
+    if ((d || mtp) && mspec.tape_rows < mcap.max_tokens) {  // mtp: MTP_TAPES (q4opt)
       std::vector<size_t> ord(work.size());
       for (size_t j = 0; j < ord.size(); j++) ord[j] = j;
       std::stable_partition(ord.begin(), ord.end(), [&](size_t j) { return work[j].spec; });
@@ -3219,7 +3219,8 @@ struct Scheduler {
     m.encode_step(rec, T, (int)work.size());
     static const int ctx_skip_k = knob::i(KN::MTP_CTX_SKIP);
     const bool ctx_skip = mtp && (ctx_skip_k >= 0 ? ctx_skip_k == 1 : mtp->ctx_skip);
-    const bool skip_ctx = ctx_skip && mtp && !any_spec && mtp->max_dec > 0 && cur_ndec > mtp->max_dec && T == (int)work.size();
+    const bool skip_ctx = (ctx_skip && mtp && !any_spec && mtp->max_dec > 0 && cur_ndec > mtp->max_dec && T == (int)work.size()) ||
+                          (ctx_skip_k == 2 && !any_spec && T > (int)work.size());  // 2: diagnostic (q4opt), prefill steps too
     if (mtp && !skip_ctx) {
       mtp->encode_context(rec, T, (int)work.size(), any_spec, last_prompt);
       rec.end_pass();

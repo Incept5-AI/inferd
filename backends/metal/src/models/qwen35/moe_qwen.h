@@ -50,19 +50,32 @@ inline void Qwen35::gqmm(Enc& e, const BufRef& A, const MoeW& W, const BufRef& C
   if (W.gt) {  // GGUF_NATIVE: kernels/moe/moe_gg.metal gg_gqmm (any GPU: fp32 simdgroup matrices)
     if (W.N % 32 || W.K % 64) { fprintf(stderr, "GGUF_NATIVE: gathered GEMM needs N %% 32 == 0 and K %% 64 == 0\n"); exit(1); }
     struct { int R, N, K, E, rb; } a{R, W.N, W.K, W.E, (int)W.rb};
-    char nm[24];
+    char nm[40];
     static const int nax_mode = knob::i(KN::GGUF_NATIVE_NAX);
     if (!gg_tiles.buf) { fprintf(stderr, "GGUF_NATIVE: no tile list (the knob was off when the model was built)\n"); exit(1); }
     const bool nax = g.nax && nax_mode && W.N % 64 == 0 && W.K % 128 == 0;
     const int per = R / std::max(W.E, 1);  // mean rows an expert
-    const int tm = !nax ? 32 : nax_mode == 16 || nax_mode == 32 || nax_mode == 64 ? nax_mode : per >= 16 ? 64 : per >= 4 ? 32 : 16;
+    // Auto (q4opt, 19 Dec): 32-row tiles from 4 rows an expert (before: 64 from 16). An M6 GPU, Qwen4-35B shapes, a
+    // 1,024-token step (8,192 routed rows, ~32 an expert), random blocks, ms a launch: IQ4_XS gate/up 64-row 8.27, 32-row
+    // 7.48; Q4_K down 4.98 / 4.19 (the 64-row tiles run half empty); every tile shape writes the same bytes (scratch qbench).
+    // NVFP4 stacks (types 100 / 101: Basalt packs, nvfp4-mac) keep the 0.8.0 rule: their tile shapes were not byte-compared.
+    const bool q4o = W.gt < 100;
+    const int tm = !nax ? 32 : nax_mode == 16 || nax_mode == 32 || nax_mode == 64 ? nax_mode : per >= (q4o ? 1 << 30 : 16) ? 64 : per >= 4 ? 32 : 16;
     struct { int R, E, TM; } ta{R, W.E, tm};
     e.k("gg_tiles").buf(0, moffs).buf(1, gg_tiles).args(2, ta);  // (expert, row tile) list, once per launch
     e.threads(S3(1), S3(1));
     if (nax) {  // kernels/moe/moe_gg_nax.metal: TM x 64 tiles on matmul2d (GGUF_NAX_TILE 1: TM x 128 on 8 simdgroups)
       static const int wide_k = knob::i(KN::GGUF_NAX_TILE);
-      const bool wide = wide_k == 1 && W.N % 128 == 0 && W.K % 64 == 0;
-      snprintf(nm, sizeof nm, "gg_gqmm_nax_%u_m%d%s", W.gt, tm, wide ? "_n128" : "");
+      // the 128-wide tiles exist for 32- and 64-row tiles only (moe_gg_nax.metal GG_GQMM_NAXW): a 16-row step keeps 64
+      // (q4opt, 19 Dec: GGUF_NAX_TILE=1 aborted "no kernel gg_gqmm_nax_23_m16_n128" on the M6's mid-size steps)
+      // GGUF_NAX_TILE 2 (auto, q4opt): 128-wide on 8 simdgroups for Q4_K / Q5_K / IQ4_XS (32-value runs; the same M6
+      // runs, with GGUF_NAX_REG: IQ4_XS 32-row 7.21 -> 6.73, Q4_K 3.90 -> 3.58, Q5_K 8.34 -> 7.81 ms), 64-wide for the rest
+      // (Q6_K 4.27 vs 4.73, Q8_0 3.44 vs 3.80). Same bytes as every other shape.
+      const bool wide_auto = W.gt == 12 || W.gt == 13 || W.gt == 23;
+      const bool wide = (wide_k == 1 || (wide_k == 2 && wide_auto)) && tm >= 32 && W.N % 128 == 0 && W.K % 64 == 0;
+      static const bool reg_k = knob::on(KN::GGUF_NAX_REG);  // q4opt: register-resident epilogue indices (same bits)
+      const bool reg = reg_k && (q4o || knob::user_set(KN::GGUF_NAX_REG));
+      snprintf(nm, sizeof nm, "gg_gqmm_nax_%u_m%d%s%s", W.gt, tm, wide ? "_n128" : "", reg ? "_r" : "");
       e.k(nm).buf(0, A).buf(1, W.wq).buf(4, gg_tiles).buf(5, C).args(6, a);
       if (W.nvs.buf) e.buf(2, W.nvs);  // NVFP4 type 101: the weight_scale_2 table
       e.groups(S3(W.N / (wide ? 128 : 64), (R + tm - 1) / tm + std::min(W.E, R)), S3(wide ? 256 : 128));

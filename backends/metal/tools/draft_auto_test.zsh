@@ -40,7 +40,7 @@ run() {  # label expect-regex [env ...] -- [run.sh start args ...]
 : > $T/none.conf   # an empty config file (INFERD_CONFIG set: must exist)
 ULTRA=(INFERD_CHIP="Apple M5 Ultra" INFERD_RAM_GB=512 INFERD_METAL_GIB=480)
 PRO=(INFERD_CHIP="Apple M5 Pro" INFERD_RAM_GB=64 INFERD_METAL_GIB=51.8)
-SMALL=(INFERD_CHIP="Apple M6" INFERD_RAM_GB=32 INFERD_METAL_GIB=25.0 GGUF_MID_BITS=4)
+SMALL=(INFERD_CHIP="Apple M6" INFERD_RAM_GB=32 INFERD_METAL_GIB=25.0 GGUF_NATIVE=1)  # q4opt: the 32 GB default since 0.7.8 (was GGUF_MID_BITS=4); load_plan counts the native experts (d24b771)
 NONAX=(INFERD_CHIP="Apple M4 Pro" INFERD_RAM_GB=64 INFERD_METAL_GIB=51.8)
 A=(--context 16384 --agent-context 8192)
 DR=drafter:  # the start line
@@ -51,9 +51,12 @@ run "ultra, 64 agents"    "$DR q4-dflash-inco .*\(table: Apple M5 Ultra \(ultra\
 run "ultra, 64 agents: DRAFT on the engine line, no MTP=1" "^engine .*DRAFT=[^ ]*incoai-Qwen4-35B-A3B-DFlash2" $ULTRA -- --agents 64 $A
 run "ultra, 64 agents: no MTP=1" '!^engine .* MTP=1' $ULTRA -- --agents 64 $A
 run "pro, 1 agent"        "$DR the checkpoint's MTP head \(table: Apple M5 Pro \(pro\), 1 agents\)" $PRO -- --agents 1 $A
-run "pro, 4 agents"       "$DR q4-dflash [^ ]*RadixArk.*\(table: Apple M5 Pro \(pro\), 4 agents\)" $PRO -- --agents 4 $A
+run "pro, 2 agents (q4opt: MTP_K 1)" "$DR the checkpoint's MTP head \(table: Apple M5 Pro \(pro\), 2 agents\)" $PRO -- --agents 2 $A
+run "pro, 4 agents (q4opt: MTP_K 1)" "$DR the checkpoint's MTP head \(table: Apple M5 Pro \(pro\), 4 agents\)" $PRO -- --agents 4 $A
+run "pro, 5 agents"       "$DR q4-dflash [^ ]*RadixArk.*\(table: Apple M5 Pro \(pro\), 5 agents\)" $PRO -- --agents 5 $A
 run "pro, 16 agents"      "$DR q4-dflash [^ ]*RadixArk.*\(table: Apple M5 Pro \(pro\), 16 agents\)" $PRO -- --agents 16 $A
 run "32gb, 1 agent"       "$DR the checkpoint's MTP head \(table: Apple M6 \(32gb\), 1 agents\)" $SMALL -- --agents 1 $A
+run "32gb, 2 agents (q4opt: MTP_K 1)" "$DR the checkpoint's MTP head \(table: Apple M6 \(32gb\), 2 agents\)" $SMALL -- --agents 2 $A
 run "32gb, 4 agents"      "$DR q4-dflash-inco .*\(table: Apple M6 \(32gb\), 4 agents\)" $SMALL -- --agents 4 --context 8192 --agent-context 4096
 run "no-nax, 1 agent"     "$DR q4-dflash-inco .*\(table: Apple M4 Pro \(no-nax\), 1 agents\)" $NONAX -- --agents 1 $A
 run "no-nax, 4 agents"     "$DR the checkpoint's MTP head \(table: Apple M4 Pro \(no-nax\), 4 agents\)" $NONAX -- --agents 4 $A
@@ -67,7 +70,11 @@ run "neither on disk: the next measured (none at 64 agents)" "$DR none \(table: 
 run "neither on disk, 4 agents: the next measured (MTP head)" "$DR the checkpoint's MTP head \(table: .*\); skipped: q4-dflash-inco: .*; q4-dflash: " $ULTRA INFERD_MODELS=$T/empty -- --agents 4 $A
 run "not the pinned revisions: as not on disk" "$DR none .*skipped: q4-dflash-inco: .* is not on this Mac" $ULTRA INFERD_MODELS=$T/fake -- --agents 64 $A
 run "memory guard, 64 GB, 64 agents x 16k: no drafter" "$DR none .*skipped: q4-dflash: memory guard: KV would be" $PRO -- --agents 64 --context 16384 --agent-context 16384
-run "memory guard, 32gb, 4 agents x 16k: no drafter (gap-draft 3: DFlash2 38 vs none 40)" "$DR none .*skipped: q4-dflash-inco: memory guard: KV would be .* at 18944 tokens each: --agent-context 16384 \+ 2,560 turns" $SMALL -- --agents 4 --context 32768
+run "pro, 64 agents, no --agent-context (q4opt: one agent's context): RadixArk" "$DR q4-dflash [^ ]*RadixArk.*\(table: Apple M5 Pro \(pro\), 64 agents\)" $PRO -- --agents 64 --context 16384
+# q4opt (19 Dec): the 32 GB guard asks for one agent's context (gap-draft 3's 4 x 16k: DFlash2 38 vs none 40, a near tie;
+# 8 x 4k at --context 16384: Inco 160 / 163 vs none 116), and refuses where the drafter leaves no room for it
+run "memory guard, 32gb, 4 agents x 16k: one agent's context fits, so the drafter" "$DR q4-dflash-inco .*\(table: Apple M6 \(32gb\), 4 agents\)" $SMALL -- --agents 4 --context 32768
+run "memory guard, 32gb, 16 agents x 16k: no drafter" "$DR none .*skipped: q4-dflash-inco: memory guard \(32 GB\): KV would be" $SMALL -- --agents 16 --context 16384
 run "memory guard, 32gb, 4 agents, --context 8192: an agent holds at most the max context, so the drafter" "$DR q4-dflash-inco .*\(table: Apple M6 \(32gb\), 4 agents\)" $SMALL -- --agents 4 --context 8192
 run "above the bands (DRAFT_AUTO_MAX_AGENTS 128): no drafter" "$DR none \(table: .*384 agents: above the measured bands" $ULTRA -- --agents 384 --context 8192 --agent-context 4096
 run "DRAFT_AUTO_MAX_AGENTS=0: no upper bound" "$DR q4-dflash-inco .*\(table: .*384 agents\)" $ULTRA DRAFT_AUTO_MAX_AGENTS=0 -- --agents 384 --context 8192 --agent-context 4096

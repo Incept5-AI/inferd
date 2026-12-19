@@ -1,6 +1,6 @@
 # inferd knobs
 
-Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 646 knobs: 53 same-bits, 110 bit-changing, 255 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 84 experimental, 144 tooling.
+Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 648 knobs: 53 same-bits, 110 bit-changing, 257 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 84 experimental, 144 tooling.
 
 Values are those after the preset layer and before any model rule; `*` = the default has a model / machine / launch rule (see the doc). `--knobs` (or `INFERD_KNOBS=1`) prints the same table from a binary; `--print-config` prints the values a loaded server resolved.
 
@@ -137,16 +137,17 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `NC_FUSE` | bit-changing | all | 1 | 1 | 1 | 1 | NemoChonk (Mac): fuse each wide-residual write with the next reads; same bits |
 | `NC_MOE_MMA` | bit-changing | all | 1 | 1 | 1 | 1 | NemoChonk (Spark): prefill-row routed experts on the tensor cores (k_xmma: bf16 mma of the exactly dequantised MXFP4 weights, f32 sums in another order; a reorder, KL-gated). 0 = per-pair GEMV |
 
-## perf (266)
+## perf (267)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
 | `LOAD_PREFETCH` | bit-changing? | all | 3 | 3 | 3 | 3 | converted loads (LOAD_QUANT): worker threads converting linears ahead of the loader (read + dequantise + quantise overlap the GPU copies); 0 = convert on the loader's thread. Same bytes either way (weights_test --hash) |
 | `LOAD_PREFETCH_GIB` | bit-changing? | all | 4 | 4 | 4 | 4 | converted loads: most converted-but-unread output the prefetch workers may hold (GiB) |
-| `GGUF_NATIVE_NAX` | bit-changing? | all | 1 | 1 | 1 | 1 | GGUF_NATIVE prefill (steps over GGUF_NATIVE_ROWS rows) on GPUs with neural accelerators: 1 (auto) = gg_gqmm_nax with 64-row tiles when the step averages >= 16 rows an expert, 32 at >= 4, else 16; 16 / 32 / 64 = that tile; 0 = gg_gqmm (fp32 simdgroup tiles, any GPU). The stored codes x bf16 activatio... |
+| `GGUF_NATIVE_NAX` | bit-changing? | all | 1 | 1 | 1 | 1 | GGUF_NATIVE prefill (steps over GGUF_NATIVE_ROWS rows) on GPUs with neural accelerators: 1 (auto) = gg_gqmm_nax with 32-row tiles when the step averages >= 4 rows an expert, else 16 (64 from 16 rows before q4opt, 19 Dec); 16 / 32 / 64 = that tile; 0 = gg_gqmm (fp32 simdgroup tiles, any GPU). The sto... |
 | `GGUF_NATIVE_UROWS` | bit-changing? | all | 0 | 0 | 0 | 0 | GGUF_NATIVE (default 0 = off: slower than the sorted NAX GEMM's 16-row tiles on both machines, 16-64 rows: Studio 25.6 / 41.1 / 71.4 ms against 22.4 / 28.2 / 36.6, M6 79.8 / 138.1 / 254.6 against 69.3 / 103.3 / 154.1, ggf-bench-*-12 runs 1435 / 1436): steps over GGUF_NATIVE_ROWS and up to this many ... |
 | `NVFP4_ROWHDR` | bit-changing? | all | 0 | 0 | 0 | 0 | NVFP4 routed experts read natively (ModelOpt checkpoints, Basalt packs): 0 (default since 17 Dec, lane basalt) = type-101 rows; 1 = type-100 rows, each with a 16-byte header holding its weight_scale_2; type-101 = rows without the header and the scales in one fp32 table per stack (one entry per exper... |
-| `GGUF_NAX_TILE` | bit-changing? | all | 0 | 0 | 0 | 0 | GGUF_NATIVE prefill on NAX GPUs: 0 = 64 outputs a tile on 4 simdgroups (K slices of 128), 1 = 128 outputs on 8 simdgroups (K slices of 64) |
+| `GGUF_NAX_REG` | bit-changing? | all | 1* | 1* | 1* | 1* | GGUF_NATIVE prefill on NAX GPUs (gg_gqmm_nax): the epilogue's per-element index lists sized to the tile's destination capacity with unrolled loops (registers), instead of 128-entry arrays with runtime-bounded loops (stack memory). Same arithmetic, same bits (q4opt, 19 Dec) [default: 1 (q4opt, 19 Dec... |
+| `GGUF_NAX_TILE` | bit-changing? | all | 2* | 2* | 2* | 2* | GGUF_NATIVE prefill on NAX GPUs: 0 = 64 outputs a tile on 4 simdgroups (K slices of 128), 1 = 128 outputs on 8 simdgroups (K slices of 64), 2 = 128 for Q4_K / Q5_K / IQ4_XS and 64 for the other types, on 32- and 64-row tiles (16-row tiles are always 64 wide). Same bytes either way [default: 2 (auto,... |
 | `GGUF_NATIVE_ROWS` | bit-changing? | all | 8 | 8 | 8 | 8 | GGUF_NATIVE: steps of up to this many rows run the decode-sized launches (moe_gg_*), larger steps the sorted path (gg_gqmm / gg_gqmm_nax). 8: at 5-8 rows the sorted path's mostly empty tiles cost 2x on the M6 (ggf-bench-iq4-m62-6) |
 | `INK_ROWK` | bit-changing? | inkling | 8 | 8 | 8 | 8 | Inkling 2 Mini: the most row-class rows the row kernels take (above it the grouped expert GEMV / GEMM route); 0 = no limit. ink_test bench sweeps it. Read in models/inkling/model.h |
 | `INK_TU_BM` | bit-changing? | inkling | 64 | 64 | 64 | 64 | Inkling 2 Mini INK_TU: rows per expert tile (32, 64 or 128: one, two or four row simdgroups, which also share the weight-tile dequantization; the 16-row fragments without rows are skipped). Same bits at every value (a row's K order does not depend on the tile). Default 64: M5 Pro B=1 2k 32.3 ms a st... |
@@ -316,10 +317,10 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `DRAFT_TAIL` | bit-changing? | qwen dense (dflash2) | 0* | 0* | 0* | 0* | drafter head rows from which specials start [default: 248032 for the 248320 vocabulary, else the vocabulary] |
 | `DRAFT_ATTN_MMA` | bit-changing? | qwen dense (dflash2) | 1 | 1 | 1 | 1 | drafter attention on simdgroup matrices |
 | `DRAFT_ATTN_MMA16` | bit-changing? | qwen dense (dflash2) | 1* | 1* | 1* | 1* | drafter attention for 16-row blocks on simdgroup matrices (8 simdgroups; drafts only) [default: on (22 Nov: drafter block M5 Pro 13.1 -> 11.0 ms, M6 18.7 -> 15.0; tokens per cycle unchanged)] |
-| `MTP_K` | bit-changing? | flash-next, qwen4-35b | 3 | 3 | 3 | 3 | MTP drafts per cycle |
+| `MTP_K` | bit-changing? | flash-next, qwen4-35b | 3* | 3* | 3* | 3* | MTP drafts per cycle [default: 3; 1 for Qwen4-35B-A3B on NAX GPUs under 40 cores (q4opt, 19 Dec)] |
 | `MTP_MAX_DEC` | bit-changing? | flash-next, qwen4-35b | -1* | -1* | -1* | -1* | MTP: above this many decoding sequences, decode without drafts (0 = no limit) [default: -1: the drafter's default (Qwen4-35B-A3B 4, else 0)] |
 | `MTP_WIDE` | bit-changing? | flash-next, qwen4-35b | 96 | 96 | 96 | 96 | above this many decoders Flash-Next verifies 3 rows |
-| `MTP_CTX_SKIP` | bit-changing? | flash-next, qwen4-35b | -1* | -1* | -1* | -1* | MTP: skip the head's context pass in pure decode steps above MTP_MAX_DEC decoders (no drafts there); the head's KV and saved hidden go stale for those positions, so later drafts accept less (outputs unchanged: every draft is verified) [default: -1 auto: 1 for Qwen4-35B-A3B, else 0] |
+| `MTP_CTX_SKIP` | bit-changing? | flash-next, qwen4-35b | -1* | -1* | -1* | -1* | MTP: skip the head's context pass in pure decode steps above MTP_MAX_DEC decoders (no drafts there; 2: also every step with prompt rows and no verify rows, a timing diagnostic); the head's KV and saved hidden go stale for those positions, so later drafts accept less (outputs unchanged: every draft i... |
 | `SPEC_AUTO` | bit-changing? | qwen dense (dflash2) | 1 | 1 | 1 | 1 | self-tuning draft block per load regime |
 | `SPEC_TUNE` | bit-changing? | qwen dense (dflash2) | 0 | 0 | 0 | 0 | SPEC_AUTO's block tuner: 0 = auto by machine (the default since 28 Nov, user decision; the start-up line prints the resolved mode) (q27-gap3 26 Nov): 3 with SPEC_TUNE_WIDE and SPEC_TUNE_WIDE_Q 0.9 (unless set) for a dense DFlash2 target on a NAX GPU of at most 40 cores (M5 Pro 8 x 16k +5.0% over mod... |
 | `SPEC_TUNE_PROBE` | bit-changing? | qwen dense (dflash2) | 8 | 8 | 8 | 8 | SPEC_TUNE=2: probe a non-best block every this many steps of a regime (0 never); SPEC_TUNE=3: re-measure a close contender every 2x this many steps |
@@ -408,7 +409,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `NC_ATTN_HG` | bit-changing? | all | 4 | 4 | 4 | 4 | NemoChonk (Spark): query heads per attention block; each K/V row is read once per group, bit-identical (1 = one head per block) |
 | `NC_SNAP_SYS` | bit-changing? | all | 4096 | 4096 | 4096 | 4096 | nc_server (NemoChonk): a leading system prompt of >= N tokens gets a prefill chunk boundary and a state snapshot at its end, so a prompt with the same system prompt and a different question (a document pack after its warm) resumes there; slots holding one are reused last; no snapshot when the chunk ... |
 
-## ops (42)
+## ops (43)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -452,6 +453,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `DS_DEC_PER_PF` | bit-changing? | deepseek | 0 | 0 | 0 | 0 | DeepSeek server with DS_CLASS (0, ds-mac 15 Dec: every waiting prompt chunk runs before the next decode step): decode steps between two prompt-chunk steps while both kinds wait (1 = alternate; more favours the decoding requests over the prefilling ones). Scheduling only: replies do not change |
 | `DS_SEQ_CAP` | bit-changing? | deepseek | 0* | 0* | 0* | 0* | DeepSeek server: tokens per sequence slot [default: max_ctx] |
 | `DS_CACHE_SEQS` | bit-changing? | deepseek | 0* | 0* | 0* | 0* | DeepSeek server: finished sequences kept for reuse [default: 2 x max_running] |
+| `MTP_TAPES` | bit-changing? | flash-next, qwen4-35b | 1* | 1* | 1* | 1* | Qwen4-35B-A3B MTP head: GDN rollback tapes sized for the verify rows a step can carry (max_seqs x block) instead of every prefill row (~1 GiB at 1,024 rows); 0 = the old sizing [default: 1 (q4opt, 19 Dec)] |
 | `PRETOUCH` | same-bits | all | 0 | 0 | 0 | 0 | touch every page of each GPU buffer when it is allocated (it is zero then): the whole footprint is physical at load, so a server that does not fit fails at load rather than at its first step, when the untouched KV pool and scratch are first backed (GLM-5.3-Flash, 256 GB Studio, 23 Nov: free fell 30 ... |
 | `INFERD_KNOBS` | same-bits | all | 0 | 0 | 0 | 0 | 1 (or --knobs): print the knob table (class, landing class, models, default, exact / fast / legacy / ane values, resolved value) after the preset layer, then exit; no model is loaded |
 

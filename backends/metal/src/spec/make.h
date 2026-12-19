@@ -26,7 +26,16 @@ inline std::unique_ptr<Drafter> make_drafter(Gpu& g, Model& m, int max_running) 
   if (Qwen35* q = m.as<Qwen35>(); q && q->mtp_head) {
     auto mtp = std::make_unique<MtpHeadDrafter>(g, *q);
     printf("inferd: MTP head drafter (block %d: %d drafts per cycle)\n", mtp->block, mtp->block - 1);
-    m.enable_spec(mtp->capture_layers(), mtp->verify_block());
+    // MTP_TAPES (q4opt, 19 Dec; Qwen4-35B-A3B): size the GDN rollback tapes for the verify rows a step can carry
+    // (max_out = max_seqs x block: the scheduler trims copy chains to it) instead of every row of a prefill step. 30
+    // GDN layers x 2 tapes x PREFILL_STEP rows x conv_dim were 61 x 16 MiB (~1 GiB) at 1,024 rows on a 32 GB M6 and
+    // 61 x 32 MiB at 2,048 (ALLOC_LOG, q4o-k-m62-mtp-pf2048), all of it out of the KV pool. Steps with more rows than
+    // the tapes put their verify rows first and run GDN on the scratch (the DFlash2 path's mechanism, same bits).
+    const int rows = q->cfg.qwen4_moe && knob::on(KN::MTP_TAPES) ? q->max_seqs * mtp->verify_block() : 0;
+    const size_t before_spec = g.dev.currentAllocatedSize;
+    m.enable_spec(mtp->capture_layers(), mtp->verify_block(), rows);
+    if (rows) printf("inferd: MTP verify scratch %.2f GiB (GDN tapes %.2f for %d rows)\n",
+                     (g.dev.currentAllocatedSize - before_spec) / gib, m.spec_caps().tape_bytes / gib, m.spec_caps().tape_rows);
     return mtp;
   }
   if (knob::raw(KN::DRAFT) && std::string(knob::raw(KN::DRAFT)) == "mtp") {

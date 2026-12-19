@@ -628,11 +628,10 @@ Q4_DRAFT_TABLE=(
   ultra    1 1     mtp q4-dflash-inco q4-dflash none   # M5 Ultra: MTP 347, Inco 275, RadixArk 272, none 138
   ultra    2 4     q4-dflash-inco q4-dflash mtp none   # 4: 731 / 733 / 632 / 355 (2: DFlash2 ahead, mac-q4-dflash2-2026-12-05)
   ultra    5 128   q4-dflash-inco q4-dflash none mtp   # 16: 1,483 / 1,458 / none 726 / MTP 691; 64: 2,370 / 2,350 / 1,499 / 1,423
-  pro      1 1     mtp q4-dflash q4-dflash-inco none   # M5 Pro: MTP 156, RadixArk 129, Inco 127, none 67
-  pro      2 4     q4-dflash q4-dflash-inco mtp none   # 4: 280 / 278 / MTP 259 / none 148
+  pro      1 4     mtp q4-dflash q4-dflash-inco none   # M5 Pro: MTP 156, RadixArk 129, Inco 127, none 67; q4opt 19 Dec (x 4k, MTP_K 1): 2 agents MTP 215.9 / 203.6, RadixArk 190.2 / 180.4; 4 MTP 300.5 / 256.2 / 278.0, RadixArk 236.5 / 256.9 / 264.1
   pro      5 128   q4-dflash q4-dflash-inco none mtp   # 16: 493 / 492 / none 303 / MTP 298; 64 x 8k (KV-bound): none 138 > 127 / 128 > MTP 90 (the guard)
-  32gb     1 1     mtp q4-dflash-inco q4-dflash none   # M6 32 GB (x 4k): MTP 107, Inco 88, RadixArk 83, none 45
-  32gb     2 128   q4-dflash-inco q4-dflash none       # 2: 134 / 120 / none 70 / MTP 77; 4: 168 / 172 / 95, MTP does not start (no KV left)
+  32gb     1 2     mtp q4-dflash-inco q4-dflash none   # M6 32 GB (x 4k): MTP 107, Inco 88, RadixArk 83, none 45; 2 (q4opt 19 Dec, MTP_K 1): MTP 129.5 / 128.0, Inco 106.8 / 106.3
+  32gb     3 128   q4-dflash-inco q4-dflash none       # 2 (MTP_K 3): 134 / 120 / none 70 / MTP 77; 4: 168 / 172 / 95 (q4opt, MTP_K 1: Inco 132.1 / 146.2, MTP 105.6 / 115.4)
   no-nax   1 1     q4-dflash-inco mtp q4-dflash none   # M4 Pro: MTP 107, Inco 104 (a tie; fresh-text decode: DFlash2 +10-20%)
   no-nax   2 4     mtp q4-dflash-inco q4-dflash none   # 4: MTP 169, Inco 154, RadixArk 151, none 125
   no-nax   5 128   q4-dflash-inco q4-dflash none mtp   # 16: 247 / 246 / none 166 / MTP 159
@@ -715,7 +714,25 @@ q4_drafter() {
         d=$FOUND
         if [[ $ch == auto ]]; then  # the memory guard (0.7.1): KV must still hold the agents' contexts with the drafter
           if ! q4_auto_mem $RUNNING $SNAPS; then skip+=("$c: no memory estimate for this checkpoint (build/load_plan)"); continue; fi
-          if (( AK_WITH < AK_NEED && AK_WITH < AK_WITHOUT )); then
+          if [[ $CHIP_CLASS == 32gb ]]; then
+            # The 32 GB class (q4opt, 19 Dec): no exact start there holds every agent's 16k context, so the guard asks
+            # only that the drafter leave KV for one request of an agent's context, with the server's own 1.5 GiB base
+            # margin (q4_auto_mem keeps 0.5). Mac mini M6 32 GB, UD-IQ4_XS, quick64 x 4k, --context 16384: 8 agents Inco 160.2 /
+            # 162.7 tok/s against 115.7 without; 16 agents with Inco leave no KV pool at all ("no room", cmp-tfsp r2971).
+            local -F one=$(( AK_NEED / RUNNING )) w32=$(( AK_WITH - 1.0 ))
+            if (( w32 < one )); then
+              skip+=("$c: memory guard (32 GB): KV would be ~$(gib1 $w32) GiB with it after the server's margin, below one agent's context (~$(gib1 $one) GiB at $AK_CTX tokens: $(q4_ctx_why))")
+              continue
+            fi
+          elif [[ $CHIP_CLASS == pro && -z ${o_actx:-} ]] && (( AK_WITH - 1.0 >= AK_NEED / RUNNING )); then
+            # The pro class without --agent-context (q4opt, 19 Dec; cmp-tfsp item 46): the start does not say how much
+            # of --context its agents hold, so the guard asks, as on the 32 GB class, for one agent's context of KV after
+            # the server's 1.5 GiB base margin. 64 agents x 4k at --context 16384 on a 64 GB M5 Pro: RadixArk 733.8 tok/s
+            # against 467.9 with no drafter, when the all-agents rule (24 GiB for 64 x 16,384 tokens, 12.4 with the drafter)
+            # had dropped it. A start that gives --agent-context keeps the all-agents rule below (64 x 8k, KV-bound: no
+            # drafter 138 against DFlash2 127 / 128 tok/s, gap-draft 12 Dec).
+            :
+          elif (( AK_WITH < AK_NEED && AK_WITH < AK_WITHOUT )); then
             skip+=("$c: memory guard: KV would be ~$(gib1 $AK_WITH) GiB with it (~$(gib1 $AK_WITHOUT) without), below the $RUNNING agents' contexts (~$(gib1 $AK_NEED) GiB at $AK_CTX tokens each: $(q4_ctx_why))")
             continue
           fi

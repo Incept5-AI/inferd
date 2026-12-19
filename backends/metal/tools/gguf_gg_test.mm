@@ -259,9 +259,10 @@ int main(int argc, char** argv) {
         memcpy(O.ptr<int>(), offs.data(), E * 4);
         memset(C.ptr<uint8_t>(), 0xff, (size_t)R * N * 2);  // NaN: an unwritten output fails
         struct { int R, N, K, E, rb; } ga{R, N, K, E, (int)rb};
-        char nm[24];
-        if (nax == 5) snprintf(nm, sizeof nm, "gg_gqmm_nax_%u_m16", ty);
-        else if (nax) snprintf(nm, sizeof nm, "gg_gqmm_nax_%u_m%d%s", ty, nax % 2 ? 32 : 64, nax >= 3 ? "_n128" : "");
+        char nm[40];
+        static const bool reg = knob::on(KN::GGUF_NAX_REG);  // q4opt: the _r variants (same bits: compare the out hashes)
+        if (nax == 5) snprintf(nm, sizeof nm, "gg_gqmm_nax_%u_m16%s", ty, reg ? "_r" : "");
+        else if (nax) snprintf(nm, sizeof nm, "gg_gqmm_nax_%u_m%d%s%s", ty, nax % 2 ? 32 : 64, nax >= 3 ? "_n128" : "", reg ? "_r" : "");
         else snprintf(nm, sizeof nm, "gg_gqmm_%u", ty);
         id<MTLCommandBuffer> cb = [g.queue commandBuffer];
         Enc e(g, cb);
