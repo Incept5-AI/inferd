@@ -55,7 +55,7 @@ sha() { shasum -a 256 "$1" 2>/dev/null | cut -c1-16; }
 while read -r t a; do step "host: $t" ./build/$t ${=a} < /dev/null; done < <(zsh tools/host_tests.sh list)
 step "gpu: speculative sampler = the sampling contract" ./build/spec_sample_test
 step "gpu: sorted-MoE chain (moe_sort, moe_gather, gathered qmm routed on this GPU) = fp64" ./build/gqmm_test
-for t in test_hardening test_structured test_tools test_stream test_image_decode test_vision_feature_cache test_vision test_served_name test_gguf_view; do
+for t in test_hardening test_structured test_tools test_stream test_image_decode test_vision_feature_cache test_vision test_served_name test_gguf_view test_glimmer_profile; do
   step "front end: $t" zsh -c "cd frontend && $PY $t.py"
 done
 # The vision feature cache's pre-decode reuse against this checkpoint's own processor (Qwen3-VL-tower checkpoints;

@@ -3153,6 +3153,8 @@ async def chat(req: Request):
         return e.response()
     xr = _request_id(req, body)
     tc = v_tool_choice(body)  # required / a named function: the reply opens with the call's markup (thinking off)
+    if tc not in (None, "none") and getattr(PROFILE, "no_force", False):  # Glimmer: the forced opening is Qwen markup
+        return _echo_id(ApiError(400, f"tool_choice {tc!r} is not supported for this model; use \"auto\"").response(), xr)
     if tc == "required":
         body["_force"] = TOOL_DIALECT.force()
     elif tc not in (None, "none"):
