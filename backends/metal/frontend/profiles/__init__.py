@@ -17,6 +17,9 @@ def select(model_dir):
     if mt == "nemochonk":
         from profiles.nemochonk import NemoChonk
         return NemoChonk()
+    if mt == "muse_glimmer":  # Muse Glimmer 1.0 / 1.5: ATEM channels (to=self / to=user / to=<tool>)
+        from profiles.glimmer import Glimmer
+        return Glimmer()
     return None
 
 
@@ -59,6 +62,9 @@ def served_name(model_dir):
         mt = mt[:-5]
     if mt in _SERVED_BY_TYPE:
         return _SERVED_BY_TYPE[mt]
+    if mt == "muse_glimmer":  # 1.5 marks itself with the row-major vision positions (and a 1M context)
+        v = c.get("vision_config") if isinstance(c.get("vision_config"), dict) else {}
+        return "muse-glimmer-1.5-30b" if v.get("use_ij_pos_encoding") else "muse-glimmer-30b"
     if mt == "qwen3_5":
         hs = (t or c).get("hidden_size")
         if hs in _QWEN35_DENSE_BY_HIDDEN:

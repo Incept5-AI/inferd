@@ -587,6 +587,28 @@ def _as_image_parts(messages):
     return out
 
 
+def glimmer_ij(model, vcfg):
+    """Muse Glimmer 1.5's row-major patch positions (vision_config.use_ij_pos_encoding): 1.0 sampled its position table
+    with meshgrid(..., indexing="xy"), so height and width swap roles, and mlx_vlm's muse_glimmer (0.8.1 .. 0.8.5 at
+    least) always does that. With the flag set, the patch embedder is handed each grid with height and width exchanged,
+    which its own swap undoes: the "ij" order of Meta's reference changes (vLLM PR 75696, SGLang PR 59492). Square
+    images are unaffected. An mlx_vlm that reads the flag itself (its embedder has use_ij_pos_encoding) is left alone.
+    -> True when 1.5's order is in force."""
+    if not vcfg.get("use_ij_pos_encoding"):
+        return False
+    pe = getattr(getattr(model, "vision_tower", None), "patch_embedder", None)
+    if pe is None or not hasattr(pe, "_position_embeddings"):
+        raise ValueError("Muse Glimmer: use_ij_pos_encoding is set but this mlx_vlm has no patch embedder to apply it to")
+    if hasattr(pe, "use_ij_pos_encoding"):  # mlx_vlm applies the setting itself
+        if not pe.use_ij_pos_encoding:
+            pe.use_ij_pos_encoding = True
+        return True
+    orig = pe._position_embeddings
+    object.__setattr__(pe, "_position_embeddings",
+                       lambda grid: orig([(int(t), int(w), int(h)) for t, h, w in (tuple(g) for g in grid)]))
+    return True
+
+
 class GlimmerVision:
     """Muse Glimmer (mlx_vlm models/muse_glimmer): vision_tower -> vision_adapter -> vision_projection -> scaleless
     RMS norm, run from mlx_vlm's own Model loaded lazily (only the vision weights are ever evaluated). The template's
@@ -604,6 +626,7 @@ class GlimmerVision:
             raise ValueError("this checkpoint has no vision tower; images are not supported")
         self.encode = encode
         self.model = load_model(Path(model_dir), lazy=True)
+        self.ij = glimmer_ij(self.model, raw.get("vision_config") or {})
         self.proc = AutoProcessor.from_pretrained(model_dir)
         tk = self.proc.tokenizer
         self.patch = tk.convert_tokens_to_ids(self.proc.image_token)
@@ -616,7 +639,8 @@ class GlimmerVision:
         except Exception:
             ip = {k: v for k, v in vars(self.proc.image_processor).items() if not k.startswith("_")}
         self.prep_digest = hashlib.sha256(json.dumps({"processor": ip, "vision": raw.get("vision_config"),
-                                                      "vocab": self.vocab, "type": "muse_glimmer"},
+                                                      "vocab": self.vocab, "type": "muse_glimmer",
+                                                      **({"ij": True} if self.ij else {})},
                                                      sort_keys=True, default=str).encode()).digest()
 
     def prepare(self, messages, tools=None, render=None, **template_kw):

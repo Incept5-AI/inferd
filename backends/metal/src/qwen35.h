@@ -369,7 +369,21 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     if (cfg.norm_detect) detect_norm_fold(ck);
     embed = load_qlinear_w(g, ck, {P + "model.embed_tokens"}, !cfg.qwen4);
     if (cfg.qwen4) mixer = load_hyper(ck, P + "model.hyper_connection_mixer.", false);
-    lm_head = load_qlinear_w(g, ck, {ck.has(P + "lm_head.weight") ? P + "lm_head" : P + "model.embed_tokens"}, !cfg.qwen4);  // tied: Gemma
+    // The head: <P>lm_head, else a root-level lm_head.* (an MLX layout mlx_vlm's sanitize accepts: seudonym's Glimmer
+    // 1.5 repack), else the embedding when the weights are tied (Gemma-4). A checkpoint whose config says
+    // tie_word_embeddings false and that stores no head is refused: serving the embedding as its head gave confident
+    // garbage with no error (Glimmer 1.5 seudonym, KL 12-15 vs its own reference; glimmer15-2026-12-19).
+    std::string head = ck.has(P + "lm_head.weight") ? P + "lm_head" : !P.empty() && ck.has("lm_head.weight") ? "lm_head" : "";
+    if (head.empty()) {
+      if (cfg.tie == 0) {
+        fprintf(stderr, "inferd: no lm_head in this checkpoint (looked for %slm_head.weight and lm_head.weight) and its "
+                "config says tie_word_embeddings false: refusing to load, the embedding is not this model's output head\n",
+                P.c_str());
+        exit(1);
+      }
+      head = P + "model.embed_tokens";
+    }
+    lm_head = load_qlinear_w(g, ck, {head}, !cfg.qwen4);  // tied: Gemma
     if (!cfg.qwen4) final_norm = ck.load(g, P + "model.norm.weight", cfg.hidden);
     // Cross-tensor shapes (Codex review 2026-11-03, R01): every token id below vocab must have an embedding row and a
     // logit, and the layers' linears must chain through hidden.
