@@ -944,9 +944,10 @@ elif [[ ${1:-} == start ]]; then
                export DS_DSPARK=${DS_DSPARK:-4} DS_DSPARK_SEQS=${DS_DSPARK_SEQS:-8}
                SIZING="$SIZING, DSpark drafts (DS_DSPARK=$DS_DSPARK for up to $DS_DSPARK_SEQS requests)"
                # dsopt (19 Dec): context-copy drafts beside DSpark (7 deep, taken when the request's copy acceptance beats
-               # DSpark's at its depth; no hybrid rounds): quick64 1 / 4 x 16k +27% / +26% with hybrid, single-user fresh
-               # text within noise without it (results/opt-2026-12-19/dsopt). Drafts are verified: replies unchanged.
-               export DS_COPY_DRAFT=${DS_COPY_DRAFT:-7} DS_COPY_POLICY=${DS_COPY_POLICY:-1}
+               # DSpark's at its depth; hybrid tails only while the request's copies are being accepted, DS_COPY_HYBRID 2):
+               # quick64 1 / 4 x 16k +27% / +26% with ungated hybrid, which cost fresh single-user code -3%; gated, see
+               # results/opt-2026-12-19/dsopt. Drafts are verified: replies unchanged.
+               export DS_COPY_DRAFT=${DS_COPY_DRAFT:-7} DS_COPY_POLICY=${DS_COPY_POLICY:-1} DS_COPY_HYBRID=${DS_COPY_HYBRID:-2}
                SIZING="$SIZING, copy drafts (DS_COPY_DRAFT=$DS_COPY_DRAFT)"
              fi
              # dsopt (19 Dec): on a 512 GB Mac the checkpoint's 4-bit Engram tables (2 x 57 GiB) are read into host memory
