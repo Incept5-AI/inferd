@@ -214,6 +214,16 @@ int main(int argc, char** argv) {
           r->seed0 = (uint32_t)k | 1u, r->seed1 = (uint32_t)(k >> 32);
         }
         for (auto& t : v["stop"].a) r->stop.insert((int)t.i());
+        if (v.has("think_budget")) {  // thinking budget {"at":A,"end":E,"force":[ids]} (thinkstop; src/scheduler.h Req)
+          auto& b = v["think_budget"];
+          r->tb_at = (int)b["at"].i(-1);
+          r->tb_end = (int)b["end"].i(-1);
+          for (auto& t : b["force"].a) r->tb_force.push_back((int)t.i());
+          if (r->tb_at < 0 || r->tb_force.empty() || r->tb_force.size() > 64 || r->tb_force.back() != r->tb_end) {
+            sink.done(id, "error: bad request: think_budget must be {\"at\": N >= 0, \"end\": id, \"force\": [1..64 ids ending with end]}", 0, 0, 0);
+            continue;
+          }
+        }
         for (auto& t : v["snap_at"].a) r->snap_at.push_back((int)t.i());
         r->gen_snap = v.has("gen_snap");
         if (v.has("max_context")) {

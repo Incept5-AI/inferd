@@ -1664,8 +1664,27 @@ def _has_audio(messages):
                for m in messages)
 
 
+def _tb_asked(body):
+    try:
+        return bool(thinking_budget_of(({**body, **(body.get("inferd") or {})}).get("thinking_budget")))
+    except ApiError:
+        return False
+
+
+def _tb_end(thinking, kw, agp, cont):
+    """The end-of-thinking token a thinking budget appends, or None (thinking off, no thinking block, a continuation)."""
+    if cont or not agp:
+        return None
+    if PROFILE:
+        f = getattr(PROFILE, "think_end", None)
+        return f(kw) if f else None
+    return THINK_END if thinking and THINK_END in _vocab else None
+
+
 def render(body):
-    """-> (inferd request fields for the prompt, thinking on)."""
+    """-> (inferd request fields for the prompt, thinking on). With a thinking budget the fields also carry
+    "_think_end" (the marker, or None), which complete() takes out before anything reaches the engine."""
+    tb = _tb_asked(body)
     kw = dict(body.get("chat_template_kwargs") or {})
     for k in ("enable_thinking", "reasoning_effort"):
         if k in body and k not in kw:
@@ -1736,6 +1755,8 @@ def render(body):
             out["snap_at"] = pts
         if mrope is not None:
             out.update(mrope=mrope, rope_delta=delta)
+        if tb:
+            out["_think_end"] = _tb_end(thinking, kw, agp, cont)
         return out, thinking
     text = tok.apply_chat_template(body["messages"], tools=tools, add_generation_prompt=agp, tokenize=False,
                                    **extra, **template_kw(kw))
@@ -1765,6 +1786,8 @@ def render(body):
         fin = [p for p in snap_points(out["tokens"], False) if p not in out.get("snap_at", [])][-1:]
         if fin and fin[0] >= PACK_SNAP_MIN and fin[0] > max(out.get("snap_at", [0])):  # a long prefix before the final turn
             out["snap_at"] = out.get("snap_at", []) + fin
+    if tb:
+        out["_think_end"] = _tb_end(thinking, kw, agp, cont)
     return out, thinking
 
 
@@ -2571,6 +2594,35 @@ def v_effort_fields(d, where=""):
         v_type(kw, "reasoning_effort", str, "a string", where + "chat_template_kwargs.")
 
 
+# Thinking budget (lane thinkstop, 19 Dec 2026; results: the inference study thinkstop-2026-12-19). "thinking_budget": N
+# (top level or under "inferd"): N > 0 lets the reply think for at most N tokens; N < 0 cuts its thinking once the reply is
+# within |N| tokens of this request's end, min(the model's max context, prompt + max_tokens, max_context). At the cut the
+# engine appends TB_BRIDGE and the model's end-of-thinking token to the same sequence (no re-prefill:
+# src/core/logits_proc.h think_budget) and the model goes on into its answer. The cut never comes later than
+# TB_ANSWER_MIN tokens (plus the bridge) before the end, so an answer always has that much room. 0 / absent: off (the
+# request is byte for byte what it was). Ignored with thinking off, or for a model without a thinking block.
+_TB_RE = re.compile(r"\s*(-?)(\d+(?:\.\d+)?)\s*([kK]?)\s*")
+TB_BRIDGE = "\n\nI have to give my final answer now.\n"
+TB_ANSWER_MIN = _env_num("INFERD_THINKING_ANSWER_MIN", 1024, 0, 1 << 20)
+
+
+def thinking_budget_of(v, param="thinking_budget"):
+    """A validated thinking_budget -> tokens (int; 0 = off). Integers, or strings "2k" / "-2k" / "1.5k" (k = 1,024)."""
+    if v is None:
+        return 0
+    if isinstance(v, bool) or not isinstance(v, (int, str)):
+        raise _bad(param, 'must be an integer number of tokens, or a string such as "2k" or "-2k"')
+    if isinstance(v, str):
+        m = _TB_RE.fullmatch(v)
+        x = float(m.group(2)) * (1024 if m.group(3) else 1) if m else None
+        if x is None or x != int(x):
+            raise _bad(param, 'must be an integer number of tokens, or a string such as "2k" or "-2k"')
+        v = -int(x) if m.group(1) else int(x)
+    if abs(v) > LIM.output_tokens:
+        raise _bad(param, f"must lie within +-{LIM.output_tokens} tokens")
+    return v
+
+
 def v_policy(b):
     """The per-agent fields, top level or under "inferd" (which wins); -> the merged policy."""
     ext = v_type(b, "inferd", dict, "an object")
@@ -2587,6 +2639,8 @@ def v_policy(b):
     v_int(pol, "json_retries", -_I32, _I32, "inferd.")  # range checked by structured_chat
     v_type(pol, "constrained", bool, "true or false", "inferd.")
     v_choice(pol, "spec_sampling", ("exact", "truncate"), "inferd.")
+    if pol.get("thinking_budget") is not None:
+        thinking_budget_of(pol["thinking_budget"], "thinking_budget")
     return pol
 
 
@@ -3633,7 +3687,7 @@ async def complete(body, prompts=None):
         t, k, p = gen["temperature"], gen["top_k"], gen["top_p"]
         info = {"temperature": t, "top_p": p, "top_k": k or None}  # None: no limit
         proc = [f for f in ("min_p", "presence_penalty", "frequency_penalty", "repetition_penalty", "logit_bias",
-                            "min_tokens", "allowed_token_ids", "bad_words") if f in gen]
+                            "min_tokens", "allowed_token_ids", "bad_words", "think_budget") if f in gen]
         if proc:  # logits processing: host sampler, one token per step, never speculated (src/core/logits_proc.h)
             info["processing"] = proc
         if "spec" in ev:
@@ -3666,6 +3720,19 @@ async def complete(body, prompts=None):
             gen[k] = int(policy[k])
     if "priority" in gen:
         gen["priority"] = max(-10, min(10, gen["priority"]))  # a bounded scale; the engine clamps too
+    tb = None  # thinking budget (TB_BRIDGE): {"budget", "cut_at", "end"} when it applies to this request
+    tb_end = prompts[0].pop("_think_end", None) if chat else None
+    tbn = thinking_budget_of(policy.get("thinking_budget")) if chat else 0
+    if tbn and tb_end:
+        end_id = tok.convert_tokens_to_ids(tb_end)
+        force_ids = list(tok.encode(TB_BRIDGE, add_special_tokens=False)) + [end_id]
+        n_p = len(prompts[0].get("tokens", []))
+        room = min([gen["max_tokens"]] + [c - n_p for c in (gen.get("max_context"), args.max_model_len) if c])
+        at = tbn if tbn > 0 else room + tbn  # the first forced output token
+        at = max(0, min(at, room - len(force_ids) - TB_ANSWER_MIN))
+        if at < room:
+            gen["think_budget"] = {"at": at, "end": end_id, "force": force_ids}
+            tb = {"budget": tbn, "cut_at": at, "end": end_id}
     for prompt in prompts:
         n_prompt = len(prompt.get("tokens", []))
         if gen.get("max_context") and n_prompt >= gen["max_context"]:
@@ -3752,8 +3819,18 @@ async def complete(body, prompts=None):
         """Usage over choices: each prompt counted once (its first choice), completions summed."""
         firsts = evs[::n]
         p, c = sum(e["p"] for e in firsts), sum(e["c"] for e in evs)
-        return {"prompt_tokens": p, "completion_tokens": c, "total_tokens": p + c,
-                "prompt_tokens_details": {"cached_tokens": sum(e["cached"] for e in firsts)}}
+        u = {"prompt_tokens": p, "completion_tokens": c, "total_tokens": p + c,
+             "prompt_tokens_details": {"cached_tokens": sum(e["cached"] for e in firsts)}}
+        if tb:  # thinking budget: the reasoning tokens (the end-of-thinking token included) of every choice
+            u["completion_tokens_details"] = {"reasoning_tokens": sum((e.get("_tb") or {}).get("reasoning_tokens", 0)
+                                                                      for e in evs)}
+        return u
+
+    def tb_report(n_out, end_at):
+        """A choice's thinking budget outcome: n_out tokens generated, the first end-of-thinking token at end_at."""
+        fired = n_out > tb["cut_at"] and (end_at is None or end_at >= tb["cut_at"])
+        return {"budget": tb["budget"], "cut_at": tb["cut_at"], "fired": fired,
+                "reasoning_tokens": end_at + 1 if end_at is not None else n_out}
 
     finish_map = {"stop": "stop", "length": "length"}
     tc = v_tool_choice(body) if chat else None
@@ -3839,11 +3916,16 @@ async def complete(body, prompts=None):
                     off = len(text0)
                     if text0:
                         yield piece({"content": text0})
+                tb_n, tb_at = 0, None  # thinking budget: tokens seen, the first end-of-thinking token's index
                 while True:
                     ev = await next_event(q, rid)
                     if "t" in ev:
                         used += len(ev["t"])
                         first = first or time.monotonic()
+                        if tb:
+                            if tb_at is None and tb["end"] in ev["t"]:
+                                tb_at = tb_n + ev["t"].index(tb["end"])
+                            tb_n += len(ev["t"])
                         if want_ids:
                             tids.extend(ev["t"])
                         if "lp" in ev:
@@ -3902,6 +3984,9 @@ async def complete(body, prompts=None):
                             finish = "tool_calls" if finish == "stop" else finish
                         if ts.incomplete:  # cut off inside a call: its arguments never close (issue #12)
                             diag["incomplete_tool_call"] = dict(ts.incomplete, finish_reason=finish)
+                    if tb:
+                        ev = dict(ev, _tb=tb_report(tb_n, tb_at))
+                        diag["thinking_budget"] = {k: v for k, v in ev["_tb"].items()}
                     yield piece({}, finish, inferd={"sampling": sampling_info(ev), **diag},
                                 stop_reason=stop_reason(ev, sm.hit if sm and sm.done else None))
                     METRICS.done(ev, t_sub, first)
@@ -4022,6 +4107,8 @@ async def complete(body, prompts=None):
             return JSONResponse({"error": {"message": ev["done"], "type": "server_error" if code != 400 else
                                            "invalid_request_error", "code": ec if code == 400 else "engine_error"}},
                                 status_code=code)
+        if tb:
+            ev = dict(ev, _tb=tb_report(len(out), out.index(tb["end"]) if tb["end"] in out else None))
         evs.append(ev)
         text = tok.decode([t for t in out if t not in skip] if skip else out, skip_special_tokens=False)
         reasoning = None
@@ -4082,7 +4169,8 @@ async def complete(body, prompts=None):
         if want_ids:
             choices[-1]["token_ids"] = list(out)
     return JSONResponse({"id": cid, "object": obj, "created": created, "model": model, "system_fingerprint": None,
-                         "choices": choices, "usage": usage(evs), "inferd": {"sampling": sampling_info(evs[0])},
+                         "choices": choices, "usage": usage(evs), "inferd": {"sampling": sampling_info(evs[0]),
+                                                                    **({"thinking_budget": [e["_tb"] for e in evs]} if tb else {})},
                          **({"prompt_token_ids": prompts[0].get("tokens", [])} if want_ids and chat else {})})
 
 

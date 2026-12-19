@@ -903,6 +903,17 @@ components:
           type: string
           enum: [exact, truncate]
           default: exact
+        thinking_budget: {$ref: '#/components/schemas/ThinkingBudget'}
+
+    ThinkingBudget:
+      oneOf:
+        - {type: integer}
+        - {type: string, pattern: '^\s*-?\d+(\.\d+)?\s*[kK]?\s*$'}
+      description: >-
+        Caps a thinking reply's reasoning (chat). N > 0: at most N thinking tokens; N < 0: cut |N| tokens before this
+        request's end, min(model context, prompt + max_tokens, max_context); 0: off. "2k" = 2048. At the cut the
+        engine appends a bridge sentence and the model's end-of-thinking token and the model answers; the cut always
+        leaves INFERD_THINKING_ANSWER_MIN (1024) tokens for the answer. Ignored with thinking off. See API-COMPAT.md.
 
     ContentPart:
       type: object
@@ -1029,6 +1040,7 @@ components:
         priority: {type: integer}
         session: {$ref: '#/components/schemas/SessionName'}
         cache: {type: string, enum: [keep, drop]}
+        thinking_budget: {$ref: '#/components/schemas/ThinkingBudget'}
         inferd: {$ref: '#/components/schemas/InferdPolicy'}
 
     ChatCompletionRequest:

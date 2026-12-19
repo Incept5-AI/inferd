@@ -1,6 +1,6 @@
 # inferd knobs
 
-Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 659 knobs: 53 same-bits, 112 bit-changing, 266 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 84 experimental, 144 tooling.
+Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 660 knobs: 53 same-bits, 112 bit-changing, 266 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 84 experimental, 145 tooling.
 
 Values are those after the preset layer and before any model rule; `*` = the default has a model / machine / launch rule (see the doc). `--knobs` (or `INFERD_KNOBS=1`) prints the same table from a binary; `--print-config` prints the values a loaded server resolved.
 
@@ -645,7 +645,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `NC_STRIDE` | tooling | all | 1 | 1 | 1 | 1 | nc_test / nc_check logits: write every Nth position's logits |
 | `NC_DECODE_TAIL` | tooling | all | 0 | 0 | 0 | 0 | nc_test / nc_check logits: run the last N positions as one-row decode steps |
 
-## frontend (66)
+## frontend (67)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -705,6 +705,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `INFERD_GEN_IDS` | tooling | front end | - | - | - | - | front end: earlier assistant turns re-enter as the engine's own ids |
 | `INFERD_LAZY_EMBEDS` | tooling | front end | - | - | - | - | front end: image rows sent only when the engine asks (0 off) |
 | `INFERD_SSE_KEEPALIVE` | tooling | front end | - | - | - | - | front end: SSE keep-alive seconds (default 15; 0 off) |
+| `INFERD_THINKING_ANSWER_MIN` | tooling | front end | - | - | - | - | front end: thinking_budget keeps at least this many tokens after the cut for the answer (default 1024) |
 | `INFERD_STALL_LOG` | tooling | front end | - | - | - | - | front end: log a request whose first event took this many seconds (default 10; 0 off) |
 | `INFERD_TAIL_TRIM` | tooling | front end | - | - | - | - | front end: the tail-whitespace flag (0 off) |
 | `INFERD_VISION_FEATURE_CACHE_MIB` | tooling | front end | - | - | - | - | front end: vision feature cache (MiB, default 256) |

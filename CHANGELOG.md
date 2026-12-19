@@ -20,6 +20,16 @@ and the DGX Spark, NemoChonk on the DGX Spark from the release files, and NemoCh
 Every speed figure below is served (ctxbench or quick64 through the server), exact preset, two runs or more.
 
 ### Added
+- **`thinking_budget`** (chat, opt-in; top level or under `"inferd"`): caps a thinking reply's reasoning. `N > 0` allows
+  N thinking tokens, `N < 0` cuts |N| tokens before the request's end (min of the model's context, prompt + `max_tokens`
+  and `max_context`), `"2k"` / `"-2k"` accepted, 0 or absent is off and leaves the request unchanged. At the cut the
+  engine appends a bridge sentence and the model's end-of-thinking token to the same sequence (no re-prefill) and the
+  model answers; the cut always leaves `INFERD_THINKING_ANSWER_MIN` (1,024) tokens for the answer. Reported in
+  `usage.completion_tokens_details.reasoning_tokens` and `inferd.thinking_budget`. Mac (Qwen4-35B-A3B, DeepSeek V4.1,
+  NemoChonk) and DGX Spark (Qwen4-35B-A3B, DeepSeek V4.1, NemoChonk). Measured on HLE-lite: Qwen4-35B-A3B low, 64k,
+  budget 32k: 76 / 173 against 68 (p 0.008) with 36% fewer tokens; NemoChonk max, 128k, budget 32k: 95 against 91 (not
+  significant), 36% fewer tokens. On the Mac a budgeted request decodes on the host sampler (no drafter gain for that
+  stream); budgets under ~8k cost accuracy. [docs/API-COMPAT.md](docs/API-COMPAT.md#thinking-budget).
 - Mac, **NemoChonk-Flash-422B-A24B** (`mistralai/NemoChonk-Flash-422B-A24B-Preview` at 418b84aa) on a Mac Studio with
   512 GB: `./install.sh --model nemochonk-flash`, `run.sh start --model nemochonk-flash` (or its checkpoint folder). The
   start is sized to the Metal budget from a fit of 20 measured starts (64 agents x 64k by default, about 314 GiB with
