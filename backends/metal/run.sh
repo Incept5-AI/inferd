@@ -952,6 +952,7 @@ elif [[ ${1:-} == start ]]; then
     o_spill=off DRAFT=
     case $BR in
       ds)    RUNNING=${o_agents:-8} MAXCTX=${o_ctx:-135168} STEP=2048 BRNAME="DeepSeek V4.1 Flash" BRMIN=512
+             if (( ${DS_STEP:-0} > 0 )); then STEP=$DS_STEP; fi  # DS_STEP: ds_server's step_tokens (dsopt A/Bs)
              # DSpark drafts (the checkpoint's own mtp.0-2 head) by default when the checkpoint has it, for up to 8
              # requests decoding together (ds-mac: drafted replies equal plain ones, served --ref n = 1 / 4 / 8 / 16; 0.7.7
              # took 4, 0.7.8 takes 8 with batched drafter rounds); sampled requests draft too (DS_SPEC_SAMPLE);
@@ -959,6 +960,23 @@ elif [[ ${1:-} == start ]]; then
              if [[ ${o_draft:-} != none ]] && grep -q '"language_model.mtp.0.attn_norm.weight"' $MODEL/model.safetensors.index.json 2>/dev/null; then
                export DS_DSPARK=${DS_DSPARK:-4} DS_DSPARK_SEQS=${DS_DSPARK_SEQS:-8}
                SIZING="$SIZING, DSpark drafts (DS_DSPARK=$DS_DSPARK for up to $DS_DSPARK_SEQS requests)"
+               # dsopt (19 Dec): context-copy drafts beside DSpark (7 deep, taken when the request's copy acceptance beats
+               # DSpark's at its depth; hybrid tails only while the request's copies are being accepted, DS_COPY_HYBRID 2):
+               # quick64 1 / 4 x 16k +27% / +26% with ungated hybrid, which cost fresh single-user code -3%; gated, see
+               # results/opt-2026-12-19/dsopt. Drafts are verified: replies unchanged.
+               export DS_COPY_DRAFT=${DS_COPY_DRAFT:-7} DS_COPY_POLICY=${DS_COPY_POLICY:-1} DS_COPY_HYBRID=${DS_COPY_HYBRID:-2}
+               SIZING="$SIZING, copy drafts (DS_COPY_DRAFT=$DS_COPY_DRAFT)"
+             fi
+             # dsopt (19 Dec): on a 512 GB Mac the checkpoint's 4-bit Engram tables (2 x 57 GiB) are read into host memory
+             # at load (+~17 s): every prompt chunk's rows come from memory instead of ~0.24 ms a row of SSD reads (same rows,
+             # same bits; served prefill 4k +33%, 16k +12.5%, 32k +7%, results/opt-2026-12-19/dsopt). Not with the release's
+             # FP8 tables (DS_ENGRAM_FP8) and not below 448 GB. DS_ENGRAM_RESIDENT=0 in the environment keeps the reads.
+             if [[ -z ${DS_ENGRAM_RESIDENT:-} && -z ${DS_ENGRAM_FP8:-} ]] && (( RAM_GB >= 448 )); then
+               export DS_ENGRAM_RESIDENT=1
+               SIZING="$SIZING, Engram tables resident (DS_ENGRAM_RESIDENT=1)"
+               # with the reads gone, 4096-row prompt chunks fill the routed-expert tiles better: served single-user prefill
+               # +6-8% (4k / 16k / 32k), quick64 16 / 64 x 16k level (191.9 vs 189.9, 210.2 vs 209.9); same bits
+               if (( ${DS_STEP:-0} <= 0 )); then STEP=4096; fi
              fi ;;
       nc)    nc_size
              BRNAME="NemoChonk Nano 95B-A7B" BRMIN=96

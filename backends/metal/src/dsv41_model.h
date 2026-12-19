@@ -929,6 +929,11 @@ struct Dsv41 {
         mixF2 = B(R * 24 * 4);
         if ((int)R < cone_rows) { fprintf(stderr, "deepseek_v41: DS_CONE needs max_rows >= %d (have %zu)\n", cone_rows, R); exit(1); }
         fprintf(stderr, "deepseek_v41: exact prefill cone: layers %d.. run on each prompt chunk's last %d rows\n", mid, cone_rows);
+        if (knob::on(KN::DS_CONE_SHRINK) && replay_rows <= 0) {
+          cone_shrink = true;
+          shrsel = B(R * 4 * (size_t)c.layers);
+          fprintf(stderr, "deepseek_v41: DS_CONE_SHRINK: layer l > %d keeps window + (%d - l) x %d rows of a cone\n", mid, c.layers - 1, c.window - 1);
+        }
       } else fprintf(stderr, "deepseek_v41: DS_CONE ignored (layer layout, or DS_CED set)\n");
     }
     // Dense A8 (DS_A8D rows, 0 = off): INT8 copies of the MXFP8 projections with K / 32 in {40, 72, 160, 256} and N % 64 == 0
@@ -1120,6 +1125,14 @@ struct Dsv41 {
   // computes are wrong (their window reaches before the cone) and are never read by a row that is kept. Bit-identical to
   // running every row as long as the kernels' per-row results do not depend on the row count (gated).
   int cone_mid = -1, cone_rows = 0, cone_ring = 0;
+  // DS_CONE_SHRINK: the decoder half of a cone step drops each item's first window - 1 rows before every layer in
+  // (cone_mid, shrink_stop]; shrsel holds one row list per layer (host-written while earlier layers are still
+  // encoded, so never shared between layers). cm_base / sel_base: each item's first row in the candidate-mask and
+  // selection-count row space (= ro[i] when no rows were dropped since they were written).
+  bool cone_shrink = false;
+  int shrink_stop = -1;
+  BufRef shrsel;
+  std::vector<int> cm_base, sel_base;
   // DS_REPLAY (opt-in, approximate; arXiv 2609.19969 sec. 3.2.2 "decoder SWA bounded replay", Pico's CED): the cone
   // shrinks to replay_rows (>= window) and a prompt end that replays (it adds >= replay_rows rows, or follows chunks that
   // skipped the decoder half) cuts every decoder layer's window at the replay's first row: a query at position i reads
@@ -1474,10 +1487,57 @@ struct Dsv41 {
     std::vector<int> selsrc(n, -1);
     std::vector<std::vector<char>> cand(n);
     std::vector<int> cand_nb(n, 0);
+    cm_base.assign(n, 0);
+    sel_base.assign(n, 0);
+    // DS_CONE_SHRINK: the last layer that may drop rows (the DSpark taps read one row set from their first layer on)
+    int shr_stop = -1;
+    if (cone_shrink && cone_step && !img_step && gpu_topk && !topk_check && ced_min <= 0) {
+      shr_stop = c.layers - 1;
+      if (taps_on)
+        for (int k = 0; k < 3; k++) if (tap_l[k] > cone_mid) shr_stop = std::min(shr_stop, tap_l[k]);
+    }
     for (int l = 0; l < c.layers; l++) {
       @autoreleasepool {
         Layer& y = L[l];
         const int ratio = y.ratio;
+        // DS_CONE_SHRINK: before decoder layer l, keep each item's last window + (layers - 1 - l) x (window - 1) rows.
+        // Those are the rows whose inputs are exact at l (the cone loses window - 1 exact rows a layer); the dropped
+        // rows' outputs reach no kept row's window, the last row, the rings' last window rows or the taps.
+        if (l > cone_mid && l <= shr_stop) {
+          const int keep_l = c.window + (c.layers - 1 - l) * (c.window - 1);
+          std::vector<int> ro2(n + 1, 0), d(n, 0), keep;
+          bool any = false;
+          for (int i = 0; i < n; i++) {
+            const int T = ro[i + 1] - ro[i];
+            d[i] = T > keep_l ? T - keep_l : 0;
+            any = any || d[i] > 0;
+            ro2[i + 1] = ro2[i] + T - d[i];
+            for (int r = d[i]; r < T; r++) keep.push_back(ro[i] + r);
+          }
+          if (any) {
+            const int R2 = ro2[n];
+            const BufRef rs = shrsel.at((size_t)l * max_rows * 4);
+            memcpy(rs.ptr<int>(), keep.data(), keep.size() * 4);
+            struct { int words, rows; } ga{4 * H / 2, R2}, gm{24, R2}, gp{1, R2};
+            e.phases_begin();
+            e.k("ds_rows_gather").buf(0, st).buf(1, st2).buf(2, rs).args(3, ga);
+            e.threads(MTLSizeMake(ga.words, R2, 1), MTLSizeMake(256, 1, 1));
+            e.k("ds_rows_gather").buf(0, mixF).buf(1, mixF2).buf(2, rs).args(3, gm);
+            e.threads(MTLSizeMake(gm.words, R2, 1), MTLSizeMake(256, 1, 1));
+            e.k("ds_rows_gather").buf(0, posb).buf(1, posb2).buf(2, rs).args(3, gp);
+            e.threads(MTLSizeMake(gp.words, R2, 1), MTLSizeMake(256, 1, 1));
+            e.phases_end();
+            std::swap(st, st2); std::swap(mixF, mixF2); std::swap(posb, posb2);
+            for (int i = 0; i < n; i++)
+              if (d[i]) {
+                items[i].s->pos += d[i];
+                cm_base[i] += d[i];
+                sel_base[i] += d[i];
+                if (selb[i].buf) selb[i] = selb[i].at((size_t)d[i] * KSEL * 4);
+              }
+            ro = ro2; R = R2;
+          }
+        }
         {  // this layer's scratch: window copies, pending rows, scores (+ GEMM tiles), selections
           size_t need = 4096 + 2 * ((size_t)R * (4 * H / 512 + 1) * 25 * 4 + 256);  // + hc_mix partials (attention, FFN)
           {  // + the A8 MoE scratch
@@ -1760,7 +1820,7 @@ struct Dsv41 {
               io.q = q.at((size_t)ro[i] * NH * D * 2); io.q_rs = NH * D; io.q_hs = D;
               io.cache_a = s.win[l]; io.bt_a = bt_ring; io.bs_a = kDsTab;
               io.cache_b = has_sel ? s.comp[c.kv_src[l]] : s.win[l]; io.bt_b = bt_iota; io.bs_b = kDsTab;
-              io.list = has_sel ? selb[i] : zint; io.count = has_sel ? selcnt.at((size_t)ro[i] * 4) : zint;
+              io.list = has_sel ? selb[i] : zint; io.count = has_sel ? selcnt.at((size_t)sel_base[i] * 4) : zint;
               io.list_stride = KSEL;
               io.row_seq = zint; io.row_pos = posb.at((size_t)ro[i] * 4);
               io.sinks = y.sinks;
@@ -2440,6 +2500,7 @@ struct Dsv41 {
         e.k("ds_cand_blocks").buf(0, sc[i]).buf(1, candmask.at((size_t)ro[i] * cstride)).args(2, a);
         e.groups(MTLSizeMake(T, 1, 1), MTLSizeMake(1024, 1, 1));
         cand_nb[i] = NB;
+        cm_base[i] = ro[i];
       }
     e.bar();
     for (int i = 0; i < n; i++) {
@@ -2449,7 +2510,8 @@ struct Dsv41 {
       DsSelArgs a{Gs, KSEL, ratio, items[i].s->pos, c.cand_block, uses ? cand_nb[i] : 0, cstride, uses ? 1 : 0};
       selb[i] = selpool.at((size_t)ro[i] * KSEL * 4);
       selsrc[i] = l;
-      e.k("ds_topk_sel").buf(0, sc[i]).buf(1, uses ? candmask.at((size_t)ro[i] * cstride) : dummy).buf(2, selb[i])
+      sel_base[i] = ro[i];
+      e.k("ds_topk_sel").buf(0, sc[i]).buf(1, uses ? candmask.at((size_t)cm_base[i] * cstride) : dummy).buf(2, selb[i])
           .buf(3, selcnt.at((size_t)ro[i] * 4)).args(4, a);
       e.groups(MTLSizeMake(T, 1, 1), MTLSizeMake(1024, 1, 1));
     }
@@ -2504,6 +2566,7 @@ struct Dsv41 {
     if (is_cand) { cand[i].assign((size_t)T * NB, 1); cand_nb[i] = NB; }
     selb[i] = selpool.at((size_t)ro[i] * KSEL * 4);  // read by later layers too: not in the per-layer arena
     selsrc[i] = l;
+    sel_base[i] = ro[i];
     int* sel = sel_to ? sel_to : selb[i].ptr<int>();
     int* cnt = cnt_to ? cnt_to : selcnt.ptr<int>() + ro[i];
     float* S = sc.ptr<float>();

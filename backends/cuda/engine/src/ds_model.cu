@@ -525,6 +525,11 @@ void DsModel::load(const std::string& dir, const std::string& rel, const std::st
   CK(cudaMallocHost(&h_tab, tab_ints * 4));
   d_tab2 = dalloc<int>(tab_ints);
   CK(cudaMallocHost(&h_tab2, tab_ints * 4));
+  if (env_int("DS_CONE_SHRINK", 0)) {
+    tab3_ints = (size_t)2 * R + 2 * (max_slots + 2) + max_logits + 64;
+    d_tab3 = dalloc<int>(tab3_ints * NL);
+    CK(cudaMallocHost(&h_tab3, tab3_ints * NL * 4));
+  }
   d_imgf = dalloc<int>((size_t)2 * R);  // image-row flags (ds-vision): the step's rows, the rows after the cone
   CK(cudaMallocHost(&h_imgf, (size_t)2 * R * 4));
   hs = dalloc<bf16>((size_t)R * HC * D);
@@ -1359,7 +1364,7 @@ void DsModel::set_step(const StepHost& h) {
   S = (int)h.seq_slot.size();
   NLG = (int)h.logit_rows.size();
   if (M > max_rows || NLG > max_logits) DIE("step too large: %d rows, %d logits", M, NLG);
-  hrpos = h.row_pos, hrseq = h.row_seq, hsrow0 = h.seq_row0, hsctx0 = h.seq_ctx0, hsslot = h.seq_slot;
+  hrpos = h.row_pos, hrseq = h.row_seq, hsrow0 = h.seq_row0, hsctx0 = h.seq_ctx0, hsslot = h.seq_slot, hlrows = h.logit_rows;
   std::vector<int> send(S), lat2;
   max_send = 0;
   for (int s = 0; s < S; s++) {
@@ -1605,7 +1610,68 @@ int DsModel::cone_compact(const StepHost& h, const std::vector<int>& kc, const s
   put(d_sctx0, ctx0, max_slots + 2);
   put(d_lrows, lrows, max_logits);
   CK(cudaMemcpyAsync(d_tab2, h_tab2, (size_t)(p - h_tab2) * 4, cudaMemcpyHostToDevice, st));
-  hrpos = rpos, hrseq = rseq, hsrow0 = row0, hsctx0 = ctx0;
+  hrpos = rpos, hrseq = rseq, hsrow0 = row0, hsctx0 = ctx0, hlrows = lrows;
+  M = M2;
+  return M2;
+}
+
+int DsModel::cone_shrink(int l, float* mixF) {
+  // A sequence's rows from `first` on are exact at layer l's input when first = min over its last row and its logit
+  // rows r of r - (NL - l) x (WIN - 1) (the last row alone: its last WIN + (NL - 1 - l) x (WIN - 1) rows); the
+  // decoder rings' last WIN - 1 positions are inside that set at every layer.
+  std::vector<int> d(S, 0), row0(S + 1, 0), ctx0(S), rpos, rseq, lrows, need(S);
+  for (int s = 0; s < S; s++) need[s] = hsrow0[s + 1] - 1;
+  for (int r : hlrows) need[hrseq[r]] = std::min(need[hrseq[r]], r);
+  bool any = false;
+  for (int s = 0; s < S; s++) {
+    const int T = hsrow0[s + 1] - hsrow0[s];
+    d[s] = std::max(0, need[s] - (NL - l) * (WIN - 1) - hsrow0[s]);
+    any = any || d[s] > 0;
+    row0[s + 1] = row0[s] + T - d[s];
+    ctx0[s] = hsctx0[s] + d[s];
+    for (int i = 0; i < T - d[s]; i++) rpos.push_back(ctx0[s] + i), rseq.push_back(s);
+  }
+  if (!any) return M;
+  const int M2 = row0[S];
+  static bool said = false;
+  if (!said) said = true, fprintf(stderr, "ds: DS_CONE_SHRINK: layer %d keeps %d of %d rows (and fewer at later layers)\n", l, M2, M);
+  for (int r : hlrows) {
+    const int s = hrseq[r], k = r - hsrow0[s] - d[s];
+    if (k < 0) DIE("DS_CONE_SHRINK: logit row %d is outside layer %d's cone", r, l);
+    lrows.push_back(row0[s] + k);
+  }
+  // per-row state that crosses layers: streams, pre-mix, the index owner's top-k lists, layer 20's candidate masks.
+  // Each sequence's kept rows move to the front of its run through ye (free between layers), then back.
+  uint8_t* tmp = reinterpret_cast<uint8_t*>(ye);
+  const size_t tmp_bytes = (size_t)rows_cap * TOPK * D * 4;
+  struct PB { void* p; size_t rb; } bufs[] = {{hs, (size_t)HC * D * 2}, {mixF, (size_t)NMIX * 4}, {topk, (size_t)ITOPK * 4},
+                                             {cand, (size_t)cand_ld * 4}};
+  for (const PB& b : bufs) {
+    if ((size_t)M2 * b.rb > tmp_bytes) DIE("DS_CONE_SHRINK: gather scratch");
+    uint8_t* base = reinterpret_cast<uint8_t*>(b.p);
+    for (int s = 0; s < S; s++) {
+      const size_t n = (size_t)(row0[s + 1] - row0[s]) * b.rb;
+      if (n) CK(cudaMemcpyAsync(tmp + (size_t)row0[s] * b.rb, base + (size_t)(hsrow0[s] + d[s]) * b.rb, n, cudaMemcpyDeviceToDevice, st));
+    }
+    CK(cudaMemcpyAsync(base, tmp, (size_t)M2 * b.rb, cudaMemcpyDeviceToDevice, st));
+  }
+  // this layer's own table region: nothing queued reads it, and the next step starts with a stream sync
+  int* p = h_tab3 + (size_t)l * tab3_ints;
+  int* dp = d_tab3 + (size_t)l * tab3_ints;
+  int* const p0 = p;
+  int* const dp0 = dp;
+  auto put = [&](int*& dst, const std::vector<int>& v, int n) {
+    dst = dp;
+    memcpy(p, v.data(), v.size() * 4);
+    p += n, dp += n;
+  };
+  put(d_rpos, rpos, rows_cap);
+  put(d_rseq, rseq, rows_cap);
+  put(d_srow0, row0, max_slots + 2);
+  put(d_sctx0, ctx0, max_slots + 2);
+  put(d_lrows, lrows, max_logits);
+  CK(cudaMemcpyAsync(dp0, p0, (size_t)(p - p0) * 4, cudaMemcpyHostToDevice, st));
+  hrpos = rpos, hrseq = rseq, hsrow0 = row0, hsctx0 = ctx0, hlrows = lrows;
   M = M2;
   return M2;
 }
@@ -1715,6 +1781,12 @@ int DsModel::forward_local(const StepHost& h) {
         return 0;
       }
     }
+    // DS_CONE_SHRINK (opt-in): layer l > cone_mid of a multi-row step on the rows its exact outputs need; no drops after the first
+    // MTP tap layer (the three taps share one row set)
+    static const int shrink_on = env_int("DS_CONE_SHRINK", 0);
+    // (layers after 20, the ratio-1 midpoint, read only layer 20's compressed rows and their own window: DS_CONE's rule)
+    if (shrink_on && M > S && !img_step && run_layers == NL && l > 20 && l <= (mtp ? DsMtp::TAP0 : NL - 1))
+      cone_shrink(l, mixF);
     if (mtp && l >= DsMtp::TAP0) mtp->tap(l - DsMtp::TAP0, hs, M);  // [MTP] streams entering layers 37-39
     // DS_HC_SIDE (small steps): the sublayer's mixes on a side stream, joined before the expand that reads them
     static const int hc_side = env_int("DS_HC_SIDE", 1), hc_side_rows = env_int("DS_HC_SIDE_ROWS", 16);

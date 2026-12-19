@@ -197,7 +197,8 @@ int main(int argc, char** argv) {
     const int mid_rows = knob::i(KN::DS_MID_DEC) > 0 ? knob::i(KN::DS_MID_DEC) : 8;
     const int copy_max = std::min(knob::i(KN::DS_COPY_DRAFT), std::max(mid_rows, verify_rows) - 1), copy_min = std::max(1, knob::i(KN::DS_COPY_MIN));
     size_t cp_rounds = 0, cp_acc = 0, cp_drafted = 0;
-    const bool copy_hybrid = knob::i(KN::DS_COPY_HYBRID) > 0;
+    const int copy_hybrid_mode = knob::i(KN::DS_COPY_HYBRID);
+    const bool copy_hybrid = copy_hybrid_mode > 0;
     const bool spec_sample = knob::i(KN::DS_SPEC_SAMPLE) > 0;
     size_t ss_rounds = 0, ss_acc = 0, ss_drafted = 0;  // sampled drafted request rounds, drafts accepted / proposed
     auto spec_ok = [&](const Req& r) { return r.plain_greedy() || (spec_sample && r.spec_sampled()); };
@@ -472,7 +473,14 @@ int main(int argc, char** argv) {
             // DS_COPY_HYBRID (ds-mac): after DSpark's k drafts, the copy continuation of (text + those drafts), so a round
             // that would accept all of DSpark's drafts can go on into a copied span (verified the same way)
             if (!cp && k > 0 && copy_hybrid && copy_max > 0) {
-              const int room = std::min({copy_max, verify_rows - 1, r.max_tokens - (int)r.gen.size() - 1}) - k;
+              int room = std::min({copy_max, verify_rows - 1, r.max_tokens - (int)r.gen.size() - 1}) - k;
+              // DS_COPY_HYBRID 2 (dsopt): only while the request's copy acceptance EMA (copy rounds and hybrid tails) is at
+              // least DS_COPY_P0's 0.5 floor, and no deeper than copy_cap allows (p^d >= 0.3): on fresh text the tails
+              // stop, so its rounds keep DSpark's early chain and row count
+              if (copy_hybrid_mode >= 2) {
+                if (r.cp_p < 0) r.cp_p = copy_p0;
+                room = r.cp_p < 0.5 ? 0 : std::min(room, copy_cap(r, room));
+              }
               if (room > 0) {
                 int ex[16];
                 const int ce = copy_propose(r, room, ex, d, k);
@@ -510,7 +518,10 @@ int main(int argc, char** argv) {
             m.verify_keep(s, P, a + 1);
             if (!chain) dr->ingest(s, 0, P, a + 1);
             const int kd = hy_k > 0 ? hy_k : k;  // DSpark's own depth (a hybrid round's copy tail aside)
-            if (hy_k > 0 && k > hy_k) hy_acc += std::max(0, a - hy_k);
+            if (hy_k > 0 && k > hy_k) {
+              hy_acc += std::max(0, a - hy_k);
+              if (copy_hybrid_mode >= 2 && a >= hy_k) copy_note(r, a - hy_k, k - hy_k);  // the tail was reached: its acceptance
+            }
             hy_k = 0;
             if (cp) { cp_rounds++; cp_acc += a; cp_drafted += k; copy_note(r, a, k); }
             else {
