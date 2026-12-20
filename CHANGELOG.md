@@ -38,6 +38,10 @@ Every speed figure below is served (ctxbench or quick64 through the server), exa
   thinking off (`enable_thinking: false` or effort none / off) opens the reply on the user channel at effort low (ours, not
   a Meta mode). Images with the 1.5 tower's row-major patch positions (`use_ij_pos_encoding`). Tested on 64 GB+ Macs;
   the 32 GB Mac mini M6 is pending.
+  Muse Glimmer 1.5: Meta's DFlash2 assistant drafter is supported but opt-in (`--draft <dir>`). In 0.8.1 it speeds up
+  single-user code and structured text up to ~32k context (about +55-60% decode) and is slower on free prose, at long
+  context and at 16+ concurrent streams, so it is off by default. A faster verify path for Glimmer's attention layout
+  is in progress.
 - Mac, **NemoChonk-Flash-422B-A24B** (`mistralai/NemoChonk-Flash-422B-A24B-Preview` at 418b84aa) on a Mac Studio with
   512 GB: `./install.sh --model nemochonk-flash`, `run.sh start --model nemochonk-flash` (or its checkpoint folder). The
   start is sized to the Metal budget from a fit of 20 measured starts (64 agents x 64k by default, about 314 GiB with
