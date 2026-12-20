@@ -99,6 +99,7 @@ class GlModel {
   int fp4pf = 0, fp4_min = 64;  // GL_FP4_PREFILL (opt-in W4A4 prefill), GL_FP4_MIN rows
   uint8_t *aq4 = nullptr, *asf4 = nullptr;
   float* d_amax = nullptr;
+  bf16 *xg = nullptr, *yg = nullptr;  // logit rows gathered for their exact recompute under FP4 prefill
   int* d_tab = nullptr;
   int* h_tab = nullptr;  // pinned
   int *d_tok = nullptr, *d_rseq = nullptr, *d_rpos = nullptr, *d_sslot = nullptr, *d_srow0 = nullptr, *d_bt = nullptr,

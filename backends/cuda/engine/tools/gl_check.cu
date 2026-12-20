@@ -38,23 +38,25 @@ int main(int argc, char** argv) {
     auto seqs = read_toks(argv[3], B, Tn);
     const int S = atoi(argv[5]), chunk = argc > 6 ? atoi(argv[6]) : 256;
     const int first = argc > 7 ? atoi(argv[7]) : 0, count = argc > 8 ? atoi(argv[8]) : B - first;
-    const int per = Tn / S, cap = std::max(1, chunk / S + 1);
+    const int pre = getenv("GL_LG_PREFIX") ? atoi(getenv("GL_LG_PREFIX")) : 0;  // CHUNK-row steps (no logit rows) up to
+    // PREFIX, then 1-row steps; the file then holds only positions >= PREFIX ([T - PREFIX][VOC], stride must be 1)
+    if (pre > 0 && S != 1) DIE("GL_LG_PREFIX needs STRIDE 1");
+    const int per = pre > 0 ? Tn - pre : Tn / S, cap = std::max(1, chunk / S + 1);
     m.load_linear(snap, chunk, cap, 1, Tn + 8, chunk);
     std::vector<float> row(VOC), out((size_t)per * VOC);
     for (int b = first; b < first + count && b < B; b++) {
       const double t0 = now();
       m.reset_slot(0);
-      static const int pre = getenv("GL_LG_PREFIX") ? atoi(getenv("GL_LG_PREFIX")) : 0;  // CHUNK-row steps up to PREFIX,
-      for (int c0 = 0, n = 0; c0 < Tn; c0 += n) {  // then 1-row (decode) steps: FP4-prefilled K/V read by exact decode
+      for (int c0 = 0, n = 0; c0 < Tn; c0 += n) {  // GL_LG_PREFIX: FP4-prefilled K/V read by exact 1-row decode
         n = pre > 0 ? (c0 < pre ? std::min(chunk, pre - c0) : 1) : std::min(chunk, Tn - c0);
         StepHost h;
         h.add(0, c0, seqs[b].data() + c0, n, 0);
         std::vector<int> want;
         for (int j = 0; j < n; j++)
-          if ((c0 + j + 1) % S == 0) { h.logit_rows.push_back(j); want.push_back(c0 + j); }
+          if ((c0 + j + 1) % S == 0 && c0 + j >= pre) { h.logit_rows.push_back(j); want.push_back(c0 + j); }
         const int nl = m.forward(h);
         for (int k = 0; k < nl; k++)
-          CK(cudaMemcpy(&out[(size_t)((want[k] + 1) / S - 1) * VOC], m.logits + (size_t)k * VPAD, VOC * 4, cudaMemcpyDeviceToHost));
+          CK(cudaMemcpy(&out[(size_t)(pre > 0 ? want[k] - pre : (want[k] + 1) / S - 1) * VOC], m.logits + (size_t)k * VPAD, VOC * 4, cudaMemcpyDeviceToHost));
       }
       const std::string fn = std::string(argv[4]) + "_" + std::to_string(b) + ".f32";
       FILE* f = fopen(fn.c_str(), "wb");

@@ -688,6 +688,8 @@ void GlModel::init(const std::string& dir_) {
     asf4 = dalloc<uint8_t>(sf_bytes(rp, kmax));
     CK(cudaMemset(asf4, 0, sf_bytes(rp, kmax)));
     d_amax = dalloc<float>(1);
+    xg = dalloc<bf16>((size_t)max_logits * kmax);
+    yg = dalloc<bf16>((size_t)max_logits * std::max(2 * I, NQKV));
     CK(cudaDeviceSynchronize());
     fprintf(stderr, "glimmer: FP4 prefill mode %d (>= %d rows; 1 all dynamic, 2 MLP static, 3 MLP dynamic, 4 MLP static)\n", fp4pf, fp4_min);
   }
@@ -840,8 +842,19 @@ glk::KvMap GlModel::kvmap(bool global) const {
   return km;
 }
 
+__global__ void k_gl_gather(const bf16* src, const int* rows, int K, bf16* dst) {  // dst[i] = src[rows[i]]
+  const int i = blockIdx.x;
+  for (int k = threadIdx.x; k < K; k += blockDim.x) dst[(size_t)i * K + k] = src[(size_t)rows[i] * K + k];
+}
+__global__ void k_gl_scatter(const bf16* src, const int* rows, int N, bf16* dst) {  // dst[rows[i]] = src[i]
+  const int i = blockIdx.x;
+  for (int k = threadIdx.x; k < N; k += blockDim.x) dst[(size_t)rows[i] * N + k] = src[(size_t)i * N + k];
+}
+// FP4 prefill touches only rows that produce no logits: every logit row (decode, verify, and a prompt's last row, whose
+// logits give the first reply token) is recomputed through the exact W4A16 path from its own input, so those rows (and
+// the K/V they write) are what an exact 1-row step over the FP4-prefilled cache would compute.
 void GlModel::lin(const bf16* A, const Fp4W& w, bf16* C, int M, bool mlp, float s_static) {
-  const bool on = fp4pf && M >= fp4_min && w.sf && (mlp || fp4pf <= 2);
+  const bool on = fp4pf && M - NLR >= fp4_min && w.sf && (mlp || fp4pf <= 2);
   if (!on) { exact_fp4(A, w, C, nullptr, M, st); return; }
   float g;
   if (mlp && (fp4pf == 2 || fp4pf == 4) && s_static > 0.f) g = 1.f / s_static;
@@ -859,6 +872,11 @@ void GlModel::lin(const bf16* A, const Fp4W& w, bf16* C, int M, bool mlp, float 
   Fp4Act a;
   a.q = aq4; a.sf = asf4; a.gin = g;
   gemm_fp4(a, w, C, nullptr, M, st);
+  if (NLR > 0) {
+    k_gl_gather<<<NLR, 256, 0, st>>>(A, d_lrows, w.K, xg);
+    exact_fp4(xg, w, yg, nullptr, NLR, st);
+    k_gl_scatter<<<NLR, 256, 0, st>>>(yg, d_lrows, w.N, C);
+  }
 }
 
 void GlModel::layer(int l) {
