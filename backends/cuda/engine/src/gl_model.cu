@@ -10,6 +10,7 @@
 #include <cuda_fp8.h>
 
 #include "gemv.h"
+#include "quant.cuh"
 #include "json.h"
 #include "safetensors.h"
 
@@ -415,6 +416,36 @@ __global__ void __launch_bounds__(TOK * 32) k_attn_tc(const float* Q, const bf16
   }
 }
 
+// ------------------------------------------------------------------ FP4 prefill (glimspark item 2; GL_FP4_PREFILL, opt-in)
+// Prefill steps (>= GL_FP4_MIN rows) run the layer linears as NVFP4 W4A4 on the CUTLASS block-scaled GEMM (gemm_fp4):
+// activations quantised per 16-block (e4m3 scales) under a global scale gin, either per call from the input's amax
+// (2688 / amax) or the package's static MLP input_scale (1 / s). Decode and verify (< GL_FP4_MIN rows) stay W4A16 exact.
+// Modes: 1 every layer linear, dynamic; 2 every linear, MLP static; 3 MLP only, dynamic; 4 MLP only, static.
+__global__ void k_sf_swz(const uint8_t* sfr, int N, int K, uint8_t* sf) {  // row-major e4m3 scales -> Sm1xx layout
+  const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x, nb = K / 16;
+  if (i >= (size_t)N * nb) return;
+  const int r = (int)(i / nb), kb = (int)(i % nb);
+  sf[sf_off(r, kb, cdiv(K, 64))] = sfr[i];
+}
+__global__ void k_gl_amax(const bf16* x, size_t n, float* out) {
+  float a = 0.f;
+  for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x)
+    a = fmaxf(a, fabsf(b2f(x[i])));
+  for (int o = 16; o; o >>= 1) a = fmaxf(a, __shfl_xor_sync(~0u, a, o));
+  if ((threadIdx.x & 31) == 0) atomicMax((unsigned int*)out, __float_as_uint(a));
+}
+__global__ void k_gl_q4(const bf16* x, int rows, int K, float g, uint8_t* q, uint8_t* sf) {
+  const int nb = K / 16;
+  const size_t b = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (b >= (size_t)rows * nb) return;
+  const int r = (int)(b / nb), kb = (int)(b % nb);
+  float v[16];
+  const bf16* xr = x + (size_t)r * K + kb * 16;
+#pragma unroll
+  for (int i = 0; i < 16; i++) v[i] = b2f(xr[i]);
+  quant_fp4_block(v, g, q + (size_t)r * (K / 2) + kb * 8, sf + sf_off(r, kb, cdiv(K, 64)));
+}
+
 // a long chunk's newest WIN - 1 rows: step scratch -> the slot's ring (after the attention that read the older rows)
 __global__ void __launch_bounds__(128) k_ring_store(uint8_t* cache, glk::KvMap km, const int* rseq, const int* rpos,
                                                     const int* sslot) {
@@ -641,6 +672,25 @@ void GlModel::init(const std::string& dir_) {
     y.s_in = std::max(sf.scalar(m + "gate_proj.input_scale"), sf.scalar(m + "up_proj.input_scale"));
     y.s_dn = sf.scalar(m + "down_proj.input_scale");
   }
+  fp4pf = env_int("GL_FP4_PREFILL", 0);
+  fp4_min = env_int("GL_FP4_MIN", 64);
+  if (fp4pf) {  // the layer weights' scales also in the CUTLASS layout (q is shared with the exact path)
+    for (GlLayer& y : L)
+      for (Fp4W* w : {&y.qkvg, &y.o, &y.gu, &y.down}) {
+        if (!(w == &y.gu || w == &y.down) && fp4pf > 2) continue;
+        const size_t sb = sf_bytes(w->N, w->K), n = (size_t)w->N * (w->K / 16);
+        w->sf = dalloc<uint8_t>(sb);
+        CK(cudaMemset(w->sf, 0, sb));
+        k_sf_swz<<<(unsigned)((n + 255) / 256), 256>>>(w->sfr, w->N, w->K, w->sf);
+      }
+    const int rp = (max_rows + 127) / 128 * 128, kmax = std::max(I, std::max(D, QC));
+    aq4 = dalloc<uint8_t>((size_t)rp * kmax / 2);
+    asf4 = dalloc<uint8_t>(sf_bytes(rp, kmax));
+    CK(cudaMemset(asf4, 0, sf_bytes(rp, kmax)));
+    d_amax = dalloc<float>(1);
+    CK(cudaDeviceSynchronize());
+    fprintf(stderr, "glimmer: FP4 prefill mode %d (>= %d rows; 1 all dynamic, 2 MLP static, 3 MLP dynamic, 4 MLP static)\n", fp4pf, fp4_min);
+  }
   // caches: per sliding layer the slots' rings, then max_rows rows of step scratch; per global layer the page pool
   kc.assign(NL, nullptr); vc.assign(NL, nullptr); sidx.assign(NL, -1);
   const size_t rowb = (size_t)KVC * 2, ring_app = ((size_t)max_slots * ring_cap + max_rows) * rowb;
@@ -790,7 +840,26 @@ glk::KvMap GlModel::kvmap(bool global) const {
   return km;
 }
 
-void GlModel::lin(const bf16* A, const Fp4W& w, bf16* C, int M) { exact_fp4(A, w, C, nullptr, M, st); }
+void GlModel::lin(const bf16* A, const Fp4W& w, bf16* C, int M, bool mlp, float s_static) {
+  const bool on = fp4pf && M >= fp4_min && w.sf && (mlp || fp4pf <= 2);
+  if (!on) { exact_fp4(A, w, C, nullptr, M, st); return; }
+  float g;
+  if (mlp && (fp4pf == 2 || fp4pf == 4) && s_static > 0.f) g = 1.f / s_static;
+  else {
+    CK(cudaMemsetAsync(d_amax, 0, 4, st));
+    const size_t n = (size_t)M * w.K;
+    k_gl_amax<<<(unsigned)std::min<size_t>(1024, (n + 255) / 256), 256, 0, st>>>(A, n, d_amax);
+    float am = 0.f;
+    CK(cudaMemcpyAsync(&am, d_amax, 4, cudaMemcpyDeviceToHost, st));
+    CK(cudaStreamSynchronize(st));
+    g = am > 0.f ? 448.f * 6.f / am : 1.f;
+  }
+  const size_t nb = (size_t)M * (w.K / 16);
+  k_gl_q4<<<(unsigned)((nb + 255) / 256), 256, 0, st>>>(A, M, w.K, g, aq4, asf4);
+  Fp4Act a;
+  a.q = aq4; a.sf = asf4; a.gin = g;
+  gemm_fp4(a, w, C, nullptr, M, st);
+}
 
 void GlModel::layer(int l) {
   const GlLayer& y = L[l];
@@ -820,9 +889,9 @@ void GlModel::layer(int l) {
   }
   lin(ob, y.o, Y, T);
   k_sandwich<<<T, 256, 0, st>>>(X, Y, y.n_pa, PEPS, y.n_pf, EPS, xn);
-  lin(xn, y.gu, GU, T);
+  lin(xn, y.gu, GU, T, true, y.s_in);
   k_swiglu<<<std::min(4096, cdiv(T * I, 256)), 256, 0, st>>>(GU, Hh, T);
-  lin(Hh, y.down, Y, T);
+  lin(Hh, y.down, Y, T, true, y.s_dn);
   const GlLayer* nx = l + 1 < NL ? &L[l + 1] : nullptr;
   k_sandwich<<<T, 256, 0, st>>>(X, Y, y.n_pff, PEPS, nx ? nx->n_in : nullptr, EPS, xn);
   if (spec_on)

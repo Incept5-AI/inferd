@@ -2,7 +2,7 @@
 //   gl_check logits SNAP TOKS OUT STRIDE [CHUNK] [FIRST] [COUNT]
 //       teacher-forced logits (f32, softcapped, VOC columns) at positions STRIDE-1, 2 STRIDE-1, ... of sequences
 //       FIRST .. FIRST+COUNT-1 of TOKS ("B T" then B lines of ids), one file per sequence: OUT_<b>.f32 [T/STRIDE][VOC].
-//       CHUNK rows per step (1 = the decode path).
+//       CHUNK rows per step (1 = the decode path). GL_LG_PREFIX=P: CHUNK-row steps for the first P tokens, then 1-row steps.
 //   gl_check bench SNAP B CTX NDEC [CHUNK]
 //       prefill B sequences of CTX tokens (one at a time, CHUNK rows per step), then NDEC greedy decode steps of B rows.
 //       Tokens from GL_TOKS (a TOKS file, sequences cycled) or synthetic.
@@ -44,8 +44,9 @@ int main(int argc, char** argv) {
     for (int b = first; b < first + count && b < B; b++) {
       const double t0 = now();
       m.reset_slot(0);
-      for (int c0 = 0; c0 < Tn; c0 += chunk) {
-        const int n = std::min(chunk, Tn - c0);
+      static const int pre = getenv("GL_LG_PREFIX") ? atoi(getenv("GL_LG_PREFIX")) : 0;  // CHUNK-row steps up to PREFIX,
+      for (int c0 = 0, n = 0; c0 < Tn; c0 += n) {  // then 1-row (decode) steps: FP4-prefilled K/V read by exact decode
+        n = pre > 0 ? (c0 < pre ? std::min(chunk, pre - c0) : 1) : std::min(chunk, Tn - c0);
         StepHost h;
         h.add(0, c0, seqs[b].data() + c0, n, 0);
         std::vector<int> want;

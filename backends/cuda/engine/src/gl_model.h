@@ -95,7 +95,10 @@ class GlModel {
   void set_step(const StepHost& h);
   glk::KvMap kvmap(bool global) const;
   void layer(int l);
-  void lin(const bf16* A, const Fp4W& w, bf16* C, int M);
+  void lin(const bf16* A, const Fp4W& w, bf16* C, int M, bool mlp = false, float s_static = 0.f);
+  int fp4pf = 0, fp4_min = 64;  // GL_FP4_PREFILL (opt-in W4A4 prefill), GL_FP4_MIN rows
+  uint8_t *aq4 = nullptr, *asf4 = nullptr;
+  float* d_amax = nullptr;
   int* d_tab = nullptr;
   int* h_tab = nullptr;  // pinned
   int *d_tok = nullptr, *d_rseq = nullptr, *d_rpos = nullptr, *d_sslot = nullptr, *d_srow0 = nullptr, *d_bt = nullptr,
