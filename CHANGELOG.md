@@ -36,8 +36,9 @@ Every speed figure below is served (ctxbench or quick64 through the server), exa
   per call), maps
   `reasoning_effort` onto the template's low / medium / high / xhigh (default medium, `INFERD_GLIMMER_EFFORT`), and
   thinking off (`enable_thinking: false` or effort none / off) opens the reply on the user channel at effort low (ours, not
-  a Meta mode). Images with the 1.5 tower's row-major patch positions (`use_ij_pos_encoding`). Tested on 64 GB+ Macs;
-  the 32 GB Mac mini M6 is pending.
+  a Meta mode). Images with the 1.5 tower's row-major patch positions (`use_ij_pos_encoding`). Runs on 32 GB Macs:
+  on a Mac mini M6 (25 GiB GPU budget) the INT4 build leaves ~140k tokens of KV (about 8 agents at 16k), or ~105k with the
+  drafter.
   Muse Glimmer 1.5: Meta's DFlash2 assistant drafter is supported but opt-in (`--draft <dir>`). In 0.8.1 it speeds up
   single-user code and structured text up to ~32k context (about +55-60% decode) and is slower on free prose, at long
   context and at 16+ concurrent streams, so it is off by default. A faster verify path for Glimmer's attention layout
