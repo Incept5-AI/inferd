@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build on the Spark: ./build.sh [target...]   (targets: fp8pc_check (host only) sampler_test gemm_test check inferd fn_check fn_inferd fn_gemm_test ink_check ink_inferd ds_exl3_test ds_check ds_inferd ds_mtp_check q36_check q36_inferd; default: gemm_test check)
+# Build on the Spark: ./build.sh [target...]   (targets: fp8pc_check (host only) sampler_test gemm_test check inferd fn_check fn_inferd fn_gemm_test ink_check ink_inferd gl_check gl_inferd ds_exl3_test ds_check ds_inferd ds_mtp_check q36_check q36_inferd; default: gemm_test check)
 set -e
 cd "$(dirname "$0")"
 export PATH=/usr/local/cuda/bin:$PATH
@@ -74,6 +74,12 @@ for t in $targets; do
            for f in src/ink_kernels.cu src/ink_model.cu src/ink_drafter.cu src/ink_dflash2.cu src/sampler.cu tools/server.cu; do
              OS="$OS $(cobj build/inkobj/$(basename ${f%.*}).o $f -DINK)"; done
            nvcc $NVFLAGS $GEMM $OS $(vck) -o build/ink_inferd -lcuda -lpthread ;;
+    gl_check) OS=""; mkdir -p build/globj  # Muse Glimmer 1.5 (-DGL; lane glimspark)
+             for f in src/gl_model.cu tools/gl_check.cu; do OS="$OS $(cobj build/globj/$(basename ${f%.*}).o $f -DGL)"; done
+             nvcc $NVFLAGS $GEMM $OS -o build/gl_check -lcuda -lpthread ;;
+    gl_inferd) OS=""; mkdir -p build/globj
+             for f in src/gl_model.cu src/gl_drafter.cu src/sampler.cu tools/server.cu; do OS="$OS $(cobj build/globj/$(basename ${f%.*}).o $f -DGL)"; done
+             nvcc $NVFLAGS $GEMM $OS -o build/gl_inferd -lcuda -lpthread ;;
     ink_check) OS=""; for f in src/ink_kernels.cu src/ink_model.cu src/ink_drafter.cu src/ink_dflash2.cu tools/ink_check.cu; do OS="$OS $(obj $f | tail -1)"; done
            nvcc $NVFLAGS $GEMM $OS $(vck) -o build/ink_check -lcuda -lpthread ;;  # Inkling 2 Mini
     q36_*) mkdir -p build/q36obj  # Qwen3.6-35B-A3B (-DQ36; the development notes): q36_check q36_inferd

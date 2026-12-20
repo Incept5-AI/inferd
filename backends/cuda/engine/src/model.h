@@ -3,6 +3,8 @@
 #include "fn_model.h"
 #elif defined(INK)  // Inkling 2 Mini (ink_inferd)
 #include "ink_model.h"
+#elif defined(GL)  // Muse Glimmer 1.5 (gl_inferd; lane glimspark)
+#include "gl_model.h"
 #elif defined(DS)  // DeepSeek V4.1 Flash (ds_inferd; the development notes)
 #include "ds_model.h"
 #elif defined(Q36)  // Qwen3.6-35B-A3B (q36_inferd; the development notes)

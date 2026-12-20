@@ -12,6 +12,8 @@
 
 #ifdef INK
 #include "ink_drafter.h"  // Inkling 2 Mini (ink_inferd): its own Drafter (DSpark), same interface
+#elif defined(GL)
+#include "gl_drafter.h"  // Muse Glimmer 1.5 (gl_inferd): Meta's DFlash2 assistant (P2)
 #elif defined(DS)
 #include "ds_drafter.h"  // DeepSeek V4.1 (ds_inferd): no drafter yet
 #else
@@ -159,6 +161,9 @@ class Scheduler {
 #if defined(INK)
   static constexpr bool kLogitsF32 = true;
   static constexpr int kLogitsLd = ink::VPAD, kVocab = ink::VU, kHid = ink::D;
+#elif defined(GL)
+  static constexpr bool kLogitsF32 = true;
+  static constexpr int kLogitsLd = gl::VPAD, kVocab = gl::VOC, kHid = gl::D;
 #elif defined(DS)
   static constexpr bool kLogitsF32 = true;
   static constexpr int kLogitsLd = ds::VOC, kVocab = ds::VOC, kHid = ds::D;  // image rows: ds-vision (8 Dec)
@@ -187,7 +192,7 @@ class Scheduler {
 #else
     end_snap = env_int("END_SNAP", 0);  // the DFlash2 ring is not position-addressed like the MTP state
 #endif
-#if defined(INK) || defined(DS)
+#if defined(INK) || defined(DS) || defined(GL)
     max_ctx = std::min(max_ctx, m.max_ctx);  // the block table's row length (DS: the state's capacity)
     end_snap = env_int("END_SNAP", 1);       // all state is position-addressed
 #endif

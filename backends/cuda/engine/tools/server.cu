@@ -52,6 +52,8 @@ int main(int argc, char** argv) {
   std::string ddir = argc > 3 ? argv[3] : "-";
 #ifdef FN
   int blk = ddir != "-" ? env_int("DRAFT_BLOCK", 7) : 1;
+#elif defined(GL)
+  int blk = ddir != "-" ? env_int("DRAFT_BLOCK", 16) : 1;  // Meta's DFlash2 assistant: block 16
 #else
   int blk = ddir != "-" ? env_int("DRAFT_BLOCK", 8) : 1;
 #endif
@@ -87,6 +89,8 @@ int main(int argc, char** argv) {
     if (ddir != "mtp") DIE("Flash-Next speculation: pass 'mtp' as the draft argument");
 #elif defined(INK)
     if (ddir != "mtp") DIE("Inkling speculation: pass 'mtp' as the draft argument (DSpark, mtp.safetensors)");
+#elif defined(GL)
+    m.enable_spec();  // the drafter's context taps (P2)
 #elif defined(DS)
     // [MTP] the drafter was loaded with the model (DsModel::mtp); Drafter is its scheduler shim (ds_drafter.h)
 #else
@@ -303,7 +307,7 @@ int main(int argc, char** argv) {
               "sampled rows %ld, sampler %.3f ms/step\n", de, t - si_t, dc, dc ? (double)de / dc : 0.0, ds,
               ds ? 1000.0 * (t - si_t) / ds : 0.0, sch.s_rows, ds ? sch.s_ms / ds : 0.0);
       si_emit = sch.emitted, si_cyc = sch.seq_cycles, si_steps = sch.steps, sch.s_rows = 0, sch.s_ms = 0;
-#if defined(INK) || defined(DS)
+#if defined(INK) || defined(DS) || defined(GL)
       if (sch.dr) {  // DSpark's verdicts (counted one step late, so a burst's last round lands in the next line)
         static long r0 = 0, d0 = 0, a0 = 0;
         const long r = sch.dr->n_rounds - r0, d = sch.dr->n_drafted - d0, a = sch.dr->n_accepted - a0;

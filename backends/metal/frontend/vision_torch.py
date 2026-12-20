@@ -425,6 +425,310 @@ class NemoChonkVisionTorch:
         return tokens, parts, None, 0
 
 
+_as_image_parts = _shared_from_vision({"_as_image_parts"})["_as_image_parts"]
+
+
+class GlimmerVisionTorch:
+    """vision.py's GlimmerVision (Muse Glimmer 1.5: vision_tower -> vision_adapter -> vision_projection -> scaleless RMS
+    norm) with the tower in torch on CUDA (lane glimspark, 20 Dec 2026), for the DGX Spark. A port of mlx_vlm's
+    models/muse_glimmer (vision.py, processing_muse_glimmer.py) in 1.5's row-major ("ij") patch order, the order
+    vision.py's glimmer_ij puts in force on the Mac; checked against Transformers' fp32 reference (glimmer15's visref).
+    Weights as the checkpoint stores them, dequantised exactly at load: bf16 (the HF release), or Meta's NVFP4 package
+    (fc1 NVFP4: e2m1 x e4m3 x weight_scale_2; q/k/v/proj and fc2 MXFP8: e4m3 x 2^(e8m0 - 127)). f32 compute by default
+    (GL_VISION_BF16=1: bf16 linears). The template's single <|patch|> per image becomes <|image_start|> + n x <|patch|> +
+    <|image_end|>; only the patch rows carry features (ids >= vocab); 1-D positions; the features bypass embed_norm."""
+    needs_render = True
+    PREFIX = ("model.vision_tower.", "model.vision_adapter.", "model.vision_projection.")
+
+    def __init__(self, model_dir, encode):
+        import torch
+        self.torch = torch
+        raw = json.load(open(f"{model_dir}/config.json"))
+        vc, tc = raw["vision_config"], raw.get("text_config", raw)
+        if not vc.get("use_ij_pos_encoding"):
+            raise ValueError("muse_glimmer vision (torch): only 1.5's row-major patch order (use_ij_pos_encoding) is implemented")
+        self.encode = encode
+        self.vocab = tc["vocab_size"]
+        self.D, self.heads, self.nl = vc["hidden_size"], vc["num_attention_heads"], vc["num_hidden_layers"]
+        self.hd = self.D // self.heads
+        self.eps = float(vc.get("layer_norm_eps", 1e-5))
+        self.side = int(vc["pos_emb_height"])
+        self.merge = int(vc.get("merge_size", 2))
+        self.types = list(vc["layer_types"])
+        self.theta = float((vc.get("rope_parameters") or {}).get("rope_theta", 10000.0))
+        self.text_eps = float(tc.get("rms_norm_eps", 1e-5))
+        pc = json.load(open(f"{model_dir}/processor_config.json")) if os.path.exists(f"{model_dir}/processor_config.json") else {}
+        ip = pc.get("image_processor", pc)
+        self.patch, self.tp = int(ip.get("patch_size", 14)), int(ip.get("temporal_patch_size", 2))
+        self.max_tokens = int(ip.get("max_image_tokens", 4096))
+        self.mean = np.asarray(ip.get("image_mean", [0.5] * 3), np.float32)[:, None, None]
+        self.std = np.asarray(ip.get("image_std", [0.5] * 3), np.float32)[:, None, None]
+        self.rescale = float(ip.get("rescale_factor", 1 / 255.0))
+        tj = json.load(open(f"{model_dir}/tokenizer.json"))
+        added = {a["content"]: a["id"] for a in tj.get("added_tokens", [])}
+        self.patch_id, self.start_id, self.end_id = added["<|patch|>"], added["<|image_start|>"], added["<|image_end|>"]
+        w = _tower_tensors(model_dir, self.PREFIX)
+        if not w:
+            raise ValueError("this checkpoint has no vision tower; images are not supported")
+        self.dev = torch.device(os.environ.get("GL_VISION_DEVICE", "cuda"))  # cpu: offline checks only
+        if self.dev.type == "cuda" and not torch.cuda.is_available():
+            raise RuntimeError("muse_glimmer vision (torch): no CUDA device in this process (start the front end with the GPU)")
+        self.dt = torch.bfloat16 if os.environ.get("GL_VISION_BF16") == "1" else torch.float32
+        if self.dev.type == "cuda":
+            torch.cuda.reset_peak_memory_stats()
+        self._load(w)
+        del w
+        self.prep_digest = hashlib.sha256(json.dumps({"processor": ip, "vision": vc, "vocab": self.vocab, "type": "muse_glimmer",
+                                                      "ij": True, "engine": "torch"}, sort_keys=True, default=str).encode()).digest()
+        self.fcache, self.fbytes = collections.OrderedDict(), 0
+        self.fcap = _env_int("INFERD_VISION_FEATURE_CACHE_MIB", 256) << 20
+        self.lock = threading.Lock()
+        self.weights_gib = torch.cuda.memory_allocated() / 2 ** 30 if self.dev.type == "cuda" else 0.0
+        if self.dev.type == "cuda":
+            torch.cuda.empty_cache()
+
+    # ---- weights ----
+    def _lin(self, w, n, dtype=None):
+        """A linear's weight [N][K] as stored: bf16, NVFP4 (weight U8 + weight_scale e4m3 + weight_scale_2) or MXFP8
+        (weight e4m3 + weight_scale_inv e8m0 per 32), dequantised exactly in f32, then cast."""
+        torch = self.torch
+        q = w[n + ".weight"]
+        if n + ".weight_scale_2" in w:
+            lut = torch.tensor([0, .5, 1, 1.5, 2, 3, 4, 6, -0., -.5, -1, -1.5, -2, -3, -4, -6], dtype=torch.float32)
+            qi = q.to(torch.int64)
+            v = torch.stack((lut[qi & 15], lut[qi >> 4]), -1).reshape(q.shape[0], -1)
+            s = w[n + ".weight_scale"].to(torch.float32).repeat_interleave(16, 1)
+            v = v * s * w[n + ".weight_scale_2"].to(torch.float32).reshape(())
+        elif n + ".weight_scale_inv" in w:
+            e = w[n + ".weight_scale_inv"].to(torch.float32)
+            v = q.to(torch.float32) * torch.exp2(e - 127.0).repeat_interleave(32, 1)
+        else:
+            v = q.to(torch.float32)
+        return v.to(self.dev, dtype or self.dt)
+
+    def _vec(self, w, n):
+        return w[n].to(self.dev, torch_f32(self.torch))
+
+    def _load(self, w):
+        T, P = "model.vision_tower.", "model.vision_tower.layers."
+        self.w_patch = self._lin(w, T + "patch_embedder.patch_embedding")
+        self.pos_table = w[T + "patch_embedder.position_embedding_table.weight"].to(self.dev, self.torch.float32)
+        self.ln_pre = (self._vec(w, T + "ln_pre.weight"), self._vec(w, T + "ln_pre.bias"))
+        self.ln_post = (self._vec(w, T + "ln_post.weight"), self._vec(w, T + "ln_post.bias"))
+        self.layers = []
+        for i in range(self.nl):
+            L = f"{P}{i}."
+            self.layers.append(dict(
+                n1=(self._vec(w, L + "norm1.weight"), self._vec(w, L + "norm1.bias")),
+                n2=(self._vec(w, L + "norm2.weight"), self._vec(w, L + "norm2.bias")),
+                qkv=self.torch.cat([self._lin(w, L + "attn.q_proj"), self._lin(w, L + "attn.k_proj"), self._lin(w, L + "attn.v_proj")]),
+                qkv_b=self.torch.cat([self._vec(w, L + "attn.q_proj.bias"), self._vec(w, L + "attn.k_proj.bias"),
+                                      self._vec(w, L + "attn.v_proj.bias")]),
+                proj=self._lin(w, L + "attn.proj"), proj_b=self._vec(w, L + "attn.proj.bias"),
+                fc1=self._lin(w, L + "mlp.fc1"), fc1_b=self._vec(w, L + "mlp.fc1.bias"),
+                fc2=self._lin(w, L + "mlp.fc2"), fc2_b=self._vec(w, L + "mlp.fc2.bias"),
+                window=self.types[i] != "full_attention"))
+        self.ad1 = self._lin(w, "model.vision_adapter.fc1")
+        self.ad2 = self._lin(w, "model.vision_adapter.fc2")
+        self.proj = self._lin(w, "model.vision_projection")
+
+    def gpu_gib(self):
+        t = self.torch
+        if self.dev.type != "cuda":
+            return {}
+        return {"active": round(t.cuda.memory_allocated() / 2 ** 30, 3), "peak": round(t.cuda.max_memory_allocated() / 2 ** 30, 3),
+                "cache": round((t.cuda.memory_reserved() - t.cuda.memory_allocated()) / 2 ** 30, 3),
+                "weights": round(self.weights_gib, 3)}
+
+    # ---- preprocessing: mlx_vlm's MuseGlimmerImageProcessor ----
+    def smart_resize(self, height, width):
+        import itertools, math
+        ps = self.patch * self.merge
+        ideal_h, ideal_w = height / ps, width / ps
+        ratio = ideal_w / ideal_h if ideal_h > 0 else 1.0
+        if ideal_h * ideal_w > self.max_tokens:
+            ideal_h = math.sqrt(self.max_tokens / ratio)
+            ideal_w = ideal_h * ratio
+        cand = set(itertools.product((math.floor(ideal_h), math.ceil(ideal_h)), (math.floor(ideal_w), math.ceil(ideal_w))))
+        cand = [(h, w) for h, w in cand if h >= 1 and w >= 1 and h * w <= self.max_tokens]
+        if not cand:
+            cand = [(max(1, round(ideal_h)), max(1, round(ideal_w)))]
+        ph, pw = min(cand, key=lambda g: abs(g[0] / g[1] - height / width))
+        return ph * ps, pw * ps
+
+    def pixels(self, image):
+        """-> patches f32 [gh * gw][tp * 3 * p * p], grid (1, gh, gw)"""
+        image = image.convert("RGB")
+        width, height = image.size
+        rh, rw = self.smart_resize(height, width)
+        image = image.resize((rw, rh), resample=Image.Resampling.LANCZOS)
+        a = np.asarray(image, dtype=np.float32).transpose(2, 0, 1) * self.rescale
+        a = (a - self.mean) / self.std
+        gh, gw, p = rh // self.patch, rw // self.patch, self.patch
+        x = a.reshape(3, gh, p, gw, p).transpose(1, 3, 0, 2, 4)
+        x = np.repeat(x[:, :, None], self.tp, axis=2).reshape(gh * gw, self.tp * 3 * p * p)
+        return np.ascontiguousarray(x, dtype=np.float32), (1, gh, gw)
+
+    # ---- the tower (mlx_vlm vision.py, ij order) ----
+    def _pos_embed(self, grid):
+        side, idx_all, wt_all = self.side, [[] for _ in range(4)], [[] for _ in range(4)]
+        for t, h, w in grid:
+            hg = (np.arange(h, dtype=np.float32) + 0.5) * (side / h) - 0.5
+            wg = (np.arange(w, dtype=np.float32) + 0.5) * (side / w) - 0.5
+            h0, w0 = np.floor(hg).astype(np.int64), np.floor(wg).astype(np.int64)
+            h1, w1 = h0 + 1, w0 + 1
+            dh, dw = hg - h0, wg - w0
+            vh0, vh1 = (h0 >= 0) & (h0 < side), (h1 >= 0) & (h1 < side)
+            vw0, vw1 = (w0 >= 0) & (w0 < side), (w1 >= 0) & (w1 < side)
+            h0, h1, w0, w1 = (np.clip(v, 0, side - 1) for v in (h0, h1, w0, w1))
+            idx = [(h0[:, None] * side + w0[None, :]), (h0[:, None] * side + w1[None, :]),
+                   (h1[:, None] * side + w0[None, :]), (h1[:, None] * side + w1[None, :])]
+            wts = [(1 - dh)[:, None] * (1 - dw)[None, :] * (vh0[:, None] & vw0[None, :]),
+                   (1 - dh)[:, None] * dw[None, :] * (vh0[:, None] & vw1[None, :]),
+                   dh[:, None] * (1 - dw)[None, :] * (vh1[:, None] & vw0[None, :]),
+                   dh[:, None] * dw[None, :] * (vh1[:, None] & vw1[None, :])]
+            for i in range(4):
+                idx_all[i].append(np.tile(idx[i].reshape(-1), t))
+                wt_all[i].append(np.tile(wts[i].reshape(-1).astype(np.float32), t))
+        torch = self.torch
+        ix = torch.from_numpy(np.stack([np.concatenate(p) for p in idx_all])).to(self.dev)
+        wx = torch.from_numpy(np.stack([np.concatenate(p) for p in wt_all])).to(self.dev)
+        return (self.pos_table[ix] * wx[..., None]).sum(0)
+
+    @staticmethod
+    def _window_index(grid, ws):
+        indices, cum, off = [], [0], 0
+        for t, h, w in grid:
+            index = np.arange(t * h * w).reshape(t, h, w)
+            ph, pw = (-h) % ws, (-w) % ws
+            nh, nw = (h + ph) // ws, (w + pw) // ws
+            pad = np.pad(index, ((0, 0), (0, ph), (0, pw)), constant_values=-100)
+            pad = pad.reshape(t, nh, ws, nw, ws).transpose(0, 1, 3, 2, 4)
+            lengths = (pad != -100).sum(axis=(3, 4)).reshape(-1)
+            flat = pad.reshape(-1)
+            indices.append(flat[flat != -100] + off)
+            for n in lengths:
+                cum.append(cum[-1] + int(n))
+            off += t * h * w
+        cum = np.asarray(cum)
+        keep = np.concatenate(([True], cum[1:] != cum[:-1]))
+        return np.concatenate(indices), cum[keep].tolist()
+
+    @staticmethod
+    def _position_ids(grid):
+        out = []
+        for t, h, w in grid:
+            rows, cols = np.meshgrid(np.arange(h), np.arange(w), indexing="ij")
+            out.append(np.tile(np.stack((cols.reshape(-1), rows.reshape(-1)), -1) + 1, (t, 1)))
+        return np.concatenate(out)
+
+    def _ln(self, x, wb):
+        return self.torch.nn.functional.layer_norm(x.float(), (self.D,), wb[0], wb[1], self.eps)
+
+    def _mm(self, x, W, b=None):
+        y = x.to(W.dtype) @ W.t()
+        y = y.float()
+        return y + b if b is not None else y
+
+    def tower(self, pv, grid):
+        """pixel patches f32 [n][tp*3*p*p], grid [(t, h, w)] -> features f32 [n / merge^2][D_lm]"""
+        torch = self.torch
+        F = torch.nn.functional
+        x = self._mm(torch.from_numpy(pv).to(self.dev), self.w_patch) + self._pos_embed(grid)
+        x = self._ln(x, self.ln_pre)
+        lens = [int(h) * int(w) for t, h, w in grid for _ in range(int(t))]
+        full_cu = np.concatenate(([0], np.cumsum(lens))).tolist()
+        widx, win_cu = self._window_index(grid, self.side)
+        pos = self._position_ids(grid)
+        ident = np.array_equal(widx, np.arange(widx.size))
+        if not ident:
+            wi = torch.from_numpy(widx).to(self.dev)
+            x, pos = x[wi], pos[widx]
+        sd = self.hd // 2
+        inv = 1.0 / (self.theta ** (torch.arange(0, sd, 2, dtype=torch.float32, device=self.dev) / sd))
+        pt = torch.from_numpy(pos).to(self.dev, torch.float32)
+        fw, fh = pt[:, 0:1] * inv[None], pt[:, 1:2] * inv[None]
+        fr = torch.cat((fw, fh, fw, fh), -1)
+        cos, sin = fr.cos()[:, None, :], fr.sin()[:, None, :]
+
+        def rot(t):
+            h = t.shape[-1] // 2
+            return torch.cat((-t[..., h:], t[..., :h]), -1)
+        n = x.shape[0]
+        for L in self.layers:
+            hN = self._ln(x, L["n1"])
+            qkv = self._mm(hN, L["qkv"], L["qkv_b"]).reshape(n, 3, self.heads, self.hd)
+            q, k, v = qkv[:, 0], qkv[:, 1], qkv[:, 2]
+            q, k = q * cos + rot(q) * sin, k * cos + rot(k) * sin
+            cu = win_cu if L["window"] else full_cu
+            outs = []
+            for a, b in zip(cu[:-1], cu[1:]):
+                qa, ka, va = (t[a:b].transpose(0, 1)[None] for t in (q, k, v))
+                outs.append(F.scaled_dot_product_attention(qa, ka, va, scale=self.hd ** -0.5)[0].transpose(0, 1))
+            o = torch.cat(outs, 0).reshape(n, self.D)
+            x = x + self._mm(o, L["proj"], L["proj_b"])
+            hN = self._ln(x, L["n2"])
+            x = x + self._mm(F.gelu(self._mm(hN, L["fc1"], L["fc1_b"])), L["fc2"], L["fc2_b"])
+        if not ident:
+            x = x[torch.from_numpy(np.argsort(widx)).to(self.dev)]
+        x = self._ln(x, self.ln_post)
+        outs, off, m = [], 0, self.merge
+        for t, h, w in grid:
+            c = x[off:off + t * h * w].reshape(t, h // m, m, w // m, m, self.D).permute(0, 1, 3, 5, 2, 4)
+            outs.append(c.reshape(-1, self.D * m * m))
+            off += t * h * w
+        f = torch.cat(outs, 0)
+        f = F.gelu(self._mm(F.gelu(self._mm(f, self.ad1)), self.ad2))
+        f = self._mm(f, self.proj)
+        return f * (f.pow(2).mean(-1, keepdim=True) + self.text_eps).rsqrt()
+
+    # ---- the prompt: vision.py GlimmerVision.prepare ----
+    def prepare(self, messages, tools=None, render=None, **template_kw):
+        torch = self.torch
+        budget = Budget()
+        images = _collect_images(messages, budget)
+        ids = list(self.encode(render(_as_image_parts(messages))))
+        if sum(t == self.patch_id for t in ids) != len(images):
+            raise ValueError(f"the prompt has {sum(t == self.patch_id for t in ids)} image placeholders for {len(images)} images")
+        if not images:
+            return ids, b"", None, 0
+        enc = [self.pixels(im) for im in images]
+        idents = [image_identity(images[k], enc[k][1], self.prep_digest) for k in range(len(images))]
+        with self.lock:
+            try:
+                for k in range(len(images)):
+                    if idents[k] in self.fcache:
+                        continue
+                    with torch.no_grad():
+                        f = self.tower(enc[k][0], [enc[k][1]])
+                    a = f.to(torch.bfloat16).view(torch.int16).cpu().numpy().astype("<i2").tobytes()
+                    self.fcache[idents[k]] = a
+                    self.fbytes += len(a)
+            finally:
+                if self.dev.type == "cuda":
+                    torch.cuda.empty_cache()
+            parts = [self.fcache[idents[k]] for k in range(len(images))]
+            for k in range(len(images)):
+                self.fcache.move_to_end(idents[k])
+            while self.fbytes > self.fcap and self.fcache:
+                _, old = self.fcache.popitem(last=False)
+                self.fbytes -= len(old)
+        tokens, k = [], 0
+        for t in ids:
+            if t != self.patch_id:
+                tokens.append(t)
+                continue
+            _, gh, gw = enc[k][1]
+            n = gh * gw // (self.merge * self.merge)
+            tokens += [self.start_id] + image_keys(idents[k], n, self.vocab) + [self.end_id]
+            k += 1
+        return tokens, b"".join(parts), None, 0
+
+
+def torch_f32(torch):
+    return torch.float32
+
+
 def load_vision(model_dir, encode=None):
     """The image adapter for this checkpoint without MLX, or ValueError naming why images are not supported."""
     raw = json.load(open(f"{model_dir}/config.json"))
@@ -433,4 +737,6 @@ def load_vision(model_dir, encode=None):
         raise ValueError("this checkpoint has no vision tower; images are not supported")
     if mt == "nemochonk":
         return NemoChonkVisionTorch(model_dir, encode)
+    if mt == "muse_glimmer":
+        return GlimmerVisionTorch(model_dir, encode)
     raise ValueError(f"images are not supported for {mt} checkpoints without MLX yet")
