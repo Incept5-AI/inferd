@@ -267,7 +267,14 @@ __global__ void __launch_bounds__(DH) k_attn_comb(const float* part, int nsplit,
 // the global layers' long-context prefill re-reads K / V TOK / 4 times less than the 4-token tiles (glimspark item 1).
 // Q is staged through a 4-warp (64-row) buffer in groups of 4 warps, so shared memory stays 52,224 B for any TOK.
 constexpr int TC_TOK = 4, TC_KT = 64, TC_LD = DH + 8;
-constexpr size_t TC_SMEM = (size_t)(TC_TOK * 16 + 2 * TC_KT) * TC_LD * 2;  // Q stage 64 rows + K 64 + V 64 = 52,224 B
+// K / V tiles double-buffered with cp.async (the next tile loads while this one computes); the Q stage aliases buffer 0's
+// K rows (Q is in registers before the first tile is fetched).
+constexpr size_t TC_SMEM = (size_t)(4 * TC_KT) * TC_LD * 2;  // 2 x (K 64 + V 64) rows = 69,632 B
+__device__ __forceinline__ void cpa16(void* sm, const void* gm) {
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"((uint32_t)__cvta_generic_to_shared(sm)), "l"(gm));
+}
+__device__ __forceinline__ void cpa_commit() { asm volatile("cp.async.commit_group;\n" ::); }
+__device__ __forceinline__ void cpa_wait1() { asm volatile("cp.async.wait_group 1;\n" ::); }
 __device__ __forceinline__ void ldsm4(uint32_t a, uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3) {
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(a));
 }
@@ -284,9 +291,7 @@ __global__ void __launch_bounds__(TOK * 32) k_attn_tc(const float* Q, const bf16
                                                  glk::KvMap km, int window, const int* tiles, const int* rpos,
                                                  const int* rseq, const int* sslot, bf16* ob) {
   extern __shared__ __align__(16) unsigned char tsm[];
-  bf16* Qs = (bf16*)tsm;
-  bf16* Ks = Qs + TC_TOK * 16 * TC_LD;
-  bf16* Vs = Ks + TC_KT * TC_LD;
+  bf16* Qs = (bf16*)tsm;  // aliases buffer 0's K rows
   const int tile = blockIdx.x, kh = blockIdx.y, r0 = tiles[2 * tile], nr = tiles[2 * tile + 1];
   const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31, g = lane >> 2, t4 = lane & 3;
   const int sq = rseq[r0], slot = sslot[sq];
@@ -314,15 +319,26 @@ __global__ void __launch_bounds__(TOK * 32) k_attn_tc(const float* Q, const bf16
 #pragma unroll
   for (int j = 0; j < 16; j++) o[j][0] = o[j][1] = o[j][2] = o[j][3] = 0.f;
   float m0 = -INFINITY, m1 = -INFINITY, l0 = 0.f, l1 = 0.f;  // rows g and g + 8
-  for (int k0 = lo; k0 <= hi; k0 += TC_KT) {
-    __syncthreads();
+  auto fetch = [&](int k0, int b) {
+    bf16* kb = (bf16*)tsm + (size_t)b * 2 * TC_KT * TC_LD;
     for (int c = tid; c < TC_KT * (DH / 8) * 2; c += TOK * 32) {
       const int which = c / (TC_KT * DH / 8), cc = c % (TC_KT * DH / 8), kk = cc / (DH / 8), ch = cc % (DH / 8);
       const int key = min(k0 + kk, hi);
-      const uint4 v = *(const uint4*)((which ? vc : kc) + ((kvrow(km, sq, slot, key) * HKV + kh) * DH + ch * 8) * 2);
-      *(uint4*)((which ? Vs : Ks) + kk * TC_LD + ch * 8) = v;
+      cpa16(kb + (which ? TC_KT * TC_LD : 0) + kk * TC_LD + ch * 8,
+            (which ? vc : kc) + ((kvrow(km, sq, slot, key) * HKV + kh) * DH + ch * 8) * 2);
     }
+  };
+  fetch(lo, 0);
+  cpa_commit();
+  int buf = 0;
+  for (int k0 = lo; k0 <= hi; k0 += TC_KT, buf ^= 1) {
+    __syncthreads();  // everyone is done with the buffer the next fetch overwrites
+    if (k0 + TC_KT <= hi) fetch(k0 + TC_KT, buf ^ 1);
+    cpa_commit();
+    cpa_wait1();      // this tile's group has landed (the newest, possibly empty, group may still be in flight)
     __syncthreads();
+    const bf16* Ks = (const bf16*)tsm + (size_t)buf * 2 * TC_KT * TC_LD;
+    const bf16* Vs = Ks + TC_KT * TC_LD;
     if (k0 > p || k0 + TC_KT - 1 < mylo) continue;  // nothing in this tile for this warp's token (warp-uniform)
     float s[8][4];
 #pragma unroll
