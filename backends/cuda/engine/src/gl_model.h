@@ -103,7 +103,7 @@ class GlModel {
   int T = 0, S = 0, NLR = 0, n_t1 = 0, n_t8 = 0;
   bool any_long = false, att_tc = true;
   static constexpr int SPLIT_MAX = 64;
-  int ns_glob = 1, split_chunk = 4096;
+  int ns_glob = 1, ns_slide = 1, split_chunk = 256, split_chunk_s = 256;
   float* apart = nullptr;
   uint16_t* h_img = nullptr;
   bf16* d_img = nullptr;

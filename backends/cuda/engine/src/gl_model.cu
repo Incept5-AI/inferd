@@ -703,12 +703,17 @@ void GlModel::set_step(const StepHost& h) {
     any_long |= lng;
   }
   n_t1 = (int)t1.size() / 2; n_t8 = (int)t8.size() / 2;
-  {  // split-K for the one-row tiles: chunks of GL_SPLIT keys (4096), at most SPLIT_MAX splits; few rows only
-    static const int sk = env_int("GL_SPLIT", 4096), maxrows = env_int("GL_SPLIT_ROWS", 32);
+  {  // split-K for the one-row tiles (decode): chunks of GL_SPLIT keys (256), at most SPLIT_MAX splits, for steps of at
+     // most GL_SPLIT_ROWS one-row tiles; global layers split their whole context, sliding layers their window
+    static const int sk = env_int("GL_SPLIT", 256), maxrows = env_int("GL_SPLIT_ROWS", 32);
     int maxk = 0;
     for (int i = 0; i < n_t1; i++) maxk = std::max(maxk, h.row_pos[t1[2 * i]] + 1);
+    const bool on = n_t1 && n_t1 <= maxrows && sk > 0;
     split_chunk = std::max(sk, cdiv(maxk, SPLIT_MAX));
-    ns_glob = n_t1 && n_t1 <= maxrows ? std::min(SPLIT_MAX, cdiv(maxk, split_chunk)) : 1;
+    ns_glob = on ? std::min(SPLIT_MAX, cdiv(maxk, split_chunk)) : 1;
+    const int ks = std::min(WIN, maxk);
+    split_chunk_s = std::max(sk, cdiv(ks, SPLIT_MAX));
+    ns_slide = on ? std::min(SPLIT_MAX, cdiv(ks, split_chunk_s)) : 1;
   }
   int* p = h_tab;
   auto put = [&](const int* src, int n) { int* at = p; if (n) memcpy(p, src, n * 4); p += n; return (int)(at - h_tab); };
@@ -762,9 +767,10 @@ void GlModel::layer(int l) {
   lin(xn, y.qkvg, G, T);
   k_qkv<<<dim3(T, H + 2 * HKV), DH, 0, st>>>(G, d_rpos, d_rseq, d_sslot, qf, kc[l], vc[l], km, y.global ? 0 : 1);
   const int window = y.global ? 0 : WIN;
-  const int ns = y.global ? ns_glob : 1;  // split-K only where the keys are many (global layers, long contexts)
+  const int ns = y.global ? ns_glob : ns_slide;
   if (n_t1 && ns > 1) {
-    k_attn<1><<<dim3(n_t1, HKV, ns), 1 * GQ * 4, 0, st>>>(qf, G, kc[l], vc[l], km, window, d_tiles1, d_rpos, d_rseq, d_sslot, ob, apart, split_chunk);
+    k_attn<1><<<dim3(n_t1, HKV, ns), 1 * GQ * 4, 0, st>>>(qf, G, kc[l], vc[l], km, window, d_tiles1, d_rpos, d_rseq, d_sslot, ob, apart,
+                                                         y.global ? split_chunk : split_chunk_s);
     k_attn_comb<<<dim3(n_t1, H), DH, 0, st>>>(apart, ns, d_tiles1, G, ob);
   } else if (n_t1) k_attn<1><<<dim3(n_t1, HKV), 1 * GQ * 4, 0, st>>>(qf, G, kc[l], vc[l], km, window, d_tiles1, d_rpos, d_rseq, d_sslot, ob);
   if (n_t8 && att_tc) k_attn_tc<<<dim3(n_t8, HKV), 128, TC_SMEM, st>>>(qf, G, kc[l], vc[l], km, window, d_tiles8, d_rpos, d_rseq, d_sslot, ob);
