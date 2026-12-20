@@ -38,7 +38,7 @@ Every speed figure below is served (ctxbench or quick64 through the server), exa
   thinking off (`enable_thinking: false` or effort none / off) opens the reply on the user channel at effort low (ours, not
   a Meta mode). Images with the 1.5 tower's row-major patch positions (`use_ij_pos_encoding`). Tested on 64 GB+ Macs;
   the 32 GB Mac mini M6 is pending.
- (`mistralai/NemoChonk-Flash-422B-A24B-Preview` at 418b84aa) on a Mac Studio with
+- Mac, **NemoChonk-Flash-422B-A24B** (`mistralai/NemoChonk-Flash-422B-A24B-Preview` at 418b84aa) on a Mac Studio with
   512 GB: `./install.sh --model nemochonk-flash`, `run.sh start --model nemochonk-flash` (or its checkpoint folder). The
   start is sized to the Metal budget from a fit of 20 measured starts (64 agents x 64k by default, about 314 GiB with
   the vision tower); Macs under 512 GB are refused (`--over-budget` overrides). Images, and MTP drafting at depth 1
