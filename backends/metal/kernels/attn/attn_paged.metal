@@ -40,8 +40,10 @@ METAL_FUNC void load_kv4(thread Tile& t, const device uchar* base, int ld) {
 struct GqaArgs { int T, Hq, Hkv, Dh, max_blocks, splits, chunk, proj_stride; float scale; int qtiles, own_splits, ns, win, gated; };
 
 // GQ_: query heads per kv head, 6 (Qwen3.8-27B) or 8 (Qwen3.6-35B-A3B, 2026-11-04: its 8-row verify blocks ran on
-// the scalar multi-row attn_gqa, 0.31 ms per layer at 4k).
-template <int WM, int WN, int BK = 32, int X = 0, bool VPRE = false, int GQ_ = 6>
+// the scalar multi-row attn_gqa, 0.31 ms per layer at 4k), or 16 at D_ = 128 (Muse Glimmer, nax16 2026-12-20: its 16-row
+// verify blocks on attn_gqa took ~60% of a 72 ms step). WIN: honour p.win (sliding-window layers: row r sees
+// [pos[r] + 1 - win, pos[r]]), as attn_gqa does; off in the GQ 6 / 8 instances, whose code is unchanged.
+template <int WM, int WN, int BK = 32, int X = 0, bool VPRE = false, int GQ_ = 6, int D_ = 256, bool WIN = false>
 [[kernel, max_total_threads_per_threadgroup(WM * WN * 32)]] void attn_paged_nax(
     const device bfloat* q [[buffer(0)]],
     const device bfloat* Kc [[buffer(1)]],
@@ -60,7 +62,7 @@ template <int WM, int WN, int BK = 32, int X = 0, bool VPRE = false, int GQ_ = 6
     uint3 tg [[threadgroup_position_in_grid]]) {
   using T = bfloat;
   using AccumType = float;
-  constexpr int D = 256, GQ = GQ_, kU = 16, PG = 32;  // PG: tokens per KV page; BK keys (BK / PG pages) per step
+  constexpr int D = D_, GQ = GQ_, kU = 16, PG = 32;  // PG: tokens per KV page; BK keys (BK / PG pages) per step
   constexpr int TD = D / kU, TDh = TD / WN, BDh = D / WN, TK = BK / kU;
   static_assert(TDh % 2 == 0, "P@V accumulates output fragments in pairs");
 
@@ -85,12 +87,15 @@ template <int WM, int WN, int BK = 32, int X = 0, bool VPRE = false, int GQ_ = 6
   const short sm = sc.y, sn = sc.x;
 
   // This thread's two query rows: packed index i = r * GQ + j (token row r of the block, head j of the group).
-  int qrow[kRowsPT], Lrow[kRowsPT];
+  int qrow[kRowsPT], Lrow[kRowsPT], Wrow[kRowsPT];
   for (short ii = 0; ii < kRowsPT; ii++) {
     const int i = tb + tm + sm + ii * 8, r = i / GQ;
     qrow[ii] = r < nrows ? ((r0 + r) * p.Hq + kh * GQ + i % GQ) * D : -1;
     Lrow[ii] = r < nrows ? pos[r0 + r] + 1 : 0;
+    Wrow[ii] = WIN && p.win > 0 ? max(0, Lrow[ii] - p.win) : 0;  // first visible position
   }
+  // WIN: the tile's first row has the earliest window start; key steps wholly before it are skipped
+  const int wsmin = WIN && p.win > 0 ? max(0, pos[r0 + tb / GQ] + 1 - p.win) : 0;
 
   NAXTile<T, 1, 1> Qtiles[TDh];
   for (short id = 0; id < TDh; id++) {
@@ -109,6 +114,7 @@ template <int WM, int WN, int BK = 32, int X = 0, bool VPRE = false, int GQ_ = 6
   threadgroup AccumType s_xchg[WM][WN][TK * kEPF * 32];
 
   for (int base = p0; base < p1; base += BK) {
+    if (WIN && base + BK <= wsmin) continue;
     // Pages of this step: subtile ik (16 keys) lives in page (ik * kU) / PG at row (ik * kU) % PG.
     int blks[BK / PG];
     for (int pg = 0; pg < BK / PG; pg++) blks[pg] = block_table[b * p.max_blocks + min(base + pg * PG, p1 - 1) / PG];
@@ -170,7 +176,8 @@ template <int WM, int WN, int BK = 32, int X = 0, bool VPRE = false, int GQ_ = 6
         for (short jj = 0; jj < 4; jj++) {
           const int c = base + ik * kU + sn + jj;
           const float ks = kv8 ? Ks[(size_t)kh * p.ns + (size_t)blks[(ik * kU) / PG] * PG + (c - base) % PG] : 1.f;
-          fg[ii * 4 + jj] = c < Lrow[ii] && c < p1 ? fg[ii * 4 + jj] * (scale2 * ks) : neg_inf;
+          const bool vis = WIN ? c < Lrow[ii] && c < p1 && c >= Wrow[ii] : c < Lrow[ii] && c < p1;
+          fg[ii * 4 + jj] = vis ? fg[ii * 4 + jj] * (scale2 * ks) : neg_inf;
         }
     }
 
@@ -253,6 +260,9 @@ instantiate_kernel("attn_paged_nax_wm2", attn_paged_nax, 2, 4)
 instantiate_kernel("attn_paged_nax_wm2_g8", attn_paged_nax, 2, 4, 32, 0, false, 8)
 instantiate_kernel("attn_paged_nax_wm4_g8", attn_paged_nax, 4, 4, 32, 0, false, 8)
 instantiate_kernel("attn_paged_nax_wm4", attn_paged_nax, 4, 4)
+// Muse Glimmer (GQ 16, Dh 128, sliding-window layers): 2 / 4 token rows x 16 heads per 32 / 64-row tile
+instantiate_kernel("attn_paged_nax_wm2_g16_d128", attn_paged_nax, 2, 4, 32, 0, false, 16, 128, true)
+instantiate_kernel("attn_paged_nax_wm4_g16_d128", attn_paged_nax, 4, 4, 32, 0, false, 16, 128, true)
 instantiate_kernel("attn_paged_nax_wm2v", attn_paged_nax, 2, 4, 32, 0, true)
 instantiate_kernel("attn_paged_nax_wm2x1", attn_paged_nax, 2, 4, 32, 1)
 instantiate_kernel("attn_paged_nax_wm2x2", attn_paged_nax, 2, 4, 32, 2)

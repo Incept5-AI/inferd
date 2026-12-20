@@ -266,6 +266,7 @@ inline void Qwen35::encode_attn(Enc& e, Layer& ly, int T, int S, AttnArgs& aa) {
       char nk[40];
       static const bool vpre = knob::present(KN::NAX_VPRE);
       if (nax_g8) snprintf(nk, sizeof nk, "attn_paged_nax_wm%d_g8", nax_tile_rows / 16);
+      else if (nax_g16) snprintf(nk, sizeof nk, "attn_paged_nax_wm%d_g16_d128", nax_tile_rows / 16);
       else snprintf(nk, sizeof nk, "attn_paged_nax_wm%d%s%s%s", nax_tile_rows / 16, nx ? "x" : "", nx ? nx : "", vpre ? "v" : "");
       e.k(kvk(nk)).buf(0, qbuf).buf(1, kc[ly.idx]).buf(2, vc[ly.idx]).buf(3, io.block_table)
           .buf(4, pos).buf(5, io.seq_start).buf(6, attn_part).args(7, qa).buf(8, rflag).buf(9, io.seq_len)
