@@ -128,14 +128,15 @@ struct Checkpoint {
     }
     formats::NameMap nm = hf ? formats::NameMap::hf_qwen35() : formats::NameMap::mlx();
     if (hf) nm.drop = {"model.visual."};
-    // Muse Glimmer in Meta's own layout (meta-models/Muse-Glimmer-1.5-30B): mlx_vlm's sanitize only renames (its norms
+    // Muse Glimmer in Meta's own layout (meta-models/Muse-Glimmer-1.5-30B) and Gemma-4 in Google's (google/gemma-4-31b-it):
+    // mlx_vlm's sanitize only renames the dense weights (Glimmer's norms
     // are stored as the w of a 1 + w scale, which the Glimmer loader adds itself). Qwen's + 1 on top of that doubled
     // every norm: a bf16 start served garbage with no error (KL 4-10 vs mlx_vlm, glimmer15-2026-12-19).
     bool qwen_norms = hf;
     if (hf) {
       const json::Value& tc = s->cfg.has("text_config") ? s->cfg["text_config"] : s->cfg;
       const std::string mt = (s->cfg.has("model_type") ? s->cfg["model_type"].s : "") + " " + (tc.has("model_type") ? tc["model_type"].s : "");
-      if (mt.find("muse_glimmer") != std::string::npos) qwen_norms = false;
+      if (mt.find("muse_glimmer") != std::string::npos || mt.find("gemma4") != std::string::npos) qwen_norms = false;
     }
     const std::string dir = s->dir;
     return finish_conv(std::make_unique<formats::ConvertedSource>(std::move(s), nm, qwen_norms ? formats::Sanitize::hf_qwen35() : formats::Sanitize::none(), qb, 64), dir, false);
