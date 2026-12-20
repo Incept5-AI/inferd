@@ -57,16 +57,23 @@ jobs:
       - name: Generated Spark NemoChonk tools match the Mac sources (nc_port.py)
         working-directory: backends
         run: python3 cuda/engine/tools/nc_port.py --check
-      - name: Metal host core on Linux (the Spark's nc_server links src/core; g++, ASan + UBSan)
+      - name: Metal host core on Linux (the Spark's nc_server links src/core; g++; ASan + UBSan where it is affordable)
         working-directory: backends/metal
+        timeout-minutes: 30
         run: |
           # sampler_test (libstdc++'s partial_sort orders ties differently from the Mac golden draws: a decision for
-          # R8) and gguf_fuzz_test (formats/gguf.h uses libdispatch) are Mac-only for now; grammar_test under ASan ran over
-          # 12 min with g++ on a Spark (43 s with clang on a Mac): the host job runs it under ASan on macOS.
+          # R8) and gguf_fuzz_test (formats/gguf.h uses libdispatch) are Mac-only for now. Under g++ ASan on this runner
+          # grammar_test took > 12 min, snapgap_test 49 min and route_test > 5 h (the job's 6 h limit cancelled run
+          # 50619352295), so the scheduler / routing simulations run optimised without sanitizers here; macOS runs every
+          # test under ASan (host-tests.yml). The parser, socket and SSD-tier tests keep ASan + UBSan.
           mkdir -p build
-          for t in json_test lproc_test spill_test snapgap_test mtp_table_test route_test registry_test srvproto_test srvconn_test srvloop_test kvelastic_test; do
-            g++ -std=c++20 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -ffp-contract=off -pthread -Isrc tools/$t.cc -o build/$t
-            echo "== $t"; ./build/$t > build/$t.out 2>&1 || { tail -30 build/$t.out; exit 1; }
+          SAN="-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer"
+          run() { echo "== $1"; timeout 600 ./build/$1 > build/$1.out 2>&1 || { tail -30 build/$1.out; exit 1; }; }
+          for t in json_test lproc_test spill_test registry_test srvproto_test srvconn_test srvloop_test; do
+            g++ -std=c++20 $SAN -ffp-contract=off -pthread -Isrc tools/$t.cc -o build/$t; run $t
+          done
+          for t in snapgap_test mtp_table_test route_test kvelastic_test; do
+            g++ -std=c++20 -O2 -ffp-contract=off -pthread -Isrc tools/$t.cc -o build/$t; run $t
           done
       - name: JSON parser tests (src/json.h, ASan + UBSan)
         working-directory: backends/cuda/engine
