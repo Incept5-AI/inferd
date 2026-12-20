@@ -412,14 +412,20 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     // same order) and alloc_kv resolves the kernels' kc / vc / ks / vs from it.
     cache.set_layout(cfg.cache_layout(kv8, kv4, state_bf16, cfg.qwen4 && ple_table.W ? kPleHist : 0));
     if (knob::present(KN::INFERD_DEBUG)) fprintf(stderr, "cache layout:\n%s", cache.L.describe().c_str());
-    for (auto& ly : L) {  // attn_gqa(_row) are instantiated per (GQ, Dh); attn_paged_nax only for GQ=6, Dh=256
+    for (auto& ly : L) {  // attn_gqa(_row) are instantiated per (GQ, Dh); attn_paged_nax for GQ 6 / 8 at Dh 256, GQ 16 at 128
       if (ly.linear) continue;
       const int gq = cfg.hq / ly.hkv;
       if (!((gq == 6 || gq == 4 || gq == 8 || gq == 2 || gq == 12) && ly.dh == 256) && !(gq == 16 && ly.dh == 128) &&
           !(gq == 8 && ly.dh == 512)) use_gqa = false;
-      if ((gq != 6 && gq != 8) || ly.dh != 256) use_nax = false;
+      if (!((gq == 6 || gq == 8) && ly.dh == 256) && !(gq == 16 && ly.dh == 128)) use_nax = false;
+      // GQ 16 / Dh 128 (Muse Glimmer) instances honour the sliding window; the GQ 6 / 8 ones do not read it
+      if (ly.window > 0 && !(gq == 16 && ly.dh == 128)) use_nax = false;
       nax_g8 = gq == 8;  // attn_paged_nax_*_g8 (35B-A3B)
+      nax_g16 = gq == 16;  // attn_paged_nax_*_g16_d128 (Glimmer)
     }
+    // Glimmer (nax16): its DFlash2 verify blocks are 16 rows, and every multi-row run up to 16 rows beats attn_gqa on the
+    // NAX tiles (16 x 16 heads = 8 tiles of 32 packed rows); NAX_ROWS still overrides
+    if (nax_g16 && !knob::set(KN::NAX_ROWS)) nax_rows = 16;
     if (kv8 && !use_gqa) { fprintf(stderr, "KV8 needs the attn_gqa kernels\n"); exit(1); }
     // Without attn_gqa every attention layer decodes with attn_decode, written for Dh = 256 (32 lanes x 8, tacc[8][256]):
     // any other head size reads past its head or leaves outputs unwritten (Codex review 2026-11-04, R02 audit).
@@ -1182,6 +1188,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   int mpp_min = knob::i(KN::NAX_MPP_MIN);
   int nax_tile_rows = knob::i(KN::NAX_TILE);  // 32 (wm2) or 64 (wm4) packed rows
   bool nax_g8 = false;  // GQ 8 instances of attn_paged_nax (no experiment variants)
+  bool nax_g16 = false;  // GQ 16 / Dh 128 instances (Muse Glimmer; sliding window; no experiment variants)
   // The model's part of a step: StepDev::fill (io) uploads the generic tables, then each sequence gets its attention
   // route (rflag), flash runs, QSA rows and PLE n-gram ids, and the step its cascade / chunk tiles and tree inputs.
   int set_batch(const core::StepHost& h) override {
