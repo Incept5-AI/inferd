@@ -230,16 +230,17 @@ class Scheduler {
         r->snap_at.push_back(i);
         break;
       }
-#ifdef INK
+#if defined(INK) || defined(GL)
     // Inkling's template has no generation header: the next turn re-renders the whole prompt, so the conversation's
-    // snapshot is taken at the prompt's end (after the last prefill step, before the first decode step).
+    // snapshot is taken at the prompt's end (after the last prefill step, before the first decode step). Glimmer (GL):
+    // the shared Mac front end sends no snapshot hints and Glimmer has no Qwen turn token, so the same rule applies.
     r->turn_snap = P;
     r->snap_at.push_back(P);
 #endif
     std::sort(r->snap_at.begin(), r->snap_at.end());
     r->snap_at.erase(std::unique(r->snap_at.begin(), r->snap_at.end()), r->snap_at.end());
     r->snap_at.erase(std::remove_if(r->snap_at.begin(), r->snap_at.end(),
-#ifdef INK
+#if defined(INK) || defined(GL)
                                     [&](int p) { return p < min_snap || p > P || !m.n_snap; }),
 #else
                                     [&](int p) { return p < min_snap || p >= P || !m.n_snap; }),
@@ -746,7 +747,7 @@ class Scheduler {
   // memory pressure, not before, so a retry of the same prompt still hits.
   void take_end_snapshot(Req* r) {
     if (!end_snap || !r->gen_snap || !m.n_snap) return;
-#ifdef INK
+#if defined(INK) || defined(GL)
     // only a reply that ended at its stop token re-renders token for token (one cut at max_tokens may re-tokenize
     // differently at the cut, and its snapshot would supersede the usable prompt-end one)
     if (r->gen.empty() || !r->stop.count(r->gen.back())) return;
