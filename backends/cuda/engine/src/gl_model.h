@@ -101,7 +101,10 @@ class GlModel {
   int *d_tok = nullptr, *d_rseq = nullptr, *d_rpos = nullptr, *d_sslot = nullptr, *d_srow0 = nullptr, *d_bt = nullptr,
       *d_thr = nullptr, *d_lrows = nullptr, *d_tiles1 = nullptr, *d_tiles8 = nullptr;
   int T = 0, S = 0, NLR = 0, n_t1 = 0, n_t8 = 0;
-  bool any_long = false;
+  bool any_long = false, att_tc = true;
+  static constexpr int SPLIT_MAX = 64;
+  int ns_glob = 1, split_chunk = 4096;
+  float* apart = nullptr;
   uint16_t* h_img = nullptr;
   bf16* d_img = nullptr;
   int *h_imgrow = nullptr, *d_imgrow = nullptr;
