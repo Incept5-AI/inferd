@@ -41,10 +41,14 @@ Every speed figure below is served (ctxbench or quick64 through the server), exa
   drafter.
   Muse Glimmer 1.5: Meta's DFlash2 assistant drafter is supported and opt-in (`--draft <dir>`). Its verify blocks (16
   query heads per KV head, head_dim 128, sliding-window layers) run on the tiled neural-accelerator attention kernel:
-  verify is now ~1.4x a decode step at 16k (3.2x on the scalar kernel it replaced during 0.8.1 testing), and drafted
-  decode is substantially faster. Decode without a drafter is unchanged. `WXA16_TILED=2` (opt-in, passes the KL gate
-  under exact) moves the linears to the tile-major route: faster drafted decode, at about 11% slower decode without a
-  drafter, so it is not the default.
+  verify is now ~1.4x a decode step at 16k (3.2x on the scalar kernel it replaced during 0.8.1 testing). Against that
+  kernel, drafted decode is about 2x faster for one stream (code 4k-32k 2.2-2.3x, prose 16k-32k 1.9-2.1x) and about
+  2.4x in aggregate at 16 streams (decode phase), and drafted prose now beats plain decode (56 against 42 tok/s at
+  16k). Mac Studio M5 Ultra (512 GB for 16 streams), exact preset, Avifenesh INT4, Meta's assistant drafter, ctxbench
+  with 512-token replies, 2 reps; single-stream decode timed server-side; 16-stream figure is ctxbench's decode-phase
+  aggregate. Decode without a drafter is unchanged. `WXA16_TILED=2` (opt-in, passes the KL gate under exact) moves the
+  linears to the tile-major route: faster drafted decode, at about 11% slower decode without a drafter, so it is not
+  the default.
 - Mac, **NemoChonk-Flash-422B-A24B** (`mistralai/NemoChonk-Flash-422B-A24B-Preview` at 418b84aa) on a Mac Studio with
   512 GB: `./install.sh --model nemochonk-flash`, `run.sh start --model nemochonk-flash` (or its checkpoint folder). The
   start is sized to the Metal budget from a fit of 20 measured starts (64 agents x 64k by default, about 314 GiB with
