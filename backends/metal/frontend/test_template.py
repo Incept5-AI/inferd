@@ -17,6 +17,11 @@
 #   always-open       no switch, the generation prompt always opens a think block (GLM-5.3, GLM-5.3-Flash): off = the
 #                     template's render plus the closing think token (the empty block those templates give earlier turns)
 #   segments          Inkling 2 (reply segments, no think tokens): off = reasoning_effort "none" plus an opened text segment
+#   atem              Muse Glimmer (ATEM channels, no think tokens: the template renders reasoning as a "<|start|>assistant
+#                     to=self<|message|>" message and reads reasoning_effort low / medium / high / xhigh, default xhigh;
+#                     it has no off switch): off = reasoning_effort "low" plus the user channel opened (" to=user<|message|>",
+#                     profiles/glimmer.py); on and the default = reasoning_effort "medium" (inferd's default for this family:
+#                     the template's own xhigh is never a silent default, house rule); efforts pass through unchanged
 # One checkpoint per process (serve.py binds its tokenizer at import), so the parent runs a child per directory.
 import asyncio, json, os, re, subprocess, sys, tempfile, types, unittest
 
@@ -32,12 +37,17 @@ OFF = {"enable_thinking false": {"enable_thinking": False},
 # An effort the template rejects may be served as its nearest level (xhigh -> max, low / medium -> high), never as an error.
 ALIAS = {"xhigh": ["max"], "medium": ["high"], "low": ["high"]}
 SEG_OPEN = "<|message_model|><|content_text|>"
+ATEM_OFF = " to=user<|message|>"
+ATEM_DEFAULT = {"reasoning_effort": "medium"}
 
 
 def control(tpl, vocab):
     """-> (kind, off kwargs, off suffix, on kwargs, think open token, think close token) from the template and vocabulary."""
     if "<|content_thinking|>" in vocab:
         return "segments", {"reasoning_effort": "none"}, SEG_OPEN, {}, None, None
+    if all(t in vocab for t in ("<|start|>", "<|message|>", "<|eom|>")) and "to=self" in tpl and \
+            re.search(r"\breasoning_effort\b", tpl):
+        return "atem", {"reasoning_effort": "low"}, ATEM_OFF, dict(ATEM_DEFAULT), None, None
     opens = sorted(t for t in vocab if re.fullmatch(r"<think(:\w+)?>", t) and "</" + t[1:] in vocab)
     if len(opens) != 1:
         return f"unknown thinking control (think tokens in the vocabulary: {opens})", {}, "", {}, None, None
@@ -69,8 +79,10 @@ def check(model):
         for name, ours, theirs in (("THINK_START", S.THINK_START, t_open), ("THINK_END", S.THINK_END, t_close)):
             if ours != theirs or len(tok.encode(ours, add_special_tokens=False)) != 1:
                 fail.append(f"{name} {ours!r} is not the vocabulary's think token {theirs!r}")
-    elif any(len(tok.encode(t, add_special_tokens=False)) != 1 for t in ("<|message_model|>", "<|content_text|>")):
+    elif kind == "segments" and any(len(tok.encode(t, add_special_tokens=False)) != 1 for t in ("<|message_model|>", "<|content_text|>")):
         fail.append("the profile's segment markers are not single tokens")
+    elif kind == "atem" and any(len(tok.encode(t, add_special_tokens=False)) != 1 for t in ("<|start|>", "<|message|>", "<|eom|>")):
+        fail.append("the ATEM channel markers are not single tokens")
     ids = {t: vocab.get(t) for t in (t_open, t_close) if t}
 
     def ours(msgs, req):
@@ -97,7 +109,8 @@ def check(model):
     res = {"off": True, "on": True, "history": True}
     for pn, msgs in PROBES.items():
         key = "history" if pn == "history" else None
-        want_off, want_on, want_default = theirs(msgs, off_kw, off_sfx), theirs(msgs, on_kw), theirs(msgs, {})
+        want_off, want_on = theirs(msgs, off_kw, off_sfx), theirs(msgs, on_kw)
+        want_default = theirs(msgs, on_kw if kind == "atem" else {})  # atem: inferd's default effort, not the template's
         if want_off == want_on:
             fail.append(f"{pn}: the template's own off and on renders are the same (control() misreads this template)")
         for rn, req in OFF.items():
@@ -201,10 +214,20 @@ else 'max' }}{%- for m in messages %}<|{{ m.role }}|>{%- if m.role == 'assistant
 {%- for m in messages %}{%- if m.role == 'assistant' %}{{ m.content }}<|eos|>{%- else %}\
 <|{{ 'System' if m.role == 'system' else 'User' }}|>{{ m.content }}{%- endif %}{%- endfor %}\
 {%- if add_generation_prompt %}<|Assistant|>{{ "<think>" if on else "</think>" }}{%- endif %}"""),
+    "glimmer (ATEM channels, reasoning_effort low..xhigh, no off switch)": (
+        ["<|start|>", "<|eot|>", "<|message|>", "<|eom|>"], """\
+{%- set reasoning_effort = reasoning_effort | default('xhigh', true) -%}\
+{%- if reasoning_effort not in ['low', 'medium', 'high', 'xhigh'] -%}{{ raise_exception('Unsupported reasoning_effort') }}\
+{%- endif -%}<|start|>system<|message|>Reasoning strength: {{ reasoning_effort }}.<|eot|>\
+{%- for m in messages -%}{%- if m.role == 'assistant' -%}{%- if m.reasoning_content -%}\
+<|start|>assistant to=self<|message|>{{ m.reasoning_content }}<|eom|>{%- endif -%}\
+<|start|>assistant to=user<|message|>{{ m.content }}<|eot|>{%- else -%}\
+<|start|>{{ m.role }}<|message|>{{ m.content }}<|eot|>{%- endif -%}{%- endfor -%}\
+{%- if add_generation_prompt -%}<|start|>assistant{%- endif -%}""", {"model_type": "muse_glimmer"}),
 }
 
 
-def mini_dir(specials, template):
+def mini_dir(specials, template, cfg=None):
     from tokenizers import Tokenizer, decoders, models, pre_tokenizers
     from transformers import PreTrainedTokenizerFast
     t = Tokenizer(models.BPE(vocab={c: i for i, c in enumerate(sorted(pre_tokenizers.ByteLevel.alphabet()))}, merges=[]))
@@ -215,7 +238,7 @@ def mini_dir(specials, template):
     with open(os.path.join(d, "chat_template.jinja"), "w") as f:
         f.write(template)
     with open(os.path.join(d, "config.json"), "w") as f:
-        json.dump({"eos_token_id": [t.token_to_id(specials[1])]}, f)
+        json.dump({"eos_token_id": [t.token_to_id(specials[1])], **(cfg or {})}, f)
     return d
 
 
@@ -228,9 +251,9 @@ def run_child(model):
 
 class Template(unittest.TestCase):
     def test_families(self):
-        for name, (specials, template) in MINI.items():
+        for name, (specials, template, *cfg) in MINI.items():
             with self.subTest(family=name):
-                self.assertEqual(run_child(mini_dir(specials, template))["fail"], [])
+                self.assertEqual(run_child(mini_dir(specials, template, *cfg))["fail"], [])
 
     def test_checkpoints(self):
         dirs = [d for d in os.environ.get("TOKENIZERS", "").split(":") if d]
