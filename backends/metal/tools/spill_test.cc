@@ -115,6 +115,10 @@ struct Drafter : core::DrafterSlots {  // DFlash2's rings, as src/spec/dflash2.h
 #include "../src/core/spill.h"
 
 extern "C" const char* __asan_default_options() { return "exitcode=99"; }
+// LeakSanitizer's documented off switch (called at its exit-time check; unused without LSan): on in the lock test's child.
+static volatile int g_lsan_off = 0;
+extern "C" int __lsan_is_turned_off() { return g_lsan_off; }
+
 static int fails = 0, total = 0;
 #define CHECK(c, msg) do { total++; if (!(c)) { fails++; printf("FAIL: %s (line %d)\n", msg, __LINE__); } } while (0)
 
@@ -189,7 +193,7 @@ int main() {
     CHECK(!st.load(st.entries.at(h3), {-1, -1, -1}, 2), "corrupt state rejected");
     CHECK(st.entries.empty(), "dropped");
     CHECK(do_spill(st, h3, t3, {0, 1, 2}, 1), "re-spill 2");
-    truncate(st.path('s', h3).c_str(), (off_t)st.state_bytes());  // trailer cut off
+    CHECK(truncate(st.path('s', h3).c_str(), (off_t)st.state_bytes()) == 0, "truncate the state file");  // trailer cut off
     CHECK(!st.load(st.entries.at(h3), {-1, -1, -1}, 2), "truncated state rejected");
   }
   {  // 3. lock: a second engine on the same SPILL_DIR is refused (in a child: the tier exits)
@@ -197,12 +201,18 @@ int main() {
     fflush(stdout);
     pid_t pid = fork();
     if (pid == 0) {
-      freopen("/dev/null", "w", stderr);
+      // The refusal is SpillTier's exit(1). Under LeakSanitizer (Linux ASan; not on macOS) that exit runs a leak check,
+      // which in a fork of a threaded process reports the parent's writer-thread memory and turns the status into 23:
+      // the check is off in this child (lsan_off_in_child below), so the status is the tier's own.
+      g_lsan_off = 1;
+      if (!freopen("/dev/null", "w", stderr)) _exit(2);
       SpillTier other(m, nullptr, base, 1.0, "id A");
       _exit(0);
     }
     int ws = 0;
     waitpid(pid, &ws, 0);
+    if (!(WIFEXITED(ws) && WEXITSTATUS(ws) == 1))
+      printf("  second tier: %s %d\n", WIFEXITED(ws) ? "exit status" : "signal", WIFEXITED(ws) ? WEXITSTATUS(ws) : WTERMSIG(ws));
     CHECK(WIFEXITED(ws) && WEXITSTATUS(ws) == 1, "second tier on the same directory refused");
   }
   {  // 4. persistence: token files counted, recovery, identity change, corrupt token file, junk names
