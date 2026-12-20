@@ -39,10 +39,12 @@ Every speed figure below is served (ctxbench or quick64 through the server), exa
   a Meta mode). Images with the 1.5 tower's row-major patch positions (`use_ij_pos_encoding`). Runs on 32 GB Macs:
   on a Mac mini M6 (25 GiB GPU budget) the INT4 build leaves ~140k tokens of KV (about 8 agents at 16k), or ~105k with the
   drafter.
-  Muse Glimmer 1.5: Meta's DFlash2 assistant drafter is supported but opt-in (`--draft <dir>`). In 0.8.1 it speeds up
-  single-user code and structured text up to ~32k context (about +55-60% decode) and is slower on free prose, at long
-  context and at 16+ concurrent streams, so it is off by default. A faster verify path for Glimmer's attention layout
-  is in progress.
+  Muse Glimmer 1.5: Meta's DFlash2 assistant drafter is supported and opt-in (`--draft <dir>`). Its verify blocks (16
+  query heads per KV head, head_dim 128, sliding-window layers) run on the tiled neural-accelerator attention kernel:
+  verify is now ~1.4x a decode step at 16k (3.2x on the scalar kernel it replaced during 0.8.1 testing), and drafted
+  decode is substantially faster. Decode without a drafter is unchanged. `WXA16_TILED=2` (opt-in, passes the KL gate
+  under exact) moves the linears to the tile-major route: faster drafted decode, at about 11% slower decode without a
+  drafter, so it is not the default.
 - Mac, **NemoChonk-Flash-422B-A24B** (`mistralai/NemoChonk-Flash-422B-A24B-Preview` at 418b84aa) on a Mac Studio with
   512 GB: `./install.sh --model nemochonk-flash`, `run.sh start --model nemochonk-flash` (or its checkpoint folder). The
   start is sized to the Metal budget from a fit of 20 measured starts (64 agents x 64k by default, about 314 GiB with
