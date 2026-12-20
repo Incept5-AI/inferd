@@ -102,6 +102,8 @@ Every speed figure below is served (ctxbench or quick64 through the server), exa
 - Mac, Muse Glimmer from Meta's own bf16 release (HF layout, `meta-models/Muse-Glimmer-1.5-30B`): it loaded with no error and
   served wrong output (every norm offset twice). It now loads with renames only and answers correctly; the INT4 MLX build
   remains the supported Glimmer build.
+- Mac, Gemma-4 from Google's own Hugging Face folder (e.g. `google/gemma-4-31b-it`): the same double norm offset made it
+  serve wrong output with no error; it now loads with renames only. MLX conversions were not affected.
 - Mac: a checkpoint loaded by the dense / Qwen3.5-family loader (Qwen3.5-3.8, Qwen4, Muse Glimmer, Gemma-4) with no
   `lm_head` whose config says `tie_word_embeddings: false` is refused instead of silently tied to the embedding (it
   served garbage); a root-level `lm_head.*` beside `language_model.*` is accepted.
