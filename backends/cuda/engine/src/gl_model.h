@@ -99,9 +99,10 @@ class GlModel {
   int* d_tab = nullptr;
   int* h_tab = nullptr;  // pinned
   int *d_tok = nullptr, *d_rseq = nullptr, *d_rpos = nullptr, *d_sslot = nullptr, *d_srow0 = nullptr, *d_bt = nullptr,
-      *d_thr = nullptr, *d_lrows = nullptr, *d_tiles1 = nullptr, *d_tiles8 = nullptr;
-  int T = 0, S = 0, NLR = 0, n_t1 = 0, n_t8 = 0;
+      *d_thr = nullptr, *d_lrows = nullptr, *d_tiles1 = nullptr, *d_tiles8 = nullptr, *d_tiles16 = nullptr;
+  int T = 0, S = 0, NLR = 0, n_t1 = 0, n_t8 = 0, n_t16 = 0;
   bool any_long = false, att_tc = true;
+  int tc_tok = 16;  // tokens per tensor-core attention block (GL_TC_TOK)
   static constexpr int SPLIT_MAX = 64;
   int ns_glob = 1, ns_slide = 1, split_chunk = 256, split_chunk_s = 256;
   float* apart = nullptr;

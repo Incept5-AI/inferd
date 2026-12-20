@@ -263,8 +263,11 @@ __global__ void __launch_bounds__(DH) k_attn_comb(const float* part, int nsplit,
 // of a warp share one position, so masking is per warp). K / V tiles of 64 keys in shared memory (rows padded to 136
 // bf16). q enters as bf16(q x log2(e) / sqrt(DH)) and the softmax runs in base 2. The output is gated as k_attn's.
 // tiles: [first row, rows (1..4)] pairs, every tile inside one sequence.
+// TOK tokens a block (one warp each; GL_TC_TOK = 4 / 8 / 16): the block reads each K / V tile once for TOK tokens, so
+// the global layers' long-context prefill re-reads K / V TOK / 4 times less than the 4-token tiles (glimspark item 1).
+// Q is staged through a 4-warp (64-row) buffer in groups of 4 warps, so shared memory stays 52,224 B for any TOK.
 constexpr int TC_TOK = 4, TC_KT = 64, TC_LD = DH + 8;
-constexpr size_t TC_SMEM = (size_t)(TC_TOK * 16 + 2 * TC_KT) * TC_LD * 2;  // Q 64 rows + K 64 + V 64 = 52,224 B
+constexpr size_t TC_SMEM = (size_t)(TC_TOK * 16 + 2 * TC_KT) * TC_LD * 2;  // Q stage 64 rows + K 64 + V 64 = 52,224 B
 __device__ __forceinline__ void ldsm4(uint32_t a, uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3) {
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(a));
 }
@@ -276,7 +279,8 @@ __device__ __forceinline__ void mma16816(float* c, uint32_t a0, uint32_t a1, uin
                : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
 __device__ __forceinline__ uint32_t pk(float a, float b) { __nv_bfloat162 v = __floats2bfloat162_rn(a, b); return *(uint32_t*)&v; }
-__global__ void __launch_bounds__(128) k_attn_tc(const float* Q, const bf16* G, const uint8_t* kc, const uint8_t* vc,
+template <int TOK>
+__global__ void __launch_bounds__(TOK * 32) k_attn_tc(const float* Q, const bf16* G, const uint8_t* kc, const uint8_t* vc,
                                                  glk::KvMap km, int window, const int* tiles, const int* rpos,
                                                  const int* rseq, const int* sslot, bf16* ob) {
   extern __shared__ __align__(16) unsigned char tsm[];
@@ -291,17 +295,20 @@ __global__ void __launch_bounds__(128) k_attn_tc(const float* Q, const bf16* G, 
   const int p0 = rpos[r0], pl = rpos[r0 + nr - 1];
   const int lo = window ? max(0, p0 - (window - 1)) : 0, hi = pl, mylo = window ? max(0, p - (window - 1)) : 0;
   const float qs = 1.4426950408889634f * rsqrtf((float)DH);
-  for (int i = tid; i < TC_TOK * 16 * DH; i += 128) {  // Q rows: token w, head kh * 16 + j
-    const int rr = i / DH, d = i % DH, ww = rr / 16, j = rr % 16;
-    const int rw = r0 + min(ww, nr - 1);
-    Qs[rr * TC_LD + d] = f2b(Q[((size_t)rw * H + kh * GQ + j) * DH + d] * qs);
-  }
-  __syncthreads();
   uint32_t qa[8][4];
-  {
-    const uint32_t base = (uint32_t)__cvta_generic_to_shared(Qs + (w * 16 + (lane & 15)) * TC_LD + (lane >> 4) * 8);
+  for (int grp = 0; grp < TOK / 4; grp++) {  // Q rows of warps 4 grp .. 4 grp + 3: token, head kh * 16 + j
+    for (int i = tid; i < TC_TOK * 16 * DH; i += TOK * 32) {
+      const int rr = i / DH, d = i % DH, ww = grp * 4 + rr / 16, j = rr % 16;
+      const int rw = r0 + min(ww, nr - 1);
+      Qs[rr * TC_LD + d] = f2b(Q[((size_t)rw * H + kh * GQ + j) * DH + d] * qs);
+    }
+    __syncthreads();
+    if ((w >> 2) == grp) {
+      const uint32_t base = (uint32_t)__cvta_generic_to_shared(Qs + ((w & 3) * 16 + (lane & 15)) * TC_LD + (lane >> 4) * 8);
 #pragma unroll
-    for (int kk = 0; kk < 8; kk++) ldsm4(base + kk * 32, qa[kk][0], qa[kk][1], qa[kk][2], qa[kk][3]);
+      for (int kk = 0; kk < 8; kk++) ldsm4(base + kk * 32, qa[kk][0], qa[kk][1], qa[kk][2], qa[kk][3]);
+    }
+    __syncthreads();
   }
   float o[16][4];
 #pragma unroll
@@ -309,7 +316,7 @@ __global__ void __launch_bounds__(128) k_attn_tc(const float* Q, const bf16* G, 
   float m0 = -INFINITY, m1 = -INFINITY, l0 = 0.f, l1 = 0.f;  // rows g and g + 8
   for (int k0 = lo; k0 <= hi; k0 += TC_KT) {
     __syncthreads();
-    for (int c = tid; c < TC_KT * (DH / 8) * 2; c += 128) {
+    for (int c = tid; c < TC_KT * (DH / 8) * 2; c += TOK * 32) {
       const int which = c / (TC_KT * DH / 8), cc = c % (TC_KT * DH / 8), kk = cc / (DH / 8), ch = cc % (DH / 8);
       const int key = min(k0 + kk, hi);
       const uint4 v = *(const uint4*)((which ? vc : kc) + ((kvrow(km, sq, slot, key) * HKV + kh) * DH + ch * 8) * 2);
@@ -513,7 +520,11 @@ void GlModel::init(const std::string& dir_) {
   ring_cap = (WIN - 1 + RING_DIRECT + 1 + 31) / 32 * 32;  // 2112: longer chunks go through the step scratch
   CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
   att_tc = env_int("GL_ATT_TC", 1) != 0;  // rows of multi-row sequences (prefill, verify) on the tensor-core attention
-  CK(cudaFuncSetAttribute(k_attn_tc, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)TC_SMEM));
+  tc_tok = env_int("GL_TC_TOK", 16);
+  if (tc_tok != 4 && tc_tok != 8 && tc_tok != 16) tc_tok = 16;
+  CK(cudaFuncSetAttribute(k_attn_tc<4>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)TC_SMEM));
+  CK(cudaFuncSetAttribute(k_attn_tc<8>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)TC_SMEM));
+  CK(cudaFuncSetAttribute(k_attn_tc<16>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)TC_SMEM));
   gemm_init(64 << 20);
   gemv_init(256 << 20);
   {  // config: the architecture this build implements, checked field by field
@@ -636,7 +647,7 @@ void GlModel::init(const std::string& dir_) {
   logits = dalloc<float>((size_t)max_logits * VPAD);
   d_argmax = dalloc<int>(max_logits);
   h_argmax.resize(max_logits);
-  const size_t tab = 3 * T + 3 * (size_t)max_slots + 2 + 4 * T + max_logits + 64 + (size_t)max_slots * max_pages;
+  const size_t tab = 3 * T + 3 * (size_t)max_slots + 2 + 6 * T + max_logits + 64 + (size_t)max_slots * max_pages;
   d_tab = dalloc<int>(tab);
   CK(cudaMallocHost(&h_tab, tab * 4));
   CK(cudaDeviceSynchronize());
@@ -687,7 +698,7 @@ void GlModel::set_step(const StepHost& h) {
   NLR = (int)h.logit_rows.size();
   if (T > max_rows || T == 0) DIE("glimmer: step rows %d (max %d)", T, max_rows);
   if (NLR > max_logits) DIE("glimmer: logit rows %d > %d", NLR, max_logits);
-  std::vector<int> t1, t8, thr(S);
+  std::vector<int> t1, t8, t16, thr(S);
   any_long = false;
   for (int s = 0; s < S; s++) {
     const int r0 = h.seq_row0[s], n = h.seq_row0[s + 1] - r0;
@@ -696,13 +707,17 @@ void GlModel::set_step(const StepHost& h) {
     const bool spec = h.seq_spec[s] != 0;
     slot_len[h.seq_slot[s]] = h.seq_ctx0[s] + (spec ? 0 : n);  // a verify block commits nothing until its verdict
     if (n == 1) { t1.push_back(r0); t1.push_back(1); }
-    else if (att_tc) for (int i = 0; i < n; i += TC_TOK) { t8.push_back(r0 + i); t8.push_back(std::min(TC_TOK, n - i)); }
+    else if (att_tc) {  // sliding layers keep 4-token tiles (their key range starts per tile: same bits as before);
+                        // global layers (keys from 0) take tc_tok-token tiles, which change no arithmetic
+      for (int i = 0; i < n; i += TC_TOK) { t8.push_back(r0 + i); t8.push_back(std::min(TC_TOK, n - i)); }
+      for (int i = 0; i < n; i += tc_tok) { t16.push_back(r0 + i); t16.push_back(std::min(tc_tok, n - i)); }
+    }
     else for (int i = 0; i < n; i += 8) { t8.push_back(r0 + i); t8.push_back(std::min(8, n - i)); }
     const bool lng = n > RING_DIRECT;
     thr[s] = lng ? h.seq_ctx0[s] : INT_MAX;
     any_long |= lng;
   }
-  n_t1 = (int)t1.size() / 2; n_t8 = (int)t8.size() / 2;
+  n_t1 = (int)t1.size() / 2; n_t8 = (int)t8.size() / 2; n_t16 = (int)t16.size() / 2;
   {  // split-K for the one-row tiles (decode): chunks of GL_SPLIT keys (256), at most SPLIT_MAX splits, for steps of at
      // most GL_SPLIT_ROWS one-row tiles; global layers split their whole context, sliding layers their window
     static const int sk = env_int("GL_SPLIT", 256), maxrows = env_int("GL_SPLIT_ROWS", 32);
@@ -720,6 +735,7 @@ void GlModel::set_step(const StepHost& h) {
   const int o_tok = put(h.tokens.data(), T), o_rseq = put(h.row_seq.data(), T), o_rpos = put(h.row_pos.data(), T);
   const int o_slot = put(h.seq_slot.data(), S), o_row0 = put(h.seq_row0.data(), S + 1), o_thr = put(thr.data(), S);
   const int o_l = put(h.logit_rows.data(), NLR), o_t1 = put(t1.data(), (int)t1.size()), o_t8 = put(t8.data(), (int)t8.size());
+  const int o_t16 = put(t16.data(), (int)t16.size());
   const int o_bt = (int)(p - h_tab);
   for (int s = 0; s < S; s++) {
     const int np = cdiv(h.seq_ctx0[s] + h.seq_row0[s + 1] - h.seq_row0[s], KPAGE);
@@ -728,7 +744,7 @@ void GlModel::set_step(const StepHost& h) {
   p += (size_t)S * max_pages;
   CK(cudaMemcpyAsync(d_tab, h_tab, (size_t)(p - h_tab) * 4, cudaMemcpyHostToDevice, st));
   d_tok = d_tab + o_tok; d_rseq = d_tab + o_rseq; d_rpos = d_tab + o_rpos; d_sslot = d_tab + o_slot;
-  d_srow0 = d_tab + o_row0; d_thr = d_tab + o_thr; d_lrows = d_tab + o_l; d_tiles1 = d_tab + o_t1; d_tiles8 = d_tab + o_t8;
+  d_srow0 = d_tab + o_row0; d_thr = d_tab + o_thr; d_lrows = d_tab + o_l; d_tiles1 = d_tab + o_t1; d_tiles8 = d_tab + o_t8; d_tiles16 = d_tab + o_t16;
   d_bt = d_tab + o_bt;
   n_img = 0;
   for (const EmbRun& e : h.emb) n_img += e.n;
@@ -773,7 +789,14 @@ void GlModel::layer(int l) {
                                                          y.global ? split_chunk : split_chunk_s);
     k_attn_comb<<<dim3(n_t1, H), DH, 0, st>>>(apart, ns, d_tiles1, G, ob);
   } else if (n_t1) k_attn<1><<<dim3(n_t1, HKV), 1 * GQ * 4, 0, st>>>(qf, G, kc[l], vc[l], km, window, d_tiles1, d_rpos, d_rseq, d_sslot, ob);
-  if (n_t8 && att_tc) k_attn_tc<<<dim3(n_t8, HKV), 128, TC_SMEM, st>>>(qf, G, kc[l], vc[l], km, window, d_tiles8, d_rpos, d_rseq, d_sslot, ob);
+  if (n_t8 && att_tc) {
+    if (window || tc_tok == 4)
+      k_attn_tc<4><<<dim3(n_t8, HKV), 128, TC_SMEM, st>>>(qf, G, kc[l], vc[l], km, window, d_tiles8, d_rpos, d_rseq, d_sslot, ob);
+    else if (tc_tok == 16)
+      k_attn_tc<16><<<dim3(n_t16, HKV), 512, TC_SMEM, st>>>(qf, G, kc[l], vc[l], km, window, d_tiles16, d_rpos, d_rseq, d_sslot, ob);
+    else
+      k_attn_tc<8><<<dim3(n_t16, HKV), 256, TC_SMEM, st>>>(qf, G, kc[l], vc[l], km, window, d_tiles16, d_rpos, d_rseq, d_sslot, ob);
+  }
   else if (n_t8) k_attn<8><<<dim3(n_t8, HKV), 8 * GQ * 4, 0, st>>>(qf, G, kc[l], vc[l], km, window, d_tiles8, d_rpos, d_rseq, d_sslot, ob);
   if (!y.global && any_long) {
     k_ring_store<<<T, 128, 0, st>>>(kc[l], km, d_rseq, d_rpos, d_sslot);
