@@ -5,7 +5,9 @@
 # same vLLM image, uid handling and run/log layout as every Spark model (stop: ./stop.sh). Lane glimspark, 20 Dec 2026.
 #   SNAP        the checkpoint folder (default ~/models/glimmer15/meta-NVFP4-10be8b0, else the HF cache snapshot)
 #   MAX_SEQS    concurrent requests (16); MAX_CTX tokens per request (131072); KV_GB global-layer K/V pool (24);
-#               SNAPSHOTS prefix-cache snapshot slots (32); PREFILL_CHUNK rows per step (2048)
+#               SNAPSHOTS prefix-cache snapshot slots (32); PREFILL_CHUNK rows per step (2048); PREFILL_BUSY prefill rows per
+#               step while others decode (2048, the scheduler's default is 1024: with drafted replies that end in one verify
+#               step, 16 agents' cached follow-up turns, ~1.1-2k rows, must start in one step, not over two or three)
 #   spec=1      Meta's DFlash2 assistant (meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant; DRAFT_DIR=<folder>, default
 #               ~/models/glimmer15/meta-NVFP4-assistant-29586ef, else the HF cache); without it, plain decode
 #   VISION      1 (default when the checkpoint has its vision tower) / 0; the tower runs in torch in the front end
@@ -17,7 +19,7 @@ if [ -z "${SNAP:-}" ]; then
 fi
 [ -f "$SNAP/config.json" ] && grep -q '"muse_glimmer' "$SNAP/config.json" || { echo "glimmer: no Muse Glimmer checkpoint at SNAP=$SNAP"; exit 1; }
 export MAX_SEQS=${MAX_SEQS:-16} MAX_CTX=${MAX_CTX:-131072} KV_GB=${KV_GB:-24} SNAPSHOTS=${SNAPSHOTS:-32}
-export PREFILL_CHUNK=${PREFILL_CHUNK:-2048}
+export PREFILL_CHUNK=${PREFILL_CHUNK:-2048} PREFILL_BUSY=${PREFILL_BUSY:-2048}
 DRAFT=-
 if [ "$SPEC" = 1 ]; then
   DRAFT=${DRAFT_DIR:-$HOME/models/glimmer15/meta-NVFP4-assistant-29586ef}

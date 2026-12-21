@@ -73,6 +73,12 @@ bf16 activations with bf16 KV.
   decode speed) when memory is short.
 - `GL_FP4_PREFILL=2` (opt-in, `fast` class) runs prefill GEMMs on FP4 activations: about 2x faster prefill at 4k, not
   the default.
+- **Prefill beside decode:** `PREFILL_BUSY` (2048 for Glimmer, 1024 for the other models) caps the prefill rows a step
+  takes while other requests decode. At 2048, sixteen agents' cached follow-up turns start in one step.
+- **Known issue:** the front end never takes decode snapshots for Glimmer. Its start-up probe misreads the template, so a
+  follow-up turn re-prefills the previous reply instead of resuming after it. Replies are unchanged; only the follow-up's
+  time to first token grows with the previous reply's length. The Mac front end has the same probe. A fix is planned
+  for the next release.
 
 **Qwen3.8-27B from Qwen's block-FP8 release** (instead of the NVFP4 checkpoint): convert once (~6 min, 27.1 GiB),
 which needs both `Qwen/Qwen3.8-27B-FP8` and `unsloth/Qwen3.8-27B-NVFP4` at revision 16b6615 in the HF cache:
