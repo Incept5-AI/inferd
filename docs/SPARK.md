@@ -69,8 +69,9 @@ bf16 activations with bf16 KV.
   target's own sampling noise), and the drafts are verified as a token tree (`GL_TREE`, 31 nodes; the step's verify rows,
   `GL_TREE_BUDGET` 32, are shared out between the running requests). `GL_TREE=0` verifies a chain instead.
 - **Decode GEMM:** steps of up to 127 rows run on a GEMM that returns the same bits as the generic NVFP4 kernel, reading a
-  tiled copy of the weights. The copy costs about 15.7 GB of device memory, about 50 agents at 16k (with the vision tower
-  loaded and 8 GiB left free: ~206 seats with it, ~259 without). `GL_TILED=0` drops it (and about 7% of decode speed)
+  tiled copy of the weights. The copy costs about 15.7 GB of device memory, about 40 agents at 16k (measured with the
+  vision tower loaded and 8 GiB left free: 156 seats at `MAX_SEQS=156 KV_GB=36` with it, 196 at `MAX_SEQS=196 KV_GB=45`
+  without). `GL_TILED=0` drops it (and about 7% of decode speed)
   when memory is short. The longest single context (the model's 1,048,576 tokens, 14 GB of K/V) fits either way.
 - `GL_FP4_PREFILL=2` (opt-in, `fast` class) runs prefill GEMMs on FP4 activations: about 2x faster prefill at 4k, not
   the default.
