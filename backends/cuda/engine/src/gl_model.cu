@@ -133,7 +133,8 @@ __global__ void k_tap(const float* X, bf16* taps, int j) {
 // q / k / v of a row: grid (T, H + 2 HKV), 128 threads (one per dim). q: scaleless RMS norm x QK_SCALE, RoPE on sliding
 // layers -> Q f32 [T][H][DH]; k: norm, RoPE -> cache (bf16); v -> cache (bf16).
 __global__ void __launch_bounds__(128) k_qkv(const bf16* G, const int* rpos, const int* rseq, const int* sslot, float* Q,
-                                             uint8_t* kc, uint8_t* vc, glk::KvMap km, int rope) {
+                                             uint8_t* kc, uint8_t* vc, glk::KvMap km, int rope, const int* tidx = nullptr,
+                                             uint8_t* tk = nullptr, uint8_t* tv = nullptr) {
   __shared__ float red[32], xs[DH];
   const int t = blockIdx.x, j = blockIdx.y, d = threadIdx.x;
   const int sq = rseq[t], pos = rpos[t];
@@ -159,6 +160,10 @@ __global__ void __launch_bounds__(128) k_qkv(const bf16* G, const int* rpos, con
     return;
   }
   const int kh = isk ? j - H : j - H - HKV;
+  if (tidx && tidx[t] >= 0) {  // a tree row: the tree scratch, by step row (k_tree_commit moves the accepted ones)
+    ((bf16*)(isk ? tk : tv))[((size_t)t * HKV + kh) * DH + d] = f2b(x);
+    return;
+  }
   const size_t at = (kvrow(km, sq, sslot[sq], pos) * HKV + kh) * DH + d;
   ((bf16*)(isk ? kc : vc))[at] = f2b(x);
 }
@@ -416,6 +421,184 @@ __global__ void __launch_bounds__(TOK * 32) k_attn_tc(const float* Q, const bf16
   }
 }
 
+// ------------------------------------------------------------------ token-tree verify (lane glim081s, 21 Dec 2026)
+// A verify tree's rows (root = the committed bonus token at position P, a node at depth d at P + d) write their K / V to
+// the tree scratch (tk / tv: [max_rows][KVC] per layer, indexed by step row) instead of the cache, so siblings at the same
+// position never collide; after the verdict, commit() copies the accepted path into the cache (k_tree_commit).
+// Attention (k_attn_tree): one warp per node (its 16 q heads as the 16 MMA rows), TOK nodes a block, as k_attn_tc; the
+// context keys [lo, P - 1] come from the cache, split across gridDim.z (FA2 partials, base-2 m), and the last split also
+// takes the tree keys (the sequence's tree rows, <= 64, one TC_KT tile) under the node's ancestor mask. Partials go to
+// tpart[tree row index][head][split][DH + 2] and k_attn_comb_t combines them with the gate. tiles: [first row, rows,
+// root row] triples. Same arithmetic class as k_attn_tc (bf16 Q K^T and P V on the tensor cores, fp32 accumulation).
+template <int TOK>
+__global__ void __launch_bounds__(TOK * 32) k_attn_tree(const float* Q, const uint8_t* kc, const uint8_t* vc,
+                                                   const uint8_t* tk, const uint8_t* tv, glk::KvMap km, int window,
+                                                   const int* tiles, const int* rpos, const int* rseq, const int* sslot,
+                                                   const int* srow0, const unsigned long long* anc, const int* tidx,
+                                                   float* tpart, int chunk) {
+  extern __shared__ __align__(16) unsigned char tsm[];
+  bf16* Qs = (bf16*)tsm;
+  const int tile = blockIdx.x, kh = blockIdx.y, z = blockIdx.z, nz = gridDim.z;
+  const int r0 = tiles[3 * tile], nr = tiles[3 * tile + 1], root = tiles[3 * tile + 2];
+  const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31, g = lane >> 2, t4 = lane & 3;
+  const int sq = rseq[r0], slot = sslot[sq];
+  const int ntree = srow0[sq + 1] - root;  // the sequence's tree rows
+  const bool live = w < nr;
+  const int row = r0 + (live ? w : nr - 1), p = rpos[row], proot = rpos[root];
+  const unsigned long long am = anc[row];
+  // context keys of this split: [lo, hi] within [lo0, proot - 1]
+  const int lo0 = window ? max(0, proot - (window - 1)) : 0, hi0 = proot - 1;  // the root's window is the widest
+  int lo = lo0 + z * chunk, hi = min(hi0, lo + chunk - 1);
+  const int mylo = window ? max(0, p - (window - 1)) : 0;
+  const bool tree_here = z == nz - 1;
+  const float qs = 1.4426950408889634f * rsqrtf((float)DH);
+  uint32_t qa[8][4];
+  for (int grp = 0; grp < TOK / 4; grp++) {
+    for (int i = tid; i < TC_TOK * 16 * DH; i += TOK * 32) {
+      const int rr = i / DH, d = i % DH, ww = grp * 4 + rr / 16, j = rr % 16;
+      const int rw = r0 + min(ww, nr - 1);
+      Qs[rr * TC_LD + d] = f2b(Q[((size_t)rw * H + kh * GQ + j) * DH + d] * qs);
+    }
+    __syncthreads();
+    if ((w >> 2) == grp) {
+      const uint32_t base = (uint32_t)__cvta_generic_to_shared(Qs + ((w & 3) * 16 + (lane & 15)) * TC_LD + (lane >> 4) * 8);
+#pragma unroll
+      for (int kk = 0; kk < 8; kk++) ldsm4(base + kk * 32, qa[kk][0], qa[kk][1], qa[kk][2], qa[kk][3]);
+    }
+    __syncthreads();
+  }
+  float o[16][4];
+#pragma unroll
+  for (int j = 0; j < 16; j++) o[j][0] = o[j][1] = o[j][2] = o[j][3] = 0.f;
+  float m0 = -INFINITY, m1 = -INFINITY, l0 = 0.f, l1 = 0.f;
+  // tiles of this block: context tiles k0 = lo, lo + 64, ... <= hi, then (last split) one tree tile (k0 = -1)
+  const int nctx = hi >= lo ? (hi - lo) / TC_KT + 1 : 0, ntile = nctx + (tree_here ? 1 : 0);
+  auto fetch = [&](int t, int b) {
+    bf16* kb = (bf16*)tsm + (size_t)b * 2 * TC_KT * TC_LD;
+    const bool tr = t >= nctx;
+    const int k0 = lo + t * TC_KT;
+    for (int c = tid; c < TC_KT * (DH / 8) * 2; c += TOK * 32) {
+      const int which = c / (TC_KT * DH / 8), cc = c % (TC_KT * DH / 8), kk = cc / (DH / 8), ch = cc % (DH / 8);
+      const uint8_t* src;
+      if (tr) src = (which ? tv : tk) + (((size_t)(root + min(kk, ntree - 1)) * HKV + kh) * DH + ch * 8) * 2;
+      else src = (which ? vc : kc) + ((kvrow(km, sq, slot, min(k0 + kk, hi)) * HKV + kh) * DH + ch * 8) * 2;
+      cpa16(kb + (which ? TC_KT * TC_LD : 0) + kk * TC_LD + ch * 8, src);
+    }
+  };
+  if (ntile) fetch(0, 0);
+  cpa_commit();
+  int buf = 0;
+  for (int t = 0; t < ntile; t++, buf ^= 1) {
+    __syncthreads();
+    if (t + 1 < ntile) fetch(t + 1, buf ^ 1);
+    cpa_commit();
+    cpa_wait1();
+    __syncthreads();
+    const bf16* Ks = (const bf16*)tsm + (size_t)buf * 2 * TC_KT * TC_LD;
+    const bf16* Vs = Ks + TC_KT * TC_LD;
+    const bool tr = t >= nctx;
+    const int k0 = lo + t * TC_KT;
+    if (!tr && k0 + TC_KT - 1 < mylo) continue;
+    float s[8][4];
+#pragma unroll
+    for (int nt = 0; nt < 8; nt++) s[nt][0] = s[nt][1] = s[nt][2] = s[nt][3] = 0.f;
+#pragma unroll
+    for (int np = 0; np < 4; np++) {
+      const uint32_t kb = (uint32_t)__cvta_generic_to_shared(Ks + (np * 16 + (lane & 7) + ((lane >> 4) << 3)) * TC_LD + ((lane >> 3) & 1) * 8);
+#pragma unroll
+      for (int kk = 0; kk < 8; kk++) {
+        uint32_t b0, b1, b2, b3;
+        ldsm4(kb + kk * 32, b0, b1, b2, b3);
+        mma16816(s[2 * np], qa[kk][0], qa[kk][1], qa[kk][2], qa[kk][3], b0, b1);
+        mma16816(s[2 * np + 1], qa[kk][0], qa[kk][1], qa[kk][2], qa[kk][3], b2, b3);
+      }
+    }
+    float mx0 = m0, mx1 = m1;
+#pragma unroll
+    for (int nt = 0; nt < 8; nt++)
+#pragma unroll
+      for (int e = 0; e < 4; e++) {
+        const int kk = nt * 8 + 2 * t4 + (e & 1);
+        const bool ok = tr ? (kk < ntree && ((am >> kk) & 1ull)) : (k0 + kk <= hi && k0 + kk >= mylo);
+        s[nt][e] = ok ? s[nt][e] : -INFINITY;
+        if (e < 2) mx0 = fmaxf(mx0, s[nt][e]); else mx1 = fmaxf(mx1, s[nt][e]);
+      }
+#pragma unroll
+    for (int o2 = 1; o2 <= 2; o2 <<= 1) {
+      mx0 = fmaxf(mx0, __shfl_xor_sync(~0u, mx0, o2));
+      mx1 = fmaxf(mx1, __shfl_xor_sync(~0u, mx1, o2));
+    }
+    const float u0 = mx0 == -INFINITY ? 0.f : mx0, u1 = mx1 == -INFINITY ? 0.f : mx1;
+    const float c0 = exp2f(m0 - u0), c1 = exp2f(m1 - u1);
+    float sum0 = 0.f, sum1 = 0.f;
+#pragma unroll
+    for (int nt = 0; nt < 8; nt++) {
+      s[nt][0] = exp2f(s[nt][0] - u0); s[nt][1] = exp2f(s[nt][1] - u0);
+      s[nt][2] = exp2f(s[nt][2] - u1); s[nt][3] = exp2f(s[nt][3] - u1);
+      sum0 += s[nt][0] + s[nt][1]; sum1 += s[nt][2] + s[nt][3];
+    }
+    l0 = l0 * c0 + sum0; l1 = l1 * c1 + sum1;
+    m0 = mx0; m1 = mx1;
+#pragma unroll
+    for (int j = 0; j < 16; j++) { o[j][0] *= c0; o[j][1] *= c0; o[j][2] *= c1; o[j][3] *= c1; }
+#pragma unroll
+    for (int kp = 0; kp < 4; kp++) {
+      const uint32_t a0 = pk(s[2 * kp][0], s[2 * kp][1]), a1 = pk(s[2 * kp][2], s[2 * kp][3]);
+      const uint32_t a2 = pk(s[2 * kp + 1][0], s[2 * kp + 1][1]), a3 = pk(s[2 * kp + 1][2], s[2 * kp + 1][3]);
+      const uint32_t vb = (uint32_t)__cvta_generic_to_shared(Vs + (kp * 16 + (lane & 7) + ((lane >> 3) & 1) * 8) * TC_LD + (lane >> 4) * 8);
+#pragma unroll
+      for (int dp = 0; dp < 8; dp++) {
+        uint32_t b0, b1, b2, b3;
+        ldsm4t(vb + dp * 32, b0, b1, b2, b3);
+        mma16816(o[2 * dp], a0, a1, a2, a3, b0, b1);
+        mma16816(o[2 * dp + 1], a0, a1, a2, a3, b2, b3);
+      }
+    }
+  }
+  if (!live) return;
+#pragma unroll
+  for (int o2 = 1; o2 <= 2; o2 <<= 1) { l0 += __shfl_xor_sync(~0u, l0, o2); l1 += __shfl_xor_sync(~0u, l1, o2); }
+  const int ti = tidx[row], h0 = kh * GQ + g, h1 = h0 + 8;
+  float* p0 = tpart + (((size_t)ti * H + h0) * nz + z) * (DH + 2);
+  float* p1 = tpart + (((size_t)ti * H + h1) * nz + z) * (DH + 2);
+#pragma unroll
+  for (int j = 0; j < 16; j++) {
+    const int d = j * 8 + 2 * t4;
+    p0[d] = o[j][0]; p0[d + 1] = o[j][1]; p1[d] = o[j][2]; p1[d + 1] = o[j][3];
+  }
+  if (t4 == 0) { p0[DH] = m0; p0[DH + 1] = l0; p1[DH] = m1; p1[DH + 1] = l1; }
+}
+
+// tree partials -> gated output: grid (tree rows, H), DH threads; rows: the tree rows' step rows in tree-index order
+__global__ void __launch_bounds__(DH) k_attn_comb_t(const float* part, int nsplit, const int* rows, const bf16* G, bf16* ob) {
+  const int ti = blockIdx.x, h = blockIdx.y, d = threadIdx.x, row = rows[ti];
+  const float* pp = part + ((size_t)ti * H + h) * nsplit * (DH + 2);
+  float M = -INFINITY;
+  for (int z = 0; z < nsplit; z++) M = fmaxf(M, pp[z * (DH + 2) + DH]);
+  float L = 0.f, a = 0.f;
+  for (int z = 0; z < nsplit; z++) {
+    const float m = pp[z * (DH + 2) + DH];
+    if (m == -INFINITY) continue;
+    const float c = exp2f(m - M);
+    L += pp[z * (DH + 2) + DH + 1] * c;
+    a += pp[z * (DH + 2) + d] * c;
+  }
+  const float gt = b2f(G[(size_t)row * NQKV + QC + 2 * KVC + h * DH + d]);
+  ob[(size_t)row * QC + h * DH + d] = f2b(a / L * (1.f / (1.f + __expf(-gt))));
+}
+
+// the accepted path's K / V rows from the tree scratch into the caches: grid (rows, NL), 64 threads (32 x 16 B each of K, V)
+struct TreeLayers { uint8_t* kc[NL]; uint8_t* vc[NL]; uint8_t* tk[NL]; uint8_t* tv[NL]; };
+__global__ void __launch_bounds__(64) k_tree_commit(TreeLayers tl, const int* crow, const int* bt, int mp, int cap,
+                                                    const int* rpos, const int* rseq, const int* sslot) {
+  const int i = blockIdx.x, l = blockIdx.y, c = threadIdx.x & 31, wv = threadIdx.x >> 5;
+  const int row = crow[i], pos = rpos[row], sq = rseq[row];
+  const size_t dst = is_global(l) ? (size_t)bt[(size_t)sq * mp + pos / KPAGE] * KPAGE + pos % KPAGE
+                                  : (size_t)sslot[sq] * cap + pos % cap;
+  const uint4* src = (const uint4*)((wv ? tl.tv[l] : tl.tk[l]) + (size_t)row * KVC * 2);
+  ((uint4*)((wv ? tl.vc[l] : tl.kc[l]) + dst * KVC * 2))[c] = src[c];
+}
+
 // ------------------------------------------------------------------ FP4 prefill (glimspark item 2; GL_FP4_PREFILL, opt-in)
 // Prefill steps (>= GL_FP4_MIN rows) run the layer linears as NVFP4 W4A4 on the CUTLASS block-scaled GEMM (gemm_fp4):
 // activations quantised per 16-block (e4m3 scales) under a global scale gin, either per call from the input's amax
@@ -572,6 +755,7 @@ void GlModel::init(const std::string& dir_) {
   CK(cudaFuncSetAttribute(k_attn_tc<4>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)TC_SMEM));
   CK(cudaFuncSetAttribute(k_attn_tc<8>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)TC_SMEM));
   CK(cudaFuncSetAttribute(k_attn_tc<16>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)TC_SMEM));
+  CK(cudaFuncSetAttribute(k_attn_tree<TREE_TOK>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)TC_SMEM));
   gemm_init(64 << 20);
   gemv_init(256 << 20);
   {  // config: the architecture this build implements, checked field by field
@@ -705,6 +889,15 @@ void GlModel::init(const std::string& dir_) {
     else { sidx[l] = ns; kc[l] = ringk + ns * ring_app; vc[l] = ringv + ns * ring_app; ns++; }
   }
   slot_len.assign(max_slots + n_snap, 0);
+  // token trees: per layer K / V scratch by step row, the partials of the tree rows, the ancestor masks
+  max_tree = std::min(max_rows, std::max(1, env_int("GL_TREE_ROWS", 256)));
+  tk.assign(NL, nullptr); tv.assign(NL, nullptr);
+  for (int l = 0; l < NL; l++) { tk[l] = dalloc<uint8_t>((size_t)max_rows * KVC * 2); tv[l] = dalloc<uint8_t>((size_t)max_rows * KVC * 2); }
+  tpart = dalloc<float>((size_t)max_tree * H * TSPLIT_MAX * (DH + 2));
+  d_anc = dalloc<unsigned long long>(max_rows);
+  CK(cudaMallocHost(&h_anc, (size_t)max_rows * 8));
+  d_crow = dalloc<int>(max_rows);
+  CK(cudaMallocHost(&h_crow, (size_t)max_rows * 4));
   // scratch
   const size_t T = max_rows;
   X = dalloc<float>(T * D); qf = dalloc<float>(T * QC);
@@ -715,7 +908,7 @@ void GlModel::init(const std::string& dir_) {
   logits = dalloc<float>((size_t)max_logits * VPAD);
   d_argmax = dalloc<int>(max_logits);
   h_argmax.resize(max_logits);
-  const size_t tab = 3 * T + 3 * (size_t)max_slots + 2 + 6 * T + max_logits + 64 + (size_t)max_slots * max_pages;
+  const size_t tab = 3 * T + 3 * (size_t)max_slots + 2 + 6 * T + max_logits + 64 + (size_t)max_slots * max_pages + 5 * T;
   d_tab = dalloc<int>(tab);
   CK(cudaMallocHost(&h_tab, tab * 4));
   CK(cudaDeviceSynchronize());
@@ -766,7 +959,8 @@ void GlModel::set_step(const StepHost& h) {
   NLR = (int)h.logit_rows.size();
   if (T > max_rows || T == 0) DIE("glimmer: step rows %d (max %d)", T, max_rows);
   if (NLR > max_logits) DIE("glimmer: logit rows %d > %d", NLR, max_logits);
-  std::vector<int> t1, t8, t16, thr(S);
+  std::vector<int> t1, t8, t16, thr(S), tt, tl, tix(T, -1);
+  int tmaxk = 0;
   any_long = false;
   for (int s = 0; s < S; s++) {
     const int r0 = h.seq_row0[s], n = h.seq_row0[s + 1] - r0;
@@ -774,6 +968,14 @@ void GlModel::set_step(const StepHost& h) {
     if (h.seq_ctx0[s] + n > max_ctx) DIE("glimmer: context %d > max_ctx %d", h.seq_ctx0[s] + n, max_ctx);
     const bool spec = h.seq_spec[s] != 0;
     slot_len[h.seq_slot[s]] = h.seq_ctx0[s] + (spec ? 0 : n);  // a verify block commits nothing until its verdict
+    if (s < (int)h.seq_tree.size() && h.seq_tree[s]) {  // a verify tree (k_attn_tree)
+      if (n > 64) DIE("glimmer: a verify tree of %d rows (max 64)", n);
+      for (int i = 0; i < n; i += TREE_TOK) { tt.push_back(r0 + i); tt.push_back(std::min(TREE_TOK, n - i)); tt.push_back(r0); }
+      for (int i = 0; i < n; i++) { tix[r0 + i] = (int)tl.size(); tl.push_back(r0 + i); h_anc[r0 + i] = h.row_anc[r0 + i]; }
+      tmaxk = std::max(tmaxk, h.seq_ctx0[s]);
+      thr[s] = INT_MAX;
+      continue;
+    }
     if (n == 1) { t1.push_back(r0); t1.push_back(1); }
     else if (att_tc) {  // sliding layers keep 4-token tiles (their key range starts per tile: same bits as before);
                         // global layers (keys from 0) take tc_tok-token tiles, which change no arithmetic
@@ -786,6 +988,19 @@ void GlModel::set_step(const StepHost& h) {
     any_long |= lng;
   }
   n_t1 = (int)t1.size() / 2; n_t8 = (int)t8.size() / 2; n_t16 = (int)t16.size() / 2;
+  n_tt = (int)tt.size() / 3; n_tl = (int)tl.size();
+  if (n_tl > max_tree) DIE("glimmer: %d tree rows in a step (max %d, GL_TREE_ROWS)", n_tl, max_tree);
+  if (n_tt) {  // context splits: about 2 waves of blocks over both KV heads; chunks of whole 64-key tiles
+    static const int want = env_int("GL_TREE_CTAS", 96);
+    auto plan = [&](int range, int& nz, int& ch) {
+      nz = std::max(1, std::min(TSPLIT_MAX, cdiv(want, n_tt * HKV)));
+      nz = std::max(1, std::min(nz, cdiv(std::max(range, 1), 256)));
+      ch = cdiv(cdiv(std::max(range, 1), nz), TC_KT) * TC_KT;
+      nz = cdiv(std::max(range, 1), ch);
+    };
+    plan(tmaxk, nz_tg, ch_tg);
+    plan(std::min(tmaxk, WIN), nz_ts, ch_ts);
+  }
   {  // split-K for the one-row tiles (decode): chunks of GL_SPLIT keys (256), at most SPLIT_MAX splits, for steps of at
      // most GL_SPLIT_ROWS one-row tiles; global layers split their whole context, sliding layers their window
     static const int sk = env_int("GL_SPLIT", 256), maxrows = env_int("GL_SPLIT_ROWS", 32);
@@ -804,6 +1019,7 @@ void GlModel::set_step(const StepHost& h) {
   const int o_slot = put(h.seq_slot.data(), S), o_row0 = put(h.seq_row0.data(), S + 1), o_thr = put(thr.data(), S);
   const int o_l = put(h.logit_rows.data(), NLR), o_t1 = put(t1.data(), (int)t1.size()), o_t8 = put(t8.data(), (int)t8.size());
   const int o_t16 = put(t16.data(), (int)t16.size());
+  const int o_tt = put(tt.data(), (int)tt.size()), o_tl = put(tl.data(), n_tl), o_tix = put(tix.data(), n_tl ? T : 0);
   const int o_bt = (int)(p - h_tab);
   for (int s = 0; s < S; s++) {
     const int np = cdiv(h.seq_ctx0[s] + h.seq_row0[s + 1] - h.seq_row0[s], KPAGE);
@@ -814,6 +1030,8 @@ void GlModel::set_step(const StepHost& h) {
   d_tok = d_tab + o_tok; d_rseq = d_tab + o_rseq; d_rpos = d_tab + o_rpos; d_sslot = d_tab + o_slot;
   d_srow0 = d_tab + o_row0; d_thr = d_tab + o_thr; d_lrows = d_tab + o_l; d_tiles1 = d_tab + o_t1; d_tiles8 = d_tab + o_t8; d_tiles16 = d_tab + o_t16;
   d_bt = d_tab + o_bt;
+  d_tt = d_tab + o_tt; d_tl = d_tab + o_tl; d_tix = n_tl ? d_tab + o_tix : nullptr;
+  if (n_tl) CK(cudaMemcpyAsync(d_anc, h_anc, (size_t)T * 8, cudaMemcpyHostToDevice, st));
   n_img = 0;
   for (const EmbRun& e : h.emb) n_img += e.n;
   if (n_img) {
@@ -884,7 +1102,14 @@ void GlModel::layer(int l) {
   const glk::KvMap km = kvmap(y.global);
   if (l == 0) k_cnorm<<<T, 256, 0, st>>>(X, y.n_in, xn, EPS);  // later layers: the previous k_sandwich wrote xn
   lin(xn, y.qkvg, G, T);
-  k_qkv<<<dim3(T, H + 2 * HKV), DH, 0, st>>>(G, d_rpos, d_rseq, d_sslot, qf, kc[l], vc[l], km, y.global ? 0 : 1);
+  k_qkv<<<dim3(T, H + 2 * HKV), DH, 0, st>>>(G, d_rpos, d_rseq, d_sslot, qf, kc[l], vc[l], km, y.global ? 0 : 1, d_tix,
+                                             tk[l], tv[l]);
+  if (n_tt) {
+    const int nz = y.global ? nz_tg : nz_ts, ch = y.global ? ch_tg : ch_ts;
+    k_attn_tree<TREE_TOK><<<dim3(n_tt, HKV, nz), TREE_TOK * 32, TC_SMEM, st>>>(qf, kc[l], vc[l], tk[l], tv[l], km, y.global ? 0 : WIN,
+        d_tt, d_rpos, d_rseq, d_sslot, d_srow0, d_anc, d_tix, tpart, ch);
+    k_attn_comb_t<<<dim3(n_tl, H), DH, 0, st>>>(tpart, nz, d_tl, G, ob);
+  }
   const int window = y.global ? 0 : WIN;
   const int ns = y.global ? ns_glob : ns_slide;
   if (n_t1 && ns > 1) {
@@ -915,6 +1140,18 @@ void GlModel::layer(int l) {
   if (spec_on)
     for (int j = 0; j < NTAP; j++)
       if (TAP_LAYERS[j] == l) k_tap<<<T, 256, 0, st>>>(X, taps, j);
+}
+
+// the accepted rows of this step's verify trees (step rows: a tree's root, then the accepted nodes in path order) into
+// the caches; call after forward() and before anything else touches the caches (stream-ordered)
+void GlModel::commit(const int* rows, int n) {
+  if (n <= 0) return;
+  TreeLayers tlay;
+  for (int l = 0; l < NL; l++) tlay.kc[l] = kc[l], tlay.vc[l] = vc[l], tlay.tk[l] = tk[l], tlay.tv[l] = tv[l];
+  memcpy(h_crow, rows, (size_t)n * 4);
+  CK(cudaMemcpyAsync(d_crow, h_crow, (size_t)n * 4, cudaMemcpyHostToDevice, st));
+  k_tree_commit<<<dim3(n, NL), 64, 0, st>>>(tlay, d_crow, d_bt, max_pages, ring_cap, d_rpos, d_rseq, d_sslot);
+  CK(cudaStreamSynchronize(st));  // h_crow is reused by the next call
 }
 
 int GlModel::forward(const StepHost& h) {

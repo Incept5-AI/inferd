@@ -19,10 +19,20 @@ struct StepHost {
   std::vector<int> seq_pend;  // DeepSeek DS_CONE: 1 = the model state must be complete after this chunk (prompt end,
                               // a snapshot point, decode rows); 0 = the chunk may skip the decoder half
   std::vector<int> logit_rows;  // rows whose logits are wanted (in output order)
+#ifdef GL
+  // Muse Glimmer token trees (lane glim081s): seq_tree[s] = 1 when sequence s's rows are a verify tree (root = its first
+  // row, the committed bonus token); row_anc[row] = the rows of that sequence the row attends to inside the tree
+  // (bit j = row seq_row0[s] + j: its ancestors and itself). Tree rows' positions are ctx0 + depth (set by the caller).
+  std::vector<int> seq_tree;
+  std::vector<unsigned long long> row_anc;
+#endif
   void clear() {
     tokens.clear(); row_seq.clear(); row_pos.clear(); emb.clear(); rope3.clear(); rope3s.clear();
     seq_slot.clear(); seq_row0.clear(); seq_ctx0.clear(); seq_spec.clear(); seq_npend.clear(); seq_pend.clear();
     logit_rows.clear();
+#ifdef GL
+    seq_tree.clear(); row_anc.clear();
+#endif
   }
   // append a sequence chunk: tokens at positions ctx0.. ; want_logits: 0 none, 1 last row, 2 all rows
   // spec: these rows are a verify block (state left pending); npend: accepted rows of this slot's last verify to fold

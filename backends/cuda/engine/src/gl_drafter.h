@@ -38,18 +38,29 @@ struct GlDF2 {
   int *d_rows = nullptr, *d_pos = nullptr, *d_slot = nullptr, *d_cand = nullptr, *d_draft = nullptr, *d_tok = nullptr,
       *d_bpos = nullptr, *d_bslot = nullptr, *d_lrows = nullptr, *d_spos = nullptr, *d_sslot = nullptr;
   float* d_unary = nullptr;
+  DraftSamp* d_samp = nullptr;
   int* h_stage = nullptr;
   void load(const std::string& dir, GlModel& target, int max_seqs, int max_ctx_rows, int slots);
   void copy_slot(int src, int dst);
   void append_context(const int* rows, const int* pos, const int* slot, int n);
-  void propose(const int* anchor, const int* pos, const int* slot, int B, int* out);  // out: B x (BLK - 1)
+  void propose(const int* anchor, const int* pos, const int* slot, int B, int* out, const DraftSamp* samp = nullptr,
+               const int* nmax = nullptr, int* tout = nullptr);  // out: B x (BLK - 1); tree mode (nmax, tout): B x [1 + 2 TMAXN]
+  static constexpr int TMAXN = 64;
+  int tree_children = 4;
+  float tree_tau = 1.f, tree_tau_s = 1.6f;
+  int *d_nmax = nullptr, *d_tree = nullptr;
 };
 
 struct Drafter {
   int block = GlDF2::BLK, max_ctx = 2048;
   std::vector<int> nd;
   std::vector<DraftSamp> samp;
-  bool q_on = false;  // greedy proposals only (a sampled request verifies them as deterministic drafts)
+  bool q_on = false;     // no q tables: SPEC_Q's min(1, p / q) verify is not used
+  bool coupled = true;   // GL_COUPLED (default 1): sampled requests get coupled Gumbel drafts, verified by plain sampling
+  // token trees (GL_TREE nodes besides the root, 0 = chains): per decoder i of the last draft(): tcount[i] nodes (node 0 =
+  // the root, the bonus token), ttok / tpar [i][TMAXN] tokens and parent nodes
+  int tree_nodes = 0, tree_rows = 64, tree_min = 7;
+  std::vector<int> tcount, ttok, tpar;
   int* d_qid = nullptr;
   float* d_qp = nullptr;
   long n_rounds = 0, n_drafted = 0, n_accepted = 0;

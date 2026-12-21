@@ -356,8 +356,27 @@ class Scheduler {
 #endif
     // ---- build the step
     hs.clear();
+#ifdef GL
+    const bool gtree = dr && dr->tree_nodes > 0 && (int)dr->tcount.size() == S;
+#endif
     for (int i = 0; i < S; i++) {
       Req* r = dec[i];
+#ifdef GL
+      if (gtree && dr->tcount[i] > 1) {  // a verify tree: node 0 = the bonus token at pos, node n at pos + depth(n)
+        const int c = dr->tcount[i], *tk = &dr->ttok[(size_t)i * GlDF2::TMAXN], *tp = &dr->tpar[(size_t)i * GlDF2::TMAXN];
+        const int r0 = (int)hs.tokens.size();
+        hs.add(r->slot, r->pos, tk, c, 2, 1, r->npend);
+        hs.seq_tree.resize(i + 1, 0);
+        hs.seq_tree[i] = 1;
+        hs.row_anc.resize(hs.tokens.size(), 0ull);
+        for (int n = 0; n < c; n++) {
+          const int pn = tp[n];
+          hs.row_anc[r0 + n] = (pn >= 0 ? hs.row_anc[r0 + pn] : 0ull) | (1ull << n);  // parents precede children
+          hs.row_pos[r0 + n] = pn >= 0 ? hs.row_pos[r0 + pn] + 1 : r->pos;
+        }
+        continue;
+      }
+#endif
       if (dr) {
         int nd = ndr(i);
         const int* dp = dptr(i);
@@ -453,7 +472,48 @@ class Scheduler {
     // ---- decode results
     crow.clear(), cpos.clear(), cslot.clear();
     int li = 0;  // logit row cursor (decode rows come first, in order)
+#ifdef GL
+    // verify trees: walk the target's outputs from the root (each node's output is its child's token when that child is
+    // accepted), commit the accepted rows' K / V from the tree scratch, then deliver (a finished request frees its slot)
+    std::vector<int> tcommit;
+    std::vector<std::vector<int>> touts(S);
     for (int i = 0; i < S; i++) {
+      if (!(gtree && dr->tcount[i] > 1)) continue;
+      Req* r = dec[i];
+      const int row0 = hs.seq_row0[i], c = dr->tcount[i];
+      const int *tk = &dr->ttok[(size_t)i * GlDF2::TMAXN], *tp = &dr->tpar[(size_t)i * GlDF2::TMAXN];
+      const int* a = argm.data() + (hs.seq_row0[i] - hs.seq_row0[0]);  // decode rows' logits are the step's first rows
+      int cur = 0, n = 0;
+      std::vector<int>& out = touts[i];
+      tcommit.push_back(row0);
+      crow.push_back(row0), cpos.push_back(r->pos), cslot.push_back(r->slot);
+      while (true) {
+        const int t = a[cur];
+        out.push_back(t);
+        int nx = -1;
+        for (int k = cur + 1; k < c; k++)
+          if (tp[k] == cur && tk[k] == t) { nx = k; break; }
+        if (nx < 0) break;
+        cur = nx, n++;
+        tcommit.push_back(row0 + cur);
+        crow.push_back(row0 + cur), cpos.push_back(r->pos + n), cslot.push_back(r->slot);
+      }
+      r->npend = n + 1;
+    }
+    if (!tcommit.empty()) m.commit(tcommit.data(), (int)tcommit.size());
+#endif
+    for (int i = 0; i < S; i++) {
+#ifdef GL
+      if (gtree && dr->tcount[i] > 1) {
+        Req* r = dec[i];
+        const int n = (int)touts[i].size() - 1;
+        li += dr->tcount[i];
+        r->pos += n + 1;
+        seq_cycles++;
+        deliver(r, touts[i]);
+        continue;
+      }
+#endif
       Req* r = dec[i];
       int row0 = hs.seq_row0[i];
       std::vector<int> out;
@@ -597,8 +657,33 @@ class Scheduler {
         const bool q = false;
         const int q0 = 0;
 #endif
+#ifdef GL
+        if (dr->tree_nodes > 0 && (int)dr->tcount.size() == (int)dec.size() && dr->tcount[i] > 1) {
+          // a verify tree: every node row samples plainly (coupled drafts); penalties count the node's path as generated
+          const int c = dr->tcount[i], *tk = &dr->ttok[(size_t)i * GlDF2::TMAXN], *tp = &dr->tpar[(size_t)i * GlDF2::TMAXN];
+          if (r->sampled()) {
+            std::vector<int> path;
+            for (int n = 0; n < c; n++) {
+              path.clear();
+              for (int k = n; k > 0; k = tp[k]) path.push_back(tk[k]);
+              std::reverse(path.begin(), path.end());
+              const int d = (int)path.size();
+              add(r, li + n, -1, r->pos + d + 1, G + d, path.data(), d, -1);
+            }
+          }
+          li += c;
+          continue;
+        }
+        // coupled Gumbel drafts (gl_drafter.h): the verify rows sample plainly (no draft, no accept coin), so each row's
+        // token is the target's own sample; the accept loop keeps the drafts that equal it
+        const bool cpl = dr->coupled && i < (int)dr->samp.size() && dr->samp[i].temp >= 1e-5f;
+        if (r->sampled())
+          for (int j = 0; j <= nd; j++)
+            add(r, li + j, j < nd && !cpl ? dp[j] : -1, r->pos + j + 1, G + j, dp, j, q && j < nd ? q0 + j : -1);
+#else
         if (r->sampled())
           for (int j = 0; j <= nd; j++) add(r, li + j, j < nd ? dp[j] : -1, r->pos + j + 1, G + j, dp, j, q && j < nd ? q0 + j : -1);
+#endif
         li += nd + 1;
       } else {
         if (r->sampled()) add(r, li, -1, r->pos + 1, G, nullptr, 0);

@@ -30,7 +30,7 @@ constexpr int QC = H * DH, KVC = HKV * DH;          // 4096, 256
 constexpr int NQKV = QC + 2 * KVC + QC;             // [q | k | v | gate] = 8704
 constexpr int KPAGE = 256, NGLOB = 13, NSLIDE = NL - NGLOB, SNAP_RING = 2048, RING_DIRECT = 64;
 constexpr float EPS = 1e-5f, PEPS = 1e-8f, QK_SCALE = 3.87f, CAP = 20.f, THETA = 500000.f;
-inline bool is_global(int l) { return (l + 1) % 4 == 0; }
+__host__ __device__ inline bool is_global(int l) { return (l + 1) % 4 == 0; }
 // the drafter's context taps (Meta's assistant: target_layer_ids), the residual after these layers
 constexpr int NTAP = 5;
 constexpr int TAP_LAYERS[NTAP] = {1, 13, 25, 37, 49};
@@ -89,6 +89,8 @@ class GlModel {
   void copy_slot(int src, int dst);  // the ring window of the source's committed length (async on st)
   void copy_page(int src, int dst);  // one global K/V page, all global layers
   int forward(const StepHost& h);    // returns logit rows; logits / argmax filled for them (synchronous)
+  void commit(const int* rows, int n);  // a verify tree's accepted rows (step rows) into the caches (lane glim081s)
+  int max_tree = 0;                     // tree rows a step may carry (GL_TREE_ROWS, 256)
 
  private:
   void init(const std::string& dir);
@@ -110,6 +112,13 @@ class GlModel {
   static constexpr int SPLIT_MAX = 64;
   int ns_glob = 1, ns_slide = 1, split_chunk = 256, split_chunk_s = 256;
   float* apart = nullptr;
+  // token trees (k_attn_tree): scratch K / V by step row per layer, partials, ancestor masks, tiles and row lists
+  static constexpr int TREE_TOK = 16, TSPLIT_MAX = 16;
+  std::vector<uint8_t*> tk, tv;
+  float* tpart = nullptr;
+  unsigned long long *d_anc = nullptr, *h_anc = nullptr;
+  int *d_tt = nullptr, *d_tl = nullptr, *d_tix = nullptr, *d_crow = nullptr, *h_crow = nullptr;
+  int n_tt = 0, n_tl = 0, nz_tg = 1, ch_tg = 64, nz_ts = 1, ch_ts = 64;
   uint16_t* h_img = nullptr;
   bf16* d_img = nullptr;
   int *h_imgrow = nullptr, *d_imgrow = nullptr;

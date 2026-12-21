@@ -10,6 +10,7 @@
 #include "gemv.h"
 #include "json.h"
 #include "safetensors.h"
+#include "sampler_dev.cuh"
 
 namespace gdf {
 using C = GlDF2;
@@ -245,8 +246,16 @@ __global__ void __launch_bounds__(1024) k_top16(const bf16* lg, int ld, int V, i
 }
 // greedy walk of the candidate selector, one block of 256 (= rank) per sequence:
 // score[c] = unary[l][c] + sum_r pred[prev][r] * hp[l][r] * succ[cand[l][c]][r]
+// Coupled drafts (GL_COUPLED, lane glim081s, 21 Dec 2026): for a sampled request (sp[s].temp > 0) step l picks the
+// candidate maximising (z_c - z_max) / T + G(c, P) over the candidates the request's top_k / top_p keep (processed among
+// the 16 as smp::q_sample does), where z_c = CAP tanh(out_mult score_c / CAP) puts the selector score on the target's
+// logit scale and G(c, P) is the SAME Philox Gumbel number (stream 0, predicted position P = pos + 1 + l) the target's
+// sampler adds to token c when it samples position P. The verify row then samples plainly (no accept coin: the
+// scheduler passes no draft to the sampler), so every committed token is exactly the target's own Gumbel-max sample, as
+// in plain decode with the same seed; a draft is accepted when the target's sample equals it. Greedy requests: as before.
 __global__ void __launch_bounds__(256) k_select(const int* cand, const float* unary, const bf16* hp, const bf16* pred,
-                                                const bf16* succ, const int* anchor, int steps, int* draft) {
+                                                const bf16* succ, const int* anchor, int steps, int* draft,
+                                                const DraftSamp* sp, float out_mult) {
   constexpr int K = 16, RK = 256;
   __shared__ float ph[RK], sc[K];
   const int s = blockIdx.x, r = threadIdx.x, warp = r >> 5, lane = r & 31;
@@ -266,14 +275,198 @@ __global__ void __launch_bounds__(256) k_select(const int* cand, const float* un
     __syncthreads();
     if (r == 0) {
       int best = 0;
-      for (int c = 1; c < K; c++)
-        if (sc[c] > sc[best]) best = c;
+      if (sp && sp[s].temp >= 1e-5f) {
+        const DraftSamp P = sp[s];
+        float z[K], e[K];
+        int ord[K];
+        float zm = -INFINITY;
+        for (int c = 0; c < K; c++) z[c] = gl::CAP * tanhf(out_mult * sc[c] / gl::CAP), zm = fmaxf(zm, z[c]), ord[c] = c;
+        const float invT = 1.f / P.temp;
+        for (int c = 0; c < K; c++) e[c] = expf((z[c] - zm) * invT);
+        for (int a = 1; a < K; a++) {  // indices by e, descending
+          const int v = ord[a];
+          int b = a;
+          while (b > 0 && e[ord[b - 1]] < e[v]) ord[b] = ord[b - 1], b--;
+          ord[b] = v;
+        }
+        int keep = K;
+        if (P.top_k > 0 && P.top_k < keep) {
+          keep = P.top_k;
+          while (keep < K && e[ord[keep]] == e[ord[keep - 1]]) keep++;
+        }
+        if (P.top_p < 1.f) {
+          float tot = 0.f, acc = 0.f;
+          for (int j = 0; j < keep; j++) tot += e[ord[j]];
+          int j = 0;
+          for (; j < keep; j++) {
+            acc += e[ord[j]];
+            if (acc >= P.top_p * tot) break;
+          }
+          if (j < keep) {
+            int k2 = j + 1;
+            while (k2 < keep && e[ord[k2]] == e[ord[j]]) k2++;
+            keep = k2;
+          }
+        }
+        const uint32_t ppos = P.pos + 1u + (uint32_t)l;
+        float bs = -INFINITY;
+        best = ord[0];
+        for (int j = 0; j < keep; j++) {
+          const int c = ord[j];
+          const uint4 rr = smp::philox(P.k0, P.k1, make_uint4((uint32_t)cd[c], ppos, 0u, 0u));
+          const float v = (z[c] - zm) * invT + smp::gumbel(rr.x);
+          if (v > bs) bs = v, best = c;
+        }
+      } else {
+        for (int c = 1; c < K; c++)
+          if (sc[c] > sc[best]) best = c;
+      }
       draft[row] = cd[best];
       sc[0] = __int_as_float(best);
     }
     __syncthreads();
     prev_tok = cd[__float_as_int(sc[0])];
     __syncthreads();
+  }
+}
+// Token trees (lane glim081s, 21 Dec 2026): a best-first tree of up to nmax[s] nodes over the block's per-depth top-16
+// candidates, one block of 256 per sequence. Expanding a node (token t at depth l - 1, the root = the anchor) scores the
+// 16 candidates of depth l with the selector (unary + pred[t] . hp[l] . succ[c], as k_select), maps them to the target's
+// logit scale (z = CAP tanh(out_mult score / CAP)) and, for a sampled request, processes them as its sampler does
+// (temperature, top_k, top_p among the 16) and adds the coupled Gumbel noise of position pos + 1 + l (stream 0, the
+// target's own); greedy requests use z unperturbed. A child's chance is the softmax of those values / tau over the kept
+// candidates, its score the parent's plus log chance; the best `children` children of each expanded node enter the
+// frontier, and the frontier's best entry becomes the next node, until nmax nodes or depth BLK - 1. Out: per sequence
+// [count][tokens 64][parents 64] (node 0 = the root; parents index nodes). The target verifies every node.
+constexpr int TMAX = 64, FMAX = 512;
+__global__ void __launch_bounds__(256) k_tree(const int* cand, const float* unary, const bf16* hp, const bf16* pred,
+                                              const bf16* succ, const int* anchor, int steps, const DraftSamp* sp,
+                                              float out_mult, const int* nmax, int children, float tau, float tau_s,
+                                              int* out) {
+  constexpr int K = 16, RK = 256;
+  __shared__ float ph[RK], sc[K], gn[15][K], f_sc[FMAX], ncum[TMAX];
+  __shared__ int f_par[FMAX], f_tok[FMAX], f_dep[FMAX], f_n, cnt, cur, ntok[TMAX], ndep[TMAX], npar[TMAX];
+  __shared__ float red_v[8];
+  __shared__ int red_i[8];
+  const int s = blockIdx.x, r = threadIdx.x, warp = r >> 5, lane = r & 31;
+  const bool smp_on = sp && sp[s].temp >= 1e-5f;
+  DraftSamp P;
+  if (sp) P = sp[s];
+  const int N = min(nmax[s], TMAX - 1);
+  if (smp_on)
+    for (int i = r; i < steps * K; i += 256) {
+      const int l = i / K, c = i % K;
+      const uint4 rr = smp::philox(P.k0, P.k1, make_uint4((uint32_t)cand[(s * steps + l) * K + c], P.pos + 1u + (uint32_t)l, 0u, 0u));
+      gn[l][c] = smp::gumbel(rr.x);
+    }
+  if (r == 0) { f_n = 0; cnt = 1; cur = 0; ntok[0] = anchor[s]; ndep[0] = 0; npar[0] = -1; ncum[0] = 0.f; }
+  __syncthreads();
+  const float tt = smp_on ? tau_s : tau;
+  while (true) {
+    const int node = cur, l = ndep[node];  // expand: the node's children sit at depth l + 1 = block row l
+    if (l < steps) {
+      const int row = s * steps + l;
+      const int* cd = cand + row * K;
+      ph[r] = bf(pred[(size_t)ntok[node] * RK + r]) * bf(hp[(size_t)row * RK + r]);
+      __syncthreads();
+      for (int c = warp; c < K; c += 8) {
+        const bf16* sv = succ + (size_t)cd[c] * RK;
+        float a = 0;
+        for (int i = lane; i < RK; i += 32) a += ph[i] * bf(sv[i]);
+        for (int o = 16; o; o >>= 1) a += __shfl_xor_sync(~0u, a, o);
+        if (lane == 0) sc[c] = unary[row * K + c] + a;
+      }
+      __syncthreads();
+      if (r == 0) {
+        float z[K], e[K], vv[K];
+        int ord[K];
+        float zm = -INFINITY;
+        for (int c = 0; c < K; c++) z[c] = gl::CAP * tanhf(out_mult * sc[c] / gl::CAP), zm = fmaxf(zm, z[c]), ord[c] = c;
+        const float invT = smp_on ? 1.f / P.temp : 1.f;
+        for (int c = 0; c < K; c++) e[c] = expf((z[c] - zm) * invT);
+        for (int a = 1; a < K; a++) {
+          const int v = ord[a];
+          int b = a;
+          while (b > 0 && e[ord[b - 1]] < e[v]) ord[b] = ord[b - 1], b--;
+          ord[b] = v;
+        }
+        int keep = K;
+        if (smp_on && P.top_k > 0 && P.top_k < keep) {
+          keep = P.top_k;
+          while (keep < K && e[ord[keep]] == e[ord[keep - 1]]) keep++;
+        }
+        if (smp_on && P.top_p < 1.f) {
+          float tot = 0.f, acc = 0.f;
+          for (int j = 0; j < keep; j++) tot += e[ord[j]];
+          int j = 0;
+          for (; j < keep; j++) {
+            acc += e[ord[j]];
+            if (acc >= P.top_p * tot) break;
+          }
+          if (j < keep) {
+            int k2 = j + 1;
+            while (k2 < keep && e[ord[k2]] == e[ord[j]]) k2++;
+            keep = k2;
+          }
+        }
+        for (int c = 0; c < K; c++) vv[c] = -INFINITY;
+        float vm = -INFINITY;
+        for (int j = 0; j < keep; j++) {
+          const int c = ord[j];
+          vv[c] = (z[c] - zm) * invT + (smp_on ? gn[l][c] : 0.f);
+          vm = fmaxf(vm, vv[c]);
+        }
+        float se = 0.f;
+        for (int c = 0; c < K; c++) se += vv[c] > -INFINITY ? expf((vv[c] - vm) / tt) : 0.f;
+        const float lse = logf(se), base = ncum[node];
+        bool used[K];
+        for (int c = 0; c < K; c++) used[c] = false;
+        for (int k = 0; k < children && f_n < FMAX; k++) {  // the best `children` kept candidates, by value
+          int b = -1;
+          for (int c = 0; c < K; c++)
+            if (!used[c] && vv[c] > -INFINITY && (b < 0 || vv[c] > vv[b])) b = c;
+          if (b < 0) break;
+          used[b] = true;
+          f_sc[f_n] = base + (vv[b] - vm) / tt - lse;
+          f_par[f_n] = node; f_tok[f_n] = cd[b]; f_dep[f_n] = l + 1;
+          f_n++;
+        }
+      }
+      __syncthreads();
+    }
+    if (cnt > N) break;
+    // pop the frontier's best entry (ties: the earliest pushed)
+    float bv = -INFINITY;
+    int bi = -1;
+    for (int i = r; i < f_n; i += 256)
+      if (f_sc[i] > bv) bv = f_sc[i], bi = i;
+    for (int o = 16; o; o >>= 1) {
+      const float ov = __shfl_xor_sync(~0u, bv, o);
+      const int oi = __shfl_xor_sync(~0u, bi, o);
+      if (oi >= 0 && (bi < 0 || ov > bv || (ov == bv && oi < bi))) bv = ov, bi = oi;
+    }
+    if (lane == 0) red_v[warp] = bv, red_i[warp] = bi;
+    __syncthreads();
+    if (r == 0) {
+      float b = -INFINITY;
+      int ix = -1;
+      for (int w2 = 0; w2 < 8; w2++)
+        if (red_i[w2] >= 0 && (ix < 0 || red_v[w2] > b || (red_v[w2] == b && red_i[w2] < ix))) b = red_v[w2], ix = red_i[w2];
+      if (ix < 0 || b == -INFINITY) cur = -1;
+      else {
+        const int k = cnt++;
+        ntok[k] = f_tok[ix]; ndep[k] = f_dep[ix]; npar[k] = f_par[ix]; ncum[k] = b;
+        f_sc[ix] = -INFINITY;
+        cur = k;
+      }
+    }
+    __syncthreads();
+    if (cur < 0) break;
+  }
+  if (r == 0) {
+    int* o = out + (size_t)s * (1 + 2 * TMAX);
+    o[0] = cnt;
+    for (int k = 0; k < cnt; k++) o[1 + k] = ntok[k], o[1 + TMAX + k] = npar[k];
   }
 }
 }  // namespace gdf
@@ -383,7 +576,7 @@ void GlDF2::load(const std::string& dir, GlModel& target, int max_seqs, int max_
   hn = dalloc<bf16>(M * D); lg = dalloc<bf16>(M * gl::VOC); hp = dalloc<bf16>(M * RANK);
   d_rows = dalloc<int>(3 * (size_t)max_ctx); d_pos = d_rows + max_ctx; d_slot = d_pos + max_ctx;
   d_tok = dalloc<int>(B); d_bpos = dalloc<int>(R); d_bslot = dalloc<int>(R); d_lrows = dalloc<int>(M);
-  d_spos = dalloc<int>(B); d_sslot = dalloc<int>(B);
+  d_spos = dalloc<int>(B); d_sslot = dalloc<int>(B); d_samp = dalloc<DraftSamp>(B); d_nmax = dalloc<int>(B); d_tree = dalloc<int>(B * (1 + 2 * TMAX));
   d_cand = dalloc<int>(M * TOPK); d_unary = dalloc<float>(M * TOPK); d_draft = dalloc<int>(M);
   CK(cudaMallocHost(&h_stage, sizeof(int) * (2 * R + M + 3 * B)));
   CK(cudaDeviceSynchronize());
@@ -417,8 +610,11 @@ void GlDF2::append_context(const int* rows, const int* pos, const int* slot, int
   CK(cudaStreamSynchronize(st));  // the host arrays are the caller's
 }
 
-void GlDF2::propose(const int* anchor, const int* pos, const int* slot, int B, int* out) {
+void GlDF2::propose(const int* anchor, const int* pos, const int* slot, int B, int* out, const DraftSamp* samp,
+                    const int* nmax, int* tout) {
   if (B <= 0) return;
+  if (nmax) CK(cudaMemcpyAsync(d_nmax, nmax, sizeof(int) * B, cudaMemcpyHostToDevice, st));
+  if (samp) CK(cudaMemcpyAsync(d_samp, samp, sizeof(DraftSamp) * B, cudaMemcpyHostToDevice, st));
   if (B > max_b) DIE("glimmer drafter: %d sequences > %d", B, max_b);
   const int R = B * BLK, steps = BLK - 1, M = B * steps;
   int *bp = h_stage, *bs = bp + R, *lr = bs + R, *an = lr + M, *sp = an + B, *ss = sp + B;
@@ -462,8 +658,15 @@ void GlDF2::propose(const int* anchor, const int* pos, const int* slot, int B, i
   exact_fp4(hn, head, lg, nullptr, M, st);
   k_top16<<<M, 1024, 0, st>>>(lg, gl::VOC, gl::VOC, d_cand, d_unary);
   gemm_bf16(hn, hproj, hp, M, RANK, D, st);
-  k_select<<<B, 256, 0, st>>>(d_cand, d_unary, hp, pred_cb, succ_cb, d_tok, steps, d_draft);
-  CK(cudaMemcpyAsync(out, d_draft, (size_t)M * 4, cudaMemcpyDeviceToHost, st));
+  if (tout) {
+    k_tree<<<B, 256, 0, st>>>(d_cand, d_unary, hp, pred_cb, succ_cb, d_tok, steps, samp ? d_samp : nullptr, tgt->out_mult,
+                              d_nmax, tree_children, tree_tau, tree_tau_s, d_tree);
+    CK(cudaMemcpyAsync(tout, d_tree, sizeof(int) * B * (1 + 2 * TMAX), cudaMemcpyDeviceToHost, st));
+  } else {
+    k_select<<<B, 256, 0, st>>>(d_cand, d_unary, hp, pred_cb, succ_cb, d_tok, steps, d_draft, samp ? d_samp : nullptr,
+                                tgt->out_mult);
+    CK(cudaMemcpyAsync(out, d_draft, (size_t)M * 4, cudaMemcpyDeviceToHost, st));
+  }
   CK(cudaStreamSynchronize(st));
 }
 
@@ -473,14 +676,26 @@ void Drafter::load(const std::string& dir, GlModel& target, int max_seqs, int ma
   if (block != GlDF2::BLK) DIE("glimmer drafter: DRAFT_BLOCK must be %d (the assistant's block)", GlDF2::BLK);
   fixed_k = std::max(1, std::min(env_int("DRAFT_K", GlDF2::BLK - 1), GlDF2::BLK - 1));
   max_seqs_draft = env_int("DRAFT_SEQS", 64);
+  coupled = env_int("GL_COUPLED", 1) != 0;
+  tree_nodes = std::min(GlDF2::TMAXN - 1, env_int("GL_TREE", 0));   // nodes besides the root (0: chains)
+  tree_rows = std::min(env_int("GL_TREE_BUDGET", 64), max_seqs * GlDF2::BLK);  // verify rows a step's trees share (the
+                                                                                // server sizes logits for BLK a sequence)
+  tree_min = std::max(1, env_int("GL_TREE_MIN", 7));
+  df2.tree_children = std::max(1, env_int("GL_TREE_CHILDREN", 4));
+  df2.tree_tau = env_int("GL_TREE_TAU", 100) / 100.f;
+  df2.tree_tau_s = env_int("GL_TREE_TAU_S", 160) / 100.f;
   target.enable_spec();
   df2.load(dir, target, max_seqs, max_ctx_rows, target.max_slots + target.n_snap);
   ctl.assign(target.max_slots, SlotCtl());
-  fprintf(stderr, "glimmer drafter: block %d, %d drafts a round, none above %d decoding sequences\n", block, fixed_k, max_seqs_draft);
+  fprintf(stderr, "glimmer drafter: block %d, %d drafts a round, none above %d decoding sequences, sampled requests: %s; "
+          "trees: %d nodes (budget %d rows a step, min %d), %d children, tau %.2f / sampled %.2f\n",
+          block, fixed_k, max_seqs_draft, coupled ? "coupled Gumbel drafts" : "greedy drafts", tree_nodes, tree_rows,
+          tree_min, df2.tree_children, df2.tree_tau, df2.tree_tau_s);
 }
 
 void Drafter::draft(const int* slot, const int* pos, const int* bonus, int S, int* out) {
   nd.assign(S, 0);
+  tcount.clear();
   q_on = false;
   for (int i = 0; i < S; i++) {  // the previous round's verdict, from how far the slot advanced
     SlotCtl& c = ctl[slot[i]];
@@ -500,7 +715,31 @@ void Drafter::draft(const int* slot, const int* pos, const int* bonus, int S, in
   const int B = (int)act.size();
   if (!B) return;
   std::vector<int> hd((size_t)B * (GlDF2::BLK - 1));
-  df2.propose(a_anchor.data(), a_pos.data(), a_slot.data(), B, hd.data());
+  // coupled drafts for the sampled requests (the scheduler's samp: one entry per decoder, temp 0 = greedy)
+  std::vector<DraftSamp> as;
+  if (coupled && !samp.empty()) {
+    as.resize(B);
+    bool any = false;
+    for (int j = 0; j < B; j++) as[j] = samp[act[j]], any |= as[j].temp >= 1e-5f;
+    if (!any) as.clear();
+  }
+  if (tree_nodes > 0) {  // token trees: nodes per sequence from the step's verify-row budget
+    const int per = std::max(tree_min, std::min(tree_nodes, tree_rows / B - 1));
+    std::vector<int> nm(B, per), to((size_t)B * (1 + 2 * TMAX));
+    df2.propose(a_anchor.data(), a_pos.data(), a_slot.data(), B, hd.data(), as.empty() ? nullptr : as.data(), nm.data(), to.data());
+    tcount.assign(S, 0);
+    ttok.assign((size_t)S * TMAX, 0);
+    tpar.assign((size_t)S * TMAX, -1);
+    for (int j = 0; j < B; j++) {
+      const int* o = to.data() + (size_t)j * (1 + 2 * TMAX);
+      const int i = act[j], c = std::max(1, std::min(o[0], TMAX));
+      tcount[i] = c;
+      for (int n = 0; n < c; n++) ttok[(size_t)i * TMAX + n] = o[1 + n], tpar[(size_t)i * TMAX + n] = o[1 + TMAX + n];
+      nd[i] = c - 1;
+    }
+    return;
+  }
+  df2.propose(a_anchor.data(), a_pos.data(), a_slot.data(), B, hd.data(), as.empty() ? nullptr : as.data());
   for (int j = 0; j < B; j++)
     for (int s = 0; s < k; s++) out[(size_t)act[j] * (block - 1) + s] = hd[(size_t)j * (GlDF2::BLK - 1) + s];
 }
