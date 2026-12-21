@@ -1,6 +1,7 @@
 // Meta's DFlash2 assistant for Muse Glimmer 1.5: see gl_drafter.h. Kernels from ink_dflash2.cu (drafter.cu's) with
 // Glimmer's dimensions and a block of 16.
 #include "gl_drafter.h"
+#include "skinny.h"
 
 #include <algorithm>
 #include <cstring>
@@ -117,8 +118,11 @@ __global__ void __launch_bounds__(128) k_qk(const bf16* in, int ld, int has_q, c
 }
 // grid (S, HKV kv heads), 4 warps (the kv head's 4 q heads), each warp the BLK block rows; keys
 // [max(0, p0 - (window - 1)), p0 + BLK), non-causal inside the block. q staged in bf16 (shared memory budget).
+// Split-K (lane glim081s): gridDim.z > 1 splits the key range into chunks of `chunk` keys; each block writes its
+// unnormalised partials (acc, m, l) to part[s][qh][r][z][D + 2] and k_attn_comb merges them (8 blocks at B = 1 left
+// 40 of the 48 SMs idle).
 __global__ void __launch_bounds__(128) k_attn(const bf16* qb, const bf16* kr, const bf16* vr, const int* bslot,
-                                              const int* bpos, bf16* out) {
+                                              const int* bpos, bf16* out, float* part = nullptr, int chunk = 0) {
   constexpr int Hq = C::HQ, Hkv = C::HKV, D = C::DH, KT = 32, R = C::BLK, KS = D + 2, window = C::WINDOW, ring = C::RING;
   __shared__ bf16 qs[4][R][D];
   __shared__ bf16 ks[KT][KS], vs[KT][D];
@@ -128,7 +132,12 @@ __global__ void __launch_bounds__(128) k_attn(const bf16* qb, const bf16* kr, co
     const int w = i / (R * D), r = (i / D) % R, d = i % D;
     qs[w][r][d] = __float2bfloat16(bf(qb[((size_t)(s * R + r) * Hq + kvh * 4 + w) * D + d]) * rsqrtf((float)D));
   }
-  const int kbeg = max(0, p0 - (window - 1)), kend = p0 + R;
+  int kbeg = max(0, p0 - (window - 1)), kend = p0 + R;
+  const int kend0 = kend;
+  if (part) {
+    kbeg += blockIdx.z * chunk;
+    kend = min(kend, kbeg + chunk);
+  }
   float m[R], l[R], acc[R][4];
 #pragma unroll
   for (int r = 0; r < R; r++) { m[r] = -INFINITY; l[r] = 0.f; acc[r][0] = acc[r][1] = acc[r][2] = acc[r][3] = 0.f; }
@@ -160,7 +169,7 @@ __global__ void __launch_bounds__(128) k_attn(const bf16* qb, const bf16* kr, co
 #pragma unroll
     for (int r = 0; r < R; r++) {
       const int qpos = p0 + r;
-      const bool ok = kp < kend && kp >= max(0, qpos - (window - 1));
+      const bool ok = kp < kend && kp < kend0 && kp >= max(0, qpos - (window - 1));
       const float v = ok ? sc[r] : -INFINITY;
       float mx = v;
       for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(~0u, mx, o));
@@ -184,6 +193,15 @@ __global__ void __launch_bounds__(128) k_attn(const bf16* qb, const bf16* kr, co
       }
     }
   }
+  if (part) {
+#pragma unroll
+    for (int r = 0; r < R; r++) {
+      float* pp = part + ((((size_t)s * Hq + qh) * R + r) * gridDim.z + blockIdx.z) * (D + 2);
+      pp[lane * 4] = acc[r][0], pp[lane * 4 + 1] = acc[r][1], pp[lane * 4 + 2] = acc[r][2], pp[lane * 4 + 3] = acc[r][3];
+      if (lane == 0) pp[D] = m[r], pp[D + 1] = l[r];
+    }
+    return;
+  }
 #pragma unroll
   for (int r = 0; r < R; r++) {
     const float inv = l[r] > 0.f ? 1.f / l[r] : 0.f;
@@ -194,24 +212,45 @@ __global__ void __launch_bounds__(128) k_attn(const bf16* qb, const bf16* kr, co
     o[3] = __float2bfloat16(acc[r][3] * inv);
   }
 }
+// merge k_attn's split partials: grid (S * HQ * BLK), DH threads
+__global__ void __launch_bounds__(C::DH) k_attn_comb(const float* part, int nz, bf16* out) {
+  constexpr int D = C::DH, Hq = C::HQ, R = C::BLK;
+  const int i = blockIdx.x, d = threadIdx.x, r = i % R, qh = (i / R) % Hq, s = i / (R * Hq);
+  const float* pp = part + (size_t)i * nz * (D + 2);
+  float M = -INFINITY;
+  for (int z = 0; z < nz; z++) M = fmaxf(M, pp[z * (D + 2) + D]);
+  float L = 0.f, a = 0.f;
+  for (int z = 0; z < nz; z++) {
+    const float m = pp[z * (D + 2) + D];
+    if (m == -INFINITY) continue;
+    const float c = expf(m - M);
+    L += pp[z * (D + 2) + D + 1] * c;
+    a += pp[z * (D + 2) + d] * c;
+  }
+  out[((size_t)(s * R + r) * Hq + qh) * D + d] = __float2bfloat16(L > 0.f ? a / L : 0.f);
+}
 __global__ void k_silu(const bf16* GU, bf16* Hh) {  // gu row = [gate (I) | up (I)]
   const int r = blockIdx.y, c = blockIdx.x * blockDim.x + threadIdx.x;
   if (c >= C::I) return;
   const float g = bf(GU[(size_t)r * 2 * C::I + c]), u = bf(GU[(size_t)r * 2 * C::I + C::I + c]);
   Hh[(size_t)r * C::I + c] = __float2bfloat16(rbf(g / (1.f + expf(-g))) * u);
 }
-// top-16 of a bf16 logits row (stride ld, V columns), 1024 threads
-__global__ void __launch_bounds__(1024) k_top16(const bf16* lg, int ld, int V, int* cand, float* val) {
-  constexpr int K = 16;
+// top-KC (<= 64) of a bf16 logits row (stride ld, V columns), 1024 threads. Each thread keeps its best 8 (a sorted
+// register list), then KC rounds take the block's best head. A row whose true top-KC holds more than 8 values of one
+// thread's slice loses the excess; candidates only steer the drafts (the target verifies every token), so that only
+// costs acceptance, never correctness. KC = 16 gives the checkpoint's own selector_top_k. (KC > 16: lane glim081s,
+// after Mia's TensorFold port, which reads 64 candidates a depth so that a sampled request's top_k 20-64 is covered.)
+__global__ void __launch_bounds__(1024) k_topk(const bf16* lg, int ld, int V, int KC, int* cand, float* val) {
+  constexpr int L = 8;
   const bf16* row = lg + (size_t)blockIdx.x * ld;
-  float tv[K];
-  int ti[K];
+  float tv[L];
+  int ti[L];
 #pragma unroll
-  for (int i = 0; i < K; i++) tv[i] = -INFINITY, ti[i] = 0;
+  for (int i = 0; i < L; i++) tv[i] = -INFINITY, ti[i] = 0;
   for (int i = threadIdx.x; i < V; i += 1024) {
     const float v = bf(row[i]);
-    if (v > tv[K - 1]) {
-      int j = K - 1;
+    if (v > tv[L - 1]) {
+      int j = L - 1;
       while (j > 0 && tv[j - 1] < v) { tv[j] = tv[j - 1]; ti[j] = ti[j - 1]; j--; }
       tv[j] = v;
       ti[j] = i;
@@ -220,9 +259,9 @@ __global__ void __launch_bounds__(1024) k_top16(const bf16* lg, int ld, int V, i
   __shared__ float wv[32];
   __shared__ int wi[32], wt[32];
   int head = 0;
-  for (int k = 0; k < K; k++) {
-    float v = head < K ? tv[head] : -INFINITY;
-    int id = head < K ? ti[head] : 0x7fffffff, who = threadIdx.x;
+  for (int k = 0; k < KC; k++) {
+    float v = head < L ? tv[head] : -INFINITY;
+    int id = head < L ? ti[head] : 0x7fffffff, who = threadIdx.x;
     for (int o = 16; o; o >>= 1) {
       const float ov = __shfl_xor_sync(~0u, v, o);
       const int oi = __shfl_xor_sync(~0u, id, o), ow = __shfl_xor_sync(~0u, who, o);
@@ -237,114 +276,148 @@ __global__ void __launch_bounds__(1024) k_top16(const bf16* lg, int ld, int V, i
         const int oi = __shfl_xor_sync(~0u, id, o), ow = __shfl_xor_sync(~0u, who, o);
         if (ov > v || (ov == v && oi < id)) v = ov, id = oi, who = ow;
       }
-      if (threadIdx.x == 0) { cand[blockIdx.x * K + k] = id; val[blockIdx.x * K + k] = v; wt[0] = who; }
+      if (threadIdx.x == 0) {
+        if (id == 0x7fffffff) id = 0, v = -INFINITY;  // fewer than KC finite values: a dead slot
+        cand[blockIdx.x * KC + k] = id; val[blockIdx.x * KC + k] = v; wt[0] = who;
+      }
     }
     __syncthreads();
     if (threadIdx.x == wt[0]) head++;
     __syncthreads();
   }
 }
-// greedy walk of the candidate selector, one block of 256 (= rank) per sequence:
+constexpr int KMAX = 64, RK = 256;
+// selector scores of one depth: sc[c] = unary[c] + sum_r ph[r] succ[cand[c]][r], c < KC (all 8 warps)
+__device__ __forceinline__ void sel_scores(const int* cd, const float* un, const float* ph, const bf16* succ, int KC,
+                                           float* sc) {
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  for (int c = warp; c < KC; c += 8) {
+    const bf16* sv = succ + (size_t)cd[c] * RK;
+    float a = 0;
+    for (int i = lane; i < RK; i += 32) a += ph[i] * bf(sv[i]);
+    for (int o = 16; o; o >>= 1) a += __shfl_xor_sync(~0u, a, o);
+    if (lane == 0) sc[c] = un[c] + a;
+  }
+}
+// One depth's processed values, by warp 0 (lane holds candidates lane and lane + 32): z = the selector score on the
+// coupling's scale (GL_CPL_*), kept as the request's sampler keeps tokens (top_k by rank, ties at the edge kept; top_p over
+// the kept mass, ties kept), v = (z - zmax) / T + noise for kept candidates, -inf otherwise. Greedy: v = z, all kept.
+struct Proc { float v[2]; };
+__device__ __forceinline__ Proc sel_proc(const float* sc, int KC, bool smp_on, const DraftSamp& P, const float* noise,
+                                         float out_mult, float ccap, float* esh) {
+  const int lane = threadIdx.x & 31;
+  float z[2], e[2];
+  float zm = -INFINITY;
+#pragma unroll
+  for (int h = 0; h < 2; h++) {
+    const int c = lane + 32 * h;
+    z[h] = c < KC ? (ccap > 0.f ? ccap * tanhf(out_mult * sc[c] / ccap) : out_mult * sc[c]) : -INFINITY;
+    if (!(sc[c] > -INFINITY) || c >= KC) z[h] = -INFINITY;
+    zm = fmaxf(zm, z[h]);
+  }
+  for (int o = 16; o; o >>= 1) zm = fmaxf(zm, __shfl_xor_sync(~0u, zm, o));
+  Proc R;
+  if (!smp_on) {
+    R.v[0] = z[0], R.v[1] = z[1];
+    return R;
+  }
+  const float invT = 1.f / P.temp;
+#pragma unroll
+  for (int h = 0; h < 2; h++) e[h] = z[h] > -INFINITY ? expf((z[h] - zm) * invT) : 0.f, esh[lane + 32 * h] = e[h];
+  __syncwarp();
+  bool keep[2];
+#pragma unroll
+  for (int h = 0; h < 2; h++) {
+    int gt = 0;
+    for (int c = 0; c < KC; c++) gt += esh[c] > e[h];
+    keep[h] = e[h] > 0.f && (P.top_k <= 0 || gt < P.top_k);
+  }
+  if (P.top_p < 1.f) {
+    float tot = 0.f;
+#pragma unroll
+    for (int h = 0; h < 2; h++) tot += keep[h] ? e[h] : 0.f;
+    for (int o = 16; o; o >>= 1) tot += __shfl_xor_sync(~0u, tot, o);
+    __syncwarp();
+#pragma unroll
+    for (int h = 0; h < 2; h++) esh[64 + lane + 32 * h] = keep[h] ? e[h] : 0.f;
+    __syncwarp();
+#pragma unroll
+    for (int h = 0; h < 2; h++) {
+      float above = 0.f;  // kept mass strictly above this candidate
+      for (int c = 0; c < KC; c++) above += esh[64 + c] > e[h] ? esh[64 + c] : 0.f;
+      keep[h] = keep[h] && above < P.top_p * tot;
+    }
+  }
+#pragma unroll
+  for (int h = 0; h < 2; h++) R.v[h] = keep[h] ? (z[h] - zm) * invT + noise[lane + 32 * h] : -INFINITY;
+  __syncwarp();
+  return R;
+}
+// greedy / coupled walk of the candidate selector, one block of 256 (= rank) per sequence:
 // score[c] = unary[l][c] + sum_r pred[prev][r] * hp[l][r] * succ[cand[l][c]][r]
 // Coupled drafts (GL_COUPLED, lane glim081s, 21 Dec 2026): for a sampled request (sp[s].temp > 0) step l picks the
-// candidate maximising (z_c - z_max) / T + G(c, P) over the candidates the request's top_k / top_p keep (processed among
-// the 16 as smp::q_sample does), where z_c = CAP tanh(out_mult score_c / CAP) puts the selector score on the target's
-// logit scale and G(c, P) is the SAME Philox Gumbel number (stream 0, predicted position P = pos + 1 + l) the target's
-// sampler adds to token c when it samples position P. The verify row then samples plainly (no accept coin: the
-// scheduler passes no draft to the sampler), so every committed token is exactly the target's own Gumbel-max sample, as
-// in plain decode with the same seed; a draft is accepted when the target's sample equals it. Greedy requests: as before.
+// candidate maximising (z_c - z_max) / T + G(c, P) over the candidates the request's top_k / top_p keep, where z_c is
+// the selector score on the coupling's scale and G(c, P) the SAME Philox Gumbel number (stream 0, predicted position
+// P = pos + 1 + l) the target's sampler adds to token c when it samples position P. The verify row then samples plainly
+// (the scheduler passes no draft to the sampler), so every committed token is the target's own Gumbel-max sample, as in
+// plain decode with the same seed; a draft is accepted when the target's sample equals it.
 __global__ void __launch_bounds__(256) k_select(const int* cand, const float* unary, const bf16* hp, const bf16* pred,
-                                                const bf16* succ, const int* anchor, int steps, int* draft,
-                                                const DraftSamp* sp, float out_mult) {
-  constexpr int K = 16, RK = 256;
-  __shared__ float ph[RK], sc[K];
+                                                const bf16* succ, const int* anchor, int steps, int KC, int* draft,
+                                                const DraftSamp* sp, float out_mult, float ccap, float nw) {
+  __shared__ float ph[RK], sc[KMAX], nz[KMAX], esh[2 * KMAX];
+  __shared__ int pick;
   const int s = blockIdx.x, r = threadIdx.x, warp = r >> 5, lane = r & 31;
+  const bool smp_on = sp && sp[s].temp >= 1e-5f;
+  DraftSamp P;
+  if (sp) P = sp[s];
   int prev_tok = anchor[s];
   for (int l = 0; l < steps; l++) {
     const int row = s * steps + l;
-    const int* cd = cand + row * K;
+    const int* cd = cand + row * KC;
     ph[r] = bf(pred[(size_t)prev_tok * RK + r]) * bf(hp[(size_t)row * RK + r]);
-    __syncthreads();
-    for (int c = warp; c < K; c += 8) {
-      const bf16* sv = succ + (size_t)cd[c] * RK;
-      float a = 0;
-      for (int i = lane; i < RK; i += 32) a += ph[i] * bf(sv[i]);
-      for (int o = 16; o; o >>= 1) a += __shfl_xor_sync(~0u, a, o);
-      if (lane == 0) sc[c] = unary[row * K + c] + a;
+    if (smp_on && r < KC) {
+      const uint4 rr = smp::philox(P.k0, P.k1, make_uint4((uint32_t)cd[r], P.pos + 1u + (uint32_t)l, 0u, 0u));
+      nz[r] = nw * smp::gumbel(rr.x);
     }
     __syncthreads();
-    if (r == 0) {
-      int best = 0;
-      if (sp && sp[s].temp >= 1e-5f) {
-        const DraftSamp P = sp[s];
-        float z[K], e[K];
-        int ord[K];
-        float zm = -INFINITY;
-        for (int c = 0; c < K; c++) z[c] = gl::CAP * tanhf(out_mult * sc[c] / gl::CAP), zm = fmaxf(zm, z[c]), ord[c] = c;
-        const float invT = 1.f / P.temp;
-        for (int c = 0; c < K; c++) e[c] = expf((z[c] - zm) * invT);
-        for (int a = 1; a < K; a++) {  // indices by e, descending
-          const int v = ord[a];
-          int b = a;
-          while (b > 0 && e[ord[b - 1]] < e[v]) ord[b] = ord[b - 1], b--;
-          ord[b] = v;
-        }
-        int keep = K;
-        if (P.top_k > 0 && P.top_k < keep) {
-          keep = P.top_k;
-          while (keep < K && e[ord[keep]] == e[ord[keep - 1]]) keep++;
-        }
-        if (P.top_p < 1.f) {
-          float tot = 0.f, acc = 0.f;
-          for (int j = 0; j < keep; j++) tot += e[ord[j]];
-          int j = 0;
-          for (; j < keep; j++) {
-            acc += e[ord[j]];
-            if (acc >= P.top_p * tot) break;
-          }
-          if (j < keep) {
-            int k2 = j + 1;
-            while (k2 < keep && e[ord[k2]] == e[ord[j]]) k2++;
-            keep = k2;
-          }
-        }
-        const uint32_t ppos = P.pos + 1u + (uint32_t)l;
-        float bs = -INFINITY;
-        best = ord[0];
-        for (int j = 0; j < keep; j++) {
-          const int c = ord[j];
-          const uint4 rr = smp::philox(P.k0, P.k1, make_uint4((uint32_t)cd[c], ppos, 0u, 0u));
-          const float v = (z[c] - zm) * invT + smp::gumbel(rr.x);
-          if (v > bs) bs = v, best = c;
-        }
-      } else {
-        for (int c = 1; c < K; c++)
-          if (sc[c] > sc[best]) best = c;
+    sel_scores(cd, unary + row * KC, ph, succ, KC, sc);
+    __syncthreads();
+    if (warp == 0) {
+      const Proc R = sel_proc(sc, KC, smp_on, P, nz, out_mult, ccap, esh);
+      float bv = R.v[0];
+      int bi = lane;
+      if (R.v[1] > bv) bv = R.v[1], bi = lane + 32;
+      if (!(bv > -INFINITY)) bi = 1 << 20;
+      for (int o = 16; o; o >>= 1) {
+        const float ov = __shfl_xor_sync(~0u, bv, o);
+        const int oi = __shfl_xor_sync(~0u, bi, o);
+        if (ov > bv || (ov == bv && oi < bi)) bv = ov, bi = oi;
       }
-      draft[row] = cd[best];
-      sc[0] = __int_as_float(best);
+      if (lane == 0) {
+        if (bi >= KC) bi = 0;
+        draft[row] = cd[bi];
+        pick = cd[bi];
+      }
     }
     __syncthreads();
-    prev_tok = cd[__float_as_int(sc[0])];
+    prev_tok = pick;
     __syncthreads();
   }
 }
-// Token trees (lane glim081s, 21 Dec 2026): a best-first tree of up to nmax[s] nodes over the block's per-depth top-16
+// Token trees (lane glim081s, 21 Dec 2026): a best-first tree of up to nmax[s] nodes over the block's per-depth top-KC
 // candidates, one block of 256 per sequence. Expanding a node (token t at depth l - 1, the root = the anchor) scores the
-// 16 candidates of depth l with the selector (unary + pred[t] . hp[l] . succ[c], as k_select), maps them to the target's
-// logit scale (z = CAP tanh(out_mult score / CAP)) and, for a sampled request, processes them as its sampler does
-// (temperature, top_k, top_p among the 16) and adds the coupled Gumbel noise of position pos + 1 + l (stream 0, the
-// target's own); greedy requests use z unperturbed. A child's chance is the softmax of those values / tau over the kept
-// candidates, its score the parent's plus log chance; the best `children` children of each expanded node enter the
-// frontier, and the frontier's best entry becomes the next node, until nmax nodes or depth BLK - 1. Out: per sequence
-// [count][tokens 64][parents 64] (node 0 = the root; parents index nodes). The target verifies every node.
-constexpr int TMAX = 64, FMAX = 512;
+// candidates of depth l with the selector (unary + pred[t] . hp[l] . succ[c], as k_select) and processes them as
+// k_select does (sel_proc: the coupled Gumbel noise of position pos + 1 + l for a sampled request). A child's chance is
+// the softmax of those values / tau over the kept candidates, its score the parent's plus log chance; the best
+// `children` children of each expanded node enter the frontier, and the frontier's best entry becomes the next node,
+// until nmax nodes or depth BLK - 1. Out: per sequence [count][tokens 64][parents 64] (node 0 = the root; parents index
+// nodes). The target verifies every node.
+constexpr int TMAX = 64, FMAX = 1024;
 __global__ void __launch_bounds__(256) k_tree(const int* cand, const float* unary, const bf16* hp, const bf16* pred,
-                                              const bf16* succ, const int* anchor, int steps, const DraftSamp* sp,
-                                              float out_mult, const int* nmax, int children, float tau, float tau_s,
-                                              int* out) {
-  constexpr int K = 16, RK = 256;
-  __shared__ float ph[RK], sc[K], gn[15][K], f_sc[FMAX], ncum[TMAX];
+                                              const bf16* succ, const int* anchor, int steps, int KC, const DraftSamp* sp,
+                                              float out_mult, float ccap, float nw, const int* nmax, int children,
+                                              float tau, float tau_s, int* out) {
+  __shared__ float ph[RK], sc[KMAX], gn[15][KMAX], esh[2 * KMAX], f_sc[FMAX], ncum[TMAX];
   __shared__ int f_par[FMAX], f_tok[FMAX], f_dep[FMAX], f_n, cnt, cur, ntok[TMAX], ndep[TMAX], npar[TMAX];
   __shared__ float red_v[8];
   __shared__ int red_i[8];
@@ -353,12 +426,15 @@ __global__ void __launch_bounds__(256) k_tree(const int* cand, const float* unar
   DraftSamp P;
   if (sp) P = sp[s];
   const int N = min(nmax[s], TMAX - 1);
-  if (smp_on)
-    for (int i = r; i < steps * K; i += 256) {
-      const int l = i / K, c = i % K;
-      const uint4 rr = smp::philox(P.k0, P.k1, make_uint4((uint32_t)cand[(s * steps + l) * K + c], P.pos + 1u + (uint32_t)l, 0u, 0u));
-      gn[l][c] = smp::gumbel(rr.x);
+  for (int i = r; i < steps * KMAX; i += 256) {
+    const int l = i / KMAX, c = i % KMAX;
+    float g = 0.f;
+    if (smp_on && c < KC) {
+      const uint4 rr = smp::philox(P.k0, P.k1, make_uint4((uint32_t)cand[(s * steps + l) * KC + c], P.pos + 1u + (uint32_t)l, 0u, 0u));
+      g = nw * smp::gumbel(rr.x);
     }
+    gn[l][c] = g;
+  }
   if (r == 0) { f_n = 0; cnt = 1; cur = 0; ntok[0] = anchor[s]; ndep[0] = 0; npar[0] = -1; ncum[0] = 0.f; }
   __syncthreads();
   const float tt = smp_on ? tau_s : tau;
@@ -366,71 +442,41 @@ __global__ void __launch_bounds__(256) k_tree(const int* cand, const float* unar
     const int node = cur, l = ndep[node];  // expand: the node's children sit at depth l + 1 = block row l
     if (l < steps) {
       const int row = s * steps + l;
-      const int* cd = cand + row * K;
+      const int* cd = cand + row * KC;
       ph[r] = bf(pred[(size_t)ntok[node] * RK + r]) * bf(hp[(size_t)row * RK + r]);
       __syncthreads();
-      for (int c = warp; c < K; c += 8) {
-        const bf16* sv = succ + (size_t)cd[c] * RK;
-        float a = 0;
-        for (int i = lane; i < RK; i += 32) a += ph[i] * bf(sv[i]);
-        for (int o = 16; o; o >>= 1) a += __shfl_xor_sync(~0u, a, o);
-        if (lane == 0) sc[c] = unary[row * K + c] + a;
-      }
+      sel_scores(cd, unary + row * KC, ph, succ, KC, sc);
       __syncthreads();
-      if (r == 0) {
-        float z[K], e[K], vv[K];
-        int ord[K];
-        float zm = -INFINITY;
-        for (int c = 0; c < K; c++) z[c] = gl::CAP * tanhf(out_mult * sc[c] / gl::CAP), zm = fmaxf(zm, z[c]), ord[c] = c;
-        const float invT = smp_on ? 1.f / P.temp : 1.f;
-        for (int c = 0; c < K; c++) e[c] = expf((z[c] - zm) * invT);
-        for (int a = 1; a < K; a++) {
-          const int v = ord[a];
-          int b = a;
-          while (b > 0 && e[ord[b - 1]] < e[v]) ord[b] = ord[b - 1], b--;
-          ord[b] = v;
-        }
-        int keep = K;
-        if (smp_on && P.top_k > 0 && P.top_k < keep) {
-          keep = P.top_k;
-          while (keep < K && e[ord[keep]] == e[ord[keep - 1]]) keep++;
-        }
-        if (smp_on && P.top_p < 1.f) {
-          float tot = 0.f, acc = 0.f;
-          for (int j = 0; j < keep; j++) tot += e[ord[j]];
-          int j = 0;
-          for (; j < keep; j++) {
-            acc += e[ord[j]];
-            if (acc >= P.top_p * tot) break;
-          }
-          if (j < keep) {
-            int k2 = j + 1;
-            while (k2 < keep && e[ord[k2]] == e[ord[j]]) k2++;
-            keep = k2;
-          }
-        }
-        for (int c = 0; c < K; c++) vv[c] = -INFINITY;
-        float vm = -INFINITY;
-        for (int j = 0; j < keep; j++) {
-          const int c = ord[j];
-          vv[c] = (z[c] - zm) * invT + (smp_on ? gn[l][c] : 0.f);
-          vm = fmaxf(vm, vv[c]);
-        }
+      if (warp == 0) {
+        const Proc R = sel_proc(sc, KC, smp_on, P, gn[l], out_mult, ccap, esh);
+        float vm = fmaxf(R.v[0], R.v[1]);
+        for (int o = 16; o; o >>= 1) vm = fmaxf(vm, __shfl_xor_sync(~0u, vm, o));
         float se = 0.f;
-        for (int c = 0; c < K; c++) se += vv[c] > -INFINITY ? expf((vv[c] - vm) / tt) : 0.f;
+#pragma unroll
+        for (int h = 0; h < 2; h++) se += R.v[h] > -INFINITY ? expf((R.v[h] - vm) / tt) : 0.f;
+        for (int o = 16; o; o >>= 1) se += __shfl_xor_sync(~0u, se, o);
         const float lse = logf(se), base = ncum[node];
-        bool used[K];
-        for (int c = 0; c < K; c++) used[c] = false;
-        for (int k = 0; k < children && f_n < FMAX; k++) {  // the best `children` kept candidates, by value
-          int b = -1;
-          for (int c = 0; c < K; c++)
-            if (!used[c] && vv[c] > -INFINITY && (b < 0 || vv[c] > vv[b])) b = c;
-          if (b < 0) break;
-          used[b] = true;
-          f_sc[f_n] = base + (vv[b] - vm) / tt - lse;
-          f_par[f_n] = node; f_tok[f_n] = cd[b]; f_dep[f_n] = l + 1;
-          f_n++;
+#pragma unroll
+        for (int h = 0; h < 2; h++) esh[lane + 32 * h] = R.v[h];
+        __syncwarp();
+        const int f0 = f_n;
+        int nk = 0;
+#pragma unroll
+        for (int h = 0; h < 2; h++) {
+          const int c = lane + 32 * h;
+          if (!(R.v[h] > -INFINITY)) continue;
+          int rk = 0;  // rank by value (ties: lower index first)
+          for (int c2 = 0; c2 < KC; c2++) rk += esh[c2] > R.v[h] || (esh[c2] == R.v[h] && c2 < c);
+          if (rk < children && f0 + rk < FMAX) {
+            f_sc[f0 + rk] = base + (R.v[h] - vm) / tt - lse;
+            f_par[f0 + rk] = node; f_tok[f0 + rk] = cd[c]; f_dep[f0 + rk] = l + 1;
+          }
         }
+        int kept = (R.v[0] > -INFINITY) + (R.v[1] > -INFINITY);
+        for (int o = 16; o; o >>= 1) kept += __shfl_xor_sync(~0u, kept, o);
+        nk = min(min(children, kept), FMAX - f0);
+        __syncwarp();
+        if (lane == 0) f_n = f0 + max(nk, 0);
       }
       __syncthreads();
     }
@@ -471,6 +517,14 @@ __global__ void __launch_bounds__(256) k_tree(const int* cand, const float* unar
 }
 }  // namespace gdf
 
+// the drafter's bf16 projections (kp, hproj): the skinny split-K kernel up to 64 rows (CUTLASS ran them at ~115 GB/s;
+// a drafter-only change: drafts steer, the target verifies). GL_DF2_SKINNY=0: CUTLASS throughout.
+static int g_dskinny = -1;
+static void dgemm(const bf16* x, const bf16* W, bf16* y, int M, int N, int K, cudaStream_t st) {
+  if (g_dskinny < 0) g_dskinny = getenv("GL_DF2_SKINNY") ? atoi(getenv("GL_DF2_SKINNY")) : 1;
+  if (g_dskinny && M <= 64 && K % 64 == 0) return gemm_bf16_skinny(x, W, y, M, N, K, st);
+  gemm_bf16(x, W, y, M, N, K, st);
+}
 using namespace gdf;
 
 void GlDF2::load(const std::string& dir, GlModel& target, int max_seqs, int max_ctx_rows, int slots) {
@@ -564,6 +618,11 @@ void GlDF2::load(const std::string& dir, GlModel& target, int max_seqs, int max_
   }
   head = target.head;
   head.alpha_w = target.head.alpha_w / target.out_mult;  // raw logits (the Mac drafter's unary scores)
+  if (env_int("GL_TILED", 0)) {  // the head shares the target's tiled copy (keyed by its bytes)
+    size_t tb = gl_tile(fc);
+    for (auto& y : L) tb += gl_tile(y.kv) + gl_tile(y.qkv) + gl_tile(y.o) + gl_tile(y.gu) + gl_tile(y.d);
+    fprintf(stderr, "glimmer drafter: tiled weight copies, %.2f GB\n", tb / 1e9);
+  }
   const size_t ring = (size_t)NL * n_slots * RING * HKV * DH;
   RK = dalloc<bf16>(ring); RV = dalloc<bf16>(ring);
   CK(cudaMemset(RK, 0, ring * 2)); CK(cudaMemset(RV, 0, ring * 2));
@@ -576,8 +635,10 @@ void GlDF2::load(const std::string& dir, GlModel& target, int max_seqs, int max_
   hn = dalloc<bf16>(M * D); lg = dalloc<bf16>(M * gl::VOC); hp = dalloc<bf16>(M * RANK);
   d_rows = dalloc<int>(3 * (size_t)max_ctx); d_pos = d_rows + max_ctx; d_slot = d_pos + max_ctx;
   d_tok = dalloc<int>(B); d_bpos = dalloc<int>(R); d_bslot = dalloc<int>(R); d_lrows = dalloc<int>(M);
+  attn_nz = std::max(1, std::min(16, env_int("GL_DF2_ATTN_SPLIT", 6)));
+  apart = dalloc<float>((size_t)B * HQ * BLK * attn_nz * (DH + 2));
   d_spos = dalloc<int>(B); d_sslot = dalloc<int>(B); d_samp = dalloc<DraftSamp>(B); d_nmax = dalloc<int>(B); d_tree = dalloc<int>(B * (1 + 2 * TMAX));
-  d_cand = dalloc<int>(M * TOPK); d_unary = dalloc<float>(M * TOPK); d_draft = dalloc<int>(M);
+  d_cand = dalloc<int>(M * 64); d_unary = dalloc<float>(M * 64); d_draft = dalloc<int>(M);
   CK(cudaMallocHost(&h_stage, sizeof(int) * (2 * R + M + 3 * B)));
   CK(cudaDeviceSynchronize());
   fprintf(stderr, "glimmer drafter: %s, %.2f GB of weights (NVFP4 linears), mask %d, rings %.2f GB for %d slots; device total %.2f GB\n",
@@ -599,11 +660,11 @@ void GlDF2::append_context(const int* rows, const int* pos, const int* slot, int
   CK(cudaMemcpyAsync(d_pos, pos, (size_t)n * 4, cudaMemcpyHostToDevice, st));
   CK(cudaMemcpyAsync(d_slot, slot, (size_t)n * 4, cudaMemcpyHostToDevice, st));
   k_gather<<<n, 256, 0, st>>>(tgt->taps, d_rows, cin);
-  exact_fp4(cin, fc, ch, nullptr, n, st);
+  gl_exact_fp4(cin, fc, ch, nullptr, n, st);
   k_rms<<<n, 256, 0, st>>>(ch, nullptr, hidden_norm, cn, eps);
   const size_t per_l = (size_t)n_slots * RING * HKV * DH;
   for (int l = 0; l < NL; l++) {
-    exact_fp4(cn, L[l].kv, ckv, nullptr, n, st);
+    gl_exact_fp4(cn, L[l].kv, ckv, nullptr, n, st);
     k_qk<<<dim3(2 * HKV, n), DH, 0, st>>>(ckv, 2 * HKV * DH, 0, L[l].qn, L[l].kn, d_pos, d_slot, theta, eps, nullptr,
                                          RK + l * per_l, RV + l * per_l);
   }
@@ -639,32 +700,37 @@ void GlDF2::propose(const int* anchor, const int* pos, const int* slot, int B, i
     const Lyr& y = L[l];
     bf16 *kr = RK + l * per_l, *vr = RV + l * per_l;
     k_rms<<<R, 256, 0, st>>>(x, nullptr, y.in_ln, h, eps);
-    gemm_bf16(h, y.kp_attn, kp, R, KP, D, st);
+    dgemm(h, y.kp_attn, kp, R, KP, D, st);
     k_dyn_conv<<<cg, 256, 0, st>>>(h, kp, y.base_attn, 0, nullptr, h2);
-    exact_fp4(h2, y.qkv, qkv, nullptr, R, st);
+    gl_exact_fp4(h2, y.qkv, qkv, nullptr, R, st);
     k_qk<<<dim3(HQ + 2 * HKV, R), DH, 0, st>>>(qkv, QKVW, 1, y.qn, y.kn, d_bpos, d_bslot, theta, eps, qb, kr, vr);
-    k_attn<<<dim3(B, HKV), 128, 0, st>>>(qb, kr, vr, d_sslot, d_spos, at);
-    exact_fp4(at, y.o, ao, nullptr, R, st);
+    if (attn_nz > 1) {  // split-K over the window (the key range is <= WINDOW + BLK - 1 keys)
+      const int chunk = (RING + attn_nz - 1) / attn_nz;
+      k_attn<<<dim3(B, HKV, attn_nz), 128, 0, st>>>(qb, kr, vr, d_sslot, d_spos, at, apart, (chunk + 31) / 32 * 32);
+      k_attn_comb<<<B * HQ * BLK, DH, 0, st>>>(apart, attn_nz, at);
+    } else
+      k_attn<<<dim3(B, HKV), 128, 0, st>>>(qb, kr, vr, d_sslot, d_spos, at);
+    gl_exact_fp4(at, y.o, ao, nullptr, R, st);
     k_dyn_conv<<<cg, 256, 0, st>>>(ao, kp, y.base_attn, 1, x, x);
     k_rms<<<R, 256, 0, st>>>(x, nullptr, y.post_ln, h, eps);
-    gemm_bf16(h, y.kp_mlp, kp, R, KP, D, st);
+    dgemm(h, y.kp_mlp, kp, R, KP, D, st);
     k_dyn_conv<<<cg, 256, 0, st>>>(h, kp, y.base_mlp, 0, nullptr, h2);
-    exact_fp4(h2, y.gu, gu, nullptr, R, st);
+    gl_exact_fp4(h2, y.gu, gu, nullptr, R, st);
     k_silu<<<dim3(cdiv(I, 256), R), 256, 0, st>>>(gu, hh);
-    exact_fp4(hh, y.d, ao, nullptr, R, st);
+    gl_exact_fp4(hh, y.d, ao, nullptr, R, st);
     k_dyn_conv<<<cg, 256, 0, st>>>(ao, kp, y.base_mlp, 1, x, x);
   }
   k_rms<<<M, 256, 0, st>>>(x, d_lrows, norm, hn, eps);
-  exact_fp4(hn, head, lg, nullptr, M, st);
-  k_top16<<<M, 1024, 0, st>>>(lg, gl::VOC, gl::VOC, d_cand, d_unary);
-  gemm_bf16(hn, hproj, hp, M, RANK, D, st);
+  gl_exact_fp4(hn, head, lg, nullptr, M, st);
+  k_topk<<<M, 1024, 0, st>>>(lg, gl::VOC, gl::VOC, kc, d_cand, d_unary);
+  dgemm(hn, hproj, hp, M, RANK, D, st);
   if (tout) {
-    k_tree<<<B, 256, 0, st>>>(d_cand, d_unary, hp, pred_cb, succ_cb, d_tok, steps, samp ? d_samp : nullptr, tgt->out_mult,
-                              d_nmax, tree_children, tree_tau, tree_tau_s, d_tree);
+    k_tree<<<B, 256, 0, st>>>(d_cand, d_unary, hp, pred_cb, succ_cb, d_tok, steps, kc, samp ? d_samp : nullptr, cpl_mult,
+                              cpl_cap, cpl_noise, d_nmax, tree_children, tree_tau, tree_tau_s, d_tree);
     CK(cudaMemcpyAsync(tout, d_tree, sizeof(int) * B * (1 + 2 * TMAX), cudaMemcpyDeviceToHost, st));
   } else {
-    k_select<<<B, 256, 0, st>>>(d_cand, d_unary, hp, pred_cb, succ_cb, d_tok, steps, d_draft, samp ? d_samp : nullptr,
-                                tgt->out_mult);
+    k_select<<<B, 256, 0, st>>>(d_cand, d_unary, hp, pred_cb, succ_cb, d_tok, steps, kc, d_draft, samp ? d_samp : nullptr,
+                                cpl_mult, cpl_cap, cpl_noise);
     CK(cudaMemcpyAsync(out, d_draft, (size_t)M * 4, cudaMemcpyDeviceToHost, st));
   }
   CK(cudaStreamSynchronize(st));
@@ -684,13 +750,20 @@ void Drafter::load(const std::string& dir, GlModel& target, int max_seqs, int ma
   df2.tree_children = std::max(1, env_int("GL_TREE_CHILDREN", 4));
   df2.tree_tau = env_int("GL_TREE_TAU", 100) / 100.f;
   df2.tree_tau_s = env_int("GL_TREE_TAU_S", 160) / 100.f;
+  // coupled drafts' logit scale: z = GL_CPL_MULT x score (capped by GL_CPL_CAP x tanh when > 0); Gumbel x GL_CPL_NOISE.
+  // Any value is lossless (the target samples plainly); only acceptance changes. Defaults: raw selector scores, as
+  // Mia's TensorFold port (TF_MG_DF2_OUT_MULT 1, SOFTCAP 0, NOISE 1).
+  if (const char* e = getenv("GL_CPL_MULT")) df2.cpl_mult = (float)atof(e);
+  df2.kc = std::max(16, std::min(64, env_int("GL_DF2_TOPK", 64)));  // candidates a depth (the checkpoint's 16 .. 64)
+  if (const char* e = getenv("GL_CPL_CAP")) df2.cpl_cap = (float)atof(e);
+  if (const char* e = getenv("GL_CPL_NOISE")) df2.cpl_noise = (float)atof(e);
   target.enable_spec();
   df2.load(dir, target, max_seqs, max_ctx_rows, target.max_slots + target.n_snap);
   ctl.assign(target.max_slots, SlotCtl());
   fprintf(stderr, "glimmer drafter: block %d, %d drafts a round, none above %d decoding sequences, sampled requests: %s; "
-          "trees: %d nodes (budget %d rows a step, min %d), %d children, tau %.2f / sampled %.2f\n",
+          "trees: %d nodes (budget %d rows a step, min %d), %d children, tau %.2f / sampled %.2f; coupling x%.4f cap %.1f noise %.2f, %d candidates a depth\n",
           block, fixed_k, max_seqs_draft, coupled ? "coupled Gumbel drafts" : "greedy drafts", tree_nodes, tree_rows,
-          tree_min, df2.tree_children, df2.tree_tau, df2.tree_tau_s);
+          tree_min, df2.tree_children, df2.tree_tau, df2.tree_tau_s, df2.cpl_mult, df2.cpl_cap, df2.cpl_noise, df2.kc);
 }
 
 void Drafter::draft(const int* slot, const int* pos, const int* bonus, int S, int* out) {

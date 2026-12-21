@@ -6,8 +6,9 @@
 #   SNAP        the checkpoint folder (default ~/models/glimmer15/meta-NVFP4-10be8b0, else the HF cache snapshot)
 #   MAX_SEQS    concurrent requests (16); MAX_CTX tokens per request (131072); KV_GB global-layer K/V pool (24);
 #               SNAPSHOTS prefix-cache snapshot slots (32); PREFILL_CHUNK rows per step (2048)
-#   spec=1      Meta's DFlash2 assistant (DRAFT, default ~/models/glimmer15/meta-NVFP4-assistant-29586ef) [P2]
-#   VISION      0 (P1: text only; the tower comes in P3)
+#   spec=1      Meta's DFlash2 assistant (meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant; DRAFT_DIR=<folder>, default
+#               ~/models/glimmer15/meta-NVFP4-assistant-29586ef, else the HF cache); without it, plain decode
+#   VISION      1 (default when the checkpoint has its vision tower) / 0; the tower runs in torch in the front end
 cd "$(dirname "$0")"
 PORT=${1:-8300}; SPEC=${2:-1}
 if [ -z "${SNAP:-}" ]; then
@@ -20,11 +21,16 @@ export PREFILL_CHUNK=${PREFILL_CHUNK:-2048}
 DRAFT=-
 if [ "$SPEC" = 1 ]; then
   DRAFT=${DRAFT_DIR:-$HOME/models/glimmer15/meta-NVFP4-assistant-29586ef}
-  [ -f "$DRAFT/config.json" ] || { echo "glimmer: no drafter at $DRAFT; plain decode"; DRAFT=-; }
+  [ -n "${DRAFT_DIR:-}" ] || [ -f "$DRAFT/config.json" ] ||
+    DRAFT=$(ls -d ~/.cache/huggingface/hub/models--meta-models--Muse-Glimmer-1.5-30B-NVFP4-assistant/snapshots/* 2>/dev/null | head -1)
+  [ -f "$DRAFT/config.json" ] || { echo "glimmer: no drafter (meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant); plain decode"; DRAFT=-; }
 fi
 [ "${GL_NO_DRAFT:-0}" = 1 ] && DRAFT=-  # GL_NO_DRAFT=1: plain decode even with spec=1
 NAME=${NAME:-muse-glimmer-1.5-30b}
-VISION=${VISION:-0}
+if [ -z "${VISION:-}" ]; then
+  VISION=0; grep -q '"model\.vision_tower\.' "$SNAP"/*.index.json 2>/dev/null && VISION=1
+  [ $VISION = 1 ] && echo "run.sh: vision tower found: image input on (VISION=0 turns it off)"
+fi
 ROOT=$(cd .. && pwd); RUN=$ROOT/run; LOGS=$ROOT/logs; mkdir -p $RUN $LOGS; chmod 700 $RUN
 FENC=$(pwd)/frontend_nc; [ -f $FENC/serve.py ] || FENC=$(cd ../../metal/frontend 2>/dev/null && pwd)
 [ -f "$FENC/serve.py" ] && [ -f "$FENC/profiles/glimmer.py" ] || { echo "glimmer: shared front end not found (engine/frontend_nc or ../../metal/frontend)"; exit 1; }

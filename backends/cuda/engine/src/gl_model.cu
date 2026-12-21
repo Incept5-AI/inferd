@@ -856,6 +856,11 @@ void GlModel::init(const std::string& dir_) {
     y.s_in = std::max(sf.scalar(m + "gate_proj.input_scale"), sf.scalar(m + "up_proj.input_scale"));
     y.s_dn = sf.scalar(m + "down_proj.input_scale");
   }
+  if (env_int("GL_TILED", 0)) {  // lane glim081s: decode / verify GEMMs read a tiled copy (gl_gemm.cu)
+    size_t tb = gl_tile(head);
+    for (auto& y : L) tb += gl_tile(y.qkvg) + gl_tile(y.o) + gl_tile(y.gu) + gl_tile(y.down);
+    fprintf(stderr, "glimmer: tiled weight copies for decode / verify, %.2f GB\n", tb / 1e9);
+  }
   fp4pf = env_int("GL_FP4_PREFILL", 0);
   fp4_min = env_int("GL_FP4_MIN", 64);
   if (fp4pf) {  // the layer weights' scales also in the CUTLASS layout (q is shared with the exact path)
@@ -1073,7 +1078,7 @@ __global__ void k_gl_scatter(const bf16* src, const int* rows, int N, bf16* dst)
 // the K/V they write) are what an exact 1-row step over the FP4-prefilled cache would compute.
 void GlModel::lin(const bf16* A, const Fp4W& w, bf16* C, int M, bool mlp, float s_static) {
   const bool on = fp4pf && M - NLR >= fp4_min && w.sf && (mlp || fp4pf <= 2);
-  if (!on) { exact_fp4(A, w, C, nullptr, M, st); return; }
+  if (!on) { gl_exact_fp4(A, w, C, nullptr, M, st); return; }
   float g;
   if (mlp && (fp4pf == 2 || fp4pf == 4) && s_static > 0.f) g = 1.f / s_static;
   else {
@@ -1092,7 +1097,7 @@ void GlModel::lin(const bf16* A, const Fp4W& w, bf16* C, int M, bool mlp, float 
   gemm_fp4(a, w, C, nullptr, M, st);
   if (NLR > 0) {
     k_gl_gather<<<NLR, 256, 0, st>>>(A, d_lrows, w.K, xg);
-    exact_fp4(xg, w, yg, nullptr, NLR, st);
+    gl_exact_fp4(xg, w, yg, nullptr, NLR, st);
     k_gl_scatter<<<NLR, 256, 0, st>>>(yg, d_lrows, w.N, C);
   }
 }

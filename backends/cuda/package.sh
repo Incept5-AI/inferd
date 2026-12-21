@@ -3,9 +3,9 @@
 #   -> release/inferd-VERSION-spark-cuda13-arm64.tar.gz and its .sha256, unpacking to inferd-VERSION-spark/ with the
 #      same relative layout as this tree, so engine/run.sh runs unchanged from the unpacked directory:
 #        engine/build/: the servers and gate tools in SERVERS / TOOLS below (the one list: inferd fn_ ink_ q36_ ds_ emb_
-#                       q4_ q4n_ inferd, nc_server; their *_check tools and sampler_test)
-#        engine/{run.sh,run_nc.sh,stop.sh,run_ep1.sh,run_ds1.sh,run_emb.sh,stop_emb.sh,ds_meta_ensure.sh,ds_defaults.sh,tools/ds_memguard.sh},
-#        engine/frontend/, engine/frontend_nc/ (the Mac front end for NemoChonk)
+#                       q4_ q4n_ inferd, nc_server, gl_inferd; their *_check tools and sampler_test)
+#        engine/{run.sh,run_nc.sh,run_gl.sh,stop.sh,run_ep1.sh,run_ds1.sh,run_emb.sh,stop_emb.sh,ds_meta_ensure.sh,ds_defaults.sh,tools/ds_memguard.sh},
+#        engine/frontend/, engine/frontend_nc/ (the Mac front end for NemoChonk and Muse Glimmer)
 #        data/fn_draft_vocab48k.txt, tools/{ds_meta.py,vision_test.py,conv_fp8pc.py}
 #        third_party/nccl/{lib/libnccl.so.2,LICENSE.txt}   (fn_inferd / ds_inferd / *_check link it)
 #        LICENSE, NOTICE, README.md, BUILD-INFO
@@ -18,8 +18,8 @@ cd "$(dirname "$0")"   # spark/
 die() { echo "package.sh: $*" >&2; exit 1; }
 VER=${1:-}; [[ $VER =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$ ]] || die "usage: ./package.sh VERSION"
 [ "$(uname -m)" = aarch64 ] || die "run on a DGX Spark (aarch64)"
-SERVERS="inferd fn_inferd ink_inferd q36_inferd ds_inferd emb_inferd q4n_inferd q4_inferd nc_server"
-TOOLS="check fn_check ink_check q36_check ds_check emb_check sampler_test q4n_check q4_check nc_check"
+SERVERS="inferd fn_inferd ink_inferd q36_inferd ds_inferd emb_inferd q4n_inferd q4_inferd nc_server gl_inferd"
+TOOLS="check fn_check ink_check q36_check ds_check emb_check sampler_test q4n_check q4_check nc_check gl_check"
 # patchelf: PATCHELF, else on PATH, else ~/.local/bin (pip install --user patchelf: no sudo needed; the PyPI wheel
 # carries the binary), else the venv in spark/.venv-pkg (created here with pip install patchelf)
 PATCHELF=${PATCHELF:-$(command -v patchelf || true)}
@@ -43,10 +43,10 @@ for b in $SERVERS $TOOLS; do
     "$PATCHELF" --set-rpath '$ORIGIN/../../third_party/nccl/lib' $D/engine/build/$b
   fi
 done
-cp -p engine/run.sh engine/stop.sh engine/run_ep1.sh engine/run_ds1.sh engine/run_emb.sh engine/stop_emb.sh engine/ds_meta_ensure.sh engine/ds_defaults.sh engine/run_nc.sh $D/engine/
+cp -p engine/run.sh engine/stop.sh engine/run_ep1.sh engine/run_ds1.sh engine/run_emb.sh engine/stop_emb.sh engine/ds_meta_ensure.sh engine/ds_defaults.sh engine/run_nc.sh engine/run_gl.sh $D/engine/
 # NemoChonk (MODEL=nc, run_nc.sh): the shared front end, one source with the Mac (serve.py + its modules, profiles/,
 # templates/, vision_torch.py, and vision.py as the text vision_torch.py copies its preprocessing from) and tools/nc_hfview.py, as engine/frontend_nc/
-F=../metal/frontend; [ -f $F/serve.py ] && [ -f $F/profiles/nemochonk.py ] && [ -f $F/vision_torch.py ] || die "$F: the shared front end is missing"
+F=../metal/frontend; [ -f $F/serve.py ] && [ -f $F/profiles/nemochonk.py ] && [ -f $F/profiles/glimmer.py ] && [ -f $F/vision_torch.py ] || die "$F: the shared front end is missing"
 mkdir -p $D/engine/frontend_nc
 (cd $F && find . -maxdepth 1 -name '*.py' ! -name 'test_*' ! -name 'live_*' | cpio -pdm --quiet $D/engine/frontend_nc)  # vision.py too (0.8.1): vision_torch.py reads its preprocessing from it as text; importing it fails without MLX, so serve.py falls back to vision_torch
 (cd $F && find profiles templates -type f \( -name '*.py' -o -name '*.jinja' \) -not -path '*/__pycache__/*' | cpio -pdm --quiet $D/engine/frontend_nc)
@@ -97,7 +97,7 @@ python3 $PKG_CHECK py $D/engine/frontend engine/frontend || die "the staged engi
 python3 $PKG_CHECK py $D/engine/frontend_nc ../metal/frontend || die "the staged engine/frontend_nc lacks a file it imports (above)"
 python3 $PKG_CHECK py $D/tools tools || die "the staged tools/ lack a file they import (above)"
 pc_allow="--allow data/ds_meta.bin --allow data/q4fe"; for f in ${ALLOW_MISSING:-}; do pc_allow="$pc_allow --allow $f"; done  # q4fe: made at start
-python3 $PKG_CHECK paths $D engine/run.sh engine/run_ds1.sh engine/run_ep1.sh engine/run_emb.sh engine/run_nc.sh engine/stop.sh engine/stop_emb.sh engine/ds_meta_ensure.sh engine/ds_defaults.sh $pc_allow ||
+python3 $PKG_CHECK paths $D engine/run.sh engine/run_ds1.sh engine/run_ep1.sh engine/run_emb.sh engine/run_nc.sh engine/run_gl.sh engine/stop.sh engine/stop_emb.sh engine/ds_meta_ensure.sh engine/ds_defaults.sh $pc_allow ||
   die "a shipped run script names a file the release lacks (above)"
 hit=$(grep -rlE "/Users/|jdavies|\.ts\.net|spark-[0-9a-f]{4}\b|[J]ohns-M" $D/engine/frontend_nc $D/engine/*.sh 2>/dev/null | head -3 || true)
 [ -z "$hit" ] || die "a shipped script / front-end file names a builder path or host: $hit"

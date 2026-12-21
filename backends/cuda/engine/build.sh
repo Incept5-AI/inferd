@@ -75,10 +75,10 @@ for t in $targets; do
              OS="$OS $(cobj build/inkobj/$(basename ${f%.*}).o $f -DINK)"; done
            nvcc $NVFLAGS $GEMM $OS $(vck) -o build/ink_inferd -lcuda -lpthread ;;
     gl_check) OS=""; mkdir -p build/globj  # Muse Glimmer 1.5 (-DGL; lane glimspark)
-             for f in src/gl_model.cu tools/gl_check.cu; do OS="$OS $(cobj build/globj/$(basename ${f%.*}).o $f -DGL)"; done
+             for f in src/gl_model.cu src/gl_gemm.cu tools/gl_check.cu; do OS="$OS $(cobj build/globj/$(basename ${f%.*}).o $f -DGL)"; done
              nvcc $NVFLAGS $GEMM $OS -o build/gl_check -lcuda -lpthread ;;
     gl_inferd) OS=""; mkdir -p build/globj
-             for f in src/gl_model.cu src/gl_drafter.cu src/sampler.cu tools/server.cu; do OS="$OS $(cobj build/globj/$(basename ${f%.*}).o $f -DGL)"; done
+             for f in src/gl_model.cu src/gl_gemm.cu src/gl_drafter.cu src/skinny.cu src/sampler.cu tools/server.cu; do OS="$OS $(cobj build/globj/$(basename ${f%.*}).o $f -DGL)"; done
              nvcc $NVFLAGS $GEMM $OS -o build/gl_inferd -lcuda -lpthread ;;
     ink_check) OS=""; for f in src/ink_kernels.cu src/ink_model.cu src/ink_drafter.cu src/ink_dflash2.cu tools/ink_check.cu; do OS="$OS $(obj $f | tail -1)"; done
            nvcc $NVFLAGS $GEMM $OS $(vck) -o build/ink_check -lcuda -lpthread ;;  # Inkling 2 Mini

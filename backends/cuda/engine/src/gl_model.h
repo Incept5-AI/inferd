@@ -24,6 +24,9 @@
 #include "gemm.h"
 #include "step.h"
 
+// gl_gemm.cu: exact_fp4 with the same bits, faster activation loads for decode / verify steps (GL_GEMM=0: exact_fp4)
+void gl_exact_fp4(const bf16* x, const Fp4W& w, bf16* D, const bf16* C, int M, cudaStream_t st);
+size_t gl_tile(const Fp4W& w);  // GL_TILED: a tiled copy for gl_exact_fp4 (returns device bytes added)
 namespace gl {
 constexpr int D = 6656, NL = 52, H = 32, HKV = 2, DH = 128, I = 19968, VOC = 202048, VPAD = 202048, WIN = 2048;
 constexpr int QC = H * DH, KVC = HKV * DH;          // 4096, 256

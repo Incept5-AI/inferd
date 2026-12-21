@@ -48,6 +48,10 @@ struct GlDF2 {
   static constexpr int TMAXN = 64;
   int tree_children = 4;
   float tree_tau = 1.f, tree_tau_s = 1.6f;
+  float cpl_mult = 1.f, cpl_cap = 0.f, cpl_noise = 1.f;  // coupled drafts' logit mapping (GL_CPL_*)
+  int kc = 64;                                           // selector candidates a depth (GL_DF2_TOPK)
+  int attn_nz = 6;                                       // drafter attention key splits (GL_DF2_ATTN_SPLIT)
+  float* apart = nullptr;
   int *d_nmax = nullptr, *d_tree = nullptr;
 };
 
