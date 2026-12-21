@@ -1,11 +1,12 @@
 #!/bin/bash
-# Start inferd + the OpenAI front end.  [MODEL=fn|ink|q36|q4|q4n|ds|nc] ./run.sh [port=8300] [spec=1]
+# Start inferd + the OpenAI front end.  [MODEL=fn|ink|q36|q4|q4n|ds|nc|glimmer] ./run.sh [port=8300] [spec=1]
 # MODEL=27b (default): Qwen3.8-27B NVFP4 + DFlash2.  MODEL=fn: Qwen3.8-Flash-Next FP4-Local + its MTP head
 # (EP=2 EP_RANK=0 EP_ADDR=<rank0-ip>: rank 1 must be started on the peer with engine/run_ep1.sh).
 # Logs: logs/{inferd,serve}.log in this checkout. Stop: ./stop.sh
 cd "$(dirname "$0")"
 PORT=${1:-8300}; SPEC=${2:-1}
 [ "${MODEL:-27b}" = nc ] && exec ./run_nc.sh "$PORT" "$SPEC"  # Mistral NemoChonk: nc_server + the shared front end (run_nc.sh)
+[ "${MODEL:-27b}" = glimmer ] && exec ./run_gl.sh "$PORT" "$SPEC"  # Muse Glimmer 1.5 NVFP4: gl_inferd + the shared front end (run_gl.sh)
 if [ "${MODEL:-27b}" = fn ]; then
   SNAP=${SNAP:-$(ls -d ~/.cache/huggingface/hub/models--nvidia--Qwen3.8-Flash-Next-FP4-Local/snapshots/*)}
   BIN=./build/fn_inferd; DRAFT=mtp; NAME=${NAME:-qwen3.8-flash-next}

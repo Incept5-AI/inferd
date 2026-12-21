@@ -19,6 +19,14 @@ Faster prefill and decode for the three main models (NemoChonk-Nano, DeepSeek V4
 and the DGX Spark, NemoChonk on the DGX Spark from the release files, and NemoChonk-Flash on a 512 GB Mac Studio.
 Every speed figure below is served (ctxbench or quick64 through the server), exact preset, two runs or more.
 
+**DGX Spark tarball updated 2026-12-21:** adds Muse Glimmer 1.5 30B on the DGX Spark (Meta's NVFP4 weights with
+Meta's DFlash2 assistant drafter and token-tree verify, images and tool calls; `MODEL=glimmer ./run.sh`, see
+[docs/SPARK.md](docs/SPARK.md)). The other models are unchanged in source and were re-gated on the new tarball. Old
+sha256 `8ddb639ecc041457154e9d97c15145c80394fcb036b29d136e354106c426f988`, new sha256
+`4410e93f014a780fb3f60966a5da7c471e5fe0ed12f1ac2f118d3b0c5882ed00`. The Mac tarball is unchanged. Known issue: the
+front end takes no decode snapshots for Glimmer (Mac and Spark), so a follow-up after a reply of 16+ tokens re-prefills
+that reply; fixed in the next release.
+
 ### Added
 - **`thinking_budget`** (chat, opt-in; top level or under `"inferd"`): caps a thinking reply's reasoning. `N > 0` allows
   N thinking tokens, `N < 0` cuts |N| tokens before the request's end (min of the model's context, prompt + `max_tokens`

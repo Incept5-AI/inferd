@@ -40,6 +40,7 @@ MODEL=q4  ./run.sh 8300 1            # Qwen4-35B-A3B, Qwen's FP8 release + its M
 MODEL=q4  WEIGHTS=~/models/gguf/Qwen4-35B-A3B-UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf ./run.sh 8300 0   # an Unsloth GGUF
 MODEL=q4n ./run.sh 8300 1            # Qwen4-35B-A3B, RadixArk NVFP4 checkpoint + its MTP head (faster, less exact)
 MODEL=nc  ./run.sh                   # Mistral NemoChonk-Nano-95B-A7B (0.8.0; below)
+MODEL=glimmer ./run.sh 8300 1        # Muse Glimmer 1.5 30B NVFP4 + Meta's DFlash2 assistant (below)
 VISION=0 MODEL=fn MAX_CTX=131072 ./run.sh  # images off (on by default when the checkpoint has a vision tower)
 ./stop.sh
 QUANT=q8 ./run_emb.sh Qwen/Qwen3-Embedding-4B 8302 && ./stop_emb.sh   # embeddings (/v1/embeddings); q8 is the tested setting
@@ -56,6 +57,34 @@ MTP head at depth 1 when `MAX_SEQS` is 4 or less. The front end's tokenizer view
 panel, at the floor between our own two paths (0.00072). `fast` is the same as `exact` here; `NC_KV8=1` and
 `NC_IXQ=1|2` shrink the KV cache (opt-ins, KL in docs/KNOBS.md). The licence is the Mistral 5 Ecosystem Open-Weight
 License (modified MIT): check it before serving the model to others.
+
+**Muse Glimmer 1.5 30B** (0.8.1 Spark tarball, updated): `MODEL=glimmer ./run.sh 8300 1` serves
+`meta-models/Muse-Glimmer-1.5-30B-NVFP4` (`SNAP=<folder>`, else the HF cache) on its own engine (`build/gl_inferd`)
+with the shared front end (`profiles/glimmer.py`: channels, tool calls, `reasoning_effort`, thinking off; images through
+the vision tower when the checkpoint has it, `VISION=0` turns them off). Arg 2 = 1 drafts with Meta's DFlash2 assistant
+(`meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant`, `DRAFT_DIR=<folder>`, else the HF cache; without it, plain decode).
+`MAX_SEQS` (16), `MAX_CTX` (131072), `KV_GB` (24) and `SNAPSHOTS` (32) size it. The `exact` engine is NVFP4 weights x
+bf16 activations with bf16 KV.
+- **Drafting** is lossless at any temperature: sampled requests get coupled Gumbel drafts (the drafter uses the
+  target's own sampling noise), and the drafts are verified as a token tree (`GL_TREE`, 31 nodes; the step's verify rows,
+  `GL_TREE_BUDGET` 32, are shared out between the running requests). `GL_TREE=0` verifies a chain instead.
+- **Decode GEMM:** steps of up to 127 rows run on a GEMM that returns the same bits as the generic NVFP4 kernel, reading a
+  tiled copy of the weights. The copy costs about 15.7 GB of device memory, about 40 agents at 16k (measured with the
+  vision tower loaded and 8 GiB left free: 156 seats at `MAX_SEQS=156 KV_GB=36` with it, 196 at `MAX_SEQS=196 KV_GB=45`
+  without). `GL_TILED=0` drops it (and about 7% of decode speed)
+  when memory is short. The longest single context (the model's 1,048,576 tokens, 14 GB of K/V) fits either way.
+- `GL_FP4_PREFILL=2` (opt-in, `fast` class) runs prefill GEMMs on FP4 activations: about 2x faster prefill at 4k, not
+  the default.
+- **Prefill beside decode:** `PREFILL_BUSY` (2048 for Glimmer, 1024 for the other models) caps the prefill rows a step
+  takes while other requests decode. At 2048, sixteen agents' cached follow-up turns start in one step.
+- **quick64 at 16 agents prints "all 16 decoding at once: no" with every answer correct.** This is not a regression.
+  Glimmer answers quick64's round with one line (4-5 tokens). A drafted reply then finishes in the same engine step that
+  gives the other turns their first token, and the client's timestamps put that finish about 1 ms first. Engine-step
+  evidence shows every turn admitted at or before the first finish.
+- **Known issue:** the front end never takes decode snapshots for Glimmer. Its start-up probe misreads the template, so a
+  follow-up turn re-prefills the previous reply instead of resuming after it. Replies are unchanged; only the follow-up's
+  time to first token grows with the previous reply's length. The Mac front end has the same probe. A fix is planned
+  for the next release.
 
 **Qwen3.8-27B from Qwen's block-FP8 release** (instead of the NVFP4 checkpoint): convert once (~6 min, 27.1 GiB),
 which needs both `Qwen/Qwen3.8-27B-FP8` and `unsloth/Qwen3.8-27B-NVFP4` at revision 16b6615 in the HF cache:
