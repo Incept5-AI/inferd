@@ -3,6 +3,9 @@
 //       teacher-forced logits (f32, softcapped, VOC columns) at positions STRIDE-1, 2 STRIDE-1, ... of sequences
 //       FIRST .. FIRST+COUNT-1 of TOKS ("B T" then B lines of ids), one file per sequence: OUT_<b>.f32 [T/STRIDE][VOC].
 //       CHUNK rows per step (1 = the decode path). GL_LG_PREFIX=P: CHUNK-row steps for the first P tokens, then 1-row steps.
+//       GL_LG_TREE=K (with GL_LG_PREFIX, lane glim081s): after the prefix, K-row verify trees shaped as chains (node j = the
+//       token at ctx0 + j, parent j - 1) through the token-tree path (tree scratch K / V, k_attn_tree, commit of every
+//       node): the served verify path's logits, teacher-forced.
 //   gl_check bench SNAP B CTX NDEC [CHUNK]
 //       prefill B sequences of CTX tokens (one at a time, CHUNK rows per step), then NDEC greedy decode steps of B rows.
 //       Tokens from GL_TOKS (a TOKS file, sequences cycled) or synthetic.
@@ -41,6 +44,8 @@ int main(int argc, char** argv) {
     const int pre = getenv("GL_LG_PREFIX") ? atoi(getenv("GL_LG_PREFIX")) : 0;  // CHUNK-row steps (no logit rows) up to
     // PREFIX, then 1-row steps; the file then holds only positions >= PREFIX ([T - PREFIX][VOC], stride must be 1)
     if (pre > 0 && S != 1) DIE("GL_LG_PREFIX needs STRIDE 1");
+    const int tk = getenv("GL_LG_TREE") ? atoi(getenv("GL_LG_TREE")) : 0;
+    if (tk > 0 && (pre <= 0 || tk > 64 || tk > chunk)) DIE("GL_LG_TREE needs GL_LG_PREFIX and 1..64 (<= CHUNK) rows");
     const int per = pre > 0 ? Tn - pre : Tn / S, cap = std::max(1, chunk / S + 1);
     m.load_linear(snap, chunk, cap, 1, Tn + 8, chunk);
     std::vector<float> row(VOC), out((size_t)per * VOC);
@@ -48,15 +53,26 @@ int main(int argc, char** argv) {
       const double t0 = now();
       m.reset_slot(0);
       for (int c0 = 0, n = 0; c0 < Tn; c0 += n) {  // GL_LG_PREFIX: FP4-prefilled K/V read by exact 1-row decode
-        n = pre > 0 ? (c0 < pre ? std::min(chunk, pre - c0) : 1) : std::min(chunk, Tn - c0);
+        n = pre > 0 ? (c0 < pre ? std::min(chunk, pre - c0) : std::min(std::max(tk, 1), Tn - c0)) : std::min(chunk, Tn - c0);
         StepHost h;
-        h.add(0, c0, seqs[b].data() + c0, n, 0);
+        const bool tree = tk > 0 && c0 >= pre;
+        h.add(0, c0, seqs[b].data() + c0, n, 0, tree ? 1 : 0);
         std::vector<int> want;
         for (int j = 0; j < n; j++)
           if ((c0 + j + 1) % S == 0 && c0 + j >= pre) { h.logit_rows.push_back(j); want.push_back(c0 + j); }
+        if (tree) {  // a chain-shaped verify tree: every row sees its predecessors and itself
+          h.seq_tree.assign(1, 1);
+          h.row_anc.assign(n, 0ull);
+          for (int j = 0; j < n; j++) h.row_anc[j] = (j ? h.row_anc[j - 1] : 0ull) | (1ull << j);
+        }
         const int nl = m.forward(h);
         for (int k = 0; k < nl; k++)
           CK(cudaMemcpy(&out[(size_t)(pre > 0 ? want[k] - pre : (want[k] + 1) / S - 1) * VOC], m.logits + (size_t)k * VPAD, VOC * 4, cudaMemcpyDeviceToHost));
+        if (tree) {  // every node accepted: its K / V into the cache
+          std::vector<int> rows(n);
+          for (int j = 0; j < n; j++) rows[j] = j;
+          m.commit(rows.data(), n);
+        }
       }
       const std::string fn = std::string(argv[4]) + "_" + std::to_string(b) + ".f32";
       FILE* f = fopen(fn.c_str(), "wb");
