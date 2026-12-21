@@ -52,6 +52,7 @@ struct GlDF2 {
   int kc = 64;                                           // selector candidates a depth (GL_DF2_TOPK)
   int attn_nz = 6;                                       // drafter attention key splits (GL_DF2_ATTN_SPLIT)
   float* apart = nullptr;
+  bool trim = true;                                      // GL_DF2_TRIM: head rows only to the deepest tree's depth
   int *d_nmax = nullptr, *d_tree = nullptr;
 };
 

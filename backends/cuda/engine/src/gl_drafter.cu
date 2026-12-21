@@ -636,6 +636,7 @@ void GlDF2::load(const std::string& dir, GlModel& target, int max_seqs, int max_
   d_rows = dalloc<int>(3 * (size_t)max_ctx); d_pos = d_rows + max_ctx; d_slot = d_pos + max_ctx;
   d_tok = dalloc<int>(B); d_bpos = dalloc<int>(R); d_bslot = dalloc<int>(R); d_lrows = dalloc<int>(M);
   attn_nz = std::max(1, std::min(16, env_int("GL_DF2_ATTN_SPLIT", 6)));
+  trim = env_int("GL_DF2_TRIM", 1) != 0;
   apart = dalloc<float>((size_t)B * HQ * BLK * attn_nz * (DH + 2));
   d_spos = dalloc<int>(B); d_sslot = dalloc<int>(B); d_samp = dalloc<DraftSamp>(B); d_nmax = dalloc<int>(B); d_tree = dalloc<int>(B * (1 + 2 * TMAX));
   d_cand = dalloc<int>(M * 64); d_unary = dalloc<float>(M * 64); d_draft = dalloc<int>(M);
@@ -677,13 +678,21 @@ void GlDF2::propose(const int* anchor, const int* pos, const int* slot, int B, i
   if (nmax) CK(cudaMemcpyAsync(d_nmax, nmax, sizeof(int) * B, cudaMemcpyHostToDevice, st));
   if (samp) CK(cudaMemcpyAsync(d_samp, samp, sizeof(DraftSamp) * B, cudaMemcpyHostToDevice, st));
   if (B > max_b) DIE("glimmer drafter: %d sequences > %d", B, max_b);
-  const int R = B * BLK, steps = BLK - 1, M = B * steps;
+  // a tree of n nodes reaches depth n at most: its head, candidates and selector rows stop there (GL_DF2_TRIM, default
+  // 1; drafter-only and the same trees: at 4 sequences x 7 nodes the head reads 28 rows instead of 60)
+  int steps = BLK - 1;
+  if (tout && nmax && trim) {
+    int dm = 1;
+    for (int s = 0; s < B; s++) dm = std::max(dm, nmax[s]);
+    steps = std::min(steps, dm);
+  }
+  const int R = B * BLK, M = B * steps;
   int *bp = h_stage, *bs = bp + R, *lr = bs + R, *an = lr + M, *sp = an + B, *ss = sp + B;
   for (int s = 0; s < B; s++) {
     for (int j = 0; j < BLK; j++) {
       bp[s * BLK + j] = pos[s] + j;
       bs[s * BLK + j] = slot[s];
-      if (j) lr[s * steps + j - 1] = s * BLK + j;
+      if (j && j <= steps) lr[s * steps + j - 1] = s * BLK + j;
     }
     an[s] = anchor[s]; sp[s] = pos[s]; ss[s] = slot[s];
   }

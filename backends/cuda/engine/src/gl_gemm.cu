@@ -92,7 +92,7 @@ __global__ void act_perm(const bf16* __restrict__ x, int M, int rows, int K, uin
 // [N][K / 2] reads). The same bytes reach the same registers: the same bits.
 // GL_MINB: CTAs an SM the register allocator must fit (compile-time, -DGL_MINB4=n for 4-warp CTAs of <= 4 n8 blocks)
 #ifndef GL_MINB4
-#define GL_MINB4 1
+#define GL_MINB4 3  // r22: 3 CTAs an SM, -1.5 ms at 32 rows, same bits
 #endif
 #define GL_MINB(NB, W) ((W) == 4 && (NB) <= 4 ? GL_MINB4 : 1)
 // DX: read the activations straight from the row-major x [M][K] (no act_perm launch): thread t's two steps 2 sp, 2 sp + 1
