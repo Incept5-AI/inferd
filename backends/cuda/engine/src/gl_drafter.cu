@@ -618,7 +618,7 @@ void GlDF2::load(const std::string& dir, GlModel& target, int max_seqs, int max_
   }
   head = target.head;
   head.alpha_w = target.head.alpha_w / target.out_mult;  // raw logits (the Mac drafter's unary scores)
-  if (env_int("GL_TILED", 0)) {  // the head shares the target's tiled copy (keyed by its bytes)
+  if (env_int("GL_TILED", 1)) {  // the head shares the target's tiled copy (keyed by its bytes)
     size_t tb = gl_tile(fc);
     for (auto& y : L) tb += gl_tile(y.kv) + gl_tile(y.qkv) + gl_tile(y.o) + gl_tile(y.gu) + gl_tile(y.d);
     fprintf(stderr, "glimmer drafter: tiled weight copies, %.2f GB\n", tb / 1e9);
@@ -743,12 +743,13 @@ void Drafter::load(const std::string& dir, GlModel& target, int max_seqs, int ma
   fixed_k = std::max(1, std::min(env_int("DRAFT_K", GlDF2::BLK - 1), GlDF2::BLK - 1));
   max_seqs_draft = env_int("DRAFT_SEQS", 64);
   coupled = env_int("GL_COUPLED", 1) != 0;
-  tree_nodes = std::min(GlDF2::TMAXN - 1, env_int("GL_TREE", 0));   // nodes besides the root (0: chains)
-  tree_rows = std::min(env_int("GL_TREE_BUDGET", 64), max_seqs * GlDF2::BLK);  // verify rows a step's trees share (the
+  tree_nodes = std::min(GlDF2::TMAXN - 1, env_int("GL_TREE", 31));  // nodes besides the root (0: chains; 31 since r15)
+  tree_rows = std::min(env_int("GL_TREE_BUDGET", 32), max_seqs * GlDF2::BLK);  // verify rows a step's trees share (the
                                                                                 // server sizes logits for BLK a sequence)
-  tree_min = std::max(1, env_int("GL_TREE_MIN", 7));
-  df2.tree_children = std::max(1, env_int("GL_TREE_CHILDREN", 4));
-  df2.tree_tau = env_int("GL_TREE_TAU", 100) / 100.f;
+  tree_cap = std::max(2, target.max_tree);
+  tree_min = std::max(1, env_int("GL_TREE_MIN", 1));  // was 7: 64 sequences x 8 rows overran GL_TREE_ROWS (256)
+  df2.tree_children = std::max(1, env_int("GL_TREE_CHILDREN", 6));
+  df2.tree_tau = env_int("GL_TREE_TAU", 100) / 100.f;     // greedy requests (r18: 1.6 made greedy trees bushy)
   df2.tree_tau_s = env_int("GL_TREE_TAU_S", 160) / 100.f;
   // coupled drafts' logit scale: z = GL_CPL_MULT x score (capped by GL_CPL_CAP x tanh when > 0); Gumbel x GL_CPL_NOISE.
   // Any value is lossless (the target samples plainly); only acceptance changes. Defaults: raw selector scores, as
@@ -797,7 +798,8 @@ void Drafter::draft(const int* slot, const int* pos, const int* bonus, int S, in
     if (!any) as.clear();
   }
   if (tree_nodes > 0) {  // token trees: nodes per sequence from the step's verify-row budget
-    const int per = std::max(tree_min, std::min(tree_nodes, tree_rows / B - 1));
+    // the target's tree scratch holds tree_cap rows a step (GlModel::max_tree): never plan past it
+    const int per = std::max(1, std::min(std::max(tree_min, std::min(tree_nodes, tree_rows / B - 1)), tree_cap / B - 1));
     std::vector<int> nm(B, per), to((size_t)B * (1 + 2 * TMAX));
     df2.propose(a_anchor.data(), a_pos.data(), a_slot.data(), B, hd.data(), as.empty() ? nullptr : as.data(), nm.data(), to.data());
     tcount.assign(S, 0);

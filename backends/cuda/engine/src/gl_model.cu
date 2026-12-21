@@ -856,7 +856,7 @@ void GlModel::init(const std::string& dir_) {
     y.s_in = std::max(sf.scalar(m + "gate_proj.input_scale"), sf.scalar(m + "up_proj.input_scale"));
     y.s_dn = sf.scalar(m + "down_proj.input_scale");
   }
-  if (env_int("GL_TILED", 0)) {  // lane glim081s: decode / verify GEMMs read a tiled copy (gl_gemm.cu)
+  if (env_int("GL_TILED", 1)) {  // lane glim081s: decode / verify GEMMs read a tiled copy (gl_gemm.cu); GL_TILED=0 saves ~15.7 GB
     size_t tb = gl_tile(head);
     for (auto& y : L) tb += gl_tile(y.qkvg) + gl_tile(y.o) + gl_tile(y.gu) + gl_tile(y.down);
     fprintf(stderr, "glimmer: tiled weight copies for decode / verify, %.2f GB\n", tb / 1e9);

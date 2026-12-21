@@ -63,7 +63,7 @@ struct Drafter {
   bool coupled = true;   // GL_COUPLED (default 1): sampled requests get coupled Gumbel drafts, verified by plain sampling
   // token trees (GL_TREE nodes besides the root, 0 = chains): per decoder i of the last draft(): tcount[i] nodes (node 0 =
   // the root, the bonus token), ttok / tpar [i][TMAXN] tokens and parent nodes
-  int tree_nodes = 0, tree_rows = 64, tree_min = 7;
+  int tree_nodes = 0, tree_rows = 32, tree_min = 1, tree_cap = 256;  // tree_cap: the target's tree rows a step
   std::vector<int> tcount, ttok, tpar;
   int* d_qid = nullptr;
   float* d_qp = nullptr;

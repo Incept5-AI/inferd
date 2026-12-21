@@ -90,11 +90,16 @@ __global__ void act_perm(const bf16* __restrict__ x, int M, int rows, int K, uin
 // TL: the weights in the tiled layout (gl_tile): [N / 16][K / 128][16 rows][64 B], scales [N / 16][K / 128][16][8 B],
 // so a warp's 16 rows of one superblock are 1 KiB contiguous (bwtest: 231 GB/s against 200 for the row-major
 // [N][K / 2] reads). The same bytes reach the same registers: the same bits.
+// GL_MINB: CTAs an SM the register allocator must fit (compile-time, -DGL_MINB4=n for 4-warp CTAs of <= 4 n8 blocks)
+#ifndef GL_MINB4
+#define GL_MINB4 1
+#endif
+#define GL_MINB(NB, W) ((W) == 4 && (NB) <= 4 ? GL_MINB4 : 1)
 // DX: read the activations straight from the row-major x [M][K] (no act_perm launch): thread t's two steps 2 sp, 2 sp + 1
 // are the 8 contiguous bf16 at k = kb + 32 t + 8 sp, the same values act_perm would have placed (rows >= M read row
 // M - 1: their outputs are never stored).
 template <int NB, int W = GW, int PF = 0, bool TL = false, bool DX = false>
-__global__ void __launch_bounds__(W * 32) gl_bmma(const uint32_t* __restrict__ xp, const uint8_t* __restrict__ wq,
+__global__ void __launch_bounds__(W * 32, GL_MINB(NB, W)) gl_bmma(const uint32_t* __restrict__ xp, const uint8_t* __restrict__ wq,
                                                    const uint8_t* __restrict__ wsf, int M, int N, int K, int cper,
                                                    float* __restrict__ part, float alpha, const bf16* C, bf16* D,
                                                    int pdl, unsigned* cnt) {
@@ -321,8 +326,8 @@ __global__ void gl_reduce(const float* __restrict__ part, int S, int M, int N, f
   if (C) y += __bfloat162float(C[i]);
   D[i] = __float2bfloat16(y);
 }
-int g_gw = 4, g_pf = 0, g_pdl = 1, g_kind = 0, g_st = 4, g_fuse = 1;
-int g_dx = 0;  // GL_DX: tiled steps with <= g_dx n8 blocks read x row-major (no act_perm)
+int g_gw = 4, g_pf = 0, g_pdl = 1, g_kind = 0, g_st = 4, g_fuse = 0;  // GL_FUSE_RED: off (r16: no gain at B1, 116 -> 131 ms at B64)
+int g_dx = 2;  // GL_DX: tiled steps with <= g_dx n8 blocks read x row-major, no act_perm (r17: -1.9 ms at B1; 4 and 8 no gain)
 unsigned* g_cnt = nullptr;  // GL_FUSE_RED split counters, one per column CTA (zero between GEMMs)
 struct Tiled { uint8_t* q; uint8_t* s; };
 std::unordered_map<const void*, Tiled> g_tiled;  // w.q -> its tiled copy
