@@ -672,9 +672,10 @@ int main() {
     check(S.preempted > 0 && S.resumed > 0, "preemption and resumption inside the engine", w);
     // stats through the hook, answered before a slow round (flush_before_round), and idle rounds (round_idle)
     const int idle0 = S.idle_steps;
-    c.send(R"({"op":"gen","id":88,"tokens":[99,1],"max_tokens":3})");
+    // gen 88 and stats 89 in one write, so the loop reads both before it starts the slow round: two writes let a slow
+    // (sanitizer) runner start the 300 ms round on 88 alone and answer 89 after it, which is not what this checks
     const auto t0 = std::chrono::steady_clock::now();
-    c.send(R"({"op":"stats","id":89})");
+    c.send(R"({"op":"gen","id":88,"tokens":[99,1],"max_tokens":3})" "\n" R"({"op":"stats","id":89})");
     check(c.until([&] { return !c.other.empty(); }), "stats answered", w);
     const double ms = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() * 1e3;
     check(c.other.back().find("\"preempted\":") != std::string::npos, "the engine's stats line", w);
